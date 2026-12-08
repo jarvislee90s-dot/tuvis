@@ -11465,19 +11465,39 @@ pub async fn session_mode_menu(
                 let out = crate::inject::mode::run_codex_menu_open(
                     || {
                         #[cfg(target_os = "macos")]
-                        let result = injector.locate_and_inject_bound(pid, "/permissions", &spec, crate::inject::macos_console::ScreenReadTarget::current(pid).as_ref());
-                        #[cfg(not(target_os = "macos"))]
-                        let result = injector.locate_and_inject_spec(pid, "/permissions", &spec);
-                        if !result.as_ref().err().is_some_and(|error| key_definitely_unsent(error)) { touched.set(true); }
-                        result.and_then(|()| {
-                            if cfg!(target_os = "macos") { return Ok(()); }
-                            std::thread::sleep(std::time::Duration::from_millis(
-                                crate::inject::families::SUBMIT_DELAY_MS,
-                            ));
-                            let result = injector.locate_and_send_key_spec(pid, "tab", &spec);
+                        {
+                            // macOS：文本 + 自带提交（不改；锁序测试依赖「一次开菜单」）
+                            let result = injector.locate_and_inject_bound(pid, "/permissions", &spec, crate::inject::macos_console::ScreenReadTarget::current(pid).as_ref());
                             if !result.as_ref().err().is_some_and(|error| key_definitely_unsent(error)) { touched.set(true); }
                             result
-                        })
+                        }
+                        #[cfg(not(target_os = "macos"))]
+                        {
+                            // Critical 3 / D20：写草稿（无尾回车）→ 等屏面判据（草稿/
+                            // 补全回显在场、菜单尚未画出）→ 发一次 Tab。提交键 Tab 由
+                            // 3787fa7d 用户实测定案，不得回归为 Enter；固定 sleep 后
+                            // 盲发已删除。
+                            let rounds = crate::inject::timing::poll_rounds(
+                                crate::inject::timing::CODEX_MENU_OPEN_POLL_TOTAL_MS,
+                            );
+                            let mut write = || {
+                                let result = injector.locate_and_inject_draft_spec(pid, "/permissions", &spec);
+                                if !result.as_ref().err().is_some_and(|error| key_definitely_unsent(error)) { touched.set(true); }
+                                result
+                            };
+                            let mut ready = || (menu_guard_st.screen_probe)(&do_sid, pid);
+                            let mut send = |key: &str| {
+                                let result = injector.locate_and_send_key_spec(pid, key, &spec);
+                                if !result.as_ref().err().is_some_and(|error| key_definitely_unsent(error)) { touched.set(true); }
+                                result
+                            };
+                            draft_then_gated_submit(
+                                &mut write, &mut ready, rounds, "tab", &mut send,
+                                || std::thread::sleep(std::time::Duration::from_millis(
+                                    crate::inject::timing::POLL_STEP_MS,
+                                )),
+                            )
+                        }
                     },
                     || {
                         #[cfg(target_os = "macos")]
@@ -12026,6 +12046,52 @@ enum PickOutcome {
     /// 无确认框：`receipt` = 屏上读到的成功回执行原文（None = 未读到）。
     /// 仅匹配目标档且新于动作前基线的事件行可作为回执。
     Done { receipt: Option<String> },
+}
+
+/// 【Critical 3 / D20】把「写草稿 → 等屏面判据 → 发一次提交键」做成单一缝：
+/// `write_draft` 只写正文（无尾回车）；`submit_ready(&lines)` 是屏面判据，
+/// 返回 true 时**恰好**发一次 `submit_key`（codex `/permissions` = Tab，
+/// 2026-10-10 3787fa7d 用户实测「enter→tab」定案，不得反向回归）。
+/// 屏面判据始终不满足 → **零提交键**、如实 Err，绝不固定延时盲发。
+///
+/// 轮询复用现有 `CODEX_MENU_OPEN_POLL_TOTAL_MS` / `POLL_STEP_MS` 窗（与菜单
+/// 选项轮询同量级，命中即停）。`settle` 由调用方装配（生产 = 空操作——轮询
+/// 步长本身就是等待；测试 = 空操作）。
+#[cfg(any(test, not(target_os = "macos")))]
+fn draft_then_gated_submit<D, P, S, K>(
+    write_draft: &mut D,
+    submit_ready: &mut P,
+    rounds: u32,
+    submit_key: &str,
+    send_key: &mut S,
+    mut settle: K,
+) -> Result<(), String>
+where
+    D: FnMut() -> Result<(), String>,
+    P: FnMut() -> Option<Vec<String>>,
+    S: FnMut(&str) -> Result<(), String>,
+    K: FnMut(),
+{
+    write_draft()?;
+    for _ in 0..rounds.max(1) {
+        if submit_ready().is_some_and(|lines| {
+            let lowered: Vec<String> = lines.iter().map(|l| l.to_lowercase()).collect();
+            // 判据 = 屏上出现 `/permissions` 草稿/补全回显，且权限菜单尚未画出
+            // （已画出即上一轮已提交，绝不发第二次）。
+            lines
+                .iter()
+                .any(|l| l.to_lowercase().contains("/permissions"))
+                && crate::inject::mode::codex_menu_options(&lines, &lowered).is_none()
+                && !crate::inject::mode::codex_approval_box_present(&lowered)
+        }) {
+            return send_key(submit_key);
+        }
+        settle();
+    }
+    Err(
+        "INJECT_SCREEN_UNREADY: 终端未出现命令草稿/补全回显——未发提交键，请人工核对终端"
+            .to_string(),
+    )
 }
 
 #[cfg(target_os = "macos")]
@@ -12705,18 +12771,11 @@ pub async fn session_mode_switch(
             }
             crate::inject::mode::ModeSwitchPlan::Text(cmd) => {
                 // 斜杠命令按**纯文本注入 + 提交回车**（不走 [mobile] 前缀——那是用户
-                // 消息的语义；斜杠命令是控制指令，加前缀会让命令失效）
-                send_text(cmd)
-                    .and_then(|()| {
-                        if cfg!(target_os = "macos") {
-                            return Ok(());
-                        }
-                        std::thread::sleep(std::time::Duration::from_millis(
-                            crate::inject::families::SUBMIT_DELAY_MS,
-                        ));
-                        send_key("enter")
-                    })
-                    .map(|()| InjectAttempt::Plain)
+                // 消息的语义；斜杠命令是控制指令，加前缀会让命令失效）。
+                // Critical 3：send_text 走 inject_text_spec，已内嵌唯一一次提交 Enter；
+                // 非 macOS 分支原「sleep + 补发 enter」是双回车，已删除。macOS 臂本来就
+                // 早退 Ok（结构上无第二 Enter），保持不动。
+                send_text(cmd).map(|()| InjectAttempt::Plain)
             }
             crate::inject::mode::ModeSwitchPlan::Menu { open, target } => {
                 if tool_for_inject == "codex" {
@@ -12757,15 +12816,11 @@ pub async fn session_mode_switch(
                     // 确认生效。曾短暂改为「纯文本不回车」（5744e45）——探针证实纯
                     // 文本态菜单永不出现、轮询必然扑空，已回退。菜单轮询窗 3s（见
                     // timing::MENU_POLL_TOTAL_MS 的实测依据）。
-                    match send_text(open).and_then(|()| {
-                        if cfg!(target_os = "macos") {
-                            return Ok(());
-                        }
-                        std::thread::sleep(std::time::Duration::from_millis(
-                            crate::inject::families::SUBMIT_DELAY_MS,
-                        ));
-                        send_key("enter")
-                    }) {
+                    // Critical 3：send_text 的 inject_text_spec 已内嵌回车①（开菜单的
+                    // 唯一提交）；原非 macOS 补发 enter = 回车②提前误触，已删除。
+                    // 回车②仍由闭环导航（menu_stages / macos_kimi_menu_stages）在
+                    // 屏读确认高亮落在目标档后发出，语义不变。
+                    match send_text(open) {
                         Ok(()) => {
                             #[cfg(target_os = "macos")]
                             {
@@ -13562,16 +13617,29 @@ fn menu_stages(
             };
             let outcome = crate::inject::mode::run_codex_permission_stages(
                 target,
-                // 段 1：开菜单（机制表下发的 open 命令 + 回车）——残留防护在编排段 0
+                // 段 1：开菜单（机制表下发的 open 命令）——残留防护在编排段 0。
+                // Critical 3 / D20：写草稿（无尾回车）→ 等屏面判据（草稿/补全回显
+                // 在场）→ 发一次 Tab（3787fa7d 用户实测定案）。固定 sleep 后盲发
+                // Tab 已删除；屏面未达判据则零投递、如实失败。
                 || {
-                    injector
-                        .locate_and_inject_spec(pid, open_cmd, spec)
-                        .and_then(|()| {
+                    let rounds = crate::inject::timing::poll_rounds(
+                        crate::inject::timing::CODEX_MENU_OPEN_POLL_TOTAL_MS,
+                    );
+                    let mut write = || injector.locate_and_inject_draft_spec(pid, open_cmd, spec);
+                    let mut ready = || read_screen_lines(pid);
+                    let mut send = |key: &str| injector.locate_and_send_key_spec(pid, key, spec);
+                    draft_then_gated_submit(
+                        &mut write,
+                        &mut ready,
+                        rounds,
+                        "tab",
+                        &mut send,
+                        || {
                             std::thread::sleep(std::time::Duration::from_millis(
-                                crate::inject::families::SUBMIT_DELAY_MS,
-                            ));
-                            injector.locate_and_send_key_spec(pid, "tab", spec)
-                        })
+                                crate::inject::timing::POLL_STEP_MS,
+                            ))
+                        },
+                    )
                 },
                 || poll_menu_digit(pid, target),
                 || poll_confirm_cluster(pid),
@@ -16025,6 +16093,71 @@ pub async fn create_projects(
 
 #[cfg(test)]
 mod tests {
+    /// 【Critical 3 · D20】`draft_then_gated_submit` 的屏面闸门：
+    /// ① 屏面始终未到草稿/补全判据 → 零提交键、如实 Err；
+    /// ② 判据到达 → 恰好一次 Tab（3787fa7d 用户实测定案，不得反向为 Enter）；
+    /// ③ 菜单已画出 → 不再发第二次（防重复提交）。
+    /// 平台无关（不碰真控制台/真屏读），macOS 门禁也真跑。
+    #[test]
+    fn draft_then_gated_submit_never_sends_blind_and_submits_once() {
+        let draft = vec![
+            "› /permissions".to_string(),
+            "  glm-5.3-flash · ~\\proj".to_string(),
+        ];
+        let idle = vec!["› Ask Codex to do anything".to_string(), "".to_string()];
+        let menu = vec![
+            "  Update Model Permissions".to_string(),
+            "  1. Read Only".to_string(),
+            "› 2. Ask for approval".to_string(),
+            "  enter select · esc back".to_string(),
+        ];
+        for (screens, expect_tab, expect_ok) in [
+            (vec![idle.clone(), idle.clone()], 0, false),
+            (vec![idle.clone(), draft.clone(), draft.clone()], 1, true),
+            // 菜单已画出（无草稿回显）→ 判据不成立 → 零提交键（防重复提交）
+            (vec![menu.clone(), menu.clone()], 0, false),
+        ] {
+            let mut idx = 0usize;
+            let mut writes = 0usize;
+            let mut sent: Vec<String> = Vec::new();
+            let mut ready = || {
+                let s = screens[idx.min(screens.len() - 1)].clone();
+                idx += 1;
+                Some(s)
+            };
+            let mut send = |key: &str| {
+                sent.push(key.to_string());
+                Ok(())
+            };
+            let result = super::draft_then_gated_submit(
+                &mut || {
+                    writes += 1;
+                    Ok(())
+                },
+                &mut ready,
+                2,
+                "tab",
+                &mut send,
+                || {},
+            );
+            assert_eq!(writes, 1, "草稿只写一次");
+            assert_eq!(
+                result.is_ok(),
+                expect_ok,
+                "判据到达与否如实回执：{result:?}"
+            );
+            assert_eq!(
+                sent,
+                if expect_tab == 1 {
+                    vec!["tab".to_string()]
+                } else {
+                    vec![]
+                },
+                "屏面未达 → 零盲发；达到 → 恰一次 Tab（D20 / 3787fa7d）"
+            );
+        }
+    }
+
     #[test]
     fn macos_approval_requires_dialog_evidence_and_verifies_screen() {
         let body = vec!["1. first".into(), "2. second".into()];

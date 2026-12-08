@@ -5537,15 +5537,13 @@ mod tests {
     /// 既有键位断言不受影响，fail 语义同源）
     /// 注入器桩（记录派发，不真注入）。
     ///
-    /// **零投递断言的盲区（复评 M3，如实申报，本轮不改）**：本桩覆写了
+    /// **零投递断言的盲区（复评 M3）——Task 3 已收口草稿路**：本桩覆写了
     /// [`crate::inject::engine::Injector`] 的 `locate_and_inject` /
-    /// `locate_and_send_key` / `locate_and_send_key_spec` 三条（有记录），但**未覆写**
-    /// 默认方法 `locate_and_inject_draft_spec`（草稿注入）与
-    /// `locate_and_send_backspaces_spec`（批量退格）——`inject/engine.rs` 的默认实现
-    /// 恒返回 `Err` 且**不记录**。故凡「零投递」断言（含止血门用例）覆盖的只有前三条；
-    /// 若将来有路径经这两条默认方法被误触达，用例拿到的是 Err 而非「记录非空」，
-    /// **不会被判红**（属断言面缺口，不是行为已正确）。收口办法：在桩里补这两个方法
-    /// 并把调用推进同一份记录表（本轮不动：会改变既有用例的 Err 语义面，属独立改动）。
+    /// `locate_and_send_key` / `locate_and_send_key_spec` 三条（有记录）；
+    /// `locate_and_inject_draft_spec` / `..._deadline` 已补覆写并推进**同一份** `calls`
+    /// 记录表（草稿路径的 Windows 双提交/盲 Tab 断言因此可见）。
+    /// `locate_and_send_backspaces_spec`（批量退格）仍未覆写——默认实现恒 Err 且不记录；
+    /// 收口办法同草稿路，留待后续任务（本任务不触达）。
     struct FakeInjector {
         calls: std::sync::Mutex<Vec<(u32, String)>>,
         key_calls: std::sync::Mutex<Vec<(u32, String)>>,
@@ -5655,6 +5653,28 @@ mod tests {
                 return Err("INJECT_DEADLINE_EXPIRED".into());
             }
             self.locate_and_send_key_spec(pid, key, spec)
+        }
+        /// Task 3：草稿注入（无尾回车）覆写——推进同一份 `calls` 表，使 Windows
+        /// 「写 `/permissions` 草稿 → 屏面判据到达 → 发一次 Tab」在假体上可断言。
+        fn locate_and_inject_draft_spec(
+            &self,
+            pid: u32,
+            text: &str,
+            _spec: &crate::inject::families::FamilySpec,
+        ) -> Result<(), String> {
+            self.locate_and_inject(pid, text)
+        }
+        fn locate_and_inject_draft_spec_deadline(
+            &self,
+            pid: u32,
+            text: &str,
+            spec: &crate::inject::families::FamilySpec,
+            deadline: Option<std::time::Instant>,
+        ) -> Result<(), String> {
+            if deadline.is_some_and(|d| std::time::Instant::now() >= d) {
+                return Err("INJECT_DEADLINE_EXPIRED".into());
+            }
+            self.locate_and_inject_draft_spec(pid, text, spec)
         }
     }
 
@@ -23357,16 +23377,18 @@ mod tests {
             .unwrap();
         assert_eq!(r.status(), 200);
         let body = body_string(r).await;
-        // 第一段已投递：`/permissions` 文本 + tab 键
+        // 第一段已投递：`/permissions` **草稿**（无尾回车）。Critical 3 / D20：
+        // 假 pid 无真屏读 → 草稿/补全判据不达 → 零盲发 Tab（提交键仍由 3787fa7d
+        // 定案为 Tab，仅在判据到达后发一次，见 api::tests::draft_then_gated_submit）。
         assert_eq!(
             fake.recorded(),
             vec![(85u32, "/permissions".to_string())],
-            "两段式的第一段必须投递开启命令：{body}"
+            "两段式的第一段必须投递开启命令草稿：{body}"
         );
-        assert_eq!(
-            fake.recorded_keys(),
-            vec![(85u32, "tab".to_string())],
-            "斜杠命令提交键 = tab（3787fa7d 用户实测指令 enter→tab）"
+        assert!(
+            fake.recorded_keys().is_empty(),
+            "屏面判据未达 → 零盲发 Tab / 第二 Enter：{:?} {body}",
+            fake.recorded_keys()
         );
         // 第二段（CI 无屏读）→ 中止 + 如实回执（**不是**「已切换」）
         assert!(
@@ -23376,6 +23398,112 @@ mod tests {
         assert!(
             body.contains("请人工核对终端"),
             "失败文案要讲清「命令已发、档位未切」：{body}"
+        );
+    }
+
+    /// 【Critical 3 · RED】Windows 切档文本命令只产生**一次**提交 Enter：
+    /// `send_text` 走 `inject_text_spec`（已内嵌一次 Enter），调用方不得再补
+    /// sleep + `send_key("enter")`。本测用 kimi 模式组 Text 路（`/plan on`），
+    /// 平台无关假体记录**显式**发键：必须零 "enter"（内嵌 Enter 在缝上不可见，
+    /// 由 windows_console 的 records 断言补证一次提交）。
+    #[tokio::test]
+    async fn mode_switch_text_path_adds_no_second_explicit_enter() {
+        let fake = FakeInjector::ok();
+        #[cfg(target_os = "macos")]
+        let probe: Arc<ScreenProbeFn> = Arc::new(|_, _| Some(kimi_empty_composer_screen()));
+        #[cfg(not(target_os = "macos"))]
+        let probe: Arc<ScreenProbeFn> = Arc::new(|_, _| {
+            Some(screen_lines(&[
+                "› Ask Codex to do anything",
+                "",
+                "  GLM-5.3-Flash · ~\\proj",
+            ]))
+        });
+        let (state, sid) = mode_state_with_screen(
+            fake.clone(),
+            "sess_t3_single_submit_text",
+            crate::session::AgentType::Kimi,
+            196,
+            crate::session::SessionStatus::Waiting,
+            std::sync::Arc::new(|_, _| None),
+            probe,
+        );
+        persist_named_device(&state, "mm", "测试设备");
+        let r = router(state)
+            .oneshot(req(
+                "POST",
+                "/m/api/v1/session-mode/switch",
+                Some("mam_device=mm"),
+                Some(&format!(
+                    r#"{{"sessionId":"{sid}","target":"plan","group":"mode"}}"#
+                )),
+            ))
+            .await
+            .unwrap();
+        let body = body_string(r).await;
+        assert_eq!(
+            fake.recorded(),
+            vec![(196u32, "/plan on".to_string())],
+            "斜杠命令只投递一次：{body}"
+        );
+        assert!(
+            !fake.recorded_keys().iter().any(|(_, key)| key == "enter"),
+            "调用方不得补发 Enter（inject_text_spec 已内嵌一次提交）：{:?} {body}",
+            fake.recorded_keys()
+        );
+    }
+
+    /// 【Critical 3 · RED】屏面始终未达预期态 → 零盲发 Tab / 零补发 Enter。
+    /// 用脚本屏序列驱动 codex 权限组切换：屏幕一直停在 composer（菜单永不出现），
+    /// 记录里只允许开命令的文本；Tab 必须由屏面判据到达后才发。平台无关断言，
+    /// macOS 门禁也真跑（脚本屏读缝 vs 真 ConPTY 解耦）。
+    #[tokio::test]
+    async fn permission_open_never_blinds_tab_when_menu_screen_never_arrives() {
+        let fake = FakeInjector::ok();
+        let never_screen = screen_lines(&[
+            "› Ask Codex to do anything",
+            "",
+            "  deepseek-v4.1-flash high · ~\\proj",
+        ]);
+        let never = scripted_screen_probe(vec![Some(never_screen)]);
+        let (state, sid) = mode_state_with_screen(
+            fake.clone(),
+            "sess_t3_no_blind_tab",
+            crate::session::AgentType::Codex,
+            197,
+            crate::session::SessionStatus::Waiting,
+            std::sync::Arc::new(|_, _| None),
+            never,
+        );
+        persist_named_device(&state, "mm", "测试设备");
+        let r = router(state)
+            .oneshot(req(
+                "POST",
+                "/m/api/v1/session-mode/switch",
+                Some("mam_device=mm"),
+                Some(&format!(
+                    r#"{{"sessionId":"{sid}","target":"bypass","group":"permission"}}"#
+                )),
+            ))
+            .await
+            .unwrap();
+        let body = body_string(r).await;
+        // 开命令以草稿写出（无内嵌 Enter），判据未到 → 零 Tab、零 Enter。
+        assert_eq!(fake.recorded().len(), 1, "开命令只写一次草稿：{body}");
+        assert!(
+            fake.recorded()
+                .iter()
+                .any(|(_, t)| t.contains("/permissions")),
+            "写的是 /permissions 草稿：{:?} {body}",
+            fake.recorded()
+        );
+        assert!(
+            !fake
+                .recorded_keys()
+                .iter()
+                .any(|(_, key)| key == "tab" || key == "enter"),
+            "屏面未达预期态 → 零盲发 Tab / 零第二 Enter（D20）：{:?} {body}",
+            fake.recorded_keys()
         );
     }
 
@@ -23658,10 +23786,10 @@ mod tests {
             vec![(91u32, "/permissions".to_string())],
             "第一段照常投递"
         );
-        assert_eq!(
-            fake.recorded_keys(),
-            vec![(91u32, "tab".to_string())],
-            "提交键 = tab（3787fa7d enter→tab）"
+        assert!(
+            fake.recorded_keys().is_empty(),
+            "屏面判据未达 → 零盲发 Tab（提交键 Tab 仅判据到达后发，3787fa7d）：{:?}",
+            fake.recorded_keys()
         );
     }
 

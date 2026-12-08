@@ -954,6 +954,44 @@ fn resolve_target(pid: u32) -> Result<u32, String> {
 mod tests {
     use super::*;
 
+    /// 【Critical 3】Windows 切档命令的「一次提交 Enter」必须**只**来自
+    /// `inject_text_spec` 的内嵌提交：正文 records + 恰一组 enter_records。
+    /// 调用方若再补发一次 enter（sleep 后盲发），本记录层断言即锁不住——
+    /// 因此补一层「一次调用 = 一组提交」的纯函数证据（不碰真控制台）。
+    #[test]
+    fn submit_command_carries_exactly_one_enter_record_pair() {
+        let layout = WinKeyLayout;
+        let cmd = "/permissions";
+        let body = text_records(cmd, &layout);
+        let submit = enter_records(&layout);
+        assert!(!body.is_empty(), "正文必须产生键事件");
+        assert_eq!(submit.len(), 2, "一次提交 = 一对 down/up 事件");
+        assert!(submit.iter().any(|r| r.down), "提交对必须含按下沿");
+        assert!(submit.iter().any(|r| !r.down), "提交对必须含抬起沿");
+        // 唯一提交 = 正文 + 一组 enter；若调用方再补一次 enter，就会在
+        // api 层 recorded_keys 里出现第二个显式 "enter"（由下面的缝测试锁）。
+        let mut composed = body;
+        composed.extend(submit);
+        assert_eq!(
+            composed
+                .iter()
+                .filter(|r| r.vk == layout.vk_of('\r') && r.down)
+                .count(),
+            1,
+            "整个写/提交序列里按下沿的提交键恰好一次（D20：不得双回车）"
+        );
+        // 草稿路径必须零提交记录（codex /permissions 提交键是 Tab，不是 Enter）。
+        let draft = text_records(cmd, &layout);
+        assert_eq!(
+            draft
+                .iter()
+                .filter(|r| r.vk == layout.vk_of('\r') && r.down)
+                .count(),
+            0,
+            "草稿注入不含提交回车——Tab 才由屏面判据到达后发一次"
+        );
+    }
+
     /// **CJK 文本注入活体探针**（2026-10-10 notes 复活批，实机诊断工具）：
     /// 对 `MAM_PROBE_PID` 指定的 codex 进程用**生产路径** `inject_text_spec` 打一段
     /// 中文（vk=0 字符流形态）+ 尾部回车——配合屏读 dump 验证三件事：①WriteConsoleInput
