@@ -13,6 +13,9 @@ use crate::database::connection::DB;
 ///
 /// `ts` 必须是**事件自身时间**（hook 事件 ts / clear spool 文件名 ts），不是扫描
 /// 时间；只有调用方确实拿不到事件 ts 时才用 now 作保守兜底（见 [`mark`] 注释）。
+///
+/// Clear 的 DELETE **必须限定 `ts <= clear.ts`**：迟到的旧 Clear 不得删掉已经
+/// 落库的较新 Mark（同内容换卷时旧锚失效但新卷必须存续）。水位仍按 max 单调推进。
 #[derive(Debug, Clone, Copy)]
 pub enum QuestionEvent<'a> {
     /// 清除事件：删除已有标记行 + 把水位推进到该事件 ts（无行也必须推进）。
@@ -45,9 +48,12 @@ pub fn apply_events_in_transaction(
     for event in events {
         match *event {
             QuestionEvent::Clear { ts } => {
+                // 只读 `ts <= clear.ts` 的旧行：迟到的旧 Clear 不能删掉较新 Mark。
+                // water mark 按 max 单调推进（即使本次 DELETE 0 行，也要防后续旧 Mark 复活）。
                 tx.execute(
-                    "DELETE FROM question_wait_marks WHERE tool_id = ?1 AND session_id = ?2",
-                    params![tool_id, session_id],
+                    "DELETE FROM question_wait_marks
+                     WHERE tool_id = ?1 AND session_id = ?2 AND ts <= ?3",
+                    params![tool_id, session_id, ts],
                 )?;
                 advance_clear_watermark(tx, session_id, ts)?;
             }
@@ -57,9 +63,10 @@ pub fn apply_events_in_transaction(
                 payload,
                 force_new_instance,
             } => {
+                // 水位读取失败 = 事件序不可证 → Err（保守拒绝 Mark、整批回滚）。
                 // 早于/等于 Clear 水位的 Mark 是**可定序的合法抑制**（不是写库失败），
                 // 只跳过本事件，不回滚整批 Clear——否则 Clear 永远无法提交。
-                if clear_watermark_ts_of(tx, session_id).is_some_and(|watermark| ts <= watermark) {
+                if clear_watermark_ts_of(tx, session_id)?.is_some_and(|watermark| ts <= watermark) {
                     applied.push(false);
                     continue;
                 }
@@ -90,31 +97,36 @@ fn advance_clear_watermark(conn: &Connection, session_id: &str, ts: i64) -> rusq
     Ok(())
 }
 
-/// 读取持久 Clear 水位；None = 从未 Clear（老库无表/无行同义），**不是 0**。
-pub fn clear_watermark_ts_of(conn: &Connection, session_id: &str) -> Option<i64> {
+/// 读取持久 Clear 水位；`Ok(None)` = 从未 Clear（老库无表/无行同义），**不是 0**。
+///
+/// 读失败必须作为 `Err` 传播：水位未知 ⇒ 事件序不可证 ⇒ 调用方保守拒绝 Mark /
+/// 保留 spool，绝不能吞成 `None` 当成「从未 Clear」而放行旧 Mark。
+pub fn clear_watermark_ts_of(conn: &Connection, session_id: &str) -> rusqlite::Result<Option<i64>> {
     conn.query_row(
         "SELECT ts FROM question_wait_clear_watermarks WHERE session_id = ?1",
         params![session_id],
         |r| r.get::<_, i64>(0),
     )
     .optional()
-    .ok()
-    .flatten()
 }
 
 /// 带显式事件 ts 的 Clear：删行 + 写持久水位（供单事务路径调用）。
 pub fn clear_with_ts(conn: &Connection, tool_id: &str, session_id: &str, ts: i64) -> bool {
     let tx = match conn.unchecked_transaction() {
         Ok(tx) => tx,
-        Err(_) => return false,
+        Err(error) => {
+            log::warn!("Clear 事务开启失败: {error}");
+            return false;
+        }
     };
-    let applied =
-        apply_events_in_transaction(&tx, tool_id, session_id, &[QuestionEvent::Clear { ts }])
-            .is_ok();
-    if applied {
-        let _ = tx.commit();
+    if apply_events_in_transaction(&tx, tool_id, session_id, &[QuestionEvent::Clear { ts }])
+        .is_err()
+    {
+        return false;
     }
-    applied
+    // 提交失败必须如实返回 false（spool / 调用方据此保留证据重试）：
+    // 过去 `let _ = tx.commit()` 会把半应用状态误报为成功。
+    tx.commit().is_ok()
 }
 
 /// 带显式事件 ts 的 Mark：写**事件自身时间**（不是扫描 now）；同事件重复扫描
@@ -152,8 +164,9 @@ fn mark_with_ts_checked(
     payload: Option<&str>,
     force_new_instance: bool,
 ) -> rusqlite::Result<()> {
-    // NULL 水位 = 从未 Clear：不得当成 0 吞掉正常 Mark（老库回归锁见 migration.rs）
-    if clear_watermark_ts_of(conn, session_id).is_some_and(|watermark| event_ts <= watermark) {
+    // NULL 水位 = 从未 Clear：不得当成 0 吞掉正常 Mark（老库回归锁见 migration.rs）。
+    // 水位读失败直接传播——未知水位不可降级为「从未 Clear」，否则旧 Mark 会被放行。
+    if clear_watermark_ts_of(conn, session_id)?.is_some_and(|watermark| event_ts <= watermark) {
         return Err(rusqlite::Error::InvalidParameterName(
             "question mark is not after clear watermark".into(),
         ));
@@ -399,7 +412,7 @@ mod tests {
         let applied = clear_with_ts(&c, "claude", "t9-no-row", 5_000);
         assert!(applied, "无行 Clear 也必须成功写入水位");
         assert_eq!(
-            clear_watermark_ts_of(&c, "t9-no-row"),
+            clear_watermark_ts_of(&c, "t9-no-row").unwrap(),
             Some(5_000),
             "老库无水位 → 读到刚写入的 Clear 事件时间"
         );
@@ -432,7 +445,7 @@ mod tests {
     fn legacy_null_watermark_means_never_cleared() {
         let c = mem();
         assert_eq!(
-            clear_watermark_ts_of(&c, "never-cleared"),
+            clear_watermark_ts_of(&c, "never-cleared").unwrap(),
             None,
             "从未 Clear 的会话水位必须是 NULL，不是 0"
         );
@@ -467,6 +480,73 @@ mod tests {
             Some(1_000),
             "旧实例时间戳不得被失败事务改写"
         );
+    }
+
+    /// 复审 Critical：迟到的旧 Clear（ts 小于已落库 Mark）不得删掉较新行；
+    /// 水位仍按 max 推进，旧锚失效而新卷存续。
+    #[test]
+    fn bounded_clear_delete_preserves_newer_mark() {
+        let c = mem();
+        assert!(mark_with_ts(
+            &c,
+            "claude",
+            "t9-bounded",
+            3_000,
+            "new",
+            Some("p"),
+            false
+        ));
+        let newer = instance_payload_of(&c, "claude", "t9-bounded").unwrap().0;
+        assert!(clear_with_ts(&c, "claude", "t9-bounded", 2_000));
+        assert_eq!(
+            clear_watermark_ts_of(&c, "t9-bounded").unwrap(),
+            Some(2_000)
+        );
+        assert_eq!(
+            instance_payload_of(&c, "claude", "t9-bounded").unwrap().0,
+            newer,
+            "较新 Mark 必须存续"
+        );
+        // 水位不可回退：更小的 Clear 不得把水位拉低
+        assert!(clear_with_ts(&c, "claude", "t9-bounded", 1_000));
+        assert_eq!(
+            clear_watermark_ts_of(&c, "t9-bounded").unwrap(),
+            Some(2_000)
+        );
+    }
+
+    /// 复审 Important：`clear_with_ts` 必须如实传播 commit 失败，不得把半应用
+    /// 状态报成成功（spool 消费方据此决定是否删证据）。
+    #[test]
+    fn clear_with_ts_reports_commit_failure() {
+        let c = mem();
+        // 提交阶段失败注入：延迟外键在 COMMIT 时校验失败（SQLite 无 COMMIT 触发器）。
+        // Clear 的水位 UPSERT 触发器写入一条悬空外键子行，事务提交必然失败。
+        c.execute_batch(
+            "PRAGMA foreign_keys = ON;
+             CREATE TABLE fk_parent(id INTEGER PRIMARY KEY);
+             CREATE TABLE fk_child(pid INTEGER REFERENCES fk_parent(id) DEFERRABLE INITIALLY DEFERRED);
+             CREATE TRIGGER inject_commit_failure AFTER INSERT ON question_wait_clear_watermarks
+             BEGIN INSERT INTO fk_child(pid) VALUES (999); END;",
+        )
+        .unwrap();
+        let applied = clear_with_ts(&c, "claude", "t9-commit-fail", 5_000);
+        assert!(!applied, "commit 失败必须如实返回 false");
+    }
+
+    /// 复审 Important：水位表不可读时 `clear_watermark_ts_of` 必须 Err；
+    /// `mark_with_ts` 必须保守拒绝，绝不吞成「从未 Clear」放行旧 Mark。
+    #[test]
+    fn watermark_read_error_is_not_treated_as_never_cleared() {
+        let c = mem();
+        c.execute_batch("ALTER TABLE question_wait_clear_watermarks RENAME TO watermark_hidden;")
+            .unwrap();
+        assert!(clear_watermark_ts_of(&c, "t9-read-fail").is_err());
+        assert!(
+            !mark_with_ts(&c, "claude", "t9-read-fail", 1_000, "x", None, false),
+            "水位未知 ⇒ 事件序不可证 ⇒ 保守拒绝 Mark"
+        );
+        assert!(!has(&c, "claude", "t9-read-fail"));
     }
 
     /// T9 RED：同一 Mark 事件跨两轮扫描不得续期数据库 ts。

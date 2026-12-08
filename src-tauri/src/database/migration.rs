@@ -1052,7 +1052,7 @@ mod tests {
             "老行水位为 NULL = 从未 Clear，不能读成 0 吞掉新 Mark"
         );
         assert_eq!(
-            crate::database::dao::question_wait::clear_watermark_ts_of(&c, "legacy-clear"),
+            crate::database::dao::question_wait::clear_watermark_ts_of(&c, "legacy-clear").unwrap(),
             None
         );
         assert!(crate::database::dao::question_wait::mark_with_ts(

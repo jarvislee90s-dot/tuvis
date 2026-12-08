@@ -2622,27 +2622,42 @@ pub(crate) fn get_all_sessions_inner() -> SessionsResponse {
     }
     let events_dir = crate::monitor::hook_listener::default_events_dir();
     let mut mark_inputs: Vec<QuestionMarkInput<'_>> = Vec::new();
+    let mut native_clear_inputs: Vec<QuestionClearInput<'_>> = Vec::new();
     for (session, action) in all_sessions.iter().zip(actions.iter()) {
-        if !matches!(action, HookMarkAction::QuestionEntry) {
-            continue;
-        }
         let Some(event) = hook_events.get(&session.id) else {
             continue;
         };
-        mark_inputs.push(QuestionMarkInput {
-            tool: session.agent_type.tool_id(),
-            sid: &session.id,
-            // 事件自身时间（绝不用扫描 now 续期旧实例；缺 ts 的兜底见 DAO 注释）
-            ts: event.ts,
-            payload: event_payload(Some(event)),
-            pending_clear: crate::monitor::hooks::has_pending_clear_for(&events_dir, &session.id),
-        });
+        match action {
+            HookMarkAction::QuestionEntry => {
+                mark_inputs.push(QuestionMarkInput {
+                    tool: session.agent_type.tool_id(),
+                    sid: &session.id,
+                    // 事件自身时间（绝不用扫描 now 续期旧实例；缺 ts 的兜底见 DAO 注释）
+                    ts: event.ts,
+                    payload: event_payload(Some(event)),
+                    pending_clear: crate::monitor::hooks::has_pending_clear_for(
+                        &events_dir,
+                        &session.id,
+                    ),
+                });
+            }
+            HookMarkAction::Clear => {
+                // 原生 hook Clear 必须进同一事务：spool 未写成 / 延迟读取时，
+                // 单靠 spool 会漏清 → 旧卡复活。事件 ts 可证；无 ts 的兜底由
+                // HookEvent 反序列化保证（缺字段则整条事件不可用，保守不应用）。
+                native_clear_inputs.push(QuestionClearInput {
+                    sid: &session.id,
+                    ts: event.ts,
+                });
+            }
+            HookMarkAction::Entry | HookMarkAction::None => {}
+        }
     }
     let batch = {
         let conn = crate::database::connection::DB
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        apply_question_event_batch(&conn, &events_dir, &mark_inputs)
+        apply_question_event_batch(&conn, &events_dir, &mark_inputs, &native_clear_inputs)
     };
     // 内存镜像：在 DB 落库**之后**取快照，天然不含已删的旧实例。
     let mut wait_marks: HashMap<(String, String), i64> =
@@ -2713,7 +2728,10 @@ pub(crate) fn get_all_sessions_inner() -> SessionsResponse {
             HookMarkAction::Clear => {
                 // 清除族对两类标记都生效（硬约束①的清除面：审批/问题等待都随回合
                 // 推进解除——问题被回答或取消后 PostToolUse/Stop 必然到达）。
-                // 问题表已随本批事务清掉（含持久水位）；审批表无实例竞态，维持原语义。
+                // 问题表已由本批事务中的**原生 Clear 事件**按 ts 有界删除 + 水位推进
+                // （spool 缺席/延迟也生效）；失败时 spool 留存 + clear_pending 停住，
+                // 这里**不做无事务补删**，避免未定序误删较新 Mark。
+                // 审批表无实例竞态，维持既有语义。
                 crate::database::dao::approval_wait::clear_wait(&tool, &session.id);
                 wait_marks.remove(&(tool.clone(), session.id.clone()));
                 q_marks.remove(&(tool.clone(), session.id.clone()));
@@ -2828,6 +2846,14 @@ struct QuestionMarkInput<'a> {
     pending_clear: bool,
 }
 
+/// 原生 hook Clear（无 spool / spool 延迟读取时的证据），同样进本批事务。
+#[derive(Debug, Clone, Copy)]
+struct QuestionClearInput<'a> {
+    sid: &'a str,
+    /// 清除事件自身时间；无法定序时调用方必须保守拒绝整批（见 `apply_question_event_batch`）。
+    ts: i64,
+}
+
 /// 一批事件的应用结果（供扫描同步内存镜像 / 测试断言）。
 #[derive(Debug, Default)]
 struct QuestionEventBatchOutcome {
@@ -2844,6 +2870,7 @@ fn apply_question_event_batch(
     conn: &rusqlite::Connection,
     events_dir: &std::path::Path,
     marks: &[QuestionMarkInput<'_>],
+    native_clears: &[QuestionClearInput<'_>],
 ) -> QuestionEventBatchOutcome {
     use crate::database::dao::question_wait;
 
@@ -2860,14 +2887,25 @@ fn apply_question_event_batch(
     let mut applied_marks = std::collections::HashSet::new();
     let mut result: rusqlite::Result<()> = Ok(());
 
+    // ① 同批 Clear（spool + 原生 hook），按事件 ts 升序；同 ts 的 Clear 幂等（水位 max）。
+    //    原生 Clear 是「spool 未写/延迟读取」时的兜底证据，必须与 Mark 同事务，
+    //    否则本轮读到的 Mark 会在 Clear 缺席时复活旧卡。
+    let mut clears: Vec<(i64, &str)> = Vec::new();
     for group in &groups {
+        clears.push((group.latest.ts, group.session_id.as_str()));
+    }
+    for clear in native_clears {
+        clears.push((clear.ts, clear.sid));
+    }
+    clears.sort_by_key(|(ts, sid)| (*ts, *sid));
+    for (ts, sid) in clears {
         for tool in CLEAR_EVENT_TOOLS {
-            let event = question_wait::QuestionEvent::Clear {
-                ts: group.latest.ts,
-            };
-            if let Err(error) =
-                question_wait::apply_events_in_transaction(&tx, tool, &group.session_id, &[event])
-            {
+            if let Err(error) = question_wait::apply_events_in_transaction(
+                &tx,
+                tool,
+                sid,
+                &[question_wait::QuestionEvent::Clear { ts }],
+            ) {
                 result = Err(error);
                 break;
             }
@@ -2876,26 +2914,43 @@ fn apply_question_event_batch(
             break;
         }
         cleared
-            .entry(group.session_id.clone())
-            .and_modify(|ts: &mut i64| *ts = (*ts).max(group.latest.ts))
-            .or_insert(group.latest.ts);
+            .entry(sid.to_string())
+            .and_modify(|old: &mut i64| *old = (*old).max(ts))
+            .or_insert(ts);
+    }
+    // spool 文件仅在整批提交后删；原生 Clear 无文件。
+    for group in &groups {
         applied_files.extend(group.files.iter().cloned());
     }
 
+    // ② Mark 按事件 ts 升序；用 `ts <= clear.ts` 的有界 DELETE 保护已落库的较新行。
+    //    同一会话的 Clear/Mark 同秒 = 无法证明先后 → **保守抑制 Mark**（不写库、
+    //    不进内存镜像、spool 保留），等下一轮更晚事件再入账。
     if result.is_ok() {
-        // Mark 必须晚于本轮 Clear 的 ts 才允许落库；按事件 ts 升序应用，与 Clear
-        // 一起构成可证事件序。结果按输入下标回填，供内存镜像只接收真正落库的 Mark。
         let mut mark_order: Vec<usize> = (0..marks.len()).collect();
         mark_order.sort_by_key(|&i| marks[i].ts);
         let mut applied_flags = vec![false; marks.len()];
         for i in mark_order {
             let mark = &marks[i];
+            let same_ts_clear = cleared
+                .get(mark.sid)
+                .is_some_and(|&clear_ts| clear_ts >= mark.ts);
+            if same_ts_clear {
+                // 同 ts 无法定序：保守降级（既有水位判据也会拒绝，这里显式记录）
+                log::debug!(
+                    "Clear/Mark 同秒无法定序，抑制 Mark（sid={}, ts={}）",
+                    mark.sid,
+                    mark.ts
+                );
+                continue;
+            }
             let event = question_wait::QuestionEvent::Mark {
                 ts: mark.ts,
                 summary: "等待回答",
                 payload: mark.payload,
-                // 有未消费 Clear 时换新实例；本轮已 Clear 的会话由行删除+事件序
-                // 保证新实例，无需再强制（否则晚于 Clear 的同内容新卷也会换两次）。
+                // 有未消费 spool Clear 时换新实例；本轮已消费 Clear 的会话由
+                // 有界 DELETE + 事件序保证新实例——旧行若比 Clear 新则**保留**
+                // （同内容新卷），此时不能强制换掉它。
                 force_new_instance: mark.pending_clear && !cleared.contains_key(mark.sid),
             };
             match question_wait::apply_events_in_transaction(&tx, mark.tool, mark.sid, &[event]) {
@@ -3070,6 +3125,7 @@ mod tests {
                 payload,
                 pending_clear: true,
             }],
+            &[],
         );
         assert!(first.ok);
         assert!(!first
@@ -3091,10 +3147,11 @@ mod tests {
                 payload,
                 pending_clear: false,
             }],
+            &[],
         );
         assert!(second.ok);
         assert_eq!(
-            question_wait::clear_watermark_ts_of(&conn, "t9-delayed"),
+            question_wait::clear_watermark_ts_of(&conn, "t9-delayed").unwrap(),
             Some(now - 50)
         );
         assert!(!crate::monitor::hooks::has_pending_clear_for(
@@ -3122,10 +3179,10 @@ mod tests {
         crate::monitor::hook_listener::write_event_file(temp.path(), &clear, now).unwrap();
 
         // 第一轮：无行可删，但 Clear 必须写入持久水位
-        let first = apply_question_event_batch(&conn, temp.path(), &[]);
+        let first = apply_question_event_batch(&conn, temp.path(), &[], &[]);
         assert!(first.ok);
         assert_eq!(
-            question_wait::clear_watermark_ts_of(&conn, "t9-no-row"),
+            question_wait::clear_watermark_ts_of(&conn, "t9-no-row").unwrap(),
             Some(now)
         );
 
@@ -3140,6 +3197,7 @@ mod tests {
                 payload: None,
                 pending_clear: false,
             }],
+            &[],
         );
         assert!(second.ok);
         assert!(!second
@@ -3174,6 +3232,7 @@ mod tests {
                 payload: None,
                 pending_clear: true,
             }],
+            &[],
         );
         assert!(!outcome.ok, "写库失败必须报降级");
         assert!(crate::monitor::hooks::has_pending_clear_for(
@@ -3184,7 +3243,160 @@ mod tests {
             question_wait::mark_ts_of(&conn, "claude", "t9-fail").unwrap(),
             Some(now - 10)
         );
-        assert_eq!(question_wait::clear_watermark_ts_of(&conn, "t9-fail"), None);
+        assert_eq!(
+            question_wait::clear_watermark_ts_of(&conn, "t9-fail").unwrap(),
+            None
+        );
+    }
+
+    /// 复审 Important：hook Clear 无 spool（helper 写失败/延迟读取）时，原生 Clear
+    /// 必须进同一事务删库+推进水位，旧卡不得复活；同批 Mark 按事件序判定。
+    #[test]
+    fn native_hook_clear_without_spool_is_applied_in_transaction() {
+        use crate::database::dao::question_wait;
+        let temp = tempfile::tempdir().unwrap();
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        crate::database::schema::init(&conn);
+        let now = chrono::Utc::now().timestamp();
+        let payload = Some(r#"{"questions":[{"question":"same"}]}"#);
+        question_wait::mark_with_ts(&conn, "claude", "t9-native", now - 10, "", payload, false);
+        let old = question_wait::instance_payload_of(&conn, "claude", "t9-native")
+            .unwrap()
+            .0;
+        assert!(!crate::monitor::hooks::has_pending_clear_for(
+            temp.path(),
+            "t9-native"
+        ));
+
+        // 无 spool：原生 Clear 事件（ts=now）随本批事务落库
+        let outcome = apply_question_event_batch(
+            &conn,
+            temp.path(),
+            &[],
+            &[QuestionClearInput {
+                sid: "t9-native",
+                ts: now,
+            }],
+        );
+        assert!(outcome.ok);
+        assert!(!question_wait::has(&conn, "claude", "t9-native"));
+        assert_eq!(
+            question_wait::clear_watermark_ts_of(&conn, "t9-native").unwrap(),
+            Some(now)
+        );
+
+        // 旧/同秒 Mark 不得复活；更晚的新卷 Mark 才落库且换实例
+        let stale = apply_question_event_batch(
+            &conn,
+            temp.path(),
+            &[QuestionMarkInput {
+                tool: "claude",
+                sid: "t9-native",
+                ts: now,
+                payload,
+                pending_clear: false,
+            }],
+            &[],
+        );
+        assert!(stale.ok);
+        assert!(!stale
+            .applied_marks
+            .contains(&("claude".into(), "t9-native".into())));
+        let fresh = apply_question_event_batch(
+            &conn,
+            temp.path(),
+            &[QuestionMarkInput {
+                tool: "claude",
+                sid: "t9-native",
+                ts: now + 1,
+                payload,
+                pending_clear: false,
+            }],
+            &[],
+        );
+        assert!(fresh
+            .applied_marks
+            .contains(&("claude".into(), "t9-native".into())));
+        let new = question_wait::instance_payload_of(&conn, "claude", "t9-native")
+            .unwrap()
+            .0;
+        assert_ne!(new, old, "原生 Clear 后新卷必须换实例，旧锚失效");
+    }
+
+    /// 复审 Important：同秒 Clear/Mark 无法定序 → 保守抑制 Mark（不写库、不进
+    /// 内存镜像），宁可漏一张卡也不让旧锚复活。
+    #[test]
+    fn same_timestamp_clear_and_mark_is_unorderable_and_suppresses_mark() {
+        use crate::database::dao::question_wait;
+        let temp = tempfile::tempdir().unwrap();
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        crate::database::schema::init(&conn);
+        let now = chrono::Utc::now().timestamp();
+        let outcome = apply_question_event_batch(
+            &conn,
+            temp.path(),
+            &[QuestionMarkInput {
+                tool: "claude",
+                sid: "t9-same-ts",
+                ts: now,
+                payload: Some("{}"),
+                pending_clear: false,
+            }],
+            &[QuestionClearInput {
+                sid: "t9-same-ts",
+                ts: now,
+            }],
+        );
+        assert!(outcome.ok);
+        assert!(!outcome
+            .applied_marks
+            .contains(&("claude".into(), "t9-same-ts".into())));
+        assert!(!question_wait::has(&conn, "claude", "t9-same-ts"));
+        assert_eq!(
+            question_wait::clear_watermark_ts_of(&conn, "t9-same-ts").unwrap(),
+            Some(now)
+        );
+    }
+
+    /// 复审 Important：水位表读取失败（表被 rename）→ 不得吞成「从未 Clear」
+    /// 放行 Mark；整批必须保守降级、spool 保留。
+    #[test]
+    fn watermark_read_failure_conservatively_rejects_mark_and_keeps_spool() {
+        use crate::database::dao::question_wait;
+        let temp = tempfile::tempdir().unwrap();
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        crate::database::schema::init(&conn);
+        let now = chrono::Utc::now().timestamp();
+        let clear = crate::monitor::hook_listener::parse_hook_stdin(
+            r#"{"session_id":"t9-bad-read","hook_event_name":"Stop"}"#,
+        )
+        .unwrap();
+        crate::monitor::hook_listener::write_event_file(temp.path(), &clear, now).unwrap();
+        // 直接破坏水位表：读失败必须 Err，而不是 None
+        conn.execute_batch(
+            "ALTER TABLE question_wait_clear_watermarks RENAME TO watermark_hidden;",
+        )
+        .unwrap();
+        assert!(question_wait::clear_watermark_ts_of(&conn, "t9-bad-read").is_err());
+
+        let outcome = apply_question_event_batch(
+            &conn,
+            temp.path(),
+            &[QuestionMarkInput {
+                tool: "claude",
+                sid: "t9-bad-read",
+                ts: now + 1,
+                payload: Some("{}"),
+                pending_clear: true,
+            }],
+            &[],
+        );
+        assert!(!outcome.ok, "水位不可读 ⇒ 事件序不可证 ⇒ 保守降级");
+        assert!(crate::monitor::hooks::has_pending_clear_for(
+            temp.path(),
+            "t9-bad-read"
+        ));
+        assert!(!question_wait::has(&conn, "claude", "t9-bad-read"));
     }
 
     #[test]
@@ -3225,55 +3437,96 @@ mod tests {
         ));
     }
 
+    /// B4 竞态回归（T9 复审改造）：**调用真实 `apply_question_event_batch`**，
+    /// 覆盖「先落较新 Mark → 再到旧 Clear」+ 同内容换卷：旧锚失效、新卷存续。
     #[test]
     fn clear_delete_failure_followed_by_mark_must_not_discard_clear_on_retry() {
+        use crate::database::dao::question_wait;
         let temp = tempfile::tempdir().unwrap();
         let sid = "b4-clear-failed-before-mark";
         let now = chrono::Utc::now().timestamp();
         let conn = rusqlite::Connection::open_in_memory().unwrap();
         crate::database::schema::init(&conn);
         let payload = Some(r#"{"questions":[{"question":"same"}]}"#);
-        crate::database::dao::question_wait::mark(&conn, "claude", sid, now - 1, "", payload);
-        let old_instance =
-            crate::database::dao::question_wait::instance_payload_of(&conn, "claude", sid)
-                .unwrap()
-                .0;
+
+        // ① 旧卷先落库（旧 anchor = old_instance）
+        question_wait::mark_with_ts(&conn, "claude", sid, now - 100, "", payload, false);
+        let old_instance = question_wait::instance_payload_of(&conn, "claude", sid)
+            .unwrap()
+            .0;
+
+        // ② 较新 Mark（同内容换卷）先落库，绑定新实例；Clear spool 尚未被消费
+        let newer = apply_question_event_batch(
+            &conn,
+            temp.path(),
+            &[QuestionMarkInput {
+                tool: "claude",
+                sid,
+                ts: now + 10,
+                payload,
+                pending_clear: true,
+            }],
+            &[],
+        );
+        assert!(newer.ok, "新卷 Mark 必须成功落库");
+        let new_instance = question_wait::instance_payload_of(&conn, "claude", sid)
+            .unwrap()
+            .0;
+        assert_ne!(new_instance, old_instance, "换卷必须生成新实例");
+        // 旧卷 Clear 现在才落入 spool（事件时间早于新卷 Mark）
         let clear = crate::monitor::hook_listener::parse_hook_stdin(&format!(
             r#"{{"session_id":"{sid}","hook_event_name":"Stop"}}"#
         ))
         .unwrap();
-        crate::monitor::hook_listener::write_event_file(temp.path(), &clear, now).unwrap();
-        conn.execute_batch("CREATE TRIGGER reject_clear BEFORE DELETE ON question_wait_marks BEGIN SELECT RAISE(FAIL, 'blocked'); END;").unwrap();
+        crate::monitor::hook_listener::write_event_file(temp.path(), &clear, now - 50).unwrap();
 
-        // 与扫描顺序一致：先尝试消费 Clear，再处理同一扫描的 Mark。
-        let _ = consume_question_clear_spools(&conn, temp.path());
-        assert!(crate::monitor::hooks::has_pending_clear_for(
+        // ③ 消费迟到的旧 Clear：有界 DELETE (ts <= clear.ts) 不得删掉较新 Mark
+        let consumed = apply_question_event_batch(&conn, temp.path(), &[], &[]);
+        assert!(consumed.ok, "旧 Clear 必须成功消费并推进水位");
+        assert_eq!(
+            question_wait::clear_watermark_ts_of(&conn, sid).unwrap(),
+            Some(now - 50)
+        );
+        let current = question_wait::instance_payload_of(&conn, "claude", sid)
+            .expect("较新 Mark 必须存续，不得被迟到的旧 Clear 删掉");
+        assert_eq!(current.0, new_instance, "新卷实例必须保持不变");
+        assert_ne!(current.0, old_instance, "旧锚必须彻底失效");
+        assert!(!crate::monitor::hooks::has_pending_clear_for(
             temp.path(),
             sid
         ));
-        let mut wait_marks = HashMap::new();
-        let mut q_marks = HashMap::new();
-        apply_question_entry_mark_with(
-            &conn,
-            "claude",
-            sid,
-            now + 1,
-            payload,
-            crate::monitor::hooks::has_pending_clear_for(temp.path(), sid),
-            &mut wait_marks,
-            &mut q_marks,
-        );
-        conn.execute_batch("DROP TRIGGER reject_clear;").unwrap();
-        let _ = consume_question_clear_spools(&conn, temp.path());
 
-        let current =
-            crate::database::dao::question_wait::instance_payload_of(&conn, "claude", sid);
-        assert!(
-            crate::monitor::hooks::has_pending_clear_for(temp.path(), sid)
-                || current
-                    .as_ref()
-                    .is_none_or(|(instance, _)| instance != &old_instance),
-            "重试不得丢弃 Clear 并保留旧实例，否则旧 anchor 可再次通过"
+        // ④ 写库失败注入：spool 留存 + 旧行不被半应用改写
+        let fail_sid = "b4-clear-failure-retry";
+        let fail_payload = Some(r#"{"questions":[{"question":"fail"}]}"#);
+        question_wait::mark_with_ts(&conn, "claude", fail_sid, now - 5, "", fail_payload, false);
+        let fail_clear = crate::monitor::hook_listener::parse_hook_stdin(&format!(
+            r#"{{"session_id":"{fail_sid}","hook_event_name":"Stop"}}"#
+        ))
+        .unwrap();
+        crate::monitor::hook_listener::write_event_file(temp.path(), &fail_clear, now).unwrap();
+        conn.execute_batch("CREATE TRIGGER reject_clear BEFORE DELETE ON question_wait_marks BEGIN SELECT RAISE(FAIL, 'blocked'); END;").unwrap();
+        let failed = apply_question_event_batch(
+            &conn,
+            temp.path(),
+            &[QuestionMarkInput {
+                tool: "claude",
+                sid: fail_sid,
+                ts: now + 1,
+                payload: fail_payload,
+                pending_clear: true,
+            }],
+            &[],
+        );
+        assert!(!failed.ok, "写库失败必须降级");
+        assert!(crate::monitor::hooks::has_pending_clear_for(
+            temp.path(),
+            fail_sid
+        ));
+        assert_eq!(
+            question_wait::mark_ts_of(&conn, "claude", fail_sid).unwrap(),
+            Some(now - 5),
+            "失败不得改写旧实例时间戳"
         );
     }
 
