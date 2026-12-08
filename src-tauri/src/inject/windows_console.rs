@@ -1009,17 +1009,36 @@ pub(crate) fn inject_key_spec_deadline(
     spec: &FamilySpec,
     outer_deadline: Option<Instant>,
 ) -> Result<(), String> {
-    inject_key_spec_core(pid, key, spec, outer_deadline).map(|_| ())
+    // 本入口不消费写入事实；探针只用于 paced_write_tracked 的既有语义。
+    let attempted = std::cell::Cell::new(false);
+    inject_key_spec_core(pid, key, spec, outer_deadline, &attempted).map(|_| ())
 }
 
 /// 按键路径的写入/复位分离版（切档端点 catch，避免把「已发键」压成未发送）。
+///
+/// **结构化写入事实**（P1 复审）：错误路径不靠调用方按错误码白名单猜，而是由本层
+/// 直接给出 [`super::engine::InjectWriteFact`]——
+/// - `NotWritten`：写键之前就失败（域校验/黑名单/取锁超时/目标解析/附加/起始
+///   释放/探测复位），或写键函数在被调用前已是零事件（`paced_write_tracked`
+///   的 `attempted` 从未置位）；
+/// - `MayHaveWritten`：已实际写入过至少一个输入事件（含部分写后失败）。
 pub(crate) fn inject_key_spec_release(
     pid: u32,
     key: &str,
     spec: &FamilySpec,
     outer_deadline: Option<Instant>,
-) -> Result<Option<u32>, String> {
-    inject_key_spec_core(pid, key, spec, outer_deadline)
+) -> Result<Option<u32>, super::engine::InjectFailure> {
+    let attempted = std::cell::Cell::new(false);
+    inject_key_spec_core(pid, key, spec, outer_deadline, &attempted).map_err(|message| {
+        super::engine::InjectFailure {
+            message,
+            fact: if attempted.get() {
+                super::engine::InjectWriteFact::MayHaveWritten
+            } else {
+                super::engine::InjectWriteFact::NotWritten
+            },
+        }
+    })
 }
 
 fn inject_key_spec_core(
@@ -1027,6 +1046,7 @@ fn inject_key_spec_core(
     key: &str,
     spec: &FamilySpec,
     outer_deadline: Option<Instant>,
+    attempted: &std::cell::Cell<bool>,
 ) -> Result<Option<u32>, String> {
     // 键黑名单（批次戊 E1⑤，裁19）：先于域校验——ctrl+c 无论域内域外一律拒绝
     // （opencode 按下即退出应用；单点拒绝防日后域扩展回归）。
@@ -1046,8 +1066,11 @@ fn inject_key_spec_core(
     // 键事件 ≤ 8 条；外层截止早于本地预算时必须采用外层截止。
     let local_deadline = Instant::now() + Duration::from_millis(families::BASE_BUDGET_MS);
     let deadline = outer_deadline.map_or(local_deadline, |outer| outer.min(local_deadline));
+    // 写入事实探针：整个 inject_via（含目标解析/附加/探测复位）都可能失败，
+    // 只有 paced_write_tracked 真正尝试写事件时才置位 —— 探测复位失败发生在
+    // 写之前，必须如实归为 NotWritten。
     inject_via(pid, move |handle| {
-        paced_write(handle, &records, false, deadline)?;
+        paced_write_tracked(handle, &records, false, deadline, attempted)?;
         Ok(())
     })
     .map(|(_, release)| release)

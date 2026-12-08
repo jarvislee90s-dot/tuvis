@@ -2967,13 +2967,16 @@ pub fn menu_key_write_stage(
 /// 失败必须保留「可能已写」事实并按 [`WriteStage::FinalUncertain`] 上报——
 /// 不能留 `selected`（两个入口会按 uncommitted 用旧档解锁），也不能谎报零写。
 ///
-/// 返回 `None` = 明确零写（`definitely_unsent` 错误码）或非最终确认失败——
-/// 调用方保持既有语义（可重试 / 不再追加写入事实）。
+/// 是否已写**只信平台层结构化事实**（[`InjectWriteFact`]），不按错误码/文案
+/// 白名单推断：写键之前的探测复位失败 = `NotWritten`（明确零写，可重试）。
+///
+/// 返回 `None` = 平台明确零写或非最终确认失败——调用方保持既有语义。
 pub fn failed_key_write_stage(
     final_role: bool,
-    definitely_unsent: bool,
+    fact: crate::inject::engine::InjectWriteFact,
 ) -> Option<crate::inject::queue::WriteStage> {
-    if final_role && !definitely_unsent {
+    use crate::inject::engine::InjectWriteFact;
+    if final_role && fact == InjectWriteFact::MayHaveWritten {
         Some(crate::inject::queue::WriteStage::FinalUncertain)
     } else {
         None
@@ -7834,14 +7837,21 @@ mod tests {
         assert_eq!(menu_key_write_stage("4", true, false), WriteStage::FinalKey);
         assert_eq!(menu_key_write_stage("1", true, false), WriteStage::FinalKey);
         // 最终确认键底层部分写：保留可能写事实，阶段 = final_uncertain（提交未知）
+        use crate::inject::engine::InjectWriteFact;
         assert_eq!(
-            failed_key_write_stage(true, false),
+            failed_key_write_stage(true, InjectWriteFact::MayHaveWritten),
             Some(WriteStage::FinalUncertain)
         );
-        // 明确零写（definitely_unsent）= 不追加写入事实，保持可重试
-        assert_eq!(failed_key_write_stage(true, true), None);
+        // 平台明确零写（写键前探测复位失败/未开始）= 不追加写入事实，保持可重试
+        assert_eq!(
+            failed_key_write_stage(true, InjectWriteFact::NotWritten),
+            None
+        );
         // 非最终确认失败：不升级成最终键事实
-        assert_eq!(failed_key_write_stage(false, false), None);
+        assert_eq!(
+            failed_key_write_stage(false, InjectWriteFact::MayHaveWritten),
+            None
+        );
 
         // kimi 闭环：方向/空格 = 导航（未提交）；enter = 最终确认
         assert_eq!(
