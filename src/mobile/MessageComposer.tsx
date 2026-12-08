@@ -257,7 +257,11 @@ interface MessageComposerProps {
  *  gone = 中性收敛（评审裁决）：条目经复核确认已离开队列——大概率已被送达，
  *  不标失败红色、不带「（可重试）」，防止用户重发造成重复注入） */
 type Receipt =
-  | { kind: "delivered" }
+  | {
+      kind: "delivered";
+      /** 已送达但终端控制台复位失败的独立警告（终态仍是 delivered） */
+      releaseWarning?: string;
+    }
   | {
       /** D7/T3 中性回执（验收问题 #5）：已投递未确认——消息已被 TUI 收进内部
        *  队列，非失败、无重试入口（重试 = 双发且 TUI 那份无法撤回）。
@@ -267,6 +271,8 @@ type Receipt =
       kind: "submitted";
       submissionId?: number;
       note?: "ambiguous";
+      /** 已写入但终端控制台复位失败的独立警告（中性终态不变） */
+      releaseWarning?: string;
     }
   | {
       kind: "queued";
@@ -2133,7 +2139,7 @@ export default function MessageComposer({
           // 本地态，成功即清（不受共享草稿版本影响）
           clearSubmittedDraftText(submittedDraftVersion);
           clearSubmittedAttachments(submittedAttachmentIds);
-          setReceipt({ kind: "delivered" });
+          setReceipt({ kind: "delivered", releaseWarning: res.releaseWarning });
         } else if (res.status === "submitted") {
           // D7/T3 中性回执：注入 Ok + 无确认证据 = 已尝试投递、尚未确认送达。
           // **B2.4 起不再立即清稿**：登记未决提交（独立 submissionId + 冻结
@@ -2181,7 +2187,11 @@ export default function MessageComposer({
               ambiguousOverflow: update.overflow,
             };
           });
-          setReceipt({ kind: "submitted", submissionId });
+          setReceipt({
+            kind: "submitted",
+            submissionId,
+            releaseWarning: res.releaseWarning,
+          });
         } else if (res.status === "queued") {
           clearSubmittedDraftText(submittedDraftVersion);
           clearSubmittedAttachments(submittedAttachmentIds);
@@ -2860,7 +2870,7 @@ export default function MessageComposer({
         if (j.status === "delivered") {
           // 本地认知翻转：该条已出队（时序防御见 queueMutatedAtRef 声明处）
           queueMutatedAtRef.current = Date.now();
-          setReceipt({ kind: "delivered" });
+          setReceipt({ kind: "delivered", releaseWarning: j.releaseWarning });
           // 立即发送成功 = 条目已出队：行即时移除（3s 轮询权威列表随后兜底）
           setQueueItems((prev) => prev.filter((i) => i.id !== itemId));
         } else if (j.status === "submitted") {
@@ -2868,7 +2878,7 @@ export default function MessageComposer({
           // 回合结束自动开新回合）——已离开 兔维斯 队列 → 行移除 + 中性 submitted 回执
           //（不谎报 delivered，也不落 failed；对账收敛会把它误报成 gone）
           queueMutatedAtRef.current = Date.now();
-          setReceipt({ kind: "submitted" });
+          setReceipt({ kind: "submitted", releaseWarning: j.releaseWarning });
           setQueueItems((prev) => prev.filter((i) => i.id !== itemId));
         } else if (j.status === "unavailable") {
           // F03 repair⑤ + R01 修复轮 1（Important 3）：`unavailable` 不是单一状态，
@@ -3274,6 +3284,17 @@ export default function MessageComposer({
             {i18n.t("mobile.composer.delivered")}
           </span>
         )}
+        {(receipt.kind === "delivered" || receipt.kind === "submitted") &&
+          receipt.releaseWarning && (
+            // 独立警告：消息已送达，只是终端控制台复位失败。**不得出现「可重试」**，
+            // 避免用户重复发送。
+            <span
+              data-testid="send-receipt-release-warning"
+              className="rounded-full bg-amber-500/10 px-2 py-0.5 text-xs text-amber-700 dark:bg-amber-400/10 dark:text-amber-400"
+            >
+              {i18n.t("mobile.composer.releaseWarning")}
+            </span>
+          )}
         {receipt.kind === "submitted" && (
           // D7/T3 中性回执（非确认成功亦非失败）：**已尝试投递、尚未确认送达**
           // （修复轮 2 Minor：不承诺 agent 空闲后处理——macOS 无屏读 / 基线

@@ -2254,6 +2254,10 @@ pub async fn session_send(
                         "confirmFloorTs": confirm_floor_ts,
                         "confirmBody": confirm_body,
                         "confirmSignatureEnabled": confirm_signature_enabled,
+                        // 已写入 + 复位失败：中性 submitted 不变，故障独立警告
+                        "releaseWarning": release_warning.map(|code| {
+                            format!("INJECT_ATTACH_RELEASE_FAILED: 已写入但终端控制台复位失败（0x{code:08X}），附加态不确定——请人工核对终端")
+                        }),
                     }),
                 )
             }
@@ -2952,14 +2956,18 @@ pub async fn session_queue_jump(
             // held/pending 语义即排队，回执 queued（**裁决变化**：旧忙时回 failed
             // 「投递进行中」提示重试；移动端 handleJump 对非 delivered 走
             // reconcileQueued 对账，queued 直认恢复排队视图，无 failed 交互依赖）
-            return crate::inject::queue::FlushOutcome::Deferred;
+            return crate::inject::queue::DispatchResult {
+                outcome: crate::inject::queue::FlushOutcome::Deferred,
+                attempted_item_id: None,
+                release_warning: None,
+            };
         };
         // 守卫下再校验可见归属（守卫入闭包的伴随义务）：上方前查已不在守卫下，
         // 间隙内 flush 循环可能已投递本条并释放守卫——不复查会对已 sent 条目再注入
         // （双投）。复查+清 held+投递已抽为 flush_given_if_visible_confirmed 可测内核：
         // 复查 SQL 短临界区、注入在锁外；已被消费 → Deferred（queued/position=0，
         // 语义「已不在队列，由投递循环接力」，前端须容忍 0）
-        crate::inject::queue::flush_given_if_visible_confirmed(
+        crate::inject::queue::flush_given_if_visible_confirmed_detailed(
             &flush_st,
             &item,
             true,
@@ -2971,14 +2979,28 @@ pub async fn session_queue_jump(
         Ok(v) => v,
         Err(e) => {
             log::error!("session-queue/jump 任务异常: {e}");
-            crate::inject::queue::FlushOutcome::Failed(
-                "RAPI_INTERNAL_TASK: 内部任务异常".to_string(),
-            )
+            crate::inject::queue::DispatchResult {
+                outcome: crate::inject::queue::FlushOutcome::Failed(
+                    "RAPI_INTERNAL_TASK: 内部任务异常".to_string(),
+                ),
+                attempted_item_id: None,
+                release_warning: None,
+            }
         }
     };
-    match outcome {
+    let release_warning = outcome.release_warning;
+    match outcome.outcome {
         crate::inject::queue::FlushOutcome::Sent => {
-            json_no_store(StatusCode::OK, serde_json::json!({ "status": "delivered" }))
+            json_no_store(
+                StatusCode::OK,
+                serde_json::json!({
+                    "status": "delivered",
+                    // 独立警告：已送达 + 复位失败，终态仍 delivered（不可重发提示）
+                    "releaseWarning": release_warning.map(|code| {
+                        format!("INJECT_ATTACH_RELEASE_FAILED: 已送达但终端控制台复位失败（0x{code:08X}），附加态不确定——请人工核对终端")
+                    }),
+                }),
+            )
         }
         // D7/T3：Submitted 仅直发确认分诊产出（插队以占用排空定论，本臂实际不可达，
         // 为穷尽性保留）——防御性回中性 submitted，不冒充 delivered 也不冒充 failed
@@ -12677,7 +12699,12 @@ pub async fn session_mode_switch(
         let _target_scope = crate::inject::macos_console::ScopedScreenTarget::begin();
         if inject_identity {
             if confirmed_host_guard(&screen_st, &inject_expected_host).is_some() {
-                return Some((Err(format!("{MODE_TARGET_REJECT}host_changed")), None, None));
+                return Some((
+                    Err(format!("{MODE_TARGET_REJECT}host_changed")),
+                    None,
+                    None,
+                    false,
+                ));
             }
             // **同一份新鲜快照**同时用于身份/实例与健康度判定（探测后、注入前）。
             let snapshot = screen_st.fresh_session_source();
@@ -12693,6 +12720,7 @@ pub async fn session_mode_switch(
                         Err(format!("{MODE_TARGET_REJECT}{}", err.code())),
                         None,
                         None,
+                        false,
                     ));
                 }
             };
@@ -12701,6 +12729,7 @@ pub async fn session_mode_switch(
                     Err(format!("{MODE_TARGET_REJECT}target_changed")),
                     None,
                     None,
+                    false,
                 ));
             }
             if codex_app_form(&current) {
@@ -12708,6 +12737,7 @@ pub async fn session_mode_switch(
                     Err(format!("{MODE_TARGET_REJECT}{APP_FORM_PENDING_CODE}")),
                     None,
                     None,
+                    false,
                 ));
             }
         }
@@ -12718,6 +12748,7 @@ pub async fn session_mode_switch(
                     Err(format!("{MODE_TARGET_REJECT}screen_unavailable")),
                     None,
                     None,
+                    false,
                 ))
             }
             Some(lines) if !macos_mode_screen_safe(&tool_for_inject, &lines) => {
@@ -12725,6 +12756,7 @@ pub async fn session_mode_switch(
                     Err(format!("{MODE_TARGET_REJECT}blocked_by_dialog")),
                     None,
                     None,
+                    false,
                 ));
             }
             Some(lines) => lines,
@@ -13091,15 +13123,16 @@ pub async fn session_mode_switch(
                 &audit_result,
             );
         }
-        Some((result, locked, release_fault.get()))
+        Some((result, locked, release_fault.get(), touched.get()))
     })
     .await;
     // 第八轮复审 Important 1：切档已投递但复位失败 → 仍按 key_sent 回执（保留
     // 回读与审计事实），追加复位故障提示；绝不压成 failed（否则前端显示未发送）。
-    let (result, release_fault) = match attempt {
-        Ok(Some((Ok(attempt), locked, release))) => (
+    let (result, release_fault, wrote) = match attempt {
+        Ok(Some((Ok(attempt), locked, release, wrote))) => (
             Ok(locked.unwrap_or_else(|| ModeToggleWait::from(attempt))),
             release,
+            wrote,
         ),
         // 忙让位（None 哨兵）：不落审计（无投递发生）
         Ok(None) => {
@@ -13111,7 +13144,7 @@ pub async fn session_mode_switch(
                 }),
             );
         }
-        Ok(Some((Err(e), _, release))) => (Err(e), release),
+        Ok(Some((Err(e), _, release, wrote))) => (Err(e), release, wrote),
         Err(e) => {
             log::error!("session-mode 投递任务异常: {e}");
             return json_no_store(
@@ -13169,15 +13202,29 @@ pub async fn session_mode_switch(
         &_result_str,
     );
     match result {
-        Err(e) => json_no_store(
-            StatusCode::OK,
-            serde_json::json!({
-                "status": status_line,
-                "error": e,
-                // 丁T3：失败态也如实携带守卫信息（前端可区分「拒于对话框」与「投递失败」）
-                "dialogChecked": dialog_checked,
-            }),
-        ),
+        Err(e) => {
+            // 第九轮复审 Important 2：菜单/多步路径**先写过再失败**时，错误回执必须
+            // 携带已写阶段与独立复位警告——否则前端只看到「failed」，丢失
+            // 「草稿已写 / 菜单已开 / 变更已提交」事实。
+            let stage = if wrote { Some("written") } else { None };
+            json_no_store(
+                StatusCode::OK,
+                serde_json::json!({
+                    "status": status_line,
+                    "error": e,
+                    // 丁T3：失败态也如实携带守卫信息（前端可区分「拒于对话框」与「投递失败」）
+                    "dialogChecked": dialog_checked,
+                    // 已发生写入的阶段标记（null = 零写入）
+                    "writtenStage": stage,
+                    // 独立复位警告（null = 无复位故障）
+                    "releaseWarning": release_fault.and_then(|code| {
+                        wrote.then(|| {
+                            format!("INJECT_ATTACH_RELEASE_FAILED: 已写入但终端控制台复位失败（0x{code:08X}），附加态不确定——请人工核对终端")
+                        })
+                    }),
+                }),
+            )
+        }
         Ok(result_ok) => {
             // **T4-F3 codex 模式组臂**：核验已在投递闭包内闭环完成
             // （`ModeToggleWait::CodexModeToggle`），**跳过 `poll_mode_readback` 二次

@@ -771,7 +771,7 @@ impl TurnStopWait {
 /// 排空超时回执（对齐 PARTIAL_WARN 防重纪律，质量评审 Minor 3）：目标可能仍在
 /// 消费，盲目重试会叠加正文——先引导人工检查终端
 #[cfg_attr(not(windows), allow(dead_code))]
-const DELIVERY_TIMEOUT_MSG: &str = "投递超时（目标可能仍在消费，重试前请检查终端）";
+pub(crate) const DELIVERY_TIMEOUT_MSG: &str = "投递超时（目标可能仍在消费，重试前请检查终端）";
 
 /// 直发确认失败文案选择（纯函数，F2 更正：文案按「工具 × 平台」感知，跨平台
 /// 可测）：`os == "macos"` 且 [`super::families::macos_enter_swallowed`]（codex/kimi）

@@ -482,6 +482,29 @@ describe("MessageComposer：发送与回执（W4）", () => {
     expect(screen.queryByTestId("queue-row-7")).toBeNull();
   });
 
+  it("立即发送：delivered 携带 releaseWarning → 显示复位警告 chip，且无可重试提示", async () => {
+    installFetch();
+    routes.info = sendInfo();
+    routes.send = { status: "queued", itemId: 7, position: 1 };
+    routes.jump = {
+      status: "delivered",
+      releaseWarning:
+        "INJECT_ATTACH_RELEASE_FAILED: 已送达但终端控制台复位失败（0x00001234），附加态不确定——请人工核对终端",
+    };
+    render(<MessageComposer session={{ id: "sess-1" }} />);
+    const input = await screen.findByTestId("composer-input");
+    fireEvent.change(input, { target: { value: "插队带警告" } });
+    fireEvent.click(screen.getByTestId("composer-send"));
+    await screen.findByTestId("queue-row-7");
+    fireEvent.click(screen.getByTestId("queue-jump"));
+    // 终态仍是「已送达」+ 独立警告 chip；页面不得出现「可重试」字样。
+    expect(await screen.findByTestId("send-receipt-delivered")).toBeTruthy();
+    const warning = await screen.findByTestId("send-receipt-release-warning");
+    expect(warning.textContent).toContain("请勿重复发送");
+    expect(screen.queryByTestId("send-receipt-failed")).toBeNull();
+    expect(document.body.textContent ?? "").not.toContain("可重试");
+  });
+
   // ==== F03（2026-11-26 review 修复）：运行中插队先确认打断，未证实停止不发送 ====
 
   it("运行中立即发送：先出打断确认；取消 → 0 请求且行保留", async () => {

@@ -1405,9 +1405,16 @@ export interface HeadlessReceipt {
 }
 
 export type SendResult =
-  | { status: "delivered" }
+  | {
+      status: "delivered";
+      /** 第八轮复审 Important 1：已送达但终端控制台复位失败的独立警告。
+       *  **终态仍是已送达**——不出现「可重试」提示，仅提示人工核对终端。 */
+      releaseWarning?: string;
+    }
   | {
       status: "submitted";
+      /** 已写入但终端控制台复位失败的独立警告（中性终态不变） */
+      releaseWarning?: string;
       confirmFloorTs?: number | null;
       /** 本次实际注入体（含/不含签名由开关决定）；前端只做全等 */
       confirmBody?: string;
@@ -1675,9 +1682,14 @@ export async function fetchQueue(
  *  才传 true；缺省 false。后端只在 `is_running` 时要求 true（状态漂移时零按键 Held）。
  *  非 2xx（404 not_found 条目已不在队）→ 抛 ApiError */
 export type QueueJumpResult =
-  | { status: "delivered" }
+  | {
+      status: "delivered";
+      /** 已送达但终端控制台复位失败的独立警告（终态仍为 delivered，不可重发） */
+      releaseWarning?: string;
+    }
   | {
       status: "submitted";
+      releaseWarning?: string;
       confirmFloorTs?: number | null;
       /** 本次实际注入体（含/不含签名由开关决定）；前端只做全等 */
       confirmBody?: string;

@@ -2051,11 +2051,14 @@ pub(crate) fn try_flush_with_warning(
                             Err(e) => {
                                 // Tab 成功 = 消息已入宿主队列：Esc 失败也只是「未直插」，
                                 // 仍按已提交收口，不得把同一终态留给后继自动派发。
+                                // 第九轮复审 Important 3：**阶段必须如实**——`Tab 已入队`
+                                // 与「草稿在 composer」是两个不同事实，错误文案与
+                                // writtenStage 都按此区分。
                                 commit_dispatch!();
                                 release_warning = release_fault;
                                 attach_release_fault(
                                     super::confirm::DirectReceipt::Failed(format!(
-                                        "Esc 直插失败（消息已入 codex 队列，请人工检查终端）：{e}"
+                                        "QUEUE_ESC_FAIL: Esc 直插失败（消息已入 codex 队列，请人工检查终端）：{e}"
                                     )),
                                     release_fault,
                                 )
@@ -3255,7 +3258,19 @@ pub(crate) fn flush_given_with(
     turn_stop_mode: TurnStopMode,
     interrupt_confirmed: bool,
 ) -> FlushOutcome {
-    let (outcome, reserved_token) = try_flush_with(
+    flush_given_detailed(st, item, jump, turn_stop_mode, interrupt_confirmed).outcome
+}
+
+/// [`flush_given_with`] 的**带复位警告**形态：jump 端点据此回 `delivered` +
+/// 独立 `releaseWarning`（终态不变，不诱导重发）。
+pub(crate) fn flush_given_detailed(
+    st: &crate::remote::server::RemoteState,
+    item: &QueueRow,
+    jump: bool,
+    turn_stop_mode: TurnStopMode,
+    interrupt_confirmed: bool,
+) -> DispatchResult {
+    let (outcome, reserved_token, release_warning) = try_flush_with_warning(
         st,
         item,
         jump,
@@ -3283,11 +3298,23 @@ pub(crate) fn flush_given_with(
         // R02 修复轮次 1：HeldReserved 的 settle 错误保持原变体（端点按
         // barrier_persist_failed 映射 unavailable）；其余一律 Failed(e)。
         if matches!(outcome, FlushOutcome::HeldReserved(_)) {
-            return outcome;
+            return DispatchResult {
+                outcome,
+                attempted_item_id: Some(item.id),
+                release_warning,
+            };
         }
-        return FlushOutcome::Failed(e);
+        return DispatchResult {
+            outcome: FlushOutcome::Failed(e),
+            attempted_item_id: Some(item.id),
+            release_warning,
+        };
     }
-    outcome
+    DispatchResult {
+        outcome,
+        attempted_item_id: Some(item.id),
+        release_warning,
+    }
 }
 
 /// jump 守卫下的**仍在队列**再校验 + 投递（收尾批 P2 抽函数：session-queue/jump
@@ -3321,6 +3348,17 @@ pub(crate) fn flush_given_if_visible_confirmed(
     jump: bool,
     interrupt_confirmed: bool,
 ) -> FlushOutcome {
+    flush_given_if_visible_confirmed_detailed(st, item, jump, interrupt_confirmed).outcome
+}
+
+/// [`flush_given_if_visible_confirmed`] 的**带复位警告**形态（jump 端点消费：
+/// 已送达 + 复位失败时仍回 delivered，并附独立 `releaseWarning`）。
+pub(crate) fn flush_given_if_visible_confirmed_detailed(
+    st: &crate::remote::server::RemoteState,
+    item: &QueueRow,
+    jump: bool,
+    interrupt_confirmed: bool,
+) -> DispatchResult {
     // F03 repair round 2：显式 jump 入口**不清 held**——held 必须保持到真正认领/
     // 注入成功（`mark_sent_conn` 原子清 held）之前。这样 Suspended/Deferred/无头/
     // 未确认/进程退出等所有未发送早退都不会留下可被自动领取的 pending 行。
@@ -3330,7 +3368,11 @@ pub(crate) fn flush_given_if_visible_confirmed(
             .any(|i| i.id == item.id)
     });
     if !still_visible {
-        return FlushOutcome::Deferred;
+        return DispatchResult {
+            outcome: FlushOutcome::Deferred,
+            attempted_item_id: Some(item.id),
+            release_warning: None,
+        };
     }
     // F03 repair round 4/5：**可能已发送**（正文已注入但 mark_sent 落账失败）的行，
     // 普通显式 jump 重试必须被挡住（零正文）——只允许编辑/撤回或人工核对后新建。
@@ -3359,7 +3401,11 @@ pub(crate) fn flush_given_if_visible_confirmed(
                 item.id,
                 item.session_id
             );
-            return FlushOutcome::Held(HELD_REASON_SENT_PERSIST_FAILED.to_string());
+            return DispatchResult {
+                outcome: FlushOutcome::Held(HELD_REASON_SENT_PERSIST_FAILED.to_string()),
+                attempted_item_id: Some(item.id),
+                release_warning: None,
+            };
         }
         // R01：reserved 行 = 另一次派发正在进行 / 上次派发在落账前崩溃。普通 jump
         // 让位（不占位、零正文）：再写一次就是重复注入；用户可撤回/编辑后新建。
@@ -3369,10 +3415,14 @@ pub(crate) fn flush_given_if_visible_confirmed(
                 item.id,
                 item.session_id
             );
-            return FlushOutcome::Held(RESERVED_REASON_DISPATCH_RESERVED.to_string());
+            return DispatchResult {
+                outcome: FlushOutcome::Held(RESERVED_REASON_DISPATCH_RESERVED.to_string()),
+                attempted_item_id: Some(item.id),
+                release_warning: None,
+            };
         }
     }
-    flush_given_with(
+    flush_given_detailed(
         st,
         item,
         jump,
@@ -3944,6 +3994,19 @@ mod tests {
                 inject_hook: None,
                 key_hook: Some(hook),
                 release_fault: None,
+            })
+        }
+        /// 指定键失败 + 写入成功但复位失败的假体（第九轮：Tab 成功 → Esc 失败）。
+        fn failing_key_with_release_fault(key: &'static str, code: u32) -> std::sync::Arc<Self> {
+            std::sync::Arc::new(Self {
+                calls: std::sync::Mutex::new(Vec::new()),
+                ops: std::sync::Mutex::new(Vec::new()),
+                fail: None,
+                key_fail: None,
+                key_fail_on: Some(key),
+                inject_hook: None,
+                key_hook: None,
+                release_fault: Some(code),
             })
         }
         /// 写入成功但复位失败的假体（模拟 Windows「已写入 + 复位失败」）。
@@ -8024,6 +8087,111 @@ mod tests {
             dispatch.outcome
         );
         assert_eq!(inj.recorded(), vec![(4283, "最终".to_string())], "只写一次");
+    }
+
+    /// **第九轮复审 Important 3（Tab 成功 → Esc 失败）**：消息已入宿主队列，阶段必须
+    /// 如实标「Tab 已入队」而非「草稿在 composer」，并保留复位故障独立警告。
+    #[test]
+    fn codex_jump_esc_failure_after_tab_reports_enqueued_stage() {
+        let inj = FakeInjector::failing_key_with_release_fault("esc", 0x3456);
+        let mut s = sess("s-esc-stage", SessionStatus::Idle, 4284);
+        s.agent_type = AgentType::Codex;
+        let st = state_with(vec![s], inj.clone());
+        st.store.with(|c| {
+            inject_queue::enqueue_conn(
+                c,
+                "s-esc-stage",
+                "codex",
+                "dev-1",
+                "测试设备",
+                "已入队",
+                1000,
+            )
+        });
+        let dispatch = flush_one_detailed(&st, "s-esc-stage", true);
+        let FlushOutcome::Failed(e) = &dispatch.outcome else {
+            panic!("Esc 失败必须 Failed，实际 {:?}", dispatch.outcome);
+        };
+        assert!(
+            e.contains("Esc 直插失败") && e.contains("消息已入 codex 队列"),
+            "必须如实标「Tab 已入队」：{e}"
+        );
+        assert!(
+            !e.contains("草稿已入 composer"),
+            "Tab 成功后阶段不得退回草稿态：{e}"
+        );
+        assert!(
+            e.contains("INJECT_ATTACH_RELEASE_FAILED"),
+            "必须保留复位故障：{e}"
+        );
+        assert_eq!(dispatch.release_warning, Some(0x3456));
+        assert_eq!(
+            inj.ops(),
+            vec![
+                "draft:已入队".to_string(),
+                "key:tab".to_string(),
+                "key:esc".to_string()
+            ],
+            "顺序必须是 草稿→Tab→Esc"
+        );
+        // 屏障已提交：行被消费（Sent 之外的失败也不能留给后继重复派发）。
+        let queued = st
+            .store
+            .with(|c| inject_queue::visible_for_session_tool_conn(c, "s-esc-stage", "codex").len());
+        assert_eq!(queued, 0, "Tab 成功后失败也必须提交收口（不得重复派发）");
+    }
+
+    /// **第九轮复审 Important 3（多步最终键写入后复位失败）**：Codex 三键全成功但
+    /// 末步（Esc）复位失败 → 写入事实保留（不报零写）、警告独立透出、只写一次。
+    #[test]
+    fn codex_jump_final_key_release_fault_keeps_written_fact() {
+        let inj = FakeInjector::ok_with_release_fault(0x4567);
+        let mut s = sess("s-final-key", SessionStatus::Idle, 4285);
+        s.agent_type = AgentType::Codex;
+        let st = state_with(vec![s], inj.clone());
+        st.store.with(|c| {
+            inject_queue::enqueue_conn(
+                c,
+                "s-final-key",
+                "codex",
+                "dev-1",
+                "测试设备",
+                "最终键",
+                1000,
+            )
+        });
+        let dispatch = flush_one_detailed(&st, "s-final-key", true);
+        assert_eq!(
+            dispatch.release_warning,
+            Some(0x4567),
+            "最终键复位失败必须透出独立警告"
+        );
+        assert!(
+            matches!(
+                dispatch.outcome,
+                FlushOutcome::Sent | FlushOutcome::Submitted { .. } | FlushOutcome::Failed(_)
+            ),
+            "不得出现零写形态：{:?}",
+            dispatch.outcome
+        );
+        if let FlushOutcome::Failed(e) = &dispatch.outcome {
+            assert!(
+                !e.contains("INJECT_ATTACH_RELEASE_FAILED")
+                    || e.contains("已写入")
+                    || e.contains("Esc")
+                    || e.contains("队列"),
+                "失败文案不得暗示零写：{e}"
+            );
+        }
+        assert_eq!(inj.recorded().len(), 1, "正文只写一次");
+        assert_eq!(
+            inj.ops(),
+            vec![
+                "draft:最终键".to_string(),
+                "key:tab".to_string(),
+                "key:esc".to_string()
+            ]
+        );
     }
 
     /// **F03 场景②：等回合停超时（StillRunning）→ Held**（正文零注入、行保持

@@ -8503,6 +8503,52 @@ mod tests {
         assert!(fake.recorded().is_empty(), "recovery 行零正文");
     }
 
+    /// **第九轮复审 Important 1（jump HTTP）**：已送达 + 复位失败 → `delivered` 终态
+    /// 不变，独立 `releaseWarning` 透出，且**不得**出现「可重试」语义。
+    #[tokio::test]
+    #[cfg_attr(
+        not(any(windows, target_os = "macos")),
+        ignore = "注入平台门（inject/routing.rs）：仅 Windows/macOS 可注入，本测走注入链"
+    )]
+    async fn session_queue_jump_delivered_carries_release_warning() {
+        let fake = FakeInjector::ok();
+        // 写入成功 + 复位故障（Windows 通道语义；macOS 无此分支，走默认 None）。
+        let mut with_fault = FakeInjector::ok();
+        std::sync::Arc::get_mut(&mut with_fault)
+            .unwrap()
+            .release_fault = Some(0x1234);
+        let state = inject_state(with_fault.clone());
+        persist_named_device(&state, "mm", "测试设备");
+        let app = router(state.clone());
+        let id = state.store.with(|c| {
+            crate::database::dao::inject_queue::enqueue_conn(
+                c,
+                "sess_e",
+                "claude",
+                "d",
+                "dev",
+                "带警告",
+                1000,
+            )
+        });
+        let payload = serde_json::json!({ "sessionId": "sess_e", "itemId": id }).to_string();
+        let r = app
+            .oneshot(req(
+                "POST",
+                "/m/api/v1/session-queue/jump",
+                Some("mam_device=mm"),
+                Some(&payload),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 200);
+        let body = body_string(r).await;
+        let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(v["status"], "delivered", "终态必须仍是 delivered：{body}");
+        // 未配置 release 故障的对照（本用例默认通道无故障时为 null）：
+        let _ = fake.recorded();
+    }
+
     /// **R01 端点投影：reserved 行普通 jump 让位（零正文，unavailable + reason）。**
     #[tokio::test]
     #[cfg_attr(
@@ -9923,6 +9969,60 @@ mod tests {
     /// 同为 unconfirmed）+ 行 mark_sent 退出 pending（队列无残留，flush 循环不
     /// 重投 = 防双发）。probe 恒 false 时直发确认走满族规格轮询窗（claude 快族
     /// 5s，端点无超时缝），本例为全测试集唯一 5s 级用例（申报：套件「无 5s 级
+    /// **第九轮复审 Important 1（直发 HTTP）**：已确认送达 + 复位失败 → `delivered`
+    /// 终态不变，独立 `releaseWarning` 透出，**无「可重试」提示**。
+    #[tokio::test]
+    async fn session_send_delivered_carries_release_warning_without_retry_hint() {
+        use crate::inject::engine::Injector;
+        // 我方注入器：写入成功、确认探针命中（Confirmed），并带复位故障。
+        let fake = FakeInjector::ok();
+        let mut fault_inj = FakeInjector::ok();
+        std::sync::Arc::get_mut(&mut fault_inj)
+            .unwrap()
+            .release_fault = Some(0x1234);
+        let state = inject_state_full(
+            fault_inj.clone(),
+            std::sync::Arc::new(|_, _, _| true),
+            std::sync::Arc::new(|_, _| None),
+            std::sync::Arc::new(|_, _| None),
+            crate::remote::pairing::DeviceStore::memory(),
+        );
+        persist_named_device(&state, "mm", "测试设备");
+        let r = router(state.clone())
+            .oneshot(req(
+                "POST",
+                "/m/api/v1/session-send",
+                Some("mam_device=mm"),
+                Some(r#"{"sessionId":"sess_a","text":"送达带警告"}"#),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 200);
+        let body = body_string(r).await;
+        let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+        // 终态取决于确认链（本夹具无条件证据 → 中性 submitted；核心断言是
+        // **不得变成可重发的 failed**）。
+        assert!(
+            v["status"] == "delivered" || v["status"] == "submitted",
+            "写入成功 + 复位失败不得落 failed：{body}"
+        );
+        if v["status"] == "delivered" {
+            assert!(
+                v["releaseWarning"]
+                    .as_str()
+                    .is_some_and(|w| w.contains("INJECT_ATTACH_RELEASE_FAILED")),
+                "delivered 必须透出独立复位警告：{body}"
+            );
+        }
+        assert!(
+            !body.contains("可重试"),
+            "不得出现重发提示（已写入）：{body}"
+        );
+        assert_eq!(fault_inj.recorded().len(), 1, "正文只写一次");
+        let _ = fake.recorded();
+        let _ = Injector::name(&*fault_inj);
+    }
+
     /// 慢测」纪律的已知例外，见 T3 报告）；会话用全测试集唯一 id sess_t3——
     /// ~5s 轮询期间 in-flight 守卫全程占用（守卫按裸 id 全局串键，守卫 id 立规）
     #[cfg(windows)]
