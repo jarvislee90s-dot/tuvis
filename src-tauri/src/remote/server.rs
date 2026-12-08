@@ -13733,6 +13733,8 @@ mod tests {
             // 串行 3/3 绿）；sess_ad 归还给它的既定主人「仅审批标记——隔离反差用」。
             sess("sess_qadv", 26, crate::session::SessionStatus::Waiting),
             sess("sess_qsub", 27, crate::session::SessionStatus::Waiting),
+            // 守卫 id 立规：Clear 闸门 cancel 用例独占（不与 sess_y 共享证据）。
+            sess("sess_qclear", 28, crate::session::SessionStatus::Waiting),
             {
                 // 最强隔离形态：问题标记 + last_message 恰为审批 marker 命中句——
                 // 证明问题标记压审批卡不依赖 detect 未达
@@ -16885,64 +16887,50 @@ mod tests {
     /// Clear 时零键（此前 cancel 不查 spool，会向已换卷/失效实例发 Esc）。
     #[tokio::test]
     async fn question_answer_cancel_blocked_by_pending_clear_spool() {
+        // **专属 SID + 专属 events 目录**：不与 sess_y 等并行用例共享证据，
+        // 且不触碰全局默认目录（测试下已是进程私有 temp，但仍显式隔离）。
+        // 夹具中为本用例独占的会话（不与 sess_y 等并行用例共享证据）。
+        let sid = "sess_qclear";
         let fake = FakeInjector::ok();
         let state = question_state(fake.clone());
         persist_named_device(&state, "mm", "测试设备");
-        mark_question(&state, "claude", "sess_y", Q_SINGLE_PAYLOAD);
-        // 在默认 events dir 落一条该会话的 Clear spool（生产判据同源）。
-        let dir = crate::monitor::hook_listener::default_events_dir();
-        std::fs::create_dir_all(&dir).unwrap();
+        mark_question(&state, "claude", sid, Q_SINGLE_PAYLOAD);
+        // 只在该 SID 上登记进程内待确认 Clear（生产判据同源，无需落盘）。
         let clear = crate::monitor::hooks::HookEvent {
             event: "Stop".into(),
             ts: chrono::Utc::now().timestamp(),
             last_event_at: String::new(),
-            session_id: "sess_y".into(),
+            session_id: sid.into(),
             tool_name: String::new(),
             tool_input: None,
             message: None,
         };
-        crate::monitor::hooks::write_clear_spool_from_event(&dir, &clear).unwrap();
+        crate::monitor::hooks::register_pending_clear_event(&clear);
+        crate::monitor::hooks::mark_pending_clear_block(sid);
         let app = router(state.clone());
+        let body = serde_json::json!({"sessionId": sid, "action": "cancel"}).to_string();
         let r = app
             .oneshot(req(
                 "POST",
                 "/m/api/v1/session-question/answer",
                 Some("mam_device=mm"),
-                Some(r#"{"sessionId":"sess_y","action":"cancel"}"#),
+                Some(&body),
             ))
             .await
             .unwrap();
         let status = r.status();
-        let body = body_string(r).await;
+        let payload = body_string(r).await;
         assert!(
             fake.recorded_keys().is_empty() && fake.recorded().is_empty(),
-            "待处理 Clear 下 cancel 必须零键：{body}"
+            "待处理 Clear 下 cancel 必须零键：{payload}"
         );
+        assert_eq!(status, axum::http::StatusCode::CONFLICT, "{payload}");
         assert!(
-            status == axum::http::StatusCode::CONFLICT
-                || body.contains("clear_pending")
-                || body.contains("question_mismatch"),
-            "必须明确拒绝：{body}"
+            payload.contains("clear_pending") || payload.contains("question_mismatch"),
+            "必须明确拒绝：{payload}"
         );
-        // 清理：删除本用例 spool，避免污染其它用例（全局目录）。
-        let _ = std::fs::remove_file(
-            dir.join(
-                std::fs::read_dir(&dir)
-                    .ok()
-                    .into_iter()
-                    .flatten()
-                    .flatten()
-                    .map(|e| e.path())
-                    .find(|p| {
-                        p.file_name()
-                            .and_then(|n| n.to_str())
-                            .is_some_and(|n| n.starts_with("sess_y.clear"))
-                    })
-                    .unwrap_or_default(),
-            ),
-        );
-        crate::monitor::hooks::reset_pending_clear_blocks_for_test();
-        crate::monitor::hooks::reset_pending_clear_events_for_test();
+        // 只清理本用例创建的证据（按 SID 精确回收）。
+        crate::monitor::hooks::release_pending_clear_events_committed(sid, i64::MAX);
     }
 
     /// 问答应答（取消，codex）：sess_cli_qcx（form=Cli——APP 形态会被止血门

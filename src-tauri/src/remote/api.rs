@@ -7211,8 +7211,6 @@ pub(super) async fn session_question_submit_batch_in(
             &events_dir,
             hit.source,
         );
-        // 【T7 P1】worker 已结算：HTTP 超时分支此后只按实际写入事实判定。
-        settle_ledger.mark_work_settled();
         // 【P1】宿主 attempt 结算（三态）：只有**本次** attempt 能推进自己的认领。
         // - submitted / 明确零写 → verified / definite_unsent（解除阻断）；
         // - 其余（possibly / 超时 / 未分类）→ possibly（**继续阻断**所有新
@@ -7239,9 +7237,50 @@ pub(super) async fn session_question_submit_batch_in(
                 now_millis(),
             )
         });
-        if let Err(error) = settle {
-            log::warn!("问答投递认领结算失败（保持未结算，后续保守）: {error}");
+        // **CAS 结果必须显式处理**（P1）：`Ok(false)` = 该行已不再是本 attempt 的
+        // inflight（被 resolve/CAS 抢走）。此时回执若仍宣称 definite_unsent，客户端
+        // 会清掉 hold 并重试——必须改为读回权威状态并按「未证零写」保守上报。
+        let mut response = response;
+        match settle {
+            Ok(true) => {}
+            Ok(false) => {
+                let authoritative = worker.store.with(|conn| {
+                    crate::database::dao::question_attempt::attempt_state_by_id(
+                        conn,
+                        &sid,
+                        &anchor,
+                        &attempt_id,
+                    )
+                });
+                let authoritative = match authoritative {
+                    Ok(Some(state)) => Some(state),
+                    Ok(None) => None,
+                    Err(error) => {
+                        log::warn!("问答投递认领状态读回失败: {error}");
+                        None
+                    }
+                };
+                log::warn!(
+                    "问答投递认领结算 CAS 未命中（状态已被并发收敛），回执按权威状态保守修正: {:?}",
+                    authoritative
+                );
+                use crate::database::dao::question_attempt::AttemptState as St;
+                // 只有宿主确证「该 attempt 已 definite_unsent」才允许回
+                // definitely_unsent；其余（verified/possibly/unknown）一律按
+                // 可能已投递处理（客户端保持 hold，重放被宿主账本继续拦）。
+                response.delivery_status = match authoritative {
+                    Some(St::DefiniteUnsent) => response.delivery_status,
+                    _ => Some(crate::inject::question::BatchDeliveryStatus::PossiblyDelivered),
+                };
+            }
+            Err(error) => {
+                log::warn!("问答投递认领结算失败（保持未结算，后续保守）: {error}");
+                response.delivery_status =
+                    Some(crate::inject::question::BatchDeliveryStatus::PossiblyDelivered);
+            }
         }
+        // 账本结算完成之后才标记 worker 已结算（超时分支据此只读实际写入事实）。
+        settle_ledger.mark_work_settled();
         if matches!(
             response.status,
             BatchSubmitStatus::Submitted | BatchSubmitStatus::Stopped
@@ -8190,6 +8229,26 @@ pub async fn session_question_answer(
                 && !first_instance.is_empty()
                 && locked_instance == first_instance
                 && current_pending_proof;
+            // **旧单题路径不得绕过批量投递账本**（P1）：同一 (session, anchor) 若
+            // 存在阻断态认领（inflight/possibly），旧 /answer 一律零键——否则
+            // 批量部分写留下的 possibly 可被旧客户端重放。只读查询，无锁反序。
+            // **会话级**账本闸（P1）：旧 /answer 无锚点语义，任一锚上的
+            // inflight/possibly 都必须阻止——按会话查，换锚也不得绕开。
+            let attempt_gate = worker_attempt_session_block(&rescan_state, &rescan_sid);
+            match attempt_gate {
+                Ok(false) => {}
+                Ok(true) => {
+                    return Some(QuestionDispatch::AnyRefused(
+                        "submission_pending".to_string(),
+                    ));
+                }
+                Err(_) => {
+                    // 账本读不明 → 保守拒绝（不放行）。
+                    return Some(QuestionDispatch::AnyRefused(
+                        "clear_gate_unavailable".to_string(),
+                    ));
+                }
+            }
             // **首键前待处理 Clear 检查**（与批量发送同一判据）：spool/内存证据
             // 存在即零键（含 cancel 的 Esc）。只读目录，不取 DB，不破坏锁序。
             if crate::monitor::hooks::has_pending_clear_for(
@@ -8210,13 +8269,31 @@ pub async fn session_question_answer(
                 ));
             }
         }
+        // **代际守卫持续到写入**（仅迁移三家——它们依赖会话代际证明；Codex 等
+        // 既有路径语义不变）：持有该会话读守卫（限时），使扫描线程无法在本次
+        // 投递期间切换闸门/提交新代际；锁序仍是「会话锁 → DB/平台锁」。
+        let gate_guard = if lock_scan_needed {
+            match crate::monitor::hooks::clear_gate_read(&answer_sid) {
+                Some(guard) if guard.writable() => Some(guard),
+                Some(_) => {
+                    return Some(QuestionDispatch::AnyRefused("clear_pending".to_string()));
+                }
+                None => {
+                    return Some(QuestionDispatch::AnyRefused(
+                        "clear_gate_unavailable".to_string(),
+                    ));
+                }
+            }
+        } else {
+            None
+        };
         // 逐键写前闸：代为注入器，使代际/Clear 守卫覆盖到每一条真实写入。
         let gated = ClearGatedInjector {
             inner: injector.as_ref(),
             events_dir: crate::monitor::hook_listener::default_events_dir(),
             session_id: answer_sid.clone(),
         };
-        Some(dispatch_question_action(
+        let dispatched = dispatch_question_action(
             &probe_st2,
             &tool_for_dispatch,
             pid,
@@ -8229,7 +8306,9 @@ pub async fn session_question_answer(
             expected_idx_for_dispatch,
             payload_questions_for_dispatch,
             q_idx_for_dispatch,
-        ))
+        );
+        drop(gate_guard);
+        Some(dispatched)
     })
     .await;
     let outcome = match attempt {
@@ -9186,8 +9265,12 @@ impl crate::inject::engine::Injector for ClearGatedInjector<'_> {
         key: &str,
         spec: &crate::inject::families::FamilySpec,
     ) -> Result<(), String> {
+        // 快速失败（锁外），随后把同一闸门作为 **pre_write** 下传：Windows 实现
+        // 会在控制台锁 + attach 之后、实际写入之前再执行一次，消除「排队等锁期间
+        // Clear 已发布」的窗口。其余平台退化为锁外闸门（已有行为）。
         self.gate()?;
-        self.inner.locate_and_send_key_spec(pid, key, spec)
+        self.inner
+            .locate_and_send_key_spec_deadline_checked(pid, key, spec, None, &|| self.gate())
     }
     fn locate_and_send_key_spec_deadline(
         &self,
@@ -9225,9 +9308,13 @@ impl crate::inject::engine::Injector for ClearGatedInjector<'_> {
         spec: &crate::inject::families::FamilySpec,
         deadline: Option<std::time::Instant>,
     ) -> Result<(), String> {
+        // macOS 无「无回车草稿」通道（draft 注入恒报错），因此本闸门在 macOS
+        // 不会被用于实际写入；Windows 走 checked 覆写（控制台锁内 pre_write）。
         self.gate()?;
         self.inner
-            .locate_and_inject_draft_spec_deadline(pid, text, spec, deadline)
+            .locate_and_inject_draft_spec_deadline_checked(pid, text, spec, deadline, &|| {
+                self.gate()
+            })
     }
     fn locate_and_send_backspaces_spec(
         &self,
@@ -11534,6 +11621,15 @@ fn observe_menu_identity(
             table.instance_nonce, entry.generation
         ))
     }
+}
+
+/// 旧 /answer 路径的账本查询：该**会话**是否有任一锚的阻断态认领。
+/// `Err` = 读不明（调用方保守拒绝）；`Ok(true)` = 阻断。
+fn worker_attempt_session_block(st: &Arc<RemoteState>, session_id: &str) -> Result<bool, String> {
+    st.store.with(|conn| {
+        crate::database::dao::question_attempt::session_blocking_attempt(conn, session_id)
+            .map(|row| row.is_some())
+    })
 }
 
 /// 当前毫秒时间戳（attempt 认领/结算的单调时间戳来源，避免多引入依赖）。
@@ -19418,15 +19514,21 @@ mod plan_feedback_tests {
     }
 }
 
-/// POST /m/api/v1/session-question/submit-batch/resolve —— **宿主证据式恢复**
-/// （P1：崩溃遗留/部分写后的唯一安全解锁路径）。
+/// POST /m/api/v1/session-question/submit-batch/resolve —— **宿主只读结算查询**
+/// （P1：崩溃遗留/部分写后的安全恢复路径）。
 ///
-/// **不接受任何客户端布尔声明**：`submitted` / `confirmedZeroWrite` 之类的
-/// 「客户端自证」一律无效——客户端无从证明自己是否已写入。
+/// **不修改任何状态**：没有可信证据能证明「原 attempt 的按键已从终端输入队列消费」，
+/// 换卷 / NotPresent / 读错 / 原生读取恢复都不构成该证据，因此本端点**不释放**
+/// inflight/possibly。它只按**原 attempt** 返回宿主记录的权威状态，供客户端与用户
+/// 判断下一步：
 ///
-/// 唯一允许的释放证据是**宿主自己**重新扫描同一问卷实例、确认它已不再是当前
-/// 待答（即已提交/已消失）→ 结算 `verified`。做不到就保持阻断并如实提示
-/// 用户到终端核对（不提供 TTL、不提供 GET 自证解锁）。
+/// - `definite_unsent`（宿主确证零写）→ 调用方可安全重试（新认领自然被允许）；
+/// - `verified` → 原实例已提交，终结（同锚不再认领）；
+/// - `inflight` / `possibly` → **保持阻断**，提示到终端人工核对后再重新扫描；
+/// - 无记录 → `no_attempt`。
+///
+/// 释放只可能来自两条宿主证据：① 投递回执本身（worker 结算 CAS 成功）；
+/// ② 宿主明确确证零写（`definite_unsent`）。客户端声明、GET、换卷推断一律无效。
 pub async fn session_question_submit_batch_resolve(
     State(st): State<Arc<RemoteState>>,
     headers: axum::http::HeaderMap,
@@ -19456,96 +19558,40 @@ pub async fn session_question_submit_batch_resolve(
     if sid.is_empty() || anchor.is_empty() || attempt_id.is_empty() {
         return bad_request();
     }
-    // 0) **必须证明原 worker 已不在途**：同一会话的投递锁是宿主侧唯一精确事实
-    //    （覆盖整条「解析→写」路径）。拿不到锁 = 有 worker 仍在执行 → 拒绝释放，
-    //    否则把 inflight 改 verified 后新 attempt 可能与迟发写重复。
-    //    扫描实例消失 ≠ worker 已停，不能单独作为释放证据。
-    let worker_guard = crate::inject::queue::try_acquire_inflight(&sid);
-    let Some(worker_guard) = worker_guard else {
-        return json_no_store(
-            StatusCode::CONFLICT,
-            serde_json::json!({
-                "status": "blocked",
-                "error": "QUESTION_ATTEMPT_EVIDENCE_REQUIRED: 该会话仍有投递任务在执行，无法证明已停止；保持阻断，请待其结束后再试或到终端核对",
-            }),
-        );
-    };
-    // 1) 必须存在与该 attempt 匹配的 inflight/possibly 记录（否则无可恢复）。
-    let current = st.store.with(|conn| {
+    use crate::database::dao::question_attempt::AttemptState;
+    match st.store.with(|conn| {
         crate::database::dao::question_attempt::attempt_state_by_id(
             conn,
             &sid,
             &anchor,
             &attempt_id,
         )
-    });
-    match current {
-        Ok(Some(state)) if state.blocks_new_attempt() => {}
-        Ok(_) => {
-            return json_no_store(
-                StatusCode::CONFLICT,
+    }) {
+        Ok(Some(state)) => {
+            let wire = match state {
+                AttemptState::DefiniteUnsent => "definite_unsent",
+                AttemptState::Verified => "verified",
+                AttemptState::Inflight => "inflight",
+                AttemptState::Possibly => "possibly",
+            };
+            let blocked = state.blocks_new_attempt();
+            json_no_store(
+                StatusCode::OK,
                 serde_json::json!({
-                    "status": "blocked",
-                    "error": "QUESTION_ATTEMPT_UNKNOWN: 无匹配的未结算认领，保持现状",
+                    "status": if blocked { "blocked" } else { "settled" },
+                    "attemptState": wire,
+                    // 阻断时的如实提示：只能到终端核对，宿主不提供自动解锁。
+                    "detail": if blocked {
+                        Some("QUESTION_ATTEMPT_EVIDENCE_REQUIRED: 宿主无可靠证据证明原按键未生效；请到终端核对后再重新加载")
+                    } else {
+                        None
+                    },
                 }),
-            );
+            )
         }
-        Err(error) => {
-            return json_no_store(
-                StatusCode::CONFLICT,
-                serde_json::json!({ "status": "blocked", "error": error }),
-            );
-        }
-    }
-    // 2) 宿主自行取证：强制新鲜扫描，确认**同一问卷实例已不再待答**。
-    //    仍在待答（或复扫失败/降级）→ 保持阻断（不得凭客户端声明放行）。
-    let submitted_evidence = match question_scan_sync(&st, &sid, FreshSessionMode::Forced) {
-        QuestionScanOutcome::Hit(_session, hit) => {
-            // 同一实例仍在待答 → 未提交，阻断。
-            let still_pending = hit
-                .instance
-                .as_deref()
-                .and_then(|instance| {
-                    questionnaire_anchor(
-                        &hit.questions,
-                        _session.agent_type.tool_id(),
-                        &sid,
-                        instance,
-                    )
-                })
-                .as_deref()
-                == Some(anchor.as_str());
-            !still_pending
-        }
-        // 实例已不在场（NotPresent）= 已结束/已提交 → 可作终态证据；
-        // Degraded（扫描降级）= 无证据 → 保持阻断。
-        QuestionScanOutcome::NotPresent => true,
-        QuestionScanOutcome::Degraded => false,
-    };
-    if !submitted_evidence {
-        return json_no_store(
+        Ok(None) => json_no_store(
             StatusCode::CONFLICT,
-            serde_json::json!({
-                "status": "blocked",
-                "error": "QUESTION_ATTEMPT_EVIDENCE_REQUIRED: 宿主复扫仍见同一问卷实例待答（或扫描不可用），保持阻断；请到终端核对后再试",
-            }),
-        );
-    }
-    let resolved = st.store.with(|conn| {
-        crate::database::dao::question_attempt::resolve_attempt_submitted(
-            conn,
-            &sid,
-            &anchor,
-            &attempt_id,
-            now_millis(),
-        )
-    });
-    // 释放锁后再返回（CAS 已在锁内完成，新 attempt 只会在锁释放后进入）。
-    drop(worker_guard);
-    match resolved {
-        Ok(_) => json_no_store(
-            StatusCode::OK,
-            serde_json::json!({ "status": "resolved", "attemptState": "verified" }),
+            serde_json::json!({ "status": "blocked", "error": "no_attempt" }),
         ),
         Err(error) => json_no_store(
             StatusCode::CONFLICT,

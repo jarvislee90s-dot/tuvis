@@ -95,6 +95,23 @@ pub fn attempt_state(
     })
 }
 
+/// **会话级**阻断查询：同一会话任意锚上存在 inflight/possibly 即返回
+/// `(anchor, attempt_id)`。旧 /answer 无锚点语义，必须按会话排除，防止换锚绕开。
+pub fn session_blocking_attempt(
+    conn: &Connection,
+    session_id: &str,
+) -> Result<Option<(String, String)>, String> {
+    conn.query_row(
+        "SELECT anchor, attempt_id FROM question_submit_attempts
+         WHERE session_id=?1 AND state IN ('inflight','possibly')
+         ORDER BY ts DESC LIMIT 1",
+        params![session_id],
+        |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+    )
+    .optional()
+    .map_err(|e| format!("QUESTION_ATTEMPT_READ_FAIL: 读取投递认领失败: {e}"))
+}
+
 /// 该问卷实例当前阻断性的 attempt（inflight/possibly）的持有者。
 pub fn blocking_attempt(
     conn: &Connection,
@@ -115,8 +132,12 @@ pub enum AttemptClaim {
     Busy { owner: String, state: AttemptState },
 }
 
-/// 原子认领：单条 upsert。仅当**无记录**或**已有确证终态**（verified/definite_unsent）
-/// 时才写入 inflight；inflight/possibly 一律不改写（他人不得覆盖）。
+/// 原子认领：单条 upsert。仅当**无记录**或**宿主确证零写**
+/// （`definite_unsent`）时才写入 inflight。
+///
+/// - `inflight` / `possibly`：在途或可能已写 → 拒绝（不得覆盖）；
+/// - `verified`：原实例已确认提交 → **同锚不得重试**（终结但不再认领）；
+/// - 新问卷实例产生新锚 → 无记录 → 可正常认领。
 pub fn claim_attempt(
     conn: &Connection,
     session_id: &str,
@@ -129,15 +150,32 @@ pub fn claim_attempt(
     let inserted = conn
         .execute(
             "INSERT INTO question_submit_attempts (session_id, anchor, attempt_id, state, ts)
-             VALUES (?1, ?2, ?3, 'inflight', ?4)
+             SELECT ?1, ?2, ?3, 'inflight', ?4
+             WHERE NOT EXISTS (
+                 SELECT 1 FROM question_submit_attempts AS o
+                 WHERE o.session_id=?1 AND o.state IN ('inflight','possibly')
+             )
              ON CONFLICT(session_id, anchor) DO UPDATE SET
                  attempt_id=excluded.attempt_id, state='inflight', ts=excluded.ts
-             WHERE question_submit_attempts.state IN ('verified','definite_unsent')",
+             WHERE question_submit_attempts.state='definite_unsent'
+               AND NOT EXISTS (
+                   SELECT 1 FROM question_submit_attempts AS o
+                   WHERE o.session_id=?1
+                     AND o.state IN ('inflight','possibly')
+                     AND NOT (o.session_id=?1 AND o.anchor=?2)
+               )",
             params![session_id, anchor, attempt_id, ts],
         )
         .map_err(|e| format!("QUESTION_ATTEMPT_CLAIM_FAIL: 投递认领失败: {e}"))?;
     if inserted > 0 {
         return Ok(AttemptClaim::Claimed);
+    }
+    // 本锚无行但插入被拒 → 是**同会话其它锚**的阻断行（会话级排他）。
+    if let Some((other_anchor, owner)) = session_blocking_attempt(conn, session_id)? {
+        let state = attempt_state(conn, session_id, &other_anchor)?
+            .map(|(_, state)| state)
+            .unwrap_or(AttemptState::Inflight);
+        return Ok(AttemptClaim::Busy { owner, state });
     }
     let (owner, state) = attempt_state(conn, session_id, anchor)?
         .ok_or_else(|| "QUESTION_ATTEMPT_UNKNOWN: 认领未成功且读不到持有者".to_string())?;
@@ -167,11 +205,14 @@ pub fn settle_attempt(
     Ok(updated > 0)
 }
 
-/// **宿主证据式解除**（专供恢复端点；**不接受任何客户端布尔声明**）。
+/// **宿主证据式解除**——**仅测试用**：生产端点已改为只读查询，不再修改状态
+///（无可信证据证明原按键未生效）。保留本函数只为验证「resolve 后在途结算 CAS
+/// 必须失败」这条交错不变量。
 ///
 /// 只有调用方（服务端自己）用**同实例重扫**证实「该问卷实例已不再待答」时，
 /// 才把 inflight/possibly 收敛为 `verified`。客户端无从证明自己写过还是没写过，
 /// 因此**不存在**「客户端说零写就放行」的路径；无法证明时保持阻断。
+#[cfg(test)]
 pub fn resolve_attempt_submitted(
     conn: &Connection,
     session_id: &str,
@@ -250,8 +291,20 @@ mod tests {
         assert!(!settle_attempt(&conn, "s1", "a1", "B", AttemptState::Verified, 3).unwrap());
         assert!(settle_attempt(&conn, "s1", "a1", "A", AttemptState::Verified, 4).unwrap());
         assert!(blocking_attempt(&conn, "s1", "a1").unwrap().is_none());
-        assert_eq!(
+        // **verified = 终结但同锚不重试**：仍拒绝新认领。
+        assert!(matches!(
             claim_attempt(&conn, "s1", "a1", "C", 5).unwrap(),
+            AttemptClaim::Busy {
+                state: AttemptState::Verified,
+                ..
+            }
+        ));
+        // 宿主确证零写才允许同锚重试。
+        let conn2 = db();
+        claim_attempt(&conn2, "s1", "a1", "A", 1).unwrap();
+        settle_attempt(&conn2, "s1", "a1", "A", AttemptState::DefiniteUnsent, 2).unwrap();
+        assert_eq!(
+            claim_attempt(&conn2, "s1", "a1", "C", 3).unwrap(),
             AttemptClaim::Claimed
         );
     }
@@ -276,10 +329,11 @@ mod tests {
             resolve_attempt_submitted(&conn, "s1", "a1", "A", 5).unwrap(),
             AttemptState::Verified
         );
-        assert_eq!(
+        // verified 终结原锚但不允许重试。
+        assert!(matches!(
             claim_attempt(&conn, "s1", "a1", "C", 6).unwrap(),
-            AttemptClaim::Claimed
-        );
+            AttemptClaim::Busy { .. }
+        ));
     }
 
     /// 客户端布尔声明**不能**解除：DAO 层根本没有该入口；无宿主证据时阻断保持。
@@ -346,13 +400,27 @@ mod tests {
         ));
     }
 
+    /// **会话级阻断**：不同锚也不得绕开在途/可能态（旧 /answer 无锚点语义）。
     #[test]
-    fn anchors_are_independent() {
+    fn session_blocking_spans_anchors() {
         let conn = db();
         claim_attempt(&conn, "s1", "a1", "A", 1).unwrap();
-        assert_eq!(
+        assert!(matches!(
             claim_attempt(&conn, "s1", "a2", "B", 2).unwrap(),
+            AttemptClaim::Busy { .. }
+        ));
+        // 结算为零写后才允许（同一会话）新锚认领。
+        settle_attempt(&conn, "s1", "a1", "A", AttemptState::DefiniteUnsent, 3).unwrap();
+        assert_eq!(
+            claim_attempt(&conn, "s1", "a2", "B", 4).unwrap(),
             AttemptClaim::Claimed
         );
+        // 不同会话互不影响。
+        assert_eq!(
+            claim_attempt(&conn, "s2", "a1", "C", 5).unwrap(),
+            AttemptClaim::Claimed
+        );
+        assert!(session_blocking_attempt(&conn, "s1").unwrap().is_some());
+        assert!(session_blocking_attempt(&conn, "s3").unwrap().is_none());
     }
 }

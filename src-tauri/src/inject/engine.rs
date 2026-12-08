@@ -1234,6 +1234,81 @@ impl Injector for RealInjector {
         }
     }
 
+    /// 【P1】带写前检查的按键（macOS）：`pre_write` 在目标解析 + GUI 锁之后、
+    /// 真正发键脚本之前执行，使 Clear/代际闸门覆盖到**实际写边界**而非锁外一次。
+    fn locate_and_send_key_spec_deadline_checked(
+        &self,
+        pid: u32,
+        key: &str,
+        spec: &crate::inject::families::FamilySpec,
+        deadline: Option<std::time::Instant>,
+        pre_write: &dyn Fn() -> Result<(), String>,
+    ) -> Result<(), String> {
+        let Some(deadline) = deadline else {
+            pre_write()?;
+            return self.locate_and_send_key(pid, key);
+        };
+        if let Some(reason) = forbidden_key_reason(key) {
+            return Err(reason);
+        }
+        let mut ps = std::process::Command::new("ps");
+        ps.args(["-p", &pid.to_string(), "-o", "tty="]);
+        let output = crate::window::applescript::command_with_deadline(&mut ps, deadline)?;
+        if !output.success {
+            return Err("INJECT_TTY_LOCATE_FAIL".into());
+        }
+        let tty = output.stdout.trim().to_string();
+        if tty.is_empty() || tty == "??" {
+            return Err("INJECT_TTY_LOCATE_FAIL".into());
+        }
+        let mut list = std::process::Command::new("tmux");
+        list.args(["list-panes", "-a", "-F", "#{pane_tty} #{pane_id}"]);
+        let panes = crate::window::applescript::command_with_deadline(&mut list, deadline);
+        if let Ok(output) = panes {
+            if output.success {
+                let lines = output
+                    .stdout
+                    .lines()
+                    .map(str::to_string)
+                    .collect::<Vec<_>>();
+                if let Some(target) =
+                    parse_panes_find(&lines, &crate::window::normalize_dev_tty(&tty))
+                {
+                    // tmux 宿主：检查后立即 spawn（无 GUI 锁语义）。
+                    pre_write()?;
+                    let mut command = std::process::Command::new("tmux");
+                    command.args(tmux_key_args(&target, key));
+                    let output =
+                        crate::window::applescript::command_with_deadline(&mut command, deadline)?;
+                    return if output.success {
+                        Ok(())
+                    } else {
+                        Err("INJECT_TMUX_KEY_FAIL".into())
+                    };
+                }
+            }
+        } else if std::time::Instant::now() >= deadline {
+            return Err("INJECT_SEND_NOT_STARTED: 本次按键未发送（截止时间已到）".into());
+        }
+        let suffix = tty.rsplit('/').next().unwrap_or(&tty);
+        let _guard = gui_key_lock(Some(deadline))?;
+        // GUI 锁内、真实发键脚本之前：Clear/代际闸门最终复核。
+        pre_write()?;
+        match crate::window::applescript::execute_key_applescript_with_deadline(
+            &iterm_send_key_script(suffix, key),
+            deadline,
+        ) {
+            Ok(()) => Ok(()),
+            Err(e) if e == "Tab not found" => {
+                crate::window::applescript::execute_key_applescript_with_deadline(
+                    &terminal_send_key_script(suffix, key),
+                    deadline,
+                )
+            }
+            Err(e) => Err(e),
+        }
+    }
+
     fn locate_and_send_key_spec_deadline(
         &self,
         pid: u32,
