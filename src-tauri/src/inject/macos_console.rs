@@ -631,7 +631,7 @@ pub(crate) fn read_screen_lines_for_tty_with_runner(
     runner: &dyn CommandRunner,
     tty: &str,
 ) -> Option<Vec<String>> {
-    read_screen_and_host_with_runner(runner, tty).and_then(|e| e.lines)
+    read_screen_and_host_with_runner(runner, tty, None).and_then(|e| e.lines)
 }
 
 /// 宿主读取证据（第四轮复审 Important 2）：除「哪一行屏来自哪个宿主」外，还带
@@ -653,6 +653,7 @@ struct ScreenHostEvidence {
 fn read_screen_and_host_with_runner(
     runner: &dyn CommandRunner,
     tty: &str,
+    bound_host: Option<&MacTerminalHost>,
 ) -> Option<ScreenHostEvidence> {
     // 校验先于一切探测：垃圾 tty 不得触发任何 spawn（含 pgrep）。
     let tty = normalize_and_validate_tty(tty)?;
@@ -725,9 +726,21 @@ fn read_screen_and_host_with_runner(
             }
         };
         if let Some(host) = resolve_host_with_tmux_panes(&tty, &panes) {
-            // 第四轮复审 Important 2：pane 清单已按 tty 精确命中 → 宿主身份已确认，
-            // 与 capture-pane 成败无关。即使本拍无屏内容，也要把该身份带出去供
-            // 读后核验比对；capture 失败只让 `lines=None`（瞬态），不吞掉证据。
+            // 第五轮复审 Important 3：pane 清单按 tty 精确命中**不同 pane**时，
+            // 立即停止本拍——不启动该 pane 的 capture-pane（既省一次 FFI，也不
+            // 让漂移宿主的屏内容有机会进入判据）。证据随 confirmed_host 返回。
+            if bound_host.is_some_and(|bound| bound != &host) {
+                log::debug!(
+                    "macOS 屏读：tmux pane 已漂移（绑定 {bound_host:?} / 现 {host:?}）→ 本拍不 capture"
+                );
+                return Some(ScreenHostEvidence {
+                    lines: None,
+                    read_host: None,
+                    confirmed_host: Some(host),
+                });
+            }
+            // pane 清单已按 tty 精确命中 → 宿主身份已确认，与 capture-pane 成败
+            // 无关。即使本拍无屏内容，也要把该身份带出去供读后核验比对。
             let confirmed = host.clone();
             let read = read_hosts_with_target(runner, std::slice::from_ref(&host));
             return Some(ScreenHostEvidence {
@@ -1126,7 +1139,8 @@ fn read_screen_lines_for_pid_with_runner(
     }
     let before = collected;
 
-    let evidence = read_screen_and_host_with_runner(runner, &before.tty)?;
+    let bound_host = pinned.as_ref().map(|(_, bound)| &bound.host);
+    let evidence = read_screen_and_host_with_runner(runner, &before.tty, bound_host)?;
     let ScreenHostEvidence {
         lines,
         read_host,
@@ -1151,23 +1165,28 @@ fn read_screen_lines_for_pid_with_runner(
             }
         }
     }
-    // 第四轮复审 Important 2：读后也用**完整身份采集**（含 foreground=false）——
-    // 同一个 ps 已报告 tty/lstart 变化、同时进程不在前台时，绑定仍必须作废；
-    // 旧助手 target_identity_with_runner 会过滤 foreground=false 把证据吞掉。
-    // 只有复核命令本身通道失败才是瞬态（保留绑定，后续在原绑定复核通过后恢复）。
+    // 第五轮复审 Important 3：读后用完整身份采集（含 foreground=false）先比
+    // **稳定身份**（tty + 启动时间）：变了即目标漂移，永久作废；只有稳定身份
+    // 未变而前台状态变化（同身份 foreground=false）时仅丢本拍帧、保留绑定，
+    // 目标恢复前台后仍可回读（不能被全结构比较误判为永久漂移）。只有复核命令
+    // 本身通道失败才是瞬态（保留绑定，后续在原绑定复核通过后恢复）。
     let Some(after) = target_identity_collect(runner, pid) else {
         log::debug!("macOS 屏读目标复核暂不可用（pid={pid}）→ 保留绑定，本拍丢弃");
         return None;
     };
-    if after != before {
+    if after.tty != before.tty || after.start != before.start {
         log::debug!(
-            "macOS 屏读目标已证实漂移（pid={pid}：读前 {before:?} / 读后 {after:?}）→ 绑定作废，立即结束"
+            "macOS 屏读目标稳定身份已漂移（pid={pid}：读前 {before:?} / 读后 {after:?}）→ 绑定作废，立即结束"
         );
         SCREEN_TARGET.with(|slot| {
             if let Some(state) = slot.borrow_mut().as_mut() {
                 state.invalid = true;
             }
         });
+        return None;
+    }
+    if !after.foreground {
+        log::debug!("macOS 屏读同身份目标暂不在前台（pid={pid}）→ 本拍丢帧，保留绑定待恢复");
         return None;
     }
     // 宿主身份已确认或读到屏内容都算有身份证据；两者皆无 = 纯通道失败（瞬态，
@@ -1500,6 +1519,42 @@ mod tests {
         );
     }
 
+    /// 第五轮复审 Important 3（同身份前台变化）：读后 stable 身份（tty/lstart）
+    /// 未变、仅 foreground=false → 本拍丢帧但**不永久作废绑定**，恢复前台后
+    /// 同一绑定仍可回读。
+    #[test]
+    fn scoped_screen_target_same_identity_not_foreground_drops_frame_but_recovers() {
+        let establish = FakeRunner::from_outcomes(scoped_terminal_read());
+        let _scope = ScopedScreenTarget::begin_with_runner();
+        assert!(ScreenReadTarget::read_with_runner(&establish, 4242).is_some());
+
+        // 读前前台、读后同 tty/lstart 但 stat 无 '+' → 丢帧。
+        let mut outcomes = scoped_terminal_read();
+        outcomes[5] = FakeOutcome::Success(format!("ttys003 {SCOPED_START} 1234 1234 S\n"));
+        assert!(
+            ScreenReadTarget::read_with_runner(&FakeRunner::from_outcomes(outcomes), 4242)
+                .is_none()
+        );
+
+        // 绑定仍在：用原身份的 ps 复核应返回 Some。
+        let verify = FakeRunner::from_outcomes(vec![FakeOutcome::Success(format!(
+            "ttys003 {SCOPED_START} 1234 1234 S+\n"
+        ))]);
+        assert!(
+            ScreenReadTarget::current_with_runner(&verify, 4242).is_some(),
+            "同身份前台变化不得永久作废绑定"
+        );
+        // 后续同目标读屏恢复。
+        assert!(
+            ScreenReadTarget::read_with_runner(
+                &FakeRunner::from_outcomes(scoped_terminal_read()),
+                4242
+            )
+            .is_some(),
+            "恢复前台后同绑定必须可继续回读"
+        );
+    }
+
     /// 第四轮复审 Important 2（pane 漂移 + capture 失败）：tmux pane 清单已按
     /// tty 命中**不同** pane，即使 `capture-pane` 通道失败、本拍无屏内容，也
     /// 必须立即作废绑定（证据不随 None 一起丢）。
@@ -1521,17 +1576,26 @@ mod tests {
             Some(vec!["pane line".into()])
         );
 
-        // 第二拍：pane 清单命中 %8（已确认漂移），capture-pane 通道失败。
-        // 此时即使后续 ps 无法取得，也不能把已确认的 pane 漂移当瞬态。
+        // 第二拍：pane 清单命中 %8（已确认漂移）——第五轮 Important 3：应立即
+        // 停止，不启动该漂移 pane 的 capture-pane。
         let drift = FakeRunner::from_outcomes(vec![
             FakeOutcome::Success(format!("ttys003 {SCOPED_START} 1234 1234 S+\n")),
             scoped_exit(0),
             scoped_exit(1),
             scoped_exit(1),
             FakeOutcome::Success("%8 /dev/ttys003\n".into()),
-            FakeOutcome::Failure("COMMAND_TIMEOUT: capture-pane".into()),
         ]);
         assert!(ScreenReadTarget::read_with_runner(&drift, 4242).is_none());
+        assert!(
+            !drift
+                .calls
+                .borrow()
+                .iter()
+                .any(|(program, args)| program == "tmux"
+                    && args.first().is_some_and(|a| a == "capture-pane")),
+            "pane 已漂移不得启动 capture-pane：{:?}",
+            drift.calls.borrow()
+        );
         // 用原绑定同身份 + 原 pane %7 的复核探针验证绑定真被作废（真机 ps 偶然
         // 失败不能当证据）。
         let verify = FakeRunner::from_outcomes(vec![

@@ -204,15 +204,95 @@ impl KeyLayout for WinKeyLayout {
     }
 }
 
-/// 附加到目标进程控制台：`FreeConsole`（幂等，未附加时也安全，M6 探测实证）
-/// → `AttachConsole`。失败返回错误码（HRESULT 原值），由调用方决定是否回退祖先链。
-fn attach(pid: u32) -> Result<(), u32> {
-    let _ = unsafe { FreeConsole() };
-    if let Err(e) = unsafe { AttachConsole(pid) } {
-        log::warn!("AttachConsole(pid={pid}) 失败：0x{:08X}", e.code().0 as u32);
-        return Err(e.code().0 as u32);
+/// 第五轮复审 Important 1/2：截止逻辑的**共享 IO/时钟缝**。生产实现
+/// [`RealConsoleIo`] 走真 FFI/`Instant::now`；测试实现用可控时钟 + 调用记录。
+/// 两者共用下方的 [`attach_until_with`] / [`read_window_lines_until_with`] /
+/// [`resolve_target_until_with`]——测试翻红只能来自生产逻辑被改坏，而不是
+/// 「另写一份断言逻辑」假绿。
+trait ConsoleIo {
+    fn now(&self) -> Instant;
+    fn free_console(&self);
+    fn attach_console(&self, pid: u32) -> Result<(), u32>;
+    fn screen_info(&self, handle: HANDLE) -> Result<CONSOLE_SCREEN_BUFFER_INFO, u32>;
+    fn read_row(&self, handle: HANDLE, start: COORD, buf: &mut [u16]) -> Result<u32, u32>;
+}
+
+struct RealConsoleIo;
+
+impl ConsoleIo for RealConsoleIo {
+    fn now(&self) -> Instant {
+        Instant::now()
     }
-    Ok(())
+    fn free_console(&self) {
+        // SAFETY: FreeConsole 幂等（未附加时也安全，M6 探测实证）
+        unsafe {
+            let _ = FreeConsole();
+        }
+    }
+    fn attach_console(&self, pid: u32) -> Result<(), u32> {
+        // SAFETY: 无特殊前置条件；失败仅返回错误码，附加态由调用方清理
+        if let Err(e) = unsafe { AttachConsole(pid) } {
+            log::warn!("AttachConsole(pid={pid}) 失败：0x{:08X}", e.code().0 as u32);
+            return Err(e.code().0 as u32);
+        }
+        Ok(())
+    }
+    fn screen_info(&self, handle: HANDLE) -> Result<CONSOLE_SCREEN_BUFFER_INFO, u32> {
+        let mut info = CONSOLE_SCREEN_BUFFER_INFO::default();
+        // SAFETY: FFI 调用；info 为本函数栈上缓冲
+        unsafe { GetConsoleScreenBufferInfo(handle, &mut info) }
+            .map(|_| info)
+            .map_err(|e| e.code().0 as u32)
+    }
+    fn read_row(&self, handle: HANDLE, start: COORD, buf: &mut [u16]) -> Result<u32, u32> {
+        let mut read = 0u32;
+        // SAFETY: FFI 调用；buf 长度即读取上限
+        unsafe { ReadConsoleOutputCharacterW(handle, buf, start, &mut read) }
+            .map(|_| read)
+            .map_err(|e| e.code().0 as u32)
+    }
+}
+
+/// 附加结果三态：成功 / 截止已到（未启动 AttachConsole）/ 真失败码。
+enum AttachOutcome {
+    Attached,
+    Deadline,
+    Failed(u32),
+}
+
+fn expired_with(io: &dyn ConsoleIo, deadline: Option<Instant>) -> bool {
+    deadline.is_some_and(|d| io.now() >= d)
+}
+
+/// 有时限附加：**FreeConsole 返回后、AttachConsole 前**检查同一个 `Instant`；
+/// 截止已到则不再启动新附加，并再做一次幂等 `FreeConsole` 清理（不滞留附加态）。
+/// 本体探测、祖先探测与最终附加全部走这里。
+fn attach_until_with(io: &dyn ConsoleIo, pid: u32, deadline: Option<Instant>) -> AttachOutcome {
+    if expired_with(io, deadline) {
+        return AttachOutcome::Deadline;
+    }
+    io.free_console();
+    if expired_with(io, deadline) {
+        io.free_console(); // 必要清理：FreeConsole 幂等，确保无残留附加态
+        return AttachOutcome::Deadline;
+    }
+    match io.attach_console(pid) {
+        Ok(()) => AttachOutcome::Attached,
+        Err(code) => {
+            io.free_console();
+            AttachOutcome::Failed(code)
+        }
+    }
+}
+
+/// 附加到目标进程控制台（无截止旧缝）：供实机 E2E 探测复用。
+#[cfg(test)]
+fn attach(pid: u32) -> Result<(), u32> {
+    match attach_until_with(&RealConsoleIo, pid, None) {
+        AttachOutcome::Attached => Ok(()),
+        AttachOutcome::Failed(code) => Err(code),
+        AttachOutcome::Deadline => unreachable!("无截止路径不会到期"),
+    }
 }
 
 /// 打开目标控制台输入缓冲（`CONIN$`）。M6 修正：不能用 `GetStdHandle`
@@ -477,7 +557,13 @@ fn paced_write_tracked(
 /// 保留以不动注入链结构）。
 fn inject_via<T>(pid: u32, write: impl FnOnce(HANDLE) -> Result<T, String>) -> Result<T, String> {
     let target = resolve_target_until(pid, None)?;
-    attach(target).map_err(|code| format!("AttachConsole(pid={target}) 失败（0x{code:08X}）"))?;
+    match attach_until_with(&RealConsoleIo, target, None) {
+        AttachOutcome::Attached => {}
+        AttachOutcome::Failed(code) => {
+            return Err(format!("AttachConsole(pid={target}) 失败（0x{code:08X}）"));
+        }
+        AttachOutcome::Deadline => unreachable!("无截止路径不会到期"),
+    }
     let _guard = AttachGuard;
     // SAFETY: FFI 调用；句柄生命周期收敛于本函数（下方无条件 CloseHandle）
     let handle = unsafe { open_conin() }?;
@@ -517,7 +603,13 @@ fn read_via_until<T>(
     if deadline.is_some_and(|d| Instant::now() >= d) {
         return Err("INJECT_DEADLINE_EXPIRED".into());
     }
-    attach(target).map_err(|code| format!("AttachConsole(pid={target}) 失败（0x{code:08X}）"))?;
+    match attach_until_with(&RealConsoleIo, target, deadline) {
+        AttachOutcome::Attached => {}
+        AttachOutcome::Deadline => return Err("INJECT_DEADLINE_EXPIRED".into()),
+        AttachOutcome::Failed(code) => {
+            return Err(format!("AttachConsole(pid={target}) 失败（0x{code:08X}）"));
+        }
+    }
     let _guard = AttachGuard;
     if deadline.is_some_and(|d| Instant::now() >= d) {
         return Err("INJECT_DEADLINE_EXPIRED".into());
@@ -878,19 +970,24 @@ fn read_window_lines_until(
     handle: HANDLE,
     deadline: Option<Instant>,
 ) -> Result<Vec<String>, String> {
-    let expired = || deadline.is_some_and(|d| Instant::now() >= d);
-    if expired() {
+    read_window_lines_until_with(&RealConsoleIo, handle, deadline)
+}
+
+/// 生产与测试共用的逐行读取内核：`io` 提供可控时钟与可记录的 FFI 调用。
+/// 句柄打开后、每次 FFI 前后检查同一个原始 `Instant`；到点不再启动下一行
+/// （超窗帧整体废弃，调用方如实降级）。
+fn read_window_lines_until_with(
+    io: &dyn ConsoleIo,
+    handle: HANDLE,
+    deadline: Option<Instant>,
+) -> Result<Vec<String>, String> {
+    if expired_with(io, deadline) {
         return Err("INJECT_DEADLINE_EXPIRED".into());
     }
-    let mut info = CONSOLE_SCREEN_BUFFER_INFO::default();
-    // SAFETY: FFI 调用；info 为本函数栈上缓冲（同步 FFI 不可中途硬中断）
-    unsafe { GetConsoleScreenBufferInfo(handle, &mut info) }.map_err(|e| {
-        format!(
-            "GetConsoleScreenBufferInfo 失败（0x{:08X}）",
-            e.code().0 as u32
-        )
-    })?;
-    if expired() {
+    let info = io
+        .screen_info(handle)
+        .map_err(|code| format!("GetConsoleScreenBufferInfo 失败（0x{code:08X}）"))?;
+    if expired_with(io, deadline) {
         return Err("INJECT_DEADLINE_EXPIRED".into());
     }
     let win = info.srWindow;
@@ -902,24 +999,18 @@ fn read_window_lines_until(
     let mut lines = Vec::with_capacity(height);
     let mut buf = vec![0u16; width];
     for row in 0..height {
-        if expired() {
+        // 行间检查：上一行已经读完但预算耗尽 → 不启动下一行的 ReadConsoleOutputCharacterW
+        if expired_with(io, deadline) {
             return Err("INJECT_DEADLINE_EXPIRED".into());
         }
-        let mut read = 0u32;
         let start = COORD {
             X: win.Left,
             Y: win.Top + row as i16,
         };
-        // SAFETY: FFI 调用；buf 长度即读取上限（同步 FFI 不可中途硬中断）
-        unsafe { ReadConsoleOutputCharacterW(handle, &mut buf, start, &mut read) }.map_err(
-            |e| {
-                format!(
-                    "ReadConsoleOutputCharacterW 失败（0x{:08X}）",
-                    e.code().0 as u32
-                )
-            },
-        )?;
-        if expired() {
+        let read = io
+            .read_row(handle, start, &mut buf)
+            .map_err(|code| format!("ReadConsoleOutputCharacterW 失败（0x{code:08X}）"))?;
+        if expired_with(io, deadline) {
             return Err("INJECT_DEADLINE_EXPIRED".into());
         }
         let line = String::from_utf16_lossy(&buf[..read as usize]);
@@ -1011,58 +1102,63 @@ pub(crate) fn locate_and_send_key(pid: u32, key: &str) -> Result<(), String> {
 
 /// PID 策略（M6 裁定）：先试 pid 本体（会话 CLI 原生进程 claude.exe/codex.exe/kimi.exe）；
 /// `AttachConsole` 失败 → 祖先链（近→远）第一个附加成功者；全部失败 → 中文错误。
-/// M9R 锁纪律：**无锁内部版**——假定调用方已持 [`CONSOLE_OP`] 锁（公共入口
-/// 各取一次锁、全程单临界区；resolve 与注入不得各自加锁嵌套）。探测性附加/
-/// 祖先回退每一步失败都 FreeConsole 复位，任何路径不滞留附加态。
-/// 截止守门纯判据（第四轮复审 Important 1）：原始 `Instant` 不重算；到点即拒。
-/// 单独抽出以便在非 Windows 主机上也能编译进纯逻辑测试（Windows 模块本身仅
-/// Windows 构建，交叉检查只覆盖编译，不覆盖运行）。
-fn deadline_expired(deadline: Option<Instant>) -> bool {
-    deadline.is_some_and(|d| Instant::now() >= d)
+/// M9R 锁纪律：**无锁内部版**——假定调用方已持 CONSOLE_OP 锁（公共入口
+/// 各取一次锁、全程单临界区；resolve 与注入不得各自加锁嵌套）。
+///
+/// 第五轮复审 Important 1/2：本体探测、祖先探测、最终附加都走
+/// [`attach_until_with`]——FreeConsole 返回后、AttachConsole 前检查同一个原始
+/// Instant；超窗不再启动新的附加，且做幂等 FreeConsole 清理。
+fn resolve_target_until(pid: u32, deadline: Option<Instant>) -> Result<u32, String> {
+    resolve_target_until_with(&RealConsoleIo, pid, deadline, &|| {
+        crate::window::win32::collect_ancestor_pids(&sysinfo::System::new_all(), pid)
+    })
 }
 
-/// 带原始绝对截止的目标解析：同一 `deadline` 贯穿
-/// ①系统快照前 ②系统快照后 ③每次祖先探测前 ④`FreeConsole` 与新 `attach` 之间；
-/// 任一处超窗立即 `Err`，**保留必要的清理调用**（探测命中即 `FreeConsole` 复位，
-/// 早退时上一次失败的 attach 也已由 [`attach`] 自身的 `FreeConsole` 复位，
-/// 不滞留附加态）。
-///
-/// **边界如实申报**：`System::new_all()` / `AttachConsole` / `FreeConsole` 是
-/// 同步调用，只能在调用边界检查，无法硬中断已进入的调用；本函数只保证不在
-/// 截止后发起**新的**快照或探测。
-fn resolve_target_until(pid: u32, deadline: Option<Instant>) -> Result<u32, String> {
-    if deadline_expired(deadline) {
+/// 生产与测试共用的目标解析内核：`io` 提供时钟/附加 FFI，`ancestors` 提供
+/// 祖先链（系统快照）。测试可替换两者并在任意调用点推进可控时钟。
+fn resolve_target_until_with(
+    io: &dyn ConsoleIo,
+    pid: u32,
+    deadline: Option<Instant>,
+    ancestors: &dyn Fn() -> Vec<u32>,
+) -> Result<u32, String> {
+    if expired_with(io, deadline) {
         return Err("INJECT_DEADLINE_EXPIRED".into());
     }
     let mut tried: Vec<String> = Vec::new();
-    // 探测性附加：命中即复位（inject_via 会重新附加）——任何路径都不滞留附加态
-    if let Err(code) = attach(pid) {
-        tried.push(format!("pid={pid} 0x{code:08X}"));
-    } else {
-        let _ = unsafe { FreeConsole() };
-        return Ok(pid);
+    // 探测性附加：命中即复位（后续会重新附加）——任何路径都不滞留附加态
+    match attach_until_with(io, pid, deadline) {
+        AttachOutcome::Attached => {
+            io.free_console();
+            return Ok(pid);
+        }
+        AttachOutcome::Deadline => return Err("INJECT_DEADLINE_EXPIRED".into()),
+        AttachOutcome::Failed(code) => tried.push(format!("pid={pid} 0x{code:08X}")),
     }
     // 系统快照本身可能很慢：前后各查一次，超窗即不进入祖先回退。
-    if deadline_expired(deadline) {
+    if expired_with(io, deadline) {
         return Err("INJECT_DEADLINE_EXPIRED".into());
     }
-    let system = sysinfo::System::new_all();
-    if deadline_expired(deadline) {
+    let chain = ancestors();
+    if expired_with(io, deadline) {
         return Err("INJECT_DEADLINE_EXPIRED".into());
     }
-    let chain = crate::window::win32::collect_ancestor_pids(&system, pid);
     let mut cursor = 0usize;
-    while let Some(ancestor) = next_ancestor_from(&chain, &mut cursor, pid, deadline) {
-        // 循环顶部已查一次（含 FreeConsole 与新 attach 之间）；`attach` 内部
-        // 先 FreeConsole 再 AttachConsole，超窗后绝不启动新的探测附加。
-        if let Err(code) = attach(ancestor) {
-            tried.push(format!("ancestor={ancestor} 0x{code:08X}"));
-        } else {
-            let _ = unsafe { FreeConsole() };
-            return Ok(ancestor);
+    while let Some(ancestor) = next_ancestor_from(&chain, &mut cursor, pid) {
+        // 每次祖先探测前与 FreeConsole 返回后均由 attach_until_with 检查截止；
+        // 超窗即停止，不会再启动任何新附加。
+        match attach_until_with(io, ancestor, deadline) {
+            AttachOutcome::Attached => {
+                io.free_console();
+                return Ok(ancestor);
+            }
+            AttachOutcome::Deadline => return Err("INJECT_DEADLINE_EXPIRED".into()),
+            AttachOutcome::Failed(code) => {
+                tried.push(format!("ancestor={ancestor} 0x{code:08X}"));
+            }
         }
     }
-    if deadline_expired(deadline) {
+    if expired_with(io, deadline) {
         return Err("INJECT_DEADLINE_EXPIRED".into());
     }
     Err(format!(
@@ -1071,17 +1167,9 @@ fn resolve_target_until(pid: u32, deadline: Option<Instant>) -> Result<u32, Stri
     ))
 }
 
-/// 祖先游标推进：每轮都先查原始截止，超窗即停（与 [`next_ancestor`] 同一判据，
-/// 这里用游标避免重复扫描已试祖先）。
-fn next_ancestor_from(
-    chain: &[u32],
-    cursor: &mut usize,
-    pid: u32,
-    deadline: Option<Instant>,
-) -> Option<u32> {
-    if deadline_expired(deadline) {
-        return None;
-    }
+/// 祖先游标推进：跳过本体，按近→远返回下一个待试祖先（截止由
+/// `resolve_target_until_with` 的 `attach_until_with` 在探测入口统一把守）。
+fn next_ancestor_from(chain: &[u32], cursor: &mut usize, pid: u32) -> Option<u32> {
     while *cursor < chain.len() {
         let candidate = chain[*cursor];
         *cursor += 1;
@@ -1096,9 +1184,161 @@ fn next_ancestor_from(
 mod tests {
     use super::*;
 
-    /// 第三轮复审 Important 1：逐行读取入口在截止已过时**不发起任何 FFI**
-    /// （这里用空句柄：若漏检会走到 FFI 并返回不同的错误）。同步 FFI 不可
-    /// 中途硬中断，本断言只钉「不在截止后启动新调用」。
+    /// 第五轮复审 Important 2：生产/测试共用的可控 IO + 时钟。测试在真实
+    /// 调用点推进时钟（读行后、FreeConsole 后），断言生产内核不再启动下一次
+    /// FFI——不是只测一个纯判据函数。
+    struct TestIo {
+        now: std::cell::RefCell<Instant>,
+        calls: std::cell::RefCell<Vec<String>>,
+        /// 第 n 次 read_row 后把时钟拨到 expire_to（模拟 FFI 耗时超窗）
+        expire_after_row: std::cell::Cell<Option<usize>>,
+        /// FreeConsole 返回后把时钟拨到 expire_to（模拟清理耗时超窗）
+        expire_after_free: std::cell::Cell<bool>,
+        expire_to: std::cell::RefCell<Option<Instant>>,
+    }
+
+    impl TestIo {
+        fn new(now: Instant) -> Self {
+            Self {
+                now: std::cell::RefCell::new(now),
+                calls: std::cell::RefCell::new(Vec::new()),
+                expire_after_row: std::cell::Cell::new(None),
+                expire_after_free: std::cell::Cell::new(false),
+                expire_to: std::cell::RefCell::new(None),
+            }
+        }
+        fn call(&self, what: &str) {
+            self.calls.borrow_mut().push(what.to_string());
+        }
+        fn calls(&self) -> Vec<String> {
+            self.calls.borrow().clone()
+        }
+        fn expire_after_row(&self, n: usize, at: Instant) {
+            self.expire_after_row.set(Some(n));
+            *self.expire_to.borrow_mut() = Some(at);
+        }
+        fn expire_after_free(&self, at: Instant) {
+            self.expire_after_free.set(true);
+            *self.expire_to.borrow_mut() = Some(at);
+        }
+    }
+
+    impl ConsoleIo for TestIo {
+        fn now(&self) -> Instant {
+            *self.now.borrow()
+        }
+        fn free_console(&self) {
+            self.call("free");
+            if self.expire_after_free.get() {
+                if let Some(at) = *self.expire_to.borrow() {
+                    *self.now.borrow_mut() = at;
+                }
+            }
+        }
+        fn attach_console(&self, pid: u32) -> Result<(), u32> {
+            self.call(&format!("attach:{pid}"));
+            Ok(())
+        }
+        fn screen_info(&self, _handle: HANDLE) -> Result<CONSOLE_SCREEN_BUFFER_INFO, u32> {
+            self.call("screen_info");
+            let mut info = CONSOLE_SCREEN_BUFFER_INFO::default();
+            info.srWindow = windows::Win32::System::Console::SMALL_RECT {
+                Left: 0,
+                Top: 0,
+                Right: 3,
+                Bottom: 2, // 3 行，便于验证行间截止
+            };
+            Ok(info)
+        }
+        fn read_row(&self, _handle: HANDLE, start: COORD, buf: &mut [u16]) -> Result<u32, u32> {
+            self.call(&format!("row:{}", start.Y));
+            for cell in buf.iter_mut() {
+                *cell = b'x' as u16;
+            }
+            let n = self
+                .calls()
+                .iter()
+                .filter(|c| c.starts_with("row:"))
+                .count();
+            if self.expire_after_row.get() == Some(n) {
+                if let Some(at) = *self.expire_to.borrow() {
+                    *self.now.borrow_mut() = at;
+                }
+            }
+            Ok(buf.len() as u32)
+        }
+    }
+
+    /// 第五轮复审 Important 2（行间截止，接生产共享内核）：第一行读完后时钟
+    /// 越过绝对截止 → 内核必须丢弃超窗帧，且**不启动第二行**的 FFI。
+    #[test]
+    fn read_window_lines_stops_before_next_row_after_deadline() {
+        let start = Instant::now();
+        let deadline = start + Duration::from_secs(30);
+        let io = TestIo::new(start);
+        io.expire_after_row(1, deadline + Duration::from_nanos(1));
+        let handle = HANDLE(std::ptr::null_mut());
+        let err = read_window_lines_until_with(&io, handle, Some(deadline)).unwrap_err();
+        assert!(
+            err.contains("INJECT_DEADLINE_EXPIRED"),
+            "超窗帧不得返回：{err}"
+        );
+        let calls = io.calls();
+        assert_eq!(
+            calls.iter().filter(|c| c.starts_with("row:")).count(),
+            1,
+            "第一行之后超窗不得再启动下一行：{calls:?}"
+        );
+    }
+
+    /// 第五轮复审 Important 1/2（FreeConsole 后过期，接生产共享内核）：
+    /// FreeConsole 返回后时钟已越界 → 本体探测不得启动 AttachConsole；
+    /// 目标解析立即失败且不取祖先链。最终附加路径同样检查并做幂等清理。
+    #[test]
+    fn attach_stops_after_free_console_when_deadline_passed() {
+        let start = Instant::now();
+        let deadline = start + Duration::from_secs(30);
+        let io = TestIo::new(start);
+        io.expire_after_free(deadline + Duration::from_nanos(1));
+        let chain = || vec![100u32, 200, 300];
+        let err = resolve_target_until_with(&io, 100, Some(deadline), &chain).unwrap_err();
+        assert!(
+            err.contains("INJECT_DEADLINE_EXPIRED"),
+            "FreeConsole 后超窗必须停止：{err}"
+        );
+        assert_eq!(
+            io.calls(),
+            vec!["free".to_string()],
+            "不得启动本体/祖先附加或系统快照，且只做必要清理"
+        );
+
+        // 最终附加同缝：超窗后不调用 AttachConsole，并再做一次幂等清理。
+        let io2 = TestIo::new(start);
+        io2.expire_after_free(deadline + Duration::from_nanos(1));
+        assert!(matches!(
+            attach_until_with(&io2, 100, Some(deadline)),
+            AttachOutcome::Deadline
+        ));
+        assert_eq!(
+            io2.calls(),
+            vec!["free".to_string(), "free".to_string()],
+            "最终附加超窗必须清理且不启动 AttachConsole"
+        );
+    }
+
+    /// 祖先游标：跳过本体 100 返回 200 后索引必须为 2；下一次调用返回 300。
+    #[test]
+    fn ancestor_cursor_advances_past_skipped_pid() {
+        let chain = vec![100u32, 200, 300];
+        let mut cursor = 0usize;
+        assert_eq!(next_ancestor_from(&chain, &mut cursor, 100), Some(200));
+        assert_eq!(cursor, 2, "跳过索引 0 的本体后游标应指向 2");
+        assert_eq!(next_ancestor_from(&chain, &mut cursor, 100), Some(300));
+        assert_eq!(cursor, 3, "第二次推进后游标应到链尾");
+        assert_eq!(next_ancestor_from(&chain, &mut cursor, 100), None);
+    }
+
+    /// 第三轮复审遗留：逐行读取入口在截止已过时**不发起任何 FFI**。
     #[test]
     fn read_window_lines_until_expired_before_first_ffi() {
         let handle = HANDLE(std::ptr::null_mut());
@@ -1108,52 +1348,6 @@ mod tests {
             err.contains("INJECT_DEADLINE_EXPIRED"),
             "截止前不得启动首行 FFI：{err}"
         );
-    }
-
-    /// 第四轮复审 Important 1（行间截止反例）：逐行读取在**行与行之间**也会查
-    /// 截止——用纯判据钉死「旧 Instant 到点后返回 false」，避免只覆盖首行之前
-    /// 的检查点。同步 FFI 不能硬中断；本断言只保证不在截止后发起下一行调用。
-    #[test]
-    fn deadline_expired_between_rows_stops_new_ffi() {
-        let past = Instant::now() - Duration::from_nanos(1);
-        assert!(deadline_expired(Some(past)), "行间超窗必须停手");
-        assert!(
-            !deadline_expired(Some(Instant::now() + Duration::from_secs(30))),
-            "预算未到不得提前放弃"
-        );
-        assert!(!deadline_expired(None), "无截止与原行为一致");
-    }
-
-    /// 第四轮复审 Important 1（祖先回退反例）：本体附加失败、祖先链非空，
-    /// 但预算在 FreeConsole 与新 attach 之间耗尽时，`next_ancestor_from`
-    /// 必须返回 None——即使存在可回退祖先也不启动新探测；只有未超窗才推进。
-    /// **测试说明**：`System::new_all` / `AttachConsole` / `FreeConsole` 都是
-    /// 同步 FFI，一旦调用已进入便无法在调用中途硬中断；本用例只证明「到点后
-    /// 不再发起新的快照或探测」，不声称能打断已进入的 FFI（本环境 Windows
-    /// 用例只交叉编译覆盖，实机运行需 Windows 主机，不虚报实跑）。
-    #[test]
-    fn ancestor_fallback_respects_original_deadline() {
-        let chain = vec![100u32, 200, 300];
-        let past = Instant::now() - Duration::from_nanos(1);
-        let mut cursor = 0usize;
-        assert_eq!(
-            next_ancestor_from(&chain, &mut cursor, 100, Some(past)),
-            None,
-            "超窗后不得再探测祖先，游标不应推进"
-        );
-        assert_eq!(cursor, 0, "超窗不得消耗祖先链游标");
-        let future = Instant::now() + Duration::from_secs(30);
-        assert_eq!(
-            next_ancestor_from(&chain, &mut cursor, 100, Some(future)),
-            Some(200),
-            "预算内按近→远回退，跳过本体"
-        );
-        assert_eq!(
-            next_ancestor_from(&chain, &mut cursor, 100, Some(past)),
-            None,
-            "第二次探测前预算耗尽，300 不得被附加"
-        );
-        assert_eq!(cursor, 1, "已试祖先游标停在 200 之后");
     }
 
     /// 【Critical 3】Windows 切档命令的「一次提交 Enter」必须**只**来自
