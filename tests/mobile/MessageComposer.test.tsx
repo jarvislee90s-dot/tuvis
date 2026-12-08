@@ -505,6 +505,49 @@ describe("MessageComposer：发送与回执（W4）", () => {
     expect(document.body.textContent ?? "").not.toContain("可重试");
   });
 
+  it("插队 delivered：releaseWarning → 警告 chip 文案不称未确认且无重试入口", async () => {
+    installFetch();
+    routes.info = sendInfo();
+    routes.send = { status: "queued", itemId: 7, position: 1 };
+    routes.jump = {
+      status: "delivered",
+      releaseWarning: "INJECT_ATTACH_RELEASE_FAILED: 附加态不确定",
+    };
+    render(<MessageComposer session={{ id: "sess-1" }} />);
+    const input = await screen.findByTestId("composer-input");
+    fireEvent.change(input, { target: { value: "警告文案分层" } });
+    fireEvent.click(screen.getByTestId("composer-send"));
+    await screen.findByTestId("queue-row-7");
+    fireEvent.click(screen.getByTestId("queue-jump"));
+    expect(await screen.findByTestId("send-receipt-delivered")).toBeTruthy();
+    const warn = await screen.findByTestId("send-receipt-release-warning");
+    // delivered 侧警告：明确「已送达」，且提示勿重复；不得出现「可重试」
+    expect(warn.textContent).toContain("已送达终端");
+    expect(warn.textContent).toContain("请勿重复发送");
+    expect(document.body.textContent ?? "").not.toContain("可重试");
+  });
+
+  it("插队 failed 带 writtenStage：显示「已进入终端队列」阶段，不压平成通用失败", async () => {
+    installFetch();
+    routes.info = sendInfo();
+    routes.send = { status: "queued", itemId: 7, position: 1 };
+    routes.jump = {
+      status: "failed",
+      error: "QUEUE_ESC_FAIL: Esc 直插失败",
+      writtenStage: "enqueued",
+      releaseWarning: "INJECT_ATTACH_RELEASE_FAILED: 附加态不确定",
+    };
+    render(<MessageComposer session={{ id: "sess-1" }} />);
+    const input = await screen.findByTestId("composer-input");
+    fireEvent.change(input, { target: { value: "阶段失败" } });
+    fireEvent.click(screen.getByTestId("composer-send"));
+    await screen.findByTestId("queue-row-7");
+    fireEvent.click(screen.getByTestId("queue-jump"));
+    const failed = await screen.findByTestId("send-receipt-failed");
+    expect(failed.textContent).toContain("已进入终端队列");
+    expect(await screen.findByTestId("send-receipt-release-warning-failed")).toBeTruthy();
+  });
+
   // ==== F03（2026-11-26 review 修复）：运行中插队先确认打断，未证实停止不发送 ====
 
   it("运行中立即发送：先出打断确认；取消 → 0 请求且行保留", async () => {

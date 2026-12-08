@@ -384,7 +384,13 @@ export default function ModeBar({
               relativeFrom
             );
           }
-          reportError(formatInvokeError(res.error, i18n.t));
+          // 第十轮复审 Important 2：失败回执的**已写阶段**与独立复位警告必须可见
+          // （错误码本地化会替换整句，阶段事实不能只靠 error 文案）。
+          const stage = res.writtenStage ?? null;
+          const base = formatInvokeError(res.error, i18n.t);
+          const warning = res.releaseWarning ? `${i18n.t("mobile.mode.releaseWarning")}` : "";
+          const stageNote = stage ? i18n.t(`mobile.mode.writtenStage.${stage}`) : "";
+          reportError([stageNote, base, warning].filter(Boolean).join("；"));
         }
       } catch (e) {
         if (sessionRef.current !== session.id || !isPairingEpochCurrent(pairingEpochAtStart))

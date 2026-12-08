@@ -2507,6 +2507,12 @@
       "delivered": "已送达终端",
       "releaseWarning": "已送达终端，但控制台复位异常——请人工核对终端（请勿重复发送）",
       "submitted": "已尝试投递，尚未确认送达",
+      "releaseWarningUnconfirmed": "已写入但尚未确认送达，且控制台复位异常——请人工核对终端（请勿重复发送）",
+      "writtenStage": {
+        "draft": "草稿已写入",
+        "enqueued": "已进入终端队列",
+        "final_key": "最终按键已发出"
+      },
       "submittedAmbiguous": "（同文提交待核对，未自动清稿）",
       "queuedNoPosition": "排队中",
       "jumpNow": "立即发送",
@@ -3510,6 +3516,12 @@
       "switching": "切换中…",
       "sentVerifyHint": "已发送切换，请人工核对终端模式",
       "sessionEnded": "会话已结束，请返回看板刷新",
+      "releaseWarning": "终端控制台复位异常，附加态不确定——请人工核对终端",
+      "writtenStage": {
+        "draft": "已写入草稿/命令",
+        "enqueued": "已进入终端队列",
+        "final_key": "最终按键已发出"
+      },
       "noMechanism": "该工具的模式切换未实测",
       "unsupportedHint": "宿主不支持该工具的模式切换（无实测机制）——可重新核对宿主/工具状态",
       "evidenceMissingHint": "暂时读不到终端屏读证据——可重新核对，或到终端人工确认",

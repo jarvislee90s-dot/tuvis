@@ -1697,7 +1697,15 @@ export type QueueJumpResult =
     }
   | { status: "queued"; itemId: number; position: number }
   | { status: "unavailable"; itemId: number; position: number; reason: string }
-  | { status: "failed"; error: string };
+  | {
+      status: "failed";
+      error: string;
+      /** 最后已写阶段（draft = 草稿已写 / enqueued = Tab 已入队 /
+       *  final_key = 最终键已写；null = 零写入）——独立于 error 文案。 */
+      writtenStage?: string | null;
+      /** 已写入但终端控制台复位失败的独立警告（与阶段同时出现） */
+      releaseWarning?: string | null;
+    };
 
 export async function queueJump(
   sessionId: string,
@@ -2419,7 +2427,16 @@ export type SessionModeSwitchResult =
       currentLabel?: string | null;
       observed?: MamMode | null;
     }
-  | { status: "failed"; error: string; dialogChecked?: boolean };
+  | {
+      status: "failed";
+      error: string;
+      dialogChecked?: boolean;
+      /** 已写入阶段（draft / enqueued / final_key；null = 零写入）。
+       *  第十轮复审：阶段事实独立于 error 文案，不被错误码本地化压平。 */
+      writtenStage?: string | null;
+      /** 已写入但终端控制台复位失败的独立警告 */
+      releaseWarning?: string | null;
+    };
 
 /** 终端配置读写（GET /session-mode、POST /session-mode/switch）的**冻结目标身份**
  *  （C08 / T01 共用语义）。

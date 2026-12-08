@@ -1526,7 +1526,7 @@ pub(crate) fn try_flush_with(
     auto_relay: bool,
     interrupt_confirmed: bool,
 ) -> (FlushOutcome, Option<String>) {
-    let (o, t, _) = try_flush_with_warning(
+    let (o, t, _, _) = try_flush_with_warning(
         st,
         item,
         jump,
@@ -1549,7 +1549,12 @@ pub(crate) fn try_flush_with_warning(
     turn_stop_mode: TurnStopMode,
     auto_relay: bool,
     interrupt_confirmed: bool,
-) -> (FlushOutcome, Option<String>, Option<u32>) {
+) -> (
+    FlushOutcome,
+    Option<String>,
+    Option<u32>,
+    Option<WriteStage>,
+) {
     // 会话 id 只在工具内唯一（watcher/dedup 同口径）：必须按 (tool, id) 复合匹配，
     // 跨工具撞 id 时裸 id 匹配会向错误会话的 pid 注入。
     //
@@ -1569,6 +1574,7 @@ pub(crate) fn try_flush_with_warning(
                 FlushOutcome::Held(HELD_REASON_STOP_UNVERIFIABLE.to_string()),
                 None,
                 None,
+                None,
             );
         }
         (fresh, observations, degraded)
@@ -1585,7 +1591,7 @@ pub(crate) fn try_flush_with_warning(
                 snap.epoch,
                 snap.scanned_at.elapsed()
             );
-            return (FlushOutcome::Deferred, None, None);
+            return (FlushOutcome::Deferred, None, None, None);
         }
         (snap.data, snap.relay_observations.clone(), snap.degraded)
     };
@@ -1594,7 +1600,7 @@ pub(crate) fn try_flush_with_warning(
         .into_iter()
         .find(|s| s.id == item.session_id && s.agent_type.tool_id() == item.agent_type)
     else {
-        return (FlushOutcome::Suspended, None, None);
+        return (FlushOutcome::Suspended, None, None, None);
     };
     // **R03-3（Major 1）**：本次派发目标 pid（= 决策所用快照里的 pid）。屏障的
     // 占位/提交与后续「事件推进 / 放行」都以它为准；pid 变化即视为不可核验。
@@ -1604,7 +1610,7 @@ pub(crate) fn try_flush_with_warning(
         // F01（修复轮次 2/3）：快照/扫表**不再推进闸门**——自动接力只由事件消费
         // 路径的运行事件（扫描快照版本）推进；此处只做投递态判定，不记证据。
         if !jump && !auto_relay {
-            return (FlushOutcome::Deferred, None, None);
+            return (FlushOutcome::Deferred, None, None, None);
         }
     }
     // ===== 无头**投递侧重判**（缺口收口点）=====
@@ -1630,7 +1636,7 @@ pub(crate) fn try_flush_with_warning(
             item.agent_type,
             session.pid
         );
-        return (FlushOutcome::Deferred, None, None);
+        return (FlushOutcome::Deferred, None, None, None);
     }
     // ===== F03 repair①：运行中 codex/kimi 无已验证原生 steer → 任何写入前 Held =====
     //
@@ -1651,6 +1657,7 @@ pub(crate) fn try_flush_with_warning(
                 );
                 return (
                     FlushOutcome::Held(HELD_REASON_STEER_UNVERIFIED.to_string()),
+                    None,
                     None,
                     None,
                 );
@@ -1686,7 +1693,7 @@ pub(crate) fn try_flush_with_warning(
                 "R02/R03 自动接力：fresh 归属、自然终态、屏读或可输入证据不足（会话 {}）——零认领零出站",
                 item.session_id
             );
-            return (FlushOutcome::Deferred, None, None);
+            return (FlushOutcome::Deferred, None, None, None);
         };
         dispatch_binding = binding;
     }
@@ -1771,6 +1778,7 @@ pub(crate) fn try_flush_with_warning(
                 FlushOutcome::Held(HELD_REASON_STOP_UNVERIFIABLE.to_string()),
                 None,
                 None,
+                None,
             );
         }
         if !stop_criterion_available(st, &session, &turn_stop_mode) {
@@ -1781,6 +1789,7 @@ pub(crate) fn try_flush_with_warning(
             );
             return (
                 FlushOutcome::Held(HELD_REASON_STOP_UNVERIFIABLE.to_string()),
+                None,
                 None,
                 None,
             );
@@ -1796,6 +1805,7 @@ pub(crate) fn try_flush_with_warning(
             );
             return (
                 FlushOutcome::Held(HELD_REASON_INTERRUPT_NOT_CONFIRMED.to_string()),
+                None,
                 None,
                 None,
             );
@@ -1824,6 +1834,7 @@ pub(crate) fn try_flush_with_warning(
                 FlushOutcome::Held(HELD_REASON_RESERVE_PERSIST_FAILED.to_string()),
                 None,
                 None,
+                None,
             );
         }
         Ok(None) => {
@@ -1836,7 +1847,7 @@ pub(crate) fn try_flush_with_warning(
                 item.id,
                 item.session_id
             );
-            return (FlushOutcome::Deferred, None, None);
+            return (FlushOutcome::Deferred, None, None, None);
         }
         // 认领成功：token 交给调用方 → settle 用它做所有权条件
         Ok(Some(token)) => token,
@@ -1852,6 +1863,7 @@ pub(crate) fn try_flush_with_warning(
             FlushOutcome::Held(HELD_REASON_BARRIER_PERSIST_FAILED.to_string()),
             None,
             None,
+            None,
         );
     }
     if auto_relay
@@ -1863,7 +1875,7 @@ pub(crate) fn try_flush_with_warning(
             item.id
         );
         dispatch.retry_same_terminal_without_write();
-        return (FlushOutcome::Deferred, Some(dispatch_token), None);
+        return (FlushOutcome::Deferred, Some(dispatch_token), None, None);
     }
     if esc_first {
         // ===== F03 repair round 2：barrier 在 **Stopped 之后**采样 =====
@@ -1891,6 +1903,7 @@ pub(crate) fn try_flush_with_warning(
                     FlushOutcome::Held(HELD_REASON_ESC_WRITE_FAILED.to_string()),
                     Some(dispatch_token.clone()),
                     None,
+                    None,
                 );
             }
             Ok(()) => {
@@ -1913,6 +1926,7 @@ pub(crate) fn try_flush_with_warning(
                             FlushOutcome::Held(HELD_REASON_STOP_UNCONFIRMED.to_string()),
                             Some(dispatch_token.clone()),
                             None,
+                            None,
                         );
                     }
                     crate::inject::confirm::TurnStopWait::Unverifiable => {
@@ -1925,6 +1939,7 @@ pub(crate) fn try_flush_with_warning(
                             FlushOutcome::Held(HELD_REASON_STOP_UNCONFIRMED.to_string()),
                             Some(dispatch_token.clone()),
                             None,
+                            None,
                         );
                     }
                     // wait_turn_stopped 只产出上面三态；防御按「未证实」收口
@@ -1932,6 +1947,7 @@ pub(crate) fn try_flush_with_warning(
                         return (
                             FlushOutcome::Held(HELD_REASON_STOP_UNCONFIRMED.to_string()),
                             Some(dispatch_token.clone()),
+                            None,
                             None,
                         );
                     }
@@ -1949,6 +1965,7 @@ pub(crate) fn try_flush_with_warning(
                         FlushOutcome::Held(reason.to_string()),
                         Some(dispatch_token.clone()),
                         None,
+                        None,
                     );
                 }
                 // F03 repair round 3：补扫/目标复核完成后、正文注入前，最终再读
@@ -1962,6 +1979,7 @@ pub(crate) fn try_flush_with_warning(
                     return (
                         FlushOutcome::Held(reason.to_string()),
                         Some(dispatch_token.clone()),
+                        None,
                         None,
                     );
                 }
@@ -1982,6 +2000,7 @@ pub(crate) fn try_flush_with_warning(
     let mut barrier_commit_error: Option<String> = None;
     // 写入成功但控制台复位失败的独立警告（不改变 outcome 终态）。
     let mut release_warning: Option<u32> = None;
+    let mut write_stage: Option<WriteStage> = None;
     macro_rules! commit_dispatch {
         () => {
             if let Err(e) = dispatch.commit(item) {
@@ -2011,6 +2030,7 @@ pub(crate) fn try_flush_with_warning(
             Err(e) => super::confirm::DirectReceipt::Failed(e),
             Ok(release) => {
                 release_fault = release_fault.or(release);
+                write_stage = Some(WriteStage::Draft);
                 match st
                     .injector
                     .locate_and_send_key_spec_release(session.pid, "tab", &spec)
@@ -2028,6 +2048,7 @@ pub(crate) fn try_flush_with_warning(
                     }
                     Ok(release) => {
                         release_fault = release_fault.or(release);
+                        write_stage = Some(WriteStage::Enqueued);
                         match st.injector.locate_and_send_key_spec_release(
                             session.pid,
                             "esc",
@@ -2035,6 +2056,7 @@ pub(crate) fn try_flush_with_warning(
                         ) {
                             Ok(release) => {
                                 release_fault = release_fault.or(release);
+                                write_stage = Some(WriteStage::FinalKey);
                                 // 草稿 + Tab + Esc 全部成功：正文已提交
                                 commit_dispatch!();
                                 let receipt = match super::confirm::await_jump_receipt(
@@ -2097,8 +2119,18 @@ pub(crate) fn try_flush_with_warning(
                 .locate_and_inject_spec_release(session.pid, &item.content, &spec)
             {
                 // 注入失败短路确认（时序锁语义）：确认只在注入成功后起跑
-                Err(e) => return (FlushOutcome::Failed(e), Some(dispatch_token.clone()), None),
-                Ok(release) => release,
+                Err(e) => {
+                    return (
+                        FlushOutcome::Failed(e),
+                        Some(dispatch_token.clone()),
+                        None,
+                        None,
+                    )
+                }
+                Ok(release) => {
+                    write_stage = Some(WriteStage::Draft);
+                    release
+                }
             };
         let receipt = {
             {
@@ -2186,7 +2218,7 @@ pub(crate) fn try_flush_with_warning(
             super::confirm::DirectReceipt::Failed(e) => FlushOutcome::Failed(e),
         }
     };
-    (outcome, Some(dispatch_token), release_warning)
+    (outcome, Some(dispatch_token), release_warning, write_stage)
 }
 
 /// 脚本化屏序列的类型别名（clippy::type_complexity 收敛，对齐 `ViaHostsSource` 先例）：
@@ -2938,6 +2970,33 @@ pub struct DispatchResult {
     /// 写入已成功、但控制台复位失败的错误码（第八轮复审 Important 1）：
     /// **独立警告**，不改变 outcome 终态（Confirmed 仍 Sent、Submitted 仍中性）。
     pub release_warning: Option<u32>,
+    /// **最后已写阶段**（第十轮复审 Important 3）：多步投递（codex 草稿→Tab→Esc）
+    /// 的进度事实，独立于错误文案，避免被 i18n 整句替换压平。
+    pub written_stage: Option<WriteStage>,
+}
+
+/// 多步投递的**实际写入进度**（只由真正写成功的步骤推进，不用推测）。
+///
+/// 顺序语义（codex 键序）：`Draft`（正文进 composer）→ `Enqueued`（Tab 已入宿主
+/// 队列）→ `FinalKey`（Esc 直插已发出）。Claude 单段正文 = `Draft`。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WriteStage {
+    /// 正文已写入（codex 草稿 / claude 正文）
+    Draft,
+    /// Tab 已入宿主队列（消息已进 codex 队列，尚未直插）
+    Enqueued,
+    /// 最终键（Esc / 提交回车）已写入
+    FinalKey,
+}
+
+impl WriteStage {
+    pub fn wire(self) -> &'static str {
+        match self {
+            WriteStage::Draft => "draft",
+            WriteStage::Enqueued => "enqueued",
+            WriteStage::FinalKey => "final_key",
+        }
+    }
 }
 
 /// 单次投递内核（显式路径：端点直发 / 插队复用）：jump=true 越过「仍在运行」复核
@@ -3129,6 +3188,7 @@ pub(crate) fn flush_one_full_scoped(
             outcome: FlushOutcome::Deferred,
             attempted_item_id: None,
             release_warning: None,
+            written_stage: None,
         };
     };
     // F03 repair round 3：双写失败的强制 held 行——自动路径（事件臂/扫表/对账/
@@ -3144,11 +3204,12 @@ pub(crate) fn flush_one_full_scoped(
             outcome: FlushOutcome::Deferred,
             attempted_item_id: Some(item.id),
             release_warning: None,
+            written_stage: None,
         };
     }
     // 3+4) 快照复核 + 注入 + 确认：零 DB 锁（session_source 生产实现内部会锁同一把
     //      全局 DB，锁内调用即自锁死锁——见模块头锁纪律）
-    let (outcome, reserved_token, release_warning) = try_flush_with_warning(
+    let (outcome, reserved_token, release_warning, written_stage) = try_flush_with_warning(
         st,
         &item,
         jump,
@@ -3181,6 +3242,7 @@ pub(crate) fn flush_one_full_scoped(
                 outcome,
                 attempted_item_id,
                 release_warning,
+                written_stage,
             };
         }
         // **R01 修复轮 5（Important 4）**：`Failed` 分支的 settle 错误（`QUEUE_FAILED_
@@ -3195,12 +3257,14 @@ pub(crate) fn flush_one_full_scoped(
             outcome: FlushOutcome::Failed(e),
             attempted_item_id,
             release_warning,
+            written_stage,
         };
     }
     DispatchResult {
         outcome,
         attempted_item_id,
         release_warning,
+        written_stage,
     }
 }
 
@@ -3270,7 +3334,7 @@ pub(crate) fn flush_given_detailed(
     turn_stop_mode: TurnStopMode,
     interrupt_confirmed: bool,
 ) -> DispatchResult {
-    let (outcome, reserved_token, release_warning) = try_flush_with_warning(
+    let (outcome, reserved_token, release_warning, written_stage) = try_flush_with_warning(
         st,
         item,
         jump,
@@ -3302,18 +3366,21 @@ pub(crate) fn flush_given_detailed(
                 outcome,
                 attempted_item_id: Some(item.id),
                 release_warning,
+                written_stage,
             };
         }
         return DispatchResult {
             outcome: FlushOutcome::Failed(e),
             attempted_item_id: Some(item.id),
             release_warning,
+            written_stage,
         };
     }
     DispatchResult {
         outcome,
         attempted_item_id: Some(item.id),
         release_warning,
+        written_stage,
     }
 }
 
@@ -3372,6 +3439,7 @@ pub(crate) fn flush_given_if_visible_confirmed_detailed(
             outcome: FlushOutcome::Deferred,
             attempted_item_id: Some(item.id),
             release_warning: None,
+            written_stage: None,
         };
     }
     // F03 repair round 4/5：**可能已发送**（正文已注入但 mark_sent 落账失败）的行，
@@ -3405,6 +3473,7 @@ pub(crate) fn flush_given_if_visible_confirmed_detailed(
                 outcome: FlushOutcome::Held(HELD_REASON_SENT_PERSIST_FAILED.to_string()),
                 attempted_item_id: Some(item.id),
                 release_warning: None,
+                written_stage: None,
             };
         }
         // R01：reserved 行 = 另一次派发正在进行 / 上次派发在落账前崩溃。普通 jump
@@ -3419,6 +3488,7 @@ pub(crate) fn flush_given_if_visible_confirmed_detailed(
                 outcome: FlushOutcome::Held(RESERVED_REASON_DISPATCH_RESERVED.to_string()),
                 attempted_item_id: Some(item.id),
                 release_warning: None,
+                written_stage: None,
             };
         }
     }
@@ -3928,6 +3998,11 @@ mod tests {
         /// 写入成功但控制台复位失败的注入缝（第八轮复审 Important 1）：模拟
         /// Windows「已写入 + 复位失败」，验证队列仍保留提交屏障与防重语义。
         release_fault: Option<u32>,
+        /// 仅**正文/草稿**路径的复位故障（第十轮复审 Important 4：分步故障，
+        /// 不让每步同一码而无法证明来源）。
+        release_fault_text: Option<u32>,
+        /// 仅**指定键**路径的复位故障（`None` = 所有键）。
+        release_fault_key: Option<(&'static str, u32)>,
     }
 
     impl FakeInjector {
@@ -3941,6 +4016,8 @@ mod tests {
                 inject_hook: None,
                 key_hook: None,
                 release_fault: None,
+                release_fault_text: None,
+                release_fault_key: None,
             })
         }
         fn failing(reason: &'static str) -> std::sync::Arc<Self> {
@@ -3953,6 +4030,8 @@ mod tests {
                 inject_hook: None,
                 key_hook: None,
                 release_fault: None,
+                release_fault_text: None,
+                release_fault_key: None,
             })
         }
         /// 指定键失败的假体（codex「Tab 成功、Esc 失败」半步用例）
@@ -3966,6 +4045,8 @@ mod tests {
                 inject_hook: None,
                 key_hook: None,
                 release_fault: None,
+                release_fault_text: None,
+                release_fault_key: None,
             })
         }
         /// 注入时执行 hook 的假体（F01 提交边界竞态用例）
@@ -3981,6 +4062,8 @@ mod tests {
                 inject_hook: Some(hook),
                 key_hook: None,
                 release_fault: None,
+                release_fault_text: None,
+                release_fault_key: None,
             })
         }
         /// 按键成功后执行 hook 的假体（F03：Esc 生效后的状态/目标变化）
@@ -3994,6 +4077,8 @@ mod tests {
                 inject_hook: None,
                 key_hook: Some(hook),
                 release_fault: None,
+                release_fault_text: None,
+                release_fault_key: None,
             })
         }
         /// 指定键失败 + 写入成功但复位失败的假体（第九轮：Tab 成功 → Esc 失败）。
@@ -4007,6 +4092,8 @@ mod tests {
                 inject_hook: None,
                 key_hook: None,
                 release_fault: Some(code),
+                release_fault_text: None,
+                release_fault_key: None,
             })
         }
         /// 写入成功但复位失败的假体（模拟 Windows「已写入 + 复位失败」）。
@@ -4020,7 +4107,23 @@ mod tests {
                 inject_hook: None,
                 key_hook: None,
                 release_fault: Some(code),
+                release_fault_text: None,
+                release_fault_key: None,
             })
+        }
+        /// 仅正文/草稿注入复位故障（第十轮：证明警告来自正文写入）。
+        fn text_release_fault(code: u32) -> std::sync::Arc<Self> {
+            let mut inj = Self::ok();
+            let inner = std::sync::Arc::get_mut(&mut inj).expect("新建 Arc 独占");
+            inner.release_fault_text = Some(code);
+            inj
+        }
+        /// 仅指定键注入复位故障（证明警告来自该终键）。
+        fn key_release_fault(key: &'static str, code: u32) -> std::sync::Arc<Self> {
+            let mut inj = Self::ok();
+            let inner = std::sync::Arc::get_mut(&mut inj).expect("新建 Arc 独占");
+            inner.release_fault_key = Some((key, code));
+            inj
         }
         fn recorded(&self) -> Vec<(u32, String)> {
             self.calls.lock().unwrap().clone()
@@ -4091,7 +4194,7 @@ mod tests {
             spec: &crate::inject::families::FamilySpec,
         ) -> Result<Option<u32>, String> {
             self.locate_and_inject_spec(pid, text, spec)
-                .map(|()| self.release_fault)
+                .map(|()| self.release_fault_text.or(self.release_fault))
         }
         fn locate_and_inject_draft_spec_release(
             &self,
@@ -4100,7 +4203,7 @@ mod tests {
             spec: &crate::inject::families::FamilySpec,
         ) -> Result<Option<u32>, String> {
             self.locate_and_inject_draft_spec(pid, text, spec)
-                .map(|()| self.release_fault)
+                .map(|()| self.release_fault_text.or(self.release_fault))
         }
         fn locate_and_send_key_spec_release(
             &self,
@@ -4108,8 +4211,12 @@ mod tests {
             key: &str,
             spec: &crate::inject::families::FamilySpec,
         ) -> Result<Option<u32>, String> {
-            self.locate_and_send_key_spec(pid, key, spec)
-                .map(|()| self.release_fault)
+            self.locate_and_send_key_spec(pid, key, spec).map(|()| {
+                self.release_fault_key
+                    .filter(|(k, _)| *k == key)
+                    .map(|(_, code)| code)
+                    .or(self.release_fault)
+            })
         }
         fn locate_and_send_key_inner(&self, _pid: u32, key: &str) -> Result<(), String> {
             self.ops.lock().unwrap().push(format!("key:{key}"));
@@ -7923,6 +8030,8 @@ mod tests {
             inject_hook: None,
             key_hook: None,
             release_fault: None,
+            release_fault_text: None,
+            release_fault_key: None,
         });
         // 可输入态才允许 codex 键序写入（运行中由 steer_unverified 硬门前置拦截）
         let mut s = sess("s-cxf", SessionStatus::Idle, 4272);
@@ -8021,6 +8130,8 @@ mod tests {
             inject_hook: None,
             key_hook: None,
             release_fault: Some(0x1234),
+            release_fault_text: None,
+            release_fault_key: None,
         });
         let mut s = sess("s-relf-tab", SessionStatus::Idle, 4282);
         s.agent_type = AgentType::Codex;
@@ -8145,7 +8256,8 @@ mod tests {
     /// 末步（Esc）复位失败 → 写入事实保留（不报零写）、警告独立透出、只写一次。
     #[test]
     fn codex_jump_final_key_release_fault_keeps_written_fact() {
-        let inj = FakeInjector::ok_with_release_fault(0x4567);
+        // **只**在最终键 Esc 注入复位故障（草稿/Tab 正常）——证明警告来自终键。
+        let inj = FakeInjector::key_release_fault("esc", 0x4567);
         let mut s = sess("s-final-key", SessionStatus::Idle, 4285);
         s.agent_type = AgentType::Codex;
         let st = state_with(vec![s], inj.clone());
@@ -8164,7 +8276,12 @@ mod tests {
         assert_eq!(
             dispatch.release_warning,
             Some(0x4567),
-            "最终键复位失败必须透出独立警告"
+            "最终键（Esc）复位失败必须透出独立警告"
+        );
+        assert_eq!(
+            dispatch.written_stage,
+            Some(WriteStage::FinalKey),
+            "阶段必须是最终键"
         );
         assert!(
             matches!(

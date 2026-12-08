@@ -2507,6 +2507,12 @@
       "delivered": "Delivered to the terminal",
       "releaseWarning": "Delivered to the terminal, but the console reset failed — verify the terminal manually (do not resend)",
       "submitted": "Delivery attempted, not yet confirmed",
+      "releaseWarningUnconfirmed": "Written but delivery is unconfirmed, and the console reset failed — verify the terminal manually (do not resend)",
+      "writtenStage": {
+        "draft": "draft already written",
+        "enqueued": "already enqueued in the terminal",
+        "final_key": "final key already sent"
+      },
       "submittedAmbiguous": "(same-text submissions pending; draft kept)",
       "queuedNoPosition": "Queued",
       "jumpNow": "Send now",
@@ -3510,6 +3516,12 @@
       "switching": "Switching…",
       "sentVerifyHint": "Switch keys sent — verify the terminal mode manually",
       "sessionEnded": "The session has ended — return to the board and refresh",
+      "releaseWarning": "The terminal console reset failed; the attach state is uncertain — verify the terminal manually",
+      "writtenStage": {
+        "draft": "draft/command already written",
+        "enqueued": "already enqueued in the terminal",
+        "final_key": "final key already sent"
+      },
       "noMechanism": "Mode switching is unverified for this tool",
       "unsupportedHint": "The host does not support mode switching for this tool (no verified mechanism) — re-check the host/tool state to recover",
       "evidenceMissingHint": "Terminal screen-read evidence is temporarily unavailable — re-check, or verify manually in the terminal",

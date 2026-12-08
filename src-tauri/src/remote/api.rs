@@ -2132,6 +2132,7 @@ pub async fn session_send(
                     outcome: crate::inject::queue::FlushOutcome::Deferred,
                     attempted_item_id: None,
                     release_warning: None,
+                    written_stage: None,
                 };
             };
             crate::inject::queue::flush_one_detailed_scoped(
@@ -2150,6 +2151,7 @@ pub async fn session_send(
                 ),
                 attempted_item_id: None,
                 release_warning: None,
+                written_stage: None,
             }
         });
         // 本次结果是否「属于刚入队的这条」——只有如此才允许把它套在本条的回执上。
@@ -2925,12 +2927,6 @@ pub async fn session_queue_jump(
     if device_identity(&st, &headers).is_none() {
         return forbidden_defense();
     }
-    let failed_body = |e: String| {
-        json_no_store(
-            StatusCode::OK,
-            serde_json::json!({ "status": "failed", "error": e }),
-        )
-    };
     // 前查归属（借 retract 语义）+ 取整行（点名投递需要 item 字段），无可见项 → 404。
     // F03 repair⑤：visible 含 held——用户显式重试都要能点到保留行（随后清 held）。
     // **C04 / C-6**：单行归属按 (session_id, agent_type, item_id) 复合键核验——行属于
@@ -2960,6 +2956,7 @@ pub async fn session_queue_jump(
                 outcome: crate::inject::queue::FlushOutcome::Deferred,
                 attempted_item_id: None,
                 release_warning: None,
+                written_stage: None,
             };
         };
         // 守卫下再校验可见归属（守卫入闭包的伴随义务）：上方前查已不在守卫下，
@@ -2985,10 +2982,12 @@ pub async fn session_queue_jump(
                 ),
                 attempted_item_id: None,
                 release_warning: None,
+                written_stage: None,
             }
         }
     };
     let release_warning = outcome.release_warning;
+    let written_stage = outcome.written_stage;
     match outcome.outcome {
         crate::inject::queue::FlushOutcome::Sent => {
             json_no_store(
@@ -3103,7 +3102,21 @@ pub async fn session_queue_jump(
                 }),
             )
         }
-        crate::inject::queue::FlushOutcome::Failed(e) => failed_body(e),
+        // 第十轮复审 Important 3：失败也带结构化阶段与独立警告（错误文案可能
+        // 被 i18n 整句本地化，阶段事实必须独立于文案）。
+        crate::inject::queue::FlushOutcome::Failed(e) => {
+            let mut body = serde_json::json!({
+                "status": "failed",
+                "error": e,
+                "writtenStage": written_stage.map(|s| s.wire()),
+            });
+            if let Some(code) = release_warning {
+                body["releaseWarning"] = serde_json::json!(format!(
+                    "INJECT_ATTACH_RELEASE_FAILED: 终端控制台复位失败（0x{code:08X}），附加态不确定——请人工核对终端"
+                ));
+            }
+            json_no_store(StatusCode::OK, body)
+        }
         // Deferred/Suspended（含守卫忙让位/已被他方消费）：行保持 pending 或已退出，
         // 语义即排队——回查 pending 取该条目实时位次回执
         crate::inject::queue::FlushOutcome::Deferred
@@ -12703,6 +12716,7 @@ pub async fn session_mode_switch(
                     Err(format!("{MODE_TARGET_REJECT}host_changed")),
                     None,
                     None,
+                    None,
                     false,
                 ));
             }
@@ -12720,6 +12734,7 @@ pub async fn session_mode_switch(
                         Err(format!("{MODE_TARGET_REJECT}{}", err.code())),
                         None,
                         None,
+                        None,
                         false,
                     ));
                 }
@@ -12729,12 +12744,14 @@ pub async fn session_mode_switch(
                     Err(format!("{MODE_TARGET_REJECT}target_changed")),
                     None,
                     None,
+                    None,
                     false,
                 ));
             }
             if codex_app_form(&current) {
                 return Some((
                     Err(format!("{MODE_TARGET_REJECT}{APP_FORM_PENDING_CODE}")),
+                    None,
                     None,
                     None,
                     false,
@@ -12748,12 +12765,14 @@ pub async fn session_mode_switch(
                     Err(format!("{MODE_TARGET_REJECT}screen_unavailable")),
                     None,
                     None,
+                    None,
                     false,
                 ))
             }
             Some(lines) if !macos_mode_screen_safe(&tool_for_inject, &lines) => {
                 return Some((
                     Err(format!("{MODE_TARGET_REJECT}blocked_by_dialog")),
+                    None,
                     None,
                     None,
                     false,
@@ -12801,6 +12820,8 @@ pub async fn session_mode_switch(
         // 失败时，不得压成普通投递失败（会丢失 key_sent 与回读、审计语义）。
         // 复位故障单独收集，最终以 key_sent + release 提示如实回报。
         let release_fault = std::cell::Cell::new(None::<u32>);
+        // 最后已写阶段（由各步真实写入推进，不靠 touched 推断零写）
+        let written_stage = std::cell::Cell::new(None::<crate::inject::queue::WriteStage>);
         let send_key = |key: &str| {
             #[cfg(target_os = "macos")]
             let result = injector.locate_and_send_key_bound_deadline(
@@ -12816,6 +12837,7 @@ pub async fn session_mode_switch(
                     if let Some(code) = release {
                         release_fault.set(Some(code));
                     }
+                    written_stage.set(Some(crate::inject::queue::WriteStage::FinalKey));
                     Ok(())
                 }
                 Err(error) => Err(error),
@@ -12843,6 +12865,7 @@ pub async fn session_mode_switch(
                     if let Some(code) = release {
                         release_fault.set(Some(code));
                     }
+                    written_stage.set(Some(crate::inject::queue::WriteStage::Draft));
                     Ok(())
                 }
                 Err(error) => Err(error),
@@ -12958,6 +12981,7 @@ pub async fn session_mode_switch(
                             &spec,
                             &injector,
                             &release_fault,
+                            &written_stage,
                         )
                     }
                 } else {
@@ -12999,6 +13023,7 @@ pub async fn session_mode_switch(
                                     &spec,
                                     &injector,
                                     &release_fault,
+                                    &written_stage,
                                 )
                             }
                         }
@@ -13123,15 +13148,22 @@ pub async fn session_mode_switch(
                 &audit_result,
             );
         }
-        Some((result, locked, release_fault.get(), touched.get()))
+        Some((
+            result,
+            locked,
+            release_fault.get(),
+            written_stage.get(),
+            touched.get(),
+        ))
     })
     .await;
     // 第八轮复审 Important 1：切档已投递但复位失败 → 仍按 key_sent 回执（保留
     // 回读与审计事实），追加复位故障提示；绝不压成 failed（否则前端显示未发送）。
-    let (result, release_fault, wrote) = match attempt {
-        Ok(Some((Ok(attempt), locked, release, wrote))) => (
+    let (result, release_fault, written_stage, wrote) = match attempt {
+        Ok(Some((Ok(attempt), locked, release, stage, wrote))) => (
             Ok(locked.unwrap_or_else(|| ModeToggleWait::from(attempt))),
             release,
+            stage,
             wrote,
         ),
         // 忙让位（None 哨兵）：不落审计（无投递发生）
@@ -13144,7 +13176,7 @@ pub async fn session_mode_switch(
                 }),
             );
         }
-        Ok(Some((Err(e), _, release, wrote))) => (Err(e), release, wrote),
+        Ok(Some((Err(e), _, release, stage, wrote))) => (Err(e), release, stage, wrote),
         Err(e) => {
             log::error!("session-mode 投递任务异常: {e}");
             return json_no_store(
@@ -13206,7 +13238,9 @@ pub async fn session_mode_switch(
             // 第九轮复审 Important 2：菜单/多步路径**先写过再失败**时，错误回执必须
             // 携带已写阶段与独立复位警告——否则前端只看到「failed」，丢失
             // 「草稿已写 / 菜单已开 / 变更已提交」事实。
-            let stage = if wrote { Some("written") } else { None };
+            let stage = written_stage.map(|s| s.wire());
+            // 已写事实 = 显式写入记录 或 旧 touched 标记（两者任一）
+            let wrote = wrote || written_stage.is_some();
             json_no_store(
                 StatusCode::OK,
                 serde_json::json!({
@@ -13798,6 +13832,7 @@ fn menu_stages(
     spec: &crate::inject::families::FamilySpec,
     injector: &std::sync::Arc<dyn crate::inject::engine::Injector>,
     release_fault: &std::cell::Cell<Option<u32>>,
+    written_stage: &std::cell::Cell<Option<crate::inject::queue::WriteStage>>,
 ) -> Result<InjectAttempt, String> {
     #[cfg(not(windows))]
     {
@@ -13812,6 +13847,7 @@ fn menu_stages(
             spec,
             injector,
             release_fault,
+            written_stage,
         );
         Err(
             "RAPI_NO_SCREENREAD: 本平台无屏读，权限菜单无法定位（命令已发送，请在终端选择档位）"
@@ -13839,6 +13875,7 @@ fn menu_stages(
                             if let Some(code) = release {
                                 release_fault.set(Some(code));
                             }
+                            written_stage.set(Some(crate::inject::queue::WriteStage::FinalKey));
                             key_delay();
                             Ok(())
                         }
@@ -13857,16 +13894,18 @@ fn menu_stages(
                     let rounds = crate::inject::timing::poll_rounds(
                         crate::inject::timing::CODEX_MENU_OPEN_POLL_TOTAL_MS,
                     );
-                    let mut write = || match injector
-                        .locate_and_inject_draft_spec_release(pid, open_cmd, spec)
-                    {
-                        Ok(release) => {
-                            if let Some(code) = release {
-                                release_fault.set(Some(code));
+                    let mut write = || {
+                        match injector.locate_and_inject_draft_spec_release(pid, open_cmd, spec) {
+                            Ok(release) => {
+                                if let Some(code) = release {
+                                    release_fault.set(Some(code));
+                                }
+                                // 真实写成功才推进阶段（不用 touched 推断）
+                                written_stage.set(Some(crate::inject::queue::WriteStage::Draft));
+                                Ok(())
                             }
-                            Ok(())
+                            Err(e) => Err(e),
                         }
-                        Err(e) => Err(e),
                     };
                     let mut ready = || read_screen_lines(pid);
                     let mut send = |key: &str| match injector
@@ -13876,6 +13915,7 @@ fn menu_stages(
                             if let Some(code) = release {
                                 release_fault.set(Some(code));
                             }
+                            written_stage.set(Some(crate::inject::queue::WriteStage::FinalKey));
                             Ok(())
                         }
                         Err(e) => Err(e),

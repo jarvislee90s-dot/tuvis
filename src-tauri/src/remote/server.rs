@@ -5558,6 +5558,13 @@ mod tests {
         /// 写入成功但控制台复位失败的码（第八轮复审 Important 1：切档臂必须
         /// 仍报 key_sent + 复位故障提示，不得压成 failed）。
         release_fault: Option<u32>,
+        /// **仅正文/草稿**写入路径注入的复位故障（第十轮复审 Important 4：
+        /// 与按键故障分开，避免「每步同一故障码」无法证明来源）。
+        release_fault_text: Option<u32>,
+        /// **仅指定键**写入路径注入的复位故障（`None` = 所有键）。
+        release_fault_key: Option<(&'static str, u32)>,
+        /// 指定键写入**失败**（Esc 失败等分步失败路径）。
+        key_fail_on: Option<&'static str>,
     }
 
     impl FakeInjector {
@@ -5570,6 +5577,9 @@ mod tests {
                 #[cfg(target_os = "macos")]
                 requires_bound_target: false,
                 release_fault: None,
+                release_fault_text: None,
+                release_fault_key: None,
+                key_fail_on: None,
             })
         }
         /// 要求绑定屏读目标的假体：屏文本可用但没有 `ScreenReadTarget` 时，
@@ -5585,6 +5595,9 @@ mod tests {
                 #[cfg(target_os = "macos")]
                 requires_bound_target: true,
                 release_fault: None,
+                release_fault_text: None,
+                release_fault_key: None,
+                key_fail_on: None,
             })
         }
         fn failing(reason: &'static str) -> std::sync::Arc<Self> {
@@ -5596,7 +5609,24 @@ mod tests {
                 #[cfg(target_os = "macos")]
                 requires_bound_target: false,
                 release_fault: None,
+                release_fault_text: None,
+                release_fault_key: None,
+                key_fail_on: None,
             })
+        }
+        /// 仅正文写入注入复位故障（按键不受影响）。
+        fn with_text_release_fault(code: u32) -> std::sync::Arc<Self> {
+            let mut inj = Self::ok();
+            let inner = std::sync::Arc::get_mut(&mut inj).expect("新建 Arc 独占");
+            inner.release_fault_text = Some(code);
+            inj
+        }
+        /// 仅指定键注入复位故障（正文/其他键不受影响）。
+        fn with_key_release_fault(key: &'static str, code: u32) -> std::sync::Arc<Self> {
+            let mut inj = Self::ok();
+            let inner = std::sync::Arc::get_mut(&mut inj).expect("新建 Arc 独占");
+            inner.release_fault_key = Some((key, code));
+            inj
         }
         fn recorded(&self) -> Vec<(u32, String)> {
             self.calls.lock().unwrap().clone()
@@ -5622,6 +5652,24 @@ mod tests {
         fn requires_bound_target(&self) -> bool {
             self.requires_bound_target
         }
+        fn locate_and_inject_spec_release(
+            &self,
+            pid: u32,
+            text: &str,
+            spec: &crate::inject::families::FamilySpec,
+        ) -> Result<Option<u32>, String> {
+            self.locate_and_inject_spec(pid, text, spec)
+                .map(|()| self.release_fault_text.or(self.release_fault))
+        }
+        fn locate_and_inject_draft_spec_release(
+            &self,
+            pid: u32,
+            text: &str,
+            spec: &crate::inject::families::FamilySpec,
+        ) -> Result<Option<u32>, String> {
+            self.locate_and_inject_draft_spec(pid, text, spec)
+                .map(|()| self.release_fault_text.or(self.release_fault))
+        }
         fn locate_and_inject(&self, pid: u32, text: &str) -> Result<(), String> {
             self.calls.lock().unwrap().push((pid, text.to_string()));
             match self.fail {
@@ -5642,8 +5690,12 @@ mod tests {
             key: &str,
             spec: &crate::inject::families::FamilySpec,
         ) -> Result<Option<u32>, String> {
-            self.locate_and_send_key_spec(pid, key, spec)
-                .map(|()| self.release_fault)
+            self.locate_and_send_key_spec(pid, key, spec).map(|()| {
+                self.release_fault_key
+                    .filter(|(k, _)| *k == key)
+                    .map(|(_, code)| code)
+                    .or(self.release_fault)
+            })
         }
         fn locate_and_send_key_spec(
             &self,
@@ -5655,6 +5707,9 @@ mod tests {
                 .lock()
                 .unwrap()
                 .push((pid, key.to_string(), spec.family));
+            if self.key_fail_on == Some(key) {
+                return Err(format!("按键写入失败（假体：指定 {key} 失败）"));
+            }
             self.locate_and_send_key(pid, key)
         }
         fn locate_and_send_key_spec_deadline(
@@ -8549,6 +8604,123 @@ mod tests {
         let _ = fake.recorded();
     }
 
+    /// **第十轮复审 Important 3（jump 失败阶段）**：写入已发生后 Esc 失败 → HTTP
+    /// `failed` 回执仍带 `writtenStage=enqueued` 与独立 `releaseWarning`（不被
+    /// 错误码本地化压平）。
+    #[tokio::test]
+    #[cfg_attr(
+        not(any(windows, target_os = "macos")),
+        ignore = "注入平台门（inject/routing.rs）：仅 Windows/macOS 可注入，本测走注入链"
+    )]
+    async fn session_queue_jump_failure_keeps_written_stage_and_warning() {
+        // **场景 A**：草稿+Tab 成功、Esc **写入失败** → 阶段必须是 enqueued，
+        // 且因终键未写入，**不应**有复位警告（警告只属于已写步骤）。
+        let mut fail_esc = FakeInjector::ok();
+        {
+            let m = std::sync::Arc::get_mut(&mut fail_esc).unwrap();
+            m.key_fail_on = Some("esc");
+        }
+        let state_a = codex_form_state(
+            fail_esc.clone(),
+            crate::session::ProcessForm::Cli,
+            &[("sess_r10_stage_a", 991)],
+        );
+        persist_named_device(&state_a, "mm", "测试设备");
+        let id_a = state_a.store.with(|c| {
+            crate::database::dao::inject_queue::enqueue_conn(
+                c,
+                "sess_r10_stage_a",
+                "codex",
+                "d",
+                "dev",
+                "阶段A",
+                1000,
+            )
+        });
+        let body_a = body_string(
+            router(state_a.clone())
+                .oneshot(req(
+                    "POST",
+                    "/m/api/v1/session-queue/jump",
+                    Some("mam_device=mm"),
+                    Some(
+                        &serde_json::json!({
+                            "sessionId": "sess_r10_stage_a",
+                            "itemId": id_a,
+                            "agentType": "codex",
+                        })
+                        .to_string(),
+                    ),
+                ))
+                .await
+                .unwrap(),
+        )
+        .await;
+        let va: serde_json::Value = serde_json::from_str(&body_a).unwrap();
+        assert_eq!(va["status"], "failed", "{body_a}");
+        assert_eq!(
+            va["writtenStage"], "enqueued",
+            "Tab 成功后失败必须标「已入队」：{body_a}"
+        );
+        assert!(
+            va["releaseWarning"].is_null(),
+            "终键未写入时不得伪造复位警告：{body_a}"
+        );
+
+        // **场景 B**：三步全成功、但**终键 Esc** 复位失败 → delivered +
+        // 仅由 Esc 触发的独立警告（正文/Tab 均无故障）。
+        let mut esc_release = FakeInjector::ok();
+        {
+            let m = std::sync::Arc::get_mut(&mut esc_release).unwrap();
+            m.release_fault_key = Some(("esc", 0x3456));
+        }
+        let state_b = codex_form_state(
+            esc_release.clone(),
+            crate::session::ProcessForm::Cli,
+            &[("sess_r10_stage_b", 992)],
+        );
+        persist_named_device(&state_b, "mm", "测试设备");
+        let id_b = state_b.store.with(|c| {
+            crate::database::dao::inject_queue::enqueue_conn(
+                c,
+                "sess_r10_stage_b",
+                "codex",
+                "d",
+                "dev",
+                "阶段B",
+                1000,
+            )
+        });
+        let body_b = body_string(
+            router(state_b.clone())
+                .oneshot(req(
+                    "POST",
+                    "/m/api/v1/session-queue/jump",
+                    Some("mam_device=mm"),
+                    Some(
+                        &serde_json::json!({
+                            "sessionId": "sess_r10_stage_b",
+                            "itemId": id_b,
+                            "agentType": "codex",
+                        })
+                        .to_string(),
+                    ),
+                ))
+                .await
+                .unwrap(),
+        )
+        .await;
+        let vb: serde_json::Value = serde_json::from_str(&body_b).unwrap();
+        assert_eq!(vb["status"], "delivered", "{body_b}");
+        assert!(
+            vb["releaseWarning"]
+                .as_str()
+                .is_some_and(|w| w.contains("INJECT_ATTACH_RELEASE_FAILED")),
+            "终键复位故障必须透出独立警告：{body_b}"
+        );
+        assert!(!body_b.contains("可重试"), "不得出现重发提示：{body_b}");
+    }
+
     /// **R01 端点投影：reserved 行普通 jump 让位（零正文，unavailable + reason）。**
     #[tokio::test]
     #[cfg_attr(
@@ -9973,15 +10145,10 @@ mod tests {
     /// 终态不变，独立 `releaseWarning` 透出，**无「可重试」提示**。
     #[tokio::test]
     async fn session_send_delivered_carries_release_warning_without_retry_hint() {
-        use crate::inject::engine::Injector;
-        // 我方注入器：写入成功、确认探针命中（Confirmed），并带复位故障。
-        let fake = FakeInjector::ok();
-        let mut fault_inj = FakeInjector::ok();
-        std::sync::Arc::get_mut(&mut fault_inj)
-            .unwrap()
-            .release_fault = Some(0x1234);
+        // 故障打在**正文**写入路径（按键不受影响），精确证明警告来源。
+        let inj = FakeInjector::with_text_release_fault(0x1234);
         let state = inject_state_full(
-            fault_inj.clone(),
+            inj.clone(),
             std::sync::Arc::new(|_, _, _| true),
             std::sync::Arc::new(|_, _| None),
             std::sync::Arc::new(|_, _| None),
@@ -10000,27 +10167,19 @@ mod tests {
         assert_eq!(r.status(), 200);
         let body = body_string(r).await;
         let v: serde_json::Value = serde_json::from_str(&body).unwrap();
-        // 终态取决于确认链（本夹具无条件证据 → 中性 submitted；核心断言是
-        // **不得变成可重发的 failed**）。
+        // 终态取决于确认链，但**绝不能是 failed**（写入成功的事实必须保留）。
         assert!(
             v["status"] == "delivered" || v["status"] == "submitted",
             "写入成功 + 复位失败不得落 failed：{body}"
         );
-        if v["status"] == "delivered" {
-            assert!(
-                v["releaseWarning"]
-                    .as_str()
-                    .is_some_and(|w| w.contains("INJECT_ATTACH_RELEASE_FAILED")),
-                "delivered 必须透出独立复位警告：{body}"
-            );
-        }
         assert!(
-            !body.contains("可重试"),
-            "不得出现重发提示（已写入）：{body}"
+            v["releaseWarning"]
+                .as_str()
+                .is_some_and(|w| w.contains("INJECT_ATTACH_RELEASE_FAILED")),
+            "两个终态都必须携带独立复位警告：{body}"
         );
-        assert_eq!(fault_inj.recorded().len(), 1, "正文只写一次");
-        let _ = fake.recorded();
-        let _ = Injector::name(&*fault_inj);
+        assert!(!body.contains("可重试"), "不得出现重发提示：{body}");
+        assert_eq!(inj.recorded().len(), 1, "正文只写一次");
     }
 
     /// 慢测」纪律的已知例外，见 T3 报告）；会话用全测试集唯一 id sess_t3——

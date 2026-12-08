@@ -282,7 +282,14 @@ type Receipt =
        *  「修改」确认出队后据此放回输入框，零额外请求。条目内容在队内不可变 */
       content: string;
     }
-  | { kind: "failed"; error: string }
+  | {
+      kind: "failed";
+      error: string;
+      /** 第十轮复审 Important 3：插队失败的**已写阶段**（draft/enqueued/final_key）
+       *  与独立复位警告——结构化字段，不被错误码本地化压平。 */
+      writtenStage?: string | null;
+      releaseWarning?: string | null;
+    }
   | { kind: "gone"; message: string }
   | {
       /** **F03 未执行/不可用**（插队未证实原回合已停止/目标已变）：正文未注入、
@@ -2904,6 +2911,18 @@ export default function MessageComposer({
           // jump 路径此刻已把该行标成本地状态（上面 setQueueItems），故它已在本地
           // 列表中 → `seen: true` 起（后续消失即他端处置）。仍交给同一 reducers 对账。
           setReceipt({ kind: "unavailable", itemId, reason: j.reason, seen: true });
+        } else if (j.status === "failed" && j.writtenStage) {
+          // 第十轮复审 Important 3：插队失败带结构化阶段时，**先展示已写事实**
+          // （草稿/已入队/最终键）与独立复位警告，再做队列对账——阶段不得被
+          // 本地化后的错误文案压平。
+          queueMutatedAtRef.current = Date.now();
+          setQueueItems((prev) => prev.filter((i) => i.id !== itemId));
+          setReceipt({
+            kind: "failed",
+            error: formatInvokeError(j.error, i18n.t),
+            writtenStage: j.writtenStage,
+            releaseWarning: j.releaseWarning,
+          });
         } else {
           // 非 delivered 回执先复核再定终态。queued（F1 后新语义：jump 守卫忙/
           // 条目已被消费 → 回 queued{itemId,position}，前端 reconcileQueued 对账
@@ -3284,17 +3303,24 @@ export default function MessageComposer({
             {i18n.t("mobile.composer.delivered")}
           </span>
         )}
-        {(receipt.kind === "delivered" || receipt.kind === "submitted") &&
-          receipt.releaseWarning && (
-            // 独立警告：消息已送达，只是终端控制台复位失败。**不得出现「可重试」**，
-            // 避免用户重复发送。
-            <span
-              data-testid="send-receipt-release-warning"
-              className="rounded-full bg-amber-500/10 px-2 py-0.5 text-xs text-amber-700 dark:bg-amber-400/10 dark:text-amber-400"
-            >
-              {i18n.t("mobile.composer.releaseWarning")}
-            </span>
-          )}
+        {receipt.kind === "delivered" && receipt.releaseWarning && (
+          // 独立警告：**已送达**，只是终端控制台复位失败。不得出现「可重试」。
+          <span
+            data-testid="send-receipt-release-warning"
+            className="rounded-full bg-amber-500/10 px-2 py-0.5 text-xs text-amber-700 dark:bg-amber-400/10 dark:text-amber-400"
+          >
+            {i18n.t("mobile.composer.releaseWarning")}
+          </span>
+        )}
+        {receipt.kind === "submitted" && receipt.releaseWarning && (
+          // 未确认态用**另一套**文案：明确「尚未确认送达」，同样提示勿重复发送。
+          <span
+            data-testid="send-receipt-release-warning-unconfirmed"
+            className="rounded-full bg-amber-500/10 px-2 py-0.5 text-xs text-amber-700 dark:bg-amber-400/10 dark:text-amber-400"
+          >
+            {i18n.t("mobile.composer.releaseWarningUnconfirmed")}
+          </span>
+        )}
         {receipt.kind === "submitted" && (
           // D7/T3 中性回执（非确认成功亦非失败）：**已尝试投递、尚未确认送达**
           // （修复轮 2 Minor：不承诺 agent 空闲后处理——macOS 无屏读 / 基线
@@ -3317,7 +3343,17 @@ export default function MessageComposer({
             data-testid="send-receipt-failed"
             className="rounded-full bg-rose-500/10 px-2 py-0.5 text-xs text-rose-700 dark:bg-rose-400/10 dark:text-rose-400"
           >
-            {i18n.t("mobile.composer.sendFailedRetry", { error: receipt.error })}
+            {receipt.writtenStage
+              ? `${i18n.t(`mobile.composer.writtenStage.${receipt.writtenStage}`)}；${receipt.error}`
+              : i18n.t("mobile.composer.sendFailedRetry", { error: receipt.error })}
+          </span>
+        )}
+        {receipt.kind === "failed" && receipt.releaseWarning && (
+          <span
+            data-testid="send-receipt-release-warning-failed"
+            className="rounded-full bg-amber-500/10 px-2 py-0.5 text-xs text-amber-700 dark:bg-amber-400/10 dark:text-amber-400"
+          >
+            {i18n.t("mobile.composer.releaseWarningUnconfirmed")}
           </span>
         )}
         {receipt.kind === "gone" && (
