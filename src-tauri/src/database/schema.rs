@@ -160,6 +160,12 @@ pub fn init(conn: &Connection) {
             summary       TEXT,
             payload       TEXT,
             instance_id   TEXT,
+            -- T9 fix round 2：问卷**代际起点**（创建当前 instance_id 的事件 ts），
+            -- 与「最近一次 Mark 时间」ts 分开。迟到 Clear 跨过代际边界但较新行
+            -- 因 ts > clear.ts 被保留时，必须在同事务轮换 instance_id，否则旧
+            -- anchor 仍可匹配同内容新卷。NULL = 老库未知代际，保守按「早于任意
+            -- Clear」处理（见 DAO 有界 Clear 分支）。
+            generation_ts INTEGER,
             PRIMARY KEY (tool_id, session_id)
         );
         -- T9（Clear/Mark 单事务事件序）：无行 Clear 的持久水位表。**按 session_id

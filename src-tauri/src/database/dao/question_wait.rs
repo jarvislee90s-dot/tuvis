@@ -48,6 +48,20 @@ pub fn apply_events_in_transaction(
     for event in events {
         match *event {
             QuestionEvent::Clear { ts } => {
+                // T9 fix round 2：**先轮换跨越代际边界的幸存行实例**，再有界删除。
+                // 新 Mark 在 Clear 不可见时先落库，会沿用旧 instance_id（只刷新 ts /
+                // payload）；迟到的 Clear 跨过 generation_ts 但较新行（ts > clear.ts）
+                // 被保留时，必须让旧 anchor 失效——同事务换新 instance_id，并把
+                // 代际起点推到幸存行的 ts，避免同一 Clear 重复轮换。
+                // NULL generation_ts（老库）= 未知代际 → 保守轮换。
+                tx.execute(
+                    "UPDATE question_wait_marks
+                     SET instance_id = lower(hex(randomblob(4))) || '-' || lower(hex(randomblob(2))) || '-4' || substr(lower(hex(randomblob(2))), 2) || '-a' || substr(lower(hex(randomblob(2))), 2) || '-' || lower(hex(randomblob(6))),
+                         generation_ts = ts
+                     WHERE tool_id = ?1 AND session_id = ?2 AND ts > ?3
+                       AND (generation_ts IS NULL OR generation_ts <= ?3)",
+                    params![tool_id, session_id, ts],
+                )?;
                 // 只读 `ts <= clear.ts` 的旧行：迟到的旧 Clear 不能删掉较新 Mark。
                 // water mark 按 max 单调推进（即使本次 DELETE 0 行，也要防后续旧 Mark 复活）。
                 tx.execute(
@@ -177,19 +191,24 @@ fn mark_with_ts_checked(
         return Ok(());
     }
     let new_instance = force_new_instance || existing_ts.is_none();
-    let sql = if new_instance {
-        "INSERT INTO question_wait_marks (tool_id, session_id, ts, summary, payload, instance_id)
-         VALUES (?1, ?2, ?3, ?4, ?5, lower(hex(randomblob(4))) || '-' || lower(hex(randomblob(2))) || '-4' || substr(lower(hex(randomblob(2))), 2) || '-a' || substr(lower(hex(randomblob(2))), 2) || '-' || lower(hex(randomblob(6))))
-         ON CONFLICT(tool_id, session_id) DO UPDATE SET ts = excluded.ts, summary = excluded.summary, payload = excluded.payload, instance_id = excluded.instance_id"
+    if new_instance {
+        // 新实例：代际起点 = 本次事件 ts（不是扫描 now）。
+        conn.execute(
+            "INSERT INTO question_wait_marks (tool_id, session_id, ts, summary, payload, instance_id, generation_ts)
+             VALUES (?1, ?2, ?3, ?4, ?5, lower(hex(randomblob(4))) || '-' || lower(hex(randomblob(2))) || '-4' || substr(lower(hex(randomblob(2))), 2) || '-a' || substr(lower(hex(randomblob(2))), 2) || '-' || lower(hex(randomblob(6))), ?3)
+             ON CONFLICT(tool_id, session_id) DO UPDATE SET ts = excluded.ts, summary = excluded.summary, payload = excluded.payload, instance_id = excluded.instance_id, generation_ts = excluded.generation_ts",
+            params![tool_id, session_id, event_ts, summary, payload],
+        )?;
     } else {
-        "INSERT INTO question_wait_marks (tool_id, session_id, ts, summary, payload, instance_id)
-         VALUES (?1, ?2, ?3, ?4, ?5, lower(hex(randomblob(4))) || '-' || lower(hex(randomblob(2))) || '-4' || substr(lower(hex(randomblob(2))), 2) || '-a' || substr(lower(hex(randomblob(2))), 2) || '-' || lower(hex(randomblob(6))))
-         ON CONFLICT(tool_id, session_id) DO UPDATE SET ts = excluded.ts, summary = excluded.summary, payload = excluded.payload"
-    };
-    conn.execute(
-        sql,
-        params![tool_id, session_id, event_ts, summary, payload],
-    )?;
+        // 同实例刷新：ts/payload 更新，**generation_ts 不动**（代际起点是实例身份
+        // 的一部分；迟到 Clear 靠它判断是否跨代，见 Clear 分支）。
+        conn.execute(
+            "INSERT INTO question_wait_marks (tool_id, session_id, ts, summary, payload, instance_id, generation_ts)
+             VALUES (?1, ?2, ?3, ?4, ?5, lower(hex(randomblob(4))) || '-' || lower(hex(randomblob(2))) || '-4' || substr(lower(hex(randomblob(2))), 2) || '-a' || substr(lower(hex(randomblob(2))), 2) || '-' || lower(hex(randomblob(6))), ?3)
+             ON CONFLICT(tool_id, session_id) DO UPDATE SET ts = excluded.ts, summary = excluded.summary, payload = excluded.payload",
+            params![tool_id, session_id, event_ts, summary, payload],
+        )?;
+    }
     Ok(())
 }
 
@@ -512,6 +531,67 @@ mod tests {
         assert_eq!(
             clear_watermark_ts_of(&c, "t9-bounded").unwrap(),
             Some(2_000)
+        );
+    }
+
+    /// 复审 fix round 2：代际起点与最近 Mark 时间分离——迟到 Clear 跨过
+    /// generation_ts 时轮换 instance，但保留较新 Mark 的载荷。
+    #[test]
+    fn cross_generation_clear_rotates_instance_but_keeps_newer_mark() {
+        let c = mem();
+        let payload = Some("new-volume");
+        mark_with_ts(
+            &c,
+            "claude",
+            "t9-gen",
+            1_000,
+            "old",
+            Some("old-volume"),
+            false,
+        );
+        let old = instance_payload_of(&c, "claude", "t9-gen").unwrap().0;
+        // 新 Mark 在 Clear 不可见时先落库：沿用旧实例，但 ts 更新
+        mark_with_ts(&c, "claude", "t9-gen", 3_000, "new", payload, false);
+        assert_eq!(instance_payload_of(&c, "claude", "t9-gen").unwrap().0, old);
+        // 迟到 Clear（ts=2_000）跨过代际边界（generation_ts=1_000）
+        assert!(clear_with_ts(&c, "claude", "t9-gen", 2_000));
+        let after = instance_payload_of(&c, "claude", "t9-gen").unwrap();
+        assert_ne!(after.0, old, "旧锚必须失效");
+        assert_eq!(after.1, "new-volume", "较新载荷必须保留");
+        // 同一 Clear 重放不得再次轮换（generation_ts 已推进到幸存行 ts）
+        assert!(clear_with_ts(&c, "claude", "t9-gen", 2_000));
+        assert_eq!(
+            instance_payload_of(&c, "claude", "t9-gen").unwrap().0,
+            after.0
+        );
+    }
+
+    /// 老库 generation_ts NULL = 未知代际：迟到 Clear 必须保守轮换旧锚。
+    #[test]
+    fn legacy_null_generation_is_conservatively_rotated() {
+        let c = mem();
+        mark_with_ts(
+            &c,
+            "claude",
+            "t9-legacy-gen",
+            3_000,
+            "new",
+            Some("p"),
+            false,
+        );
+        let old = instance_payload_of(&c, "claude", "t9-legacy-gen")
+            .unwrap()
+            .0;
+        c.execute_batch(
+            "UPDATE question_wait_marks SET generation_ts = NULL WHERE session_id='t9-legacy-gen';",
+        )
+        .unwrap();
+        assert!(clear_with_ts(&c, "claude", "t9-legacy-gen", 2_000));
+        assert_ne!(
+            instance_payload_of(&c, "claude", "t9-legacy-gen")
+                .unwrap()
+                .0,
+            old
         );
     }
 

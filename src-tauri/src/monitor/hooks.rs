@@ -1083,6 +1083,46 @@ pub fn read_clear_spool_groups(events_dir: &std::path::Path) -> Vec<ClearSpoolGr
     out
 }
 
+/// 把**原生 hook Clear**（无 helper spool / 事务失败）落为可重试 spool 证据。
+///
+/// T9 fix round 2：原生 Clear 的采集已与活跃会话解耦；若本批事务失败，主事件文件
+/// 会被后续事件覆盖且受 30s TTL 限制，必须用 spool 保留「旧实例已失效」的唯一
+/// 证据。`has_pending_clear_for` 据此在发键前停住，下轮扫描按持久水位幂等消费。
+/// 写入失败只 warn（保守降级：仍尝试写，不 panic）。
+pub fn write_clear_spool_from_event(events_dir: &std::path::Path, sid: &str, ts: i64) {
+    use std::io::Write;
+    let Some(event) = read_hook_events_from(events_dir).remove(sid) else {
+        return;
+    };
+    if !hook_listener::is_clear_family(&event.event) || event.session_id != sid {
+        return;
+    }
+    let filename = format!(
+        "{sid}.{}.{ts}.{}.{}.json",
+        hook_listener::CLEAR_SPOOL_SUFFIX,
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0)
+    );
+    let path = events_dir.join(filename);
+    let tmp = events_dir.join(format!("{sid}.{}.spool-retry.tmp", std::process::id()));
+    match serde_json::to_string(&event) {
+        Ok(body) => match std::fs::File::create(&tmp)
+            .and_then(|mut f| f.write_all(body.as_bytes()))
+            .and_then(|_| std::fs::rename(&tmp, &path))
+        {
+            Ok(()) => {}
+            Err(error) => {
+                let _ = std::fs::remove_file(&tmp);
+                log::warn!("原生 Clear 重试证据落盘失败: {sid}: {error}");
+            }
+        },
+        Err(error) => log::warn!("原生 Clear 重试证据序列化失败: {sid}: {error}"),
+    }
+}
+
 /// 删除 clear spool 文件（消费成功 / 确认过时后才允许调用；失败静默跳过，
 /// 未删掉的文件下轮还会被读到，不会丢失效证据）。
 pub fn delete_clear_spool_files(files: &[std::path::PathBuf]) {
@@ -1149,7 +1189,7 @@ pub(crate) fn consume_clear_events_from(
 }
 
 /// Hook 事件数据
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, serde::Serialize)]
 pub struct HookEvent {
     pub event: String,
     pub ts: i64,
