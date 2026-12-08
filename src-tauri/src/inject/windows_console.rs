@@ -94,10 +94,30 @@ static CONSOLE_OP: Lazy<std::sync::Mutex<()>> = Lazy::new(|| std::sync::Mutex::n
 struct AttachGuard;
 impl Drop for AttachGuard {
     fn drop(&mut self) {
-        // SAFETY: FFI 调用；FreeConsole 幂等（未附加时也安全，M6 探测实证）
-        unsafe {
-            let _ = FreeConsole();
+        // SAFETY: FFI 调用；FreeConsole 幂等（未附加时也安全，M6 探测实证）。
+        // 第六轮复审：释放失败必须可观测——记日志并计数（测试/诊断可读），
+        // 不做第二次重试（已进入的同步 FFI 不可中断，保守记录不假装成功）。
+        // SAFETY: FreeConsole 无特殊前置条件
+        if let Err(e) = unsafe { FreeConsole() } {
+            log::error!(
+                "AttachGuard 复位 FreeConsole 失败（0x{:08X}）",
+                e.code().0 as u32
+            );
+            ATTACH_RELEASE_FAILURES.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         }
+    }
+}
+
+/// 最终 AttachGuard 复位失败计数（可观测面；生产日志同时记录），测试可清零。
+static ATTACH_RELEASE_FAILURES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// 读取/清零复位失败计数（诊断与单测共用；无生产调用者，保留可观测面）。
+#[allow(dead_code)]
+pub(crate) fn attach_release_failure_count(reset: bool) -> u64 {
+    if reset {
+        ATTACH_RELEASE_FAILURES.swap(0, std::sync::atomic::Ordering::SeqCst)
+    } else {
+        ATTACH_RELEASE_FAILURES.load(std::sync::atomic::Ordering::SeqCst)
     }
 }
 
@@ -1113,6 +1133,17 @@ pub(crate) fn locate_and_send_key(pid: u32, key: &str) -> Result<(), String> {
     inject_key_spec(pid, key, &families::FALLBACK_SPEC)
 }
 
+/// 探测附加成功后的复位策略：先释放一次；失败则用同一 IO 显式重试一次。
+/// 返回 `(首次成功, 清理结果)`：首次失败即**不得报告成功**（即便重试成功，
+/// 也保守地让本次目标解析失败），调用方据此在解锁前拒绝 Ok。重试是必要
+/// 清理例外，不受截止限制（已进入的同步 FFI 仍不可中断）。
+fn probe_release(io: &dyn ConsoleIo) -> (bool, Result<(), u32>) {
+    match io.free_console() {
+        Ok(()) => (true, Ok(())),
+        Err(first) => (false, io.free_console().map_err(|_| first)),
+    }
+}
+
 /// PID 策略（M6 裁定）：先试 pid 本体（会话 CLI 原生进程 claude.exe/codex.exe/kimi.exe）；
 /// `AttachConsole` 失败 → 祖先链（近→远）第一个附加成功者；全部失败 → 中文错误。
 /// M9R 锁纪律：**无锁内部版**——假定调用方已持 CONSOLE_OP 锁（公共入口
@@ -1142,12 +1173,24 @@ fn resolve_target_until_with(
     // 探测性附加：命中即复位（后续会重新附加）——任何路径都不滞留附加态
     match attach_until_with(io, pid, deadline) {
         AttachOutcome::Attached => {
-            let _ = io.free_console();
-            return Ok(pid);
+            // 探测附加成功后的复位必须成功：失败时先做一次明确清理重试，
+            // 无论重试成败都不报告成功（进程可能仍附加在探测目标上）。
+            let (first_ok, cleanup) = probe_release(io);
+            return if first_ok {
+                Ok(pid)
+            } else {
+                Err(format!(
+                    "INJECT_ATTACH_RELEASE_FAILED: 探测后首次复位失败（pid={pid}，清理={cleanup:?}）"
+                ))
+            };
         }
         AttachOutcome::Deadline => return Err("INJECT_DEADLINE_EXPIRED".into()),
         AttachOutcome::Failed(code) => tried.push(format!("pid={pid} 0x{code:08X}")),
-        AttachOutcome::FreeFailed(code) => tried.push(format!("FreeConsole 0x{code:08X}")),
+        // 释放失败 = AttachConsole 根本没尝试：不得回退祖先（否则可能错选
+        // 原本可附加的本体的祖先控制台），立即带错误码退出。
+        AttachOutcome::FreeFailed(code) => {
+            return Err(format!("INJECT_FREE_CONSOLE_FAILED: 0x{code:08X}"));
+        }
     }
     // 系统快照本身可能很慢：前后各查一次，超窗即不进入祖先回退。
     if expired_with(io, deadline) {
@@ -1163,15 +1206,21 @@ fn resolve_target_until_with(
         // 超窗即停止，不会再启动任何新附加。
         match attach_until_with(io, ancestor, deadline) {
             AttachOutcome::Attached => {
-                let _ = io.free_console();
-                return Ok(ancestor);
+                let (first_ok, cleanup) = probe_release(io);
+                return if first_ok {
+                    Ok(ancestor)
+                } else {
+                    Err(format!(
+                        "INJECT_ATTACH_RELEASE_FAILED: 探测后首次复位失败（ancestor={ancestor}，清理={cleanup:?}）"
+                    ))
+                };
             }
             AttachOutcome::Deadline => return Err("INJECT_DEADLINE_EXPIRED".into()),
             AttachOutcome::Failed(code) => {
                 tried.push(format!("ancestor={ancestor} 0x{code:08X}"));
             }
             AttachOutcome::FreeFailed(code) => {
-                tried.push(format!("FreeConsole 0x{code:08X}"));
+                return Err(format!("INJECT_FREE_CONSOLE_FAILED: 0x{code:08X}"));
             }
         }
     }
@@ -1215,6 +1264,8 @@ mod tests {
         expire_to: std::cell::RefCell<Option<Instant>>,
         /// 前 n 次 free_console 返回失败（模拟释放失败证据，驱动一次重试）
         free_fail_count: std::cell::Cell<usize>,
+        /// 第 n 次 free_console 返回失败（用于驱动探测后复位失败）
+        free_fail_at: std::cell::RefCell<Vec<usize>>,
         /// 前 n 次 attach_console 返回失败（用于驱动祖先回退）
         attach_fail_count: std::cell::Cell<usize>,
     }
@@ -1229,6 +1280,7 @@ mod tests {
                 free_calls: std::cell::Cell::new(0),
                 expire_to: std::cell::RefCell::new(None),
                 free_fail_count: std::cell::Cell::new(0),
+                free_fail_at: std::cell::RefCell::new(Vec::new()),
                 attach_fail_count: std::cell::Cell::new(0),
             }
         }
@@ -1249,6 +1301,9 @@ mod tests {
         fn fail_next_free(&self, n: usize) {
             self.free_fail_count.set(n);
         }
+        fn fail_free_at(&self, n: usize) {
+            self.free_fail_at.borrow_mut().push(n);
+        }
         fn fail_next_attach(&self, n: usize) {
             self.attach_fail_count.set(n);
         }
@@ -1263,6 +1318,9 @@ mod tests {
             self.free_calls.set(self.free_calls.get() + 1);
             if self.free_fail_count.get() > 0 {
                 self.free_fail_count.set(self.free_fail_count.get() - 1);
+                return Err(0x1234);
+            }
+            if self.free_fail_at.borrow().contains(&self.free_calls.get()) {
                 return Err(0x1234);
             }
             if self.expire_after_free_nth.get() == Some(self.free_calls.get()) {
@@ -1398,6 +1456,94 @@ mod tests {
             io2.calls(),
             vec!["free".to_string(), "free".to_string()],
             "两次释放均失败时不得启动 attach"
+        );
+    }
+
+    /// 第六轮复审 Important 1：本体起始释放两次失败 → FreeFailed 立即退出，
+    /// 绝不取系统快照、绝不探测祖先（祖先链缝一旦被调用就 panic）。
+    #[test]
+    fn free_failed_on_self_exits_without_ancestor_fallback() {
+        let io = TestIo::new(Instant::now());
+        io.fail_next_free(2);
+        let err = resolve_target_until_with(&io, 100, None, &|| {
+            panic!("释放失败不得触发祖先链快照/回退")
+        })
+        .unwrap_err();
+        assert!(
+            err.contains("INJECT_FREE_CONSOLE_FAILED"),
+            "释放失败必须带错误码退出：{err}"
+        );
+        assert_eq!(
+            io.calls(),
+            vec!["free".to_string(), "free".to_string()],
+            "两次释放均失败，零 attach、零快照"
+        );
+    }
+
+    /// 第六轮复审 Important 1（祖先臂）：祖先起始释放两次失败同样立即退出，
+    /// 不再继续探测更远的祖先。
+    #[test]
+    fn free_failed_on_ancestor_exits_without_further_fallback() {
+        let io = TestIo::new(Instant::now());
+        io.fail_next_attach(1); // 本体实际附加失败 → 进入祖先回退
+        io.fail_free_at(2); // 祖先 probe 的起始释放失败
+        io.fail_free_at(3); // 重试释放也失败 → FreeFailed
+        let chain = || vec![100u32, 200, 300];
+        let err = resolve_target_until_with(&io, 100, None, &chain).unwrap_err();
+        assert!(err.contains("INJECT_FREE_CONSOLE_FAILED"), "{err}");
+        assert_eq!(
+            io.calls(),
+            vec![
+                "free".to_string(),
+                "attach:100".to_string(),
+                "free".to_string(),
+                "free".to_string()
+            ],
+            "祖先释放失败后立即退出，不启动 attach:200"
+        );
+    }
+
+    /// 第六轮复审 Important 2：探测附加成功后的复位首次失败 → 执行显式清理
+    /// 重试（必要清理例外），但绝不报告成功；调用记录可验证清理策略。
+    #[test]
+    fn probe_release_failure_rejects_success_and_cleans_up() {
+        let io = TestIo::new(Instant::now());
+        io.fail_free_at(2); // 起始释放成功；探测后的复位首次失败
+        let err =
+            resolve_target_until_with(&io, 100, None, &|| panic!("探测已成功，不应进入祖先链"))
+                .unwrap_err();
+        assert!(
+            err.contains("INJECT_ATTACH_RELEASE_FAILED"),
+            "探测后释放失败不得报成功：{err}"
+        );
+        assert_eq!(
+            io.calls(),
+            vec![
+                "free".to_string(),
+                "attach:100".to_string(),
+                "free".to_string(),
+                "free".to_string(),
+            ],
+            "复位失败后必须显式重试清理一次"
+        );
+
+        // 祖先臂同契约。
+        let io2 = TestIo::new(Instant::now());
+        io2.fail_next_attach(1);
+        io2.fail_free_at(3); // 本体释放成功 / 祖先起始释放成功 / 探测后复位失败
+        let err2 =
+            resolve_target_until_with(&io2, 100, None, &|| vec![100u32, 200, 300]).unwrap_err();
+        assert!(err2.contains("INJECT_ATTACH_RELEASE_FAILED"), "{err2}");
+        assert_eq!(
+            io2.calls(),
+            vec![
+                "free".to_string(),
+                "attach:100".to_string(),
+                "free".to_string(),
+                "attach:200".to_string(),
+                "free".to_string(),
+                "free".to_string(),
+            ]
         );
     }
 
