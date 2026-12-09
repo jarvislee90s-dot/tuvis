@@ -1037,7 +1037,7 @@ mod tests {
         #[cfg(unix)]
         std::os::unix::fs::symlink(&project, &link).unwrap();
         #[cfg(windows)]
-        std::os::windows::fs::symlink_dir(&project, &link).unwrap();
+        junction::create(&project, &link).unwrap();
         assert_ne!(link, project, "两条路径字面必须不同");
 
         let input = input_for(tmp.path());

@@ -922,6 +922,7 @@ async fn e2e_create_http_full_chain() {
                 .data
                 .clone()
         }),
+        board_snapshot_source: None,
         // 动作路径同源（Task 4）：镜像 session_source（同一真实聚合口）
         fresh_session_source: Box::new(|| {
             multi_agents_manager_lib::adapter::scan_bus::scan_now_blocking()

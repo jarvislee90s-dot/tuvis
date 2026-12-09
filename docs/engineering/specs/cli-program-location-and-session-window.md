@@ -109,6 +109,7 @@ Windows npm 全局安装的形态是 `%APPDATA%\npm\opencode.cmd` 加 `%APPDATA%
 - **冻结绝对入口**：`session_create` 在请求期解析并冻结 `launch_entry`，其后所有阶段（起窗、定位、注入、审计）都用这一份结论；执行器不再按裸名搜索，也不在起窗时重新选择登记或回落自托管。
 - **仅本次新窗**：Windows OpenCode 走"受控直起 + 可信定位"（`anchor_new_tui`，`api.rs:15919`）：`hub.launcher` 用冻结入口与固定 argv 拉起独占控制台 TUI，返回本次根进程的 pid 与系统创建代际；`hub.locator` 只从"根本身 ∪ 经父链可证的后代"里找唯一镜像命中者。同目录既有同名 TUI 天然不在候选面。轮询预算 25 轮 × 1.2 秒（约 30 秒），`Pending` 有界继续等，`Ambiguous`/`RootGone` 直接失败且零按键零文本。
 - **其它三家**沿用既有路径：`build_create_spawn_spec_pinned` 起窗后由 `find_tui_pid`（30 秒预算）按工具名与目录锚定。
+- **首句前检查观察器**：Windows OpenCode 只对本次同代新窗已确认在首页的情况发首句。窗口已起但观察不到首页时不发送，保留窗口供桌面检查，不自动重开。
 - **提交一次**：任务在主机侧由全局单飞占位，存在任一非终态任务时新请求回 409（终态任务不占额度）。OpenCode 旧链窗口创建另有按 `(device, requestId)` 的意图去重：内存任务簿按目录 + 实际首句原文摘要比对，同 ID 同摘要幂等返回原 taskId，同 ID 异目录/异正文以 409 或 400 收口（集成用例接受两者，但都不得第二次起窗或第二次发送）；持久层 `opencode_native_directory_intents` 以 `window:<requestId>` 键保留意图摘要，内存任务簿丢失（应用重启）后同 ID 只能得到 `opencode_window_delivery_unknown`，不会重新起窗（`src-tauri/src/remote/server.rs:1079`、`src-tauri/src/database/dao/opencode_creates.rs:194`）。
 - 手机端按目录持久保存 requestId（`CreateSessionSheet.tsx` 的 `tuvis.opencode.terminalCreatePending` 映射）：A 目录提交结果未知后切去 B 再回 A，仍复用 A 的 ID；存储不可用（隐私模式/配额满）时**零 POST**、保留表单并如实报错，避免重开后无法核对而在用户再点一次时起第二个窗。
 
@@ -140,7 +141,7 @@ Windows npm 全局安装的形态是 `%APPDATA%\npm\opencode.cmd` 加 `%APPDATA%
 - 屏读步距 2 秒、键间隔 1.5 秒、物化 15 轮 × 2 秒（30 秒）；失败终态带中文现场，**窗口保留供查看，不自动清场**；
 - OpenCode 新窗出现任何未核验的确认/选项对话框时，管线记 `dialog_present` 并**零键零文本**失败，不代按；
 - 未识别屏失败把末次屏读文本快照落 `~/.tuvis/create-evidence/`，路径进 detail 与审计；
-- 管线**不自动补发、不自动重开**：失败后手机回表单，用户可改目录/首句重试；同目录已知结果未知时用原 requestId 核对或等待，不允许悄悄另发。
+- 管线**不自动补发、不自动重开**：失败后手机回表单，用户可改目录/首句重试；同目录结果未知时用原 requestId 核对或等待，不允许悄悄另发。只有主机证明进程从未启动，才释放对应待核对 ID，后续由用户触发新请求。
 
 ### 3.5 新建与恢复独立于 OpenCode 写开关
 
@@ -195,7 +196,7 @@ OpenCode 恢复进入 `inject::restore_pending` 状态机（`src-tauri/src/injec
 ### 4.4 双端消费与 macOS 原生通道
 
 - **Windows**：wt 优先（`where wt` 首行完整路径，进程级缓存），spawn 失败降级 conhost 一次（`CREATE_NEW_CONSOLE`）；cwd 由 `current_dir` 继承。`/k` 载荷首 token 若非路径形态，先由共用定位器钉成绝对入口（`pin_launch_entry` `:1575`），失败即结构化 Err、零出手；元字符载荷经 `cmd_payload_raw` 逐 token 引号，含 `%` 或引号则明确拒绝；子进程环境设 `NoDefaultCurrentDirectoryInExePath=1`，压掉 cmd 的当前目录优先解析面。
-- **macOS**：Terminal.app 优先（`do script` + 独立聚焦段），iTerm2 次选；osascript 等待执行并捕获 stderr/退出码，TCC `-1743` 转自动化授权指引；出手后 3 秒 × 500 毫秒效果回查。非 OpenCode 工具的效果特征用**原命令表产物**（裸名 + 固定参数 + SID），不用绝对路径，因为 npm 包装器转发后 argv 会换形；绝对路径只用于实际启动。OpenCode 的脚本载荷带 shell 单引号，效果特征用 argv 直拼无引号形态。
+- **macOS**：Terminal.app 优先（`do script` + 独立聚焦段），iTerm2 次选；osascript 等待执行并捕获 stderr/退出码，TCC `-1743` 转自动化授权指引；出手后 3 秒 × 500 毫秒效果回查。非 OpenCode 工具回查实际绝对入口、可执行文件名与原固定参数/SID，也保留原命令表特征识别 npm 包装器转发。命中任一已知形态即可核对，同一任务交付未知时仍不补开另一窗。OpenCode 的脚本载荷带 shell 单引号，效果特征用 argv 直拼无引号形态。
 - **macOS OpenCode 远程恢复的额外原生校验**：远程端点对 macOS OpenCode 不走登记猜测，而是 `validate_existing` 目标目录 → `discover_create_service` → 原生 `/api/info` 与 `/api/session/{sid}` 读回 → `bind_session` 绑定 → 目录等值且未变化 → `open_verified_opencode`（创建代际核验 + `Opened` 观察）（`src-tauri/src/remote/api.rs:12852`）。桌面命令没有这条原生绑定分支，走通用预备链（登记发现/自托管 + 2.2.5 门）；两端共用同一 pending 状态机，但 macOS OpenCode 的远程入口多一层原生身份核验，报告中应如实标注通道差异。
 
 显式连接形态（opencode 登记在场）用 `--server <回环端点>` 连接已有 serve，不自托管；密码不经命令文本、osascript 参数、argv、日志或回执，改由 0600 受控 env 文件在交付时刻落盘、载荷 `source` 后即删（`EnvSecret`，`resume.rs:417`）。端点非回环、登记 pid 已死、目标目录不可解析均在出手前 404，不写审计。

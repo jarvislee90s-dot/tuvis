@@ -29,6 +29,8 @@ pub mod server;
 pub mod tailscale;
 pub mod tunnel;
 pub mod watcher;
+#[cfg(windows)]
+mod windows_http_drain;
 // ZCode 官方控制手机 API（T7.1 B2a）：连接/会话只读投影，注册在既有配对 gate nest 内
 pub mod zcode;
 
@@ -577,33 +579,67 @@ fn migrate_channels_from_legacy(bind: Option<&str>, channel: Option<&str>) -> Ch
 /// 已迁移判定 = 各新键至少其一存在（迁移恒全键写含 "0"，不留半迁移态）；
 /// 旧键（KEY_BIND / KEY_CHANNEL）在全代码库仅剩本函数这一处读取，读后**废弃不删**
 /// （用户回滚旧版本仍可读得其语义）
-fn read_channels() -> ChannelFlags {
-    use crate::database::dao::settings;
-    let lan = settings::get_setting(KEY_CHAN_LAN);
-    let quick = settings::get_setting(KEY_CHAN_QUICK);
-    let named = settings::get_setting(KEY_CHAN_NAMED);
-    let tailscale = settings::get_setting(KEY_CHAN_TAILSCALE);
-    if lan.is_some() || quick.is_some() || named.is_some() || tailscale.is_some() {
-        return ChannelFlags {
-            lan: channel_flag_from(lan),
-            quick: channel_flag_from(quick),
-            named: channel_flag_from(named),
-            tailscale: channel_flag_from(tailscale),
-        };
-    }
-    let flags = migrate_channels_from_legacy(
-        settings::get_setting(KEY_BIND).as_deref(),
-        settings::get_setting(KEY_CHANNEL).as_deref(),
-    );
-    for (key, on) in [
-        (KEY_CHAN_LAN, flags.lan),
-        (KEY_CHAN_QUICK, flags.quick),
-        (KEY_CHAN_NAMED, flags.named),
-        (KEY_CHAN_TAILSCALE, flags.tailscale),
+fn read_channels_and_port_checked() -> Result<(ChannelFlags, Option<String>), String> {
+    use crate::database::dao::settings::try_get_setting_conn;
+    let mut conn = crate::database::connection::DB.lock().unwrap();
+    let tx = conn
+        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+        .map_err(|error| {
+            format!("REMOTE_CHANNEL_MIGRATION_FAILED: 迁移远程通道设置失败：{error}")
+        })?;
+    let read = |key| {
+        try_get_setting_conn(&tx, key)
+            .map_err(|error| format!("REMOTE_SETTING_READ_FAILED ({key}): {error}"))
+    };
+    let lan = read(KEY_CHAN_LAN)?;
+    let quick = read(KEY_CHAN_QUICK)?;
+    let named = read(KEY_CHAN_NAMED)?;
+    let tailscale = read(KEY_CHAN_TAILSCALE)?;
+    let legacy =
+        migrate_channels_from_legacy(read(KEY_BIND)?.as_deref(), read(KEY_CHANNEL)?.as_deref());
+    for (key, existing, fallback) in [
+        (KEY_CHAN_LAN, &lan, legacy.lan),
+        (KEY_CHAN_QUICK, &quick, legacy.quick),
+        (KEY_CHAN_NAMED, &named, legacy.named),
+        (KEY_CHAN_TAILSCALE, &tailscale, legacy.tailscale),
     ] {
-        settings::set_setting(key, if on { "1" } else { "0" });
+        if existing.is_none() {
+            tx.execute(
+                "INSERT OR IGNORE INTO settings (key, value) VALUES (?1, ?2)",
+                rusqlite::params![key, if fallback { "1" } else { "0" }],
+            )
+            .map_err(|error| {
+                format!("REMOTE_CHANNEL_MIGRATION_FAILED: 迁移远程通道设置失败：{error}")
+            })?;
+        }
     }
-    flags
+    let flags = ChannelFlags {
+        lan: lan.map_or(legacy.lan, |value| channel_flag_from(Some(value))),
+        quick: quick.map_or(legacy.quick, |value| channel_flag_from(Some(value))),
+        named: named.map_or(legacy.named, |value| channel_flag_from(Some(value))),
+        tailscale: tailscale.map_or(legacy.tailscale, |value| channel_flag_from(Some(value))),
+    };
+    let port = read(KEY_PORT)?;
+    tx.commit().map_err(|error| {
+        format!("REMOTE_CHANNEL_MIGRATION_FAILED: 迁移远程通道设置失败：{error}")
+    })?;
+    Ok((flags, port))
+}
+
+fn read_channels_checked() -> Result<ChannelFlags, String> {
+    read_channels_and_port_checked().map(|(flags, _)| flags)
+}
+
+fn read_channels() -> ChannelFlags {
+    read_channels_checked().unwrap_or_else(|error| {
+        log::error!("读取远程通道失败: {error}");
+        ChannelFlags {
+            lan: false,
+            quick: false,
+            named: false,
+            tailscale: false,
+        }
+    })
 }
 
 /// 通道 KV 写入（生产注入；值口径恒 "1"/"0" 显式两值）
@@ -723,15 +759,300 @@ pub(crate) fn random_hex_16() -> String {
 // ============================================================
 
 use once_cell::sync::Lazy;
+use std::sync::Arc;
 use std::sync::Mutex;
 
+/// Windows 的服务器任务句柄及其已发布的 HTTP 监听令牌。
+///
+/// `0` 令牌表示任务已 spawn 但本次 bind 尚未完成；旧监听未清标记时也仍判离线，
+/// 不再拿 hub 的全局 `bound != 0` 冒充当前句柄的绑定事实。句柄与任务共享同一
+/// 原子量，无论 bind 早晚于句柄入槽都能发布/撤销自己的在线事实。
+#[cfg(windows)]
+pub struct ServerHandle {
+    task: tauri::async_runtime::JoinHandle<()>,
+    /// 与服务器任务共享：bind 早晚于句柄入槽都不会丢令牌，退出/停止同源清零。
+    listener_epoch: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    /// bind 前由 Hub 预占的监听身份；停止方可在令牌尚未发布时撤销它。
+    reserved_listener_token: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    /// 该监听被创建时实际激活的隧道 owner（句柄自身事实）。
+    tunnel_owner: u64,
+}
+
+/// non-Windows 槽位薄包装：裸 JoinHandle 无法携带创建事实，包一层即可在
+/// 同一槽锁内按句柄自身 owner 判定复用，不引入任何全局伴生状态。
+#[cfg(not(windows))]
+pub struct ServerHandle {
+    task: tauri::async_runtime::JoinHandle<()>,
+    tunnel_owner: u64,
+}
+
+#[cfg(not(windows))]
+impl ServerHandle {
+    pub(crate) fn is_finished(&self) -> bool {
+        self.task.inner().is_finished()
+    }
+
+    pub(crate) fn abort(&self) {
+        self.task.abort();
+    }
+
+    pub(crate) fn owner(&self) -> u64 {
+        self.tunnel_owner
+    }
+
+    pub(crate) fn into_task(self) -> tauri::async_runtime::JoinHandle<()> {
+        self.task
+    }
+
+    #[cfg(any(test, feature = "opencode-coordinator-tests"))]
+    pub fn for_tests(task: tauri::async_runtime::JoinHandle<()>) -> Self {
+        Self {
+            task,
+            tunnel_owner: 0,
+        }
+    }
+}
+
+#[cfg(windows)]
+impl ServerHandle {
+    /// 任务是否已结束（既有调用点统一用 `inner().is_finished()` 的语义）。
+    pub(crate) fn is_finished(&self) -> bool {
+        self.task.inner().is_finished()
+    }
+
+    /// 取消任务（仅测试清理夹具任务使用；生产停服走 graceful + 排空路径）。
+    #[cfg(test)]
+    pub(crate) fn abort(&self) {
+        self.task.abort();
+    }
+
+    /// 创建该监听时实际激活的隧道 owner（句柄自身事实）。
+    pub(crate) fn owner(&self) -> u64 {
+        self.tunnel_owner
+    }
+
+    /// 仅测试/夹具：用裸任务句柄构造（共享监听令牌从 0 开始）。
+    #[cfg(any(test, feature = "opencode-coordinator-tests"))]
+    pub fn for_tests(task: tauri::async_runtime::JoinHandle<()>) -> Self {
+        Self {
+            task,
+            listener_epoch: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            reserved_listener_token: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            // 隔离夹具：无真实创建代际，不得伪造 owner。
+            tunnel_owner: 0,
+        }
+    }
+}
+
+/// spawn 闭包的返回值：Windows 同时交回句柄与共享监听令牌，其它平台只交回句柄。
+#[cfg(windows)]
+type ServerTask = (
+    tauri::async_runtime::JoinHandle<()>,
+    std::sync::Arc<std::sync::atomic::AtomicU64>,
+    std::sync::Arc<std::sync::atomic::AtomicU64>,
+);
+#[cfg(not(windows))]
+type ServerTask = tauri::async_runtime::JoinHandle<()>;
+
+/// 启动成功回执：`action == Reused` 表示运行中幂等跳过；Windows 另带真实 bind
+/// 结果（成功/失败/取消必答），启动方在发布成功与调用者状态前等待它。
+#[derive(Clone, Copy)]
+pub(crate) struct LanIntent {
+    revision: u64,
+    on: bool,
+}
+
+pub(crate) struct StartBound {
+    /// 本次真实动作（新建/复用）与归属 owner：回滚据此只清理本次资源。
+    action: StartAction,
+    /// 仅 Windows `wait_bound` 复核监听归属时消费；其它平台无等待方读取。
+    #[cfg(windows)]
+    owner: u64,
+    #[cfg(windows)]
+    receipt: Option<BindReceipt>,
+    /// 本次等待的监听令牌（Windows）：回执成功后再核该令牌仍在线。
+    #[cfg(windows)]
+    listener_token: u64,
+    #[cfg(windows)]
+    lan_request: Option<u64>,
+}
+
+impl StartBound {
+    /// Windows：等待本任务回执，并在返回前复核该监听未被取代/撤销。
+    /// 缺回执（复用已发布监听但回执已被消费、或登记丢失）明确失败，不再视成功。
+    /// non-Windows 无真实 bind 回执，保持既有缺口（不伪造地址已证）。
+    pub(crate) async fn wait_bound(self) -> Result<(), String> {
+        #[cfg(windows)]
+        {
+            let Some(receipt) = self.receipt else {
+                return Err("REMOTE_BIND_RECEIPT_UNAVAILABLE".into());
+            };
+            let token = self.listener_token;
+            let owner = self.owner;
+            receipt.wait().await?;
+            // 等待期间可能已被 stop/revoke/换代取代：回执成功不等于仍在线。
+            // 锁序固定 SERVER_HANDLE → ownership_gate（与 revoke/发布一致）：
+            // 先确认槽内仍是本实例同令牌，并在**同一临界区**带出本代状态。
+            // BOUND_ADDRESS 快照必须在此之前取完并释放：gate 内不得再拿次级锁；
+            // 在同一 SERVER_HANDLE 临界内读到的令牌才能证明地址快照归属本代。
+            let handle = SERVER_HANDLE.lock().unwrap();
+            let (same_listener, epoch, lan_restricted, bound_is_external) = match handle.as_ref() {
+                Some(handle) => {
+                    let reserved = handle
+                        .reserved_listener_token
+                        .load(std::sync::atomic::Ordering::SeqCst);
+                    // 只认 token 与本次一致的地址项；缺失/不一致由下方保守失败。
+                    let bound_is_external = BOUND_ADDRESS
+                        .lock()
+                        .unwrap()
+                        .as_ref()
+                        .filter(|(address_owner, _)| *address_owner == token)
+                        .map(|(_, address)| !address.ip().is_loopback());
+                    (
+                        reserved == token && handle.owner() == owner,
+                        handle
+                            .listener_epoch
+                            .load(std::sync::atomic::Ordering::SeqCst),
+                        LAN_BIND_RESTRICTED.load(std::sync::atomic::Ordering::SeqCst),
+                        bound_is_external,
+                    )
+                }
+                None => (false, 0, false, None),
+            };
+            if !same_listener {
+                return Err("REMOTE_LISTENER_SUPERSEDED".into());
+            }
+            let hub = &STATE.opencode_native;
+            let _gate = hub.ownership_gate();
+            // 同点复核：该监听仍在线、仍处于已发布状态，且总开关开着。
+            // 不比较 intent == owner：健康重复 on 会推进 master revision 但复用旧句柄，
+            // 其 owner 是旧代，直接相等比较会误判失败并触发错误回滚。
+            let intent = SERVER_INTENT_REVISION.load(std::sync::atomic::Ordering::SeqCst);
+            if hub.http_bound_token() != token || epoch != token || intent & 1 == 0 {
+                return Err("REMOTE_LISTENER_SUPERSEDED".into());
+            }
+            if self.lan_request.is_some_and(|request| {
+                LAN_INTENT_REVISION.load(std::sync::atomic::Ordering::SeqCst) != request
+            }) {
+                return Err("REMOTE_LAN_INTENT_CHANGED".into());
+            }
+            // LAN 收窄只拒绝**真实 socket 地址对外**的本代监听：lan off 期间的
+            // 回环重绑必须能成功。地址快照缺失或不属于本令牌时无法证明同代归属，
+            // 保守失败（不放行对外，也不把未知当成回环）。
+            if lan_restricted {
+                match bound_is_external {
+                    Some(false) => {}
+                    Some(true) => return Err("REMOTE_LAN_RESTRICTION_PENDING".into()),
+                    // 无法证明地址快照属于本代（缺失/不匹配）时与「已被取代」同等保守失败。
+                    None => return Err("REMOTE_LISTENER_SUPERSEDED".into()),
+                }
+            }
+            Ok(())
+        }
+        #[cfg(not(windows))]
+        {
+            Ok(())
+        }
+    }
+
+    /// 本次是否新建了监听（false = 复用既有存活监听）。
+    pub(crate) fn created(&self) -> bool {
+        self.action == StartAction::Created
+    }
+
+    fn idle() -> Self {
+        Self {
+            action: StartAction::Reused,
+            #[cfg(windows)]
+            owner: 0,
+            #[cfg(windows)]
+            receipt: None,
+            #[cfg(windows)]
+            listener_token: 0,
+            #[cfg(windows)]
+            lan_request: None,
+        }
+    }
+}
+
+/// 单次 bind 回执的共享接收端（同一 token 可被多个启动调用者等待）。
+#[cfg(windows)]
+pub(crate) type BindReceipt =
+    std::sync::Arc<crate::services::opencode_native::projection::HttpBindReceipt>;
+
+#[cfg(windows)]
+static BOUND_ADDRESS: Lazy<Mutex<Option<(u64, std::net::SocketAddr)>>> =
+    Lazy::new(|| Mutex::new(None));
+
+#[cfg(windows)]
+struct BoundAddressGuard(u64);
+
+#[cfg(windows)]
+impl Drop for BoundAddressGuard {
+    fn drop(&mut self) {
+        clear_bound_address(self.0);
+    }
+}
+
+/// 同步撤下同代 `BOUND_ADDRESS`。
+///
+/// 发布被拒/发布资格被撤销的分支必须在**任何回执或 await 之前**调用：守卫要到
+/// 任务作用域末尾才析构，而等待方（`wait_bound`）可能先拿到错误结果；期间若
+/// 旧地址仍留在槽内，后续启动会把它当成仍在线/可复用的绑定，或在失败项推进
+/// 等待期间无法重绑同一端口。只清与传入令牌同代的地址，不误伤新代。
+#[cfg(windows)]
+fn clear_bound_address(token: u64) {
+    let mut bound = BOUND_ADDRESS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if bound.as_ref().is_some_and(|(stored, _)| *stored == token) {
+        *bound = None;
+    }
+}
+
+/// spawn 后的取消兜底：任务 future 在首次 poll 前被 abort 时，捕获变量随之 drop，
+/// 本守卫据此回执取消，避免启动方永久等待。正常完成时真实结果先写入，取消被忽略。
+#[cfg(windows)]
+struct SpawnBindGuard {
+    hub: Arc<crate::services::opencode_native::NativeHub>,
+    token: u64,
+}
+
+#[cfg(windows)]
+impl Drop for SpawnBindGuard {
+    fn drop(&mut self) {
+        self.hub
+            .finish_http_bind_receipt(self.token, Err("HTTP_BIND_CANCELLED".into()));
+    }
+}
+
 /// 服务器任务句柄单例：Some = 已启动（重复开启幂等）。
+/// Windows 句柄另带共享监听令牌，因此 Some 仍不等于已 bind。
 /// 存 tauri 的 JoinHandle 而非 tokio 的——控制者裁决（2026-09-14）：
 /// 裸 `tokio::spawn` 在没有 runtime 上下文的线程上直接 panic（no reactor running），
 /// 而本模块的两个调用点（sync 命令 `remote_toggle`、`lib.rs` 的 `.setup()`）都不在
 /// runtime 内；`tauri::async_runtime::spawn` 内部先 `enter()` 再 spawn，任意线程可用。
-static SERVER_HANDLE: Lazy<Mutex<Option<tauri::async_runtime::JoinHandle<()>>>> =
-    Lazy::new(|| Mutex::new(None));
+#[cfg(windows)]
+pub(crate) type ServerHandleSlot = Option<ServerHandle>;
+#[cfg(not(windows))]
+type ServerHandleSlot = Option<ServerHandle>;
+
+// 低位为最近一次显式开关意图，其余位是修订号；零表示还没有显式切换。
+static SERVER_INTENT_REVISION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static MASTER_REQUEST_TICKET: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+// LAN 收窄失败时独立封住对外 bind，不改变总开关意图。
+static LAN_BIND_RESTRICTED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+static LAN_INTENT_REVISION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// 生产 toggle 的意图写序锁：revision 推进与 `KEY_ENABLED` 落库必须作为一个整体
+/// 串行，避免旧调用的 DB 写覆盖新调用已经提交的意图。跨平台生效，不是异步锁。
+static REMOTE_INTENT_WRITE: Mutex<()> = Mutex::new(());
+
+// 串行化用户发起的启停与 LAN 改绑，取消时自动释放；排空工作由 HTTP_DRAIN 持有。
+static LISTENER_OPERATION: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+pub(crate) static SERVER_HANDLE: Lazy<Mutex<ServerHandleSlot>> = Lazy::new(|| Mutex::new(None));
 
 /// C7 配对计数缓存条目：上一轮全进程扫描完成时刻（TTL 判定）+ 运行进程 (工具, 项目) 表。
 /// 用命名结构而非嵌套元组：静态量类型过深会触 `clippy::type_complexity`，且字段语义自解释。
@@ -775,6 +1096,74 @@ pub(crate) fn pairing_device_store() -> Option<pairing::DeviceStore> {
     Some(STATE.store.clone())
 }
 
+/// 测试专用：把进程级 STATE 的原生 Hub 换成隔离 Hub。
+///
+/// `RemoteState` 不可 Clone，且它的其它字段在测试进程里都是惰性/空实现，
+/// 所以这里用 `Arc::get_mut` 就地替换；若已有别的 Arc 引用，退化为重建一份
+/// 只含该 Hub 的 STATE（测试进程内不会有并发读者）。
+/// 测试专用：把进程级 STATE 的原生 Hub 换成隔离 Hub。
+///
+/// `Lazy` 不可变，因此用进程内一次性 `Mutex<Option<Arc<RemoteState>>>` 覆盖槽；
+/// 只在测试/隔离夹具构建里被调用，生产不编译这段。
+#[cfg(any(test, feature = "opencode-coordinator-tests"))]
+static TEST_STATE_OVERRIDE: std::sync::Mutex<Option<Arc<server::RemoteState>>> =
+    std::sync::Mutex::new(None);
+
+#[cfg(any(test, feature = "opencode-coordinator-tests"))]
+pub(crate) fn set_test_native_hub(hub: Arc<crate::services::opencode_native::NativeHub>) {
+    let state = Arc::new(crate::remote::server::test_remote_state_with_native_hub(
+        hub,
+    ));
+    *TEST_STATE_OVERRIDE
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(state);
+}
+
+/// 当前生效的 RemoteState：测试覆盖槽优先，生产恒为 `STATE`。
+pub(crate) fn native_state() -> Arc<server::RemoteState> {
+    #[cfg(any(test, feature = "opencode-coordinator-tests"))]
+    if let Some(overridden) = test_state_override() {
+        return overridden;
+    }
+    STATE.clone()
+}
+
+#[cfg(any(test, feature = "opencode-coordinator-tests"))]
+pub(crate) fn test_state_override() -> Option<Arc<server::RemoteState>> {
+    TEST_STATE_OVERRIDE
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .clone()
+}
+
+/// 仅测试：按生产启停自愈口径把服务器意图代初始化为「已开启」。
+///
+/// 生产在应用启动/自愈时会把零意图初始化为 `2 | enabled`（见 `start_server`）；
+/// 测试经 `start_server_core` 兼容入口直接拉起生产 `run_server_task` 时没有这一步，
+/// 监听发布终验会按「没有开启意图」拒绝。返回旧值，调用方应在用例结束时用
+/// [`restore_server_intent_for_tests`] 复原，避免污染同进程其它用例。
+#[cfg(any(test, feature = "opencode-coordinator-tests"))]
+pub(crate) fn initialize_enabled_server_intent_for_tests() -> u64 {
+    use std::sync::atomic::Ordering::SeqCst;
+    let previous = SERVER_INTENT_REVISION.load(SeqCst);
+    let enabled = (previous & !1).wrapping_add(2) | 1;
+    SERVER_INTENT_REVISION.store(enabled, SeqCst);
+    previous
+}
+
+/// 仅测试：复原 [`initialize_enabled_server_intent_for_tests`] 返回的旧值。
+#[cfg(any(test, feature = "opencode-coordinator-tests"))]
+pub(crate) fn restore_server_intent_for_tests(previous: u64) {
+    SERVER_INTENT_REVISION.store(previous, std::sync::atomic::Ordering::SeqCst);
+}
+
+/// 仅测试：进程级服务器夹具（`SERVER_HANDLE`、意图代、LAN 限制位与回环端口）
+/// 的全局独占锁。凡是会写这些进程级状态的单元测试都必须共用同一把锁；
+/// `--test-threads=1` 是运行纪律，本锁是并行运行时的纵深防御。
+#[cfg(any(test, feature = "opencode-coordinator-tests"))]
+pub(crate) static SERVER_GLOBAL_FIXTURE_LOCK: tokio::sync::Mutex<()> =
+    tokio::sync::Mutex::const_new(());
+
 static STATE: Lazy<std::sync::Arc<server::RemoteState>> = Lazy::new(|| {
     std::sync::Arc::new(server::RemoteState {
         // 远程端外观配置读源（2026-10-05 UI 改版）：生产 = settings KV 单行 JSON
@@ -783,6 +1172,8 @@ static STATE: Lazy<std::sync::Arc<server::RemoteState>> = Lazy::new(|| {
         // P8 数据同源：显示路径读扫描总线的成功快照（初始化首扫未发布时等待；之后不触发
         // 补扫，陈旧上限 = 档位）
         session_source: Box::new(crate::adapter::scan_bus::current_or_scan),
+        // 看板与 SSE 首帧同源：行、冻结创建身份和版本从同一份 Arc 取出。
+        board_snapshot_source: Some(Box::new(crate::adapter::scan_bus::current_board_snapshot)),
         // 动作路径专用：保证快照新鲜——龄超 2s 补扫并等待（上限 3s）；超时按现有
         // 快照降级继续并告警（F3 degraded 标记：本任务只落日志，API 契约留待后续）
         fresh_session_source: Box::new(|| {
@@ -1119,14 +1510,21 @@ async fn finish_zcode_hub(
 #[derive(Clone, Debug, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct OpenCodeBridgeView {
+    /// 原生桥平台能力（编译期事实）：macOS=true；Windows/其他=false。
+    /// 前端据此决定总开关是否管理桥接；不得用历史策略推断。
+    pub native_platform_supported: bool,
+    pub bridge_management_supported: bool,
     pub install: crate::services::opencode_native::BridgeInstallStatus,
     pub bridge: Option<crate::services::opencode_native::BridgeStatus>,
     pub reload_triggered: bool,
     pub reload_error: Option<String>,
 }
 
+/// 桥命令串行闸：安装、重载、卸载互相完整排他，避免「旧停机晚于新启动」把新桥拆掉。
+static BRIDGE_COMMANDS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 fn bridge_installer() -> Result<crate::services::opencode_native::BridgeInstall, String> {
-    if !opencode_native::native_platform_supported() {
+    if !cfg!(windows) && !opencode_native::native_platform_supported() {
         return Err(opencode_native::OC_PLATFORM_UNVERIFIED_REASON.to_owned());
     }
     let home = dirs::home_dir()
@@ -1138,22 +1536,55 @@ fn bridge_installer() -> Result<crate::services::opencode_native::BridgeInstall,
     ))
 }
 
-fn opencode_binary(home: &std::path::Path) -> Option<std::path::PathBuf> {
-    if let Some(path) = std::env::var_os("OPENCODE_BINARY") {
-        let path = std::path::PathBuf::from(path);
-        if path.exists() {
-            return Some(path);
-        }
-    }
-    let local = home.join(".opencode").join("bin").join("opencode");
-    if local.exists() {
-        return Some(local);
-    }
-    None
+/// 远控监听是否已真实绑定：JoinHandle 存在只代表任务已 spawn，bind 成功前仍不是
+/// 「远控在跑」。macOS 沿用句柄语义；Windows 要求**该句柄**已发布自己的监听令牌，
+/// 且该令牌仍是当前 HTTP 绑定，不能借用旧监听尚未清掉的全局标记。
+#[cfg(windows)]
+pub(crate) fn remote_listener_live() -> bool {
+    let slot = SERVER_HANDLE.lock().unwrap();
+    let Some(handle) = slot.as_ref() else {
+        return false;
+    };
+    let epoch = handle
+        .listener_epoch
+        .load(std::sync::atomic::Ordering::SeqCst);
+    epoch != 0 && !handle.task.inner().is_finished() && remote_listener_epoch_live(epoch)
+}
+
+/// 已发布监听令牌的纯状态核对：句柄调用方负责持有自己的在线事实，
+/// hub 侧只确认该令牌仍是当前 HTTP 绑定，不复用其它句柄的全局 `bound != 0`。
+#[cfg(windows)]
+fn remote_listener_epoch_live(epoch: u64) -> bool {
+    // 句柄持有的是**本次 bind 的令牌**；只确认该令牌仍是当前在线监听，
+    // 不再拿桥的启停代际冒充自己的发布资格。
+    native_state().opencode_native.http_bound_token() == epoch
+}
+
+#[cfg(not(windows))]
+pub(crate) fn remote_listener_live() -> bool {
+    handle_is_live(&SERVER_HANDLE.lock().unwrap())
+}
+
+/// OpenCode 可执行入口（桥 reload 用）：与恢复/新建链共用同一解析器，
+/// 顺序 = 桌面显式选择 > 规范安装位 > OPENCODE_BINARY > 有效 PATH > 已知安装位。
+/// 旧实现只认 env 与 `~/.opencode/bin`，且「存在即可」——现在返回可执行校验
+/// 后的绝对入口（npm 形态为真实 exe）。
+#[cfg(not(windows))]
+fn opencode_binary(_home: &std::path::Path) -> Option<std::path::PathBuf> {
+    crate::linker::program_locator::resolve_tool_program("opencode")
+        .ok()
+        .map(|program| program.launch_entry)
 }
 
 /// 触发 OpenCode 配置 revalidation（`opencode debug config`，只读命令）。
 /// OpenCode 2.2.5 的服务插件在 revalidation 时加载；不重启用户服务。
+#[cfg(windows)]
+async fn trigger_opencode_reload() -> Result<(), String> {
+    // Windows 没有已核验的运行中服务热加载协议，不冒称后台命令能重载它。
+    Err("OPENCODE_BRIDGE_RESTART_REQUIRED".into())
+}
+
+#[cfg(not(windows))]
 async fn trigger_opencode_reload() -> Result<(), String> {
     let home = dirs::home_dir()
         .ok_or_else(|| "OPENCODE_BRIDGE_HOME_UNAVAILABLE: 无法解析用户目录".to_string())?;
@@ -1225,56 +1656,155 @@ pub async fn opencode_bridge_view() -> OpenCodeBridgeView {
     let (install, install_error) = match bridge_installer() {
         Ok(installer) => (installer.status(), None),
         Err(error) => (
-            crate::services::opencode_native::BridgeInstallStatus::default(),
+            crate::services::opencode_native::BridgeInstallStatus::unreadable(),
             Some(error),
         ),
     };
     OpenCodeBridgeView {
+        native_platform_supported: opencode_native::native_platform_supported(),
+        bridge_management_supported: cfg!(windows) || opencode_native::native_platform_supported(),
         install,
-        bridge: STATE.opencode_native.bridge_status().await,
+        bridge: native_state().opencode_native.bridge_status().await,
         reload_triggered: false,
         reload_error: install_error,
     }
 }
 
 pub async fn opencode_bridge_install() -> Result<OpenCodeBridgeView, String> {
+    let _serial = BRIDGE_COMMANDS.lock().await;
     let installer = bridge_installer()?;
     let install = installer.install()?;
-    STATE.opencode_native.start_production_bridge().await?;
+    let hub = native_state();
+    if remote_listener_live() {
+        let epoch = hub.opencode_native.set_bridge_desired(true);
+        // 启动后复核代际：并发的卸载/停止已推进代际时，本次启动不得留下管道。
+        hub.opencode_native.start_production_bridge().await?;
+        if hub.opencode_native.bridge_epoch() != epoch {
+            // 被超越时回收自己那份：释放未确认必须上抛，不能报告安装完成。
+            hub.opencode_native.stop_bridge_at_checked(epoch).await?;
+        }
+    }
     let reload = trigger_opencode_reload().await;
     Ok(OpenCodeBridgeView {
+        native_platform_supported: opencode_native::native_platform_supported(),
+        bridge_management_supported: cfg!(windows) || opencode_native::native_platform_supported(),
         install,
-        bridge: STATE.opencode_native.bridge_status().await,
+        bridge: hub.opencode_native.bridge_status().await,
         reload_triggered: reload.is_ok(),
         reload_error: reload.err(),
     })
 }
 
 pub async fn opencode_bridge_uninstall() -> Result<OpenCodeBridgeView, String> {
+    let _serial = BRIDGE_COMMANDS.lock().await;
     let installer = bridge_installer()?;
-    let install = installer.uninstall()?;
-    // 卸载即撤销本进程的 B1 证明：即使服务里的插件还没被 reload 卸掉，写门也已关闭。
-    // 同一进程可再次安装：桥会重启并复用 token。
-    STATE.opencode_native.stop_bridge().await;
+    // 卸载即关闭期望态：撤销在途确认并取消任何迟到的启动，即使移除磁盘配置失败
+    // 也不能延续旧 pin 或在卸载后复活管道。
+    // 装卸与重载必须操作**同一个** Hub 实例：注入夹具时 `STATE` 与
+    // `native_state()` 可能不是同一份，混用会让关联与回收落在不同实例上。
+    let hub = native_state();
+    let epoch = hub.opencode_native.set_bridge_desired(false);
+    // Windows 先停桥再移除磁盘配置；释放未确认时保留待回收实例并把错误交回调用方
+    // （磁盘配置此时不动，避免「配置已撤、旧管道仍在」的半卸载态）。
+    #[cfg(windows)]
+    hub.opencode_native.stop_bridge_at_checked(epoch).await?;
+    // Windows 先停桥再移除磁盘配置；macOS 保持原先「先卸载配置、再按代际停机」。
+    installer.uninstall()?;
+    // 这里只拆桥，不撤销 HTTP 监听令牌。
+    #[cfg(not(windows))]
+    hub.opencode_native.stop_bridge_at_checked(epoch).await?;
+    installer.remove_managed_assets()?;
+    let install = installer.status();
     let reload = trigger_opencode_reload().await;
     Ok(OpenCodeBridgeView {
+        native_platform_supported: opencode_native::native_platform_supported(),
+        bridge_management_supported: cfg!(windows) || opencode_native::native_platform_supported(),
         install,
-        bridge: STATE.opencode_native.bridge_status().await,
+        bridge: hub.opencode_native.bridge_status().await,
         reload_triggered: reload.is_ok(),
         reload_error: reload.err(),
     })
 }
 
 pub async fn opencode_bridge_reload() -> Result<OpenCodeBridgeView, String> {
-    STATE.opencode_native.start_production_bridge().await?;
-    let reload = trigger_opencode_reload().await;
-    let installer = bridge_installer()?;
-    Ok(OpenCodeBridgeView {
-        install: installer.status(),
-        bridge: STATE.opencode_native.bridge_status().await,
-        reload_triggered: reload.is_ok(),
-        reload_error: reload.err(),
-    })
+    let _serial = BRIDGE_COMMANDS.lock().await;
+    // 与卸载/安装同一实例：重载的关闭与重启必须落在同一个 Hub 上。
+    let hub = native_state();
+    {
+        let install = bridge_installer()?.status();
+        if !install.plugin_installed || !install.config_registered {
+            return Err("OPENCODE_BRIDGE_NOT_INSTALLED".into());
+        }
+        // 远控关闭时重载只更新配置，不启动管道。
+        if !remote_listener_live() {
+            return Ok(OpenCodeBridgeView {
+                native_platform_supported: opencode_native::native_platform_supported(),
+                bridge_management_supported: true,
+                install,
+                bridge: hub.opencode_native.bridge_status().await,
+                reload_triggered: false,
+                reload_error: None,
+            });
+        }
+        // Windows 在等待旧桥退出后，必须重新确认**原监听**仍在线，再条件置位
+        // desired=true；macOS 保留 terminal 兼容路径的原有关闭/重开顺序。
+        #[cfg(windows)]
+        {
+            let listener_token = hub.opencode_native.http_bound_token();
+            let close_epoch = hub.opencode_native.set_bridge_desired(false);
+            hub.opencode_native
+                .stop_bridge_at_checked(close_epoch)
+                .await?;
+            let Some(epoch) = hub
+                .opencode_native
+                .reopen_bridge_for_listener(close_epoch, listener_token)
+            else {
+                return Ok(OpenCodeBridgeView {
+                    native_platform_supported: opencode_native::native_platform_supported(),
+                    bridge_management_supported: true,
+                    install,
+                    bridge: hub.opencode_native.bridge_status().await,
+                    reload_triggered: false,
+                    reload_error: None,
+                });
+            };
+            hub.opencode_native
+                .start_production_bridge_for_listener(listener_token)
+                .await?;
+            if hub.opencode_native.bridge_epoch() != epoch {
+                hub.opencode_native.stop_bridge_at_checked(epoch).await?;
+            }
+            return Ok(OpenCodeBridgeView {
+                native_platform_supported: opencode_native::native_platform_supported(),
+                bridge_management_supported: true,
+                install,
+                bridge: hub.opencode_native.bridge_status().await,
+                reload_triggered: false,
+                reload_error: None,
+            });
+        }
+        #[cfg(not(windows))]
+        {
+            let current = hub.opencode_native.set_bridge_desired(false);
+            hub.opencode_native.stop_bridge_at_checked(current).await?;
+            // 共用停机把 desired 置 false；显式 reload 是用户动作，必须重新打开，
+            // 否则 macOS「关闭 → 再启用」与 reload 都会静默跳过起桥。
+            let epoch = hub.opencode_native.set_bridge_desired_if(current, true)?;
+            hub.opencode_native.start_production_bridge().await?;
+            if hub.opencode_native.bridge_epoch() != epoch {
+                hub.opencode_native.stop_bridge_at_checked(epoch).await?;
+            }
+            let reload = trigger_opencode_reload().await;
+            return Ok(OpenCodeBridgeView {
+                native_platform_supported: opencode_native::native_platform_supported(),
+                bridge_management_supported: true,
+                install,
+                bridge: hub.opencode_native.bridge_status().await,
+                reload_triggered: reload.is_ok(),
+                reload_error: reload.err(),
+            });
+        }
+    }
 }
 
 /// 从看板地址抽域名（纯函数）：快照 url 契约恒为含 /m 的完整地址（board_url 归一），
@@ -1404,14 +1934,18 @@ fn rate_bucket_channels_from_snapshot() -> Vec<gate::RateBucketChannel> {
     }
 }
 
+fn read_listener_setting(key: &str) -> Result<Option<String>, String> {
+    let conn = crate::database::connection::DB.lock().unwrap();
+    crate::database::dao::settings::try_get_setting_conn(&conn, key)
+        .map_err(|error| format!("REMOTE_SETTING_READ_FAILED ({key}): {error}"))
+}
+
 /// 读取绑定地址与端口（薄壳：DB 读取在此外置，解析内核抽为纯函数便于单测）。
 /// M5 A5：bind 不再读 KEY_BIND（废弃）——由三通道开关派生（read_channels 含惰性迁移
 /// → bind_from_channels）。M2-R3：parse_bind 校验保留作纵深防御（派生值恒合法）
 fn bind_and_port() -> Result<(String, u16), String> {
-    parse_bind(
-        Some(bind_from_channels(read_channels().lan)),
-        crate::database::dao::settings::get_setting(KEY_PORT).as_deref(),
-    )
+    let (flags, port) = read_channels_and_port_checked()?;
+    parse_bind(Some(bind_from_channels(flags.lan)), port.as_deref())
 }
 
 /// 绑定/端口解析内核（纯函数，不触 DB）：无设置回落 `127.0.0.1:DEFAULT_PORT`；
@@ -1475,33 +2009,176 @@ fn ensure_public_ack_if_external(bind: &str, ack: Option<String>) -> Result<(), 
     Ok(())
 }
 
-/// 句柄存活判定内核（纯函数，不触全局/DB/端口）：只有「句柄存在且其任务仍在运行」
-/// 才算存活。任务自行退出（典型：端口被占，`serve` 返回 Err 后任务结束）会留下
-/// **已完成**的陈旧句柄——自愈判定：已完成 = 不存在，允许重新 spawn。
-fn handle_is_live(h: &Option<tauri::async_runtime::JoinHandle<()>>) -> bool {
-    h.as_ref()
-        .map(|jh| !jh.inner().is_finished())
-        .unwrap_or(false)
+/// 句柄存活判定内核（不触 DB/端口）：只有「句柄存在且其任务仍在运行」才算存活。
+/// 任务自行退出（典型：端口被占，`serve` 返回 Err 后任务结束）会留下**已完成**的
+/// 陈旧句柄——自愈判定：已完成 = 不存在，允许重新 spawn。
+pub(crate) fn handle_is_live(h: &ServerHandleSlot) -> bool {
+    match h {
+        #[cfg(windows)]
+        Some(handle) => !handle.task.inner().is_finished(),
+        #[cfg(not(windows))]
+        Some(handle) => !handle.is_finished(),
+        None => false,
+    }
+}
+
+#[cfg(windows)]
+fn handle_matches_bound_address(handle: &ServerHandleSlot, desired: &(String, u16)) -> bool {
+    use std::sync::atomic::Ordering::SeqCst;
+    let Some(handle) = handle.as_ref() else {
+        return false;
+    };
+    let token = handle.reserved_listener_token.load(SeqCst);
+    if token == 0
+        || handle.listener_epoch.load(SeqCst) != token
+        || handle.is_finished()
+        || !remote_listener_epoch_live(token)
+    {
+        return false;
+    }
+    let Some(control) = windows_http_drain::serve_control(token) else {
+        return false;
+    };
+    if control.shutdown_requested() || !HTTP_DRAIN.rebind_allowed() {
+        return false;
+    }
+    let Ok(ip) = desired.0.parse::<std::net::IpAddr>() else {
+        return false;
+    };
+    BOUND_ADDRESS
+        .lock()
+        .unwrap()
+        .as_ref()
+        .is_some_and(|(owner, address)| {
+            *owner == token && address.ip() == ip && address.port() == desired.1
+        })
+}
+
+/// 展示/就绪判定：任务存活且 Windows 本代已完成真实 bind。
+///
+/// 只认「预占身份 = 已发布代际」的同一代：`reserved == 0` 表示句柄没有经过本代
+/// 预留协议（典型是 bind 尚未开始或旧夹具），不能仅凭任务存活就报 enabled；
+/// bind 在途（reserved 非零、listener_epoch 仍为 0）同样不算就绪。
+/// （测试夹具的「无预占身份」旧语义仅在测试构建里保留，生产不认快捷路径。）
+pub(crate) fn handle_is_ready(h: &ServerHandleSlot) -> bool {
+    #[cfg(windows)]
+    {
+        if !handle_is_live(h) {
+            return false;
+        }
+        match h {
+            Some(handle) => {
+                let reserved = handle
+                    .reserved_listener_token
+                    .load(std::sync::atomic::Ordering::SeqCst);
+                let bound = handle
+                    .listener_epoch
+                    .load(std::sync::atomic::Ordering::SeqCst);
+                // 测试夹具沿用旧语义（bind 成功即可报就绪）；生产只认同代相等。
+                #[cfg(test)]
+                {
+                    return reserved == 0 || bound != 0;
+                }
+                #[cfg(not(test))]
+                {
+                    reserved != 0 && bound == reserved
+                }
+            }
+            None => false,
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        handle_is_live(h)
+    }
 }
 
 /// 启动内核（可测核心，外部依赖全部注入）：「查重自愈 → 读设置 → 安全门 → spawn」。
-/// 返回是否实际 spawn（false = 幂等跳过）。
+/// 返回是否实际 spawn（false = 幂等跳过）。spawn 只代表任务已创建，HTTP 是否可用
+/// 必须等 server::serve 完成真实 bind 后另行发布。
 /// 自愈动机：服务器任务**自行退出**（典型：9420 端口被占，`serve` 返回 Err，任务内仅
 /// 打日志）后 `SERVER_HANDLE` 残留的是**已完成**句柄——若按 `is_some` 视为已启动，
 /// 之后的 remote_toggle(true) / restore_on_launch 都会静默返回 Ok 而实际无人监听，
 /// remote_status 仍报 enabled=true（SSOT 与现实背离），必须"先关再开"才能恢复。
 /// 故把已完成视为不存在：取走陈旧句柄、继续正常 spawn 路径（重开即自愈）；
 /// **运行中**的句柄仍幂等跳过（不重复 spawn、不重复绑定）。
-fn start_server_core(
-    h: &mut Option<tauri::async_runtime::JoinHandle<()>>,
+/// 启动内核的真实动作：新建了监听，或复用了既有存活监听。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum StartAction {
+    Created,
+    Reused,
+}
+
+/// 启动内核的内部结果：动作 + 实际归属 owner（复用为既有 owner，新建为本次激活的
+/// 代际）。调用方据此决定回滚只清理本次新建/明确认领的资源。
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct StartCommit {
+    pub(crate) action: StartAction,
+    pub(crate) owner: u64,
+}
+
+/// 兼容入口（测试/旧调用）：只关心是否新建。
+#[cfg(test)]
+pub(crate) fn start_server_core(
+    h: &mut ServerHandleSlot,
     bind_and_port: impl FnOnce() -> Result<(String, u16), String>,
     public_ack: impl FnOnce() -> Option<String>,
-    spawn: impl FnOnce(String, u16) -> tauri::async_runtime::JoinHandle<()>,
+    spawn: impl FnOnce(String, u16) -> ServerTask,
 ) -> Result<bool, String> {
+    start_server_core_inner(
+        h,
+        bind_and_port,
+        public_ack,
+        |bind, port, _owner| spawn(bind, port),
+        false,
+        // 兼容入口（测试/旧调用）不认领任何全局 owner：局部槽隔离。
+        0,
+    )
+    .map(|commit| commit.action == StartAction::Created)
+}
+
+/// 生产内核：复用资格与 owner 必须在同一 SERVER_HANDLE 临界区（调用方持锁）内
+/// 确认——owner 已被注销（如显式关闭撤权）时不得复用存活句柄，保守失败并保留
+/// 句柄等待其自身排空。
+/// `create_owner`：新建时随句柄登记的 owner。调用方在**同一 SERVER_HANDLE 临界区**
+/// 内读取并传入（生产 = SERVER_INTENT_REVISION），内核自身不读写任何全局 owner，
+/// 因此局部/测试槽不会污染真实全局状态。
+fn start_server_core_inner(
+    h: &mut ServerHandleSlot,
+    bind_and_port: impl FnOnce() -> Result<(String, u16), String>,
+    public_ack: impl FnOnce() -> Option<String>,
+    spawn: impl FnOnce(String, u16, u64) -> ServerTask,
+    require_owner_qualification: bool,
+    create_owner: u64,
+) -> Result<StartCommit, String> {
     if handle_is_live(h) {
-        return Ok(false); // 运行中：幂等
+        if require_owner_qualification {
+            // 只认该句柄创建时登记的 owner（与槽位同临界区维护），禁止用全局
+            // 当前值补猜；无登记事实则保守失败并保留句柄。
+            return match h.as_ref().map(|handle| handle.owner()) {
+                Some(owner) if owner != 0 => Ok(StartCommit {
+                    action: StartAction::Reused,
+                    owner,
+                }),
+                _ => Err("REMOTE_LISTENER_OWNER_UNVERIFIABLE".into()),
+            };
+        }
+        return Ok(StartCommit {
+            action: StartAction::Reused,
+            owner: 0,
+        }); // 兼容入口：运行中幂等
     }
-    // 自愈：取走已完成（或本就为空）的旧句柄
+    // 父任务结束不代表同代装配与连接已经退出；必须先走停服排空。
+    #[cfg(windows)]
+    if let Some(handle) = h.as_ref() {
+        let token = handle
+            .reserved_listener_token
+            .load(std::sync::atomic::Ordering::SeqCst);
+        if windows_http_drain::serve_control(token).is_some() {
+            return Err("OPENCODE_LISTENER_RELEASE_UNCONFIRMED".into());
+        }
+    }
+    // 自愈：取走已完成（或本就为空）的旧句柄，同时清掉其创建元数据。
     *h = None;
     // M2-R3：bind 非法（设置被写入乱串）在此即拒绝，不走绑定、不碰安全门
     let (bind, port) = bind_and_port()?;
@@ -1511,49 +2188,1335 @@ fn start_server_core(
     if is_external_bind(&bind) && !public_ack().map(|v| v == "true").unwrap_or(false) {
         return Err(PUBLIC_ACK_REQUIRED_MSG.to_string());
     }
-    *h = Some(spawn(bind, port));
-    Ok(true)
+    // 新建提交点：owner 由调用方在同一临界区决定并传入；内核不读全局。
+    let owner = create_owner;
+    *h = Some({
+        #[cfg(windows)]
+        {
+            let (task, listener_epoch, reserved_listener_token) = spawn(bind, port, owner);
+            ServerHandle {
+                task,
+                listener_epoch,
+                reserved_listener_token,
+                tunnel_owner: owner,
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            ServerHandle {
+                task: spawn(bind, port, owner),
+                tunnel_owner: owner,
+            }
+        }
+    });
+
+    Ok(StartCommit {
+        action: StartAction::Created,
+        owner,
+    })
+}
+
+fn production_start_bridge_supported() -> bool {
+    #[cfg(windows)]
+    {
+        opencode_native::native_platform_supported()
+            || match bridge_installer() {
+                Ok(installer) => {
+                    let status = installer.status();
+                    status.plugin_installed && status.config_registered
+                }
+                Err(error) => {
+                    // 只记录失败类别/原因串：bridge_installer 的错误不含路径、
+                    // 令牌或口令；权限门保持原样，不放宽为「失败即启动」。
+                    log::warn!("OpenCode 服务插件桥启动资格检查失败，按不启动处理: {error}");
+                    false
+                }
+            }
+    }
+    #[cfg(not(windows))]
+    {
+        opencode_native::native_platform_supported()
+    }
+}
+
+/// 远控监听建立后的启动副作用。生产闭包逐项调用真实实现；隔离夹具替换这些外部
+/// 依赖，避免启动全局 SessionWatcher、恢复隧道或触碰真实 outbox/Codex 状态。
+pub(crate) type ServerSetupFn = dyn Fn(Arc<server::RemoteState>) + Send + Sync;
+
+/// 生产 spawn 闭包的异步任务体。测试可注入 Hub/状态、桥环境与启动副作用，但
+/// bind→publish→起桥→serve 顺序和失败回收始终是同一实现。
+#[cfg(windows)]
+fn setup_listener_current(hub: &crate::services::opencode_native::NativeHub, token: u64) -> bool {
+    token != 0 && hub.http_bound_token() == token
+}
+
+/// 仅测试：装配任务执行前的一次性屏障。旧装配可在监听换代后被扣住，放行后
+/// 只能经本代令牌复核回收自己；生产恒直通。
+#[cfg(any(test, feature = "opencode-coordinator-tests"))]
+pub(crate) struct AssemblyStartHold {
+    pub reached: tokio::sync::Notify,
+    pub release: tokio::sync::Notify,
+    armed: std::sync::atomic::AtomicBool,
+}
+
+#[cfg(any(test, feature = "opencode-coordinator-tests"))]
+impl AssemblyStartHold {
+    pub(crate) fn new() -> Self {
+        Self {
+            reached: tokio::sync::Notify::new(),
+            release: tokio::sync::Notify::new(),
+            armed: std::sync::atomic::AtomicBool::new(true),
+        }
+    }
+}
+
+#[cfg(any(test, feature = "opencode-coordinator-tests"))]
+impl Default for AssemblyStartHold {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+#[cfg(any(test, feature = "opencode-coordinator-tests"))]
+static ASSEMBLY_START_HOLD: Lazy<Mutex<Option<Arc<AssemblyStartHold>>>> =
+    Lazy::new(|| Mutex::new(None));
+
+#[cfg(any(test, feature = "opencode-coordinator-tests"))]
+pub(crate) fn arm_assembly_start_hold_for_tests(hold: Arc<AssemblyStartHold>) {
+    *ASSEMBLY_START_HOLD
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(hold);
+}
+
+#[cfg(any(test, feature = "opencode-coordinator-tests"))]
+async fn pass_assembly_start_hold() {
+    let hold = ASSEMBLY_START_HOLD
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .take();
+    if let Some(hold) = hold {
+        if hold.armed.swap(false, std::sync::atomic::Ordering::SeqCst) {
+            hold.reached.notify_one();
+            hold.release.notified().await;
+        }
+    }
+}
+
+/// Windows 自退/取消路径的本代清理责任。
+///
+/// 监听任务有两种「没有停服调用方替它收尾」的退出方式：
+/// 1. `serve_on` 自行返回（内部错误），任务进入自退分支；
+/// 2. 任务 future 在任意 await 处被直接丢弃（取消）。
+///
+/// 两种情况都必须在本任务进入等待之前**同步**完成四件事（只认本代监听令牌）：
+/// 撤销本代 HTTP 在线事实、停本代 outbox worker、关闭本代 SSE 与派发入口、
+/// 向 [`HTTP_DRAIN`] 登记同代清理项。随后把排空推进交给一个与任务生命周期
+/// 解耦的后台任务，任务自身立即结束并释放句柄，**不得**在 server 任务内部
+/// await `HTTP_DRAIN.stop()`——否则「外部 stop 等 server 任务退出 ↔ server
+/// 任务等排空完成」会互等。
+///
+/// 外部停服（`shutdown_requested`）路径由停服方登记并推进同一 DrainWork，
+/// 任务只 [`Self::disarm`] 后退出，不得重复登记或抢先撤权。
+#[cfg(windows)]
+struct SelfExitCleanup {
+    state: Arc<server::RemoteState>,
+    listener_token: u64,
+    bridge_owner: Option<u64>,
+    control: Arc<windows_http_drain::HttpServeControl>,
+    armed: bool,
+}
+
+#[cfg(windows)]
+impl SelfExitCleanup {
+    fn new(
+        state: Arc<server::RemoteState>,
+        listener_token: u64,
+        bridge_owner: Option<u64>,
+        control: Arc<windows_http_drain::HttpServeControl>,
+    ) -> Self {
+        Self {
+            state,
+            listener_token,
+            bridge_owner,
+            control,
+            armed: true,
+        }
+    }
+
+    /// 外部停服方已登记同代 DrainWork：本任务只退出，不重复登记/撤权。
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+
+    /// 本代无人停服时由任务自己（自退分支）或 future 的 Drop（取消）调用。
+    ///
+    /// 重复调用无副作用；撤权与 DrainWork 登记全部在**任何 await 之前**同步
+    /// 落定，因此即使调用方随后被 drop，同代清理责任仍留在队列里（phase 保持
+    /// Pending，只有受检释放成功才会置 Released 并出队），后续 stop 推进同一项。
+    fn run(&mut self) {
+        if !self.armed {
+            return;
+        }
+        self.armed = false;
+        // 1. 撤销本代 HTTP 在线事实与桥写证明（`http_bound_token` 立即归零）：
+        //    旧代在途/迟到的写入口与派发都拿不到同代资格，新代令牌不受影响。
+        self.state
+            .opencode_native
+            .revoke_http_bound_token(self.listener_token);
+        // 2. 停掉本代 outbox worker（只按本代 epoch/token 认领，绝不碰新代槽位）。
+        self.state
+            .opencode_native
+            .stop_outbox_for_listener(self.listener_token);
+        // 3. 关闭本代 SSE 并推进注册水位，旧代迟到注册只会立即收尾。
+        self.state
+            .sse_registry
+            .close_generation(self.listener_token);
+        // 4. 关闭旧队列派发入口，避免 wait_dispatches_idle 先读到 0 后迟到的
+        //    阻塞闭包又进入注入。
+        crate::inject::queue::close_dispatch_generation(self.listener_token);
+        // 登记同代 cleanup 工作项，让监听退出与桥释放错误都锁定在同一 DrainWork，
+        // 下一次启动因未闭合而拒绝。
+        let cleanup_hub = Arc::clone(&self.state.opencode_native);
+        let cleanup_token = self.listener_token;
+        let cleanup_owner = self.bridge_owner;
+        HTTP_DRAIN.begin_tracked(
+            windows_http_drain::DrainOwner {
+                listener_token: cleanup_token,
+                // 自退项不按桥代际去重：同一监听只可能自退一次，token + 来源已唯一。
+                bridge_epoch: 0,
+                kind: windows_http_drain::DrainKind::SelfExit,
+            },
+            Box::pin(async {}),
+            Box::new(move || {
+                let hub = Arc::clone(&cleanup_hub);
+                Box::pin(async move {
+                    hub.wait_outbox_listener_stopped(
+                        cleanup_token,
+                        windows_http_drain::SERVER_EXIT_WAIT,
+                    )
+                    .await?;
+                    crate::inject::queue::wait_dispatches_idle(
+                        cleanup_token,
+                        windows_http_drain::SERVER_EXIT_WAIT,
+                    )
+                    .await?;
+                    if let Some(owner) = cleanup_owner {
+                        hub.stop_http_listener_bridge_checked(owner, true).await?;
+                    }
+                    // 本代 HTTP/装配/worker/桥均已受检退出（cleanup_owner=None 表示
+                    // 本代从未起桥 = 无资源）：置位回执的释放确认，裁剪不再依赖水位。
+                    hub.confirm_http_bind_release(cleanup_token);
+                    Ok(())
+                })
+            }),
+            Some(Arc::clone(&self.control)),
+        );
+        // 排空推进不绑定本任务存活：后台驱动持有同一 DrainWork 的推进权，本任务
+        // 立即结束并释放句柄；驱动被取消时 DrainWork 仍留在队首，由后续 stop 推进
+        // 同一项（取消等待不等于已停止，也不解除重绑锁）。
+        tauri::async_runtime::spawn(async move {
+            match HTTP_DRAIN.stop().await {
+                Ok(()) => {}
+                Err(error) => log::error!("远程监听自退清理未确认: {error}"),
+            }
+        });
+    }
+}
+
+#[cfg(windows)]
+impl Drop for SelfExitCleanup {
+    fn drop(&mut self) {
+        self.run();
+    }
+}
+
+/// 兼容入口（既有测试直接按此签名驱动生产任务体）：LAN 代取调用时刻的全局值，
+/// 与旧「任务首 poll 快照」同源。生产装配不用本入口，见
+/// [`run_server_task_with_revision`]——生产在**预留监听令牌的同一同步临界区**
+/// 捕获请求代，旧任务不可能把后来的 LAN off 当成自己那一代。
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn run_server_task(
+    bind: String,
+    port: u16,
+    hub: Arc<crate::services::opencode_native::NativeHub>,
+    state: Arc<server::RemoteState>,
+    start_bridge_supported: bool,
+    start_bridge: impl FnOnce() -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), String>> + Send>>
+        + Send
+        + 'static,
+    restore_tunnels: impl FnOnce(u16) + Send + 'static,
+    setup: std::sync::Arc<ServerSetupFn>,
+    cleanup: impl FnOnce(String),
+    published: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    listener_token: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    reserved_listener_token: std::sync::Arc<std::sync::atomic::AtomicU64>,
+) {
+    let lan_intent_revision = LAN_INTENT_REVISION.load(std::sync::atomic::Ordering::SeqCst);
+    run_server_task_with_revision(
+        bind,
+        port,
+        hub,
+        state,
+        start_bridge_supported,
+        start_bridge,
+        restore_tunnels,
+        setup,
+        cleanup,
+        published,
+        listener_token,
+        reserved_listener_token,
+        lan_intent_revision,
+        None,
+    )
+    .await
+}
+
+/// 生产任务体：`lan_intent_revision` 必须是请求/预留阶段捕获的代，而不是任务
+/// 首 poll 读到的全局值。bind 期间的 LAN 收窄/放开只按该代判定清理限制位。
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn run_server_task_with_revision(
+    bind: String,
+    port: u16,
+    hub: Arc<crate::services::opencode_native::NativeHub>,
+    state: Arc<server::RemoteState>,
+    start_bridge_supported: bool,
+    start_bridge: impl FnOnce() -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), String>> + Send>>
+        + Send
+        + 'static,
+    restore_tunnels: impl FnOnce(u16) + Send + 'static,
+    setup: std::sync::Arc<ServerSetupFn>,
+    cleanup: impl FnOnce(String),
+    // 本任务是否真正发布过监听（每任务独立，不被自退清零、不读全局新代）。
+    published: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    // 句柄与本次真实 bind 的 HTTP 代际共享，保持原启动/清理契约。
+    listener_token: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    // bind 前预占、停止方可在 listener_token 尚为 0 时撤销的监听身份。
+    reserved_listener_token: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    // 请求/预留阶段的 LAN 意图代（与监听令牌同一次预留捕获）。
+    lan_intent_revision: u64,
+    lan_intent: Option<LanIntent>,
+) {
+    // 先让 HTTP 完成真实 bind 并发布本代监听，再考虑启动服务插件桥。
+    // bind 失败时本次令牌从未发布，不会进入起桥分支，不能只凭
+    // JoinHandle 存活就误启管道。
+    // bind 是启动桥的前置条件：必须先完成真实 bind 并发布本代 HTTP 代际，
+    // 再据此决定是否起桥。JoinHandle 存活或「已安装」都不等于 HTTP 已在监听。
+    // bind 失败时本次从未发布令牌，共享量保持 0；失败回收只操作启停代际，
+    // 不清旧监听的 HTTP 标记，避免把仍在线的一代误判为离线。
+    // 令牌在 spawn 前已由调用方预留进 `reserved_listener_token`；这里读出同一个值，
+    // 让整个任务（bind → 发布 → 起桥 → 退出清理）只认这一个身份。
+    #[cfg(windows)]
+    let reserved = reserved_listener_token.load(std::sync::atomic::Ordering::SeqCst);
+    #[cfg(not(windows))]
+    let _ = (lan_intent_revision, lan_intent);
+    #[cfg(not(windows))]
+    let reserved = 0;
+    // 本任务的真实 bind 结果必须回执给启动方：成功、失败、取消都不能让等待方悬空。
+    #[cfg(windows)]
+    let mut bind_receipt = server::BindReceiptGuard::new(Arc::clone(&hub), reserved);
+    #[cfg(not(windows))]
+    let launch_epoch = hub.bridge_epoch();
+    #[cfg(not(windows))]
+    let _ = &reserved_listener_token;
+    let bound = {
+        #[cfg(any(test, feature = "opencode-coordinator-tests"))]
+        {
+            server::bind_listener_for_tests(&bind, port, hub.as_ref(), reserved).await
+        }
+        #[cfg(not(any(test, feature = "opencode-coordinator-tests")))]
+        {
+            server::bind_listener_production(&bind, port, hub.as_ref(), reserved).await
+        }
+    };
+    let (listener, bound_token) = match bound {
+        Ok(bound) => bound,
+        Err(e) => {
+            log::error!("远程服务器 bind 失败: {e}");
+            // bind 失败是本次监听代际的失败收尾：必须撤销期望态并回收本代可能已
+            // 存在的桥，绝不留 desired=true 让后续安装/重载误以为远控在跑。
+            #[cfg(not(windows))]
+            if let Ok(epoch) = hub.set_bridge_desired_if(launch_epoch, false) {
+                hub.stop_bridge_at(epoch).await;
+            }
+            #[cfg(windows)]
+            {
+                // 失败登记与启动代预留共用 LISTENER_ADMISSION：`fail_http_bind_launch`
+                // 只在 gate 内做原子撤权（desired=false、代际+1），失败项在同一临界区
+                // 同步入队。之后才允许任何 await/回执；启动方要么先看到非空队列被拒，
+                // 要么先预留新代——不存在「检查为空后又被本失败项插队」的窗口。
+                let failed_owner = register_failed_launch(
+                    Arc::clone(&hub),
+                    reserved,
+                    windows_http_drain::DrainKind::BindFailed,
+                );
+                // 清共享令牌只 CAS 本任务那一代：句柄槽可能已被新代接管，盲写会
+                // 把新代令牌清零。
+                let _ = listener_token.compare_exchange(
+                    reserved,
+                    0,
+                    std::sync::atomic::Ordering::SeqCst,
+                    std::sync::atomic::Ordering::SeqCst,
+                );
+                if failed_owner.is_none() {
+                    // 本代从未 bind/发布且桥槽无可释放实例：确认「无资源」终态，
+                    // 让回执在 far-below-watermark 后可裁剪。
+                    hub.confirm_http_bind_release(reserved);
+                }
+                bind_receipt.finish(Err(e.clone()));
+                if let Some(owner) = failed_owner {
+                    // 锁外推进本 owner 的失败项：队首若是别的代（并发停服已登记、
+                    // 其 http 段可能正等本任务句柄），立即返回不等待；未确认释放
+                    // 留在队首阻重绑。
+                    advance_failed_launch(owner).await;
+                }
+            }
+            #[cfg(not(windows))]
+            let _ = &listener_token;
+            cleanup(e);
+            return;
+        }
+    };
+    // bind 返回处就建立监听所有权守卫：后续起桥/装配一旦被 abort，HTTP 标记也会
+    // 随 future 析构清理；句柄与任务共享同一令牌原子量，不在此处之外重读全局。
+    // accept 退出事实从「持有已 bind listener」起就有守卫：serve_on 之前（起桥/装配
+    // await 中）被取消时，不能留下 accept_exited 永远为 false 的待排空状态。
+    #[cfg(windows)]
+    let listener_tracker = windows_http_drain::ListenerTracker::new();
+    #[cfg(windows)]
+    let _listener_exit_guard =
+        windows_http_drain::AcceptExitGuard::new(Arc::clone(&listener_tracker));
+    // 控制面必须早于发布成功回执、也早于任何 bridge await：并发 stop 若在 bind
+    // 与回执之间取走句柄，必须能按 reserved/bound 同一 token 找到 control；
+    // 否则只能走无 control 的 abort fallback。activate 失败时同步注销。
+    // 地址与地址守卫必须紧跟 bind 建立：后续任何早退分支（发布拒绝/装配失败）
+    // 都要能随 RAII 清掉，否则 BOUND_ADDRESS 泄漏旧地址。
+    #[cfg(windows)]
+    let bound_address = match listener.local_addr() {
+        Ok(address) => address,
+        Err(error) => {
+            // 明确失败：本代从未发布监听。先关闭该 socket，再走与 bind 失败同一
+            // 收尾口径——LISTENER_ADMISSION 内撤权、失败项在任何 await/回执前同步
+            // 入队、共享令牌只对本任务 token CAS、回执失败；受检释放未确认时该项
+            // 留在队首阻重绑。
+            let error = format!("REMOTE_LISTENER_ADDRESS_FAILED: 读取远程监听地址失败：{error}");
+            drop(listener);
+            let failed_owner = register_failed_launch(
+                Arc::clone(&hub),
+                reserved,
+                windows_http_drain::DrainKind::LocalAddrFailed,
+            );
+            let _ = listener_token.compare_exchange(
+                reserved,
+                0,
+                std::sync::atomic::Ordering::SeqCst,
+                std::sync::atomic::Ordering::SeqCst,
+            );
+            if failed_owner.is_none() {
+                // 从未 bind/发布且桥槽无可释放实例：已经走完「确认无资源」终态，
+                // 回执可被裁剪（release_confirmed 与停止水位是两件事）。
+                hub.confirm_http_bind_release(reserved);
+            }
+            bind_receipt.finish(Err(error.clone()));
+            if let Some(owner) = failed_owner {
+                advance_failed_launch(owner).await;
+            }
+            cleanup(error);
+            return;
+        }
+    };
+    #[cfg(windows)]
+    {
+        *BOUND_ADDRESS.lock().unwrap() = Some((bound_token, bound_address));
+    }
+    #[cfg(windows)]
+    let _bound_address_guard = BoundAddressGuard(bound_token);
+    #[cfg(windows)]
+    let serve_control = windows_http_drain::register_serve_control(bound_token, listener_tracker);
+    // 主启动路径：此时尚未发布（发布在下方 gate 内唯一完成），因此只 arm 不 activate。
+    #[cfg(windows)]
+    let _http_guard = match server::HttpBoundGuard::new(Arc::clone(&hub), bound_token).arm() {
+        Ok(guard) => guard,
+        Err(error) => {
+            log::warn!("远程监听发布已被停止方撤销: {error}");
+            // **回执前清理**：本代 socket 已 bind 但未发布、从未进入 serve，
+            // listener 所有权仍在本任务。先同步关闭 socket 并撤下同代地址，
+            // 再注销控制面/回执；否则等待方拿到错误时端口仍被占用。
+            drop(listener);
+            clear_bound_address(bound_token);
+            // 本任务被停止方撤销：清掉自己那份预占身份，避免停止方下次把它
+            // 当成「仍在线的旧令牌」再撤销一次。
+            windows_http_drain::unregister_serve_control(bound_token);
+            // 只 CAS 本任务预占的那一代：共享原子可能已被新句柄接管。
+            let _ = reserved_listener_token.compare_exchange(
+                bound_token,
+                0,
+                std::sync::atomic::Ordering::SeqCst,
+                std::sync::atomic::Ordering::SeqCst,
+            );
+            bind_receipt.finish(Err(error.clone()));
+            cleanup(error);
+            return;
+        }
+    };
+    // 发布事实与停止撤销共用 ownership gate：stop 若已撤销本 token，本次不得
+    // 再写入在线令牌或回执成功；否则调用方会看到 bound 成功而实际已停。
+    // 实际地址已在 bind 后立即登记并挂 RAII 守卫（见上），此处只做终验。
+    // 终验临界区只做原子判定与发布：发布在线事实（publish_http_bound_locked 自身
+    // 不取锁、不 await），写任务在线令牌与 published。回执在 gate 外完成，等待方
+    // 另按 SERVER_HANDLE→gate 复核，不会出现「撤销已生效但旧 token 收到 Ok」。
+    #[cfg(windows)]
+    let publication: Result<(), (String, Option<windows_http_drain::DrainOwner>)> = {
+        // 锁序：SERVER_HANDLE → LISTENER_ADMISSION → ownership_gate。先确认槽内仍是
+        // 本任务同实例同令牌，且 master 意图未在 bind 期间被替换，再在 gate 内发布。
+        // 排空队列检查必须与失败登记的「撤权 + 入队」共用 LISTENER_ADMISSION：否则
+        // 启动方可能在「检查为空」与「预留新代」之间被刚入队的失败项越过。
+        // LAN 判定用本任务真实 socket 地址（bound_address），不用请求字符串充当实际绑定。
+        let handle = SERVER_HANDLE.lock().unwrap();
+        let _admission = ListenerAdmission::acquire();
+        let intent = SERVER_INTENT_REVISION.load(std::sync::atomic::Ordering::SeqCst);
+        let same_listener = handle.as_ref().is_some_and(|current| {
+            current
+                .reserved_listener_token
+                .load(std::sync::atomic::Ordering::SeqCst)
+                == bound_token
+        });
+        let lan_restricted = LAN_BIND_RESTRICTED.load(std::sync::atomic::Ordering::SeqCst);
+        // 限制只拒**实际外部地址**（含 IPv6 / 未指定地址）：回环重绑必须能成功。
+        let lan_denied = lan_restricted && !bound_address.ip().is_loopback();
+        // 请求代原值贯穿，不在任务内重读并冒充请求代。
+        let lan_request_mismatch = lan_intent.is_some_and(|request| {
+            LAN_INTENT_REVISION.load(std::sync::atomic::Ordering::SeqCst) != request.revision
+        });
+        let intent_ok = intent != 0 && intent & 1 != 0;
+        // 旧代释放未确认时不得发布新代：队首失败项必须先被同一 owner 的受检释放
+        // 推进出队；否则新监听与「仍可能活着」的旧桥/旧端口事实混在一起。
+        let queue_clear = HTTP_DRAIN.rebind_allowed();
+        if !same_listener || !intent_ok || !queue_clear || lan_denied || lan_request_mismatch {
+            // 区分「收窄拒绝」与「代际已变」：前者调用方不得回滚总开关意图，
+            // 与入口预判的错误特征保持一致。队列未清是独立失败态，必须报
+            // 释放未确认，调用方不得把它当成可重试的普通代际错误。
+            let error = if lan_request_mismatch {
+                "REMOTE_LAN_INTENT_CHANGED"
+            } else if !same_listener || !intent_ok {
+                "HTTP listener publication token is stale"
+            } else if !queue_clear {
+                "OPENCODE_LISTENER_RELEASE_UNCONFIRMED"
+            } else {
+                "REMOTE_LAN_RESTRICTION_PENDING"
+            };
+            // 失败发布必须原子撤权（desired=false、代际+1）；只在本任务仍是最新
+            // 预留且无在线监听时生效。桥槽有本代或更旧实例才登记释放项，没有
+            // 可释放资源时不为空项拦住后续重绑。
+            let failed_owner = register_failed_launch_locked(
+                &hub,
+                bound_token,
+                windows_http_drain::DrainKind::PublishRejected,
+            );
+            Err((error.to_string(), failed_owner))
+        } else {
+            // gate 只包「发布」这一步：失败登记会再取同一把 gate 撤权，不能嵌套。
+            let epoch = {
+                let _gate = hub.ownership_gate();
+                hub.publish_http_bound_locked(bound_token)
+            };
+            if epoch == 0 {
+                // 发布被撤销（停止水位已越过本令牌或有更新令牌在线）：按同一失败
+                // 收尾口径撤权并登记释放项，保证期望态不残留。
+                let failed_owner = register_failed_launch_locked(
+                    &hub,
+                    bound_token,
+                    windows_http_drain::DrainKind::PublishRejected,
+                );
+                Err((
+                    "HTTP listener publication token is stale".to_string(),
+                    failed_owner,
+                ))
+            } else {
+                listener_token.store(bound_token, std::sync::atomic::Ordering::SeqCst);
+                published.store(true, std::sync::atomic::Ordering::SeqCst);
+                // 本代限制位清除：仅当本次绑定的真实地址是回环、限制仍置位、且 LAN
+                // 代仍是**请求/预留阶段**捕获的那一代。比较在 SERVER_HANDLE 临界区内
+                // 完成；失败或过期一律不清（交给后续成功的同代发布或用户再次开启清除）。
+                // 这里不得重读任务首 poll 的全局值：bind 期间较新的 LAN off 会推进
+                // 修订，旧任务据此判「代数未变」就会误清新限制。
+                if bound_address.ip().is_loopback()
+                    && LAN_BIND_RESTRICTED.load(std::sync::atomic::Ordering::SeqCst)
+                    && LAN_INTENT_REVISION.load(std::sync::atomic::Ordering::SeqCst)
+                        == lan_intent.map_or(lan_intent_revision, |request| request.revision)
+                {
+                    LAN_BIND_RESTRICTED.store(false, std::sync::atomic::Ordering::SeqCst);
+                }
+                Ok(())
+            }
+        }
+    };
+    #[cfg(windows)]
+    if let Err((denial, failed_owner)) = publication {
+        // 本代 socket 已 bind 但从未发布、也从未进入 serve。失败登记已在
+        // LISTENER_ADMISSION 内原子撤权并（有桥时）入队。
+        //
+        // **回执前清理**：发布被拒时 listener 的所有权仍在本任务（只有发布成功
+        // 才会移交 `serve_on`），先同步关闭 socket、撤下同代 BOUND_ADDRESS、注销
+        // serve 控制面，再回执/等待失败项推进。`advance_failed_launch` 可能等待
+        // 其它代，若把清理留到作用域末尾，等待方已收到 Err 却仍占着端口与地址，
+        // 新代无法重绑或会把旧地址当成自己的绑定。
+        //
+        // **保留 `reserved_listener_token`**：句柄仍是本次预留的陈旧身份，直到任务
+        // 结束被下次启动当作「已完成句柄」取走。清掉会让失败分支伪装成「从未预留」，
+        // 失去对停止方/后续启动的代际证据。
+        drop(listener);
+        clear_bound_address(bound_token);
+        windows_http_drain::unregister_serve_control(bound_token);
+        let _ = listener_token.compare_exchange(
+            bound_token,
+            0,
+            std::sync::atomic::Ordering::SeqCst,
+            std::sync::atomic::Ordering::SeqCst,
+        );
+        if failed_owner.is_none() {
+            // 无桥可释放的失败代：受检终态 = 「确认无资源」，可直接置位
+            // release_confirmed（与停止水位无关）。有桥时由 DrainWork 的
+            // 释放闭包在返回 Ok 后置位，未确认前回执不会被裁剪。
+            hub.confirm_http_bind_release(bound_token);
+        }
+        bind_receipt.finish(Err(denial.clone()));
+        if let Some(owner) = failed_owner {
+            advance_failed_launch(owner).await;
+        }
+        cleanup(denial);
+        return;
+    }
+    // 成功回执在 gate 外完成：等待方返回前会再按 SERVER_HANDLE→gate 复核，
+    // 因此这里回执 Ok 不会被误当成「仍在线」。
+    #[cfg(windows)]
+    bind_receipt.finish(Ok(()));
+    #[cfg(not(windows))]
+    {
+        // non-Windows 无 HTTP 令牌：真实 bind 成功即视为本任务已发布。
+        published.store(true, std::sync::atomic::Ordering::SeqCst);
+        let _ = (&listener_token, bound_token);
+    }
+    #[cfg(not(windows))]
+    let bridge_epoch = start_bridge_supported
+        .then(|| hub.set_bridge_desired_if(launch_epoch, true).ok())
+        .flatten();
+    #[cfg(windows)]
+    let bridge_listener_owner = start_bridge_supported.then_some(bound_token);
+    #[cfg(not(windows))]
+    let bridge_listener_owner = bridge_epoch;
+    // Windows：自发布成功起就保留本代清理责任。任务若在起桥/装配/serve 任一
+    // await 处被取消，Drop 仍按本代令牌完成撤权、停 worker、关 SSE 并登记排空项。
+    // 外部停服路径随后 `disarm`，由停服方推进同一 DrainWork，不重复登记。
+    #[cfg(windows)]
+    let mut self_exit_cleanup = SelfExitCleanup::new(
+        Arc::clone(&state),
+        bound_token,
+        bridge_listener_owner,
+        Arc::clone(&serve_control),
+    );
+    if bridge_listener_owner.is_some() {
+        if let Err(error) = start_bridge().await {
+            log::warn!("OpenCode 服务插件桥启动失败: {error}");
+        }
+    }
+    // 监听已成立：并发恢复隧道（探测/cloudflared 输出可能阻塞数十秒）。
+    tauri::async_runtime::spawn_blocking(move || restore_tunnels(port));
+    let setup_state = state.clone();
+    #[cfg(windows)]
+    let setup_hub = Arc::clone(&hub);
+    #[cfg(windows)]
+    let setup_owner = bound_token;
+    // 同代控制面将关闭检查、任务创建和句柄登记放在同一短临界区。
+    let setup_future = async move {
+        // 装配不得在监听已被撤销后复活 worker：进入前与完成后都按本代监听身份复核。
+        #[cfg(windows)]
+        if !setup_listener_current(&setup_hub, setup_owner) {
+            return;
+        }
+        // 仅测试：旧装配可在执行前被扣住；放行后若监听已换代，下面的完成复核
+        // 必须只回收本代，不得调用全局停止。
+        #[cfg(any(test, feature = "opencode-coordinator-tests"))]
+        pass_assembly_start_hold().await;
+        setup(setup_state.clone());
+        #[cfg(windows)]
+        if !setup_listener_current(&setup_hub, setup_owner) {
+            // 只停本代令牌启动的 worker：新一代可能已经发布了自己的 worker。
+            setup_state
+                .opencode_native
+                .stop_outbox_for_listener(setup_owner);
+            // 无新监听接替时才停共享的 Codex/旧队列循环；换代场景下共享循环
+            // 由新代装配继续拥有，旧装配不得代新代停全局。
+            if setup_hub.http_bound_token() == 0 {
+                setup_state.codex_control.stop();
+                crate::inject::queue::abort_flush_loop();
+            }
+        }
+    };
+    #[cfg(windows)]
+    serve_control.spawn_setup(setup_future);
+    #[cfg(not(windows))]
+    let _ = tokio::spawn(setup_future);
+    #[cfg(windows)]
+    let result = server::serve_on(
+        listener,
+        server::router_with_static(state),
+        Arc::clone(&serve_control),
+    )
+    .await;
+    #[cfg(not(windows))]
+    let result = server::serve_on(listener, server::router_with_static(state)).await;
+    #[cfg(windows)]
+    let stopping = serve_control.shutdown_requested();
+    #[cfg(not(windows))]
+    let stopping = false;
+    // 控制面留在注册表中，直到同代 DrainWork 确认排空和清理完成。
+    log::error!("远程服务器退出: {result:?}");
+    #[cfg(not(windows))]
+    if let Some(owner) = bridge_listener_owner {
+        let epoch = hub.set_bridge_desired_if(owner, false).unwrap_or(owner);
+        hub.stop_bridge_at(epoch).await;
+    }
+    // Windows 停服路径由 HttpDrain 唯一的 release closure 在连接/装配/worker/派发
+    // 全部退出后释放；这里不得提前 checked 释放，也不能吞掉释放错误。
+    //
+    // 自退（serve 报错/内部错误）没有停服调用方：`SelfExitCleanup::run` 先同步
+    // 撤权/停 worker/关 SSE/登记 DrainWork，再把推进交给独立后台任务，本任务
+    // **不等待**排空完成——否则外部停服方若正持有同一队列的队首（其 http 段等
+    // 本任务句柄退出），两边会互相等待到超时。取消路径由同一 guard 的 Drop 覆盖：
+    // 任务在起桥/装配/serve 任一 await 处被丢弃时，仍按本代令牌完成撤回与登记。
+    #[cfg(windows)]
+    if stopping {
+        // 外部停服方已登记并推进本代 DrainWork：本任务只退出，不重复登记/撤权。
+        self_exit_cleanup.disarm();
+    } else {
+        self_exit_cleanup.run();
+    }
+    let e = result
+        .err()
+        .unwrap_or_else(|| "serve: 未知退出".to_string());
+    // 令牌先于 cleanup 发布退出，避免清理闭包触发重开时把旧令牌写进新句柄。
+    // 只 CAS 本任务自己发布的那一代：共享原子可能已属新代。
+    #[cfg(windows)]
+    let _ = listener_token.compare_exchange(
+        bound_token,
+        0,
+        std::sync::atomic::Ordering::SeqCst,
+        std::sync::atomic::Ordering::SeqCst,
+    );
+    #[cfg(not(windows))]
+    let _ = &listener_token;
+    // Windows：停服发起时全局通道停法由 prepare_stop 的 stop_channels 决定，
+    // 这里不得再停隧道（热重启必须保留 Quick URL）；自退且无新代在线才清理。
+    #[cfg(windows)]
+    if stopping {
+        log::warn!("远程监听按停服退出: {e}");
+    } else if hub.http_bound_token() == 0 || hub.http_bound_token() == bound_token {
+        cleanup(e);
+    } else {
+        log::warn!("旧远程监听退出: {e}（已有新监听在线，跳过全局通道清理）");
+    }
+    #[cfg(not(windows))]
+    cleanup(e);
 }
 
 /// 启动 axum 服务器（幂等：**运行中**的句柄不重复启动）。
-/// 薄壳：SERVER_HANDLE 锁贯穿全程（「查重 → 读设置 → 安全门 → spawn」同锁完成，防并发
-/// 双开），DB 读取与真实 spawn（绑端口）以闭包注入 start_server_core，使其可零污染单测
-fn start_server() -> Result<(), String> {
-    let mut h = SERVER_HANDLE.lock().unwrap();
-    let spawned = start_server_core(
-        &mut h,
-        bind_and_port,
-        || crate::database::dao::settings::get_setting(KEY_PUBLIC_ACK),
-        |bind, port| {
+/// 薄壳：SERVER_HANDLE 锁贯穿「查重 → 读设置 → 安全门 → spawn」，防并发双开。
+/// DB 读取与真实 spawn（绑端口）以闭包注入 start_server_core，使其可零污染单测。
+#[cfg(windows)]
+#[derive(Default)]
+struct ListenerReleaseState {
+    in_progress: bool,
+    unconfirmed: Option<u64>,
+}
+
+#[cfg(windows)]
+static LISTENER_RELEASE: Lazy<Mutex<ListenerReleaseState>> = Lazy::new(Default::default);
+#[cfg(windows)]
+static LISTENER_RELEASE_NOTIFY: tokio::sync::Notify = tokio::sync::Notify::const_new();
+#[cfg(windows)]
+static HTTP_DRAIN: Lazy<windows_http_drain::HttpDrain> =
+    Lazy::new(windows_http_drain::HttpDrain::new);
+
+/// 监听代交接的串行闸（同步短锁，**不得跨 await 持有**）。
+///
+/// 它把三件事放进同一临界区：旧任务的未确认释放检查（`LISTENER_RELEASE` 与
+/// `HTTP_DRAIN` 队首）、新代的令牌预留/回执登记（`reserve_http_bound_token`），
+/// 以及失败登记的失败项入队。没有这把锁时，一个刚把失败项入队的任务与一个已通过
+/// 「队列为空」检查的启动方可以交错，新代就会在旧代释放未确认时被创建。
+///
+/// 锁序（见 `docs/engineering/decisions/2026-12-04-task2-bind-handoff-arbitration.md`）：
+/// `SERVER_HANDLE → LISTENER_ADMISSION → { LISTENER_RELEASE, HTTP_DRAIN.pending, ownership gate }`。
+#[cfg(windows)]
+static LISTENER_ADMISSION: Mutex<()> = Mutex::new(());
+
+/// 正在等 `LISTENER_ADMISSION` 的线程数（仅测试观察点，不含持锁者）。
+#[cfg(all(windows, any(test, feature = "opencode-coordinator-tests")))]
+static LISTENER_ADMISSION_WAITERS: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+/// 仅测试：一次性扣住「失败登记」的 admission 持锁方，验证启动方确实被同一把锁
+/// 挡在预留之前。生产路径不编译本结构。
+#[cfg(all(windows, any(test, feature = "opencode-coordinator-tests")))]
+pub(crate) struct ListenerAdmissionHold {
+    armed: std::sync::atomic::AtomicBool,
+    reached: tokio::sync::Notify,
+    reached_flag: std::sync::atomic::AtomicBool,
+    release_tx: Mutex<Option<std::sync::mpsc::Sender<()>>>,
+    release_rx: Mutex<Option<std::sync::mpsc::Receiver<()>>>,
+}
+
+#[cfg(all(windows, any(test, feature = "opencode-coordinator-tests")))]
+impl ListenerAdmissionHold {
+    pub(crate) fn new() -> Arc<Self> {
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        Arc::new(Self {
+            armed: std::sync::atomic::AtomicBool::new(true),
+            reached: tokio::sync::Notify::new(),
+            reached_flag: std::sync::atomic::AtomicBool::new(false),
+            release_tx: Mutex::new(Some(release_tx)),
+            release_rx: Mutex::new(Some(release_rx)),
+        })
+    }
+
+    /// 测试侧等待失败登记已进入闸门；`notify_waiters` 会丢唤醒，用原子位兜底。
+    pub(crate) async fn wait_for_reached(&self) {
+        if self.reached_flag.load(std::sync::atomic::Ordering::SeqCst) {
+            return;
+        }
+        let _ =
+            tokio::time::timeout(std::time::Duration::from_secs(5), self.reached.notified()).await;
+    }
+
+    /// 放行登记。std 通道有缓冲：先放行后进入也不丢信号。
+    pub(crate) fn release(&self) {
+        if let Some(sender) = self
+            .release_tx
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take()
+        {
+            let _ = sender.send(());
+        }
+    }
+
+    /// 登记线程（已持 admission）阻塞到测试放行。
+    fn pass(&self) {
+        if !self.armed.swap(false, std::sync::atomic::Ordering::SeqCst) {
+            return;
+        }
+        let receiver = self
+            .release_rx
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take();
+        self.reached_flag
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        self.reached.notify_one();
+        if let Some(receiver) = receiver {
+            // 仅测试：阻塞当前线程直到放行。调用点必须保证它不在单线程 runtime
+            // 的 worker 上（生产路径不编译本分支）。
+            let _ = receiver.recv();
+        }
+    }
+}
+
+#[cfg(all(windows, any(test, feature = "opencode-coordinator-tests")))]
+static LISTENER_ADMISSION_HOLD: Lazy<Mutex<Option<Arc<ListenerAdmissionHold>>>> =
+    Lazy::new(|| Mutex::new(None));
+
+#[cfg(all(windows, any(test, feature = "opencode-coordinator-tests")))]
+pub(crate) fn arm_listener_admission_hold_for_tests(hold: Arc<ListenerAdmissionHold>) {
+    *LISTENER_ADMISSION_HOLD
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(hold);
+}
+
+#[cfg(all(windows, any(test, feature = "opencode-coordinator-tests")))]
+pub(crate) fn listener_admission_waiters_for_tests() -> usize {
+    LISTENER_ADMISSION_WAITERS.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+/// 取监听代交接闸。返回的守卫不得跨 await 持有；调用点在临界区内只做同步内存
+/// 判定、令牌预留/回执登记与失败项入队。
+#[cfg(windows)]
+struct ListenerAdmission {
+    /// 只靠 RAII 释放，不读字段；下划线前缀同时满足 dead_code 检查。
+    _guard: std::sync::MutexGuard<'static, ()>,
+}
+
+#[cfg(windows)]
+impl ListenerAdmission {
+    fn acquire() -> Self {
+        #[cfg(any(test, feature = "opencode-coordinator-tests"))]
+        LISTENER_ADMISSION_WAITERS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let guard = LISTENER_ADMISSION
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        #[cfg(any(test, feature = "opencode-coordinator-tests"))]
+        LISTENER_ADMISSION_WAITERS.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+        Self { _guard: guard }
+    }
+}
+
+/// 仅测试：失败登记在持 admission 时停在闸门；生产恒为 no-op。
+#[cfg(windows)]
+fn pass_listener_admission_hold_for_tests() {
+    #[cfg(any(test, feature = "opencode-coordinator-tests"))]
+    if let Some(hold) = LISTENER_ADMISSION_HOLD
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .take()
+    {
+        hold.pass();
+    }
+}
+
+/// 失败登记的实现：调用方必须已持 `LISTENER_ADMISSION`。
+///
+/// `fail_http_bind_launch` 只在最新预留且无在线监听时返回 `Some`；`has_bridge`
+/// 为假说明桥槽没有 `epoch <= failed_epoch` 的实例，没有可释放资源，不得登记
+/// 空释放项（否则会凭空拦住重绑）。返回已登记的 owner，调用方随后在锁外尝试
+/// `stop_failed_bind_only` 推进本项（失败或不属于本项时留在队首阻重绑）。
+#[cfg(windows)]
+fn register_failed_launch_locked(
+    hub: &Arc<crate::services::opencode_native::NativeHub>,
+    token: u64,
+    kind: windows_http_drain::DrainKind,
+) -> Option<windows_http_drain::DrainOwner> {
+    // 仅测试：让登记方停在持 admission 的临界区内，验证启动方确实被同一把锁挡住。
+    pass_listener_admission_hold_for_tests();
+    let failed = hub.fail_http_bind_launch(token)?;
+    if !failed.has_bridge {
+        return None;
+    }
+    let owner = windows_http_drain::DrainOwner {
+        listener_token: token,
+        bridge_epoch: failed.epoch,
+        kind,
+    };
+    let release_hub = Arc::clone(hub);
+    let release_token = token;
+    let release_epoch = failed.epoch;
+    // 闭包是 FnMut，可能被反复调用（失败项留队首时重试走同一项）：每次调用都必须
+    // 释放同一个 owner/token/epoch。闭包本体只持有 Arc，克隆后才移入本次 future。
+    HTTP_DRAIN.begin_failed_bind(
+        owner,
+        Box::new(move || {
+            let release_hub = Arc::clone(&release_hub);
+            Box::pin(async move {
+                release_hub.stop_bridge_at_checked(release_epoch).await?;
+                release_hub
+                    .stop_http_listener_bridge_checked(release_token, true)
+                    .await?;
+                // 受检释放成功后才确认回执可裁剪：停止水位在撤销入口就前进，
+                // 不能替代「桥/端口确实已释放」这一步。
+                release_hub.confirm_http_bind_release(release_token);
+                Ok(())
+            })
+        }),
+    );
+    Some(owner)
+}
+
+/// 失败登记的唯一入口（bind / local_addr 失败）：取 `LISTENER_ADMISSION` 后完成
+/// 「撤权 → 失败项入队」，释放闸后才允许任何 await/回执。
+#[cfg(windows)]
+fn register_failed_launch(
+    hub: Arc<crate::services::opencode_native::NativeHub>,
+    token: u64,
+    kind: windows_http_drain::DrainKind,
+) -> Option<windows_http_drain::DrainOwner> {
+    let _admission = ListenerAdmission::acquire();
+    register_failed_launch_locked(&hub, token, kind)
+}
+
+/// 失败登记后的推进（锁外）：只推进本 owner 的队首项，其余情况留给对应推进者。
+#[cfg(windows)]
+async fn advance_failed_launch(owner: windows_http_drain::DrainOwner) {
+    use windows_http_drain::FailedBindStep;
+    match HTTP_DRAIN.stop_failed_bind_only(owner).await {
+        FailedBindStep::Drained => {}
+        FailedBindStep::DeferredToStopOwner => {
+            log::warn!("监听失败收尾的释放队首归本代停服方，留给停服方推进")
+        }
+        FailedBindStep::DeferredToOtherOwner => {
+            log::warn!("监听失败收尾的释放队首属其它 owner，按 FIFO 留给其推进者")
+        }
+        FailedBindStep::ReleaseUnconfirmed(error) => {
+            log::error!("监听失败后桥释放未确认（保留阻重绑）: {error}")
+        }
+    }
+}
+
+#[cfg(windows)]
+struct ListenerReleaseClaim {
+    token: Option<u64>,
+}
+
+#[cfg(windows)]
+impl ListenerReleaseClaim {
+    // 调用者已持句柄槽锁。停服过程中只持此标记，不跨 I/O 持有同步锁。
+    fn begin(handle: &ServerHandleSlot) -> Result<Self, String> {
+        use std::sync::atomic::Ordering::SeqCst;
+        let mut release = LISTENER_RELEASE.lock().unwrap();
+        if release.in_progress {
+            return Err("OPENCODE_LISTENER_RELEASE_IN_PROGRESS".into());
+        }
+        let token = release.unconfirmed.or_else(|| {
+            handle
+                .as_ref()
+                .map(|handle| handle.reserved_listener_token.load(SeqCst))
+                .filter(|&token| token != 0)
+        });
+        release.in_progress = true;
+        release.unconfirmed = token;
+        Ok(Self { token })
+    }
+
+    fn confirm(&self) {
+        LISTENER_RELEASE.lock().unwrap().unconfirmed = None;
+    }
+}
+
+#[cfg(windows)]
+impl Drop for ListenerReleaseClaim {
+    fn drop(&mut self) {
+        LISTENER_RELEASE.lock().unwrap().in_progress = false;
+        LISTENER_RELEASE_NOTIFY.notify_waiters();
+    }
+}
+
+fn start_server_with(
+    handle: &mut ServerHandleSlot,
+    bind: Result<(String, u16), String>,
+    public_ack: Option<String>,
+    start_bridge_supported: bool,
+) -> Result<StartBound, String> {
+    start_server_with_mode(handle, bind, public_ack, start_bridge_supported, false)
+}
+
+/// 生产开启：实际创建点回写本次提交的隧道 owner（复用则回写既有 owner）。
+pub(crate) fn start_server_with_owner_commit(
+    handle: &mut ServerHandleSlot,
+    bind: Result<(String, u16), String>,
+    public_ack: Option<String>,
+    start_bridge_supported: bool,
+    committed_owner: &std::sync::atomic::AtomicU64,
+) -> Result<StartBound, String> {
+    start_server_with_mode_commit(
+        handle,
+        bind,
+        public_ack,
+        start_bridge_supported,
+        false,
+        Some(committed_owner),
+        None,
+    )
+}
+
+/// `_legacy_hot_restart_marker`：保留调用形态；是否清理隧道已改由任务内
+/// “监听是否真正发布”判定，不再由入口常量决定（成功后自然退出也必须清理）。
+/// 旧实现 bind/装配失败统一走
+/// `cleanup` 停全部隧道；热重启不扰隧道，失败时也必须保留用户已开的通道。
+/// 隧道 owner 在**实际创建提交点**（spawn 闭包）确定并激活；复用存活监听不进入
+/// 该闭包，因此保留既有 owner，调用入口不再预先猜测。
+fn start_server_with_mode(
+    handle: &mut ServerHandleSlot,
+    bind: Result<(String, u16), String>,
+    public_ack: Option<String>,
+    start_bridge_supported: bool,
+    _legacy_hot_restart_marker: bool,
+) -> Result<StartBound, String> {
+    start_server_with_mode_commit(
+        handle,
+        bind,
+        public_ack,
+        start_bridge_supported,
+        _legacy_hot_restart_marker,
+        None,
+        None,
+    )
+}
+
+fn start_server_with_mode_commit(
+    handle: &mut ServerHandleSlot,
+    bind: Result<(String, u16), String>,
+    public_ack: Option<String>,
+    start_bridge_supported: bool,
+    _legacy_hot_restart_marker: bool,
+    committed_owner: Option<&std::sync::atomic::AtomicU64>,
+    lan_intent: Option<LanIntent>,
+) -> Result<StartBound, String> {
+    // 入口预判只拦**请求为对外地址**的情况；回环请求一律放行。最终判据是真实
+    // socket local_addr（见 run_server_task 的发布终验），字符串不能冒充实际绑定。
+    if LAN_BIND_RESTRICTED.load(std::sync::atomic::Ordering::SeqCst)
+        && bind
+            .as_ref()
+            .is_ok_and(|(address, _)| is_external_bind(address))
+    {
+        return Err("REMOTE_LAN_RESTRICTION_PENDING".into());
+    }
+    // 交接闸：调用方已持 SERVER_HANDLE（提交内核与 spawn 闭包都在同一临界区内），
+    // 这里再取 LISTENER_ADMISSION，把「旧释放未确认检查 → 新代预留/回执登记」串成
+    // 一个同步边界。失败登记的「撤权 + 入队」持同一把锁，因此两者的相对顺序唯一：
+    // 要么启动方先看到队首失败项被拒，要么先完成新代预留（失败项之后入队也不会
+    // 覆盖新代）。临界区内不得 await。
+    #[cfg(windows)]
+    let _listener_admission = {
+        let admission = ListenerAdmission::acquire();
+        let release = LISTENER_RELEASE.lock().unwrap();
+        if release.in_progress || release.unconfirmed.is_some() || !HTTP_DRAIN.rebind_allowed() {
+            return Err("OPENCODE_LISTENER_RELEASE_UNCONFIRMED".into());
+        }
+        admission
+    };
+    // 持 SERVER_HANDLE 与 LISTENER_ADMISSION 复核请求原代后才允许预留。
+    #[cfg(windows)]
+    if lan_intent.is_some_and(|request| {
+        LAN_INTENT_REVISION.load(std::sync::atomic::Ordering::SeqCst) != request.revision
+    }) {
+        return Err("REMOTE_LAN_INTENT_CHANGED".into());
+    }
+    // bind 回执槽：spawn 闭包在预留令牌后立即登记，start_server_core 返回后取走。
+    #[cfg(windows)]
+    let bind_receipt: std::sync::Arc<std::sync::Mutex<Option<BindReceipt>>> =
+        std::sync::Arc::new(std::sync::Mutex::new(None));
+    #[cfg(windows)]
+    let bind_receipt_for_spawn = std::sync::Arc::clone(&bind_receipt);
+    let commit = start_server_core_inner(
+        handle,
+        || bind,
+        || public_ack,
+        |bind, port, tunnel_owner| {
+            // 新建提交点：owner 已由内核在同一临界区确定并激活，这里只消费。
+            let (_, quick_epoch, named_epoch) = tunnel::owner_snapshot();
             // 见 SERVER_HANDLE 注释：必须用 tauri::async_runtime::spawn（sync 命令 /
             // setup 线程无 tokio runtime 上下文）；其 JoinHandle 同样支持 abort
             // （stop_server 语义不变）
-            tauri::async_runtime::spawn(async move {
-                // B1：先启动服务插件桥的认证端；插件未安装/未连接时写门保持关闭。
-                // 失败只记日志，不阻塞远程服务与只读能力。
-                if let Err(error) = STATE.opencode_native.start_production_bridge().await {
-                    log::warn!("OpenCode 服务插件桥启动失败: {error}");
-                }
-                // 先让 HTTP 监听进入 serve，再并发恢复隧道：隧道探测/cloudflared 输出
-                // 可能阻塞数十秒，不能把「本地远程页面是否可用」绑在外部通道上。
-                tauri::async_runtime::spawn_blocking(move || restore_enabled_tunnels(port));
-                if let Err(e) = server::serve(&bind, port, STATE.clone()).await {
-                    log::error!("远程服务器退出: {e}");
-                    // serve 失败退出任务时对外通道留着无意义（代理目标已无人监听）：
-                    // 隧道双通道停 + tailscale Funnel 停（修复轮 1 Finding 2③——
-                    // Funnel 不停则 DESIRED 残留，轮询继续写 running=true，卡面撒谎）
-                    tunnel::stop_all();
-                    tailscale::stop_all();
-                }
-            })
+            // 生产与隔离夹具共用同一条 async 任务体：真实 bind → 发布本代 HTTP →
+            // 再允许启桥 → 失败只回收本代。macOS 的 start_bridge 判定与清理闭包不变。
+            let listener_token: std::sync::Arc<std::sync::atomic::AtomicU64> =
+                std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+            let task_listener_token = std::sync::Arc::clone(&listener_token);
+            // **spawn 前**预留唯一监听令牌：句柄与任务共同持有同一个值。
+            // 停止方在 bind 尚未返回时就能撤销它，迟到的 bind 结果拿不到在线资格。
+            // 令牌本身由任务在 bind 成功后发布进 listener_token。
+            let reserved_listener_token = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+            // LAN 意图代必须与监听令牌在**同一次预留**中捕获：任务首 poll 读全局会把
+            // bind 期间发生的较新 LAN off 当成自己那一代，进而在成功发布时误清新限制。
+            #[cfg(windows)]
+            let lan_reserved_revision: u64;
+            #[cfg(windows)]
+            {
+                let token = STATE.opencode_native.reserve_http_bound_token();
+                reserved_listener_token.store(token, std::sync::atomic::Ordering::SeqCst);
+                lan_reserved_revision =
+                    LAN_INTENT_REVISION.load(std::sync::atomic::Ordering::SeqCst);
+                // 预留后立刻登记回执：run_server_task 的 bind 成功、失败或取消都必须
+                // 给等待方结果，启动方不得凭 JoinHandle 已创建就发布成功。
+                *bind_receipt_for_spawn
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner()) =
+                    STATE.opencode_native.register_http_bind_receipt(token);
+            }
+            // 该克隆只服务 Windows 的 ServerTask 返回元组与 spawn 前令牌复核；
+            // 非 Windows 不消费监听令牌，不声明以免未使用变量告警。
+            #[cfg(windows)]
+            let task_reserved_listener_token = std::sync::Arc::clone(&reserved_listener_token);
+            #[cfg(windows)]
+            let setup_listener_token = std::sync::Arc::clone(&task_reserved_listener_token);
+            let bridge_hub = Arc::clone(&STATE.opencode_native);
+            let bridge_listener_token = Arc::clone(&task_listener_token);
+            // 退出清理按本任务真实归属：owner 取自实际创建点；“曾发布”用每任务
+            // 独立标志（共享 listener_token 会在自退时先清零，不能当历史事实）。
+            let cleanup_owner = tunnel_owner;
+            let task_published = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let cleanup_published = std::sync::Arc::clone(&task_published);
+            #[cfg(windows)]
+            let startup_token = Arc::clone(&task_listener_token);
+            let bridge_start = move || {
+                let token = bridge_listener_token.load(std::sync::atomic::Ordering::SeqCst);
+                Box::pin(
+                    async move { bridge_hub.start_production_bridge_for_listener(token).await },
+                )
+                    as std::pin::Pin<
+                        Box<dyn std::future::Future<Output = Result<(), String>> + Send>,
+                    >
+            };
+            #[cfg(windows)]
+            let spawn_guard = {
+                let hub = std::sync::Arc::clone(&STATE.opencode_native);
+                let token = reserved_listener_token.load(std::sync::atomic::Ordering::SeqCst);
+                SpawnBindGuard { hub, token }
+            };
+            #[cfg(not(windows))]
+            let spawn_guard = ();
+            let task = tauri::async_runtime::spawn(async move {
+                // 首 poll 前被 abort 时捕获变量随之 drop：由本守卫回执取消，
+                // 正式任务不会留下永久挂起的启动等待者。
+                #[cfg(windows)]
+                let _spawn_guard = spawn_guard;
+                #[cfg(not(windows))]
+                let _ = spawn_guard;
+                #[cfg(windows)]
+                let lan_intent_revision = lan_reserved_revision;
+                #[cfg(not(windows))]
+                let lan_intent_revision = 0;
+                run_server_task_with_revision(
+                    bind,
+                    port,
+                    Arc::clone(&STATE.opencode_native),
+                    STATE.clone(),
+                    start_bridge_supported,
+                    bridge_start,
+                    move |port| {
+                        #[cfg(windows)]
+                        let still_live = || {
+                            let token = startup_token.load(std::sync::atomic::Ordering::SeqCst);
+                            token != 0 && remote_listener_epoch_live(token)
+                        };
+                        #[cfg(not(windows))]
+                        let still_live = remote_listener_live;
+                        power::acquire_if(still_live);
+                        if still_live() && tunnel_owner != 0 {
+                            restore_enabled_tunnels(port, tunnel_owner, quick_epoch, named_epoch);
+                        }
+                    },
+                    Arc::new(move |setup_state| {
+                        watcher::SessionWatcher::start();
+                        // 本次监听在 spawn 前预占、run_server_task 已复核为当前代的令牌。
+                        // 装配只消费这一个值，不重读 hub 的全局在线标记。
+                        #[cfg(windows)]
+                        let listener_token =
+                            setup_listener_token.load(std::sync::atomic::Ordering::SeqCst);
+                        #[cfg(not(windows))]
+                        let listener_token = 0;
+                        #[cfg(windows)]
+                        crate::inject::queue::spawn_flush_loop_for_listener(
+                            setup_state.clone(),
+                            listener_token,
+                        );
+                        #[cfg(not(windows))]
+                        crate::inject::queue::spawn_flush_loop(setup_state.clone());
+                        setup_state.codex_control.start(setup_state.clone());
+                        server::start_opencode_outbox(&setup_state, listener_token);
+                    }),
+                    move |e| {
+                        log::error!("远程服务器退出: {e}");
+                        // 以“本任务是否真正发布过监听”区分两类退出：
+                        // 未发布（bind/发布失败）属启动未成功，保留既有隧道（热重启
+                        // 不能让 quick/named 换址）；发布成功后的退出意味着监听已消失，
+                        // 必须按本任务真实 owner 清理，不能因热重启标记而跳过。
+                        // 旧任务只按自身 owner 认领，绝不用全局 stop_all 误杀新代。
+                        let published = cleanup_published.load(std::sync::atomic::Ordering::SeqCst);
+                        if published {
+                            tunnel::stop_owner(cleanup_owner);
+                            tailscale::stop_all();
+                        }
+                    },
+                    task_published,
+                    listener_token,
+                    reserved_listener_token,
+                    lan_intent_revision,
+                    lan_intent,
+                )
+                .await
+            });
+            #[cfg(windows)]
+            {
+                // 句柄与任务共享同一原子量，不在此处快照：bind 可能晚于句柄入槽，
+                // 任务随后发布令牌时 remote_listener_live 必须立即看得到。
+                let _ = &task_listener_token;
+                (task, task_listener_token, task_reserved_listener_token)
+            }
+            #[cfg(not(windows))]
+            {
+                let _ = &task_listener_token;
+                task
+            }
         },
+        // 生产必须开启 owner 校验：撤权后不得复用现存句柄。
+        true,
+        // 生产新建 owner 与槽位同临界区读取（调用方已持 SERVER_HANDLE 锁）。
+        SERVER_INTENT_REVISION.load(std::sync::atomic::Ordering::SeqCst),
     )?;
-    if spawned {
-        // M4 T3：远程真正开启 → 持电源锁（spec T3：保活跟随远程开关，默认开）；
-        // 仅真正 spawn 才持锁（幂等跳过时保活已在持，PowerCore 自身幂等，双保险）
-        power::acquire();
+    // 新建时激活隧道 owner（与句柄入槽同一临界区、同一 owner 值）；复用不改写。
+    if commit.action == StartAction::Created && commit.owner != 0 {
+        tunnel::activate_owner(commit.owner);
     }
-    Ok(())
+    // 回写真实归属：新建 = 本次激活的代际；复用 = 既有 owner。二者都来自内核在
+    // 同一临界区给出的结果，不再由调用入口或事后读全局猜测。
+    if let Some(committed) = committed_owner {
+        committed.store(commit.owner, std::sync::atomic::Ordering::SeqCst);
+    }
+    #[cfg(windows)]
+    {
+        let receipt = bind_receipt
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take()
+            .or_else(|| {
+                if commit.action == StartAction::Created {
+                    return None;
+                }
+                // 幂等复用：只认该句柄自己那次 bind 的回执。已发布（epoch 非零）
+                // 时回执已消费，不再“无回执视成功”，由调用方按缺回执明确失败。
+                let handle = handle.as_ref()?;
+                let reserved = handle
+                    .reserved_listener_token
+                    .load(std::sync::atomic::Ordering::SeqCst);
+                if reserved == 0 {
+                    return None;
+                }
+                STATE.opencode_native.http_bind_receipt(reserved)
+            });
+        let listener_token = handle
+            .as_ref()
+            .map(|handle| {
+                handle
+                    .reserved_listener_token
+                    .load(std::sync::atomic::Ordering::SeqCst)
+            })
+            .unwrap_or(0);
+        Ok(StartBound {
+            action: commit.action,
+            owner: commit.owner,
+            receipt,
+            listener_token,
+            lan_request: lan_intent.map(|request| request.revision),
+        })
+    }
+    #[cfg(not(windows))]
+    {
+        Ok(StartBound {
+            action: commit.action,
+        })
+    }
+}
+
+/// 启动 axum 服务器（幂等：**运行中**的句柄不重复启动）；锁只保护句柄槽。
+fn start_server() -> Result<StartBound, String> {
+    let _intent = REMOTE_INTENT_WRITE
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let enabled = read_listener_setting(KEY_ENABLED)?.is_some_and(|value| value == "true");
+    let bind = bind_and_port();
+    let public_ack = read_listener_setting(KEY_PUBLIC_ACK)?;
+    let bridge_supported = production_start_bridge_supported();
+    let mut handle = SERVER_HANDLE.lock().unwrap();
+    let mut intent = SERVER_INTENT_REVISION.load(std::sync::atomic::Ordering::SeqCst);
+    if intent == 0 {
+        intent = 2 | u64::from(enabled);
+        SERVER_INTENT_REVISION.store(intent, std::sync::atomic::Ordering::SeqCst);
+    }
+    if intent & 1 == 0 {
+        return Ok(StartBound::idle());
+    }
+    // 启动恢复/自愈路径没有用户请求先激活 owner：此处 intent 与当前 revision
+    // 同源（持 SERVER_HANDLE 锁读取），激活是幂等的，供隧道恢复按该 owner 创建。
+    tunnel::activate_owner(intent);
+    start_server_with(&mut handle, bind, public_ack, bridge_supported)
 }
 
 /// 停止内核（可测核心，外部依赖全部注入）：abort 服务器任务 → SSE 全断连 →
@@ -1576,17 +3539,69 @@ fn start_server() -> Result<(), String> {
 ///     可 kill_on_drop，进程退出必须显式撤），维持「重启不吊销」现状。
 ///
 /// `revoke=false` = 只停监听，设备记录与 cookie 全部保留——热重启后 cookie 仍过闸。
+/// 停止前半段的真实产物：待等待的 serve 任务，以及**在取句柄同一时刻**解析出的
+/// 本代 serve 控制面。后者以强引用带进 DrainWork，serve 任务随后注销注册表也不会
+/// 让排空退回全局 body 计数。
+pub(crate) struct StoppedServer {
+    pub(crate) task: Option<tauri::async_runtime::JoinHandle<()>>,
+    #[cfg(windows)]
+    pub(crate) control: Option<std::sync::Arc<windows_http_drain::HttpServeControl>>,
+}
+
 fn stop_server_core(
-    handle: Option<tauri::async_runtime::JoinHandle<()>>,
+    handle: Option<ServerHandleSlot>,
     revoke: bool,
     disconnect_all: impl FnOnce(),
     revoke_all: impl FnOnce(),
     stop_channels: impl FnOnce(),
     release_power: impl FnOnce(),
-) {
-    if let Some(h) = handle {
-        h.abort();
-    }
+) -> StoppedServer {
+    // `SERVER_HANDLE` 的槽类型本身是 `Option<ServerHandle>`，`take()` 再包一层，
+    // 所以这里要解两层。
+    //
+    // abort 只是**请求**取消：旧 serve future 及其 TcpListener 要等运行时真正排空
+    // 才释放端口。句柄随返回值交给调用方等待，热重启必须等它结束才能重绑同一端口。
+    #[cfg(windows)]
+    let stopped = match handle.and_then(|slot| slot) {
+        Some(handle) => {
+            let token = handle
+                .listener_epoch
+                .load(std::sync::atomic::Ordering::SeqCst);
+            let reserved = handle
+                .reserved_listener_token
+                .load(std::sync::atomic::Ordering::SeqCst);
+            handle
+                .listener_epoch
+                .store(0, std::sync::atomic::Ordering::SeqCst);
+            let task = handle.task;
+            let owner = (token != 0)
+                .then_some(token)
+                .or_else(|| (reserved != 0).then_some(reserved));
+            let control = owner.and_then(windows_http_drain::serve_control);
+            // 本代已有 serve 控制面时先发 graceful 停止接纳，把任务留给排空路径
+            // 等待真实连接/装配退出；只有控制面缺失（bind 前取消或非生产句柄）才
+            // 立即 abort。慢路径任务句柄原样交回，调用方必须 await。
+            match control.as_ref() {
+                Some(control) => control.request_shutdown(),
+                None => task.abort(),
+            }
+            StoppedServer {
+                task: Some(task),
+                control,
+            }
+        }
+        None => StoppedServer {
+            task: None,
+            control: None,
+        },
+    };
+    #[cfg(not(windows))]
+    let stopped = StoppedServer {
+        task: handle.flatten().map(|handle| {
+            handle.abort();
+            handle.into_task()
+        }),
+    };
     // 裁决 19 冻结队列：停服 = 不再**发起新**投递（投递循环随服务同停），pending 冻结
     // 在账、重开续跑。abort 只取消循环 future——在途投递（spawn_blocking 阻塞段）不受
     // 影响，detached 跑完并正常落账（账面自洽）；投递守卫在阻塞闭包内（queue.rs
@@ -1603,6 +3618,9 @@ fn stop_server_core(
     }
     stop_channels();
     release_power();
+    #[cfg(windows)]
+    let _ = &stopped.control;
+    stopped
 }
 
 /// 停止远程服务（吊销与隧道停法参数化）：revoke 语义矩阵见 stop_server_core 注释。
@@ -1614,20 +3632,155 @@ fn stop_server_core(
 ///
 /// R2：显式接收 `state` 与 `handle` 而不是直读全局——生产调用点传 `STATE` 与
 /// `SERVER_HANDLE` 取出的句柄；装配层测试用同一函数 + 测试 state 走真实 stop 接线。
-fn stop_server_with(
+#[cfg(any(test, feature = "opencode-coordinator-tests"))]
+pub(crate) async fn stop_server_with_for_tests_async(
     state: &server::RemoteState,
-    handle: Option<tauri::async_runtime::JoinHandle<()>>,
+    handle: Option<ServerHandleSlot>,
     revoke: bool,
     stop_channels: impl FnOnce(),
-) {
+) -> Result<(), String> {
+    stop_server_with_async(state, handle, revoke, stop_channels).await
+}
+
+/// **唯一的停服实现**：同步前半段（abort 旧任务/断 SSE/吊销/停通道/放电源）+
+/// 真正等待旧 serve future 与所属桥释放。
+///
+/// 所有生产调用方都必须在异步上下文里 await 本函数，**不得**同步阻塞等待：
+/// 托盘与设置命令跑在 GUI/async 线程上，用 `recv_timeout` 会冻结界面并可能
+/// 与同一 runtime 上的桥释放互相饿死。需要「立即返回」的入口（托盘）改为
+/// spawn 后回事件，而不是在这里做同步等待。
+///
+/// 释放未确认时错误原样上抛，且待回收实例仍留在槽内（归属不丢）；调用方不得
+/// 报告停服完成，也不得开始同端口重绑。
+pub(crate) async fn stop_server_with_async(
+    state: &server::RemoteState,
+    handle: Option<ServerHandleSlot>,
+    revoke: bool,
+    stop_channels: impl FnOnce(),
+) -> Result<(), String> {
+    let (bridge_stop, stopped) = prepare_stop(state, handle, revoke, stop_channels);
+    #[cfg(windows)]
+    {
+        let token = match &bridge_stop {
+            BridgeStop::Listener { listener_token, .. } => *listener_token,
+            _ => 0,
+        };
+        let control = stopped.control;
+        let aborted_task = stopped.task;
+        let worker_hub = std::sync::Arc::clone(&state.opencode_native);
+        HTTP_DRAIN.begin_tracked(
+            windows_http_drain::DrainOwner {
+                listener_token: token,
+                // 停服项按监听令牌定身份；桥代际由受检释放闭包自己按 token 认领，
+                // owner 里不需要再抄一份（抄错会与真实释放对象脱钩）。
+                bridge_epoch: 0,
+                kind: windows_http_drain::DrainKind::Served,
+            },
+            Box::pin(async move {
+                if let Some(mut task) = aborted_task {
+                    // 优雅停止优先；连接/装配不肯退出时 abort 只作为超时兜底，
+                    // 随后仍有 per-listener 真实连接归零检查把关。
+                    if tokio::time::timeout(windows_http_drain::SERVER_EXIT_WAIT, &mut task)
+                        .await
+                        .is_err()
+                    {
+                        task.abort();
+                        let _ = task.await;
+                    }
+                }
+            }),
+            Box::new(move || {
+                let stop = bridge_stop.clone();
+                let hub = std::sync::Arc::clone(&worker_hub);
+                let listener_token = token;
+                Box::pin(async move {
+                    // 先确认本代 worker 已退出，再受检释放桥；worker 超时不得继续
+                    // 报停服完成或允许同端口重绑。
+                    if listener_token != 0 {
+                        hub.wait_outbox_listener_stopped(
+                            listener_token,
+                            windows_http_drain::SERVER_EXIT_WAIT,
+                        )
+                        .await?;
+                    }
+                    // 旧队列真实阻塞派发（可能已注入）也必须退出；超时只报错并保留
+                    // 同一 DrainWork，绝不 abort 后假装安全。
+                    crate::inject::queue::wait_dispatches_idle(
+                        listener_token,
+                        windows_http_drain::SERVER_EXIT_WAIT,
+                    )
+                    .await?;
+                    stop.run().await?;
+                    // 本代 HTTP/装配/worker/桥全部确认退出后才置位回执的释放确认；
+                    // 水位在 prepare_stop 撤销入口就前进了，不能拿它代替这一步。
+                    if listener_token != 0 {
+                        hub.confirm_http_bind_release(listener_token);
+                    }
+                    Ok(())
+                })
+            }),
+            control,
+        );
+        HTTP_DRAIN.stop().await
+    }
+    #[cfg(not(windows))]
+    {
+        if let Some(task) = stopped.task {
+            let _ = task.await;
+        }
+        bridge_stop.run().await
+    }
+}
+
+/// 停服的同步前半段（与调用方是否 async 无关）：abort 旧任务、断 SSE、吊销、
+/// 停通道、放电源、暂停各子系统，并返回**仍需等待**的桥释放动作与旧任务句柄。
+fn prepare_stop(
+    state: &server::RemoteState,
+    handle: Option<ServerHandleSlot>,
+    revoke: bool,
+    stop_channels: impl FnOnce(),
+) -> (BridgeStop, StoppedServer) {
     state.opencode_native.stop_outbox();
     let st_reg = state.sse_registry.clone();
     let st_store = state.store.clone();
-    stop_server_core(
+    #[cfg(windows)]
+    let stopped_listener_token =
+        handle
+            .as_ref()
+            .and_then(|slot| slot.as_ref())
+            .and_then(|handle| {
+                let token = handle
+                    .listener_epoch
+                    .load(std::sync::atomic::Ordering::SeqCst);
+                let reserved = handle
+                    .reserved_listener_token
+                    .load(std::sync::atomic::Ordering::SeqCst);
+                (token != 0)
+                    .then_some(token)
+                    .or_else(|| (reserved != 0).then_some(reserved))
+            });
+    #[cfg(windows)]
+    if let Some(token) = stopped_listener_token {
+        state.opencode_native.revoke_http_bound_token(token);
+        // 先封闭本代旧队列派发入口，再停止循环；提交前登记的退出凭据保证
+        // 已在途/已排队的阻塞派发仍被 DrainWork 等待。
+        crate::inject::queue::close_dispatch_generation(token);
+    }
+    #[cfg(windows)]
+    let sse_close_owner = stopped_listener_token.unwrap_or(0);
+    #[cfg(not(windows))]
+    let sse_close_owner = 0u64;
+    let stopped = stop_server_core(
         handle,
         revoke,
         move || {
-            st_reg.disconnect_all();
+            if sse_close_owner != 0 {
+                // 按请求携带的原 listener owner 撤销；水位推进后迟到注册立即关闭。
+                st_reg.close_generation(sse_close_owner);
+            } else {
+                // owner 未知的停服兜底：全断并推进关闭水位；设备撤权不经过这里。
+                st_reg.close_all_for_listener_shutdown();
+            }
         },
         move || {
             let _ = st_store.with(pairing::revoke_all); // 吊销失败仅忽略，不阻断停机
@@ -1643,19 +3796,170 @@ fn stop_server_with(
     // 取消旧上游、关闭旧 watch、作废旧凭据；动作账本、路由归属、设备都留在共享存储，
     // 重开/热重启后 view/watch 重新发现即可恢复（旧在途投影由 hub 的代际检查拦住）。
     state.opencode_native.pause();
+    // 桥期望态随远控停止关闭：Windows 由 checked 入口一次性撤销监听发布资格并等待
+    // 底层释放；非 Windows 保留可恢复的异步停机，再次开启时由启动路径重新置 true。
+    // 这里只**构造**释放动作，由调用方按自身线程形态执行并等待——绝不在创建后丢弃。
+    #[cfg(windows)]
+    let bridge_stop = match stopped_listener_token {
+        Some(listener_token) => BridgeStop::Listener {
+            hub: std::sync::Arc::clone(&state.opencode_native),
+            listener_token,
+        },
+        None => {
+            // 旧监听没有可用令牌（bind 尚未发布就停）：仍要撤销期望态并按代际回收，
+            // 否则 desired=true 会让下一次安装/重载误以为远控仍在跑。
+            let epoch = state.opencode_native.set_bridge_desired(false);
+            BridgeStop::Lifecycle {
+                hub: std::sync::Arc::clone(&state.opencode_native),
+                epoch,
+            }
+        }
+    };
+    #[cfg(not(windows))]
+    let bridge_stop = {
+        let epoch = state.opencode_native.set_bridge_desired(false);
+        BridgeStop::Lifecycle {
+            hub: std::sync::Arc::clone(&state.opencode_native),
+            epoch,
+        }
+    };
     // H09/H12：控制台网关随远程关闭一并停止——否则其会话与上游凭据会脱离
     // 设备授权生命周期继续存活（撤权/关远程后仍可访问）。
     crate::remote::console_lifecycle::revoke_console_access();
+    (bridge_stop, stopped)
+}
+
+/// 停服仍需等待的桥释放动作（同步前半段已经做完）。
+#[derive(Clone)]
+pub(crate) enum BridgeStop {
+    /// Windows：按**监听所有权**回收，并提供「底层确实释放」的确认结果。
+    #[cfg(windows)]
+    Listener {
+        hub: std::sync::Arc<crate::services::opencode_native::NativeHub>,
+        listener_token: u64,
+    },
+    /// 无监听令牌的回收：按启停代际停机（非 Windows 全部走这里）。
+    #[cfg_attr(not(windows), allow(dead_code))]
+    Lifecycle {
+        hub: std::sync::Arc<crate::services::opencode_native::NativeHub>,
+        epoch: u64,
+    },
+}
+
+impl BridgeStop {
+    /// 执行并等待释放。`Listener` 的失败原样上抛，调用方不得报告停服完成或开始
+    /// 同端口重绑；`Lifecycle` 无底层释放可确认（非 Windows 语义）。
+    pub(crate) async fn run(self) -> Result<(), String> {
+        match self {
+            #[cfg(windows)]
+            BridgeStop::Listener {
+                hub,
+                listener_token,
+            } => {
+                hub.stop_http_listener_bridge_checked(listener_token, true)
+                    .await
+            }
+            BridgeStop::Lifecycle { hub, epoch } => {
+                #[cfg(windows)]
+                {
+                    hub.stop_bridge_at_checked(epoch).await
+                }
+                #[cfg(not(windows))]
+                {
+                    hub.stop_bridge_at(epoch).await;
+                    Ok(())
+                }
+            }
+        }
+    }
+}
+
+/// 仅测试：按生产同一构造拿到「等桥释放」的动作，用于验证在线 peer 下的停服闭环。
+#[cfg(any(test, feature = "opencode-coordinator-tests"))]
+pub(crate) fn bridge_stop_for_tests(
+    hub: std::sync::Arc<crate::services::opencode_native::NativeHub>,
+    listener_token: u64,
+) -> BridgeStop {
+    #[cfg(windows)]
+    {
+        BridgeStop::Listener {
+            hub,
+            listener_token,
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = listener_token;
+        BridgeStop::Lifecycle { hub, epoch: 0 }
+    }
 }
 
 /// 停止远程服务（通用停机）：revoke 按调用方语义 + 对外通道全停（M5 A5 双隧道
 /// stop_all + §C1 tailscale::stop_all——修复轮 1 Finding 2①）
-fn stop_server(revoke: bool) {
-    let handle = SERVER_HANDLE.lock().unwrap().take();
-    stop_server_with(STATE.as_ref(), handle, revoke, || {
-        tunnel::stop_all();
-        tailscale::stop_all();
-    });
+async fn stop_server(revoke: bool, revision: u64) -> Result<bool, String> {
+    use std::sync::atomic::Ordering::SeqCst;
+    // `take()` 取出的是 `ServerHandleSlot`（本身就是 Option），签名要的是它再包一层。
+    #[cfg(windows)]
+    let (handle, release) = loop {
+        let changed = LISTENER_RELEASE_NOTIFY.notified();
+        tokio::pin!(changed);
+        changed.as_mut().enable();
+        let claim = {
+            let mut slot = SERVER_HANDLE.lock().unwrap();
+            if SERVER_INTENT_REVISION.load(SeqCst) != revision {
+                return Ok(false);
+            }
+            ListenerReleaseClaim::begin(&slot).map(|release| (slot.take(), release))
+        };
+        match claim {
+            Ok(claim) => break claim,
+            Err(_) => changed.await,
+        }
+    };
+    #[cfg(not(windows))]
+    let handle = {
+        let mut slot = SERVER_HANDLE.lock().unwrap();
+        if SERVER_INTENT_REVISION.load(SeqCst) != revision {
+            return Ok(false);
+        }
+        slot.take()
+    };
+    // 后台隧道启动尚未与本代清理共用认领边界，这里只排空监听。
+    let stop_channels = || {};
+    #[cfg(windows)]
+    if handle.is_none() {
+        if !HTTP_DRAIN.rebind_allowed() {
+            stop_channels();
+            HTTP_DRAIN.stop().await?;
+            if let Some(token) = release.token {
+                // 队列已空：本代 DrainWork（若存在）已完成受检释放并在闭包里
+                // 置位 release_confirmed；这里幂等补记丢失句柄时的无资源终态。
+                STATE.opencode_native.confirm_http_bind_release(token);
+            }
+            release.confirm();
+            return Ok(true);
+        }
+        if let Some(token) = release.token {
+            // 不能用仅释放桥代替丢失交接时的同代 HTTP/装配排空。
+            if windows_http_drain::serve_control(token).is_some() {
+                return Err("OPENCODE_LISTENER_RELEASE_UNCONFIRMED".into());
+            }
+            stop_channels();
+            STATE
+                .opencode_native
+                .stop_http_listener_bridge_checked(token, true)
+                .await?;
+            // 丢失句柄时控制面已证不存在（无 accept/连接/装配可等），受检释放
+            // 本代桥成功后确认回执；水位不能代替这一步。
+            STATE.opencode_native.confirm_http_bind_release(token);
+            release.confirm();
+            return Ok(true);
+        }
+    }
+    stop_server_with_async(STATE.as_ref(), Some(handle), revoke, stop_channels).await?;
+    #[cfg(windows)]
+    release.confirm();
+    Ok(true)
 }
 
 /// 显性关闭远程的停止路径（remote_toggle(false) 专用）：停止监听 + 隧道全停 +
@@ -1664,12 +3968,37 @@ fn stop_server(revoke: bool) {
 /// cookie 自动恢复，无需重输密码）。命名函数而非内联闭包：吊销矩阵的每个调用点
 /// 在代码里可点名审阅（历史锚点：旧实现误接 revoke=true 曾是裁决内行为，裁决
 /// 修订后误接回 true 会让「开关切换掉线」复活——评审时对照本矩阵逐行核对）
-fn stop_server_explicit_close() {
-    stop_server(false);
-    // T7.1 C2b：远程关闭 = 断开唯一控制 Hub（推进代际、关 relay/计时器）。
-    // C4：关闭后由 `remote_toggle` 唤醒 worker；它现查 remote.enabled=false 即放弃，
-    // 不连接；重新开启远程时才允许按 auto 意图自动恢复。
+async fn stop_server_explicit_close(revision: u64, tunnel_owner: u64) -> Result<(), String> {
+    if SERVER_INTENT_REVISION.load(std::sync::atomic::Ordering::SeqCst) != revision {
+        return Err("REMOTE_LISTENER_INTENT_CHANGED".into());
+    }
+    // 用户启停操作持 LISTENER_OPERATION；新开启只领票，不能在此期间创建新代。
     disconnect_zcode_hub();
+    let stop_result = stop_server(false, revision).await;
+    // 监听排空失败也必须回收本代隧道（否则旧隧道继续指向已撤监听）。
+    // 同 TUNNELS 锁内按旧 owner 认领；旧关闭已过期则不得触碰新代。
+    // 关闭请求可能在等待操作锁前已按同一 owner 提前认领（active_owner 已清空），
+    // 这种情况视为本请求已完成，不得误报代际冲突。
+    let tunnel_result = if tunnel_owner == u64::MAX
+        || tunnel::current_owner().is_none()
+        || tunnel::stop_owner(tunnel_owner)
+    {
+        Ok(())
+    } else {
+        Err("REMOTE_TUNNEL_INTENT_CHANGED".to_string())
+    };
+    let listener_stopped = match stop_result {
+        Ok(true) => Ok(()),
+        Ok(false) => Err("REMOTE_LISTENER_INTENT_CHANGED".to_string()),
+        Err(error) => Err(error),
+    };
+    // Tailscale 的 CLI 停止没有可与 master 代际原子绑定的接缝，仍不宣称完全原子。
+    tailscale::stop_all();
+    match (listener_stopped, tunnel_result) {
+        (Err(listener), Err(tunnel)) => Err(format!("{listener}; {tunnel}")),
+        (Err(error), _) | (_, Err(error)) => Err(error),
+        _ => Ok(()),
+    }
 }
 
 /// 热重启的停止路径（restart_listener 专用；M5 A4 遗留命名化——原为 restart_listener
@@ -1678,25 +4007,155 @@ fn stop_server_explicit_close() {
 /// **变异锚点**：误接成 `stop_server(true)` → server.rs
 /// hot_restart_without_revoke_keeps_device_cookie_valid 必红；误塞隧道停止（如
 /// `tunnel::stop_all`）→ lan 开关弹掉 quick 隧道换址（通道开关独立语义破坏）
-fn stop_server_hot_restart() {
+async fn stop_server_hot_restart(expected_revision: u64) -> Result<bool, String> {
+    stop_server_hot_restart_with_disabled(expected_revision, false).await
+}
+
+async fn stop_server_hot_restart_with_disabled(
+    expected_revision: u64,
+    allow_disabled: bool,
+) -> Result<bool, String> {
+    let (handle, release) = {
+        let mut handle = SERVER_HANDLE.lock().unwrap();
+        if SERVER_INTENT_REVISION.load(std::sync::atomic::Ordering::SeqCst) != expected_revision
+            || (!allow_disabled && expected_revision != 0 && expected_revision & 1 == 0)
+        {
+            return Ok(false);
+        }
+        if !handle_is_live(&handle) {
+            #[cfg(windows)]
+            let may_recover = LISTENER_RELEASE.lock().unwrap().unconfirmed.is_some()
+                || !HTTP_DRAIN.rebind_allowed()
+                || handle.as_ref().is_some_and(|handle| {
+                    let token = handle
+                        .reserved_listener_token
+                        .load(std::sync::atomic::Ordering::SeqCst);
+                    windows_http_drain::serve_control(token).is_some()
+                });
+            #[cfg(not(windows))]
+            let may_recover = false;
+            if !may_recover {
+                return Ok(false);
+            }
+        }
+        #[cfg(windows)]
+        let release = ListenerReleaseClaim::begin(&handle)?;
+        #[cfg(not(windows))]
+        let release = ();
+        (handle.take(), release)
+    };
+    #[cfg(windows)]
+    if handle.is_none() {
+        if !HTTP_DRAIN.rebind_allowed() {
+            HTTP_DRAIN.stop().await?;
+            if let Some(token) = release.token {
+                // 同 stop_server：队列已空，本代释放（若有）已受检完成。
+                STATE.opencode_native.confirm_http_bind_release(token);
+            }
+            release.confirm();
+            return Ok(true);
+        }
+        if let Some(token) = release.token {
+            if windows_http_drain::serve_control(token).is_some() {
+                return Err("OPENCODE_LISTENER_RELEASE_UNCONFIRMED".into());
+            }
+            STATE
+                .opencode_native
+                .stop_http_listener_bridge_checked(token, true)
+                .await?;
+            // 同 stop_server：控制面已证不存在，受检释放成功即确认本代无剩余资源。
+            STATE.opencode_native.confirm_http_bind_release(token);
+            release.confirm();
+            return Ok(true);
+        }
+    }
+    stop_server_with_async(STATE.as_ref(), Some(handle), false, || {}).await?;
+    #[cfg(windows)]
+    release.confirm();
+    #[cfg(not(windows))]
+    let _ = release;
+    Ok(true)
+}
+
+#[cfg(any(test, feature = "opencode-coordinator-tests"))]
+async fn stop_server_hot_restart_for_tests() -> Result<(), String> {
     let handle = SERVER_HANDLE.lock().unwrap().take();
-    stop_server_with(STATE.as_ref(), handle, false, || {});
+    stop_server_with_async(STATE.as_ref(), Some(handle), false, || {}).await
+}
+
+#[cfg(any(test, feature = "opencode-coordinator-tests"))]
+pub(crate) async fn restart_listener_for_tests() -> Result<(), String> {
+    let live = handle_is_live(&SERVER_HANDLE.lock().unwrap());
+    if !live {
+        return Ok(());
+    }
+    let handle = SERVER_HANDLE.lock().unwrap().take();
+    stop_server_with_async(STATE.as_ref(), Some(handle), false, || {}).await?;
+    let bound = start_server()?;
+    bound.wait_bound().await
 }
 
 /// 热重启内核（可测核心）：仅运行中才有「重启」语义——未运行空转（下次
 /// remote_toggle(true) / restore_on_launch 自然按新设置启动）；运行中先停
 /// （不吊销）再按当前设置重启。start 失败时旧监听已停：保持停机 + Err 原样上抛
 /// （口径裁决见 restart_listener 注释）
-fn restart_listener_core(
+#[cfg(test)]
+async fn restart_listener_core<F>(
     live: bool,
-    stop: impl FnOnce(),
+    stop: impl FnOnce() -> F,
     start: impl FnOnce() -> Result<(), String>,
-) -> Result<(), String> {
+) -> Result<(), String>
+where
+    F: std::future::Future<Output = Result<(), String>>,
+{
+    restart_listener_core_with_intent(live, stop, || true, start).await
+}
+
+/// 热重启内核（带**启停意图复核**）。
+///
+/// 等待旧实例释放可以是秒级的；这段窗口里用户完全可能把总开关关掉。旧实现
+/// 在 `stop().await` 之后**无条件** `start()`，于是「关闭」会在用户已经关闭之后
+/// 又把监听贸然拉起来——总开关的语义被一个在途热重启推翻。
+///
+/// `should_start` 在 stop 完成后、真正 bind 之前求值：它必须读**当时的**意图
+/// （总开关/通道状态），而不是重启发起时的快照。返回 false ⇒ 保持停机并如实
+/// 返回 Ok（关闭已经生效，重启不应报错）。
+#[cfg(test)]
+async fn restart_listener_core_with_intent<F>(
+    live: bool,
+    stop: impl FnOnce() -> F,
+    should_start: impl FnOnce() -> bool,
+    start: impl FnOnce() -> Result<(), String>,
+) -> Result<(), String>
+where
+    F: std::future::Future<Output = Result<(), String>>,
+{
     if !live {
         return Ok(());
     }
-    stop();
+    // 旧监听/旧桥未确认释放时**不得**进入重绑：同名管道仍在或端口未放，
+    // 重绑只会再失败一次并把「有实例待回收」的事实掩盖掉。
+    stop().await?;
+    // 释放已完成：此刻重新读意图。用户在这期间关闭 ⇒ 保持停机，不复活监听。
+    if !should_start() {
+        return Ok(());
+    }
     start()
+}
+
+fn commit_listener_restart<T, S>(
+    slot: &Mutex<T>,
+    intent_revision: &std::sync::atomic::AtomicU64,
+    expected_revision: u64,
+    start: impl FnOnce(&mut T) -> Result<S, String>,
+) -> Result<Option<S>, String> {
+    let mut slot = slot.lock().unwrap();
+    if intent_revision.load(std::sync::atomic::Ordering::SeqCst) != expected_revision
+        || (expected_revision != 0 && expected_revision & 1 == 0)
+    {
+        return Ok(None);
+    }
+    start(&mut slot).map(Some)
 }
 
 /// 改绑定/改端口自动热重启（M5 A4，不吊销）：远程开启状态下，停监听（设备记录与
@@ -1709,10 +4168,61 @@ fn restart_listener_core(
 /// 回落会让「实际监听地址」与「设置页展示」背离——显示已收窄（如 127.0.0.1）实际
 /// 仍对外（或反之）属状态撒谎；且 enabled SSOT 与现实的背离正是 status_enabled
 /// 句柄校准 + start 自愈既有机制覆盖的场景，用户解除端口占用后重开一次即恢复。
-pub fn restart_listener() -> Result<(), String> {
+pub async fn restart_listener() -> Result<(), String> {
     // 短锁：只取存活快照立即释放（与 remote_status / remote_toggle_channel 同型）
-    let live = handle_is_live(&SERVER_HANDLE.lock().unwrap());
-    restart_listener_core(live, stop_server_hot_restart, start_server)
+    use std::sync::atomic::Ordering::SeqCst;
+    let revision = {
+        let _slot = SERVER_HANDLE.lock().unwrap();
+        SERVER_INTENT_REVISION.load(SeqCst)
+    };
+    stop_server_hot_restart(revision).await?;
+    start_listener_after_release(revision, None).await
+}
+
+async fn start_listener_after_release(revision: u64, lan: Option<LanIntent>) -> Result<(), String> {
+    let enabled = {
+        let conn = crate::database::connection::DB.lock().unwrap();
+        crate::database::dao::settings::try_get_setting_conn(&conn, KEY_ENABLED)
+            .map_err(|error| format!("REMOTE_ENABLED_READ_FAILED: 读取远程开关失败：{error}"))?
+            .is_some_and(|value| value == "true")
+    };
+    #[cfg(windows)]
+    if lan.is_some_and(|request| {
+        LAN_INTENT_REVISION.load(std::sync::atomic::Ordering::SeqCst) != request.revision
+    }) {
+        return Err("REMOTE_LAN_INTENT_CHANGED".into());
+    }
+    if !enabled {
+        return Ok(());
+    }
+    let bind = match lan {
+        Some(lan) => parse_bind(
+            Some(bind_from_channels(lan.on)),
+            read_listener_setting(KEY_PORT)?.as_deref(),
+        ),
+        None => bind_and_port(),
+    };
+    let public_ack = read_listener_setting(KEY_PUBLIC_ACK)?;
+    let bridge_supported = production_start_bridge_supported();
+    let bound = commit_listener_restart(
+        &SERVER_HANDLE,
+        &SERVER_INTENT_REVISION,
+        revision,
+        |handle| {
+            start_server_with_mode_commit(
+                handle,
+                bind,
+                public_ack,
+                bridge_supported,
+                true,
+                None,
+                lan,
+            )
+        },
+    )?
+    .ok_or_else(|| "REMOTE_LISTENER_INTENT_CHANGED".to_string())?;
+    // 真实 bind 失败必须作为热重启失败上抛；不能只凭任务句柄已创建就报成功。
+    bound.wait_bound().await
 }
 
 /// 逐通道恢复内核（可测核心，M5 A5；§C1 追加 tailscale）：只对开着的对外通道 ensure
@@ -1733,10 +4243,16 @@ fn restore_tunnels_core(flags: ChannelFlags, mut ensure: impl FnMut(ChannelKind)
 /// remote_toggle_channel 不经此——它直连各通道单点启停）。
 /// 读通道 KV（含惰性迁移），逐通道 ensure（隧道幂等：已存活句柄短路；tailscale
 /// 由 DESIRED 期望态 + CLI 幂等开通保证重入无害）
-fn restore_enabled_tunnels(port: u16) {
+fn restore_enabled_tunnels(port: u16, owner: u64, quick_epoch: u64, named_epoch: u64) {
     let flags = read_channels();
-    restore_tunnels_core(flags, |k| {
-        restore_one_channel(k, port, tailscale::start_channel)
+    restore_tunnels_core(flags, |k| match k {
+        ChannelKind::Quick => {
+            let _ = tunnel::start_channel_at(k.as_str(), port, owner, quick_epoch);
+        }
+        ChannelKind::Named => {
+            let _ = tunnel::start_channel_at(k.as_str(), port, owner, named_epoch);
+        }
+        _ => restore_one_channel(k, port, tailscale::start_channel),
     });
 }
 
@@ -1779,14 +4295,19 @@ fn record_ts_failure(e: String) {
 /// `wake`（C4）：开关**成功**后唤醒同一 ZCode Hub 的自动连接 worker；开启时它会按
 /// 现查的 auto 意图/授权/链接尝试一次连接，关闭时 worker 现查 `remote.enabled=false`
 /// 直接放弃（不连接）。启动失败不得唤醒。
-fn toggle_core(
+#[cfg(test)]
+async fn toggle_core<F>(
     enabled: bool,
     // FnMut：开启失败时会被调用两次（写 true + 回滚写 false）
     mut set_enabled: impl FnMut(bool),
     start: impl FnOnce() -> Result<(), String>,
-    stop: impl FnOnce(),
+    // 停机可能返回「桥释放未确认」：必须上抛，调用方不得报告关闭成功。
+    stop: impl FnOnce() -> F,
     wake: impl FnOnce(),
-) -> Result<(), String> {
+) -> Result<(), String>
+where
+    F: std::future::Future<Output = Result<(), String>>,
+{
     if enabled {
         set_enabled(true);
         if let Err(e) = start() {
@@ -1798,7 +4319,7 @@ fn toggle_core(
         Ok(())
     } else {
         set_enabled(false);
-        stop();
+        stop().await?;
         wake();
         Ok(())
     }
@@ -1886,12 +4407,16 @@ pub(crate) fn start_zcode_auto_connect_after_restore(
 /// **同一** ZCode Hub 的自动连接 worker。唤醒闭包是生产实参
 /// [`wake_zcode_hub_auto_connect`]（不是 `|| {}`），由
 /// `production_toggle_wakes_state_hub` 经 STATE 槽做可证伪验证。
-fn toggle_remote_and_wake(
+#[cfg(test)]
+async fn toggle_remote_and_wake<F>(
     enabled: bool,
     set_enabled: impl FnMut(bool),
     start: impl FnOnce() -> Result<(), String>,
-    stop: impl FnOnce(),
-) -> Result<(), String> {
+    stop: impl FnOnce() -> F,
+) -> Result<(), String>
+where
+    F: std::future::Future<Output = Result<(), String>>,
+{
     toggle_core(
         enabled,
         set_enabled,
@@ -1899,6 +4424,62 @@ fn toggle_remote_and_wake(
         stop,
         wake_zcode_hub_auto_connect,
     )
+    .await
+}
+
+/// 生产开启路径：等真实 bind 回执后才发布成功（只给生产 `remote_toggle` 用）。
+async fn toggle_remote_and_wake_bound<F, D>(
+    enabled: bool,
+    mut set_enabled: impl FnMut(bool) -> Result<(), String>,
+    drain_before_start: impl FnOnce() -> D,
+    start: impl FnOnce() -> Result<StartBound, String>,
+    stop: impl FnOnce() -> F,
+) -> Result<(), String>
+where
+    F: std::future::Future<Output = Result<(), String>>,
+    D: std::future::Future<Output = Result<(), String>>,
+{
+    let write_result = set_enabled(enabled);
+    if enabled {
+        write_result?;
+        // 排空失败保留开启意图和原工作项，允许同向重试。
+        drain_before_start().await?;
+        let mut created = false;
+        let started = match start() {
+            Ok(bound) => {
+                // 回滚只清理本次新建的资源：复用既有存活监听时不得停止它，
+                // 更不能连带停掉热重启保留的旧隧道通道。
+                created = bound.created();
+                bound.wait_bound().await
+            }
+            Err(error) => Err(error),
+        };
+        if let Err(error) = started {
+            if error == "REMOTE_LAN_RESTRICTION_PENDING" {
+                return Err(error);
+            }
+            let rollback = set_enabled(false);
+            let mut message = error;
+            if let Err(rollback) = rollback {
+                message.push_str(&format!("; REMOTE_ENABLED_ROLLBACK_FAILED: {rollback}"));
+            }
+            if created {
+                if let Err(stop) = stop().await {
+                    message.push_str(&format!("; REMOTE_STOP_FAILED: {stop}"));
+                }
+            }
+            return Err(message);
+        }
+    } else {
+        let stopped = stop().await;
+        match (write_result, stopped) {
+            (Err(write), Err(stop)) => return Err(format!("{write}; REMOTE_STOP_FAILED: {stop}")),
+            (Err(error), _) | (_, Err(error)) => return Err(error),
+            _ => {}
+        }
+    }
+    wake_zcode_hub_auto_connect();
+    Ok(())
 }
 
 /// 开关远程接入（前端设置页 invoke）：写设置 SSOT 后启停服务器（失败回滚见 toggle_core）。
@@ -1906,24 +4487,177 @@ fn toggle_remote_and_wake(
 /// 不 stop。M5 A5 总开关恢复逻辑：开启成功 → 按各通道 KV 恢复隧道 + PIN 自动生成
 /// （关闭 = 全停，重开按各卡状态恢复——用户裁决）
 #[tauri::command]
-pub fn remote_toggle(enabled: bool) -> Result<(), String> {
-    toggle_remote_and_wake(
+pub async fn remote_toggle(enabled: bool) -> Result<(), String> {
+    use std::sync::atomic::{AtomicU64, Ordering::SeqCst};
+    let revision = AtomicU64::new(0);
+    // 关闭/回滚时要认领的隧道 owner：关闭路径填关闭前的旧 owner；开启路径由
+    // start_server_with_mode 在实际创建点回写（u64::MAX = 尚无归属）。
+    let tunnel_owner_to_stop = std::sync::atomic::AtomicU64::new(u64::MAX);
+    let ticket = MASTER_REQUEST_TICKET.fetch_add(1, SeqCst).wrapping_add(1);
+    if !enabled {
+        let handle = SERVER_HANDLE.lock().unwrap();
+        if MASTER_REQUEST_TICKET.load(SeqCst) != ticket {
+            return Err("REMOTE_LISTENER_INTENT_CHANGED".into());
+        }
+        // 捕获关闭前活跃的隧道 owner；关闭 revision 是新偶数代，不能拿它认领旧资源。
+        let owner = tunnel::current_owner();
+        tunnel_owner_to_stop.store(owner.unwrap_or(u64::MAX), SeqCst);
+        let next = (SERVER_INTENT_REVISION.load(SeqCst) & !1).wrapping_add(2);
+        SERVER_INTENT_REVISION.store(next, SeqCst);
+        revision.store(next, SeqCst);
+        // 立即封住旧代：按旧 owner 在同一 TUNNELS 锁内撤销创建入口并提取句柄，
+        // 不等待 LISTENER_OPERATION；ZCode 断连也先发。
+        if let Some(owner) = owner {
+            tunnel::stop_owner(owner);
+        }
+        disconnect_zcode_hub();
+        {
+            #[cfg(windows)]
+            if let Some(handle) = handle.as_ref() {
+                let token = handle.reserved_listener_token.load(SeqCst);
+                if token != 0 {
+                    STATE.opencode_native.revoke_http_bound_token(token);
+                    crate::inject::queue::close_dispatch_generation(token);
+                    if let Some(control) = windows_http_drain::serve_control(token) {
+                        control.request_shutdown();
+                    }
+                }
+            }
+            #[cfg(not(windows))]
+            let _ = &handle;
+        }
+    }
+    let _operation = LISTENER_OPERATION.lock().await;
+    if enabled {
+        // 票号复核、代际发布与隧道 owner 激活必须在同一 SERVER_HANDLE 临界区：
+        // 锁外检查会被随后登记的新关闭越过，导致旧开启覆盖新关闭意图。
+        // 锁仍须持有：票号复核与 revision 发布必须原子（未用值用 _guard）。
+        let _guard = SERVER_HANDLE.lock().unwrap();
+        if MASTER_REQUEST_TICKET.load(SeqCst) != ticket {
+            return Err("REMOTE_LISTENER_INTENT_CHANGED".into());
+        }
+        let next = (SERVER_INTENT_REVISION.load(SeqCst) & !1).wrapping_add(2) | 1;
+        // 不在此处预判复用/创建：复用与创建由 start_server_core 在持句柄锁的
+        // 实际提交点决定，owner 也在那里绑定。入口预判会因 bind/自退竞态与
+        // 实际路径不一致，导致旧监听捕获旧 owner 而隧道换新代，或新监听无 owner。
+        // 失败回滚的 owner 由实际创建点回写（见 start_server_with_mode）。
+        tunnel_owner_to_stop.store(u64::MAX, SeqCst);
+        SERVER_INTENT_REVISION.store(next, SeqCst);
+        revision.store(next, SeqCst);
+    }
+    toggle_remote_and_wake_bound(
         enabled,
         |v| {
-            crate::database::dao::settings::set_setting(
+            // revision 与 DB 设置作为一个整体串行：旧调用不得在新意图之后落库。
+            let _intent = REMOTE_INTENT_WRITE
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if !v && revision.load(SeqCst) & 1 != 0 {
+                let _handle = SERVER_HANDLE.lock().unwrap();
+                let current = SERVER_INTENT_REVISION.load(SeqCst);
+                if current != revision.load(SeqCst) {
+                    return Err("REMOTE_LISTENER_INTENT_CHANGED".into());
+                }
+                let next = (current & !1).wrapping_add(2);
+                SERVER_INTENT_REVISION.store(next, SeqCst);
+                revision.store(next, SeqCst);
+            }
+            let conn = crate::database::connection::DB.lock().unwrap();
+            if SERVER_INTENT_REVISION.load(SeqCst) != revision.load(SeqCst) {
+                return Err("REMOTE_LISTENER_INTENT_CHANGED".into());
+            }
+            crate::database::dao::settings::try_set_setting_conn(
+                &conn,
                 KEY_ENABLED,
                 if v { "true" } else { "false" },
             )
+            .map_err(|error| format!("REMOTE_ENABLED_WRITE_FAILED: 保存远程开关失败：{error}"))
         },
-        start_server,
-        stop_server_explicit_close,
-    )?;
+        || async {
+            #[cfg(windows)]
+            {
+                let desired = bind_and_port()?;
+                let reusable = {
+                    let handle = SERVER_HANDLE.lock().unwrap();
+                    SERVER_INTENT_REVISION.load(SeqCst) == revision.load(SeqCst)
+                        && !LAN_BIND_RESTRICTED.load(SeqCst)
+                        && handle_matches_bound_address(&handle, &desired)
+                };
+                if !reusable {
+                    stop_server_hot_restart(revision.load(SeqCst)).await?;
+                }
+            }
+            Ok(())
+        },
+        || {
+            let bind = bind_and_port();
+            #[cfg(windows)]
+            {
+                let handle = SERVER_HANDLE.lock().unwrap();
+                if SERVER_INTENT_REVISION.load(SeqCst) == revision.load(SeqCst)
+                    && !LAN_BIND_RESTRICTED.load(SeqCst)
+                    && bind
+                        .as_ref()
+                        .is_ok_and(|desired| handle_matches_bound_address(&handle, desired))
+                {
+                    let token = handle
+                        .as_ref()
+                        .unwrap()
+                        .reserved_listener_token
+                        .load(SeqCst);
+                    let receipt = STATE
+                        .opencode_native
+                        .http_bind_receipt(token)
+                        .ok_or_else(|| "REMOTE_BIND_RECEIPT_UNAVAILABLE".to_string())?;
+                    // 只认该句柄创建时登记的 owner（与槽位同临界区），不读全局当前值。
+                    let owner = handle
+                        .as_ref()
+                        .map(|handle| handle.owner())
+                        .filter(|owner| *owner != 0)
+                        .ok_or_else(|| "REMOTE_LISTENER_OWNER_UNVERIFIABLE".to_string())?;
+                    return Ok(StartBound {
+                        action: StartAction::Reused,
+                        owner,
+                        receipt: Some(receipt),
+                        listener_token: token,
+                        lan_request: None,
+                    });
+                }
+            }
+            let ack = read_listener_setting(KEY_PUBLIC_ACK)?;
+            let bridge_supported = production_start_bridge_supported();
+            commit_listener_restart(
+                &SERVER_HANDLE,
+                &SERVER_INTENT_REVISION,
+                revision.load(SeqCst),
+                |slot| {
+                    start_server_with_owner_commit(
+                        slot,
+                        bind,
+                        ack,
+                        bridge_supported,
+                        &tunnel_owner_to_stop,
+                    )
+                },
+            )
+            .and_then(|bound| bound.ok_or_else(|| "REMOTE_LISTENER_INTENT_CHANGED".to_string()))
+        },
+        || stop_server_explicit_close(revision.load(SeqCst), tunnel_owner_to_stop.load(SeqCst)),
+    )
+    .await?;
+    if SERVER_INTENT_REVISION.load(SeqCst) != revision.load(SeqCst) {
+        // 本次请求已被更新的意图取代：不得把旧请求报成成功。
+        return Err("REMOTE_LISTENER_INTENT_CHANGED".into());
+    }
     if enabled {
         // 恢复开着的隧道（幂等：start_server spawn 闭包已恢复过一轮，重入切换时
         // 此处兜底——已存活句柄短路）。lan 的监听已由 start_server 按派生 bind 起，
         // 无需额外动作
         let (_, port) = bind_and_port().unwrap_or(("127.0.0.1".into(), DEFAULT_PORT));
-        restore_enabled_tunnels(port);
+        let (owner, quick_epoch, named_epoch) = tunnel::owner_snapshot();
+        if let Some(owner) = owner {
+            restore_enabled_tunnels(port, owner, quick_epoch, named_epoch);
+        }
         // PIN 自动生成：未设置才生成写入；已有 PIN 不覆盖（随 remote_status.pin 返回）
         if ensure_pin_auto() {
             events::audit("pin_autogenerated", "master=true");
@@ -1932,6 +4666,25 @@ pub fn remote_toggle(enabled: bool) -> Result<(), String> {
     // M4 T1c：成功后广播状态变更（Task 8 的 useRemoteEvents 监听 → 状态页即时刷新）
     events::emit_ui("remote-changed", serde_json::json!({ "enabled": enabled }));
     Ok(())
+}
+
+/// 托盘专用：**立即返回**，由后台协调执行同一个异步停启入口，完成后回事件。
+///
+/// 托盘回调跑在 GUI 事件线程上，绝不能在这里同步等桥释放（20s 级）——旧实现
+/// 直接调同步命令，界面会冻住；若再叠 `recv_timeout`，还会与同一 runtime 上的
+/// 桥释放互相饿死。这里只做一次 spawn。
+pub fn toggle_from_tray(enabled: bool) {
+    tauri::async_runtime::spawn(async move {
+        match remote_toggle(enabled).await {
+            Ok(()) => {}
+            Err(error) => {
+                events::emit_ui(
+                    "remote-toggle-failed",
+                    serde_json::json!({ "error": error }),
+                );
+            }
+        }
+    });
 }
 
 /// enabled 展示校准内核（纯函数）：DB 声明开启**且**服务器句柄存活才算启用。
@@ -1959,7 +4712,7 @@ pub fn remote_status() -> serde_json::Value {
         .map(|v| v == "true")
         .unwrap_or(false);
     // 短锁：只取 SERVER_HANDLE 的存活快照立即释放，锁内不碰 DB / pairing（不新增嵌套锁序）
-    let handle_alive = handle_is_live(&SERVER_HANDLE.lock().unwrap());
+    let handle_alive = handle_is_ready(&SERVER_HANDLE.lock().unwrap());
     let enabled = status_enabled(db_enabled, handle_alive);
     // LAN 枚举：喂 channels.lan.addresses（完整可直达 URL 列表）
     let candidates = local_lan_candidates();
@@ -2266,12 +5019,14 @@ fn host_info() -> serde_json::Value {
     )
 }
 
-/// 新建会话四家的安装探测结果（P1-9 补实现；探测单点 tool_installed 与
-/// session-create 工具门第三道同源——两道门不会漂移出不同答案）
+/// 新建会话四家的安装探测结果（P1-9 补实现）。**手机端只下发 id 摘要**（不暴露
+/// 本机路径/版本）；探测单点 = 共用程序定位器的 `is_tool_launchable`（绝对入口
+/// 可解析，唯一权威），与 session-create 工具门同一函数——两道门不会漂移出
+/// 不同答案。
 fn installed_create_tools() -> Vec<String> {
     crate::inject::create::CREATE_TOOLS
         .iter()
-        .filter(|t| crate::inject::create::tool_installed(t))
+        .filter(|t| crate::linker::program_locator::is_tool_launchable(t))
         .map(|t| t.to_string())
         .collect()
 }
@@ -2576,15 +5331,19 @@ fn ensure_pin_auto() -> bool {
 }
 
 /// 通道开关内核的注入依赖束（clippy too_many_arguments 规避 + 语义分组）
-struct ChannelToggleDeps<P, W, R, T, S> {
+struct ChannelToggleDeps<P, W, R, T, S, F> {
     /// P7 ack 读取（生产 = KEY_PUBLIC_ACK KV；测试注入 None / Some("true")）
     public_ack: P,
     /// 通道 KV 写入（生产 = write_chan_flag；测试记录调用序供回滚断言）
     write_flag: W,
-    /// 监听热重启（生产 = restart_listener——不吊销不扰隧道；测试记录调用）
+    /// 监听热重启（生产 = restart_listener——不吊销不扰隧道；测试记录调用）。
+    /// 返回 future：停机要 await 真实释放，不能同步阻塞界面线程。
     restart: R,
+    /// `restart()` 的 future 类型（生产 = 异步停启协调入口）。
+    _restart_future: std::marker::PhantomData<F>,
     /// 隧道启停 (kind, on)：on = start_channel ensure / off = stop_channel
-    /// （生产直连 tunnel 单点；测试记录调用）
+    /// （生产直连 tunnel 单点；测试记录调用）。返回 Result：owner/代际认领失败
+    /// 必须上抛，不得吞成成功。
     tunnel: T,
     /// Tailscale 启停 (kind, on)：on = Funnel 开通 / off = 撤销（§C1）。
     /// 生产直连 tailscale 单点；测试记录调用。**与 tunnel 闭包互斥触达**——
@@ -2600,7 +5359,8 @@ struct ChannelToggleDeps<P, W, R, T, S> {
 /// 用户确认 TLS 后重开会撞上「同向幂等短路」而永不生效。lan off / 隧道 / tailscale
 /// 路径无失败形态（失败写各自快照不阻断），不回滚（off 即目标态）。总开关关着时只写
 /// KV（运行态由下次 remote_toggle(true) 按 restore_tunnels_core / 派生 bind 恢复）
-fn toggle_channel_core(
+#[allow(clippy::too_many_arguments)]
+async fn toggle_channel_core<F>(
     kind: ChannelKind,
     on: bool,
     current: ChannelFlags,
@@ -2608,15 +5368,20 @@ fn toggle_channel_core(
     deps: ChannelToggleDeps<
         impl FnOnce() -> Option<String>,
         impl FnMut(ChannelKind, bool),
-        impl FnOnce() -> Result<(), String>,
+        impl FnOnce() -> F,
+        impl FnMut(ChannelKind, bool) -> Result<(), String>,
         impl FnMut(ChannelKind, bool),
-        impl FnMut(ChannelKind, bool),
+        F,
     >,
-) -> Result<(), String> {
+) -> Result<(), String>
+where
+    F: std::future::Future<Output = Result<(), String>>,
+{
     let ChannelToggleDeps {
         public_ack,
         mut write_flag,
         restart,
+        _restart_future: _,
         mut tunnel,
         mut ts,
     } = deps;
@@ -2625,7 +5390,13 @@ fn toggle_channel_core(
     }
     write_flag(kind, on);
     if !master_live {
-        return Ok(()); // 总开关关着：只落开关位，恢复交给 remote_toggle(true)
+        // 监听不活不代表隧道不活：Quick/Named off 仍须在同一 TUNNELS 临界区
+        // 撤销创建资格（推进 epoch）并取走存活旧通道，不能只写 KV 就返回。
+        // on 方向仍只落开关位，恢复交给 remote_toggle(true)。
+        if !on {
+            tunnel(kind, false)?;
+        }
+        return Ok(());
     }
     match (kind, on) {
         (ChannelKind::Lan, true) => {
@@ -2634,25 +5405,25 @@ fn toggle_channel_core(
                 write_flag(ChannelKind::Lan, false);
                 return Err(e);
             }
-            restart().inspect_err(|_| {
+            // 失败必须回滚 KV（否则确认后重开被同向幂等短路吞掉）。
+            if let Err(error) = restart().await {
                 write_flag(ChannelKind::Lan, false);
-            })?;
+                return Err(error);
+            }
             Ok(())
         }
         // lan off：bind 回 127.0.0.1 需热重启；重启失败不回滚（off 即目标态，
         // 「监听已停」由 restart_listener 保持停机口径承担）
-        (ChannelKind::Lan, false) => restart(),
+        (ChannelKind::Lan, false) => restart().await,
         // Tailscale 启停无失败形态（Funnel 起停失败写 tailscale 快照不阻断——
         // 与隧道同口径；守卫拒绝外来配置的错误也在快照里展示）
         (ChannelKind::Tailscale, o) => {
             ts(kind, o);
             Ok(())
         }
-        // 隧道启停无失败形态（隧道失败写快照不阻断——spec T1d）
-        (k, o) => {
-            tunnel(k, o);
-            Ok(())
-        }
+        // 隧道启停：创建/停止本身不因网络失败阻断（spec T1d，失败写快照），
+        // 但 owner/代际认领失败必须上抛（不得报成功）。
+        (k, o) => tunnel(k, o),
     }
 }
 
@@ -2665,12 +5436,261 @@ fn toggle_channel_core(
 /// 不吊销。通道开启且 PIN 未设置 → 自动生成（随 remote_status.pin 返回，UI 展示可改）。
 /// 失败回滚口径见 toggle_channel_core
 #[tauri::command]
-pub fn remote_toggle_channel(channel: String, on: bool) -> Result<(), String> {
+pub async fn remote_toggle_channel(channel: String, on: bool) -> Result<(), String> {
     let kind = ChannelKind::parse(&channel)?;
-    let current = read_channels();
+    let lan_revision = if kind == ChannelKind::Lan {
+        use std::sync::atomic::Ordering::SeqCst;
+        let _handle = SERVER_HANDLE.lock().unwrap();
+        let revision = LAN_INTENT_REVISION.fetch_add(1, SeqCst).wrapping_add(1);
+        if !on {
+            LAN_BIND_RESTRICTED.store(true, SeqCst);
+        }
+        revision
+    } else {
+        0
+    };
+    let _operation = LISTENER_OPERATION.lock().await;
+    if kind == ChannelKind::Lan {
+        #[cfg(windows)]
+        if LAN_INTENT_REVISION.load(std::sync::atomic::Ordering::SeqCst) != lan_revision {
+            return Err("REMOTE_LAN_INTENT_CHANGED".into());
+        }
+        let db_enabled = match read_listener_setting(KEY_ENABLED) {
+            Ok(value) => value.is_some_and(|value| value == "true"),
+            Err(error) => {
+                if !on {
+                    // 读错不得当作“已关闭”报成功：仍按当前代际安全撤下旧对外监听，
+                    // 再原样传播读取错误（撤监听失败一并合并上报）。
+                    use std::sync::atomic::Ordering::SeqCst;
+                    let revision = SERVER_INTENT_REVISION.load(SeqCst);
+                    let stopped = stop_server_hot_restart_with_disabled(revision, true).await;
+                    #[cfg(windows)]
+                    if LAN_INTENT_REVISION.load(SeqCst) != lan_revision {
+                        return Err("REMOTE_LAN_INTENT_CHANGED".into());
+                    }
+                    LAN_BIND_RESTRICTED.store(true, SeqCst);
+                    match stopped {
+                        Ok(true) => {}
+                        Ok(false) => {
+                            let idle = {
+                                let handle = SERVER_HANDLE.lock().unwrap();
+                                #[cfg(windows)]
+                                {
+                                    handle.is_none()
+                                        && LISTENER_RELEASE.lock().unwrap().unconfirmed.is_none()
+                                        && HTTP_DRAIN.rebind_allowed()
+                                }
+                                #[cfg(not(windows))]
+                                {
+                                    handle.is_none()
+                                }
+                            };
+                            if !idle {
+                                return Err(format!(
+                                    "{error}; REMOTE_LISTENER_RELEASE_NOT_CLAIMED"
+                                ));
+                            }
+                        }
+                        Err(stop) => {
+                            return Err(format!("{error}; REMOTE_LISTENER_STOP_FAILED: {stop}"));
+                        }
+                    }
+                }
+                return Err(error);
+            }
+        };
+        let (mut revision, enabled, write_result) = {
+            use std::sync::atomic::Ordering::SeqCst;
+            let _intent = REMOTE_INTENT_WRITE
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let current = SERVER_INTENT_REVISION.load(SeqCst);
+            let enabled = db_enabled && (current == 0 || current & 1 != 0);
+            if on && enabled {
+                ensure_public_ack_if_external(
+                    bind_from_channels(true),
+                    read_listener_setting(KEY_PUBLIC_ACK)?,
+                )?;
+            }
+            let revision = current;
+            let write_result = {
+                let conn = crate::database::connection::DB.lock().unwrap();
+                if LAN_INTENT_REVISION.load(SeqCst) != lan_revision {
+                    return Err("REMOTE_LAN_INTENT_CHANGED".into());
+                }
+                crate::database::dao::settings::try_set_setting_conn(
+                    &conn,
+                    KEY_CHAN_LAN,
+                    if on { "1" } else { "0" },
+                )
+                .map_err(|error| {
+                    format!("REMOTE_LAN_WRITE_FAILED: 保存局域网远程访问设置失败：{error}")
+                })
+            };
+            if write_result.is_ok() && on {
+                let _handle = SERVER_HANDLE.lock().unwrap();
+                if LAN_INTENT_REVISION.load(SeqCst) != lan_revision {
+                    return Err("REMOTE_LAN_INTENT_CHANGED".into());
+                }
+                LAN_BIND_RESTRICTED.store(false, SeqCst);
+            }
+            (revision, enabled, write_result)
+        };
+        if let Err(error) = write_result {
+            if !on {
+                let stopped = stop_server_hot_restart_with_disabled(revision, true)
+                    .await
+                    .and_then(|claimed| {
+                        if claimed {
+                            Ok(())
+                        } else {
+                            Err("REMOTE_LISTENER_RELEASE_NOT_CLAIMED".into())
+                        }
+                    });
+                #[cfg(windows)]
+                if LAN_INTENT_REVISION.load(std::sync::atomic::Ordering::SeqCst) != lan_revision {
+                    return Err("REMOTE_LAN_INTENT_CHANGED".into());
+                }
+                if let Err(stop_error) = stopped {
+                    return Err(format!(
+                        "{error}; REMOTE_LISTENER_STOP_FAILED: {stop_error}"
+                    ));
+                }
+            }
+            return Err(error);
+        }
+        if enabled {
+            use std::sync::atomic::Ordering::SeqCst;
+            loop {
+                if LAN_INTENT_REVISION.load(SeqCst) != lan_revision {
+                    return Err("REMOTE_LAN_INTENT_CHANGED".into());
+                }
+                let current = SERVER_INTENT_REVISION.load(SeqCst);
+                if current != 0 && current & 1 == 0 {
+                    return Err("REMOTE_LISTENER_INTENT_CHANGED".into());
+                }
+                revision = current;
+                let stopped = stop_server_hot_restart(revision).await;
+                #[cfg(windows)]
+                if LAN_INTENT_REVISION.load(SeqCst) != lan_revision {
+                    return Err("REMOTE_LAN_INTENT_CHANGED".into());
+                }
+                let stopped = stopped?;
+                if !stopped {
+                    return Err("REMOTE_LISTENER_RELEASE_NOT_CLAIMED".into());
+                }
+                let after = SERVER_INTENT_REVISION.load(SeqCst);
+                if after == revision {
+                    break;
+                }
+                if after & 1 == 0 {
+                    return Err("REMOTE_LISTENER_INTENT_CHANGED".into());
+                }
+                if stopped {
+                    revision = after;
+                    break;
+                }
+            }
+            let started = start_listener_after_release(
+                revision,
+                Some(LanIntent {
+                    revision: lan_revision,
+                    on,
+                }),
+            )
+            .await;
+            #[cfg(windows)]
+            if LAN_INTENT_REVISION.load(SeqCst) != lan_revision {
+                return Err("REMOTE_LAN_INTENT_CHANGED".into());
+            }
+            if let Err(error) = started {
+                if on {
+                    use std::sync::atomic::Ordering::SeqCst;
+                    let _intent = REMOTE_INTENT_WRITE
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    let conn = crate::database::connection::DB.lock().unwrap();
+                    if SERVER_INTENT_REVISION.load(SeqCst) == revision
+                        && LAN_INTENT_REVISION.load(SeqCst) == lan_revision
+                    {
+                        crate::database::dao::settings::try_set_setting_conn(
+                            &conn,
+                            KEY_CHAN_LAN,
+                            "0",
+                        )
+                        .map_err(|rollback| {
+                            format!("{error}; REMOTE_LAN_ROLLBACK_FAILED: {rollback}")
+                        })?;
+                    }
+                }
+                return Err(error);
+            }
+        } else {
+            // LAN off 只改监听，不推进 master 意图；按当前代际热停并等待真实释放。
+            let revision = SERVER_INTENT_REVISION.load(std::sync::atomic::Ordering::SeqCst);
+            let claimed = stop_server_hot_restart_with_disabled(revision, true).await;
+            #[cfg(windows)]
+            if LAN_INTENT_REVISION.load(std::sync::atomic::Ordering::SeqCst) != lan_revision {
+                return Err("REMOTE_LAN_INTENT_CHANGED".into());
+            }
+            let claimed = claimed?;
+            if !claimed {
+                // Ok(false) 只在「确无监听可停」时成立；仍有句柄/待排空/释放权
+                // 未确认则不得吞掉。
+                let idle = {
+                    let handle = SERVER_HANDLE.lock().unwrap();
+                    #[cfg(windows)]
+                    {
+                        handle.is_none()
+                            && LISTENER_RELEASE.lock().unwrap().unconfirmed.is_none()
+                            && HTTP_DRAIN.rebind_allowed()
+                    }
+                    #[cfg(not(windows))]
+                    {
+                        handle.is_none()
+                    }
+                };
+                if !idle {
+                    return Err("REMOTE_LISTENER_RELEASE_NOT_CLAIMED".into());
+                }
+            }
+        }
+        #[cfg(windows)]
+        if !on {
+            use std::sync::atomic::Ordering::SeqCst;
+            let _handle = SERVER_HANDLE.lock().unwrap();
+            if LAN_INTENT_REVISION.load(SeqCst) != lan_revision {
+                return Err("REMOTE_LAN_INTENT_CHANGED".into());
+            }
+            LAN_BIND_RESTRICTED.store(false, SeqCst);
+        }
+        if on && ensure_pin_auto() {
+            events::audit("pin_autogenerated", "channel=lan");
+        }
+        events::emit_ui(
+            "remote-changed",
+            serde_json::json!({ "channel": kind.as_str(), "on": on }),
+        );
+        events::audit(
+            "channel_toggled",
+            &format!("channel={} on={on}", kind.as_str()),
+        );
+        return Ok(());
+    }
+    // Quick/Named 必须用 checked 读取：read_channels() 会把读取失败折叠成全 false，
+    // 使 off 请求命中「同向幂等」而误报成功、且不撤存活旧通道。读取失败直接传播。
+    let current = read_channels_checked()?;
     // 短锁：只取监听存活快照立即释放（「总开关开着」的运行态判据——DB enabled=true
     // 但句柄已死时按未运行处理，自愈交给下次 remote_toggle / restore_on_launch）
     let master_live = handle_is_live(&SERVER_HANDLE.lock().unwrap());
+    let tunnel_owner = tunnel::current_owner();
+    if master_live
+        && on
+        && matches!(kind, ChannelKind::Quick | ChannelKind::Named)
+        && tunnel_owner.is_none()
+    {
+        return Err("REMOTE_TUNNEL_OWNER_UNAVAILABLE".into());
+    }
     toggle_channel_core(
         kind,
         on,
@@ -2678,15 +5698,45 @@ pub fn remote_toggle_channel(channel: String, on: bool) -> Result<(), String> {
         master_live,
         ChannelToggleDeps {
             public_ack: || crate::database::dao::settings::get_setting(KEY_PUBLIC_ACK),
-            write_flag: write_chan_flag,
-            restart: restart_listener,
-            tunnel: |k: ChannelKind, o: bool| {
+            write_flag: |kind: ChannelKind, on: bool| write_chan_flag(kind, on),
+            restart: || restart_listener(),
+            _restart_future: std::marker::PhantomData,
+            tunnel: |k: ChannelKind, o: bool| -> Result<(), String> {
                 let (_, port) = bind_and_port().unwrap_or(("127.0.0.1".into(), DEFAULT_PORT));
                 if o {
-                    tunnel::start_channel(k.as_str(), port);
+                    // 总开关关着时运行态由下次 remote_toggle(true) 恢复。
+                    if let Some(owner) = tunnel_owner {
+                        match tunnel::start_channel_owned(k.as_str(), port, owner) {
+                            tunnel::StartOutcome::Started
+                            | tunnel::StartOutcome::AlreadyRunning
+                            // 缺 token 是配置条件：快照已写错误，不误报意图冲突。
+                            | tunnel::StartOutcome::MissingToken => {}
+                            tunnel::StartOutcome::Superseded | tunnel::StartOutcome::Invalid => {
+                                return Err("REMOTE_TUNNEL_INTENT_CHANGED".into());
+                            }
+                        }
+                    }
                 } else {
-                    tunnel::stop_channel(k.as_str());
+                    match tunnel_owner {
+                        Some(owner) => {
+                            if !tunnel::stop_channel_owned(k.as_str(), owner) {
+                                // 认领失败时不再锁外查 owner 再停（check-then-act）。
+                                // 在同一 TUNNELS 锁内要求“当前无主代”并取槽：
+                                // 若已有更新代则核验失败，不误杀新代通道。
+                                if !tunnel::stop_channel_expect_owner(k.as_str(), None) {
+                                    return Err("REMOTE_TUNNEL_INTENT_CHANGED".into());
+                                }
+                            }
+                        }
+                        // 无总开关 owner 的历史/退出路径：同锁核验“仍无主代”后取槽。
+                        None => {
+                            if !tunnel::stop_channel_expect_owner(k.as_str(), None) {
+                                return Err("REMOTE_TUNNEL_INTENT_CHANGED".into());
+                            }
+                        }
+                    }
                 }
+                Ok(())
             },
             // §C1：Tailscale 走自己的单点（端口与 tunnel 同源——都代理到本机监听端口）。
             // 启停失败不阻断开关（错误写 tailscale 快照供卡片展示——与 tunnel 同口径）；
@@ -2704,7 +5754,8 @@ pub fn remote_toggle_channel(channel: String, on: bool) -> Result<(), String> {
                 }
             },
         },
-    )?;
+    )
+    .await?;
     if on && ensure_pin_auto() {
         events::audit("pin_autogenerated", &format!("channel={}", kind.as_str()));
     }
@@ -2790,7 +5841,7 @@ pub fn tray_display() -> (bool, String) {
         crate::database::dao::settings::get_setting(KEY_ENABLED)
             .map(|v| v == "true")
             .unwrap_or(false),
-        handle_is_live(&SERVER_HANDLE.lock().unwrap()),
+        handle_is_ready(&SERVER_HANDLE.lock().unwrap()),
     );
     let tun = tunnel::snapshot();
     tray_display_from(
@@ -2908,23 +5959,122 @@ fn lan_urls_for(bind: &str, ips: Vec<String>, port: u16) -> Vec<String> {
     }
 }
 
-/// 应用启动恢复（lib.rs setup 调用）：开机自启（若启用）。失败仅告警不阻断启动
+/// 快速关开时旧消费者仍可能在完成账本核对；等它自然退出再启动同一监听的新消费者。
+pub(crate) fn resume_opencode_outbox(state: std::sync::Arc<server::RemoteState>) {
+    use std::sync::atomic::Ordering;
+    if !remote_listener_live() {
+        return;
+    }
+    #[cfg(windows)]
+    if !state.opencode_native.windows_text_send_supported() {
+        return;
+    }
+    #[cfg(not(windows))]
+    if !opencode_native::native_platform_supported() {
+        return;
+    }
+    #[cfg(windows)]
+    let listener_token = state.opencode_native.http_bound_token();
+    #[cfg(not(windows))]
+    let listener_token = 0;
+    let epoch = state
+        .opencode_native
+        .outbox_runtime()
+        .epoch
+        .load(Ordering::SeqCst);
+    tauri::async_runtime::spawn(async move {
+        let hub = &state.opencode_native;
+        while remote_listener_live()
+            && hub.outbox_runtime().epoch.load(Ordering::SeqCst) == epoch
+            && crate::services::opencode_native::policy::remote_enabled(&state.store)
+        {
+            #[cfg(windows)]
+            if hub.http_bound_token() != listener_token {
+                return;
+            }
+            if !hub.outbox_previous_worker_running(epoch) {
+                server::start_opencode_outbox_at_epoch(&state, listener_token, Some(epoch));
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+    });
+}
+
+/// 应用启动恢复（lib.rs setup 调用）：只读检查 OpenCode 插件，再恢复全局监听。
 pub fn restore_on_launch() {
-    // M4 T3：电源保活崩溃恢复（Windows 磁盘代设原值未还原时写回并清键；其余平台无值即空操作）
+    // Windows 电源保活崩溃恢复保留在原调用点。
     power::restore_on_launch();
-    if crate::database::dao::settings::get_setting(KEY_ENABLED)
-        .map(|v| v == "true")
-        .unwrap_or(false)
-    {
-        if let Err(e) = start_server() {
-            log::warn!("远程服务自启失败: {e}");
+    tauri::async_runtime::spawn(async {
+        crate::commands::settings::inspect_opencode_remote_on_launch().await;
+        restore_listener_on_launch();
+    });
+}
+
+fn restore_listener_on_launch() {
+    let enabled = match read_listener_setting(KEY_ENABLED) {
+        Ok(value) => value.is_some_and(|value| value == "true"),
+        Err(error) => {
+            log::warn!("远程服务自启读取设置失败: {error}");
+            return;
+        }
+    };
+    if enabled {
+        match start_server() {
+            Ok(bound) => {
+                // setup 线程不能阻塞等 bind：由后台任务收到真实回执后才发布失败日志。
+                tauri::async_runtime::spawn(async move {
+                    if let Err(e) = bound.wait_bound().await {
+                        log::warn!("远程服务自启失败: {e}");
+                    }
+                });
+            }
+            Err(e) => log::warn!("远程服务自启失败: {e}"),
         }
     }
 }
 
 #[cfg(test)]
 mod tests {
+    /// 测试辅助：spawn 闭包在生产（Windows）要返回「句柄 + 共享监听令牌」。
+    #[cfg(windows)]
+    fn test_spawn(
+        task: tauri::async_runtime::JoinHandle<()>,
+    ) -> (
+        tauri::async_runtime::JoinHandle<()>,
+        std::sync::Arc<std::sync::atomic::AtomicU64>,
+        std::sync::Arc<std::sync::atomic::AtomicU64>,
+    ) {
+        (
+            task,
+            std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
+        )
+    }
+
     use super::*;
+
+    /// 未绑定的独立测试句柄被取消时，不得产生监听令牌。
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn unbound_test_handle_abort_keeps_listener_tokens_empty() {
+        use std::sync::atomic::Ordering::SeqCst;
+
+        let handle =
+            ServerHandle::for_tests(tauri::async_runtime::spawn(std::future::pending::<()>()));
+        assert_eq!(handle.listener_epoch.load(SeqCst), 0);
+        assert_eq!(handle.reserved_listener_token.load(SeqCst), 0);
+        handle.abort();
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while !handle.is_finished() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("取消后的独立测试句柄必须结束");
+        assert_eq!(handle.listener_epoch.load(SeqCst), 0);
+        assert_eq!(handle.reserved_listener_token.load(SeqCst), 0);
+    }
 
     /// 远控在线窗口的边界数学（纯函数，零全局态）：SSE 在场恒真；API 心跳的窗口
     /// 是**严格小于** 60s——59_999ms 仍在线，整 60_000ms 已离线（扫描节奏据此降档）
@@ -3042,7 +6192,10 @@ mod tests {
 
     #[test]
     fn api_online_clock_uses_monotonic_instant_not_wall_time() {
-        let src = include_str!("mod.rs");
+        // 源文本断言必须与行尾无关：仓库提交为 LF，但 Windows 工作树按
+        // core.autocrlf=true 检出为 CRLF；直接把 include_str! 的原文按换行切
+        // 函数体会在 CRLF 检出上恒失败。先归一成 LF 再做结构断言。
+        let src = include_str!("mod.rs").replace("\r\n", "\n");
         let start = src.find("pub fn note_api_request()").unwrap();
         let end = src[start..].find("\n}\n").unwrap() + start + 2;
         let note_body = &src[start..end];
@@ -3478,8 +6631,8 @@ mod tests {
     /// 端口被占）必须把 SSOT 回滚为 false 再原样传出 Err——否则 DB 残留 enabled=true
     /// 而服务器没起，设置页重进显示 ON（状态撒谎）。零污染：SSOT 写入与启停均为
     /// 记录调用的假闭包，不触真实 ~/.tuvis/tuvis.db、不绑端口、不碰 SERVER_HANDLE
-    #[test]
-    fn toggle_core_rolls_back_ssot_when_start_fails() {
+    #[tokio::test]
+    async fn toggle_core_rolls_back_ssot_when_start_fails() {
         // C4：成功开启/关闭都要唤醒 ZCode 自动连接 worker；启动失败不得唤醒。
         let mut woke = 0;
         // (1) 开启失败：先写 true，start 报错后回滚 false，Err 原样传出
@@ -3488,9 +6641,10 @@ mod tests {
             true,
             |v| log.push(if v { "set=true" } else { "set=false" }),
             || Err("对外绑定需先确认已配置 TLS 反向代理（remote_confirm_public）".into()),
-            || panic!("开启分支不得触发 stop"),
+            || async { panic!("开启分支不得触发 stop") },
             || woke += 1,
-        );
+        )
+        .await;
         assert!(r.is_err(), "start 失败必须把 Err 传出去");
         assert_eq!(
             log,
@@ -3505,9 +6659,10 @@ mod tests {
             true,
             |v| log.push(if v { "set=true" } else { "set=false" }),
             || Ok(()),
-            || panic!("开启分支不得触发 stop"),
+            || async { panic!("开启分支不得触发 stop") },
             || woke += 1,
-        );
+        )
+        .await;
         assert!(r.is_ok());
         assert_eq!(log, vec!["set=true"], "成功路径不得回滚 SSOT");
         assert_eq!(woke, 1, "开启成功必须唤醒 ZCode 自动连接 worker");
@@ -3519,9 +6674,13 @@ mod tests {
             false,
             |v| log.push(if v { "set=true" } else { "set=false" }),
             || panic!("关闭分支不得触发 start"),
-            || stopped = true,
+            || async {
+                stopped = true;
+                Ok(())
+            },
             || woke += 1,
-        );
+        )
+        .await;
         assert!(r.is_ok());
         assert!(stopped, "关闭必须触发 stop");
         assert_eq!(log, vec!["set=false"], "关闭路径 SSOT 直接写 false");
@@ -3684,7 +6843,7 @@ mod tests {
     fn start_server_core_self_heals_finished_handle_and_skips_live_one() {
         // ---- case 1: 运行中句柄 → 幂等跳过（假闭包 panic 证明确实未被调用）----
         let live = tauri::async_runtime::spawn(std::future::pending::<()>());
-        let mut slot = Some(live);
+        let mut slot = Some(super::ServerHandle::for_tests(live));
         let r = start_server_core(
             &mut slot,
             || panic!("幂等跳过不得读取设置"),
@@ -3696,14 +6855,14 @@ mod tests {
 
         // ---- case 2: 已完成句柄 → 自愈（本轮修复的核心分支）----
         // spawn 一个立即返回的空任务，自旋等它真正结束（不能用 block_on——那会消费句柄）
-        let done = tauri::async_runtime::spawn(async {});
+        let done = super::ServerHandle::for_tests(tauri::async_runtime::spawn(async {}));
         let mut waited = 0u32;
-        while !done.inner().is_finished() {
+        while !done.is_finished() {
             assert!(waited < 5000, "空任务 5s 内未结束，测试环境异常");
             std::thread::sleep(std::time::Duration::from_millis(1));
             waited += 1;
         }
-        let mut slot = Some(done);
+        let mut slot: super::ServerHandleSlot = Some(done);
         let mut spawned = 0usize;
         let r = start_server_core(
             &mut slot,
@@ -3712,7 +6871,14 @@ mod tests {
             |b, p| {
                 spawned += 1;
                 assert_eq!((b.as_str(), p), ("127.0.0.1", 12345));
-                tauri::async_runtime::spawn(async {}) // 假 spawn：不绑任何端口
+                #[cfg(windows)]
+                {
+                    test_spawn(tauri::async_runtime::spawn(async {}))
+                }
+                #[cfg(not(windows))]
+                {
+                    tauri::async_runtime::spawn(async {}) // 假 spawn：不绑任何端口
+                }
             },
         );
         assert!(
@@ -3725,7 +6891,7 @@ mod tests {
         slot.as_ref().unwrap().abort(); // 清理假任务
 
         // ---- case 3: None → 正常 spawn ----
-        let mut slot: Option<tauri::async_runtime::JoinHandle<()>> = None;
+        let mut slot: super::ServerHandleSlot = None;
         let mut spawned = 0usize;
         let r = start_server_core(
             &mut slot,
@@ -3733,7 +6899,14 @@ mod tests {
             || panic!("loopback 绑定不应读取 ack"),
             |_, _| {
                 spawned += 1;
-                tauri::async_runtime::spawn(async {})
+                #[cfg(windows)]
+                {
+                    test_spawn(tauri::async_runtime::spawn(async {}))
+                }
+                #[cfg(not(windows))]
+                {
+                    tauri::async_runtime::spawn(async {})
+                }
             },
         );
         assert!(r.unwrap(), "无句柄应正常 spawn");
@@ -3744,7 +6917,7 @@ mod tests {
         // ---- case 4: 安全门未移位（M2-R3 判定反转）：一切对外绑定（含具体网卡 IP
         //      与 ::）未确认 ack → Err 且不 spawn；内环白名单不误拦 ----
         for external in ["0.0.0.0", "192.168.1.5", "::", "fe80::1"] {
-            let mut slot: Option<tauri::async_runtime::JoinHandle<()>> = None;
+            let mut slot: super::ServerHandleSlot = None;
             let bind = external.to_string();
             let r = start_server_core(
                 &mut slot,
@@ -4285,8 +7458,11 @@ mod tests {
             let _tx = tx; // 任务被 abort 时随 future 一起 drop → rx 端可观测
             std::future::pending::<()>().await;
         });
-        stop_server_core(
-            Some(live),
+        // `stop_server_core` 收的是 `Option<ServerHandleSlot>`（外层 Option 表示
+        // 「槽已被取走」），所以这里包两层。
+        let slot = Some(Some(super::ServerHandle::for_tests(live)));
+        let _aborted = stop_server_core(
+            slot,
             true,
             move || ld.borrow_mut().push("disconnect"),
             move || {
@@ -4331,7 +7507,7 @@ mod tests {
         let store = pairing::DeviceStore::Owned(arc.clone());
         let now = chrono::Utc::now().timestamp_millis();
         store.with(|c| pairing::persist_device(c, &synth_device("keep", now)).unwrap());
-        stop_server_core(
+        let _aborted = stop_server_core(
             None,
             false,
             || {},
@@ -4347,14 +7523,15 @@ mod tests {
 
     /// 热重启内核：未运行空转（stop/start 均不触，panic 闭包证明）；运行中先停后启
     /// （共享日志锁顺序）
-    #[test]
-    fn restart_listener_core_gates_on_live_and_stops_before_start() {
+    #[tokio::test]
+    async fn restart_listener_core_gates_on_live_and_stops_before_start() {
         // 未运行：无「重启」语义——下次开启自然按新设置启动
         let r = restart_listener_core(
             false,
-            || panic!("未运行不得 stop"),
+            || async { panic!("未运行不得 stop") },
             || panic!("未运行不得 start"),
-        );
+        )
+        .await;
         assert!(r.is_ok(), "未运行时热重启空转返回 Ok");
 
         // 运行中：先 stop（revoke=false 路径）后 start，顺序锁定
@@ -4363,27 +7540,207 @@ mod tests {
         let lg = log.clone();
         let r = restart_listener_core(
             true,
-            move || ls.borrow_mut().push("stop"),
+            move || async move {
+                ls.borrow_mut().push("stop");
+                Ok(())
+            },
             move || {
                 lg.borrow_mut().push("start");
                 Ok(())
             },
-        );
+        )
+        .await;
         assert!(r.is_ok());
         assert_eq!(&*log.borrow(), &["stop", "start"], "先停（不吊销）后启");
     }
 
+    /// **Task 4**：热重启等待旧实例释放期间用户关闭总开关 —— 关闭必须赢。
+    ///
+    /// 关掉之后重启不得再 bind：否则用户看到的「已关闭」会被一个在途热重启推翻。
+    /// 这里用同步点把「停止完成」与「是否启动」之间的窗口显式放大。
+    #[tokio::test]
+    async fn restart_listener_core_does_not_rebind_after_close_during_release_wait() {
+        let log: std::rc::Rc<std::cell::RefCell<Vec<&'static str>>> = Default::default();
+        let l = log.clone();
+        let closed = std::rc::Rc::new(std::cell::Cell::new(false));
+        let c = closed.clone();
+        let c2 = closed.clone();
+
+        let result = restart_listener_core_with_intent(
+            true,
+            move || async move {
+                l.borrow_mut().push("stop");
+                // 同步点：停止等待期间用户关闭总开关。
+                c.set(true);
+                Ok(())
+            },
+            move || {
+                // 意图复核必须读到**已关闭**，因此不得进入 start。
+                let still_enabled = !c2.get();
+                assert!(!still_enabled, "同步点必须已把总开关置为关闭");
+                still_enabled
+            },
+            || {
+                panic!("关闭已生效时绝不能再 bind");
+            },
+        )
+        .await;
+
+        assert!(
+            result.is_ok(),
+            "关闭已生效时热重启必须以 Ok 收尾（保持停机，不是错误）: {result:?}"
+        );
+        assert_eq!(&*log.borrow(), &["stop"], "停止必须恰好执行一次");
+        assert!(closed.get(), "关闭状态必须保持");
+    }
+
+    /// **Task 4**：热重启等待期间没有关闭 ⇒ 正常重绑。
+    ///
+    /// 这条正例锁住上一条不是「热重启永远不重绑」的假绿。
+    #[tokio::test]
+    async fn restart_listener_core_rebinds_when_intent_is_still_enabled() {
+        let log: std::rc::Rc<std::cell::RefCell<Vec<&'static str>>> = Default::default();
+        let l = log.clone();
+        let l2 = log.clone();
+        let result = restart_listener_core_with_intent(
+            true,
+            move || async move {
+                l.borrow_mut().push("stop");
+                Ok(())
+            },
+            || true,
+            move || {
+                l2.borrow_mut().push("start");
+                Ok(())
+            },
+        )
+        .await;
+        assert!(result.is_ok(), "正常热重启必须成功: {result:?}");
+        assert_eq!(&*log.borrow(), &["stop", "start"], "先停后启");
+    }
+
+    /// **Task 1.2（RED）**：`should_start` 捕获的 `true` 是陈旧快照 —— 在它返回前
+    /// 关闭已被显式提交，则即便快照是 `true` 也**不得**进入 `start`。
+    ///
+    /// 竞态窗口用真实多线程 + 显式 channel/barrier 放大，不用 sleep、不碰真实
+    /// 全局态/GUI/配置：辅助线程跑核心（自己的 current-thread runtime），主线程
+    /// 扮演「用户关闭」一侧。`should_start` 先取 `true` 快照并通知主线程「已取」，
+    /// 然后停在 `close_committed` 上；主线程提交关闭后放行，`should_start` 仍返回
+    /// 当初捕获的陈旧 `true`（这正是旧 helper 的行为）。当前生产实现只看这个
+    /// 快照 ⇒ 会调用 `start` ⇒ 本测试必红；修复方向是让 seam 读取**提交时点**的
+    /// 同一生命周期真值（main 可据此把 seam 改成同一提交机制），而不是信快照。
+    #[test]
+    fn restart_listener_core_does_not_rebind_when_close_commits_before_intent_returns() {
+        use std::sync::mpsc;
+        use std::sync::Arc;
+
+        // 阶段同步：should_start 已取快照 → 主线程提交关闭 → 放行 should_start 返回
+        let (sampled_tx, sampled_rx) = mpsc::channel::<()>();
+        let (committed_tx, committed_rx) = mpsc::channel::<()>();
+        let (start_tx, start_rx) = mpsc::channel::<()>();
+        let (result_tx, result_rx) = mpsc::channel::<Result<(), String>>();
+
+        let lifecycle = Arc::new((
+            std::sync::Mutex::new(()),
+            std::sync::atomic::AtomicU64::new(0),
+        ));
+        let restart = Arc::clone(&lifecycle);
+        let helper = std::thread::spawn(move || {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("test runtime");
+            let committed_rx = Arc::new(std::sync::Mutex::new(committed_rx));
+            let result = runtime.block_on(restart_listener_core_with_intent(
+                true,
+                || async { Ok(()) },
+                move || {
+                    // 先捕获意图快照（此刻仍为 true），再通知主线程；主线程此时提交
+                    // 关闭，本闭包被堵住直到关闭提交完成，但返回的仍是陈旧 true。
+                    let captured_enabled = true;
+                    sampled_tx.send(()).expect("snapshot notification");
+                    committed_rx
+                        .lock()
+                        .expect("commit barrier mutex")
+                        .recv()
+                        .expect("close must be committed before intent returns");
+                    captured_enabled
+                },
+                move || {
+                    let outcome = super::commit_listener_restart(&restart.0, &restart.1, 0, |_| {
+                        start_tx.send(()).expect("start must be observable");
+                        Ok(())
+                    });
+                    assert_eq!(outcome, Ok(None), "过期意图必须跳过启动");
+                    outcome.map(|_| ())
+                },
+            ));
+            result_tx
+                .send(result)
+                .expect("result must reach main thread");
+        });
+
+        // 严格顺序：等快照取到 → 提交关闭 → 才放行 should_start 返回。
+        // recv_timeout 只作死锁护栏（不是 sleep，不参与时序同步），超时即判测试失败。
+        let guard = std::time::Duration::from_secs(10);
+        sampled_rx
+            .recv_timeout(guard)
+            .expect("should_start must snapshot intent");
+        {
+            let _slot = lifecycle.0.lock().unwrap();
+            lifecycle
+                .1
+                .fetch_add(2, std::sync::atomic::Ordering::SeqCst);
+        }
+        committed_tx
+            .send(())
+            .expect("commit close to intent closure");
+
+        let result = result_rx
+            .recv_timeout(guard)
+            .expect("helper must return a result");
+        helper.join().expect("helper thread must not panic");
+
+        // 关闭已提交 ⇒ 即便 should_start 返回陈旧 true，也不得进入 start。
+        assert!(
+            result.is_ok(),
+            "关闭已提交时热重启必须以 Ok 收尾（保持停机）: {result:?}"
+        );
+        assert!(
+            start_rx.try_recv().is_err(),
+            "关闭在 should_start 返回前已提交 ⇒ 旧快照 true 不得触发 bind/start"
+        );
+    }
+
+    #[test]
+    fn commit_listener_restart_returns_started_value_for_current_intent() {
+        let slot = std::sync::Mutex::new(0);
+        let revision = std::sync::atomic::AtomicU64::new(1);
+
+        let outcome = super::commit_listener_restart(&slot, &revision, 1, |slot| {
+            *slot += 1;
+            Ok("started")
+        });
+
+        assert_eq!(outcome, Ok(Some("started")), "当前意图必须返回启动结果");
+        assert_eq!(*slot.lock().unwrap(), 1, "启动闭包必须恰好执行一次");
+    }
+
     /// 热重启失败口径（二选一裁决：保持停机 + 错误上抛，不回落旧 bind/port）：
     /// start Err 原样传出，stop 恰好执行一次——不静默重试、不回落重启
-    #[test]
-    fn restart_listener_core_propagates_start_failure_after_single_stop() {
+    #[tokio::test]
+    async fn restart_listener_core_propagates_start_failure_after_single_stop() {
         let stops = std::rc::Rc::new(std::cell::Cell::new(0u32));
         let s = stops.clone();
         let r = restart_listener_core(
             true,
-            move || s.set(s.get() + 1),
+            move || async move {
+                s.set(s.get() + 1);
+                Ok(())
+            },
             || Err("绑定 127.0.0.1:9420 失败: 端口被占".into()),
-        );
+        )
+        .await;
         assert_eq!(
             r.unwrap_err(),
             "绑定 127.0.0.1:9420 失败: 端口被占",
@@ -4685,8 +8042,8 @@ mod tests {
 
     /// 通道开关内核：重复同向调用幂等 no-op——写 KV / 重启 / 隧道启停全不触
     /// （panic 闭包证明），总开关开着也一样
-    #[test]
-    fn toggle_channel_core_same_direction_is_noop() {
+    #[tokio::test]
+    async fn toggle_channel_core_same_direction_is_noop() {
         // lan 已开再开（总开关开着）：全不触
         let r = toggle_channel_core(
             ChannelKind::Lan,
@@ -4697,13 +8054,15 @@ mod tests {
             },
             true,
             ChannelToggleDeps {
+                _restart_future: std::marker::PhantomData,
                 public_ack: || panic!("幂等 no-op 不得读 ack"),
                 write_flag: |_, _| panic!("幂等 no-op 不得写 KV"),
-                restart: || panic!("幂等 no-op 不得重启监听"),
-                tunnel: |_, _| panic!("幂等 no-op 不得触隧道"),
+                restart: || async { panic!("幂等 no-op 不得重启监听") },
+                tunnel: |_, _| -> Result<(), String> { panic!("幂等 no-op 不得触隧道") },
                 ts: |_, _| panic!("幂等 no-op 不得触 tailscale"),
             },
-        );
+        )
+        .await;
         assert!(r.is_ok());
         // quick 已关再关（总开关关着）：同样全不触
         let r = toggle_channel_core(
@@ -4712,21 +8071,23 @@ mod tests {
             ChannelFlags::default(),
             false,
             ChannelToggleDeps {
+                _restart_future: std::marker::PhantomData,
                 public_ack: || panic!("幂等 no-op 不得读 ack"),
                 write_flag: |_, _| panic!("幂等 no-op 不得写 KV"),
-                restart: || panic!("幂等 no-op 不得重启监听"),
-                tunnel: |_, _| panic!("幂等 no-op 不得触隧道"),
+                restart: || async { panic!("幂等 no-op 不得重启监听") },
+                tunnel: |_, _| -> Result<(), String> { panic!("幂等 no-op 不得触隧道") },
                 ts: |_, _| panic!("幂等 no-op 不得触 tailscale"),
             },
-        );
+        )
+        .await;
         assert!(r.is_ok());
     }
 
     /// 通道开关内核：lan on 且总开关开着时 P7 门拦停——未确认 TLS → Err 特征文案
     /// （与 start_server_core 同源常量），KV 回滚为关（先写 true 后回滚 false），
     /// 重启不触。ack=Some("false") 同拦（与 start 门同判据）
-    #[test]
-    fn toggle_channel_core_lan_on_requires_public_ack_and_rolls_back() {
+    #[tokio::test]
+    async fn toggle_channel_core_lan_on_requires_public_ack_and_rolls_back() {
         for ack in [None, Some("false".to_string())] {
             let writes: std::rc::Rc<std::cell::RefCell<Vec<(&'static str, bool)>>> =
                 Default::default();
@@ -4737,15 +8098,17 @@ mod tests {
                 ChannelFlags::default(),
                 true,
                 ChannelToggleDeps {
+                    _restart_future: std::marker::PhantomData,
                     public_ack: move || ack.clone(),
                     write_flag: move |k: ChannelKind, v: bool| {
                         lw.borrow_mut().push((k.as_str(), v))
                     },
-                    restart: || panic!("未过 P7 门不得重启监听"),
-                    tunnel: |_, _| panic!("lan 开关不得触隧道"),
+                    restart: || async { panic!("未过 P7 门不得重启监听") },
+                    tunnel: |_, _| -> Result<(), String> { panic!("lan 开关不得触隧道") },
                     ts: |_, _| panic!("lan 开关不得触 tailscale"),
                 },
-            );
+            )
+            .await;
             let err = r.unwrap_err();
             assert_eq!(
                 err, PUBLIC_ACK_REQUIRED_MSG,
@@ -4763,8 +8126,8 @@ mod tests {
     /// restart_listener → stop_server_hot_restart 承担，gate 级回归见 server.rs
     /// hot_restart_without_revoke_keeps_device_cookie_valid）；重启失败 → KV 回滚 +
     /// Err 原样上抛（保持停机不撒谎）
-    #[test]
-    fn toggle_channel_core_lan_on_restarts_then_rolls_back_on_failure() {
+    #[tokio::test]
+    async fn toggle_channel_core_lan_on_restarts_then_rolls_back_on_failure() {
         // 过门成功：写 KV 一次 + 重启一次，Ok
         let writes: std::rc::Rc<std::cell::RefCell<Vec<(&'static str, bool)>>> = Default::default();
         let lw = writes.clone();
@@ -4776,16 +8139,18 @@ mod tests {
             ChannelFlags::default(),
             true,
             ChannelToggleDeps {
+                _restart_future: std::marker::PhantomData,
                 public_ack: || Some("true".into()),
                 write_flag: move |k: ChannelKind, v: bool| lw.borrow_mut().push((k.as_str(), v)),
-                restart: move || {
+                restart: move || async move {
                     lr.set(lr.get() + 1);
                     Ok(())
                 },
-                tunnel: |_, _| panic!("lan 开关不得触隧道"),
+                tunnel: |_, _| -> Result<(), String> { panic!("lan 开关不得触隧道") },
                 ts: |_, _| panic!("lan 开关不得触 tailscale"),
             },
-        );
+        )
+        .await;
         assert!(r.is_ok());
         assert_eq!(&*writes.borrow(), &[("lan", true)]);
         assert_eq!(restarts.get(), 1, "过门后必须恰好热重启一次");
@@ -4799,13 +8164,15 @@ mod tests {
             ChannelFlags::default(),
             true,
             ChannelToggleDeps {
+                _restart_future: std::marker::PhantomData,
                 public_ack: || Some("true".into()),
                 write_flag: move |k: ChannelKind, v: bool| lw.borrow_mut().push((k.as_str(), v)),
-                restart: || Err("绑定 0.0.0.0:9420 失败: 端口被占".into()),
-                tunnel: |_, _| panic!("lan 开关不得触隧道"),
+                restart: || async { Err("绑定 0.0.0.0:9420 失败: 端口被占".into()) },
+                tunnel: |_, _| -> Result<(), String> { panic!("lan 开关不得触隧道") },
                 ts: |_, _| panic!("lan 开关不得触 tailscale"),
             },
-        );
+        )
+        .await;
         assert_eq!(r.unwrap_err(), "绑定 0.0.0.0:9420 失败: 端口被占");
         assert_eq!(
             &*writes.borrow(),
@@ -4816,8 +8183,8 @@ mod tests {
 
     /// 通道开关内核：lan off 走重启改绑回 127.0.0.1；重启失败**不回滚**（off 即目标态，
     /// 监听已停由 restart_listener 保持停机口径承担），Err 上抛
-    #[test]
-    fn toggle_channel_core_lan_off_restarts_without_rollback_on_failure() {
+    #[tokio::test]
+    async fn toggle_channel_core_lan_off_restarts_without_rollback_on_failure() {
         let writes: std::rc::Rc<std::cell::RefCell<Vec<(&'static str, bool)>>> = Default::default();
         let lw = writes.clone();
         let r = toggle_channel_core(
@@ -4829,13 +8196,15 @@ mod tests {
             },
             true,
             ChannelToggleDeps {
+                _restart_future: std::marker::PhantomData,
                 public_ack: || panic!("lan off 不读 ack 门"),
                 write_flag: move |k: ChannelKind, v: bool| lw.borrow_mut().push((k.as_str(), v)),
-                restart: || Err("绑定 127.0.0.1:9420 失败: 端口被占".into()),
-                tunnel: |_, _| panic!("lan 开关不得触隧道"),
+                restart: || async { Err("绑定 127.0.0.1:9420 失败: 端口被占".into()) },
+                tunnel: |_, _| -> Result<(), String> { panic!("lan 开关不得触隧道") },
                 ts: |_, _| panic!("lan 开关不得触 tailscale"),
             },
-        );
+        )
+        .await;
         assert!(r.is_err(), "重启失败原样上抛");
         assert_eq!(
             &*writes.borrow(),
@@ -4846,8 +8215,8 @@ mod tests {
 
     /// 通道开关内核：quick/named 启停只触隧道（kind, on 透传），不触重启与 ack 门、
     /// **不触 tailscale 缝**；总开关关着时只写 KV，运行态不触（恢复交给 remote_toggle(true)）
-    #[test]
-    fn toggle_channel_core_tunnel_lifecycle_gated_on_master() {
+    #[tokio::test]
+    async fn toggle_channel_core_tunnel_lifecycle_gated_on_master() {
         // quick on（总开关开着）→ tunnel(Quick, true)
         let calls: std::rc::Rc<std::cell::RefCell<Vec<(&'static str, bool)>>> = Default::default();
         let lc = calls.clone();
@@ -4857,15 +8226,18 @@ mod tests {
             ChannelFlags::default(),
             true,
             ChannelToggleDeps {
+                _restart_future: std::marker::PhantomData,
                 public_ack: || panic!("隧道开关不读 ack 门"),
                 write_flag: |_, _| {},
-                restart: || panic!("隧道开关不得重启监听"),
-                tunnel: move |k: ChannelKind, o: bool| {
+                restart: || async { panic!("隧道开关不得重启监听") },
+                tunnel: move |k: ChannelKind, o: bool| -> Result<(), String> {
                     lc.borrow_mut().push((k.as_str(), o));
+                    Ok(())
                 },
                 ts: |_, _| panic!("隧道开关不得触 tailscale"),
             },
-        );
+        )
+        .await;
         assert!(r.is_ok());
         assert_eq!(&*calls.borrow(), &[("quick", true)]);
 
@@ -4881,15 +8253,18 @@ mod tests {
             },
             true,
             ChannelToggleDeps {
+                _restart_future: std::marker::PhantomData,
                 public_ack: || panic!("隧道开关不读 ack 门"),
                 write_flag: |_, _| {},
-                restart: || panic!("隧道开关不得重启监听"),
-                tunnel: move |k: ChannelKind, o: bool| {
+                restart: || async { panic!("隧道开关不得重启监听") },
+                tunnel: move |k: ChannelKind, o: bool| -> Result<(), String> {
                     lc.borrow_mut().push((k.as_str(), o));
+                    Ok(())
                 },
                 ts: |_, _| panic!("隧道开关不得触 tailscale"),
             },
-        );
+        )
+        .await;
         assert!(r.is_ok());
         assert_eq!(&*calls.borrow(), &[("named", false)]);
 
@@ -4902,22 +8277,93 @@ mod tests {
             ChannelFlags::default(),
             false,
             ChannelToggleDeps {
+                _restart_future: std::marker::PhantomData,
                 public_ack: || panic!("总开关关着不读 ack"),
                 write_flag: move |k: ChannelKind, v: bool| lw.borrow_mut().push((k.as_str(), v)),
-                restart: || panic!("总开关关着不得重启监听"),
-                tunnel: |_, _| panic!("总开关关着不得触隧道"),
+                restart: || async { panic!("总开关关着不得重启监听") },
+                tunnel: |_, _| -> Result<(), String> { panic!("总开关关着不得触隧道") },
                 ts: |_, _| panic!("总开关关着不得触 tailscale"),
             },
-        );
+        )
+        .await;
         assert!(r.is_ok());
         assert_eq!(&*writes.borrow(), &[("quick", true)]);
+    }
+
+    #[tokio::test]
+    async fn toggle_channel_core_master_off_revokes_each_enabled_tunnel() {
+        for kind in [ChannelKind::Quick, ChannelKind::Named] {
+            let calls = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+            let writes = calls.clone();
+            let stops = calls.clone();
+            let result = toggle_channel_core(
+                kind,
+                false,
+                ChannelFlags {
+                    quick: true,
+                    named: true,
+                    ..Default::default()
+                },
+                false,
+                ChannelToggleDeps {
+                    _restart_future: std::marker::PhantomData,
+                    public_ack: || panic!("撤销不读取 ack"),
+                    write_flag: move |k: ChannelKind, on| {
+                        writes.borrow_mut().push(("write", k.as_str(), on))
+                    },
+                    restart: || async { panic!("撤销不重启监听") },
+                    tunnel: move |k: ChannelKind, on| {
+                        stops.borrow_mut().push(("tunnel", k.as_str(), on));
+                        Ok(())
+                    },
+                    ts: |_, _| panic!("撤销不触 tailscale"),
+                },
+            )
+            .await;
+            assert_eq!(result, Ok(()));
+            assert_eq!(
+                &*calls.borrow(),
+                &[
+                    ("write", kind.as_str(), false),
+                    ("tunnel", kind.as_str(), false)
+                ]
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn toggle_channel_core_propagates_tunnel_error_unchanged() {
+        for master_live in [false, true] {
+            let result = toggle_channel_core(
+                ChannelKind::Quick,
+                false,
+                ChannelFlags {
+                    quick: true,
+                    ..Default::default()
+                },
+                master_live,
+                ChannelToggleDeps {
+                    _restart_future: std::marker::PhantomData,
+                    public_ack: || panic!("撤销不读取 ack"),
+                    write_flag: |_, _| {},
+                    restart: || async { panic!("撤销不重启监听") },
+                    tunnel: |_, _| Err("REMOTE_TUNNEL_INTENT_CHANGED: 测试错误".to_string()),
+                    ts: |_, _| panic!("撤销不触 tailscale"),
+                },
+            )
+            .await;
+            assert_eq!(
+                result,
+                Err("REMOTE_TUNNEL_INTENT_CHANGED: 测试错误".to_string())
+            );
+        }
     }
 
     /// 通道开关内核（§C1）：tailscale 启停只走 **ts 缝**（kind, on 透传），**绝不触碰
     /// tunnel 闭包**（通道互不干扰——变异锚点：match 里把 Tailscale 落回 `(k, o)` 兜底
     /// 走 tunnel → 本测试必红）。off 同理反向。总开关关着时只写 KV，运行态不触
-    #[test]
-    fn toggle_channel_core_tailscale_lifecycle_goes_to_ts_seam_not_tunnel() {
+    #[tokio::test]
+    async fn toggle_channel_core_tailscale_lifecycle_goes_to_ts_seam_not_tunnel() {
         // on（总开关开着）→ ts(Tailscale, true)，tunnel 缝以 panic 证明确实未触
         let calls: std::rc::Rc<std::cell::RefCell<Vec<(&'static str, bool)>>> = Default::default();
         let lc = calls.clone();
@@ -4927,15 +8373,17 @@ mod tests {
             ChannelFlags::default(),
             true,
             ChannelToggleDeps {
+                _restart_future: std::marker::PhantomData,
                 public_ack: || panic!("tailscale 开关不读 ack 门"),
                 write_flag: |_, _| {},
-                restart: || panic!("tailscale 开关不得重启监听"),
-                tunnel: |_, _| panic!("切 tailscale 不得触碰隧道"),
+                restart: || async { panic!("tailscale 开关不得重启监听") },
+                tunnel: |_, _| -> Result<(), String> { panic!("切 tailscale 不得触碰隧道") },
                 ts: move |k: ChannelKind, o: bool| {
                     lc.borrow_mut().push((k.as_str(), o));
                 },
             },
-        );
+        )
+        .await;
         assert!(r.is_ok());
         assert_eq!(&*calls.borrow(), &[("tailscale", true)]);
 
@@ -4951,15 +8399,17 @@ mod tests {
             },
             true,
             ChannelToggleDeps {
+                _restart_future: std::marker::PhantomData,
                 public_ack: || panic!("tailscale 开关不读 ack 门"),
                 write_flag: |_, _| {},
-                restart: || panic!("tailscale 开关不得重启监听"),
-                tunnel: |_, _| panic!("切 tailscale 不得触碰隧道"),
+                restart: || async { panic!("tailscale 开关不得重启监听") },
+                tunnel: |_, _| -> Result<(), String> { panic!("切 tailscale 不得触碰隧道") },
                 ts: move |k: ChannelKind, o: bool| {
                     lc.borrow_mut().push((k.as_str(), o));
                 },
             },
-        );
+        )
+        .await;
         assert!(r.is_ok());
         assert_eq!(&*calls.borrow(), &[("tailscale", false)]);
     }
@@ -6104,8 +9554,14 @@ mod zcode_wiring_tests {
         .await;
 
         let before_enable = hub.auto_attempt_count();
-        toggle_remote_and_wake(true, |_| {}, || Ok(()), || panic!("开启分支不得 stop"))
-            .expect("开启包装应成功");
+        toggle_remote_and_wake(
+            true,
+            |_| {},
+            || Ok(()),
+            || async { panic!("开启分支不得 stop") },
+        )
+        .await
+        .expect("开启包装应成功");
         wait_until(
             || hub.auto_attempt_count() > before_enable,
             "开启成功必须唤醒 STATE 里的同一 Hub（不能是 || {}）",
@@ -6113,8 +9569,14 @@ mod zcode_wiring_tests {
         .await;
 
         let before_disable = hub.auto_attempt_count();
-        toggle_remote_and_wake(false, |_| {}, || panic!("关闭分支不得 start"), || {})
-            .expect("关闭包装应成功");
+        toggle_remote_and_wake(
+            false,
+            |_| {},
+            || panic!("关闭分支不得 start"),
+            || async { Ok(()) },
+        )
+        .await
+        .expect("关闭包装应成功");
         wait_until(
             || hub.auto_attempt_count() > before_disable,
             "关闭成功同样必须唤醒 worker（现查 remote.enabled=false 不连接）",

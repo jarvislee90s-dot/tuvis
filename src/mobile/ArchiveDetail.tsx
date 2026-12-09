@@ -214,7 +214,7 @@ export default function ArchiveDetail({
     setOpening(true);
     setOpenError(null);
     try {
-      const r = await sessionOpen(session.sessionId);
+      const r = await sessionOpen(session.sessionId, { agentType: session.agentType });
       if (r.status === "opening") {
         // T3 未信任预检（评审修复：移动端用户可见承载）：电脑侧命中未信任目录——
         // claude 将弹终端信任提示，手机注入答不了，须人工去主机应答否则会话挂起。
@@ -258,7 +258,10 @@ export default function ArchiveDetail({
   const handleAbandon = async () => {
     setOpenError(null);
     try {
-      const r = await sessionOpen(session.sessionId, { abandon: true });
+      const r = await sessionOpen(session.sessionId, {
+        abandon: true,
+        agentType: session.agentType,
+      });
       if (r.status === "abandoned") {
         setRestorePending(false);
         toast(i18n.t("mobile.archive.restoreAbandoned"));
@@ -526,7 +529,7 @@ export default function ArchiveDetail({
                 className="flex-1 rounded-lg border border-red-300 px-3 py-1.5 text-xs text-red-600"
                 onClick={() => {
                   setRemoveError(false);
-                  deleteArchivedSession(session.sessionId, session.instanceId)
+                  deleteArchivedSession(session.sessionId, session.instanceId, session.agentType)
                     .then(onBack)
                     .catch(() => setRemoveError(true));
                 }}

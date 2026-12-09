@@ -385,8 +385,69 @@ struct TunnelHandle {
 struct TunnelSlots {
     quick: Option<TunnelHandle>,
     named: Option<TunnelHandle>,
+    active_owner: Option<u64>,
+    // 逐通道操作代际：显式开关与关闭递增，后台恢复须携带旧快照代际才能创建。
+    quick_epoch: u64,
+    named_epoch: u64,
 }
 static TUNNELS: Lazy<Mutex<TunnelSlots>> = Lazy::new(Mutex::default);
+
+/// 总开关在操作锁内激活。只登记“哪个 owner 可以创建新资源”，**不改写存活槽位
+/// 的 owner 归属**：存活 supervisor 捕获的是创建时的旧 owner，若仅换标记，它会
+/// 因 owner 校验失败而无法重连。
+pub(super) fn activate_owner(owner: u64) {
+    TUNNELS.lock().unwrap().active_owner = Some(owner);
+}
+
+pub(super) fn current_owner() -> Option<u64> {
+    TUNNELS.lock().unwrap().active_owner
+}
+
+/// 后台恢复创建时须回传的 (owner, quick_epoch, named_epoch) 快照。
+pub(super) fn owner_snapshot() -> (Option<u64>, u64, u64) {
+    let slots = TUNNELS.lock().unwrap();
+    (slots.active_owner, slots.quick_epoch, slots.named_epoch)
+}
+
+/// 同一槽锁内关闭创建入口、递增逐通道代际并认领本代句柄；实际终止在锁外完成。
+/// 返回 false = 该 owner 已不是当前代（旧关闭不得触碰新代）。
+/// 归属口径：`active_owner == owner` 即本代；槽内句柄可能创建于更早的同一条
+/// master 代际（owner 未改写，存活 supervisor 继续以创建时 owner 重连），因此
+/// 认领的是“当前代名下的全部存活槽位”，而非仅 owner 标记完全相等的槽位。
+/// 快照与 Named 失效在 TUNNELS 锁内完成：新代创建必须取得同一把锁，无法在此间
+/// 插入。
+pub(super) fn stop_owner(owner: u64) -> bool {
+    let (quick, named) = {
+        let mut slots = TUNNELS.lock().unwrap();
+        if slots.active_owner != Some(owner) {
+            return false;
+        }
+        slots.active_owner = None;
+        slots.quick_epoch = slots.quick_epoch.wrapping_add(1);
+        slots.named_epoch = slots.named_epoch.wrapping_add(1);
+        let quick = slots.quick.take();
+        let named = slots.named.take();
+        if named.is_some() {
+            // 持 TUNNELS 期间新代无法创建；推进 Named 代际使旧 stderr/验证失效。
+            invalidate_named_generation();
+            super::named::invalidate_verification();
+        }
+        // 句柄已从槽位取走，running 现算即为 false；url/error 一并清空，且因持有
+        // TUNNELS 锁，新代 supervisor 不可能在本次清理前启动并写入新状态。
+        for mode in [KEY_CHANNEL_VALUE_QUICK, KEY_CHANNEL_VALUE_NAMED] {
+            set_channel_snapshot(mode, |channel| {
+                channel.url = None;
+                channel.error = None;
+            });
+        }
+        (quick, named)
+    };
+    for handle in [quick, named].into_iter().flatten() {
+        handle.stop.store(true, Ordering::Relaxed);
+        handle.supervisor.abort();
+    }
+    true
+}
 
 #[derive(Default)]
 struct NamedConnections {
@@ -459,6 +520,7 @@ fn invalidate_named_generation_if(expected: u64) {
     }
 }
 
+#[cfg(test)]
 fn update_named_connection(generation: u64, config_key: &str, line: &str) -> bool {
     let mut state = NAMED_CONNECTIONS.lock().unwrap();
     if state.generation == generation && state.config_key.as_deref() == Some(config_key) {
@@ -474,6 +536,7 @@ fn update_named_connection(generation: u64, config_key: &str, line: &str) -> boo
     false
 }
 
+#[cfg(test)]
 fn named_process_is_current(generation: u64, config_key: &str) -> bool {
     let state = NAMED_CONNECTIONS.lock().unwrap();
     state.generation == generation && state.config_key.as_deref() == Some(config_key)
@@ -489,6 +552,7 @@ pub(crate) fn named_connection_generation(config_key: &str) -> Option<NamedConne
     )
 }
 
+#[cfg(test)]
 #[derive(Debug, PartialEq, Eq)]
 struct NamedStderrActions {
     registered: bool,
@@ -496,6 +560,7 @@ struct NamedStderrActions {
     address: Option<String>,
 }
 
+#[cfg(test)]
 fn named_stderr_actions(
     generation: u64,
     connector_key: &str,
@@ -520,6 +585,10 @@ fn named_stderr_actions(
     })
 }
 
+/// **仅测试/历史兼容路径**：持 NAMED_PROCESS_EFFECTS 时回调外部闭包，若闭包再取
+/// TUNNELS 会形成 ABBA（TUNNELS→EFFECTS 为生产锁序）。生产 Named stderr 必须走
+/// [`commit_named_stderr_line`]：锁外读事实，再在统一锁序内同代核验并直接提交。
+#[cfg(test)]
 fn apply_named_stderr_line(
     generation: u64,
     connector_key: &str,
@@ -584,6 +653,42 @@ async fn finish_named_process(
     invalidate_named_generation_if(generation);
 }
 
+/// 条件地址写：旧代 supervisor 的 stderr 在换代后不得写入新代快照/事件。
+/// 快照提交在 TUNNELS 锁内按通道 epoch 校验后原子完成；DB 的 lastAddr 与事件
+/// 仅在该提交被接受后执行（避免持 TUNNELS 期间触碰 DB）。
+fn record_tunnel_address_if_current(
+    mode: &str,
+    epoch: u64,
+    url_sink: &Mutex<Option<String>>,
+    url: String,
+) -> bool {
+    let fresh = {
+        let mut last = url_sink.lock().unwrap();
+        let fresh = last.as_ref() != Some(&url);
+        *last = Some(url.clone());
+        fresh
+    };
+    if !fresh {
+        return false;
+    }
+    {
+        let slots = TUNNELS.lock().unwrap();
+        if channel_epoch_in(&slots, mode) != epoch {
+            return false;
+        }
+        set_channel_snapshot(mode, |c| c.url = Some(url.clone()));
+    }
+    if mode == KEY_CHANNEL_VALUE_NAMED {
+        crate::database::dao::settings::set_setting(crate::remote::KEY_NAMED_ADDR_LAST, &url);
+    }
+    crate::remote::events::emit_ui(
+        "remote-tunnel-address",
+        serde_json::json!({ "url": url, "channel": mode }),
+    );
+    true
+}
+
+#[cfg(test)]
 fn record_tunnel_address(mode: &str, url_sink: &Mutex<Option<String>>, url: String) {
     let fresh = {
         let mut last = url_sink.lock().unwrap();
@@ -615,6 +720,97 @@ fn set_channel_snapshot(mode: &str, f: impl FnOnce(&mut ChannelStatus)) {
             f(&mut s.named)
         }
     });
+}
+
+/// 条件快照写：在 TUNNELS 锁内校验通道 epoch 后再写 SNAPSHOT，二者不跨窗口。
+/// 锁序固定 TUNNELS → SNAPSHOT（与 snapshot()/stop 路径一致，无反向获取）。
+fn set_channel_snapshot_if_current(
+    mode: &str,
+    epoch: u64,
+    f: impl FnOnce(&mut ChannelStatus),
+) -> bool {
+    let slots = TUNNELS.lock().unwrap();
+    if channel_epoch_in(&slots, mode) != epoch {
+        return false;
+    }
+    set_channel_snapshot(mode, f);
+    true
+}
+
+/// 读单通道当前 url（只取 SNAPSHOT 叶锁；不得在持 SNAPSHOT 时取 TUNNELS）。
+fn channel_url(mode: &str) -> Option<String> {
+    let snapshot = SNAPSHOT.lock().unwrap();
+    if mode == KEY_CHANNEL_VALUE_QUICK {
+        snapshot.quick.url.clone()
+    } else {
+        snapshot.named.url.clone()
+    }
+}
+
+/// 生产 Named stderr 提交：调用方必须在**锁外**先读取 connector 事实
+/// （`current_connector_key`，可能触碰 DB），本函数按统一锁序
+/// TUNNELS → NAMED_PROCESS_EFFECTS → NAMED_CONNECTIONS → SNAPSHOT 同代核验并
+/// 直接提交状态。禁止在本函数内回调外部闭包——那会反向取 TUNNELS 形成 ABBA。
+/// 返回 Some 时携带需要锁外写 lastAddr / 发事件的地址（迟到副作用，非原子）。
+struct NamedStderrCommit {
+    address: Option<String>,
+}
+
+fn commit_named_stderr_line(
+    mode: &str,
+    epoch: u64,
+    generation: u64,
+    connector_key: &str,
+    current_connector_key: &str,
+    line: &str,
+) -> Option<NamedStderrCommit> {
+    let slots = TUNNELS.lock().unwrap();
+    if channel_epoch_in(&slots, mode) != epoch {
+        return None;
+    }
+    if connector_key != current_connector_key {
+        return None;
+    }
+    let _effects = NAMED_PROCESS_EFFECTS.lock().unwrap();
+    let mut state = NAMED_CONNECTIONS.lock().unwrap();
+    if state.generation != generation || state.config_key.as_deref() != Some(connector_key) {
+        return None;
+    }
+    let had_connection = !state.indexes.is_empty();
+    let changed = super::named::update_connection_index(&mut state.indexes, line);
+    if changed && had_connection && state.indexes.is_empty() {
+        state.verification_epoch = NAMED_VERIFICATION_EPOCH
+            .fetch_add(1, Ordering::SeqCst)
+            .wrapping_add(1);
+    }
+    let is_connection_event = line.contains("Registered tunnel connection")
+        || line.contains("Connection terminated")
+        || line.contains("Unregistered tunnel connection");
+    let registered = changed && line.contains("Registered tunnel connection");
+    let auth_failure = !is_connection_event && super::named::is_auth_failure_line(line);
+    let parsed_address = (!is_connection_event)
+        .then(|| parsed_board_url(line, false))
+        .flatten();
+    if registered {
+        set_channel_snapshot(mode, |c| c.error = None);
+    }
+    if auth_failure {
+        set_channel_snapshot(mode, |c| {
+            c.error = Some(
+                "REMOTE_NAMED_AUTH_FAIL: Cloudflare 拒绝了 Tunnel Token，请检查 Token 并重新连接"
+                    .into(),
+            )
+        });
+    }
+    // 地址去重口径与旧 url_sink 一致：与当前快照相同则不重复写库/发事件。
+    let address = match parsed_address {
+        Some(address) if channel_url(mode).as_deref() != Some(address.as_str()) => {
+            set_channel_snapshot(mode, |c| c.url = Some(address.clone()));
+            Some(address)
+        }
+        _ => None,
+    };
+    Some(NamedStderrCommit { address })
 }
 
 /// 隧道地址归一为看板地址（纯函数，平台无关的纯字符串处理）：去尾部 `/`（可多个）
@@ -686,47 +882,167 @@ pub fn backoff_ms(consecutive_failures: u32) -> Option<u64> {
 /// 主体——spec T1d），运行态可见性全在快照。调用方值域：mod.rs 的 ChannelKind /
 /// restore_enabled_tunnels（通道开关与总开关是隧道启停唯一入口）
 pub fn start_channel(mode: &str, port: u16) {
+    let _ = start_channel_inner(mode, port, None);
+}
+
+/// 启动结果：缺 token 是配置条件（旧行为只写快照错误、不失败），失权/换代才是
+/// 意图冲突。调用方必须区分，不能把缺 token 误报成 REMOTE_TUNNEL_INTENT_CHANGED。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum StartOutcome {
+    Started,
+    AlreadyRunning,
+    MissingToken,
+    Superseded,
+    Invalid,
+}
+
+pub(super) fn start_channel_owned(mode: &str, port: u16, owner: u64) -> StartOutcome {
+    start_channel_inner(mode, port, Some((owner, None)))
+}
+
+/// 后台恢复专用：仅当 owner 与逐通道 epoch 均未变化时才允许创建。
+pub(super) fn start_channel_at(mode: &str, port: u16, owner: u64, epoch: u64) -> StartOutcome {
+    start_channel_inner(mode, port, Some((owner, Some(epoch))))
+}
+
+fn start_channel_inner(mode: &str, port: u16, owner: Option<(u64, Option<u64>)>) -> StartOutcome {
     let is_quick = mode == KEY_CHANNEL_VALUE_QUICK;
     let is_named = mode == KEY_CHANNEL_VALUE_NAMED;
     if !is_quick && !is_named {
-        return; // 防御：未知通道名无槽位可起（值来自 ChannelKind，此处兜底乱串）
+        return StartOutcome::Invalid; // 防御：未知通道名无槽位可起（值来自 ChannelKind，此处兜底乱串）
     }
-    if is_named
+    let missing_named_token = is_named
         && crate::database::dao::settings::get_setting(crate::remote::KEY_TUNNEL_TOKEN)
             .map(|t| t.trim().is_empty())
-            .unwrap_or(true)
-    {
+            .unwrap_or(true);
+    let mut slots = TUNNELS.lock().unwrap();
+    if let Some((owner, expected)) = owner {
+        if slots.active_owner != Some(owner) {
+            return StartOutcome::Superseded;
+        }
+        if let Some(expected) = expected {
+            let current = if is_quick {
+                slots.quick_epoch
+            } else {
+                slots.named_epoch
+            };
+            if current != expected {
+                return StartOutcome::Superseded;
+            }
+        }
+    }
+    if missing_named_token {
+        // 只有通过 owner/epoch 校验的当前代才可写该错误，旧恢复不得污染新代。
         set_channel_snapshot(mode, |c| {
             c.error = Some("REMOTE_NO_TUNNEL_TOKEN: 自有域名缺少 Tunnel Token".into())
         });
-        return;
+        return StartOutcome::MissingToken;
     }
-    let mut slots = TUNNELS.lock().unwrap();
-    let slot = if is_quick {
-        &mut slots.quick
+    if slot_live(if is_quick { &slots.quick } else { &slots.named }) {
+        return StartOutcome::AlreadyRunning; // 运行中幂等
+    }
+    // 每次真实创建推进逐通道代际：旧后台恢复/旧 stderr 写入随即失效。
+    let generation = if is_quick {
+        slots.quick_epoch = slots.quick_epoch.wrapping_add(1);
+        slots.quick_epoch
     } else {
-        &mut slots.named
+        slots.named_epoch = slots.named_epoch.wrapping_add(1);
+        slots.named_epoch
     };
-    if slot_live(slot) {
-        return; // 运行中幂等（重复开关 / 总开关与通道开关重入均短路）
-    }
     let stop = Arc::new(AtomicBool::new(false));
     let stop2 = stop.clone();
     let m = mode.to_string();
     let supervisor = tauri::async_runtime::spawn(async move {
-        supervise(m, port, stop2).await;
+        supervise(m, port, stop2, generation).await;
     });
-    *slot = Some(TunnelHandle { stop, supervisor });
+    if is_quick {
+        slots.quick = Some(TunnelHandle { stop, supervisor });
+    } else {
+        slots.named = Some(TunnelHandle { stop, supervisor });
+    }
     if is_named {
         super::named::start_watchdog();
     }
+    StartOutcome::Started
 }
 
+/// 单通道关闭（总开关操作锁内调用）：owner 不符即拒绝，旧关闭不得影响新代。
+/// 同锁内递增该通道代际、提取本代句柄、条件失效 Named 与清本通道快照；终止在锁外。
+/// 返回 true = 已按本代认领（即使该通道本无句柄，代际也已推进封住旧恢复）。
+pub(super) fn stop_channel_owned(mode: &str, owner: u64) -> bool {
+    stop_channel_expect_owner(mode, Some(owner))
+}
+
+/// 无 owner 回退的唯一实现：在**同一 TUNNELS 临界区**核验 `active_owner` 恰为
+/// `expected`（None = 期望当前无主代）并取走槽位、推进通道 epoch。禁止调用方在
+/// 锁外先查 owner 再调无参 stop——那会与新代创建形成 check-then-act。
+pub(super) fn stop_channel_expect_owner(mode: &str, expected: Option<u64>) -> bool {
+    stop_channel_gated(mode, Some(expected))
+}
+
+/// `gate = None`：无 owner 约束（历史无参语义，无条件停止）；
+/// `gate = Some(expected)`：同一 TUNNELS 临界区内核验 `active_owner == expected`
+/// 后才取槽，禁止锁外先查再停。
+fn stop_channel_gated(mode: &str, gate: Option<Option<u64>>) -> bool {
+    let is_quick = mode == KEY_CHANNEL_VALUE_QUICK;
+    if !is_quick && mode != KEY_CHANNEL_VALUE_NAMED {
+        return false;
+    }
+    let handle = {
+        let mut slots = TUNNELS.lock().unwrap();
+        if let Some(expected) = gate {
+            if slots.active_owner != expected {
+                return false;
+            }
+        }
+        let taken = if is_quick {
+            slots.quick_epoch = slots.quick_epoch.wrapping_add(1);
+            slots.quick.take()
+        } else {
+            slots.named_epoch = slots.named_epoch.wrapping_add(1);
+            let handle = slots.named.take();
+            if handle.is_some() {
+                // 持 TUNNELS 期间新代无法创建 Named；推进代际使旧 stderr/验证失效。
+                invalidate_named_generation();
+                super::named::invalidate_verification();
+            }
+            handle
+        };
+        // 持锁内清本通道快照：新代创建须取同一把锁，不会在清理与创建之间插入。
+        set_channel_snapshot(mode, |c| {
+            c.url = None;
+            c.error = None;
+        });
+        taken
+    };
+    if let Some(handle) = handle {
+        handle.stop.store(true, Ordering::Relaxed);
+        handle.supervisor.abort();
+    }
+    true
+}
 /// 守护主循环（每通道独立运行一份）：确保二进制 → spawn → 监听 stderr(quick 解析地址)
 /// → wait → 退避重启。quick / named 各自 spawn 互不干扰，全部快照写入经
 /// set_channel_snapshot 落到**本通道**槽位，绝不触碰另一通道
-async fn supervise(mode: String, port: u16, stop: Arc<AtomicBool>) {
-    set_channel_snapshot(&mode, |c| {
+/// 逐通道代际是否仍为当前：旧 supervisor 在换代后不得继续重启或写状态。
+fn channel_epoch_is_current(mode: &str, epoch: u64) -> bool {
+    let slots = TUNNELS.lock().unwrap();
+    channel_epoch_in(&slots, mode) == epoch
+}
+
+fn channel_epoch_in(slots: &TunnelSlots, mode: &str) -> u64 {
+    if mode == KEY_CHANNEL_VALUE_QUICK {
+        slots.quick_epoch
+    } else {
+        slots.named_epoch
+    }
+}
+
+async fn supervise(mode: String, port: u16, stop: Arc<AtomicBool>, epoch: u64) {
+    if !channel_epoch_is_current(&mode, epoch) {
+        return;
+    }
+    set_channel_snapshot_if_current(&mode, epoch, |c| {
         c.url = None;
         c.error = None;
     });
@@ -744,7 +1060,7 @@ async fn supervise(mode: String, port: u16, stop: Arc<AtomicBool>) {
         {
             Ok(p) => p,
             Err(e) => {
-                set_channel_snapshot(&mode, |c| {
+                set_channel_snapshot_if_current(&mode, epoch, |c| {
                     c.error = Some(download_failure_message(
                         &e,
                         asset_name(),
@@ -754,9 +1070,12 @@ async fn supervise(mode: String, port: u16, stop: Arc<AtomicBool>) {
                 return;
             }
         };
+    if !channel_epoch_is_current(&mode, epoch) {
+        return;
+    }
     let mut failures: u32 = 0;
     loop {
-        if stop.load(Ordering::Relaxed) {
+        if stop.load(Ordering::Relaxed) || !channel_epoch_is_current(&mode, epoch) {
             break;
         }
         let started_at = std::time::Instant::now();
@@ -785,7 +1104,7 @@ async fn supervise(mode: String, port: u16, stop: Arc<AtomicBool>) {
         let mut child = match cmd.spawn() {
             Ok(c) => c,
             Err(e) => {
-                set_channel_snapshot(&mode, |c| {
+                set_channel_snapshot_if_current(&mode, epoch, |c| {
                     c.error = Some(format!(
                         "REMOTE_TUNNEL_START_FAIL: cloudflared 启动失败: {e}"
                     ))
@@ -793,14 +1112,23 @@ async fn supervise(mode: String, port: u16, stop: Arc<AtomicBool>) {
                 return;
             }
         };
-        let named_generation = named_connection_key
-            .as_ref()
-            .map(|key| begin_named_generation(key.clone()));
+        let named_generation = named_connection_key.as_ref().and_then(|key| {
+            // 代际授权与发布必须与“本代仍是当前”在同一 TUNNELS 临界区内：
+            // 先查 epoch 再无条件发布会让被换代打断的旧 supervisor 覆盖新代。
+            // 只校验通道 epoch：owner 标记随 master 开关变化，而存活 supervisor
+            // 捕获的是创建时 owner，不能因标记更新而拒绝自身重连。
+            let slots = TUNNELS.lock().unwrap();
+            if channel_epoch_in(&slots, &mode) != epoch {
+                return None;
+            }
+            Some(begin_named_generation(key.clone()))
+        });
         // stderr 读取任务（地址解析：quick=trycloudflare 行；named=自有子域行）
         let stderr = child.stderr.take();
         let mode_for_stderr = mode.clone();
         let connection_key_for_stderr = named_connection_key.clone();
         let generation_for_stderr = named_generation;
+        let epoch_for_stderr = epoch;
         let url_sink = Arc::new(Mutex::new(Option::<String>::None));
         let url_sink2 = url_sink.clone();
         let stderr_reader = stderr.map(|err| {
@@ -810,28 +1138,49 @@ async fn supervise(mode: String, port: u16, stop: Arc<AtomicBool>) {
                 let mut lines = BufReader::new(err).lines();
                 // clippy whilelet_loop 适配（蓝本 loop/match 同语义：Ok(None)/Err 均终止）
                 while let Ok(Some(line)) = lines.next_line().await {
+                    // 旧代 supervisor 的 stderr 在换代后不得再写快照/事件。
+                    if !channel_epoch_is_current(&mode_for_stderr, epoch_for_stderr) {
+                        break;
+                    }
                     if let (Some(connection_key), Some(generation)) =
                         (connection_key_for_stderr.as_deref(), generation_for_stderr)
                     {
-                        // 对 named 行先统一做连接器键和 process generation 护栏；拒绝的行
-                        // 不得继续写认证错误、URL、lastAddr 或事件。
-                        apply_named_stderr_line(
+                        // 锁外先取 connector 事实（可能触碰 DB）；提交在统一锁序内
+                        // 同 epoch/generation 核验并直接写状态，不回调反取 TUNNELS。
+                        let current_connector_key =
+                            super::named::current_connector_key_for_settings();
+                        if let Some(commit) = commit_named_stderr_line(
+                            &mode_for_stderr,
+                            epoch_for_stderr,
                             generation,
                             connection_key,
+                            &current_connector_key,
                             &line,
-                            super::named::current_connector_key_for_settings,
-                            || set_channel_snapshot(&mode_for_stderr, |c| c.error = None),
-                            || {
-                                set_channel_snapshot(&mode_for_stderr, |c| {
-                                    c.error = Some("REMOTE_NAMED_AUTH_FAIL: Cloudflare 拒绝了 Tunnel Token，请检查 Token 并重新连接".into())
-                                })
-                            },
-                            |url| record_tunnel_address(&mode_for_stderr, &url_sink2, url),
-                        );
+                        ) {
+                            // 锁外迟到副作用：与锁内提交不构成同一原子边界，按尽力而为。
+                            if let Some(address) = commit.address {
+                                crate::database::dao::settings::set_setting(
+                                    crate::remote::KEY_NAMED_ADDR_LAST,
+                                    &address,
+                                );
+                                crate::remote::events::emit_ui(
+                                    "remote-tunnel-address",
+                                    serde_json::json!({
+                                        "url": address,
+                                        "channel": mode_for_stderr,
+                                    }),
+                                );
+                            }
+                        }
                         continue;
                     }
                     if let Some(u) = parsed_board_url(&line, quick) {
-                        record_tunnel_address(&mode_for_stderr, &url_sink2, u);
+                        record_tunnel_address_if_current(
+                            &mode_for_stderr,
+                            epoch_for_stderr,
+                            &url_sink2,
+                            u,
+                        );
                     }
                 }
             })
@@ -846,8 +1195,8 @@ async fn supervise(mode: String, port: u16, stop: Arc<AtomicBool>) {
             )
             .await;
         }
-        if stop.load(Ordering::Relaxed) {
-            break; // 主动停止不算失败
+        if stop.load(Ordering::Relaxed) || !channel_epoch_is_current(&mode, epoch) {
+            break; // 主动停止或已被新代取代不算失败
         }
         // 稳定运行 ≥60s 后的退出视为「新失败」重置计数——否则数周内三次偶发闪断
         // 就会累计到永久放弃（backoff 给的 3 次是**连续**失败语义，spec T1b）
@@ -870,12 +1219,19 @@ async fn supervise(mode: String, port: u16, stop: Arc<AtomicBool>) {
                 apply_gave_up_error(
                     &mode,
                     previous_error.as_deref(),
-                    |error| set_channel_snapshot(&mode, |c| c.error = Some(error.to_string())),
                     |error| {
-                        crate::remote::events::emit_ui(
-                            "remote-tunnel-error",
-                            serde_json::json!({"error": error, "channel": mode}),
-                        )
+                        // 旧代放弃不得把错误写进新代快照：同锁校验 epoch 后再提交。
+                        set_channel_snapshot_if_current(&mode, epoch, |c| {
+                            c.error = Some(error.to_string())
+                        });
+                    },
+                    |error| {
+                        if channel_epoch_is_current(&mode, epoch) {
+                            crate::remote::events::emit_ui(
+                                "remote-tunnel-error",
+                                serde_json::json!({"error": error, "channel": mode}),
+                            );
+                        }
                     },
                 );
                 return;
@@ -952,37 +1308,38 @@ fn named_host_ok(host: &str) -> Option<&str> {
 /// abort supervisor（kill_on_drop 传播杀子进程，无孤儿），随后该通道快照复位——
 /// running 由 snapshot() 现算：句柄取走即 false，无陈旧标志可写
 pub fn stop_channel(mode: &str) {
-    let is_quick = mode == KEY_CHANNEL_VALUE_QUICK;
-    if !is_quick && mode != KEY_CHANNEL_VALUE_NAMED {
-        return; // 防御：未知通道名无槽位可停
-    }
-    let h = {
-        let mut slots = TUNNELS.lock().unwrap();
-        if is_quick {
-            slots.quick.take()
-        } else {
-            slots.named.take()
-        }
-    };
-    if let Some(h) = h {
-        h.stop.store(true, Ordering::Relaxed);
-        h.supervisor.abort(); // kill 由 abort 传播（子进程 kill_on_drop 已设——无孤儿）
-    }
-    if mode == KEY_CHANNEL_VALUE_NAMED {
-        invalidate_named_generation();
-        super::named::invalidate_verification();
-    }
-    set_channel_snapshot(mode, |c| {
-        c.url = None;
-        c.error = None;
-    });
+    // 保留历史无参语义：无条件停止（不校验 owner），实现与受控版本共用同锁内核。
+    let _ = stop_channel_gated(mode, None);
 }
 
 /// 双通道全停（总开关关闭 / 应用退出 / serve 退出联动）：逐一停止单通道，
 /// 槽位独立，语义与 stop_channel 完全一致
 pub fn stop_all() {
-    stop_channel(KEY_CHANNEL_VALUE_QUICK);
-    stop_channel(KEY_CHANNEL_VALUE_NAMED);
+    // 同一 TUNNELS 临界区撤销创建资格（active_owner 清空）并提取两槽：
+    // 分两次 stop_channel 会让中间窗口的后台恢复/新代插入，留下单边通道。
+    let (quick, named) = {
+        let mut slots = TUNNELS.lock().unwrap();
+        slots.active_owner = None;
+        slots.quick_epoch = slots.quick_epoch.wrapping_add(1);
+        slots.named_epoch = slots.named_epoch.wrapping_add(1);
+        let quick = slots.quick.take();
+        let named = slots.named.take();
+        if named.is_some() {
+            invalidate_named_generation();
+            super::named::invalidate_verification();
+        }
+        for mode in [KEY_CHANNEL_VALUE_QUICK, KEY_CHANNEL_VALUE_NAMED] {
+            set_channel_snapshot(mode, |c| {
+                c.url = None;
+                c.error = None;
+            });
+        }
+        (quick, named)
+    };
+    for handle in [quick, named].into_iter().flatten() {
+        handle.stop.store(true, Ordering::Relaxed);
+        handle.supervisor.abort();
+    }
 }
 
 /// 隧道全局态（SNAPSHOT / TUNNELS）测试互斥锁（M5 A5）：tunnel.rs 与 remote/mod.rs

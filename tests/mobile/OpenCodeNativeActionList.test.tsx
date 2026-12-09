@@ -1,4 +1,4 @@
-import { act, cleanup, fireEvent, render, screen, within } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import OpenCodeNativePanel from "@/mobile/OpenCodeNativePanel";
 import { ACTION_ANCHOR_CHANGED_EVENT, readActionAnchors } from "@/mobile/opencodeActionAnchors";
@@ -24,7 +24,8 @@ function mockActionLists() {
     "fetch",
     vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = new URL(String(input), "http://localhost");
-      const sessionId = url.searchParams.get("sessionId") ?? sessionA;
+      const sessionId =
+        url.searchParams.get("session_id") ?? url.searchParams.get("sessionId") ?? sessionA;
       if (
         init?.method === "POST" &&
         url.pathname.endsWith(`/opencode/actions/${acceptedSend.actionId}/verify`)
@@ -42,6 +43,7 @@ function mockActionLists() {
           revision: 1,
           complete: true,
           capabilities: {},
+          readCapabilities: { readActionList: true, confirmUnknown: true },
           messages: [],
           pending: [],
           inbox: [],
@@ -90,6 +92,7 @@ describe("OpenCode 原生动作清单刷新", () => {
     async (evidence) => {
       const { requests } = mockActionLists();
       render(<OpenCodeNativePanel sessionId={sessionA} />);
+      await waitFor(() => expect(requests).toHaveLength(1));
       const incompleteSend = { ...acceptedSend, ...evidence, actionId: "incomplete-send" };
       await act(async () =>
         requests[0].respond(
@@ -114,6 +117,7 @@ describe("OpenCode 原生动作清单刷新", () => {
   it("成功返回空清单后移除仅由服务端发现的动作行", async () => {
     const { requests } = mockActionLists();
     render(<OpenCodeNativePanel sessionId={sessionA} />);
+    await waitFor(() => expect(requests).toHaveLength(1));
     expect(requests.map((request) => request.sessionId)).toEqual([sessionA]);
     await act(async () => requests[0].respond(json([deadSend])));
     expect(screen.getByTestId("native-action-anchor").dataset.actionId).toBe(acceptedSend.actionId);
@@ -129,6 +133,7 @@ describe("OpenCode 原生动作清单刷新", () => {
   it("成功刷新缺少死亡证据时收回归档按钮并隐藏已受理动作行", async () => {
     const { requests } = mockActionLists();
     render(<OpenCodeNativePanel sessionId={sessionA} />);
+    await waitFor(() => expect(requests).toHaveLength(1));
     await act(async () => requests[0].respond(json([deadSend])));
     const initialRow = screen.getByTestId("native-action-anchor");
     expect(within(initialRow).getByTestId("native-action-confirm-unknown")).toBeTruthy();
@@ -144,6 +149,7 @@ describe("OpenCode 原生动作清单刷新", () => {
   it("较早发起的手动核对晚于清单返回时不能恢复已收回的归档按钮", async () => {
     const { requests, verifyRequests } = mockActionLists();
     render(<OpenCodeNativePanel sessionId={sessionA} />);
+    await waitFor(() => expect(requests).toHaveLength(1));
     await act(async () => requests[0].respond(json([deadSend])));
     const row = within(screen.getByTestId("native-action-anchor"));
     expect(row.getByTestId("native-action-confirm-unknown")).toBeTruthy();
@@ -164,6 +170,7 @@ describe("OpenCode 原生动作清单刷新", () => {
   it("清单请求失败时保留最近一次成功的动作行并提示失败", async () => {
     const { requests } = mockActionLists();
     render(<OpenCodeNativePanel sessionId={sessionA} />);
+    await waitFor(() => expect(requests).toHaveLength(1));
     await act(async () => requests[0].respond(json([deadSend])));
     expect(screen.queryByTestId("native-action-list-error")).toBeNull();
 
@@ -180,11 +187,19 @@ describe("OpenCode 原生动作清单刷新", () => {
   it("切换至 B 后，A 的迟到清单不会替换 B 的动作行", async () => {
     const { requests } = mockActionLists();
     const panel = render(<OpenCodeNativePanel sessionId={sessionA} />);
+    await waitFor(() => expect(requests).toHaveLength(1));
     panel.rerender(<OpenCodeNativePanel sessionId={sessionB} />);
-    expect(requests.map((request) => request.sessionId)).toEqual([sessionA, sessionB]);
+    await waitFor(() =>
+      expect(requests.some((request) => request.sessionId === sessionB)).toBe(true)
+    );
 
     const actionB = { ...deadSend, actionId: "server-only-send-b" };
-    await act(async () => requests[1].respond(json([actionB])));
+    await act(async () => {
+      for (const request of requests.filter((request) => request.sessionId === sessionB)) {
+        request.respond(json([actionB]));
+      }
+    });
+    expect(screen.getByTestId("native-action-anchor").dataset.actionId).toBe(actionB.actionId);
     await act(async () => requests[0].respond(json([deadSend])));
 
     expect(

@@ -77,6 +77,10 @@ interface Routes {
   createBody?: Record<string, unknown>;
   /** GET /session-create/status 的 200 快照 */
   status?: {
+    /** Windows 窗口起窗任务：done 只表示已请求打开窗口，不代表已生成会话 */
+    windowRequested?: boolean;
+    /** 后端证明「起窗前失败」：仅此时允许清除该目录持久 requestId（可安全重生成） */
+    retryableBeforeLaunch?: boolean;
     phase: string;
     detail: string | null;
     sessionId: string | null;
@@ -191,6 +195,7 @@ afterEach(() => {
   vi.useRealTimers();
   vi.unstubAllGlobals();
   localStorage.removeItem(nativeRequestKey);
+  sessionStorage.clear();
 });
 
 describe("CreateSessionSheet OpenCode 原生创建", () => {
@@ -236,7 +241,17 @@ describe("CreateSessionSheet OpenCode 原生创建", () => {
       .map(([url, init]) => [String(url), init?.method ?? "GET"]);
   }
 
-  it("Windows 获得明确兼容授权后只提交旧创建入口，不调用原生创建", async () => {
+  /** Windows 共享创建入口的策略载荷（窗口起窗语义仍走旧入口，但不再只支持空白首句） */
+  function windowsLegacyPolicy() {
+    return () =>
+      Response.json({
+        policy: "native_only",
+        platform: "windows",
+        createRoute: "legacy",
+      });
+  }
+
+  it("Windows OpenCode 共享创建：留空首句省略 firstMessage 键（服务端按 hi 发送），只提交旧创建入口", async () => {
     routes.openCodePolicy = () =>
       Response.json({
         policy: "legacy_compatible",
@@ -255,6 +270,387 @@ describe("CreateSessionSheet OpenCode 原生创建", () => {
       )
       .map(([url, init]) => [String(url), init?.method ?? "GET"]);
     expect(createCalls).toEqual([["/m/api/v1/session-create", "POST"]]);
+    const body = createBody();
+    expect(body).toMatchObject({ tool: "opencode", projectPath: nativeDirectory });
+    expect(body.requestId).toMatch(/^[a-f0-9]{32}$/);
+    expect(body).not.toHaveProperty("firstMessage");
+  });
+
+  it("Windows 窗口起窗不依赖交互策略：policy=native_only 也放行旧创建入口", async () => {
+    routes.openCodePolicy = () =>
+      Response.json({
+        policy: "native_only",
+        platform: "windows",
+        createRoute: "legacy",
+      });
+    installFetch();
+    await prepareSubmit();
+    await advance(0);
+    fireEvent.click(screen.getByTestId("create-submit"));
+    await advance(0);
+
+    const createCalls = fetchMock.mock.calls
+      .filter(
+        ([url]) => url === "/m/api/v1/session-create" || String(url).startsWith(nativeCreatePath)
+      )
+      .map(([url, init]) => [String(url), init?.method ?? "GET"]);
+    expect(createCalls).toEqual([["/m/api/v1/session-create", "POST"]]);
+    const body = createBody();
+    expect(body.requestId).toMatch(/^[a-f0-9]{32}$/);
+    expect(body).not.toHaveProperty("firstMessage");
+  });
+
+  it("Windows OpenCode 共享创建：显式首句透传提交，不在客户端拦下", async () => {
+    routes.openCodePolicy = windowsLegacyPolicy();
+    installFetch();
+    await prepareSubmit();
+    fireEvent.change(screen.getByTestId("create-first-message"), {
+      target: { value: "先帮我看看" },
+    });
+    fireEvent.click(screen.getByTestId("create-submit"));
+    await advance(0);
+
+    // 共享生命周期：Windows OpenCode 也可以带显式首句提交（后端负责发送），
+    // 不能再走「只能空白终端」的前端拦截。
+    expect(createPosts().map(([url]) => String(url))).toEqual(["/m/api/v1/session-create"]);
+    const body = createBody();
+    expect(body).toMatchObject({
+      tool: "opencode",
+      projectPath: nativeDirectory,
+      firstMessage: "先帮我看看",
+    });
+    expect(body.requestId).toMatch(/^[a-f0-9]{32}$/);
+    expect(screen.queryByTestId("create-error")).toBeNull();
+  });
+
+  it("Windows OpenCode 共享创建：只起窗的旧 done（无真实 SID）不假成功、不导航、给出可解释出路且不再无界轮询", async () => {
+    routes.openCodePolicy = windowsLegacyPolicy();
+    routes.status = {
+      windowRequested: true,
+      phase: "done",
+      detail: null,
+      sessionId: null,
+      spawnedPid: 4242,
+    };
+    installFetch();
+    const onOpenSession = vi.fn();
+    render(
+      <CreateSessionSheet
+        enabledTools={new Set(["opencode"])}
+        installedTools={new Set(["opencode"])}
+        boardSessions={[]}
+        onClose={vi.fn()}
+        onOpenSession={onOpenSession}
+      />
+    );
+    await advance(0);
+    fireEvent.click(screen.getByTestId("create-tool-opencode"));
+    fireEvent.click(screen.getByTestId("create-manual-toggle"));
+    fireEvent.change(screen.getByTestId("create-manual-input"), {
+      target: { value: nativeDirectory },
+    });
+    fireEvent.click(screen.getByTestId("create-submit"));
+    await advance(0);
+
+    // 共享生命周期：起窗只是过程，真实 SID 才是成功。旧服务端在纯 spawn done
+    // 且无 SID 时语义是「无法确认」，不得渲染任何成功终态。
+    expect(screen.queryByText("已请求打开 OpenCode 窗口")).toBeNull();
+    expect(screen.queryByText("请在电脑上确认窗口。未发送消息，也未生成会话记录。")).toBeNull();
+    expect(screen.queryByText("会话已创建，请到看板查看")).toBeNull();
+    expect(screen.queryByText("等待会话上板后自动打开…")).toBeNull();
+    expect(screen.queryByRole("button", { name: "查看会话" })).toBeNull();
+    expect(onOpenSession).not.toHaveBeenCalled();
+
+    // 必须给出可解释出路（错误说明 + 返回重试），而不是停在无限等待。
+    expect(screen.getByTestId("create-error")).toBeInTheDocument();
+    expect(screen.getByTestId("create-retry")).toBeInTheDocument();
+    expect(screen.getByTestId("create-error").textContent).not.toContain("已创建");
+
+    // 终态已到：不得继续无界轮询 status（永久等待）。
+    const calls = statusCalls();
+    await advance(6000);
+    expect(statusCalls()).toBe(calls);
+    expect(onOpenSession).not.toHaveBeenCalled();
+  });
+
+  it("Windows OpenCode 共享创建：等真实 SID 上板后才跳转（起窗成功不提前导航）", async () => {
+    routes.openCodePolicy = windowsLegacyPolicy();
+    routes.status = {
+      phase: "waiting_materialize",
+      detail: null,
+      sessionId: null,
+      spawnedPid: 4242,
+    };
+    installFetch();
+    const onOpenSession = vi.fn();
+    const view = render(
+      <CreateSessionSheet
+        enabledTools={new Set(["opencode"])}
+        installedTools={new Set(["opencode"])}
+        boardSessions={[]}
+        onClose={vi.fn()}
+        onOpenSession={onOpenSession}
+      />
+    );
+    await advance(0);
+    fireEvent.click(screen.getByTestId("create-tool-opencode"));
+    fireEvent.click(screen.getByTestId("create-manual-toggle"));
+    fireEvent.change(screen.getByTestId("create-manual-input"), {
+      target: { value: nativeDirectory },
+    });
+    fireEvent.click(screen.getByTestId("create-submit"));
+    await advance(0);
+    expect(onOpenSession).not.toHaveBeenCalled();
+
+    routes.status = {
+      phase: "done",
+      detail: null,
+      sessionId: nativeSessionId,
+      spawnedPid: 4242,
+    };
+    await advance(2000);
+    // 有 SID 但看板快照尚无该卡：不伪造 Session 强制跳转
+    expect(onOpenSession).not.toHaveBeenCalled();
+
+    view.rerender(
+      <CreateSessionSheet
+        enabledTools={new Set(["opencode"])}
+        installedTools={new Set(["opencode"])}
+        boardSessions={[boardSession({ id: nativeSessionId, agentType: "opencode" })]}
+        onClose={vi.fn()}
+        onOpenSession={onOpenSession}
+      />
+    );
+    await advance(0);
+    expect(onOpenSession).toHaveBeenCalledTimes(1);
+    expect(onOpenSession.mock.calls[0][0]).toMatchObject({
+      id: nativeSessionId,
+      agentType: "opencode",
+    });
+  });
+
+  it("Windows OpenCode 共享创建：显式首句在提交失败后仍保留可见输入，可原样重试", async () => {
+    routes.openCodePolicy = windowsLegacyPolicy();
+    routes.createReject = true;
+    installFetch();
+    await prepareSubmit();
+    fireEvent.change(screen.getByTestId("create-first-message"), {
+      target: { value: "先帮我看看" },
+    });
+    fireEvent.click(screen.getByTestId("create-submit"));
+    await advance(0);
+
+    expect(screen.getByTestId("create-error").textContent).toContain("创建请求失败");
+    expect(screen.getByTestId("create-submit")).toBeInTheDocument();
+    expect((screen.getByTestId("create-first-message") as HTMLInputElement).value).toBe(
+      "先帮我看看"
+    );
+    // 只发一次旧创建入口，未把显式首句误送原生创建
+    expect(createPosts().map(([url]) => String(url))).toEqual(["/m/api/v1/session-create"]);
+  });
+
+  it("非 OpenCode 工具 done 且无 windowRequested 时仍走普通「完成」文案", async () => {
+    // 通用终态文案回归（窗口起窗语义只作用于 OpenCode）：claude 的 done 仍按
+    // C11 原口径显示「完成 + 会话已创建」。
+    routes.status = { phase: "done", detail: null, sessionId: null, spawnedPid: null };
+    installFetch();
+    await submitWithManualPath();
+    expect(screen.getByTestId("create-phase").textContent).toBe("完成");
+    expect(screen.getByText("会话已创建，请到看板查看")).toBeInTheDocument();
+    expect(screen.queryByText("已请求打开 OpenCode 窗口")).toBeNull();
+  });
+
+  it("Windows 窗口起窗同一目录复用 requestId，改目录后换新 requestId", async () => {
+    routes.openCodePolicy = () =>
+      Response.json({
+        policy: "native_only",
+        platform: "windows",
+        createRoute: "legacy",
+      });
+    routes.status = { phase: "opening_terminal", detail: null, sessionId: null, spawnedPid: null };
+    installFetch();
+    await prepareSubmit();
+    fireEvent.click(screen.getByTestId("create-submit"));
+    await advance(0);
+    const first = createBody(0).requestId as string;
+    expect(first).toMatch(/^[a-f0-9]{32}$/);
+
+    // 取消跟踪回表单后同目录重提：同窗目标稳定，复用同一 requestId
+    fireEvent.click(screen.getByTestId("create-cancel"));
+    fireEvent.click(screen.getByTestId("create-submit"));
+    await advance(0);
+    expect(createBody(1).requestId).toBe(first);
+
+    // 改目录 → 新窗目标，换新 requestId
+    fireEvent.click(screen.getByTestId("create-cancel"));
+    fireEvent.change(screen.getByTestId("create-manual-input"), {
+      target: { value: "/projects/beta" },
+    });
+    fireEvent.click(screen.getByTestId("create-submit"));
+    await advance(0);
+    const third = createBody(2).requestId as string;
+    expect(third).toMatch(/^[a-f0-9]{32}$/);
+    expect(third).not.toBe(first);
+  });
+
+  it("Windows 窗口起窗卸载重挂后同目录仍复用 requestId，避免重复起窗计数", async () => {
+    routes.openCodePolicy = () =>
+      Response.json({
+        policy: "native_only",
+        platform: "windows",
+        createRoute: "legacy",
+      });
+    routes.status = { phase: "opening_terminal", detail: null, sessionId: null, spawnedPid: null };
+    installFetch();
+    const sheet = await prepareSubmit();
+    fireEvent.click(screen.getByTestId("create-submit"));
+    await advance(0);
+    const first = createBody(0).requestId as string;
+    expect(first).toMatch(/^[a-f0-9]{32}$/);
+    sheet.unmount();
+
+    // 重挂（如页面刷新）后同一目录再提交：复用同一 requestId
+    await prepareSubmit();
+    fireEvent.click(screen.getByTestId("create-submit"));
+    await advance(0);
+    expect(createBody(1).requestId).toBe(first);
+  });
+
+  it("Windows 窗口起窗按目录记 requestId：A 结果未知 → 提交 B → 回到 A 仍复用 A 的 ID", async () => {
+    routes.openCodePolicy = () =>
+      Response.json({
+        policy: "native_only",
+        platform: "windows",
+        createRoute: "legacy",
+      });
+    // A 结果未知（服务端已受理但手机仍在轮询）：点「取消跟踪」回表单模拟
+    // 「结果未知」后继续操作另一目录。
+    routes.status = { phase: "opening_terminal", detail: null, sessionId: null, spawnedPid: null };
+    installFetch();
+    await prepareSubmit();
+    fireEvent.click(screen.getByTestId("create-submit"));
+    await advance(0);
+    const idA = createBody(0).requestId as string;
+    expect(idA).toMatch(/^[a-f0-9]{32}$/);
+
+    // 结果未知 → 取消跟踪回表单，换 B 目录提交（B 拿到独立新 ID）。
+    fireEvent.click(screen.getByTestId("create-cancel"));
+    fireEvent.change(screen.getByTestId("create-manual-input"), {
+      target: { value: "/projects/beta" },
+    });
+    fireEvent.click(screen.getByTestId("create-submit"));
+    await advance(0);
+    const idB = createBody(1).requestId as string;
+    expect(idB).toMatch(/^[a-f0-9]{32}$/);
+    expect(idB).not.toBe(idA);
+
+    // 回到 A 目录重提：必须复用 A 的 requestId（服务端按 ID 去重，不再起窗）。
+    fireEvent.click(screen.getByTestId("create-cancel"));
+    fireEvent.change(screen.getByTestId("create-manual-input"), {
+      target: { value: nativeDirectory },
+    });
+    fireEvent.click(screen.getByTestId("create-submit"));
+    await advance(0);
+    expect(createBody(2).requestId).toBe(idA);
+  });
+
+  it("Windows 窗口起窗 localStorage 写失败：零创建 POST、保留已填输入并显示可见失败", async () => {
+    routes.openCodePolicy = () =>
+      Response.json({
+        policy: "native_only",
+        platform: "windows",
+        createRoute: "legacy",
+      });
+    installFetch();
+    await prepareSubmit();
+    fireEvent.change(screen.getByTestId("create-first-message"), {
+      target: { value: "存储不可用时也别发" },
+    });
+
+    // A/B 映射写入抛错（隐私模式/配额满）：未持久化就绝不能 POST——否则重开后
+    // 无法凭 requestId 核对本次起窗，用户再点会起第二个窗。
+    const setItem = vi.spyOn(Storage.prototype, "setItem").mockImplementation((key) => {
+      if (key === "tuvis.opencode.terminalCreatePending") {
+        throw new DOMException("QuotaExceededError", "QuotaExceededError");
+      }
+    });
+    try {
+      fireEvent.click(screen.getByTestId("create-submit"));
+      await advance(0);
+    } finally {
+      setItem.mockRestore();
+    }
+
+    expect(createPosts()).toEqual([]);
+    expect(screen.getByTestId("create-submit")).toBeInTheDocument();
+    expect(screen.getByTestId("create-error").textContent).toContain("创建请求失败");
+    // 已填输入原样保留（放宽存储后可直接重试，无需重填）
+    expect((screen.getByTestId("create-first-message") as HTMLInputElement).value).toBe(
+      "存储不可用时也别发"
+    );
+    expect((screen.getByTestId("create-manual-input") as HTMLInputElement).value).toBe(
+      nativeDirectory
+    );
+  });
+
+  it("Windows 窗口起窗 failed+retryableBeforeLaunch：清除该目录持久 ID，回表同目录再提生成新 ID", async () => {
+    routes.openCodePolicy = () =>
+      Response.json({
+        policy: "native_only",
+        platform: "windows",
+        createRoute: "legacy",
+      });
+    // 首拍：主机证明尚未起窗（可重试）→ 该目录的未知请求 ID 已无核对价值。
+    routes.status = {
+      phase: "failed",
+      detail: "终端启动失败",
+      sessionId: null,
+      spawnedPid: null,
+      retryableBeforeLaunch: true,
+    };
+    installFetch();
+    await prepareSubmit();
+    fireEvent.click(screen.getByTestId("create-submit"));
+    await advance(0);
+    const first = createBody(0).requestId as string;
+    expect(first).toMatch(/^[a-f0-9]{32}$/);
+
+    // 终态失败 → 返回重试 → 同目录再提交：必须生成新 requestId（旧 ID 已清除，
+    // 不复用已证明未起窗的请求，避免服务端把新尝试当成旧请求重放）。
+    fireEvent.click(screen.getByTestId("create-retry"));
+    fireEvent.click(screen.getByTestId("create-submit"));
+    await advance(0);
+    const second = createBody(1).requestId as string;
+    expect(second).toMatch(/^[a-f0-9]{32}$/);
+    expect(second).not.toBe(first);
+  });
+
+  it("Windows 窗口起窗 failed 缺 retryableBeforeLaunch：保留原 ID，回表同目录再提仍复用", async () => {
+    routes.openCodePolicy = () =>
+      Response.json({
+        policy: "native_only",
+        platform: "windows",
+        createRoute: "legacy",
+      });
+    // 失败但后端未证明「起窗前失败」：结果仍可能已起窗，必须保留原 ID 供核对，
+    // 同目录重提只能复用这一条（服务端按 ID 去重，不重新起窗）。
+    routes.status = {
+      phase: "failed",
+      detail: "无法确认是否已起窗",
+      sessionId: null,
+      spawnedPid: null,
+    };
+    installFetch();
+    await prepareSubmit();
+    fireEvent.click(screen.getByTestId("create-submit"));
+    await advance(0);
+    const first = createBody(0).requestId as string;
+    expect(first).toMatch(/^[a-f0-9]{32}$/);
+
+    fireEvent.click(screen.getByTestId("create-retry"));
+    fireEvent.click(screen.getByTestId("create-submit"));
+    await advance(0);
+    expect(createBody(1).requestId).toBe(first);
   });
 
   function createPosts() {

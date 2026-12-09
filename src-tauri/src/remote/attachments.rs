@@ -494,6 +494,403 @@ pub(super) fn write_attachment_with_cancellation(
     }
 }
 
+/// 原生逐窗上传发布前复核的拒绝原因（设备 / 本地库）。
+///
+/// 与 IO 失败分开：调用方需要把「设备确定无效」映射成 403，把「读不出设备
+/// 状态」映射成 500，不能互相冒充。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NativePublishRefusal {
+    /// 设备在写盘前或发布前被吊销 / 超出 TTL：不得留下任何可用副本。
+    DeviceRevoked,
+    /// 本地库读取失败：不冒充「设备无效」，按存储故障拒绝。
+    StoreUnavailable,
+}
+
+/// Windows 原生逐窗锚定写盘错误。
+#[derive(Debug)]
+pub enum NativeWriteError {
+    /// 文件系统失败（含锚定 / 重解析点 / 身份复核失败）。
+    Io(std::io::Error),
+    /// 发布前复核拒绝（设备吊销 / 本地库不可读）。
+    Refused(NativePublishRefusal),
+}
+
+impl std::fmt::Display for NativeWriteError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            NativeWriteError::Io(error) => write!(f, "native attachment io error: {error}"),
+            NativeWriteError::Refused(NativePublishRefusal::DeviceRevoked) => {
+                write!(f, "native attachment publish refused: device revoked")
+            }
+            NativeWriteError::Refused(NativePublishRefusal::StoreUnavailable) => {
+                write!(
+                    f,
+                    "native attachment publish refused: device store unavailable"
+                )
+            }
+        }
+    }
+}
+
+impl std::error::Error for NativeWriteError {}
+
+impl From<std::io::Error> for NativeWriteError {
+    fn from(error: std::io::Error) -> Self {
+        NativeWriteError::Io(error)
+    }
+}
+
+/// 项目根目录的**物理身份**：卷序列号 + NTFS 文件 id（同一打开句柄读出）。
+///
+/// 上传签发把它随授权对象身份一起携带；消费副本前以同一提取入口重新打开
+/// 项目根复核。目录被卷挂载/junction/目录替换成另一物理对象时，两个字段
+/// 必然不再相等，按 fail-closed 拒绝（上传不签发、消费不认领）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProjectRootIdentity {
+    /// `dwVolumeSerialNumber`，8 位小写十六进制。
+    pub volume_serial: String,
+    /// `nFileIndexHigh << 32 | nFileIndexLow`，16 位小写十六进制。
+    pub file_id: String,
+}
+
+/// 打开项目根目录并提取物理身份（**不跟随最终重解析点**；重解析点、
+/// 0/0 不可用身份一律拒绝）。签发与消费共用这一入口，口径不会漂移。
+///
+/// 返回的句柄在调用方存活期间以 `FILE_SHARE_READ | FILE_SHARE_WRITE`
+/// （不含 `FILE_SHARE_DELETE`）持有：根目录在句柄存活期间不能被改名/删除，
+/// 因此签发侧可在写入前后分别提取身份并比对，消费侧也能在读取副本前后
+/// 复核根未被替换。
+#[cfg(windows)]
+pub(crate) fn open_project_root(
+    path: &Path,
+) -> std::io::Result<(std::fs::File, ProjectRootIdentity)> {
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows::Win32::Storage::FileSystem::{
+        FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES,
+        FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_TRAVERSE, SYNCHRONIZE,
+    };
+    let directory = std::fs::OpenOptions::new()
+        .access_mode((FILE_TRAVERSE | FILE_READ_ATTRIBUTES | SYNCHRONIZE).0)
+        .share_mode((FILE_SHARE_READ | FILE_SHARE_WRITE).0)
+        .custom_flags((FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT).0)
+        .open(path)?;
+    let (volume_serial, file_id) = handle_identity(&directory)?;
+    Ok((
+        directory,
+        ProjectRootIdentity {
+            volume_serial: format!("{volume_serial:08x}"),
+            file_id: format!("{file_id:016x}"),
+        },
+    ))
+}
+
+/// 已锚定写入并发布的副本。
+///
+/// 持续持有**发布后的原写入句柄**（`create_staged` 带 `FILE_READ_DATA`）：签发前
+/// 的回读核验与回滚删除都在这条句柄上进行，绝不按路径重开——路径被移走或替换
+/// 不会留下残留副本，也不会误删替换后的对象。对象行签发（commit）之前 Drop 会
+/// 直接按句柄删除本次写入的副本。
+pub struct NativeAttachmentCopy {
+    path: PathBuf,
+    file: std::fs::File,
+    volume_serial: u32,
+    file_serial: u64,
+    /// 写入前后两次打开项目根复核得到的**同一份**根物理身份（卷序列号 +
+    /// 目录文件 id）。签发时随对象身份持久化，消费时按它复核根未被替换。
+    root_volume_serial: String,
+    root_file_id: String,
+    committed: bool,
+}
+
+impl NativeAttachmentCopy {
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// 发布后的原写入句柄（只读借用）：签发前在它上面先复核身份、再回读内容。
+    pub fn file(&self) -> &std::fs::File {
+        &self.file
+    }
+
+    /// 写入句柄读出的卷序列号（签发前在**同一句柄**上复核比对）。
+    pub fn volume_serial(&self) -> u32 {
+        self.volume_serial
+    }
+
+    /// 写入句柄读出的文件 id（NTFS file index；签发前在同一句柄上复核比对）。
+    pub fn file_serial(&self) -> u64 {
+        self.file_serial
+    }
+
+    /// 签发时锚定的项目根卷序列号（8 位小写十六进制）。
+    pub fn root_volume_serial(&self) -> &str {
+        &self.root_volume_serial
+    }
+
+    /// 签发时锚定的项目根文件 id（16 位小写十六进制）。
+    pub fn root_file_id(&self) -> &str {
+        &self.root_file_id
+    }
+
+    /// 对象行已提交：副本转为正式附件，不再回滚。
+    pub fn commit(&mut self) {
+        self.committed = true;
+    }
+}
+
+impl Drop for NativeAttachmentCopy {
+    fn drop(&mut self) {
+        if self.committed {
+            return;
+        }
+        if let Err(error) = delete_held_file(&self.file) {
+            log::warn!("native attachment copy rollback failed: {error}");
+        }
+    }
+}
+
+/// 从句柄读取卷序列号与文件 id（重解析点一律拒绝）。
+#[cfg(windows)]
+fn handle_identity(file: &std::fs::File) -> std::io::Result<(u32, u64)> {
+    use std::os::windows::io::AsRawHandle;
+    use windows::Win32::Foundation::HANDLE;
+    use windows::Win32::Storage::FileSystem::{
+        GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_REPARSE_POINT,
+    };
+    let mut info = BY_HANDLE_FILE_INFORMATION::default();
+    // SAFETY: 活句柄；该 API 只写其输出结构。
+    unsafe { GetFileInformationByHandle(HANDLE(file.as_raw_handle()), &mut info) }
+        .map_err(|error| std::io::Error::other(format!("GetFileInformationByHandle: {error}")))?;
+    if info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0 {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "attachment reparse point",
+        ));
+    }
+    let file_serial = (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow);
+    // 0 / 0 不是可核验身份（部分文件系统不提供 file id）：拒绝，绝不空串放行。
+    if info.dwVolumeSerialNumber == 0 || file_serial == 0 {
+        return Err(std::io::Error::other(
+            "attachment file identity unavailable",
+        ));
+    }
+    Ok((info.dwVolumeSerialNumber, file_serial))
+}
+
+/// 会话附件目录的卷序列号 / 文件 id：以 `FILE_FLAG_OPEN_REPARSE_POINT` 打开，
+/// 重解析点直接拒绝。
+#[cfg(windows)]
+fn session_directory_identity(project: &Path, session_id: &str) -> std::io::Result<(u32, u64)> {
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows::Win32::Storage::FileSystem::{
+        FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES,
+        FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_TRAVERSE, SYNCHRONIZE,
+    };
+    let directory = std::fs::OpenOptions::new()
+        .access_mode((FILE_TRAVERSE | FILE_READ_ATTRIBUTES | SYNCHRONIZE).0)
+        .share_mode((FILE_SHARE_READ | FILE_SHARE_WRITE).0)
+        .custom_flags((FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT).0)
+        .open(attachment_dir(project, session_id))?;
+    handle_identity(&directory)
+}
+
+/// 用持有的发布后句柄删除副本（best-effort；不按路径重开——路径已移走或
+/// 替换都不影响删除，也绝不触碰别的对象）。
+#[cfg(windows)]
+fn delete_held_file(file: &std::fs::File) -> std::io::Result<()> {
+    use std::os::windows::io::AsRawHandle;
+    use windows::Win32::Foundation::HANDLE;
+    use windows::Win32::Storage::FileSystem::{
+        FileDispositionInfo, SetFileInformationByHandle, FILE_DISPOSITION_INFO,
+    };
+    let disposition = FILE_DISPOSITION_INFO { DeleteFile: true };
+    // SAFETY: 写入句柄带 DELETE 访问；记录大小与 C 结构一致。
+    unsafe {
+        SetFileInformationByHandle(
+            HANDLE(file.as_raw_handle()),
+            FileDispositionInfo,
+            (&raw const disposition).cast(),
+            std::mem::size_of::<FILE_DISPOSITION_INFO>() as u32,
+        )
+    }
+    .map_err(|_| std::io::Error::last_os_error())
+}
+
+/// 非 Windows：逐窗原生上传只在 Windows 签发（写函数恒拒绝，副本结构不会被
+/// 构造）；保持零删除而不是按路径盲删。
+#[cfg(not(windows))]
+fn delete_held_file(_file: &std::fs::File) -> std::io::Result<()> {
+    Ok(())
+}
+
+/// Windows 原生逐窗上传的**锚定落盘**（仅此路径使用；legacy `write_attachment`
+/// 语义不变）。
+///
+/// 锚定链：
+/// 1. 起点必须是**已验证身份**的 canonical 项目目录（`identity.directory` 由
+///    逐窗队列身份给出）——先 `canonicalize` 并逐字比对，非 canonical 一律拒绝；
+/// 2. 从项目根开始，`.tuvis-attachments` / `.staging` / `<session>` 逐级以
+///    `FILE_FLAG_OPEN_REPARSE_POINT`（Win32 `CreateFileW` / `NtCreateFile`）打开
+///    并**持有句柄**；任一级是重解析点即拒绝，创建也走父目录句柄相对路径；
+/// 3. 正文写入 `.staging` 的独占文件句柄；发布前执行 `before_publish` 复核
+///    （设备吊销 / 库不可读 → 拒绝，暂存副本随 `Staged` 清理，正式文件从未出现）；
+/// 4. 发布 = 以 **pinned 会话目录句柄**为 `RootDirectory` 的原子不覆盖改名；
+/// 5. 文件创建后再次重开并复核目录句柄（卷序列号 + 文件 id），并从**写入句柄**
+///    读卷序列号 / 文件 id，与会话目录卷序列号互证——路径字符串不承担内容证明；
+/// 6. 返回的守卫**持续持有发布后的原写入句柄**（不按路径重开）：签发前的回读
+///    核验与回滚删除都在这条句柄上完成，路径被移走/替换不会留下残留副本。
+///
+/// 失败路径：发布前失败只清暂存；发布后失败用写入句柄立即删除正式副本。
+#[cfg(windows)]
+pub fn write_native_window_attachment(
+    cwd: &Path,
+    session_id: &str,
+    raw_name: &str,
+    bytes: &[u8],
+    before_publish: &(dyn Fn() -> Result<(), NativePublishRefusal> + Send + Sync),
+) -> Result<NativeAttachmentCopy, NativeWriteError> {
+    use std::io::{Error, ErrorKind, Write};
+    use std::path::Component;
+
+    if !matches!(
+        Path::new(session_id)
+            .components()
+            .collect::<Vec<_>>()
+            .as_slice(),
+        [Component::Normal(_)]
+    ) || session_id.contains('\\')
+        || session_id.contains("..")
+        || session_id.chars().any(char::is_whitespace)
+    {
+        return Err(NativeWriteError::Io(Error::new(
+            ErrorKind::InvalidInput,
+            "invalid session id",
+        )));
+    }
+    // 锚定起点 = 已验证身份的项目目录。路径字符串只是形态前置（canonical 且
+    // 指向现存目录）；写入证明由下方持有的目录句柄与卷/文件 id 复核承担。
+    let project = std::fs::canonicalize(cwd).map_err(NativeWriteError::Io)?;
+    if project != cwd || !project.is_dir() {
+        return Err(NativeWriteError::Io(Error::new(
+            ErrorKind::PermissionDenied,
+            "attachment project directory is not canonical",
+        )));
+    }
+    // 项目根物理身份：打开即持有根句柄（不含 share-delete），在整段写入/发布
+    // 期间钉住根目录；发布后再开一次比对，任何改名/替换/卷挂载换根都拒绝。
+    let (_root_handle, root_identity) =
+        open_project_root(&project).map_err(NativeWriteError::Io)?;
+    // 逐级打开并持有：open() 内部已按「重开路径组件 + 卷序列号/文件 id 比对」
+    // 复核（anchored::Directories::verify）。
+    let directories =
+        anchored::Directories::open(&project, session_id).map_err(NativeWriteError::Io)?;
+    let mut staged = directories.stage().map_err(NativeWriteError::Io)?;
+    staged.file.write_all(bytes).map_err(NativeWriteError::Io)?;
+    // 发布前复核：拒绝时暂存副本由 Staged::drop 删除，正式文件从未出现。
+    before_publish().map_err(NativeWriteError::Refused)?;
+    let base = sanitize_file_name(raw_name);
+    let mut published = None;
+    for n in 0..=u32::MAX {
+        let name = target_name(&base, n);
+        // 发布临界区前再复核目录句柄：校验之后路径变化无法改变改名目标
+        // （改名以 pinned 会话目录句柄为 RootDirectory）。
+        directories.verify().map_err(NativeWriteError::Io)?;
+        match staged.publish(&name) {
+            Ok(()) => {
+                published = Some(name);
+                break;
+            }
+            Err(error) if error.kind() == ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(NativeWriteError::Io(error)),
+        }
+    }
+    let Some(name) = published else {
+        return Err(NativeWriteError::Io(Error::new(
+            ErrorKind::AlreadyExists,
+            "attachment names exhausted",
+        )));
+    };
+    // 文件创建后的父目录 / 文件身份复核。任何一步不符：用写入句柄立即尽力
+    // 删除本次正式副本（守卫尚未生成）。
+    let verified = (|| -> std::io::Result<(u32, u64)> {
+        directories.verify()?;
+        // 发布后再开一次项目根：物理身份（卷序列号 + 目录文件 id）必须与签发
+        // 开始时逐字相同。根句柄在整个写入期间已钉住原根（不含 share-delete），
+        // 这里再按路径复核，覆盖「目录被卷挂载/目录替换」的目录级 TOCTOU。
+        let (_reopened_root, reopened) = open_project_root(&project).map_err(|_| {
+            std::io::Error::new(
+                ErrorKind::PermissionDenied,
+                "project root changed during attachment publish",
+            )
+        })?;
+        if reopened != root_identity {
+            return Err(std::io::Error::new(
+                ErrorKind::PermissionDenied,
+                "project root changed during attachment publish",
+            ));
+        }
+        let (volume_serial, file_serial) = handle_identity(&staged.file)?;
+        let (directory_volume, _) = session_directory_identity(&project, session_id)?;
+        if volume_serial != directory_volume {
+            return Err(std::io::Error::new(
+                ErrorKind::PermissionDenied,
+                "attachment was not written on the project volume",
+            ));
+        }
+        Ok((volume_serial, file_serial))
+    })();
+    let (volume_serial, file_serial) = match verified {
+        Ok(identity) => identity,
+        Err(error) => {
+            if let Err(cleanup) = delete_held_file(&staged.file) {
+                log::warn!("native attachment publish rollback failed: {cleanup}");
+            }
+            return Err(NativeWriteError::Io(error));
+        }
+    };
+    // 把发布后的**原写入句柄**移交给回滚守卫：Staged::drop 仍会关闭一个句柄，
+    // 因此原地放同一对象的副本占位（发布后暂存名已不存在，Drop 清理无工作）。
+    // 守卫后续的读回与删除都走这条原句柄，不按路径重开。
+    let placeholder = match staged.file.try_clone() {
+        Ok(file) => file,
+        Err(error) => {
+            if let Err(cleanup) = delete_held_file(&staged.file) {
+                log::warn!("native attachment publish rollback failed: {cleanup}");
+            }
+            return Err(NativeWriteError::Io(error));
+        }
+    };
+    let file = std::mem::replace(&mut staged.file, placeholder);
+    Ok(NativeAttachmentCopy {
+        path: attachment_dir(&project, session_id).join(name),
+        file,
+        volume_serial,
+        file_serial,
+        root_volume_serial: root_identity.volume_serial,
+        root_file_id: root_identity.file_id,
+        committed: false,
+    })
+}
+
+/// 非 Windows：逐窗原生上传没有签发面（逐窗身份在其他平台一律受控拒绝），
+/// 保持受控失败，绝不回落到普通路径写盘。
+#[cfg(not(windows))]
+pub fn write_native_window_attachment(
+    _cwd: &Path,
+    _session_id: &str,
+    _raw_name: &str,
+    _bytes: &[u8],
+    before_publish: &(dyn Fn() -> Result<(), NativePublishRefusal> + Send + Sync),
+) -> Result<NativeAttachmentCopy, NativeWriteError> {
+    // 先走同一复核回调（与 Windows 路径同口径：拒绝永远先于任何写盘）；
+    // 平台不支持本身按 IO 失败上报，绝不回落到普通路径。
+    before_publish().map_err(NativeWriteError::Refused)?;
+    Err(NativeWriteError::Io(std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        "windowed native attachments require Windows",
+    )))
+}
+
 fn legacy_directory(root: &Path, session_id: &str) -> Result<PathBuf, AttachmentWriteError> {
     use std::io::{Error, ErrorKind};
     let attachments = root.join(ATTACHMENT_DIR_NAME);

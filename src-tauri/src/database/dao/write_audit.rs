@@ -72,11 +72,16 @@ pub fn record_conn_checked(
     summary: &str,
     result: &str,
 ) -> rusqlite::Result<()> {
-    conn.execute(
+    let changed = conn.execute(
         "INSERT INTO write_audit (ts, device_id, device_name, agent_type, session_id, channel, action, summary, result) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
         params![ts, device_id, device_name, agent_type, session_id, channel, action, summary, result],
-    )
-    .map(|_| ())
+    )?;
+    // Task 7a：结算事务内的审计必须恰好落地一行。RAISE(IGNORE) 等 0 行与 SQL 错误
+    // 同语义返回 Err，由调用方回滚业务结算、保留认领 token，绝不发成功事件。
+    if changed != 1 {
+        return Err(rusqlite::Error::InvalidQuery);
+    }
+    Ok(())
 }
 
 /// 最近 limit 条审计，最新在前（id 单调递增，按 id 倒序）

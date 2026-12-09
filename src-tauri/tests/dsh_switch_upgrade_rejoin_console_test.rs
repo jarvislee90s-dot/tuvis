@@ -393,6 +393,7 @@ fn remote_state_for(
     let authority_for_source = authority.to_owned();
     let epoch_for_source = epoch.to_owned();
     let state = Arc::new(RemoteState {
+        board_snapshot_source: None,
         opencode_native: std::sync::Arc::new(
             multi_agents_manager_lib::services::opencode_native::NativeHub::new(
                 multi_agents_manager_lib::remote::pairing::DeviceStore::memory(),

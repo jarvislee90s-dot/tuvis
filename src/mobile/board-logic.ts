@@ -202,6 +202,49 @@ export function formatTransition(ev: TransitionEvent): string {
   return `${tool} · ${ev.projectName} · ${from} → ${to}${preview}`;
 }
 
+/** 看板行过滤（Task 7 B2 兼容）：**不按 SID 记「见过窗口」**。
+ *
+ *  原生窗口归属由后端按 (会话, pid, 进程代际) 判定并投影成带 `windowIdentity` 的
+ *  逐窗卡；前端只负责「同一进程代际的裸行让位给带身份的卡」，其余 OpenCode 行
+ *  （未装观察器 / 原生关闭 / 同 SID 的新终端 / pid 复用的新进程）原样保留。 */
+// undefined = 字段确实缺席；null = 已提供但无法无损核验。
+export function windowGeneration(value: {
+  windowCreation?: number;
+  windowCreationKey?: string;
+}): string | null | undefined {
+  if (value.windowCreationKey !== undefined) {
+    const key = value.windowCreationKey;
+    return typeof key === "string" &&
+      /^(0|[1-9]\d*)$/.test(key) &&
+      (key.length < 20 || (key.length === 20 && key <= "18446744073709551615"))
+      ? key
+      : null;
+  }
+  if (value.windowCreation === undefined) return undefined;
+  return Number.isSafeInteger(value.windowCreation) && value.windowCreation >= 0
+    ? String(value.windowCreation)
+    : null;
+}
+
+export function filterBoardSessions(sessions: Session[]): Session[] {
+  const nativeGenerations = new Set(
+    sessions
+      .filter(
+        (s) =>
+          s.agentType === "opencode" &&
+          s.windowIdentity !== undefined &&
+          typeof windowGeneration(s) === "string"
+      )
+      .map((s) => JSON.stringify([s.id, s.pid, windowGeneration(s)]))
+  );
+  return sessions.filter(
+    (session) =>
+      session.agentType !== "opencode" ||
+      session.windowIdentity !== undefined ||
+      !nativeGenerations.has(JSON.stringify([session.id, session.pid, windowGeneration(session)]))
+  );
+}
+
 /** 把跃迁事件应用到会话列表（M3 Task 6 看板卡随 SSE 实时变化）。
  *  **不是去重**（去重唯一来源在服务端 watcher，铁律 4）——这是「已去重的边沿事件」的
  *  展示层应用：命中 (agentType, id) 时更新该卡的 status/lastMessage（键口径同 watcher
@@ -211,6 +254,28 @@ export function formatTransition(ev: TransitionEvent): string {
 export function applyTransition(sessions: Session[], ev: TransitionEvent): Session[] {
   // 未知状态串（wire 损坏）不写入：否则卡片状态点取色会渲染出 undefined 类名
   if ((STATUS_PRIORITY as Record<string, number | undefined>)[ev.to] === undefined) return sessions;
+  // 服务端冻结的 (pid, FILETIME) 是 OpenCode 唯一可用代际证据。窗口卡本身
+  // 不带 watcher 事件可匹配的 opaque identity，统一在 findIndex 处排除。
+  // 同 SID 同 PID 但冻结创建时刻不同的裸卡属于新代际，不能被旧事件更新。
+  // 有冻结身份时必须同时匹配 pid 与 FILETIME；其它工具和旧事件保留原行为。
+  const matchesFrozenGeneration = (session: Session): boolean => {
+    if (ev.agentType !== "opencode") return true;
+    const eventGeneration = windowGeneration(ev);
+    const rowGeneration = windowGeneration(session);
+    if (eventGeneration === null || rowGeneration === null) return false;
+    if (eventGeneration === undefined || rowGeneration === undefined) {
+      if (eventGeneration !== undefined || rowGeneration !== undefined) return false;
+      const candidates = sessions.filter(
+        (row) => row.agentType === "opencode" && row.id === ev.sessionId
+      );
+      return (
+        candidates.length === 1 &&
+        session.windowIdentity === undefined &&
+        (ev.pid === undefined || session.pid === ev.pid)
+      );
+    }
+    return ev.pid !== undefined && session.pid === ev.pid && rowGeneration === eventGeneration;
+  };
   // H04 审查 I4② / 修复轮 2 N2：实例归属**严格相等**才套用——任一侧缺失都不是
   // 通配：带实例 A 的迟到事件不得覆盖未核验（无实例）卡，无实例事件不得覆盖已
   // 绑定 B 的卡（与 watcher 把 None/Some(A) 视为不同身份同口径）。双方均缺席
@@ -219,6 +284,9 @@ export function applyTransition(sessions: Session[], ev: TransitionEvent): Sessi
     (s) =>
       s.agentType === ev.agentType &&
       s.id === ev.sessionId &&
+      matchesFrozenGeneration(s) &&
+      // 旧 watcher 的裸会话跃迁不能归入已核验的 OpenCode 窗口，等全量快照对账。
+      s.windowIdentity === undefined &&
       // 双方均缺席 = 通配；其余情况要求严格相等（任一侧缺失 → 放弃套用）。
       (s.dshInstanceId === undefined && ev.dshInstanceId === undefined
         ? true

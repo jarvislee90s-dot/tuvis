@@ -22,6 +22,26 @@ use super::types::{NativeError, RuntimeKey};
 mod unix;
 #[cfg(unix)]
 pub use unix::BridgeRuntime;
+#[cfg(windows)]
+#[path = "bridge_windows.rs"]
+mod windows;
+/// 仅测试：受控的「桥释放未确认」注入（一次性）。
+#[cfg(all(windows, any(test, feature = "opencode-coordinator-tests")))]
+pub use windows::fail_next_release_for_tests;
+/// 生产停服用：受检回收本 Hub 本代遗留的未发布端点 owner。
+#[cfg(windows)]
+pub(crate) use windows::release_retired_for_owner;
+#[cfg(windows)]
+pub use windows::BridgeRuntime;
+/// 仅测试：未发布端点所有权与真实 bind 接缝（生产语义不变）。
+#[cfg(all(windows, any(test, feature = "opencode-coordinator-tests")))]
+#[allow(unused_imports)] // 测试代理按需消费；当前切片先保证编译无 warning。
+pub(crate) use windows::{
+    arm_pipe_bind_hold_for_tests, pending_endpoint_for_tests, pipe_bind_attempts_for_tests,
+    release_pending_checked_for_tests, PendingEndpointOwner, PipeBindHold,
+};
+#[cfg(windows)]
+pub(super) use windows::{BridgeConfirmError, WindowsBridgeConfirmation};
 
 /// 桥的文件布局。生产用 `~/.tuvis/opencode-bridge`；测试显式注入临时根。
 #[derive(Clone, Debug)]
@@ -82,14 +102,15 @@ pub struct BridgeStatus {
     pub incarnation: Option<String>,
     pub location: Option<String>,
     pub peer_pid: Option<u32>,
+    pub live_peer_count: usize,
     pub last_error: Option<String>,
 }
 
 /// Windows keeps its existing terminal compatibility path. The native bridge uses Unix peer identity.
-#[cfg(not(unix))]
+#[cfg(not(any(unix, windows)))]
 pub enum BridgeRuntime {}
 
-#[cfg(not(unix))]
+#[cfg(not(any(unix, windows)))]
 impl BridgeRuntime {
     pub async fn start(
         _paths: BridgePaths,
@@ -101,6 +122,12 @@ impl BridgeRuntime {
 
     pub async fn shutdown(&self) {
         match *self {}
+    }
+
+    /// 与 shutdown 同形的可报告释放结果；无系统后端的平台没有可等待句柄。
+    pub async fn shutdown_checked(&self) -> Result<(), String> {
+        self.shutdown().await;
+        Ok(())
     }
 
     pub fn is_stopped(&self) -> bool {

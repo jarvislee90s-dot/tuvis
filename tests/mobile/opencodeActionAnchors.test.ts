@@ -1,12 +1,14 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import {
+  anchor,
+  anchorGroup,
+  readStoredAnchors,
+  windowAnchor,
+} from "./opencodeActionAnchorFixtures";
 
 const session = "anchor-test-session";
 type AnchorModule = typeof import("@/mobile/opencodeActionAnchors");
 let anchors: AnchorModule;
-
-function anchor(actionId: string, at: number) {
-  return { actionId, kind: "answer" as const, targetId: `target-${actionId}`, at };
-}
 
 beforeEach(async () => {
   vi.resetModules();
@@ -20,45 +22,44 @@ afterEach(() => {
 });
 
 describe("OpenCode 动作恢复锚", () => {
-  it("合并内存和存储时按时间去重并只显示最新 20 项", () => {
-    const write = vi.spyOn(Storage.prototype, "setItem").mockImplementation(() => {
-      throw new DOMException("quota", "QuotaExceededError");
-    });
-    anchors.addActionAnchor(session, anchor("memory", 50), 50);
-    anchors.addActionAnchor(session, anchor("duplicate", 40), 40);
-    write.mockRestore();
-    const stored = Array.from({ length: 21 }, (_, i) => anchor(`stored-${i}`, i + 1));
+  it("合并未满额的内存和存储锚时按时间去重", () => {
+    expect(anchors.addActionAnchor(session, anchor("memory", 50), 50)).toBe(true);
+    expect(anchors.addActionAnchor(session, anchor("duplicate", 40), 40)).toBe(true);
+    const stored = anchorGroup("stored", 1, 18);
     sessionStorage.setItem(
       anchors.actionAnchorStorageKey(session),
-      JSON.stringify([anchor("duplicate", 5), ...stored.reverse()])
+      JSON.stringify([anchor("duplicate", 5), ...stored.slice().reverse()])
     );
 
     expect(anchors.readActionAnchors(session)).toEqual([
-      ...Array.from({ length: 18 }, (_, i) => anchor(`stored-${i + 3}`, i + 4)),
+      ...stored,
       anchor("duplicate", 40),
       anchor("memory", 50),
     ]);
   });
 
-  it("写入时持久化合并后按时间去重的最新 20 项", () => {
+  it("存储中的未决锚超过限额时拒绝新增并保留存储", () => {
+    const seeded = anchorGroup("stored", 1, 21).reverse();
+    sessionStorage.setItem(anchors.actionAnchorStorageKey(session), JSON.stringify(seeded));
+
+    expect(anchors.addActionAnchor(session, anchor("new", 50), 50)).toBe(false);
+
+    expect(readStoredAnchors(anchors.actionAnchorStorageKey(session))).toEqual(seeded);
+  });
+
+  it("存储失败返回 false 且后续跨窗口写入不会持久化失败的锚", () => {
+    const existing = windowAnchor("existing", 1, "window-a");
+    expect(anchors.addActionAnchor(session, existing, 1)).toBe(true);
     const write = vi.spyOn(Storage.prototype, "setItem").mockImplementation(() => {
       throw new DOMException("quota", "QuotaExceededError");
     });
-    anchors.addActionAnchor(session, anchor("memory", 40), 40);
+    expect(anchors.addActionAnchor(session, windowAnchor("failed", 2, "window-a"), 2)).toBe(false);
     write.mockRestore();
-    const stored = Array.from({ length: 21 }, (_, i) => anchor(`stored-${i}`, i + 1));
-    sessionStorage.setItem(
-      anchors.actionAnchorStorageKey(session),
-      JSON.stringify(stored.reverse())
-    );
 
-    anchors.addActionAnchor(session, anchor("new", 50), 50);
-
-    expect(JSON.parse(sessionStorage.getItem(anchors.actionAnchorStorageKey(session))!)).toEqual([
-      ...Array.from({ length: 18 }, (_, i) => anchor(`stored-${i + 3}`, i + 4)),
-      anchor("memory", 40),
-      anchor("new", 50),
-    ]);
+    const other = windowAnchor("other", 3, "window-b");
+    expect(anchors.addActionAnchor(session, other, 3)).toBe(true);
+    expect(readStoredAnchors(anchors.actionAnchorStorageKey(session))).toEqual([existing, other]);
+    expect(anchors.hasUnresolvedAction(session, "answer", "target-failed", "binding")).toBe(false);
   });
 
   it.each(["{}", "null", '"invalid"'])("存储为非数组 %s 时仍显示内存恢复锚", (raw) => {
@@ -68,12 +69,8 @@ describe("OpenCode 动作恢复锚", () => {
     expect(anchors.readActionAnchors(session)).toEqual([anchor("memory", 10)]);
   });
 
-  it("删除仅存在内存中的锚时通知对应会话", () => {
-    const write = vi.spyOn(Storage.prototype, "setItem").mockImplementation(() => {
-      throw new DOMException("quota", "QuotaExceededError");
-    });
-    anchors.addActionAnchor(session, anchor("memory", 10), 10);
-    write.mockRestore();
+  it("删除仅存在内存中的已持久锚时通知对应会话", () => {
+    expect(anchors.addActionAnchor(session, anchor("memory", 10), 10)).toBe(true);
     sessionStorage.setItem(anchors.actionAnchorStorageKey(session), "[]");
     const events: string[] = [];
     const listener = (event: Event) =>
@@ -88,9 +85,44 @@ describe("OpenCode 动作恢复锚", () => {
     }
   });
 
+  it("同窗口已有 20 条未决锚时拒绝持久化第 21 条", () => {
+    for (const item of anchorGroup("action", 0, 20, "window-a")) {
+      expect(anchors.addActionAnchor(session, item, item.at)).toBe(true);
+    }
+
+    expect(anchors.addActionAnchor(session, windowAnchor("action-20", 20, "window-a"), 20)).toBe(
+      false
+    );
+  });
+
+  it("同窗口第 21 条未决锚不能淘汰已持久化的 20 条", () => {
+    const existing = anchorGroup("action", 0, 20, "window-a");
+    for (const item of existing) {
+      expect(anchors.addActionAnchor(session, item, item.at)).toBe(true);
+    }
+
+    anchors.addActionAnchor(session, windowAnchor("action-20", 20, "window-a"), 20);
+
+    expect(readStoredAnchors(anchors.actionAnchorStorageKey(session))).toEqual(existing);
+  });
+
+  it("一个窗口满额时其他窗口仍可独立持久化锚", () => {
+    const existing = anchorGroup("action", 0, 20, "window-a");
+    for (const item of existing) {
+      expect(anchors.addActionAnchor(session, item, item.at)).toBe(true);
+    }
+    const other = windowAnchor("other", 20, "window-b");
+
+    expect(anchors.addActionAnchor(session, other, other.at)).toBe(true);
+    expect(readStoredAnchors(anchors.actionAnchorStorageKey(session))).toEqual([
+      ...existing,
+      other,
+    ]);
+  });
+
   it("超过显示上限后最旧的内存动作仍保持未决锁", () => {
-    for (let i = 0; i < 21; i++) {
-      anchors.addActionAnchor(session, anchor(`action-${i}`, i), i);
+    for (const item of anchorGroup("action", 0, 21)) {
+      anchors.addActionAnchor(session, item, item.at);
     }
 
     expect(anchors.hasUnresolvedAction(session, "answer", "target-action-0", "binding")).toBe(true);

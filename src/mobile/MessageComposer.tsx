@@ -20,6 +20,20 @@
 //   与 3s 轮询仍以它驱动；单回执槽只保留最近一次发送的送达/中性/失败终态；
 // - 排队列 3s 轮询 /session-queue（unmount 清理定时器）；我方条目从队列消失
 //   （已被 flush 送达 / 他端撤回）→ 回执收敛留痕 + 行随权威列表移除；
+// - **普通队列投递结果未知（Task 7a）**：POST /session-send 或 /session-queue/jump
+//   返回 `{status:"unknown", itemId, error}` 时，按 itemId 渲染「投递结果未知，待
+//   核对」行——不是失败/排队/已送达，不提供重试，jump/edit/retract 全部禁用（动作
+//   可能已提交，任何重投都可能是双投）。没有合法 itemId（缺失/0/超安全整数）时
+//   不伪造行，只落中性 unknown 回执，但原提交仍按草稿指纹防重。
+//   后端为防裸 SID 泄露已撤回逐行 `deliveryState`：重挂后只有显式 `ready` 可操作，
+//   OpenCode/未知工具缺省或非法状态一律只读；旧 CLI 按架构师 D8 旧契约保持。
+//   本页内存登记只做即时反馈与合并兜底；轮询/旧快照缺字段/该条缺失/查询失败时
+//   一律保持未知（绝不降回可操作）；同一会话内一旦得知 unknown 即粘性只读，晚到
+//   的显式 `ready` 也不解除（当前 API 无修订号/原动作核对结果）。未知行只保留
+//   无正文待核对标记，不缓存 GET 返回的他设备正文。未知发送保留草稿（不假清），
+//   但「原样再按发送」被草稿指纹闸拦截；不同内容的独立动作**真正发出**后才解除
+//   旧锁（被审批/问答/存储检查拦截的候选草稿不解锁），不按全会话历史正文永久
+//   封禁同文；
 // - 插队/撤回失败对账（M9R P2-7）：忙时失败 / 网络异常先 fetchQueue 复核——条目
 //   仍在 pending → 恢复排队视图（刷新队位、按钮保留，可重试）；确认不在队 →
 //   中性收敛文案（gone chip，评审裁决：忙时失败的守卫方正是正在投递的 flush 循环，
@@ -57,7 +71,7 @@
 //   普通消息的屏读守卫不在本任务范围，见未覆盖面申报）。
 //   探针失败（网络异常）→ 按「不在场」放行（能力缺失不阻断，与后端
 //   `blocks_control_injection` 同裁决）；代价是弱网下退化为无分流，如实申报。
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { formatInvokeError } from "@/lib/invokeError";
 import i18n from "@/i18n";
 import type { ClipboardEvent as ReactClipboardEvent } from "react";
@@ -72,6 +86,7 @@ import {
   fetchQueue,
   fetchSendInfo,
   fetchSessionQuestion,
+  isPositiveQueueItemId,
   queueJump,
   queueRetract,
   questionAnswerErrorCopy,
@@ -157,8 +172,10 @@ interface MessageComposerProps {
    *  同页打断受理/恢复队列（队列暂停态可能翻转）与投影能力档位翻转（设置页
    *  关闭/重开自动适配）——事件驱动重拉，不做时刻轮询、不引 Tauri channel。 */
   refreshSendInfoSignal?: number;
-  /** 会话（本组件只消费 id；`agentType` 仅在「是否可能走原生路由」判定里用一下）。 */
-  session: { id: string; agentType?: string; dshInstanceId?: string };
+  /** 会话（本组件消费 id / agentType / dshInstanceId / windowIdentity）：agentType
+   *  用于原生路由判定与发送时的服务端会话消歧（随 session-send 上行），
+   *  instance/window 用于目标绑定与完整目标代际。 */
+  session: { id: string; agentType?: string; dshInstanceId?: string; windowIdentity?: string };
   /** H12：Desktop(App) 形态禁用终端审批/问答探针（App 发送期间零 TUI 请求）。 */
   disableTerminalProbes?: boolean;
   /** T05：页面共享停止控制器（SessionDetail 持有单例，composer/队列面板共用——
@@ -199,6 +216,13 @@ type Receipt =
     }
   | { kind: "failed"; error: string }
   | { kind: "gone"; message: string }
+  | {
+      /** Task 7a：普通队列投递结果未知但**没有可定位的条目身份**（itemId 缺失/
+       *  非正整数）。中性 chip 如实呈现「待核对」，无重试语义；正常路径的未知
+       *  按 itemId 落队列行（见 queueUnknown 行渲染），不走本回执。 */
+      kind: "unknown";
+      message: string;
+    }
   | {
       /** 丁T3 接入②：**被分流拦截**（终端卡片在场，本轮未发送）。与 failed 分列
        *  的理由：拦截不是失败——没有任何注入尝试、没有「可重试」语义（重按发送
@@ -253,8 +277,59 @@ type Receipt =
     }
   | null;
 
+/** 未知投递的草稿指纹（正文 + ready 附件路径）：仅用于识别「原样再按发送」的
+ *  重复风险。正文或附件任一变化即视为新的用户动作——不阻塞真正的新操作。 */
+function queueSendFingerprint(body: string, attachmentPaths: string[]): string {
+  return `${body}\u0000${[...attachmentPaths].sort().join("\u0000")}`;
+}
+
 /** 排队列 3s 轮询间隔（毫秒）：有排队项时刷新队位（与看板轮询同量级） */
 const QUEUE_POLL_MS = 3000;
+
+/** 旧 CLI 队列契约白名单（架构师 D8 裁决）：这些工具的 `/session-queue` 在
+ *  后端未提供逐行 `deliveryState` 时仍按历史契约可操作。OpenCode（原生路由）与
+ *  未知工具**不得**猜 ready——缺省/非法状态一律只读未知。后端为避免裸 SID 泄露
+ *  已撤回 `deliveryState`，可信范围接口就绪前，严格工具的重挂只能保守展示。 */
+const LEGACY_QUEUE_CONTRACT_TOOLS = new Set([
+  "claude",
+  "codex",
+  "dsh",
+  "openclaw",
+  "kimi",
+  "zcode",
+]);
+
+function hasLegacyQueueContract(agentType: string | undefined): boolean {
+  return agentType !== undefined && LEGACY_QUEUE_CONTRACT_TOOLS.has(agentType);
+}
+
+/** 旧终端注入路径中需要「同 SID 跨工具」消歧的工具范围（与后端
+ *  `inject/routing.rs::tool_gate` 的补集一致：claude/codex/opencode/kimi 是仅有的
+ *  可走终端注入工具；openclaw/zcode/workbuddy/dsh 被工具门挡在终端路径之外）。
+ *  **只在旧终端通道上**透传 agentType：DSH（dshInstanceId 实例绑定）、Codex
+ *  Desktop IPC（headless_codex_* 动作账本）等既有分支请求体必须保持原样；
+ *  未知工具不猜测、不上行。 */
+const LEGACY_TERMINAL_SEND_TOOLS = new Set(["claude", "codex", "opencode", "kimi"]);
+
+/** 逐行投递态归一：显式 ready/unknown 直接采信；缺省/非法值只在旧 CLI 契约下
+ *  按 D8 视为 ready，其余（OpenCode/未知工具）保守为 unknown。 */
+function queueDeliveryState(item: QueueItemView, legacyContract: boolean): "ready" | "unknown" {
+  if (item.deliveryState === "unknown") return "unknown";
+  if (item.deliveryState === "ready") return "ready";
+  return legacyContract ? "ready" : "unknown";
+}
+
+/** 未知行的最小标记：**不缓存正文**（GET 按裸 SID 仍可能返回他设备条目，
+ *  设备授权缺口在后端修复前不在客户端复制正文），只保留可定位 id 与只读态。 */
+function bodylessUnknownMarker(item: Pick<QueueItemView, "id">): QueueItemView {
+  return {
+    id: item.id,
+    content: "",
+    enqueuedAt: 0,
+    position: 0,
+    deliveryState: "unknown",
+  };
+}
 
 /** S3 前台统一预算的前台面（30 秒）：前端本地单调计时——从点击发送起算，到期
  *  强制结束转圈（不依赖服务端时钟同步）；此后按服务端动作 stage/核对结果呈现
@@ -434,6 +509,7 @@ function fallbackNotice(f: RouteFallback | null): string | null {
   return i18n.t("mobile.openCodeNative.route.declinedNotice", { reason });
 }
 
+// 仅保存摘要与动作身份；先淘汰最旧记录，避免旧动作越过较新的不同草稿。
 function digestDshSend(value: string): string {
   return Array.from(hash(new TextEncoder().encode(value)), (byte) =>
     byte.toString(16).padStart(2, "0")
@@ -461,6 +537,25 @@ export default function MessageComposer({
 }: MessageComposerProps) {
   // OpenCode 策略未知时保留原生入口，旧工具等待 send-info。
   const [sendInfo, setSendInfo] = useState<SendInfo | null>(null);
+  const [sendInfoScope, setSendInfoScope] = useState<string | null>(null);
+  const currentSendInfoScope = JSON.stringify([
+    session.id,
+    session.agentType ?? null,
+    session.dshInstanceId,
+    session.windowIdentity,
+  ]);
+  /** 完整目标身份（工具 + SID + 实例/窗口）：同 SID 跨工具/跨实例必须整体区分。
+   *  身份变化在布局阶段（DOM 提交后、浏览器事件/微任务之前）**同步**推进代际；
+   *  所有异步回写与 finally 收尾先校验自己发起时的代际，旧目标的迟到响应不得
+   *  污染或清理新目标。 */
+  const targetIdentity = JSON.stringify([
+    session.id,
+    session.agentType ?? null,
+    session.dshInstanceId ?? null,
+    session.windowIdentity ?? null,
+  ]);
+  /** 代际的权威值：身份切换时在布局阶段前移，异步闭包/事件入口只读它做归属校验。 */
+  const targetGenerationRef = useRef(0);
   const [infoReady, setInfoReady] = useState(false);
   const [localSendInfoTick, setLocalSendInfoTick] = useState(0);
   const sendInfoRequestRef = useRef(0);
@@ -470,15 +565,18 @@ export default function MessageComposer({
     route: 0,
     sessionId: session.id,
     instanceId: session.dshInstanceId,
+    windowIdentity: session.windowIdentity,
   });
   const [localText, setLocalText] = useState("");
   const text = draftText ?? localText;
   const setText = onDraftTextChange ?? setLocalText;
   /** 仅未退役且明确授权的 Windows 保留旧链；缺字段不能作为授权。 */
   const routing = sendInfo?.openCodeRouting;
+  const windowsReadOnly = routing?.platform === "windows" && routing.connection === "read_only";
   const nativeOnly =
     session.agentType === "opencode" &&
-    !(routing?.platform === "windows" && routing.policy === "legacy_compatible");
+    (session.windowIdentity !== undefined ||
+      !(routing?.platform === "windows" && routing.policy === "legacy_compatible"));
 
   /** 原生面板「交回旧路径」成功后的 send-info 重拉信号（路由以服务端为准） */
   const [routeReloadTick, setRouteReloadTick] = useState(0);
@@ -489,27 +587,35 @@ export default function MessageComposer({
   /** 「重新进入原生交互」的在途/失败态（成功则重拉 send-info，路由以服务端为准） */
   const [reentry, setReentry] = useState<"idle" | "pending" | "failed" | "unconfirmed">("idle");
   const [reentryBinding, setReentryBinding] = useState<{
-    sessionId: string;
+    /** 完整目标身份（SID+工具+实例/窗口）：同 SID 换实例/窗口后旧绑定不得沿用 */
+    targetIdentity: string;
     token: string;
     routeVersion: number;
   } | null>(null);
-  const reentryRequestRef = useRef<{ requestId: string; bindingToken: string } | null>(null);
+  const reentryRequestRef = useRef<{
+    requestId: string;
+    bindingToken: string;
+    windowIdentity?: string;
+  } | null>(null);
   const reentryBusyRef = useRef(false);
   const reentryEpochRef = useRef(0);
-  useEffect(() => {
+  // 布局阶段推进重入代际：目标切换的提交一完成就隔离旧目标在途回执（早于
+  // 被动 effect 与 Promise 微任务），同 SID 换实例/窗口同样适用。
+  useLayoutEffect(() => {
     reentryEpochRef.current += 1;
     reentryBusyRef.current = false;
     reentryRequestRef.current = null;
-    // 会话切换：旧会话在途重入的迟到回执已被 epoch 隔离；展示态也必须复位，
-    // 否则新会话的重入按钮被上一会话的 pending 卡死、失败/未确认提示跨会话遗留。
+    // 目标切换（含同 SID 换实例/窗口）：旧目标在途重入的迟到回执已被 epoch 隔离；
+    // 展示态也必须复位，否则新目标的按钮被上一目标的 pending 卡死、提示跨目标遗留。
     setReentry("idle");
     return () => {
       reentryEpochRef.current += 1;
     };
-  }, [session.id]);
+  }, [targetIdentity]);
   const fallenBack = routeFallback !== null && routeFallback.sessionId === session.id;
   const useLegacyRoute =
     !nativeOnly &&
+    !windowsReadOnly &&
     routing?.legacyAllowed === true &&
     !routing.nativeOwned &&
     (sendInfo?.interactionRoute !== "opencode_native" || fallenBack);
@@ -705,6 +811,114 @@ export default function MessageComposer({
    *  唯一条目时更会停摆轮询 → 用户重发 = 重复注入，本项目头号禁忌）。作废一份
    *  快照的代价 ≤ 3s 自愈，方向一律保守（同毫秒按更旧处理，用 <=） */
   const queueMutatedAtRef = useRef(0);
+  /** 本会话已知「投递结果未知」条目（id → **无正文**待核对标记）。**仅本页内存
+   *  乐观认知，不是跨刷新的持久证据**：后端为防裸 SID 泄露已撤回 `deliveryState`，
+   *  可信范围接口就绪前不能在重挂后假装恢复可操作。同一会话内一旦得知某条
+   *  unknown 就保持只读——旧并发快照/晚到的显式 ready 不得解除（当前 API 没有
+   *  修订号/原动作核对结果，无法证明 ready 快照晚于 unknown）；快照缺该字段、
+   *  该条缺失或查询失败时同样保持 unknown，绝不降回可操作。 */
+  const unknownQueueRef = useRef(new Map<number, QueueItemView>());
+  /** 最近一次「投递结果未知」提交的草稿指纹（null = 无待防重原提交）。只锁
+   *  「原样再按发送」；用户发起不同内容的独立动作时清除——不按全会话历史正文
+   *  永久封禁同文。无合法 itemId 的 unknown 同样登记指纹（不伪造行，但仍防重）。
+   *  **解除点在实际派发 sessionSend 之前**：被审批/问答/存储检查拦截的候选
+   *  草稿没有离开本端，不得解除原提交的防重。 */
+  const unknownDraftGuardRef = useRef<string | null>(null);
+  /** 「修改」确认出队后回填到输入框的队列条 {itemId, text}：若后续对账快照把
+   *  该条判为 unknown，且输入框仍是这份**未改动**的回填正文，立即清空——
+   *  unknown 原条目可能已投出，保留这份正文再发送会造成双投。用户已编辑出的
+   *  新稿不代清（不同内容 = 新的独立动作，由草稿指纹闸另行判断）。 */
+  const restoredEditRef = useRef<{ itemId: number; text: string } | null>(null);
+  /** 完整目标身份切换时的 UI 现场复位（代际已在渲染期同步推进）。旧闭包的迟到
+   *  回执由代际校验丢弃；这里只保证新目标从干净状态开始，且旧 finally 不会清理
+   *  新目标的状态。 */
+  const resetTargetRef = useRef(targetIdentity);
+  useLayoutEffect(() => {
+    if (resetTargetRef.current === targetIdentity) return;
+    resetTargetRef.current = targetIdentity;
+    codexActionIdRef.current = null;
+    codexActionPayloadRef.current = null;
+    codexRecoveryOwnerRef.current = null;
+    retriedFromRef.current = null;
+    // 同步推进代际（布局阶段，早于浏览器事件与微任务）；所有异步闭包在发起时
+    // 捕获该值、回写前比对权威 ref。UI 复位与代际前移同点完成。
+    targetGenerationRef.current += 1;
+    sendEpochRef.current += 1;
+    dshSendingRef.current = false;
+    if (deadlineTimerRef.current !== null) {
+      clearTimeout(deadlineTimerRef.current.timer);
+      deadlineTimerRef.current = null;
+    }
+    setSending(false);
+    setBusy(false);
+    setReceipt(null);
+    setQueueItems([]);
+    unknownQueueRef.current.clear();
+    unknownDraftGuardRef.current = null;
+    restoredEditRef.current = null;
+    queueMutatedAtRef.current = 0;
+    // 旧目标的在途附件上传：中断传输并清空 chip——旧会话的落盘路径/进度/完成
+    // 回调不得写入新目标的附件区（异步回写另有代际校验，这里是同步止血）。
+    for (const ctrl of uploadCtrlsRef.current.values()) ctrl.abort();
+    uploadCtrlsRef.current.clear();
+    uploadFirstSampleRef.current.clear();
+    setAttachments([]);
+    setNoCwd(false);
+  }, [targetIdentity]);
+  /** 队列快照合并（Task 7a 单点）——服务端逐行 `deliveryState` 与本地未知登记
+   *  的保守合并：
+   *  1. 显式 `unknown` 或（严格工具下）缺失/非法状态 → 只读未知；正文不落地，
+   *     仅保留无正文待核对标记（GET 裸 SID 设备授权缺口不在客户端复制正文）；
+   *  2. 本地已知未知 **永远保持只读**（同一会话内不因显式 ready/旧快照/缺字段
+   *     解除——当前 API 无修订号可证明快照更新）；
+   *  3. 快照缺该条 → 保留本地未知标记（空快照不是「已离队/已送达」证据）；
+   *  4. 其余条目按服务端快照展示。缺省/非法 `deliveryState` 只在旧 CLI 契约
+   *     （D8）下按 ready 兼容；OpenCode/未知工具一律不猜 ready。
+   *  注意：GET /session-queue 当前按裸 SID 返回多设备队列，尚未做原设备授权与
+   *  一致快照；本函数不把 deliveryState 的存在当作授权证明，仅用它禁止重投。 */
+  const mergeQueueSnapshot = useCallback(
+    (snapshot: QueueItemView[]): QueueItemView[] => {
+      const legacyContract = hasLegacyQueueContract(session.agentType);
+      const next: QueueItemView[] = [];
+      const seen = new Set<number>();
+      for (const item of snapshot) {
+        // 队列主键必须是正安全整数；畸形容器不落卡（也不能冒认其它条目）
+        if (!isPositiveQueueItemId(item.id)) continue;
+        seen.add(item.id);
+        if (queueDeliveryState(item, legacyContract) === "unknown") {
+          const marker = bodylessUnknownMarker(item);
+          unknownQueueRef.current.set(item.id, marker);
+          next.push(marker);
+          continue;
+        }
+        const localUnknown = unknownQueueRef.current.get(item.id);
+        if (localUnknown) {
+          // 本会话已知未知：即使本次快照显式 ready 也保持只读（晚到旧快照防御）；
+          // 只保留本地无正文标记，不把服务端正文再拉进内存
+          next.push({ ...localUnknown, deliveryState: "unknown" });
+          continue;
+        }
+        next.push(item);
+      }
+      // 快照缺失的本地未知行：保守保留（查询成功但为空 ≠ 已结算证据；查询失败
+      // 走 catch 分支，同样不清）
+      for (const [id, item] of unknownQueueRef.current) {
+        if (!seen.has(id)) next.push({ ...item, deliveryState: "unknown" });
+      }
+      return next;
+    },
+    [session.agentType]
+  );
+  /** 把一条队列项原子落为「未知」：登记无正文标记、前移认知时刻（作废旧在途
+   *  快照）、更新行并清掉可重试/已送达回执槽。非法 id 零副作用。 */
+  const markQueueItemUnknown = useCallback((item: QueueItemView) => {
+    if (!isPositiveQueueItemId(item.id)) return;
+    const marker = bodylessUnknownMarker(item);
+    unknownQueueRef.current.set(item.id, marker);
+    queueMutatedAtRef.current = Date.now();
+    setQueueItems((prev) => upsertQueueItem(prev, marker));
+    setReceipt(null);
+  }, []);
   /** codexQueued 回执最近一次设置/更换的时刻（2026-10-22 复审 Important-1，与
    *  queueMutatedAtRef 同款 I1 时序防御）：忙线程连发时新 receipt 以新 actionId
    *  原子换入，此前发起的 /codex/queue tick 快照必不含新锚——若放行会把「刚入队」
@@ -718,6 +932,22 @@ export default function MessageComposer({
    *  分钟级）。队列存储不携带该标志（后端仅影响入队决策，flush 循环对
    *  queueOnly 项与普通队列项同权） */
   const [queueOnlyNext, setQueueOnlyNext] = useState(false);
+  /** 对账/轮询快照把「修改」回填行判为 unknown：输入框若仍是那份**未改动**的
+   *  回填正文，立即清空——unknown 的原条目可能已投出，保留正文会诱导重发双投。
+   *  用户已编辑出的新稿不代清（不同内容 = 新的独立动作，由草稿指纹闸另行判断）。
+   *  本 effect 只看当前渲染的 queueItems/text，不做异步回写，故不需要代际。 */
+  useEffect(() => {
+    const restored = restoredEditRef.current;
+    if (restored === null) return;
+    const item = queueItems.find((row) => row.id === restored.itemId);
+    if (item === undefined || item.deliveryState !== "unknown") return;
+    restoredEditRef.current = null;
+    if (text !== restored.text) return;
+    // 回填正文被撤下：这次「修改再发」的入队意图也一并作废，避免用户随后
+    // 手打的新草稿被 queueOnly 标志强制入队。
+    setQueueOnlyNext(false);
+    clearTextAtVersion(draftTextRevision ?? textVersionRef.current);
+  }, [queueItems, text, draftTextRevision, clearTextAtVersion]);
   /** 终端卡片在场态（丁T3 接入②）：挂载/换会话拉一次 + **发送时刻复探**（快照会
    *  陈旧——对话框可能在挂载之后才出现，而复探是发送前的最后一道前端闸）。
    *  探针失败 = 不在场（能力缺失不阻断，与后端同裁决；见文件头注释）。 */
@@ -783,7 +1013,7 @@ export default function MessageComposer({
     }
     const generation = routingGeneration.current;
     const request = ++sendInfoRequestRef.current;
-    fetchSendInfo(session.id, session.dshInstanceId)
+    fetchSendInfo(session.id, session.dshInstanceId, session.windowIdentity)
       .then((info) => {
         if (
           !alive ||
@@ -792,6 +1022,14 @@ export default function MessageComposer({
         )
           return;
         setSendInfo(info);
+        setSendInfoScope(
+          JSON.stringify([
+            session.id,
+            session.agentType ?? null,
+            session.dshInstanceId,
+            session.windowIdentity,
+          ])
+        );
         setInfoReady(info !== null);
         // S5：静态门结论上报（能力横幅的「可尝试」唯一来源）
         if (info !== null) {
@@ -812,7 +1050,14 @@ export default function MessageComposer({
     return () => {
       alive = false;
     };
-  }, [session.id, session.dshInstanceId, session.agentType, onSendGate, onInteractionRoute]);
+  }, [
+    session.id,
+    session.dshInstanceId,
+    session.windowIdentity,
+    session.agentType,
+    onSendGate,
+    onInteractionRoute,
+  ]);
 
   // F8：外部信号（同页打断受理 / 恢复队列 / 投影能力档位翻转）→ 事件驱动重拉
   // send-info（队列暂停态、静态门结论都可能已变）。失败静默——下一次信号或重挂
@@ -822,13 +1067,16 @@ export default function MessageComposer({
   useEffect(() => {
     const previous = seenSendInfoSignalsRef.current;
     const targetChanged =
-      previous.sessionId !== session.id || previous.instanceId !== session.dshInstanceId;
+      previous.sessionId !== session.id ||
+      previous.instanceId !== session.dshInstanceId ||
+      previous.windowIdentity !== session.windowIdentity;
     seenSendInfoSignalsRef.current = {
       external: refreshSendInfoSignal,
       local: localSendInfoTick,
       route: routeReloadTick,
       sessionId: session.id,
       instanceId: session.dshInstanceId,
+      windowIdentity: session.windowIdentity,
     };
     if (
       targetChanged ||
@@ -840,7 +1088,7 @@ export default function MessageComposer({
     let alive = true;
     const generation = routingGeneration.current;
     const request = ++sendInfoRequestRef.current;
-    fetchSendInfo(session.id, session.dshInstanceId)
+    fetchSendInfo(session.id, session.dshInstanceId, session.windowIdentity)
       .then((info) => {
         if (
           !alive ||
@@ -850,6 +1098,14 @@ export default function MessageComposer({
         )
           return;
         setSendInfo(info);
+        setSendInfoScope(
+          JSON.stringify([
+            session.id,
+            session.agentType ?? null,
+            session.dshInstanceId,
+            session.windowIdentity,
+          ])
+        );
         setInfoReady(true);
         onSendGate?.(sendGateAttemptable(info));
       })
@@ -865,10 +1121,15 @@ export default function MessageComposer({
     localSendInfoTick,
     session.dshInstanceId,
     session.id,
+    session.windowIdentity,
     session.agentType,
     onSendGate,
     onInteractionRoute,
   ]);
+
+  // Task 7a：完整身份切换的未知登记/防重指纹复位由上方 useLayoutEffect 统一
+  // 负责（SID 单独变化只是完整身份变化的一种）。后端撤回 deliveryState 后，重挂
+  // 不再假装能持久恢复可操作；严格工具缺状态即只读。
 
   // D8：挂载/换会话拉一次完整队列——进入会话即见既有队列（桌面端/他端排的队也要
   // 能看到）；换会话先清列表防串台。拉取失败静默（列表留空），排队回执在场的 3s
@@ -878,10 +1139,13 @@ export default function MessageComposer({
     // 「未知路由就先打一发旧请求」会在原生会话上留下无意义的旧链路流量。
     if (nativeRoute || waitForRoute) return;
     let alive = true;
+    const myTargetGeneration = targetGenerationRef.current;
     setQueueItems([]);
     fetchQueue(session.id)
       .then((items) => {
-        if (alive) setQueueItems(items);
+        if (!alive) return;
+        if (targetGenerationRef.current !== myTargetGeneration) return;
+        setQueueItems(mergeQueueSnapshot(items));
       })
       .catch(() => {
         /* 挂载拉取失败静默：留空待轮询/复核自愈 */
@@ -889,7 +1153,7 @@ export default function MessageComposer({
     return () => {
       alive = false;
     };
-  }, [session.id, nativeRoute, waitForRoute]);
+  }, [targetIdentity, session.id, nativeRoute, waitForRoute, mergeQueueSnapshot]);
 
   // 丁T3 接入②：挂载/换会话探一次卡片在场（placeholder 分流的数据源）。
   // 成本申报：本组件因此每次挂载/换会话多打**两发** GET（/session-approve-options
@@ -926,13 +1190,18 @@ export default function MessageComposer({
     // 一律作废（旧会话的行不得经无条件 setQueueItems 落入新会话，与挂载 effect
     // 的 alive 守卫同款）
     let alive = true;
+    const myTargetGeneration = targetGenerationRef.current;
     const iv = setInterval(() => {
       // I1：先记快照发起时刻，再发 GET——响应到货时与本地认知翻转时刻比对
       const issuedAt = Date.now();
       void fetchQueue(session.id)
-        .then((items) => {
+        .then((snapshot) => {
           if (!alive) return; // I2：换会话/停轮询后的在途响应作废
+          if (targetGenerationRef.current !== myTargetGeneration) return; // Task 7a：旧目标快照不得回写
           if (issuedAt <= queueMutatedAtRef.current) return; // I1/M1：早于本地认知翻转的旧快照整份作废（防御见 ref 声明处）
+          // Task 7a：未知登记与快照逐行 deliveryState 在单点合并；本地已知未知
+          // 的行即使快照缺失/旧字段/显式 ready 也保持只读
+          const items = mergeQueueSnapshot(snapshot);
           setQueueItems(items);
           setReceipt((prev) => {
             if (prev?.kind !== "queued") return prev;
@@ -942,6 +1211,10 @@ export default function MessageComposer({
               // 是静默 return null，用户实测困惑；队列会话级共享、无归属标记，
               // 移动端分不清谁触发，故落中性提示留痕）；行随权威列表一并移除
               return { kind: "gone", message: GONE_POLL_CONSUMED_MESSAGE };
+            }
+            if (mine.deliveryState === "unknown" || unknownQueueRef.current.has(mine.id)) {
+              // Task 7a：持久/本页证据为未知 → 不再用 queued 回执驱动可操作视图
+              return null;
             }
             return mine.position === prev.position
               ? prev
@@ -959,7 +1232,7 @@ export default function MessageComposer({
       alive = false;
       clearInterval(iv);
     };
-  }, [queueTracked, session.id, nativeRoute]);
+  }, [queueTracked, targetIdentity, session.id, nativeRoute, mergeQueueSnapshot]);
 
   // codexQueued 回执收敛（2026-10-22 B1）：通用 session-queue 不含 codex 动作，
   // 该 chip 的权威真值在 /codex/queue——单独按 actionId 对齐该视图。动作离开
@@ -1055,10 +1328,34 @@ export default function MessageComposer({
     if (attachments.some((a) => a.status === "uploading")) return; // 上传中禁发（防消息先于落盘）
     const dshChannel = sendInfo.channels?.includes("dsh_desktop") ?? false;
     if (dshChannel && dshSendingRef.current) return;
+    // Task 7a：未知投递的草稿防重——只锁「最近一次 unknown 的原样再按发送」。
+    // 指纹不同 = 候选的新独立动作，但**尚未真正发出**（审批/问答/存储检查都可能
+    // 拦截）前不得解除旧锁：否则「A 结果未知 → 起草 B 被审批拦截 → 再发 A」
+    // 会绕过防重造成第二次 POST。解除动作延迟到探针通过、真正调用 sessionSend
+    // 之前（见下方 replacesUnknownGuard）；无合法 itemId 的 unknown 同样登记
+    // 指纹（不伪造行，但原提交仍防重）。
+    const draftFingerprint = queueSendFingerprint(
+      text,
+      attachments.filter((a) => a.status === "ready" && a.path).map((a) => a.path as string)
+    );
+    const legacyQueueChannel =
+      !dshChannel && !(sendInfo.channels?.some((c) => c.startsWith("headless_codex_")) ?? false);
+    const replacesUnknownGuard =
+      legacyQueueChannel &&
+      unknownDraftGuardRef.current !== null &&
+      unknownDraftGuardRef.current !== draftFingerprint;
+    if (legacyQueueChannel && unknownDraftGuardRef.current === draftFingerprint) {
+      setReceipt({ kind: "unknown", message: "mobile.composer.queueUnknownResendBlocked" });
+      return;
+    }
     setSending(true);
-    // S5：本次发送的代际（迟到响应作废判据；见 sendEpochRef 声明处）
+    // S5：本次发送的代际（迟到响应作废判据；见 sendEpochRef 声明处）。
+    // Task 7a：完整目标身份切换也必须作废本次发送——旧目标的迟到回执/收尾不得
+    // 回写或清理新目标的状态。
+    const myTargetGeneration = targetGenerationRef.current;
     const myEpoch = ++sendEpochRef.current;
-    const staleEpoch = () => sendEpochRef.current !== myEpoch;
+    const staleEpoch = () =>
+      sendEpochRef.current !== myEpoch || targetGenerationRef.current !== myTargetGeneration;
     // ===== F6：点击即建立 30 秒前台总预算（S3 前台统一预算的前台面）=====
     // 预算覆盖**整次编排**：前置卡片探测 + session-send 消费同一窗——此前计时器
     // 在探测之后才武装，探测挂起即可无限转圈。计时器/到期标记/回执写入全部按
@@ -1210,6 +1507,10 @@ export default function MessageComposer({
         try {
           res = await sessionQuestionAnswer(session.id, "freeText", undefined, text);
         } catch (err) {
+          // 内层 catch 同样是异步边界（R7 同款防线）：目标代际已前进（A→B / A→B→A）
+          // 或本发预算已到期移交呈现时，旧会话的拒绝不得写新目标回执，也不得再碰
+          // 任何状态（父级草稿 setter 的成功路径亦在下方 staleEpoch 之后）。
+          if (staleEpoch() || myExpired) return;
           setReceipt({
             kind: "failed",
             error: err instanceof ApiError ? questionAnswerErrorCopy(err) : String(err),
@@ -1260,6 +1561,20 @@ export default function MessageComposer({
         return;
       }
       const dshController = dshChannel ? new AbortController() : undefined;
+      // Task 7a：到这里才是「不同指纹的新动作真正离开本端」——此时才允许解除
+      // 上一条 unknown 的指纹防重。上面的审批/问答/存储/附件分流早退一律保留
+      // 旧锁（原提交仍可能已在终端落地，重发即双投）。
+      if (replacesUnknownGuard) unknownDraftGuardRef.current = null;
+      // Task 7a：旧终端发送把**用户选中卡片**的明确工具随请求上行——同一 SID
+      // 跨工具撞名（Claude/Codex/OpenCode 共享会话号）时后端据此精确消歧。
+      // **仅限旧终端通道 + 已核验终端工具范围**：DSH（实例绑定）与 Codex
+      // Desktop IPC（headless_codex_* 动作账本）等既有分支请求体保持原样；
+      // 未知工具不猜测、不替换成默认工具，本闭包的实例/重试 scope 绑定不变。
+      const cardAgentType = session.agentType?.trim();
+      const selectedAgentType =
+        legacyQueueChannel && cardAgentType && LEGACY_TERMINAL_SEND_TOOLS.has(cardAgentType)
+          ? cardAgentType
+          : undefined;
       const request = sessionSend(
         session.id,
         fullText,
@@ -1268,7 +1583,8 @@ export default function MessageComposer({
         undefined,
         session.dshInstanceId,
         dshController?.signal,
-        sendInfo.dshRetryScope
+        sendInfo.dshRetryScope,
+        selectedAgentType
       );
       const res = dshController
         ? await Promise.race([
@@ -1304,7 +1620,33 @@ export default function MessageComposer({
         // （TUI 那份无法撤回，重按发送 = 双发——可重试语义仅属于 failed 态）
         clearSubmittedDraft();
         setReceipt({ kind: "submitted" });
+      } else if (res.status === "unknown") {
+        // Task 7a：普通队列投递结果未知（HTTP 200）。不是 failed（不可重试）、不是
+        // queued（不可恢复操作）、更不是 delivered——按服务端条目身份落「待核对」
+        // 只读行，绝不自动重发。草稿**不假清**（可能并未投出，用户需要原文），
+        // 但同内容再按发送由上面的指纹闸拦截；改动内容后作为新动作放行。
+        // itemId 必须是正安全整数：无/0/超安全整数时**不伪造行**，只落中性
+        // unknown 回执，但仍登记本次原提交指纹防重。
+        unknownDraftGuardRef.current = draftFingerprint;
+        if (isPositiveQueueItemId(res.itemId)) {
+          markQueueItemUnknown(bodylessUnknownMarker({ id: res.itemId }));
+        } else {
+          setReceipt({ kind: "unknown", message: "mobile.composer.queueUnknownNoItem" });
+        }
       } else if (res.status === "queued") {
+        // Task 7a：POST 回执的条目身份同样必须可安全定位；非法 id 不伪造行，
+        // 按「结果未知」保守呈现并锁住原提交（不自动重投）。
+        if (!isPositiveQueueItemId(res.itemId)) {
+          unknownDraftGuardRef.current = draftFingerprint;
+          setReceipt({ kind: "unknown", message: "mobile.composer.queueUnknownNoItem" });
+          return;
+        }
+        // Task 7a：同一 itemId 本会话已判 unknown → 新的 queued 回执也不得把它
+        // 降回可操作（无修订号/原动作核对证据）；保持无正文只读标记。
+        if (unknownQueueRef.current.has(res.itemId)) {
+          markQueueItemUnknown(bodylessUnknownMarker({ id: res.itemId }));
+          return;
+        }
         clearSubmittedDraft();
         // I1：本地「该条在队」认知自此成立——此前发起的在途 tick 快照可能不含
         // 本条，不得据此判 gone / 整表覆盖（时序防御见 queueMutatedAtRef 声明处）
@@ -1560,13 +1902,16 @@ export default function MessageComposer({
     setText,
     text,
     draftTextRevision,
+    onDraftTextChange,
     clearTextAtVersion,
     attachments,
     sending,
     busy,
     sendInfo,
     session.id,
+    session.agentType,
     session.dshInstanceId,
+    session.windowIdentity,
     dshRunning,
     queueOnlyNext,
     probeCardPresence,
@@ -1575,6 +1920,7 @@ export default function MessageComposer({
     discardDshArm,
     recordDshReceipt,
     findDshRetry,
+    markQueueItemUnknown,
   ]);
 
   // S5：明确未送达后的「重试」——创建**关联的新动作**（新 actionId），不永远重放
@@ -1676,14 +2022,14 @@ export default function MessageComposer({
   );
 
   // S5/F6：卸载清理当前发送的 30 秒计时器（挂起 promise 的迟到回调经代际/闭包
-  // 作废；这里只兜底清掉真实挂在事件循环上的那一个）
-  useEffect(
+  // 作废；这里只兜底清掉真实挂在事件循环上的那一个）。**布局阶段清理**：真实
+  // 卸载时同步推进代际，Promise 微任务最早也要等提交结束才可能落回，旧闭包
+  // 不会再写状态或调用父级草稿 setter。
+  useLayoutEffect(
     () => () => {
-      if (dshSendingRef.current) {
-        // 父页草稿会跨分屏重挂保留，卸载的发送闭包不能再调用其清空回调。
-        sendEpochRef.current += 1;
-        dshSendingRef.current = false;
-      }
+      sendEpochRef.current += 1;
+      targetGenerationRef.current += 1;
+      dshSendingRef.current = false;
       if (deadlineTimerRef.current !== null) {
         clearTimeout(deadlineTimerRef.current.timer);
         deadlineTimerRef.current = null;
@@ -1703,10 +2049,32 @@ export default function MessageComposer({
   //   回执的条目），避免按钮丢失后排队条目在 UI 上失控
   const reconcileQueued = useCallback(
     async (itemId: number, prevPosition: number, prevContent: string, onGone: () => void) => {
+      if (!isPositiveQueueItemId(itemId)) return;
+      const myTargetGeneration = targetGenerationRef.current;
       try {
-        const items = await fetchQueue(session.id);
+        // Task 7a：逐行 deliveryState 合并——本地已知未知的条目即使快照仍在
+        // （旧字段/显式 ready）也不得恢复成可操作 queued
+        const snapshot = await fetchQueue(session.id);
+        if (targetGenerationRef.current !== myTargetGeneration) return;
+        const items = mergeQueueSnapshot(snapshot);
+        // Task 7a：对账拿到的是一份**全量**队列快照——每一行发现的 unknown 都
+        // 必须同步到列表，不能只 upsert 本次操作的那一条。A 的复核快照同时揭示
+        // B unknown 时，B 的只读标记与按钮禁用必须立即生效（B 的编辑正文由
+        // restoredEditRef effect 按「未改动则清空」处理）。
+        const unknownRows = items.filter((row) => row.deliveryState === "unknown");
+        if (unknownRows.length > 0) {
+          setQueueItems((prev) => {
+            let next = prev;
+            for (const row of unknownRows) next = upsertQueueItem(next, row);
+            return next;
+          });
+        }
         const mine = items.find((i) => i.id === itemId);
         if (mine) {
+          if (mine.deliveryState === "unknown" || unknownQueueRef.current.has(itemId)) {
+            markQueueItemUnknown(mine);
+            return;
+          }
           // 复核快照是点击时刻之后的服务端视图，比此前在途的 tick 更具新：落地即
           // 前移认知时刻，作废可能显示「不在队」的旧 tick（防假 gone）
           queueMutatedAtRef.current = Date.now();
@@ -1722,6 +2090,7 @@ export default function MessageComposer({
               content: mine.content,
               enqueuedAt: mine.enqueuedAt,
               position: mine.position,
+              deliveryState: mine.deliveryState,
             })
           );
         } else {
@@ -1731,8 +2100,15 @@ export default function MessageComposer({
           onGone();
         }
       } catch {
-        // 保守恢复也是一次本地认知落地（「该条仍在队」）：同样作废此前在途旧快照
+        // 查询失败：旧目标一律不得回写；已知未知条目保持只读（不降回可操作）
+        if (targetGenerationRef.current !== myTargetGeneration) return;
         queueMutatedAtRef.current = Date.now();
+        if (unknownQueueRef.current.has(itemId)) {
+          const known = unknownQueueRef.current.get(itemId) as QueueItemView;
+          setQueueItems((prev) => upsertQueueItem(prev, known));
+          setReceipt(null);
+          return;
+        }
         setReceipt({ kind: "queued", itemId, position: prevPosition, content: prevContent });
         setQueueItems((prev) =>
           prev.some((i) => i.id === itemId)
@@ -1746,18 +2122,22 @@ export default function MessageComposer({
         );
       }
     },
-    [session.id]
+    [session.id, mergeQueueSnapshot, markQueueItemUnknown]
   );
 
   // D8 参数化（按条操作，不再读 receipt.itemId——桌面端/他端排的队同样可插队）。
   // busy 加闸单点保留：同一时刻至多一个排队操作在途
   const handleJump = useCallback(
     async (item: QueueItemView) => {
-      if (busy) return;
+      if (busy || item.deliveryState === "unknown" || unknownQueueRef.current.has(item.id)) return;
       const { id: itemId, position, content } = item;
+      if (!isPositiveQueueItemId(itemId)) return;
+      const myTargetGeneration = targetGenerationRef.current;
       setBusy(true);
       try {
         const j = await queueJump(session.id, itemId);
+        // Task 7a：完整目标已切换 → 迟到插队回执一律作废，不写任何新目标状态
+        if (targetGenerationRef.current !== myTargetGeneration) return;
         if (j.status === "delivered") {
           // 本地认知翻转：该条已出队（时序防御见 queueMutatedAtRef 声明处）
           queueMutatedAtRef.current = Date.now();
@@ -1771,6 +2151,11 @@ export default function MessageComposer({
           queueMutatedAtRef.current = Date.now();
           setReceipt({ kind: "submitted" });
           setQueueItems((prev) => prev.filter((i) => i.id !== itemId));
+        } else if (j.status === "unknown") {
+          // Task 7a：点名插队结果未知——动作可能已提交。只把本次操作的行落为
+          // 无正文只读标记：不创建其它条目、不回 queued 恢复操作、不落 gone
+          // 假称离队、不自动重投。后续只读等待人工核对/可信范围接口。
+          markQueueItemUnknown(item);
         } else {
           // 非 delivered 回执先复核再定终态。queued（F1 后新语义：jump 守卫忙/
           // 条目已被消费 → 回 queued{itemId,position}，前端 reconcileQueued 对账
@@ -1782,15 +2167,17 @@ export default function MessageComposer({
           );
         }
       } catch {
+        if (targetGenerationRef.current !== myTargetGeneration) return;
         // 网络层 / 非 2xx（404 条目已不在队等）：同样复核，在队即恢复、不在队中性收敛
         await reconcileQueued(itemId, position, content, () =>
           setReceipt({ kind: "gone", message: GONE_JUMP_MESSAGE })
         );
       } finally {
-        setBusy(false);
+        // 旧目标的 finally 不得清理新目标的 busy
+        if (targetGenerationRef.current === myTargetGeneration) setBusy(false);
       }
     },
-    [busy, session.id, reconcileQueued]
+    [busy, session.id, reconcileQueued, markQueueItemUnknown]
   );
 
   /** 撤回/修改共用的出队执行器（评审必须1 的复核收敛逻辑单点保留，两钮不复制）：
@@ -1800,9 +2187,18 @@ export default function MessageComposer({
    *  修改用它把正文放回输入框 */
   const retractWithOutcome = useCallback(
     async (itemId: number, position: number, content: string, onConfirmed: () => void) => {
+      if (!isPositiveQueueItemId(itemId)) return;
+      // Task 7a：已知未知条目禁止任何可能触发重投/改判的出队动作
+      if (unknownQueueRef.current.has(itemId)) return;
+      const myTargetGeneration = targetGenerationRef.current;
+      const staleTarget = () => targetGenerationRef.current !== myTargetGeneration;
       setBusy(true);
       try {
         const r = await queueRetract(session.id, itemId);
+        // 旧目标迟到响应一律作废；在途期间本条被新 unknown 接管时，撤回成功也不得
+        // 删行/清回执/回填草稿（unknown 的只读态优先）
+        if (staleTarget()) return;
+        if (unknownQueueRef.current.has(itemId)) return;
         if ("ok" in r) {
           /* 服务端确认已撤（{ok:true}）：免复核，直接收敛（评审必须1——撤回目的已达成）；
              行同步移除（快路径不拉队列，列表即权威呈现）。本地认知翻转前移，作废
@@ -1819,6 +2215,9 @@ export default function MessageComposer({
           );
         }
       } catch (e) {
+        if (staleTarget()) return;
+        // 在途新 unknown：迟到 404 不得假称离队/删行；其余错误也不再改判
+        if (unknownQueueRef.current.has(itemId)) return;
         if (e instanceof ApiError && e.status === 404) {
           /* 404 not_found（已送达 / 他端撤回）：条目已不在队 → 中性收敛（不作失败
              提示），行同步移除；本地认知翻转前移（同 M1 防幽灵行） */
@@ -1832,7 +2231,8 @@ export default function MessageComposer({
           );
         }
       } finally {
-        setBusy(false);
+        // 旧目标的 finally 不得清理新目标的 busy
+        if (!staleTarget()) setBusy(false);
       }
     },
     [session.id, reconcileQueued]
@@ -1843,7 +2243,7 @@ export default function MessageComposer({
    *  条目 */
   const handleRetract = useCallback(
     async (item: QueueItemView) => {
-      if (busy) return;
+      if (busy || item.deliveryState === "unknown" || unknownQueueRef.current.has(item.id)) return;
       await retractWithOutcome(item.id, item.position, item.content, () => setReceipt(null));
     },
     [busy, retractWithOutcome]
@@ -1859,12 +2259,14 @@ export default function MessageComposer({
    *  则不置标志，取消「修改」意图后的排队视图照旧 */
   const handleEdit = useCallback(
     async (item: QueueItemView) => {
-      if (busy) return;
+      if (busy || item.deliveryState === "unknown" || unknownQueueRef.current.has(item.id)) return;
       await retractWithOutcome(item.id, item.position, item.content, () => {
         // Q2：「修改」回填 = 草稿被整体替换（版本前移）
         draftVersionRef.current += 1;
         textVersionRef.current += 1;
-        setText(stripMobileSignature(item.content).slice(0, MAX_SEND_CHARS));
+        const restored = stripMobileSignature(item.content).slice(0, MAX_SEND_CHARS);
+        setText(restored);
+        restoredEditRef.current = { itemId: item.id, text: restored };
         setQueueOnlyNext(true);
         setReceipt(null);
         inputRef.current?.focus();
@@ -1885,7 +2287,13 @@ export default function MessageComposer({
   const addFiles = useCallback(
     async (files: File[]) => {
       if (attachmentUnavailable) return;
+      // Task 7a/异步生命周期：本批上传绑定发起时的完整目标代际。目标切换/卸载后
+      // ——每个文件的循环入口、进度回调、成功/失败回写都必须校验代际，旧目标的
+      // 上传不得继续发第二个文件，也不得污染新目标的附件区/草稿。
+      const myTargetGeneration = targetGenerationRef.current;
+      const staleTarget = () => targetGenerationRef.current !== myTargetGeneration;
       for (const f of files) {
+        if (staleTarget()) break;
         // Q2：附件增补也是草稿变更（版本前移）
         draftVersionRef.current += 1;
         const id = newAttachmentId();
@@ -1911,6 +2319,7 @@ export default function MessageComposer({
             f,
             ctrl.signal,
             (loaded, total) => {
+              if (staleTarget()) return;
               const atMs = Date.now();
               const first = uploadFirstSampleRef.current.get(id) ?? { loaded, atMs };
               uploadFirstSampleRef.current.set(id, first);
@@ -1930,6 +2339,8 @@ export default function MessageComposer({
             session.dshInstanceId ? { instanceId: session.dshInstanceId } : undefined
           );
           uploadFirstSampleRef.current.delete(id);
+          // 目标已切换/组件已卸载：完成结果作废，且不再进入本批的下一个文件。
+          if (staleTarget()) break;
           if (res === null) throw new ApiError(403, i18n.t("mobile.composer.deviceInvalid"));
           setAttachments((prev) =>
             prev.map((a) =>
@@ -1941,10 +2352,12 @@ export default function MessageComposer({
         } catch (e) {
           uploadFirstSampleRef.current.delete(id);
           if (ctrl.signal.aborted) {
-            // 用户取消：chip 已随 removeAttachment 移除，静默收尾
-            setAttachments((prev) => prev.filter((a) => a.id !== id));
+            // 用户取消或目标切换中断：chip 已随 removeAttachment/目标复位移除，
+            // 静默收尾；旧目标不得再写新目标附件区。
+            if (!staleTarget()) setAttachments((prev) => prev.filter((a) => a.id !== id));
             continue;
           }
+          if (staleTarget()) break;
           const isNoCwd = e instanceof ApiError && e.status === 404 && e.message === "no_cwd";
           if (isNoCwd) setNoCwd(true);
           const reason =
@@ -1991,24 +2404,51 @@ export default function MessageComposer({
   // 任务 9：原生路由 → 输入区整体换成原生交互区（旧终端写链在这条路由上已不可用：
   // 服务端对 send/approve/question-answer/mode-switch 一律 409）。原生面板自己负责
   // 上传、草稿、恢复锚与只读核对；本组件不再渲染任何旧发送/队列控件。
+  /** 本渲染所属的目标代际：原生面板的回调可能在目标切换的过渡帧里迟到触发；
+   *  调用时以权威 ref 比对，旧面板事件不得改写新目标的退回事实/路由信号/快照。 */
+  const renderTargetGeneration = targetGenerationRef.current;
   if (nativeRoute) {
     return (
       <OpenCodeNativePanel
-        key={`opencode-native-${session.id}`}
+        // 完整目标身份参与 key：同 SID 换工具/实例/窗口 = 不同目标，原生面板的
+        // 在途 view/清单/候选/预览 token 与回调一律随旧实例卸载作废，不得跨目标沿用。
+        key={`opencode-native-${targetIdentity}`}
         sessionId={session.id}
-        initialBindingToken={reentryBinding?.sessionId === session.id ? reentryBinding.token : null}
+        windowIdentity={session.windowIdentity}
+        initialReadActionList={
+          sendInfoScope === currentSendInfoScope
+            ? sendInfo?.readCapabilities?.readActionList
+            : undefined
+        }
+        initialReselect={
+          sendInfoScope === currentSendInfoScope ? sendInfo?.readCapabilities?.reselect : undefined
+        }
+        initialConfirmUnknown={
+          sendInfoScope === currentSendInfoScope
+            ? sendInfo?.readCapabilities?.confirmUnknown
+            : undefined
+        }
+        initialBindingToken={
+          reentryBinding?.targetIdentity === targetIdentity ? reentryBinding.token : null
+        }
         initialRouteVersion={
-          reentryBinding?.sessionId === session.id ? reentryBinding.routeVersion : undefined
+          reentryBinding?.targetIdentity === targetIdentity
+            ? reentryBinding.routeVersion
+            : undefined
         }
         conversationTarget={conversationTarget}
-        onSnapshot={onNativeSnapshot}
+        onSnapshot={(view) => {
+          if (targetGenerationRef.current !== renderTargetGeneration) return;
+          onNativeSnapshot?.(view);
+        }}
         showConversation={showConversation}
         processFold={nativeProcessFold}
         // 候选形态没有「已归原生」的说明句（后端只在已归时才给）
-        allowLegacy={!nativeOnly}
+        allowLegacy={!nativeOnly && !windowsReadOnly}
         routeReason={nativeCandidate ? null : (sendInfo?.interactionRouteReason ?? null)}
         onRouteChanged={({ abandoned, bindingToken, routeVersion }) => {
-          setReentryBinding({ sessionId: session.id, token: bindingToken, routeVersion });
+          if (targetGenerationRef.current !== renderTargetGeneration) return;
+          setReentryBinding({ targetIdentity, token: bindingToken, routeVersion });
           setRouteFallback({
             sessionId: session.id,
             kind: "returned",
@@ -2019,7 +2459,8 @@ export default function MessageComposer({
           setRouteReloadTick((t) => t + 1);
         }}
         onDeclined={(info: NativeDeclineInfo) => {
-          if (nativeOnly) return;
+          if (targetGenerationRef.current !== renderTargetGeneration) return;
+          if (nativeOnly || windowsReadOnly) return;
           // 认领被拒 / 不可恢复错误：**立刻**退回旧输入区（路由从未被认领，
           // 旧写入口本来就不会 409，所以旧发送立刻可用）
           setRouteFallback({
@@ -2089,9 +2530,11 @@ export default function MessageComposer({
   const checkReentry = async (epoch: number): Promise<void> => {
     const request = reentryRequestRef.current;
     if (!request) return;
-    const receipt = await readOpenCodeReselectReceipt(session.id, request.requestId).catch(
-      () => null
-    );
+    const receipt = await readOpenCodeReselectReceipt(
+      session.id,
+      request.requestId,
+      request.windowIdentity
+    ).catch(() => null);
     if (reentryEpochRef.current !== epoch || reentryRequestRef.current !== request) return;
     if (receipt?.state === "not_applied" || (receipt?.state === "committed" && !receipt.current)) {
       reentryRequestRef.current = null;
@@ -2103,7 +2546,7 @@ export default function MessageComposer({
       return;
     }
     setReentryBinding({
-      sessionId: session.id,
+      targetIdentity,
       token: receipt.bindingToken,
       routeVersion: receipt.routeVersion,
     });
@@ -2117,7 +2560,7 @@ export default function MessageComposer({
     if (reentryBusyRef.current) return;
     reentryBusyRef.current = true;
     const epoch = reentryEpochRef.current;
-    let remembered = reentryBinding?.sessionId === session.id ? reentryBinding : null;
+    let remembered = reentryBinding?.targetIdentity === targetIdentity ? reentryBinding : null;
     setReentry("pending");
     try {
       if (reentryRequestRef.current) {
@@ -2127,7 +2570,12 @@ export default function MessageComposer({
       if (!remembered) {
         // 刷新/他端交回后本地没有旧绑定与版本：先只读恢复 draining 路由行状态。
         // 已显式退回的会话不会被 view 重新认领（评审 R-2），返回的绑定/版本即路由行现状。
-        const view = await fetchOpenCodeView(session.id);
+        const view = await fetchOpenCodeView(
+          session.id,
+          undefined,
+          undefined,
+          session.windowIdentity
+        );
         if (reentryEpochRef.current !== epoch) return;
         if (
           view.routeReasonCode === "returned_to_legacy" &&
@@ -2138,7 +2586,7 @@ export default function MessageComposer({
           view.routeVersion >= 1
         ) {
           remembered = {
-            sessionId: session.id,
+            targetIdentity,
             token: view.bindingToken,
             routeVersion: view.routeVersion,
           };
@@ -2146,7 +2594,7 @@ export default function MessageComposer({
       }
       // 先预览固定候选（只读、零副作用），用户确认的就是这个 previewToken；
       // 服务端在提交点复核候选未变（B→C 拒绝零变更）。
-      const preview = await previewOpenCodeCandidate(session.id);
+      const preview = await previewOpenCodeCandidate(session.id, undefined, session.windowIdentity);
       if (reentryEpochRef.current !== epoch) return;
       if (
         !window.confirm(
@@ -2162,7 +2610,11 @@ export default function MessageComposer({
       }
       if (reentryEpochRef.current !== epoch) return;
       const requestId = newOpenCodeCreateRequestId();
-      reentryRequestRef.current = { requestId, bindingToken: preview.candidate.bindingToken };
+      reentryRequestRef.current = {
+        requestId,
+        bindingToken: preview.candidate.bindingToken,
+        windowIdentity: session.windowIdentity,
+      };
       await enterOpenCodeNative(
         session.id,
         preview.previousRoute === undefined
@@ -2174,7 +2626,8 @@ export default function MessageComposer({
         preview.previewToken,
         undefined,
         OPENCODE_RESELECT_POST_TIMEOUT_MS,
-        requestId
+        requestId,
+        reentryRequestRef.current.windowIdentity
       );
       if (reentryEpochRef.current === epoch) await checkReentry(epoch);
     } catch (e) {
@@ -2396,6 +2849,15 @@ export default function MessageComposer({
               {i18n.t(receipt.message)}
             </span>
           )}
+          {receipt.kind === "unknown" && (
+            // Task 7a：无条目身份的极端形态——中性如实呈现「待核对」，无重试语义
+            <span
+              data-testid="send-receipt-unknown"
+              className="rounded-full bg-[var(--cb)]/70 px-2 py-0.5 text-xs text-[var(--mut)]"
+            >
+              {i18n.t(receipt.message)}
+            </span>
+          )}
           {receipt.kind === "codex" && receipt.receipt.delivery === "accepted" && (
             // 已受理 ≠ Turn 完成（终态以投影为准）——措辞只说「正在执行」，
             // 绝不写「已完成/已送达」（设计 §11.1）
@@ -2538,65 +3000,86 @@ export default function MessageComposer({
       {queueItems.length > 0 && (
         <div className="mb-2" data-testid="queue-list">
           <ul className="space-y-1">
-            {queueItems.map((item) => (
-              <li
-                key={item.id}
-                data-testid={`queue-row-${item.id}`}
-                className="flex flex-wrap items-center gap-1.5 rounded-lg bg-amber-500/10 px-2 py-1 dark:bg-amber-400/10"
-              >
-                <span
-                  data-testid={`queue-position-${item.id}`}
-                  className="shrink-0 text-xs text-amber-700 dark:text-amber-300"
+            {queueItems.map((item) => {
+              // 未知态已在 merge/mark 单点写进 deliveryState；渲染只读行快照，不碰 ref
+              const itemUnknown = item.deliveryState === "unknown";
+              return (
+                <li
+                  key={item.id}
+                  data-testid={`queue-row-${item.id}`}
+                  className={`flex flex-wrap items-center gap-1.5 rounded-lg px-2 py-1 ${
+                    itemUnknown ? "bg-[var(--cb)]/70" : "bg-amber-500/10 dark:bg-amber-400/10"
+                  }`}
                 >
-                  {item.position >= 1
-                    ? i18n.t("mobile.codex.queue.position", { n: item.position })
-                    : i18n.t("mobile.composer.queuedNoPosition")}
-                </span>
-                <span
-                  className="min-w-0 flex-1 truncate text-xs text-[var(--tx)]"
-                  title={item.content}
-                >
-                  {queueItemPreview(item.content)}
-                </span>
-                <button
-                  type="button"
-                  data-testid="queue-jump"
-                  disabled={busy || sending}
-                  onClick={() => {
-                    void handleJump(item);
-                  }}
-                  className="rounded-full bg-amber-500/20 px-2 py-0.5 text-xs text-amber-700 disabled:opacity-40 dark:bg-amber-400/20 dark:text-amber-300"
-                >
-                  {i18n.t("mobile.composer.jumpNow")}
-                </button>
-                <button
-                  type="button"
-                  data-testid="queue-edit"
-                  disabled={busy || sending}
-                  onClick={() => {
-                    void handleEdit(item);
-                  }}
-                  className="rounded-full bg-amber-500/20 px-2 py-0.5 text-xs text-amber-700 disabled:opacity-40 dark:bg-amber-400/20 dark:text-amber-300"
-                >
-                  {i18n.t("mobile.composer.editAction")}
-                </button>
-                <button
-                  type="button"
-                  data-testid="queue-retract"
-                  disabled={busy || sending}
-                  onClick={() => {
-                    void handleRetract(item);
-                  }}
-                  className="rounded-full bg-[var(--cb)] px-2 py-0.5 text-xs text-[var(--mut)] disabled:opacity-40"
-                >
-                  {i18n.t("mobile.codex.queue.retract")}
-                </button>
-              </li>
-            ))}
+                  <span
+                    data-testid={`queue-position-${item.id}`}
+                    className={`shrink-0 text-xs ${
+                      itemUnknown ? "text-[var(--mut)]" : "text-amber-700 dark:text-amber-300"
+                    }`}
+                  >
+                    {itemUnknown
+                      ? i18n.t("mobile.composer.queueUnknownPending")
+                      : item.position >= 1
+                        ? i18n.t("mobile.codex.queue.position", { n: item.position })
+                        : i18n.t("mobile.composer.queuedNoPosition")}
+                  </span>
+                  {!itemUnknown && (
+                    <span
+                      className="min-w-0 flex-1 truncate text-xs text-[var(--tx)]"
+                      title={item.content}
+                    >
+                      {queueItemPreview(item.content)}
+                    </span>
+                  )}
+                  {session.agentType !== "opencode" && (
+                    <button
+                      type="button"
+                      data-testid="queue-jump"
+                      disabled={itemUnknown || busy || sending}
+                      onClick={() => {
+                        void handleJump(item);
+                      }}
+                      className="rounded-full bg-amber-500/20 px-2 py-0.5 text-xs text-amber-700 disabled:opacity-40 dark:bg-amber-400/20 dark:text-amber-300"
+                    >
+                      {i18n.t("mobile.composer.jumpNow")}
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    data-testid="queue-edit"
+                    disabled={itemUnknown || busy || sending}
+                    onClick={() => {
+                      void handleEdit(item);
+                    }}
+                    className="rounded-full bg-amber-500/20 px-2 py-0.5 text-xs text-amber-700 disabled:opacity-40 dark:bg-amber-400/20 dark:text-amber-300"
+                  >
+                    {i18n.t("mobile.composer.editAction")}
+                  </button>
+                  <button
+                    type="button"
+                    data-testid="queue-retract"
+                    disabled={itemUnknown || busy || sending}
+                    onClick={() => {
+                      void handleRetract(item);
+                    }}
+                    className="rounded-full bg-[var(--cb)] px-2 py-0.5 text-xs text-[var(--mut)] disabled:opacity-40"
+                  >
+                    {i18n.t("mobile.codex.queue.retract")}
+                  </button>
+                </li>
+              );
+            })}
           </ul>
-          <p data-testid="queue-hint" className="mt-1 text-[11px] text-[var(--mut)]">
-            {i18n.t("mobile.composer.queueHint")}
-          </p>
+          {queueItems.some((item) => item.deliveryState !== "unknown") && (
+            <p data-testid="queue-hint" className="mt-1 text-[11px] text-[var(--mut)]">
+              {i18n.t("mobile.composer.queueHint")}
+            </p>
+          )}
+          {queueItems.some((item) => item.deliveryState === "unknown") && (
+            <p data-testid="queue-unknown-hint" className="mt-1 text-[11px] text-[var(--mut)]">
+              {i18n.t("mobile.composer.queueUnknownHint")}
+            </p>
+          )}
         </div>
       )}
       {/* 待发附件 chips（2026-09-20）：上传中/就绪/失败三态，可单个移除。

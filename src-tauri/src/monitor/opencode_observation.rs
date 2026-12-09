@@ -111,6 +111,11 @@ pub struct WindowObservation {
     pub started_at_ms: i64,
     /// 读数时刻（epoch 毫秒）；新鲜度阈值以此为锚。
     pub observed_at_ms: i64,
+    /// 验收本次观察时冻结的 Windows 进程创建时刻（FILETIME 100ns）。
+    /// 与 `started_at_ms` 同一次采集写入；消费侧只读这份证据，绝不在出卡或
+    /// 分流时按当前 pid 重查（pid 复用会把新进程身份补到旧窗口上）。
+    #[cfg(windows)]
+    pub process_creation: Option<u64>,
     pub route: ResolvedObservation,
 }
 
@@ -124,12 +129,103 @@ struct ObservationState {
     /// pid → 最近一拍磁盘登记身份主张（boot，**不经 HTTP 核验**，只作消费侧 boot
     /// 比对与换代失效的输入）。
     claims: HashMap<u32, String>,
+    #[cfg(windows)]
+    loaded_observers: HashMap<u32, LoadedObserver>,
 }
 
-static STATE: Lazy<Mutex<ObservationState>> = Lazy::new(|| Mutex::new(ObservationState::default()));
+#[cfg(windows)]
+#[derive(Clone)]
+struct LoadedObserver {
+    boot: String,
+    started_at_ms: i64,
+    observed_at_ms: i64,
+    root: PathBuf,
+    loaded_id: Option<String>,
+}
+
+#[cfg(windows)]
+pub(crate) fn loaded_observers() -> Vec<(PathBuf, Option<String>)> {
+    loaded_observers_using(&process_fact, |window| {
+        observer_home().is_some_and(|home| windows_registration_current(&home, window))
+    })
+}
+
+#[cfg(windows)]
+fn loaded_observers_using(
+    process: &dyn Fn(u32) -> Option<i64>,
+    registration_current: impl Fn(&LockedWindow) -> bool,
+) -> Vec<(PathBuf, Option<String>)> {
+    let now = chrono::Utc::now().timestamp_millis();
+    let candidates: Vec<_> = {
+        let state = state_lock();
+        state
+            .loaded_observers
+            .iter()
+            .filter(|(pid, observer)| {
+                (0..=OBSERVATION_FRESH_MS).contains(&now.saturating_sub(observer.observed_at_ms))
+                    && state.claims.get(pid) == Some(&observer.boot)
+            })
+            .map(|(&pid, observer)| (pid, observer.clone()))
+            .collect()
+    };
+    candidates
+        .into_iter()
+        .filter_map(|(pid, observer)| {
+            (generation_matches(observer.started_at_ms, process(pid))
+                && registration_current(&LockedWindow {
+                    pid,
+                    started_at_ms: observer.started_at_ms,
+                    boot: Some(observer.boot),
+                }))
+            .then_some((observer.root, observer.loaded_id))
+        })
+        .collect()
+}
+
+/// 生产采集与生产 Hub 共用一个实例；隔离 Hub 永不读取该实例。
+#[derive(Default)]
+pub(crate) struct ObservationStore(Mutex<ObservationState>);
+
+impl ObservationStore {
+    fn lock(&self) -> std::sync::MutexGuard<'_, ObservationState> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn view(&self) -> ObservationView {
+        view_from_state(&self.lock())
+    }
+}
+
+static STATE: Lazy<std::sync::Arc<ObservationStore>> =
+    Lazy::new(|| std::sync::Arc::new(ObservationStore::default()));
+
+pub(crate) fn production_store() -> std::sync::Arc<ObservationStore> {
+    std::sync::Arc::clone(&STATE)
+}
 
 fn state_lock() -> std::sync::MutexGuard<'static, ObservationState> {
-    STATE.lock().unwrap_or_else(|e| e.into_inner())
+    STATE.lock()
+}
+
+/// 仅测试：清空进程级观察/身份主张/插件装载缓存，避免同一测试二进制内
+/// 不同 temp home/窗口的旧观察污染 require_unique 选窗。生产构建不可见。
+#[cfg(all(windows, any(test, feature = "opencode-coordinator-tests")))]
+pub fn reset_observation_state_for_tests() {
+    let mut state = state_lock();
+    state.observations.clear();
+    state.claims.clear();
+    state.loaded_observers.clear();
+}
+
+fn observer_home() -> Option<PathBuf> {
+    #[cfg(windows)]
+    if let Some(path) = std::env::var_os("USERPROFILE")
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute())
+    {
+        return Some(path);
+    }
+    dirs::home_dir()
 }
 
 /// 登记目录（生产）：`~/.tuvis/opencode-tui`。
@@ -184,6 +280,7 @@ pub(crate) fn parse_current(current: &serde_json::Value) -> ResolvedObservation 
 /// 吸收一次成功读数（纯函数，锁内调用）：核验 `/health` 身份（boot + pid 逐字一致，
 /// 防同用户进程抢占端口后冒名），核验通过且路由形状已知才写快照。
 /// 返回是否写入（false = 拒绝；既有快照保持不变，由新鲜度兜底降级）。
+#[cfg(any(not(windows), test))]
 pub(crate) fn absorb_observation(
     snapshot: &mut HashMap<u32, WindowObservation>,
     reg: &Registration,
@@ -191,6 +288,58 @@ pub(crate) fn absorb_observation(
     health: &serde_json::Value,
     current: &serde_json::Value,
     now_ms: i64,
+) -> bool {
+    #[cfg(windows)]
+    {
+        let Some(creation) = crate::services::opencode_native::process_creation(reg.pid) else {
+            return false;
+        };
+        return absorb_observation_with_creation(
+            snapshot,
+            reg,
+            started_at_ms,
+            health,
+            current,
+            now_ms,
+            creation,
+        );
+    }
+    #[cfg(not(windows))]
+    absorb_observation_inner(snapshot, reg, started_at_ms, health, current, now_ms)
+}
+
+#[cfg(windows)]
+fn absorb_observation_with_creation(
+    snapshot: &mut HashMap<u32, WindowObservation>,
+    reg: &Registration,
+    started_at_ms: i64,
+    health: &serde_json::Value,
+    current: &serde_json::Value,
+    now_ms: i64,
+    creation: u64,
+) -> bool {
+    if crate::services::opencode_native::process_creation(reg.pid) != Some(creation) {
+        return false;
+    }
+    absorb_observation_inner(
+        snapshot,
+        reg,
+        started_at_ms,
+        health,
+        current,
+        now_ms,
+        creation,
+    )
+}
+
+fn absorb_observation_inner(
+    snapshot: &mut HashMap<u32, WindowObservation>,
+    reg: &Registration,
+    started_at_ms: i64,
+    health: &serde_json::Value,
+    current: &serde_json::Value,
+    now_ms: i64,
+    #[cfg(windows)] creation: u64,
 ) -> bool {
     let health_pid = health.get("pid").and_then(|p| p.as_u64());
     let health_boot = health.get("boot").and_then(|b| b.as_str());
@@ -203,6 +352,9 @@ pub(crate) fn absorb_observation(
         // 保留既有观察直到新鲜度降级（约束 3「不清卡」）
         return false;
     }
+    // Windows 创建身份来自 HTTP 读取前捕获且在验收时复核的同一代际。
+    #[cfg(windows)]
+    let process_creation = Some(creation);
     snapshot.insert(
         reg.pid,
         WindowObservation {
@@ -210,6 +362,8 @@ pub(crate) fn absorb_observation(
             boot_id: reg.boot.clone(),
             started_at_ms,
             observed_at_ms: now_ms,
+            #[cfg(windows)]
+            process_creation,
             route,
         },
     );
@@ -295,6 +449,10 @@ pub(crate) struct ObservationView {
 /// 分两次取锁会拼出跨代际不一致视图（用 A 主张否掉换代后 B 的有效观察 → 无谓丢卡）。
 pub(crate) fn consistent_view() -> ObservationView {
     let state = state_lock();
+    view_from_state(&state)
+}
+
+fn view_from_state(state: &ObservationState) -> ObservationView {
     ObservationView {
         observations: state.observations.clone(),
         claims: state.claims.clone(),
@@ -322,10 +480,46 @@ pub(crate) fn resolved_for_processes_with(
         .collect()
 }
 
+#[cfg(windows)]
+fn resolved_for_processes_with_creation(
+    processes: &[AgentProcess],
+    process_fact: &dyn Fn(u32) -> Option<i64>,
+    creation_fact: &dyn Fn(u32) -> Option<u64>,
+    view: &ObservationView,
+    now_ms: i64,
+) -> Vec<(u32, ResolvedObservation)> {
+    resolved_for_processes_with(processes, process_fact, view, now_ms)
+        .into_iter()
+        .map(|(pid, resolved)| {
+            let valid = view.observations.get(&pid).is_some_and(|observation| {
+                observation.process_creation.is_some()
+                    && creation_fact(pid) == observation.process_creation
+            });
+            (
+                pid,
+                if valid {
+                    resolved
+                } else {
+                    ResolvedObservation::Unknown
+                },
+            )
+        })
+        .collect()
+}
+
 /// 按扫描到的 TUI 进程取解析后的观察快照（生产入口：真实进程事实 + 一致视图 + 当前时刻）。
 pub fn resolved_for_processes(processes: &[AgentProcess]) -> Vec<(u32, ResolvedObservation)> {
     let now = chrono::Utc::now().timestamp_millis();
     let view = consistent_view();
+    #[cfg(windows)]
+    return resolved_for_processes_with_creation(
+        processes,
+        &process_fact,
+        &crate::services::opencode_native::process_creation,
+        &view,
+        now,
+    );
+    #[cfg(not(windows))]
     resolved_for_processes_with(processes, &process_fact, &view, now)
 }
 
@@ -337,74 +531,310 @@ pub fn resolved_for_processes(processes: &[AgentProcess]) -> Vec<(u32, ResolvedO
 /// 多窗口同时打开同一会话时取最小 pid（确定性；其余窗口拿不到交付控制文件、
 /// 不会应答 challenge）。
 pub fn fresh_opened_window(session_id: &str) -> Option<LockedWindow> {
-    find_opened_window(session_id, None)
+    find_opened_window(session_id, None, false)
 }
 
 pub(crate) fn fresh_opened_window_for_pid(session_id: &str, pid: u32) -> Option<LockedWindow> {
-    find_opened_window(session_id, Some(pid))
+    find_opened_window(session_id, Some(pid), false)
 }
 
-fn find_opened_window(session_id: &str, expected_pid: Option<u32>) -> Option<LockedWindow> {
-    let now = chrono::Utc::now().timestamp_millis();
-    let view = consistent_view();
-    let mut locked: Option<LockedWindow> = None;
-    for (pid, observation) in view.observations.iter() {
-        if expected_pid.is_some_and(|expected| expected != *pid) {
-            continue;
-        }
-        let resolved = resolve_with(
-            Some(observation),
-            now,
-            process_fact(*pid),
-            view.claims.get(pid).map(String::as_str),
-        );
-        let ResolvedObservation::Opened {
-            session_id: opened, ..
-        } = resolved
-        else {
-            continue;
-        };
-        if opened != session_id {
-            continue;
-        }
-        let candidate = LockedWindow {
-            pid: *pid,
-            started_at_ms: observation.started_at_ms,
-            boot: Some(observation.boot_id.clone()),
-        };
-        locked = Some(match locked {
-            Some(current) if current.pid <= candidate.pid => current,
-            _ => candidate,
-        });
+#[cfg(windows)]
+pub struct WindowsOpened {
+    pub session_id: String,
+    pub directory: Option<String>,
+    pub identity: String,
+    pub pid: u32,
+    /// Windows GetProcessTimes FILETIME（100ns），观察产生时冻结；看板/跃迁/seen
+    /// 只使用此身份，不再携带 sysinfo 毫秒启动时刻。
+    pub process_creation: u64,
+    /// 插件自登记的 boot 代际（WindowsWindowKey 的一部分）。
+    pub boot: Option<String>,
+}
+
+/// 手机读侧直接取窗口观察，不经过旧终端路径按会话 ID 去重的卡片。
+#[cfg(windows)]
+/// 集成夹具经产品看板路径取窗口观察（与看板同一只读入口）。
+#[cfg(any(test, feature = "opencode-coordinator-tests"))]
+pub fn windows_opened_sessions_for_tests(
+    home: &Path,
+    session_id: Option<&str>,
+) -> Vec<WindowsOpened> {
+    windows_opened_sessions(home, session_id)
+}
+
+#[cfg(all(windows, any(test, feature = "opencode-coordinator-tests")))]
+pub(crate) fn windows_opened_sessions(home: &Path, session_id: Option<&str>) -> Vec<WindowsOpened> {
+    STATE.windows_opened_sessions(home, session_id)
+}
+
+#[cfg(windows)]
+impl ObservationStore {
+    pub(crate) fn windows_opened_sessions(
+        &self,
+        home: &Path,
+        session_id: Option<&str>,
+    ) -> Vec<WindowsOpened> {
+        let now = chrono::Utc::now().timestamp_millis();
+        let view = self.view();
+        let mut opened: Vec<_> = view
+            .observations
+            .iter()
+            .filter_map(|(&pid, observation)| {
+                if !matches!(&observation.route, ResolvedObservation::Opened { session_id: opened, .. } if session_id.is_none_or(|wanted| opened == wanted)) {
+                    return None;
+                }
+                let ResolvedObservation::Opened { session_id, directory } = resolve_with(
+                    Some(observation),
+                    now,
+                    process_fact(pid),
+                    view.claims.get(&pid).map(String::as_str),
+                ) else {
+                    return None;
+                };
+                let window = LockedWindow {
+                    pid,
+                    started_at_ms: observation.started_at_ms,
+                    boot: Some(observation.boot_id.clone()),
+                };
+                if !windows_registration_current(home, &window) {
+                    return None;
+                }
+                // 创建身份在验收观察时已冻结；缺失即未知，绝不在出卡时按 pid 重查。
+                let creation = observation.process_creation?;
+                if crate::services::opencode_native::process_creation(pid) != Some(creation) {
+                    return None;
+                }
+                Some(WindowsOpened {
+                    session_id,
+                    directory,
+                    identity: windows_window_key(&window, creation),
+                    pid,
+                    process_creation: creation,
+                    boot: window.boot.clone(),
+                })
+            })
+            .collect();
+        opened.sort_unstable_by_key(|window| window.pid);
+        opened
     }
-    locked
+}
+
+/// **共享新建物化的归属判据**（2026-12-09 规格复审阻断②）：给定本次已核验 TUI 的
+/// pid 与精确创建代际（Unix 毫秒，来自 `window::launch_track` 的定位结论）以及
+/// 待确认会话 id，回答「该窗的原生观察是否就是这个会话」：
+/// - `Some(true)`：observations 里该 pid 的记录是 `Opened{session_id}`，且观察冻结的
+///   创建代际与本次定位一致、与当前进程代际仍一致（新鲜 `Opened`，归属成立）；
+/// - `Some(false)`：该 pid 有观察但指另一会话（或代际已变）——**不得**据时间猜；
+/// - `None`：该 pid 无观察/路由未知（观察插件未到位等）——未知，调用方按「不能
+///   仅凭 discoverer 时间命中确认」失败，绝不冒充成功。
+///
+/// 与 `windows_opened_window` 的区别：本函数**不查登记文件新鲜度**、不做挑战核验，
+/// 只回答「观察记录是否指该会话 + 代际一致」。它只用于**本请求亲手拉起并已精确定位**
+/// 的进程上做会话归属限定，安全边界由 pid+代际先行成立。
+#[cfg(windows)]
+pub(crate) fn windows_opened_session_for(
+    pid: u32,
+    creation_ms: u64,
+    session_id: &str,
+) -> Option<bool> {
+    Some(
+        matches!(windows_creation_observation(pid, creation_ms)?, ResolvedObservation::Opened { session_id: opened, .. } if opened == session_id),
+    )
+}
+
+/// 首句只能提交给已报告首页、尚未打开别的会话的本次新窗。
+#[cfg(windows)]
+pub(crate) fn windows_creation_observer_ready(pid: u32, creation_ms: u64) -> bool {
+    matches!(
+        windows_creation_observation(pid, creation_ms),
+        Some(ResolvedObservation::Home)
+    )
+}
+
+#[cfg(windows)]
+fn windows_creation_observation(pid: u32, creation_ms: u64) -> Option<ResolvedObservation> {
+    let view = consistent_view();
+    let observation = view.observations.get(&pid)?;
+    let frozen_creation = observation.process_creation?;
+    let frozen_ms = (frozen_creation / 10_000).checked_sub(11_644_473_600_000)?;
+    if frozen_ms != creation_ms
+        || crate::services::opencode_native::process_creation(pid) != Some(frozen_creation)
+    {
+        return None;
+    }
+    Some(resolve_with(
+        Some(observation),
+        chrono::Utc::now().timestamp_millis(),
+        process_fact(pid),
+        view.claims.get(&pid).map(String::as_str),
+    ))
+}
+
+#[cfg(windows)]
+pub(crate) fn windows_window_key(window: &LockedWindow, creation: u64) -> String {
+    use sha2::{Digest, Sha256};
+    let mut hash = Sha256::new();
+    hash.update(window.pid.to_le_bytes());
+    hash.update(window.started_at_ms.to_le_bytes());
+    hash.update(creation.to_le_bytes());
+    hash.update(window.boot.as_deref().unwrap_or_default().as_bytes());
+    hash.finalize()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
+#[cfg(windows)]
+impl ObservationStore {
+    pub(crate) fn windows_opened_window(
+        &self,
+        session_id: &str,
+        pid: u32,
+        identity: Option<&str>,
+    ) -> Option<(LockedWindow, u64)> {
+        let window = match identity {
+            Some(_) => self.find_opened_window(session_id, Some(pid), false),
+            None => self
+                .find_opened_window(session_id, None, true)
+                .filter(|window| window.pid == pid),
+        }?;
+        let view = self.view();
+        let observation = view.observations.get(&pid)?;
+        if observation.started_at_ms != window.started_at_ms
+            || Some(observation.boot_id.as_str()) != window.boot.as_deref()
+            || !matches!(&observation.route, ResolvedObservation::Opened { session_id: opened, .. } if opened == session_id)
+        {
+            return None;
+        }
+        let creation = observation.process_creation?;
+        if crate::services::opencode_native::process_creation(pid) != Some(creation)
+            || identity.is_some_and(|expected| windows_window_key(&window, creation) != expected)
+        {
+            return None;
+        }
+        Some((window, creation))
+    }
+}
+
+fn find_opened_window(
+    session_id: &str,
+    expected_pid: Option<u32>,
+    require_unique: bool,
+) -> Option<LockedWindow> {
+    STATE.find_opened_window(session_id, expected_pid, require_unique)
+}
+
+impl ObservationStore {
+    pub(crate) fn find_opened_window(
+        &self,
+        session_id: &str,
+        expected_pid: Option<u32>,
+        require_unique: bool,
+    ) -> Option<LockedWindow> {
+        self.find_opened_window_using(
+            session_id,
+            expected_pid,
+            require_unique,
+            |pid, _observation| {
+                #[cfg(windows)]
+                if _observation.process_creation.is_none()
+                    || crate::services::opencode_native::process_creation(pid)
+                        != _observation.process_creation
+                {
+                    return None;
+                }
+                process_fact(pid)
+            },
+        )
+    }
+
+    fn find_opened_window_using(
+        &self,
+        session_id: &str,
+        expected_pid: Option<u32>,
+        require_unique: bool,
+        current_start: impl Fn(u32, &WindowObservation) -> Option<i64>,
+    ) -> Option<LockedWindow> {
+        let now = chrono::Utc::now().timestamp_millis();
+        let view = self.view();
+        let mut locked: Option<LockedWindow> = None;
+        for (pid, observation) in view.observations.iter() {
+            if expected_pid.is_some_and(|expected| expected != *pid) {
+                continue;
+            }
+            let started = match current_start(*pid, observation) {
+                Some(started) => started,
+                None => continue,
+            };
+            let resolved = resolve_with(
+                Some(observation),
+                now,
+                Some(started),
+                view.claims.get(pid).map(String::as_str),
+            );
+            let ResolvedObservation::Opened {
+                session_id: opened, ..
+            } = resolved
+            else {
+                continue;
+            };
+            if opened != session_id {
+                continue;
+            }
+            let candidate = LockedWindow {
+                pid: *pid,
+                started_at_ms: observation.started_at_ms,
+                boot: Some(observation.boot_id.clone()),
+            };
+            locked = Some(match locked {
+                Some(_) if require_unique => return None,
+                Some(current) if current.pid <= candidate.pid => current,
+                _ => candidate,
+            });
+        }
+        locked
+    }
 }
 
 /// 登记已经观察到同进程代际的不同 boot 时，可提前否定原插件授权。
 pub(crate) fn plugin_boot_changed(window: &LockedWindow) -> bool {
+    plugin_boot_changed_using(window, &process_fact, dirs::home_dir)
+}
+
+fn plugin_boot_changed_using(
+    window: &LockedWindow,
+    process: &dyn Fn(u32) -> Option<i64>,
+    home: impl FnOnce() -> Option<PathBuf>,
+) -> bool {
     let Some(boot) = window.boot.as_deref() else {
         return false;
     };
-    if process_fact(window.pid) != Some(window.started_at_ms) {
+    if process(window.pid) != Some(window.started_at_ms) {
         return false;
     }
-    let Some(home) = dirs::home_dir() else {
+    let Some(home) = home() else {
         return false;
     };
-    let path = registration_dir_for(&home).join(format!("{}.json", window.pid));
-    let Ok(mut file) = std::fs::File::open(&path) else {
-        return false;
-    };
-    let Some(mtime) = file_mtime_ms(&path) else {
-        return false;
-    };
-    if !verify_incarnation(mtime, window.started_at_ms) {
-        return false;
-    }
+    registration_for_incarnation(&home, window).is_some_and(|reg| reg.boot != boot)
+}
+
+fn registration_for_incarnation(home: &Path, window: &LockedWindow) -> Option<Registration> {
     use std::io::Read as _;
+    let path = registration_dir_for(home).join(format!("{}.json", window.pid));
+    let file = std::fs::File::open(&path).ok()?;
+    if !verify_incarnation(file_mtime_ms(&path)?, window.started_at_ms) {
+        return None;
+    }
     let mut bytes = Vec::new();
-    (&mut file).take(4096).read_to_end(&mut bytes).is_ok()
-        && parse_registration(&bytes).is_some_and(|reg| reg.pid == window.pid && reg.boot != boot)
+    file.take(4096).read_to_end(&mut bytes).ok()?;
+    parse_registration(&bytes).filter(|reg| reg.pid == window.pid)
+}
+
+#[cfg(windows)]
+pub(crate) fn windows_registration_current(home: &Path, window: &LockedWindow) -> bool {
+    home.is_absolute()
+        && registration_for_incarnation(home, window)
+            .is_some_and(|reg| window.boot.as_deref() == Some(reg.boot.as_str()))
 }
 
 /// 生产进程事实（echo-challenge 写门的换代核对用）：pid → 启动毫秒；拿不到 =
@@ -431,10 +861,30 @@ pub(crate) fn should_prune_registration(
 /// /current → 吸收快照。**任何一步失败静默降级**（不写快照 / 清理残迹文件），绝不
 /// 影响扫描主链路。登记目录不存在 = 全机未装插件 = 全部未知（约束 8）。
 pub async fn collect_once() {
-    let Some(home) = dirs::home_dir() else {
+    let Some(home) = observer_home() else {
         return;
     };
-    let dir = registration_dir_for(&home);
+    collect_once_in(&home).await;
+}
+
+#[cfg(all(windows, any(test, feature = "opencode-coordinator-tests")))]
+#[doc(hidden)]
+pub async fn collect_once_in_for_tests(home: &Path) {
+    collect_once_in(home).await;
+}
+
+/// 旧夹具签名暂留用于交接。安全登记后端接入前不枚举目录、不访问端口。
+#[cfg(all(windows, any(test, feature = "opencode-coordinator-tests")))]
+pub async fn collect_once_with_process_for_tests(
+    _home: &Path,
+    _process: impl Fn(u32) -> Option<i64> + Send + Sync,
+    _allow_observer: impl Fn(u32, u16) -> bool + Send + Sync,
+) -> Result<(), &'static str> {
+    Err("isolated observation requires a verified registration backend")
+}
+
+async fn collect_once_in(home: &Path) {
+    let dir = registration_dir_for(home);
     let Ok(entries) = std::fs::read_dir(&dir) else {
         return; // 未装插件 / 目录未建：静默降级为无观察
     };
@@ -462,12 +912,14 @@ pub async fn collect_once() {
             // 探针控制文件残迹一并清理（I5）：同 pid 的旧授权不得留给复用 pid 的
             // 新窗口。
             crate::services::opencode_native::binding_gate::remove_probe_control_residue(
-                &home, reg.pid,
+                home, reg.pid,
             );
             {
                 let mut state = state_lock();
                 state.observations.remove(&reg.pid);
                 state.claims.remove(&reg.pid);
+                #[cfg(windows)]
+                state.loaded_observers.remove(&reg.pid);
             }
             continue;
         }
@@ -487,12 +939,38 @@ pub async fn collect_once() {
         let Some(started) = process_fact(reg.pid) else {
             continue;
         };
-        // 读失败（端口拒绝=窗口刚退 / 超时 / 非 200）：保留既有快照（约束 3），
-        // 下一拍重试；过期后由消费侧保留态语义接管（复审 M2）
-        let Some(health) = fetch_json(client, reg.port, "/health").await else {
+        #[cfg(windows)]
+        let Some(creation) = crate::services::opencode_native::process_creation(reg.pid) else {
             continue;
         };
-        let Some(current) = fetch_json(client, reg.port, "/current").await else {
+        // 读失败（端口拒绝=窗口刚退 / 超时 / 非 200）：保留既有快照（约束 3），
+        // 下一拍重试；过期后由消费侧保留态语义接管（复审 M2）
+        let health = fetch_json(client, reg.port, "/health").await;
+        let current = match health {
+            Some(_) => fetch_json(client, reg.port, "/current").await,
+            None => None,
+        };
+        #[cfg(windows)]
+        {
+            // 进程启动时间在热重载时不变。等完 HTTP 后重查登记，把撤销/换代与读超时分开。
+            let live_registration = std::fs::read(&path)
+                .ok()
+                .and_then(|bytes| parse_registration(&bytes))
+                .filter(|claim| claim.pid == reg.pid);
+            if live_registration.as_ref() != Some(&reg) {
+                let mut state = state_lock();
+                if state.claims.get(&reg.pid) == Some(&reg.boot) {
+                    state.observations.remove(&reg.pid);
+                    state.loaded_observers.remove(&reg.pid);
+                    match live_registration {
+                        Some(claim) => state.claims.insert(reg.pid, claim.boot),
+                        None => state.claims.remove(&reg.pid),
+                    };
+                }
+                continue;
+            }
+        }
+        let (Some(health), Some(current)) = (health, current) else {
             continue;
         };
         // 迟到写回闸（复审 M1）：采集期间进程退出/换代 → 本次读数不得写回，
@@ -501,9 +979,66 @@ pub async fn collect_once() {
             invalidate(reg.pid);
             continue;
         }
+        #[cfg(windows)]
+        if crate::services::opencode_native::process_creation(reg.pid) != Some(creation) {
+            invalidate(reg.pid);
+            continue;
+        }
         let now = chrono::Utc::now().timestamp_millis();
+        let mut state = state_lock();
+        #[cfg(windows)]
+        {
+            if state.claims.get(&reg.pid) != Some(&reg.boot)
+                || [&health, &current].iter().any(|payload| {
+                    payload.get("pid").and_then(|value| value.as_u64()) != Some(u64::from(reg.pid))
+                        || payload.get("boot").and_then(|value| value.as_str())
+                            != Some(reg.boot.as_str())
+                })
+            {
+                continue;
+            }
+            if let Some(root) = current
+                .get("installRoot")
+                .and_then(|value| value.as_str())
+                .map(PathBuf::from)
+                .filter(|path| path.is_absolute())
+            {
+                state.loaded_observers.insert(
+                    reg.pid,
+                    LoadedObserver {
+                        boot: reg.boot.clone(),
+                        started_at_ms: started,
+                        observed_at_ms: now,
+                        root,
+                        loaded_id: current
+                            .get("loadedId")
+                            .and_then(|value| value.as_str())
+                            .filter(|id| {
+                                id.len() == 64
+                                    && id
+                                        .bytes()
+                                        .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+                            })
+                            .map(str::to_owned),
+                    },
+                );
+            } else {
+                state.loaded_observers.remove(&reg.pid);
+            }
+        }
+        #[cfg(windows)]
+        absorb_observation_with_creation(
+            &mut state.observations,
+            &reg,
+            started,
+            &health,
+            &current,
+            now,
+            creation,
+        );
+        #[cfg(not(windows))]
         absorb_observation(
-            &mut state_lock().observations,
+            &mut state.observations,
             &reg,
             started,
             &health,
@@ -591,8 +1126,8 @@ fn file_mtime_ms(path: &Path) -> Option<i64> {
     i64::try_from(secs.as_millis()).ok()
 }
 
-/// TUI 侧只读插件资产（装载形态 `<config>/opencode/plugins/tuvis-route-observer/tui.mjs`，
-/// v2.2.5 目录自动发现、不改 config；R0b §9.2 实测）。只读路由 + 自述端点登记，
+/// TUI 侧只读插件资产（装载形态 `<OpenCode 配置目录>/plugins/tuvis-route-observer/tui.mjs`，
+/// v2.4.1 loader 枚举 `plugin/` 与 `plugins/`、不改 config）。只读路由 + 自述端点登记，
 /// 与本模块的登记读取/身份核验共用同一文件契约。
 ///
 /// 当前仅测试消费（契约锁测试看守两端漂移）：生产安装入口（写插件目录 / 注册 / 卸载）
@@ -609,6 +1144,28 @@ mod tests {
     const BOOT: &str = "0f6e2c1e-3a44-4c8b-9a10-5e2f1d3b7a90";
     const PORT: u16 = 51401;
     const STARTED_AT_MS: i64 = 1_700_000_000_000;
+    /// Windows 夹具冻结的进程创建时刻（只用于测试观察结构，不写生产路径）。
+    const PROCESS_CREATION_FIXTURE: u64 = 133_000_000_000_000_000;
+
+    fn absorb_test_observation(
+        snapshot: &mut HashMap<u32, WindowObservation>,
+        reg: &Registration,
+        started_at_ms: i64,
+        health: &serde_json::Value,
+        current: &serde_json::Value,
+        now_ms: i64,
+    ) -> bool {
+        absorb_observation_inner(
+            snapshot,
+            reg,
+            started_at_ms,
+            health,
+            current,
+            now_ms,
+            #[cfg(windows)]
+            PROCESS_CREATION_FIXTURE,
+        )
+    }
 
     fn registration_bytes() -> Vec<u8> {
         json!({ "pid": PID, "boot": BOOT, "port": PORT, "at": STARTED_AT_MS + 5_000 })
@@ -638,8 +1195,48 @@ mod tests {
             boot_id: BOOT.to_string(),
             started_at_ms: STARTED_AT_MS,
             observed_at_ms,
+            #[cfg(windows)]
+            process_creation: Some(PROCESS_CREATION_FIXTURE),
             route,
         }
+    }
+
+    /// 旧 HTTP 读数返回前 PID 在同一 sysinfo 秒内复用，不能将新 FILETIME
+    /// 拼到旧路由上。PID 为虚构值，创建时间全部由测试夹具提供。
+    #[cfg(windows)]
+    #[test]
+    fn windows_inflight_old_reading_must_not_acquire_reused_pid_creation() {
+        use crate::services::opencode_native::set_process_creation_for_tests;
+
+        const SYNTHETIC_PID: u32 = 0xffff_ffe5;
+        let old_creation = PROCESS_CREATION_FIXTURE;
+        let new_creation = old_creation + 1;
+        let reg = Registration {
+            pid: SYNTHETIC_PID,
+            boot: BOOT.to_owned(),
+            port: PORT,
+        };
+        let health = json!({ "boot": BOOT, "pid": SYNTHETIC_PID });
+        let current = current_session("ses_old_inflight");
+        let mut snapshot = HashMap::new();
+
+        set_process_creation_for_tests(SYNTHETIC_PID, old_creation);
+        // 模拟 /health 与 /current 在旧代际发出，新代际在响应验收前出现。
+        set_process_creation_for_tests(SYNTHETIC_PID, new_creation);
+        let accepted = absorb_observation_with_creation(
+            &mut snapshot,
+            &reg,
+            STARTED_AT_MS,
+            &health,
+            &current,
+            STARTED_AT_MS + 1,
+            old_creation,
+        );
+        assert!(
+            !accepted && !snapshot.contains_key(&SYNTHETIC_PID),
+            "旧路由不得与新 FILETIME 组成窗口证据：{:?}",
+            snapshot.get(&SYNTHETIC_PID)
+        );
     }
 
     // ==== RED-2 断言（GREEN 实现后转绿）====
@@ -724,7 +1321,7 @@ mod tests {
         let mut snapshot = HashMap::new();
         let reg = registration();
         let squatter_health = json!({ "boot": "other-boot", "pid": PID });
-        assert!(!absorb_observation(
+        assert!(!absorb_test_observation(
             &mut snapshot,
             &reg,
             STARTED_AT_MS,
@@ -733,7 +1330,7 @@ mod tests {
             1_000
         ));
         let wrong_pid_health = json!({ "boot": BOOT, "pid": 999 });
-        assert!(!absorb_observation(
+        assert!(!absorb_test_observation(
             &mut snapshot,
             &reg,
             STARTED_AT_MS,
@@ -749,7 +1346,7 @@ mod tests {
     fn absorb_writes_fresh_observation_for_opened_and_home() {
         let mut snapshot = HashMap::new();
         let reg = registration();
-        assert!(absorb_observation(
+        assert!(absorb_test_observation(
             &mut snapshot,
             &reg,
             STARTED_AT_MS,
@@ -771,7 +1368,7 @@ mod tests {
         assert_eq!(written.pid, PID);
 
         // 随后读到 home：覆盖为 Home（权威「无」）
-        assert!(absorb_observation(
+        assert!(absorb_test_observation(
             &mut snapshot,
             &reg,
             STARTED_AT_MS,
@@ -791,7 +1388,7 @@ mod tests {
         let mut snapshot = HashMap::new();
         snapshot.insert(PID, stored(PID, 1_000, ResolvedObservation::Home));
         let reg = registration();
-        assert!(!absorb_observation(
+        assert!(!absorb_test_observation(
             &mut snapshot,
             &reg,
             STARTED_AT_MS,
@@ -910,7 +1507,7 @@ mod tests {
             }
         );
         // 恢复：确认 Home → 卡移除
-        assert!(absorb_observation(
+        assert!(absorb_test_observation(
             &mut snapshot,
             &registration(),
             STARTED_AT_MS,
@@ -929,7 +1526,7 @@ mod tests {
             "恢复读数 → 回到确认态（Home 权威移除卡）"
         );
         // 再恢复：确认 Opened(B) → 确认 B
-        assert!(absorb_observation(
+        assert!(absorb_test_observation(
             &mut snapshot,
             &registration(),
             STARTED_AT_MS,
@@ -1019,6 +1616,88 @@ mod tests {
         assert_eq!(resolved[0].1, opened_a(), "同代际且新鲜 → 确认态");
         assert_eq!(resolved[1].0, 22);
         assert_eq!(resolved[1].1, ResolvedObservation::Unknown, "无缓存 = 未知");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_scan_rejects_same_second_reused_pid_filetime() {
+        const PID: u32 = 0xffff_ffd1;
+        let process = AgentProcess {
+            pid: PID,
+            cpu_usage: 0.0,
+            cwd: None,
+            exe: None,
+            form: crate::session::ProcessForm::Cli,
+        };
+        let view = ObservationView {
+            observations: HashMap::from([(PID, stored(PID, 10_000, opened_a()))]),
+            claims: HashMap::from([(PID, BOOT.to_string())]),
+        };
+        crate::services::opencode_native::set_process_creation_for_tests(
+            PID,
+            PROCESS_CREATION_FIXTURE + 1,
+        );
+        let result =
+            resolved_for_processes_with(&[process], &|_| Some(STARTED_AT_MS), &view, 11_000);
+        assert_eq!(
+            result[0].1,
+            ResolvedObservation::Unknown,
+            "同秒复用不得沿用旧 SID"
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_scan_rejects_missing_observation_filetime() {
+        const PID: u32 = 0xffff_ffd2;
+        let process = AgentProcess {
+            pid: PID,
+            cpu_usage: 0.0,
+            cwd: None,
+            exe: None,
+            form: crate::session::ProcessForm::Cli,
+        };
+        let mut observation = stored(PID, 10_000, opened_a());
+        observation.process_creation = None;
+        let view = ObservationView {
+            observations: HashMap::from([(PID, observation)]),
+            claims: HashMap::from([(PID, BOOT.to_string())]),
+        };
+        crate::services::opencode_native::set_process_creation_for_tests(
+            PID,
+            PROCESS_CREATION_FIXTURE,
+        );
+        let result =
+            resolved_for_processes_with(&[process], &|_| Some(STARTED_AT_MS), &view, 11_000);
+        assert_eq!(
+            result[0].1,
+            ResolvedObservation::Unknown,
+            "缺失观察 FILETIME 不得推断"
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_scan_accepts_matching_filetime() {
+        const PID: u32 = 0xffff_ffd3;
+        let process = AgentProcess {
+            pid: PID,
+            cpu_usage: 0.0,
+            cwd: None,
+            exe: None,
+            form: crate::session::ProcessForm::Cli,
+        };
+        let view = ObservationView {
+            observations: HashMap::from([(PID, stored(PID, 10_000, opened_a()))]),
+            claims: HashMap::from([(PID, BOOT.to_string())]),
+        };
+        crate::services::opencode_native::set_process_creation_for_tests(
+            PID,
+            PROCESS_CREATION_FIXTURE,
+        );
+        let result =
+            resolved_for_processes_with(&[process], &|_| Some(STARTED_AT_MS), &view, 11_000);
+        assert_eq!(result[0].1, opened_a());
     }
 
     /// 消费链端到端（复审 M1）：同 PID 换代 / 进程死亡在**发布口径**直接 Unknown，
@@ -1557,6 +2236,268 @@ mod tests {
         );
         server.abort();
         let _ = server.await;
+    }
+
+    /// Windows 观察输出必须与扫描/seen 同口径：process_creation 是 FILETIME 100ns，
+    /// WindowsOpened 不再携带 sysinfo 毫秒启动时刻，杜绝两种单位混比。
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn windows_opened_sessions_freezes_filetime_creation() {
+        let pid = std::process::id();
+        let home = tempfile::tempdir().expect("临时 home 必须可建");
+        let home_path = home.path().to_path_buf();
+        let creation = crate::services::opencode_native::process_creation(pid)
+            .expect("本测试进程必须可取得 FILETIME");
+        let _guard = global_state_guard();
+        {
+            let mut state = state_lock();
+            state.observations.remove(&pid);
+            state.claims.remove(&pid);
+            state.loaded_observers.remove(&pid);
+        }
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("mock 观察者必须可监听回环");
+        let port = listener.local_addr().expect("mock 端口必须可读").port();
+        let registration_dir = registration_dir_for(&home_path);
+        std::fs::create_dir_all(&registration_dir).expect("登记目录必须可建");
+        std::fs::write(
+            registration_dir.join(format!("{pid}.json")),
+            json!({ "pid": pid, "boot": BOOT, "port": port, "at": 1 }).to_string(),
+        )
+        .expect("登记必须可写");
+        let server = tokio::spawn(async move {
+            use tokio::io::AsyncReadExt as _;
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    return;
+                };
+                let mut head = Vec::new();
+                let mut chunk = [0u8; 1024];
+                loop {
+                    match sock.read(&mut chunk).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => {
+                            head.extend_from_slice(&chunk[..n]);
+                            if head.windows(4).any(|window| window == b"\r\n\r\n") {
+                                break;
+                            }
+                        }
+                    }
+                }
+                let body = if head.starts_with(b"GET /health ") {
+                    json!({ "pid": pid, "boot": BOOT }).to_string()
+                } else {
+                    json!({
+                        "pid": pid,
+                        "boot": BOOT,
+                        "route": { "type": "session", "sessionID": "ses_filetime" }
+                    })
+                    .to_string()
+                };
+                write_http_json_response(&mut sock, &body).await;
+            }
+        });
+
+        let collect_home = home_path.clone();
+        collect_once_in(&collect_home).await;
+        server.abort();
+        let _ = server.await;
+        let opened = windows_opened_sessions(&home_path, Some("ses_filetime"));
+        {
+            let mut state = state_lock();
+            state.observations.remove(&pid);
+            state.claims.remove(&pid);
+            state.loaded_observers.remove(&pid);
+        }
+        let window = opened
+            .into_iter()
+            .find(|window| window.pid == pid)
+            .expect("真实观察必须产出 WindowsOpened");
+        assert_eq!(window.process_creation, creation);
+        assert!(
+            window.process_creation > u64::from(u32::MAX),
+            "FILETIME 不是 epoch ms"
+        );
+    }
+
+    /// mock 观察者辅助：读一个无 body 的 HTTP 请求头。
+    #[cfg(windows)]
+    async fn read_http_request_head(sock: &mut tokio::net::TcpStream) {
+        use tokio::io::AsyncReadExt as _;
+        let mut head = Vec::new();
+        let mut chunk = [0u8; 1024];
+        loop {
+            match sock.read(&mut chunk).await {
+                Ok(0) | Err(_) => return,
+                Ok(n) => {
+                    head.extend_from_slice(&chunk[..n]);
+                    if head.windows(4).any(|window| window == b"\r\n\r\n") {
+                        return;
+                    }
+                }
+            }
+        }
+    }
+
+    /// mock 观察者辅助：回写 JSON 响应并关流。
+    #[cfg(windows)]
+    async fn write_http_json_response(sock: &mut tokio::net::TcpStream, body: &str) {
+        use tokio::io::AsyncWriteExt as _;
+        let response = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            body.len(),
+            body
+        );
+        let _ = sock.write_all(response.as_bytes()).await;
+        let _ = sock.shutdown().await;
+    }
+
+    /// Windows 回归（登记换代 × 在途 /current 竞态）：采集已发出 /current 后挂起，
+    /// 测试把真实登记文件从旧 boot 推进到新 boot，再放行旧代际响应。旧响应迟到
+    /// 返回后不得写入观察、不得装载旧 installRoot，身份主张必须推进到新 boot
+    ///（同 pid 新代际不得继承旧窗口状态）。
+    ///
+    /// 回归 bug：HTTP 结束后仍以进入本轮时的 `reg` 为准，会把旧代际会话与装载根
+    /// 带进新代际（Windows 热重载期间的真实竞态）。
+    // 串行化锁是 std::sync::Mutex（与既有全局态用例共用）；本用例在 current-thread
+    // 运行时上只等本地 mock 服务，持锁跨 await 不会阻塞任何需要该锁的任务。
+    #[allow(clippy::await_holding_lock)]
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn windows_boot_advance_during_inflight_current_discards_old_reading() {
+        use tokio::sync::oneshot;
+
+        const OLD_BOOT: &str = "windows-regression-old-boot";
+        const NEW_BOOT: &str = "windows-regression-new-boot";
+        const OLD_SESSION: &str = "ses_old_generation";
+
+        let pid = std::process::id();
+        let home = tempfile::tempdir().expect("临时 home 必须可建");
+        let home_path = home.path().to_path_buf();
+        let old_root = home_path.join("old-install-root");
+
+        // 进程级共享态：与其它全局态用例串行化，并清掉同 pid 可能的残迹。
+        let _guard = global_state_guard();
+        {
+            let mut state = state_lock();
+            state.observations.remove(&pid);
+            state.claims.remove(&pid);
+            state.loaded_observers.remove(&pid);
+        }
+
+        // 真实登记文件（collect_once_in 的读取对象）：旧 boot + mock 观察者端口。
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("mock 观察者必须可监听回环");
+        let port = listener.local_addr().expect("mock 端口必须可读").port();
+        let registration_dir = registration_dir_for(&home_path);
+        std::fs::create_dir_all(&registration_dir).expect("登记目录必须可建");
+        let registration_path = registration_dir.join(format!("{pid}.json"));
+        std::fs::write(
+            &registration_path,
+            json!({ "pid": pid, "boot": OLD_BOOT, "port": port, "at": 1 }).to_string(),
+        )
+        .expect("旧代际登记必须可写");
+
+        let (current_seen_tx, current_seen_rx) = oneshot::channel();
+        let (release_current_tx, release_current_rx) = oneshot::channel();
+        let old_root_for_server = old_root.clone();
+        let server = tokio::spawn(async move {
+            // /health：旧代际身份合法应答（采集随后进入 /current）。
+            let (mut health_sock, _) = listener.accept().await.expect("mock /health 连接");
+            read_http_request_head(&mut health_sock).await;
+            write_http_json_response(
+                &mut health_sock,
+                &json!({ "pid": pid, "boot": OLD_BOOT }).to_string(),
+            )
+            .await;
+
+            // /current：先挂起，等测试推进真实登记后再回旧代际载荷。
+            let (mut current_sock, _) = listener.accept().await.expect("mock /current 连接");
+            read_http_request_head(&mut current_sock).await;
+            let _ = current_seen_tx.send(());
+            let _ = release_current_rx.await;
+            write_http_json_response(
+                &mut current_sock,
+                &json!({
+                    "pid": pid,
+                    "boot": OLD_BOOT,
+                    "route": { "type": "session", "sessionID": OLD_SESSION },
+                    "installRoot": old_root_for_server.to_string_lossy().into_owned(),
+                    "at": 1
+                })
+                .to_string(),
+            )
+            .await;
+        });
+
+        let collect_home = home_path.clone();
+        let mut collect = tokio::spawn(async move {
+            collect_once_in(&collect_home).await;
+        });
+
+        // 若采集在 /current 之前就结束（登记被判残迹/目录未建），给出明确失败原因。
+        tokio::time::timeout(Duration::from_secs(10), async {
+            tokio::select! {
+                seen = current_seen_rx => {
+                    seen.expect("mock /current 信号通道不得关闭");
+                }
+                finished = &mut collect => {
+                    panic!("collect_once_in 未等到 /current 即结束：{finished:?}");
+                }
+            }
+        })
+        .await
+        .expect("采集必须在 10s 内经 /health 进入 /current");
+
+        // /current 在途期间推进真实登记：同 pid、同端口、新 boot。
+        std::fs::write(
+            &registration_path,
+            json!({ "pid": pid, "boot": NEW_BOOT, "port": port, "at": 2 }).to_string(),
+        )
+        .expect("新代际登记必须可写");
+        release_current_tx
+            .send(())
+            .expect("mock /current 必须仍等待放行");
+
+        tokio::time::timeout(Duration::from_secs(10), collect)
+            .await
+            .expect("collect_once_in 必须在 10s 内结束")
+            .expect("collect_once_in 任务不得 panic");
+        server.abort();
+        let _ = server.await;
+
+        let (observation, loaded_root, claim) = {
+            let state = state_lock();
+            (
+                state.observations.get(&pid).cloned(),
+                state.loaded_observers.get(&pid).map(|o| o.root.clone()),
+                state.claims.get(&pid).cloned(),
+            )
+        };
+        // 先清理共享态：断言失败也不污染其它用例。
+        {
+            let mut state = state_lock();
+            state.observations.remove(&pid);
+            state.claims.remove(&pid);
+            state.loaded_observers.remove(&pid);
+        }
+
+        assert!(
+            observation.is_none(),
+            "旧代际 /current 响应不得写入观察（会复活旧会话）：{observation:?}"
+        );
+        assert!(
+            loaded_root.is_none(),
+            "旧代际 installRoot 不得作为装载根进入新代际：{loaded_root:?}"
+        );
+        assert_eq!(
+            claim.as_deref(),
+            Some(NEW_BOOT),
+            "磁盘登记已换代，身份主张必须推进到新 boot"
+        );
     }
 
     // ==== 测试注入缝 ====

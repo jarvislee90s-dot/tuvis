@@ -956,8 +956,7 @@ pub async fn dismiss_session_cards(
 /// R5 一键 resume（桌面卡「在电脑上打开」）：按 session_id 在当前快照里找会话，
 /// 交 inject::resume 核心开终端恢复（Windows wt/conhost、macOS iTerm2/Terminal）。
 /// 数据同源：动作路径经扫描总线的 ensure_fresh 取新鲜快照（龄超 2s 则补扫并等待，
-/// 上限 3s；超时按现有快照降级继续），与看板同一份数据；id 跨工具撞名取第一个
-/// 匹配（远端 session-open 端点同口径）。命令表未收录的
+/// 上限 3s；超时按现有快照降级继续），与看板同一份数据。命令表未收录的
 /// 工具 / 无 cwd 由核心返回哨兵串，转译为前端可展示的中文文案；本机路径不写审计
 /// （audit_write 需设备身份，审计口径 = 远端设备动作留痕，见 inject::resume 模块注释）。
 /// 评审 M3：快照读取 + 核心并进同一 spawn_blocking——核心内 `where wt` 首调探测是
@@ -997,30 +996,81 @@ fn map_restore_flow_to_result(
 /// iTerm2/Terminal；F4 项 4A 起 opencode 回执=真实窗口观察——pending 待确认态，
 /// 未核实不冒充成功）。数据同源：动作路径经扫描总线的 ensure_fresh 取新鲜快照
 /// （龄超 2s 则补扫并等待，上限 3s；超时按现有快照降级继续），与看板同一份数据；
-/// id 跨工具撞名取第一个匹配（远端 session-open 端点同口径）。命令表未收录的
+/// 按工具和 id 消歧，并核对归档；旧调用未指定工具时仅接受唯一目标。命令表未收录的
 /// 工具 / 无 cwd 由核心返回哨兵串，转译为前端可展示的中文文案；本机路径不写审计
 /// （audit_write 需设备身份，审计口径 = 远端设备动作留痕，见 inject::resume 模块注释）。
 /// 评审 M3：快照读取 + 核心并进同一 spawn_blocking——核心内 `where wt` 首调探测是
 /// 同步进程等待，留在闭包里不占 tokio worker（冷启动兜底扫描同样不进主线程）。
 #[tauri::command]
-pub async fn session_open(app: tauri::AppHandle, session_id: String) -> Result<(), String> {
+pub async fn session_open(
+    app: tauri::AppHandle,
+    session_id: String,
+    agent_type: Option<String>,
+) -> Result<(), String> {
     let sid = session_id.trim().to_string();
     if sid.is_empty() {
         return Err("SESSION_ID_MISSING: 缺少 session_id".to_string());
     }
+    if agent_type
+        .as_deref()
+        .is_some_and(|tool| crate::database::agent_type_from_tool_id(tool).is_none())
+    {
+        return Err("INVALID_AGENT_TYPE: 不支持的工具类型".to_string());
+    }
     tauri::async_runtime::spawn_blocking(move || {
-        // mut：T3 信任归一在 spawn 前原地改写 project_path（claude 专属，只读
-        // ~/.claude.json 永不写）
-        let mut session = crate::adapter::scan_bus::ensure_fresh(
+        let matches_tool = |tool: &str| agent_type.as_deref().is_none_or(|t| t == tool);
+        let mut live: Vec<_> = crate::adapter::scan_bus::ensure_fresh(
             std::time::Duration::from_secs(2),
             std::time::Duration::from_secs(3),
         )
         .data
         .sessions
         .iter()
-        .find(|s| s.id == sid)
+        .filter(|s| s.id == sid && matches_tool(s.agent_type.tool_id()))
         .cloned()
-        .ok_or_else(|| "会话不在当前列表（可能已退出）".to_string())?;
+        .collect();
+        let archived: Vec<_> = crate::database::query_archive_all()
+            .into_iter()
+            .filter(|row| row.session_id == sid && matches_tool(&row.agent_type))
+            .collect();
+        if live.len() > 1 || archived.len() > 1 {
+            return Err("AMBIGUOUS_SESSION: 会话目标不唯一，已拒绝打开".to_string());
+        }
+        if let (Some(active), Some(row)) = (live.first(), archived.first()) {
+            if active.agent_type.tool_id() != row.agent_type
+                || active.project_path != row.project_path
+                || active.dsh_instance_id != row.dsh_instance_id
+            {
+                return Err("AMBIGUOUS_SESSION: 会话目标不一致，已拒绝打开".to_string());
+            }
+        }
+        let mut session = live
+            .pop()
+            .ok_or_else(|| "会话不在当前列表（可能已退出）".to_string())?;
+        let is_opencode = session.agent_type == crate::session::AgentType::OpenCode;
+        let guarded_sid = session.id.clone();
+        let check_creation = |sid: &str| {
+            let conn = crate::database::connection::DB
+                .lock()
+                .map_err(|_| "OC_STORE_FAILED: 无法检查创建记录".to_string())?;
+            crate::database::dao::opencode_creates::contains_session(&conn, sid)
+                .map_err(|_| "OC_STORE_FAILED: 无法检查创建记录".to_string())
+        };
+        if is_opencode && check_creation(&guarded_sid)? {
+            return Err("OC_RESTORE_PENDING: 请先检查原创建记录".to_string());
+        }
+        let guard_delivery = move |spec: &crate::inject::resume::SpawnSpec| {
+            if !is_opencode {
+                return crate::inject::resume::spawn_terminal(spec);
+            }
+            let _delivery = crate::database::dao::opencode_creates::WINDOW_DELIVERY
+                .lock()
+                .unwrap_or_else(|err| err.into_inner());
+            if check_creation(&guarded_sid)? {
+                return Err("OC_RESTORE_PENDING: 请先检查原创建记录".to_string());
+            }
+            crate::inject::resume::spawn_terminal(spec)
+        };
         // T3 信任归一：命中已信任条款复用其精确 casing（防 claude 信任弹窗挂起）。
         // 桌面发起 → 桌面 surface：不冒用会话状态卡浮窗（NotificationPayload 形态
         // 是会话卡，信任提醒非会话卡）——走系统通知 toast（consume_codex_trust_notice
@@ -1030,7 +1080,7 @@ pub async fn session_open(app: tauri::AppHandle, session_id: String) -> Result<(
             crate::inject::resume::normalize_cwd_for_trust(&mut session, home.as_deref());
         let flow = crate::inject::restore_pending::open_restore_with_pending(
             &session,
-            &crate::inject::resume::spawn_terminal,
+            &guard_delivery,
             false,
         );
         let r = map_restore_flow_to_result(flow);

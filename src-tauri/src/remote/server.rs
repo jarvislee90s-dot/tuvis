@@ -143,7 +143,32 @@ async fn mobile_index() -> Response {
 }
 
 /// 活跃连接句柄表（clippy::type_complexity 门禁适配：复杂类型抽别名，语义同原稿内联形）
-type DeviceConns = std::collections::HashMap<String, Vec<(u64, tokio::sync::oneshot::Sender<()>)>>;
+type DeviceConns =
+    std::collections::HashMap<String, Vec<(u64, u64, tokio::sync::oneshot::Sender<()>)>>;
+
+/// SSE 请求携带的原 listener owner（serve 时为该代请求注入）。注册/拒绝只认它，
+/// 绝不在注册时读取 registry 的“当前代”，避免旧请求挂到新代后冒充新代。
+#[derive(Clone, Copy, Debug)]
+pub struct ListenerOwner(pub(crate) u64);
+
+pub type CreateProgramResolver = dyn Fn(
+        &str,
+    ) -> Result<
+        crate::linker::program_locator::ResolvedProgram,
+        crate::linker::program_locator::LocatorError,
+    > + Send
+    + Sync;
+
+pub(crate) fn listener_owner_of(ext: Option<axum::Extension<ListenerOwner>>) -> u64 {
+    ext.map(|axum::Extension(owner)| owner.0).unwrap_or(0)
+}
+
+#[derive(Default)]
+struct SseState {
+    conns: DeviceConns,
+    /// 已撤销 owner 水位：`owner <= closed_through` 的迟到注册一律立即关闭。
+    closed_through: u64,
+}
 type DshConsoleUpstreamSource = dyn Fn(
         &str,
     ) -> Result<
@@ -196,7 +221,7 @@ fn release_connections(n: usize) {
 /// 不与 store/pairing 锁嵌套（锁序红线：registry 永远最后进最先出）。
 #[derive(Default)]
 pub struct SseRegistry {
-    inner: std::sync::Mutex<DeviceConns>,
+    inner: std::sync::Mutex<SseState>,
     next_id: std::sync::atomic::AtomicU64,
 }
 
@@ -204,20 +229,38 @@ impl SseRegistry {
     /// 注册一条连接：返回 (连接 id, 关闭信号接收端)。
     /// 返回的 Receiver 在 disconnect_device/disconnect_all 或 Sender 被 drop 时给出信号
     pub fn register(&self, device: &str) -> (u64, tokio::sync::oneshot::Receiver<()>) {
+        self.register_for(device, 0)
+    }
+
+    /// 按请求携带的原 listener owner 注册。
+    ///
+    /// owner 已撤销（`owner <= closed_through`）时不插入条目，直接返回已关闭的
+    /// receiver：旧请求即使在新代启动后迟到运行，也只能立即收尾，不能冒充新代。
+    pub fn register_for(
+        &self,
+        device: &str,
+        owner: u64,
+    ) -> (u64, tokio::sync::oneshot::Receiver<()>) {
+        // 0 是「拒绝注册」哨兵：真实连接 id 从 1 起，Drop 反注册对 0 恒 no-op，
+        // 不会误删同一设备的第一条合法连接。
         let id = self
             .next_id
-            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            .wrapping_add(1);
         let (tx, rx) = tokio::sync::oneshot::channel();
-        {
-            // 插入条目与在线计数 +1 必须在**同一临界区**内完成：若先释放注册表锁再计数，
-            // 并发的 disconnect_*（或紧随其后的自然断开）可能在计数还是 0 时就递减
-            // （saturating 到 0），随后本次 +1 把计数留在 1 而注册表里已无对应条目，
-            // unregister 无从修复 → any_connection() 永久为真、节奏永不降档。
-            let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-            guard.entry(device.to_string()).or_default().push((id, tx));
-            // 在线计数 +1（与下表条目严格配对；读侧 server::any_connection）
-            SSE_CONNS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let mut state = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if id == 0 || (owner != 0 && owner <= state.closed_through) {
+            // 不注册、不计数；Sender 立即 drop，等待方收到关闭。
+            drop(tx);
+            return (0, rx);
         }
+        state
+            .conns
+            .entry(device.to_string())
+            .or_default()
+            .push((id, owner, tx));
+        // 在线计数 +1（与下表条目严格配对；读侧 server::any_connection）
+        SSE_CONNS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         (id, rx)
     }
 
@@ -225,12 +268,16 @@ impl SseRegistry {
     /// 写法适配（clippy::option_map_unit_fn 门禁）：原稿 `.map(|v| …)` 改 `if let`，语义不变。
     /// **只有真的摘掉了一条**才递减在线计数（重复 Drop / 未知 id 不得多减）
     pub fn unregister(&self, device: &str, id: u64) {
+        // 0 = 被拒绝的注册（未插入条目）；反注册必须 no-op，不能误删真实 id=1 的连接。
+        if id == 0 {
+            return;
+        }
         // 摘除与计数递减同持一把锁：先减后放锁会给并发 register 留下「条目已无、计数未减」的窗口
-        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        let removed = match guard.get_mut(device) {
+        let mut state = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let removed = match state.conns.get_mut(device) {
             Some(v) => {
                 let before = v.len();
-                v.retain(|(i, _)| *i != id);
+                v.retain(|(i, _, _)| *i != id);
                 before - v.len()
             }
             None => 0,
@@ -241,14 +288,13 @@ impl SseRegistry {
     /// 断开指定设备的全部连接，返回断开数
     pub fn disconnect_device(&self, device: &str) -> usize {
         // 移除与计数递减同持一把锁（避免释放锁后、减计数前与 register 交错的计数漂移）
-        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        let removed = guard
+        let mut state = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let removed = state
+            .conns
             .remove(device)
             .map(|v| {
-                // 编译适配（oneshot::Sender::send 消费 self，不能按引用迭代 send）：
-                // 先取长度，再按值迭代逐个 send
                 let n = v.len();
-                for (_, tx) in v {
+                for (_, _, tx) in v {
                     let _ = tx.send(());
                 }
                 n
@@ -258,18 +304,69 @@ impl SseRegistry {
         removed
     }
 
-    /// 断开全部设备连接（停止远程 / 全部吊销），返回断开数
+    /// 按 listener owner 撤销：推进已撤销水位，只关闭该代连接。
+    /// 该代之后到达的注册会在同一临界区被立即拒绝。
+    pub fn close_generation(&self, owner: u64) -> usize {
+        if owner == 0 {
+            return 0;
+        }
+        let mut state = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        state.closed_through = state.closed_through.max(owner);
+        let mut removed = 0usize;
+        for entries in state.conns.values_mut() {
+            let mut kept = Vec::with_capacity(entries.len());
+            for (id, entry_owner, tx) in entries.drain(..) {
+                if entry_owner == owner {
+                    let _ = tx.send(());
+                    removed += 1;
+                } else {
+                    kept.push((id, entry_owner, tx));
+                }
+            }
+            *entries = kept;
+        }
+        state.conns.retain(|_, entries| !entries.is_empty());
+        release_connections(removed);
+        removed
+    }
+
+    /// 断开全部设备连接（设备撤权/全部吊销），返回断开数。
+    ///
+    /// **不推进 listener 关闭水位**：撤权不能等同于关闭监听代，否则同一监听代重新
+    /// 配对后的新 SSE 会被 `closed_through` 永久拒绝。监听关闭走
+    /// [`Self::close_generation`] 或 [`Self::close_all_for_listener_shutdown`]。
     pub fn disconnect_all(&self) -> usize {
-        let mut map = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        let n: usize = map.values().map(Vec::len).sum();
-        // 编译适配（send 消费 Sender，需持所有权迭代）：drain 等价于原稿的
-        // 「逐个 send 后 map.clear()」
-        for (_, v) in map.drain() {
-            for (_, tx) in v {
+        let mut state = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let n: usize = state.conns.values().map(Vec::len).sum();
+        for (_, v) in state.conns.drain() {
+            for (_, _, tx) in v {
                 let _ = tx.send(());
             }
         }
         // drain 与计数递减同持一把锁（guard 在本行之后才随函数返回释放）
+        release_connections(n);
+        n
+    }
+
+    /// 停服兜底：listener owner 未知时断开全部连接，并把关闭水位推进到当前在场的
+    /// 最大 owner，使旧代的迟到注册不能复活。设备撤权不得调用本方法。
+    pub fn close_all_for_listener_shutdown(&self) -> usize {
+        let mut state = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        state.closed_through = state.closed_through.max(
+            state
+                .conns
+                .values()
+                .flatten()
+                .map(|(_, owner, _)| *owner)
+                .max()
+                .unwrap_or(0),
+        );
+        let n: usize = state.conns.values().map(Vec::len).sum();
+        for (_, v) in state.conns.drain() {
+            for (_, _, tx) in v {
+                let _ = tx.send(());
+            }
+        }
         release_connections(n);
         n
     }
@@ -279,6 +376,7 @@ impl SseRegistry {
         self.inner
             .lock()
             .unwrap_or_else(|e| e.into_inner())
+            .conns
             .get(device)
             .is_some_and(|v| !v.is_empty())
     }
@@ -318,11 +416,21 @@ pub(crate) struct SseConnGuard {
 
 impl SseConnGuard {
     /// 注册一条连接：返回 (守卫, 关闭信号接收端)
+    #[cfg(test)]
     pub(crate) fn register(
         registry: &std::sync::Arc<SseRegistry>,
         device: &str,
     ) -> (Self, tokio::sync::oneshot::Receiver<()>) {
-        let (id, close_rx) = registry.register(device);
+        Self::register_for(registry, device, 0)
+    }
+
+    /// 按请求携带的原 listener owner 注册；owner 已撤销时立即返回关闭信号。
+    pub(crate) fn register_for(
+        registry: &std::sync::Arc<SseRegistry>,
+        device: &str,
+        owner: u64,
+    ) -> (Self, tokio::sync::oneshot::Receiver<()>) {
+        let (id, close_rx) = registry.register_for(device, owner);
         (
             Self {
                 registry: registry.clone(),
@@ -337,6 +445,119 @@ impl SseConnGuard {
 impl Drop for SseConnGuard {
     fn drop(&mut self) {
         self.registry.unregister(&self.device, self.id);
+    }
+}
+
+/// 仅测试/隔离夹具：真实 SSE handler 在「鉴权已过、注册之前」的可控闸。
+///
+/// 按原请求的 device + listener owner 命中，不绕过 gate；用途是让用例确定性地
+/// 先完成停服（owner 水位）或设备撤权，再放行注册，断言零存活流。
+#[cfg(any(test, feature = "opencode-coordinator-tests"))]
+pub struct SseRegisterHold {
+    pub reached: tokio::sync::Notify,
+    pub release: tokio::sync::Notify,
+    armed: std::sync::atomic::AtomicBool,
+}
+
+#[cfg(any(test, feature = "opencode-coordinator-tests"))]
+impl SseRegisterHold {
+    pub fn new() -> Self {
+        Self {
+            reached: tokio::sync::Notify::new(),
+            release: tokio::sync::Notify::new(),
+            armed: std::sync::atomic::AtomicBool::new(true),
+        }
+    }
+}
+
+#[cfg(any(test, feature = "opencode-coordinator-tests"))]
+impl Default for SseRegisterHold {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+#[cfg(any(test, feature = "opencode-coordinator-tests"))]
+static SSE_REGISTER_HOLD: std::sync::Mutex<Option<(std::sync::Arc<SseRegisterHold>, String, u64)>> =
+    std::sync::Mutex::new(None);
+
+/// 武装一次注册前闸：只有 device 与 owner 都匹配的真实请求会命中。
+#[cfg(any(test, feature = "opencode-coordinator-tests"))]
+pub fn arm_sse_register_hold_for_tests(
+    hold: std::sync::Arc<SseRegisterHold>,
+    device: String,
+    owner: u64,
+) {
+    *SSE_REGISTER_HOLD
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some((hold, device, owner));
+}
+
+#[cfg(any(test, feature = "opencode-coordinator-tests"))]
+async fn pass_sse_register_hold(device: &str, owner: u64) {
+    let hold = {
+        let mut slot = SSE_REGISTER_HOLD
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        match slot.as_ref() {
+            Some((_, expected_device, expected_owner))
+                if expected_device == device && *expected_owner == owner =>
+            {
+                slot.take().map(|(hold, _, _)| hold)
+            }
+            _ => None,
+        }
+    };
+    if let Some(hold) = hold {
+        if hold.armed.swap(false, std::sync::atomic::Ordering::SeqCst) {
+            hold.reached.notify_one();
+            hold.release.notified().await;
+        }
+    }
+}
+
+/// 生产 SSE handler 共用注册入口：先过仅测试闸，再按原 listener owner 注册。
+/// 测试未武装时零额外分支；owner 已停服时注册仍由注册表水位拒绝。
+pub(crate) async fn register_sse_connection(
+    registry: &std::sync::Arc<SseRegistry>,
+    device: &str,
+    owner: u64,
+) -> (SseConnGuard, tokio::sync::oneshot::Receiver<()>) {
+    #[cfg(any(test, feature = "opencode-coordinator-tests"))]
+    pass_sse_register_hold(device, owner).await;
+    SseConnGuard::register_for(registry, device, owner)
+}
+
+/// SSE 注册后的设备授权三态。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SseDeviceState {
+    /// 已证实仍有效。
+    Current,
+    /// 已确定撤权/过期：只关闭本流。
+    Invalid,
+    /// 本次无法读取（数据库忙）：不得当作有效而开始发送数据，也不得误判撤权
+    /// 去关闭其他仍在线监听；调用方应让**新流**以 503/空流收尾。
+    Busy,
+}
+
+/// 注册后设备授权复核。空设备只出现在不经 gate 的旧测试/内部直调；生产 SSE
+/// 一律有 device。
+pub(crate) fn sse_device_state(st: &RemoteState, device: &str) -> SseDeviceState {
+    if device.is_empty() {
+        return SseDeviceState::Current;
+    }
+    match st.store.try_with(|conn| {
+        crate::remote::pairing::device_valid_checked(
+            conn,
+            device,
+            chrono::Utc::now().timestamp_millis(),
+        )
+    }) {
+        Some(Ok(true)) => SseDeviceState::Current,
+        Some(Ok(false)) => SseDeviceState::Invalid,
+        // SQLite 忙 / I/O 失败不是撤权：不能当作 Invalid 误关流，也不能当 Current
+        // 放行发送；归 Busy，由调用方按 503 收尾。
+        Some(Err(_)) | None => SseDeviceState::Busy,
     }
 }
 
@@ -414,6 +635,121 @@ pub type CreateDiscoverFn = dyn Fn(&str, std::time::SystemTime, &str) -> Vec<Str
 /// Ok(pid)/Err 假体——真实轮询含 1.2s 步距睡眠，不缝则全链端点测试必烧 30s。
 pub type CreatePidFindFn = dyn Fn(&str, &std::path::Path) -> Result<u32, String> + Send + Sync;
 
+/// 起窗入参（**相机内容**：不含任何工具参数决策表——固定 argv 由调用方给）：
+/// - `launch_entry`：**唯一冻结入口**（`program_resolver` 的结论，经 CreateRun 一路
+///   带到最终起窗；执行层不得再按裸名二次搜索）；
+/// - `args`：工具固定参数（OpenCode = `--standalone`，取自 T1 冻结表；**首句绝不在
+///   其中**——命令行对所有本机进程可见，且会绕过输入法与编辑语义）；
+/// - `cwd`：已 trim + canonicalize 的目标目录。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CreateLaunchRequest {
+    /// 绝对入口（生产保证为真实 `.exe`；包装器由调用方在起窗前拒绝）
+    pub launch_entry: std::path::PathBuf,
+    /// 固定 argv（分体传入，不经 shell 二次分词）
+    pub args: Vec<String>,
+    /// 目标工作目录
+    pub cwd: String,
+}
+
+/// 直起成功后的根锚：**本次请求亲手拉起的** TUI 根进程 pid + `GetProcessTimes`
+/// 创建代际（Unix 毫秒，OS 精确值）。与 sysinfo 整秒 `start_time` 不同，此值可在
+/// 发包前做等值复核——同路径进程在 1s 内复用 PID 会被代际失配拒掉。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LaunchedRoot {
+    pub pid: u32,
+    pub created_ms: u64,
+}
+
+/// **受控直起**缝类型（共享新建，2026-12-08）：用冻结的绝对入口 + 调用方固定 argv
+/// 拉起独占控制台的 TUI 根进程，返回其创建代际锚。
+///
+/// 与 [`CreatePidFindFn`] 的区别不是精度而是**因果**：pid_finder 按「同名 + cwd +
+/// 新鲜度」在进程表里找（同目录既有实例只能靠新鲜度区分，且 1s 内复用不可辨）；
+/// 本缝的产品是**本次请求亲手拉起的根进程**，后续定位只能从这根父链上取，同目录
+/// 旧实例天然不在候选面。
+///
+/// 生产 = `window::launch_track::spawn_tui_console`（真实 `.exe` +
+/// `CREATE_NEW_CONSOLE`）；测试 = 记录请求并返回固定锚（零真实起窗）。
+/// 失败 = 结构化 `Err`（管线按 `spawn_failed` 收口，不重试起窗）。
+pub type CreateLaunchFn =
+    dyn Fn(&CreateLaunchRequest) -> Result<LaunchedRoot, String> + Send + Sync;
+
+/// **可信定位**缝类型（共享新建，2026-12-08）：给定根锚与期望程序，只从
+/// 「根本身 ∪ 经父链可证的后代」里选唯一镜像命中者；零候选 → `Pending`（继续等，
+/// 有预算），根没了/多义 → 不可发包。生产 = `window::launch_track::locate_tui`
+/// （sysinfo 快照 + `GetProcessTimes` 精确代际收紧，Found 恒携精确代际）；
+/// 测试 = 脚本化序列（先 Pending 再 Found 等）。
+/// **每次调用都是新快照**——调用方不得缓存结论；发包前必须再问一次
+/// （生产复核点另有 `launch_track::confirm_target` 做根代际 + 目标代际双比对）。
+pub type CreateLocateFn = dyn Fn(
+        &LaunchedRoot,
+        &crate::window::launch_track::LaunchScope<'_>,
+    ) -> crate::window::launch_track::LocateOutcome
+    + Send
+    + Sync;
+
+/// **发包前归属复核**缝（2026-12-09 规格复审阻断③）：tracked 路径每次按键/注入前
+/// 重新定位并要求 (pid, 精确代际) 与锚定完全一致。**平台无关签名**——Windows 生产
+/// 转 `launch_track::confirm_target`；非 Windows 恒 false（该平台不走 tracked 路径，
+/// 默认拒绝比放行安全）。这样 `remote/api.rs` 不含 `#[cfg(windows)]` 分支，Mac
+/// 构建面完整。
+pub type CreateConfirmFn = dyn Fn(
+        &LaunchedRoot,
+        &crate::window::launch_track::TuiTarget,
+        &crate::window::launch_track::LaunchScope<'_>,
+    ) -> bool
+    + Send
+    + Sync;
+
+/// **严格 PID 文本注入**缝（阻断①：附加失败即停、绝不落祖先控制台）：
+/// 参数 = (pid, 已核验目标的 OS 创建代际 Unix 毫秒, text, 族规格)。代际是
+/// **入缝即核验**的钉住值：严格路径在同一控制台临界区内 OpenProcess 持句柄、
+/// `GetProcessTimes` 比对代际后才附加（等锁期间目标退出 + PID 复用 → 结构化
+/// 失败、零写入）。`Ok(t)` 中的 `t` = **提交回车写出前的 epoch 毫秒**（锁内采样，
+/// 只有正文与提交键都写成功才返回）——管线用它当物化回读的「新 user 消息」下界。
+/// Windows 生产 = `windows_console::inject_text_spec_strict`；测试 = 记录
+/// (pid, created, text) 并回固定时间戳。其它平台如实 `Err`（无此注入面）。
+pub type CreateStrictTextFn = dyn Fn(u32, u64, &str, &crate::inject::families::FamilySpec) -> Result<i64, String>
+    + Send
+    + Sync;
+
+/// **严格 PID 单键注入**缝（与 [`CreateStrictTextFn`] 同规）：共享新建在 tracked 路径
+/// 上一律经它发键（当前 OpenCode 账本无处置键，命中弹窗即拒绝，正常路径零键）。
+pub type CreateStrictKeyFn = dyn Fn(u32, u64, &str, &crate::inject::families::FamilySpec) -> Result<(), String>
+    + Send
+    + Sync;
+
+/// **本次窗口的原生 `Opened` 观察**缝（阻断②）：参数 = 本次已核验 TUI pid 的创建代际
+/// （Unix 毫秒，来自 tracked 定位）与待确认会话 id；`Some(true)` = 该 pid 的观察记录
+/// 确实是 `Opened{session_id}` 且进程代际仍一致（可作新 SID 的归属证据）；`Some(false)`
+/// = 观察存在但指另一会话/代际已变；`None` = 无观察（未知，绝不据此猜 SID）。
+/// 生产 = `monitor::opencode_observation::windows_opened_session_for(pid, creation, sid)`
+/// （Windows）；测试 = 脚本化假体；非 Windows 恒 None。
+pub type CreateOpenedProbeFn = dyn Fn(u32, u64, &str) -> Option<bool> + Send + Sync;
+
+/// **严格 PID 屏读**缝（阻断①的读侧）：参数 = (本次已核验 TUI pid, 该目标的 OS
+/// 创建代际 Unix 毫秒)；只附加该 pid 本体读可见窗口，附加前在临界区内以持句柄
+/// 方式复核代际，**失败即 Err、绝不回退祖先控制台**。Windows 生产 =
+/// `windows_console::read_screen_window_strict`；测试 = 脚本化屏序列；非 Windows
+/// 恒 `Err`（该平台不走 tracked 路径）。旧 `RemoteState.screen_probe` 保持原样
+/// 给其它工具（本缝仅 tracked 路径消费）。
+pub type CreateStrictScreenFn = dyn Fn(u32, u64) -> Result<Vec<String>, String> + Send + Sync;
+
+/// **本次新会话回读证据**缝（共享新建物化 P1，2026-12-09）：参数 =
+/// (tool, 目标目录, 已被观察证实的 SID, 派发边界 epoch ms)。返回 `Ok(Some(evidence))`
+/// = 读到会话自身创建时刻与「派发之后」的最早 user 正文；`Ok(None)` = 会话行不存在；
+/// `Err` = 库不可读（未知，不发成功）。Windows 生产 = opencode 只读副本查询
+/// `inject::create_discover::readback_new_session`；测试 = 假证据（零真实库）。
+/// 仅 tracked 路径消费；其它工具的 confirm_probe 语义逐字不变。
+pub type CreateReadbackFn = dyn Fn(
+        &str,
+        &std::path::Path,
+        &str,
+        i64,
+    ) -> Result<Option<crate::inject::create_discover::NewSessionEvidence>, String>
+    + Send
+    + Sync;
+
 /// 远程新建会话任务共享态（C6）：**内存态，不持久化**——兔维斯 重启即丢任务，
 /// status 端点 404 引导重试（spec §3）。
 #[derive(Debug, Clone)]
@@ -427,6 +763,35 @@ pub struct CreateTaskShared {
     pub session_id: Option<String>,
     /// 起窗后锚定的 TUI pid
     pub spawned_pid: Option<u32>,
+    /// 仅系统明确没有启动进程时，才允许用户以新请求重试。
+    pub retryable_before_launch: bool,
+    /// 窗口型请求身份（device, requestId, directory, 意图摘要）——摘要 = 目录 +
+    /// **实际首句原文**（空白记空串，实际发送仍按默认 hi）：同 ID 换正文必须冲突，
+    /// 不能悄悄另发。非窗口型工具恒 None。
+    pub(crate) window_request: Option<WindowRequestIntent>,
+}
+
+/// 窗口型请求的持久去重身份（内存态；持久占位在 DAO 同一摘要上做）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct WindowRequestIntent {
+    pub device_id: String,
+    pub request_id: String,
+    pub directory: String,
+    /// SHA-256(目录 \0 首句原文)；空白首句记 `""`。
+    pub intent_digest: [u8; 32],
+}
+
+impl WindowRequestIntent {
+    /// 意图摘要单点：目录（trim 后半串）+ 原始首句（空白归一为空串）。
+    /// 与 DAO 既有 `Sha256::digest(..).into()` 同口径（同一 sha2 版本可转 [u8;32]）。
+    pub(crate) fn digest_of(directory: &str, first_message: &str) -> [u8; 32] {
+        use sha2::{Digest as _, Sha256};
+        let mut material = Vec::with_capacity(directory.len() + 1 + first_message.len());
+        material.extend_from_slice(directory.as_bytes());
+        material.push(0u8);
+        material.extend_from_slice(first_message.as_bytes());
+        Sha256::digest(&material).into()
+    }
 }
 
 /// 远程新建会话任务簿 + create 域缝束（C6）。
@@ -451,6 +816,45 @@ pub struct CreateTaskHub {
     /// 扫描 + OnceLock）；测试注入真假体——OnceLock 进程级缓存使真探测在无该工具
     /// 的机器上恒 false，「合法 → 200」用例将不确定，故缝出（C6 报告登记）
     pub tool_probe: Box<dyn Fn(&str) -> bool + Send + Sync>,
+    /// 程序定位缝（2026-12-08）：新建会话在请求时刻**冻结**绝对 launch entry，
+    /// 随 CreateRun / SpawnSpec 一路带到最终起窗——执行器不再按裸名二次搜索。
+    /// 生产 = `program_locator::resolve_tool_program`（唯一选择结果）；测试 =
+    /// 假体（临时路径），与 tool_probe 同为「零真实 FS」契约。
+    pub program_resolver: Box<CreateProgramResolver>,
+    /// **仅测试夹具**：为 true 时，resolver 成功后再按 `tool_probe` 复核一次
+    /// （保留既有「工具门 third-gate false → 400」夹具语义）。生产恒 false——
+    /// 生产只认 `program_resolver` 的冻结结论，同一 resolver 不得二次解析否决。
+    pub enforce_tool_probe_after_resolve: bool,
+    /// **受控直起缝**（共享新建，2026-12-08）：Windows OpenCode 新建改为「亲手拉起
+    /// → 只认这根父链」，不再用同目录同名进程猜归属。生产 =
+    /// `window::launch_track::spawn_tui_console`；测试 = 记录请求 + 固定锚。
+    /// 消费方 = `run_create_pipeline` 的起窗段（`run_opencode_window_only` 废止后）。
+    /// 其它工具继续走 `pid_finder`——本缝不改变它们的起窗与锚定语义。
+    pub launcher: Box<CreateLaunchFn>,
+    /// **可信定位缝**（共享新建，2026-12-08）：与 `launcher` 成对；生产 =
+    /// `window::launch_track::locate_tui`。返回 `Pending` 时管线按步距继续轮询
+    /// （有界），`Ambiguous`/`RootGone` 直接失败且**零按键零文本**。
+    pub locator: Box<CreateLocateFn>,
+    /// 发包前归属复核缝（阻断③，平台无关签名）：生产 Windows 转
+    /// `launch_track::confirm_target`，非 Windows 恒 false。仅 tracked 路径消费。
+    pub confirm_target: Box<CreateConfirmFn>,
+    /// 严格 PID 文本注入缝（阻断①）：附加失败即停、绝不落祖先控制台。
+    /// 仅 tracked 路径消费；其它工具继续经 `injector` 缝（语义不变）。
+    pub inject_strict_text: Box<CreateStrictTextFn>,
+    /// 严格 PID 单键注入缝（阻断①）：同 [`Self::inject_strict_text`]。
+    pub inject_strict_key: Box<CreateStrictKeyFn>,
+    /// 本次窗口原生 `Opened` 观察缝（阻断②）：物化段用「本次 pid 的 Opened 观察」
+    /// 限定会话，不用同目录第一条时间命中猜 SID。生产 Windows =
+    /// `opencode_observation::windows_opened_session_for`；非 Windows 恒 None
+    /// （未知 = 不据此确认）。仅 tracked 路径消费。
+    pub opened_probe: Box<CreateOpenedProbeFn>,
+    pub observer_ready: Box<dyn Fn(u32, u64) -> bool + Send + Sync>,
+    /// 严格 PID 屏读缝（阻断①读侧）：tracked 路径的 dialog/idle 屏读一律经它，
+    /// 附加失败即停、不读祖先控制台。旧 `screen_probe` 保持原样给其它工具。
+    pub strict_screen: Box<CreateStrictScreenFn>,
+    /// 本次新会话回读证据缝（P1）：tracked 路径在「观察已证 SID」之后用它回读
+    /// 会话创建时刻 + 派发后最早的 user 正文，证明命中的不是历史旧消息。
+    pub readback: Box<CreateReadbackFn>,
     /// 步距睡眠缝（C6 pacing 承载点）：生产 = `std::thread::sleep`；测试 no-op。
     /// 屏读步距 / 键间隔 / 物化轮询步距全部经它——内核与管线零真实睡眠（
     /// `SCREEN_POLL_STEP_MS` 的消费契约由本缝 + 管线闭包兑现，C6 报告登记）
@@ -480,7 +884,133 @@ impl CreateTaskHub {
             pid_finder: Box::new(|tool, dir| {
                 crate::inject::create::find_tui_pid(tool, dir, std::time::Duration::from_secs(30))
             }),
-            tool_probe: Box::new(crate::inject::create::tool_installed),
+            // 共用程序定位器（2026-12-08）：新建会话工具门 = 「能解析出绝对入口」
+            // （唯一权威，不与旧 PATH 布尔做并集——四家 unresolved 必须受控拒绝，
+            // 不能让旧探测放行后执行器再按裸名二次搜索）。
+            tool_probe: Box::new(crate::linker::program_locator::is_tool_launchable),
+            program_resolver: Box::new(crate::linker::program_locator::resolve_tool_program),
+            enforce_tool_probe_after_resolve: false,
+            launcher: Box::new(|request| {
+                // Windows 生产装配（launch_track 的生产函数 cfg 门控在本闭包内）：
+                #[cfg(windows)]
+                {
+                    crate::window::launch_track::spawn_tui_console(
+                        &request.launch_entry,
+                        &request.args,
+                        &request.cwd,
+                    )
+                    .map(|launched| LaunchedRoot {
+                        pid: launched.anchor.root_pid,
+                        created_ms: launched.anchor.root_created,
+                    })
+                }
+                // 非 Windows 无此起窗面（共享新建 OpenCode 分支只在 Windows 装配；
+                // 该平台走原生创建），如实结构化失败，不回落猜进程。
+                #[cfg(not(windows))]
+                {
+                    let _ = request;
+                    Err("LAUNCH_PLATFORM_UNSUPPORTED: 受控直起仅 Windows 装配".to_string())
+                }
+            }),
+            locator: Box::new(|root, scope| {
+                #[cfg(windows)]
+                {
+                    let anchor = crate::window::launch_track::LaunchAnchor {
+                        root_pid: root.pid,
+                        root_created: root.created_ms,
+                    };
+                    crate::window::launch_track::locate_tui(&anchor, scope)
+                }
+                #[cfg(not(windows))]
+                {
+                    let _ = (root, scope);
+                    crate::window::launch_track::LocateOutcome::RootGone
+                }
+            }),
+            confirm_target: Box::new(|root, target, scope| {
+                #[cfg(windows)]
+                {
+                    let anchor = crate::window::launch_track::LaunchAnchor {
+                        root_pid: root.pid,
+                        root_created: root.created_ms,
+                    };
+                    crate::window::launch_track::confirm_target(&anchor, target, scope)
+                }
+                #[cfg(not(windows))]
+                {
+                    let _ = (root, target, scope);
+                    false
+                }
+            }),
+            inject_strict_text: Box::new(|pid, created_ms, text, spec| {
+                #[cfg(windows)]
+                {
+                    crate::inject::windows_console::inject_text_spec_strict(
+                        pid, created_ms, text, spec,
+                    )
+                }
+                #[cfg(not(windows))]
+                {
+                    let _ = (pid, created_ms, text, spec);
+                    Err("INJECT_STRICT_UNSUPPORTED: 当前平台无严格 PID 控制台注入面".to_string())
+                }
+            }),
+            inject_strict_key: Box::new(|pid, created_ms, key, spec| {
+                #[cfg(windows)]
+                {
+                    crate::inject::windows_console::inject_key_spec_strict(
+                        pid, created_ms, key, spec,
+                    )
+                }
+                #[cfg(not(windows))]
+                {
+                    let _ = (pid, created_ms, key, spec);
+                    Err("INJECT_STRICT_UNSUPPORTED: 当前平台无严格 PID 控制台注入面".to_string())
+                }
+            }),
+            observer_ready: Box::new(|pid, creation_ms| {
+                #[cfg(windows)]
+                {
+                    crate::monitor::opencode_observation::windows_creation_observer_ready(
+                        pid,
+                        creation_ms,
+                    )
+                }
+                #[cfg(not(windows))]
+                {
+                    let _ = (pid, creation_ms);
+                    false
+                }
+            }),
+            opened_probe: Box::new(|pid, creation_ms, sid| {
+                #[cfg(windows)]
+                {
+                    crate::monitor::opencode_observation::windows_opened_session_for(
+                        pid,
+                        creation_ms,
+                        sid,
+                    )
+                }
+                #[cfg(not(windows))]
+                {
+                    let _ = (pid, creation_ms, sid);
+                    None
+                }
+            }),
+            strict_screen: Box::new(|pid, created_ms| {
+                #[cfg(windows)]
+                {
+                    crate::inject::windows_console::read_screen_window_strict(pid, created_ms)
+                }
+                #[cfg(not(windows))]
+                {
+                    let _ = (pid, created_ms);
+                    Err("READ_STRICT_UNSUPPORTED: 当前平台无严格 PID 控制台屏读面".to_string())
+                }
+            }),
+            readback: Box::new(|tool, root, sid, sent_at_ms| {
+                crate::inject::create_discover::readback_new_session(tool, root, sid, sent_at_ms)
+            }),
             pacer: Box::new(|ms| std::thread::sleep(std::time::Duration::from_millis(ms))),
             evidence_dir: Box::new(|| {
                 dirs::home_dir().map(|h| h.join(".tuvis").join("create-evidence"))
@@ -507,6 +1037,53 @@ impl CreateTaskHub {
             discoverer,
             pid_finder: Box::new(|_, _| Ok(4242)),
             tool_probe: Box::new(|_| true),
+            enforce_tool_probe_after_resolve: true,
+            program_resolver: Box::new(|tool| {
+                // 测试假体：绝对路径形态、零真实 FS（与 tool_probe 恒 true 配套）
+                let entry = std::path::PathBuf::from(format!("/mock/bin/{tool}"));
+                Ok(crate::linker::program_locator::ResolvedProgram {
+                    tool_id: tool.to_string(),
+                    binary: entry.clone(),
+                    launch_entry: entry,
+                    source: crate::linker::program_locator::ProgramSource::Path,
+                    wrapper: false,
+                })
+            }),
+            // 测试假体：不起真实进程，返回固定根锚（pid 4242 与 pid_finder 缺省同形；
+            // 创建代际取固定值，脚本化 locator 据此答 Found/Pending）。
+            launcher: Box::new(|_request| {
+                Ok(LaunchedRoot {
+                    pid: 4242,
+                    created_ms: 1_700_000_000_000,
+                })
+            }),
+            // 测试假体：缺省「根即目标」（与 launcher 固定锚配套）；需要 Pending/
+            // Ambiguous 形态的用例经 hub 字段覆写脚本化序列。
+            locator: Box::new(|root, _scope| {
+                crate::window::launch_track::LocateOutcome::Found(
+                    crate::window::launch_track::TuiTarget {
+                        pid: root.pid,
+                        created: root.created_ms,
+                    },
+                )
+            }),
+            // 测试假体：复核恒真（与固定锚配套）；需要「复核失败」形态的用例经
+            // hub 字段覆写返回 false。
+            confirm_target: Box::new(|_, _, _| true),
+            // 测试假体：记录型严格派发（与 RecordingInjector 同形态；零真实附加）；
+            // 回固定提交时刻（非 0，便于回读断言）。
+            inject_strict_text: Box::new(|_, _, _, _| Ok(1)),
+            inject_strict_key: Box::new(|_, _, _, _| Ok(())),
+            // 测试假体：默认「无观察」——需要「观察确认」形态的用例经字段覆写。
+            opened_probe: Box::new(|_, _, _| None),
+            observer_ready: Box::new(|_, _| true),
+            // 测试假体：严格屏读走脚本化 `screen_probe` 形态由用例覆写。
+            strict_screen: Box::new(|_, _| {
+                Err("fixture: no strict screen source configured".to_string())
+            }),
+            // 测试假体：默认「无回读证据」——需要「本次新会话证据」形态的用例经字段
+            // 覆写返回构造的 NewSessionEvidence。
+            readback: Box::new(|_, _, _, _| Ok(None)),
             pacer: Box::new(|_| {}),
             evidence_dir: Box::new(|| None),
         }
@@ -515,7 +1092,51 @@ impl CreateTaskHub {
     /// 单飞占位（原子）：无在飞任务时登记新任务并返回 id；有在飞（phase ≠
     /// done/failed）→ None。终态任务保留在账本（可查、不占额度）。
     pub fn reserve(&self) -> Option<u64> {
+        self.reserve_with_window(None).map(|(id, _)| id)
+    }
+
+    /// 同 (device, requestId) 的既有窗口任务：意图摘要全等 → 幂等命中；同 ID
+    /// 异目录/异正文 → Err（调用方回 409，绝不悄悄另发）。
+    pub(crate) fn existing_window_request(
+        &self,
+        intent: &WindowRequestIntent,
+    ) -> Result<Option<u64>, ()> {
+        let tasks = self.tasks.lock().unwrap_or_else(|error| error.into_inner());
+        for (id, task) in tasks.iter() {
+            if let Some(known) = &task.window_request {
+                if known.device_id == intent.device_id && known.request_id == intent.request_id {
+                    return if known.intent_digest == intent.intent_digest {
+                        Ok(Some(*id))
+                    } else {
+                        Err(())
+                    };
+                }
+            }
+        }
+        Ok(None)
+    }
+
+    /// 窗口型任务占位：同意图幂等命中（new_task=false），异意图 None（409）。
+    pub(crate) fn reserve_window(&self, intent: WindowRequestIntent) -> Option<(u64, bool)> {
+        self.reserve_with_window(Some(intent))
+    }
+
+    fn reserve_with_window(
+        &self,
+        window_request: Option<WindowRequestIntent>,
+    ) -> Option<(u64, bool)> {
         let mut m = self.tasks.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(intent) = &window_request {
+            for (id, task) in m.iter() {
+                if let Some(known) = &task.window_request {
+                    if known.device_id == intent.device_id && known.request_id == intent.request_id
+                    {
+                        return (known.intent_digest == intent.intent_digest)
+                            .then_some((*id, false));
+                    }
+                }
+            }
+        }
         if m.values().any(|t| t.phase != "done" && t.phase != "failed") {
             return None;
         }
@@ -530,9 +1151,11 @@ impl CreateTaskHub {
                 detail: None,
                 session_id: None,
                 spawned_pid: None,
+                retryable_before_launch: false,
+                window_request,
             },
         );
-        Some(id)
+        Some((id, true))
     }
 
     /// 逐段更新任务态（缺失 id 静默忽略——任务簿只增不删，理论不可达）
@@ -582,6 +1205,11 @@ pub struct RemoteState {
     /// 会话数据源（P8 同源）：生产 = scan_bus::current_or_scan（读共享快照）；
     /// 测试注入。**显示路径**用本缝（不触发补扫，陈旧上限 = 扫描档位）
     pub session_source: Box<dyn Fn() -> crate::session::SessionsResponse + Send + Sync>,
+    /// 看板快照源（GET /sessions 与 SSE 首帧共用）：一次性交付行、扫描时冻结的
+    /// pid→创建时刻和发布版本。缺失时 fail-closed，绝不回落 scan_bus 或日常环境。
+    /// 既有 session_source 保留给内容/历史等只需要行的路径，避免扩散签名。
+    pub board_snapshot_source:
+        Option<Box<dyn Fn() -> crate::adapter::scan_bus::RemoteSessionSnapshot + Send + Sync>>,
     /// 动作路径专用：保证快照新鲜（显示路径仍用 session_source 读旧快照）。
     /// 生产 = scan_bus::ensure_fresh（龄超 2s 补扫并等待，上限 3s；超时降级用现有
     /// 快照并告警）。发送/中断/问答/恢复/会话定位等**会写终端**的端点和注入队列
@@ -854,7 +1482,7 @@ fn api_router(
         .route("/channel", get(api::channel_info))
         // /events（M3 Task 6）：SSE 长连接，gate 由本子路由的 layer 结构性覆盖
         // （与其余端点同一内层 gate，不需要额外 middleware）
-        .route("/events", get(api::events))
+        .route("/events", get(api::events_with_owner))
         // /session-messages（M3 Task 7）：单会话内容读取（C2 后端，八工具统一出口）
         .route("/session-messages", get(api::session_messages))
         // /session-files（M3 Task 8）：会话涉及的文件路径表（链接化数据源）
@@ -1154,43 +1782,383 @@ pub fn router_with_static(state: Arc<RemoteState>) -> Router {
         .dsh_console_mount
         .clone()
         .unwrap_or_else(|| Arc::clone(super::console_mount::production()));
-    router_with_file_roots(state, Arc::new(production_file_roots))
+    let router = router_with_file_roots(state, Arc::new(production_file_roots))
         .route("/m", get(mobile_index))
         // H09：控制台同源挂载。**独立子树**，不经过 `/m/api/v1` 的 gate，也不认
         // `mam_device` cookie——授权只由 `/console/<capability>/` 的路径令牌承担，
         // 且所有响应强制 opaque sandbox CSP（见 `console_mount` 模块文档）。
         .merge(super::console_mount::router(mount))
-        .fallback(static_fallback)
+        .fallback(static_fallback);
+    // Windows 停服需要等在途响应（含 SSE 流）结束，不能只等 axum 父任务退出。
+    #[cfg(windows)]
+    let router = super::windows_http_drain::track_connections_layer(router);
+    router
 }
 
-pub async fn serve(bind: &str, port: u16, state: Arc<RemoteState>) -> Result<(), String> {
-    let listener = tokio::net::TcpListener::bind((bind, port))
-        .await
-        .map_err(|e| format!("RSERVER_BIND_FAIL: 绑定 {bind}:{port} 失败: {e}"))?;
-    // M3 Task 5：事件桥在**绑定成功后**启动（幂等——全局 Once 保证扫描循环全进程只
-    // spawn 一次）。放在 bind 之后：端口被占等启动失败不遗留 2s 会话扫描（扫描是重活，
-    // 单飞与节奏见 adapter::scan_bus）；watcher 生命周期随进程结束，
-    // stop_server 不显式停止（关闭远程后循环仍扫描，为已有取舍）
-    // 重活（会话扫描、Codex 调度恢复、outbox 消费者）在监听绑定后另起任务装配：
-    // 真实账本/大量历史可能让初始化阻塞数十秒，不能把 HTTP 可用性绑在它后面。
-    let setup_state = state.clone();
-    tokio::spawn(async move {
-        super::watcher::SessionWatcher::start();
-        crate::inject::queue::spawn_flush_loop(setup_state.clone());
-        setup_state.codex_control.start(setup_state.clone());
-        let weak = Arc::downgrade(&setup_state);
-        setup_state.opencode_native.start_outbox(Arc::new(move || {
+/// 远控监听启动后装配原生 outbox；隔离 Router 夹具复用同一入口。
+///
+/// `listener_token` 必须是**启动时预留、本次 bind 发布**的同一代令牌：装配不得
+/// 在开始时重读 hub 的全局在线标记，否则旧装配可能把新一代的 ready 当成自己的。
+pub fn start_opencode_outbox(state: &Arc<RemoteState>, listener_token: u64) {
+    start_opencode_outbox_at_epoch(state, listener_token, None);
+}
+
+pub(crate) fn start_opencode_outbox_at_epoch(
+    state: &Arc<RemoteState>,
+    listener_token: u64,
+    expected_epoch: Option<u64>,
+) {
+    #[cfg(windows)]
+    // worker 与 POST 共用同一逐操作判据：只服务「纯文本 Queue Send」。
+    let supported = state.opencode_native.windows_text_send_supported();
+    #[cfg(not(windows))]
+    let supported = super::opencode_native::native_platform_supported();
+    if !supported {
+        return;
+    }
+    let weak = Arc::downgrade(state);
+    let sessions = Arc::new(move || {
+        #[cfg(windows)]
+        {
+            let _ = &weak;
+            Vec::new()
+        } // Windows 仅由冻结行恢复原目标，不消费去重的看板卡。
+        #[cfg(not(windows))]
+        {
             weak.upgrade()
                 .map(|st| (st.session_source)().sessions)
                 .unwrap_or_default()
-        }));
+        }
     });
+    if let Some(epoch) = expected_epoch {
+        state
+            .opencode_native
+            .resume_outbox_at_epoch(sessions, listener_token, epoch);
+        return;
+    }
+    // 写 worker 就绪绑定本次监听：没有已发布监听令牌就不启动，换代即退出。
+    #[cfg(windows)]
+    state
+        .opencode_native
+        .start_outbox_for_listener(sessions, listener_token);
+    #[cfg(not(windows))]
+    {
+        let _ = listener_token;
+        state.opencode_native.start_outbox(sessions);
+    }
+}
+
+async fn bind_listener(bind: &str, port: u16) -> Result<tokio::net::TcpListener, String> {
+    tokio::net::TcpListener::bind((bind, port))
+        .await
+        .map_err(|e| format!("RSERVER_BIND_FAIL: 绑定 {bind}:{port} 失败: {e}"))
+}
+
+/// bind 与 HTTP 令牌发布之间没有 await，失败路径无从取得令牌，也不会留下待清理标记。
+/// 与生产 bind 共用 token 返回形态，测试无需改写调用契约。
+#[cfg(any(test, feature = "opencode-coordinator-tests"))]
+pub(crate) async fn bind_listener_for_tests(
+    bind: &str,
+    port: u16,
+    hub: &crate::services::opencode_native::NativeHub,
+    reserved_listener_token: u64,
+) -> Result<(tokio::net::TcpListener, u64), String> {
+    // bind 闸只存在于 Windows 测试注入点；其它平台没有 HTTP 绑定代际，
+    // 不能引用它，否则非 Windows 的测试构建会整体编译失败。
+    #[cfg(windows)]
+    hub.http_bind_gate().await;
+    bind_listener_production(bind, port, hub, reserved_listener_token).await
+}
+
+/// 使用 spawn 前预留的监听令牌。启桥代际只用于判断发布成功，不作为监听所有权返回。
+/// 真实 bind：**只绑定，不发布**。发布（online 事实/令牌/回执）由调用方在
+/// `ownership_gate` 内的同一终验临界区完成，避免 bind 成功即提前公开 token。
+pub(crate) async fn bind_listener_production(
+    bind: &str,
+    port: u16,
+    hub: &crate::services::opencode_native::NativeHub,
+    reserved_listener_token: u64,
+) -> Result<(tokio::net::TcpListener, u64), String> {
+    let listener = bind_listener(bind, port).await?;
+    // 两个平台都只用 hub 之外的共享令牌：Windows 侧不读全局绑定标记，避免
+    // 「bind 成功即公开 token」；无条件下划线绑定保证 `-D warnings` 下无未用参数。
+    let _ = hub;
+    Ok((listener, reserved_listener_token))
+}
+
+/// 本次监听持有的 HTTP 绑定令牌守卫。
+///
+/// 令牌由 bind 结果直接传入，绝不在进入 serve 后重读全局标记。JoinHandle 被 abort
+/// 时 future 会在当前 await 处析构，局部 guard 的 Drop 随即执行，因此正常返回、错误
+/// 返回和被取消都走同一条 CAS 清理；Drop 内只做同步原子清理，不 await、不使用 `?`。
+#[cfg(windows)]
+pub(crate) struct HttpBoundGuard {
+    hub: Arc<crate::services::opencode_native::NativeHub>,
+    token: u64,
+}
+
+#[cfg(windows)]
+impl HttpBoundGuard {
+    pub(crate) fn new(hub: Arc<crate::services::opencode_native::NativeHub>, token: u64) -> Self {
+        Self { hub, token }
+    }
+
+    /// 未发布即构造：守卫只登记「本任务要清理哪个令牌」，不要求已在线。
+    /// 发布由调用方在 ownership_gate 内唯一完成，因此主启动路径不会 stale。
+    pub(crate) fn arm(self) -> Result<Self, String> {
+        if self.token == 0 {
+            return Err("HTTP listener publication token is stale".into());
+        }
+        Ok(self)
+    }
+
+    /// 检查 bind 已发布且仍由本任务持有；这里不再次发布。
+    pub(crate) fn activate(self) -> Result<Self, String> {
+        if self.token == 0 || self.hub.http_bound_token() != self.token {
+            return Err("HTTP listener publication token is stale".into());
+        }
+        Ok(self)
+    }
+}
+
+#[cfg(windows)]
+impl Drop for HttpBoundGuard {
+    fn drop(&mut self) {
+        // 正常自退/停服的撤权在进入等待前已按同一令牌完成；这里同时覆盖
+        // 「future 被直接 drop」的取消路径：即使没有停服调用方，也不会让本代
+        // 旧队列派发入口继续接纳迟到的阻塞派发。`closed_through` 只推进到本
+        // 代令牌，更新代（更大令牌）不受影响。
+        self.hub.clear_http_bound(self.token);
+        crate::inject::queue::close_dispatch_generation(self.token);
+    }
+}
+
+/// 在已绑定的 listener 上进入 axum::serve；调用方保有 HTTP 令牌守卫。
+///
+/// Windows 上使用 per-listener [`super::windows_http_drain::TrackedListener`] 记录
+/// 真实 accepted TCP 连接，并以 `with_graceful_shutdown` 在停服信号后停止接纳；
+/// 连接与装配任务退出由同一 `HttpServeControl` 交给停服路径核对。
+#[cfg(windows)]
+pub(super) async fn serve_on(
+    listener: tokio::net::TcpListener,
+    router: axum::Router,
+    control: std::sync::Arc<super::windows_http_drain::HttpServeControl>,
+) -> Result<(), String> {
+    // 硬化（补裁 2026-12-04b Q1）：进入 accept 之前必须确认控制面已按本代令牌登记，
+    // 且注册表里就是同一个实例；否则「serve 已 accept 但停服方取不到控制面」会让
+    // 停服方按 `NeverServed` 误判本代从未 serve。校验在包装 listener / 启动 serve
+    // 之前完成，失败路径零 accept、零连接、零释放计数。
+    match super::windows_http_drain::serve_control(control.listener_token()) {
+        Some(registered) if std::sync::Arc::ptr_eq(&registered, &control) => {}
+        _ => return Err("HTTP_SERVE_CONTROL_MISSING".into()),
+    }
+    let listener = super::windows_http_drain::TrackedListener::wrap(listener, control.tracker());
+    // axum 的 `ConnectInfo<SocketAddr>` 只为 TcpListener 或 TapIo 包装实现；
+    // 自定义 Listener 经无副作用的 `tap_io` 适配，连接计数仍由 TrackedListener 承担。
+    let listener = axum::serve::ListenerExt::tap_io(listener, |_| {});
+    // 该代所有请求携带不可变的原 listener owner；SSE 注册只认它，不读 registry
+    // 的“当前代”，旧请求迟到运行也不会冒充新代。
+    let router = router.layer(axum::Extension(ListenerOwner(control.listener_token())));
+    let make_service = router.into_make_service_with_connect_info::<std::net::SocketAddr>();
+    axum::serve(listener, make_service)
+        .with_graceful_shutdown(control.shutdown_signal())
+        .await
+        .map_err(|e| format!("serve: {e}"))
+}
+
+/// 非 Windows：保留原有直接进入 axum::serve 的契约。
+#[cfg(not(windows))]
+pub(super) async fn serve_on(
+    listener: tokio::net::TcpListener,
+    router: axum::Router,
+) -> Result<(), String> {
     axum::serve(
         listener,
-        router_with_static(state).into_make_service_with_connect_info::<std::net::SocketAddr>(),
+        router.into_make_service_with_connect_info::<std::net::SocketAddr>(),
     )
     .await
     .map_err(|e| format!("serve: {e}"))
+}
+
+/// 本次监听 bind 结果回执的守卫。
+///
+/// `run_server_task` 无论正常 bind、bind 失败还是被取消，都必须给预留令牌的
+/// 等待方一个明确结果；Drop 兜底取消，避免启动方永远等不到回执。
+#[cfg(windows)]
+pub(super) struct BindReceiptGuard {
+    hub: Arc<crate::services::opencode_native::NativeHub>,
+    token: u64,
+    finished: bool,
+}
+
+#[cfg(windows)]
+impl BindReceiptGuard {
+    pub(super) fn new(hub: Arc<crate::services::opencode_native::NativeHub>, token: u64) -> Self {
+        Self {
+            hub,
+            token,
+            finished: token == 0,
+        }
+    }
+
+    pub(super) fn finish(&mut self, result: Result<(), String>) {
+        if self.finished {
+            return;
+        }
+        self.finished = true;
+        self.hub.finish_http_bind_receipt(self.token, result);
+    }
+}
+
+#[cfg(windows)]
+impl Drop for BindReceiptGuard {
+    fn drop(&mut self) {
+        if !self.finished {
+            self.finished = true;
+            self.hub
+                .finish_http_bind_receipt(self.token, Err("HTTP_BIND_CANCELLED".into()));
+        }
+    }
+}
+
+pub async fn serve(bind: &str, port: u16, state: Arc<RemoteState>) -> Result<(), String> {
+    // `serve` 是直接起监听的老入口（不经 start_server_core），它自己预先取令牌，
+    // 语义仍是「预留早于 bind」。
+    #[cfg(windows)]
+    let reserved = state.opencode_native.reserve_http_bound_token();
+    #[cfg(not(windows))]
+    let reserved = 0;
+    #[cfg(any(test, feature = "opencode-coordinator-tests"))]
+    let (listener, bound_token) =
+        bind_listener_for_tests(bind, port, state.opencode_native.as_ref(), reserved).await?;
+    #[cfg(not(any(test, feature = "opencode-coordinator-tests")))]
+    let (listener, bound_token) =
+        bind_listener_production(bind, port, state.opencode_native.as_ref(), reserved).await?;
+    // M3 Task 5：事件桥在**绑定成功后**启动（幂等——全局 Once 保证扫描循环全进程只
+    // spawn 一次）。放在 bind 之后：端口被占等启动失败不遗留 2s 会话扫描（扫描是重活，
+    // 单飞与节奏见 adapter::scan_bus；watcher 生命周期随进程结束，
+    // stop_server 不显式停止（关闭远程后循环仍扫描，为已有取舍）
+    // 重活（会话扫描、Codex 调度恢复、outbox 消费者）在监听绑定后另起任务装配：
+    // 真实账本/大量历史可能让初始化阻塞数十秒，不能把 HTTP 可用性绑在它后面。
+    #[cfg(windows)]
+    let listener_tracker = super::windows_http_drain::ListenerTracker::new();
+    #[cfg(windows)]
+    let _listener_exit_guard =
+        super::windows_http_drain::AcceptExitGuard::new(std::sync::Arc::clone(&listener_tracker));
+    // bind 不再自行发布（生产终验统一在 ownership_gate 内完成）；本老入口自己
+    // 直接 serve，没有外层终验，因此在此补一次同语义发布以保持原有行为。
+    #[cfg(windows)]
+    if !state
+        .opencode_native
+        .publish_http_listener_once(bound_token)
+    {
+        return Err("HTTP listener publication token is stale".into());
+    }
+    #[cfg(windows)]
+    let _http_guard =
+        HttpBoundGuard::new(Arc::clone(&state.opencode_native), bound_token).activate()?;
+    // 直接 serve 老入口不经过 start_server_core，但仍按同一代监听令牌登记控制面，
+    // 让 graceful 信号与真实连接事实可用。
+    #[cfg(windows)]
+    let serve_control =
+        super::windows_http_drain::register_serve_control(bound_token, listener_tracker);
+    let setup_state = state.clone();
+    let setup_future = async move {
+        super::watcher::SessionWatcher::start();
+        #[cfg(windows)]
+        crate::inject::queue::spawn_flush_loop_for_listener(setup_state.clone(), bound_token);
+        #[cfg(not(windows))]
+        crate::inject::queue::spawn_flush_loop(setup_state.clone());
+        setup_state.codex_control.start(setup_state.clone());
+        start_opencode_outbox(&setup_state, bound_token);
+    };
+    #[cfg(windows)]
+    serve_control.spawn_setup(setup_future);
+    #[cfg(not(windows))]
+    let _ = tokio::spawn(setup_future);
+    #[cfg(not(windows))]
+    let _ = bound_token;
+    #[cfg(windows)]
+    let result = serve_on(listener, router_with_static(state), serve_control).await;
+    #[cfg(not(windows))]
+    let result = serve_on(listener, router_with_static(state)).await;
+    #[cfg(windows)]
+    super::windows_http_drain::unregister_serve_control(bound_token);
+    result
+}
+
+/// 测试专用：构造一份只依赖隔离 Hub 的最小 `RemoteState`。
+/// 仅供 `set_test_native_hub` 在无法就地替换时使用；不代表生产装配。
+#[cfg(any(test, feature = "opencode-coordinator-tests"))]
+pub(crate) fn test_remote_state_with_native_hub(
+    hub: Arc<crate::services::opencode_native::NativeHub>,
+) -> RemoteState {
+    RemoteState {
+        ui_config_source: Box::new(|| None),
+        subagent_source: Default::default(),
+        subagent_message_source: Default::default(),
+        capability_table: crate::inject::capability::new_table(),
+        session_source: Box::new(|| crate::session::SessionsResponse {
+            sessions: Vec::new(),
+            total_count: 0,
+            waiting_count: 0,
+        }),
+        board_snapshot_source: Some(Box::new(|| {
+            crate::adapter::scan_bus::RemoteSessionSnapshot {
+                data: crate::session::SessionsResponse {
+                    sessions: Vec::new(),
+                    total_count: 0,
+                    waiting_count: 0,
+                },
+                window_creations: Default::default(),
+                version: 0,
+            }
+        })),
+        fresh_session_source: Box::new(|| crate::session::SessionsResponse {
+            sessions: Vec::new(),
+            total_count: 0,
+            waiting_count: 0,
+        }),
+        store: crate::remote::pairing::DeviceStore::memory(),
+        injector: Arc::new(crate::inject::engine::RealInjector),
+        resume_spawner: Arc::new(|_: &crate::inject::resume::SpawnSpec| Ok(())),
+        create_hub: Arc::new(CreateTaskHub::stub()),
+        archive_source: Box::new(Vec::new),
+        archive_delete: Arc::new(|_: Option<&str>| 0usize),
+        confirm_probe: Arc::new(|_, _, _| true),
+        dialog_probe: Arc::new(|_, _| None),
+        screen_probe: Arc::new(|_, _| None),
+        host_source: Box::new(
+            || serde_json::json!({"host": {"name": "test", "platform": "windows", "version": "0.0.0-test"}}),
+        ),
+        message_source: Box::new(|_, _, _| Err("test".to_string())),
+        path_source: Box::new(|_, _, _| (Vec::new(), false)),
+        watcher_tx: tokio::sync::broadcast::channel(8).0,
+        board_hidden_ids: Box::new(Vec::new),
+        board_hidden_hide: Arc::new(|_| 0usize),
+        board_hidden_unhide: Arc::new(|_| 0usize),
+        unread_mark_read: Arc::new(|_, _, _| ()),
+        session_close: Arc::new(|_| Ok(())),
+        sse_registry: Arc::new(SseRegistry::default()),
+        max_devices_source: Box::new(|| 3),
+        pin_limiter: std::sync::Mutex::new(crate::remote::pin::PinRateLimiter::new()),
+        global_pin_limiter: std::sync::Mutex::new(crate::remote::pin::PinRateLimiter::global()),
+        pin_source: Box::new(|| Some("1234".to_string())),
+        now_source: Box::new(|| chrono::Utc::now().timestamp_millis()),
+        via_hosts_source: Box::new(|| None),
+        rate_bucket_channels_source: Box::new(Vec::new),
+        home_source: Box::new(|| None),
+        pairing_counter: Box::new(Vec::new),
+        codex_control: crate::remote::codex_ipc::CodexControlHub::disabled_arc(),
+        dsh_control: crate::services::dsh_control::disabled_arc(),
+        dsh_auto_adapt_source: Arc::new(
+            crate::services::dsh_control::production::dsh_auto_adapt_enabled,
+        ),
+        desktop_language: Default::default(),
+        opencode_native: hub,
+        dsh_console_mount: None,
+        dsh_console_upstream_source: None,
+    }
 }
 
 #[cfg(test)]
@@ -1198,6 +2166,7 @@ mod tests {
     use super::*;
     use axum::body::Body;
     use http_body_util::BodyExt;
+    use std::time::Duration;
     use tower::ServiceExt;
 
     // M4 T0a（编译硬阻断补 import，先例同上）：SSE 流逐帧消费需要 StreamExt::next
@@ -1214,12 +2183,15 @@ mod tests {
                 total_count: 7,
                 waiting_count: 0,
             }),
+            board_snapshot_source: None,
+            // GET/SSE 用例会就地播种；其余端点测试不触发看板，缺省显式留空。
             fresh_session_source: Box::new(|| crate::session::SessionsResponse {
                 sessions: vec![],
                 total_count: 7,
                 waiting_count: 0,
             }),
             store: crate::remote::pairing::DeviceStore::memory(), // 内存库——测试不碰真实 ~/.tuvis
+            // GET/SSE 用例会就地播种；其余端点测试不触发看板，缺省显式留空。
             // M7 Task 5：注入器缝——本组测试不触 flush 路径，用生产占位
             injector: std::sync::Arc::new(crate::inject::engine::RealInjector),
             // R5 一键 resume spawn 缝（Task 11）：本组测试不触 session-open，注 no-op 桩
@@ -1395,6 +2367,11 @@ mod tests {
             unread_turned_green_at_ms: None,
         };
 
+        // 本测试即使以 None 句柄停服也会向全局 HTTP_DRAIN 入队：与桥/排空用例
+        // 共用进程级夹具锁，避免并行运行时阻塞彼此的监听发布终验。
+        #[cfg(windows)]
+        let _server_fixture = crate::remote::SERVER_GLOBAL_FIXTURE_LOCK.lock().await;
+
         // 真实 stop_server_with 会 abort 进程级 FLUSH_LOOP_HANDLE：与其它操作
         // flush-loop 的测试共用同一把串行锁（inject/queue.rs 的纪律），避免跨测试竞态。
         let _serial = crate::inject::queue::LOOP_HANDLE_TEST_LOCK.lock().unwrap();
@@ -1432,7 +2409,9 @@ mod tests {
         assert!(mount.has_capability_for_test(&token));
         assert!(console_lifecycle::upstream_browser_cookie_for(instance, 1, authority).is_some());
 
-        crate::remote::stop_server_with(state.as_ref(), None, false, || {});
+        crate::remote::stop_server_with_async(state.as_ref(), None, false, || {})
+            .await
+            .expect("生产停机必须完成（桥释放已确认）");
         assert!(!mount.has_capability_for_test(&token));
         assert!(console_lifecycle::upstream_browser_cookie_for(instance, 1, authority).is_none());
         tokio::time::timeout(std::time::Duration::from_secs(5), watch.changed())
@@ -1449,11 +2428,26 @@ mod tests {
             || None,
             |_, _| {
                 spawned += 1;
-                tauri::async_runtime::spawn(async {})
+                // Windows 的 spawn 返回 (句柄, 实时监听令牌, bind 前预占令牌)。
+                #[cfg(windows)]
+                {
+                    (
+                        tauri::async_runtime::spawn(async {}),
+                        std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
+                        std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
+                    )
+                }
+                #[cfg(not(windows))]
+                {
+                    tauri::async_runtime::spawn(async {})
+                }
             },
         )
         .expect("start_server_core 必须成功");
         assert!(started && spawned == 1, "停→开必须重新 spawn");
+        #[cfg(windows)]
+        slot.as_ref().unwrap().task.abort();
+        #[cfg(not(windows))]
         slot.as_ref().unwrap().abort();
 
         let reopened = hub
@@ -1486,7 +2480,9 @@ mod tests {
 
     #[tokio::test]
     async fn gate_403_matrix_and_pin_pair_flow() {
-        let app = crate::remote::server::router(test_state());
+        let mut state = test_state();
+        seed_board_snapshot_from_display(&mut state);
+        let app = crate::remote::server::router(state);
         // 1) 无 cookie 访问 sessions → 403（请求无 Host 头：Host 早已不参与放行——
         //    零豁免后无论 Host 是什么、来源是不是回环都 403，不变量 G1）
         let r = app
@@ -1586,7 +2582,14 @@ mod tests {
             Some("no-store"),
             "sessions 响应必须带 Cache-Control: no-store"
         );
-        assert!(body_string(r).await.contains("\"totalCount\":7"));
+        // Windows 合成看板按真实行重算计数；夹具默认源无行进合成时计数为 0。
+        #[cfg(windows)]
+        let expected_count = 0;
+        #[cfg(not(windows))]
+        let expected_count = 7;
+        assert!(body_string(r)
+            .await
+            .contains(&format!("\"totalCount\":{expected_count}")));
         // 5) PIN 重放再配对 → 仍 200（与旧一次性 token 语义相反：访问密码常驻，
         //    同指纹重绑命中旧行——不新增设备）
         let r = app
@@ -1708,7 +2711,8 @@ mod tests {
     /// gate 的滑动 TTL：超窗设备拒绝、活跃设备过闸即刷新 last_seen
     #[tokio::test]
     async fn gate_refreshes_last_seen_and_rejects_stale_device() {
-        let state = test_state();
+        let mut state = test_state();
+        seed_board_snapshot_from_display(&mut state);
         let now = chrono::Utc::now().timestamp_millis();
         // M5 A1 upsert 按指纹（sha256(ua|ip)）去重：ua/ip 全空的设备会互相撞键合并成一行，
         // 故按 id 派生合成值保证 stale/fresh 两行并存（与真机"不同设备"语义一致）
@@ -2094,6 +3098,18 @@ mod tests {
                     waiting_count: 0,
                 }
             }),
+            board_snapshot_source: Some(Box::new(|| {
+                std::thread::sleep(std::time::Duration::from_millis(300));
+                crate::adapter::scan_bus::RemoteSessionSnapshot {
+                    data: crate::session::SessionsResponse {
+                        sessions: vec![],
+                        total_count: 42,
+                        waiting_count: 0,
+                    },
+                    window_creations: Default::default(),
+                    version: 0,
+                }
+            })),
             fresh_session_source: Box::new(|| {
                 std::thread::sleep(std::time::Duration::from_millis(300));
                 crate::session::SessionsResponse {
@@ -2193,7 +3209,12 @@ mod tests {
         let light_elapsed = start.elapsed();
         let r = scan.await.unwrap();
         assert_eq!(r.status(), 200);
-        assert!(body_string(r).await.contains("\"totalCount\":42"));
+        // 本用例锁「扫描不阻塞 runtime」；计数口径按平台（Windows 由行重算）。
+        let body = body_string(r).await;
+        #[cfg(not(windows))]
+        assert!(body.contains("\"totalCount\":42"));
+        #[cfg(windows)]
+        assert!(body.contains("\"totalCount\""));
         assert!(
             light_elapsed < std::time::Duration::from_millis(150),
             "阻塞扫描期间轻量任务被推迟了 {light_elapsed:?}——session_source 未走 spawn_blocking"
@@ -2201,8 +3222,8 @@ mod tests {
     }
 
     // ==== M3 Task 6：GET /m/api/v1/events（SSE 实时通道，C1 后半） ====
-    // 零污染：会话源自 Task 6 起改为 scan_bus 共享快照（不再读注入缝），故用
-    // [`seed_scan_bus_snapshot`] 预发布假快照；事件源经注入的空 broadcast 通道。
+    // 零污染：GET 与 SSE 首帧共用 board_snapshot_source；用例在调用 handler 前显式
+    // 播种该源，不再预发布或重置全局 scan_bus。事件源经注入的空 broadcast 通道。
     // SSE 是长连接流式响应：**不能用 body_string（collect 会等流结束、永久挂起）**，
     // 只逐帧读（BodyExt::frame），够断言首帧快照与增量帧即可，读完即 drop（连接关闭）。
 
@@ -2219,20 +3240,140 @@ mod tests {
         String::from_utf8(bytes.to_vec()).expect("SSE 帧应为 UTF-8")
     }
 
-    /// 预发布 scan_bus 共享快照（SSE 测试专用）：Task 6 起 /events 首帧走
-    /// `scan_bus::ensure_fresh`（不再直调 `session_source` 注入缝），测试无法再经
-    /// state 注入内容——预发布同一份快照即可①钉住首帧内容（totalCount=7）并验证
-    /// `version` 字段在场，②避免用例触发真实机器扫描（零 ~/.tuvis 接触、首帧无需等补扫）。
-    /// **调用方必须已持 `scan_bus::test_guard()`**：seed 写的是 scan_bus 进程级
-    /// `LAST`/`VERSION`，与 `scan_bus::tests` 的 `reset_for_test` 并发会互相插队
-    /// （reset 落在 seed 与 ensure_fresh 之间 → 用例落到真实补扫；seed 抬版本 →
-    /// 打断 reset 侧的精确版本断言）。本函数不自行加锁（否则持锁调用方死锁）。
-    fn seed_scan_bus_snapshot() {
-        crate::adapter::scan_bus::publish_for_test(|| crate::session::SessionsResponse {
-            sessions: vec![],
-            total_count: 7,
-            waiting_count: 0,
-        });
+    /// 在 handler 前播种看板源（SSE 测试专用）：版本、行和冻结身份只来自夹具，
+    /// 不读写 scan_bus，也不触发补扫。`Arc::get_mut` 失败即明确报错，禁止回落日常环境。
+    fn seed_board_snapshot(
+        state: &mut Arc<RemoteState>,
+        data: crate::session::SessionsResponse,
+        version: u64,
+    ) {
+        let snapshot = Arc::get_mut(state).expect("播种前 RemoteState 不得共享");
+        snapshot.board_snapshot_source = Some(Box::new(move || {
+            crate::adapter::scan_bus::RemoteSessionSnapshot {
+                data: data.clone(),
+                window_creations: Default::default(),
+                version,
+            }
+        }));
+    }
+
+    /// 只读门禁/生命周期用例：把显示源当前内容播种为看板快照（与夹具口径一致）。
+    fn seed_board_snapshot_from_display(state: &mut Arc<RemoteState>) {
+        let data = (state.session_source)();
+        seed_board_snapshot(state, data, 0);
+    }
+
+    #[tokio::test]
+    async fn board_source_missing_get_returns_retryable_503_without_empty_snapshot() {
+        use axum::response::IntoResponse as _;
+
+        let response = crate::remote::api::sessions(axum::extract::State(test_state()))
+            .await
+            .into_response();
+        assert_eq!(
+            response.status(),
+            axum::http::StatusCode::SERVICE_UNAVAILABLE
+        );
+        assert_eq!(
+            response.headers()[axum::http::header::CACHE_CONTROL],
+            "no-store"
+        );
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(
+            body,
+            serde_json::json!({"error": "board_snapshot_unavailable", "retryable": true})
+        );
+        assert!(body.get("sessions").is_none(), "错误响应不能冒充空快照");
+    }
+
+    #[tokio::test]
+    async fn board_source_empty_get_returns_200_snapshot() {
+        use axum::response::IntoResponse as _;
+
+        let mut state = test_state();
+        let home = tempfile::tempdir().unwrap();
+        #[cfg(windows)]
+        {
+            let path = home.path().to_path_buf();
+            Arc::get_mut(&mut state).unwrap().opencode_native =
+                Arc::new(crate::services::opencode_native::NativeHub::with_sources(
+                    crate::remote::pairing::DeviceStore::memory(),
+                    crate::services::opencode_native::types::DiscoveryInput {
+                        state_file: path.join("service.json"),
+                        home: path,
+                    },
+                    Arc::new(|_| None),
+                    None,
+                    None,
+                ));
+        }
+        let _home = home;
+        seed_board_snapshot(
+            &mut state,
+            crate::session::SessionsResponse {
+                sessions: vec![],
+                total_count: 0,
+                waiting_count: 0,
+            },
+            17,
+        );
+        let response = crate::remote::api::sessions(axum::extract::State(state))
+            .await
+            .into_response();
+        assert_eq!(response.status(), axum::http::StatusCode::OK);
+        assert_eq!(
+            response.headers()[axum::http::header::CACHE_CONTROL],
+            "no-store"
+        );
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(body["sessions"], serde_json::json!([]));
+        assert_eq!(body["totalCount"], 0);
+        assert_eq!(body["waitingCount"], 0);
+        assert_eq!(body["version"], 17, "GET 版本必须来自同一播种快照");
+        assert!(body.get("error").is_none());
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn board_source_missing_sse_ends_without_snapshot_or_transition() {
+        use axum::response::IntoResponse as _;
+
+        let state = test_state();
+        let response = crate::remote::api::events(
+            axum::extract::State(state.clone()),
+            axum::http::HeaderMap::new(),
+        )
+        .await
+        .into_response();
+        assert_eq!(response.status(), axum::http::StatusCode::OK);
+        // 缺源已关闭接收端时发送失败是正常结果，仍需验证响应体不产生帧。
+        let _ = state
+            .watcher_tx
+            .send(crate::remote::watcher::TransitionEvent {
+                window_creation: None,
+                pid: None,
+                session_id: "isolated".into(),
+                agent_type: "claude".into(),
+                from: "idle".into(),
+                to: "processing".into(),
+                project_name: "test".into(),
+                last_message: None,
+                flap_from_subagent_activity: false,
+                dsh_instance_id: None,
+                snapshot_version: None,
+                ts: 1,
+            });
+        let mut body = response.into_body();
+        let frame = tokio::time::timeout(Duration::from_secs(2), body.frame())
+            .await
+            .expect("缺失源的 SSE 必须立即结束");
+        assert!(frame.is_none(), "缺失源时不得发送首帧或跃迁: {frame:?}");
     }
 
     /// 预置有效设备（SSE 测试专用：复用 state_with_clock 的注入缝，零接触真实设备表）。
@@ -2277,18 +3418,17 @@ mod tests {
     /// （客户端对账用），随后 watcher_tx 上的事件以 `event: transition` + camelCase
     /// JSON 送达（wire 契约端到端锁定）
     #[tokio::test]
-    // 刻意持「串行票据」跨 await（与 remote/tunnel.rs 测试同一先例）：本用例读写
-    // scan_bus 进程级 LAST/VERSION，必须与 scan_bus::tests 的 reset 互斥；tokio::test
-    // 是单线程 runtime，await 期间无任何路径重入 TEST_LOCK（生产代码不认识测试锁，
-    // ensure_fresh 落 scan_once 也不取它），不存在死锁。
-    #[allow(clippy::await_holding_lock)]
     async fn sse_events_streams_snapshot_then_transitions() {
-        // 持 scan_bus 全局测试锁覆盖「种子 → 首帧断言」全程：否则 scan_bus::tests 的
-        // reset_for_test 可能插在 seed 与 ensure_fresh 之间（首帧落到真实 scan_once、
-        // 触碰真实 ~/.tuvis），或本用例的 seed 抬高版本打断对方的精确版本断言。
-        let _guard = crate::adapter::scan_bus::test_guard();
-        let state = test_state();
-        seed_scan_bus_snapshot();
+        let mut state = test_state();
+        seed_board_snapshot(
+            &mut state,
+            crate::session::SessionsResponse {
+                sessions: vec![],
+                total_count: 7,
+                waiting_count: 0,
+            },
+            41,
+        );
         persist_device(&state, "ev");
         let app = router(state.clone());
         let r = app
@@ -2308,20 +3448,24 @@ mod tests {
         );
 
         let mut body = r.into_body();
-        // 首帧：全量快照（event: snapshot + SessionsResponse JSON，数据来自 scan_bus
-        // 共享快照，见 seed_scan_bus_snapshot）+ 扫描总线发布版本 version
+        // 首帧：event: snapshot + SessionsResponse JSON，内容和版本都来自播种源。
         let first = next_frame(&mut body).await;
         assert!(
             first.starts_with("event: snapshot\n"),
             "首帧必须是 snapshot 事件，实际 {first:?}"
         );
+        // Windows 合成看板按真实行重算计数：空夹具 = 0；其它平台沿用注入响应。
+        #[cfg(windows)]
+        let expected_count = 0;
+        #[cfg(not(windows))]
+        let expected_count = 7;
         assert!(
-            first.contains("\"totalCount\":7"),
-            "首帧快照必须来自 scan_bus 共享快照（预发布 totalCount=7），实际 {first:?}"
+            first.contains(&format!("\"totalCount\":{expected_count}")),
+            "首帧会话内容必须来自夹具（计数按平台口径），实际 {first:?}"
         );
         assert!(
-            first.contains("\"version\":"),
-            "首帧快照必须携带 version（扫描总线发布版本，客户端对账/纠偏用），实际 {first:?}"
+            first.contains("\"version\":41"),
+            "首帧版本必须精确来自夹具，实际 {first:?}"
         );
 
         // 增量帧：watcher_tx 发一条跃迁 → transition 帧 + camelCase 键（前端按
@@ -2329,6 +3473,8 @@ mod tests {
         state
             .watcher_tx
             .send(crate::remote::watcher::TransitionEvent {
+                window_creation: None,
+                pid: None,
                 session_id: "s1".into(),
                 agent_type: "claude".into(),
                 from: "idle".into(),
@@ -2337,6 +3483,7 @@ mod tests {
                 last_message: Some("hello".into()),
                 flap_from_subagent_activity: false,
                 dsh_instance_id: None,
+                snapshot_version: None,
                 ts: 42,
             })
             .unwrap();
@@ -2357,19 +3504,118 @@ mod tests {
         );
     }
 
+    /// 订阅已建立但首帧尚未生成时，缓冲事件必须按首帧版本过滤；无版本旧事件透传。
+    #[tokio::test]
+    async fn sse_snapshot_filters_buffered_versions_and_keeps_distinct_cards() {
+        use axum::response::IntoResponse as _;
+
+        let mut state = test_state();
+        #[cfg(windows)]
+        let _home = {
+            let home = tempfile::tempdir().unwrap();
+            let path = home.path().to_path_buf();
+            Arc::get_mut(&mut state).unwrap().opencode_native =
+                Arc::new(crate::services::opencode_native::NativeHub::with_sources(
+                    crate::remote::pairing::DeviceStore::memory(),
+                    crate::services::opencode_native::types::DiscoveryInput {
+                        state_file: path.join("service.json"),
+                        home: path,
+                    },
+                    Arc::new(|_| None),
+                    None,
+                    None,
+                ));
+            home
+        };
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+        let started_tx = std::sync::Mutex::new(Some(started_tx));
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let release_rx = std::sync::Mutex::new(release_rx);
+        Arc::get_mut(&mut state).unwrap().board_snapshot_source = Some(Box::new(move || {
+            if let Some(tx) = started_tx.lock().unwrap().take() {
+                let _ = tx.send(());
+            }
+            release_rx
+                .lock()
+                .unwrap()
+                .recv()
+                .expect("测试必须释放快照屏障");
+            crate::adapter::scan_bus::RemoteSessionSnapshot {
+                data: crate::session::SessionsResponse {
+                    sessions: vec![],
+                    total_count: 0,
+                    waiting_count: 0,
+                },
+                window_creations: Default::default(),
+                version: 41,
+            }
+        }));
+        let handler_state = state.clone();
+        let handler = tokio::spawn(async move {
+            crate::remote::api::events(
+                axum::extract::State(handler_state),
+                axum::http::HeaderMap::new(),
+            )
+            .await
+            .into_response()
+        });
+        tokio::time::timeout(Duration::from_secs(2), started_rx)
+            .await
+            .expect("快照源未到达屏障")
+            .expect("快照源意外退出");
+        let event = |id: &str, version| crate::remote::watcher::TransitionEvent {
+            session_id: id.into(),
+            agent_type: "claude".into(),
+            from: "idle".into(),
+            to: "processing".into(),
+            project_name: "test".into(),
+            last_message: None,
+            flap_from_subagent_activity: false,
+            dsh_instance_id: None,
+            window_creation: None,
+            pid: None,
+            snapshot_version: version,
+            ts: 1,
+        };
+        for (id, version) in [("older", 40), ("equal", 41), ("new-a", 42), ("new-b", 42)] {
+            state.watcher_tx.send(event(id, Some(version))).unwrap();
+        }
+        // 旧生产者没有版本时无法比较：兼容策略是透传，不伪造版本或静默丢弃。
+        state.watcher_tx.send(event("legacy", None)).unwrap();
+        release_tx.send(()).unwrap();
+        let response = tokio::time::timeout(Duration::from_secs(2), handler)
+            .await
+            .expect("快照释放后处理器必须返回")
+            .unwrap();
+        let mut body = response.into_body();
+        let first = tokio::time::timeout(Duration::from_secs(2), next_frame(&mut body))
+            .await
+            .unwrap();
+        assert!(first.starts_with("event: snapshot\n"), "{first}");
+        assert!(first.contains("\"version\":41"), "{first}");
+        for (id, version) in [("new-a", Some(42)), ("new-b", Some(42)), ("legacy", None)] {
+            let frame = tokio::time::timeout(Duration::from_secs(2), next_frame(&mut body))
+                .await
+                .expect("预期跃迁未送达");
+            assert!(frame.starts_with("event: transition\n"), "{frame}");
+            let data = frame
+                .lines()
+                .find_map(|line| line.strip_prefix("data: "))
+                .unwrap();
+            let value: serde_json::Value = serde_json::from_str(data).unwrap();
+            assert_eq!(value["sessionId"], id, "旧版本事件不应占帧");
+            assert_eq!(
+                value.get("snapshotVersion").and_then(|v| v.as_u64()),
+                version
+            );
+        }
+    }
+
     /// R6：快照等待期间连接已注册（早注册 + RAII），吊销/停服必须能关断本连接。
     /// 旧实现快照完成后才注册，等待窗口内 disconnect_all 对本连接无效。
     #[tokio::test]
-    #[allow(clippy::await_holding_lock)]
     async fn sse_disconnect_during_snapshot_wait_closes_stream() {
         let _sse = SSE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let _guard = crate::adapter::scan_bus::test_guard();
-        crate::adapter::scan_bus::reset_for_test();
-        // 慢快照：无缓存 + 在飞占位（handler 内 ensure_fresh 等满 5s 上限）
-        crate::adapter::scan_bus::set_in_flight_for_test(true);
-        // 与握手用例同款：注入扫描通道，慢快照不依赖在飞位的并行状态
-        let (_tx, _rx) = std::sync::mpsc::channel();
-        crate::adapter::scan_bus::set_test_tx_for_test(Some(_tx));
         let state = test_state();
         persist_device(&state, "ev-hold");
         let app = router(state.clone());
@@ -2382,38 +3628,34 @@ mod tests {
             ))
             .await
         });
-        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while any_connection() == false && tokio::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
         assert!(
             any_connection(),
-            "快照等待期间连接应已注册（否则吊销/停服对该连接无效）"
+            "handler 完成前连接应已注册（否则吊销无法命中握手期连接）"
         );
         assert_eq!(
             state.sse_registry.disconnect_device("ev-hold"),
             1,
-            "吊销必须能命中等待中的连接"
+            "吊销必须能命中握手中的连接"
         );
         assert!(!any_connection(), "吊销后连接计数应立即归零");
-        let disconnected_at = std::time::Instant::now();
-        let resp = tokio::time::timeout(std::time::Duration::from_secs(8), handle)
+        let resp = tokio::time::timeout(Duration::from_secs(2), handle)
             .await
             .expect("handler 超时")
             .expect("handler panic")
             .expect("oneshot 失败");
-        assert!(
-            disconnected_at.elapsed() < std::time::Duration::from_secs(2),
-            "R9：吊销必须在快照等待中被中断（实际 {:?}；未 select 时会等满 5s 补扫上限）",
-            disconnected_at.elapsed()
-        );
+        assert_eq!(resp.status(), 200);
         let mut body = resp.into_body();
-        let frame = tokio::time::timeout(std::time::Duration::from_secs(2), body.frame())
+        let frame = tokio::time::timeout(Duration::from_secs(2), body.frame())
             .await
             .expect("吊销后流未在 2s 内结束");
         assert!(
             frame.is_none(),
             "吊销信号已到，SSE 流必须立即结束（不得再出快照帧）"
         );
-        crate::adapter::scan_bus::set_in_flight_for_test(false);
-        crate::adapter::scan_bus::set_test_tx_for_test(None);
     }
 
     // ---- SseRegistry 单元（M4 T0a）----
@@ -2456,16 +3698,17 @@ mod tests {
     // ---- 吊销即时断流集成（SSE 流随 disconnect 终止）----
 
     #[tokio::test]
-    // 同上：跨 await 持测试锁是本用例的隔离手段，非死锁风险（单线程 runtime，
-    // 无重入 TEST_LOCK 的路径）
-    #[allow(clippy::await_holding_lock)]
     async fn sse_stream_ends_when_device_disconnected() {
-        // 同 sse_events_streams_snapshot_then_transitions：种子/首帧期间持 scan_bus
-        // 全局测试锁，禁止 scan_bus::tests 的 reset 并发插队（首帧不得落真实补扫）
-        let _guard = crate::adapter::scan_bus::test_guard();
-        let state = test_state();
-        // 预发布共享快照：首帧不必等真实补扫（本用例 2s 首帧超时 < ensure_fresh 3s 等待上限）
-        seed_scan_bus_snapshot();
+        let mut state = test_state();
+        seed_board_snapshot(
+            &mut state,
+            crate::session::SessionsResponse {
+                sessions: vec![],
+                total_count: 7,
+                waiting_count: 0,
+            },
+            42,
+        );
         // 直通配对拿有效 cookie（复用既有 pair 流程的简化版：直接 persist 一个设备）
         state.store.with(|c| {
             let _ = crate::remote::pairing::persist_device(
@@ -2516,41 +3759,57 @@ mod tests {
     /// 在慢快照等待期被丢弃时守卫随之释放。此处用「在飞占位 + 注入扫描通道」制造
     /// 确定性的慢快照，100ms 后丢弃 handler future 模拟连接关闭，断言计数 2s 内归零。
     #[tokio::test]
-    #[allow(clippy::await_holding_lock)]
     async fn sse_handshake_aborted_before_snapshot_does_not_leak_connection() {
         let _sse = SSE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let _guard = crate::adapter::scan_bus::test_guard();
-        crate::adapter::scan_bus::reset_for_test();
-        crate::adapter::scan_bus::set_in_flight_for_test(true);
-        // 同时注入扫描通道：ensure_fresh 走「等待补扫」路径（3s 上限），
-        // 不依赖在飞位是否被并行用例清掉——前提窗口确定性成立
-        let (_tx, _rx) = std::sync::mpsc::channel();
-        crate::adapter::scan_bus::set_test_tx_for_test(Some(_tx));
-        let state = test_state();
+        let mut state = test_state();
+        let (started_tx, started_rx) = tokio::sync::mpsc::unbounded_channel::<()>();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let release_rx = Arc::new(std::sync::Mutex::new(release_rx));
+        let state_mut = Arc::get_mut(&mut state).expect("state 尚未共享");
+        state_mut.board_snapshot_source = Some(Box::new(move || {
+            started_tx.send(()).expect("通知夹具已进入");
+            release_rx.lock().unwrap().recv().expect("释放夹具快照");
+            crate::adapter::scan_bus::RemoteSessionSnapshot {
+                data: crate::session::SessionsResponse {
+                    sessions: vec![],
+                    total_count: 7,
+                    waiting_count: 0,
+                },
+                window_creations: Default::default(),
+                version: 43,
+            }
+        }));
         let mut headers = axum::http::HeaderMap::new();
         headers.insert("cookie", "mam_device=ev-slow".parse().unwrap());
-        let fut = crate::remote::api::events(axum::extract::State(state), headers);
-        // 前提：快照必须仍处于未就绪（在飞等待中），否则本用例测不到握手窗口
+        let connection = tokio::spawn(crate::remote::api::events(
+            axum::extract::State(state),
+            headers,
+        ));
+        tokio::time::timeout(Duration::from_secs(2), async move {
+            let mut started_rx = started_rx;
+            started_rx.recv().await
+        })
+        .await
+        .expect("快照夹具必须进入")
+        .expect("快照夹具通道不得关闭");
         assert!(
-            tokio::time::timeout(std::time::Duration::from_millis(100), fut)
-                .await
-                .is_err(),
-            "前提：快照应仍在等待中（在飞占位未被提前释放）"
+            any_connection(),
+            "快照等待期间连接应已注册（否则丢弃 handler 无法验证 RAII）"
         );
-        // 2s 内计数回到 0（容忍其他测试的瞬时连接，最多重试 2s）
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
-        while any_connection() && std::time::Instant::now() < deadline {
-            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        connection.abort();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while any_connection() && tokio::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(10)).await;
         }
         assert!(
             !any_connection(),
-            "握手期断开不得泄漏 SSE 连接计数（注册必须后置于快照完成）"
+            "握手期断开不得泄漏 SSE 连接计数（注册必须先于快照完成）"
         );
-        // 收尾：先发布快照再释放在飞位——后台仍在等待的 spawn_blocking 会直接拿到
-        // 该快照，不会落到真实扫描（零 ~/.tuvis 接触）
-        seed_scan_bus_snapshot();
-        crate::adapter::scan_bus::set_in_flight_for_test(false);
-        crate::adapter::scan_bus::set_test_tx_for_test(None);
+        release_tx.send(()).expect("释放阻塞的快照夹具");
+        assert!(connection
+            .await
+            .expect_err("handler 应被取消")
+            .is_cancelled());
     }
 
     // ==== M5 A4：吊销收窄（gate 级回归） ====
@@ -2563,7 +3822,8 @@ mod tests {
     /// 由 serve/start 既有路径承担，gate 与设备表不受重启影响的判据即本测试）
     #[tokio::test]
     async fn hot_restart_without_revoke_keeps_device_cookie_valid() {
-        let state = test_state();
+        let mut state = test_state();
+        seed_board_snapshot_from_display(&mut state);
         persist_device(&state, "hn");
         let app = router(state.clone());
         // 初始：cookie 过闸
@@ -2582,7 +3842,7 @@ mod tests {
         // 热重启半程：停监听不吊销（闭包与生产 stop_server(false) 同形）
         let st_reg = state.clone();
         let st_store = state.clone();
-        crate::remote::stop_server_core(
+        let _aborted = crate::remote::stop_server_core(
             None,
             false,
             move || {
@@ -2613,7 +3873,7 @@ mod tests {
         // 显性关闭：吊销 → 同一 cookie 403（收窄前后对照）
         let st_reg = state.clone();
         let st_store = state.clone();
-        crate::remote::stop_server_core(
+        let _aborted = crate::remote::stop_server_core(
             None,
             true,
             move || {
@@ -2655,6 +3915,7 @@ mod tests {
                 total_count: 0,
                 waiting_count: 0,
             }),
+            board_snapshot_source: None,
             fresh_session_source: Box::new(|| crate::session::SessionsResponse {
                 sessions: vec![],
                 total_count: 0,
@@ -3103,6 +4364,7 @@ mod tests {
                 total_count: 0,
                 waiting_count: 0,
             }),
+            board_snapshot_source: None,
             fresh_session_source: Box::new(|| crate::session::SessionsResponse {
                 sessions: vec![],
                 total_count: 0,
@@ -3326,6 +4588,7 @@ mod tests {
                 total_count: 0,
                 waiting_count: 0,
             }),
+            board_snapshot_source: None,
             fresh_session_source: Box::new(|| crate::session::SessionsResponse {
                 sessions: vec![],
                 total_count: 0,
@@ -3451,6 +4714,7 @@ mod tests {
             opencode_native: Arc::new(crate::services::opencode_native::NativeHub::new(
                 crate::remote::pairing::DeviceStore::memory(),
             )),
+            board_snapshot_source: None,
             fresh_session_source: Box::new(|| crate::session::SessionsResponse {
                 sessions: vec![{
                     let mut s = inj_sess(
@@ -3627,6 +4891,7 @@ mod tests {
                     waiting_count: 0,
                 }
             }),
+            board_snapshot_source: None,
             fresh_session_source: Box::new(move || crate::session::SessionsResponse {
                 sessions: vec![session.clone()],
                 total_count: 1,
@@ -3962,6 +5227,7 @@ mod tests {
                     waiting_count: 0,
                 }
             }),
+            board_snapshot_source: None,
             fresh_session_source: Box::new(move || crate::session::SessionsResponse {
                 sessions: vec![session.clone()],
                 total_count: 1,
@@ -4221,6 +5487,7 @@ mod tests {
                     total_count: 7,
                     waiting_count: 0,
                 }),
+                board_snapshot_source: None,
                 fresh_session_source: Box::new(|| crate::session::SessionsResponse {
                     sessions: vec![],
                     total_count: 7,
@@ -5453,6 +6720,7 @@ mod tests {
                         total_count: 0,
                         waiting_count: 0,
                     }),
+                    board_snapshot_source: None,
                     fresh_session_source: Box::new(|| crate::session::SessionsResponse {
                         sessions: vec![],
                         total_count: 0,
@@ -5819,6 +7087,21 @@ mod tests {
                     crate::session::SessionStatus::Waiting,
                 )
             },
+            {
+                // Task 7a：B 触发队首 A 的旧通道产品用例独占（pid 27）
+                inj_sess(
+                    "sess_7a",
+                    crate::session::AgentType::OpenCode,
+                    27,
+                    crate::session::SessionStatus::Waiting,
+                )
+            },
+            inj_sess(
+                "sess_7a_retract",
+                crate::session::AgentType::OpenCode,
+                28,
+                crate::session::SessionStatus::Waiting,
+            ),
         ];
         Arc::new(RemoteState {
             ui_config_source: Box::new(|| None),
@@ -5833,6 +7116,7 @@ mod tests {
                     waiting_count: 0,
                 }
             }),
+            board_snapshot_source: None,
             fresh_session_source: Box::new(move || crate::session::SessionsResponse {
                 sessions: sessions.clone(),
                 total_count: sessions.len(),
@@ -6090,6 +7374,7 @@ mod tests {
                     waiting_count: 0,
                 }
             }),
+            board_snapshot_source: None,
             fresh_session_source: Box::new(move || crate::session::SessionsResponse {
                 sessions: sessions.clone(),
                 total_count: sessions.len(),
@@ -6261,6 +7546,219 @@ mod tests {
         );
     }
 
+    /// Task 7a：请求 B 触发队首 A 时，只认领/发送/结算 A；B 保持排队且不得被
+    /// 提前 claim。认领按实际 queue_id，不按入站 actionId。
+    #[tokio::test]
+    #[cfg(windows)]
+    async fn winclose_task_7a_b_triggers_head_a_without_claiming_b() {
+        use crate::database::dao::inject_queue;
+        use crate::database::dao::opencode_action_arbitration as arbitration;
+
+        let fake = FakeInjector::ok();
+        let state = inject_state(fake.clone());
+        state.store.with(|conn| {
+            crate::database::dao::settings::set_setting_conn(
+                conn,
+                crate::services::opencode_native::policy::POLICY_KEY,
+                "legacy_compatible",
+            )
+        });
+        persist_named_device(&state, "mm", "测试设备");
+        let app = router(state.clone());
+
+        // A 只入队（queueOnly），不直发。
+        let a = app
+            .clone()
+            .oneshot(req(
+                "POST",
+                "/m/api/v1/session-send",
+                Some("mam_device=mm"),
+                Some(
+                    r#"{"sessionId":"sess_7a","text":"A 先排队","queueOnly":true,"actionId":"act_7a_a"}"#,
+                ),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(a.status(), 200);
+        let a_body = body_string(a).await;
+        let a_json: serde_json::Value = serde_json::from_str(&a_body).unwrap();
+        assert_eq!(a_json["status"], serde_json::json!("queued"), "{a_body}");
+        let a_item = a_json["itemId"].as_i64().expect("A 队列 id");
+        assert!(fake.recorded().is_empty(), "queueOnly 不得直发");
+
+        // B 触发队首 A：B 入队后 flush 实际取到 A。
+        let b = app
+            .clone()
+            .oneshot(req(
+                "POST",
+                "/m/api/v1/session-send",
+                Some("mam_device=mm"),
+                Some(r#"{"sessionId":"sess_7a","text":"B 后到","actionId":"act_7a_b"}"#),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(b.status(), 200);
+        let b_body = body_string(b).await;
+        let b_json: serde_json::Value = serde_json::from_str(&b_body).unwrap();
+        assert_eq!(
+            b_json["status"],
+            serde_json::json!("queued"),
+            "B 未实际发送，不得回 delivered：{b_body}"
+        );
+        let b_item = b_json["itemId"].as_i64().expect("B 队列 id");
+        assert_ne!(a_item, b_item, "A/B 必须是不同队列行");
+
+        assert_eq!(
+            fake.recorded(),
+            vec![(27u32, "A 先排队".to_string())],
+            "只允许发送队首 A；B 不得被注入"
+        );
+        state.store.with(|conn| {
+            assert!(
+                !inject_queue::is_pending_conn(conn, a_item).unwrap(),
+                "A 必须已结算"
+            );
+            assert!(
+                inject_queue::is_pending_conn(conn, b_item).unwrap(),
+                "B 必须仍在队列"
+            );
+            assert!(
+                matches!(
+                    arbitration::legacy_state(conn, "mm", "sess_7a", "act_7a_a").unwrap(),
+                    Some(arbitration::LegacyState::Sent | arbitration::LegacyState::Submitted)
+                ),
+                "A 必须已结算"
+            );
+            assert_eq!(
+                arbitration::legacy_state(conn, "mm", "sess_7a", "act_7a_b").unwrap(),
+                Some(arbitration::LegacyState::Queued),
+                "B 不得被提前认领"
+            );
+        });
+    }
+
+    /// Task 7a：已认领/重启冻结的旧队列项不得作为普通待发行撤回；只能按原
+    /// action ID 只读核对。撤回入口对该行返回 409，队列行保留。
+    #[tokio::test]
+    #[cfg(windows)]
+    async fn winclose_task_7a_claimed_queue_item_cannot_be_retracted_as_pending() {
+        use crate::database::dao::inject_queue;
+        use crate::database::dao::opencode_action_arbitration as arbitration;
+
+        let fake = FakeInjector::ok();
+        let state = inject_state(fake.clone());
+        state.store.with(|conn| {
+            crate::database::dao::settings::set_setting_conn(
+                conn,
+                crate::services::opencode_native::policy::POLICY_KEY,
+                "legacy_compatible",
+            )
+        });
+        persist_named_device(&state, "mm", "测试设备");
+        let app = router(state.clone());
+
+        let a = app
+            .clone()
+            .oneshot(req(
+                "POST",
+                "/m/api/v1/session-send",
+                Some("mam_device=mm"),
+                Some(
+                    r#"{"sessionId":"sess_7a_retract","text":"已认领待发","queueOnly":true,"actionId":"act_7a_retract"}"#,
+                ),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(a.status(), 200);
+        let a_json: serde_json::Value = serde_json::from_str(&body_string(a).await).unwrap();
+        let item_id = a_json["itemId"].as_i64().expect("队列 id");
+        state.store.with(|conn| {
+            assert_eq!(
+                arbitration::claim_legacy_for_queue(conn, item_id).unwrap(),
+                arbitration::QueueClaim::Claimed
+            );
+        });
+
+        let retract = app
+            .oneshot(req(
+                "POST",
+                "/m/api/v1/session-queue/retract",
+                Some("mam_device=mm"),
+                Some(
+                    &serde_json::json!({"sessionId":"sess_7a_retract","itemId":item_id})
+                        .to_string(),
+                ),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(retract.status(), 409, "已认领/未知项不得按普通待发行撤回");
+        state.store.with(|conn| {
+            assert!(
+                inject_queue::is_pending_conn(conn, item_id).unwrap(),
+                "被拒绝的撤回不得删除队列行"
+            );
+            assert_eq!(
+                arbitration::legacy_state_for_queue(conn, item_id).unwrap(),
+                Some(arbitration::LegacyState::Dispatching)
+            );
+        });
+    }
+
+    /// 已提交但未确认的旧路动作在策略切换后仍须按原状态重放。
+    #[tokio::test]
+    #[cfg(windows)]
+    async fn winclose_task_7a_submitted_replays_after_policy_switch() {
+        let fake = FakeInjector::ok();
+        let state = inject_state_with_probe(fake.clone(), std::sync::Arc::new(|_, _, _| false));
+        state.store.with(|conn| {
+            crate::database::dao::settings::set_setting_conn(
+                conn,
+                crate::services::opencode_native::policy::POLICY_KEY,
+                "legacy_compatible",
+            )
+        });
+        persist_named_device(&state, "mm", "测试设备");
+        let app = router(state.clone());
+        let request =
+            r#"{"sessionId":"sess_7a","text":"未确认重放","actionId":"act_7a_submitted_replay"}"#;
+        let first = app
+            .clone()
+            .oneshot(req(
+                "POST",
+                "/m/api/v1/session-send",
+                Some("mam_device=mm"),
+                Some(request),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(first.status(), 200);
+        let first_body = body_string(first).await;
+        let first_json: serde_json::Value = serde_json::from_str(&first_body).unwrap();
+        assert_eq!(first_json["status"], "submitted", "{first_body}");
+        assert_eq!(fake.recorded().len(), 1);
+        state.store.with(|conn| {
+            crate::database::dao::settings::set_setting_conn(
+                conn,
+                crate::services::opencode_native::policy::POLICY_KEY,
+                "native_only",
+            )
+        });
+        let replay = app
+            .oneshot(req(
+                "POST",
+                "/m/api/v1/session-send",
+                Some("mam_device=mm"),
+                Some(request),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(replay.status(), 200);
+        let replay_body = body_string(replay).await;
+        let replay_json: serde_json::Value = serde_json::from_str(&replay_body).unwrap();
+        assert_eq!(replay_json["status"], "submitted", "{replay_body}");
+        assert_eq!(fake.recorded().len(), 1, "重放不得再次注入");
+    }
+
     // ==== C7：配对不确定信号（spec §5）——端点层打标 + 投递回执提示，不拦截 ====
     // 与表单黄字（C6 hasActiveSession/activeTools = ≥1 活跃会话）是两个分层信号：
     // 本组锁「同工具同项目 ≥2 运行进程」的 pairingAmbiguous / pairingHint。
@@ -6273,6 +7771,7 @@ mod tests {
         processes: Vec<(String, String)>,
     ) -> Arc<RemoteState> {
         let mut st = test_state();
+        let snapshot_sessions = sessions.clone();
         let s = Arc::get_mut(&mut st).expect("test_state 独占引用");
         s.session_source = Box::new({
             let sessions = sessions.clone();
@@ -6289,6 +7788,15 @@ mod tests {
             waiting_count: 0,
         });
         s.pairing_counter = Box::new(move || processes.clone());
+        seed_board_snapshot(
+            &mut st,
+            crate::session::SessionsResponse {
+                sessions: snapshot_sessions.clone(),
+                total_count: snapshot_sessions.len(),
+                waiting_count: 0,
+            },
+            0,
+        );
         st
     }
 
@@ -6534,6 +8042,292 @@ mod tests {
                 && body.contains("\"enqueuedAt\":"),
             "排队视图应含 id/content/enqueuedAt/position，实际 {body}"
         );
+    }
+
+    // 所有状态、设备和动作均在独立内存库，且不启动原生运行时或真实终端。
+    #[cfg(windows)]
+    fn legacy_action_id_state(
+        session_id: &'static str,
+        agent: crate::session::AgentType,
+        fake: Arc<FakeInjector>,
+    ) -> Arc<RemoteState> {
+        let mut state = inject_state(fake);
+        let inner = Arc::get_mut(&mut state).unwrap();
+        let session = inj_sess(
+            session_id,
+            agent,
+            987654,
+            crate::session::SessionStatus::Processing,
+        );
+        let snapshot = move || crate::session::SessionsResponse {
+            sessions: vec![session.clone()],
+            total_count: 1,
+            waiting_count: 0,
+        };
+        inner.session_source = Box::new(snapshot.clone());
+        inner.fresh_session_source = Box::new(snapshot);
+        inner.opencode_native = Arc::new(crate::services::opencode_native::NativeHub::new(
+            inner.store.clone(),
+        ));
+        crate::services::opencode_native::policy::write_policy(
+            &inner.store,
+            crate::services::opencode_native::policy::OpenCodeInteractionPolicy::LegacyCompatible,
+        )
+        .unwrap();
+        state
+    }
+
+    #[cfg(windows)]
+    fn seed_legacy_conflicting_action(state: &Arc<RemoteState>, sid: &str, id: &str, status: &str) {
+        state.store.with(|c| {
+            c.execute(
+                "INSERT INTO opencode_native_actions (action_id, device_id, session_id, service_id, runtime_pid, runtime_started_at_ms, directory, operation, payload_sha256, state, created_at, updated_at) VALUES (?1, 'mm', ?2, 'svc', 1, 1, '/isolated', 'send', 'hash', ?3, 0, 0)",
+                rusqlite::params![id, sid, status],
+            ).unwrap();
+            assert!(!crate::database::dao::opencode_actions::owns_session_conn(c, sid).unwrap());
+        });
+    }
+
+    #[tokio::test]
+    #[cfg(windows)]
+    async fn legacy_send_does_not_enqueue_existing_native_action_without_active_route() {
+        for (sid, id, status) in [
+            ("legacy_id_not_sent_unique", "native-not-sent", "not_sent"),
+            (
+                "legacy_id_unconfirmed_unique",
+                "native-unconfirmed",
+                "unconfirmed",
+            ),
+        ] {
+            let fake = FakeInjector::ok();
+            let state =
+                legacy_action_id_state(sid, crate::session::AgentType::OpenCode, fake.clone());
+            persist_named_device(&state, "mm", "测试设备");
+            seed_legacy_conflicting_action(&state, sid, id, status);
+            let payload = serde_json::json!({"sessionId": sid, "text": "消息", "actionId": id, "queueOnly": true}).to_string();
+            let response = router(state.clone())
+                .oneshot(req(
+                    "POST",
+                    "/m/api/v1/session-send",
+                    Some("mam_device=mm"),
+                    Some(&payload),
+                ))
+                .await
+                .unwrap();
+            assert_ne!(response.status(), 200, "原生动作 {status} 不得进入旧队列");
+            state.store.with(|c| {
+                assert!(
+                    crate::database::dao::inject_queue::pending_for_session_conn(c, sid).is_empty()
+                )
+            });
+            assert!(fake.recorded().is_empty());
+        }
+    }
+
+    #[tokio::test]
+    #[cfg(windows)]
+    async fn legacy_send_with_new_action_id_keeps_b2_and_other_tool_queue_behavior() {
+        for (sid, agent) in [
+            (
+                "legacy_id_new_b2_unique",
+                crate::session::AgentType::OpenCode,
+            ),
+            (
+                "legacy_id_new_claude_unique",
+                crate::session::AgentType::Claude,
+            ),
+        ] {
+            let fake = FakeInjector::ok();
+            let state = legacy_action_id_state(sid, agent, fake.clone());
+            persist_named_device(&state, "mm", "测试设备");
+            seed_legacy_conflicting_action(&state, sid, "previous-native-action", "not_sent");
+            let payload = serde_json::json!({"sessionId": sid, "text": "新消息", "actionId": "new-action", "queueOnly": true}).to_string();
+            let response = router(state.clone())
+                .oneshot(req(
+                    "POST",
+                    "/m/api/v1/session-send",
+                    Some("mam_device=mm"),
+                    Some(&payload),
+                ))
+                .await
+                .unwrap();
+            assert_eq!(response.status(), 200);
+            let body: serde_json::Value =
+                serde_json::from_str(&body_string(response).await).unwrap();
+            assert_eq!(body["status"], "queued");
+            state.store.with(|c| {
+                assert_eq!(
+                    crate::database::dao::inject_queue::pending_for_session_conn(c, sid).len(),
+                    1
+                )
+            });
+            assert!(fake.recorded().is_empty());
+        }
+    }
+
+    // 以下契约测试只使用内存库和假注入器；重复请求模拟回执丢失及客户端重建。
+    #[tokio::test]
+    #[cfg(windows)]
+    async fn opencode_legacy_same_action_id_concurrent_requests_enqueue_at_most_once() {
+        let sid = "cross_channel_concurrent_unique";
+        let fake = FakeInjector::ok();
+        let state = legacy_action_id_state(sid, crate::session::AgentType::OpenCode, fake.clone());
+        persist_named_device(&state, "mm", "测试设备");
+        let app = router(state.clone());
+        let payload = serde_json::json!({"sessionId": sid, "text": "消息", "actionId": "cross-concurrent", "queueOnly": true}).to_string();
+        let request = || {
+            req(
+                "POST",
+                "/m/api/v1/session-send",
+                Some("mam_device=mm"),
+                Some(&payload),
+            )
+        };
+        let (first, second) = tokio::join!(app.clone().oneshot(request()), app.oneshot(request()));
+        assert_eq!(first.unwrap().status(), 200);
+        assert_eq!(second.unwrap().status(), 200);
+        state.store.with(|c| {
+            assert_eq!(
+                crate::database::dao::inject_queue::pending_for_session_conn(c, sid).len(),
+                1
+            )
+        });
+        assert!(fake.recorded().is_empty());
+    }
+
+    #[tokio::test]
+    #[cfg(windows)]
+    async fn opencode_legacy_retry_after_router_recreation_does_not_enqueue_again() {
+        let sid = "cross_channel_restart_unique";
+        let fake = FakeInjector::ok();
+        let state = legacy_action_id_state(sid, crate::session::AgentType::OpenCode, fake.clone());
+        persist_named_device(&state, "mm", "测试设备");
+        let payload = serde_json::json!({"sessionId": sid, "text": "消息", "actionId": "cross-restart", "queueOnly": true}).to_string();
+        let first = router(state.clone())
+            .oneshot(req(
+                "POST",
+                "/m/api/v1/session-send",
+                Some("mam_device=mm"),
+                Some(&payload),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(first.status(), 200);
+        drop(first); // 回执未读，模拟断连；重新装配路由仍使用同一持久库。
+        let retry = router(state.clone())
+            .oneshot(req(
+                "POST",
+                "/m/api/v1/session-send",
+                Some("mam_device=mm"),
+                Some(&payload),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(retry.status(), 200);
+        state.store.with(|c| {
+            assert_eq!(
+                crate::database::dao::inject_queue::pending_for_session_conn(c, sid).len(),
+                1
+            )
+        });
+        assert!(fake.recorded().is_empty());
+    }
+
+    #[tokio::test]
+    #[cfg(windows)]
+    async fn opencode_legacy_enqueue_rolls_back_when_action_ledger_insert_fails() {
+        let sid = "cross_channel_atomic_unique";
+        let fake = FakeInjector::ok();
+        let state = legacy_action_id_state(sid, crate::session::AgentType::OpenCode, fake.clone());
+        persist_named_device(&state, "mm", "测试设备");
+        state.store.with(|c| c.execute_batch("CREATE TRIGGER fail_test_action_insert BEFORE INSERT ON opencode_native_actions BEGIN SELECT RAISE(ABORT, 'test ledger failure'); END;").unwrap());
+        let payload = serde_json::json!({"sessionId": sid, "text": "消息", "actionId": "cross-atomic", "queueOnly": true}).to_string();
+        let response = router(state.clone())
+            .oneshot(req(
+                "POST",
+                "/m/api/v1/session-send",
+                Some("mam_device=mm"),
+                Some(&payload),
+            ))
+            .await
+            .unwrap();
+        assert_ne!(response.status(), 200);
+        state.store.with(|c| {
+            assert!(crate::database::dao::inject_queue::pending_for_session_conn(c, sid).is_empty())
+        });
+        assert!(fake.recorded().is_empty());
+    }
+
+    #[tokio::test]
+    #[cfg(windows)]
+    async fn native_action_read_does_not_reveal_another_devices_action_exists() {
+        let sid = "cross_device_read_unique";
+        let state =
+            legacy_action_id_state(sid, crate::session::AgentType::OpenCode, FakeInjector::ok());
+        persist_named_device(&state, "mm", "设备甲");
+        persist_named_device(&state, "other", "设备乙");
+        seed_legacy_conflicting_action(&state, sid, "cross-private-action", "unconfirmed");
+        let app = router(state);
+        let existing = app
+            .clone()
+            .oneshot(req(
+                "GET",
+                "/m/api/v1/opencode/actions/cross-private-action",
+                Some("mam_device=other"),
+                None,
+            ))
+            .await
+            .unwrap();
+        let missing = app
+            .oneshot(req(
+                "GET",
+                "/m/api/v1/opencode/actions/cross-missing-action",
+                Some("mam_device=other"),
+                None,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(existing.status(), 404);
+        assert_eq!(existing.status(), missing.status());
+        assert_eq!(body_string(existing).await, body_string(missing).await);
+    }
+
+    #[tokio::test]
+    #[cfg(windows)]
+    async fn legacy_without_action_id_preserves_opencode_and_other_tool_queue_behavior() {
+        for (sid, agent) in [
+            (
+                "cross_no_id_opencode_unique",
+                crate::session::AgentType::OpenCode,
+            ),
+            (
+                "cross_no_id_claude_unique",
+                crate::session::AgentType::Claude,
+            ),
+        ] {
+            let fake = FakeInjector::ok();
+            let state = legacy_action_id_state(sid, agent, fake.clone());
+            persist_named_device(&state, "mm", "测试设备");
+            let payload = serde_json::json!({"sessionId": sid, "text": "消息", "queueOnly": true})
+                .to_string();
+            let response = router(state.clone())
+                .oneshot(req(
+                    "POST",
+                    "/m/api/v1/session-send",
+                    Some("mam_device=mm"),
+                    Some(&payload),
+                ))
+                .await
+                .unwrap();
+            assert_eq!(response.status(), 200);
+            state.store.with(|c| {
+                assert_eq!(
+                    crate::database::dao::inject_queue::pending_for_session_conn(c, sid).len(),
+                    1
+                )
+            });
+            assert!(fake.recorded().is_empty());
+        }
     }
 
     /// D6 修改重发只入队：可输入态（Waiting）+ queueOnly=true → 回执 queued（不直发），
@@ -7266,6 +9060,37 @@ mod tests {
             pending.is_empty(),
             "Submitted 行已 mark_sent 消费，队列无残留（flush 循环不重投 = 防双发）"
         );
+    }
+
+    #[tokio::test]
+    #[cfg(windows)]
+    async fn opencode_send_info_reports_action_list_unavailable_on_windows() {
+        let mut state = inject_state(FakeInjector::ok());
+        let session = inj_sess(
+            "send_info_action_list_windows",
+            crate::session::AgentType::OpenCode,
+            0,
+            crate::session::SessionStatus::Waiting,
+        );
+        let state_mut = Arc::get_mut(&mut state).unwrap();
+        state_mut.fresh_session_source = Box::new(move || crate::session::SessionsResponse {
+            sessions: vec![session.clone()],
+            total_count: 1,
+            waiting_count: 1,
+        });
+        persist_named_device(&state, "action-list-device", "测试设备");
+        let response = router(state)
+            .oneshot(req(
+                "GET",
+                "/m/api/v1/session-send-info?session_id=send_info_action_list_windows",
+                Some("mam_device=action-list-device"),
+                None,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 200);
+        let body: serde_json::Value = serde_json::from_str(&body_string(response).await).unwrap();
+        assert_eq!(body["readCapabilities"]["readActionList"], false, "{body}");
     }
 
     /// send-info 可用性矩阵：可注入会话 → injectable=true + channels/visibility
@@ -8304,6 +10129,7 @@ mod tests {
                     waiting_count: 0,
                 }
             }),
+            board_snapshot_source: None,
             fresh_session_source: Box::new(move || crate::session::SessionsResponse {
                 sessions: sessions.clone(),
                 total_count: sessions.len(),
@@ -9363,6 +11189,7 @@ mod tests {
                     waiting_count: 0,
                 }
             }),
+            board_snapshot_source: None,
             fresh_session_source: Box::new(move || crate::session::SessionsResponse {
                 sessions: vec![session.clone()],
                 total_count: 1,
@@ -12701,6 +14528,7 @@ mod tests {
                     waiting_count: 0,
                 }
             }),
+            board_snapshot_source: None,
             fresh_session_source: Box::new(move || crate::session::SessionsResponse {
                 sessions: sessions.clone(),
                 total_count: sessions.len(),
@@ -13155,6 +14983,7 @@ mod tests {
                     waiting_count: 0,
                 }
             }),
+            board_snapshot_source: None,
             fresh_session_source: Box::new(move || crate::session::SessionsResponse {
                 sessions: sessions.clone(),
                 total_count: sessions.len(),
@@ -13915,88 +15744,166 @@ mod tests {
             assert_eq!(r.status(), 400);
         }
 
-        /// DELETE 参数→缝映射（终审 Important：破坏性端点成功路径零自动化覆盖）——
-        /// 记录型假体（Arc<Mutex<Vec>> 收参 + 固定返回 7）锁定三件事：①`?session_id=s9`
-        /// → 缝收到 `Some("s9")`；②`?all=1` → 收到 `None`；③**双参同在**
-        /// （`?all=1&session_id=s9`）→ 仍收到 `None`（all 优先语义，防「target 映射
-        /// 写反」一行回归）。响应形态 `{"ok":true,"deleted":<假体返回值>}` 一并断言。
-        /// 换缝沿用本模块 Arc::get_mut 先例；过闸沿用 persist_device + cookie 先例。
+        /// DELETE 参数→存储映射（P3 收官 Task 7b：内存库真实播种 `session_archive`
+        /// 行，替代旧记录型假体）。覆盖：零条 200/deleted 0；单条裸 SID 200/deleted 1
+        /// 且只删该行；同 SID 跨工具多条 → 409 `session_ambiguous` 且一行未删；
+        /// `all=1` 清空全部；`all=1&agentType=…` → 400；工具级 `agentType` 消歧只删
+        /// 该工具行。
+        ///
+        /// 查询/存储失败路径：本用例以真实内存库 + 事务 DAO 覆盖 SQLite 错误向上
+        /// 传播的代码路径（受控 500）。当前 store 缝无 SQL 失败注入点（`DeviceStore`
+        /// 只注入连接，不注入故障），故「统计失败不再折成 deleted: 0」由 DAO 事务
+        /// 单测（`database::dao::archive`）与本节 409/200 真实行数断言共同锁住，
+        /// 此处如实申报不能注入。
+        fn seed_archive_rows(state: &Arc<RemoteState>, rows: &[(&str, &str, &str)]) {
+            let now = chrono::Utc::now().to_rfc3339();
+            state.store.with(|conn| {
+                for (session_id, agent_type, project) in rows {
+                    conn.execute(
+                        "INSERT INTO session_archive
+                         (session_id, instance_key, agent_type, project_path, project_name,
+                          title, last_status, first_seen, last_seen, updated_at)
+                         VALUES (?1, '', ?2, ?3, ?4, ?5, 'idle', ?6, ?6, ?6)",
+                        rusqlite::params![
+                            session_id,
+                            agent_type,
+                            format!("/tmp/{project}"),
+                            project,
+                            format!("{agent_type}-{session_id}"),
+                            now,
+                        ],
+                    )
+                    .unwrap();
+                }
+            });
+        }
+
+        fn archive_ids(state: &Arc<RemoteState>) -> Vec<(String, String)> {
+            state.store.with(|conn| {
+                let mut stmt = conn
+                    .prepare("SELECT session_id, agent_type FROM session_archive ORDER BY session_id, agent_type")
+                    .unwrap();
+                stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+                    .unwrap()
+                    .filter_map(Result::ok)
+                    .collect()
+            })
+        }
+
+        async fn delete_req(
+            app: &axum::Router,
+            uri: &str,
+        ) -> (axum::http::StatusCode, serde_json::Value) {
+            let r = app
+                .clone()
+                .oneshot(req("DELETE", uri, Some("mam_device=arch"), None))
+                .await
+                .unwrap();
+            let status = r.status();
+            let body = axum::body::to_bytes(r.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            (
+                status,
+                serde_json::from_slice(&body).unwrap_or(serde_json::Value::Null),
+            )
+        }
+
         #[tokio::test]
         async fn delete_param_mapping_and_all_precedence() {
-            let calls = std::sync::Arc::new(std::sync::Mutex::new(Vec::<Option<String>>::new()));
-            let c2 = calls.clone();
             let mut st = test_state();
-            let s = std::sync::Arc::get_mut(&mut st).expect("test_state 独占引用");
-            s.archive_delete = std::sync::Arc::new(move |target: Option<&str>| {
-                c2.lock()
-                    .expect("测试单线程持锁")
-                    .push(target.map(|t| t.to_string()));
-                7 // 固定返回计数：响应 deleted 字段断言其来源是缝返回值
-            });
+            // all=1 分支仍经 `archive_delete` 缝（生产 = database::delete_archive）：
+            // 测试把缝接到同一内存库，保证「清空全部」真实作用在播种行上。
+            let store_for_delete = st.store.clone();
+            {
+                let s = std::sync::Arc::get_mut(&mut st).expect("test_state 独占引用");
+                s.archive_delete = std::sync::Arc::new(move |target: Option<&str>| {
+                    store_for_delete.with(|conn| {
+                        crate::database::dao::archive::delete_archive_conn(conn, target, None)
+                    })
+                });
+            }
             persist_device(&st, "arch");
-            let app = crate::remote::server::router(st);
+            seed_archive_rows(
+                &st,
+                &[
+                    ("s9", "codex", "proj-a"),
+                    ("s10", "claude", "proj-b"),
+                    ("shared", "claude", "proj-c"),
+                    ("shared", "opencode", "proj-d"),
+                ],
+            );
+            let app = crate::remote::server::router(st.clone());
 
-            // ① 单 session_id → Some("s9")
-            let r = app
-                .clone()
-                .oneshot(req(
-                    "DELETE",
-                    "/m/api/v1/sessions-archived?session_id=s9",
-                    Some("mam_device=arch"),
-                    None,
-                ))
-                .await
-                .unwrap();
-            assert_eq!(r.status(), 200);
-            let body = axum::body::to_bytes(r.into_body(), usize::MAX)
-                .await
-                .unwrap();
-            let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            // ① 零条：裸 SID 未命中 → 200 deleted 0，其余行不动。
+            let (status, v) =
+                delete_req(&app, "/m/api/v1/sessions-archived?session_id=no-such").await;
+            assert_eq!(status, 200);
             assert_eq!(v["ok"], true);
-            assert_eq!(v["deleted"], 7);
+            assert_eq!(v["deleted"], 0);
+            assert_eq!(archive_ids(&st).len(), 4);
 
-            // ② all=1 → None
-            let r = app
-                .clone()
-                .oneshot(req(
-                    "DELETE",
-                    "/m/api/v1/sessions-archived?all=1",
-                    Some("mam_device=arch"),
-                    None,
-                ))
-                .await
-                .unwrap();
-            assert_eq!(r.status(), 200);
-            let body = axum::body::to_bytes(r.into_body(), usize::MAX)
-                .await
-                .unwrap();
-            let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            // ② 单条裸 SID → 200 deleted 1，且只删该行。
+            let (status, v) = delete_req(&app, "/m/api/v1/sessions-archived?session_id=s9").await;
+            assert_eq!(status, 200);
+            assert_eq!(v["deleted"], 1);
+            let left = archive_ids(&st);
+            assert_eq!(left.len(), 3);
+            assert!(
+                !left.iter().any(|(sid, _)| sid == "s9"),
+                "单条裸 SID 删除必须移走该行"
+            );
+            assert!(
+                left.iter()
+                    .any(|(sid, tool)| sid == "s10" && tool == "claude"),
+                "未命中的行必须保留"
+            );
+
+            // ③ 同 SID 跨工具多条 → 409 `session_ambiguous`，一行未删。
+            let (status, v) =
+                delete_req(&app, "/m/api/v1/sessions-archived?session_id=shared").await;
+            assert_eq!(status, axum::http::StatusCode::CONFLICT);
+            assert_eq!(v["error"], "session_ambiguous");
+            assert_eq!(v["reasonCode"], "AGENT_TYPE_REQUIRED");
+            let shared_rows = archive_ids(&st)
+                .into_iter()
+                .filter(|(sid, _)| sid == "shared")
+                .count();
+            assert_eq!(shared_rows, 2, "多义时必须一行未删");
+
+            // ④ 工具级 agentType 消歧 → 只删该工具行（另一工具行保留）。
+            let (status, v) = delete_req(
+                &app,
+                "/m/api/v1/sessions-archived?session_id=shared&agent_type=claude",
+            )
+            .await;
+            assert_eq!(status, 200);
+            assert_eq!(v["deleted"], 1);
+            let left = archive_ids(&st);
+            assert!(
+                !left
+                    .iter()
+                    .any(|(sid, tool)| sid == "shared" && tool == "claude"),
+                "工具级删除必须移走 claude 行"
+            );
+            assert!(
+                left.iter()
+                    .any(|(sid, tool)| sid == "shared" && tool == "opencode"),
+                "工具级删除不得动另一工具行"
+            );
+
+            // ⑤ all=1&agentType=… → 400（拒绝静默混用，不得清空全部）。
+            let (status, _) =
+                delete_req(&app, "/m/api/v1/sessions-archived?all=1&agent_type=claude").await;
+            assert_eq!(status, 400);
+            assert_eq!(archive_ids(&st).len(), 2, "400 不得删除任何行");
+
+            // ⑥ all=1 → 清空全部（含双参同在时 all 优先）。
+            let (status, v) =
+                delete_req(&app, "/m/api/v1/sessions-archived?all=1&session_id=s10").await;
+            assert_eq!(status, 200);
             assert_eq!(v["ok"], true);
-            assert_eq!(v["deleted"], 7);
-
-            // ③ 双参同在 → 仍 None（all 优先）
-            let r = app
-                .oneshot(req(
-                    "DELETE",
-                    "/m/api/v1/sessions-archived?all=1&session_id=s9",
-                    Some("mam_device=arch"),
-                    None,
-                ))
-                .await
-                .unwrap();
-            assert_eq!(r.status(), 200);
-            let body = axum::body::to_bytes(r.into_body(), usize::MAX)
-                .await
-                .unwrap();
-            let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
-            assert_eq!(v["ok"], true);
-            assert_eq!(v["deleted"], 7);
-
-            let got = calls.lock().expect("测试单线程持锁");
-            assert_eq!(got.len(), 3);
-            assert_eq!(got[0].as_deref(), Some("s9"));
-            assert_eq!(got[1], None);
-            assert_eq!(got[2], None);
+            assert!(archive_ids(&st).is_empty(), "all=1 必须清空全部归档行");
         }
     }
 
@@ -14015,6 +15922,16 @@ mod tests {
         /// 固定活快照 + 过闸凭据的测试 state（缝默认假体，按需 Arc::get_mut 覆盖）
         fn state_with_sessions(sessions: Vec<crate::session::Session>) -> Arc<RemoteState> {
             let mut st = test_state();
+            // 看板快照与显示源同数据（缺快照源会被 fail-closed 判定为不可用）。
+            seed_board_snapshot(
+                &mut st,
+                crate::session::SessionsResponse {
+                    total_count: sessions.len(),
+                    waiting_count: 0,
+                    sessions: sessions.clone(),
+                },
+                0,
+            );
             let s = std::sync::Arc::get_mut(&mut st).expect("test_state 独占引用");
             s.session_source = Box::new({
                 let sessions = sessions.clone();
@@ -14218,6 +16135,9 @@ mod tests {
             assert_eq!(audits[0].session_id, "cli-1");
         }
 
+        /// macOS/Windows 的 OpenCode 裸 session-close 一律按目标未核验拒绝：
+        /// 不调用 OS kill，回执固定 409 + OC_CLOSE_TARGET_UNVERIFIED（Windows 即使
+        /// snapshot 唯一也不放行；其余工具仍走原关闭路径，见 close_kills_cli_session_and_audits）。
         async fn assert_opencode_close_does_not_kill(sessions: &[(&str, u32)]) {
             let mut state = state_with_sessions(
                 sessions
@@ -14247,18 +16167,30 @@ mod tests {
                 ))
                 .await
                 .unwrap();
+            let status = response.status();
+            let body = body_string(response).await;
+            assert_eq!(
+                status.as_u16(),
+                409,
+                "OpenCode 裸 session-close 必须按目标未核验拒绝，实际响应体: {body}"
+            );
+            let payload: serde_json::Value =
+                serde_json::from_str(&body).expect("拒绝回执必须是 JSON");
+            assert_eq!(
+                payload["error"], "OC_CLOSE_TARGET_UNVERIFIED",
+                "拒绝原因必须可被移动端识别: {body}"
+            );
             let calls = killed.lock().unwrap();
             assert!(
                 calls.is_empty(),
-                "OpenCode 关闭不得调用 OS kill，实际 PID: {calls:?}，HTTP: {}",
-                response.status()
+                "OpenCode 关闭不得调用 OS kill，实际 PID: {calls:?}，HTTP: {status}"
             );
         }
 
         #[tokio::test]
         #[cfg_attr(
-            not(target_os = "macos"),
-            ignore = "requires macOS OpenCode ownership or process semantics"
+            not(any(windows, target_os = "macos")),
+            ignore = "requires macOS/Windows OpenCode close refusal semantics"
         )]
         async fn close_does_not_kill_opencode_without_trusted_binding() {
             assert_opencode_close_does_not_kill(&[("opencode-target", 4242)]).await;
@@ -14266,8 +16198,8 @@ mod tests {
 
         #[tokio::test]
         #[cfg_attr(
-            not(target_os = "macos"),
-            ignore = "requires macOS OpenCode ownership or process semantics"
+            not(any(windows, target_os = "macos")),
+            ignore = "requires macOS/Windows OpenCode close refusal semantics"
         )]
         async fn close_does_not_kill_opencode_with_shared_pid() {
             assert_opencode_close_does_not_kill(&[
@@ -14279,8 +16211,8 @@ mod tests {
 
         #[tokio::test]
         #[cfg_attr(
-            not(target_os = "macos"),
-            ignore = "requires macOS OpenCode ownership or process semantics"
+            not(any(windows, target_os = "macos")),
+            ignore = "requires macOS/Windows OpenCode close refusal semantics"
         )]
         async fn close_does_not_kill_opencode_with_ambiguous_session_id() {
             assert_opencode_close_does_not_kill(&[
@@ -14715,6 +16647,7 @@ mod tests {
                     waiting_count: 0,
                 }
             }),
+            board_snapshot_source: None,
             fresh_session_source: Box::new(move || crate::session::SessionsResponse {
                 sessions: vec![session.clone()],
                 total_count: 1,
@@ -16861,6 +18794,7 @@ mod tests {
                     waiting_count: 0,
                 })
             },
+            board_snapshot_source: None,
             fresh_session_source: {
                 let s = codex_sess.clone();
                 Box::new(move || crate::session::SessionsResponse {
@@ -17379,6 +19313,7 @@ mod tests {
                     waiting_count: 0,
                 }
             }),
+            board_snapshot_source: None,
             fresh_session_source: Box::new(move || crate::session::SessionsResponse {
                 sessions: vec![session.clone()],
                 total_count: 1,
@@ -17455,6 +19390,7 @@ mod tests {
                     waiting_count: 0,
                 }
             }),
+            board_snapshot_source: None,
             fresh_session_source: Box::new(move || crate::session::SessionsResponse {
                 sessions: vec![session.clone()],
                 total_count: 1,
@@ -17561,6 +19497,7 @@ mod tests {
                     waiting_count: 0,
                 }
             }),
+            board_snapshot_source: None,
             fresh_session_source: Box::new(move || crate::session::SessionsResponse {
                 sessions: vec![session.clone()],
                 total_count: 1,
@@ -18906,6 +20843,7 @@ mod tests {
                     waiting_count: 0,
                 }
             }),
+            board_snapshot_source: None,
             fresh_session_source: Box::new(move || crate::session::SessionsResponse {
                 sessions: sessions.clone(),
                 total_count: sessions.len(),
@@ -19895,6 +21833,8 @@ mod tests {
                 total_count: 7,
                 waiting_count: 0,
             }),
+            board_snapshot_source: None,
+            // GET/SSE 用例会就地播种；其余端点测试不触发看板，缺省显式留空。
             fresh_session_source: Box::new(|| crate::session::SessionsResponse {
                 sessions: vec![],
                 total_count: 7,
@@ -20074,6 +22014,8 @@ mod tests {
                 total_count: 7,
                 waiting_count: 0,
             }),
+            board_snapshot_source: None,
+            // GET/SSE 用例会就地播种；其余端点测试不触发看板，缺省显式留空。
             fresh_session_source: Box::new(|| crate::session::SessionsResponse {
                 sessions: vec![],
                 total_count: 7,

@@ -18,3 +18,22 @@ export async function detectSubagents(toolId: string) {
 export async function listSubAgents(toolId: string) {
   return await invoke("list_sub_agents", { toolId });
 }
+
+/** 程序定位详情（四家 CLI；桌面临时刷新用，非轮询） */
+export interface ToolProgramView {
+  toolId: string;
+  resolved: boolean;
+  source: "explicitSetting" | "opencodeBinaryEnv" | "knownPath" | "path" | null;
+  launchEntry: string | null;
+  binary: string | null;
+  wrapper: boolean;
+  version: string | null;
+  explicitPath: string | null;
+  error: { code: string; message: string } | null;
+}
+export async function getToolProgram(toolId: string, probeVersion = false) {
+  return await invoke<ToolProgramView | null>("get_tool_program", { toolId, probeVersion });
+}
+export async function setToolProgram(toolId: string, path: string | null) {
+  return await invoke("set_tool_program", { toolId, path });
+}

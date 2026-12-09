@@ -49,6 +49,7 @@ function openComposer({
     route: "opencode_native",
     routeReasonCode: diagnostics ? "OC_TRANSPORT_TIMEOUT" : null,
     capabilities: { send: allowed, stop_session: allowed },
+    readCapabilities: { readOutbox: true },
     messages: [],
     pending: [],
     inbox: [],

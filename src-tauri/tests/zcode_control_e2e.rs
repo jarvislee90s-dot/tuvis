@@ -637,6 +637,7 @@ fn read_state(conn: &SharedConn, home: &std::path::Path) -> Arc<RemoteState> {
         subagent_message_source: std::collections::HashMap::new(),
         capability_table: multi_agents_manager_lib::inject::capability::new_table(),
         session_source,
+        board_snapshot_source: None,
         fresh_session_source,
         pairing_counter: Box::new(Vec::new),
         board_hidden_ids: Box::new(Vec::new),

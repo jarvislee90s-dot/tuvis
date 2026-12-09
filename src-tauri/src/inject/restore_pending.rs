@@ -1349,6 +1349,7 @@ mod tests {
                     macos_payload: format!("'bin' --session {}", s.id),
                     windows_payload: format!("bin --session {}", s.id),
                     effect_sig: format!("bin --session {}", s.id),
+                    windows_argv: None,
                     env_secret: None,
                 })
             };
@@ -1389,6 +1390,7 @@ mod tests {
                     macos_payload: format!("'bin' --session {}", s.id),
                     windows_payload: format!("bin --session {}", s.id),
                     effect_sig: format!("bin --session {}", s.id),
+                    windows_argv: None,
                     env_secret: None,
                 })
             };
@@ -1433,6 +1435,7 @@ mod tests {
                     macos_payload: format!("'bin' --session {}", s.id),
                     windows_payload: format!("bin --session {}", s.id),
                     effect_sig: format!("bin --session {}", s.id),
+                    windows_argv: None,
                     env_secret: None,
                 })
             };
@@ -1973,6 +1976,7 @@ mod tests {
                 macos_payload: format!("'bin' --session {}", s.id),
                 windows_payload: format!("bin --session {}", s.id),
                 effect_sig: format!("bin --session {}", s.id),
+                windows_argv: None,
                 env_secret: Some(super::super::resume::EnvSecret {
                     path: secret_path.clone(),
                     password: "HCpw".to_string(),
@@ -2198,6 +2202,7 @@ mod tests {
                 macos_payload: format!("'bin' --session {}", s.id),
                 windows_payload: format!("bin --session {}", s.id),
                 effect_sig: format!("bin --session {}", s.id),
+                windows_argv: None,
                 env_secret: None,
             })
         };
@@ -2304,6 +2309,7 @@ mod tests {
                             macos_payload: format!("'bin' --session {}", sess.id),
                             windows_payload: format!("bin --session {}", sess.id),
                             effect_sig: format!("bin --session {}", sess.id),
+                            windows_argv: None,
                             env_secret: None,
                         })
                     };
@@ -2689,6 +2695,7 @@ mod tests {
                 macos_payload: format!("'bin' --session {}", s.id),
                 windows_payload: format!("bin --session {}", s.id),
                 effect_sig: format!("bin --session {}", s.id),
+                windows_argv: None,
                 env_secret: None,
             })
         };
@@ -2813,6 +2820,7 @@ mod tests {
                             macos_payload: format!("'bin' --session {}", s2.id),
                             windows_payload: format!("bin --session {}", s2.id),
                             effect_sig: format!("bin --session {}", s2.id),
+                            windows_argv: None,
                             env_secret: None,
                         })
                     };
@@ -2898,6 +2906,7 @@ mod tests {
                     macos_payload: format!("'bin' --session {}", s.id),
                     windows_payload: format!("bin --session {}", s.id),
                     effect_sig: format!("bin --session {}", s.id),
+                    windows_argv: None,
                     env_secret: None,
                 })
             };
@@ -2939,6 +2948,7 @@ mod tests {
                     macos_payload: format!("'bin' --session {}", s.id),
                     windows_payload: format!("bin --session {}", s.id),
                     effect_sig: format!("bin --session {}", s.id),
+                    windows_argv: None,
                     env_secret: None,
                 })
             };
@@ -3109,6 +3119,7 @@ mod tests {
                 macos_payload: format!("'bin' --session {}", s.id),
                 windows_payload: format!("bin --session {}", s.id),
                 effect_sig: format!("bin --session {}", s.id),
+                windows_argv: None,
                 env_secret: None,
             })
         };
@@ -3158,6 +3169,7 @@ mod tests {
                 macos_payload: format!("'bin' --session {}", s.id),
                 windows_payload: format!("bin --session {}", s.id),
                 effect_sig: format!("bin --session {}", s.id),
+                windows_argv: None,
                 env_secret: None,
             })
         };
@@ -3386,6 +3398,7 @@ mod tests {
                 macos_payload: format!("'bin' --session {}", s.id),
                 windows_payload: format!("bin --session {}", s.id),
                 effect_sig: format!("bin --session {}", s.id),
+                windows_argv: None,
                 env_secret: None,
             })
         };
@@ -3506,6 +3519,7 @@ mod tests {
                 macos_payload: format!("'bin' --session {}", s.id),
                 windows_payload: format!("bin --session {}", s.id),
                 effect_sig: format!("bin --session {}", s.id),
+                windows_argv: None,
                 env_secret: None,
             })
         };
@@ -3575,6 +3589,7 @@ mod tests {
                 macos_payload: format!("'bin' --session {}", s.id),
                 windows_payload: format!("bin --session {}", s.id),
                 effect_sig: format!("bin --session {}", s.id),
+                windows_argv: None,
                 env_secret: None,
             })
         };
@@ -3877,6 +3892,7 @@ mod tests {
                 macos_payload: format!("'bin' --session {}", s.id),
                 windows_payload: format!("bin --session {}", s.id),
                 effect_sig: format!("bin --session {}", s.id),
+                windows_argv: None,
                 env_secret: None,
             })
         };

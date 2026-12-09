@@ -1311,6 +1311,7 @@ mod dsh_action_endpoint_tests {
             subagent_message_source: Default::default(),
             capability_table: capability::new_table(),
             session_source: Box::new(no_sessions),
+            board_snapshot_source: None,
             fresh_session_source: Box::new(no_sessions),
             pairing_counter: Box::new(Vec::new),
             board_hidden_ids: Box::new(Vec::new),

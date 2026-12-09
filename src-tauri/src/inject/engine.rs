@@ -423,6 +423,64 @@ fn key_action_line(key: &str) -> String {
     }
 }
 
+/// 一次注入尝试的终端写入证据。由注入器在执行链内部按**结构位置**给出，调用方
+/// 不得根据错误文案推断。`None` 只允许用于“尚未执行任何写语句”的失败（定位/
+/// 附加/键域校验/通道未命中）；只要可能已写入或已写入，一律 `MayHaveWritten`。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WriteEvidence {
+    None,
+    MayHaveWritten,
+}
+
+impl WriteEvidence {
+    pub fn merge(self, other: Self) -> Self {
+        if self == Self::MayHaveWritten || other == Self::MayHaveWritten {
+            Self::MayHaveWritten
+        } else {
+            Self::None
+        }
+    }
+}
+
+/// 注入失败 + 结构化的写入证据（避免上层用错误子串猜测零写）。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct InjectError {
+    pub message: String,
+    pub write_evidence: WriteEvidence,
+}
+
+impl InjectError {
+    pub fn before_write(message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+            write_evidence: WriteEvidence::None,
+        }
+    }
+
+    pub fn unknown(message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+            write_evidence: WriteEvidence::MayHaveWritten,
+        }
+    }
+}
+
+/// 注入动作（供 [`Injector::inject_action_evidence`] 统一分派）。
+pub enum InjectAction<'a> {
+    Text {
+        text: &'a str,
+        spec: &'a crate::inject::families::FamilySpec,
+    },
+    Draft {
+        text: &'a str,
+        spec: &'a crate::inject::families::FamilySpec,
+    },
+    Key {
+        key: &'a str,
+        spec: &'a crate::inject::families::FamilySpec,
+    },
+}
+
 /// 注入器缝（M7）：定位会话进程所在终端并注入文本/按键。
 /// 生产装配 [`RealInjector`]；测试可替换实现。
 pub trait Injector: Send + Sync {
@@ -499,98 +557,157 @@ pub trait Injector: Send + Sync {
         let _ = spec;
         self.locate_and_send_key(pid, key)
     }
+
+    /// **结构化写入证据入口**（Task 7a）：队列只按本方法的返回值判断是否存在
+    /// 终端副作用，不再从错误字符串猜测。默认实现把既有方法错误保守标为
+    /// `MayHaveWritten`；生产 [`RealInjector`] 按平台执行链覆盖。
+    fn inject_action_evidence(
+        &self,
+        pid: u32,
+        action: InjectAction<'_>,
+    ) -> Result<(), InjectError> {
+        match action {
+            InjectAction::Text { text, spec } => self
+                .locate_and_inject_spec(pid, text, spec)
+                .map_err(InjectError::unknown),
+            InjectAction::Draft { text, spec } => self
+                .locate_and_inject_draft_spec(pid, text, spec)
+                .map_err(InjectError::unknown),
+            InjectAction::Key { key, spec } => self
+                .locate_and_send_key_spec(pid, key, spec)
+                .map_err(InjectError::unknown),
+        }
+    }
 }
 
 pub struct RealInjector;
 
-/// macOS 执行层：tmux → iTerm2 → Terminal.app 三通道链式降级，任一成功即 Ok，
-/// 全败合并中文错误。
+/// macOS 执行层：tmux → iTerm2 → Terminal.app 三通道链式降级（HEAD 原顺序）。
+///
+/// 跨工具安全底线（2026-12-03 裁决）：只有前一通道**可证明零写入**（tmux 未命中
+/// pane、AppleScript 明确返回 `Tab not found`）才允许换下一通道；一旦某通道执行了
+/// 写语句而结果未知（tmux 命令失败、AppleScript 其它错误），立即返回
+/// `MayHaveWritten`，禁止同次跨通道重发。HEAD 在 iTerm2 非 `Tab not found` 错误时
+/// 会继续 Terminal.app；这里保守停止并如实报未知（不引入二次注入）。
 #[cfg(target_os = "macos")]
 impl Injector for RealInjector {
     fn locate_and_inject(&self, pid: u32, text: &str) -> Result<(), String> {
-        let tty = crate::window::get_tty_for_pid(pid)
-            .map_err(|e| format!("INJECT_TTY_LOCATE_FAIL: 定位终端失败：{}", e))?;
-        // tty 形如 /dev/ttys005（ps 也可能返回裸后缀）；iTerm2/Terminal 脚本
-        // 收后缀、内部补 /dev/ 全路径相等匹配（P2-3）
-        let suffix = tty.rsplit('/').next().unwrap_or(&tty);
-        let mut errs: Vec<String> = Vec::new();
-
-        // ① tmux：命中 pane 则文本字面量 + 回车键名两连发。
-        // 文本已发出而回车失败 = 半成功态：pane 输入行挂着无回车文本，不可再让
-        // fallback 通道对同一会话重复注入（也不该诱导用户重试叠加）——立即返回 Err。
-        if let Some(target) = find_tmux_pane(&tty) {
-            match run_tmux(&tmux_send_args(&target, text)) {
-                Ok(()) => {
-                    return match run_tmux(&tmux_enter_args(&target)) {
-                        Ok(()) => Ok(()),
-                        Err(e) => Err(format!(
-                            "INJECT_TMUX_ENTER_FAIL: tmux 回车失败（文本已入 pane，勿重试）：{}",
-                            e
-                        )),
-                    };
-                }
-                Err(e) => errs.push(format!("INJECT_TMUX_TEXT_FAIL: tmux 文本注入失败：{}", e)),
-            }
-        }
-
-        // ② iTerm2：先文本（newline NO）后回车两步（脚本构造内部完成转义）
-        if let Err(e) =
-            crate::window::applescript::execute_applescript(&iterm_write_script(suffix, text))
-        {
-            errs.push(format!("iTerm2 注入失败：{}", e));
-        } else {
-            return Ok(());
-        }
-
-        // ③ Terminal.app：do script（自带回车，脚本构造内部完成转义）
-        match crate::window::applescript::execute_applescript(&terminal_do_script(suffix, text)) {
-            Ok(()) => Ok(()),
-            Err(e) => {
-                errs.push(format!("Terminal.app 注入失败：{}", e));
-                Err(format!(
-                    "INJECT_ALL_CHANNELS_FAIL: 全部注入通道失败：{}",
-                    errs.join("；")
-                ))
-            }
-        }
+        mac_inject_text_evidence(pid, text).map_err(|e| e.message)
     }
 
     fn locate_and_send_key_inner(&self, pid: u32, key: &str) -> Result<(), String> {
-        let tty = crate::window::get_tty_for_pid(pid)
-            .map_err(|e| format!("INJECT_TTY_LOCATE_FAIL: 定位终端失败：{}", e))?;
-        let suffix = tty.rsplit('/').next().unwrap_or(&tty);
-        let mut errs: Vec<String> = Vec::new();
+        mac_send_key_evidence(pid, key).map_err(|e| e.message)
+    }
 
-        // ① tmux：单键参数派发（已知控制键走键名）
-        if let Some(target) = find_tmux_pane(&tty) {
-            match run_tmux(&tmux_key_args(&target, key)) {
-                Ok(()) => return Ok(()),
-                Err(e) => errs.push(format!("INJECT_TMUX_KEY_FAIL: tmux 按键失败：{}", e)),
+    fn inject_action_evidence(
+        &self,
+        pid: u32,
+        action: InjectAction<'_>,
+    ) -> Result<(), InjectError> {
+        match action {
+            InjectAction::Text { text, .. } => mac_inject_text_evidence(pid, text),
+            InjectAction::Draft { .. } => Err(InjectError::before_write(
+                "INJECT_WINDOWS_ONLY_DRAFT: 草稿注入（无提交回车）仅 Windows ConPTY 通道支持",
+            )),
+            InjectAction::Key { key, .. } => {
+                if let Some(reason) = forbidden_key_reason(key) {
+                    return Err(InjectError::before_write(reason));
+                }
+                mac_send_key_evidence(pid, key)
             }
         }
+    }
+}
 
-        // ② iTerm2：keystroke / key code
-        if let Err(e) =
-            crate::window::applescript::execute_applescript(&iterm_send_key_script(suffix, key))
-        {
-            errs.push(format!("iTerm2 按键失败：{}", e));
-        } else {
-            return Ok(());
-        }
+/// 定位 tty 与脚本用的后缀；定位失败 = 尚未触碰任何终端写入。
+#[cfg(target_os = "macos")]
+fn mac_tty_suffix(pid: u32) -> Result<(String, String), InjectError> {
+    let tty = crate::window::get_tty_for_pid(pid).map_err(|e| {
+        InjectError::before_write(format!("INJECT_TTY_LOCATE_FAIL: 定位终端失败：{e}"))
+    })?;
+    let suffix = tty.rsplit('/').next().unwrap_or(&tty).to_string();
+    Ok((tty, suffix))
+}
 
-        // ③ Terminal.app：activate + keystroke 变体（按键形态归回传清单实测复核）
-        match crate::window::applescript::execute_applescript(&terminal_send_key_script(
-            suffix, key,
-        )) {
-            Ok(()) => Ok(()),
+/// AppleScript 执行错误是否仅为「目标 tab/session 未命中」（零写入，可安全换通道）。
+#[cfg(target_os = "macos")]
+fn applescript_not_found(error: &str) -> bool {
+    error == "Tab not found"
+}
+
+#[cfg(target_os = "macos")]
+fn mac_inject_text_evidence(pid: u32, text: &str) -> Result<(), InjectError> {
+    let (tty, suffix) = mac_tty_suffix(pid)?;
+    if let Some(target) = find_tmux_pane(&tty) {
+        match run_tmux(&tmux_send_args(&target, text)) {
+            Ok(()) => {
+                return match run_tmux(&tmux_enter_args(&target)) {
+                    Ok(()) => Ok(()),
+                    Err(e) => Err(InjectError::unknown(format!(
+                        "INJECT_TMUX_ENTER_FAIL: tmux 回车失败（文本已入 pane，勿重试）：{e}"
+                    ))),
+                };
+            }
+            // tmux 已命中 pane 且已执行 send-keys，失败无法证明零写入——禁止换通道。
             Err(e) => {
-                errs.push(format!("Terminal.app 按键失败：{}", e));
-                Err(format!(
-                    "INJECT_ALL_CHANNELS_FAIL: 全部注入通道失败：{}",
-                    errs.join("；")
-                ))
+                return Err(InjectError::unknown(format!(
+                    "INJECT_TMUX_TEXT_FAIL: tmux 文本注入失败（结果未知，禁止换通道）：{e}"
+                )))
             }
         }
+    }
+    // ② iTerm2：先文本（newline NO）后回车两步（脚本构造内部完成转义）。
+    match crate::window::applescript::execute_applescript(&iterm_write_script(&suffix, text)) {
+        Ok(()) => Ok(()),
+        Err(e) if applescript_not_found(&e) => {
+            // 只有明确「未找到 tab」才可安全回退 Terminal.app（零写）。
+            match crate::window::applescript::execute_applescript(&terminal_do_script(
+                &suffix, text,
+            )) {
+                Ok(()) => Ok(()),
+                Err(e) if applescript_not_found(&e) => Err(InjectError::before_write(format!(
+                    "INJECT_NO_TERMINAL_CHANNEL: 未找到可注入终端（pid={pid}）"
+                ))),
+                Err(e) => Err(InjectError::unknown(format!(
+                    "Terminal.app 注入失败（结果未知）：{e}"
+                ))),
+            }
+        }
+        Err(e) => Err(InjectError::unknown(format!(
+            "iTerm2 注入失败（结果未知，禁止换通道）：{e}"
+        ))),
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn mac_send_key_evidence(pid: u32, key: &str) -> Result<(), InjectError> {
+    let (tty, suffix) = mac_tty_suffix(pid)?;
+    if let Some(target) = find_tmux_pane(&tty) {
+        return match run_tmux(&tmux_key_args(&target, key)) {
+            Ok(()) => Ok(()),
+            Err(e) => Err(InjectError::unknown(format!(
+                "INJECT_TMUX_KEY_FAIL: tmux 按键失败（结果未知，禁止换通道）：{e}"
+            ))),
+        };
+    }
+    match crate::window::applescript::execute_applescript(&iterm_send_key_script(&suffix, key)) {
+        Ok(()) => Ok(()),
+        Err(e) if applescript_not_found(&e) => {
+            match crate::window::applescript::execute_applescript(&terminal_send_key_script(
+                &suffix, key,
+            )) {
+                Ok(()) => Ok(()),
+                Err(e) if applescript_not_found(&e) => Err(InjectError::before_write(format!(
+                    "INJECT_NO_TERMINAL_CHANNEL: 未找到可注入终端（pid={pid}）"
+                ))),
+                Err(e) => Err(InjectError::unknown(format!(
+                    "Terminal.app 按键失败（结果未知）：{e}"
+                ))),
+            }
+        }
+        Err(e) => Err(InjectError::unknown(format!(
+            "iTerm2 按键失败（结果未知，禁止换通道）：{e}"
+        ))),
     }
 }
 

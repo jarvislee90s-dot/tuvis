@@ -44,6 +44,10 @@ opencode-coordinator-tests = []
 name = "opencode_native_remote"
 required-features = ["opencode-coordinator-tests"]
 
+[[test]]
+name = "opencode_native_windows"
+required-features = ["opencode-coordinator-tests"]
+
 [[bin]]
 name = "tuvis"
 path = "src/main.rs"
@@ -106,6 +110,8 @@ reqwest = { version = "0.12", default-features = false, features = ["json", "rus
 # M4 T1d：cloudflared 下载完整性校验（固定版本 + release 页 SHA256 表比对；
 # 0.10 本就存在于依赖树，升直依不新增传递项）
 sha2 = "0.11"
+hmac = "0.13"
+subtle = "2"
 tiktoken-rs = "=0.12.1"
 zip = "8"
 # dsh 会话日志为多帧拼接的 zstd 容器（M0 F1），解码用
@@ -116,6 +122,8 @@ tauri-plugin-dialog = "2"
 # /api/remote.mux WS 升级（与真实 DSH 宿主「一 authority 三通道」同形）；
 # 生产远程服务不使用 WS，仅多编入升级支持代码。
 axum = { version = "0.8", features = ["ws"] }
+# Windows 停服排空：包装响应体统计在途请求（与 axum 同版本，已在锁定依赖中）。
+http-body = "1"
 # 复用 Tauri 已锁定的 HTML 解析器，读取官网控制台首页声明的启动资源。
 dom_query = "0.28"
 # 新建只使用通过身份核验的连接。复用 HTTP 集成已有的 Tower 版本。
@@ -174,6 +182,8 @@ keyring = { version = "=3.6.3", default-features = false, features = ["apple-nat
 keyring = { version = "=3.6.3", default-features = false, features = ["sync-secret-service", "crypto-rust", "vendored"] }
 
 [target.'cfg(windows)'.dependencies]
+url = "2"
+hyper = { version = "1", features = ["client", "http1"] }
 junction = "2.1"
 # Console（AttachConsole/SetConsoleTitle 路线 B）、Diagnostics_ToolHelp + FileSystem
 # （父进程链遍历）为 tuvis-marker helper（src/bin）所需

@@ -842,6 +842,24 @@ pub fn extract_paths_from_messages_with(msgs: &[SessionMessage], windows: bool) 
     merger.finish()
 }
 
+/// 从**已核验的逐窗消息流**提取文件条目（P3-4b `/session-files` 逐窗分支）。
+///
+/// 与生产 [`extract_file_paths_with_env`] 的消息流侧同一管线（`EntryMerger` 吸收 +
+/// 会话产物兜底 + 产物存在性过滤），只是消息来自调用方已核验的窗口投影，而不是按
+/// `agent_type/session_id` 再读一次默认存储——同 SID 双窗绝不经默认库串数据。
+/// `cwd` 必须是该窗已验原生 `directory`：相对产物路径按它绝对化，与预览侧同源。
+pub(crate) fn extract_file_entries_from_messages(
+    msgs: &[SessionMessage],
+    cwd: Option<&str>,
+) -> Vec<FileEntry> {
+    let mut merger = EntryMerger::new(cfg!(windows));
+    merger.absorb_messages(msgs);
+    merger.merge_artifact_fallback(&extract_artifact_candidates(msgs), cwd);
+    let mut out = merger.finish();
+    filter_artifacts_by_existence(&mut out, cwd, &|path| path.exists());
+    out
+}
+
 /// 合并管线状态（M5 B2 重构为结构体）：去重索引 + 条目集 + 平台语义。
 /// 消息流抽取与 zcode 附件第二抽取源共用同一实例——跨来源去重/优先级合并
 /// 才能全局生效（同一文件被上传又被工具改写 → 单条目 origin=tool_write）

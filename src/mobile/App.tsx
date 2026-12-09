@@ -1,8 +1,9 @@
-import { useCallback, useState } from "react";
+import { useCallback, useRef, useState } from "react";
 import { Toaster } from "sonner";
 import ArchiveBoard from "./ArchiveBoard";
 import ArchiveDetail from "./ArchiveDetail";
 import Board from "./Board";
+import { windowGeneration } from "./board-logic";
 import PairPage from "./PairPage";
 import SessionDetail from "./SessionDetail";
 import type { ArchivedSession } from "./api";
@@ -33,6 +34,20 @@ export default function App() {
   // 对齐到 Board 既有轮询数据（SSE 跃迁/快照 + 降级 3s 轮询）——停留详情期间
   // status 自动更新（红卡/总结横幅自动切换），无需重进页面
   const [selected, setSelected] = useState<Session | null>(null);
+  // B1（重开 TUI 窗口的只读恢复态）：已绑定 windowIdentity 的 opencode 会话在
+  // sessions 里找不到活匹配（原窗关闭）时，不再退出详情，而是保留旧 session 对象
+  // 继续挂载，并置 true 让面板只呈现「原窗口已关闭」+ 逐窗重选入口。旧锚/旧窗口
+  // 内容保持原 windowIdentity 命名空间，绝不与新窗混用。活匹配回来（用户重选
+  // 成功后同 id + 新 windowIdentity 的 live 行出现）即清除；返回看板也清除。
+  const [windowDetached, setWindowDetached] = useState(false);
+  // 用户显式重选成功后由面板回调：当拍 sessions 里可能还没有新窗的 live 行，
+  // 记下目标 windowIdentity，下一拍 handleSessionsChanged 据此从 selected.id 的
+  // 行里找新窗替换（找不到则保持 detached 等下一拍，绝不按裸 SID 静默切换）。
+  const detachedRebindRef = useRef<string | null>(null);
+  // selected 的同步影子：handleSessionsChanged 需要同时决定 selected 与
+  // windowDetached 两个状态，不能在 setSelected 的函数式 updater 里再 setState，
+  // 故以 ref 读当前值、直接提交两个 setState（引用稳定、StrictMode 下不重复副作用）。
+  const selectedRef = useRef<Session | null>(null);
   // 历史会话区（spec §7.1）：historyOpen = 历史页开关；archiveSelected = 当前查看的
   // 归档会话（历史页 → 归档详情）。激活回执（onActivated）一次清两级——乐观回看板
   const [historyOpen, setHistoryOpen] = useState(false);
@@ -40,27 +55,89 @@ export default function App() {
   // onPaired 双通道复用（PairPage 手动配对成功 / Board 首拍探测成功）：
   // Board 侧一次挂载只发一次，重复置 true 时 React 对相同值自动 bail out，无谓重渲染可忽略
   const onPaired = useCallback(() => setPaired(true), []);
-  const onUnpaired = useCallback(() => setPaired(false), []);
+  const onUnpaired = useCallback(() => {
+    selectedRef.current = null;
+    setSelected(null);
+    setWindowDetached(false);
+    detachedRebindRef.current = null;
+    setArchiveSelected(null);
+    setHistoryOpen(false);
+    setPaired(false);
+  }, []);
   // Board 每拍数据上报（回调引用稳定）：按会话身份找回活会话替换 selected。
-  // 找不到（会话已下卡 / 过滤掉）→ 保留原快照（详情页不闪空）；
+  // 已绑定窗口下卡即退出详情，不拿旧快照或同 SID 的兄弟窗口补位。
   // 字段全等 → 复用旧引用（React bail out，零重渲染）
   const handleSessionsChanged = useCallback((sessions: Session[]) => {
-    setSelected((prev) => {
-      if (prev === null) return prev;
-      const live = sessions.find(
-        (s) =>
-          s.agentType === prev.agentType &&
-          s.id === prev.id &&
-          (s.agentType !== "dsh" ||
-            (prev.dshInstanceId !== undefined && s.dshInstanceId === prev.dshInstanceId))
-      );
-      if (live === undefined || shallowEqualSession(live, prev)) return prev;
-      return live;
-    });
+    const prev = selectedRef.current;
+    if (prev === null) return;
+    // B1：重选成功后记下的目标 windowIdentity 只用于「同 id + 该新窗」的精确匹配，
+    // 绝不退化成「同 SID 任意窗」——找不到就保持 detached 等下一拍。
+    const reboundWindow = detachedRebindRef.current;
+    const live = sessions.find(
+      (s) =>
+        s.agentType === prev.agentType &&
+        s.id === prev.id &&
+        (s.agentType !== "opencode" ||
+          (reboundWindow !== null
+            ? s.windowIdentity === reboundWindow
+            : (s.windowIdentity === prev.windowIdentity &&
+                (prev.windowIdentity !== undefined ||
+                  (typeof windowGeneration(prev) === "string" &&
+                    s.pid === prev.pid &&
+                    windowGeneration(s) === windowGeneration(prev)) ||
+                  (windowGeneration(prev) === undefined &&
+                    windowGeneration(s) === undefined &&
+                    sessions.filter((row) => row.agentType === "opencode" && row.id === prev.id)
+                      .length === 1 &&
+                    s.pid === prev.pid))) ||
+              // 扫描行只升级到同一进程代际的原生行，PID 相同不排除进程已被替换。
+              (prev.windowIdentity === undefined &&
+                s.windowIdentity !== undefined &&
+                s.pid === prev.pid &&
+                typeof windowGeneration(prev) === "string" &&
+                windowGeneration(s) === windowGeneration(prev)))) &&
+        (s.agentType !== "dsh" ||
+          (prev.dshInstanceId !== undefined && s.dshInstanceId === prev.dshInstanceId))
+    );
+    if (live !== undefined) {
+      // 活匹配出现（含重选后的新窗 live 行）：更新为 live 并清除 detached。
+      detachedRebindRef.current = null;
+      setWindowDetached(false);
+      selectedRef.current = live;
+      if (!shallowEqualSession(live, prev)) setSelected(live);
+      return;
+    }
+    if (
+      prev.agentType === "opencode" &&
+      (prev.windowIdentity !== undefined || typeof windowGeneration(prev) === "string")
+    ) {
+      // 原窗已关闭但可能重开：保留 prev 继续挂载（只读恢复），不再退出详情。
+      setWindowDetached(true);
+      return;
+    }
+    // 非绑定窗会话保持既有行为（无匹配即留在原对象，不特别处理）。
+  }, []);
+  /** 打开会话：同步影子 ref，并清掉上一会话可能残留的 detached/重选目标。 */
+  const onOpenSession = useCallback((session: Session) => {
+    selectedRef.current = session;
+    setWindowDetached(false);
+    detachedRebindRef.current = null;
+    setSelected(session);
+  }, []);
+  /** B1：面板逐窗重选成功后回调——记下目标 windowIdentity，等下一拍 sessions 里
+   *  出现「同 id + 新窗」的 live 行再替换 selected（找不到则保持 detached 等下一拍）。
+   *  绝不按裸 SID 静默切换，也不在这里主动改 selected。 */
+  const onWindowIdentityChanged = useCallback((newWindowIdentity: string) => {
+    detachedRebindRef.current = newWindowIdentity;
   }, []);
   // 返回看板：清空选中即可——Board 全程常驻挂载（仅 hidden 类切换），会话数据与
-  // 滚动位置原生保留（对齐 paired!=='false' 的既有 hidden 模式）
-  const onBackToBoard = useCallback(() => setSelected(null), []);
+  // 滚动位置原生保留（对齐 paired!=='false' 的既有 hidden 模式）；同时清 detached。
+  const onBackToBoard = useCallback(() => {
+    selectedRef.current = null;
+    setWindowDetached(false);
+    detachedRebindRef.current = null;
+    setSelected(null);
+  }, []);
 
   return (
     <>
@@ -71,7 +148,7 @@ export default function App() {
           <Board
             onPaired={onPaired}
             onUnpaired={onUnpaired}
-            onOpenSession={setSelected}
+            onOpenSession={onOpenSession}
             onOpenHistory={() => setHistoryOpen(true)}
             onSessionsChanged={handleSessionsChanged}
           />
@@ -79,8 +156,10 @@ export default function App() {
       )}
       {paired === true && selected && (
         <SessionDetail
-          key={`${selected.agentType}:${selected.dshInstanceId ?? ""}:${selected.id}`}
+          key={`${selected.agentType}:${selected.windowIdentity ?? selected.dshInstanceId ?? windowGeneration(selected) ?? ""}:${selected.id}`}
           session={selected}
+          windowDetached={windowDetached}
+          onWindowIdentityChanged={onWindowIdentityChanged}
           onBack={onBackToBoard}
         />
       )}

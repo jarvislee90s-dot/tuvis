@@ -191,6 +191,38 @@ pub(crate) fn reserve_directory_intent(
     )
 }
 
+pub(crate) fn window_intent_exists(
+    conn: &Connection,
+    device_id: &str,
+    request_id: &str,
+) -> rusqlite::Result<bool> {
+    conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM opencode_native_directory_intents WHERE device_id=?1 AND request_id=?2)",
+        params![device_id, format!("window:{request_id}")],
+        |row| row.get(0),
+    )
+}
+
+/// 旧进程可能已调用启动器，重启后同一请求不得再起第二扇窗。
+///
+/// `intent_digest` = 目录 + **实际首句原文**的摘要（空白按空串；与
+/// `CreateTaskShared::window_request` 的意图同源）：同 ID 换正文同样落「已占位」，
+/// 调用方按 `opencode_window_delivery_unknown` 拒绝——绝不悄悄另发第二条。
+pub(crate) fn reserve_window_intent(
+    conn: &Connection,
+    device_id: &str,
+    request_id: &str,
+    intent_digest: &[u8; 32],
+) -> rusqlite::Result<bool> {
+    let key = format!("window:{request_id}");
+    conn.execute(
+        "INSERT INTO opencode_native_directory_intents (device_id, request_id, intent_sha256)
+         VALUES (?1, ?2, ?3) ON CONFLICT(device_id, request_id) DO NOTHING",
+        params![device_id, key, &intent_digest[..]],
+    )
+    .map(|rows| rows == 1)
+}
+
 pub(crate) fn reserve(
     conn: &Connection,
     device_id: &str,

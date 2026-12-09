@@ -171,6 +171,7 @@ impl Fixture {
                 ),
             ),
             session_source: Box::new(snapshot.clone()),
+            board_snapshot_source: None,
             fresh_session_source: Box::new(snapshot),
             pairing_counter: Box::new(Vec::new),
             board_hidden_ids: Box::new(Vec::new),

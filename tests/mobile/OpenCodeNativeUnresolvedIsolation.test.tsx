@@ -1,22 +1,28 @@
-import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import OpenCodeNativePanel from "@/mobile/OpenCodeNativePanel";
 import {
   addActionAnchor,
+  actionAnchorStorageKey,
   hasUnresolvedAction,
   rememberActionBinding,
   removeActionAnchor,
+  resetActionAnchorMemoryForTests,
 } from "@/mobile/opencodeActionAnchors";
 import { MockEventSource } from "./eventSourceMock";
+import { submitOpenCodeAction } from "@/mobile/opencodeNativeApi";
 
-const session = "isolation-session";
+let session: string;
+let nextSession = 0;
 const binding = "binding-1";
-const sendKey = `tuvis.opencodeNative.action.${session}`;
+let sendKey: string;
 const response = (body: unknown) => new Response(JSON.stringify(body), { status: 200 });
 let posts: Record<string, unknown>[];
 let releases: Array<(value: Response) => void>;
 let actionMode: "unknown" | "pending";
 let pendingItems: unknown[];
+let outboxItems: unknown[];
+let verifies: string[];
 
 function installServer(runtimeState: "ready" | "running" = "ready") {
   vi.stubGlobal("EventSource", MockEventSource as unknown as typeof EventSource);
@@ -45,6 +51,7 @@ function installServer(runtimeState: "ready" | "running" = "ready") {
             permission_once: { allowed: true, evidence: "once", reasonCode: null },
             permission_reject: { allowed: true, evidence: "reject", reasonCode: null },
           },
+          readCapabilities: { readAgents: true, readOutbox: true },
           messages: [],
           pending: pendingItems,
           inbox: [],
@@ -63,21 +70,28 @@ function installServer(runtimeState: "ready" | "running" = "ready") {
           ],
         });
       if (url.includes("/opencode/outbox"))
-        return response({ sessionId: session, revision: 0, paused: false, items: [] });
-      if (url.includes("/opencode/actions/"))
+        return response({ sessionId: session, revision: 0, paused: false, items: outboxItems });
+      if (url.includes("/opencode/actions/")) {
+        if (url.endsWith("/verify")) verifies.push(url);
         return response({ actionId: "unresolved", state: "unconfirmed" });
+      }
       throw new Error(`Unexpected request: ${url}`);
     })
   );
 }
 
 beforeEach(() => {
+  session = `isolation-session-${nextSession++}`;
+  sendKey = `tuvis.opencodeNative.action.${session}`;
+  resetActionAnchorMemoryForTests();
   sessionStorage.clear();
   MockEventSource.reset();
   posts = [];
   releases = [];
   actionMode = "unknown";
   pendingItems = [];
+  outboxItems = [];
+  verifies = [];
 });
 afterEach(() => {
   cleanup();
@@ -93,14 +107,14 @@ afterEach(() => {
 });
 
 describe("同页未决动作隔离", () => {
-  it.each(["answer", "decide", "stop"] as const)("storage 写入失败后 %s 仍保持未决", (kind) => {
+  it.each(["answer", "decide", "stop"] as const)("storage 写入失败时 %s 锚不被接受", (kind) => {
     vi.spyOn(Storage.prototype, "setItem").mockImplementation(() => {
       throw new DOMException("quota", "QuotaExceededError");
     });
     const id = `write-${kind}`;
     rememberActionBinding(id, binding);
-    addActionAnchor(session, { actionId: id, kind, targetId: "target" });
-    expect(hasUnresolvedAction(session, kind, "target", binding)).toBe(true);
+    expect(addActionAnchor(session, { actionId: id, kind, targetId: "target" })).toBe(false);
+    expect(hasUnresolvedAction(session, kind, "target", binding)).toBe(false);
   });
 
   it.each(["answer", "decide", "stop"] as const)("storage 读取失败后 %s 仍保持未决", (kind) => {
@@ -156,10 +170,6 @@ describe("同页未决动作隔离", () => {
             ]
           : [];
     installServer(kind === "stop" ? "running" : "ready");
-    if (failure === "write")
-      vi.spyOn(Storage.prototype, "setItem").mockImplementation(() => {
-        throw new DOMException("quota", "QuotaExceededError");
-      });
     const first = render(<OpenCodeNativePanel sessionId={session} />);
     const attempt = async () => {
       if (kind === "answer") {
@@ -183,6 +193,10 @@ describe("同页未决动作隔离", () => {
     if (failure === "read")
       vi.spyOn(Storage.prototype, "getItem").mockImplementation(() => {
         throw new DOMException("denied", "SecurityError");
+      });
+    else
+      vi.spyOn(Storage.prototype, "setItem").mockImplementation(() => {
+        throw new DOMException("quota", "QuotaExceededError");
       });
     first.unmount();
     render(<OpenCodeNativePanel sessionId={session} />);
@@ -245,6 +259,156 @@ describe("同页未决动作隔离", () => {
     expect(posts).toHaveLength(1);
   });
 
+  it("发送锚持久化后读取失败重挂仍锁定原动作并保留锚", async () => {
+    installServer();
+    actionMode = "pending";
+    const first = render(<OpenCodeNativePanel sessionId={session} />);
+    fireEvent.change(await screen.findByTestId("native-input"), { target: { value: "消息" } });
+    fireEvent.click(screen.getByTestId("native-send"));
+    await waitFor(() => expect(posts).toHaveLength(1));
+    const actionId = String(posts[0].actionId);
+    expect(sessionStorage.getItem(sendKey)).toBe(actionId);
+    first.unmount();
+
+    const originalGet = Storage.prototype.getItem;
+    const get = vi.spyOn(Storage.prototype, "getItem").mockImplementation(function (
+      this: Storage,
+      key
+    ) {
+      if (key === sendKey) throw new DOMException("denied", "SecurityError");
+      return originalGet.call(this, key);
+    });
+    const remove = vi.spyOn(Storage.prototype, "removeItem");
+    const second = render(<OpenCodeNativePanel sessionId={session} />);
+    await screen.findByTestId("native-messages-toggle");
+    expect(await screen.findByTestId("native-verify")).toBeEnabled();
+    fireEvent.change(screen.getByTestId("native-input"), { target: { value: "另一条消息" } });
+    fireEvent.click(screen.getByTestId("native-send"));
+    await act(async () => {
+      await Promise.resolve();
+    });
+    expect(posts).toHaveLength(1);
+    expect(remove).not.toHaveBeenCalledWith(sendKey);
+    get.mockRestore();
+    expect(sessionStorage.getItem(sendKey)).toBe(actionId);
+    second.unmount();
+    render(<OpenCodeNativePanel sessionId={session} />);
+    expect(await screen.findByTestId("native-verify")).toBeEnabled();
+    expect(sessionStorage.getItem(sendKey)).toBe(actionId);
+    expect(posts).toHaveLength(1);
+  });
+
+  it.each(["retract", "mode"] as const)(
+    "发送结果未知时 %s 锚写入失败保留原回执并在操作附近提示",
+    async (operation) => {
+      outboxItems = [
+        {
+          actionId: "queued-item",
+          owner: "tuvis",
+          state: "queued",
+          reasonCode: "OC_BINDING_STALE",
+          textSummary: "待发消息",
+          attachmentCount: 0,
+        },
+      ];
+      installServer();
+      vi.spyOn(window, "confirm").mockReturnValue(true);
+      render(<OpenCodeNativePanel sessionId={session} />);
+      fireEvent.change(await screen.findByTestId("native-input"), {
+        target: { value: "发送消息" },
+      });
+      fireEvent.click(screen.getByTestId("native-send"));
+      await waitFor(() => expect(posts).toHaveLength(1));
+      const originalId = String(posts[0].actionId);
+      await screen.findByTestId("native-receipt-unconfirmed");
+      const setItem = Storage.prototype.setItem;
+      const failedKey =
+        operation === "mode"
+          ? actionAnchorStorageKey(session)
+          : `tuvis.opencodeNative.outboxControl.${session}`;
+      const failedWrites: string[] = [];
+      vi.spyOn(Storage.prototype, "setItem").mockImplementation(function (
+        this: Storage,
+        key,
+        value
+      ) {
+        if (key === failedKey || key === `${failedKey}.ids`) {
+          failedWrites.push(key);
+          throw new DOMException("quota exceeded", "QuotaExceededError");
+        }
+        return setItem.call(this, key, value);
+      });
+      let area: HTMLElement;
+      if (operation === "mode") {
+        fireEvent.change(await screen.findByTestId("native-mode-select"), {
+          target: { value: "plan" },
+        });
+        area = screen.getByTestId("native-mode").parentElement!;
+        fireEvent.click(screen.getByTestId("native-mode-switch"));
+      } else {
+        area = await screen.findByTestId("native-outbox");
+        const button = await screen.findByTestId(`outbox-${operation}-queued-item`);
+        expect(button).toBeEnabled();
+        fireEvent.click(button);
+      }
+      await waitFor(() => expect(failedWrites.length).toBeGreaterThan(0));
+      expect.soft(posts).toHaveLength(1);
+      expect.soft(sessionStorage.getItem(sendKey)).toBe(originalId);
+      expect.soft(screen.queryByTestId("native-receipt-unconfirmed")).toBeVisible();
+      const verify = screen.getByTestId("native-verify");
+      expect(verify).toBeEnabled();
+      fireEvent.click(verify);
+      await waitFor(() =>
+        expect(verifies.some((url) => url.endsWith(`/actions/${originalId}/verify`))).toBe(true)
+      );
+      const notice =
+        operation === "mode"
+          ? within(area).queryByTestId("native-mode-error")
+          : within(area).queryByText(
+              /无法保存|存储.*失败|storage.*(unavailable|failed)|unable to (save|store)/i
+            );
+      expect(notice).toBeVisible();
+    }
+  );
+
+  it("发送结果未知时 prioritize 不渲染 UI 入口，但 API 能力隔离仍保留", async () => {
+    // 用户口径（2026-11-22）：插队不作为常驻/行内按钮暴露（SHOW_OPENCODE_STEER_CONTROLS
+    // = false）。本用例锁两件事：① UI 不再出现插队按钮（不通过 test-only 开关复活）；
+    // ② 原生 steer/prioritize 的 API 能力面仍在——提交载荷只带目标 actionId、不含正文，
+    // 拒发/未知由后端能力门与调用方自行保守处理。
+    outboxItems = [
+      {
+        actionId: "queued-item",
+        owner: "tuvis",
+        state: "queued",
+        reasonCode: "OC_BINDING_STALE",
+        textSummary: "待发消息",
+        attachmentCount: 0,
+      },
+    ];
+    installServer();
+    render(<OpenCodeNativePanel sessionId={session} />);
+    const outbox = await screen.findByTestId("native-outbox");
+    expect(within(outbox).queryByTestId("outbox-prioritize-queued-item")).toBeNull();
+    // retract 仍是真实入口（同场隔离行为不因隐藏插队而改变）。
+    expect(within(outbox).getByTestId("outbox-retract-queued-item")).toBeEnabled();
+    // API 能力保留：提交走既有唯一写入口，operation 仅携带目标 id。
+    await expect(
+      submitOpenCodeAction({
+        actionId: "act-prioritize-capability",
+        sessionId: session,
+        bindingToken: binding,
+        operation: { kind: "prioritize_outbox", targetActionId: "queued-item" },
+      })
+    ).resolves.toMatchObject({ actionId: "act-prioritize-capability" });
+    await waitFor(() => expect(posts).toHaveLength(1));
+    expect(posts[0].operation).toEqual({
+      kind: "prioritize_outbox",
+      targetActionId: "queued-item",
+    });
+    expect(posts[0]).not.toHaveProperty("text");
+  });
+
   it("旧面板卸载后的发送回执不能删除新动作锚", async () => {
     installServer();
     actionMode = "pending";
@@ -254,8 +418,11 @@ describe("同页未决动作隔离", () => {
     fireEvent.click(screen.getByTestId("native-send"));
     await waitFor(() => expect(posts).toHaveLength(1));
     oldPanel.unmount();
-    // 模拟旧锚已被另一个界面显式放弃，随后为同会话创建新动作。
-    sessionStorage.removeItem(sendKey);
+    // 通过恢复面板显式放弃旧锚，同时清理 storage 和同页内存副本。
+    const recovery = render(<OpenCodeNativePanel sessionId={session} />);
+    fireEvent.click(await screen.findByTestId("native-abandon"));
+    await screen.findByTestId("native-receipt-abandoned");
+    recovery.unmount();
     render(<OpenCodeNativePanel sessionId={session} />);
     const newInput = await screen.findByTestId("native-input");
     fireEvent.change(newInput, { target: { value: "新消息" } });

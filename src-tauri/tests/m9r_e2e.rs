@@ -1042,6 +1042,7 @@ async fn e2e_http_full_chain() {
                 },
             )
         },
+        board_snapshot_source: None,
         // 动作路径同源（Task 4）：镜像 session_source，保证端点测试数据一致
         fresh_session_source: {
             let sessions = sessions.clone();

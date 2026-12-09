@@ -61,6 +61,7 @@ beforeEach(() => {
           desktopBound: true,
           route: "opencode_native",
           routeReasonCode: reason,
+          readCapabilities: { readAgents: true, readOutbox: true },
           capabilities: Object.fromEntries(
             [
               "send",

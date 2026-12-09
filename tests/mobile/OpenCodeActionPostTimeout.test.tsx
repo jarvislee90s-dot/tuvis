@@ -124,10 +124,16 @@ describe("写 POST 客户端超时（D1）", () => {
   });
 });
 
-const session = "ses_timeout";
+let session = "ses_timeout";
 const binding = "bind_timeout";
-const sendAnchorKey = `tuvis.opencodeNative.action.${session}`;
-const resumeAnchorKey = `tuvis.opencodeNative.outboxControl.${session}`;
+let sendAnchorKey = `tuvis.opencodeNative.action.${session}`;
+let resumeAnchorKey = `tuvis.opencodeNative.outboxControl.${session}`;
+let sessionSequence = 0;
+beforeEach(() => {
+  session = `ses_timeout_${++sessionSequence}`;
+  sendAnchorKey = `tuvis.opencodeNative.action.${session}`;
+  resumeAnchorKey = `tuvis.opencodeNative.outboxControl.${session}`;
+});
 // 服务端 budget.rs 的统一动作预算；不从待测的客户端超时常量推导回执时机。
 const serverBudgetMs = 45_000;
 const legacyCutoffMs = 10_000;
@@ -297,7 +303,13 @@ describe("动作预算内的迟到拒绝仍是确定未派发", () => {
 });
 
 const actionCases = [
-  { label: "发送", start: startSend, key: sendAnchorKey, paused: false, button: "native-send" },
+  {
+    label: "发送",
+    start: startSend,
+    key: () => sendAnchorKey,
+    paused: false,
+    button: "native-send",
+  },
 ];
 
 function queryVerify(paused: boolean) {
@@ -322,12 +334,12 @@ it.each(actionCases)(
     expect(abortedPosts).not.toHaveBeenCalled();
     const pendingVerify = queryVerify(paused);
     if (pendingVerify) expect(pendingVerify).toBeDisabled();
-    expect(sessionStorage.getItem(key)).toBe(actionId);
+    expect(sessionStorage.getItem(key())).toBe(actionId);
 
     await advance(1);
     expect.soft(abortedPosts).toHaveBeenCalledExactlyOnceWith(actionId);
     expect.soft(queryVerify(paused)).toBeEnabled();
-    expect(sessionStorage.getItem(key)).toBe(actionId);
+    expect(sessionStorage.getItem(key())).toBe(actionId);
     expect(screen.getByTestId(button)).toBeDisabled();
     expect(posts).toHaveLength(1);
   }
@@ -349,14 +361,14 @@ describe("真丢回执只按原动作 ID 核对，不重发", () => {
             name: i18n.t("mobile.openCodeNative.outbox.verify"),
           })
         : screen.getByTestId("native-verify");
-      expect(sessionStorage.getItem(key)).toBe(actionId);
+      expect(sessionStorage.getItem(key())).toBe(actionId);
       expect(screen.getByTestId(button)).toBeDisabled();
       expect(verify).toBeEnabled();
       fireEvent.click(verify);
       await advance(0);
 
       expect(readVerifications).toEqual([actionId]);
-      expect(sessionStorage.getItem(key)).toBe(actionId);
+      expect(sessionStorage.getItem(key())).toBe(actionId);
       expect(posts).toHaveLength(1);
     }
   );

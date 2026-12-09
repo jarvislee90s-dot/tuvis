@@ -503,6 +503,7 @@ fn fixture_on(
                 waiting_count: 0,
             })
         },
+        board_snapshot_source: None,
         // 动作路径同源（Task 4）：镜像 session_source 的数据，保证动作端点测试
         // 切到新鲜源后仍能定位会话
         fresh_session_source: {

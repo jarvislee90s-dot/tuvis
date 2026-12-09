@@ -134,6 +134,33 @@ async function submitUnknown() {
 }
 
 describe("审批公共核对同步", () => {
+  it.each(["公共", "审批行"])("%s 核对无原因的 not_sent 时保留未知锚", async (entry) => {
+    holdVerify = true;
+    render(<OpenCodeNativePanel sessionId={sessionId} />);
+    const anchor = await submitUnknown();
+    const actionId = posts[0].actionId;
+    fireEvent.click(
+      entry === "公共"
+        ? within(anchor).getByTestId("native-action-verify")
+        : screen.getByTestId("native-decision-verify")
+    );
+    await waitFor(() => expect(releaseVerifies).toHaveLength(1));
+    await act(async () => releaseVerifies[0](response({ actionId, state: "not_sent" })));
+    expect(readActionAnchors(sessionId).map((item) => item.actionId)).toContain(actionId);
+    expect(screen.getByTestId("native-decision-receipt")).toHaveAttribute("data-kind", "unknown");
+    expect(screen.getByTestId("native-decision-verify")).toBeEnabled();
+    expect(posts).toHaveLength(1);
+  });
+
+  it("审批行核对有原因的 not_sent 后收敛", async () => {
+    verifyState = "not_sent";
+    render(<OpenCodeNativePanel sessionId={sessionId} />);
+    await submitUnknown();
+    fireEvent.click(screen.getByTestId("native-decision-verify"));
+    await waitFor(() => expect(readActionAnchors(sessionId)).toHaveLength(0));
+    expect(screen.getByTestId("native-decision-receipt")).toHaveAttribute("data-kind", "rejected");
+    expect(posts).toHaveLength(1);
+  });
   it.each(["not_sent", "not_accepted"])("公共核对得到 %s 后审批行恢复可操作", async (state) => {
     verifyState = state;
     render(<OpenCodeNativePanel sessionId={sessionId} />);

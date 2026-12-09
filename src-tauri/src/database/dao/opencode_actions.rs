@@ -35,6 +35,7 @@ use rusqlite::{params, Connection, OptionalExtension};
 use crate::services::opencode_native::types::{ActionState, NativeTarget, RuntimeKey};
 
 /// 重启恢复的理由码：结果不明，只能由只读核对收敛。
+#[cfg(test)]
 pub(crate) const RESTART_REASON: &str = "process_restart";
 
 /// `NotAccepted` 的必要证据词：调用方已证明**整份请求未生效**（任务 0 金样规则）。
@@ -226,6 +227,48 @@ pub(crate) fn get_action_conn(
 // reserve：动作行 + 占用同事务
 // ============================================================
 
+pub(crate) fn windows_send_binding_conn(
+    conn: &Connection,
+    action_id: &str,
+) -> rusqlite::Result<Option<String>> {
+    conn.query_row(
+        "SELECT windows_send_binding FROM opencode_native_actions WHERE action_id = ?1",
+        [action_id],
+        |row| row.get::<_, Option<String>>(0),
+    )
+    .optional()
+    .map(Option::flatten)
+}
+
+/// `PermissionAlways` 派发前冻结的上游审批规则（规范化 JSON：`{"action":…,"resources":[…]}`）；
+/// 行不存在或列为 NULL（旧行 / 非 always 动作）返回 None，不推断、不回填。
+pub(crate) fn get_permission_rule_conn(
+    conn: &Connection,
+    action_id: &str,
+) -> rusqlite::Result<Option<String>> {
+    conn.query_row(
+        "SELECT permission_rule_json FROM opencode_native_actions WHERE action_id = ?1",
+        [action_id],
+        |row| row.get::<_, Option<String>>(0),
+    )
+    .optional()
+    .map(Option::flatten)
+}
+
+/// 在调用方事务内冻结（或覆盖）永久授权规则；返回是否命中一行。
+/// 空串 / JSON 合法性由调用方判断，DAO 不解释内容、不做业务校验。
+pub(crate) fn set_permission_rule_in_transaction(
+    conn: &Connection,
+    action_id: &str,
+    rule_json: &str,
+) -> rusqlite::Result<bool> {
+    let affected = conn.execute(
+        "UPDATE opencode_native_actions SET permission_rule_json = ?2 WHERE action_id = ?1",
+        params![action_id, rule_json],
+    )?;
+    Ok(affected > 0)
+}
+
 /// 前置拒绝只保存属主与意图摘要，不保存正文。
 pub(crate) struct RejectionRow {
     pub device_id: String,
@@ -262,6 +305,56 @@ pub(crate) fn actions_for_session_device(
     ))?;
     let rows = stmt.query_map([device_id, session_id], row_action)?;
     rows.collect()
+}
+
+/// 动作是否归属指定已验证窗口（7a）：队列 scope 冻结的 `$.window_identity`，或
+/// Windows Send 冻结 binding 的窗口身份（与观察层 `windows_window_key` 同口径）。
+///
+/// 指定窗口过滤下，两类证据都没有的行一律排除（fail-closed：宁可少列，也不把
+/// 同 SID 另一窗口的动作混进来）。
+pub(crate) fn action_belongs_to_window_conn(
+    conn: &Connection,
+    action_id: &str,
+    window_identity: &str,
+) -> rusqlite::Result<bool> {
+    let queued: Option<i64> = conn
+        .query_row(
+            "SELECT 1 FROM opencode_windows_queue_actions qa              JOIN opencode_windows_queue_scopes qs ON qs.scope = qa.scope              WHERE qa.action_id = ?1                AND json_extract(qs.identity_json, '$.window_identity') = ?2              LIMIT 1",
+            params![action_id, window_identity],
+            |row| row.get(0),
+        )
+        .optional()?;
+    if queued.is_some() {
+        return Ok(true);
+    }
+    let binding: Option<String> = conn
+        .query_row(
+            "SELECT windows_send_binding FROM opencode_native_actions WHERE action_id = ?1",
+            params![action_id],
+            |row| row.get(0),
+        )
+        .optional()?;
+    let Some(raw) = binding else {
+        return Ok(false);
+    };
+    Ok(binding_window_identity(&raw).as_deref() == Some(window_identity))
+}
+
+#[cfg(windows)]
+fn binding_window_identity(raw: &str) -> Option<String> {
+    use crate::monitor::opencode_observation::windows_window_key;
+    use crate::services::opencode_native::binding_gate::LockedWindow;
+
+    let value: serde_json::Value = serde_json::from_str(raw).ok()?;
+    let window: LockedWindow = serde_json::from_value(value.get("window")?.clone()).ok()?;
+    let creation = value.get("window_creation")?.as_u64()?;
+    Some(windows_window_key(&window, creation))
+}
+
+#[cfg(not(windows))]
+fn binding_window_identity(_raw: &str) -> Option<String> {
+    // 非 Windows 没有逐窗身份；绑定 JSON 也不得在非 Windows 被当作归属证据。
+    None
 }
 
 /// 一次 reserve 的输入（指纹由调用方按客户端原始意图算出）
@@ -303,8 +396,50 @@ pub(crate) fn reserve_conn(
     new: &NewAction<'_>,
     now_ms: i64,
 ) -> rusqlite::Result<ReserveDao> {
+    reserve_with_windows_binding_conn(conn, new, now_ms, None)
+}
+
+/// 仅新登记时冻结原 Send 目标，既有动作不能补写或换绑。
+pub(crate) fn reserve_with_windows_binding_conn(
+    conn: &Connection,
+    new: &NewAction<'_>,
+    now_ms: i64,
+    windows_send_binding: Option<&str>,
+) -> rusqlite::Result<ReserveDao> {
+    reserve_scoped_conn(conn, new, now_ms, windows_send_binding, None)
+}
+
+pub(crate) fn reserve_scoped_conn(
+    conn: &Connection,
+    new: &NewAction<'_>,
+    now_ms: i64,
+    windows_send_binding: Option<&str>,
+    scope: Option<super::opencode_outbox::WindowsActionScope<'_>>,
+) -> rusqlite::Result<ReserveDao> {
     let tx = conn.unchecked_transaction()?;
-    if let Some(row) = get_action_conn(&tx, new.action_id)? {
+    let outcome = reserve_scoped_in_transaction(&tx, new, now_ms, windows_send_binding, scope)?;
+    // 只有真正登记成功的 New 才提交；Existing/Hidden/Conflict 保持零写入
+    // （沿用本函数既有语义：冲突整体回滚，动作行不落地）。
+    if matches!(&outcome, ReserveDao::New) {
+        tx.commit()?;
+    }
+    Ok(outcome)
+}
+
+/// **在调用方事务内**登记动作（不自行开启/提交事务）。
+///
+/// 判定与本模块 [`reserve_scoped_conn`] 完全同源：同 actionId 同指纹 = 既有动作；
+/// 异设备 = `Hidden`；异载荷/占用冲突/范围缺席 = `Conflict`。本地控制（离线暂停/
+/// 撤回）把它与设备、原窗、目标、路由版本、修订复核及 claim/终态放进同一个
+/// SQLite 事务，失败即整体回滚，绝不留下已登记的 `not_sent` 半成品。
+pub(crate) fn reserve_scoped_in_transaction(
+    tx: &Connection,
+    new: &NewAction<'_>,
+    now_ms: i64,
+    windows_send_binding: Option<&str>,
+    scope: Option<super::opencode_outbox::WindowsActionScope<'_>>,
+) -> rusqlite::Result<ReserveDao> {
+    if let Some(row) = get_action_conn(tx, new.action_id)? {
         if row.device_id != new.device_id {
             return Ok(ReserveDao::Hidden);
         }
@@ -315,7 +450,15 @@ pub(crate) fn reserve_conn(
             && row.directory == directory_of(new.target)
             && row.operation == new.operation
             && row.request_key.as_deref() == new.request_key
-            && row.payload_sha256 == new.payload_sha256;
+            && row.payload_sha256 == new.payload_sha256
+            && windows_send_binding_conn(tx, new.action_id)?.as_deref() == windows_send_binding
+            && match scope {
+                Some((scope, version)) => {
+                    super::opencode_outbox::windows_action_scope(tx, new.action_id)?
+                        .is_some_and(|row| row.0 == scope && row.1 == version)
+                }
+                None => true,
+            };
         return Ok(if same {
             ReserveDao::Existing(Box::new(row))
         } else {
@@ -323,7 +466,7 @@ pub(crate) fn reserve_conn(
         });
     }
     // 前置拒绝与动作登记处于同一事务；已定案的 ID 不可再次取得写权。
-    if let Some(rejection) = rejection_conn(&tx, new.action_id)? {
+    if let Some(rejection) = rejection_conn(tx, new.action_id)? {
         return Ok(if rejection.device_id == new.device_id {
             ReserveDao::Conflict
         } else {
@@ -333,8 +476,8 @@ pub(crate) fn reserve_conn(
     tx.execute(
         "INSERT INTO opencode_native_actions (action_id, device_id, session_id, service_id, \
          runtime_pid, runtime_started_at_ms, directory, operation, request_key, payload_sha256, \
-         occupancy_key, state, created_at, updated_at) \
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, 'not_sent', ?12, ?12)",
+         occupancy_key, state, created_at, updated_at, windows_send_binding) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, 'not_sent', ?12, ?12, ?13)",
         params![
             new.action_id,
             new.device_id,
@@ -347,6 +490,38 @@ pub(crate) fn reserve_conn(
             new.request_key,
             new.payload_sha256,
             new.occupancy_key,
+            now_ms,
+            windows_send_binding
+        ],
+    )?;
+    if let Some((scope, version)) = scope {
+        let inserted = tx.execute(
+            "INSERT INTO opencode_windows_queue_actions(action_id,scope,route_version)
+            SELECT ?1,scope,?3 FROM opencode_windows_queue_scopes WHERE scope=?2",
+            params![new.action_id, scope, version],
+        )?;
+        if inserted != 1 {
+            return Ok(ReserveDao::Conflict);
+        }
+    }
+    // 跨通道仲裁：legacy 已占该身份时拒绝原生登记；否则登记 native 归属。
+    let arbitration_owner: Option<String> = tx
+        .query_row(
+            "SELECT channel FROM main.opencode_action_arbitration              WHERE device_id = ?1 AND session_id = ?2 AND action_id = ?3",
+            params![new.device_id, new.target.session_id, new.action_id],
+            |row| row.get(0),
+        )
+        .optional()?;
+    if arbitration_owner.as_deref() == Some("legacy") {
+        return Ok(ReserveDao::Conflict);
+    }
+    tx.execute(
+        "INSERT INTO main.opencode_action_arbitration          (device_id, session_id, action_id, channel, payload_hash, state, created_at)          VALUES (?1, ?2, ?3, 'native', ?4, 'reserved', ?5) ON CONFLICT DO NOTHING",
+        params![
+            new.device_id,
+            new.target.session_id,
+            new.action_id,
+            new.payload_sha256,
             now_ms
         ],
     )?;
@@ -361,7 +536,6 @@ pub(crate) fn reserve_conn(
             return Ok(ReserveDao::Conflict);
         }
     }
-    tx.commit()?;
     Ok(ReserveDao::New)
 }
 
@@ -398,7 +572,7 @@ pub(crate) fn claim_action_in_transaction(
     epoch: &str,
     now_ms: i64,
 ) -> rusqlite::Result<bool> {
-    claim_action_impl(conn, action_id, epoch, now_ms, None)
+    claim_action_impl(conn, action_id, epoch, now_ms, None, None, false, false)
 }
 
 /// G1 窗口 CAS 期望值（回声验证产物）：派发前验证锁定的窗口身份（pid/boot）+
@@ -408,6 +582,113 @@ pub(crate) struct ExpectedWindow {
     pub window_pid: i64,
     pub window_boot: Option<String>,
     pub route_version: i64,
+}
+
+/// Windows 写权固定为一次选择的完整窗键和目标；旧 SID 守卫继续供非 Windows 使用。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ExpectedWindowsWindow {
+    pub key: super::opencode_windows_window_routes::RouteKey,
+    pub route_version: i64,
+    pub target: crate::services::opencode_native::types::NativeTarget,
+    pub service_creation: i64,
+    pub address: String,
+    pub location: String,
+    pub project_id: String,
+}
+
+impl ExpectedWindowsWindow {
+    pub(crate) fn is_complete(&self) -> bool {
+        self.key.session_id == self.target.session_id
+            && !self.key.session_id.is_empty()
+            && !self.key.window_identity.is_empty()
+            && self.key.window_pid > 0
+            && self.key.window_creation > 0
+            && !self.key.window_boot.is_empty()
+            && self.route_version > 0
+            && !self.target.runtime.service_id.is_empty()
+            && self.target.runtime.pid > 0
+            && self.target.runtime.started_at_ms > 0
+            && !self.target.directory.as_os_str().is_empty()
+            && self.service_creation > 0
+            && !self.address.is_empty()
+            && !self.location.is_empty()
+            && !self.project_id.is_empty()
+    }
+}
+
+/// 与动作 UPDATE 关联的逐窗谓词。参数从 `first` 起连续排列；调用方必须在同一
+/// 事务内传入一次选择的证据，缺证或数据库错误均 fail closed。
+pub(crate) fn windows_window_guard_sql(first: usize) -> String {
+    let p = |offset: usize| first + offset;
+    format!(
+        "AND EXISTS (SELECT 1 FROM main.opencode_windows_window_routes w \
+         WHERE w.session_id=opencode_native_actions.session_id \
+         AND w.directory=opencode_native_actions.directory \
+         AND w.service_id=opencode_native_actions.service_id \
+         AND w.runtime_pid=opencode_native_actions.runtime_pid \
+         AND w.runtime_started_at_ms=opencode_native_actions.runtime_started_at_ms \
+         AND w.session_id=?{} AND w.window_identity=?{} AND w.window_pid=?{} \
+         AND w.window_creation=?{} AND w.window_boot=?{} AND w.route_version=?{} \
+         AND w.route_state='active' AND w.service_id=?{} AND w.runtime_pid=?{} \
+         AND w.runtime_started_at_ms=?{} AND w.service_creation=?{} \
+         AND w.directory=?{} AND w.normalized_address=?{} AND w.location=?{} \
+         AND w.project_id=?{})",
+        p(0),
+        p(1),
+        p(2),
+        p(3),
+        p(4),
+        p(5),
+        p(6),
+        p(7),
+        p(8),
+        p(9),
+        p(10),
+        p(11),
+        p(12),
+        p(13)
+    )
+}
+
+/// 参数顺序与 `windows_window_guard_sql` 一致；旧 scope 不重新编码或提升。
+pub(crate) fn windows_window_guard_values(
+    expected: &ExpectedWindowsWindow,
+) -> Vec<rusqlite::types::Value> {
+    use rusqlite::types::Value;
+    vec![
+        Value::Text(expected.key.session_id.clone()),
+        Value::Text(expected.key.window_identity.clone()),
+        Value::Integer(expected.key.window_pid),
+        Value::Integer(expected.key.window_creation),
+        Value::Text(expected.key.window_boot.clone()),
+        Value::Integer(expected.route_version),
+        Value::Text(expected.target.runtime.service_id.clone()),
+        Value::Integer(i64::from(expected.target.runtime.pid)),
+        Value::Integer(expected.target.runtime.started_at_ms),
+        Value::Integer(expected.service_creation),
+        Value::Text(expected.target.directory.to_string_lossy().into_owned()),
+        Value::Text(expected.address.clone()),
+        Value::Text(expected.location.clone()),
+        Value::Text(expected.project_id.clone()),
+    ]
+}
+
+/// UPDATE 落空后的只读归因使用完全相同的窗键、目标和版本。
+pub(crate) fn windows_window_identity_matches_conn(
+    conn: &Connection,
+    action_id: &str,
+    expected: &ExpectedWindowsWindow,
+) -> rusqlite::Result<bool> {
+    if !expected.is_complete() {
+        return Ok(false);
+    }
+    let sql = format!(
+        "SELECT EXISTS(SELECT 1 FROM opencode_native_actions WHERE action_id=?1 {})",
+        windows_window_guard_sql(2)
+    );
+    let mut values = vec![rusqlite::types::Value::Text(action_id.to_owned())];
+    values.extend(windows_window_guard_values(expected));
+    conn.query_row(&sql, rusqlite::params_from_iter(values), |row| row.get(0))
 }
 
 /// H1：窗口 CAS 追加谓词的唯一文本源（G1 最终 claim 与 H1 队列入队事务共用同一份
@@ -469,44 +750,95 @@ pub(crate) fn claim_action_with_window_in_transaction(
     now_ms: i64,
     expected: &ExpectedWindow,
 ) -> rusqlite::Result<bool> {
-    claim_action_impl(conn, action_id, epoch, now_ms, Some(expected))
+    claim_action_impl(
+        conn,
+        action_id,
+        epoch,
+        now_ms,
+        Some(expected),
+        None,
+        false,
+        false,
+    )
+}
+
+/// 可重试的队列原因只在通过最终派发检查并实际认领时随状态清除。
+pub(crate) fn claim_dispatch_in_transaction(
+    conn: &Connection,
+    action_id: &str,
+    epoch: &str,
+    now_ms: i64,
+    expected: Option<&ExpectedWindow>,
+    scoped: bool,
+) -> rusqlite::Result<bool> {
+    claim_action_impl(conn, action_id, epoch, now_ms, expected, None, scoped, true)
+}
+
+/// Windows 使用完整窗键；守卫和 claim 在同一个 UPDATE 中执行。
+pub(crate) fn claim_dispatch_windows_in_transaction(
+    conn: &Connection,
+    action_id: &str,
+    epoch: &str,
+    now_ms: i64,
+    expected: &ExpectedWindowsWindow,
+) -> rusqlite::Result<bool> {
+    if !expected.is_complete() {
+        return Ok(false);
+    }
+    claim_action_impl(
+        conn,
+        action_id,
+        epoch,
+        now_ms,
+        None,
+        Some(expected),
+        true,
+        true,
+    )
 }
 
 /// claim 的唯一实现体：`expected_window = None` 与原 [`claim_action_in_transaction`]
 /// 逐字同判据；`Some` 时在 WHERE 追加窗口 CAS 子查询（一次语句内完成「窗口比对 +
 /// 取得写权」，SQLite 单写者下无中间窗口）。
+#[allow(
+    clippy::too_many_arguments,
+    reason = "授权、目标和事务锚点独立传入，避免在校验前丢失或混用。"
+)]
 fn claim_action_impl(
     conn: &Connection,
     action_id: &str,
     epoch: &str,
     now_ms: i64,
     expected_window: Option<&ExpectedWindow>,
+    expected_windows: Option<&ExpectedWindowsWindow>,
+    scoped: bool,
+    retry_queued: bool,
 ) -> rusqlite::Result<bool> {
     let sql = format!(
         "UPDATE opencode_native_actions SET state = 'dispatching', dispatch_epoch = ?3,
-         updated_at = ?2
-         WHERE action_id = ?1 AND state IN ('not_sent','queued') AND reason_code IS NULL
-         AND (state <> 'queued' OR (
-             EXISTS (SELECT 1 FROM settings WHERE key='opencode.outbox_target_schema_version' AND value='1')
-             AND EXISTS (SELECT 1 FROM opencode_outbox o
-                 JOIN opencode_outbox_targets t ON t.session_id=o.session_id AND t.directory=opencode_native_actions.directory
-                 WHERE o.action_id=?1 AND o.session_id=opencode_native_actions.session_id
-                   AND o.command_json IS NOT NULL AND t.paused=0)))
-         AND NOT EXISTS (SELECT 1 FROM opencode_outbox current
-             JOIN opencode_outbox earlier ON earlier.session_id=current.session_id AND earlier.seq<current.seq
-             JOIN opencode_native_actions a ON a.action_id=earlier.action_id AND a.session_id=earlier.session_id
-             WHERE current.action_id=?1 AND a.directory=opencode_native_actions.directory
-               AND a.state IN ('queued','dispatching'))
-         AND (occupancy_key IS NULL OR EXISTS (SELECT 1 FROM opencode_native_claims c
-              WHERE c.occupancy_key = opencode_native_actions.occupancy_key
-              AND c.action_id = opencode_native_actions.action_id)){}",
-        if expected_window.is_some() {
-            window_guard_sql(4, 5, 6)
-        } else {
-            String::new()
-        },
+         updated_at = ?2, reason_code = NULL
+         WHERE {}{}",
+        claim_where_fragment(
+            scoped,
+            retry_queued,
+            // 写路径永远不忽略队列节奏：暂停与 FIFO 前序都是 claim 的硬条件。
+            false,
+            expected_window.map(|_| (4, 5, 6)),
+        ),
+        expected_windows
+            .map(|_| windows_window_guard_sql(4))
+            .unwrap_or_default()
     );
-    let n = if let Some(expected) = expected_window {
+    let n = if let Some(expected) = expected_windows {
+        use rusqlite::types::Value;
+        let mut values = vec![
+            Value::Text(action_id.to_owned()),
+            Value::Integer(now_ms),
+            Value::Text(epoch.to_owned()),
+        ];
+        values.extend(windows_window_guard_values(expected));
+        conn.execute(&sql, rusqlite::params_from_iter(values))?
+    } else if let Some(expected) = expected_window {
         conn.execute(
             &sql,
             params![
@@ -526,9 +858,284 @@ fn claim_action_impl(
             "UPDATE opencode_outbox SET command_json=NULL WHERE action_id=?1",
             [action_id],
         )?;
-        conn.execute("UPDATE opencode_outbox_targets SET revision=revision+1 WHERE EXISTS (SELECT 1 FROM opencode_outbox o JOIN opencode_native_actions a ON a.action_id=o.action_id AND a.session_id=o.session_id WHERE o.action_id=?1 AND a.session_id=opencode_outbox_targets.session_id AND a.directory=opencode_outbox_targets.directory)", [action_id])?;
+        if !scoped {
+            conn.execute("UPDATE opencode_outbox_targets SET revision=revision+1 WHERE EXISTS (SELECT 1 FROM opencode_outbox o JOIN opencode_native_actions a ON a.action_id=o.action_id AND a.session_id=o.session_id WHERE o.action_id=?1 AND a.session_id=opencode_outbox_targets.session_id AND a.directory=opencode_outbox_targets.directory)", [action_id])?;
+        }
+        // 派发前持久认领：同步推进跨通道仲裁，旧路不会再取得同一 actionId。
+        conn.execute(
+            "UPDATE main.opencode_action_arbitration SET state = 'dispatching'              WHERE action_id = ?1 AND channel = 'native' AND state = 'reserved'",
+            [action_id],
+        )?;
     }
     Ok(n > 0)
+}
+
+/// claim UPDATE 的 **WHERE 判据唯一文本源**：[`claim_action_impl`]（写权）与
+/// [`rebind_claim_block_in_transaction`]（claim 落空后的只读归因）共用，杜绝两处
+/// 判据分叉。
+///
+/// `ignore_queue_pacing` = true 时把「队列暂停」与「FIFO 前序」两个分句换成不作
+/// 队列节奏限制的等价形态（载荷在案、目标行/作用域行存在、迁移标记仍在）——
+/// **只允许只读归因使用**；写路径永远传 false。
+///
+/// `window_params` = 窗口 CAS 三个参数的占位序号（写路径 4/5/6；只读归因从 ?2
+/// 起编号，避免为未使用的 ?2/?3 造洞）。
+fn claim_where_fragment(
+    scoped: bool,
+    retry_queued: bool,
+    ignore_queue_pacing: bool,
+    window_params: Option<(usize, usize, usize)>,
+) -> String {
+    let queue_gate = match (scoped, ignore_queue_pacing) {
+        (true, false) => {
+            "AND EXISTS (SELECT 1 FROM opencode_windows_queue_actions x WHERE x.action_id=?1)
+         AND (state <> 'queued' OR EXISTS (
+             SELECT 1 FROM opencode_outbox o JOIN opencode_windows_queue_actions x ON x.action_id=o.action_id
+             JOIN opencode_windows_queue_scopes t ON t.scope=x.scope
+             WHERE o.action_id=?1 AND o.session_id=opencode_native_actions.session_id
+               AND o.command_json IS NOT NULL AND t.paused=0
+               AND NOT EXISTS (SELECT 1 FROM opencode_outbox earlier
+                 JOIN opencode_windows_queue_actions ex ON ex.action_id=earlier.action_id AND ex.scope=x.scope AND ex.route_version IS x.route_version
+                 JOIN opencode_native_actions a ON a.action_id=earlier.action_id AND a.session_id=earlier.session_id
+                 WHERE earlier.session_id=o.session_id AND earlier.seq<o.seq AND a.state IN ('queued','dispatching'))))"
+        }
+        // 只读归因形态：保留作用域行与载荷在场，去掉暂停与 FIFO 前序。
+        (true, true) => {
+            "AND EXISTS (SELECT 1 FROM opencode_windows_queue_actions x WHERE x.action_id=?1)
+         AND (state <> 'queued' OR EXISTS (
+             SELECT 1 FROM opencode_outbox o JOIN opencode_windows_queue_actions x ON x.action_id=o.action_id
+             JOIN opencode_windows_queue_scopes t ON t.scope=x.scope
+             WHERE o.action_id=?1 AND o.session_id=opencode_native_actions.session_id
+               AND o.command_json IS NOT NULL))"
+        }
+        (false, false) => {
+            "         AND (state <> 'queued' OR (
+             EXISTS (SELECT 1 FROM settings WHERE key='opencode.outbox_target_schema_version' AND value='1')
+             AND EXISTS (SELECT 1 FROM opencode_outbox o
+                 JOIN opencode_outbox_targets t ON t.session_id=o.session_id AND t.directory=opencode_native_actions.directory
+                 WHERE o.action_id=?1 AND o.session_id=opencode_native_actions.session_id
+                   AND o.command_json IS NOT NULL AND t.paused=0)))
+         AND NOT EXISTS (SELECT 1 FROM opencode_outbox current
+             JOIN opencode_outbox earlier ON earlier.session_id=current.session_id AND earlier.seq<current.seq
+             JOIN opencode_native_actions a ON a.action_id=earlier.action_id AND a.session_id=earlier.session_id
+             WHERE current.action_id=?1 AND a.directory=opencode_native_actions.directory
+               AND a.state IN ('queued','dispatching'))"
+        }
+        // 只读归因形态：保留迁移标记、目标行与载荷在场，去掉暂停与 FIFO 前序。
+        (false, true) => {
+            "         AND (state <> 'queued' OR (
+             EXISTS (SELECT 1 FROM settings WHERE key='opencode.outbox_target_schema_version' AND value='1')
+             AND EXISTS (SELECT 1 FROM opencode_outbox o
+                 JOIN opencode_outbox_targets t ON t.session_id=o.session_id AND t.directory=opencode_native_actions.directory
+                 WHERE o.action_id=?1 AND o.session_id=opencode_native_actions.session_id
+                   AND o.command_json IS NOT NULL)))"
+        }
+    };
+    let reason_gate = if retry_queued {
+        use crate::services::opencode_native::types::codes::OC_ROUTE_WINDOW_MISMATCH;
+        format!("AND (reason_code IS NULL OR (state='queued' AND reason_code<>'{OC_ROUTE_WINDOW_MISMATCH}'))")
+    } else {
+        "AND reason_code IS NULL".to_owned()
+    };
+    format!(
+        "action_id = ?1 AND state IN ('not_sent','queued') {reason_gate}
+         {queue_gate}
+         AND (occupancy_key IS NULL OR EXISTS (SELECT 1 FROM opencode_native_claims c
+              WHERE c.occupancy_key = opencode_native_actions.occupancy_key
+              AND c.action_id = opencode_native_actions.action_id)){}",
+        window_params
+            .map(|(version, pid, boot)| window_guard_sql(version, pid, boot))
+            .unwrap_or_default()
+    )
+}
+
+/// 重绑替换的 `claim` 未成立时的只读归因（C 裁决 2026-12-03）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RebindClaimBlock {
+    /// **只**因队列节奏未放行：前有 FIFO 未空的排队/在飞行，或队列（目标/作用域）
+    /// 处于暂停。两者都不是拒绝面——替换行照常提交为 `queued` 落队尾，旧行墓碑化，
+    /// 由后台按 seq 顺序先送前序（先 B 后 R）。
+    QueuePacing,
+    /// 窗口 CAS 不匹配（路由非 active / 版本不符 / 完整窗 pin 不符）：真实拒绝面，
+    /// 调用方必须整体回滚并按换窗拒绝报码。
+    WindowMismatch,
+    /// 其它真实拒绝面：行已被并发认领或已成终态、原因门、占用、载荷或迁移形态
+    /// 缺失、以及**谓词成立但 UPDATE 未生效**（触发器抑制/未知写入面）等。调用方
+    /// 必须整体回滚。
+    Other,
+}
+
+/// **claim 落空归因的直接节奏证据**（只读、零写）：把「队列节奏放行条件」当数据
+/// 读取，而不是只凭谓词命中推断——
+/// * claim 目标行确为 `queued`（非 queued 行根本走不到节奏门）；
+/// * 该行的队列作用域处于暂停（scoped：`opencode_windows_queue_scopes`；
+///   非 scoped：`opencode_outbox_targets` 的 `paused`），或同作用域存在 `seq`
+///   更小且 `state IN ('queued','dispatching')` 的前序行（scoped 还要求同
+///   `route_version`）——关联口径与 [`claim_where_fragment`] 的节奏分句逐字一致。
+///
+/// **调用时机是正确性的一部分**（复审 Major 3）：归因用证据必须由调用方在
+/// [`claim_dispatch_in_transaction`]（claim UPDATE）**之前**、**同一事务内**
+/// 捕获并保存布尔值。claim UPDATE 可能被 BEFORE UPDATE 触发器抑制（`rows==0`）
+/// 而触发器在该次写入期间先改动了暂停/前序状态；失败后再重读会把这些触发器
+/// 副作用当成「只输在队列节奏」，从而把替换行错误提交为 `queued`。UPDATE 之前
+/// 的读取不会看到该次 UPDATE 自身的副作用。
+pub(crate) fn claim_pacing_evidence_conn(
+    conn: &Connection,
+    action_id: &str,
+    scoped: bool,
+) -> rusqlite::Result<bool> {
+    let sql = if scoped {
+        "SELECT EXISTS(
+             SELECT 1 FROM opencode_native_actions r
+             JOIN opencode_outbox o ON o.action_id=r.action_id AND o.session_id=r.session_id
+             JOIN opencode_windows_queue_actions x ON x.action_id=o.action_id
+             JOIN opencode_windows_queue_scopes t ON t.scope=x.scope
+             WHERE r.action_id=?1 AND r.state='queued' AND o.command_json IS NOT NULL
+               AND (t.paused=1 OR EXISTS (
+                 SELECT 1 FROM opencode_outbox earlier
+                 JOIN opencode_windows_queue_actions ex ON ex.action_id=earlier.action_id
+                   AND ex.scope=x.scope AND ex.route_version IS x.route_version
+                 JOIN opencode_native_actions a ON a.action_id=earlier.action_id
+                   AND a.session_id=earlier.session_id
+                 WHERE earlier.session_id=o.session_id AND earlier.seq<o.seq
+                   AND a.state IN ('queued','dispatching'))))"
+    } else {
+        "SELECT EXISTS(
+             SELECT 1 FROM opencode_native_actions r
+             JOIN opencode_outbox o ON o.action_id=r.action_id AND o.session_id=r.session_id
+             WHERE r.action_id=?1 AND r.state='queued' AND o.command_json IS NOT NULL
+               AND (EXISTS (SELECT 1 FROM opencode_outbox_targets t
+                     WHERE t.session_id=o.session_id AND t.directory=r.directory
+                       AND t.paused=1)
+                 OR EXISTS (
+                   SELECT 1 FROM opencode_outbox earlier
+                   JOIN opencode_native_actions a ON a.action_id=earlier.action_id
+                     AND a.session_id=earlier.session_id
+                   WHERE earlier.session_id=o.session_id AND earlier.seq<o.seq
+                     AND a.directory=r.directory
+                     AND a.state IN ('queued','dispatching'))))"
+    };
+    conn.query_row(sql, params![action_id], |row| row.get::<_, bool>(0))
+}
+
+/// **重绑替换 claim 落空后的只读归因**：判据与 claim UPDATE 共用
+/// [`claim_where_fragment`]，不另建第二套授权判定。
+///
+/// 判据分层（与 claim UPDATE 同一 `claim_where_fragment`，只做**收窄**不做放宽）：
+/// 1. 去掉队列节奏（暂停/FIFO 前序）、保留窗口守卫 ⇒ 命中 = 其余条件全成立；
+///    **再**并入调用方在 claim UPDATE **之前**、同一事务内捕获的节奏证据
+///    （`pacing_evidence_before`，见 [`claim_pacing_evidence_conn`] 的调用时机
+///    纪律）⇒ 两者同时成立才归为队列节奏。谓词成立但预捕获证据为假（如触发器
+///    抑制 UPDATE 并顺手改了暂停状态）归 `Other`——不得把「其余条件在案」冒充
+///    「只输在节奏」，也不得拿 claim 失败后重读到的状态当证据；
+/// 2. 第 1 步未命中时整个去掉窗口守卫 ⇒ 命中 = 窗口 CAS 是唯一未成立的其余条件，
+///    归为换窗拒绝；
+/// 3. 都不命中 ⇒ 其它真实拒绝面（并发认领/终态/原因门/占用/载荷或迁移形态缺失）。
+///
+/// 第 2 步的命中同样可能是「窗口 + 队列节奏之外还有别的失败项」的组合形态，但它
+/// 与 `WindowMismatch` 走同一条整体回滚，只影响对外报码，不影响授权面。
+///
+/// 只读、零写；只允许在 claim 已确认落空（`claim_dispatch_in_transaction` 返回
+/// `false`）之后调用，**绝不参与授权**。`pacing_evidence_before` 必须早于该次
+/// claim UPDATE 捕获（不得在此函数内重读）。
+pub(crate) fn rebind_claim_block_in_transaction(
+    conn: &Connection,
+    action_id: &str,
+    expected: Option<&ExpectedWindow>,
+    scoped: bool,
+    pacing_evidence_before: bool,
+) -> rusqlite::Result<RebindClaimBlock> {
+    // 去掉队列节奏后的同一判据：命中 = 其余条件全部成立；但**不等于** claim 的落空
+    // 原因就是节奏——UPDATE 被触发器抑制时完整谓词同样成立。
+    let pacing_ignored = claim_where_fragment(scoped, true, true, expected.map(|_| (2, 3, 4)));
+    let sql =
+        format!("SELECT EXISTS(SELECT 1 FROM opencode_native_actions WHERE {pacing_ignored})");
+    let rest_holds = match expected {
+        Some(expected) => conn.query_row(
+            &sql,
+            params![
+                action_id,
+                expected.route_version,
+                expected.window_pid,
+                expected.window_boot
+            ],
+            |row| row.get::<_, bool>(0),
+        )?,
+        None => conn.query_row(&sql, params![action_id], |row| row.get::<_, bool>(0))?,
+    };
+    if rest_holds {
+        // 只有**UPDATE 前捕获的**直接节奏证据与其余条件同时成立，才允许按「只输在
+        // 队列节奏」提交替换行；否则是「谓词成立但写入未生效」的真实拒绝面
+        //（触发器抑制/未知），必须整体回滚，不得冒充 QueuePacing。
+        return Ok(if pacing_evidence_before {
+            RebindClaimBlock::QueuePacing
+        } else {
+            RebindClaimBlock::Other
+        });
+    }
+    // 未带窗口 CAS 的派发没有窗口条件，剩余失败即其它真实拒绝面。
+    if expected.is_none() {
+        return Ok(RebindClaimBlock::Other);
+    }
+    // 再忽略窗口守卫二分：命中 ⇒ 窗口是唯一未成立的其余条件。
+    let no_window = claim_where_fragment(scoped, true, true, None);
+    let sql = format!("SELECT EXISTS(SELECT 1 FROM opencode_native_actions WHERE {no_window})");
+    let without_window_holds =
+        conn.query_row(&sql, params![action_id], |row| row.get::<_, bool>(0))?;
+    Ok(if without_window_holds {
+        RebindClaimBlock::WindowMismatch
+    } else {
+        RebindClaimBlock::Other
+    })
+}
+
+/// **Windows 重绑替换 claim 落空后的只读归因**：与
+/// [`rebind_claim_block_in_transaction`] 同一分层，只把窗口守卫换成逐窗完整键 +
+/// 版本 + active + 目标范围（[`windows_window_guard_sql`]），与
+/// [`claim_dispatch_windows_in_transaction`] 共用同一份判据文本。
+///
+/// 只读、零写；只允许在 claim 已确认落空之后调用，**绝不参与授权**。
+/// `pacing_evidence_before` 必须早于该次 claim UPDATE 捕获（不得在此函数内重读）。
+#[cfg(windows)]
+pub(crate) fn rebind_claim_block_windows_in_transaction(
+    conn: &Connection,
+    action_id: &str,
+    expected: &ExpectedWindowsWindow,
+    pacing_evidence_before: bool,
+) -> rusqlite::Result<RebindClaimBlock> {
+    if !expected.is_complete() {
+        return Ok(RebindClaimBlock::Other);
+    }
+    // 去掉队列节奏、保留逐窗守卫：命中 = 其余条件全部成立（不等于是节奏原因）。
+    let pacing_ignored = format!(
+        "{} {}",
+        claim_where_fragment(true, true, true, None),
+        windows_window_guard_sql(2)
+    );
+    let sql =
+        format!("SELECT EXISTS(SELECT 1 FROM opencode_native_actions WHERE {pacing_ignored})");
+    let mut values = vec![rusqlite::types::Value::Text(action_id.to_owned())];
+    values.extend(windows_window_guard_values(expected));
+    let rest_holds: bool =
+        conn.query_row(&sql, rusqlite::params_from_iter(values), |row| row.get(0))?;
+    if rest_holds {
+        // 只有 UPDATE 前捕获的直接节奏证据与其余条件同时成立，才允许按「只输在
+        // 队列节奏」提交替换行；否则是「谓词成立但写入未生效」的真实拒绝面。
+        return Ok(if pacing_evidence_before {
+            RebindClaimBlock::QueuePacing
+        } else {
+            RebindClaimBlock::Other
+        });
+    }
+    // 再整个去掉逐窗守卫二分：命中 ⇒ 窗口 CAS 是唯一未成立的其余条件。
+    let no_window = claim_where_fragment(true, true, true, None);
+    let sql = format!("SELECT EXISTS(SELECT 1 FROM opencode_native_actions WHERE {no_window})");
+    let without_window_holds: bool = conn.query_row(&sql, params![action_id], |row| row.get(0))?;
+    Ok(if without_window_holds {
+        RebindClaimBlock::WindowMismatch
+    } else {
+        RebindClaimBlock::Other
+    })
 }
 
 // ============================================================
@@ -541,6 +1148,7 @@ pub(crate) enum FinishDao {
     NotFound,
     /// 非法转移（终态改写、未取得写出权、Confirmed 缺原生 id、NotAccepted 缺证据）
     Illegal,
+    /// 结论已落账，或已持有完全相同的未知结论（幂等成功，不写入）。
     Applied,
 }
 
@@ -592,8 +1200,8 @@ fn transition_allowed(
 
 /// 落账结论 + 同事务结算占用。
 ///
-/// 结论改写与 `(Unconfirmed, Unconfirmed)` 同态刷新都在这里：后者只刷新
-/// `reason_code`/`updated_at`，状态与占用都不动。
+/// `(Unconfirmed, Unconfirmed)` 同态刷新保留占用；原因与有效原生 ID 均未变时，
+/// 幂等返回成功，不推进时间戳或队列修订。
 ///
 /// 占用只在三种情形释放（其余结论保留占用行：原请求的结论未确定或已定案，都不允许
 /// 第二个动作挤进同一个待答表单/审批）：
@@ -649,6 +1257,15 @@ pub(crate) fn apply_finish_conn(
     if !transition_allowed(row.state, target, native_id, reason) {
         return Ok(FinishDao::Illegal);
     }
+    // 与下方 COALESCE 一致：未传新 ID 表示保留原 ID，不构成结论变化。
+    let stored_native_id = row.native_id.as_deref();
+    if row.state == ActionState::Unconfirmed
+        && target == ActionState::Unconfirmed
+        && row.reason_code.as_deref() == reason
+        && native_id.or(stored_native_id) == stored_native_id
+    {
+        return Ok(FinishDao::Applied);
+    }
     let n = conn.execute(
         "UPDATE opencode_native_actions SET state = ?2, native_id = COALESCE(?3, native_id), \
          reason_code = ?4, updated_at = ?5 WHERE action_id = ?1 AND state = ?6",
@@ -671,7 +1288,16 @@ pub(crate) fn apply_finish_conn(
             [action_id],
         )?;
     }
-    conn.execute("UPDATE opencode_outbox_targets SET revision=revision+1 WHERE EXISTS (SELECT 1 FROM opencode_outbox o JOIN opencode_native_actions a ON a.action_id=o.action_id AND a.session_id=o.session_id WHERE o.action_id=?1 AND a.session_id=opencode_outbox_targets.session_id AND a.directory=opencode_outbox_targets.directory)", [action_id])?;
+    // 有逐窗归属的行已由状态/原因触发器推进自身 scope，不推进旧目录队列。
+    conn.execute(
+        "UPDATE opencode_outbox_targets SET revision=revision+1 WHERE EXISTS (
+         SELECT 1 FROM opencode_outbox o JOIN opencode_native_actions a
+           ON a.action_id=o.action_id AND a.session_id=o.session_id
+         WHERE o.action_id=?1 AND a.session_id=opencode_outbox_targets.session_id
+           AND a.directory=opencode_outbox_targets.directory
+           AND NOT EXISTS (SELECT 1 FROM opencode_windows_queue_actions x WHERE x.action_id=a.action_id))",
+        [action_id],
+    )?;
     if matches!(
         target,
         ActionState::NotSent | ActionState::NotAccepted | ActionState::UnknownConfirmed
@@ -694,20 +1320,41 @@ pub(crate) fn apply_finish_conn(
 ///
 /// 只收敛 `dispatch_epoch` 不等于当前代次的行（`NULL` 视为上一个进程写的）：同进程内
 /// 另建的 store 实例带着同一代次，不会篡改仍在飞的 `dispatching`。
+#[cfg(test)]
 pub(crate) fn recover_dispatching_conn(
     conn: &Connection,
     epoch: &str,
     now_ms: i64,
 ) -> rusqlite::Result<usize> {
     let tx = conn.unchecked_transaction()?;
-    tx.execute("UPDATE opencode_outbox_targets SET revision=revision+1 WHERE EXISTS (SELECT 1 FROM opencode_outbox o JOIN opencode_native_actions a ON a.action_id=o.action_id AND a.session_id=o.session_id WHERE a.session_id=opencode_outbox_targets.session_id AND a.directory=opencode_outbox_targets.directory AND a.state='dispatching' AND (a.dispatch_epoch IS NULL OR a.dispatch_epoch<>?1))",[epoch])?;
+    let changed = recover_dispatching_in_transaction(&tx, epoch, now_ms)?;
+    tx.commit()?;
+    Ok(changed)
+}
+
+/// 崩溃恢复的**事务内**形态：调用方持有事务，本函数不开新事务（避免嵌套）。
+/// 语义与 [`recover_dispatching_conn`] 逐字一致。
+#[cfg(test)]
+pub(crate) fn recover_dispatching_in_transaction(
+    tx: &Connection,
+    epoch: &str,
+    now_ms: i64,
+) -> rusqlite::Result<usize> {
+    tx.execute(
+        "UPDATE opencode_outbox_targets SET revision=revision+1 WHERE EXISTS (
+         SELECT 1 FROM opencode_outbox o JOIN opencode_native_actions a
+           ON a.action_id=o.action_id AND a.session_id=o.session_id
+         WHERE a.session_id=opencode_outbox_targets.session_id AND a.directory=opencode_outbox_targets.directory
+           AND a.state='dispatching' AND (a.dispatch_epoch IS NULL OR a.dispatch_epoch<>?1)
+           AND NOT EXISTS (SELECT 1 FROM opencode_windows_queue_actions x WHERE x.action_id=a.action_id))",
+        [epoch],
+    )?;
     let changed = tx.execute(
         "UPDATE opencode_native_actions SET state = 'unconfirmed', reason_code = ?1,
          updated_at = ?2 WHERE state = 'dispatching'
          AND (dispatch_epoch IS NULL OR dispatch_epoch <> ?3)",
         params![RESTART_REASON, now_ms, epoch],
     )?;
-    tx.commit()?;
     Ok(changed)
 }
 
@@ -729,6 +1376,48 @@ pub(crate) fn unresolved_for_session_conn(
              AND ({UNRESOLVED_PREDICATE})"
         ),
         [session_id],
+        |r| r.get(0),
+    )
+}
+
+/// 按**窗口归属**过滤的未决 native 动作数：同 SID 的兄弟窗不再互相误阻断重选。
+///
+/// 谓词与 [`unresolved_for_session_conn`] 同口径（`UNRESOLVED_PREDICATE`），但增加逐窗
+/// 归属判定（三分支，括号不可省）：
+/// 1. 动作在 `opencode_windows_queue_actions` 有行，且该行 scope 对应的
+///    `opencode_windows_queue_scopes.identity_json` 的 `$.window_identity` == 当前窗 → 计入；
+/// 2. 动作**没有任何** queue_actions 行，且 `windows_send_binding IS NULL`（旧无窗证据行）
+///    → 计入（**保守阻断**：无法证明属于别的窗，就当它可能挡住本窗）；
+/// 3. 动作有 queue_actions 行但属于其它窗 → 不计入（兄弟窗互不干扰）。
+///
+/// 窗口身份来自 queue scope 的 `identity_json`（scope 本身只是摘要），与逐窗路由键的
+/// `window_identity` 同源；绝不用裸 SID 或本地发送记忆代替。
+pub(crate) fn unresolved_for_window_conn(
+    conn: &Connection,
+    session_id: &str,
+    window_identity: &str,
+) -> rusqlite::Result<i64> {
+    conn.query_row(
+        &format!(
+            "SELECT COUNT(*) FROM opencode_native_actions AS a \
+             WHERE a.session_id = ?1 AND ({UNRESOLVED_PREDICATE}) \
+             AND ( \
+               EXISTS ( \
+                 SELECT 1 FROM opencode_windows_queue_actions AS qa \
+                 JOIN opencode_windows_queue_scopes AS qs ON qs.scope = qa.scope \
+                 WHERE qa.action_id = a.action_id \
+                   AND json_extract(qs.identity_json, '$.window_identity') = ?2 \
+               ) \
+               OR ( \
+                 NOT EXISTS ( \
+                   SELECT 1 FROM opencode_windows_queue_actions AS qa2 \
+                   WHERE qa2.action_id = a.action_id \
+                 ) \
+                 AND a.windows_send_binding IS NULL \
+               ) \
+             )"
+        ),
+        rusqlite::params![session_id, window_identity],
         |r| r.get(0),
     )
 }
@@ -938,8 +1627,18 @@ pub(crate) fn route_conn(
 /// 与 [`crate::services::opencode_native::NativeActionStore::owns_session`] 同源，但
 /// **不取自取锁的 store**——`DeviceStore::with` 不可重入（同线程嵌套即自锁死），旧写
 /// 入口必须把「查归属 + 入旧队列」合并进**同一个** `with` 闭包，故这里提供连接级形态。
+///
+/// Windows 原生路径零双写后，逐窗路由表才是归属权威：任一 `active` 逐窗行同样
+/// 表示本端已归原生，旧写入口不得投递（只读屏障语义与 SID 路由行一致）。
 pub(crate) fn owns_session_conn(conn: &Connection, session_id: &str) -> rusqlite::Result<bool> {
-    Ok(route_conn(conn, session_id)?.is_some_and(|route| route.route_state == ROUTE_ACTIVE))
+    if route_conn(conn, session_id)?.is_some_and(|route| route.route_state == ROUTE_ACTIVE) {
+        return Ok(true);
+    }
+    #[cfg(windows)]
+    if super::opencode_windows_window_routes::has_active_session_route_conn(conn, session_id)? {
+        return Ok(true);
+    }
+    Ok(false)
 }
 
 /// 认领路由（单个事务内复核三件事，任一不能证明就返回 false）：
@@ -1877,6 +2576,202 @@ mod tests {
                 .len(),
             0,
             "已归档的行不再是未决动作"
+        );
+    }
+
+    // ==================== G2 Windows 文本 Send 原动作绑定 ====================
+    //
+    // 生产迁移 RED 已观测；schema/migration/DAO 接入后保留两条生产回归：
+    // 1. 旧库迁移必须补出可空 TEXT 列 `windows_send_binding`，旧行保持 NULL，
+    //    且不得按当前选窗回填。
+    // 2. 生产 reserve 首次登记 queued send 时冻结绑定；同 ID 同 blob 幂等，
+    //    异 blob 冲突，既有 NULL 行绝不被补写。
+
+    /// 回归：旧库必须由真实 `migration::migrate` 补列；
+    /// 旧行保持 NULL，且不按 `opencode_native_pinned_windows` 的当前选窗回填。
+    #[test]
+    fn g2_windows_send_binding_production_migration_adds_nullable_column_without_backfill() {
+        let conn = Connection::open_in_memory().unwrap();
+        crate::database::schema::init(&conn).unwrap();
+        // 若当前 schema 已带候选列，先删掉，模拟 G2 之前的旧库。
+        let has_column: bool = conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM pragma_table_info('opencode_native_actions') \
+                 WHERE name = 'windows_send_binding')",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        if has_column {
+            conn.execute(
+                "ALTER TABLE opencode_native_actions DROP COLUMN windows_send_binding",
+                [],
+            )
+            .unwrap();
+        }
+        // 旧动作行：只写现阶段已存在的列；候选列必须在 migrate 后仍为 NULL。
+        conn.execute(
+            "INSERT INTO opencode_native_actions (action_id, device_id, session_id, service_id, \
+             runtime_pid, runtime_started_at_ms, directory, operation, request_key, payload_sha256, \
+             occupancy_key, state, created_at, updated_at) \
+             VALUES ('act-g2-migration', 'dev-1', 'ses_1', 'svc-1', 4242, 1700000000000, \
+             '/tmp/oc/项目', 'send', NULL, 'sha-windows-send', NULL, 'not_sent', 1000, 1000)",
+            [],
+        )
+        .unwrap();
+        // 当前选窗在场：迁移不得把它回填给旧动作。
+        crate::database::dao::opencode_pinned_windows::ensure_table_conn(&conn).unwrap();
+        conn.execute(
+            "INSERT INTO opencode_native_pinned_windows (session_id, service_id, runtime_pid, \
+             runtime_started_at_ms, directory, window_pid, window_started_at_ms, window_boot, updated_at) \
+             VALUES ('ses_1', 'svc-1', 4242, 1700000000000, '/tmp/oc/项目', 5150, 2000, \
+             'boot-current', 3000)",
+            [],
+        )
+        .unwrap();
+
+        crate::database::migration::migrate(&conn).unwrap();
+
+        let column: (String, i64, Option<String>) = conn
+            .query_row(
+                "SELECT type, [notnull], dflt_value FROM \
+                 pragma_table_info('opencode_native_actions') \
+                 WHERE name = 'windows_send_binding'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .expect("生产迁移必须补 windows_send_binding 列");
+        assert_eq!(column.0.as_str(), "TEXT", "绑定列必须是 TEXT");
+        assert_eq!(column.1, 0, "绑定列必须可空");
+        assert!(
+            column.2.is_none() || column.2.as_deref() == Some("NULL"),
+            "绑定列不得带非 NULL DEFAULT（旧行必须保持 NULL）"
+        );
+        let binding: Option<String> = conn
+            .query_row(
+                "SELECT windows_send_binding FROM opencode_native_actions \
+                 WHERE action_id = 'act-g2-migration'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(binding, None, "旧行必须是 NULL，不得按当前选窗回填");
+        let pinned_pid: i64 = conn
+            .query_row(
+                "SELECT window_pid FROM opencode_native_pinned_windows \
+                 WHERE session_id = 'ses_1'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(pinned_pid, 5150, "迁移不得改写当前选窗来源");
+    }
+
+    fn send_action<'a>(action_id: &'a str, target: &'a NativeTarget) -> NewAction<'a> {
+        NewAction {
+            action_id,
+            device_id: "dev-1",
+            target,
+            operation: "send",
+            request_key: None,
+            payload_sha256: "sha-windows-send",
+            occupancy_key: None,
+        }
+    }
+
+    fn action_count_and_updated_at(conn: &Connection, action_id: &str) -> (i64, i64) {
+        conn.query_row(
+            "SELECT COUNT(*), MAX(updated_at) FROM opencode_native_actions WHERE action_id = ?1",
+            [action_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap()
+    }
+
+    /// 生产 reserve 绑定：首次登记 queued send 才写入；同 ID 同 blob 幂等 Existing，
+    /// 异 blob Conflict；既有 NULL 行绝不被补写。
+    #[test]
+    fn g2_reserve_with_windows_binding_freezes_binding_on_first_reservation_only() {
+        let conn = mem();
+        let target = target();
+        let bound = send_action("act-g2-bound", &target);
+        let blob = "window:5150:boot-current";
+
+        assert!(
+            matches!(
+                reserve_with_windows_binding_conn(&conn, &bound, 1_000, Some(blob)).unwrap(),
+                ReserveDao::New
+            ),
+            "首次登记必须 New"
+        );
+        assert_eq!(
+            windows_send_binding_conn(&conn, "act-g2-bound")
+                .unwrap()
+                .as_deref(),
+            Some(blob),
+            "首次登记必须写入绑定"
+        );
+
+        // 同 blob 重放：Existing。
+        assert!(
+            matches!(
+                reserve_with_windows_binding_conn(&conn, &bound, 2_000, Some(blob)).unwrap(),
+                ReserveDao::Existing(_)
+            ),
+            "同 ID 同 blob 必须 Existing"
+        );
+
+        // 异 blob：Conflict；绑定、行数与 updated_at 都保持首次登记值。
+        assert!(
+            matches!(
+                reserve_with_windows_binding_conn(
+                    &conn,
+                    &bound,
+                    3_000,
+                    Some("window:9999:boot-other")
+                )
+                .unwrap(),
+                ReserveDao::Conflict
+            ),
+            "同 ID 异 blob 必须 Conflict"
+        );
+        assert_eq!(
+            windows_send_binding_conn(&conn, "act-g2-bound")
+                .unwrap()
+                .as_deref(),
+            Some(blob)
+        );
+        assert_eq!(
+            action_count_and_updated_at(&conn, "act-g2-bound"),
+            (1, 1_000)
+        );
+
+        // 旧 NULL 行：无绑定 reserve 造出后，带 blob 重放只能 Conflict，绝不补写。
+        let old = send_action("act-g2-old-null", &target);
+        assert!(matches!(
+            reserve_conn(&conn, &old, 4_000).unwrap(),
+            ReserveDao::New
+        ));
+        assert_eq!(
+            windows_send_binding_conn(&conn, "act-g2-old-null").unwrap(),
+            None,
+            "旧行必须保持 NULL"
+        );
+        assert!(
+            matches!(
+                reserve_with_windows_binding_conn(&conn, &old, 5_000, Some(blob)).unwrap(),
+                ReserveDao::Conflict
+            ),
+            "旧 NULL 行带绑定重放必须 Conflict"
+        );
+        assert_eq!(
+            windows_send_binding_conn(&conn, "act-g2-old-null").unwrap(),
+            None,
+            "旧 NULL 行绝不能被补写"
+        );
+        assert_eq!(
+            action_count_and_updated_at(&conn, "act-g2-old-null"),
+            (1, 4_000)
         );
     }
 }

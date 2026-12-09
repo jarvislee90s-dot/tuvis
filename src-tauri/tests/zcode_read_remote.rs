@@ -613,6 +613,7 @@ async fn new_id_reaches_remote_reading() {
         subagent_message_source: std::collections::HashMap::new(),
         capability_table: multi_agents_manager_lib::inject::capability::new_table(),
         session_source,
+        board_snapshot_source: None,
         fresh_session_source,
         pairing_counter: Box::new(Vec::new),
         board_hidden_ids: Box::new(move || hidden_src.lock().unwrap().clone()),

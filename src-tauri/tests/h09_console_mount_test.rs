@@ -119,6 +119,7 @@ fn memory_state_with_mount(
             ),
         ),
         session_source: Box::new(source),
+        board_snapshot_source: None,
         fresh_session_source: Box::new(source),
         pairing_counter: Box::new(Vec::new),
         board_hidden_ids: Box::new(Vec::new),

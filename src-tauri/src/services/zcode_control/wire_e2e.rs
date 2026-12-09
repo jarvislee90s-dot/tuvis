@@ -1771,6 +1771,7 @@ mod tests {
                     sessions: display_sessions.clone(),
                     waiting_count: 0,
                 }),
+                board_snapshot_source: None,
                 fresh_session_source: Box::new(move || SessionsResponse {
                     total_count: fresh_sessions.len(),
                     sessions: fresh_sessions.clone(),

@@ -139,11 +139,40 @@ impl Peer {
             directory: directory.to_string_lossy().into_owned(),
             conditional_form: StdMutex::new(None),
             endpoint: format!("http://127.0.0.1:{port}"),
-            contract: std::fs::read_to_string(format!(
-                "{}/tests/fixtures/opencode-native/openapi.contract.json",
-                env!("CARGO_MANIFEST_DIR")
-            ))
-            .expect("读取 openapi 契约夹具"),
+            contract: {
+                let fixture_dir = format!(
+                    "{}/tests/fixtures/opencode-native",
+                    env!("CARGO_MANIFEST_DIR")
+                );
+                let mut contract: serde_json::Value = serde_json::from_str(
+                    &std::fs::read_to_string(format!("{fixture_dir}/openapi.contract.json"))
+                        .expect("读取 openapi 契约夹具"),
+                )
+                .unwrap();
+                let product: serde_json::Value = serde_json::from_str(
+                    &std::fs::read_to_string(format!("{fixture_dir}/product-openapi-2.2.5.json"))
+                        .expect("读取产品 openapi 契约夹具"),
+                )
+                .unwrap();
+                for path in ["/api/session/{sessionID}", "/api/agent"] {
+                    contract["paths"][path]["get"]["responses"]["200"] =
+                        product["paths"][path]["get"]["responses"]["200"].clone();
+                }
+                contract["paths"]["/api/agent"]["get"]["parameters"] =
+                    product["paths"]["/api/agent"]["get"]["parameters"].clone();
+                for name in [
+                    "Session.Info",
+                    "Session.ID",
+                    "Location.PublicRef",
+                    "AbsolutePath",
+                    "Agent.Info",
+                    "Agent.ID",
+                ] {
+                    contract["components"]["schemas"][name] =
+                        product["components"]["schemas"][name].clone();
+                }
+                contract.to_string()
+            },
             requests: AtomicUsize::new(0),
             session_reads: AtomicUsize::new(0),
             #[cfg(target_os = "macos")]
@@ -503,7 +532,11 @@ fn reply(shared: &Shared, method: &str, path: &str, body_text: &str) -> (u16, St
         let agent = if is_b { "agent-b-secret" } else { "agent-a" };
         return (
             200,
-            serde_json::json!({"data":[{"id":agent,"name":agent,"mode":"primary"}]}).to_string(),
+            serde_json::json!({
+                "location": { "directory": shared.directory },
+                "data": [{"id":agent,"name":agent,"mode":"primary","hidden":false}],
+            })
+            .to_string(),
         );
     }
     // ---- H03 echo-challenge 探针分支（必须在通用会话分支之前）----
@@ -1172,6 +1205,7 @@ impl Fixture {
         let sessions_for_fresh = sessions.clone();
         let hide_for_fresh = hide_first_scan.clone();
         let state = Arc::new(RemoteState {
+            board_snapshot_source: None,
             dsh_control: multi_agents_manager_lib::services::dsh_control::disabled_arc(),
             dsh_auto_adapt_source: Arc::new(|| true),
             dsh_console_mount: None,
@@ -3254,6 +3288,46 @@ async fn another_devices_action_is_not_readable() {
     assert_eq!(body["state"], "not_sent");
 }
 
+#[tokio::test]
+async fn disabled_opencode_remote_blocks_new_actions_but_keeps_owner_recovery() {
+    let f = Fixture::single(Switch::On).await;
+    let (status, view) = f.view("ses-1").await;
+    assert_eq!(status, 200, "先认领会话：{view}");
+    let token = view["bindingToken"].as_str().expect("绑定令牌").to_string();
+    f.seed_action("act-disabled-old", "ses-1", "not_sent");
+    f.state.store.with(|conn| {
+        conn.execute(
+            "INSERT OR REPLACE INTO settings (key, value) VALUES ('remote.opencode_enabled', 'false')",
+            [],
+        )
+        .unwrap();
+    });
+
+    let (status, body) = f.get("/m/api/v1/opencode/actions/act-disabled-old").await;
+    assert_eq!(status, 200, "关闭后属主仍可读取：{body}");
+    let (status, body) = post(
+        &f.app,
+        "/m/api/v1/opencode/actions/act-disabled-old/verify",
+        COOKIE,
+        "{}".to_string(),
+    )
+    .await;
+    assert_eq!(status, 200, "关闭后仍可核对：{body}");
+
+    let requests_before = f.peer.requests();
+    let (status, body) = post(
+        &f.app,
+        "/m/api/v1/opencode/actions",
+        COOKIE,
+        command_body("ses-1", "act-disabled-new", &token),
+    )
+    .await;
+    assert_eq!(f.action_rows("act-disabled-new"), 0, "不得预留动作：{body}");
+    assert_eq!(f.peer.requests(), requests_before, "不得访问上游：{body}");
+    assert!(!status.is_success(), "关闭后必须拒绝新动作：{body}");
+    assert!(body.contains("OC_REMOTE_DISABLED"), "错误码不符：{body}");
+}
+
 // ============================================================
 // 3b. 首次派发在 reserve 之前：404 只表示当前没查到，不得创建/释放账本，也没有第二次派发
 // ============================================================
@@ -4174,10 +4248,33 @@ async fn send_info_reports_native_readiness_without_claiming() {
     assert_no_legacy_write_side_effects(&f);
 }
 
+#[tokio::test]
+async fn action_list_returns_only_requesting_devices_actions() {
+    let f = Fixture::single(Switch::On).await;
+    f.seed_action("act_list_owner", "ses-1", "unconfirmed");
+    let uri = "/m/api/v1/opencode/actions?session_id=ses-1";
+    for (cookie, expected_count) in [(COOKIE, 1), (COOKIE_OTHER, 0)] {
+        let response = f
+            .app
+            .clone()
+            .oneshot(req("GET", uri, Some(cookie), None))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 200);
+        let body: serde_json::Value = serde_json::from_str(&body_of(response).await).unwrap();
+        let items = body.as_array().expect("动作清单必须为数组");
+        assert_eq!(items.len(), expected_count, "{body}");
+        if expected_count == 1 {
+            assert_eq!(items[0]["actionId"], "act_list_owner");
+        }
+    }
+}
+
 fn assert_native_only_send_info(info: &serde_json::Value, owned: bool, offline: bool) {
     assert_eq!(info["interactionRoute"], "opencode_native", "{info}");
     assert_eq!(info["injectable"], false, "{info}");
     assert_eq!(info["reasonCode"], "OC_LEGACY_DISABLED", "{info}");
+    assert_eq!(info["readCapabilities"]["readActionList"], true, "{info}");
     assert!(info.get("interactionRouteCandidate").is_none(), "{info}");
     assert!(info.get("interactionRouteReason").is_none(), "{info}");
     let routing = &info["openCodeRouting"];

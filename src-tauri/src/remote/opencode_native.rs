@@ -51,7 +51,7 @@ use crate::remote::server::RemoteState;
 use crate::services::opencode_native::action_codes;
 use crate::services::opencode_native::codes;
 use crate::services::opencode_native::types::{
-    ActionView, NativeActor, NativeCommand, NativeError, PublicNativeView,
+    ActionState, ActionView, NativeActor, NativeCommand, NativeError, PublicNativeView,
 };
 use crate::session::Session;
 
@@ -104,12 +104,21 @@ pub struct NativeRouteView {
     pub route: &'static str,
     pub route_reason_code: Option<&'static str>,
     pub route_version: Option<i64>,
+    /// Windows 只读取证摘要（其余平台/失败时不出现）。它只描述形态、拓扑、构建
+    /// SHA、契约摘要、逐操作支持与桥/归属预检状态，**不是写授权**；空准入登记表下
+    /// 仍会返回，但所有写能力如实不可用。
+    #[cfg(windows)]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) windows_admission_evidence:
+        Option<crate::services::opencode_native::windows_admission::WindowsAdmissionEvidence>,
 }
 
 /// 五路由的公共前置：设备身份（403 防御）→ 会话解析（**只**经 `session_source` 缝）
 /// → OpenCode 校验（400）→ 平台门（409 OC_PLATFORM_UNVERIFIED）。
 struct NativeContext {
     device_id: String,
+    /// 只有非 Windows 动作入口消费；Windows 动作入口直接用 `device_identity` 构造 actor。
+    #[cfg(not(windows))]
     device_name: String,
     session: Session,
     expected_target: Option<crate::services::opencode_native::types::NativeTarget>,
@@ -225,6 +234,11 @@ async fn resolve_native_context_mode(
     allow_restored: bool,
     binding_hint: Option<&str>,
 ) -> Result<NativeContext, Response> {
+    #[cfg(windows)]
+    let Some((device_id, _)) = device_identity(st.as_ref(), headers) else {
+        return Err(forbidden_defense());
+    };
+    #[cfg(not(windows))]
     let Some((device_id, device_name)) = device_identity(st.as_ref(), headers) else {
         return Err(forbidden_defense());
     };
@@ -284,6 +298,7 @@ async fn resolve_native_context_mode(
     }
     Ok(NativeContext {
         device_id,
+        #[cfg(not(windows))]
         device_name,
         session,
         expected_target,
@@ -294,6 +309,16 @@ async fn resolve_native_context_mode(
 /// 平台判据（编译期事实）：本批候选路由只在 macOS 启用。
 pub fn native_platform_supported() -> bool {
     cfg!(target_os = "macos")
+}
+
+/// 只读/确认接口的平台判据：macOS 与 Windows 都放开。
+///
+/// **只用于**动作清单 / 只读核对 / 确认终态未知这三个只读或「确认结果未知」接口：
+/// 它们不产生任何原生写请求，属主仍由账本/设备核对兜底。写操作平台门保持不变
+/// （仍走 [`native_platform_supported`]，macOS 专属）；Windows 的写准入由
+/// `windows_admission` 独立管理，绝不借本判据取得写权。
+pub fn native_readonly_supported() -> bool {
+    native_platform_supported() || cfg!(windows)
 }
 
 /// `session-send-info` 的**候选**判定（评审 Blocker 1）：平台 + 该会话此刻
@@ -325,6 +350,11 @@ fn native_error_status(err: &NativeError) -> StatusCode {
         | codes::OC_FORM_INVALID => StatusCode::BAD_REQUEST,
         // 别人的动作与不存在的动作同码（不做存在性预言机）。
         action_codes::NOT_FOUND => StatusCode::NOT_FOUND,
+        codes::OC_READ_BUSY => StatusCode::SERVICE_UNAVAILABLE,
+        // 真实撤权/无效设备 = 403（与 forbidden_defense 同语义）；锁忙才是 503。
+        codes::OC_UNAUTHORIZED => StatusCode::FORBIDDEN,
+        // 所有权单终验锁尚未接通：业务写 fail closed，不创建 ready/动作行。
+        codes::OC_OWNERSHIP_ARBITRATION_UNAVAILABLE => StatusCode::SERVICE_UNAVAILABLE,
         // 其余（绑定陈旧 / 已定案 / 冲突 / 不归属 / 服务与传输类）：受控拒绝——
         // 要么零写出，要么结果未知（Unconfirmed 走 200 + ActionView，不落本臂）。
         _ => StatusCode::CONFLICT,
@@ -334,6 +364,73 @@ fn native_error_status(err: &NativeError) -> StatusCode {
 /// 统一受控错误回执（NativeError 的 code/message 是受控词与固定文案，零凭据）。
 fn native_error_response(err: &NativeError) -> Response {
     json_error(native_error_status(err), &err.code, &err.code, &err.message)
+}
+
+/// **B-0 契约**：附件对象证据在入队持久化之前被拒绝时，账本已落 `not_sent`
+/// 墓碑——该拒绝的 HTTP 回执额外携带 `state`/`actionId`，让客户端能区分
+/// 「确定零写出」与一般前置拒绝。其它错误路径仍走 [`native_error_response`]
+/// 的既有三键体（本函数只在此一条受控码上被调用）。
+fn attachment_refused_state_response(action_id: &str, message: &str) -> Response {
+    json_no_store(
+        StatusCode::BAD_REQUEST,
+        serde_json::json!({
+            "error": codes::OC_ATTACHMENT_REFUSED,
+            "reasonCode": codes::OC_ATTACHMENT_REFUSED,
+            "state": ActionState::NotSent,
+            "actionId": action_id,
+            "message": message,
+        }),
+    )
+}
+
+/// 拒绝错误 → 附件墓碑回执：**仅**当错误码是 `OC_ATTACHMENT_REFUSED` 且账本里
+/// 本设备的这一动作确为 `not_sent`（墓碑已落账）时成立；其余情形返回 `None`，
+/// 调用方继续输出既有三键错误体。
+fn attachment_refused_error_response(
+    st: &RemoteState,
+    device_id: &str,
+    action_id: &str,
+    error: &NativeError,
+) -> Option<Response> {
+    if error.code != codes::OC_ATTACHMENT_REFUSED {
+        return None;
+    }
+    let row = st
+        .opencode_native
+        .store()
+        .with(|conn| crate::database::dao::opencode_actions::get_action_conn(conn, action_id))
+        .ok()
+        .flatten()?;
+    if row.device_id != device_id || row.state != ActionState::NotSent {
+        return None;
+    }
+    Some(attachment_refused_state_response(action_id, &error.message))
+}
+
+/// 既有动作只读回显 → 附件墓碑回执：同 ID 重试按既有账本拒绝，**不**退成
+/// 200 `ActionView`（客户端据此仍按确定拒绝处理）；非附件墓碑的视图原样返回。
+fn attachment_refused_tombstone_response(view: &ActionView) -> Option<Response> {
+    if view.state != ActionState::NotSent
+        || view.reason_code.as_deref()
+            != Some(crate::services::opencode_native::actions::abandon_reasons::ATTACHMENT_REFUSED)
+    {
+        return None;
+    }
+    Some(attachment_refused_state_response(
+        &view.action_id,
+        "attachment object evidence was refused before dispatch",
+    ))
+}
+
+/// SSE 注册后授权复验：Current 继续；Invalid 403；Busy 503（新流不得开始发送）。
+fn sse_device_recheck_response(st: &RemoteState, device: &str) -> Option<Response> {
+    match crate::remote::server::sse_device_state(st, device) {
+        crate::remote::server::SseDeviceState::Current => None,
+        crate::remote::server::SseDeviceState::Invalid => Some(forbidden_defense()),
+        crate::remote::server::SseDeviceState::Busy => Some(native_error_response(
+            &NativeError::new(codes::OC_READ_BUSY, "device authorization is not readable"),
+        )),
+    }
 }
 
 /// 结构化错误体（与既有端点同形：error + reasonCode + reason）。
@@ -387,7 +484,7 @@ pub fn routes() -> axum::Router<Arc<RemoteState>> {
         .route("/opencode/agents", get(native_agents))
         .route("/opencode/outbox", get(native_outbox))
         .route("/opencode/legacy-outbox", get(legacy_outbox))
-        .route("/opencode/events", get(native_events))
+        .route("/opencode/events", get(native_events_with_owner))
         .route("/opencode/actions", post(native_action_execute))
         // J2（无本地锚发现）：属主设备×会话的需核对动作清单（绑定态无关；非属主
         // =空数组不泄露存在性）。移动端与服务端清单按 action ID 去重合并本地锚。
@@ -580,6 +677,10 @@ pub struct RouteNativeReq {
     pub candidate_token: Option<String>,
     #[serde(default)]
     pub request_id: Option<String>,
+    /// Windows 逐窗重选的完整窗口身份（可选；缺省时仅在会话当前唯一窗时成立）。
+    /// 非 Windows 平台不消费该字段，行为不变。
+    #[serde(default)]
+    pub window_identity: Option<String>,
 }
 
 /// POST /m/api/v1/opencode/route/native（**显式重新进入原生交互**，评审 R-2）。
@@ -717,6 +818,24 @@ pub async fn native_create_status(
     read_current_creation(&st, &device, &req.request_id)
 }
 
+fn remote_write_epoch(st: &RemoteState) -> u64 {
+    st.opencode_native
+        .outbox_runtime()
+        .epoch
+        .load(std::sync::atomic::Ordering::SeqCst)
+}
+
+fn require_remote_write_epoch(st: &RemoteState, epoch: u64) -> Result<(), NativeError> {
+    let valid = st.store.with(|conn| {
+        crate::services::opencode_native::policy::remote_enabled_conn(&st.store, conn)
+            && remote_write_epoch(st) == epoch
+    });
+    if !valid {
+        return Err(crate::services::opencode_native::policy::remote_disabled());
+    }
+    Ok(())
+}
+
 /// 先保留请求 ID 和经过核验的服务，再发一次创建请求。重复请求只返回账本事实。
 pub async fn native_create_session(
     State(st): State<Arc<RemoteState>>,
@@ -747,6 +866,7 @@ pub async fn native_create_session(
         Ok(None) => {}
         Err(err) => return native_error_response(&err),
     }
+    let write_epoch = remote_write_epoch(&st);
     // 串行同设备同请求的准备阶段，避免竞争请求在占位前各自创建目录。
     let prepare_key = format!("create\0{device}\0{}", req.request_id);
     let Ok(prepare) = st
@@ -773,6 +893,11 @@ pub async fn native_create_session(
         .filter(|s| !s.is_empty());
     if first_sentence.is_some_and(|s| s.chars().count() > crate::remote::api::MAX_SEND_CHARS) {
         return bad_request();
+    }
+    if first_sentence.is_some() {
+        if let Err(error) = require_remote_write_epoch(&st, write_epoch) {
+            return native_error_response(&error);
+        }
     }
     let mut project = match crate::inject::create_path::validate_existing(&req.directory) {
         Ok(directory) => Some(directory),
@@ -874,7 +999,13 @@ pub async fn native_create_session(
     let owner = device.clone();
     let work = Arc::clone(&st);
     let task = tokio::spawn(create_on_verified_service(
-        work, device, name, record, service, client,
+        work,
+        device,
+        name,
+        record,
+        service,
+        client,
+        write_epoch,
     ));
     match task.await {
         Ok(response) => response,
@@ -909,6 +1040,7 @@ async fn create_on_verified_service(
     mut record: CreateRecord,
     service: crate::services::opencode_native::types::ServiceDescriptor,
     client: crate::services::opencode_native::client::NativeClient,
+    write_epoch: u64,
 ) -> Response {
     use crate::services::opencode_native::projection::segment;
     use std::path::Path;
@@ -996,7 +1128,9 @@ async fn create_on_verified_service(
     record.window = CreateWindow::Created;
     let saved = save_created_receipt(&st, &device, &before, &record);
     match saved {
-        Ok(true) => proceed_created_window(st, device, name, record, service, client).await,
+        Ok(true) => {
+            proceed_created_window(st, device, name, record, service, client, write_epoch).await
+        }
         Ok(false) => match find_create_record(&st, &device, &record.request_id) {
             Ok(Some(current))
                 if current.session_id == record.session_id
@@ -1004,7 +1138,8 @@ async fn create_on_verified_service(
                     && current.window == CreateWindow::Created
                     && !current.window_attempted =>
             {
-                proceed_created_window(st, device, name, current, service, client).await
+                proceed_created_window(st, device, name, current, service, client, write_epoch)
+                    .await
             }
             Ok(Some(current)) => create_response(StatusCode::OK, &current),
             Ok(None) => create_not_found(),
@@ -1128,6 +1263,7 @@ async fn proceed_created_window(
     mut record: CreateRecord,
     service: crate::services::opencode_native::types::ServiceDescriptor,
     client: crate::services::opencode_native::client::NativeClient,
+    write_epoch: u64,
 ) -> Response {
     use crate::inject::restore_pending::{self, RestoreFlow};
     let session = created_session(
@@ -1300,6 +1436,7 @@ async fn proceed_created_window(
             &target,
             &service,
             &mut record,
+            write_epoch,
         )
         .await;
     }
@@ -1374,6 +1511,7 @@ pub async fn native_create_recover(
         Ok(None) => return create_not_found(),
         Err(err) => return native_error_response(&err),
     };
+    let write_epoch = remote_write_epoch(&st);
     if record.window == CreateWindow::Blocked || (req.verify_only && record.has_verified_creation())
     {
         return create_response(StatusCode::OK, &record);
@@ -1459,9 +1597,13 @@ pub async fn native_create_recover(
             Err(err) => return native_error_response(&err),
         }
     }
-    proceed_created_window(st, device, name, record, service, client).await
+    proceed_created_window(st, device, name, record, service, client, write_epoch).await
 }
 
+#[allow(
+    clippy::too_many_arguments,
+    reason = "授权、目标和事务锚点独立传入，避免在校验前丢失或混用。"
+)]
 async fn send_created_first_sentence(
     st: &RemoteState,
     device: &str,
@@ -1470,6 +1612,7 @@ async fn send_created_first_sentence(
     target: &crate::services::opencode_native::types::NativeTarget,
     service: &crate::services::opencode_native::types::ServiceDescriptor,
     record: &mut CreateRecord,
+    write_epoch: u64,
 ) {
     use crate::services::opencode_native::types::{DeliveryKind, NativeOperation, SendPayload};
     let hub = &st.opencode_native;
@@ -1481,6 +1624,7 @@ async fn send_created_first_sentence(
         Ok(view) => Ok(view),
         Err(err) if err.code == action_codes::NOT_FOUND => {
             async {
+                require_remote_write_epoch(st, write_epoch)?;
                 let window = crate::inject::restore_pending::created_window_identity(
                     session,
                     hub,
@@ -1561,6 +1705,19 @@ pub async fn native_route_native(
     headers: HeaderMap,
     body: Result<Json<RouteNativeReq>, axum::extract::rejection::JsonRejection>,
 ) -> Response {
+    if !crate::services::opencode_native::policy::remote_enabled(&st.store) {
+        if device_identity(&st, &headers).is_none() {
+            return forbidden_defense();
+        }
+        return native_error_response(&crate::services::opencode_native::policy::remote_disabled());
+    }
+    // Windows 显式重选走逐窗路由表（`opencode_windows_window_routes`），与单槽
+    // `opencode_actions` 路由完全隔离。分支常量恒真只用于让两侧实现保持编译，
+    // 避免同文件两套链路互相把对方变成死代码；非 Windows 构建不定义该常量。
+    #[cfg(windows)]
+    if WINDOWS_PER_WINDOW_RESELECT {
+        return windows_native_route_native(st, headers, body).await;
+    }
     // J5（重选链总耗时）：handler 级单行结构化日志——健康链基线与慢链观测共用
     // （IG-f2 >90s 慢链观测归档；分段拆分需 projection 重构，属后续批申报）。
     let _j5 = J5TimingGuard("route_native", std::time::Instant::now());
@@ -1572,6 +1729,8 @@ pub async fn native_route_native(
     if sid.is_empty() {
         return bad_request();
     }
+    // 非 Windows 单槽链路没有逐窗路由，windowIdentity 仅由 Windows 分支消费。
+    let _ = req.window_identity.as_deref();
     let Some(request_id) = req.request_id.clone() else {
         return execute_native_reselect(&st, &headers, req, None).await;
     };
@@ -1623,6 +1782,9 @@ pub async fn native_route_native(
 pub struct ReselectStatusReq {
     session_id: String,
     request_id: String,
+    /// Windows 逐窗重选的窗口身份（可选；缺省时仅在收据唯一命中时成立）。
+    #[serde(default)]
+    window_identity: Option<String>,
 }
 
 pub async fn native_reselect_status(
@@ -1630,12 +1792,20 @@ pub async fn native_reselect_status(
     headers: HeaderMap,
     Query(req): Query<ReselectStatusReq>,
 ) -> Response {
+    // Windows 收据按 `(device, session, window_identity, request)` 持久化；状态查询
+    // 只读收据与路由行，绝不重放确认或改写路由（零重复切换）。
+    #[cfg(windows)]
+    if WINDOWS_PER_WINDOW_RESELECT {
+        return windows_native_reselect_status(st, headers, req).await;
+    }
     let Some((device, _)) = device_identity(&st, &headers) else {
         return forbidden_defense();
     };
     if !valid_create_request_id(&req.request_id) || req.session_id.trim().is_empty() {
         return bad_request();
     }
+    // 非 Windows 单槽收据不按窗口隔离，windowIdentity 仅由 Windows 分支消费。
+    let _ = req.window_identity.as_deref();
     read_native_reselect(&st, &device, &req.session_id, &req.request_id)
 }
 
@@ -1670,6 +1840,1256 @@ fn read_native_reselect(st: &RemoteState, device: &str, session: &str, request: 
         Ok(None) => create_not_found(),
         Err(err) => native_error_response(&create_store_error(err)),
     }
+}
+
+/// Windows 逐窗重选三链路的分派常量。
+///
+/// 恒真只用于让单槽实现保持编译（非 Windows 仍走 `opencode_actions` 路由），
+/// 避免同一文件里两套链路把对方变成死代码；非 Windows 构建不定义该常量。
+#[cfg(windows)]
+const WINDOWS_PER_WINDOW_RESELECT: bool = true;
+
+/// 候选预览凭据有效期：与单槽预览同一量级（60s，够看完目录摘要再确认）。
+#[cfg(windows)]
+const WINDOWS_RESELECT_PREVIEW_TTL_MS: i64 = 60_000;
+
+/// 进程内候选凭据上限：预览只是短时意图，超界按最早到期淘汰，不扩大状态面。
+#[cfg(windows)]
+const WINDOWS_RESELECT_PIN_CAPACITY: usize = 256;
+
+/// 一次预览固定的候选（逐窗路由表的完整候选事实 + 预览目标绑定）。
+///
+/// 这些字段**只来自同一次已核验的只读投影与登记发现链**：窗口键来自观察注册表，
+/// 服务代际/目录/地址/projectID 来自已发布目标 + 认证读，绝不从旧路由行或裸 SID
+/// 反推。确认时重跑同一组装并要求逐字段相等，候选变化即拒绝。
+#[cfg(windows)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct WindowsReselectCandidate {
+    key: crate::database::dao::opencode_windows_window_routes::RouteKey,
+    window_started_at_ms: i64,
+    service_id: String,
+    runtime_pid: i64,
+    runtime_started_at_ms: i64,
+    service_creation: i64,
+    directory: String,
+    normalized_address: Option<String>,
+    location: String,
+    project_id: Option<String>,
+    binding_token: String,
+    /// 预览时该窗既有路由行的版本；`None` = 本窗尚无持久路由行（首次插入）。
+    original_route_version: Option<i64>,
+}
+
+#[cfg(windows)]
+impl WindowsReselectCandidate {
+    fn next_route_version(&self) -> i64 {
+        self.original_route_version.map_or(1, |version| version + 1)
+    }
+
+    fn route_candidate(
+        &self,
+        project_id: String,
+        normalized_address: String,
+        now: i64,
+    ) -> crate::database::dao::opencode_windows_window_routes::RouteCandidate {
+        crate::database::dao::opencode_windows_window_routes::RouteCandidate {
+            window_started_at_ms: self.window_started_at_ms,
+            anchor_route_version: self.original_route_version.unwrap_or(1),
+            service_id: self.service_id.clone(),
+            runtime_pid: self.runtime_pid,
+            runtime_started_at_ms: self.runtime_started_at_ms,
+            service_creation: self.service_creation,
+            directory: self.directory.clone(),
+            normalized_address,
+            location: self.location.clone(),
+            project_id: Some(project_id),
+            route_state: "active".to_owned(),
+            expected_version: None,
+            now,
+        }
+    }
+}
+
+/// 进程内预览凭据：只被同一设备、同一会话、同一窗口身份的确认消费。
+#[cfg(windows)]
+#[derive(Clone)]
+struct WindowsReselectPin {
+    device_id: String,
+    session_id: String,
+    candidate: WindowsReselectCandidate,
+    expires_at: std::time::Instant,
+}
+
+#[cfg(windows)]
+fn windows_reselect_pins() -> &'static std::sync::Mutex<HashMap<String, WindowsReselectPin>> {
+    static PINS: std::sync::OnceLock<std::sync::Mutex<HashMap<String, WindowsReselectPin>>> =
+        std::sync::OnceLock::new();
+    PINS.get_or_init(|| std::sync::Mutex::new(HashMap::new()))
+}
+
+#[cfg(windows)]
+fn issue_windows_reselect_pin(pin: WindowsReselectPin) -> String {
+    let mut bytes = [0u8; 16];
+    rand::fill(&mut bytes);
+    let token = bytes
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect::<String>();
+    let mut pins = windows_reselect_pins()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let now = std::time::Instant::now();
+    pins.retain(|_, pin| pin.expires_at > now);
+    if pins.len() >= WINDOWS_RESELECT_PIN_CAPACITY {
+        if let Some(oldest) = pins
+            .iter()
+            .min_by_key(|(_, pin)| pin.expires_at)
+            .map(|(token, _)| token.clone())
+        {
+            pins.remove(&oldest);
+        }
+    }
+    pins.insert(token.clone(), pin);
+    token
+}
+
+#[cfg(windows)]
+#[allow(
+    clippy::result_large_err,
+    reason = "保留 Axum 错误响应的状态、头与正文，由调用方原样返回。"
+)]
+fn windows_reselect_pin(
+    token: &str,
+    device: &str,
+    session: &str,
+) -> Result<WindowsReselectPin, Response> {
+    let mut pins = windows_reselect_pins()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let now = std::time::Instant::now();
+    pins.retain(|_, pin| pin.expires_at > now);
+    let Some(pin) = pins.get(token) else {
+        return Err(native_error_response(&NativeError::new(
+            codes::OC_BINDING_STALE,
+            "the previewed native candidate is missing or expired",
+        )));
+    };
+    if pin.device_id != device || pin.session_id != session {
+        return Err(native_error_response(&NativeError::new(
+            codes::OC_BINDING_STALE,
+            "the previewed native candidate belongs to another device or session",
+        )));
+    }
+    Ok(pin.clone())
+}
+
+/// 设备复核三态（与 `/view` 同口径）：仅真实无效返回 403，锁忙/查询失败返回 503
+/// `OC_READ_BUSY`——只读请求不能把 SQLite 忙误折成撤权。
+#[cfg(windows)]
+fn windows_read_device_rejection(st: &RemoteState, device: &str) -> Option<Response> {
+    match st.store.try_with(|conn| {
+        super::pairing::device_valid_checked(conn, device, chrono::Utc::now().timestamp_millis())
+    }) {
+        Some(Ok(true)) => None,
+        Some(Ok(false)) => Some(forbidden_defense()),
+        Some(Err(_)) | None => Some(native_error_response(&NativeError::new(
+            codes::OC_READ_BUSY,
+            "native read delivery is busy",
+        ))),
+    }
+}
+
+/// 显式重选被未决动作挡住时的统一回执（与单槽链路同码同文案分流）。
+///
+/// 本回执只分流文案（旧队列 vs 原生动作），不列出未决 id；按窗过滤由调用方的
+/// `unresolved_for_window_conn` 屏障完成——兄弟窗的未决行不会走到这里。
+#[cfg(windows)]
+fn windows_reselect_pending_response(st: &RemoteState, session: &str) -> Response {
+    let legacy_pending = st
+        .store
+        .with(|conn| {
+            crate::database::dao::inject_queue::count_opencode_pending_for_session_conn(
+                conn, session,
+            )
+        })
+        .unwrap_or(0)
+        > 0;
+    let reason = if legacy_pending {
+        OC_ROUTE_HELD_LEGACY_REASON
+    } else {
+        OC_ROUTE_HELD_NATIVE_ACTION_REASON
+    };
+    json_error(
+        StatusCode::CONFLICT,
+        OC_ROUTE_CHANGED,
+        OC_ROUTE_CHANGED,
+        reason,
+    )
+}
+
+/// 选中窗口的完整键 + 观察事实（逐窗重选的唯一窗口身份来源）。
+#[cfg(windows)]
+#[derive(Clone)]
+struct WindowsReselectWindowContext {
+    window_identity: String,
+    window_started_at_ms: i64,
+    key: crate::database::dao::opencode_windows_window_routes::RouteKey,
+}
+
+/// 解析并校验窗口身份：未给身份时只接受会话当前唯一窗；给了身份必须是当前观察
+/// 里的唯一匹配。窗口键 = 观察插件 boot + 进程创建代际 + pid + 进程启动时刻哈希，
+/// 缺任一证即拒绝（不用 SID 或扫描卡顶替）。
+#[cfg(windows)]
+#[allow(
+    clippy::result_large_err,
+    reason = "保留 Axum 错误响应的状态、头与正文，由调用方原样返回。"
+)]
+fn windows_reselect_window_context(
+    st: &Arc<RemoteState>,
+    session_id: &str,
+    identity: Option<&str>,
+) -> Result<WindowsReselectWindowContext, Response> {
+    let opened = st.opencode_native.windows_opened_sessions(Some(session_id));
+    let mut matches = opened
+        .into_iter()
+        .filter(|window| identity.is_none_or(|identity| window.identity == identity));
+    let Some(window) = matches.next() else {
+        return Err(native_error_response(&NativeError::new(
+            codes::OC_BINDING_STALE,
+            "native window identity is no longer current",
+        )));
+    };
+    if matches.next().is_some() {
+        return Err(native_error_response(&NativeError::new(
+            codes::OC_RUNTIME_UNVERIFIED,
+            "multiple current OpenCode windows require an explicit selection",
+        )));
+    }
+    let Some(boot) = window.boot.clone().filter(|boot| !boot.trim().is_empty()) else {
+        return Err(native_error_response(&NativeError::new(
+            codes::OC_RUNTIME_UNVERIFIED,
+            "the selected window boot generation is unavailable",
+        )));
+    };
+    let creation = i64::try_from(window.process_creation).map_err(|_| {
+        native_error_response(&NativeError::new(
+            codes::OC_RUNTIME_UNVERIFIED,
+            "the selected window creation identity is invalid",
+        ))
+    })?;
+    if window.pid == 0 || creation <= 0 {
+        return Err(native_error_response(&NativeError::new(
+            codes::OC_RUNTIME_UNVERIFIED,
+            "the selected window process identity is unavailable",
+        )));
+    }
+    let Some(locked) =
+        crate::monitor::opencode_observation::fresh_opened_window_for_pid(session_id, window.pid)
+    else {
+        return Err(native_error_response(&NativeError::new(
+            codes::OC_RUNTIME_UNVERIFIED,
+            "the selected window is no longer a fresh observed target",
+        )));
+    };
+    if locked.boot.as_deref() != Some(boot.as_str())
+        || locked.started_at_ms <= 0
+        || crate::monitor::opencode_observation::windows_window_key(
+            &locked,
+            window.process_creation,
+        ) != window.identity
+    {
+        return Err(native_error_response(&NativeError::new(
+            codes::OC_RUNTIME_UNVERIFIED,
+            "the selected window generation changed",
+        )));
+    }
+    let key = crate::database::dao::opencode_windows_window_routes::RouteKey {
+        session_id: session_id.to_owned(),
+        window_identity: window.identity.clone(),
+        window_pid: i64::from(window.pid),
+        window_creation: creation,
+        window_boot: boot,
+    };
+    Ok(WindowsReselectWindowContext {
+        window_identity: window.identity,
+        window_started_at_ms: locked.started_at_ms,
+        key,
+    })
+}
+
+#[cfg(windows)]
+#[allow(
+    clippy::result_large_err,
+    reason = "保留 Axum 错误响应的状态、头与正文，由调用方原样返回。"
+)]
+fn windows_reselect_session(
+    st: &Arc<RemoteState>,
+    session_id: &str,
+    identity: &str,
+) -> Result<Session, Response> {
+    super::api::find_opencode_window_session(st, session_id, identity).ok_or_else(|| {
+        native_error_response(&NativeError::new(
+            codes::OC_BINDING_STALE,
+            "native window identity is no longer current",
+        ))
+    })
+}
+
+/// 登记服务端点的回环 socket 地址（逐窗路由行的 `normalized_address`）。
+///
+/// 只接受字面回环 IP：`localhost` 无法证明对端是 `127.0.0.1` 还是 `::1`，猜一个
+/// 会让重选写出一条永远不匹配的路由行——宁可 fail closed，交给后续批次补证。
+#[cfg(windows)]
+fn windows_reselect_loopback_address(endpoint: &reqwest::Url) -> Option<std::net::SocketAddr> {
+    if endpoint.scheme() != "http" {
+        return None;
+    }
+    let host = endpoint.host_str()?;
+    let ip: std::net::IpAddr = host.trim_matches(['[', ']']).parse().ok()?;
+    ip.is_loopback()
+        .then(|| std::net::SocketAddr::new(ip, endpoint.port_or_known_default().unwrap_or(80)))
+}
+
+/// Windows 候选组装：纯只读投影（窗口/服务/会话强互证，零发布、零凭据登记）+
+/// 登记发现链（认证读回 projectID/目录/版本）。
+///
+/// 预览与确认都跑本函数；确认要求结果与预览逐字段相等——候选（窗口键、服务代际、
+/// 目录、地址、projectID、绑定）任一变化都拒绝，绝不写一条"看起来像"的路由行。
+/// 候选令牌与 `/view` 下发的令牌同源（同一窗口 scope）；预览不发布读取快照、
+/// 不认领路由、不改路由行，确认只做逐窗路由行 CAS（见 `windows_execute_reselect`）。
+#[cfg(windows)]
+#[allow(
+    clippy::result_large_err,
+    reason = "保留 Axum 错误响应的状态、头与正文，由调用方原样返回。"
+)]
+async fn windows_reselect_candidate(
+    st: &Arc<RemoteState>,
+    device: &str,
+    session: &Session,
+    context: &WindowsReselectWindowContext,
+) -> Result<WindowsReselectCandidate, Response> {
+    let projection = st
+        .opencode_native
+        .windows_preview_readonly_projection(session, Some(&context.window_identity), Some(device))
+        .await
+        .map_err(|error| native_error_response(&error))?;
+    // 独立的当前实际归属证明：唯一选中窗 + TUI/服务双方创建代际互证。摘要缺席
+    // 或未证一律拒绝（观察参数、旧路由行与裸 SID 都不能补造候选）。
+    let Some(evidence) = projection.evidence else {
+        return Err(native_error_response(&NativeError::new(
+            codes::OC_INSTANCE_OWNERSHIP_UNVERIFIED,
+            "the selected window ownership is unverified",
+        )));
+    };
+    if evidence.ownership != "verified" {
+        return Err(native_error_response(&NativeError::new(
+            codes::OC_INSTANCE_OWNERSHIP_UNVERIFIED,
+            "the selected window ownership is unverified",
+        )));
+    }
+    // 目标只能来自本次纯只读投影（与 `/view` 同一次窗口/服务/目录核验），不再从
+    // 已发布缓存反查——预览全程零发布、零凭据登记。
+    let target = projection.target;
+    if target.session_id != session.id {
+        return Err(native_error_response(&NativeError::new(
+            codes::OC_RESPONSE_INVALID,
+            "the readonly native projection does not match its session",
+        )));
+    }
+    let directory = target.directory.to_string_lossy().into_owned();
+    // 逐窗路由行的 location 与 `/view` 路由裁决同源：本次投影实际采用的原生目录串。
+    let location = projection.location;
+    if location.trim().is_empty() {
+        return Err(native_error_response(&NativeError::new(
+            codes::OC_DIRECTORY_MISMATCH,
+            "native session directory is unresolved",
+        )));
+    }
+    let mut scoped = session.clone();
+    // 登记服务（托管 A）：认证读同一服务，回读本次会话的 projectID 与原生目录；
+    // 认证读目标必须就是本次只读投影的目标（服务代际/目录/会话全等 + 同一窗口
+    // scope 的绑定令牌）。
+    //
+    // 独立 B1 服务没有登记凭据可认证读取：预览按已核验投影固定候选（目标/目录/
+    // 绑定都成立），但 projectID 与对端地址无法证明——确认阶段 fail closed 且零
+    // 路由写（本批生产准入仅托管 A，B1 不参与重选确认）。
+    let (project_id, normalized_address) = if evidence.service_topology == "registered"
+        && evidence.launch_form.as_deref() == Some("managed")
+    {
+        // 登记发现链：只接受托管 A（无 `--server` 的普通窗口）。
+        let state_file = st.opencode_native.registration_file().to_path_buf();
+        let descriptor = tokio::task::spawn_blocking(move || {
+            crate::services::opencode_native::discover(
+                &crate::services::opencode_native::DiscoveryInput {
+                    state_file,
+                    home: std::path::PathBuf::new(),
+                },
+                &|path| {
+                    std::fs::read(path).map_err(|_| {
+                        NativeError::new(
+                            codes::OC_SERVICE_NOT_REGISTERED,
+                            "opencode background service is not registered",
+                        )
+                    })
+                },
+                &crate::monitor::opencode_observation::production_process_fact,
+            )
+        })
+        .await
+        .map_err(|_| internal())?
+        .map_err(|error| native_error_response(&error))?;
+        if descriptor.explicit || descriptor.runtime != target.runtime {
+            return Err(native_error_response(&NativeError::new(
+                codes::OC_INSTANCE_OWNERSHIP_UNVERIFIED,
+                "the selected window is not bound to the registered native service",
+            )));
+        }
+        // 认证读同一服务：`/api/info` + 原会话完成服务代际/会话 ID/目录三重核对，
+        // 并取回本次会话的 projectID（同目录可能生成不同 projectID，绝不沿用旧行）。
+        let client = crate::services::opencode_native::NativeClient::new(descriptor.clone())
+            .map_err(|error| native_error_response(&error))?;
+        let info = client
+            .read_json("/api/info", &[])
+            .await
+            .map_err(|error| native_error_response(&error))?;
+        let sid_segment = crate::services::opencode_native::projection::segment(&session.id)
+            .map_err(|error| native_error_response(&error))?;
+        let native = client
+            .read_json(&format!("/api/session/{sid_segment}"), &[])
+            .await
+            .map_err(|error| native_error_response(&error))?;
+        let native_root = native
+            .get("data")
+            .filter(|value| value.is_object())
+            .unwrap_or(&native);
+        if scoped.project_path.trim().is_empty() {
+            let location = native_root
+                .pointer("/location/directory")
+                .and_then(|value| value.as_str())
+                .filter(|value| !value.trim().is_empty())
+                .ok_or_else(|| {
+                    native_error_response(&NativeError::new(
+                        codes::OC_DIRECTORY_MISMATCH,
+                        "native session directory is unresolved",
+                    ))
+                })?;
+            scoped.project_path = location.to_owned();
+        }
+        let bound =
+            crate::services::opencode_native::bind_session(&scoped, &descriptor, &info, &native)
+                .map_err(|error| native_error_response(&error))?;
+        // 令牌核对必须用**本次只读投影的同一窗口 scope** 复算：Windows `/view` 下发的
+        // binding_token 恒含窗口作用域（窗口 pid/创建代际/boot/服务创建代际/revision
+        // + location + projectID），不带 scope 的 `binding_token_for` 在 Windows
+        // 永远对不上，正常托管 A 会被误判成 OC_BINDING_STALE。
+        if bound != target
+            || st
+                .opencode_native
+                .windows_binding_token_for_scope(&bound, projection.scoped_binding.as_deref())
+                != projection.binding_token
+        {
+            return Err(native_error_response(&NativeError::new(
+                codes::OC_BINDING_STALE,
+                "the previewed native candidate changed",
+            )));
+        }
+        // projectID 是路由行与后续逐窗视图对齐的必需事实，但预览允许先固定候选
+        //（老版本/夹具可能不返回）；确认阶段缺它时 fail closed，绝不写一条对不上
+        // 的逐窗路由行。
+        let project_id = native_root
+            .get("projectID")
+            .and_then(|value| value.as_str())
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_owned);
+        let address = windows_reselect_loopback_address(&descriptor.endpoint)
+            .ok_or_else(|| {
+                native_error_response(&NativeError::new(
+                    codes::OC_INSTANCE_OWNERSHIP_UNVERIFIED,
+                    "the registered native endpoint is not a plain loopback address",
+                ))
+            })?
+            .to_string();
+        (project_id, Some(address))
+    } else {
+        (None, None)
+    };
+    let service_creation = crate::services::opencode_native::process_creation(target.runtime.pid)
+        .and_then(|creation| i64::try_from(creation).ok())
+        .filter(|creation| *creation > 0)
+        .ok_or_else(|| {
+            native_error_response(&NativeError::new(
+                codes::OC_RUNTIME_UNVERIFIED,
+                "native service process identity is unavailable",
+            ))
+        })?;
+    let key = context.key.clone();
+    let route_row = st
+        .store
+        .with(|conn| {
+            crate::database::dao::opencode_windows_window_routes::get_window_route(conn, &key)
+        })
+        .map_err(|error| native_error_response(&create_store_error(error)))?;
+    Ok(WindowsReselectCandidate {
+        key,
+        window_started_at_ms: context.window_started_at_ms,
+        service_id: target.runtime.service_id.clone(),
+        runtime_pid: i64::from(target.runtime.pid),
+        runtime_started_at_ms: target.runtime.started_at_ms,
+        service_creation,
+        directory,
+        normalized_address,
+        location,
+        project_id,
+        binding_token: projection.binding_token,
+        original_route_version: route_row.map(|row| row.route_version),
+    })
+}
+
+#[cfg(windows)]
+#[allow(
+    clippy::result_large_err,
+    reason = "保留 Axum 错误响应的状态、头与正文，由调用方原样返回。"
+)]
+fn windows_reserve_reselection(
+    st: &RemoteState,
+    device: &str,
+    request: &str,
+    candidate: &WindowsReselectCandidate,
+) -> Result<bool, Response> {
+    // 只有已登记、已完成认证读的候选才能持久化路由行：projectID 与真实对端地址
+    // 是路由行与后续逐窗视图的一致性前提，独立 B1 形态在本批确认阶段 fail closed。
+    let (Some(project_id), Some(normalized_address)) = (
+        candidate.project_id.clone(),
+        candidate.normalized_address.clone(),
+    ) else {
+        return Err(native_error_response(&NativeError::new(
+            codes::OC_INSTANCE_OWNERSHIP_UNVERIFIED,
+            "only a verified registered native target can persist a window route",
+        )));
+    };
+    let facts = crate::database::dao::opencode_windows_window_routes::ReselectionCandidate {
+        service_id: candidate.service_id.clone(),
+        runtime_pid: candidate.runtime_pid,
+        runtime_started_at_ms: candidate.runtime_started_at_ms,
+        service_creation: candidate.service_creation,
+        directory: candidate.directory.clone(),
+        normalized_address,
+        location: candidate.location.clone(),
+        project_id: Some(project_id),
+        candidate_route_version: candidate.next_route_version(),
+        original_route_version: candidate.original_route_version.unwrap_or(0),
+        now: chrono::Utc::now().timestamp_millis(),
+    };
+    let key = candidate.key.clone();
+    st.store
+        .with(|conn| {
+            let tx = conn.unchecked_transaction()?;
+            let reserved =
+                crate::database::dao::opencode_windows_window_routes::reserve_reselection(
+                    &tx, device, &key, request, &facts,
+                )?;
+            if reserved {
+                tx.commit()?;
+            } else {
+                tx.rollback()?;
+            }
+            Ok(reserved)
+        })
+        .map_err(|error| native_error_response(&create_store_error(error)))
+}
+
+#[cfg(windows)]
+fn windows_finish_reselection(
+    st: &RemoteState,
+    device: &str,
+    key: &crate::database::dao::opencode_windows_window_routes::RouteKey,
+    request: &str,
+    state: &str,
+    result: Option<&str>,
+) {
+    if let Err(error) = st.store.with(|conn| {
+        let tx = conn.unchecked_transaction()?;
+        let finished = crate::database::dao::opencode_windows_window_routes::finish_reselection(
+            &tx,
+            device,
+            key,
+            request,
+            state,
+            result,
+            chrono::Utc::now().timestamp_millis(),
+        )?;
+        if finished {
+            tx.commit()
+        } else {
+            tx.rollback()
+        }
+    }) {
+        log::warn!("OpenCode 重选收据未能记账: {error}");
+    }
+}
+
+#[cfg(windows)]
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct WindowsReselectReceipt {
+    binding_token: String,
+    route_version: i64,
+    window: WindowsReselectReceiptWindow,
+}
+
+#[cfg(windows)]
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct WindowsReselectReceiptWindow {
+    pid: i64,
+    started_at_ms: i64,
+    boot: Option<String>,
+}
+
+#[cfg(windows)]
+fn windows_reselect_receipt_response(
+    st: &RemoteState,
+    record: &crate::database::dao::opencode_windows_window_routes::ReselectionRecord,
+) -> Response {
+    let session_id = record.key.session_id.as_str();
+    let request_id = record.request_id.as_str();
+    let window_identity = record.key.window_identity.as_str();
+    match record.state.as_str() {
+        "in_progress" => json_no_store(
+            StatusCode::OK,
+            serde_json::json!({
+                "sessionId": session_id, "requestId": request_id,
+                "state": "in_progress", "windowIdentity": window_identity,
+            }),
+        ),
+        "not_applied" => json_no_store(
+            StatusCode::OK,
+            serde_json::json!({
+                "sessionId": session_id, "requestId": request_id,
+                "state": "not_applied", "windowIdentity": window_identity,
+            }),
+        ),
+        "committed" => {
+            let Some(receipt) = record
+                .result
+                .as_deref()
+                .and_then(|raw| serde_json::from_str::<WindowsReselectReceipt>(raw).ok())
+            else {
+                return native_error_response(&NativeError::new(
+                    codes::OC_RESPONSE_INVALID,
+                    "the reselection receipt is unreadable",
+                ));
+            };
+            // 「当前」= 收据的候选与现存路由行逐字段全等（与逐窗视图同一判据）；
+            // 同 SID 其它窗的行与本收据无关，不参与判断。
+            let current = st
+                .store
+                .with(|conn| {
+                    crate::database::dao::opencode_windows_window_routes::get_window_route(
+                        conn,
+                        &record.key,
+                    )
+                })
+                .ok()
+                .flatten()
+                .is_some_and(|row| {
+                    let candidate = &row.candidate;
+                    row.route_version == receipt.route_version
+                        && candidate.route_state == "active"
+                        && candidate.window_started_at_ms == receipt.window.started_at_ms
+                        && candidate.service_id == record.candidate.service_id
+                        && candidate.runtime_pid == record.candidate.runtime_pid
+                        && candidate.runtime_started_at_ms == record.candidate.runtime_started_at_ms
+                        && candidate.service_creation == record.candidate.service_creation
+                        && std::path::Path::new(&candidate.directory)
+                            == std::path::Path::new(&record.candidate.directory)
+                        && candidate.normalized_address == record.candidate.normalized_address
+                        && candidate.location == record.candidate.location
+                        && candidate.project_id == record.candidate.project_id
+                });
+            json_no_store(
+                StatusCode::OK,
+                serde_json::json!({
+                    "sessionId": session_id, "requestId": request_id,
+                    "state": "committed", "current": current, "route": ROUTE_NATIVE,
+                    "routeVersion": receipt.route_version,
+                    "bindingToken": receipt.binding_token,
+                    "window": receipt.window,
+                    "windowIdentity": window_identity,
+                }),
+            )
+        }
+        _ => native_error_response(&NativeError::new(
+            codes::OC_RESPONSE_INVALID,
+            "the reselection receipt state is unreadable",
+        )),
+    }
+}
+
+/// 在途重选收据的收敛恢复（**只做 `not_applied`，绝不重放提交**）。
+///
+/// 读收据、按收据键复读路由、判 CAS、更新收据全部在**同一个 `BEGIN IMMEDIATE` 事务**
+/// 内完成，避免与并发的提交事务交错：
+/// * 路由版本仍等于收据的 `original_route_version`（original=0 表示**仍无**路由行）
+///   ⇒ 可证明那次 CAS 从未提交，把收据收尾为 `not_applied`；
+/// * 路由已推进或无法证明 ⇒ 保持 `in_progress`，不改收据；
+/// * 并发已把收据收尾 ⇒ 如实返回最新行，绝不重做切换或伪造 `committed`/`result`。
+///
+/// 返回 `None` 表示无需改动（路由已推进/无法证明）；`Some(record)` 为应当渲染的行。
+/// 全程不重发任何原生动作，也不写路由行。
+#[cfg(windows)]
+fn windows_recover_in_progress_receipt(
+    st: &RemoteState,
+    device: &str,
+    session_id: &str,
+    request: &str,
+    key: &crate::database::dao::opencode_windows_window_routes::RouteKey,
+) -> rusqlite::Result<Option<crate::database::dao::opencode_windows_window_routes::ReselectionRecord>>
+{
+    use crate::database::dao::opencode_windows_window_routes as routes;
+    let mut recovered = None;
+    st.store.with(|conn| -> rusqlite::Result<()> {
+        // BEGIN IMMEDIATE：锁忙在任何逻辑与任何写之前就返回，本次不碰账本。
+        let tx =
+            rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)?;
+        // 1) 同一事务内重读该 receipt 对应 key 的收据行。
+        let rows = routes::find_reselection_rows(
+            &tx,
+            device,
+            session_id,
+            Some(&key.window_identity),
+            request,
+        )?;
+        let Some(fresh) = rows.into_iter().next() else {
+            tx.rollback()?;
+            return Ok(());
+        };
+        if fresh.state != "in_progress" {
+            // 并发已收尾：如实返回最新行，绝不改写（不重做已提交切换）。
+            recovered = Some(fresh);
+            tx.rollback()?;
+            return Ok(());
+        }
+        // 2) 同一事务内重读该 key 的窗口路由行。
+        let route = routes::get_window_route(&tx, key)?;
+        let original = fresh.candidate.original_route_version;
+        // 3) CAS 证据：original=0 要求仍无行；否则要求版本仍等于 original。
+        let uncommitted = if original == 0 {
+            route.is_none()
+        } else {
+            route
+                .as_ref()
+                .is_some_and(|row| row.route_version == original)
+        };
+        if !uncommitted {
+            // 路由已推进或无法证明：保持 in_progress，不动收据，也不猜结果。
+            recovered = Some(fresh);
+            tx.rollback()?;
+            return Ok(());
+        }
+        // 4) 可证明 CAS 未提交：只落 not_applied，绝不重放、绝不伪造 committed/result。
+        let now = chrono::Utc::now().timestamp_millis();
+        let finished =
+            routes::finish_reselection(&tx, device, key, request, "not_applied", None, now)?;
+        tx.commit()?;
+        if finished {
+            let mut row = fresh;
+            row.state = "not_applied".to_owned();
+            row.result = None;
+            recovered = Some(row);
+        } else {
+            // 并发已收尾（理论上在本事务写锁内不会出现）：如实保留原行。
+            recovered = Some(fresh);
+        }
+        Ok(())
+    })?;
+    Ok(recovered)
+}
+
+#[cfg(windows)]
+fn windows_reselect_existing_receipt(
+    st: &Arc<RemoteState>,
+    device: &str,
+    session_id: &str,
+    identity: Option<&str>,
+    request: &str,
+) -> Response {
+    match st.store.with(|conn| {
+        crate::database::dao::opencode_windows_window_routes::find_reselection_rows(
+            conn, device, session_id, identity, request,
+        )
+    }) {
+        Ok(rows) if rows.is_empty() => create_not_found(),
+        Ok(rows) if rows.len() == 1 => {
+            let mut record = rows[0].clone();
+            if record.state == "in_progress" {
+                // 在途收据先尝试收敛恢复（仅 not_applied，绝不重放），用恢复后的行渲染。
+                // `windows_native_reselect_status` 复用本入口，因此同样获得恢复语义。
+                match windows_recover_in_progress_receipt(
+                    st.as_ref(),
+                    device,
+                    session_id,
+                    request,
+                    &record.key,
+                ) {
+                    Ok(Some(fresh)) => record = fresh,
+                    Ok(None) => {}
+                    Err(error) => return native_error_response(&create_store_error(error)),
+                }
+            }
+            windows_reselect_receipt_response(st.as_ref(), &record)
+        }
+        Ok(_) => json_error(
+            StatusCode::BAD_REQUEST,
+            "window_identity_required",
+            "window_identity_required",
+            "AMBIGUOUS_SESSION: 该重选请求同时匹配多个窗口，请携带 windowIdentity",
+        ),
+        Err(error) => native_error_response(&create_store_error(error)),
+    }
+}
+
+#[cfg(windows)]
+enum WindowsReselectCommit {
+    Committed(i64),
+    Disabled,
+    Pending,
+    Stale,
+}
+
+#[cfg(windows)]
+#[allow(
+    clippy::result_large_err,
+    reason = "保留 Axum 错误响应的状态、头与正文，由调用方原样返回。"
+)]
+async fn windows_execute_reselect(
+    st: &Arc<RemoteState>,
+    device: &str,
+    session_id: &str,
+    identity: Option<&str>,
+    pin: &WindowsReselectPin,
+    request: Option<&str>,
+) -> Result<i64, Response> {
+    let write_epoch = remote_write_epoch(st);
+    require_remote_write_epoch(st, write_epoch).map_err(|error| native_error_response(&error))?;
+    let window_identity = pin.candidate.key.window_identity.clone();
+    if identity.is_some_and(|identity| identity != window_identity) {
+        return Err(native_error_response(&NativeError::new(
+            codes::OC_BINDING_STALE,
+            "the previewed native candidate belongs to another window",
+        )));
+    }
+    let context = windows_reselect_window_context(st, session_id, Some(&window_identity))?;
+    if context.key != pin.candidate.key {
+        return Err(native_error_response(&NativeError::new(
+            codes::OC_BINDING_STALE,
+            "the selected native window changed",
+        )));
+    }
+    let session = windows_reselect_session(st, session_id, &window_identity)?;
+    let fresh = windows_reselect_candidate(st, device, &session, &context).await?;
+    if fresh != pin.candidate {
+        return Err(native_error_response(&NativeError::new(
+            codes::OC_BINDING_STALE,
+            "the previewed native candidate changed",
+        )));
+    }
+    let (Some(project_id), Some(normalized_address)) = (
+        pin.candidate.project_id.clone(),
+        pin.candidate.normalized_address.clone(),
+    ) else {
+        return Err(native_error_response(&NativeError::new(
+            codes::OC_INSTANCE_OWNERSHIP_UNVERIFIED,
+            "only a verified registered native target can persist a window route",
+        )));
+    };
+    if let Some(response) = windows_read_device_rejection(st.as_ref(), device) {
+        return Err(response);
+    }
+    // 收据 CAS 与路由 CAS 同一事务提交：候选在预览后变化、未决动作出现、或有并发
+    // 切换抢先提交时零写入（收据由调用方按 not_applied 收尾）。
+    let now = chrono::Utc::now().timestamp_millis();
+    let candidate = pin.candidate.clone();
+    let key = candidate.key.clone();
+    let device_owned = device.to_owned();
+    let request_owned = request.map(str::to_owned);
+    let outcome = st
+        .store
+        .with(move |conn| -> rusqlite::Result<WindowsReselectCommit> {
+            if !crate::services::opencode_native::policy::remote_enabled_conn(&st.store, conn)
+                || remote_write_epoch(st) != write_epoch
+            {
+                return Ok(WindowsReselectCommit::Disabled);
+            }
+            let tx = conn.unchecked_transaction()?;
+            // 同窗未决屏障：key 是候选新窗的 RouteKey，只挡属于该窗的未决动作；
+            // 同 SID 兄弟窗的行不参与（旧无窗证据行保守计入，口径见 DAO）。
+            if crate::database::dao::opencode_actions::unresolved_for_window_conn(
+                &tx,
+                &key.session_id,
+                &key.window_identity,
+            )? > 0
+            {
+                tx.rollback()?;
+                return Ok(WindowsReselectCommit::Pending);
+            }
+            let current = crate::database::dao::opencode_windows_window_routes::get_window_route(
+                &tx, &key,
+            )?;
+            if current.as_ref().map(|row| row.route_version) != candidate.original_route_version {
+                tx.rollback()?;
+                return Ok(WindowsReselectCommit::Stale);
+            }
+            let route_candidate = candidate.route_candidate(project_id, normalized_address, now);
+            let changed = match candidate.original_route_version {
+                Some(version) => {
+                    crate::database::dao::opencode_windows_window_routes::update_window_route_candidate_cas(
+                        &tx, &key, version, &route_candidate,
+                    )?
+                }
+                None => {
+                    crate::database::dao::opencode_windows_window_routes::create_window_route_if_absent(
+                        &tx, &key, &route_candidate,
+                    )?
+                }
+            };
+            if !changed {
+                tx.rollback()?;
+                return Ok(WindowsReselectCommit::Stale);
+            }
+            let Some(new_version) =
+                crate::database::dao::opencode_windows_window_routes::get_window_route(&tx, &key)?
+                    .map(|row| row.route_version)
+                    .filter(|version| *version > 0)
+            else {
+                tx.rollback()?;
+                return Ok(WindowsReselectCommit::Stale);
+            };
+            if let Some(request) = request_owned.as_deref() {
+                let receipt = serde_json::json!({
+                    "bindingToken": candidate.binding_token.as_str(),
+                    "routeVersion": new_version,
+                    "window": {
+                        "pid": candidate.key.window_pid,
+                        "startedAtMs": candidate.window_started_at_ms,
+                        "boot": candidate.key.window_boot.as_str(),
+                    },
+                })
+                .to_string();
+                if !crate::database::dao::opencode_windows_window_routes::finish_reselection(
+                    &tx,
+                    &device_owned,
+                    &key,
+                    request,
+                    "committed",
+                    Some(&receipt),
+                    now,
+                )? {
+                    tx.rollback()?;
+                    return Ok(WindowsReselectCommit::Stale);
+                }
+            }
+            tx.commit()?;
+            Ok(WindowsReselectCommit::Committed(new_version))
+        })
+        .map_err(|error| native_error_response(&create_store_error(error)))?;
+    match outcome {
+        WindowsReselectCommit::Committed(version) => {
+            // 确认不是预览：路由 CAS 已提交后，再按**所选窗口**走正式 `/view`
+            // 发布与本地队列凭据登记，让客户端用候选令牌直接读回（不再冷发现）。
+            // 发布失败不回滚已提交的路由：路由变更已成立，客户端按回执/绑定失效
+            // 恢复；失败路径（Pending/Stale）不会走到这里，保持零发布。
+            match st
+                .opencode_native
+                .windows_readonly_view_with_evidence(
+                    &session,
+                    None,
+                    Some(&window_identity),
+                    Some(device),
+                )
+                .await
+            {
+                Ok((view, _, _)) if view.binding_token == pin.candidate.binding_token => {}
+                Ok(_) => log::warn!("OpenCode 重选后发布返回了不同绑定（客户端将按绑定失效恢复）"),
+                Err(error) => {
+                    log::warn!("OpenCode 重选后发布未完成: {}", error.code);
+                }
+            }
+            Ok(version)
+        }
+        WindowsReselectCommit::Disabled => Err(native_error_response(
+            &crate::services::opencode_native::policy::remote_disabled(),
+        )),
+        WindowsReselectCommit::Pending => {
+            Err(windows_reselect_pending_response(st.as_ref(), session_id))
+        }
+        WindowsReselectCommit::Stale => Err(native_error_response(&NativeError::new(
+            codes::OC_BINDING_STALE,
+            "the selected native route changed",
+        ))),
+    }
+}
+
+#[cfg(windows)]
+async fn windows_native_route_native(
+    st: Arc<RemoteState>,
+    headers: HeaderMap,
+    body: Result<Json<RouteNativeReq>, axum::extract::rejection::JsonRejection>,
+) -> Response {
+    let _j5 = J5TimingGuard("route_native", std::time::Instant::now());
+    let Json(req) = match body {
+        Ok(value) => value,
+        Err(_) => return bad_request(),
+    };
+    let session_id = req.session_id.trim().to_owned();
+    if session_id.is_empty() {
+        return bad_request();
+    }
+    let Some((device, _)) = device_identity(&st, &headers) else {
+        return forbidden_defense();
+    };
+    if let Some(response) = windows_read_device_rejection(st.as_ref(), &device) {
+        return response;
+    }
+    let identity = req
+        .window_identity
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+    // 候选确认必须携带预览凭据：版本 CAS 只能证旧行未变，不能固定「用户看到的
+    // 候选」——缺 previewToken 的显式选择一律拒绝，绝不回落到"发现谁就登记谁"。
+    let Some(candidate_token) = req
+        .candidate_token
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    else {
+        return json_error(
+            StatusCode::BAD_REQUEST,
+            "candidate_required",
+            "candidate_required",
+            "重新进入原生必须先候选预览，并在确认时携带 previewToken",
+        );
+    };
+    let pin = match windows_reselect_pin(candidate_token, &device, &session_id) {
+        Ok(pin) => pin,
+        Err(response) => return response,
+    };
+    if identity.is_some_and(|identity| identity != pin.candidate.key.window_identity) {
+        return native_error_response(&NativeError::new(
+            codes::OC_BINDING_STALE,
+            "the previewed native candidate belongs to another window",
+        ));
+    }
+    // 版本 CAS 语义：确认必须锚定预览时看到的该窗路由版本；缺版本、版本不符或
+    // 预览时本无行却带了版本，一律按陈旧拒绝（零变更）。
+    if req.route_version != pin.candidate.original_route_version {
+        return native_error_response(&NativeError::new(
+            codes::OC_BINDING_STALE,
+            "the selected native route version changed",
+        ));
+    }
+    let request_id = match req.request_id.clone() {
+        Some(request) if !valid_create_request_id(&request) => return bad_request(),
+        request => request,
+    };
+    // 快速屏障：本窗未决动作存在时直接 409（不预留收据、不触碰任何路由行）；提交事务
+    // 内还会再核一次，防止检查后被新动作插入。按候选窗身份过滤：同 SID 兄弟窗的未决
+    // 动作不再误挡本窗重选（旧无窗证据行仍保守计入）。
+    let candidate_window_identity = pin.candidate.key.window_identity.as_str();
+    match st.store.with(|conn| {
+        crate::database::dao::opencode_actions::unresolved_for_window_conn(
+            conn,
+            &session_id,
+            candidate_window_identity,
+        )
+    }) {
+        Ok(0) => {}
+        Ok(_) => {
+            return windows_reselect_pending_response(st.as_ref(), &session_id);
+        }
+        Err(error) => return native_error_response(&create_store_error(error)),
+    }
+    let mut reserved = false;
+    if let Some(request) = request_id.as_deref() {
+        match windows_reserve_reselection(st.as_ref(), &device, request, &pin.candidate) {
+            Ok(true) => reserved = true,
+            Ok(false) => {
+                return windows_reselect_existing_receipt(
+                    &st,
+                    &device,
+                    &session_id,
+                    identity,
+                    request,
+                )
+            }
+            Err(response) => return response,
+        }
+    }
+    match windows_execute_reselect(
+        &st,
+        &device,
+        &session_id,
+        identity,
+        &pin,
+        request_id.as_deref(),
+    )
+    .await
+    {
+        Ok(version) => match request_id.as_deref() {
+            Some(request) => {
+                windows_reselect_existing_receipt(&st, &device, &session_id, identity, request)
+            }
+            None => json_no_store(
+                StatusCode::OK,
+                serde_json::json!({
+                    "sessionId": session_id,
+                    "route": ROUTE_NATIVE,
+                    "bindingToken": pin.candidate.binding_token,
+                    "routeVersion": version,
+                }),
+            ),
+        },
+        Err(response) => {
+            if reserved {
+                if let Some(request) = request_id.as_deref() {
+                    windows_finish_reselection(
+                        st.as_ref(),
+                        &device,
+                        &pin.candidate.key,
+                        request,
+                        "not_applied",
+                        None,
+                    );
+                }
+            }
+            response
+        }
+    }
+}
+
+#[cfg(windows)]
+async fn windows_native_route_preview(
+    st: Arc<RemoteState>,
+    headers: HeaderMap,
+    params: HashMap<String, String>,
+) -> Response {
+    let _j5 = J5TimingGuard("route_preview", std::time::Instant::now());
+    let Some(session_id) = params
+        .get("sessionId")
+        .or_else(|| params.get("session_id"))
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty())
+    else {
+        return bad_request();
+    };
+    let Some((device, _)) = device_identity(&st, &headers) else {
+        return forbidden_defense();
+    };
+    if let Some(response) = windows_read_device_rejection(st.as_ref(), &device) {
+        return response;
+    }
+    let identity = params
+        .get("windowIdentity")
+        .map(String::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+    let context = match windows_reselect_window_context(&st, &session_id, identity) {
+        Ok(context) => context,
+        Err(response) => return response,
+    };
+    let session = match windows_reselect_session(&st, &session_id, &context.window_identity) {
+        Ok(session) => session,
+        Err(response) => return response,
+    };
+    let candidate = match windows_reselect_candidate(&st, &device, &session, &context).await {
+        Ok(candidate) => candidate,
+        Err(response) => return response,
+    };
+    if let Some(response) = windows_read_device_rejection(st.as_ref(), &device) {
+        return response;
+    }
+    let previous_route = match st.store.with(|conn| {
+        crate::database::dao::opencode_windows_window_routes::get_window_route(conn, &context.key)
+    }) {
+        Ok(Some(row)) => {
+            let binding = u32::try_from(row.candidate.runtime_pid)
+                .ok()
+                .filter(|pid| *pid > 0)
+                .map(
+                    |pid| crate::services::opencode_native::types::NativeTarget {
+                        runtime: crate::services::opencode_native::types::RuntimeKey {
+                            service_id: row.candidate.service_id.clone(),
+                            pid,
+                            started_at_ms: row.candidate.runtime_started_at_ms,
+                        },
+                        session_id: context.key.session_id.clone(),
+                        directory: std::path::PathBuf::from(&row.candidate.directory),
+                    },
+                );
+            serde_json::json!({
+                "routeVersion": row.route_version,
+                // 旧绑定令牌只用于客户端识别「原目标」，绝不作为本次候选凭据；
+                // 旧行代际不符时如实为 null。
+                "bindingToken": binding
+                    .map(|target| st.opencode_native.binding_token_for(&target)),
+                "windowIdentity": context.key.window_identity,
+            })
+        }
+        Ok(None) => serde_json::Value::Null,
+        Err(error) => return native_error_response(&create_store_error(error)),
+    };
+    let expires_at_ms = chrono::Utc::now().timestamp_millis() + WINDOWS_RESELECT_PREVIEW_TTL_MS;
+    let preview_token = issue_windows_reselect_pin(WindowsReselectPin {
+        device_id: device.clone(),
+        session_id: session_id.clone(),
+        candidate: candidate.clone(),
+        expires_at: std::time::Instant::now()
+            + std::time::Duration::from_millis(WINDOWS_RESELECT_PREVIEW_TTL_MS as u64),
+    });
+    json_no_store(
+        StatusCode::OK,
+        serde_json::json!({
+            "sessionId": session_id,
+            "candidate": {
+                "sessionId": session_id,
+                "directory": candidate.directory,
+                "serviceId": candidate.service_id,
+                "pid": candidate.runtime_pid,
+                "startedAtMs": candidate.runtime_started_at_ms,
+                "bindingToken": candidate.binding_token,
+                "windowIdentity": context.key.window_identity,
+            },
+            "expiresAtMs": expires_at_ms,
+            "previewToken": preview_token,
+            "previousRoute": previous_route,
+        }),
+    )
+}
+
+#[cfg(windows)]
+async fn windows_native_reselect_status(
+    st: Arc<RemoteState>,
+    headers: HeaderMap,
+    req: ReselectStatusReq,
+) -> Response {
+    let Some((device, _)) = device_identity(&st, &headers) else {
+        return forbidden_defense();
+    };
+    let session_id = req.session_id.trim().to_owned();
+    if !valid_create_request_id(&req.request_id) || session_id.is_empty() {
+        return bad_request();
+    }
+    if let Some(response) = windows_read_device_rejection(st.as_ref(), &device) {
+        return response;
+    }
+    let identity = req
+        .window_identity
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+    windows_reselect_existing_receipt(&st, &device, &session_id, identity, &req.request_id)
 }
 
 async fn execute_native_reselect(
@@ -1772,6 +3192,12 @@ pub async fn native_route_preview(
     headers: HeaderMap,
     Query(params): Query<HashMap<String, String>>,
 ) -> Response {
+    // Windows 预览按 `windowIdentity` 逐窗固定候选（只读投影 + 登记发现链）；
+    // 不认领、不写业务表、不改路由行。
+    #[cfg(windows)]
+    if WINDOWS_PER_WINDOW_RESELECT {
+        return windows_native_route_preview(st, headers, params).await;
+    }
     // J5（重选链总耗时）：preview handler 级单行结构化日志（同上）。
     let _j5 = J5TimingGuard("route_preview", std::time::Instant::now());
     let Some(sid) = params
@@ -1839,6 +3265,36 @@ pub async fn native_agents(
         Ok(token) => token,
         Err(response) => return response,
     };
+    #[cfg(windows)]
+    {
+        let identity = params.get("windowIdentity").map(String::as_str);
+        let ctx = match resolve_windows_read_context(&st, &headers, &sid, identity).await {
+            Ok(ctx) => ctx,
+            Err(response) => return response,
+        };
+        let Some(token) = token else {
+            return bad_request();
+        };
+        let check_device = || windows_read_device_rejection(&st, &ctx.device_id);
+        if let Some(response) = check_device() {
+            return response;
+        }
+        let result = st
+            .opencode_native
+            .windows_readonly_agents(&ctx.session, token, &ctx.device_id)
+            .await;
+        if let Some(response) = check_device() {
+            return response;
+        }
+        match result {
+            Ok(view) => json_no_store(
+                StatusCode::OK,
+                serde_json::to_value(view).unwrap_or_else(|_| serde_json::json!({})),
+            ),
+            Err(error) => native_error_response(&error),
+        }
+    }
+    #[cfg(not(windows))]
     let mut ctx = match resolve_native_context_mode(
         &st,
         &headers,
@@ -1852,9 +3308,11 @@ pub async fn native_agents(
         Ok(ctx) => ctx,
         Err(resp) => return resp,
     };
+    #[cfg(not(windows))]
     if let Err(response) = check_expected_binding(&st, &mut ctx, token, true, false) {
         return response;
     }
+    #[cfg(not(windows))]
     match st
         .opencode_native
         .agent_view_pinned(&ctx.session, ctx.expected_target.as_ref())
@@ -1882,6 +3340,9 @@ pub async fn native_view(
     headers: HeaderMap,
     Query(params): Query<HashMap<String, String>>,
 ) -> Response {
+    #[cfg(windows)]
+    return windows_native_view(st, headers, params).await;
+    #[cfg(not(windows))]
     native_view_with(
         State(st),
         headers,
@@ -1889,6 +3350,258 @@ pub async fn native_view(
         native_platform_supported(),
     )
     .await
+}
+
+/// Windows 只读 SSE 握手内的设备复核三态：Current（可继续）/ Invalid（撤权或换代，
+/// 403 防御）/ Busy（设备库连接锁正忙，503 OC_READ_BUSY，不等锁）。
+#[cfg(windows)]
+enum DeviceReadState {
+    Current,
+    Invalid,
+    Busy,
+}
+
+/// 握手期设备复核必须无等待：用 `try_with` 而非阻塞的 `with`。锁忙是「稍后再试」，
+/// 不是撤权；伪装成 403 或在锁上排队都不符合受控语义。
+#[cfg(windows)]
+fn windows_handshake_device_state(st: &RemoteState, device_id: &str) -> DeviceReadState {
+    match st.store.try_with(|conn| {
+        super::pairing::device_valid_checked(conn, device_id, chrono::Utc::now().timestamp_millis())
+    }) {
+        Some(Ok(true)) => DeviceReadState::Current,
+        Some(Ok(false)) => DeviceReadState::Invalid,
+        // SQLite 忙 / I/O 失败不是撤权：三态里归 Busy（→ 503 OC_READ_BUSY）。
+        Some(Err(_)) | None => DeviceReadState::Busy,
+    }
+}
+
+/// 把三态复核结果转成响应；Invalid → 403，Busy → 503 OC_READ_BUSY。
+#[cfg(windows)]
+fn device_state_handshake_response(state: DeviceReadState) -> Option<Response> {
+    match state {
+        DeviceReadState::Current => None,
+        DeviceReadState::Invalid => Some(forbidden_defense()),
+        DeviceReadState::Busy => Some(native_error_response(&NativeError::new(
+            codes::OC_READ_BUSY,
+            "native read delivery is busy",
+        ))),
+    }
+}
+
+/// 逐窗只读入口共用的设备复核（三态单点）：真实无效 403，锁忙/查询失败 503
+/// `OC_READ_BUSY`。供 `/view` 之外的逐窗文件读取与本地队列视图复用——同一个判据
+/// 不在各 handler 里各写一份。
+#[cfg(windows)]
+pub(crate) fn windows_read_device_check(st: &RemoteState, device_id: &str) -> Option<Response> {
+    device_state_handshake_response(windows_handshake_device_state(st, device_id))
+}
+
+/// 逐窗只读分支的受控拒绝（409 `OC_RUNTIME_UNVERIFIED`）：解析出的窗口/会话归属
+/// 无法再由本次投影证明——不回退默认库或全局快照。
+#[cfg(windows)]
+pub(crate) fn windows_session_unverified_response() -> Response {
+    native_error_response(&NativeError::new(
+        codes::OC_RUNTIME_UNVERIFIED,
+        "the OpenCode window could not be verified for this session",
+    ))
+}
+
+#[cfg(windows)]
+#[allow(clippy::result_large_err)]
+async fn resolve_windows_read_context(
+    st: &Arc<RemoteState>,
+    headers: &HeaderMap,
+    sid: &str,
+    identity: Option<&str>,
+) -> Result<NativeContext, Response> {
+    let Some(identity) = identity else {
+        let ctx = resolve_native_context_with(st, headers, sid, true).await?;
+        let hub = Arc::clone(&st.opencode_native);
+        let sid = sid.to_owned();
+        let ambiguous =
+            tokio::task::spawn_blocking(move || hub.windows_opened_sessions(Some(&sid)).len() > 1)
+                .await
+                .map_err(|_| internal())?;
+        if ambiguous {
+            return Err(native_error_response(&NativeError::new(
+                codes::OC_RUNTIME_UNVERIFIED,
+                "multiple current OpenCode windows require an explicit selection",
+            )));
+        }
+        return Ok(ctx);
+    };
+    let Some((device_id, _)) = device_identity(st.as_ref(), headers) else {
+        return Err(forbidden_defense());
+    };
+    let probe_st = st.clone();
+    let sid = sid.to_owned();
+    let identity = identity.to_owned();
+    let session = tokio::task::spawn_blocking(move || {
+        super::api::find_opencode_window_session(&probe_st, &sid, &identity)
+    })
+    .await
+    .map_err(|_| internal())?
+    .ok_or_else(|| {
+        native_error_response(&NativeError::new(
+            codes::OC_BINDING_STALE,
+            "native window identity is no longer current",
+        ))
+    })?;
+    Ok(NativeContext {
+        device_id,
+        session,
+        expected_target: None,
+        expected_requires_active: false,
+    })
+}
+
+/// 逐窗文件面（`/session-files`、`/file`）的已核验只读上下文（P3-4b）。
+///
+/// `directory` 与 `messages` 来自**与 `/view` 同一条**逐窗只读投影
+/// （`windows_readonly_view_with_evidence`）：目录经 `bind_session` 的 realpath
+/// 三重核对（服务代际 + 会话 ID + 目录），消息流就是 `/view` 发布的那一份快照。
+/// `file_key` 与相对路径预览都以 `directory` 为基准，绝不改用默认 SQLite 或全局
+/// `session_source` 猜会话/cwd。
+#[cfg(windows)]
+pub(crate) struct WindowsFilesReadContext {
+    /// 观察插件确认的当前窗口对应的会话卡（不是默认库行）。
+    pub session: Session,
+    /// 已验原生 `directory`（canonical，`/view` 发布值）。
+    pub directory: String,
+    /// 本请求设备（gate 之后再次复核）。
+    pub device_id: String,
+    /// 本次解析命中的窗口身份（显式传入或唯一窗）。
+    pub window_identity: String,
+    /// 同窗同服务消息流（`/view` 同一份投影）。
+    pub messages: Vec<crate::remote::content::SessionMessage>,
+    /// 该消息流是否读到权威终止（`false` = 部分历史，文件表同样可能缺更早条目）。
+    pub complete: bool,
+}
+
+/// 逐窗文件只读上下文：**只**认窗口观察 + 同窗同服务投影，零全局回退。
+///
+/// - 显式 `window_identity`：走 [`resolve_windows_read_context`]（与 `/view` 同一
+///   逐窗解析；观察里没有该窗即 `OC_BINDING_STALE`，多窗无身份即
+///   `OC_RUNTIME_UNVERIFIED`）；
+/// - 未给身份：只接受会话当前唯一窗（[`windows_reselect_window_context`] 的同一
+///   唯一性判据），缺窗/多窗一律受控 409——**不**回退全局 `session_source`；
+/// - 设备复核三态：[`windows_read_device_check`]（读前 + 读毕各一次，真实无效
+///   403，锁忙/查询失败 503 `OC_READ_BUSY`）；
+/// - 可选 `x-opencode-expected-binding`：携带时投影必须仍是该绑定，否则
+///   `OC_BINDING_STALE`。
+#[cfg(windows)]
+#[allow(clippy::result_large_err)]
+pub(crate) async fn windows_files_read_context(
+    st: &Arc<RemoteState>,
+    headers: &HeaderMap,
+    session_id: &str,
+    window_identity: Option<&str>,
+) -> Result<WindowsFilesReadContext, Response> {
+    let unique;
+    let identity = match window_identity {
+        Some(identity) if !identity.trim().is_empty() => identity.trim(),
+        _ => {
+            unique = windows_reselect_window_context(st, session_id, None)?.window_identity;
+            unique.as_str()
+        }
+    };
+    let ctx = resolve_windows_read_context(st, headers, session_id, Some(identity)).await?;
+    if let Some(response) = windows_read_device_check(st.as_ref(), &ctx.device_id) {
+        return Err(response);
+    }
+    let token = expected_binding_header(headers)?;
+    let (view, _evidence, _route) = st
+        .opencode_native
+        .windows_readonly_view_with_evidence(
+            &ctx.session,
+            token,
+            Some(identity),
+            Some(&ctx.device_id),
+        )
+        .await
+        .map_err(|error| native_error_response(&error))?;
+    // 读毕再复核（与 `/view` 同语义）：读取期间撤权的设备不得拿到已算出的列表。
+    if let Some(response) = windows_read_device_check(st.as_ref(), &ctx.device_id) {
+        return Err(response);
+    }
+    let Some(directory) = view
+        .directory
+        .as_deref()
+        .map(str::trim)
+        .filter(|directory| !directory.is_empty())
+    else {
+        return Err(native_error_response(&NativeError::new(
+            codes::OC_DIRECTORY_MISMATCH,
+            "native session directory is unresolved",
+        )));
+    };
+    Ok(WindowsFilesReadContext {
+        session: ctx.session,
+        directory: directory.to_owned(),
+        device_id: ctx.device_id,
+        window_identity: identity.to_owned(),
+        messages: view.messages,
+        complete: view.complete,
+    })
+}
+
+#[cfg(windows)]
+async fn windows_native_view(
+    st: Arc<RemoteState>,
+    headers: HeaderMap,
+    params: HashMap<String, String>,
+) -> Response {
+    let Some(sid) = params
+        .get("session_id")
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+    else {
+        return bad_request();
+    };
+    let token = match expected_binding_header(&headers) {
+        Ok(token) => token,
+        Err(response) => return response,
+    };
+    // Windows 的读取不认领、恢复或改写动作账本中的路由。
+    let identity = params.get("windowIdentity").map(String::as_str);
+    let ctx = match resolve_windows_read_context(&st, &headers, sid, identity).await {
+        Ok(ctx) => ctx,
+        Err(response) => return response,
+    };
+    let result = st
+        .opencode_native
+        .windows_readonly_view_with_evidence(&ctx.session, token, identity, Some(&ctx.device_id))
+        .await;
+    match st.store.try_with(|conn| {
+        super::pairing::device_valid_checked(
+            conn,
+            &ctx.device_id,
+            chrono::Utc::now().timestamp_millis(),
+        )
+    }) {
+        Some(Ok(true)) => {}
+        Some(Ok(false)) => return forbidden_defense(),
+        Some(Err(_)) | None => {
+            return native_error_response(&NativeError::new(
+                codes::OC_READ_BUSY,
+                "native read delivery is busy",
+            ))
+        }
+    }
+    match result {
+        Ok((view, windows_admission_evidence, route_status)) => json_no_store(
+            StatusCode::OK,
+            serde_json::to_value(NativeRouteView {
+                view,
+                route: ROUTE_NATIVE,
+                route_reason_code: route_status.reason,
+                route_version: route_status.version,
+                windows_admission_evidence,
+            })
+            .unwrap_or_else(|_| serde_json::json!({})),
+        ),
+        Err(error) => native_error_response(&error),
+    }
 }
 
 /// [`native_view`] 的可测缝：平台判据由调用方给，**其余完全同一条代码路径**。
@@ -1944,6 +3657,8 @@ pub async fn native_view_with(
                 },
                 route_reason_code: claim.declined_reason,
                 route_version: claim.route_version,
+                #[cfg(windows)]
+                windows_admission_evidence: None,
             };
             json_no_store(
                 StatusCode::OK,
@@ -2010,10 +3725,32 @@ pub async fn native_form_result(
         Ok(token) => token,
         Err(response) => return response,
     };
-    let mut ctx = match resolve_native_context_mode(
-        &st,
+    #[cfg(windows)]
+    return windows_native_form_result(
+        st,
         &headers,
         &sid,
+        &form_id,
+        token,
+        params.get("windowIdentity").map(String::as_str),
+    )
+    .await;
+    #[cfg(not(windows))]
+    native_form_result_with(st, &headers, &sid, &form_id, token).await
+}
+
+#[cfg(not(windows))]
+async fn native_form_result_with(
+    st: Arc<RemoteState>,
+    headers: &HeaderMap,
+    sid: &str,
+    form_id: &str,
+    token: Option<&str>,
+) -> Response {
+    let mut ctx = match resolve_native_context_mode(
+        &st,
+        headers,
+        sid,
         native_platform_supported(),
         true,
         token,
@@ -2028,7 +3765,7 @@ pub async fn native_form_result(
     }
     match st
         .opencode_native
-        .form_result_pinned(&ctx.session, &form_id, ctx.expected_target.as_ref())
+        .form_result_pinned(&ctx.session, form_id, ctx.expected_target.as_ref())
         .await
     {
         Ok(result) => json_no_store(
@@ -2045,15 +3782,69 @@ pub async fn native_form_result(
     }
 }
 
+#[cfg(windows)]
+async fn windows_native_form_result(
+    st: Arc<RemoteState>,
+    headers: &HeaderMap,
+    sid: &str,
+    form_id: &str,
+    token: Option<&str>,
+    identity: Option<&str>,
+) -> Response {
+    let ctx = match resolve_windows_read_context(&st, headers, sid, identity).await {
+        Ok(ctx) => ctx,
+        Err(response) => return response,
+    };
+    let Some(token) = token else {
+        return bad_request();
+    };
+    let check_device = || windows_read_device_rejection(&st, &ctx.device_id);
+    if let Some(response) = check_device() {
+        return response;
+    }
+    let result = st
+        .opencode_native
+        .windows_readonly_form_result(&ctx.session, form_id, token)
+        .await;
+    if let Some(response) = check_device() {
+        return response;
+    }
+    match result {
+        Ok(result) => json_no_store(
+            StatusCode::OK,
+            serde_json::to_value(result).unwrap_or_else(|_| serde_json::json!({})),
+        ),
+        // 锁忙不是「没有答案」：必须如实回 503，不能把 busy 伪装成表单不存在。
+        Err(error) if error.code == codes::OC_READ_BUSY => native_error_response(&error),
+        Err(_) => json_error(
+            StatusCode::NOT_FOUND,
+            FORM_RESULT_NOT_FOUND,
+            FORM_RESULT_NOT_FOUND,
+            FORM_RESULT_NOT_FOUND_REASON,
+        ),
+    }
+}
+
 /// GET /m/api/v1/opencode/events?session_id=（修订号 SSE 订阅）。
 ///
 /// 只读订阅：不取验证开关（开关关闭时既有动作仍可只读核对/订阅）。吊销/停机经
 /// `sse_registry` 关闭信号断流；hub shutdown（停远程同一调用）丢弃 watch 发送端，
 /// 流自然收尾——「RemoteState 注销/停止会关闭原生 watch」。
+/// 旧签名包装：测试/直接调用不带 listener owner，注册走 legacy（owner=0）。
 pub async fn native_events(
+    st: State<Arc<RemoteState>>,
+    headers: HeaderMap,
+    params: Query<HashMap<String, String>>,
+) -> Response {
+    native_events_with_owner(st, headers, params, None).await
+}
+
+/// 生产路由入口：请求上下文携带 serve 时注入的原 listener owner。
+pub async fn native_events_with_owner(
     State(st): State<Arc<RemoteState>>,
     headers: HeaderMap,
     Query(params): Query<HashMap<String, String>>,
+    listener_owner: Option<axum::Extension<crate::remote::server::ListenerOwner>>,
 ) -> Response {
     let Some(sid) = params
         .get("session_id")
@@ -2062,12 +3853,35 @@ pub async fn native_events(
     else {
         return bad_request();
     };
+    let owner = crate::remote::server::listener_owner_of(listener_owner);
     // 订阅恢复目标时，固定原服务代际并在建立流之前重新核验。
     let token = params.get("expected_binding_token").map(String::as_str);
+    #[cfg(windows)]
+    return windows_native_events(
+        st,
+        headers,
+        &sid,
+        token,
+        params.get("windowIdentity").map(String::as_str),
+        owner,
+    )
+    .await;
+    #[cfg(not(windows))]
+    native_events_with(st, headers, &sid, token, owner).await
+}
+
+#[cfg(not(windows))]
+async fn native_events_with(
+    st: Arc<RemoteState>,
+    headers: HeaderMap,
+    sid: &str,
+    token: Option<&str>,
+    listener_owner: u64,
+) -> Response {
     let mut ctx = match resolve_native_context_mode(
         &st,
         &headers,
-        &sid,
+        sid,
         native_platform_supported(),
         true,
         token,
@@ -2094,18 +3908,132 @@ pub async fn native_events(
     let hub = st.opencode_native.clone();
     let device = crate::remote::gate::extract_device(&headers).unwrap_or_default();
     let (conn_guard, close_rx) =
-        crate::remote::server::SseConnGuard::register(&st.sse_registry, &device);
-    let rx = st.opencode_native.watch(&sid);
+        crate::remote::server::register_sse_connection(&st.sse_registry, &device, listener_owner)
+            .await;
+    if let Some(response) = sse_device_recheck_response(st.as_ref(), &device) {
+        drop(conn_guard);
+        return response;
+    }
+    let rx = st.opencode_native.watch(sid);
     let Some(pin) = hub.capture_subscription_pin(&expected, require_active) else {
         return native_error_response(&NativeError::new(
             codes::OC_TRANSPORT_FAILED,
             "native event source is unavailable",
         ));
     };
-    let check_hub = hub.clone();
-    let check_pin = pin.clone();
+    native_revision_response(rx, conn_guard, close_rx, move || {
+        if hub.subscription_pin_current(&pin) {
+            RevisionDelivery::Current
+        } else {
+            RevisionDelivery::Invalid
+        }
+    })
+}
+
+#[cfg(windows)]
+async fn windows_native_events(
+    st: Arc<RemoteState>,
+    headers: HeaderMap,
+    sid: &str,
+    token: Option<&str>,
+    identity: Option<&str>,
+    listener_owner: u64,
+) -> Response {
+    // 握手入口不得因查询设备花名而阻塞等设备库连接锁：这里只需要设备 ID
+    //（cookie 纯 header 解析）；撤权判定由下面的 try_with 三态复核负责。
+    let Some(device_id) = crate::remote::gate::extract_device(&headers) else {
+        return forbidden_defense();
+    };
+    let (conn_guard, mut close_rx) = crate::remote::server::register_sse_connection(
+        &st.sse_registry,
+        &device_id,
+        listener_owner,
+    )
+    .await;
+    // 撤权若早于注册，由二次校验捕获；若晚于注册，关闭信号同时覆盖握手与流。
+    // Busy 时新流以 503 收尾，不开始发送数据。
+    if let Some(response) = sse_device_recheck_response(st.as_ref(), &device_id) {
+        drop(conn_guard);
+        return response;
+    }
+    if let Some(response) =
+        device_state_handshake_response(windows_handshake_device_state(st.as_ref(), &device_id))
+    {
+        return response;
+    }
+    let ctx = tokio::select! {
+        biased;
+        _ = &mut close_rx => return forbidden_defense(),
+        ctx = resolve_windows_read_context(&st, &headers, sid, identity) => match ctx {
+            Ok(ctx) => ctx,
+            Err(response) => return response,
+        },
+    };
+    let Some(token) = token.filter(|value| !value.is_empty()) else {
+        return bad_request();
+    };
+    if let Some(response) =
+        device_state_handshake_response(windows_handshake_device_state(st.as_ref(), &device_id))
+    {
+        return response;
+    }
+    let hub = st.opencode_native.clone();
+    let (rx, pin) = match hub.windows_readonly_watch(&ctx.session, token) {
+        Ok(subscription) => subscription,
+        Err(error) => return native_error_response(&error),
+    };
+    if let Some(response) =
+        device_state_handshake_response(windows_handshake_device_state(st.as_ref(), &device_id))
+    {
+        return response;
+    }
+    native_revision_response(rx, conn_guard, close_rx, move || {
+        // 共享投影锁忙 ≠ 来源换代：不得结束订阅或停止共享补读泵。
+        match hub.windows_subscription_state(&pin) {
+            crate::services::opencode_native::WindowsSubscriptionState::Current => {}
+            crate::services::opencode_native::WindowsSubscriptionState::Invalid => {
+                return RevisionDelivery::Invalid
+            }
+            crate::services::opencode_native::WindowsSubscriptionState::Busy => {
+                return RevisionDelivery::Busy
+            }
+        }
+        match st.store.try_with(|conn| {
+            super::pairing::device_valid_checked(
+                conn,
+                &device_id,
+                chrono::Utc::now().timestamp_millis(),
+            )
+        }) {
+            Some(Ok(true)) => RevisionDelivery::Current,
+            Some(Ok(false)) => RevisionDelivery::Invalid,
+            // 锁忙 / 查询失败不是撤权：记 Busy，本帧不发、等下一帧再确认。
+            Some(Err(_)) | None => RevisionDelivery::Busy,
+        }
+    })
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RevisionDelivery {
+    Current,
+    Invalid,
+    #[cfg(windows)]
+    Busy,
+}
+
+fn native_revision_response(
+    rx: tokio::sync::watch::Receiver<u64>,
+    conn_guard: crate::remote::server::SseConnGuard,
+    close_rx: tokio::sync::oneshot::Receiver<()>,
+    current: impl Fn() -> RevisionDelivery + Send + Sync + 'static,
+) -> Response {
+    let current = Arc::new(current);
+    let check = current.clone();
+    // 实际下发一帧前才做终判：只有 Current 才发帧；Busy 表示本次无法确认，既不能在
+    // 未确认时把该修订发出去（会给出旧帧），也不能停在原地等锁——结束**本设备**的流让
+    // 客户端重连取新快照。共享补读泵不归本流所有，不受影响。
     let revisions = tokio_stream::wrappers::WatchStream::new(rx)
-        .take_while(move |_| futures::future::ready(hub.subscription_pin_current(&pin)))
+        .take_while(move |_| futures::future::ready(check() == RevisionDelivery::Current))
         .map(|revision| {
             Ok::<_, Infallible>(
                 sse::Event::default()
@@ -2113,11 +4041,12 @@ pub async fn native_events(
                     .data(revision.to_string()),
             )
         });
-    // 没有新 revision 时也要发现路由/来源失效，不能让旧流一直 keepalive。
+    // 没有新 revision 时也要发现来源失效。设备吊销仍由共用注册表通知。
     let invalidated = async move {
         loop {
             tokio::time::sleep(std::time::Duration::from_secs(1)).await;
-            if !check_hub.subscription_pin_current(&check_pin) {
+            // 空闲检查遇到锁忙不等、不判失效。实际交付帧时才暂停本设备的流。
+            if current() == RevisionDelivery::Invalid {
                 break;
             }
         }
@@ -2125,9 +4054,8 @@ pub async fn native_events(
     let stop = async move {
         tokio::select! { _ = close_rx => {}, _ = invalidated => {} }
     };
-    let guarded = revisions.take_until(stop);
     let cleaned = crate::remote::server::CleanupStream {
-        inner: guarded,
+        inner: revisions.take_until(stop),
         _conn: conn_guard,
     };
     sse::Sse::new(cleaned)
@@ -2140,7 +4068,7 @@ pub async fn native_events(
 /// - 请求体拒绝未知字段：客户端**不能**自带 raw URL / method / permissions 对象
 ///   （DTO `deny_unknown_fields`；任何 rejection → 400）；
 /// - actor 只由配对身份 + 签名设置生成（[`NativeActor`]），前端不决定 native endpoint；
-/// - 开关关闭 ⇒ 撤回新原生写权限：409 OC_ROUTE_NOT_OWNED（既有动作仍可只读核对）；
+/// - 开关关闭 ⇒ 撤回新原生写权限：409 OC_REMOTE_DISABLED（既有动作仍可只读核对）；
 /// - 成功（含 Unconfirmed 未知结果）⇒ 200 ActionView；零写出拒绝按受控码映射
 ///   400/404/409（见 [`native_error_response`]）。
 pub async fn native_action_execute(
@@ -2158,96 +4086,239 @@ pub async fn native_action_execute(
     let Some((device_id, _)) = device_identity(st.as_ref(), &headers) else {
         return forbidden_defense();
     };
-    if !native_platform_supported() {
+    let remote_enabled = crate::services::opencode_native::policy::remote_enabled(&st.store);
+    // 两个平台关闭后都保留原属主动作回读；不把已有动作误报为未发送。
+    if cfg!(windows) || !remote_enabled {
+        match st
+            .opencode_native
+            .existing_command_outcome(&device_id, &command)
+        {
+            Ok(Some(view)) => {
+                // B-0：附件墓碑的同 ID 重试仍按确定拒绝回执（不退成 200 ActionView）。
+                if let Some(response) = attachment_refused_tombstone_response(&view) {
+                    return response;
+                }
+                return action_response(view);
+            }
+            Ok(None) => {}
+            Err(error)
+                if error.code
+                    == crate::services::opencode_native::actions::action_codes::NOT_FOUND => {}
+            Err(error) => return native_error_response(&error),
+        }
+    }
+    use crate::services::opencode_native::types::NativeOperation;
+    let local_only = match &command.operation {
+        NativeOperation::SetOutboxPaused(payload) => payload.paused,
+        NativeOperation::RetractOutbox(_) => true,
+        _ => false,
+    };
+    if !remote_enabled && !local_only {
+        return native_error_response(&crate::services::opencode_native::policy::remote_disabled());
+    }
+    // 非属主重交：与「无法认领的 ID」返回同一受控 400，不提供存在性预言机。
+    #[cfg(windows)]
+    if st
+        .opencode_native
+        .windows_action_owned_by_other(&device_id, &command.action_id)
+    {
+        // 与 intent_of 对「不可认领 ID」的受控拒绝逐字同形。
         return json_error(
-            StatusCode::CONFLICT,
-            OC_PLATFORM_UNVERIFIED,
-            OC_PLATFORM_UNVERIFIED,
-            OC_PLATFORM_UNVERIFIED_REASON,
+            StatusCode::BAD_REQUEST,
+            "OC_ACTION_INVALID",
+            "OC_ACTION_INVALID",
+            "native action identity is not accepted",
         );
     }
-    match st
-        .opencode_native
-        .existing_command_outcome(&device_id, &command)
+    // bound + worker ready 必须在任何路由/动作/队列持久变化之前判定；纯本地暂停/
+    // 撤回不写原生服务，不消耗该准入。缺失时零新行。
+    #[cfg(windows)]
+    if !crate::services::opencode_native::actions::windows_local_control_supported(
+        &command.operation,
+    ) && st.opencode_native.windows_bound_ready().is_none()
     {
-        Ok(Some(view)) => {
-            return json_no_store(
+        return json_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "OC_LISTENER_NOT_READY",
+            "OC_LISTENER_NOT_READY",
+            "native listener or queue worker is not ready",
+        );
+    }
+    // 首次路由/动作持久化现在由执行层的逐窗权威链（seed → 事务内首次认领/复核 →
+    // 入队/最终 claim 同一完整窗守卫）承担：入口不再一刀切拒绝，未准入操作仍由
+    // 执行层逐操作 fail closed。
+    // 附件与既有队列控制（插队/重绑）必须先有可恢复的冻结依据。缺失时在入队、
+    // 认领与任何原生读之前受控拒绝；不能落到 macOS 平台门冒充「平台未验证」。
+    #[cfg(windows)]
+    {
+        use crate::services::opencode_native::types::NativeOperation as Op;
+        let unrecoverable = match &command.operation {
+            Op::Send(send)
+                if !send.attachment_paths.is_empty()
+                    && st
+                        .opencode_native
+                        .windows_existing_action_binding_missing(&command.action_id) =>
+            {
+                Some("attachment send has no recoverable Windows binding")
+            }
+            Op::PrioritizeOutbox(source) | Op::RebindOutbox(source)
+                if st
+                    .opencode_native
+                    .windows_existing_action_binding_missing(&source.target_action_id) =>
+            {
+                Some("the original queued action has no recoverable Windows binding")
+            }
+            _ => None,
+        };
+        if let Some(reason) = unrecoverable {
+            return json_error(
+                StatusCode::CONFLICT,
+                "OC_ACTION_CONFLICT",
+                "OC_ACTION_CONFLICT",
+                reason,
+            );
+        }
+    }
+    // Windows 原生动作入口（逐操作）：**入口不再以“登记表非空”定义可注入**。
+    // 除纯本地控制外的全部操作都进入 Windows 执行层，由统一 Hub 判定按实际
+    // operation 消费同一事实（明确窗 + 已证服务 + 契约 + 本代 ready）；形态未接通、
+    // 契约缺失、未登记、桥/连接终验不过都在执行层受控拒绝且零业务写。
+    // 纯本地暂停/撤回不写原生服务，也不消耗写准入：空登记表/只读取证候选下仍须
+    // 能控制兔维斯自己的队列（服务离线时同样成立）。
+    #[cfg(windows)]
+    {
+        let Some((device_id, device_name)) = device_identity(st.as_ref(), &headers) else {
+            return forbidden_defense();
+        };
+        let signature_enabled = st
+            .store
+            .with(crate::inject::normalize::message_signature_enabled_conn);
+        let actor = NativeActor {
+            device_id,
+            device_name,
+            signature_enabled,
+        };
+        // B-0：附件对象证据拒绝的墓碑回执要按原 actionId 回读账本，先把 id 留下。
+        let action_id = command.action_id.clone();
+        return match st
+            .opencode_native
+            .execute_windows_native_action(&actor, command)
+            .await
+        {
+            Ok(view) => json_no_store(
+                StatusCode::OK,
+                serde_json::to_value(view).unwrap_or_else(|_| serde_json::json!({})),
+            ),
+            Err(error) => {
+                attachment_refused_error_response(st.as_ref(), &actor.device_id, &action_id, &error)
+                    .unwrap_or_else(|| native_error_response(&error))
+            }
+        };
+    }
+    #[cfg(not(windows))]
+    {
+        if !native_platform_supported() {
+            return json_error(
+                StatusCode::CONFLICT,
+                OC_PLATFORM_UNVERIFIED,
+                OC_PLATFORM_UNVERIFIED,
+                OC_PLATFORM_UNVERIFIED_REASON,
+            );
+        }
+        match st
+            .opencode_native
+            .existing_command_outcome(&device_id, &command)
+        {
+            Ok(Some(view)) => {
+                if let Some(response) = attachment_refused_tombstone_response(&view) {
+                    return response;
+                }
+                return json_no_store(
+                    StatusCode::OK,
+                    serde_json::to_value(&view).unwrap_or_else(|_| serde_json::json!({})),
+                );
+            }
+            Ok(None) => {}
+            Err(error) => return native_error_response(&error),
+        }
+        let mut ctx = match resolve_native_context_mode(
+            &st,
+            &headers,
+            command.session_id.trim(),
+            true,
+            true,
+            Some(&command.binding_token),
+        )
+        .await
+        {
+            Ok(ctx) => ctx,
+            Err(resp) => {
+                // 异步解析期间另一同 ID 请求可能已取得写权；先再次读取账本。
+                match st
+                    .opencode_native
+                    .existing_command_outcome(&device_id, &command)
+                {
+                    Ok(Some(view)) => {
+                        if let Some(response) = attachment_refused_tombstone_response(&view) {
+                            return response;
+                        }
+                        return json_no_store(
+                            StatusCode::OK,
+                            serde_json::to_value(&view).unwrap_or_else(|_| serde_json::json!({})),
+                        );
+                    }
+                    Err(error) => return native_error_response(&error),
+                    Ok(None) if resp.status() == StatusCode::BAD_REQUEST => {
+                        return native_error_response(&NativeError::new(
+                            codes::OC_RESPONSE_INVALID,
+                            "the action target could not be verified",
+                        ))
+                    }
+                    Ok(None) => return resp,
+                }
+            }
+        };
+        // 无 active 路由的本地预暂停只接受已发布视图的原绑定，不能采用同 ID 新扫描卡的目录。
+        if ctx.expected_target.is_none()
+            && matches!(&command.operation, crate::services::opencode_native::types::NativeOperation::SetOutboxPaused(p) if p.paused)
+        {
+            let Some(target) = st
+                .opencode_native
+                .cached_target_for_binding(&command.session_id, &command.binding_token)
+            else {
+                return native_error_response(&NativeError::new(
+                    codes::OC_BINDING_STALE,
+                    "the selected native binding changed",
+                ));
+            };
+            ctx.session.project_path = target.directory.to_string_lossy().into_owned();
+            ctx.expected_target = Some(target);
+        }
+        // 签名设置经既有单点现读（remote_message_signature，缺省 off）。
+        let signature_enabled = st
+            .store
+            .with(crate::inject::normalize::message_signature_enabled_conn);
+        let actor = NativeActor {
+            device_id: ctx.device_id,
+            device_name: ctx.device_name,
+            signature_enabled,
+        };
+        // B-0：附件对象证据拒绝的墓碑回执要按原 actionId 回读账本，先把 id 留下。
+        let action_id = command.action_id.clone();
+        match st
+            .opencode_native
+            .execute_pinned(&actor, &ctx.session, command, ctx.expected_target.as_ref())
+            .await
+        {
+            Ok(view) => json_no_store(
                 StatusCode::OK,
                 serde_json::to_value(&view).unwrap_or_else(|_| serde_json::json!({})),
-            )
-        }
-        Ok(None) => {}
-        Err(error) => return native_error_response(&error),
-    }
-    let mut ctx = match resolve_native_context_mode(
-        &st,
-        &headers,
-        command.session_id.trim(),
-        true,
-        true,
-        Some(&command.binding_token),
-    )
-    .await
-    {
-        Ok(ctx) => ctx,
-        Err(resp) => {
-            // 异步解析期间另一同 ID 请求可能已取得写权；先再次读取账本。
-            match st
-                .opencode_native
-                .existing_command_outcome(&device_id, &command)
-            {
-                Ok(Some(view)) => {
-                    return json_no_store(
-                        StatusCode::OK,
-                        serde_json::to_value(&view).unwrap_or_else(|_| serde_json::json!({})),
-                    )
-                }
-                Err(error) => return native_error_response(&error),
-                Ok(None) if resp.status() == StatusCode::BAD_REQUEST => {
-                    return native_error_response(&NativeError::new(
-                        codes::OC_RESPONSE_INVALID,
-                        "the action target could not be verified",
-                    ))
-                }
-                Ok(None) => return resp,
+            ),
+            Err(err) => {
+                attachment_refused_error_response(st.as_ref(), &actor.device_id, &action_id, &err)
+                    .unwrap_or_else(|| native_error_response(&err))
             }
         }
-    };
-    // 无 active 路由的本地预暂停只接受已发布视图的原绑定，不能采用同 ID 新扫描卡的目录。
-    if ctx.expected_target.is_none()
-        && matches!(&command.operation, crate::services::opencode_native::types::NativeOperation::SetOutboxPaused(p) if p.paused)
-    {
-        let Some(target) = st
-            .opencode_native
-            .cached_target_for_binding(&command.session_id, &command.binding_token)
-        else {
-            return native_error_response(&NativeError::new(
-                codes::OC_BINDING_STALE,
-                "the selected native binding changed",
-            ));
-        };
-        ctx.session.project_path = target.directory.to_string_lossy().into_owned();
-        ctx.expected_target = Some(target);
-    }
-    // 签名设置经既有单点现读（remote_message_signature，缺省 off）。
-    let signature_enabled = st
-        .store
-        .with(crate::inject::normalize::message_signature_enabled_conn);
-    let actor = NativeActor {
-        device_id: ctx.device_id,
-        device_name: ctx.device_name,
-        signature_enabled,
-    };
-    match st
-        .opencode_native
-        .execute_pinned(&actor, &ctx.session, command, ctx.expected_target.as_ref())
-        .await
-    {
-        Ok(view) => json_no_store(
-            StatusCode::OK,
-            serde_json::to_value(&view).unwrap_or_else(|_| serde_json::json!({})),
-        ),
-        Err(err) => native_error_response(&err),
     }
 }
 
@@ -2260,12 +4331,6 @@ async fn legacy_outbox(
     let Some((device, _)) = device_identity(st.as_ref(), &headers) else {
         return forbidden_defense();
     };
-    if !crate::services::opencode_native::policy::legacy_retired() {
-        return json_no_store(
-            StatusCode::NOT_FOUND,
-            serde_json::json!({"error": "not_found"}),
-        );
-    }
     let Some(session_id) = params
         .get("session_id")
         .map(|s| s.trim())
@@ -2301,15 +4366,67 @@ async fn legacy_outbox(
     }
 }
 
+/// 逐窗本地队列凭据核对（P3-3）：显式 `windowIdentity` 必须与 `bindingToken`
+/// 登记的**完整窗键**同窗。
+///
+/// 凭据按 `(device, session, token digest)` 唯一确定一个 scope，而 scope 是其完整
+/// 逐窗身份的摘要——同 SID 双窗各有自己的令牌，绝不互相取到对方队列。缺凭据、
+/// 身份不符或 legacy 无窗身份凭据一律 `OC_BINDING_STALE`（fail closed，不回退
+/// SID 级读取）；SQLite 锁忙/查询失败是「稍后再试」，503 `OC_READ_BUSY`，
+/// 不折成绑定失效。
+#[cfg(windows)]
+fn windows_outbox_window_credential(
+    st: &RemoteState,
+    device: &str,
+    session_id: &str,
+    window_identity: &str,
+    token: &str,
+) -> Result<(), NativeError> {
+    use crate::database::dao::opencode_outbox as queue;
+    let credential = st
+        .opencode_native
+        .store()
+        .try_with(|conn| queue::windows_credential(conn, device, session_id, token));
+    let credential = match credential {
+        Some(Ok(Some(credential))) => credential,
+        // 无凭据：该令牌从未登记在本设备/本会话，不能猜窗。
+        Some(Ok(None)) => {
+            return Err(NativeError::new(
+                codes::OC_BINDING_STALE,
+                "the original local queue binding is not available",
+            ))
+        }
+        // 锁忙 / 查询本身失败都不是「绑定失效」。
+        Some(Err(_)) | None => {
+            return Err(NativeError::new(
+                codes::OC_READ_BUSY,
+                "native read delivery is busy",
+            ))
+        }
+    };
+    if credential.identity.window_identity.as_deref() != Some(window_identity) {
+        return Err(NativeError::new(
+            codes::OC_BINDING_STALE,
+            "the local queue binding belongs to another window",
+        ));
+    }
+    Ok(())
+}
+
 /// 本地队列离线读取：已有项的 session 由持久账本确认，无需原生服务在线。
+///
+/// Windows 逐窗读取：可选 `windowIdentity` 要求 `bindingToken` 登记在同一完整窗
+/// 键上（[`windows_outbox_window_credential`]），同 SID 双窗不串项；设备复核三态
+/// （真实无效 403，锁忙/查询失败 503 `OC_READ_BUSY`）。未携带 `windowIdentity`
+/// 时保持旧行为（按令牌所属 scope 读取）。
 pub async fn native_outbox(
     State(st): State<Arc<RemoteState>>,
     headers: HeaderMap,
     Query(params): Query<HashMap<String, String>>,
 ) -> Response {
-    if device_identity(st.as_ref(), &headers).is_none() {
+    let Some((_device_id, _)) = device_identity(st.as_ref(), &headers) else {
         return forbidden_defense();
-    }
+    };
     let Some(sid) = params
         .get("session_id")
         .map(|s| s.trim())
@@ -2327,15 +4444,44 @@ pub async fn native_outbox(
         }
         Err(response) => return response,
     };
+    #[cfg(windows)]
+    if let Some(response) = windows_read_device_check(st.as_ref(), &_device_id) {
+        return response;
+    }
+    #[cfg(windows)]
+    if let Some(identity) = params
+        .get("windowIdentity")
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+    {
+        if let Err(error) =
+            windows_outbox_window_credential(st.as_ref(), &_device_id, sid, identity, token)
+        {
+            return native_error_response(&error);
+        }
+    }
+    #[cfg(windows)]
+    let snapshot = match st
+        .opencode_native
+        .windows_outbox_view(&_device_id, sid, token)
+    {
+        Ok(snapshot) => snapshot,
+        Err(error) => return native_error_response(&error),
+    };
+    #[cfg(not(windows))]
     let pinned = {
         let active = match st.opencode_native.restore_active_target(sid) {
             Ok(active) => active.map(|(_, target)| target),
             Err(error) => return native_error_response(&error),
         };
-        let target = match active {
-            Some(target) if st.opencode_native.binding_matches(&target, token) => Some(target),
-            Some(_) => None,
-            None => st.opencode_native.cached_target_for_binding(sid, token),
+        // 视图发布的绑定令牌带会话/位置作用域，路由行只保存目标；有作用域的
+        // 已发布快照必须优先按令牌取回，否则同目标也会被无作用域重算判成不符。
+        // 读操作只按令牌所属目标读取本地账本，不认领、不写原生。
+        let target = match &active {
+            Some(target) if st.opencode_native.binding_matches(target, token) => {
+                Some(target.clone())
+            }
+            _ => st.opencode_native.cached_target_for_binding(sid, token),
         };
         let Some(target) = target else {
             return native_error_response(&NativeError::new(
@@ -2345,6 +4491,7 @@ pub async fn native_outbox(
         };
         target
     };
+    #[cfg(not(windows))]
     let snapshot = match st
         .opencode_native
         .outbox_view_for_target(sid, &pinned.directory.to_string_lossy())
@@ -2363,6 +4510,11 @@ pub async fn native_outbox(
 /// 动作清单**——动作行（含 runtime_dead 呈现面）+ 前置拒绝（NotSent 视图）。
 /// 绑定态无关（旧绑定 409 下仍可用）；非属主设备同名会话查询=空数组（不泄露
 /// 存在性，与 read 同口径）；移动端把服务端清单与本地锚按 action ID 去重。
+///
+/// 平台：macOS 与 Windows 均可读（[`native_readonly_supported`]）；Windows 属主设备
+/// 可读取本会话动作清单，非属主仍空数组/不泄露存在性。非 macOS/非 Windows 平台仍
+/// 返回 409 `OC_PLATFORM_UNVERIFIED`。写操作平台门与 Windows 写准入（`windows_admission`）
+/// 均不受本接口影响。
 pub async fn native_action_list(
     State(st): State<Arc<RemoteState>>,
     headers: HeaderMap,
@@ -2379,7 +4531,20 @@ pub async fn native_action_list(
     else {
         return bad_request();
     };
-    if !native_platform_supported() {
+    // 7a：Windows 逐窗请求可带已验证窗口身份；服务端只返回归属该窗的动作，
+    // 不把同 SID 另一窗口的动作混进来。缺失/空白 = 旧行为（按会话返回）。
+    // 显式空值不得降级成「未传」（否则同 SID 其他窗会混入）：参数缺席才是旧行为。
+    let window_identity = match params.get("windowIdentity") {
+        None => None,
+        Some(raw) => {
+            let identity = raw.trim();
+            if identity.is_empty() {
+                return bad_request();
+            }
+            Some(identity.to_string())
+        }
+    };
+    if !native_readonly_supported() {
         return json_error(
             StatusCode::CONFLICT,
             OC_PLATFORM_UNVERIFIED,
@@ -2389,7 +4554,7 @@ pub async fn native_action_list(
     }
     match st
         .opencode_native
-        .actions_for_session(&device_id, &sid)
+        .actions_for_session(&device_id, &sid, window_identity.as_deref())
         .await
     {
         Ok(views) => {
@@ -2415,22 +4580,57 @@ pub async fn native_action_read(
     if action_id.is_empty() {
         return bad_request();
     }
-    if !native_platform_supported() {
-        return json_error(
-            StatusCode::CONFLICT,
-            OC_PLATFORM_UNVERIFIED,
-            OC_PLATFORM_UNVERIFIED,
-            OC_PLATFORM_UNVERIFIED_REASON,
-        );
+    // 已冻结的 Windows Send 动作：属主只读核对不依赖新写准入，关写后仍可查询。
+    // 非冻结行（旧链路）仍走平台未验证口径，不能借此取得 Windows 写权。
+    #[cfg(windows)]
+    {
+        match st
+            .opencode_native
+            .windows_send_action_result(&device_id, &action_id, false)
+            .await
+        {
+            Ok(view) => return action_response(view),
+            Err(error)
+                if error.code
+                    != crate::services::opencode_native::actions::action_codes::NOT_FOUND =>
+            {
+                return native_error_response(&error)
+            }
+            Err(_) => {}
+        }
+        // 原 ID 只读核对不依赖 Windows 写平台门：属主行按账本返回，其他设备与
+        // 不存在的动作同样 404（不给存在性预言机）。
+        return match st.opencode_native.action(&device_id, &action_id).await {
+            Ok(view) => action_response(view),
+            Err(error) => native_error_response(&error),
+        };
     }
-    match st.opencode_native.action(&device_id, &action_id).await {
-        Ok(view) => action_response(view),
-        Err(err) => native_error_response(&err),
+    #[cfg(not(windows))]
+    {
+        if !native_platform_supported() {
+            return json_error(
+                StatusCode::CONFLICT,
+                OC_PLATFORM_UNVERIFIED,
+                OC_PLATFORM_UNVERIFIED,
+                OC_PLATFORM_UNVERIFIED_REASON,
+            );
+        }
+        match st.opencode_native.action(&device_id, &action_id).await {
+            Ok(view) => action_response(view),
+            Err(err) => native_error_response(&err),
+        }
     }
 }
 
 /// POST /m/api/v1/opencode/actions/{action_id}/verify（**只读核对**，不是执行）：
 /// 只按权威回读收敛结果不明的动作，绝不重发。开关关闭时同样可用（既有动作仍可核对）。
+///
+/// 平台：macOS 与 Windows 都可只读核对（[`native_readonly_supported`]），不再对 Windows
+/// 一票 409。Windows 走 services 层统一受保护入口 `windows_verify_action`：冻结 Send 用
+/// 冻结核对，Decide/Answer/Stop/SetAgent/PromoteInbox/Retract 用统一只读 verify；属主/
+/// 代际仍由账本复核，非属主与不存在同码 404（不泄露存在性）。
+/// 非 macOS/非 Windows 平台仍返回 409 `OC_PLATFORM_UNVERIFIED`。本接口不触碰写权，
+/// Windows 写准入仍由 `windows_admission` 管。
 pub async fn native_action_verify(
     State(st): State<Arc<RemoteState>>,
     headers: HeaderMap,
@@ -2443,17 +4643,33 @@ pub async fn native_action_verify(
     if action_id.is_empty() {
         return bad_request();
     };
-    if !native_platform_supported() {
-        return json_error(
-            StatusCode::CONFLICT,
-            OC_PLATFORM_UNVERIFIED,
-            OC_PLATFORM_UNVERIFIED,
-            OC_PLATFORM_UNVERIFIED_REASON,
-        );
+    // Windows：统一只读核对入口（冻结 Send 走冻结核对，其余形态走统一 verify），
+    // 不依赖新写准入；属主/不存在同码 404。绝不借本接口取得任何 Windows 写权。
+    #[cfg(windows)]
+    {
+        return match st
+            .opencode_native
+            .windows_verify_action(&device_id, &action_id)
+            .await
+        {
+            Ok(view) => action_response(view),
+            Err(err) => native_error_response(&err),
+        };
     }
-    match st.opencode_native.verify(&device_id, &action_id).await {
-        Ok(view) => action_response(view),
-        Err(err) => native_error_response(&err),
+    #[cfg(not(windows))]
+    {
+        if !native_readonly_supported() {
+            return json_error(
+                StatusCode::CONFLICT,
+                OC_PLATFORM_UNVERIFIED,
+                OC_PLATFORM_UNVERIFIED,
+                OC_PLATFORM_UNVERIFIED_REASON,
+            );
+        }
+        match st.opencode_native.verify(&device_id, &action_id).await {
+            Ok(view) => action_response(view),
+            Err(err) => native_error_response(&err),
+        }
     }
 }
 
@@ -2466,6 +4682,11 @@ pub async fn native_action_verify(
 /// 拒绝面：非属主/不存在 → 404 `OC_ACTION_NOT_FOUND`（不泄露存在性）；行代际仍可核对
 /// （当前活代际）→ 409 `OC_ACTION_STATE`（零变更）。其余状态（终态/派发中/未派发）
 /// 幂等原样返回当前视图（与 verify 的重复点击同形态，零改写）。
+///
+/// 平台：macOS 与 Windows 均可用（[`native_readonly_supported`]）——该方法本身平台无关，
+/// 已有属主/代际/占用释放语义，Windows 属主可对符合状态机的行确认终态未知；异设备仍
+/// 404（不泄露存在性）。非 macOS/非 Windows 平台仍返回 409 `OC_PLATFORM_UNVERIFIED`。
+/// 这是「确认结果未知」而非执行，Windows 写准入仍由 `windows_admission` 管。
 pub async fn native_action_confirm_unknown(
     State(st): State<Arc<RemoteState>>,
     headers: HeaderMap,
@@ -2478,7 +4699,7 @@ pub async fn native_action_confirm_unknown(
     if action_id.is_empty() {
         return bad_request();
     };
-    if !native_platform_supported() {
+    if !native_readonly_supported() {
         return json_error(
             StatusCode::CONFLICT,
             OC_PLATFORM_UNVERIFIED,
@@ -2508,11 +4729,11 @@ pub async fn native_policy(State(st): State<Arc<RemoteState>>, headers: HeaderMa
     if device_identity(st.as_ref(), &headers).is_none() {
         return forbidden_defense();
     }
-    use crate::services::opencode_native::policy::{read_policy, OpenCodeInteractionPolicy};
-    let policy = read_policy(&st.store);
+    let policy = crate::services::opencode_native::policy::read_policy(&st.store);
     let create_route = if native_platform_supported() {
         ROUTE_NATIVE
-    } else if cfg!(windows) && policy == OpenCodeInteractionPolicy::LegacyCompatible {
+    } else if cfg!(windows) {
+        // 历史 wire 值保留，服务端只允许空白终端起窗，不授权旧写。
         "legacy"
     } else {
         "unavailable"
@@ -2531,13 +4752,22 @@ pub async fn native_policy(State(st): State<Arc<RemoteState>>, headers: HeaderMa
 pub async fn native_policy_events(
     State(st): State<Arc<RemoteState>>,
     headers: HeaderMap,
+    listener_owner: Option<axum::Extension<crate::remote::server::ListenerOwner>>,
 ) -> Response {
     if device_identity(st.as_ref(), &headers).is_none() {
         return forbidden_defense();
     }
     let device = crate::remote::gate::extract_device(&headers).unwrap_or_default();
-    let (conn_guard, close_rx) =
-        crate::remote::server::SseConnGuard::register(&st.sse_registry, &device);
+    let (conn_guard, close_rx) = crate::remote::server::register_sse_connection(
+        &st.sse_registry,
+        &device,
+        crate::remote::server::listener_owner_of(listener_owner),
+    )
+    .await;
+    if let Some(response) = sse_device_recheck_response(st.as_ref(), &device) {
+        drop(conn_guard);
+        return response;
+    }
     let (identity, rx) = crate::services::opencode_native::policy::subscribe_policy(&st.store);
     let changes =
         futures::stream::unfold((rx, true, st), move |(mut rx, initial, st)| async move {
@@ -2578,5 +4808,176 @@ mod tests {
         assert!(native_platform_supported());
         #[cfg(not(target_os = "macos"))]
         assert!(!native_platform_supported());
+    }
+}
+
+/// Windows 专用：`RevisionDelivery::Busy` 只在 Windows 编译。用例直接驱动生产
+/// [`native_revision_response`]，只注入 watch 通道、连接守卫与受控 delivery 回调，
+/// 不装配 axum router / 应用状态。
+///
+/// 虚拟时间：本模块依赖 dev-dependency `tokio` 的 `test-util` feature
+/// （`Cargo.toml` 已显式开启）。`start_paused` + `advance` 只推进到生产空闲检查的
+/// 1 秒边界，不用真实 `sleep` 等待。
+#[cfg(all(test, windows))]
+mod revision_stream_tests {
+    use super::*;
+    use crate::remote::server::{SseConnGuard, SseRegistry};
+    use http_body_util::BodyExt as _;
+    use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
+
+    const DEVICE: &str = "revision-stream-unit-device";
+    const INITIAL_REVISION: u64 = 41;
+    const NEXT_REVISION: u64 = 42;
+
+    /// 可切换的 delivery 回调：记录每次核验次数，用来证明空闲检查真的执行过。
+    struct ControlledDelivery {
+        mode: AtomicU8,
+        calls: AtomicUsize,
+    }
+
+    impl ControlledDelivery {
+        const CURRENT: u8 = 0;
+        const BUSY: u8 = 1;
+
+        fn new_current() -> Arc<Self> {
+            Arc::new(Self {
+                mode: AtomicU8::new(Self::CURRENT),
+                calls: AtomicUsize::new(0),
+            })
+        }
+
+        fn delivery(&self) -> RevisionDelivery {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            match self.mode.load(Ordering::SeqCst) {
+                Self::CURRENT => RevisionDelivery::Current,
+                Self::BUSY => RevisionDelivery::Busy,
+                other => panic!("unexpected revision delivery mode {other}"),
+            }
+        }
+
+        fn set_busy(&self) {
+            self.mode.store(Self::BUSY, Ordering::SeqCst);
+        }
+
+        fn calls(&self) -> usize {
+            self.calls.load(Ordering::SeqCst)
+        }
+    }
+
+    struct Harness {
+        delivery: Arc<ControlledDelivery>,
+        registry: Arc<SseRegistry>,
+        tx: tokio::sync::watch::Sender<u64>,
+        body: axum::body::Body,
+    }
+
+    fn subscribe(delivery: Arc<ControlledDelivery>) -> Harness {
+        let (tx, rx) = tokio::sync::watch::channel(INITIAL_REVISION);
+        let registry = Arc::new(SseRegistry::default());
+        let (guard, close_rx) = SseConnGuard::register(&registry, DEVICE);
+        assert!(
+            registry.has(DEVICE),
+            "建立流时必须登记连接守卫（流生命周期与反注册一一对应）"
+        );
+        let response = native_revision_response(rx, guard, close_rx, {
+            let delivery = delivery.clone();
+            move || delivery.delivery()
+        });
+        Harness {
+            delivery,
+            registry,
+            tx,
+            body: response.into_body(),
+        }
+    }
+
+    /// 读取下一帧；`None` 表示 SSE 流已 EOF。
+    async fn next_event(body: &mut axum::body::Body) -> Option<String> {
+        body.frame().await.map(|frame| {
+            let frame = frame.expect("SSE body 不应返回错误帧");
+            let data = frame.data_ref().expect("SSE body 帧必须是数据帧");
+            String::from_utf8(data.to_vec()).expect("SSE body 帧必须是 UTF-8")
+        })
+    }
+
+    /// 只轮询一次 body：返回 `true` = 本次 poll 为 Pending（无帧、未 EOF）。
+    /// 不用 `timeout`/固定 sleep，避免测试依赖真实时钟。
+    async fn poll_once_is_pending(body: &mut axum::body::Body) -> bool {
+        std::future::poll_fn(|cx| {
+            let mut frame = std::pin::pin!(body.frame());
+            std::task::Poll::Ready(std::future::Future::poll(frame.as_mut(), cx).is_pending())
+        })
+        .await
+    }
+
+    /// Current 发出初始帧后切到 Busy：1 秒空闲检查必须真的调用 delivery，
+    /// 且 Busy 不是 Invalid，不得因此关闭流。
+    #[tokio::test(start_paused = true)]
+    async fn busy_idle_check_calls_delivery_and_keeps_stream_open() {
+        let mut h = subscribe(ControlledDelivery::new_current());
+
+        let initial = next_event(&mut h.body)
+            .await
+            .expect("Current 必须发出初始修订帧");
+        assert!(
+            initial.contains("event: revision"),
+            "初始帧事件名错误：{initial}"
+        );
+        assert!(
+            initial.contains(&format!("data: {INITIAL_REVISION}")),
+            "初始帧必须携带 watch 当前修订：{initial}"
+        );
+
+        h.delivery.set_busy();
+        let calls_before = h.delivery.calls();
+        // 生产空闲检查周期固定 1s；虚拟时间精确推进到该边界。
+        tokio::time::advance(std::time::Duration::from_secs(1)).await;
+
+        assert!(
+            poll_once_is_pending(&mut h.body).await,
+            "Busy 空闲检查不得发帧或结束流"
+        );
+        assert_eq!(
+            h.delivery.calls(),
+            calls_before + 1,
+            "1 秒空闲检查必须实际调用 delivery 回调"
+        );
+        assert!(h.registry.has(DEVICE), "空闲检查后连接守卫必须仍在注册表中");
+
+        drop(h.body);
+        assert!(!h.registry.has(DEVICE), "流 drop 后连接守卫必须反注册");
+    }
+
+    /// 回调仍为 Busy 时收到新 revision：交付路径必须核验一次 Busy，
+    /// 随后直接 EOF，不能把该 revision 帧发给客户端。
+    #[tokio::test(start_paused = true)]
+    async fn revision_while_delivery_busy_ends_stream_without_emitting_it() {
+        let mut h = subscribe(ControlledDelivery::new_current());
+
+        let initial = next_event(&mut h.body)
+            .await
+            .expect("Current 必须发出初始修订帧");
+        assert!(
+            initial.contains(&format!("data: {INITIAL_REVISION}")),
+            "{initial}"
+        );
+
+        h.delivery.set_busy();
+        let calls_before = h.delivery.calls();
+        h.tx.send(NEXT_REVISION)
+            .expect("订阅流应仍持有 watch 接收端");
+
+        assert!(
+            next_event(&mut h.body).await.is_none(),
+            "Busy 时新 revision 必须让流 EOF，且不得发出该 revision 帧"
+        );
+        assert_eq!(
+            h.delivery.calls(),
+            calls_before + 1,
+            "交付新 revision 前必须核验一次 Busy"
+        );
+
+        drop(h.body);
+        assert!(!h.registry.has(DEVICE), "流结束后连接守卫必须反注册");
     }
 }
