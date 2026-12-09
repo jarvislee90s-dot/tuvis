@@ -33,7 +33,7 @@ use crate::services::usage::v2::model::{
     CostStatus, CostTrendBucket, CostTrendCurrency, CostTrendProvenance, CostTrendSeries,
     CostTrendState, CostTrendValue, CostTrendView, DistributionGroup, IdentityKey, PriceCurrency,
     PriceRuleKind, PricingBasis, PricingReference, RuleMatch, TimePriceBreakdown, UsageCostGroup,
-    UsageCosts, UsageCostTrend, UsageGranularity, UsageGroupedCosts, UsageRange,
+    UsageCostTrend, UsageCosts, UsageGranularity, UsageGroupedCosts, UsageRange,
 };
 use crate::services::usage::v2::model_config::RowConfigIndex;
 use crate::services::usage::v2::pricing::{
@@ -2099,8 +2099,7 @@ fn cost_trend_of(
         .into_iter()
         .map(|acc| {
             let slot = acc.slot;
-            let observed_providers: Vec<String> =
-                acc.observed_providers.into_iter().collect();
+            let observed_providers: Vec<String> = acc.observed_providers.into_iter().collect();
             let observed_provider = (!acc.has_empty_provider && observed_providers.len() == 1)
                 .then(|| observed_providers[0].clone());
             let source_ids = acc

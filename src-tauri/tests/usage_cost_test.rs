@@ -4899,26 +4899,47 @@ fn add_trend_detail(
           request_total, requests, user_est, first_seen_at, updated_at)
          VALUES (?1, 's1', ?2, ?3, ?4, ?5, ?6, 'measured', ?7, ?8, ?9, ?10, ?11, 1, NULL, 0, 0)",
         params![
-            source, project, hour, day, model, provider, fresh, read, write, output, request_total
+            source,
+            project,
+            hour,
+            day,
+            model,
+            provider,
+            fresh,
+            read,
+            write,
+            output,
+            request_total
         ],
     )
     .unwrap();
 }
 
-fn trend_of<'a>(trend: &'a UsageCostTrend, bucket: &str, series: Option<&str>) -> &'a CostTrendValue {
+fn trend_of<'a>(
+    trend: &'a UsageCostTrend,
+    bucket: &str,
+    series: Option<&str>,
+) -> &'a CostTrendValue {
     match series {
-        None => &trend
-            .buckets
-            .iter()
-            .find(|b| b.key == bucket)
-            .unwrap_or_else(|| panic!("缺少桶 {bucket}"))
-            .total,
+        None => {
+            &trend
+                .buckets
+                .iter()
+                .find(|b| b.key == bucket)
+                .unwrap_or_else(|| panic!("缺少桶 {bucket}"))
+                .total
+        }
         Some(key) => {
             let group = trend
                 .series
                 .iter()
                 .find(|s| s.key == key)
-                .unwrap_or_else(|| panic!("缺少组 {key}：{:?}", trend.series.iter().map(|s| &s.key).collect::<Vec<_>>()));
+                .unwrap_or_else(|| {
+                    panic!(
+                        "缺少组 {key}：{:?}",
+                        trend.series.iter().map(|s| &s.key).collect::<Vec<_>>()
+                    )
+                });
             let idx = trend.buckets.iter().position(|b| b.key == bucket).unwrap();
             &group.values[idx]
         }
@@ -4931,14 +4952,66 @@ fn trend_of<'a>(trend: &'a UsageCostTrend, bucket: &str, series: Option<&str>) -
 fn cost_trend_hours_and_today_buckets() {
     let conn = support::open_ledger_db("cost_trend_hours");
     // now = 2026-10-17 12:00 ⇒ Last5h 完整小时 07..11；今天 00..12。
-    add_trend_detail(&conn, "2026-10-17T07", "2026-10-17", "codex", "p-a", "openai", "m", 1_000_000, 0, 0, 0);
-    add_trend_detail(&conn, "2026-10-17T09", "2026-10-17", "codex", "p-a", "openai", "m", 1_000_000, 0, 0, 0);
-    add_trend_detail(&conn, "2026-10-17T11", "2026-10-17", "claude", "p-b", "openai", "m", 2_000_000, 0, 0, 0);
-    add_trend_detail(&conn, "2026-10-17T12", "2026-10-17", "codex", "p-a", "openai", "m", 999_999, 0, 0, 0);
-    put_pricing(&conn, &catalog(json!({
-        "m": {"id": "m", "cost": {"input": 1, "output": 0},
-              "modalities": {"input": ["text"], "output": ["text"]}}
-    })), 1_000);
+    add_trend_detail(
+        &conn,
+        "2026-10-17T07",
+        "2026-10-17",
+        "codex",
+        "p-a",
+        "openai",
+        "m",
+        1_000_000,
+        0,
+        0,
+        0,
+    );
+    add_trend_detail(
+        &conn,
+        "2026-10-17T09",
+        "2026-10-17",
+        "codex",
+        "p-a",
+        "openai",
+        "m",
+        1_000_000,
+        0,
+        0,
+        0,
+    );
+    add_trend_detail(
+        &conn,
+        "2026-10-17T11",
+        "2026-10-17",
+        "claude",
+        "p-b",
+        "openai",
+        "m",
+        2_000_000,
+        0,
+        0,
+        0,
+    );
+    add_trend_detail(
+        &conn,
+        "2026-10-17T12",
+        "2026-10-17",
+        "codex",
+        "p-a",
+        "openai",
+        "m",
+        999_999,
+        0,
+        0,
+        0,
+    );
+    put_pricing(
+        &conn,
+        &catalog(json!({
+            "m": {"id": "m", "cost": {"input": 1, "output": 0},
+                  "modalities": {"input": ["text"], "output": ["text"]}}
+        })),
+        1_000,
+    );
 
     let last5 = cost_trend_with_conn(
         &conn,
@@ -4953,16 +5026,43 @@ fn cost_trend_hours_and_today_buckets() {
     assert_eq!(last5.pricing_granularity, UsageGranularity::Hour);
     assert_eq!(last5.state, CostTrendState::HasSamples);
     assert_eq!(
-        last5.buckets.iter().map(|b| b.key.as_str()).collect::<Vec<_>>(),
-        vec!["2026-10-17T07", "2026-10-17T08", "2026-10-17T09", "2026-10-17T10", "2026-10-17T11"]
+        last5
+            .buckets
+            .iter()
+            .map(|b| b.key.as_str())
+            .collect::<Vec<_>>(),
+        vec![
+            "2026-10-17T07",
+            "2026-10-17T08",
+            "2026-10-17T09",
+            "2026-10-17T10",
+            "2026-10-17T11"
+        ]
     );
     assert_eq!(last5.series.len(), 0, "total 视图无系列");
-    assert_eq!(trend_of(&last5, "2026-10-17T07", None).usd.amount.as_deref(), Some("1"));
+    assert_eq!(
+        trend_of(&last5, "2026-10-17T07", None)
+            .usd
+            .amount
+            .as_deref(),
+        Some("1")
+    );
     assert_eq!(trend_of(&last5, "2026-10-17T08", None).token_usage, 0);
     assert!(!trend_of(&last5, "2026-10-17T08", None).has_samples);
-    assert_eq!(trend_of(&last5, "2026-10-17T08", None).usd.amount, None, "空位不得造已估零");
-    assert_eq!(last5.total.usd.amount.as_deref(), Some("4"), "1+1+2 百万 × $1/M");
-    assert_eq!(parse_scaled_amount(last5.total.usd.amount.as_deref().unwrap()), 4_000_000_000_000_000);
+    assert_eq!(
+        trend_of(&last5, "2026-10-17T08", None).usd.amount,
+        None,
+        "空位不得造已估零"
+    );
+    assert_eq!(
+        last5.total.usd.amount.as_deref(),
+        Some("4"),
+        "1+1+2 百万 × $1/M"
+    );
+    assert_eq!(
+        parse_scaled_amount(last5.total.usd.amount.as_deref().unwrap()),
+        4_000_000_000_000_000
+    );
 
     let today = cost_trend_with_conn(
         &conn,
@@ -4974,8 +5074,18 @@ fn cost_trend_hours_and_today_buckets() {
     .unwrap();
     assert_eq!(today.buckets.len(), 13, "00..12 共 13 桶含当前小时");
     assert_eq!(today.buckets.last().unwrap().key, "2026-10-17T12");
-    assert_eq!(trend_of(&today, "2026-10-17T12", None).usd.amount.as_deref(), Some("0.999999"));
-    assert_eq!(today.total.usd.amount.as_deref(), Some("4.999999"), "含当前小时");
+    assert_eq!(
+        trend_of(&today, "2026-10-17T12", None)
+            .usd
+            .amount
+            .as_deref(),
+        Some("0.999999")
+    );
+    assert_eq!(
+        today.total.usd.amount.as_deref(),
+        Some("4.999999"),
+        "含当前小时"
+    );
 }
 
 /// 跨午夜 / 重复本地小时键只算一次：重复键不假拆两小时、不重复计价。
@@ -4983,13 +5093,53 @@ fn cost_trend_hours_and_today_buckets() {
 fn cost_trend_duplicate_hour_keys_count_once() {
     let conn = support::open_ledger_db("cost_trend_dup_hour");
     // 同桶两行 + 一条重复 hour_key 行（模拟 DST 回拨账本合并前形态）。
-    add_trend_detail(&conn, "2026-10-17T07", "2026-10-17", "codex", "p-a", "openai", "m", 500_000, 0, 0, 0);
-    add_trend_detail(&conn, "2026-10-17T07", "2026-10-17", "codex", "p-b", "openai", "m", 500_000, 0, 0, 0);
-    add_trend_detail(&conn, "2026-10-17T09", "2026-10-17", "codex", "p-a", "openai", "m", 1_000_000, 0, 0, 0);
-    put_pricing(&conn, &catalog(json!({
-        "m": {"id": "m", "cost": {"input": 1, "output": 0},
-              "modalities": {"input": ["text"], "output": ["text"]}}
-    })), 1_000);
+    add_trend_detail(
+        &conn,
+        "2026-10-17T07",
+        "2026-10-17",
+        "codex",
+        "p-a",
+        "openai",
+        "m",
+        500_000,
+        0,
+        0,
+        0,
+    );
+    add_trend_detail(
+        &conn,
+        "2026-10-17T07",
+        "2026-10-17",
+        "codex",
+        "p-b",
+        "openai",
+        "m",
+        500_000,
+        0,
+        0,
+        0,
+    );
+    add_trend_detail(
+        &conn,
+        "2026-10-17T09",
+        "2026-10-17",
+        "codex",
+        "p-a",
+        "openai",
+        "m",
+        1_000_000,
+        0,
+        0,
+        0,
+    );
+    put_pricing(
+        &conn,
+        &catalog(json!({
+            "m": {"id": "m", "cost": {"input": 1, "output": 0},
+                  "modalities": {"input": ["text"], "output": ["text"]}}
+        })),
+        1_000,
+    );
 
     // 临时让 resolved 桶键含重复：用自定义 Window 无法制造，改直接插入一行同 hour_key
     // 让账本层先合并；断言桶键唯一且金额不翻倍。
@@ -5005,7 +5155,14 @@ fn cost_trend_duplicate_hour_keys_count_once() {
     let mut unique = keys.clone();
     unique.dedup();
     assert_eq!(keys, unique, "桶键必须唯一");
-    assert_eq!(trend_of(&trend, "2026-10-17T07", None).usd.amount.as_deref(), Some("1"), "同桶两行合计 1M 只算一次");
+    assert_eq!(
+        trend_of(&trend, "2026-10-17T07", None)
+            .usd
+            .amount
+            .as_deref(),
+        Some("1"),
+        "同桶两行合计 1M 只算一次"
+    );
     assert_eq!(trend.total.usd.amount.as_deref(), Some("2"));
 }
 
@@ -5017,24 +5174,39 @@ fn cost_trend_day_detail_daily_fallback_and_dsh() {
         add_daily_row_in_project(&conn, day, "codex", "p-a", "openai", "m", 1_000_000, 0);
         add_detail_row_in_project(&conn, day, "codex", "p-a", "openai", "m", 1_000_000, 0);
     }
-    put_pricing(&conn, &catalog(json!({
-        "m": {"id": "m", "cost": {"input": 1, "output": 0},
-              "modalities": {"input": ["text"], "output": ["text"]}}
-    })), 1_000);
+    put_pricing(
+        &conn,
+        &catalog(json!({
+            "m": {"id": "m", "cost": {"input": 1, "output": 0},
+                  "modalities": {"input": ["text"], "output": ["text"]}}
+        })),
+        1_000,
+    );
     let r7 = range(UsageRangePreset::Last7d);
 
     let detail = cost_trend_with_conn(&conn, &r7, CostTrendView::Model, now_ms(), None).unwrap();
     assert_eq!(detail.granularity, UsageGranularity::Day);
     assert_eq!(detail.buckets.len(), 7);
     assert_eq!(detail.buckets.last().unwrap().key, "2026-10-17");
-    assert_eq!(trend_of(&detail, "2026-10-16", None).usd.amount.as_deref(), Some("1"));
-    assert_eq!(trend_of(&detail, "2026-10-17", None).usd.amount.as_deref(), Some("1"));
+    assert_eq!(
+        trend_of(&detail, "2026-10-16", None).usd.amount.as_deref(),
+        Some("1")
+    );
+    assert_eq!(
+        trend_of(&detail, "2026-10-17", None).usd.amount.as_deref(),
+        Some("1")
+    );
     assert_eq!(detail.total.usd.amount.as_deref(), Some("2"));
 
     // 任一有数日缺明细 ⇒ 整窗 Daily 回退（不按日混用）。
-    conn.execute("DELETE FROM usage_detail WHERE day_key = '2026-10-16'", []).unwrap();
+    conn.execute("DELETE FROM usage_detail WHERE day_key = '2026-10-16'", [])
+        .unwrap();
     let fallback = cost_trend_with_conn(&conn, &r7, CostTrendView::Model, now_ms(), None).unwrap();
-    assert_eq!(fallback.total.usd.amount.as_deref(), Some("2"), "日表全量仍可估");
+    assert_eq!(
+        fallback.total.usd.amount.as_deref(),
+        Some("2"),
+        "日表全量仍可估"
+    );
 }
 
 /// 分时规则：明细覆盖完整 ⇒ 计价粒度小时但展示按日；dsh 日档 output-only。
@@ -5043,24 +5215,64 @@ fn cost_trend_time_rule_daily_display_and_dsh_output_only() {
     let mut conn = support::open_ledger_db("cost_trend_time_rule");
     // 2026-10-16 是工作日，分时窗口才生效（周末窗口不判高峰）。
     for hour in ["09", "11", "14", "17"] {
-        add_detail_buckets(&conn, &format!("2026-10-16T{hour}"), "codex", "deepseek", "deepseek-chat", 1_000_000, 0, 0, 0);
+        add_detail_buckets(
+            &conn,
+            &format!("2026-10-16T{hour}"),
+            "codex",
+            "deepseek",
+            "deepseek-chat",
+            1_000_000,
+            0,
+            0,
+            0,
+        );
     }
     for hour in ["08", "12", "18", "23"] {
-        add_detail_buckets(&conn, &format!("2026-10-16T{hour}"), "codex", "deepseek", "deepseek-chat", 1_000_000, 0, 0, 0);
+        add_detail_buckets(
+            &conn,
+            &format!("2026-10-16T{hour}"),
+            "codex",
+            "deepseek",
+            "deepseek-chat",
+            1_000_000,
+            0,
+            0,
+            0,
+        );
     }
     pricing::set_override_with_conn(
         &mut conn,
         &timed_override_request(
-            "deepseek-chat", "5", None, Some("2"), None,
-            TimePriceTimezone::Local, &[("09:00", "12:00"), ("14:00", "18:00")],
+            "deepseek-chat",
+            "5",
+            None,
+            Some("2"),
+            None,
+            TimePriceTimezone::Local,
+            &[("09:00", "12:00"), ("14:00", "18:00")],
         ),
         now_ms(),
     )
     .unwrap();
-    let trend = cost_trend_with_conn(&conn, &range(UsageRangePreset::Last7d), CostTrendView::Total, now_ms(), None).unwrap();
+    let trend = cost_trend_with_conn(
+        &conn,
+        &range(UsageRangePreset::Last7d),
+        CostTrendView::Total,
+        now_ms(),
+        None,
+    )
+    .unwrap();
     assert_eq!(trend.granularity, UsageGranularity::Day, "展示按日");
-    assert_eq!(trend.pricing_granularity, UsageGranularity::Hour, "分时按小时计价");
-    assert_eq!(trend.total.usd.amount.as_deref(), Some("28"), "4M×5 + 4M×2 = 28 / 1e6");
+    assert_eq!(
+        trend.pricing_granularity,
+        UsageGranularity::Hour,
+        "分时按小时计价"
+    );
+    assert_eq!(
+        trend.total.usd.amount.as_deref(),
+        Some("28"),
+        "4M×5 + 4M×2 = 28 / 1e6"
+    );
 
     // dsh 日档缺明细 ⇒ 整窗 Daily 回退，只有 output 可计价。
     let conn2 = support::open_ledger_db("cost_trend_dsh_day");
@@ -5071,14 +5283,33 @@ fn cost_trend_time_rule_daily_display_and_dsh_output_only() {
          VALUES ('2026-10-17','dsh','','','measured','m', 10, 5, 2, 30, 17, 1, NULL, 0)",
         [],
     ).unwrap();
-    put_pricing(&conn2, &catalog(json!({
-        "m": {"id": "m", "cost": {"input": 2, "cache_read": 1, "cache_write": 3, "output": 10},
-              "modalities": {"input": ["text"], "output": ["text"]}}
-    })), 1_000);
-    let dsh = cost_trend_with_conn(&conn2, &range(UsageRangePreset::Last7d), CostTrendView::Total, now_ms(), None).unwrap();
-    assert_eq!(dsh.total.usd.amount.as_deref(), Some("0.0003"), "30 output × $10/M = $0.0003");
+    put_pricing(
+        &conn2,
+        &catalog(json!({
+            "m": {"id": "m", "cost": {"input": 2, "cache_read": 1, "cache_write": 3, "output": 10},
+                  "modalities": {"input": ["text"], "output": ["text"]}}
+        })),
+        1_000,
+    );
+    let dsh = cost_trend_with_conn(
+        &conn2,
+        &range(UsageRangePreset::Last7d),
+        CostTrendView::Total,
+        now_ms(),
+        None,
+    )
+    .unwrap();
+    assert_eq!(
+        dsh.total.usd.amount.as_deref(),
+        Some("0.0003"),
+        "30 output × $10/M = $0.0003"
+    );
     assert_eq!(dsh.total.usd.priced_tokens, 30);
-    assert_eq!(dsh.total.usd.status, CostStatus::Partial, "input/cache 不可证 ⇒ partial");
+    assert_eq!(
+        dsh.total.usd.status,
+        CostStatus::Partial,
+        "input/cache 不可证 ⇒ partial"
+    );
 }
 
 /// 无有效小时（全为 dsh 日键补录）/ 空表 / 关闭 / 无目录但有效覆盖价：
@@ -5086,10 +5317,20 @@ fn cost_trend_time_rule_daily_display_and_dsh_output_only() {
 #[test]
 fn cost_trend_empty_closed_and_no_catalog() {
     let conn = support::open_ledger_db("cost_trend_empty");
-    let empty = cost_trend_with_conn(&conn, &range(UsageRangePreset::Last5h), CostTrendView::BillingProfile, now_ms(), None).unwrap();
+    let empty = cost_trend_with_conn(
+        &conn,
+        &range(UsageRangePreset::Last5h),
+        CostTrendView::BillingProfile,
+        now_ms(),
+        None,
+    )
+    .unwrap();
     assert_eq!(empty.state, CostTrendState::Empty);
     assert_eq!(empty.buckets.len(), 5, "空窗仍带桶骨架");
-    assert!(empty.buckets.iter().all(|b| !b.total.has_samples && b.total.usd.amount.is_none()));
+    assert!(empty
+        .buckets
+        .iter()
+        .all(|b| !b.total.has_samples && b.total.usd.amount.is_none()));
     assert_eq!(empty.total.token_usage, 0);
 
     // 全 dsh 日键补录不属于任何小时桶（窗口取数已过滤），不虚构小时金额。
@@ -5101,26 +5342,66 @@ fn cost_trend_empty_closed_and_no_catalog() {
          VALUES ('dsh','s1','','2026-10-17','2026-10-17','m','','measured',10,0,0,30,10,1,NULL,0,0)",
         [],
     ).unwrap();
-    let dsh_hour = cost_trend_with_conn(&conn, &range(UsageRangePreset::Last5h), CostTrendView::Total, now_ms(), None).unwrap();
-    assert_eq!(dsh_hour.total.token_usage, 0, "无有效小时键的行不落任何展示桶");
+    let dsh_hour = cost_trend_with_conn(
+        &conn,
+        &range(UsageRangePreset::Last5h),
+        CostTrendView::Total,
+        now_ms(),
+        None,
+    )
+    .unwrap();
+    assert_eq!(
+        dsh_hour.total.token_usage, 0,
+        "无有效小时键的行不落任何展示桶"
+    );
     assert_eq!(dsh_hour.total.usd.amount, None, "无有效样本不造零估价");
 
     // 关闭总开关 ⇒ 空态不带桶。
     conn.execute(
         "INSERT OR REPLACE INTO settings (key, value) VALUES ('usage.settings', ?1)",
-        params![serde_json::to_string(&multi_agents_manager_lib::services::usage::model::UsageSettings {
-            enabled: false,
-            ..Default::default()
-        }).unwrap()],
-    ).unwrap();
-    let closed = cost_trend_with_conn(&conn, &range(UsageRangePreset::Last7d), CostTrendView::Total, now_ms(), None).unwrap();
+        params![serde_json::to_string(
+            &multi_agents_manager_lib::services::usage::model::UsageSettings {
+                enabled: false,
+                ..Default::default()
+            }
+        )
+        .unwrap()],
+    )
+    .unwrap();
+    let closed = cost_trend_with_conn(
+        &conn,
+        &range(UsageRangePreset::Last7d),
+        CostTrendView::Total,
+        now_ms(),
+        None,
+    )
+    .unwrap();
     assert_eq!(closed.state, CostTrendState::Closed);
     assert!(closed.buckets.is_empty());
 
     // 无目录快照但有有效小时明细：仍有样本与 Token，金额 null、状态 unpriced。
     let conn2 = support::open_ledger_db("cost_trend_no_catalog");
-    add_trend_detail(&conn2, "2026-10-17T07", "2026-10-17", "codex", "p-a", "openai", "m", 1_000, 0, 0, 0);
-    let no_catalog = cost_trend_with_conn(&conn2, &range(UsageRangePreset::Last5h), CostTrendView::Model, now_ms(), None).unwrap();
+    add_trend_detail(
+        &conn2,
+        "2026-10-17T07",
+        "2026-10-17",
+        "codex",
+        "p-a",
+        "openai",
+        "m",
+        1_000,
+        0,
+        0,
+        0,
+    );
+    let no_catalog = cost_trend_with_conn(
+        &conn2,
+        &range(UsageRangePreset::Last5h),
+        CostTrendView::Model,
+        now_ms(),
+        None,
+    )
+    .unwrap();
     assert_eq!(no_catalog.state, CostTrendState::HasSamples);
     assert_eq!(no_catalog.total.usd.amount, None);
     assert_eq!(no_catalog.total.usd.status, CostStatus::Unpriced);
@@ -5134,19 +5415,37 @@ fn cost_trend_reconciles_grouped_costs_across_currencies() {
     let mut conn = support::open_ledger_db("cost_trend_reconcile");
     seed_identity_split_fixture(&conn); // codex/m $1 + claude/m $6 + mystery 缺价
     let by_model = grouped_costs_with_conn(
-        &conn, &range(UsageRangePreset::Last7d), DistributionGroup::Model, now_ms(), None,
-    ).unwrap();
+        &conn,
+        &range(UsageRangePreset::Last7d),
+        DistributionGroup::Model,
+        now_ms(),
+        None,
+    )
+    .unwrap();
     let trend = cost_trend_with_conn(
-        &conn, &range(UsageRangePreset::Last7d), CostTrendView::Model, now_ms(), None,
-    ).unwrap();
+        &conn,
+        &range(UsageRangePreset::Last7d),
+        CostTrendView::Model,
+        now_ms(),
+        None,
+    )
+    .unwrap();
 
     // 每组的定点金额 = 表对应组；全集 = 各组之和（不用展示串累加）。
     let mut sum_usd = 0i128;
     let mut sum_cny = 0i128;
     for series in &trend.series {
         let table = group_of(&by_model, &series.key);
-        assert_eq!(series.total.usd.amount, table.estimated_usd, "组 {} USD", series.key);
-        assert_eq!(series.total.cny.amount, table.estimated_cny, "组 {} CNY", series.key);
+        assert_eq!(
+            series.total.usd.amount, table.estimated_usd,
+            "组 {} USD",
+            series.key
+        );
+        assert_eq!(
+            series.total.cny.amount, table.estimated_cny,
+            "组 {} CNY",
+            series.key
+        );
         assert_eq!(series.total.usd.priced_tokens, table.priced_tokens);
         assert_eq!(series.total.usd.coverage_rate, table.coverage_rate);
         assert_eq!(series.total.cny.priced_tokens, table.priced_tokens_cny);
@@ -5165,33 +5464,86 @@ fn cost_trend_reconciles_grouped_costs_across_currencies() {
         }
         assert_eq!(
             Some(bucket_usd),
-            series.total.usd.amount.as_deref().map(parse_scaled_amount).or(Some(0)),
+            series
+                .total
+                .usd
+                .amount
+                .as_deref()
+                .map(parse_scaled_amount)
+                .or(Some(0)),
             "图桶累加 = 组全集（全缺价组累加为 0 且组金额为 null）"
         );
         assert_eq!(
-            series.values.iter().map(|v| v.usd.priced_tokens).sum::<i64>(),
+            series
+                .values
+                .iter()
+                .map(|v| v.usd.priced_tokens)
+                .sum::<i64>(),
             series.total.usd.priced_tokens,
             "图桶已计价 Token = 组全集"
         );
     }
-    assert_eq!(trend.total.usd.amount.as_deref().map(parse_scaled_amount), Some(sum_usd), "全集 = 各组之和");
-    assert_eq!(trend.total.cny.amount.as_deref().map(parse_scaled_amount), Some(sum_cny));
+    assert_eq!(
+        trend.total.usd.amount.as_deref().map(parse_scaled_amount),
+        Some(sum_usd),
+        "全集 = 各组之和"
+    );
+    assert_eq!(
+        trend.total.cny.amount.as_deref().map(parse_scaled_amount),
+        Some(sum_cny)
+    );
     assert_eq!(trend.total.usd.amount.as_deref(), Some("7"));
     assert_eq!(trend.total.usd.priced_tokens, 3_000_000);
     assert_eq!(trend.total.usd.unpriced_tokens, 500_000);
-    assert!(trend.series.iter().any(|s| s.total.usd.status == CostStatus::Unpriced && s.total.usd.amount.is_none()), "缺价 ≠ 免费");
+    assert!(
+        trend
+            .series
+            .iter()
+            .any(|s| s.total.usd.status == CostStatus::Unpriced && s.total.usd.amount.is_none()),
+        "缺价 ≠ 免费"
+    );
 
     // CNY 独立：为 claude/m 注入原生人民币价，USD 仍是 $6，CNY 变 ¥12，converted 不串。
-    let snapshot = multi_agents_manager_lib::database::dao::usage_billing::load_active_snapshot_meta_conn(&conn).unwrap().unwrap().0;
-    put_native(&mut conn, &snapshot, "openai", "expensive", [Some(12_000_000_000), None, None, None]);
-    let cny_trend = cost_trend_with_conn(&conn, &range(UsageRangePreset::Last7d), CostTrendView::Total, now_ms(), None).unwrap();
+    let snapshot =
+        multi_agents_manager_lib::database::dao::usage_billing::load_active_snapshot_meta_conn(
+            &conn,
+        )
+        .unwrap()
+        .unwrap()
+        .0;
+    put_native(
+        &mut conn,
+        &snapshot,
+        "openai",
+        "expensive",
+        [Some(12_000_000_000), None, None, None],
+    );
+    let cny_trend = cost_trend_with_conn(
+        &conn,
+        &range(UsageRangePreset::Last7d),
+        CostTrendView::Total,
+        now_ms(),
+        None,
+    )
+    .unwrap();
     assert!(cny_trend.total.cny.amount.is_some());
-    assert!(!cny_trend.total.usd.converted, "USD 不因 CNY 原生价改换算标记");
+    assert!(
+        !cny_trend.total.usd.converted,
+        "USD 不因 CNY 原生价改换算标记"
+    );
     assert!(cny_trend.total.cny.converted, "CNY 原生价不标换算");
 
     // 免费（`0` 价）与缺价（`null`）分开。
     let mut conn2 = support::open_ledger_db("cost_trend_free");
-    add_daily(&conn2, "2026-10-17", "codex", "openai", "measured", "free", 500);
+    add_daily(
+        &conn2,
+        "2026-10-17",
+        "codex",
+        "openai",
+        "measured",
+        "free",
+        500,
+    );
     conn2.execute(
         "INSERT INTO usage_detail
          (source_id, session_id, project_key, hour_key, day_key, model, provider,
@@ -5215,8 +5567,19 @@ fn cost_trend_reconciles_grouped_costs_across_currencies() {
         now_ms(),
     )
     .unwrap();
-    let free = cost_trend_with_conn(&conn2, &range(UsageRangePreset::Last7d), CostTrendView::Total, now_ms(), None).unwrap();
-    assert_eq!(free.total.usd.amount.as_deref(), Some("0"), "真实零价必须是 \"0\"");
+    let free = cost_trend_with_conn(
+        &conn2,
+        &range(UsageRangePreset::Last7d),
+        CostTrendView::Total,
+        now_ms(),
+        None,
+    )
+    .unwrap();
+    assert_eq!(
+        free.total.usd.amount.as_deref(),
+        Some("0"),
+        "真实零价必须是 \"0\""
+    );
     assert_eq!(free.total.usd.status, CostStatus::Priced);
 }
 
@@ -5225,11 +5588,37 @@ fn cost_trend_reconciles_grouped_costs_across_currencies() {
 fn cost_trend_fixed_point_and_corrections() {
     let conn = support::open_ledger_db("cost_trend_fixed_point");
     // input=0.000000001/M，1 token ⇒ 1e-15 USD。
-    add_trend_detail(&conn, "2026-10-17T07", "2026-10-17", "codex", "p-a", "openai", "m", 1, 0, 0, 0);
-    put_pricing(&conn, r#"{"openai":{"id":"openai","name":"OpenAI","models":{"m":{"id":"m","cost":{"input":0.000000001},"modalities":{"input":["text"],"output":["text"]}}}}}"#, 1_000);
-    let trend = cost_trend_with_conn(&conn, &range(UsageRangePreset::Last5h), CostTrendView::Total, now_ms(), None).unwrap();
+    add_trend_detail(
+        &conn,
+        "2026-10-17T07",
+        "2026-10-17",
+        "codex",
+        "p-a",
+        "openai",
+        "m",
+        1,
+        0,
+        0,
+        0,
+    );
+    put_pricing(
+        &conn,
+        r#"{"openai":{"id":"openai","name":"OpenAI","models":{"m":{"id":"m","cost":{"input":0.000000001},"modalities":{"input":["text"],"output":["text"]}}}}}"#,
+        1_000,
+    );
+    let trend = cost_trend_with_conn(
+        &conn,
+        &range(UsageRangePreset::Last5h),
+        CostTrendView::Total,
+        now_ms(),
+        None,
+    )
+    .unwrap();
     assert_eq!(trend.total.usd.amount.as_deref(), Some("0.000000000000001"));
-    assert_eq!(parse_scaled_amount(trend.total.usd.amount.as_deref().unwrap()), 1);
+    assert_eq!(
+        parse_scaled_amount(trend.total.usd.amount.as_deref().unwrap()),
+        1
+    );
 
     // 负 output 更正行：estimate_components 拒绝负分量，整行降级为不可估，不造负金额。
     let conn2 = support::open_ledger_db("cost_trend_negative_correction");
@@ -5241,13 +5630,31 @@ fn cost_trend_fixed_point_and_corrections() {
          VALUES ('codex','s1','','2026-10-17T07','2026-10-17','m','openai','measured',100,0,0,-50,100,1,NULL,0,0)",
         [],
     ).unwrap();
-    put_pricing(&conn2, &catalog(json!({
-        "m": {"id": "m", "cost": {"input": 1, "output": 10},
-              "modalities": {"input": ["text"], "output": ["text"]}}
-    })), 1_000);
-    let corrected = cost_trend_with_conn(&conn2, &range(UsageRangePreset::Last5h), CostTrendView::Total, now_ms(), None).unwrap();
-    assert_ne!(corrected.total.usd.amount, Some("-0.0001".to_string()), "不得出现负估价");
-    assert!(corrected.total.usd.amount.is_none(), "负分量整行降级为不可估");
+    put_pricing(
+        &conn2,
+        &catalog(json!({
+            "m": {"id": "m", "cost": {"input": 1, "output": 10},
+                  "modalities": {"input": ["text"], "output": ["text"]}}
+        })),
+        1_000,
+    );
+    let corrected = cost_trend_with_conn(
+        &conn2,
+        &range(UsageRangePreset::Last5h),
+        CostTrendView::Total,
+        now_ms(),
+        None,
+    )
+    .unwrap();
+    assert_ne!(
+        corrected.total.usd.amount,
+        Some("-0.0001".to_string()),
+        "不得出现负估价"
+    );
+    assert!(
+        corrected.total.usd.amount.is_none(),
+        "负分量整行降级为不可估"
+    );
 }
 
 /// 图、表同一快照时 wire 全覆盖：camelCase、无 grand total、组身份结构化且不含路径。
@@ -5255,17 +5662,40 @@ fn cost_trend_fixed_point_and_corrections() {
 fn cost_trend_wire_shape_and_projection_contract() {
     let conn = support::open_ledger_db("cost_trend_wire");
     seed_identity_split_fixture(&conn);
-    let trend = cost_trend_with_conn(&conn, &range(UsageRangePreset::Last7d), CostTrendView::BillingProfile, now_ms(), None).unwrap();
+    let trend = cost_trend_with_conn(
+        &conn,
+        &range(UsageRangePreset::Last7d),
+        CostTrendView::BillingProfile,
+        now_ms(),
+        None,
+    )
+    .unwrap();
     let json = serde_json::to_value(&trend).unwrap();
     let obj = json.as_object().unwrap();
-    for key in ["view", "granularity", "pricingGranularity", "state", "buckets", "series", "total", "pricing", "fxRate"] {
+    for key in [
+        "view",
+        "granularity",
+        "pricingGranularity",
+        "state",
+        "buckets",
+        "series",
+        "total",
+        "pricing",
+        "fxRate",
+    ] {
         assert!(obj.contains_key(key), "camelCase 字段缺失 {key}");
     }
-    assert!(!obj.contains_key("grandTotal") && !obj.contains_key("totalUsd"), "不输出全卡总额字段");
+    assert!(
+        !obj.contains_key("grandTotal") && !obj.contains_key("totalUsd"),
+        "不输出全卡总额字段"
+    );
     assert_eq!(obj["view"], "billingProfile");
     assert!(json.to_string().contains("pricedTokens"));
     assert_eq!(trend.buckets.len(), 7);
-    assert!(trend.series.iter().all(|s| s.values.len() == trend.buckets.len()));
+    assert!(trend
+        .series
+        .iter()
+        .all(|s| s.values.len() == trend.buckets.len()));
     assert!(!json.to_string().contains("p-alpha"), "不输出项目路径/标签");
 }
 
@@ -5278,46 +5708,115 @@ fn cost_trend_wire_shape_and_projection_contract() {
 fn cost_trend_day_key_backfill_marks_daily_fallback_but_real_hours_do_not() {
     let time_rule = || {
         timed_override_request(
-            "deepseek-chat", "5", None, Some("2"), None,
-            TimePriceTimezone::Local, &[("09:00", "12:00"), ("14:00", "18:00")],
+            "deepseek-chat",
+            "5",
+            None,
+            Some("2"),
+            None,
+            TimePriceTimezone::Local,
+            &[("09:00", "12:00"), ("14:00", "18:00")],
         )
     };
 
     // A) 日键补录：1M × 低谷 $2/M = $2，但低谷是日档假设 ⇒ dailyFallback=true。
     let mut day_key = support::open_ledger_db("cost_trend_fix_day_key_backfill");
-    add_detail_buckets(&day_key, "2026-10-16", "dsh", "", "deepseek-chat", 1_000_000, 0, 0, 0);
+    add_detail_buckets(
+        &day_key,
+        "2026-10-16",
+        "dsh",
+        "",
+        "deepseek-chat",
+        1_000_000,
+        0,
+        0,
+        0,
+    );
     pricing::set_override_with_conn(&mut day_key, &time_rule(), now_ms()).unwrap();
     let backfill = cost_trend_with_conn(
-        &day_key, &range(UsageRangePreset::Last7d), CostTrendView::Total, now_ms(), None,
-    ).unwrap();
-    assert_eq!(backfill.buckets.iter().find(|b| b.key == "2026-10-16").unwrap().total.usd.amount.as_deref(), Some("2"));
-    assert!(backfill.daily_fallback, "日键补录按低谷价必须显式标 dailyFallback（不是已知小时）");
+        &day_key,
+        &range(UsageRangePreset::Last7d),
+        CostTrendView::Total,
+        now_ms(),
+        None,
+    )
+    .unwrap();
+    assert_eq!(
+        backfill
+            .buckets
+            .iter()
+            .find(|b| b.key == "2026-10-16")
+            .unwrap()
+            .total
+            .usd
+            .amount
+            .as_deref(),
+        Some("2")
+    );
+    assert!(
+        backfill.daily_fallback,
+        "日键补录按低谷价必须显式标 dailyFallback（不是已知小时）"
+    );
     assert_eq!(backfill.pricing_granularity, UsageGranularity::Hour);
 
     // B) 真实高峰小时 09：1M × $5/M = $5，不标降级。
     let mut peak = support::open_ledger_db("cost_trend_fix_real_peak");
-    add_detail_buckets(&peak, "2026-10-16T09", "codex", "deepseek", "deepseek-chat", 1_000_000, 0, 0, 0);
+    add_detail_buckets(
+        &peak,
+        "2026-10-16T09",
+        "codex",
+        "deepseek",
+        "deepseek-chat",
+        1_000_000,
+        0,
+        0,
+        0,
+    );
     pricing::set_override_with_conn(&mut peak, &time_rule(), now_ms()).unwrap();
     let peak_trend = cost_trend_with_conn(
-        &peak, &range(UsageRangePreset::Last7d), CostTrendView::Total, now_ms(), None,
-    ).unwrap();
+        &peak,
+        &range(UsageRangePreset::Last7d),
+        CostTrendView::Total,
+        now_ms(),
+        None,
+    )
+    .unwrap();
     assert_eq!(peak_trend.total.usd.amount.as_deref(), Some("5"));
     assert!(!peak_trend.daily_fallback, "真实高峰小时不得标日档降级");
 
     // C) 真实低谷小时 08：同样是 $2/M，但有真实小时证据 ⇒ 不标降级。
     let mut offpeak = support::open_ledger_db("cost_trend_fix_real_offpeak");
-    add_detail_buckets(&offpeak, "2026-10-16T08", "codex", "deepseek", "deepseek-chat", 1_000_000, 0, 0, 0);
+    add_detail_buckets(
+        &offpeak,
+        "2026-10-16T08",
+        "codex",
+        "deepseek",
+        "deepseek-chat",
+        1_000_000,
+        0,
+        0,
+        0,
+    );
     pricing::set_override_with_conn(&mut offpeak, &time_rule(), now_ms()).unwrap();
     let offpeak_trend = cost_trend_with_conn(
-        &offpeak, &range(UsageRangePreset::Last7d), CostTrendView::Total, now_ms(), None,
-    ).unwrap();
+        &offpeak,
+        &range(UsageRangePreset::Last7d),
+        CostTrendView::Total,
+        now_ms(),
+        None,
+    )
+    .unwrap();
     assert_eq!(offpeak_trend.total.usd.amount.as_deref(), Some("2"));
     assert!(!offpeak_trend.daily_fallback, "真实低谷小时不得标日档降级");
 
     // D) 小时展示档：日键补录不属于任何小时柱（不伪造小时）。
     let hour_view = cost_trend_with_conn(
-        &day_key, &range(UsageRangePreset::Last5h), CostTrendView::Total, now_ms(), None,
-    ).unwrap();
+        &day_key,
+        &range(UsageRangePreset::Last5h),
+        CostTrendView::Total,
+        now_ms(),
+        None,
+    )
+    .unwrap();
     assert!(hour_view.buckets.iter().all(|b| !b.total.has_samples));
 }
 
@@ -5326,7 +5825,19 @@ fn cost_trend_day_key_backfill_marks_daily_fallback_but_real_hours_do_not() {
 #[test]
 fn cost_trend_coverage_incomparable_keeps_amount_and_uses_partial_status() {
     let conn = support::open_ledger_db("cost_trend_fix_coverage_incomparable");
-    add_trend_detail(&conn, "2026-10-17T07", "2026-10-17", "codex", "p-a", "openai", "m", 100, 0, 0, 0);
+    add_trend_detail(
+        &conn,
+        "2026-10-17T07",
+        "2026-10-17",
+        "codex",
+        "p-a",
+        "openai",
+        "m",
+        100,
+        0,
+        0,
+        0,
+    );
     // 净更正行：output=-50 且 request_total=0 ⇒ token_usage=-50，不产生已计价分量。
     conn.execute(
         "INSERT INTO usage_detail
@@ -5336,19 +5847,39 @@ fn cost_trend_coverage_incomparable_keeps_amount_and_uses_partial_status() {
          VALUES ('codex','s-correction','p-a','2026-10-17T07','2026-10-17','m','openai','measured',0,0,0,-50,0,1,NULL,0,0)",
         [],
     ).unwrap();
-    put_pricing(&conn, &catalog(json!({
-        "m": {"id": "m", "cost": {"input": 1, "output": 1},
-              "modalities": {"input": ["text"], "output": ["text"]}}
-    })), 1_000);
+    put_pricing(
+        &conn,
+        &catalog(json!({
+            "m": {"id": "m", "cost": {"input": 1, "output": 1},
+                  "modalities": {"input": ["text"], "output": ["text"]}}
+        })),
+        1_000,
+    );
 
     let trend = cost_trend_with_conn(
-        &conn, &range(UsageRangePreset::Last5h), CostTrendView::Total, now_ms(), None,
-    ).unwrap();
+        &conn,
+        &range(UsageRangePreset::Last5h),
+        CostTrendView::Total,
+        now_ms(),
+        None,
+    )
+    .unwrap();
     assert_eq!(trend.total.token_usage, 50, "净更正后总量 100-50=50");
     assert_eq!(trend.total.usd.priced_tokens, 100);
-    assert_eq!(trend.total.usd.amount.as_deref(), Some("0.0001"), "已估金额不丢");
-    assert_eq!(trend.total.usd.coverage_rate, None, "100/50=200% 不可比 ⇒ coverage=null");
-    assert_eq!(trend.total.usd.status, CostStatus::Partial, "有价但覆盖不可证 ⇒ Partial，不是 Unpriced");
+    assert_eq!(
+        trend.total.usd.amount.as_deref(),
+        Some("0.0001"),
+        "已估金额不丢"
+    );
+    assert_eq!(
+        trend.total.usd.coverage_rate, None,
+        "100/50=200% 不可比 ⇒ coverage=null"
+    );
+    assert_eq!(
+        trend.total.usd.status,
+        CostStatus::Partial,
+        "有价但覆盖不可证 ⇒ Partial，不是 Unpriced"
+    );
     assert_ne!(trend.total.usd.amount, None);
 }
 
@@ -5359,15 +5890,32 @@ fn cost_trend_coverage_empty_zero_and_single_currency_independent() {
     // 空窗
     let empty = support::open_ledger_db("cost_trend_fix_cov_empty");
     let empty_trend = cost_trend_with_conn(
-        &empty, &range(UsageRangePreset::Last5h), CostTrendView::Total, now_ms(), None,
-    ).unwrap();
+        &empty,
+        &range(UsageRangePreset::Last5h),
+        CostTrendView::Total,
+        now_ms(),
+        None,
+    )
+    .unwrap();
     assert_eq!(empty_trend.total.usd.coverage_rate, None);
     assert_eq!(empty_trend.total.usd.status, CostStatus::Unpriced);
     assert_eq!(empty_trend.total.usd.amount, None);
 
     // 真实零价（显式手动 0 覆盖）
     let mut zero = support::open_ledger_db("cost_trend_fix_cov_zero");
-    add_trend_detail(&zero, "2026-10-17T07", "2026-10-17", "codex", "p-a", "openai", "free", 500, 0, 0, 0);
+    add_trend_detail(
+        &zero,
+        "2026-10-17T07",
+        "2026-10-17",
+        "codex",
+        "p-a",
+        "openai",
+        "free",
+        500,
+        0,
+        0,
+        0,
+    );
     pricing::set_override_with_conn(
         &mut zero,
         &PriceOverrideRequest {
@@ -5380,28 +5928,67 @@ fn cost_trend_coverage_empty_zero_and_single_currency_independent() {
             time_rule: None,
         },
         now_ms(),
-    ).unwrap();
+    )
+    .unwrap();
     let zero_trend = cost_trend_with_conn(
-        &zero, &range(UsageRangePreset::Last5h), CostTrendView::Total, now_ms(), None,
-    ).unwrap();
+        &zero,
+        &range(UsageRangePreset::Last5h),
+        CostTrendView::Total,
+        now_ms(),
+        None,
+    )
+    .unwrap();
     assert_eq!(zero_trend.total.usd.amount.as_deref(), Some("0"));
     assert_eq!(zero_trend.total.usd.coverage_rate, Some(1.0));
     assert_eq!(zero_trend.total.usd.status, CostStatus::Priced);
 
     // 单币独立：USD 目录全价；原生 CNY 价表全空 ⇒ CNY 无可估分量。
     let mut one = support::open_ledger_db("cost_trend_fix_cov_single_currency");
-    add_trend_detail(&one, "2026-10-17T07", "2026-10-17", "codex", "p-a", "openai", "m", 1_000, 0, 0, 0);
-    put_pricing(&one, &catalog(json!({
-        "m": {"id": "m", "cost": {"input": 1, "output": 0},
-              "modalities": {"input": ["text"], "output": ["text"]}}
-    })), 1_000);
-    let snapshot = multi_agents_manager_lib::database::dao::usage_billing::load_active_snapshot_meta_conn(&one).unwrap().unwrap().0;
+    add_trend_detail(
+        &one,
+        "2026-10-17T07",
+        "2026-10-17",
+        "codex",
+        "p-a",
+        "openai",
+        "m",
+        1_000,
+        0,
+        0,
+        0,
+    );
+    put_pricing(
+        &one,
+        &catalog(json!({
+            "m": {"id": "m", "cost": {"input": 1, "output": 0},
+                  "modalities": {"input": ["text"], "output": ["text"]}}
+        })),
+        1_000,
+    );
+    let snapshot =
+        multi_agents_manager_lib::database::dao::usage_billing::load_active_snapshot_meta_conn(
+            &one,
+        )
+        .unwrap()
+        .unwrap()
+        .0;
     // 原生人民币条目只给出 output 价；本行只有 input ⇒ CNY 无可估分量，
     // 不靠「全 None 条目」（DAO 会跳过）也不改现有换算规则。
-    put_native(&mut one, &snapshot, "openai", "m", [None, None, None, Some(10_000_000_000)]);
+    put_native(
+        &mut one,
+        &snapshot,
+        "openai",
+        "m",
+        [None, None, None, Some(10_000_000_000)],
+    );
     let one_trend = cost_trend_with_conn(
-        &one, &range(UsageRangePreset::Last5h), CostTrendView::Total, now_ms(), None,
-    ).unwrap();
+        &one,
+        &range(UsageRangePreset::Last5h),
+        CostTrendView::Total,
+        now_ms(),
+        None,
+    )
+    .unwrap();
     assert_eq!(one_trend.total.usd.amount.as_deref(), Some("0.001"));
     assert_eq!(one_trend.total.usd.status, CostStatus::Priced);
     assert_eq!(one_trend.total.cny.amount, None);
@@ -5417,24 +6004,75 @@ fn cost_trend_coverage_empty_zero_and_single_currency_independent() {
 fn cost_trend_duplicate_hour_and_cross_midnight_boundary() {
     let conn = support::open_ledger_db("cost_trend_fix_dup_cross_midnight");
     // 重复小时键（两行同 hour_key 不同项目）⇒ 同桶一次累加 $2。
-    add_trend_detail(&conn, "2026-10-16T23", "2026-10-16", "codex", "p-a", "openai", "m", 1_000_000, 0, 0, 0);
-    add_trend_detail(&conn, "2026-10-16T23", "2026-10-16", "codex", "p-b", "openai", "m", 1_000_000, 0, 0, 0);
+    add_trend_detail(
+        &conn,
+        "2026-10-16T23",
+        "2026-10-16",
+        "codex",
+        "p-a",
+        "openai",
+        "m",
+        1_000_000,
+        0,
+        0,
+        0,
+    );
+    add_trend_detail(
+        &conn,
+        "2026-10-16T23",
+        "2026-10-16",
+        "codex",
+        "p-b",
+        "openai",
+        "m",
+        1_000_000,
+        0,
+        0,
+        0,
+    );
     // 跨午夜下一小时 ⇒ 落 10-17 日桶 $1。
-    add_trend_detail(&conn, "2026-10-17T00", "2026-10-17", "codex", "p-a", "openai", "m", 1_000_000, 0, 0, 0);
-    put_pricing(&conn, &catalog(json!({
-        "m": {"id": "m", "cost": {"input": 1, "output": 0},
-              "modalities": {"input": ["text"], "output": ["text"]}}
-    })), 1_000);
+    add_trend_detail(
+        &conn,
+        "2026-10-17T00",
+        "2026-10-17",
+        "codex",
+        "p-a",
+        "openai",
+        "m",
+        1_000_000,
+        0,
+        0,
+        0,
+    );
+    put_pricing(
+        &conn,
+        &catalog(json!({
+            "m": {"id": "m", "cost": {"input": 1, "output": 0},
+                  "modalities": {"input": ["text"], "output": ["text"]}}
+        })),
+        1_000,
+    );
 
     let trend = cost_trend_with_conn(
-        &conn, &range(UsageRangePreset::Last7d), CostTrendView::Model, now_ms(), None,
-    ).unwrap();
+        &conn,
+        &range(UsageRangePreset::Last7d),
+        CostTrendView::Model,
+        now_ms(),
+        None,
+    )
+    .unwrap();
     let keys: Vec<&str> = trend.buckets.iter().map(|b| b.key.as_str()).collect();
     let mut unique = keys.clone();
     unique.dedup();
     assert_eq!(keys, unique, "桶键唯一，重复小时键不拆两柱");
-    assert_eq!(trend_of(&trend, "2026-10-16", None).usd.amount.as_deref(), Some("2"));
-    assert_eq!(trend_of(&trend, "2026-10-17", None).usd.amount.as_deref(), Some("1"));
+    assert_eq!(
+        trend_of(&trend, "2026-10-16", None).usd.amount.as_deref(),
+        Some("2")
+    );
+    assert_eq!(
+        trend_of(&trend, "2026-10-17", None).usd.amount.as_deref(),
+        Some("1")
+    );
     assert_eq!(trend.total.usd.amount.as_deref(), Some("3"));
 }
 
@@ -5444,22 +6082,60 @@ fn cost_trend_duplicate_hour_and_cross_midnight_boundary() {
 fn cost_trend_series_channel_kind_merges_native_provider_like_four_dim() {
     let conn = support::open_ledger_db("cost_trend_fix_channel_kind_merge");
     // 别名行（p-a / Zulu→Alpha）先到，原生同名 Provider 行（p-z / Alpha）后到。
-    add_trend_detail(&conn, "2026-10-17T07", "2026-10-17", "codex", "p-a", "Zulu", "m", 1_000, 0, 0, 0);
-    add_trend_detail(&conn, "2026-10-17T08", "2026-10-17", "codex", "p-z", "Alpha", "m", 1_000, 0, 0, 0);
+    add_trend_detail(
+        &conn,
+        "2026-10-17T07",
+        "2026-10-17",
+        "codex",
+        "p-a",
+        "Zulu",
+        "m",
+        1_000,
+        0,
+        0,
+        0,
+    );
+    add_trend_detail(
+        &conn,
+        "2026-10-17T08",
+        "2026-10-17",
+        "codex",
+        "p-z",
+        "Alpha",
+        "m",
+        1_000,
+        0,
+        0,
+        0,
+    );
     conn.execute(
         "INSERT INTO usage_provider_alias
          (id, kind, provider_raw, source_id, model_id, display_name, created_at, updated_at)
          VALUES ('a1', 'provider', 'Zulu', NULL, NULL, 'Alpha', 0, 0)",
         [],
-    ).unwrap();
-    put_pricing(&conn, &catalog(json!({
-        "m": {"id": "m", "cost": {"input": 1, "output": 0},
-              "modalities": {"input": ["text"], "output": ["text"]}}
-    })), 1_000);
+    )
+    .unwrap();
+    put_pricing(
+        &conn,
+        &catalog(json!({
+            "m": {"id": "m", "cost": {"input": 1, "output": 0},
+                  "modalities": {"input": ["text"], "output": ["text"]}}
+        })),
+        1_000,
+    );
 
     let trend = cost_trend_with_conn(
-        &conn, &range(UsageRangePreset::Last5h), CostTrendView::BillingProfile, now_ms(), None,
-    ).unwrap();
+        &conn,
+        &range(UsageRangePreset::Last5h),
+        CostTrendView::BillingProfile,
+        now_ms(),
+        None,
+    )
+    .unwrap();
     assert_eq!(trend.series.len(), 1, "两行显示渠道合并为一组");
-    assert_eq!(trend.series[0].channel_kind, Some(ChannelKind::Provider), "原生同名 Provider 定调");
+    assert_eq!(
+        trend.series[0].channel_kind,
+        Some(ChannelKind::Provider),
+        "原生同名 Provider 定调"
+    );
 }

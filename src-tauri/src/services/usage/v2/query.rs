@@ -2554,7 +2554,13 @@ mod tests {
     /// 只有 requests 的空回合和空窗为 false。
     #[test]
     fn grouped_trend_has_measured_tokens_distinguishes_net_zero_from_unmeasured() {
-        let insert = |conn: &Connection, session: &str, fresh: i64, read: i64, write: i64, output: i64, request_total: i64| {
+        let insert = |conn: &Connection,
+                      session: &str,
+                      fresh: i64,
+                      read: i64,
+                      write: i64,
+                      output: i64,
+                      request_total: i64| {
             conn.execute(
                 "INSERT INTO usage_detail
                  (source_id, session_id, project_key, hour_key, day_key, model, provider,
@@ -2570,36 +2576,62 @@ mod tests {
         // A) 空窗。
         let conn = mem();
         let empty = grouped_trend_with_conn(
-            &conn, &range(UsageRangePreset::Today), DistributionGroup::Model, now_ms(),
-        ).unwrap();
+            &conn,
+            &range(UsageRangePreset::Today),
+            DistributionGroup::Model,
+            now_ms(),
+        )
+        .unwrap();
         assert!(!empty.has_measured_tokens, "空窗未测量 ⇒ false");
         assert_eq!(empty.total_tokens, 0);
 
         // B) 真实空回合：只有 requests=1，四桶与 request_total 全 0 ⇒ false。
         insert(&conn, "empty-round", 0, 0, 0, 0, 0);
         let empty_round = grouped_trend_with_conn(
-            &conn, &range(UsageRangePreset::Today), DistributionGroup::Model, now_ms(),
-        ).unwrap();
-        assert!(!empty_round.has_measured_tokens, "仅 1 个请求但零计量 ⇒ false");
+            &conn,
+            &range(UsageRangePreset::Today),
+            DistributionGroup::Model,
+            now_ms(),
+        )
+        .unwrap();
+        assert!(
+            !empty_round.has_measured_tokens,
+            "仅 1 个请求但零计量 ⇒ false"
+        );
 
         // C) 跨行 +5/-5 相抵：每行 output 非零 ⇒ true，净额仍 0。
         insert(&conn, "plus", 0, 0, 0, 5, 0);
         insert(&conn, "minus", 0, 0, 0, -5, 0);
         let net_zero = grouped_trend_with_conn(
-            &conn, &range(UsageRangePreset::Today), DistributionGroup::Model, now_ms(),
-        ).unwrap();
+            &conn,
+            &range(UsageRangePreset::Today),
+            DistributionGroup::Model,
+            now_ms(),
+        )
+        .unwrap();
         assert!(net_zero.has_measured_tokens, "跨行 +5/-5 计量 ⇒ true");
         assert_eq!(net_zero.total_tokens, 0, "净额仍为 0，不改动原 Token 口径");
         let wire = serde_json::to_value(&net_zero).unwrap();
-        assert_eq!(wire["hasMeasuredTokens"], serde_json::json!(true), "wire 必须 camelCase");
+        assert_eq!(
+            wire["hasMeasuredTokens"],
+            serde_json::json!(true),
+            "wire 必须 camelCase"
+        );
 
         // D) 同一行字段净为 0：request_total=5 与 output=-5 各自非零，hero=0 ⇒ true。
         let conn2 = mem();
         insert(&conn2, "field-zero", 0, 0, 0, -5, 5);
         let field_zero = grouped_trend_with_conn(
-            &conn2, &range(UsageRangePreset::Today), DistributionGroup::Model, now_ms(),
-        ).unwrap();
-        assert!(field_zero.has_measured_tokens, "同一行分量相抵仍须按字段非零判为已测量");
+            &conn2,
+            &range(UsageRangePreset::Today),
+            DistributionGroup::Model,
+            now_ms(),
+        )
+        .unwrap();
+        assert!(
+            field_zero.has_measured_tokens,
+            "同一行分量相抵仍须按字段非零判为已测量"
+        );
         assert_eq!(field_zero.total_tokens, 0, "hero=0 的净额不变");
     }
 

@@ -32,12 +32,12 @@ use multi_agents_manager_lib::services::usage::model::{
 };
 use multi_agents_manager_lib::services::usage::v2::model::{
     AttributionKind, BillingCommit, ChannelKind, ChannelOption, CostComponents, CostRow,
-    CostStatus, CostTrendView, DistributionGroup, DistributionRow, IdentityKey, ModelDisplayNameRequest,
-    ObservedModelEntry, PriceCurrency, PriceOverrideRequest, PriceOverrideView, PriceRuleKind,
-    PricingAutoMatch, PricingBasis, PricingCatalogEntry, PricingCatalogSearch,
-    PricingIdentityRequest, PricingQuotePreview, PricingReference, ProviderAliasConfig,
-    ProviderAliasKind, ProviderAliasRule, TimePriceRule, TimePriceTimezone, TimePriceWindow,
-    TrendSelection,
+    CostStatus, CostTrendView, DistributionGroup, DistributionRow, IdentityKey,
+    ModelDisplayNameRequest, ObservedModelEntry, PriceCurrency, PriceOverrideRequest,
+    PriceOverrideView, PriceRuleKind, PricingAutoMatch, PricingBasis, PricingCatalogEntry,
+    PricingCatalogSearch, PricingIdentityRequest, PricingQuotePreview, PricingReference,
+    ProviderAliasConfig, ProviderAliasKind, ProviderAliasRule, TimePriceRule, TimePriceTimezone,
+    TimePriceWindow, TrendSelection,
 };
 use multi_agents_manager_lib::services::usage::v2::pricing;
 
@@ -3145,9 +3145,16 @@ fn v2_cost_trend_command_round_trip_wire_and_conservation() {
         ))
         .expect("usage_cost_trend 必须成功");
         let wire = serde_json::to_value(&trend).unwrap();
-        assert_eq!(obj_keys(&wire), top_keys, "UsageCostTrend 顶层 wire 逐字冻结");
+        assert_eq!(
+            obj_keys(&wire),
+            top_keys,
+            "UsageCostTrend 顶层 wire 逐字冻结"
+        );
         assert_eq!(wire["view"], serde_json::to_value(view).unwrap());
-        assert!(wire["buckets"].as_array().unwrap().len() > 0, "窗口必须有桶");
+        assert!(
+            !wire["buckets"].as_array().unwrap().is_empty(),
+            "窗口必须有桶"
+        );
         for bucket in wire["buckets"].as_array().unwrap() {
             assert_eq!(obj_keys(bucket), vec!["key", "label", "total"]);
             let value = &bucket["total"];
@@ -3156,7 +3163,10 @@ fn v2_cost_trend_command_round_trip_wire_and_conservation() {
             assert_eq!(obj_keys(&value["cny"]), currency_keys);
         }
         assert_eq!(obj_keys(&wire["total"]), value_keys);
-        assert_eq!(wire["series"].as_array().unwrap().is_empty(), matches!(view, CostTrendView::Total));
+        assert_eq!(
+            wire["series"].as_array().unwrap().is_empty(),
+            matches!(view, CostTrendView::Total)
+        );
         for series in wire["series"].as_array().unwrap() {
             assert_eq!(
                 series["values"].as_array().unwrap().len(),
@@ -3194,7 +3204,10 @@ fn v2_cost_trend_command_round_trip_wire_and_conservation() {
         None,
     ))
     .expect("关闭态 usage_cost_trend 必须成功");
-    assert_eq!(closed.state, multi_agents_manager_lib::services::usage::v2::model::CostTrendState::Closed);
+    assert_eq!(
+        closed.state,
+        multi_agents_manager_lib::services::usage::v2::model::CostTrendState::Closed
+    );
     assert!(closed.buckets.is_empty() && closed.series.is_empty());
     tauri::async_runtime::block_on(ipc::usage_set_settings(UsageSettingsPatch {
         enabled: Some(true),
