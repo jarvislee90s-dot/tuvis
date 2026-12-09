@@ -17025,35 +17025,16 @@ mod tests {
             fn locate_and_send_key_inner(&self, pid: u32, key: &str) -> Result<(), String> {
                 self.inner.locate_and_send_key(pid, key)
             }
+            /// **普通入口直接失败**（P1）：本假体只允许经 checked 分支发布 Clear 并
+            /// 调用传入的 pre_write。若生产某天绕过 checked 调普通入口，测试立即变红，
+            /// 不会因假体自己落盘+自查而假绿。
             fn locate_and_send_key_spec(
                 &self,
-                pid: u32,
-                key: &str,
-                spec: &crate::inject::families::FamilySpec,
+                _pid: u32,
+                _key: &str,
+                _spec: &crate::inject::families::FamilySpec,
             ) -> Result<(), String> {
-                // 首检已通过后才到这里：先发布 Clear，再交给闸门判断。
-                if !self
-                    .published
-                    .swap(true, std::sync::atomic::Ordering::SeqCst)
-                {
-                    let clear = crate::monitor::hooks::HookEvent {
-                        event: "Stop".into(),
-                        ts: chrono::Utc::now().timestamp(),
-                        last_event_at: String::new(),
-                        session_id: self.session_id.clone(),
-                        tool_name: String::new(),
-                        tool_input: None,
-                        message: None,
-                    };
-                    crate::monitor::hooks::write_clear_spool_from_event(&self.events_dir, &clear)
-                        .unwrap();
-                }
-                // 由外层 ClearGatedInjector 的 pre_write 闸判（这里再查一次等价）。
-                if crate::monitor::hooks::has_pending_clear_for(&self.events_dir, &self.session_id)
-                {
-                    return Err("clear_pending".into());
-                }
-                self.inner.locate_and_send_key_spec(pid, key, spec)
+                Err("TEST_INJECTOR_PLAIN_BYPASS: 生产路径必须走 checked 入口（写前闸）".into())
             }
             fn locate_and_send_key_spec_deadline_checked(
                 &self,

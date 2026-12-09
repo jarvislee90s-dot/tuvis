@@ -1029,27 +1029,76 @@ fn input_area_boundary_line(text: &str) -> bool {
         || (text.starts_with('╰') && text.ends_with('╯') && text.contains('─'))
 }
 
-/// **同帧活动输入区证据**（T5 P1 口径）：用于「上下文是否安全发键」的判据，
-/// 与「当前档是否可识别」分离。
+/// **同帧活动输入区证据**（T5 P1）：用于「上下文是否安全发键」的判据，与
+/// 「当前档是否可识别」分离。
 ///
-/// - opencode：需要圆角输入框（`╭…╮` + `╰…╯` 且框内为空）或 `>` / `❯` 提示符；
-/// - claude：需要提示符行（`>` / `❯` / `›`）；
-/// - 其余工具（codex/kimi）由各自既有判据承担，这里保守返回 true（行为不变）。
-///
-/// 截断正文行（唯一非空行或紧随分隔线）不含上述证据 → false。
+/// **必须是同帧完整结构**，不接受「全屏任意一行」：
+/// - opencode：自底向上，末条非空行（或其上一行）之后存在**完整的空输入框**
+///   —— `╭─…─╮` 顶边 + 全空框体 + `╰─…─╯` 底边三者相邻成组；或紧贴末尾的
+///   提示符行 `>` / `❯` / `›`。
+///   单独的圆角底边行、正文里的分隔线、以及与输入框不相邻的提示符都不算。
+/// - claude：末尾连续若干行内出现提示符行（`>` / `❯` / `›`）。
+/// - 其余工具（codex/kimi）由各自既有判据承担，这里不额外收紧。
 pub fn screen_has_input_context(tool: &str, lines: &[String]) -> bool {
-    let has_prompt = lines
+    let nonempty: Vec<usize> = lines
+        .iter()
+        .enumerate()
+        .filter(|(_, line)| !line.trim().is_empty())
+        .map(|(i, _)| i)
+        .collect();
+    let Some(&last) = nonempty.last() else {
+        return false;
+    };
+    let tail_start = nonempty
+        .iter()
+        .rev()
+        .take(12)
+        .min()
+        .copied()
+        .unwrap_or(last);
+    let tail_has_prompt = lines[tail_start..=last]
         .iter()
         .any(|line| matches!(line.trim(), ">" | "❯" | "›"));
     match tool {
         "opencode" => {
-            let has_box = lines.iter().any(|line| {
-                let t = line.trim();
-                t.starts_with('╰') && t.ends_with('╯') && t.contains('─')
-            });
-            has_box || has_prompt
+            // 末尾附近必须存在**完整空输入框**（顶边+空框体+底边相邻成组）。
+            let near = &lines[tail_start.min(last.saturating_sub(24))..=last];
+            let complete_box = {
+                let mut found = false;
+                for (offset, line) in near.iter().enumerate() {
+                    let edge = line.trim();
+                    if !(edge.starts_with('╰') && edge.ends_with('╯') && edge.contains('─')) {
+                        continue;
+                    }
+                    // 向上找顶边（限 6 行内），并要求中间所有行都是空框体。
+                    let abs_bottom = tail_start.min(last.saturating_sub(24)) + offset;
+                    let top = lines[..abs_bottom]
+                        .iter()
+                        .enumerate()
+                        .rev()
+                        .take(6)
+                        .find(|(_, l)| {
+                            let e = l.trim();
+                            e.starts_with('╭') && e.ends_with('╮') && e.contains('─')
+                        })
+                        .map(|(i, _)| i);
+                    let Some(top) = top else { continue };
+                    let interior_ok = lines[top + 1..abs_bottom].iter().all(|l| {
+                        l.trim()
+                            .strip_prefix('│')
+                            .and_then(|x| x.strip_suffix('│'))
+                            .is_some_and(|x| x.trim().is_empty())
+                    });
+                    if interior_ok && abs_bottom > top {
+                        found = true;
+                        break;
+                    }
+                }
+                found
+            };
+            complete_box || tail_has_prompt
         }
-        "claude" => has_prompt,
+        "claude" => tail_has_prompt,
         _ => true,
     }
 }

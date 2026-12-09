@@ -1293,6 +1293,12 @@ pub fn mark_pending_clear_block(session_id: &str) {
     }
 }
 
+/// 测试夹具：按 SID 移除单个会话闸门（并行安全，替代全表清空）。
+#[cfg(test)]
+pub(crate) fn reset_session_gate_for_test(session_id: &str) {
+    evict_session_gate(session_id);
+}
+
 fn evict_session_gate(session_id: &str) {
     let mut map = SESSION_GATES.lock().unwrap_or_else(|e| e.into_inner());
     map.remove(session_id);

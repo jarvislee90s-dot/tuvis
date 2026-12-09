@@ -3948,12 +3948,14 @@ fn macos_mode_screen_safe(tool: &str, lines: &[String]) -> bool {
                         })
                 })
             })
-        }) && crate::inject::mode::parse_mode_from_screen(tool, lines).is_some()
+        })
+        // **档位识别与输入区证据分离**（P1）：这里只要求输入区结构；当前档是否
+        // 可识别由调用方决定（step 组仅 opencode/kimi 允许未知相对动作，多一次
+        // 有界回读且不推算目标）。claude 环含完全信任 → 未知时仍拒绝。
     } else {
-        crate::inject::mode::parse_mode_from_screen(tool, lines).is_some()
-            && lines
-                .iter()
-                .any(|line| matches!(line.trim(), ">" | "❯" | "›"))
+        lines
+            .iter()
+            .any(|line| matches!(line.trim(), ">" | "❯" | "›"))
     };
     input_proven
         && !macos_has_active_approval(lines)
@@ -4461,6 +4463,7 @@ fn approve_options_scan(st: &Arc<RemoteState>, session_id: &str) -> Option<Appro
 }
 
 /// 审批点 plan 聚合载荷（批次丙 T8）
+#[derive(Debug, Clone)]
 struct ApprovePlanBody {
     /// 计划 markdown 全文（claude/codex：消息流 kind="plan" 消息）
     /// 或计划文件路径（kimi：T7 的 kind="plan-file" 卡）
@@ -4494,34 +4497,76 @@ struct ApprovePlanBody {
 /// **为什么用「紧邻」而不是「窗口内任意正文」**：避免把**更早**的正文卡（上一版计划）
 /// 与**最新**的文件卡（这一版计划）错配成一对——紧邻性是 `kimi_plan_cards` 的确定性
 /// 产物，只有同一事件的两半才满足。
-/// 最新**待决事件**的正文（P1：先定事件，再在事件内选正文/文件）。
+/// **唯一最新的待决计划事件**（P1：展示、文件绑定、令牌三者共用）。
 ///
-/// 判定顺序：取尾部最后一条计划类消息作为「最新待决事件」的锚；该事件由
-/// 同一 event_id 的消息组成（缺 id 时退化为紧邻同 ts）。事件内**优先正文卡**
-/// （`kind="plan"`），没有正文才用文件卡自身作为正文来源（路径仍由
-/// `resolve_plan_binding` 做同事件校验）。
-fn plan_from_page(msgs: &[crate::remote::content::SessionMessage]) -> Option<ApprovePlanBody> {
-    let last = msgs
+/// 事件身份**只认同一 `event_id`**；两个计划类消息都缺 id 时**不**因相邻或同
+/// `ts` 归为同一事件（无法证明同源）——此时事件就是该消息自身，保守处理。
+#[derive(Debug, Clone)]
+struct PlanEvent {
+    /// 事件身份：`event_id`，无 id 时退回 `ts:<ts>`（仅作令牌区分，不作同源证）。
+    event_key: String,
+    /// 展示正文（事件内 `kind="plan"` 优先，否则锚自身）。
+    body: ApprovePlanBody,
+    /// 同事件的计划文件卡路径（仅当文件卡与锚同 `event_id`，或锚自身即文件卡）。
+    file_path: Option<String>,
+}
+
+/// 从尾部确定**最新待决事件**，再在该事件内选正文与文件卡。
+fn latest_plan_event(msgs: &[crate::remote::content::SessionMessage]) -> Option<PlanEvent> {
+    let anchor_idx = msgs
         .iter()
         .rposition(|m| matches!(m.kind.as_str(), "plan" | "plan-file"))?;
-    let anchor = &msgs[last];
+    let anchor = &msgs[anchor_idx];
+    let anchor_id = anchor.event_id.as_deref();
     let same_event = |m: &crate::remote::content::SessionMessage| -> bool {
-        match (m.event_id.as_deref(), anchor.event_id.as_deref()) {
+        match (m.event_id.as_deref(), anchor_id) {
+            // 只有**同一非空 event_id** 才是同一事件。
             (Some(a), Some(b)) => a == b,
-            (None, None) => m.ts.is_some() && m.ts == anchor.ts,
-            _ => false,
+            // 缺 id：不因相邻/同 ts 归并——只承认消息自身。
+            _ => std::ptr::eq(m, anchor),
         }
     };
-    // 事件内正文卡优先（同事件、kind=plan），否则用锚自身。
-    let body = msgs
+    let body_src = msgs
         .iter()
         .filter(|m| m.kind == "plan" && same_event(m))
         .last()
         .unwrap_or(anchor);
-    Some(ApprovePlanBody {
-        content: body.content.clone(),
-        is_file: body.kind == "plan-file",
+    let body = ApprovePlanBody {
+        content: body_src.content.clone(),
+        is_file: body_src.kind == "plan-file",
+    };
+    // 文件卡：锚自身即文件卡，或紧随其后的同事件文件卡（kimi 固定顺序 body→file）。
+    let file_path = if anchor.kind == "plan-file" {
+        Some(anchor.content.clone())
+    } else {
+        msgs.get(anchor_idx + 1)
+            .filter(|m| m.kind == "plan-file" && same_event(m))
+            .map(|m| m.content.clone())
+            .or_else(|| {
+                // 同事件内更靠后的文件卡也可（事件内唯一）。
+                msgs.iter()
+                    .skip(anchor_idx + 1)
+                    .filter(|m| m.kind == "plan-file" && same_event(m))
+                    .last()
+                    .map(|m| m.content.clone())
+            })
+    };
+    // 事件身份兜底：缺 id/ts 时用序号（仅作令牌区分；同源判定仍只认 event_id）。
+    let event_key = anchor
+        .event_id
+        .clone()
+        .or_else(|| anchor.ts.map(|ts| format!("ts:{ts}")))
+        .unwrap_or_else(|| format!("seq:{}", anchor.seq));
+    Some(PlanEvent {
+        event_key,
+        body,
+        file_path,
     })
+}
+
+/// 展示用正文（与绑定共用同一事件选择，P1）。
+fn plan_from_page(msgs: &[crate::remote::content::SessionMessage]) -> Option<ApprovePlanBody> {
+    latest_plan_event(msgs).map(|event| event.body)
 }
 
 /// 计划审批绑定：屏面显式引用的计划文件（`ctrl+g` 行）为盘上文件的唯一权威，
@@ -4572,44 +4617,12 @@ fn resolve_plan_binding(
     identity: &[String],
     msgs: &[crate::remote::content::SessionMessage],
 ) -> Option<PlanApprovalBinding> {
-    let last = msgs
-        .iter()
-        .rposition(|m| matches!(m.kind.as_str(), "plan" | "plan-file"))?;
-    let body_index = if msgs[last].kind == "plan-file" && last > 0 && msgs[last - 1].kind == "plan"
-    {
-        last - 1
-    } else {
-        last
-    };
-    let body = plan_from_page(msgs)?;
-    let event_key = msgs[body_index]
-        .event_id
-        .clone()
-        .or_else(|| msgs[body_index].ts.map(|ts| format!("ts:{ts}")))?;
-    // **同事件绑定**（P1）：plan-file 只允许取与**当前正文卡相邻的下一条**
-    // （kimi 固定顺序 body→file），且必须与正文同一事件身份——不得对全页做
-    // rposition 抓到更早的旧 plan-file A 而配当前内联正文 B。无法关联 ⇒ None，
-    // 走「内联正文只读绑定」（不签文件摘要/路径）。
-    // **同事件绑定**（P1）：plan-file 必须与正文卡**同一原生事件 id**（或同一
-    // 父子事件可验证关系）；仅位置相邻/时间顺序**不构成身份证明**。无法证明同源
-    // ⇒ 不做文件绑定（走内联正文只读绑定，不签文件路径/摘要）。
-    //
-    // - 正文卡自身就是 plan-file（kimi 的 body 缺失形态）：它引用的就是自己事件
-    //   的文件，平凡同源；
-    // - 否则只接受**下一条紧邻** plan-file 且 event_id 严格相同（两侧都必须有 id）。
-    let message_file = if msgs[body_index].kind == "plan-file" {
-        Some(msgs[body_index].content.clone())
-    } else {
-        msgs.get(body_index + 1)
-            .filter(|m| m.kind == "plan-file")
-            .filter(|m| {
-                matches!(
-                    (m.event_id.as_deref(), msgs[body_index].event_id.as_deref()),
-                    (Some(a), Some(b)) if a == b
-                )
-            })
-            .map(|m| m.content.clone())
-    };
+    // **展示、文件、令牌共用唯一最新事件**（P1）：不得各自 rposition 后错配。
+    let event = latest_plan_event(msgs)?;
+    let body = event.body.clone();
+    let event_key = event.event_key.clone();
+    // 文件卡取自**同一事件选择结果**（与展示/令牌同源，P1）。
+    let message_file = event.file_path.clone();
     // 同源绑定：文件路径一旦可解析绑定，展示正文与摘要必须来自同一次受限读，
     // 否则「消息生成时的正文」与「绑定时的磁盘摘要」可分别来自 A/B 两版文件。
     // 任一环无法对齐 ⇒ None（只读，不签发）。
@@ -8411,6 +8424,7 @@ pub(super) async fn session_question_answer_in(
             inner: injector.as_ref(),
             events_dir: events_dir.clone(),
             session_id: answer_sid.clone(),
+            native_identity: gate_identity.clone(),
         };
         let dispatched = dispatch_question_action(
             &probe_st2,
@@ -9348,12 +9362,31 @@ struct ClearGatedInjector<'a> {
     inner: &'a dyn crate::inject::engine::Injector,
     events_dir: std::path::PathBuf,
     session_id: String,
+    /// wire 工具的 (tool, source, instance)：写前在平台锁内重读原生证据对位。
+    native_identity: Option<(String, String, String)>,
 }
 
 impl ClearGatedInjector<'_> {
     fn gate(&self) -> Result<(), String> {
         if crate::monitor::hooks::has_pending_clear_for(&self.events_dir, &self.session_id) {
             return Err("clear_pending".into());
+        }
+        // **写前原生实例复核**（P1）：闸门证明可能缓存于等平台锁之前；写入前
+        // （平台锁内 checked 回调里）重读严格原生证据，与本次投递实例不一致即零键。
+        // 只读原生文件/sqlite，不取 DB 或会话锁 → 不反转锁序。
+        if let Some((tool_id, _source, instance_id)) = self.native_identity.as_ref() {
+            if !instance_id.is_empty()
+                && matches!(tool_id.as_str(), "opencode" | "kimi")
+                && crate::remote::content::native_pending_question_evidence(
+                    tool_id,
+                    &self.session_id,
+                    QUESTION_SCAN_TAIL_LIMIT,
+                )
+                .as_deref()
+                    != Some(instance_id.as_str())
+            {
+                return Err("anchor_mismatch".into());
+            }
         }
         Ok(())
     }
@@ -13535,6 +13568,21 @@ pub async fn session_mode_switch(
                 ));
             }
         }
+        // **macOS 未知档口径**（P1，与前端同一政策）：opencode/kimi 的模式轴允许
+        // 「已证安全的相对动作 + 有界回读」（expected=None → Unverifiable，不推算
+        // 目标、不重复按键）；claude 的环含完全信任档 → 未知时拒绝。
+        #[cfg(target_os = "macos")]
+        if needs_locked_baseline && locked_before.is_none() && tool_for_inject.as_str() == "claude"
+        {
+            return Some((
+                Err(format!("{MODE_TARGET_REJECT}current_unknown")),
+                None,
+                None,
+                None,
+                false,
+                false,
+            ));
+        }
         let touched = std::cell::Cell::new(false);
         // 角色标记是线程局部状态：进入本请求先清掉任何残留（上一次编排异常时
         // 可能未消费），保证本次首个写入的 selected/final_key 判定只反映本次动作。
@@ -13670,6 +13718,39 @@ pub async fn session_mode_switch(
                         &mut terminal,
                     )
                     .map(InjectAttempt::CodexModeToggle)
+                } else if needs_locked_baseline {
+                    // **同锁内输入区复核**（P1）：步进组的 shift+tab/tab 必须经过
+                    // Windows 的「同一控制台锁 + 同一 attach 内读屏→验证→发键」原语，
+                    // 锁外预读不足以覆盖「等锁期间终端结构改变」。验证不过 → 零键。
+                    #[cfg(not(target_os = "macos"))]
+                    {
+                        let tool_id = tool_for_inject.clone();
+                        let verify = |lines: &[String]| -> Result<(), String> {
+                            if crate::inject::mode::screen_has_input_context(&tool_id, lines) {
+                                Ok(())
+                            } else {
+                                // 复用既有 INJECT_SCREEN_ABORT 语义（写前零写哨兵）。
+                                Err("INJECT_SCREEN_ABORT: 锁内屏缺少完整输入区结构——未发任何键"
+                                    .into())
+                            }
+                        };
+                        injector
+                            .locate_and_send_key_verified_read(
+                                pid,
+                                key,
+                                &spec,
+                                None,
+                                &verify,
+                                &|| Ok(()),
+                            )
+                            .map(|()| InjectAttempt::Plain)
+                    }
+                    #[cfg(target_os = "macos")]
+                    {
+                        // macOS 已在 checked/bound 路径内做焦点就绪 + 目标复核 +
+                        // pre_write（见 engine），此处沿用绑定发键。
+                        send_key(key).map(|()| InjectAttempt::Plain)
+                    }
                 } else {
                     send_key(key).map(|()| InjectAttempt::Plain)
                 }

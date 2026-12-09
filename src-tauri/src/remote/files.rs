@@ -142,49 +142,62 @@ pub(crate) fn resolve_plan_file_path(
         "kimi" => session_id.and_then(|sid| kimi_session_plans_root(Some(home), sid)),
         _ => None,
     });
-    // **Kimi sessions 数据区强制边界**（P1，安全规范化归属）：数据根可能是项目
-    // 内的真实目录、或经 symlink 指向项目内；字符串前缀比较会漏判并被 cwd 分支
-    // 放行。这里对候选与 sessions 根分别规范化（含 symlink 解析；不存在时按最近
-    // 存在祖先规范化后拼接），只有规范化后仍落在 sessions 根内才按「本会话」处理；
-    // 无法规范化/无法证明归属 → 保守拒绝（不允许经 symlink 逃出会话后再放行）。
+    // **Kimi sessions 数据区强制边界**（P1，无跟链逐级身份验证）：
+    // 仅 canonical 比较是不够的——若本会话的 plans 目录本身是指向别的会话 plans
+    // 的 symlink，canonical(own) 会等于对方真实路径，从而把对方路径「认作自有」。
+    // 因此这里：
+    // 1) 用**字面路径**要求 expanded 位于 `<sessions_root>/<本会话>/agents/main/plans`
+    //    之下（不做 canonical 前缀放宽）；
+    // 2) 从 sessions 根到候选文件**逐级 lstat**，任何一级是 symlink → 拒绝
+    //    （firmlink 不是 symlink，不受影响；APFS 大小写归一由字面路径先归一）。
+    // 无法求数据根/无法证明归属 → 保守拒绝。
     if tool == "kimi" {
-        fn canonical_best_effort(p: &Path) -> Option<PathBuf> {
-            if let Ok(c) = std::fs::canonicalize(p) {
-                return Some(c);
+        fn no_symlink_chain(root: &Path, candidate: &Path) -> bool {
+            // candidate 必须严格位于 root 之下（相对路径无 `..`）。
+            let Ok(rel) = candidate.strip_prefix(root) else {
+                return false;
+            };
+            if rel
+                .components()
+                .any(|c| matches!(c, std::path::Component::ParentDir))
+            {
+                return false;
             }
-            let mut cur = p.to_path_buf();
-            let mut rest: Vec<std::ffi::OsString> = Vec::new();
-            loop {
-                let name = cur.file_name()?.to_os_string();
-                rest.push(name);
-                let parent = cur.parent()?.to_path_buf();
-                if let Ok(c) = std::fs::canonicalize(&parent) {
-                    let mut out = c;
-                    for part in rest.iter().rev() {
-                        out.push(part);
+            // 从 root 的下一级开始逐级 lstat；symlink 一律拒绝。
+            let mut cur = root.to_path_buf();
+            for part in rel.components() {
+                cur.push(part);
+                match std::fs::symlink_metadata(&cur) {
+                    Ok(meta) => {
+                        if meta.file_type().is_symlink() {
+                            return false;
+                        }
                     }
-                    return Some(out);
+                    // 末段可能尚不存在（读前校验）：其祖先已全部验证为非 symlink，
+                    // 允许（后续 openat 逐级 O_NOFOLLOW 仍会兜底）。
+                    Err(_) => return cur == candidate,
                 }
-                cur = parent;
             }
+            true
         }
         let Some(sessions_root) = kimi_sessions_data_root(home) else {
-            // 无数据根/无索引 ⇒ 无会话上下文，保守拒绝。
             return Err("plan outside allowed roots".into());
         };
-        let (Some(canon_sessions), Some(canon_expanded)) = (
-            canonical_best_effort(&sessions_root),
-            canonical_best_effort(&expanded),
-        ) else {
-            // 无法证明归属 → 拒绝（绝不放行）。
+        // 数据根本身允许别名（/var ↔ /private/var 由 collapse_system_alias 归一；
+        // 其它别名等于无法证明 → 拒绝）。
+        let Some(root) = tool_root.as_ref() else {
             return Err("plan outside allowed roots".into());
         };
-        if canon_expanded.starts_with(&canon_sessions) {
-            let own_ok = tool_root
-                .as_ref()
-                .and_then(|root| canonical_best_effort(root))
-                .is_some_and(|root| canon_expanded.starts_with(root));
-            if !own_ok {
+        let in_sessions = expanded.starts_with(&sessions_root);
+        if in_sessions {
+            // 必须字面位于本会话 plans 之下，且整条链无 symlink。
+            if !expanded.starts_with(root) || !no_symlink_chain(&sessions_root, &expanded) {
+                return Err("plan outside allowed roots".into());
+            }
+        } else {
+            // 不在 sessions 区也要防「plans 目录是 symlink 指向区外」：本会话 plans
+            // 根若为 symlink，任何以其为前缀的路径一律拒绝。
+            if expanded.starts_with(root) && !no_symlink_chain(&sessions_root, &expanded) {
                 return Err("plan outside allowed roots".into());
             }
         }

@@ -23,8 +23,19 @@ fn hook_event_with_sid(name: &str, sid: &str, ts: i64) -> crate::monitor::hooks:
 }
 
 fn fresh_env() -> tempfile::TempDir {
-    reset_pending_clear_blocks_for_test();
-    reset_pending_clear_events_for_test();
+    // **按 SID 清理而非全表清空**（P1）：全表清空会抹掉并行用例正在使用的
+    // SESSION_GATES，造成跨用例干扰。各用例使用全局唯一 sid，故这里只清
+    // 本用例自己会用的那几个（由调用方通过 `fresh_env_for(&[sid...])` 指定），
+    // 无参版本保持兼容（不清全局表，仅返回 tempdir）。
+    tempfile::tempdir().unwrap()
+}
+
+/// 显式按 SID 清理（并行安全）：只移除列出的会话闸门与待确认事件。
+fn fresh_env_for(sids: &[&str]) -> tempfile::TempDir {
+    for sid in sids {
+        crate::monitor::hooks::release_pending_clear_events_committed(sid, i64::MAX);
+        crate::monitor::hooks::reset_session_gate_for_test(sid);
+    }
     tempfile::tempdir().unwrap()
 }
 

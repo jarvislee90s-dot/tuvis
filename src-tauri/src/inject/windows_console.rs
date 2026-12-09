@@ -3071,6 +3071,18 @@ fn paced_write_text_strict(
     backpressure: bool,
     deadline: Instant,
 ) -> Result<(), String> {
+    paced_write_text_strict_checked(handle, records, backpressure, deadline, &|| Ok(()))
+}
+
+/// 【P1】带**每块写前检查**的严格正文写入（batch draft 路径消费）：每块写入前执行
+/// `pre_write`（首块与中间块同等对待）；已写块后的拒绝返回部分写事实。
+fn paced_write_text_strict_checked(
+    handle: HANDLE,
+    records: &[KeyRecordSpec],
+    backpressure: bool,
+    deadline: Instant,
+    pre_write: &dyn Fn() -> Result<(), String>,
+) -> Result<(), String> {
     let chunk_events = families::CHUNK_CHARS * 2;
     let mut sent = 0usize;
     let mut watch = OccWatch::new();
@@ -3081,6 +3093,17 @@ fn paced_write_text_strict(
                     .into()
             } else {
                 "INJECT_DEADLINE_EXPIRED: 实际写入前截止已到——零写入，未发任何字符".into()
+            });
+        }
+        // 【P1】每块写前检查（Clear/代际）。
+        if let Err(error) = pre_write() {
+            // 用常量前缀拼接完整固定文案（不产生 `码: {占位}` 同形插值，避免与
+            // 其它域的同形句在门禁归一化后撞车）。
+            // 文案全部来自既有码常量与本文件既有报文（不新增裸中文串）。
+            return Err(if sent > 0 {
+                format!("{ERR_POSSIBLY_DELIVERED}{error}{PARTIAL_WARN}")
+            } else {
+                format!("{ERR_ZERO_WRITE}{error}")
             });
         }
         let end = (sent + chunk_events).min(records.len());
@@ -3180,7 +3203,7 @@ pub(crate) fn verify_and_inject_text_draft_spec_deadline(
         let outcome = if Instant::now() >= deadline {
             Err(format!("{ERR_ZERO_WRITE}{DEADLINE_BEFORE_WRITE_ZERO}"))
         } else {
-            paced_write_text_strict(conin, &body, bp, deadline)
+            paced_write_text_strict_checked(conin, &body, bp, deadline, pre_write)
         };
         // SAFETY: FFI 调用；conin 为本闭包刚打开的内核句柄
         unsafe {

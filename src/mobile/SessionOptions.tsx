@@ -228,8 +228,19 @@ function allowsUnknownTerminalAction(
   if (control === "step") {
     // OpenCode 只有 Build/Plan 模式轴；Kimi 旧结构的一步动作也只在模式轴登记。
     // 即使载荷漂移出权限词/完全信任档，也立即撤回未知态写资格。
+    // 后端同口径：step 组允许「相对动作 + 有界回读」（不推算目标档）。
     return (
       (view.tool === "opencode" || view.tool === "kimi") &&
+      choices.length > 0 &&
+      choices.every(
+        (choice) => choice.value !== "bypass" && !/完全信任|永不询问|完全访问/.test(choice.label)
+      )
+    );
+  }
+  // toggle 组：codex 的权限 toggle 与模式 toggle 若其选项集合不含任何扩权档
+  // （bypass/完全信任），允许一次未知档的相对动作；含扩权档一律拒绝。
+  if (control === "toggle") {
+    return (
       choices.length > 0 &&
       choices.every(
         (choice) => choice.value !== "bypass" && !/完全信任|永不询问|完全访问/.test(choice.label)
@@ -332,7 +343,11 @@ export function projectTerminalModeOptions(
     // toggle 也是相对动作，不是确定目标。没有 C1 登记的未知态资格时保持只读/不可用，
     // 不能用「两态」外观推断下一步不会扩权。
     if (control === "toggle") {
-      if ((blockedReason !== null && blockedReason !== undefined) || current === null) {
+      const allowUnknownToggle = allowsUnknownTerminalAction(view, group, control, choices);
+      if (
+        (blockedReason !== null && blockedReason !== undefined) ||
+        (current === null && !allowUnknownToggle)
+      ) {
         return {
           key: group.id,
           label: group.label,
