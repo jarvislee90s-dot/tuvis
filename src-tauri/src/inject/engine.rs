@@ -1032,6 +1032,20 @@ pub trait Injector: Send + Sync {
         Err("INJECT_WINDOWS_ONLY_VERIFIED_KEY".into())
     }
 
+    /// 成功表示按键已写入，复位失败单独携带；错误不能证明写入成功。
+    fn locate_and_send_key_verified_read_release(
+        &self,
+        pid: u32,
+        key: &str,
+        spec: &crate::inject::families::FamilySpec,
+        deadline: Option<std::time::Instant>,
+        verify: &dyn Fn(&[String]) -> Result<(), String>,
+        pre_write: &dyn Fn() -> Result<(), String>,
+    ) -> Result<Option<u32>, String> {
+        self.locate_and_send_key_verified_read(pid, key, spec, deadline, verify, pre_write)
+            .map(|()| None)
+    }
+
     /// 【第六轮 I2】Windows 批量正文草稿的「同锁读→验→写」原语：读当前可见窗
     /// 验证活动编辑器与空草稿后，**在同一 attach+锁**内写入正文。默认保守拒绝；
     /// 调用方不得回退到「缓存屏判据 + 独立文本注入」旧路径。
@@ -1832,6 +1846,21 @@ impl Injector for RealInjector {
         verify: &dyn Fn(&[String]) -> Result<(), String>,
         pre_write: &dyn Fn() -> Result<(), String>,
     ) -> Result<(), String> {
+        match self.locate_and_send_key_verified_read_release(pid, key, spec, deadline, verify, pre_write)? {
+            None => Ok(()),
+            Some(code) => Err(format!("INJECT_ATTACH_RELEASE_FAILED: 按键已写入但控制台复位失败（0x{code:08X}），请勿重发")),
+        }
+    }
+
+    fn locate_and_send_key_verified_read_release(
+        &self,
+        pid: u32,
+        key: &str,
+        spec: &crate::inject::families::FamilySpec,
+        deadline: Option<std::time::Instant>,
+        verify: &dyn Fn(&[String]) -> Result<(), String>,
+        pre_write: &dyn Fn() -> Result<(), String>,
+    ) -> Result<Option<u32>, String> {
         crate::inject::windows_console::read_verify_send_key_spec_deadline(
             pid, key, spec, deadline, verify, pre_write,
         )

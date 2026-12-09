@@ -1155,7 +1155,7 @@ pub(crate) fn read_verify_send_key_spec_deadline(
     outer_deadline: Option<std::time::Instant>,
     verify: &dyn Fn(&[String]) -> Result<(), String>,
     pre_write: &dyn Fn() -> Result<(), String>,
-) -> Result<(), String> {
+) -> Result<Option<u32>, String> {
     if let Some(reason) = super::engine::forbidden_key_reason(key) {
         return Err(reason);
     }
@@ -1177,13 +1177,7 @@ pub(crate) fn read_verify_send_key_spec_deadline(
     // **复位故障必须传播**（P1）：写入已成功而 FreeConsole 失败时，不得静默返回
     // Ok（调用方会把「已发键但附加态不确定」当普通成功）。保留「已发键」事实：
     // 错误前缀用专用码，调用方按「可能已写入且需人工核对」处理，绝不补发。
-    if let Some(code) = release {
-        log::error!("批量发键后控制台复位失败（0x{code:08X}）→ 写入事实保留，附加态不确定");
-        return Err(format!(
-            "INJECT_ATTACH_RELEASE_FAILED: 按键已写入但终端控制台复位失败（0x{code:08X}），附加态不确定——请人工核对终端，勿重发"
-        ));
-    }
-    Ok(())
+    Ok(release)
 }
 
 /// 文本注入（「打字 + 回车」铁则，M9R spec 感知版）：正文按 [`text_records`]

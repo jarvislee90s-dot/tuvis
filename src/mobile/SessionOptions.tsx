@@ -2458,7 +2458,7 @@ export function TerminalSessionOptions({
         // 相对动作没有可预测目标：未知起手读到实际档即可；已知起手仍读到原档
         // 说明没有观察到切换，不得虚报 confirmed。直达动作继续逐字比较提交目标。
         const relativeChanged =
-          value !== null && (record.relativeFrom === null || value !== record.relativeFrom);
+          value !== null && record.relativeFrom !== null && value !== record.relativeFrom;
         const expected = record.relative && relativeChanged ? value : record.submitted;
         const state =
           record.relative && value !== null && !relativeChanged
@@ -2573,7 +2573,6 @@ export function TerminalSessionOptions({
         // 仅在首读与写前权威读都为未知、且动作本身有 C1 未知态资格时放行。
         // 已知→未知、未知→已知或普通字段仍按冲突零写，避免用过期画面盲动。
         return !(
-          original.current === null &&
           current.current === null &&
           baselineOptions.find((option) => option.key === change.key)?.allowUnknownCurrent === true
         );
@@ -2727,7 +2726,7 @@ export function TerminalSessionOptions({
             // `memory`/`null` 不是本次写的证据。相对动作读取实际非空档；直达动作
             // 必须等于提交目标，二者都不拿旧 wire 占位值冒充预期落点。
             const matches = record.relative
-              ? actual !== null && (record.relativeFrom === null || actual !== record.relativeFrom)
+              ? actual !== null && record.relativeFrom !== null && actual !== record.relativeFrom
               : actual === change.value;
             if (!matches) {
               lockRecheck();

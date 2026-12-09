@@ -4516,6 +4516,12 @@ fn latest_plan_event(msgs: &[crate::remote::content::SessionMessage]) -> Option<
     let anchor_idx = msgs
         .iter()
         .rposition(|m| matches!(m.kind.as_str(), "plan" | "plan-file"))?;
+    if msgs[anchor_idx + 1..]
+        .iter()
+        .any(|m| m.event_id.as_deref() == Some("kimi:tool_result:unverified-plan-session"))
+    {
+        return None;
+    }
     let anchor = &msgs[anchor_idx];
     let anchor_id = anchor.event_id.as_deref();
     let same_event = |m: &crate::remote::content::SessionMessage| -> bool {
@@ -8435,6 +8441,13 @@ pub(super) async fn session_question_answer_in(
         let _answer_target_scope = injector
             .requires_bound_target()
             .then(crate::inject::macos_console::ScopedScreenTarget::begin);
+        #[cfg(target_os = "macos")]
+        if injector.requires_bound_target() {
+            let _ = (probe_st2.screen_probe)(&answer_sid, pid);
+            if crate::inject::macos_console::ScreenReadTarget::current(pid).is_none() {
+                return Some(QuestionDispatch::AnyRefused("target_changed".to_string()));
+            }
+        }
         let dispatched = dispatch_question_action(
             &probe_st2,
             &tool_for_dispatch,
@@ -9401,6 +9414,9 @@ impl ClearGatedInjector<'_> {
                     "INJECT_SCREEN_ABORT: 写前原生实例已变化（anchor_mismatch）——未发任何键".into(),
                 );
             }
+        }
+        if crate::monitor::hooks::has_pending_clear_for(&self.events_dir, &self.session_id) {
+            return Err("clear_pending".into());
         }
         Ok(())
     }
@@ -11834,23 +11850,28 @@ fn key_definitely_unsent(error: &str) -> bool {
         || error == "Tab not found"
 }
 
+#[cfg(any(not(target_os = "macos"), test))]
+fn record_verified_mode_write(
+    result: Result<Option<u32>, String>,
+    release: &std::cell::Cell<Option<u32>>,
+    stage: &std::cell::Cell<Option<crate::inject::queue::WriteStage>>,
+    any_write: &std::cell::Cell<bool>,
+    touched: &std::cell::Cell<bool>,
+) -> Result<(), String> {
+    let warning = result?;
+    release.set(warning);
+    stage.set(Some(crate::inject::queue::WriteStage::FinalKey));
+    any_write.set(true);
+    touched.set(true);
+    Ok(())
+}
+
 /// **T9 P1-1**：`*_release` 路径失败错误是否自带「可能已写入」的结构化事实。
 ///
 /// Windows 写后采样/排空失败、drain 超时等会让底层返回
 /// `INJECT_POSSIBLY_DELIVERED:...` / `INJECT_PARTIAL_WRITE:...`。这类错误
 /// **不得**因为没有 `Ok(release)` 的 `any_write` 更新而被报成
 /// `definitely_unsent`（前端会解除防重门禁）；也不得据此冒记已完成阶段。
-/// 从 `INJECT_ATTACH_RELEASE_FAILED ... 0x{:08X}` 文案中取回 Win32 复位码
-/// （仅用于回执 `releaseWarning` 的如实透出；取不到 = 只记事实、不编码）。
-fn parse_release_code(error: &str) -> Option<u32> {
-    let start = error.find("0x")? + 2;
-    let hex: String = error[start..]
-        .chars()
-        .take_while(|c| c.is_ascii_hexdigit())
-        .collect();
-    u32::from_str_radix(&hex, 16).ok()
-}
-
 fn release_error_may_have_written(error: &str) -> bool {
     error.contains("INJECT_POSSIBLY_DELIVERED")
         || error.contains("INJECT_PARTIAL_WRITE")
@@ -13770,35 +13791,51 @@ pub async fn session_mode_switch(
                                     .into())
                             }
                         };
-                        match injector.locate_and_send_key_verified_read(
+                        record_verified_mode_write(
+                            injector.locate_and_send_key_verified_read_release(
+                                pid,
+                                key,
+                                &spec,
+                                None,
+                                &verify,
+                                &|| Ok(()),
+                            ),
+                            &release_fault,
+                            &written_stage,
+                            &any_write,
+                            &touched,
+                        )
+                        .map(|()| InjectAttempt::Plain)
+                    }
+                    #[cfg(target_os = "macos")]
+                    {
+                        let verify = |lines: &[String]| -> Result<(), String> {
+                            if macos_mode_screen_safe(&tool_for_inject, lines)
+                                && crate::inject::mode::screen_has_input_context(
+                                    &tool_for_inject,
+                                    lines,
+                                )
+                            {
+                                *locked_frame.borrow_mut() = Some(lines.to_vec());
+                                Ok(())
+                            } else {
+                                Err("INJECT_SCREEN_ABORT: 锁内屏缺少安全输入区——未发任何键".into())
+                            }
+                        };
+                        let target = crate::inject::macos_console::ScreenReadTarget::current(pid);
+                        let result = injector.locate_and_send_key_bound_deadline_checked(
                             pid,
                             key,
                             &spec,
                             None,
-                            &verify,
+                            target.as_ref(),
+                            Some(&verify),
                             &|| Ok(()),
-                        ) {
-                            Ok(()) => Ok(InjectAttempt::Plain),
-                            // **写入已成功、仅复位失败**（P1）：保持 key_sent 语义
-                            // （回读/审计照常），复位故障走独立 releaseWarning，
-                            // 绝不压成 failed 让前端重发。
-                            Err(error) if error.starts_with("INJECT_ATTACH_RELEASE_FAILED") => {
-                                if let Some(code) = parse_release_code(&error) {
-                                    release_fault.set(Some(code));
-                                }
-                                written_stage.set(Some(crate::inject::queue::WriteStage::FinalKey));
-                                any_write.set(true);
-                                touched.set(true);
-                                Ok(InjectAttempt::Plain)
-                            }
-                            Err(error) => Err(error),
+                        );
+                        if result.is_ok() {
+                            touched.set(true);
                         }
-                    }
-                    #[cfg(target_os = "macos")]
-                    {
-                        // macOS 已在 checked/bound 路径内做焦点就绪 + 目标复核 +
-                        // pre_write（见 engine），此处沿用绑定发键。
-                        send_key(key).map(|()| InjectAttempt::Plain)
+                        result.map(|()| InjectAttempt::Plain)
                     }
                 } else {
                     send_key(key).map(|()| InjectAttempt::Plain)
@@ -13915,21 +13952,25 @@ pub async fn session_mode_switch(
         let locked_before = {
             #[cfg(not(target_os = "macos"))]
             {
-                locked_frame
-                    .borrow()
-                    .as_deref()
-                    .and_then(|lines| {
-                        crate::inject::mode::parse_axis_from_screen(
-                            &tool_for_inject,
-                            group_for_inject,
-                            lines,
-                        )
-                    })
-                    .or(locked_before)
+                match locked_frame.borrow().as_deref() {
+                    Some(lines) => crate::inject::mode::parse_axis_from_screen(
+                        &tool_for_inject,
+                        group_for_inject,
+                        lines,
+                    ),
+                    None => locked_before,
+                }
             }
             #[cfg(target_os = "macos")]
             {
-                locked_before
+                match locked_frame.borrow().as_deref() {
+                    Some(lines) => crate::inject::mode::parse_axis_from_screen(
+                        &tool_for_inject,
+                        group_for_inject,
+                        lines,
+                    ),
+                    None => locked_before,
+                }
             }
         };
         // **Important 7**：回读必须在此处（_guard + ScopedScreenTarget 尚未 drop）
@@ -17435,6 +17476,32 @@ pub async fn create_projects(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn verified_mode_write_distinguishes_prewrite_release_error_from_written_warning() {
+        use std::cell::Cell;
+        let release = Cell::new(None);
+        let stage = Cell::new(None);
+        let any = Cell::new(false);
+        let touched = Cell::new(false);
+        let error = "INJECT_ATTACH_RELEASE_FAILED: 写前探测释放失败（0x00001234）";
+        assert_eq!(
+            super::record_verified_mode_write(Err(error.into()), &release, &stage, &any, &touched),
+            Err(error.into())
+        );
+        assert_eq!(release.get(), None);
+        assert!(stage.get().is_none() && !any.get() && !touched.get());
+        assert!(super::record_verified_mode_write(
+            Ok(Some(0x1234)),
+            &release,
+            &stage,
+            &any,
+            &touched
+        )
+        .is_ok());
+        assert_eq!(release.get(), Some(0x1234));
+        assert!(stage.get().is_some() && any.get() && touched.get());
+    }
+
     /// **T9 P1-1 回归**：`*_release` 路径的错误文本自带「可能已写」事实时，
     /// 错误回执必须报 possibly_delivered，绝不因调用点未更新 any_write 而降级
     /// definitely_unsent（前端会据此解除防重门禁）。
@@ -18792,6 +18859,15 @@ mod tests {
                 m
             })
             .collect()
+    }
+
+    #[test]
+    fn plan_unverified_kimi_request_blocks_previous_file_but_not_later_plan() {
+        let mut messages = plan_pair(&["plan-file", "tool-result"]);
+        messages[1].event_id = Some("kimi:tool_result:unverified-plan-session".into());
+        assert!(super::latest_plan_event(&messages).is_none());
+        messages.extend(plan_pair(&["plan"]));
+        assert!(super::latest_plan_event(&messages).is_some());
     }
 
     /// 丁T2：kimi 的一条 `interaction.request(plan_review)` 同产正文卡与文件卡

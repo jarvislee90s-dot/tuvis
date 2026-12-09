@@ -2719,9 +2719,20 @@ fn read_kimi_messages_with(
     // 为另一条无 id 的事件借证（跨事件借证）。因此逐行过滤：plan_review 审批
     // 事件的 `request.sessionId` 缺失/不符 → 该行不参与映射（正文卡与令牌来源
     // 一并消失 = 只读降级）。
+    // 保留无身份审批事件作为边界，防止前一条 Write 计划文件卡被当作当前审批；
+    // 后续新回合仍可正常展示和审批，历史事件不会使整页永久不可读。
     let gated: Vec<String> = lines
         .into_iter()
-        .filter(|line| kimi_plan_event_identity_ok(line, session_id))
+        .map(|line| {
+            if kimi_plan_event_identity_ok(&line, session_id) {
+                line
+            } else {
+                serde_json::json!({"type":"context.append_loop_event", "event":{
+                    "type":"tool.result", "toolCallId":"unverified-plan-session", "result":{"output":"计划审批身份未能核验"}
+                }})
+                .to_string()
+            }
+        })
         .collect();
     let msgs = map_kimi_lines(&gated);
     Ok(page(msgs, limit, truncated))
