@@ -18118,9 +18118,7 @@ mod tests {
         assert!(mode_fake.recorded_keys().is_empty());
     }
 
-    /// **claude 多题接入**（2026-09-24）：GET 旗标（multiQuestion=true + advance=true）
-    /// + 多题 toggle 走闭环切勾阶段机（脚本：焦点在首选项 → 空格后已勾）。
-    /// 还原动作：把 GET 闸门里的 claude 摘掉 → 前两句断言先红。
+    /// OpenCode 多选 toggle：实际发一次数字键，再以屏读验证选项已勾选。
     #[tokio::test]
     async fn opencode_toggle_flip_verified_by_screen() {
         let page = |mark: &str| {
@@ -18134,15 +18132,53 @@ mod tests {
                 "⇆ tab  ↑↓ select  enter toggle  esc dismiss".to_string(),
             ]
         };
-        let (state, _fake, _script) = stage_rig(
+        const SID: &str = "sess_ocflip";
+        let payload = r#"{"questions":[{"header":"h","multiSelect":true,"question":"q?","options":[{"label":"a"},{"label":"b"},{"label":"c"},{"label":"d"},{"label":"e"},{"label":"f"}]}]}"#;
+        let (mut state, fake, _script) = stage_rig(
             vec![page("[ ]"), page("[✓]"), page("[ ]"), page("[✓]")],
             false,
         );
-        mark_question(
-            &state,
-            "opencode",
-            "sess_ocflip",
-            r#"{"questions":[{"header":"h","multiSelect":true,"question":"q?","options":[{"label":"a"},{"label":"b"},{"label":"c"},{"label":"d"},{"label":"e"},{"label":"f"}]}]}"#,
+        Arc::get_mut(&mut state).unwrap().fresh_session_snapshot = Box::new(|_| {
+            let session = inj_sess(
+                SID,
+                crate::session::AgentType::OpenCode,
+                271,
+                crate::session::SessionStatus::Waiting,
+            );
+            crate::adapter::scan_bus::FreshSnapshot::from(crate::session::SessionsResponse {
+                sessions: vec![session],
+                total_count: 1,
+                waiting_count: 1,
+            })
+        });
+        Arc::get_mut(&mut state).unwrap().message_source = Box::new(|tool, sid, limit| {
+            crate::remote::content::read_session_messages_for_native_test(tool, sid, limit)
+        });
+        let temp = tempfile::tempdir().unwrap();
+        let db_dir = temp.path().join(".local/share/opencode");
+        std::fs::create_dir_all(&db_dir).unwrap();
+        let db = rusqlite::Connection::open(db_dir.join("opencode.db")).unwrap();
+        db.execute_batch(
+            "CREATE TABLE session_v2 (id TEXT PRIMARY KEY);
+             CREATE TABLE session_message (
+                 session_id TEXT NOT NULL, seq INTEGER NOT NULL,
+                 type TEXT NOT NULL, data TEXT NOT NULL, time_created INTEGER
+             );",
+        )
+        .unwrap();
+        let pending = serde_json::json!({
+            "content": [{"type": "tool", "id": "prt_ocflip", "name": "question",
+                "state": {"status": "pending", "input": serde_json::from_str::<serde_json::Value>(payload).unwrap()}}]
+        });
+        db.execute(
+            "INSERT INTO session_message (session_id, seq, type, data, time_created) VALUES (?1, 1, 'assistant', ?2, 1)",
+            rusqlite::params![SID, pending.to_string()],
+        )
+        .unwrap();
+        let _native_home = crate::remote::content::with_native_home(temp.path().to_path_buf());
+        assert_eq!(
+            crate::remote::content::native_pending_question_evidence("opencode", SID, 40),
+            Some("opencode:part:prt_ocflip".to_string())
         );
         let app = router(state.clone());
         let r = app
@@ -18160,6 +18196,9 @@ mod tests {
             body.contains("\"checked\":true") && body.contains("\"verified\":true"),
             "翻转校验必须实证回传：{body}"
         );
+        let keys = fake.recorded_keys();
+        assert_eq!(keys.len(), 1, "必须恰好发一次切换键：{keys:?}");
+        assert_eq!(keys[0].1, "1", "必须发送首选项数字键");
     }
 
     /// **opencode 切题到达验证**（2026-10-05 屏读标准补齐）：tab 前后各读一屏——
