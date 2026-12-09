@@ -18,11 +18,13 @@
 import { fireEvent, render, screen, within } from "@testing-library/react";
 import { beforeAll, describe, expect, it } from "vitest";
 import i18n from "@/i18n";
+import { Button } from "@/components/ui/button";
 import { UsageCostDetailGrid } from "@/components/usage/UsageCostDetailGrid";
-import { UsageCostTable } from "@/components/usage/UsageCostTable";
+import { GroupedCostTable, UsageCostTable } from "@/components/usage/UsageCostTable";
 import { organizeCosts } from "@/lib/usage/costRows";
+import { useDisplayCurrency } from "@/lib/usage/displayCurrency";
 import { fmtTokens } from "@/lib/usage/format";
-import type { CostComponent, CostRow } from "@/types/usageV2";
+import type { CostComponent, CostRow, DistributionGroup, UsageCostGroup } from "@/types/usageV2";
 
 const tf = i18n.t.bind(i18n);
 
@@ -474,5 +476,523 @@ describe("organizeCosts · 平铺模式（按模型视图）", () => {
     expect(channel).toHaveLength(1);
     expect(channel[0].label).toBe("Profile One");
     expect(channel[0].rows).toHaveLength(3);
+  });
+});
+
+// ── 2026-12-09 Task 5 focused fix：父组摘要行 + 逐工具明细证据 ──────────────
+//
+// 审阅裁决（Blocker）：分组费用表不得只显示明细行——每个「当前维度」的父组必须先直接
+// 展示后端已算好的组摘要（Token / 当前币种金额 / 状态 / 覆盖率 / 换算标识），正量缺价
+// 不填零；禁止的是全卡总额或额外渠道小计，不是当前维度行金额。明细原样保留在组下可展开。
+
+function groupRow(
+  key: string,
+  opts: Partial<UsageCostGroup> & { rows?: CostRow[] } = {}
+): UsageCostGroup {
+  const rows = opts.rows ?? [costRow(`${key}|row`)];
+  return {
+    key,
+    label: opts.label ?? key,
+    sourceIds: ["codex"],
+    billingProfileId: null,
+    attributionKind: "observed",
+    channelKey: "provider:OpenAI",
+    channelKind: "alias",
+    displayProvider: "OpenAI",
+    observedProvider: "openai",
+    observedProviders: ["openai"],
+    hasEmptyProvider: false,
+    modelId: "gpt-5",
+    tokenUsage: opts.tokenUsage ?? 100,
+    cacheHitRate: 0.2,
+    estimatedUsd: "1",
+    estimatedCny: "7.2",
+    usdConverted: false,
+    cnyConverted: true,
+    status: "priced",
+    statusCny: "priced",
+    pricedTokens: opts.tokenUsage ?? 100,
+    unpricedTokens: 0,
+    coverageRate: 1,
+    pricedTokensCny: opts.tokenUsage ?? 100,
+    unpricedTokensCny: 0,
+    coverageRateCny: 1,
+    displayModelName: null,
+    rows,
+    ...opts,
+  };
+}
+
+function renderGroupedTable(
+  groups: UsageCostGroup[],
+  groupBy: DistributionGroup = "billingProfile"
+) {
+  return render(<GroupedCostTable t={tf} groupBy={groupBy} groups={groups} />);
+}
+
+/** 币种切换挂具：挂 `useDisplayCurrency` 的 setter，验证组摘要跟随显示币种。 */
+function CurrencyHarness({ groups }: { groups: UsageCostGroup[] }) {
+  const { currency, setCurrency } = useDisplayCurrency();
+  return (
+    <>
+      <Button data-testid="currency-cny" onClick={() => setCurrency("cny")}>
+        CNY
+      </Button>
+      <span data-testid="currency-now">{currency}</span>
+      <GroupedCostTable t={tf} groupBy="billingProfile" groups={groups} />
+    </>
+  );
+}
+
+describe("GroupedCostTable · 父组摘要行（focused fix）", () => {
+  it("18. 每个父组直接显示 Token / 当前币种金额 / 覆盖率：Codex $1 + Claude $6 → 300 万 / $7 / 部分覆盖", () => {
+    // 同一模型（provider:OpenAI / gpt-5）由 codex 与 claude 两条参考价组成：
+    // 100 万 × $1 + 200 万 × $6 = 300 万 Token / $7；组级状态 partial（其中一条缺价分量）。
+    const codexRow = costRow("openai|codex", {
+      tokenUsage: 1_000_000,
+      estimatedUsd: "1",
+      estimatedCny: "7.2",
+      pricingReference: { providerId: "openai", modelId: "gpt-5" },
+      identity: { sourceId: "codex", observedProvider: "openai", modelId: "gpt-5" },
+      sourceIds: ["codex"],
+    });
+    const claudeRow = costRow("openai|claude", {
+      tokenUsage: 2_000_000,
+      estimatedUsd: "6",
+      estimatedCny: "43.2",
+      pricingReference: { providerId: "openai", modelId: "gpt-5" },
+      identity: { sourceId: "claude", observedProvider: "openai", modelId: "gpt-5" },
+      sourceIds: ["claude"],
+    });
+    const group = groupRow("channel:provider:OpenAI", {
+      tokenUsage: 3_000_000,
+      estimatedUsd: "7",
+      estimatedCny: "50.4",
+      status: "partial",
+      statusCny: "partial",
+      pricedTokens: 3_000_000,
+      unpricedTokens: 500_000,
+      coverageRate: 0.857,
+      coverageRateCny: 0.857,
+      rows: [codexRow, claudeRow],
+    });
+    renderGroupedTable([group]);
+
+    // 组摘要行：后端摘要值原样显示（前端不重算 Token/金额/覆盖率）
+    const summary = screen.getByTestId("usage-cost-group-summary-channel:provider:OpenAI");
+    expect(summary).toHaveTextContent("300.00万"); // fmtTokens(3_000_000)
+    expect(summary).toHaveTextContent("$7.00");
+    expect(summary).toHaveTextContent("已估价部分 $7.00"); // partial 文案
+    expect(summary).toHaveTextContent("85.7%"); // 覆盖率取后端 coverageRate
+    // 组行不是全卡总计：只有一个组，且无 total/subtotal testid
+    expect(screen.queryByTestId(/usage-cost-(total|subtotal)/)).toBeNull();
+  });
+
+  it("19. 正量缺价组：金额显示「未估价」、不填 $0.00；Token/覆盖率如实；0 覆盖率显示 —（不是 0%）", () => {
+    const missing = groupRow("channel:unassigned", {
+      tokenUsage: 400_000,
+      estimatedUsd: null,
+      estimatedCny: null,
+      status: "unpriced",
+      statusCny: "unpriced",
+      pricedTokens: 0,
+      unpricedTokens: 400_000,
+      coverageRate: null,
+      coverageRateCny: null,
+      rows: [costRow("u-row", { tokenUsage: 400_000, estimatedUsd: null, status: "unpriced" })],
+    });
+    renderGroupedTable([missing]);
+    const summary = screen.getByTestId("usage-cost-group-summary-channel:unassigned");
+    expect(summary).toHaveTextContent("未估价");
+    expect(summary.textContent).not.toContain("$0.00");
+    expect(summary).toHaveTextContent("40.00万");
+    // 覆盖率不可得：单元格是 —，不是 0%（命中率 20.0% 合法存在，故只断言覆盖率单元格）
+    expect(
+      screen.getByTestId("usage-cost-group-summary-coverage-channel:unassigned").textContent
+    ).toBe("—");
+  });
+
+  it("20. 双币种独立：USD/CNY 各自取 estimatedUsd/Cny 与 status/coverage/换算标识，切币不改组摘要重算", () => {
+    const group = groupRow("channel:bp:p1", {
+      tokenUsage: 1_500_000,
+      estimatedUsd: "0.1",
+      estimatedCny: "0.72",
+      usdConverted: false,
+      cnyConverted: false, // 原生人民币价：无虚线
+      statusCny: "partial",
+      coverageRateCny: 0.6,
+      coverageRate: 1,
+      rows: [],
+    });
+    render(<CurrencyHarness groups={[group]} />);
+    const summary = () => screen.getByTestId("usage-cost-group-summary-channel:bp:p1");
+    // 默认 USD：原生金额与完整覆盖
+    expect(summary()).toHaveTextContent("$0.10");
+    expect(summary()).toHaveTextContent("估价覆盖率 100.0%");
+    expect(summary().querySelector('[data-converted="true"]')).toBeNull();
+
+    // 切 CNY：金额/状态/覆盖率全部换 CNY 口径；原生 CNY 不加换算虚线
+    fireEvent.click(screen.getByTestId("currency-cny"));
+    expect(summary()).toHaveTextContent("¥0.72");
+    expect(summary()).toHaveTextContent("已估价部分 ¥0.72");
+    expect(summary()).toHaveTextContent("60.0%");
+    expect(summary().querySelector('[data-converted="true"]')).toBeNull();
+    localStorage.clear();
+  });
+
+  it("21. 组摘要保留前五/稳定次序，行下仍可展开原明细；明细同模型可区分 Codex/Claude 并给出 pricingReference 证据", () => {
+    const codexRow = costRow("openai|codex", {
+      tokenUsage: 1_000_000,
+      estimatedUsd: "1",
+      pricingReference: { providerId: "openai", modelId: "gpt-5" },
+      identity: { sourceId: "codex", observedProvider: "openai", modelId: "gpt-5" },
+      sourceIds: ["codex"],
+    });
+    const claudeRow = costRow("openai|claude", {
+      tokenUsage: 2_000_000,
+      estimatedUsd: "6",
+      pricingReference: { providerId: "openai", modelId: "gpt-5" },
+      identity: { sourceId: "claude", observedProvider: "openai", modelId: "gpt-5" },
+      sourceIds: ["claude"],
+    });
+    const groups = [
+      groupRow("channel:provider:Other", {
+        tokenUsage: 100,
+        displayProvider: "Other",
+        rows: [costRow("other|row")],
+      }),
+      groupRow("channel:provider:OpenAI", {
+        tokenUsage: 3_000_000,
+        rows: [codexRow, claudeRow],
+      }),
+    ];
+    renderGroupedTable(groups);
+
+    // 组次序由调用方传入（costGroupsView 已排序），表不重排
+    const labels = screen.getAllByTestId(/^usage-cost-group-label-/).map((el) => el.textContent);
+    expect(labels).toEqual(["Other", "OpenAI"]);
+
+    // 同模型两条明细：行名带工具来源（Codex / Claude），不是两条一样的 gpt-5
+    expect(screen.getByTestId("usage-cost-name-openai|codex")).toHaveTextContent("Codex");
+    expect(screen.getByTestId("usage-cost-name-openai|claude")).toHaveTextContent("Claude");
+    expect(screen.getByTestId("usage-cost-name-openai|codex").textContent).toContain("gpt-5");
+    expect(screen.getByTestId("usage-cost-name-openai|claude").textContent).toContain("gpt-5");
+
+    // 原明细仍可展开：计费详情小表 + pricingReference 证据行
+    fireEvent.click(screen.getByTestId("usage-cost-table-detail-toggle-openai|codex"));
+    const details = screen.getByTestId("usage-cost-details-openai|codex");
+    expect(within(details).getByTestId("usage-cost-table-detail-grid")).toBeTruthy();
+    expect(
+      within(details).getByTestId("usage-cost-table-reference-openai|codex")
+    ).toHaveTextContent("openai / gpt-5");
+    // 组摘要行本身不放计费详情按钮（详情只在明细行）
+    expect(
+      within(screen.getByTestId("usage-cost-group-summary-channel:provider:OpenAI")).queryByTestId(
+        /usage-cost-table-detail-toggle/
+      )
+    ).toBeNull();
+  });
+});
+
+describe("GroupedCostTable · 末轮修复（ambiguous 双工具 / coverage 0 / 候选 reference）", () => {
+  /** ambiguous 渠道的同一模型两条明细：同 provider、不同工具、不同参考价。 */
+  function ambiguousPair() {
+    const codexRow = costRow("amb|codex", {
+      tokenUsage: 1_000_000,
+      estimatedUsd: "1",
+      estimatedCny: "7.2",
+      channelKey: "ambiguous",
+      channelKind: "ambiguous",
+      displayProvider: null,
+      observedProviders: ["openai"],
+      identity: { sourceId: "codex", observedProvider: "openai", modelId: "m" },
+      sourceIds: ["codex"],
+      pricingReference: { providerId: "openai", modelId: "m" },
+    });
+    const claudeRow = costRow("amb|claude", {
+      tokenUsage: 2_000_000,
+      estimatedUsd: "6.5",
+      estimatedCny: "46.8",
+      channelKey: "ambiguous",
+      channelKind: "ambiguous",
+      displayProvider: null,
+      observedProviders: ["openai"],
+      identity: { sourceId: "claude", observedProvider: "openai", modelId: "m" },
+      sourceIds: ["claude"],
+      pricingReference: { providerId: "openai", modelId: "m-alias" },
+    });
+    const group = groupRow("channel:ambiguous", {
+      tokenUsage: 3_000_000,
+      channelKey: "ambiguous",
+      channelKind: "ambiguous",
+      displayProvider: null,
+      observedProvider: null,
+      observedProviders: ["openai"],
+      modelId: "m",
+      rows: [codexRow, claudeRow],
+    });
+    return { group, codexRow, claudeRow };
+  }
+
+  it("22. ambiguous「可能混合」：contextOnly 是 provider 不能抹掉计算出的工具前缀；两条明细同时保留工具、模型与各自 reference", () => {
+    const { group } = ambiguousPair();
+    renderGroupedTable([group], "billingProfile");
+
+    // 渠道维组头 = 渠道可能混合；两条行名都必须出现工具标签（此前被 contextOnly 吞掉）
+    expect(screen.getByTestId("usage-cost-group-label-channel:ambiguous")).toHaveTextContent(
+      "渠道可能混合"
+    );
+    const codex = screen.getByTestId("usage-cost-name-amb|codex");
+    const claude = screen.getByTestId("usage-cost-name-amb|claude");
+    expect(codex).toHaveTextContent("Codex");
+    expect(claude).toHaveTextContent("Claude");
+    expect(codex).toHaveTextContent("/ m");
+    expect(claude).toHaveTextContent("/ m");
+    // provider 证据仍在（openai），工具前缀不覆盖它
+    expect(codex).toHaveTextContent("openai");
+    expect(claude).toHaveTextContent("openai");
+    // 两条行名互不相同（可区分）
+    expect(codex.textContent).not.toBe(claude.textContent);
+
+    // 两个不同参考价：展开后各自 reference 行独立显示
+    fireEvent.click(screen.getByTestId("usage-cost-table-detail-toggle-amb|codex"));
+    fireEvent.click(screen.getByTestId("usage-cost-table-detail-toggle-amb|claude"));
+    expect(screen.getByTestId("usage-cost-table-reference-amb|codex")).toHaveTextContent(
+      "openai / m"
+    );
+    expect(screen.getByTestId("usage-cost-table-reference-amb|claude")).toHaveTextContent(
+      "openai / m-alias"
+    );
+  });
+
+  it("23. 正量未估价且 coverageRate=0：金额「未估价」、覆盖显示 0%（只有 null 才显示 —），USD/CNY 各自独立", () => {
+    // USD 口径：正量、未估价、后端 coverageRate = 0（不是 null）→ 覆盖率必须显示 0.0%。
+    // CNY 口径独立：amount 与覆盖均不可得（null）→ 金额未估价、覆盖 —。
+    const zeroCoverage = groupRow("channel:provider:OpenAI", {
+      tokenUsage: 500_000,
+      estimatedUsd: null,
+      estimatedCny: null,
+      status: "unpriced",
+      statusCny: "unpriced",
+      coverageRate: 0,
+      coverageRateCny: null,
+      pricedTokens: 0,
+      unpricedTokens: 500_000,
+      rows: [],
+    });
+    render(<CurrencyHarness groups={[zeroCoverage]} />);
+    const summary = () => screen.getByTestId("usage-cost-group-summary-channel:provider:OpenAI");
+    expect(summary()).toHaveTextContent("未估价");
+    expect(summary().textContent).not.toContain("$0.00");
+    expect(
+      screen.getByTestId("usage-cost-group-summary-coverage-channel:provider:OpenAI").textContent
+    ).toBe("估价覆盖率 0.0%");
+
+    fireEvent.click(screen.getByTestId("currency-cny"));
+    expect(summary()).toHaveTextContent("未估价");
+    expect(
+      screen.getByTestId("usage-cost-group-summary-coverage-channel:provider:OpenAI").textContent
+    ).toBe("—");
+    localStorage.clear();
+  });
+
+  it("24. 候选 reference 未命中（PricingBasis insufficient + noPrice）标「未命中的价格引用」，不冒充价格来源", () => {
+    const missRow = costRow("amb|miss", {
+      tokenUsage: 300_000,
+      estimatedUsd: null,
+      estimatedCny: null,
+      status: "unpriced",
+      statusCny: "unpriced",
+      pricingBasis: "insufficient",
+      pricingSnapshotId: null,
+      normalizedModelId: null,
+      reasons: ["noPrice"],
+      channelKey: "ambiguous",
+      channelKind: "ambiguous",
+      displayProvider: null,
+      observedProviders: ["openai"],
+      identity: { sourceId: "codex", observedProvider: "openai", modelId: "unknown-m" },
+      sourceIds: ["codex"],
+      pricingReference: { providerId: "openai", modelId: "m-not-in-catalog" },
+    });
+    const group = groupRow("channel:ambiguous", {
+      tokenUsage: 300_000,
+      channelKey: "ambiguous",
+      channelKind: "ambiguous",
+      displayProvider: null,
+      observedProvider: null,
+      observedProviders: ["openai"],
+      modelId: "unknown-m",
+      rows: [missRow],
+    });
+    renderGroupedTable([group], "billingProfile");
+
+    fireEvent.click(screen.getByTestId("usage-cost-table-detail-toggle-amb|miss"));
+    const ref = screen.getByTestId("usage-cost-table-reference-amb|miss");
+    expect(ref).toHaveTextContent(tf("usage.cost.pricingReferenceMiss"));
+    expect(ref).toHaveTextContent("openai / m-not-in-catalog");
+    expect(ref.textContent).not.toContain(tf("usage.cost.pricingSource"));
+  });
+
+  it("24b. 目录条目存在但全缺价（normalizedModelId 非空）保守标「价格参考」，不冒充命中来源", () => {
+    const candidateRow = costRow("amb|candidate", {
+      tokenUsage: 200_000,
+      estimatedUsd: null,
+      estimatedCny: null,
+      status: "unpriced",
+      statusCny: "unpriced",
+      pricingBasis: "insufficient",
+      pricingSnapshotId: null,
+      normalizedModelId: "m",
+      reasons: ["noPrice"],
+      channelKey: "ambiguous",
+      channelKind: "ambiguous",
+      displayProvider: null,
+      observedProviders: ["openai"],
+      identity: { sourceId: "claude", observedProvider: "openai", modelId: "m" },
+      sourceIds: ["claude"],
+      pricingReference: { providerId: "openai", modelId: "m" },
+    });
+    const group = groupRow("channel:ambiguous", {
+      tokenUsage: 200_000,
+      channelKey: "ambiguous",
+      channelKind: "ambiguous",
+      displayProvider: null,
+      observedProvider: null,
+      observedProviders: ["openai"],
+      modelId: "m",
+      rows: [candidateRow],
+    });
+    renderGroupedTable([group], "billingProfile");
+    fireEvent.click(screen.getByTestId("usage-cost-table-detail-toggle-amb|candidate"));
+    const ref = screen.getByTestId("usage-cost-table-reference-amb|candidate");
+    expect(ref).toHaveTextContent(tf("usage.cost.pricingReferenceCandidate"));
+    expect(ref.textContent).not.toContain(tf("usage.cost.pricingReferenceMiss"));
+    expect(ref.textContent).not.toContain(tf("usage.cost.pricingSource"));
+  });
+
+  it("26a. unassigned 真工具上下文已带同一工具：省略重复前缀（结构去重保留原行为）", () => {
+    const codexRow = costRow("una|codex", {
+      tokenUsage: 1_000_000,
+      channelKey: "unassigned",
+      channelKind: "unassigned",
+      displayProvider: null,
+      observedProvider: null,
+      observedProviders: [],
+      hasEmptyProvider: true,
+      identity: { sourceId: "codex", observedProvider: null, modelId: "m" },
+      sourceIds: ["codex"],
+    });
+    const claudeRow = costRow("una|claude", {
+      tokenUsage: 2_000_000,
+      channelKey: "unassigned",
+      channelKind: "unassigned",
+      displayProvider: null,
+      observedProvider: null,
+      observedProviders: [],
+      hasEmptyProvider: true,
+      identity: { sourceId: "claude", observedProvider: null, modelId: "m" },
+      sourceIds: ["claude"],
+    });
+    const group = groupRow("channel:unassigned", {
+      tokenUsage: 3_000_000,
+      channelKey: "unassigned",
+      channelKind: "unassigned",
+      displayProvider: null,
+      observedProvider: null,
+      observedProviders: [],
+      hasEmptyProvider: true,
+      modelId: "m",
+      rows: [codexRow, claudeRow],
+    });
+    renderGroupedTable([group], "billingProfile");
+
+    const codex = screen.getByTestId("usage-cost-name-una|codex");
+    const claude = screen.getByTestId("usage-cost-name-una|claude");
+    // 上下文本身是工具身份 ⇒ 不再叠加第二份同名前缀
+    expect(codex.textContent).toBe("Codex / m");
+    expect(claude.textContent).toBe("Claude / m");
+    expect(codex.textContent).not.toContain("Codex / Codex");
+    expect(claude.textContent).not.toContain("Claude / Claude");
+  });
+
+  it("26. ambiguous 同模型两条 raw provider 都叫 CodexClaude：不得用文本包含抑制工具前缀（结构化上下文才可去重）", () => {
+    // 反例：provider 文本 "CodexClaude" 同时包含 "Codex" 与 "Claude"，
+    // 文本 includes 会把两条工具前缀都误判为「已带同一工具」而丢掉。
+    const codexRow = costRow("amb-cc|codex", {
+      tokenUsage: 1_000_000,
+      estimatedUsd: "1",
+      channelKey: "ambiguous",
+      channelKind: "ambiguous",
+      displayProvider: null,
+      observedProvider: "CodexClaude",
+      observedProviders: ["CodexClaude"],
+      identity: { sourceId: "codex", observedProvider: "CodexClaude", modelId: "m" },
+      sourceIds: ["codex"],
+      pricingReference: { providerId: "openai", modelId: "m" },
+    });
+    const claudeRow = costRow("amb-cc|claude", {
+      tokenUsage: 2_000_000,
+      estimatedUsd: "6",
+      channelKey: "ambiguous",
+      channelKind: "ambiguous",
+      displayProvider: null,
+      observedProvider: "CodexClaude",
+      observedProviders: ["CodexClaude"],
+      identity: { sourceId: "claude", observedProvider: "CodexClaude", modelId: "m" },
+      sourceIds: ["claude"],
+      pricingReference: { providerId: "openai", modelId: "m-alias" },
+    });
+    const group = groupRow("channel:ambiguous", {
+      tokenUsage: 3_000_000,
+      channelKey: "ambiguous",
+      channelKind: "ambiguous",
+      displayProvider: null,
+      observedProvider: null,
+      observedProviders: ["CodexClaude"],
+      modelId: "m",
+      rows: [codexRow, claudeRow],
+    });
+    renderGroupedTable([group], "billingProfile");
+
+    const codex = screen.getByTestId("usage-cost-name-amb-cc|codex");
+    const claude = screen.getByTestId("usage-cost-name-amb-cc|claude");
+    // 两条都必须保留各自的工具前缀，且 provider 文本仍是 CodexClaude
+    expect(codex).toHaveTextContent("Codex /");
+    expect(claude).toHaveTextContent("Claude /");
+    expect(codex).toHaveTextContent("CodexClaude");
+    expect(claude).toHaveTextContent("CodexClaude");
+    expect(codex.textContent).not.toBe(claude.textContent);
+  });
+
+  it("25. 真正命中的 reference 仍标「价格来源」（与未命中区分）", () => {
+    const hitRow = costRow("amb|hit", {
+      estimatedUsd: "0.5",
+      pricingBasis: "baseCurrent",
+      pricingSnapshotId: "snap-1",
+      reasons: [],
+      channelKey: "ambiguous",
+      channelKind: "ambiguous",
+      displayProvider: null,
+      observedProviders: ["openai"],
+      identity: { sourceId: "codex", observedProvider: "openai", modelId: "m" },
+      sourceIds: ["codex"],
+      pricingReference: { providerId: "openai", modelId: "m" },
+    });
+    const group = groupRow("channel:ambiguous", {
+      tokenUsage: 100,
+      channelKey: "ambiguous",
+      channelKind: "ambiguous",
+      displayProvider: null,
+      observedProvider: null,
+      observedProviders: ["openai"],
+      modelId: "m",
+      rows: [hitRow],
+    });
+    renderGroupedTable([group], "billingProfile");
+    fireEvent.click(screen.getByTestId("usage-cost-table-detail-toggle-amb|hit"));
+    const ref = screen.getByTestId("usage-cost-table-reference-amb|hit");
+    expect(ref).toHaveTextContent(tf("usage.cost.pricingSource"));
+    expect(ref).not.toHaveTextContent(tf("usage.cost.pricingReferenceMiss"));
   });
 });

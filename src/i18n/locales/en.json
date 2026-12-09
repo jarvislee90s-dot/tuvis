@@ -1407,7 +1407,8 @@
       "unknownProvider": "Unknown",
       "unassignedChannel": "Unassigned channel",
       "ambiguousChannel": "Channel may be mixed",
-      "unknownModel": "Unknown model"
+      "unknownModel": "Unknown model",
+      "unknownProject": "Unknown project"
     },
     "title": "Usage Dashboard",
     "redirectNotice": "Opening Model Usage in the main window…",
@@ -1518,6 +1519,7 @@
     },
     "trend": {
       "mode": "Filter",
+      "modeGroup": "Display mode",
       "all": "All",
       "byTool": "By tool",
       "byChannel": "By channel",
@@ -1527,7 +1529,21 @@
       "filterUnavailable": "Selected object unavailable",
       "reset": "Back to all",
       "invalidChannel": "Expired channel",
-      "noChannels": "No channels available"
+      "noChannels": "No channels available",
+      "other": "Other",
+      "modeSeparate": "Separate lines",
+      "modeStacked": "Stacked",
+      "totalEdge": "Total upper edge",
+      "axisSeparate": "Token usage · Y-axis scaled to the visible single-series peak",
+      "axisStacked": "Token usage · Y-axis scaled to the per-bucket total peak",
+      "descStacked": "Token usage · Bar height is the total for that time bucket",
+      "descSeparate": "Token usage · Y-axis scaled to individual series",
+      "descTotal": "Token usage · Each point is the total for that time bucket",
+      "chartAria": "Usage trend. Focus and use Left/Right arrows to inspect buckets; Home/End jump to the first/last; Escape closes the tooltip.",
+      "tipTotal": "Total {{v}}",
+      "tipNegativeNote": "Bars show component geometry; the total above is the signed net amount",
+      "expandMore": "Show all ({{n}})",
+      "expandLess": "Collapse"
     },
     "dist": {
       "more": "Show more ({{n}})",
@@ -1660,6 +1676,27 @@
         "model": "By model"
       },
       "coverage": "Pricing coverage",
+      "trend": {
+        "title": "Cost trend",
+        "empty": "No cost data to chart in this view",
+        "desc": "Estimated cost ({{currency}}) · Bar height is the total estimate for that time bucket",
+        "dailyFallback": "Time-of-use prices lacked hourly detail; off-peak rates were applied",
+        "noUsableHours": "No resolvable hourly detail in this window; no hourly estimate was invented",
+        "unplaceable": "{{n}} tokens cannot be placed in a bucket and were not added to any bar",
+        "unplaceableShort": "Some tokens could not be placed in a bucket and were not added to any bar",
+        "coverageUnknown": "Coverage unknown (denominator not comparable)",
+        "coverageValue": "Coverage {{v}}",
+        "tipTotal": "Total estimate {{v}}",
+        "tipNoRecords": "No ledger records in this bucket",
+        "windowTotal": "Window total estimate {{v}}",
+        "totalBar": "Total cost",
+        "legendAria": "Cost trend legend",
+        "chartAria": "Cost trend. Focus and use Left/Right arrows to inspect buckets; Home/End jump to the first/last; Escape closes the tooltip.",
+        "closed": "Usage statistics are disabled; cost trend unavailable",
+        "noRecords": "No ledger records in this window",
+        "allUnpriced": "No priced records in this window (missing price is not zero cost)",
+        "loading": "Loading cost trend…"
+      },
       "status": "Status",
       "statusValue": {
         "priced": "Priced",
@@ -1704,6 +1741,8 @@
       "exportCsv": "Cost CSV",
       "exportCsvUnit": "Exported in USD; not converted by the display currency",
       "pricingSource": "Pricing source",
+      "pricingReferenceMiss": "Unmatched price reference",
+      "pricingReferenceCandidate": "Price reference",
       "pricingReleaseDate": "Model release date",
       "pricingReleaseDateHint": "The model release date is not the price data date; price data is dated by the snapshot fetch time.",
       "currencyHintUsd": "Display currency: USD",
@@ -1980,7 +2019,13 @@
       "reasonsLine": "Accuracy caveats",
       "colItem": "Item",
       "colAmountShort": "Amount",
-      "colUnitPrice": "Unit price"
+      "colUnitPrice": "Unit price",
+      "dim": {
+        "model": "Model",
+        "tool": "Tool",
+        "billingProfile": "Channel",
+        "project": "Project"
+      }
     },
     "tps": {
       "title": "Recent TPS",

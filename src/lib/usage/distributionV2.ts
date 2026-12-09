@@ -4,11 +4,173 @@
 // （下限 `DIST_MIN_BAR_PCT / 100`）。**Top5 独立**：旧固定分享的 `DIST_MAX_ROWS=10` 保持不变，
 // 本文件只服务看板 C 卡。
 import { DIST_MIN_BAR_PCT, distValue } from "@/lib/usage/distribution";
+import { usageAgentLabel } from "@/lib/usage/format";
+import type { TFn } from "@/lib/usage/range";
 import type { UsageSourceId } from "@/types/usage";
-import type { AttributionKind, ChannelKind, DistributionRow } from "@/types/usageV2";
+import type {
+  AttributionKind,
+  ChannelKind,
+  DistributionGroup,
+  DistributionRow,
+} from "@/types/usageV2";
 
 /** C 卡默认可见行数；「显示更多」展开剩余行，与固定分享的 10 行上限互不影响。 */
 export const DIST_TOP_ROWS = 5;
+
+/**
+ * 四维组身份（分布行与费用父组共有的结构化字段）。展示名按同一分派：
+ * 模型带渠道上下文、工具走工具标签、项目空键=未知项目、渠道未指定/可能混合走 i18n 键。
+ */
+export interface GroupIdentity {
+  key: string;
+  label: string;
+  sourceIds: readonly UsageSourceId[];
+  billingProfileId: string | null;
+  attributionKind: AttributionKind;
+  channelKind?: ChannelKind | null;
+  channelKey?: string | null;
+  displayProvider?: string | null;
+  observedProvider?: string | null;
+  observedProviders?: readonly string[];
+  hasEmptyProvider?: boolean;
+  modelId?: string | null;
+  /** 费用组后端给出的自定义模型显示名（模型维组头用） */
+  displayModelName?: string | null;
+}
+
+/** 展示名 + 完整证据（title/tooltip）；`full === null` 表示没有额外证据可挂。 */
+export interface GroupDisplay {
+  text: string;
+  full: string | null;
+}
+
+const nonEmpty = (value: string | null | undefined): value is string =>
+  typeof value === "string" && value.trim() !== "";
+
+function toolsOf(identity: GroupIdentity): string {
+  return [...new Set(identity.sourceIds ?? [])].map(usageAgentLabel).join(", ");
+}
+
+/** 原始 provider 证据面：多值时用完整列表，只有单个/旧形状时回退单值。 */
+function observedEvidenceOf(identity: GroupIdentity): string | null {
+  const list = identity.observedProviders ?? [];
+  if (list.length > 0) return list.join(", ");
+  return identity.observedProvider ?? null;
+}
+
+/**
+ * 证据完整性提示：组内同时有非空原始 provider 与空 provider（未标注）行时，
+ * 非空列表也不代表完整证据 ⇒ tooltip 必须显式说明（unassigned 行不重复标注）。
+ */
+function unlabeledNoteOf(identity: GroupIdentity, t: TFn): string | null {
+  return (identity.observedProviders?.length ?? 0) > 0 && identity.hasEmptyProvider === true
+    ? t("usage.cost.unlabeledSource")
+    : null;
+}
+
+/** 模型展示名：后端自定义名优先，空串回退「未知模型」。 */
+function modelTextOf(identity: GroupIdentity, t: TFn): string {
+  const raw =
+    identity.modelId !== null && identity.modelId !== undefined ? identity.modelId : identity.label;
+  const model = raw === "" ? t("usage.label.unknownModel") : raw;
+  return nonEmpty(identity.displayModelName) ? identity.displayModelName : model;
+}
+
+/**
+ * 四维组展示名（分布卡与费用组头共用唯一出处）：
+ *  * tool：工具显示标签；空标签回退未知；
+ *  * project：原文，空键 = 未知项目（不附渠道/工具上下文）；
+ *  * billingProfile：渠道显示名或未指定/可能混合 i18n 文案；原始 provider 进 full；
+ *  * model：`显示渠道 / 模型`；未指定按工具拆行、可能混合附原始 provider（缺失退工具）。
+ */
+export function groupDisplayName(
+  identity: GroupIdentity,
+  groupBy: DistributionGroup,
+  t: TFn,
+  toolLabel: (toolId: string) => string = usageAgentLabel
+): GroupDisplay {
+  if (groupBy === "tool") {
+    const tools = [...new Set(identity.sourceIds ?? [])].map(toolLabel).join(", ");
+    if (nonEmpty(identity.label)) {
+      const text = toolLabel(identity.label);
+      return { text: text || tools || t("usage.label.unknownProvider"), full: null };
+    }
+    return { text: tools || t("usage.label.unknownProvider"), full: null };
+  }
+  if (groupBy === "project") {
+    return nonEmpty(identity.label)
+      ? { text: identity.label, full: identity.label }
+      : { text: t("usage.label.unknownProject"), full: null };
+  }
+  if (groupBy === "billingProfile") {
+    let text: string;
+    switch (identity.channelKind) {
+      case "unassigned":
+        text = t("usage.label.unassignedChannel");
+        break;
+      case "ambiguous":
+        text = t("usage.label.ambiguousChannel");
+        break;
+      case "billingProfile":
+      case "alias":
+      case "provider":
+        text = identity.displayProvider || identity.label;
+        break;
+      default:
+        // 兼容旧行形状（channelKind 缺失）：有绑定用 label；未绑定 label 是 i18n 键。
+        text = identity.billingProfileId !== null ? identity.label : t(identity.label);
+        break;
+    }
+    const evidence = observedEvidenceOf(identity);
+    const withEvidence = evidence && evidence !== text ? `${text} · ${evidence}` : null;
+    const note = unlabeledNoteOf(identity, t);
+    const full = note
+      ? withEvidence
+        ? `${withEvidence} · ${note}`
+        : `${text} · ${note}`
+      : withEvidence;
+    return { text, full };
+  }
+
+  // model 维度
+  const model = modelTextOf(identity, t);
+  const rawModel =
+    identity.modelId !== null && identity.modelId !== undefined ? identity.modelId : identity.label;
+  const evidence = observedEvidenceOf(identity);
+  let text: string;
+  switch (identity.channelKind) {
+    case "unassigned": {
+      const tools = toolsOf(identity);
+      const base = t("usage.label.unassignedChannel");
+      text = `${tools ? `${base} · ${tools}` : base} / ${model}`;
+      break;
+    }
+    case "ambiguous": {
+      const context = evidence ?? toolsOf(identity);
+      const base = t("usage.label.ambiguousChannel");
+      text = `${context ? `${base} · ${context}` : base} / ${model}`;
+      break;
+    }
+    case "billingProfile":
+    case "alias":
+    case "provider":
+      text = `${identity.displayProvider ?? ""} / ${model}`;
+      break;
+    default:
+      text =
+        identity.billingProfileId !== null
+          ? identity.label
+          : `${t("usage.label.unassignedChannel")} / ${identity.label}`;
+      break;
+  }
+  const evidenceForTitle = evidence ?? identity.displayProvider;
+  const base =
+    identity.channelKind !== null && identity.channelKind !== undefined && evidenceForTitle
+      ? `${evidenceForTitle} / ${rawModel === "" ? t("usage.label.unknownModel") : rawModel}`
+      : text;
+  const note = unlabeledNoteOf(identity, t);
+  return { text, full: note ? `${base} · ${note}` : base };
+}
 
 export interface DistributionV2Row {
   key: string;

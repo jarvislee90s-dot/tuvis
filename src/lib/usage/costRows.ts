@@ -1,5 +1,5 @@
 // 费用行组织纯层（Task 9；2026-10-20 计划 §4.3 增加平铺模式）——「按渠道 / 按模型」
-// 两种查看方式的唯一出处。
+// 两种查看方式的唯一出处；2026-12-09 Task 5 增加四维分组（`costGroupsView`）Top5 视图。
 //
 // 纪律：
 //  * 只排序/分组，**不乘价、不产生金额小计**（组织项只有 key/label/rows）；
@@ -11,7 +11,9 @@
 //    组的 key/label 不参与渲染）；
 //  * unassigned/ambiguous 的 label 是 i18n 键，交给组件 `t(label)`，纯层不硬编码文案；
 //  * Top5 只是组件展示层的事——本层返回全部行，不丢数据。
-import type { CostRow } from "@/types/usageV2";
+//  * 分组费用（Task 5）：后端 `groups` 已按窗口 Token + 稳定 key 排序；`costGroupsView`
+//    仍独立再排一次（不信任 wire 顺序），折叠只截取前五，展开后原顺序与已有数值不变。
+import type { CostRow, UsageCostGroup } from "@/types/usageV2";
 
 /** 卡内视图两态按钮（排序/分组切换语义；2026-10-20 计划冻结口径）。 */
 export type CostView = "channel" | "model";
@@ -79,4 +81,37 @@ export function organizeCosts(rows: readonly CostRow[], layout: CostLayout): Cos
   return [...groups.values()].sort(
     (a, b) => tokensOf(b.rows) - tokensOf(a.rows) || a.key.localeCompare(b.key)
   );
+}
+
+// ── 四维分组费用视图（2026-12-09 Task 5）────────────────────────────────
+
+/** 费用卡组前五行数（与趋势 Top5 同为「窗口 Token + 稳定 key」判序）。 */
+export const COST_GROUP_TOP_ROWS = 5;
+
+export interface GroupedCostsView {
+  /** 全部组（窗口 Token 降序、同值 key 升序） */
+  groups: UsageCostGroup[];
+  /** 折叠态可见组；展开态与 `groups` 完全一致（引用同一元素） */
+  visible: UsageCostGroup[];
+  /** 被折叠的组数（展开态 0） */
+  hiddenCount: number;
+}
+
+/**
+ * 分组费用展示视图：组序 = 窗口 Token 降序、同值稳定 key 升序（再排一次，
+ * 不依赖 wire 顺序）；Top5 只截取展示，不丢组、不重算已展示行的数值或次序。
+ */
+export function costGroupsView(
+  groups: readonly UsageCostGroup[] | null | undefined,
+  expanded: boolean
+): GroupedCostsView {
+  const sorted = [...(groups ?? [])].sort(
+    (a, b) => b.tokenUsage - a.tokenUsage || a.key.localeCompare(b.key)
+  );
+  if (expanded) return { groups: sorted, visible: sorted, hiddenCount: 0 };
+  return {
+    groups: sorted,
+    visible: sorted.slice(0, COST_GROUP_TOP_ROWS),
+    hiddenCount: Math.max(0, sorted.length - COST_GROUP_TOP_ROWS),
+  };
 }
