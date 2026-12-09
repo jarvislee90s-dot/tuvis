@@ -892,6 +892,8 @@ pub(crate) enum ScreenRecovery {
     RecheckMissed,
     /// 滞留但补按回车失败（携带原始错误，文案拼接交纯核统一处理）
     EnterFailed(String),
+    /// 补回车可能已写出，不能据此重发正文。
+    EnterUncertain,
     /// 平台无屏读/占用 API（macOS 等）**或复查窗内会话读全部失败**：分诊不可达
     /// ——B2.3 起归**中性未确认**（读不到证据不是失败证据；不得 Failed 诱导重试）。
     /// 构造点仅非 Windows 执行侧（`direct_recovery` 降级臂）、Windows 复查全读
@@ -927,6 +929,8 @@ pub(crate) enum DirectReceipt {
     /// 失败（载荷随路径而异）：直发确认 = 防重警示文案 ± 补按回车失败原因（真
     /// 失败，重试由用户判断）；注入失败 = 注入器错误原文（裸注入错误，短路确认）。
     Failed(String),
+    /// 补回车可能已写出，保留占位等待人工核对。
+    DeliveryUncertain,
 }
 
 /// D7/T3 分诊纯核：屏读回查结果 → 直发确认三态结论。三条判定与因果（防后人
@@ -958,6 +962,7 @@ pub(crate) fn triage_screen_recovery(
             confirm_signature_enabled: false,
         },
         ScreenRecovery::Recovered => DirectReceipt::Confirmed,
+        ScreenRecovery::EnterUncertain => DirectReceipt::DeliveryUncertain,
         ScreenRecovery::EnterFailed(e) => DirectReceipt::Failed(format!(
             "{}；补按回车失败：{e}",
             direct_confirm_fail_copy(tool, os)
@@ -1062,6 +1067,17 @@ pub(crate) fn await_direct_receipt_with_baseline(
     }
 }
 
+#[cfg(any(windows, test))]
+fn recovery_enter_result(
+    result: Result<Option<u32>, super::engine::InjectFailure>,
+    may_have_written: &std::cell::Cell<bool>,
+) -> Result<(), String> {
+    result.map(|_| ()).map_err(|failure| {
+        may_have_written.set(failure.fact == super::engine::InjectWriteFact::MayHaveWritten);
+        failure.message
+    })
+}
+
 /// 屏读回查恢复动作（Windows）：滞留输入行判定 → 补按回车（跨平台缝经
 /// `st.injector.locate_and_send_key`——测试假体可观测）→ 复查 3s。产出
 /// [`ScreenRecovery`] 四种结局（分诊结论交 [`triage_screen_recovery`] 纯核）：
@@ -1084,7 +1100,8 @@ pub(crate) fn direct_recovery(
     let tool = session.agent_type.tool_id();
     #[cfg(target_os = "macos")]
     let _target_scope = super::macos_console::ScopedScreenTarget::begin();
-    direct_recovery_with(
+    let enter_may_have_written = std::cell::Cell::new(false);
+    let recovery = direct_recovery_with(
         tool,
         content,
         || {
@@ -1116,14 +1133,29 @@ pub(crate) fn direct_recovery(
                     super::macos_console::ScreenReadTarget::current(session.pid).as_ref(),
                 )
             }
-            #[cfg(not(target_os = "macos"))]
+            #[cfg(windows)]
+            {
+                let spec =
+                    super::families::family_for(tool).unwrap_or(super::families::FALLBACK_SPEC);
+                recovery_enter_result(
+                    st.injector
+                        .locate_and_send_key_spec_release_fact(session.pid, "enter", &spec),
+                    &enter_may_have_written,
+                )
+            }
+            #[cfg(not(any(windows, target_os = "macos")))]
             {
                 st.injector.locate_and_send_key(session.pid, "enter")
             }
         },
         || baseline_evidence(st, tool, session.id.as_str(), baseline, content),
         recheck_window_ms(),
-    )
+    );
+    if enter_may_have_written.get() && matches!(recovery, ScreenRecovery::EnterFailed(_)) {
+        ScreenRecovery::EnterUncertain
+    } else {
+        recovery
+    }
 }
 
 fn direct_recovery_with(
@@ -1410,6 +1442,27 @@ fn jump_receipt(session: &crate::session::Session, content: &str) -> Result<(), 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn recovery_enter_write_fact_preserves_uncertainty() {
+        let may = std::cell::Cell::new(false);
+        let failure = super::super::engine::InjectFailure {
+            message: "INJECT_POSSIBLY_DELIVERED: sampling failed".into(),
+            fact: super::super::engine::InjectWriteFact::MayHaveWritten,
+        };
+        assert!(recovery_enter_result(Err(failure), &may).is_err());
+        assert!(may.get());
+        assert_eq!(
+            triage_screen_recovery(ScreenRecovery::EnterUncertain, "claude", "windows"),
+            DirectReceipt::DeliveryUncertain
+        );
+        let failure = super::super::engine::InjectFailure {
+            message: "INJECT_ZERO_WRITE: no input".into(),
+            fact: super::super::engine::InjectWriteFact::NotWritten,
+        };
+        assert!(recovery_enter_result(Err(failure), &may).is_err());
+        assert!(!may.get());
+    }
 
     #[test]
     #[cfg(target_os = "macos")]

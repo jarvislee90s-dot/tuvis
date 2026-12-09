@@ -4535,7 +4535,7 @@ fn latest_plan_event(msgs: &[crate::remote::content::SessionMessage]) -> Option<
     let body_src = msgs
         .iter()
         .filter(|m| m.kind == "plan" && same_event(m))
-        .last()
+        .next_back()
         .unwrap_or(anchor);
     let body = ApprovePlanBody {
         content: body_src.content.clone(),
@@ -4553,7 +4553,7 @@ fn latest_plan_event(msgs: &[crate::remote::content::SessionMessage]) -> Option<
                 msgs.iter()
                     .skip(anchor_idx + 1)
                     .filter(|m| m.kind == "plan-file" && same_event(m))
-                    .last()
+                    .next_back()
                     .map(|m| m.content.clone())
             })
     };
@@ -5745,16 +5745,6 @@ pub async fn session_approve(
                 |key| {
                     let target = crate::inject::macos_console::ScreenReadTarget::current(pid);
                     let verify = |lines: &[String]| -> Result<(), String> {
-                        let options = macos_approval_dialog_options(lines)
-                            .ok_or("RAPI_APPROVAL_UNAVAILABLE: 审批屏读不可用，请人工核对")?;
-                        if macos_approval_identity(lines).as_deref() != Some(identity.as_slice())
-                            || options.len() != expected.len()
-                            || !options.iter().zip(expected).all(|(a, b)| a.number == b.number && a.label == b.label)
-                            || (key == "enter" && (options.iter().filter(|o| o.highlighted).count() != 1
-                                || !options.iter().any(|o| o.highlighted && o.number == target_number)))
-                        {
-                            return Err("RAPI_APPROVAL_CHANGED: 审批对话框已变化，请在终端核对".into());
-                        }
                         if key == "enter" && plan_expected {
                             let page = (approve_probe_st.message_source)(&approval_tool, &approve_sid, QUESTION_SCAN_TAIL_LIMIT)
                                 .map_err(|_| "RAPI_APPROVAL_CHANGED: 计划不可核验，请在终端核对")?;
@@ -5765,6 +5755,23 @@ pub async fn session_approve(
                             if approval_identity_token(&approve_sid, pid, identity, binding.as_ref(), injector.requires_bound_target()).as_deref() != Some(raw_identity.as_str()) {
                                 return Err("RAPI_APPROVAL_CHANGED: 计划已变化，请在终端核对".into());
                             }
+                        }
+                        // 计划读取可能阻塞；完成后在同一 GUI 锁内重读最终屏，
+                        // 最后核对高亮后直接返回写入路径。
+                        let final_screen = if key == "enter" && plan_expected {
+                            Some((approve_probe_st.screen_probe)(&approve_sid, pid)
+                                .ok_or("RAPI_APPROVAL_UNAVAILABLE: 审批屏读不可用，请人工核对")?)
+                        } else { None };
+                        let final_lines = final_screen.as_deref().unwrap_or(lines);
+                        let options = macos_approval_dialog_options(final_lines)
+                            .ok_or("RAPI_APPROVAL_UNAVAILABLE: 审批屏读不可用，请人工核对")?;
+                        if macos_approval_identity(final_lines).as_deref() != Some(identity.as_slice())
+                            || options.len() != expected.len()
+                            || !options.iter().zip(expected).all(|(a, b)| a.number == b.number && a.label == b.label)
+                            || (key == "enter" && (options.iter().filter(|o| o.highlighted).count() != 1
+                                || !options.iter().any(|o| o.highlighted && o.number == target_number)))
+                        {
+                            return Err("RAPI_APPROVAL_CHANGED: 审批对话框已变化，请在终端核对".into());
                         }
                         Ok(())
                     };

@@ -2866,6 +2866,7 @@ struct QuestionEventBatchOutcome {
     applied_marks: std::collections::HashSet<(String, String)>,
     /// **同一事务提交成功后的** Clear 水位（sid → 已提交水位）。发键闸的解除
     /// 必须读这份产物，而不是另开连接重读全局 DB——后者会跨事务/跨进程漂移。
+    #[cfg(test)]
     committed_watermarks: HashMap<String, i64>,
     /// **真正建立/轮换的新代际**（tool, sid, instance_id）。幂等重放不在此列——
     /// 它不能给旧 instance 换发可写资格（round 5 Critical 1）。
@@ -2938,6 +2939,7 @@ fn observe_clears(
 }
 
 /// 兼容旧调用的原生-only 观察入口（测试缝）。
+#[cfg(test)]
 fn observe_native_clears(clears: &[QuestionClearInput]) {
     observe_clears(clears, &[]);
 }
@@ -3045,7 +3047,7 @@ fn converge_committed_clears(sid: &str, water_ts: i64) {
 /// **生产扫描问答事件编排**（round 7 抽为可测缝）：
 /// `观察（同快照）→ 只补写缺失的 spool → 事务 → DB 外登记阻断/收敛 → 写绑定证明`。
 /// 调用方必须**已释放 DB 守卫**才能进入本函数（内部自己取锁并在事务后释放）。
-pub(crate) fn apply_scan_question_events(
+fn apply_scan_question_events(
     events_dir: &std::path::Path,
     marks: &[QuestionMarkInput<'_>],
     native_clear_inputs: &[QuestionClearInput],
@@ -3054,6 +3056,7 @@ pub(crate) fn apply_scan_question_events(
 }
 
 /// 测试缝：注入独立连接（不取全局 DB 锁）——完整生产编排的同一逻辑。
+#[cfg(test)]
 fn apply_scan_question_events_with_conn(
     conn: &rusqlite::Connection,
     events_dir: &std::path::Path,
@@ -3348,6 +3351,7 @@ fn apply_question_event_batch(
         match tx.commit() {
             Ok(()) => QuestionEventBatchOutcome {
                 applied_marks,
+                #[cfg(test)]
                 committed_watermarks: cleared.clone(),
                 new_generation_marks: new_generations.clone(),
                 block_on_release: block_on_release.iter().cloned().collect(),
@@ -3416,7 +3420,7 @@ fn apply_question_event_batch(
         }
         // 三态复查：只有明确「已清空」的会话才允许解闸；未知 / 仍存在一律不放行。
         let mut not_cleared: std::collections::HashSet<String> = std::collections::HashSet::new();
-        for (sid, _) in &cleared {
+        for sid in cleared.keys() {
             match crate::monitor::hooks::session_spool_cleared(events_dir, sid) {
                 Ok(true) => {}
                 Ok(false) | Err(()) => {
@@ -3977,7 +3981,10 @@ mod tests {
         let after_second =
             question_wait::instance_payload_of(&conn, "claude", sid).expect("较新 Mark 必须存续");
         assert_ne!(after_second.0, old, "旧锚必须失效（instance 已轮换）");
-        assert_eq!(after_second.1, payload.unwrap(), "新卷载荷必须保留");
+        assert_eq!(
+            after_second.1, r#"{"questions":[{"question":"same"}]}"#,
+            "新卷载荷必须保留"
+        );
         assert_eq!(
             question_wait::clear_watermark_ts_of(&conn, sid).unwrap(),
             Some(now)
@@ -4100,8 +4107,6 @@ mod tests {
         // **按 SID 清理**（P1）：全表清空会破坏并行用例正在使用的闸门。
         crate::monitor::hooks::reset_session_gate_for_test(sid);
         let now = chrono::Utc::now().timestamp();
-        // 捕获当时的 Clear 事件（批次观察时刻）
-        let captured = hook_event_with_sid("Stop", sid, now);
         // 写主事件文件，再清掉自动 spool（模拟 helper spool 失败）
         let parsed = crate::monitor::hook_listener::parse_hook_stdin(&format!(
             r#"{{"session_id":"{sid}","hook_event_name":"Stop"}}"#

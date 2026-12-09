@@ -1,4 +1,6 @@
-use rusqlite::{Connection, OptionalExtension};
+use rusqlite::Connection;
+#[cfg(test)]
+use rusqlite::OptionalExtension;
 
 fn column_exists(conn: &Connection, table: &str, column: &str) -> bool {
     conn.prepare(&format!("SELECT {} FROM {} LIMIT 0", column, table))

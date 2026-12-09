@@ -171,7 +171,7 @@ impl BatchWriteLedger {
     }
     /// 单调推进（只升不降），避免并发写调用互相覆盖。
     fn bump(&self, level: BatchWriteFact) {
-        let mut cur = self.fact.load(std::sync::atomic::Ordering::Relaxed) as u8;
+        let mut cur = self.fact.load(std::sync::atomic::Ordering::Relaxed);
         loop {
             let cur_level = match cur {
                 0 => BatchWriteFact::DefinitelyUnsent,
@@ -245,6 +245,7 @@ impl BatchWriteLedger {
             .load(std::sync::atomic::Ordering::Relaxed)
     }
     /// 是否有**未决或已发生**写（超时分支据此判 possibly_delivered）。
+    #[cfg(test)]
     pub(crate) fn has_unresolved_or_written(&self) -> bool {
         !matches!(self.load_level(), BatchWriteFact::DefinitelyUnsent)
     }
@@ -6207,6 +6208,7 @@ fn batch_question_snapshot(
 /// - 面板内**必须**是同一连续块：编号严格 1..=n（允许选项后的缩进描述行），末行为
 ///   自有作答；**遇到块外非编号实质文本（题干/历史残留）即停**，绝不越过边界拼接。
 /// - 面板页脚只接受真实页脚词形（多选 toggle / 单选 submit|confirm / 编辑 edit|done）。
+///
 /// 入口、选项绑定、单选校验、写后核验、最终屏共用本函数。
 pub(crate) struct OpenCodePanel {
     /// 面板切片在整屏中的起止（用于后续解析只在该区间内进行）
@@ -6239,13 +6241,12 @@ fn opencode_active_panel(
     //    （footer 行族特征；防正文里引用 `enter toggle` 之类词形被误认）。
     let is_footer = |line: &str| {
         let lower = line.to_lowercase();
-        let enter_verb = (lower.contains("enter toggle")
+        (lower.contains("enter toggle")
             || lower.contains("enter edit")
             || lower.contains("enter done")
             || lower.contains("enter submit")
             || lower.contains("enter confirm"))
-            && lower.contains("esc");
-        enter_verb
+            && lower.contains("esc")
     };
     let footer_idx = screen[offset_start..]
         .iter()
@@ -7061,6 +7062,7 @@ pub(crate) fn bind_editor_row(
 ///   行的冒号之后文字；编辑行不在场 → `None`（无法证明编辑框 → 调用方保守拒绝）。
 /// - OpenCode：own answer 编号行内容（去掉占位标签/行尾选中标记）→ 有字即非空。
 /// - Claude：`Type something` 行的已打字内容（快照 free_text）。
+///
 /// 返回 `Some(字符串)` = 编辑框在场、其内文字（可为空串）；`None` = 编辑器不可读。
 /// 【第七轮 C3】Kimi **真实编辑框**内容：定位方框输入区（上边框 `╭…╮` 之后的
 /// `│ > <text> │` 行），返回框内 `> ` 之后的文字。框内没有 `> ` 提示（非编辑框）→
@@ -7518,6 +7520,7 @@ fn batch_text_already_written(
 /// - `verify(action, candidate)` 在**锁内最终新屏**上先复核题干/活动题页唯一对位，
 ///   再复核目标选项与状态；Review 独立重验确认编号与答案；
 /// - 任一项失败记录 `(reason, reason_screen)`（同一最终屏），零发键停住。
+///
 /// 【第五轮 C1】**一次发键决策的不可变动作对象**——读、验、发全链路唯一载体。
 ///
 /// 复审第五轮 C1 的根因：上一版让发送层 `bound_for_key` 查出 `BoundAction`，但
@@ -8342,7 +8345,7 @@ fn opencode_question_page_active(screen: &[String]) -> bool {
 /// 【第十五轮 C2】OpenCode 唯一末端 Confirm 的**同一 slice**（标题+逐题答案+提交键
 /// 都必须在其中；footer 后只允许空白/框线）。返回该 slice 供答案对账共用，
 /// 杜绝「从历史整窗补齐缺题」。
-pub(crate) fn opencode_active_confirm_slice<'a>(screen: &'a [String]) -> Option<&'a [String]> {
+pub(crate) fn opencode_active_confirm_slice(screen: &[String]) -> Option<&[String]> {
     if opencode_question_page_active(screen) {
         return None;
     }
@@ -8686,9 +8689,10 @@ where
             gate.borrow_mut().record("action_index_mismatch", screen);
         }
         gate.borrow_mut().prewrite_rejected = true; // 【第十七轮 C3】确证零写
-        return Err(format!(
+        return Err(
             "INJECT_SCREEN_ABORT: 阶段机动作与当前题号不符（action_index_mismatch）——未发任何键"
-        ));
+                .to_string(),
+        );
     }
     let verify = |candidate: &[String]| {
         // 【第十七轮 C3】锁内最终屏 verify 失败发生在实际写入之前 → 结构化确证零写。
@@ -9263,6 +9267,7 @@ pub(crate) fn execute_batch_submit_with_final_screen_gate<T: MenuTerminal>(
 ///   必须先核对终端，禁止盲目重发；
 /// - `INJECT_ZERO_WRITE` + `clear_pending`（零写被 spool 拒绝）→ `clear_pending`
 ///   （可重试），不得伪装成部分写或普通失败。
+#[cfg(test)]
 pub(crate) fn batch_send_failure_reason(error: &str) -> &'static str {
     // T7/T9 合流：单一映射实现 = [`batch_send_reason`]；本别名保留给既有测试与
     // 外部引用，避免两套原因码漂移。

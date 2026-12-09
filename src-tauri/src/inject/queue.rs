@@ -1243,6 +1243,7 @@ fn attach_release_fault(
 ) -> super::confirm::DirectReceipt {
     match (receipt, release) {
         (receipt, None) => receipt,
+        (super::confirm::DirectReceipt::DeliveryUncertain, Some(_)) => super::confirm::DirectReceipt::DeliveryUncertain,
         (super::confirm::DirectReceipt::Failed(e), Some(code)) => {
             super::confirm::DirectReceipt::Failed(format!(
                 "INJECT_ATTACH_RELEASE_FAILED: 终端控制台复位失败（0x{code:08X}），消息可能已送达，请人工核对终端后再决定是否重发；原始结果：{e}"
@@ -2229,6 +2230,9 @@ pub(crate) fn try_flush_with_warning(
     } else {
         match receipt {
             super::confirm::DirectReceipt::Confirmed => FlushOutcome::Sent,
+            super::confirm::DirectReceipt::DeliveryUncertain => {
+                FlushOutcome::HeldReserved("delivery_uncertain".into())
+            }
             super::confirm::DirectReceipt::Submitted {
                 confirm_floor_ts,
                 confirm_body,
