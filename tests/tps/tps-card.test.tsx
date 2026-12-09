@@ -247,7 +247,7 @@ describe("TPS 独立区块（Task 8）", () => {
     await waitFor(() => expect(callsOf("tps_points").length).toBeGreaterThan(0));
 
     const lastPreset = () => {
-      const calls = callsOf("usage_costs");
+      const calls = callsOf("usage_grouped_costs");
       const args = calls[calls.length - 1]?.[1] as { range?: { preset?: string } } | undefined;
       return args?.range?.preset ?? null;
     };
@@ -273,12 +273,12 @@ describe("TPS 独立区块（Task 8）", () => {
     expect(tpsRange).toBe("1h");
 
     // TPS：1h → 2m → 1h，费用查询纹丝不动
-    const costCalls = callsOf("usage_costs").length;
+    const costCalls = callsOf("usage_grouped_costs").length;
     fireEvent.click(screen.getByTestId("tps-range-2m"));
     await waitFor(() => expect(lastTpsRange()).toBe("2m"));
     fireEvent.click(screen.getByTestId("tps-range-1h"));
     await waitFor(() => expect(lastTpsRange()).toBe("1h"));
-    expect(callsOf("usage_costs").length).toBe(costCalls);
+    expect(callsOf("usage_grouped_costs").length).toBe(costCalls);
     // 性能面改动不遮盖费用卡
     expect(screen.getByTestId("usage-cost-body")).toBeTruthy();
   });

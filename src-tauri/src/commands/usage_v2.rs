@@ -9,12 +9,12 @@
 use crate::services::usage::error::UsageError;
 use crate::services::usage::model::{UsageFilters, UsageRange};
 use crate::services::usage::v2::model::{
-    BillingCommit, BillingConfig, BillingPreview, BillingRevision, ChannelOption,
+    BillingCommit, BillingConfig, BillingPreview, BillingRevision, ChannelOption, CostTrendView,
     DistributionGroup, IdentityUsage, ModelDisplayNameRequest, ObservedModelEntry,
     PriceOverrideRequest, PriceOverrideView, PricingAutoMatch, PricingCatalogEntry,
     PricingCatalogSearch, PricingIdentityRequest, PricingQuotePreview, PricingStatus,
-    ProviderAliasConfig, ProviderAliasRule, TrendSelection, UsageCosts, UsageDistribution,
-    UsageTrend,
+    ProviderAliasConfig, ProviderAliasRule, TrendSelection, UsageCostTrend, UsageCosts,
+    UsageDistribution, UsageGroupedCosts, UsageGroupedTrend, UsageTrend,
 };
 use crate::services::usage::v2::pricing::MatchScope;
 use crate::services::usage::v2::{billing, channel, cost_query, model_config, pricing, query};
@@ -161,6 +161,64 @@ pub async fn usage_cost_export_csv(range: UsageRange) -> Result<String, UsageErr
     })
     .await
     .map_err(|e| task_failed("cost csv", e))?
+}
+
+// ── 2026-12-09 用量看板四维 Task 3：分组趋势 / 分组费用（只读账本）────────────
+//
+// 两条命令都只做本地只读查询：`query::grouped_trend` / `cost_query::grouped_costs`
+// 的生产入口自己取 DB 锁，命令层**不取锁、不触发采集、不触发价格刷新**。
+
+/// 四维分组多序列趋势（复用同窗分布的组 key 与标签）。
+#[tauri::command]
+pub async fn usage_grouped_trend(
+    range: UsageRange,
+    group_by: DistributionGroup,
+) -> Result<UsageGroupedTrend, UsageError> {
+    tauri::async_runtime::spawn_blocking(move || {
+        query::grouped_trend(&range, group_by, crate::services::usage::now_ms())
+    })
+    .await
+    .map_err(|e| task_failed("grouped trend", e))?
+}
+
+/// 四维分组费用（逐原身份估价后按维度组装；无全卡总额）。
+#[tauri::command]
+pub async fn usage_grouped_costs(
+    range: UsageRange,
+    group_by: DistributionGroup,
+    fallback_rate: Option<String>,
+) -> Result<UsageGroupedCosts, UsageError> {
+    tauri::async_runtime::spawn_blocking(move || {
+        cost_query::grouped_costs(
+            &range,
+            group_by,
+            crate::services::usage::now_ms(),
+            fallback_rate.as_deref(),
+        )
+    })
+    .await
+    .map_err(|e| task_failed("grouped costs", e))?
+}
+
+/// 2026-12-09 增量 Task 4：费用时序投影（只读账本；复用 Task 3 的 cost_query::cost_trend）。
+///
+/// 命令层不取 DB 锁、不触发采集/联网/价格刷新；锁定与只读取数都在服务生产入口。
+#[tauri::command]
+pub async fn usage_cost_trend(
+    range: UsageRange,
+    view: CostTrendView,
+    fallback_rate: Option<String>,
+) -> Result<UsageCostTrend, UsageError> {
+    tauri::async_runtime::spawn_blocking(move || {
+        cost_query::cost_trend(
+            &range,
+            view,
+            crate::services::usage::now_ms(),
+            fallback_rate.as_deref(),
+        )
+    })
+    .await
+    .map_err(|e| task_failed("cost trend", e))?
 }
 
 // ── Task 6：供应商别名 / 渠道选项 / 手动覆盖价 ───────────────────────────────

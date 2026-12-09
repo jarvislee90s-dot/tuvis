@@ -30,6 +30,7 @@ import type {
 } from "@/types/usage";
 import type {
   ChannelOption,
+  GroupedTrendSeries,
   ObservedModelEntry,
   PriceOverrideView,
   PricingAutoMatch,
@@ -38,6 +39,10 @@ import type {
   PricingQuotePreview,
   ProviderAliasConfig,
   ProviderAliasRule,
+  UsageCostGroup,
+  UsageCostTrend,
+  UsageGroupedCosts,
+  UsageGroupedTrend,
 } from "@/types/usageV2";
 // 副作用导入：非 Tauri 环境（jsdom）下它会把 mock 装到 window.__TAURI_INTERNALS__ 上
 import "@/tauri-mock";
@@ -106,6 +111,11 @@ const USAGE_COMMANDS = [
   "usage_pricing_catalog_search",
   "usage_pricing_auto_match",
   "usage_pricing_quote_get",
+  // 2026-12-09 用量看板四维 Task 3：分组趋势 / 分组费用
+  "usage_grouped_trend",
+  "usage_grouped_costs",
+  // 2026-12-09 增量 Task 4：费用时序
+  "usage_cost_trend",
 ];
 
 /** 键名列表的**类型桥**：`keyof T` 逼 `src/types/usage.ts` 真有这些字段（镜像改名 → 编译错） */
@@ -746,6 +756,12 @@ describe("usage 命令双端 mock 形状（同一份断言跑两端）", () => {
       ["usage_channel_options", { range: { preset: "last7d" } }],
       ["usage_pricing_overrides_get", undefined],
       ["usage_observed_entries_get", undefined],
+      ["usage_grouped_trend", { range: { preset: "last7d" }, groupBy: "model" }],
+      [
+        "usage_grouped_costs",
+        { range: { preset: "last7d" }, groupBy: "billingProfile", fallbackRate: "7.2" },
+      ],
+      ["usage_cost_trend", { range: { preset: "last7d" }, view: "model", fallbackRate: "7.2" }],
     ] as const) {
       // Task 6 的命令带可变状态：两端各从同一复位态取样，深比较才有意义。
       resetUsageV2MockState();
@@ -791,4 +807,420 @@ describe("usage 命令双端 mock 形状（同一份断言跑两端）", () => {
       }
     }
   });
+});
+
+/** 2026-12-09 用量看板四维 Task 3：分组趋势 / 分组费用两端的形状与守恒语义。 */
+async function assertV2GroupedCommands(invoke: Invoke) {
+  const trendKeys = keysOf<UsageGroupedTrend>([
+    "groupBy",
+    "granularity",
+    "hasMeasuredTokens",
+    "buckets",
+    "series",
+    "totalTokens",
+    "previousTotalTokens",
+  ]);
+  const seriesKeys = keysOf<GroupedTrendSeries>([
+    "key",
+    "label",
+    "sourceIds",
+    "billingProfileId",
+    "attributionKind",
+    "channelKey",
+    "channelKind",
+    "displayProvider",
+    "observedProvider",
+    "observedProviders",
+    "hasEmptyProvider",
+    "modelId",
+    "totalTokens",
+    "values",
+  ]);
+  for (const groupBy of ["model", "tool", "project", "billingProfile"] as const) {
+    const trend = (await invoke("usage_grouped_trend", {
+      range: { preset: "last7d" },
+      groupBy,
+    })) as UsageGroupedTrend;
+    expect(trend, "usage_grouped_trend 未 mock").toBeTruthy();
+    expect(actualKeys(trend)).toEqual(trendKeys);
+    expect(trend.groupBy).toBe(groupBy);
+    expect(trend.granularity).toBe("day");
+    // 实测标记：有非零计量的正常窗口为 true（净额相抵也仍为 true）。
+    expect(trend.hasMeasuredTokens).toBe(true);
+    expect(trend.buckets.length).toBe(7);
+    for (const bucket of trend.buckets) {
+      expect(actualKeys(bucket)).toEqual(
+        keysOf<UsageGroupedTrend["buckets"][number]>(["key", "label", "totalTokens"])
+      );
+    }
+    for (const series of trend.series) {
+      expect(actualKeys(series)).toEqual(seriesKeys);
+      expect(series.values).toHaveLength(trend.buckets.length);
+    }
+    const bucketSum = trend.buckets.reduce((sum, bucket) => sum + bucket.totalTokens, 0);
+    const seriesSum = trend.series.reduce((sum, series) => sum + series.totalTokens, 0);
+    expect(bucketSum).toBe(trend.totalTokens);
+    expect(seriesSum).toBe(trend.totalTokens);
+    expect(
+      trend.previousTotalTokens === null || typeof trend.previousTotalTokens === "number"
+    ).toBe(true);
+  }
+
+  // 模型维验收面：≥6 个有效模型组、未知模型、同名异渠道、同渠道异工具。
+  const modelTrend = (await invoke("usage_grouped_trend", {
+    range: { preset: "last7d" },
+    groupBy: "model",
+  })) as UsageGroupedTrend;
+  const nonEmpty = new Set(
+    modelTrend.series
+      .map((series) => series.modelId)
+      .filter((id): id is string => typeof id === "string" && id !== "")
+  );
+  expect(nonEmpty.size).toBeGreaterThanOrEqual(6);
+  expect(modelTrend.series.some((series) => series.modelId === "")).toBe(true);
+  const gpt5 = modelTrend.series.filter((series) => series.modelId === "gpt-5");
+  expect(gpt5).toHaveLength(2);
+  expect(new Set(gpt5.map((series) => series.channelKey))).toEqual(
+    new Set(["provider:OpenAI", "provider:OpenRouter"])
+  );
+  const openai = gpt5.find((series) => series.channelKey === "provider:OpenAI");
+  expect(new Set(openai?.sourceIds)).toEqual(new Set(["codex", "claude"]));
+
+  const costKeys = keysOf<UsageGroupedCosts>([
+    "groupBy",
+    "groups",
+    "pricing",
+    "fxRate",
+    "fxFetchedAt",
+    "fxSource",
+    "fxFallback",
+  ]);
+  for (const groupBy of ["model", "tool", "project", "billingProfile"] as const) {
+    const costs = (await invoke("usage_grouped_costs", {
+      range: { preset: "last7d" },
+      groupBy,
+      fallbackRate: "7.2",
+    })) as UsageGroupedCosts;
+    expect(costs, "usage_grouped_costs 未 mock").toBeTruthy();
+    expect(actualKeys(costs)).toEqual(costKeys);
+    expect(costs.groupBy).toBe(groupBy);
+    expect(costs.groups.length).toBeGreaterThan(0);
+    for (const group of costs.groups) {
+      const keys = actualKeys(group);
+      for (const required of keysOf<UsageCostGroup>([
+        "key",
+        "label",
+        "sourceIds",
+        "billingProfileId",
+        "attributionKind",
+        "channelKey",
+        "channelKind",
+        "displayProvider",
+        "observedProvider",
+        "observedProviders",
+        "hasEmptyProvider",
+        "modelId",
+        "tokenUsage",
+        "cacheHitRate",
+        "estimatedUsd",
+        "estimatedCny",
+        "usdConverted",
+        "cnyConverted",
+        "status",
+        "statusCny",
+        "pricedTokens",
+        "unpricedTokens",
+        "coverageRate",
+        "pricedTokensCny",
+        "unpricedTokensCny",
+        "coverageRateCny",
+        "displayModelName",
+        "rows",
+      ])) {
+        expect(keys).toContain(required);
+      }
+      expect(keys).not.toContain("total");
+      expect(group.rows.length).toBeGreaterThan(0);
+      expect(group.tokenUsage).toBe(group.rows.reduce((sum, row) => sum + row.tokenUsage, 0));
+      if (group.status === "unpriced") {
+        expect(group.estimatedUsd).toBeNull();
+        expect(group.estimatedCny).toBeNull();
+      }
+    }
+    // 与同窗分布对账：分组费用 Token 合计 = 分布 hero 合计。
+    const distribution = (await invoke("usage_distribution", {
+      range: { preset: "last7d" },
+      groupBy,
+    })) as { rows: Array<{ metrics: { requestTotal: number }; buckets: { output: number } }> };
+    const distTokens = distribution.rows.reduce(
+      (sum, row) => sum + row.metrics.requestTotal + row.buckets.output,
+      0
+    );
+    expect(costs.groups.reduce((sum, group) => sum + group.tokenUsage, 0)).toBe(distTokens);
+  }
+
+  // 空态：三卡一致为空（分布也不得残留分组行/正量），趋势/费用不造数据。
+  localStorage.setItem("mam-mock-usage", "empty");
+  try {
+    const emptyTrend = (await invoke("usage_grouped_trend", {
+      range: { preset: "last7d" },
+      groupBy: "model",
+    })) as UsageGroupedTrend;
+    expect(emptyTrend.series).toHaveLength(0);
+    expect(emptyTrend.previousTotalTokens).toBeNull();
+    expect(emptyTrend.hasMeasuredTokens).toBe(false);
+    const emptyCosts = (await invoke("usage_grouped_costs", {
+      range: { preset: "last7d" },
+      groupBy: "model",
+    })) as UsageGroupedCosts;
+    expect(emptyCosts.groups).toHaveLength(0);
+    const emptyDistribution = (await invoke("usage_distribution", {
+      range: { preset: "last7d" },
+      groupBy: "model",
+    })) as { rows: unknown[] };
+    expect(emptyDistribution.rows).toHaveLength(0);
+  } finally {
+    localStorage.removeItem("mam-mock-usage");
+  }
+
+  // 「没量到 token」：三卡保留分组/请求元信息，但所有 Token 为 0，无任何正量；
+  // 费用全未计价（金额/覆盖 null、零分母命中率 null 而非 NaN），分布零值不成行。
+  localStorage.setItem("mam-mock-usage", "unmeasured");
+  try {
+    const unmeasuredDistribution = (await invoke("usage_distribution", {
+      range: { preset: "last7d" },
+      groupBy: "model",
+    })) as {
+      rows: Array<{
+        metrics: { requestTotal: number };
+        buckets: { inputFresh: number; cacheRead: number; cacheWrite: number; output: number };
+      }>;
+    };
+    expect(unmeasuredDistribution.rows.length).toBeGreaterThan(0);
+    for (const row of unmeasuredDistribution.rows) {
+      expect(row.metrics.requestTotal).toBe(0);
+      const total =
+        row.buckets.inputFresh +
+        row.buckets.cacheRead +
+        row.buckets.cacheWrite +
+        row.buckets.output;
+      expect(total).toBe(0);
+    }
+    const unmeasuredTrend = (await invoke("usage_grouped_trend", {
+      range: { preset: "last7d" },
+      groupBy: "model",
+    })) as UsageGroupedTrend;
+    expect(unmeasuredTrend.series.length).toBeGreaterThan(0);
+    expect(unmeasuredTrend.totalTokens).toBe(0);
+    expect(unmeasuredTrend.hasMeasuredTokens).toBe(false);
+    for (const series of unmeasuredTrend.series) {
+      expect(series.totalTokens).toBe(0);
+      expect(series.values.every((value) => value === 0)).toBe(true);
+    }
+    const unmeasuredCosts = (await invoke("usage_grouped_costs", {
+      range: { preset: "last7d" },
+      groupBy: "model",
+    })) as UsageGroupedCosts;
+    expect(unmeasuredCosts.groups.length).toBeGreaterThan(0);
+    for (const group of unmeasuredCosts.groups) {
+      expect(group.tokenUsage).toBe(0);
+      expect(group.status).toBe("unpriced");
+      expect(group.statusCny).toBe("unpriced");
+      expect(group.estimatedUsd).toBeNull();
+      expect(group.estimatedCny).toBeNull();
+      expect(group.pricedTokens).toBe(0);
+      expect(group.pricedTokensCny).toBe(0);
+      expect(group.unpricedTokens).toBe(0);
+      expect(group.coverageRate).toBeNull();
+      expect(group.coverageRateCny).toBeNull();
+      expect(group.cacheHitRate).toBeNull();
+      for (const detail of group.rows) {
+        expect(detail.tokenUsage).toBe(0);
+        expect(detail.status).toBe("unpriced");
+        expect(detail.estimatedUsd).toBeNull();
+        expect(detail.estimatedCny).toBeNull();
+        expect(detail.coverageRate).toBeNull();
+        expect(detail.cacheHitRate).toBeNull();
+      }
+    }
+  } finally {
+    localStorage.removeItem("mam-mock-usage");
+  }
+
+  // 自定义窗口：>31 天保留结束端（回形 31 天）；倒置区间 rejected `usage-range-invalid`。
+  const longTrend = (await invoke("usage_grouped_trend", {
+    range: { preset: "custom", from: "2026-01-01", to: "2026-03-15" },
+    groupBy: "model",
+  })) as UsageGroupedTrend;
+  expect(longTrend.buckets).toHaveLength(31);
+  expect(longTrend.buckets[longTrend.buckets.length - 1].key).toBe("2026-03-15");
+  expect(longTrend.buckets[0].key).toBe("2026-02-13");
+  const inverted = { preset: "custom", from: "2026-03-15", to: "2026-01-01" };
+  await expect(
+    invoke("usage_grouped_trend", { range: inverted, groupBy: "model" })
+  ).rejects.toMatchObject({ code: "usage-range-invalid" });
+  await expect(
+    invoke("usage_grouped_costs", { range: inverted, groupBy: "model" })
+  ).rejects.toMatchObject({ code: "usage-range-invalid" });
+  await expect(
+    invoke("usage_distribution", { range: inverted, groupBy: "model" })
+  ).rejects.toMatchObject({ code: "usage-range-invalid" });
+}
+
+describe("Task 3 分组命令双端 mock 形状", () => {
+  for (const [name, invoke] of [
+    ["tests/msw", mswInvoke],
+    ["src/tauri-mock", browserInvoke],
+  ] as const) {
+    it(`端点 ${name}：分组趋势/分组费用四维形状、守恒与空态`, () =>
+      assertV2GroupedCommands(invoke));
+  }
+
+  it("分组命令样例两端逐字同形（17 items/6 模型组数据集）", async () => {
+    for (const [cmd, args] of [
+      ["usage_grouped_trend", { range: { preset: "last7d" }, groupBy: "model" }],
+      ["usage_grouped_trend", { range: { preset: "today" }, groupBy: "billingProfile" }],
+      [
+        "usage_grouped_costs",
+        { range: { preset: "last7d" }, groupBy: "project", fallbackRate: "7.2" },
+      ],
+      ["usage_grouped_costs", { range: { preset: "last30d" }, groupBy: "tool", fallbackRate: "" }],
+      ["usage_cost_trend", { range: { preset: "last7d" }, view: "model", fallbackRate: "7.2" }],
+      ["usage_cost_trend", { range: { preset: "today" }, view: "total" }],
+    ] as const) {
+      const a = await mswInvoke(cmd, args as Record<string, unknown>);
+      const b = await browserInvoke(cmd, args as Record<string, unknown>);
+      expect(b, `${cmd} 两端 mock 形状/样例不一致`).toStrictEqual(a);
+    }
+  });
+});
+
+/** 2026-12-09 增量 Task 4：费用时序 wire 形状、三维、双币与守恒的跨端断言。 */
+async function assertV2CostTrendCommands(invoke: Invoke) {
+  const trendKeys = keysOf<UsageCostTrend>([
+    "view",
+    "granularity",
+    "pricingGranularity",
+    "provenance",
+    "state",
+    "buckets",
+    "series",
+    "total",
+    "noUsableHours",
+    "unplaceableTokens",
+    "dailyFallback",
+    "pricing",
+    "fxRate",
+    "fxFetchedAt",
+    "fxSource",
+    "fxFallback",
+  ]);
+  const valueKeys = keysOf<UsageCostTrend["total"]>(["hasSamples", "tokenUsage", "usd", "cny"]);
+  const currencyKeys = keysOf<UsageCostTrend["total"]["usd"]>([
+    "amount",
+    "pricedTokens",
+    "unpricedTokens",
+    "coverageRate",
+    "status",
+    "converted",
+  ]);
+  for (const view of ["billingProfile", "model", "total"] as const) {
+    const trend = (await invoke("usage_cost_trend", {
+      range: { preset: "last7d" },
+      view,
+      fallbackRate: "7.2",
+    })) as UsageCostTrend;
+    expect(trend, "usage_cost_trend 未 mock").toBeTruthy();
+    expect(actualKeys(trend)).toEqual(trendKeys);
+    expect(trend.view).toBe(view);
+    expect(["hour", "day"]).toContain(trend.granularity);
+    expect(["hour", "day"]).toContain(trend.pricingGranularity);
+    expect(["detail", "daily", null]).toContain(trend.provenance);
+    expect(["closed", "empty", "hasSamples"]).toContain(trend.state);
+    expect(trend.buckets.length).toBeGreaterThan(0);
+    for (const bucket of trend.buckets) {
+      expect(actualKeys(bucket)).toEqual(
+        keysOf<UsageCostTrend["buckets"][number]>(["key", "label", "total"])
+      );
+      expect(actualKeys(bucket.total)).toEqual(valueKeys);
+      expect(actualKeys(bucket.total.usd)).toEqual(currencyKeys);
+      expect(actualKeys(bucket.total.cny)).toEqual(currencyKeys);
+    }
+    expect(actualKeys(trend.total)).toEqual(valueKeys);
+    for (const series of trend.series) {
+      expect(series.values).toHaveLength(trend.buckets.length);
+    }
+    // 三维语义：total 无系列；其余两维有组。
+    if (view === "total") expect(trend.series).toHaveLength(0);
+    else expect(trend.series.length).toBeGreaterThan(0);
+    // 守恒：每桶各组 token 之和 = 桶总量；各组全集之和 = 窗口总量（total 无系列，不参与）。
+    if (view !== "total") {
+      for (let i = 0; i < trend.buckets.length; i += 1) {
+        expect(trend.series.reduce((sum, s) => sum + s.values[i].tokenUsage, 0)).toBe(
+          trend.buckets[i].total.tokenUsage
+        );
+      }
+      expect(trend.series.reduce((sum, s) => sum + s.total.tokenUsage, 0)).toBe(
+        trend.total.tokenUsage
+      );
+    }
+  }
+
+  // 时段：小时档（today/last5h）与日档（last30d）桶标签与粒度一致。
+  const hourly = (await invoke("usage_cost_trend", {
+    range: { preset: "today" },
+    view: "model",
+  })) as UsageCostTrend;
+  expect(hourly.granularity).toBe("hour");
+  const daily = (await invoke("usage_cost_trend", {
+    range: { preset: "last30d" },
+    view: "model",
+  })) as UsageCostTrend;
+  expect(daily.granularity).toBe("day");
+
+  // 排名反例：费用榜与 Token 榜不必同序；同名异来源（gpt-5 两渠道）在场。
+  const modelTrend = (await invoke("usage_cost_trend", {
+    range: { preset: "last7d" },
+    view: "model",
+  })) as UsageCostTrend;
+  const gpt5 = modelTrend.series.filter((s) => s.modelId === "gpt-5");
+  expect(gpt5).toHaveLength(2);
+  expect(new Set(gpt5.map((s) => s.channelKey))).toEqual(
+    new Set(["provider:OpenAI", "provider:OpenRouter"])
+  );
+
+  // 空态/没量到/错误态与倒置区间。
+  localStorage.setItem("mam-mock-usage", "empty");
+  try {
+    const empty = (await invoke("usage_cost_trend", {
+      range: { preset: "last7d" },
+      view: "total",
+    })) as UsageCostTrend;
+    expect(empty.state).toBe("empty");
+    expect(empty.series).toHaveLength(0);
+  } finally {
+    localStorage.removeItem("mam-mock-usage");
+  }
+  localStorage.setItem("mam-mock-usage", "error");
+  try {
+    await expect(
+      invoke("usage_cost_trend", { range: { preset: "last7d" }, view: "model" })
+    ).rejects.toMatchObject({ code: "usage-db-failed" });
+  } finally {
+    localStorage.removeItem("mam-mock-usage");
+  }
+  const inverted = { preset: "custom", from: "2026-03-15", to: "2026-01-01" };
+  await expect(
+    invoke("usage_cost_trend", { range: inverted, view: "model" })
+  ).rejects.toMatchObject({ code: "usage-range-invalid" });
+}
+
+describe("Task 4 费用时序命令双端 mock 形状", () => {
+  for (const [name, invoke] of [
+    ["tests/msw", mswInvoke],
+    ["src/tauri-mock", browserInvoke],
+  ] as const) {
+    it(`端点 ${name}：费用时序三维/双币/时段形状、守恒与空态`, () =>
+      assertV2CostTrendCommands(invoke));
+  }
 });

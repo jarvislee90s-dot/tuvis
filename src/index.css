@@ -72,6 +72,35 @@
   --usage-accent-a: #4263dc;
   --usage-accent-b: #8b5cf6;
   --usage-track: #e3e6ed;
+  /* 四维趋势前五系列色 + 其他中性色 + 总上沿（2026-12-09 Task 4）：与既有蓝紫同族、
+   * 彼此可区分；其他刻意用中性灰蓝，绝不与任何系列色或「未知」语义撞色。
+   * 深色档同键另给一套（见 `.dark`）。 */
+  --usage-series-1: #aa3652;
+  --usage-series-2: #946b15;
+  --usage-series-3: #39734b;
+  --usage-series-4: #426ea1;
+  --usage-series-5: #7a43a6;
+  --usage-series-other: #7d8799;
+  --usage-total-edge: #263764;
+  /* 柱面亮色配对 + 尾部冷/暖坡（最终 HTML 色号，浅色档）。 */
+  --usage-series-1-bar: #de667b;
+  --usage-series-2-bar: #edce83;
+  --usage-series-3-bar: #beddba;
+  --usage-series-4-bar: #aac3df;
+  --usage-series-5-bar: #b885d5;
+  --usage-series-other-bar: #c0c6d0;
+  --usage-tail-cool-1: #505aa0;
+  --usage-tail-cool-1-bar: #979eda;
+  --usage-tail-cool-2: #715a8d;
+  --usage-tail-cool-2-bar: #a89ac9;
+  --usage-tail-cool-3: #845395;
+  --usage-tail-cool-3-bar: #c199ce;
+  --usage-tail-warm-1: #a24f72;
+  --usage-tail-warm-1-bar: #d58eaa;
+  --usage-tail-warm-2: #a24f50;
+  --usage-tail-warm-2-bar: #e7a2a2;
+  --usage-tail-warm-3: #a95e34;
+  --usage-tail-warm-3-bar: #eead85;
 }
 
 .dark {
@@ -112,6 +141,33 @@
   --usage-accent-a: #8b95ff;
   --usage-accent-b: #b49cff;
   --usage-track: #2c2f45;
+  /* 四维趋势前五系列色（深色档）：提高明度、压低饱和，暗底仍可区分；其他为中性灰。 */
+  --usage-series-1: #8b95ff;
+  --usage-series-2: #e8a04f;
+  --usage-series-3: #4fc9a1;
+  --usage-series-4: #c39bff;
+  --usage-series-5: #f2789a;
+  --usage-series-other: #7f889d;
+  --usage-total-edge: #c7d2f5;
+  /* 柱面亮色配对（深色档）：暗底提高明度、压低饱和，仍成对且与线色同阶。 */
+  --usage-series-1-bar: #b8c0ff;
+  --usage-series-2-bar: #f2bd7e;
+  --usage-series-3-bar: #86e0c1;
+  --usage-series-4-bar: #dcbdff;
+  --usage-series-5-bar: #f7a8bc;
+  --usage-series-other-bar: #a9b2c6;
+  --usage-tail-cool-1: #9199e6;
+  --usage-tail-cool-1-bar: #b9bff0;
+  --usage-tail-cool-2: #a38fd0;
+  --usage-tail-cool-2-bar: #c9bde4;
+  --usage-tail-cool-3: #b58fc4;
+  --usage-tail-cool-3-bar: #d5b4dc;
+  --usage-tail-warm-1: #d18ba5;
+  --usage-tail-warm-1-bar: #e6b3c6;
+  --usage-tail-warm-2: #d89090;
+  --usage-tail-warm-2-bar: #eebcbc;
+  --usage-tail-warm-3: #d9956a;
+  --usage-tail-warm-3-bar: #f2bd97;
 }
 
 @layer base {

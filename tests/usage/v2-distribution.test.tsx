@@ -3,7 +3,12 @@ import { fireEvent, render, screen } from "@testing-library/react";
 import { beforeAll, describe, expect, it, vi } from "vitest";
 import i18n from "@/i18n";
 import { UsageDistributionBody } from "@/components/usage/UsageDistributionCard";
-import { DIST_TOP_ROWS, distributionV2Rows, distributionV2View } from "@/lib/usage/distributionV2";
+import {
+  DIST_TOP_ROWS,
+  distributionV2Rows,
+  distributionV2View,
+  groupDisplayName,
+} from "@/lib/usage/distributionV2";
 import type { DistributionGroup, DistributionRow } from "@/types/usageV2";
 
 const tf = i18n.t.bind(i18n);
@@ -81,6 +86,67 @@ describe("distributionV2（纯函数）", () => {
     });
     expect(distributionV2View(sorted, true)).toEqual({ rows: sorted, moreCount: 0 });
   });
+
+  it("1b. groupDisplayName：四维分派（分布行与费用组头共用），空项目/空模型不直渲 i18n key", () => {
+    const project = groupDisplayName(
+      {
+        key: "project:",
+        label: "",
+        sourceIds: ["codex"],
+        billingProfileId: null,
+        attributionKind: "unknown",
+      },
+      "project",
+      tf
+    );
+    expect(project.text).toBe("未知项目");
+
+    const tool = groupDisplayName(
+      {
+        key: "tool:codex",
+        label: "codex",
+        sourceIds: ["codex"],
+        billingProfileId: null,
+        attributionKind: "unknown",
+      },
+      "tool",
+      tf
+    );
+    expect(tool.text).toBe("Codex");
+
+    const model = groupDisplayName(
+      {
+        key: "model:unassigned|codex|",
+        label: "",
+        sourceIds: ["codex"],
+        billingProfileId: null,
+        attributionKind: "unknown",
+        channelKind: "unassigned",
+        modelId: "",
+        observedProviders: [],
+        hasEmptyProvider: true,
+      },
+      "model",
+      tf
+    );
+    expect(model.text).toBe("未指定渠道 · Codex / 未知模型");
+
+    const channel = groupDisplayName(
+      {
+        key: "channel:unassigned",
+        label: "usage.label.unassignedChannel",
+        sourceIds: ["claude"],
+        billingProfileId: null,
+        attributionKind: "unknown",
+        channelKind: "unassigned",
+        displayProvider: null,
+      },
+      "billingProfile",
+      tf
+    );
+    expect(channel.text).toBe("未指定渠道");
+    expect(channel.text).not.toContain("usage.label.");
+  });
 });
 
 describe("UsageDistributionBody（C 卡体）", () => {
@@ -97,21 +163,44 @@ describe("UsageDistributionBody（C 卡体）", () => {
       />
     );
 
-    // 四维按钮，默认 billingProfile
-    for (const dim of ["billingProfile", "tool", "project", "model"]) {
+    // 四维按钮固定顺序：模型 → 工具 → 渠道 → 项目（共享 UsageDimensionButtons）
+    const dims = ["model", "tool", "billingProfile", "project"] as const;
+    const buttons = dims.map((dim) => screen.getByTestId(`usage-dist-group-${dim}`));
+    for (let i = 1; i < buttons.length; i += 1) {
+      expect(buttons[i - 1].compareDocumentPosition(buttons[i])).toBe(
+        Node.DOCUMENT_POSITION_FOLLOWING
+      );
+    }
+    for (const dim of dims) {
       expect(screen.getByTestId(`usage-dist-group-${dim}`)).toHaveAttribute(
         "aria-pressed",
         String(dim === "billingProfile")
       );
     }
+    // 可访问名称来自 usage.group.*（模型用 modelTokens，不改旧分享的 group.model）
+    expect(screen.getByTestId("usage-dist-group-model")).toHaveTextContent("按模型");
+    expect(screen.getByTestId("usage-dist-group-tool")).toHaveTextContent("按工具");
+    expect(screen.getByTestId("usage-dist-group-billingProfile")).toHaveTextContent("按渠道");
+    expect(screen.getByTestId("usage-dist-group-project")).toHaveTextContent("按项目");
     fireEvent.click(screen.getByTestId("usage-dist-group-model"));
     expect(onGroupByChange).toHaveBeenCalledWith("model");
 
     // 默认 Top5（降序），more 按钮
     expect(screen.getAllByTestId(/^usage-dist-r/)).toHaveLength(5);
     expect(screen.getByTestId("usage-dist-expand")).toHaveTextContent("2");
+    // Top5 不改变分母：前五行的值与相对条在展开前后逐字不变
+    const beforeExpand = ["r7", "r6", "r5", "r4", "r3"].map((key) => ({
+      value: screen.getByTestId(`usage-val-${key}`).textContent,
+      bar: screen.getByTestId(`usage-dist-bar-${key}`).querySelector("span")?.getAttribute("style"),
+    }));
     fireEvent.click(screen.getByTestId("usage-dist-expand"));
     expect(onExpandedChange).toHaveBeenCalledWith(true);
+    for (const [index, key] of ["r7", "r6", "r5", "r4", "r3"].entries()) {
+      expect(screen.getByTestId(`usage-val-${key}`).textContent).toBe(beforeExpand[index].value);
+      expect(
+        screen.getByTestId(`usage-dist-bar-${key}`).querySelector("span")?.getAttribute("style")
+      ).toBe(beforeExpand[index].bar);
+    }
 
     // 命中率显示：每行都有
     expect(screen.getByTestId("usage-hit-r7")).toHaveTextContent("50.0%");
@@ -303,6 +392,29 @@ describe("UsageDistributionBody（C 卡体）", () => {
       "openai / gpt-5 · 含未标注来源"
     );
     expect(screen.getByTestId("usage-dist-clean")).toHaveAttribute("title", "clean / Clean");
+  });
+
+  it("3d. 项目维度：空项目显示未知项目，不误标渠道/工具上下文", () => {
+    const rows: DistributionRow[] = [
+      distRow("p-empty", "", 500, 0, {
+        channelKey: "unassigned",
+        channelKind: "unassigned",
+        sourceIds: ["codex", "claude"],
+      }),
+      distRow("p-named", "tuvis", 300, 0, {
+        channelKey: "ambiguous",
+        channelKind: "ambiguous",
+        observedProvider: "acme",
+        sourceIds: ["zcode"],
+      }),
+    ];
+    render(
+      <UsageDistributionBody {...BODY_PROPS} rows={rows} groupBy="project" expanded={false} />
+    );
+    expect(screen.getByTestId("usage-dist-p-empty").textContent).toBe("未知项目");
+    expect(screen.getByTestId("usage-dist-p-empty").textContent).not.toContain("未指定渠道");
+    expect(screen.getByTestId("usage-dist-p-empty").textContent).not.toContain("Codex");
+    expect(screen.getByTestId("usage-dist-p-named").textContent).toBe("tuvis");
   });
 
   it("4. 空态：内容区出暂无数据，不出任何行（卡头由 UsageFold 保留）", () => {

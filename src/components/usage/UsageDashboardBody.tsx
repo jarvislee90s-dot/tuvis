@@ -10,18 +10,19 @@
 // 同格堆叠 + `visibility:hidden`（非 display:none）隐藏非活动页，盒子树保留故**滚动位置
 // 不丢**（真机滚动保留的实机验证归 Task 13），React 状态（范围/筛选/折叠）自然保留。
 // `active=false`（页面隐藏）时**全部**用量读查询停发——含主体直连（settings/dashboard/
-// channelOptions/distribution/trend）、子组件透传（D 卡 costs/pricing、记录面板
+// distribution/groupedTrend）、子组件透传（D 卡 costs/pricing、记录面板
 // records/identities/aliases）、`useUsageCollect` 的可见即采——因为
 // queryClient 未禁 `refetchOnWindowFocus`，只有 `enabled:false` 能挡住隐藏页重聚焦时的
 // 隐性重查。重新可见（active 的 false→true 边沿）时强制采集一次（模块级 60s 去抖，见
 // `lib/query/queries/usage.ts`）；兜底采集由后端 ticker 负责，与本页活跃状态无关。
 // 默认 `active=true`，旧独立窗口用法行为不变。
 //
-// 编排原则（不变）：
+// 编排原则：
 //  * A/E 用旧 `useUsageDashboardQuery`（固定 tool 口径，仅供总览与工作活动）；
-//  * B 用 `useUsageTrendQuery(range, trendSelection)`（局部筛选不联动 A/C）；
+//  * B 用 `useUsageGroupedTrendQuery(range, trendGroup)`（2026-12-09 Task 4：四维分组趋势，
+//    默认按模型 + 堆积；模式/展开/悬浮均在前端派生，不触发新查询）；
 //  * C 用 `useUsageDistributionQuery(range, distributionGroup)`（默认按计费渠道）；
-//  * 渠道筛选选项用 `useUsageChannelOptionsQuery(range)`（显示渠道，非未指定/可能混合）；
+//  * 三卡维度状态各自独立（趋势/分布），互不重置、不影响 A/E 与全局范围；
 //  * 每个分区独立三态：某个查询失败只替换该卡体并可重试，不互相拖垮。
 //
 // 折叠状态与筛选状态**都在页面顶层**（不在 board 条件子树里）：切范围/页签不重置。
@@ -29,7 +30,6 @@ import { useState, type ReactNode } from "react";
 import { useTranslation } from "react-i18next";
 import { Button } from "@/components/ui/button";
 import { WorkspacePageHeader } from "@/components/common/WorkspacePageHeader";
-import { trendPoints } from "@/components/usage/TrendChart";
 import { UsageCostCard } from "@/components/usage/UsageCostCard";
 import { UsageDistributionBody } from "@/components/usage/UsageDistributionCard";
 import { UsageExportActions } from "@/components/usage/UsageExportActions";
@@ -38,55 +38,30 @@ import { UsageRecordsPanel } from "@/components/usage/UsageRecordsPanel";
 import { UsageEmpty, UsageError, UsageLoading } from "@/components/usage/UsageStates";
 import { UsageRangeBar } from "@/components/usage/UsageRangeBar";
 import { UsageSummary } from "@/components/usage/UsageSummary";
-import { UsageTrendCard } from "@/components/usage/UsageTrendCard";
-import { UsageTrendFilters } from "@/components/usage/UsageTrendFilters";
+import type { UsageViewGroup } from "@/components/usage/UsageDimensionButtons";
+import { GroupedUsageTrendCard } from "@/components/usage/UsageTrendCard";
 import { UsageWorkSummaryBody, workHeaderCounts } from "@/components/usage/UsageWorkSummary";
 import { usageErrMsg } from "@/components/usage/usageErrors";
-import { EM_DASH, fmtInt, fmtTokens } from "@/lib/usage/format";
-import { getLang } from "@/lib/usage/lang";
+import { EM_DASH, fmtInt } from "@/lib/usage/format";
 import {
   useUsageCollect,
   useUsageDashboardQuery,
   useUsageSettingsQuery,
 } from "@/lib/query/queries/usage";
-import {
-  useUsageChannelOptionsQuery,
-  useUsageDistributionQuery,
-  useUsageTrendQuery,
-} from "@/lib/query/queries/usageV2";
+import { useUsageDistributionQuery, useUsageGroupedTrendQuery } from "@/lib/query/queries/usageV2";
 import {
   clampCustomRange,
-  compareSuffix,
   defaultCustomRange,
   DEFAULT_PRESET,
   isDashboardEmpty,
   rangeOf,
-  type TFn,
 } from "@/lib/usage/range";
 import { useRecordsFilters } from "@/lib/usage/useRecordsFilters";
 import type { UsageGroupBy, UsageRangePreset } from "@/types/usage";
-import type { DistributionGroup, TrendSelection } from "@/types/usageV2";
+import type { CostTrendView, DistributionGroup } from "@/types/usageV2";
+import type { TrendMode } from "@/lib/usage/groupedTrend";
 
 type UsageTab = "board" | "records";
-
-/**
- * 把 `UsageTrend.reason` 收敛成可展示文案：
- *  * i18n 键（`usage.*`）→ `t(key)`；
- *  * 错误码（`usage-*`）→ `usageErrMsg` 的本地化模板（不直接印码名）；
- *  * 其他人话原样。
- */
-function trendUnavailableText(reason: string | null, t: TFn): string {
-  if (!reason) return t("usage.trend.unavailable");
-  if (reason.startsWith("usage.")) return t(reason);
-  if (reason.startsWith("usage-")) {
-    return (
-      usageErrMsg({ code: reason, detail: "" }, t)
-        .replace(/[：:]\s*$/, "")
-        .trim() || t("usage.trend.unavailable")
-    );
-  }
-  return reason;
-}
 
 interface Folds {
   distribution: boolean;
@@ -116,7 +91,6 @@ function SectionError({
 
 export function UsageDashboardBody({ active = true }: { active?: boolean }) {
   const { t } = useTranslation();
-  const lang = getLang();
   const [preset, setPreset] = useState<UsageRangePreset>(DEFAULT_PRESET);
   const [custom, setCustom] = useState(() => defaultCustomRange(new Date()));
   const [clamped, setClamped] = useState(false);
@@ -131,7 +105,15 @@ export function UsageDashboardBody({ active = true }: { active?: boolean }) {
   });
   const [distributionGroup, setDistributionGroup] = useState<DistributionGroup>("billingProfile");
   const [distributionExpanded, setDistributionExpanded] = useState(false);
-  const [trendSelection, setTrendSelection] = useState<TrendSelection>({ scope: "all" });
+  // 趋势卡：默认「全部」单线（2026-12-09 增量裁决）；`total` 只在前端呈现，查询映射
+  // 固定模型分组（同源桶净总量、共享缓存、不新增 IPC）。首次进入分组默认堆积，
+  // 此后记住模式；模式/展开只在本地派生，不进查询键。
+  const [trendGroup, setTrendGroup] = useState<UsageViewGroup>("total");
+  const [trendMode, setTrendMode] = useState<TrendMode>("stacked");
+  const [trendExpanded, setTrendExpanded] = useState(false);
+  // 费用卡（增量 Task 5）：三档视图渠道 → 模型 → 全部，默认全部；图/表共用同一视图与币种，
+  // Top5 展开在卡内本机状态——切范围/页签不重置，与趋势/分布互不联动。
+  const [costView, setCostView] = useState<CostTrendView>("total");
 
   const range = rangeOf(preset, custom);
   // 采集触发吃 active 与真实窗口可见性门控：页面激活/窗口恢复可见或聚焦时进入同一可见采集入口
@@ -143,16 +125,10 @@ export function UsageDashboardBody({ active = true }: { active?: boolean }) {
   // A/E 只看全局口径；旧 groupBy 不再驱动 C，固定 "tool" 也供固定分享/Token CSV 使用。
   const boardGroupBy: UsageGroupBy = "tool";
   const dashboard = useUsageDashboardQuery(range, boardGroupBy, { enabled: active });
-  // B 的渠道选项 = 显示渠道（后端已排除 unassigned/ambiguous 与归档渠道）
-  const channelOptions = useUsageChannelOptionsQuery(range, { enabled: active });
-  // 渠道模式但选项未就绪（selectedId 为空）时不发空键 trend 请求；加载/错误由筛选器就地展示。
-  const trendEnabled =
-    active &&
-    !(
-      trendSelection.scope === "billingProfile" &&
-      (trendSelection.selectedId === "" || channelOptions.isPending)
-    );
-  const trendQuery = useUsageTrendQuery(range, trendSelection, { enabled: trendEnabled });
+  // B 改用四维分组趋势（Task 4）：只随范围与该卡维度换键；模式/展开/悬浮不新查。
+  // 2026-12-09 Task 2：`total` 映射 `model`，全部/模型共享同一份查询缓存与 IPC。
+  const trendQueryGroup: DistributionGroup = trendGroup === "total" ? "model" : trendGroup;
+  const trendQuery = useUsageGroupedTrendQuery(range, trendQueryGroup, { enabled: active });
   const distributionQuery = useUsageDistributionQuery(range, distributionGroup, {
     enabled: active,
   });
@@ -172,7 +148,6 @@ export function UsageDashboardBody({ active = true }: { active?: boolean }) {
   };
 
   const dash = dashboard.data;
-  const trend = trendQuery.data;
   const dist = distributionQuery.data;
 
   // —— A 总览（固定展开，不可折叠）——
@@ -193,27 +168,6 @@ export function UsageDashboardBody({ active = true }: { active?: boolean }) {
   } else {
     summary = <UsageSummary dash={dash} t={t} />;
   }
-
-  // —— B 趋势（固定展开）——
-  const points = trendPoints(trend?.trend);
-  const trendUnmeasured =
-    !trend ||
-    trend.trend.every((p) => {
-      const b = p.buckets;
-      return !(b.inputFresh + b.cacheRead + b.cacheWrite + b.output > 0);
-    });
-  const prevHero =
-    trend?.compare == null
-      ? null
-      : trend.compare.prevMetrics.requestTotal + trend.compare.prevBuckets.output;
-  const trendCompareSuffix =
-    trend && !trendQuery.isFetching ? compareSuffix(trend.hero, prevHero, t) : "";
-  const compareLabel =
-    trendCompareSuffix === "" ? "" : `${t("usage.card.compareSubject")} ${trendCompareSuffix}`;
-  const peakLabel = t("usage.card.peak", {
-    v: fmtTokens(Math.max(0, ...points.map((p) => p.value)), lang),
-  });
-  const trendUnavailable = trend && !trend.available ? trendUnavailableText(trend.reason, t) : null;
 
   // —— E 卡头摘要（会话数 / 工具调用次数；不可得 => —）——
   const workCounts = workHeaderCounts(dash?.workSummary, dash?.availability);
@@ -268,34 +222,26 @@ export function UsageDashboardBody({ active = true }: { active?: boolean }) {
     <>
       {summary}
 
-      <UsageTrendCard
-        points={points}
-        unmeasured={trendUnmeasured}
-        peakLabel={peakLabel}
-        compareLabel={compareLabel}
-        title={t("usage.card.trend")}
-        loadingLabel={t("common.loading")}
-        emptyLabel={t("usage.empty")}
-        busy={
-          trendQuery.isFetching ||
-          (trendSelection.scope === "billingProfile" && channelOptions.isPending)
-        }
-        filters={
-          <UsageTrendFilters
-            selection={trendSelection}
-            onChange={setTrendSelection}
-            channels={channelOptions.data ?? []}
-            channelsPending={channelOptions.isPending}
-            channelsError={channelOptions.isError ? usageErrMsg(channelOptions.error, t) : null}
-            onRetryChannels={() => void channelOptions.refetch()}
-            unavailable={trend?.available === false}
-            t={t}
-          />
-        }
-        unavailableHint={trendUnavailable}
+      <GroupedUsageTrendCard
+        data={trendQuery.data}
+        groupBy={trendGroup}
+        onGroupByChange={(next) => {
+          setTrendGroup(next);
+          setTrendExpanded(false);
+        }}
+        mode={trendMode}
+        onModeChange={setTrendMode}
+        expanded={trendExpanded}
+        onExpandedChange={setTrendExpanded}
+        loading={trendQuery.isPending}
+        busy={trendQuery.isFetching}
         errorMessage={trendQuery.isError ? usageErrMsg(trendQuery.error, t) : null}
         retryLabel={t("common.retry")}
         onRetry={() => void trendQuery.refetch()}
+        title={t("usage.card.trend")}
+        loadingLabel={t("common.loading")}
+        emptyLabel={t("usage.empty")}
+        t={t}
       />
 
       {/* C 用量分布：可折叠，默认展开；Top5 展开状态独立 */}
@@ -315,6 +261,8 @@ export function UsageDashboardBody({ active = true }: { active?: boolean }) {
         onOpenChange={setFold("cost")}
         t={t}
         active={active}
+        view={costView}
+        onViewChange={setCostView}
       />
 
       {/* E 工作活动：默认折叠；卡头摘要常在，高级统计在展开后的第二个 details */}

@@ -1407,7 +1407,8 @@
       "unknownProvider": "未知",
       "unassignedChannel": "未指定渠道",
       "ambiguousChannel": "渠道可能混合",
-      "unknownModel": "未知模型"
+      "unknownModel": "未知模型",
+      "unknownProject": "未知项目"
     },
     "title": "用量看板",
     "redirectNotice": "正在打开主窗口的「模型用量」…",
@@ -1518,6 +1519,7 @@
     },
     "trend": {
       "mode": "筛选",
+      "modeGroup": "展示方式",
       "all": "全部",
       "byTool": "按工具",
       "byChannel": "按渠道",
@@ -1527,7 +1529,21 @@
       "filterUnavailable": "所选对象不可得",
       "reset": "回到全部",
       "invalidChannel": "已失效渠道",
-      "noChannels": "暂无可用渠道"
+      "noChannels": "暂无可用渠道",
+      "other": "其他",
+      "modeSeparate": "各自展示",
+      "modeStacked": "堆积展示",
+      "totalEdge": "总用量上沿",
+      "axisSeparate": "Token 用量 · 纵轴按可见单项峰值定标",
+      "axisStacked": "Token 用量 · 纵轴按逐桶总量峰值定标",
+      "descStacked": "Token 用量 · 柱高为该时间段的总用量",
+      "descSeparate": "Token 用量 · 纵轴按单项定标",
+      "descTotal": "Token 用量 · 每个点为该时间段的总用量",
+      "chartAria": "用量趋势，聚焦后按左右方向键查看时间点，Home/End 跳到首末，Escape 关闭提示",
+      "tipTotal": "总计 {{v}}",
+      "tipNegativeNote": "柱高显示分量几何，上方总计为带符号净额",
+      "expandMore": "展开全部（{{n}}）",
+      "expandLess": "收起"
     },
     "dist": {
       "more": "显示更多（{{n}}）",
@@ -1660,6 +1676,27 @@
         "model": "按模型"
       },
       "coverage": "估价覆盖率",
+      "trend": {
+        "title": "费用趋势",
+        "empty": "当前视图无可绘费用数据",
+        "desc": "等效费用（{{currency}}） · 柱高为该时间段的总估价",
+        "dailyFallback": "分时价格缺少小时明细，已按低谷价估算",
+        "noUsableHours": "本窗无可解析小时明细，未虚构小时估价",
+        "unplaceable": "有 {{n}} token 无法证明所属时间段，未计入任何柱",
+        "unplaceableShort": "有无法落桶的 Token，未计入任何柱",
+        "coverageUnknown": "覆盖率未知（分母不可比）",
+        "coverageValue": "覆盖率 {{v}}",
+        "tipTotal": "总估价 {{v}}",
+        "tipNoRecords": "本桶无账本记录",
+        "windowTotal": "区间总估价 {{v}}",
+        "totalBar": "总费用",
+        "legendAria": "费用趋势图例",
+        "chartAria": "费用趋势，聚焦后按左右方向键查看时间点，Home/End 跳到首末，Escape 关闭提示",
+        "closed": "用量统计已关闭，费用图不可用",
+        "noRecords": "当前窗口无账本记录",
+        "allUnpriced": "当前窗口无可估价记录（缺价不等于零费用）",
+        "loading": "正在加载费用趋势…"
+      },
       "status": "状态",
       "statusValue": {
         "priced": "已估价",
@@ -1704,6 +1741,8 @@
       "exportCsv": "费用 CSV",
       "exportCsvUnit": "以 USD 导出，不随显示币种换算",
       "pricingSource": "价格来源",
+      "pricingReferenceMiss": "未命中的价格引用",
+      "pricingReferenceCandidate": "价格参考",
       "pricingReleaseDate": "模型发布日",
       "pricingReleaseDateHint": "模型发布日不是价格数据日期；价格数据以快照获取时间为准。",
       "currencyHintUsd": "显示币种：USD",
@@ -1980,7 +2019,13 @@
       "reasonsLine": "不准确原因",
       "colItem": "项目",
       "colAmountShort": "金额",
-      "colUnitPrice": "单价"
+      "colUnitPrice": "单价",
+      "dim": {
+        "model": "模型",
+        "tool": "工具",
+        "billingProfile": "渠道",
+        "project": "项目"
+      }
     },
     "tps": {
       "title": "近期TPS",
