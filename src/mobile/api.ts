@@ -2536,6 +2536,7 @@ export type SessionModeSwitchResult =
       status: "key_sent";
       verified: boolean;
       hint?: string | null;
+      releaseWarning?: string | null;
       dialogChecked?: boolean;
       current?: MamMode | null;
       currentLabel?: string | null;

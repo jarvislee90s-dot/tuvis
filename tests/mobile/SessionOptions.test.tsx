@@ -1286,6 +1286,40 @@ describe("SessionOptions：终端适配器", () => {
     await waitFor(() => expect(disabledSeen.at(-1)).toBe(false));
   });
 
+  it("切档写后复位警告在最终 GET 确认后仍显示", async () => {
+    let sent = false;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL) => {
+        const url = String(input);
+        if (url.includes("/session-mode/switch")) {
+          sent = true;
+          return json({ status: "key_sent", verified: true, releaseWarning: "reset failed" });
+        }
+        if (url.includes("/session-mode")) {
+          const view = opencodeSingleAxis();
+          if (sent) {
+            view.current = "plan";
+            view.currentLabel = "计划";
+            view.groups![0].current = "plan";
+            view.groups![0].currentLabel = "计划";
+            view.groups![0].currentSource = "screen";
+          }
+          return json(view);
+        }
+        throw new Error(`unexpected fetch: ${url}`);
+      })
+    );
+    render(<TerminalSessionOptions session={{ id: SID, agentType: "opencode" }} />);
+    fireEvent.click(await screen.findByTestId("session-options-summary"));
+    fireEvent.click(await screen.findByTestId("session-option-step-mode"));
+    await waitFor(() =>
+      expect(screen.getByTestId("session-options-status")).toHaveTextContent(
+        i18n.t("mobile.mode.releaseWarning")
+      )
+    );
+  });
+
   it("UI-3：step（shift+tab 单步）在同一 Sheet 内以「切换模式」动作呈现，不伪装成目标档下拉", async () => {
     let switchCalls = 0;
     const fetchMock = vi.fn(async (input: RequestInfo | URL) => {

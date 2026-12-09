@@ -2728,7 +2728,7 @@ fn read_kimi_messages_with(
                 line
             } else {
                 serde_json::json!({"type":"context.append_loop_event", "event":{
-                    "type":"tool.result", "toolCallId":"unverified-plan-session", "result":{"output":"计划审批身份未能核验"}
+                    "type":"tool.result", "toolCallId":"unverified-plan-session", "result":{"output":"CONTENT_KIMI_WIRE_IDENTITY_MISMATCH: 计划审批身份未能核验"}
                 }})
                 .to_string()
             }

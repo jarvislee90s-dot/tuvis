@@ -11850,6 +11850,16 @@ fn key_definitely_unsent(error: &str) -> bool {
         || error == "Tab not found"
 }
 
+fn mode_step_final_screen_safe(
+    tool: &str,
+    group: crate::inject::mode::ModeGroupId,
+    lines: &[String],
+) -> bool {
+    crate::inject::mode::screen_has_input_context(tool, lines)
+        && (tool != "claude"
+            || crate::inject::mode::parse_axis_from_screen(tool, group, lines).is_some())
+}
+
 #[cfg(any(not(target_os = "macos"), test))]
 fn record_verified_mode_write(
     result: Result<Option<u32>, String>,
@@ -11873,11 +11883,7 @@ fn record_verified_mode_write(
 /// **不得**因为没有 `Ok(release)` 的 `any_write` 更新而被报成
 /// `definitely_unsent`（前端会解除防重门禁）；也不得据此冒记已完成阶段。
 fn release_error_may_have_written(error: &str) -> bool {
-    error.contains("INJECT_POSSIBLY_DELIVERED")
-        || error.contains("INJECT_PARTIAL_WRITE")
-        // **复位失败发生在写入之后**（P1）：底层已把键写出、仅 FreeConsole 失败，
-        // 必须报 possibly（前端保持防重），绝不能当 definitely_unsent 允许重发。
-        || error.contains("INJECT_ATTACH_RELEASE_FAILED")
+    error.contains("INJECT_POSSIBLY_DELIVERED") || error.contains("INJECT_PARTIAL_WRITE")
 }
 
 fn signed_screen_identity(
@@ -13783,7 +13789,7 @@ pub async fn session_mode_switch(
                         let tool_id = tool_for_inject.clone();
                         let verify = |lines: &[String]| -> Result<(), String> {
                             *locked_frame.borrow_mut() = Some(lines.to_vec());
-                            if crate::inject::mode::screen_has_input_context(&tool_id, lines) {
+                            if mode_step_final_screen_safe(&tool_id, group_for_inject, lines) {
                                 Ok(())
                             } else {
                                 // 复用既有 INJECT_SCREEN_ABORT 语义（写前零写哨兵）。
@@ -13811,8 +13817,9 @@ pub async fn session_mode_switch(
                     {
                         let verify = |lines: &[String]| -> Result<(), String> {
                             if macos_mode_screen_safe(&tool_for_inject, lines)
-                                && crate::inject::mode::screen_has_input_context(
+                                && mode_step_final_screen_safe(
                                     &tool_for_inject,
+                                    group_for_inject,
                                     lines,
                                 )
                             {
@@ -14244,6 +14251,7 @@ pub async fn session_mode_switch(
                             "status": status_line,
                             "verified": verified,
                             "hint": hint,
+                            "releaseWarning": release_fault.map(|code| format!("INJECT_ATTACH_RELEASE_FAILED: 终端控制台复位失败（0x{code:08X}）")),
                             "current": observed.map(|m| m.wire()),
                             "currentLabel": observed.map(|m| m.label()),
                             // claude/opencode 路无 codex toggle 专属字段
@@ -14269,6 +14277,7 @@ pub async fn session_mode_switch(
                     "status": status_line,
                     "verified": out.verified,
                     "hint": toggle_hint,
+                    "releaseWarning": release_fault.map(|code| format!("INJECT_ATTACH_RELEASE_FAILED: 终端控制台复位失败（0x{code:08X}）")),
                     // 屏读到的当前档（前端可直接用它刷新显示，省一次 GET）
                     "current": out.observed.map(|m| m.wire()),
                     "currentLabel": out.observed.map(|m| m.label()),
@@ -17477,6 +17486,30 @@ pub async fn create_projects(
 #[cfg(test)]
 mod tests {
     #[test]
+    fn claude_step_final_frame_requires_known_mode() {
+        use crate::inject::mode::ModeGroupId;
+        let unknown = vec![">".to_string(), "unrecognized footer".to_string()];
+        assert!(crate::inject::mode::screen_has_input_context(
+            "claude", &unknown
+        ));
+        assert!(!super::mode_step_final_screen_safe(
+            "claude",
+            ModeGroupId::Mode,
+            &unknown
+        ));
+        let known = vec![
+            "────────────────────────".to_string(),
+            ">".to_string(),
+            "  ⏸ manual mode on · ? for shortuts ·←for agents".to_string(),
+        ];
+        assert!(super::mode_step_final_screen_safe(
+            "claude",
+            ModeGroupId::Mode,
+            &known
+        ));
+    }
+
+    #[test]
     fn verified_mode_write_distinguishes_prewrite_release_error_from_written_warning() {
         use std::cell::Cell;
         let release = Cell::new(None);
@@ -17490,6 +17523,7 @@ mod tests {
         );
         assert_eq!(release.get(), None);
         assert!(stage.get().is_none() && !any.get() && !touched.get());
+        assert!(!super::release_error_may_have_written(error));
         assert!(super::record_verified_mode_write(
             Ok(Some(0x1234)),
             &release,

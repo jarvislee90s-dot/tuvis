@@ -2330,6 +2330,7 @@ export function TerminalSessionOptions({
       /** 明确结论（网络/超时/错配等不能由 settleField 从回执推导的路径）。 */
       override?: SessionOptionFieldSettlement;
       message: string | null;
+      releaseWarning?: string;
       preserveDraft: boolean;
     };
     const records = new Map<string, FieldRecord>();
@@ -2520,6 +2521,9 @@ export function TerminalSessionOptions({
           message = i18n.t(
             record.verified ? "mobile.mode.sentVerifyHint" : "mobile.sessionOptions.writeAccepted"
           );
+        if (record.releaseWarning && !message?.includes(record.releaseWarning)) {
+          message = [message, record.releaseWarning].filter(Boolean).join("；");
+        }
         return {
           key: change.key,
           state,
@@ -2668,6 +2672,9 @@ export function TerminalSessionOptions({
           if (result.status === "key_sent") {
             record.write = "key_sent";
             record.verified = result.verified;
+            record.releaseWarning = result.releaseWarning
+              ? i18n.t("mobile.mode.releaseWarning")
+              : undefined;
             record.message = result.hint ?? null;
             // **任何已投递的 POST 都先登记未决**（verified 也一样）：末读确认前
             // 组件卸载/重挂不得让第二入口绕过核对直接再写。
