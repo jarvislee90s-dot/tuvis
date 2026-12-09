@@ -5,11 +5,13 @@ mod support;
 
 use multi_agents_manager_lib::services::usage::model::{UsageRange, UsageRangePreset};
 use multi_agents_manager_lib::services::usage::v2::cost_query::{
-    cost_csv_with_conn, costs_with_conn,
+    cost_csv_with_conn, cost_trend_with_conn, costs_with_conn, grouped_costs_with_conn,
 };
 use multi_agents_manager_lib::services::usage::v2::model::{
-    ChannelKind, CostStatus, PriceCurrency, PriceOverrideRequest, PriceRuleKind, PricingBasis,
-    TimePriceRule, TimePriceTimezone, TimePriceWindow,
+    AttributionKind, ChannelKind, CostStatus, CostTrendState, CostTrendValue, CostTrendView,
+    DistributionGroup, PriceCurrency, PriceOverrideRequest, PriceRuleKind, PricingBasis,
+    TimePriceRule, TimePriceTimezone, TimePriceWindow, UsageCostGroup, UsageCostTrend,
+    UsageGranularity, UsageGroupedCosts,
 };
 use multi_agents_manager_lib::services::usage::v2::model::{
     ModelDisplayNameRequest, PricingIdentityRequest, PricingReference,
@@ -2573,15 +2575,17 @@ fn benchmark_100k_detail_rows_costs_query() {
             for (model_index, model) in models.iter().enumerate() {
                 let provider = providers[(source_index + model_index) % providers.len()];
                 for session in 0..sessions {
+                    // Task 2：4 个项目均匀分布在会话维度（项目维 SQL 分组基数 = 42 × 4）。
                     conn.execute(
                         "INSERT INTO usage_detail
                          (source_id, session_id, project_key, hour_key, day_key, model, provider,
                           provider_kind, input_fresh, cache_read, cache_write, output,
                           request_total, requests, user_est, first_seen_at, updated_at)
-                         VALUES (?1, ?2, '', ?3, ?4, ?5, ?6, 'measured', 6, 2, 1, 3, 9, 1, NULL, 0, 0)",
+                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'measured', 6, 2, 1, 3, 9, 1, NULL, 0, 0)",
                         params![
                             source,
                             format!("s{session}"),
+                            format!("proj{}", session % 4),
                             format!("{day}T10"),
                             day,
                             model,
@@ -2604,15 +2608,15 @@ fn benchmark_100k_detail_rows_costs_query() {
     }
     put_pricing(&conn, &catalog(models_json), 1_000);
 
-    let started = std::time::Instant::now();
     // 自定义 31 天窗口（上限 MAX_CUSTOM_SPAN_DAYS=31）：09-01..10-01 全部落在窗口内。
     let custom = UsageRange {
         preset: UsageRangePreset::Custom,
         from: Some("2026-09-01".to_string()),
         to: Some("2026-10-01".to_string()),
     };
+    let started = std::time::Instant::now();
     let costs = costs_with_conn(&conn, &custom, now_ms(), None).unwrap();
-    let elapsed = started.elapsed();
+    let legacy_elapsed = started.elapsed();
     // 正确性：42 个身份组（7 源 × 6 模型）；每组 token =
     // 31 天 × 80 会话 × (request_total 9 + output 3) = 29760。
     assert_eq!(costs.rows.len(), sources.len() * models.len());
@@ -2620,11 +2624,82 @@ fn benchmark_100k_detail_rows_costs_query() {
         assert_eq!(row.token_usage, 31 * 80 * (9 + 3));
         assert_eq!(row.status, CostStatus::Priced);
     }
+    let legacy_json = serde_json::to_string(&costs).unwrap();
     println!(
-        "benchmark_100k_detail_rows_costs_query: detail_rows={rows} groups={} elapsed_ms={}",
+        "benchmark_100k_detail_rows_costs_query: path=legacy_costs detail_rows={rows} groups={} elapsed_ms={} bytes={}",
         costs.rows.len(),
-        elapsed.as_millis()
+        legacy_elapsed.as_millis(),
+        legacy_json.len()
     );
+
+    // Task 2 新路径：四维逐维记录耗时/组数/响应大小；项目维验证 42×4 = 168 组。
+    let expected_tokens: i64 = 31 * 80 * (9 + 3) * (sources.len() * models.len()) as i64;
+    for group_by in [
+        DistributionGroup::Model,
+        DistributionGroup::Tool,
+        DistributionGroup::BillingProfile,
+        DistributionGroup::Project,
+    ] {
+        let started = std::time::Instant::now();
+        let grouped = grouped_costs_with_conn(&conn, &custom, group_by, now_ms(), None).unwrap();
+        let elapsed = started.elapsed();
+        let tokens: i64 = grouped.groups.iter().map(|group| group.token_usage).sum();
+        assert_eq!(tokens, expected_tokens, "{group_by:?} Token 守恒");
+        for group in &grouped.groups {
+            assert_eq!(group.status, CostStatus::Priced);
+            assert_eq!(
+                group.token_usage,
+                group.rows.iter().map(|row| row.token_usage).sum::<i64>(),
+                "{group_by:?} 父组 = 明细之和"
+            );
+        }
+        if group_by == DistributionGroup::Project {
+            // 项目维只按记录级 project_key 分：4 个项目 = 4 组（42 身份都落进各自项目），
+            // 但 SQL 分组行数是 42 身份 × 4 项目 = 168 行（每身份每项目一个聚合行）。
+            assert_eq!(grouped.groups.len(), 4, "项目维组数 = 项目数");
+            for group in &grouped.groups {
+                assert_eq!(
+                    group.token_usage,
+                    31 * (sources.len() * models.len()) as i64 * 20 * (9 + 3),
+                    "每项目 20/80 会话 × 42 身份"
+                );
+                assert_eq!(
+                    group.rows.len(),
+                    sources.len() * models.len(),
+                    "明细行仍按原身份拆分（42 条/项目）"
+                );
+            }
+        }
+        let json = serde_json::to_string(&grouped).unwrap();
+        println!(
+            "benchmark_100k_detail_rows_costs_query: path=grouped_{group_by:?} detail_rows={rows} groups={} elapsed_ms={} bytes={}",
+            grouped.groups.len(),
+            elapsed.as_millis(),
+            json.len()
+        );
+    }
+
+    // Task 3：复用同一大窗夹具记录费用时序投影的查询次数/耗时/响应体量。
+    // 每次调用按窗口一次取数 + 一次配置/快照/汇率加载，不逐桶/逐组查库；
+    // 不设跨机器墙钟门槛，只记录实测数据。
+    for view in [
+        multi_agents_manager_lib::services::usage::v2::model::CostTrendView::Total,
+        multi_agents_manager_lib::services::usage::v2::model::CostTrendView::BillingProfile,
+        multi_agents_manager_lib::services::usage::v2::model::CostTrendView::Model,
+    ] {
+        let started = std::time::Instant::now();
+        let trend = cost_trend_with_conn(&conn, &custom, view, now_ms(), None).unwrap();
+        let elapsed = started.elapsed();
+        let json = serde_json::to_string(&trend).unwrap();
+        println!(
+            "benchmark_100k_detail_rows_costs_query: path=cost_trend_{view:?} detail_rows={rows} buckets={} series={} elapsed_ms={} bytes={}",
+            trend.buckets.len(),
+            trend.series.len(),
+            elapsed.as_millis(),
+            json.len()
+        );
+        assert_eq!(trend.buckets.len(), 31, "31 天窗口 31 个唯一展示桶");
+    }
 }
 
 // ── 2026-10-20 双币种费用行（原生人民币价 / CNY 覆盖价 / per-currency 口径）────
@@ -2796,4 +2871,2595 @@ fn cny_override_prices_convert_into_usd_row_with_converted_flag() {
     assert!(output.cny_converted);
     assert_eq!(row.pricing_basis, PricingBasis::UserOverride);
     assert!(row.price_override);
+}
+
+// ── Task 2：四维分组费用（逐计价单元估价后再按展示维度聚合）────────────────
+
+/// 明细/日表都写入同一天的记录（Detail 全覆盖路径：provenance = Detail）。
+#[allow(clippy::too_many_arguments)]
+fn add_detail_row_in_project(
+    conn: &Connection,
+    day: &str,
+    source: &str,
+    project: &str,
+    provider: &str,
+    model: &str,
+    fresh: i64,
+    output: i64,
+) {
+    let request_total = fresh;
+    conn.execute(
+        "INSERT INTO usage_detail
+         (source_id, session_id, project_key, hour_key, day_key, model, provider,
+          provider_kind, input_fresh, cache_read, cache_write, output,
+          request_total, requests, user_est, first_seen_at, updated_at)
+         VALUES (?1, 's1', ?2, ?3, ?4, ?5, ?6, 'measured', ?7, 0, 0, ?8, ?9, 1, NULL, 0, 0)",
+        params![
+            source,
+            project,
+            format!("{day}T10"),
+            day,
+            model,
+            provider,
+            fresh,
+            output,
+            request_total
+        ],
+    )
+    .unwrap();
+}
+
+/// 与 [`add_detail_row_in_project`] 同形的 usage_daily 行（保证 Detail 覆盖判定成立）。
+#[allow(clippy::too_many_arguments)]
+fn add_daily_row_in_project(
+    conn: &Connection,
+    day: &str,
+    source: &str,
+    project: &str,
+    provider: &str,
+    model: &str,
+    fresh: i64,
+    output: i64,
+) {
+    conn.execute(
+        "INSERT INTO usage_daily
+         (day_key, source_id, project_key, provider, provider_kind, model,
+          input_fresh, cache_read, cache_write, output, request_total, requests,
+          user_est, updated_at)
+         VALUES (?1, ?2, ?3, ?4, 'measured', ?5, ?6, 0, 0, ?7, ?6, 1, NULL, 0)",
+        params![day, source, project, provider, model, fresh, output],
+    )
+    .unwrap();
+}
+
+/// Task 2 头号夹具：同显示渠道 + 同模型，两个工具 / 两个项目，
+/// 原始身份参考价不同 ⇒ 100 万 Token × $1 与 200 万 Token × $3（= $6），
+/// 再加一笔 50 万 Token 未定价用量。
+///
+/// * codex/openai/m @ p-alpha：1,000,000 input，参考价 `cheap`（$1/M）⇒ $1；
+/// * claude/openai/m @ p-beta：2,000,000 input，参考价 `expensive`（$3/M）⇒ $6；
+/// * codex/openai/mystery @ p-gamma：500,000 input，目录无价 ⇒ 未定价。
+fn seed_identity_split_fixture(conn: &Connection) {
+    put_config(
+        conn,
+        json!([]),
+        json!([]),
+        json!([
+            pricing_rule(
+                "p-cheap",
+                "codex",
+                Some("openai"),
+                "m",
+                "exact",
+                "openai",
+                "cheap"
+            ),
+            pricing_rule(
+                "p-expensive",
+                "claude",
+                Some("openai"),
+                "m",
+                "exact",
+                "openai",
+                "expensive"
+            )
+        ]),
+    );
+    put_pricing(
+        conn,
+        &catalog(json!({
+            "cheap": {
+                "id": "cheap",
+                "cost": {"input": 1, "output": 0},
+                "modalities": {"input": ["text"], "output": ["text"]}
+            },
+            "expensive": {
+                "id": "expensive",
+                "cost": {"input": 3, "output": 0},
+                "modalities": {"input": ["text"], "output": ["text"]}
+            }
+        })),
+        1_000,
+    );
+    // 项目标签字典（记录级键 → 显示名原文）只用于展示。
+    conn.execute(
+        "INSERT INTO usage_session
+         (source_id, session_id, project_key, project_label, first_seen_at, last_seen_at)
+         VALUES ('codex', 's1', 'p-alpha', 'Alpha Project', 0, 100)",
+        [],
+    )
+    .unwrap();
+    for (source, project, model, fresh) in [
+        ("codex", "p-alpha", "m", 1_000_000i64),
+        ("claude", "p-beta", "m", 2_000_000),
+        ("codex", "p-gamma", "mystery", 500_000),
+    ] {
+        add_daily_row_in_project(
+            conn,
+            "2026-10-17",
+            source,
+            project,
+            "openai",
+            model,
+            fresh,
+            0,
+        );
+        add_detail_row_in_project(
+            conn,
+            "2026-10-17",
+            source,
+            project,
+            "openai",
+            model,
+            fresh,
+            0,
+        );
+    }
+}
+
+fn group_of<'a>(costs: &'a UsageGroupedCosts, key: &str) -> &'a UsageCostGroup {
+    costs
+        .groups
+        .iter()
+        .find(|group| group.key == key)
+        .unwrap_or_else(|| {
+            panic!(
+                "缺少分组 {key}：{:?}",
+                costs.groups.iter().map(|g| &g.key).collect::<Vec<_>>()
+            )
+        })
+}
+
+#[test]
+fn grouped_costs_price_by_original_identity_then_group_by_dimension() {
+    let conn = support::open_ledger_db("cost_grouped_identity");
+    seed_identity_split_fixture(&conn);
+
+    // 四维分别查询：关键反例是「模型」维会把两个原始身份合并成一个父组，
+    // 组金额必须是 1 + 6 = 7（定点金额相加），而不是 3M Token × 任一单价。
+    for group_by in [
+        DistributionGroup::Model,
+        DistributionGroup::Tool,
+        DistributionGroup::BillingProfile,
+        DistributionGroup::Project,
+    ] {
+        let costs = grouped_costs_with_conn(
+            &conn,
+            &range(UsageRangePreset::Last7d),
+            group_by,
+            now_ms(),
+            None,
+        )
+        .unwrap();
+        assert_eq!(costs.group_by, group_by);
+        let tokens: i64 = costs.groups.iter().map(|group| group.token_usage).sum();
+        let priced: i64 = costs.groups.iter().map(|group| group.priced_tokens).sum();
+        let unpriced: i64 = costs.groups.iter().map(|group| group.unpriced_tokens).sum();
+        assert_eq!(tokens, 3_500_000, "{group_by:?} Token 守恒");
+        assert_eq!(priced, 3_000_000, "{group_by:?} 已计价 Token 守恒");
+        assert_eq!(unpriced, 500_000, "{group_by:?} 缺价 Token 守恒");
+    }
+
+    let by_model = grouped_costs_with_conn(
+        &conn,
+        &range(UsageRangePreset::Last7d),
+        DistributionGroup::Model,
+        now_ms(),
+        None,
+    )
+    .unwrap();
+    let m = group_of(&by_model, "5:model15:provider:openai1:m");
+    assert_eq!(m.label, "m");
+    assert_eq!(m.token_usage, 3_000_000);
+    assert_eq!(
+        m.estimated_usd.as_deref(),
+        Some("7"),
+        "成员 1 + 6 USD 定点相加"
+    );
+    assert_eq!(m.status, CostStatus::Priced);
+    assert_eq!(m.priced_tokens, 3_000_000);
+    assert_eq!(m.unpriced_tokens, 0);
+    assert_eq!(m.coverage_rate, Some(1.0));
+    assert!(!m.usd_converted, "目录 USD 价不是换算值");
+    assert_eq!(m.rows.len(), 2, "两个原始身份参考价必须保持两条明细");
+    let mut detail_amounts: Vec<(String, Option<String>)> = m
+        .rows
+        .iter()
+        .map(|row| {
+            (
+                row.pricing_reference
+                    .as_ref()
+                    .map(|reference| reference.model_id.clone())
+                    .unwrap_or_default(),
+                row.estimated_usd.clone(),
+            )
+        })
+        .collect();
+    detail_amounts.sort();
+    assert_eq!(
+        detail_amounts,
+        vec![
+            ("cheap".to_string(), Some("1".to_string())),
+            ("expensive".to_string(), Some("6".to_string()))
+        ],
+        "每条明细必须保留自己的原价与金额"
+    );
+    for row in &m.rows {
+        assert_eq!(
+            row.token_usage,
+            if row.estimated_usd.as_deref() == Some("1") {
+                1_000_000
+            } else {
+                2_000_000
+            }
+        );
+        assert_ne!(row.key, m.key, "明细 key 必须与父组 key 隔离");
+    }
+    assert_ne!(m.rows[0].key, m.rows[1].key);
+
+    // 纯缺价组不是 0：金额 null、状态 unpriced、覆盖率 0。
+    let mystery = group_of(&by_model, "5:model15:provider:openai7:mystery");
+    assert_eq!(mystery.token_usage, 500_000);
+    assert_eq!(mystery.estimated_usd, None, "无价不得填 0");
+    assert_eq!(mystery.status, CostStatus::Unpriced);
+    assert_eq!(mystery.priced_tokens, 0);
+    assert_eq!(mystery.unpriced_tokens, 500_000);
+    assert_eq!(mystery.coverage_rate, Some(0.0));
+
+    let by_channel = grouped_costs_with_conn(
+        &conn,
+        &range(UsageRangePreset::Last7d),
+        DistributionGroup::BillingProfile,
+        now_ms(),
+        None,
+    )
+    .unwrap();
+    let channel = group_of(&by_channel, "7:channel15:provider:openai");
+    assert_eq!(channel.token_usage, 3_500_000);
+    assert_eq!(channel.estimated_usd.as_deref(), Some("7"));
+    assert_eq!(channel.status, CostStatus::Partial, "共同父组覆盖 3M/3.5M");
+    assert_eq!(channel.priced_tokens, 3_000_000);
+    assert_eq!(channel.unpriced_tokens, 500_000);
+    assert!((channel.coverage_rate.unwrap() - 3_000_000.0 / 3_500_000.0).abs() < 1e-12);
+    assert_eq!(channel.channel_key.as_deref(), Some("provider:openai"));
+    assert_eq!(channel.channel_kind, Some(ChannelKind::Provider));
+    assert_eq!(
+        channel.rows.len(),
+        3,
+        "渠道父组下三条计价明细（两个参考价 + 缺价）"
+    );
+
+    let by_tool = grouped_costs_with_conn(
+        &conn,
+        &range(UsageRangePreset::Last7d),
+        DistributionGroup::Tool,
+        now_ms(),
+        None,
+    )
+    .unwrap();
+    let codex = group_of(&by_tool, "4:tool5:codex");
+    assert_eq!(
+        codex.token_usage, 1_500_000,
+        "工具从计价前的身份取，不从 sourceIds 倒推"
+    );
+    assert_eq!(codex.estimated_usd.as_deref(), Some("1"));
+    assert_eq!(codex.status, CostStatus::Partial);
+    assert_eq!(codex.unpriced_tokens, 500_000);
+    let claude = group_of(&by_tool, "4:tool6:claude");
+    assert_eq!(claude.token_usage, 2_000_000);
+    assert_eq!(claude.estimated_usd.as_deref(), Some("6"));
+    assert_eq!(claude.status, CostStatus::Priced);
+
+    let by_project = grouped_costs_with_conn(
+        &conn,
+        &range(UsageRangePreset::Last7d),
+        DistributionGroup::Project,
+        now_ms(),
+        None,
+    )
+    .unwrap();
+    assert_eq!(
+        by_project.groups.len(),
+        3,
+        "项目维必须按记录级 project_key 拆开"
+    );
+    let alpha = group_of(&by_project, "7:project7:p-alpha");
+    assert_eq!(alpha.label, "Alpha Project", "标签取现有会话字典");
+    assert_eq!(alpha.token_usage, 1_000_000);
+    assert_eq!(alpha.estimated_usd.as_deref(), Some("1"));
+    let beta = group_of(&by_project, "7:project6:p-beta");
+    assert_eq!(beta.estimated_usd.as_deref(), Some("6"));
+    let gamma = group_of(&by_project, "7:project7:p-gamma");
+    assert_eq!(gamma.estimated_usd, None, "纯缺价项目组不是 0");
+    assert_eq!(gamma.status, CostStatus::Unpriced);
+
+    // 旧 `usage_costs` 输出不接入新分组：仍然按原计价上下文拆行（3 行），
+    // 且项目 GROUP BY 改动不得改变旧金额/Token。
+    let legacy = costs_with_conn(&conn, &range(UsageRangePreset::Last7d), now_ms(), None).unwrap();
+    assert_eq!(legacy.rows.len(), 3);
+    assert_eq!(
+        legacy.rows.iter().map(|row| row.token_usage).sum::<i64>(),
+        3_500_000
+    );
+    let legacy_m_amounts: Vec<Option<String>> = legacy
+        .rows
+        .iter()
+        .filter(|row| row.identity.model_id == "m")
+        .map(|row| row.estimated_usd.clone())
+        .collect();
+    assert_eq!(
+        legacy_m_amounts,
+        vec![Some("6".to_string()), Some("1".to_string())],
+        "旧费用行按 Token 降序：$6 行在前、$1 行在后"
+    );
+}
+
+/// 四维全量守恒（**干净夹具**）：无跨记录合并歧义时，每个维度上各组已计价/缺价
+/// Token 与同币种定点已计价金额，必须与同一窗口旧 `usage_costs` 的对应合计一致。
+///
+/// 注意：旧查询在 `safe_components` 之前按 (day/source/provider/model) 合并桶，
+/// 新查询按记录级项目先拆再估；若夹具存在「合并后 request==base」这类异常可信桶，
+/// 两者会有**真实差异**（170 vs 70），由 `legacy_loader_aggregates_before_safe_components`
+/// 显式锁定，本用例不覆盖那种形态、也不得靠改旧查询凑守恒。
+#[test]
+fn grouped_costs_conserve_four_dimension_totals_against_legacy_rows() {
+    let conn = support::open_ledger_db("cost_grouped_conserve");
+    seed_identity_split_fixture(&conn);
+
+    let legacy = costs_with_conn(&conn, &range(UsageRangePreset::Last7d), now_ms(), None).unwrap();
+    let legacy_tokens: i64 = legacy.rows.iter().map(|row| row.token_usage).sum();
+    let legacy_priced: i64 = legacy.rows.iter().map(|row| row.priced_tokens).sum();
+    let legacy_priced_cny: i64 = legacy.rows.iter().map(|row| row.priced_tokens_cny).sum();
+    let legacy_unpriced: i64 = legacy.rows.iter().map(|row| row.unpriced_tokens).sum();
+    let legacy_amount_cents: i128 = legacy
+        .rows
+        .iter()
+        .filter_map(|row| row.estimated_usd.as_deref())
+        .map(parse_scaled_amount)
+        .sum();
+    let legacy_amount_cny: i128 = legacy
+        .rows
+        .iter()
+        .filter_map(|row| row.estimated_cny.as_deref())
+        .map(parse_scaled_amount)
+        .sum();
+
+    for group_by in [
+        DistributionGroup::Model,
+        DistributionGroup::Tool,
+        DistributionGroup::BillingProfile,
+        DistributionGroup::Project,
+    ] {
+        let costs = grouped_costs_with_conn(
+            &conn,
+            &range(UsageRangePreset::Last7d),
+            group_by,
+            now_ms(),
+            None,
+        )
+        .unwrap();
+        let tokens: i64 = costs.groups.iter().map(|group| group.token_usage).sum();
+        let priced: i64 = costs.groups.iter().map(|group| group.priced_tokens).sum();
+        let priced_cny: i64 = costs
+            .groups
+            .iter()
+            .map(|group| group.priced_tokens_cny)
+            .sum();
+        let unpriced: i64 = costs.groups.iter().map(|group| group.unpriced_tokens).sum();
+        let amount_usd: i128 = costs
+            .groups
+            .iter()
+            .filter_map(|group| group.estimated_usd.as_deref())
+            .map(parse_scaled_amount)
+            .sum();
+        let amount_cny: i128 = costs
+            .groups
+            .iter()
+            .filter_map(|group| group.estimated_cny.as_deref())
+            .map(parse_scaled_amount)
+            .sum();
+        assert_eq!(tokens, legacy_tokens, "{group_by:?}");
+        assert_eq!(priced, legacy_priced, "{group_by:?} 已计价 Token 守恒");
+        assert_eq!(
+            priced_cny, legacy_priced_cny,
+            "{group_by:?} CNY 已计价 Token 守恒"
+        );
+        assert_eq!(unpriced, legacy_unpriced, "{group_by:?} 缺价 Token 守恒");
+        assert_eq!(
+            amount_usd, legacy_amount_cents,
+            "{group_by:?} USD 定点金额守恒"
+        );
+        assert_eq!(
+            amount_cny, legacy_amount_cny,
+            "{group_by:?} CNY 定点金额守恒"
+        );
+
+        // 父组 = 明细之和（Token/金额/覆盖率分子都由同源定点累加）。
+        for group in &costs.groups {
+            assert_eq!(
+                group.token_usage,
+                group.rows.iter().map(|row| row.token_usage).sum::<i64>(),
+                "{group_by:?} 父组 Token = 明细之和"
+            );
+            assert_eq!(
+                group.priced_tokens,
+                group.rows.iter().map(|row| row.priced_tokens).sum::<i64>()
+            );
+            let group_amount: i128 = group
+                .estimated_usd
+                .as_deref()
+                .map(parse_scaled_amount)
+                .unwrap_or(0);
+            let detail_amount: i128 = group
+                .rows
+                .iter()
+                .filter_map(|row| row.estimated_usd.as_deref())
+                .map(parse_scaled_amount)
+                .sum();
+            assert_eq!(
+                group_amount, detail_amount,
+                "{group_by:?} 父组金额 = 明细定点之和"
+            );
+        }
+    }
+}
+
+/// 金额字符串（10^-15 定点十进制）→ i128；`"1"` → 1e15。
+///
+/// 后端 `usd_string`/`cny_string` 的金额单位是 10^-15（`estimate_components`
+/// 的 scaled 定点），测试解析必须同精度，否则非整额夹具会静默截断。
+fn parse_scaled_amount(text: &str) -> i128 {
+    let (whole, fraction) = text.split_once('.').unwrap_or((text, ""));
+    let whole: i128 = whole.parse().unwrap();
+    let mut fraction = fraction.to_string();
+    assert!(fraction.len() <= 15, "金额精度超 10^-15：{text}");
+    while fraction.len() < 15 {
+        fraction.push('0');
+    }
+    whole * 1_000_000_000_000_000 + fraction.parse::<i128>().unwrap()
+}
+
+/// 长窗明细全覆盖且无分时规则：按日（`load_detail_daily_rows`）取数也必须保留
+/// 记录级 `project_key`；两个项目即使同工具同模型也拆成两组，标签取会话字典。
+#[test]
+fn grouped_costs_detail_daily_preserves_project_key_without_time_rules() {
+    let conn = support::open_ledger_db("cost_grouped_detail_daily");
+    for (day, project) in [
+        ("2026-10-15", "p-a"),
+        ("2026-10-16", "p-a"),
+        ("2026-10-17", "p-b"),
+    ] {
+        add_daily_row_in_project(&conn, day, "codex", project, "openai", "m", 1_000_000, 0);
+        add_detail_row_in_project(&conn, day, "codex", project, "openai", "m", 1_000_000, 0);
+    }
+    conn.execute(
+        "INSERT INTO usage_session
+         (source_id, session_id, project_key, project_label, first_seen_at, last_seen_at)
+         VALUES ('codex', 's1', 'p-b', 'Beta', 0, 100)",
+        [],
+    )
+    .unwrap();
+    put_pricing(
+        &conn,
+        &catalog(json!({
+            "m": {
+                "id": "m",
+                "cost": {"input": 1, "output": 0},
+                "modalities": {"input": ["text"], "output": ["text"]}
+            }
+        })),
+        1_000,
+    );
+
+    let costs = grouped_costs_with_conn(
+        &conn,
+        &range(UsageRangePreset::Last7d),
+        DistributionGroup::Project,
+        now_ms(),
+        None,
+    )
+    .unwrap();
+    // 3 天 × 100 万 input ⇒ 3M Token；两个项目 2M / 1M。
+    assert_eq!(
+        costs.groups.len(),
+        2,
+        "{:?}",
+        costs.groups.iter().map(|g| &g.label).collect::<Vec<_>>()
+    );
+    let a = group_of(&costs, "7:project3:p-a");
+    assert_eq!(a.token_usage, 2_000_000);
+    assert_eq!(a.label, "p-a", "无标签时回退 key");
+    assert_eq!(a.estimated_usd.as_deref(), Some("2"));
+    let b = group_of(&costs, "7:project3:p-b");
+    assert_eq!(b.token_usage, 1_000_000);
+    assert_eq!(b.label, "Beta", "标签取现有会话字典");
+    assert_eq!(b.estimated_usd.as_deref(), Some("1"));
+    assert_eq!(
+        a.rows.len(),
+        1,
+        "按 (day, project, source, provider, model) 聚合后同项目一日一条"
+    );
+    assert_eq!(b.rows.len(), 1);
+}
+
+/// 长窗明细全覆盖 + 有分时规则：`load_detail_hourly_rows` 小时取数路径也必须保留
+/// `project_key`；高峰/低谷按原小时桶计价后再按项目聚合，分时分布不丢。
+#[test]
+fn grouped_costs_hourly_detail_with_time_rule_keeps_project_and_breakdown() {
+    let mut conn = support::open_ledger_db("cost_grouped_hourly_time");
+    // 日表每个 (day, project, provider, model) 只有一行：覆盖判定只需要天集。
+    add_daily_row_in_project(
+        &conn,
+        "2026-10-16",
+        "codex",
+        "p-peak",
+        "deepseek",
+        "deepseek-chat",
+        2_000_000,
+        0,
+    );
+    add_daily_row_in_project(
+        &conn,
+        "2026-10-16",
+        "codex",
+        "p-offpeak",
+        "deepseek",
+        "deepseek-chat",
+        1_000_000,
+        0,
+    );
+    for (hour, project) in [
+        ("2026-10-16T09", "p-peak"),
+        ("2026-10-16T14", "p-peak"),
+        ("2026-10-16T12", "p-offpeak"),
+    ] {
+        let day: String = hour.chars().take(10).collect();
+        conn.execute(
+            "INSERT INTO usage_detail
+             (source_id, session_id, project_key, hour_key, day_key, model, provider,
+              provider_kind, input_fresh, cache_read, cache_write, output,
+              request_total, requests, user_est, first_seen_at, updated_at)
+             VALUES ('codex', 's1', ?1, ?2, ?3, 'deepseek-chat', 'deepseek', 'measured',
+                     1000000, 0, 0, 0, 1000000, 1, NULL, 0, 0)",
+            params![project, hour, day],
+        )
+        .unwrap();
+    }
+    pricing::set_override_with_conn(
+        &mut conn,
+        &timed_override_request(
+            "deepseek-chat",
+            "5",
+            None,
+            Some("2"),
+            None,
+            TimePriceTimezone::Local,
+            &[("09:00", "12:00"), ("14:00", "18:00")],
+        ),
+        now_ms(),
+    )
+    .unwrap();
+
+    let costs = grouped_costs_with_conn(
+        &conn,
+        &range(UsageRangePreset::Last7d),
+        DistributionGroup::Project,
+        now_ms(),
+        None,
+    )
+    .unwrap();
+    assert_eq!(costs.groups.len(), 2, "小时明细路径同样按项目拆组");
+    let peak = group_of(&costs, "7:project6:p-peak");
+    assert_eq!(peak.token_usage, 2_000_000);
+    assert_eq!(peak.estimated_usd.as_deref(), Some("10"), "高峰 2M × $5");
+    assert_eq!(
+        peak.rows[0].price_rule_kind,
+        PriceRuleKind::Time,
+        "计价证据保留在明细行"
+    );
+    assert!(peak.rows[0].price_override, "分时覆盖价同样保留在明细");
+    let peak_breakdown = peak.rows[0].time_breakdown.as_ref().unwrap();
+    assert_eq!(peak_breakdown.peak_tokens, 2_000_000);
+    assert_eq!(peak_breakdown.offpeak_tokens, 0);
+    let offpeak = group_of(&costs, "7:project9:p-offpeak");
+    assert_eq!(offpeak.estimated_usd.as_deref(), Some("2"), "低谷 1M × $2");
+    let off_breakdown = offpeak.rows[0].time_breakdown.as_ref().unwrap();
+    assert_eq!(off_breakdown.offpeak_tokens, 1_000_000);
+    // 明细隔离键 = 父组 key + 原计价上下文：两个高峰小时同价同上下文 ⇒ 一条明细，
+    // 金额/加权单价由分时累加器合并（不是按小时拆散后各自格式化）。
+    assert_eq!(peak.rows.len(), 1);
+    assert_eq!(
+        peak.rows[0]
+            .components
+            .input
+            .as_ref()
+            .and_then(|component| component.unit_usd_per_million.as_deref()),
+        Some("5"),
+        "两个高峰小时同价，加权单价仍为 5"
+    );
+}
+
+/// 缺一天明细 ⇒ 整窗回退日聚合：项目键仍取 `usage_daily.project_key`，dsh 只估 output。
+#[test]
+fn grouped_costs_daily_fallback_keeps_project_and_dsh_output_only() {
+    let conn = support::open_ledger_db("cost_grouped_daily_fallback");
+    for day in ["2026-10-15", "2026-10-16", "2026-10-17"] {
+        add_daily_row_in_project(&conn, day, "codex", "p-a", "openai", "m", 100, 10);
+        add_daily_row_in_project(&conn, day, "dsh", "p-dsh", "zhipu", "m", 100, 10);
+        add_detail_row_in_project(&conn, day, "codex", "p-a", "openai", "m", 100, 10);
+        add_detail_row_in_project(&conn, day, "dsh", "p-dsh", "zhipu", "m", 100, 10);
+    }
+    // 删掉一天的全部明细 ⇒ daily 天集 ⊄ detail 天集 ⇒ 整段回退日聚合。
+    conn.execute("DELETE FROM usage_detail WHERE day_key = '2026-10-16'", [])
+        .unwrap();
+    put_pricing(
+        &conn,
+        &catalog(json!({"m": priced_model("m", true)})),
+        1_000,
+    );
+
+    let costs = grouped_costs_with_conn(
+        &conn,
+        &range(UsageRangePreset::Last7d),
+        DistributionGroup::Project,
+        now_ms(),
+        None,
+    )
+    .unwrap();
+    assert_eq!(costs.groups.len(), 2, "回退路径同样按项目拆组");
+    let codex = group_of(&costs, "7:project3:p-a");
+    assert_eq!(codex.status, CostStatus::Priced, "codex 日档全价");
+    assert_eq!(codex.token_usage, 3 * 110);
+    let dsh = group_of(&costs, "7:project5:p-dsh");
+    assert_eq!(dsh.status, CostStatus::Partial, "dsh 日回退只估 output");
+    assert_eq!(dsh.priced_tokens, 30);
+    assert_eq!(dsh.unpriced_tokens, 300);
+    assert_eq!(
+        dsh.estimated_usd.as_deref(),
+        Some("0.0003"),
+        "3 天 × 10 output × $10/M"
+    );
+    assert!(dsh.rows.iter().all(|row| row
+        .reasons
+        .iter()
+        .any(|reason| reason == "untrustedInputBuckets")));
+}
+
+/// 未知项目 / 未知模型 / 未标注 provider / 渠道可能混合 / 无快照：
+/// 空键不猜归属、缺价不为 0、可能混合保留工具上下文、无快照 Token 仍守恒。
+#[test]
+fn grouped_costs_unknown_project_model_and_ambiguous_channel() {
+    let conn = support::open_ledger_db("cost_grouped_unknown");
+    // 未知项目（空 project_key）+ 未知模型（空 model）各行。
+    add_daily_row_in_project(&conn, "2026-10-17", "codex", "", "", "m", 100, 0);
+    add_daily_row_in_project(&conn, "2026-10-17", "codex", "p-a", "openai", "", 50, 0);
+    add_detail_row_in_project(&conn, "2026-10-17", "codex", "", "", "m", 100, 0);
+    add_detail_row_in_project(&conn, "2026-10-17", "codex", "p-a", "openai", "", 50, 0);
+    // 渠道可能混合：同身份两条冲突规则（不同 profile）⇒ ambiguous。
+    put_config(
+        &conn,
+        json!([profile("A", "Profile A"), profile("B", "Profile B")]),
+        json!([
+            billing_rule("r1", "codex", None, "m", "A"),
+            billing_rule("r2", "codex", None, "m", "B")
+        ]),
+        json!([]),
+    );
+
+    // 无快照：所有行缺价，但 Token 不丢；渠道可能混合仍可见。
+    let costs = grouped_costs_with_conn(
+        &conn,
+        &range(UsageRangePreset::Last7d),
+        DistributionGroup::Model,
+        now_ms(),
+        None,
+    )
+    .unwrap();
+    let tokens: i64 = costs.groups.iter().map(|group| group.token_usage).sum();
+    assert_eq!(tokens, 150, "无快照 Token 守恒");
+    assert!(costs
+        .groups
+        .iter()
+        .all(|group| group.estimated_usd.is_none()));
+    assert!(costs
+        .groups
+        .iter()
+        .all(|group| group.status == CostStatus::Unpriced));
+
+    let by_project = grouped_costs_with_conn(
+        &conn,
+        &range(UsageRangePreset::Last7d),
+        DistributionGroup::Project,
+        now_ms(),
+        None,
+    )
+    .unwrap();
+    let unknown = group_of(&by_project, "7:project0:");
+    assert_eq!(unknown.label, "", "空项目键不回填、不猜归属");
+    assert_eq!(unknown.token_usage, 100);
+    let named = group_of(&by_project, "7:project3:p-a");
+    assert_eq!(named.token_usage, 50);
+    assert_eq!(named.model_id, None, "项目维不声明模型");
+
+    let by_model = grouped_costs_with_conn(
+        &conn,
+        &range(UsageRangePreset::Last7d),
+        DistributionGroup::Tool,
+        now_ms(),
+        None,
+    )
+    .unwrap();
+    let codex = group_of(&by_model, "4:tool5:codex");
+    assert_eq!(codex.token_usage, 150);
+    assert_eq!(
+        codex.attribution_kind,
+        AttributionKind::Ambiguous,
+        "同工具内一条 userAssigned + 一条 ambiguous ⇒ 组级 ambiguous"
+    );
+    assert_eq!(
+        codex.billing_profile_id, None,
+        "不得在混合组上声称单一 profile"
+    );
+    assert_eq!(codex.channel_key, None, "工具维不声明渠道");
+}
+
+/// CNY 原生价 / USD 换算混合：同一父组内两条明细各自维护币种口径，
+/// 父组金额 = 各自定点相加；换算标记按成员合并（任一分量换算 ⇒ true）。
+#[test]
+fn grouped_costs_currency_mix_native_and_converted_within_one_group() {
+    let mut conn = support::open_ledger_db("cost_grouped_currency_mix");
+    // 同一显示渠道 + 同模型 + 同项目：glm（zhipuai，有原生人民币价）与 m（openai 目录 USD 价）。
+    add_daily_row_in_project(
+        &conn,
+        "2026-10-17",
+        "codex",
+        "p-a",
+        "zhipuai",
+        "glm-5.3",
+        1_000_000,
+        0,
+    );
+    add_detail_row_in_project(
+        &conn,
+        "2026-10-17",
+        "codex",
+        "p-a",
+        "zhipuai",
+        "glm-5.3",
+        1_000_000,
+        0,
+    );
+    add_daily_row_in_project(&conn, "2026-10-17", "codex", "p-a", "", "m", 1_000_000, 0);
+    add_detail_row_in_project(&conn, "2026-10-17", "codex", "p-a", "", "m", 1_000_000, 0);
+    // 两个 provider 都用别名映射到同一显示渠道，从而落进同一父组。
+    conn.execute(
+        "INSERT INTO usage_provider_alias
+         (id, kind, provider_raw, source_id, model_id, display_name, created_at, updated_at)
+         VALUES ('a1', 'provider', 'zhipuai', NULL, NULL, 'Shared', 0, 0),
+                ('a2', 'toolModel', NULL, 'codex', 'm', 'Shared', 0, 0)",
+        [],
+    )
+    .unwrap();
+    let payload = r#"{
+        "openai": {"models": {"m": {"cost": {"input": 2, "output": 10},
+            "modalities": {"input": ["text"], "output": ["text"]}}}},
+        "zhipuai": {"models": {"glm-5.3": {"cost": {"input": 2, "cache_read": 1,
+            "cache_write": 3, "output": 10},
+            "modalities": {"input": ["text"], "output": ["text"]}}}}
+    }"#;
+    put_pricing(&conn, payload, 1_000);
+    let snapshot_id =
+        multi_agents_manager_lib::database::dao::usage_billing::load_active_snapshot_meta_conn(
+            &conn,
+        )
+        .unwrap()
+        .map(|meta| meta.0)
+        .expect("active 快照必须在场");
+    // glm 原生人民币价：input ¥8/M（1M Token ⇒ ¥8）。
+    put_native(
+        &mut conn,
+        &snapshot_id,
+        "zhipuai",
+        "glm-5.3",
+        [Some(8_000_000_000), None, None, Some(28_000_000_000)],
+    );
+
+    let costs = grouped_costs_with_conn(
+        &conn,
+        &range(UsageRangePreset::Last7d),
+        DistributionGroup::BillingProfile,
+        now_ms(),
+        None,
+    )
+    .unwrap();
+    assert_eq!(
+        costs.groups.len(),
+        1,
+        "别名把两条原始身份并进同一显示渠道父组"
+    );
+    let group = &costs.groups[0];
+    assert_eq!(group.token_usage, 2_000_000);
+    assert_eq!(group.rows.len(), 2, "两个原始身份各保留一条计价明细");
+    // USD：glm input 2M × $2/M = $2；m input 2M... 实际 m 为 1M × $2 = $2 ⇒ 合计 $4。
+    // （glm 1M input + m 1M input，两条各 $2 ⇒ 父组 $4。）
+    assert_eq!(group.estimated_usd.as_deref(), Some("4"));
+    // CNY：glm 原生 ¥8/M × 1M = ¥0.000008；m 无人民币来源 ⇒ 按 7.2 换算 $2 → ¥14.4。
+    // （glm 输出 0；这里只验「原生 + 换算混合」标记在父组为 true，金额逐条保留。）
+    assert!(
+        group.cny_converted,
+        "父组含换算满量（m 行）时必须标 cnyConverted"
+    );
+    let glm_row = group
+        .rows
+        .iter()
+        .find(|row| row.identity.model_id == "glm-5.3")
+        .unwrap();
+    assert!(!glm_row.cny_converted, "原生人民币价明细不标换算");
+    assert_eq!(
+        glm_row.estimated_cny.as_deref(),
+        Some("8"),
+        "原生人民币 1M × ¥8/M"
+    );
+    let usd_row = group
+        .rows
+        .iter()
+        .find(|row| row.identity.model_id == "m")
+        .unwrap();
+    assert!(
+        usd_row.cny_converted,
+        "仅 USD 目录价的明细 CNY 面必须标换算"
+    );
+}
+
+/// 渠道可能混合：渠道维保留 ambiguous 单组（含原始 provider 证据上下文），
+/// 模型维按工具拆分；未指定渠道按工具拆行。旧渠道语义（绑定 > 别名 > provider）
+/// 在新费用查询上与分布一致。
+#[test]
+fn grouped_costs_channel_semantics_match_distribution() {
+    let conn = support::open_ledger_db("cost_grouped_channel_semantics");
+    add_daily_row_in_project(&conn, "2026-10-17", "codex", "p-a", "", "m", 10, 0);
+    add_daily_row_in_project(&conn, "2026-10-17", "claude", "p-b", "", "m", 20, 0);
+    add_daily_row_in_project(&conn, "2026-10-17", "codex", "p-a", "openai", "m", 30, 0);
+    add_detail_row_in_project(&conn, "2026-10-17", "codex", "p-a", "", "m", 10, 0);
+    add_detail_row_in_project(&conn, "2026-10-17", "claude", "p-b", "", "m", 20, 0);
+    add_detail_row_in_project(&conn, "2026-10-17", "codex", "p-a", "openai", "m", 30, 0);
+    put_pricing(
+        &conn,
+        &catalog(json!({"m": priced_model("m", true)})),
+        1_000,
+    );
+
+    let channels = grouped_costs_with_conn(
+        &conn,
+        &range(UsageRangePreset::Last7d),
+        DistributionGroup::BillingProfile,
+        now_ms(),
+        None,
+    )
+    .unwrap();
+    let unassigned = group_of(&channels, "7:channel10:unassigned");
+    assert_eq!(
+        unassigned.token_usage, 30,
+        "空 provider 未指派合并一行（渠道维全局）"
+    );
+    assert_eq!(unassigned.channel_kind, Some(ChannelKind::Unassigned));
+    assert_eq!(unassigned.observed_providers, Vec::<String>::new());
+    let provider = group_of(&channels, "7:channel15:provider:openai");
+    assert_eq!(provider.token_usage, 30);
+    assert_eq!(provider.channel_kind, Some(ChannelKind::Provider));
+    assert_eq!(provider.observed_providers, vec!["openai".to_string()]);
+
+    let models = grouped_costs_with_conn(
+        &conn,
+        &range(UsageRangePreset::Last7d),
+        DistributionGroup::Model,
+        now_ms(),
+        None,
+    )
+    .unwrap();
+    let unassigned_models: Vec<&UsageCostGroup> = models
+        .groups
+        .iter()
+        .filter(|group| group.channel_kind == Some(ChannelKind::Unassigned))
+        .collect();
+    assert_eq!(unassigned_models.len(), 2, "未指定渠道按工具拆行");
+    let mut tools: Vec<Option<&str>> = unassigned_models
+        .iter()
+        .map(|group| group.source_ids.first().map(|source| source.db_id()))
+        .collect();
+    tools.sort();
+    assert_eq!(tools, vec![Some("claude"), Some("codex")]);
+    let provider_models: Vec<&UsageCostGroup> = models
+        .groups
+        .iter()
+        .filter(|group| group.channel_kind == Some(ChannelKind::Provider))
+        .collect();
+    assert_eq!(provider_models.len(), 1);
+    assert_eq!(provider_models[0].model_id.as_deref(), Some("m"));
+}
+
+/// 绑定（bp）优先于别名：渠道维拆成 `bp:` 与 `provider:` 两组，组金额各自不串。
+#[test]
+fn grouped_costs_explicit_binding_splits_from_alias() {
+    let conn = support::open_ledger_db("cost_grouped_binding");
+    add_daily_row_in_project(
+        &conn,
+        "2026-10-17",
+        "codex",
+        "p-a",
+        "openai",
+        "m",
+        1_000_000,
+        0,
+    );
+    add_daily_row_in_project(
+        &conn,
+        "2026-10-17",
+        "claude",
+        "p-b",
+        "azure-openai",
+        "m",
+        2_000_000,
+        0,
+    );
+    add_detail_row_in_project(
+        &conn,
+        "2026-10-17",
+        "codex",
+        "p-a",
+        "openai",
+        "m",
+        1_000_000,
+        0,
+    );
+    add_detail_row_in_project(
+        &conn,
+        "2026-10-17",
+        "claude",
+        "p-b",
+        "azure-openai",
+        "m",
+        2_000_000,
+        0,
+    );
+    conn.execute(
+        "INSERT INTO usage_provider_alias
+         (id, kind, provider_raw, source_id, model_id, display_name, created_at, updated_at)
+         VALUES ('a1', 'provider', 'openai', NULL, NULL, 'OpenAI', 0, 0),
+                ('a2', 'provider', 'azure-openai', NULL, NULL, 'OpenAI', 0, 0)",
+        [],
+    )
+    .unwrap();
+    put_config(
+        &conn,
+        json!([profile("A", "Profile A")]),
+        json!([billing_rule("r1", "claude", Some("azure-openai"), "m", "A")]),
+        json!([]),
+    );
+    put_pricing(
+        &conn,
+        &catalog(json!({
+            "m": {
+                "id": "m",
+                "cost": {"input": 1, "output": 0},
+                "modalities": {"input": ["text"], "output": ["text"]}
+            }
+        })),
+        1_000,
+    );
+
+    let costs = grouped_costs_with_conn(
+        &conn,
+        &range(UsageRangePreset::Last7d),
+        DistributionGroup::BillingProfile,
+        now_ms(),
+        None,
+    )
+    .unwrap();
+    assert_eq!(
+        costs.groups.len(),
+        2,
+        "绑定优先于别名：不得合并成 OpenAI 一组"
+    );
+    let bound = group_of(&costs, "7:channel4:bp:A");
+    assert_eq!(bound.token_usage, 2_000_000);
+    assert_eq!(bound.estimated_usd.as_deref(), Some("2"));
+    assert_eq!(bound.attribution_kind, AttributionKind::UserAssigned);
+    let alias = group_of(&costs, "7:channel15:provider:OpenAI");
+    assert_eq!(alias.token_usage, 1_000_000);
+    assert_eq!(alias.estimated_usd.as_deref(), Some("1"));
+    assert_eq!(alias.attribution_kind, AttributionKind::Unknown);
+}
+
+/// 旧 CSV 与旧 `usage_costs` 契约不变（新分组查询不改变旧输出形状与金额），
+/// 且新分组查询在采集关闭时返回空组。
+#[test]
+fn grouped_costs_disabled_returns_empty_and_legacy_csv_is_untouched() {
+    let conn = support::open_ledger_db("cost_grouped_disabled_csv");
+    seed_identity_split_fixture(&conn);
+
+    // 旧 CSV 契约：24 列、无总计行、金额列仍来自旧查询。
+    let csv = cost_csv_with_conn(&conn, &range(UsageRangePreset::Last7d), now_ms()).unwrap();
+    let records = csv_records(&csv);
+    assert_eq!(records.len(), 4, "header + 3 条旧费用行");
+    assert!(records.iter().all(|record| record.len() == 24));
+    assert!(!records
+        .iter()
+        .any(|record| record.iter().any(|cell| cell.eq_ignore_ascii_case("total"))));
+
+    // 关闭采集：新分组不造数据（空组），旧查询同样空。
+    let settings = multi_agents_manager_lib::services::usage::model::UsageSettings {
+        enabled: false,
+        ..Default::default()
+    };
+    conn.execute(
+        "INSERT OR REPLACE INTO settings (key, value) VALUES ('usage.settings', ?1)",
+        params![serde_json::to_string(&settings).unwrap()],
+    )
+    .unwrap();
+    let grouped = grouped_costs_with_conn(
+        &conn,
+        &range(UsageRangePreset::Last7d),
+        DistributionGroup::Project,
+        now_ms(),
+        None,
+    )
+    .unwrap();
+    assert!(grouped.groups.is_empty());
+    assert_eq!(grouped.group_by, DistributionGroup::Project);
+    let legacy = costs_with_conn(&conn, &range(UsageRangePreset::Last7d), now_ms(), None).unwrap();
+    assert!(legacy.rows.is_empty());
+}
+
+/// wire 形状：camelCase、无全卡总额字段、组/明细字段显式 null。
+#[test]
+fn grouped_costs_wire_shape_is_camel_case_without_grand_total() {
+    let conn = support::open_ledger_db("cost_grouped_wire");
+    seed_identity_split_fixture(&conn);
+    let costs = grouped_costs_with_conn(
+        &conn,
+        &range(UsageRangePreset::Last7d),
+        DistributionGroup::Model,
+        now_ms(),
+        None,
+    )
+    .unwrap();
+    let value = serde_json::to_value(&costs).unwrap();
+    assert_eq!(
+        obj_keys(&value),
+        vec![
+            "fxFallback",
+            "fxFetchedAt",
+            "fxRate",
+            "fxSource",
+            "groupBy",
+            "groups",
+            "pricing"
+        ],
+        "UsageGroupedCosts 无全卡总额字段"
+    );
+    let group = value["groups"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|group| group["modelId"] == json!("m"))
+        .expect("模型 m 组必须在场");
+    for key in [
+        "attributionKind",
+        "billingProfileId",
+        "cacheHitRate",
+        "channelKey",
+        "channelKind",
+        "cnyConverted",
+        "coverageRate",
+        "coverageRateCny",
+        "displayModelName",
+        "displayProvider",
+        "estimatedCny",
+        "estimatedUsd",
+        "hasEmptyProvider",
+        "key",
+        "label",
+        "modelId",
+        "observedProvider",
+        "observedProviders",
+        "pricedTokens",
+        "pricedTokensCny",
+        "rows",
+        "sourceIds",
+        "status",
+        "statusCny",
+        "tokenUsage",
+        "unpricedTokens",
+        "unpricedTokensCny",
+        "usdConverted",
+    ] {
+        assert!(group.get(key).is_some(), "缺少 wire 字段 {key}");
+    }
+    assert_eq!(group["rows"].as_array().unwrap().len(), 2);
+    assert_eq!(group["estimatedUsd"], json!("7"));
+    assert_eq!(group["billingProfileId"], Value::Null);
+    assert_eq!(group["modelId"], json!("m"));
+    // 明细行仍复用 CostRow wire（含 identity/components/pricingBasis 等证据字段）。
+    let row = &group["rows"][0];
+    for key in ["identity", "components", "pricingBasis", "reasons", "key"] {
+        assert!(row.get(key).is_some(), "明细缺少 CostRow 字段 {key}");
+    }
+    assert!(value["groups"].as_array().unwrap().iter().all(|group| {
+        let lower_keys: Vec<String> = obj_keys(group)
+            .into_iter()
+            .map(|key| key.to_lowercase())
+            .collect();
+        !lower_keys
+            .iter()
+            .any(|key| key.contains("total") && key != "tokentotal")
+    }));
+}
+
+/// 近 5 小时（Hour 粒度）：只读 `usage_detail` 的完整小时桶（排除进行中的 12 点），
+/// 日表同窗行不参与；项目按记录级键拆组。
+#[test]
+fn grouped_costs_last5h_reads_only_complete_detail_hours() {
+    let conn = support::open_ledger_db("cost_grouped_last5h");
+    // now = 2026-10-17 12:00 ⇒ Last5h 完整小时 07..11。
+    for hour in ["2026-10-17T07", "2026-10-17T09", "2026-10-17T11"] {
+        conn.execute(
+            "INSERT INTO usage_detail
+             (source_id, session_id, project_key, hour_key, day_key, model, provider,
+              provider_kind, input_fresh, cache_read, cache_write, output,
+              request_total, requests, user_est, first_seen_at, updated_at)
+             VALUES ('codex', 's1', 'p-a', ?1, '2026-10-17', 'm', 'openai', 'measured',
+                     100, 0, 0, 0, 100, 1, NULL, 0, 0)",
+            params![hour],
+        )
+        .unwrap();
+    }
+    // 进行中的当前小时（12 点）不得计入。
+    conn.execute(
+        "INSERT INTO usage_detail
+         (source_id, session_id, project_key, hour_key, day_key, model, provider,
+          provider_kind, input_fresh, cache_read, cache_write, output,
+          request_total, requests, user_est, first_seen_at, updated_at)
+         VALUES ('codex', 's1', 'p-a', '2026-10-17T12', '2026-10-17', 'm', 'openai', 'measured',
+                 999, 0, 0, 0, 999, 1, NULL, 0, 0)",
+        [],
+    )
+    .unwrap();
+    // 日表同窗行（小时档不得读它）。
+    add_daily_row_in_project(&conn, "2026-10-17", "codex", "p-a", "openai", "m", 7_777, 0);
+    put_pricing(
+        &conn,
+        &catalog(json!({
+            "m": {
+                "id": "m",
+                "cost": {"input": 1, "output": 0},
+                "modalities": {"input": ["text"], "output": ["text"]}
+            }
+        })),
+        1_000,
+    );
+
+    let costs = grouped_costs_with_conn(
+        &conn,
+        &range(UsageRangePreset::Last5h),
+        DistributionGroup::Project,
+        now_ms(),
+        None,
+    )
+    .unwrap();
+    let project = group_of(&costs, "7:project3:p-a");
+    assert_eq!(project.token_usage, 300, "只计 07/09/11 三个完整小时");
+    assert_eq!(
+        project.estimated_usd.as_deref(),
+        Some("0.0003"),
+        "300 × $1/M"
+    );
+    assert_eq!(
+        project.rows.len(),
+        1,
+        "同小时上下文聚合为一条明细（行键含父组）"
+    );
+    // 小时明细路径下 request_total=100 且四桶互斥成立 ⇒ 全价。
+    assert_eq!(project.status, CostStatus::Priced);
+}
+
+/// 分时规则 + 日聚合回退：整段按低谷价估算并标注 `timePriceDailyFallback`，
+/// 项目维分组保留；`dailyFallbackTokens` 与原因在明细行上可见。
+#[test]
+fn grouped_costs_time_rule_daily_fallback_marks_reason_per_project() {
+    let mut conn = support::open_ledger_db("cost_grouped_time_fallback");
+    add_daily_row_in_project(&conn, "2026-10-16", "codex", "p-a", "", "m", 15, 0);
+    add_daily_row_in_project(&conn, "2026-10-16", "codex", "p-b", "", "m", 15, 0);
+    pricing::set_override_with_conn(
+        &mut conn,
+        &timed_override_request(
+            "m",
+            "5",
+            None,
+            Some("1"),
+            None,
+            TimePriceTimezone::Local,
+            &[("09:00", "12:00")],
+        ),
+        now_ms(),
+    )
+    .unwrap();
+
+    let costs = grouped_costs_with_conn(
+        &conn,
+        &range(UsageRangePreset::Last7d),
+        DistributionGroup::Project,
+        now_ms(),
+        None,
+    )
+    .unwrap();
+    assert_eq!(costs.groups.len(), 2);
+    for (key, expected) in [
+        ("7:project3:p-a", "0.000015"),
+        ("7:project3:p-b", "0.000015"),
+    ] {
+        let group = group_of(&costs, key);
+        assert_eq!(group.token_usage, 15);
+        assert_eq!(
+            group.estimated_usd.as_deref(),
+            Some(expected),
+            "15 × 低谷 $1/M"
+        );
+        assert_eq!(group.rows.len(), 1);
+        let row = &group.rows[0];
+        assert_eq!(row.price_rule_kind, PriceRuleKind::Time);
+        let breakdown = row.time_breakdown.as_ref().expect("分时回退仍有分布");
+        assert_eq!(breakdown.daily_fallback_tokens, 15);
+        assert!(row
+            .reasons
+            .iter()
+            .any(|reason| reason == "timePriceDailyFallback"));
+    }
+}
+
+// ── Task 2 review 修复：旧聚合粒度、父组币种收敛、明细费率隔离 ────────────────
+
+/// 插入指定四桶的明细行 + 同形日表行（Detail 覆盖成立）；项目键参与明细主键。
+#[allow(clippy::too_many_arguments)]
+fn add_detail_and_daily_buckets(
+    conn: &Connection,
+    day: &str,
+    hour: &str,
+    source: &str,
+    project: &str,
+    provider: &str,
+    model: &str,
+    fresh: i64,
+    read: i64,
+    write: i64,
+    output: i64,
+    request_total: i64,
+) {
+    conn.execute(
+        "INSERT INTO usage_detail
+         (source_id, session_id, project_key, hour_key, day_key, model, provider,
+          provider_kind, input_fresh, cache_read, cache_write, output,
+          request_total, requests, user_est, first_seen_at, updated_at)
+         VALUES (?1, 's1', ?2, ?3, ?4, ?5, ?6, 'measured', ?7, ?8, ?9, ?10, ?11, 1, NULL, 0, 0)",
+        params![
+            source,
+            project,
+            hour,
+            day,
+            model,
+            provider,
+            fresh,
+            read,
+            write,
+            output,
+            request_total
+        ],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO usage_daily
+         (day_key, source_id, project_key, provider, provider_kind, model,
+          input_fresh, cache_read, cache_write, output, request_total, requests,
+          user_est, updated_at)
+         VALUES (?1, ?2, ?3, ?4, 'measured', ?5, ?6, ?7, ?8, ?9, ?10, 1, NULL, 0)",
+        params![
+            day,
+            source,
+            project,
+            provider,
+            model,
+            fresh,
+            read,
+            write,
+            output,
+            request_total
+        ],
+    )
+    .unwrap();
+}
+
+fn flat_one_dollar_model(model: &str) -> Value {
+    json!({
+        "id": model,
+        "cost": {"input": 1, "cache_read": 1, "cache_write": 1, "output": 1},
+        "modalities": {"input": ["text"], "output": ["text"]}
+    })
+}
+
+/// review 1（RED 钉子）：旧 legacy 路径必须先按旧 SQL 的日/小时粒度聚合，再做
+/// `safe_components` 的写重叠推导——同源同桶两笔（A fresh80/read20/write10/out30/
+/// request100，B fresh100/0/0/out20/request100）合并后 request==base(200) ⇒ 只保留
+/// read+output ⇒ 70/250、$0.00007。若先用记录级项目键拆开再计价，会变成 170/250、
+/// $0.00017（新口径的已知差异，不得回改旧查询凑数）。
+#[test]
+fn legacy_loader_aggregates_before_safe_components() {
+    let mut conn = support::open_ledger_db("cost_legacy_aggregate_first");
+    add_detail_and_daily_buckets(
+        &conn,
+        "2026-10-17",
+        "2026-10-17T10",
+        "codex",
+        "p-a",
+        "openai",
+        "m",
+        80,
+        20,
+        10,
+        30,
+        100,
+    );
+    add_detail_and_daily_buckets(
+        &conn,
+        "2026-10-17",
+        "2026-10-17T10",
+        "codex",
+        "p-b",
+        "openai",
+        "m",
+        100,
+        0,
+        0,
+        20,
+        100,
+    );
+    put_pricing(
+        &conn,
+        &catalog(json!({"m": flat_one_dollar_model("m")})),
+        1_000,
+    );
+
+    // 无分时规则（日聚合明细路径）。
+    let legacy = costs_with_conn(&conn, &range(UsageRangePreset::Last7d), now_ms(), None).unwrap();
+    assert_eq!(legacy.rows.len(), 1, "旧路径同源同桶必须合并成一行");
+    let row = &legacy.rows[0];
+    assert_eq!(
+        row.token_usage, 250,
+        "旧口径 Token = 聚合桶 request200 + output50"
+    );
+    assert_eq!(
+        row.priced_tokens, 70,
+        "旧口径合并后 request==base ⇒ 仅 read20+output50=70 可计价"
+    );
+    assert_eq!(row.unpriced_tokens, 180);
+    assert_eq!(row.estimated_usd.as_deref(), Some("0.00007"));
+
+    // 有分时覆盖（小时聚合明细路径）：旧金额/Token 不得变化。
+    pricing::set_override_with_conn(
+        &mut conn,
+        &timed_override_request(
+            "m",
+            "1",
+            Some("1"),
+            Some("1"),
+            Some("1"),
+            TimePriceTimezone::Local,
+            &[("00:00", "23:00")],
+        ),
+        now_ms(),
+    )
+    .unwrap();
+    let timed = costs_with_conn(&conn, &range(UsageRangePreset::Last7d), now_ms(), None).unwrap();
+    assert_eq!(timed.rows.len(), 1, "旧小时路径同样先聚合");
+    assert_eq!(timed.rows[0].token_usage, 250);
+    assert_eq!(timed.rows[0].priced_tokens, 70);
+    assert_eq!(timed.rows[0].estimated_usd.as_deref(), Some("0.00007"));
+
+    // 新四维查询：同一原始计价单位（仅按项目键标拆）四维全量必须一致 170/250、$0.00017。
+    for group_by in [
+        DistributionGroup::Model,
+        DistributionGroup::Tool,
+        DistributionGroup::BillingProfile,
+        DistributionGroup::Project,
+    ] {
+        let grouped = grouped_costs_with_conn(
+            &conn,
+            &range(UsageRangePreset::Last7d),
+            group_by,
+            now_ms(),
+            None,
+        )
+        .unwrap();
+        let tokens: i64 = grouped.groups.iter().map(|group| group.token_usage).sum();
+        let priced: i64 = grouped.groups.iter().map(|group| group.priced_tokens).sum();
+        let amount: i128 = grouped
+            .groups
+            .iter()
+            .filter_map(|group| group.estimated_usd.as_deref())
+            .map(parse_scaled_amount)
+            .sum();
+        assert_eq!(tokens, 250, "{group_by:?} 新口径 Token 守恒");
+        assert_eq!(priced, 170, "{group_by:?} 新口径按记录级项目先拆再估");
+        assert_eq!(
+            amount,
+            170 * 1_000_000_000,
+            "{group_by:?} 新口径 $0.00017（10^-15 定点 = 170×1e9）"
+        );
+    }
+}
+
+/// 动态别名反例（review 1）：p-a 的 Zulu 别名映射到 Alpha、p-z 原生 Alpha，
+/// 合进同一 `provider:Alpha` 渠道组时种类必须是 `provider`（组内存在真实同名
+/// 原生 provider），不能因项目排序先遇到别名行而翻成 `alias`；旧 JSON/CSV 同步对拍。
+#[test]
+fn group_channel_kind_stays_provider_when_alias_merges_with_native() {
+    let conn = support::open_ledger_db("cost_group_alias_native_kind");
+    // 项目键字典序 p-a < p-z：项目投影会先产出别名行。
+    add_detail_and_daily_buckets(
+        &conn,
+        "2026-10-17",
+        "2026-10-17T10",
+        "codex",
+        "p-a",
+        "Zulu",
+        "m",
+        10,
+        0,
+        0,
+        0,
+        10,
+    );
+    add_detail_and_daily_buckets(
+        &conn,
+        "2026-10-17",
+        "2026-10-17T10",
+        "codex",
+        "p-z",
+        "Alpha",
+        "m",
+        10,
+        0,
+        0,
+        0,
+        10,
+    );
+    conn.execute(
+        "INSERT INTO usage_provider_alias
+         (id, kind, provider_raw, source_id, model_id, display_name, created_at, updated_at)
+         VALUES ('a1', 'provider', 'Zulu', NULL, NULL, 'Alpha', 0, 0)",
+        [],
+    )
+    .unwrap();
+    put_pricing(
+        &conn,
+        &catalog(json!({"m": flat_one_dollar_model("m")})),
+        1_000,
+    );
+
+    // 新四维（按渠道）：合成一组，种类 provider。
+    let grouped = grouped_costs_with_conn(
+        &conn,
+        &range(UsageRangePreset::Last7d),
+        DistributionGroup::BillingProfile,
+        now_ms(),
+        None,
+    )
+    .unwrap();
+    assert_eq!(grouped.groups.len(), 1, "同显示渠道合组");
+    let group = &grouped.groups[0];
+    assert_eq!(group.channel_key.as_deref(), Some("provider:Alpha"));
+    assert_eq!(
+        group.channel_kind,
+        Some(ChannelKind::Provider),
+        "组内存在原生 Alpha ⇒ 不得翻成 alias"
+    );
+    assert_eq!(
+        group.observed_providers,
+        vec!["Alpha".to_string(), "Zulu".to_string()]
+    );
+    assert_eq!(group.rows.len(), 2, "两个原始 provider 明细各自保留");
+
+    // 旧 JSON / CSV 对拍同一合组证据。
+    let legacy = costs_with_conn(&conn, &range(UsageRangePreset::Last7d), now_ms(), None).unwrap();
+    assert_eq!(legacy.rows.len(), 1);
+    let value = serde_json::to_value(&legacy).unwrap();
+    assert_eq!(value["rows"][0]["channelKind"], json!("provider"));
+    assert_eq!(value["rows"][0]["channelKey"], json!("provider:Alpha"));
+    let csv = cost_csv_with_conn(&conn, &range(UsageRangePreset::Last7d), now_ms()).unwrap();
+    let records = csv_records(&csv);
+    assert_eq!(records[1][17], "provider:Alpha");
+    assert_eq!(
+        records[1][18], "provider",
+        "CSV channel_kind 不得翻转成 alias"
+    );
+    assert_eq!(records[1][19], "Alpha");
+}
+
+/// review 2（RED 钉子）：父组 USD/CNY 各自收敛。两个模型同工具/项目各 1 个
+/// cacheWrite token；USD 都有价，CNY 只有一个有原生 cacheWrite 价。
+/// 父组必须返回各自覆盖率（1.0 / 0.5），不得因组件 token 数不同让整组失败。
+#[test]
+fn grouped_costs_parent_currency_coverage_diverges_without_failure() {
+    let mut conn = support::open_ledger_db("cost_group_parent_currency");
+    for model in ["m1", "m2"] {
+        add_detail_and_daily_buckets(
+            &conn,
+            "2026-10-17",
+            "2026-10-17T10",
+            "codex",
+            "p-a",
+            "openai",
+            model,
+            0,
+            0,
+            1,
+            0,
+            1,
+        );
+    }
+    put_pricing(
+        &conn,
+        &catalog(json!({
+            "m1": flat_one_dollar_model("m1"),
+            "m2": flat_one_dollar_model("m2")
+        })),
+        1_000,
+    );
+    let snapshot_id =
+        multi_agents_manager_lib::database::dao::usage_billing::load_active_snapshot_meta_conn(
+            &conn,
+        )
+        .unwrap()
+        .map(|meta| meta.0)
+        .expect("active 快照必须在场");
+    // m1 有原生 cacheWrite ¥8；m2 的 CNY 缺 cacheWrite（None）。
+    use multi_agents_manager_lib::database::dao::usage_billing::{
+        replace_native_prices_conn, NativePriceRecord,
+    };
+    replace_native_prices_conn(
+        &mut conn,
+        &snapshot_id,
+        &[
+            NativePriceRecord {
+                provider_id: "openai".to_string(),
+                model_id: "m1".to_string(),
+                normalized_model_id: "m1".to_string(),
+                rates: [
+                    Some(1_000_000_000),
+                    Some(1_000_000_000),
+                    Some(8_000_000_000),
+                    Some(1_000_000_000),
+                ],
+                source_url: "https://example.test/m1.toml".to_string(),
+                fetched_at: 1_000,
+            },
+            NativePriceRecord {
+                provider_id: "openai".to_string(),
+                model_id: "m2".to_string(),
+                normalized_model_id: "m2".to_string(),
+                rates: [
+                    Some(1_000_000_000),
+                    Some(1_000_000_000),
+                    None,
+                    Some(1_000_000_000),
+                ],
+                source_url: "https://example.test/m2.toml".to_string(),
+                fetched_at: 1_000,
+            },
+        ],
+    )
+    .unwrap();
+
+    let grouped = grouped_costs_with_conn(
+        &conn,
+        &range(UsageRangePreset::Last7d),
+        DistributionGroup::Project,
+        now_ms(),
+        None,
+    )
+    .unwrap();
+    assert_eq!(grouped.groups.len(), 1, "同项目聚成父组");
+    let group = &grouped.groups[0];
+    assert_eq!(group.token_usage, 2);
+    // USD：两个 cacheWrite token 都有价。
+    assert_eq!(group.priced_tokens, 2);
+    assert_eq!(group.unpriced_tokens, 0);
+    assert_eq!(group.status, CostStatus::Priced);
+    assert_eq!(group.coverage_rate, Some(1.0));
+    assert_eq!(group.estimated_usd.as_deref(), Some("0.000002"));
+    assert!(!group.usd_converted);
+    // CNY：只有一个 cacheWrite token 有原生价。
+    assert_eq!(group.priced_tokens_cny, 1);
+    assert_eq!(group.unpriced_tokens_cny, 1);
+    assert_eq!(group.status_cny, CostStatus::Partial);
+    assert_eq!(group.coverage_rate_cny, Some(0.5));
+    assert_eq!(group.estimated_cny.as_deref(), Some("0.000008"));
+    assert!(!group.cny_converted, "CNY 金额来自原生价，不标换算");
+    assert_eq!(group.rows.len(), 2, "明细各自收敛，互不拖挂");
+}
+
+/// review 3（RED 钉子）：明细按实际生效费率/币种来源/分时上下文隔离。
+/// 同项目同模型峰谷各 100 万输入；目录 USD2、原生 CNY8；峰输入覆盖 USD5、
+/// 谷只覆盖输出。明细必须分别保留 CNY36（USD5 换算）与 CNY8（原生），父组 ¥44。
+#[test]
+fn grouped_costs_details_keep_time_slot_rates_and_currency_source() {
+    let mut conn = support::open_ledger_db("cost_group_time_currency_details");
+    // 日表覆盖判定只看天集；明细两行：峰 09、谷 20，各 1M input。
+    add_detail_and_daily_buckets(
+        &conn,
+        "2026-10-16",
+        "2026-10-16T09",
+        "codex",
+        "p-a",
+        "openai",
+        "m",
+        1_000_000,
+        0,
+        0,
+        0,
+        1_000_000,
+    );
+    conn.execute(
+        "INSERT INTO usage_detail
+         (source_id, session_id, project_key, hour_key, day_key, model, provider,
+          provider_kind, input_fresh, cache_read, cache_write, output,
+          request_total, requests, user_est, first_seen_at, updated_at)
+         VALUES ('codex', 's1', 'p-a', '2026-10-16T20', '2026-10-16', 'm', 'openai', 'measured',
+                 1000000, 0, 0, 0, 1000000, 1, NULL, 0, 0)",
+        [],
+    )
+    .unwrap();
+    put_pricing(
+        &conn,
+        &catalog(json!({
+            "m": {
+                "id": "m",
+                "cost": {"input": 2, "output": 1},
+                "modalities": {"input": ["text"], "output": ["text"]}
+            }
+        })),
+        1_000,
+    );
+    let snapshot_id =
+        multi_agents_manager_lib::database::dao::usage_billing::load_active_snapshot_meta_conn(
+            &conn,
+        )
+        .unwrap()
+        .map(|meta| meta.0)
+        .expect("active 快照必须在场");
+    put_native(
+        &mut conn,
+        &snapshot_id,
+        "openai",
+        "m",
+        [Some(8_000_000_000), None, None, Some(8_000_000_000)],
+    );
+    pricing::set_override_with_conn(
+        &mut conn,
+        &timed_override_request(
+            "m",
+            "5",
+            None,
+            None,
+            Some("1"),
+            TimePriceTimezone::Local,
+            &[("09:00", "12:00")],
+        ),
+        now_ms(),
+    )
+    .unwrap();
+
+    let grouped = grouped_costs_with_conn(
+        &conn,
+        &range(UsageRangePreset::Last7d),
+        DistributionGroup::Project,
+        now_ms(),
+        None,
+    )
+    .unwrap();
+    assert_eq!(grouped.groups.len(), 1);
+    let group = &grouped.groups[0];
+    assert_eq!(group.token_usage, 2_000_000);
+    assert_eq!(group.estimated_usd.as_deref(), Some("7"), "峰 $5 + 谷 $2");
+    assert_eq!(group.estimated_cny.as_deref(), Some("44"), "峰 ¥36 + 谷 ¥8");
+    assert!(group.cny_converted, "父组含换算分量");
+    assert_eq!(group.rows.len(), 2, "峰谷必须各自保留一条明细");
+    let mut peak = None;
+    let mut offpeak = None;
+    for row in &group.rows {
+        let breakdown = row.time_breakdown.as_ref().expect("分时明细必须有分布");
+        if breakdown.peak_tokens == 1_000_000 {
+            peak = Some(row);
+        } else if breakdown.offpeak_tokens == 1_000_000 {
+            offpeak = Some(row);
+        }
+    }
+    let peak = peak.expect("峰时明细缺失");
+    assert_eq!(peak.estimated_usd.as_deref(), Some("5"));
+    assert_eq!(peak.estimated_cny.as_deref(), Some("36"));
+    assert!(
+        peak.cny_converted,
+        "峰输入 USD5 换算成 CNY 必须标 converted"
+    );
+    let peak_input = peak.components.input.as_ref().expect("峰 input 可价");
+    assert_eq!(peak_input.unit_cny_per_million.as_deref(), Some("36"));
+    assert!(peak_input.cny_converted);
+    let offpeak = offpeak.expect("谷时明细缺失");
+    assert_eq!(offpeak.estimated_usd.as_deref(), Some("2"));
+    assert_eq!(offpeak.estimated_cny.as_deref(), Some("8"));
+    let offpeak_input = offpeak.components.input.as_ref().expect("谷 input 可价");
+    assert_eq!(
+        offpeak_input.unit_cny_per_million.as_deref(),
+        Some("8"),
+        "谷回退目录原生人民币价"
+    );
+    assert!(!offpeak_input.cny_converted, "原生人民币分量不得标换算");
+}
+
+/// review 4：金额字符串按 10^-15 精确解析（非整额夹具）。1 token × 1e-9 USD/M
+/// = 1e-15 USD；四维金额都必须精确等于该定点值。
+#[test]
+fn grouped_costs_amounts_are_exact_at_10e_15_scale() {
+    let conn = support::open_ledger_db("cost_group_exact_fixed_point");
+    add_detail_and_daily_buckets(
+        &conn,
+        "2026-10-17",
+        "2026-10-17T10",
+        "codex",
+        "p-a",
+        "openai",
+        "m",
+        1,
+        0,
+        0,
+        0,
+        1,
+    );
+    // 费率必须是 JSON 数字字面量（字符串会被目录视为脏数据）；这里直接写原始
+    // 十进制文本，避开 f64 序列化噪声。
+    put_pricing(
+        &conn,
+        r#"{"openai":{"id":"openai","name":"OpenAI","models":{"m":{"id":"m","cost":{"input":0.000000001},"modalities":{"input":["text"],"output":["text"]}}}}}"#,
+        1_000,
+    );
+    let grouped = grouped_costs_with_conn(
+        &conn,
+        &range(UsageRangePreset::Last7d),
+        DistributionGroup::Project,
+        now_ms(),
+        None,
+    )
+    .unwrap();
+    let amount = grouped.groups[0].estimated_usd.clone().unwrap();
+    assert_eq!(amount, "0.000000000000001", "1e-15 USD 必须逐位保留");
+    assert_eq!(parse_scaled_amount(&amount), 1);
+}
+
+/// review fix 1：旧共享累加器**不得**让 Provider 优先改写首行种类。
+/// 10/15 先到的是 Alpha→Zulu 别名行，10/16 才是原生 Zulu；两者同工具/模型合入
+/// `provider:Zulu`。旧 JSON/CSV 的首行证据种类必须保留 `alias`；
+/// 新四维父组仍按「组内存在真实同名 provider」定调 `provider`（仅新父组优先）。
+/// 已有「原生先到」用例（p-z 原生与 p-a 别名）继续锁 provider。
+#[test]
+fn legacy_first_row_alias_kind_is_not_rewritten_by_later_native_provider() {
+    let conn = support::open_ledger_db("cost_legacy_alias_first_kind");
+    // 10/15：原始 provider Alpha，别名 Alpha→Zulu（Alias，key provider:Zulu）。
+    add_detail_and_daily_buckets(
+        &conn,
+        "2026-10-15",
+        "2026-10-15T10",
+        "codex",
+        "p-a",
+        "Alpha",
+        "m",
+        10,
+        0,
+        0,
+        0,
+        10,
+    );
+    // 10/16：原生 provider Zulu（Provider，同 key provider:Zulu）。
+    add_detail_and_daily_buckets(
+        &conn,
+        "2026-10-16",
+        "2026-10-16T10",
+        "codex",
+        "p-b",
+        "Zulu",
+        "m",
+        10,
+        0,
+        0,
+        0,
+        10,
+    );
+    conn.execute(
+        "INSERT INTO usage_provider_alias
+         (id, kind, provider_raw, source_id, model_id, display_name, created_at, updated_at)
+         VALUES ('a1', 'provider', 'Alpha', NULL, NULL, 'Zulu', 0, 0)",
+        [],
+    )
+    .unwrap();
+    put_pricing(
+        &conn,
+        &catalog(json!({"m": flat_one_dollar_model("m")})),
+        1_000,
+    );
+
+    // 旧 JSON：别名行先到 ⇒ channelKind 必须保持 alias（不得被后到原生改写成 provider）。
+    let legacy = costs_with_conn(&conn, &range(UsageRangePreset::Last7d), now_ms(), None).unwrap();
+    assert_eq!(legacy.rows.len(), 1, "同显示渠道合行");
+    let value = serde_json::to_value(&legacy).unwrap();
+    assert_eq!(value["rows"][0]["channelKey"], json!("provider:Zulu"));
+    assert_eq!(
+        value["rows"][0]["channelKind"],
+        json!("alias"),
+        "旧首行证据种类必须保留 alias"
+    );
+    let csv = cost_csv_with_conn(&conn, &range(UsageRangePreset::Last7d), now_ms()).unwrap();
+    let records = csv_records(&csv);
+    assert_eq!(records[1][17], "provider:Zulu");
+    assert_eq!(
+        records[1][18], "alias",
+        "旧 CSV channel_kind 不得翻成 provider"
+    );
+    assert_eq!(records[1][19], "Zulu");
+
+    // 新四维父组：组内存在真实同名 provider ⇒ provider（仅新父组允许优先）。
+    let grouped = grouped_costs_with_conn(
+        &conn,
+        &range(UsageRangePreset::Last7d),
+        DistributionGroup::BillingProfile,
+        now_ms(),
+        None,
+    )
+    .unwrap();
+    assert_eq!(grouped.groups.len(), 1);
+    assert_eq!(
+        grouped.groups[0].channel_key.as_deref(),
+        Some("provider:Zulu")
+    );
+    assert_eq!(grouped.groups[0].channel_kind, Some(ChannelKind::Provider));
+}
+
+/// review fix 2：明细隔离键必须包含已解析渠道身份（channel key + 绑定 profile）。
+/// 同项目、同 codex/openai/m 两天各 100 万输入（$1/M）；10/16 本地午夜绑定 A→B。
+/// 工具/项目父组 $2，但子行必须按 A、B 各 $1 独立保留，不能合成一条 $2 明细。
+#[test]
+fn grouped_detail_key_separates_binding_profiles_with_identical_prices() {
+    let conn = support::open_ledger_db("cost_group_detail_binding_split");
+    add_detail_and_daily_buckets(
+        &conn,
+        "2026-10-15",
+        "2026-10-15T10",
+        "codex",
+        "p-a",
+        "openai",
+        "m",
+        1_000_000,
+        0,
+        0,
+        0,
+        1_000_000,
+    );
+    add_detail_and_daily_buckets(
+        &conn,
+        "2026-10-16",
+        "2026-10-16T10",
+        "codex",
+        "p-a",
+        "openai",
+        "m",
+        1_000_000,
+        0,
+        0,
+        0,
+        1_000_000,
+    );
+    put_config(
+        &conn,
+        json!([profile("A", "Profile A"), profile("B", "Profile B")]),
+        json!([
+            {
+                "id": "r-a",
+                "identity": {"sourceId": "codex", "observedProvider": "openai", "modelId": "m"},
+                "match": "exact",
+                "billingProfileId": "A",
+                "effectiveFrom": 0,
+                "effectiveTo": local_ms(2026, 10, 16, 0, 0),
+                "mixed": false
+            },
+            {
+                "id": "r-b",
+                "identity": {"sourceId": "codex", "observedProvider": "openai", "modelId": "m"},
+                "match": "exact",
+                "billingProfileId": "B",
+                "effectiveFrom": local_ms(2026, 10, 16, 0, 0),
+                "effectiveTo": null,
+                "mixed": false
+            }
+        ]),
+        json!([]),
+    );
+    put_pricing(
+        &conn,
+        &catalog(json!({"m": flat_one_dollar_model("m")})),
+        1_000,
+    );
+
+    // 工具维：父组 $2（两天合计），子行按绑定 A/B 各 $1。
+    for group_by in [DistributionGroup::Tool, DistributionGroup::Project] {
+        let grouped = grouped_costs_with_conn(
+            &conn,
+            &range(UsageRangePreset::Last7d),
+            group_by,
+            now_ms(),
+            None,
+        )
+        .unwrap();
+        assert_eq!(grouped.groups.len(), 1, "{group_by:?} 父组按工具/项目合并");
+        let group = &grouped.groups[0];
+        assert_eq!(group.token_usage, 2_000_000);
+        assert_eq!(group.estimated_usd.as_deref(), Some("2"));
+        assert_eq!(group.rows.len(), 2, "{group_by:?} 绑定 A/B 明细不得合并");
+        let mut details: Vec<(Option<String>, String, i64)> = group
+            .rows
+            .iter()
+            .map(|row| {
+                (
+                    row.billing_profile_id.clone(),
+                    row.estimated_usd.clone().unwrap_or_default(),
+                    row.token_usage,
+                )
+            })
+            .collect();
+        details.sort();
+        assert_eq!(
+            details,
+            vec![
+                (Some("A".to_string()), "1".to_string(), 1_000_000),
+                (Some("B".to_string()), "1".to_string(), 1_000_000),
+            ],
+            "{group_by:?} 子行必须按绑定 A/B 各 $1 独立"
+        );
+        for row in &group.rows {
+            assert_eq!(
+                row.channel_key,
+                if row.billing_profile_id.as_deref() == Some("A") {
+                    "bp:A"
+                } else {
+                    "bp:B"
+                },
+                "明细渠道键保留各自绑定"
+            );
+        }
+    }
+
+    // 旧查询同样按绑定分行（旧 row_key 已含 channel key），金额各 $1。
+    let legacy = costs_with_conn(&conn, &range(UsageRangePreset::Last7d), now_ms(), None).unwrap();
+    assert_eq!(legacy.rows.len(), 2);
+    assert!(legacy
+        .rows
+        .iter()
+        .all(|row| row.estimated_usd.as_deref() == Some("1")));
+}
+
+// ── Task 3：费用时序投影（本地只读，按展示桶复用四维计价单元）─────────────────
+
+/// 费用时序专用明细行：四桶齐全（`request_total = fresh+read+write`），
+/// 且带记录级项目键，供 Detail 投影逐条计价。
+#[allow(clippy::too_many_arguments)]
+fn add_trend_detail(
+    conn: &Connection,
+    hour: &str,
+    day: &str,
+    source: &str,
+    project: &str,
+    provider: &str,
+    model: &str,
+    fresh: i64,
+    read: i64,
+    write: i64,
+    output: i64,
+) {
+    let request_total = fresh + read + write;
+    conn.execute(
+        "INSERT INTO usage_detail
+         (source_id, session_id, project_key, hour_key, day_key, model, provider,
+          provider_kind, input_fresh, cache_read, cache_write, output,
+          request_total, requests, user_est, first_seen_at, updated_at)
+         VALUES (?1, 's1', ?2, ?3, ?4, ?5, ?6, 'measured', ?7, ?8, ?9, ?10, ?11, 1, NULL, 0, 0)",
+        params![
+            source, project, hour, day, model, provider, fresh, read, write, output, request_total
+        ],
+    )
+    .unwrap();
+}
+
+fn trend_of<'a>(trend: &'a UsageCostTrend, bucket: &str, series: Option<&str>) -> &'a CostTrendValue {
+    match series {
+        None => &trend
+            .buckets
+            .iter()
+            .find(|b| b.key == bucket)
+            .unwrap_or_else(|| panic!("缺少桶 {bucket}"))
+            .total,
+        Some(key) => {
+            let group = trend
+                .series
+                .iter()
+                .find(|s| s.key == key)
+                .unwrap_or_else(|| panic!("缺少组 {key}：{:?}", trend.series.iter().map(|s| &s.key).collect::<Vec<_>>()));
+            let idx = trend.buckets.iter().position(|b| b.key == bucket).unwrap();
+            &group.values[idx]
+        }
+    }
+}
+
+/// 近 5 个完整小时 + 今天到当前小时：桶键、空位、金额都按小时投影；
+/// 当前小时（12 点）只在 Today 出现，Last5h 不含它。定点金额与四维分组同投影。
+#[test]
+fn cost_trend_hours_and_today_buckets() {
+    let conn = support::open_ledger_db("cost_trend_hours");
+    // now = 2026-10-17 12:00 ⇒ Last5h 完整小时 07..11；今天 00..12。
+    add_trend_detail(&conn, "2026-10-17T07", "2026-10-17", "codex", "p-a", "openai", "m", 1_000_000, 0, 0, 0);
+    add_trend_detail(&conn, "2026-10-17T09", "2026-10-17", "codex", "p-a", "openai", "m", 1_000_000, 0, 0, 0);
+    add_trend_detail(&conn, "2026-10-17T11", "2026-10-17", "claude", "p-b", "openai", "m", 2_000_000, 0, 0, 0);
+    add_trend_detail(&conn, "2026-10-17T12", "2026-10-17", "codex", "p-a", "openai", "m", 999_999, 0, 0, 0);
+    put_pricing(&conn, &catalog(json!({
+        "m": {"id": "m", "cost": {"input": 1, "output": 0},
+              "modalities": {"input": ["text"], "output": ["text"]}}
+    })), 1_000);
+
+    let last5 = cost_trend_with_conn(
+        &conn,
+        &range(UsageRangePreset::Last5h),
+        CostTrendView::Total,
+        now_ms(),
+        None,
+    )
+    .unwrap();
+    assert_eq!(last5.view, CostTrendView::Total);
+    assert_eq!(last5.granularity, UsageGranularity::Hour);
+    assert_eq!(last5.pricing_granularity, UsageGranularity::Hour);
+    assert_eq!(last5.state, CostTrendState::HasSamples);
+    assert_eq!(
+        last5.buckets.iter().map(|b| b.key.as_str()).collect::<Vec<_>>(),
+        vec!["2026-10-17T07", "2026-10-17T08", "2026-10-17T09", "2026-10-17T10", "2026-10-17T11"]
+    );
+    assert_eq!(last5.series.len(), 0, "total 视图无系列");
+    assert_eq!(trend_of(&last5, "2026-10-17T07", None).usd.amount.as_deref(), Some("1"));
+    assert_eq!(trend_of(&last5, "2026-10-17T08", None).token_usage, 0);
+    assert!(!trend_of(&last5, "2026-10-17T08", None).has_samples);
+    assert_eq!(trend_of(&last5, "2026-10-17T08", None).usd.amount, None, "空位不得造已估零");
+    assert_eq!(last5.total.usd.amount.as_deref(), Some("4"), "1+1+2 百万 × $1/M");
+    assert_eq!(parse_scaled_amount(last5.total.usd.amount.as_deref().unwrap()), 4_000_000_000_000_000);
+
+    let today = cost_trend_with_conn(
+        &conn,
+        &range(UsageRangePreset::Today),
+        CostTrendView::Model,
+        now_ms(),
+        None,
+    )
+    .unwrap();
+    assert_eq!(today.buckets.len(), 13, "00..12 共 13 桶含当前小时");
+    assert_eq!(today.buckets.last().unwrap().key, "2026-10-17T12");
+    assert_eq!(trend_of(&today, "2026-10-17T12", None).usd.amount.as_deref(), Some("0.999999"));
+    assert_eq!(today.total.usd.amount.as_deref(), Some("4.999999"), "含当前小时");
+}
+
+/// 跨午夜 / 重复本地小时键只算一次：重复键不假拆两小时、不重复计价。
+#[test]
+fn cost_trend_duplicate_hour_keys_count_once() {
+    let conn = support::open_ledger_db("cost_trend_dup_hour");
+    // 同桶两行 + 一条重复 hour_key 行（模拟 DST 回拨账本合并前形态）。
+    add_trend_detail(&conn, "2026-10-17T07", "2026-10-17", "codex", "p-a", "openai", "m", 500_000, 0, 0, 0);
+    add_trend_detail(&conn, "2026-10-17T07", "2026-10-17", "codex", "p-b", "openai", "m", 500_000, 0, 0, 0);
+    add_trend_detail(&conn, "2026-10-17T09", "2026-10-17", "codex", "p-a", "openai", "m", 1_000_000, 0, 0, 0);
+    put_pricing(&conn, &catalog(json!({
+        "m": {"id": "m", "cost": {"input": 1, "output": 0},
+              "modalities": {"input": ["text"], "output": ["text"]}}
+    })), 1_000);
+
+    // 临时让 resolved 桶键含重复：用自定义 Window 无法制造，改直接插入一行同 hour_key
+    // 让账本层先合并；断言桶键唯一且金额不翻倍。
+    let trend = cost_trend_with_conn(
+        &conn,
+        &range(UsageRangePreset::Last5h),
+        CostTrendView::Total,
+        now_ms(),
+        None,
+    )
+    .unwrap();
+    let keys: Vec<&str> = trend.buckets.iter().map(|b| b.key.as_str()).collect();
+    let mut unique = keys.clone();
+    unique.dedup();
+    assert_eq!(keys, unique, "桶键必须唯一");
+    assert_eq!(trend_of(&trend, "2026-10-17T07", None).usd.amount.as_deref(), Some("1"), "同桶两行合计 1M 只算一次");
+    assert_eq!(trend.total.usd.amount.as_deref(), Some("2"));
+}
+
+/// 日档 Detail 有/无分时规则与 Daily 整窗回退：按日投影且不拿日价反推小时。
+#[test]
+fn cost_trend_day_detail_daily_fallback_and_dsh() {
+    let conn = support::open_ledger_db("cost_trend_day_provenance");
+    for day in ["2026-10-16", "2026-10-17"] {
+        add_daily_row_in_project(&conn, day, "codex", "p-a", "openai", "m", 1_000_000, 0);
+        add_detail_row_in_project(&conn, day, "codex", "p-a", "openai", "m", 1_000_000, 0);
+    }
+    put_pricing(&conn, &catalog(json!({
+        "m": {"id": "m", "cost": {"input": 1, "output": 0},
+              "modalities": {"input": ["text"], "output": ["text"]}}
+    })), 1_000);
+    let r7 = range(UsageRangePreset::Last7d);
+
+    let detail = cost_trend_with_conn(&conn, &r7, CostTrendView::Model, now_ms(), None).unwrap();
+    assert_eq!(detail.granularity, UsageGranularity::Day);
+    assert_eq!(detail.buckets.len(), 7);
+    assert_eq!(detail.buckets.last().unwrap().key, "2026-10-17");
+    assert_eq!(trend_of(&detail, "2026-10-16", None).usd.amount.as_deref(), Some("1"));
+    assert_eq!(trend_of(&detail, "2026-10-17", None).usd.amount.as_deref(), Some("1"));
+    assert_eq!(detail.total.usd.amount.as_deref(), Some("2"));
+
+    // 任一有数日缺明细 ⇒ 整窗 Daily 回退（不按日混用）。
+    conn.execute("DELETE FROM usage_detail WHERE day_key = '2026-10-16'", []).unwrap();
+    let fallback = cost_trend_with_conn(&conn, &r7, CostTrendView::Model, now_ms(), None).unwrap();
+    assert_eq!(fallback.total.usd.amount.as_deref(), Some("2"), "日表全量仍可估");
+}
+
+/// 分时规则：明细覆盖完整 ⇒ 计价粒度小时但展示按日；dsh 日档 output-only。
+#[test]
+fn cost_trend_time_rule_daily_display_and_dsh_output_only() {
+    let mut conn = support::open_ledger_db("cost_trend_time_rule");
+    // 2026-10-16 是工作日，分时窗口才生效（周末窗口不判高峰）。
+    for hour in ["09", "11", "14", "17"] {
+        add_detail_buckets(&conn, &format!("2026-10-16T{hour}"), "codex", "deepseek", "deepseek-chat", 1_000_000, 0, 0, 0);
+    }
+    for hour in ["08", "12", "18", "23"] {
+        add_detail_buckets(&conn, &format!("2026-10-16T{hour}"), "codex", "deepseek", "deepseek-chat", 1_000_000, 0, 0, 0);
+    }
+    pricing::set_override_with_conn(
+        &mut conn,
+        &timed_override_request(
+            "deepseek-chat", "5", None, Some("2"), None,
+            TimePriceTimezone::Local, &[("09:00", "12:00"), ("14:00", "18:00")],
+        ),
+        now_ms(),
+    )
+    .unwrap();
+    let trend = cost_trend_with_conn(&conn, &range(UsageRangePreset::Last7d), CostTrendView::Total, now_ms(), None).unwrap();
+    assert_eq!(trend.granularity, UsageGranularity::Day, "展示按日");
+    assert_eq!(trend.pricing_granularity, UsageGranularity::Hour, "分时按小时计价");
+    assert_eq!(trend.total.usd.amount.as_deref(), Some("28"), "4M×5 + 4M×2 = 28 / 1e6");
+
+    // dsh 日档缺明细 ⇒ 整窗 Daily 回退，只有 output 可计价。
+    let conn2 = support::open_ledger_db("cost_trend_dsh_day");
+    conn2.execute(
+        "INSERT INTO usage_daily
+         (day_key, source_id, project_key, provider, provider_kind, model,
+          input_fresh, cache_read, cache_write, output, request_total, requests, user_est, updated_at)
+         VALUES ('2026-10-17','dsh','','','measured','m', 10, 5, 2, 30, 17, 1, NULL, 0)",
+        [],
+    ).unwrap();
+    put_pricing(&conn2, &catalog(json!({
+        "m": {"id": "m", "cost": {"input": 2, "cache_read": 1, "cache_write": 3, "output": 10},
+              "modalities": {"input": ["text"], "output": ["text"]}}
+    })), 1_000);
+    let dsh = cost_trend_with_conn(&conn2, &range(UsageRangePreset::Last7d), CostTrendView::Total, now_ms(), None).unwrap();
+    assert_eq!(dsh.total.usd.amount.as_deref(), Some("0.0003"), "30 output × $10/M = $0.0003");
+    assert_eq!(dsh.total.usd.priced_tokens, 30);
+    assert_eq!(dsh.total.usd.status, CostStatus::Partial, "input/cache 不可证 ⇒ partial");
+}
+
+/// 无有效小时（全为 dsh 日键补录）/ 空表 / 关闭 / 无目录但有效覆盖价：
+/// 不虚构金额；关闭态不带桶；无目录价仍有可证 Token 与覆盖分子。
+#[test]
+fn cost_trend_empty_closed_and_no_catalog() {
+    let conn = support::open_ledger_db("cost_trend_empty");
+    let empty = cost_trend_with_conn(&conn, &range(UsageRangePreset::Last5h), CostTrendView::BillingProfile, now_ms(), None).unwrap();
+    assert_eq!(empty.state, CostTrendState::Empty);
+    assert_eq!(empty.buckets.len(), 5, "空窗仍带桶骨架");
+    assert!(empty.buckets.iter().all(|b| !b.total.has_samples && b.total.usd.amount.is_none()));
+    assert_eq!(empty.total.token_usage, 0);
+
+    // 全 dsh 日键补录不属于任何小时桶（窗口取数已过滤），不虚构小时金额。
+    conn.execute(
+        "INSERT INTO usage_detail
+         (source_id, session_id, project_key, hour_key, day_key, model, provider,
+          provider_kind, input_fresh, cache_read, cache_write, output,
+          request_total, requests, user_est, first_seen_at, updated_at)
+         VALUES ('dsh','s1','','2026-10-17','2026-10-17','m','','measured',10,0,0,30,10,1,NULL,0,0)",
+        [],
+    ).unwrap();
+    let dsh_hour = cost_trend_with_conn(&conn, &range(UsageRangePreset::Last5h), CostTrendView::Total, now_ms(), None).unwrap();
+    assert_eq!(dsh_hour.total.token_usage, 0, "无有效小时键的行不落任何展示桶");
+    assert_eq!(dsh_hour.total.usd.amount, None, "无有效样本不造零估价");
+
+    // 关闭总开关 ⇒ 空态不带桶。
+    conn.execute(
+        "INSERT OR REPLACE INTO settings (key, value) VALUES ('usage.settings', ?1)",
+        params![serde_json::to_string(&multi_agents_manager_lib::services::usage::model::UsageSettings {
+            enabled: false,
+            ..Default::default()
+        }).unwrap()],
+    ).unwrap();
+    let closed = cost_trend_with_conn(&conn, &range(UsageRangePreset::Last7d), CostTrendView::Total, now_ms(), None).unwrap();
+    assert_eq!(closed.state, CostTrendState::Closed);
+    assert!(closed.buckets.is_empty());
+
+    // 无目录快照但有有效小时明细：仍有样本与 Token，金额 null、状态 unpriced。
+    let conn2 = support::open_ledger_db("cost_trend_no_catalog");
+    add_trend_detail(&conn2, "2026-10-17T07", "2026-10-17", "codex", "p-a", "openai", "m", 1_000, 0, 0, 0);
+    let no_catalog = cost_trend_with_conn(&conn2, &range(UsageRangePreset::Last5h), CostTrendView::Model, now_ms(), None).unwrap();
+    assert_eq!(no_catalog.state, CostTrendState::HasSamples);
+    assert_eq!(no_catalog.total.usd.amount, None);
+    assert_eq!(no_catalog.total.usd.status, CostStatus::Unpriced);
+    assert_eq!(no_catalog.total.token_usage, 1_000);
+}
+
+/// 固定同一快照：图全桶/各组与表全集按币种定点金额和可比覆盖逐项对账；
+/// 币种独立（USD 全价 / CNY 缺分量、原生与换算并存）、异工具异价、缺价与免费分开。
+#[test]
+fn cost_trend_reconciles_grouped_costs_across_currencies() {
+    let mut conn = support::open_ledger_db("cost_trend_reconcile");
+    seed_identity_split_fixture(&conn); // codex/m $1 + claude/m $6 + mystery 缺价
+    let by_model = grouped_costs_with_conn(
+        &conn, &range(UsageRangePreset::Last7d), DistributionGroup::Model, now_ms(), None,
+    ).unwrap();
+    let trend = cost_trend_with_conn(
+        &conn, &range(UsageRangePreset::Last7d), CostTrendView::Model, now_ms(), None,
+    ).unwrap();
+
+    // 每组的定点金额 = 表对应组；全集 = 各组之和（不用展示串累加）。
+    let mut sum_usd = 0i128;
+    let mut sum_cny = 0i128;
+    for series in &trend.series {
+        let table = group_of(&by_model, &series.key);
+        assert_eq!(series.total.usd.amount, table.estimated_usd, "组 {} USD", series.key);
+        assert_eq!(series.total.cny.amount, table.estimated_cny, "组 {} CNY", series.key);
+        assert_eq!(series.total.usd.priced_tokens, table.priced_tokens);
+        assert_eq!(series.total.usd.coverage_rate, table.coverage_rate);
+        assert_eq!(series.total.cny.priced_tokens, table.priced_tokens_cny);
+        if let Some(amount) = series.total.usd.amount.as_deref() {
+            sum_usd += parse_scaled_amount(amount);
+        }
+        if let Some(amount) = series.total.cny.amount.as_deref() {
+            sum_cny += parse_scaled_amount(amount);
+        }
+        // 图组累加 = 组全集。
+        let mut bucket_usd = 0i128;
+        for value in &series.values {
+            if let Some(amount) = value.usd.amount.as_deref() {
+                bucket_usd += parse_scaled_amount(amount);
+            }
+        }
+        assert_eq!(
+            Some(bucket_usd),
+            series.total.usd.amount.as_deref().map(parse_scaled_amount).or(Some(0)),
+            "图桶累加 = 组全集（全缺价组累加为 0 且组金额为 null）"
+        );
+        assert_eq!(
+            series.values.iter().map(|v| v.usd.priced_tokens).sum::<i64>(),
+            series.total.usd.priced_tokens,
+            "图桶已计价 Token = 组全集"
+        );
+    }
+    assert_eq!(trend.total.usd.amount.as_deref().map(parse_scaled_amount), Some(sum_usd), "全集 = 各组之和");
+    assert_eq!(trend.total.cny.amount.as_deref().map(parse_scaled_amount), Some(sum_cny));
+    assert_eq!(trend.total.usd.amount.as_deref(), Some("7"));
+    assert_eq!(trend.total.usd.priced_tokens, 3_000_000);
+    assert_eq!(trend.total.usd.unpriced_tokens, 500_000);
+    assert!(trend.series.iter().any(|s| s.total.usd.status == CostStatus::Unpriced && s.total.usd.amount.is_none()), "缺价 ≠ 免费");
+
+    // CNY 独立：为 claude/m 注入原生人民币价，USD 仍是 $6，CNY 变 ¥12，converted 不串。
+    let snapshot = multi_agents_manager_lib::database::dao::usage_billing::load_active_snapshot_meta_conn(&conn).unwrap().unwrap().0;
+    put_native(&mut conn, &snapshot, "openai", "expensive", [Some(12_000_000_000), None, None, None]);
+    let cny_trend = cost_trend_with_conn(&conn, &range(UsageRangePreset::Last7d), CostTrendView::Total, now_ms(), None).unwrap();
+    assert!(cny_trend.total.cny.amount.is_some());
+    assert!(!cny_trend.total.usd.converted, "USD 不因 CNY 原生价改换算标记");
+    assert!(cny_trend.total.cny.converted, "CNY 原生价不标换算");
+
+    // 免费（`0` 价）与缺价（`null`）分开。
+    let mut conn2 = support::open_ledger_db("cost_trend_free");
+    add_daily(&conn2, "2026-10-17", "codex", "openai", "measured", "free", 500);
+    conn2.execute(
+        "INSERT INTO usage_detail
+         (source_id, session_id, project_key, hour_key, day_key, model, provider,
+          provider_kind, input_fresh, cache_read, cache_write, output,
+          request_total, requests, user_est, first_seen_at, updated_at)
+         VALUES ('codex','s1','','2026-10-17T10','2026-10-17','free','openai','measured',500,0,0,0,500,1,NULL,0,0)",
+        [],
+    ).unwrap();
+    // 显式手动零价（目录全零会被自动匹配跳过，不能冒充已定价证据）。
+    pricing::set_override_with_conn(
+        &mut conn2,
+        &PriceOverrideRequest {
+            normalized_model_id: "free".to_string(),
+            currency: PriceCurrency::Usd,
+            input: Some("0".to_string()),
+            cache_read: None,
+            cache_write: None,
+            output: Some("0".to_string()),
+            time_rule: None,
+        },
+        now_ms(),
+    )
+    .unwrap();
+    let free = cost_trend_with_conn(&conn2, &range(UsageRangePreset::Last7d), CostTrendView::Total, now_ms(), None).unwrap();
+    assert_eq!(free.total.usd.amount.as_deref(), Some("0"), "真实零价必须是 \"0\"");
+    assert_eq!(free.total.usd.status, CostStatus::Priced);
+}
+
+/// 10^-15 精度与净更正不得造负估价；分时跨日相加不丢定点。
+#[test]
+fn cost_trend_fixed_point_and_corrections() {
+    let conn = support::open_ledger_db("cost_trend_fixed_point");
+    // input=0.000000001/M，1 token ⇒ 1e-15 USD。
+    add_trend_detail(&conn, "2026-10-17T07", "2026-10-17", "codex", "p-a", "openai", "m", 1, 0, 0, 0);
+    put_pricing(&conn, r#"{"openai":{"id":"openai","name":"OpenAI","models":{"m":{"id":"m","cost":{"input":0.000000001},"modalities":{"input":["text"],"output":["text"]}}}}}"#, 1_000);
+    let trend = cost_trend_with_conn(&conn, &range(UsageRangePreset::Last5h), CostTrendView::Total, now_ms(), None).unwrap();
+    assert_eq!(trend.total.usd.amount.as_deref(), Some("0.000000000000001"));
+    assert_eq!(parse_scaled_amount(trend.total.usd.amount.as_deref().unwrap()), 1);
+
+    // 负 output 更正行：estimate_components 拒绝负分量，整行降级为不可估，不造负金额。
+    let conn2 = support::open_ledger_db("cost_trend_negative_correction");
+    conn2.execute(
+        "INSERT INTO usage_detail
+         (source_id, session_id, project_key, hour_key, day_key, model, provider,
+          provider_kind, input_fresh, cache_read, cache_write, output,
+          request_total, requests, user_est, first_seen_at, updated_at)
+         VALUES ('codex','s1','','2026-10-17T07','2026-10-17','m','openai','measured',100,0,0,-50,100,1,NULL,0,0)",
+        [],
+    ).unwrap();
+    put_pricing(&conn2, &catalog(json!({
+        "m": {"id": "m", "cost": {"input": 1, "output": 10},
+              "modalities": {"input": ["text"], "output": ["text"]}}
+    })), 1_000);
+    let corrected = cost_trend_with_conn(&conn2, &range(UsageRangePreset::Last5h), CostTrendView::Total, now_ms(), None).unwrap();
+    assert_ne!(corrected.total.usd.amount, Some("-0.0001".to_string()), "不得出现负估价");
+    assert!(corrected.total.usd.amount.is_none(), "负分量整行降级为不可估");
+}
+
+/// 图、表同一快照时 wire 全覆盖：camelCase、无 grand total、组身份结构化且不含路径。
+#[test]
+fn cost_trend_wire_shape_and_projection_contract() {
+    let conn = support::open_ledger_db("cost_trend_wire");
+    seed_identity_split_fixture(&conn);
+    let trend = cost_trend_with_conn(&conn, &range(UsageRangePreset::Last7d), CostTrendView::BillingProfile, now_ms(), None).unwrap();
+    let json = serde_json::to_value(&trend).unwrap();
+    let obj = json.as_object().unwrap();
+    for key in ["view", "granularity", "pricingGranularity", "state", "buckets", "series", "total", "pricing", "fxRate"] {
+        assert!(obj.contains_key(key), "camelCase 字段缺失 {key}");
+    }
+    assert!(!obj.contains_key("grandTotal") && !obj.contains_key("totalUsd"), "不输出全卡总额字段");
+    assert_eq!(obj["view"], "billingProfile");
+    assert!(json.to_string().contains("pricedTokens"));
+    assert_eq!(trend.buckets.len(), 7);
+    assert!(trend.series.iter().all(|s| s.values.len() == trend.buckets.len()));
+    assert!(!json.to_string().contains("p-alpha"), "不输出项目路径/标签");
+}
+
+// ── Task 3 scoped fix：日档降级标记与覆盖可比性 ────────────────────────────────
+
+/// Major 1（RED）：日键补录行（hour_key == day_key）在分时规则下被按低谷价计价，
+/// 必须显式标 `dailyFallback`（低谷是日档假设，不是已知小时）；同额保留四维投影。
+/// 真实小时（峰/谷）不得误标。
+#[test]
+fn cost_trend_day_key_backfill_marks_daily_fallback_but_real_hours_do_not() {
+    let time_rule = || {
+        timed_override_request(
+            "deepseek-chat", "5", None, Some("2"), None,
+            TimePriceTimezone::Local, &[("09:00", "12:00"), ("14:00", "18:00")],
+        )
+    };
+
+    // A) 日键补录：1M × 低谷 $2/M = $2，但低谷是日档假设 ⇒ dailyFallback=true。
+    let mut day_key = support::open_ledger_db("cost_trend_fix_day_key_backfill");
+    add_detail_buckets(&day_key, "2026-10-16", "dsh", "", "deepseek-chat", 1_000_000, 0, 0, 0);
+    pricing::set_override_with_conn(&mut day_key, &time_rule(), now_ms()).unwrap();
+    let backfill = cost_trend_with_conn(
+        &day_key, &range(UsageRangePreset::Last7d), CostTrendView::Total, now_ms(), None,
+    ).unwrap();
+    assert_eq!(backfill.buckets.iter().find(|b| b.key == "2026-10-16").unwrap().total.usd.amount.as_deref(), Some("2"));
+    assert!(backfill.daily_fallback, "日键补录按低谷价必须显式标 dailyFallback（不是已知小时）");
+    assert_eq!(backfill.pricing_granularity, UsageGranularity::Hour);
+
+    // B) 真实高峰小时 09：1M × $5/M = $5，不标降级。
+    let mut peak = support::open_ledger_db("cost_trend_fix_real_peak");
+    add_detail_buckets(&peak, "2026-10-16T09", "codex", "deepseek", "deepseek-chat", 1_000_000, 0, 0, 0);
+    pricing::set_override_with_conn(&mut peak, &time_rule(), now_ms()).unwrap();
+    let peak_trend = cost_trend_with_conn(
+        &peak, &range(UsageRangePreset::Last7d), CostTrendView::Total, now_ms(), None,
+    ).unwrap();
+    assert_eq!(peak_trend.total.usd.amount.as_deref(), Some("5"));
+    assert!(!peak_trend.daily_fallback, "真实高峰小时不得标日档降级");
+
+    // C) 真实低谷小时 08：同样是 $2/M，但有真实小时证据 ⇒ 不标降级。
+    let mut offpeak = support::open_ledger_db("cost_trend_fix_real_offpeak");
+    add_detail_buckets(&offpeak, "2026-10-16T08", "codex", "deepseek", "deepseek-chat", 1_000_000, 0, 0, 0);
+    pricing::set_override_with_conn(&mut offpeak, &time_rule(), now_ms()).unwrap();
+    let offpeak_trend = cost_trend_with_conn(
+        &offpeak, &range(UsageRangePreset::Last7d), CostTrendView::Total, now_ms(), None,
+    ).unwrap();
+    assert_eq!(offpeak_trend.total.usd.amount.as_deref(), Some("2"));
+    assert!(!offpeak_trend.daily_fallback, "真实低谷小时不得标日档降级");
+
+    // D) 小时展示档：日键补录不属于任何小时柱（不伪造小时）。
+    let hour_view = cost_trend_with_conn(
+        &day_key, &range(UsageRangePreset::Last5h), CostTrendView::Total, now_ms(), None,
+    ).unwrap();
+    assert!(hour_view.buckets.iter().all(|b| !b.total.has_samples));
+}
+
+/// Major 2（RED）：净更正使已计价 Token 大于可比总量（100 priced + 输出 -50 ⇒ 净 50）
+/// 时，coverage 必须 null，已估价金额不丢，且状态不能是「unpriced + 有金额」的矛盾。
+#[test]
+fn cost_trend_coverage_incomparable_keeps_amount_and_uses_partial_status() {
+    let conn = support::open_ledger_db("cost_trend_fix_coverage_incomparable");
+    add_trend_detail(&conn, "2026-10-17T07", "2026-10-17", "codex", "p-a", "openai", "m", 100, 0, 0, 0);
+    // 净更正行：output=-50 且 request_total=0 ⇒ token_usage=-50，不产生已计价分量。
+    conn.execute(
+        "INSERT INTO usage_detail
+         (source_id, session_id, project_key, hour_key, day_key, model, provider,
+          provider_kind, input_fresh, cache_read, cache_write, output,
+          request_total, requests, user_est, first_seen_at, updated_at)
+         VALUES ('codex','s-correction','p-a','2026-10-17T07','2026-10-17','m','openai','measured',0,0,0,-50,0,1,NULL,0,0)",
+        [],
+    ).unwrap();
+    put_pricing(&conn, &catalog(json!({
+        "m": {"id": "m", "cost": {"input": 1, "output": 1},
+              "modalities": {"input": ["text"], "output": ["text"]}}
+    })), 1_000);
+
+    let trend = cost_trend_with_conn(
+        &conn, &range(UsageRangePreset::Last5h), CostTrendView::Total, now_ms(), None,
+    ).unwrap();
+    assert_eq!(trend.total.token_usage, 50, "净更正后总量 100-50=50");
+    assert_eq!(trend.total.usd.priced_tokens, 100);
+    assert_eq!(trend.total.usd.amount.as_deref(), Some("0.0001"), "已估金额不丢");
+    assert_eq!(trend.total.usd.coverage_rate, None, "100/50=200% 不可比 ⇒ coverage=null");
+    assert_eq!(trend.total.usd.status, CostStatus::Partial, "有价但覆盖不可证 ⇒ Partial，不是 Unpriced");
+    assert_ne!(trend.total.usd.amount, None);
+}
+
+/// 覆盖空 / 零 / 单币独立：空窗 None+Unpriced；真实免费 "0"+Priced+1.0；
+/// USD 全价而 CNY 无分量时两币各自 status/coverage/amount 不互相借用。
+#[test]
+fn cost_trend_coverage_empty_zero_and_single_currency_independent() {
+    // 空窗
+    let empty = support::open_ledger_db("cost_trend_fix_cov_empty");
+    let empty_trend = cost_trend_with_conn(
+        &empty, &range(UsageRangePreset::Last5h), CostTrendView::Total, now_ms(), None,
+    ).unwrap();
+    assert_eq!(empty_trend.total.usd.coverage_rate, None);
+    assert_eq!(empty_trend.total.usd.status, CostStatus::Unpriced);
+    assert_eq!(empty_trend.total.usd.amount, None);
+
+    // 真实零价（显式手动 0 覆盖）
+    let mut zero = support::open_ledger_db("cost_trend_fix_cov_zero");
+    add_trend_detail(&zero, "2026-10-17T07", "2026-10-17", "codex", "p-a", "openai", "free", 500, 0, 0, 0);
+    pricing::set_override_with_conn(
+        &mut zero,
+        &PriceOverrideRequest {
+            normalized_model_id: "free".to_string(),
+            currency: PriceCurrency::Usd,
+            input: Some("0".to_string()),
+            cache_read: None,
+            cache_write: None,
+            output: Some("0".to_string()),
+            time_rule: None,
+        },
+        now_ms(),
+    ).unwrap();
+    let zero_trend = cost_trend_with_conn(
+        &zero, &range(UsageRangePreset::Last5h), CostTrendView::Total, now_ms(), None,
+    ).unwrap();
+    assert_eq!(zero_trend.total.usd.amount.as_deref(), Some("0"));
+    assert_eq!(zero_trend.total.usd.coverage_rate, Some(1.0));
+    assert_eq!(zero_trend.total.usd.status, CostStatus::Priced);
+
+    // 单币独立：USD 目录全价；原生 CNY 价表全空 ⇒ CNY 无可估分量。
+    let mut one = support::open_ledger_db("cost_trend_fix_cov_single_currency");
+    add_trend_detail(&one, "2026-10-17T07", "2026-10-17", "codex", "p-a", "openai", "m", 1_000, 0, 0, 0);
+    put_pricing(&one, &catalog(json!({
+        "m": {"id": "m", "cost": {"input": 1, "output": 0},
+              "modalities": {"input": ["text"], "output": ["text"]}}
+    })), 1_000);
+    let snapshot = multi_agents_manager_lib::database::dao::usage_billing::load_active_snapshot_meta_conn(&one).unwrap().unwrap().0;
+    // 原生人民币条目只给出 output 价；本行只有 input ⇒ CNY 无可估分量，
+    // 不靠「全 None 条目」（DAO 会跳过）也不改现有换算规则。
+    put_native(&mut one, &snapshot, "openai", "m", [None, None, None, Some(10_000_000_000)]);
+    let one_trend = cost_trend_with_conn(
+        &one, &range(UsageRangePreset::Last5h), CostTrendView::Total, now_ms(), None,
+    ).unwrap();
+    assert_eq!(one_trend.total.usd.amount.as_deref(), Some("0.001"));
+    assert_eq!(one_trend.total.usd.status, CostStatus::Priced);
+    assert_eq!(one_trend.total.cny.amount, None);
+    assert_eq!(one_trend.total.cny.priced_tokens, 0);
+    assert_eq!(one_trend.total.cny.coverage_rate, Some(0.0));
+    assert_eq!(one_trend.total.cny.status, CostStatus::Unpriced);
+    assert!(!one_trend.total.cny.converted, "原生空价表不得标换算");
+}
+
+/// 真实重复小时键 + 跨午夜固定键边界：同桶只算一次、日界不串桶；
+/// 与四维同窗（ChannelKind 原生合并）不丢明细证据。
+#[test]
+fn cost_trend_duplicate_hour_and_cross_midnight_boundary() {
+    let conn = support::open_ledger_db("cost_trend_fix_dup_cross_midnight");
+    // 重复小时键（两行同 hour_key 不同项目）⇒ 同桶一次累加 $2。
+    add_trend_detail(&conn, "2026-10-16T23", "2026-10-16", "codex", "p-a", "openai", "m", 1_000_000, 0, 0, 0);
+    add_trend_detail(&conn, "2026-10-16T23", "2026-10-16", "codex", "p-b", "openai", "m", 1_000_000, 0, 0, 0);
+    // 跨午夜下一小时 ⇒ 落 10-17 日桶 $1。
+    add_trend_detail(&conn, "2026-10-17T00", "2026-10-17", "codex", "p-a", "openai", "m", 1_000_000, 0, 0, 0);
+    put_pricing(&conn, &catalog(json!({
+        "m": {"id": "m", "cost": {"input": 1, "output": 0},
+              "modalities": {"input": ["text"], "output": ["text"]}}
+    })), 1_000);
+
+    let trend = cost_trend_with_conn(
+        &conn, &range(UsageRangePreset::Last7d), CostTrendView::Model, now_ms(), None,
+    ).unwrap();
+    let keys: Vec<&str> = trend.buckets.iter().map(|b| b.key.as_str()).collect();
+    let mut unique = keys.clone();
+    unique.dedup();
+    assert_eq!(keys, unique, "桶键唯一，重复小时键不拆两柱");
+    assert_eq!(trend_of(&trend, "2026-10-16", None).usd.amount.as_deref(), Some("2"));
+    assert_eq!(trend_of(&trend, "2026-10-17", None).usd.amount.as_deref(), Some("1"));
+    assert_eq!(trend.total.usd.amount.as_deref(), Some("3"));
+}
+
+/// 小修：图表组 channelKind 沿用四维父组「别名先到 + 原生 Provider 后到 → Provider」
+/// 的合并规则，不随首行证据漂移；旧 usage_costs/CSV 首行种类仍保持 alias（另有用例锁）。
+#[test]
+fn cost_trend_series_channel_kind_merges_native_provider_like_four_dim() {
+    let conn = support::open_ledger_db("cost_trend_fix_channel_kind_merge");
+    // 别名行（p-a / Zulu→Alpha）先到，原生同名 Provider 行（p-z / Alpha）后到。
+    add_trend_detail(&conn, "2026-10-17T07", "2026-10-17", "codex", "p-a", "Zulu", "m", 1_000, 0, 0, 0);
+    add_trend_detail(&conn, "2026-10-17T08", "2026-10-17", "codex", "p-z", "Alpha", "m", 1_000, 0, 0, 0);
+    conn.execute(
+        "INSERT INTO usage_provider_alias
+         (id, kind, provider_raw, source_id, model_id, display_name, created_at, updated_at)
+         VALUES ('a1', 'provider', 'Zulu', NULL, NULL, 'Alpha', 0, 0)",
+        [],
+    ).unwrap();
+    put_pricing(&conn, &catalog(json!({
+        "m": {"id": "m", "cost": {"input": 1, "output": 0},
+              "modalities": {"input": ["text"], "output": ["text"]}}
+    })), 1_000);
+
+    let trend = cost_trend_with_conn(
+        &conn, &range(UsageRangePreset::Last5h), CostTrendView::BillingProfile, now_ms(), None,
+    ).unwrap();
+    assert_eq!(trend.series.len(), 1, "两行显示渠道合并为一组");
+    assert_eq!(trend.series[0].channel_kind, Some(ChannelKind::Provider), "原生同名 Provider 定调");
 }

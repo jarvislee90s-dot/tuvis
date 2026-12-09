@@ -32,7 +32,7 @@ use multi_agents_manager_lib::services::usage::model::{
 };
 use multi_agents_manager_lib::services::usage::v2::model::{
     AttributionKind, BillingCommit, ChannelKind, ChannelOption, CostComponents, CostRow,
-    CostStatus, DistributionGroup, DistributionRow, IdentityKey, ModelDisplayNameRequest,
+    CostStatus, CostTrendView, DistributionGroup, DistributionRow, IdentityKey, ModelDisplayNameRequest,
     ObservedModelEntry, PriceCurrency, PriceOverrideRequest, PriceOverrideView, PriceRuleKind,
     PricingAutoMatch, PricingBasis, PricingCatalogEntry, PricingCatalogSearch,
     PricingIdentityRequest, PricingQuotePreview, PricingReference, ProviderAliasConfig,
@@ -671,14 +671,14 @@ fn every_test_in_this_file_takes_the_serial_lock() {
         checked += 1;
     }
     assert_eq!(
-        checked, 18,
-        "本文件应有 18 条用例（含本自省用例）；新增用例必须同步持有 serial()"
+        checked, 20,
+        "本文件应有 20 条用例（含本自省用例）；新增用例必须同步持有 serial()"
     );
 }
 
 // ── Task 5：V2 身份/Token IPC ────────────────────────────────────────────────
 
-const V2_COMMAND_NAMES: [&str; 26] = [
+const V2_COMMAND_NAMES: [&str; 29] = [
     "usage_billing_get",
     "usage_billing_preview",
     "usage_billing_commit",
@@ -707,6 +707,11 @@ const V2_COMMAND_NAMES: [&str; 26] = [
     "usage_pricing_catalog_search",
     "usage_pricing_auto_match",
     "usage_pricing_quote_get",
+    // 2026-12-09 用量看板四维 Task 3：分组趋势 / 分组费用
+    "usage_grouped_trend",
+    "usage_grouped_costs",
+    // 2026-12-09 增量 Task 4：费用时序投影
+    "usage_cost_trend",
 ];
 
 /// Task 1 契约：供应商别名 / 渠道选项的 serde 形状逐字冻结。
@@ -1403,12 +1408,12 @@ fn v2_commands_are_registered_and_obey_the_lock_discipline() {
     let command_src = code_only(&prod_only(include_str!("../src/commands/usage_v2.rs")));
     assert_eq!(
         command_src.matches("#[tauri::command").count(),
-        26,
-        "V2 必须有恰好 26 条 `#[tauri::command]`"
+        29,
+        "V2 必须有恰好 29 条 `#[tauri::command]`"
     );
     assert_eq!(
         command_src.matches("spawn_blocking").count(),
-        26,
+        29,
         "每条 V2 命令都必须经 spawn_blocking（命令层不在主线程做阻塞读）"
     );
     for name in V2_COMMAND_NAMES {
@@ -1437,12 +1442,15 @@ fn v2_commands_are_registered_and_obey_the_lock_discipline() {
         "query::identities(",
         "query::trend(",
         "query::distribution(",
+        "query::grouped_trend(",
+        "cost_query::grouped_costs(",
         "pricing::status(",
         "pricing::set_enabled(",
         "pricing::refresh(",
         "pricing::catalog_entries(",
         "cost_query::costs(",
         "cost_query::cost_csv(",
+        "cost_query::cost_trend(",
     ] {
         assert!(
             command_src.contains(call),
@@ -1460,8 +1468,8 @@ fn v2_commands_are_registered_and_obey_the_lock_discipline() {
     }
     assert_eq!(
         lib.matches("commands::usage_v2::").count(),
-        26,
-        "lib.rs 只应登记 26 条 V2 命令（无重复 / 无遗漏）"
+        29,
+        "lib.rs 只应登记 29 条 V2 命令（无重复 / 无遗漏）"
     );
 
     let billing_src = code_only(&prod_only(include_str!(
@@ -1490,6 +1498,7 @@ fn v2_commands_are_registered_and_obey_the_lock_discipline() {
         "pubfntrend(",
         "pubfndistribution(",
         "pubfnchannel_options(",
+        "pubfngrouped_trend(",
     ] {
         assert!(
             query_src.contains(entry),
@@ -1505,6 +1514,7 @@ fn v2_commands_are_registered_and_obey_the_lock_discipline() {
         "trend_with_conn(",
         "distribution_with_conn(",
         "channel_options_with_conn(",
+        "grouped_trend_with_conn(",
     ] {
         assert!(
             query_src.contains(with_conn),
@@ -1626,7 +1636,12 @@ fn v2_commands_are_registered_and_obey_the_lock_discipline() {
     let cost_query_src = code_only(&prod_only(include_str!(
         "../src/services/usage/v2/cost_query.rs"
     )));
-    for entry in ["pubfncosts(", "pubfncost_csv("] {
+    for entry in [
+        "pubfncosts(",
+        "pubfncost_csv(",
+        "pubfngrouped_costs(",
+        "pubfncost_trend(",
+    ] {
         assert!(
             cost_query_src.contains(entry),
             "cost_query 服务生产入口缺失：`{entry}`"
@@ -1635,6 +1650,14 @@ fn v2_commands_are_registered_and_obey_the_lock_discipline() {
     assert!(
         cost_query_src.contains("DB.lock("),
         "cost_query 生产入口必须自己取 DB 锁"
+    );
+    assert!(
+        cost_query_src.contains("grouped_costs_with_conn("),
+        "cost_query 生产入口必须复用 `grouped_costs_with_conn`"
+    );
+    assert!(
+        cost_query_src.contains("cost_trend_with_conn("),
+        "cost_query 费用时序生产入口必须复用 `cost_trend_with_conn`"
     );
 }
 
@@ -2672,4 +2695,534 @@ fn v2_time_price_override_commands_round_trip() {
         "time-roundtrip".to_string(),
     ))
     .expect("清理分时覆盖价必须成功");
+}
+
+/// 2026-12-09 用量看板四维 Task 3：两条新 IPC 真跑（真命令 + 真 spawn_blocking + 真账本）。
+///
+/// 夹具刻意覆盖 Task 3 验收面：六个有效模型组、同名模型异渠道、同渠道异工具、未知模型
+/// 与纯缺价组。断言全部落在 serde 后的 JSON（真实 wire）与**同窗分布对账**上：
+/// * 分组趋势四维逐桶守恒，`buckets/series` 与 `distribution` 的组 key 集合一一对应；
+/// * 分组费用四维 Token 与同窗分布按维守恒，组金额为 null 而不是 0（缺价 ≠ 0）；
+/// * 隐藏/关闭总开关时返回空形状（不造数据），且命令层零采集、零价格刷新。
+#[test]
+fn v2_grouped_commands_round_trip_four_dimensions() {
+    let _g = serial();
+
+    // 其它用例可能关过总开关 / 种过别名与覆盖价：先复位到本用例的基线。
+    tauri::async_runtime::block_on(ipc::usage_set_settings(UsageSettingsPatch {
+        enabled: Some(true),
+        ..UsageSettingsPatch::default()
+    }))
+    .expect("打开总开关必须成功");
+    // 采集轮次计数基线：两条分组命令都不得触发采集。
+    let collect_before = collect::collect_calls();
+    // 价格面：本用例只验证「命令接通 + wire 形状 + 不触发刷新」；定价状态由库内现状决定。
+    let pricing_enabled_before = tauri::async_runtime::block_on(v2ipc::usage_pricing_get())
+        .expect("usage_pricing_get 必须成功")
+        .enabled;
+    {
+        let conn = DB.lock().unwrap_or_else(|e| e.into_inner());
+        // 六个有效模型组 + 未知模型 + 缺价模型；同名模型异渠道（OpenAI 别名与未标注
+        // 直连 provider 同名显示）、同渠道异工具（codex/claude 都走 openai）。
+        conn.execute_batch(
+            "INSERT OR REPLACE INTO usage_daily
+                 (day_key, source_id, project_key, provider, provider_kind, model,
+                  input_fresh, cache_read, cache_write, output, request_total, requests,
+                  user_est, updated_at)
+             VALUES
+                 ('2026-10-15','codex','proj-a','openai','measured','gpt-5',10,0,0,20,30,1,NULL,0),
+                 ('2026-10-15','claude','proj-a','openai','measured','gpt-5',5,0,0,10,15,1,NULL,0),
+                 ('2026-10-15','claude','proj-b','openrouter','measured','claude-sonnet-4-5',8,0,0,16,24,1,NULL,0),
+                 ('2026-10-15','codex','proj-a','','measured','deepseek-v4.1-flash',4,0,0,8,12,1,NULL,0),
+                 ('2026-10-15','zcode','proj-b','zhipu','measured','glm-5.3',6,0,0,12,18,1,NULL,0),
+                 ('2026-10-15','workbuddy','','workbuddy','measured','kimi-k2',2,0,0,4,6,1,NULL,0),
+                 ('2026-10-15','dsh','proj-c','dsh-provider','measured','dsh-glm',3,0,0,6,9,1,NULL,0),
+                 ('2026-10-15','codex','proj-a','openai','measured','',1,0,0,2,3,1,NULL,0),
+                 ('2026-10-15','codex','proj-a','openai','measured','gpt-unpriced',0,0,0,5,5,1,NULL,0);
+             INSERT OR REPLACE INTO usage_detail
+                 (source_id, session_id, project_key, hour_key, day_key, model, provider,
+                  provider_kind, input_fresh, cache_read, cache_write, output, request_total,
+                  requests, user_est, first_seen_at, updated_at)
+             VALUES
+                 ('codex','s1','proj-a','2026-10-15T10','2026-10-15','gpt-5','openai','measured',10,0,0,20,30,1,NULL,0,0),
+                 ('claude','s2','proj-a','2026-10-15T10','2026-10-15','gpt-5','openai','measured',5,0,0,10,15,1,NULL,0,0),
+                 ('claude','s2','proj-b','2026-10-15T11','2026-10-15','claude-sonnet-4-5','openrouter','measured',8,0,0,16,24,1,NULL,0,0),
+                 ('codex','s5','proj-a','2026-10-15T10','2026-10-15','deepseek-v4.1-flash','','measured',4,0,0,8,12,1,NULL,0,0),
+                 ('zcode','s6','proj-b','2026-10-15T11','2026-10-15','glm-5.3','zhipu','measured',6,0,0,12,18,1,NULL,0,0),
+                 ('workbuddy','s3','','2026-10-15T11','2026-10-15','kimi-k2','workbuddy','measured',2,0,0,4,6,1,NULL,0,0),
+                 ('dsh','s7','proj-c','2026-10-15T12','2026-10-15','dsh-glm','dsh-provider','measured',3,0,0,6,9,1,NULL,0,0),
+                 ('codex','s8','proj-a','2026-10-15T10','2026-10-15','','openai','measured',1,0,0,2,3,1,NULL,0,0),
+                 ('codex','s4','proj-a','2026-10-15T12','2026-10-15','gpt-unpriced','openai','measured',0,0,0,5,5,1,NULL,0,0);",
+        )
+        .expect("写入六组夹具必须成功");
+    }
+    // OpenAI 别名（同名模型异渠道的展示面）：规则只改展示，不改账本。
+    let _ = tauri::async_runtime::block_on(v2ipc::usage_provider_alias_upsert(ProviderAliasRule {
+        id: "task3-alias-openai".to_string(),
+        kind: ProviderAliasKind::Provider,
+        provider: Some("openai".to_string()),
+        source_id: None,
+        model_id: None,
+        display_name: "OpenAI".to_string(),
+    }))
+    .expect("别名 upsert 必须成功");
+
+    // ── 分组趋势：四维逐桶守恒 + 与分布按组对账 ──────────────────────────
+    let day_range = UsageRange {
+        preset: UsageRangePreset::Custom,
+        from: Some("2026-10-15".to_string()),
+        to: Some("2026-10-15".to_string()),
+    };
+    for group_by in [
+        DistributionGroup::Model,
+        DistributionGroup::Tool,
+        DistributionGroup::Project,
+        DistributionGroup::BillingProfile,
+    ] {
+        let trend =
+            tauri::async_runtime::block_on(v2ipc::usage_grouped_trend(day_range.clone(), group_by))
+                .expect("usage_grouped_trend 必须成功");
+        let wire = serde_json::to_value(&trend).unwrap();
+        assert_eq!(
+            obj_keys(&wire),
+            vec![
+                "buckets",
+                "granularity",
+                "groupBy",
+                "hasMeasuredTokens",
+                "previousTotalTokens",
+                "series",
+                "totalTokens"
+            ],
+            "UsageGroupedTrend 的 wire 字段逐字冻结（{group_by:?}）"
+        );
+        assert_eq!(wire["groupBy"], serde_json::to_value(group_by).unwrap());
+        assert_eq!(wire["granularity"], "day", "自定义日窗口必须是 day 档");
+        let buckets = trend.buckets.clone();
+        assert_eq!(buckets.len(), 1, "单日窗口恰好 1 个桶（{group_by:?}）");
+        let sum_buckets: i64 = buckets.iter().map(|b| b.total_tokens).sum();
+        let sum_series: i64 = trend.series.iter().map(|s| s.total_tokens).sum();
+        assert_eq!(
+            sum_buckets, trend.total_tokens,
+            "{group_by:?} 桶合计 = 窗口合计"
+        );
+        assert_eq!(
+            sum_series, trend.total_tokens,
+            "{group_by:?} 系列合计 = 窗口合计"
+        );
+        for bucket in 0..buckets.len() {
+            let per_bucket: i64 = trend.series.iter().map(|s| s.values[bucket]).sum();
+            assert_eq!(
+                per_bucket, buckets[bucket].total_tokens,
+                "{group_by:?} 第 {bucket} 桶 series 之和 = 桶合计"
+            );
+        }
+        // 与同窗分布按组 key 对账（系列合计 = 分布行 hero 值）。
+        let distribution =
+            tauri::async_runtime::block_on(v2ipc::usage_distribution(day_range.clone(), group_by))
+                .expect("usage_distribution 必须成功");
+        let mut series_totals: Vec<(String, i64)> = trend
+            .series
+            .iter()
+            .map(|s| (s.key.clone(), s.total_tokens))
+            .collect();
+        let mut dist_totals: Vec<(String, i64)> = distribution
+            .rows
+            .iter()
+            .map(|r| (r.key.clone(), r.metrics.request_total + r.buckets.output))
+            .collect();
+        series_totals.sort_by(|a, b| a.0.cmp(&b.0));
+        dist_totals.sort_by(|a, b| a.0.cmp(&b.0));
+        assert_eq!(
+            series_totals, dist_totals,
+            "{group_by:?} 系列组 key 与同窗分布必须逐组一致"
+        );
+        // 系列 values 与桶顺序等长（空桶补 0 的不变量在形状上可验证）。
+        for series in &trend.series {
+            assert_eq!(
+                series.values.len(),
+                trend.buckets.len(),
+                "{group_by:?} values 必须与桶等长"
+            );
+        }
+    }
+
+    // 六组 + 未知模型：模型维必须出现至少 6 个非空 modelId 组与 1 个空 modelId 组。
+    let model_trend = tauri::async_runtime::block_on(v2ipc::usage_grouped_trend(
+        day_range.clone(),
+        DistributionGroup::Model,
+    ))
+    .expect("模型维分组趋势必须成功");
+    let non_empty_models: std::collections::BTreeSet<String> = model_trend
+        .series
+        .iter()
+        .filter_map(|s| s.model_id.clone().filter(|m| !m.is_empty()))
+        .collect();
+    assert!(
+        non_empty_models.len() >= 6,
+        "至少六个有效模型组，实际 {non_empty_models:?}"
+    );
+    assert!(
+        model_trend
+            .series
+            .iter()
+            .any(|s| s.model_id.as_deref() == Some("")),
+        "空模型必须保留为可辨别身份（modelId 为空串）"
+    );
+    // 同名模型异渠道：gpt-5 在 OpenAI（别名）与未标注直连 provider 下应保持可区分身份。
+    let gpt5_groups: Vec<&str> = model_trend
+        .series
+        .iter()
+        .filter(|s| s.model_id.as_deref() == Some("gpt-5"))
+        .map(|s| s.key.as_str())
+        .collect();
+    assert_eq!(gpt5_groups.len(), 1, "同一解析渠道下 gpt-5 合为一组");
+    // 同渠道异工具：tool 维必须出现 codex 与 claude（都走 openai）。
+    let tool_trend = tauri::async_runtime::block_on(v2ipc::usage_grouped_trend(
+        day_range.clone(),
+        DistributionGroup::Tool,
+    ))
+    .expect("工具维分组趋势必须成功");
+    let tools: std::collections::BTreeSet<String> = tool_trend
+        .series
+        .iter()
+        .flat_map(|s| s.source_ids.iter().map(|id| id.db_id().to_string()))
+        .collect();
+    for tool in ["codex", "claude", "workbuddy"] {
+        assert!(
+            tools.contains(tool),
+            "工具维必须包含 {tool}，实际 {tools:?}"
+        );
+    }
+
+    // ── 分组费用：四维 Token 与同窗分布守恒，缺价不是 0 ─────────────────
+    for group_by in [
+        DistributionGroup::Model,
+        DistributionGroup::Tool,
+        DistributionGroup::Project,
+        DistributionGroup::BillingProfile,
+    ] {
+        let grouped = tauri::async_runtime::block_on(v2ipc::usage_grouped_costs(
+            day_range.clone(),
+            group_by,
+            None,
+        ))
+        .expect("usage_grouped_costs 必须成功");
+        let wire = serde_json::to_value(&grouped).unwrap();
+        assert_eq!(
+            obj_keys(&wire),
+            vec![
+                "fxFallback",
+                "fxFetchedAt",
+                "fxRate",
+                "fxSource",
+                "groupBy",
+                "groups",
+                "pricing"
+            ],
+            "UsageGroupedCosts 的 wire 字段逐字冻结（{group_by:?}）"
+        );
+        let group = wire["groups"].as_array().expect("groups 必须是数组");
+        assert!(!group.is_empty(), "{group_by:?} 分组费用不得为空");
+        for item in group {
+            let keys = obj_keys(item);
+            // Task 2 冻结的组字段（只验证必要字段在场，明细条数不锁死）。
+            for required in [
+                "key",
+                "label",
+                "tokenUsage",
+                "estimatedUsd",
+                "estimatedCny",
+                "status",
+                "pricedTokens",
+                "unpricedTokens",
+                "rows",
+            ] {
+                assert!(
+                    keys.iter().any(|k| k == required),
+                    "{group_by:?} 组缺少必要字段 {required}"
+                );
+            }
+            assert!(
+                !keys.iter().any(|k| k == "total"),
+                "组级不得出现全卡总额字段（Task 2 契约）"
+            );
+            let token_usage = item["tokenUsage"].as_i64().unwrap();
+            let row_sum: i64 = item["rows"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|r| r["tokenUsage"].as_i64().unwrap())
+                .sum();
+            assert_eq!(token_usage, row_sum, "{group_by:?} 父组 Token = 明细之和");
+            // 纯缺价组金额必须是 null（不是 "0"）；已计价组必须有字符串金额。
+            match item["status"].as_str().unwrap() {
+                "unpriced" => {
+                    assert!(item["estimatedUsd"].is_null(), "缺价组金额必须为 null");
+                    assert!(item["estimatedCny"].is_null(), "缺价组 CNY 金额必须为 null");
+                }
+                _ => {
+                    assert!(
+                        item["estimatedUsd"].is_string(),
+                        "已计价组必须给出 USD 金额字符串"
+                    );
+                }
+            }
+        }
+        let total_tokens: i64 = grouped.groups.iter().map(|g| g.token_usage).sum();
+        let distribution =
+            tauri::async_runtime::block_on(v2ipc::usage_distribution(day_range.clone(), group_by))
+                .expect("usage_distribution 必须成功");
+        let dist_tokens: i64 = distribution
+            .rows
+            .iter()
+            .map(|r| r.metrics.request_total + r.buckets.output)
+            .sum();
+        assert_eq!(
+            total_tokens, dist_tokens,
+            "{group_by:?} 分组费用 Token 合计 = 同窗分布 Token 合计"
+        );
+        // 至少一个纯缺价模型组：模型维的 gpt-unpriced。
+        if group_by == DistributionGroup::Model {
+            let unpriced = grouped
+                .groups
+                .iter()
+                .find(|g| g.model_id.as_deref() == Some("gpt-unpriced"))
+                .expect("缺价模型必须成组");
+            assert_eq!(
+                unpriced.status,
+                CostStatus::Unpriced,
+                "缺价模型必须标 Unpriced"
+            );
+            assert!(
+                unpriced.estimated_usd.is_none(),
+                "缺价组金额必须为 null（不是 0）"
+            );
+            assert!(
+                unpriced.estimated_cny.is_none(),
+                "缺价组 CNY 金额必须为 null"
+            );
+            assert!(unpriced.unpriced_tokens > 0, "缺价 Token 必须如实计数");
+        }
+    }
+
+    // ── 不触发采集 / 价格刷新 ────────────────────────────────────────────
+    assert_eq!(
+        collect::collect_calls(),
+        collect_before,
+        "两条分组命令都不得触发采集"
+    );
+    let pricing_enabled_after = tauri::async_runtime::block_on(v2ipc::usage_pricing_get())
+        .expect("usage_pricing_get 必须成功")
+        .enabled;
+    assert_eq!(
+        pricing_enabled_after, pricing_enabled_before,
+        "分组查询不得切换定价开关（不触发价格刷新）"
+    );
+
+    // ── 隐藏页语义（后端侧）：关闭总开关 ⇒ 两条命令返回空形状，不造数据 ──
+    tauri::async_runtime::block_on(ipc::usage_set_settings(UsageSettingsPatch {
+        enabled: Some(false),
+        ..UsageSettingsPatch::default()
+    }))
+    .expect("关闭总开关必须成功");
+    let disabled_trend = tauri::async_runtime::block_on(v2ipc::usage_grouped_trend(
+        day_range.clone(),
+        DistributionGroup::Model,
+    ))
+    .expect("关闭态 usage_grouped_trend 必须成功");
+    assert!(disabled_trend.buckets.is_empty(), "关闭态不得造桶");
+    assert!(disabled_trend.series.is_empty(), "关闭态不得造系列");
+    assert_eq!(disabled_trend.total_tokens, 0);
+    assert!(disabled_trend.previous_total_tokens.is_none());
+    let disabled_costs = tauri::async_runtime::block_on(v2ipc::usage_grouped_costs(
+        day_range.clone(),
+        DistributionGroup::Model,
+        None,
+    ))
+    .expect("关闭态 usage_grouped_costs 必须成功");
+    assert!(disabled_costs.groups.is_empty(), "关闭态不得造费用组");
+    // 恢复总开关，避免污染同二进制后续用例。
+    tauri::async_runtime::block_on(ipc::usage_set_settings(UsageSettingsPatch {
+        enabled: Some(true),
+        ..UsageSettingsPatch::default()
+    }))
+    .expect("恢复总开关必须成功");
+    // 清理别名。
+    tauri::async_runtime::block_on(v2ipc::usage_provider_alias_delete(
+        "task3-alias-openai".to_string(),
+    ))
+    .expect("清理别名必须成功");
+    // 清理本用例种入的账本行（usage_ipc_test 共用全局库）。
+    {
+        let conn = DB.lock().unwrap_or_else(|e| e.into_inner());
+        conn.execute_batch(
+            "DELETE FROM usage_daily WHERE day_key = '2026-10-15';
+             DELETE FROM usage_detail WHERE day_key = '2026-10-15';",
+        )
+        .expect("清理账本夹具必须成功");
+    }
+}
+
+/// 2026-12-09 增量 Task 4：费用时序 IPC 真跑与 wire 形状冻结。
+///
+/// 固定账本夹具 + 固定窗口，三种 view 都跑一遍；核对顶层/桶/系列/双币键、三维语义
+/// （total 无系列）、守恒（每桶各组之和 = 桶总量）、双币各自独立覆盖，以及关闭态与
+/// 倒置区间（结构化错误）。本用例只做只读查询 + 自己的夹具清理，不触发采集/写真实账本。
+#[test]
+fn v2_cost_trend_command_round_trip_wire_and_conservation() {
+    let _g = serial();
+
+    // 开总开关（其它用例可能关过）。
+    tauri::async_runtime::block_on(ipc::usage_set_settings(UsageSettingsPatch {
+        enabled: Some(true),
+        ..UsageSettingsPatch::default()
+    }))
+    .expect("打开总开关必须成功");
+
+    let day_range = UsageRange {
+        preset: UsageRangePreset::Custom,
+        from: Some("2026-10-15".to_string()),
+        to: Some("2026-10-15".to_string()),
+    };
+    {
+        let conn = DB.lock().unwrap_or_else(|e| e.into_inner());
+        conn.execute_batch(
+            "INSERT OR REPLACE INTO usage_daily
+                 (day_key, source_id, project_key, provider, provider_kind, model,
+                  input_fresh, cache_read, cache_write, output, request_total, requests, updated_at)
+             VALUES
+                 ('2026-10-15','codex','proj-a','openai','measured','gpt-5',10,0,0,20,30,1,0),
+                 ('2026-10-15','claude','proj-a','openai','measured','gpt-unpriced',0,0,0,5,5,1,0);
+             INSERT OR REPLACE INTO usage_detail
+                 (source_id, session_id, project_key, hour_key, day_key, model, provider,
+                  provider_kind, input_fresh, cache_read, cache_write, output, request_total,
+                  requests, user_est, first_seen_at, updated_at)
+             VALUES
+                 ('codex','ct-s1','proj-a','2026-10-15T10','2026-10-15','gpt-5','openai','measured',10,0,0,20,30,1,NULL,0,0),
+                 ('claude','ct-s2','proj-a','2026-10-15T11','2026-10-15','gpt-unpriced','openai','measured',0,0,0,5,5,1,NULL,0,0);",
+        )
+        .expect("写入费用时序夹具必须成功");
+    }
+
+    let top_keys = vec![
+        "buckets",
+        "dailyFallback",
+        "fxFallback",
+        "fxFetchedAt",
+        "fxRate",
+        "fxSource",
+        "granularity",
+        "noUsableHours",
+        "pricing",
+        "pricingGranularity",
+        "provenance",
+        "series",
+        "state",
+        "total",
+        "unplaceableTokens",
+        "view",
+    ];
+    let value_keys = vec!["cny", "hasSamples", "tokenUsage", "usd"];
+    let currency_keys = vec![
+        "amount",
+        "converted",
+        "coverageRate",
+        "pricedTokens",
+        "status",
+        "unpricedTokens",
+    ];
+
+    for view in [
+        CostTrendView::BillingProfile,
+        CostTrendView::Model,
+        CostTrendView::Total,
+    ] {
+        let trend = tauri::async_runtime::block_on(v2ipc::usage_cost_trend(
+            day_range.clone(),
+            view,
+            Some("7.2".to_string()),
+        ))
+        .expect("usage_cost_trend 必须成功");
+        let wire = serde_json::to_value(&trend).unwrap();
+        assert_eq!(obj_keys(&wire), top_keys, "UsageCostTrend 顶层 wire 逐字冻结");
+        assert_eq!(wire["view"], serde_json::to_value(view).unwrap());
+        assert!(wire["buckets"].as_array().unwrap().len() > 0, "窗口必须有桶");
+        for bucket in wire["buckets"].as_array().unwrap() {
+            assert_eq!(obj_keys(bucket), vec!["key", "label", "total"]);
+            let value = &bucket["total"];
+            assert_eq!(obj_keys(value), value_keys);
+            assert_eq!(obj_keys(&value["usd"]), currency_keys);
+            assert_eq!(obj_keys(&value["cny"]), currency_keys);
+        }
+        assert_eq!(obj_keys(&wire["total"]), value_keys);
+        assert_eq!(wire["series"].as_array().unwrap().is_empty(), matches!(view, CostTrendView::Total));
+        for series in wire["series"].as_array().unwrap() {
+            assert_eq!(
+                series["values"].as_array().unwrap().len(),
+                wire["buckets"].as_array().unwrap().len(),
+                "series.values 与 buckets 等长同序"
+            );
+        }
+        // 守恒：每桶各组 token 之和 = 桶总量（total 无系列，跳过）。
+        if !matches!(view, CostTrendView::Total) {
+            for (i, bucket) in wire["buckets"].as_array().unwrap().iter().enumerate() {
+                let per_bucket: i64 = wire["series"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|s| s["values"][i]["tokenUsage"].as_i64().unwrap_or(0))
+                    .sum();
+                assert_eq!(
+                    per_bucket,
+                    bucket["total"]["tokenUsage"].as_i64().unwrap_or(0),
+                    "桶 {i} 各组 token 之和必须等于桶总量"
+                );
+            }
+        }
+    }
+
+    // 关闭态：无桶无系列，状态 closed + provenance null（不造数据）。
+    tauri::async_runtime::block_on(ipc::usage_set_settings(UsageSettingsPatch {
+        enabled: Some(false),
+        ..UsageSettingsPatch::default()
+    }))
+    .expect("关闭总开关必须成功");
+    let closed = tauri::async_runtime::block_on(v2ipc::usage_cost_trend(
+        day_range.clone(),
+        CostTrendView::Total,
+        None,
+    ))
+    .expect("关闭态 usage_cost_trend 必须成功");
+    assert_eq!(closed.state, multi_agents_manager_lib::services::usage::v2::model::CostTrendState::Closed);
+    assert!(closed.buckets.is_empty() && closed.series.is_empty());
+    tauri::async_runtime::block_on(ipc::usage_set_settings(UsageSettingsPatch {
+        enabled: Some(true),
+        ..UsageSettingsPatch::default()
+    }))
+    .expect("恢复总开关必须成功");
+
+    // 非法区间：结构化 usage-range-invalid（不是 panic / 空结果）。
+    let inverted = UsageRange {
+        preset: UsageRangePreset::Custom,
+        from: Some("2026-10-16".to_string()),
+        to: Some("2026-10-15".to_string()),
+    };
+    let err = tauri::async_runtime::block_on(v2ipc::usage_cost_trend(
+        inverted,
+        CostTrendView::Model,
+        None,
+    ))
+    .expect_err("倒置区间必须报错");
+    assert_eq!(err.code, "usage-range-invalid");
+
+    // 清理夹具。
+    {
+        let conn = DB.lock().unwrap_or_else(|e| e.into_inner());
+        conn.execute_batch(
+            "DELETE FROM usage_daily WHERE day_key = '2026-10-15';
+             DELETE FROM usage_detail WHERE day_key = '2026-10-15';",
+        )
+        .expect("清理账本夹具必须成功");
+    }
 }
