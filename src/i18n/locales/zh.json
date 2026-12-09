@@ -2352,7 +2352,9 @@
     "evidenceTokenInvalid": "判据标识不合法（只允许结构化判据名与 +/-/. 组合）",
     "migrateCodexFrozenFail": "Codex 冻结列迁移失败——详见日志",
     "createAttributionUnproven": "本次启动的归属未能证明——已保留原请求，请回看板核对",
-    "createDoneUnproven": "会话已创建但终态未证实——请回看板核对"
+    "createDoneUnproven": "会话已创建但终态未证实——请回看板核对",
+    "contentKimiWireIdentityMismatch": "Kimi 日志的会话身份与目标会话不一致，已拒绝读取",
+    "contentKimiWireSymlink": "Kimi 日志路径含符号链接或不安全组件，已拒绝读取"
   },
   "mobile": {
     "inputStatus": {

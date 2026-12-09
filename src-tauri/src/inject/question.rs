@@ -8936,6 +8936,20 @@ pub(crate) fn execute_batch_submit(
                     ) {
                         return Err("clear_pending".into());
                     }
+                    // **平台锁内原生实例复核**（P1）：wire 工具（opencode/kimi）必须在
+                    // 真正写入前再读一次严格原生证据，与本次投递实例对位——A→同题面 B
+                    // 的换卷不得误发。只读原生文件/sqlite，不取 DB/会话锁（锁序不变）。
+                    if matches!(tool, "opencode" | "kimi")
+                        && crate::remote::content::native_pending_question_evidence(
+                            tool,
+                            request.session_id.trim(),
+                            crate::remote::api::QUESTION_SCAN_TAIL_LIMIT,
+                        )
+                        .as_deref()
+                            != Some(instance_id)
+                    {
+                        return Err("anchor_mismatch".into());
+                    }
                     if std::time::Instant::now() >= deadline {
                         return Err("deadline_exceeded".into());
                     }

@@ -5,9 +5,7 @@
 
 use super::*;
 use crate::monitor::hooks::{
-    clear_gate_read, has_generation_proof, has_pending_clear_for,
-    reset_pending_clear_blocks_for_test, reset_pending_clear_events_for_test,
-    unorderable_ts_result,
+    clear_gate_read, has_generation_proof, has_pending_clear_for, unorderable_ts_result,
 };
 
 fn hook_event_with_sid(name: &str, sid: &str, ts: i64) -> crate::monitor::hooks::HookEvent {
@@ -27,15 +25,6 @@ fn fresh_env() -> tempfile::TempDir {
     // SESSION_GATES，造成跨用例干扰。各用例使用全局唯一 sid，故这里只清
     // 本用例自己会用的那几个（由调用方通过 `fresh_env_for(&[sid...])` 指定），
     // 无参版本保持兼容（不清全局表，仅返回 tempdir）。
-    tempfile::tempdir().unwrap()
-}
-
-/// 显式按 SID 清理（并行安全）：只移除列出的会话闸门与待确认事件。
-fn fresh_env_for(sids: &[&str]) -> tempfile::TempDir {
-    for sid in sids {
-        crate::monitor::hooks::release_pending_clear_events_committed(sid, i64::MAX);
-        crate::monitor::hooks::reset_session_gate_for_test(sid);
-    }
     tempfile::tempdir().unwrap()
 }
 
@@ -86,8 +75,8 @@ fn restart_with_only_old_db_row_has_no_generation_proof_until_fresh_commit() {
         crate::database::dao::question_wait::instance_payload_of(&conn, "claude", sid).is_some(),
         "旧行必须在库里，才能证明「仅旧行」场景"
     );
-    // 重启 = 闸门重置；没有新鲜事件 → 无证明 → 只读
-    reset_pending_clear_blocks_for_test();
+    // 重启 = 本会话闸门重置（**按 SID**，不动其它并行用例的闸门）；无新鲜事件 → 只读
+    crate::monitor::hooks::reset_session_gate_for_test(sid);
     assert!(!has_generation_proof(sid), "重启后旧行不构成当前代际证明");
     let guard = clear_gate_read(sid).expect("闸门可读");
     assert!(!guard.writable(), "未证明时发键闸必须阻写");
@@ -398,7 +387,7 @@ fn valid_pre_restart_anchor_has_no_bound_proof_after_restart() {
         crate::remote::api::questionnaire_anchor_for_test(&questions, "claude", sid, &old_instance);
     assert!(!old_anchor.is_empty(), "重启前旧锚必须有效");
 
-    reset_pending_clear_blocks_for_test();
+    crate::monitor::hooks::reset_session_gate_for_test(sid);
     assert!(
         !crate::monitor::hooks::generation_proof_matches("claude", sid, "mark", &old_instance),
         "重启后旧行不构成绑定证明"
@@ -461,7 +450,8 @@ fn old_hook_replay_is_idempotent_and_never_becomes_new_generation_proof() {
         crate::database::dao::question_wait::instance_payload_of(&conn, "claude", sid)
             .unwrap()
             .0;
-    reset_pending_clear_blocks_for_test();
+    // **按 SID 清理**（P1）：只重置本用例的会话闸门。
+    crate::monitor::hooks::reset_session_gate_for_test(sid);
 
     // 同 ts 旧事件重放（30s TTL 内主文件仍在）
     let replay = apply_question_event_batch(

@@ -1083,13 +1083,17 @@ pub fn screen_has_input_context(tool: &str, lines: &[String]) -> bool {
                         })
                         .map(|(i, _)| i);
                     let Some(top) = top else { continue };
-                    let interior_ok = lines[top + 1..abs_bottom].iter().all(|l| {
-                        l.trim()
-                            .strip_prefix('│')
-                            .and_then(|x| x.strip_suffix('│'))
-                            .is_some_and(|x| x.trim().is_empty())
-                    });
-                    if interior_ok && abs_bottom > top {
+                    // **框体必须非空且各行都是空框体**（P1）：顶边紧接底边（空切片）
+                    // 会让 all() 恒真，正文里的 `╭`/`╰` 假框即可通过。
+                    let interior = &lines[top + 1..abs_bottom];
+                    let interior_ok = !interior.is_empty()
+                        && interior.iter().all(|l| {
+                            l.trim()
+                                .strip_prefix('│')
+                                .and_then(|x| x.strip_suffix('│'))
+                                .is_some_and(|x| x.trim().is_empty())
+                        });
+                    if interior_ok {
                         found = true;
                         break;
                     }
@@ -1150,20 +1154,51 @@ fn parse_opencode_footer(lines: &[String]) -> Option<MamMode> {
 /// 边界；窗口及以上全部为空 = 该行是屏幕唯一非空行（校准豁免，R10）。窗口外
 /// 的旧行不属于当前底部 chrome，不参与判定。
 fn opencode_footer_in_input_area(lines: &[String], index: usize) -> bool {
-    const WINDOW: usize = 4;
+    // **与写资格同一严格结构**（P1）：底栏紧贴在一个**完整空输入框**之下
+    // （`╭` 顶边 + 非空全空框体 + `╰` 底边），或紧贴提示符行。仅一条 `╰` 底边
+    // 或正文分隔线都不算（正文假框不可冒充输入区）。
+    const WINDOW: usize = 6;
     let window_start = index.saturating_sub(WINDOW);
-    match lines[window_start..index]
+    let Some(bottom_rel) = lines[window_start..index].iter().rposition(|line| {
+        let t = line.trim();
+        t.starts_with('╰') && t.ends_with('╯') && t.contains('─')
+    }) else {
+        // 没有圆角底边：只接受紧贴的提示符行。
+        return lines[window_start..index]
+            .iter()
+            .rev()
+            .find(|line| !line.trim().is_empty())
+            .is_some_and(|line| matches!(line.trim(), ">" | "❯" | "›"));
+    };
+    let bottom = window_start + bottom_rel;
+    // 底边与底栏之间只允许空行。
+    if lines[bottom + 1..index]
         .iter()
-        .rev()
-        .find(|line| !line.trim().is_empty())
+        .any(|line| !line.trim().is_empty())
     {
-        Some(line) => input_area_boundary_line(line.trim()),
-        // 窗口内全空 = 上方没有任何输入区证据：**不认**（T5 P1）。唯一的截断行
-        // 可能是正文内容（如 `  Build   remote matrix ·high`），不能凭它认档，
-        // 更不能据此盲发高影响键。真机 5/5 的「只截到底栏」形态由调用方按
-        // 「读不到档 → 未知」保守处理（不猜），不在此处豁免。
-        None => false,
+        return false;
     }
+    let Some(top) = lines[..bottom]
+        .iter()
+        .enumerate()
+        .rev()
+        .take(6)
+        .find(|(_, line)| {
+            let t = line.trim();
+            t.starts_with('╭') && t.ends_with('╮') && t.contains('─')
+        })
+        .map(|(i, _)| i)
+    else {
+        return false;
+    };
+    let interior = &lines[top + 1..bottom];
+    !interior.is_empty()
+        && interior.iter().all(|line| {
+            line.trim()
+                .strip_prefix('│')
+                .and_then(|x| x.strip_suffix('│'))
+                .is_some_and(|x| x.trim().is_empty())
+        })
 }
 
 /// kimi 底栏行（**最后一条含 `thinking:` 的行**——2.1.1 活体仍稳定携带；认不出锚

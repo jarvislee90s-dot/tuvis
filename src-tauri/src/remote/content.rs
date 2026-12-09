@@ -40,6 +40,62 @@ use std::path::Path;
 ///   或其等价正向字段），且无后续 tool-result；实例取 part id/callID。
 ///
 /// 两个入口都是纯函数，便于用真实 raw 夹具回归；读失败/未知一律 None（只读）。
+/// wire 事件流内携带的会话 id 是否与目标会话不符（P1：跨会话日志冒用）。
+///
+/// Kimi wire 行可能带 `session_id` / `sessionId`（顶层或 `event` 内）；只要出现
+/// 任何一个非空且不等于目标 sid 的值即视为不符（拒绝）；未携带则视为无法核对，
+/// 由「目录归属 + 无跟链」承担证明（不额外拒绝）。
+fn kimi_lines_session_id_mismatch(lines: &[String], sid: &str) -> bool {
+    for line in lines {
+        let Ok(v) = serde_json::from_str::<serde_json::Value>(line) else {
+            // 解析失败 = 未知：保守按不符处理（调用方据此返回 None）。
+            return true;
+        };
+        let mut ids: Vec<&str> = Vec::new();
+        // 真实 wire 的审批请求把身份嵌在 `request.sessionId`（content.rs 黄金夹具
+        // 同形）；兼容顶层与 `event` 包裹，三处都要核对。
+        let event = v.get("event").unwrap_or(&v);
+        let request = v
+            .get("request")
+            .or_else(|| event.get("request"))
+            .unwrap_or(&serde_json::Value::Null);
+        for holder in [&v, event, request] {
+            for key in ["session_id", "sessionId", "sessionID"] {
+                if let Some(id) = holder.get(key).and_then(|x| x.as_str()) {
+                    if !id.is_empty() {
+                        ids.push(id);
+                    }
+                }
+            }
+        }
+        if ids.iter().any(|id| *id != sid) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Kimi wire.jsonl 的**受限读**（审批展示/令牌与问答证据共用，P1）：
+/// 从 sessions 数据根起逐级 O_NOFOLLOW 打开（不允许 wire 或中间目录是 symlink/
+/// junction），并核对事件流内的原生会话 id（见 [`kimi_lines_session_id_mismatch`]）。
+/// 任何一项无法证明 → Err / None（调用方拒绝，不降级到跟随读）。
+pub(crate) fn read_kimi_wire_nofollow(
+    sessions_root: &Path,
+    wire: &Path,
+    size_hint: usize,
+) -> Result<(Vec<String>, bool), String> {
+    // 严格/展示两条调用方共用同一安全边界：不因调用方 strict=false 而退化为
+    // 跟随读（那是「A 的 wire 指向 B 日志」冒用面的来源）。
+    let max_bytes = byte_budget(size_hint);
+    crate::monitor::jsonl::read_recent_lines_with_budget_under(
+        sessions_root,
+        wire,
+        line_budget(size_hint),
+        max_bytes,
+    )
+    .map_err(|e| format!("CONTENT_KIMI_WIRE_SYMLINK: kimi wire 不可安全打开: {e}"))
+}
+
 pub fn kimi_native_pending_from_lines(lines: &[String]) -> Option<String> {
     // 真实 wire 形态（2026-10 实录）：`tool.call` 位于
     // `{"type":"context.append_loop_event","event":{...}}`，`args` 是**对象**，
@@ -396,10 +452,16 @@ pub fn native_pending_question_evidence(tool: &str, sid: &str, limit: usize) -> 
                 .find(|e| e.session_id == sid)?;
             let dir = crate::monitor::kimi_parser::resolve_session_dir(&root, &entry.session_dir);
             let wire = dir.join("agents").join("main").join("wire.jsonl");
-            let (lines, truncated) =
-                read_jsonl_lines(&wire, line_budget(limit), byte_budget(limit), true).ok()?;
+            // **无跟链 + 会话身份核对**（P1）：A 的 wire.jsonl 若是指向 B 日志的
+            // symlink，跟随读取会把 B 的待答事件当成 A 的证据（并据此为 A 签令牌/
+            // 发键）。读取走逐级 O_NOFOLLOW 句柄（不只 pre-stat，避免 TOCTOU），
+            // 事件流内原生 session id 与目标不符即拒绝。
+            let (lines, truncated) = read_kimi_wire_nofollow(&root.sessions, &wire, limit).ok()?;
             if truncated {
                 return None; // 截断可能漏掉终止/新回合 → 不能重建生命周期
+            }
+            if kimi_lines_session_id_mismatch(&lines, sid) {
+                return None;
             }
             kimi_native_pending_from_lines(&lines)
         }
@@ -2581,9 +2643,17 @@ fn read_kimi_messages_with(
     }
     let wire = session_dir.join("agents").join("main").join("wire.jsonl");
     // Bug 1：字节窗随 limit 放大，头部截断经 truncated 上报（kimi 实测 854KB 胖
-    // 会话头部 39.5% 被旧 512KB 恒定窗切掉）
-    let (lines, truncated) =
-        read_jsonl_lines(&wire, line_budget(limit), byte_budget(limit), strict)?;
+    // 会话头部 39.5% 被旧 512KB 恒定窗切掉）。
+    // **审批展示/签令牌同源安全**（P1）：本函数同时供养 GET 审批卡正文与
+    // POST resolve_plan_binding（计划文件哈希/令牌），因此与问答证据路径一样
+    // 必须逐级无跟链打开，并核对原生会话身份——否则 A 的 wire 指向 B 日志时，
+    // B 的计划正文会被当作 A 的计划展示并为 A 签令牌。
+    let (lines, truncated) = read_kimi_wire_nofollow(&root.sessions, &wire, limit)?;
+    if kimi_lines_session_id_mismatch(&lines, session_id) {
+        return Err(format!(
+            "CONTENT_KIMI_WIRE_IDENTITY_MISMATCH: kimi wire 会话身份不符: {session_id}"
+        ));
+    }
     if lines.is_empty() {
         return Err(format!(
             "CONTENT_KIMI_WIRE_UNREADABLE: kimi wire.jsonl 不可读: {session_id}"
@@ -5459,6 +5529,122 @@ mod tests {
             200
         )
         .is_err());
+    }
+
+    /// **P1：wire 跨会话冒用**——A 的 wire.jsonl 是指向 B 日志的 symlink 时，
+    /// 展示/审批读口必须拒绝（不能把 B 的计划正文/问答当成 A 的），问答原生
+    /// 证据读口必须 None（不能给 A 签令牌）。
+    #[cfg(unix)]
+    #[test]
+    fn kimi_wire_symlink_to_other_session_is_rejected() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join(".kimi-code");
+        let sessions = home.join("sessions");
+        let dir_a = sessions.join("wd").join("session_a");
+        let dir_b = sessions.join("wd").join("session_b");
+        std::fs::create_dir_all(dir_a.join("agents/main")).unwrap();
+        std::fs::create_dir_all(dir_b.join("agents/main")).unwrap();
+        let b_wire = dir_b.join("agents/main/wire.jsonl");
+        std::fs::write(
+            &b_wire,
+            r#"{"type":"turn.prompt","input":[{"type":"text","text":"secret of B"}],"time":1}"#,
+        )
+        .unwrap();
+        // A 的 wire 是指向 B 的 symlink（真实攻击形态）
+        std::os::unix::fs::symlink(&b_wire, dir_a.join("agents/main/wire.jsonl")).unwrap();
+        let index = [
+            serde_json::json!({"sessionId":"sess_a","sessionDir":dir_a.to_string_lossy(),"workDir":"/w"}),
+            serde_json::json!({"sessionId":"sess_b","sessionDir":dir_b.to_string_lossy(),"workDir":"/w"}),
+        ]
+        .into_iter()
+        .map(|v| v.to_string())
+        .collect::<Vec<_>>()
+        .join("\n");
+        std::fs::write(home.join("session_index.jsonl"), format!("{index}\n")).unwrap();
+
+        let err = read_session_messages_with(tmp.path(), "kimi", "sess_a", 200).unwrap_err();
+        assert!(
+            err.contains("CONTENT_KIMI_WIRE_SYMLINK"),
+            "symlink wire 必须拒绝，实际: {err}"
+        );
+        // B 自己的（常规文件）仍可读
+        let ok = read_session_messages_with(tmp.path(), "kimi", "sess_b", 200).unwrap();
+        assert_eq!(ok.messages[0].content, "secret of B");
+    }
+
+    /// **P1：中间目录 symlink**（agents 或 agents/main 指向别处）同样拒绝。
+    #[cfg(unix)]
+    #[test]
+    fn kimi_wire_symlinked_parent_dir_is_rejected() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join(".kimi-code");
+        let sessions = home.join("sessions");
+        let dir_a = sessions.join("wd").join("session_a");
+        let dir_b = sessions.join("wd").join("session_b");
+        std::fs::create_dir_all(&dir_a).unwrap();
+        std::fs::create_dir_all(dir_b.join("agents/main")).unwrap();
+        std::fs::write(
+            dir_b.join("agents/main/wire.jsonl"),
+            r#"{"type":"turn.prompt","input":[{"type":"text","text":"B only"}],"time":1}"#,
+        )
+        .unwrap();
+        // A/agents -> B/agents（末段文件名仍是真实文件，但父链是 symlink）
+        std::os::unix::fs::symlink(dir_b.join("agents"), dir_a.join("agents")).unwrap();
+        let index = [
+            serde_json::json!({"sessionId":"sess_a","sessionDir":dir_a.to_string_lossy(),"workDir":"/w"}),
+            serde_json::json!({"sessionId":"sess_b","sessionDir":dir_b.to_string_lossy(),"workDir":"/w"}),
+        ]
+        .into_iter()
+        .map(|v| v.to_string())
+        .collect::<Vec<_>>()
+        .join("\n");
+        std::fs::write(home.join("session_index.jsonl"), format!("{index}\n")).unwrap();
+
+        assert!(
+            read_session_messages_with(tmp.path(), "kimi", "sess_a", 200)
+                .unwrap_err()
+                .contains("CONTENT_KIMI_WIRE_SYMLINK"),
+            "父链 symlink 必须拒绝"
+        );
+        let _ = sessions;
+    }
+
+    /// **P1：原生会话身份核对**——A 的 wire 是常规文件但内容携带 B 的
+    /// `request.sessionId`：展示/审批读口拒绝，问答证据 None（不跨会话签令牌）。
+    #[test]
+    fn kimi_wire_foreign_session_id_is_rejected() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join(".kimi-code");
+        let dir_a = home.join("sessions/wd/session_a");
+        std::fs::create_dir_all(dir_a.join("agents/main")).unwrap();
+        std::fs::write(
+            dir_a.join("agents/main/wire.jsonl"),
+            concat!(
+                r#"{"type":"interaction.request","kind":"question","toolCallId":"call_1","#,
+                r#""request":{"sessionId":"sess_b","toolCallId":"call_1"},"time":2}"#,
+                "\n"
+            ),
+        )
+        .unwrap();
+        let index = serde_json::json!({
+            "sessionId": "sess_a",
+            "sessionDir": dir_a.to_string_lossy(),
+            "workDir": "/w",
+        })
+        .to_string();
+        std::fs::write(home.join("session_index.jsonl"), format!("{index}\n")).unwrap();
+
+        let err = read_session_messages_with(tmp.path(), "kimi", "sess_a", 200).unwrap_err();
+        assert!(
+            err.contains("CONTENT_KIMI_WIRE_IDENTITY_MISMATCH"),
+            "外来 sessionId 必须拒绝，实际: {err}"
+        );
+        let _home_guard = with_native_home(tmp.path().to_path_buf());
+        assert_eq!(
+            native_pending_question_evidence("kimi", "sess_a", 40),
+            None,
+            "外来 sessionId 不得为 A 签出待答证据"
+        );
     }
 
     /// fix round 1 Minor①：KIMI_CODE_HOME 重定向以**参数**注入（env 值作参，

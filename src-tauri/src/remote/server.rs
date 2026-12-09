@@ -16856,13 +16856,53 @@ mod tests {
     /// 场的第一步），不发确认键。
     #[tokio::test]
     async fn question_submit_kimi_goes_through_stage_machine() {
-        let (state, inner, _s) = single_tool_scripted_state(
+        let (mut state, inner, _s) = single_tool_scripted_state(
             crate::session::AgentType::Kimi,
             "sess_t5k",
             94u32,
             vec![screen_fixtures::submit_focused()],
         );
-        mark_question(&state, "kimi", "sess_t5k", Q_MULTI_PAYLOAD);
+        // **真实 wire 夹具**（不用证据 override）：c6873a6e 起 /answer 在分派前
+        // 重读严格原生证据并与本次实例比对。这里落一份真实 `.kimi-code` 数据根
+        // （session_index + agents/main/wire.jsonl），让通道 B 的实例 = 原生
+        // toolCallId、写前复核真跑生产读取链；零 mark（不伪造 hook 通道）。
+        let native_home = tempfile::tempdir().unwrap();
+        let kimi_root = native_home.path().join(".kimi-code");
+        let sess_dir = kimi_root.join("sessions/wd_demo/session_t5k");
+        std::fs::create_dir_all(sess_dir.join("agents/main")).unwrap();
+        std::fs::write(
+            kimi_root.join("session_index.jsonl"),
+            format!(
+                r#"{{"sessionId":"sess_t5k","sessionDir":"wd_demo/session_t5k","workDir":"/w"}}"#
+            ) + "\n",
+        )
+        .unwrap();
+        let payload_val: serde_json::Value = serde_json::from_str(Q_MULTI_PAYLOAD).unwrap();
+        let call = serde_json::json!({
+            "type": "context.append_loop_event",
+            "event": {
+                "type": "tool.call", "toolCallId": "call_t5k",
+                "name": "AskUserQuestion", "args": payload_val,
+            },
+            "time": 1,
+        })
+        .to_string();
+        let request = serde_json::json!({
+            "type": "interaction.request", "kind": "question",
+            "toolCallId": "call_t5k", "time": 2,
+        })
+        .to_string();
+        std::fs::write(
+            sess_dir.join("agents/main/wire.jsonl"),
+            format!("{call}\n{request}\n"),
+        )
+        .unwrap();
+        let _native_home_guard =
+            crate::remote::content::with_native_home(native_home.path().to_path_buf());
+        let message_home = native_home.path().to_path_buf();
+        Arc::get_mut(&mut state).unwrap().message_source = Box::new(move |tool, sid, limit| {
+            crate::remote::content::read_session_messages_with(&message_home, tool, sid, limit)
+        });
         let app = router(state.clone());
         let r = app
             .oneshot(req(

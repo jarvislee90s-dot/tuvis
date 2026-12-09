@@ -1310,47 +1310,67 @@ impl Injector for RealInjector {
             return Err("INJECT_SEND_NOT_STARTED: 本次按键未发送（截止时间已到）".into());
         }
         let suffix = tty.rsplit('/').next().unwrap_or(&tty);
+        // **焦点前基线**（P1）：记录当前已核验的目标身份，焦点阶段之后再比对一次，
+        // 防止同 tty 上 shell 接管前台进程组后被误投。
+        let target_before = crate::inject::macos_console::ScreenReadTarget::current(pid);
+        if target_before.is_none() {
+            return Err("INJECT_TARGET_DRIFT: 终端目标不可核验，本次按键未发送".into());
+        }
         let _guard = gui_key_lock(Some(deadline))?;
         // **两段式**（P1）：GUI 锁 → 焦点就绪（ready 循环，不带任何发键动作）→
         // **原目标复核** → pre_write（Clear/代际闸门）→ 无等待的 final 发键脚本。
         // 这样 Clear 若在「等锁/等焦点」期间到达，一定会被 pre_write 拦住；
         // Terminal.app 回退分支同样走两段式（其 ready/final 脚本各自独立）。
-        let focus_script = iterm_focus_ready_script(suffix);
-        crate::window::applescript::execute_key_applescript_with_deadline(&focus_script, deadline)
+        // **宿主选择**（P1）：iTerm 就绪段返回 `Tab not found` 时**显式转 Terminal.app
+        // 路径**（旧实现把 "Tab not found" 当错误直接返回，Terminal 回退不可达）。
+        // 两条路径都是「聚焦就绪（不含发键）→ 原目标复核 → pre_write → final」。
+        let iterm_focus = iterm_focus_ready_script(suffix);
+        let used_terminal_app =
+            match crate::window::applescript::execute_key_applescript_with_deadline(
+                &iterm_focus,
+                deadline,
+            ) {
+                Ok(()) => false,
+                Err(error) if error == "Tab not found" => true,
+                Err(error) => {
+                    return Err(format!(
+                        "INJECT_FOCUS_UNVERIFIED: 终端聚焦就绪失败，本次按键未发送：{error}"
+                    ));
+                }
+            };
+        let (focus_script, final_script) = if used_terminal_app {
+            (
+                terminal_focus_ready_script(suffix),
+                terminal_send_key_final_script(suffix, key),
+            )
+        } else {
+            (String::new(), iterm_send_key_final_script(suffix, key))
+        };
+        if used_terminal_app {
+            crate::window::applescript::execute_key_applescript_with_deadline(
+                &focus_script,
+                deadline,
+            )
             .map_err(|error| {
-                // 就绪段不含发键动作：失败即确定未发送。
                 format!("INJECT_FOCUS_UNVERIFIED: 终端聚焦就绪失败，本次按键未发送：{error}")
             })?;
-        // 焦点就绪后、发键前的截止与闸门复核。
+        }
+        // **焦点后重核原目标**（P1）：同 tty 上 shell 接管进程组时不得继续发键。
+        // `ScreenReadTarget::current` 会重跑 ps（tty/lstart/pgid/tpgid/前台）。
+        match (
+            crate::inject::macos_console::ScreenReadTarget::current(pid),
+            target_before.as_ref(),
+        ) {
+            (Some(current), Some(before)) if current == *before => {}
+            _ => {
+                return Err("INJECT_TARGET_DRIFT: 终端前台进程组已变化，本次按键未发送".into());
+            }
+        }
         if std::time::Instant::now() >= deadline {
             return Err("INJECT_SEND_NOT_STARTED: 本次按键未发送（截止时间已到）".into());
         }
         pre_write()?;
-        match crate::window::applescript::execute_key_applescript_with_deadline(
-            &iterm_send_key_final_script(suffix, key),
-            deadline,
-        ) {
-            Ok(()) => Ok(()),
-            Err(e) if e == "Tab not found" => {
-                // Terminal.app 回退：同样是「聚焦就绪 → 复核 → final 发键」。
-                let focus = terminal_focus_ready_script(suffix);
-                crate::window::applescript::execute_key_applescript_with_deadline(&focus, deadline)
-                    .map_err(|error| {
-                        format!(
-                            "INJECT_FOCUS_UNVERIFIED: 终端聚焦就绪失败，本次按键未发送：{error}"
-                        )
-                    })?;
-                if std::time::Instant::now() >= deadline {
-                    return Err("INJECT_SEND_NOT_STARTED: 本次按键未发送（截止时间已到）".into());
-                }
-                pre_write()?;
-                crate::window::applescript::execute_key_applescript_with_deadline(
-                    &terminal_send_key_final_script(suffix, key),
-                    deadline,
-                )
-            }
-            Err(e) => Err(e),
-        }
+        crate::window::applescript::execute_key_applescript_with_deadline(&final_script, deadline)
     }
 
     fn locate_and_send_key_spec_deadline(

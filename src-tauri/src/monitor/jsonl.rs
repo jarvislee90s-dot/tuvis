@@ -56,7 +56,142 @@ fn read_tail_lines(
     max_lines: usize,
     max_bytes: u64,
 ) -> std::io::Result<(Vec<String>, bool)> {
-    let file = File::open(path)?;
+    read_tail_lines_from_file(File::open(path)?, max_lines, max_bytes)
+}
+
+/// **无跟链受限读**（安全边界）：从可信锚点目录逐级打开 `path`，中间与末段
+/// 组件一律 O_NOFOLLOW（Unix `openat` 链；Windows 组件复核 + 以
+/// `FILE_FLAG_OPEN_REPARSE_POINT` 打开句柄再查验），末段必须是常规文件。
+/// 用于「A 会话的 wire.jsonl 指向 B 日志」类跨会话冒用：路径上任何一个
+/// symlink/junction 都使读取失败，而不是跟随。
+///
+/// `path` 必须位于 `trust_root` 内；锚点目录本身按可信路径打开（数据根）。
+pub(crate) fn read_recent_lines_with_budget_under(
+    trust_root: &Path,
+    path: &Path,
+    max_lines: usize,
+    max_bytes: u64,
+) -> std::io::Result<(Vec<String>, bool)> {
+    let file = open_nofollow_under(trust_root, path)?;
+    read_tail_lines_from_file(file, max_lines, max_bytes)
+}
+
+#[cfg(unix)]
+fn open_nofollow_under(trust_root: &Path, path: &Path) -> std::io::Result<File> {
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+    use std::os::unix::ffi::OsStrExt;
+
+    let rel = path.strip_prefix(trust_root).map_err(|_| {
+        std::io::Error::new(std::io::ErrorKind::InvalidInput, "path outside trust root")
+    })?;
+    let root_c = std::ffi::CString::new(trust_root.as_os_str().as_bytes())
+        .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidInput, "invalid root"))?;
+    // SAFETY: CString 以 NUL 结尾；成功描述符立即交由 OwnedFd 管理。
+    let fd = unsafe {
+        libc::open(
+            root_c.as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+        )
+    };
+    if fd < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    let mut current = unsafe { OwnedFd::from_raw_fd(fd) };
+    let parts = rel
+        .components()
+        .filter_map(|part| match part {
+            std::path::Component::Normal(name) => Some(name),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    if parts.is_empty() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "empty relative path",
+        ));
+    }
+    for (index, part) in parts.iter().enumerate() {
+        let name = std::ffi::CString::new(part.as_bytes())
+            .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidInput, "invalid path"))?;
+        let last = index + 1 == parts.len();
+        let flags = libc::O_RDONLY
+            | libc::O_CLOEXEC
+            | libc::O_NOFOLLOW
+            | if last {
+                libc::O_NONBLOCK
+            } else {
+                libc::O_DIRECTORY
+            };
+        // SAFETY: 当前目录描述符有效，name 在调用期间有效；新描述符被 OwnedFd 接管。
+        let fd = unsafe { libc::openat(current.as_raw_fd(), name.as_ptr(), flags) };
+        if fd < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        current = unsafe { OwnedFd::from_raw_fd(fd) };
+    }
+    let file = File::from(current);
+    if !file.metadata()?.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "not a regular file",
+        ));
+    }
+    Ok(file)
+}
+
+#[cfg(windows)]
+fn open_nofollow_under(trust_root: &Path, path: &Path) -> std::io::Result<File> {
+    use std::os::windows::fs::{FileTypeExt, OpenOptionsExt};
+    // 0x0020_0000 = FILE_FLAG_OPEN_REPARSE_POINT（打开重解析点本身而非目标）。
+    const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+    let rel = path.strip_prefix(trust_root).map_err(|_| {
+        std::io::Error::new(std::io::ErrorKind::InvalidInput, "path outside trust root")
+    })?;
+    // 逐级复核：ANCHOR 之后的每个组件都不得是 symlink/junction。
+    let mut cur = trust_root.to_path_buf();
+    for part in rel.components() {
+        let std::path::Component::Normal(name) = part else {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "invalid path component",
+            ));
+        };
+        cur.push(name);
+        let meta = std::fs::symlink_metadata(&cur)?;
+        if meta.file_type().is_symlink()
+            || meta.file_type().is_symlink_dir()
+            || meta.file_type().is_symlink_file()
+        {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "symlink/junction in path",
+            ));
+        }
+    }
+    // 句柄级兜底：以 OPEN_REPARSE_POINT 打开末段，再核对句柄元数据。
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)?;
+    let meta = file.metadata()?;
+    if !meta.is_file()
+        || meta.file_type().is_symlink()
+        || meta.file_type().is_symlink_file()
+        || meta.file_type().is_symlink_dir()
+    {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "not a regular file",
+        ));
+    }
+    Ok(file)
+}
+
+fn read_tail_lines_from_file(
+    file: File,
+    max_lines: usize,
+    max_bytes: u64,
+) -> std::io::Result<(Vec<String>, bool)> {
     let file_size = file.metadata()?.len();
     let truncated = file_size > max_bytes;
     let mut reader = BufReader::new(file);

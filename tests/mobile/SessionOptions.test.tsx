@@ -1411,6 +1411,40 @@ describe("SessionOptions：终端适配器", () => {
     expect(switchCalls).toBe(0);
   });
 
+  it("C1 修正：step 组无扩权档且来源权威但当前未知 → 允许一次相对动作（P1 不误锁）", async () => {
+    // 与「来源 unknown 一律零写」区分：来源权威（screen）但值未知（如工具无模式
+    // 回显）时，opencode/kimi 的 step 轴在选项集不含 bypass/完全信任时允许一次
+    // 相对动作——与后端同一政策（不推定目标档，回读 unknown 策略不谎报成功）。
+    const view = opencodeSingleAxis();
+    view.current = null;
+    view.currentLabel = null;
+    const mode = view.groups![0];
+    mode.current = null;
+    mode.currentLabel = null;
+    mode.currentSource = "screen";
+    let switchBodies: Array<Record<string, unknown>> = [];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        if (url.includes("/session-mode/switch")) {
+          switchBodies.push(JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>);
+          return json({ status: "key_sent", verified: false });
+        }
+        if (url.includes("/session-mode")) return json(view);
+        throw new Error(`unexpected fetch: ${url}`);
+      })
+    );
+
+    render(<TerminalSessionOptions session={{ id: SID, agentType: "opencode" }} />);
+    fireEvent.click(await screen.findByTestId("session-options-summary"));
+    const sheet = await screen.findByTestId("session-options-sheet");
+    fireEvent.click(within(sheet).getByTestId("session-option-step-mode"));
+    await waitFor(() => expect(switchBodies).toHaveLength(1));
+    expect(switchBodies[0]).toMatchObject({ group: "mode", target: "default" });
+    switchBodies = [];
+  });
+
   it("C1：已知档相对动作回读仍是原档时不得虚报已生效", async () => {
     const view = opencodeSingleAxis();
     let switchCalls = 0;

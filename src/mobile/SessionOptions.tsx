@@ -2615,13 +2615,32 @@ export function TerminalSessionOptions({
         // 响应丢失，核对锁既无目标档也无基线——之后读到任何档都无法证明本次
         // 动作的落点，只能永久锁死或退回「任意档放行」。因此这里**零 POST**：
         // 不登记核对锁、保留重读入口，明确提示用户到终端确认当前档后再操作。
+        // **未知档相对动作**（P1，与后端同一政策）：step 组在选项集不含扩权档时
+        // 允许**一次**相对动作——不推定目标档（relativeFrom=null），回读走有界
+        // 轮询且不谎报成功（recheck 策略 unknown）。只有「无权威观测来源」仍拒绝。
+        // 选项集与 `allowsUnknownTerminalAction` 的调用面保持**同一推导**：
+        // 可选项 = tiers 中 selectable 项（投影层同款），不从 UI choices 反推；
+        // 控件面取投影结果的 control（step/toggle/select），避免组标志与投影漂移。
+        const projected = baselineOptions.find((option) => option.key === change.key);
+        const projectedChoices = group.tiers
+          .filter((tier) => tier.selectable)
+          .map((tier) => ({ value: tier.mode, label: tier.label }));
+        const relativeAllowed =
+          record.relative === true &&
+          projected !== undefined &&
+          allowsUnknownTerminalAction(
+            baseline,
+            group,
+            projected.control ?? (group.step ? "step" : "toggle"),
+            projectedChoices
+          );
         if (record.relative && !isAuthoritativeModeObservation(group.currentSource)) {
           record.write = "none";
           record.message = i18n.t("mobile.mode.unknownCurrentNoBaseline");
           record.preserveDraft = true;
           break;
         }
-        if (record.relative && group.current === null) {
+        if (record.relative && group.current === null && !relativeAllowed) {
           record.write = "none";
           record.message = i18n.t("mobile.mode.unknownCurrentNoBaseline");
           record.preserveDraft = true;

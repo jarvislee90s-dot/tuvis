@@ -4094,12 +4094,11 @@ mod tests {
     /// 超过 30s TTL，仍不得丢失阻写依据。重试写盘失败必须返回 Err 且闸保持 true。
     #[test]
     fn retry_uses_captured_event_survives_overwrite_and_propagates_write_failure() {
-        use crate::monitor::hooks::{
-            clear_pending_clear_block, has_pending_clear_for, reset_pending_clear_blocks_for_test,
-        };
-        reset_pending_clear_blocks_for_test();
+        use crate::monitor::hooks::{clear_pending_clear_block, has_pending_clear_for};
         let temp = tempfile::tempdir().unwrap();
         let sid = "t9-captured-retry";
+        // **按 SID 清理**（P1）：全表清空会破坏并行用例正在使用的闸门。
+        crate::monitor::hooks::reset_session_gate_for_test(sid);
         let now = chrono::Utc::now().timestamp();
         // 捕获当时的 Clear 事件（批次观察时刻）
         let captured = hook_event_with_sid("Stop", sid, now);
@@ -4165,13 +4164,14 @@ mod tests {
     #[test]
     fn same_second_conflict_persists_across_rounds_until_newer_evidence() {
         use crate::database::dao::question_wait;
-        use crate::monitor::hooks::{has_pending_clear_for, reset_pending_clear_blocks_for_test};
-        reset_pending_clear_blocks_for_test();
+        use crate::monitor::hooks::has_pending_clear_for;
         let temp = tempfile::tempdir().unwrap();
         let conn = rusqlite::Connection::open_in_memory().unwrap();
         crate::database::schema::init(&conn);
         let now = chrono::Utc::now().timestamp();
         let sid = "t9-three-phase";
+        // **按 SID 清理**（P1）：不全表清空。
+        crate::monitor::hooks::reset_session_gate_for_test(sid);
 
         // 阶段 1：真实 spool + 同秒 Mark → Mark 抑制、spool 留存、冲突持久标记
         let clear = crate::monitor::hook_listener::parse_hook_stdin(&format!(

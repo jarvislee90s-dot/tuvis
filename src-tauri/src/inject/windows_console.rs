@@ -1169,12 +1169,19 @@ pub(crate) fn read_verify_send_key_spec_deadline(
     let deadline = outer_deadline.map_or(local_deadline, |outer| outer.min(local_deadline));
     // with_console(with_lock=false) 复用调用方已持的锁，避免 std Mutex 嵌套死锁；
     // 附加态一次、锁一次，读/验/发全在同一作用域（T7 Critical 5）。
+    // op 的失败已由 with_console 以 Err 直接透传（此处 `?` 已覆盖「写入失败/
+    // 验屏失败/零写」）；能走到 release 分支即代表**op 已成功 = 键已写入**。
     let (_, release) = with_console(pid, false, Some(deadline), open_conout, |conout| {
         read_verify_send_op(conout, &records, deadline, verify, pre_write)
     })?;
+    // **复位故障必须传播**（P1）：写入已成功而 FreeConsole 失败时，不得静默返回
+    // Ok（调用方会把「已发键但附加态不确定」当普通成功）。保留「已发键」事实：
+    // 错误前缀用专用码，调用方按「可能已写入且需人工核对」处理，绝不补发。
     if let Some(code) = release {
-        // op 失败已由 with_console 的 Err 透传；复位失败独立记录（批量回执无 release 通道）。
         log::error!("批量发键后控制台复位失败（0x{code:08X}）→ 写入事实保留，附加态不确定");
+        return Err(format!(
+            "INJECT_ATTACH_RELEASE_FAILED: 按键已写入但终端控制台复位失败（0x{code:08X}），附加态不确定——请人工核对终端，勿重发"
+        ));
     }
     Ok(())
 }
@@ -3065,15 +3072,6 @@ mod tests {
 /// 【第八轮 I3】正文草稿严格分块写入：保留分块/背压，但**首次零写即停止**
 /// （不基于旧屏重写同块）。已写入部分块时返回 `INJECT_PARTIAL_WRITE`（可能已写，
 /// 不得当作安全重试）；确定零写返回 `INJECT_ZERO_WRITE`（需重读重验再试）。
-fn paced_write_text_strict(
-    handle: HANDLE,
-    records: &[KeyRecordSpec],
-    backpressure: bool,
-    deadline: Instant,
-) -> Result<(), String> {
-    paced_write_text_strict_checked(handle, records, backpressure, deadline, &|| Ok(()))
-}
-
 /// 【P1】带**每块写前检查**的严格正文写入（batch draft 路径消费）：每块写入前执行
 /// `pre_write`（首块与中间块同等对待）；已写块后的拒绝返回部分写事实。
 fn paced_write_text_strict_checked(

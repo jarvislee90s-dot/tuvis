@@ -2352,7 +2352,9 @@
     "evidenceTokenInvalid": "Invalid evidence token (only structured verdict names and +/-/. combinations are allowed)",
     "migrateCodexFrozenFail": "Codex frozen-column migration failed — see logs",
     "createAttributionUnproven": "Launch attribution unproven — original request kept; check the board",
-    "createDoneUnproven": "Session created but terminal state unproven — check the board"
+    "createDoneUnproven": "Session created but terminal state unproven — check the board",
+    "contentKimiWireIdentityMismatch": "Kimi log session identity does not match the requested session; read refused",
+    "contentKimiWireSymlink": "Kimi log path contains a symlink or unsafe component; read refused"
   },
   "mobile": {
     "inputStatus": {

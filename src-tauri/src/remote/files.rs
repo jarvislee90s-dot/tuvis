@@ -142,18 +142,16 @@ pub(crate) fn resolve_plan_file_path(
         "kimi" => session_id.and_then(|sid| kimi_session_plans_root(Some(home), sid)),
         _ => None,
     });
-    // **Kimi sessions 数据区强制边界**（P1，无跟链逐级身份验证）：
-    // 仅 canonical 比较是不够的——若本会话的 plans 目录本身是指向别的会话 plans
-    // 的 symlink，canonical(own) 会等于对方真实路径，从而把对方路径「认作自有」。
-    // 因此这里：
-    // 1) 用**字面路径**要求 expanded 位于 `<sessions_root>/<本会话>/agents/main/plans`
-    //    之下（不做 canonical 前缀放宽）；
-    // 2) 从 sessions 根到候选文件**逐级 lstat**，任何一级是 symlink → 拒绝
-    //    （firmlink 不是 symlink，不受影响；APFS 大小写归一由字面路径先归一）。
-    // 无法求数据根/无法证明归属 → 保守拒绝。
+    // **Kimi sessions 数据区强制边界**（P1，实际目录身份 + 无跟链逐级验证）：
+    // 数据根可能经 symlink 指向项目内（KIMI_CODE_HOME 为项目内真实数据根的链接），
+    // 此时候选 B 的真实路径不 starts_with 字面 sessions_root，仅靠字面比较会被
+    // cwd 分支放行。因此：
+    // 1) 用**实际目录身份**（canonical）判断候选是否处于数据区；
+    // 2) 处于数据区 → 候选必须字面位于本会话 plans 之下，且**逐级 nofollow**
+    //    （任一级 symlink 即拒绝；firmlink 不是 symlink 不受影响）；
+    // 3) 数据根/本会话 plans 根不可求或不可证明 → 一律拒绝。
     if tool == "kimi" {
         fn no_symlink_chain(root: &Path, candidate: &Path) -> bool {
-            // candidate 必须严格位于 root 之下（相对路径无 `..`）。
             let Ok(rel) = candidate.strip_prefix(root) else {
                 return false;
             };
@@ -163,7 +161,6 @@ pub(crate) fn resolve_plan_file_path(
             {
                 return false;
             }
-            // 从 root 的下一级开始逐级 lstat；symlink 一律拒绝。
             let mut cur = root.to_path_buf();
             for part in rel.components() {
                 cur.push(part);
@@ -173,8 +170,6 @@ pub(crate) fn resolve_plan_file_path(
                             return false;
                         }
                     }
-                    // 末段可能尚不存在（读前校验）：其祖先已全部验证为非 symlink，
-                    // 允许（后续 openat 逐级 O_NOFOLLOW 仍会兜底）。
                     Err(_) => return cur == candidate,
                 }
             }
@@ -183,21 +178,25 @@ pub(crate) fn resolve_plan_file_path(
         let Some(sessions_root) = kimi_sessions_data_root(home) else {
             return Err("plan outside allowed roots".into());
         };
-        // 数据根本身允许别名（/var ↔ /private/var 由 collapse_system_alias 归一；
-        // 其它别名等于无法证明 → 拒绝）。
-        let Some(root) = tool_root.as_ref() else {
+        let Some(own_root) = tool_root.as_ref() else {
             return Err("plan outside allowed roots".into());
         };
-        let in_sessions = expanded.starts_with(&sessions_root);
-        if in_sessions {
-            // 必须字面位于本会话 plans 之下，且整条链无 symlink。
-            if !expanded.starts_with(root) || !no_symlink_chain(&sessions_root, &expanded) {
+        // 实际目录身份（失败 → 无法证明 → 拒绝）。
+        let (Ok(canon_sessions), Ok(canon_expanded)) = (
+            std::fs::canonicalize(&sessions_root),
+            std::fs::canonicalize(&expanded),
+        ) else {
+            return Err("plan outside allowed roots".into());
+        };
+        if canon_expanded.starts_with(&canon_sessions) {
+            // 在数据区内：必须字面属本会话 plans 且全链无 symlink。
+            if !expanded.starts_with(own_root) || !no_symlink_chain(own_root, &expanded) {
                 return Err("plan outside allowed roots".into());
             }
-        } else {
-            // 不在 sessions 区也要防「plans 目录是 symlink 指向区外」：本会话 plans
-            // 根若为 symlink，任何以其为前缀的路径一律拒绝。
-            if expanded.starts_with(root) && !no_symlink_chain(&sessions_root, &expanded) {
+        } else if expanded.starts_with(own_root) {
+            // 不在数据区但声明属本会话 plans（plans 根可能是个 symlink 目录）：
+            // 逐级 nofollow 验证，任何 symlink 级都不放行。
+            if !no_symlink_chain(own_root, &expanded) {
                 return Err("plan outside allowed roots".into());
             }
         }
