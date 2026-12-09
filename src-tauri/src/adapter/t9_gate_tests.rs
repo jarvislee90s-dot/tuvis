@@ -690,7 +690,7 @@ fn kimi_raw_wire_terminal_events_yield_no_native_evidence() {
     };
     // ① 仅 tool.call（无挂起证据）→ 只读
     assert_eq!(
-        crate::remote::content::kimi_native_pending_from_lines(&[call.clone()]),
+        crate::remote::content::kimi_native_pending_from_lines(std::slice::from_ref(&call)),
         None,
         "发起调用不等于仍在等答案"
     );

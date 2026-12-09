@@ -16952,9 +16952,9 @@ mod tests {
         std::fs::create_dir_all(sess_dir.join("agents/main")).unwrap();
         std::fs::write(
             kimi_root.join("session_index.jsonl"),
-            format!(
-                r#"{{"sessionId":"sess_t5k","sessionDir":"wd_demo/session_t5k","workDir":"/w"}}"#
-            ) + "\n",
+            r#"{"sessionId":"sess_t5k","sessionDir":"wd_demo/session_t5k","workDir":"/w"}"#
+                .to_string()
+                + "\n",
         )
         .unwrap();
         let payload_val: serde_json::Value = serde_json::from_str(Q_MULTI_PAYLOAD).unwrap();

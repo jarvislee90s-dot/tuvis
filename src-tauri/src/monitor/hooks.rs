@@ -999,6 +999,7 @@ fn parse_clear_spool_name(filename: &str) -> Option<(&str, i64)> {
 ///
 /// - 读取 / 解析失败 → `Err(())`（状态未知，调用方不得据此复制或放行）；
 /// - 超龄、超单会话上限、超全局上限的文件**都**入索引（这就是「持久」的含义）。
+#[expect(clippy::result_unit_err, reason = "保留现有未知状态接口及调用方判据")]
 pub fn full_spool_evidence_index(
     events_dir: &std::path::Path,
 ) -> Result<std::collections::HashSet<(String, String, i64)>, ()> {
@@ -1033,6 +1034,7 @@ pub fn full_spool_evidence_index(
 /// - `Ok(true)` = 该会话已无任何 spool 文件（可解闸）；
 /// - `Ok(false)` = 仍有文件（不得解闸）；
 /// - `Err(())` = 目录/文件读取失败（未知，不得解闸）。
+#[expect(clippy::result_unit_err, reason = "保留现有未知状态接口及调用方判据")]
 pub fn session_spool_cleared(events_dir: &std::path::Path, sid: &str) -> Result<bool, ()> {
     let entries = match fs::read_dir(events_dir) {
         Ok(e) => e,
@@ -1179,6 +1181,7 @@ pub(crate) enum SessionGate {
     /// 无待确认 Clear，但本进程尚未建立新代际证明（重启后的默认态）。
     Unproven,
     /// Clear 已提交确认、等待新代际证明（未阻写，但不可签发可写锚）。
+    #[expect(dead_code, reason = "保留状态机的显式代际状态")]
     Released,
     Proven(GenerationProof),
 }
@@ -1188,7 +1191,7 @@ pub(crate) enum SessionGate {
 /// 临界区持有——正是「同一同步边界」的实现前提。
 fn session_gate(session_id: &str) -> &'static std::sync::RwLock<SessionGate> {
     let mut map = SESSION_GATES.lock().unwrap_or_else(|e| e.into_inner());
-    *map.entry(session_id.to_string())
+    map.entry(session_id.to_string())
         .or_insert_with(|| Box::leak(Box::new(std::sync::RwLock::new(SessionGate::Unproven))))
     // 未知 = 不证明
 }
@@ -1427,17 +1430,6 @@ pub(crate) fn gate_read_for_test(
     gate_read_timed(lock).map(ClearGateReadGuard)
 }
 
-/// 测试夹具：持有会话写锁直到 Drop（用于验证发键侧限时读锁零发键）。
-#[cfg(test)]
-pub(crate) fn mark_pending_clear_block_held(
-    session_id: &str,
-) -> std::sync::RwLockWriteGuard<'static, SessionGate> {
-    let lock = session_gate(session_id);
-    let mut guard = lock.write().unwrap_or_else(|e| e.into_inner());
-    *guard = SessionGate::ClearBlocked;
-    guard
-}
-
 /// 测试夹具：以完整绑定信息登记证明（生产路径必须走 bound 入口）。
 #[cfg(test)]
 pub(crate) fn seed_generation_proof(tool: &str, sid: &str, source: &str, instance: &str) {
@@ -1451,12 +1443,6 @@ pub(crate) fn seed_generation_proof(tool: &str, sid: &str, source: &str, instanc
             instance_id: instance.to_string(),
         });
     }
-}
-
-#[cfg(test)]
-pub(crate) fn reset_pending_clear_blocks_for_test() {
-    let mut map = SESSION_GATES.lock().unwrap_or_else(|e| e.into_inner());
-    map.clear();
 }
 
 /// 把**本批次已捕获的不可变 Clear 事件**落为可重试 spool 证据（round 3）。
@@ -1661,14 +1647,6 @@ pub fn has_pending_clear_events(session_id: &str) -> bool {
         .lock()
         .unwrap_or_else(|e| e.into_inner());
     map.get(session_id).is_some_and(|v| !v.is_empty())
-}
-
-#[cfg(test)]
-pub(crate) fn reset_pending_clear_events_for_test() {
-    let mut map = PENDING_CLEAR_EVENTS
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
-    map.clear();
 }
 
 /// 仅在拿到明确更晚的可定序事件后由消费路径删除（不得因「本轮没有 Mark」删除）。

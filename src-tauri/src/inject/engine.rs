@@ -813,6 +813,9 @@ pub struct InjectFailure {
     pub fact: InjectWriteFact,
 }
 
+#[cfg(target_os = "macos")]
+type ScreenVerifier<'a> = dyn Fn(&[String]) -> Result<(), String> + 'a;
+
 /// 注入器缝（M7）：定位会话进程所在终端并注入文本/按键。
 /// 生产装配 [`RealInjector`]；测试可替换实现。
 pub trait Injector: Send + Sync {
@@ -1093,6 +1096,7 @@ pub trait Injector: Send + Sync {
     /// 执行；命中即零写（未发任何键）。默认实现给测试假体用：**先检查再委托**
     /// （等价保守，绝不静默丢弃检查）；`RealInjector` 覆写为真实顺序。
     #[cfg(target_os = "macos")]
+    #[expect(clippy::too_many_arguments, reason = "保留既有平台注入接口与校验边界")]
     fn locate_and_send_key_bound_deadline_checked(
         &self,
         pid: u32,
@@ -1100,7 +1104,7 @@ pub trait Injector: Send + Sync {
         spec: &crate::inject::families::FamilySpec,
         deadline: Option<std::time::Instant>,
         target: Option<&crate::inject::macos_console::ScreenReadTarget>,
-        verify: Option<&dyn Fn(&[String]) -> Result<(), String>>,
+        verify: Option<&ScreenVerifier<'_>>,
         pre_write: &dyn Fn() -> Result<(), String>,
     ) -> Result<(), String> {
         // 默认（测试假体）：无锁内屏读能力——显式丢弃 verify 并只做 pre_write
@@ -1114,6 +1118,7 @@ pub trait Injector: Send + Sync {
     /// 默认实现保守拒绝（测试假体不得静默绕过检查）。
     #[cfg(target_os = "macos")]
     #[doc(hidden)]
+    #[expect(clippy::too_many_arguments, reason = "保留既有平台注入接口与校验边界")]
     fn bound_send_with_pre_write(
         &self,
         _pid: u32,
@@ -1121,7 +1126,7 @@ pub trait Injector: Send + Sync {
         _spec: &crate::inject::families::FamilySpec,
         _deadline: Option<std::time::Instant>,
         _target: Option<&crate::inject::macos_console::ScreenReadTarget>,
-        _verify: Option<&dyn Fn(&[String]) -> Result<(), String>>,
+        _verify: Option<&ScreenVerifier<'_>>,
         _pre_write: Option<&dyn Fn() -> Result<(), String>>,
     ) -> Result<(), String> {
         Err("INJECT_TARGET_DRIFT: 绑定发键实现缺失".into())
@@ -1486,7 +1491,7 @@ impl Injector for RealInjector {
         spec: &crate::inject::families::FamilySpec,
         deadline: Option<std::time::Instant>,
         target: Option<&crate::inject::macos_console::ScreenReadTarget>,
-        verify: Option<&dyn Fn(&[String]) -> Result<(), String>>,
+        verify: Option<&ScreenVerifier<'_>>,
         pre_write: &dyn Fn() -> Result<(), String>,
     ) -> Result<(), String> {
         self.bound_send_with_pre_write(pid, key, spec, deadline, target, verify, Some(pre_write))
@@ -1502,7 +1507,7 @@ impl Injector for RealInjector {
         spec: &crate::inject::families::FamilySpec,
         deadline: Option<std::time::Instant>,
         target: Option<&crate::inject::macos_console::ScreenReadTarget>,
-        verify: Option<&dyn Fn(&[String]) -> Result<(), String>>,
+        verify: Option<&ScreenVerifier<'_>>,
         pre_write: Option<&dyn Fn() -> Result<(), String>>,
     ) -> Result<(), String> {
         macos_bound_send_key_inner(
@@ -1922,6 +1927,173 @@ impl Injector for RealInjector {
     }
     fn locate_and_send_key_inner(&self, _pid: u32, _key: &str) -> Result<(), String> {
         Err("INJECT_PLATFORM_UNSUPPORTED: 平台不支持".into())
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[allow(clippy::too_many_arguments)]
+/// 【T7 P1】**锁内新屏复核**：在已持有 GUI 锁、且调用方已复核目标未漂移之后，
+/// 用生产屏读重读**同一目标**当前屏并执行不可变 BoundAction 的 verify。
+///
+/// 只读、不取 DB、不取会话锁（发键方已持会话读锁）。`verify=None`（非批量调用方）
+/// 跳过；`verify=Some` 时屏读失败或 verify 拒绝 → 零写错误（绝不发旧屏键）。
+#[cfg(target_os = "macos")]
+fn verify_locked_screen(pid: u32, verify: Option<&ScreenVerifier<'_>>) -> Result<(), String> {
+    let Some(verify) = verify else {
+        return Ok(());
+    };
+    let Some(lines) = crate::inject::macos_console::read_screen_lines_for_pid(pid) else {
+        // **实际写入前**的明确零写：question.rs 的 batch_send_reason 把该前缀
+        // 映射为 definitely_unsent（不发、不升 possibly），账本据此回落。
+        return Err("INJECT_SCREEN_ABORT: 锁内屏读不可用——未发任何键".into());
+    };
+    verify(&lines)
+        .map_err(|reason| format!("INJECT_SCREEN_ABORT: 锁内最终屏漂移（{reason}）——未发任何键"))
+}
+
+#[cfg(target_os = "macos")]
+fn macos_bound_send_key_inner(
+    pid: u32,
+    key: &str,
+    _spec: &crate::inject::families::FamilySpec,
+    deadline: Option<std::time::Instant>,
+    target: Option<&crate::inject::macos_console::ScreenReadTarget>,
+    verify: Option<&ScreenVerifier<'_>>,
+    pre_write: &dyn Fn() -> Result<(), String>,
+) -> Result<(), String> {
+    use crate::inject::macos_console::{MacTerminalHost, ScreenReadTarget};
+    if let Some(reason) = forbidden_key_reason(key) {
+        return Err(reason);
+    }
+    let deadline =
+        deadline.unwrap_or_else(|| std::time::Instant::now() + std::time::Duration::from_secs(30));
+    let target = target.ok_or("INJECT_TARGET_DRIFT: 终端目标不可核验，本次按键未发送")?;
+    if ScreenReadTarget::current(pid).as_ref() != Some(target) {
+        return Err("INJECT_TARGET_DRIFT: 终端目标已变化，本次按键未发送".into());
+    }
+    match &target.host {
+        MacTerminalHost::Tmux { pane_id } => {
+            // 发键前复核 pane 绑定：入口 current(pid) 之后若有别的动作
+            // （此处虽无，仍保留纵深）复制模式/死亡/漂移都必须零发键，
+            // 明确回报目标变化原因，不回退其他宿主。
+            if ScreenReadTarget::current(pid).as_ref() != Some(target) {
+                return Err("INJECT_TARGET_DRIFT: 终端 pane 状态已变化，本次按键未发送".into());
+            }
+            // 【T7 P1】GUI/宿主锁内**新屏**复核（同目标）：锁外缓存屏不得作为
+            // 最终验证依据——等待期间用户可能已切题/改选项。读失败或 verify 漂移
+            // 一律零写。
+            verify_locked_screen(pid, verify)?;
+            // round 13：底层写前检查（目标核验完成之后、首次写入之前）。
+            pre_write()?;
+            let mut command = std::process::Command::new("tmux");
+            command.args(tmux_key_args(pane_id, key));
+            let output = crate::window::applescript::command_with_deadline(&mut command, deadline)
+                .map_err(|error| {
+                    // spawn 前失败（并发槽/启动失败/截止先于 spawn）是确定未发送；
+                    // 只有命令已启动后的超时/读错才可能是「已送达但结果未知」。
+                    let definite_zero = [
+                        "COMMAND_SPAWN_FAIL",
+                        "COMMAND_CONCURRENCY_LIMIT",
+                        "COMMAND_DEADLINE_EXPIRED",
+                        "INJECT_DEADLINE_EXPIRED",
+                    ]
+                    .iter()
+                    .any(|prefix| error.starts_with(prefix));
+                    if definite_zero {
+                        format!("INJECT_SEND_NOT_STARTED: 本次按键未发送：{error}")
+                    } else {
+                        format!(
+                            "INJECT_FOCUS_DRIFT_UNCERTAIN: 按键可能已送达，请先核对终端：{error}"
+                        )
+                    }
+                })?;
+            if output.success {
+                Ok(())
+            } else {
+                Err("INJECT_TMUX_KEY_FAIL: tmux 按键结果不确定，请核对终端".into())
+            }
+        }
+        host => {
+            let _guard = gui_key_lock(Some(deadline))?;
+            if ScreenReadTarget::current(pid).as_ref() != Some(target) {
+                return Err("INJECT_TARGET_DRIFT: 终端目标已变化，本次按键未发送".into());
+            }
+            let suffix = target
+                .identity
+                .tty
+                .rsplit('/')
+                .next()
+                .unwrap_or(&target.identity.tty);
+            if is_high_impact_key(key) {
+                // 设计 A：聚焦就绪（≤400ms ready 循环）在第一段脚本内完成，
+                // 返回后立即在 Rust 侧重跑 current(pid)（含 ps foreground），
+                // 才把发键脚本交出去——就绪窗内 shell 接管 tty/tpgid 可以拦截。
+                let focus_script = match host {
+                    MacTerminalHost::ITerm2 { .. } => iterm_focus_ready_script(suffix),
+                    MacTerminalHost::TerminalApp { .. } => terminal_focus_ready_script(suffix),
+                    MacTerminalHost::Tmux { .. } => unreachable!(),
+                };
+                // 就绪段不含任何发键动作：超时/启动失败/脚本错误都证明零发送，
+                // 必须映射为确定未发送码（INJECT_FOCUS_UNVERIFIED 在
+                // key_definitely_unsent 白名单内），不得沿用「可能已送达」。
+                crate::window::applescript::execute_key_applescript_with_deadline(
+                    &focus_script,
+                    deadline,
+                )
+                .map_err(|error| {
+                    format!("INJECT_FOCUS_UNVERIFIED: 终端聚焦就绪失败，本次按键未发送：{error}")
+                })?;
+                if ScreenReadTarget::current(pid).as_ref() != Some(target) {
+                    return Err("INJECT_TARGET_DRIFT: 终端前台进程组已变化，本次按键未发送".into());
+                }
+                let key_script = match host {
+                    MacTerminalHost::ITerm2 { .. } => iterm_send_key_final_script(suffix, key),
+                    MacTerminalHost::TerminalApp { .. } => {
+                        terminal_send_key_final_script(suffix, key)
+                    }
+                    MacTerminalHost::Tmux { .. } => unreachable!(),
+                };
+                // 【T7 P1】GUI 锁 + 聚焦就绪 + 原目标复核之后，用**锁内新屏**验证
+                // 不可变 BoundAction；屏不可用/漂移 → 零写（不得凭锁前缓存屏发键）。
+                verify_locked_screen(pid, verify)?;
+                // round 13：首次写前检查。
+                pre_write()?;
+                crate::window::applescript::execute_key_applescript_with_deadline(
+                    &key_script,
+                    deadline,
+                )
+            } else {
+                // round 14：**所有** checked GUI 按键（含非高影响键）都先完成聚焦
+                // 等待 + 目标复核，再 pre_write，最后用**不再等待/换焦**的 final 脚本。
+                let focus_script = match host {
+                    MacTerminalHost::ITerm2 { .. } => iterm_focus_ready_script(suffix),
+                    MacTerminalHost::TerminalApp { .. } => terminal_focus_ready_script(suffix),
+                    MacTerminalHost::Tmux { .. } => unreachable!(),
+                };
+                crate::window::applescript::execute_key_applescript_with_deadline(
+                    &focus_script,
+                    deadline,
+                )
+                .map_err(|error| {
+                    format!("INJECT_FOCUS_UNVERIFIED: 终端聚焦就绪失败，本次按键未发送：{error}")
+                })?;
+                if ScreenReadTarget::current(pid).as_ref() != Some(target) {
+                    return Err("INJECT_TARGET_DRIFT: 终端前台进程组已变化，本次按键未发送".into());
+                }
+                // 【T7 P1】锁内新屏验证（同目标），之后才 pre_write → final 发键。
+                verify_locked_screen(pid, verify)?;
+                pre_write()?;
+                // final 脚本只做「焦点/会话仍是目标」的守卫 + 发键，不再 select/activate。
+                let script = match host {
+                    MacTerminalHost::ITerm2 { .. } => iterm_send_key_final_script(suffix, key),
+                    MacTerminalHost::TerminalApp { .. } => {
+                        terminal_send_key_final_script(suffix, key)
+                    }
+                    MacTerminalHost::Tmux { .. } => unreachable!(),
+                };
+                crate::window::applescript::execute_key_applescript_with_deadline(&script, deadline)
+            }
+        }
     }
 }
 
@@ -3493,175 +3665,5 @@ esac
         // 域外：未知键名 + 大小写敏感（"Up" ≠ "up"）→ None
         assert!(vk_arrow_records("bad", &FakeLayout).is_none());
         assert!(vk_arrow_records("Up", &FakeLayout).is_none());
-    }
-}
-
-#[cfg(target_os = "macos")]
-#[allow(clippy::too_many_arguments)]
-/// 【T7 P1】**锁内新屏复核**：在已持有 GUI 锁、且调用方已复核目标未漂移之后，
-/// 用生产屏读重读**同一目标**当前屏并执行不可变 BoundAction 的 verify。
-///
-/// 只读、不取 DB、不取会话锁（发键方已持会话读锁）。`verify=None`（非批量调用方）
-/// 跳过；`verify=Some` 时屏读失败或 verify 拒绝 → 零写错误（绝不发旧屏键）。
-#[cfg(target_os = "macos")]
-fn verify_locked_screen(
-    pid: u32,
-    verify: Option<&dyn Fn(&[String]) -> Result<(), String>>,
-) -> Result<(), String> {
-    let Some(verify) = verify else {
-        return Ok(());
-    };
-    let Some(lines) = crate::inject::macos_console::read_screen_lines_for_pid(pid) else {
-        // **实际写入前**的明确零写：question.rs 的 batch_send_reason 把该前缀
-        // 映射为 definitely_unsent（不发、不升 possibly），账本据此回落。
-        return Err("INJECT_SCREEN_ABORT: 锁内屏读不可用——未发任何键".into());
-    };
-    verify(&lines)
-        .map_err(|reason| format!("INJECT_SCREEN_ABORT: 锁内最终屏漂移（{reason}）——未发任何键"))
-}
-
-#[cfg(target_os = "macos")]
-fn macos_bound_send_key_inner(
-    pid: u32,
-    key: &str,
-    _spec: &crate::inject::families::FamilySpec,
-    deadline: Option<std::time::Instant>,
-    target: Option<&crate::inject::macos_console::ScreenReadTarget>,
-    verify: Option<&dyn Fn(&[String]) -> Result<(), String>>,
-    pre_write: &dyn Fn() -> Result<(), String>,
-) -> Result<(), String> {
-    use crate::inject::macos_console::{MacTerminalHost, ScreenReadTarget};
-    if let Some(reason) = forbidden_key_reason(key) {
-        return Err(reason);
-    }
-    let deadline =
-        deadline.unwrap_or_else(|| std::time::Instant::now() + std::time::Duration::from_secs(30));
-    let target = target.ok_or("INJECT_TARGET_DRIFT: 终端目标不可核验，本次按键未发送")?;
-    if ScreenReadTarget::current(pid).as_ref() != Some(target) {
-        return Err("INJECT_TARGET_DRIFT: 终端目标已变化，本次按键未发送".into());
-    }
-    match &target.host {
-        MacTerminalHost::Tmux { pane_id } => {
-            // 发键前复核 pane 绑定：入口 current(pid) 之后若有别的动作
-            // （此处虽无，仍保留纵深）复制模式/死亡/漂移都必须零发键，
-            // 明确回报目标变化原因，不回退其他宿主。
-            if ScreenReadTarget::current(pid).as_ref() != Some(target) {
-                return Err("INJECT_TARGET_DRIFT: 终端 pane 状态已变化，本次按键未发送".into());
-            }
-            // 【T7 P1】GUI/宿主锁内**新屏**复核（同目标）：锁外缓存屏不得作为
-            // 最终验证依据——等待期间用户可能已切题/改选项。读失败或 verify 漂移
-            // 一律零写。
-            verify_locked_screen(pid, verify)?;
-            // round 13：底层写前检查（目标核验完成之后、首次写入之前）。
-            pre_write()?;
-            let mut command = std::process::Command::new("tmux");
-            command.args(tmux_key_args(pane_id, key));
-            let output = crate::window::applescript::command_with_deadline(&mut command, deadline)
-                .map_err(|error| {
-                    // spawn 前失败（并发槽/启动失败/截止先于 spawn）是确定未发送；
-                    // 只有命令已启动后的超时/读错才可能是「已送达但结果未知」。
-                    let definite_zero = [
-                        "COMMAND_SPAWN_FAIL",
-                        "COMMAND_CONCURRENCY_LIMIT",
-                        "COMMAND_DEADLINE_EXPIRED",
-                        "INJECT_DEADLINE_EXPIRED",
-                    ]
-                    .iter()
-                    .any(|prefix| error.starts_with(prefix));
-                    if definite_zero {
-                        format!("INJECT_SEND_NOT_STARTED: 本次按键未发送：{error}")
-                    } else {
-                        format!(
-                            "INJECT_FOCUS_DRIFT_UNCERTAIN: 按键可能已送达，请先核对终端：{error}"
-                        )
-                    }
-                })?;
-            if output.success {
-                Ok(())
-            } else {
-                Err("INJECT_TMUX_KEY_FAIL: tmux 按键结果不确定，请核对终端".into())
-            }
-        }
-        host => {
-            let _guard = gui_key_lock(Some(deadline))?;
-            if ScreenReadTarget::current(pid).as_ref() != Some(target) {
-                return Err("INJECT_TARGET_DRIFT: 终端目标已变化，本次按键未发送".into());
-            }
-            let suffix = target
-                .identity
-                .tty
-                .rsplit('/')
-                .next()
-                .unwrap_or(&target.identity.tty);
-            if is_high_impact_key(key) {
-                // 设计 A：聚焦就绪（≤400ms ready 循环）在第一段脚本内完成，
-                // 返回后立即在 Rust 侧重跑 current(pid)（含 ps foreground），
-                // 才把发键脚本交出去——就绪窗内 shell 接管 tty/tpgid 可以拦截。
-                let focus_script = match host {
-                    MacTerminalHost::ITerm2 { .. } => iterm_focus_ready_script(suffix),
-                    MacTerminalHost::TerminalApp { .. } => terminal_focus_ready_script(suffix),
-                    MacTerminalHost::Tmux { .. } => unreachable!(),
-                };
-                // 就绪段不含任何发键动作：超时/启动失败/脚本错误都证明零发送，
-                // 必须映射为确定未发送码（INJECT_FOCUS_UNVERIFIED 在
-                // key_definitely_unsent 白名单内），不得沿用「可能已送达」。
-                crate::window::applescript::execute_key_applescript_with_deadline(
-                    &focus_script,
-                    deadline,
-                )
-                .map_err(|error| {
-                    format!("INJECT_FOCUS_UNVERIFIED: 终端聚焦就绪失败，本次按键未发送：{error}")
-                })?;
-                if ScreenReadTarget::current(pid).as_ref() != Some(target) {
-                    return Err("INJECT_TARGET_DRIFT: 终端前台进程组已变化，本次按键未发送".into());
-                }
-                let key_script = match host {
-                    MacTerminalHost::ITerm2 { .. } => iterm_send_key_final_script(suffix, key),
-                    MacTerminalHost::TerminalApp { .. } => {
-                        terminal_send_key_final_script(suffix, key)
-                    }
-                    MacTerminalHost::Tmux { .. } => unreachable!(),
-                };
-                // 【T7 P1】GUI 锁 + 聚焦就绪 + 原目标复核之后，用**锁内新屏**验证
-                // 不可变 BoundAction；屏不可用/漂移 → 零写（不得凭锁前缓存屏发键）。
-                verify_locked_screen(pid, verify)?;
-                // round 13：首次写前检查。
-                pre_write()?;
-                crate::window::applescript::execute_key_applescript_with_deadline(
-                    &key_script,
-                    deadline,
-                )
-            } else {
-                // round 14：**所有** checked GUI 按键（含非高影响键）都先完成聚焦
-                // 等待 + 目标复核，再 pre_write，最后用**不再等待/换焦**的 final 脚本。
-                let focus_script = match host {
-                    MacTerminalHost::ITerm2 { .. } => iterm_focus_ready_script(suffix),
-                    MacTerminalHost::TerminalApp { .. } => terminal_focus_ready_script(suffix),
-                    MacTerminalHost::Tmux { .. } => unreachable!(),
-                };
-                crate::window::applescript::execute_key_applescript_with_deadline(
-                    &focus_script,
-                    deadline,
-                )
-                .map_err(|error| {
-                    format!("INJECT_FOCUS_UNVERIFIED: 终端聚焦就绪失败，本次按键未发送：{error}")
-                })?;
-                if ScreenReadTarget::current(pid).as_ref() != Some(target) {
-                    return Err("INJECT_TARGET_DRIFT: 终端前台进程组已变化，本次按键未发送".into());
-                }
-                // 【T7 P1】锁内新屏验证（同目标），之后才 pre_write → final 发键。
-                verify_locked_screen(pid, verify)?;
-                pre_write()?;
-                // final 脚本只做「焦点/会话仍是目标」的守卫 + 发键，不再 select/activate。
-                let script = match host {
-                    MacTerminalHost::ITerm2 { .. } => iterm_send_key_final_script(suffix, key),
-                    MacTerminalHost::TerminalApp { .. } => {
-                        terminal_send_key_final_script(suffix, key)
-                    }
-                    MacTerminalHost::Tmux { .. } => unreachable!(),
-                };
-                crate::window::applescript::execute_key_applescript_with_deadline(&script, deadline)
-            }
-        }
     }
 }

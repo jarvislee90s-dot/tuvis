@@ -6629,6 +6629,8 @@ fn kimi_batch_checked(screen: &[String], question: &Question) -> Option<Vec<bool
 /// 复用 `pending_toggle`（绝不因方向键覆盖）。绑定失败（题页/不可绑定）→ Err 零写，
 /// 原因帧写回 gate。最终屏的题页/焦点复核由生产发送层（锁内）与 `run_toggle_stages`
 /// 的逐步读屏共同承担。
+type GateSend<'a> = dyn FnMut(&str, Option<usize>, Option<&[String]>) -> Result<(), String> + 'a;
+
 struct SingleToggleTerminal<'a, T> {
     terminal: &'a mut T,
     toggles: usize,
@@ -6639,7 +6641,7 @@ struct SingleToggleTerminal<'a, T> {
     /// 未聚焦 → requires_focus 恒 false）。
     last_screen: Option<Vec<String>>,
     /// 发键前绑定回调：`(key, focus_row, step_screen) -> Result<(), String>`
-    gate_send: &'a mut dyn FnMut(&str, Option<usize>, Option<&[String]>) -> Result<(), String>,
+    gate_send: &'a mut GateSend<'a>,
     /// 【第十二轮 C1/C2】每请求投递账本（借用执行器的同一实例）：写调用前标记
     /// InFlight，成功标记 Written，失败按错误分类推进。
     ledger: &'a BatchWriteLedger,
@@ -7593,6 +7595,7 @@ impl BatchGate {
     }
 
     /// 绑定切勾/数字直选：登记为 current，同时作为待空格保留（若就是空格）。
+    #[expect(clippy::too_many_arguments, reason = "保留问答动作绑定的既有参数")]
     pub(crate) fn bind_toggle(
         &mut self,
         action: BatchSendAction,
@@ -8654,6 +8657,7 @@ pub(crate) fn batch_send_reason(error: &str) -> &'static str {
     }
 }
 
+#[expect(clippy::too_many_arguments, reason = "保留锁内核验发送的既有参数")]
 pub(crate) fn dispatch_verified_send<F>(
     gate: &std::cell::RefCell<BatchGate>,
     key: &str,
@@ -8910,7 +8914,7 @@ pub(crate) fn execute_batch_submit(
                     }
                     Ok(())
                 };
-                return dispatch_verified_send(
+                dispatch_verified_send(
                     &gate,
                     key,
                     idx,
@@ -8928,7 +8932,7 @@ pub(crate) fn execute_batch_submit(
                             &pre_write_text,
                         )
                     },
-                );
+                )
             } else if matches!(key, "space" | "tab" | "up" | "down" | "right" | "enter")
                 || (key.len() == 1 && key.as_bytes()[0].is_ascii_digit() && key != "0")
             {
@@ -9254,8 +9258,7 @@ pub(crate) fn execute_batch_submit_with_final_screen_gate<T: MenuTerminal>(
         None,
         &{
             // 本入口无跨层超时共享需求：用局部账本
-            let l = BatchWriteLedger::default();
-            l
+            BatchWriteLedger::default()
         },
     )
 }
@@ -12045,10 +12048,9 @@ mod tests {
         let rows = parse_question_rows(&step1_no_focus);
         assert_eq!(unique_focused_row(&rows), None, "第二步屏焦点确实缺失");
         assert!(
-            BatchGate::nav_target_at(&step1_no_focus, Some(1))
+            !BatchGate::nav_target_at(&step1_no_focus, Some(1))
                 .map(|t| t.requires_focus)
-                .unwrap_or(false)
-                == false,
+                .unwrap_or(false),
             "若按 initial 推 requires_focus 会错为 false —— 必须由调用方显式拒绝"
         );
         // 走位回调的拒绝语义：明确 expected focus 但该步屏非唯一焦点 → navigation_focus_unreadable
@@ -13453,7 +13455,7 @@ mod tests {
             gate.verify_post_toggle_bound(&bound, "claude", &base, &q, &[false, false], true);
         assert_eq!(first, Err("toggle_not_flipped:pending".to_string()));
         assert!(BatchGate::post_toggle_pending(
-            first.as_ref().err().expect("待确认").as_str()
+            first.as_ref().expect_err("待确认").as_str()
         ));
         assert!(gate
             .verify_post_toggle_bound(&bound, "claude", &flipped, &q, &[false, false], true)
@@ -14304,7 +14306,7 @@ mod tests {
             "reason={:?}",
             res.reason_code
         );
-        assert_eq!(keys.iter().filter(|k| k.as_str() == "1").count() >= 1, true);
+        assert!(keys.iter().any(|k| k.as_str() == "1"));
     }
 
     /// 【复审 Important 1】OpenCode 字符层焦点不可读：切勾（space）依赖焦点时

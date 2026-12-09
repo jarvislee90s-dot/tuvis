@@ -417,14 +417,14 @@ fn native_home() -> Option<std::path::PathBuf> {
 }
 
 #[cfg(test)]
-static NATIVE_EVIDENCE_OVERRIDE: std::sync::Mutex<
-    Option<Box<dyn Fn(&str, &str, usize) -> Option<String> + Send + Sync>>,
-> = std::sync::Mutex::new(None);
+type NativeEvidenceFn = dyn Fn(&str, &str, usize) -> Option<String> + Send + Sync;
 
 #[cfg(test)]
-pub(crate) fn set_native_evidence_override_for_test(
-    f: Option<Box<dyn Fn(&str, &str, usize) -> Option<String> + Send + Sync>>,
-) {
+static NATIVE_EVIDENCE_OVERRIDE: std::sync::Mutex<Option<Box<NativeEvidenceFn>>> =
+    std::sync::Mutex::new(None);
+
+#[cfg(test)]
+pub(crate) fn set_native_evidence_override_for_test(f: Option<Box<NativeEvidenceFn>>) {
     *NATIVE_EVIDENCE_OVERRIDE
         .lock()
         .unwrap_or_else(|e| e.into_inner()) = f;
@@ -444,7 +444,7 @@ impl Drop for NativeEvidenceGuard {
 
 #[cfg(test)]
 pub(crate) fn with_native_evidence_override(
-    f: Option<Box<dyn Fn(&str, &str, usize) -> Option<String> + Send + Sync>>,
+    f: Option<Box<NativeEvidenceFn>>,
 ) -> NativeEvidenceGuard {
     set_native_evidence_override_for_test(f);
     NativeEvidenceGuard

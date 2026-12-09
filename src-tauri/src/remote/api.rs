@@ -4534,8 +4534,7 @@ fn latest_plan_event(msgs: &[crate::remote::content::SessionMessage]) -> Option<
     };
     let body_src = msgs
         .iter()
-        .filter(|m| m.kind == "plan" && same_event(m))
-        .next_back()
+        .rfind(|m| m.kind == "plan" && same_event(m))
         .unwrap_or(anchor);
     let body = ApprovePlanBody {
         content: body_src.content.clone(),
@@ -4552,8 +4551,7 @@ fn latest_plan_event(msgs: &[crate::remote::content::SessionMessage]) -> Option<
                 // 同事件内更靠后的文件卡也可（事件内唯一）。
                 msgs.iter()
                     .skip(anchor_idx + 1)
-                    .filter(|m| m.kind == "plan-file" && same_event(m))
-                    .next_back()
+                    .rfind(|m| m.kind == "plan-file" && same_event(m))
                     .map(|m| m.content.clone())
             })
     };
