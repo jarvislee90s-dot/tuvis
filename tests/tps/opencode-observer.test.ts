@@ -56,12 +56,16 @@ function ev(
 /** 假宿主：subscribe 返回一个**自身没有 next** 的合法 AsyncIterable（acceptance 关卡） */
 function fakeHost(events: Array<Record<string, unknown>>) {
   const queue = [...events];
+  let done = false;
   const stream: Record<symbol, unknown> = {
     [Symbol.asyncIterator]() {
       let i = 0;
       return {
-        next: async () =>
-          i < queue.length ? { value: queue[i++]!, done: false } : { value: undefined, done: true },
+        next: async () => {
+          if (i < queue.length) return { value: queue[i++]!, done: false };
+          done = true;
+          return { value: undefined, done: true };
+        },
       };
     },
   };
@@ -69,25 +73,48 @@ function fakeHost(events: Array<Record<string, unknown>>) {
     event: {
       subscribe: async () => stream,
     },
+    isDone: () => done,
   };
 }
 
-/** 跑完一轮观察并读回事实行（teardown 即冲刷；文件读回为 JSON 行数组） */
+/** 等待预期行实际落盘，避免把异步 append 的发起当作完成。 */
 async function observe(
   home: string,
   events: Array<Record<string, unknown>>,
   host: ReturnType<typeof fakeHost>,
-  depsOverride?: Record<string, unknown>
+  depsOverride?: Record<string, unknown>,
+  expectedDiagnostic?: string
 ): Promise<Array<Record<string, unknown>>> {
   const observer = createTpsObserver({ ...testDeps(home), ...depsOverride });
   const teardown = await observer.setup(host as never);
-  await new Promise((r) => setTimeout(r, 20)); // 让消费循环吃完全部队列
-  await teardown?.();
-  const text = fs.readFileSync(factsPath(home), "utf8");
-  return text
-    .split("\n")
-    .filter((l) => l.trim().length > 0)
-    .map((l) => JSON.parse(l) as Record<string, unknown>);
+  const expectedCount = new Set(
+    events.filter((event) => event.type !== "session.usage.updated").map((event) => event.id)
+  ).size;
+  let rows: Array<Record<string, unknown>> = [];
+  try {
+    await expect
+      .poll(
+        () => {
+          try {
+            const text = fs.readFileSync(factsPath(home), "utf8");
+            rows = text
+              .split("\n")
+              .filter((line) => line.trim().length > 0)
+              .map((line) => JSON.parse(line) as Record<string, unknown>);
+            return expectedDiagnostic
+              ? rows.some((row) => row.type === expectedDiagnostic)
+              : host.isDone() && factRows(rows).length >= expectedCount;
+          } catch {
+            return false;
+          }
+        },
+        { timeout: 2000, interval: 10 }
+      )
+      .toBe(true);
+    return rows;
+  } finally {
+    await teardown?.();
+  }
 }
 
 const S1 = "sess-1";
@@ -195,12 +222,18 @@ describe("OpenCode 观察插件（Task 6）", () => {
         },
       },
     };
-    const rows1 = await observe(home, [], throwing as never);
+    const rows1 = await observe(home, [], throwing as never, undefined, "diag:subscribe-throw");
     expect(rows1.some((r) => String(r.type).startsWith("diag:"))).toBe(true);
 
     // 返回值既不可迭代也不是回调 → 诊断行（不猜接口、不静默吞）
     const unsupported = { event: { subscribe: async () => 42 } };
-    const rows2 = await observe(home, [], unsupported as never);
+    const rows2 = await observe(
+      makeTempHome(),
+      [],
+      unsupported as never,
+      undefined,
+      "diag:stream-unsupported"
+    );
     expect(rows2.some((r) => r.type === "diag:stream-unsupported")).toBe(true);
   });
 
