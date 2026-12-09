@@ -2633,9 +2633,14 @@ export async function sessionModeSwitch(
   sessionId: string,
   target: MamMode,
   group?: ModeGroupId,
-  identity?: SessionModeTargetIdentity
+  identity?: SessionModeTargetIdentity,
+  step?: { from: string; confirmed: boolean }
 ): Promise<SessionModeSwitchResult> {
   const body: Record<string, unknown> = { sessionId, target };
+  if (step) {
+    body.expectedCurrent = step.from;
+    body.confirmWiden = step.confirmed;
+  }
   if (group !== undefined) body.group = group;
   if (identity !== undefined) {
     body.expectedHostId = identity.expectedHostId.trim();

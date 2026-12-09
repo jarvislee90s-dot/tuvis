@@ -1206,9 +1206,15 @@ pub(crate) fn inject_text_spec_release(
     text: &str,
     spec: &FamilySpec,
 ) -> Result<Option<u32>, String> {
-    inject_text_spec_core(pid, text, spec)
-        .map(|(_, release)| release)
-        .map_err(|failure| failure.message)
+    inject_text_spec_release_fact(pid, text, spec).map_err(|failure| failure.message)
+}
+
+pub(crate) fn inject_text_spec_release_fact(
+    pid: u32,
+    text: &str,
+    spec: &FamilySpec,
+) -> Result<Option<u32>, super::engine::InjectFailure> {
+    inject_text_spec_core(pid, text, spec).map(|(_, release)| release)
 }
 
 /// 【P1】带**写前检查**的文本注入（含隐式提交回车）：`pre_write` 在控制台锁 +

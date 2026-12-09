@@ -5723,6 +5723,7 @@ pub async fn session_approve(
                 return Some(Err("approval_held:terminal_input_required".into()));
             }
             let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+            let target_number = target;
             let sent_keys = std::cell::RefCell::new(Vec::<String>::new());
             let uncertain_delivery = std::cell::Cell::new(false);
             let outcome = dispatch_macos_approval(
@@ -5743,7 +5744,32 @@ pub async fn session_approve(
                 },
                 |key| {
                     let target = crate::inject::macos_console::ScreenReadTarget::current(pid);
-                    let result = injector.locate_and_send_key_bound_deadline(pid, key, &spec, Some(deadline), target.as_ref());
+                    let verify = |lines: &[String]| -> Result<(), String> {
+                        let options = macos_approval_dialog_options(lines)
+                            .ok_or("RAPI_APPROVAL_UNAVAILABLE: 审批屏读不可用，请人工核对")?;
+                        if macos_approval_identity(lines).as_deref() != Some(identity.as_slice())
+                            || options.len() != expected.len()
+                            || !options.iter().zip(expected).all(|(a, b)| a.number == b.number && a.label == b.label)
+                            || (key == "enter" && (options.iter().filter(|o| o.highlighted).count() != 1
+                                || !options.iter().any(|o| o.highlighted && o.number == target_number)))
+                        {
+                            return Err("RAPI_APPROVAL_CHANGED: 审批对话框已变化，请在终端核对".into());
+                        }
+                        if key == "enter" && plan_expected {
+                            let page = (approve_probe_st.message_source)(&approval_tool, &approve_sid, QUESTION_SCAN_TAIL_LIMIT)
+                                .map_err(|_| "RAPI_APPROVAL_CHANGED: 计划不可核验，请在终端核对")?;
+                            if plan_pending_tail_index(&page.messages).is_none() {
+                                return Err("RAPI_APPROVAL_CHANGED: 计划已变化，请在终端核对".into());
+                            }
+                            let binding = resolve_plan_binding(&approval_tool, &approval_cwd, approval_home.as_deref(), &approve_sid, identity, &page.messages);
+                            if approval_identity_token(&approve_sid, pid, identity, binding.as_ref(), injector.requires_bound_target()).as_deref() != Some(raw_identity.as_str()) {
+                                return Err("RAPI_APPROVAL_CHANGED: 计划已变化，请在终端核对".into());
+                            }
+                        }
+                        Ok(())
+                    };
+                    let checked_verify = |lines: &[String]| verify(lines).map_err(|error| format!("INJECT_SCREEN_ABORT: 锁内审批核验失败，未发送按键：{error}"));
+                    let result = injector.locate_and_send_key_bound_deadline_checked(pid, key, &spec, Some(deadline), target.as_ref(), Some(&checked_verify), &|| Ok(()));
                     if result.as_ref().err().is_some_and(|error| !key_definitely_unsent(error)) {
                         uncertain_delivery.set(true);
                     }
@@ -11624,6 +11650,10 @@ pub struct SessionModeReq {
     /// 必填且必须 >0 并与当前目标的 pid 相同，否则 409 `target_changed`。
     #[serde(default, deserialize_with = "deserialize_present_option")]
     pub expected_pid: Option<Option<u32>>,
+    #[serde(default)]
+    pub expected_current: Option<String>,
+    #[serde(default)]
+    pub confirm_widen: bool,
 }
 
 /// 两段式注入的**菜单轮询预算**（毫秒）——第一段 `/permissions` 回车后，轮询等菜单画出，
@@ -11839,6 +11869,7 @@ fn now_millis() -> i64 {
 fn key_definitely_unsent(error: &str) -> bool {
     [
         "INJECT_GUI_BUSY",
+        "INJECT_SCREEN_ABORT",
         "INJECT_FOCUS_UNVERIFIED",
         "INJECT_TTY_LOCATE_FAIL",
         "INJECT_SEND_NOT_STARTED",
@@ -11848,6 +11879,22 @@ fn key_definitely_unsent(error: &str) -> bool {
     .iter()
     .any(|code| error.starts_with(code))
         || error == "Tab not found"
+}
+
+fn claude_step_confirmed(
+    lines: &[String],
+    group: crate::inject::mode::ModeGroupId,
+    expected: Option<crate::inject::mode::MamMode>,
+    target: crate::inject::mode::MamMode,
+    identity_bound: bool,
+    confirmed: bool,
+) -> bool {
+    let current = crate::inject::mode::parse_axis_from_screen("claude", group, lines);
+    identity_bound
+        && current.is_some()
+        && current == expected
+        && current.and_then(|v| crate::inject::mode::cycle_next("claude", v)) == Some(target)
+        && (target != crate::inject::mode::MamMode::Bypass || confirmed)
 }
 
 fn mode_step_final_screen_safe(
@@ -13450,6 +13497,11 @@ pub async fn session_mode_switch(
     let group_for_inject = group;
     // Important 7：注入闭包内要重读基线并跑有界回读——带上工具/组/目标/会话副本
     let mode_for_inject = mode;
+    let confirmed_step_from = req
+        .expected_current
+        .as_deref()
+        .and_then(crate::inject::mode::MamMode::parse);
+    let confirmed_step_widen = req.confirm_widen;
     let readback_for_inject = readback;
     let plan_label = label.to_string();
     // codex toggle 臂的屏读缝要的 sid 副本（闭包 move 走 sid 前再克隆一份；st 是
@@ -13789,6 +13841,21 @@ pub async fn session_mode_switch(
                         let tool_id = tool_for_inject.clone();
                         let verify = |lines: &[String]| -> Result<(), String> {
                             *locked_frame.borrow_mut() = Some(lines.to_vec());
+                            if tool_id == "claude"
+                                && !claude_step_confirmed(
+                                    lines,
+                                    group_for_inject,
+                                    confirmed_step_from,
+                                    mode_for_inject,
+                                    identity_requested,
+                                    confirmed_step_widen,
+                                )
+                            {
+                                return Err(
+                                    "INJECT_SCREEN_ABORT: 模式已变化或未确认，请重新核对终端"
+                                        .into(),
+                                );
+                            }
                             if mode_step_final_screen_safe(&tool_id, group_for_inject, lines) {
                                 Ok(())
                             } else {
@@ -13816,6 +13883,21 @@ pub async fn session_mode_switch(
                     #[cfg(target_os = "macos")]
                     {
                         let verify = |lines: &[String]| -> Result<(), String> {
+                            if tool_for_inject == "claude"
+                                && !claude_step_confirmed(
+                                    lines,
+                                    group_for_inject,
+                                    confirmed_step_from,
+                                    mode_for_inject,
+                                    identity_requested,
+                                    confirmed_step_widen,
+                                )
+                            {
+                                return Err(
+                                    "INJECT_SCREEN_ABORT: 模式已变化或未确认，请重新核对终端"
+                                        .into(),
+                                );
+                            }
                             if macos_mode_screen_safe(&tool_for_inject, lines)
                                 && mode_step_final_screen_safe(
                                     &tool_for_inject,
@@ -17485,6 +17567,45 @@ pub async fn create_projects(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn claude_plan_to_bypass_requires_confirmation_and_unchanged_final_frame() {
+        use crate::inject::mode::{MamMode, ModeGroupId};
+        let plan = vec![
+            "────────────────────────".into(),
+            ">".into(),
+            "⏸ plan mode on (shift+tab to cycle) · ← for agents".into(),
+        ];
+        let changed = vec![
+            "────────────────────────".into(),
+            ">".into(),
+            "⏸ manual mode on · ? for shortuts ·←for agents".into(),
+        ];
+        assert!(!super::claude_step_confirmed(
+            &plan,
+            ModeGroupId::Mode,
+            Some(MamMode::Plan),
+            MamMode::Bypass,
+            true,
+            false
+        ));
+        assert!(!super::claude_step_confirmed(
+            &changed,
+            ModeGroupId::Mode,
+            Some(MamMode::Plan),
+            MamMode::Bypass,
+            true,
+            true
+        ));
+        assert!(super::claude_step_confirmed(
+            &plan,
+            ModeGroupId::Mode,
+            Some(MamMode::Plan),
+            MamMode::Bypass,
+            true,
+            true
+        ));
+    }
+
     #[test]
     fn claude_step_final_frame_requires_known_mode() {
         use crate::inject::mode::ModeGroupId;

@@ -1332,6 +1332,20 @@ pub enum FlushOutcome {
     HeldReserved(String),
 }
 
+fn text_inject_failure_outcome(
+    jump: bool,
+    failure: super::engine::InjectFailure,
+) -> (FlushOutcome, bool) {
+    if !jump && failure.fact == super::engine::InjectWriteFact::MayHaveWritten {
+        (
+            FlushOutcome::HeldReserved("delivery_uncertain".to_string()),
+            true,
+        )
+    } else {
+        (FlushOutcome::Failed(failure.message), false)
+    }
+}
+
 /// **R02**：`Held` 原因码：接力屏障提交（`committed=1`）落库失败——正文已写入，
 /// 行保留 `dispatch_reserved_at` 占位，重启后队首仍是 reserved 行（阻塞后继）。
 pub const HELD_REASON_BARRIER_PERSIST_FAILED: &str = "barrier_persist_failed";
@@ -2114,26 +2128,33 @@ pub(crate) fn try_flush_with_warning(
                 session.id.as_str(),
             ))
         };
-        let inject_release =
-            match st
-                .injector
-                .locate_and_inject_spec_release(session.pid, &item.content, &spec)
-            {
-                // 注入失败短路确认（时序锁语义）：确认只在注入成功后起跑
-                Err(e) => {
-                    return (
-                        FlushOutcome::Failed(e),
-                        Some(dispatch_token.clone()),
-                        None,
-                        None,
-                    )
+        #[cfg(windows)]
+        let inject_result =
+            st.injector
+                .locate_and_inject_spec_release_fact(session.pid, &item.content, &spec);
+        #[cfg(not(windows))]
+        let inject_result = st
+            .injector
+            .locate_and_inject_spec_release(session.pid, &item.content, &spec)
+            .map_err(|message| super::engine::InjectFailure {
+                message,
+                fact: super::engine::InjectWriteFact::NotWritten,
+            });
+        let inject_release = match inject_result {
+            Err(failure) => {
+                let (outcome, possibly_written) = text_inject_failure_outcome(jump, failure);
+                if possibly_written {
+                    // 不执行零写中止路径，固定接力屏障并保留占位。
+                    commit_dispatch!();
                 }
-                Ok(release) => {
-                    // inject_text_spec 已内嵌提交回车 → 正文已提交 = FinalKey
-                    write_stage = Some(WriteStage::FinalKey);
-                    release
-                }
-            };
+                return (outcome, Some(dispatch_token.clone()), None, None);
+            }
+            Ok(release) => {
+                // inject_text_spec 已内嵌提交回车 → 正文已提交 = FinalKey
+                write_stage = Some(WriteStage::FinalKey);
+                release
+            }
+        };
         let receipt = {
             {
                 // F01 提交边界：正文注入写入成功返回后**立即**落定扫描纪元边界并切
@@ -2944,6 +2965,14 @@ pub(crate) fn settle(
         // 只置进程内强制 held（本进程内自动路径同样停手）+ 一条审计 + 上抛 Err
         // （端点按可地址化 unavailable 回执）。
         FlushOutcome::HeldReserved(reason) => {
+            if reason == "delivery_uncertain" {
+                // 尽力持久化未知事实；失败时保留原占位与进程内阻断。
+                if let Err(error) =
+                    inject_queue::mark_recovery_conn(conn, item.id, &reason, reserved_token)
+                {
+                    log::error!("写入未知状态落库失败: {error}");
+                }
+            }
             log::error!(
                 "R02 接力屏障提交失败，正文已写入但拦截状态未落库（item={} session={}）：保留占位，重启后队首仍阻塞",
                 item.id,
@@ -12327,6 +12356,44 @@ mod tests {
             event_is_after_dispatch(&st, "s-r5zero", 1),
             "异代下非零纪元仍可放行（任意扫描都晚于旧进程）"
         );
+    }
+
+    #[test]
+    fn uncertain_delivery_keeps_recovery_record_and_blocks_resend() {
+        let store = crate::remote::pairing::DeviceStore::memory();
+        let fake = FakeInjector::ok();
+        let live = live_sessions(vec![sess("uncertain-send", SessionStatus::Waiting, 2724)]);
+        let mut st_plain = state_full_plain(live, fake);
+        st_plain.store = store.clone();
+        let st = std::sync::Arc::new(st_plain);
+        let id = store.with(|c| enq(c, "uncertain-send", "hello"));
+        let item = store.with(|c| inject_queue::get_conn(c, id)).unwrap();
+        let (outcome, uncertain) = text_inject_failure_outcome(
+            false,
+            super::super::engine::InjectFailure {
+                message: "partial".into(),
+                fact: super::super::engine::InjectWriteFact::MayHaveWritten,
+            },
+        );
+        assert!(uncertain);
+        let (zero, uncertain) = text_inject_failure_outcome(
+            false,
+            super::super::engine::InjectFailure {
+                message: "zero".into(),
+                fact: super::super::engine::InjectWriteFact::NotWritten,
+            },
+        );
+        assert!(!uncertain);
+        assert_eq!(zero, FlushOutcome::Failed("zero".into()));
+        assert!(store
+            .with(|c| settle(c, &st, &item, false, outcome, None))
+            .is_err());
+        let stored = store.with(|c| inject_queue::get_conn(c, id)).unwrap();
+        assert_eq!(
+            stored.recovery_reason.as_deref(),
+            Some("delivery_uncertain")
+        );
+        assert!(is_forced_held_item(&st, id));
     }
 
     /// **R02-轮2-I3b：`HeldReserved` 的提交失败路径不得删除屏障**（保持挡后继语义）。

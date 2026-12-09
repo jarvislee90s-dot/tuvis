@@ -12411,6 +12411,86 @@ mod tests {
 
     #[cfg(target_os = "macos")]
     #[tokio::test]
+    async fn approval_final_locked_screen_drift_sends_no_keys() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        struct LockedDrift {
+            checks: AtomicUsize,
+            writes: AtomicUsize,
+        }
+        impl crate::inject::engine::Injector for LockedDrift {
+            fn locate_and_inject(&self, _: u32, _: &str) -> Result<(), String> {
+                unreachable!()
+            }
+            fn locate_and_send_key_inner(&self, _: u32, _: &str) -> Result<(), String> {
+                self.writes.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            }
+            fn locate_and_send_key_bound_deadline_checked(
+                &self,
+                _: u32,
+                _: &str,
+                _: &crate::inject::families::FamilySpec,
+                _: Option<std::time::Instant>,
+                _: Option<&crate::inject::macos_console::ScreenReadTarget>,
+                verify: Option<&dyn Fn(&[String]) -> Result<(), String>>,
+                pre_write: &dyn Fn() -> Result<(), String>,
+            ) -> Result<(), String> {
+                self.checks.fetch_add(1, Ordering::SeqCst);
+                let changed = vec![
+                    "Would you like to proceed?".into(),
+                    "  1. Yes".into(),
+                    "❯ 2. No".into(),
+                    "Esc to cancel".into(),
+                ];
+                verify.expect("必须传入焦点后核验回调")(&changed)?;
+                pre_write()?;
+                self.writes.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            }
+        }
+        let fake = Arc::new(LockedDrift {
+            checks: AtomicUsize::new(0),
+            writes: AtomicUsize::new(0),
+        });
+        let mut state = approve_state(fake.clone(), Some(APPROVE_HIT_MSG));
+        Arc::get_mut(&mut state).unwrap().screen_probe = Arc::new(|_, _| {
+            Some(vec![
+                "Would you like to proceed?".into(),
+                "❯ 1. Yes".into(),
+                "  2. No".into(),
+                "Esc to cancel".into(),
+            ])
+        });
+        persist_named_device(&state, "mm", "测试设备");
+        let app = router(state);
+        let token = approval_dialog_token(&app, "sess_a").await;
+        let body =
+            serde_json::json!({"sessionId":"sess_a", "optionId":"dialog:1", "dialogToken":token})
+                .to_string();
+        let response = app
+            .oneshot(req(
+                "POST",
+                "/m/api/v1/session-approve",
+                Some("mam_device=mm"),
+                Some(&body),
+            ))
+            .await
+            .unwrap();
+        let body = body_string(response).await;
+        assert_eq!(
+            fake.checks.load(Ordering::SeqCst),
+            1,
+            "必须到达最终发键前回调: {body}"
+        );
+        assert_eq!(
+            fake.writes.load(Ordering::SeqCst),
+            0,
+            "焦点后漂移不得发键: {body}"
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
     async fn task10_approval_changed_dialog_under_lock_sends_no_keys() {
         use std::sync::atomic::{AtomicUsize, Ordering};
 

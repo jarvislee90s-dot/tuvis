@@ -596,6 +596,7 @@ function notSentReasonCopy(reasonCode: string | null): string | null {
 function localStateForUnavailable(reason: string): QueueItemView["state"] {
   switch (reason) {
     case "sent_persist_failed":
+    case "delivery_uncertain":
       return "unknown";
     // 失败状态也写不进库：行既非 sent 也非 failed，真实状态未知 → unknown
     // （绝不能落 held：held 暗示「可显式重试」，而这条可能已经被尝试过）
@@ -642,6 +643,8 @@ function jumpUnavailableCopy(reason: string): string {
       return i18n.t("mobile.composer.jumpUnavailableDispatchReserved");
     case "sent_persist_failed":
       return i18n.t("mobile.composer.jumpUnavailableSentPersistFailed");
+    case "delivery_uncertain":
+      return i18n.t("errors.deliveryUnknown");
     case "failed_persist_failed":
       return i18n.t("mobile.composer.jumpUnavailableFailedPersistFailed");
     case "barrier_persist_failed":

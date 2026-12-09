@@ -1550,6 +1550,46 @@ describe("SessionOptions：终端适配器", () => {
     expect(switchBodies).toHaveLength(1);
   });
 
+  it("Claude 从计划切到完全信任前须确认，并携带起始和目标档", async () => {
+    const view = opencodeSingleAxis();
+    view.tool = "claude";
+    view.current = "plan";
+    view.currentLabel = "计划";
+    view.groups![0].current = "plan";
+    view.groups![0].currentLabel = "计划";
+    view.groups![0].currentSource = "screen";
+    view.groups![0].tiers = [
+      { mode: "acceptEdits", label: "接受编辑", selectable: true },
+      { mode: "plan", label: "计划", selectable: true },
+      { mode: "bypass", label: "完全信任", selectable: true },
+      { mode: "default", label: "默认", selectable: true },
+    ];
+    const bodies: Record<string, unknown>[] = [];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        if (String(input).includes("/session-mode/switch")) {
+          bodies.push(JSON.parse(String(init?.body)));
+          return json({ status: "key_sent", verified: false });
+        }
+        return json(view);
+      })
+    );
+    render(<TerminalSessionOptions session={{ id: SID, agentType: "claude" }} />);
+    fireEvent.click(await screen.findByTestId("session-options-summary"));
+    fireEvent.click(await screen.findByTestId("session-option-step-mode"));
+    expect(await screen.findByTestId("session-options-widen-confirm")).toBeVisible();
+    expect(bodies).toHaveLength(0);
+    fireEvent.click(screen.getByTestId("session-options-widen-confirm-yes"));
+    await waitFor(() => expect(bodies).toHaveLength(1));
+    expect(bodies[0]).toMatchObject({
+      sessionId: SID,
+      target: "bypass",
+      expectedCurrent: "plan",
+      confirmWiden: true,
+    });
+  });
+
   it("C1：Claude 未知档不渲染步进写入口，打开面板零写", async () => {
     const view = withUnknownMode(opencodeSingleAxis());
     view.tool = "claude";

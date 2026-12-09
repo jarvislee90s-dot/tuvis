@@ -99,6 +99,9 @@ export interface SessionOption {
    *  `step`（shift+tab 单步，动作目标是「下一档」而不是某个指定档）。
    *  形态描述的是**真实写入语义**，不是外观偏好：step 不能伪装成目标档下拉。 */
   control?: "select" | "toggle" | "step";
+  stepFrom?: string;
+  stepTarget?: string;
+  stepTargetLabel?: string;
   /** C1：仅已登记的未知档动作可为 true。直达动作不依赖起始档；相对动作必须
    *  已证不会扩权。其它字段不得借未知当前值获得写入口。 */
   allowUnknownCurrent?: boolean;
@@ -110,6 +113,8 @@ export interface SessionOption {
 export interface SessionOptionChange {
   key: string;
   value: string;
+  stepFrom?: string;
+  stepConfirmed?: boolean;
 }
 
 export type SessionOptionWriteState = "confirmed" | "accepted" | "unknown" | "failed";
@@ -336,6 +341,31 @@ export function projectTerminalModeOptions(
         choices: [],
         source,
         control,
+        ...(view.tool === "claude" && group.current !== null
+          ? {
+              stepFrom: group.current,
+              stepTarget: (
+                {
+                  default: "acceptEdits",
+                  acceptEdits: "plan",
+                  plan: "bypass",
+                  bypass: "default",
+                } as Record<string, string>
+              )[group.current],
+              stepTargetLabel: group.tiers.find(
+                (tier) =>
+                  tier.mode ===
+                  (
+                    {
+                      default: "acceptEdits",
+                      acceptEdits: "plan",
+                      plan: "bypass",
+                      bypass: "default",
+                    } as Record<string, string>
+                  )[group.current!]
+              )?.label,
+            }
+          : {}),
         allowUnknownCurrent: allowUnknown,
         reason: current === null ? i18n.t("mobile.mode.unknownHint") : undefined,
       };
@@ -1326,7 +1356,16 @@ export default function SessionOptionsSlot({
     if (formDisabled) return;
     setOutcomes([]);
     setNotice(null);
-    void applyChanges([{ key: option.key, value: "default" }]);
+    const change: SessionOptionChange = {
+      key: option.key,
+      value: option.stepTarget ?? "default",
+      stepFrom: option.stepFrom,
+    };
+    if (change.value === "bypass" && change.stepFrom) {
+      setPendingWiden(change);
+      return;
+    }
+    void applyChanges([change]);
   };
 
   const sheet = open ? (
@@ -1556,8 +1595,12 @@ export default function SessionOptionsSlot({
               <p className="session-options-note">
                 {i18n.t("mobile.sessionOptions.widenBody", {
                   session: sessionLabel,
-                  field: widenOption.label,
-                  value: choiceLabel(widenOption, pendingWiden.value),
+                  field: pendingWiden.stepFrom
+                    ? `${widenOption.label}（${widenOption.current ?? pendingWiden.stepFrom}）`
+                    : widenOption.label,
+                  value: pendingWiden.stepFrom
+                    ? (widenOption.stepTargetLabel ?? pendingWiden.value)
+                    : choiceLabel(widenOption, pendingWiden.value),
                 })}
               </p>
               <div className="session-options-widen-actions">
@@ -1566,7 +1609,11 @@ export default function SessionOptionsSlot({
                   data-testid="session-options-widen-confirm-yes"
                   disabled={formDisabled}
                   onClick={() =>
-                    void applyChanges(collectChanges(sheetOptions, draft, baselineValues))
+                    void applyChanges(
+                      pendingWiden.stepFrom
+                        ? [{ ...pendingWiden, stepConfirmed: true }]
+                        : collectChanges(sheetOptions, draft, baselineValues)
+                    )
                   }
                   className="session-options-primary"
                 >
@@ -2665,7 +2712,15 @@ export function TerminalSessionOptions({
           // 显式核对必须按目标值比对（未发出的后续字段不在此列）。
           record.attempted = true;
           const result = await bounded(
-            sessionModeSwitch(requestSession, change.value as MamMode, group.id, identityAtStart)
+            sessionModeSwitch(
+              requestSession,
+              change.value as MamMode,
+              group.id,
+              identityAtStart,
+              change.stepFrom
+                ? { from: change.stepFrom, confirmed: change.stepConfirmed === true }
+                : undefined
+            )
           );
           if (!targetStillCurrent()) return [];
           if (!aliveRef.current) return [];

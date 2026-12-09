@@ -888,6 +888,20 @@ pub trait Injector: Send + Sync {
         self.locate_and_inject_spec(pid, text, spec).map(|()| None)
     }
 
+    /// 同时保留正文写入事实与控制台复位结果。
+    fn locate_and_inject_spec_release_fact(
+        &self,
+        pid: u32,
+        text: &str,
+        spec: &crate::inject::families::FamilySpec,
+    ) -> Result<Option<u32>, InjectFailure> {
+        self.locate_and_inject_spec_release(pid, text, spec)
+            .map_err(|message| InjectFailure {
+                message,
+                fact: InjectWriteFact::MayHaveWritten,
+            })
+    }
+
     /// 草稿路径的写入/复位分离版（默认同旧语义）。
     fn locate_and_inject_draft_spec_release(
         &self,
@@ -1725,6 +1739,14 @@ impl Injector for RealInjector {
         spec: &crate::inject::families::FamilySpec,
     ) -> Result<Option<u32>, String> {
         crate::inject::windows_console::inject_text_spec_release(pid, text, spec)
+    }
+    fn locate_and_inject_spec_release_fact(
+        &self,
+        pid: u32,
+        text: &str,
+        spec: &crate::inject::families::FamilySpec,
+    ) -> Result<Option<u32>, InjectFailure> {
+        crate::inject::windows_console::inject_text_spec_release_fact(pid, text, spec)
     }
     fn locate_and_inject_draft_spec_release(
         &self,
