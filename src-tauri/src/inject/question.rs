@@ -8876,7 +8876,25 @@ pub(crate) fn execute_batch_submit(
                 // 【第十六轮 C2 / T9 合流】文本：最终屏 verify → pre_write（spool Clear
                 // + 有效截止）→ 首块写入，全在同一锁/附加内（由原语保证顺序）。
                 // 写前检查只读目录、复用同一绝对截止，不取 DB/会话锁（T9 锁序）。
+                // **与键路径同一写前闸**（P1）：文本块与按键共用「原生实例复核
+                // → Clear 复查 → 截止」——可能阻塞的原生读取放在最后查 Clear 之前，
+                // 保证 Clear 判定反映的是写边界前的最近状态。失败均用结构化
+                // INJECT_SCREEN_ABORT 表达「实际写入前零写」（已写事实由 ledger 单调）。
                 let pre_write_text = || -> Result<(), String> {
+                    if matches!(tool, "opencode" | "kimi")
+                        && crate::remote::content::native_pending_question_evidence(
+                            tool,
+                            request.session_id.trim(),
+                            crate::remote::api::QUESTION_SCAN_TAIL_LIMIT,
+                        )
+                        .as_deref()
+                            != Some(instance_id)
+                    {
+                        return Err(
+                            "INJECT_SCREEN_ABORT: 写前原生实例已变化（anchor_mismatch）——未写任何文本"
+                                .into(),
+                        );
+                    }
                     if crate::monitor::hooks::has_pending_clear_for(
                         events_dir,
                         request.session_id.trim(),
@@ -8930,15 +8948,12 @@ pub(crate) fn execute_batch_submit(
                 // round 13：写前检查下传到底层（Windows 控制台锁/attach/核验之后、
                 // macOS GUI 锁 + 焦点就绪 + 目标核验之后，首次写入之前）。
                 let pre_write = || -> Result<(), String> {
-                    if crate::monitor::hooks::has_pending_clear_for(
-                        events_dir,
-                        request.session_id.trim(),
-                    ) {
-                        return Err("clear_pending".into());
-                    }
                     // **平台锁内原生实例复核**（P1）：wire 工具（opencode/kimi）必须在
                     // 真正写入前再读一次严格原生证据，与本次投递实例对位——A→同题面 B
                     // 的换卷不得误发。只读原生文件/sqlite，不取 DB/会话锁（锁序不变）。
+                    // 读取可能阻塞 → 放在 Clear 复查**之前**，让最后一次 Clear 判定
+                    // 紧贴写边界。失败用 INJECT_SCREEN_ABORT 结构化零写（裸
+                    // anchor_mismatch 会被 settle 误算 possibly 并阻断整会话）。
                     if matches!(tool, "opencode" | "kimi")
                         && crate::remote::content::native_pending_question_evidence(
                             tool,
@@ -8948,7 +8963,16 @@ pub(crate) fn execute_batch_submit(
                         .as_deref()
                             != Some(instance_id)
                     {
-                        return Err("anchor_mismatch".into());
+                        return Err(
+                            "INJECT_SCREEN_ABORT: 写前原生实例已变化（anchor_mismatch）——未发任何键"
+                                .into(),
+                        );
+                    }
+                    if crate::monitor::hooks::has_pending_clear_for(
+                        events_dir,
+                        request.session_id.trim(),
+                    ) {
+                        return Err("clear_pending".into());
                     }
                     if std::time::Instant::now() >= deadline {
                         return Err("deadline_exceeded".into());

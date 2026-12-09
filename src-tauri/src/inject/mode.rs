@@ -1061,46 +1061,55 @@ pub fn screen_has_input_context(tool: &str, lines: &[String]) -> bool {
         .any(|line| matches!(line.trim(), ">" | "❯" | "›"));
     match tool {
         "opencode" => {
-            // 末尾附近必须存在**完整空输入框**（顶边+空框体+底边相邻成组）。
-            let near = &lines[tail_start.min(last.saturating_sub(24))..=last];
-            let complete_box = {
-                let mut found = false;
-                for (offset, line) in near.iter().enumerate() {
-                    let edge = line.trim();
-                    if !(edge.starts_with('╰') && edge.ends_with('╯') && edge.contains('─')) {
-                        continue;
-                    }
-                    // 向上找顶边（限 6 行内），并要求中间所有行都是空框体。
-                    let abs_bottom = tail_start.min(last.saturating_sub(24)) + offset;
-                    let top = lines[..abs_bottom]
-                        .iter()
-                        .enumerate()
-                        .rev()
-                        .take(6)
-                        .find(|(_, l)| {
-                            let e = l.trim();
-                            e.starts_with('╭') && e.ends_with('╮') && e.contains('─')
-                        })
-                        .map(|(i, _)| i);
-                    let Some(top) = top else { continue };
-                    // **框体必须非空且各行都是空框体**（P1）：顶边紧接底边（空切片）
-                    // 会让 all() 恒真，正文里的 `╭`/`╰` 假框即可通过。
-                    let interior = &lines[top + 1..abs_bottom];
-                    let interior_ok = !interior.is_empty()
+            // **只认屏底当前相邻结构**（P1）：自末尾非空行向上，第一条非空行若
+            // 是提示符 → 有输入上下文；若是输入框底边 → 要求其上方 6 行内存在
+            // 完整框体（每行 `│…│`，草稿内容允许）；其余内容（正文/历史空框的
+            // 无关底边）不算。不得向后翻找历史框。
+            // **只看屏底当前相邻结构**（P1）：末尾非空行可能是 opencode 底栏
+            // （`Build … ·high`），它下面没有别的内容——此时取**上一非空行**作
+            // 边界；不得向后翻找历史框（旧空框 + 当前草稿框不得互冒）。
+            let boundary = |idx: usize| -> Option<bool> {
+                let trimmed = lines[idx].trim();
+                if matches!(trimmed, ">" | "❯" | "›") {
+                    return Some(true);
+                }
+                if !(trimmed.starts_with('╰') && trimmed.ends_with('╯') && trimmed.contains('─'))
+                {
+                    return None;
+                }
+                let top = lines[..idx]
+                    .iter()
+                    .enumerate()
+                    .rev()
+                    .take(6)
+                    .find(|(_, l)| {
+                        let e = l.trim();
+                        e.starts_with('╭') && e.ends_with('╮') && e.contains('─')
+                    })
+                    .map(|(i, _)| i);
+                let Some(top) = top else { return Some(false) };
+                // **高影响发键资格要求当前框为空白**（P1）：框内有草稿时，
+                // 快捷键（shift+tab 等）可能被输入内容改变语义，不能以「有输入
+                // 框」放行。框体必须非空且每行 `│ … │` 内部全空。
+                let interior = &lines[top + 1..idx];
+                Some(
+                    !interior.is_empty()
                         && interior.iter().all(|l| {
                             l.trim()
                                 .strip_prefix('│')
                                 .and_then(|x| x.strip_suffix('│'))
                                 .is_some_and(|x| x.trim().is_empty())
-                        });
-                    if interior_ok {
-                        found = true;
-                        break;
-                    }
-                }
-                found
+                        }),
+                )
             };
-            complete_box || tail_has_prompt
+            if let Some(ok) = boundary(last) {
+                return ok;
+            }
+            // 末尾行不是边界 = 当作底栏；仅接受其正上方的相邻边界。
+            let Some(prev) = (0..last).rev().find(|i| !lines[*i].trim().is_empty()) else {
+                return false;
+            };
+            boundary(prev).unwrap_or(false)
         }
         "claude" => tail_has_prompt,
         _ => true,
@@ -1154,30 +1163,30 @@ fn parse_opencode_footer(lines: &[String]) -> Option<MamMode> {
 /// 边界；窗口及以上全部为空 = 该行是屏幕唯一非空行（校准豁免，R10）。窗口外
 /// 的旧行不属于当前底部 chrome，不参与判定。
 fn opencode_footer_in_input_area(lines: &[String], index: usize) -> bool {
-    // **与写资格同一严格结构**（P1）：底栏紧贴在一个**完整空输入框**之下
-    // （`╭` 顶边 + 非空全空框体 + `╰` 底边），或紧贴提示符行。仅一条 `╰` 底边
-    // 或正文分隔线都不算（正文假框不可冒充输入区）。
-    const WINDOW: usize = 6;
-    let window_start = index.saturating_sub(WINDOW);
-    let Some(bottom_rel) = lines[window_start..index].iter().rposition(|line| {
-        let t = line.trim();
-        t.starts_with('╰') && t.ends_with('╯') && t.contains('─')
-    }) else {
-        // 没有圆角底边：只接受紧贴的提示符行。
-        return lines[window_start..index]
-            .iter()
-            .rev()
-            .find(|line| !line.trim().is_empty())
-            .is_some_and(|line| matches!(line.trim(), ">" | "❯" | "›"));
+    // **只认屏底当前相邻输入结构**（P1）：底栏上方**最近一条非空行**必须是
+    // 当前输入框的底边（`╰─…─╯`）或提示符行；不得在窗口里向后翻找历史框——
+    // 「上一条历史空框 + 当前带草稿框」会让旧空框冒充当前输入区。
+    // 中间允许空行（TUI 重绘偶见），但不允许任何其他非空内容。
+    let mut cursor = index;
+    let bottom = loop {
+        if cursor == 0 {
+            return false;
+        }
+        cursor -= 1;
+        let trimmed = lines[cursor].trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if matches!(trimmed, ">" | "❯" | "›") {
+            return true;
+        }
+        if trimmed.starts_with('╰') && trimmed.ends_with('╯') && trimmed.contains('─') {
+            break cursor;
+        }
+        return false; // 正文/分隔线/旧框：不是当前输入区
     };
-    let bottom = window_start + bottom_rel;
-    // 底边与底栏之间只允许空行。
-    if lines[bottom + 1..index]
-        .iter()
-        .any(|line| !line.trim().is_empty())
-    {
-        return false;
-    }
+    // 当前输入框必须完整：向上 6 行内找到顶边，内部每一行都是 `│…│` 框体行
+    // （草稿内容允许——只要仍在框内；截断行/正文不满足）。
     let Some(top) = lines[..bottom]
         .iter()
         .enumerate()
@@ -1194,10 +1203,8 @@ fn opencode_footer_in_input_area(lines: &[String], index: usize) -> bool {
     let interior = &lines[top + 1..bottom];
     !interior.is_empty()
         && interior.iter().all(|line| {
-            line.trim()
-                .strip_prefix('│')
-                .and_then(|x| x.strip_suffix('│'))
-                .is_some_and(|x| x.trim().is_empty())
+            let t = line.trim();
+            t.starts_with('│') && t.ends_with('│')
         })
 }
 

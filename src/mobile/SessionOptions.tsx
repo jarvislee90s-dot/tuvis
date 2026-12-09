@@ -2634,17 +2634,19 @@ export function TerminalSessionOptions({
             projected.control ?? (group.step ? "step" : "toggle"),
             projectedChoices
           );
-        if (record.relative && !isAuthoritativeModeObservation(group.currentSource)) {
-          record.write = "none";
-          record.message = i18n.t("mobile.mode.unknownCurrentNoBaseline");
-          record.preserveDraft = true;
-          break;
-        }
-        if (record.relative && group.current === null && !relativeAllowed) {
-          record.write = "none";
-          record.message = i18n.t("mobile.mode.unknownCurrentNoBaseline");
-          record.preserveDraft = true;
-          break;
+        // **真实未知档 = currentSource 'null'**（P1）：GET 读不到档时来源恒为
+        // 'null'（后端现在如此下发），旧顺序先按来源拒绝会让「已证安全相对动作」
+        // 分支永不可达。顺序改为：已登记资格（allowUnknownCurrent，来自投影的
+        // 同一判据）→ 放行；否则才按来源/当前值拒绝。
+        // memory/已知来源不受影响：relativeAllowed 只在 current===null 时为真。
+        if (record.relative && !relativeAllowed) {
+          const authoritative = isAuthoritativeModeObservation(group.currentSource);
+          if (!authoritative || group.current === null) {
+            record.write = "none";
+            record.message = i18n.t("mobile.mode.unknownCurrentNoBaseline");
+            record.preserveDraft = true;
+            break;
+          }
         }
         try {
           if (Date.now() >= applyDeadlineAt) throw new SessionOptionApplyTimeoutError();

@@ -130,10 +130,20 @@ fn open_nofollow_under(trust_root: &Path, path: &Path) -> std::io::Result<File> 
         current = unsafe { OwnedFd::from_raw_fd(fd) };
     }
     let file = File::from(current);
-    if !file.metadata()?.is_file() {
+    let meta = file.metadata()?;
+    if !meta.is_file() {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
             "not a regular file",
+        ));
+    }
+    // **硬链接拒绝**（P1）：O_NOFOLLOW 不挡「A 的 wire 是 B 日志的硬链接」——
+    // 两者内容同一 inode，身份核对也无从区分。句柄级 nlink==1 是唯一可靠判据。
+    use std::os::unix::fs::MetadataExt;
+    if meta.nlink() != 1 {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "multiple hard links",
         ));
     }
     Ok(file)
@@ -182,6 +192,32 @@ fn open_nofollow_under(trust_root: &Path, path: &Path) -> std::io::Result<File> 
         return Err(std::io::Error::new(
             std::io::ErrorKind::PermissionDenied,
             "not a regular file",
+        ));
+    }
+    // **硬链接拒绝**（P1）：Windows 无 `MetadataExt::nlink`；用
+    // `GetFileInformationByHandle` 取 NumberOfLinks。取不到 → 无法证明 → 拒绝
+    // （安全边界上不允许「查不到就放行」）。
+    let links = unsafe {
+        use std::os::windows::io::AsRawHandle;
+        let mut info =
+            std::mem::zeroed::<windows::Win32::Storage::FileSystem::BY_HANDLE_FILE_INFORMATION>();
+        if windows::Win32::Storage::FileSystem::GetFileInformationByHandle(
+            windows::Win32::Foundation::HANDLE(file.as_raw_handle() as _),
+            &mut info,
+        )
+        .is_err()
+        {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "cannot prove link count",
+            ));
+        }
+        info.nNumberOfLinks
+    };
+    if links != 1 {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "multiple hard links",
         ));
     }
     Ok(file)

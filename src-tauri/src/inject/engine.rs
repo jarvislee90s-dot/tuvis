@@ -794,7 +794,7 @@ pub enum InjectWriteFact {
 /// 把三个回调都装在**同一次 `CONSOLE_OP` 锁 + 同一 attach**里；此处把它们拆成
 /// 可注入缝，使「验不过 → 零发键」在 macOS 门禁里也能单测（不靠实机 Windows）。
 /// 契约：`verify` 返回 Err 时 `send` 闭包**从未被调用**（零键）。
-#[cfg(any(windows, test))]
+#[cfg(test)]
 pub(crate) fn read_verify_send_core<R, V, S>(read: R, verify: V, send: S) -> Result<(), String>
 where
     R: FnOnce() -> Result<Vec<String>, String>,

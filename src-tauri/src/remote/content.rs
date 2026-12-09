@@ -45,15 +45,43 @@ use std::path::Path;
 /// Kimi wire 行可能带 `session_id` / `sessionId`（顶层或 `event` 内）；只要出现
 /// 任何一个非空且不等于目标 sid 的值即视为不符（拒绝）；未携带则视为无法核对，
 /// 由「目录归属 + 无跟链」承担证明（不额外拒绝）。
-fn kimi_lines_session_id_mismatch(lines: &[String], sid: &str) -> bool {
+/// 单行级身份门：非计划审批事件一律通过；`kind=approval` 且
+/// `request.display.kind=plan_review` 的事件，必须自带 `request.sessionId` 且等于
+/// 目标会话，否则整行丢弃（无法证明 → 不产卡片、不签令牌）。
+fn kimi_plan_event_identity_ok(line: &str, sid: &str) -> bool {
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(line) else {
+        return true; // 非 JSON 行映射层自行跳过；不在此处放大拒绝面
+    };
+    let is_plan_review = v.get("kind").and_then(|k| k.as_str()) == Some("approval")
+        && v.pointer("/request/display/kind").and_then(|k| k.as_str()) == Some("plan_review");
+    if !is_plan_review {
+        return true;
+    }
+    v.pointer("/request/sessionId")
+        .or_else(|| v.pointer("/request/session_id"))
+        .and_then(|x| x.as_str())
+        == Some(sid)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum KimiWireIdentity {
+    /// 每一行都携带身份且全部等于目标 sid（正向证明）。
+    Match,
+    /// 出现过不等于目标 sid 的身份，或行无法解析（明确不可信）。
+    Mismatch,
+    /// 未携带任何身份字段 / 空流：位置可信但身份无证 → 只读降级。
+    Absent,
+}
+
+fn kimi_wire_identity(lines: &[String], sid: &str) -> KimiWireIdentity {
+    let mut saw_id = false;
     for line in lines {
         let Ok(v) = serde_json::from_str::<serde_json::Value>(line) else {
-            // 解析失败 = 未知：保守按不符处理（调用方据此返回 None）。
-            return true;
+            // 解析失败 = 未知：保守按不可信处理。
+            return KimiWireIdentity::Mismatch;
         };
-        let mut ids: Vec<&str> = Vec::new();
-        // 真实 wire 的审批请求把身份嵌在 `request.sessionId`（content.rs 黄金夹具
-        // 同形）；兼容顶层与 `event` 包裹，三处都要核对。
+        // 真实 wire 的审批请求把身份嵌在 `request.sessionId`（黄金夹具同形）；
+        // 兼容顶层与 `event` 包裹，三处都要核对。
         let event = v.get("event").unwrap_or(&v);
         let request = v
             .get("request")
@@ -63,16 +91,27 @@ fn kimi_lines_session_id_mismatch(lines: &[String], sid: &str) -> bool {
             for key in ["session_id", "sessionId", "sessionID"] {
                 if let Some(id) = holder.get(key).and_then(|x| x.as_str()) {
                     if !id.is_empty() {
-                        ids.push(id);
+                        saw_id = true;
+                        if id != sid {
+                            return KimiWireIdentity::Mismatch;
+                        }
                     }
                 }
             }
         }
-        if ids.iter().any(|id| *id != sid) {
-            return true;
-        }
     }
-    false
+    if saw_id {
+        KimiWireIdentity::Match
+    } else {
+        KimiWireIdentity::Absent
+    }
+}
+
+/// 问答证据读口：只拒**明确不一致**。事件流未携带身份字段时（Absent）保持
+/// 既有「目录归属 + 全链 nofollow」证明（真实 wire 的问答事件常不带 sessionId，
+/// 一律拒绝会把正常问答打死）；计划令牌另有逐事件**正证**（缺字段即丢行）。
+fn kimi_lines_session_id_mismatch(lines: &[String], sid: &str) -> bool {
+    kimi_wire_identity(lines, sid) == KimiWireIdentity::Mismatch
 }
 
 /// Kimi wire.jsonl 的**受限读**（审批展示/令牌与问答证据共用，P1）：
@@ -414,8 +453,17 @@ pub(crate) fn with_native_evidence_override(
 }
 
 /// 测试作用域守卫：设置原生 home 并在 Drop 时恢复（同时清证据覆盖）。
+///
+/// **串行纪律**（P1）：原生 home 是进程级静态覆盖，两个并行用例同时设置会
+/// 互相串扰（A 读到 B 的数据根）。该守卫**独占**一把进程级串行锁，直到 Drop
+/// 才释放——同一时刻只允许一个用例使用覆盖。
 #[cfg(test)]
-pub(crate) struct NativeHomeGuard;
+pub(crate) struct NativeHomeGuard {
+    _serial: std::sync::MutexGuard<'static, ()>,
+}
+
+#[cfg(test)]
+static NATIVE_HOME_SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 #[cfg(test)]
 impl Drop for NativeHomeGuard {
@@ -427,9 +475,10 @@ impl Drop for NativeHomeGuard {
 
 #[cfg(test)]
 pub(crate) fn with_native_home(home: std::path::PathBuf) -> NativeHomeGuard {
+    let serial = NATIVE_HOME_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     set_native_home_for_test(Some(home));
     set_native_evidence_override_for_test(None);
-    NativeHomeGuard
+    NativeHomeGuard { _serial: serial }
 }
 
 /// 生产严格读：读取原生原始记录并交给上面的纯函数核验；任何读失败 → None。
@@ -2615,7 +2664,9 @@ fn read_kimi_messages_with(
     env_home: Option<&str>,
     session_id: &str,
     limit: usize,
-    strict: bool,
+    // 严格/展示共用同一安全路径（无跟链读取失败一律拒绝），故 strict 不再
+    // 改变 kimi 行为；保留形参以维持调用方签名与调用点一致。
+    _strict: bool,
 ) -> Result<MessagesPage, String> {
     use crate::monitor::kimi_parser::{
         parse_session_index, resolve_data_root, resolve_session_dir,
@@ -2649,7 +2700,11 @@ fn read_kimi_messages_with(
     // 必须逐级无跟链打开，并核对原生会话身份——否则 A 的 wire 指向 B 日志时，
     // B 的计划正文会被当作 A 的计划展示并为 A 签令牌。
     let (lines, truncated) = read_kimi_wire_nofollow(&root.sessions, &wire, limit)?;
-    if kimi_lines_session_id_mismatch(&lines, session_id) {
+    // 三方判定（P1）：Mismatch = 明确不一致 → 拒绝；Match = 事件流携带且全部
+    // 等于目标 sid → 可签计划令牌；Absent = 事件流未携带身份字段 → 只读降级
+    // （目录归属+无跟链只能证明「位置」，不能证明「身份」）。
+    let identity = kimi_wire_identity(&lines, session_id);
+    if identity == KimiWireIdentity::Mismatch {
         return Err(format!(
             "CONTENT_KIMI_WIRE_IDENTITY_MISMATCH: kimi wire 会话身份不符: {session_id}"
         ));
@@ -2659,7 +2714,16 @@ fn read_kimi_messages_with(
             "CONTENT_KIMI_WIRE_UNREADABLE: kimi wire.jsonl 不可读: {session_id}"
         ));
     }
-    let msgs = map_kimi_lines(&lines);
+    // **事件级身份正证**（P1）：计划审批令牌只允许绑定「自带匹配 sessionId 的
+    // 那个原生 interaction.request」。页面级 Match 不够——某一处匹配的 id 不能
+    // 为另一条无 id 的事件借证（跨事件借证）。因此逐行过滤：plan_review 审批
+    // 事件的 `request.sessionId` 缺失/不符 → 该行不参与映射（正文卡与令牌来源
+    // 一并消失 = 只读降级）。
+    let gated: Vec<String> = lines
+        .into_iter()
+        .filter(|line| kimi_plan_event_identity_ok(line, session_id))
+        .collect();
+    let msgs = map_kimi_lines(&gated);
     Ok(page(msgs, limit, truncated))
 }
 
@@ -5645,6 +5709,61 @@ mod tests {
             None,
             "外来 sessionId 不得为 A 签出待答证据"
         );
+    }
+
+    /// **P1：wire 硬链接**——A 的 wire.jsonl 是 B 日志的硬链接时 symlink 判据
+    /// 不适用（同一 inode），必须由句柄 nlink==1 拒绝读取。
+    #[cfg(unix)]
+    #[test]
+    fn kimi_wire_hardlink_to_other_session_is_rejected() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join(".kimi-code");
+        let dir_a = home.join("sessions/wd/session_a");
+        let dir_b = home.join("sessions/wd/session_b");
+        std::fs::create_dir_all(dir_a.join("agents/main")).unwrap();
+        std::fs::create_dir_all(dir_b.join("agents/main")).unwrap();
+        let b_wire = dir_b.join("agents/main/wire.jsonl");
+        std::fs::write(
+            &b_wire,
+            r#"{"type":"turn.prompt","input":[{"type":"text","text":"B"}],"time":1}"#,
+        )
+        .unwrap();
+        std::fs::hard_link(&b_wire, dir_a.join("agents/main/wire.jsonl")).unwrap();
+        let index = [
+            serde_json::json!({"sessionId":"sess_a","sessionDir":dir_a.to_string_lossy(),"workDir":"/w"}),
+            serde_json::json!({"sessionId":"sess_b","sessionDir":dir_b.to_string_lossy(),"workDir":"/w"}),
+        ]
+        .into_iter()
+        .map(|v| v.to_string())
+        .collect::<Vec<_>>()
+        .join("\n");
+        std::fs::write(home.join("session_index.jsonl"), format!("{index}\n")).unwrap();
+        let err = read_session_messages_with(tmp.path(), "kimi", "sess_a", 200).unwrap_err();
+        assert!(
+            err.contains("CONTENT_KIMI_WIRE_SYMLINK"),
+            "硬链接必须拒绝，实际: {err}"
+        );
+    }
+
+    /// **P1：计划令牌只认事件级身份**——plan_review 事件缺 request.sessionId 时
+    /// 整行丢弃（不产计划卡），即使同一页别处有匹配 id 也不能借证。
+    #[test]
+    fn kimi_plan_review_without_request_session_id_yields_no_card() {
+        let foreign = r#"{"type":"interaction.request","kind":"approval","id":"a1","request":{"id":"a1","sessionId":"sess_other","display":{"kind":"plan_review","plan":"P","path":"p.md"}},"time":1}"#;
+        let anonymous = r#"{"type":"interaction.request","kind":"approval","id":"a2","request":{"id":"a2","display":{"kind":"plan_review","plan":"Q","path":"q.md"}},"time":2}"#;
+        assert!(!kimi_plan_event_identity_ok(foreign, "sess_a"));
+        assert!(!kimi_plan_event_identity_ok(anonymous, "sess_a"));
+        // 生产读层按同一门过滤后再映射：缺身份 → 零卡（不是映射层自己丢）
+        let gated: Vec<String> = [anonymous.to_string()]
+            .into_iter()
+            .filter(|l| kimi_plan_event_identity_ok(l, "sess_a"))
+            .collect();
+        assert_eq!(map_kimi_lines(&gated).len(), 0, "缺身份不产卡");
+        let bound = r#"{"type":"interaction.request","kind":"approval","id":"a3","request":{"id":"a3","sessionId":"sess_a","display":{"kind":"plan_review","plan":"R","path":"r.md"}},"time":3}"#;
+        assert!(kimi_plan_event_identity_ok(bound, "sess_a"));
+        let cards = map_kimi_lines(&[bound.to_string()]);
+        assert_eq!(cards.len(), 2, "绑定身份的计划事件照常出双卡");
+        assert!(cards[0].event_id.as_deref() == Some("kimi:req:a3"));
     }
 
     /// fix round 1 Minor①：KIMI_CODE_HOME 重定向以**参数**注入（env 值作参，

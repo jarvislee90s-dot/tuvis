@@ -8426,6 +8426,15 @@ pub(super) async fn session_question_answer_in(
             session_id: answer_sid.clone(),
             native_identity: gate_identity.clone(),
         };
+        // **macOS 绑定作用域**（P1）：ScreenReadTarget 的 pin 状态只存在于
+        // ScopedScreenTarget 内；若只调 current(pid) 而不先 begin，pin 恒为
+        // None → 所有发键被 INJECT_TARGET_DRIFT 拒绝。这里在**同一线程、发键
+        // 之前**开作用域，当前频道流上的 read/send 全部共用这一绑定；焦点后
+        // 由底层复核目标（不在此处重复）。
+        #[cfg(target_os = "macos")]
+        let _answer_target_scope = injector
+            .requires_bound_target()
+            .then(crate::inject::macos_console::ScopedScreenTarget::begin);
         let dispatched = dispatch_question_action(
             &probe_st2,
             &tool_for_dispatch,
@@ -9385,7 +9394,12 @@ impl ClearGatedInjector<'_> {
                 .as_deref()
                     != Some(instance_id.as_str())
             {
-                return Err("anchor_mismatch".into());
+                // **结构化零写**（P1）：写前原生实例漂移发生在任何写入之前，
+                // 必须让批量账本回落 DefinitelyUnsent（可安全重读重试），
+                // 不能报裸 anchor_mismatch 被误算 possibly 而永久阻断会话。
+                return Err(
+                    "INJECT_SCREEN_ABORT: 写前原生实例已变化（anchor_mismatch）——未发任何键".into(),
+                );
             }
         }
         Ok(())
@@ -11826,8 +11840,23 @@ fn key_definitely_unsent(error: &str) -> bool {
 /// `INJECT_POSSIBLY_DELIVERED:...` / `INJECT_PARTIAL_WRITE:...`。这类错误
 /// **不得**因为没有 `Ok(release)` 的 `any_write` 更新而被报成
 /// `definitely_unsent`（前端会解除防重门禁）；也不得据此冒记已完成阶段。
+/// 从 `INJECT_ATTACH_RELEASE_FAILED ... 0x{:08X}` 文案中取回 Win32 复位码
+/// （仅用于回执 `releaseWarning` 的如实透出；取不到 = 只记事实、不编码）。
+fn parse_release_code(error: &str) -> Option<u32> {
+    let start = error.find("0x")? + 2;
+    let hex: String = error[start..]
+        .chars()
+        .take_while(|c| c.is_ascii_hexdigit())
+        .collect();
+    u32::from_str_radix(&hex, 16).ok()
+}
+
 fn release_error_may_have_written(error: &str) -> bool {
-    error.contains("INJECT_POSSIBLY_DELIVERED") || error.contains("INJECT_PARTIAL_WRITE")
+    error.contains("INJECT_POSSIBLY_DELIVERED")
+        || error.contains("INJECT_PARTIAL_WRITE")
+        // **复位失败发生在写入之后**（P1）：底层已把键写出、仅 FreeConsole 失败，
+        // 必须报 possibly（前端保持防重），绝不能当 definitely_unsent 允许重发。
+        || error.contains("INJECT_ATTACH_RELEASE_FAILED")
 }
 
 fn signed_screen_identity(
@@ -13584,8 +13613,14 @@ pub async fn session_mode_switch(
             ));
         }
         let touched = std::cell::Cell::new(false);
-        // 角色标记是线程局部状态：进入本请求先清掉任何残留（上一次编排异常时
-        // 可能未消费），保证本次首个写入的 selected/final_key 判定只反映本次动作。
+        // **锁内帧**（P1）：verified_read 的 verify 回调把**平台锁内的最终屏**
+        // 存下来，既决定写资格（回调返回值），也作为模式基线——锁外预读帧不得
+        // 充当基线（等锁期间终端可能已切档/换屏）。
+        #[allow(clippy::redundant_clone)]
+        let locked_frame: std::cell::RefCell<Option<Vec<String>>> = std::cell::RefCell::new(None);
+        let _ = &locked_frame; // macOS 不消费锁内帧（底层已用绑定目标复核）
+                               // 角色标记是线程局部状态：进入本请求先清掉任何残留（上一次编排异常时
+                               // 可能未消费），保证本次首个写入的 selected/final_key 判定只反映本次动作。
         let _ = crate::inject::mode::take_final_confirm_role();
         // 第八轮复审 Important 1：非 macOS 的写入/复位分离——写入已成功而复位
         // 失败时，不得压成普通投递失败（会丢失 key_sent 与回读、审计语义）。
@@ -13726,6 +13761,7 @@ pub async fn session_mode_switch(
                     {
                         let tool_id = tool_for_inject.clone();
                         let verify = |lines: &[String]| -> Result<(), String> {
+                            *locked_frame.borrow_mut() = Some(lines.to_vec());
                             if crate::inject::mode::screen_has_input_context(&tool_id, lines) {
                                 Ok(())
                             } else {
@@ -13734,16 +13770,29 @@ pub async fn session_mode_switch(
                                     .into())
                             }
                         };
-                        injector
-                            .locate_and_send_key_verified_read(
-                                pid,
-                                key,
-                                &spec,
-                                None,
-                                &verify,
-                                &|| Ok(()),
-                            )
-                            .map(|()| InjectAttempt::Plain)
+                        match injector.locate_and_send_key_verified_read(
+                            pid,
+                            key,
+                            &spec,
+                            None,
+                            &verify,
+                            &|| Ok(()),
+                        ) {
+                            Ok(()) => Ok(InjectAttempt::Plain),
+                            // **写入已成功、仅复位失败**（P1）：保持 key_sent 语义
+                            // （回读/审计照常），复位故障走独立 releaseWarning，
+                            // 绝不压成 failed 让前端重发。
+                            Err(error) if error.starts_with("INJECT_ATTACH_RELEASE_FAILED") => {
+                                if let Some(code) = parse_release_code(&error) {
+                                    release_fault.set(Some(code));
+                                }
+                                written_stage.set(Some(crate::inject::queue::WriteStage::FinalKey));
+                                any_write.set(true);
+                                touched.set(true);
+                                Ok(InjectAttempt::Plain)
+                            }
+                            Err(error) => Err(error),
+                        }
                     }
                     #[cfg(target_os = "macos")]
                     {
@@ -13860,6 +13909,28 @@ pub async fn session_mode_switch(
             })
         } else {
             result
+        };
+        // **锁内帧决定的模式基线**（P1）：verify 已保存平台锁内最终屏；若该帧
+        // 可识别档位，以它为回读预期基准（锁外预读只作没有锁内帧时的兜底）。
+        let locked_before = {
+            #[cfg(not(target_os = "macos"))]
+            {
+                locked_frame
+                    .borrow()
+                    .as_deref()
+                    .and_then(|lines| {
+                        crate::inject::mode::parse_axis_from_screen(
+                            &tool_for_inject,
+                            group_for_inject,
+                            lines,
+                        )
+                    })
+                    .or(locked_before)
+            }
+            #[cfg(target_os = "macos")]
+            {
+                locked_before
+            }
         };
         // **Important 7**：回读必须在此处（_guard + ScopedScreenTarget 尚未 drop）
         // 完成——延迟到外层 result 处理段会让同会话的并发切档插进来进行串台。

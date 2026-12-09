@@ -188,7 +188,47 @@ pub(crate) fn resolve_plan_file_path(
         ) else {
             return Err("plan outside allowed roots".into());
         };
-        if canon_expanded.starts_with(&canon_sessions) {
+        // **APFS firmlink 别名**（P1）：`/System/Volumes/Data/Users/...` 与
+        // `/Users/...` 指向同一目录，但 canonical 字符串不同——纯字符串前缀会把
+        // 「实际在数据区内」的候选判成区外，从而落到 project 分支被放行。用
+        // **祖先目录的 (dev, inode) 链**判数据区：候选的某个祖先与数据根是同一
+        // inode 即视为在数据区内。任何一步无法 stat → 无法证明 → 拒绝。
+        #[cfg(unix)]
+        let inode_inside = {
+            use std::os::unix::fs::MetadataExt;
+            let identity = |p: &Path| -> Option<(u64, u64)> {
+                std::fs::metadata(p).ok().map(|m| (m.dev(), m.ino()))
+            };
+            let Some(root_id) = identity(&sessions_root) else {
+                return Err("plan outside allowed roots".into());
+            };
+            let mut cur = expanded.parent();
+            let mut matched = false;
+            let mut proven_outside = false;
+            while let Some(dir) = cur {
+                match identity(dir) {
+                    Some(id) if id == root_id => {
+                        matched = true;
+                        break;
+                    }
+                    Some(_) => {}
+                    None => {
+                        // 祖先不可取证 = 无法证明不在数据区 → 拒绝。
+                        proven_outside = false;
+                        break;
+                    }
+                }
+                proven_outside = dir.parent().is_none();
+                cur = dir.parent();
+            }
+            if !matched && !proven_outside {
+                return Err("plan outside allowed roots".into());
+            }
+            matched
+        };
+        #[cfg(not(unix))]
+        let inode_inside = false;
+        if canon_expanded.starts_with(&canon_sessions) || inode_inside {
             // 在数据区内：必须字面属本会话 plans 且全链无 symlink。
             if !expanded.starts_with(own_root) || !no_symlink_chain(own_root, &expanded) {
                 return Err("plan outside allowed roots".into());

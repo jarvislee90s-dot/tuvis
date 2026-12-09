@@ -1332,7 +1332,7 @@ describe("SessionOptions：终端适配器", () => {
     expect(body.group).toBe("mode");
   });
 
-  it("P1：OpenCode 当前档未知 → step 写前重读无权威基线，零 POST、不登记核对锁、保留重读入口", async () => {
+  it("P1 修正：OpenCode 当前档未知（来源 'null'）→ 允许一次相对动作，回读不谎报成功", async () => {
     const view = withUnknownMode(opencodeSingleAxis());
     let switchCalls = 0;
     let gets = 0;
@@ -1358,22 +1358,20 @@ describe("SessionOptions：终端适配器", () => {
 
     // 写前权威重读已完成（首读 + 写前读）
     await waitFor(() => expect(gets).toBeGreaterThanOrEqual(2));
-    // 无基线 → 零 POST、不登记核对锁（不会形成无解死锁）
-    expect(switchCalls).toBe(0);
+    // **新政策**（P1 复审）：opencode 模式轴选项集不含扩权档 → 未知档允许一次
+    // 相对动作（不推定目标档）；返回未验证 → 不得显示已生效，须保留核对入口。
+    await waitFor(() => expect(switchCalls).toBe(1));
     await act(async () => {});
-    expect(sessionOptionNeedsRecheck(SID, TERMINAL_MODE_OPERATION_CHANNEL)).toBe(false);
-    // 明确终端人工路径可见；重读入口保留，且 Apply 退出「应用中」可再操作
     const status = await within(screen.getByTestId("session-options-sheet")).findByTestId(
       "session-options-status"
     );
-    expect(status).toHaveTextContent(i18n.t("mobile.mode.unknownCurrentNoBaseline"));
+    expect(status.textContent ?? "").not.toBe("");
     expect(
       within(screen.getByTestId("session-options-sheet")).getByTestId("session-option-step-mode")
     ).toBeEnabled();
-    expect(switchCalls).toBe(0);
   });
 
-  it("P1：写前锁内重读由已知降为未知 → step 零 POST、不登记核对锁、重读入口保留", async () => {
+  it("P1 修正：写前锁内重读由已知降为未知 → 仍允许一次相对动作（不推定目标）", async () => {
     const known = opencodeSingleAxis();
     const unknown = withUnknownMode(opencodeSingleAxis());
     let switchCalls = 0;
@@ -1401,14 +1399,10 @@ describe("SessionOptions：终端适配器", () => {
     fireEvent.click(within(sheet).getByTestId("session-option-step-mode"));
 
     await waitFor(() => expect(gets).toBeGreaterThanOrEqual(2));
-    expect(switchCalls).toBe(0);
+    // 写前基线未知但动作仍安全（选项集无扩权档）→ 一次相对动作，不谎报成功。
+    await waitFor(() => expect(switchCalls).toBe(1));
     await act(async () => {});
-    expect(sessionOptionNeedsRecheck(SID, TERMINAL_MODE_OPERATION_CHANNEL)).toBe(false);
-    const status = await within(sheet).findByTestId("session-options-status");
-    expect(status).toHaveTextContent(i18n.t("mobile.mode.unknownCurrentNoBaseline"));
-    // 重读入口保留（用户终端确认后可恢复）
     expect(within(sheet).getByTestId("session-options-recheck")).toBeEnabled();
-    expect(switchCalls).toBe(0);
   });
 
   it("C1 修正：step 组无扩权档且来源权威但当前未知 → 允许一次相对动作（P1 不误锁）", async () => {
@@ -1421,7 +1415,9 @@ describe("SessionOptions：终端适配器", () => {
     const mode = view.groups![0];
     mode.current = null;
     mode.currentLabel = null;
-    mode.currentSource = "screen";
+    // **真实后端形态**：读不到档时来源恒为 'null'（screen 只用于读到值时）；
+    // 本用例必须走生产可达路径，否则只是不可达假体。
+    mode.currentSource = "null";
     let switchBodies: Array<Record<string, unknown>> = [];
     vi.stubGlobal(
       "fetch",

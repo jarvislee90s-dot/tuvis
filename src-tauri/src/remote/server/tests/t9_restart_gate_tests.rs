@@ -2,7 +2,6 @@
 //! POST 拒绝；本进程用新鲜事件提交代际后才可写。零真实 ~/.tuvis 接触。
 
 use super::*;
-use std::io::Write as _;
 
 /// GET 在闸门未证明时不下发 anchor / batchSupported=false（前端只读），
 /// 本进程证明后恢复可写锚（同一份 DB 行，仅闸门状态不同）。
@@ -34,7 +33,8 @@ async fn question_get_with_old_db_row_after_restart_is_read_only_until_generatio
             Some(Q_SINGLE_PAYLOAD),
         )
     });
-    crate::monitor::hooks::reset_pending_clear_blocks_for_test();
+    // **按 SID 清理**（P1）：全表清空会破坏并行用例持有的闸门。
+    crate::monitor::hooks::reset_session_gate_for_test(sid);
     assert!(!crate::monitor::hooks::has_generation_proof(sid));
 
     let app = router(state.clone());
@@ -144,7 +144,7 @@ async fn batch_post_with_old_db_row_after_restart_sends_no_key() {
         let info: serde_json::Value = serde_json::from_str(&body_string(r).await).unwrap();
         info["questionnaireAnchor"].as_str().unwrap().to_string()
     };
-    crate::monitor::hooks::reset_pending_clear_blocks_for_test();
+    crate::monitor::hooks::reset_session_gate_for_test(sid);
 
     // 直接调 _in 缝（events_dir 为 tempdir，零真实路径）
     let temp = tempfile::tempdir().unwrap();
@@ -908,7 +908,6 @@ fn production_scan_and_real_send_closure_concurrently_do_not_deadlock() {
 #[cfg(unix)]
 #[test]
 fn claude_global_store_real_send_vs_cleanup_failure_lock_points_bounded() {
-    use std::os::unix::fs::PermissionsExt;
     const SID: &str = "t9-r10-claude-lock";
     let payload = r#"{"questions":[{"header":"Favorite fruits","multiSelect":true,"options":[{"description":"A sweet, crisp fruit.","label":"Apple"},{"description":"A soft, tropical fruit.","label":"Banana"},{"description":"A juicy summer fruit.","label":"Peach"}],"question":"Which fruits are your favorites? (Select all that apply)"}]}"#;
     // 全局 DB 播种 Claude 标记（测试内落进程私有 temp 库）
