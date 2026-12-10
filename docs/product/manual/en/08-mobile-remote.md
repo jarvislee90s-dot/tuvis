@@ -206,7 +206,7 @@ Windows connects differently from macOS: instead of a cross-platform bridge it u
 
 **Current scope (per registered operation)**
 
-- **Available**: read real message bodies, tool progress, pending forms and the native queue; send text and attachments; approve once / reject / always allow; submit grouped answers; stop the current turn; switch Build / Plan primary mode; retract native queue items, plus upstream retraction and upstream queue promotion as the UI reports admission.
+- **Available**: read real message bodies, tool progress, pending forms and the native queue; send text and attachments; approve; submit grouped answers; stop the current turn; switch Build / Plan primary mode; retract queue items, plus upstream retraction and upstream queue promotion. Whether any single item appears is whatever the UI reports from its registration.
 - **Read-only**: explicit `--server` forms only offer candidate preview and per-window read-only viewing; confirmation and every business write are refused. This is the formal boundary of this release, not a defect.
 - **Explicitly out of scope**: ending the OpenCode process or closing its window remotely; native writes for `--standalone`, remote addresses or the OpenCode Desktop GUI; rebinding across generations or with attachments (rebinding is limited to same-window, same-generation plain-text unsent items).
 
