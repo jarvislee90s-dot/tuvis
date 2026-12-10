@@ -3903,6 +3903,7 @@ pub async fn thread_events(
     State(st): State<Arc<RemoteState>>,
     headers: HeaderMap,
     Query(params): Query<std::collections::HashMap<String, String>>,
+    listener_owner: Option<axum::Extension<super::server::ListenerOwner>>,
 ) -> Response {
     let Some(sid) = params
         .get("session_id")
@@ -3936,7 +3937,27 @@ pub async fn thread_events(
     // 注册连接（gate 已过闸；防御性 None 跳过注册只服务）
     let device = super::gate::extract_device(&headers).unwrap_or_default();
     // R6：注册守卫 Drop 即反注册（与 /events 同口径）
-    let (conn_guard, close_rx) = super::server::SseConnGuard::register(&st.sse_registry, &device);
+    let (conn_guard, close_rx) = super::server::register_sse_connection(
+        &st.sse_registry,
+        &device,
+        super::server::listener_owner_of(listener_owner),
+    )
+    .await;
+    // 注册后复验：Invalid 只关闭本流；Busy 表示无法证权，新流不得开始发送数据。
+    match super::server::sse_device_state(&st, &device) {
+        super::server::SseDeviceState::Current => {}
+        super::server::SseDeviceState::Invalid => {
+            drop(conn_guard);
+            return forbidden_defense();
+        }
+        super::server::SseDeviceState::Busy => {
+            drop(conn_guard);
+            return json_no_store(
+                StatusCode::SERVICE_UNAVAILABLE,
+                serde_json::json!({ "error": "authorization_unavailable" }),
+            );
+        }
+    }
     let adapter = hub.adapter.clone();
     // R7.3：详情订阅引用计数（挂载 +1；流结束 -1；归零且无本地待发 → unfollow）
     hub.follow_ref_acquire(&key);

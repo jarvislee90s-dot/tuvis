@@ -29,7 +29,7 @@ import {
   removeActionAnchor,
 } from "./opencodeActionAnchors";
 import {
-  isConclusiveState,
+  isConclusiveAction,
   isDefiniteRefusal,
   nativeErrorCode,
   nativeErrorKey,
@@ -68,12 +68,14 @@ type Receipt =
   | { kind: "settled" }
   | { kind: "unknown"; actionId: string; code: string | null }
   | { kind: "notSent"; code: string | null }
+  | { kind: "unknownClosed" }
   | { kind: "notAccepted"; code: string | null }
   | { kind: "rejected"; text: string };
 
 export interface OpenCodeQuestionGroupCardProps {
   sessionId: string;
   bindingToken: string;
+  windowIdentity?: string;
   form: PendingForm;
   /** 权威视图重读（提交结论 / 409 后让原生投影说话）。 */
   onChanged: () => void;
@@ -122,6 +124,7 @@ function refusalCopy(refusal: DraftRefusal): string {
 export default function OpenCodeQuestionGroupCard({
   sessionId,
   bindingToken,
+  windowIdentity,
   form,
   onChanged,
   onFormSettled,
@@ -140,13 +143,13 @@ export default function OpenCodeQuestionGroupCard({
   /** 代际：换会话 / 换表单 / 换绑定（token 轮换）都 +1；迟到回执按代际作废。 */
   const epochRef = useRef(0);
 
-  const draftKey = `${sessionId}\u0000${bindingToken}\u0000${form.id}`;
+  const draftKey = `${sessionId}\u0000${windowIdentity ?? ""}\u0000${bindingToken}\u0000${form.id}`;
   const stored = drafts[draftKey];
   const values = stored?.values ?? NO_VALUES;
   const token = form.context_token;
 
   /** 同一待答项按绑定隔离；旧动作由面板的 action ID 恢复锚继续核对。 */
-  const itemIdentity = `${sessionId}\u0000${bindingToken}\u0000${form.id}`;
+  const itemIdentity = `${sessionId}\u0000${windowIdentity ?? ""}\u0000${bindingToken}\u0000${form.id}`;
   /** 内容 token 变化也推进代际，在途回执一律作废。 */
   const identity = `${itemIdentity}\u0000${token}`;
 
@@ -214,7 +217,7 @@ export default function OpenCodeQuestionGroupCard({
     (action: ActionView, actionId: string, frozen: Record<string, DraftAnswer> | null) => {
       // 恢复锚（G3）：结论性状态（confirmed/settled/notSent/notAccepted）才删；
       // acknowledged/dispatching/unconfirmed 保留，供卡片卸载后从面板继续只读核对。
-      if (isConclusiveState(action.state)) removeActionAnchor(sessionId, actionId);
+      if (isConclusiveAction(action)) removeActionAnchor(sessionId, actionId);
       switch (action.state) {
         case "confirmed":
           setReceipt({ kind: "confirmed" });
@@ -223,7 +226,13 @@ export default function OpenCodeQuestionGroupCard({
           setReceipt({ kind: "settled" });
           break;
         case "not_sent":
-          setReceipt({ kind: "notSent", code: action.reasonCode ?? null });
+          if (action.reasonCode === "unverifiable_generation")
+            setReceipt({ kind: "unknownClosed" });
+          else if (action.reasonCode) setReceipt({ kind: "notSent", code: action.reasonCode });
+          else setReceipt({ kind: "unknown", actionId, code: null });
+          break;
+        case "unknown_confirmed":
+          setReceipt({ kind: "unknownClosed" });
           break;
         case "not_accepted":
           setReceipt({ kind: "notAccepted", code: action.reasonCode ?? null });
@@ -233,7 +242,7 @@ export default function OpenCodeQuestionGroupCard({
           setReceipt({ kind: "unknown", actionId, code: action.reasonCode ?? null });
           break;
       }
-      if (isConclusiveState(action.state)) onChanged(); // 让权威投影说话（原生待答项是否消失）
+      if (isConclusiveAction(action)) onChanged(); // 让权威投影说话（原生待答项是否消失）
       // 已定案：让面板按原 formId 只读回读官方状态/答案（R5b）。答案不经过本组件。
       if (action.state === "confirmed" || action.state === "settled") {
         onFormSettled?.(form.id);
@@ -259,7 +268,7 @@ export default function OpenCodeQuestionGroupCard({
       !canSubmit ||
       submittingRef.current ||
       !check.ok ||
-      hasUnresolvedAction(sessionId, "answer", form.id, bindingToken)
+      hasUnresolvedAction(sessionId, "answer", form.id, bindingToken, windowIdentity)
     )
       return;
     submittingRef.current = true;
@@ -267,8 +276,17 @@ export default function OpenCodeQuestionGroupCard({
     const answers = check.answers;
     const actionId = newNativeActionId();
     // 恢复锚：**派发前**就落（只含 id），结果未知时刷新/卸载后仍有只读核对入口
+    if (
+      !addActionAnchor(sessionId, { actionId, kind: "answer", targetId: form.id, windowIdentity })
+    ) {
+      submittingRef.current = false;
+      setReceipt({
+        kind: "rejected",
+        text: i18n.t("mobile.openCodeNative.receipt.actionStorageUnavailable"),
+      });
+      return;
+    }
     rememberActionBinding(actionId, bindingToken);
-    addActionAnchor(sessionId, { actionId, kind: "answer", targetId: form.id });
     const myEpoch = epochRef.current;
     setSubmitting(true);
     setReceipt(null);
@@ -332,6 +350,7 @@ export default function OpenCodeQuestionGroupCard({
     settle,
     token,
     values,
+    windowIdentity,
     writeBlocked,
   ]);
 
@@ -742,12 +761,12 @@ function FieldEditor({
         <textarea
           data-testid="opencode-q-text"
           value={inputValue}
-          rows={kind.options.length === 0 ? 2 : 1}
+          rows={2}
           onChange={(e) =>
             onChange(e.target.value === "" ? SKIP : { kind: "text", value: e.target.value })
           }
           placeholder={i18n.t("mobile.openCodeNative.questions.freeText")}
-          className="mt-1 w-full resize-none rounded-lg bg-[var(--cd)] px-2 py-1 text-xs text-[var(--tx)] outline-none"
+          className="mt-1 min-h-[42px] w-full resize-none rounded-xl border border-[var(--bd)] bg-[var(--cbg)] px-3 py-2 text-sm text-[var(--tx)] focus:border-[var(--btnp)] focus:outline-none"
         />
       )}
     </div>
@@ -840,7 +859,7 @@ function MultiFieldEditor({
                 index: index + 1,
               })}
               value={row.value}
-              rows={1}
+              rows={2}
               placeholder={i18n.t("mobile.openCodeNative.questions.freeText")}
               onChange={(event) =>
                 update(
@@ -849,7 +868,7 @@ function MultiFieldEditor({
                   )
                 )
               }
-              className="mt-1 w-full resize-none rounded-lg bg-[var(--cd)] px-2 py-1 text-xs text-[var(--tx)] outline-none"
+              className="mt-1 min-h-[42px] w-full resize-none rounded-xl border border-[var(--bd)] bg-[var(--cbg)] px-3 py-2 text-sm text-[var(--tx)] focus:border-[var(--btnp)] focus:outline-none"
             />
           ))}
     </div>
@@ -867,6 +886,8 @@ function receiptText(receipt: Receipt): string {
       return i18n.t("mobile.openCodeNative.questions.receipt.unconfirmed");
     case "notSent":
       return i18n.t("mobile.openCodeNative.questions.receipt.notSent");
+    case "unknownClosed":
+      return i18n.t("mobile.openCodeNative.receipt.closedUnknown");
     case "notAccepted":
       return i18n.t("mobile.openCodeNative.questions.receipt.notAccepted");
     case "rejected":

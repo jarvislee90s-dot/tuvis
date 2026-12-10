@@ -254,37 +254,61 @@ pub async fn gate(State(state): State<Arc<RemoteState>>, req: Request, next: Nex
     if req.uri().path() == "/pair/pin" {
         return next.run(req).await; // PIN 即凭据的换 cookie 入口放行
     }
+    let path = req.uri().path().to_owned();
+    // 状态核对只读，不把后台轮询当成设备续期或在线心跳。
+    let read_only_restore_status =
+        req.method() == axum::http::Method::GET && path == "/session-open/status";
+    // 图2 原请求状态只读核对：同 restore status，不把后台轮询当续期/在线心跳；
+    // 设备有效性判定与 403 分诊完全不变。
+    let read_only_create_request_status =
+        req.method() == axum::http::Method::GET && path == "/session-create/request-status";
+    let read_only_status = read_only_restore_status || read_only_create_request_status;
     let Some(device) = extract_device(req.headers()) else {
-        return unauthorized_for(req.uri().path());
+        return unauthorized_for(&path);
     };
     let now = chrono::Utc::now().timestamp_millis();
+    // 三态判定（503 统一）：Ok(true)=有效且续期、Ok(false)=确定撤权/无行 → 403、
+    // Err(_)=SQLite 锁忙/查询失败 → 503 OC_READ_BUSY，**绝不折成 403**。
     // 有效判定与滑动续期合并进**同一个** with 闭包（`with` 持锁不可重入，且两段之间
-    // 存在 revoke 插入的 TOCTOU 窗口）
-    let ok = state.store.with(|c| {
-        let valid = crate::remote::pairing::device_valid(c, &device, now);
-        if valid {
-            crate::remote::pairing::touch_device(c, &device, now);
+    // 存在 revoke 插入的 TOCTOU 窗口）；错误原样带出闭包，供下方单独分诊。
+    let checked =
+        state.store.with(
+            |c| match crate::remote::pairing::device_valid_checked(c, &device, now) {
+                Ok(true) => {
+                    if !read_only_status {
+                        crate::remote::pairing::touch_device(c, &device, now);
+                    }
+                    Ok(true)
+                }
+                Ok(false) => Ok(false),
+                Err(error) => Err(error),
+            },
+        );
+    match checked {
+        Ok(true) => {
+            // 远控在线心跳（Task 4 评审修订）：**只记已认证请求**——本层原先挂在
+            // `api_router` 最外层（gate 之前），端口扫描 / 未知路径等未认证命中也会把
+            // 节奏升到 Idle 10s 档并持续 60s。移到过闸成功之后：鉴权判定与既有行为
+            // 完全不变，只是心跳不再采信未认证流量（/pair/pin 放行分支同样不记——
+            // 换 cookie 不算「有人在看」，与线上口径一致）
+            if !read_only_status {
+                crate::remote::note_api_request();
+            }
+            let dsh_action = path.starts_with("/dsh/action/");
+            let mut response = next.run(req).await;
+            if dsh_action {
+                response.headers_mut().insert(
+                    axum::http::header::CACHE_CONTROL,
+                    axum::http::HeaderValue::from_static("no-store"),
+                );
+            }
+            response
         }
-        valid
-    });
-    if ok {
-        // 远控在线心跳（Task 4 评审修订）：**只记已认证请求**——本层原先挂在
-        // `api_router` 最外层（gate 之前），端口扫描 / 未知路径等未认证命中也会把
-        // 节奏升到 Idle 10s 档并持续 60s。移到过闸成功之后：鉴权判定与既有行为
-        // 完全不变，只是心跳不再采信未认证流量（/pair/pin 放行分支同样不记——
-        // 换 cookie 不算「有人在看」，与线上口径一致）
-        crate::remote::note_api_request();
-        let dsh_action = req.uri().path().starts_with("/dsh/action/");
-        let mut response = next.run(req).await;
-        if dsh_action {
-            response.headers_mut().insert(
-                axum::http::header::CACHE_CONTROL,
-                axum::http::HeaderValue::from_static("no-store"),
-            );
-        }
-        response
-    } else {
-        unauthorized_for(req.uri().path())
+        Ok(false) => unauthorized_for(&path),
+        Err(_) => super::api::json_no_store(
+            axum::http::StatusCode::SERVICE_UNAVAILABLE,
+            serde_json::json!({"error":"OC_READ_BUSY"}),
+        ),
     }
 }
 

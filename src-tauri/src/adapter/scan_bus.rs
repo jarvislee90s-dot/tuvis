@@ -35,6 +35,20 @@ pub struct Snapshot {
     /// 降级产物（空快照 / 补扫超时）：不得当作「新鲜扫描」使用，诊断口可查
     pub degraded: bool,
     pub data: SessionsResponse,
+    /// **生成时冻结**的 pid → 进程创建时刻（Windows FILETIME）。
+    /// 与 `data` 同一时刻捕获：消费方（watcher / 看板）只读这份身份，
+    /// 绝不在消费时按当前 pid 重新查询——pid 可能已被复用，重查会把新进程的
+    /// 身份补到旧行上。非 Windows 恒空。
+    pub window_creations: std::collections::HashMap<u32, u64>,
+}
+
+/// 看板一次性快照：行、生成行时冻结的进程身份与发布版本必须同源交付，
+/// 消费方不得按当前 pid 重查，也不得为取得版本另取一份快照。
+#[derive(Debug, Clone)]
+pub struct RemoteSessionSnapshot {
+    pub data: SessionsResponse,
+    pub window_creations: std::collections::HashMap<u32, u64>,
+    pub version: u64,
 }
 
 /// IPC 快照读取载荷；所有字段来自同一份已发布 Arc<Snapshot>。
@@ -425,6 +439,14 @@ pub fn snapshot() -> Option<Arc<Snapshot>> {
     LAST.lock().unwrap_or_else(|e| e.into_inner()).clone()
 }
 
+/// 读取完整已发布快照；冷启动无快照时等待首次成功发布。
+///
+/// 返回 `Arc` 而非克隆 data，让 DTO 层同时消费同一 Arc 内的行与冻结身份，
+/// 避免「先取 data、再另取身份」跨越发布代次。
+pub fn current_snapshot_or_arc() -> Arc<Snapshot> {
+    current_snapshot_or_scan()
+}
+
 pub fn mode() -> Mode {
     *MODE.lock().unwrap_or_else(|e| e.into_inner())
 }
@@ -453,6 +475,16 @@ fn current_snapshot_or_scan() -> Arc<Snapshot> {
 
 pub fn current_or_scan() -> SessionsResponse {
     current_snapshot_or_scan().data.clone()
+}
+
+/// 看板专用：从同一份 Arc 一次性取出行、冻结身份和版本；不触发动作补扫。
+pub fn current_board_snapshot() -> RemoteSessionSnapshot {
+    let snapshot = current_snapshot_or_arc();
+    RemoteSessionSnapshot {
+        data: snapshot.data.clone(),
+        window_creations: snapshot.window_creations.clone(),
+        version: snapshot.version,
+    }
 }
 
 /// 读取版本化快照；DTO 的元数据与 data 从同一个 Arc 拷贝。
@@ -1007,8 +1039,8 @@ fn scan_once_authorized_until_impl(
     // 超时/Busy → 本轮按「无新数据」处理：不发布新快照（上一轮缓存结果保留）、
     // 记 degraded 诊断窗口，worker 继续节拍；卡住的遍历线程 detached 保留
     // （内核操作不可中断，自愈完成后自行释放计数）。
-    let walked = match walk_budget::run_bounded("scan-bus", walk_budget, scan_walk_walker()) {
-        Ok(walked) => walked,
+    let scanned = match walk_budget::run_bounded("scan-bus", walk_budget, scan_walk_walker()) {
+        Ok(scanned) => scanned,
         Err(failure) => {
             match failure {
                 WalkError::Panicked(payload) => std::panic::resume_unwind(payload),
@@ -1033,11 +1065,13 @@ fn scan_once_authorized_until_impl(
         }
     };
     // 提交段在**等待线程**执行（单飞内串行）；超时的 detached 旧线程只持有
-    // 纯遍历产物 WalkedScan，自愈恢复后无处提交（Important-2 结构保证）。
+    // 纯遍历产物 WalkedScan 与随行冻结的身份，自愈恢复后无处提交（Important-2
+    // 结构保证）。身份从扫描行产生时一路透传，发布阶段绝不重查 pid。
+    let (walked, frozen_window_creations) = scanned.into_parts();
     let data = super::get_all_sessions_commit(walked);
     let duration = started.elapsed();
     LAST_SCAN_DURATION_MS.store(duration.as_millis() as u64, Ordering::Relaxed);
-    let snap = publish(data, started_ms, epoch);
+    let snap = publish(data, frozen_window_creations, started_ms, epoch);
     if !snap.degraded {
         acknowledge_event_watermark(captured_event_watermark);
     }
@@ -1312,6 +1346,7 @@ fn empty_snapshot() -> Arc<Snapshot> {
         mode: mode(),
         scanned_at: Instant::now(),
         degraded: true,
+        window_creations: std::collections::HashMap::new(),
         data: SessionsResponse {
             sessions: Vec::new(),
             total_count: 0,
@@ -1330,6 +1365,8 @@ fn degraded_snapshot() -> Arc<Snapshot> {
             mode: s.mode,
             scanned_at: s.scanned_at,
             degraded: true,
+            // 降级快照描述的是同一份 data，沿用原快照冻结的身份。
+            window_creations: s.window_creations.clone(),
             data: s.data.clone(),
         }),
         None => empty_snapshot(),
@@ -1384,7 +1421,16 @@ fn hang_alert_age(
 /// 取锁必然发生在发布之后，一定能看到新快照；因此 `version()` 最多短暂滞后，
 /// **绝不会领先** `snapshot().version`（否则「读版本→读快照→标记已见」的
 /// 消费方会漏掉一次跃迁）。
-fn publish(data: SessionsResponse, started_ms: u64, epoch: u64) -> Arc<Snapshot> {
+/// 发布扫描产物与随行冻结的进程身份。
+///
+/// `window_creations` 必须在扫描行产生时捕获并随产物传入；发布只负责原样保存，
+/// 不再按当前 pid 查询，否则 pid 复用会把新代际身份补到旧扫描行上。
+fn publish(
+    data: SessionsResponse,
+    window_creations: std::collections::HashMap<u32, u64>,
+    started_ms: u64,
+    epoch: u64,
+) -> Arc<Snapshot> {
     let scan_mode = mode();
     let mut guard = LAST.lock().unwrap_or_else(|e| e.into_inner());
     let version = guard.as_ref().map(|s| s.version + 1).unwrap_or(1);
@@ -1394,6 +1440,7 @@ fn publish(data: SessionsResponse, started_ms: u64, epoch: u64) -> Arc<Snapshot>
         mode: scan_mode,
         scanned_at: Instant::now(),
         degraded: false,
+        window_creations,
         data,
     });
     *guard = Some(snap.clone());
@@ -2136,11 +2183,12 @@ pub(crate) fn set_in_flight_for_test(on: bool) {
     }
 }
 
-/// 单测用：发布一份由闭包产出的快照（epoch 随发布自增，模拟真实发布路径）
+/// 单测用：发布一份由闭包产出的快照（epoch 随发布自增，模拟真实发布路径）。
+/// 测试发布没有 adapter 行产生阶段，身份恒空，不得在发布时重查 pid。
 #[cfg(test)]
 pub fn publish_for_test(f: impl FnOnce() -> SessionsResponse) -> Arc<Snapshot> {
     let epoch = SCAN_EPOCH.fetch_add(1, Ordering::SeqCst) + 1;
-    publish(f(), mono_now_ms(), epoch)
+    publish(f(), std::collections::HashMap::new(), mono_now_ms(), epoch)
 }
 
 /// 单测用：以指定启动时刻（单调毫秒）发布（验证 R10 的超时窗口复位条件）
@@ -2150,7 +2198,7 @@ pub(crate) fn publish_at_for_test(
     f: impl FnOnce() -> SessionsResponse,
 ) -> Arc<Snapshot> {
     let epoch = SCAN_EPOCH.fetch_add(1, Ordering::SeqCst) + 1;
-    publish(f(), started_ms, epoch)
+    publish(f(), std::collections::HashMap::new(), started_ms, epoch)
 }
 
 /// 单测用：直接设置最近一次超时时刻（单调毫秒，R10 复位条件用例）
@@ -2233,11 +2281,61 @@ fn set_scan_walk_override_for_test(walk: Option<ScanWalkOverride>) {
     *WALK_OVERRIDE.lock().unwrap_or_else(|e| e.into_inner()) = walk;
 }
 
+/// 冻结扫描行产出时的 pid → 进程创建时刻。
+///
+/// 在 adapter 的 `find_sessions` 返回后立即捕获：此时扫描行刚与进程事实关联，
+/// 捕获的是这一行所属代际，而不是提交段或发布段按当前 pid 重新解释的结果。
+/// pid 在后续文件解析期间可能退出并被复用；发布时重查会把新进程身份补到旧行上。
+/// 扫描行 + 行产生时冻结的创建身份。
+///
+/// 身份由 `get_all_sessions_walk` 在「行与进程事实关联的那一刻」写入 `WalkedScan`
+/// 并一路透传；这里只做透传，**绝不**在遍历返回后按 pid 补查（补查拿到的是当下
+/// 进程身份，pid 被复用就会把新身份贴到旧行上）。
+struct ScannedRows {
+    walked: WalkedScan,
+}
+
+impl ScannedRows {
+    fn new(walked: WalkedScan) -> Self {
+        Self { walked }
+    }
+
+    /// 拆出提交产物与按 (session_id, pid) 归一的身份表。
+    ///
+    /// 快照的 `window_creations` 契约是 `pid → creation`，而遍历段按
+    /// `(session_id, pid)` 冻结——同一 pid 只能对应一个当前会话（观察层保证），
+    /// 这里做一次显式折叠：同 pid 出现互不相同身份时不猜，直接丢弃该键。
+    #[cfg(windows)]
+    fn into_parts(self) -> (WalkedScan, std::collections::HashMap<u32, u64>) {
+        let mut by_pid = std::collections::HashMap::new();
+        let mut ambiguous = std::collections::HashSet::new();
+        for ((_session_id, pid), creation) in self.walked.window_creations.iter() {
+            match by_pid.get(pid) {
+                Some(existing) if *existing != *creation => {
+                    ambiguous.insert(*pid);
+                }
+                _ => {
+                    by_pid.insert(*pid, *creation);
+                }
+            }
+        }
+        for pid in ambiguous {
+            by_pid.remove(&pid);
+        }
+        (self.walked, by_pid)
+    }
+
+    #[cfg(not(windows))]
+    fn into_parts(self) -> (WalkedScan, std::collections::HashMap<u32, u64>) {
+        (self.walked, std::collections::HashMap::new())
+    }
+}
+
 /// 遍历执行体：cfg(test) 注入缝优先（take 消费，慢遍历只咬一轮），生产 =
 /// 真实遍历段 `get_all_sessions_walk`（NEEDS_FIX Important-2：detached 段纯遍历，
 /// 提交段 `get_all_sessions_commit` 由等待线程执行）。Box 形态满足 run_bounded
 /// 的 `Send + 'static`。
-fn scan_walk_walker() -> Box<dyn FnOnce() -> WalkedScan + Send> {
+fn scan_walk_walker() -> Box<dyn FnOnce() -> ScannedRows + Send> {
     #[cfg(test)]
     {
         let override_walk: Option<ScanWalkOverride> = WALK_OVERRIDE
@@ -2245,10 +2343,10 @@ fn scan_walk_walker() -> Box<dyn FnOnce() -> WalkedScan + Send> {
             .unwrap_or_else(|e| e.into_inner())
             .take();
         if let Some(walk) = override_walk {
-            return Box::new(walk);
+            return Box::new(move || ScannedRows::new(walk()));
         }
     }
-    Box::new(super::get_all_sessions_walk)
+    Box::new(|| ScannedRows::new(super::get_all_sessions_walk()))
 }
 
 /// 单测用：获取全局测试锁（本模块测试与 `remote::server` SSE 测试共用同一把，
@@ -2262,6 +2360,7 @@ pub(crate) fn test_guard() -> std::sync::MutexGuard<'static, ()> {
 mod tests {
     use super::*;
     use crate::session::{AgentType, ProcessForm, Session};
+    use std::collections::HashMap;
     use std::time::Duration;
 
     fn resp(status: SessionStatus) -> crate::session::SessionsResponse {
@@ -2373,7 +2472,12 @@ mod tests {
         let scan = std::thread::spawn(move || {
             let _ = started_tx.send(());
             let _ = release_rx.recv();
-            let published = publish(resp(SessionStatus::Idle), flight.started_ms, flight.epoch);
+            let published = publish(
+                resp(SessionStatus::Idle),
+                HashMap::new(),
+                flight.started_ms,
+                flight.epoch,
+            );
             drop(flight);
             published
         });
@@ -2428,6 +2532,8 @@ mod tests {
                 hook_events: std::collections::HashMap::new(),
                 workbuddy_compensation:
                     crate::monitor::workbuddy_parser::WorkbuddyCompensationPlan::empty(),
+                #[cfg(windows)]
+                window_creations: std::collections::HashMap::new(),
             }
         })));
         let started = Instant::now();
@@ -2597,7 +2703,12 @@ mod tests {
         let scan = std::thread::spawn(move || {
             let _ = scan_started_tx.send(());
             let _ = release_scan_rx.recv();
-            let published = publish(resp(SessionStatus::Idle), flight.started_ms, flight.epoch);
+            let published = publish(
+                resp(SessionStatus::Idle),
+                HashMap::new(),
+                flight.started_ms,
+                flight.epoch,
+            );
             drop(flight);
             published
         });
@@ -3550,6 +3661,7 @@ mod tests {
             mode: published.mode,
             scanned_at: published.scanned_at,
             degraded: false,
+            window_creations: published.window_creations.clone(),
             data: published.data.clone(),
         };
         let degraded = Snapshot {
@@ -3558,6 +3670,7 @@ mod tests {
             mode: published.mode,
             scanned_at: published.scanned_at,
             degraded: true,
+            window_creations: published.window_creations.clone(),
             data: published.data.clone(),
         };
 
@@ -3680,7 +3793,12 @@ mod tests {
                 .send(())
                 .expect("应通知竞争扫描已抢到单飞权");
             release_scan_rx.recv().expect("测试应释放竞争扫描屏障");
-            publish(resp(SessionStatus::Idle), flight.started_ms, flight.epoch)
+            publish(
+                resp(SessionStatus::Idle),
+                HashMap::new(),
+                flight.started_ms,
+                flight.epoch,
+            )
         });
         scan_started_rx
             .recv_timeout(Duration::from_secs(2))
@@ -4589,6 +4707,7 @@ mod tests {
             mode: Mode::Idle,
             scanned_at: Instant::now(),
             degraded: false,
+            window_creations: std::collections::HashMap::new(),
             data: SessionsResponse {
                 sessions: vec![
                     session("s1", AgentType::Claude, SessionStatus::Thinking),

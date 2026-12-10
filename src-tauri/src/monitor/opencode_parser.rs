@@ -19,6 +19,7 @@ use crate::session::{jump_supported_for, AgentType, Session, SessionStatus};
 use log::{debug, info};
 use rusqlite::Connection;
 use serde::Deserialize;
+use std::collections::HashMap;
 use std::path::Path;
 
 /// message.data JSON 结构（1.x）
@@ -159,6 +160,22 @@ fn get_opencode_sessions_with_db(
     processes: &[AgentProcess],
     observations: &[(u32, ResolvedObservation)],
 ) -> Vec<Session> {
+    get_opencode_sessions_with_db_and_evidence(
+        db_path,
+        processes,
+        observations,
+        &DisplayEvidence::default(),
+    )
+}
+
+/// 同源证据注入版（独立窗检验）：`evidence.strict_same_source=true` 时，
+/// 未核验 SID 的标题/最近消息保持未知，不从默认库内容回退。
+fn get_opencode_sessions_with_db_and_evidence(
+    db_path: &Path,
+    processes: &[AgentProcess],
+    observations: &[(u32, ResolvedObservation)],
+    evidence: &DisplayEvidence,
+) -> Vec<Session> {
     if processes.is_empty() {
         return Vec::new();
     }
@@ -229,7 +246,9 @@ fn get_opencode_sessions_with_db(
             );
             continue;
         };
-        if let Some(session) = build_session_from_row(&conn, schema, &row, None, process) {
+        if let Some(session) =
+            build_session_from_row_with_evidence(&conn, schema, &row, None, process, evidence)
+        {
             sessions.push(session);
         }
     }
@@ -242,13 +261,56 @@ fn get_opencode_sessions_with_db(
     sessions
 }
 
-/// 由会话行构造 Session（主匹配与项目匹配共用）
-fn build_session_from_row(
+/// 展示来源证据：只有被证明与当前窗口同源的标题/摘要才可上面板。
+///
+/// 窗口观察（`Opened{session_id}`）只证明「这扇窗此刻停在这个 SID」，不证明这个 SID
+/// 属于本解析器读数所依赖的那份默认 SQLite 库——独立 `--server`（B1）窗口里同 SID
+/// 会话的标题/最近消息来自另一数据源。缺同源证据时展示字段保持未知（留空），由
+/// `remote` 层已核验的同窗原生投影单独回填；绝不把默认库内容盲抄上卡
+/// （阶段计划 P1-2：「绝不把默认 SQLite 数据库的标题或状态盲抄到未核验的观察卡上」）。
+#[derive(Clone, Debug, Default)]
+struct DisplayEvidence {
+    /// 已通过同窗、同服务只读投影核验的展示字段（B1 / A 原生路径）；
+    /// key = 会话 ID，value = (title, last_message)。
+    verified: HashMap<String, (Option<String>, Option<String>)>,
+    /// 是否处于「独立窗观察」模式：该模式下，未出现在 `verified` 中的 SID 展示字段
+    /// 一律留空。默认 false = 历史读路径零回归（默认库就是本数据源）。
+    strict_same_source: bool,
+}
+
+impl DisplayEvidence {
+    #[cfg(test)]
+    fn unverified() -> Self {
+        Self {
+            verified: HashMap::new(),
+            strict_same_source: true,
+        }
+    }
+    #[cfg(test)]
+    fn verify(&mut self, sid: &str, title: Option<String>, message: Option<String>) {
+        self.verified.insert(sid.to_string(), (title, message));
+    }
+    fn fields_for(
+        &self,
+        sid: &str,
+        db_title: Option<String>,
+        db_message: Option<String>,
+    ) -> (Option<String>, Option<String>) {
+        if !self.strict_same_source {
+            return (db_title, db_message);
+        }
+        self.verified.get(sid).cloned().unwrap_or((None, None))
+    }
+}
+
+/// 由会话行构造 Session（展示字段带同源证据门）
+fn build_session_from_row_with_evidence(
     conn: &Connection,
     schema: Schema,
     row: &SessionRow,
     project_name_override: Option<&str>,
     process: &AgentProcess,
+    evidence: &DisplayEvidence,
 ) -> Option<Session> {
     let (session_id, directory, title, time_updated) = (
         row.id.as_str(),
@@ -307,7 +369,12 @@ fn build_session_from_row(
         });
     let last_activity_at = ms_to_iso(time_updated);
 
-    let title = title.unwrap_or("").to_string();
+    // 同源证据门：严模式下只有被证明同窗同服务的标题/摘要才上卡；默认库标题、
+    // 最近消息一律不进入独立窗卡（缺证据保持未知，等原生投影回填）。
+    // 状态/时间戳仍走默认库既有链（与既有语义零回归，本门只管展示字段）。
+    let (title_value, db_message_value) =
+        evidence.fields_for(session_id, title.map(str::to_string), last_message.clone());
+    let title = title_value.unwrap_or_default();
     let project_name = project_name_override
         .map(String::from)
         .filter(|n| !n.is_empty())
@@ -327,7 +394,7 @@ fn build_session_from_row(
             if e.name.is_empty() { "Error" } else { &e.name },
             e.message.as_deref().unwrap_or("")
         )),
-        _ => last_message.or_else(|| {
+        _ => db_message_value.or_else(|| {
             if !title.is_empty() {
                 Some(title.clone())
             } else {
@@ -343,7 +410,7 @@ fn build_session_from_row(
     let last_message_subagent_report =
         matches!(status, SessionStatus::Idle | SessionStatus::Finished)
             && display_message.as_deref().is_some_and(|m| !m.is_empty())
-            && crate::monitor::subagents::opencode::child_updated_anchors(session_id)
+            && crate::monitor::subagents::opencode::child_updated_anchors_conn(conn, session_id)
                 .iter()
                 .any(|&anchor| {
                     crate::monitor::subagents::report_anchor_near_last(anchor, time_updated)
@@ -2024,40 +2091,23 @@ mod v2_tests {
     }
 
     // ==== #151 回报打标（时间关联，全工具化）：build_session_from_row 内联打标 ====
-    // 注入缝申报：主库有 get_opencode_sessions_with_db（db 路径注入），但打标调
-    // 生产入口 child_updated_anchors（dirs::home_dir() 硬编码 ~/.local/share/
-    // opencode/opencode.db）——测试经 HOME 重定向把锚库指到 tempdir
-    // （Unix 下 dirs 优先读 $HOME；见 monitor::test_env 注释）。
+    // 同源注入：get_opencode_sessions_with_db 打开的就是传入的临时库，打标经
+    // child_updated_anchors_conn(conn, …) 复用同一连接查询。测试因此不切 HOME、
+    // 不触 dirs::home_dir（Windows 亦不读用户目录），临时库是唯一数据源。
 
-    /// 锚库（HOME 下的 ~/.local/share/opencode/opencode.db）：v2 schema + 子行
-    fn anchor_db_at(home: &std::path::Path, parent: &str, child_updated: i64) {
-        let db = home
-            .join(".local")
-            .join("share")
-            .join("opencode")
-            .join("opencode.db");
-        std::fs::create_dir_all(db.parent().unwrap()).unwrap();
-        let conn = Connection::open(&db).unwrap();
-        conn.execute_batch(
-            "CREATE TABLE session_v2 (id TEXT PRIMARY KEY, project_id TEXT, directory TEXT, title TEXT,
-                 parent_id TEXT, agent TEXT, tokens_input INTEGER DEFAULT 0, tokens_output INTEGER DEFAULT 0,
-                 tokens_reasoning INTEGER DEFAULT 0, tokens_cache_read INTEGER DEFAULT 0,
-                 tokens_cache_write INTEGER DEFAULT 0, time_created INTEGER, time_updated INTEGER,
-                 time_idle INTEGER, idle_outcome TEXT, version TEXT);",
-        )
-        .unwrap();
-        conn.execute(
-            "INSERT INTO session_v2 (id, parent_id, agent, time_created, time_updated)
-             VALUES ('child-1', ?1, 'explore', ?2, ?3)",
-            rusqlite::params![parent, child_updated - 1_000, child_updated],
-        )
-        .unwrap();
-    }
-
-    /// 主库绿会话（末条 assistant finish=stop → Idle + 非空消息），cwd=E:/proj/r
-    fn green_main_db(path: &std::path::Path, sid: &str, ts: i64) {
+    /// 主库 v2 schema + 同库子会话锚（parent_id 指向 sid）。
+    /// `child_updated=None` → 只建绿主会话、不落子行（锚收集空态）。
+    fn green_main_db_with_anchor(
+        path: &std::path::Path,
+        sid: &str,
+        ts: i64,
+        child_updated: Option<i64>,
+    ) {
         v2_db(path);
         let conn = Connection::open(path).unwrap();
+        // 真 2.x session_v2 含 parent_id；共享 v2_db 夹具未建此列，本组用例补齐
+        conn.execute_batch("ALTER TABLE session_v2 ADD COLUMN parent_id TEXT;")
+            .unwrap();
         ins_session(&conn, sid, "E:/proj/r", "打标会话", ts);
         ins_msg(
             &conn,
@@ -2068,6 +2118,13 @@ mod v2_tests {
             ts,
             &assistant_data(r#"[{"type":"text","text":"回报完成"}]"#, Some("stop")),
         );
+        if let Some(updated) = child_updated {
+            conn.execute(
+                "INSERT INTO session_v2 (id, parent_id, time_updated) VALUES ('child-1', ?1, ?2)",
+                rusqlite::params![sid, updated],
+            )
+            .unwrap();
+        }
         drop(conn);
     }
 
@@ -2078,20 +2135,12 @@ mod v2_tests {
         let now = chrono::Utc::now().timestamp_millis();
         let sid = "ses_oc_report_true_5f3a";
         let main = tmp.path().join("main.db");
-        green_main_db(&main, sid, now);
-        let anchor_home = tmp.path().join("anchorhome");
-        anchor_db_at(&anchor_home, sid, now - 5_000);
-        let guard = crate::monitor::test_env::HOME_ENV_LOCK
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        let sessions = crate::monitor::test_env::with_home(&anchor_home, || {
-            get_opencode_sessions_with_db(
-                &main,
-                &[fake_process(11, "E:/proj/r")],
-                &[opened(11, sid)],
-            )
-        });
-        drop(guard);
+        green_main_db_with_anchor(&main, sid, now, Some(now - 5_000));
+        let sessions = get_opencode_sessions_with_db(
+            &main,
+            &[fake_process(11, "E:/proj/r")],
+            &[opened(11, sid)],
+        );
         assert_eq!(sessions.len(), 1);
         assert_eq!(
             sessions[0].status,
@@ -2104,38 +2153,34 @@ mod v2_tests {
         );
     }
 
-    /// 锚窗外（10 分钟前）/ 无锚库（HOME 下无 opencode.db）→ false
+    /// 同库锚窗外（10 分钟前）/ 库内无子会话锚 → false；两个临时库均显式传入解析入口。
+    /// 注意：「锚库缺失」不再能作为独立形态经解析入口覆盖——同源连接下锚库即主库，
+    /// 主库缺失时入口先行空态返回；该路径由 subagents::opencode 的
+    /// `child_updated_anchors_with(missing.db)` 单测覆盖。
     #[test]
-    fn report_flag_false_when_stale_or_no_anchor_db() {
+    fn report_flag_false_when_stale_or_without_child_anchor() {
         let tmp = tempfile::tempdir().unwrap();
         let now = chrono::Utc::now().timestamp_millis();
         let sid = "ses_oc_report_false_5f3b";
-        let main = tmp.path().join("main.db");
-        green_main_db(&main, sid, now);
+
         // 窗外锚
-        let stale_home = tmp.path().join("stalehome");
-        anchor_db_at(&stale_home, sid, now - 600_000);
-        let guard = crate::monitor::test_env::HOME_ENV_LOCK
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        let stale = crate::monitor::test_env::with_home(&stale_home, || {
-            get_opencode_sessions_with_db(
-                &main,
-                &[fake_process(11, "E:/proj/r")],
-                &[opened(11, sid)],
-            )
-        });
-        // 无锚库（空 HOME）
-        let empty_home = tmp.path().join("emptyhome");
-        std::fs::create_dir_all(&empty_home).unwrap();
-        let none = crate::monitor::test_env::with_home(&empty_home, || {
-            get_opencode_sessions_with_db(
-                &main,
-                &[fake_process(11, "E:/proj/r")],
-                &[opened(11, sid)],
-            )
-        });
-        drop(guard);
+        let stale_db = tmp.path().join("stale.db");
+        green_main_db_with_anchor(&stale_db, sid, now, Some(now - 600_000));
+        let stale = get_opencode_sessions_with_db(
+            &stale_db,
+            &[fake_process(11, "E:/proj/r")],
+            &[opened(11, sid)],
+        );
+
+        // 无子会话锚（同库无 parent_id 子行 → child_updated_anchors_conn 空态）
+        let none_db = tmp.path().join("none.db");
+        green_main_db_with_anchor(&none_db, sid, now, None);
+        let none = get_opencode_sessions_with_db(
+            &none_db,
+            &[fake_process(11, "E:/proj/r")],
+            &[opened(11, sid)],
+        );
+
         assert_eq!(stale.len(), 1);
         assert!(
             !stale[0].last_message_subagent_report,
@@ -2144,7 +2189,49 @@ mod v2_tests {
         assert_eq!(none.len(), 1);
         assert!(
             !none[0].last_message_subagent_report,
-            "锚库缺失（child_updated_anchors 空态）→ false"
+            "无子会话锚（child_updated_anchors_conn 空态）→ false"
+        );
+    }
+
+    /// 同 SID 双库隔离：两个临时库都只有同一个父会话 SID、父行 time_updated 相同，
+    /// 仅 A 库多一条窗内（5s 前）子会话锚 → 各自经 get_opencode_sessions_with_db
+    /// 读取后，A 打标 true、B 打标 false。两库均由绝对路径显式传入，不切 HOME、
+    /// 不触真实用户目录；A 的 true 不因 B 的存在而成立，反之亦然。
+    #[test]
+    fn same_sid_two_temp_dbs_flag_only_the_db_with_window_anchor() {
+        let tmp = tempfile::tempdir().unwrap();
+        let now = chrono::Utc::now().timestamp_millis();
+        let sid = "ses_oc_report_pair_5f3c";
+        let proc = fake_process(11, "E:/proj/r");
+        let observations = [opened(11, sid)];
+
+        // A：窗内锚（子会话 5s 前更新）
+        let anchored_db = tmp.path().join("anchored.db");
+        green_main_db_with_anchor(&anchored_db, sid, now, Some(now - 5_000));
+        let anchored =
+            get_opencode_sessions_with_db(&anchored_db, std::slice::from_ref(&proc), &observations);
+
+        // B：同 SID、同父末条时刻，但库内无子会话锚
+        let bare_db = tmp.path().join("bare.db");
+        green_main_db_with_anchor(&bare_db, sid, now, None);
+        let bare =
+            get_opencode_sessions_with_db(&bare_db, std::slice::from_ref(&proc), &observations);
+
+        // 前置：两库各自都只出这一张同 ID 的绿卡（锚只影响打标，不影响出卡）
+        assert_eq!(anchored.len(), 1, "锚库须出卡");
+        assert_eq!(bare.len(), 1, "无锚库须出卡");
+        assert_eq!(anchored[0].id, sid);
+        assert_eq!(bare[0].id, sid);
+        assert_eq!(anchored[0].status, SessionStatus::Idle);
+        assert_eq!(bare[0].status, SessionStatus::Idle);
+
+        assert!(
+            anchored[0].last_message_subagent_report,
+            "窗内子会话锚（5s）→ 打标 true"
+        );
+        assert!(
+            !bare[0].last_message_subagent_report,
+            "同 SID 但库内无子会话锚 → 打标 false（按传入库判定，不回落默认 HOME）"
         );
     }
 }
@@ -2613,6 +2700,102 @@ mod window_observation_tests {
     }
 
     const DIR_WIN: &str = "C:\\Users\\x\\Desktop\\苏州";
+
+    // 同一个 SID 可存在于独立服务和默认库中；窗口观察本身不证明数据源同一。
+    async fn independent_window_with_colliding_default_session() -> Vec<Session> {
+        use crate::services::opencode_native::client::NativeClient;
+        use crate::services::opencode_native::types::{RuntimeKey, ServiceDescriptor};
+        use axum::{routing::get, Json, Router};
+
+        // 回环服务使用独立正文，且只接收固定 SID 的只读请求。
+        let app = Router::new()
+            .route("/api/session/ses_a", get(|| async {
+                Json(serde_json::json!({"data": {"id": "ses_a", "title": "B1 独立标题", "location": {"directory": DIR_WIN}}}))
+            }))
+            .route("/api/session/ses_a/message", get(|| async {
+                Json(serde_json::json!({"data": [{"type": "assistant", "id": "b1-message", "time": {"created": 2000}, "content": [{"type": "text", "text": "B1 独立消息"}]}], "cursor": null}))
+            }));
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let client = NativeClient::new(ServiceDescriptor {
+            runtime: RuntimeKey {
+                service_id: "b1-isolated".into(),
+                pid: 11,
+                started_at_ms: 1,
+            },
+            endpoint: format!("http://{address}").parse().unwrap(),
+            password: "fixture-only".into(),
+            version: String::new(),
+            explicit: true,
+        })
+        .unwrap();
+        let native_session = client.read_json("/api/session/ses_a", &[]).await.unwrap();
+        let native_messages = client
+            .read_json("/api/session/ses_a/message", &[])
+            .await
+            .unwrap();
+        assert_eq!(native_session["data"]["id"], "ses_a");
+        assert_eq!(native_session["data"]["title"], "B1 独立标题");
+        assert_eq!(
+            native_messages["data"][0]["content"][0]["text"],
+            "B1 独立消息"
+        );
+        server.abort();
+        // 已从 B1 独立服务只读核验的展示字段：这是可上面板的同源证据。
+        let b1_title = native_session["data"]["title"].as_str().map(str::to_string);
+        let b1_message = native_messages["data"][0]["content"][0]["text"]
+            .as_str()
+            .map(str::to_string);
+        let tmp = tempfile::tempdir().unwrap();
+        let db = tmp.path().join("opencode.db");
+        obs_fixture_db(&db);
+        // 默认库同 SID 标题/摘要与上一步 B1 正文不同（"空闲会话A"/"已回复"），
+        // 观察只证明窗口停在 ses_a，不证明它与默认库同源。严模式禁止默认库内容回退；
+        // 仅注入已核验的 B1 展示字段，B1 路径不被误伤（标题/消息可来自 B1）。
+        let mut evidence = DisplayEvidence::unverified();
+        evidence.verify("ses_a", b1_title, b1_message);
+        get_opencode_sessions_with_db_and_evidence(
+            &db,
+            &[fake_process(11, DIR_WIN)],
+            &[opened(11, "ses_a")],
+            &evidence,
+        )
+    }
+
+    #[tokio::test]
+    async fn independent_window_does_not_display_unverified_default_db_title() {
+        let sessions = independent_window_with_colliding_default_session().await;
+        assert!(
+            sessions.iter().all(|session| matches!(
+                session.title.as_deref(),
+                None | Some("") | Some("B1 独立标题")
+            )),
+            "缺少同源证据时标题必须留空或来自 B1，实际: {:?}",
+            sessions
+                .iter()
+                .map(|session| &session.title)
+                .collect::<Vec<_>>()
+        );
+    }
+
+    #[tokio::test]
+    async fn independent_window_does_not_display_unverified_default_db_message() {
+        let sessions = independent_window_with_colliding_default_session().await;
+        assert!(
+            sessions.iter().all(|session| matches!(
+                session.last_message.as_deref(),
+                None | Some("") | Some("B1 独立消息")
+            )),
+            "缺少同源证据时最近消息必须留空或来自 B1，实际: {:?}",
+            sessions
+                .iter()
+                .map(|session| &session.last_message)
+                .collect::<Vec<_>>()
+        );
+    }
 
     /// R1 主判据一（任务简报）：首页/未知观察 → 零活跃卡——空窗口**不得**捡同目录的
     /// 旧会话冒充当前。旧规则红：cwd 匹配会给 11 配最新行 ses_b（待答红卡）、22 配 ses_a

@@ -114,11 +114,45 @@ impl Peer {
             directory: directory.to_string_lossy().into_owned(),
             conditional_form: StdMutex::new(None),
             endpoint: format!("http://127.0.0.1:{port}"),
-            contract: std::fs::read_to_string(format!(
-                "{}/tests/fixtures/opencode-native/openapi.contract.json",
-                env!("CARGO_MANIFEST_DIR")
-            ))
-            .expect("读取 openapi 契约夹具"),
+            contract: {
+                let fixture_dir = format!(
+                    "{}/tests/fixtures/opencode-native",
+                    env!("CARGO_MANIFEST_DIR")
+                );
+                let mut contract: serde_json::Value = serde_json::from_str(
+                    &std::fs::read_to_string(format!("{fixture_dir}/openapi.contract.json"))
+                        .expect("读取 openapi 契约夹具"),
+                )
+                .unwrap();
+                let product: serde_json::Value = serde_json::from_str(
+                    &std::fs::read_to_string(format!("{fixture_dir}/product-openapi-2.2.5.json"))
+                        .expect("读取产品 openapi 契约夹具"),
+                )
+                .unwrap();
+                for path in ["/api/session/{sessionID}", "/api/agent"] {
+                    contract["paths"][path]["get"]["responses"]["200"] =
+                        product["paths"][path]["get"]["responses"]["200"].clone();
+                }
+                contract["paths"]["/api/agent"]["get"]["parameters"] =
+                    product["paths"]["/api/agent"]["get"]["parameters"].clone();
+                // ReadAgents 契约门要求 session get 的 parameters 含 sessionID 路径参数
+                // （contract.rs session_parameters_compatible）；上行只搬了 200 响应、
+                // 未搬参数键时整项判不可读，agent 读会误报 OC_CONTRACT_MISSING。
+                contract["paths"]["/api/session/{sessionID}"]["get"]["parameters"] =
+                    product["paths"]["/api/session/{sessionID}"]["get"]["parameters"].clone();
+                for name in [
+                    "Session.Info",
+                    "Session.ID",
+                    "Location.PublicRef",
+                    "AbsolutePath",
+                    "Agent.Info",
+                    "Agent.ID",
+                ] {
+                    contract["components"]["schemas"][name] =
+                        product["components"]["schemas"][name].clone();
+                }
+                contract.to_string()
+            },
             requests: AtomicUsize::new(0),
             session_reads: AtomicUsize::new(0),
             writes: AtomicUsize::new(0),
@@ -364,7 +398,11 @@ fn reply(shared: &Shared, method: &str, path: &str, body_text: &str) -> (u16, St
         let agent = if is_b { "agent-b-secret" } else { "agent-a" };
         return (
             200,
-            serde_json::json!({"data":[{"id":agent,"name":agent,"mode":"primary"}]}).to_string(),
+            serde_json::json!({
+                "location": { "directory": shared.directory },
+                "data": [{"id":agent,"name":agent,"mode":"primary","hidden":false}],
+            })
+            .to_string(),
         );
     }
     let Some(rest) = path.strip_prefix("/api/session/") else {
@@ -772,6 +810,7 @@ impl Fixture {
         let sessions_for_fresh = sessions.clone();
         let hide_for_fresh = hide_first_scan.clone();
         let state = Arc::new(RemoteState {
+            board_snapshot_source: None,
             dsh_control: multi_agents_manager_lib::services::dsh_control::disabled_arc(),
             dsh_auto_adapt_source: Arc::new(|| true),
             dsh_console_mount: None,

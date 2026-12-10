@@ -57,6 +57,7 @@ fn state(conn: &SharedConn) -> Arc<RemoteState> {
             total_count: 0,
             waiting_count: 0,
         }),
+        board_snapshot_source: None,
         fresh_session_source: Box::new(|| SessionsResponse {
             sessions: Vec::new(),
             total_count: 0,

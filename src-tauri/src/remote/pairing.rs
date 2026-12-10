@@ -166,6 +166,29 @@ pub fn device_valid(conn: &rusqlite::Connection, device_id: &str, now: i64) -> b
     .unwrap_or(false)
 }
 
+/// 与 [`device_valid`] **同判据**，但把存储错误与「设备无效」分开：
+/// * `Ok(true)`  = 行存在、未吊销且在 TTL 内；
+/// * `Ok(false)` = 行不存在（或已吊销 / 已过期）——确定无效；
+/// * `Err(_)`    = 查询本身失败（锁超时 / I/O / 损坏），**不等于**「设备无效」。
+///
+/// 仅供 OpenCode 本地路径使用（需要区分「确定未授权」与「读不出授权」）；
+/// 共享 `device_valid` 的 `unwrap_or(false)` 语义保持不变，其它工具不受影响。
+pub(crate) fn device_valid_checked(
+    conn: &rusqlite::Connection,
+    device_id: &str,
+    now: i64,
+) -> rusqlite::Result<bool> {
+    use rusqlite::OptionalExtension;
+    let row: Option<(i64, i64)> = conn
+        .query_row(
+            "SELECT revoked, last_seen_at FROM remote_devices WHERE id = ?1",
+            [device_id],
+            |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)),
+        )
+        .optional()?;
+    Ok(row.is_some_and(|(revoked, seen)| revoked == 0 && now - seen <= DEVICE_TTL_MS))
+}
+
 pub fn touch_device(conn: &rusqlite::Connection, device_id: &str, now: i64) {
     let _ = conn.execute(
         "UPDATE remote_devices SET last_seen_at = ?2 WHERE id = ?1",
@@ -243,6 +266,9 @@ impl DeviceStore {
     /// （真机调用序见 `src/database/mod.rs` 的 `init()`）
     pub fn memory() -> Self {
         let conn = rusqlite::Connection::open_in_memory().expect("打开内存库失败");
+        // 托管连接安全态必须在首条 SQL 之前（foreign_keys/recursive_triggers 回读 ON）。
+        crate::database::connection::configure_managed_connection(&conn)
+            .expect("内存库托管 PRAGMA 设置失败");
         // M4：schema::init 改返回 Result（不再内部 panic）；内存库建表失败与下行 migrate
         // 同语义 expect（测试构造器的既有失败面不变）
         crate::database::schema::init(&conn).expect("内存库建表失败");

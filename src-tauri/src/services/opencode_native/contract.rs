@@ -24,6 +24,7 @@ const FORM_LIST_PATH: &str = "/api/session/{sessionID}/form";
 const FORM_REPLY_PATH: &str = "/api/session/{sessionID}/form/{formID}/reply";
 const PERMISSION_LIST_PATH: &str = "/api/session/{sessionID}/permission";
 const PERMISSION_REPLY_PATH: &str = "/api/session/{sessionID}/permission/{requestID}/reply";
+const PERMISSION_SAVED_PATH: &str = "/api/permission/saved";
 const INTERRUPT_PATH: &str = "/api/session/{sessionID}/interrupt";
 const AGENT_PATH: &str = "/api/session/{sessionID}/agent";
 const AGENT_LIST_PATH: &str = "/api/agent";
@@ -83,8 +84,152 @@ pub fn evaluate_contract(openapi: &Value) -> Capabilities {
     let reject_ok = permission_readable
         && reply_post.is_some()
         && decisions.is_some_and(|words| has_word(words, "reject"));
+    // always 是永久授权：除了 reply 词表实际接受 "always"，还必须有可回读的规则列表
+    // （写后按 action+resource 核对 /api/permission/saved），缺任一项 fail-closed。
+    let always_ok = permission_readable
+        && reply_post.is_some()
+        && decisions.is_some_and(|words| has_word(words, "always"))
+        && saved_permissions_readable(openapi);
 
     let mut caps = Capabilities::new();
+    let session_path = "/api/session/{sessionID}";
+    let session_parameters_compatible = openapi
+        .get("paths")
+        .and_then(|paths| paths.get(session_path))
+        .is_some_and(|path| {
+            path.get("$ref").is_none()
+                && path
+                    .get("parameters")
+                    .is_none_or(|parameters| parameters.as_array().is_some_and(Vec::is_empty))
+        })
+        && operation(openapi, session_path, "get")
+            .and_then(|op| op.get("parameters"))
+            .and_then(Value::as_array)
+            .is_some_and(|parameters| {
+                let mut keys = std::collections::HashSet::new();
+                let valid = parameters.iter().all(|parameter| {
+                    resolve(openapi, parameter).is_some_and(|parameter| {
+                        let name = parameter.get("name").and_then(Value::as_str);
+                        let location = parameter.get("in").and_then(Value::as_str);
+                        name.zip(location).is_some_and(|key| keys.insert(key))
+                            && parameter.get("required").is_none_or(Value::is_boolean)
+                            && parameter.get("content").is_none()
+                            && (parameter.get("required").and_then(Value::as_bool) != Some(true)
+                                || (name == Some("sessionID") && location == Some("path")))
+                    })
+                });
+                valid && keys.contains(&("sessionID", "path"))
+            });
+    let session_readable = session_parameters_compatible
+        && operation(openapi, session_path, "get")
+            .and_then(success_json_schema)
+            .and_then(|schema| schema_property(openapi, schema, "data"))
+            .is_some_and(|data| {
+                data.get("type").and_then(Value::as_str) == Some("object")
+                    && schema_property(openapi, data, "id")
+                        .is_some_and(|id| id.get("type").and_then(Value::as_str) == Some("string"))
+                    && schema_property(openapi, data, "location")
+                        .and_then(|location| schema_property(openapi, location, "directory"))
+                        .is_some_and(|directory| {
+                            directory.get("type").and_then(Value::as_str) == Some("string")
+                        })
+            });
+    let agent_scope_readable = operation(openapi, AGENT_LIST_PATH, "get")
+        .and_then(success_json_schema)
+        .and_then(|schema| schema_property(openapi, schema, "location"))
+        .filter(|location| location.get("type").and_then(Value::as_str) == Some("object"))
+        .and_then(|location| schema_property(openapi, location, "directory"))
+        .is_some_and(|directory| directory.get("type").and_then(Value::as_str) == Some("string"));
+    // Path Item 级参数尚未实现合并；未知定义不能被操作级参数掩盖。
+    let path_parameters_clear = openapi
+        .get("paths")
+        .and_then(|paths| paths.get(AGENT_LIST_PATH))
+        .is_some_and(|path| {
+            path.get("$ref").is_none()
+                && path
+                    .get("parameters")
+                    .is_none_or(|parameters| parameters.as_array().is_some_and(Vec::is_empty))
+        });
+    let agent_query_compatible = path_parameters_clear
+        && operation(openapi, AGENT_LIST_PATH, "get")
+            .and_then(|op| op.get("parameters"))
+            .and_then(Value::as_array)
+            .is_some_and(|parameters| {
+                let mut keys = std::collections::HashSet::new();
+                parameters.iter().all(|parameter| {
+                    resolve(openapi, parameter).is_some_and(|parameter| {
+                        let name = parameter.get("name").and_then(Value::as_str);
+                        let location = parameter.get("in").and_then(Value::as_str);
+                        let required_valid =
+                            parameter.get("required").is_none_or(Value::is_boolean);
+                        // 未验证的额外查询参数可能经 explode 与实际键冲突。
+                        let overlapping = location == Some("query") && name != Some("location");
+                        name.zip(location).is_some_and(|pair| keys.insert(pair))
+                            && !overlapping
+                            && required_valid
+                            && parameter.get("content").is_none()
+                            && (parameter.get("required").and_then(Value::as_bool) != Some(true)
+                                || (location == Some("query") && name == Some("location")))
+                    })
+                }) && parameters.iter().any(|parameter| {
+                    let Some(parameter) = resolve(openapi, parameter) else {
+                        return false;
+                    };
+                    parameter.get("name").and_then(Value::as_str) == Some("location")
+                        && parameter.get("in").and_then(Value::as_str) == Some("query")
+                        && parameter.get("style").and_then(Value::as_str) == Some("deepObject")
+                        && parameter.get("explode").and_then(Value::as_bool) == Some(true)
+                        && parameter
+                            .get("schema")
+                            .is_some_and(|schema| location_query_schema(openapi, schema))
+                })
+            });
+    let agents_readable = operation(openapi, AGENT_LIST_PATH, "get")
+        .and_then(success_json_schema)
+        .and_then(|schema| resolve(openapi, schema))
+        .and_then(|schema| schema.get("properties"))
+        .and_then(|properties| properties.get("data"))
+        .filter(|data| strict_agent_array_schema(openapi, data))
+        .and_then(|data| resolve(openapi, data))
+        .and_then(|data| data.get("items"))
+        .filter(|items| !schema_ref_has_constraints(items))
+        .and_then(|items| resolve(openapi, items))
+        .is_some_and(|item| {
+            item.get("type").and_then(Value::as_str) == Some("object")
+                && item
+                    .get("required")
+                    .and_then(Value::as_array)
+                    .is_some_and(|required| {
+                        ["id", "name", "mode", "hidden"]
+                            .iter()
+                            .all(|name| has_word(required, name))
+                    })
+                && ["id", "name", "mode"].iter().all(|name| {
+                    schema_property(openapi, item, name).is_some_and(|field| {
+                        field.get("type").and_then(Value::as_str) == Some("string")
+                    })
+                })
+                && schema_property(openapi, item, "hidden").is_some_and(|field| {
+                    field.get("type").and_then(Value::as_str) == Some("boolean")
+                })
+                && schema_property(openapi, item, "mode")
+                    .and_then(|mode| mode.get("enum"))
+                    .and_then(Value::as_array)
+                    .is_some_and(|values| {
+                        !values.is_empty()
+                            && values.iter().all(|value| {
+                                matches!(value.as_str(), Some("primary" | "subagent" | "all"))
+                            })
+                    })
+        });
+    caps.insert(
+        NativeOperationId::ReadAgents,
+        verdict(
+            session_readable && agent_scope_readable && agent_query_compatible && agents_readable,
+            "GET session object and GET /api/agent list",
+            "missing session object or agent list read contract",
+        ),
+    );
     caps.insert(
         NativeOperationId::ReadMessages,
         verdict(
@@ -207,17 +352,14 @@ pub fn evaluate_contract(openapi: &Value) -> Capabilities {
             "missing session agent switch shape",
         ),
     );
-    // T7 尚未完成权限读取/准确映射/受控切换；always 属永久授权，按计划
-    // “不顺带开放”关闭产品能力。保留键位为未放行，UI/调用方缺键即不可用。
     caps.insert(
         NativeOperationId::PermissionAlways,
         verdict(
-            false,
-            "T7 permission mapping is not implemented; permanent authorization is closed",
-            "permission modes require controlled mapping",
+            always_ok,
+            "POST .../permission/{requestID}/reply decision=always + GET /api/permission/saved readback",
+            "missing always decision, permission reply, or saved-permission readback",
         ),
     );
-    let _ = AGENT_LIST_PATH;
     caps
 }
 
@@ -533,8 +675,169 @@ fn resolve<'a>(doc: &'a Value, schema: &'a Value) -> Option<&'a Value> {
     }
 }
 
+/// 无法证明 `$ref` 同级约束时保守拒绝，避免丢失 Schema Object 的限制。
+fn schema_ref_has_constraints(schema: &Value) -> bool {
+    schema.get("$ref").is_some()
+        && schema.as_object().is_some_and(|object| {
+            object
+                .keys()
+                .any(|key| !matches!(key.as_str(), "$ref" | "description" | "title"))
+        })
+}
+
+/// 判断调用方实际提供的 location.directory 能否满足查询对象。
+fn location_query_schema(doc: &Value, schema: &Value) -> bool {
+    location_query_schema_depth(doc, schema, 0, &mut 128)
+}
+
+/// 纯注解 `allOf`：仅当它是非空数组、每支都是对象且键集合 ⊆ {`description`, `title`} 时成立。
+///
+/// 这类分支不约束实例（语义等价于没有该 `allOf`），可安全进入查询 schema 白名单。
+/// 空数组、非数组、`$ref`、任何约束键（`type`/`properties`/`required`/
+/// `additionalProperties`/`anyOf`/`oneOf`/`enum`/`const`/`format`/`pattern`/
+/// `items`/`prefixItems` 及嵌套 `allOf` 等）都不在允许键集合内，一律保守拒绝；
+/// 分支键集合受限，因此本判据不递归、不引入循环引用风险。
+fn annotation_only_all_of(schema: &Value) -> bool {
+    match schema.get("allOf") {
+        None => true,
+        Some(Value::Array(branches)) => {
+            !branches.is_empty()
+                && branches.iter().all(|branch| {
+                    branch.as_object().is_some_and(|object| {
+                        object
+                            .keys()
+                            .all(|key| matches!(key.as_str(), "description" | "title"))
+                    })
+                })
+        }
+        Some(_) => false,
+    }
+}
+
+fn location_query_schema_depth(doc: &Value, schema: &Value, depth: u8, budget: &mut usize) -> bool {
+    if depth >= 16 || *budget == 0 || schema_ref_has_constraints(schema) {
+        return false;
+    }
+    *budget -= 1;
+    let Some(schema) = resolve(doc, schema) else {
+        return false;
+    };
+    if schema.get("$ref").is_some() {
+        return false;
+    }
+    if !schema.as_object().is_some_and(|object| {
+        object.keys().all(|key| {
+            matches!(
+                key.as_str(),
+                "type"
+                    | "properties"
+                    | "required"
+                    | "additionalProperties"
+                    | "anyOf"
+                    | "allOf"
+                    | "title"
+                    | "description"
+                    | "default"
+                    | "examples"
+            )
+        })
+    }) {
+        return false;
+    }
+    if !annotation_only_all_of(schema) {
+        return false;
+    }
+    let required_ok = match schema.get("required") {
+        None => true,
+        Some(Value::Array(fields)) => fields
+            .iter()
+            .all(|field| field.as_str() == Some("directory")),
+        _ => false,
+    };
+    if !required_ok {
+        return false;
+    }
+    if let Some(any_of) = schema.get("anyOf") {
+        if schema.get("type").is_some()
+            || schema.get("properties").is_some()
+            || schema.get("additionalProperties").is_some()
+        {
+            return false;
+        }
+        return any_of.as_array().is_some_and(|variants| {
+            variants
+                .iter()
+                .any(|variant| location_query_schema_depth(doc, variant, depth + 1, budget))
+        });
+    }
+    let accepts_object = match schema.get("type") {
+        Some(Value::String(kind)) => kind == "object",
+        Some(Value::Array(kinds)) => has_word(kinds, "object"),
+        _ => false,
+    };
+    accepts_object
+        && schema
+            .get("properties")
+            .and_then(|properties| properties.get("directory"))
+            .is_some_and(|directory| string_query_schema_depth(doc, directory, depth + 1, budget))
+}
+
+fn string_query_schema_depth(doc: &Value, schema: &Value, depth: u8, budget: &mut usize) -> bool {
+    if depth >= 16 || *budget == 0 || schema_ref_has_constraints(schema) {
+        return false;
+    }
+    *budget -= 1;
+    let Some(schema) = resolve(doc, schema) else {
+        return false;
+    };
+    if schema.get("$ref").is_some() {
+        return false;
+    }
+    if !schema.as_object().is_some_and(|object| {
+        object.keys().all(|key| {
+            matches!(
+                key.as_str(),
+                "type" | "anyOf" | "allOf" | "title" | "description" | "default" | "examples"
+            )
+        })
+    }) {
+        return false;
+    }
+    if !annotation_only_all_of(schema) {
+        return false;
+    }
+    if let Some(any_of) = schema.get("anyOf") {
+        if schema.get("type").is_some() {
+            return false;
+        }
+        return any_of.as_array().is_some_and(|variants| {
+            variants
+                .iter()
+                .any(|variant| string_query_schema_depth(doc, variant, depth + 1, budget))
+        });
+    }
+    match schema.get("type") {
+        Some(Value::String(kind)) => kind == "string",
+        Some(Value::Array(kinds)) => has_word(kinds, "string"),
+        _ => false,
+    }
+}
+
+fn schema_property<'a>(doc: &'a Value, schema: &'a Value, name: &str) -> Option<&'a Value> {
+    let field = resolve(doc, schema)?.get("properties")?.get(name)?;
+    resolve(doc, field)
+}
+
 /// 3.1 允许 `type: ["array"]`，数组也可能藏在 `anyOf`/`oneOf` 分支里。
 fn is_array_schema(doc: &Value, schema: &Value) -> bool {
+    is_array_schema_bounded(doc, schema, 0, &mut 128)
+}
+
+fn is_array_schema_bounded(doc: &Value, schema: &Value, depth: u8, budget: &mut usize) -> bool {
+    if depth >= 16 || *budget == 0 {
+        return false;
+    }
+    *budget -= 1;
     let Some(schema) = resolve(doc, schema) else {
         return false;
     };
@@ -543,15 +846,37 @@ fn is_array_schema(doc: &Value, schema: &Value) -> bool {
         Some(Value::Array(kinds)) => has_word(kinds, "array"),
         _ => false,
     };
-    typed_array
-        || ["anyOf", "oneOf"].iter().any(|key| {
-            schema
-                .get(*key)
-                .and_then(Value::as_array)
-                .is_some_and(|variants| {
-                    variants.iter().any(|variant| is_array_schema(doc, variant))
-                })
-        })
+    if typed_array {
+        return true;
+    }
+    for key in ["anyOf", "oneOf"] {
+        if let Some(variants) = schema.get(key).and_then(Value::as_array) {
+            for variant in variants {
+                if *budget == 0 {
+                    return false;
+                }
+                if is_array_schema_bounded(doc, variant, depth + 1, budget) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+/// 模式读取仅放行可直接证明为数组的响应，避免共享兼容规则误报。
+fn strict_agent_array_schema(doc: &Value, schema: &Value) -> bool {
+    if schema_ref_has_constraints(schema) {
+        return false;
+    }
+    let Some(schema) = resolve(doc, schema) else {
+        return false;
+    };
+    schema.get("$ref").is_none()
+        && schema.get("type").and_then(Value::as_str) == Some("array")
+        && ["anyOf", "oneOf", "allOf", "not", "if", "then", "else"]
+            .iter()
+            .all(|key| schema.get(*key).is_none())
 }
 
 /// 列表读：2xx JSON 响应体带 `data` 数组（本端消费的唯一形状）。
@@ -629,6 +954,81 @@ fn permission_request_known(doc: &Value) -> bool {
         })
 }
 
+/// `/api/permission/saved` 回读是否满足 `saved_permission_rule_exists` 的消费口径：
+/// 2xx JSON 响应的 `data` 是数组，条目带字符串 `action`、`resource` 与 `projectID`；
+/// 且 GET operation 必须声明 query 参数 `projectID`（解析 `$ref` 后 name/in 精确匹配），
+/// 才能在回读时收紧到冻结的项目范围（2026-12-06 双平台 Blocker 1）。
+///
+/// 写后核对依赖这些字段与查询参数；形状缺任一项就无法证明永久规则属于本项目，
+/// 必须 fail-closed。
+fn saved_permissions_readable(doc: &Value) -> bool {
+    let items_ok = operation(doc, PERMISSION_SAVED_PATH, "get")
+        .and_then(success_json_schema)
+        .and_then(|schema| resolve(doc, schema))
+        .and_then(|schema| schema.get("properties"))
+        .and_then(|properties| properties.get("data"))
+        .and_then(|data| saved_rule_items(doc, data, 0, &mut 128))
+        .is_some_and(|items| {
+            ["action", "resource", "projectID"].iter().all(|name| {
+                schema_property(doc, items, name).is_some_and(|field| match field.get("type") {
+                    Some(Value::String(kind)) => kind == "string",
+                    Some(Value::Array(kinds)) => has_word(kinds, "string"),
+                    _ => false,
+                })
+            })
+        });
+    // GET 必须声明 `projectID` query 参数：解析 $ref 后 name/in 精确匹配，
+    // 不接受 path/header 同名参数，也不接受未解析的引用。
+    let project_query_ok = operation(doc, PERMISSION_SAVED_PATH, "get")
+        .and_then(|op| op.get("parameters"))
+        .and_then(Value::as_array)
+        .is_some_and(|parameters| {
+            parameters.iter().any(|parameter| {
+                resolve(doc, parameter).is_some_and(|parameter| {
+                    parameter.get("name").and_then(Value::as_str) == Some("projectID")
+                        && parameter.get("in").and_then(Value::as_str) == Some("query")
+                })
+            })
+        });
+    items_ok && project_query_ok
+}
+
+/// 从 `data` 的数组形状取条目 schema（与 [`is_array_schema`] 同口径，含 anyOf/oneOf 分支）。
+fn saved_rule_items<'a>(
+    doc: &'a Value,
+    schema: &'a Value,
+    depth: u8,
+    budget: &mut usize,
+) -> Option<&'a Value> {
+    // 深度与分支预算同时限制，循环 `$ref` / 分支扇出不得让判定挂死。
+    if depth >= 16 || *budget == 0 {
+        return None;
+    }
+    *budget -= 1;
+    let schema = resolve(doc, schema)?;
+    let typed_array = match schema.get("type") {
+        Some(Value::String(kind)) => kind == "array",
+        Some(Value::Array(kinds)) => has_word(kinds, "array"),
+        _ => false,
+    };
+    if typed_array {
+        return schema.get("items");
+    }
+    for key in ["anyOf", "oneOf"] {
+        if let Some(variants) = schema.get(key).and_then(Value::as_array) {
+            for variant in variants {
+                if *budget == 0 {
+                    return None;
+                }
+                if let Some(items) = saved_rule_items(doc, variant, depth + 1, budget) {
+                    return Some(items);
+                }
+            }
+        }
+    }
+    None
+}
+
 fn enum_words<'a>(doc: &'a Value, name: &str) -> Option<&'a Vec<Value>> {
     schema_by_name(doc, name)?.get("enum")?.as_array()
 }
@@ -665,6 +1065,709 @@ mod tests {
 
     fn allowed(caps: &Capabilities, id: NativeOperationId) -> bool {
         caps[&id].allowed
+    }
+
+    // 通过现有能力表的序列化键访问，红测不依赖尚不存在的枚举变体。
+    fn read_agents_allowed(doc: &Value) -> bool {
+        serde_json::to_value(evaluate_contract(doc)).unwrap()["read_agents"]["allowed"]
+            .as_bool()
+            .unwrap_or(false)
+    }
+
+    fn annotation_all_of_location_schema() -> Value {
+        json!({"type": "object", "properties": {"directory": {"type": "string"}}})
+    }
+
+    #[test]
+    fn read_agents_accepts_annotation_only_all_of_without_skipping_schema_validation() {
+        let mut doc = fixture("product-openapi-2.2.5.json");
+        for directory_level in [false, true] {
+            let mut schema = annotation_all_of_location_schema();
+            let target = if directory_level {
+                &mut schema["properties"]["directory"]
+            } else {
+                &mut schema
+            };
+            target["allOf"] = json!([{"description": "annotation"}, {"title": "label"}, {}]);
+            assert!(location_query_schema(&doc, &schema));
+            doc["paths"]["/api/agent"]["get"]["parameters"][0]["schema"] = schema.clone();
+            assert!(read_agents_allowed(&doc));
+            schema["properties"]["directory"]["type"] = json!("integer");
+            assert!(!location_query_schema(&doc, &schema));
+            doc["paths"]["/api/agent"]["get"]["parameters"][0]["schema"] = schema;
+            assert!(!read_agents_allowed(&doc));
+        }
+    }
+
+    macro_rules! rejects_all_of_case {
+        ($name:ident, $all_of:expr) => {
+            #[test]
+            fn $name() {
+                let doc = json!({});
+                for directory_level in [false, true] {
+                    let mut schema = annotation_all_of_location_schema();
+                    let target = if directory_level { &mut schema["properties"]["directory"] } else { &mut schema };
+                    target["allOf"] = json!([{"description": "annotation"}]);
+                    assert!(location_query_schema(&doc, &schema));
+                    let target = if directory_level { &mut schema["properties"]["directory"] } else { &mut schema };
+                    target["allOf"] = $all_of;
+                    assert!(!location_query_schema(&doc, &schema), "directory_level={directory_level}, schema={schema}");
+                }
+            }
+        };
+    }
+
+    rejects_all_of_case!(location_rejects_all_of_type, json!([{"type": "string"}]));
+    rejects_all_of_case!(
+        location_rejects_all_of_properties,
+        json!([{"properties": {}}])
+    );
+    rejects_all_of_case!(location_rejects_all_of_required, json!([{"required": []}]));
+    rejects_all_of_case!(
+        location_rejects_all_of_ref,
+        json!([{"$ref": "#/components/schemas/X"}])
+    );
+    rejects_all_of_case!(location_rejects_all_of_any_of, json!([{"anyOf": []}]));
+    rejects_all_of_case!(location_rejects_all_of_one_of, json!([{"oneOf": []}]));
+    rejects_all_of_case!(location_rejects_all_of_enum, json!([{"enum": []}]));
+    rejects_all_of_case!(location_rejects_all_of_const, json!([{"const": "x"}]));
+    rejects_all_of_case!(location_rejects_all_of_pattern, json!([{"pattern": ".*"}]));
+    rejects_all_of_case!(location_rejects_all_of_format, json!([{"format": "uri"}]));
+    rejects_all_of_case!(
+        location_rejects_all_of_additional_properties,
+        json!([{"additionalProperties": false}])
+    );
+    rejects_all_of_case!(
+        location_rejects_nested_all_of,
+        json!([{"allOf": [{"description": "nested"}]}])
+    );
+    rejects_all_of_case!(
+        location_rejects_non_array_all_of,
+        json!({"description": "annotation"})
+    );
+    rejects_all_of_case!(location_rejects_empty_all_of, json!([]));
+    rejects_all_of_case!(
+        location_rejects_non_object_all_of_branch,
+        json!([{"description": "annotation"}, "invalid"])
+    );
+
+    #[test]
+    fn location_rejects_unknown_sibling_of_annotation_all_of() {
+        let doc = json!({});
+        for directory_level in [false, true] {
+            let mut schema = annotation_all_of_location_schema();
+            let target = if directory_level {
+                &mut schema["properties"]["directory"]
+            } else {
+                &mut schema
+            };
+            target["allOf"] = json!([{"description": "annotation"}]);
+            assert!(location_query_schema(&doc, &schema));
+            let target = if directory_level {
+                &mut schema["properties"]["directory"]
+            } else {
+                &mut schema
+            };
+            target["unknown"] = json!(true);
+            assert!(!location_query_schema(&doc, &schema));
+        }
+    }
+
+    #[test]
+    fn location_rejects_ref_with_annotation_all_of_sibling() {
+        let doc = json!({"components": {"schemas": {
+            "Location": annotation_all_of_location_schema(),
+            "Directory": {"type": "string"}
+        }}});
+        for directory_level in [false, true] {
+            let mut schema = if directory_level {
+                json!({"type": "object", "properties": {"directory": {"$ref": "#/components/schemas/Directory"}}})
+            } else {
+                json!({"$ref": "#/components/schemas/Location"})
+            };
+            assert!(location_query_schema(&doc, &schema));
+            let target = if directory_level {
+                &mut schema["properties"]["directory"]
+            } else {
+                &mut schema
+            };
+            target["allOf"] = json!([{"description": "annotation"}]);
+            assert!(schema_ref_has_constraints(target));
+            assert!(!location_query_schema(&doc, &schema));
+        }
+    }
+
+    #[test]
+    fn read_agents_cyclic_schema_isolated() {
+        use std::process::{Command, Stdio};
+        use std::time::{Duration, Instant};
+
+        let module = module_path!().split_once("::").unwrap().1;
+        let test_name = format!("{module}::read_agents_cyclic_schema_child");
+        for case in [
+            "location_self",
+            "location_mutual",
+            "directory_self",
+            "directory_mutual",
+        ] {
+            let mut child = Command::new(std::env::current_exe().unwrap())
+                .arg("--exact")
+                .arg(&test_name)
+                .env("TUVIS_TEST_CYCLIC_QUERY_CASE", case)
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .spawn()
+                .unwrap();
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                if child.try_wait().unwrap().is_some() {
+                    let output = child.wait_with_output().unwrap();
+                    let stdout = String::from_utf8_lossy(&output.stdout);
+                    assert!(
+                        output.status.success(),
+                        "循环 schema 必须正常返回并拒绝: {case}, {}\n{stdout}",
+                        output.status
+                    );
+                    assert!(
+                        stdout.lines().any(|line| line == "running 1 test"),
+                        "子进程必须运行一个测试: {case}\n{stdout}"
+                    );
+                    assert!(
+                        stdout
+                            .lines()
+                            .any(|line| line == format!("test {test_name} ... ok")),
+                        "子进程必须运行目标测试: {case}\n{stdout}"
+                    );
+                    break;
+                }
+                if Instant::now() >= deadline {
+                    child.kill().unwrap();
+                    child.wait().unwrap();
+                    panic!("循环 schema 未在时限内返回: {case}");
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+    }
+
+    #[test]
+    fn read_agents_cyclic_schema_child() {
+        let Ok(case) = std::env::var("TUVIS_TEST_CYCLIC_QUERY_CASE") else {
+            return;
+        };
+        let mut doc = fixture("product-openapi-2.2.5.json");
+        let next = if case.ends_with("mutual") {
+            "QueryCycleB"
+        } else {
+            "QueryCycleA"
+        };
+        doc["components"]["schemas"]["QueryCycleA"] =
+            json!({"anyOf": [{"$ref": format!("#/components/schemas/{next}")}]});
+        doc["components"]["schemas"]["QueryCycleB"] =
+            json!({"anyOf": [{"$ref": "#/components/schemas/QueryCycleA"}]});
+        let cycle = json!({"$ref": "#/components/schemas/QueryCycleA"});
+        doc["paths"]["/api/agent"]["get"]["parameters"][0]["schema"] =
+            if case.starts_with("location") {
+                cycle
+            } else {
+                json!({"type": "object", "properties": {"directory": cycle}})
+            };
+        assert!(!read_agents_allowed(&doc), "循环 schema 必须拒绝: {case}");
+    }
+
+    #[test]
+    fn read_agents_rejects_unverified_query_constraints() {
+        let baseline = fixture("product-openapi-2.2.5.json");
+        assert!(read_agents_allowed(&baseline));
+        for (key, value) in [
+            ("enum", json!(["restricted"])),
+            ("const", json!("restricted")),
+            ("pattern", json!("^restricted$")),
+            ("minLength", json!(5)),
+            ("maxLength", json!(5)),
+            ("format", json!("uri")),
+            ("allOf", json!([{"type": "integer"}])),
+            ("oneOf", json!([{"type": "integer"}])),
+            ("not", json!({"type": "string"})),
+        ] {
+            for with_any_of in [false, true] {
+                let mut directory = json!({"type": "string"});
+                directory[key] = value.clone();
+                if with_any_of {
+                    directory["anyOf"] = json!([{"type": "string"}]);
+                }
+                let mut doc = baseline.clone();
+                doc["paths"]["/api/agent"]["get"]["parameters"][0]["schema"] =
+                    json!({"type": "object", "properties": {"directory": directory}});
+                assert!(
+                    !read_agents_allowed(&doc),
+                    "未知 directory 限制必须拒绝: {key}, anyOf={with_any_of}"
+                );
+            }
+        }
+        for (key, value) in [
+            ("enum", json!([{}])),
+            ("allOf", json!([{"required": ["workspace"]}])),
+            ("not", json!({"type": "object"})),
+        ] {
+            let mut schema = json!({"anyOf": [{"type": "object", "properties": {"directory": {"type": "string"}}}]});
+            schema[key] = value;
+            let mut doc = baseline.clone();
+            doc["paths"]["/api/agent"]["get"]["parameters"][0]["schema"] = schema;
+            assert!(
+                !read_agents_allowed(&doc),
+                "未知 location 限制必须拒绝: {key}"
+            );
+        }
+    }
+
+    #[test]
+    fn read_agents_rejects_extra_query_parameter_serializing_as_location_directory() {
+        let mut doc = fixture("product-openapi-2.2.5.json");
+        assert!(read_agents_allowed(&doc));
+        doc["paths"]["/api/agent"]["get"]["parameters"].as_array_mut().unwrap().push(json!({
+            "name": "other", "in": "query", "style": "form", "explode": true,
+            "schema": {"type": "object", "properties": {"location[directory]": {"type": "string"}}}
+        }));
+        assert!(!read_agents_allowed(&doc));
+    }
+
+    #[test]
+    fn read_agents_rejects_query_parameter_named_location_directory() {
+        let mut doc = fixture("product-openapi-2.2.5.json");
+        assert!(read_agents_allowed(&doc));
+        doc["paths"]["/api/agent"]["get"]["parameters"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({
+                "name": "location[directory]", "in": "query", "schema": {"type": "string"}
+            }));
+        assert!(!read_agents_allowed(&doc));
+    }
+
+    #[test]
+    fn read_agents_rejects_session_path_item_reference() {
+        let mut doc = fixture("product-openapi-2.2.5.json");
+        assert!(read_agents_allowed(&doc));
+        doc["paths"]["/api/session/{sessionID}"]["$ref"] = json!("#/components/pathItems/Session");
+        assert!(!read_agents_allowed(&doc));
+    }
+
+    #[test]
+    fn read_agents_rejects_session_path_item_required_parameter() {
+        let mut doc = fixture("product-openapi-2.2.5.json");
+        assert!(read_agents_allowed(&doc));
+        doc["paths"]["/api/session/{sessionID}"]["parameters"] = json!([{
+            "name": "workspace", "in": "query", "required": true, "schema": {"type": "string"}
+        }]);
+        assert!(!read_agents_allowed(&doc));
+    }
+
+    #[test]
+    fn read_agents_rejects_session_get_extra_required_parameter() {
+        let mut doc = fixture("product-openapi-2.2.5.json");
+        assert!(read_agents_allowed(&doc));
+        doc["paths"]["/api/session/{sessionID}"]["get"]["parameters"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({
+                "name": "workspace", "in": "query", "required": true, "schema": {"type": "string"}
+            }));
+        assert!(!read_agents_allowed(&doc));
+    }
+
+    #[test]
+    fn read_agents_rejects_response_data_type_conflicting_with_any_of() {
+        let mut doc = fixture("product-openapi-2.2.5.json");
+        assert!(read_agents_allowed(&doc));
+        let data = &mut doc["paths"]["/api/agent"]["get"]["responses"]["200"]["content"]
+            ["application/json"]["schema"]["properties"]["data"];
+        data["type"] = json!("object");
+        data["anyOf"] = json!([{"type": "array"}]);
+        assert!(!read_agents_allowed(&doc));
+    }
+
+    #[test]
+    fn read_agents_rejects_response_ref_with_conflicting_sibling_constraint() {
+        let mut doc = fixture("product-openapi-2.2.5.json");
+        assert!(read_agents_allowed(&doc));
+        let original = doc["paths"]["/api/agent"]["get"]["responses"]["200"]["content"]
+            ["application/json"]["schema"]["properties"]["data"]
+            .clone();
+        doc["components"]["schemas"]["TestAgentData"] = original;
+        doc["paths"]["/api/agent"]["get"]["responses"]["200"]["content"]["application/json"]
+            ["schema"]["properties"]["data"] =
+            json!({"$ref": "#/components/schemas/TestAgentData", "type": "object"});
+        assert!(!read_agents_allowed(&doc));
+    }
+
+    #[test]
+    fn read_agents_rejects_query_schema_when_branch_budget_is_exhausted() {
+        let mut doc = fixture("product-openapi-2.2.5.json");
+        assert!(read_agents_allowed(&doc));
+        let mut branches = vec![json!({"type": "integer"}); 256];
+        branches.push(json!({"type": "object", "properties": {"directory": {"type": "string"}}}));
+        doc["paths"]["/api/agent"]["get"]["parameters"][0]["schema"] = json!({"anyOf": branches});
+        assert!(!read_agents_allowed(&doc));
+    }
+
+    #[test]
+    fn read_agents_rejects_response_array_beyond_branch_budget() {
+        let mut doc = fixture("product-openapi-2.2.5.json");
+        assert!(read_agents_allowed(&doc));
+        let mut branches = vec![json!({"type": "object"}); 256];
+        branches.push(json!({"type": "array"}));
+        doc["paths"]["/api/agent"]["get"]["responses"]["200"]["content"]["application/json"]
+            ["schema"]["properties"]["data"] = json!({"anyOf": branches});
+        assert!(!read_agents_allowed(&doc));
+    }
+
+    #[test]
+    fn read_agents_available_with_agent_list_and_session_read() {
+        let doc = fixture("product-openapi-2.2.5.json");
+        assert!(read_agents_allowed(&doc));
+    }
+
+    #[test]
+    fn read_agents_available_with_equivalent_location_query_schemas() {
+        let baseline = fixture("product-openapi-2.2.5.json");
+        let schemas = [
+            json!({
+                "type": "object",
+                "properties": {"directory": {"type": "string"}},
+                "additionalProperties": false
+            }),
+            json!({
+                "type": ["object", "null"],
+                "properties": {"directory": {"type": ["string", "null"]}},
+                "additionalProperties": false
+            }),
+            baseline["paths"]["/api/agent"]["get"]["parameters"][0]["schema"].clone(),
+        ];
+        for schema in schemas {
+            let mut doc = baseline.clone();
+            doc["paths"]["/api/agent"]["get"]["parameters"][0]["schema"] = schema.clone();
+            assert!(
+                read_agents_allowed(&doc),
+                "兼容的 location schema 应放行: {schema}"
+            );
+        }
+    }
+
+    #[test]
+    fn read_agents_unavailable_with_additional_required_location_field() {
+        let mut doc = fixture("product-openapi-2.2.5.json");
+        let object = &mut doc["paths"]["/api/agent"]["get"]["parameters"][0]["schema"]["anyOf"][0];
+        object["properties"]["workspace"] = json!({"type": "string"});
+        object["required"] = json!(["directory", "workspace"]);
+        assert!(!read_agents_allowed(&doc), "客户端不提供额外必填字段");
+    }
+
+    #[test]
+    fn read_agents_unavailable_with_additional_required_query_parameter() {
+        let mut doc = fixture("product-openapi-2.2.5.json");
+        doc["paths"]["/api/agent"]["get"]["parameters"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({
+                "name": "workspace",
+                "in": "query",
+                "required": true,
+                "schema": {"type": "string"}
+            }));
+        assert!(!read_agents_allowed(&doc), "客户端不提供额外必填查询参数");
+    }
+
+    #[test]
+    fn read_agents_unavailable_without_location_query_parameter() {
+        let mut doc = fixture("product-openapi-2.2.5.json");
+        doc["paths"]["/api/agent"]["get"]["parameters"] = json!([]);
+        assert!(!read_agents_allowed(&doc));
+    }
+
+    #[test]
+    fn read_agents_unavailable_with_incompatible_location_query_parameter() {
+        let baseline = fixture("product-openapi-2.2.5.json");
+        let parameter = baseline["paths"]["/api/agent"]["get"]["parameters"][0].clone();
+        assert!(read_agents_allowed(&baseline));
+
+        let mut variants = Vec::new();
+        let mut wrong_name = parameter.clone();
+        wrong_name["name"] = json!("directory");
+        variants.push(("wrong name", wrong_name));
+        let mut wrong_location = parameter.clone();
+        wrong_location["in"] = json!("header");
+        variants.push(("not query", wrong_location));
+        let mut missing_schema = parameter.clone();
+        missing_schema.as_object_mut().unwrap().remove("schema");
+        variants.push(("missing schema", missing_schema));
+        let mut scalar = parameter.clone();
+        scalar["schema"] = json!({"type": "string"});
+        variants.push(("scalar location", scalar));
+        let mut missing_directory = parameter.clone();
+        missing_directory["schema"]["anyOf"][0]["properties"] = json!({});
+        variants.push(("missing directory", missing_directory));
+        let mut wrong_directory = parameter.clone();
+        wrong_directory["schema"]["anyOf"][0]["properties"]["directory"] =
+            json!({"type": "integer"});
+        variants.push(("non-string directory", wrong_directory));
+        let mut missing_style = parameter.clone();
+        missing_style.as_object_mut().unwrap().remove("style");
+        variants.push(("missing style", missing_style));
+        let mut wrong_style = parameter.clone();
+        wrong_style["style"] = json!("form");
+        variants.push(("wrong style", wrong_style));
+        let mut no_explode = parameter.clone();
+        no_explode["explode"] = json!(false);
+        variants.push(("explode false", no_explode));
+
+        for (case, variant) in variants {
+            let mut doc = baseline.clone();
+            doc["paths"]["/api/agent"]["get"]["parameters"] = json!([variant]);
+            assert!(
+                !read_agents_allowed(&doc),
+                "不兼容的查询参数必须拒绝: {case}"
+            );
+        }
+    }
+
+    #[test]
+    fn read_agents_unavailable_without_agent_list_response() {
+        let mut doc = fixture("product-openapi-2.2.5.json");
+        assert!(read_agents_allowed(&doc), "完整契约应支持读取");
+        doc["paths"]["/api/agent"]["get"]["responses"] = json!({});
+        assert!(!read_agents_allowed(&doc));
+    }
+
+    #[test]
+    fn read_agents_unavailable_without_agent_list_location() {
+        let mut doc = fixture("product-openapi-2.2.5.json");
+        assert!(read_agents_allowed(&doc));
+        doc["paths"]["/api/agent"]["get"]["responses"]["200"]["content"]["application/json"]
+            ["schema"]["properties"]
+            .as_object_mut()
+            .unwrap()
+            .remove("location");
+        assert!(!read_agents_allowed(&doc));
+    }
+
+    #[test]
+    fn read_agents_unavailable_when_agent_list_location_is_not_object() {
+        let mut doc = fixture("product-openapi-2.2.5.json");
+        assert!(read_agents_allowed(&doc));
+        doc["paths"]["/api/agent"]["get"]["responses"]["200"]["content"]["application/json"]
+            ["schema"]["properties"]["location"] = json!({"type": "string"});
+        assert!(!read_agents_allowed(&doc));
+    }
+
+    #[test]
+    fn read_agents_unavailable_without_agent_list_directory() {
+        let mut doc = fixture("product-openapi-2.2.5.json");
+        assert!(read_agents_allowed(&doc));
+        doc["paths"]["/api/agent"]["get"]["responses"]["200"]["content"]["application/json"]
+            ["schema"]["properties"]["location"] = json!({"type": "object", "properties": {}});
+        assert!(!read_agents_allowed(&doc));
+    }
+
+    #[test]
+    fn read_agents_unavailable_when_agent_list_directory_is_not_string() {
+        let mut doc = fixture("product-openapi-2.2.5.json");
+        assert!(read_agents_allowed(&doc));
+        doc["paths"]["/api/agent"]["get"]["responses"]["200"]["content"]["application/json"]
+            ["schema"]["properties"]["location"] =
+            json!({"type": "object", "properties": {"directory": {"type": "integer"}}});
+        assert!(!read_agents_allowed(&doc));
+    }
+
+    #[test]
+    fn read_agents_unavailable_without_session_read() {
+        let mut doc = fixture("product-openapi-2.2.5.json");
+        assert!(read_agents_allowed(&doc), "完整契约应支持读取");
+        doc["paths"]["/api/session/{sessionID}"]
+            .as_object_mut()
+            .unwrap()
+            .remove("get");
+        assert!(!read_agents_allowed(&doc));
+    }
+
+    #[test]
+    fn read_agents_unavailable_without_session_object_response() {
+        let mut doc = fixture("product-openapi-2.2.5.json");
+        assert!(read_agents_allowed(&doc), "完整契约应支持读取");
+        doc["paths"]["/api/session/{sessionID}"]["get"]["responses"]["200"]["content"]
+            ["application/json"]["schema"] = json!({"type": "string"});
+        assert!(!read_agents_allowed(&doc));
+    }
+
+    #[test]
+    fn read_agents_unavailable_without_session_id() {
+        let mut doc = fixture("product-openapi-2.2.5.json");
+        assert!(read_agents_allowed(&doc));
+        doc["components"]["schemas"]["Session.Info"]["properties"]
+            .as_object_mut()
+            .unwrap()
+            .remove("id");
+        assert!(!read_agents_allowed(&doc));
+    }
+
+    #[test]
+    fn read_agents_unavailable_when_session_id_is_not_string() {
+        let mut doc = fixture("product-openapi-2.2.5.json");
+        assert!(read_agents_allowed(&doc));
+        doc["components"]["schemas"]["Session.Info"]["properties"]["id"] =
+            json!({"type": "integer"});
+        assert!(!read_agents_allowed(&doc));
+    }
+
+    #[test]
+    fn read_agents_unavailable_without_session_location() {
+        let mut doc = fixture("product-openapi-2.2.5.json");
+        assert!(read_agents_allowed(&doc));
+        doc["components"]["schemas"]["Session.Info"]["properties"]
+            .as_object_mut()
+            .unwrap()
+            .remove("location");
+        assert!(!read_agents_allowed(&doc));
+    }
+
+    #[test]
+    fn read_agents_unavailable_without_session_directory() {
+        let mut doc = fixture("product-openapi-2.2.5.json");
+        assert!(read_agents_allowed(&doc));
+        doc["components"]["schemas"]["Location.PublicRef"]["properties"]
+            .as_object_mut()
+            .unwrap()
+            .remove("directory");
+        assert!(!read_agents_allowed(&doc));
+    }
+
+    #[test]
+    fn read_agents_unavailable_when_session_directory_is_not_string() {
+        let mut doc = fixture("product-openapi-2.2.5.json");
+        assert!(read_agents_allowed(&doc));
+        doc["components"]["schemas"]["Location.PublicRef"]["properties"]["directory"] =
+            json!({"type": "integer"});
+        assert!(!read_agents_allowed(&doc));
+    }
+
+    #[test]
+    fn read_agents_unavailable_without_agent_id() {
+        let mut doc = fixture("product-openapi-2.2.5.json");
+        assert!(read_agents_allowed(&doc));
+        doc["components"]["schemas"]["Agent.Info"]["properties"]
+            .as_object_mut()
+            .unwrap()
+            .remove("id");
+        assert!(!read_agents_allowed(&doc));
+    }
+
+    #[test]
+    fn read_agents_unavailable_when_agent_id_is_not_string() {
+        let mut doc = fixture("product-openapi-2.2.5.json");
+        assert!(read_agents_allowed(&doc));
+        doc["components"]["schemas"]["Agent.Info"]["properties"]["id"] = json!({"type": "integer"});
+        assert!(!read_agents_allowed(&doc));
+    }
+
+    #[test]
+    fn read_agents_unavailable_without_agent_mode() {
+        let mut doc = fixture("product-openapi-2.2.5.json");
+        assert!(read_agents_allowed(&doc));
+        doc["components"]["schemas"]["Agent.Info"]["properties"]
+            .as_object_mut()
+            .unwrap()
+            .remove("mode");
+        assert!(!read_agents_allowed(&doc));
+    }
+
+    #[test]
+    fn read_agents_unavailable_when_agent_mode_is_not_string() {
+        let mut doc = fixture("product-openapi-2.2.5.json");
+        assert!(read_agents_allowed(&doc));
+        doc["components"]["schemas"]["Agent.Info"]["properties"]["mode"] =
+            json!({"type": "integer"});
+        assert!(!read_agents_allowed(&doc));
+    }
+
+    #[test]
+    fn read_agents_unavailable_without_agent_name() {
+        let mut doc = fixture("product-openapi-2.2.5.json");
+        assert!(read_agents_allowed(&doc));
+        doc["components"]["schemas"]["Agent.Info"]["properties"]
+            .as_object_mut()
+            .unwrap()
+            .remove("name");
+        assert!(!read_agents_allowed(&doc));
+    }
+
+    #[test]
+    fn read_agents_unavailable_when_agent_name_is_not_string() {
+        let mut doc = fixture("product-openapi-2.2.5.json");
+        assert!(read_agents_allowed(&doc));
+        doc["components"]["schemas"]["Agent.Info"]["properties"]["name"] =
+            json!({"type": "integer"});
+        assert!(!read_agents_allowed(&doc));
+    }
+
+    #[test]
+    fn read_agents_unavailable_without_agent_hidden() {
+        let mut doc = fixture("product-openapi-2.2.5.json");
+        assert!(read_agents_allowed(&doc));
+        doc["components"]["schemas"]["Agent.Info"]["properties"]
+            .as_object_mut()
+            .unwrap()
+            .remove("hidden");
+        assert!(!read_agents_allowed(&doc));
+    }
+
+    #[test]
+    fn read_agents_unavailable_when_agent_hidden_is_not_boolean() {
+        let mut doc = fixture("product-openapi-2.2.5.json");
+        assert!(read_agents_allowed(&doc));
+        doc["components"]["schemas"]["Agent.Info"]["properties"]["hidden"] =
+            json!({"type": "string"});
+        assert!(!read_agents_allowed(&doc));
+    }
+
+    #[test]
+    fn read_agents_unavailable_when_agent_mode_allows_unknown_value() {
+        let mut doc = fixture("product-openapi-2.2.5.json");
+        assert!(read_agents_allowed(&doc));
+        doc["components"]["schemas"]["Agent.Info"]["properties"]["mode"]["enum"] =
+            json!(["primary", "subagent", "all", "future"]);
+        assert!(!read_agents_allowed(&doc));
+    }
+
+    #[test]
+    fn read_agents_unavailable_when_agent_mode_has_no_enum() {
+        let mut doc = fixture("product-openapi-2.2.5.json");
+        assert!(read_agents_allowed(&doc));
+        doc["components"]["schemas"]["Agent.Info"]["properties"]["mode"]
+            .as_object_mut()
+            .unwrap()
+            .remove("enum");
+        assert!(!read_agents_allowed(&doc));
+    }
+
+    #[test]
+    fn read_agents_remains_available_without_set_agent() {
+        let mut doc = fixture("product-openapi-2.2.5.json");
+        doc["paths"]["/api/session/{sessionID}/agent"]
+            .as_object_mut()
+            .unwrap()
+            .remove("post");
+        let caps = evaluate_contract(&doc);
+        assert!(!allowed(&caps, NativeOperationId::SetAgent));
+        assert!(read_agents_allowed(&doc));
+    }
+
+    #[test]
+    fn read_agents_remains_available_when_set_agent_contract_is_rejected() {
+        let mut doc = fixture("product-openapi-2.2.5.json");
+        doc["paths"]["/api/session/{sessionID}/agent"]["post"]["requestBody"] = json!({});
+        let caps = evaluate_contract(&doc);
+        assert!(!allowed(&caps, NativeOperationId::SetAgent));
+        assert!(read_agents_allowed(&doc));
     }
 
     /// T12：脱敏 Windows 2.2.2 原始 OpenAPI 进入生产契约判定，不代表平台准入。
@@ -903,15 +2006,25 @@ mod tests {
         collect_keys(&json, &mut keys);
         for key in &keys {
             let lower = key.to_ascii_lowercase();
-            for forbidden in ["password", "authorization", "basic"] {
+            let normalized = lower.replace(['_', '-'], "");
+            for forbidden in [
+                "password",
+                "authorization",
+                "basic",
+                "credential",
+                "secret",
+                "apikey",
+                "accesstoken",
+                "refreshtoken",
+            ] {
                 assert!(
-                    !lower.contains(forbidden),
+                    !normalized.contains(forbidden),
                     "公开视图不得序列化认证字段: {key}"
                 );
             }
         }
 
-        let top: Vec<&str> = json
+        let top: std::collections::BTreeSet<&str> = json
             .as_object()
             .unwrap()
             .keys()
@@ -932,6 +2045,7 @@ mod tests {
                 "revision",
                 "complete",
                 "capabilities",
+                "readCapabilities",
                 "messages",
                 "pending",
                 "inbox",
@@ -941,6 +2055,8 @@ mod tests {
                 "files",
                 "toolCallIds"
             ]
+            .into_iter()
+            .collect()
         );
         assert!(
             !json.to_string().contains("resources"),
@@ -1455,6 +2571,102 @@ mod tests {
         );
     }
 
+    /// always 不再静态拒绝：reply 词表含 `always` 且 `/api/permission/saved` 可回读才放行。
+    #[test]
+    fn permission_always_requires_decision_word_reply_post_and_saved_readback() {
+        let baseline = fixture("windows-openapi-2.2.2.json");
+        let caps = evaluate_contract(&baseline);
+        assert!(
+            allowed(&caps, NativeOperationId::PermissionAlways),
+            "形状齐全时必须放行 always: {}",
+            caps[&NativeOperationId::PermissionAlways].evidence
+        );
+
+        let mut no_word = baseline.clone();
+        no_word["components"]["schemas"]["Permission.Reply"]["enum"] = json!(["once", "reject"]);
+        let caps = evaluate_contract(&no_word);
+        assert!(
+            !allowed(&caps, NativeOperationId::PermissionAlways),
+            "缺 always 词必须 fail-closed"
+        );
+        assert!(allowed(&caps, NativeOperationId::PermissionOnce));
+        assert!(allowed(&caps, NativeOperationId::PermissionReject));
+
+        let mut no_reply = baseline.clone();
+        no_reply["paths"]["/api/session/{sessionID}/permission/{requestID}/reply"]
+            .as_object_mut()
+            .unwrap()
+            .remove("post");
+        let caps = evaluate_contract(&no_reply);
+        assert!(
+            !allowed(&caps, NativeOperationId::PermissionAlways),
+            "缺 reply POST 必须 fail-closed"
+        );
+        assert!(!allowed(&caps, NativeOperationId::PermissionOnce));
+        assert!(!allowed(&caps, NativeOperationId::PermissionReject));
+
+        let mut no_saved = baseline.clone();
+        no_saved["paths"]
+            .as_object_mut()
+            .unwrap()
+            .remove("/api/permission/saved");
+        let caps = evaluate_contract(&no_saved);
+        assert!(
+            !allowed(&caps, NativeOperationId::PermissionAlways),
+            "缺 /api/permission/saved 回读必须 fail-closed"
+        );
+        assert!(allowed(&caps, NativeOperationId::PermissionOnce));
+        assert!(allowed(&caps, NativeOperationId::PermissionReject));
+
+        let mut no_resource = baseline.clone();
+        no_resource["components"]["schemas"]["PermissionSaved.Info"]["properties"]
+            .as_object_mut()
+            .unwrap()
+            .remove("resource");
+        let caps = evaluate_contract(&no_resource);
+        assert!(
+            !allowed(&caps, NativeOperationId::PermissionAlways),
+            "saved 规则缺 resource 无法对位，必须 fail-closed"
+        );
+        assert!(allowed(&caps, NativeOperationId::PermissionOnce));
+        assert!(allowed(&caps, NativeOperationId::PermissionReject));
+
+        // 双平台 Blocker 1：saved 条目缺 projectID 字段 / GET 缺 projectID query
+        // 都无法把回读范围收紧到冻结项目，必须 fail-closed。
+        let mut no_project_field = baseline.clone();
+        no_project_field["components"]["schemas"]["PermissionSaved.Info"]["properties"]
+            .as_object_mut()
+            .unwrap()
+            .remove("projectID");
+        assert!(
+            !allowed(
+                &evaluate_contract(&no_project_field),
+                NativeOperationId::PermissionAlways
+            ),
+            "saved 条目缺 projectID 必须 fail-closed"
+        );
+        let mut no_project_query = baseline.clone();
+        no_project_query["paths"]["/api/permission/saved"]["get"]["parameters"] = json!([]);
+        assert!(
+            !allowed(
+                &evaluate_contract(&no_project_query),
+                NativeOperationId::PermissionAlways
+            ),
+            "saved GET 缺 projectID query 参数必须 fail-closed"
+        );
+
+        let mut non_array = baseline;
+        non_array["paths"]["/api/permission/saved"]["get"]["responses"]["200"]["content"]
+            ["application/json"]["schema"]["properties"]["data"] = json!({ "type": "object" });
+        assert!(
+            !allowed(
+                &evaluate_contract(&non_array),
+                NativeOperationId::PermissionAlways
+            ),
+            "saved data 非数组不可回读，必须 fail-closed"
+        );
+    }
+
     /// content_hash 用长度前缀编码：字段内容含分隔符也不得碰撞。
     #[test]
     fn content_hash_separator_ambiguity_does_not_collide() {
@@ -1535,6 +2747,7 @@ mod tests {
             partial_reason: None,
             complete: true,
             capabilities,
+            read_capabilities: Default::default(),
             messages: vec![SessionMessage {
                 blocks: Vec::new(),
                 media: Vec::new(),
@@ -1557,6 +2770,7 @@ mod tests {
                     ),
                     decisions: vec!["once".into(), "reject".into()],
                     context_token: "ctx_perm".into(),
+                    save_patterns: Vec::new(),
                 },
                 PendingView::Form {
                     id: form.id.clone(),
@@ -1566,6 +2780,9 @@ mod tests {
                     state: "pending".into(),
                 },
             ],
+            pending_unavailable: None,
+            forms_unavailable: None,
+            permissions_unavailable: None,
             inbox: vec![InboxView {
                 id: "msg_1885e0f70001tnqXIovOVgHuZh".into(),
                 text: "FIXTURE-QUEUED-ITEM".into(),

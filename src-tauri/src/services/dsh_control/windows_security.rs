@@ -130,6 +130,14 @@ fn security_attributes(sddl: &[u16]) -> Result<(Descriptor, SECURITY_ATTRIBUTES)
 
 /// 创建受保护目录（已存在则不改变其 ACL，由 [`verify_private`] 单独校验）。
 pub fn create_private_dir(path: &std::path::Path) -> Result<(), DshError> {
+    create_private_dir_impl(path, true)
+}
+
+pub(crate) fn create_private_dir_exclusive(path: &std::path::Path) -> Result<(), DshError> {
+    create_private_dir_impl(path, false)
+}
+
+fn create_private_dir_impl(path: &std::path::Path, allow_existing: bool) -> Result<(), DshError> {
     let sid = current_sid()?;
     let sddl = protected_sddl(&sid, true);
     let (_descriptor, mut attrs) = security_attributes(&sddl)?;
@@ -143,7 +151,10 @@ pub fn create_private_dir(path: &std::path::Path) -> Result<(), DshError> {
     match result {
         // 已存在即视为成功：后续 ACL 校验负责判定它是否可信。
         Ok(()) => Ok(()),
-        Err(e) if e.code() == windows::Win32::Foundation::ERROR_ALREADY_EXISTS.to_hresult() => {
+        Err(e)
+            if allow_existing
+                && e.code() == windows::Win32::Foundation::ERROR_ALREADY_EXISTS.to_hresult() =>
+        {
             Ok(())
         }
         Err(e) => Err(state_error("create private directory", e)),
@@ -153,6 +164,18 @@ pub fn create_private_dir(path: &std::path::Path) -> Result<(), DshError> {
 /// 以受保护 DACL 创建新文件并写入字节（CREATE_NEW，避免跟随预置对象）。
 pub fn create_private_file(path: &std::path::Path, bytes: &[u8]) -> Result<(), DshError> {
     use std::io::Write;
+    let mut file = create_private_file_handle(path)?;
+    file.write_all(bytes)
+        .map_err(|e| state_error("write private file", e))?;
+    file.sync_all()
+        .map_err(|e| state_error("flush private file", e))?;
+    Ok(())
+}
+
+/// CREATE_NEW 与受保护 DACL 在同一次调用中生效，返回尚未写入的独占句柄。
+pub(crate) fn create_private_file_handle(
+    path: &std::path::Path,
+) -> Result<std::fs::File, DshError> {
     let sid = current_sid()?;
     let sddl = protected_sddl(&sid, false);
     let (_descriptor, mut attrs) = security_attributes(&sddl)?;
@@ -169,12 +192,7 @@ pub fn create_private_file(path: &std::path::Path, bytes: &[u8]) -> Result<(), D
         )
     }
     .map_err(|e| state_error("create private file", e))?;
-    let mut file = unsafe { std::fs::File::from_raw_handle(handle.0) };
-    file.write_all(bytes)
-        .map_err(|e| state_error("write private file", e))?;
-    file.sync_all()
-        .map_err(|e| state_error("flush private file", e))?;
-    Ok(())
+    Ok(unsafe { std::fs::File::from_raw_handle(handle.0) })
 }
 
 /// 逐 ACE 校验现有对象：owner 为当前用户、DACL 受保护，且仅当前用户 / SYSTEM /
@@ -182,11 +200,6 @@ pub fn create_private_file(path: &std::path::Path, bytes: &[u8]) -> Result<(), D
 ///
 /// 校验失败返回错误——调用方不得把失败当成「文件不存在」而重建密钥或空账本。
 pub fn verify_private(path: &std::path::Path) -> Result<(), DshError> {
-    use windows::Win32::Security::{
-        GetAce, ACCESS_ALLOWED_ACE, ACL, DACL_SECURITY_INFORMATION, OWNER_SECURITY_INFORMATION,
-        PSID, SE_DACL_PROTECTED,
-    };
-    let sid = current_sid()?;
     let is_dir = std::fs::symlink_metadata(path)
         .map(|meta| meta.is_dir())
         .unwrap_or(false);
@@ -209,12 +222,27 @@ pub fn verify_private(path: &std::path::Path) -> Result<(), DshError> {
     }
     .map_err(|e| state_error("open for acl verification", e))?;
     let handle = OwnedHandle(handle);
+    verify_private_handle(handle.0, is_dir)
+}
+
+/// 校验同一个打开的句柄，无需关闭文件或另一次按路径打开。
+pub(crate) fn verify_private_file_handle(file: &std::fs::File) -> Result<(), DshError> {
+    use std::os::windows::io::AsRawHandle;
+    verify_private_handle(HANDLE(file.as_raw_handle()), false)
+}
+
+fn verify_private_handle(handle: HANDLE, is_dir: bool) -> Result<(), DshError> {
+    use windows::Win32::Security::{
+        GetAce, ACCESS_ALLOWED_ACE, ACL, DACL_SECURITY_INFORMATION, OWNER_SECURITY_INFORMATION,
+        PSID, SE_DACL_PROTECTED,
+    };
+    let sid = current_sid()?;
     let mut owner = PSID::default();
     let mut dacl: *mut ACL = std::ptr::null_mut();
     let mut descriptor = PSECURITY_DESCRIPTOR::default();
     let result = unsafe {
         GetSecurityInfo(
-            handle.0,
+            handle,
             SE_FILE_OBJECT,
             OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
             Some(&mut owner),

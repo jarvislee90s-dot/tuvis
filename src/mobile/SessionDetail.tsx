@@ -90,6 +90,7 @@ import BookmarkBar from "./BookmarkBar";
 import FilePanel, { type FilePanelEntry } from "./FilePanel";
 import FilePreview from "./FilePreview";
 import MessageComposer, { type ComposerDraftRequest } from "./MessageComposer";
+import { OpenCodeWindowDetachedContext } from "./OpenCodeNativePanel";
 import ZcodeControlPanel from "./ZcodeControlPanel";
 // T05：页面共享停止控制器（composer 主按钮/紧凑入口与队列面板打断共用同一实例）
 import { useCodexTurnControl } from "./useCodexTurnControl";
@@ -145,6 +146,10 @@ interface SessionDetailProps {
   session: Session;
   /** 返回看板 */
   onBack: () => void;
+  /** B1：原窗口已关闭、当前为只读恢复态（由 App 在找不到活匹配时置位）。 */
+  windowDetached?: boolean;
+  /** B1：逐窗重选成功后通知 App 用同 id + 新 windowIdentity 的 live 行替换 selected。 */
+  onWindowIdentityChanged?: (newWindowIdentity: string) => void;
 }
 
 /** 预览区状态（T1 sheet 化，2026-10-09：原 list/file/subagent 三形联合的等价重构
@@ -433,7 +438,18 @@ export default function SessionDetail(props: SessionDetailProps) {
   const { agentType, id, form } = props.session;
   const appForm = agentType === "codex" && form === "app";
   // 同线程切换 App/CLI 时保留发送组件；跨会话才重挂。
-  const sessionKey = JSON.stringify([agentType, props.session.dshInstanceId, id]);
+  const sessionKey = JSON.stringify([
+    agentType,
+    props.session.windowIdentity ?? props.session.dshInstanceId,
+    id,
+  ]);
+  const activeDraftScope = useRef<string | null>(null);
+  useLayoutEffect(() => {
+    activeDraftScope.current = sessionKey;
+    return () => {
+      activeDraftScope.current = null;
+    };
+  }, [sessionKey]);
   const [composerDrafts, setComposerDrafts] = useState<
     Record<string, { text: string; revision: number }>
   >({});
@@ -458,14 +474,18 @@ export default function SessionDetail(props: SessionDetailProps) {
   );
   const changeDraftText = useCallback(
     (value: import("react").SetStateAction<string>, expectedRevision?: number) => {
+      if (activeDraftScope.current !== sessionKey) return;
       setComposerDrafts((current) => {
         const { text = "", revision = 0 } = current[sessionKey] ?? {};
         // 旧 Composer 的回执仍可清理原稿，但不能覆盖新实例已编辑的稿件。
+        if (activeDraftScope.current !== sessionKey) return current;
         if (expectedRevision !== undefined && expectedRevision !== revision) return current;
+        const nextText = typeof value === "function" ? value(text) : value;
+        if (typeof value === "function" && nextText === text) return current;
         return {
           ...current,
           [sessionKey]: {
-            text: typeof value === "function" ? value(text) : value,
+            text: nextText,
             revision: revision + 1,
           },
         };
@@ -516,6 +536,8 @@ interface SessionDetailContentProps extends SessionDetailProps {
 function SessionDetailContent({
   session,
   onBack,
+  windowDetached = false,
+  onWindowIdentityChanged,
   appForm,
   fontScale,
   setFontScale,
@@ -638,10 +660,42 @@ function SessionDetailContent({
   const previousNativeSnapshot = useRef<PublicNativeView | null>(null);
   const nativeRoute = interactionRoute === "opencode_native";
   const currentNative = nativeSnapshot?.sessionId === session.id ? nativeSnapshot : null;
+  const windowScoped = session.windowIdentity !== undefined;
+  // 详情页拿到 `/view` 后，顶栏优先使用原生目录/运行态；标题仍来自后端按完整
+  // 窗键维护的原生展示缓存（`session.title`，不读默认库字段）。只对 Windows
+  // 窗口卡生效：非窗口会话的状态还包含 hook/审批等权威信号，不能被消息投影的
+  // runtimeState 覆盖（避免把等待审批的红态误降为运行/空闲）。
+  const nativeHeaderDirectory = windowScoped ? currentNative?.directory?.trim() || null : null;
+  const nativeHeaderProjectName = (() => {
+    if (!nativeHeaderDirectory) return null;
+    const trimmed = nativeHeaderDirectory.replace(/[\\/]+$/, "");
+    const cut = Math.max(trimmed.lastIndexOf("/"), trimmed.lastIndexOf("\\"));
+    return (cut >= 0 ? trimmed.slice(cut + 1) : trimmed) || null;
+  })();
+  const nativeHeaderRuntime = windowScoped ? currentNative?.runtimeState : undefined;
+  const headerProjectName = nativeHeaderProjectName || session.projectName;
+  const headerStatus =
+    nativeHeaderRuntime === "running"
+      ? ("processing" as const)
+      : nativeHeaderRuntime === "idle" || nativeHeaderRuntime?.startsWith("idle:")
+        ? ("idle" as const)
+        : session.status;
+  // 「回合状态是否已知」由服务端显式字段决定（unknown/缺席 = 未知），不看活动
+  // 时间；`/view` 的 runtimeState 在场时优先。标题/更新时间与状态未知互不连带。
+  const sessionRuntimeStateKnown = (session as Session & { runtimeStateKnown?: boolean })
+    .runtimeStateKnown;
+  const windowStatusUnknown =
+    windowScoped &&
+    (nativeHeaderRuntime !== undefined
+      ? nativeHeaderRuntime.trim() === "" || nativeHeaderRuntime === "unknown"
+      : sessionRuntimeStateKnown !== undefined
+        ? !sessionRuntimeStateKnown
+        : session.lastActivityAt === "");
   const nativeConversation =
-    nativeRoute &&
-    showNativeHistory !== true &&
-    (showNativeHistory === false || currentNative?.complete === true);
+    windowScoped ||
+    (nativeRoute &&
+      showNativeHistory !== true &&
+      (showNativeHistory === false || currentNative?.complete === true));
   /** 该会话是否可能走原生路由（与 MessageComposer 同一判据：只有 OpenCode 被原生接口服务）。 */
   const couldBeNative = session.agentType === "opencode";
   const handleInteractionRoute = useCallback(
@@ -1212,7 +1266,10 @@ function SessionDetailContent({
     fileEntries,
   });
   // 书签表（M3+）：初值从模块级 store 读——SessionDetail 卸载重挂后仍恢复
-  const [bookmarks, setBookmarks] = useState<Bookmark[]>(() => listBookmarks(session.id));
+  const bookmarkSessionKey = session.windowIdentity
+    ? JSON.stringify([session.agentType, session.id, session.windowIdentity])
+    : session.id;
+  const [bookmarks, setBookmarks] = useState<Bookmark[]>(() => listBookmarks(bookmarkSessionKey));
   // 跳转失败提示（书签指向更早范围，当前窗口内找不到）
   const [bookmarkJumpMiss, setBookmarkJumpMiss] = useState(false);
   // 方向判定（2026-10-27 用户裁决 U1：宽 > 高 × 1.2 = 横屏，其余竖屏）：默认布局与
@@ -1312,7 +1369,7 @@ function SessionDetailContent({
   // 会话/limit 改变才淘汰这一读取代际，其它 CLI 保留原有刷新语义。
   const lastNativeHistoryTick = useRef(refreshTick);
   useEffect(() => {
-    if (session.agentType !== "opencode") return;
+    if (session.agentType !== "opencode" || windowScoped) return;
     let alive = true;
     let inflight = false;
     let pending = false;
@@ -1351,7 +1408,7 @@ function SessionDetailContent({
       pending = false;
       nativeHistoryReload.current = null;
     };
-  }, [session.agentType, session.id, limit]);
+  }, [session.agentType, session.id, limit, windowScoped]);
 
   // 消息流拉取：挂载 / limit 变化 / 手动刷新时重拉（整页替换；M3 不做增量追加
   // 与滚动位置保持——「加载更多」按钮替代无限滚动的裁决即含此简化）
@@ -1433,8 +1490,14 @@ function SessionDetailContent({
   // 正文刷新周期（`refreshTick`，10s + 可见性补拍，不新增定时器），并且只在面板
   // 打开（或首次挂载/切档）时拉取，隐藏与关闭零增量请求。
   //
-  // 迟到响应防串：请求序号 + 目标哨兵（实例/会话/档位）。只有最新一次请求且目标
-  // 未变才落地；换实例、换会话、换档位后旧回包一律丢弃，不会把 B 的列表写进 A。
+  // 迟到响应防串：请求序号 + 目标哨兵（实例/窗口身份/会话/档位）。只有最新一次
+  // 请求且目标未变才落地；换实例、换窗口、换会话、换档位后旧回包一律丢弃，不会把
+  // B 的列表写进 A。
+  //
+  // P3-4b（Windows OpenCode 逐窗）：窗口卡（`windowIdentity` 在场）也走同一拉取，
+  // 把身份透传给后端按该窗已验原生 directory 提取；旧实现此处 `windowScoped`
+  // 早退会让窗口详情页永远拿不到文件面板数据。失败仍按 api 层既有静默降级展示
+  // （空表/预览错误态），不做「去掉身份再按全局库重试」的跨窗猜目录。
   const filePanelOpen = preview !== null && preview.sheet === "files";
   // 面板打开期间跟随正文刷新周期；关闭时钉在 0（依赖数组需可静态分析的标量）。
   const fileRefreshTick = filePanelOpen ? refreshTick : 0;
@@ -1444,6 +1507,7 @@ function SessionDetailContent({
     const target = JSON.stringify([
       session.agentType,
       session.dshInstanceId ?? null,
+      session.windowIdentity ?? null,
       session.id,
       fileScope,
     ]);
@@ -1451,7 +1515,13 @@ function SessionDetailContent({
     const seq = ++fileRequestSeq.current;
     let alive = true;
     setFileLoading(true);
-    fetchSessionFiles(session.agentType, session.id, fileScope, session.dshInstanceId)
+    fetchSessionFiles(
+      session.agentType,
+      session.id,
+      fileScope,
+      session.dshInstanceId,
+      session.windowIdentity
+    )
       .then((pg) => {
         if (!alive) return;
         // 双重哨兵：卸载/目标变化 + 请求序号（并发时只认最后一次）。
@@ -1470,6 +1540,7 @@ function SessionDetailContent({
     session.agentType,
     session.id,
     session.dshInstanceId,
+    session.windowIdentity,
     fileScope,
     // 面板打开期间跟随正文刷新周期（隐藏时 refreshTick 本身停拍，零增量请求）。
     fileRefreshTick,
@@ -1482,6 +1553,7 @@ function SessionDetailContent({
   // processing→finished 翻转时 tick N→0 恰好触发最后一次重拉刷新名单终态，之后
   // 停拍；chip 的 finished 挂载门仍在 cardDock）
   useEffect(() => {
+    if (windowScoped) return;
     let alive = true;
     fetchSessionSubagents(session.agentType, session.id, session.dshInstanceId)
       .then((v) => {
@@ -1493,7 +1565,7 @@ function SessionDetailContent({
     return () => {
       alive = false;
     };
-  }, [session.agentType, session.id, session.dshInstanceId, subagentTick]);
+  }, [session.agentType, session.id, session.dshInstanceId, subagentTick, windowScoped]);
 
   // H11：打开 DSH 控制台。
   //
@@ -1916,12 +1988,12 @@ function SessionDetailContent({
     void ensureBootId().then((boot) => {
       if (!alive || boot === null) return;
       restoreBookmarks(boot);
-      setBookmarks(listBookmarks(session.id));
+      setBookmarks(listBookmarks(bookmarkSessionKey));
     });
     return () => {
       alive = false;
     };
-  }, [session.id]);
+  }, [bookmarkSessionKey]);
 
   // 取锚：当前视口顶部可见的那条消息。消息 li 挂 data-seq，取第一个
   // 「底边越过容器顶边」的条目即视口首条
@@ -1957,30 +2029,30 @@ function SessionDetailContent({
         return;
       }
       const { message: m, anchor } = found;
-      addBookmark(session.id, {
+      addBookmark(bookmarkSessionKey, {
         color,
         seq: m.seq,
         anchor,
         preview: bookmarkPreview(m.content),
       });
-      setBookmarks(listBookmarks(session.id));
+      setBookmarks(listBookmarks(bookmarkSessionKey));
       setBookmarkJumpMiss(false);
     },
-    [session.id, topVisibleMessage]
+    [bookmarkSessionKey, topVisibleMessage]
   );
 
   const handleRemoveBookmark = useCallback(
     (color: string) => {
-      removeBookmark(session.id, color);
-      setBookmarks(listBookmarks(session.id));
+      removeBookmark(bookmarkSessionKey, color);
+      setBookmarks(listBookmarks(bookmarkSessionKey));
     },
-    [session.id]
+    [bookmarkSessionKey]
   );
 
   const handleClearBookmarks = useCallback(() => {
-    clearBookmarks(session.id);
+    clearBookmarks(bookmarkSessionKey);
     setBookmarks([]);
-  }, [session.id]);
+  }, [bookmarkSessionKey]);
 
   // 跳转：按指纹在当前窗口查回消息 → seq → scrollIntoView（block:start 落在视口顶部）。
   // 查不到（书签指向更早的未加载消息）→ **自动逐级「加载更早」**直到命中或到顶
@@ -2765,7 +2837,7 @@ function SessionDetailContent({
         draftText={draftText}
         draftTextRevision={draftTextRevision}
         onDraftTextChange={changeDraftText}
-        key={`composer-${session.agentType}-${session.dshInstanceId ?? ""}-${session.id}`}
+        key={`composer-${session.agentType}-${session.windowIdentity ?? session.dshInstanceId ?? ""}-${session.id}`}
         session={session}
         onQueueChanged={bumpQueue}
         onSendGate={setCodexSendGate}
@@ -2966,7 +3038,7 @@ function SessionDetailContent({
           「往前翻到头再加一段更早的」，与阅读方向一致；此前放在列表末尾，
           与「更早」的空间直觉相反。F9：Codex 投影激活时隐藏（通用消息源
           不在显示面；「跳到最新」仅滚动语义不受影响） */}
-      {nativeRoute && (
+      {nativeRoute && !windowScoped && (
         <button
           type="button"
           data-testid="native-history-switch"
@@ -3226,6 +3298,7 @@ function SessionDetailContent({
         session={session}
         filePath={preview.open.path}
         mediaRefId={preview.open.mediaRefId}
+        windowIdentity={session.windowIdentity}
         mode={preview.mode}
         fontScale={fontScale}
         refreshKey={preview.openSeq}
@@ -3259,95 +3332,100 @@ function SessionDetailContent({
   ) : null;
 
   return (
-    <div
-      data-viewport={viewportKind}
-      className="flex h-dvh flex-col bg-[var(--pg)] text-[var(--tx)]"
-    >
-      <header className="flex shrink-0 items-center gap-2 border-b border-[var(--cb)] px-3 py-2">
-        <button
-          type="button"
-          data-testid="detail-back"
-          aria-label={i18n.t("mobile.detail.backToBoard")}
-          onClick={onBack}
-          className="shrink-0 rounded-full p-1 text-[var(--mut)] hover:bg-[var(--cb)] dark:hover:bg-[var(--btnp)]"
-        >
-          <ArrowLeft size={18} />
-        </button>
-        <span className="min-w-0 flex-1">
-          <span className="block truncate text-sm font-semibold text-[var(--tx)]">
-            {session.projectName}
+    <OpenCodeWindowDetachedContext.Provider value={{ windowDetached, onWindowIdentityChanged }}>
+      <div
+        data-viewport={viewportKind}
+        className="flex h-dvh flex-col bg-[var(--pg)] text-[var(--tx)]"
+      >
+        <header className="flex shrink-0 items-center gap-2 border-b border-[var(--cb)] px-3 py-2">
+          <button
+            type="button"
+            data-testid="detail-back"
+            aria-label={i18n.t("mobile.detail.backToBoard")}
+            onClick={onBack}
+            className="shrink-0 rounded-full p-1 text-[var(--mut)] hover:bg-[var(--cb)] dark:hover:bg-[var(--btnp)]"
+          >
+            <ArrowLeft size={18} />
+          </button>
+          <span className="min-w-0 flex-1">
+            <span className="block truncate text-sm font-semibold text-[var(--tx)]">
+              {headerProjectName ||
+                (windowScoped && i18n.t("mobile.status.windowLabel", { pid: session.pid }))}
+            </span>
+            <span className="block truncate text-xs text-[var(--mut)]">
+              {i18n.t(TOOL_LABEL_KEYS[session.agentType])}
+              {windowStatusUnknown ? ` · ${i18n.t("mobile.status.windowUnknown")}` : ""}
+              {session.title ? ` · ${session.title}` : ""}
+            </span>
           </span>
-          <span className="block truncate text-xs text-[var(--mut)]">
-            {i18n.t(TOOL_LABEL_KEYS[session.agentType])}
-            {session.title ? ` · ${session.title}` : ""}
-          </span>
-        </span>
-        {/* 状态点（与看板卡片同语义：waiting 附加呼吸动画） */}
-        <span
-          className={`inline-block h-2.5 w-2.5 shrink-0 rounded-full ${STATUS_DOT_COLOR[session.status]} ${
-            session.status === "waiting" ? "animate-pulse" : ""
-          }`}
-        />
-        {/* 文件面板入口（M3+；ZCode 式排版，2026-09-16 用户裁决）：页头恒可见
-            （不依赖预览是否打开）；开启态高亮 + tooltip 随状态切换 + 再点收回 */}
-        <button
-          type="button"
-          data-testid="file-panel-button"
-          aria-label={i18n.t("mobile.detail.filePanel")}
-          aria-pressed={panelOpen}
-          title={i18n.t(
-            panelOpen ? "mobile.detail.collapseFilePanel" : "mobile.detail.openFilePanel"
-          )}
-          onClick={togglePanel}
-          className={`shrink-0 rounded-full p-1 ${
-            panelOpen
-              ? "bg-[var(--cb)] text-[var(--tx)]"
-              : "text-[var(--mut)] hover:bg-[var(--cb)] dark:hover:bg-[var(--btnp)]"
-          }`}
-        >
-          <PanelLeft size={16} />
-        </button>
-        {/* 字号档位（2026-09-16 用户裁决）：面板按钮旁，作用于正文与预览内容 */}
-        <select
-          data-testid="font-scale-select"
-          aria-label={i18n.t("mobile.detail.fontScale")}
-          title={i18n.t("mobile.detail.fontScale")}
-          value={String(fontScale)}
-          onChange={(e) => setFontScale(Number(e.target.value))}
-          className="shrink-0 rounded-md border border-[var(--cb)] bg-transparent px-1 py-0.5 text-xs text-[var(--mut)]"
-        >
-          {FONT_SCALES.map((v) => (
-            <option key={v} value={String(v)}>
-              {Math.round(v * 100)}%
-            </option>
-          ))}
-        </select>
-        {/* 布局切换器唯一实例已上收顶栏 sheet bar（T1 审查 S5 裁决：预览区 sheet 化后
+          {/* 状态点（与看板卡片同语义：waiting 附加呼吸动画）；运行态优先取
+            `/view` 的原生 runtimeState，未知时由显式 runtimeStateKnown 判定 */}
+          <span
+            className={`inline-block h-2.5 w-2.5 shrink-0 rounded-full ${
+              windowStatusUnknown ? "bg-[var(--mut)]" : STATUS_DOT_COLOR[headerStatus]
+            } ${headerStatus === "waiting" ? "animate-pulse" : ""}`}
+          />
+          {/* 文件面板入口（M3+；ZCode 式排版，2026-09-16 用户裁决）：页头恒可见
+            （不依赖预览是否打开；P3-4b 起窗口卡同享——列表按该窗身份拉取）；
+            开启态高亮 + tooltip 随状态切换 + 再点收回 */}
+          <button
+            type="button"
+            data-testid="file-panel-button"
+            aria-label={i18n.t("mobile.detail.filePanel")}
+            aria-pressed={panelOpen}
+            title={i18n.t(
+              panelOpen ? "mobile.detail.collapseFilePanel" : "mobile.detail.openFilePanel"
+            )}
+            onClick={togglePanel}
+            className={`shrink-0 rounded-full p-1 ${
+              panelOpen
+                ? "bg-[var(--cb)] text-[var(--tx)]"
+                : "text-[var(--mut)] hover:bg-[var(--cb)] dark:hover:bg-[var(--btnp)]"
+            }`}
+          >
+            <PanelLeft size={16} />
+          </button>
+          {/* 字号档位（2026-09-16 用户裁决）：面板按钮旁，作用于正文与预览内容 */}
+          <select
+            data-testid="font-scale-select"
+            aria-label={i18n.t("mobile.detail.fontScale")}
+            title={i18n.t("mobile.detail.fontScale")}
+            value={String(fontScale)}
+            onChange={(e) => setFontScale(Number(e.target.value))}
+            className="shrink-0 rounded-md border border-[var(--cb)] bg-transparent px-1 py-0.5 text-xs text-[var(--mut)]"
+          >
+            {FONT_SCALES.map((v) => (
+              <option key={v} value={String(v)}>
+                {Math.round(v * 100)}%
+              </option>
+            ))}
+          </select>
+          {/* 布局切换器唯一实例已上收顶栏 sheet bar（T1 审查 S5 裁决：预览区 sheet 化后
             顶栏持有唯一切换器/关闭钮，预览页头不再各自挂载） */}
-        <button
-          type="button"
-          data-testid="detail-refresh"
-          aria-label={i18n.t("mobile.detail.refresh")}
-          onClick={retry}
-          className="shrink-0 rounded-full p-1 text-[var(--mut)] hover:bg-[var(--cb)] dark:hover:bg-[var(--btnp)]"
-        >
-          <RotateCw size={15} />
-        </button>
-      </header>
+          <button
+            type="button"
+            data-testid="detail-refresh"
+            aria-label={i18n.t("mobile.detail.refresh")}
+            onClick={retry}
+            className="shrink-0 rounded-full p-1 text-[var(--mut)] hover:bg-[var(--cb)] dark:hover:bg-[var(--btnp)]"
+          >
+            <RotateCw size={15} />
+          </button>
+        </header>
 
-      {/* 预览区（T1 sheet 化）：split/split-h 内联分屏（可拖分隔条）——右/下窗格 =
+        {/* 预览区（T1 sheet 化）：split/split-h 内联分屏（可拖分隔条）——右/下窗格 =
           顶栏 sheet bar + [看板 ┃ 内容] 主从两栏；fullscreen 全屏浮层——顶栏在浮层
           顶部，看板与内容互斥（既有语义保留）。看板二选一：FilePanel（files sheet）/
           SubagentList（subagents sheet）；内容三选一：FilePreview / SubagentDetail /
           空态提示 */}
-      {preview?.mode === "split" || preview?.mode === "split-h" ? (
-        <div
-          ref={splitRef}
-          data-testid="split-container"
-          data-split={preview.mode}
-          className={`flex min-h-0 flex-1 ${preview.mode === "split-h" ? "flex-row" : "flex-col"}`}
-        >
-          {/* 对话列：分屏 = 对话列 + 文件列的并列布局，**对话列须保有完整对话能力**
+        {preview?.mode === "split" || preview?.mode === "split-h" ? (
+          <div
+            ref={splitRef}
+            data-testid="split-container"
+            data-split={preview.mode}
+            className={`flex min-h-0 flex-1 ${preview.mode === "split-h" ? "flex-row" : "flex-col"}`}
+          >
+            {/* 对话列：分屏 = 对话列 + 文件列的并列布局，**对话列须保有完整对话能力**
               （2026-09-19 用户裁决）——审批红卡与发送输入框在本分支同样挂载。
               原实现把两者排除在分屏外（仅正文视图挂载），致分屏看文件时无法发消息、
               看不到待审批红卡；该行为无设计依据、系实现越权，已修。
@@ -3356,17 +3434,88 @@ function SessionDetailContent({
               （输入框贴底，竖屏顺手）；用 CSS order 视觉换位而非调 DOM 顺序——
               DOM/a11y 顺序与 split-h 保持一致（对话优先）。minHeight = 对话列
               最小高度保护（防 composer 压没消息区），与文件栏 maxHeight 同源常量 */}
-          <div
-            className={`flex min-h-0 min-w-0 flex-1 flex-col ${
-              preview.mode === "split" ? "order-3" : ""
-            }`}
-            style={preview.mode === "split" ? { minHeight: SPLIT_CONVERSATION_MIN_PX } : undefined}
-          >
-            {bookmarkBar}
-            {/* Task 7 定位状态条（搜索/命中/未命中/失败；失败可重试、可返回原预览） */}
-            {jumpBanner}
-            {/* 审批/问答/模式三卡 2026-10-04 起停靠在消息区下方（cardDock）——
+            <div
+              className={`flex min-h-0 min-w-0 flex-1 flex-col ${
+                preview.mode === "split" ? "order-3" : ""
+              }`}
+              style={
+                preview.mode === "split" ? { minHeight: SPLIT_CONVERSATION_MIN_PX } : undefined
+              }
+            >
+              {bookmarkBar}
+              {/* Task 7 定位状态条（搜索/命中/未命中/失败；失败可重试、可返回原预览） */}
+              {jumpBanner}
+              {/* 审批/问答/模式三卡 2026-10-04 起停靠在消息区下方（cardDock）——
                 原「消息区上方」挂载位置连同挂载门语义注释一并迁移至 cardDock 定义处 */}
+              <MessageScrollArea
+                fontScale={fontScale}
+                showJump={showJump}
+                showJumpTop={showJumpTop}
+                onScroll={handleAreaScroll}
+                onJump={jumpToLatest}
+                onJumpTop={jumpToTop}
+                ref={messageAreaRef}
+              >
+                {messageArea}
+                {dshQuestionCard}
+              </MessageScrollArea>
+              {cardDock}
+              {composerArea}
+            </div>
+            <SplitHandle
+              orientation={preview.mode === "split-h" ? "horizontal" : "vertical"}
+              ratio={fileRatio}
+              onRatioChange={setFileRatio}
+              containerRef={splitRef}
+              ratioPane={preview.mode === "split" ? "before" : "after"}
+              className={preview.mode === "split" ? "order-2" : ""}
+            />
+            <div
+              data-testid="split-file-pane"
+              className={`shrink-0 overflow-hidden ${preview.mode === "split" ? "order-1" : ""}`}
+              style={
+                preview.mode === "split-h"
+                  ? { width: `${fileRatio * 100}%` }
+                  : {
+                      height: `${fileRatio * 100}%`,
+                      maxHeight: `calc(100% - ${SPLIT_CONVERSATION_MIN_PX}px)`,
+                    }
+              }
+            >
+              <div
+                data-testid="preview-shell"
+                data-sheet={preview.sheet}
+                data-open={preview.open.kind}
+                data-mode={preview.mode}
+                className="flex h-full min-h-0 flex-col"
+              >
+                {/* 顶栏 sheet bar（唯一实例：sheet 钮 + 布局切换器 + 关闭）。
+                布局切换器控制预览窗格的停靠方式（dock 在对话旁 / 全屏覆盖）；
+                窗格内部两个 sheet 均为**两层级导航**（2026-10-09 用户裁决：看板与
+                详情/预览互斥单栏，不做窗格内分屏——46/54 双栏太窄） */}
+                {sheetBar}
+                {/* 两层级导航（两个 sheet 同构）：open=none → 看板（一级）；
+                open 命中 → 详情/预览（二级），页头返回钮回看板 */}
+                {preview.open.kind === "none" ? (
+                  <div data-testid="sheet-board" className="flex min-h-0 min-w-0 flex-1 flex-col">
+                    {sheetBoard}
+                  </div>
+                ) : (
+                  <div data-testid="sheet-content" className="flex min-h-0 min-w-0 flex-1 flex-col">
+                    {sheetContent}
+                  </div>
+                )}
+              </div>
+            </div>
+          </div>
+        ) : (
+          <div className="flex min-h-0 flex-1 flex-col">
+            {bookmarkBar}
+            {/* Task 7 定位状态条（与分屏分支同构） */}
+            {jumpBanner}
+            {/* 审批/问答/模式三卡 2026-10-04 起停靠在消息区下方（cardDock，与分屏
+              分支同构）——原「紧贴 messageArea 上方」的挂载注释（M8 Task 12 红卡
+              刷新机制 / M9R P3 钥匙防线 / 丁T1-T2 挂载门）一并迁移至 cardDock 定义处 */}
             <MessageScrollArea
               fontScale={fontScale}
               showJump={showJump}
@@ -3380,111 +3529,43 @@ function SessionDetailContent({
               {dshQuestionCard}
             </MessageScrollArea>
             {cardDock}
+            {/* 发送输入区（M7 Task 7，W4）：**全布局态挂载**（正文 / split / split-h，
+              2026-09-19 用户裁决）——分屏时对话列同样可发消息；
+              send-info 拉取失败时组件自静默，不影响对话渲染；钥匙口径同上。
+              T7.2：ZCode 会话改挂统一控制面板（composerArea 的选择逻辑见其定义处）；
+              非 ZCode 会话的 composer 不再接收 agentType（ZCode 分支已删除）。 */}
             {composerArea}
           </div>
-          <SplitHandle
-            orientation={preview.mode === "split-h" ? "horizontal" : "vertical"}
-            ratio={fileRatio}
-            onRatioChange={setFileRatio}
-            containerRef={splitRef}
-            ratioPane={preview.mode === "split" ? "before" : "after"}
-            className={preview.mode === "split" ? "order-2" : ""}
-          />
-          <div
-            data-testid="split-file-pane"
-            className={`shrink-0 overflow-hidden ${preview.mode === "split" ? "order-1" : ""}`}
-            style={
-              preview.mode === "split-h"
-                ? { width: `${fileRatio * 100}%` }
-                : {
-                    height: `${fileRatio * 100}%`,
-                    maxHeight: `calc(100% - ${SPLIT_CONVERSATION_MIN_PX}px)`,
-                  }
-            }
-          >
+        )}
+        {/* fullscreen = 全屏浮层（覆盖对话，关闭回到原位——sheet 状态由本组件持有）。
+          顶栏 sheet bar 在浮层顶部（S5 唯一实例在全屏态的可达位）；看板与内容互斥
+          单栏整宽（既有互斥语义保留） */}
+        {preview?.mode === "fullscreen" && (
+          <div className="fixed inset-0 z-50 flex flex-col bg-[var(--cbg)]">
             <div
               data-testid="preview-shell"
               data-sheet={preview.sheet}
               data-open={preview.open.kind}
-              data-mode={preview.mode}
-              className="flex h-full min-h-0 flex-col"
+              data-mode="fullscreen"
+              className="flex min-h-0 flex-1 flex-col"
             >
-              {/* 顶栏 sheet bar（唯一实例：sheet 钮 + 布局切换器 + 关闭）。
-                布局切换器控制预览窗格的停靠方式（dock 在对话旁 / 全屏覆盖）；
-                窗格内部两个 sheet 均为**两层级导航**（2026-10-09 用户裁决：看板与
-                详情/预览互斥单栏，不做窗格内分屏——46/54 双栏太窄） */}
               {sheetBar}
-              {/* 两层级导航（两个 sheet 同构）：open=none → 看板（一级）；
-                open 命中 → 详情/预览（二级），页头返回钮回看板 */}
               {preview.open.kind === "none" ? (
-                <div data-testid="sheet-board" className="flex min-h-0 min-w-0 flex-1 flex-col">
+                <div
+                  data-testid="sheet-board"
+                  className="flex min-h-0 flex-1 flex-col overflow-hidden"
+                >
                   {sheetBoard}
                 </div>
               ) : (
-                <div data-testid="sheet-content" className="flex min-h-0 min-w-0 flex-1 flex-col">
+                <div data-testid="sheet-content" className="min-h-0 min-w-0 flex-1">
                   {sheetContent}
                 </div>
               )}
             </div>
           </div>
-        </div>
-      ) : (
-        <div className="flex min-h-0 flex-1 flex-col">
-          {bookmarkBar}
-          {/* Task 7 定位状态条（与分屏分支同构） */}
-          {jumpBanner}
-          {/* 审批/问答/模式三卡 2026-10-04 起停靠在消息区下方（cardDock，与分屏
-              分支同构）——原「紧贴 messageArea 上方」的挂载注释（M8 Task 12 红卡
-              刷新机制 / M9R P3 钥匙防线 / 丁T1-T2 挂载门）一并迁移至 cardDock 定义处 */}
-          <MessageScrollArea
-            fontScale={fontScale}
-            showJump={showJump}
-            showJumpTop={showJumpTop}
-            onScroll={handleAreaScroll}
-            onJump={jumpToLatest}
-            onJumpTop={jumpToTop}
-            ref={messageAreaRef}
-          >
-            {messageArea}
-            {dshQuestionCard}
-          </MessageScrollArea>
-          {cardDock}
-          {/* 发送输入区（M7 Task 7，W4）：**全布局态挂载**（正文 / split / split-h，
-              2026-09-19 用户裁决）——分屏时对话列同样可发消息；
-              send-info 拉取失败时组件自静默，不影响对话渲染；钥匙口径同上。
-              T7.2：ZCode 会话改挂统一控制面板（composerArea 的选择逻辑见其定义处）；
-              非 ZCode 会话的 composer 不再接收 agentType（ZCode 分支已删除）。 */}
-          {composerArea}
-        </div>
-      )}
-      {/* fullscreen = 全屏浮层（覆盖对话，关闭回到原位——sheet 状态由本组件持有）。
-          顶栏 sheet bar 在浮层顶部（S5 唯一实例在全屏态的可达位）；看板与内容互斥
-          单栏整宽（既有互斥语义保留） */}
-      {preview?.mode === "fullscreen" && (
-        <div className="fixed inset-0 z-50 flex flex-col bg-[var(--cbg)]">
-          <div
-            data-testid="preview-shell"
-            data-sheet={preview.sheet}
-            data-open={preview.open.kind}
-            data-mode="fullscreen"
-            className="flex min-h-0 flex-1 flex-col"
-          >
-            {sheetBar}
-            {preview.open.kind === "none" ? (
-              <div
-                data-testid="sheet-board"
-                className="flex min-h-0 flex-1 flex-col overflow-hidden"
-              >
-                {sheetBoard}
-              </div>
-            ) : (
-              <div data-testid="sheet-content" className="min-h-0 min-w-0 flex-1">
-                {sheetContent}
-              </div>
-            )}
-          </div>
-        </div>
-      )}
-    </div>
+        )}
+      </div>
+    </OpenCodeWindowDetachedContext.Provider>
   );
 }

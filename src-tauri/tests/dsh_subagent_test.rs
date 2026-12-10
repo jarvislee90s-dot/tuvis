@@ -406,6 +406,7 @@ pub mod source_contracts {
                 ),
             ),
             session_source: Box::new(empty_sessions),
+            board_snapshot_source: None,
             fresh_session_source: Box::new(empty_sessions),
             pairing_counter: Box::new(Vec::new),
             board_hidden_ids: Box::new(Vec::new),

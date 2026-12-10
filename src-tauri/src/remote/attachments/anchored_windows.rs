@@ -1,7 +1,6 @@
-use std::fs::{File, OpenOptions};
+use std::fs::File;
 use std::io::{self, ErrorKind};
 use std::mem::{offset_of, size_of};
-use std::os::windows::fs::OpenOptionsExt;
 use std::os::windows::io::{AsRawHandle, FromRawHandle};
 use std::path::Path;
 
@@ -18,20 +17,19 @@ use windows::Win32::Foundation::{
 use windows::Win32::Storage::FileSystem::{
     FileDispositionInfo, GetFileInformationByHandle, SetFileInformationByHandle,
     BY_HANDLE_FILE_INFORMATION, DELETE, FILE_ACCESS_RIGHTS, FILE_ATTRIBUTE_NORMAL,
-    FILE_ATTRIBUTE_REPARSE_POINT, FILE_DISPOSITION_INFO, FILE_FLAG_BACKUP_SEMANTICS,
-    FILE_FLAG_OPEN_REPARSE_POINT, FILE_GENERIC_WRITE, FILE_READ_ATTRIBUTES, FILE_SHARE_READ,
-    FILE_SHARE_WRITE, FILE_TRAVERSE, SYNCHRONIZE,
+    FILE_ATTRIBUTE_REPARSE_POINT, FILE_DISPOSITION_INFO, FILE_GENERIC_WRITE, FILE_READ_ATTRIBUTES,
+    FILE_READ_DATA, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_TRAVERSE, SYNCHRONIZE,
 };
 use windows::Win32::System::IO::IO_STATUS_BLOCK;
 
+/// 打开并锚定项目根目录句柄；打开时即从**同一句柄**提取并校验
+/// `(root_volume_serial, root_file_id)`（重解析点与非零物理身份由
+/// [`super::super::open_project_root`] 统一判定）。
+///
+/// 根身份由签发/消费两侧共用同一提取入口：上传签发把它写入授权对象身份，
+/// 消费前以同一入口重新打开项目根复核根未被卷挂载/目录替换。
 pub(super) fn open_root(path: &Path) -> io::Result<File> {
-    let file = OpenOptions::new()
-        .access_mode((FILE_TRAVERSE | FILE_READ_ATTRIBUTES | SYNCHRONIZE).0)
-        .share_mode((FILE_SHARE_READ | FILE_SHARE_WRITE).0)
-        .custom_flags((FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT).0)
-        .open(path)?;
-    information(&file)?;
-    Ok(file)
+    Ok(super::super::open_project_root(path)?.0)
 }
 
 pub(super) fn open_dir(parent: &File, name: &str, create: bool) -> io::Result<File> {
@@ -57,12 +55,14 @@ pub(super) fn same_file(left: &File, right: &File) -> io::Result<bool> {
 }
 
 pub(super) fn create_staged(parent: &File, name: &str) -> io::Result<File> {
+    // FILE_READ_DATA：发布后句柄即正式副本，原生逐窗签发在**同一句柄**上回读
+    // 核验（身份 + 内容）并按句柄回滚删除，不按路径重开。
     open_relative(
         parent,
         name,
         false,
         true,
-        FILE_GENERIC_WRITE | FILE_READ_ATTRIBUTES | DELETE | SYNCHRONIZE,
+        FILE_GENERIC_WRITE | FILE_READ_DATA | FILE_READ_ATTRIBUTES | DELETE | SYNCHRONIZE,
     )
 }
 

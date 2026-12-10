@@ -685,6 +685,10 @@ mod winpipe_impl;
 #[cfg(windows)]
 pub use winpipe_impl::WinPipeListener;
 
+#[cfg(all(test, windows))]
+#[path = "local_ipc/winpipe_bind_plan_tests.rs"]
+mod winpipe_bind_plan_tests;
+
 /// 生产监听端工厂（按平台选择；测试不经此处）。
 pub fn production_listener(state_dir: std::path::PathBuf) -> Box<dyn IpcListener> {
     production_listener_named(state_dir, None)

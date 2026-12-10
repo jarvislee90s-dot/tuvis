@@ -46,16 +46,19 @@ use once_cell::sync::Lazy;
 use windows::core::Error as WinError;
 use windows::core::HRESULT;
 use windows::Win32::Foundation::{
-    CloseHandle, ERROR_INSUFFICIENT_BUFFER, GENERIC_READ, GENERIC_WRITE, HANDLE,
+    CloseHandle, ERROR_INSUFFICIENT_BUFFER, FILETIME, GENERIC_READ, GENERIC_WRITE, HANDLE,
 };
 use windows::Win32::Storage::FileSystem::{
     CreateFileW, FILE_FLAGS_AND_ATTRIBUTES, FILE_SHARE_MODE, FILE_SHARE_READ, FILE_SHARE_WRITE,
     OPEN_EXISTING,
 };
 use windows::Win32::System::Console::{
-    AttachConsole, FreeConsole, GetConsoleScreenBufferInfo, GetNumberOfConsoleInputEvents,
-    ReadConsoleOutputAttribute, ReadConsoleOutputCharacterW, WriteConsoleInputW,
-    CONSOLE_SCREEN_BUFFER_INFO, COORD, INPUT_RECORD, KEY_EVENT,
+    AttachConsole, FreeConsole, GetConsoleProcessList, GetConsoleScreenBufferInfo,
+    GetNumberOfConsoleInputEvents, ReadConsoleOutputAttribute, ReadConsoleOutputCharacterW,
+    WriteConsoleInputW, CONSOLE_SCREEN_BUFFER_INFO, COORD, INPUT_RECORD, KEY_EVENT,
+};
+use windows::Win32::System::Threading::{
+    GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{MapVirtualKeyW, VkKeyScanW, MAPVK_VK_TO_VSC};
 
@@ -213,6 +216,168 @@ fn attach(pid: u32) -> Result<(), u32> {
         return Err(e.code().0 as u32);
     }
     Ok(())
+}
+
+/// 严格 PID 注入骨架的**同控制台成员复核**（阻断①的「实际发键验证」落点）：
+/// 附加后读 `GetConsoleProcessList`，要求列表含目标 pid 且**不含本进程**（附加后
+/// 本进程也会在列表里，值 = 调用方自身，允许）——更关键的是：确认我们读/写的
+/// 控制台**确实属于目标进程所在的那个控制台**，而不是意外附加到别处。
+/// 语义边界：`GetConsoleProcessList` 返回的是**当前附加控制台**的进程集合；调用方
+/// 已在 `attach(pid)` 成功之后才调用，故列表必然含 pid。真正要防的是「pid 是宿主
+/// （cmd/conhost）而不是 TUI 本体」——那需要一条**独立于当前附加态**的成员判定，
+/// 因此本函数额外接受 `expected_tui_pid` 之外的第二个 pid（宿主 pid）：
+/// 若 `session_pid == host_pid`（调用方判定目标是宿主而非 TUI），直接返回 false。
+///
+/// 生产消费：共享新建在 tracked 路径上**先 attach 再复核**，复核失败即零写入。
+pub(crate) fn console_contains_pid(session_pid: u32, host_pid: Option<u32>) -> (bool, Vec<u32>) {
+    let mut members = [0u32; 64];
+    // SAFETY: FFI 调用；members 为本函数栈上缓冲，长度即容量。
+    let count = unsafe { GetConsoleProcessList(&mut members) } as usize;
+    let list: Vec<u32> = members[..count.min(members.len())].to_vec();
+    let same_as_host =
+        host_pid.is_some_and(|host| list.contains(&host) && !list.contains(&session_pid));
+    (list.contains(&session_pid) && !same_as_host, list)
+}
+
+/// **严格 PID 注入骨架**（共享新建首句，2026-12-09 规格复审阻断①）：只附加
+/// `pid` 本体——**不做祖先回退**。语义与 [`inject_via`] 的唯一区别就是
+/// [`resolve_target`] 那一层：共享新建的「本请求新窗」在不成立时必须**失败**，
+/// 绝不能把首句写进宿主（cmd/conhost）的祖先控制台（那可能是另一个用户窗口）。
+/// 附加失败 → 结构化 `INJECT_STRICT_ATTACH_FAILED`，零写入。
+///
+/// **代际钉住（2026-12-09 二轮复审）**：调用方在入锁前做过的 `confirm_target`
+/// 只管到那一刻；等 [`CONSOLE_OP`] 锁期间目标可能退出且 PID 被复用。因此本骨架
+/// 在同临界区内：`OpenProcess` 持有候选句柄 → `GetProcessTimes` 比对期望的 OS
+/// 创建毫秒并检查未退出 → `AttachConsole` → 成员复核，全程持句柄（防退出后被
+/// 复用/句柄回收）；任一环节不符即结构化失败、零写入。
+/// **锁纪律同 [`inject_via`]**：调用方须已持 [`CONSOLE_OP`] 锁（本函数无锁内部版）。
+fn inject_via_strict<T>(
+    pid: u32,
+    expected_creation_filetime: u64,
+    write: impl FnOnce(HANDLE) -> Result<T, String>,
+) -> Result<T, String> {
+    let (_guard, _process) = attach_strict(pid, expected_creation_filetime)?;
+    // SAFETY: FFI 调用；句柄生命周期收敛于本函数（下方无条件 CloseHandle）
+    let handle = unsafe { open_conin() }?;
+    let result = write(handle);
+    // SAFETY: FFI 调用；handle 为本函数刚打开的内核句柄
+    unsafe {
+        let _ = CloseHandle(handle);
+    }
+    result
+    // _process 在此 Drop → CloseHandle；_guard 随后 Drop → FreeConsole 复位（无论成败）
+}
+
+/// **严格 PID 屏读骨架**（2026-12-09 复审修正）：与 [`inject_via_strict`] 同一
+/// 「只附加目标本体、代际钉住、成员复核、不落祖先」纪律，但打开的是**屏幕缓冲
+/// `CONOUT$`**——`CONIN$`（输入缓冲）交给 `GetConsoleScreenBufferInfo` /
+/// `ReadConsoleOutputCharacterW` 必读失败。锁纪律同 [`inject_via_strict`]：
+/// 调用方须已持 [`CONSOLE_OP`] 锁。
+fn read_via_strict<T>(
+    pid: u32,
+    expected_creation_filetime: u64,
+    read: impl FnOnce(HANDLE) -> Result<T, String>,
+) -> Result<T, String> {
+    let (_guard, _process) = attach_strict(pid, expected_creation_filetime)?;
+    // SAFETY: FFI 调用；句柄生命周期收敛于本函数（下方无条件 CloseHandle）
+    let handle = unsafe { open_conout() }?;
+    let result = read(handle);
+    // SAFETY: FFI 调用；handle 为本函数刚打开的内核句柄
+    unsafe {
+        let _ = CloseHandle(handle);
+    }
+    result
+    // _process 在此 Drop → CloseHandle；_guard 随后 Drop → FreeConsole 复位（无论成败）
+}
+
+/// 进程句柄的 RAII 收尾（严格路径**全程持有**：句柄在，PID 即便被系统复用，
+/// 本句柄仍绑定原进程，可据其退出态/创建代际拒绝误附加）。
+struct ProcessHandle(HANDLE);
+impl Drop for ProcessHandle {
+    fn drop(&mut self) {
+        // SAFETY: FFI 调用；句柄由本结构独占拥有
+        unsafe {
+            let _ = CloseHandle(self.0);
+        }
+    }
+}
+
+/// 读取已持有进程句柄的原始 FILETIME 与退出态：`Ok(created)` = 仍在运行
+/// 且创建时刻可读；`Err` = 已退出/读不到（不可证）。
+fn pinned_creation_filetime(handle: HANDLE) -> Result<u64, String> {
+    let mut creation = FILETIME::default();
+    let mut exit = FILETIME::default();
+    let mut kernel = FILETIME::default();
+    let mut user = FILETIME::default();
+    // SAFETY: FFI 调用；四个 FILETIME 均为本函数栈上缓冲，handle 由调用方持有
+    unsafe { GetProcessTimes(handle, &mut creation, &mut exit, &mut kernel, &mut user) }.map_err(
+        |e| {
+            format!(
+                "INJECT_STRICT_PROCESS_GONE: 读取目标进程时间信息失败（0x{:08X}），进程可能已退出",
+                e.code().0 as u32
+            )
+        },
+    )?;
+    // exit 非零 = 进程已退出（即便句柄仍可查询）；退出后被复用的 PID 绝不算「同代」
+    if exit.dwHighDateTime != 0 || exit.dwLowDateTime != 0 {
+        return Err("INJECT_STRICT_PROCESS_GONE: 目标进程已退出，拒绝附加（零写入）".to_string());
+    }
+    let raw = (u64::from(creation.dwHighDateTime) << 32) | u64::from(creation.dwLowDateTime);
+    if raw == 0 {
+        return Err(
+            "INJECT_STRICT_PROCESS_GONE: 目标进程创建时刻不可解析，拒绝附加（零写入）".to_string(),
+        );
+    }
+    Ok(raw)
+}
+
+/// 严格附加（注入/屏读共用前缀）：在**同一临界区**内完成
+/// `OpenProcess`（持句柄）→ 创建代际比对（原始 FILETIME，调用方已核验的目标代际）
+/// → `attach(pid)`（不做祖先回退）→ 附加后成员复核。
+///
+/// 顺序不可换：句柄先于 `AttachConsole` 打开，保证「核验的那个进程」= 「附加的
+/// 那个进程」；等锁期间目标退 + PID 复用 → 句柄指向新进程、代际不符 → 直接
+/// 失败，零附加零写入。返回 `(AttachGuard, ProcessHandle)`，读/写全程持有。
+/// **锁纪律同 [`inject_via_strict`]**：调用方须已持 [`CONSOLE_OP`] 锁。
+fn attach_strict(
+    pid: u32,
+    expected_creation_filetime: u64,
+) -> Result<(AttachGuard, ProcessHandle), String> {
+    // SAFETY: FFI 调用；成功返回本进程拥有的句柄，由 ProcessHandle 兜底 CloseHandle
+    let process =
+        unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }.map_err(|e| {
+            format!(
+                "INJECT_STRICT_PROCESS_GONE: 打开 pid={pid} 失败（0x{:08X}），目标可能已退出",
+                e.code().0 as u32
+            )
+        })?;
+    let process = ProcessHandle(process);
+    let created = pinned_creation_filetime(process.0)?;
+    if created != expected_creation_filetime {
+        return Err(format!(
+            "INJECT_STRICT_GENERATION_MISMATCH: pid={pid} 的创建代际 {created} ≠ 已核验目标 {expected_creation_filetime}（等锁期间目标已退出且 PID 被复用），拒绝附加（零写入）"
+        ));
+    }
+    attach(pid).map_err(|code| {
+        format!("INJECT_STRICT_ATTACH_FAILED: 附加 pid={pid} 的控制台失败（0x{code:08X}）；严格派发不做祖先回退")
+    })?;
+    let guard = AttachGuard;
+    // 附加后成员复核：当前控制台必须含目标 pid（attach 成功已保证，这里是显式
+    // 证据落点——附加态被并发抢走/pid 已换代时列表会缺目标，宁可失败不操作）。
+    let (member_ok, members) = console_contains_pid(pid, None);
+    if !member_ok {
+        return Err(format!(
+            "INJECT_STRICT_CONSOLE_MISMATCH: 附加后的控制台成员不含 pid={pid}（成员：{members:?}），拒绝操作"
+        ));
+    }
+    // 附加后再次确认进程未退出（成员复核与附加之间仍有窗口）
+    let created_after = pinned_creation_filetime(process.0)?;
+    if created_after != expected_creation_filetime {
+        return Err(format!(
+            "INJECT_STRICT_GENERATION_MISMATCH: 附加后 pid={pid} 的创建代际 {created_after} ≠ 已核验目标 {expected_creation_filetime}，拒绝操作（零写入）"
+        ));
+    }
+    Ok((guard, process))
 }
 
 /// 打开目标控制台输入缓冲（`CONIN$`）。M6 修正：不能用 `GetStdHandle`
@@ -393,6 +558,16 @@ fn paced_write(
     backpressure: bool,
     deadline: Instant,
 ) -> Result<PacedOutcome, String> {
+    paced_write_guarded(handle, records, backpressure, deadline, None)
+}
+
+fn paced_write_guarded(
+    handle: HANDLE,
+    records: &[KeyRecordSpec],
+    backpressure: bool,
+    deadline: Instant,
+    before_first_write: Option<&dyn Fn() -> Result<(), String>>,
+) -> Result<PacedOutcome, String> {
     let chunk_events = families::CHUNK_CHARS * 2; // 80 字符 = 160 事件（§8.1）
     let mut sent = 0usize; // 已实写事件数（部分写续写的游标）
     let mut watch = OccWatch::new();
@@ -404,6 +579,12 @@ fn paced_write(
         let end = (sent + chunk_events).min(records.len());
         let chunk: Vec<FlatKeyRecord> =
             records[sent..end].iter().map(FlatKeyRecord::from).collect();
+        // 尚未写入任何回车事件时，每次重试都重新确认目标；部分写后只续余事件。
+        if sent == 0 {
+            if let Some(check) = before_first_write {
+                check()?;
+            }
+        }
         match unsafe { write_chunk(handle, &chunk) } {
             Ok(written) if written as usize >= chunk.len() => {
                 sent = end;
@@ -618,6 +799,78 @@ pub fn inject_key_spec(pid: u32, key: &str, spec: &FamilySpec) -> Result<(), Str
     })
 }
 
+/// 当前 Unix epoch 毫秒（严格首句的提交起点采样）。
+fn unix_epoch_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}
+
+/// 严格 PID 文本注入（「打字 + 回车」）：正文/回车构造与 [`inject_text_spec`]
+/// **完全同源**（同一 `text_records`/`enter_records`/背压/预算），唯一差别是
+/// [`inject_via_strict`]（附加失败即失败，不落祖先）。消费方 = 共享新建管线经
+/// `CreateTaskHub.inject_strict_text` 缝注入**本次新窗**首句。
+///
+/// **返回值 = 提交回车写入前的 epoch 毫秒**（2026-12-09 证据修正）：发包起点必须
+/// 取在「正文已写入、提交 Enter 尚未发出」的时刻——取在入缝之前会把等锁/附加/
+/// 正文写入的耗时算进去，可能下界到早于本次派发的桌面旧消息。只有正文与 Enter
+/// 都写成功才返回该值；任一失败即 Err（不回传时间戳）。
+pub fn inject_text_spec_strict(
+    pid: u32,
+    expected_creation_filetime: u64,
+    text: &str,
+    spec: &FamilySpec,
+    before_submit: &dyn Fn() -> Result<(), String>,
+) -> Result<i64, String> {
+    let _lock = CONSOLE_OP.lock().unwrap_or_else(|e| e.into_inner());
+    let chars = text.chars().count();
+    let bp = families::use_backpressure(spec, chars);
+    let deadline = Instant::now() + Duration::from_millis(families::inject_budget_ms(spec, chars));
+    let layout = WinKeyLayout;
+    let body = text_records(text, &layout);
+    let enter = enter_records(&layout);
+    inject_via_strict(pid, expected_creation_filetime, move |handle| {
+        paced_write(handle, &body, bp, deadline).map_err(|e| format!("{e}{PARTIAL_WARN}"))?;
+        sleep(Duration::from_millis(families::SUBMIT_DELAY_MS));
+        // 回调不得屏读或重入 CONSOLE_OP；零写重试时重新核验。
+        let submit_at_ms = std::cell::Cell::new(0);
+        let checked_submit = || {
+            before_submit()?;
+            submit_at_ms.set(unix_epoch_ms());
+            Ok(())
+        };
+        paced_write_guarded(handle, &enter, false, deadline, Some(&checked_submit))
+            .map_err(|e| format!("{e}{PARTIAL_WARN}"))?;
+        let submit_at_ms = submit_at_ms.get();
+        Ok(submit_at_ms)
+    })
+}
+
+/// 严格 PID 单键注入：键域/黑名单/族形态与 [`inject_key_spec`] 同源，附加失败
+/// 即失败（不落祖先）。消费方 = 共享新建管线经 `CreateTaskHub.inject_strict_key`。
+pub fn inject_key_spec_strict(
+    pid: u32,
+    expected_creation_filetime: u64,
+    key: &str,
+    spec: &FamilySpec,
+) -> Result<(), String> {
+    if let Some(reason) = super::engine::forbidden_key_reason(key) {
+        return Err(reason);
+    }
+    let Some(records) = key_records_for(key, spec) else {
+        return Err(format!(
+            "INJECT_BAD_KEY: 不支持的按键：{key}（域：enter/esc/tab/backspace/space/shift+tab/单字符字母数字/方向键）"
+        ));
+    };
+    let _lock = CONSOLE_OP.lock().unwrap_or_else(|e| e.into_inner());
+    let deadline = Instant::now() + Duration::from_millis(families::BASE_BUDGET_MS);
+    inject_via_strict(pid, expected_creation_filetime, move |handle| {
+        paced_write(handle, &records, false, deadline)?;
+        Ok(())
+    })
+}
+
 /// 批量退格（2026-10-04 计划反馈通道）：`count` 个 VK_BACK 成对事件按小步进批量
 /// 写入。退格是**纯删除键、无逐键重绘耦合**——不等 SUBMIT_DELAY（探测定案
 /// 2026-10-04 §S4：claude 2.1.287 composer 上批量 backspace×30 全清实证，日志
@@ -718,6 +971,18 @@ fn read_tail_chars(handle: HANDLE, n: usize) -> Result<String, String> {
 /// [`read_via`]（读侧临界区骨架）。
 pub(crate) fn read_screen_window(pid: u32) -> Result<Vec<String>, String> {
     read_via(pid, read_window_lines)
+}
+
+/// **严格 PID 屏读**（共享新建 tracked 路径，2026-12-09 复审）：附加目标本体，
+/// **不做祖先回退**——读不到目标控制台即 Err（调用方按未识别轮计，绝不读宿主
+/// 祖先屏当证据）。解析/行格式与 [`read_screen_window`] 完全同源（同一
+/// [`read_window_lines`] 实现体）。
+pub(crate) fn read_screen_window_strict(
+    pid: u32,
+    expected_creation_filetime: u64,
+) -> Result<Vec<String>, String> {
+    let _lock = CONSOLE_OP.lock().unwrap_or_else(|e| e.into_inner());
+    read_via_strict(pid, expected_creation_filetime, read_window_lines)
 }
 
 /// 可见窗口逐行读取实现体（[`read_screen_window`] 已开 CONOUT$ 句柄）。

@@ -75,6 +75,11 @@ pub mod codes {
     /// 401：凭据代际已消失。作废连接，由调用方安排下一次只读重新发现。
     /// **永不**因此重放写。
     pub const OC_UNAUTHORIZED: &str = "OC_UNAUTHORIZED";
+    /// 最终只读交付暂时拿不到锁。它不表示撤权或代际变化。
+    pub const OC_READ_BUSY: &str = "OC_READ_BUSY";
+    /// 本代首次持久写/最终交付的 owner+ready 单终验锁尚未接通：Windows 原生业务写
+    /// 必须 fail closed（只读与离线本地队列控制不受影响）。
+    pub const OC_OWNERSHIP_ARBITRATION_UNAVAILABLE: &str = "OC_OWNERSHIP_ARBITRATION_UNAVAILABLE";
     /// 读调用收到非 2xx：该响应内容不可作为证据。
     pub const OC_HTTP_STATUS: &str = "OC_HTTP_STATUS";
     /// 命令携带的绑定令牌与**当前投影**不符（换代际/换会话/换目录），或答案/审批携带的
@@ -227,6 +232,7 @@ impl std::fmt::Debug for ServiceDescriptor {
 #[serde(rename_all = "snake_case")]
 pub enum NativeOperationId {
     ReadMessages,
+    ReadAgents,
     Send,
     ReadInbox,
     Retract,
@@ -243,8 +249,9 @@ pub enum NativeOperationId {
 
 impl NativeOperationId {
     /// 全部操作键（稳定顺序 = 声明顺序，供能力表遍历与测试穷举）。
-    pub const ALL: [Self; 12] = [
+    pub const ALL: [Self; 13] = [
         Self::ReadMessages,
+        Self::ReadAgents,
         Self::Send,
         Self::ReadInbox,
         Self::Retract,
@@ -262,6 +269,7 @@ impl NativeOperationId {
     pub fn as_str(self) -> &'static str {
         match self {
             Self::ReadMessages => "read_messages",
+            Self::ReadAgents => "read_agents",
             Self::Send => "send",
             Self::ReadInbox => "read_inbox",
             Self::Retract => "retract",
@@ -288,6 +296,19 @@ pub struct OperationAvailability {
 
 /// 逐操作能力表（缺键 = 未判定，调用方按不可用处理）。
 pub type Capabilities = BTreeMap<NativeOperationId, OperationAvailability>;
+
+/// 各只读入口的适用性；与原生写能力分别声明。
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NativeReadCapabilities {
+    pub read_agents: bool,
+    pub read_action_list: bool,
+    pub read_outbox: bool,
+    pub verify_action: bool,
+    pub confirm_unknown: bool,
+    pub reselect: bool,
+    pub reconnect_command: bool,
+}
 
 /// 手机可见的原生视图：不透传服务认证、raw permissions、任意 metadata。
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -331,8 +352,20 @@ pub struct PublicNativeView {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub partial_reason: Option<String>,
     pub capabilities: Capabilities,
+    pub read_capabilities: NativeReadCapabilities,
     pub messages: Vec<SessionMessage>,
     pub pending: Vec<PendingView>,
+    /// `Some(code)` = **本次待处理列表读取失败**，正文与工具结果仍可信。
+    ///
+    /// 前端必须把待处理区域标为「暂不可用 / 待重试」：既不能显示成「没有待处理」，
+    /// 也不能把失败当成已处理或已取消。`None` = 列表读取正常（此时 `pending` 的
+    /// 内容才是可用的正/负面证据）。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pending_unavailable: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub forms_unavailable: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub permissions_unavailable: Option<String>,
     pub inbox: Vec<InboxView>,
     pub runtime_state: String,
     /// Session.Info.permissions 的原始规则；**不是**合并后的最终有效权限。
@@ -409,6 +442,17 @@ pub enum PendingView {
         /// 本端实际放行的决定词（只可能来自 once/reject）。
         decisions: Vec<String>,
         context_token: String,
+        /// 原生审批项声明的**永久规则模式**（`data.save` 的字符串数组）。
+        ///
+        /// 「永久允许」真正落盘的是模式（如 `cat *`），不是本次请求的 `resources`
+        /// （如 `cat a.txt`）；本字段是给前端的只读契约（wire 词 `savePatterns`），
+        /// 让前端能在卡片上区分「本次资源」与「永久的模式」。条目缺失/非字符串被
+        /// 忽略，空数组表示原生没有声明任何可保存模式（不代表放行 always）。
+        ///
+        /// 注意：本枚举的 `rename_all` 只作用于**变体名**，字段名不会被改写成
+        /// camelCase（与 `context_token` 同源）——因此这里显式声明 wire 名。
+        #[serde(rename = "savePatterns")]
+        save_patterns: Vec<String>,
     },
     Form {
         id: String,

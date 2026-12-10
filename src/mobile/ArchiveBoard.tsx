@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import i18n from "@/i18n";
 import {
   deleteArchivedSession,
@@ -47,12 +47,21 @@ export default function ArchiveBoard({
   // 相对时长基准时钟（react-hooks/purity 禁渲染期调 Date.now，同 Board 惯例）：
   // 挂载时取一次快照。历史页是死数据静态页（页内不轮询），时长冻结在进页时刻即可
   const [now] = useState(() => Date.now());
+  const loadGeneration = useRef(0);
+  useEffect(
+    () => () => {
+      loadGeneration.current += 1;
+    },
+    []
+  );
 
   const load = useCallback(
     async (d: Days) => {
+      const generation = ++loadGeneration.current;
       setError(false);
       try {
         const p = await fetchArchivedSessions(d);
+        if (generation !== loadGeneration.current) return;
         if (p === null) {
           // 403：配对态在本页过期 → 透传 App 回配对页（评审 Minor：原静默吞掉，
           // 用户停在历史页假活状态）
@@ -61,7 +70,7 @@ export default function ArchiveBoard({
         }
         setData(p);
       } catch {
-        setError(true);
+        if (generation === loadGeneration.current) setError(true);
       }
     },
     [onUnpaired]

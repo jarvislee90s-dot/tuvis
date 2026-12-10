@@ -6,6 +6,7 @@ import {
   ApiError,
   deleteArchivedSession,
   fetchSessionMessages,
+  fetchSessionOpenStatus,
   sessionOpen,
   unhideSession,
   type ArchivedSession,
@@ -49,7 +50,7 @@ export default function ArchiveDetail({
 }: {
   session: ArchivedSession;
   onBack: () => void;
-  onActivated: () => void;
+  onActivated: (target?: { sessionId: string; windowIdentity: string }) => void;
 }) {
   const [messages, setMessages] = useState<SessionMessage[] | null>(null);
   const [truncated, setTruncated] = useState(false);
@@ -60,6 +61,18 @@ export default function ArchiveDetail({
   // F4 项 4A：待确认态（回执=真实窗口观察——电脑侧已出手但窗口未核实，不冒充
   // 成功）。按钮态随 pending：再次点击 = 复查观察（命中即核销）；放弃入口显式清态。
   const [restorePending, setRestorePending] = useState(false);
+  const [legacyRestorePending, setLegacyRestorePending] = useState(false);
+  const attemptRef = useRef<string | null>(null);
+  const statusAbortRef = useRef<AbortController | null>(null);
+  const openGenerationRef = useRef(0);
+  useEffect(
+    () => () => {
+      openGenerationRef.current++;
+      statusAbortRef.current?.abort();
+      attemptRef.current = null;
+    },
+    [session.sessionId, session.agentType]
+  );
   const [openError, setOpenError] = useState<string | null>(null);
   const [confirmRemove, setConfirmRemove] = useState(false);
   // 移除失败行内反馈（终审 Finding 3：Promise 拒绝无 .catch → 按钮无反应 +
@@ -210,12 +223,92 @@ export default function ArchiveDetail({
     el.scrollTop = el.scrollHeight;
   }, [messages]);
 
+  const checkRestore = async (attempt: string) => {
+    statusAbortRef.current?.abort();
+    const controller = new AbortController();
+    statusAbortRef.current = controller;
+    for (let i = 0; i < 10 && !controller.signal.aborted; i++) {
+      const request = new AbortController();
+      const abortRequest = () => request.abort();
+      controller.signal.addEventListener("abort", abortRequest, { once: true });
+      const timeout = setTimeout(abortRequest, 3000);
+      try {
+        const status = await fetchSessionOpenStatus(session.sessionId, attempt, request.signal);
+        if (controller.signal.aborted || attemptRef.current !== attempt) return;
+        if (
+          status.status === "confirmed" &&
+          status.restoreAttemptId === attempt &&
+          status.windowIdentity
+        ) {
+          attemptRef.current = null;
+          setRestorePending(false);
+          onActivated({ sessionId: session.sessionId, windowIdentity: status.windowIdentity });
+          return;
+        }
+      } catch {
+        if (controller.signal.aborted) return;
+      } finally {
+        clearTimeout(timeout);
+        controller.signal.removeEventListener("abort", abortRequest);
+      }
+      await new Promise<void>((resolve) => {
+        const timer = setTimeout(resolve, 1000);
+        controller.signal.addEventListener(
+          "abort",
+          () => {
+            clearTimeout(timer);
+            resolve();
+          },
+          { once: true }
+        );
+      });
+    }
+  };
+
   const handleOpen = async () => {
+    if (attemptRef.current) {
+      void checkRestore(attemptRef.current);
+      return;
+    }
     setOpening(true);
     setOpenError(null);
+    const generation = ++openGenerationRef.current;
+    const attempt =
+      session.agentType === "opencode"
+        ? Array.from(crypto.getRandomValues(new Uint8Array(16)), (byte) =>
+            byte.toString(16).padStart(2, "0")
+          ).join("")
+        : undefined;
+    if (attempt) {
+      attemptRef.current = attempt;
+      setLegacyRestorePending(false);
+    }
+    const request = attempt ? new AbortController() : undefined;
+    const timeout = request ? setTimeout(() => request.abort(), 15000) : undefined;
     try {
-      const r = await sessionOpen(session.sessionId);
+      const r = await sessionOpen(session.sessionId, {
+        agentType: session.agentType,
+        restoreAttemptId: attempt,
+        signal: request?.signal,
+      });
+      if (generation !== openGenerationRef.current) return;
       if (r.status === "opening") {
+        if (attempt && r.restoreAttemptId === attempt) {
+          if (r.windowIdentity) {
+            attemptRef.current = null;
+            onActivated({ sessionId: session.sessionId, windowIdentity: r.windowIdentity });
+          } else {
+            setRestorePending(true);
+            void checkRestore(attempt);
+          }
+          return;
+        }
+        if (attempt && r.restoreAttemptId !== undefined) {
+          setRestorePending(true);
+          void checkRestore(attempt);
+          return;
+        }
+        attemptRef.current = null;
         // T3 未信任预检（评审修复：移动端用户可见承载）：电脑侧命中未信任目录——
         // claude 将弹终端信任提示，手机注入答不了，须人工去主机应答否则会话挂起。
         // 文案与 Rust TRUST_PROMPT_REMINDER 同义（M5 双语键）
@@ -227,6 +320,9 @@ export default function ArchiveDetail({
         return;
       }
       if (r.status === "pending") {
+        if (attempt && r.restoreAttemptId === attempt) void checkRestore(attempt);
+        else if (r.restoreAttemptId === undefined) attemptRef.current = null;
+        setLegacyRestorePending(attemptRef.current === null);
         // F4 项 4A：待确认态（真实窗口观察未核实——不假成功）。按钮态随 pending：
         // 再次点击 = 复查观察（命中即核销）；提示行引导人工核对/放弃
         setRestorePending(true);
@@ -238,8 +334,16 @@ export default function ArchiveDetail({
         toast(i18n.t("mobile.archive.restoreAbandoned"));
         return;
       }
+      attemptRef.current = null;
       setOpenError(openFailureCopy(r.error));
     } catch (e) {
+      if (generation !== openGenerationRef.current) return;
+      if (attempt && (!(e instanceof ApiError) || e.status === null || e.status >= 500)) {
+        setRestorePending(true);
+        void checkRestore(attempt);
+        return;
+      }
+      attemptRef.current = null;
       // 404 哨兵在响应体 data.error（api.ts 解析进 ApiError.data）——命中哨兵走
       // 归档语境文案，其余（网络异常等）维持原 String(e) 形态
       const code = e instanceof ApiError ? (e.data?.error as string | undefined) : undefined;
@@ -249,17 +353,23 @@ export default function ArchiveDetail({
           : i18n.t("mobile.archive.openFailed", { reason: String(e) })
       );
     } finally {
-      setOpening(false);
+      if (timeout !== undefined) clearTimeout(timeout);
+      if (generation === openGenerationRef.current) setOpening(false);
     }
   };
 
   // F4 项 4A：显式放弃在途待确认恢复（pending 核销路径之二——观察确认或用户
   // 显式放弃才流转）。放弃是零出手动作（后端清 pending，不产生任何新窗口）。
   const handleAbandon = async () => {
+    statusAbortRef.current?.abort();
     setOpenError(null);
     try {
-      const r = await sessionOpen(session.sessionId, { abandon: true });
+      const r = await sessionOpen(session.sessionId, {
+        abandon: true,
+        agentType: session.agentType,
+      });
       if (r.status === "abandoned") {
+        attemptRef.current = null;
         setRestorePending(false);
         toast(i18n.t("mobile.archive.restoreAbandoned"));
         return;
@@ -496,7 +606,7 @@ export default function ArchiveDetail({
                 {i18n.t("mobile.archive.restorePendingHint")}
               </p>
             )}
-            {restorePending && (
+            {restorePending && legacyRestorePending && (
               <button
                 type="button"
                 data-testid="session-abandon"
@@ -526,7 +636,7 @@ export default function ArchiveDetail({
                 className="flex-1 rounded-lg border border-red-300 px-3 py-1.5 text-xs text-red-600"
                 onClick={() => {
                   setRemoveError(false);
-                  deleteArchivedSession(session.sessionId, session.instanceId)
+                  deleteArchivedSession(session.sessionId, session.instanceId, session.agentType)
                     .then(onBack)
                     .catch(() => setRemoveError(true));
                 }}

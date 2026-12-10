@@ -1,14 +1,411 @@
 use rusqlite::Connection;
 
+/// 列是否存在（**main 限定**，且区分「缺列」与「查询本身失败」）。
+///
+/// 旧实现用 `SELECT col FROM table LIMIT 0` 的 `is_ok()` 折叠了所有错误：
+/// 表不存在、表被同名对象占用、SQLite/IO 故障都被当成「缺列」，会把真实
+/// 数据库错误降级成可局部降级的形状结论。现在按 `pragma_table_xinfo` 精确查
+/// 列名，并保留 `Err` 供调用方按 Fatal 上抛。
+fn column_status(conn: &Connection, table: &str, column: &str) -> rusqlite::Result<bool> {
+    let count: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM pragma_table_xinfo(?1,'main') \
+         WHERE name COLLATE NOCASE = ?2",
+        rusqlite::params![table, column],
+        |row| row.get(0),
+    )?;
+    Ok(count > 0)
+}
+
 fn column_exists(conn: &Connection, table: &str, column: &str) -> bool {
-    conn.prepare(&format!("SELECT {} FROM {} LIMIT 0", column, table))
-        .is_ok()
+    column_status(conn, table, column).unwrap_or(false)
+}
+
+/// 校验既有 main 索引的宿主表、unique/partial 与 key 列顺序；表达式列只允许
+/// `allow_expression_tail` 指定的尾部。用于“同名索引存在”时不能静默跳过。
+fn index_definition_matches(
+    tx: &Connection,
+    name: &str,
+    table: &str,
+    unique: bool,
+    partial: bool,
+    columns: &[&str],
+    allow_expression_tail: bool,
+) -> rusqlite::Result<bool> {
+    use rusqlite::OptionalExtension;
+    let host: Option<String> = tx
+        .query_row(
+            "SELECT tbl_name FROM main.sqlite_schema WHERE type='index' AND name = ?1 COLLATE NOCASE",
+            [name],
+            |row| row.get(0),
+        )
+        .optional()?;
+    let Some(host) = host else {
+        return Ok(false);
+    };
+    if !host.eq_ignore_ascii_case(table) {
+        return Ok(false);
+    }
+    let (actual_unique, actual_partial): (i64, i64) = tx.query_row(
+        "SELECT \"unique\", partial FROM pragma_index_list(?1,'main') WHERE name = ?2 COLLATE NOCASE",
+        rusqlite::params![table, name],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )?;
+    if (actual_unique != 0) != unique || (actual_partial != 0) != partial {
+        return Ok(false);
+    }
+    let key_names: Vec<Option<String>> = {
+        let mut stmt = tx
+            .prepare("SELECT name FROM pragma_index_xinfo(?1,'main') WHERE key=1 ORDER BY seqno")?;
+        let rows = stmt.query_map([name], |row| row.get(0))?;
+        rows.collect::<rusqlite::Result<_>>()?
+    };
+    if key_names.len() < columns.len() {
+        return Ok(false);
+    }
+    for (index, expected) in columns.iter().enumerate() {
+        match key_names[index].as_deref() {
+            Some(actual) if actual.eq_ignore_ascii_case(expected) => {}
+            _ => return Ok(false),
+        }
+    }
+    if allow_expression_tail {
+        if key_names[columns.len()..].iter().any(Option::is_some) {
+            return Ok(false);
+        }
+    } else if key_names.len() != columns.len() {
+        return Ok(false);
+    }
+    Ok(true)
 }
 
 /// 表是否存在（老库形状探测用；避免对不存在的表做 ALTER）。
 fn table_exists(conn: &Connection, table: &str) -> bool {
     conn.prepare(&format!("SELECT 1 FROM {} LIMIT 0", table))
         .is_ok()
+}
+
+/// 上传对象引用惰性建表；异常形状只关闭此存储域。
+pub(crate) fn ensure_opencode_upload_objects_shape(conn: &Connection) -> rusqlite::Result<()> {
+    fn ensure(conn: &Connection) -> rusqlite::Result<()> {
+        conn.execute_batch("CREATE TABLE IF NOT EXISTS main.opencode_upload_objects (
+            object_id TEXT NOT NULL PRIMARY KEY, device_id TEXT NOT NULL, session_id TEXT NOT NULL,
+            window_identity TEXT NOT NULL, window_pid INTEGER NOT NULL, window_creation INTEGER NOT NULL,
+            window_boot TEXT NOT NULL, service_id TEXT NOT NULL, runtime_pid INTEGER NOT NULL,
+            runtime_started_at_ms INTEGER NOT NULL, service_creation INTEGER NOT NULL, address TEXT NOT NULL,
+            directory TEXT NOT NULL, location TEXT NOT NULL, project_id TEXT, copy_path TEXT NOT NULL,
+            volume_serial TEXT NOT NULL, file_id TEXT NOT NULL, root_volume_serial TEXT NOT NULL,
+            root_file_id TEXT NOT NULL, size_bytes INTEGER NOT NULL, sha256 TEXT NOT NULL,
+            created_at INTEGER NOT NULL, expires_at INTEGER NOT NULL, consumed_at INTEGER,
+            consumed_by_action_id TEXT
+        )")?;
+        if !is_plain_main_table(conn, "opencode_upload_objects")?
+            || table_without_rowid(conn, "opencode_upload_objects")?
+        {
+            return Err(shape_invalid("invalid upload object table"));
+        }
+        // 老库幂等升级（P3-1c 项目根锚定）：旧表没有项目根物理身份列时补列。
+        // 升级前签发的对象得到空串，消费侧按 fail-closed 拒绝（不得跳过根复核）。
+        let existing_columns: Vec<String> = {
+            let mut stmt = conn
+                .prepare("SELECT name FROM pragma_table_xinfo('opencode_upload_objects','main')")?;
+            let rows = stmt.query_map([], |row| row.get(0))?;
+            rows.collect::<rusqlite::Result<_>>()?
+        };
+        for column in ["root_volume_serial", "root_file_id"] {
+            if !existing_columns.iter().any(|name| name == column) {
+                conn.execute_batch(&format!(
+                    "ALTER TABLE main.opencode_upload_objects ADD COLUMN {column} TEXT NOT NULL DEFAULT ''"
+                ))?;
+            }
+        }
+        let expected = [
+            ("object_id", "TEXT", 1, 1),
+            ("device_id", "TEXT", 1, 0),
+            ("session_id", "TEXT", 1, 0),
+            ("window_identity", "TEXT", 1, 0),
+            ("window_pid", "INTEGER", 1, 0),
+            ("window_creation", "INTEGER", 1, 0),
+            ("window_boot", "TEXT", 1, 0),
+            ("service_id", "TEXT", 1, 0),
+            ("runtime_pid", "INTEGER", 1, 0),
+            ("runtime_started_at_ms", "INTEGER", 1, 0),
+            ("service_creation", "INTEGER", 1, 0),
+            ("address", "TEXT", 1, 0),
+            ("directory", "TEXT", 1, 0),
+            ("location", "TEXT", 1, 0),
+            ("project_id", "TEXT", 0, 0),
+            ("copy_path", "TEXT", 1, 0),
+            ("volume_serial", "TEXT", 1, 0),
+            ("file_id", "TEXT", 1, 0),
+            ("root_volume_serial", "TEXT", 1, 0),
+            ("root_file_id", "TEXT", 1, 0),
+            ("size_bytes", "INTEGER", 1, 0),
+            ("sha256", "TEXT", 1, 0),
+            ("created_at", "INTEGER", 1, 0),
+            ("expires_at", "INTEGER", 1, 0),
+            ("consumed_at", "INTEGER", 0, 0),
+            ("consumed_by_action_id", "TEXT", 0, 0),
+        ];
+        let columns: Vec<(String, String, i64, i64, i64)> = {
+            let mut stmt = conn.prepare("SELECT name,type,\"notnull\",pk,hidden FROM pragma_table_xinfo('opencode_upload_objects','main')")?;
+            let rows = stmt.query_map([], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+            })?;
+            rows.collect::<rusqlite::Result<_>>()?
+        };
+        if columns.len() != expected.len()
+            || expected.iter().any(|(name, ty, nn, pk)| {
+                !columns.iter().any(|c| {
+                    c.0 == *name
+                        && c.1.eq_ignore_ascii_case(ty)
+                        && c.2 == *nn
+                        && c.3 == *pk
+                        && c.4 == 0
+                })
+            })
+        {
+            return Err(shape_invalid("invalid upload object columns"));
+        }
+        let indexes: Vec<(String, String, i64)> = {
+            let mut stmt = conn.prepare("SELECT name,origin,partial FROM pragma_index_list('opencode_upload_objects','main') WHERE \"unique\"=1")?;
+            let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+            rows.collect::<rusqlite::Result<_>>()?
+        };
+        if indexes.len() != 1 || indexes[0].1 != "pk" || indexes[0].2 != 0 {
+            return Err(shape_invalid("invalid upload object primary key"));
+        }
+        let keys: Vec<(String, String)> = {
+            let mut stmt = conn.prepare(
+                "SELECT name,coll FROM pragma_index_xinfo(?1,'main') WHERE key=1 ORDER BY seqno",
+            )?;
+            let rows = stmt.query_map([&indexes[0].0], |r| Ok((r.get(0)?, r.get(1)?)))?;
+            rows.collect::<rusqlite::Result<_>>()?
+        };
+        if keys.len() != 1 || keys[0].0 != "object_id" || !keys[0].1.eq_ignore_ascii_case("BINARY")
+        {
+            return Err(shape_invalid("invalid upload object key collation"));
+        }
+        conn.execute_batch("CREATE INDEX IF NOT EXISTS main.idx_opencode_upload_objects_expires_at ON opencode_upload_objects(expires_at)")?;
+        if !index_definition_matches(
+            conn,
+            "idx_opencode_upload_objects_expires_at",
+            "opencode_upload_objects",
+            false,
+            false,
+            &["expires_at"],
+            false,
+        )? {
+            return Err(shape_invalid("invalid upload object expiry index"));
+        }
+        Ok(())
+    }
+    let outcome = (|| {
+        conn.execute_batch("SAVEPOINT tuvis_upload_objects_shape")?;
+        match ensure(conn) {
+            Ok(()) => conn.execute_batch("RELEASE tuvis_upload_objects_shape"),
+            Err(err) => {
+                conn.execute_batch(
+                    "ROLLBACK TO tuvis_upload_objects_shape; RELEASE tuvis_upload_objects_shape",
+                )?;
+                Err(err)
+            }
+        }
+    })();
+    outcome.map_err(|err| {
+        rusqlite::Error::SqliteFailure(
+            rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_ERROR),
+            Some(format!(
+                "OPENCODE_UPLOAD_STORE_UNAVAILABLE: 附件对象存储不可用：{err}"
+            )),
+        )
+    })
+}
+
+/// Windows 逐窗存储惰性迁移：失败只禁用逐窗能力，绝不回退旧 SID 表。
+/// 两表在调用方事务中创建；入口必须在使用前调用并传播错误。
+/// 仅 Windows 逐窗路由 DAO 调用（其它平台不存在逐窗表）。
+#[cfg(windows)]
+pub(crate) fn ensure_windows_window_routes_shape(conn: &Connection) -> rusqlite::Result<()> {
+    fn ensure(conn: &Connection) -> rusqlite::Result<()> {
+        conn.execute_batch("CREATE TABLE IF NOT EXISTS main.opencode_windows_window_routes (
+            session_id TEXT NOT NULL, window_identity TEXT NOT NULL, window_pid INTEGER NOT NULL,
+            window_creation INTEGER NOT NULL, window_boot TEXT NOT NULL,
+            window_started_at_ms INTEGER NOT NULL, anchor_route_version INTEGER NOT NULL,
+            service_id TEXT NOT NULL, runtime_pid INTEGER NOT NULL, runtime_started_at_ms INTEGER NOT NULL,
+            service_creation INTEGER NOT NULL, directory TEXT NOT NULL, normalized_address TEXT NOT NULL,
+            location TEXT NOT NULL, project_id TEXT, route_state TEXT NOT NULL, route_version INTEGER NOT NULL,
+            created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL,
+            PRIMARY KEY(session_id, window_identity, window_pid, window_creation, window_boot)
+        );
+        CREATE TABLE IF NOT EXISTS main.opencode_windows_window_reselections (
+            device_id TEXT NOT NULL, session_id TEXT NOT NULL, window_identity TEXT NOT NULL,
+            window_pid INTEGER NOT NULL, window_creation INTEGER NOT NULL, window_boot TEXT NOT NULL,
+            request_id TEXT NOT NULL, service_id TEXT NOT NULL, runtime_pid INTEGER NOT NULL,
+            runtime_started_at_ms INTEGER NOT NULL, service_creation INTEGER NOT NULL, directory TEXT NOT NULL,
+            normalized_address TEXT NOT NULL, location TEXT NOT NULL, project_id TEXT,
+            candidate_route_version INTEGER NOT NULL, original_route_version INTEGER NOT NULL,
+            state TEXT NOT NULL, result TEXT, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL,
+            PRIMARY KEY(device_id, session_id, window_identity, window_pid, window_creation, window_boot, request_id)
+        );")?;
+        let route = [
+            ("session_id", "TEXT", 1, 1),
+            ("window_identity", "TEXT", 1, 2),
+            ("window_pid", "INTEGER", 1, 3),
+            ("window_creation", "INTEGER", 1, 4),
+            ("window_boot", "TEXT", 1, 5),
+            ("window_started_at_ms", "INTEGER", 1, 0),
+            ("anchor_route_version", "INTEGER", 1, 0),
+            ("service_id", "TEXT", 1, 0),
+            ("runtime_pid", "INTEGER", 1, 0),
+            ("runtime_started_at_ms", "INTEGER", 1, 0),
+            ("service_creation", "INTEGER", 1, 0),
+            ("directory", "TEXT", 1, 0),
+            ("normalized_address", "TEXT", 1, 0),
+            ("location", "TEXT", 1, 0),
+            ("project_id", "TEXT", 0, 0),
+            ("route_state", "TEXT", 1, 0),
+            ("route_version", "INTEGER", 1, 0),
+            ("created_at", "INTEGER", 1, 0),
+            ("updated_at", "INTEGER", 1, 0),
+        ];
+        let reselection = [
+            ("device_id", "TEXT", 1, 1),
+            ("session_id", "TEXT", 1, 2),
+            ("window_identity", "TEXT", 1, 3),
+            ("window_pid", "INTEGER", 1, 4),
+            ("window_creation", "INTEGER", 1, 5),
+            ("window_boot", "TEXT", 1, 6),
+            ("request_id", "TEXT", 1, 7),
+            ("service_id", "TEXT", 1, 0),
+            ("runtime_pid", "INTEGER", 1, 0),
+            ("runtime_started_at_ms", "INTEGER", 1, 0),
+            ("service_creation", "INTEGER", 1, 0),
+            ("directory", "TEXT", 1, 0),
+            ("normalized_address", "TEXT", 1, 0),
+            ("location", "TEXT", 1, 0),
+            ("project_id", "TEXT", 0, 0),
+            ("candidate_route_version", "INTEGER", 1, 0),
+            ("original_route_version", "INTEGER", 1, 0),
+            ("state", "TEXT", 1, 0),
+            ("result", "TEXT", 0, 0),
+            ("created_at", "INTEGER", 1, 0),
+            ("updated_at", "INTEGER", 1, 0),
+        ];
+        for (table, expected) in [
+            ("opencode_windows_window_routes", route.as_slice()),
+            (
+                "opencode_windows_window_reselections",
+                reselection.as_slice(),
+            ),
+        ] {
+            if !is_plain_main_table(conn, table)? || table_without_rowid(conn, table)? {
+                return Err(shape_invalid("invalid Windows window table"));
+            }
+            let mut stmt = conn.prepare(
+                "SELECT name,type,\"notnull\",pk,hidden FROM pragma_table_xinfo(?1,'main')",
+            )?;
+            let cols: Vec<(String, String, i64, i64, i64)> = stmt
+                .query_map([table], |r| {
+                    Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+                })?
+                .collect::<rusqlite::Result<_>>()?;
+            if cols.len() != expected.len()
+                || expected.iter().any(|(name, ty, nn, pk)| {
+                    !cols.iter().any(|c| {
+                        c.0 == *name
+                            && c.1.eq_ignore_ascii_case(ty)
+                            && c.2 == *nn
+                            && c.3 == *pk
+                            && c.4 == 0
+                    })
+                })
+            {
+                return Err(shape_invalid("invalid Windows window columns"));
+            }
+            let indexes: Vec<(String, String, i64)> = conn.prepare("SELECT name,origin,partial FROM pragma_index_list(?1,'main') WHERE \"unique\"=1")?
+                .query_map([table], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?.collect::<rusqlite::Result<_>>()?;
+            if indexes.len() != 1 || indexes[0].1 != "pk" || indexes[0].2 != 0 {
+                return Err(shape_invalid("invalid Windows window unique key"));
+            }
+            let keys: Vec<(String, String)> = conn.prepare("SELECT name,coll FROM pragma_index_xinfo(?1,'main') WHERE key=1 ORDER BY seqno")?
+                .query_map([&indexes[0].0], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<_>>()?;
+            let mut expected_keys: Vec<_> = expected.iter().filter(|c| c.3 > 0).collect();
+            expected_keys.sort_by_key(|c| c.3);
+            if keys.len() != expected_keys.len()
+                || keys.iter().zip(expected_keys).any(|(actual, wanted)| {
+                    actual.0 != wanted.0 || !actual.1.eq_ignore_ascii_case("BINARY")
+                })
+            {
+                return Err(shape_invalid("invalid Windows window key collation"));
+            }
+        }
+        Ok(())
+    }
+    let outcome = (|| {
+        // SAVEPOINT 可嵌入调用方事务，任一表失败时撤销本次迁移。
+        conn.execute_batch("SAVEPOINT tuvis_windows_window_shape")?;
+        match ensure(conn) {
+            Ok(()) => conn.execute_batch("RELEASE tuvis_windows_window_shape"),
+            Err(err) => {
+                conn.execute_batch(
+                    "ROLLBACK TO tuvis_windows_window_shape; RELEASE tuvis_windows_window_shape",
+                )?;
+                Err(err)
+            }
+        }
+    })();
+    outcome.map_err(|err| {
+        rusqlite::Error::SqliteFailure(
+            rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_ERROR),
+            Some(format!(
+                "WINDOWS_WINDOW_ROUTE_STORE_UNAVAILABLE: Windows 逐窗路由存储不可用：{err}"
+            )),
+        )
+    })
+}
+
+/// 主库对象种类（`pragma_table_list`，含 `virtual`/`view`/`shadow`）。
+///
+/// 只按 `schema='main'` + 不区分大小写名字定位：`sqlite_schema.type` 把
+/// **虚拟表也记成 `table`**，单看它会把同名虚表当成合法普通表放行。返回
+/// `Ok(None)` 表示对象不存在；查询失败原样 Err（真实 SQLite 错误不得被归类为形状）。
+fn main_object_kind(conn: &Connection, name: &str) -> rusqlite::Result<Option<String>> {
+    use rusqlite::OptionalExtension;
+    conn.query_row(
+        "SELECT type FROM pragma_table_list() \
+         WHERE schema COLLATE NOCASE = 'main' AND name COLLATE NOCASE = ?1",
+        [name],
+        |row| row.get(0),
+    )
+    .optional()
+}
+
+/// 是否主库普通表（排除视图 / 虚拟表 / 影子表）。
+fn is_plain_main_table(conn: &Connection, name: &str) -> rusqlite::Result<bool> {
+    Ok(main_object_kind(conn, name)?.is_some_and(|kind| kind.eq_ignore_ascii_case("table")))
+}
+
+/// 是否为 WITHOUT ROWID 表（`PRAGMA table_list`，不依赖 rowid prepare）。
+///
+/// 用**无参** `pragma_table_list()` 再在 SQL 里同时筛 `schema='main' AND
+/// type='table' AND name = ?1 COLLATE NOCASE`：无参形态让 `schema` 列必然存在
+/// （带参形态在旧 SQLite 上是表值函数调用、也依赖 schema 实参），TEMP 同名对象、
+/// 视图、虚拟表都不会被当成目标表。
+///
+/// **缺行 ≠ rowid 表**：目标表不存在时 `wr` 无行可读。这里返回 `Ok(false)` 会让
+/// 调用方误以为「表存在且是 rowid 表」，从而绕过 WITHOUT ROWID 判定。改为：
+/// 无行即报 `QueryReturnedNoRows`，由调用方按缺表处理（本模块一律先验证对象
+/// 存在再调用本函数）。查询失败原样 Err，不得被误判为形状。
+fn table_without_rowid(conn: &Connection, table: &str) -> rusqlite::Result<bool> {
+    let wr: i64 = conn.query_row(
+        "SELECT wr FROM pragma_table_list() \
+         WHERE schema COLLATE NOCASE = 'main' \
+           AND type COLLATE NOCASE = 'table' \
+           AND name COLLATE NOCASE = ?1",
+        [table],
+        |row| row.get(0),
+    )?;
+    Ok(wr != 0)
 }
 
 /// 列是否 NOT NULL（老库形状探测用）：表或列不存在 → None
@@ -75,7 +472,2010 @@ fn migrate_b1_hint_schema(conn: &Connection) -> rusqlite::Result<()> {
     migrate_b1_hint_schema_with(conn, |_| Ok(()))
 }
 
+/// 精确归因的内部形状标记（2026-12-03 裁决）：只有由 OpenCode 独占对象形状守卫
+/// 显式产生的错误才带此前缀；普通 `InvalidQuery`、共享表 SQL 错误、CORRUPT/NOTADB/
+/// IO 都不得被误判为可局部降级的形状故障。
+const OPENCODE_SHAPE_MARKER: &str = "TUVIS_OPENCODE_SHAPE:";
+
+fn shape_invalid(detail: &'static str) -> rusqlite::Error {
+    rusqlite::Error::InvalidParameterName(format!("{OPENCODE_SHAPE_MARKER}{detail}"))
+}
+
+/// 是否本模块形状守卫产生的错误（供 DAO 运行时区分 Shape 与真实 SQL 错误）。
+pub(crate) fn is_opencode_shape_error(error: &rusqlite::Error) -> bool {
+    opencode_shape_detail(error).is_some()
+}
+
+fn opencode_shape_detail(error: &rusqlite::Error) -> Option<&str> {
+    match error {
+        rusqlite::Error::InvalidParameterName(message)
+            if message.starts_with(OPENCODE_SHAPE_MARKER) =>
+        {
+            Some(message.as_str())
+        }
+        _ => None,
+    }
+}
+
+/// SQL 形状比较用 token 化：标识符/数字整体成 token，字符串字面量保留引号内容，
+/// 空白只作分隔。**不把相邻 token 粘在一起**，因此 `TEXT NOT NULL` 与非法
+/// `TEXTNOTNULL` 不会被当成同一形状。
+fn sql_tokens(sql: &str) -> Option<Vec<String>> {
+    let mut tokens = Vec::new();
+    let mut chars = sql.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch.is_whitespace() {
+            continue;
+        }
+        match ch {
+            '\'' => {
+                let mut token = String::from("'");
+                loop {
+                    match chars.next() {
+                        Some('\'') => {
+                            if chars.peek() == Some(&'\'') {
+                                chars.next();
+                                token.push('\'');
+                            } else {
+                                token.push('\'');
+                                break;
+                            }
+                        }
+                        Some(inner) => token.push(inner),
+                        None => return None,
+                    }
+                }
+                tokens.push(token);
+            }
+            '"' | '`' | '[' => {
+                let close = if ch == '[' { ']' } else { ch };
+                let mut token = String::new();
+                loop {
+                    match chars.next() {
+                        Some(inner) if inner == close => break,
+                        Some(inner) => token.push(inner),
+                        None => return None,
+                    }
+                }
+                tokens.push(token.to_ascii_lowercase());
+            }
+            _ if ch.is_ascii_alphanumeric() || ch == '_' || ch == '$' => {
+                let mut token = String::new();
+                token.push(ch);
+                while let Some(&next) = chars.peek() {
+                    if next.is_ascii_alphanumeric() || next == '_' || next == '$' {
+                        token.push(next);
+                        chars.next();
+                    } else {
+                        break;
+                    }
+                }
+                tokens.push(token.to_ascii_lowercase());
+            }
+            _ => tokens.push(ch.to_string()),
+        }
+    }
+    Some(tokens)
+}
+
+const ARBITRATION_TRIGGER_NO_IDENTITY_UPDATE: &str =
+    "CREATE TRIGGER IF NOT EXISTS main.opencode_arbitration_no_identity_update
+ BEFORE UPDATE OF device_id, session_id, action_id, channel, payload_hash, legacy_queue_id
+ ON main.opencode_action_arbitration
+ WHEN OLD.device_id IS NOT NEW.device_id
+   OR OLD.session_id IS NOT NEW.session_id
+   OR OLD.action_id IS NOT NEW.action_id
+   OR OLD.channel IS NOT NEW.channel
+   OR OLD.payload_hash IS NOT NEW.payload_hash
+   OR OLD.legacy_queue_id IS NOT NEW.legacy_queue_id
+ BEGIN
+     SELECT RAISE(ABORT, 'opencode_action_arbitration association identity is immutable');
+ END;";
+const ARBITRATION_TRIGGER_NO_DELETE: &str =
+    "CREATE TRIGGER IF NOT EXISTS main.opencode_arbitration_no_delete
+ BEFORE DELETE ON main.opencode_action_arbitration
+ BEGIN
+     SELECT RAISE(ABORT, 'opencode_action_arbitration rows cannot be deleted');
+ END;";
+const ARBITRATION_TRIGGER_GUARD_INSERT: &str = "CREATE TRIGGER IF NOT EXISTS main.opencode_arbitration_guard_insert
+ BEFORE INSERT ON main.opencode_action_arbitration
+ WHEN EXISTS (
+         SELECT 1 FROM main.opencode_action_arbitration old
+         WHERE old.device_id = NEW.device_id
+           AND old.session_id = NEW.session_id
+           AND old.action_id = NEW.action_id)
+   OR (NEW.channel = 'legacy' AND NEW.legacy_queue_id IS NULL)
+   OR (NEW.channel = 'native' AND NEW.legacy_queue_id IS NOT NULL)
+   OR (NEW.legacy_queue_id IS NOT NULL AND NOT (
+         typeof(NEW.legacy_queue_id) = 'integer'
+         AND NEW.legacy_queue_id > 0
+         AND EXISTS (
+             SELECT 1 FROM main.inject_queue q
+             WHERE q.id = NEW.legacy_queue_id
+               AND q.agent_type COLLATE BINARY = 'opencode'
+               AND q.identity_source COLLATE BINARY = 'managed'
+               AND typeof(q.action_id) = 'text' AND q.action_id <> ''
+               AND q.action_id COLLATE BINARY = NEW.action_id
+               AND q.device_id COLLATE BINARY = NEW.device_id
+               AND q.session_id COLLATE BINARY = NEW.session_id
+               AND q.sent_at IS NULL AND q.failed_reason IS NULL
+               AND q.frozen_reason IS NULL AND q.dispatch_hold IS NULL)))
+ BEGIN
+     SELECT RAISE(ABORT, 'opencode_action_arbitration insert refused: existing or unbound association');
+ END;";
+
+/// 触发器语义体（从 BEFORE/AFTER/INSTEAD 起）token 化；用于校验同名既有触发器
+/// 与发布定义一致。SQLite 保存的 SQL 省略 `main.` 前缀、`IF NOT EXISTS` 与
+/// 末尾分号，故比较前去掉 `main .` token 对与尾部分号（否则二次 migrate
+/// 必然误判定义不符、局部禁用整个 OpenCode 域）。
+fn trigger_body_tokens(sql: &str) -> Option<Vec<String>> {
+    let tokens = sql_tokens(sql)?;
+    let start = tokens
+        .iter()
+        .position(|token| token == "before" || token == "after" || token == "instead")?;
+    let mut body = Vec::with_capacity(tokens.len() - start);
+    let mut index = start;
+    while index < tokens.len() {
+        if tokens[index] == "main" && tokens.get(index + 1).map(String::as_str) == Some(".") {
+            index += 2;
+            continue;
+        }
+        body.push(tokens[index].clone());
+        index += 1;
+    }
+    while body.last().map(String::as_str) == Some(";") {
+        body.pop();
+    }
+    Some(body)
+}
+
+/// 校验仲裁表上的既有辅助对象（2026-12-03）：
+/// - 只允许本实现发布的三条触发器；同名但语义体不一致 → 专属形状异常；
+/// - 额外唯一索引/唯一约束 → 专属形状异常（会提供 REPLACE/UPSERT 冲突面）。
+///
+/// 非唯一索引不参与判定。查询错误原样 Err（共享/DB 错误 fatal）。
+fn verify_arbitration_guard_objects(tx: &Connection) -> rusqlite::Result<()> {
+    use rusqlite::OptionalExtension;
+    let expected = [
+        (
+            "opencode_arbitration_no_identity_update",
+            ARBITRATION_TRIGGER_NO_IDENTITY_UPDATE,
+        ),
+        (
+            "opencode_arbitration_no_delete",
+            ARBITRATION_TRIGGER_NO_DELETE,
+        ),
+        (
+            "opencode_arbitration_guard_insert",
+            ARBITRATION_TRIGGER_GUARD_INSERT,
+        ),
+    ];
+    // 全局名称校验：同名触发器若挂在其它表/是其它对象，IF NOT EXISTS 会静默
+    // 跳建并让仲裁表失去守卫。这里先按 name 查 type/tbl_name/sql，错误宿主
+    // 或定义不符都是专属 Shape，不允许被遮蔽。
+    for (name, expected_sql) in expected.iter().copied() {
+        let object: Option<(String, String, Option<String>)> = tx
+            .query_row(
+                "SELECT type, tbl_name, sql FROM main.sqlite_schema WHERE name = ?1 COLLATE NOCASE",
+                [name],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .optional()?;
+        let Some((kind, table, sql)) = object else {
+            continue;
+        };
+        if kind != "trigger" || !table.eq_ignore_ascii_case("opencode_action_arbitration") {
+            return Err(shape_invalid(
+                "arbitration trigger name occupied by wrong host/type",
+            ));
+        }
+        let Some(actual_sql) = sql else {
+            return Err(shape_invalid("arbitration trigger has no SQL text"));
+        };
+        let Some(actual_body) = trigger_body_tokens(&actual_sql) else {
+            return Err(shape_invalid("arbitration trigger SQL is unparsable"));
+        };
+        let Some(expected_body) = trigger_body_tokens(expected_sql) else {
+            return Err(shape_invalid(
+                "expected arbitration trigger SQL is unparsable",
+            ));
+        };
+        if actual_body != expected_body {
+            return Err(shape_invalid("arbitration trigger definition mismatch"));
+        }
+    }
+    let triggers: Vec<(String, Option<String>)> = {
+        let mut stmt = tx.prepare(
+            "SELECT name, sql FROM main.sqlite_schema WHERE type='trigger' AND tbl_name='opencode_action_arbitration' COLLATE NOCASE",
+        )?;
+        let rows = stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?;
+        rows.collect::<rusqlite::Result<_>>()?
+    };
+    for (name, sql) in triggers {
+        let Some((_, expected_sql)) = expected
+            .iter()
+            .find(|(allowed, _)| allowed.eq_ignore_ascii_case(&name))
+        else {
+            return Err(shape_invalid("unknown trigger on arbitration table"));
+        };
+        let Some(actual_sql) = sql else {
+            return Err(shape_invalid("arbitration trigger has no SQL text"));
+        };
+        let Some(actual_body) = trigger_body_tokens(&actual_sql) else {
+            return Err(shape_invalid("arbitration trigger SQL is unparsable"));
+        };
+        let Some(expected_body) = trigger_body_tokens(expected_sql) else {
+            return Err(shape_invalid(
+                "expected arbitration trigger SQL is unparsable",
+            ));
+        };
+        if actual_body != expected_body {
+            return Err(shape_invalid("arbitration trigger definition mismatch"));
+        }
+    }
+    let indexes: Vec<(String, i64, String)> = {
+        let mut stmt = tx.prepare(
+            "SELECT name, \"unique\", origin FROM pragma_index_list('opencode_action_arbitration','main')",
+        )?;
+        let rows = stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?;
+        rows.collect::<rusqlite::Result<_>>()?
+    };
+    for (name, unique, origin) in indexes {
+        if unique != 0 && origin != "pk" {
+            log::error!("OpenCode 仲裁表存在额外唯一索引: {name} (origin={origin})");
+            return Err(shape_invalid("extra unique index on arbitration table"));
+        }
+    }
+    Ok(())
+}
+
+/// 扩展旧仲裁表的终态约束，表重建及行转存均在同一事务中。
+pub fn ensure_opencode_arbitration_terminal_states(conn: &Connection) -> rusqlite::Result<()> {
+    use rusqlite::{Transaction, TransactionBehavior};
+    let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
+    ensure_opencode_arbitration_terminal_states_in_tx(&tx)?;
+    tx.commit()
+}
+
+/// 同事务内核：仲裁表形状验证/旧三态重建/触发器，由 migrate 的 OpenCode 阶段 1
+/// 单独提交；伴表与冻结在阶段 3。
+fn ensure_opencode_arbitration_terminal_states_in_tx(tx: &Connection) -> rusqlite::Result<()> {
+    use rusqlite::OptionalExtension;
+    let table: Option<(String, String)> = tx.query_row(
+        "SELECT name,sql FROM main.sqlite_schema WHERE type='table' AND name='opencode_action_arbitration' COLLATE NOCASE",
+        [], |row| Ok((row.get(0)?, row.get(1)?)),
+    ).optional()?;
+    if let Some((table_name, sql)) = table {
+        // WITHOUT ROWID 先用 table_list 识别为专属形状异常，不能靠 rowid prepare
+        // 先报普通 SQL 错误（那会被误判为 Fatal 而不是可局部降级的 Shape）。
+        if table_without_rowid(tx, &table_name)? {
+            return Err(shape_invalid("arbitration table is WITHOUT ROWID"));
+        }
+        // 仅允许项目发布过的精确约束形状；未知附加约束不能通过投影迁移。
+        // token 化比较：不在 token 间剥离空白，避免 `TEXT NOT NULL` 与非法
+        // `TEXTNOTNULL` 被视为同一形状。
+        let tokens = sql_tokens(&sql).ok_or(shape_invalid("opencode shape guard"))?;
+        let open = tokens
+            .iter()
+            .position(|token| token == "(")
+            .ok_or(shape_invalid("opencode shape guard"))?;
+        let close = tokens
+            .iter()
+            .rposition(|token| token == ")")
+            .ok_or(shape_invalid("opencode shape guard"))?;
+        if close <= open {
+            return Err(shape_invalid("opencode shape guard"));
+        }
+        // 发布形状在列清单之后没有 STRICT / WITHOUT ROWID / 其它选项。
+        if tokens[close + 1..]
+            .iter()
+            .any(|token| token.as_str() != ";")
+        {
+            return Err(shape_invalid("arbitration table has unknown options"));
+        }
+        let body = &tokens[open..=close];
+        let old = sql_tokens(
+            "(device_id TEXT NOT NULL, session_id TEXT NOT NULL, action_id TEXT NOT NULL, \
+             channel TEXT NOT NULL CHECK(channel IN ('native','legacy')), payload_hash TEXT, \
+             state TEXT NOT NULL DEFAULT 'reserved' CHECK(state IN ('reserved','dispatching','unconfirmed')), \
+             legacy_queue_id INTEGER, created_at INTEGER NOT NULL, \
+             PRIMARY KEY(device_id, session_id, action_id))",
+        )
+        .ok_or(shape_invalid("opencode shape guard"))?;
+        let new = sql_tokens(
+            "(device_id TEXT NOT NULL, session_id TEXT NOT NULL, action_id TEXT NOT NULL, \
+             channel TEXT NOT NULL CHECK(channel IN ('native','legacy')), payload_hash TEXT, \
+             state TEXT NOT NULL DEFAULT 'reserved' CHECK(state IN ('reserved','dispatching','sent','submitted','unconfirmed','cancelled')), \
+             legacy_queue_id INTEGER, created_at INTEGER NOT NULL, \
+             PRIMARY KEY(device_id, session_id, action_id))",
+        )
+        .ok_or(shape_invalid("opencode shape guard"))?;
+        if body != old.as_slice() && body != new.as_slice() {
+            return Err(shape_invalid("opencode shape guard"));
+        }
+        // 关联转换与补列同属事务；无效队列表型不得改变仲裁状态。
+        ensure_inject_queue_identity_columns_in_tx(tx)?;
+        if body == old {
+            // 重建会删除旧表上的触发器；未经明确迁移契约不能静默丢弃。
+            let trigger_count: i64 = tx.query_row(
+                "SELECT COUNT(*) FROM main.sqlite_schema WHERE type='trigger' AND tbl_name=?1 COLLATE NOCASE",
+                [&table_name],
+                |r| r.get(0),
+            )?;
+            if trigger_count != 0 {
+                return Err(shape_invalid("opencode shape guard"));
+            }
+            let tables: Vec<String> = {
+                let mut stmt =
+                    tx.prepare("SELECT name FROM main.sqlite_schema WHERE type='table'")?;
+                let rows = stmt.query_map([], |r| r.get(0))?;
+                rows.collect::<rusqlite::Result<_>>()?
+            };
+            for table in tables {
+                let incoming: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM pragma_foreign_key_list(?1, 'main') WHERE \"table\"=?2 COLLATE NOCASE)", rusqlite::params![table, table_name], |r| r.get(0))?;
+                if incoming {
+                    return Err(shape_invalid("opencode shape guard"));
+                }
+            }
+            let indexes: Vec<String> = {
+                let mut stmt = tx.prepare("SELECT sql FROM main.sqlite_schema WHERE type='index' AND tbl_name=?1 COLLATE NOCASE AND sql IS NOT NULL")?;
+                let rows = stmt.query_map([&table_name], |row| row.get(0))?;
+                rows.collect::<rusqlite::Result<_>>()?
+            };
+            tx.execute_batch("CREATE TABLE main.opencode_action_arbitration_new (
+                device_id TEXT NOT NULL, session_id TEXT NOT NULL, action_id TEXT NOT NULL,
+                channel TEXT NOT NULL CHECK(channel IN ('native','legacy')), payload_hash TEXT,
+                state TEXT NOT NULL DEFAULT 'reserved' CHECK(state IN ('reserved','dispatching','sent','submitted','unconfirmed','cancelled')),
+                legacy_queue_id INTEGER, created_at INTEGER NOT NULL,
+                PRIMARY KEY(device_id, session_id, action_id));
+                INSERT INTO main.opencode_action_arbitration_new (device_id,session_id,action_id,channel,payload_hash,state,legacy_queue_id,created_at)
+                SELECT device_id,session_id,action_id,channel,payload_hash,state,legacy_queue_id,created_at FROM main.opencode_action_arbitration;")?;
+            let mismatch: i64 = tx.query_row("SELECT (SELECT count(*) FROM main.opencode_action_arbitration) != (SELECT count(*) FROM main.opencode_action_arbitration_new) OR EXISTS(SELECT device_id,session_id,action_id,channel,payload_hash,state,legacy_queue_id,created_at FROM main.opencode_action_arbitration EXCEPT SELECT device_id,session_id,action_id,channel,payload_hash,state,legacy_queue_id,created_at FROM main.opencode_action_arbitration_new) OR EXISTS(SELECT device_id,session_id,action_id,channel,payload_hash,state,legacy_queue_id,created_at FROM main.opencode_action_arbitration_new EXCEPT SELECT device_id,session_id,action_id,channel,payload_hash,state,legacy_queue_id,created_at FROM main.opencode_action_arbitration)", [], |r| r.get(0))?;
+            if mismatch != 0 {
+                return Err(shape_invalid("opencode shape guard"));
+            }
+            // 旧队列没有 action_id：仅唯一归属、工具/属主一致、sent_at 为**正整型**
+            // 才回填并映射 submitted。0/负/非整数保持原值，不改 NULL、不重派。
+            let queue_exists: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM main.sqlite_schema WHERE type='table' AND name='inject_queue' COLLATE NOCASE)", [], |r| r.get(0))?;
+            if queue_exists {
+                // 两次写入共用同一候选谓词（不建 TEMP、不覆盖未知对象）。
+                let candidate = "typeof(a.legacy_queue_id)='integer' AND a.legacy_queue_id=q.id AND a.legacy_queue_id>0 \
+                    AND typeof(a.action_id)='text' AND a.action_id<>'' AND a.channel='legacy' \
+                    AND a.state IN ('reserved','dispatching','unconfirmed') \
+                    AND typeof(q.sent_at)='integer' AND q.sent_at>0 \
+                    AND q.failed_reason IS NULL AND q.frozen_reason IS NULL \
+                    AND (q.dispatch_hold IS NULL OR q.dispatch_hold='legacy_arbitration_ref') \
+                    AND q.agent_type COLLATE BINARY='opencode' \
+                    AND q.device_id COLLATE BINARY=a.device_id AND q.session_id COLLATE BINARY=a.session_id \
+                    AND ((q.identity_source COLLATE BINARY='unknown' AND (q.action_id IS NULL OR (typeof(q.action_id)='text' AND q.action_id COLLATE BINARY=a.action_id))) \
+                         OR (q.identity_source COLLATE BINARY='managed' AND typeof(q.action_id)='text' AND q.action_id COLLATE BINARY=a.action_id)) \
+                    AND (SELECT COUNT(*) FROM main.opencode_action_arbitration_new a2 WHERE a2.legacy_queue_id=q.id)=1";
+                let expected: i64 = tx.query_row(
+                    &format!("SELECT COUNT(*) FROM main.inject_queue q WHERE EXISTS (SELECT 1 FROM main.opencode_action_arbitration_new a WHERE {candidate})"),
+                    [],
+                    |r| r.get(0),
+                )?;
+                let changed = tx.execute(
+                    &format!("UPDATE main.inject_queue AS q SET action_id=(SELECT a.action_id FROM main.opencode_action_arbitration_new a WHERE {candidate}), identity_source='managed', dispatch_hold=NULL WHERE EXISTS (SELECT 1 FROM main.opencode_action_arbitration_new a WHERE {candidate})"),
+                    [],
+                )?;
+                if changed as i64 != expected {
+                    // 共享 inject_queue 的写入行数不符：普通迁移错误，不得伪装成
+                    // OpenCode 专属形状异常（否则会把共享库问题降级成局部禁用）。
+                    return Err(rusqlite::Error::InvalidQuery);
+                }
+                let changed = tx.execute(
+                    "UPDATE main.opencode_action_arbitration_new AS a SET state='submitted'
+                     WHERE a.channel='legacy' AND a.state IN ('reserved','dispatching','unconfirmed')
+                       AND typeof(a.legacy_queue_id)='integer' AND a.legacy_queue_id>0
+                       AND typeof(a.action_id)='text' AND a.action_id<>''
+                       AND EXISTS (
+                           SELECT 1 FROM main.inject_queue q
+                           WHERE q.id=a.legacy_queue_id
+                             AND q.identity_source COLLATE BINARY='managed'
+                             AND typeof(q.action_id)='text' AND q.action_id COLLATE BINARY=a.action_id
+                             AND typeof(q.sent_at)='integer' AND q.sent_at>0
+                             AND q.failed_reason IS NULL AND q.frozen_reason IS NULL
+                             AND q.dispatch_hold IS NULL
+                             AND q.agent_type COLLATE BINARY='opencode'
+                             AND q.device_id COLLATE BINARY=a.device_id
+                             AND q.session_id COLLATE BINARY=a.session_id
+                             AND (SELECT COUNT(*) FROM main.opencode_action_arbitration_new a2 WHERE a2.legacy_queue_id=a.legacy_queue_id)=1)",
+                    [],
+                )?;
+                if changed as i64 != expected {
+                    return Err(shape_invalid("opencode shape guard"));
+                }
+            }
+            tx.execute_batch("DROP TABLE main.opencode_action_arbitration; ALTER TABLE main.opencode_action_arbitration_new RENAME TO opencode_action_arbitration;")?;
+            for mut index in indexes {
+                let at = index
+                    .to_ascii_lowercase()
+                    .find("index ")
+                    .ok_or(shape_invalid("opencode shape guard"))?
+                    + "index ".len();
+                index.insert_str(at, "main.");
+                tx.execute_batch(&index)?;
+            }
+        } else {
+            // 旧版本可能已重建为六态，但因阶段 0 的保护 hold 漏掉已发送行。
+            // 仅修复可唯一对位且有正整数发送证据的记录；两次更新同事务提交。
+            verify_arbitration_guard_objects(tx)?;
+            let queue_exists: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM main.sqlite_schema WHERE type='table' AND name='inject_queue' COLLATE NOCASE)", [], |r| r.get(0))?;
+            if queue_exists {
+                let candidate = "typeof(a.legacy_queue_id)='integer' AND a.legacy_queue_id=q.id AND a.legacy_queue_id>0 \
+                    AND typeof(a.device_id)='text' AND typeof(a.session_id)='text' \
+                    AND typeof(q.device_id)='text' AND typeof(q.session_id)='text' \
+                    AND typeof(a.action_id)='text' AND a.action_id<>'' AND a.channel='legacy' \
+                    AND a.state IN ('reserved','dispatching','unconfirmed') \
+                    AND typeof(q.sent_at)='integer' AND q.sent_at>0 \
+                    AND q.failed_reason IS NULL AND q.frozen_reason IS NULL \
+                    AND q.dispatch_hold COLLATE BINARY='legacy_arbitration_ref' \
+                    AND q.agent_type COLLATE BINARY='opencode' \
+                    AND q.device_id COLLATE BINARY=a.device_id AND q.session_id COLLATE BINARY=a.session_id \
+                    AND ((q.identity_source COLLATE BINARY='unknown' AND (q.action_id IS NULL OR (typeof(q.action_id)='text' AND q.action_id COLLATE BINARY=a.action_id))) \
+                         OR (q.identity_source COLLATE BINARY='managed' AND typeof(q.action_id)='text' AND q.action_id COLLATE BINARY=a.action_id)) \
+                    AND (SELECT COUNT(*) FROM main.opencode_action_arbitration a2 WHERE a2.legacy_queue_id=q.id)=1";
+                let candidates: Vec<(i64, String, String, String, i64)> = {
+                    let mut stmt = tx.prepare(&format!("SELECT q.id,a.device_id,a.session_id,a.action_id,q.sent_at FROM main.inject_queue q JOIN main.opencode_action_arbitration a ON {candidate}"))?;
+                    let rows = stmt.query_map([], |r| {
+                        let text = |index| -> rusqlite::Result<Option<String>> {
+                            Ok(r.get_ref(index)?.as_str().ok().map(str::to_owned))
+                        };
+                        Ok(match (text(1)?, text(2)?, text(3)?) {
+                            (Some(device), Some(session), Some(action)) => {
+                                Some((r.get(0)?, device, session, action, r.get(4)?))
+                            }
+                            _ => None,
+                        })
+                    })?;
+                    rows.collect::<rusqlite::Result<Vec<_>>>()?
+                        .into_iter()
+                        .flatten()
+                        .collect()
+                };
+                for (id, device, session, action, sent_at) in &candidates {
+                    let args = rusqlite::params![id, device, session, action, sent_at];
+                    let changed = tx.execute(
+                        &format!("UPDATE main.opencode_action_arbitration AS a SET state='submitted' WHERE a.legacy_queue_id=?1 AND a.device_id=?2 AND a.session_id=?3 AND a.action_id=?4 AND EXISTS (SELECT 1 FROM main.inject_queue q WHERE {candidate})"),
+                        &args[..4],
+                    )?;
+                    if changed != 1 {
+                        return Err(shape_invalid("arbitration sent recovery mismatch"));
+                    }
+                    let changed = tx.execute(
+                        "UPDATE main.inject_queue SET action_id=?4, identity_source='managed', dispatch_hold=NULL WHERE id=?1 AND device_id=?2 AND session_id=?3 AND sent_at=?5 AND dispatch_hold COLLATE BINARY='legacy_arbitration_ref'",
+                        args,
+                    )?;
+                    if changed != 1 {
+                        return Err(rusqlite::Error::InvalidQuery);
+                    }
+                }
+                // 触发器可能改写此前的行，全部写完后再逐对核验。
+                for (id, device, session, action, sent_at) in &candidates {
+                    let intact: bool = tx.query_row(
+                        "SELECT EXISTS(SELECT 1 FROM main.inject_queue q JOIN main.opencode_action_arbitration a ON a.legacy_queue_id=q.id WHERE q.id=?1 AND a.device_id COLLATE BINARY=?2 AND a.session_id COLLATE BINARY=?3 AND a.action_id COLLATE BINARY=?4 AND q.sent_at=?5 AND q.device_id COLLATE BINARY=?2 AND q.session_id COLLATE BINARY=?3 AND q.agent_type COLLATE BINARY='opencode' AND q.action_id COLLATE BINARY=?4 AND q.identity_source COLLATE BINARY='managed' AND q.dispatch_hold IS NULL AND q.failed_reason IS NULL AND q.frozen_reason IS NULL AND a.channel='legacy' AND a.state='submitted' AND (SELECT COUNT(*) FROM main.opencode_action_arbitration a2 WHERE a2.legacy_queue_id=q.id)=1)",
+                        rusqlite::params![id, device, session, action, sent_at], |r| r.get(0),
+                    )?;
+                    if !intact {
+                        return Err(rusqlite::Error::InvalidQuery);
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// 老队列行来源未知，不推断为无 ID 兼容入口。
+pub fn ensure_inject_queue_identity_columns(conn: &Connection) -> rusqlite::Result<()> {
+    use rusqlite::{Transaction, TransactionBehavior};
+    let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
+    ensure_inject_queue_identity_columns_in_tx(&tx)?;
+    tx.commit()
+}
+
+fn ensure_inject_queue_identity_columns_in_tx(conn: &Connection) -> rusqlite::Result<()> {
+    use rusqlite::OptionalExtension;
+    let object: Option<(String, Option<String>)> = conn
+        .query_row(
+            "SELECT type,sql FROM main.sqlite_schema WHERE name='inject_queue' COLLATE NOCASE",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    let Some((kind, sql)) = object else {
+        return Ok(());
+    };
+    if kind != "table"
+        || !sql.as_deref().is_some_and(|s| {
+            s.trim_start()
+                .to_ascii_lowercase()
+                .starts_with("create table")
+        })
+    {
+        return Err(rusqlite::Error::InvalidQuery);
+    }
+    // 行主键别名没有单独的 pk 索引；DESC 主键和 WITHOUT ROWID 均有。
+    let indexed_pk: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pragma_index_list('inject_queue','main') WHERE origin='pk')",
+        [],
+        |r| r.get(0),
+    )?;
+    if indexed_pk {
+        return Err(rusqlite::Error::InvalidQuery);
+    }
+    // 包含生成列及隐藏列，任何未在白名单中的列均不能丢给既有 INSERT。
+    let allowed = [
+        "id",
+        "session_id",
+        "agent_type",
+        "device_id",
+        "device_name",
+        "content",
+        "enqueued_at",
+        "sent_at",
+        "failed_reason",
+        // 旧库遗留死列（P3 Task 7 后不再写入）：仅在形状安全时容忍存在；
+        // 新库不创建该列，所有 INSERT 均显式列名，无需写该列。
+        "jumped",
+        "action_id",
+        "identity_source",
+        "frozen_reason",
+        "compat_delivery",
+        "dispatch_hold",
+    ];
+    {
+        let mut stmt =
+            conn.prepare("SELECT name,hidden FROM pragma_table_xinfo('inject_queue','main')")?;
+        let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))?;
+        for row in rows {
+            let (name, hidden) = row?;
+            if hidden != 0 || !allowed.contains(&name.as_str()) {
+                return Err(rusqlite::Error::InvalidQuery);
+            }
+        }
+    }
+    let columns: Vec<(String, String, i64, Option<String>, i64)> = {
+        let mut stmt = conn.prepare("SELECT name,type,\"notnull\",dflt_value,pk FROM pragma_table_info('inject_queue','main')")?;
+        let rows = stmt.query_map([], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+        })?;
+        rows.collect::<rusqlite::Result<_>>()?
+    };
+    if columns.iter().filter(|c| c.4 != 0).count() != 1 {
+        return Err(rusqlite::Error::InvalidQuery);
+    }
+    for (name, ty, not_null, pk) in [
+        ("id", "INTEGER", false, 1),
+        ("session_id", "TEXT", true, 0),
+        ("agent_type", "TEXT", true, 0),
+        ("device_id", "TEXT", true, 0),
+        ("device_name", "TEXT", true, 0),
+        ("content", "TEXT", true, 0),
+        ("enqueued_at", "INTEGER", true, 0),
+        ("sent_at", "INTEGER", false, 0),
+        ("failed_reason", "TEXT", false, 0),
+    ] {
+        let col = columns
+            .iter()
+            .find(|c| c.0 == name)
+            .ok_or(rusqlite::Error::InvalidQuery)?;
+        if !col.1.eq_ignore_ascii_case(ty)
+            || (name != "id" && (col.2 != if not_null { 1 } else { 0 }))
+            || col.4 != pk
+            || col.3.is_some()
+        {
+            return Err(rusqlite::Error::InvalidQuery);
+        }
+    }
+    for (name, ty, required, default, pk) in [
+        ("action_id", "TEXT", false, None, 0),
+        ("identity_source", "TEXT", true, Some("'unknown'"), 0),
+        ("frozen_reason", "TEXT", false, None, 0),
+        ("compat_delivery", "TEXT", false, None, 0),
+        ("dispatch_hold", "TEXT", false, None, 0),
+        // 旧库遗留死列：存在时必须可被显式列名 INSERT 安全跳过——
+        // INTEGER、NOT NULL、DEFAULT 0、非主键；形状不符仍拒绝。
+        ("jumped", "INTEGER", true, Some("0"), 0),
+    ] {
+        if let Some(col) = columns.iter().find(|c| c.0 == name) {
+            if !col.1.eq_ignore_ascii_case(ty)
+                || col.2 != (if required { 1 } else { 0 })
+                || col.3.as_deref() != default
+                || col.4 != pk
+            {
+                return Err(rusqlite::Error::InvalidQuery);
+            }
+        }
+    }
+    for (name, definition) in [
+        ("action_id", "TEXT"),
+        ("identity_source", "TEXT NOT NULL DEFAULT 'unknown'"),
+        ("frozen_reason", "TEXT"),
+        ("compat_delivery", "TEXT"),
+        ("dispatch_hold", "TEXT"),
+    ] {
+        if !columns.iter().any(|col| col.0 == name) {
+            conn.execute_batch(&format!(
+                "ALTER TABLE main.inject_queue ADD COLUMN {name} {definition}"
+            ))?;
+        }
+    }
+    Ok(())
+}
+
+/// Task 7a：旧库 **OpenCode** 兼容行（无 actionId）没有“未出手”证据。
+///
+/// `compat_delivery` 是本次新增的可空列：新行入队时显式写 `'ready'`，因此
+/// 迁移时该列仍为 NULL 的 pending 行只可能是旧版本写入的行。旧版本可能已完成
+/// 终端注入但 mark_sent/mark_failed 吞错，无法证明未出手——一律冻结为
+/// `legacy_unknown`，保持可核对/计入未决，但绝不作为可派发行。已结算终态行
+/// （sent_at / failed_reason 非空）原样保留；managed 行走自己的仲裁/原目标冻结
+/// 路径，不在这里处理。
+///
+/// **跨工具隔离（2026-12-03 裁决）**：冻结只针对 `agent_type='opencode'` 的真实
+/// 行。其它 CLI 本任务前没有 actionId/仲裁/兼容投递概念，HEAD 的旧 pending 会按
+/// 原选取规则派发；不得因本分支新增的列把它们批量冻结。本分支 guard 已经写下的
+/// `frozen_reason`（含 `compat_dispatching:*`/`legacy_unknown`）一律不在这里解冻。
+fn freeze_legacy_compat_pending_in_tx(tx: &Connection) -> rusqlite::Result<usize> {
+    tx.execute(
+        "UPDATE main.inject_queue
+         SET frozen_reason = 'legacy_unknown'
+         WHERE id > 0
+           AND sent_at IS NULL AND failed_reason IS NULL AND frozen_reason IS NULL
+           AND compat_delivery IS NULL
+           AND action_id IS NULL
+           AND agent_type COLLATE BINARY = 'opencode'
+           AND identity_source COLLATE BINARY IN ('unknown','no_id')
+           AND NOT EXISTS (
+               SELECT 1 FROM main.opencode_action_arbitration a
+               WHERE a.legacy_queue_id = main.inject_queue.id)",
+        [],
+    )
+}
+
+/// 升级期物化独立 `dispatch_hold`（2026-12-03 裁决）：
+///
+/// 仅当 **已验证形状** 的 `main.opencode_action_arbitration` 中存在
+/// `typeof(legacy_queue_id)='integer' AND legacy_queue_id > 0` 的精确引用，且被引用的
+/// 真实队列行不是该仲裁行对应的合法 managed OpenCode 配对时，才给该行写入
+/// `dispatch_hold='legacy_arbitration_ref'`。
+///
+/// 覆盖：错标普通工具行、身份/动作/设备/会话矛盾、重复引用、reserved/dispatching/
+/// unconfirmed 等任何状态指向非合法配对。只加 hold，不改 agent_type/content/
+/// identity_source/action_id/frozen_reason/终态；已有 hold 不覆盖（只增不清）。
+/// 返回本次新增 hold 的行数。
+const ARBITRATION_REF_HOLD_PREDICATE: &str = "q.id > 0 AND q.dispatch_hold IS NULL \
+    AND EXISTS ( \
+        SELECT 1 FROM main.opencode_action_arbitration a \
+        WHERE a.legacy_queue_id = q.id \
+          AND typeof(a.legacy_queue_id) = 'integer' \
+          AND a.legacy_queue_id > 0 \
+          AND NOT ( \
+              a.channel = 'legacy' \
+              AND q.agent_type COLLATE BINARY = 'opencode' \
+              AND q.identity_source COLLATE BINARY = 'managed' \
+              AND typeof(q.action_id) = 'text' AND q.action_id <> '' \
+              AND q.action_id COLLATE BINARY = a.action_id \
+              AND q.device_id COLLATE BINARY = a.device_id \
+              AND q.session_id COLLATE BINARY = a.session_id \
+              AND (SELECT COUNT(*) FROM main.opencode_action_arbitration a2 \
+                   WHERE a2.legacy_queue_id = q.id) = 1 \
+          ) \
+    )";
+
+fn materialize_arbitration_ref_holds_in_tx(tx: &Connection) -> rusqlite::Result<usize> {
+    // 共享 inject_queue 的写不变量：先算应命中行数，再 UPDATE；任何 RAISE(IGNORE)
+    // 或触发器导致的少写/多写都按普通迁移错误 Fatal，不得伪装成 OpenCode Shape。
+    let expected: i64 = tx.query_row(
+        &format!("SELECT COUNT(*) FROM main.inject_queue q WHERE {ARBITRATION_REF_HOLD_PREDICATE}"),
+        [],
+        |row| row.get(0),
+    )?;
+    let changed = tx.execute(
+        &format!(
+            "UPDATE main.inject_queue AS q SET dispatch_hold = 'legacy_arbitration_ref' WHERE {ARBITRATION_REF_HOLD_PREDICATE}"
+        ),
+        [],
+    )?;
+    if changed as i64 != expected {
+        return Err(rusqlite::Error::InvalidQuery);
+    }
+    Ok(changed)
+}
+/// `(device_id, session_id, action_id)` 唯一）。
+///
+/// 顺序约束：对 `opencode_action_arbitration` 的回指 FK 必须在旧三态仲裁表
+/// 重建**之后**创建；`schema::init` 早于 `migration::migrate`，提前建表会让
+/// 重建的 incoming-FK 守卫拒绝迁移。本函数因此只在 migrate 中调用。
+///
+/// 数据纪律：原目标只 INSERT，不 UPDATE/REPLACE；不设级联删除；历史缺目标行
+/// 分别冻结（未发 = `legacy_target_missing`，可能已提交 = `legacy_unknown`），
+/// 已确认终态保持原样，坏关联只跳过本行且不伤旁行。
+pub fn ensure_opencode_legacy_targets(conn: &Connection) -> rusqlite::Result<()> {
+    use rusqlite::{Transaction, TransactionBehavior};
+    let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
+    ensure_opencode_legacy_targets_in_tx(&tx)?;
+    tx.commit()
+}
+
+/// 同事务内核；migrate 在单个 IMMEDIATE 事务中调用，失败整体回滚。
+fn ensure_opencode_legacy_targets_in_tx(tx: &Connection) -> rusqlite::Result<()> {
+    use rusqlite::OptionalExtension;
+    let parents: i64 = tx.query_row(
+        "SELECT (SELECT COUNT(*) FROM main.sqlite_schema WHERE type='table' AND name='opencode_action_arbitration' COLLATE NOCASE) \
+              * (SELECT COUNT(*) FROM main.sqlite_schema WHERE type='table' AND name='inject_queue' COLLATE NOCASE)",
+        [],
+        |row| row.get(0),
+    )?;
+    if parents == 0 {
+        return Ok(());
+    }
+    // 上一轮设计挂在父仲裁表上的缺目标通知触发器已废弃：它们引用了可能缺席的
+    // 伴表，且会干扰父表 DML。这里按全局名称+对象类型显式清理；同名索引/视图
+    // 是 OpenCode 独占形状异常，不能靠 DROP TRIGGER IF EXISTS 变成 Fatal。
+    for (name, expected_host) in [
+        (
+            "opencode_legacy_target_missing_insert",
+            "opencode_action_arbitration",
+        ),
+        (
+            "opencode_legacy_target_missing_update",
+            "opencode_action_arbitration",
+        ),
+        (
+            "opencode_legacy_targets_immutable",
+            "opencode_legacy_targets",
+        ),
+    ] {
+        let object: Option<(String, String)> = tx
+            .query_row(
+                "SELECT type, tbl_name FROM main.sqlite_schema WHERE name = ?1 COLLATE NOCASE",
+                [name],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?;
+        match object
+            .as_ref()
+            .map(|(kind, table)| (kind.as_str(), table.as_str()))
+        {
+            Some(("trigger", table)) if table.eq_ignore_ascii_case(expected_host) => {
+                tx.execute(&format!("DROP TRIGGER IF EXISTS main.{name}"), [])?;
+            }
+            Some(_) => {
+                return Err(shape_invalid(
+                    "legacy target cleanup name occupied by wrong host/type",
+                ))
+            }
+            None => {}
+        }
+    }
+    let target_kind: Option<String> = tx
+        .query_row(
+            "SELECT type FROM main.sqlite_schema WHERE name = 'opencode_legacy_targets' COLLATE NOCASE",
+            [],
+            |row| row.get(0),
+        )
+        .optional()?;
+    match target_kind.as_deref() {
+        Some("table") => {}
+        Some(_) => {
+            return Err(shape_invalid(
+                "legacy targets name occupied by non-table object",
+            ))
+        }
+        None => {
+            tx.execute_batch(
+                "CREATE TABLE main.opencode_legacy_targets (
+            queue_id INTEGER PRIMARY KEY,
+            device_id TEXT NOT NULL,
+            session_id TEXT NOT NULL,
+            action_id TEXT NOT NULL,
+            service_id TEXT NOT NULL,
+            runtime_pid INTEGER NOT NULL,
+            runtime_started_at_ms INTEGER NOT NULL,
+            service_creation INTEGER NOT NULL,
+            window_pid INTEGER NOT NULL,
+            window_started_at_ms INTEGER NOT NULL,
+            window_creation INTEGER NOT NULL,
+            window_boot TEXT,
+            launch_form TEXT NOT NULL,
+            topology TEXT NOT NULL,
+            directory TEXT NOT NULL,
+            project_id TEXT,
+            route_state TEXT,
+            route_version INTEGER,
+            UNIQUE (device_id, session_id, action_id),
+            FOREIGN KEY (queue_id) REFERENCES inject_queue(id) ON DELETE RESTRICT,
+            FOREIGN KEY (device_id, session_id, action_id)
+                REFERENCES opencode_action_arbitration(device_id, session_id, action_id)
+                ON DELETE RESTRICT DEFERRABLE INITIALLY DEFERRED
+        )",
+            )?;
+        }
+    }
+    ensure_opencode_legacy_targets_shape(tx)?;
+    // 唯一安全面放在伴表自身：
+    // * BEFORE UPDATE / DELETE 一律 ABORT（不可变、不可删除、REPLACE 的隐式
+    //   DELETE 也会被拦）；
+    // * BEFORE INSERT 只允许“真实 queue_id + 完整三元组”首次落地，重复
+    //   queue_id 或重复三元组直接 ABORT（不依赖 FK/UNIQUE/recursive_triggers）。
+    // 引用表显式 main 限定，TEMP 同名对象不能冒充。
+    tx.execute_batch(
+        "DROP TRIGGER IF EXISTS main.opencode_legacy_targets_no_update;
+        CREATE TRIGGER main.opencode_legacy_targets_no_update
+        BEFORE UPDATE ON main.opencode_legacy_targets
+        BEGIN
+            SELECT RAISE(ABORT, 'opencode_legacy_targets is immutable');
+        END;
+        DROP TRIGGER IF EXISTS main.opencode_legacy_targets_no_delete;
+        CREATE TRIGGER main.opencode_legacy_targets_no_delete
+        BEFORE DELETE ON main.opencode_legacy_targets
+        BEGIN
+            SELECT RAISE(ABORT, 'opencode_legacy_targets is immutable');
+        END;
+        DROP TRIGGER IF EXISTS main.opencode_legacy_targets_guard_insert;
+        CREATE TRIGGER main.opencode_legacy_targets_guard_insert
+        BEFORE INSERT ON main.opencode_legacy_targets
+        WHEN EXISTS (
+                SELECT 1 FROM main.opencode_legacy_targets t
+                WHERE t.queue_id = NEW.queue_id
+                   OR (t.device_id COLLATE BINARY = NEW.device_id
+                       AND t.session_id COLLATE BINARY = NEW.session_id
+                       AND t.action_id COLLATE BINARY = NEW.action_id))
+          OR NOT EXISTS (
+                SELECT 1 FROM main.inject_queue q
+                WHERE q.id = NEW.queue_id
+                  AND q.agent_type COLLATE BINARY = 'opencode'
+                  AND q.identity_source COLLATE BINARY = 'managed'
+                  AND typeof(q.action_id) = 'text' AND q.action_id <> ''
+                  AND q.action_id COLLATE BINARY = NEW.action_id
+                  AND q.device_id COLLATE BINARY = NEW.device_id
+                  AND q.session_id COLLATE BINARY = NEW.session_id
+                  AND q.sent_at IS NULL AND q.failed_reason IS NULL)
+          OR NOT EXISTS (
+                SELECT 1 FROM main.opencode_action_arbitration a
+                WHERE a.device_id COLLATE BINARY = NEW.device_id
+                  AND a.session_id COLLATE BINARY = NEW.session_id
+                  AND a.action_id COLLATE BINARY = NEW.action_id
+                  AND a.channel = 'legacy'
+                  AND a.legacy_queue_id = NEW.queue_id
+                  AND a.state = 'reserved'
+                  AND (SELECT COUNT(*) FROM main.opencode_action_arbitration a2
+                       WHERE a2.legacy_queue_id = NEW.queue_id) = 1)
+        BEGIN
+            SELECT RAISE(ABORT, 'opencode_legacy_targets insert refused');
+        END;",
+    )?;
+    // 待发行回填：阶段 1 只映射已发送行（sent_at>0 → submitted）；仍 pending 且
+    // 与 legacy 仲裁 1:1 对位（设备/会话全等、action_id 未冲突）的行在此补齐
+    // action_id + managed 身份，使后续缺证冻结与 DAO 认领能按真实身份对位；
+    // 坏关联（冲突/重复引用/非整数指针）保持原样，由 hold/冻结面保守处理。
+    tx.execute(
+        "UPDATE main.inject_queue AS q
+         SET action_id = (
+             SELECT a.action_id FROM main.opencode_action_arbitration a
+             WHERE a.channel = 'legacy'
+               AND typeof(a.legacy_queue_id) = 'integer' AND a.legacy_queue_id = q.id
+               AND typeof(a.action_id) = 'text' AND a.action_id <> ''
+               AND a.device_id COLLATE BINARY = q.device_id
+               AND a.session_id COLLATE BINARY = q.session_id),
+             identity_source = 'managed'
+         WHERE q.id > 0 AND q.sent_at IS NULL AND q.failed_reason IS NULL
+           AND q.agent_type COLLATE BINARY = 'opencode'
+           AND q.identity_source COLLATE BINARY IN ('unknown', 'managed')
+           AND (q.action_id IS NULL OR q.action_id = '')
+           AND EXISTS (
+               SELECT 1 FROM main.opencode_action_arbitration a
+               WHERE a.channel = 'legacy'
+                 AND typeof(a.legacy_queue_id) = 'integer' AND a.legacy_queue_id = q.id
+                 AND typeof(a.action_id) = 'text' AND a.action_id <> ''
+                 AND a.device_id COLLATE BINARY = q.device_id
+                 AND a.session_id COLLATE BINARY = q.session_id
+                 AND (SELECT COUNT(*) FROM main.opencode_action_arbitration a2
+                      WHERE a2.legacy_queue_id = q.id) = 1)",
+        [],
+    )?;
+    // 缺可靠原目标的历史行：可能已提交（dispatching，无发送证据）先降为
+    // unconfirmed 并冻结 `legacy_unknown`；未发行（reserved）冻结
+    // `legacy_target_missing`。只处理证据/身份可对位的行，坏关联保持原样。
+    tx.execute(
+        "UPDATE main.opencode_action_arbitration AS a SET state = 'unconfirmed'
+         WHERE a.channel = 'legacy' AND a.state = 'dispatching'
+           AND typeof(a.legacy_queue_id) = 'integer' AND a.legacy_queue_id > 0
+           AND typeof(a.action_id) = 'text' AND a.action_id <> ''
+           AND (SELECT COUNT(*) FROM main.opencode_action_arbitration a2
+                WHERE a2.legacy_queue_id = a.legacy_queue_id) = 1
+           AND NOT EXISTS (
+               SELECT 1 FROM main.opencode_legacy_targets t
+               WHERE t.queue_id = a.legacy_queue_id
+                 AND t.device_id COLLATE BINARY = a.device_id
+                 AND t.session_id COLLATE BINARY = a.session_id
+                 AND t.action_id COLLATE BINARY = a.action_id)
+           AND EXISTS (
+               SELECT 1 FROM main.inject_queue q
+               WHERE q.id = a.legacy_queue_id
+                 AND q.agent_type COLLATE BINARY = 'opencode'
+                 AND q.identity_source COLLATE BINARY IN ('unknown','managed')
+                 AND q.device_id COLLATE BINARY = a.device_id
+                 AND q.session_id COLLATE BINARY = a.session_id
+                 AND q.sent_at IS NULL AND q.failed_reason IS NULL
+                 AND (q.action_id IS NULL OR (typeof(q.action_id) = 'text' AND q.action_id <> '' AND q.action_id COLLATE BINARY = a.action_id)))",
+        [],
+    )?;
+    tx.execute(
+        "UPDATE main.inject_queue AS q SET frozen_reason = 'legacy_unknown'
+         WHERE q.frozen_reason IS NULL AND q.sent_at IS NULL AND q.failed_reason IS NULL
+           AND q.agent_type COLLATE BINARY = 'opencode'
+           AND q.identity_source COLLATE BINARY IN ('unknown','managed')
+           AND EXISTS (
+               SELECT 1 FROM main.opencode_action_arbitration a
+               WHERE a.channel = 'legacy' AND a.state = 'unconfirmed'
+                 AND typeof(a.legacy_queue_id) = 'integer' AND a.legacy_queue_id = q.id
+                 AND typeof(a.action_id) = 'text' AND a.action_id <> ''
+                 AND (SELECT COUNT(*) FROM main.opencode_action_arbitration a2
+                      WHERE a2.legacy_queue_id = q.id) = 1
+                 AND a.device_id COLLATE BINARY = q.device_id
+                 AND a.session_id COLLATE BINARY = q.session_id
+                 AND (q.action_id IS NULL OR (typeof(q.action_id) = 'text' AND q.action_id <> '' AND q.action_id COLLATE BINARY = a.action_id))
+                 AND NOT EXISTS (
+                     SELECT 1 FROM main.opencode_legacy_targets t
+                     WHERE t.queue_id = a.legacy_queue_id
+                       AND t.device_id COLLATE BINARY = a.device_id
+                       AND t.session_id COLLATE BINARY = a.session_id
+                       AND t.action_id COLLATE BINARY = a.action_id))",
+        [],
+    )?;
+    tx.execute(
+        "UPDATE main.inject_queue AS q SET frozen_reason = 'legacy_target_missing'
+         WHERE q.frozen_reason IS NULL AND q.sent_at IS NULL AND q.failed_reason IS NULL
+           AND q.agent_type COLLATE BINARY = 'opencode'
+           AND q.identity_source COLLATE BINARY IN ('unknown','managed')
+           AND EXISTS (
+               SELECT 1 FROM main.opencode_action_arbitration a
+               WHERE a.channel = 'legacy' AND a.state = 'reserved'
+                 AND typeof(a.legacy_queue_id) = 'integer' AND a.legacy_queue_id = q.id
+                 AND typeof(a.action_id) = 'text' AND a.action_id <> ''
+                 AND (SELECT COUNT(*) FROM main.opencode_action_arbitration a2
+                      WHERE a2.legacy_queue_id = q.id) = 1
+                 AND a.device_id COLLATE BINARY = q.device_id
+                 AND a.session_id COLLATE BINARY = q.session_id
+                 AND (q.action_id IS NULL OR (typeof(q.action_id) = 'text' AND q.action_id <> '' AND q.action_id COLLATE BINARY = a.action_id))
+                 AND NOT EXISTS (
+                     SELECT 1 FROM main.opencode_legacy_targets t
+                     WHERE t.queue_id = a.legacy_queue_id
+                       AND t.device_id COLLATE BINARY = a.device_id
+                       AND t.session_id COLLATE BINARY = a.session_id
+                       AND t.action_id COLLATE BINARY = a.action_id))",
+        [],
+    )?;
+    Ok(())
+}
+
+/// 伴表形状守卫：只接受本实现发布过的受控投影。
+///
+/// 显式固定 main：系统表查 `main.sqlite_schema`，PRAGMA 一律带 `'main'`；TEMP
+/// 同名对象不能冒充。校验 rowid 别名、`table_xinfo` 隐藏/生成列、非 partial 的
+/// BINARY 三元组唯一索引、两条完整 FK（含列映射与 ON DELETE RESTRICT）以及列名/
+/// 类型/NOT NULL/默认值/PK 顺序。FK 是否启用不影响本校验，也不把它当唯一防线。
+fn ensure_opencode_legacy_targets_shape(conn: &Connection) -> rusqlite::Result<()> {
+    use rusqlite::OptionalExtension;
+    let object_type: Option<String> = conn
+        .query_row(
+            "SELECT type FROM main.sqlite_schema WHERE name='opencode_legacy_targets' COLLATE NOCASE",
+            [],
+            |row| row.get(0),
+        )
+        .optional()?;
+    if object_type.as_deref() != Some("table") {
+        return Err(shape_invalid("opencode shape guard"));
+    }
+    // queue_id INTEGER PRIMARY KEY 必须是 rowid 别名：先用 table_list 识别
+    // WITHOUT ROWID（专属形状异常），不靠 rowid prepare 先抛普通 SQL 错误；
+    // `INTEGER PRIMARY KEY DESC` 会生成独立 pk 索引，必须拒绝。
+    if table_without_rowid(conn, "opencode_legacy_targets")? {
+        return Err(shape_invalid("legacy targets table is WITHOUT ROWID"));
+    }
+    conn.prepare("SELECT rowid FROM main.opencode_legacy_targets LIMIT 0")?;
+    let pk_indexes: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM pragma_index_list('opencode_legacy_targets','main') WHERE origin='pk'",
+        [],
+        |row| row.get(0),
+    )?;
+    if pk_indexes != 0 {
+        return Err(shape_invalid("opencode shape guard"));
+    }
+    let columns: Vec<(String, String, i64, Option<String>, i64, i64)> = {
+        let mut stmt = conn.prepare("SELECT name,type,\"notnull\",dflt_value,pk,hidden FROM pragma_table_xinfo('opencode_legacy_targets','main')")?;
+        let rows = stmt.query_map([], |row| {
+            Ok((
+                row.get(0)?,
+                row.get(1)?,
+                row.get(2)?,
+                row.get(3)?,
+                row.get(4)?,
+                row.get(5)?,
+            ))
+        })?;
+        rows.collect::<rusqlite::Result<_>>()?
+    };
+    let expected = [
+        ("queue_id", "INTEGER", 0i64, 1i64),
+        ("device_id", "TEXT", 1, 0),
+        ("session_id", "TEXT", 1, 0),
+        ("action_id", "TEXT", 1, 0),
+        ("service_id", "TEXT", 1, 0),
+        ("runtime_pid", "INTEGER", 1, 0),
+        ("runtime_started_at_ms", "INTEGER", 1, 0),
+        ("service_creation", "INTEGER", 1, 0),
+        ("window_pid", "INTEGER", 1, 0),
+        ("window_started_at_ms", "INTEGER", 1, 0),
+        ("window_creation", "INTEGER", 1, 0),
+        ("window_boot", "TEXT", 0, 0),
+        ("launch_form", "TEXT", 1, 0),
+        ("topology", "TEXT", 1, 0),
+        ("directory", "TEXT", 1, 0),
+        ("project_id", "TEXT", 0, 0),
+        ("route_state", "TEXT", 0, 0),
+        ("route_version", "INTEGER", 0, 0),
+    ];
+    if columns.len() != expected.len() || columns.iter().filter(|c| c.4 != 0).count() != 1 {
+        return Err(shape_invalid("opencode shape guard"));
+    }
+    for (index, (name, ty, notnull, pk)) in expected.iter().enumerate() {
+        let (actual_name, actual_ty, actual_notnull, actual_default, actual_pk, hidden) =
+            &columns[index];
+        if actual_name.as_str() != *name
+            || !actual_ty.eq_ignore_ascii_case(ty)
+            || *actual_notnull != *notnull
+            || *actual_pk != *pk
+            || *hidden != 0
+            || actual_default.is_some()
+        {
+            return Err(shape_invalid("opencode shape guard"));
+        }
+    }
+    // 唯一索引只允许三元组这一个（含 partial 在内全部计入）：额外唯一键会给
+    // REPLACE/UPSERT 提供破坏旧目标的冲突面。
+    let unique_indexes: Vec<(String, i64)> = {
+        let mut stmt = conn.prepare(
+            "SELECT name,partial FROM pragma_index_list('opencode_legacy_targets','main') WHERE \"unique\"=1",
+        )?;
+        let rows = stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?;
+        rows.collect::<rusqlite::Result<_>>()?
+    };
+    if unique_indexes.len() != 1 || unique_indexes[0].1 != 0 {
+        return Err(shape_invalid("opencode shape guard"));
+    }
+    {
+        let name = &unique_indexes[0].0;
+        let mut columns = conn.prepare(
+            "SELECT name,coll,key FROM pragma_index_xinfo(?1,'main') WHERE key=1 ORDER BY seqno",
+        )?;
+        let values: Vec<(String, String, i64)> = columns
+            .query_map([name], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?
+            .collect::<rusqlite::Result<_>>()?;
+        let keys: Vec<(String, String)> = values
+            .into_iter()
+            .map(|(name, coll, _)| (name, coll))
+            .collect();
+        let expected_keys = vec![
+            ("device_id".to_string(), "BINARY".to_string()),
+            ("session_id".to_string(), "BINARY".to_string()),
+            ("action_id".to_string(), "BINARY".to_string()),
+        ];
+        if keys != expected_keys {
+            return Err(shape_invalid("opencode shape guard"));
+        }
+    }
+    type ForeignKeyRow = (i64, i64, String, String, String, String, String, String);
+    let fks: Vec<ForeignKeyRow> = {
+        let mut stmt = conn.prepare("SELECT id,seq,\"table\",\"from\",\"to\",on_update,on_delete,match FROM pragma_foreign_key_list('opencode_legacy_targets','main') ORDER BY id,seq")?;
+        let rows = stmt.query_map([], |row| {
+            Ok((
+                row.get(0)?,
+                row.get(1)?,
+                row.get(2)?,
+                row.get(3)?,
+                row.get(4)?,
+                row.get(5)?,
+                row.get(6)?,
+                row.get(7)?,
+            ))
+        })?;
+        rows.collect::<rusqlite::Result<_>>()?
+    };
+    // 只允许两条 FK、共 4 行；任何额外 FK 或其它引用表都拒绝。
+    if fks.len() != 4 {
+        return Err(shape_invalid("opencode shape guard"));
+    }
+    let queue_fks: Vec<&ForeignKeyRow> = fks
+        .iter()
+        .filter(|row| row.2.eq_ignore_ascii_case("inject_queue"))
+        .collect();
+    let arbitration_fks: Vec<&ForeignKeyRow> = fks
+        .iter()
+        .filter(|row| row.2.eq_ignore_ascii_case("opencode_action_arbitration"))
+        .collect();
+    if queue_fks.len() != 1 || arbitration_fks.len() != 3 {
+        return Err(shape_invalid("opencode shape guard"));
+    }
+    let queue_fk = queue_fks[0];
+    if queue_fk.3 != "queue_id"
+        || queue_fk.4 != "id"
+        || !queue_fk.5.eq_ignore_ascii_case("NO ACTION")
+        || !queue_fk.6.eq_ignore_ascii_case("RESTRICT")
+        || !queue_fk.7.eq_ignore_ascii_case("NONE")
+        || queue_fk.0 == arbitration_fks[0].0
+    {
+        return Err(shape_invalid("opencode shape guard"));
+    }
+    for (seq, name) in [(0i64, "device_id"), (1, "session_id"), (2, "action_id")] {
+        let fk = arbitration_fks
+            .iter()
+            .find(|row| row.1 == seq)
+            .ok_or(shape_invalid("opencode shape guard"))?;
+        if fk.3 != name
+            || fk.4 != name
+            || !fk.5.eq_ignore_ascii_case("NO ACTION")
+            || !fk.6.eq_ignore_ascii_case("RESTRICT")
+            || !fk.7.eq_ignore_ascii_case("NONE")
+        {
+            return Err(shape_invalid("opencode shape guard"));
+        }
+    }
+    Ok(())
+}
+
+/// OpenCode 独占对象的迁移故障分类（2026-12-03 裁决）：
+/// - `Shape`：仅带 [`OPENCODE_SHAPE_MARKER`] 内部标记的显式形状守卫拒绝，可归因到
+///   OpenCode 独占对象 → 局部禁用旧路，不删对象、不拖垮共享初始化；
+/// - `Fatal`：其它 SQLite 错误（CORRUPT/NOTADB/IO、共享表列缺失、约束故障等）
+///   一律上抛，由连接初始化按 `DB_INIT_FATAL` 处理，绝不吞。
+enum OpenCodeMigrationFault {
+    Shape(String),
+    Fatal(String),
+}
+
+fn classify_opencode_step<T>(
+    step: &'static str,
+    result: rusqlite::Result<T>,
+) -> Result<T, OpenCodeMigrationFault> {
+    result.map_err(|e| match opencode_shape_detail(&e) {
+        Some(detail) => OpenCodeMigrationFault::Shape(format!("{step}: {detail}")),
+        None => OpenCodeMigrationFault::Fatal(format!("{step}: {e}")),
+    })
+}
+
+/// OpenCode outbox/native 专属表与索引（2026-12-03）：索引不得在 schema 主批
+/// 对未验证表执行。这里先按 main.sqlite_schema type 与索引所需列做专属形状校验，
+/// 非表/缺列/索引名被非 index 占用 → 专属 Shape；其它 SQL/IO 错误仍 Fatal。
+/// **重绑证据表完整形状校验**（迁移与运行时共用同一实现）。
+///
+/// 判据（全部按真实 DDL 读回，不凭印象假设）：
+/// * 必须是 `main` 的**普通 rowid 表**（排除视图/虚拟表/影表/WITHOUT ROWID）；
+/// * 八列按**列名**齐全、无多余可见列、无生成/隐藏列、类型匹配；除主键外
+///   全部 `NOT NULL` 且非 PK；主键列 `pk=1`（`TEXT PRIMARY KEY` 不隐含 NOT NULL，
+///   故 notnull 接受 0/1）；
+/// * 唯一索引恰一个、`origin='pk'`、非 partial、单键 `rebind_action_id`，
+///   且该键的 **collation 必须是 BINARY**（NOCASE 会把大小写不同的 id 折叠成
+///   同一键，导致证据被覆盖）。
+///
+/// 形状不符返回带 Shape 标记的错误（可由调用方归类为「局部禁用」）；查询本身
+/// 的 SQLite 错误原样传播，不伪装成形状问题。
+pub(crate) fn ensure_opencode_rebind_evidence_shape(conn: &Connection) -> rusqlite::Result<()> {
+    const EVIDENCE_COLUMNS: [(&str, &str); 8] = [
+        ("rebind_action_id", "TEXT"),
+        ("source_action_id", "TEXT"),
+        ("format_version", "INTEGER"),
+        ("source_frozen_json", "TEXT"),
+        ("source_frozen_sha256", "TEXT"),
+        ("queued_frozen_json", "TEXT"),
+        ("queued_frozen_sha256", "TEXT"),
+        ("created_at", "INTEGER"),
+    ];
+    let tx = conn;
+    // 表不存在 / 被非普通表占用 → Shape（不是真实 SQL 错误）。这样运行时探针
+    // 在缺表时得到「不可用」，而不是把 `QueryReturnedNoRows` 当 Fatal 抛出。
+    match main_object_kind(tx, "opencode_rebind_evidence")? {
+        Some(kind) if kind.eq_ignore_ascii_case("table") => {}
+        Some(_) => {
+            return Err(shape_invalid(
+                "rebind evidence object name occupied by non-table",
+            ))
+        }
+        None => return Err(shape_invalid("rebind evidence table missing")),
+    }
+    if table_without_rowid(tx, "opencode_rebind_evidence")? {
+        return Err(shape_invalid("rebind evidence table is WITHOUT ROWID"));
+    }
+    // 按**列名**校验而不是位置：列顺序、内联/表级 PRIMARY KEY、引号风格都属
+    // 语义等价的合法写法，不得误拒本实现既可能遇到的合法表。要求：八列齐全、
+    // 无多余可见列、无生成/隐藏列、类型匹配；除主键外全部 NOT NULL。
+    let columns: Vec<(String, String, i64, i64, i64)> = {
+        let mut stmt = tx.prepare(
+            "SELECT name,type,\"notnull\",pk,hidden FROM pragma_table_xinfo('opencode_rebind_evidence','main')",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok((
+                row.get(0)?,
+                row.get(1)?,
+                row.get(2)?,
+                row.get(3)?,
+                row.get(4)?,
+            ))
+        })?;
+        rows.collect::<rusqlite::Result<_>>()?
+    };
+    let visible: Vec<(String, String, i64, i64, i64)> =
+        columns.iter().filter(|c| c.4 == 0).cloned().collect();
+    if visible.len() != EVIDENCE_COLUMNS.len() || columns.iter().any(|c| c.4 != 0) {
+        return Err(shape_invalid(
+            "rebind evidence table has unexpected or hidden columns",
+        ));
+    }
+    for (name, ty) in EVIDENCE_COLUMNS {
+        let Some((_, actual_ty, actual_notnull, actual_pk, _)) =
+            visible.iter().find(|c| c.0.eq_ignore_ascii_case(name))
+        else {
+            return Err(shape_invalid("rebind evidence table missing column"));
+        };
+        if !actual_ty.eq_ignore_ascii_case(ty) {
+            return Err(shape_invalid("rebind evidence table column type mismatch"));
+        }
+        if name == "rebind_action_id" {
+            // TEXT PRIMARY KEY：pk=1 即可；notnull 由真实 DDL 决定，不假设
+            // （普通 rowid 表不隐含 NOT NULL，语义等价合法表可能是 0）。
+            if *actual_pk != 1 || !(*actual_notnull == 0 || *actual_notnull == 1) {
+                return Err(shape_invalid(
+                    "rebind evidence primary key column shape mismatch",
+                ));
+            }
+        } else if *actual_pk != 0 || *actual_notnull != 1 {
+            return Err(shape_invalid(
+                "rebind evidence required column must be NOT NULL non-key",
+            ));
+        }
+    }
+    // 主键必须真实唯一：存在且仅存在一个 origin='pk' 的索引，键列恰为
+    // rebind_action_id，且所有唯一索引只有这一个（额外唯一键会提供
+    // REPLACE/UPSERT 覆盖面）。
+    let unique_indexes: Vec<(String, i64, String)> = {
+        let mut stmt = tx.prepare(
+            "SELECT name,partial,origin FROM pragma_index_list('opencode_rebind_evidence','main') WHERE \"unique\"=1",
+        )?;
+        let rows = stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?;
+        rows.collect::<rusqlite::Result<_>>()?
+    };
+    if unique_indexes.len() != 1 {
+        return Err(shape_invalid(
+            "rebind evidence table must have exactly one unique index",
+        ));
+    }
+    let (index_name, partial, origin) = &unique_indexes[0];
+    if *partial != 0 || !origin.eq_ignore_ascii_case("pk") {
+        return Err(shape_invalid(
+            "rebind evidence unique index is not the plain primary key",
+        ));
+    }
+    // **既有表的主键 collation 必须逐项校验**：新建表的 DDL 写 `COLLATE BINARY`
+    // 只约束新库；兼容旧表可能被建成 `NOCASE`（或其它 collation），那会把
+    // 大小写不同的 action id 折叠成同一键，导致证据被覆盖。这里从
+    // `pragma_index_xinfo` 读回真实 collation 并要求为 BINARY。
+    let keys: Vec<(String, i64, String)> = {
+        let mut stmt = tx.prepare(
+            "SELECT name,key,coll FROM pragma_index_xinfo(?1,'main') WHERE key=1 ORDER BY seqno",
+        )?;
+        let rows = stmt.query_map([index_name], |row| {
+            Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+        })?;
+        rows.collect::<rusqlite::Result<_>>()?
+    };
+    if keys.len() != 1 || !keys[0].0.eq_ignore_ascii_case("rebind_action_id") || keys[0].1 != 1 {
+        return Err(shape_invalid(
+            "rebind evidence primary key is not the single action id",
+        ));
+    }
+    // `pragma_index_xinfo.coll` 对非表达式列给出列/索引的 collation 名。
+    if !keys[0].2.eq_ignore_ascii_case("BINARY") {
+        return Err(shape_invalid(
+            "rebind evidence primary key collation is not BINARY",
+        ));
+    }
+    Ok(())
+}
+
+fn ensure_opencode_native_objects_in_tx(tx: &Connection) -> rusqlite::Result<()> {
+    use rusqlite::OptionalExtension;
+    let table_checks: [(&str, &[&str]); 5] = [
+        ("opencode_outbox", &["session_id", "seq"]),
+        (
+            "opencode_native_creates",
+            &["session_id", "device_id", "record_json"],
+        ),
+        (
+            "opencode_native_actions",
+            &[
+                "session_id",
+                "state",
+                "device_id",
+                "action_id",
+                "operation",
+                "reason_code",
+            ],
+        ),
+        ("opencode_native_claims", &["session_id"]),
+        (
+            "opencode_native_create_status",
+            &[
+                "device_id",
+                "request_id",
+                "state",
+                "intent_sha256",
+                "session_id",
+                "window_identity",
+                "detail",
+                "updated_at",
+            ],
+        ),
+    ];
+    for (table, columns) in table_checks {
+        // 虚拟表在 `sqlite_schema.type` 里也写作 `table`；必须用 `pragma_table_list`
+        // 的 type 精确区分，否则同名虚表会被当成合法普通表放行。
+        match main_object_kind(tx, table)? {
+            Some(kind) if kind.eq_ignore_ascii_case("table") => {}
+            Some(_) => {
+                return Err(shape_invalid(
+                    "native/outbox object name occupied by non-table",
+                ))
+            }
+            None => return Err(shape_invalid("native/outbox table missing")),
+        }
+        for column in columns {
+            // 缺列 = 形状问题（Shape）；查询本身失败必须原样上抛（Fatal）。
+            if !column_status(tx, table, column)? {
+                return Err(shape_invalid("native/outbox table missing index column"));
+            }
+        }
+    }
+    // 图2 单次状态伴表：复合主键必须恰为 (device_id, request_id) 且两列 NOT NULL。
+    // 同名对象不是普通表（表检查已挡 view/virtual）或键序不符 → OpenCode Shape，
+    // 该域局部禁用；读口只能得到 unknown，绝不据此给重发许可。
+    {
+        let mut stmt = tx.prepare(
+            "SELECT name, pk, \"notnull\" FROM pragma_table_info('opencode_native_create_status','main')
+             WHERE pk > 0 ORDER BY pk",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, i64>(1)?,
+                row.get::<_, i64>(2)?,
+            ))
+        })?;
+        let mut pk = Vec::new();
+        for row in rows {
+            pk.push(row?);
+        }
+        if pk.len() != 2
+            || pk[0].0 != "device_id"
+            || pk[0].1 != 1
+            || pk[1].0 != "request_id"
+            || pk[1].1 != 2
+            || pk.iter().any(|(_, _, notnull)| *notnull != 1)
+        {
+            return Err(shape_invalid("create status primary key layout invalid"));
+        }
+    }
+    // 重绑替换的只读证据伴表（Task 5a，2026-12-03 架构裁决）：迁移只加表并做
+    // 形状检查，不回填旧行、不推断缺证。表名被非表对象占用、列形状不符、主键
+    // 不唯一/可为 NULL 重复，一律归入 OpenCode 专属 Shape（局部禁用），不拖垮
+    // 共享初始化。
+    //
+    // 形状判据以**真实 DDL**为准，不凭印象假设：普通 rowid 表的 `TEXT PRIMARY KEY`
+    // 在 SQLite 中**不隐含 NOT NULL**（`pragma_table_xinfo` 的 notnull 为 0，且
+    // 历史上允许 NULL 值）。因此这里对主键列接受 notnull ∈ {0,1}，但必须
+    // pk=1，并用 `pragma_index_list` 证明存在唯一的主键索引且键列恰为
+    // `rebind_action_id`；其余七列一律要求 notnull=1、pk=0。
+    {
+        // **虚拟表/视图同名一律归 OpenCode Shape**：`sqlite_schema.type` 会把虚拟表
+        // 记成 table，必须先用 `pragma_table_list` 的 type 精确区分；缺失才建表。
+        // **同名 index/trigger 也不能当缺对象去建表**：`pragma_table_list` 只列
+        // schema 对象里的表类，同名索引不在其中——若直接建表会撞名失败并把真实
+        // 命名冲突报成 SQL 错误（Fatal）。因此缺失时必须再用 `sqlite_schema` 确认
+        // 该名字在 main 里完全没被任何对象占用，才允许 CREATE。
+        // 查询本身的真实 SQLite 错误原样上抛（Fatal），不降级成 Shape。
+        match main_object_kind(tx, "opencode_rebind_evidence")? {
+            None => {
+                let occupied: i64 = tx.query_row(
+                    "SELECT COUNT(*) FROM main.sqlite_schema \
+                     WHERE name COLLATE NOCASE = 'opencode_rebind_evidence'",
+                    [],
+                    |row| row.get(0),
+                )?;
+                if occupied != 0 {
+                    return Err(shape_invalid(
+                        "rebind evidence object name occupied by non-table",
+                    ));
+                }
+                tx.execute_batch(
+                    // 主键显式 `COLLATE BINARY`：大小写不同的 action id 是不同键，
+                    // 绝不能被 NOCASE 折叠成同一行（否则重复写入会覆盖前一条证据）。
+                    "CREATE TABLE IF NOT EXISTS main.opencode_rebind_evidence (
+                        rebind_action_id      TEXT PRIMARY KEY COLLATE BINARY,
+                        source_action_id      TEXT NOT NULL,
+                        format_version        INTEGER NOT NULL,
+                        source_frozen_json    TEXT NOT NULL,
+                        source_frozen_sha256  TEXT NOT NULL,
+                        queued_frozen_json    TEXT NOT NULL,
+                        queued_frozen_sha256  TEXT NOT NULL,
+                        created_at            INTEGER NOT NULL
+                    );",
+                )?
+            }
+            Some(kind) if kind.eq_ignore_ascii_case("table") => {}
+            Some(_) => {
+                return Err(shape_invalid(
+                    "rebind evidence object name occupied by non-table",
+                ))
+            }
+        }
+        // 形状校验与运行时复用**同一实现**（列/类型/NOT NULL/主键唯一/BINARY/rowid）。
+        ensure_opencode_rebind_evidence_shape(tx)?;
+    }
+    let indexes: [(&str, &str, &[&str], bool, &str); 6] = [
+        (
+            "idx_opencode_outbox_session",
+            "opencode_outbox",
+            &["session_id", "seq"],
+            false,
+            "CREATE INDEX IF NOT EXISTS main.idx_opencode_outbox_session
+             ON opencode_outbox(session_id, seq);",
+        ),
+        (
+            "idx_opencode_native_creates_session",
+            "opencode_native_creates",
+            &["session_id"],
+            false,
+            "CREATE INDEX IF NOT EXISTS main.idx_opencode_native_creates_session
+             ON opencode_native_creates(session_id);",
+        ),
+        (
+            "idx_opencode_native_creates_first_action",
+            "opencode_native_creates",
+            &["device_id"],
+            true,
+            "CREATE INDEX IF NOT EXISTS main.idx_opencode_native_creates_first_action
+             ON opencode_native_creates(device_id, json_extract(record_json, '$.first_action_id'));",
+        ),
+        (
+            "idx_opencode_native_actions_session",
+            "opencode_native_actions",
+            &["session_id", "state"],
+            false,
+            "CREATE INDEX IF NOT EXISTS main.idx_opencode_native_actions_session
+             ON opencode_native_actions(session_id, state);",
+        ),
+        (
+            "idx_opencode_native_actions_device",
+            "opencode_native_actions",
+            &["device_id", "action_id"],
+            false,
+            "CREATE INDEX IF NOT EXISTS main.idx_opencode_native_actions_device
+             ON opencode_native_actions(device_id, action_id);",
+        ),
+        (
+            "idx_opencode_native_claims_session",
+            "opencode_native_claims",
+            &["session_id"],
+            false,
+            "CREATE INDEX IF NOT EXISTS main.idx_opencode_native_claims_session
+             ON opencode_native_claims(session_id);",
+        ),
+    ];
+    for (name, table, columns, allow_expression_tail, ddl) in indexes {
+        let kind: Option<String> = tx
+            .query_row(
+                "SELECT type FROM main.sqlite_schema WHERE name = ?1 COLLATE NOCASE",
+                [name],
+                |row| row.get(0),
+            )
+            .optional()?;
+        match kind.as_deref() {
+            Some("index") => {
+                if !index_definition_matches(
+                    tx,
+                    name,
+                    table,
+                    false,
+                    false,
+                    columns,
+                    allow_expression_tail,
+                )? {
+                    return Err(shape_invalid("native/outbox index definition mismatch"));
+                }
+            }
+            Some(_) => {
+                return Err(shape_invalid(
+                    "native/outbox index name occupied by non-index",
+                ))
+            }
+            None => tx.execute_batch(ddl)?,
+        }
+    }
+    Ok(())
+}
+
+/// Windows OpenCode 队列专属对象（2026-12-03）：索引/触发器不得在 schema 主批次
+/// 对未验证对象执行。这里按 main.sqlite_schema 的 type/tbl_name 与 actions 表已知
+/// 形状校验后建索引/触发器；非表同名对象或形状不符 = 专属 Shape，Fatal 不吞。
+fn ensure_opencode_windows_queue_objects_in_tx(tx: &Connection) -> rusqlite::Result<()> {
+    use rusqlite::OptionalExtension;
+    for name in [
+        "opencode_windows_queue_scopes",
+        "opencode_windows_queue_credentials",
+        "opencode_windows_queue_actions",
+    ] {
+        // 同上：虚拟表在 sqlite_schema 里也是 `table`，必须按 `pragma_table_list`
+        // 的 type 精确区分（同名虚表 ⇒ OpenCode Shape，局部禁用）。
+        match main_object_kind(tx, name)? {
+            Some(kind) if kind.eq_ignore_ascii_case("table") => {}
+            Some(_) => {
+                return Err(shape_invalid(
+                    "windows queue object name occupied by non-table",
+                ))
+            }
+            None => return Err(shape_invalid("windows queue table missing")),
+        }
+    }
+    let columns: Vec<(String, String, i64, i64)> = {
+        let mut stmt = tx.prepare(
+            "SELECT name, type, \"notnull\", pk FROM pragma_table_info('opencode_windows_queue_actions','main')",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+        })?;
+        rows.collect::<rusqlite::Result<_>>()?
+    };
+    let expected = [
+        ("action_id", "TEXT", 0i64, 1i64),
+        ("scope", "TEXT", 1, 0),
+        ("route_version", "INTEGER", 0, 0),
+    ];
+    if columns.len() != expected.len() {
+        return Err(shape_invalid("windows queue actions column count mismatch"));
+    }
+    for (index, (name, ty, notnull, pk)) in expected.iter().enumerate() {
+        let (actual_name, actual_ty, actual_notnull, actual_pk) = &columns[index];
+        if actual_name.as_str() != *name
+            || !actual_ty.eq_ignore_ascii_case(ty)
+            || *actual_notnull != *notnull
+            || *actual_pk != *pk
+        {
+            return Err(shape_invalid("windows queue actions shape mismatch"));
+        }
+    }
+    let index_kind: Option<String> = tx
+        .query_row(
+            "SELECT type FROM main.sqlite_schema WHERE name = 'idx_opencode_windows_queue_actions_scope' COLLATE NOCASE",
+            [],
+            |row| row.get(0),
+        )
+        .optional()?;
+    match index_kind.as_deref() {
+        Some("index") => {
+            if !index_definition_matches(
+                tx,
+                "idx_opencode_windows_queue_actions_scope",
+                "opencode_windows_queue_actions",
+                false,
+                false,
+                &["scope"],
+                false,
+            )? {
+                return Err(shape_invalid(
+                    "windows queue scope index definition mismatch",
+                ));
+            }
+        }
+        Some(_) => {
+            return Err(shape_invalid(
+                "windows queue scope index name occupied by non-index",
+            ))
+        }
+        None => {
+            tx.execute_batch(
+                "CREATE INDEX IF NOT EXISTS main.idx_opencode_windows_queue_actions_scope
+                 ON opencode_windows_queue_actions(scope);",
+            )?;
+        }
+    }
+    let trigger: Option<(String, String)> = tx
+        .query_row(
+            "SELECT type, tbl_name FROM main.sqlite_schema WHERE name = 'opencode_windows_queue_revision' COLLATE NOCASE",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()?;
+    match trigger
+        .as_ref()
+        .map(|(kind, table)| (kind.as_str(), table.as_str()))
+    {
+        Some(("trigger", table)) if table.eq_ignore_ascii_case("opencode_native_actions") => {}
+        Some(_) => {
+            return Err(shape_invalid(
+                "windows queue revision trigger wrong type/host",
+            ))
+        }
+        None => {
+            for name in [
+                "opencode_native_actions",
+                "opencode_outbox",
+                "opencode_windows_queue_scopes",
+                "opencode_windows_queue_actions",
+            ] {
+                // 同名虚表/视图不得作为触发器引用目标：按 `pragma_table_list`
+                // 的 type 精确判定（真实 SQL 错误上抛 Fatal，不降级为 Shape）。
+                if !is_plain_main_table(tx, name)? {
+                    return Err(shape_invalid(
+                        "windows queue revision trigger referenced table missing",
+                    ));
+                }
+            }
+            tx.execute_batch(
+                "CREATE TRIGGER main.opencode_windows_queue_revision
+                 AFTER UPDATE OF state, reason_code ON opencode_native_actions
+                 WHEN (OLD.state IS NOT NEW.state OR OLD.reason_code IS NOT NEW.reason_code)
+                   AND (NEW.operation IN ('send','rebind_outbox') OR EXISTS (
+                       SELECT 1 FROM opencode_outbox WHERE action_id=NEW.action_id))
+                 BEGIN
+                     UPDATE opencode_windows_queue_scopes SET revision=revision+1
+                     WHERE scope=(SELECT scope FROM opencode_windows_queue_actions WHERE action_id=NEW.action_id);
+                 END;",
+            )?;
+        }
+    }
+    Ok(())
+}
+
+/// 仲裁表守卫（索引/触发器）校验与创建，在精确 hold 独立提交之后执行。
+/// 形状/宿主/定义不兼容只局部禁 OpenCode，不回滚已提交 hold。
+fn ensure_opencode_arbitration_guards_in_tx(tx: &Connection) -> rusqlite::Result<()> {
+    use rusqlite::OptionalExtension;
+    let exists: bool = tx
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM main.sqlite_schema WHERE type='table' AND name='opencode_action_arbitration' COLLATE NOCASE)",
+            [],
+            |row| row.get::<_, i64>(0),
+        )
+        .map(|value| value != 0)?;
+    if !exists {
+        return Ok(());
+    }
+    let index_kind: Option<String> = tx
+        .query_row(
+            "SELECT type FROM main.sqlite_schema WHERE name = 'idx_opencode_arbitration_queue' COLLATE NOCASE",
+            [],
+            |row| row.get(0),
+        )
+        .optional()?;
+    match index_kind.as_deref() {
+        Some("index") => {
+            if !index_definition_matches(
+                tx,
+                "idx_opencode_arbitration_queue",
+                "opencode_action_arbitration",
+                false,
+                false,
+                &["legacy_queue_id"],
+                false,
+            )? {
+                return Err(shape_invalid("arbitration queue index definition mismatch"));
+            }
+        }
+        Some(_) => {
+            return Err(shape_invalid(
+                "arbitration queue index name occupied by non-index",
+            ))
+        }
+        None => {
+            tx.execute_batch("CREATE INDEX IF NOT EXISTS main.idx_opencode_arbitration_queue ON opencode_action_arbitration(legacy_queue_id)")?;
+        }
+    }
+    // 新关联只允许在创建 OpenCode 队列行的同一 IMMEDIATE 事务内写入
+    // legacy_queue_id；此后禁止后绑/改指/替换/删除。历史的旧形状重建在这里
+    // 完成后再建触发器，避免把触发器带进重建前的 incoming-trigger 守卫。
+    // 说明：单条 SQLite 触发器**无法观察队列行的创建时刻**；下列 INSERT 守卫
+    // 只表述它实际核到的条件（引用行存在、同身份 managed、未结算、未冻结、
+    // 无 hold），"同一事务新建"由 DAO 在 IMMEDIATE 事务内先建队列行再 INSERT
+    // 仲裁保证。并发/跨事务证明与测试需求单列，不把结构推断当同事务证明。
+    // 触发器不依赖 foreign_keys / recursive_triggers 开关（两者只影响 FK 与
+    // 触发器递归，不改变本表触发器是否触发）。
+    // 触发器体引用 inject_queue 的 managed 身份/冻结/hold 列；只有这些共享列
+    // 已由共享域补齐后才建立（生产 migrate 必满足）。测试夹具手建残缺表时跳过
+    // 触发器，不把生产契约伪装成对残缺表的断言。
+    //
+    // 全部用 `column_status`（Result 形态）：`inject_queue` 属于共享表，读取失败
+    // 必须原样上抛，由外层 `classify_opencode_step` 归 Fatal（这里返回
+    // `rusqlite::Result`，不得把错误包成 `OpenCodeMigrationFault` 再 `?`）。
+    let mut trigger_guard_ready = true;
+    for column in [
+        "action_id",
+        "identity_source",
+        "frozen_reason",
+        "dispatch_hold",
+    ] {
+        if !column_status(tx, "inject_queue", column)? {
+            trigger_guard_ready = false;
+            break;
+        }
+    }
+    if trigger_guard_ready {
+        verify_arbitration_guard_objects(tx)?;
+        tx.execute_batch(&format!(
+            "{ARBITRATION_TRIGGER_NO_IDENTITY_UPDATE}\n{ARBITRATION_TRIGGER_NO_DELETE}\n{ARBITRATION_TRIGGER_GUARD_INSERT}"
+        ))?;
+    } else {
+        log::warn!(
+            "OpenCode 仲裁防后绑触发器跳过：inject_queue 缺少 managed/冻结/hold 列（共享域未补齐）"
+        );
+    }
+    Ok(())
+}
+
+/// 只判断主仲裁表的**列/约束形状**是否为已发布 old/new 形状；不检查触发器、
+/// incoming FK、索引等重建安全性。用于在危险重建之前，先从可信历史引用物化 hold。
+fn arbitration_table_shape_known(conn: &Connection) -> rusqlite::Result<bool> {
+    use rusqlite::OptionalExtension;
+    // 同名虚拟表/视图不是「形状已知」的普通表：直接返回 false（不进入重建/ hold）。
+    if !is_plain_main_table(conn, "opencode_action_arbitration")? {
+        return Ok(false);
+    }
+    let table: Option<(String, String)> = conn
+        .query_row(
+            "SELECT name, sql FROM main.sqlite_schema WHERE type='table' AND name='opencode_action_arbitration' COLLATE NOCASE",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()?;
+    let Some((table_name, sql)) = table else {
+        return Ok(false);
+    };
+    if table_without_rowid(conn, &table_name)? {
+        return Ok(false);
+    }
+    let Some(tokens) = sql_tokens(&sql) else {
+        return Ok(false);
+    };
+    let Some(open) = tokens.iter().position(|token| token == "(") else {
+        return Ok(false);
+    };
+    let Some(close) = tokens.iter().rposition(|token| token == ")") else {
+        return Ok(false);
+    };
+    if close <= open
+        || tokens[close + 1..]
+            .iter()
+            .any(|token| token.as_str() != ";")
+    {
+        return Ok(false);
+    }
+    let body = &tokens[open..=close];
+    let old = sql_tokens(
+        "(device_id TEXT NOT NULL, session_id TEXT NOT NULL, action_id TEXT NOT NULL, \
+         channel TEXT NOT NULL CHECK(channel IN ('native','legacy')), payload_hash TEXT, \
+         state TEXT NOT NULL DEFAULT 'reserved' CHECK(state IN ('reserved','dispatching','unconfirmed')), \
+         legacy_queue_id INTEGER, created_at INTEGER NOT NULL, \
+         PRIMARY KEY(device_id, session_id, action_id))",
+    );
+    let new = sql_tokens(
+        "(device_id TEXT NOT NULL, session_id TEXT NOT NULL, action_id TEXT NOT NULL, \
+         channel TEXT NOT NULL CHECK(channel IN ('native','legacy')), payload_hash TEXT, \
+         state TEXT NOT NULL DEFAULT 'reserved' CHECK(state IN ('reserved','dispatching','sent','submitted','unconfirmed','cancelled')), \
+         legacy_queue_id INTEGER, created_at INTEGER NOT NULL, \
+         PRIMARY KEY(device_id, session_id, action_id))",
+    );
+    Ok(matches!(
+        (old, new),
+        (Some(old), Some(new)) if body == old.as_slice() || body == new.as_slice()
+    ))
+}
+
+/// 独立提交“精确仲裁引用 hold”：写锁 → IMMEDIATE 事务 → 写不变量 → commit →
+/// 提交后回读。任何失败按 Fatal 上抛；不依赖后续仲裁重建/guard/伴表成败。
+fn commit_arbitration_ref_holds(conn: &Connection) -> Result<usize, OpenCodeMigrationFault> {
+    use rusqlite::{Transaction, TransactionBehavior};
+    let _hold_write = crate::database::DISPATCH_HOLD_BARRIER
+        .write()
+        .unwrap_or_else(|e| e.into_inner());
+    let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate).map_err(|e| {
+        OpenCodeMigrationFault::Fatal(format!(
+            "MIGRATE_OPENCODE_HOLD_TX_FAIL: 打开旧队列冻结事务失败：{e}"
+        ))
+    })?;
+    let held = materialize_arbitration_ref_holds_in_tx(&tx).map_err(|e| {
+        OpenCodeMigrationFault::Fatal(format!(
+            "MIGRATE_ARBITRATION_REF_HOLD_FAIL: 冻结旧仲裁引用失败：{e}"
+        ))
+    })?;
+    tx.commit().map_err(|e| {
+        OpenCodeMigrationFault::Fatal(format!(
+            "MIGRATE_OPENCODE_HOLD_COMMIT_FAIL: 提交旧队列冻结事务失败：{e}"
+        ))
+    })?;
+    let remaining: i64 = conn
+        .query_row(
+            &format!(
+                "SELECT COUNT(*) FROM main.inject_queue q WHERE {ARBITRATION_REF_HOLD_PREDICATE}"
+            ),
+            [],
+            |row| row.get(0),
+        )
+        .map_err(|e| {
+            OpenCodeMigrationFault::Fatal(format!(
+                "MIGRATE_ARBITRATION_REF_HOLD_READBACK_FAIL: 核对旧仲裁引用冻结结果失败：{e}"
+            ))
+        })?;
+    if remaining != 0 {
+        return Err(OpenCodeMigrationFault::Fatal(format!(
+            "MIGRATE_ARBITRATION_REF_HOLD_READBACK_MISMATCH: {remaining} rows still match hold predicate"
+        )));
+    }
+    Ok(held)
+}
+
+/// OpenCode 独占迁移，分三次独立提交（2026-12-03 裁决）：
+///
+/// 1. 仲裁表形状验证/旧三态重建 + 防后绑触发器。Shape 故障 → 局部禁用旧路；
+///    其它 SQLite 错误 → fatal。此阶段不触碰伴表。
+/// 2. **已验证主仲裁表**上的精确引用 hold 扫描，独立提交。必须在伴表校验之前
+///    落地，避免后续伴表 Shape 故障把已证保护回滚。任何错误 fatal（共享表写入）。
+/// 3. 伴表、旧 OpenCode 兼容冻结。Shape 故障只局部禁用旧路，不回滚已提交的
+///    仲裁迁移与 hold。
+fn migrate_opencode_legacy(conn: &Connection) -> Result<(), OpenCodeMigrationFault> {
+    use rusqlite::{Transaction, TransactionBehavior};
+    // **同名虚拟表必须在任何 DDL/hold 之前归 Shape**：`sqlite_schema.type` 会把
+    // 虚拟表也记成 `table`，单看那一列会把 `CREATE VIRTUAL TABLE ... AS
+    // opencode_action_arbitration` 当成合法普通表，后续 `pragma_table_xinfo`/
+    // 触发器等操作都会落到虚表上。这里先按 `pragma_table_list` 精确区分：虚拟表/
+    // 视图/影子表 = Shape（局部禁用旧路），真正缺表 = Shape（不存在），只有普通表
+    // 继续。查询本身的 SQL 错误按 Fatal 上抛。
+    match main_object_kind(conn, "opencode_action_arbitration")
+        .map_err(|e| OpenCodeMigrationFault::Fatal(format!("MIGRATE_OPENCODE_EXISTS_FAIL: 查询 OpenCode 迁移对象失败：{e}")))?
+    {
+        Some(kind) if kind.eq_ignore_ascii_case("table") => {}
+        Some(_) => {
+            return Err(OpenCodeMigrationFault::Shape(
+                "MIGRATE_OPENCODE_SHAPE_READ_FAIL: opencode_action_arbitration 被非普通表对象占用（虚拟表/视图）".to_string(),
+            ))
+        }
+        None => {
+            return Err(OpenCodeMigrationFault::Shape(
+                "MIGRATE_OPENCODE_SHAPE_READ_FAIL: opencode_action_arbitration 不存在".to_string(),
+            ))
+        }
+    }
+
+    // 阶段 0（可信历史引用先保护）：主表列/约束形状已是发布 old/new 形状时，
+    // 不等待危险重建/incoming FK/trigger 判定，先把精确正整数 legacy_queue_id
+    // 引用的独立 hold 落库并独立提交。后续重建若 Shape 降级，hold 不回滚。
+    let shape_known = arbitration_table_shape_known(conn).map_err(|e| {
+        OpenCodeMigrationFault::Fatal(format!(
+            "MIGRATE_OPENCODE_SHAPE_READ_FAIL: 读取 OpenCode 数据库结构失败：{e}"
+        ))
+    })?;
+    if shape_known {
+        let held = commit_arbitration_ref_holds(conn)?;
+        if held > 0 {
+            log::warn!(
+                "2026-12-03（重建前）：{held} 条队列行按可信历史仲裁引用写 dispatch_hold=legacy_arbitration_ref"
+            );
+        }
+    } else {
+        log::warn!("OpenCode 仲裁主表列/约束形状不可信：跳过重建前 hold 物化");
+    }
+
+    // 阶段 1：验证/重建主仲裁表并建立不可改指触发器。
+    {
+        let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate).map_err(|e| {
+            OpenCodeMigrationFault::Fatal(format!(
+                "MIGRATE_OPENCODE_TX_FAIL: 打开 OpenCode 迁移事务失败：{e}"
+            ))
+        })?;
+        classify_opencode_step(
+            "MIGRATE_OPENCODE_ARBITRATION_FAIL",
+            ensure_opencode_arbitration_terminal_states_in_tx(&tx),
+        )?;
+        tx.commit().map_err(|e| {
+            OpenCodeMigrationFault::Fatal(format!(
+                "MIGRATE_OPENCODE_COMMIT_FAIL: 提交 OpenCode 迁移事务失败：{e}"
+            ))
+        })?;
+    }
+
+    // 阶段 2：重建后再做一次精确 hold（幂等；覆盖重建后新可对位的引用）。
+    // 独立提交，后续伴表/guard 故障不得回滚。
+    {
+        let held = commit_arbitration_ref_holds(conn)?;
+        if held > 0 {
+            log::warn!(
+                "2026-12-03：{held} 条队列行被已验证仲裁的正整数 legacy_queue_id 精确引用且非合法 managed 配对，已写 dispatch_hold=legacy_arbitration_ref（只拒绝普通派发/结算/撤回）"
+            );
+        }
+    }
+
+    // 阶段 3：其它 OpenCode 专属对象（仲裁守卫、Windows 队列、outbox/native
+    // 索引/触发器）、伴表与旧 OpenCode 兼容冻结。hold 已在阶段 2 独立提交，
+    // 这里任何 Shape 故障只局部禁用 OpenCode，不回滚已证保护。
+    {
+        let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate).map_err(|e| {
+            OpenCodeMigrationFault::Fatal(format!(
+                "MIGRATE_OPENCODE_TX_FAIL: 打开 OpenCode 迁移事务失败：{e}"
+            ))
+        })?;
+        classify_opencode_step(
+            "MIGRATE_OPENCODE_ARBITRATION_GUARDS_FAIL",
+            ensure_opencode_arbitration_guards_in_tx(&tx),
+        )?;
+        classify_opencode_step(
+            "MIGRATE_OPENCODE_WINDOWS_QUEUE_FAIL",
+            ensure_opencode_windows_queue_objects_in_tx(&tx),
+        )?;
+        classify_opencode_step(
+            "MIGRATE_OPENCODE_NATIVE_OBJECTS_FAIL",
+            ensure_opencode_native_objects_in_tx(&tx),
+        )?;
+        classify_opencode_step(
+            "MIGRATE_OPENCODE_LEGACY_TARGETS_FAIL",
+            ensure_opencode_legacy_targets_in_tx(&tx),
+        )?;
+        // Task 7a：旧 OpenCode 兼容 pending 行没有“未出手”证据，迁移时冻结
+        // （终态保留）。只处理 OpenCode 真实行；其它 CLI 不批量冻结。
+        let frozen_compat = freeze_legacy_compat_pending_in_tx(&tx).map_err(|e| {
+            OpenCodeMigrationFault::Fatal(format!(
+                "MIGRATE_COMPAT_PENDING_FREEZE_FAIL: 冻结兼容队列待处理项失败：{e}"
+            ))
+        })?;
+        tx.commit().map_err(|e| {
+            OpenCodeMigrationFault::Fatal(format!(
+                "MIGRATE_OPENCODE_COMMIT_FAIL: 提交 OpenCode 迁移事务失败：{e}"
+            ))
+        })?;
+        if frozen_compat > 0 {
+            log::warn!(
+                "Task 7a：{frozen_compat} 条旧 OpenCode 兼容 pending 行缺少未出手证据，已冻结 legacy_unknown（不自动重发）"
+            );
+        }
+    }
+    Ok(())
+}
+
 pub fn migrate(conn: &Connection) -> Result<(), String> {
+    // 共享域：inject_queue 补列等共享对象。错误（含共享表形状/IO/CORRUPT）
+    // 一律 fatal，不归 OpenCode 局部故障。
+    {
+        use rusqlite::{Transaction, TransactionBehavior};
+        let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)
+            .map_err(|e| format!("MIGRATE_SHARED_TX_FAIL: 打开共享迁移事务失败：{e}"))?;
+        ensure_inject_queue_identity_columns_in_tx(&tx).map_err(|e| {
+            format!("MIGRATE_INJECT_QUEUE_IDENTITY_FAIL: 迁移待发队列身份失败：{e}")
+        })?;
+        tx.commit()
+            .map_err(|e| format!("MIGRATE_SHARED_COMMIT_FAIL: 提交共享迁移事务失败：{e}"))?;
+    }
+    // OpenCode 独占域：形状不兼容只局部禁用；其它 SQLite 错误 fatal。
+    let opencode_legacy_ready = match migrate_opencode_legacy(conn) {
+        Ok(()) => true,
+        Err(OpenCodeMigrationFault::Shape(reason)) => {
+            log::error!(
+                "OpenCode 旧路独占 schema 形状不兼容，已局部禁用旧路（保留对象不删）: {reason}"
+            );
+            crate::database::mark_legacy_recovery_failed(&reason);
+            false
+        }
+        Err(OpenCodeMigrationFault::Fatal(reason)) => return Err(reason),
+    };
     // ---- 用量账本（计划①）①：预览版明细表**形状不可就地迁移** ----
     // 主键要加 project_key（记录级归属，GC 18-R2）、user_est 要从 NOT NULL DEFAULT 0 改成可空（R1）
     // ——SQLite 改不了主键、也去不掉 NOT NULL。处理：整表重建（明细本就是「源文件还在、可重采」的
@@ -207,12 +2607,25 @@ pub fn migrate(conn: &Connection) -> Result<(), String> {
     }
 
     // DSH 归档按实例分开。旧行保留空键，不能据此推测其原实例。
+    // P3-1e（2026-12-06）：本段重建直接落**最终主键**（session_id, instance_key,
+    // agent_type）——旧形状（缺 instance_key）经一次重建即到新形状，紧随其后的
+    // 主键复核不再二次重建。
+    let archive_agent_type_column = column_exists(conn, "session_archive", "agent_type");
     if table_exists(conn, "session_archive")
         && !column_exists(conn, "session_archive", "instance_key")
     {
+        // agent_type 自 session_archive 建表（017e8264）起即为 NOT NULL，写入恒取
+        // AgentType::tool_id()；缺失/空值只可能来自未知或外部改写的形状——防御值取
+        // 空串 = 未知工具（B2 恢复经 agent_type_from_tool_id("") = None 保守拒绝，
+        // 绝不冒充某工具复活，故不存在可正确回填的既有默认约定）。
+        let agent_expr = if archive_agent_type_column {
+            "COALESCE(NULLIF(agent_type, ''), '')"
+        } else {
+            "''"
+        };
         let rebuild = || -> rusqlite::Result<()> {
             let tx = conn.unchecked_transaction()?;
-            tx.execute_batch(
+            tx.execute_batch(&format!(
                 "ALTER TABLE session_archive RENAME TO session_archive_legacy;
                  CREATE TABLE session_archive (
                      session_id TEXT NOT NULL,
@@ -225,21 +2638,132 @@ pub fn migrate(conn: &Connection) -> Result<(), String> {
                      first_seen TEXT NOT NULL,
                      last_seen TEXT NOT NULL,
                      updated_at TEXT NOT NULL,
-                     PRIMARY KEY (session_id, instance_key)
+                     PRIMARY KEY (session_id, instance_key, agent_type)
                  );
                  INSERT INTO session_archive
-                   (session_id, agent_type, project_path, project_name, title, last_status,
-                    first_seen, last_seen, updated_at)
-                 SELECT session_id, agent_type, project_path, project_name, title, last_status,
-                        first_seen, last_seen, updated_at
+                   (session_id, instance_key, agent_type, project_path, project_name, title,
+                    last_status, first_seen, last_seen, updated_at)
+                 SELECT session_id, '', {agent_expr}, project_path, project_name, title,
+                        last_status, first_seen, last_seen, updated_at
                  FROM session_archive_legacy;
-                 DROP TABLE session_archive_legacy;",
-            )?;
+                 DROP TABLE session_archive_legacy;"
+            ))?;
             tx.commit()
         };
         rebuild().map_err(|e| {
             format!("MIGRATE_DSH_ARCHIVE_INSTANCE_KEY_FAIL: 迁移历史归档实例键失败: {e}")
         })?;
+    }
+
+    // ---- P3-1e（2026-12-06）：归档主键补 agent_type（B2 历史恢复跨工具消歧） ----
+    // 旧形状 PRIMARY KEY (session_id, instance_key)：同 session_id、空 instance_key 的
+    // opencode 与 claude 归档会互相覆盖（register 先按 (session_id, instance_key) 命中
+    // 旧行再 UPDATE，连 agent_type 一起改写）→ B2 历史恢复可能拿到错工具/错目录/错 ID，
+    // 也违背「零新建」口径。新形状允许同 ID 跨工具共存两行。
+    // 判定：PRAGMA table_info 的 pk 序号（0 = 不在主键）——agent_type 不在主键即旧形状。
+    // 重建：单事务 rename→建新表→转存→删旧表；SQLite 的 DDL 参与事务，失败整体回滚，
+    // 不会留下半截。重复执行时新形状直接跳过（幂等、零丢行）。
+    // 历史中间态 `session_archive_legacy_pk` 防御收尾（本迁移始终事务化，理论不残留；
+    // 对齐上方 unread `_legacy` 的可续跑纪律）。
+    if table_exists(conn, "session_archive_legacy_pk") {
+        if table_exists(conn, "session_archive") {
+            let legacy_agent = if column_exists(conn, "session_archive_legacy_pk", "agent_type") {
+                "COALESCE(NULLIF(agent_type, ''), '')"
+            } else {
+                "''"
+            };
+            let legacy_instance =
+                if column_exists(conn, "session_archive_legacy_pk", "instance_key") {
+                    "instance_key"
+                } else {
+                    "''"
+                };
+            conn.execute_batch(&format!(
+                "INSERT OR IGNORE INTO session_archive
+                   (session_id, instance_key, agent_type, project_path, project_name, title,
+                    last_status, first_seen, last_seen, updated_at)
+                 SELECT session_id, {legacy_instance}, {legacy_agent}, project_path, project_name,
+                        title, last_status, first_seen, last_seen, updated_at
+                 FROM session_archive_legacy_pk;
+                 DROP TABLE session_archive_legacy_pk;"
+            ))
+            .map_err(|e| {
+                format!(
+                    "MIGRATE_ARCHIVE_AGENT_TYPE_PK_RECOVER_FAIL: 归档主键重建中间态收尾失败: {e}"
+                )
+            })?;
+            log::warn!("archive: 已收尾上次中断的 session_archive 主键重建（legacy 行并入后删除）");
+        } else {
+            // rename 后才死（现行表不存在）→ 把 legacy 改回原名，走下方常规重建
+            conn.execute_batch("ALTER TABLE session_archive_legacy_pk RENAME TO session_archive;")
+                .map_err(|e| {
+                    format!(
+                        "MIGRATE_ARCHIVE_AGENT_TYPE_PK_RECOVER_FAIL: 归档主键重建中间态复原名失败: {e}"
+                    )
+                })?;
+        }
+    }
+    if table_exists(conn, "session_archive") {
+        let pk_columns: Vec<String> = conn
+            .prepare(
+                "SELECT name FROM pragma_table_info('session_archive','main') \
+                 WHERE pk > 0 ORDER BY pk",
+            )
+            .and_then(|mut stmt| {
+                let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
+                rows.collect()
+            })
+            .map_err(|e| {
+                format!("MIGRATE_ARCHIVE_AGENT_TYPE_PK_READ_FAIL: 读取历史归档主键失败: {e}")
+            })?;
+        let pk_has = |name: &str| pk_columns.iter().any(|c| c.eq_ignore_ascii_case(name));
+        if !(pk_has("session_id") && pk_has("instance_key") && pk_has("agent_type")) {
+            let agent_expr = if column_exists(conn, "session_archive", "agent_type") {
+                "COALESCE(NULLIF(agent_type, ''), '')"
+            } else {
+                "''"
+            };
+            let instance_expr = if column_exists(conn, "session_archive", "instance_key") {
+                "instance_key"
+            } else {
+                "''"
+            };
+            let tx = conn.unchecked_transaction().map_err(|e| {
+                format!("MIGRATE_ARCHIVE_AGENT_TYPE_PK_TX_FAIL: 归档主键重建开事务失败: {e}")
+            })?;
+            tx.execute_batch(&format!(
+                "ALTER TABLE session_archive RENAME TO session_archive_legacy_pk;
+                 CREATE TABLE session_archive (
+                     session_id TEXT NOT NULL,
+                     instance_key TEXT NOT NULL DEFAULT '',
+                     agent_type TEXT NOT NULL,
+                     project_path TEXT NOT NULL,
+                     project_name TEXT NOT NULL,
+                     title TEXT,
+                     last_status TEXT NOT NULL,
+                     first_seen TEXT NOT NULL,
+                     last_seen TEXT NOT NULL,
+                     updated_at TEXT NOT NULL,
+                     PRIMARY KEY (session_id, instance_key, agent_type)
+                 );
+                 INSERT INTO session_archive
+                   (session_id, instance_key, agent_type, project_path, project_name, title,
+                    last_status, first_seen, last_seen, updated_at)
+                 SELECT session_id, {instance_expr}, {agent_expr}, project_path, project_name,
+                        title, last_status, first_seen, last_seen, updated_at
+                 FROM session_archive_legacy_pk;
+                 DROP TABLE session_archive_legacy_pk;"
+            ))
+            .map_err(|e| {
+                format!(
+                    "MIGRATE_ARCHIVE_AGENT_TYPE_PK_REBUILD_FAIL: 归档主键补 agent_type 重建失败: {e}"
+                )
+            })?;
+            tx.commit().map_err(|e| {
+                format!("MIGRATE_ARCHIVE_AGENT_TYPE_PK_COMMIT_FAIL: 归档主键重建提交失败: {e}")
+            })?;
+            log::warn!("archive: session_archive 主键已补 agent_type（历史行原样保留）");
+        }
     }
 
     // ---- DSH 动作账本（T09）：epoch/revision 由 INTEGER 改 TEXT ----
@@ -506,36 +3030,42 @@ pub fn migrate(conn: &Connection) -> Result<(), String> {
     }
 
     // ===== OpenCode 原生：路由版本与旧队列迁移（我方新增）=====
-    if !column_exists(conn, "opencode_native_routes", "route_version") {
-        conn.execute("ALTER TABLE opencode_native_routes ADD COLUMN route_version INTEGER NOT NULL DEFAULT 1", [])
-            .map_err(|e| format!("MIGRATE_OPENCODE_ROUTE_VERSION: 迁移 OpenCode 路由版本失败: {e}"))?;
-    }
+    // 仅在专属故障域已验证通过后执行；任意专属 Shape 降级后跳过，避免对畸形/缺失
+    // 的 OpenCode 表无条件 ALTER/回填导致 DB_INIT_FATAL。真实共享/IO 错误仍 fatal。
+    if opencode_legacy_ready {
+        if !column_exists(conn, "opencode_native_routes", "route_version") {
+            conn.execute("ALTER TABLE opencode_native_routes ADD COLUMN route_version INTEGER NOT NULL DEFAULT 1", [])
+                .map_err(|e| format!("MIGRATE_OPENCODE_ROUTE_VERSION: 迁移 OpenCode 路由版本失败: {e}"))?;
+        }
 
-    // 旧队列只从匹配动作行提取目录；无法证明归属的旧状态保留但不猜测。
-    // 迁移完成前 queued 不可 claim；迁入的待发项默认暂停，须显式恢复。
-    {
-        let tx = conn
-            .unchecked_transaction()
-            .map_err(|e| format!("MIGRATE_OPENCODE_OUTBOX: 迁移 OpenCode 待发表失败: {e}"))?;
-        let ready: bool = tx.query_row(
-            "SELECT EXISTS(SELECT 1 FROM settings WHERE key='opencode.outbox_target_schema_version' AND value='1')",
-            [], |row| row.get(0),
-        ).map_err(|e| format!("MIGRATE_OPENCODE_OUTBOX: 迁移 OpenCode 待发表失败: {e}"))?;
-        if !ready {
-            tx.execute(
-                "INSERT INTO opencode_outbox_targets(session_id,directory,revision,paused)
-                 SELECT a.session_id,a.directory,COALESCE(MAX(s.revision),0)+1,1
-                 FROM opencode_outbox o JOIN opencode_native_actions a ON a.action_id=o.action_id AND a.session_id=o.session_id
-                 LEFT JOIN opencode_outbox_sessions s ON s.session_id=a.session_id
-                 WHERE a.state='queued' AND o.command_json IS NOT NULL AND a.directory<>''
-                 GROUP BY a.session_id,a.directory
-                 ON CONFLICT(session_id,directory) DO NOTHING", [],
+        // 旧队列只从匹配动作行提取目录；无法证明归属的旧状态保留但不猜测。
+        // 迁移完成前 queued 不可 claim；迁入的待发项默认暂停，须显式恢复。
+        {
+            let tx = conn
+                .unchecked_transaction()
+                .map_err(|e| format!("MIGRATE_OPENCODE_OUTBOX: 迁移 OpenCode 待发表失败: {e}"))?;
+            let ready: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM settings WHERE key='opencode.outbox_target_schema_version' AND value='1')",
+                [], |row| row.get(0),
             ).map_err(|e| format!("MIGRATE_OPENCODE_OUTBOX: 迁移 OpenCode 待发表失败: {e}"))?;
-            tx.execute("INSERT OR REPLACE INTO settings(key,value) VALUES('opencode.outbox_target_schema_version','1')", [])
+            if !ready {
+                tx.execute(
+                    "INSERT INTO opencode_outbox_targets(session_id,directory,revision,paused)
+                     SELECT a.session_id,a.directory,COALESCE(MAX(s.revision),0)+1,1
+                     FROM opencode_outbox o JOIN opencode_native_actions a ON a.action_id=o.action_id AND a.session_id=o.session_id
+                     LEFT JOIN opencode_outbox_sessions s ON s.session_id=a.session_id
+                     WHERE a.state='queued' AND o.command_json IS NOT NULL AND a.directory<>''
+                     GROUP BY a.session_id,a.directory
+                     ON CONFLICT(session_id,directory) DO NOTHING", [],
+                ).map_err(|e| format!("MIGRATE_OPENCODE_OUTBOX: 迁移 OpenCode 待发表失败: {e}"))?;
+                tx.execute("INSERT OR REPLACE INTO settings(key,value) VALUES('opencode.outbox_target_schema_version','1')", [])
+                    .map_err(|e| format!("MIGRATE_OPENCODE_OUTBOX: 迁移 OpenCode 待发表失败: {e}"))?;
+            }
+            tx.commit()
                 .map_err(|e| format!("MIGRATE_OPENCODE_OUTBOX: 迁移 OpenCode 待发表失败: {e}"))?;
         }
-        tx.commit()
-            .map_err(|e| format!("MIGRATE_OPENCODE_OUTBOX: 迁移 OpenCode 待发表失败: {e}"))?;
+    } else {
+        log::warn!("OpenCode 专属形状已局部禁用：跳过路由版本补列与旧 outbox 回填");
     }
 
     // tps_point.cadence_ms（独立复核 R11）：老库的点表无此列 → 补加可空列（旧行 NULL = 无节奏信息，
@@ -1117,14 +3647,71 @@ pub fn migrate(conn: &Connection) -> Result<(), String> {
     // 计划任务 5 修订 R1（I-3）：动作账本需要「进程代次」列，只用来判定遗留 dispatching
     // 行是否属于**当前进程**。本表只在本计划内出现过（未随任何发布版出库），故对已有库
     // 只做一次幂等补列；新库由 schema::init 直接带列建立。
+    // 2026-12-06 修复：下面三段补列**不依赖** `opencode_legacy_ready`——旧路形状告警
+    // （legacy_ready=false）时只要动作表还在，也必须补出 permission_rule_json，
+    // 否则「永久允许」的 claim 冻结写入会缺列失败，审批卡被永久锁死。守卫只保留
+    // 「动作表存在 action_id 列」这一前提（表不在/形状根本不认识则自然跳过，不 ALTER）。
+    if !opencode_legacy_ready {
+        log::warn!(
+            "OpenCode 专属形状已局部禁用：native actions 专属补列仍无条件执行（旧路形状告警）"
+        );
+    }
     if column_exists(conn, "opencode_native_actions", "action_id")
         && !column_exists(conn, "opencode_native_actions", "dispatch_epoch")
     {
-        conn.execute(
-            "ALTER TABLE opencode_native_actions ADD COLUMN dispatch_epoch TEXT",
-            [],
-        )
-        .map_err(|e| format!("MIGRATE_OPENCODE_ACTION_EPOCH_FAIL: 补列失败: {e}"))?;
+        let migration_error = |e| format!("MIGRATE_OPENCODE_ACTION_EPOCH_FAIL: 补列失败: {e}");
+        let tx =
+            rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)
+                .map_err(migration_error)?;
+        // 同一旧库并发启动时，必须在取得写锁后重查。
+        if !column_exists(&tx, "opencode_native_actions", "dispatch_epoch") {
+            tx.execute(
+                "ALTER TABLE opencode_native_actions ADD COLUMN dispatch_epoch TEXT",
+                [],
+            )
+            .map_err(migration_error)?;
+        }
+        tx.commit().map_err(migration_error)?;
+    }
+    if column_exists(conn, "opencode_native_actions", "action_id")
+        && !column_exists(conn, "opencode_native_actions", "windows_send_binding")
+    {
+        let migration_error =
+            |e| format!("MIGRATE_OPENCODE_WINDOWS_BINDING_FAIL: 补齐 Windows 绑定列失败：{e}");
+        let tx =
+            rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)
+                .map_err(migration_error)?;
+        // 同一旧库并发启动时，必须在取得写锁后重查。
+        if !column_exists(&tx, "opencode_native_actions", "windows_send_binding") {
+            tx.execute(
+                "ALTER TABLE opencode_native_actions ADD COLUMN windows_send_binding TEXT",
+                [],
+            )
+            .map_err(migration_error)?;
+        }
+        tx.commit().map_err(migration_error)?;
+    }
+    // PermissionAlways 丢回执核对所需的冻结规则列（2026-12-06 架构裁决）：
+    // 派发前在 claim 事务内写入规范化 `{"action","resources"}`（含 projectID，见下方）；
+    // 旧库幂等补列，历史行保持 NULL（非 always / 升级前动作没有该证据，不推断、不回填）。
+    if column_exists(conn, "opencode_native_actions", "action_id")
+        && !column_exists(conn, "opencode_native_actions", "permission_rule_json")
+    {
+        let migration_error = |e| {
+            format!("MIGRATE_OPENCODE_PERMISSION_RULE_FAIL: 补齐 OpenCode 永久审批规则列失败：{e}")
+        };
+        let tx =
+            rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)
+                .map_err(migration_error)?;
+        // 同一旧库并发启动时，必须在取得写锁后重查。
+        if !column_exists(&tx, "opencode_native_actions", "permission_rule_json") {
+            tx.execute(
+                "ALTER TABLE opencode_native_actions ADD COLUMN permission_rule_json TEXT",
+                [],
+            )
+            .map_err(migration_error)?;
+        }
+        tx.commit().map_err(migration_error)?;
     }
 
     Ok(())
@@ -1133,6 +3720,126 @@ pub fn migrate(conn: &Connection) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn legacy_shape_warning_does_not_block_native_action_columns_or_backfill_history() {
+        let c = Connection::open_in_memory().unwrap();
+        crate::database::schema::init(&c).unwrap();
+        c.execute_batch(
+            "DROP TABLE opencode_action_arbitration;
+            ALTER TABLE opencode_native_actions DROP COLUMN permission_rule_json;
+            ALTER TABLE opencode_native_actions DROP COLUMN dispatch_epoch;
+            ALTER TABLE opencode_native_actions DROP COLUMN windows_send_binding;
+            INSERT INTO opencode_native_actions
+              (action_id, device_id, session_id, service_id, runtime_pid, runtime_started_at_ms,
+               directory, operation, payload_sha256, state, created_at, updated_at)
+            VALUES ('historical', 'device', 'session', 'service', 42, 100,
+                    'directory', 'send', 'hash', 'not_sent', 0, 0);",
+        )
+        .unwrap();
+        assert!(matches!(
+            migrate_opencode_legacy(&c),
+            Err(OpenCodeMigrationFault::Shape(_))
+        ));
+        for column in [
+            "permission_rule_json",
+            "dispatch_epoch",
+            "windows_send_binding",
+        ] {
+            assert!(!column_exists(&c, "opencode_native_actions", column));
+        }
+        for _ in 0..2 {
+            migrate(&c).unwrap();
+            for column in [
+                "permission_rule_json",
+                "dispatch_epoch",
+                "windows_send_binding",
+            ] {
+                assert!(
+                    column_exists(&c, "opencode_native_actions", column),
+                    "{column}"
+                );
+            }
+            let rule: Option<String> = c.query_row(
+                "SELECT permission_rule_json FROM opencode_native_actions WHERE action_id='historical'",
+                [], |row| row.get(0),
+            ).unwrap();
+            assert_eq!(rule, None);
+        }
+    }
+
+    #[test]
+    fn legacy_non_opencode_pending_rows_remain_unfrozen_after_migration() {
+        let c = Connection::open_in_memory().unwrap();
+        crate::database::schema::init(&c).unwrap();
+        c.execute_batch("ALTER TABLE inject_queue DROP COLUMN compat_delivery;
+            ALTER TABLE inject_queue DROP COLUMN frozen_reason;
+            ALTER TABLE inject_queue DROP COLUMN identity_source;
+            ALTER TABLE inject_queue DROP COLUMN action_id;
+            INSERT INTO inject_queue(id,session_id,agent_type,device_id,device_name,content,enqueued_at)
+            VALUES (1,'same','claude','d','n','claude pending',1),
+                   (2,'same','codex','d','n','codex pending',2),
+                   (3,'same','kimi','d','n','kimi pending',3);").unwrap();
+        migrate(&c).unwrap();
+        migrate(&c).unwrap();
+        let mut stmt = c.prepare("SELECT agent_type,frozen_reason,sent_at,failed_reason FROM inject_queue ORDER BY id").unwrap();
+        let rows = stmt
+            .query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, Option<String>>(1)?,
+                    r.get::<_, Option<i64>>(2)?,
+                    r.get::<_, Option<String>>(3)?,
+                ))
+            })
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap();
+        assert_eq!(
+            rows,
+            vec![
+                ("claude".into(), None, None, None),
+                ("codex".into(), None, None, None),
+                ("kimi".into(), None, None, None)
+            ]
+        );
+    }
+
+    #[test]
+    fn legacy_non_opencode_known_terminal_rows_survive_migration() {
+        let c = Connection::open_in_memory().unwrap();
+        crate::database::schema::init(&c).unwrap();
+        c.execute_batch("ALTER TABLE inject_queue DROP COLUMN compat_delivery;
+            ALTER TABLE inject_queue DROP COLUMN frozen_reason;
+            ALTER TABLE inject_queue DROP COLUMN identity_source;
+            ALTER TABLE inject_queue DROP COLUMN action_id;
+            INSERT INTO inject_queue(id,session_id,agent_type,device_id,device_name,content,enqueued_at,sent_at,failed_reason)
+            VALUES (1,'same','claude','d','n','sent',1,42,NULL),
+                   (2,'same','codex','d','n','failed',2,NULL,'original failure');").unwrap();
+        migrate(&c).unwrap();
+        migrate(&c).unwrap();
+        let mut stmt = c
+            .prepare("SELECT sent_at,failed_reason,frozen_reason FROM inject_queue ORDER BY id")
+            .unwrap();
+        let rows = stmt
+            .query_map([], |r| {
+                Ok((
+                    r.get::<_, Option<i64>>(0)?,
+                    r.get::<_, Option<String>>(1)?,
+                    r.get::<_, Option<String>>(2)?,
+                ))
+            })
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap();
+        assert_eq!(
+            rows,
+            vec![
+                (Some(42), None, None),
+                (None, Some("original failure".into()), None)
+            ]
+        );
+    }
 
     #[test]
     fn async_active_store_fresh_schema_has_one_nullable_route_column() {
@@ -2598,5 +5305,170 @@ mod b1_hint_migration_tests {
         let conn = Connection::open_in_memory().unwrap();
         run_b1_injected(&conn, None).unwrap();
         assert!(!table_exists(&conn, "codex_hint_writer_state"));
+    }
+
+    // ===== P3-1e（B2 归档主键补 agent_type）：老库重建 + 幂等 =====
+
+    fn archive_pk(conn: &Connection) -> Vec<String> {
+        conn.prepare(
+            "SELECT name FROM pragma_table_info('session_archive','main') WHERE pk > 0 ORDER BY pk",
+        )
+        .unwrap()
+        .query_map([], |r| r.get::<_, String>(0))
+        .unwrap()
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .unwrap()
+    }
+
+    fn archive_rows(conn: &Connection) -> Vec<(String, String, String, String, String)> {
+        conn.prepare(
+            "SELECT session_id, instance_key, agent_type, project_path, COALESCE(title,'')
+             FROM session_archive ORDER BY session_id, agent_type",
+        )
+        .unwrap()
+        .query_map([], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+        })
+        .unwrap()
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .unwrap()
+    }
+
+    /// 线上旧形状：主键 (session_id, instance_key)、agent_type 为普通列。重建后
+    /// 主键必须含 agent_type，全部历史行原样保留；重复执行幂等。
+    #[test]
+    fn archive_pk_upgrade_adds_agent_type_and_preserves_history_idempotently() {
+        let c = Connection::open_in_memory().unwrap();
+        crate::database::schema::init(&c).unwrap();
+        // 原生表 agent_type 为 NOT NULL；此处放宽为可空，顺带验证防御默认值分支
+        // （NULL → 空串 = 未知工具，B2 经 agent_type_from_tool_id("") 保守拒绝）。
+        c.execute_batch(
+            "DROP TABLE session_archive;
+             CREATE TABLE session_archive (
+                 session_id TEXT NOT NULL,
+                 instance_key TEXT NOT NULL DEFAULT '',
+                 agent_type TEXT,
+                 project_path TEXT NOT NULL,
+                 project_name TEXT NOT NULL,
+                 title TEXT,
+                 last_status TEXT NOT NULL,
+                 first_seen TEXT NOT NULL,
+                 last_seen TEXT NOT NULL,
+                 updated_at TEXT NOT NULL,
+                 PRIMARY KEY (session_id, instance_key)
+             );
+             INSERT INTO session_archive VALUES
+               ('s-claude','','claude','/p/claude','claude','t','idle','a','b','c'),
+               ('s-codex','','codex','/p/codex','codex',NULL,'waiting','d','e','f'),
+               ('s-dsh','inst-a','dsh','/p/dsh','dsh','x','processing','g','h','i'),
+               ('s-unknown','',NULL,'/p/unknown','unknown','u','idle','j','k','l');",
+        )
+        .unwrap();
+
+        migrate(&c).unwrap();
+
+        assert_eq!(
+            archive_pk(&c),
+            vec!["session_id", "instance_key", "agent_type"]
+        );
+        assert_eq!(
+            archive_rows(&c),
+            vec![
+                (
+                    "s-claude".into(),
+                    "".into(),
+                    "claude".into(),
+                    "/p/claude".into(),
+                    "t".into()
+                ),
+                (
+                    "s-codex".into(),
+                    "".into(),
+                    "codex".into(),
+                    "/p/codex".into(),
+                    "".into()
+                ),
+                (
+                    "s-dsh".into(),
+                    "inst-a".into(),
+                    "dsh".into(),
+                    "/p/dsh".into(),
+                    "x".into()
+                ),
+                (
+                    "s-unknown".into(),
+                    "".into(),
+                    "".into(),
+                    "/p/unknown".into(),
+                    "u".into()
+                ),
+            ]
+        );
+
+        // 幂等：重复执行 migrate 零改动、零丢行、无 legacy 残留
+        migrate(&c).unwrap();
+        assert_eq!(
+            archive_pk(&c),
+            vec!["session_id", "instance_key", "agent_type"]
+        );
+        assert_eq!(archive_rows(&c).len(), 4);
+        assert!(!table_exists(&c, "session_archive_legacy_pk"));
+    }
+
+    /// 最老形状（017e8264）：session_id 单列主键、无 instance_key 列——经一次重建
+    /// 直达最终主键（不再二次重建），旧行补空实例键且 agent_type 原样保留。
+    #[test]
+    fn archive_very_legacy_without_instance_key_upgrades_to_agent_type_pk_idempotently() {
+        let c = Connection::open_in_memory().unwrap();
+        crate::database::schema::init(&c).unwrap();
+        c.execute_batch(
+            "DROP TABLE session_archive;
+             CREATE TABLE session_archive (
+                 session_id TEXT PRIMARY KEY,
+                 agent_type TEXT NOT NULL,
+                 project_path TEXT NOT NULL,
+                 project_name TEXT NOT NULL,
+                 title TEXT,
+                 last_status TEXT NOT NULL,
+                 first_seen TEXT NOT NULL,
+                 last_seen TEXT NOT NULL,
+                 updated_at TEXT NOT NULL
+             );
+             INSERT INTO session_archive VALUES
+               ('old-1','claude','/p/one','one','标题','idle','a','b','c'),
+               ('old-2','opencode','/p/two','two',NULL,'waiting','d','e','f');",
+        )
+        .unwrap();
+
+        migrate(&c).unwrap();
+
+        assert_eq!(
+            archive_pk(&c),
+            vec!["session_id", "instance_key", "agent_type"]
+        );
+        assert_eq!(
+            archive_rows(&c),
+            vec![
+                (
+                    "old-1".into(),
+                    "".into(),
+                    "claude".into(),
+                    "/p/one".into(),
+                    "标题".into()
+                ),
+                (
+                    "old-2".into(),
+                    "".into(),
+                    "opencode".into(),
+                    "/p/two".into(),
+                    "".into()
+                ),
+            ]
+        );
+
+        migrate(&c).unwrap();
+        assert_eq!(archive_rows(&c).len(), 2);
+        assert!(!table_exists(&c, "session_archive_legacy"));
+        assert!(!table_exists(&c, "session_archive_legacy_pk"));
     }
 }

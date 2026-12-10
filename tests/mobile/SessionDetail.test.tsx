@@ -67,6 +67,69 @@ function msg(
   };
 }
 
+describe("SessionDetail 窗口元数据显示", () => {
+  it("已核验窗口使用真实状态颜色且不显示未知提示", () => {
+    installFetch();
+    const { container } = render(
+      <SessionDetail
+        session={makeSession({
+          agentType: "opencode",
+          windowIdentity: "window-123",
+          title: "真实标题",
+          status: "processing",
+        })}
+        onBack={() => {}}
+      />
+    );
+    const header = container.querySelector("header")!;
+    expect(within(header).getByText(/真实标题/)).toBeInTheDocument();
+    expect(within(header).queryByText(/回合状态未知/)).not.toBeInTheDocument();
+    const dot = header.querySelector("span.rounded-full.h-2\\.5")!;
+    expect(dot).toBeInTheDocument();
+    expect(dot.className).not.toContain("bg-[var(--mut)]");
+  });
+
+  it("有标题但没有活动时间的窗口仍显示未知提示和灰色状态点", () => {
+    installFetch();
+    const { container } = render(
+      <SessionDetail
+        session={makeSession({
+          agentType: "opencode",
+          windowIdentity: "window-123",
+          title: "已知标题",
+          lastActivityAt: "",
+          status: "processing",
+        })}
+        onBack={() => {}}
+      />
+    );
+    const header = container.querySelector("header")!;
+    expect(within(header).getByText(/已知标题/)).toBeInTheDocument();
+    expect(within(header).getByText(/回合状态未知/)).toBeInTheDocument();
+    expect(header.querySelector("span.rounded-full.h-2\\.5")).toHaveClass("bg-[var(--mut)]");
+  });
+
+  it("缺少标题和活动时间的窗口显示未知提示和灰色状态点", () => {
+    installFetch();
+    const { container } = render(
+      <SessionDetail
+        session={makeSession({
+          agentType: "opencode",
+          windowIdentity: "window-123",
+          title: null,
+          lastActivityAt: "",
+          status: "processing",
+        })}
+        onBack={() => {}}
+      />
+    );
+    const header = container.querySelector("header")!;
+    expect(within(header).getByText(/回合状态未知/)).toBeInTheDocument();
+    const dot = header.querySelector("span.rounded-full.h-2\\.5")!;
+    expect(dot).toHaveClass("bg-[var(--mut)]");
+  });
+});
+
 interface Routes {
   messages?: SessionMessage[];
   messagesStatus?: number;
@@ -829,6 +892,37 @@ describe("SessionDetail：文件链接化与预览联动", () => {
     expect(shell.getAttribute("data-sheet")).toBe("files");
     expect(shell.getAttribute("data-open")).toBe("none");
     expect(shell.getAttribute("data-mode")).toBe("fullscreen");
+  });
+
+  it("OpenCode 逐窗文件面板和预览请求携带窗口身份", async () => {
+    installFetch();
+    routes.files = [fileEntry("/tmp/proj/src/app.rs")];
+    routes.fileContent = "window file content";
+    render(
+      <SessionDetail
+        session={makeSession({ agentType: "opencode", windowIdentity: "window-123" })}
+        onBack={() => {}}
+      />
+    );
+    const button = await screen.findByTestId("file-panel-button");
+    expect(button).toBeVisible();
+    await waitFor(() => {
+      const call = fetchMock.mock.calls.find((args: unknown[]) =>
+        String(args[0]).includes("/session-files?")
+      );
+      expect(call).toBeDefined();
+      expect(new URL(String(call![0]), "http://localhost").searchParams.get("windowIdentity")).toBe(
+        "window-123"
+      );
+    });
+    fireEvent.click(button);
+    fireEvent.click(await screen.findByTestId("file-row-0-open"));
+    expect(await screen.findByTestId("preview-code")).toHaveTextContent("window file content");
+    const call = fetchMock.mock.calls.find((args: unknown[]) => String(args[0]).includes("/file?"));
+    expect(call).toBeDefined();
+    expect(new URL(String(call![0]), "http://localhost").searchParams.get("windowIdentity")).toBe(
+      "window-123"
+    );
   });
 
   it("Task 2：宽屏打开面板默认 split-h（左对话右列表）", async () => {

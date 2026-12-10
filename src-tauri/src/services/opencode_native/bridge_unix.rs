@@ -163,6 +163,11 @@ impl BridgeRuntime {
     }
 
     pub async fn shutdown(&self) {
+        let _ = self.shutdown_checked().await;
+    }
+
+    /// Unix socket 删除成功即释放；失败向上返回，由生产停服决定是否重试/报告。
+    pub async fn shutdown_checked(&self) -> Result<(), String> {
         self.inner.stopped.store(true, Ordering::SeqCst);
         if let Some(task) = self.inner.listener.lock().await.take() {
             task.abort();
@@ -180,7 +185,11 @@ impl BridgeRuntime {
             // 关闭写半端并唤醒 reader，让插件收到断开；不能只清内存状态。
             self.close_connection(&id, "bridge stopped").await;
         }
-        let _ = std::fs::remove_file(&self.inner.paths.socket);
+        match std::fs::remove_file(&self.inner.paths.socket) {
+            Ok(()) => Ok(()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(_) => Err("OPENCODE_BRIDGE_SOCKET_RELEASE_UNCONFIRMED".into()),
+        }
     }
 
     pub fn is_stopped(&self) -> bool {
@@ -218,6 +227,7 @@ impl BridgeRuntime {
                 .as_ref()
                 .map(|c| c.location.to_string_lossy().into_owned()),
             peer_pid: state.connection.as_ref().map(|c| c.peer_pid),
+            live_peer_count: usize::from(state.connection.is_some()),
             last_error: state.last_error.clone(),
         }
     }
@@ -711,6 +721,57 @@ fn write_private(path: &Path, bytes: Vec<u8>) -> Result<(), String> {
 mod tests {
     use super::*;
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+    async fn isolated_shutdown_runtime() -> (tempfile::TempDir, Arc<BridgeRuntime>) {
+        let temp = tempfile::Builder::new()
+            .prefix("tuvis-bridge-shutdown-")
+            .tempdir_in("/tmp")
+            .unwrap();
+        let paths = BridgePaths::in_dir(temp.path().join("bridge"));
+        let runtime = BridgeRuntime::start_for_test(
+            paths,
+            DiscoveryInput {
+                state_file: temp.path().join("service.json"),
+                home: temp.path().to_path_buf(),
+            },
+            Arc::new(|_| None),
+        )
+        .await
+        .unwrap();
+        (temp, runtime)
+    }
+
+    #[tokio::test]
+    async fn shutdown_checked_removes_socket_and_returns_success() {
+        let (_temp, runtime) = isolated_shutdown_runtime().await;
+        let socket = runtime.socket_path().to_path_buf();
+        assert!(socket.exists());
+
+        assert_eq!(runtime.shutdown_checked().await, Ok(()));
+        assert!(!socket.exists());
+    }
+
+    #[tokio::test]
+    async fn shutdown_checked_returns_success_when_socket_is_missing() {
+        let (_temp, runtime) = isolated_shutdown_runtime().await;
+        std::fs::remove_file(runtime.socket_path()).unwrap();
+
+        assert_eq!(runtime.shutdown_checked().await, Ok(()));
+    }
+
+    #[tokio::test]
+    async fn shutdown_checked_reports_unconfirmed_release_when_removal_fails() {
+        let (_temp, runtime) = isolated_shutdown_runtime().await;
+        let socket = runtime.socket_path().to_path_buf();
+        std::fs::remove_file(&socket).unwrap();
+        std::fs::create_dir(&socket).unwrap();
+
+        assert_eq!(
+            runtime.shutdown_checked().await,
+            Err("OPENCODE_BRIDGE_SOCKET_RELEASE_UNCONFIRMED".to_string())
+        );
+        assert!(socket.is_dir());
+    }
 
     fn registration(pid: u32) -> Vec<u8> {
         serde_json::to_vec(&json!({

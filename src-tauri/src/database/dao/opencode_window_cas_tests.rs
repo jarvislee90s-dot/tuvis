@@ -391,25 +391,63 @@ fn enqueue_window_guard_errors_when_pinned_table_missing() {
     );
 }
 
-/// H1 重绑替换路径（DAO 面）：窗口漂移 ⇒ 替换项不入队且**原项不撤回不替换**
-/// （原项撤回只在入队 UPDATE 成功后才执行，整体早退）。
+/// H1 重绑替换路径（DAO 面）：源行载荷为**真实可反序列化的 FrozenSend**（命令 id
+/// 与指纹均与源行账本一致），窗口漂移 ⇒ 先通过源复核并写入证据，随后窗口 CAS
+/// UPDATE 落空 ⇒ 替换项不入队且**原项不撤回不替换**（整体拒绝、零提交）。
 #[test]
 fn rebind_enqueue_window_guard_refusal_keeps_source_intact() {
+    use crate::services::opencode_native::actions::payload_sha256;
+    use crate::services::opencode_native::outbox::FrozenSend;
+    use crate::services::opencode_native::types::{
+        DeliveryKind, NativeCommand, NativeOperation, SendPayload,
+    };
+
     let (conn, command) = make_enqueue_fixture("act_h1r_new", 501, Some("boot-1"));
-    // 原项：已排队 + 冻结载荷在场（同目录同会话）。
+    let NativeOperation::Send(replacement_send) = &command.operation else {
+        unreachable!()
+    };
+    let command_sha = payload_sha256(&command);
+    // 原项：真实冻结载荷 + 已排队 + 指纹与载荷自身一致（同目录同会话）。
+    let source_command = NativeCommand {
+        action_id: "act_h1r_src".to_string(),
+        session_id: "ses".to_string(),
+        binding_token: "source-binding".to_string(),
+        operation: NativeOperation::Send(SendPayload {
+            text: "源队列正文".to_string(),
+            attachment_paths: vec![],
+            delivery: DeliveryKind::Queue,
+            client_message_id: "msg_act_h1r_src".to_string(),
+        }),
+    };
+    let NativeOperation::Send(source_send) = &source_command.operation else {
+        unreachable!()
+    };
+    let source_frozen = FrozenSend {
+        command: source_command.clone(),
+        attachment_paths: vec![],
+        send: source_send.clone(),
+    };
+    let source_json = serde_json::to_string(&source_frozen).unwrap();
+    let source_sha = payload_sha256(&source_command);
+    // 源载荷必须能被生产复核原样反序列化，且指纹与源行一致——否则测试会停在
+    // 源校验早退，根本到不了窗口 CAS。
+    let reparsed: FrozenSend = serde_json::from_str(&source_json).unwrap();
+    assert_eq!(reparsed.command.action_id, "act_h1r_src");
+    assert_eq!(payload_sha256(&reparsed.command), source_sha);
+
     conn.execute(
         "INSERT INTO opencode_native_actions (action_id, device_id, session_id, service_id, \
          runtime_pid, runtime_started_at_ms, directory, operation, request_key, payload_sha256, \
          occupancy_key, state, created_at, updated_at) \
-         VALUES ('act_h1r_src', 'dev', 'ses', 'svc', 1, 1, '/proj', 'send', NULL, 'hash-src', \
+         VALUES ('act_h1r_src', 'dev', 'ses', 'svc', 1, 1, '/proj', 'send', NULL, ?1, \
          NULL, 'queued', 1, 1)",
-        [],
+        [&source_sha],
     )
     .unwrap();
     conn.execute(
         "INSERT INTO opencode_outbox(action_id,session_id,command_json,text_summary,attachment_count) \
-         VALUES ('act_h1r_src','ses','frozen-source','summary',0)",
-        [],
+         VALUES ('act_h1r_src','ses',?1,'summary',0)",
+        [&source_json],
     )
     .unwrap();
     // 目标级行（入队前置）。
@@ -418,43 +456,136 @@ fn rebind_enqueue_window_guard_refusal_keeps_source_intact() {
         [],
     )
     .unwrap();
-    // 窗口漂移（伴表 pid 501 vs 期望 500）⇒ 替换整体拒绝。
-    assert!(
-        !crate::database::dao::opencode_outbox::enqueue_frozen_conn(
-            &conn,
-            &command,
-            &[],
-            &crate::services::opencode_native::types::SendPayload {
-                text: "替换正文".into(),
-                attachment_paths: vec![],
-                delivery: crate::services::opencode_native::types::DeliveryKind::Queue,
-                client_message_id: "msg_act_h1r_new".into(),
-            },
-            Some("act_h1r_src"),
-            Some(&expected(7, 500, Some("boot-1"))),
-        )
-        .unwrap(),
-        "换窗后替换必须整体拒绝"
-    );
-    assert_eq!(
-        action_state(&conn, "act_h1r_new"),
-        "not_sent",
-        "替换项未入队"
-    );
-    assert_eq!(
-        action_state(&conn, "act_h1r_src"),
-        "queued",
-        "原项不撤回：仍 queued"
-    );
-    let source_payload: String = conn
+
+    // 在调用方事务内直接跑生产同款入口（`enqueue_frozen_conn` 是仅测试的提交包装，
+    // 拒绝即回滚，无法观察事务内证据）：证据只在源复核通过后才落表，因此在场即
+    // 证明拒绝点位于其后的窗口 CAS，而不是源载荷解析/指纹不匹配等早退。
+    let tx = conn.unchecked_transaction().unwrap();
+    let enqueued = crate::database::dao::opencode_outbox::enqueue_scoped_frozen_in_transaction(
+        &tx,
+        &command,
+        &[],
+        replacement_send,
+        Some("act_h1r_src"),
+        Some(&expected(7, 500, Some("boot-1"))),
+        false,
+    )
+    .unwrap();
+    assert!(!enqueued, "换窗后替换必须整体拒绝");
+
+    // 命中断言：源复核通过 → 证据已在未提交事务内落表。
+    let evidence_count: i64 = tx
         .query_row(
-            "SELECT command_json FROM opencode_outbox WHERE action_id='act_h1r_src'",
+            "SELECT COUNT(*) FROM opencode_rebind_evidence WHERE rebind_action_id='act_h1r_new'",
             [],
             |r| r.get(0),
         )
         .unwrap();
-    assert_eq!(source_payload, "frozen-source", "原项载荷逐字保留");
-    let new_rows: i64 = conn
+    assert_eq!(
+        evidence_count, 1,
+        "证据在场才证明已越过源复核、抵达窗口 CAS（否则是早退代签）"
+    );
+    let (source_evidence_json, queued_evidence_json): (String, String) = tx
+        .query_row(
+            "SELECT source_frozen_json, queued_frozen_json FROM opencode_rebind_evidence \
+             WHERE rebind_action_id='act_h1r_new'",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    let evidenced_source: FrozenSend = serde_json::from_str(&source_evidence_json).unwrap();
+    assert_eq!(
+        evidenced_source.command.action_id, "act_h1r_src",
+        "证据来源必须是源冻结载荷"
+    );
+    assert!(
+        evidenced_source.command.binding_token.is_empty(),
+        "证据必须脱敏：凭据已清空"
+    );
+    assert_eq!(evidenced_source.send.text, "源队列正文");
+    let evidenced_queued: FrozenSend = serde_json::from_str(&queued_evidence_json).unwrap();
+    assert_eq!(evidenced_queued.command.action_id, "act_h1r_new");
+
+    // 归因断言：入队 UPDATE 除窗口身份外的谓词均由夹具满足（新行 send/not_sent/
+    // 无原因/指纹全等，路由仍 active 且版本全等，伴表目录与代际一致），唯一不匹配
+    // 项是伴表 window_pid（501 vs 500）——因此落空的正是窗口 CAS。
+    let (new_state, new_reason, new_operation, new_session, new_sha, new_directory): (
+        String,
+        Option<String>,
+        String,
+        String,
+        String,
+        String,
+    ) = tx
+        .query_row(
+            "SELECT state, reason_code, operation, session_id, payload_sha256, directory \
+             FROM opencode_native_actions WHERE action_id='act_h1r_new'",
+            [],
+            |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                ))
+            },
+        )
+        .unwrap();
+    assert_eq!(new_state, "not_sent");
+    assert_eq!(new_reason, None);
+    assert_eq!(new_operation, "send");
+    assert_eq!(new_session, "ses");
+    assert_eq!(new_sha, command_sha);
+    assert_eq!(new_directory, "/proj");
+    let (route_state, route_version): (String, i64) = tx
+        .query_row(
+            "SELECT route_state, route_version FROM opencode_native_routes WHERE session_id='ses'",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!((route_state.as_str(), route_version), (ROUTE_ACTIVE, 7));
+    let (pin_pid, pin_boot, pin_directory): (i64, Option<String>, String) = tx
+        .query_row(
+            "SELECT window_pid, window_boot, directory FROM opencode_native_pinned_windows \
+             WHERE session_id='ses'",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .unwrap();
+    assert_eq!(
+        (pin_pid, pin_boot.as_deref(), pin_directory.as_str()),
+        (501, Some("boot-1"), "/proj"),
+        "伴表除 window_pid 外均与期望一致"
+    );
+    assert!(
+        !crate::database::dao::opencode_actions::window_identity_matches_conn(
+            &tx,
+            "ses",
+            &expected(7, 500, Some("boot-1")),
+        )
+        .unwrap(),
+        "窗口身份复核必须给出不匹配（漂移仅 pid）"
+    );
+
+    // 拒绝瞬间：替换行仍未入队、源行仍未撤回、源载荷逐字保留。
+    let (source_state, source_payload): (String, Option<String>) = tx
+        .query_row(
+            "SELECT state, command_json FROM opencode_native_actions a \
+             JOIN opencode_outbox o ON o.action_id=a.action_id WHERE a.action_id='act_h1r_src'",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(source_state, "queued", "原项不撤回：仍 queued");
+    assert_eq!(
+        source_payload.as_deref(),
+        Some(source_json.as_str()),
+        "原项载荷逐字保留"
+    );
+    let new_rows: i64 = tx
         .query_row(
             "SELECT COUNT(*) FROM opencode_outbox WHERE action_id='act_h1r_new'",
             [],
@@ -462,4 +593,35 @@ fn rebind_enqueue_window_guard_refusal_keeps_source_intact() {
         )
         .unwrap();
     assert_eq!(new_rows, 0, "替换项零新行");
+
+    // 调用方拒绝后回滚整事务：证据与任何状态都不提交（Task 5a 证据是提交内快照，
+    // 不是独立副作用）。
+    tx.rollback().unwrap();
+    assert_eq!(action_state(&conn, "act_h1r_new"), "not_sent");
+    assert_eq!(action_state(&conn, "act_h1r_src"), "queued");
+    let source_payload_after: String = conn
+        .query_row(
+            "SELECT command_json FROM opencode_outbox WHERE action_id='act_h1r_src'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        source_payload_after, source_json,
+        "回滚后原项载荷仍逐字保留"
+    );
+    let evidence_rows: i64 = conn
+        .query_row("SELECT COUNT(*) FROM opencode_rebind_evidence", [], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    assert_eq!(evidence_rows, 0, "拒绝路径零提交：证据不落库");
+    let new_rows_after: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM opencode_outbox WHERE action_id='act_h1r_new'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(new_rows_after, 0, "回滚后替换项仍零行");
 }

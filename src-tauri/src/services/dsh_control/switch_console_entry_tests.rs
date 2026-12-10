@@ -55,6 +55,7 @@ fn state(f: &SelectFixture) -> Arc<server::RemoteState> {
     let source = Arc::clone(&f.base.registry);
     let fresh = Arc::clone(&f.base.registry);
     Arc::new(server::RemoteState {
+        board_snapshot_source: None,
         opencode_native: Arc::new(crate::services::opencode_native::NativeHub::new(
             crate::remote::pairing::DeviceStore::memory(),
         )),

@@ -2473,6 +2473,14 @@ pub(crate) struct WalkedScan {
     /// WorkBuddy 心跳消失补偿计划（预算内的读取/计算产物；提交段只做落库与
     /// 观测消费——Important-2b）
     pub(crate) workbuddy_compensation: crate::monitor::workbuddy_parser::WorkbuddyCompensationPlan,
+    /// Windows OpenCode 扫描行的**进程创建身份**，在「该行与进程事实关联的那一刻」
+    /// 冻结（即本函数内解析出会话之后立即捕获，先于任何提交/发布）。
+    ///
+    /// 键 = (session_id, pid)，值 = `GetProcessTimes` FILETIME。这里必须前移到
+    /// 遍历段而不是在 walk 返回后按 pid 补查：补查拿到的是**当下**进程身份，
+    /// 若该 pid 在此期间被复用，就会把新进程身份贴到旧扫描行上。
+    #[cfg(windows)]
+    pub(crate) window_creations: std::collections::HashMap<(String, u32), u64>,
 }
 
 /// 遍历段（可 detached 的纯遍历）：进程刷新 + 会话解析 + 去重/宿主存活过滤 +
@@ -2557,6 +2565,12 @@ pub(crate) fn get_all_sessions_walk() -> WalkedScan {
     // 搬家要动 trait 与全部适配器；收益（微秒级）与风险不匹配。若将来该库变大或出现
     // 写锁长持有，再按「发现阶段只做纯 os 查询」重构。
 
+    // **创建身份在进程事实产生时冻结**：此刻拿到的是本轮这批 pid 的当下身份，
+    // 与随后解析出的行属于同一批进程事实。放到解析之后按 pid 再查是不安全的——
+    // 即使同一轮且没有 await，pid 也可能已被复用，那时查到的是**另一个进程**。
+    #[cfg(windows)]
+    let captured_process_creations = capture_process_creations(&adapters, &all_processes);
+
     // Phase 2: 解析会话（文件 I/O）
     let mut all_sessions: Vec<Session> = Vec::new();
     for (adapter, processes) in adapters.iter().zip(all_processes.iter()) {
@@ -2618,6 +2632,10 @@ pub(crate) fn get_all_sessions_walk() -> WalkedScan {
     let hook_events = crate::monitor::hooks::read_hook_events();
     let workbuddy_compensation =
         crate::monitor::workbuddy_parser::compensate_vanished_heartbeats_prepare();
+    // 行身份来自**上面已捕获的进程事实**：这里只做 (pid → creation) 的关联，
+    // 绝不再访问进程表。没有对应捕获的行走「未知」，不用新身份补旧记录。
+    #[cfg(windows)]
+    let window_creations = freeze_row_creations(&all_sessions, &captured_process_creations);
     WalkedScan {
         sessions: all_sessions,
         running_tools,
@@ -2625,7 +2643,57 @@ pub(crate) fn get_all_sessions_walk() -> WalkedScan {
         observations,
         hook_events,
         workbuddy_compensation,
+        #[cfg(windows)]
+        window_creations,
     }
+}
+
+/// 在**进程事实产生的那一刻**为 OpenCode 候选进程冻结创建身份（pid → FILETIME）。
+///
+/// 为什么必须在这里：本函数紧接 `find_processes` 之后执行，拿到的就是这批 pid 的
+/// 当下身份。若等到解析出行之后再按 pid 查，即使同一轮、没有 await，pid 也可能
+/// 已被复用——那时读到的是**另一个进程**的身份，会把新代际贴到旧行上。
+///
+/// 只对 OpenCode 进程取值：看板 `window_creations` 的全部消费方都是 OpenCode 原生
+/// 卡片。取不到身份的走「未知」，宁可不登记。
+#[cfg(windows)]
+fn capture_process_creations(
+    adapters: &[Box<dyn AgentAdapter>],
+    all_processes: &[Vec<AgentProcess>],
+) -> std::collections::HashMap<u32, u64> {
+    // 使用本次扫描的同一组 adapter，避免配置变化造成进程分组错位。
+    let mut captured = std::collections::HashMap::new();
+    for (adapter, processes) in adapters.iter().zip(all_processes.iter()) {
+        if adapter.agent_type() != AgentType::OpenCode {
+            continue;
+        }
+        for process in processes {
+            if let Some(creation) = crate::services::opencode_native::process_creation(process.pid)
+            {
+                captured.insert(process.pid, creation);
+            }
+        }
+    }
+    captured
+}
+
+/// 把**已捕获的进程事实**关联到扫描行（键 = (session_id, pid)）。
+///
+/// 这里只查哈希表，不访问进程表：没有捕获的行走「未知」。
+#[cfg(windows)]
+fn freeze_row_creations(
+    sessions: &[crate::session::Session],
+    captured: &std::collections::HashMap<u32, u64>,
+) -> std::collections::HashMap<(String, u32), u64> {
+    sessions
+        .iter()
+        .filter(|session| session.agent_type == AgentType::OpenCode)
+        .filter_map(|session| {
+            captured
+                .get(&session.pid)
+                .map(|creation| ((session.id.clone(), session.pid), *creation))
+        })
+        .collect()
 }
 
 /// 提交段（状态写入：未读池/审批·问题等待标记/状态缓存/历史登记/在跑工具节奏
@@ -2640,6 +2708,9 @@ pub(crate) fn get_all_sessions_commit(walked: WalkedScan) -> SessionsResponse {
         observations,
         hook_events,
         workbuddy_compensation,
+        // 身份由 scan_bus 从遍历产物直接取用并随快照发布；提交段不参与、不改写。
+        #[cfg(windows)]
+            window_creations: _,
     } = walked;
     load_pending_unread_retries();
     prune_pending_unread_retries(chrono::Utc::now().timestamp_millis());

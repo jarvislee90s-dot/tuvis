@@ -15,7 +15,11 @@ import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testi
 import { afterEach, afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import OpenCodeQuestionGroupCard from "@/mobile/OpenCodeQuestionGroupCard";
 import OpenCodeNativePanel from "@/mobile/OpenCodeNativePanel";
-import { readActionAnchors, resetActionAnchorMemoryForTests } from "@/mobile/opencodeActionAnchors";
+import {
+  actionAnchorStorageKey,
+  readActionAnchors,
+  resetActionAnchorMemoryForTests,
+} from "@/mobile/opencodeActionAnchors";
 import {
   buildDraftSubmission,
   isFormAnswerable,
@@ -803,6 +807,62 @@ describe("OpenCodeQuestionGroupCard：组内草稿与整组提交", () => {
     expect(onChanged).toHaveBeenCalled();
   });
 
+  it("原动作的代际不可核验墓碑不宣称已证零写出", async () => {
+    routes.action = (body) => ({
+      actionId: String(body.actionId),
+      state: "not_sent",
+      reasonCode: "unverifiable_generation",
+    });
+    renderCard();
+    fillRequired();
+    fireEvent.click(screen.getByTestId("opencode-q-submit"));
+    const receipt = await screen.findByTestId("opencode-q-receipt");
+    expect(receipt).not.toHaveAttribute("data-kind", "notSent");
+    expect(receipt.textContent).not.toBe(i18n.t("mobile.openCodeNative.questions.receipt.notSent"));
+    expect(actionPosts()).toHaveLength(1);
+  });
+
+  it("问答核对到已确认未知时不显示成功或过时核对入口", async () => {
+    routes.action = (body) => ({ actionId: String(body.actionId), state: "unconfirmed" });
+    renderCard();
+    fillRequired();
+    fireEvent.click(screen.getByTestId("opencode-q-submit"));
+    await screen.findByTestId("opencode-q-verify");
+    routes.verify = {
+      actionId: String(actionPosts()[0].body?.actionId),
+      state: "unknown_confirmed",
+    };
+    fireEvent.click(screen.getByTestId("opencode-q-verify"));
+    await waitFor(() => expect(posts.filter((p) => p.url.endsWith("/verify"))).toHaveLength(1));
+    await waitFor(() => expect(screen.queryByTestId("opencode-q-verify")).toBeNull());
+    expect(screen.getByTestId("opencode-q-receipt")).not.toHaveAttribute("data-kind", "confirmed");
+    expect(actionPosts()).toHaveLength(1);
+  });
+
+  it.each([undefined, "binding_stale"])(
+    "问答核对 not_sent 的原因码为 %s 时按证据收敛",
+    async (reasonCode) => {
+      routes.action = (body) => ({ actionId: String(body.actionId), state: "unconfirmed" });
+      renderCard();
+      fillRequired();
+      fireEvent.click(screen.getByTestId("opencode-q-submit"));
+      await screen.findByTestId("opencode-q-verify");
+      const actionId = String(actionPosts()[0].body?.actionId);
+      routes.verify = { actionId, state: "not_sent", ...(reasonCode ? { reasonCode } : {}) };
+      fireEvent.click(screen.getByTestId("opencode-q-verify"));
+      await waitFor(() => expect(posts.filter((p) => p.url.endsWith("/verify"))).toHaveLength(1));
+      await waitFor(() =>
+        expect(screen.getByTestId("opencode-q-receipt")).toHaveAttribute(
+          "data-kind",
+          reasonCode ? "notSent" : "unknown"
+        )
+      );
+      expect(readActionAnchors("sess-1").some((a) => a.actionId === actionId)).toBe(!reasonCode);
+      if (!reasonCode) expect(screen.getByTestId("opencode-q-verify")).toBeEnabled();
+      expect(actionPosts()).toHaveLength(1);
+    }
+  );
+
   it("verify_timeout_keeps_unknown_and_reenables：15s 中止后仍是未确认、按钮恢复可点", async () => {
     routes.action = (body) => ({ actionId: String(body.actionId), state: "unconfirmed" });
     renderCard();
@@ -984,12 +1044,74 @@ describe("OpenCodeQuestionGroupCard × 字段题干", () => {
   });
 });
 
+describe("答题恢复锚的窗口归属", () => {
+  it("题卡提交前将所属窗口持久化到答题锚", async () => {
+    routes.action = (body) => ({ actionId: String(body.actionId), state: "unconfirmed" });
+    installFetch();
+    render(
+      <OpenCodeQuestionGroupCard
+        sessionId="sess-1"
+        bindingToken="bind_1"
+        windowIdentity="window-a"
+        form={formFixture()}
+        onChanged={vi.fn()}
+      />
+    );
+    fillRequired();
+    fireEvent.click(screen.getByTestId("opencode-q-submit"));
+    await screen.findByTestId("opencode-q-verify");
+    const actionId = String(actionPosts()[0].body?.actionId);
+    expect(JSON.parse(sessionStorage.getItem(actionAnchorStorageKey("sess-1"))!)).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          actionId,
+          kind: "answer",
+          targetId: "frm_1",
+          windowIdentity: "window-a",
+        }),
+      ])
+    );
+  });
+
+  it("面板提交的答题锚只归属原窗口，旧无来源答题锚仍标未知", async () => {
+    sessionStorage.setItem(
+      actionAnchorStorageKey("sess-1"),
+      JSON.stringify([
+        { actionId: "legacy-answer", kind: "answer", targetId: "old-form", at: Date.now() },
+      ])
+    );
+    routes.view = nativeView({ pending: [formFixture()] });
+    routes.action = (body) => ({ actionId: String(body.actionId), state: "unconfirmed" });
+    installFetch();
+    const panel = render(<OpenCodeNativePanel sessionId="sess-1" windowIdentity="window-a" />);
+    await screen.findByTestId("opencode-question-card");
+    fillRequired();
+    fireEvent.click(screen.getByTestId("opencode-q-submit"));
+    await screen.findByTestId("opencode-q-verify");
+    const actionId = String(actionPosts()[0].body?.actionId);
+    expect(JSON.parse(sessionStorage.getItem(actionAnchorStorageKey("sess-1"))!)).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ actionId, kind: "answer", windowIdentity: "window-a" }),
+      ])
+    );
+    panel.unmount();
+    resetActionAnchorMemoryForTests();
+    render(<OpenCodeNativePanel sessionId="sess-1" windowIdentity="window-b" />);
+    const rows = await screen.findAllByTestId("native-action-anchor");
+    expect(rows.map((row) => row.dataset.actionId)).not.toContain(actionId);
+    const legacy = rows.find((row) => row.dataset.actionId === "legacy-answer");
+    expect(legacy).toBeDefined();
+    expect(within(legacy!).getByText(/来源未知|unknown (origin|source)/i)).toBeVisible();
+    expect(actionPosts()).toHaveLength(1);
+  });
+});
+
 describe("OpenCodeNativePanel × 审批：点击决定本身即确认", () => {
   const permission = {
     kind: "permission" as const,
     id: "per_1",
     title: "允许运行 rm -rf build",
-    // 后端只可能给 once/reject；这里刻意混入一个不该被展示成按钮的词
+    // 决定词仍须逐项经过能力门控。
     decisions: ["once", "reject", "always"],
     context_token: "ctx_perm_1",
   };
@@ -1003,11 +1125,17 @@ describe("OpenCodeNativePanel × 审批：点击决定本身即确认", () => {
 
   it("once 点击即提交：一次 decide POST、只含后端列出的决定词、不弹二次确认", async () => {
     const confirmSpy = vi.spyOn(window, "confirm").mockReturnValue(true);
-    await renderPanel(nativeView({ pending: [permission] }));
+    const view = nativeView({ pending: [permission] });
+    view.capabilities.permission_always = {
+      allowed: true,
+      evidence: "contract: always",
+      reasonCode: null,
+    };
+    await renderPanel(view);
 
     const row = await screen.findByTestId("native-pending-permission");
     const buttons = within(row).getAllByTestId("native-decision");
-    expect(buttons.map((b) => b.dataset.decision)).toEqual(["once", "reject"]);
+    expect(buttons.map((b) => b.dataset.decision)).toEqual(["once", "always", "reject"]);
 
     fireEvent.click(buttons[0]);
     await waitFor(() => expect(actionPosts()).toHaveLength(1));
@@ -1098,6 +1226,24 @@ describe("OpenCodeNativePanel × 审批：点击决定本身即确认", () => {
     expect.soft(actionPosts()).toHaveLength(1);
     expect.soft(posts.filter((call) => call.url.endsWith("/verify"))).toHaveLength(1);
     expect.soft(legacyCalls).toBe(0);
+  });
+
+  it("审批核对到已确认未知时不显示成功或过时核对入口", async () => {
+    routes.action = (body) => ({ actionId: String(body.actionId), state: "unconfirmed" });
+    await renderPanel(nativeView({ pending: [permission] }));
+    fireEvent.click((await screen.findAllByTestId("native-decision"))[0]);
+    await screen.findByTestId("native-decision-verify");
+    routes.verify = {
+      actionId: String(actionPosts()[0].body?.actionId),
+      state: "unknown_confirmed",
+    };
+    fireEvent.click(screen.getByTestId("native-decision-verify"));
+    await waitFor(() => expect(posts.filter((p) => p.url.endsWith("/verify"))).toHaveLength(1));
+    await waitFor(() => expect(screen.queryByTestId("native-decision-verify")).toBeNull());
+    expect(screen.getByTestId("native-decision-receipt").textContent).not.toBe(
+      i18n.t("mobile.openCodeNative.pending.decisionSubmitted")
+    );
+    expect(actionPosts()).toHaveLength(1);
   });
 
   it("审批核对 15s 超时：保持未确认、核对键恢复可点、不重发", async () => {
@@ -1457,4 +1603,36 @@ it("unsupported_form_and_unknown_outcome_stay_local：题型不支持只在题�
   fireEvent.click(screen.getByTestId("opencode-q-verify"));
   await waitFor(() => expect(posts.filter((p) => p.url.endsWith("/verify"))).toHaveLength(1));
   expect(actionPosts()).toHaveLength(1);
+});
+
+// 2026-12-08 用户口径：答题卡自定义输入框放大成一眼可辨的输入区（rows=2 + 边框/内边距）。
+it("自定义输入框放大：rows=2 且带边框/内边距样式，测试钩子与编辑逻辑不变", () => {
+  const form = formFixture();
+  form.fields = [form.fields[1]];
+  renderCard(form);
+  const text = screen.getByTestId("opencode-q-text");
+  expect(text.tagName).toBe("TEXTAREA");
+  expect(text).toHaveAttribute("rows", "2");
+  expect(text.className).toContain("border");
+  expect(text.className).toContain("rounded-xl");
+  expect(text.className).toContain("px-3");
+  expect(text.className).toContain("text-sm");
+});
+
+it("多选自定义输入框同样放大（rows=2 + 边框样式）", () => {
+  const form = formFixture();
+  form.fields = [
+    {
+      key: "q0",
+      title: "多选",
+      required: true,
+      kind: { kind: "multi", custom: true, options: [{ value: "red", label: "红色" }] },
+    },
+  ];
+  renderCard(form);
+  const custom = screen.getAllByTestId("opencode-q-multi-custom")[0];
+  expect(custom).toHaveAttribute("rows", "2");
+  expect(custom.className).toContain("border");
+  expect(custom.className).toContain("rounded-xl");
+  expect(custom.className).toContain("min-h-[42px]");
 });

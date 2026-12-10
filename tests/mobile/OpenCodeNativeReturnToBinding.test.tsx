@@ -41,6 +41,7 @@ function view(
     routeVersion: revision,
     revision,
     complete: true,
+    readCapabilities: { reselect: true },
     capabilities: {
       send: { allowed: true, evidence: "contract", reasonCode: null },
       answer_group: { allowed: true, evidence: "contract", reasonCode: null },
@@ -257,7 +258,7 @@ describe("returning to an OpenCode binding", () => {
   );
 
   it.each(["queued", "confirmed"] as const)(
-    "does not consume the current draft attachment when old A send returns %s after A → B → A",
+    "consumes the submitted A attachment but preserves later text when send returns %s after A → B → A",
     async (outcome) => {
       const state = await setup();
       fireEvent.change(screen.getByTestId("native-file-input"), {
@@ -279,7 +280,7 @@ describe("returning to an OpenCode binding", () => {
         state.releases[0](json({ actionId: state.actions[0].actionId, state: outcome }));
       });
       expect(screen.getByTestId("native-input")).toHaveValue("current draft");
-      expect(screen.getByText("old.txt")).toBeInTheDocument();
+      expect(screen.queryByText("old.txt")).not.toBeInTheDocument();
       expect(state.actions).toHaveLength(1);
     }
   );

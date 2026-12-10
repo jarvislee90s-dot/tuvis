@@ -70,6 +70,7 @@ import { RemoteSection } from "@/components/settings/RemoteSection";
 import { AuditLogSection } from "@/components/settings/AuditLogSection";
 import { SignalHealthSection } from "@/components/settings/SignalHealthSection";
 import { DataManagementSection } from "@/components/settings/DataManagementSection";
+import { ToolProgramSection } from "@/components/settings/ToolProgramSection";
 import { UsageStatusSection } from "@/components/settings/UsageStatusSection";
 import { UsageSection } from "@/components/settings/UsageSection";
 import { toast } from "sonner";
@@ -175,7 +176,20 @@ type ToolRow = {
   enabled: boolean;
   installed: boolean;
   managed: boolean;
+  // 程序定位（四家工具才有；undefined/null = 该工具不支持）
+  program?: {
+    toolId: string;
+    launchEntry: string;
+    binary: string;
+    source: string;
+    wrapper: boolean;
+  } | null;
+  programError?: string | null;
+  explicitPath?: string | null;
 };
+
+/** 支持程序定位的四家（与后端 LOCATOR_TOOLS 一致；手机不下发这份明细） */
+const PROGRAM_LOCATOR_TOOLS = new Set(["claude", "codex", "kimi", "opencode"]);
 
 /**
  * 一级导航 = **功能大块**（2026-10-06 用户裁决「按大的功能区块做一个切换，点进大块再分小卡片」）。
@@ -1032,28 +1046,35 @@ export default function SettingsPage() {
                 {/* 行式开关列表：名称 + 安装状态 badge + Switch */}
                 <div className="divide-border divide-y">
                   {toolRows.map((r) => (
-                    <div key={r.toolId} className="flex items-center justify-between px-3 py-2">
-                      <div className="flex items-center gap-2">
-                        {/* issue #36-6：行首补图标（spec §6「图标 + 名称 + badge + 开关」） */}
-                        <ToolIcon toolId={r.toolId} size={16} />
-                        <span className={SETTINGS_FIELD}>{r.name}</span>
-                        <span
-                          className={cn(
-                            `rounded px-1.5 py-0.5 ${SETTINGS_BADGE}`,
-                            r.installed
-                              ? "bg-emerald-500/10 text-emerald-500"
-                              : "bg-muted text-muted-foreground"
-                          )}
-                        >
-                          {r.installed
-                            ? t("settings.tools.installed")
-                            : t("settings.tools.notInstalled")}
-                        </span>
+                    <div key={r.toolId} className="px-3 py-2">
+                      <div className="flex items-center justify-between">
+                        <div className="flex items-center gap-2">
+                          {/* issue #36-6：行首补图标（spec §6「图标 + 名称 + badge + 开关」） */}
+                          <ToolIcon toolId={r.toolId} size={16} />
+                          <span className={SETTINGS_FIELD}>{r.name}</span>
+                          <span
+                            className={cn(
+                              `rounded px-1.5 py-0.5 ${SETTINGS_BADGE}`,
+                              r.installed
+                                ? "bg-emerald-500/10 text-emerald-500"
+                                : "bg-muted text-muted-foreground"
+                            )}
+                          >
+                            {r.installed
+                              ? t("settings.tools.installed")
+                              : t("settings.tools.notInstalled")}
+                          </span>
+                        </div>
+                        <Switch
+                          checked={r.enabled}
+                          onCheckedChange={(v) => toggleTool(r.toolId, v)}
+                        />
                       </div>
-                      <Switch
-                        checked={r.enabled}
-                        onCheckedChange={(v) => toggleTool(r.toolId, v)}
-                      />
+                      {/* 程序定位（2026-12-08）：来源/绝对入口/版本 + 手选/清除。
+                        仅桌面；手机端仍只收 installedTools id 摘要。 */}
+                      {PROGRAM_LOCATOR_TOOLS.has(r.toolId) && (
+                        <ToolProgramSection toolId={r.toolId} />
+                      )}
                     </div>
                   ))}
                 </div>

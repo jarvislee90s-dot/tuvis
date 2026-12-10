@@ -33,6 +33,8 @@ type Routes = {
   actionRead?: unknown;
   actionList?: () => unknown;
   verify?: unknown;
+  readCapabilities?: Record<string, boolean>;
+  outboxItems?: unknown[];
 };
 function installServer(routes: Routes, posts: string[]) {
   vi.stubGlobal("EventSource", MockEventSource as unknown as typeof EventSource);
@@ -49,6 +51,7 @@ function installServer(routes: Routes, posts: string[]) {
         return response(refusal.body, refusal.status);
       }
       if (init?.method === "POST" && url.endsWith("/verify")) {
+        posts.push(url);
         return response(
           routes.verify ?? { actionId: "x", state: "not_sent", reasonCode: "binding_unverified" }
         );
@@ -61,6 +64,7 @@ function installServer(routes: Routes, posts: string[]) {
       if (url.includes("/opencode/view"))
         return response(
           routes.view ?? {
+            readCapabilities: routes.readCapabilities,
             sessionId: session,
             bindingToken: binding,
             revision: 1,
@@ -81,7 +85,12 @@ function installServer(routes: Routes, posts: string[]) {
       if (url.includes("/opencode/agents"))
         return response({ current: "build", options: [{ id: "build", name: "Build" }] });
       if (url.includes("/opencode/outbox"))
-        return response({ sessionId: session, revision: 0, paused: false, items: [] });
+        return response({
+          sessionId: session,
+          revision: 0,
+          paused: false,
+          items: routes.outboxItems ?? [],
+        });
       if (url.includes("/opencode/actions?")) return response(routes.actionList?.() ?? []);
       if (url.includes("/opencode/actions/"))
         return response(routes.actionRead ?? { actionId: "x", state: "unconfirmed" });
@@ -105,7 +114,7 @@ afterEach(() => {
 
 async function renderPanelWithUnknownReceipt() {
   const posts: string[] = [];
-  installServer({}, posts);
+  installServer({ readCapabilities: { confirmUnknown: true } }, posts);
   render(<OpenCodeNativePanel sessionId={session} />);
   await act(async () => {
     await Promise.resolve();
@@ -137,6 +146,7 @@ describe("确认终态未知（D2）——发送槽", () => {
     const posts: string[] = [];
     installServer(
       {
+        readCapabilities: { confirmUnknown: true },
         confirmUnknown: {
           status: 409,
           body: {
@@ -167,11 +177,23 @@ describe("确认终态未知（D2）——发送槽", () => {
 describe("确认终态未知（D2）——「未确认动作」行", () => {
   it("行上确认成功：锚行删除（账本归档面由队列如实呈现）", async () => {
     const posts: string[] = [];
-    installServer({}, posts);
+    // 2026-12-08：确认出口只在账本明确 runtimeDead === true 时出现（不再因缺行提前出现）。
+    installServer(
+      {
+        readCapabilities: { confirmUnknown: true, readActionList: true },
+        actionList: () => [
+          { actionId: "act_row", operation: "stop", state: "unconfirmed", runtimeDead: true },
+        ],
+      },
+      posts
+    );
     rememberActionBinding("act_row", binding);
     addActionAnchor(session, { actionId: "act_row", kind: "stop", targetId: session });
     render(<OpenCodeNativePanel sessionId={session} />);
     const row = await screen.findByTestId("native-action-anchor");
+    await waitFor(() =>
+      expect(within(row).getByTestId("native-action-confirm-unknown")).toBeInTheDocument()
+    );
     fireEvent.click(within(row).getByTestId("native-action-confirm-unknown"));
     await waitFor(() => expect(screen.queryByTestId("native-action-anchor")).toBeNull());
     expect(posts.filter((p) => p.endsWith("/confirm-unknown"))).toHaveLength(1);
@@ -188,6 +210,7 @@ it("死代际已受理发送确认归档后移除未确认行与核对入口", a
   };
   installServer(
     {
+      readCapabilities: { confirmUnknown: true, readActionList: true },
       actionList: () => [
         { ...accepted, state: posts.length ? "unknown_confirmed" : "acknowledged" },
       ],
@@ -204,6 +227,84 @@ it("死代际已受理发送确认归档后移除未确认行与核对入口", a
   expect(screen.queryByTestId("native-action-verify")).toBeNull();
   expect(posts).toHaveLength(1);
   expect(posts[0]).toMatch(/\/native\/confirm-unknown$/);
+});
+
+describe("confirmUnknown 读取能力隔离", () => {
+  const cases = [
+    { label: "false", capability: { confirmUnknown: false } },
+    { label: "缺省", capability: {} },
+  ];
+
+  it.each(cases)("$label 时发送回执不提供确认入口", async ({ capability }) => {
+    const posts: string[] = [];
+    installServer({ readCapabilities: capability }, posts);
+    render(<OpenCodeNativePanel sessionId={session} />);
+    fireEvent.change(await screen.findByTestId("native-input"), { target: { value: "测试" } });
+    fireEvent.click(screen.getByTestId("native-send"));
+    await screen.findByTestId("native-receipt-unconfirmed");
+    expect(screen.queryByTestId("native-confirm-unknown")).toBeNull();
+    expect(posts.filter((url) => url.endsWith("/confirm-unknown"))).toHaveLength(0);
+  });
+
+  it.each(cases)("$label 时动作行隐藏确认入口，仍可按原 action ID 核对", async ({ capability }) => {
+    const posts: string[] = [];
+    installServer({ readCapabilities: capability }, posts);
+    rememberActionBinding("act_row", binding);
+    addActionAnchor(session, { actionId: "act_row", kind: "stop", targetId: session });
+    render(<OpenCodeNativePanel sessionId={session} />);
+    const row = await screen.findByTestId("native-action-anchor");
+    fireEvent.click(within(row).getByTestId("native-action-verify"));
+    await waitFor(() => expect(posts.some((url) => url.endsWith("/act_row/verify"))).toBe(true));
+    expect(posts.filter((url) => url.endsWith("/confirm-unknown"))).toHaveLength(0);
+    expect(within(row).queryByTestId("native-action-confirm-unknown")).toBeNull();
+  });
+
+  it.each(cases)("$label 时队列隐藏确认入口", async ({ capability }) => {
+    const posts: string[] = [];
+    installServer(
+      {
+        readCapabilities: { ...capability, readOutbox: true },
+        outboxItems: [
+          {
+            actionId: "queued_unknown",
+            owner: "native",
+            state: "unconfirmed",
+            textSummary: "未知",
+            attachmentCount: 0,
+          },
+        ],
+      },
+      posts
+    );
+    render(<OpenCodeNativePanel sessionId={session} />);
+    const row = await screen.findByTestId("outbox-native-queued_unknown");
+    expect(within(row).queryByTestId("outbox-confirm-unknown-queued_unknown")).toBeNull();
+    expect(posts.filter((url) => url.endsWith("/confirm-unknown"))).toHaveLength(0);
+  });
+
+  it("true 时动作行的既有确认入口可提交原 action ID", async () => {
+    const posts: string[] = [];
+    installServer(
+      {
+        readCapabilities: { confirmUnknown: true, readActionList: true },
+        actionList: () => [
+          { actionId: "act_row", operation: "stop", state: "unconfirmed", runtimeDead: true },
+        ],
+      },
+      posts
+    );
+    rememberActionBinding("act_row", binding);
+    addActionAnchor(session, { actionId: "act_row", kind: "stop", targetId: session });
+    render(<OpenCodeNativePanel sessionId={session} />);
+    const row = await screen.findByTestId("native-action-anchor");
+    await waitFor(() =>
+      expect(within(row).getByTestId("native-action-confirm-unknown")).toBeInTheDocument()
+    );
+    fireEvent.click(within(row).getByTestId("native-action-confirm-unknown"));
+    await waitFor(() =>
+      expect(posts.some((url) => url.endsWith("/act_row/confirm-unknown"))).toBe(true)
+    );
+  });
 });
 
 describe("读面 409 本地化（O2）", () => {

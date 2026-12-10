@@ -275,7 +275,15 @@ pub fn read_file_safe_with_roots(
     #[cfg(unix)]
     let file = open_verified_components(&verified_components)?;
     #[cfg(not(unix))]
-    let file = std::fs::File::open(&canon).map_err(|_| FileRejectReason::NotFound)?;
+    let file = {
+        // Windows 对目录 `File::open` 返回拒绝访问；先按元数据分类，目录必须是
+        // not_file 而不是与「不存在」混淆。
+        let meta = std::fs::metadata(&canon).map_err(|_| FileRejectReason::NotFound)?;
+        if !meta.is_file() {
+            return Err(FileRejectReason::NotFile);
+        }
+        std::fs::File::open(&canon).map_err(|_| FileRejectReason::NotFound)?
+    };
     let meta = file.metadata().map_err(|_| FileRejectReason::Io)?;
     if !meta.is_file() {
         return Err(FileRejectReason::NotFile);
@@ -840,6 +848,27 @@ pub fn extract_paths_from_messages_with(msgs: &[SessionMessage], windows: bool) 
     let mut merger = EntryMerger::new(windows);
     merger.absorb_messages(msgs);
     merger.finish()
+}
+
+/// 从**已核验的逐窗消息流**提取文件条目（P3-4b `/session-files` 逐窗分支）。
+///
+/// 与生产 [`extract_file_paths_with_env`] 的消息流侧同一管线（`EntryMerger` 吸收 +
+/// 会话产物兜底 + 产物存在性过滤），只是消息来自调用方已核验的窗口投影，而不是按
+/// `agent_type/session_id` 再读一次默认存储——同 SID 双窗绝不经默认库串数据。
+/// `cwd` 必须是该窗已验原生 `directory`：相对产物路径按它绝对化，与预览侧同源。
+/// 唯一调用方是 `/session-files` 的 Windows 逐窗分支（api.rs），故按目标平台收窄；
+/// 其它平台无逐窗投影调用面，Linux 编译单元不再保留死代码。
+#[cfg(windows)]
+pub(crate) fn extract_file_entries_from_messages(
+    msgs: &[SessionMessage],
+    cwd: Option<&str>,
+) -> Vec<FileEntry> {
+    let mut merger = EntryMerger::new(cfg!(windows));
+    merger.absorb_messages(msgs);
+    merger.merge_artifact_fallback(&extract_artifact_candidates(msgs), cwd);
+    let mut out = merger.finish();
+    filter_artifacts_by_existence(&mut out, cwd, &|path| path.exists());
+    out
 }
 
 /// 合并管线状态（M5 B2 重构为结构体）：去重索引 + 条目集 + 平台语义。

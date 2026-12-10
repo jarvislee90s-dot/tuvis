@@ -527,7 +527,12 @@ describe("SessionDetail：F02 DSH 未决发送", () => {
   it("正文相同但改为只入队，按不同载荷创建新动作", async () => {
     const host = installHost();
     host.setQueue([
-      { id: 7, content: `${draft} [mobile 另一设备]`, enqueuedAt: 1000, position: 1 },
+      {
+        id: 7,
+        content: `${draft} [mobile 另一设备]`,
+        enqueuedAt: 1000,
+        position: 1,
+      },
     ]);
     await act(async () => {
       render(detail());
@@ -550,7 +555,12 @@ describe("SessionDetail：F02 DSH 未决发送", () => {
   it("只入队的 POST 丢响应后，未改草稿直接重按保留原 ID 和 queueOnly", async () => {
     const host = installHost();
     host.setQueue([
-      { id: 7, content: `${draft} [mobile 另一设备]`, enqueuedAt: 1000, position: 1 },
+      {
+        id: 7,
+        content: `${draft} [mobile 另一设备]`,
+        enqueuedAt: 1000,
+        position: 1,
+      },
     ]);
     await act(async () => {
       render(detail());

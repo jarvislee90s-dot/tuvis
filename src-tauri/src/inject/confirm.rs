@@ -14,7 +14,7 @@
 //!     才投递正文；窗尽未停也照投（best-effort），但回执**如实降级**为「已投递未
 //!     确认」（[`DirectReceipt::Submitted`]），不冒充送达；
 //!   - **投递后确认**（其余插队路径）：以**占用排空**确认（Windows
-//!     `wait_input_drained` ≤2s，[`JUMP_DRAIN_TIMEOUT_MS`]）——它判的是「我们投出去
+//!     `wait_input_drained` ≤2s，`JUMP_DRAIN_TIMEOUT_MS`）——它判的是「我们投出去
 //!     的键被终端消费了没」，与「回合停没停」是两件事（见该常量注）。
 //!
 //! 屏读草稿尾在插队路径为 best-effort 诊断（busy TUI 可能在屏读前已把草稿消费进自身
@@ -175,7 +175,7 @@ const SCREEN_PROBE_CHARS: usize = 16;
 /// 由模型侧异步收尾，时长由模型决定；本窗由 TUI 消费速率决定。两者**刻意不等值**
 /// （2026-09-22 R2 复评补此注：旧版把 2000/3000 并列却不解释，被评审点名为「不对称
 /// 无注释」）。
-#[cfg_attr(not(windows), allow(dead_code))]
+#[cfg(windows)]
 const JUMP_DRAIN_TIMEOUT_MS: u64 = 2_000;
 
 /// 插队「等回合停」的**判据串**（忙态标记，claude 真机原文核实）。

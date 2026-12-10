@@ -358,6 +358,7 @@ async fn fixture_impl(
                 waiting_count: 0,
             })
         },
+        board_snapshot_source: None,
         pairing_counter: Box::new(Vec::<(String, String)>::new),
         board_hidden_ids: Box::new(Vec::<String>::new),
         board_hidden_hide: Arc::new(|_| 0usize),

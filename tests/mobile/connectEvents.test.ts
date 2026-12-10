@@ -83,6 +83,22 @@ describe("connectEvents：连接与帧分发", () => {
     expect(onSnapshot).not.toHaveBeenCalled();
   });
 
+  it("停止后已排队的帧和错误回调均无效", async () => {
+    const { onSnapshot, onTransition, onDegraded, stop } = setup();
+    const es = MockEventSource.latest();
+    stop();
+
+    es.emitQueued("snapshot", snapshot());
+    es.emitQueued("transition", transition());
+    es.onerror?.(new Event("error"));
+    await vi.advanceTimersByTimeAsync(RECONNECT_BASE_MS * 2);
+
+    expect(onSnapshot).not.toHaveBeenCalled();
+    expect(onTransition).not.toHaveBeenCalled();
+    expect(onDegraded).not.toHaveBeenCalled();
+    expect(MockEventSource.instances).toHaveLength(1);
+  });
+
   it("停止函数关掉的是**当前**连接：退避期间（旧连接已 close）调用 stop 不得留下待重连定时器", async () => {
     const { onSnapshot, stop } = setup();
     MockEventSource.latest().fail(); // 连接已 close、退避定时器已装
@@ -94,6 +110,42 @@ describe("connectEvents：连接与帧分发", () => {
 });
 
 describe("connectEvents：断线退避与降级", () => {
+  it.each(["snapshot", "transition"] as const)(
+    "重连后旧连接迟到的 %s 帧不派发，也不清除失败计数",
+    async (eventType) => {
+      const { onSnapshot, onTransition, onDegraded } = setup();
+      const old = MockEventSource.latest();
+      old.fail();
+      await vi.advanceTimersByTimeAsync(RECONNECT_BASE_MS);
+      const current = MockEventSource.latest();
+      expect(current).not.toBe(old);
+
+      old.emitQueued(eventType, eventType === "snapshot" ? snapshot() : transition());
+      expect(onSnapshot).not.toHaveBeenCalled();
+      expect(onTransition).not.toHaveBeenCalled();
+      expect(onDegraded).not.toHaveBeenCalled();
+
+      current.fail();
+      expect(onDegraded).toHaveBeenCalledTimes(1);
+    }
+  );
+
+  it("重连后旧连接迟到的错误不触发降级或关闭当前连接", async () => {
+    const { onSnapshot, onDegraded } = setup();
+    const old = MockEventSource.latest();
+    old.fail();
+    await vi.advanceTimersByTimeAsync(RECONNECT_BASE_MS);
+    const current = MockEventSource.latest();
+
+    old.onerror?.(new Event("error"));
+    expect(onDegraded).not.toHaveBeenCalled();
+    expect(current.closed).toBe(false);
+    current.emit("snapshot", snapshot());
+    expect(onSnapshot).toHaveBeenCalledWith(snapshot());
+    await vi.advanceTimersByTimeAsync(RECONNECT_BASE_MS * 2);
+    expect(MockEventSource.instances).toHaveLength(2);
+  });
+
   it("首次失败：关闭当前连接（禁用浏览器内建重连）+ 1s 后新建连接，未达阈值不降级", async () => {
     const { onDegraded, onSnapshot } = setup();
     const first = MockEventSource.latest();

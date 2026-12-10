@@ -7,7 +7,7 @@ import { sourceView, frontendView, stripTests, callRanges } from "./error-code-s
 
 const ROOT = process.cwd();
 const LEGACY_CODES = new Set(["W5_TOOL_DISABLED", "W5_APPLY_IN_PROGRESS", "W5_APPLY_TASK_FAILED"]);
-const EXCLUDE_CODES = new Set(["TUVIS"]); // 标题 marker，不是错误码
+const EXCLUDE_CODES = new Set(["TUVIS", "TUVIS_OPENCODE_SHAPE"]); // 标题与迁移标记，不是错误码
 const LEGACY_KEYS = new Set([
   "toolDisabled",
   "applyInProgress",

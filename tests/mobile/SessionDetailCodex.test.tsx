@@ -2074,6 +2074,112 @@ describe("SessionDetail × Codex IPC：A5.3 Codex/通用消息源切换", () => 
     expect(sendCalls).toHaveLength(1);
   });
 
+  // 独立复审 Major：本地哈希修补按「同文」清理会误清新版本。A5.3 原断言（编辑 B
+  // 不清、未编辑清）保持不变；本用例只补「编辑 A→B→A 回到同文」和「新稿恰与旧文
+  // 同字但属于新版本」两条精确反例——旧回执只清它提交的那一版，同字新版本不得被清。
+  it.each([
+    { name: "编辑 A→B→A 回到同文", edits: ["新实例输入的正文 B", "已提交的正文 A"] },
+    { name: "清空再重输同文", edits: ["", "已提交的正文 A"] },
+  ])("A5.3：重挂后$name——同字新版本不被旧回执清理", async ({ edits }) => {
+    installFetch();
+    let releaseSend!: (response: Response) => void;
+    nextSend = new Promise<Response>((resolve) => {
+      releaseSend = resolve;
+    });
+    const session = makeSession();
+    render(<SessionDetail session={session} onBack={() => {}} />);
+    const original = await screen.findByTestId("composer-input");
+    fireEvent.change(original, { target: { value: "已提交的正文 A" } });
+    fireEvent.click(screen.getByTestId("composer-send"));
+    await waitFor(() => expect(sendCalls).toHaveLength(1));
+
+    fireEvent.click(screen.getByTestId("file-panel-button"));
+    fireEvent.click(await screen.findByTestId("preview-toggle-split"));
+    const current = await screen.findByTestId("composer-input");
+    expect(current).not.toBe(original);
+    expect(current).toHaveValue("已提交的正文 A");
+    for (const value of edits) {
+      fireEvent.change(current, { target: { value } });
+    }
+    // 前置：确实回到了与提交文同字（否则本用例什么也没验证）。
+    expect(current).toHaveValue("已提交的正文 A");
+
+    await act(async () => {
+      releaseSend(json({ status: "delivered" }));
+    });
+    // 旧回执只清它提交的那一版；同字新版本必须保留。
+    expect(current).toHaveValue("已提交的正文 A");
+    expect(sendCalls).toHaveLength(1);
+  });
+
+  // 复审留出：计时器被重挂注销后，冻结的绝对截止仍是权威。POST 已发、30 秒内
+  // 重挂（原计时器随之注销）、原稿未改；跨过绝对截止后旧 delivered 迟到回包
+  // 不许清稿，且不得触发第二次 POST（无重投语义）。
+  it("A5.3：重挂注销原 30s 计时器后，跨绝对截止的旧 delivered 不清稿且零第二次 POST", async () => {
+    vi.useFakeTimers();
+    try {
+      installFetch();
+      let releaseSend!: (response: Response) => void;
+      nextSend = new Promise<Response>((resolve) => {
+        releaseSend = resolve;
+      });
+      const session = makeSession();
+      render(<SessionDetail session={session} onBack={() => {}} />);
+      // 假定时器下 waitFor 不可用（其内部计时器被劫持）：用微任务冲刷等挂载读取。
+      const flush = async () => {
+        for (let i = 0; i < 8; i += 1) {
+          await act(async () => {
+            await Promise.resolve();
+          });
+        }
+      };
+      await flush();
+      const input = screen.getByTestId("composer-input");
+      fireEvent.change(input, { target: { value: "已提交的正文 A" } });
+      fireEvent.click(screen.getByTestId("composer-send"));
+      // 前置：POST 确已发出（否则后面「零第二次 POST」没有意义）。
+      await flush();
+      expect(sendCalls).toHaveLength(1);
+
+      // 30 秒内重挂：分屏切换会卸载/重建 Composer，卸载路径注销原 30s 计时器。
+      fireEvent.click(screen.getByTestId("file-panel-button"));
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(0);
+      });
+      await flush();
+      fireEvent.click(screen.getByTestId("preview-toggle-split"));
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(0);
+      });
+      await flush();
+      const current = screen.getByTestId("composer-input");
+      expect(current).not.toBe(input);
+      // 原稿未改：重挂后仍是提交原文。
+      expect(current).toHaveValue("已提交的正文 A");
+
+      // 跨过提交时点冻结的绝对截止（计时器已注销，此处只推进时钟）。
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(30_001);
+      });
+      // 非空转证据：原 30s 计时器确实随重挂注销——否则跨截止会亮「待确认」面板，
+      // 用例就变成「面板接管」场景而非「绝对截止兜底」场景。
+      expect(screen.queryByTestId("codex-recovery-panel")).toBeNull();
+      expect(screen.queryByTestId("send-receipt-delivering")).toBeNull();
+
+      // 绝对截止之后旧 delivered 才迟到：不得清稿。
+      await act(async () => {
+        releaseSend(json({ status: "delivered" }));
+      });
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(0);
+      });
+      expect(current).toHaveValue("已提交的正文 A");
+      expect(sendCalls).toHaveLength(1);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   function DetailWithCommitProbe({
     session,
     onCommit,

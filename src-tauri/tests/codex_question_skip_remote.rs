@@ -335,6 +335,7 @@ fn fixture() -> Fixture {
                 }
             })
         },
+        board_snapshot_source: None,
         fresh_session_source: {
             let sessions = sessions.clone();
             Box::new(move || {

@@ -756,6 +756,7 @@ impl Fixture {
         let index_home = temp.path().join("index-home");
         std::fs::create_dir_all(&index_home).unwrap();
         let state = Arc::new(RemoteState {
+            board_snapshot_source: None,
             dsh_control: multi_agents_manager_lib::services::dsh_control::disabled_arc(),
             dsh_auto_adapt_source: Arc::new(|| true),
             dsh_console_mount: None,

@@ -4,10 +4,10 @@
 //! macOS **Terminal.app 优先、iTerm2 次选**（F1 治理 2026-09-20：iTerm2 3.7.2+
 //! macOS26 带命令 create window 恒死窗假成功——mac-reverify-b9a501c §四-A/R1②，
 //! 上游升级复测后再翻转；osascript **等待执行 + 失败回执**（M2 修法）+ **出手后
-//! 效果回查**（F1②：2–3s 内按注入命令特征查子进程，未命中转次选，双败 failed
-//! 回执 + 审计 failed——「死窗」纳入账实一致；**G5 收口：opencode 恢复链在交付
-//! 成功后回查未命中不再转次选**——pending 在场禁 fallback，绝不二窗；legacy
-//! fallback 仅非 opencode 保留，见 [`open_macos_with`]）。
+//! 效果回查**（F1②：2–3s 内按注入命令特征查子进程；**2026-12-08 质量复审
+//! 收口：任何通道「osascript 已交付但回查未命中」一律按交付未知收口、不再转
+//! 次选**——已可能提交的动作不得换终端重开；只有 spawn 明确失败（请求未达
+//! 终端）才允许降级次选，见 [`open_macos_with`]）。
 //! **G2 收口：恢复服务密码不入命令文本**——显式连接形态经受控本地启动入口
 //! （0600 env 文件 source 即删，[`EnvSecret`] / [`materialize_env_secret`]）交付
 //! 子进程环境；起窗前三核对（端点回环 / 登记进程身份 / 目标会话规范目录）失败
@@ -185,29 +185,48 @@ pub fn normalize_cwd_for_trust(session: &mut Session, home: Option<&std::path::P
 /// C3 起末参亦承接**新建会话的裸工具名**（create 复用本构造后覆写 env，见
 /// [`build_create_spawn_spec`]）——`<resume>` 占位读作「resume 命令或裸工具名」。
 pub fn build_spawn_command_windows(wt: Option<&str>, cwd: &str, resume: &str) -> SpawnSpec {
+    build_spawn_command_windows_argv(wt, cwd, &[resume.to_string()])
+}
+
+/// `/k` 载荷以**分体 token** 形态构造（2026-12-08 安全修复）：程序绝对路径与固定
+/// 参数各自成 token，经 `cmd_payload_raw` 逐 token 引号（含空格路径只包住路径
+/// 本身），避免把「路径 + 参数」拼成单 token 后被整体引号、cmd 当成一个不存在的
+/// 程序名。命令串（resume/create）各 token 由调用方给全。
+pub fn build_spawn_command_windows_argv(
+    wt: Option<&str>,
+    cwd: &str,
+    payload: &[String],
+) -> SpawnSpec {
     match wt {
-        Some(path) => SpawnSpec::Windows {
-            program: path.to_string(),
-            args: vec![
+        Some(path) => {
+            let mut args = vec![
                 "-d".to_string(),
                 cwd.to_string(),
                 "cmd".to_string(),
                 "/k".to_string(),
-                resume.to_string(),
-            ],
-            cwd: cwd.to_string(),
-            env: Vec::new(),
-            env_rm_prefixes: Vec::new(),
-            new_console: false,
-        },
-        None => SpawnSpec::Windows {
-            program: "conhost.exe".to_string(),
-            args: vec!["cmd".to_string(), "/k".to_string(), resume.to_string()],
-            cwd: cwd.to_string(),
-            env: Vec::new(),
-            env_rm_prefixes: Vec::new(),
-            new_console: true,
-        },
+            ];
+            args.extend(payload.iter().cloned());
+            SpawnSpec::Windows {
+                program: path.to_string(),
+                args,
+                cwd: cwd.to_string(),
+                env: Vec::new(),
+                env_rm_prefixes: Vec::new(),
+                new_console: false,
+            }
+        }
+        None => {
+            let mut args = vec!["cmd".to_string(), "/k".to_string()];
+            args.extend(payload.iter().cloned());
+            SpawnSpec::Windows {
+                program: "conhost.exe".to_string(),
+                args,
+                cwd: cwd.to_string(),
+                env: Vec::new(),
+                env_rm_prefixes: Vec::new(),
+                new_console: true,
+            }
+        }
     }
 }
 
@@ -226,6 +245,16 @@ pub fn build_spawn_command_windows(wt: Option<&str>, cwd: &str, resume: &str) ->
 /// 注：`opencode session list` 在 2.x 是「current project」作用域（D0-3），
 /// 与发现层无关（发现层走 db 直读）。
 const CREATE_COMMAND_TABLE: &[(&str, &str)] = &[("opencode", "opencode --standalone")];
+
+/// 新建会话固定参数（与 [`CREATE_COMMAND_TABLE`] 同源：opencode 必须
+/// `--standalone`，其余工具无参数）。冻结入口版载荷用它，避免把路径与参数
+/// 拼成一段可被二次分词的字符串。
+fn create_fixed_args(tool: &str) -> &'static str {
+    match tool {
+        "opencode" => "--standalone",
+        _ => "",
+    }
+}
 
 /// 按工具查新建会话的起窗命令（未入表 → 裸 `{tool}`）。目前仅 opencode 需特化。
 pub fn create_command(tool: &str) -> String {
@@ -250,7 +279,41 @@ pub const CREATE_ENV_RM_PREFIXES: &[&str] =
     &["CLAUDECODE", "CLAUDE_CODE_", "CLAUDE_PID", "CLAUDE_EFFORT"];
 
 pub fn build_create_spawn_spec(wt: Option<&str>, cwd: &str, tool: &str) -> SpawnSpec {
-    let mut spec = build_spawn_command_windows(wt, cwd, &create_command(tool));
+    // 旧签名保持**纯构造**语义（不读 DB/不 stat）：既有单测/E2E 直调它验证
+    // 载荷形状。生产主链（`/session-create`）在请求时刻用定位器冻结绝对入口，
+    // 经 [`build_create_spawn_spec_pinned`] 构造——执行器不再按裸名二次搜索。
+    build_create_spawn_spec_pinned(wt, cwd, tool, None)
+}
+
+/// 冻结入口版构造（`/session-create` 主链）：`launch_entry = Some(绝对路径)` 时
+/// 直接以路径 + 固定参数构造载荷（OpenCode 仍带 `--standalone`）；None = 自动
+/// 解析未命中，回退裸名（历史语义，起窗层仍有 cwd 劫持兜底）。
+///
+/// **参数表固定**：create 侧只有 `--standalone`（opencode 专属，见
+/// [`CREATE_COMMAND_TABLE`] doc）；路径与参数均不经 shell 字符串拼接。
+pub fn build_create_spawn_spec_pinned(
+    wt: Option<&str>,
+    cwd: &str,
+    tool: &str,
+    launch_entry: Option<&str>,
+) -> SpawnSpec {
+    // 分体 token：程序绝对路径与固定参数各自独立（含空格路径只包住路径本身，
+    // 不会被 cmd 拼成一个不存在的程序名）。
+    let payload: Vec<String> = match launch_entry {
+        Some(entry) => {
+            let mut tokens = vec![entry.to_string()];
+            let extra = create_fixed_args(tool);
+            if !extra.is_empty() {
+                tokens.extend(extra.split_whitespace().map(str::to_string));
+            }
+            tokens
+        }
+        None => create_command(tool)
+            .split_whitespace()
+            .map(str::to_string)
+            .collect(),
+    };
+    let mut spec = build_spawn_command_windows_argv(wt, cwd, &payload);
     if let SpawnSpec::Windows {
         env,
         env_rm_prefixes,
@@ -295,7 +358,9 @@ const OPENCODE_VERSION_PROBE_TIMEOUT_SECS: u64 = 5;
 
 /// 结构化错误码（远端端点 200 failed + 审计 `open failed:<code>:…` 承载；非哨兵，
 /// 不进 404 分诊——拒绝发生在会话命中之后，工具身份在场，审计必须留痕）。
+#[cfg(test)]
 pub(crate) const OPENCODE_BINARY_MISSING: &str = "OPENCODE_BINARY_MISSING";
+#[cfg(test)]
 pub(crate) const OPENCODE_BINARY_NOT_EXECUTABLE: &str = "OPENCODE_BINARY_NOT_EXECUTABLE";
 pub(crate) const OPENCODE_VERSION_PROBE_FAILED: &str = "OPENCODE_VERSION_PROBE_FAILED";
 pub(crate) const OPENCODE_VERSION_MISMATCH: &str = "OPENCODE_VERSION_MISMATCH";
@@ -706,6 +771,11 @@ fn materialize_env_secret_with_writer(
 /// 常量——防两处文案漂移导致分类失明）。
 const OSASCRIPT_TIMEOUT_PREFIX: &str = "osascript 执行超时";
 const OSASCRIPT_WAITFAIL_PREFIX: &str = "osascript 等待失败";
+/// macOS「已交付但效果回查未命中」前缀（2026-12-08 质量复审）：
+/// osascript 返回成功 = 窗口可能已建、命令可能已提交，只是 3s 快照没读到特征。
+/// 归入**交付未知**族（Apple 事件已确认送达，只是效果未观测），据此禁止转次选
+/// 通道重复起窗，并让 env 文件按「留待结算」处置。
+const RESUME_EFFECT_UNOBSERVED_PREFIX: &str = "resume 窗口已交付但效果回查未命中";
 
 /// I4 聚焦段失败前缀（与 `OSASCRIPT_*` 前缀**同族同源**登记——同一 &'static str
 /// 常量族、防生产臂与日志分类两处文案漂移）。聚焦失败是交付成立后的锦上添花损失：
@@ -738,7 +808,9 @@ enum EnvSecretDeliveryDisposition {
 /// 同源常量——防两处文案漂移导致分类失明）：Err 文案携带超时/等待失败前缀 ⇒
 /// Apple 事件可能已送达（交付结果未知）；其余 Err = 确定性失败（请求未达终端）。
 pub(crate) fn is_delivery_unknown_error(e: &str) -> bool {
-    e.starts_with(OSASCRIPT_TIMEOUT_PREFIX) || e.starts_with(OSASCRIPT_WAITFAIL_PREFIX)
+    e.starts_with(OSASCRIPT_TIMEOUT_PREFIX)
+        || e.starts_with(OSASCRIPT_WAITFAIL_PREFIX)
+        || e.starts_with(RESUME_EFFECT_UNOBSERVED_PREFIX)
 }
 
 fn disposition_for_osascript_result(r: &Result<(), String>) -> EnvSecretDeliveryDisposition {
@@ -808,6 +880,7 @@ fn deliver_macos_with_focus(
 
 /// 各平台的 opencode 可执行文件名候选（Windows 官方安装落 `opencode.exe`，
 /// 兼容无扩展名形态；unix 恒 `opencode`）。
+#[cfg(test)]
 fn opencode_bin_names() -> &'static [&'static str] {
     if cfg!(windows) {
         &["opencode.exe", "opencode"]
@@ -818,6 +891,7 @@ fn opencode_bin_names() -> &'static [&'static str] {
 
 /// 可执行文件判定：存在 + 是普通文件 + unix 三位执行位任一（Windows：存在即可，
 /// CreateProcess 语义）。目录/缺失一律 false。
+#[cfg(test)]
 fn is_executable_file(path: &std::path::Path) -> bool {
     let Ok(meta) = std::fs::metadata(path) else {
         return false;
@@ -835,6 +909,7 @@ fn is_executable_file(path: &std::path::Path) -> bool {
 
 /// 单目录探测结果（规范安装位/显式配置需要区分「缺失」与「存在但不可执行」——
 /// 后者是安装面破损，必须诚实上报而不是跳过）。
+#[cfg(test)]
 enum DirHit {
     Miss,
     NotExecutable(std::path::PathBuf),
@@ -843,6 +918,7 @@ enum DirHit {
 
 /// 按 [`opencode_bin_names`] 在目录内找可执行命中（首个存在且可执行的文件名）；
 /// 全部不存在 → Miss；存在但均不可执行 → NotExecutable（报首个存在者）。
+#[cfg(test)]
 fn probe_dir(dir: &std::path::Path) -> DirHit {
     let mut not_exec: Option<std::path::PathBuf> = None;
     for name in opencode_bin_names() {
@@ -871,6 +947,9 @@ fn probe_dir(dir: &std::path::Path) -> DirHit {
 pub(crate) struct OpenCodeResumePayload {
     pub macos_payload: String,
     pub windows_payload: String,
+    /// Windows `/k` 载荷的**分体 token**（程序绝对路径 + 固定参数各自独立）：
+    /// 含空格路径只包住路径本身，不会被 cmd 拼成一个不存在的程序名。
+    pub windows_argv: Vec<String>,
 }
 
 /// 载荷构造纯函数（跨平台可测）：`<bin> --session <id>` 直拼 + macOS 单引号形态。
@@ -880,6 +959,11 @@ pub(crate) fn build_opencode_resume_payload(bin: &str, session_id: &str) -> Open
     OpenCodeResumePayload {
         macos_payload: format!("{} --session {}", shell_single_quote(bin), session_id),
         windows_payload: format!("{bin} --session {session_id}"),
+        windows_argv: vec![
+            bin.to_string(),
+            "--session".to_string(),
+            session_id.to_string(),
+        ],
     }
 }
 
@@ -940,6 +1024,13 @@ pub(crate) fn build_opencode_explicit_resume_payload(
         format!("env {} ", env_pairs.join(" "))
     };
     OpenCodeResumePayload {
+        windows_argv: vec![
+            bin.to_string(),
+            "--server".to_string(),
+            endpoint.to_string(),
+            "--session".to_string(),
+            session_id.to_string(),
+        ],
         macos_payload: format!(
             "source {} && rm -f {} && {}{} --server {} --session {}",
             shell_single_quote(&secret.path.to_string_lossy()),
@@ -968,6 +1059,7 @@ pub(crate) fn build_opencode_explicit_resume_payload(
 ///    任意来源的二进制（Homebrew/npm/手工），版本门是它的唯一准入凭据。
 ///
 /// 三路全缺席 → [`OPENCODE_BINARY_MISSING`]（错误正文披露搜索面）。
+#[cfg(test)]
 pub(crate) fn resolve_opencode_binary_in(
     home: Option<&std::path::Path>,
     path_env: Option<&str>,
@@ -989,6 +1081,12 @@ pub(crate) fn resolve_opencode_binary_in(
     // ② 显式配置
     if let Some(raw) = env_override {
         let p = std::path::PathBuf::from(raw);
+        #[cfg(windows)]
+        if p.extension()
+            .is_some_and(|ext| !ext.eq_ignore_ascii_case("exe"))
+        {
+            return Err(format!("{OPENCODE_BINARY_NOT_EXECUTABLE}: {OPENCODE_BINARY_ENV} 必须指向真实 OpenCode 可执行文件，不能指向命令包装器"));
+        }
         return if is_executable_file(&p) {
             finalize_candidate(p)
         } else if p.exists() {
@@ -1009,8 +1107,23 @@ pub(crate) fn resolve_opencode_binary_in(
     let mut searched = 0usize;
     for dir in path_raw.split(sep).map(str::trim).filter(|d| !d.is_empty()) {
         searched += 1;
-        if let DirHit::Hit(p) = probe_dir(std::path::Path::new(dir)) {
+        let dir = std::path::Path::new(dir);
+        if let DirHit::Hit(p) = probe_dir(dir) {
             return finalize_candidate(p);
+        }
+        #[cfg(windows)]
+        if dir.is_absolute() && dir.join("opencode.cmd").is_file() {
+            // npm 包装器只是已安装布局的线索：不读取或执行 .cmd，版本探测与起窗
+            // 只使用 npm 全局包中实际存在的 opencode.exe。
+            let candidate = dir
+                .join("node_modules")
+                .join("@opencode")
+                .join("cli")
+                .join("bin")
+                .join("opencode.exe");
+            if is_executable_file(&candidate) {
+                return finalize_candidate(candidate);
+            }
         }
     }
     Err(format!(
@@ -1020,6 +1133,7 @@ pub(crate) fn resolve_opencode_binary_in(
 
 /// 候选定案前校验：必须绝对路径（载荷以绝对路径起窗，cwd 是项目目录——相对路径
 /// 会在起窗时按项目目录解析，指认漂移）。
+#[cfg(test)]
 fn finalize_candidate(p: std::path::PathBuf) -> Result<String, String> {
     if !p.is_absolute() {
         return Err(format!(
@@ -1166,6 +1280,7 @@ pub(crate) struct PreparedResume {
 ///    discovery `discover` 全链的前置（同 fail-closed 口径）；
 /// ③ 目标会话目录（project_path realpath 化 + is_dir）在恢复流转层前置
 ///    （restore_pending ④，两形态通用），见该模块。
+#[cfg(all(test, unix))]
 pub(crate) fn prepare_opencode_resume_with_sources(
     home: Option<&std::path::Path>,
     xdg_state_home: Option<&std::path::Path>,
@@ -1175,7 +1290,29 @@ pub(crate) fn prepare_opencode_resume_with_sources(
     session_id: &str,
     sources: &ResumeSources<'_>,
 ) -> Result<PreparedResume, String> {
+    // 测试注入面（既有单测专用）：显式 IO 入参 + 旧纯解析 + 版本门。
     let bin = verified_opencode_resume_binary(home, path_env, env_override)?;
+    prepare_opencode_resume_registration(
+        home,
+        xdg_state_home,
+        xdg_config_home,
+        &bin,
+        session_id,
+        sources,
+    )
+}
+
+/// 登记发现分支 + 载荷构造（解析与版本门已由调用方完成）：生产装配传入统一
+/// locator 的 binary；测试注入面传入旧纯解析产物。两路共享同一形状，零旁路。
+fn prepare_opencode_resume_registration(
+    home: Option<&std::path::Path>,
+    xdg_state_home: Option<&std::path::Path>,
+    xdg_config_home: Option<&std::path::Path>,
+    bin: &str,
+    session_id: &str,
+    sources: &ResumeSources<'_>,
+) -> Result<PreparedResume, String> {
+    let bin = bin.to_string();
     // 登记发现分支（F4 Ruling 4）：登记在场 → 显式连接已有 serve；缺失 → 自托管。
     if let Some(home) = home {
         let state_file =
@@ -1231,19 +1368,80 @@ pub(crate) fn prepare_opencode_resume_with_sources(
     })
 }
 
+/// OpenCode 恢复链二进制解析 + 版本门。
+///
+/// **生产装配**（2026-12-08 review 定案）：二进制选择**只走共用定位器**
+/// [`crate::linker::program_locator::resolve_tool_program`]——与桌面检测、新建会话
+/// 同一份「有效 PATH（进程 + HKCU/HKLM 合并）+ 已知安装位 + 桌面显式选择」结论，
+/// 不再在恢复链内自带一份 PATH 回退（旧 `resolve_opencode_binary_in` 只算测试
+/// 注入面）。定位失败（含显式指认非法）→ 结构化 Err，spawner 零出手。
+/// 版本门（[`OPENCODE_ANCHORED_VERSION`]）与登记身份策略**零改动**。
+fn verified_opencode_resume_binary_production() -> Result<String, String> {
+    let program = crate::linker::program_locator::resolve_tool_program("opencode")
+        .map_err(|error| format!("{}: {}", error.code, error.message))?;
+    let bin = program.launch_entry.to_string_lossy().into_owned();
+    verify_opencode_resume_version(&bin)?;
+    Ok(bin)
+}
+
+/// 测试注入面（`prepare_opencode_resume_with_sources` 等既有单测使用）：
+/// 显式 IO 入参 → 旧纯解析 [`resolve_opencode_binary_in`] → 版本门。生产装配
+/// **不得**调用本函数（那会绕过统一 locator 的 PATH/已知安装位结论）。
+#[cfg(all(test, unix))]
 fn verified_opencode_resume_binary(
     home: Option<&std::path::Path>,
     path_env: Option<&str>,
     env_override: Option<&std::ffi::OsStr>,
 ) -> Result<String, String> {
     let bin = resolve_opencode_binary_in(home, path_env, env_override)?;
-    let found = probe_opencode_version(&bin)?;
+    verify_opencode_resume_version(&bin)?;
+    Ok(bin)
+}
+
+/// 历史恢复的独立构建判定，不作为原生写入或新建会话的准入依据。
+#[allow(dead_code)]
+fn verify_opencode_history_restore_build(found_version: &str, fingerprint: Option<&str>) -> bool {
+    found_version == OPENCODE_ANCHORED_VERSION
+        || (found_version == "2.4.3"
+            && fingerprint
+                == Some("fe1f4ea81aae4936aa0c0a8f83c921fe8284aedc50ab23e64c987e2c65b00f1a"))
+}
+
+/// Windows 2.4.3 历史恢复专用：冻结统一定位器给出的真实入口并核验构建。
+/// 不改变创建或其他平台的版本门。
+#[cfg(windows)]
+pub(crate) fn verified_windows_history_binary() -> Result<std::path::PathBuf, String> {
+    let program = crate::linker::program_locator::resolve_tool_program("opencode")
+        .map_err(|error| format!("{}: {}", error.code, error.message))?;
+    let path = program.launch_entry;
+    if !path.is_absolute() {
+        return Err("OC_RUNTIME_UNVERIFIED: OpenCode 入口不是绝对路径".to_string());
+    }
+    let verified =
+        crate::services::opencode_native::history_restore_windows::hold_verified_build(&path)
+            .map_err(|error| format!("{}: {}", error.code, error.message))?;
+    let bin = verified
+        .path
+        .to_str()
+        .ok_or_else(|| "OC_RUNTIME_UNVERIFIED: 无法验证 OpenCode 入口".to_string())?;
+    let version = probe_opencode_version(bin)?;
+    if version != "2.4.3" {
+        return Err(format!(
+            "{OPENCODE_VERSION_MISMATCH}: Windows 历史恢复要求已验证的 2.4.3 构建"
+        ));
+    }
+    Ok(verified.path.clone())
+}
+
+/// 版本门（从解析中拆出，两条装配共用）：`--version` 有界探测 + 登记版本比对。
+fn verify_opencode_resume_version(bin: &str) -> Result<(), String> {
+    let found = probe_opencode_version(bin)?;
     if found != OPENCODE_ANCHORED_VERSION {
         return Err(format!(
             "{OPENCODE_VERSION_MISMATCH}: 解析到的 opencode 版本为 {found}，恢复链登记版本为 {OPENCODE_ANCHORED_VERSION}（二进制：{bin}）——版本错配会让恢复链语义失效，已拒绝恢复；请安装规范版本或用 {OPENCODE_BINARY_ENV} 指认登记构建"
         ));
     }
-    Ok(bin)
+    Ok(())
 }
 
 /// 创建后的起窗绑定原服务描述符，禁止在构造载荷时重新选择登记或回落自托管。
@@ -1255,15 +1453,11 @@ pub(crate) fn prepare_created_opencode_terminal(
     _registration_digest: &str,
 ) -> Result<PreparedSpawn, String> {
     let home = dirs::home_dir();
-    let path_env = std::env::var("PATH").ok();
-    let env_override = std::env::var_os(OPENCODE_BINARY_ENV);
     let xdg_state = std::env::var_os("XDG_STATE_HOME").map(std::path::PathBuf::from);
     let xdg_config = std::env::var_os("XDG_CONFIG_HOME").map(std::path::PathBuf::from);
-    let bin = verified_opencode_resume_binary(
-        home.as_deref(),
-        path_env.as_deref(),
-        env_override.as_deref(),
-    )?;
+    // 统一 locator（与桌面检测/新建会话同一份解析结论）+ 原版本门；不再用
+    // 恢复链自带的 PATH 回退。
+    let bin = verified_opencode_resume_binary_production()?;
     let secret = env_secret_writer_production(&service.password)?;
     let payload = build_opencode_explicit_resume_payload(
         &bin,
@@ -1299,6 +1493,7 @@ pub(crate) fn prepare_created_opencode_terminal(
         effect_sig: payload.windows_payload.clone(),
         macos_payload,
         windows_payload: payload.windows_payload,
+        windows_argv: Some(payload.windows_argv),
         env_secret: Some(secret),
     })
 }
@@ -1306,17 +1501,17 @@ pub(crate) fn prepare_created_opencode_terminal(
 /// 生产装配（读进程环境：home = dirs::home_dir——候选隔离轮 HOME 重定向后规范
 /// 安装位天然落在隔离数据根；PATH/OPENCODE_BINARY/XDG 同为进程环境）。
 pub(crate) fn prepare_opencode_resume(session_id: &str) -> Result<PreparedResume, String> {
+    // 生产装配：二进制先由统一 locator 解析 + 版本门（失败零起窗）——
+    // 与桌面检测/新建会话同一份「有效 PATH/已知安装位/显式选择」结论。
+    let bin = verified_opencode_resume_binary_production()?;
     let home = dirs::home_dir();
-    let path_env = std::env::var("PATH").ok();
-    let env_override = std::env::var_os(OPENCODE_BINARY_ENV);
     let xdg_state = std::env::var_os("XDG_STATE_HOME").map(std::path::PathBuf::from);
     let xdg_config = std::env::var_os("XDG_CONFIG_HOME").map(std::path::PathBuf::from);
-    prepare_opencode_resume_with_sources(
+    prepare_opencode_resume_registration(
         home.as_deref(),
         xdg_state.as_deref(),
         xdg_config.as_deref(),
-        path_env.as_deref(),
-        env_override.as_deref(),
+        &bin,
         session_id,
         &resume_sources_production(),
     )
@@ -1394,6 +1589,14 @@ fn pick_where_hit(out: &str) -> Option<String> {
 /// 自身 cwd 起搜，不固定会把 兔维斯 进程 cwd 下的同名可执行体当首命中。
 #[cfg(windows)]
 fn resolve_tool_path(name: &str) -> Option<String> {
+    // 四家支持程序定位的工具优先走共用解析器（`linker::program_locator`）：
+    // 返回绝对 launch entry（OpenCode npm 形态为真实 exe，绝不返回 .cmd 包装器），
+    // 「显式选择 > 规范位/环境 > 有效 PATH > 已知安装位」的判定收敛到一处。
+    if crate::linker::program_locator::LOCATOR_TOOLS.contains(&name) {
+        return crate::linker::program_locator::resolve_tool_program(name)
+            .ok()
+            .map(|program| program.launch_entry.to_string_lossy().into_owned());
+    }
     let sysroot = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".to_string());
     std::process::Command::new("where")
         .arg(name)
@@ -1405,6 +1608,44 @@ fn resolve_tool_path(name: &str) -> Option<String> {
         .ok()
         .filter(|o| o.status.success())
         .and_then(|o| pick_where_hit(&String::from_utf8_lossy(&o.stdout)))
+}
+
+/// 起窗前把 `/k` 载荷首 token（裸工具名）钉成**已解析的绝对 launch entry**。
+/// 与 [`harden_cmd_payload`] 的差别：四家定位支持工具解析失败时返回结构化
+/// Err（spawner 零出手），不再保留裸名让 cmd 在 PATH/cwd 里重搜；非四家工具
+/// 沿用 where 绝对化 + 失败原样返回的旧语义。首 token 已是路径形态 → 原样
+/// （OpenCode resume 载荷本就是绝对路径）。
+#[cfg_attr(not(windows), allow(dead_code))]
+fn pin_launch_entry(args: &[String]) -> Result<Vec<String>, String> {
+    let Some(k) = args.iter().rposition(|a| a.eq_ignore_ascii_case("/k")) else {
+        return Ok(args.to_vec());
+    };
+    let Some(first) = args.get(k + 1) else {
+        return Ok(args.to_vec());
+    };
+    let bare_name = !first.contains('\\') && !first.contains('/') && !first.contains(':');
+    if !bare_name {
+        return Ok(args.to_vec());
+    }
+    if crate::linker::program_locator::LOCATOR_TOOLS.contains(&first.as_str()) {
+        // 一个选择结果：解析失败（含显式非法）→ 结构化失败，spawner 零出手。
+        let program = crate::linker::program_locator::resolve_tool_program(first)
+            .map_err(|error| format!("{}: {}", error.code, error.message))?;
+        let mut out = args[..=k].to_vec();
+        out.push(program.launch_entry.to_string_lossy().into_owned());
+        // 固定参数保持原 token（分体传参，不被重新分词）
+        out.extend(args[k + 1..].iter().skip(1).cloned());
+        return Ok(out);
+    }
+    // 非四家工具：Windows 沿用 where 绝对化旧语义；其它平台无此通道。
+    #[cfg(windows)]
+    {
+        Ok(harden_cmd_payload(args, resolve_tool_path))
+    }
+    #[cfg(not(windows))]
+    {
+        Ok(args.to_vec())
+    }
 }
 
 /// `/k` 载荷安全加固（纯函数，resolver 缝注入可测，P1-1）。威胁：`cmd /k claude`
@@ -1486,8 +1727,8 @@ fn needs_cmd_quotes(token: &str) -> bool {
 ///   剥后元字符裸奔），外层包裹使总引号 ≥4 不剥、元字符成字面量（形态 F
 ///   多 token 实证 + 元字符目录实机锚通过）。
 ///
-/// 任一 token 含 `"` 或 `%` → None：不可安全表示（引号内 %VAR% 仍展开），调用
-/// 方回退分体传参（NoDefaultCurrentDirectoryInExePath 仍防 cwd 劫持）。
+/// 任一 token 含 `"` 或 `%` → None：不可安全表示（引号内 %VAR% 仍展开）。调用方
+/// （[`spawn_terminal`]）据此返回结构化错误、**零出手**——不回退分体传参。
 #[cfg_attr(not(windows), allow(dead_code))]
 fn cmd_payload_raw(tokens: &[String]) -> Option<String> {
     let mut quoted: Vec<String> = Vec::with_capacity(tokens.len());
@@ -1683,6 +1924,7 @@ fn run_osascript_wait(script: &str) -> Result<(), String> {
 /// failed（两次错误合并披露，cwd 经 current_dir 继承不丢）。G5：`on_delivered`
 /// 在场时 spawn Ok = 交付，立即回调（插 pending——Windows 无效果回查，交付即
 /// 出手完成；opencode 链的观察窗由恢复状态机接管）。
+#[cfg(test)]
 fn open_windows_with(
     wt: Option<&str>,
     cwd: &str,
@@ -1690,9 +1932,26 @@ fn open_windows_with(
     spawner: &ScopedSpawnFn<'_>,
     on_delivered: Option<&DeliveryHook<'_>>,
 ) -> Result<(), String> {
+    open_windows_with_argv(wt, cwd, resume, None, spawner, on_delivered)
+}
+
+/// argv 版：`payload = Some(tokens)` 时程序与参数分体进入 `/k`（含空格路径只
+/// 包住路径本身）；None 沿用旧「单串命令」形态（测试夹具兼容）。
+fn open_windows_with_argv(
+    wt: Option<&str>,
+    cwd: &str,
+    resume: &str,
+    payload: Option<&[String]>,
+    spawner: &ScopedSpawnFn<'_>,
+    on_delivered: Option<&DeliveryHook<'_>>,
+) -> Result<(), String> {
+    let build = |wt: Option<&str>| match payload {
+        Some(tokens) => build_spawn_command_windows_argv(wt, cwd, tokens),
+        None => build_spawn_command_windows(wt, cwd, resume),
+    };
     let mut wt_err: Option<String> = None;
     if let Some(wt) = wt {
-        let spec = build_spawn_command_windows(Some(wt), cwd, resume);
+        let spec = build(Some(wt));
         match spawner(&spec) {
             Ok(()) => {
                 if let Some(hook) = on_delivered {
@@ -1706,7 +1965,7 @@ fn open_windows_with(
             }
         }
     }
-    let spec = build_spawn_command_windows(None, cwd, resume);
+    let spec = build(None);
     match spawner(&spec) {
         Ok(()) => {
             if let Some(hook) = on_delivered {
@@ -1741,8 +2000,11 @@ const EFFECT_CHECK_POLL_MS: u64 = 500;
 /// 回查——osascript 进程（命令行内嵌脚本全文含 resume 命令）在回查时已不存在，
 /// 不会自命中。
 pub fn resume_effect_in_snapshot(resume_cmd: &str, snapshot: &[String]) -> bool {
-    let sig = resume_cmd.trim();
-    !sig.is_empty() && snapshot.iter().any(|cl| cl.contains(sig))
+    // NUL 不能出现在进程 argv 中，用来分隔实际入口和已知包装器签名。
+    resume_cmd
+        .split('\0')
+        .map(str::trim)
+        .any(|sig| !sig.is_empty() && snapshot.iter().any(|cl| cl.contains(sig)))
 }
 
 /// 生产效果回查（macOS 运行时消费；跨平台 API 编译验证，Windows 构建不触达）：
@@ -1849,10 +2111,12 @@ pub(crate) type DeliveryHook<'a> = dyn Fn() + 'a;
 /// 规则）**：交付未知（osascript 超时/等待失败——Apple 事件可能已送达）⇒ 不允许
 /// 备用终端，立即收口 Err（状态机占位保持转待确认）；确定性失败（请求未达
 /// Terminal）仍按既有语义转次选（零交付，fallback 保留）。
-/// `on_delivered = None`（非 opencode）保持 F1 既有全量语义：交付后回查未命中
-/// 转次选，双败合并错误。
-/// 双通道皆败（spawn Err 或 legacy 回查未命中）合并中文错误（通道名标注进账——
-/// 端点 Err 臂 → 200 failed 回执 + 审计 `open failed:*`，把「死窗」纳入账实一致）。
+/// `on_delivered = None`（非 opencode）**同样不二窗**：交付后回查未命中 = 交付
+/// 结果未知（[`RESUME_EFFECT_UNOBSERVED_PREFIX`] 归入交付未知族）⇒ 立即 Err
+/// 收口，不再转次选通道（旧「死窗转 iTerm2」会重复起窗，2026-12-08 质量复审
+/// 修订）。只有 spawn 明确失败才保留降级次选。
+/// 双通道皆败（明确 spawn Err）合并中文错误（通道名标注进账——端点 Err 臂 →
+/// 200 failed 回执 + 审计 `open failed:*`）。
 /// M7：脚本载荷与回查特征**分体**（`resume` = shell 形态带引号；`effect_sig` =
 /// argv 直拼形态不带引号）——shell 消费引号后进程 argv[0] 是字面路径，带引号
 /// 特征对进程快照恒 miss（死窗假阴性）；非 opencode 工具两者同值（零行为变更）。
@@ -1898,8 +2162,15 @@ fn open_macos_with(
                     );
                     return Ok(());
                 }
-                log::warn!("resume {name} 出手后回查未命中（死窗/会话未建立），转次选通道");
-                errs.push(format!("{name} 出手后回查未命中（死窗/会话未建立）"));
+                // 2026-12-08 质量复审：osascript 已交付（窗口可能已建/已提交）但
+                // 效果回查未命中 ⇒ 属于**交付结果未知**，不得再开第二扇窗。旧行为
+                // 转次选通道会让同一会话被重复打开。按交付未知收口，交上层人工核对。
+                log::warn!(
+                    "resume {name} 交付成功但效果回查未命中——按交付未知收口（不转次选，避免重复起窗）"
+                );
+                return Err(format!(
+                    "{RESUME_EFFECT_UNOBSERVED_PREFIX}（{name}）：窗口已交付但效果回查未命中，交付结果未知——请人工核对主机终端；不再尝试备用终端"
+                ));
             }
             Err(e) => {
                 // HD（H4 释放规则）：**交付未知**（osascript 超时/等待失败——Apple
@@ -1954,15 +2225,18 @@ pub fn spawn_terminal(spec: &SpawnSpec) -> Result<(), String> {
             //    全程生效并被子孙进程继承——用户在这个终端窗口里裸名调用项目目录
             //    内的可执行体（如 node_modules/.bin 工具）将不再命中，需 .\ 前缀
             //    （与 PowerShell 默认行为一致的安全取舍，换取 cwd 劫持面归零）
-            let args = harden_cmd_payload(args, resolve_tool_path);
+            // 共用程序定位器（2026-12-08）：四家工具的裸名先钉成已解析的绝对
+            // launch entry（失败 = 结构化 Err，spawner 零出手，不再让 cmd 在
+            // PATH/cwd 里重搜）；非四家工具沿用 where 绝对化旧语义。
+            let args = pin_launch_entry(args)?;
             let mut cmd = std::process::Command::new(program);
             // P2-1（评审二轮 2026-10-03）：`/k` 载荷改走 **raw_arg**——分体传参时
             // Rust 只对含空格 token 加引号，无空格但含 cmd 元字符的路径（如
             // `...\Program Files (x86)\tool.cmd` 的括号）裸奔在命令行上会被 cmd
             // 拆解（实机复现）。raw_arg 绕开 MSVCRT 转义、由 [`cmd_payload_raw`]
             // 按需引号（干净载荷=裸串与分体等价；元字符载荷=外层包裹）；不可安全
-            // 表示（token 含 %/"）→ fail-closed 回分体传参（env 兜底仍防 cwd
-            // 劫持，工具起不来是诚实失败）
+            // 表示（token 含 %/"）→ **明确错误、零出手**（不回退分体传参——那会让
+            // 元字符裸奔在 lpCommandLine 上被 cmd 重新解析）
             match args
                 .iter()
                 .rposition(|a| a.eq_ignore_ascii_case("/k"))
@@ -1974,7 +2248,14 @@ pub fn spawn_terminal(spec: &SpawnSpec) -> Result<(), String> {
                         cmd.raw_arg(&payload);
                     }
                     None => {
-                        cmd.args(&args);
+                        // 安全引用失败（token 含 `%` 或 `"`，引号内仍会被 cmd 展开）
+                        // ⇒ **明确错误、零出手**：不回退分体传参（那会让元字符裸奔
+                        // 在 lpCommandLine 上被 cmd 重新解析），也不假装成功。
+                        // 仅本条 `/k` 载荷受此影响——不经 cmd 的构造分支零变更。
+                        return Err(
+                            "RESUME_CMD_PAYLOAD_UNSAFE: 终端载荷包含无法安全传给 cmd 的字符（% 或引号），已拒绝起窗（未出手）"
+                                .to_string(),
+                        );
                     }
                 },
                 None => {
@@ -2057,6 +2338,10 @@ pub fn spawn_terminal(spec: &SpawnSpec) -> Result<(), String> {
 pub(crate) struct PreparedSpawn {
     pub macos_payload: String,
     pub windows_payload: String,
+    /// Windows `/k` 载荷的分体 token（程序与固定参数各自独立；`windows_payload`
+    /// 仅保留为效果回查特征/审计摘要的字符串形态）。None = 测试注入面未给
+    /// argv，spawn 时退回按空白分词（既有夹具兼容，生产装配恒 Some）。
+    pub windows_argv: Option<Vec<String>>,
     pub effect_sig: String,
     pub env_secret: Option<EnvSecret>,
 }
@@ -2065,7 +2350,38 @@ pub(crate) struct PreparedSpawn {
 /// （M7 二进制解析 + 版本门 + F4 登记发现分支形态分派 + G2 三核对/受控入口）。
 /// 错误契约：哨兵串 `"no_resume_command"` / `"no_cwd"` / G2 三核对哨兵
 /// （远端端点映射 404；前端按钮同因禁用），其余为人类可读失败文案（spawner 未出手）。
+/// 恢复预备的 locator 依赖注入缝（2026-12-08 质量复审）：生产传
+/// [`crate::linker::program_locator::resolve_tool_program`]；测试传同一绝对路径
+/// fixture（或直接复用 `restore_pending::RestoreDeps.prepare`）。与生产**同逻辑**
+/// ——只是把「解析器」换成注入实现，不新建第二套解析分支。
+pub(crate) type ProgramResolver<'a> = &'a (dyn Fn(
+    &str,
+) -> Result<
+    crate::linker::program_locator::ResolvedProgram,
+    crate::linker::program_locator::LocatorError,
+> + Send
+         + Sync);
+
+/// 生产装配的解析器（函数指针，零捕获）。
+pub(crate) fn production_program_resolver(
+    tool: &str,
+) -> Result<
+    crate::linker::program_locator::ResolvedProgram,
+    crate::linker::program_locator::LocatorError,
+> {
+    crate::linker::program_locator::resolve_tool_program(tool)
+}
+
 pub(crate) fn prepare_session_terminal(session: &Session) -> Result<PreparedSpawn, String> {
+    prepare_session_terminal_with_resolver(session, &production_program_resolver)
+}
+
+/// 缝版本（全逻辑与生产一致，仅解析器可注入）：测试用它传绝对 fixture，
+/// 迁移 core/open/archive 旧用例时不再依赖机器上真实安装的 CLI。
+pub(crate) fn prepare_session_terminal_with_resolver(
+    session: &Session,
+    resolver: ProgramResolver<'_>,
+) -> Result<PreparedSpawn, String> {
     let tool = session.agent_type.tool_id();
     // 未查证/未入表工具：出手前拦截（spawner 不被调用）
     let Some(resume) = resume_command(tool, &session.id) else {
@@ -2082,20 +2398,57 @@ pub(crate) fn prepare_session_terminal(session: &Session) -> Result<PreparedSpaw
     // 已有外部 serve）；缺失 ⇒ 自托管形态（M7 原载荷）。G2：登记显式形态前置
     // 端点回环 + 登记进程身份两核对，凭据经受控启动入口（env 文件）交付。
     // 其余工具零行为变更。
-    let (macos_payload, windows_payload, env_secret) = if tool == "opencode" {
+    // 效果回查特征（macOS 生产通道）：**必须与 wrapper 内部转发的 argv 匹配**。
+    // 绝对入口可能是 npm shim（claude.cmd → node …/claude），子进程 argv 换形后
+    // 用 wrapper 绝对字面量做子串必恒 miss → 旧 fallback 误判「没起窗」再开一扇。
+    // 非 OpenCode 工具保留裸名签名以识别包装器转发，同时核对实际入口（含改名二进制）。
+    let mut effect_override: Option<String> = None;
+    let (macos_payload, windows_payload, windows_argv, env_secret) = if tool == "opencode" {
         let p = prepare_opencode_resume(&session.id)?;
         (
             p.payload.macos_payload,
             p.payload.windows_payload,
+            Some(p.payload.windows_argv),
             p.env_secret,
         )
     } else {
-        (resume.clone(), resume, None)
+        // 一个选择结果：命令模板首 token（裸工具名）替换为共用定位器解析出的
+        // 绝对 launch entry——macOS 终端脚本不再依赖登录 shell 的 PATH；Windows
+        // 侧另由 spawn_terminal 的 pin_launch_entry 以同一解析器兜底钉一次。
+        // 解析失败（含显式非法）→ 结构化诚实失败，spawner 零出手，不保留裸名
+        // 让终端自行搜索（检测/起窗两套口径的漂移面）。测试装配走
+        // `RestoreDeps.prepare` 等既有注入缝，不让生产保留裸名兜底。
+        let path = resolver(tool)
+            .map_err(|error| format!("{}: {}", error.code, error.message))?
+            .launch_entry
+            .to_string_lossy()
+            .into_owned();
+        let args = resume.trim_start_matches(tool);
+        // Windows：程序与固定参数**分体 token**（`cmd_payload_raw` 逐 token 引号，
+        // 含空格路径只包住路径本身）；macOS：整条 resume 命令（路径已带 shell
+        // 单引号，POSIX 转义零回退）。效果回查特征恒为 argv 直拼无引号形态。
+        let effect = format!("{path}{args}");
+        #[cfg(windows)]
+        let cmd = effect.clone();
+        #[cfg(not(windows))]
+        let cmd = format!("{}{args}", shell_single_quote(&path));
+        let file_name = std::path::Path::new(&path)
+            .file_name()
+            .and_then(std::ffi::OsStr::to_str);
+        effect_override = Some(match file_name {
+            Some(name) if name != tool => format!("{effect}\0{name}{args}\0{resume}"),
+            _ => format!("{effect}\0{resume}"),
+        });
+        let argv: Vec<String> = std::iter::once(path)
+            .chain(args.split_whitespace().map(str::to_string))
+            .collect();
+        (cmd, effect, Some(argv), None)
     };
     Ok(PreparedSpawn {
-        effect_sig: windows_payload.clone(),
+        effect_sig: effect_override.unwrap_or_else(|| windows_payload.clone()),
         macos_payload,
         windows_payload,
+        windows_argv,
         env_secret,
     })
 }
@@ -2123,17 +2476,18 @@ pub(crate) fn execute_prepared_spawn_with_delivery(
 ) -> Result<(), String> {
     match std::env::consts::OS {
         // Windows：wt 在场先试、败降级 conhost 一次（open_windows_with 跨平台可测）
-        "windows" => open_windows_with(
+        "windows" => open_windows_with_argv(
             windows_terminal_path().as_deref(),
             cwd,
             &prepared.windows_payload,
+            prepared.windows_argv.as_deref(),
             spawner,
             on_delivered,
         ),
         // macOS：Terminal.app 优先、iTerm2 次选（F1 治理，R1②/R1③）+ 出手后
-        // 效果回查（死窗→转次选；双败 failed 回执+审计；G5：交付后未命中不转
-        // 次选——见 open_macos_with）。open_macos_with 跨平台可测（回查缝注入
-        // 假体）；实机验证归 Mac 回传清单
+        // 效果回查（2026-12-08 起：交付后未命中 = 交付未知，不转次选、不二窗；
+        // 仅明确 spawn 失败才降级——见 open_macos_with）。open_macos_with 跨平台
+        // 可测（回查缝注入假体）；实机验证归 Mac 回传清单
         "macos" => open_macos_with(
             cwd,
             &prepared.macos_payload,
@@ -2161,6 +2515,36 @@ pub fn open_session_terminal(session: &Session) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn history_restore_accepts_verified_windows_243_build() {
+        assert!(verify_opencode_history_restore_build(
+            "2.4.3",
+            Some("fe1f4ea81aae4936aa0c0a8f83c921fe8284aedc50ab23e64c987e2c65b00f1a"),
+        ));
+    }
+
+    #[test]
+    fn history_restore_rejects_windows_243_with_wrong_or_missing_fingerprint() {
+        assert!(!verify_opencode_history_restore_build(
+            "2.4.3",
+            Some("wrong")
+        ));
+        assert!(!verify_opencode_history_restore_build("2.4.3", None));
+    }
+
+    #[test]
+    fn history_restore_rejects_unverified_version_even_with_verified_fingerprint() {
+        assert!(!verify_opencode_history_restore_build(
+            "2.4.4",
+            Some("fe1f4ea81aae4936aa0c0a8f83c921fe8284aedc50ab23e64c987e2c65b00f1a"),
+        ));
+    }
+
+    #[test]
+    fn history_restore_preserves_225_version_gate_without_fingerprint() {
+        assert!(verify_opencode_history_restore_build("2.2.5", None));
+    }
 
     /// 最小会话夹具（字段形状对齐 remote/server.rs inj_sess 先例）
     fn sess(agent_type: crate::session::AgentType, cwd: &str) -> Session {
@@ -2424,10 +2808,13 @@ mod tests {
         assert_eq!(create_command("claude"), "claude");
         assert_eq!(create_command("codex"), "codex");
         assert_eq!(create_command("kimi"), "kimi");
-        // 起窗载荷确实带上（跨平台构造层，conhost 分支）
+        // 起窗载荷确实带上（跨平台构造层，conhost 分支）。
+        // 2026-12-08 分体 token 加固后，程序名与参数各占一个 argv（不再拼成
+        // `"opencode --standalone"` 单 token，避免 cmd 把整串当不存在的程序名）；
+        // `--standalone` 仍如 main 44b34485 生产既有行为固定带上，仅载荷形态变化。
         match build_create_spawn_spec(None, "/tmp/p", "opencode") {
             SpawnSpec::Windows { args, .. } => {
-                assert_eq!(args, vec!["cmd", "/k", "opencode --standalone"]);
+                assert_eq!(args, vec!["cmd", "/k", "opencode", "--standalone"]);
             }
             _ => panic!("conhost 分支"),
         }
@@ -3112,12 +3499,11 @@ mod tests {
         );
     }
 
-    /// F1② 核心序列（G5 后语义 = **无 pending 面的 legacy 模式**）：Terminal 出手
-    /// Ok 但**回查未命中（死窗）**→ 自动转 iTerm2 次选；次选回查命中 → Ok。此
-    /// fallback 只为非 opencode 工具保留（on_delivered=None，零行为变更）；opencode
-    /// 恢复链见 [`macos_delivered_but_unobserved_stops_cascade_no_second_window`]。
+    /// F1② 核心序列（**2026-12-08 质量复审修订**）：Terminal 出手 Ok 但回查未命中
+    /// ⇒ osascript 已交付（窗口可能已建/已提交），属于**交付未知**，一律不转次选
+    /// 通道（旧行为会重复起窗）。仅 spawn **明确失败**（请求未达终端）才允许降级。
     #[test]
-    fn macos_terminal_dead_window_check_miss_falls_to_iterm2() {
+    fn macos_terminal_delivered_but_unobserved_stops_without_second_window() {
         let calls = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
         let checks = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
         let spawner = {
@@ -3129,36 +3515,33 @@ mod tests {
         };
         let checks_ref = checks.clone();
         let check = move |resume: &str| {
-            // 首通道（Terminal）回查未命中，次选命中——按出手次数区分
+            // 记录每次回查（语义修订后只应发生一次：首通道交付即收口）
             let n = checks_ref.lock().unwrap().len();
             checks_ref.lock().unwrap().push(resume.to_string());
             n >= 1
         };
-        assert_eq!(
-            open_macos_with(
-                "/tmp/proj",
-                "claude --resume abc",
-                "claude --resume abc",
-                &spawner,
-                &check,
-                None,
-                None
-            ),
-            Ok(()),
-            "Terminal 死窗必须自动转 iTerm2 次选（无 pending 面 legacy 语义）"
+        let err = open_macos_with(
+            "/tmp/proj",
+            "claude --resume abc",
+            "claude --resume abc",
+            &spawner,
+            &check,
+            None,
+            None,
+        )
+        .expect_err("已交付但未观测必须收口为交付未知 Err");
+        assert!(
+            is_delivery_unknown_error(&err),
+            "必须归入交付未知族（禁止上层重复起窗）：{err}"
         );
         let recorded = calls.lock().unwrap().clone();
-        assert_eq!(recorded.len(), 2, "死窗转次选恰两次出手");
+        assert_eq!(recorded.len(), 1, "已交付未观测不得再开第二扇窗");
         assert!(
             matches!(&recorded[0], SpawnSpec::MacosApplescript { script, .. } if script.contains("do script")),
             "首通道 Terminal.app"
         );
-        assert!(
-            matches!(&recorded[1], SpawnSpec::MacosApplescript { script, .. } if script.contains("create window")),
-            "次选 iTerm2"
-        );
         let checked = checks.lock().unwrap().clone();
-        assert_eq!(checked.len(), 2, "每通道各回查一次");
+        assert_eq!(checked.len(), 1, "只对已交付的那一扇窗回查一次");
         assert_eq!(checked[0], "claude --resume abc", "回查收 resume 命令特征");
     }
 
@@ -3246,10 +3629,15 @@ mod tests {
     /// cascade 只存在于 legacy（非 opencode）；spawn Err 形态（零交付）两模式同形。
     #[test]
     fn macos_both_channels_fail_merged_with_channel_labels() {
-        // 回查未命中形态（两通道双双死窗：恒 false 无状态假体，dyn Fn 要求 Fn）
+        // 回查未命中形态（2026-12-08 修订）：osascript 已交付 ⇒ 交付未知，
+        // **只出手首通道**、不转次选；错误标注通道名与回查未命中，并归入
+        // 交付未知族（上层不得重复起窗）。
         let check = |_: &str| false;
-        let spawner = |spec: &SpawnSpec| {
+        let calls = std::sync::Arc::new(std::sync::Mutex::new(0usize));
+        let calls2 = calls.clone();
+        let spawner = move |spec: &SpawnSpec| {
             let _ = spec;
+            *calls2.lock().unwrap() += 1;
             Ok(())
         };
         let err = open_macos_with(
@@ -3262,15 +3650,17 @@ mod tests {
             None,
         )
         .unwrap_err();
+        assert_eq!(*calls.lock().unwrap(), 1, "已交付不得再开第二扇窗");
         assert!(err.contains("Terminal.app"), "错误必须标注首通道：{err}");
-        assert!(err.contains("iTerm2"), "错误必须标注次选通道：{err}");
+        assert!(!err.contains("iTerm2"), "不得宣称尝试过次选通道：{err}");
+        assert!(err.contains("回查未命中"), "失败必须点明回查未命中：{err}");
         assert!(
-            err.contains("回查未命中"),
-            "死窗失败必须点明回查未命中：{err}"
+            is_delivery_unknown_error(&err),
+            "已交付未观测必须归入交付未知族：{err}"
         );
 
-        // 纯 spawn Err 形态（既有语义，通道名标注；G5 交付回调在场也不改变
-        // 零交付的失败合并——交付未发生，错误照常进账）
+        // 纯 spawn Err 形态（明确未交付：请求未达终端，才允许降级次选并合并
+        // 两通道错误；G5 交付回调在场也不改变零交付的失败合并）
         let spawner_err = |_: &SpawnSpec| Err("osascript 失败".to_string());
         let err2 = open_macos_with(
             "/tmp/proj",
@@ -3498,6 +3888,27 @@ mod tests {
     }
 
     /// ④ 三路全缺席 → OPENCODE_BINARY_MISSING 结构化缺失（列出搜索面）
+    #[cfg(windows)]
+    #[test]
+    fn windows_resume_resolves_real_exe_beside_npm_wrapper() {
+        let temp = tempfile::tempdir().unwrap();
+        let npm = temp.path().join("npm global bin");
+        let exe = npm.join("node_modules/@opencode/cli/bin/opencode.exe");
+        std::fs::create_dir_all(exe.parent().unwrap()).unwrap();
+        let shim = npm.join("opencode.cmd");
+        std::fs::write(&shim, "@exit /b 1").unwrap();
+        let path = npm.to_str().unwrap();
+        let missing = resolve_opencode_binary_in(None, Some(path), None).unwrap_err();
+        assert!(missing.starts_with(OPENCODE_BINARY_MISSING));
+        std::fs::write(&exe, b"fixture").unwrap();
+        let found = resolve_opencode_binary_in(None, Some(path), None).unwrap();
+        assert_eq!(std::path::Path::new(&found), exe);
+        let explicit = resolve_opencode_binary_in(None, Some(path), Some(shim.as_os_str()));
+        assert!(explicit
+            .unwrap_err()
+            .starts_with(OPENCODE_BINARY_NOT_EXECUTABLE));
+    }
+
     #[test]
     fn resolve_opencode_binary_all_missing_is_structured() {
         let home = tempfile::tempdir().unwrap();

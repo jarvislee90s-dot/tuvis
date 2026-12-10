@@ -465,8 +465,18 @@ export const setOpenCodeInteractionPolicy = (policy: OpenCodeInteractionPolicy) 
   invoke<void>("opencode_interaction_policy_set", { policy });
 
 export type OpenCodeObserverStatus = "absent" | "current" | "outdated" | "conflict";
+export interface OpenCodeObserverRoots {
+  status: OpenCodeObserverStatus;
+  installRoot: string;
+  loadedRoots: string[];
+  /** true = 观察到的**当前活窗口**确实从 `installRoot` 加载了插件。
+   *
+   *  只有它为 true 才说明「本次安装的版本已生效」；缺省（旧后端/非 Windows）
+   *  一律按**未证**处理，不得当成已加载。 */
+  loadState?: "matched" | "mismatch" | "unobserved";
+}
 export const getOpenCodeObserverStatus = () =>
-  invoke<OpenCodeObserverStatus>("opencode_tui_observer_status");
+  invoke<OpenCodeObserverStatus | OpenCodeObserverRoots>("opencode_tui_observer_status");
 export const installOpenCodeObserver = () =>
   invoke<OpenCodeObserverStatus>("opencode_tui_observer_install");
 export const uninstallOpenCodeObserver = () =>
@@ -479,6 +489,7 @@ export interface OpenCodeBridgeInstallStatus {
   pluginInstalled: boolean;
   configRegistered: boolean;
   backupPath: string;
+  integrity?: "missing" | "partial" | "current" | "outdated" | "conflict" | "unreadable";
 }
 
 export interface OpenCodeBridgeRuntimeStatus {
@@ -487,10 +498,14 @@ export interface OpenCodeBridgeRuntimeStatus {
   incarnation: string | null;
   location: string | null;
   peerPid: number | null;
+  livePeerCount?: number;
   lastError: string | null;
 }
 
 export interface OpenCodeBridgeView {
+  /** 原生桥平台能力（编译期事实）：仅 macOS 为 true。 */
+  nativePlatformSupported: boolean;
+  bridgeManagementSupported?: boolean;
   install: OpenCodeBridgeInstallStatus;
   bridge: OpenCodeBridgeRuntimeStatus | null;
   reloadTriggered: boolean;
@@ -505,3 +520,18 @@ export const uninstallOpenCodeBridge = () =>
   invoke<OpenCodeBridgeView>("opencode_bridge_uninstall");
 
 export const reloadOpenCodeBridge = () => invoke<OpenCodeBridgeView>("opencode_bridge_reload");
+
+export interface OpenCodeRemoteStatus {
+  enabled: boolean;
+  observer: OpenCodeObserverStatus | OpenCodeObserverRoots | null;
+  bridge: OpenCodeBridgeView;
+  issues?: string[];
+}
+
+export const getOpenCodeRemoteStatus = () => invoke<OpenCodeRemoteStatus>("opencode_remote_status");
+export const setOpenCodeRemoteEnabled = (enabled: boolean) =>
+  invoke<OpenCodeRemoteStatus>("opencode_remote_set_enabled", { enabled });
+export const repairOpenCodeRemotePlugins = () =>
+  invoke<OpenCodeRemoteStatus>("opencode_remote_repair_plugins");
+export const uninstallOpenCodeRemotePlugins = () =>
+  invoke<OpenCodeRemoteStatus>("opencode_remote_uninstall_plugins");

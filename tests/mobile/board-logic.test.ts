@@ -8,6 +8,7 @@ import {
   TOOL_BRAND_COLORS_DARK,
   TOOL_LABEL_KEYS,
   applyTransition,
+  filterBoardSessions,
   filterByAgent,
   filterEnabledTools,
   formatRelativeTime,
@@ -451,5 +452,302 @@ describe("applyTransition：DSH 实例归属严格相等（H04 审查 N2）", ()
     const outMismatch = applyTransition([bound], makeTransition({ dshInstanceId: "inst-z" }));
     expect(outMismatch[0]).toBe(bound);
     expect(outMismatch[0].status).toBe("processing");
+  });
+});
+
+describe("applyTransition：OpenCode watcher 事件的代际归属", () => {
+  const nativeCard: Session = {
+    id: "s1",
+    agentType: "opencode",
+    projectName: "mam",
+    projectPath: "/mam",
+    title: null,
+    gitBranch: null,
+    githubUrl: null,
+    status: "processing",
+    lastMessage: "窗口旧消息",
+    lastMessageRole: null,
+    lastMessageSubagentReport: false,
+    flapFromSubagentActivity: false,
+    lastActivityAt: "t",
+    pid: 100,
+    cpuUsage: 0,
+    activeSubagentCount: 0,
+    form: "cli",
+    jumpSupported: false,
+    unread: false,
+    windowIdentity: "win-100",
+    windowCreation: 1001,
+  };
+  const makeTransition = (overrides: Partial<TransitionEvent> = {}): TransitionEvent => ({
+    sessionId: "s1",
+    agentType: "opencode",
+    from: "processing",
+    to: "waiting",
+    projectName: "mam",
+    lastMessage: null,
+    flapFromSubagentActivity: false,
+    ts: 42,
+    ...overrides,
+  });
+
+  it("同 agentType/id、不同 windowIdentity 的两张卡都保持原引用与原状态（裸事件不改任一张）", () => {
+    const windowA = makeSession({
+      id: "s1",
+      agentType: "opencode",
+      status: "processing",
+      lastMessage: "窗口 A 旧消息",
+      windowIdentity: "win-a",
+      lastActivityAt: "t",
+    });
+    const windowB = makeSession({
+      id: "s1",
+      agentType: "opencode",
+      status: "processing",
+      lastMessage: "窗口 B 旧消息",
+      windowIdentity: "win-b",
+      lastActivityAt: "t",
+    });
+    const input = [windowA, windowB];
+
+    // 裸 watcher 事件（TransitionEvent 不携带 windowIdentity）无法证明归属哪个窗口
+    const out = applyTransition(input, makeTransition({ lastMessage: "done" }));
+
+    // 未命中 → 同一数组引用（零多余渲染）
+    expect(out).toBe(input);
+    // 两张卡对象引用均保留，且状态/预览未被改动
+    expect(out[0]).toBe(windowA);
+    expect(out[1]).toBe(windowB);
+    expect(out[0].status).toBe("processing");
+    expect(out[1].status).toBe("processing");
+    expect(out[0].lastMessage).toBe("窗口 A 旧消息");
+    expect(out[1].lastMessage).toBe("窗口 B 旧消息");
+  });
+
+  it("同 SID 同 PID 的新终端跃迁照常更新裸卡，不被窗口身份历史吞掉", () => {
+    const reusedPidTerminal: Session = {
+      id: nativeCard.id,
+      agentType: "opencode",
+      projectName: "mam",
+      projectPath: "/mam",
+      title: null,
+      gitBranch: null,
+      githubUrl: null,
+      status: "processing",
+      lastMessage: "新终端旧消息",
+      lastActivityAt: "",
+      lastMessageRole: null,
+      lastMessageSubagentReport: false,
+      flapFromSubagentActivity: false,
+      pid: nativeCard.pid,
+      cpuUsage: 0,
+      activeSubagentCount: 0,
+      form: "cli",
+      jumpSupported: false,
+      unread: false,
+      // 同 pid 但不同进程代际的裸终端行。
+      windowCreation: 1002,
+    };
+    const input: Session[] = [nativeCard, reusedPidTerminal];
+    const event = makeTransition({
+      sessionId: reusedPidTerminal.id,
+      agentType: "opencode",
+      lastMessage: "新终端完成",
+      pid: reusedPidTerminal.pid,
+      windowCreation: 1002,
+    });
+
+    const out = applyTransition(input, event);
+
+    expect(out).not.toBe(input);
+    // 原生窗口卡代际不符：保持原引用与原状态。
+    expect(out[0]).toBe(nativeCard);
+    expect(out[0].status).toBe("processing");
+    expect(out[0].lastMessage).toBe("窗口旧消息");
+    expect(out[1]).not.toBe(reusedPidTerminal);
+    expect(out[1].status).toBe("waiting");
+    expect(out[1].lastMessage).toBe("新终端完成");
+    expect(reusedPidTerminal.status).toBe("processing");
+    expect(reusedPidTerminal.lastMessage).toBe("新终端旧消息");
+  });
+
+  it("同 SID 同 PID 不同代际的 watcher 跃迁不得更新原生窗口卡", () => {
+    const input: Session[] = [nativeCard];
+    const event = makeTransition({
+      sessionId: nativeCard.id,
+      agentType: "opencode",
+      windowCreation: 200,
+      pid: nativeCard.pid,
+      lastMessage: "PID 复用新代际",
+    });
+
+    const out = applyTransition(input, event);
+
+    // 代际不符 ⇒ 不命中任何卡：同一数组引用，卡片状态/预览原样保留。
+    expect(out).toBe(input);
+    expect(out[0]).toBe(nativeCard);
+    expect(out[0].status).toBe("processing");
+    expect(out[0].lastMessage).toBe("窗口旧消息");
+  });
+
+  it("同 SID 同 PID 但不同代际的 watcher 跃迁只更新对应裸卡", () => {
+    const oldGeneration: Session = {
+      ...nativeCard,
+      windowIdentity: undefined,
+      windowCreation: 1001,
+      status: "processing",
+      lastMessage: "旧代际消息",
+    };
+    const newGeneration: Session = {
+      ...nativeCard,
+      windowIdentity: undefined,
+      windowCreation: 1002,
+      status: "processing",
+      lastMessage: "新代际旧消息",
+    };
+    const input: Session[] = [oldGeneration, newGeneration];
+    const event = makeTransition({
+      sessionId: nativeCard.id,
+      agentType: "opencode",
+      pid: nativeCard.pid,
+      windowCreation: 1002,
+      lastMessage: "新代际完成",
+    });
+
+    const out = applyTransition(input, event);
+
+    expect(out).not.toBe(input);
+    expect(out[0]).toBe(oldGeneration);
+    expect(out[0].status).toBe("processing");
+    expect(out[1]).not.toBe(newGeneration);
+    expect(out[1].status).toBe("waiting");
+    expect(out[1].lastMessage).toBe("新代际完成");
+
+    // 旧快照缺 FILETIME 时，带代际的事件不能证明它们属于同一代。
+    const legacyGeneration: Session = { ...newGeneration, windowCreation: undefined };
+    const legacyOut = applyTransition([legacyGeneration], event);
+    expect(legacyOut[0]).toBe(legacyGeneration);
+    expect(legacyOut[0].status).toBe("processing");
+
+    // 不安全整数同样不能作为有效代际来源。
+    const unsafeGeneration = { ...newGeneration, windowCreation: Number.MAX_SAFE_INTEGER + 1 };
+    const unsafeEvent = { ...event, windowCreation: Number.MAX_SAFE_INTEGER + 1 };
+    expect(applyTransition([unsafeGeneration], unsafeEvent)[0]).toBe(unsafeGeneration);
+  });
+
+  it("无 windowIdentity 的卡保持既有 (agentType, id) 套用行为", () => {
+    const legacy = makeSession({
+      id: "s1",
+      agentType: "opencode",
+      status: "processing",
+      lastMessage: "旧消息",
+      lastActivityAt: "t",
+    });
+    const input = [legacy];
+
+    const out = applyTransition(input, makeTransition({ lastMessage: "done" }));
+
+    // 旧行为不变：返回新数组/新对象，状态与预览照常更新，入参不被改
+    expect(out).not.toBe(input);
+    expect(out[0]).not.toBe(legacy);
+    expect(out[0].status).toBe("waiting");
+    expect(out[0].lastMessage).toBe("done");
+    expect(out[0].windowIdentity).toBeUndefined();
+    expect(legacy.status).toBe("processing");
+    expect(legacy.lastMessage).toBe("旧消息");
+  });
+});
+
+describe("filterBoardSessions（Task 7 B2 看板兼容）", () => {
+  const base = {
+    projectName: "p",
+    projectPath: "/p",
+    lastActivityAt: "",
+    cpuUsage: 0,
+    activeSubagentCount: 0,
+    form: "cli" as const,
+    jumpSupported: false,
+    unread: false,
+  };
+  // 同 SID 的两个进程代际（pid 不同）：原生窗口卡 + 终端扫描行。
+  const nativeCard: Session = {
+    ...base,
+    id: "ses-same",
+    pid: 100,
+    agentType: "opencode",
+    status: "idle",
+    lastMessage: null,
+    lastMessageRole: null,
+    lastMessageSubagentReport: false,
+    flapFromSubagentActivity: false,
+    windowIdentity: "win-100",
+    windowCreation: 1001,
+  };
+  const sameSidTerminal: Session = {
+    ...base,
+    id: "ses-same",
+    pid: 200,
+    agentType: "opencode",
+    status: "waiting",
+    lastMessage: null,
+    lastMessageRole: null,
+    lastMessageSubagentReport: false,
+    flapFromSubagentActivity: false,
+  };
+  const otherTool: Session = {
+    ...base,
+    id: "ses-claude",
+    pid: 300,
+    agentType: "claude",
+    status: "idle",
+    lastMessage: null,
+    lastMessageRole: null,
+    lastMessageSubagentReport: false,
+    flapFromSubagentActivity: false,
+  };
+
+  it("同 SID 的新终端（不同进程）必须保留，不被原生卡吞掉", () => {
+    const out = filterBoardSessions([nativeCard, sameSidTerminal, otherTool]);
+    expect(out.map((s) => [s.id, s.pid])).toEqual([
+      ["ses-same", 100],
+      ["ses-same", 200],
+      ["ses-claude", 300],
+    ]);
+  });
+
+  it("同一进程代际的裸行让位给带身份的卡（不出现同进程双卡）", () => {
+    const nakedSameProcess = { ...nativeCard, windowIdentity: undefined };
+    const out = filterBoardSessions([nativeCard, nakedSameProcess]);
+    expect(out).toHaveLength(1);
+    expect(out[0].windowIdentity).toBe("win-100");
+  });
+
+  it("同 SID 同 PID 但不同代际的裸行必须保留，不被另一代原生卡吞掉", () => {
+    const samePidReusedTerminal: Session = {
+      ...sameSidTerminal,
+      pid: nativeCard.pid,
+      windowCreation: 1002,
+    };
+    const out = filterBoardSessions([nativeCard, samePidReusedTerminal, otherTool]);
+    expect(out.map((s) => [s.id, s.pid, s.windowCreation, s.windowIdentity])).toEqual([
+      ["ses-same", 100, 1001, "win-100"],
+      ["ses-same", 100, 1002, undefined],
+      ["ses-claude", 300, undefined, undefined],
+    ]);
+  });
+
+  it("未观察到任何窗口身份时，B2 终端卡与其它工具卡全部保留", () => {
+    const out = filterBoardSessions([sameSidTerminal, otherTool]);
+    expect(out.map((s) => s.id)).toEqual(["ses-same", "ses-claude"]);
+
+    // 双方缺 FILETIME 时，不能仅凭 SID 和 PID 证明同代。
+    const legacyNative = { ...nativeCard, windowCreation: undefined };
+    const legacyNaked = { ...nativeCard, windowIdentity: undefined, windowCreation: undefined };
+    expect(filterBoardSessions([legacyNative, legacyNaked])).toEqual([legacyNative, legacyNaked]);
+
+    // 不安全整数也不能作为去重的代际依据。
+    const unsafeNative = { ...nativeCard, windowCreation: Number.MAX_SAFE_INTEGER + 1 };
+    const unsafeNaked = { ...unsafeNative, windowIdentity: undefined };
+    expect(filterBoardSessions([unsafeNative, unsafeNaked])).toEqual([unsafeNative, unsafeNaked]);
   });
 });

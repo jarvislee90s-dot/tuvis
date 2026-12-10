@@ -51,6 +51,10 @@ interface FilePreviewProps {
   /** 定位最近正文引用（Task 7）：与文件池来源按钮走**同一个**五页有界查找流程。
    *  缺省不渲染定位按钮（其他工具/既有直接用法不变）。 */
   onLocate?: () => void;
+  /** 逐窗归属（P3-4b，Windows OpenCode 原生窗口）：透传给 `/file` 的
+   *  `windowIdentity`，由后端按该窗已验原生 directory 解析相对路径。缺省回落
+   *  `session.windowIdentity`（同源，避免调用方漏传）；都无 = 旧全局路径不变。 */
+  windowIdentity?: string;
 }
 
 type LoadState =
@@ -118,7 +122,11 @@ export default function FilePreview({
   onClose,
   refreshKey = 0,
   onLocate,
+  windowIdentity,
 }: FilePreviewProps) {
+  // 逐窗归属唯一取值点：显式 prop 优先，其次会话自带（同一份身份，两条入口一致）；
+  // DSH 媒体分支按 refId 取，不需要本值。
+  const windowIdentityTarget = windowIdentity ?? session.windowIdentity;
   const [state, setState] = useState<LoadState>({ phase: "loading" }); // 手动重试信号（403 时文件可能已被 agent 补写回限内 / 网络恢复后再试）
   const [retryTick, setRetryTick] = useState(0);
   // 下行进度（Task 10 §C5）：最新一次进度回调的快照（null = 尚无进度事件——
@@ -190,7 +198,14 @@ export default function FilePreview({
     };
     const read = mediaRefId
       ? fetchDshMedia(session.dshInstanceId, session.id, mediaRefId, onProgress, ctrl.signal)
-      : fetchFile(session.id, filePath, onProgress, ctrl.signal, session.dshInstanceId);
+      : fetchFile(
+          session.id,
+          filePath,
+          onProgress,
+          ctrl.signal,
+          session.dshInstanceId,
+          windowIdentityTarget
+        );
     read
       .then((p) => {
         if (!alive) {
@@ -214,7 +229,15 @@ export default function FilePreview({
       ctrl.abort();
       if (objectUrl) URL.revokeObjectURL(objectUrl);
     };
-  }, [session.id, session.dshInstanceId, filePath, mediaRefId, retryTick, refreshKey]);
+  }, [
+    session.id,
+    session.dshInstanceId,
+    filePath,
+    mediaRefId,
+    windowIdentityTarget,
+    retryTick,
+    refreshKey,
+  ]);
 
   // 路径末段作标题（分隔符双态：win 反斜杠 / unix 斜杠）
   const baseName = filePath.split(/[\\/]/).pop() || filePath;
