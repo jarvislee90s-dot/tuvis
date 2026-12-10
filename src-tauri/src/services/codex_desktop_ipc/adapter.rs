@@ -9132,19 +9132,24 @@ type SourceActorPauseGate = (
 );
 
 #[cfg(test)]
-static SOURCE_ACTOR_PAUSE_GATE: std::sync::Mutex<Option<SourceActorPauseGate>> =
-    std::sync::Mutex::new(None);
+static SOURCE_ACTOR_PAUSE_GATES: std::sync::Mutex<Vec<SourceActorPauseGate>> =
+    std::sync::Mutex::new(Vec::new());
 
 /// 驻停点：仅命中 armed 的 thread_id；一次性取走 gate 后等待 resume。
+///
+/// **按 thread_id 存多槽而不是全局单槽**：并行测试各自武装自己的 thread_id，
+/// 单槽会让后武装者覆盖先武装者（丢弃其 entered sender）→ 先者收到 `RecvError`
+/// 并误判「handler 没到驻停点」。同 ID 重复武装仍只服务一次（取走唯一命中项）。
 #[cfg(test)]
 async fn test_pause_after_source_ticket(thread_id: &str) {
     let gate = {
-        let mut gate = SOURCE_ACTOR_PAUSE_GATE.lock().unwrap();
-        if gate.as_ref().is_some_and(|(id, _, _)| id == thread_id) {
-            gate.take()
-        } else {
-            None
-        }
+        let mut gates = SOURCE_ACTOR_PAUSE_GATES
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        gates
+            .iter()
+            .position(|(id, _, _)| id == thread_id)
+            .map(|index| gates.remove(index))
     };
     if let Some((_, entered, resume)) = gate {
         let _ = entered.send(());
@@ -9162,14 +9167,21 @@ fn arm_source_actor_pause(
 ) {
     let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
     let (resume_tx, resume_rx) = tokio::sync::oneshot::channel();
-    *SOURCE_ACTOR_PAUSE_GATE.lock().unwrap() = Some((thread_id.to_string(), entered_tx, resume_rx));
+    SOURCE_ACTOR_PAUSE_GATES
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .push((thread_id.to_string(), entered_tx, resume_rx));
     (entered_rx, resume_tx)
 }
 
-/// RAII 清理：移除未消费的 gate，不留跨测试驻停点（测试侧 guard Drop 调用）。
+/// RAII 清理：只移除本测试武装的那一槽（按 thread_id 精确匹配），既不留跨测试
+/// 驻停点，也不误清并行测试仍在等待的槽。
 #[cfg(test)]
-fn clear_source_actor_pause() {
-    *SOURCE_ACTOR_PAUSE_GATE.lock().unwrap() = None;
+fn clear_source_actor_pause(thread_id: &str) {
+    let mut gates = SOURCE_ACTOR_PAUSE_GATES
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    gates.retain(|(id, _, _)| id != thread_id);
 }
 
 /// state-changed：来源核对（R2.4）→ 原子应用 → changed 发布 / need_snapshot 或
@@ -14974,7 +14986,7 @@ mod b1_t101_handoff_tests {
             .await
             .is_ok();
         resume_tx.send(()).unwrap();
-        clear_source_actor_pause();
+        clear_source_actor_pause("hand-a");
         let landed = wait_fresh_mirror(&adapter, &key, 100, "owner-2").await;
         assert!(
             !init_arrived && !landed,
@@ -15052,7 +15064,7 @@ mod b1_t101_handoff_tests {
         // 已非现行，旧观察者的写请求在 apply 前被 is_current 拒绝。
         drop(peer);
         resume_tx.send(()).unwrap();
-        clear_source_actor_pause();
+        clear_source_actor_pause("hand-b");
         let mut peer2 = Peer::new(server2);
         bootstrap_epoch(
             &adapter,
