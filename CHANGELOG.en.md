@@ -13,6 +13,33 @@ English · [中文](CHANGELOG.md)
 _Only versions translated so far are listed here; the full history lives in the
 [Chinese changelog](CHANGELOG.md)._
 
+## [0.6.9] - 2026-12-10
+
+### Added
+
+- **Native OpenCode control on Windows.** OpenCode sessions on Windows now go through the official native HTTP/SSE path: real message bodies, tool progress, pending forms and the native queue are readable, and per-operation admission opens sending (with attachments), allow once / reject / always allow, grouped answers, stopping a turn, Build/Plan switching and upstream retraction. This applies only to the registered OpenCode v2.4.3 managed service; explicit `--server` forms stay read-only. Same-SID dual windows, generation changes and lost receipts are checked read-only against the original action and never resent automatically.
+- **Shared program location for four CLIs.** Settings → Tools adds a "Program location" section that resolves the real entry for Claude Code / Codex CLI / Kimi Code / OpenCode (explicit choice → known install locations / environment variable → PATH), with manual absolute-path selection, reset-to-automatic, and on-demand version probing. Phone session creation, desktop session restore and detection all consume the same frozen absolute entry instead of searching by bare name again.
+- **OpenCode session creation and history restore on Windows.** Phone creation can perform a managed launch of a plain `opencode`: it validates directory identity, claims only this generation's single new window, and confirms success through native `Opened` observation plus first-message readback, deduplicated per directory by request ID. History restore opens the original session only — no new session, no first message.
+- **Four-dimension usage trends and cost trends.** The usage trend supports model / tool / channel / project / all views with stacked and separate modes, keeps the top five by window total and folds the rest into "Other"; expanding the tail changes neither buckets, totals nor axes. The API-equivalent cost card gains a cost trend bar chart sharing view, time range and currency with the detail table, with honest unpriced and coverage labels.
+
+### Fixed
+
+- Provider evidence in the usage channel / model dimensions and cost detail is clearer: merged raw providers are listed in full, and groups containing unlabelled sources are flagged.
+- OpenCode configuration writes now refuse explicitly on concurrent edits, dangling links and backup-permission problems instead of silently overwriting external changes.
+- Codex async question-card fault-injection tests now use per-thread state, removing intermittent failures caused by parallel tests interfering with each other.
+
+### Upgrade notes
+
+- **Windows OpenCode has prerequisites.** Enable "OpenCode remote control" in desktop settings and complete plugin installation; native writes then apply only to the registered v2.4.3 managed service started as a plain `opencode`. Manual `--server` forms are read-only, and `--standalone`, the OpenCode Desktop GUI and remote addresses are out of scope.
+- **Some Windows operations still await on-device acceptance.** Always allow, upstream retraction, upstream queue promotion and the three local queue forms currently hold only isolated or synthetic contract evidence and open as the UI reports. The Windows history-restore read / send / refresh loop is not yet accepted on a real machine.
+- **A manually chosen program path never falls back.** When the chosen path stops working the app reports an error rather than silently switching to another binary on PATH; clearing the choice returns to automatic detection.
+- **Usage costs are estimates.** Amounts are API-equivalent estimates, not actual bills; missing prices show "—" rather than 0, and coverage shows unknown when it cannot be established.
+
+### Engineering
+
+- The Windows native path now carries its full evidence gates: kernel TCP ownership, private named-pipe peer verification, per-window route revisions, the v2 frozen action ledger and the arbitration tables; migrations gained a six-state recovery branch for `legacy_arbitration_ref` holds left by earlier builds.
+- Archive primary keys include `agent_type` so different tools can no longer overwrite each other's same-SID rows; CI restores Windows GNU all-target Clippy, macOS regression coverage and the remote fixtures.
+
 ## [0.6.8] - 2026-11-24
 
 ### Added

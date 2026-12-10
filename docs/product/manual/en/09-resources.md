@@ -30,6 +30,18 @@ After you add a server in the MCP section, Tuvis writes each tool's configuratio
 
 The plugin section manages a mix of "files + configuration", and support varies by tool (some tools are file-only or not supported yet) — the UI states each tool's capability boundary honestly.
 
+## Program location (four CLIs)
+
+In **Settings → Tools**, each row for Claude Code / Codex CLI / Kimi Code / OpenCode carries a **Program location** section. It answers one question: **which program does Tuvis actually execute when launching, restoring or injecting into a session?**
+
+- **Automatic resolution**: a path you chose manually wins; without one, Tuvis searches OpenCode's canonical install location / the `OPENCODE_BINARY` environment variable → the system PATH → known install locations (`~/.local/bin`, `~/.cargo/bin`, `~/.bun/bin`, and on macOS Homebrew plus `/usr/local/bin`). On Windows the PATH merges the process environment with the user-level and machine-level registry values, so a GUI that inherited only half the PATH after a tool upgrade no longer looks like "not installed".
+- **What it shows**: the resolution source, the actual absolute entry, whether it is a command wrapper (`.cmd` / `.bat`), and the version. The version is probed **only when you press refresh**; "unknown" means the probe failed or timed out — **not** that the entry is broken or the version mismatched.
+- **Manual selection**: accepts local absolute paths only, and the path must be an executable entry. OpenCode rejects `.cmd` / `.bat` as its launch entry: when the npm layout contains a real `opencode.exe` Tuvis resolves to it, otherwise it refuses rather than executing the wrapper.
+- **Clear (back to automatic)**: removes the manual setting and returns to automatic resolution.
+- **No silent fallback**: if a manually chosen path is deleted, renamed or loses its executable bit, resolution and launch both fail outright instead of quietly switching to another binary on PATH — that would swap out the target you pointed at.
+
+Phones only receive the ids of ready tools, never local paths or versions; program location is visible and editable in desktop settings only.
+
 ## Supported tool configs
 
 For reference, where each tool keeps its skill directory and MCP configuration, and whether its status Hook channel is supported:
