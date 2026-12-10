@@ -1155,6 +1155,46 @@ pub(crate) fn parse_version_output(first_line: &str) -> Option<String> {
         .filter(|s| s.chars().next().is_some_and(|c| c.is_ascii_digit()))
 }
 
+/// 启动 `--version` 探测子进程；只对 **ETXTBSY**（`Text file busy`）做短暂重试。
+///
+/// 该错误表示目标文件此刻仍被某个进程以写入方式打开：本应用场景是「刚写完配置或
+/// 包装脚本就立即执行」，也可能是并发 fork 的子进程短暂继承了写句柄。它不是
+/// 「二进制损坏」或「不可执行」，几百毫秒内自愈；重试仅覆盖这一个错误，
+/// 权限不足、路径不存在等确定性失败仍立即返回，fail-closed 语义不变。
+fn spawn_version_probe(bin: &str) -> std::io::Result<std::process::Child> {
+    const ATTEMPTS: usize = 8;
+    const RETRY_DELAY: std::time::Duration = std::time::Duration::from_millis(50);
+    let mut attempt = 0;
+    loop {
+        attempt += 1;
+        let result = std::process::Command::new(bin)
+            .arg("--version")
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn();
+        match result {
+            Err(error) if is_text_file_busy(&error) && attempt < ATTEMPTS => {
+                std::thread::sleep(RETRY_DELAY);
+            }
+            other => return other,
+        }
+    }
+}
+
+/// 仅识别 ETXTBSY（Linux `os error 26` / 同义 `Text file busy` 文案），
+/// 不把其它 IO 错误归入可重试集合。
+fn is_text_file_busy(error: &std::io::Error) -> bool {
+    #[cfg(target_os = "linux")]
+    if error.raw_os_error() == Some(26) {
+        return true;
+    }
+    error
+        .to_string()
+        .to_ascii_lowercase()
+        .contains("text file busy")
+}
+
 /// `--version` 探测（有界 [`OPENCODE_VERSION_PROBE_TIMEOUT_SECS`]）：
 /// spawn 失败 / 超时（kill+收尸）/ 非零退出 / 输出不可解析 → 一律
 /// [`OPENCODE_VERSION_PROBE_FAILED`] 结构化失败（fail-closed——探测不到 = 门不过，
@@ -1164,15 +1204,9 @@ pub(crate) fn parse_version_output(first_line: &str) -> Option<String> {
 pub(crate) fn probe_opencode_version(bin: &str) -> Result<String, String> {
     use std::io::Read;
     use wait_timeout::ChildExt;
-    let mut child = std::process::Command::new(bin)
-        .arg("--version")
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
-        .spawn()
-        .map_err(|e| {
-            format!("{OPENCODE_VERSION_PROBE_FAILED}: 无法启动 --version 探测（{bin}）：{e}")
-        })?;
+    let mut child = spawn_version_probe(bin).map_err(|e| {
+        format!("{OPENCODE_VERSION_PROBE_FAILED}: 无法启动 --version 探测（{bin}）：{e}")
+    })?;
     let wait = child.wait_timeout(std::time::Duration::from_secs(
         OPENCODE_VERSION_PROBE_TIMEOUT_SECS,
     ));
