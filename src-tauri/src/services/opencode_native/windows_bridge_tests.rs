@@ -460,16 +460,18 @@ async fn confirm_cannot_observe_candidate_before_registered_write() {
         .runtime
         .confirm_session_for(verified_peer(), "session", &fixture.project)
         .await;
-    let frames = fake.frames.lock().unwrap();
-    assert_eq!(
-        serde_json::from_str::<Value>(&frames[0]).unwrap()["type"],
-        "registered"
-    );
-    assert_eq!(
-        serde_json::from_str::<Value>(&frames[1]).unwrap()["type"],
-        "confirm_session"
-    );
-    drop(frames);
+    {
+        // clippy await_holding_lock：guard 作用域收进块内，停机 await 前出锁。
+        let frames = fake.frames.lock().unwrap();
+        assert_eq!(
+            serde_json::from_str::<Value>(&frames[0]).unwrap()["type"],
+            "registered"
+        );
+        assert_eq!(
+            serde_json::from_str::<Value>(&frames[1]).unwrap()["type"],
+            "confirm_session"
+        );
+    }
     fixture.stop().await;
 }
 
@@ -1113,7 +1115,7 @@ async fn expect_confirm_request(
         request
             .get("directory")
             .and_then(Value::as_str)
-            .map(|directory| Path::new(directory)),
+            .map(Path::new),
         Some(directory),
         "bridge must send the canonicalized session directory"
     );
@@ -2230,10 +2232,7 @@ async fn windows_http_bind_failure_retry_publishes_only_the_live_generation() {
     let reached = failure_seen.notified();
     let run_failed = start(Arc::clone(&hub), Arc::clone(&state));
     // start_server_core 对运行中句柄必须幂等；把失败任务留在槽内，等它自然退出。
-    assert_eq!(
-        run_failed.expect("running-handle dedup must not read settings"),
-        false
-    );
+    assert!(!run_failed.expect("running-handle dedup must not read settings"));
     match tokio::time::timeout(Duration::from_secs(5), reached).await {
         Ok(()) => eprintln!("[6B] got notification"),
         Err(_) => {
@@ -2275,9 +2274,11 @@ async fn windows_http_bind_failure_retry_publishes_only_the_live_generation() {
         !failure_liveness,
         "bind 失败后即使旧句柄尚未被运行时排空，也不能报告远控在线"
     );
-    let mut empty_slot = crate::remote::SERVER_HANDLE.lock().unwrap();
-    empty_slot.take();
-    drop(empty_slot);
+    {
+        // clippy await_holding_lock：guard 作用域收进块内，后续 await 前出锁。
+        let mut empty_slot = crate::remote::SERVER_HANDLE.lock().unwrap();
+        empty_slot.take();
+    }
     assert_eq!(
         hub.bridge_listener_epoch(),
         0,
@@ -2785,7 +2786,7 @@ async fn windows_listener_token_survives_bridge_generation_advance() {
     hub.stop_bridge_at_checked(reload_close)
         .await
         .expect("reload 停机必须确认释放");
-    let reload_open = hub.set_bridge_desired(true);
+    let _reload_open = hub.set_bridge_desired(true);
     hub.start_bridge_with(paths.clone(), input.clone(), lifecycle_fact())
         .await
         .expect("reload 后桥必须重建");
@@ -3126,49 +3127,51 @@ async fn windows_production_entry_stop_releases_http_and_pipe_then_rebinds_same_
     let paths_for_spawn = paths.clone();
     let input_for_spawn = input.clone();
     // 生产发布终验按进程级 SERVER_HANDLE 校验同代令牌，必须使用同一句柄槽。
-    let mut slot = crate::remote::SERVER_HANDLE.lock().unwrap();
-    assert!(slot.is_none(), "前置：全局服务器句柄槽必须为空");
-    let spawned = crate::remote::start_server_core(
-        &mut slot,
-        move || Ok(("127.0.0.1".to_string(), actual_port)),
-        || panic!("loopback 绑定不得读取 public ack"),
-        move |bind, port| {
-            let token = Arc::new(std::sync::atomic::AtomicU64::new(0));
-            let reserved = Arc::new(std::sync::atomic::AtomicU64::new(first_reserved));
-            let plugin_paths = paths_for_spawn.clone();
-            let plugin_input = input_for_spawn.clone();
-            let task_hub = Arc::clone(&hub_for_spawn);
-            let task = tauri::async_runtime::spawn(crate::remote::run_server_task(
-                bind,
-                port,
-                Arc::clone(&hub_for_spawn),
-                state_for_spawn,
-                true,
-                move || {
-                    let task_hub = Arc::clone(&task_hub);
-                    Box::pin(async move {
-                        task_hub
-                            .start_bridge_with(plugin_paths, plugin_input, lifecycle_fact())
-                            .await
-                    })
-                        as std::pin::Pin<
-                            Box<dyn std::future::Future<Output = Result<(), String>> + Send>,
-                        >
-                },
-                move |actual_port| {
-                    *port_for_spawn.lock().unwrap_or_else(|e| e.into_inner()) = actual_port;
-                },
-                Arc::new(|_| {}),
-                |_| {},
-                Arc::new(std::sync::atomic::AtomicBool::new(false)),
-                Arc::clone(&token),
-                Arc::clone(&reserved),
-            ));
-            (task, token, reserved)
-        },
-    )
-    .expect("生产启动内核必须拉起 serve 任务");
-    drop(slot);
+    // clippy await_holding_lock：guard 作用域收进块内，等待监听发布 await 前出锁。
+    let spawned = {
+        let mut slot = crate::remote::SERVER_HANDLE.lock().unwrap();
+        assert!(slot.is_none(), "前置：全局服务器句柄槽必须为空");
+        crate::remote::start_server_core(
+            &mut slot,
+            move || Ok(("127.0.0.1".to_string(), actual_port)),
+            || panic!("loopback 绑定不得读取 public ack"),
+            move |bind, port| {
+                let token = Arc::new(std::sync::atomic::AtomicU64::new(0));
+                let reserved = Arc::new(std::sync::atomic::AtomicU64::new(first_reserved));
+                let plugin_paths = paths_for_spawn.clone();
+                let plugin_input = input_for_spawn.clone();
+                let task_hub = Arc::clone(&hub_for_spawn);
+                let task = tauri::async_runtime::spawn(crate::remote::run_server_task(
+                    bind,
+                    port,
+                    Arc::clone(&hub_for_spawn),
+                    state_for_spawn,
+                    true,
+                    move || {
+                        let task_hub = Arc::clone(&task_hub);
+                        Box::pin(async move {
+                            task_hub
+                                .start_bridge_with(plugin_paths, plugin_input, lifecycle_fact())
+                                .await
+                        })
+                            as std::pin::Pin<
+                                Box<dyn std::future::Future<Output = Result<(), String>> + Send>,
+                            >
+                    },
+                    move |actual_port| {
+                        *port_for_spawn.lock().unwrap_or_else(|e| e.into_inner()) = actual_port;
+                    },
+                    Arc::new(|_| {}),
+                    |_| {},
+                    Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                    Arc::clone(&token),
+                    Arc::clone(&reserved),
+                ));
+                (task, token, reserved)
+            },
+        )
+        .expect("生产启动内核必须拉起 serve 任务")
+    };
     assert!(spawned, "空句柄必须启动一轮");
 
     // 等真实 listener 发布令牌。
@@ -3225,51 +3228,53 @@ async fn windows_production_entry_stop_releases_http_and_pipe_then_rebinds_same_
     let state_for_second = Arc::clone(&state);
     let paths_for_second = paths.clone();
     let input_for_second = input.clone();
-    let mut second_slot = crate::remote::SERVER_HANDLE.lock().unwrap();
-    assert!(second_slot.is_none(), "第一轮停服后全局句柄槽必须为空");
-    let spawned_again = crate::remote::start_server_core(
-        &mut second_slot,
-        move || Ok(("127.0.0.1".to_string(), actual_port)),
-        || panic!("loopback 绑定不得读取 public ack"),
-        move |bind, port| {
-            let token = Arc::new(std::sync::atomic::AtomicU64::new(0));
-            let reserved = Arc::new(std::sync::atomic::AtomicU64::new(second_reserved));
-            let plugin_paths = paths_for_second.clone();
-            let plugin_input = input_for_second.clone();
-            let task_hub = Arc::clone(&hub_for_second);
-            let task = tauri::async_runtime::spawn(crate::remote::run_server_task(
-                bind,
-                port,
-                Arc::clone(&hub_for_second),
-                state_for_second,
-                true,
-                move || {
-                    let task_hub = Arc::clone(&task_hub);
-                    Box::pin(async move {
-                        task_hub
-                            .start_bridge_with(plugin_paths, plugin_input, lifecycle_fact())
-                            .await
-                    })
-                        as std::pin::Pin<
-                            Box<dyn std::future::Future<Output = Result<(), String>> + Send>,
-                        >
-                },
-                move |actual_port| {
-                    *port_for_second_spawn
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner()) = actual_port;
-                },
-                Arc::new(|_| {}),
-                |_| {},
-                Arc::new(std::sync::atomic::AtomicBool::new(false)),
-                Arc::clone(&token),
-                Arc::clone(&reserved),
-            ));
-            (task, token, reserved)
-        },
-    )
-    .expect("同端口重绑必须能启动第二轮");
-    drop(second_slot);
+    // clippy await_holding_lock：guard 作用域收进块内，等待重绑发布 await 前出锁。
+    let spawned_again = {
+        let mut second_slot = crate::remote::SERVER_HANDLE.lock().unwrap();
+        assert!(second_slot.is_none(), "第一轮停服后全局句柄槽必须为空");
+        crate::remote::start_server_core(
+            &mut second_slot,
+            move || Ok(("127.0.0.1".to_string(), actual_port)),
+            || panic!("loopback 绑定不得读取 public ack"),
+            move |bind, port| {
+                let token = Arc::new(std::sync::atomic::AtomicU64::new(0));
+                let reserved = Arc::new(std::sync::atomic::AtomicU64::new(second_reserved));
+                let plugin_paths = paths_for_second.clone();
+                let plugin_input = input_for_second.clone();
+                let task_hub = Arc::clone(&hub_for_second);
+                let task = tauri::async_runtime::spawn(crate::remote::run_server_task(
+                    bind,
+                    port,
+                    Arc::clone(&hub_for_second),
+                    state_for_second,
+                    true,
+                    move || {
+                        let task_hub = Arc::clone(&task_hub);
+                        Box::pin(async move {
+                            task_hub
+                                .start_bridge_with(plugin_paths, plugin_input, lifecycle_fact())
+                                .await
+                        })
+                            as std::pin::Pin<
+                                Box<dyn std::future::Future<Output = Result<(), String>> + Send>,
+                            >
+                    },
+                    move |actual_port| {
+                        *port_for_second_spawn
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner()) = actual_port;
+                    },
+                    Arc::new(|_| {}),
+                    |_| {},
+                    Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                    Arc::clone(&token),
+                    Arc::clone(&reserved),
+                ));
+                (task, token, reserved)
+            },
+        )
+        .expect("同端口重绑必须能启动第二轮")
+    };
     assert!(spawned_again, "重绑必须实际 spawn");
 
     let deadline = tokio::time::Instant::now() + Duration::from_secs(10);

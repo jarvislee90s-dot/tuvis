@@ -52,6 +52,18 @@
 //!   占位先于出手在场，回调只承担状态推进——占位先行消亡 = 起窗权已移出本请求，
 //!   旧请求不得借回调复活）。
 //!
+//! ## Windows 原交付迟到的有界主机观察（2026-12-09）
+//! Windows 历史恢复的远程 attempt 在同步观察窗耗尽（`Dispatched{confirmed:false}`）
+//! 后，由原交付线程为同一 attempt/token 一次性登记有界迟到观察 worker：每拍以
+//! 收据（device + attempt）与当前占位 token 双重核对，要求占位非准备中且
+//! `!in_flight`；精确窗口身份由**同一次生产观察**直接给出（`ObservedWindow.
+//! identity`，含 boot），命中后在最终锁内 CAS 复核同一 token/所有者并冻结该身份。
+//! 绝对 deadline 前置于探测与 CAS：预算耗尽仍未知则占位保持、不自动再起、不删
+//! 除收据；收据上的一次性标记保证重复调用不登记第二个 worker，结束后也不因迟到
+//! 回包重放。生产观察拿不到身份 ⇒ 不删占位。GET（[`windows_history_status`]）
+//! 保持纯只读：只复验结算时冻结的身份，占位仍在场或身份读不到/不匹配一律
+//! pending，零状态写、零任务登记、零审计、零派发。
+//!
 //! ## G5（慢起窗不二窗）保持
 //! - 占位已先于出手在场；交付回调保留为 `open_macos_with`「交付后效果回查未命中
 //!   不转次选通道」的开关（同 token 状态推进），迟到观察只做核对（五要素），
@@ -131,6 +143,15 @@ pub(crate) struct RestorePending {
     /// None = 占位时刻登记面不可核验（登记缺失/不可解析）——fail-closed 永不确认。
     pub generation: Option<RuntimeKey>,
     created_target: Option<CreatedRestoreTarget>,
+    #[cfg(windows)]
+    windows_launch: Option<crate::window::launch_track::LaunchAnchor>,
+    #[cfg(windows)]
+    windows_service_creation: Option<u64>,
+    /// Windows 历史恢复**结算时冻结**的精确窗口身份（`windows_window_key` =
+    /// pid + started_at + boot + creation）。只读状态查询（GET）只复验这一冻结
+    /// 身份，绝不按「旧 token 已不在占位表」动态重建身份或改认新 boot。
+    #[cfg(windows)]
+    settled_window_identity: Option<String>,
     /// I3 占位状态：准备中（占位已取得、spawner 未出手——观察器不得核销）/
     /// 已交付（交付信号成立）/ 待观察（出手后交付未知、观察未决）。核销只接受
     /// 「已交付或待观察」形态（准备中态下任何观察都不得核销）。
@@ -176,10 +197,23 @@ impl CreatedRestoreTarget {
 
 /// I3 观察到的候选窗口标识（进程快照条目：pid + 命令行拼接串；两者全等 = 同一
 /// 窗口身份——基线比对按全等，防 pid 复用误判）。
+///
+/// Windows 历史恢复的基线**可证无关**：该路径的候选窗口来自 tracked spawn 返回的
+/// 根锚（`windows_launch.root_pid + root_creation_filetime`，GetProcessTimes 真值），
+/// 观察核要求活进程创建代际与锚全等——起窗前已在的旧窗口不可能具有与本次 spawn
+/// 相同的 `pid + 根创建代际`（同 pid 存活即不同进程；pid 复用后创建代际必不同），
+/// 因此不会出现「旧窗口被当成新交付」的漏排除。合成 `effect_sig` 与 sysinfo 归一
+/// 化 cmd 不同形只影响基线集合本身（可空），不影响该身份证明。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ObservedWindow {
     pub pid: u32,
     pub cmd: String,
+    /// Windows 历史恢复由**同一次生产观察**直接给出的精确窗口身份
+    /// （`windows_window_key` = pid + started_at + boot + creation，来自观察快照
+    /// 同一 `LockedWindow + creation`）。结算冻结该值，GET 只复验它；生产观察
+    /// 拿不到身份时为 None——该路径**不得删除占位**（保持未知）。通用恢复路径
+    /// 不使用本字段（None）。
+    pub identity: Option<String>,
 }
 
 /// I3 占位状态（「准备中/已交付/待观察」三分；核销只接受非准备中形态）：
@@ -237,6 +271,454 @@ const RESTORE_OBSERVE_POLL: Duration = Duration::from_millis(500);
 
 /// 全局 pending 注册表（进程级；持久化位置 = 内存 + 重启重查，见模块 doc）。
 static PENDINGS: Lazy<PendingRegistry> = Lazy::new(|| PendingRegistry::new(HashMap::new()));
+
+// 同一 SID 从预检到交付收口只允许一个调用在途；锁本身不跨预检或网络调用持有。
+#[cfg(windows)]
+static WINDOWS_HISTORY_IN_FLIGHT: Lazy<Mutex<std::collections::HashSet<String>>> =
+    Lazy::new(|| Mutex::new(std::collections::HashSet::new()));
+
+#[cfg(windows)]
+struct WindowsHistoryFlight(String);
+
+#[cfg(windows)]
+impl WindowsHistoryFlight {
+    fn acquire(sid: &str) -> Option<Self> {
+        let mut flights = WINDOWS_HISTORY_IN_FLIGHT
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        flights.insert(sid.to_owned()).then(|| Self(sid.to_owned()))
+    }
+}
+
+#[cfg(windows)]
+impl Drop for WindowsHistoryFlight {
+    fn drop(&mut self) {
+        WINDOWS_HISTORY_IN_FLIGHT
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&self.0);
+    }
+}
+
+// 锁顺序固定为 PENDINGS → RESTORE_RECEIPTS；绑定与占位在同一会话锁内完成。
+#[cfg(windows)]
+#[derive(Clone)]
+struct RestoreReceipt {
+    device: String,
+    attempt: String,
+    pending: RestorePending,
+    /// 迟到有界观察的一次性登记标记：worker 登记时置位，结算/超时/换代后都
+    /// **不复位**——同一 attempt 的重复调用或迟到回包不得重放第二个观察任务。
+    late_observation_started: bool,
+}
+#[cfg(windows)]
+static RESTORE_RECEIPTS: Lazy<Mutex<Vec<RestoreReceipt>>> = Lazy::new(|| Mutex::new(Vec::new()));
+#[cfg(windows)]
+thread_local! {
+    static RESTORE_OWNER: std::cell::RefCell<Option<(String, String)>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Windows 迟到有界观察预算与采样间隔：同步观察窗（5s）耗尽后，原交付 owner
+/// 只获得**一次**有界机会；超时保持未知（占位与收据原样），不自动再起、不二次
+/// 派发。采样间隔取 2s——迟到观察本就发生在窗口冷启动抖动期，无需 500ms 级。
+#[cfg(windows)]
+const LATE_HISTORY_OBSERVE_WINDOW: Duration = Duration::from_secs(60);
+#[cfg(windows)]
+const LATE_HISTORY_OBSERVE_POLL: Duration = Duration::from_secs(2);
+
+/// 迟到观察的**受控全局小并发**（不为每条待观察收据无限占线程）：容量不足时
+/// 保持原占位未知（不登记、不重派发），不排队等待。
+#[cfg(windows)]
+const LATE_HISTORY_OBSERVER_CAPACITY: usize = 4;
+
+#[cfg(windows)]
+static LATE_HISTORY_OBSERVERS: Lazy<Mutex<usize>> = Lazy::new(|| Mutex::new(0));
+
+/// 并发槽许可（Drop 归还；不持任何注册表锁）。
+#[cfg(windows)]
+struct LateObserverPermit;
+
+#[cfg(windows)]
+impl LateObserverPermit {
+    fn acquire() -> Option<Self> {
+        let mut active = LATE_HISTORY_OBSERVERS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if *active >= LATE_HISTORY_OBSERVER_CAPACITY {
+            return None;
+        }
+        *active += 1;
+        Some(Self)
+    }
+}
+
+#[cfg(windows)]
+impl Drop for LateObserverPermit {
+    fn drop(&mut self) {
+        let mut active = LATE_HISTORY_OBSERVERS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        *active = active.saturating_sub(1);
+    }
+}
+
+/// 迟到观察终态（仅供诊断/测试断言；结算本身走占位 token CAS）。
+#[cfg(windows)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum LateHistoryObservation {
+    /// 迟到观察命中且按同一 attempt/token 结算（占位已核销，收据保留）。
+    Settled,
+    /// 占位已被其它路径结算或已被后续请求取代——本 worker 零触碰退出。
+    Closed,
+    /// 收据所有者（device + attempt）或 token 不匹配——零触碰退出。
+    OwnerChanged,
+    /// 预算耗尽仍未命中：占位保持未知，不自动再起、不删占位/收据。
+    Unknown,
+}
+
+/// 迟到观察任务参数（clippy too_many_arguments 收敛；全部为只读借用/配置）。
+/// `deadline` 在**登记/发队之前**由调用方创建（绝对时刻），worker 循环与最终
+/// 锁内删除前都复核同一时刻——预算从登记时刻起算，而不是 worker 开始执行时。
+#[cfg(windows)]
+struct LateHistoryJob<'a> {
+    sid: &'a str,
+    device: &'a str,
+    attempt: &'a str,
+    token: &'a str,
+    observer: &'a RestoreObserver,
+    deadline: std::time::Instant,
+    poll: Duration,
+}
+
+/// 迟到观察内核（全注入，跨环境可测）：
+/// - 每拍短锁快照当前占位（会话 + token 精确匹配），要求**非准备中且
+///   `!in_flight`** 才允许结算；
+/// - **绝对 deadline 前置于探测与最终锁内 CAS**：预算一到立即返回 Unknown，
+///   不再观察、不再结算——预算外晚到的窗口不改变占位；
+/// - 结算前锁外只读复核收据所有者（device + attempt + token）；
+/// - 候选窗口的精确身份由**同一次观察**直接给出（`ObservedWindow.identity`）；
+///   已核验创建目标（Windows 历史恢复）拿不到身份 ⇒ 不删占位（继续等待至
+///   预算耗尽为 Unknown）；
+/// - 命中后用**同一临界区**重核注册表占位与收据两处 token/状态（锁顺序
+///   PENDINGS → RESTORE_RECEIPTS），并在锁内临删前复核同一 deadline，通过才
+///   删除占位并冻结该身份——不轻信锁外快照；
+/// - 预算耗尽返回 [`LateHistoryObservation::Unknown`]，占位与收据原样保留。
+#[cfg(windows)]
+fn settle_late_windows_history_with_identity(
+    registry: &PendingRegistry,
+    receipts: &Mutex<Vec<RestoreReceipt>>,
+    job: &LateHistoryJob<'_>,
+) -> LateHistoryObservation {
+    let LateHistoryJob {
+        sid,
+        device,
+        attempt,
+        token,
+        observer,
+        deadline,
+        poll,
+    } = *job;
+    loop {
+        // 截止先于探测：预算耗尽后不再做任何观察（也不结算）。
+        if std::time::Instant::now() >= deadline {
+            return LateHistoryObservation::Unknown;
+        }
+        let pending = registry
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(sid)
+            .filter(|entry| entry.request_token == token)
+            .cloned();
+        let Some(pending) = pending else {
+            // 占位已由同步观察/复查结算，或已被后续请求取代：旧请求不得再触碰。
+            return LateHistoryObservation::Closed;
+        };
+        if pending.state.redeemable() && !pending.in_flight {
+            let owner_ok = receipts
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .iter()
+                .any(|receipt| {
+                    receipt.device == device
+                        && receipt.attempt == attempt
+                        && receipt.pending.session_id == sid
+                        && receipt.pending.request_token == token
+                });
+            if !owner_ok {
+                return LateHistoryObservation::OwnerChanged;
+            }
+            let candidates = observer(&pending);
+            if let Some(window) = pick_new_window(candidates, &pending.baseline) {
+                // 截止先于 CAS：探测可能耗时，过截止即保持未知。
+                if std::time::Instant::now() >= deadline {
+                    return LateHistoryObservation::Unknown;
+                }
+                // 已核验创建目标（历史恢复）无精确身份 ⇒ 未核实，不删占位；
+                // 继续拍到预算耗尽（Unknown），绝不降级为无身份删除。
+                if pending.created_target.is_some() && window.identity.is_none() {
+                    std::thread::sleep(poll);
+                    continue;
+                }
+                // 最终锁内 CAS：同一临界区复核 token/状态/所有者，且临删前复核
+                // 同一 deadline——预算外晚到的窗口不得删除占位。
+                if settle_late_windows_history_if_token(
+                    registry,
+                    receipts,
+                    job,
+                    window.identity.as_deref(),
+                ) {
+                    settle_env_secret_file(&pending.env_secret_path);
+                    return LateHistoryObservation::Settled;
+                }
+                // 结算临界区复核失败（占位或收据在观察期间变化）——零触碰，
+                // 下一拍按最新状态重新判定（占位易主会在下一拍返回 Closed）。
+            }
+        }
+        if std::time::Instant::now() >= deadline {
+            return LateHistoryObservation::Unknown;
+        }
+        std::thread::sleep(poll);
+    }
+}
+
+/// 测试/内核直用入口（与生产同核；测试自定短预算与采样间隔）。
+#[cfg(all(windows, test))]
+#[allow(clippy::too_many_arguments)]
+fn settle_late_windows_history_with(
+    registry: &PendingRegistry,
+    receipts: &Mutex<Vec<RestoreReceipt>>,
+    sid: &str,
+    device: &str,
+    attempt: &str,
+    token: &str,
+    observer: &RestoreObserver,
+    budget: Duration,
+    poll: Duration,
+) -> LateHistoryObservation {
+    settle_late_windows_history_with_identity(
+        registry,
+        receipts,
+        &LateHistoryJob {
+            sid,
+            device,
+            attempt,
+            token,
+            observer,
+            deadline: std::time::Instant::now() + budget,
+            poll,
+        },
+    )
+}
+
+/// 迟到观察的最终结算（同一临界区）：注册表占位仍为 `token`、非准备中、
+/// `!in_flight`，**同一 deadline 未过**，且收据仍以 (device, attempt) 所有者
+/// 记录同一 token——同时成立才删除占位并写入结算时刻冻结的 `identity`（返回
+/// true）。任何一处不符零触碰。锁顺序 PENDINGS → RESTORE_RECEIPTS，临界区内
+/// 不做 I/O/等待。
+#[cfg(windows)]
+fn settle_late_windows_history_if_token(
+    registry: &PendingRegistry,
+    receipts: &Mutex<Vec<RestoreReceipt>>,
+    job: &LateHistoryJob<'_>,
+    identity: Option<&str>,
+) -> bool {
+    let LateHistoryJob {
+        sid,
+        device,
+        attempt,
+        token,
+        deadline,
+        ..
+    } = *job;
+    let mut entries = registry
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if std::time::Instant::now() >= deadline {
+        return false;
+    }
+    let Some(pending) = entries.get(sid) else {
+        return false;
+    };
+    if pending.request_token != token || !pending.state.redeemable() || pending.in_flight {
+        return false;
+    }
+    let mut receipts = receipts.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(receipt) = receipts.iter_mut().find(|receipt| {
+        receipt.device == device
+            && receipt.attempt == attempt
+            && receipt.pending.session_id == sid
+            && receipt.pending.request_token == token
+    }) else {
+        return false;
+    };
+    // 临删前最后一次复核（两把锁都已持有）：过截止即零触碰。
+    if std::time::Instant::now() >= deadline {
+        return false;
+    }
+    if entries.remove(sid).is_none() {
+        return false;
+    }
+    receipt.pending.settled_window_identity = identity.map(str::to_owned);
+    // 结算后的收据快照同步为已交付（只读查询据冻结身份确认，不看占位表缺席）。
+    receipt.pending.state = RestorePendingState::Delivered;
+    true
+}
+
+/// Windows 历史恢复的结算（两表同锁 PENDINGS → RESTORE_RECEIPTS）：占位仍在且
+/// token 匹配、且**既有 deadline 未过**才删除，并在同一临界区把结算时刻冻结的
+/// 精确窗口身份写入匹配收据（含状态推进 Delivered）——GET 只复验该冻结身份，
+/// 绝不按「占位缺席」动态重建。无匹配收据（非 attempt 路径）等价于普通 token
+/// 守卫删除。
+#[cfg(windows)]
+fn redeem_windows_history_if_token(
+    registry: &PendingRegistry,
+    sid: &str,
+    token: &str,
+    frozen: Option<&str>,
+    deadline: std::time::Instant,
+) -> Option<RestorePending> {
+    let mut entries = registry
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if std::time::Instant::now() >= deadline {
+        return None;
+    }
+    if entries
+        .get(sid)
+        .is_none_or(|entry| entry.request_token != token)
+    {
+        return None;
+    }
+    let mut receipts = RESTORE_RECEIPTS.lock().unwrap_or_else(|e| e.into_inner());
+    // 临删前复核同一截止（两把锁已持有）。
+    if std::time::Instant::now() >= deadline {
+        return None;
+    }
+    let removed = entries.remove(sid)?;
+    if let Some(receipt) = receipts
+        .iter_mut()
+        .find(|receipt| receipt.pending.request_token == token)
+    {
+        receipt.pending.settled_window_identity = frozen.map(str::to_owned);
+        receipt.pending.state = RestorePendingState::Delivered;
+    }
+    Some(removed)
+}
+
+/// 为同一 attempt 登记并启动**一次**有界迟到观察（仅原交付 owner 线程调用，
+/// 且仅在同步观察窗耗尽/交付未知之后）：
+/// - 收据一次性标记 `late_observation_started` 去重：重复调用/迟到回包不会重放
+///   第二个任务；任务结束也不复位标记；
+/// - 全局并发槽不足 ⇒ 不登记、保持原占位未知（绝不掉到重新派发）；
+/// - 仅对已取得根锚（真实交付成功）的收据启动——无锚的交付未知无法精确核对，
+///   保持未知交人工核对。
+#[cfg(windows)]
+fn start_late_windows_history_observer(sid: &str, device: &str, attempt: &str) {
+    // 一次性登记优先：先按收据标记占位登记权，再取并发槽——容量不足时标记
+    // 已置位，本 attempt 不会再被登记第二次（保持未知，不重派发）。
+    // 绝对 deadline 在**登记/发队之前**创建：预算从登记时刻起算，排队与锁等待
+    // 都计入同一预算。
+    let deadline = std::time::Instant::now() + LATE_HISTORY_OBSERVE_WINDOW;
+    let Some(token) = claim_late_history_observation(&RESTORE_RECEIPTS, sid, device, attempt)
+    else {
+        return;
+    };
+    let Some(permit) = LateObserverPermit::acquire() else {
+        log::warn!("session-open 迟到观察容量已满（session={sid}）：保持待确认态，不自动再起");
+        return;
+    };
+    let sid = sid.to_owned();
+    let device = device.to_owned();
+    let attempt = attempt.to_owned();
+    let observe = observer_for(&sid);
+    let run = move || {
+        let _permit = permit;
+        let outcome = settle_late_windows_history_with_identity(
+            &PENDINGS,
+            &RESTORE_RECEIPTS,
+            &LateHistoryJob {
+                sid: &sid,
+                device: &device,
+                attempt: &attempt,
+                token: &token,
+                observer: observe.as_ref(),
+                deadline,
+                poll: LATE_HISTORY_OBSERVE_POLL,
+            },
+        );
+        if outcome == LateHistoryObservation::Unknown {
+            log::warn!(
+                "session-open 迟到观察预算耗尽（session={sid}）：窗口仍未核实，保持待确认态"
+            );
+        }
+    };
+    match tokio::runtime::Handle::try_current() {
+        Ok(handle) => {
+            handle.spawn_blocking(run);
+        }
+        Err(_) => {
+            // 无 Tokio 上下文（测试/独立线程）：仍受全局容量约束，不无限起线程。
+            let _ = std::thread::Builder::new()
+                .name("tuvis-late-history-observe".into())
+                .spawn(run);
+        }
+    }
+}
+
+/// 收据一次性登记：仅当 (device, attempt) 收据存在、已取得根锚且从未启动过
+/// 迟到观察时置位并返回 token。标记一经置位不复位（结束后不能重放再登记）。
+#[cfg(windows)]
+fn claim_late_history_observation(
+    receipts: &Mutex<Vec<RestoreReceipt>>,
+    sid: &str,
+    device: &str,
+    attempt: &str,
+) -> Option<String> {
+    let mut guard = receipts.lock().unwrap_or_else(|e| e.into_inner());
+    let receipt = guard.iter_mut().find(|receipt| {
+        receipt.device == device && receipt.attempt == attempt && receipt.pending.session_id == sid
+    })?;
+    if receipt.late_observation_started || receipt.pending.windows_launch.is_none() {
+        return None;
+    }
+    receipt.late_observation_started = true;
+    Some(receipt.pending.request_token.clone())
+}
+
+/// 查询本设备发起的 Windows 历史恢复（GET 只读核验）：**零状态写、零任务登记、
+/// 零审计、零派发**。只复验**结算时冻结**的精确窗口身份
+/// （`settled_window_identity` = pid + started_at + boot + creation）：
+/// - 收据尚未冻结身份（占位在场、同步观察未命中、迟到观察预算耗尽等）⇒ pending；
+/// - 冻结身份与现场只读观察不一致（含 boot 变化/pid 复用/窗口已关）⇒ pending；
+/// - 一致才回报 confirmed，回执身份就是冻结值。
+///
+/// 不做「旧 token 已不在占位表 ⇒ 动态重建身份」的推断：结算与冻结在同一临界区
+/// 完成（见 [`redeem_windows_history_if_token`]），GET 不接受任何新身份。
+#[cfg(windows)]
+pub(crate) fn windows_history_status(
+    sid: &str,
+    device: &str,
+    attempt: &str,
+) -> Option<Option<String>> {
+    let receipt = RESTORE_RECEIPTS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .find(|r| r.pending.session_id == sid && r.device == device && r.attempt == attempt)
+        .cloned()?;
+    if !receipt.pending.state.redeemable() {
+        return Some(None);
+    }
+    // 尚未冻结结算身份（占位在场/观察未命中/预算耗尽）⇒ 未知，保持 pending。
+    let Some(frozen) = receipt.pending.settled_window_identity.clone() else {
+        return Some(None);
+    };
+    // 已知收据但身份读不到/不匹配 ⇒ pending（不是 404，也不回退动态身份）。
+    match windows_history_identity(&receipt.pending) {
+        Some(current) if current == frozen => Some(Some(frozen)),
+        _ => Some(None),
+    }
+}
 
 /// J1（竞窗注入缝，仅测试）：abandon「读取旧占位之后、删除之前」的确定性停点。
 /// 修复前两锁形态在此间隙可插入「旧占位核销 → 新请求占位」；修复后单临界区，
@@ -320,6 +802,10 @@ pub(crate) fn set_observe_budget_for_tests(budget: Duration) {
 /// 生产观察（真实窗口观察，五要素核对）——注入核 [`restore_observer_with`] 的
 /// 生产装配（真实进程快照 + 真实登记读取 + 真实进程事实 + 真实连接探针）。
 fn production_restore_observer(pending: &RestorePending) -> Vec<ObservedWindow> {
+    #[cfg(windows)]
+    if pending.created_target.is_some() {
+        return windows_history_observer(pending);
+    }
     let mut sys = sysinfo::System::new();
     let snapshot = refresh_cmd_cwd_snapshot(&mut sys);
     let windows = restore_observer_with(
@@ -354,6 +840,121 @@ fn production_restore_observer(pending: &RestorePending) -> Vec<ObservedWindow> 
         windows
     };
     windows
+}
+
+#[cfg(windows)]
+fn windows_history_observer(pending: &RestorePending) -> Vec<ObservedWindow> {
+    let Some(anchor) = pending.windows_launch else {
+        return Vec::new();
+    };
+    let Some(service_creation) = pending.windows_service_creation else {
+        return Vec::new();
+    };
+    let Some(target) = &pending.created_target else {
+        return Vec::new();
+    };
+    let Some(service) = current_restore_service(
+        pending,
+        &read_state_file_io_err,
+        &crate::monitor::opencode_observation::production_process_fact,
+    ) else {
+        return Vec::new();
+    };
+    if !target.matches(&service)
+        || crate::services::opencode_native::process_creation(anchor.root_pid)
+            != anchor.root_creation_filetime
+        || !crate::services::opencode_native::history_restore_windows::history_window_peer(
+            anchor.root_pid,
+            &service,
+            service_creation,
+        )
+    {
+        return Vec::new();
+    }
+    let home = crate::services::opencode_native::discovery::production_input().home;
+    let opened = crate::monitor::opencode_observation::production_store()
+        .windows_opened_sessions(&home, Some(&pending.session_id));
+    // 精确身份 = 同一份观察快照里的 `windows_window_key`（pid + started_at +
+    // boot + creation）。先取候选，再在同一核内做稳定复读——不把身份查询留在
+    // 候选之后另读（避免「先判候选、另读身份」的拼接面）。
+    let Some(observed) = opened.into_iter().find(|window| {
+        window.pid == anchor.root_pid
+            && Some(window.process_creation) == anchor.root_creation_filetime
+            && window.directory.as_ref().is_some_and(|directory| {
+                crate::monitor::cwd::cwd_equivalent(directory, &target.directory.path)
+            })
+    }) else {
+        return Vec::new();
+    };
+    let identity = observed.identity;
+    // 稳定复读：同一身份（含 boot）必须在观察快照复核前后一致。
+    let Some(locked) = crate::monitor::opencode_observation::fresh_opened_window_for_pid(
+        &pending.session_id,
+        anchor.root_pid,
+    ) else {
+        return Vec::new();
+    };
+    let Some(creation) = anchor.root_creation_filetime else {
+        return Vec::new();
+    };
+    if crate::monitor::opencode_observation::windows_window_key(&locked, creation) != identity {
+        return Vec::new();
+    }
+    if !(target.directory.still_current()
+        && crate::services::opencode_native::history_restore_windows::history_window_peer(
+            anchor.root_pid,
+            &service,
+            service_creation,
+        )
+        // 复审 Blocker：最后一次 TCP 取证之后必须再核原根 FILETIME（同一窗口身份）
+        // ——TCP 元组按 pid 归属，pid 复用时两次 TCP 成功可能拼接出跨进程证据。
+        && crate::services::opencode_native::process_creation(anchor.root_pid)
+            == anchor.root_creation_filetime
+        // 服务代际最终复核（与首次核对同一来源，防观察期间换代）。
+        && current_restore_service(
+            pending,
+            &read_state_file_io_err,
+            &crate::monitor::opencode_observation::production_process_fact,
+        )
+        .is_some_and(|latest| latest.runtime == service.runtime))
+    {
+        return Vec::new();
+    }
+    // 结算前最后一次同身份复读：boot 换代（TUI 重启）不得沿用旧身份。
+    let Some(final_window) = crate::monitor::opencode_observation::fresh_opened_window_for_pid(
+        &pending.session_id,
+        anchor.root_pid,
+    ) else {
+        return Vec::new();
+    };
+    if crate::monitor::opencode_observation::windows_window_key(&final_window, creation) != identity
+    {
+        return Vec::new();
+    }
+    vec![ObservedWindow {
+        pid: anchor.root_pid,
+        cmd: pending.effect_sig.clone(),
+        identity: Some(identity),
+    }]
+}
+
+/// Windows 历史恢复的**只读身份复验**（GET 专用）：只读取观察插件当前记录的
+/// 唯一打开窗口，且活进程创建代际必须与根锚全等；**不写任何状态、不接受新
+/// 身份**。GET 将返回值与结算时冻结的 `settled_window_identity` 逐字比对。
+#[cfg(windows)]
+fn windows_history_identity(pending: &RestorePending) -> Option<String> {
+    let anchor = pending.windows_launch?;
+    let creation = anchor.root_creation_filetime?;
+    let locked = crate::monitor::opencode_observation::fresh_opened_window_for_pid(
+        &pending.session_id,
+        anchor.root_pid,
+    )?;
+    if crate::services::opencode_native::process_creation(anchor.root_pid) != Some(creation) {
+        return None;
+    }
+    Some(crate::monitor::opencode_observation::windows_window_key(
+        &locked, creation,
+    ))
 }
 
 /// 观察核（五要素核对；快照/登记读/进程事实/连接探针全注入——跨环境可测，测试
@@ -404,6 +1005,7 @@ fn restore_observer_with(
         .map(|entry| ObservedWindow {
             pid: entry.pid,
             cmd: entry.cmd.clone(),
+            identity: None,
         })
         .collect();
     if hits.is_empty() {
@@ -554,6 +1156,7 @@ fn production_baseline_snapshot(effect_sig: &str) -> Vec<ObservedWindow> {
         .map(|entry| ObservedWindow {
             pid: entry.pid,
             cmd: entry.cmd,
+            identity: None,
         })
         .collect()
 }
@@ -620,6 +1223,45 @@ fn production_state_file() -> Option<PathBuf> {
         &home,
         xdg.as_deref(),
     ))
+}
+
+/// 调用方在自身创建记录锁内执行实际 tracked spawn，并返回本次根锚。
+#[cfg(windows)]
+pub(crate) type TrackedDelivery<'a> = dyn Fn(
+        &mut dyn FnMut() -> Result<crate::window::launch_track::LaunchAnchor, String>,
+    ) -> Result<crate::window::launch_track::LaunchAnchor, String>
+    + Sync
+    + 'a;
+
+#[cfg(windows)]
+fn set_windows_launch_if_token(
+    registry: &PendingRegistry,
+    sid: &str,
+    token: &str,
+    anchor: crate::window::launch_track::LaunchAnchor,
+    service_creation: u64,
+) -> bool {
+    let mut entries = registry.lock().unwrap_or_else(|err| err.into_inner());
+    match entries.get_mut(sid) {
+        Some(pending)
+            if pending.request_token == token
+                && pending.state == RestorePendingState::Preparing =>
+        {
+            pending.windows_launch = Some(anchor);
+            pending.windows_service_creation = Some(service_creation);
+            let mut receipts = RESTORE_RECEIPTS.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(receipt) = receipts
+                .iter_mut()
+                .find(|r| r.pending.request_token == token)
+            {
+                receipt.pending = pending.clone();
+                // 根锚只在 spawn 返回后写入，可供只读观察核验。
+                receipt.pending.state = RestorePendingState::Delivered;
+            }
+            true
+        }
+        _ => false,
+    }
 }
 
 /// 起窗执行缝类型（G5 四参：载荷/会话/spawner/交付回调；clippy type_complexity
@@ -714,6 +1356,10 @@ pub(crate) fn restore_with_pending_in(
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             match guard.entry(sid.clone()) {
                 std::collections::hash_map::Entry::Occupied(entry) => {
+                    #[cfg(windows)]
+                    if windows_has_remote_receipt(entry.get()) {
+                        return Ok(RestoreFlow::AbandonDeferred);
+                    }
                     if entry.get().in_flight {
                         return Ok(RestoreFlow::AbandonDeferred);
                     }
@@ -740,7 +1386,16 @@ pub(crate) fn restore_with_pending_in(
         .get(&sid)
         .cloned();
     if let Some(pending) = existing {
-        return Ok(recheck_matching_pending(&pending, deps, registry));
+        #[cfg(windows)]
+        if !windows_owner_matches(&pending) {
+            return Ok(RestoreFlow::PendingRefused);
+        }
+        return Ok(recheck_matching_pending(
+            &pending,
+            deps,
+            registry,
+            std::time::Instant::now() + observe_window,
+        ));
     }
     // ④ 首请求：G2 目录核对（目标会话存在且属规范目录）→ 预备 → 出手（出手前
     //    原子占位）→ 观察窗轮询
@@ -787,6 +1442,12 @@ pub(crate) fn restore_with_pending_in(
         env_secret_path: prepared.env_secret.as_ref().map(|s| s.path.clone()),
         generation,
         created_target: deps.created_target.clone(),
+        #[cfg(windows)]
+        windows_launch: None,
+        #[cfg(windows)]
+        windows_service_creation: None,
+        #[cfg(windows)]
+        settled_window_identity: None,
         // I3：占位取得即准备中态（spawner 未出手——观察器不得核销）；请求唯一
         // 标识同核生成（resume.rs unique_request_token——HC EnvSecret 文件名
         // token 同族，不建第二套标识）。
@@ -806,13 +1467,38 @@ pub(crate) fn restore_with_pending_in(
                 (false, Some(entry.get().clone()))
             }
             std::collections::hash_map::Entry::Vacant(slot) => {
+                #[cfg(windows)]
+                if let Some((device, attempt)) = RESTORE_OWNER.with(|owner| owner.borrow().clone())
+                {
+                    let mut receipts = RESTORE_RECEIPTS.lock().unwrap_or_else(|e| e.into_inner());
+                    if receipts.len() >= 1024 || receipts.iter().any(|r| r.attempt == attempt) {
+                        return Ok(RestoreFlow::PendingRefused);
+                    }
+                    receipts.push(RestoreReceipt {
+                        device,
+                        attempt,
+                        pending: pending.clone(),
+                        // 远程 attempt 入口（RESTORE_OWNER 在场）才建收据；是否启动
+                        // 迟到观察由同步窗结果 + claim 一次性登记决定。
+                        late_observation_started: false,
+                    });
+                }
                 slot.insert(pending.clone());
                 (true, None)
             }
         }
     };
     if let Some(holder) = loser_holder {
-        return Ok(recheck_matching_pending(&holder, deps, registry));
+        #[cfg(windows)]
+        if !windows_owner_matches(&holder) {
+            return Ok(RestoreFlow::PendingRefused);
+        }
+        return Ok(recheck_matching_pending(
+            &holder,
+            deps,
+            registry,
+            std::time::Instant::now() + observe_window,
+        ));
     }
     // G5 交付回调保留：Some(hook) 是 open_macos_with「交付后回查未命中不转次选」
     // 的开关（不二窗）；占位已先于出手在场。I3：交付回调 = **状态推进触发点**
@@ -824,16 +1510,15 @@ pub(crate) fn restore_with_pending_in(
     // **零触碰不重插**（修复前 Vacant 分支会把旧请求占位插回空位，让已被放弃/
     // 释放的请求重新占用起窗权）。
     let hook_sid = sid.clone();
-    let mut hook_pending = pending.clone();
-    hook_pending.state = RestorePendingState::Delivered;
+    let hook_token = pending.request_token.clone();
     let hook = move || {
         let mut reg = registry
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         if let std::collections::hash_map::Entry::Occupied(mut entry) = reg.entry(hook_sid.clone())
         {
-            if entry.get().request_token == hook_pending.request_token {
-                entry.insert(hook_pending.clone());
+            if entry.get().request_token == hook_token {
+                entry.get_mut().state = RestorePendingState::Delivered;
             }
             // token 不匹配：占位已属后续请求——交付回调零触碰（不覆盖、不误插）
         }
@@ -861,6 +1546,14 @@ pub(crate) fn restore_with_pending_in(
             return Ok(RestoreFlow::Dispatched { confirmed: false });
         }
         remove_if_token(registry, &sid, &pending.request_token);
+        #[cfg(windows)]
+        RESTORE_RECEIPTS
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .retain(|receipt| {
+                receipt.pending.request_token != pending.request_token
+                    || receipt.pending.windows_launch.is_some()
+            });
         return Err(e);
     }
     // 观察窗：确认才收口；耗尽 → 待确认态保留（占位保持，零重复开窗，不冒充成功）。
@@ -869,8 +1562,17 @@ pub(crate) fn restore_with_pending_in(
     // 基线**（旧窗口不得提前核销新恢复）。
     let deadline = std::time::Instant::now() + observe_window;
     loop {
-        let candidates = (deps.observer)(&pending);
-        if let Some(new_window) = pick_new_window(candidates, &pending.baseline) {
+        let current = registry
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(&sid)
+            .filter(|entry| entry.request_token == pending.request_token)
+            .cloned();
+        let Some(current) = current else {
+            return Ok(RestoreFlow::Dispatched { confirmed: false });
+        };
+        let candidates = (deps.observer)(&current);
+        if let Some(new_window) = pick_new_window(candidates, &current.baseline) {
             if deps
                 .on_confirmed
                 .is_some_and(|confirmed| !confirmed(new_window.pid))
@@ -880,10 +1582,38 @@ pub(crate) fn restore_with_pending_in(
                     continue;
                 }
             } else {
+                // 复审 Blocker：CAS 前再验截止——观察探针可能耗时，过截止即
+                // 按统一非确认收口（同 token 待观察 + 清在途，占位/收据保留）。
+                if std::time::Instant::now() >= deadline {
+                    mark_awaiting_observation_if_token(registry, &sid, &pending.request_token);
+                    return Ok(RestoreFlow::Dispatched { confirmed: false });
+                }
+                // 结算两表同锁（PENDINGS → RESTORE_RECEIPTS）：Windows 历史恢复用
+                // **同一次观察产出的精确身份**（不先判候选后另读身份）在同一临界区
+                // 冻结；身份缺席或过截止 ⇒ 不删占位（本轮按未确认收口）。
+                // 无匹配收据（非 attempt 路径）时等价于既有 token 守卫删除。
+                #[cfg(windows)]
+                let redeemed = {
+                    if current.created_target.is_some() && new_window.identity.is_none() {
+                        false
+                    } else {
+                        redeem_windows_history_if_token(
+                            registry,
+                            &sid,
+                            &pending.request_token,
+                            new_window.identity.as_deref(),
+                            deadline,
+                        )
+                        .is_some()
+                    }
+                };
+                #[cfg(not(windows))]
                 let redeemed = remove_if_token(registry, &sid, &pending.request_token).is_some();
                 if !redeemed {
-                    // 占位已属后续请求（token 不匹配）：本次请求的核销权已随占位移交
-                    // ——不删除、不冒充确认（后续请求的复查按其 token/基线自行收口）
+                    // 占位已属后续请求（token 不匹配）或结算临界区过截止（同一
+                    // 占位仍在场）：都不是确认——按统一非确认收口（同 token 待观察
+                    // + 清在途；已易主则零触碰），绝不冒充成功。
+                    mark_awaiting_observation_if_token(registry, &sid, &pending.request_token);
                     return Ok(RestoreFlow::Dispatched { confirmed: false });
                 }
                 // HC：观察确认 = 结算，交付未知留存的 env 文件随之删除（窗口已
@@ -912,8 +1642,41 @@ pub(crate) fn restore_with_pending_in(
 
 /// I3 基线比对（窗口身份 = pid+cmd 全等；全等才算「基线内旧窗」，防 pid 复用
 /// 误判——cmd 变了就是新进程新窗口）。
+///
+/// Windows 历史恢复的基线无关性证明见 [`ObservedWindow`]：该路径的候选身份
+/// 由 tracked spawn 根锚的 `pid + 根创建代际（FILETIME 真值）` 唯一确定，观察
+/// 核两次核验活进程创建代际与锚全等；起窗前已在的旧窗口不可能与之相等（同 pid
+/// 存活即不同进程，pid 复用后创建代际必不同），因此不会漏排除旧窗。
 fn window_in_baseline(w: &ObservedWindow, baseline: &[ObservedWindow]) -> bool {
     baseline.iter().any(|b| b.pid == w.pid && b.cmd == w.cmd)
+}
+
+/// 复查/同步确认路径的统一结算：Windows 历史恢复（`created_target` 在场）必须
+/// 使用**同一次观察产出的精确身份**结算（先判候选后另读身份被禁止），且沿用
+/// 调用方既有的绝对 deadline——身份缺席或过截止 ⇒ 不删占位（保持待确认）；
+/// 其余路径保持既有 token 守卫删除。
+fn redeem_confirmed_pending(
+    registry: &PendingRegistry,
+    pending: &RestorePending,
+    window: &ObservedWindow,
+    deadline: std::time::Instant,
+) -> bool {
+    #[cfg(windows)]
+    if pending.created_target.is_some() {
+        let Some(frozen) = window.identity.as_deref() else {
+            return false;
+        };
+        return redeem_windows_history_if_token(
+            registry,
+            &pending.session_id,
+            &pending.request_token,
+            Some(frozen),
+            deadline,
+        )
+        .is_some();
+    }
+    let _ = (window, deadline);
+    remove_if_token(registry, &pending.session_id, &pending.request_token).is_some()
 }
 
 /// I3 候选遴选：候选集中第一扇**不在基线内**的窗口（基线内旧窗全部忽略——旧
@@ -940,6 +1703,21 @@ fn remove_if_token(registry: &PendingRegistry, sid: &str, token: &str) -> Option
     }
 }
 
+/// 观察窗非确认收口（统一入口）：同 token 占位转「待观察」并清在途标记，
+/// 占位与收据原样保留——之后迟到有界观察 worker（要求非准备中且 `!in_flight`）
+/// 可按同一 token 继续核对。token 不匹配（占位已属后续请求）零触碰。
+fn mark_awaiting_observation_if_token(registry: &PendingRegistry, sid: &str, token: &str) {
+    let mut reg = registry
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if let Some(p) = reg.get_mut(sid) {
+        if p.request_token == token {
+            p.state = RestorePendingState::AwaitingObservation;
+            p.in_flight = false;
+        }
+    }
+}
+
 /// 复查观察分诊（复请求/并发败者共用；零出手）。I3 核销资格三闸：
 /// ① **状态闸**——占位准备中（spawner 未出手）⇒ 直接拒绝（不消费观察器：并发
 ///    核对不得在首请求出手前清占位）；
@@ -950,6 +1728,7 @@ fn recheck_matching_pending(
     pending: &RestorePending,
     deps: &RestoreDeps<'_>,
     registry: &PendingRegistry,
+    deadline: std::time::Instant,
 ) -> RestoreFlow {
     if let Some(expected) = &deps.created_target {
         if pending.created_target.as_ref() != Some(expected)
@@ -958,13 +1737,14 @@ fn recheck_matching_pending(
             return RestoreFlow::PendingRefused;
         }
     }
-    recheck_settle(pending, deps, registry)
+    recheck_settle(pending, deps, registry, deadline)
 }
 
 fn recheck_settle(
     pending: &RestorePending,
     deps: &RestoreDeps<'_>,
     registry: &PendingRegistry,
+    deadline: std::time::Instant,
 ) -> RestoreFlow {
     if !pending.state.redeemable() {
         return RestoreFlow::PendingRefused;
@@ -977,7 +1757,7 @@ fn recheck_settle(
         {
             return RestoreFlow::PendingRefused;
         }
-        if remove_if_token(registry, &pending.session_id, &pending.request_token).is_some() {
+        if redeem_confirmed_pending(registry, pending, &window, deadline) {
             settle_env_secret_file(&pending.env_secret_path);
             return RestoreFlow::PendingConfirmed;
         }
@@ -1007,7 +1787,241 @@ pub(crate) fn open_restore_with_pending(
     open_restore_with_service(session, spawner, abandon, None, None)
 }
 
+#[cfg(windows)]
+fn windows_has_remote_receipt(pending: &RestorePending) -> bool {
+    RESTORE_RECEIPTS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .any(|r| r.pending.request_token == pending.request_token)
+}
+
+#[cfg(windows)]
+pub(crate) fn windows_history_attempt_exists(sid: &str, device: &str, attempt: &str) -> bool {
+    RESTORE_RECEIPTS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .any(|r| r.pending.session_id == sid && r.device == device && r.attempt == attempt)
+}
+
+#[cfg(windows)]
+fn windows_owner_matches(pending: &RestorePending) -> bool {
+    RESTORE_OWNER.with(|owner| match owner.borrow().as_ref() {
+        None => !windows_has_remote_receipt(pending),
+        Some((device, attempt)) => RESTORE_RECEIPTS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .any(|r| {
+                r.pending.request_token == pending.request_token
+                    && r.device == *device
+                    && r.attempt == *attempt
+            }),
+    })
+}
+
+#[cfg(windows)]
+pub(crate) fn open_windows_history_attempt(
+    session: &Session,
+    delivery: &TrackedDelivery<'_>,
+    device: &str,
+    attempt: &str,
+) -> Result<RestoreFlow, String> {
+    let result = RESTORE_OWNER.with(|owner| {
+        *owner.borrow_mut() = Some((device.to_owned(), attempt.to_owned()));
+        let result = open_windows_history(session, delivery, false);
+        *owner.borrow_mut() = None;
+        result
+    });
+    // 同步观察窗耗尽/交付未知之后，由本 attempt 的原交付分支登记**一次**有界
+    // 迟到观察（同 attempt/token）；确认成立或占位已消亡的路径不再启动。
+    if matches!(&result, Ok(RestoreFlow::Dispatched { confirmed: false })) {
+        start_late_windows_history_observer(session.id.trim(), device, attempt);
+    }
+    result
+}
+
+/// Windows 已登记服务上的 2.4.3 历史恢复。调用方持创建记录锁执行交付闭包。
+#[cfg(windows)]
+pub(crate) fn open_windows_history(
+    session: &Session,
+    delivery: &TrackedDelivery<'_>,
+    abandon: bool,
+) -> Result<RestoreFlow, String> {
+    use crate::services::opencode_native::history_restore_windows as history;
+    let sid = session.id.trim();
+    let Some(_flight) = WindowsHistoryFlight::acquire(sid) else {
+        return Ok(RestoreFlow::PendingRefused);
+    };
+    if abandon {
+        let removed = {
+            let mut entries = PENDINGS.lock().unwrap_or_else(|err| err.into_inner());
+            match entries.entry(sid.to_owned()) {
+                std::collections::hash_map::Entry::Occupied(entry)
+                    if entry.get().in_flight || windows_has_remote_receipt(entry.get()) =>
+                {
+                    return Ok(RestoreFlow::AbandonDeferred);
+                }
+                std::collections::hash_map::Entry::Occupied(entry) => Some(entry.remove()),
+                std::collections::hash_map::Entry::Vacant(_) => None,
+            }
+        };
+        if let Some(pending) = removed {
+            settle_env_secret_file(&pending.env_secret_path);
+        }
+        return Ok(RestoreFlow::Abandoned);
+    }
+    let existing = PENDINGS
+        .lock()
+        .unwrap_or_else(|err| err.into_inner())
+        .get(sid)
+        .cloned();
+    if let Some(pending) = existing {
+        if !windows_owner_matches(&pending) {
+            return Ok(RestoreFlow::PendingRefused);
+        }
+        // 复请求复查：候选与精确身份必须来自同一次生产观察（不另读身份）；
+        // 身份缺席或观察过预算 ⇒ 保持待确认（不删占位）。
+        if pending.state.redeemable() {
+            let deadline = std::time::Instant::now() + observe_budget();
+            if let Some(window) =
+                pick_new_window(production_restore_observer(&pending), &pending.baseline)
+            {
+                if redeem_confirmed_pending(&PENDINGS, &pending, &window, deadline) {
+                    settle_env_secret_file(&pending.env_secret_path);
+                    return Ok(RestoreFlow::PendingConfirmed);
+                }
+            }
+        }
+        return Ok(RestoreFlow::PendingRefused);
+    }
+    let directory = super::create_path::validate_existing(&session.project_path)
+        .map_err(|_| "OC_DIRECTORY_MISMATCH: 无法验证恢复会话的项目目录".to_string())?;
+    let service =
+        history::current_service().map_err(|error| format!("{}: {}", error.code, error.message))?;
+    let state_file = crate::services::opencode_native::discovery::production_input().state_file;
+    let verify = || {
+        tokio::runtime::Handle::current()
+            .block_on(history::verify_registered_history(session, &service))
+            .map_err(|error| format!("{}: {}", error.code, error.message))
+    };
+    let service_creation = verify()?;
+    let binary = super::resume::verified_windows_history_binary()?;
+    // 形态选择（spec 2026-12-09「历史恢复」）：与新建共用同一唯一性门——要求本机
+    // 服务进程计数恰好包含已登记 PID（`production_sole_service_is`；无进程/多条/
+    // 漏读一律不算唯一）。服务未能证明唯一 ⇒ 裸形态不可用，保留既有显式只读
+    // argv，仍只起一窗：TUI 自行读取同一份托管服务登记选服的路径只在唯一时成立，
+    // 否则必须显式钉住已核验端点。形态只在起窗前决定，不因歧义在事后改走其它
+    // 通道，也不另造第二份验证。
+    let service_unique = crate::services::opencode_native::projection::production_sole_service_is(
+        service.runtime.pid,
+    );
+    let args = history::decide_history_launch(
+        session.id.trim(),
+        service.endpoint.as_str().trim_end_matches('/'),
+        !service_unique,
+    );
+    // 已选裸形态（服务唯一）后歧义才出现 ⇒ 拒绝出手，不切换到显式形态再起一窗。
+    let bare_form = service_unique;
+    let effect = history::history_effect(&binary, &args);
+    let observer = observer_for(session.id.trim());
+    let deps = RestoreDeps {
+        prepare: &|_| {
+            Ok(super::resume::PreparedSpawn {
+                macos_payload: String::new(),
+                windows_payload: effect.clone(),
+                windows_argv: None,
+                effect_sig: effect.clone(),
+                env_secret: None,
+            })
+        },
+        execute: &|_, _, _, hook| {
+            let token = PENDINGS
+                .lock()
+                .unwrap_or_else(|err| err.into_inner())
+                .get(session.id.trim())
+                .filter(|entry| entry.state == RestorePendingState::Preparing)
+                .map(|entry| entry.request_token.clone())
+                .ok_or_else(|| "OC_RESTORE_PENDING: 恢复占位已变化".to_string())?;
+            let mut spawn = || {
+                if !directory.still_current() {
+                    return Err("OC_RUNTIME_UNVERIFIED: 恢复目标已变化".into());
+                }
+                // 出手前代际复核（裸形态依赖登记文件自选服务）：核对时刻锚定的创建
+                // 代际必须与当前登记服务逐字一致，否则拒绝出手——不允许事后改走
+                // 其它通道再起一窗。
+                history::same_verified_generation(verify()?, service_creation)
+                    .map_err(|error| format!("{}: {}", error.code, error.message))?;
+                // 已选裸形态后唯一性才失效（多服务并存/漏读/登记进程不在计数中）
+                // ⇒ 拒绝出手，不切换到显式形态再起一窗；显式形态在起窗前已确定，
+                // 出手时不再复核唯一性。起窗前同样重验一次。
+                if bare_form
+                    && !crate::services::opencode_native::projection::production_sole_service_is(
+                        service.runtime.pid,
+                    )
+                {
+                    return Err(
+                        "OC_INSTANCE_AMBIGUOUS: 已选择托管唯一形态后无法证明服务唯一，拒绝出手"
+                            .into(),
+                    );
+                }
+                let verified = history::hold_verified_build(&binary)
+                    .map_err(|error| format!("{}: {}", error.code, error.message))?;
+                let launch = crate::window::launch_track::spawn_tui_console_with_password(
+                    &verified.path,
+                    &args,
+                    &directory.path,
+                    Some(&service.password),
+                )?;
+                Ok(launch.anchor)
+            };
+            let anchor = delivery(&mut spawn)?;
+            if !set_windows_launch_if_token(
+                &PENDINGS,
+                session.id.trim(),
+                &token,
+                anchor,
+                service_creation,
+            ) {
+                return Err("OC_RESTORE_PENDING: 窗口已交付但恢复占位已变化".into());
+            }
+            if let Some(hook) = hook {
+                hook();
+            }
+            Ok(())
+        },
+        spawner: &super::resume::spawn_terminal,
+        observer: observer.as_ref(),
+        baseline_snapshot: &production_baseline_snapshot,
+        created_target: Some(CreatedRestoreTarget {
+            directory: directory.clone(),
+            endpoint: service.endpoint.clone(),
+            version: service.version.clone(),
+            credential_hash: Sha256::digest(service.password.as_bytes()).into(),
+        }),
+        on_confirmed: None,
+        registration_source: &|| (Some(state_file.clone()), Some(service.runtime.clone())),
+        delivery_unknown: &|error| {
+            error.starts_with("LAUNCH_ROOT_UNVERIFIED:")
+                || error == "OC_RESTORE_PENDING: 窗口已交付但恢复占位已变化"
+                || super::resume::is_delivery_unknown_error(error)
+        },
+    };
+    let now_ms = chrono::Utc::now().timestamp_millis();
+    restore_with_pending_in(
+        session,
+        &deps,
+        abandon,
+        &PENDINGS,
+        observe_budget(),
+        RESTORE_OBSERVE_POLL,
+        now_ms,
+    )
+}
+
 /// 历史会话只允许附着已核验的原生目标，沿用恢复占位和本地观察。
+#[cfg(not(windows))]
 pub(crate) fn open_verified_opencode(
     session: &Session,
     spawner: &SpawnFn,
@@ -1297,6 +2311,574 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Arc as StdArc;
 
+    #[cfg(windows)]
+    struct PreparedReceiptFixture {
+        sid: String,
+        device: String,
+        attempt: String,
+        token: String,
+    }
+
+    #[cfg(windows)]
+    impl PreparedReceiptFixture {
+        fn new() -> Self {
+            let token = super::super::resume::unique_request_token();
+            let sid = format!("test-restore-sid-{token}");
+            let device = format!("test-restore-device-{token}");
+            let attempt = format!("test-restore-attempt-{token}");
+            let pending = RestorePending {
+                session_id: sid.clone(),
+                effect_sig: String::new(),
+                state_file: None,
+                expected_directory: None,
+                created_at_ms: 0,
+                env_secret_path: None,
+                generation: None,
+                created_target: None,
+                windows_launch: None,
+                windows_service_creation: None,
+                #[cfg(windows)]
+                settled_window_identity: None,
+                state: RestorePendingState::Preparing,
+                request_token: token.clone(),
+                baseline: Vec::new(),
+                in_flight: true,
+            };
+            RESTORE_RECEIPTS
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(RestoreReceipt {
+                    device: device.clone(),
+                    attempt: attempt.clone(),
+                    pending,
+                    late_observation_started: true,
+                });
+            Self {
+                sid,
+                device,
+                attempt,
+                token,
+            }
+        }
+    }
+
+    #[cfg(windows)]
+    impl Drop for PreparedReceiptFixture {
+        fn drop(&mut self) {
+            RESTORE_RECEIPTS
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .retain(|receipt| receipt.pending.request_token != self.token);
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_prepared_receipt_matches_owner_and_attempt() {
+        let fixture = PreparedReceiptFixture::new();
+        assert_eq!(
+            windows_history_status(&fixture.sid, &fixture.device, &fixture.attempt),
+            Some(None)
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_prepared_receipt_rejects_other_keys() {
+        let fixture = PreparedReceiptFixture::new();
+        assert_eq!(
+            windows_history_status("other-sid", &fixture.device, &fixture.attempt),
+            None
+        );
+        assert_eq!(
+            windows_history_status(&fixture.sid, "other-device", &fixture.attempt),
+            None
+        );
+        assert_eq!(
+            windows_history_status(&fixture.sid, &fixture.device, "other-attempt"),
+            None
+        );
+    }
+
+    /// 迟到观察用例的占位夹具：已交付/待观察、带根锚，基线含一扇旧窗。
+    #[cfg(windows)]
+    fn late_history_pending(sid: &str, token: &str, state: RestorePendingState) -> RestorePending {
+        RestorePending {
+            session_id: sid.to_string(),
+            effect_sig: String::new(),
+            state_file: None,
+            expected_directory: None,
+            created_at_ms: 0,
+            env_secret_path: None,
+            generation: None,
+            created_target: None,
+            windows_launch: Some(crate::window::launch_track::LaunchAnchor {
+                root_pid: 7001,
+                root_created: 1_700_000_000_000,
+                root_creation_filetime: Some(133_444_000_000_000_123),
+            }),
+            windows_service_creation: Some(133_444_000_000_000_123),
+            #[cfg(windows)]
+            settled_window_identity: None,
+            state,
+            request_token: token.to_string(),
+            baseline: vec![ObservedWindow {
+                pid: 1,
+                cmd: "pre-launch-window".into(),
+                identity: None,
+            }],
+            in_flight: false,
+        }
+    }
+
+    #[cfg(windows)]
+    fn late_history_receipt(
+        sid: &str,
+        device: &str,
+        attempt: &str,
+        token: &str,
+        state: RestorePendingState,
+    ) -> RestoreReceipt {
+        RestoreReceipt {
+            device: device.to_string(),
+            attempt: attempt.to_string(),
+            pending: late_history_pending(sid, token, state),
+            late_observation_started: false,
+        }
+    }
+
+    /// 迟到观察真值结案：同 sid/device/attempt/token + 基线外候选 → 删占位、
+    /// 保留防重收据（收据仍在 = 重复回包/复查不会二次派发）。
+    #[cfg(windows)]
+    #[test]
+    fn late_history_observation_settles_exact_truth_and_keeps_receipt() {
+        let sid = "ses-late-settle";
+        let device = "dev-late-settle";
+        let attempt = "attempt-late-settle";
+        let token = "token-late-settle";
+        let registry = PendingRegistry::new(HashMap::new());
+        registry.lock().unwrap().insert(
+            sid.into(),
+            late_history_pending(sid, token, RestorePendingState::Delivered),
+        );
+        let receipts = std::sync::Mutex::new(vec![late_history_receipt(
+            sid,
+            device,
+            attempt,
+            token,
+            RestorePendingState::Delivered,
+        )]);
+        let observer: &RestoreObserver = &|_p: &RestorePending| {
+            vec![ObservedWindow {
+                pid: 7001,
+                cmd: "restored".into(),
+                identity: None,
+            }]
+        };
+        let outcome = settle_late_windows_history_with(
+            &registry,
+            &receipts,
+            sid,
+            device,
+            attempt,
+            token,
+            observer,
+            Duration::from_millis(50),
+            Duration::from_millis(1),
+        );
+        assert_eq!(outcome, LateHistoryObservation::Settled);
+        assert!(
+            registry.lock().unwrap().get(sid).is_none(),
+            "命中即按 token 核销占位"
+        );
+        assert_eq!(
+            receipts.lock().unwrap().len(),
+            1,
+            "防重收据必须保留（同一 attempt 不再二次派发）"
+        );
+    }
+
+    /// 旧 token 不得触碰新占位：注册表已换后续请求 → Closed，后继占位原样。
+    #[cfg(windows)]
+    #[test]
+    fn late_history_old_token_never_touches_successor_placeholder() {
+        let sid = "ses-late-successor";
+        let device = "dev-late-successor";
+        let attempt = "attempt-late-successor";
+        let old_token = "token-old-request";
+        let new_token = "token-successor";
+        let registry = PendingRegistry::new(HashMap::new());
+        registry.lock().unwrap().insert(
+            sid.into(),
+            late_history_pending(sid, new_token, RestorePendingState::Delivered),
+        );
+        let receipts = std::sync::Mutex::new(vec![late_history_receipt(
+            sid,
+            device,
+            attempt,
+            old_token,
+            RestorePendingState::Delivered,
+        )]);
+        let observer: &RestoreObserver = &|_p: &RestorePending| {
+            vec![ObservedWindow {
+                pid: 7001,
+                cmd: "restored".into(),
+                identity: None,
+            }]
+        };
+        let outcome = settle_late_windows_history_with(
+            &registry,
+            &receipts,
+            sid,
+            device,
+            attempt,
+            old_token,
+            observer,
+            Duration::from_millis(30),
+            Duration::from_millis(1),
+        );
+        assert_eq!(outcome, LateHistoryObservation::Closed);
+        let reg = registry.lock().unwrap();
+        assert_eq!(
+            reg.get(sid).map(|p| p.request_token.as_str()),
+            Some(new_token),
+            "旧 token 迟到观察不得删除/改写后继占位"
+        );
+    }
+
+    /// 设备或 attempt 不符 → OwnerChanged，占位与收据都零触碰。
+    #[cfg(windows)]
+    #[test]
+    fn late_history_foreign_owner_is_refused_without_writes() {
+        let sid = "ses-late-owner";
+        let token = "token-late-owner";
+        let registry = PendingRegistry::new(HashMap::new());
+        registry.lock().unwrap().insert(
+            sid.into(),
+            late_history_pending(sid, token, RestorePendingState::Delivered),
+        );
+        let receipts = std::sync::Mutex::new(vec![late_history_receipt(
+            sid,
+            "dev-original",
+            "attempt-original",
+            token,
+            RestorePendingState::Delivered,
+        )]);
+        let observer: &RestoreObserver = &|_p: &RestorePending| {
+            vec![ObservedWindow {
+                pid: 7001,
+                cmd: "restored".into(),
+                identity: None,
+            }]
+        };
+        for (device, attempt) in [
+            ("dev-other", "attempt-original"),
+            ("dev-original", "attempt-other"),
+        ] {
+            let outcome = settle_late_windows_history_with(
+                &registry,
+                &receipts,
+                sid,
+                device,
+                attempt,
+                token,
+                observer,
+                Duration::from_millis(20),
+                Duration::from_millis(1),
+            );
+            assert_eq!(outcome, LateHistoryObservation::OwnerChanged);
+            assert!(
+                registry.lock().unwrap().get(sid).is_some(),
+                "所有者不符不得核销占位"
+            );
+        }
+    }
+
+    /// 准备中不得核销（状态闸连观察器都不消费）；预算耗尽 → Unknown，占位与
+    /// 收据保留（不自动再起、不重复派发）。
+    #[cfg(windows)]
+    #[test]
+    fn late_history_preparing_or_unseen_stays_unknown_and_preserves_state() {
+        let sid = "ses-late-unknown";
+        let device = "dev-late-unknown";
+        let attempt = "attempt-late-unknown";
+        let token = "token-late-unknown";
+        let preparing = late_history_pending(sid, token, RestorePendingState::Preparing);
+        let registry = PendingRegistry::new(HashMap::new());
+        registry
+            .lock()
+            .unwrap()
+            .insert(sid.into(), preparing.clone());
+        let receipts = std::sync::Mutex::new(vec![RestoreReceipt {
+            device: device.into(),
+            attempt: attempt.into(),
+            pending: preparing,
+            late_observation_started: true,
+        }]);
+        // 状态闸：准备中时观察器不得被消费；一旦误消费，命中即不应发生。
+        let observer_calls = StdArc::new(AtomicUsize::new(0));
+        let calls = observer_calls.clone();
+        let observer: &RestoreObserver = &move |_p: &RestorePending| {
+            calls.fetch_add(1, Ordering::SeqCst);
+            vec![ObservedWindow {
+                pid: 7001,
+                cmd: "restored".into(),
+                identity: None,
+            }]
+        };
+        let outcome = settle_late_windows_history_with(
+            &registry,
+            &receipts,
+            sid,
+            device,
+            attempt,
+            token,
+            observer,
+            Duration::from_millis(20),
+            Duration::from_millis(1),
+        );
+        assert_eq!(outcome, LateHistoryObservation::Unknown);
+        assert_eq!(
+            observer_calls.load(Ordering::SeqCst),
+            0,
+            "准备中占位不得消费观察器（状态闸先于观察）"
+        );
+        let reg = registry.lock().unwrap();
+        let kept = reg.get(sid).expect("预算耗尽不得删除占位");
+        assert_eq!(kept.request_token, token);
+        assert_eq!(kept.state, RestorePendingState::Preparing);
+        assert_eq!(receipts.lock().unwrap().len(), 1, "收据保留供只读核对");
+    }
+
+    /// 待观察态但观察恒不命中（窗口未核实）：预算耗尽 → Unknown，不得冒充成功。
+    #[cfg(windows)]
+    #[test]
+    fn late_history_unseen_window_keeps_placeholder_unknown() {
+        let sid = "ses-late-unseen";
+        let device = "dev-late-unseen";
+        let attempt = "attempt-late-unseen";
+        let token = "token-late-unseen";
+        let registry = PendingRegistry::new(HashMap::new());
+        registry.lock().unwrap().insert(
+            sid.into(),
+            late_history_pending(sid, token, RestorePendingState::AwaitingObservation),
+        );
+        let receipts = std::sync::Mutex::new(vec![late_history_receipt(
+            sid,
+            device,
+            attempt,
+            token,
+            RestorePendingState::AwaitingObservation,
+        )]);
+        let observer: &RestoreObserver = &|_p: &RestorePending| Vec::new();
+        let outcome = settle_late_windows_history_with(
+            &registry,
+            &receipts,
+            sid,
+            device,
+            attempt,
+            token,
+            observer,
+            Duration::from_millis(15),
+            Duration::from_millis(1),
+        );
+        assert_eq!(outcome, LateHistoryObservation::Unknown);
+        let reg = registry.lock().unwrap();
+        let kept = reg.get(sid).expect("未核实不得核销占位");
+        assert_eq!(kept.request_token, token);
+    }
+
+    /// 基线内窗口不得核销（同窗不同代/起窗前旧窗）：预算耗尽 → Unknown，占位保留。
+    #[cfg(windows)]
+    #[test]
+    fn late_history_baseline_window_does_not_settle() {
+        let sid = "ses-late-baseline";
+        let device = "dev-late-baseline";
+        let attempt = "attempt-late-baseline";
+        let token = "token-late-baseline";
+        let registry = PendingRegistry::new(HashMap::new());
+        registry.lock().unwrap().insert(
+            sid.into(),
+            late_history_pending(sid, token, RestorePendingState::Delivered),
+        );
+        let receipts = std::sync::Mutex::new(vec![late_history_receipt(
+            sid,
+            device,
+            attempt,
+            token,
+            RestorePendingState::Delivered,
+        )]);
+        // 只观察到起窗前基线里的那扇旧窗。
+        let observer: &RestoreObserver = &|_p: &RestorePending| {
+            vec![ObservedWindow {
+                pid: 1,
+                cmd: "pre-launch-window".into(),
+                identity: None,
+            }]
+        };
+        let outcome = settle_late_windows_history_with(
+            &registry,
+            &receipts,
+            sid,
+            device,
+            attempt,
+            token,
+            observer,
+            Duration::from_millis(15),
+            Duration::from_millis(1),
+        );
+        assert_eq!(outcome, LateHistoryObservation::Unknown);
+        assert!(
+            registry.lock().unwrap().get(sid).is_some(),
+            "基线内旧窗不得提前核销新恢复"
+        );
+    }
+
+    /// GET 只读核对：占位仍在场时零写、零登记（late_observation_started 不变）、
+    /// 零派发，如实回报 pending。
+    #[cfg(windows)]
+    #[test]
+    fn windows_history_status_is_read_only_while_placeholder_present() {
+        let token = super::super::resume::unique_request_token();
+        let sid = format!("ses-late-status-{token}");
+        let device = format!("dev-late-status-{token}");
+        let attempt = format!("attempt-late-status-{token}");
+        let pending = late_history_pending(&sid, &token, RestorePendingState::Delivered);
+        RESTORE_RECEIPTS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(RestoreReceipt {
+                device: device.clone(),
+                attempt: attempt.clone(),
+                pending: pending.clone(),
+                late_observation_started: false,
+            });
+        PENDINGS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(sid.clone(), pending);
+        struct Cleanup<'a> {
+            sid: &'a str,
+            token: &'a str,
+        }
+        impl Drop for Cleanup<'_> {
+            fn drop(&mut self) {
+                RESTORE_RECEIPTS
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .retain(|r| r.pending.request_token != self.token);
+                PENDINGS
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove(self.sid);
+            }
+        }
+        let _cleanup = Cleanup {
+            sid: &sid,
+            token: &token,
+        };
+
+        assert_eq!(
+            windows_history_status(&sid, &device, &attempt),
+            Some(None),
+            "占位仍在场只能回报 pending"
+        );
+        assert!(
+            PENDINGS
+                .lock()
+                .unwrap()
+                .get(&sid)
+                .is_some_and(|p| p.request_token == token),
+            "GET 不得删除/改写占位"
+        );
+        let receipts = RESTORE_RECEIPTS.lock().unwrap_or_else(|e| e.into_inner());
+        let receipt = receipts
+            .iter()
+            .find(|r| r.pending.request_token == token)
+            .expect("GET 不得清防重收据");
+        assert!(
+            !receipt.late_observation_started,
+            "GET 零登记：不得占用迟到观察标记"
+        );
+        drop(receipts);
+    }
+
+    /// 收据上限 1024 与同 attempt 防重：不新增占位、零派发（fail-closed）。
+    #[cfg(windows)]
+    #[test]
+    fn windows_history_receipt_cap_refuses_before_any_dispatch() {
+        const CAP: usize = 1024;
+        let tag = super::super::resume::unique_request_token();
+        let device = format!("dev-late-cap-{tag}");
+        let attempt = format!("attempt-late-cap-{tag}");
+        let sid = format!("ses-late-cap-{tag}");
+        let project = tempfile::tempdir().unwrap();
+        // 先灌满收据配额（唯一 attempt，仅本用例前缀）。
+        {
+            let mut receipts = RESTORE_RECEIPTS.lock().unwrap_or_else(|e| e.into_inner());
+            for index in 0..CAP {
+                let pad_sid = format!("ses-late-cap-pad-{tag}-{index}");
+                receipts.push(RestoreReceipt {
+                    device: device.clone(),
+                    attempt: format!("attempt-late-cap-pad-{tag}-{index}"),
+                    pending: late_history_pending(
+                        &pad_sid,
+                        &format!("token-late-cap-pad-{tag}-{index}"),
+                        RestorePendingState::Delivered,
+                    ),
+                    late_observation_started: true,
+                });
+            }
+        }
+        struct ReceiptCleanup {
+            tag: String,
+            owner_restore: Option<(String, String)>,
+        }
+        impl Drop for ReceiptCleanup {
+            fn drop(&mut self) {
+                let pad = format!("attempt-late-cap-pad-{}", self.tag);
+                RESTORE_RECEIPTS
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .retain(|r| !r.attempt.starts_with(&pad));
+                RESTORE_OWNER.with(|owner| {
+                    *owner.borrow_mut() = self.owner_restore.take();
+                });
+            }
+        }
+        let previous_owner = RESTORE_OWNER.with(|owner| owner.borrow().clone());
+        RESTORE_OWNER.with(|owner| {
+            *owner.borrow_mut() = Some((device.clone(), attempt.clone()));
+        });
+        let _cleanup = ReceiptCleanup {
+            tag: tag.clone(),
+            owner_restore: previous_owner,
+        };
+        let rig = Rig::new();
+        let registry = PendingRegistry::new(HashMap::new());
+        let session = oc_sess(&sid, project.path());
+        let flow = restore_with_pending_in(
+            &session,
+            &rig.deps_never_ready(),
+            false,
+            &registry,
+            WINDOW,
+            POLL,
+            1_000,
+        )
+        .expect("收据配额拒绝是受控回执");
+        assert_eq!(flow, RestoreFlow::PendingRefused);
+        assert!(
+            registry.lock().unwrap().get(&sid).is_none(),
+            "配额拒绝不得插入占位"
+        );
+        assert_eq!(
+            rig.dispatches.load(Ordering::SeqCst),
+            0,
+            "配额拒绝必须零派发"
+        );
+    }
+
     /// 最小 opencode 会话夹具（resume.rs sess 同形）。G2 起 cwd 必须**真实存在**
     /// （起窗前目录核对 realpath 化）——夹具用 tempdir，项目目录零伪造。
     fn oc_sess(id: &str, cwd: &std::path::Path) -> Session {
@@ -1409,6 +2991,7 @@ mod tests {
                 vec![ObservedWindow {
                     pid: 424_242,
                     cmd: p.effect_sig.clone(),
+                    identity: None,
                 }]
             };
             RestoreDeps {
@@ -1539,6 +3122,78 @@ mod tests {
         );
     }
 
+    #[test]
+    fn changed_service_generation_keeps_pending_without_second_dispatch() {
+        let rig = Rig::new();
+        let registry = empty_registry();
+        let project = tempfile::tempdir().unwrap();
+        let cwd = std::fs::canonicalize(project.path()).unwrap();
+        let session = oc_sess("ses_generation_retry", &cwd);
+        let state_file = project.path().join("service.json");
+        let effect_sig = format!("bin --session {}", session.id);
+        let anchor = RuntimeKey {
+            service_id: "original-service".into(),
+            pid: 424,
+            started_at_ms: 5_000,
+        };
+        registry.lock().unwrap().insert(
+            session.id.clone(),
+            RestorePending {
+                session_id: session.id.clone(),
+                effect_sig: effect_sig.clone(),
+                state_file: Some(state_file),
+                expected_directory: Some(cwd.clone()),
+                created_at_ms: 1_000,
+                env_secret_path: None,
+                generation: Some(anchor),
+                created_target: None,
+                state: RestorePendingState::Delivered,
+                request_token: "original-request".into(),
+                baseline: Vec::new(),
+                in_flight: false,
+                #[cfg(windows)]
+                windows_launch: None,
+                #[cfg(windows)]
+                windows_service_creation: None,
+                #[cfg(windows)]
+                settled_window_identity: None,
+            },
+        );
+        let mut deps = rig.deps_never_ready();
+        deps.observer = leak_box(move |pending: &RestorePending| {
+            let snapshot = [super::super::resume::CmdCwdEntry {
+                pid: 777,
+                cmd: effect_sig.clone(),
+                cwd: Some(cwd.clone()),
+            }];
+            restore_observer_with(
+                pending,
+                &snapshot,
+                &|_| {
+                    Ok(br#"{"id":"replacement-service","version":"2.4.3","url":"http://127.0.0.1:40123","pid":424,"password":"pw"}"#.to_vec())
+                },
+                &|_| Some(5_000),
+                &|_, _| panic!("换代后不得探测连接"),
+            )
+        });
+
+        let flow = restore_with_pending_in(&session, &deps, false, &registry, WINDOW, POLL, 2_000)
+            .expect("旧代际待确认请求应受控拒绝");
+        assert_eq!(flow, RestoreFlow::PendingRefused);
+        assert_eq!(
+            rig.dispatches.load(Ordering::SeqCst),
+            0,
+            "复请求不得再次派发"
+        );
+        let guard = registry.lock().unwrap();
+        let pending = guard.get(&session.id).expect("原占位必须保留");
+        assert_eq!(pending.request_token, "original-request");
+        assert_eq!(
+            pending.generation.as_ref().unwrap().service_id,
+            "original-service"
+        );
+    }
+
     /// RED b（brief 4A.4②）：观察匹配 → 确认流转。首请求观察窗内确认；
     /// 复请求复查命中 → PendingConfirmed 核销（零出手）；核销后 pending 清空。
     #[test]
@@ -1609,6 +3264,12 @@ mod tests {
                 request_token: owner_token.into(),
                 baseline: Vec::new(),
                 in_flight: false,
+                #[cfg(windows)]
+                windows_launch: None,
+                #[cfg(windows)]
+                windows_service_creation: None,
+                #[cfg(windows)]
+                settled_window_identity: None,
             },
         );
         let mut deps = rig.deps_always_ready();
@@ -2229,6 +3890,7 @@ mod tests {
                 vec![ObservedWindow {
                     pid: 424_244,
                     cmd: p.effect_sig.clone(),
+                    identity: None,
                 }]
             } else {
                 Vec::new()
@@ -2334,6 +3996,7 @@ mod tests {
                             vec![ObservedWindow {
                                 pid: 424_245,
                                 cmd: p.effect_sig.clone(),
+                                identity: None,
                             }]
                         } else {
                             Vec::new()
@@ -2685,6 +4348,12 @@ mod tests {
                 baseline: Vec::new(),
                 // 时序注入假体：无真实流转线程持权（胜者由 prepare 模拟）——非在途
                 in_flight: false,
+                #[cfg(windows)]
+                windows_launch: None,
+                #[cfg(windows)]
+                windows_service_creation: None,
+                #[cfg(windows)]
+                settled_window_identity: None,
             };
             registry
                 .lock()
@@ -2876,6 +4545,7 @@ mod tests {
         ObservedWindow {
             pid,
             cmd: cmd.to_string(),
+            identity: None,
         }
     }
 
@@ -3298,6 +4968,12 @@ mod tests {
             request_token: token.to_string(),
             baseline: Vec::new(),
             in_flight: false,
+            #[cfg(windows)]
+            windows_launch: None,
+            #[cfg(windows)]
+            windows_service_creation: None,
+            #[cfg(windows)]
+            settled_window_identity: None,
         };
         registry
             .lock()
@@ -3323,6 +4999,12 @@ mod tests {
             request_token: token,
             baseline: Vec::new(),
             in_flight: false,
+            #[cfg(windows)]
+            windows_launch: None,
+            #[cfg(windows)]
+            windows_service_creation: None,
+            #[cfg(windows)]
+            settled_window_identity: None,
         };
         // 停点按会话键安装（用户复审测试修整：全局单槽会误伤并行其他 abandon
         // 用例），用毕由 defer 守卫移除。
@@ -3643,6 +5325,12 @@ mod tests {
             request_token: "successor-token".to_string(),
             baseline: Vec::new(),
             in_flight: false,
+            #[cfg(windows)]
+            windows_launch: None,
+            #[cfg(windows)]
+            windows_service_creation: None,
+            #[cfg(windows)]
+            settled_window_identity: None,
         };
         registry.lock().unwrap().insert(sid.to_string(), successor);
         tx_release.send(()).expect("放行");
@@ -3721,6 +5409,12 @@ mod tests {
             request_token: "created-endpoint-token".into(),
             baseline: Vec::new(),
             in_flight: false,
+            #[cfg(windows)]
+            windows_launch: None,
+            #[cfg(windows)]
+            windows_service_creation: None,
+            #[cfg(windows)]
+            settled_window_identity: None,
         };
         let snapshot = [super::super::resume::CmdCwdEntry {
             pid: 777,
@@ -3783,6 +5477,12 @@ mod tests {
             request_token: "t-p2c".to_string(),
             baseline: Vec::new(),
             in_flight: false,
+            #[cfg(windows)]
+            windows_launch: None,
+            #[cfg(windows)]
+            windows_service_creation: None,
+            #[cfg(windows)]
+            settled_window_identity: None,
         };
         let snapshot = vec![super::super::resume::CmdCwdEntry {
             pid: 777,

@@ -203,6 +203,190 @@ pub(crate) fn window_intent_exists(
     )
 }
 
+/// Windows 共享新建的单次持久交付状态。`unknown` 是默认/兜底，终态只可由
+/// `unknown` 单向迁移；`not_started` 与 `confirmed` 之间互不可转，任何终态
+/// 都不能放宽回 `unknown`/`not_started` 以换取重投。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CreateRequestState {
+    Unknown,
+    NotStarted,
+    Confirmed,
+}
+
+impl CreateRequestState {
+    fn parse(raw: &str) -> Self {
+        match raw {
+            "not_started" => Self::NotStarted,
+            "confirmed" => Self::Confirmed,
+            // 未知字符串一律按 unknown（fail-closed，绝不猜终态）。
+            _ => Self::Unknown,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct CreateRequestStatus {
+    pub state: CreateRequestState,
+    pub session_id: Option<String>,
+    /// 已验证的普通逐窗身份（不含 PID/boot 明文，和看板 `windowIdentity` 同源）。
+    pub window_identity: Option<String>,
+    pub detail: Option<String>,
+}
+
+/// 读口自检：运行时对象必须是 main 里的**普通表**（`sqlite_schema.type` 把虚拟表也
+/// 记成 table，故用 `pragma_table_list()` 精确判 view/virtual/shadow）。迁移 shape
+/// 问题只启用 legacy flag，不能阻止本读口——因此读前必须自己查。不可核对 → None/未知，
+/// 绝不据此给可重发许可。
+fn create_status_plain_table(conn: &Connection) -> rusqlite::Result<bool> {
+    let kind: Option<String> = conn
+        .query_row(
+            "SELECT type FROM pragma_table_list() \
+             WHERE schema COLLATE NOCASE = 'main' \
+               AND name = 'opencode_native_create_status' COLLATE NOCASE",
+            [],
+            |row| row.get(0),
+        )
+        .optional()?;
+    Ok(kind.is_some_and(|value| value.eq_ignore_ascii_case("table")))
+}
+
+/// 读请求状态。缺行/同名对象非普通表（含旧 `window:` 占位没有状态行）→ `None`，
+/// 调用方按 unknown。所有 SQL 显式限定 main。
+pub(crate) fn get_request_status(
+    conn: &Connection,
+    device_id: &str,
+    request_id: &str,
+) -> rusqlite::Result<Option<CreateRequestStatus>> {
+    if !create_status_plain_table(conn)? {
+        return Ok(None);
+    }
+    conn.query_row(
+        "SELECT state, session_id, window_identity, detail FROM main.opencode_native_create_status
+         WHERE device_id = ?1 AND request_id = ?2",
+        params![device_id, request_id],
+        |row| {
+            let raw: String = row.get(0)?;
+            Ok(CreateRequestStatus {
+                state: CreateRequestState::parse(&raw),
+                session_id: row.get(1)?,
+                window_identity: row.get(2)?,
+                detail: row.get(3)?,
+            })
+        },
+    )
+    .optional()
+}
+
+/// 占位与 POST 同意图请求同时登记 unknown 状态行。只在尚无行时写入；
+/// 旧占位没有状态行 → 不会被这里补写（POST 已在 `window_intent_exists` 处拒绝）。
+pub(crate) fn reserve_request_status(
+    conn: &Connection,
+    device_id: &str,
+    request_id: &str,
+    intent_digest: &[u8; 32],
+) -> rusqlite::Result<bool> {
+    conn.execute(
+        "INSERT INTO main.opencode_native_create_status
+           (device_id, request_id, state, intent_sha256, session_id, window_identity, detail, updated_at)
+         VALUES (?1, ?2, 'unknown', ?3, NULL, NULL, NULL, ?4)
+         ON CONFLICT(device_id, request_id) DO NOTHING",
+        params![
+            device_id,
+            request_id,
+            &intent_digest[..],
+            chrono::Utc::now().timestamp_millis()
+        ],
+    )
+    .map(|rows| rows == 1)
+}
+
+/// 窗口意图占位与单次状态 unknown 行必须在**同一 SQLite 事务**落地，避免
+/// 半占位（有意图无状态 → 可读但永远无法落定；有状态无意图 → 同 ID 另起窗）。
+pub(crate) struct WindowReservation {
+    pub window: bool,
+    pub status: bool,
+}
+
+pub(crate) fn reserve_window_and_status(
+    conn: &Connection,
+    device_id: &str,
+    request_id: &str,
+    intent_digest: &[u8; 32],
+) -> rusqlite::Result<WindowReservation> {
+    // DeviceStore::with 只给 &Connection；rusqlite 的 unchecked_transaction 支持此形态。
+    let tx = conn.unchecked_transaction()?;
+    let window = reserve_window_intent(&tx, device_id, request_id, intent_digest)?;
+    let status = if window {
+        reserve_request_status(&tx, device_id, request_id, intent_digest)?
+    } else {
+        false
+    };
+    if !(window && status) {
+        // 第二笔冲突/失败必须回滚第一笔——绝不留「有意图占位、无状态行」的半占位。
+        tx.rollback()?;
+        return Ok(WindowReservation {
+            window: false,
+            status: false,
+        });
+    }
+    tx.commit()?;
+    Ok(WindowReservation {
+        window: true,
+        status: true,
+    })
+}
+
+/// 仅当主机有明确证据「从未启动进程」时落 `not_started`。CAS：意图摘要全等 +
+/// 当前仍为 unknown；终态不再改写。
+pub(crate) fn mark_request_not_started(
+    conn: &Connection,
+    device_id: &str,
+    request_id: &str,
+    intent_digest: &[u8; 32],
+    detail: Option<&str>,
+) -> rusqlite::Result<bool> {
+    conn.execute(
+        "UPDATE main.opencode_native_create_status
+            SET state = 'not_started', detail = ?4, updated_at = ?5
+          WHERE device_id = ?1 AND request_id = ?2 AND intent_sha256 = ?3
+            AND state = 'unknown'",
+        params![
+            device_id,
+            request_id,
+            &intent_digest[..],
+            detail,
+            chrono::Utc::now().timestamp_millis()
+        ],
+    )
+    .map(|rows| rows == 1)
+}
+
+/// 已验证的真实新窗落 `confirmed`（SID + 普通逐窗身份）。CAS 同 `mark_request_not_started`。
+pub(crate) fn mark_request_confirmed(
+    conn: &Connection,
+    device_id: &str,
+    request_id: &str,
+    intent_digest: &[u8; 32],
+    session_id: &str,
+    window_identity: &str,
+) -> rusqlite::Result<bool> {
+    conn.execute(
+        "UPDATE main.opencode_native_create_status
+            SET state = 'confirmed', session_id = ?4, window_identity = ?5, updated_at = ?6
+          WHERE device_id = ?1 AND request_id = ?2 AND intent_sha256 = ?3
+            AND state = 'unknown'",
+        params![
+            device_id,
+            request_id,
+            &intent_digest[..],
+            session_id,
+            window_identity,
+            chrono::Utc::now().timestamp_millis()
+        ],
+    )
+    .map(|rows| rows == 1)
+}
+
 /// 旧进程可能已调用启动器，重启后同一请求不得再起第二扇窗。
 ///
 /// `intent_digest` = 目录 + **实际首句原文**的摘要（空白按空串；与

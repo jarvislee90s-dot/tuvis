@@ -5618,9 +5618,7 @@ impl NativeHub {
             })
         });
         // `writable` 语义保持不变：仍是「纯文本 Send 现在可写」的旧判据。
-        let writable_now = evidence
-            .is_some_and(|evidence| evidence.generation_ready && evidence.bridge == "confirmed")
-            && send_admitted;
+        let writable_now = ownership_verified && send_admitted;
         let blocked = |reason: &'static str, version: Option<i64>| WindowsViewRouteStatus {
             writable: false,
             reason: Some(reason),

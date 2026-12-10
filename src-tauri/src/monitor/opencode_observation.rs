@@ -280,7 +280,7 @@ pub(crate) fn parse_current(current: &serde_json::Value) -> ResolvedObservation 
 /// 吸收一次成功读数（纯函数，锁内调用）：核验 `/health` 身份（boot + pid 逐字一致，
 /// 防同用户进程抢占端口后冒名），核验通过且路由形状已知才写快照。
 /// 返回是否写入（false = 拒绝；既有快照保持不变，由新鲜度兜底降级）。
-#[cfg(any(not(windows), test))]
+#[cfg(not(windows))]
 pub(crate) fn absorb_observation(
     snapshot: &mut HashMap<u32, WindowObservation>,
     reg: &Registration,
@@ -289,22 +289,6 @@ pub(crate) fn absorb_observation(
     current: &serde_json::Value,
     now_ms: i64,
 ) -> bool {
-    #[cfg(windows)]
-    {
-        let Some(creation) = crate::services::opencode_native::process_creation(reg.pid) else {
-            return false;
-        };
-        return absorb_observation_with_creation(
-            snapshot,
-            reg,
-            started_at_ms,
-            health,
-            current,
-            now_ms,
-            creation,
-        );
-    }
-    #[cfg(not(windows))]
     absorb_observation_inner(snapshot, reg, started_at_ms, health, current, now_ms)
 }
 
@@ -640,6 +624,27 @@ pub(crate) fn windows_opened_session_for(
     Some(
         matches!(windows_creation_observation(pid, creation_ms)?, ResolvedObservation::Opened { session_id: opened, .. } if opened == session_id),
     )
+}
+
+/// 持久 confirmed 前的身份复核：给定**投影实际使用的** `expected_identity` 与原
+/// FILETIME，只读观察仍须是同 PID/同代际的 `Opened{session_id}` 且身份全等。
+/// 不再按裸 SID 另找候选——避免认到同 SID 兄弟窗或换代后的 boot；任一不符 → false。
+#[cfg(windows)]
+pub(crate) fn windows_opened_identity_matches(
+    pid: u32,
+    creation_filetime: u64,
+    session_id: &str,
+    expected_identity: &str,
+) -> bool {
+    if creation_filetime == 0 || expected_identity.trim().is_empty() {
+        return false;
+    }
+    STATE
+        .windows_opened_window(session_id, pid, Some(expected_identity))
+        .is_some_and(|(_, creation)| {
+            creation == creation_filetime
+                && crate::services::opencode_native::process_creation(pid) == Some(creation)
+        })
 }
 
 /// 首句只能提交给已报告首页、尚未打开别的会话的本次新窗。
@@ -2242,6 +2247,9 @@ mod tests {
     /// WindowsOpened 不再携带 sysinfo 毫秒启动时刻，杜绝两种单位混比。
     #[cfg(windows)]
     #[tokio::test]
+    // 有意串行：global_state_guard 串行化触及进程级全局快照的用例（见其注），
+    // guard 须活到用例尾（collect await 期间不得放行并行 teardown 清快照）。
+    #[allow(clippy::await_holding_lock)]
     async fn windows_opened_sessions_freezes_filetime_creation() {
         let pid = std::process::id();
         let home = tempfile::tempdir().expect("临时 home 必须可建");

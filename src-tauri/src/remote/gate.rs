@@ -255,6 +255,14 @@ pub async fn gate(State(state): State<Arc<RemoteState>>, req: Request, next: Nex
         return next.run(req).await; // PIN 即凭据的换 cookie 入口放行
     }
     let path = req.uri().path().to_owned();
+    // 状态核对只读，不把后台轮询当成设备续期或在线心跳。
+    let read_only_restore_status =
+        req.method() == axum::http::Method::GET && path == "/session-open/status";
+    // 图2 原请求状态只读核对：同 restore status，不把后台轮询当续期/在线心跳；
+    // 设备有效性判定与 403 分诊完全不变。
+    let read_only_create_request_status =
+        req.method() == axum::http::Method::GET && path == "/session-create/request-status";
+    let read_only_status = read_only_restore_status || read_only_create_request_status;
     let Some(device) = extract_device(req.headers()) else {
         return unauthorized_for(&path);
     };
@@ -267,7 +275,9 @@ pub async fn gate(State(state): State<Arc<RemoteState>>, req: Request, next: Nex
         state.store.with(
             |c| match crate::remote::pairing::device_valid_checked(c, &device, now) {
                 Ok(true) => {
-                    crate::remote::pairing::touch_device(c, &device, now);
+                    if !read_only_status {
+                        crate::remote::pairing::touch_device(c, &device, now);
+                    }
                     Ok(true)
                 }
                 Ok(false) => Ok(false),
@@ -281,7 +291,9 @@ pub async fn gate(State(state): State<Arc<RemoteState>>, req: Request, next: Nex
             // 节奏升到 Idle 10s 档并持续 60s。移到过闸成功之后：鉴权判定与既有行为
             // 完全不变，只是心跳不再采信未认证流量（/pair/pin 放行分支同样不记——
             // 换 cookie 不算「有人在看」，与线上口径一致）
-            crate::remote::note_api_request();
+            if !read_only_status {
+                crate::remote::note_api_request();
+            }
             let dsh_action = path.starts_with("/dsh/action/");
             let mut response = next.run(req).await;
             if dsh_action {

@@ -711,7 +711,7 @@ fn install_rejects_junctioned_config_root_without_touching_target() {
 fn install_rejects_junctioned_plugins_directory_without_touching_target() {
     let root = TempDir::new().unwrap();
     let outside = TempDir::new().unwrap();
-    junction::create(outside.path(), &root.path().join("plugins")).unwrap();
+    junction::create(outside.path(), root.path().join("plugins")).unwrap();
 
     assert!(install_at(root.path(), CURRENT).is_err());
     assert!(!outside.path().join("tuvis-route-observer").exists());
@@ -723,11 +723,7 @@ fn uninstall_rejects_junctioned_plugins_directory_without_touching_target() {
     let root = TempDir::new().unwrap();
     let outside = TempDir::new().unwrap();
     install_at(outside.path(), CURRENT).unwrap();
-    junction::create(
-        &outside.path().join("plugins"),
-        &root.path().join("plugins"),
-    )
-    .unwrap();
+    junction::create(outside.path().join("plugins"), root.path().join("plugins")).unwrap();
 
     assert!(uninstall_at(root.path()).is_err());
     assert_eq!(fs::read(plugin(outside.path())).unwrap(), CURRENT);

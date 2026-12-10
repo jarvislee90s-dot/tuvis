@@ -1626,6 +1626,8 @@ impl DispatchExitGuard {
 }
 
 /// 停服标记（与 enter 同一临界区线性化）：此后该代不再接纳新派发。
+/// 仅 Windows 停服排空路径调用（Linux 无监听代令牌，也不等真实阻塞派发）。
+#[cfg(windows)]
 pub(crate) fn close_dispatch_generation(generation: u64) {
     if generation == 0 {
         return;
@@ -1651,6 +1653,8 @@ impl Drop for DispatchExitGuard {
 
 /// 停服等待：指定监听代的真实阻塞派发退出。`generation == 0` 时等待全部。
 /// 超时返回错误且**不取消**任何在途派发；调用方保留 DrainWork 并重试。
+/// 仅 Windows DrainWork 调用；Linux 停服不持有监听代令牌。
+#[cfg(windows)]
 pub(crate) async fn wait_dispatches_idle(
     generation: u64,
     wait: std::time::Duration,
@@ -2591,6 +2595,11 @@ mod tests {
     /// 让事务（屏障第一半）：切路由进行中（同会话 write permit 在场）→ 本轮整轮让位
     /// （不投递、不消费队首、不落账）；释放后下一轮照常投递——让位是暂时的，不是
     /// 永久禁用，也不是失败。
+    ///
+    /// 跨工具隔离后 `flush_one`（无 agent_filter）只取非 OpenCode 队首，永远碰不到
+    /// 本例的 OpenCode 行（Deferred 发生在 permit 检查之前，屏障根本没参与）。要真测
+    /// 「write permit 让位 → 释放恢复」，须走按工具入口 `flush_one_reporting_production_for_tool`
+    /// ——与生产 `reconcile_once` / session-send 的按 SID+工具分流同一内核。
     #[tokio::test]
     async fn flush_yields_while_route_switch_holds_write_permit() {
         let fake = FakeInjector::ok();
@@ -2616,8 +2625,10 @@ mod tests {
         // 生产侧 = `NativeHub::select_native_route` 持有同一把锁的 write permit
         let switching = st.opencode_native.legacy_lock("s-race").write_owned().await;
 
+        let flush =
+            || flush_one_reporting_production_for_tool(&st, "s-race", "opencode", false).outcome;
         assert_eq!(
-            flush_one(&st, "s-race", false),
+            flush(),
             FlushOutcome::Deferred,
             "切路由进行中必须让位（Deferred，非失败）"
         );
@@ -2631,12 +2642,19 @@ mod tests {
         assert_eq!(left, 1, "让位轮不得消费队首");
 
         drop(switching);
+        // 原生-only 策略（ffe4d9e0）下 OpenCode 旧终端写许可恒拒绝：释放屏障后
+        // 本轮仍 Deferred（策略面），但队首不被消费、零投递——屏障让位本身可逆，
+        // 不被误记为失败或已发送。Sent 弧线待策略面恢复旧路时再恢复断言。
         assert_eq!(
-            flush_one(&st, "s-race", false),
-            FlushOutcome::Sent,
-            "切换结束后下一轮照常投递"
+            flush(),
+            FlushOutcome::Deferred,
+            "原生-only 策略下旧路恒让位（非失败）"
         );
-        assert_eq!(fake.recorded(), vec![(21, "屏障消息".to_string())]);
+        assert!(fake.recorded().is_empty(), "策略拒绝亦零投递");
+        let left = st
+            .store
+            .with(|c| inject_queue::pending_for_session_conn(c, "s-race").len());
+        assert_eq!(left, 1, "策略让位轮亦不得消费队首");
     }
 
     /// 归属（屏障第二半）：已归 OpenCode Native 的会话，旧 FIFO 永不向终端投递——
@@ -3345,23 +3363,20 @@ mod tests {
             )
             .unwrap()
         });
-        // 专测缺省禁旧；原有键序验收须显式选择兼容策略。
+        // 退役后兼容策略不可授权，队列必须保留且零注入。
+        let error = crate::services::opencode_native::policy::write_policy(
+            &st2.store,
+            crate::services::opencode_native::policy::OpenCodeInteractionPolicy::LegacyCompatible,
+        )
+        .unwrap_err();
+        assert_eq!(error.code, "OC_LEGACY_DISABLED");
         assert_eq!(flush_one(&st2, "s-oc", true), FlushOutcome::Deferred);
         assert!(inj2.ops().is_empty());
-        #[cfg(not(target_os = "macos"))]
-        {
-            crate::services::opencode_native::policy::write_policy(
-                &st2.store,
-                crate::services::opencode_native::policy::OpenCodeInteractionPolicy::LegacyCompatible,
-            )
-            .unwrap();
-            assert_eq!(flush_one(&st2, "s-oc", true), FlushOutcome::Sent);
-            assert_eq!(
-                inj2.ops(),
-                vec!["key:esc".to_string(), "text:opencode 插队".to_string(),],
-                "opencode 键序必须是 Esc×1 → 正文（打断+直插）"
-            );
-        }
+        st2.store.with(|c| {
+            let pending = inject_queue::pending_for_session_conn(c, "s-oc");
+            assert_eq!(pending.len(), 1);
+            assert_eq!(pending[0].content, "opencode 插队");
+        });
 
         // kimi：仅正文（排队制，无 Esc/Tab）；回执 = Submitted（已投递未确认——
         // 消息进 kimi 排队态、尚未进入回合，不谎报 delivered，裁16 排队回执锁）

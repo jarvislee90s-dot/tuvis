@@ -682,7 +682,7 @@ async fn paused_rest_result_after_optional_registration_rotation(rotation: Optio
     let hub = hub_with_registration(&fixture);
     let epoch = hub.inner.epoch();
     let runtime_a = registered_runtime();
-    let window_a = window(&SESSION_ID, 27_501, 1_700_003_000_000);
+    let window_a = window(SESSION_ID, 27_501, 1_700_003_000_000);
     let (_, revision_a) = hub
         .inner
         .install_windows_source(Arc::clone(&old_source), epoch, None)
@@ -691,7 +691,7 @@ async fn paused_rest_result_after_optional_registration_rotation(rotation: Optio
     // 独立 B 源：A 的凭据/描述符换代不得影响 B 的后续发布。
     let runtime_b = runtime("b", 18_502, 1_700_003_100_000);
     let source_b = source(runtime_b.clone(), PORT_B);
-    let window_b = window(&SESSION_ID, 27_502, 1_700_003_200_000);
+    let window_b = window(SESSION_ID, 27_502, 1_700_003_200_000);
     let (_, revision_b) = hub
         .inner
         .install_windows_source(Arc::clone(&source_b), epoch, None)
@@ -963,6 +963,8 @@ async fn wait_cold_on_blocking_thread(
 
 /// 快响应：首次快照（组装前等待）即带原生标题；同窗只打一次预拉（在飞去重）。
 #[cfg(windows)]
+// _serial 故意持进程级串行守卫覆盖整个测试窗口（含 await）：串行化共用进程级假服务槽位的测试，避免并行干扰。
+#[allow(clippy::await_holding_lock)]
 #[tokio::test]
 async fn cold_prefetch_fast_response_lands_in_first_snapshot() {
     let hub = Arc::new(super::super::windows_projection::display_hub_for_prefetch_tests());
@@ -1002,6 +1004,8 @@ async fn cold_prefetch_fast_response_lands_in_first_snapshot() {
 /// 慢响应：等待在整次单一绝对截止附近返回（不是每窗 300ms），本次仍按未知出卡、
 /// 不挂起；预拉完成后下一次快照（再次取元数据）立即可见，且已缓存路径零额外等待。
 #[cfg(windows)]
+// _serial 故意持进程级串行守卫覆盖整个测试窗口（含 await）：串行化共用进程级假服务槽位的测试，避免并行干扰。
+#[allow(clippy::await_holding_lock)]
 #[tokio::test]
 async fn cold_prefetch_slow_response_returns_at_deadline_then_next_snapshot_sees_it() {
     let hub = Arc::new(super::super::windows_projection::display_hub_for_prefetch_tests());
@@ -1054,6 +1058,8 @@ async fn cold_prefetch_slow_response_returns_at_deadline_then_next_snapshot_sees
 /// 预拉失败：保持既有「保留上次已验证值/未知」语义——不写占位、不报错、
 /// 不等到截止（失败立即释放在飞登记）。
 #[cfg(windows)]
+// _serial 故意持进程级串行守卫覆盖整个测试窗口（含 await）：串行化共用进程级假服务槽位的测试，避免并行干扰。
+#[allow(clippy::await_holding_lock)]
 #[tokio::test]
 async fn cold_prefetch_failure_keeps_unknown_and_does_not_wait_full_budget() {
     let hub = Arc::new(super::super::windows_projection::display_hub_for_prefetch_tests());
@@ -1078,6 +1084,8 @@ async fn cold_prefetch_failure_keeps_unknown_and_does_not_wait_full_budget() {
 /// 同窗并发：两个看板请求同时冷启动，必须共享同一在飞预拉（只打一次原生读取），
 /// 且两者都在截止内返回。
 #[cfg(windows)]
+// _serial 故意持进程级串行守卫覆盖整个测试窗口（含 await）：串行化共用进程级假服务槽位的测试，避免并行干扰。
+#[allow(clippy::await_holding_lock)]
 #[tokio::test]
 async fn concurrent_cold_prefetch_requests_share_one_native_read() {
     let hub = Arc::new(super::super::windows_projection::display_hub_for_prefetch_tests());

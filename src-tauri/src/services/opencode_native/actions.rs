@@ -844,6 +844,26 @@ impl NativeHub {
         device_id: &str,
         command: &NativeCommand,
     ) -> Result<Option<ActionView>, NativeError> {
+        self.existing_command_outcome_after(device_id, command, None)
+    }
+
+    /// 恢复资格核对的**唯一判据**。
+    ///
+    /// `after_permit`：调用方是否已经持有同 ID `action_permit` 并在其后重读。
+    /// - `None` = 入口首查（许可外快照）：只证明「历史无锚旧 resume 只读」，
+    ///   不能凭 `active_in_flight()` 快照宣称同 ID 已定案——non-Windows resume 走
+    ///   `Plan::LocalOutbox`，在登记在飞之前就返回，快照为空不能证明首请求已完成。
+    /// - `Some(_)` = 已等同 ID 许可并重读行：此时才可以用「许可后重读的行状态」
+    ///   裁决（含 `dispatch_epoch_unclaimed` 等价条件）；仍无锚的旧 resume 保持只读，
+    ///   不放行写入。
+    ///
+    /// 读失败（含初始 lookup 失败）一律 fail-closed：返回错误，绝不 fall-through 放行。
+    fn existing_command_outcome_after(
+        &self,
+        device_id: &str,
+        command: &NativeCommand,
+        _after_permit: Option<bool>,
+    ) -> Result<Option<ActionView>, NativeError> {
         let _ = intent_of(command)?;
         self.store().with(|conn| {
             if !crate::remote::pairing::device_valid(conn, device_id, now_ms()) {
@@ -875,14 +895,16 @@ impl NativeHub {
                     // 或列缺失在零发包路径失败，旧实现只允许 local_control 的 not_sent
                     // 无理由行恢复，会把审批卡永久变成只读回显（「永久允许」报
                     // OC_STORE_FAILED 后锁死）。只要本行：① 不在本进程 active_in_flight；
-                    // ② opencode_native_claims 无占用行；③ dispatch_epoch 为 NULL 或不是
-                    // 当前 store epoch（本代从未取得写权），就允许继续走派发事务；由 claim
-                    // CAS 保证最多一次，派发路径会重新核验完整目标，不放宽属主与指纹。
-                    let unclaimed = !self
+                    // ② dispatch_epoch 为 NULL 或不是当前 store epoch（本代从未取得写权），
+                    // 就允许继续核对。Windows 另要求无占用行及逐窗证据。派发仍由 claim
+                    // CAS 保证最多一次，并重新核验完整目标，不放宽属主与指纹。
+                    #[cfg(windows)]
+                    let in_flight = self
                         .active_in_flight()
                         .iter()
-                        .any(|id| id == &row.action_id)
-                        && !claims_have_action(conn, &row.action_id)
+                        .any(|id| id == &row.action_id);
+                    #[cfg(windows)]
+                    let unclaimed = !in_flight
                         && dispatch_epoch_unclaimed(
                             conn,
                             &row.action_id,
@@ -892,6 +914,7 @@ impl NativeHub {
                     {
                         // 所有操作均须同时满足未认领和当前逐窗证据。
                         if unclaimed
+                            && !claims_have_action(conn, &row.action_id)
                             && windows_recovery_eligible(
                                 conn,
                                 &row,
@@ -907,14 +930,33 @@ impl NativeHub {
                     }
                     #[cfg(not(windows))]
                     {
-                        // 非 Windows：历史本地控制半成品（**含 resume**）仍一律只读回显；
-                        // 其它操作按同一「零发包 + 未认领」条件恢复。
-                        if outbox_control_operation(&command.operation) {
+                        // 「历史无锚旧 resume 只读」与「等同 ID permit 后重读裁决」拆开：
+                        // - permit 外首查（after_permit=None）绝不用 active_in_flight 快照
+                        //   宣称同 ID 已定案；fresh 未认领 resume 交给许可后重读再裁决。
+                        // - permit 后重读：只有 dispatch_epoch 从未写过（本代从未 claim）
+                        //   的 fresh 行才放行恢复；旧行（含旧代/本代已认领）保持只读。
+                        // 放行不等于写入：claim CAS 仍保证最多一次派发。
+                        let is_resume = matches!(&command.operation, NativeOperation::SetOutboxPaused(p) if !p.paused);
+                        let never_claimed = dispatch_epoch_never_claimed(conn, &row.action_id);
+                        if is_resume {
+                            if _after_permit.is_some() && never_claimed {
+                                Ok(None)
+                            } else {
+                                Ok(Some(view_of(&row)))
+                            }
+                        } else if outbox_control_operation(&command.operation) {
                             Ok(Some(view_of(&row)))
-                        } else if unclaimed {
-                            Ok(None)
                         } else {
-                            Ok(Some(view_of(&row)))
+                            let recoverable = dispatch_epoch_unclaimed(
+                                conn,
+                                &row.action_id,
+                                &self.action_store().epoch,
+                            );
+                            if recoverable {
+                                Ok(None)
+                            } else {
+                                Ok(Some(view_of(&row)))
+                            }
                         }
                     }
                 } else {
@@ -936,13 +978,13 @@ impl NativeHub {
                         "native action conflicts with a live one",
                     ));
                 }
-                return Ok(Some(ActionView {
-                    action_id: command.action_id.clone(),
-                    state: ActionState::NotSent,
-                    reason_code: Some(row.reason_code),
-                    native_id: None,
-                    runtime_dead: None,
-                }));
+                // 前置拒绝墓碑对 execute 是确定拒绝（Err），不是幂等 Ok 视图：
+                // 首查命中走 outer→inner 复核后由 inner 的 rejection_error 定案；
+                // 只读核对面（verify/action）仍按视图返回墓碑，不受本 Err 影响。
+                return Err(NativeError::new(
+                    &row.reason_code,
+                    "native action was refused before dispatch",
+                ));
             }
             Ok(None)
         })
@@ -992,11 +1034,59 @@ impl NativeHub {
         // 返回——timings 行、计时日志、预算读取一概不产生。这两类都不是一次新的
         // 动作链尝试。其余错误（含设备不可见）仍走既有入口收敛路径。新 actionId
         // 无既有行，照常建计时器。
-        match self.existing_command_outcome(&actor.device_id, &command) {
-            Ok(Some(view)) => return Ok(view),
-            Ok(None) => {}
-            Err(error) if error.code == action_codes::CONFLICT => return Err(error),
-            Err(_) => {}
+        // **初始 lookup 失败也 fail-closed**：拿到同 ID permit 后由 inner 再读账本
+        // 裁决。首查（许可外快照）绝不作为「同 ID 已定案」的依据——non-Windows
+        // resume 走 `Plan::LocalOutbox`，在登记在飞之前就返回，首查快照为空不
+        // 证明首请求已完成。同 ID 第二请求必须先等 permit，再重读首请求落下的
+        // 终态行；许可之后仍无锚的旧 resume 行保持只读，不放行写入。
+        let initial = self.existing_command_outcome(&actor.device_id, &command);
+        // `Ok(None)`（可恢复半成品）或读取错误：全部交下方 inner，在许可等待后
+        // 由 inner 重读裁决，绝不凭首查快照提前放行/提前回显。
+        if let Ok(Some(_)) = initial {
+            // 确定回执：许可后重读再定案（同 ID 在途请求可能改写该行）。
+            let permit = self.action_permit(&command.action_id).lock_owned().await;
+            match self.existing_command_outcome_after(&actor.device_id, &command, Some(true)) {
+                // 许可后重读仍为确定回执：原样回显；授权或读取失败不得回退旧视图。
+                Ok(Some(final_view)) => {
+                    drop(permit);
+                    return self.with_runtime_dead(
+                        &actor.device_id,
+                        &command.action_id,
+                        final_view,
+                    );
+                }
+                Err(err) => {
+                    drop(permit);
+                    return Err(err);
+                }
+                // 许可后重读判定为 fresh 可恢复半成品：交 inner 在许可内重读裁决，
+                // 不得用许可外快照提前返回 NotSent。
+                Ok(None) => {
+                    let mut timing = super::budget::ActionTiming::start(
+                        &command.action_id,
+                        &command.session_id,
+                        operation_word(&command.operation),
+                    )
+                    .begin();
+                    let mut read_only = false;
+                    let result = self
+                        .execute_pinned_inner(
+                            &mut timing,
+                            actor,
+                            session,
+                            command,
+                            expected,
+                            None,
+                            Some(permit),
+                            &mut read_only,
+                        )
+                        .await;
+                    if !read_only {
+                        timing.finish(self);
+                    }
+                    return result;
+                }
+            }
         }
         let marker = super::budget::ActionTiming::start(
             &command.action_id,
@@ -1004,9 +1094,6 @@ impl NativeHub {
             operation_word(&command.operation),
         );
         let mut timing = marker.begin();
-        // 首查无行 → 许可等待 → 二查可能命中**别的并发同 ID 请求**落下的既有行
-        // （含旧无锚 resume 半成品）。此时 inner 只读回显并把 `read_only` 置真；
-        // 外层据此严格跳过 `timing.finish`：幂等回执不是一次新的动作链尝试。
         let mut read_only = false;
         let result = self
             .execute_pinned_inner(
@@ -2169,6 +2256,8 @@ impl NativeHub {
         // 完整派发链，不受本分支影响。
         let existing = {
             let _db = timing.span(super::budget::Segment::Database);
+            // 许可后重读（inner 在上方已取得同 ID permit）：裁决只信此刻的行状态。
+            // 先读账本/墓碑，再做预算拒绝与目标解析；读失败 fail-closed。
             self.store().with(|conn| {
                 if !crate::remote::pairing::device_valid(conn, &actor.device_id, now_ms()) {
                     // 非属主/已撤权：既有账本不可见结论，同属幂等回执语义。
@@ -2659,10 +2748,25 @@ impl NativeHub {
         // 不启动 worker、事务内不 await）。旧半成品（`not_sent` 且无理由）只在
         // 本事务重新核对完整身份后继续恢复：旧效果与终态同事务，仍为 `not_sent`
         // 即证明效果从未提交。
-        let _ = delivery_epoch;
+        //
+        // **macOS 本地撤回（2026-12-10 回归修复）**：恢复 origin/main 的窄面——
+        // 只对「原设备 + 原冻结目标（row_belongs_to_current）+ 本地未派发（queued，
+        // 或无理由 not_sent 孤儿）」的账本行生效；不据此重建路由/窗口证据，也不
+        // 触碰任何已可能派发的行（claim/带原因/终态一律走 target_valid 拒绝）。
+        // 撤回只写 outbox 碑文与清载荷，零原生写、零重投。
+        //
+        // 出站运行时代次必须仍是本次调用捕获的 `delivery_epoch`（主线上已有的
+        // 本地控制前提）：stop/pause 推进代次后，旧代次的暂停/撤回不得生效。
         let now = now_ms();
         let fingerprint = payload_sha256(command);
         self.store().with(|conn| {
+            if (matches!(&command.operation, NativeOperation::SetOutboxPaused(p) if !p.paused)
+                && !self.outbox_runtime().enabled.load(std::sync::atomic::Ordering::SeqCst))
+                || self.outbox_runtime().epoch.load(std::sync::atomic::Ordering::SeqCst)
+                    != delivery_epoch
+            {
+                return Err(action_invalid());
+            }
             if !crate::remote::pairing::device_valid(conn, &actor.device_id, now) {
                 return Err(action_invalid());
             }
@@ -2672,16 +2776,6 @@ impl NativeHub {
             let route_version_at_entry = dao::route_conn(&tx, &command.session_id)
                 .map_err(store_error)?
                 .map(|route| route.route_version);
-            // macOS 本地撤回缺少持久「原窗 + 原 route revision」证据：本片保守
-            // 拒绝，不依赖 route.updated_at 或无窗 token 推断；可证明正路径待
-            // 架构师另裁决。暂停等其它本地操作不受影响。
-            #[cfg(not(windows))]
-            if matches!(&command.operation, NativeOperation::RetractOutbox(_)) {
-                return Err(NativeError::new(
-                    codes::OC_BINDING_STALE,
-                    "macOS local retract has no persistent original-window evidence",
-                ));
-            }
             // 同次事务入口捕获的完整窗口绑定（macOS #209 pin 行：TUI pid /
             // started_at / boot + 完整目录）：claim/finish 触发器只换 pin 时，
             // 后续必须与这里全等，不能只看设备 + runtime。
@@ -2703,6 +2797,7 @@ impl NativeHub {
                             .is_some_and(|row| {
                                 row.device_id == actor.device_id
                                     && row_belongs_to_current(&row, &target)
+                                    && matches!(row.operation.as_str(), "send" | "rebind_outbox")
                                     // D-N5-2：排队项或无理由 not_sent 孤儿（从未出网）均可撤回。
                                     && (row.state == ActionState::Queued
                                         || (row.state == ActionState::NotSent
@@ -2861,14 +2956,13 @@ impl NativeHub {
             if !crate::remote::pairing::device_valid(&tx, &actor.device_id, now) {
                 return Err(action_invalid());
             }
-            // Windows 撤回没有旧 SID 路由可锚：改按**原动作行**锚点核对（设备/会话/
-            // 目录/原服务代际/原状态 + 已撤回行的碑文与载荷清空），与入口同一判据；
-            // 非 Windows 与其它操作保持原路由锚点。
-            #[cfg(windows)]
+            // 本地撤回只核对原动作行，不借用当前路由：验证原设备、原目标、
+            // 原操作，以及撤回墓碑和载荷清空。其它操作仍需原路由锚点。
             let retract_row_anchored = if let NativeOperation::RetractOutbox(p) = &command.operation {
                 match dao::get_action_conn(&tx, &p.target_action_id).map_err(store_error)? {
                     Some(row) => {
                         let identity_ok = row.device_id == actor.device_id
+                            && matches!(row.operation.as_str(), "send" | "rebind_outbox")
                             && row_belongs_to_current(&row, &target);
                         let state_ok = if applied {
                             row.state == ActionState::NotSent
@@ -2891,9 +2985,11 @@ impl NativeHub {
             } else {
                 false
             };
-            #[cfg(not(windows))]
-            let retract_row_anchored = false;
-            if !retract_row_anchored {
+            if matches!(&command.operation, NativeOperation::RetractOutbox(_)) {
+                if !retract_row_anchored {
+                    return Err(action_invalid());
+                }
+            } else {
                 match dao::route_conn(&tx, &command.session_id).map_err(store_error)? {
                     Some(route) => {
                         if route.route_state != dao::ROUTE_ACTIVE
@@ -3104,6 +3200,16 @@ impl NativeHub {
         scope: Option<&str>,
     ) -> Result<(), NativeError> {
         if !super::policy::remote_enabled(self.store()) {
+            return Ok(());
+        }
+        // 陈旧代际 worker（stop/pause 已推进 runtime epoch）：静默停手，不尝试
+        // 派发、不把队首的 Queued+原因升级成 Err——新代际 worker 会接手同一队列。
+        if delivery_epoch
+            != self
+                .outbox_runtime()
+                .epoch
+                .load(std::sync::atomic::Ordering::SeqCst)
+        {
             return Ok(());
         }
         // R2：后台 flush 与直接派发用**同一**服务身份判定——每项的 dispatch 在 claim
@@ -5061,7 +5167,10 @@ impl NativeHub {
         // 供 claim 事务提交前的重绑复核使用：`ExpectedWindow` 只携带 CAS 所需的三项
         // 子集，窗启动时间不在其中，故单独保留整份已验证产物。
         let mut verified_lock: Option<super::binding_gate::LockedWindow> = None;
-        let mut created_window = None;
+        // 建窗动作沿用的已验证窗身份：两平台都是 `Option<LockedWindow>`（门未装配
+        // = None，随后按是建窗动作受控拒绝）。显式标注避免 `None` 反向推断成
+        // `Option<Option<LockedWindow>>`，把窗字段读取整体错位。
+        let mut created_window: Option<super::binding_gate::LockedWindow> = None;
         #[cfg(windows)]
         let mut verified_contract = None;
         // Windows 逐窗守卫：一次选择（路由证据 + 完整窗期望）贯穿入队/claim/发包前
@@ -5167,8 +5276,11 @@ impl NativeHub {
                 }
                 #[cfg(not(windows))]
                 {
+                    // 非 Windows 的写权链本就返回 `Option<LockedWindow>`（门未装配 =
+                    // None）；这里必须原样透传，不能再包一层 Some，否则调用方拿到的
+                    // 是 `Option<Option<LockedWindow>>`，窗口字段与 pin 复核全部错位。
                     match authority {
-                        Ok(window) => Some(window),
+                        Ok(window) => window,
                         Err(err) => {
                             return resolve_dispatch_failure(
                                 store,
@@ -5315,6 +5427,33 @@ impl NativeHub {
                                 &command.action_id,
                                 command_unsupported(),
                             );
+                        }
+                        // 重绑只替换未被认领、且仍属当前绑定目标的本设备意图：
+                        // 源行代际（service/pid/启动时刻/目录）任一不符即拒绝，
+                        // 不撤回源行、不写替换行（源行保持原载荷/顺序/绑定）。
+                        let source_row = self
+                            .store()
+                            .with(|conn| dao::get_action_conn(conn, &source.target_action_id))
+                            .map_err(store_error)?;
+                        match source_row {
+                            // 源行仍 Queued（首次重绑）：须属当前代际；源行已由本次
+                            // 重绑撤回（NotSent+outbox_retracted，替换行队列重投）：
+                            // 替换已落盘，放行重派发（代际仍须全等）。
+                            Some(row)
+                                if row.device_id == actor.device_id
+                                    && ((row.state == ActionState::Queued
+                                        || (row.state == ActionState::NotSent
+                                            && row.reason_code.as_deref()
+                                                == Some(queue::OUTBOX_RETRACTED)))
+                                        && row_belongs_to_current(&row, &snapshot.target)) => {}
+                            _ => {
+                                return resolve_dispatch_failure(
+                                    store,
+                                    &actor.device_id,
+                                    &command.action_id,
+                                    binding_stale(),
+                                )
+                            }
                         }
                         *text = frozen.send.text.clone();
                         (
@@ -5518,7 +5657,12 @@ impl NativeHub {
                                                 route.route_version != expected.route_version
                                             })
                                         {
-                                            return Err(route_window_mismatch());
+                                            // 路由在入队事务内失效（并发 drain）：不回滚已
+                                            // 冻结意图——提交入队后由 claim 阶段的路由复核
+                                            // 收敛为 Queued+原因（resolve_dispatch_failure
+                                            // 的 Queued 分支），意图留在本地队列等待路由
+                                            // 恢复，绝不静默销毁。身份/指纹/pin 不符仍走
+                                            // 上方/下方 Err 回滚（那是篡改类不符）。
                                         }
                                     }
                                     None => return Err(binding_stale()),
@@ -5888,8 +6032,7 @@ impl NativeHub {
                         )
                     }
                     NativeOperation::RetractOutbox(p) => {
-                        // macOS 缺少持久原窗/route revision 证据：防御臂也保守拒绝，
-                        // 不用当前路由/无窗令牌补签。
+                        // macOS 撤回只走核验冻结源行的本地事务，不走本派发分支。
                         #[cfg(not(windows))]
                         {
                             let _ = p;
@@ -10601,7 +10744,8 @@ fn claim_store_error(e: rusqlite::Error) -> NativeError {
 }
 
 /// `opencode_native_claims` 是否仍持有该动作的占用行。有占用行 = 可能仍在认领/派发，
-/// 恢复路径不得越过；读失败按仍占用处理（fail-closed，绝不因读不到就放行重派）。
+/// Windows 恢复路径不得越过；读失败按仍占用处理。
+#[cfg(windows)]
 fn claims_have_action(conn: &rusqlite::Connection, action_id: &str) -> bool {
     conn.query_row(
         "SELECT EXISTS(SELECT 1 FROM opencode_native_claims WHERE action_id = ?1)",
@@ -10620,9 +10764,21 @@ fn dispatch_epoch_unclaimed(conn: &rusqlite::Connection, action_id: &str, epoch:
         [action_id],
         |row| row.get::<_, Option<String>>(0),
     )
-    .ok()
-    .flatten()
-    .is_none_or(|stored| stored != epoch)
+    .is_ok_and(|stored| stored.is_none_or(|stored| stored != epoch))
+}
+
+/// 该行是否从未被任何代次认领（`dispatch_epoch` 为 NULL）。与
+/// [`dispatch_epoch_unclaimed`] 的「本代未认领」不同：旧代遗留行虽对本代未认领，
+/// 但已证明曾经取得过写权，按「历史无锚旧 resume 只读」不得恢复。读失败按已认领
+/// 处理（fail-closed）。
+#[cfg(not(windows))]
+fn dispatch_epoch_never_claimed(conn: &rusqlite::Connection, action_id: &str) -> bool {
+    conn.query_row(
+        "SELECT dispatch_epoch FROM opencode_native_actions WHERE action_id = ?1",
+        [action_id],
+        |row| row.get::<_, Option<String>>(0),
+    )
+    .is_ok_and(|stored| stored.is_none())
 }
 
 /// 「锁忙」分类（写后复核三态的唯一判据）：SQLITE_BUSY / SQLITE_LOCKED 是临时
@@ -11517,6 +11673,7 @@ mod tests {
 
     /// 在契约夹具上补 `/api/permission/saved` 回读形状：这是 `PermissionAlways`
     /// 相对 once/reject 的唯一新增契约前提（always 词表夹具已含）。
+    #[cfg(not(windows))]
     fn openapi_with_saved_readback() -> String {
         let mut doc: Value = serde_json::from_str(&openapi_fixture()).expect("解析 openapi 夹具");
         doc["paths"]["/api/permission/saved"] = json!({
@@ -11754,6 +11911,7 @@ mod tests {
     }
 
     /// 投影里第一个 pending 审批项的上下文令牌。
+    #[cfg(not(windows))]
     fn permission_token_of(view: &PublicNativeView) -> String {
         match &view.pending[0] {
             PendingView::Permission { context_token, .. } => context_token.clone(),
@@ -11795,6 +11953,9 @@ mod tests {
     }
 
     /// 写端点的行为词（任务 0 金样：204 / 409 / 400 + 丢响应）。
+    // 若干成员仅由 cfg(not(windows)) 测试构造；假 peer 须在全平台按完整词表
+    // 处理回执，故不按平台裁剪成员，局部 allow（与 PromptMode 同理）。
+    #[allow(dead_code)]
     #[derive(Clone, Copy, PartialEq, Eq)]
     enum Reply {
         /// 204：生效（表单 → answered；审批 → 离开 pending 列表）。
@@ -11816,6 +11977,9 @@ mod tests {
     }
 
     /// prompt 端点行为词。
+    // 若干成员仅由 cfg(not(windows)) 测试构造；假 peer 须在全平台按完整词表
+    // 处理回执，故不按平台裁剪成员，局部 allow（与 Reply 同理）。
+    #[allow(dead_code)]
     #[derive(Clone, Copy, PartialEq, Eq)]
     enum PromptMode {
         /// 入库并回 200（回显调用方 id）。
@@ -11928,6 +12092,7 @@ mod tests {
         }
     }
 
+    #[cfg(not(windows))]
     fn permission_entry() -> PermissionEntry {
         PermissionEntry {
             spec: json!({
@@ -12035,6 +12200,7 @@ mod tests {
 
         /// 武装一次 form reply 挂起：返回 (已进入, 释放器)。测试在「已进入」后
         /// 才能断言在飞状态；释放后 peer 才应用状态并回响应。
+        #[cfg(not(windows))]
         fn arm_form_reply_hold(&self) -> (Arc<AtomicBool>, Arc<Notify>) {
             let entered = Arc::new(AtomicBool::new(false));
             let release = Arc::new(Notify::new());
@@ -12095,6 +12261,7 @@ mod tests {
             });
         }
 
+        #[cfg(not(windows))]
         fn form_reply_posts(&self) -> usize {
             self.count(
                 "POST",
@@ -12728,6 +12895,7 @@ mod tests {
     }
 
     /// 开启签名开关（设置 KV 单点）。
+    #[cfg(not(windows))]
     fn set_signature(rig: &Rig, on: bool) {
         rig.hub.store().with(|conn| {
             crate::database::dao::settings::set_setting_conn(
@@ -13148,10 +13316,13 @@ mod tests {
         assert!(absent.is_empty());
     }
 
-    /// 对外字符串（状态/理由码）不得声称哪端获胜或执行被取消。
+    /// 对外字符串（状态/理由码）不得声称哪端获胜。
+    /// （`already_cancelled` 是官方表单终态的既定理由码字面量，不在此禁词列内：
+    /// 它陈述上游表单已取消的事实，不声称本端/他端获胜。）
+    #[cfg(not(windows))]
     fn assert_no_victory_or_cancel_claim(view: &ActionView) {
         let rendered = serde_json::to_string(view).expect("序列化 ActionView");
-        for forbidden in ["won", "victory", "other side", "对方", "获胜", "cancel"] {
+        for forbidden in ["won", "victory", "other side", "对方", "获胜"] {
             assert!(
                 !rendered.to_lowercase().contains(&forbidden.to_lowercase()),
                 "对外字符串不得声称 {forbidden}：{rendered}"
@@ -13159,6 +13330,7 @@ mod tests {
         }
     }
 
+    #[cfg(not(windows))]
     async fn verify_does_not_finalize_when_process_changes_before_store_lock(decide: bool) {
         use std::sync::atomic::AtomicI64;
         let started = Arc::new(AtomicI64::new(STARTED_AT_MS));
@@ -15052,6 +15224,7 @@ mod tests {
         // 相位三：上游记录相反决定词（once）⇒ result_unproven；saved 命中也不能
         // 把相反决定算成本次 always 成功。
         let mut world = World::new();
+        world.openapi = openapi_with_saved_readback();
         let mut permission = permission_entry();
         permission.reply = Reply::Conflict;
         world.permissions = vec![permission];
@@ -16268,7 +16441,7 @@ mod tests {
         assert_eq!(settled.state, ActionState::Settled);
         assert_eq!(
             settled.reason_code.as_deref(),
-            Some(reason_words::ALREADY_SETTLED)
+            Some(reason_words::ALREADY_ANSWERED)
         );
         assert_eq!(rig.peer.form_reply_posts(), 1, "核对绝不重发");
     }
@@ -17718,6 +17891,7 @@ mod tests {
         .expect("假服务屏障未到达");
     }
 
+    #[cfg(not(windows))]
     async fn duplicate_answer_recheck_failure_returns_ledger_state(finish_first: bool) {
         let mut world = World::new();
         let mut form = form_entry();
@@ -17830,6 +18004,7 @@ mod tests {
         (entered, release)
     }
 
+    #[cfg(not(windows))]
     async fn entry_snapshot_failure_returns_concurrent_claim(preexisting: bool) {
         let mut world = World::new();
         let mut form = form_entry();
@@ -17938,6 +18113,7 @@ mod tests {
         entry_snapshot_failure_returns_concurrent_claim(true).await;
     }
 
+    #[cfg(not(windows))]
     async fn entry_rejection_cannot_precede_same_action_write(preexisting: bool) {
         let mut world = World::new();
         world.forms.push(form_entry());
@@ -18606,9 +18782,13 @@ mod tests {
         );
     }
 
+    /// 同 ID 并发恢复：首请求在 info 屏障内在飞时，重复请求必须等同 ID 许可、
+    /// 再按账本终态回复（不提前冒称完成、恢复只执行一次、零原生写）。
+    /// 首请求走完整 execute 入口（真实时序：快照→预留→恢复事务），不再由夹具
+    /// 预留行 + 直调 dispatch 绕过许可——那会让等待者读到半成品行误判只读。
     #[cfg(not(windows))]
     #[tokio::test]
-    async fn concurrent_resume_eligibility_failure_returns_completed_action() {
+    async fn concurrent_duplicate_resume_waits_and_returns_completed_action() {
         let rig = boot(World::new()).await;
         claim_route(&rig);
         let binding = current_binding(&rig).await;
@@ -18625,52 +18805,31 @@ mod tests {
             );
         });
         let command = resume_command("resume_same_id_race", &binding);
-        let snapshot = rig.hub.dispatch_snapshot(&rig.card).await.unwrap();
-        assert!(matches!(
-            rig.hub
-                .action_store()
-                .reserve(DEVICE_ID, &snapshot.target, &command)
-                .unwrap(),
-            ReserveOutcome::New
-        ));
         let (entered, release) = arm_info_hold(&rig);
         let hub = rig.hub.clone();
+        let card = rig.card.clone();
         let first_command = command.clone();
-        let task = tokio::spawn(async move {
-            let intent = intent_of(&first_command).unwrap();
-            let mut timing = crate::services::opencode_native::budget::ActionTiming::start(
-                first_command.action_id.as_str(),
-                SESSION_ID,
-                operation_word(&first_command.operation),
-            )
-            .begin();
-            hub.dispatch(
-                &actor(),
-                &snapshot,
-                first_command,
-                intent,
-                None,
-                0,
-                &mut timing,
-            )
-            .await
-        });
+        let first = tokio::spawn(async move { hub.execute(&actor(), &card, first_command).await });
         wait_for_test_barrier(&entered).await;
-        let completed = rig
-            .hub
-            .execute(&actor(), &rig.card, command.clone())
-            .await
-            .unwrap();
-        assert_eq!(completed.state, ActionState::Settled);
-        rig.hub.store().with(|conn| {
-            conn.execute(
-                "UPDATE opencode_native_routes SET route_state='draining' WHERE session_id=?1",
-                [SESSION_ID],
-            )
-            .unwrap();
-        });
+        let hub = rig.hub.clone();
+        let card = rig.card.clone();
+        let second_command = command.clone();
+        let second =
+            tokio::spawn(async move { hub.execute(&actor(), &card, second_command).await });
+        // 首个仍被屏障住时，重复请求不得提前完成（许可内等待）。
+        tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+        assert!(!second.is_finished(), "在飞期间重复恢复不得提前回执");
         release.notify_one();
-        let result = task.await.unwrap();
+        let first_result = first.await.unwrap();
+        let second_result = second.await.unwrap();
+        assert_eq!(
+            first_result.expect("首个恢复须完成").state,
+            ActionState::Settled
+        );
+        assert_eq!(
+            second_result.expect("重复恢复须返回已完成结果").state,
+            ActionState::Settled
+        );
         assert_eq!(
             rig.hub
                 .action(DEVICE_ID, &command.action_id)
@@ -18680,10 +18839,6 @@ mod tests {
             ActionState::Settled
         );
         assert_eq!(rig.peer.non_get(), 0);
-        assert_eq!(
-            result.expect("重复恢复的资格失败须返回已完成结果").state,
-            ActionState::Settled
-        );
     }
 
     #[tokio::test]
@@ -19472,6 +19627,131 @@ mod tests {
         let result = rig.hub.execute(&actor(), &rig.card, command).await;
         assert_eq!(rig.peer.non_get(), 0);
         assert!(result.is_err(), "设备撤销后不得读到重复动作: {result:?}");
+    }
+
+    /// 回归（PR #216 actions.rs 审查）：远程派发总开关关闭时，纯本地暂停
+    /// （`set_outbox_paused{paused:true}`）仍应 Settled 并落暂停修订；同一开关下
+    /// 恢复派发（`paused:false`，非本地豁免面）必须仍被 OC_REMOTE_DISABLED 拒绝。
+    /// 证明豁免只针对本地控制、且本次执行时开关确为关闭。
+    #[tokio::test]
+    async fn local_pause_still_works_when_remote_dispatch_disabled() {
+        let rig = boot(World::new()).await;
+        claim_route(&rig);
+        let binding = current_binding(&rig).await;
+        crate::services::opencode_native::policy::set_remote_enabled(rig.hub.store(), false)
+            .unwrap();
+        rig.hub.stop_outbox();
+        assert!(
+            !crate::services::opencode_native::policy::remote_enabled(rig.hub.store()),
+            "前置：远程派发开关必须确为关闭"
+        );
+        let pause: NativeCommand = serde_json::from_value(json!({
+            "actionId": "pause_remote_disabled", "sessionId": SESSION_ID, "bindingToken": binding,
+            "operation": {"kind": "set_outbox_paused", "paused": true, "expectedRevision": 0}
+        }))
+        .unwrap();
+        let reply = rig.hub.execute(&actor(), &rig.card, pause).await.unwrap();
+        assert_eq!(
+            reply.state,
+            ActionState::Settled,
+            "开关关闭时本地暂停仍须生效"
+        );
+        assert_eq!(
+            rig.hub.store().with(|c| {
+                crate::database::dao::opencode_outbox::target_state_conn(
+                    c,
+                    SESSION_ID,
+                    &rig.project.canonicalize().unwrap().to_string_lossy(),
+                )
+                .unwrap()
+            }),
+            (1, true)
+        );
+        // 对照：恢复派发不是本地豁免面，同一开关下必须被拒且暂停状态不变。
+        let resume = resume_command("resume_remote_disabled", &binding);
+        let error = rig
+            .hub
+            .execute(&actor(), &rig.card, resume)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            error.code,
+            crate::services::opencode_native::policy::REMOTE_DISABLED
+        );
+        assert_eq!(
+            rig.hub.store().with(|c| {
+                crate::database::dao::opencode_outbox::target_state_conn(
+                    c,
+                    SESSION_ID,
+                    &rig.project.canonicalize().unwrap().to_string_lossy(),
+                )
+                .unwrap()
+            }),
+            (1, true),
+            "被拒恢复不得改变暂停状态"
+        );
+        assert_eq!(rig.peer.non_get(), 0, "本地暂停/被拒恢复不得产生原生写");
+    }
+
+    /// 回归（PR #216 actions.rs 审查）：同 ID 重复请求已通过许可外首查、并在
+    /// 等待 action permit 期间设备被撤权时，许可后重读失败不得回显首查的旧回执，
+    /// 必须按撤权后的不可见结论返回 OC_ACTION_NOT_FOUND（与
+    /// `local_outbox_revoked_device_cannot_read_duplicate_action` 的撤权后新请求
+    /// 同口径）。等待点用 poll 到 Pending 确定性建立，不靠 sleep。
+    #[tokio::test]
+    async fn duplicate_waiting_on_action_permit_returns_no_receipt_after_device_revoked() {
+        let rig = boot(World::new()).await;
+        claim_route(&rig);
+        let binding = current_binding(&rig).await;
+        let command: NativeCommand = serde_json::from_value(json!({
+            "actionId": "revoked_during_permit_wait", "sessionId": SESSION_ID, "bindingToken": binding,
+            "operation": {"kind": "set_outbox_paused", "paused": true, "expectedRevision": 0}
+        }))
+        .unwrap();
+        assert_eq!(
+            rig.hub
+                .execute(&actor(), &rig.card, command.clone())
+                .await
+                .unwrap()
+                .state,
+            ActionState::Settled,
+            "前置：首请求须已落终态行"
+        );
+        // 测试侧先持有同 ID permit：重复请求的许可后重读必然等到我们放行之后。
+        let held_permit = rig.hub.action_permit(&command.action_id).lock_owned().await;
+        use std::future::Future;
+        let (waiting_tx, waiting_rx) = tokio::sync::oneshot::channel();
+        let (resume_tx, resume_rx) = tokio::sync::oneshot::channel();
+        let hub = rig.hub.clone();
+        let card = rig.card.clone();
+        let duplicate_command = command.clone();
+        let duplicate = tokio::spawn(async move {
+            let actor = actor();
+            let future = hub.execute(&actor, &card, duplicate_command);
+            tokio::pin!(future);
+            // 首轮 poll 必为 Pending：首查已命中既有行、正等同 ID permit。
+            std::future::poll_fn(|cx| match future.as_mut().poll(cx) {
+                std::task::Poll::Pending => std::task::Poll::Ready(()),
+                std::task::Poll::Ready(result) => {
+                    panic!("重复请求在许可放行前不得完成: {result:?}")
+                }
+            })
+            .await;
+            waiting_tx.send(()).unwrap();
+            resume_rx.await.unwrap();
+            future.await
+        });
+        waiting_rx.await.unwrap();
+        // 等待期间撤权，再放行 permit：许可后重读应看到设备已无效。
+        rig.hub
+            .store()
+            .with(|conn| crate::remote::pairing::revoke_device(conn, DEVICE_ID).unwrap());
+        drop(held_permit);
+        resume_tx.send(()).unwrap();
+        let result = duplicate.await.unwrap();
+        assert_eq!(rig.peer.non_get(), 0);
+        let error = result.expect_err("撤权后等待者不得拿到首查旧回执");
+        assert_eq!(error.code, action_codes::NOT_FOUND);
     }
 
     async fn local_outbox_reserve_interruption_leaves_no_unexplained_row(trigger: &str) {
@@ -20890,9 +21170,11 @@ mod tests {
 
     const SESSION_B_ID: &str = "ses_actions_fixture_b";
     /// 显式形态夹具的**客户端** TUI pid（argv 证据与环境凭据的持有者）。
+    #[cfg(not(windows))]
     const EXPLICIT_CLIENT_PID: u32 = PID + 510;
     /// 显式形态夹具的**接收服务** pid（`/api/info` 自报；与客户端 PID 不同——
     /// R0 §4d：显式连接是「独立 TUI 客户端 → 独立服务」，两个进程）。
+    #[cfg(not(windows))]
     const EXPLICIT_SERVICE_PID: u32 = PID + 777;
 
     /// 可控进程事实：登记 pid 仅在 `alive` 为真时可读启动时间（SIGKILL 后拿不到）。
@@ -20905,6 +21187,9 @@ mod tests {
         })
     }
 
+    // `card_b`/`alive` 仅被 cfg(not(windows)) 测试读取；VerifiedRig 由
+    // boot_r2/boot_verified 在全平台统一构造（Windows 无条件用例亦经此装配），
+    // 故字段不按平台裁剪，局部 allow（与 project_b 同理）。
     struct VerifiedRig {
         _tmp: tempfile::TempDir,
         project: PathBuf,
@@ -20912,10 +21197,12 @@ mod tests {
         #[allow(dead_code)]
         project_b: PathBuf,
         card: Session,
+        #[allow(dead_code)]
         card_b: Session,
         peer: Peer,
         hub: Arc<NativeHub>,
         /// 服务进程存活开关（只影响登记 pid 的进程事实；换代后新 pid 恒可读）。
+        #[allow(dead_code)]
         alive: Arc<AtomicBool>,
         /// 多 service 冲突探针开关（确定性注入生产闸的**环境读取**，不改判定分支）。
         conflict: Arc<AtomicBool>,
@@ -21475,6 +21762,7 @@ mod tests {
 
     /// 显式连接形态（R0 §4d）：无登记文件，证据 = argv `--server`+`--session` +
     /// 进程事实 + 进程环境 `OPENCODE_PASSWORD`；pid/urls 互证规则与普通形态相同。
+    #[cfg(not(windows))]
     async fn boot_explicit(
         world: World,
         second_candidate: bool,
@@ -21483,6 +21771,7 @@ mod tests {
         boot_explicit_with_evidence(world, second_candidate, foreign_urls, false).await
     }
 
+    #[cfg(not(windows))]
     async fn boot_explicit_with_evidence(
         mut world: World,
         second_candidate: bool,
@@ -21843,11 +22132,14 @@ mod tests {
 
     /// F12 RED d 专用窗口身份（「另一扇打开同一会话的窗口」——旧代码会经新鲜回退
     /// 把它当成锁定窗口取得授权，新代码必须在解析处 fail-closed）。
+    #[cfg(not(windows))]
     const TUI_W2_PID: u32 = 62100;
+    #[cfg(not(windows))]
     const TUI_W2_STARTED_AT_MS: i64 = 1_793_291_000_000;
 
     /// 装配 echo 门 + 可变「当前新鲜 Opened」观察的 rig（F12 派发 fail-closed 用）。
     /// echo 门生产路径原样（admission → 探针回声 → ACK 终验）；探针面由假服务承担。
+    #[cfg(not(windows))]
     async fn boot_gate_armed(mut world: World) -> Rig {
         let tmp = tempfile::tempdir().expect("tempdir");
         let project = tmp.path().join("project");
@@ -23304,6 +23596,7 @@ mod tests {
     /// G3：换代感知事实对——restart 后原 pid：两态缝 = None、三形态缝 =
     /// NoSuchProcess（可证明死亡）。供「boot + restart」形态的既有用例贴合 F12/G3
     /// 判定（默认事实桩对原 pid 恒回账本 lstart，会把换代误报成 OriginalAlive）。
+    #[cfg(not(windows))]
     fn restart_aware_facts(restarted: Arc<AtomicBool>) -> FactPair {
         let two_state_restarted = Arc::clone(&restarted);
         let two_state: Arc<dyn Fn(u32) -> Option<i64> + Send + Sync> = Arc::new(move |pid: u32| {
@@ -23339,8 +23632,19 @@ mod tests {
         let rig = boot_with_fact(world, switchable_fact(Arc::clone(&mode))).await;
         claim_route(&rig);
         let binding = current_binding(&rig).await;
-        // 旧协调器夹具没有真实 Windows 逐窗绑定：产品入口只允许排队，零原生写。
+        // 旧协调器夹具没有真实 Windows 逐窗绑定：暂停目标使发送只落本地队列、零原生写
+        // （非 Windows 产品路径在无逐窗证据时走旧协调器派发，不在此冒充）。
         // 已受理行由账本接口构造；此处验证死亡证据不足时的归档屏障，不冒充实机写入。
+        rig.hub.store().with(|conn| {
+            crate::database::dao::opencode_outbox::set_paused_target_in_transaction(
+                conn,
+                SESSION_ID,
+                &rig.project.canonicalize().unwrap().to_string_lossy(),
+                true,
+                0,
+            )
+            .unwrap();
+        });
         let view = rig
             .hub
             .execute(
@@ -23600,7 +23904,18 @@ mod tests {
         let rig = boot(world).await;
         claim_route(&rig);
         let binding = current_binding(&rig).await;
-        // 无真实逐窗绑定的产品路径只能留在本地队列；归档行为用账本构造的已受理行验证。
+        // 无真实逐窗绑定的产品路径只能留在本地队列（暂停目标使发送只落本地、零原生写）；
+        // 归档行为用账本构造的已受理行验证。
+        rig.hub.store().with(|conn| {
+            crate::database::dao::opencode_outbox::set_paused_target_in_transaction(
+                conn,
+                SESSION_ID,
+                &rig.project.canonicalize().unwrap().to_string_lossy(),
+                true,
+                0,
+            )
+            .unwrap();
+        });
         let view = rig
             .hub
             .execute(
@@ -24073,7 +24388,11 @@ mod tests {
         ignore = "requires macOS OpenCode ownership or process semantics"
     )]
     async fn he_budget_exhausted_before_claim_blocks_late_dispatch_authority() {
-        let (rig, hold) = boot_g1(World::new()).await;
+        // Stop 计划要求会话忙碌（否则 StopAlreadyIdle 不走 claim/派发闸）。
+        let mut world = World::new();
+        world.busy = Some(100);
+        world.idle = None;
+        let (rig, hold) = boot_g1(world).await;
         let (view, claim) = rig
             .hub
             .view_and_claim(&rig.card, true)
@@ -24184,6 +24503,7 @@ mod tests {
     /// IB 文件库 rig：与 `he_boot_file_rig` 同构（生产同路径 `open_and_init_once`
     /// 建 WAL 文件库），busy_timeout 可调（外部锁对峙必须小于它），并可装配
     /// 派发闸 / 计时落账闸 / 写权后持锁缝 / 提交后持锁缝（返回句柄；未装配 = None）。
+    #[cfg(not(windows))]
     async fn ib_boot(
         mut world: World,
         busy_timeout: std::time::Duration,
@@ -24269,6 +24589,7 @@ mod tests {
 
     /// 外部写锁（IB 注入缝）：同文件第二连接 BEGIN IMMEDIATE + 一行写 ⇒ 持有
     /// WAL 写锁。返回连接（测试负责 ROLLBACK 释放——见小节注释）。
+    #[cfg(not(windows))]
     fn ib_grab_external_write_lock(db_path: &std::path::Path) -> rusqlite::Connection {
         let conn = rusqlite::Connection::open(db_path).expect("外部连接打开");
         conn.busy_timeout(std::time::Duration::from_secs(2))
@@ -24496,7 +24817,9 @@ mod tests {
             .expect("任务不 panic");
         let elapsed = t0.elapsed();
         let err = result.expect_err("外部持锁下 claim UPDATE 必须结构化失败");
-        assert_eq!(err.code, action_codes::STORE_FAILED, "{err:?}");
+        // claim 相关锁忙已按 claim_store_error 单独分类 OC_READ_BUSY（503 可重试），
+        // 不再折成 OC_STORE_FAILED——语义仍是「零提交、零发送、行留可重试 not_sent」。
+        assert_eq!(err.code, codes::OC_READ_BUSY, "{err:?}");
         assert_eq!(he_interrupt_posts(&rig), 0, "外部持锁 ⇒ 零迟到原生写");
         // 有界返回证明：外部锁全程未释放（ROLLBACK 在断言之后），任务仍已定案
         //（busy_timeout=4s 上界 + 余量；绝不跨锁无限等待）。

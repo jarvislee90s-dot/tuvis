@@ -1,6 +1,6 @@
 //! Windows 新建会话的**可信归属原语**：直接以真实 TUI 可执行体起一个独占控制台进程，
-//! 持实际 `Child` 句柄与创建代际（`GetProcessTimes` FILETIME），之后只认「本请求根进程
-//! 及经父链可证的后代」。**不按目录里同名进程猜、不按窗口里有输入框猜。**
+//! 持实际 `Child` 句柄与创建代际（`GetProcessTimes` FILETIME），生产定位只认本请求
+//! 直接启动的根进程。**不按目录里同名进程猜、不按窗口里有输入框猜。**
 //!
 //! # 为什么需要（取代旧的「同目录 + 进程名 + 新鲜度」锚定）
 //!
@@ -11,8 +11,8 @@
 //!
 //! - 根 = 本进程经 `CreateProcess` 直接拉起的 `opencode.exe`（`CREATE_NEW_CONSOLE`），
 //!   pid 来自 `Child::id()`，创建时刻来自**同一句柄**的 `GetProcessTimes`；
-//! - 目标 = 根自身（镜像一致）或经父链逐级可回溯到根、且创建时刻不早于父进程的后代；
-//! - 多个候选收窄不到唯一 → `Ambiguous`（拒绝发送，绝不猜）；一个都没有 → `Pending`；
+//! - 生产目标 = 镜像一致且原始 FILETIME 全等的根自身；后代不自动确认；
+//! - 无法确认根身份 → `Ambiguous` 或 `Pending`（拒绝发送，绝不猜）；
 //!   根不在/代际变了 → `RootGone`（PID 复用不认）。
 //!
 //! # 起窗形态（为什么不用 conhost/cwd `cmd /k`）
@@ -43,6 +43,7 @@ use std::path::Path;
 pub struct LaunchAnchor {
     pub root_pid: u32,
     pub root_created: u64,
+    pub root_creation_filetime: Option<u64>,
 }
 
 /// 定位到的 TUI 目标：pid + 创建代际（发包前复核用；只剩 pid 的"锚定"不成立）。
@@ -50,6 +51,7 @@ pub struct LaunchAnchor {
 pub struct TuiTarget {
     pub pid: u32,
     pub created: u64,
+    pub creation_filetime: Option<u64>,
 }
 
 /// 定位结论。`Found` 之外一律视为「**不可发包**」：调用方按失败/继续轮询处置，
@@ -176,6 +178,7 @@ pub fn pick_target(
         return LocateOutcome::Found(TuiTarget {
             pid: root.pid,
             created: root.created,
+            creation_filetime: None,
         });
     }
     let mut candidates: Vec<&ProcNode> = nodes
@@ -188,6 +191,7 @@ pub fn pick_target(
         1 => LocateOutcome::Found(TuiTarget {
             pid: candidates[0].pid,
             created: candidates[0].created,
+            creation_filetime: None,
         }),
         _ => {
             // 歧义收窄：只按「cwd 等值」过滤一次；过滤后必须仍唯一，否则 Ambiguous。
@@ -196,6 +200,7 @@ pub fn pick_target(
                 1 => LocateOutcome::Found(TuiTarget {
                     pid: candidates[0].pid,
                     created: candidates[0].created,
+                    creation_filetime: None,
                 }),
                 _ => LocateOutcome::Ambiguous,
             }
@@ -223,10 +228,9 @@ impl TrackedLaunch {
     /// 根进程仍在本代际（进程在 + 创建时刻与锚全等）。离开本函数后任何发包前
     /// 复核都必须经 `locate_tui`/本方法，不得回用缓存结论。
     pub fn root_alive(&self) -> bool {
-        match process_creation_ms(self.anchor.root_pid) {
-            Some(created) => created == self.anchor.root_created,
-            None => false,
-        }
+        self.anchor.root_creation_filetime.is_some()
+            && crate::services::opencode_native::process_creation(self.anchor.root_pid)
+                == self.anchor.root_creation_filetime
     }
 
     /// 根 pid（与锚同源）
@@ -240,6 +244,25 @@ fn filetime_ms(value: windows::Win32::Foundation::FILETIME) -> Option<u64> {
     let raw = (u64::from(value.dwHighDateTime) << 32) | u64::from(value.dwLowDateTime);
     // FILETIME 纪元 = 1601-01-01；Unix 纪元偏移 = 11644473600000 ms
     (raw / 10_000).checked_sub(11_644_473_600_000)
+}
+
+#[cfg(windows)]
+fn child_creation_filetime(child: &std::process::Child) -> Option<u64> {
+    use std::os::windows::io::AsRawHandle;
+    use windows::Win32::Foundation::{FILETIME, HANDLE};
+    use windows::Win32::System::Threading::GetProcessTimes;
+    let (mut creation, mut exit, mut kernel, mut user) = (
+        FILETIME::default(),
+        FILETIME::default(),
+        FILETIME::default(),
+        FILETIME::default(),
+    );
+    let handle = HANDLE(child.as_raw_handle());
+    unsafe { GetProcessTimes(handle, &mut creation, &mut exit, &mut kernel, &mut user) }.ok()?;
+    if exit.dwHighDateTime != 0 || exit.dwLowDateTime != 0 {
+        return None;
+    }
+    Some((u64::from(creation.dwHighDateTime) << 32) | u64::from(creation.dwLowDateTime))
 }
 
 /// 直接读取某 pid 的创建时刻（Unix 毫秒）。进程已退出/不可查询 → `None`
@@ -309,11 +332,25 @@ pub fn spawn_tui_console(
     args: &[String],
     cwd: &str,
 ) -> Result<TrackedLaunch, String> {
+    spawn_tui_console_with_password(program, args, cwd, None)
+}
+
+/// 直接起窗并仅向子进程环境传递服务密码。
+#[cfg(windows)]
+pub fn spawn_tui_console_with_password(
+    program: &Path,
+    args: &[String],
+    cwd: &str,
+    password: Option<&str>,
+) -> Result<TrackedLaunch, String> {
     use std::os::windows::process::CommandExt;
     /// CREATE_NEW_CONSOLE：新控制台窗（TUI 的宿主），与既有 conhost 回退同值。
     const CREATE_NEW_CONSOLE: u32 = 0x0000_0010;
     let mut cmd = std::process::Command::new(program);
     cmd.args(args);
+    if let Some(password) = password {
+        cmd.env("OPENCODE_PASSWORD", password);
+    }
     cmd.env("DISABLE_AUTOUPDATER", "1");
     // 与 create 既有环境红线同源：新建会话不得继承启动者的 Claude 会话管道变量
     for (key, _) in std::env::vars_os() {
@@ -332,14 +369,9 @@ pub fn spawn_tui_console(
     }
     cmd.creation_flags(CREATE_NEW_CONSOLE);
     let child = super::detached::spawn_detached(&mut cmd, super::detached::ConsoleMode::OwnConsole)
-        .map_err(|error| {
-            format!(
-                "LAUNCH_SPAWN_FAIL: 终端启动失败（{}）：{error}",
-                program.display()
-            )
-        })?;
+        .map_err(|_| "LAUNCH_SPAWN_FAIL: 终端启动失败".to_string())?;
     let root_pid = child.id();
-    let Some(root_created) = process_creation_ms(root_pid) else {
+    let Some(root_creation_filetime) = child_creation_filetime(&child) else {
         let mut child = child;
         let _ = child.kill();
         return Err(format!(
@@ -349,7 +381,8 @@ pub fn spawn_tui_console(
     Ok(TrackedLaunch {
         anchor: LaunchAnchor {
             root_pid,
-            root_created,
+            root_created: (root_creation_filetime / 10_000).saturating_sub(11_644_473_600_000),
+            root_creation_filetime: Some(root_creation_filetime),
         },
         child,
     })
@@ -424,22 +457,47 @@ pub fn tighten_found(
         Some(exact) => LocateOutcome::Found(TuiTarget {
             pid: candidate_pid,
             created: exact,
+            creation_filetime: None,
         }),
     }
 }
 
-/// 生产定位：snapshot → 纯核判据 → **精确代际收紧**。每次调用都是新快照，
-/// **不复用上一轮结论**。
-///
-/// 纯核只拿到 sysinfo 的整秒 `start_time`（非根后代），而整秒值不足以在发包前
-/// 证明「还是同一个进程」——同路径进程可在 1s 内复用 PID。故 `Found` 一律换成
-/// `GetProcessTimes` 的 OS 精确创建时刻（见 [`tighten_found`]）。
+/// 生产定位：只接受镜像匹配的直接根进程，并核对原始 FILETIME。
+/// 后代的父链只有整秒时间证据，不足以排除 PID 复用，因此不自动确认。
+/// 每次调用重新取快照，不复用上一轮结论。
 #[cfg(windows)]
 pub fn locate_tui(anchor: &LaunchAnchor, scope: &LaunchScope<'_>) -> LocateOutcome {
+    let Some(root_filetime) = anchor.root_creation_filetime else {
+        return LocateOutcome::RootGone;
+    };
+    if crate::services::opencode_native::process_creation(anchor.root_pid) != Some(root_filetime) {
+        return LocateOutcome::RootGone;
+    }
     let nodes = snapshot_processes(anchor);
     match pick_target(&nodes, anchor, scope) {
         LocateOutcome::Found(candidate) => {
-            tighten_found(candidate.pid, process_creation_ms(candidate.pid), anchor)
+            // 后代的父链目前只有整秒时间证据，不能证明 PID 未被复用。
+            if candidate.pid != anchor.root_pid {
+                return LocateOutcome::Ambiguous;
+            }
+            let Some(filetime) = crate::services::opencode_native::process_creation(candidate.pid)
+            else {
+                return LocateOutcome::Pending;
+            };
+            if filetime != root_filetime {
+                return LocateOutcome::RootGone;
+            }
+            let created = (filetime / 10_000).saturating_sub(11_644_473_600_000);
+            if crate::services::opencode_native::process_creation(anchor.root_pid)
+                != Some(root_filetime)
+            {
+                return LocateOutcome::RootGone;
+            }
+            LocateOutcome::Found(TuiTarget {
+                pid: candidate.pid,
+                created,
+                creation_filetime: Some(filetime),
+            })
         }
         other => other,
     }
@@ -449,12 +507,18 @@ pub fn locate_tui(anchor: &LaunchAnchor, scope: &LaunchScope<'_>) -> LocateOutco
 /// 与已锚定目标 (pid, 精确 created) 完全一致。任一不成立即不可发包。
 #[cfg(windows)]
 pub fn confirm_target(anchor: &LaunchAnchor, target: &TuiTarget, scope: &LaunchScope<'_>) -> bool {
-    if process_creation_ms(anchor.root_pid) != Some(anchor.root_created) {
+    if anchor.root_creation_filetime.is_none()
+        || target.creation_filetime.is_none()
+        || crate::services::opencode_native::process_creation(anchor.root_pid)
+            != anchor.root_creation_filetime
+    {
         return false;
     }
     match locate_tui(anchor, scope) {
         LocateOutcome::Found(current) => {
-            current.pid == target.pid && current.created == target.created
+            current.pid == target.pid
+                && current.created == target.created
+                && current.creation_filetime == target.creation_filetime
         }
         _ => false,
     }
@@ -485,6 +549,7 @@ mod tests {
         LaunchAnchor {
             root_pid: pid,
             root_created: created,
+            root_creation_filetime: None,
         }
     }
 
@@ -517,7 +582,8 @@ mod tests {
             ),
             LocateOutcome::Found(TuiTarget {
                 pid: 100,
-                created: 5_000
+                created: 5_000,
+                creation_filetime: None,
             })
         );
     }
@@ -543,7 +609,8 @@ mod tests {
             ),
             LocateOutcome::Found(TuiTarget {
                 pid: 200,
-                created: 5_400
+                created: 5_400,
+                creation_filetime: None,
             })
         );
     }
@@ -571,7 +638,8 @@ mod tests {
             ),
             LocateOutcome::Found(TuiTarget {
                 pid: 300,
-                created: 5_600
+                created: 5_600,
+                creation_filetime: None,
             })
         );
     }
@@ -605,7 +673,8 @@ mod tests {
             ),
             LocateOutcome::Found(TuiTarget {
                 pid: 100,
-                created: 5_000
+                created: 5_000,
+                creation_filetime: None,
             })
         );
     }
@@ -680,7 +749,8 @@ mod tests {
             ),
             LocateOutcome::Found(TuiTarget {
                 pid: 300,
-                created: 5_600
+                created: 5_600,
+                creation_filetime: None,
             })
         );
     }
@@ -774,7 +844,8 @@ mod tests {
             pick_target(&nodes, &anchor(100, 10_900), &scope(&program, r"C:\p")),
             LocateOutcome::Found(TuiTarget {
                 pid: 200,
-                created: 10_000
+                created: 10_000,
+                creation_filetime: None,
             })
         );
     }
@@ -816,7 +887,8 @@ mod tests {
             tighten_found(200, Some(5_432), &anchor(100, 5_000)),
             LocateOutcome::Found(TuiTarget {
                 pid: 200,
-                created: 5_432
+                created: 5_432,
+                creation_filetime: None,
             })
         );
     }

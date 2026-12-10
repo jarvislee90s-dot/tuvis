@@ -68,6 +68,7 @@ const nativeSessionId = "ses_native_alpha";
 interface Routes {
   openCodePolicy?: () => Response | Promise<Response>;
   nativeCreate?: (url: string, init?: RequestInit) => Response | Promise<Response>;
+  requestStatus?: (url: string, init?: RequestInit) => Response | Promise<Response>;
   projects?: CreateProjectView[];
   projectsStatus?: number;
   /** POST /session-create 的 200 回执 */
@@ -112,12 +113,21 @@ function installFetch() {
     if (url.startsWith(nativeCreatePath) && routes.nativeCreate) {
       return routes.nativeCreate(url, init);
     }
+    if (url.startsWith("/m/api/v1/session-create/request-status")) {
+      return routes.requestStatus?.(url, init) ?? new Response(null, { status: 404 });
+    }
     if (url.includes("/session-create/status")) {
       if (routes.statusReject) throw new TypeError("network down");
       if (routes.statusStatus) {
         return new Response(JSON.stringify({ error: "no_task" }), { status: routes.statusStatus });
       }
-      return new Response(JSON.stringify(routes.status), { status: 200 });
+      const requestId = new URL(url, "http://localhost").searchParams.get("requestId");
+      return new Response(
+        JSON.stringify({ ...routes.status, ...(requestId ? { requestId } : {}) }),
+        {
+          status: 200,
+        }
+      );
     }
     if (url.includes("/session-create")) {
       if (routes.createReject) throw new TypeError("network down");
@@ -195,6 +205,7 @@ afterEach(() => {
   vi.useRealTimers();
   vi.unstubAllGlobals();
   localStorage.removeItem(nativeRequestKey);
+  localStorage.removeItem("tuvis.opencode.terminalCreatePending");
   sessionStorage.clear();
 });
 
@@ -373,8 +384,15 @@ describe("CreateSessionSheet OpenCode 原生创建", () => {
     expect(onOpenSession).not.toHaveBeenCalled();
   });
 
-  it("Windows OpenCode 共享创建：等真实 SID 上板后才跳转（起窗成功不提前导航）", async () => {
+  it("Windows OpenCode 共享创建：等真实 SID 和精确窗口上板后才跳转", async () => {
     routes.openCodePolicy = windowsLegacyPolicy();
+    routes.requestStatus = (url) =>
+      Response.json({
+        requestId: new URL(url, "http://localhost").searchParams.get("requestId"),
+        status: "confirmed",
+        sessionId: nativeSessionId,
+        windowIdentity: "window-exact",
+      });
     routes.status = {
       phase: "waiting_materialize",
       detail: null,
@@ -416,7 +434,18 @@ describe("CreateSessionSheet OpenCode 原生创建", () => {
       <CreateSessionSheet
         enabledTools={new Set(["opencode"])}
         installedTools={new Set(["opencode"])}
-        boardSessions={[boardSession({ id: nativeSessionId, agentType: "opencode" })]}
+        boardSessions={[
+          boardSession({
+            id: nativeSessionId,
+            agentType: "opencode",
+            windowIdentity: "window-sibling",
+          }),
+          boardSession({
+            id: nativeSessionId,
+            agentType: "opencode",
+            windowIdentity: "window-exact",
+          }),
+        ]}
         onClose={vi.fn()}
         onOpenSession={onOpenSession}
       />
@@ -426,7 +455,97 @@ describe("CreateSessionSheet OpenCode 原生创建", () => {
     expect(onOpenSession.mock.calls[0][0]).toMatchObject({
       id: nativeSessionId,
       agentType: "opencode",
+      windowIdentity: "window-exact",
     });
+  });
+
+  it("Windows OpenCode 409 结果未知显示核对入口，不能冒充普通冲突", async () => {
+    routes.openCodePolicy = windowsLegacyPolicy();
+    routes.createStatus = 409;
+    routes.createBody = { reasonCode: "opencode_window_delivery_unknown" };
+    installFetch();
+    await prepareSubmit();
+    fireEvent.click(screen.getByTestId("create-submit"));
+    await advance(0);
+
+    expect(screen.getByTestId("create-error")).toHaveTextContent("结果未知");
+    expect(screen.getByTestId("create-error")).not.toHaveTextContent("已有创建任务进行中");
+    fireEvent.click(screen.getByRole("button", { name: /核对/ }));
+    await advance(0);
+    expect(createPosts()).toHaveLength(1);
+  });
+
+  it.each(["unknown", "not_started", "confirmed"] as const)(
+    "Windows 创建回执丢失后只读核对 %s，不自动重新提交",
+    async (status) => {
+      routes.openCodePolicy = windowsLegacyPolicy();
+      routes.createReject = true;
+      routes.requestStatus = (url) =>
+        Response.json({
+          requestId: new URL(url, "http://localhost").searchParams.get("requestId"),
+          status,
+          ...(status === "confirmed"
+            ? { sessionId: nativeSessionId, windowIdentity: "window-1" }
+            : {}),
+        });
+      installFetch();
+      await prepareSubmit();
+      fireEvent.click(screen.getByTestId("create-submit"));
+      await advance(0);
+      const originalId = createBody(0).requestId;
+      fireEvent.click(screen.getByRole("button", { name: /核对/ }));
+      await advance(0);
+      const reads = fetchMock.mock.calls.filter(
+        ([url, init]) =>
+          String(url).startsWith("/m/api/v1/session-create/request-status?") &&
+          (init?.method ?? "GET") === "GET"
+      );
+      expect(reads).toHaveLength(1);
+      const url = new URL(String(reads[0][0]), "http://localhost");
+      expect([...url.searchParams.entries()]).toEqual([["requestId", originalId]]);
+      expect(createPosts()).toHaveLength(1);
+      if (status === "unknown") {
+        expect(screen.getByTestId("create-error")).toHaveTextContent("未知");
+        expect(screen.queryByRole("button", { name: /新建请求/ })).toBeNull();
+      } else if (status === "not_started") {
+        routes.createReject = false;
+        fireEvent.click(screen.getByRole("button", { name: /新建请求/ }));
+        await advance(0);
+        expect(createPosts()).toHaveLength(1);
+        fireEvent.click(screen.getByTestId("create-submit"));
+        await advance(0);
+        expect(createBody(1).requestId).not.toBe(originalId);
+      } else {
+        expect(screen.getByRole("button", { name: "查看会话" })).toBeInTheDocument();
+      }
+    }
+  );
+
+  it("Windows OpenCode 创建回执丢失后只能只读核对，不能再次 POST", async () => {
+    routes.openCodePolicy = windowsLegacyPolicy();
+    routes.createReject = true;
+    installFetch();
+    await prepareSubmit();
+    fireEvent.click(screen.getByTestId("create-submit"));
+    await advance(0);
+
+    expect(createPosts()).toHaveLength(1);
+    expect(screen.getByTestId("create-error")).toHaveTextContent("结果未知");
+    const verify = screen.getByRole("button", { name: /核对/ });
+    fireEvent.click(verify);
+    await advance(0);
+    expect(createPosts()).toHaveLength(1);
+    expect(
+      fetchMock.mock.calls.some(([url, init]) => {
+        const parsed = new URL(String(url), "http://localhost");
+        return (
+          (init?.method ?? "GET") === "GET" &&
+          parsed.pathname === "/m/api/v1/session-create/request-status" &&
+          [...parsed.searchParams.keys()].join(",") === "requestId" &&
+          parsed.searchParams.get("requestId") === createBody(0).requestId
+        );
+      })
+    ).toBe(true);
   });
 
   it("Windows OpenCode 共享创建：显式首句在提交失败后仍保留可见输入，可原样重试", async () => {
@@ -460,7 +579,7 @@ describe("CreateSessionSheet OpenCode 原生创建", () => {
     expect(screen.queryByText("已请求打开 OpenCode 窗口")).toBeNull();
   });
 
-  it("Windows 窗口起窗同一目录复用 requestId，改目录后换新 requestId", async () => {
+  it("Windows 取消跟踪后同目录只读核对，其他目录可单独创建", async () => {
     routes.openCodePolicy = () =>
       Response.json({
         policy: "native_only",
@@ -475,25 +594,26 @@ describe("CreateSessionSheet OpenCode 原生创建", () => {
     const first = createBody(0).requestId as string;
     expect(first).toMatch(/^[a-f0-9]{32}$/);
 
-    // 取消跟踪回表单后同目录重提：同窗目标稳定，复用同一 requestId
+    // 取消跟踪后原请求仍未知，同目录不得再次 POST。
     fireEvent.click(screen.getByTestId("create-cancel"));
     fireEvent.click(screen.getByTestId("create-submit"));
     await advance(0);
-    expect(createBody(1).requestId).toBe(first);
+    expect(createPosts()).toHaveLength(1);
+    expect(screen.getByRole("button", { name: /核对/ })).toBeInTheDocument();
 
     // 改目录 → 新窗目标，换新 requestId
-    fireEvent.click(screen.getByTestId("create-cancel"));
+
     fireEvent.change(screen.getByTestId("create-manual-input"), {
       target: { value: "/projects/beta" },
     });
     fireEvent.click(screen.getByTestId("create-submit"));
     await advance(0);
-    const third = createBody(2).requestId as string;
-    expect(third).toMatch(/^[a-f0-9]{32}$/);
-    expect(third).not.toBe(first);
+    const second = createBody(1).requestId as string;
+    expect(second).toMatch(/^[a-f0-9]{32}$/);
+    expect(second).not.toBe(first);
   });
 
-  it("Windows 窗口起窗卸载重挂后同目录仍复用 requestId，避免重复起窗计数", async () => {
+  it("Windows 窗口起窗卸载重挂后只核对原 requestId，不重复 POST", async () => {
     routes.openCodePolicy = () =>
       Response.json({
         policy: "native_only",
@@ -509,14 +629,25 @@ describe("CreateSessionSheet OpenCode 原生创建", () => {
     expect(first).toMatch(/^[a-f0-9]{32}$/);
     sheet.unmount();
 
-    // 重挂（如页面刷新）后同一目录再提交：复用同一 requestId
+    // 重挂后恢复原请求，用户只能只读核对，不能再 POST。
+    routes.requestStatus = (url) =>
+      Response.json({
+        requestId: new URL(url, "http://localhost").searchParams.get("requestId"),
+        status: "unknown",
+      });
     await prepareSubmit();
-    fireEvent.click(screen.getByTestId("create-submit"));
     await advance(0);
-    expect(createBody(1).requestId).toBe(first);
+    fireEvent.click(screen.getByRole("button", { name: /核对/ }));
+    await advance(0);
+    expect(createPosts()).toHaveLength(1);
+    expect(
+      fetchMock.mock.calls.some(
+        ([url]) => String(url) === `/m/api/v1/session-create/request-status?requestId=${first}`
+      )
+    ).toBe(true);
   });
 
-  it("Windows 窗口起窗按目录记 requestId：A 结果未知 → 提交 B → 回到 A 仍复用 A 的 ID", async () => {
+  it("Windows 窗口起窗 A 未知后创建 B，回到 A 只核对原 ID", async () => {
     routes.openCodePolicy = () =>
       Response.json({
         policy: "native_only",
@@ -544,14 +675,16 @@ describe("CreateSessionSheet OpenCode 原生创建", () => {
     expect(idB).toMatch(/^[a-f0-9]{32}$/);
     expect(idB).not.toBe(idA);
 
-    // 回到 A 目录重提：必须复用 A 的 requestId（服务端按 ID 去重，不再起窗）。
+    // 回到 A 只能核对原 ID，不能第三次 POST。
     fireEvent.click(screen.getByTestId("create-cancel"));
     fireEvent.change(screen.getByTestId("create-manual-input"), {
       target: { value: nativeDirectory },
     });
     fireEvent.click(screen.getByTestId("create-submit"));
     await advance(0);
-    expect(createBody(2).requestId).toBe(idA);
+    expect(createPosts()).toHaveLength(2);
+    expect(screen.getByRole("button", { name: /核对/ })).toBeInTheDocument();
+    expect(localStorage.getItem("tuvis.opencode.terminalCreatePending")).toContain(idA);
   });
 
   it("Windows 窗口起窗 localStorage 写失败：零创建 POST、保留已填输入并显示可见失败", async () => {
@@ -625,7 +758,7 @@ describe("CreateSessionSheet OpenCode 原生创建", () => {
     expect(second).not.toBe(first);
   });
 
-  it("Windows 窗口起窗 failed 缺 retryableBeforeLaunch：保留原 ID，回表同目录再提仍复用", async () => {
+  it("Windows 起窗失败但未证明未起窗时保留原 ID 且不再次 POST", async () => {
     routes.openCodePolicy = () =>
       Response.json({
         policy: "native_only",
@@ -633,7 +766,7 @@ describe("CreateSessionSheet OpenCode 原生创建", () => {
         createRoute: "legacy",
       });
     // 失败但后端未证明「起窗前失败」：结果仍可能已起窗，必须保留原 ID 供核对，
-    // 同目录重提只能复用这一条（服务端按 ID 去重，不重新起窗）。
+    // 同目录只能只读核对，不能再提交。
     routes.status = {
       phase: "failed",
       detail: "无法确认是否已起窗",
@@ -650,7 +783,9 @@ describe("CreateSessionSheet OpenCode 原生创建", () => {
     fireEvent.click(screen.getByTestId("create-retry"));
     fireEvent.click(screen.getByTestId("create-submit"));
     await advance(0);
-    expect(createBody(1).requestId).toBe(first);
+    expect(createPosts()).toHaveLength(1);
+    expect(localStorage.getItem("tuvis.opencode.terminalCreatePending")).toContain(first);
+    expect(screen.getByRole("button", { name: /核对/ })).toBeInTheDocument();
   });
 
   function createPosts() {
@@ -660,6 +795,123 @@ describe("CreateSessionSheet OpenCode 原生创建", () => {
         (url === "/m/api/v1/session-create" || String(url).startsWith(nativeCreatePath))
     );
   }
+
+  function requestStatusCalls(): string[] {
+    return fetchMock.mock.calls
+      .filter(([url]) => String(url).startsWith("/m/api/v1/session-create/request-status"))
+      .map(([url]) => String(url));
+  }
+
+  function seedPending(map: Record<string, string>) {
+    localStorage.setItem("tuvis.opencode.terminalCreatePending", JSON.stringify(map));
+  }
+
+  /** 手填切到候选（经手填开关关闭）：在途 A 核对必须被取消，B 能自动核对，
+   *  旧 A 迟到真值不得污染 B，零额外 POST。 */
+  it("手填切回候选目录：取消 A 在途核对、B 能核对、迟到 A 不污染 B 且零额外 POST", async () => {
+    const a = "E:\\proj\\alpha";
+    const b = "E:\\proj\\beta";
+    seedPending({ [a]: "a".repeat(32), [b]: "b".repeat(32) });
+    routes.projects = [project({ path: a }), project({ path: b })];
+    const pendingA = Promise.withResolvers<Response>();
+    const pendingB = Promise.withResolvers<Response>();
+    const signals = new Map<string, AbortSignal | undefined>();
+    routes.requestStatus = (url, init) => {
+      const id = new URL(url, "http://localhost").searchParams.get("requestId") ?? "";
+      signals.set(id, init?.signal ?? undefined);
+      if (id === "a".repeat(32)) return pendingA.promise;
+      if (id === "b".repeat(32)) return pendingB.promise;
+      return new Response(null, { status: 404 });
+    };
+    installFetch();
+    renderNativeSheet();
+    await advance(0);
+    fireEvent.click(screen.getByTestId("create-tool-opencode"));
+    fireEvent.click(screen.getByTestId("create-manual-toggle"));
+    fireEvent.change(screen.getByTestId("create-manual-input"), { target: { value: a } });
+    await advance(350);
+    expect(requestStatusCalls()).toHaveLength(1);
+    expect(signals.get("a".repeat(32))?.aborted).toBe(false);
+
+    // 关掉手填 → 实际目标变化：A 的在途核对必须被取消（旧 GET 不得继续占锁）。
+    fireEvent.click(screen.getByTestId("create-manual-toggle"));
+    expect(signals.get("a".repeat(32))?.aborted).toBe(true);
+
+    // 选候选 B：B 自己的核对必须能发出去（早退闸不能吞掉新请求）。
+    fireEvent.click(screen.getByTestId("create-project-1"));
+    await advance(350);
+    expect(requestStatusCalls().some((url) => url.includes("b".repeat(32)))).toBe(true);
+
+    // A 迟到「已确认」不得把 B 的核对卡改写成 A 的确认。
+    pendingA.resolve(
+      Response.json({
+        requestId: "a".repeat(32),
+        status: "confirmed",
+        sessionId: "ses-A",
+        windowIdentity: "win-A",
+      })
+    );
+    await advance(0);
+    expect(screen.getByTestId("create-request-verify").textContent).toContain("b".repeat(32));
+    expect(screen.queryByTestId("create-view-session")).toBeNull();
+
+    pendingB.resolve(Response.json({ requestId: "b".repeat(32), status: "unknown", detail: null }));
+    await advance(0);
+    expect(screen.getByTestId("create-error").textContent).toContain("结果未知");
+    expect(screen.getByTestId("create-stop-checking")).toBeInTheDocument();
+    expect(createPosts()).toHaveLength(0);
+    // 两个目录的原 ID 都留在本机：迟到 A 的确认不得替 B 或 A 清记录。
+    const stored = JSON.parse(localStorage.getItem("tuvis.opencode.terminalCreatePending")!);
+    expect(stored[a]).toBe("a".repeat(32));
+    expect(stored[b]).toBe("b".repeat(32));
+  });
+
+  /** 候选切候选：A 在途时切 B，A 的迟到真值不得覆盖 B；B 的核对能发出。 */
+  it("候选 A→B：取消 A 在途核对、B 能核对、旧 GET 迟到不污染 B 且零额外 POST", async () => {
+    const a = "E:\\proj\\alpha";
+    const b = "E:\\proj\\beta";
+    seedPending({ [a]: "a".repeat(32), [b]: "b".repeat(32) });
+    routes.projects = [project({ path: a }), project({ path: b })];
+    const pendingA = Promise.withResolvers<Response>();
+    const pendingB = Promise.withResolvers<Response>();
+    const signals = new Map<string, AbortSignal | undefined>();
+    routes.requestStatus = (url, init) => {
+      const id = new URL(url, "http://localhost").searchParams.get("requestId") ?? "";
+      signals.set(id, init?.signal ?? undefined);
+      if (id === "a".repeat(32)) return pendingA.promise;
+      if (id === "b".repeat(32)) return pendingB.promise;
+      return new Response(null, { status: 404 });
+    };
+    installFetch();
+    renderNativeSheet();
+    await advance(0);
+    fireEvent.click(screen.getByTestId("create-tool-opencode"));
+    fireEvent.click(screen.getByTestId("create-project-0"));
+    await advance(350);
+    expect(requestStatusCalls()).toHaveLength(1);
+
+    fireEvent.click(screen.getByTestId("create-project-1"));
+    expect(signals.get("a".repeat(32))?.aborted).toBe(true);
+    await advance(350);
+    expect(requestStatusCalls().some((url) => url.includes("b".repeat(32)))).toBe(true);
+
+    pendingA.resolve(
+      Response.json({
+        requestId: "a".repeat(32),
+        status: "confirmed",
+        sessionId: "ses-A",
+        windowIdentity: "win-A",
+      })
+    );
+    await advance(0);
+    expect(screen.getByTestId("create-request-verify").textContent).toContain("b".repeat(32));
+    expect(screen.queryByTestId("create-view-session")).toBeNull();
+
+    pendingB.resolve(Response.json({ requestId: "b".repeat(32), status: "unknown", detail: null }));
+    await advance(0);
+    expect(screen.getByTestId("create-error").textContent).toContain("结果未知");
+    expect(createPosts()).toHaveLength(0);
+  });
 
   it("旧表单在等待策略时卸载，策略返回后不提交创建", async () => {
     const pending = Promise.withResolvers<Response>();

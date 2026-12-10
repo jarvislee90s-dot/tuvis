@@ -564,6 +564,11 @@ pub fn run() {
         commands::usage_v2::usage_pricing_catalog,
         commands::usage_v2::usage_costs,
         commands::usage_v2::usage_cost_export_csv,
+        // 2026-12-09 用量看板四维 Task 3：分组趋势 / 分组费用（只读账本）
+        commands::usage_v2::usage_grouped_trend,
+        commands::usage_v2::usage_grouped_costs,
+        // 2026-12-09 增量 Task 4：费用时序投影（只读账本）
+        commands::usage_v2::usage_cost_trend,
         // Task 6：供应商别名 / 渠道选项 / 手动覆盖价
         commands::usage_v2::usage_provider_aliases_get,
         commands::usage_v2::usage_provider_alias_upsert,

@@ -454,7 +454,9 @@ impl HttpServeControl {
         true
     }
 
+    // 当前无调用方（现行装配走 spawn_setup）：保留给 HTTP 装配夹具按测试句柄登记；局部 allow。
     #[cfg(any(test, feature = "opencode-coordinator-tests"))]
+    #[allow(dead_code)]
     pub(super) fn attach_setup(&self, handle: tokio::task::JoinHandle<()>) {
         *self.setup.lock().unwrap_or_else(|e| e.into_inner()) = SetupState::Running(handle);
     }

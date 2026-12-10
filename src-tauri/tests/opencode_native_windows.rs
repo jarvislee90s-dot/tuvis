@@ -78,6 +78,7 @@ struct Fixture {
     app: axum::Router,
     ordinary_scans: Arc<AtomicUsize>,
     fresh_scans: Arc<AtomicUsize>,
+    resume_spawns: Arc<AtomicUsize>,
 }
 
 impl Fixture {
@@ -169,6 +170,8 @@ impl Fixture {
             None,
         );
 
+        let resume_spawns = Arc::new(AtomicUsize::new(0));
+        let resume_spawns_counter = Arc::clone(&resume_spawns);
         let state = Arc::new(RemoteState {
             dsh_control: multi_agents_manager_lib::services::dsh_control::disabled_arc(),
             dsh_auto_adapt_source: Arc::new(|| true),
@@ -265,9 +268,12 @@ impl Fixture {
             rate_bucket_channels_source: Box::new(Vec::new),
             home_source: Box::new(|| None),
             injector: Arc::new(RealInjector),
-            resume_spawner: Arc::new(|_: &multi_agents_manager_lib::inject::resume::SpawnSpec| {
-                Ok(())
-            }),
+            resume_spawner: Arc::new(
+                move |_: &multi_agents_manager_lib::inject::resume::SpawnSpec| {
+                    resume_spawns_counter.fetch_add(1, Ordering::SeqCst);
+                    Ok(())
+                },
+            ),
             create_hub: Arc::new(CreateTaskHub::stub()),
             archive_source: Box::new(Vec::new),
             archive_delete: Arc::new(|_: Option<&str>| 0usize),
@@ -286,6 +292,7 @@ impl Fixture {
             app,
             ordinary_scans,
             fresh_scans,
+            resume_spawns,
         }
     }
 
@@ -394,6 +401,35 @@ fn action_body(session_id: &str, action_id: &str) -> String {
         }
     })
     .to_string()
+}
+
+#[tokio::test]
+async fn history_status_unknown_attempt_is_not_found_without_spawn_or_audit() {
+    let f = Fixture::new(|dir| vec![opencode_session(OPENCODE_SESSION, dir)]);
+    let uri = format!(
+        "/m/api/v1/session-open/status?sessionId={OPENCODE_SESSION}&restoreAttemptId=0123456789abcdef0123456789abcdef"
+    );
+    let before_audit = f.count_rows("write_audit");
+    let (status, body) = call(&f.app, request("GET", &uri, Some(COOKIE), None)).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_eq!(json(&body)["error"], "not_found");
+    assert_eq!(f.resume_spawns.load(Ordering::SeqCst), 0);
+    assert_eq!(f.ordinary_scans(), 0);
+    assert_eq!(f.fresh_scans(), 0);
+    assert_eq!(f.count_rows("write_audit"), before_audit);
+}
+
+#[tokio::test]
+async fn history_status_requires_paired_device_without_spawn_or_audit() {
+    let f = Fixture::new(|dir| vec![opencode_session(OPENCODE_SESSION, dir)]);
+    let uri = format!(
+        "/m/api/v1/session-open/status?sessionId={OPENCODE_SESSION}&restoreAttemptId=0123456789abcdef0123456789abcdef"
+    );
+    let before_audit = f.count_rows("write_audit");
+    let (status, _) = call(&f.app, request("GET", &uri, None, None)).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(f.resume_spawns.load(Ordering::SeqCst), 0);
+    assert_eq!(f.count_rows("write_audit"), before_audit);
 }
 
 // ============================================================

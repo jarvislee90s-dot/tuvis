@@ -858,6 +858,8 @@ type ServerTask = tauri::async_runtime::JoinHandle<()>;
 /// 结果（成功/失败/取消必答），启动方在发布成功与调用者状态前等待它。
 #[derive(Clone, Copy)]
 pub(crate) struct LanIntent {
+    /// LAN 意图代：仅 Windows 在 bind/发布/回执链上按代核对；其它平台无读取方。
+    #[cfg(windows)]
     revision: u64,
     on: bool,
 }
@@ -2077,7 +2079,7 @@ pub(crate) fn handle_is_ready(h: &ServerHandleSlot) -> bool {
                 // 测试夹具沿用旧语义（bind 成功即可报就绪）；生产只认同代相等。
                 #[cfg(test)]
                 {
-                    return reserved == 0 || bound != 0;
+                    reserved == 0 || bound != 0
                 }
                 #[cfg(not(test))]
                 {
@@ -2856,7 +2858,7 @@ pub(crate) async fn run_server_task_with_revision(
     #[cfg(windows)]
     serve_control.spawn_setup(setup_future);
     #[cfg(not(windows))]
-    let _ = tokio::spawn(setup_future);
+    drop(tokio::spawn(setup_future));
     #[cfg(windows)]
     let result = server::serve_on(
         listener,
@@ -2868,8 +2870,6 @@ pub(crate) async fn run_server_task_with_revision(
     let result = server::serve_on(listener, server::router_with_static(state)).await;
     #[cfg(windows)]
     let stopping = serve_control.shutdown_requested();
-    #[cfg(not(windows))]
-    let stopping = false;
     // 控制面留在注册表中，直到同代 DrainWork 确认排空和清理完成。
     log::error!("远程服务器退出: {result:?}");
     #[cfg(not(windows))]
@@ -2957,7 +2957,11 @@ static LISTENER_ADMISSION_WAITERS: std::sync::atomic::AtomicUsize =
 
 /// 仅测试：一次性扣住「失败登记」的 admission 持锁方，验证启动方确实被同一把锁
 /// 挡在预留之前。生产路径不编译本结构。
+// #[allow(dead_code)]：本结构已由 pass_listener_admission_hold_for_tests 接入生产
+// 失败登记钩子（pass 为其消费点），new/wait_for_reached/release 与 arm/waiters
+// 观察面供 coordinator-tests 用例装配，当前无在册调用点，故仅局部放行。
 #[cfg(all(windows, any(test, feature = "opencode-coordinator-tests")))]
+#[allow(dead_code)]
 pub(crate) struct ListenerAdmissionHold {
     armed: std::sync::atomic::AtomicBool,
     reached: tokio::sync::Notify,
@@ -2967,6 +2971,7 @@ pub(crate) struct ListenerAdmissionHold {
 }
 
 #[cfg(all(windows, any(test, feature = "opencode-coordinator-tests")))]
+#[allow(dead_code)]
 impl ListenerAdmissionHold {
     pub(crate) fn new() -> Arc<Self> {
         let (release_tx, release_rx) = std::sync::mpsc::channel();
@@ -3026,6 +3031,7 @@ static LISTENER_ADMISSION_HOLD: Lazy<Mutex<Option<Arc<ListenerAdmissionHold>>>> 
     Lazy::new(|| Mutex::new(None));
 
 #[cfg(all(windows, any(test, feature = "opencode-coordinator-tests")))]
+#[allow(dead_code)]
 pub(crate) fn arm_listener_admission_hold_for_tests(hold: Arc<ListenerAdmissionHold>) {
     *LISTENER_ADMISSION_HOLD
         .lock()
@@ -3033,6 +3039,7 @@ pub(crate) fn arm_listener_admission_hold_for_tests(hold: Arc<ListenerAdmissionH
 }
 
 #[cfg(all(windows, any(test, feature = "opencode-coordinator-tests")))]
+#[allow(dead_code)]
 pub(crate) fn listener_admission_waiters_for_tests() -> usize {
     LISTENER_ADMISSION_WAITERS.load(std::sync::atomic::Ordering::SeqCst)
 }
@@ -3350,15 +3357,11 @@ fn start_server_with_mode_commit(
                 let token = reserved_listener_token.load(std::sync::atomic::Ordering::SeqCst);
                 SpawnBindGuard { hub, token }
             };
-            #[cfg(not(windows))]
-            let spawn_guard = ();
             let task = tauri::async_runtime::spawn(async move {
                 // 首 poll 前被 abort 时捕获变量随之 drop：由本守卫回执取消，
                 // 正式任务不会留下永久挂起的启动等待者。
                 #[cfg(windows)]
                 let _spawn_guard = spawn_guard;
-                #[cfg(not(windows))]
-                let _ = spawn_guard;
                 #[cfg(windows)]
                 let lan_intent_revision = lan_reserved_revision;
                 #[cfg(not(windows))]
@@ -3621,25 +3624,6 @@ fn stop_server_core(
     #[cfg(windows)]
     let _ = &stopped.control;
     stopped
-}
-
-/// 停止远程服务（吊销与隧道停法参数化）：revoke 语义矩阵见 stop_server_core 注释。
-/// M5 A3：旧直通码/审批制的内存态（PairingService token / ApprovalService 队列）已随
-/// 模块删除——吊销 = `revoke_all` 一条即足够，已配对设备下次过闸即 403。
-/// 锁纪律：**两把锁从不嵌套持有，各自独立短临界区**——SERVER_HANDLE 短锁取走句柄
-/// 即释放；store/registry 经 Arc 克隆在锁外的闭包里触达（M5 A5 修正表述：
-/// 原注释「registry 永远最后进最先出」与实际顺序不符）。
-///
-/// R2：显式接收 `state` 与 `handle` 而不是直读全局——生产调用点传 `STATE` 与
-/// `SERVER_HANDLE` 取出的句柄；装配层测试用同一函数 + 测试 state 走真实 stop 接线。
-#[cfg(any(test, feature = "opencode-coordinator-tests"))]
-pub(crate) async fn stop_server_with_for_tests_async(
-    state: &server::RemoteState,
-    handle: Option<ServerHandleSlot>,
-    revoke: bool,
-    stop_channels: impl FnOnce(),
-) -> Result<(), String> {
-    stop_server_with_async(state, handle, revoke, stop_channels).await
 }
 
 /// **唯一的停服实现**：同步前半段（abort 旧任务/断 SSE/吊销/停通道/放电源）+
@@ -4072,27 +4056,10 @@ async fn stop_server_hot_restart_with_disabled(
     stop_server_with_async(STATE.as_ref(), Some(handle), false, || {}).await?;
     #[cfg(windows)]
     release.confirm();
+    // 非 Windows 的 release 是占位 unit：取引用只是标记已用，不触发 unit-value lint。
     #[cfg(not(windows))]
-    let _ = release;
+    let _ = &release;
     Ok(true)
-}
-
-#[cfg(any(test, feature = "opencode-coordinator-tests"))]
-async fn stop_server_hot_restart_for_tests() -> Result<(), String> {
-    let handle = SERVER_HANDLE.lock().unwrap().take();
-    stop_server_with_async(STATE.as_ref(), Some(handle), false, || {}).await
-}
-
-#[cfg(any(test, feature = "opencode-coordinator-tests"))]
-pub(crate) async fn restart_listener_for_tests() -> Result<(), String> {
-    let live = handle_is_live(&SERVER_HANDLE.lock().unwrap());
-    if !live {
-        return Ok(());
-    }
-    let handle = SERVER_HANDLE.lock().unwrap().take();
-    stop_server_with_async(STATE.as_ref(), Some(handle), false, || {}).await?;
-    let bound = start_server()?;
-    bound.wait_bound().await
 }
 
 /// 热重启内核（可测核心）：仅运行中才有「重启」语义——未运行空转（下次
@@ -5594,6 +5561,7 @@ pub async fn remote_toggle_channel(channel: String, on: bool) -> Result<(), Stri
             let started = start_listener_after_release(
                 revision,
                 Some(LanIntent {
+                    #[cfg(windows)]
                     revision: lan_revision,
                     on,
                 }),
@@ -6218,12 +6186,15 @@ mod tests {
         let src = include_str!("gate.rs");
         let gate_start = src.find("pub async fn gate(").expect("缺少 remote gate");
         let gate = &src[gate_start..];
-        let success = gate.find("if ok {").expect("缺少认证成功分支");
+        // gate 已由 if/else 重构为三态 match（Ok(true) 有效 / Ok(false) 撤权 /
+        // Err(_) 读忙）：认证成功分支 = `Ok(true) =>`，失败分支 = 其后的
+        // `Ok(false) =>` 与 `Err(_) =>`。心跳必须落在成功臂内部、失败臂之前。
+        let success = gate.find("Ok(true) =>").expect("缺少认证成功分支");
         let note = gate
             .find("crate::remote::note_api_request();")
             .expect("认证 gate 必须记录 API 心跳");
         let failure = gate[note..]
-            .find("} else {")
+            .find("Ok(false) =>")
             .map(|offset| note + offset)
             .expect("缺少认证失败分支");
         assert!(

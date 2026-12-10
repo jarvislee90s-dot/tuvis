@@ -19,6 +19,7 @@ use crate::session::{jump_supported_for, AgentType, Session, SessionStatus};
 use log::{debug, info};
 use rusqlite::Connection;
 use serde::Deserialize;
+use std::collections::HashMap;
 use std::path::Path;
 
 /// message.data JSON 结构（1.x）
@@ -159,6 +160,22 @@ fn get_opencode_sessions_with_db(
     processes: &[AgentProcess],
     observations: &[(u32, ResolvedObservation)],
 ) -> Vec<Session> {
+    get_opencode_sessions_with_db_and_evidence(
+        db_path,
+        processes,
+        observations,
+        &DisplayEvidence::default(),
+    )
+}
+
+/// 同源证据注入版（独立窗检验）：`evidence.strict_same_source=true` 时，
+/// 未核验 SID 的标题/最近消息保持未知，不从默认库内容回退。
+fn get_opencode_sessions_with_db_and_evidence(
+    db_path: &Path,
+    processes: &[AgentProcess],
+    observations: &[(u32, ResolvedObservation)],
+    evidence: &DisplayEvidence,
+) -> Vec<Session> {
     if processes.is_empty() {
         return Vec::new();
     }
@@ -229,7 +246,9 @@ fn get_opencode_sessions_with_db(
             );
             continue;
         };
-        if let Some(session) = build_session_from_row(&conn, schema, &row, None, process) {
+        if let Some(session) =
+            build_session_from_row_with_evidence(&conn, schema, &row, None, process, evidence)
+        {
             sessions.push(session);
         }
     }
@@ -242,13 +261,56 @@ fn get_opencode_sessions_with_db(
     sessions
 }
 
-/// 由会话行构造 Session（主匹配与项目匹配共用）
-fn build_session_from_row(
+/// 展示来源证据：只有被证明与当前窗口同源的标题/摘要才可上面板。
+///
+/// 窗口观察（`Opened{session_id}`）只证明「这扇窗此刻停在这个 SID」，不证明这个 SID
+/// 属于本解析器读数所依赖的那份默认 SQLite 库——独立 `--server`（B1）窗口里同 SID
+/// 会话的标题/最近消息来自另一数据源。缺同源证据时展示字段保持未知（留空），由
+/// `remote` 层已核验的同窗原生投影单独回填；绝不把默认库内容盲抄上卡
+/// （阶段计划 P1-2：「绝不把默认 SQLite 数据库的标题或状态盲抄到未核验的观察卡上」）。
+#[derive(Clone, Debug, Default)]
+struct DisplayEvidence {
+    /// 已通过同窗、同服务只读投影核验的展示字段（B1 / A 原生路径）；
+    /// key = 会话 ID，value = (title, last_message)。
+    verified: HashMap<String, (Option<String>, Option<String>)>,
+    /// 是否处于「独立窗观察」模式：该模式下，未出现在 `verified` 中的 SID 展示字段
+    /// 一律留空。默认 false = 历史读路径零回归（默认库就是本数据源）。
+    strict_same_source: bool,
+}
+
+impl DisplayEvidence {
+    #[cfg(test)]
+    fn unverified() -> Self {
+        Self {
+            verified: HashMap::new(),
+            strict_same_source: true,
+        }
+    }
+    #[cfg(test)]
+    fn verify(&mut self, sid: &str, title: Option<String>, message: Option<String>) {
+        self.verified.insert(sid.to_string(), (title, message));
+    }
+    fn fields_for(
+        &self,
+        sid: &str,
+        db_title: Option<String>,
+        db_message: Option<String>,
+    ) -> (Option<String>, Option<String>) {
+        if !self.strict_same_source {
+            return (db_title, db_message);
+        }
+        self.verified.get(sid).cloned().unwrap_or((None, None))
+    }
+}
+
+/// 由会话行构造 Session（展示字段带同源证据门）
+fn build_session_from_row_with_evidence(
     conn: &Connection,
     schema: Schema,
     row: &SessionRow,
     project_name_override: Option<&str>,
     process: &AgentProcess,
+    evidence: &DisplayEvidence,
 ) -> Option<Session> {
     let (session_id, directory, title, time_updated) = (
         row.id.as_str(),
@@ -307,7 +369,12 @@ fn build_session_from_row(
         });
     let last_activity_at = ms_to_iso(time_updated);
 
-    let title = title.unwrap_or("").to_string();
+    // 同源证据门：严模式下只有被证明同窗同服务的标题/摘要才上卡；默认库标题、
+    // 最近消息一律不进入独立窗卡（缺证据保持未知，等原生投影回填）。
+    // 状态/时间戳仍走默认库既有链（与既有语义零回归，本门只管展示字段）。
+    let (title_value, db_message_value) =
+        evidence.fields_for(session_id, title.map(str::to_string), last_message.clone());
+    let title = title_value.unwrap_or_default();
     let project_name = project_name_override
         .map(String::from)
         .filter(|n| !n.is_empty())
@@ -327,7 +394,7 @@ fn build_session_from_row(
             if e.name.is_empty() { "Error" } else { &e.name },
             e.message.as_deref().unwrap_or("")
         )),
-        _ => last_message.or_else(|| {
+        _ => db_message_value.or_else(|| {
             if !title.is_empty() {
                 Some(title.clone())
             } else {
@@ -2677,12 +2744,25 @@ mod window_observation_tests {
             "B1 独立消息"
         );
         server.abort();
+        // 已从 B1 独立服务只读核验的展示字段：这是可上面板的同源证据。
+        let b1_title = native_session["data"]["title"].as_str().map(str::to_string);
+        let b1_message = native_messages["data"][0]["content"][0]["text"]
+            .as_str()
+            .map(str::to_string);
         let tmp = tempfile::tempdir().unwrap();
         let db = tmp.path().join("opencode.db");
         obs_fixture_db(&db);
-        // 子会话锚同源注入：打标查询只读上面这个临时库，不触真实用户目录，
-        // 因此夹具保持 A=空闲原义，无需为锚查询改造成待答态。
-        get_opencode_sessions_with_db(&db, &[fake_process(11, DIR_WIN)], &[opened(11, "ses_a")])
+        // 默认库同 SID 标题/摘要与上一步 B1 正文不同（"空闲会话A"/"已回复"），
+        // 观察只证明窗口停在 ses_a，不证明它与默认库同源。严模式禁止默认库内容回退；
+        // 仅注入已核验的 B1 展示字段，B1 路径不被误伤（标题/消息可来自 B1）。
+        let mut evidence = DisplayEvidence::unverified();
+        evidence.verify("ses_a", b1_title, b1_message);
+        get_opencode_sessions_with_db_and_evidence(
+            &db,
+            &[fake_process(11, DIR_WIN)],
+            &[opened(11, "ses_a")],
+            &evidence,
+        )
     }
 
     #[tokio::test]

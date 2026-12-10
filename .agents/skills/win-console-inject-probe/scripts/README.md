@@ -2,17 +2,15 @@
 
 来源：兔维斯 M6R 探测（2026-09-18，经独立评审逐行核验）+ opencode 实测（2026-09-19）新增三件与 WT 定位修复。PowerShell 5.1 环境。
 
-## 路径约定（先读）
+## 运行前核对（先读）
 
-脚本内多处引用探测主目录 `$env:USERPROFILE\mam-probe-m6r\`（dot-source ConIn.ps1、logs/、evidence/）。两种用法：
+本目录是已留档的历史实验脚本，不是可直接指向用户窗口的通用入口。先按 `../SKILL.md` 分流。只读屏失败走只读样本，不运行启动、注入或解冻脚本。
 
-1. 该目录存在（兔维斯 机器）→ 直接用；
-2. 不存在 → 先建 `%USERPROFILE%\mam-probe-m6r\{logs,evidence}\`，或把脚本内该路径批量替换为本次探测目录（每脚本仅 1~3 处）。
+1. **显式隔离根。** 记录本次获准的项目目录、测试配置及会话根、日志输出目录和 run-id。历史 `$env:USERPROFILE\mam-probe-m6r\` 即使存在，也不能代表本次已隔离。先审核要使用的脚本，确认或在隔离副本中显式重定向其输入、会话扫描、证据输出和依赖文件，不留任何指向日常用户根的默认值。无法确定就不运行。
+2. **显式目标身份。** 启动探测会话后记录本次创建的 PID、创建时间、窗口与实际 CLI 的映射。每次附加、发送、截取目标屏或清场前复核，PID 单值或标题不足以证明归属。目标不明确就停止，不扩大搜索或处置范围。
+3. **只读正式对账。** `verify-stamp.ps1` 的硬编码 `$roots` 和 `verify-oc.py` 的默认用户库仅为历史实验示例，不得直接运行。只读取本次生成的合成记录或其隔离快照。Windows 的生产 SQLite 只读口径另见 M6R/M9R D3 结论，不由历史探针决定。
 
-**新工具适配点（务必检查）**：
-- `launch-session.ps1` 的 ValidateSet 目前为 claude/codex/kimi/opencode——新 CLI 需加一行或手动起会话（拓扑：`conhost cmd /k <cli>`，用 PowerShell Start-Process 起手；直接 spawn 会得 0x80070005）。**WT 分支定位用启动前进程快照差分**（v2 已修——cmd 命令行不含项目目录，勿按 CommandLine 匹配）；
-- `verify-stamp.ps1` 的会话文件根路径是 JSONL 三家硬编码——新工具在 P2 定位其会话文件后改 `$roots` 映射（这是预期工作，不是缺陷）；
-- **非文本存储（SQLite 等）grep 不可用**：拷贝 db+wal+shm 副本后查询对账，参考实现 `verify-oc.py`（opencode），勿查活库。
+`launch-session.ps1` 的旧工具列表不构成产品支持清单。WT 快照差分只帮助找候选，不能单独确认目标身份。下面的参数是脚本历史接口，不是已内置强制隔离或身份验证的承诺。
 
 ## 脚本清单
 
@@ -40,5 +38,6 @@
 - 日志追加式带 run-id 命名，永不覆盖；
 - 写入必记 BOOL/实写数/错误码（仅 ok=false 时读 err）；
 - ok=true 且实写<分片长 → 从偏移续写；
-- 结束 taskkill 清场；探测进程不滞留附加态（ConIn 自带 FreeConsole 复位）；
+- 只清本次探针创建且 PID 与创建时间仍一致的进程，不按进程名或窗口标题批量终止。探测进程不滞留附加态（ConIn 自带 FreeConsole 复位）；
+- 生产只检测和报告冻结，不自动调用 `probe-postmsg.ps1`。解冻不证明回车未提交，丢回执或未知状态不补发；
 - PowerShell 5.1：ESC 用 `[char]27`；严禁经命令行传 `\r` 转义（脚本已内置 -VtName enter / -EnterVK 类开关）。

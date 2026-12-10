@@ -59,7 +59,7 @@ impl RegistryAdapter for Adapter {
     }
 
     fn publish(store: &DeviceStore, candidate: &str) -> Result<Publish, KeyError> {
-        let mut registry = SqliteBindingKeyRegistry::new(store.clone());
+        let registry = SqliteBindingKeyRegistry::new(store.clone());
         registry
             .publish_if_pristine(PublishProof::for_registry_test(SCOPE, NAMESPACE, candidate))
             .map(|outcome| match outcome {
@@ -119,7 +119,7 @@ fn existing_empty_registry_table_is_never_seeded() {
             )
         })
         .unwrap();
-    let mut registry = SqliteBindingKeyRegistry::new(store.clone());
+    let registry = SqliteBindingKeyRegistry::new(store.clone());
     assert!(registry.bootstrap(SCOPE).is_err());
     assert!(registry.inspect().is_err());
     assert!(registry
@@ -154,7 +154,7 @@ fn bootstrap_with_existing_nonlegacy_binding_does_not_seed_scope() {
 #[test]
 fn wrong_scope_proof_cannot_publish_to_another_database() {
     let store = empty_store();
-    let mut registry = SqliteBindingKeyRegistry::new(store);
+    let registry = SqliteBindingKeyRegistry::new(store);
     registry.bootstrap(SCOPE).unwrap();
     let proof = PublishProof::for_registry_test(&"b".repeat(64), NAMESPACE, &"c".repeat(64));
     assert!(registry.publish_if_pristine(proof).is_err());
@@ -166,7 +166,7 @@ fn wrong_scope_proof_cannot_publish_to_another_database() {
 #[test]
 fn published_registry_rejects_update_delete_and_replace() {
     let store = empty_store();
-    let mut registry = SqliteBindingKeyRegistry::new(store.clone());
+    let registry = SqliteBindingKeyRegistry::new(store.clone());
     registry.bootstrap(SCOPE).unwrap();
     let key = "b".repeat(64);
     assert!(matches!(
@@ -192,7 +192,7 @@ fn complete_legacy_v1_binding_allows_publication_and_remains_unchanged() {
     let store = empty_store();
     let legacy = br#"{"version":1,"target":{"runtime":{"serviceId":"service","pid":42,"startedAtMs":100},"sessionId":"session","directory":"test-dir"},"window":{"pid":43,"startedAtMs":101,"boot":null},"window_creation":102,"service_creation":103,"service_address":"127.0.0.1:1234","explicit":true,"location":"test-dir","route_version":1}"#;
     Adapter::seed_binding(&store, "legacy", legacy);
-    let mut registry = SqliteBindingKeyRegistry::new(store.clone());
+    let registry = SqliteBindingKeyRegistry::new(store.clone());
     registry.bootstrap(SCOPE).unwrap();
     assert!(matches!(
         registry.publish_if_pristine(PublishProof::for_registry_test(
@@ -262,7 +262,7 @@ fn missing_published_row_with_existing_binding_does_not_reinitialize() {
 #[test]
 fn dropped_registry_with_v2_binding_is_not_rebuilt() {
     let store = empty_store();
-    let mut registry = SqliteBindingKeyRegistry::new(store.clone());
+    let registry = SqliteBindingKeyRegistry::new(store.clone());
     registry.bootstrap(SCOPE).unwrap();
     assert!(matches!(
         registry.publish_if_pristine(PublishProof::for_registry_test(
@@ -291,7 +291,7 @@ fn dropped_registry_with_v2_binding_is_not_rebuilt() {
 #[test]
 fn missing_published_row_is_not_reseeded() {
     let store = empty_store();
-    let mut registry = SqliteBindingKeyRegistry::new(store.clone());
+    let registry = SqliteBindingKeyRegistry::new(store.clone());
     registry.bootstrap(SCOPE).unwrap();
     assert!(matches!(
         registry.publish_if_pristine(PublishProof::for_registry_test(

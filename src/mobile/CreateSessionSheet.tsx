@@ -15,6 +15,7 @@ import {
   createSession,
   fetchCreateProjects,
   fetchCreateStatus,
+  fetchSessionCreateRequestStatus,
   type CreateProjectView,
 } from "./api";
 import {
@@ -67,6 +68,33 @@ export function createPhaseLabel(phase: string): string {
   return key !== undefined ? i18n.t(key) : phase;
 }
 
+/** 图2 单次持久状态核对态：Windows OpenCode 旧链 POST 丢回执 / 409 结果未知后，
+ *  本机按目录保留原 requestId（localStorage 映射），只读 GET 核对；绝不自动重发。
+ *  - idle = 有原 ID 待核对（仅展示「核对」按钮）；
+ *  - unknown = 主机也未确认，可再核对或由用户明确结束本机跟踪；
+ *  - not_started = 主机证明从未起窗，仅用户点「新建请求」才清记录并换新 ID；
+ *  - confirmed = 真实 SID + 精确 windowIdentity 已落账，提供「查看会话」入口。 */
+type RequestVerifyPhase = "idle" | "unknown" | "not_started" | "confirmed";
+
+interface RequestVerifyState {
+  directory: string;
+  requestId: string;
+  phase: RequestVerifyPhase;
+  sessionId: string | null;
+  windowIdentity: string | null;
+}
+
+/** status 快照是否明确归属本次请求：requestId 必须原样回显且相等（新客户端），
+ *  tool 一旦出现也必须同工具——挡「另一工具复用同 taskId」误认 A。
+ *  缺席回显 = 不可信，调用方转原 ID 的持久 GET，绝不清 pending。 */
+function statusBoundToRequest(
+  snapshot: { requestId?: string; tool?: string },
+  boundId: string,
+  tool: string
+): boolean {
+  return snapshot.requestId === boundId && (snapshot.tool === undefined || snapshot.tool === tool);
+}
+
 /** POST /session-create 400 的 reasonCode → 分诊文案的 i18n 键（后端
  *  create_path::PathReject.code + 端点层三码全集（tool_unavailable /
  *  path_too_long / mkdir_failed），C10 注释登记；码不在表内 → 调用侧通用兜底文案） */
@@ -95,8 +123,16 @@ function createRejectLabel(reasonCode: string): string | null {
 const CREATE_CONFLICT_LABEL_KEYS: Record<string, string> = {
   OC_LEGACY_DISABLED: "mobile.create.conflictLegacyDisabled",
   opencode_window_delivery_unknown: "mobile.create.openCodeWindowUnknown",
-  opencode_window_request_conflict: "mobile.create.openCodeWindowUnknown",
+  // 意图冲突（同 ID 异意图）单独文案：可查原请求，但绝不改意图伪新建。
+  opencode_window_request_conflict: "mobile.create.windowIntentConflict",
 };
+
+/** 409 中「结果未知 / 意图冲突」两码可查原请求（只读核对）——据此挂核对入口。
+ *  其余 409（策略门 OC_LEGACY_DISABLED、裸单飞占用）无可核对请求，不挂。 */
+const REQUEST_VERIFIABLE_CONFLICT_CODES = new Set([
+  "opencode_window_delivery_unknown",
+  "opencode_window_request_conflict",
+]);
 
 /** 409 reasonCode → 分诊文案（提交期现取）：码不在表内 → null（单飞兜底） */
 function createConflictLabel(reasonCode: string | undefined): string | null {
@@ -126,16 +162,33 @@ function recentChipLabel(path: string): string {
   return path.split(/[\\/]/).filter(Boolean).pop() ?? path;
 }
 
-/** 最近项目快捷 chips（纯展示）：置顶加速器行，点一下即选中候选/灌入手填框 */
+/** 精确窗匹配（恰好一张）：只认 OpenCode + 同 SID + 同 windowIdentity 的看板卡；
+ *  0 张（未上板/身份未定）或多张（身份不可判定）都返回 null——绝不选同名兄弟窗。
+ *  手动核对导航与 done 自动上板导航共用本判据，导航与提示语义各自保留。 */
+function findExactOpenCodeSession(
+  sessions: Session[],
+  sessionId: string,
+  windowIdentity: string
+): Session | null {
+  const matches = sessions.filter(
+    (s) => s.agentType === "opencode" && s.id === sessionId && s.windowIdentity === windowIdentity
+  );
+  return matches.length === 1 ? matches[0] : null;
+}
+
+/** 最近项目快捷 chips（纯展示）：置顶加速器行，点一下即选中候选/灌入手填框。
+ *  disabled = 提交等待期间冻结目标（POST 在途时换目录会作废旧代次、丢真实 taskId）。 */
 function RecentProjectChips({
   projects,
   selectedPath,
   manualMode,
+  disabled = false,
   onPick,
 }: {
   projects: CreateProjectView[];
   selectedPath: string | null;
   manualMode: boolean;
+  disabled?: boolean;
   onPick: (p: CreateProjectView) => void;
 }) {
   return (
@@ -156,6 +209,7 @@ function RecentProjectChips({
             title={p.path}
             aria-label={p.path}
             aria-pressed={on}
+            disabled={disabled}
             onClick={() => onPick(p)}
             className={`${recentChipCls(on)} max-w-[12rem] truncate`}
           >
@@ -195,84 +249,126 @@ const OPENCODE_TERMINAL_PENDING_STORAGE = "tuvis.opencode.terminalCreatePending"
 const OPENCODE_TERMINAL_PENDING_LEGACY_KEY = "opencode-terminal-create-pending";
 const OPENCODE_REQUEST_ID_PATTERN = /^[a-f0-9]{32}$/;
 
-function readOpenCodePendingMap(): Record<string, string> {
+function readOpenCodePendingMap(): Record<string, string> | null {
+  let raw: string | null;
   try {
-    const parsed: unknown = JSON.parse(
-      globalThis.localStorage.getItem(OPENCODE_TERMINAL_PENDING_STORAGE) ?? "null"
-    );
-    if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) return {};
+    raw = globalThis.localStorage.getItem(OPENCODE_TERMINAL_PENDING_STORAGE);
+  } catch {
+    return null;
+  }
+  try {
+    if (raw === null) return {};
+    const parsed: unknown = JSON.parse(raw);
+    if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) return null;
     const map: Record<string, string> = {};
     for (const [directory, id] of Object.entries(parsed as Record<string, unknown>)) {
-      if (typeof id === "string" && OPENCODE_REQUEST_ID_PATTERN.test(id)) map[directory] = id;
+      if (typeof id !== "string" || !OPENCODE_REQUEST_ID_PATTERN.test(id)) return null;
+      map[directory] = id;
     }
     return map;
   } catch {
-    // 破损缓存不能复用请求 ID（按无记录处理）。
-    return {};
+    // 无法解析记录不能当作没有待核对请求。
+    return null;
   }
 }
 
-/** 写入按目录映射；返回是否**确认落盘**（setItem 抛错 = 未写入；写后回读不等
- *  也视为未写入）。提交前必须由调用方确认，否则本次 POST 的 requestId 在重开
- *  后无从复用，等于允许第二次起窗。 */
+/** 写入按目录映射；提交前必须确认落盘，否则不能发 POST。 */
 function writeOpenCodePendingMap(map: Record<string, string>): boolean {
   const serialized = JSON.stringify(map);
   try {
     globalThis.localStorage.setItem(OPENCODE_TERMINAL_PENDING_STORAGE, serialized);
-  } catch {
-    return false;
-  }
-  try {
     return globalThis.localStorage.getItem(OPENCODE_TERMINAL_PENDING_STORAGE) === serialized;
   } catch {
     return false;
   }
 }
 
-/** 读取该目录的待核对请求 id；迁移旧 sessionStorage 单条记录（同目录才采纳）。 */
+/** Windows 移动端可判等的写法。仍保留原路径作存储键和提交值。 */
+function pendingDirectoryKey(directory: string): string {
+  const path = directory.trim().replace(/\\/g, "/");
+  if (!/^[a-z]:/i.test(path) || path[2] !== "/") return directory;
+  return path.replace(/[/]+$/, "").toLowerCase();
+}
+
+function pendingDirectoryMatches(a: string, b: string): boolean {
+  return pendingDirectoryKey(a) === pendingDirectoryKey(b);
+}
+
+function legacyOpenCodePendingId(directory: string): string | null {
+  const raw = globalThis.sessionStorage.getItem(OPENCODE_TERMINAL_PENDING_LEGACY_KEY);
+  if (raw === null) return null;
+  const legacy = JSON.parse(raw) as { directory?: unknown; id?: unknown } | null;
+  if (
+    typeof legacy?.directory !== "string" ||
+    typeof legacy.id !== "string" ||
+    !OPENCODE_REQUEST_ID_PATTERN.test(legacy.id)
+  ) {
+    throw new Error("Invalid legacy OpenCode creation record");
+  }
+  return pendingDirectoryMatches(legacy.directory, directory) ? legacy.id : null;
+}
+
+/** 读取该目录的待核对请求 ID，兼容旧 sessionStorage 单条记录。 */
 function readOpenCodePendingId(directory: string): string | null {
   const map = readOpenCodePendingMap();
-  const stored = map[directory];
-  if (stored) return stored;
-  try {
-    const legacy = JSON.parse(
-      globalThis.sessionStorage.getItem(OPENCODE_TERMINAL_PENDING_LEGACY_KEY) ?? "null"
-    ) as { directory?: unknown; id?: unknown } | null;
-    if (
-      legacy !== null &&
-      typeof legacy === "object" &&
-      legacy.directory === directory &&
-      typeof legacy.id === "string" &&
-      OPENCODE_REQUEST_ID_PATTERN.test(legacy.id)
-    ) {
-      map[directory] = legacy.id;
-      // 仅在按目录映射确认落盘后才删除旧单条记录；未落盘则保留旧记录（下次仍可
-      // 迁移），本次仍返回同一 id，由提交前的持久性闸决定是否允许 POST。
-      if (writeOpenCodePendingMap(map)) {
-        globalThis.sessionStorage.removeItem(OPENCODE_TERMINAL_PENDING_LEGACY_KEY);
-      }
-      return legacy.id;
-    }
-  } catch {
-    // 旧记录破损：不迁移、不使用。
+  if (map !== null && typeof map[directory] === "string") return map[directory];
+  if (map !== null) {
+    const storedDirectory = Object.keys(map).find((key) => pendingDirectoryMatches(key, directory));
+    if (storedDirectory !== undefined) return map[storedDirectory];
   }
-  return null;
+  try {
+    const id = legacyOpenCodePendingId(directory);
+    if (id !== null && map !== null && writeOpenCodePendingMap({ ...map, [directory]: id })) {
+      // 确认迁移落盘后才移除旧记录。清理失败也保留原 ID 用于核对。
+      try {
+        globalThis.sessionStorage.removeItem(OPENCODE_TERMINAL_PENDING_LEGACY_KEY);
+      } catch {
+        // 当前映射和旧记录均可继续用于核对。
+      }
+    }
+    return id;
+  } catch {
+    return null;
+  }
 }
 
-/** 记住该目录的请求 id；返回是否确认落盘（false = 不得据此发 POST）。 */
 function rememberOpenCodePendingId(directory: string, id: string): boolean {
   const map = readOpenCodePendingMap();
-  map[directory] = id;
-  return writeOpenCodePendingMap(map);
+  if (
+    map === null ||
+    Object.entries(map).some(
+      ([key, value]) => pendingDirectoryMatches(key, directory) && value !== id
+    )
+  ) {
+    return false;
+  }
+  try {
+    const legacyId = legacyOpenCodePendingId(directory);
+    if (legacyId !== null && legacyId !== id) return false;
+    return writeOpenCodePendingMap({ ...map, [directory]: id });
+  } catch {
+    return false;
+  }
 }
 
-/** 只清该目录的**这一条**记录（done + 真实 SID 才算已知成功；同目录后续别的 id
- *  与其它目录的记录均原样保留）。 */
-function forgetOpenCodePendingId(directory: string, id: string): void {
+/** 只移除本目录匹配的记录，包括未完成迁移的旧记录。读写失败不能当作已清。 */
+function forgetOpenCodePendingId(directory: string, id: string): boolean {
   const map = readOpenCodePendingMap();
-  if (map[directory] !== id) return;
-  delete map[directory];
-  writeOpenCodePendingMap(map);
+  if (map === null) return false;
+  try {
+    if (legacyOpenCodePendingId(directory) === id) {
+      globalThis.sessionStorage.removeItem(OPENCODE_TERMINAL_PENDING_LEGACY_KEY);
+      if (legacyOpenCodePendingId(directory) === id) return false;
+    }
+  } catch {
+    return false;
+  }
+  const matches = Object.keys(map).filter(
+    (key) => map[key] === id && pendingDirectoryMatches(key, directory)
+  );
+  if (matches.length === 0) return true;
+  for (const key of matches) delete map[key];
+  return writeOpenCodePendingMap(map);
 }
 
 function readStoredOpenCodeRequest(): string | null {
@@ -320,6 +416,24 @@ export default function CreateSessionSheet({
   const [formError, setFormError] = useState<string | null>(null);
   // 中性提示（取消跟踪等），与红色错误分列——用户须能区分「出错」与「如实告知」
   const [notice, setNotice] = useState<string | null>(null);
+  // 图2 单次状态核对（见 RequestVerifyState）：丢回执/结果未知/恢复页面时挂起
+  const [requestVerify, setRequestVerify] = useState<RequestVerifyState | null>(null);
+  const [verifyWaitHint, setVerifyWaitHint] = useState(false);
+  const verifyInFlight = useRef<AbortController | null>(null);
+  const lastCheck = useRef<{ gen: number; id: string } | null>(null);
+  const [checkingRequestId, setCheckingRequestId] = useState<string | null>(null);
+  // 异步操作代次：no_task 后的 GET / 持久核对返回时，若用户已取消/切目录/开始 B，
+  // 旧结果不得 backToForm 清掉新任务（issue 4）。
+  const operationGen = useRef(0);
+  const mountedRef = useRef(true);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      verifyInFlight.current?.abort();
+      verifyInFlight.current = null;
+    };
+  }, []);
   // 相对时长基准时钟：面板为瞬态界面，挂载时取一次即可（react-hooks/purity：
   // 禁止渲染期直接调 Date.now，Board 同模式）
   const [now] = useState(() => Date.now());
@@ -345,6 +459,13 @@ export default function CreateSessionSheet({
   const startedAtRef = useRef<number | null>(null);
   // 跳转一次性闩：防 boardSessions 每拍更新期间重复触发 onOpenSession
   const navigatedRef = useRef(false);
+  // 图2 done 导航的权威绑定：只有持久 GET（或后端回显）的 SID + 精确 windowIdentity
+  // 才允许匹配看板卡；缺一时不得用裸 SID 选兄弟窗（issue 3）。
+  const [doneBinding, setDoneBinding] = useState<{
+    sessionId: string;
+    windowIdentity: string;
+  } | null>(null);
+  const boundOpenCodeRequest = useRef<string | null>(null);
 
   const effectivePath = manualMode ? manualPath.trim() : selectedPath;
   // 表单黄字数据源：仅候选路径有 activeTools；手填路径无数据 → 不显示（计划权威）
@@ -354,7 +475,31 @@ export default function CreateSessionSheet({
       : undefined;
   const formYellow =
     tool !== null && activeProject !== undefined && activeProject.activeTools.includes(tool);
-  const canSubmit = tool !== null && !!effectivePath && !submitting;
+  // 图2 恢复的同目录 pending 未释放前禁止提交（含重新配对后）——只能 GET 核对
+  const canSubmit = tool !== null && !!effectivePath && !submitting && requestVerify === null;
+
+  /** 用户结案或收到可信终态时，仅释放该请求的本机记录，不触发投递。 */
+  const releasePending = useCallback((directory: string, id: string) => {
+    if (!forgetOpenCodePendingId(directory, id)) return false;
+    // 目录判等必须与存储同一口径（Windows 大小写/斜杠/尾分隔符别名）：
+    // 否则从别名拼法结案后，按原拼法残留的 windowRequest 会在下次提交时
+    // 复活已释放的旧 ID（见 handleSubmit 的按目录复用）。
+    if (
+      windowRequest.current !== null &&
+      windowRequest.current.id === id &&
+      pendingDirectoryMatches(windowRequest.current.directory, directory)
+    ) {
+      windowRequest.current = null;
+    }
+    if (
+      taskPendingRequest.current !== null &&
+      taskPendingRequest.current.id === id &&
+      pendingDirectoryMatches(taskPendingRequest.current.directory, directory)
+    ) {
+      taskPendingRequest.current = null;
+    }
+    return true;
+  }, []);
 
   // 挂载拉目录候选（days=7 计划权威）。失败口径：403（null）/网络异常/非 2xx
   // 一律静默降级为手填 + 灰字提示，不阻塞表单（fetchCreateProjects 文档约定）
@@ -376,19 +521,37 @@ export default function CreateSessionSheet({
     };
   }, []);
 
-  /** 快捷标签点击：非手填态 = 直接选中该候选（与候选项点击同口径，黄字/已选
-   *  回显天然复用）；手填态 = 只把路径灌入输入框、不切态（以候选为起点可再
-   *  微调）。不清 formError/notice——点 chip 是路径操作，不该抹错误反馈 */
+  const resetDirectoryFeedback = useCallback(() => {
+    operationGen.current += 1;
+    verifyInFlight.current?.abort();
+    verifyInFlight.current = null;
+    setCheckingRequestId(null);
+    setRequestVerify(null);
+    setVerifyWaitHint(false);
+    setFormError(null);
+    setNotice(null);
+  }, []);
+
+  // 实际目标变更即统一清场（作废代次、取消在途核对 GET、清提示）；原目录的
+  // 待核对 ID 仍按目录留存，零额外 POST。nextPath 由调用方按各自口径归一后传入
+  // （候选原值 / 手填 trim），与 effectivePath 相同则不动。
+  const resetDirectoryFeedbackIfChanged = useCallback(
+    (nextPath: string | null) => {
+      if (nextPath !== effectivePath) resetDirectoryFeedback();
+    },
+    [effectivePath, resetDirectoryFeedback]
+  );
+
   const pickRecent = useCallback(
     (p: CreateProjectView) => {
-      if (manualMode) {
-        setManualPath(p.path);
-      } else {
-        setManualMode(false);
-        setSelectedPath(p.path);
-      }
+      // 提交等待期间冻结目标：换目录会推进代次，POST 落地时真实 taskId 被丢弃。
+      // 核对在途不受此锁影响（checking 与 submitting 分离，仍可切目录）。
+      if (submitting) return;
+      resetDirectoryFeedbackIfChanged(p.path);
+      if (manualMode) setManualPath(p.path);
+      else setSelectedPath(p.path);
     },
-    [manualMode]
+    [manualMode, resetDirectoryFeedbackIfChanged, submitting]
   );
 
   const clearNativeRequest = useCallback(() => {
@@ -464,19 +627,43 @@ export default function CreateSessionSheet({
 
   const handleSubmit = useCallback(async () => {
     if (tool === null || !effectivePath || nativeWriteInFlight.current) return;
+    // 图2 恢复的同目录 pending 必须先核对释放；即使重新配对（设备 cookie 换了）
+    // 也绝不按现有存储 ID 再次 POST。
+    if (tool === "opencode") {
+      const restored = readOpenCodePendingId(effectivePath);
+      if (restored !== null) {
+        operationGen.current += 1;
+        setRequestVerify({
+          directory: effectivePath,
+          requestId: restored,
+          phase: "idle",
+          sessionId: null,
+          windowIdentity: null,
+        });
+        setFormError(null);
+        return;
+      }
+    }
     // 首句预检（评审修复⑥）：与后端 MAX_SEND_CHARS 同标尺（10k）——后端超长回裸
     // bad_request（无 reasonCode），预检给可读提示且免一次必然失败的往返
     if (firstMessage.trim().length > 10000) {
       setFormError(i18n.t("mobile.create.firstMessageTooLong"));
       return;
     }
+    operationGen.current += 1;
+    const gen = operationGen.current;
     setSubmitting(true);
     setFormError(null);
     setNotice(null);
-    // 新一轮提交重置「本轮待核对记录」引用；存储里的按目录记录不受影响。
+    // 新一轮提交重置上轮核对态与「本轮待核对记录」引用；存储里的按目录记录不受影响。
+    setRequestVerify(null);
+    setVerifyWaitHint(false);
+    setDoneBinding(null);
+    boundOpenCodeRequest.current = null;
     taskPendingRequest.current = null;
+    // 提到 try 外：catch 需凭它判断本次 POST 是否已带原请求 ID（丢回执时据此核对）。
+    let windowRequestId: string | undefined;
     try {
-      let windowRequestId: string | undefined;
       if (tool === "opencode") {
         // 在发出任一创建 POST 前确定路径；原生失败后不得改走旧创建。
         nativeWriteInFlight.current = true;
@@ -486,7 +673,7 @@ export default function CreateSessionSheet({
         const routing = await fetchOpenCodePolicy(preflight.signal).finally(() =>
           clearTimeout(timer)
         );
-        if (policyRequest.current !== preflight) return;
+        if (policyRequest.current !== preflight || gen !== operationGen.current) return;
         policyRequest.current = null;
         if (preflight.signal.aborted) {
           setFormError(i18n.t("mobile.create.createRequestFailed"));
@@ -514,12 +701,34 @@ export default function CreateSessionSheet({
           setNativeReceipt(receipt);
           return;
         }
-        // 按目录取回待核对请求 id（A 提交结果未知 → 选 B → 回 A 重提，A 复用同一
-        // id，服务端据此去重；本地只记 id，不自动重发）。
-        if (windowRequest.current?.directory !== effectivePath) {
+        // 异步 policy 之后、真正 POST 之前再硬挡一次：policy 在途期间本机可能已
+        // 写下待核对 ID（本会话或页面恢复）。任意已存未释放 ID 只能 GET 核对，
+        // 绝不再次 POST；只有首次新创建（此刻尚无 ID）能通过到这里。
+        const storedPending = readOpenCodePendingId(effectivePath);
+        if (storedPending !== null) {
+          windowRequest.current = null;
+          taskPendingRequest.current = null;
+          setRequestVerify({
+            directory: effectivePath,
+            requestId: storedPending,
+            phase: "idle",
+            sessionId: null,
+            windowIdentity: null,
+          });
+          setFormError(null);
+          return;
+        }
+        // 按目录取回待核对请求 id（无已存 ID 时才是本次首次新创建，生成新 ID 后
+        // 才持久并 POST；有已存 ID 的分支在上面已硬挡）。判等与存储同口径：
+        // Windows 别名拼写视为同一目录，避免已释放的旧 ID 按原拼法复活复用。
+        if (
+          windowRequest.current === null ||
+          !pendingDirectoryMatches(windowRequest.current.directory, effectivePath)
+        ) {
+          // 上方已确认该目录无未释放 ID：这里必是首次新创建，生成新 ID。
           windowRequest.current = {
             directory: effectivePath,
-            id: readOpenCodePendingId(effectivePath) ?? newOpenCodeCreateRequestId(),
+            id: newOpenCodeCreateRequestId(),
           };
         }
         // 存储不可用（隐私模式/配额满）时**绝不在未持久的情况下发 POST**：否则
@@ -532,6 +741,7 @@ export default function CreateSessionSheet({
         }
         windowRequestId = windowRequest.current.id;
         taskPendingRequest.current = windowRequest.current;
+        boundOpenCodeRequest.current = windowRequest.current.id;
       }
       const r = await createSession({
         tool,
@@ -540,6 +750,7 @@ export default function CreateSessionSheet({
         // 首句留空 → 省键（JSON.stringify 跳过 undefined），后端缺省探针 hi
         ...(firstMessage.trim() ? { firstMessage: firstMessage.trim() } : {}),
       });
+      if (!mountedRef.current || gen !== operationGen.current) return;
       if ("kind" in r) {
         // 400/409 是类型化返回值（业务流，非异常）——分診文案后留在表单可改可重试
         if (r.kind === "conflict") {
@@ -549,7 +760,37 @@ export default function CreateSessionSheet({
           setFormError(
             createConflictLabel(r.reasonCode) ?? i18n.t("mobile.create.conflictTaskActive")
           );
+          // 结果未知 / 意图冲突：本机仍持原 ID，可只读核对原请求；绝不因冲突
+          // 改意图、换新 ID 伪新建（服务端按同 ID 异意图已拒绝）。
+          if (
+            tool === "opencode" &&
+            windowRequestId !== undefined &&
+            r.reasonCode !== undefined &&
+            REQUEST_VERIFIABLE_CONFLICT_CODES.has(r.reasonCode)
+          ) {
+            setRequestVerify({
+              directory: effectivePath,
+              requestId: windowRequestId,
+              phase: "idle",
+              sessionId: null,
+              windowIdentity: null,
+            });
+          }
         } else {
+          if (windowRequestId !== undefined) {
+            if (
+              r.retryableBeforeLaunch !== true ||
+              !releasePending(effectivePath, windowRequestId)
+            ) {
+              setRequestVerify({
+                directory: effectivePath,
+                requestId: windowRequestId,
+                phase: r.retryableBeforeLaunch === true ? "not_started" : "idle",
+                sessionId: null,
+                windowIdentity: null,
+              });
+            }
+          }
           // 后端 reason（定位详情，如黑名单命中段+所属表）优先于本地码表——
           // 修复批 I1：定位信息直达用户，缺省再按码表/兜底（评审建议形态）
           setFormError(
@@ -576,6 +817,7 @@ export default function CreateSessionSheet({
       startedAtRef.current = Date.now();
       setTaskId(r.taskId);
     } catch (e) {
+      if (!mountedRef.current || gen !== operationGen.current) return;
       if (
         tool === "opencode" &&
         e instanceof ApiError &&
@@ -596,6 +838,21 @@ export default function CreateSessionSheet({
       if (e instanceof ApiError && e.status === 403) {
         // 评审修复④：设备失效在本面板可辨（cookie 判废）——如实指向重新配对
         setFormError(i18n.t("mobile.create.deviceInvalid"));
+      } else if (
+        tool === "opencode" &&
+        windowRequestId !== undefined &&
+        !(e instanceof ApiError && (e.status === 400 || e.status === 409))
+      ) {
+        // 图2 POST 丢回执（网络/5xx）：请求可能已被主机受理。按目录保留原 ID，
+        // 只提供只读核对入口；绝不自动重发、绝不生成新 ID 冒充新建。
+        setRequestVerify({
+          directory: effectivePath,
+          requestId: windowRequestId,
+          phase: "idle",
+          sessionId: null,
+          windowIdentity: null,
+        });
+        setFormError(i18n.t("mobile.create.windowReceiptUnknown"));
       } else {
         // ApiError（5xx/网络）：通用文案（Board 会话通道会统一判废 403 会话态）
         setFormError(i18n.t("mobile.create.createRequestFailed"));
@@ -605,7 +862,233 @@ export default function CreateSessionSheet({
       nativeWriteInFlight.current = false;
       setSubmitting(false);
     }
-  }, [tool, effectivePath, firstMessage, clearNativeRequest]);
+  }, [tool, effectivePath, firstMessage, clearNativeRequest, releasePending]);
+
+  /** 终态/失效/取消 → 回表单（已填项保留）；msg 为中性提示（取消跟踪用） */
+  const backToForm = useCallback((msg?: string) => {
+    // 任何回表单动作都作废旧代次：在途 GET 的迟到结果不得清掉新任务
+    operationGen.current += 1;
+    // 轮询只认「成功提交当前 task 的绑定记录」：取消/回表单即丢弃，
+    // 不得让旧 windowRequest 在切工具后被下一轮轮询带上。
+    taskPendingRequest.current = null;
+    windowRequest.current = null;
+    setDoneBinding(null);
+    boundOpenCodeRequest.current = null;
+    setTaskId(null);
+    setPhase(null);
+    setDetail(null);
+    setSessionId(null);
+    setNoTask(false);
+    setWaitHint(false);
+    setStalledHint(false);
+    setDeviceInvalid(false);
+    setWindowUnverified(false);
+    setReceiptYellow(false);
+    if (msg !== undefined) {
+      setFormError(null);
+      setNotice(msg);
+    }
+  }, []);
+
+  /** taskId 跨重启可复用：task status 的 no_task / 请求不识别不能凭空清 pending。
+   *  转原 requestId 的持久状态核对——只有主机明确证明的 not_started/confirmed 才
+   *  给对应出口，unknown 保留原 ID 待核对，绝不重发 POST。 */
+  const fallbackToPersistentStatus = useCallback(
+    async (ctx: { directory: string; id: string }, gen: number, isAlive: () => boolean) => {
+      // await 返回后必须复核：用户可能已取消/切目录/开始 B（issue 4）
+      const settle = (state: RequestVerifyState, error: string | null) => {
+        if (!mountedRef.current || !isAlive() || gen !== operationGen.current) return;
+        const localCleared = state.phase !== "confirmed" || releasePending(ctx.directory, ctx.id);
+        setRequestVerify(state);
+        setVerifyWaitHint(false);
+        setFormError(localCleared ? error : i18n.t("mobile.create.pendingClearFailed"));
+        backToForm();
+      };
+      try {
+        const result = await fetchSessionCreateRequestStatus(ctx.id);
+        if (result.status === "confirmed" && result.sessionId && result.windowIdentity) {
+          settle(
+            {
+              directory: ctx.directory,
+              requestId: ctx.id,
+              phase: "confirmed",
+              sessionId: result.sessionId,
+              windowIdentity: result.windowIdentity,
+            },
+            null
+          );
+        } else if (result.status === "not_started") {
+          settle(
+            {
+              directory: ctx.directory,
+              requestId: ctx.id,
+              phase: "not_started",
+              sessionId: null,
+              windowIdentity: null,
+            },
+            i18n.t("mobile.create.requestStatusNotStarted")
+          );
+        } else {
+          settle(
+            {
+              directory: ctx.directory,
+              requestId: ctx.id,
+              phase: "unknown",
+              sessionId: null,
+              windowIdentity: null,
+            },
+            i18n.t("mobile.create.requestStatusUnknown")
+          );
+        }
+      } catch {
+        // 核对失败（404/网络/错回执）：保留原 ID，回到表单并给出可再核对的入口
+        settle(
+          {
+            directory: ctx.directory,
+            requestId: ctx.id,
+            phase: "idle",
+            sessionId: null,
+            windowIdentity: null,
+          },
+          i18n.t("mobile.create.requestCheckFailed")
+        );
+      }
+    },
+    [backToForm, releasePending]
+  );
+
+  /** 只读核对：只 GET 原 requestId 的持久状态，绝不 POST、绝不生成新 ID。
+   *  in-flight 闩防止连点产生多次 GET；未知态保留按钮可继续核对。 */
+  const checkRequestStatus = useCallback(
+    async (target: RequestVerifyState) => {
+      if (verifyInFlight.current) return;
+      const gen = operationGen.current;
+      const controller = new AbortController();
+      verifyInFlight.current = controller;
+      lastCheck.current = { gen, id: target.requestId };
+      setCheckingRequestId(target.requestId);
+      setFormError(null);
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      try {
+        const result = await Promise.race([
+          fetchSessionCreateRequestStatus(target.requestId, controller.signal),
+          new Promise<never>((_, reject) => {
+            timer = setTimeout(() => {
+              controller.abort();
+              reject(new Error("OpenCode create status timed out"));
+            }, 5000);
+          }),
+        ]);
+        if (!mountedRef.current || gen !== operationGen.current) return;
+        if (result.status === "confirmed" && result.sessionId && result.windowIdentity) {
+          if (!releasePending(target.directory, target.requestId)) {
+            setFormError(i18n.t("mobile.create.pendingClearFailed"));
+          }
+          setRequestVerify({
+            ...target,
+            phase: "confirmed",
+            sessionId: result.sessionId,
+            windowIdentity: result.windowIdentity,
+          });
+          setVerifyWaitHint(false);
+        } else if (result.status === "not_started") {
+          setRequestVerify({
+            ...target,
+            phase: "not_started",
+            sessionId: null,
+            windowIdentity: null,
+          });
+          setVerifyWaitHint(false);
+          setFormError(i18n.t("mobile.create.requestStatusNotStarted"));
+        } else {
+          setRequestVerify({ ...target, phase: "unknown", sessionId: null, windowIdentity: null });
+          setVerifyWaitHint(false);
+          setFormError(i18n.t("mobile.create.requestStatusUnknown"));
+        }
+      } catch {
+        if (mountedRef.current && gen === operationGen.current) {
+          setRequestVerify({ ...target, phase: "unknown", sessionId: null, windowIdentity: null });
+          setVerifyWaitHint(false);
+          setFormError(i18n.t("mobile.create.requestStatusUnknown"));
+        }
+      } finally {
+        if (timer !== undefined) clearTimeout(timer);
+        if (verifyInFlight.current === controller) {
+          verifyInFlight.current = null;
+          setCheckingRequestId(null);
+        }
+      }
+    },
+    [releasePending]
+  );
+
+  // 进入已有记录的目录时只读核对一次。短延时避免输入路径时逐字发请求。
+  useEffect(() => {
+    if (tool !== "opencode" || !effectivePath || taskId !== null || nativeRequestId !== null)
+      return;
+    const id = readOpenCodePendingId(effectivePath);
+    if (!id) return;
+    const gen = operationGen.current;
+    const target: RequestVerifyState = {
+      directory: effectivePath,
+      requestId: id,
+      phase: "idle",
+      sessionId: null,
+      windowIdentity: null,
+    };
+    setRequestVerify((prev) => (prev?.requestId === id ? prev : target));
+    const timer = setTimeout(() => {
+      if (gen !== operationGen.current || readOpenCodePendingId(effectivePath) !== id) return;
+      if (lastCheck.current?.gen === gen && lastCheck.current.id === id) return;
+      void checkRequestStatus(target);
+    }, 350);
+    return () => clearTimeout(timer);
+  }, [tool, effectivePath, taskId, nativeRequestId, checkRequestStatus]);
+
+  /** 结束本机跟踪不重发。unknown 仍是未知，另建只能由后续表单提交发起。 */
+  const finishRequestCheck = useCallback(() => {
+    if (!requestVerify || requestVerify.phase === "idle" || verifyInFlight.current) return;
+    if (!releasePending(requestVerify.directory, requestVerify.requestId)) {
+      setFormError(i18n.t("mobile.create.pendingClearFailed"));
+      return;
+    }
+    operationGen.current += 1;
+    setRequestVerify(null);
+    setVerifyWaitHint(false);
+    setDoneBinding(null);
+    boundOpenCodeRequest.current = null;
+    setFormError(null);
+    if (requestVerify.phase === "unknown") {
+      setFirstMessage("");
+      setNotice(i18n.t("mobile.create.stoppedCheckingUnknown"));
+    } else {
+      setNotice(null);
+    }
+  }, [requestVerify, releasePending]);
+
+  /** confirmed 查看入口：只按 SID + 精确 windowIdentity 匹配已有看板卡，
+   *  绝不选同 SID 的兄弟窗；找不到时明确等待，不伪造 Session、不导航。 */
+  const viewConfirmedSession = useCallback(() => {
+    if (
+      !requestVerify ||
+      requestVerify.phase !== "confirmed" ||
+      !requestVerify.sessionId ||
+      !requestVerify.windowIdentity
+    ) {
+      return;
+    }
+    const hit = findExactOpenCodeSession(
+      boardSessions,
+      requestVerify.sessionId,
+      requestVerify.windowIdentity
+    );
+    if (hit === null) {
+      setVerifyWaitHint(true);
+      return;
+    }
+    onOpenSession?.(hit);
+    onClose();
+  }, [requestVerify, boardSessions, onOpenSession, onClose]);
 
   // 进度轮询（2s，挂入即拍）：终态（done/failed）与失效（no_task）即停；
   // 单拍网络异常不终止——任务在主机侧继续跑，兔维斯 重启会以 404 no_task 判定，
@@ -613,15 +1096,42 @@ export default function CreateSessionSheet({
   useEffect(() => {
     if (taskId === null) return;
     let alive = true;
+    const gen = operationGen.current;
     let timer: ReturnType<typeof setTimeout> | null = null;
+    /** 确认事实与本机清理分开。存储失败时留在可重新结案的表单，不静默跳转。 */
+    const settleTaskPending = (
+      pending: { directory: string; id: string } | null,
+      terminal: Pick<RequestVerifyState, "phase" | "sessionId" | "windowIdentity">
+    ) => {
+      if (!mountedRef.current || !alive || gen !== operationGen.current) return false;
+      if (pending === null || releasePending(pending.directory, pending.id)) return true;
+      setRequestVerify({ directory: pending.directory, requestId: pending.id, ...terminal });
+      setVerifyWaitHint(false);
+      setFormError(i18n.t("mobile.create.pendingClearFailed"));
+      backToForm();
+      return false;
+    };
     const poll = async () => {
       let scheduleNext = true;
       try {
-        const r = await fetchCreateStatus(taskId);
-        if (!alive) return;
+        // taskId 跨重启可复用：OpenCode 带原 ID 轮询时，快照必须明确 echo 同 ID
+        // （且 tool 若出现须相同）才认领；缺失/不符一律转原 ID 的持久 GET。
+        // 只用本次成功提交该 task 时登记的绑定记录；不回退到上次 OpenCode
+        // windowRequest（取消后切别的工具会把旧 ID 带进新一轮轮询）。
+        const pendingCtx = taskPendingRequest.current;
+        const r = await fetchCreateStatus(taskId, pendingCtx?.id);
+        if (!alive || gen !== operationGen.current) return;
         if ("kind" in r) {
           scheduleNext = false;
-          setNoTask(true);
+          if (pendingCtx !== null) {
+            await fallbackToPersistentStatus(pendingCtx, gen, () => alive);
+          } else {
+            setNoTask(true);
+          }
+        } else if (pendingCtx !== null && !statusBoundToRequest(r, pendingCtx.id, "opencode")) {
+          // 缺 echo / echo 不等 / 工具不符：不可信，转原 ID 持久核对，不清 pending
+          scheduleNext = false;
+          await fallbackToPersistentStatus(pendingCtx, gen, () => alive);
         } else {
           setPhase(r.phase);
           setDetail(r.detail);
@@ -632,27 +1142,57 @@ export default function CreateSessionSheet({
           if (r.phase === "done" && r.sessionId === null && tool === "opencode") {
             setWindowUnverified(true);
           }
-          if (
-            (r.phase === "done" && r.sessionId !== null) ||
-            (r.phase === "failed" && r.retryableBeforeLaunch === true)
-          ) {
-            // 仅确认成功或主机证明没有启动时，清除匹配目录和 ID 的待核对记录。
-            const pending = taskPendingRequest.current;
-            if (pending !== null) {
-              forgetOpenCodePendingId(pending.directory, pending.id);
-              if (
-                windowRequest.current !== null &&
-                windowRequest.current.directory === pending.directory &&
-                windowRequest.current.id === pending.id
-              ) {
-                windowRequest.current = null;
-              }
-              taskPendingRequest.current = null;
+          if (r.phase === "failed" && r.retryableBeforeLaunch === true) {
+            // 主机证明没有启动：绑定已由 echo 校验，安全释放该目录记录。
+            if (
+              !settleTaskPending(pendingCtx, {
+                phase: "not_started",
+                sessionId: null,
+                windowIdentity: null,
+              })
+            )
+              return;
+          }
+          if (r.phase === "done" && r.sessionId !== null) {
+            // 图2 done 导航只认 SID + 精确 windowIdentity：优先用后端回显，
+            // 否则按原 ID 持久 GET（backend 正在确认是否可直接附字段）。
+            const sid = r.sessionId;
+            if (typeof r.windowIdentity === "string" && r.windowIdentity) {
+              const binding = { sessionId: sid, windowIdentity: r.windowIdentity };
+              if (!settleTaskPending(pendingCtx, { phase: "confirmed", ...binding })) return;
+              setDoneBinding(binding);
+            } else if (pendingCtx !== null) {
+              void fetchSessionCreateRequestStatus(pendingCtx.id)
+                .then((status) => {
+                  if (
+                    !mountedRef.current ||
+                    !alive ||
+                    gen !== operationGen.current ||
+                    status.status !== "confirmed" ||
+                    !status.sessionId ||
+                    !status.windowIdentity ||
+                    status.sessionId !== sid
+                  ) {
+                    return;
+                  }
+                  const binding = {
+                    sessionId: status.sessionId,
+                    windowIdentity: status.windowIdentity,
+                  };
+                  if (!settleTaskPending(pendingCtx, { phase: "confirmed", ...binding })) return;
+                  setDoneBinding(binding);
+                })
+                .catch(() => {
+                  /* 持久核对失败：无精确身份，导航 effect 保持等待，不选裸 SID */
+                });
             }
           }
           if (r.phase === "done" || r.phase === "failed") scheduleNext = false;
         }
       } catch (e) {
+        // 迟到的 403 必须复核代次：用户可能已取消/开始 B，旧轮询的失效态
+        // 不得覆盖新任务（与 no_task 后 await GET 同一纪律）。
+        if (!alive || gen !== operationGen.current) return;
         if (e instanceof ApiError && e.status === 403) {
           // 评审修复④：设备失效——停拍并置失效态（继续轮询只会 403 空转）
           scheduleNext = false;
@@ -679,19 +1219,34 @@ export default function CreateSessionSheet({
     };
     // tool 只用于「OpenCode 无 SID 的 done 判为不可核对」；进度态下工具不可改，
     // 入依赖仅满足 exhaustive-deps（不会引发额外重启轮询的语义）。
-  }, [taskId, tool]);
+  }, [taskId, tool, fallbackToPersistentStatus, releasePending, backToForm]);
 
   // done + sessionId → 看板快照见新卡才跳：以快照里的真实 Session 对象复用既有
   // 导航（onOpenSession = App.setSelected），不新造路由、不伪造字段。快照未到时
   // 等 Board 的 SSE/轮询把 boardSessions 推新（本组件零额外轮询），至多 WAIT_BOARD_MS
   useEffect(() => {
     if (phase !== "done" || sessionId === null || navigatedRef.current) return;
-    const hit = boardSessions.find((s) => s.agentType === tool && s.id === sessionId);
+    let hit: Session | undefined;
+    if (boundOpenCodeRequest.current !== null) {
+      // 图2：Windows OpenCode 只按持久核对的 SID + 精确 windowIdentity 匹配，
+      // 缺绑定时保持等待，绝不凭裸 SID 选中同名兄弟窗（issue 3）。
+      if (doneBinding === null || doneBinding.sessionId !== sessionId) return;
+      const match = findExactOpenCodeSession(
+        boardSessions,
+        doneBinding.sessionId,
+        doneBinding.windowIdentity
+      );
+      if (match === null) return;
+      hit = match;
+    } else {
+      // 其它工具：保持既有裸 SID 导航语义（零漂移）
+      hit = boardSessions.find((s) => s.agentType === tool && s.id === sessionId);
+    }
     if (!hit) return;
     navigatedRef.current = true;
     onOpenSession?.(hit);
     onClose();
-  }, [phase, sessionId, boardSessions, tool, onOpenSession, onClose]);
+  }, [phase, sessionId, doneBinding, boardSessions, tool, onOpenSession, onClose]);
 
   // done 后的上板等待时限：超时置如实提示（不阻断——上板晚到仍走上方 effect 跳转）
   useEffect(() => {
@@ -700,24 +1255,6 @@ export default function CreateSessionSheet({
     const t = setTimeout(() => setWaitHint(true), WAIT_BOARD_MS);
     return () => clearTimeout(t);
   }, [phase, sessionId]);
-
-  /** 终态/失效/取消 → 回表单（已填项保留）；msg 为中性提示（取消跟踪用） */
-  const backToForm = useCallback((msg?: string) => {
-    setTaskId(null);
-    setPhase(null);
-    setDetail(null);
-    setSessionId(null);
-    setNoTask(false);
-    setWaitHint(false);
-    setStalledHint(false);
-    setDeviceInvalid(false);
-    setWindowUnverified(false);
-    setReceiptYellow(false);
-    if (msg !== undefined) {
-      setFormError(null);
-      setNotice(msg);
-    }
-  }, []);
 
   const activeHint = (
     <p
@@ -745,6 +1282,22 @@ export default function CreateSessionSheet({
           ✕
         </button>
       </header>
+      {nativeRequestId === null && taskId === null && (
+        <div className="shrink-0 border-b border-[var(--cb)] px-4 py-2">
+          {effectivePath && (
+            <p className="mb-1 truncate text-xs text-[var(--mut)]">{effectivePath}</p>
+          )}
+          <button
+            type="button"
+            data-testid="create-submit"
+            disabled={!canSubmit}
+            onClick={() => void handleSubmit()}
+            className="w-full rounded-[var(--rr)] bg-[var(--btnp)] px-3 py-2 text-sm font-medium text-[var(--btnpt)] disabled:opacity-40"
+          >
+            {i18n.t(submitting ? "mobile.create.submitting" : "mobile.create.submit")}
+          </button>
+        </div>
+      )}
       <div className="flex-1 overflow-y-auto px-4 py-4">
         {nativeRequestId ? (
           <section className="space-y-3" data-testid="opencode-create-receipt">
@@ -880,6 +1433,7 @@ export default function CreateSessionSheet({
                 projects={projects.slice(0, CREATE_RECENT_CHIPS_MAX)}
                 selectedPath={selectedPath}
                 manualMode={manualMode}
+                disabled={submitting}
                 onPick={pickRecent}
               />
             )}
@@ -894,10 +1448,85 @@ export default function CreateSessionSheet({
             {formError && (
               <p
                 data-testid="create-error"
-                className="mb-3 rounded-[var(--rr)] bg-red-500/10 px-3 py-2 text-xs text-red-700 dark:text-red-400"
+                className={`mb-3 rounded-[var(--rr)] px-3 py-2 text-xs ${
+                  requestVerify?.phase === "unknown"
+                    ? "bg-[var(--cbg)] text-[var(--mut)]"
+                    : "bg-red-500/10 text-red-700 dark:text-red-400"
+                }`}
               >
                 {formError}
               </p>
+            )}
+
+            {/* 图2 单次持久状态核对（Windows OpenCode 旧链丢回执/409 结果未知）：
+                只 GET 本机按目录保留的原 requestId，绝不自动 POST / 生成新 ID。
+                未知可手动结束跟踪；已确认可查看精确窗口，也可回表单另建。 */}
+            {requestVerify && (
+              <section
+                data-testid="create-request-verify"
+                className="mb-4 space-y-2 rounded-[var(--rr)] border border-[var(--cb)] bg-[var(--cbg)] p-3"
+              >
+                <p className="text-xs break-all text-[var(--mut)]">{requestVerify.requestId}</p>
+                {(requestVerify.phase === "idle" || requestVerify.phase === "unknown") && (
+                  <button
+                    type="button"
+                    data-testid="create-verify"
+                    disabled={submitting || checkingRequestId === requestVerify.requestId}
+                    onClick={() => void checkRequestStatus(requestVerify)}
+                    className="rounded-[var(--rr)] border border-[var(--cb)] px-3 py-2 text-sm"
+                  >
+                    {i18n.t(
+                      checkingRequestId === requestVerify.requestId
+                        ? "mobile.create.checkingRequest"
+                        : "mobile.create.verifyRequest"
+                    )}
+                  </button>
+                )}
+                {requestVerify.phase === "unknown" && (
+                  <button
+                    type="button"
+                    data-testid="create-stop-checking"
+                    disabled={submitting || checkingRequestId === requestVerify.requestId}
+                    onClick={finishRequestCheck}
+                    className="block text-sm underline"
+                  >
+                    {i18n.t("mobile.create.stopChecking")}
+                  </button>
+                )}
+                {(requestVerify.phase === "not_started" || requestVerify.phase === "confirmed") && (
+                  <button
+                    type="button"
+                    data-testid="create-new-request"
+                    onClick={finishRequestCheck}
+                    className="rounded-[var(--rr)] bg-[var(--btnp)] px-3 py-2 text-sm font-medium text-[var(--btnpt)]"
+                  >
+                    {i18n.t("mobile.create.newRequest")}
+                  </button>
+                )}
+                {requestVerify.phase === "confirmed" && (
+                  <>
+                    <p className="text-xs text-[var(--mut)]">
+                      {i18n.t("mobile.create.requestStatusConfirmed")}
+                    </p>
+                    <button
+                      type="button"
+                      data-testid="create-view-session"
+                      onClick={viewConfirmedSession}
+                      className="block text-sm underline"
+                    >
+                      {i18n.t("mobile.create.nativeViewSession")}
+                    </button>
+                    {verifyWaitHint && (
+                      <p
+                        data-testid="create-verify-wait-hint"
+                        className="text-xs text-amber-600 dark:text-amber-400"
+                      >
+                        {i18n.t("mobile.create.confirmedWaitingBoard")}
+                      </p>
+                    )}
+                  </>
+                )}
+              </section>
             )}
 
             {/* 工具四选：受管名单之外置灰标「未启用」（host.enabledTools，Board P8d
@@ -919,9 +1548,14 @@ export default function CreateSessionSheet({
                       key={t}
                       type="button"
                       data-testid={`create-tool-${t}`}
-                      disabled={disabled}
+                      disabled={disabled || submitting}
                       aria-pressed={selected}
-                      onClick={() => setTool(t)}
+                      onClick={() => {
+                        // 提交等待期间冻结目标：切工具同样会推进代次丢 taskId。
+                        if (selected || submitting) return;
+                        resetDirectoryFeedback();
+                        setTool(t);
+                      }}
                       className={
                         selected
                           ? "rounded-full bg-[var(--btnp)] px-3 py-1 text-xs font-medium text-[var(--btnpt)]"
@@ -952,7 +1586,12 @@ export default function CreateSessionSheet({
                         type="button"
                         data-testid={`create-project-${i}`}
                         aria-pressed={!manualMode && selectedPath === p.path}
+                        disabled={submitting}
                         onClick={() => {
+                          // 提交等待期间冻结目标（POST 在途换目录会丢真实 taskId）；
+                          // 平时切项目：旧目录的待核对态不跟随（原 ID 仍按目录保留）
+                          if (submitting) return;
+                          resetDirectoryFeedbackIfChanged(p.path);
                           setManualMode(false);
                           setSelectedPath(p.path);
                         }}
@@ -982,7 +1621,15 @@ export default function CreateSessionSheet({
                 type="button"
                 data-testid="create-manual-toggle"
                 aria-pressed={manualMode}
-                onClick={() => setManualMode((v) => !v)}
+                disabled={submitting}
+                onClick={() => {
+                  // 提交等待期间冻结目标（模式切换改变 effectivePath，代次推进
+                  // 会让 POST 落地的真实 taskId 被丢弃）；核对在途仍可切目录。
+                  if (submitting) return;
+                  // 切模式即换实际目标（口径与手填输入一致）：改变则统一清场。
+                  resetDirectoryFeedbackIfChanged(manualMode ? selectedPath : manualPath.trim());
+                  setManualMode((v) => !v);
+                }}
                 className={`rounded-full px-3 py-1 text-xs ${
                   manualMode
                     ? "bg-[var(--btnp)] text-[var(--btnpt)]"
@@ -997,7 +1644,14 @@ export default function CreateSessionSheet({
                     type="text"
                     data-testid="create-manual-input"
                     value={manualPath}
-                    onChange={(e) => setManualPath(e.target.value)}
+                    disabled={submitting}
+                    onChange={(e) => {
+                      // 提交等待期间冻结目标（手填改路径同样会推进代次丢 taskId）。
+                      if (submitting) return;
+                      // 改路径即换窗目标：旧目录的待核对态不跟随（原 ID 按目录留存）
+                      resetDirectoryFeedbackIfChanged(e.target.value.trim());
+                      setManualPath(e.target.value);
+                    }}
                     placeholder="X:\path\to\project"
                     className="mt-2 w-full rounded-[var(--rr)] border border-[var(--cb)] bg-[var(--cbg)] px-3 py-2 text-sm text-[var(--tx)] placeholder:text-[var(--mut)]"
                   />
@@ -1037,16 +1691,6 @@ export default function CreateSessionSheet({
             </section>
 
             {formYellow && activeHint}
-
-            <button
-              type="button"
-              data-testid="create-submit"
-              disabled={!canSubmit}
-              onClick={() => void handleSubmit()}
-              className="w-full rounded-[var(--rr)] bg-[var(--btnp)] px-3 py-2 text-sm font-medium text-[var(--btnpt)] disabled:opacity-40"
-            >
-              {i18n.t(submitting ? "mobile.create.submitting" : "mobile.create.submit")}
-            </button>
           </>
         ) : deviceInvalid ? (
           // 评审修复④：进度轮询/提交遇 403 = 设备 cookie 判废——停拍并如实指向

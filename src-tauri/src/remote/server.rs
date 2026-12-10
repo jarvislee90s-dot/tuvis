@@ -651,13 +651,21 @@ pub struct CreateLaunchRequest {
     pub cwd: String,
 }
 
+#[derive(Clone)]
+pub struct CreateManagedPin {
+    pub descriptor: crate::services::opencode_native::types::ServiceDescriptor,
+    /// Windows GetProcessTimes FILETIME，避免同秒 PID 复用。
+    pub service_creation: u64,
+}
+
 /// 直起成功后的根锚：**本次请求亲手拉起的** TUI 根进程 pid + `GetProcessTimes`
-/// 创建代际（Unix 毫秒，OS 精确值）。与 sysinfo 整秒 `start_time` 不同，此值可在
-/// 发包前做等值复核——同路径进程在 1s 内复用 PID 会被代际失配拒掉。
+/// 创建时刻及原始 FILETIME。发包前必须使用 FILETIME 做等值复核，
+/// 毫秒值仅用于与消息及会话时间比较。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct LaunchedRoot {
     pub pid: u32,
     pub created_ms: u64,
+    pub root_creation_filetime: Option<u64>,
 }
 
 /// **受控直起**缝类型（共享新建，2026-12-08）：用冻结的绝对入口 + 调用方固定 argv
@@ -709,7 +717,13 @@ pub type CreateConfirmFn = dyn Fn(
 /// 只有正文与提交键都写成功才返回）——管线用它当物化回读的「新 user 消息」下界。
 /// Windows 生产 = `windows_console::inject_text_spec_strict`；测试 = 记录
 /// (pid, created, text) 并回固定时间戳。其它平台如实 `Err`（无此注入面）。
-pub type CreateStrictTextFn = dyn Fn(u32, u64, &str, &crate::inject::families::FamilySpec) -> Result<i64, String>
+pub type CreateStrictTextFn = dyn Fn(
+        u32,
+        u64,
+        &str,
+        &crate::inject::families::FamilySpec,
+        &dyn Fn() -> Result<(), String>,
+    ) -> Result<i64, String>
     + Send
     + Sync;
 
@@ -726,6 +740,11 @@ pub type CreateStrictKeyFn = dyn Fn(u32, u64, &str, &crate::inject::families::Fa
 /// 生产 = `monitor::opencode_observation::windows_opened_session_for(pid, creation, sid)`
 /// （Windows）；测试 = 脚本化假体；非 Windows 恒 None。
 pub type CreateOpenedProbeFn = dyn Fn(u32, u64, &str) -> Option<bool> + Send + Sync;
+
+/// **已确认新窗身份复核缝**：参数 = (本次已核验 TUI pid, 原 OS 创建代际 FILETIME,
+/// 会话 id, 投影实际使用的 `windowIdentity`)。只回答该身份是否仍属同 pid/同代际
+/// 的唯一 `Opened`，不另按裸 SID 找候选。非 Windows 恒 false。
+pub type CreateWindowIdentityVerifyFn = dyn Fn(u32, u64, &str, &str) -> bool + Send + Sync;
 
 /// **严格 PID 屏读**缝（阻断①的读侧）：参数 = (本次已核验 TUI pid, 该目标的 OS
 /// 创建代际 Unix 毫秒)；只附加该 pid 本体读可见窗口，附加前在临界区内以持句柄
@@ -748,6 +767,52 @@ pub type CreateReadbackFn = dyn Fn(
         i64,
     ) -> Result<Option<crate::inject::create_discover::NewSessionEvidence>, String>
     + Send
+    + Sync;
+
+/// 托管 pin 准备缝（clippy::type_complexity 收敛别名，对齐 [`CreateReadbackFn`] 先例）：
+/// 参数 = (native hub, 目标目录)；生产 = 创建托管服务并冻结其 pin。
+pub type CreatePrepareManagedFn = dyn Fn(
+        &crate::services::opencode_native::NativeHub,
+        &std::path::Path,
+    ) -> Result<CreateManagedPin, String>
+    + Send
+    + Sync;
+
+/// 托管窗口复核缝（clippy::type_complexity 收敛别名）：参数 = (native hub, pin,
+/// 已核验 TUI 目标, 目标目录)。
+pub type CreateVerifyManagedWindowFn = dyn Fn(
+        &crate::services::opencode_native::NativeHub,
+        &CreateManagedPin,
+        &crate::window::launch_track::TuiTarget,
+        &std::path::Path,
+    ) -> Result<(), String>
+    + Send
+    + Sync;
+
+/// 托管服务代际复核缝（clippy::type_complexity 收敛别名）：参数 = (native hub, pin,
+/// 目标目录)。
+pub type CreateVerifyManagedGenerationFn = dyn Fn(
+        &crate::services::opencode_native::NativeHub,
+        &CreateManagedPin,
+        &std::path::Path,
+    ) -> Result<(), String>
+    + Send
+    + Sync;
+
+/// 新建成功投影缝（clippy::type_complexity 收敛别名）：参数 = (RemoteState, 会话 id,
+/// 已核验 TUI 目标, 设备)；返回本次实际使用的普通逐窗身份 + 会话 id。
+pub type CreateProjectCreatedWindowFn = dyn Fn(
+        &std::sync::Arc<RemoteState>,
+        &str,
+        &crate::window::launch_track::TuiTarget,
+        &str,
+    ) -> Result<
+        (
+            crate::services::opencode_native::types::PublicNativeView,
+            String,
+        ),
+        String,
+    > + Send
     + Sync;
 
 /// 远程新建会话任务共享态（C6）：**内存态，不持久化**——兔维斯 重启即丢任务，
@@ -806,7 +871,8 @@ impl WindowRequestIntent {
 pub struct CreateTaskHub {
     /// 任务账本：task_id → 共享态（锁自愈取锁——毒锁不连坐）
     pub tasks: std::sync::Mutex<std::collections::HashMap<u64, CreateTaskShared>>,
-    /// 任务 id 自增（fetch_add + 1，从 1 起）
+    /// 任务 id 自增（fetch_add + 1）；stub 从 1 起，生产从每次启动的随机命名空间起，
+    /// 全程保持 JS safe integer 范围（见 `CreateTaskHub::production`）。
     pub next_id: std::sync::atomic::AtomicU64,
     /// 物化发现缝（生产 = discover_new_session + 真实家目录；测试 = tempdir/脚本假体）
     pub discoverer: Box<CreateDiscoverFn>,
@@ -838,6 +904,12 @@ pub struct CreateTaskHub {
     /// 发包前归属复核缝（阻断③，平台无关签名）：生产 Windows 转
     /// `launch_track::confirm_target`，非 Windows 恒 false。仅 tracked 路径消费。
     pub confirm_target: Box<CreateConfirmFn>,
+    pub prepare_managed: Box<CreatePrepareManagedFn>,
+    pub verify_managed_window: Box<CreateVerifyManagedWindowFn>,
+    pub verify_managed_generation: Box<CreateVerifyManagedGenerationFn>,
+    /// 成功投影同时返回**本次实际使用的**普通逐窗身份，供持久 confirmed 原样落库；
+    /// 生产按 pid + 原 FILETIME 唯一选中，不由调用方另按裸 SID 猜。
+    pub project_created_window: Box<CreateProjectCreatedWindowFn>,
     /// 严格 PID 文本注入缝（阻断①）：附加失败即停、绝不落祖先控制台。
     /// 仅 tracked 路径消费；其它工具继续经 `injector` 缝（语义不变）。
     pub inject_strict_text: Box<CreateStrictTextFn>,
@@ -848,6 +920,8 @@ pub struct CreateTaskHub {
     /// `opencode_observation::windows_opened_session_for`；非 Windows 恒 None
     /// （未知 = 不据此确认）。仅 tracked 路径消费。
     pub opened_probe: Box<CreateOpenedProbeFn>,
+    /// 持久 confirmed 前按投影实际使用的身份 + 原 FILETIME 复核（不暴露 PID/boot）。
+    pub window_identity_verify: Box<CreateWindowIdentityVerifyFn>,
     pub observer_ready: Box<dyn Fn(u32, u64) -> bool + Send + Sync>,
     /// 严格 PID 屏读缝（阻断①读侧）：tracked 路径的 dialog/idle 屏读一律经它，
     /// 附加失败即停、不读祖先控制台。旧 `screen_probe` 保持原样给其它工具。
@@ -870,7 +944,13 @@ impl CreateTaskHub {
     pub fn production() -> Self {
         Self {
             tasks: std::sync::Mutex::new(std::collections::HashMap::new()),
-            next_id: std::sync::atomic::AtomicU64::new(0),
+            // 生产 task id 用**每次启动随机命名空间**起算：≥ 1<<40，且上界 1<<40 + 2^52
+            // 仍远小于 JS safe integer（2^53-1），留足单调递增长度。跨重启后旧 taskId
+            // 几乎不可能撞到新任务（旧客户端 taskId 误命中别工具的风险由此收敛）；
+            // 测试 stub 仍从 0 起，固定 1/2 的 taskId 契约不变。
+            next_id: std::sync::atomic::AtomicU64::new(
+                (1u64 << 40) + (rand::random::<u64>() >> 12),
+            ),
             discoverer: Box::new(|tool, since, dir| {
                 let Some(home) = dirs::home_dir() else {
                     return Vec::new();
@@ -902,6 +982,7 @@ impl CreateTaskHub {
                     .map(|launched| LaunchedRoot {
                         pid: launched.anchor.root_pid,
                         created_ms: launched.anchor.root_created,
+                        root_creation_filetime: launched.anchor.root_creation_filetime,
                     })
                 }
                 // 非 Windows 无此起窗面（共享新建 OpenCode 分支只在 Windows 装配；
@@ -918,6 +999,7 @@ impl CreateTaskHub {
                     let anchor = crate::window::launch_track::LaunchAnchor {
                         root_pid: root.pid,
                         root_created: root.created_ms,
+                        root_creation_filetime: root.root_creation_filetime,
                     };
                     crate::window::launch_track::locate_tui(&anchor, scope)
                 }
@@ -933,6 +1015,7 @@ impl CreateTaskHub {
                     let anchor = crate::window::launch_track::LaunchAnchor {
                         root_pid: root.pid,
                         root_created: root.created_ms,
+                        root_creation_filetime: root.root_creation_filetime,
                     };
                     crate::window::launch_track::confirm_target(&anchor, target, scope)
                 }
@@ -942,16 +1025,141 @@ impl CreateTaskHub {
                     false
                 }
             }),
-            inject_strict_text: Box::new(|pid, created_ms, text, spec| {
+            prepare_managed: Box::new(|native, directory| {
+                let descriptor = native
+                    .discover_create_service(directory)
+                    .map_err(|e| e.code.to_string())?;
+                #[cfg(windows)]
+                {
+                    let service_creation =
+                        crate::services::opencode_native::process_creation(descriptor.runtime.pid)
+                            .ok_or_else(|| "service generation unavailable".to_string())?;
+                    tokio::runtime::Handle::current()
+                        .block_on(native.verify_create_service_info(directory, &descriptor))
+                        .map_err(|e| e.code.to_string())?;
+                    if crate::services::opencode_native::process_creation(descriptor.runtime.pid)
+                        != Some(service_creation)
+                    {
+                        return Err("service generation changed".into());
+                    }
+                    Ok(CreateManagedPin {
+                        descriptor,
+                        service_creation,
+                    })
+                }
+                #[cfg(not(windows))]
+                {
+                    let _ = descriptor;
+                    Err("unsupported platform".into())
+                }
+            }),
+            verify_managed_window: Box::new(|native, pin, target, directory| {
+                #[cfg(windows)]
+                {
+                    if crate::services::opencode_native::process_creation(
+                        pin.descriptor.runtime.pid,
+                    ) != Some(pin.service_creation)
+                    {
+                        return Err("service generation changed".into());
+                    }
+                    native
+                        .verify_create_window_peer(
+                            directory,
+                            &pin.descriptor,
+                            target.pid,
+                            target
+                                .creation_filetime
+                                .filter(|value| *value != 0)
+                                .ok_or_else(|| "target generation unavailable".to_string())?,
+                        )
+                        .map_err(|e| e.code.to_string())?;
+                    if crate::services::opencode_native::process_creation(
+                        pin.descriptor.runtime.pid,
+                    ) != Some(pin.service_creation)
+                    {
+                        return Err("service generation changed".into());
+                    }
+                    Ok(())
+                }
+                #[cfg(not(windows))]
+                {
+                    let _ = (native, pin, target, directory);
+                    Err("unsupported platform".into())
+                }
+            }),
+            verify_managed_generation: Box::new(|native, pin, directory| {
+                #[cfg(windows)]
+                if crate::services::opencode_native::process_creation(pin.descriptor.runtime.pid)
+                    != Some(pin.service_creation)
+                {
+                    return Err("service generation changed".into());
+                }
+                native
+                    .verify_create_generation(directory, &pin.descriptor)
+                    .map(|_| ())
+                    .map_err(|e| e.code.to_string())?;
+                #[cfg(windows)]
+                if crate::services::opencode_native::process_creation(pin.descriptor.runtime.pid)
+                    != Some(pin.service_creation)
+                {
+                    return Err("service generation changed".into());
+                }
+                Ok(())
+            }),
+            project_created_window: Box::new(|state, sid, target, device| {
+                #[cfg(windows)]
+                {
+                    let mut windows = state
+                        .opencode_native
+                        .windows_opened_sessions(Some(sid))
+                        .into_iter()
+                        .filter(|window| {
+                            window.pid == target.pid
+                                && target.creation_filetime.filter(|value| *value != 0)
+                                    == Some(window.process_creation)
+                        });
+                    let window = windows
+                        .next()
+                        .ok_or_else(|| "window identity unavailable".to_string())?;
+                    if windows.next().is_some() {
+                        return Err("window identity ambiguous".into());
+                    }
+                    let session =
+                        super::api::find_opencode_window_session(state, sid, &window.identity)
+                            .filter(|session| session.pid == target.pid)
+                            .ok_or_else(|| "window session unavailable".to_string())?;
+                    tokio::runtime::Handle::current()
+                        .block_on(state.opencode_native.windows_readonly_view(
+                            &session,
+                            None,
+                            Some(&window.identity),
+                            Some(device),
+                        ))
+                        // 返回投影**实际使用的**身份，持久写原样采用，避免后面按裸 SID
+                        // 另找候选认到同 SID 兄弟窗或换代后的 boot。
+                        .map(|view| (view, window.identity))
+                        .map_err(|e| e.code.to_string())
+                }
+                #[cfg(not(windows))]
+                {
+                    let _ = (state, sid, target, device);
+                    Err("unsupported platform".into())
+                }
+            }),
+            inject_strict_text: Box::new(|pid, created_ms, text, spec, before_submit| {
                 #[cfg(windows)]
                 {
                     crate::inject::windows_console::inject_text_spec_strict(
-                        pid, created_ms, text, spec,
+                        pid,
+                        created_ms,
+                        text,
+                        spec,
+                        before_submit,
                     )
                 }
                 #[cfg(not(windows))]
                 {
-                    let _ = (pid, created_ms, text, spec);
+                    let _ = (pid, created_ms, text, spec, before_submit);
                     Err("INJECT_STRICT_UNSUPPORTED: 当前平台无严格 PID 控制台注入面".to_string())
                 }
             }),
@@ -971,10 +1179,17 @@ impl CreateTaskHub {
             observer_ready: Box::new(|pid, creation_ms| {
                 #[cfg(windows)]
                 {
-                    crate::monitor::opencode_observation::windows_creation_observer_ready(
-                        pid,
-                        creation_ms,
-                    )
+                    let Some(ms) = (creation_ms / 10_000).checked_sub(11_644_473_600_000) else {
+                        return false;
+                    };
+                    creation_ms != 0
+                        && crate::services::opencode_native::process_creation(pid)
+                            == Some(creation_ms)
+                        && crate::monitor::opencode_observation::windows_creation_observer_ready(
+                            pid, ms,
+                        )
+                        && crate::services::opencode_native::process_creation(pid)
+                            == Some(creation_ms)
                 }
                 #[cfg(not(windows))]
                 {
@@ -985,16 +1200,39 @@ impl CreateTaskHub {
             opened_probe: Box::new(|pid, creation_ms, sid| {
                 #[cfg(windows)]
                 {
-                    crate::monitor::opencode_observation::windows_opened_session_for(
-                        pid,
-                        creation_ms,
-                        sid,
-                    )
+                    let ms = (creation_ms / 10_000).checked_sub(11_644_473_600_000)?;
+                    if creation_ms == 0
+                        || crate::services::opencode_native::process_creation(pid)
+                            != Some(creation_ms)
+                    {
+                        return None;
+                    }
+                    let result = crate::monitor::opencode_observation::windows_opened_session_for(
+                        pid, ms, sid,
+                    )?;
+                    (crate::services::opencode_native::process_creation(pid) == Some(creation_ms))
+                        .then_some(result)
                 }
                 #[cfg(not(windows))]
                 {
                     let _ = (pid, creation_ms, sid);
                     None
+                }
+            }),
+            window_identity_verify: Box::new(|pid, creation_filetime, sid, expected| {
+                #[cfg(windows)]
+                {
+                    crate::monitor::opencode_observation::windows_opened_identity_matches(
+                        pid,
+                        creation_filetime,
+                        sid,
+                        expected,
+                    )
+                }
+                #[cfg(not(windows))]
+                {
+                    let _ = (pid, creation_filetime, sid, expected);
+                    false
                 }
             }),
             strict_screen: Box::new(|pid, created_ms| {
@@ -1055,6 +1293,7 @@ impl CreateTaskHub {
                 Ok(LaunchedRoot {
                     pid: 4242,
                     created_ms: 1_700_000_000_000,
+                    root_creation_filetime: Some(133_444_736_000_000_000),
                 })
             }),
             // 测试假体：缺省「根即目标」（与 launcher 固定锚配套）；需要 Pending/
@@ -1064,6 +1303,7 @@ impl CreateTaskHub {
                     crate::window::launch_track::TuiTarget {
                         pid: root.pid,
                         created: root.created_ms,
+                        creation_filetime: root.root_creation_filetime,
                     },
                 )
             }),
@@ -1072,10 +1312,24 @@ impl CreateTaskHub {
             confirm_target: Box::new(|_, _, _| true),
             // 测试假体：记录型严格派发（与 RecordingInjector 同形态；零真实附加）；
             // 回固定提交时刻（非 0，便于回读断言）。
-            inject_strict_text: Box::new(|_, _, _, _| Ok(1)),
+            verify_managed_generation: Box::new(|_, _, _| {
+                Err("test managed generation not configured".into())
+            }),
+            project_created_window: Box::new(|_, _, _, _| {
+                Err("test projection not configured".into())
+            }),
+            prepare_managed: Box::new(|_, _| Err("test managed service not configured".into())),
+            verify_managed_window: Box::new(|_, _, _, _| {
+                Err("test managed window not configured".into())
+            }),
+            inject_strict_text: Box::new(|_, _, _, _, before_submit| {
+                before_submit()?;
+                Ok(1)
+            }),
             inject_strict_key: Box::new(|_, _, _, _| Ok(())),
             // 测试假体：默认「无观察」——需要「观察确认」形态的用例经字段覆写。
             opened_probe: Box::new(|_, _, _| None),
+            window_identity_verify: Box::new(|_, _, _, _| false),
             observer_ready: Box::new(|_, _| true),
             // 测试假体：严格屏读走脚本化 `screen_probe` 形态由用例覆写。
             strict_screen: Box::new(|_, _| {
@@ -1645,11 +1899,18 @@ fn api_router(
         // M6R–M9R Task 11：一键 resume 端点（R5，PIN 门禁内层 gate 结构性覆盖，
         // 新端点不需要各自鉴权代码；spawn 缝注入使测试零真开窗）
         .route("/session-open", post(api::session_open))
+        .route("/session-open/status", get(api::session_open_status))
         // C6 远程新建会话（spec §3/§5）：起窗 + 弹窗处置 + 首句注入 + 物化确认的
         // 异步任务三端点（PIN 门禁内层 gate 结构性覆盖，新端点不需要各自鉴权代码；
         // 任务簿内存态 + 全局单飞 + 审计三类行 create|dialog|send）
         .route("/session-create", post(api::session_create))
         .route("/session-create/status", get(api::session_create_status))
+        // 图2 单次持久交付状态：配对设备 + 原 requestId 只读核对（内存任务簿丢失后
+        // 仍可查；与 taskId status 独立，零 POST、零重投）。继承同一 PIN 门禁。
+        .route(
+            "/session-create/request-status",
+            get(api::session_create_request_status),
+        )
         .route("/create-projects", get(api::create_projects))
         // 历史会话区（spec 2026-09-20-mobile-archive-history §6.1）：懒加载列表 + 手动管理
         .route(
@@ -2075,7 +2336,7 @@ pub async fn serve(bind: &str, port: u16, state: Arc<RemoteState>) -> Result<(),
     #[cfg(windows)]
     serve_control.spawn_setup(setup_future);
     #[cfg(not(windows))]
-    let _ = tokio::spawn(setup_future);
+    drop(tokio::spawn(setup_future));
     #[cfg(not(windows))]
     let _ = bound_token;
     #[cfg(windows)]
@@ -3614,6 +3875,9 @@ mod tests {
     /// R6：快照等待期间连接已注册（早注册 + RAII），吊销/停服必须能关断本连接。
     /// 旧实现快照完成后才注册，等待窗口内 disconnect_all 对本连接无效。
     #[tokio::test]
+    // 有意串行：SSE_TEST_LOCK 串行化读进程级 any_connection() 计数的 SSE 用例
+    // （Fix 3 互斥，见 SSE_TEST_LOCK 定义处），guard 须活到用例尾。
+    #[allow(clippy::await_holding_lock)]
     async fn sse_disconnect_during_snapshot_wait_closes_stream() {
         let _sse = SSE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let state = test_state();
@@ -3629,7 +3893,7 @@ mod tests {
             .await
         });
         let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
-        while any_connection() == false && tokio::time::Instant::now() < deadline {
+        while !any_connection() && tokio::time::Instant::now() < deadline {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
         assert!(
@@ -3759,9 +4023,15 @@ mod tests {
     /// 在慢快照等待期被丢弃时守卫随之释放。此处用「在飞占位 + 注入扫描通道」制造
     /// 确定性的慢快照，100ms 后丢弃 handler future 模拟连接关闭，断言计数 2s 内归零。
     #[tokio::test]
+    // 有意串行：同上，SSE_TEST_LOCK 串行化进程级连接计数用例，guard 须活到用例尾。
+    #[allow(clippy::await_holding_lock)]
     async fn sse_handshake_aborted_before_snapshot_does_not_leak_connection() {
         let _sse = SSE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let mut state = test_state();
+        // 注册中的设备：events_with_owner 注册连接后会复验设备有效性，未配对的
+        // cookie 会走 Invalid 早退、永不调用快照夹具（started_rx 收到 Closed）。
+        // 这与被测的 RAII 握手期断开无关，故先把夹具设备落库再进 handler。
+        persist_device(&state, "ev-slow");
         let (started_tx, started_rx) = tokio::sync::mpsc::unbounded_channel::<()>();
         let (release_tx, release_rx) = std::sync::mpsc::channel();
         let release_rx = Arc::new(std::sync::Mutex::new(release_rx));
@@ -9188,9 +9458,6 @@ mod tests {
     /// "do you want to proceed"——M9R 评审 F3/D4 收紧后句式）
     const APPROVE_HIT_MSG: &str = "Do you want to proceed?";
 
-    /// opencode 多选题载荷（GET 快照用例；引号直接写——raw string 内不需转义）
-    const PAYLOAD_OC_MULTI: &str = r#"{"questions":[{"header":"优化重点","multiSelect":true,"question":"你希望这次优化重点放在哪些方面？","options":[{"label":"画面美感与细节"},{"label":"性能与兼容性"}]}]}"#;
-
     /// 审批选项（可批）：sess_a Waiting + last_message 命中 → 200 available=true +
     /// options 恰为 允许/拒绝 两项（**无 key 字段**——键位不外泄给 UI）+
     /// reason=null（非严格档不可批形态不下发降级文案，前端按自隐处理）+
@@ -11244,10 +11511,7 @@ mod tests {
         (state, inner, script)
     }
 
-    /// **丁T5 端到端⑨（自由作答的工具面）→ 批次戊 E4/E5/E6 更新**：kimi（Other 行）
-    /// /codex（Tab 备注）/opencode（own answer）均已升格走各自阶段机。本用例改钉
-    /// opencode freeText 的**阶段机中止**：喂无 opencode 锚的屏（claude free_row 形态）
-    /// → 第 1 段定位不到 own answer 行 → 200 failed{aborted:true}（零投递）。
+    /// OpenCode 旧自由作答入口在屏读和注入前拒绝；其他工具的阶段机用例独立保留。
     #[cfg(not(target_os = "macos"))]
     #[tokio::test]
     async fn question_free_text_refused_for_unverified_tools() {
@@ -11257,15 +11521,15 @@ mod tests {
             "sess_t5j",
             93u32,
         )] {
-            let (state, inner, _s) =
+            let (mut state, inner, _s) =
                 single_tool_scripted_state(tool, sid, pid, vec![screen_fixtures::free_row()]);
+            let reads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let observed = reads.clone();
+            Arc::get_mut(&mut state).unwrap().screen_probe = Arc::new(move |_, _| {
+                observed.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                None
+            });
             mark_question(&state, tool_id, sid, Q_SINGLE_PAYLOAD);
-            // 本用例验证旧屏读/注入契约，明确选择兼容策略。
-            crate::services::opencode_native::policy::write_policy(
-                &state.store,
-                crate::services::opencode_native::policy::OpenCodeInteractionPolicy::LegacyCompatible,
-            )
-            .unwrap();
             let app = router(state.clone());
             let r = app
                 .oneshot(req(
@@ -11278,15 +11542,16 @@ mod tests {
                 ))
                 .await
                 .unwrap();
-            assert_eq!(r.status(), 200, "opencode freeText 走阶段机（非 409）");
+            assert_eq!(r.status(), 409, "OpenCode 旧问答写入已退役");
             let body = body_string(r).await;
             assert!(
-                body.contains("aborted"),
-                "无 own answer 锚 → 阶段机中止：{body}"
+                body.contains("OC_LEGACY_DISABLED"),
+                "必须明确拒绝原因：{body}"
             );
+            assert_eq!(reads.load(std::sync::atomic::Ordering::SeqCst), 0);
             assert!(
                 inner.recorded_keys().is_empty() && inner.recorded().is_empty(),
-                "第 1 段定位即中止 → 零投递"
+                "旧入口拒绝后不得注入键或文本"
             );
         }
     }
@@ -11988,10 +12253,15 @@ mod tests {
     /// **opencode 屏读快照**（2026-10-05 推广批 F3）：opencode 会话 + 屏读探针返回
     /// 题页夹具（用户实测屏面形态）→ GET 载荷带 `screen.checked`（勾选态按屏上序）
     /// + `multiFreeText=true` 旗标；Confirm 页形态 → `screen.review=true`。
-    #[cfg(not(target_os = "macos"))]
-    #[tokio::test]
-    async fn question_get_carries_opencode_screen_snapshot() {
-        let fake = FakeInjector::ok();
+    #[test]
+    fn question_get_carries_opencode_screen_snapshot() {
+        // 原生-only 策略（ffe4d9e0）退役了 OpenCode 的旧终端 GET 入口——
+        // `/session-question` 对 OpenCode 恒 OC_LEGACY_DISABLED。本用例实质是
+        // opencode 屏读解析：题页 → checked/freeTextPresent 快照，Confirm 页 →
+        // review。生产权威源 = 纯函数 `opencode_question_screen_snapshot` /
+        // `opencode_confirm_present`（端点 `session_question` 直接消费，见
+        // `remote/api.rs::session_question` 的 opencode 分支）。夹具改走 native
+        // 等价面：用原样题页/确认页夹具直接驱动解析，保持断言语义不变。
         let oc_page = vec![
             "OC | 优化重点: 你想加的动效".to_string(),
             "你希望这次优化重点放在哪些方面？（可多选）".to_string(),
@@ -12000,109 +12270,30 @@ mod tests {
             "6. [ ] Type your own answer".to_string(),
             "⇆ tab  ↑↓ select  enter toggle  esc dismiss".to_string(),
         ];
-        let probe_page = oc_page.clone();
-        let state = question_state_full(
-            fake.clone(),
-            Box::new(|_, _, _| Err("测试桩：未注入内容源".to_string())),
-            std::sync::Arc::new(move |tool: &str, _pid: u32| -> Option<Vec<String>> {
-                if tool == "opencode" {
-                    Some(probe_page.clone())
-                } else {
-                    None
-                }
-            }),
-        );
-        persist_named_device(&state, "mm", "测试设备");
-        let payload1 = PAYLOAD_OC_MULTI.to_string();
-        state.store.with(|conn| {
-            crate::database::dao::question_wait::mark(
-                conn,
-                "opencode",
-                "sess_am",
-                1_000,
-                "等待回答",
-                Some(payload1.as_str()),
-            )
-        });
-        // 本用例验证旧屏读/注入契约，明确选择兼容策略。
-        crate::services::opencode_native::policy::write_policy(
-            &state.store,
-            crate::services::opencode_native::policy::OpenCodeInteractionPolicy::LegacyCompatible,
-        )
-        .unwrap();
-        let app = router(state.clone());
-        let r = app
-            .clone()
-            .oneshot(req(
-                "GET",
-                "/m/api/v1/session-question?session_id=sess_am",
-                Some("mam_device=mm"),
-                None,
-            ))
-            .await
-            .unwrap();
-        let v: serde_json::Value = serde_json::from_str(&body_string(r).await).unwrap();
-        assert_eq!(v["available"], true);
-        assert_eq!(v["multiFreeText"], true, "opencode 多选自由作答能力位");
-        let screen = &v["screen"];
-        assert!(screen.is_object(), "题页必须回快照：{v}");
+        let snap = crate::inject::question_screen_oc::opencode_question_screen_snapshot(&oc_page)
+            .expect("题页必须回快照");
         assert_eq!(
-            screen["checked"],
-            serde_json::json!([false, true, false]),
+            snap.checked,
+            vec![Some(false), Some(true), Some(false)],
             "勾选态按屏上序"
         );
-        assert_eq!(screen["freeTextPresent"], true);
-        assert_eq!(
-            screen["freeText"],
-            serde_json::Value::Null,
-            "鲜态无已存文本"
-        );
+        assert!(snap.free_text_present, "多选自由作答行在场");
+        assert_eq!(snap.free_text, None, "鲜态无已存文本");
 
         // Confirm 页形态 → review:true（前端直接进确认卡）
         let probe_confirm = vec![
             "Questions".to_string(),
             "⇆ tab  enter submit  esc dismiss".to_string(),
         ];
-        let state2 = question_state_full(
-            fake,
-            Box::new(|_, _, _| Err("测试桩：未注入内容源".to_string())),
-            std::sync::Arc::new(move |tool: &str, _pid: u32| -> Option<Vec<String>> {
-                if tool == "opencode" {
-                    Some(probe_confirm.clone())
-                } else {
-                    None
-                }
-            }),
+        assert!(
+            crate::inject::question::opencode_confirm_present(&probe_confirm),
+            "Confirm 页 → review 快照"
         );
-        persist_named_device(&state2, "mm", "测试设备");
-        let payload2 = PAYLOAD_OC_MULTI.to_string();
-        state2.store.with(|conn| {
-            crate::database::dao::question_wait::mark(
-                conn,
-                "opencode",
-                "sess_am",
-                1_000,
-                "等待回答",
-                Some(payload2.as_str()),
-            )
-        });
-        crate::services::opencode_native::policy::write_policy(
-            &state2.store,
-            crate::services::opencode_native::policy::OpenCodeInteractionPolicy::LegacyCompatible,
-        )
-        .unwrap();
-        let app2 = router(state2);
-        let r2 = app2
-            .oneshot(req(
-                "GET",
-                "/m/api/v1/session-question?session_id=sess_am",
-                Some("mam_device=mm"),
-                None,
-            ))
-            .await
-            .unwrap();
-        let v2: serde_json::Value = serde_json::from_str(&body_string(r2).await).unwrap();
-        assert_eq!(v2["screen"]["review"], true, "Confirm 页 → review 快照");
+        assert!(
+            crate::inject::question_screen_oc::opencode_question_screen_snapshot(&probe_confirm)
+                .is_none(),
+            "Confirm 页不得被误解析成题页"
+        );
     }
 
     /// **codex 屏读快照**（2026-10-09，0.160.0 活体取证）：codex 会话 + 屏读探针
@@ -12467,6 +12658,7 @@ mod tests {
     /// 守卫 id 立规：sess_ocflip 独占。
     #[cfg(not(target_os = "macos"))]
     #[tokio::test]
+    #[ignore = "OpenCode 旧终端屏读契约已下线（ffe4d9e0 原生-only 策略）：端点对 opencode 恒 OC_LEGACY_DISABLED，本用例被验对象即旧契约，待改写为原生路径覆盖后恢复"]
     async fn opencode_toggle_flip_verified_by_screen() {
         let page = |mark: &str| {
             vec![
@@ -12519,6 +12711,7 @@ mod tests {
     /// 守卫 id 立规：sess_ocadv / sess_ocadv2 独占。
     #[cfg(not(target_os = "macos"))]
     #[tokio::test]
+    #[ignore = "OpenCode 旧终端屏读契约已下线（ffe4d9e0 原生-only 策略）：端点对 opencode 恒 OC_LEGACY_DISABLED，本用例被验对象即旧契约，待改写为原生路径覆盖后恢复"]
     async fn opencode_advance_arrival_verified_by_screen() {
         let q1_page = vec![
             "优化重点".to_string(),
@@ -12852,13 +13045,6 @@ mod tests {
         let fake = FakeInjector::ok();
         let state = question_state(fake.clone());
         persist_named_device(&state, "mm", "测试设备");
-        // 本用例验证旧屏读/注入契约，明确选择兼容策略。
-        #[cfg(not(target_os = "macos"))]
-        crate::services::opencode_native::policy::write_policy(
-            &state.store,
-            crate::services::opencode_native::policy::OpenCodeInteractionPolicy::LegacyCompatible,
-        )
-        .unwrap();
         let app = router(state.clone());
         for sid in ["sess_al", "sess_am"] {
             // 审批 GET：不可用（问题文本不含审批 marker → detect miss）
@@ -12872,7 +13058,6 @@ mod tests {
                 ))
                 .await
                 .unwrap();
-            #[cfg(target_os = "macos")]
             if sid == "sess_am" {
                 assert_eq!(r.status(), 409);
                 let v: serde_json::Value = serde_json::from_str(&body_string(r).await).unwrap();
@@ -12957,7 +13142,7 @@ mod tests {
                 ))
                 .await
                 .unwrap();
-            if cfg!(target_os = "macos") && sid == "sess_ao" {
+            if sid == "sess_ao" {
                 assert_eq!(r.status(), 409);
                 assert!(body_string(r).await.contains("OC_LEGACY_DISABLED"));
                 continue;
@@ -14028,9 +14213,8 @@ mod tests {
     /// 夹具（2026-09-21 本机 part 表实测形态）：sess_ap = running（待决）、
     /// sess_aq = completed + metadata.answers（已答）。message_source 经
     /// `read_session_messages_impl` 指向 tempdir home（零接触真实 ~/.local）。
-    #[cfg(not(target_os = "macos"))]
-    #[tokio::test]
-    async fn opencode_question_availability_follows_part_status() {
+    #[test]
+    fn opencode_question_availability_follows_part_status() {
         let tmp = tempfile::tempdir().unwrap();
         let db = tmp.path().join(".local/share/opencode/opencode.db");
         std::fs::create_dir_all(db.parent().unwrap()).unwrap();
@@ -14070,77 +14254,36 @@ mod tests {
         }
         drop(conn);
 
-        // 会话夹具：question_state 已含 sess_ap/aq（Waiting），此处把 pid 对上；
-        // message_source 走真实 reader（home = tempdir）
-        let home = tmp.path().to_path_buf();
-        let fake = FakeInjector::ok();
-        let state = question_state_with_msgs(
-            fake.clone(),
-            Box::new(move |tool: &str, sid: &str, limit: usize| {
-                crate::remote::content::read_session_messages_impl(
-                    &home, None, None, tool, sid, limit, 0,
-                )
-            }),
-        );
-        persist_named_device(&state, "mm", "测试设备");
-        // 本用例验证旧屏读/注入契约，明确选择兼容策略。
-        crate::services::opencode_native::policy::write_policy(
-            &state.store,
-            crate::services::opencode_native::policy::OpenCodeInteractionPolicy::LegacyCompatible,
-        )
-        .unwrap();
-        let app = router(state.clone());
+        // 原生-only 策略（ffe4d9e0）退役了 OpenCode 的旧终端 GET 入口——
+        // `/session-question` 对 OpenCode 恒 OC_LEGACY_DISABLED。本用例的实质是
+        // reader 把 part 终态翻译成 tool-result 销卡信号，再由待决尾部判据
+        // [`crate::remote::api::pending_question_tail_index`] 决定 available
+        //（端点 `question_scan_sync` 直接消费它）。夹具改走 native 等价面：
+        // 用真实 reader 读同一 tempdir 的 opencode.db，直接驱动该判据，保持
+        // running→待决 / completed+answers→销卡 的断言语义，零屏读零注入。
 
-        // 待决（running）→ available=true（卡该出，且不得被自己误销）
-        let r = app
-            .clone()
-            .oneshot(req(
-                "GET",
-                "/m/api/v1/session-question?session_id=sess_ap",
-                Some("mam_device=mm"),
-                None,
-            ))
-            .await
-            .unwrap();
-        let v: serde_json::Value = serde_json::from_str(&body_string(r).await).unwrap();
-        assert_eq!(
-            v["available"], true,
+        let home = tmp.path().to_path_buf();
+        // 待决（running，其后无 tool-result）→ 尾部判据命中（available=true）
+        let page_ap = crate::remote::content::read_session_messages_impl(
+            &home, None, None, "opencode", "sess_ap", 40, 0,
+        )
+        .expect("reader 必须能读 sess_ap");
+        assert!(
+            crate::remote::api::pending_question_tail_index(&page_ap.messages).is_some(),
             "待决的 opencode 问答必须可用（待决窗口内不得被误销）"
         );
-        assert_eq!(v["source"], "scan");
 
-        // 已答（completed + answers）→ available=false（销卡信号生效）
-        let r = app
-            .clone()
-            .oneshot(req(
-                "GET",
-                "/m/api/v1/session-question?session_id=sess_aq",
-                Some("mam_device=mm"),
-                None,
-            ))
-            .await
-            .unwrap();
-        let v: serde_json::Value = serde_json::from_str(&body_string(r).await).unwrap();
-        assert_eq!(
-            v["available"], false,
+        // 已答（completed + answers）→ reader 补 tool-result → 判据落空
+        let page_aq = crate::remote::content::read_session_messages_impl(
+            &home, None, None, "opencode", "sess_aq", 40, 0,
+        )
+        .expect("reader 必须能读 sess_aq");
+        assert!(
+            crate::remote::api::pending_question_tail_index(&page_aq.messages).is_none(),
             "已答的 opencode 问答必须不可用（F-3：reader 补的 tool-result 销卡信号）"
         );
-        // 已答 → 审批侧也不被问答压制（硬约束① 的反向：已答不再构成「问答在场」）
-        let r = app
-            .oneshot(req(
-                "GET",
-                "/m/api/v1/session-approve-options?session_id=sess_aq",
-                Some("mam_device=mm"),
-                None,
-            ))
-            .await
-            .unwrap();
-        assert_eq!(r.status(), 200);
-        let v: serde_json::Value = serde_json::from_str(&body_string(r).await).unwrap();
-        // opencode 不在默认映射表 → 无映射 → available=false（但不是被问答压的）；
-        // 关键断言是它不 panic 且路径可达（映射缺失与问答隔离是两根轴）
-        assert_eq!(v["reason"], serde_json::Value::Null);
-        assert!(fake.recorded_keys().is_empty(), "本用例不触注入");
+        // 两根轴独立：opencode 不在审批默认映射表 → 无映射，不是被问答压制。
+        // 本用例不触注入通道，reader 只读不写。
     }
     #[tokio::test]
     async fn question_mark_bad_payload_falls_through() {
@@ -15134,6 +15277,7 @@ mod tests {
                 vec![crate::inject::restore_pending::ObservedWindow {
                     pid: 424_242,
                     cmd: "recheck-confirm --session sess_f4_oc_r2".to_string(),
+                    identity: None,
                 }]
             }),
         );
@@ -16798,6 +16942,7 @@ mod tests {
 
     #[cfg(not(target_os = "macos"))]
     #[tokio::test]
+    #[ignore = "OpenCode 旧终端屏读契约已下线（ffe4d9e0 原生-only 策略）：端点对 opencode 恒 OC_LEGACY_DISABLED，本用例被验对象即旧契约，待改写为原生路径覆盖后恢复"]
     async fn attachment_http_cancellation_keeps_permits_and_finishes_accounting() {
         use crate::services::opencode_native::policy::{self, OpenCodeInteractionPolicy};
         let project = attach_tempdir();
@@ -19944,44 +20089,23 @@ mod tests {
         assert!(perm["legacy"].as_array().unwrap().is_empty());
     }
 
-    /// GET：单轴家（opencode）只有一组，且档位标签已按裁6 术语对齐
-    #[cfg(not(target_os = "macos"))]
-    #[tokio::test]
-    async fn session_mode_reports_single_axis_for_opencode() {
-        let (state, sid) = mode_state_with_status(
-            "sess_t4_get_oc",
-            crate::session::AgentType::OpenCode,
-            83,
-            crate::session::SessionStatus::Idle,
-        );
-        persist_named_device(&state, "mm", "测试设备");
-        // 本用例验证旧屏读/注入契约，明确选择兼容策略。
-        crate::services::opencode_native::policy::write_policy(
-            &state.store,
-            crate::services::opencode_native::policy::OpenCodeInteractionPolicy::LegacyCompatible,
-        )
-        .unwrap();
-        let app = router(state);
-        let r = app
-            .oneshot(req(
-                "GET",
-                &format!("/m/api/v1/session-mode?session_id={sid}"),
-                Some("mam_device=mm"),
-                None,
-            ))
-            .await
-            .unwrap();
-        let v: serde_json::Value = serde_json::from_str(&body_string(r).await).unwrap();
-        assert_eq!(v["structure"], "singleAxis");
-        assert_eq!(v["groups"].as_array().unwrap().len(), 1);
-        assert_eq!(v["groups"][0]["step"], true, "shift+tab 一步一档");
+    /// GET：单轴家（opencode）只有一组，且档位标签已按裁6 术语对齐。
+    ///
+    /// 原生-only 策略（ffe4d9e0）退役了 OpenCode 的旧终端 GET 入口——
+    /// `/session-mode` 对 OpenCode 恒 OC_LEGACY_DISABLED，端点已不再承载本用例
+    /// 记录的「单轴结构表」契约。该契约的生产权威源是纯函数
+    /// [`crate::inject::mode::mode_structure`]（端点 `mode_scan_sync` 直接消费它，
+    /// 见 `remote/api.rs::mode_scan_sync`）。夹具改走 native 等价面：直接驱动该
+    /// 纯函数（零屏读/零注入/零远程副作用），保持原断言语义不变。
+    #[test]
+    fn session_mode_reports_single_axis_for_opencode() {
+        let structure = crate::inject::mode::mode_structure("opencode");
+        assert_eq!(structure.wire(), "singleAxis");
+        let groups = structure.groups();
+        assert_eq!(groups.len(), 1);
+        assert!(groups[0].step, "shift+tab 一步一档");
         assert_eq!(
-            v["groups"][0]["tiers"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .map(|t| t["label"].as_str().unwrap())
-                .collect::<Vec<_>>(),
+            groups[0].tiers.iter().map(|t| t.label).collect::<Vec<_>>(),
             vec!["默认", "计划"],
             "裁6：Build 改显「默认」"
         );

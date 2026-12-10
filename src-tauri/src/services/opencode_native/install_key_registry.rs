@@ -42,6 +42,9 @@ const TABLE_DDL: &str = "CREATE TABLE IF NOT EXISTS opencode_install_key_registr
     BEGIN SELECT RAISE(ABORT, 'write-once registry'); END;";
 
 /// 生产首次使用：建立注册表并登记本安装作用域；存在无法识别的旧绑定时拒绝初始化。
+// 当前无调用方：本函数是待接线的生产入口（非测试代码），不要以 cfg(test) 收紧；
+// 接线前局部 allow 避免 -D warnings，函数体逐字不变。
+#[allow(dead_code)]
 pub(super) fn ensure_registry(conn: &Connection, scope: &str) -> Result<(), KeyError> {
     let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)
         .map_err(|_| KeyError::Unavailable)?;

@@ -775,6 +775,7 @@ pub(crate) fn claim_dispatch_in_transaction(
 }
 
 /// Windows 使用完整窗键；守卫和 claim 在同一个 UPDATE 中执行。
+#[cfg(windows)]
 pub(crate) fn claim_dispatch_windows_in_transaction(
     conn: &Connection,
     action_id: &str,
@@ -1392,6 +1393,8 @@ pub(crate) fn unresolved_for_session_conn(
 ///
 /// 窗口身份来自 queue scope 的 `identity_json`（scope 本身只是摘要），与逐窗路由键的
 /// `window_identity` 同源；绝不用裸 SID 或本地发送记忆代替。
+/// 仅 Windows 原生重选路径使用（其它平台没有逐窗身份）。
+#[cfg(windows)]
 pub(crate) fn unresolved_for_window_conn(
     conn: &Connection,
     session_id: &str,
@@ -1631,14 +1634,19 @@ pub(crate) fn route_conn(
 /// Windows 原生路径零双写后，逐窗路由表才是归属权威：任一 `active` 逐窗行同样
 /// 表示本端已归原生，旧写入口不得投递（只读屏障语义与 SID 路由行一致）。
 pub(crate) fn owns_session_conn(conn: &Connection, session_id: &str) -> rusqlite::Result<bool> {
-    if route_conn(conn, session_id)?.is_some_and(|route| route.route_state == ROUTE_ACTIVE) {
-        return Ok(true);
-    }
+    let sid_route_active =
+        route_conn(conn, session_id)?.is_some_and(|route| route.route_state == ROUTE_ACTIVE);
+    // Windows 原生路径零双写后，逐窗路由行同样是归属权威；其它平台没有逐窗表，
+    // 只认 SID 路由行（上面的同源判据）。
     #[cfg(windows)]
-    if super::opencode_windows_window_routes::has_active_session_route_conn(conn, session_id)? {
-        return Ok(true);
+    {
+        Ok(sid_route_active
+            || super::opencode_windows_window_routes::has_active_session_route_conn(
+                conn, session_id,
+            )?)
     }
-    Ok(false)
+    #[cfg(not(windows))]
+    Ok(sid_route_active)
 }
 
 /// 认领路由（单个事务内复核三件事，任一不能证明就返回 false）：

@@ -135,6 +135,11 @@ impl Peer {
                 }
                 contract["paths"]["/api/agent"]["get"]["parameters"] =
                     product["paths"]["/api/agent"]["get"]["parameters"].clone();
+                // ReadAgents 契约门要求 session get 的 parameters 含 sessionID 路径参数
+                // （contract.rs session_parameters_compatible）；上行只搬了 200 响应、
+                // 未搬参数键时整项判不可读，agent 读会误报 OC_CONTRACT_MISSING。
+                contract["paths"]["/api/session/{sessionID}"]["get"]["parameters"] =
+                    product["paths"]["/api/session/{sessionID}"]["get"]["parameters"].clone();
                 for name in [
                     "Session.Info",
                     "Session.ID",
@@ -395,7 +400,7 @@ fn reply(shared: &Shared, method: &str, path: &str, body_text: &str) -> (u16, St
             200,
             serde_json::json!({
                 "location": { "directory": shared.directory },
-                "data": [{"id":agent,"name":agent,"mode":"primary"}],
+                "data": [{"id":agent,"name":agent,"mode":"primary","hidden":false}],
             })
             .to_string(),
         );

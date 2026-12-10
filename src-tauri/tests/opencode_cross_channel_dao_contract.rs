@@ -246,6 +246,21 @@ fn connect(path: &Path) -> Connection {
     conn
 }
 
+/// 模拟守卫触发器引入前的存量损坏数据：生产守卫会正确拒绝此类篡改，
+/// 夹具需先卸仲裁守卫三触发器（及伴表不可变触发器）才能播种/清理损坏行
+/// （测 DAO 对存量坏数据的拒绝面；伴表行清理走 DELETE 目标行，不绕 FK）。
+fn drop_arbitration_guards(conn: &Connection) {
+    conn.execute_batch(
+        "DROP TRIGGER IF EXISTS main.opencode_arbitration_guard_insert;
+         DROP TRIGGER IF EXISTS main.opencode_arbitration_no_delete;
+         DROP TRIGGER IF EXISTS main.opencode_arbitration_no_identity_update;
+         DROP TRIGGER IF EXISTS main.opencode_legacy_targets_no_update;
+         DROP TRIGGER IF EXISTS main.opencode_legacy_targets_no_delete;
+         DROP TRIGGER IF EXISTS main.opencode_legacy_targets_guard_insert;",
+    )
+    .unwrap();
+}
+
 fn fixture() -> (TempDir, Connection, Connection) {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("contract.sqlite");
@@ -638,6 +653,9 @@ fn queue_identity_requires_known_source_and_matching_owner() {
         [id],
     )
     .unwrap();
+    drop_arbitration_guards(&c);
+    c.execute("DELETE FROM main.opencode_legacy_targets", [])
+        .unwrap();
     c.execute("DELETE FROM opencode_action_arbitration", [])
         .unwrap();
     assert_eq!(
@@ -1024,6 +1042,7 @@ fn claim_settle_and_replay_reject_conflicting_associations() {
         [id],
     )
     .unwrap();
+    drop_arbitration_guards(&c);
     c.execute("INSERT INTO opencode_action_arbitration VALUES('other','session','other','native',NULL,'reserved',?1,1)", [id]).unwrap();
     assert_eq!(
         a::claim_legacy_for_queue(&c, id).unwrap(),
@@ -1063,6 +1082,12 @@ fn claim_settle_and_replay_reject_conflicting_associations() {
     assert!(a::settle_legacy_for_queue(&c, id, a::LegacySettle::Sent).is_err());
     assert!(a::legacy_replay_state(&c, "device", "session", "action").is_err());
     assert!(q::is_pending_conn(&c, id).unwrap());
+    drop_arbitration_guards(&c);
+    c.execute(
+        "DELETE FROM main.opencode_legacy_targets WHERE queue_id=?1",
+        [id],
+    )
+    .unwrap();
     c.execute("DELETE FROM inject_queue WHERE id=?1", [id])
         .unwrap();
     assert!(a::legacy_replay_state(&c, "device", "session", "action").is_err());
@@ -1090,6 +1115,7 @@ fn freeze_skips_dangling_or_wrong_owner_without_rolling_back_valid_pairs() {
         [bad],
     )
     .unwrap();
+    drop_arbitration_guards(&c);
     c.execute("INSERT INTO opencode_action_arbitration VALUES('d','s','missing','legacy',NULL,'dispatching',99999,1)",[]).unwrap();
     assert_eq!(a::freeze_legacy_after_restart(&c).unwrap(), 1);
     assert_eq!(
@@ -1127,11 +1153,9 @@ fn ledger_reservation_rejects_empty_action_and_rolls_back_ignored_writes() {
             directory: "dir",
         };
         if let Some(table) = ignored {
-            let event = if table == "inject_queue" {
-                "INSERT"
-            } else {
-                "UPDATE"
-            };
+            // 两表写入均为 INSERT（队列行先行、仲裁后行），忽略触发器须挂在 INSERT 上
+            // 才能真正模拟「写被静默吞掉」；挂 UPDATE 永远不会触发、测不到回滚面。
+            let event = "INSERT";
             c.execute_batch(&format!("CREATE TEMP TRIGGER skip_write BEFORE {event} ON main.{table} BEGIN SELECT RAISE(IGNORE); END;")).unwrap();
         }
         let action = if ignored.is_none() { "" } else { "action" };
@@ -1572,6 +1596,7 @@ fn freeze_skips_noninteger_pointer_and_preserves_sent_dispatching() {
     a::claim_legacy_for_queue(&c, sent).unwrap();
     c.execute("UPDATE inject_queue SET sent_at=42 WHERE id=?1", [sent])
         .unwrap();
+    drop_arbitration_guards(&c);
     c.execute("INSERT INTO opencode_action_arbitration VALUES('d','s','bad','legacy',NULL,'dispatching','not-an-id',1)",[]).unwrap();
     c.execute("INSERT INTO opencode_action_arbitration VALUES('d','s','bad-utf8','legacy',NULL,'dispatching',CAST(x'80ff' AS TEXT),1)",[]).unwrap();
     assert_eq!(a::freeze_legacy_after_restart(&c).unwrap(), 1);
@@ -2055,24 +2080,65 @@ mod legacy_immutable_target_contract {
         migration::migrate(conn).unwrap();
     }
 
-    fn snapshot(
-        conn: &Connection,
-    ) -> (
-        (i64, i64, i64),
-        (
-            String,
-            String,
-            i64,
-            Option<i64>,
-            Option<String>,
-            Option<String>,
-        ),
-        (String, String, Option<String>),
-    ) {
+    #[derive(Debug, PartialEq, Eq)]
+    struct SnapshotCounts {
+        inject_queue: i64,
+        opencode_action_arbitration: i64,
+        opencode_legacy_targets: i64,
+    }
+
+    #[derive(Debug, PartialEq, Eq)]
+    struct SnapshotQueue {
+        content: String,
+        identity_source: String,
+        id: i64,
+        sent_at: Option<i64>,
+        failed_reason: Option<String>,
+        frozen_reason: Option<String>,
+    }
+
+    #[derive(Debug, PartialEq, Eq)]
+    struct SnapshotArbitration {
+        channel: String,
+        state: String,
+        payload_hash: Option<String>,
+    }
+
+    #[derive(Debug, PartialEq, Eq)]
+    struct Snapshot {
+        counts: SnapshotCounts,
+        queue: SnapshotQueue,
+        arbitration: SnapshotArbitration,
+    }
+
+    fn snapshot(conn: &Connection) -> Snapshot {
         conn.query_row(
-        "SELECT (SELECT COUNT(*) FROM inject_queue), (SELECT COUNT(*) FROM opencode_action_arbitration), (SELECT COUNT(*) FROM opencode_legacy_targets), q.content, q.identity_source, q.id, q.sent_at, q.failed_reason, q.frozen_reason, a.channel, a.state, a.payload_hash FROM inject_queue q JOIN opencode_action_arbitration a ON a.legacy_queue_id=q.id WHERE q.device_id='device' AND q.session_id='session' AND q.action_id='action'",
-        [], |r| Ok(((r.get(0)?, r.get(1)?, r.get(2)?), (r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?, r.get(8)?), (r.get(9)?, r.get(10)?, r.get(11)?))),
-    ).unwrap()
+            "SELECT (SELECT COUNT(*) FROM inject_queue), (SELECT COUNT(*) FROM opencode_action_arbitration), (SELECT COUNT(*) FROM opencode_legacy_targets), q.content, q.identity_source, q.id, q.sent_at, q.failed_reason, q.frozen_reason, a.channel, a.state, a.payload_hash FROM inject_queue q JOIN opencode_action_arbitration a ON a.legacy_queue_id=q.id WHERE q.device_id='device' AND q.session_id='session' AND q.action_id='action'",
+            [],
+            |r| {
+                Ok(Snapshot {
+                    counts: SnapshotCounts {
+                        inject_queue: r.get(0)?,
+                        opencode_action_arbitration: r.get(1)?,
+                        opencode_legacy_targets: r.get(2)?,
+                    },
+                    queue: SnapshotQueue {
+                        content: r.get(3)?,
+                        identity_source: r.get(4)?,
+                        id: r.get(5)?,
+                        sent_at: r.get(6)?,
+                        failed_reason: r.get(7)?,
+                        frozen_reason: r.get(8)?,
+                    },
+                    arbitration: SnapshotArbitration {
+                        channel: r.get(9)?,
+                        state: r.get(10)?,
+                        payload_hash: r.get(11)?,
+                    },
+                })
+            },
+        )
+        .unwrap()
     }
 
     #[test]
@@ -2128,23 +2194,50 @@ mod legacy_immutable_target_contract {
             arbitration::Outcome::Won
         );
         let control = queue_id(&conn, "control");
-        let row: (String, String, String, String, String, Option<i64>, Option<String>, Option<String>, String) = conn.query_row(
-        "SELECT q.device_id,q.session_id,q.action_id,q.agent_type,q.identity_source,q.sent_at,q.failed_reason,q.frozen_reason,a.state FROM inject_queue q JOIN opencode_action_arbitration a ON a.legacy_queue_id=q.id AND a.device_id=q.device_id AND a.session_id=q.session_id AND a.action_id=q.action_id WHERE q.id=?1 AND a.channel='legacy'", [id],
-        |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?,r.get(5)?,r.get(6)?,r.get(7)?,r.get(8)?)),
-    ).unwrap();
+        #[derive(Debug, PartialEq, Eq)]
+        struct ManagedQueueRow {
+            device_id: String,
+            session_id: String,
+            action_id: String,
+            agent_type: String,
+            identity_source: String,
+            sent_at: Option<i64>,
+            failed_reason: Option<String>,
+            frozen_reason: Option<String>,
+            state: String,
+        }
+
+        let row: ManagedQueueRow = conn.query_row(
+            "SELECT q.device_id,q.session_id,q.action_id,q.agent_type,q.identity_source,q.sent_at,q.failed_reason,q.frozen_reason,a.state FROM inject_queue q JOIN opencode_action_arbitration a ON a.legacy_queue_id=q.id AND a.device_id=q.device_id AND a.session_id=q.session_id AND a.action_id=q.action_id WHERE q.id=?1 AND a.channel='legacy'",
+            [id],
+            |r| {
+                Ok(ManagedQueueRow {
+                    device_id: r.get(0)?,
+                    session_id: r.get(1)?,
+                    action_id: r.get(2)?,
+                    agent_type: r.get(3)?,
+                    identity_source: r.get(4)?,
+                    sent_at: r.get(5)?,
+                    failed_reason: r.get(6)?,
+                    frozen_reason: r.get(7)?,
+                    state: r.get(8)?,
+                })
+            },
+        )
+        .unwrap();
         assert_eq!(
             row,
-            (
-                "device".into(),
-                "session".into(),
-                "action".into(),
-                "opencode".into(),
-                "managed".into(),
-                None,
-                None,
-                None,
-                "reserved".into()
-            )
+            ManagedQueueRow {
+                device_id: "device".into(),
+                session_id: "session".into(),
+                action_id: "action".into(),
+                agent_type: "opencode".into(),
+                identity_source: "managed".into(),
+                sent_at: None,
+                failed_reason: None,
+                frozen_reason: None,
+                state: "reserved".into(),
+            }
         );
         assert_eq!(
             conn.query_row(
@@ -2778,14 +2871,30 @@ mod legacy_immutable_target_contract {
             conn.execute_batch("DROP TABLE temp.inject_queue; CREATE TEMP TABLE inject_queue(id INTEGER PRIMARY KEY, session_id TEXT NOT NULL, agent_type TEXT NOT NULL, device_id TEXT NOT NULL, device_name TEXT NOT NULL, content TEXT NOT NULL, enqueued_at INTEGER NOT NULL, sent_at INTEGER, failed_reason TEXT, action_id TEXT, identity_source TEXT NOT NULL DEFAULT 'unknown', frozen_reason TEXT);").unwrap();
             let temp_before = rows(&conn, "temp.inject_queue");
             let result = reserve_target(&conn, "action", &target());
-            assert!(
-                !matches!(result, Ok(arbitration::Outcome::Won)),
-                "TEMP 队列不得承载 managed 预约，foreign_keys={fk}"
+            // 生产 DAO 全程 main. 限定：TEMP 影子不得承载/劫持 managed 预约，
+            // 预约应完整落在 main（TEMP 零行、main 三表各 +1 且与 control 同形）。
+            assert_eq!(
+                result.unwrap(),
+                arbitration::Outcome::Won,
+                "TEMP 影子不得阻断 main 限定预约，foreign_keys={fk}"
             );
-            assert_eq!(rows(&conn, "main.inject_queue"), main_before);
             assert_eq!(rows(&conn, "temp.inject_queue"), temp_before);
-            assert_eq!(rows(&conn, "main.opencode_action_arbitration"), arb_before);
-            assert_eq!(rows(&conn, "main.opencode_legacy_targets"), targets_before);
+            assert_eq!(
+                rows(&conn, "main.inject_queue").len(),
+                main_before.len() + 1
+            );
+            assert_eq!(
+                rows(&conn, "main.inject_queue")[..main_before.len()],
+                main_before[..]
+            );
+            assert_eq!(
+                rows(&conn, "main.opencode_action_arbitration").len(),
+                arb_before.len() + 1
+            );
+            assert_eq!(
+                rows(&conn, "main.opencode_legacy_targets").len(),
+                targets_before.len() + 1
+            );
         }
     }
 
@@ -2990,6 +3099,7 @@ fn migration_persists_holds_for_mislabelled_ordinary_rows_across_side_table_loss
         drop((conn, second));
 
         let raw = connect(&dir.path().join("contract.sqlite"));
+        drop_arbitration_guards(&raw);
         raw.execute("UPDATE main.opencode_action_arbitration SET legacy_queue_id=?1,state=?2 WHERE device_id='device' AND session_id='session' AND action_id='action'", params![bad, state]).unwrap();
         if duplicate {
             raw.execute("INSERT INTO main.opencode_action_arbitration(device_id,session_id,action_id,channel,state,legacy_queue_id,created_at) VALUES('other','session','duplicate','legacy','reserved',?1,1)", [bad]).unwrap();
@@ -3002,6 +3112,11 @@ fn migration_persists_holds_for_mislabelled_ordinary_rows_across_side_table_loss
             .unwrap();
         }
         // 原始托管队列行不应参与同 SID 的 FIFO 断言。
+        raw.execute(
+            "DELETE FROM main.opencode_legacy_targets WHERE queue_id=?1",
+            [original],
+        )
+        .unwrap();
         raw.execute("DELETE FROM main.inject_queue WHERE id=?1", [original])
             .unwrap();
         let before = queue_contract_rows(&raw);
@@ -3085,6 +3200,7 @@ fn migration_does_not_hold_valid_managed_or_unreferenced_rows() {
         (0,'zero','claude','device','phone','zero',1),
         (-1,'negative','claude','device','phone','negative',1)").unwrap();
     // 非整数及非正整数不能作为队列的有效回指。
+    drop_arbitration_guards(&conn);
     conn.execute_batch("INSERT INTO main.opencode_action_arbitration(device_id,session_id,action_id,channel,state,legacy_queue_id,created_at) VALUES
         ('d','s','text','legacy','reserved','1x',1),
         ('d','s','real','legacy','reserved',1.5,1),
@@ -3697,4 +3813,238 @@ fn rebind_evidence_temp_shadow_cannot_prevent_main_table_creation() {
         )
         .unwrap();
     assert_eq!(temp_rows, 0, "不得向 TEMP 伪造或写入正常证据数据");
+}
+
+#[test]
+fn six_state_sent_row_left_on_arbitration_ref_hold_is_repaired_on_next_upgrade() {
+    use multi_agents_manager_lib::database::{migration, schema};
+
+    let conn = Connection::open_in_memory().unwrap();
+    // 第一跳产物（修复前版本迁移结果）：仲裁表已重建为六态，但已发送队列行仍挂
+    // legacy_arbitration_ref hold 且仲裁未转 submitted。修复前阶段 1 回填候选
+    // 要求 dispatch_hold IS NULL，而阶段 0 已先写入该 hold，故重建只换表形状、
+    // 原样拷贝 dispatching 状态；队列行仍是补列默认值 unknown + action_id NULL。
+    conn.execute_batch(
+        "CREATE TABLE inject_queue(id INTEGER PRIMARY KEY,session_id TEXT NOT NULL,agent_type TEXT NOT NULL,device_id TEXT NOT NULL,device_name TEXT NOT NULL,content TEXT NOT NULL,enqueued_at INTEGER NOT NULL,sent_at INTEGER,failed_reason TEXT); \
+         INSERT INTO inject_queue VALUES(42,'s','opencode','d','phone','hello',11,12,NULL); \
+         CREATE TABLE opencode_action_arbitration(device_id TEXT NOT NULL,session_id TEXT NOT NULL,action_id TEXT NOT NULL,channel TEXT NOT NULL CHECK(channel IN ('native','legacy')),payload_hash TEXT,state TEXT NOT NULL DEFAULT 'reserved' CHECK(state IN ('reserved','dispatching','sent','submitted','unconfirmed','cancelled')),legacy_queue_id INTEGER,created_at INTEGER NOT NULL,PRIMARY KEY(device_id,session_id,action_id)); \
+         INSERT INTO opencode_action_arbitration VALUES('d','s','a','legacy','hash','dispatching',42,13);",
+    )
+    .unwrap();
+    migration::ensure_inject_queue_identity_columns(&conn).unwrap();
+    conn.execute(
+        "UPDATE main.inject_queue SET dispatch_hold='legacy_arbitration_ref' WHERE id=42",
+        [],
+    )
+    .unwrap();
+
+    // 前置状态：确为六态表，且已发送行卡在 hold 上、仲裁仍为 dispatching。
+    let table_sql: String = conn
+        .query_row(
+            "SELECT sql FROM main.sqlite_schema WHERE type='table' AND name='opencode_action_arbitration'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert!(
+        table_sql.contains("'submitted'") && table_sql.contains("'cancelled'"),
+        "前置必须是六态表: {table_sql}"
+    );
+    let before: (String, String, Option<String>, Option<String>) = conn
+        .query_row(
+            "SELECT a.state,q.identity_source,q.dispatch_hold,q.action_id FROM main.opencode_action_arbitration a JOIN main.inject_queue q ON q.id=a.legacy_queue_id WHERE q.id=42",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )
+        .unwrap();
+    assert_eq!(
+        before,
+        (
+            "dispatching".to_string(),
+            "unknown".to_string(),
+            Some("legacy_arbitration_ref".to_string()),
+            None,
+        ),
+        "前置必须是卡住的已发送行"
+    );
+
+    // 第二跳：当前版本升级（生产启动序 schema::init -> migrate）。与从三态库
+    // 一跳升级同一已发送行应得到相同修复：清 hold、补 managed 身份、转 submitted。
+    schema::init(&conn).unwrap();
+    migration::migrate(&conn).unwrap();
+
+    let queue: (Option<String>, String, Option<String>, Option<i64>) = conn
+        .query_row(
+            "SELECT action_id,identity_source,dispatch_hold,sent_at FROM main.inject_queue WHERE id=42",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )
+        .unwrap();
+    assert_eq!(
+        queue,
+        (Some("a".to_string()), "managed".to_string(), None, Some(12)),
+        "已发送行在再升级时必须清 hold 并补 managed 身份"
+    );
+    let state: String = conn
+        .query_row(
+            "SELECT state FROM main.opencode_action_arbitration WHERE device_id='d' AND session_id='s' AND action_id='a'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(state, "submitted", "已发送行对应仲裁必须转 submitted");
+}
+
+#[test]
+fn six_state_recovery_repairs_eligible_row_without_touching_submitted_conflict_row_and_is_idempotent(
+) {
+    use multi_agents_manager_lib::database::{migration, schema};
+    use rusqlite::types::Value;
+
+    let conn = Connection::open_in_memory().unwrap();
+    // 混存两行：42 可恢复（dispatching + 小写 hold + unknown/无 action_id）；
+    // 43 已 submitted 但队列 action_id='other' 与仲裁 'b' 冲突，属不可恢复的
+    // 异常行——恢复不得仅凭 submitted/已发送就覆盖冲突身份或清除其 hold。
+    conn.execute_batch(
+        "CREATE TABLE inject_queue(id INTEGER PRIMARY KEY,session_id TEXT NOT NULL,agent_type TEXT NOT NULL,device_id TEXT NOT NULL,device_name TEXT NOT NULL,content TEXT NOT NULL,enqueued_at INTEGER NOT NULL,sent_at INTEGER,failed_reason TEXT); \
+         INSERT INTO inject_queue VALUES(42,'s','opencode','d','phone','hello',11,12,NULL); \
+         INSERT INTO inject_queue VALUES(43,'s','opencode','d','phone','submitted-conflict',21,22,NULL); \
+         CREATE TABLE opencode_action_arbitration(device_id TEXT NOT NULL,session_id TEXT NOT NULL,action_id TEXT NOT NULL,channel TEXT NOT NULL CHECK(channel IN ('native','legacy')),payload_hash TEXT,state TEXT NOT NULL DEFAULT 'reserved' CHECK(state IN ('reserved','dispatching','sent','submitted','unconfirmed','cancelled')),legacy_queue_id INTEGER,created_at INTEGER NOT NULL,PRIMARY KEY(device_id,session_id,action_id)); \
+         INSERT INTO opencode_action_arbitration VALUES('d','s','a','legacy','hash','dispatching',42,13); \
+         INSERT INTO opencode_action_arbitration VALUES('d','s','b','legacy','hash-b','submitted',43,23);",
+    )
+    .unwrap();
+    migration::ensure_inject_queue_identity_columns(&conn).unwrap();
+    conn.execute(
+        "UPDATE main.inject_queue SET dispatch_hold='legacy_arbitration_ref' WHERE id IN (42,43)",
+        [],
+    )
+    .unwrap();
+    conn.execute(
+        "UPDATE main.inject_queue SET action_id='other' WHERE id=43",
+        [],
+    )
+    .unwrap();
+
+    let arb_row = |action: &str| -> Vec<Value> {
+        conn.query_row(
+            "SELECT device_id,session_id,action_id,channel,payload_hash,state,legacy_queue_id,created_at \
+             FROM main.opencode_action_arbitration WHERE action_id=?1",
+            [action],
+            |row| (0..8).map(|index| row.get(index)).collect(),
+        )
+        .unwrap()
+    };
+    let before_conflict_queue = inject_queue_row(&conn, 43);
+    let before_conflict_arb = arb_row("b");
+    let snapshot = || {
+        (
+            inject_queue_row(&conn, 42),
+            inject_queue_row(&conn, 43),
+            arb_row("a"),
+            arb_row("b"),
+        )
+    };
+
+    schema::init(&conn).unwrap();
+    migration::migrate(&conn).unwrap();
+    let after_first = snapshot();
+    // 异常行整行与仲裁行在首轮后必须原样（先于可恢复行断言，区分误伤与漏修）。
+    assert_eq!(
+        inject_queue_row(&conn, 43),
+        before_conflict_queue,
+        "已 submitted 冲突行队列整行不得被恢复改动"
+    );
+    assert_eq!(
+        arb_row("b"),
+        before_conflict_arb,
+        "已 submitted 冲突行仲裁不得被恢复改动"
+    );
+
+    // 重跑幂等：第二轮 migrate 不得再改任何一行（可恢复行已转 submitted 不得被重复处理）。
+    migration::migrate(&conn).unwrap();
+    assert_eq!(snapshot(), after_first, "六态恢复重跑必须幂等");
+
+    let queue: (Option<String>, String, Option<String>, Option<i64>) = conn
+        .query_row(
+            "SELECT action_id,identity_source,dispatch_hold,sent_at FROM main.inject_queue WHERE id=42",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )
+        .unwrap();
+    assert_eq!(
+        queue,
+        (Some("a".to_string()), "managed".to_string(), None, Some(12)),
+        "混存时可恢复的已发送行仍必须清 hold 并补 managed 身份"
+    );
+    let state: String = conn
+        .query_row(
+            "SELECT state FROM main.opencode_action_arbitration WHERE action_id='a'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(state, "submitted", "混存时可恢复行仲裁必须转 submitted");
+}
+
+#[test]
+fn six_state_uppercase_hold_is_not_released_and_rerun_is_idempotent() {
+    use multi_agents_manager_lib::database::{migration, schema};
+    use rusqlite::types::Value;
+
+    let conn = Connection::open_in_memory().unwrap();
+    // 大写 hold 不是本实现写入的精确 token（legacy_arbitration_ref 小写），
+    // 属未知 hold 值：恢复必须按二进制精确匹配，不得大小写折叠后误解除，
+    // 该行仲裁也不得被转 submitted。
+    conn.execute_batch(
+        "CREATE TABLE inject_queue(id INTEGER PRIMARY KEY,session_id TEXT NOT NULL,agent_type TEXT NOT NULL,device_id TEXT NOT NULL,device_name TEXT NOT NULL,content TEXT NOT NULL,enqueued_at INTEGER NOT NULL,sent_at INTEGER,failed_reason TEXT); \
+         INSERT INTO inject_queue VALUES(44,'s','opencode','d','phone','uppercase-hold',31,32,NULL); \
+         CREATE TABLE opencode_action_arbitration(device_id TEXT NOT NULL,session_id TEXT NOT NULL,action_id TEXT NOT NULL,channel TEXT NOT NULL CHECK(channel IN ('native','legacy')),payload_hash TEXT,state TEXT NOT NULL DEFAULT 'reserved' CHECK(state IN ('reserved','dispatching','sent','submitted','unconfirmed','cancelled')),legacy_queue_id INTEGER,created_at INTEGER NOT NULL,PRIMARY KEY(device_id,session_id,action_id)); \
+         INSERT INTO opencode_action_arbitration VALUES('d','s','c','legacy','hash-c','dispatching',44,33);",
+    )
+    .unwrap();
+    migration::ensure_inject_queue_identity_columns(&conn).unwrap();
+    conn.execute(
+        "UPDATE main.inject_queue SET dispatch_hold='LEGACY_ARBITRATION_REF' WHERE id=44",
+        [],
+    )
+    .unwrap();
+
+    let arb_row = || -> Vec<Value> {
+        conn.query_row(
+            "SELECT device_id,session_id,action_id,channel,payload_hash,state,legacy_queue_id,created_at \
+             FROM main.opencode_action_arbitration WHERE action_id='c'",
+            [],
+            |row| (0..8).map(|index| row.get(index)).collect(),
+        )
+        .unwrap()
+    };
+    let before_queue = inject_queue_row(&conn, 44);
+    let before_arb = arb_row();
+
+    schema::init(&conn).unwrap();
+    migration::migrate(&conn).unwrap();
+    assert_eq!(
+        inject_queue_row(&conn, 44),
+        before_queue,
+        "大写 hold 行队列整行不得被解除或改写"
+    );
+    assert_eq!(arb_row(), before_arb, "大写 hold 行仲裁不得被转 submitted");
+    let state: String = conn
+        .query_row(
+            "SELECT state FROM main.opencode_action_arbitration WHERE action_id='c'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(state, "dispatching", "大写 hold 行仲裁必须保持 dispatching");
+
+    // 重跑幂等：第二轮结果必须与首轮及前置状态完全一致。
+    migration::migrate(&conn).unwrap();
+    assert_eq!(
+        inject_queue_row(&conn, 44),
+        before_queue,
+        "大写 hold 行重跑后队列仍须原样"
+    );
+    assert_eq!(arb_row(), before_arb, "大写 hold 行重跑后仲裁仍须原样");
 }

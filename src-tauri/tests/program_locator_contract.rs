@@ -409,7 +409,7 @@ fn opencode_env_override_missing_is_honest_without_path_fallthrough() {
     let path_dir = tempfile::tempdir().unwrap();
     write_exec_stub(path_dir.path(), &platform_tool_name("opencode"));
     let path_env = join_path(&[path_dir.path()]);
-    let missing = home.path().join(&platform_tool_name("opencode"));
+    let missing = home.path().join(platform_tool_name("opencode"));
 
     let mut i = input(home.path(), &path_env);
     i.opencode_binary_env = Some(missing.as_os_str());

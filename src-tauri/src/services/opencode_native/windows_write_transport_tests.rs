@@ -451,7 +451,9 @@ impl FinishedContractPeer {
 }
 
 /// 合法 SID A 与仅替换 SID 的 B 使用相同操作、方法、正文、范围和契约。
+// 当前无调用方（现行用例走 prompt_intent/write_plan）：保留供 SID 对照用例接入，局部 allow。
 #[cfg(windows)]
+#[allow(dead_code)]
 fn prompt_plan(contract: &Value, path: &str) -> WindowsWritePlan {
     write_plan(
         contract,

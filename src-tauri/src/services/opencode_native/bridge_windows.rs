@@ -60,6 +60,8 @@ pub(crate) struct PipeBindHold {
 
 #[cfg(any(test, feature = "opencode-coordinator-tests"))]
 impl PipeBindHold {
+    // 当前无调用方：保留给未发布端点契约测试接入时构造；类型本身仅测试 cfg，局部 allow 不改生产行为。
+    #[allow(dead_code)]
     pub(crate) fn new() -> Self {
         Self {
             reached: tokio::sync::Notify::new(),
@@ -74,6 +76,8 @@ impl PipeBindHold {
 static PIPE_BIND_HOLD: Mutex<Option<Arc<PipeBindHold>>> = Mutex::new(None);
 
 #[cfg(any(test, feature = "opencode-coordinator-tests"))]
+// 当前无调用方：保留给未发布端点契约测试接入；局部 allow 避免 -D warnings 误报。
+#[allow(dead_code)]
 pub(crate) fn arm_pipe_bind_hold_for_tests(hold: Arc<PipeBindHold>) {
     *PIPE_BIND_HOLD
         .lock()
@@ -121,6 +125,8 @@ pub(crate) fn pending_endpoint_for_tests(endpoint: &str) -> Option<PendingEndpoi
 /// 仅测试：走生产 checked 回收路径，但要求调用方持有该端点的确切 owner 身份。
 /// 非所有者（含旧 owner 与跨 Hub 同 token 冲突）明确拒绝，不摘除当前记录。
 #[cfg(any(test, feature = "opencode-coordinator-tests"))]
+// 当前无调用方：见 windows_unpublished_endpoint_contract_tests 未接线契约，接入后消费；局部 allow。
+#[allow(dead_code)]
 pub(crate) async fn release_pending_checked_for_tests(
     endpoint: &str,
     owner: usize,
@@ -145,6 +151,8 @@ pub(crate) async fn release_pending_checked_for_tests(
 }
 
 #[cfg(any(test, feature = "opencode-coordinator-tests"))]
+// 当前无调用方：保留给未发布端点契约测试区分「未确认 owner 拦截」与「碰撞报错」；局部 allow。
+#[allow(dead_code)]
 pub(crate) fn pipe_bind_attempts_for_tests() -> usize {
     PIPE_BIND_ATTEMPTS.load(Ordering::SeqCst)
 }

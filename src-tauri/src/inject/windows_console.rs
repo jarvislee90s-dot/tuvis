@@ -253,10 +253,10 @@ pub(crate) fn console_contains_pid(session_pid: u32, host_pid: Option<u32>) -> (
 /// **锁纪律同 [`inject_via`]**：调用方须已持 [`CONSOLE_OP`] 锁（本函数无锁内部版）。
 fn inject_via_strict<T>(
     pid: u32,
-    expected_created_ms: u64,
+    expected_creation_filetime: u64,
     write: impl FnOnce(HANDLE) -> Result<T, String>,
 ) -> Result<T, String> {
-    let (_guard, _process) = attach_strict(pid, expected_created_ms)?;
+    let (_guard, _process) = attach_strict(pid, expected_creation_filetime)?;
     // SAFETY: FFI 调用；句柄生命周期收敛于本函数（下方无条件 CloseHandle）
     let handle = unsafe { open_conin() }?;
     let result = write(handle);
@@ -275,10 +275,10 @@ fn inject_via_strict<T>(
 /// 调用方须已持 [`CONSOLE_OP`] 锁。
 fn read_via_strict<T>(
     pid: u32,
-    expected_created_ms: u64,
+    expected_creation_filetime: u64,
     read: impl FnOnce(HANDLE) -> Result<T, String>,
 ) -> Result<T, String> {
-    let (_guard, _process) = attach_strict(pid, expected_created_ms)?;
+    let (_guard, _process) = attach_strict(pid, expected_creation_filetime)?;
     // SAFETY: FFI 调用；句柄生命周期收敛于本函数（下方无条件 CloseHandle）
     let handle = unsafe { open_conout() }?;
     let result = read(handle);
@@ -302,9 +302,9 @@ impl Drop for ProcessHandle {
     }
 }
 
-/// 读取已持有进程句柄的创建时刻（Unix 毫秒）与退出态：`Ok(created)` = 仍在运行
+/// 读取已持有进程句柄的原始 FILETIME 与退出态：`Ok(created)` = 仍在运行
 /// 且创建时刻可读；`Err` = 已退出/读不到（不可证）。
-fn pinned_creation_ms(handle: HANDLE) -> Result<u64, String> {
+fn pinned_creation_filetime(handle: HANDLE) -> Result<u64, String> {
     let mut creation = FILETIME::default();
     let mut exit = FILETIME::default();
     let mut kernel = FILETIME::default();
@@ -323,16 +323,16 @@ fn pinned_creation_ms(handle: HANDLE) -> Result<u64, String> {
         return Err("INJECT_STRICT_PROCESS_GONE: 目标进程已退出，拒绝附加（零写入）".to_string());
     }
     let raw = (u64::from(creation.dwHighDateTime) << 32) | u64::from(creation.dwLowDateTime);
-    // FILETIME 纪元 = 1601-01-01；Unix 纪元偏移 = 11644473600000 ms
-    raw.checked_div(10_000)
-        .and_then(|ms| ms.checked_sub(11_644_473_600_000))
-        .ok_or_else(|| {
-            "INJECT_STRICT_PROCESS_GONE: 目标进程创建时刻不可解析，拒绝附加（零写入）".to_string()
-        })
+    if raw == 0 {
+        return Err(
+            "INJECT_STRICT_PROCESS_GONE: 目标进程创建时刻不可解析，拒绝附加（零写入）".to_string(),
+        );
+    }
+    Ok(raw)
 }
 
 /// 严格附加（注入/屏读共用前缀）：在**同一临界区**内完成
-/// `OpenProcess`（持句柄）→ 创建代际比对（OS 精确毫秒，调用方已核验的目标代际）
+/// `OpenProcess`（持句柄）→ 创建代际比对（原始 FILETIME，调用方已核验的目标代际）
 /// → `attach(pid)`（不做祖先回退）→ 附加后成员复核。
 ///
 /// 顺序不可换：句柄先于 `AttachConsole` 打开，保证「核验的那个进程」= 「附加的
@@ -341,7 +341,7 @@ fn pinned_creation_ms(handle: HANDLE) -> Result<u64, String> {
 /// **锁纪律同 [`inject_via_strict`]**：调用方须已持 [`CONSOLE_OP`] 锁。
 fn attach_strict(
     pid: u32,
-    expected_created_ms: u64,
+    expected_creation_filetime: u64,
 ) -> Result<(AttachGuard, ProcessHandle), String> {
     // SAFETY: FFI 调用；成功返回本进程拥有的句柄，由 ProcessHandle 兜底 CloseHandle
     let process =
@@ -352,10 +352,10 @@ fn attach_strict(
             )
         })?;
     let process = ProcessHandle(process);
-    let created = pinned_creation_ms(process.0)?;
-    if created != expected_created_ms {
+    let created = pinned_creation_filetime(process.0)?;
+    if created != expected_creation_filetime {
         return Err(format!(
-            "INJECT_STRICT_GENERATION_MISMATCH: pid={pid} 的创建代际 {created} ≠ 已核验目标 {expected_created_ms}（等锁期间目标已退出且 PID 被复用），拒绝附加（零写入）"
+            "INJECT_STRICT_GENERATION_MISMATCH: pid={pid} 的创建代际 {created} ≠ 已核验目标 {expected_creation_filetime}（等锁期间目标已退出且 PID 被复用），拒绝附加（零写入）"
         ));
     }
     attach(pid).map_err(|code| {
@@ -371,10 +371,10 @@ fn attach_strict(
         ));
     }
     // 附加后再次确认进程未退出（成员复核与附加之间仍有窗口）
-    let created_after = pinned_creation_ms(process.0)?;
-    if created_after != expected_created_ms {
+    let created_after = pinned_creation_filetime(process.0)?;
+    if created_after != expected_creation_filetime {
         return Err(format!(
-            "INJECT_STRICT_GENERATION_MISMATCH: 附加后 pid={pid} 的创建代际 {created_after} ≠ 已核验目标 {expected_created_ms}，拒绝操作（零写入）"
+            "INJECT_STRICT_GENERATION_MISMATCH: 附加后 pid={pid} 的创建代际 {created_after} ≠ 已核验目标 {expected_creation_filetime}，拒绝操作（零写入）"
         ));
     }
     Ok((guard, process))
@@ -558,6 +558,16 @@ fn paced_write(
     backpressure: bool,
     deadline: Instant,
 ) -> Result<PacedOutcome, String> {
+    paced_write_guarded(handle, records, backpressure, deadline, None)
+}
+
+fn paced_write_guarded(
+    handle: HANDLE,
+    records: &[KeyRecordSpec],
+    backpressure: bool,
+    deadline: Instant,
+    before_first_write: Option<&dyn Fn() -> Result<(), String>>,
+) -> Result<PacedOutcome, String> {
     let chunk_events = families::CHUNK_CHARS * 2; // 80 字符 = 160 事件（§8.1）
     let mut sent = 0usize; // 已实写事件数（部分写续写的游标）
     let mut watch = OccWatch::new();
@@ -569,6 +579,12 @@ fn paced_write(
         let end = (sent + chunk_events).min(records.len());
         let chunk: Vec<FlatKeyRecord> =
             records[sent..end].iter().map(FlatKeyRecord::from).collect();
+        // 尚未写入任何回车事件时，每次重试都重新确认目标；部分写后只续余事件。
+        if sent == 0 {
+            if let Some(check) = before_first_write {
+                check()?;
+            }
+        }
         match unsafe { write_chunk(handle, &chunk) } {
             Ok(written) if written as usize >= chunk.len() => {
                 sent = end;
@@ -802,9 +818,10 @@ fn unix_epoch_ms() -> i64 {
 /// 都写成功才返回该值；任一失败即 Err（不回传时间戳）。
 pub fn inject_text_spec_strict(
     pid: u32,
-    expected_created_ms: u64,
+    expected_creation_filetime: u64,
     text: &str,
     spec: &FamilySpec,
+    before_submit: &dyn Fn() -> Result<(), String>,
 ) -> Result<i64, String> {
     let _lock = CONSOLE_OP.lock().unwrap_or_else(|e| e.into_inner());
     let chars = text.chars().count();
@@ -813,12 +830,19 @@ pub fn inject_text_spec_strict(
     let layout = WinKeyLayout;
     let body = text_records(text, &layout);
     let enter = enter_records(&layout);
-    inject_via_strict(pid, expected_created_ms, move |handle| {
+    inject_via_strict(pid, expected_creation_filetime, move |handle| {
         paced_write(handle, &body, bp, deadline).map_err(|e| format!("{e}{PARTIAL_WARN}"))?;
         sleep(Duration::from_millis(families::SUBMIT_DELAY_MS));
-        // 提交前一刻采样：此刻起的 user 消息才可能是本次首句
-        let submit_at_ms = unix_epoch_ms();
-        paced_write(handle, &enter, false, deadline).map_err(|e| format!("{e}{PARTIAL_WARN}"))?;
+        // 回调不得屏读或重入 CONSOLE_OP；零写重试时重新核验。
+        let submit_at_ms = std::cell::Cell::new(0);
+        let checked_submit = || {
+            before_submit()?;
+            submit_at_ms.set(unix_epoch_ms());
+            Ok(())
+        };
+        paced_write_guarded(handle, &enter, false, deadline, Some(&checked_submit))
+            .map_err(|e| format!("{e}{PARTIAL_WARN}"))?;
+        let submit_at_ms = submit_at_ms.get();
         Ok(submit_at_ms)
     })
 }
@@ -827,7 +851,7 @@ pub fn inject_text_spec_strict(
 /// 即失败（不落祖先）。消费方 = 共享新建管线经 `CreateTaskHub.inject_strict_key`。
 pub fn inject_key_spec_strict(
     pid: u32,
-    expected_created_ms: u64,
+    expected_creation_filetime: u64,
     key: &str,
     spec: &FamilySpec,
 ) -> Result<(), String> {
@@ -841,7 +865,7 @@ pub fn inject_key_spec_strict(
     };
     let _lock = CONSOLE_OP.lock().unwrap_or_else(|e| e.into_inner());
     let deadline = Instant::now() + Duration::from_millis(families::BASE_BUDGET_MS);
-    inject_via_strict(pid, expected_created_ms, move |handle| {
+    inject_via_strict(pid, expected_creation_filetime, move |handle| {
         paced_write(handle, &records, false, deadline)?;
         Ok(())
     })
@@ -955,10 +979,10 @@ pub(crate) fn read_screen_window(pid: u32) -> Result<Vec<String>, String> {
 /// [`read_window_lines`] 实现体）。
 pub(crate) fn read_screen_window_strict(
     pid: u32,
-    expected_created_ms: u64,
+    expected_creation_filetime: u64,
 ) -> Result<Vec<String>, String> {
     let _lock = CONSOLE_OP.lock().unwrap_or_else(|e| e.into_inner());
-    read_via_strict(pid, expected_created_ms, read_window_lines)
+    read_via_strict(pid, expected_creation_filetime, read_window_lines)
 }
 
 /// 可见窗口逐行读取实现体（[`read_screen_window`] 已开 CONOUT$ 句柄）。

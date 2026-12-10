@@ -1,4 +1,5 @@
-import { useCallback, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
+import i18n from "@/i18n";
 import { Toaster } from "sonner";
 import ArchiveBoard from "./ArchiveBoard";
 import ArchiveDetail from "./ArchiveDetail";
@@ -6,7 +7,7 @@ import Board from "./Board";
 import { windowGeneration } from "./board-logic";
 import PairPage from "./PairPage";
 import SessionDetail from "./SessionDetail";
-import type { ArchivedSession } from "./api";
+import { fetchSessions, type ArchivedSession } from "./api";
 import type { Session } from "@/types/session";
 
 /** Session 字段全为原始值（string|number|boolean|null）→ 逐字段浅比较即全等。
@@ -48,6 +49,25 @@ export default function App() {
   // windowDetached 两个状态，不能在 setSelected 的函数式 updater 里再 setState，
   // 故以 ref 读当前值、直接提交两个 setState（引用稳定、StrictMode 下不重复副作用）。
   const selectedRef = useRef<Session | null>(null);
+  const restoredTargetRef = useRef<{ sessionId: string; windowIdentity: string } | null>(null);
+  const latestSessionsRef = useRef<Session[]>([]);
+  const handoffRequestRef = useRef<AbortController | null>(null);
+  const handoffGenerationRef = useRef(0);
+  const [handoffPending, setHandoffPending] = useState(false);
+  useEffect(
+    () => () => {
+      handoffGenerationRef.current++;
+      handoffRequestRef.current?.abort();
+    },
+    []
+  );
+  const cancelHandoff = useCallback(() => {
+    handoffGenerationRef.current++;
+    handoffRequestRef.current?.abort();
+    handoffRequestRef.current = null;
+    restoredTargetRef.current = null;
+    setHandoffPending(false);
+  }, []);
   // 历史会话区（spec §7.1）：historyOpen = 历史页开关；archiveSelected = 当前查看的
   // 归档会话（历史页 → 归档详情）。激活回执（onActivated）一次清两级——乐观回看板
   const [historyOpen, setHistoryOpen] = useState(false);
@@ -56,6 +76,8 @@ export default function App() {
   // Board 侧一次挂载只发一次，重复置 true 时 React 对相同值自动 bail out，无谓重渲染可忽略
   const onPaired = useCallback(() => setPaired(true), []);
   const onUnpaired = useCallback(() => {
+    cancelHandoff();
+    latestSessionsRef.current = [];
     selectedRef.current = null;
     setSelected(null);
     setWindowDetached(false);
@@ -63,67 +85,115 @@ export default function App() {
     setArchiveSelected(null);
     setHistoryOpen(false);
     setPaired(false);
-  }, []);
+  }, [cancelHandoff]);
   // Board 每拍数据上报（回调引用稳定）：按会话身份找回活会话替换 selected。
   // 已绑定窗口下卡即退出详情，不拿旧快照或同 SID 的兄弟窗口补位。
   // 字段全等 → 复用旧引用（React bail out，零重渲染）
-  const handleSessionsChanged = useCallback((sessions: Session[]) => {
-    const prev = selectedRef.current;
-    if (prev === null) return;
-    // B1：重选成功后记下的目标 windowIdentity 只用于「同 id + 该新窗」的精确匹配，
-    // 绝不退化成「同 SID 任意窗」——找不到就保持 detached 等下一拍。
-    const reboundWindow = detachedRebindRef.current;
-    const live = sessions.find(
-      (s) =>
-        s.agentType === prev.agentType &&
-        s.id === prev.id &&
-        (s.agentType !== "opencode" ||
-          (reboundWindow !== null
-            ? s.windowIdentity === reboundWindow
-            : (s.windowIdentity === prev.windowIdentity &&
-                (prev.windowIdentity !== undefined ||
-                  (typeof windowGeneration(prev) === "string" &&
-                    s.pid === prev.pid &&
-                    windowGeneration(s) === windowGeneration(prev)) ||
-                  (windowGeneration(prev) === undefined &&
-                    windowGeneration(s) === undefined &&
-                    sessions.filter((row) => row.agentType === "opencode" && row.id === prev.id)
-                      .length === 1 &&
-                    s.pid === prev.pid))) ||
-              // 扫描行只升级到同一进程代际的原生行，PID 相同不排除进程已被替换。
-              (prev.windowIdentity === undefined &&
-                s.windowIdentity !== undefined &&
-                s.pid === prev.pid &&
-                typeof windowGeneration(prev) === "string" &&
-                windowGeneration(s) === windowGeneration(prev)))) &&
-        (s.agentType !== "dsh" ||
-          (prev.dshInstanceId !== undefined && s.dshInstanceId === prev.dshInstanceId))
-    );
-    if (live !== undefined) {
-      // 活匹配出现（含重选后的新窗 live 行）：更新为 live 并清除 detached。
-      detachedRebindRef.current = null;
-      setWindowDetached(false);
-      selectedRef.current = live;
-      if (!shallowEqualSession(live, prev)) setSelected(live);
-      return;
+  const handleSessionsChanged = useCallback(
+    (sessions: Session[]) => {
+      latestSessionsRef.current = sessions;
+      const target = restoredTargetRef.current;
+      if (target) {
+        const restored = sessions.find(
+          (s) =>
+            s.agentType === "opencode" &&
+            s.id === target.sessionId &&
+            s.windowIdentity === target.windowIdentity
+        );
+        if (restored) {
+          cancelHandoff();
+          selectedRef.current = restored;
+          setWindowDetached(false);
+          setSelected(restored);
+        }
+        return;
+      }
+      const prev = selectedRef.current;
+      if (prev === null) return;
+      // B1：重选成功后记下的目标 windowIdentity 只用于「同 id + 该新窗」的精确匹配，
+      // 绝不退化成「同 SID 任意窗」——找不到就保持 detached 等下一拍。
+      const reboundWindow = detachedRebindRef.current;
+      const live = sessions.find(
+        (s) =>
+          s.agentType === prev.agentType &&
+          s.id === prev.id &&
+          (s.agentType !== "opencode" ||
+            (reboundWindow !== null
+              ? s.windowIdentity === reboundWindow
+              : (s.windowIdentity === prev.windowIdentity &&
+                  (prev.windowIdentity !== undefined ||
+                    (typeof windowGeneration(prev) === "string" &&
+                      s.pid === prev.pid &&
+                      windowGeneration(s) === windowGeneration(prev)) ||
+                    (windowGeneration(prev) === undefined &&
+                      windowGeneration(s) === undefined &&
+                      sessions.filter((row) => row.agentType === "opencode" && row.id === prev.id)
+                        .length === 1 &&
+                      s.pid === prev.pid))) ||
+                // 扫描行只升级到同一进程代际的原生行，PID 相同不排除进程已被替换。
+                (prev.windowIdentity === undefined &&
+                  s.windowIdentity !== undefined &&
+                  s.pid === prev.pid &&
+                  typeof windowGeneration(prev) === "string" &&
+                  windowGeneration(s) === windowGeneration(prev)))) &&
+          (s.agentType !== "dsh" ||
+            (prev.dshInstanceId !== undefined && s.dshInstanceId === prev.dshInstanceId))
+      );
+      if (live !== undefined) {
+        // 活匹配出现（含重选后的新窗 live 行）：更新为 live 并清除 detached。
+        detachedRebindRef.current = null;
+        setWindowDetached(false);
+        selectedRef.current = live;
+        if (!shallowEqualSession(live, prev)) setSelected(live);
+        return;
+      }
+      if (
+        prev.agentType === "opencode" &&
+        (prev.windowIdentity !== undefined || typeof windowGeneration(prev) === "string")
+      ) {
+        // 原窗已关闭但可能重开：保留 prev 继续挂载（只读恢复），不再退出详情。
+        setWindowDetached(true);
+        return;
+      }
+      // 非绑定窗会话保持既有行为（无匹配即留在原对象，不特别处理）。
+    },
+    [cancelHandoff]
+  );
+
+  const readRestoredWindow = useCallback(async () => {
+    const target = restoredTargetRef.current;
+    if (!target) return;
+    handoffRequestRef.current?.abort();
+    const controller = new AbortController();
+    handoffRequestRef.current = controller;
+    const generation = handoffGenerationRef.current;
+    const timer = setTimeout(() => controller.abort(), 5000);
+    try {
+      const snapshot = await fetchSessions<{ sessions: Session[] }>(controller.signal);
+      if (controller.signal.aborted || generation !== handoffGenerationRef.current) return;
+      if (snapshot === null) {
+        onUnpaired();
+        return;
+      }
+      handleSessionsChanged(snapshot.sessions);
+    } catch {
+      // 保留已确认目标和重读入口，网络错误或超时不触发起窗。
+    } finally {
+      clearTimeout(timer);
+      if (handoffRequestRef.current === controller) handoffRequestRef.current = null;
     }
-    if (
-      prev.agentType === "opencode" &&
-      (prev.windowIdentity !== undefined || typeof windowGeneration(prev) === "string")
-    ) {
-      // 原窗已关闭但可能重开：保留 prev 继续挂载（只读恢复），不再退出详情。
-      setWindowDetached(true);
-      return;
-    }
-    // 非绑定窗会话保持既有行为（无匹配即留在原对象，不特别处理）。
-  }, []);
+  }, [handleSessionsChanged, onUnpaired]);
   /** 打开会话：同步影子 ref，并清掉上一会话可能残留的 detached/重选目标。 */
-  const onOpenSession = useCallback((session: Session) => {
-    selectedRef.current = session;
-    setWindowDetached(false);
-    detachedRebindRef.current = null;
-    setSelected(session);
-  }, []);
+  const onOpenSession = useCallback(
+    (session: Session) => {
+      cancelHandoff();
+      selectedRef.current = session;
+      setWindowDetached(false);
+      detachedRebindRef.current = null;
+      setSelected(session);
+    },
+    [cancelHandoff]
+  );
   /** B1：面板逐窗重选成功后回调——记下目标 windowIdentity，等下一拍 sessions 里
    *  出现「同 id + 新窗」的 live 行再替换 selected（找不到则保持 detached 等下一拍）。
    *  绝不按裸 SID 静默切换，也不在这里主动改 selected。 */
@@ -149,9 +219,20 @@ export default function App() {
             onPaired={onPaired}
             onUnpaired={onUnpaired}
             onOpenSession={onOpenSession}
-            onOpenHistory={() => setHistoryOpen(true)}
+            onOpenHistory={() => {
+              cancelHandoff();
+              setHistoryOpen(true);
+            }}
             onSessionsChanged={handleSessionsChanged}
           />
+        </div>
+      )}
+      {paired === true && handoffPending && !selected && !historyOpen && (
+        <div role="status" className="mx-auto max-w-3xl px-4 py-2 text-sm text-[var(--mut)]">
+          <span>{i18n.t("mobile.archive.restoreViewPending")}</span>{" "}
+          <button type="button" onClick={() => void readRestoredWindow()} className="underline">
+            {i18n.t("mobile.archive.restoreViewRetry")}
+          </button>
         </div>
       )}
       {paired === true && selected && (
@@ -174,9 +255,16 @@ export default function App() {
         <ArchiveDetail
           session={archiveSelected}
           onBack={() => setArchiveSelected(null)}
-          onActivated={() => {
+          onActivated={(target) => {
+            cancelHandoff();
             setArchiveSelected(null);
             setHistoryOpen(false);
+            if (target) {
+              restoredTargetRef.current = target;
+              setHandoffPending(true);
+              handleSessionsChanged(latestSessionsRef.current);
+              if (restoredTargetRef.current) void readRestoredWindow();
+            }
           }}
         />
       )}

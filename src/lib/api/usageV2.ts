@@ -8,6 +8,7 @@ import type {
   BillingPreview,
   BillingRevision,
   ChannelOption,
+  CostTrendView,
   DistributionGroup,
   IdentityUsage,
   ModelDisplayNameRequest,
@@ -23,8 +24,11 @@ import type {
   ProviderAliasConfig,
   ProviderAliasRule,
   TrendSelection,
+  UsageCostTrend,
   UsageCosts,
   UsageDistribution,
+  UsageGroupedCosts,
+  UsageGroupedTrend,
   UsageTrend,
 } from "@/types/usageV2";
 
@@ -112,6 +116,39 @@ export async function usageCosts(range: UsageRange, fallbackRate?: string): Prom
 /** 费用 CSV 文本（不含 BOM、无总计行） */
 export async function usageCostExportCsv(range: UsageRange): Promise<string> {
   return await invoke<string>("usage_cost_export_csv", { range });
+}
+
+/** 四维分组多序列趋势（只读账本；组 key 与同窗分布一致） */
+export async function usageGroupedTrend(
+  range: UsageRange,
+  groupBy: DistributionGroup
+): Promise<UsageGroupedTrend> {
+  return await invoke<UsageGroupedTrend>("usage_grouped_trend", { range, groupBy });
+}
+
+/** 四维分组费用（只读账本；缺价组金额为 null，不触发价格刷新） */
+export async function usageGroupedCosts(
+  range: UsageRange,
+  groupBy: DistributionGroup,
+  fallbackRate?: string
+): Promise<UsageGroupedCosts> {
+  return await invoke<UsageGroupedCosts>("usage_grouped_costs", {
+    range,
+    groupBy,
+    fallbackRate,
+  });
+}
+
+/**
+ * 费用时序投影（只读账本；按展示桶的双币定点金额与覆盖）。
+ * `view` 只允许 billingProfile / model / total；fallbackRate 是设置项备用汇率，不是显示币种。
+ */
+export async function usageCostTrend(
+  range: UsageRange,
+  view: CostTrendView,
+  fallbackRate?: string
+): Promise<UsageCostTrend> {
+  return await invoke<UsageCostTrend>("usage_cost_trend", { range, view, fallbackRate });
 }
 
 // ── Task 6：供应商别名 / 渠道选项 / 手动覆盖价 ───────────────────────────────

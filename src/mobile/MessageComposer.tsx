@@ -509,7 +509,6 @@ function fallbackNotice(f: RouteFallback | null): string | null {
   return i18n.t("mobile.openCodeNative.route.declinedNotice", { reason });
 }
 
-// 仅保存摘要与动作身份；先淘汰最旧记录，避免旧动作越过较新的不同草稿。
 function digestDshSend(value: string): string {
   return Array.from(hash(new TextEncoder().encode(value)), (byte) =>
     byte.toString(16).padStart(2, "0")
@@ -833,9 +832,11 @@ export default function MessageComposer({
    *  回执由代际校验丢弃；这里只保证新目标从干净状态开始，且旧 finally 不会清理
    *  新目标的状态。 */
   const resetTargetRef = useRef(targetIdentity);
+  const [activeTargetIdentity, setActiveTargetIdentity] = useState(targetIdentity);
   useLayoutEffect(() => {
     if (resetTargetRef.current === targetIdentity) return;
     resetTargetRef.current = targetIdentity;
+    setActiveTargetIdentity(targetIdentity);
     codexActionIdRef.current = null;
     codexActionPayloadRef.current = null;
     codexRecoveryOwnerRef.current = null;
@@ -1353,6 +1354,8 @@ export default function MessageComposer({
     // Task 7a：完整目标身份切换也必须作废本次发送——旧目标的迟到回执/收尾不得
     // 回写或清理新目标的状态。
     const myTargetGeneration = targetGenerationRef.current;
+    /** 持久目标身份（工具+SID+实例/窗口）：布局重挂/往返不变；真正换目标才变。 */
+    const myTargetIdentity = targetIdentity;
     const myEpoch = ++sendEpochRef.current;
     const staleEpoch = () =>
       sendEpochRef.current !== myEpoch || targetGenerationRef.current !== myTargetGeneration;
@@ -1374,6 +1377,13 @@ export default function MessageComposer({
     // onChange/addFiles/removeAttachment/handleEdit），此刻读到的就是提交内容
     // 对应的版本；四个 Unknown 登记点一律携带本值。
     const submittedDraftVersion = draftVersionRef.current;
+    // 复审 blocker：前台预算的**绝对截止时刻**与闭包锁存。计时器可能已被重挂
+    // 复位清掉（resetTargetRef 分支 clearTimeout），不能只靠 myExpired 判定
+    // 「是否超预算」——冻结时刻后，任何迟到回包（含成功）一律按超预算处理。
+    // 用单调时钟（performance.now）：系统校时不得延长旧请求的清理资格。
+    const submittedDeadlineAt = performance.now() + FRONT_DEADLINE_MS;
+    let budgetExpired = false;
+    const budgetElapsed = () => budgetExpired || performance.now() > submittedDeadlineAt;
     // DSH Desktop（T10）同样要求 actionId（账本幂等键：同 ID 同载荷 = 运输重试，
     // 换载荷 = 新逻辑发送）；send-info 的 channels 携 "dsh_desktop"。
     const needsActionId = sendInfo.channels?.some((c) => c.startsWith("headless_codex_"));
@@ -1432,6 +1442,7 @@ export default function MessageComposer({
         // 代际已前进（用户已开新发送）→ 本计时器作废，不碰任何状态
         if (staleEpoch()) return;
         myExpired = true;
+        budgetExpired = true;
         setSending(false);
         setReceipt({
           kind: "codexUnknown",
@@ -1599,7 +1610,36 @@ export default function MessageComposer({
         : await request;
       // S5：代际已前进（新发送已开）或本次预算已到期移交面板的，本响应一律
       // 作废不回写（计时器清理在 finally，按闭包归属——碰不到新动作的计时器）
-      if (staleEpoch()) return;
+      if (staleEpoch()) {
+        // 唯一例外：**明确成功**的迟到回执仍可清理它提交的那一版草稿——清理
+        // 走版本门（受控方 expectedRevision 原子比较），重挂/切目标后用户已
+        // 编辑或被新动作接管的稿件（revision 前进）一律不动；结果未知/失败/
+        // 预算已到期移交面板的，原稿一律保留。同字重输属于新版本，版本门
+        // 保证不被旧回执代清。
+        const succeeded =
+          res.status === "delivered" ||
+          res.status === "submitted" ||
+          (res.status === "codex_queued" && res.actionId === actionId) ||
+          (res.status === "desktop_ipc" &&
+            res.receipt.actionId === actionId &&
+            res.receipt.delivery === "accepted") ||
+          (res.status === "headless" &&
+            (res.receipt.status === "ok" || res.receipt.status === "queued"));
+        // 草稿归属按**持久目标身份**（工具会话/窗口）锁定，而不是按本次挂载的
+        // 代际——布局重挂 / App↔CLI 往返都会推进代际，但草稿仍属同一 scope；
+        // 真正换目标（身份不同）时旧回包不得碰新目标草稿（受控父 scope 也会拒写，
+        // 这里是本地草稿路径的同源防线）。版本门再锁「仍是提交那一版」：已编辑的、
+        // 同字重输的新版本 revision 已前进，一律不被代清；超预算/已移交面板的
+        // 迟到成功一律不清。
+        if (
+          !myExpired &&
+          !budgetElapsed() &&
+          myTargetIdentity === resetTargetRef.current &&
+          succeeded
+        )
+          clearTextAtVersion(submittedTextVersion);
+        return;
+      }
       if (myExpired) return;
       const clearSubmittedDraft = () => {
         clearTextAtVersion(submittedTextVersion);
@@ -2955,24 +2995,26 @@ export default function MessageComposer({
       )}
       {/* S5：发送结果待确认（第五分类）——面板接管（结束转圈后保留消息与原动作；
           检查是否送达 / 报告问题 / 人工继续三件风险；绝不普通重试） */}
-      {receipt !== null && receipt.kind === "codexUnknown" && (
-        <div className="mb-2">
-          {/* F7：按 actionId 键控重挂——新动作不继承旧动作的核对结论 / 确认臂 /
+      {activeTargetIdentity === targetIdentity &&
+        receipt !== null &&
+        receipt.kind === "codexUnknown" && (
+          <div className="mb-2">
+            {/* F7：按 actionId 键控重挂——新动作不继承旧动作的核对结论 / 确认臂 /
               busy 态；旧面板实例卸载后其核对 promise 的迟到 setState 一并作废 */}
-          <CodexSendRecoveryPanel
-            key={JSON.stringify([session.id, receipt.actionId])}
-            sessionId={session.id}
-            actionId={receipt.actionId}
-            text={receipt.text}
-            deadlineExceeded={receipt.deadline === true}
-            initialReasonCode={receipt.reasonCode}
-            resumedFrom={receipt.resumedFrom}
-            onRetryNewAction={retryNotSent}
-            onReportIssue={(code) => handleReportIssue(code, receipt.actionId)}
-            onSuccessorResolved={handleSuccessorResolved}
-          />
-        </div>
-      )}
+            <CodexSendRecoveryPanel
+              key={JSON.stringify([session.id, receipt.actionId])}
+              sessionId={session.id}
+              actionId={receipt.actionId}
+              text={receipt.text}
+              deadlineExceeded={receipt.deadline === true}
+              initialReasonCode={receipt.reasonCode}
+              resumedFrom={receipt.resumedFrom}
+              onRetryNewAction={retryNotSent}
+              onReportIssue={(code) => handleReportIssue(code, receipt.actionId)}
+              onSuccessorResolved={handleSuccessorResolved}
+            />
+          </div>
+        )}
       {/* S5：诊断服务未部署的如实出口（不伪造上传成功）：明确「未开启」+ 复制摘要 */}
       {reportUnavailable && (
         <div

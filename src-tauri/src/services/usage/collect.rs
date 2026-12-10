@@ -2618,6 +2618,66 @@ mod tests {
     /// （+40 行 / +1108 字符）。变化**只来自** `settings.rs` 生产半边两处接缝：
     /// 正文估算总授权保存缝（+27/+621）与停采锁序保存缝（+13/+487）；
     /// 文件数、分类与排除区标记未动。
+    ///
+    /// **用量看板四维 Task 2（2026-12-09）**：上一声明 14595/326396 在 Task 1 后已过期
+    /// （Task 1 实际生产面 14907/333834，其提交未同步本钉）；Task 2 首轮实测
+    /// **15209/341675**（相对 Task 1 实际 +302 行 / +7841 字符）。变化**只来自**
+    /// `v2/cost_query.rs` 与 `v2/model.rs` 生产半边：
+    ///   * `model.rs`：新增 `UsageCostGroup` / `UsageGroupedCosts` wire 类型；
+    ///   * `cost_query.rs`：抽共享的 `new_group_acc` / `accumulate_into_group` /
+    ///     `finish_cost_row`；新增 `grouped_costs_with_conn` / `grouped_costs`（逐原身份估价后
+    ///     组装四维父组与隔离明细）。旧 `costs_with_conn` 输出未变。
+    ///     新增测试全部落在 BEGIN..END 排除区或集成文件 ⇒ 不进面；文件数、分类与排除区标记均未动。
+    ///
+    /// **用量看板四维 Task 2 review 修复（2026-12-09 第二笔）**：15209/341675 →
+    /// **15572/349981**（+363 行 / +8306 字符）。变化**只来自** `v2/cost_query.rs` 生产半边：
+    ///   * 旧 `load_detail_daily_rows` / `load_detail_hourly_rows` **恢复原 SQL 聚合粒度**
+    ///     （不含项目），另增 `load_detail_daily_rows_by_project` /
+    ///     `load_detail_hourly_rows_by_project` 与 `cost_snapshot_by_project_with_conn`
+    ///     供新四维查询使用；
+    ///   * `pricing_context_key`（实际费率/换算来源/分时上下文明细隔离）、
+    ///     `finish_parent_group`（父组 USD/CNY 各自收敛）、动态别名合组 channelKind 合并。
+    ///     新增测试全部落在集成文件 ⇒ 不进面；文件数、分类与排除区标记均未动。
+    ///
+    /// **Task 2 fix2 复审小修（2026-12-09 第三笔）**：15572/349981 → **15595/350571**
+    /// （+23 行 / +590 字符）。变化**只来自** `v2/cost_query.rs` 生产半边：
+    ///   * 共享累加器恢复「首行种类」原语义，Provider 优先合并迁到新父组专用的
+    ///     `merge_parent_native_provider_kind`（旧 usage_costs/CSV 不再被改写）；
+    ///   * `pricing_context_key` 增加已解析渠道身份（channel key + 绑定 profile +
+    ///     未指定/混合的工具/原始 provider 上下文）。
+    ///     新增测试全部落在集成文件 ⇒ 不进面；文件数、分类与排除区标记均未动。
+    ///
+    /// **用量趋势与等效费用图表 Task 3（2026-12-09）**：15595/350571 →
+    /// **16089/362165**（+494 行 / +11594 字符）。变化**只来自**
+    /// `v2/cost_query.rs` 与 `v2/model.rs` 生产半边：
+    ///   * `model.rs`：新增 `CostTrendView` / `CostTrendProvenance` / `CostTrendState` /
+    ///     `CostTrendCurrency` / `CostTrendValue` / `CostTrendBucket` / `CostTrendSeries` /
+    ///     `UsageCostTrend` wire 类型；
+    ///   * `cost_query.rs`：新增 `cost_trend_with_conn` / `cost_trend` / `cost_trend_of` 与
+    ///     `TrendCellAcc`（复用四维取数/计价单元按展示桶投影双币定点金额与覆盖）；
+    ///     旧 `costs`/CSV/分组费用与账本均不改。新增测试全部落在集成文件 ⇒ 不进面；
+    ///     文件数、分类与排除区标记均未动。
+    ///
+    /// **Task 3 scoped fix + 分组趋势计量位（2026-12-09）**：16089/362165 →
+    /// **16127/362935**（+38 行 / +770 字符）。变化只在生产半边：
+    ///   * `v2/cost_query.rs`：日键补录在分时计价下显式标 `dailyFallback`（只由真正
+    ///     无小时证据却被按峰谷价估价的触发，不误标真实小时）；覆盖率先验分子分母
+    ///     可比性，不可比时 `coverage=null` 而保留已估金额并用 `Partial` 表达；
+    ///     图表组 `channelKind` 沿用四维父组 Alias→Provider 合并规则；
+    ///   * `v2/model.rs`：`UsageCostTrend.dailyFallback` 注释细化、`UsageGroupedTrend`
+    ///     新增 `hasMeasuredTokens`（net-zero 与未测量可区分，wire 仅增字段）；
+    ///   * `v2/query.rs`：`grouped_trend_of` 聚合前按原始 LedgerRow 非零计量判定该位。
+    ///     旧费用/CSV/分组金额与 Token 口径不变。新增测试在集成文件与排除区 ⇒ 不进面；
+    ///     文件数、分类与排除区标记均未动。
+    ///
+    /// **分组趋势计量位复审小修（2026-12-09）**：16127/362935 →
+    /// **16130/362972**（+3 行 / +37 字符）。变化只在 `v2/query.rs` 生产半边：
+    /// `hasMeasuredTokens` 的证据改为逐字段 `request_total` 与四桶各自非零，
+    /// 不再看 `requests`（空回合不算实测）、也不做四桶求和/hero（同桶分量抵消不漏判）。
+    /// 旧费用/CSV/wire 其余部分与分类、排除区均未动。
+    ///
+    /// **Rust 1.100 格式化**：费用时序中一条声明合并成一行，判据面变为 16129/362972；
+    /// 归一化字符数、扫描分类和排除区不变。
     #[test]
     fn scan_face_size_is_pinned() {
         let (mut lines, mut chars) = (0usize, 0usize);
@@ -2628,7 +2688,7 @@ mod tests {
         }
         assert_eq!(
             (lines, chars),
-            (14595, 326396),
+            (16129, 362972),
             "判据面尺寸变了（实测 {lines} 行 / {chars} 字符）：本用例是**声明 = 实际**的钉子——\
              先弄清面为什么变（新增文件？改了排除区标记？动了生产代码？），再同步本常量、\
              本轮扫描面说明与相关的判据锁注释"

@@ -16,7 +16,7 @@ use std::future::Future;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use std::task::{Context, Poll, Wake, Waker};
+use std::task::{Context, Poll, Waker};
 use tokio::sync::oneshot;
 
 type BridgeFuture = Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'static>>;
@@ -29,14 +29,8 @@ impl Drop for BridgeResource {
     }
 }
 
-struct NoopWake;
-impl Wake for NoopWake {
-    fn wake(self: Arc<Self>) {}
-}
-
 fn poll_once<F: Future + ?Sized>(future: Pin<&mut F>) -> Poll<F::Output> {
-    let waker = Waker::from(Arc::new(NoopWake));
-    future.poll(&mut Context::from_waker(&waker))
+    future.poll(&mut Context::from_waker(Waker::noop()))
 }
 
 /// 测试只替换 HTTP 退出和桥释放的外部事件；排空状态由真实 HttpDrain 管理。
@@ -280,6 +274,18 @@ struct ProductionFixture {
 /// 启动方捕获同一令牌，旧装配不得在执行时重读全局当前令牌。
 type SetupWithTokenFn = dyn Fn(Arc<crate::remote::server::RemoteState>, u64) + Send + Sync;
 
+/// `start_with_parts` 的参数包：8 个配置项收成一包，避免夹具核心函数参数膨胀（clippy::too_many_arguments）。
+struct ProductionFixtureParts {
+    temp: tempfile::TempDir,
+    paths: BridgePaths,
+    input: DiscoveryInput,
+    setup: Arc<SetupWithTokenFn>,
+    board_snapshot_version: u64,
+    isolated_hub: bool,
+    start_bridge_supported: bool,
+    wait_bridge: bool,
+}
+
 impl ProductionFixture {
     async fn start() -> Self {
         let temp = tempfile::tempdir().unwrap();
@@ -288,16 +294,16 @@ impl ProductionFixture {
             state_file: temp.path().join("absent-service.json"),
             home: temp.path().to_path_buf(),
         };
-        Self::start_with_parts(
+        Self::start_with_parts(ProductionFixtureParts {
             temp,
             paths,
             input,
-            Arc::new(|_, _| {}),
-            0,
-            false,
-            true,
-            true,
-        )
+            setup: Arc::new(|_, _| {}),
+            board_snapshot_version: 0,
+            isolated_hub: false,
+            start_bridge_supported: true,
+            wait_bridge: true,
+        })
         .await
     }
 
@@ -321,30 +327,31 @@ impl ProductionFixture {
             state_file: temp.path().join("absent-service.json"),
             home: temp.path().to_path_buf(),
         };
-        Self::start_with_parts(
+        Self::start_with_parts(ProductionFixtureParts {
             temp,
             paths,
             input,
             setup,
             board_snapshot_version,
-            true,
-            false,
-            false,
-        )
+            isolated_hub: true,
+            start_bridge_supported: false,
+            wait_bridge: false,
+        })
         .await
     }
 
     /// 夹具核心：可选择私有观察 Hub、是否允许起桥，以及是否等待桥发布。
-    async fn start_with_parts(
-        temp: tempfile::TempDir,
-        paths: BridgePaths,
-        input: DiscoveryInput,
-        setup: Arc<SetupWithTokenFn>,
-        board_snapshot_version: u64,
-        isolated_hub: bool,
-        start_bridge_supported: bool,
-        wait_bridge: bool,
-    ) -> Self {
+    async fn start_with_parts(parts: ProductionFixtureParts) -> Self {
+        let ProductionFixtureParts {
+            temp,
+            paths,
+            input,
+            setup,
+            board_snapshot_version,
+            isolated_hub,
+            start_bridge_supported,
+            wait_bridge,
+        } = parts;
         use std::sync::atomic::AtomicU64;
 
         assert!(
@@ -405,41 +412,44 @@ impl ProductionFixture {
                 previous_lan_restricted: super::super::LAN_BIND_RESTRICTED.load(Ordering::SeqCst),
             }
         };
-        let mut slot = super::super::SERVER_HANDLE.lock().unwrap();
-        assert!(slot.is_none(), "安装监听前全局句柄槽必须仍为空");
-        super::super::SERVER_INTENT_REVISION.store(globals.previous_intent | 1, Ordering::SeqCst);
-        super::super::LAN_BIND_RESTRICTED.store(false, Ordering::SeqCst);
-        let started = super::super::start_server_core(
-            &mut slot,
-            || Ok(("127.0.0.1".to_owned(), port)),
-            || panic!("回环不读取外网确认"),
-            move |bind, port| {
-                let token = Arc::new(AtomicU64::new(0));
-                let reserved = Arc::new(AtomicU64::new(reserved_token));
-                let setup = Arc::clone(&setup);
-                let setup_token = reserved_token;
-                let task = tauri::async_runtime::spawn(super::super::run_server_task(
-                    bind,
-                    port,
-                    task_hub,
-                    task_state,
-                    start_bridge_supported,
-                    move || {
-                        Box::pin(
-                            async move { bridge_hub.start_bridge_with(paths, input, fact).await },
-                        )
-                    },
-                    |_| {},
-                    Arc::new(move |state| setup(state, setup_token)),
-                    |_| {},
-                    Arc::new(std::sync::atomic::AtomicBool::new(false)),
-                    Arc::clone(&token),
-                    Arc::clone(&reserved),
-                ));
-                (task, token, reserved)
-            },
-        );
-        drop(slot);
+        // clippy await_holding_lock：guard 作用域收进块内，监听就绪 await 前出锁。
+        let started = {
+            let mut slot = super::super::SERVER_HANDLE.lock().unwrap();
+            assert!(slot.is_none(), "安装监听前全局句柄槽必须仍为空");
+            super::super::SERVER_INTENT_REVISION
+                .store(globals.previous_intent | 1, Ordering::SeqCst);
+            super::super::LAN_BIND_RESTRICTED.store(false, Ordering::SeqCst);
+            super::super::start_server_core(
+                &mut slot,
+                || Ok(("127.0.0.1".to_owned(), port)),
+                || panic!("回环不读取外网确认"),
+                move |bind, port| {
+                    let token = Arc::new(AtomicU64::new(0));
+                    let reserved = Arc::new(AtomicU64::new(reserved_token));
+                    let setup = Arc::clone(&setup);
+                    let setup_token = reserved_token;
+                    let task = tauri::async_runtime::spawn(super::super::run_server_task(
+                        bind,
+                        port,
+                        task_hub,
+                        task_state,
+                        start_bridge_supported,
+                        move || {
+                            Box::pin(async move {
+                                bridge_hub.start_bridge_with(paths, input, fact).await
+                            })
+                        },
+                        |_| {},
+                        Arc::new(move |state| setup(state, setup_token)),
+                        |_| {},
+                        Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                        Arc::clone(&token),
+                        Arc::clone(&reserved),
+                    ));
+                    (task, token, reserved)
+                },
+            )
+        };
         assert!(started.unwrap());
         let (control, endpoint) = tokio::time::timeout(PRODUCTION_TIMEOUT, async {
             loop {
@@ -830,16 +840,16 @@ async fn production_drain_retains_unpublished_bridge_owner_and_blocks_rebind_unt
 
     // 配置失败 + 释放未确认：端点 owner 必须退役保留。
     crate::services::opencode_native::fail_next_release_for_tests(&endpoint);
-    let mut fixture = ProductionFixture::start_with_parts(
+    let mut fixture = ProductionFixture::start_with_parts(ProductionFixtureParts {
         temp,
         paths,
         input,
-        Arc::new(|_, _| {}),
-        0,
-        false,
-        true,
-        false,
-    )
+        setup: Arc::new(|_, _| {}),
+        board_snapshot_version: 0,
+        isolated_hub: false,
+        start_bridge_supported: true,
+        wait_bridge: false,
+    })
     .await;
     let retained_owner = tokio::time::timeout(PRODUCTION_TIMEOUT, async {
         loop {
@@ -1027,7 +1037,7 @@ async fn production_cancelled_drain_keeps_work_and_blocks_rebind() {
     let _lock = LOOPBACK_LOCK.lock().await;
     let hold = Arc::new(super::super::AssemblyStartHold::new());
     super::super::arm_assembly_start_hold_for_tests(Arc::clone(&hold));
-    let mut fixture = ProductionFixture::start().await;
+    let fixture = ProductionFixture::start().await;
     tokio::time::timeout(PRODUCTION_TIMEOUT, hold.reached.notified())
         .await
         .expect("装配必须到达屏障");

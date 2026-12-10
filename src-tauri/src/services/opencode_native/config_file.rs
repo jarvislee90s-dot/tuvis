@@ -233,9 +233,10 @@ fn verify_new_private_file(file: &File) -> Result<(), String> {
 /// 测试缝：首份备份「已完整写入临时件、尚未发布」时的注入点。
 /// 生产恒 `None`；夹具用它证明发布前失败不会留下最终 `.bak`。
 #[cfg(any(test, feature = "opencode-coordinator-tests"))]
-pub(super) static BACKUP_STAGED_HOOK: std::sync::Mutex<
-    Option<Box<dyn FnOnce() -> Result<(), String> + Send>>,
-> = std::sync::Mutex::new(None);
+type BackupStagedHook = Box<dyn FnOnce() -> Result<(), String> + Send>;
+#[cfg(any(test, feature = "opencode-coordinator-tests"))]
+pub(super) static BACKUP_STAGED_HOOK: std::sync::Mutex<Option<BackupStagedHook>> =
+    std::sync::Mutex::new(None);
 
 #[cfg(any(test, feature = "opencode-coordinator-tests"))]
 fn run_backup_staged_hook() -> Result<(), String> {

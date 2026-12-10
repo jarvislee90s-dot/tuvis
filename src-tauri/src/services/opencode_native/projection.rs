@@ -117,6 +117,9 @@ fn detached() -> NativeError {
 /// 阶段 (a)：**会话绑定本身**失败——原生会话记录缺 `location`，或它与绑定目录不符。
 ///
 /// 这一层失败必须整包拒绝：拿不到可信的会话绑定，就没有任何可发布的正文基础。
+/// 仅 Windows 逐窗投影（`windows_projection`）的附属读路径使用；本文件的正文投影
+/// 直接用 [`session_binding_mismatch`]。
+#[cfg(windows)]
 pub(super) fn session_binding_mismatch_for_children() -> NativeError {
     session_binding_mismatch()
 }
@@ -1554,8 +1557,12 @@ impl Drop for ViewGuard<'_> {
     }
 }
 
+/// Hub 身份只用于 Windows 命名管道的端点所有权归属；Unix socket 桥没有
+/// (owner, listener) 归属模型，非 Windows 不保留该字段，避免死代码。
+#[cfg(windows)]
 static NEXT_HUB_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
+#[cfg(windows)]
 fn next_hub_id() -> u64 {
     NEXT_HUB_ID.fetch_add(1, std::sync::atomic::Ordering::SeqCst)
 }
@@ -1563,6 +1570,7 @@ fn next_hub_id() -> u64 {
 struct HubInner {
     /// 进程内唯一的 Hub 身份：只用于桥端点所有权归属（跨 Hub 同数值监听 token
     /// 不能互相回收），不参与任何写权凭证。
+    #[cfg(windows)]
     hub_id: u64,
     // 仅底层协调器测试可绕过产品归属门；不代表真实实例证明。
     #[cfg(any(test, feature = "opencode-coordinator-tests"))]
@@ -2202,6 +2210,74 @@ impl NativeHub {
         )
     }
 
+    /// 起窗前读取服务自身身份，不能只凭登记文件认定服务存活。
+    #[cfg(windows)]
+    pub(crate) async fn verify_create_service_info(
+        &self,
+        directory: &Path,
+        descriptor: &ServiceDescriptor,
+    ) -> Result<(), NativeError> {
+        use super::windows_target::{process_creation, VerifiedPeer};
+        self.verify_create_generation(directory, descriptor)?;
+        let ip = descriptor
+            .endpoint
+            .host_str()
+            .and_then(|host| host.parse().ok())
+            .unwrap_or(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST));
+        let address =
+            windows_socket_addr(&descriptor.endpoint, ip).ok_or_else(windows_target_unverified)?;
+        let peer = VerifiedPeer {
+            address,
+            pid: descriptor.runtime.pid,
+            creation: process_creation(descriptor.runtime.pid)
+                .ok_or_else(windows_target_unverified)?,
+        };
+        let client = NativeClient::new_windows_at(descriptor.clone(), peer)?;
+        let info = client.read_json(INFO_PATH, &[]).await?;
+        super::discovery::verify_service_info(&info, descriptor)?;
+        self.verify_create_generation(directory, descriptor)?;
+        Ok(())
+    }
+
+    /// 新建首页尚无 SID，以进程和已登记服务的真实连接核对归属。
+    #[cfg(windows)]
+    pub(crate) fn verify_create_window_peer(
+        &self,
+        directory: &Path,
+        original: &ServiceDescriptor,
+        pid: u32,
+        creation_filetime: u64,
+    ) -> Result<(), NativeError> {
+        use super::windows_target::{established_service_peer, process_creation};
+        self.verify_create_generation(directory, original)?;
+        let creation_ms = (creation_filetime / 10_000)
+            .checked_sub(11_644_473_600_000)
+            .ok_or_else(windows_target_unverified)?;
+        if original.explicit
+            || windows_explicit_endpoint(pid)?.is_some()
+            || (creation_filetime == 0 || process_creation(pid) != Some(creation_filetime))
+            || !crate::monitor::opencode_observation::windows_creation_observer_ready(
+                pid,
+                creation_ms,
+            )
+        {
+            return Err(windows_target_unverified());
+        }
+        let (address, service_pid) =
+            established_service_peer(pid).ok_or_else(windows_target_unverified)?;
+        let expected = windows_socket_addr(&original.endpoint, address.ip())
+            .ok_or_else(windows_target_unverified)?;
+        if address != expected
+            || service_pid != original.runtime.pid
+            || (self.inner.process_fact)(service_pid) != Some(original.runtime.started_at_ms)
+            || (creation_filetime == 0 || process_creation(pid) != Some(creation_filetime))
+        {
+            return Err(windows_target_unverified());
+        }
+        self.verify_create_generation(directory, original)?;
+        Ok(())
+    }
+
     fn require_unambiguous_create_service(&self, directory: &Path) -> Result<(), NativeError> {
         if (self.inner.service_conflict)(directory) {
             return Err(NativeError::new(
@@ -2636,6 +2712,7 @@ impl NativeHub {
         if self.http_bound_token() != listener_token {
             return Err(BRIDGE_LIFECYCLE_SUPERSEDED.into());
         }
+        #[cfg(windows)]
         let runtime = BridgeRuntime::start_for_listener(
             paths,
             input,
@@ -2644,6 +2721,11 @@ impl NativeHub {
             listener_token,
         )
         .await?;
+        // 非 Windows 的 Unix socket 桥没有端点所有权/监听撤销语义（shutdown 删除
+        // socket 即受检释放），沿用既有三参构造；hub_id 与监听令牌只服务 Windows
+        // 命名管道的 (owner, listener) 双重身份回收。
+        #[cfg(not(windows))]
+        let runtime = BridgeRuntime::start(paths, input, process_fact).await?;
         // 安装与代际复核是同一次生命周期状态提交：迟到的 runtime 只能回收自己，
         // 不能替换/摘除此前已发布的新代 runtime。
         // 临界区内只做内存交换，**不 await**：被顶掉的旧实例带出临界区后再回收。
@@ -2733,7 +2815,9 @@ impl NativeHub {
         }
     }
 
+    // 当前无调用方（桥代际断言现行走 bridge_listener_epoch）：保留供桥夹具接入，局部 allow。
     #[cfg(any(test, feature = "opencode-coordinator-tests"))]
+    #[allow(dead_code)]
     pub(crate) fn bridge_epoch_for_tests(&self) -> u64 {
         self.bridge_epoch()
     }
@@ -3082,7 +3166,9 @@ impl NativeHub {
             != 0
     }
 
-    #[cfg(any(test, feature = "opencode-coordinator-tests"))]
+    // 实际调用方仅 windows_bridge_tests（cfg(test) 且经 cfg(windows) 的 bridge_windows 编入），
+    // 按实际引用收紧到 all(windows, test)：非 Windows / 非 test 的 lib 构建不再编译此死方法。
+    #[cfg(all(windows, test))]
     pub(crate) fn bridge_listener_epoch(&self) -> u64 {
         #[cfg(windows)]
         {
@@ -3134,7 +3220,7 @@ impl NativeHub {
         #[cfg(not(windows))]
         {
             let _ = listener_token;
-            let epoch = 0;
+            let _epoch = 0;
         }
         #[cfg(windows)]
         if epoch == 0 {
@@ -3148,7 +3234,8 @@ impl NativeHub {
         Ok(())
     }
 
-    #[cfg(any(test, feature = "opencode-coordinator-tests"))]
+    // 实际调用方仅 windows_bridge_tests（cfg(test) 且经 cfg(windows) 的 bridge_windows 编入），按实际引用收紧。
+    #[cfg(all(windows, test))]
     pub(crate) fn take_http_listener_for_tests(&self) -> tokio::net::TcpListener {
         self.inner
             .bridge_listener_slot
@@ -3158,7 +3245,9 @@ impl NativeHub {
             .expect("bind 成功后必须能取回 HTTP listener")
     }
 
+    // 当前无调用方：保留供桥监听清理夹具接入，局部 allow（收紧 cfg 也消不了 test 构建死代码）。
     #[cfg(any(test, feature = "opencode-coordinator-tests"))]
+    #[allow(dead_code)]
     pub(crate) fn clear_http_listener_for_tests(&self, epoch: u64) {
         #[cfg(windows)]
         self.clear_http_bound(epoch);
@@ -3166,7 +3255,8 @@ impl NativeHub {
         let _ = epoch;
     }
 
-    #[cfg(any(test, feature = "opencode-coordinator-tests"))]
+    // 实际调用方仅 windows_bridge_tests（cfg(test) 且经 cfg(windows) 的 bridge_windows 编入），按实际引用收紧。
+    #[cfg(all(windows, test))]
     pub(crate) fn bridge_runtime_is_epoch_for_tests(
         &self,
         runtime: &Arc<BridgeRuntime>,
@@ -3702,6 +3792,7 @@ impl NativeHub {
         let generation_fact = generation_fact_from_two_state(Arc::clone(&process_fact));
         Self {
             inner: Arc::new(HubInner {
+                #[cfg(windows)]
                 hub_id: next_hub_id(),
                 #[cfg(any(test, feature = "opencode-coordinator-tests"))]
                 coordinator_test_only: false,
@@ -3919,6 +4010,8 @@ impl NativeHub {
     /// 换代路径（`pause`/`detach`）推进 `epoch` 前必须先拿同一把锁，因此持锁做完
     /// 终验与写入，换代就不可能被夹在中间。调用方**不得**在持锁期间 await 或发
     /// 网络请求——本访问器只用于纯内存校验 + 本地账本写入。
+    /// 仅 Windows 动作结算出口（`opencode_native::actions` 的 `windows_action_exit`）使用。
+    #[cfg(windows)]
     pub(crate) fn inner_state_lock_for_settlement(&self) -> std::sync::MutexGuard<'_, State> {
         self.inner.state_lock()
     }
@@ -4027,7 +4120,8 @@ impl NativeHub {
             .cloned()
     }
 
-    #[cfg(test)]
+    // 仅非 Windows 动作测试使用这个验证前屏障。
+    #[cfg(all(test, not(windows)))]
     pub(crate) fn set_verify_before_store_hook(&self, hook: Arc<dyn Fn() + Send + Sync>) {
         *self.inner.verify_before_store_test_hook.lock().unwrap() = Some(hook);
     }
@@ -4055,7 +4149,9 @@ impl NativeHub {
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(hook);
     }
 
-    #[cfg(any(test, feature = "opencode-coordinator-tests"))]
+    // 实际调用方 actions.rs 的 windows_send_action_result 为 #[cfg(windows)]，且调用点 cfg(any(test, feature))，
+    // 按实际引用收紧到 all(windows, any(test, feature))：非 Windows lib 不再编译此死方法。
+    #[cfg(all(windows, any(test, feature = "opencode-coordinator-tests")))]
     pub(crate) fn run_windows_action_before_settle_hook(&self) {
         let hook = self
             .inner
@@ -5445,7 +5541,9 @@ impl NativeHub {
 
     /// 协调器测试夹具判据：`with_coordinator_facts` / `with_coordinator_sources`
     /// 构造的测试专用 hub 恒为 true，普通构建无此字段与入口（不是生产放行）。
-    #[cfg(any(test, feature = "opencode-coordinator-tests"))]
+    // 实际调用方仅 actions.rs cfg(all(windows, feature = "opencode-coordinator-tests")) 的判定点，按其 cfg 精确收紧：
+    // 无该 feature 的构建（含 Windows GNU clippy 的 lib-test）不再编译此死方法，Windows+feature 构建仍配对。
+    #[cfg(all(windows, feature = "opencode-coordinator-tests"))]
     pub(crate) fn coordinator_test_only(&self) -> bool {
         self.inner.coordinator_test_only
     }
@@ -5625,51 +5723,65 @@ struct PumpInputs {
 /// 不接受目录参数（保留签名兼容）；目标目录仅用于上层语义，不参与计数。
 /// `serve --stdio` 是 ACP/TUI 内嵌服务，不是 managed/service 目标，排除。
 pub(crate) fn production_service_conflict(_directory: &Path) -> bool {
-    let system = sysinfo::System::new_all();
-    // J6：排除候选应用自身的 serve 子进程（exe 在候选 .app 目录内）——候选核心
-    // 引擎不是「用户侧工具 serve」，否则用户真实 serve 常驻时原生新建永远死路
-    // （用户裁决口径：现有真实 OpenCode 服务继续运行）。两个**用户侧**工具 serve
-    // 无法区分时仍明确拒绝（保守闸不变）。
-    let self_exe = std::env::current_exe().ok();
-    let is_candidate_bundle_serve = |process: &sysinfo::Process| -> bool {
-        self_exe
-            .as_ref()
-            .and_then(|own| {
-                process
-                    .exe()
-                    .map(|exe| exe.starts_with(own.ancestors().nth(3).unwrap_or(own.as_path())))
-            })
-            .unwrap_or(false)
-    };
-    let count = running_service_count(
-        system
-            .processes()
-            .values()
-            .filter(|process| !is_candidate_bundle_serve(process))
-            .map(|process| {
-                (
-                    process.name().to_string_lossy().into_owned(),
-                    process
-                        .cmd()
-                        .iter()
-                        .map(|part| part.to_string_lossy().into_owned())
-                        .collect(),
-                )
-            }),
-    );
-    count > 1
+    production_service_roster().0.len() > 1
 }
 
-/// 全局运行中的可执行 service 数（排除 ACP `serve --stdio`）。没有可靠 DB/owner
-/// 事实时，多个 service 一律保守拒绝：宁可多拦不同项目的多开，也不把会话交给
-/// 无法证明的执行者。
+/// 恢复裸启动除了不能有多个服务，还要证明可见的唯一服务就是本次核验的登记进程。
+#[cfg(windows)]
+pub(crate) fn production_sole_service_is(expected_pid: u32) -> bool {
+    let (pids, unreadable) = production_service_roster();
+    !unreadable && pids.as_slice() == [expected_pid]
+}
+
+fn production_service_roster() -> (Vec<u32>, bool) {
+    let system = sysinfo::System::new_all();
+    // J6：排除候选 .app 内内嵌 serve。Windows 的构建输出目录不是 .app，不能用
+    // 共同祖先路径排除真实 CLI 服务。
+    let self_exe = std::env::current_exe().ok();
+    let is_candidate_bundle_serve = |process: &sysinfo::Process| -> bool {
+        !cfg!(windows)
+            && self_exe
+                .as_ref()
+                .and_then(|own| {
+                    process
+                        .exe()
+                        .map(|exe| exe.starts_with(own.ancestors().nth(3).unwrap_or(own.as_path())))
+                })
+                .unwrap_or(false)
+    };
+    let mut pids = Vec::new();
+    let mut unreadable = false;
+    for process in system.processes().values() {
+        if is_candidate_bundle_serve(process)
+            || !is_opencode_process(&process.name().to_string_lossy())
+        {
+            continue;
+        }
+        let cmd = process.cmd();
+        // 只读不到命令行，不能判成普通 TUI，也不能证明没有第二个服务。
+        if cmd.is_empty() {
+            unreadable = true;
+        } else if is_running_service(cmd) {
+            pids.push(process.pid().as_u32());
+        }
+    }
+    (pids, unreadable)
+}
+
+fn is_opencode_process(name: &str) -> bool {
+    name.eq_ignore_ascii_case("opencode")
+        || (cfg!(windows) && name.eq_ignore_ascii_case("opencode.exe"))
+}
+
+fn is_running_service(cmd: &[impl AsRef<std::ffi::OsStr>]) -> bool {
+    cmd.iter().any(|part| part.as_ref() == "serve")
+        && !cmd.iter().any(|part| part.as_ref() == "--stdio")
+}
+
+#[cfg(test)]
 fn running_service_count(processes: impl Iterator<Item = (String, Vec<String>)>) -> usize {
     processes
-        .filter(|(name, cmd)| {
-            name.eq_ignore_ascii_case("opencode")
-                && cmd.iter().any(|part| part == "serve")
-                && !cmd.iter().any(|part| part == "--stdio")
-        })
+        .filter(|(name, cmd)| is_opencode_process(name) && is_running_service(cmd))
         .count()
 }
 
@@ -6167,10 +6279,13 @@ impl HubInner {
 
     fn isolated_observation_unavailable(&self) -> bool {
         #[cfg(all(windows, any(test, feature = "opencode-coordinator-tests")))]
-        if self.isolated_observation {
-            return true;
+        {
+            self.isolated_observation
         }
-        false
+        #[cfg(not(all(windows, any(test, feature = "opencode-coordinator-tests"))))]
+        {
+            false
+        }
     }
 
     fn read_service_registration(&self, path: &Path) -> Result<Vec<u8>, NativeError> {
@@ -7417,7 +7532,7 @@ impl HubInner {
                     crate::services::opencode_native::NativeHub::windows_read_capabilities_default(
                     );
                 #[cfg(not(windows))]
-                let mut capabilities = super::types::NativeReadCapabilities {
+                let capabilities = super::types::NativeReadCapabilities {
                     read_agents: cfg!(target_os = "macos"),
                     read_action_list: cfg!(target_os = "macos"),
                     read_outbox: cfg!(target_os = "macos"),
@@ -8881,13 +8996,18 @@ mod tests {
             ),
         ];
         assert_eq!(running_service_count(one.into_iter()), 1);
+        let second_image = if cfg!(windows) {
+            "OpenCode.EXE"
+        } else {
+            "opencode"
+        };
         let two_dirs = vec![
             (
                 "opencode".to_string(),
                 cmd(&["opencode", "serve", "--service"]),
             ),
             (
-                "opencode".to_string(),
+                second_image.to_string(),
                 cmd(&["opencode", "serve", "--port", "59991"]),
             ),
         ];
@@ -10489,23 +10609,30 @@ mod tests {
         );
     }
 
-    /// 错目录的空 pending 不是「无待处理请求」：失败读不得清空已知请求，也不得发布新修订。
+    /// 错目录的空 pending 与 HTTP 500 都不是「无待处理请求」：待处理块标记为
+    /// unavailable（错误码分别透出），可信正文与独立审批照常发布，每次降级都发布
+    /// 与 watch 一致的新修订；两次全局回退都带原绑定目录；恢复后原表单 token 不变。
     #[tokio::test]
     async fn wrong_location_empty_pending_does_not_clear_requests() {
         let fixture = fixture();
         let project = fixture.project.canonicalize().unwrap();
         let peer = Peer::start(Script::new(&project)).await;
         peer.set(|script| {
+            script.pages = vec![vec![user_message("msg_body", "可信正文", 1)]];
             script.forms = vec![pending_form(
                 json!([{ "key": "q0", "title": "COLOR", "type": "string" }]),
             )];
+            script.permissions = vec![permission_item("per_target", Some(SESSION_ID))];
         });
         let hub = hub(&fixture, peer.port);
         let mut rx = hub.watch(SESSION_ID);
 
         let first = hub.view(&fixture.card).await.expect("首次投影");
-        assert_eq!(first.pending.len(), 1);
+        assert_eq!(first.pending.len(), 2, "首次投影：一张表单 + 一条审批");
         let token = form_token(&first);
+        let body = first.messages.clone();
+        let body_ids = first.message_ids.clone();
+        let first_revision = first.revision;
         let _ = rx.borrow_and_update();
 
         // 会话级端点不可用 → 全局回退；回执 location 是**另一个真实目录**（不是本会话），
@@ -10519,34 +10646,110 @@ mod tests {
                 "data": [],
             }));
         });
-        let err = hub
+        let wrong_location = hub
             .view(&fixture.card)
             .await
-            .expect_err("错目录的空 pending 不得被当成空成功");
-        assert_eq!(err.code, codes::OC_DIRECTORY_MISMATCH);
+            .expect("错目录的空 pending 只让待处理块不可用，不整包失败");
+        assert_eq!(
+            wrong_location.forms_unavailable.as_deref(),
+            Some(codes::OC_DIRECTORY_MISMATCH),
+            "错目录的空列表必须以 unavailable 标记，不得被当成空成功"
+        );
+        assert_eq!(
+            wrong_location.pending_unavailable.as_deref(),
+            Some(codes::OC_DIRECTORY_MISMATCH),
+            "待处理块整体必须如实标记不可用"
+        );
+        assert_eq!(
+            wrong_location.permissions_unavailable, None,
+            "审批列表独立读取，不得被表单块失败连坐"
+        );
         assert!(
-            !rx.has_changed().unwrap(),
-            "失败的 pending 读不得发布新修订（也就不得清空已知请求）"
+            wrong_location
+                .pending
+                .iter()
+                .all(|item| !matches!(item, PendingView::Form { .. })),
+            "错目录的空列表不得冒充「没有待处理表单」"
+        );
+        assert!(
+            wrong_location.pending.iter().any(|item| matches!(
+                item,
+                PendingView::Permission { id, .. } if id == "per_target"
+            )),
+            "审批必须保留"
+        );
+        assert_eq!(wrong_location.messages, body, "可信正文必须保留");
+        assert_eq!(wrong_location.message_ids, body_ids);
+        assert_eq!(
+            wrong_location.revision,
+            first_revision + 1,
+            "降级快照内容变化必须发布新修订"
+        );
+        assert!(rx.has_changed().unwrap(), "不可用标记的变化必须通知订阅者");
+        assert_eq!(
+            *rx.borrow_and_update(),
+            wrong_location.revision,
+            "watch 收到的修订必须与视图一致"
         );
 
         // 全局读本身失败同样不得吞成空列表。
         peer.set(|script| script.global_forms = None);
-        let err = hub
+        let http_failure = hub
             .view(&fixture.card)
             .await
-            .expect_err("全局 pending 读失败不得吞成空");
-        assert_eq!(err.code, codes::OC_HTTP_STATUS);
-        assert!(!rx.has_changed().unwrap());
+            .expect("全局 pending 读失败只让待处理块不可用，不整包失败");
+        assert_eq!(
+            http_failure.forms_unavailable.as_deref(),
+            Some(codes::OC_HTTP_STATUS),
+            "HTTP 500 必须原样透出，不得吞成空列表"
+        );
+        assert_eq!(
+            http_failure.pending_unavailable.as_deref(),
+            Some(codes::OC_HTTP_STATUS)
+        );
+        assert_eq!(
+            http_failure.permissions_unavailable, None,
+            "审批列表独立读取，不得被表单块失败连坐"
+        );
+        assert!(
+            http_failure
+                .pending
+                .iter()
+                .all(|item| !matches!(item, PendingView::Form { .. })),
+            "HTTP 失败不得冒充「没有待处理表单」"
+        );
+        assert!(
+            http_failure.pending.iter().any(|item| matches!(
+                item,
+                PendingView::Permission { id, .. } if id == "per_target"
+            )),
+            "审批必须保留"
+        );
+        assert_eq!(http_failure.messages, body, "可信正文必须保留");
+        assert_eq!(
+            http_failure.revision,
+            wrong_location.revision + 1,
+            "两次降级的原因不同，各自都要发布新修订"
+        );
+        assert!(rx.has_changed().unwrap());
+        assert_eq!(
+            *rx.borrow_and_update(),
+            http_failure.revision,
+            "watch 收到的修订必须与视图一致"
+        );
 
-        // 恢复会话级端点：已知请求仍在，内容未变则 token 未变。
+        // 恢复会话级端点：原表单仍在，内容未变则 token 未变。
         peer.set(|script| script.session_forms_status = 200);
         let again = hub.view(&fixture.card).await.expect("恢复后投影");
-        assert_eq!(again.pending.len(), 1);
+        assert_eq!(again.forms_unavailable, None);
+        assert_eq!(again.pending_unavailable, None);
+        assert_eq!(again.pending.len(), 2);
         assert_eq!(
             form_token(&again),
             token,
             "内容未变时 context token 不得轮换"
         );
+        assert_eq!(again.messages, body, "恢复后正文仍与首次投影一致");
 
         // 全局回退必须带绑定目录的 deepObject scope（任务 0 回填第 6 条）。
         let global: Vec<Request> = peer
@@ -13646,7 +13849,7 @@ mod tests {
                 .clone();
             let result = hub.agent_view_pinned(&fixture.card, Some(&target)).await;
             assert_eq!(
-                result.err().expect("缺少契约必须拒绝").code,
+                result.expect_err("缺少契约必须拒绝").code,
                 codes::OC_CONTRACT_MISSING
             );
             assert!(
@@ -13745,7 +13948,7 @@ mod tests {
         );
         assert_eq!(peer.non_get(), 0, "异常回包不得触发写请求");
         assert_eq!(
-            result.err().expect("异常 agent 回包必须返回受控错误").code,
+            result.expect_err("异常 agent 回包必须返回受控错误").code,
             codes::OC_CONTRACT_MISSING,
             "结构异常必须命中契约错误分支"
         );

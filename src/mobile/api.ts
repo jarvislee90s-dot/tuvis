@@ -1897,8 +1897,13 @@ export async function fetchSessionModeMenu(sessionId: string): Promise<ModeMenuR
  *  出手但真实窗口观察未核实，不冒充成功；再次请求将先复查观察（命中即核销），
  *  {status:"abandoned"} = 已放弃（可重新发起）。 */
 export type SessionOpenResult =
-  | { status: "opening"; trustPromptExpected?: boolean }
-  | { status: "pending"; code?: string; trustPromptExpected?: boolean }
+  | {
+      status: "opening";
+      trustPromptExpected?: boolean;
+      restoreAttemptId?: string;
+      windowIdentity?: string;
+    }
+  | { status: "pending"; code?: string; trustPromptExpected?: boolean; restoreAttemptId?: string }
   | { status: "abandoned" }
   | { status: "failed"; error: string };
 
@@ -1909,16 +1914,18 @@ export type SessionOpenResult =
  *  前端按钮本就禁用，404 是挂载后会话漂移的兜底） */
 export async function sessionOpen(
   sessionId: string,
-  opts?: { abandon?: boolean; agentType?: string }
+  opts?: { abandon?: boolean; agentType?: string; restoreAttemptId?: string; signal?: AbortSignal }
 ): Promise<SessionOpenResult> {
   let r: Response;
   try {
     r = await fetch("/m/api/v1/session-open", {
       method: "POST",
       headers: { "content-type": "application/json" },
+      ...(opts?.signal ? { signal: opts.signal } : {}),
       body: JSON.stringify({
         sessionId,
         agentType: opts?.agentType,
+        restoreAttemptId: opts?.restoreAttemptId,
         abandon: opts?.abandon === true,
       }),
     });
@@ -1939,6 +1946,22 @@ export async function sessionOpen(
     throw new ApiError(r.status, `session-open ${r.status}`, data);
   }
   return (await r.json()) as SessionOpenResult;
+}
+
+export type SessionOpenStatus =
+  | { status: "pending"; restoreAttemptId: string }
+  | { status: "confirmed"; restoreAttemptId: string; windowIdentity: string };
+
+/** 只读核对一次恢复尝试；不会重新派发起窗。 */
+export async function fetchSessionOpenStatus(
+  sessionId: string,
+  restoreAttemptId: string,
+  signal?: AbortSignal
+): Promise<SessionOpenStatus> {
+  const query = new URLSearchParams({ sessionId, restoreAttemptId });
+  const response = await fetch(`/m/api/v1/session-open/status?${query}`, { signal });
+  if (!response.ok) throw new ApiError(response.status, `session-open/status ${response.status}`);
+  return (await response.json()) as SessionOpenStatus;
 }
 
 // ==== 历史会话区（spec 2026-09-20-mobile-archive-history §6.1）====
@@ -2087,7 +2110,7 @@ export interface CreateSessionAccepted {
  *    与 400 同构带出——展示层按码分診（CreateSessionSheet 冲突码表），**reason
  *    原串含「OC_LEGACY_DISABLED: 」机器前缀，禁止直接上屏（H05 纪律）**。 */
 export type CreateSessionError =
-  | { kind: "bad_request"; reasonCode?: string; reason?: string }
+  | { kind: "bad_request"; reasonCode?: string; reason?: string; retryableBeforeLaunch?: true }
   | { kind: "conflict"; reasonCode?: string; reason?: string };
 
 /** 发起远程新建会话任务（异步管线：起窗 → 处置弹窗 → 注入首句 → 等物化；管线
@@ -2130,6 +2153,13 @@ export async function createSession(body: {
       kind: "bad_request",
       reasonCode: typeof raw === "string" ? raw : undefined,
       reason: typeof rawReason === "string" ? rawReason : undefined,
+      ...(body.tool === "opencode" &&
+      body.requestId &&
+      data?.error === "bad_request" &&
+      data.requestId === body.requestId &&
+      data.retryableBeforeLaunch === true
+        ? { retryableBeforeLaunch: true as const }
+        : {}),
     };
   }
   if (r.status === 409) {
@@ -2176,6 +2206,16 @@ export interface CreateStatusPayload {
   detail: string | null;
   sessionId: string | null;
   spawnedPid: number | null;
+  /** 图2 绑定回显（后端补核对后下发）：该 task 归属的原 requestId。**OpenCode 带
+   *  原 ID 轮询时必需且必须相等**；缺席 = 不能证明归属，前端转原 ID 的持久 GET，
+   *  绝不清 pending / 绝不导航。其它工具旧调用缺席不受影响。 */
+  requestId?: string;
+  /** 图2 绑定回显（后端补核对后下发）：该 task 的工具标识，用于挡「同 taskId
+   *  被另一工具复用」——出现且不符时不得认领 A 的 pending。 */
+  tool?: string;
+  /** 图2 已验普通逐窗身份（后端确认附件后下发）：done 导航必须与持久 GET 的
+   *  SID+identity 一致；缺席时前端走持久 GET，绝不选裸 SID 的兄弟窗。 */
+  windowIdentity?: string;
 }
 
 /** 任务失效（404 no_task）：兔维斯 重启丢内存任务簿，或 taskId 非法——C11 文案
@@ -2184,13 +2224,19 @@ export type CreateStatusError = { kind: "no_task" };
 
 /** 轮询新建任务进度（2s 节奏由 C11 页面层驱动，本层无状态——
  *  fetchSessionMessages 同纪律）。404 → {kind:"no_task"}（类型化结果，不抛）；
- *  其余非 2xx / 网络异常 → 抛 ApiError。 */
+ *  其余非 2xx / 网络异常 → 抛 ApiError。
+ *  requestId（图2，可选第 2 参）：OpenCode 旧链轮询**必须**带原请求 ID——taskId
+ *  跨重启可复用，后端据此校验任务确属本次请求；不认识/绑定不符 → no_task，
+ *  调用方转 GET /session-create/request-status?requestId=原ID 持久核对。
+ *  缺省时请求形态逐字不变（其它工具 / 旧调用零漂移）。 */
 export async function fetchCreateStatus(
-  taskId: number
+  taskId: number,
+  requestId?: string
 ): Promise<CreateStatusPayload | CreateStatusError> {
+  const q = `taskId=${taskId}${requestId ? `&requestId=${encodeURIComponent(requestId)}` : ""}`;
   let r: Response;
   try {
-    r = await fetch(`/m/api/v1/session-create/status?taskId=${taskId}`);
+    r = await fetch(`/m/api/v1/session-create/status?${q}`);
   } catch (e) {
     throw new ApiError(
       null,
@@ -2200,6 +2246,75 @@ export async function fetchCreateStatus(
   if (r.status === 404) return { kind: "no_task" };
   if (!r.ok) throw new ApiError(r.status, `session-create/status ${r.status}`);
   return (await r.json()) as CreateStatusPayload;
+}
+
+/** 图2 单次持久交付状态（GET /m/api/v1/session-create/request-status?requestId=，
+ *  与 Rust `session_create_request_status` 的 JSON 逐字段对应，勿漂移）。与 taskId
+ *  的 status 端点独立：内存任务簿丢失（重启/崩溃）后仍凭**配对设备 + 原请求 ID**
+ *  只读核对。零首句/目录入 URL、零 POST、零重投。
+ *  - `not_started` = 主机明确证据从未起窗（唯一可由用户再次点击生成新 ID 的状态）；
+ *  - `confirmed` = 真实 SID + 已验证普通 windowIdentity 均已持久落账；
+ *  - `unknown` = 旧占位/缺行/崩溃/意图不符/写失败——保守保留待核对，绝不据此重投。 */
+export interface SessionCreateRequestStatus {
+  requestId: string;
+  status: "not_started" | "confirmed" | "unknown";
+  sessionId: string | null;
+  windowIdentity: string | null;
+  reasonCode: string | null;
+  detail: string | null;
+}
+
+/** 只读核对单次新建请求的持久状态。非 2xx / 网络异常 → 抛 ApiError（调用方如实
+ *  提示核对失败、保留本机按目录的原 ID，绝不重发 POST）。
+ *  错回执防御（图2）：响应 requestId 与请求不符、状态值集外、confirmed 缺 SID 或
+ *  窗身份 — 一律保守回落 unknown，绝不据错回执伪造「已创建」或引导新建。 */
+export async function fetchSessionCreateRequestStatus(
+  requestId: string,
+  signal?: AbortSignal
+): Promise<SessionCreateRequestStatus> {
+  const q = new URLSearchParams({ requestId });
+  let r: Response;
+  try {
+    r = await fetch(
+      `/m/api/v1/session-create/request-status?${q}`,
+      signal ? { signal } : undefined
+    );
+  } catch (e) {
+    throw new ApiError(
+      null,
+      `MOBILE_NETWORK_FAIL:session-create/request-status: session-create/request-status 网络异常: ${String(e)}`
+    );
+  }
+  if (!r.ok) throw new ApiError(r.status, `session-create/request-status ${r.status}`);
+  const j = (await r.json()) as Partial<SessionCreateRequestStatus>;
+  const unknown = (): SessionCreateRequestStatus => ({
+    requestId,
+    status: "unknown",
+    sessionId: null,
+    windowIdentity: null,
+    reasonCode: "opencode_window_delivery_unknown",
+    detail: null,
+  });
+  // 错回执：ID 不符直接按未知处理（不采信任何字段）
+  if (j.requestId !== requestId) return unknown();
+  const status =
+    j.status === "not_started" || j.status === "confirmed" || j.status === "unknown"
+      ? j.status
+      : "unknown";
+  if (status === "unknown") return unknown();
+  const sessionId = typeof j.sessionId === "string" && j.sessionId ? j.sessionId : null;
+  const windowIdentity =
+    typeof j.windowIdentity === "string" && j.windowIdentity ? j.windowIdentity : null;
+  // confirmed 却缺 SID / 精确窗身份 = 不可核对，保守回落 unknown（服务端同口径）
+  if (status === "confirmed" && (!sessionId || !windowIdentity)) return unknown();
+  return {
+    requestId,
+    status,
+    sessionId,
+    windowIdentity,
+    reasonCode: typeof j.reasonCode === "string" ? j.reasonCode : null,
+    detail: typeof j.detail === "string" ? j.detail : null,
+  };
 }
 
 // ==== 2026-10-08 子 agent 运行 chip（spec 2026-10-08-mobile-subagent-chips §5.2/§6）====

@@ -9,7 +9,9 @@ use std::time::Duration;
 use once_cell::sync::Lazy;
 use tokio::sync::broadcast;
 
-use crate::session::{AgentType, Session, SessionStatus};
+#[cfg(windows)]
+use crate::session::AgentType;
+use crate::session::{Session, SessionStatus};
 
 /// 事件通道容量（broadcast 语义：消费者滞后超容量时丢最旧事件——宁可缺边沿也不阻塞
 /// watcher 生产；SSE 首帧全量快照可校正状态）

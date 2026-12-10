@@ -1,7 +1,13 @@
 //! Windows 逐窗路由：完整窗键独立存储，不读取或回退旧 SID 路由。
 //! 写操作接受调用方持有的事务，使重选结果和路由 CAS 能共同提交或回滚。
+//!
+//! 除 `RouteKey` 外的全部定义仅 Windows 使用（逐窗路由表只在该平台存在）；
+//! `RouteKey` 保持跨平台可编译，因为 Windows 期望窗结构跨平台出现在动作账本
+//! 签名里，但该结构只在 Windows 构造。
+#[cfg(windows)]
 use rusqlite::{params, Connection, OptionalExtension, Transaction};
 
+#[cfg(windows)]
 use crate::database::migration::ensure_windows_window_routes_shape;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -13,6 +19,7 @@ pub(crate) struct RouteKey {
     pub window_boot: String,
 }
 
+#[cfg(windows)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct RouteCandidate {
     pub window_started_at_ms: i64,
@@ -31,6 +38,7 @@ pub(crate) struct RouteCandidate {
     pub now: i64,
 }
 
+#[cfg(windows)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct WindowRouteRow {
     pub key: RouteKey,
@@ -40,6 +48,7 @@ pub(crate) struct WindowRouteRow {
     pub updated_at: i64,
 }
 
+#[cfg(windows)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ReselectionCandidate {
     pub service_id: String,
@@ -59,6 +68,7 @@ pub(crate) struct ReselectionCandidate {
 ///
 /// 收据主键含完整窗键，因此窗口关闭后仍能按 `(device, session, window_identity,
 /// request)` 精确读回；同一请求跨窗命中多行时调用方必须拒绝，不得按行序猜窗。
+#[cfg(windows)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ReselectionRecord {
     pub key: RouteKey,
@@ -70,6 +80,7 @@ pub(crate) struct ReselectionRecord {
     pub updated_at: i64,
 }
 
+#[cfg(windows)]
 fn valid_key(key: &RouteKey) -> bool {
     !key.session_id.is_empty()
         && !key.window_identity.is_empty()
@@ -78,6 +89,7 @@ fn valid_key(key: &RouteKey) -> bool {
         && !key.window_boot.is_empty()
 }
 
+#[cfg(windows)]
 fn valid_target(
     service: &str,
     pid: i64,
@@ -97,6 +109,7 @@ fn valid_target(
 }
 
 /// 返回 false 表示版本冲突；插入版本为 1，更新严格递增一次。
+#[cfg(windows)]
 pub(crate) fn reserve_window_route(
     tx: &Transaction<'_>,
     key: &RouteKey,
@@ -132,6 +145,7 @@ pub(crate) fn reserve_window_route(
 }
 
 /// 首次创建路由；完整窗键已存在时保留原行。
+#[cfg(windows)]
 pub(crate) fn create_window_route_if_absent(
     tx: &Transaction<'_>,
     key: &RouteKey,
@@ -143,6 +157,7 @@ pub(crate) fn create_window_route_if_absent(
 }
 
 /// 以完整窗键和预期版本原子更新候选，成功时版本只递增一次。
+#[cfg(windows)]
 pub(crate) fn update_window_route_candidate_cas(
     tx: &Transaction<'_>,
     key: &RouteKey,
@@ -154,6 +169,7 @@ pub(crate) fn update_window_route_candidate_cas(
     reserve_window_route(tx, key, &candidate)
 }
 
+#[cfg(windows)]
 pub(crate) fn get_window_route(
     conn: &Connection,
     key: &RouteKey,
@@ -191,6 +207,7 @@ pub(crate) fn has_active_session_route_conn(
 ///
 /// `original_route_version` = 0 表示本窗尚无持久路由行（首次插入）；>0 表示本次
 /// 切换锚定的原行版本（CAS 期望值），两者都记录在收据里供状态查询核对。
+#[cfg(windows)]
 pub(crate) fn reserve_reselection(
     tx: &Transaction<'_>,
     device: &str,
@@ -221,6 +238,7 @@ pub(crate) fn reserve_reselection(
     Ok(tx.execute("INSERT INTO main.opencode_windows_window_reselections (device_id,session_id,window_identity,window_pid,window_creation,window_boot,request_id,service_id,runtime_pid,runtime_started_at_ms,service_creation,directory,normalized_address,location,project_id,candidate_route_version,original_route_version,state,result,created_at,updated_at) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,'in_progress',NULL,?18,?18) ON CONFLICT(device_id,session_id,window_identity,window_pid,window_creation,window_boot,request_id) DO NOTHING", params![device,key.session_id,key.window_identity,key.window_pid,key.window_creation,key.window_boot,request,c.service_id,c.runtime_pid,c.runtime_started_at_ms,c.service_creation,c.directory,c.normalized_address,c.location,c.project_id,c.candidate_route_version,c.original_route_version,c.now])? == 1)
 }
 
+#[cfg(windows)]
 pub(crate) fn finish_reselection(
     tx: &Transaction<'_>,
     device: &str,
@@ -248,6 +266,7 @@ pub(crate) fn finish_reselection(
 /// 只做收据读回，不触碰路由行；窗口已关闭（观察消失）时仍能凭持久收据查询。
 /// `window_identity` 缺省时允许跨窗匹配（最多取 2 行用于消歧），命中多行由调用方
 /// 要求客户端显式带窗——本函数绝不按行序或时间替调用方选窗。
+#[cfg(windows)]
 pub(crate) fn find_reselection_rows(
     conn: &Connection,
     device: &str,

@@ -32,6 +32,8 @@ pub mod client;
 pub mod contract;
 pub mod discovery;
 pub mod forms;
+#[cfg(windows)]
+pub(crate) mod history_restore_windows;
 #[cfg(test)]
 mod install_key_registry_sqlite_tests;
 pub mod outbox;

@@ -1180,6 +1180,7 @@ pub fn init(conn: &Connection) -> Result<(), rusqlite::Error> {
         "opencode_native_reselections",
         "opencode_native_creates",
         "opencode_native_directory_intents",
+        "opencode_native_create_status",
         "opencode_native_rejections",
         "opencode_native_action_timings",
         "opencode_native_actions",
@@ -1263,6 +1264,20 @@ pub fn init(conn: &Connection) -> Result<(), rusqlite::Error> {
             device_id TEXT NOT NULL,
             request_id TEXT NOT NULL,
             intent_sha256 BLOB NOT NULL,
+            PRIMARY KEY (device_id, request_id)
+        );
+        -- Windows 共享新建的**单次持久交付状态**（旧 `window:` 占位本身仍是
+        -- unknown，本表缺行一律按 unknown）：unknown → not_started | confirmed
+        -- 单向，终态不可放宽。只存身份/意图摘要/已验证会话与逐窗身份，不存首句原文与凭据。
+        CREATE TABLE IF NOT EXISTS opencode_native_create_status (
+            device_id TEXT NOT NULL,
+            request_id TEXT NOT NULL,
+            state TEXT NOT NULL DEFAULT 'unknown',
+            intent_sha256 BLOB NOT NULL,
+            session_id TEXT,
+            window_identity TEXT,
+            detail TEXT,
+            updated_at INTEGER NOT NULL,
             PRIMARY KEY (device_id, request_id)
         );
         -- 前置确定拒绝的 ID 必须跨重启保留，防止同 ID 稍后重新取得写出权。

@@ -137,6 +137,36 @@ describe("createSession（C10 新建会话投递）", () => {
     expect((r as { reasonCode?: string }).reasonCode).toBeUndefined();
   });
 
+  it.each(["same-request", "other-request"])(
+    "只接受绑定本次 Windows 创建的起窗前拒绝证据（%s）",
+    async (requestId) => {
+      vi.stubGlobal(
+        "fetch",
+        vi.fn(async () =>
+          Response.json(
+            {
+              error: "bad_request",
+              reasonCode: "not_absolute",
+              requestId,
+              retryableBeforeLaunch: true,
+            },
+            { status: 400 }
+          )
+        )
+      );
+      const result = await createSession({
+        tool: "opencode",
+        projectPath: "relative",
+        requestId: "same-request",
+      });
+      expect(result).toEqual({
+        kind: "bad_request",
+        reasonCode: "not_absolute",
+        ...(requestId === "same-request" ? { retryableBeforeLaunch: true } : {}),
+      });
+    }
+  );
+
   it("409 → {kind:'conflict'}（全局单飞占用，不抛异常）", async () => {
     vi.stubGlobal(
       "fetch",

@@ -8,7 +8,7 @@
 //!
 //! 目标语义（替代旧「空白窗口 only」）：
 //! 1. 受控直起：起窗经 `CreateTaskHub::launcher(&CreateLaunchRequest)` 交付**请求期
-//!    冻结的绝对入口**与固定 argv（OpenCode = `--standalone`）；不得再回落
+//!    冻结的绝对入口**与固定空 argv（Windows OpenCode 裸命令）；不得再回落
 //!    `resume_spawner` 的旧终端启动器，也不得按裸名二次搜索。
 //! 2. 可信定位：只认 `CreateTaskHub::locator(&LaunchedRoot, &LaunchScope)` 的
 //!    `Found`——`Pending` 有界继续等，`Ambiguous`/`RootGone` 直接失败且**零文本零
@@ -31,6 +31,11 @@
 //!    true；`LAUNCH_ROOT_UNVERIFIED` 等「可能已起进程」一律 false。
 //! 9. v2 回读首条缺陷不回落：真实 SQLite 夹具中首条派发后 user 消息缺正文/坏
 //!    JSON 时必须返回未知，不得拿第二条正确正文冒充首句。
+//! 10. D21 目录边界：合成临时树内「合法缺多段」目标必须建齐并以其 canonical
+//!    真值起窗/定位；文本层黑名单（`.ssh`）、非 ASCII、父路径为普通文件的
+//!    mkdir 失败、junction 真身命中黑名单（`AppData`）四类负例一律零目录创建、
+//!    零起窗、零严格写、零任务/意向占位。负例只操作 `CARGO_MANIFEST_DIR/target`
+//!    下独立临时树与合成 junction，不读取真实用户目录、不写利用代码。
 //!
 //! 夹具边界：`DeviceStore::memory()`（进程内镜像库）+ `CreateTaskHub::stub_with`
 //! 覆写 `program_resolver` / `launcher` / `locator` / `confirm_target` /
@@ -65,15 +70,19 @@ use multi_agents_manager_lib::inject::resume::{SpawnFn, SpawnSpec};
 use multi_agents_manager_lib::linker::program_locator::{
     LocatorError, ProgramSource, ResolvedProgram,
 };
+use multi_agents_manager_lib::remote::content::SessionMessage;
 use multi_agents_manager_lib::remote::pairing::{persist_device, DeviceStore, NewDevice};
 use multi_agents_manager_lib::remote::server::{
-    router, CreateDiscoverFn, CreateLaunchRequest, CreateTaskHub, CreateTaskShared, LaunchedRoot,
-    RemoteState, SseRegistry,
+    router, CreateDiscoverFn, CreateLaunchRequest, CreateManagedPin, CreateTaskHub,
+    CreateTaskShared, LaunchedRoot, RemoteState, SseRegistry,
 };
 use multi_agents_manager_lib::services::opencode_native::policy::{
     write_policy, OpenCodeInteractionPolicy,
 };
-use multi_agents_manager_lib::services::opencode_native::{DiscoveryInput, NativeHub};
+use multi_agents_manager_lib::services::opencode_native::types::{
+    PublicNativeView, ServiceDescriptor,
+};
+use multi_agents_manager_lib::services::opencode_native::{DiscoveryInput, NativeHub, RuntimeKey};
 use multi_agents_manager_lib::session::SessionsResponse;
 use multi_agents_manager_lib::window::launch_track::{LaunchScope, LocateOutcome, TuiTarget};
 
@@ -85,6 +94,7 @@ const OLD_SESSION_ID: &str = "ses-old-shared-create-0";
 /// 本次请求由 launcher 亲手拉起的根进程（固定锚；launcher 只记录、绝不起进程）。
 const LAUNCHED_ROOT_PID: u32 = 5150;
 const LAUNCHED_ROOT_CREATED_MS: u64 = 1_700_000_123_456;
+const LAUNCHED_ROOT_FILETIME: u64 = 116_444_736_000_000_000 + LAUNCHED_ROOT_CREATED_MS * 10_000;
 /// 同目录既有旧 TUI：任何路径都不允许把首句发到它。
 const OLD_TUI_PID: u32 = 4242;
 
@@ -235,6 +245,7 @@ impl LocateScript {
         let found = LocateOutcome::Found(TuiTarget {
             pid,
             created: LAUNCHED_ROOT_CREATED_MS,
+            creation_filetime: Some(LAUNCHED_ROOT_FILETIME),
         });
         Self::new(vec![found], found)
     }
@@ -243,6 +254,7 @@ impl LocateScript {
         let found = LocateOutcome::Found(TuiTarget {
             pid,
             created: LAUNCHED_ROOT_CREATED_MS,
+            creation_filetime: Some(LAUNCHED_ROOT_FILETIME),
         });
         Self::new(vec![LocateOutcome::Pending, found], found)
     }
@@ -323,6 +335,7 @@ struct Fixture {
     observer_calls: Arc<StdMutex<Vec<(u32, u64)>>>,
     readback_calls: Arc<StdMutex<Vec<(String, i64)>>>,
     confirm_calls: Arc<AtomicUsize>,
+    projection_calls: Arc<StdMutex<Vec<(String, u32, u64)>>>,
     dialog_calls: Arc<AtomicUsize>,
 }
 
@@ -406,6 +419,16 @@ fn seed_policy_off(store: &DeviceStore) {
 }
 
 fn build_fixture(store: DeviceStore, discovery_home: PathBuf, options: FixtureOptions) -> Fixture {
+    build_fixture_configured(store, discovery_home, options, |_| {})
+}
+
+/// 仅改本测试自己的协调器注入缝；不接入真实用户环境。
+fn build_fixture_configured(
+    store: DeviceStore,
+    discovery_home: PathBuf,
+    options: FixtureOptions,
+    configure: impl FnOnce(&mut CreateTaskHub),
+) -> Fixture {
     let injector = Arc::new(RecordingInjector::default());
     let spawner = Arc::new(RecordingSpawner::default());
     let strict_texts = Arc::new(StdMutex::new(Vec::new()));
@@ -421,9 +444,14 @@ fn build_fixture(store: DeviceStore, discovery_home: PathBuf, options: FixtureOp
     let observer_calls = Arc::new(StdMutex::new(Vec::new()));
     let readback_calls = Arc::new(StdMutex::new(Vec::new()));
     let confirm_calls = Arc::new(AtomicUsize::new(0));
+    let projection_calls = Arc::new(StdMutex::new(Vec::new()));
     let dialog_calls = Arc::new(AtomicUsize::new(0));
 
     let mut hub = CreateTaskHub::stub_with(options.discoverer);
+    // 服务与窗口事实仅是编排假体，不证明生产发现或视图链路。
+    hub.prepare_managed = Box::new(|_, _| Ok(managed_service_fixture()));
+    hub.verify_managed_window = Box::new(|_, _, _, _| Ok(()));
+    hub.verify_managed_generation = Box::new(|_, _, _| Ok(()));
 
     // 程序定位：冻结绝对入口（生产唯一选择结果的测试替身）。
     hub.program_resolver = Box::new(|tool: &str| -> Result<ResolvedProgram, LocatorError> {
@@ -449,6 +477,7 @@ fn build_fixture(store: DeviceStore, discovery_home: PathBuf, options: FixtureOp
                 None => Ok(LaunchedRoot {
                     pid: LAUNCHED_ROOT_PID,
                     created_ms: LAUNCHED_ROOT_CREATED_MS,
+                    root_creation_filetime: Some(LAUNCHED_ROOT_FILETIME),
                 }),
             }
         });
@@ -498,7 +527,12 @@ fn build_fixture(store: DeviceStore, discovery_home: PathBuf, options: FixtureOp
     {
         let texts = strict_texts.clone();
         hub.inject_strict_text = Box::new(
-            move |pid: u32, created_ms: u64, text: &str, _spec: &FamilySpec| {
+            move |pid: u32,
+                  created_ms: u64,
+                  text: &str,
+                  _spec: &FamilySpec,
+                  before_enter: &dyn Fn() -> Result<(), String>| {
+                before_enter()?;
                 texts.lock().unwrap().push(StrictTextRecord {
                     pid,
                     created_ms,
@@ -534,6 +568,9 @@ fn build_fixture(store: DeviceStore, discovery_home: PathBuf, options: FixtureOp
             script(pid, created_ms, sid)
         });
     }
+
+    // 图2：持久 confirmed 前按投影实际使用的身份复核——测试假体只认夹具身份串。
+    hub.window_identity_verify = Box::new(|_, _, _, expected| expected == "test-window-identity");
 
     // 本次新会话回读证据（P1）：记录 (sid, cutoff)，第三参取夹具已记录的实际发送文本。
     // `Err`/`Ok(None)`/旧创建时刻/派发后无正文 都由 options.readback 脚本决定，
@@ -580,6 +617,33 @@ fn build_fixture(store: DeviceStore, discovery_home: PathBuf, options: FixtureOp
             Ok(())
         })
     };
+
+    {
+        let texts = strict_texts.clone();
+        let calls = projection_calls.clone();
+        hub.project_created_window = Box::new(move |_, sid, target, device_id| {
+            assert_eq!(device_id, DEVICE_ID, "投影必须使用发起创建的设备身份");
+            calls.lock().unwrap().push((
+                sid.to_string(),
+                target.pid,
+                target.creation_filetime.expect("测试窗口必须有 FILETIME"),
+            ));
+            assert_eq!(target.pid, LAUNCHED_ROOT_PID);
+            assert_eq!(target.created, LAUNCHED_ROOT_CREATED_MS);
+            assert_eq!(target.creation_filetime, Some(LAUNCHED_ROOT_FILETIME));
+            let text = texts
+                .lock()
+                .unwrap()
+                .last()
+                .map(|r| r.text.clone())
+                .ok_or_else(|| "fixture: no committed first message".to_string())?;
+            Ok((
+                projected_first_message_fixture(sid, &text),
+                "test-window-identity".to_string(),
+            ))
+        });
+    }
+    configure(&mut hub);
 
     let native = NativeHub::with_isolated_sources_for_tests(
         store.clone(),
@@ -699,6 +763,7 @@ fn build_fixture(store: DeviceStore, discovery_home: PathBuf, options: FixtureOp
         observer_calls,
         readback_calls,
         confirm_calls,
+        projection_calls,
         dialog_calls,
     }
 }
@@ -840,6 +905,78 @@ fn assert_zero_send_paths(f: &Fixture) {
     );
 }
 
+/// D21 负例共同断言：预检拒绝不得留下任务占位、窗口意向、起窗或任何严格写。
+fn assert_prelaunch_rejected_with_zero_side_effects(
+    f: &Fixture,
+    store: &DeviceStore,
+    device: &str,
+    request_id: &str,
+) {
+    assert_eq!(f.launch_requests().len(), 0, "预检拒绝不得起窗");
+    assert_zero_send_paths(f);
+    assert!(
+        f.state.create_hub.tasks.lock().unwrap().is_empty(),
+        "预检拒绝不得占用创建任务簿"
+    );
+    assert_eq!(
+        intent_rows(store, device, request_id),
+        0,
+        "预检拒绝不得写窗口意向"
+    );
+    assert!(
+        f.projection_calls.lock().unwrap().is_empty(),
+        "预检拒绝不得进入视图投影"
+    );
+}
+
+/// 断言路径未被创建：`symlink_metadata` 不跟随最后的链接，`NotFound` 才是零落盘。
+fn assert_not_created(path: &StdPath) {
+    match std::fs::symlink_metadata(path) {
+        Ok(metadata) => panic!(
+            "路径不得被创建：{}（file_type={:?}）",
+            path.display(),
+            metadata.file_type()
+        ),
+        Err(error) => assert_eq!(
+            error.kind(),
+            std::io::ErrorKind::NotFound,
+            "读取路径状态失败（{}）：{error}",
+            path.display()
+        ),
+    }
+}
+
+/// 断言起窗前拒绝回执：400 + 精确 reasonCode + 原 requestId + 可重试标记。
+fn assert_prelaunch_reject_response(body: &str, request_id: &str, reason_code: &str) {
+    let response = parse_json(body);
+    assert_eq!(response["error"], json!("bad_request"), "{body}");
+    assert_eq!(response["reasonCode"], json!(reason_code), "{body}");
+    assert_eq!(response["requestId"], json!(request_id), "{body}");
+    assert_eq!(
+        response["retryableBeforeLaunch"],
+        json!(true),
+        "明确未起窗的拒绝必须携带 true：{body}"
+    );
+}
+
+/// 同 [`assert_prelaunch_reject_response`]，但允许实现以多个诚实理由码收口
+/// （例如 junction 真身不可核验时 blacklisted / directory_unresolved 皆成立）。
+fn assert_prelaunch_reject_response_any(body: &str, request_id: &str, reason_codes: &[&str]) {
+    let response = parse_json(body);
+    assert_eq!(response["error"], json!("bad_request"), "{body}");
+    let actual = response["reasonCode"].as_str().unwrap_or("<missing>");
+    assert!(
+        reason_codes.contains(&actual),
+        "拒绝理由码必须是 {reason_codes:?} 之一，实得 {actual}：{body}"
+    );
+    assert_eq!(response["requestId"], json!(request_id), "{body}");
+    assert_eq!(
+        response["retryableBeforeLaunch"],
+        json!(true),
+        "明确未起窗的拒绝必须携带 true：{body}"
+    );
+}
+
 /// 成功交付的共同断言：launcher 恰一次、旧启动器/通用注入器零次、恰一次文本经
 /// **严格缝**发往 locator 确认的同一 PID，且任务以真实 SID 收敛。
 async fn assert_single_delivery(f: &Fixture, task_id: u64, expected_text: &str) {
@@ -853,6 +990,15 @@ async fn assert_single_delivery(f: &Fixture, task_id: u64, expected_text: &str) 
         task.session_id.as_deref(),
         Some(SESSION_ID),
         "done 必须携带本次物化的真实 sessionId，不得用起窗冒充成功"
+    );
+    let projections = f.projection_calls.lock().unwrap().clone();
+    assert!(
+        projections
+            .iter()
+            .any(|(sid, pid, created)| sid == SESSION_ID
+                && *pid == LAUNCHED_ROOT_PID
+                && *created == LAUNCHED_ROOT_FILETIME),
+        "done 前必须用原 SID 和本次窗口代际调用普通视图投影缝：{projections:?}"
     );
     let requests = f.launch_requests();
     assert_eq!(requests.len(), 1, "共享新建必须且只能受控直起一次");
@@ -884,7 +1030,7 @@ async fn assert_single_delivery(f: &Fixture, task_id: u64, expected_text: &str) 
         "严格文本缝 PID 必须是 locator 确认的本次根进程"
     );
     assert_eq!(
-        strict[0].created_ms, LAUNCHED_ROOT_CREATED_MS,
+        strict[0].created_ms, LAUNCHED_ROOT_FILETIME,
         "严格文本缝必须携带已确认目标的精确创建代际"
     );
     assert_eq!(
@@ -920,8 +1066,7 @@ async fn assert_single_delivery(f: &Fixture, task_id: u64, expected_text: &str) 
     assert!(
         screen_reads
             .iter()
-            .all(|(pid, created)| *pid == LAUNCHED_ROOT_PID
-                && *created == LAUNCHED_ROOT_CREATED_MS),
+            .all(|(pid, created)| *pid == LAUNCHED_ROOT_PID && *created == LAUNCHED_ROOT_FILETIME),
         "strict_screen 只允许以本次已核验 pid + 精确创建代际读屏：{screen_reads:?}"
     );
     assert_eq!(
@@ -985,8 +1130,8 @@ async fn windows_session_create_opencode_shared_default_hi_sends_once_with_real_
     );
     assert_eq!(
         requests[0].args,
-        vec!["--standalone".to_string()],
-        "OpenCode 固定 argv 必须与 T1 冻结表一致，且首句不得混入 argv"
+        Vec::<String>::new(),
+        "Windows OpenCode 必须以裸命令启动，固定 argv 不得含 --standalone 或首句"
     );
     assert_eq!(
         requests[0].cwd, expected_dir,
@@ -1006,9 +1151,9 @@ async fn windows_session_create_opencode_shared_default_hi_sends_once_with_real_
     }
     let roots = f.locate_roots.lock().unwrap().clone();
     assert!(
-        roots.iter().all(
-            |root| root.pid == LAUNCHED_ROOT_PID && root.created_ms == LAUNCHED_ROOT_CREATED_MS
-        ),
+        roots.iter().all(|root| root.pid == LAUNCHED_ROOT_PID
+            && root.created_ms == LAUNCHED_ROOT_CREATED_MS
+            && root.root_creation_filetime == Some(LAUNCHED_ROOT_FILETIME)),
         "locator 必须拿到 launcher 返回的同一根锚（pid + 创建代际）：{roots:?}"
     );
 
@@ -1019,21 +1164,344 @@ async fn windows_session_create_opencode_shared_default_hi_sends_once_with_real_
         "物化必须经 opened_probe 核对本次窗口归属"
     );
     assert!(
-        observed
-            .iter()
-            .all(|(pid, created, _)| *pid == LAUNCHED_ROOT_PID
-                && *created == LAUNCHED_ROOT_CREATED_MS),
+        observed.iter().all(
+            |(pid, created, _)| *pid == LAUNCHED_ROOT_PID && *created == LAUNCHED_ROOT_FILETIME
+        ),
         "opened_probe 必须收到本次目标的 pid 与精确创建代际：{observed:?}"
     );
 
-    // 属主可读回真实 SID；非属主拿不到（授权边界）。
+    // 缺原 requestId 的旧快照不得暴露 SID；绑定原 ID 后才可读取。
     let (status, text) = status_of(&f, DEVICE_ID, task_id).await;
+    assert_eq!(status, StatusCode::OK, "{text}");
+    assert!(parse_json(&text)["sessionId"].is_null(), "{text}");
+    let request = Request::builder()
+        .uri(format!(
+            "/m/api/v1/session-create/status?taskId={task_id}&requestId=req-shared-hi"
+        ))
+        .header("cookie", cookie(DEVICE_ID))
+        .body(Body::empty())
+        .unwrap();
+    let (status, text) = call(&f.app, request).await;
     assert_eq!(status, StatusCode::OK, "属主应能读回任务：{text}");
     let view = parse_json(&text);
     assert_eq!(view["phase"], json!("done"), "{text}");
+    assert_eq!(view["requestId"], json!("req-shared-hi"), "{text}");
     assert_eq!(view["sessionId"], json!(SESSION_ID), "{text}");
     let (status, text) = status_of(&f, OTHER_DEVICE_ID, task_id).await;
     assert_eq!(status, StatusCode::NOT_FOUND, "非属主不得读取任务：{text}");
+}
+
+/// 人造登记服务，仅用于协调器的归属和调用顺序测试。
+fn managed_service_fixture() -> CreateManagedPin {
+    CreateManagedPin {
+        service_creation: 133_444_000_000_000_123,
+        descriptor: ServiceDescriptor {
+            runtime: RuntimeKey {
+                service_id: "fixture-managed-a".into(),
+                pid: 7100,
+                started_at_ms: 1_700_000_000_000,
+            },
+            endpoint: "http://127.0.0.1:1".parse().unwrap(),
+            password: "fixture-only".into(),
+            version: "2.4.3".into(),
+            explicit: false,
+        },
+    }
+}
+
+/// 类型化视图仅驱动协调器测试，不代表生产 NativeHub::view 的真实链路。
+fn projected_first_message_fixture(sid: &str, text: &str) -> PublicNativeView {
+    PublicNativeView {
+        message_ids: Default::default(),
+        session_id: sid.into(),
+        model: None,
+        service_id: Some("fixture-managed-a".into()),
+        service_pid: Some(7100),
+        service_url: Some("http://127.0.0.1:1".into()),
+        directory: None,
+        binding_required: false,
+        desktop_bound: true,
+        binding_token: String::new(),
+        revision: 1,
+        complete: true,
+        partial_reason: None,
+        capabilities: Default::default(),
+        read_capabilities: Default::default(),
+        messages: vec![SessionMessage {
+            seq: 0,
+            role: "user".into(),
+            kind: "user".into(),
+            content: text.into(),
+            ts: Some(STRICT_TEXT_COMMITTED_MS),
+            tool_name: None,
+            tool_args: None,
+            collapsed: false,
+            media: Vec::new(),
+            blocks: Vec::new(),
+        }],
+        pending: Vec::new(),
+        pending_unavailable: None,
+        forms_unavailable: None,
+        permissions_unavailable: None,
+        inbox: Vec::new(),
+        runtime_state: "ready".into(),
+        permission_rules: Vec::new(),
+        permission_rules_known: true,
+        files: Default::default(),
+        tool_call_ids: Default::default(),
+        question_answers: Default::default(),
+    }
+}
+
+/// 未登记服务时不得把首句交给任何窗口；隔离 NativeHub 不读取真实登记文件。
+#[tokio::test]
+async fn windows_session_create_opencode_missing_managed_service_never_sends_first_message() {
+    let project = TempProject::new("win-shared-no-managed-service");
+    let store = DeviceStore::memory();
+    seed_device(&store, DEVICE_ID, "共享新建测试手机");
+    seed_policy_off(&store);
+    let f = build_fixture_configured(
+        store,
+        project.path.join("isolated-discovery"),
+        found_session(
+            ScreenScript::idle_twice(),
+            LocateScript::found(LAUNCHED_ROOT_PID),
+        ),
+        |hub| hub.prepare_managed = Box::new(|_, _| Err("fixture: no registered service".into())),
+    );
+
+    let (status, body) = post_create(
+        &f,
+        DEVICE_ID,
+        json!({
+            "tool": "opencode",
+            "projectPath": project.display(),
+            "requestId": "req-no-managed-service",
+            "firstMessage": "没有登记服务不能发送",
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "应受理任务并报告失败：{body}");
+    let task_id = parse_json(&body)["taskId"].as_u64().expect("taskId");
+    let task = wait_terminal(&f.state, task_id).await;
+    assert_eq!(
+        task.phase, "failed",
+        "缺登记服务不得成功：{:?}",
+        task.detail
+    );
+    assert_eq!(task.session_id, None, "缺登记服务不得返回 SID");
+    assert_zero_send_paths(&f);
+    assert_eq!(f.launch_requests().len(), 0, "缺登记服务必须在起窗前失败");
+}
+
+/// 本次窗口连到私有服务时，已登记的 A 不能为该窗口背书。
+#[tokio::test]
+async fn windows_session_create_opencode_foreign_service_window_never_sends() {
+    let project = TempProject::new("win-shared-foreign-peer");
+    let store = DeviceStore::memory();
+    seed_device(&store, DEVICE_ID, "共享新建测试手机");
+    seed_policy_off(&store);
+    let checks = Arc::new(AtomicUsize::new(0));
+    let checks_in_fixture = checks.clone();
+    let f = build_fixture_configured(
+        store,
+        project.path.join("isolated-discovery"),
+        found_session(
+            ScreenScript::idle_twice(),
+            LocateScript::found(LAUNCHED_ROOT_PID),
+        ),
+        move |hub| {
+            hub.verify_managed_window = Box::new(move |_, service, target, _| {
+                checks_in_fixture.fetch_add(1, Ordering::SeqCst);
+                assert_eq!(service.descriptor.runtime.service_id, "fixture-managed-a");
+                assert_eq!(target.pid, LAUNCHED_ROOT_PID);
+                Err("fixture: window connected to foreign private service".into())
+            });
+        },
+    );
+    let (status, body) = post_create(
+        &f,
+        DEVICE_ID,
+        json!({
+            "tool": "opencode", "projectPath": project.display(),
+            "requestId": "req-foreign-peer", "firstMessage": "不可发往私有服务"
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let task_id = parse_json(&body)["taskId"].as_u64().expect("taskId");
+    let task = wait_terminal(&f.state, task_id).await;
+    assert_eq!(task.phase, "failed", "错服务必须失败：{:?}", task.detail);
+    assert_eq!(task.session_id, None);
+    assert!(checks.load(Ordering::SeqCst) >= 1, "必须核验窗口服务");
+    assert_eq!(f.launch_requests().len(), 1);
+    assert_zero_send_paths(&f);
+}
+
+/// 首次归属检查成功后服务换代，模拟 Enter 紧前检查必须阻止提交。
+#[tokio::test]
+async fn windows_session_create_opencode_generation_change_before_enter_never_sends() {
+    let project = TempProject::new("win-shared-generation-change");
+    let store = DeviceStore::memory();
+    seed_device(&store, DEVICE_ID, "共享新建测试手机");
+    seed_policy_off(&store);
+    let checks = Arc::new(AtomicUsize::new(0));
+    let checks_in_fixture = checks.clone();
+    let f = build_fixture_configured(
+        store,
+        project.path.join("isolated-discovery"),
+        found_session(
+            ScreenScript::idle_twice(),
+            LocateScript::found(LAUNCHED_ROOT_PID),
+        ),
+        move |hub| {
+            hub.verify_managed_window = Box::new(move |_, _, _, _| {
+                if checks_in_fixture.fetch_add(1, Ordering::SeqCst) == 0 {
+                    Ok(())
+                } else {
+                    Err("fixture: service generation changed".into())
+                }
+            });
+        },
+    );
+    let (status, body) = post_create(
+        &f,
+        DEVICE_ID,
+        json!({
+            "tool": "opencode", "projectPath": project.display(),
+            "requestId": "req-generation-change", "firstMessage": "换代不能提交"
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let task_id = parse_json(&body)["taskId"].as_u64().expect("taskId");
+    let task = wait_terminal(&f.state, task_id).await;
+    assert_eq!(task.phase, "failed", "换代必须失败：{:?}", task.detail);
+    assert_eq!(task.session_id, None);
+    assert!(checks.load(Ordering::SeqCst) >= 2, "必须在 Enter 前复核");
+    assert_eq!(f.launch_requests().len(), 1);
+    assert_zero_send_paths(&f);
+}
+
+/// 交接后复核登记代际失败时，已经提交的首句不可补发或重新起窗。
+#[tokio::test]
+async fn windows_session_create_opencode_generation_failure_after_handoff_never_redelivers() {
+    let project = TempProject::new("win-shared-post-handoff-generation");
+    let store = DeviceStore::memory();
+    seed_device(&store, DEVICE_ID, "共享新建测试手机");
+    seed_policy_off(&store);
+    let calls = Arc::new(AtomicUsize::new(0));
+    let recorded = calls.clone();
+    let f = build_fixture_configured(
+        store,
+        project.path.join("isolated-discovery"),
+        found_session(
+            ScreenScript::idle_twice(),
+            LocateScript::found(LAUNCHED_ROOT_PID),
+        ),
+        move |hub| {
+            hub.verify_managed_generation = Box::new(move |_, service, _| {
+                assert_eq!(service.descriptor.runtime.service_id, "fixture-managed-a");
+                recorded.fetch_add(1, Ordering::SeqCst);
+                Err("fixture: service generation changed after handoff".into())
+            });
+        },
+    );
+    let request = json!({
+        "tool": "opencode", "projectPath": project.display(),
+        "requestId": "req-post-handoff-generation", "firstMessage": "交接后的首句"
+    });
+    let (status, body) = post_create(&f, DEVICE_ID, request.clone()).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let task_id = parse_json(&body)["taskId"].as_u64().expect("taskId");
+    let task = wait_terminal(&f.state, task_id).await;
+    assert_eq!(
+        task.phase, "failed",
+        "交接后换代不可确认：{:?}",
+        task.detail
+    );
+    assert_eq!(task.session_id, None);
+    assert!(!task.retryable_before_launch, "已起窗不可标为起窗前失败");
+    assert!(calls.load(Ordering::SeqCst) >= 1, "必须核验登记服务代际");
+    assert_eq!(f.strict_texts().len(), 1, "交接已提交首句一次");
+    assert_eq!(f.launch_requests().len(), 1);
+    let (status, body) = post_create(&f, DEVICE_ID, request).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(parse_json(&body)["taskId"].as_u64(), Some(task_id));
+    assert_eq!(f.strict_texts().len(), 1, "未知结果不得补发");
+    assert_eq!(f.launch_requests().len(), 1, "未知结果不得二次起窗");
+}
+
+/// 发送后普通视图不可用或证据不匹配时，只能保持未知，不得补发或二次起窗。
+#[tokio::test]
+async fn windows_session_create_opencode_unconfirmed_projection_never_redelivers() {
+    for case in ["unavailable", "wrong-sid", "old-message"] {
+        let project = TempProject::new(&format!("win-shared-projection-{case}"));
+        let store = DeviceStore::memory();
+        seed_device(&store, DEVICE_ID, "共享新建测试手机");
+        seed_policy_off(&store);
+        let calls = Arc::new(AtomicUsize::new(0));
+        let recorded = calls.clone();
+        let f = build_fixture_configured(
+            store,
+            project.path.join("isolated-discovery"),
+            found_session(
+                ScreenScript::idle_twice(),
+                LocateScript::found(LAUNCHED_ROOT_PID),
+            ),
+            move |hub| {
+                hub.project_created_window = Box::new(move |_, sid, target, device_id| {
+                    assert_eq!(device_id, DEVICE_ID, "投影必须使用发起创建的设备身份");
+                    recorded.fetch_add(1, Ordering::SeqCst);
+                    assert_eq!(target.pid, LAUNCHED_ROOT_PID);
+                    match case {
+                        "unavailable" => Err("fixture: ordinary view unavailable".into()),
+                        "wrong-sid" => Ok((
+                            projected_first_message_fixture("ses-foreign", "本次首句"),
+                            "test-window-identity".to_string(),
+                        )),
+                        _ => {
+                            let mut view = projected_first_message_fixture(sid, "旧首句");
+                            let mut later = view.messages[0].clone();
+                            later.seq = 1;
+                            later.content = "本次首句".into();
+                            view.messages.push(later);
+                            Ok((view, "test-window-identity".to_string()))
+                        }
+                    }
+                });
+            },
+        );
+        let request = json!({
+            "tool": "opencode", "projectPath": project.display(),
+            "requestId": format!("req-projection-{case}"), "firstMessage": "本次首句"
+        });
+        let (status, body) = post_create(&f, DEVICE_ID, request.clone()).await;
+        assert_eq!(status, StatusCode::OK, "{case}: {body}");
+        let task_id = parse_json(&body)["taskId"].as_u64().expect("taskId");
+        let task = wait_terminal(&f.state, task_id).await;
+        assert_eq!(
+            task.phase, "failed",
+            "{case}: 不可确认必须失败：{:?}",
+            task.detail
+        );
+        assert_eq!(task.session_id, None, "{case}: 不得返回未确认 SID");
+        assert!(
+            !task.retryable_before_launch,
+            "{case}: 已起窗不可当作未起窗重试"
+        );
+        assert!(
+            calls.load(Ordering::SeqCst) >= 1,
+            "{case}: 必须实际请求视图"
+        );
+        assert_eq!(f.strict_texts().len(), 1, "{case}: 首句已提交一次");
+        assert_eq!(f.launch_requests().len(), 1, "{case}: 只起窗一次");
+        let (status, body) = post_create(&f, DEVICE_ID, request).await;
+        assert_eq!(status, StatusCode::OK, "{case}: {body}");
+        assert_eq!(parse_json(&body)["taskId"].as_u64(), Some(task_id));
+        assert_eq!(f.strict_texts().len(), 1, "{case}: 不得补发");
+        assert_eq!(f.launch_requests().len(), 1, "{case}: 不得二次起窗");
+    }
 }
 
 /// 显式首句：原样透传，恰一次送达同一新窗口。
@@ -1185,7 +1653,7 @@ async fn windows_session_create_opencode_shared_unobserved_or_foreign_observatio
             "{tag}: 首句仍只发本次根进程"
         );
         assert_eq!(
-            strict[0].created_ms, LAUNCHED_ROOT_CREATED_MS,
+            strict[0].created_ms, LAUNCHED_ROOT_FILETIME,
             "{tag}: 严格缝必须携带已确认目标的精确创建代际"
         );
         assert_eq!(f.injector.text_count(), 0, "{tag}: 不得经通用注入器重发");
@@ -1287,7 +1755,7 @@ async fn windows_session_create_opencode_shared_insufficient_readback_evidence_n
             "{tag}: 首句仍只发本次根进程"
         );
         assert_eq!(
-            strict[0].created_ms, LAUNCHED_ROOT_CREATED_MS,
+            strict[0].created_ms, LAUNCHED_ROOT_FILETIME,
             "{tag}: 严格缝必须携带已确认目标的精确创建代际"
         );
         assert_eq!(
@@ -1445,6 +1913,117 @@ async fn windows_session_create_opencode_shared_duplicate_request_never_launches
     );
 }
 
+/// 设备身份是查询边界，另一设备不能读取原设备的已确认会话。
+#[tokio::test]
+async fn windows_session_create_reconcile_is_scoped_to_device() {
+    let project = TempProject::new("win-reconcile-device");
+    let store = DeviceStore::memory();
+    seed_device(&store, DEVICE_ID, "原设备");
+    seed_device(&store, OTHER_DEVICE_ID, "另一设备");
+    seed_policy_off(&store);
+    let f = successful_fixture(store.clone(), project.path.join("discovery-home"));
+    let (status, text) = post_create(&f, DEVICE_ID, json!({
+        "tool": "opencode", "projectPath": project.display(), "requestId": "req-reconcile-device"
+    })).await;
+    assert_eq!(status, StatusCode::OK, "{text}");
+    assert_single_delivery(&f, parse_json(&text)["taskId"].as_u64().unwrap(), "hi").await;
+    let restarted = successful_fixture(store, project.path.join("discovery-home-restart"));
+    let request = Request::builder()
+        .uri("/m/api/v1/session-create/request-status?requestId=req-reconcile-device")
+        .header("cookie", cookie(OTHER_DEVICE_ID))
+        .body(Body::empty())
+        .unwrap();
+    let (status, text) = call(&restarted.app, request).await;
+    assert_eq!(status, StatusCode::OK, "{text}");
+    let response = parse_json(&text);
+    assert_eq!(response["status"], json!("unknown"), "{text}");
+    let missing = Request::builder()
+        .uri("/m/api/v1/session-create/request-status?requestId=req-reconcile-device")
+        .header("cookie", cookie(DEVICE_ID))
+        .body(Body::empty())
+        .unwrap();
+    // 另一个空库中同设备、同 ID 的缺行结果必须与跨设备查不到完全一致。
+    let empty_store = DeviceStore::memory();
+    seed_device(&empty_store, DEVICE_ID, "原设备");
+    seed_policy_off(&empty_store);
+    let empty = successful_fixture(empty_store, project.path.join("empty-home"));
+    let (missing_status, missing_text) = call(&empty.app, missing).await;
+    assert_eq!(missing_status, StatusCode::OK, "{missing_text}");
+    assert_eq!(response, parse_json(&missing_text));
+    assert_eq!(restarted.launch_requests().len(), 0);
+    assert_eq!(restarted.strict_texts().len(), 0);
+}
+
+/// 旧版本只写入起窗占位，没有状态行；核对时必须保持未知。
+#[tokio::test]
+async fn windows_session_create_reconcile_legacy_placeholder_is_unknown() {
+    let project = TempProject::new("win-reconcile-legacy");
+    let store = DeviceStore::memory();
+    seed_device(&store, DEVICE_ID, "测试手机");
+    seed_policy_off(&store);
+    store.with(|conn| {
+        conn.execute(
+            "INSERT INTO opencode_native_directory_intents (device_id, request_id, intent_sha256) VALUES (?1, ?2, ?3)",
+            rusqlite::params![DEVICE_ID, "window:req-legacy", &[0_u8; 32][..]],
+        ).unwrap();
+    });
+    let f = successful_fixture(store, project.path.join("discovery-home"));
+    let request = Request::builder()
+        .uri("/m/api/v1/session-create/request-status?requestId=req-legacy")
+        .header("cookie", cookie(DEVICE_ID))
+        .body(Body::empty())
+        .unwrap();
+    let (status, text) = call(&f.app, request).await;
+    assert_eq!(status, StatusCode::OK, "{text}");
+    let response = parse_json(&text);
+    assert_eq!(response["requestId"], json!("req-legacy"), "{text}");
+    assert_eq!(response["status"], json!("unknown"), "{text}");
+    assert!(response["sessionId"].is_null(), "{text}");
+    assert!(response["windowIdentity"].is_null(), "{text}");
+    assert_eq!(f.launch_requests().len(), 0);
+    assert_eq!(f.strict_texts().len(), 0);
+}
+
+/// 完成后重建 Hub：通过设备和原 requestId 只读核对，不依赖已消失的 taskId。
+#[tokio::test]
+async fn windows_session_create_reconcile_confirmed_after_hub_restart() {
+    let project = TempProject::new("win-reconcile-restart");
+    let store = DeviceStore::memory();
+    seed_device(&store, DEVICE_ID, "测试手机");
+    seed_policy_off(&store);
+    let f = successful_fixture(store.clone(), project.path.join("discovery-home"));
+    let (status, text) = post_create(&f, DEVICE_ID, json!({
+        "tool": "opencode", "projectPath": project.display(), "requestId": "req-reconcile-confirmed"
+    })).await;
+    assert_eq!(status, StatusCode::OK, "{text}");
+    let task_id = parse_json(&text)["taskId"].as_u64().unwrap();
+    assert_single_delivery(&f, task_id, "hi").await;
+
+    let restarted = successful_fixture(store, project.path.join("discovery-home-restart"));
+    let request = Request::builder()
+        .uri("/m/api/v1/session-create/request-status?requestId=req-reconcile-confirmed")
+        .header("cookie", cookie(DEVICE_ID))
+        .body(Body::empty())
+        .unwrap();
+    let (status, text) = call(&restarted.app, request).await;
+    assert_eq!(status, StatusCode::OK, "{text}");
+    let response = parse_json(&text);
+    assert_eq!(
+        response["requestId"],
+        json!("req-reconcile-confirmed"),
+        "{text}"
+    );
+    assert_eq!(response["status"], json!("confirmed"), "{text}");
+    assert_eq!(response["sessionId"], json!(SESSION_ID), "{text}");
+    assert_eq!(
+        response["windowIdentity"],
+        json!("test-window-identity"),
+        "{text}"
+    );
+    assert_eq!(restarted.launch_requests().len(), 0);
+    assert_eq!(restarted.strict_texts().len(), 0);
+}
+
 /// 旧 TUI 在场：同目录既有进程绝不可能成为首句目标（只认本次根锚）。
 #[tokio::test]
 async fn windows_session_create_opencode_shared_never_targets_preexisting_tui() {
@@ -1484,7 +2063,7 @@ async fn windows_session_create_opencode_shared_never_targets_preexisting_tui() 
             "首句只允许发往本次 launcher 锚定的根进程"
         );
         assert_eq!(
-            record.created_ms, LAUNCHED_ROOT_CREATED_MS,
+            record.created_ms, LAUNCHED_ROOT_FILETIME,
             "严格缝必须携带本次根锚的精确创建代际"
         );
     }
@@ -1760,8 +2339,7 @@ async fn windows_session_create_opencode_shared_observer_unavailable_fails_befor
     assert!(
         observer_reads
             .iter()
-            .all(|(pid, created)| *pid == LAUNCHED_ROOT_PID
-                && *created == LAUNCHED_ROOT_CREATED_MS),
+            .all(|(pid, created)| *pid == LAUNCHED_ROOT_PID && *created == LAUNCHED_ROOT_FILETIME),
         "观察器探针必须收到本次已核验 pid + 创建代际：{observer_reads:?}"
     );
 
@@ -1854,8 +2432,17 @@ async fn windows_session_create_opencode_shared_retryable_before_launch_only_on_
             "{tag}: 起窗未成功不得进入观察器前置"
         );
 
-        // 真实 HTTP 状态载荷：failed + retryableBeforeLaunch 与任务态一致。
+        // 旧客户端缺 requestId 时不能获得可清 pending 的重试许可。
         let (status, text) = status_of(&f, DEVICE_ID, task_id).await;
+        assert_eq!(status, StatusCode::OK, "{tag}: {text}");
+        assert_eq!(parse_json(&text)["retryableBeforeLaunch"], json!(false), "{tag}: {text}");
+
+        // 原 requestId 同时匹配时才可报告明确的起窗前失败。
+        let request = Request::builder()
+            .uri(format!("/m/api/v1/session-create/status?taskId={task_id}&requestId=req-shared-retryable-{tag}"))
+            .header("cookie", cookie(DEVICE_ID))
+            .body(Body::empty()).unwrap();
+        let (status, text) = call(&f.app, request).await;
         assert_eq!(status, StatusCode::OK, "{tag}: {text}");
         let view = parse_json(&text);
         assert_eq!(view["phase"], json!("failed"), "{tag}: {text}");
@@ -2021,4 +2608,395 @@ fn opencode_readback_v2_first_post_submit_user_message_is_authoritative() {
         Some("本次首句"),
         "有效首条必须被读出，不得被后续消息或边界前旧消息顶替"
     );
+}
+
+/// 权威起窗前拒绝（2026-12-09 spec）：**同一设备 + 同一 requestId** 的请求在
+/// 起窗之前被明确拒绝（路径校验，未创建任何进程/占位）时，400 必须原样回显
+/// `requestId` 并携带 `retryableBeforeLaunch: true`——手机端仅凭「精确回显 + true」
+/// 才允许清本机待核对记录。缺回显或 false 一律按普通错误保留记录。
+#[tokio::test]
+async fn windows_session_create_opencode_prelaunch_reject_echoes_bound_request_with_retry_flag() {
+    let project = TempProject::new("win-prelaunch-reject-echo");
+    let store = DeviceStore::memory();
+    seed_device(&store, DEVICE_ID, "共享新建测试手机");
+    seed_policy_off(&store);
+    let f = successful_fixture(store.clone(), project.path.join("discovery-home"));
+    // 系统目录黑名单：validate 在 mkdir/起窗之前拒绝，属「明确未启动」。
+    let rejected_dir = r"C:\Windows\System32\tuvis-should-not-exist";
+
+    let (status, body) = post_create(
+        &f,
+        DEVICE_ID,
+        json!({
+            "tool": "opencode",
+            "projectPath": rejected_dir,
+            "requestId": "req-prelaunch-reject",
+        }),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::BAD_REQUEST,
+        "起窗前路径拒绝应 400：{body}"
+    );
+    let response = parse_json(&body);
+    assert_eq!(response["error"], json!("bad_request"), "{body}");
+    assert_eq!(response["reasonCode"], json!("blacklisted"), "{body}");
+    assert_eq!(
+        response["requestId"],
+        json!("req-prelaunch-reject"),
+        "400 必须精确回显本次请求 ID，手机端才敢清对应记录：{body}"
+    );
+    assert_eq!(
+        response["retryableBeforeLaunch"],
+        json!(true),
+        "明确未起窗的权威拒绝必须携带 true：{body}"
+    );
+
+    // 零起窗、零占位：拒绝发生在申请窗口之前，不得留下毒化占位。
+    assert_eq!(f.launch_requests().len(), 0, "权威拒绝不得起窗");
+    assert_eq!(f.strict_texts().len(), 0, "权威拒绝不得发送首句");
+    assert_eq!(
+        intent_rows(&store, DEVICE_ID, "req-prelaunch-reject"),
+        0,
+        "权威拒绝不得写窗口占位（后续另建用新 ID，不靠占位兜底）"
+    );
+    assert!(
+        f.state.create_hub.tasks.lock().unwrap().is_empty(),
+        "权威拒绝不得占用创建任务簿"
+    );
+}
+
+/// 旧占位优先于路径校验：同设备 + 同 requestId 已有历史起窗占位（结果未知）时，
+/// 即使本次请求带非法路径，也必须以 409 `opencode_window_delivery_unknown` 收口，
+/// **不得**携带 `retryableBeforeLaunch: true`——旧请求可能已起窗，本机记录不得被
+/// 「新的非法路径」冒充成未启动而清掉。精确回显 + true 只属于「本请求从未起窗」。
+#[tokio::test]
+async fn windows_session_create_opencode_existing_placeholder_conflicts_without_retry_flag() {
+    const REQUEST_ID: &str = "req-existing-placeholder";
+    let project = TempProject::new("win-existing-placeholder");
+    let store = DeviceStore::memory();
+    seed_device(&store, DEVICE_ID, "共享新建测试手机");
+    seed_policy_off(&store);
+    // 旧版本/旧请求留下的窗口占位：无状态行，结果保持未知。
+    store.with(|conn| {
+        conn.execute(
+            "INSERT INTO opencode_native_directory_intents (device_id, request_id, intent_sha256)
+             VALUES (?1, ?2, ?3)",
+            rusqlite::params![DEVICE_ID, format!("window:{REQUEST_ID}"), &[0_u8; 32][..]],
+        )
+        .expect("写入旧窗口占位");
+    });
+    let f = successful_fixture(store.clone(), project.path.join("discovery-home"));
+
+    let (status, body) = post_create(
+        &f,
+        DEVICE_ID,
+        json!({
+            "tool": "opencode",
+            "projectPath": r"C:\Windows\System32\tuvis-should-not-exist",
+            "requestId": REQUEST_ID,
+            "firstMessage": "不应触发任何起窗",
+        }),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::CONFLICT,
+        "已有旧占位 + 同 ID 必须以冲突收口，不能被本次路径错误改写成 400：{body}"
+    );
+    let response = parse_json(&body);
+    assert_eq!(
+        response["reasonCode"],
+        json!("opencode_window_delivery_unknown"),
+        "旧占位的结果仍未知：{body}"
+    );
+    assert_ne!(
+        response["retryableBeforeLaunch"],
+        json!(true),
+        "旧请求可能已起窗，必须不带 true（手机端不得清原记录）：{body}"
+    );
+
+    assert_eq!(f.launch_requests().len(), 0, "旧占位拒绝不得起窗");
+    assert_eq!(f.strict_texts().len(), 0, "旧占位拒绝不得发送首句");
+    assert_eq!(
+        intent_rows(&store, DEVICE_ID, REQUEST_ID),
+        1,
+        "旧占位必须原样保留（不增不减）"
+    );
+    assert!(
+        f.state.create_hub.tasks.lock().unwrap().is_empty(),
+        "占位拒绝不得占用创建任务簿"
+    );
+}
+
+/// D21 正例：合成临时树内「合法但多级缺失」的目标目录必须由服务端一次建齐，
+/// 且起窗 cwd 与 locator 作用域都使用同一 canonical 真值；首句仍只发本次根进程。
+#[tokio::test]
+async fn windows_session_create_opencode_d21_missing_multi_segment_dir_is_created_and_delivered() {
+    let project = TempProject::new("win-d21-missing-multi");
+    let target = project.path.join("level-1").join("level-2").join("project");
+    assert_not_created(&target);
+    assert_not_created(&project.path.join("level-1"));
+
+    let store = DeviceStore::memory();
+    seed_device(&store, DEVICE_ID, "共享新建测试手机");
+    seed_policy_off(&store);
+    let f = successful_fixture(store.clone(), project.path.join("discovery-home"));
+
+    let (status, text) = post_create(
+        &f,
+        DEVICE_ID,
+        json!({
+            "tool": "opencode",
+            "projectPath": target.display().to_string(),
+            "requestId": "req-d21-missing-multi",
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "合法缺多段目标应受理：{text}");
+    let task_id = parse_json(&text)["taskId"].as_u64().expect("taskId");
+    assert_single_delivery(&f, task_id, "hi").await;
+
+    // 多级缺失全部落盘为目录，且不逃出本次临时项目根。
+    assert!(
+        std::fs::metadata(&target).expect("目标必须已创建").is_dir(),
+        "缺多段目标必须被创建为目录：{}",
+        target.display()
+    );
+    let mut intermediate = project.path.clone();
+    for segment in ["level-1", "level-2"] {
+        intermediate.push(segment);
+        assert!(
+            std::fs::metadata(&intermediate)
+                .expect("中间目录必须已创建")
+                .is_dir(),
+            "缺多段路径的中间段必须被创建：{}",
+            intermediate.display()
+        );
+    }
+    let project_canon = std::fs::canonicalize(&project.path).expect("项目根 realpath");
+    let target_canon = std::fs::canonicalize(&target).expect("目标 realpath");
+    assert!(
+        target_canon.starts_with(&project_canon),
+        "创建落点必须仍在本次临时项目根内：{} vs {}",
+        target_canon.display(),
+        project_canon.display()
+    );
+
+    // 起窗与定位只认同一 canonical 目标，不得回用未规范化串。
+    let expected_dir = canonical_request_dir(&target);
+    let requests = f.launch_requests();
+    assert_eq!(requests.len(), 1, "合法新建必须且只能受控直起一次");
+    assert_eq!(
+        requests[0].cwd, expected_dir,
+        "起窗 cwd 必须是本次新建的 canonical 目标目录"
+    );
+    let scopes = f.locate_scopes();
+    assert!(!scopes.is_empty(), "locator 必须被调用");
+    for (_, cwd) in &scopes {
+        assert_eq!(cwd, &expected_dir, "locator cwd 必须是同一 canonical 目标");
+    }
+}
+
+/// D21 负例（文本层禁止）：目标路径命中凭据黑名单时必须**在建目录之前**拒绝，
+/// 连半截父目录都不得留下，且零起窗、零严格写、零任务/意向占位。
+#[tokio::test]
+async fn windows_session_create_opencode_d21_blacklisted_target_creates_no_directory_and_no_window()
+{
+    let project = TempProject::new("win-d21-blacklisted");
+    let forbidden_parent = project.path.join("d21-forbidden");
+    let target = forbidden_parent.join(".ssh").join("leaf");
+    let request_id = "req-d21-blacklisted";
+
+    let store = DeviceStore::memory();
+    seed_device(&store, DEVICE_ID, "共享新建测试手机");
+    seed_policy_off(&store);
+    let f = successful_fixture(store.clone(), project.path.join("discovery-home"));
+
+    let (status, body) = post_create(
+        &f,
+        DEVICE_ID,
+        json!({
+            "tool": "opencode",
+            "projectPath": target.display().to_string(),
+            "requestId": request_id,
+        }),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::BAD_REQUEST,
+        "黑名单目标必须 400：{body}"
+    );
+    assert_prelaunch_reject_response(&body, request_id, "blacklisted");
+    assert_not_created(&target);
+    assert_not_created(&forbidden_parent);
+    assert_prelaunch_rejected_with_zero_side_effects(&f, &store, DEVICE_ID, request_id);
+}
+
+/// D21 负例（文本层禁止）：非 ASCII 目标同样在任何落盘之前拒绝——只验证合成
+/// 临时树里的缺失父目录未被创建，不接触真实用户目录。
+#[tokio::test]
+async fn windows_session_create_opencode_d21_non_ascii_target_creates_no_directory_and_no_window() {
+    let project = TempProject::new("win-d21-non-ascii");
+    let missing_parent = project.path.join("d21-中文项目");
+    let target = missing_parent.join("leaf");
+    let request_id = "req-d21-non-ascii";
+
+    let store = DeviceStore::memory();
+    seed_device(&store, DEVICE_ID, "共享新建测试手机");
+    seed_policy_off(&store);
+    let f = successful_fixture(store.clone(), project.path.join("discovery-home"));
+
+    let (status, body) = post_create(
+        &f,
+        DEVICE_ID,
+        json!({
+            "tool": "opencode",
+            "projectPath": target.display().to_string(),
+            "requestId": request_id,
+        }),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::BAD_REQUEST,
+        "非 ASCII 目标必须 400：{body}"
+    );
+    assert_prelaunch_reject_response(&body, request_id, "non_ascii_path");
+    assert_not_created(&target);
+    assert_not_created(&missing_parent);
+    assert_prelaunch_rejected_with_zero_side_effects(&f, &store, DEVICE_ID, request_id);
+}
+
+/// D21 负例（真实目标不可建立）：父路径是普通文件导致 `create_dir_all` 失败时，
+/// 只允许返回结构化 `mkdir_failed`，不得留下子目录、不得起窗或写占位。
+#[tokio::test]
+async fn windows_session_create_opencode_d21_mkdir_failure_creates_no_leaf_and_no_window() {
+    let project = TempProject::new("win-d21-mkdir-fail");
+    let blocker = project.path.join("blocker.txt");
+    std::fs::write(&blocker, b"not a directory").expect("写入阻塞文件");
+    let child = blocker.join("child");
+    let target = child.join("leaf");
+    let request_id = "req-d21-mkdir-fail";
+
+    let store = DeviceStore::memory();
+    seed_device(&store, DEVICE_ID, "共享新建测试手机");
+    seed_policy_off(&store);
+    let f = successful_fixture(store.clone(), project.path.join("discovery-home"));
+
+    let (status, body) = post_create(
+        &f,
+        DEVICE_ID,
+        json!({
+            "tool": "opencode",
+            "projectPath": target.display().to_string(),
+            "requestId": request_id,
+        }),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::BAD_REQUEST,
+        "建目录失败必须 400：{body}"
+    );
+    assert_prelaunch_reject_response(&body, request_id, "mkdir_failed");
+    assert!(blocker.is_file(), "阻塞文件必须原样保留");
+    assert!(!child.exists(), "不得在文件路径下创建子目录");
+    assert!(!target.exists(), "不得创建目标叶子目录");
+    assert_prelaunch_rejected_with_zero_side_effects(&f, &store, DEVICE_ID, request_id);
+}
+
+/// D21 负例（真实目标不可核验）：请求路径位于合成 junction 之下，文本层校验能过，
+/// 但 canonical 真值落在黑名单段（`AppData`）。要求**零目录创建**（连 junction
+/// 真身里也不得出现叶子目录）且零起窗、零占位。全部夹具位于
+/// CARGO_MANIFEST_DIR/target 下的独立临时树，不接触真实用户目录。
+#[tokio::test]
+async fn windows_session_create_opencode_d21_junction_to_forbidden_real_target_writes_nothing_and_never_launches(
+) {
+    let project = TempProject::new("win-d21-junction");
+    // 合成黑名单真身：仅用于 canonical 复核，不读取任何真实 AppData。
+    let real_target = project.path.join("AppData");
+    std::fs::create_dir_all(&real_target).expect("建合成真身目录");
+    std::fs::write(real_target.join("marker.txt"), b"fixture-only").expect("写入真身标记");
+    let link = project.path.join("d21-junction");
+    junction::create(&real_target, &link).expect("建合成 junction");
+    // 断言中途 panic 也先删掉本次测试自己的 junction，避免 Drop 递归清理跟随链接。
+    let _link_guard = JunctionLink(link.clone());
+    // 缺失叶子位于 junction 之下：文本校验看不到 AppData 段，真实落点却在其中。
+    let target = link.join("leaf");
+    let real_leaf = real_target.join("leaf");
+    let request_id = "req-d21-junction";
+
+    let entries_before = dir_entry_names(&real_target);
+    assert_eq!(entries_before, vec!["marker.txt".to_string()]);
+
+    let store = DeviceStore::memory();
+    seed_device(&store, DEVICE_ID, "共享新建测试手机");
+    seed_policy_off(&store);
+    let f = successful_fixture(store.clone(), project.path.join("discovery-home"));
+
+    let (status, body) = post_create(
+        &f,
+        DEVICE_ID,
+        json!({
+            "tool": "opencode",
+            "projectPath": target.display().to_string(),
+            "requestId": request_id,
+        }),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::BAD_REQUEST,
+        "canonical 真值命中黑名单必须 400：{body}"
+    );
+    // blacklisted（建目录后复核真值即命中）与 directory_unresolved（改为先解
+    // 真实落点、解析不到则不建）都是可接受的诚实拒绝；共同硬要求是零落盘。
+    assert_prelaunch_reject_response_any(
+        &body,
+        request_id,
+        &["blacklisted", "directory_unresolved"],
+    );
+    // 先核窗口侧：当前实现应已做到零起窗/零占位（拒绝发生在起窗前）。
+    assert_prelaunch_rejected_with_zero_side_effects(&f, &store, DEVICE_ID, request_id);
+
+    // 再核落盘侧：不可核验的真实目标必须零目录创建（旧「先建后核验」会在
+    // junction 真身里留下 leaf，这是本用例要钉住的缺口）。
+    assert_not_created(&real_leaf);
+    assert_eq!(
+        dir_entry_names(&real_target),
+        entries_before,
+        "不可核验的真实目标不得新增任何目录或文件"
+    );
+    assert!(
+        std::fs::symlink_metadata(&link).is_ok(),
+        "测试 junction 必须原样保留（不得删除或跟随清理）"
+    );
+}
+
+/// 只持有本测试自建的 junction 链接；Drop 只删链接本身，不跟随、不清理真身。
+struct JunctionLink(PathBuf);
+
+impl Drop for JunctionLink {
+    fn drop(&mut self) {
+        let _ = junction::delete(&self.0);
+    }
+}
+
+/// 目录项名称快照（排序后），用于断言测试夹具未被请求改动。
+fn dir_entry_names(dir: &StdPath) -> Vec<String> {
+    let mut names = std::fs::read_dir(dir)
+        .expect("读取目录项")
+        .map(|entry| {
+            entry
+                .expect("目录项")
+                .file_name()
+                .to_string_lossy()
+                .into_owned()
+        })
+        .collect::<Vec<_>>();
+    names.sort();
+    names
 }

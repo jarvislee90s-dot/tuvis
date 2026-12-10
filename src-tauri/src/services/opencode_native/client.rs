@@ -796,7 +796,9 @@ impl NativeClient {
     }
 
     /// 保留旧隔离用例的入口，但未封存连接不能补造计划。
+    /// 当前无调用方（旧隔离用例已迁移至 seal_windows_action 路径）：保留入口待复用，局部 allow。
     #[cfg(all(windows, test))]
+    #[allow(dead_code)]
     pub(super) async fn send_sealed_write_checked(
         &self,
         mut prepared: WindowsWriteConnection,

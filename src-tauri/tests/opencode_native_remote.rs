@@ -160,6 +160,11 @@ impl Peer {
                 }
                 contract["paths"]["/api/agent"]["get"]["parameters"] =
                     product["paths"]["/api/agent"]["get"]["parameters"].clone();
+                // ReadAgents 契约门要求 session get 的 parameters 含 sessionID 路径参数
+                // （contract.rs session_parameters_compatible）；上行只搬了 200 响应、
+                // 未搬参数键时整项判不可读，agent 读会误报 OC_CONTRACT_MISSING。
+                contract["paths"]["/api/session/{sessionID}"]["get"]["parameters"] =
+                    product["paths"]["/api/session/{sessionID}"]["get"]["parameters"].clone();
                 for name in [
                     "Session.Info",
                     "Session.ID",
@@ -3315,14 +3320,17 @@ async fn disabled_opencode_remote_blocks_new_actions_but_keeps_owner_recovery() 
     assert_eq!(status, 200, "关闭后仍可核对：{body}");
 
     let requests_before = f.peer.requests();
+    // action_id 形态契约只含 [A-Za-z0-9_]（intent_of）：带连字符的 id 会在
+    // existing_command_outcome 首查就被判 OC_ACTION_INVALID，到不了关闭分支；
+    // 用合法形态才能真正测到「开关关闭 ⇒ OC_REMOTE_DISABLED」。
     let (status, body) = post(
         &f.app,
         "/m/api/v1/opencode/actions",
         COOKIE,
-        command_body("ses-1", "act-disabled-new", &token),
+        command_body("ses-1", "act_disabled_new", &token),
     )
     .await;
-    assert_eq!(f.action_rows("act-disabled-new"), 0, "不得预留动作：{body}");
+    assert_eq!(f.action_rows("act_disabled_new"), 0, "不得预留动作：{body}");
     assert_eq!(f.peer.requests(), requests_before, "不得访问上游：{body}");
     assert!(!status.is_success(), "关闭后必须拒绝新动作：{body}");
     assert!(body.contains("OC_REMOTE_DISABLED"), "错误码不符：{body}");
@@ -3572,6 +3580,10 @@ async fn native_route_blocks_every_legacy_write_entry() {
     assert_eq!(f.route_state("ses-1").as_deref(), Some("active"));
 
     let requests = f.peer.requests();
+    // 历史遗留行先落库：jump 按**实际持久行**的工具取策略（无行先回 404），
+    // 必须对着真实存在的行点名才走得到旧写屏障；同一行随后供 retract/flush 共用。
+    let item = f.seed_pending_row("ses-1", "切换前遗留的旧项");
+    let before = legacy_queue_row(&f, item);
     // 五条旧写入口全部由原生专用策略拒绝。
     let blocked: [(&str, String); 5] = [
         (
@@ -3592,18 +3604,21 @@ async fn native_route_blocks_every_legacy_write_entry() {
         ),
         (
             "/m/api/v1/session-queue/jump",
-            serde_json::json!({ "sessionId": "ses-1", "itemId": 1 }).to_string(),
+            serde_json::json!({ "sessionId": "ses-1", "itemId": item }).to_string(),
         ),
     ];
     for (uri, body) in blocked {
         let (status, text) = post(&f.app, uri, COOKIE, body).await;
         assert_legacy_disabled(status, &text);
     }
-    assert_eq!(f.pending_rows("ses-1"), 0, "旧客户端不得再入旧队列");
+    assert_eq!(
+        f.pending_rows("ses-1"),
+        1,
+        "旧客户端不得再入旧队列（仅余此前历史行，零新增）"
+    );
+    assert_eq!(legacy_queue_row(&f, item), before);
 
     // retract 和后台 flush 都不得更改同一条历史记录。
-    let item = f.seed_pending_row("ses-1", "切换前遗留的旧项");
-    let before = legacy_queue_row(&f, item);
     let (status, text) = post(
         &f.app,
         "/m/api/v1/session-queue/retract",
@@ -7495,7 +7510,8 @@ async fn gate_pid_mismatch_rejects_with_zero_user_writes() {
 }
 
 /// 反例：窗口内零 ack（门未装配 ack 源）→ 写时 OC_GATE_NO_ACK；同 actionId 重放
-/// 返回持久回执零新写；新 intent 在 ack 武装后放行（M1 口径：正文发送）。
+/// 在 execute 面仍是确定拒绝（墓碑 Err）、只读面仍返回持久回执，零新写；
+/// 新 intent 在 ack 武装后放行（M1 口径：正文发送）。
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn gate_no_ack_rejection_is_retryable_with_new_intent_only() {
     let f = Fixture::new_with_gate(Switch::On, gate_arm()).await;
@@ -7522,7 +7538,9 @@ async fn gate_no_ack_rejection_is_retryable_with_new_intent_only() {
     assert_eq!(f.peer.prompt_writes(), prompt_before, "零用户会话写");
     // 拒绝轮本身写过 1 次探针挑战（预读+PATCH；与用户会话写分开取证）。
     let probe_after_refusal = f.peer.probe_writes();
-    // 同 actionId 重放：拒绝已持久（rejections 墓碑 → 幂等回执），零新写。
+    // 同 actionId 重放：拒绝已持久为 rejections 墓碑。execute 面按确定拒绝回
+    // 409 + 原原因码（墓碑对 execute 是 Err，不是幂等 Ok 视图），零新写；
+    // 只读核对面（GET actions/{id}）仍按视图返回该持久回执。
     let (status, reply) = post(
         &f.app,
         "/m/api/v1/opencode/actions",
@@ -7530,12 +7548,23 @@ async fn gate_no_ack_rejection_is_retryable_with_new_intent_only() {
         gate_send_body("act_gate_retry", &token, &[]),
     )
     .await;
-    assert_eq!(status, 200, "同 id 重放返回持久回执：{reply}");
-    let receipt = serde_json::from_str::<serde_json::Value>(&reply).unwrap();
-    assert_eq!(receipt["state"], "not_sent");
-    assert_eq!(receipt["reasonCode"], "OC_GATE_NO_ACK");
+    assert_eq!(status, 409, "execute 面同 id 重放仍是确定拒绝：{reply}");
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&reply).unwrap()["reasonCode"],
+        "OC_GATE_NO_ACK"
+    );
     assert_eq!(f.peer.prompt_writes(), prompt_before, "重放零新用户写");
     assert_eq!(f.peer.probe_writes(), probe_after_refusal, "重放零新探针写");
+    let (status, receipt) = f.get("/m/api/v1/opencode/actions/act_gate_retry").await;
+    assert_eq!(status, 200, "只读面返回持久回执：{receipt}");
+    assert_eq!(receipt["state"], "not_sent");
+    assert_eq!(receipt["reasonCode"], "OC_GATE_NO_ACK");
+    assert_eq!(f.peer.prompt_writes(), prompt_before, "只读核对零新用户写");
+    assert_eq!(
+        f.peer.probe_writes(),
+        probe_after_refusal,
+        "只读核对零新探针写"
+    );
     // 新 intent（新 actionId）+ ack 武装 → 放行。
     f.peer.arm_gate_ack(GATE_LOCKED_PID, None);
     let (status, reply) = post(

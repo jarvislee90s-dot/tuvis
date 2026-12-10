@@ -12689,6 +12689,8 @@ pub struct SessionOpenReq {
     pub agent_type: Option<String>,
     #[serde(default)]
     pub abandon: bool,
+    #[serde(default)]
+    pub restore_attempt_id: Option<String>,
 }
 
 /// session-open 单次请求的终态（F4 pending 状态机扩展；`Failed` 承载既有
@@ -12708,6 +12710,85 @@ enum OpenOutcome {
     AbandonDeferred,
     /// 出手失败（哨兵串/人类可读文案，既有分诊）。
     Failed(String),
+}
+
+/// 查询本设备发起的 Windows 历史恢复；只观察，不改变占位或审计。
+pub async fn session_open_status(
+    State(st): State<Arc<RemoteState>>,
+    headers: axum::http::HeaderMap,
+    Query(params): Query<HashMap<String, String>>,
+) -> Response {
+    let Some((device, _)) = device_identity(&st, &headers) else {
+        return forbidden_defense();
+    };
+    let sid = params
+        .get("sessionId")
+        .map(String::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_owned();
+    let attempt = params.get("restoreAttemptId").cloned().unwrap_or_default();
+    if sid.is_empty() || attempt.is_empty() {
+        return bad_request();
+    }
+    #[cfg(windows)]
+    let status = {
+        let query_attempt = attempt.clone();
+        tokio::task::spawn_blocking(move || {
+            crate::inject::restore_pending::windows_history_status(&sid, &device, &query_attempt)
+        })
+        .await
+        .ok()
+        .flatten()
+    };
+    #[cfg(not(windows))]
+    let status: Option<Option<String>> = {
+        let _ = (sid, device);
+        None
+    };
+    match status {
+        Some(Some(identity)) => json_no_store(
+            StatusCode::OK,
+            serde_json::json!({"status": "confirmed", "restoreAttemptId": attempt, "windowIdentity": identity}),
+        ),
+        Some(None) => json_no_store(
+            StatusCode::OK,
+            serde_json::json!({"status": "pending", "restoreAttemptId": attempt}),
+        ),
+        None => json_no_store(
+            StatusCode::NOT_FOUND,
+            serde_json::json!({"error": "not_found"}),
+        ),
+    }
+}
+
+// 远程 attempt 在扫描之前按 SID 单飞，独立于恢复核心的派发闸。
+#[cfg(windows)]
+static REMOTE_RESTORE_FLIGHTS: once_cell::sync::Lazy<
+    std::sync::Mutex<std::collections::HashSet<String>>,
+> = once_cell::sync::Lazy::new(|| std::sync::Mutex::new(std::collections::HashSet::new()));
+
+#[cfg(windows)]
+struct RemoteRestoreFlight(String);
+
+#[cfg(windows)]
+impl RemoteRestoreFlight {
+    fn acquire(sid: &str) -> Option<Self> {
+        let mut flights = REMOTE_RESTORE_FLIGHTS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        flights.insert(sid.to_owned()).then(|| Self(sid.to_owned()))
+    }
+}
+
+#[cfg(windows)]
+impl Drop for RemoteRestoreFlight {
+    fn drop(&mut self) {
+        REMOTE_RESTORE_FLIGHTS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&self.0);
+    }
 }
 
 /// POST /m/api/v1/session-open（R5 一键 resume；F4 项 4A 起为**待确认态**）：
@@ -12736,6 +12817,20 @@ pub async fn session_open(
     let Some((device_id, device_name)) = device_identity(&st, &headers) else {
         return forbidden_defense();
     };
+    let restore_attempt = req.restore_attempt_id;
+    if restore_attempt.as_ref().is_some_and(|id| {
+        id.len() != 32
+            || !id
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    }) || (restore_attempt.is_some() && req.abandon)
+    {
+        return bad_request();
+    }
+    // 仅 Windows 的恢复尝试链消费（non-Windows 无 attempt 核销面）。
+    #[cfg(windows)]
+    let attempt_device = device_id.clone();
+    let response_attempt = restore_attempt.clone();
     let requested_tool = req.agent_type;
     if requested_tool
         .as_deref()
@@ -12743,6 +12838,28 @@ pub async fn session_open(
     {
         return bad_request();
     }
+    #[cfg(windows)]
+    let remote_flight = if let Some(attempt) = restore_attempt.as_deref() {
+        match RemoteRestoreFlight::acquire(&sid) {
+            Some(flight) => Some(flight),
+            None => {
+                if crate::inject::restore_pending::windows_history_attempt_exists(
+                    &sid, &device_id, attempt,
+                ) {
+                    return json_no_store(
+                        StatusCode::OK,
+                        serde_json::json!({"status": "pending", "code": "OC_RESTORE_PENDING", "restoreAttemptId": attempt}),
+                    );
+                }
+                return json_no_store(
+                    StatusCode::CONFLICT,
+                    serde_json::json!({"error": "OC_RESTORE_PENDING"}),
+                );
+            }
+        }
+    } else {
+        None
+    };
     // ③ 查找 + 核心（spawn_blocking：扫描是同步阻塞调用；核心内 wt 探测进程级缓存）。
     // sid 移动副本进闭包，原值保留给审计（session-send 同一写法）
     let probe_st = st.clone();
@@ -12750,6 +12867,19 @@ pub async fn session_open(
     let abandon = req.abandon;
     let outcome =
         match tokio::task::spawn_blocking(move || -> Result<(String, OpenOutcome), String> {
+            // 放在 worker 内，调用方断连不会提前释放扫描与派发的单飞权。
+            #[cfg(windows)]
+            let _remote_flight = remote_flight;
+            #[cfg(windows)]
+            if let Some(attempt) = restore_attempt.as_deref() {
+                if crate::inject::restore_pending::windows_history_attempt_exists(
+                    &probe_sid,
+                    &attempt_device,
+                    attempt,
+                ) {
+                    return Ok(("opencode".to_owned(), OpenOutcome::PendingRefused));
+                }
+            }
             // 活卡与归档均参与消歧；归档是同一活卡的登记副本时不重复计数。
             let matches_tool = |tool: &str| {
                 requested_tool
@@ -12856,6 +12986,50 @@ pub async fn session_open(
                     _ => Err("OC_RESTORE_PENDING: Check the original creation record".to_owned()),
                 }
             };
+            #[cfg(windows)]
+            let windows_history = is_opencode
+                && crate::services::opencode_native::history_restore_windows::current_service()
+                    .is_ok_and(|service| service.version == "2.4.3");
+            #[cfg(windows)]
+            let flow = if windows_history {
+                let tracked = |spawn: &mut dyn FnMut() -> Result<
+                    crate::window::launch_track::LaunchAnchor,
+                    String,
+                >| {
+                    use crate::database::dao::opencode_creates;
+                    let _delivery = opencode_creates::WINDOW_DELIVERY
+                        .lock()
+                        .unwrap_or_else(|err| err.into_inner());
+                    match probe_st
+                        .store
+                        .with(|conn| opencode_creates::contains_session(conn, &session.id))
+                    {
+                        Ok(false) => spawn(),
+                        _ => {
+                            Err("OC_RESTORE_PENDING: Check the original creation record".to_owned())
+                        }
+                    }
+                };
+                if let Some(attempt) = restore_attempt.as_deref().filter(|_| !abandon) {
+                    crate::inject::restore_pending::open_windows_history_attempt(
+                        &session,
+                        &tracked,
+                        &attempt_device,
+                        attempt,
+                    )
+                } else {
+                    crate::inject::restore_pending::open_windows_history(
+                        &session, &tracked, abandon,
+                    )
+                }
+            } else {
+                crate::inject::restore_pending::open_restore_with_pending(
+                    &session,
+                    &guard_delivery,
+                    abandon,
+                )
+            };
+            #[cfg(not(windows))]
             let flow = if cfg!(target_os = "macos")
                 && session.agent_type == crate::session::AgentType::OpenCode
             {
@@ -12910,6 +13084,22 @@ pub async fn session_open(
                     abandon,
                 )
             };
+            #[cfg(windows)]
+            if windows_history
+                && matches!(
+                    &flow,
+                    Ok(crate::inject::restore_pending::RestoreFlow::PendingRefused)
+                )
+                && restore_attempt.as_deref().is_some_and(|attempt| {
+                    !crate::inject::restore_pending::windows_history_attempt_exists(
+                        &session.id,
+                        &attempt_device,
+                        attempt,
+                    )
+                })
+            {
+                return Err("not_found".to_owned());
+            }
             let outcome = match flow {
                 Ok(crate::inject::restore_pending::RestoreFlow::Dispatched { confirmed }) => {
                     if confirmed {
@@ -12969,6 +13159,16 @@ pub async fn session_open(
             return json_no_store(status, body);
         }
     };
+    // 仅对确实属于该设备和会话的 Windows 收据回显，旧路径保持原契约。
+    #[cfg(windows)]
+    let response_attempt = response_attempt.filter(|attempt| {
+        crate::inject::restore_pending::windows_history_attempt_exists(&sid, &device_id, attempt)
+    });
+    #[cfg(not(windows))]
+    let response_attempt: Option<String> = {
+        let _ = response_attempt;
+        None
+    };
     // ④ 错误契约分诊：哨兵串映射 404（校验失败不写审计、spawner 未被调用）；
     // 其余为 spawn 出手后的失败 → 200 failed（可重试回执）+ 审计 failed
     match outcome {
@@ -12987,6 +13187,9 @@ pub async fn session_open(
             // T3 未信任预检（远程/手机发起 → 手机端 surface）：命中未信任条款 →
             // 回执附 trustPromptExpected:true（会话页提示条），主机侧 log 存证同源
             let mut body = serde_json::json!({ "status": "opening" });
+            if let Some(attempt) = &response_attempt {
+                body["restoreAttemptId"] = serde_json::json!(attempt);
+            }
             if trust_prompt {
                 log::warn!(
                     "session-open 未信任预检（session={sid}）：{}",
@@ -13017,6 +13220,9 @@ pub async fn session_open(
                 "status": "pending",
                 "code": "OC_RESTORE_PENDING",
             });
+            if let Some(attempt) = &response_attempt {
+                body["restoreAttemptId"] = serde_json::json!(attempt);
+            }
             if trust_prompt {
                 body["trustPromptExpected"] = serde_json::Value::Bool(true);
             }
@@ -13026,10 +13232,11 @@ pub async fn session_open(
             // 复请求被拒（零出手、零状态变化）：不落账（404 校验失败同口径），
             // 幂等返回同一 pending 形态
             log::info!("session-open 复请求被拒（session={sid}）：待确认态未核销，零出手");
-            json_no_store(
-                StatusCode::OK,
-                serde_json::json!({ "status": "pending", "code": "OC_RESTORE_PENDING" }),
-            )
+            let mut body = serde_json::json!({ "status": "pending", "code": "OC_RESTORE_PENDING" });
+            if let Some(attempt) = &response_attempt {
+                body["restoreAttemptId"] = serde_json::json!(attempt);
+            }
+            json_no_store(StatusCode::OK, body)
         }
         OpenOutcome::Abandoned => {
             // 显式放弃：清 pending；审计 abandoned（状态变化的设备动作留痕）
@@ -13086,6 +13293,13 @@ pub async fn session_open(
             json_no_store(StatusCode::NOT_FOUND, serde_json::json!({ "error": code }))
         }
         OpenOutcome::Failed(e) => {
+            let e = if e == "LAUNCH_SPAWN_FAIL" || e.starts_with("LAUNCH_SPAWN_FAIL:") {
+                "LAUNCH_SPAWN_FAIL: Could not start the terminal window.".to_string()
+            } else {
+                e
+            };
+            // 审计与回执共用脱敏文案，避免定位器错误携带本机路径入账。
+            let public_error = locator_error_public_message(&e).unwrap_or(e);
             endpoint_audit(
                 &st,
                 &device_id,
@@ -13094,16 +13308,8 @@ pub async fn session_open(
                 &sid,
                 &resume_command_for_audit(&tool, &sid),
                 "open",
-                &format!("failed:{e}"),
+                &format!("failed:{public_error}"),
             );
-            // 程序定位失败脱敏（2026-12-09 复审）：locator 的结构化消息含**本机绝对
-            // 路径**，不得随恢复回执直达手机。已识别 locator 稳定码保留原码，仅把
-            // 文案替换为固定通用提示（细节仅进服务端日志，与 session-create 同口径）；
-            // 其余失败（出手后失败/非 locator）逐字不变。
-            let public_error = match locator_error_public_message(&e) {
-                Some(message) => message.to_string(),
-                None => e,
-            };
             json_no_store(
                 StatusCode::OK,
                 serde_json::json!({ "status": "failed", "error": public_error }),
@@ -15518,6 +15724,10 @@ pub struct SessionCreateReq {
 /// 默认探针首句（spec §2：空回车不物化）
 const CREATE_DEFAULT_FIRST_MESSAGE: &str = "hi";
 
+// 按设备和请求分片，拒绝的请求也受串行保护，但不会向全局锁表永久插入新键。
+static CREATE_WINDOW_REQUEST_LOCKS: [tokio::sync::Mutex<()>; 256] =
+    [const { tokio::sync::Mutex::const_new(()) }; 256];
+
 /// 400 bad_request + reasonCode（校验链机器可判失败码：tool_unavailable / 路径码 /
 /// mkdir_failed）
 fn bad_request_reason(reason: &str) -> Response {
@@ -15563,32 +15773,12 @@ fn has_active_session_for(st: &Arc<RemoteState>, tool: &str, dir: &str) -> bool 
     })
 }
 
-/// P1-2：mkdir 后 canonicalize 真值复核（仅 Windows，调用点见 session_create ③）。
-/// `\\?\` 前缀剥离（Windows canonicalize 的 NT 路径形态）后交完整校验链——剥离
-/// 后以 `\\` 开头 = 网络卷真身（映射盘/subst），validate 的 not_local_volume 拦。
-/// canonicalize 自身失败 → 拒绝（fail-closed）：安全复核的存在前提是能取到真值，
-/// 取不到（mkdir 刚成功却读不到真值 = 异常态）时放行等于跳过整道复核。
-/// 返回**校验通过的 canonical 串**（评审二轮 P2-2）：调用方以同一串贯穿后续
-/// spawn current_dir / find_tui_pid 匹配 / 审计——校验 canonical 而 spawn 原始
-/// 串存在 TOCTOU 残余，且 8.3/junction 形态原始串会让 cwd 匹配假阴性（假超时）。
-#[cfg(windows)]
-fn revalidate_canonical_dir(dir: &str) -> Result<String, crate::inject::create_path::PathReject> {
-    let canon = std::fs::canonicalize(dir).map_err(|e| crate::inject::create_path::PathReject {
-        code: "mkdir_failed",
-        message: format!("路径真值解析失败（{dir}）：{e}"),
-    })?;
-    let canon = canon
-        .to_string_lossy()
-        .trim_start_matches(r"\\?\")
-        .to_string();
-    crate::inject::create_path::validate(&canon, std::env::consts::OS)?;
-    Ok(canon)
-}
-
 /// POST /m/api/v1/session-create：新建会话任务（spec §3）。
 /// - 校验链（同步 400 带 reasonCode）：工具门（白名单 ∧ enabledTools ∧ 安装探测）
-///   → `create_path::validate`（trim 契约：判定与 create_dir_all 与起窗 cwd 全用
-///   同一 trim 后串，评审 I1）→ `create_dir_all`（mkdir_failed）；
+///   → `create_path::validate`（trim 契约：判定与建目录与起窗 cwd 全用同一串，
+///   评审 I1）→ Windows `create_path::prepare_native_create_directory`（静态全段
+///   预验 + 真实祖先句柄锚定 + 逐段相对创建；失败码沿 PathReject）/ 非 Windows
+///   `create_dir_all`（mkdir_failed）；
 /// - 首句超 [`MAX_SEND_CHARS`] → 400（与常规发送同一入参封顶标尺，C6 自裁登记）；
 ///   路径超长同标尺 → 400 reasonCode="path_too_long"（评审修复⑥，移动端可辨）；
 /// - 全局单飞：存在任一非终态任务 → 409 {error:"conflict"}（终态任务不占额度）；
@@ -15636,73 +15826,25 @@ pub async fn session_create(
     };
 
     let hub = st.create_hub.clone();
-    // ② 先验：白名单 ∧ 用户在工具管理中启用——与程序定位无关的纯策略门。
-    if !crate::inject::create::CREATE_TOOLS.contains(&tool.as_str()) || !tool_enabled(&st, &tool) {
-        return bad_request_reason("tool_unavailable");
-    }
-    // ②b 程序定位（共用 locator，请求时**冻结**绝对入口，随 CreateRun 一路带到
-    // 最终起窗）：**唯一选择结果**。顺序保证显式指认错误先于布尔探测暴露——
-    // CLI_OVERRIDE_INVALID 必须原样回传（否则会被 tool_unavailable 抢先吃掉、
-    // 用户看不到「手选路径无效」）；resolver 未命中 = tool_unavailable（执行器
-    // 不再按裸名二次搜索）。不做任何手机侧路径输入。
-    let launch_entry = match (hub.program_resolver)(&tool) {
-        Ok(program) => {
-            // `program_resolver` 刚给出的冻结结论即唯一权威：生产不再调用
-            // `tool_probe` 二次解析同一 resolver 去否决它。仅测试夹具
-            //（`enforce_tool_probe_after_resolve`）保留既有 third-gate 语义。
-            if hub.enforce_tool_probe_after_resolve && !(hub.tool_probe)(&tool) {
-                return bad_request_reason("tool_unavailable");
-            }
-            program.launch_entry.to_string_lossy().into_owned()
-        }
-        Err(error) if error.code == crate::linker::program_locator::CLI_OVERRIDE_INVALID => {
-            // 错误脱敏：手机端只收结构化机器码 + 通用提示，不回传 error.message
-            // （其中含本机绝对路径）；细节仅进服务端日志。
-            log::warn!("session-create 程序指认非法（{}）: {}", tool, error.message);
-            return bad_request_reason_detail(
-                "cli_override_invalid",
-                "CLI_OVERRIDE_INVALID: 主机上为本次工具配置的程序路径无效，请在桌面设置中重新选择",
-            );
-        }
-        Err(error) => {
-            log::warn!("session-create 程序定位失败（{}）: {}", tool, error.message);
-            return bad_request_reason("tool_unavailable");
-        }
-    };
-    // ③ 路径校验链（trim 契约：同一 trim 后串贯穿 validate / create_dir_all / 起窗 cwd）
     let dir = req.project_path.trim().to_string();
-    if dir.chars().count() > MAX_SEND_CHARS {
-        // 评审修复⑥：超长路径回 reasonCode（移动端分診可辨），与首句封顶同标尺
-        return bad_request_reason("path_too_long");
-    }
-    // 首句入参封顶（C6 评审 I1）：与 /session-send 同标尺（10k），防无界注入文本
-    if let Some(m) = &req.first_message {
-        if m.trim().chars().count() > MAX_SEND_CHARS {
-            return bad_request();
-        }
-    }
-    if let Err(rej) = crate::inject::create_path::validate(&dir, std::env::consts::OS) {
-        // 修复批 I1：定位详情双通道（响应体 reason + 服务端日志），排障主张成立
-        log::warn!("session-create 路径拒绝（{dir}）: {}", rej.message);
-        return bad_request_reason_detail(rej.code, &rej.message);
-    }
-
-    let requested_dir = dir.to_owned();
     // 意图摘要（含**实际首句原文**；空白记空串——同 ID 换正文同样冲突）：
     // 目录先取 canonical 前串不影响已有行为（旧实现同串），摘要只做等值去重。
     let window_intent =
         window_request_id.map(|request_id| crate::remote::server::WindowRequestIntent {
             device_id: device_id.clone(),
             request_id: request_id.to_owned(),
-            directory: requested_dir.clone(),
+            directory: dir.clone(),
             intent_digest: crate::remote::server::WindowRequestIntent::digest_of(
-                &requested_dir,
+                &dir,
                 requested_first.as_deref().unwrap_or(""),
             ),
         });
     let _window_permit = if let Some(intent) = &window_intent {
-        let key = format!("terminal-window\0{device_id}\0{}", intent.request_id);
-        let Ok(permit) = st.opencode_native.legacy_lock(&key).try_write_owned() else {
+        let shard = crate::remote::server::WindowRequestIntent::digest_of(
+            &device_id,
+            &intent.request_id,
+        )[0] as usize;
+        let Ok(permit) = CREATE_WINDOW_REQUEST_LOCKS[shard].try_lock() else {
             return json_no_store(
                 StatusCode::CONFLICT,
                 serde_json::json!({"error":"conflict"}),
@@ -15748,30 +15890,94 @@ pub async fn session_create(
     } else {
         None
     };
-    if let Err(e) = std::fs::create_dir_all(&dir) {
-        log::warn!("session-create mkdir 失败（{dir}）: {e}");
-        return bad_request_reason("mkdir_failed");
+    // 只有取得同设备/请求的独占锁且排除既有任务、账本占位后，才能证明本次拒绝未起窗。
+    let reject_before_launch = |reason_code: Option<&str>, reason: Option<&str>| {
+        let mut body = serde_json::json!({"error": "bad_request"});
+        if let Some(code) = reason_code {
+            body["reasonCode"] = serde_json::json!(code);
+        }
+        if let Some(detail) = reason {
+            body["reason"] = serde_json::json!(detail);
+        }
+        if let Some(id) = window_request_id {
+            body["requestId"] = serde_json::json!(id);
+            body["retryableBeforeLaunch"] = serde_json::json!(true);
+        }
+        json_no_store(StatusCode::BAD_REQUEST, body)
+    };
+    // ② 先验：白名单 ∧ 用户在工具管理中启用——与程序定位无关的纯策略门。
+    if !crate::inject::create::CREATE_TOOLS.contains(&tool.as_str()) || !tool_enabled(&st, &tool) {
+        return reject_before_launch(Some("tool_unavailable"), None);
     }
-    // P1-2 安全复核（评审 2026-10-03）：文本段黑名单挡不住文件系统层变形——
-    // 8.3 短名（C:\PROGRA~1）、尾点段、junction/符号链接都能以「无害段名」通过
-    // validate，真实落点却在系统/凭据目录。mkdir 后 canonicalize 取**真值路径**
-    // 再过一遍完整校验链（黑名单 + 本地卷 + ASCII：junction 目标任一不达标同拒），
-    // 并以**同一 canonical 串**贯穿后续全链（评审二轮 P2-2：spawn current_dir /
-    // find_tui_pid 匹配 / 审计不得回用原始变形串——校验与使用的 TOCTOU 残余 +
-    // 8.3/junction 原始串的 cwd 匹配假阴性一并消除）。仅 Windows：变形向量
-    // （8.3/junction）是 Windows 形态；非 Windows 跳过还避开 macOS /tmp→/private
-    // 符号链接把合法临时目录误判进 CREATE_SYSTEM_DIRS_MAC。
-    #[cfg(windows)]
-    let dir = match revalidate_canonical_dir(&dir) {
-        Ok(canon) => canon,
-        Err(rej) => {
-            log::warn!(
-                "session-create canonicalize 复核拒绝（{dir}）: {}",
-                rej.message
+    // ②b 程序定位（共用 locator，请求时**冻结**绝对入口，随 CreateRun 一路带到
+    // 最终起窗）：**唯一选择结果**。顺序保证显式指认错误先于布尔探测暴露——
+    // CLI_OVERRIDE_INVALID 必须原样回传（否则会被 tool_unavailable 抢先吃掉、
+    // 用户看不到「手选路径无效」）；resolver 未命中 = tool_unavailable（执行器
+    // 不再按裸名二次搜索）。不做任何手机侧路径输入。
+    let launch_entry = match (hub.program_resolver)(&tool) {
+        Ok(program) => {
+            // `program_resolver` 刚给出的冻结结论即唯一权威：生产不再调用
+            // `tool_probe` 二次解析同一 resolver 去否决它。仅测试夹具
+            //（`enforce_tool_probe_after_resolve`）保留既有 third-gate 语义。
+            if hub.enforce_tool_probe_after_resolve && !(hub.tool_probe)(&tool) {
+                return reject_before_launch(Some("tool_unavailable"), None);
+            }
+            program.launch_entry.to_string_lossy().into_owned()
+        }
+        Err(error) if error.code == crate::linker::program_locator::CLI_OVERRIDE_INVALID => {
+            // 错误脱敏：手机端只收结构化机器码 + 通用提示，不回传 error.message
+            // （其中含本机绝对路径）；细节仅进服务端日志。
+            log::warn!("session-create 程序指认非法（{}）: {}", tool, error.message);
+            return reject_before_launch(
+                Some("cli_override_invalid"),
+                Some("CLI_OVERRIDE_INVALID: 主机上为本次工具配置的程序路径无效，请在桌面设置中重新选择"),
             );
-            return bad_request_reason_detail(rej.code, &rej.message);
+        }
+        Err(error) => {
+            log::warn!("session-create 程序定位失败（{}）: {}", tool, error.message);
+            return reject_before_launch(Some("tool_unavailable"), None);
         }
     };
+    // ③ 路径校验链（trim 契约：同一 trim 后串贯穿 validate / create_dir_all / 起窗 cwd）
+    if dir.chars().count() > MAX_SEND_CHARS {
+        // 评审修复⑥：超长路径回 reasonCode（移动端分診可辨），与首句封顶同标尺
+        return reject_before_launch(Some("path_too_long"), None);
+    }
+    // 首句入参封顶（C6 评审 I1）：与 /session-send 同标尺（10k），防无界注入文本
+    if let Some(m) = &req.first_message {
+        if m.trim().chars().count() > MAX_SEND_CHARS {
+            return reject_before_launch(None, None);
+        }
+    }
+    if let Err(rej) = crate::inject::create_path::validate(&dir, std::env::consts::OS) {
+        // 修复批 I1：定位详情双通道（响应体 reason + 服务端日志），排障主张成立
+        log::warn!("session-create 路径拒绝（{dir}）: {}", rej.message);
+        return reject_before_launch(Some(rej.code), Some(&rej.message));
+    }
+    // Windows：先对全段做静态检查（真实父 / 实际本地卷 / 控制字等），再以已核验
+    // 父目录句柄为锚逐段相对创建；不跟随重解析点，也不把「先建后验」带回来。
+    // 返回的 path 是规范真值串（无 `\\?\` 前缀），同一串贯穿起窗 cwd / locator /
+    // 审计；身份随 CreateRun 到起窗边界复核。
+    #[cfg(windows)]
+    let project_directory = match crate::inject::create_path::prepare_native_create_directory(&dir)
+    {
+        Ok(directory) => directory,
+        Err(rej) => {
+            log::warn!("session-create 目录准备拒绝（{dir}）: {}", rej.message);
+            return reject_before_launch(Some(rej.code), Some(&rej.message));
+        }
+    };
+    #[cfg(windows)]
+    let dir = project_directory.path.clone();
+    #[cfg(windows)]
+    let project_directory = Some(project_directory);
+    #[cfg(not(windows))]
+    let project_directory: Option<crate::inject::create_path::CreateDirectory> = None;
+    #[cfg(not(windows))]
+    if let Err(e) = std::fs::create_dir_all(&dir) {
+        log::warn!("session-create mkdir 失败（{dir}）: {e}");
+        return reject_before_launch(Some("mkdir_failed"), None);
+    }
     // ④ 黄字信号（探测性扫描不占单飞判定——先取数，后原子占位）
     let probe_st = st.clone();
     let probe_dir = dir.clone();
@@ -15803,30 +16009,49 @@ pub async fn session_create(
         );
     }
     if let Some(intent) = &window_intent {
+        // 图2：窗口意图占位 + 单次状态 unknown 行**同一事务**，不留半占位。
         let reserved = st.store.with(|conn| {
-            crate::database::dao::opencode_creates::reserve_window_intent(
+            crate::database::dao::opencode_creates::reserve_window_and_status(
                 conn,
                 &device_id,
                 &intent.request_id,
                 &intent.intent_digest,
             )
         });
-        if !matches!(reserved, Ok(true)) {
-            hub.update(task_id, |task| {
-                task.phase = "failed".into();
-                task.detail = Some("本次未请求启动终端，上一次交付不可重复".into());
-            });
-            return if reserved.is_err() {
-                json_no_store(
+        match reserved {
+            Err(_) => {
+                hub.update(task_id, |task| {
+                    task.phase = "failed".into();
+                    task.detail =
+                        Some("OC_STORE_FAILED: 创建状态账本写入失败——保守按结果未知处理".into());
+                });
+                return json_no_store(
                     StatusCode::INTERNAL_SERVER_ERROR,
                     serde_json::json!({"error":"OC_STORE_FAILED"}),
-                )
-            } else {
-                json_no_store(
+                );
+            }
+            Ok(r) if !r.window => {
+                hub.update(task_id, |task| {
+                    task.phase = "failed".into();
+                    task.detail = Some("本次未请求启动终端，上一次交付不可重复".into());
+                });
+                return json_no_store(
                     StatusCode::CONFLICT,
                     serde_json::json!({"error":"conflict","reasonCode":"opencode_window_delivery_unknown"}),
-                )
-            };
+                );
+            }
+            Ok(r) if !r.status => {
+                hub.update(task_id, |task| {
+                    task.phase = "failed".into();
+                    task.detail =
+                        Some("OC_STORE_FAILED: 创建状态账本写入失败——保守按结果未知处理".into());
+                });
+                return json_no_store(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    serde_json::json!({"error":"OC_STORE_FAILED"}),
+                );
+            }
+            Ok(_) => {}
         }
     }
     // ⑥ 组装首句（既有 compose 单点复用——签名/斜杠裸注入分流与常规投递同词表，
@@ -15845,10 +16070,15 @@ pub async fn session_create(
         task_id,
         tool,
         dir,
+        project_directory,
         launch_entry,
         composed,
         device_id,
         device_name,
+        window_intent_digest: window_intent.as_ref().map(|intent| intent.intent_digest),
+        window_request_id: window_intent
+            .as_ref()
+            .map(|intent| intent.request_id.clone()),
     };
     // 管线 detached 跑 + panic 兜底（C6 评审 M4）：spawn_blocking panic 会留下
     // 非终态任务 → 单飞额度被永久占用（后续 create 恒 409）。监视 JoinHandle，
@@ -15880,8 +16110,12 @@ pub async fn session_create(
 struct CreateRun {
     task_id: u64,
     tool: String,
-    /// trim 后目标目录（validate / create_dir_all / 起窗 cwd 同一串）
+    /// 规范目标目录（Windows = prepare_native_create_directory 真值串；其它平台
+    /// = trim 后串）。起窗 cwd / locator 作用域 / 审计同一串。
     dir: String,
+    /// Windows 目录冻结身份：起窗前与发包前按 `still_current` 复核目录未被替换。
+    /// 非 Windows 恒 None（POSIX 创建链不产出该记录，语义逐字不变）。
+    project_directory: Option<crate::inject::create_path::CreateDirectory>,
     /// 请求入口冻结的绝对 launch entry（共用 program_locator 唯一解析结果；
     /// 未命中在请求期已受控拒绝，这里恒为绝对路径）。Task 2 用它核对真实新窗身份。
     launch_entry: String,
@@ -15889,6 +16123,11 @@ struct CreateRun {
     composed: String,
     device_id: String,
     device_name: String,
+    /// 图2 单次状态账本的意图摘要（仅 Windows OpenCode 窗口请求有）；终态
+    /// CAS 写入要求同 ID 同摘要，防同 ID 异意图移植状态。
+    window_intent_digest: Option<[u8; 32]>,
+    /// 同上：原窗口请求 ID（非窗口请求为 None）。
+    window_request_id: Option<String>,
 }
 
 /// 是否 Windows OpenCode 共享新建：必须经「受控直起 + 可信定位」锚定本次新窗，
@@ -15901,7 +16140,7 @@ fn uses_tracked_launch(tool: &str) -> bool {
 /// - 其它工具：`resume_spawner` + `pid_finder`（C6 原路径，零变更）；
 /// - Windows OpenCode：`hub.launcher` 直起冻结入口（固定 argv 取自
 ///   `create_command` 表的静态 token，首句不入命令行）→ `hub.locator` 轮询，
-///   只认「根或经父链可证后代」；`Pending` 有界等待，`Ambiguous`/`RootGone` 直接
+///   只认本次直接启动的根进程及其精确代际；`Pending` 有界等待，`Ambiguous`/`RootGone` 直接
 ///   失败且零按键零文本。
 ///
 /// 返回锚定结果（pid + 供发包前复核的目标身份）。
@@ -15923,15 +16162,40 @@ fn anchor_new_tui(
     st: &Arc<RemoteState>,
     run: &CreateRun,
 ) -> Result<AnchoredTui, (String, String, bool)> {
+    // 起窗边界复核（Windows）：目录冻结身份必须仍等于当前真实落点——创建与起窗
+    // 之间目录被替换/改名/改指向时零起窗拒绝。直起与通用 Windows 起窗共用本点。
+    // 复核成功后取**不可伪造的 RAII 租约**（打开目录句柄，共享模式不含
+    // FILE_SHARE_DELETE），并持有到本次起窗+锚定完成——不是「检查后立刻关句柄」，
+    // 起窗 cwd 在 launcher 执行期间不能被换掉。
+    if let Some(directory) = run.project_directory.as_ref() {
+        if directory.path != run.dir || !directory.still_current() {
+            return Err((
+                "directory_unresolved".to_string(),
+                "CREATE_DIRECTORY_CHANGED: 目标目录在起窗前已变化，未发送任何内容".to_string(),
+                false,
+            ));
+        }
+    }
+    #[cfg(windows)]
+    let _directory_lease = match run.project_directory.as_ref() {
+        Some(directory) => match directory.acquire_lease() {
+            Some(lease) => Some(lease),
+            None => {
+                return Err((
+                    "directory_unresolved".to_string(),
+                    "CREATE_DIRECTORY_CHANGED: 目标目录在起窗前已变化，未发送任何内容".to_string(),
+                    false,
+                ))
+            }
+        },
+        None => None,
+    };
     let hub = st.create_hub.clone();
     if uses_tracked_launch(&run.tool) {
         // 固定参数：复用 resume.rs 的 create 命令表静态 token（首 token 是裸命令名，
         // 由冻结入口替代；其余 token = 固定 argv）。不复制第二份工具命令表。
-        let fixed_tokens: Vec<String> = crate::inject::resume::create_command(&run.tool)
-            .split_whitespace()
-            .skip(1)
-            .map(str::to_owned)
-            .collect();
+        // Windows 新建只连接既有托管服务，不创建私有 standalone 服务。
+        let fixed_tokens: Vec<String> = Vec::new();
         let request = crate::remote::server::CreateLaunchRequest {
             launch_entry: std::path::PathBuf::from(&run.launch_entry),
             args: fixed_tokens,
@@ -15941,6 +16205,17 @@ fn anchor_new_tui(
             Ok(root) => root,
             Err(error) => return Err(("launch_failed".to_string(), error, false)),
         };
+        if root
+            .root_creation_filetime
+            .filter(|value| *value != 0)
+            .is_none()
+        {
+            return Err((
+                "tui_not_found".to_string(),
+                "CREATE_TARGET_UNVERIFIED: 起窗根进程精确代际不可用，未发送任何内容".to_string(),
+                true,
+            ));
+        }
         let scope = crate::window::launch_track::LaunchScope {
             expected_program: request.launch_entry.as_path(),
             cwd: &run.dir,
@@ -15950,6 +16225,17 @@ fn anchor_new_tui(
             (hub.pacer)(LAUNCH_LOCATE_STEP_MS);
             outcome = (hub.locator)(&root, &scope);
             if let crate::window::launch_track::LocateOutcome::Found(target) = outcome {
+                if target
+                    .creation_filetime
+                    .filter(|value| *value != 0)
+                    .is_none()
+                {
+                    return Err((
+                        "tui_not_found".to_string(),
+                        "CREATE_TARGET_UNVERIFIED: 新窗精确代际不可用，未发送任何内容".to_string(),
+                        true,
+                    ));
+                }
                 hub.update(run.task_id, |t| t.spawned_pid = Some(target.pid));
                 return Ok(AnchoredTui {
                     pid: target.pid,
@@ -15969,7 +16255,7 @@ fn anchor_new_tui(
                 "CREATE_TUI_NOT_FOUND: 本次起窗的根进程已不在（未定位到可信 TUI），未发送任何内容".to_string()
             }
             crate::window::launch_track::LocateOutcome::Ambiguous => {
-                "CREATE_TUI_NOT_FOUND: 定位到多个可能的本次新窗候选且无法唯一确认，未发送任何内容".to_string()
+                "CREATE_TUI_NOT_FOUND: 未能确认是本次直接启动的窗口，未发送任何内容".to_string()
             }
             _ => format!(
                 "CREATE_TUI_NOT_FOUND: 起窗后 {}s 内未定位到本次新窗（TUI 未就绪或窗口身份不可证），未发送任何内容",
@@ -16019,9 +16305,35 @@ fn fail_create_task(
     window_kept: bool,
     evidence: Option<&str>,
 ) {
-    let retryable_before_launch = uses_tracked_launch(&run.tool)
-        && code == "launch_failed"
-        && detail.starts_with("LAUNCH_SPAWN_FAIL: ");
+    let candidate_retryable = uses_tracked_launch(&run.tool)
+        && ((code == "launch_failed" && detail.starts_with("LAUNCH_SPAWN_FAIL: "))
+            || code == "managed_unavailable");
+    // 图2：明确未起窗必须**先落持久账本**才算安全可重发。写失败/无同意图摘要
+    // 一律保守 unknown——内存不得给 retryableBeforeLaunch=true 绕过持久闸。
+    let retryable_before_launch = if candidate_retryable {
+        let persisted = match (run.window_request_id.as_deref(), run.window_intent_digest) {
+            (Some(request_id), Some(digest)) => st.store.with(|conn| {
+                crate::database::dao::opencode_creates::mark_request_not_started(
+                    conn,
+                    &run.device_id,
+                    request_id,
+                    &digest,
+                    Some(&detail),
+                )
+                .unwrap_or(false)
+            }),
+            _ => false,
+        };
+        if !persisted {
+            log::warn!(
+                "session-create 明确未起窗持久写失败（{}）——保守按未知处理",
+                run.task_id
+            );
+        }
+        persisted
+    } else {
+        false
+    };
     let detail = if window_kept {
         format!("{detail}（终端窗口保留供查看现场）")
     } else {
@@ -16095,6 +16407,46 @@ fn run_create_pipeline(st: Arc<RemoteState>, run: CreateRun) {
     // since 在管线起点采样（信任处置即建 rollout 的工具——codex——其落盘早于首句
     // 注入；since 晚于落盘会整轮 miss。confirm 戳是最终判据，since 取宽不假阳）
     let since = std::time::SystemTime::now();
+    // 起窗前冻结唯一已登记的托管服务；未知时不启动窗口。
+    let managed = if uses_tracked_launch(&run.tool) {
+        match (hub.prepare_managed)(&st.opencode_native, std::path::Path::new(&run.dir)) {
+            Ok(pin) => Some(pin),
+            Err(_error) => {
+                fail_create_task(
+                    &st,
+                    &run,
+                    "managed_unavailable",
+                    "CREATE_MANAGED_UNAVAILABLE: 请先在桌面启动普通 OpenCode 托管服务".to_string(),
+                    false,
+                    None,
+                );
+                return;
+            }
+        }
+    } else {
+        None
+    };
+    if managed.is_some()
+        && !matches!(
+            st.store
+                .try_with(|conn| crate::remote::pairing::device_valid_checked(
+                    conn,
+                    &run.device_id,
+                    chrono::Utc::now().timestamp_millis()
+                )),
+            Some(Ok(true))
+        )
+    {
+        fail_create_task(
+            &st,
+            &run,
+            "managed_unavailable",
+            "CREATE_MANAGED_UNAVAILABLE: 请先在桌面启动普通 OpenCode 托管服务".to_string(),
+            false,
+            None,
+        );
+        return;
+    }
     // ---- 1. opening_terminal ----
     hub.update(task_id, |t| t.phase = "opening_terminal".to_string());
     let anchor = match anchor_new_tui(&st, &run) {
@@ -16107,7 +16459,7 @@ fn run_create_pipeline(st: Arc<RemoteState>, run: CreateRun) {
     let pid = anchor.pid;
     if let Some((_, target)) = anchor.tracked {
         let observer_ready = (0..12).any(|_| {
-            if (hub.observer_ready)(target.pid, target.created) {
+            if (hub.observer_ready)(target.pid, target.creation_filetime.unwrap_or(0)) {
                 return true;
             }
             (hub.pacer)(500);
@@ -16137,13 +16489,19 @@ fn run_create_pipeline(st: Arc<RemoteState>, run: CreateRun) {
         let hub_check = hub.clone();
         let scope_program = std::path::PathBuf::from(&run.launch_entry);
         let scope_cwd = run.dir.clone();
+        let native = st.opencode_native.clone();
+        let check_state = st.clone();
+        let device_id = run.device_id.clone();
+        let managed = managed.clone();
         move || -> Result<(), String> {
             let scope = crate::window::launch_track::LaunchScope {
                 expected_program: scope_program.as_path(),
                 cwd: &scope_cwd,
             };
-            if (hub_check.confirm_target)(&root, &target, &scope)
-                && (hub_check.observer_ready)(target.pid, target.created)
+            if matches!(check_state.store.try_with(|conn| crate::remote::pairing::device_valid_checked(conn, &device_id, chrono::Utc::now().timestamp_millis())), Some(Ok(true)))
+                && (hub_check.confirm_target)(&root, &target, &scope)
+                && (hub_check.observer_ready)(target.pid, target.creation_filetime.unwrap_or(0))
+                && managed.as_ref().is_some_and(|pin| (hub_check.verify_managed_window)(&native, pin, &target, std::path::Path::new(&scope_cwd)).is_ok())
             {
                 Ok(())
             } else {
@@ -16155,7 +16513,7 @@ fn run_create_pipeline(st: Arc<RemoteState>, run: CreateRun) {
     // tracked 新窗（Windows OpenCode 受控直起）的屏读只认严格 PID 控制台屏读：
     // 严格读失败即当作本轮未读到（None 进未识别轮），绝不回落到按工具名猜进程的
     // `screen_probe`（那会读到祖先/同目录其它控制台）。其它工具走既有缝不变。
-    // 代际钉住：传给严格缝的是锚定时已核验的 target.created（OS 毫秒），严格缝
+    // 代际钉住：传给严格缝的是锚定时已核验的原始 FILETIME，严格缝
     // 在控制台临界区内持句柄复核后才附加——等锁期间目标退出 + PID 复用即失败。
     let strict_target = anchor.tracked.map(|(_, target)| target);
     // 末次屏读快照（§4.4 证据落档）：screen 缝每次回读顺手留存——unrecognized
@@ -16167,7 +16525,10 @@ fn run_create_pipeline(st: Arc<RemoteState>, run: CreateRun) {
         // 步距近似覆盖——探测口径内，C6 报告登记）
         (st_screen.create_hub.pacer)(crate::inject::create::SCREEN_POLL_STEP_MS);
         let s = match strict_target {
-            Some(target) => match (st_screen.create_hub.strict_screen)(pid, target.created) {
+            Some(target) => match (st_screen.create_hub.strict_screen)(
+                pid,
+                target.creation_filetime.unwrap_or(0),
+            ) {
                 Ok(lines) => Some(lines),
                 Err(error) => {
                     log::warn!("create: 严格屏读失败（pid={pid}）：{error}");
@@ -16192,7 +16553,12 @@ fn run_create_pipeline(st: Arc<RemoteState>, run: CreateRun) {
         // tracked 路径（本次新窗）：严格 PID 派发——附加失败即停，绝不落祖先控制台；
         // 已核验目标代际随参数入缝（临界区内持句柄复核，防等锁期间 PID 复用）。
         if let Some(target) = strict_key_target {
-            return (st_key.create_hub.inject_strict_key)(pid, target.created, k, &fam);
+            return (st_key.create_hub.inject_strict_key)(
+                pid,
+                target.creation_filetime.unwrap_or(0),
+                k,
+                &fam,
+            );
         }
         st_key.injector.locate_and_send_key_spec(pid, k, &fam)
     };
@@ -16215,8 +16581,18 @@ fn run_create_pipeline(st: Arc<RemoteState>, run: CreateRun) {
         // 发包边界取严格缝回传的**提交回车前**时间戳（锁内采样）：本函数内的
         // 「注入前采样」会把等锁/附加/正文写入耗时算进去，可能认到之前的桌面动作。
         if let Some(target) = strict_text_target {
-            let submit_at_ms =
-                (st_text.create_hub.inject_strict_text)(pid, target.created, text, &fam)?;
+            let submit_at_ms = (st_text.create_hub.inject_strict_text)(
+                pid,
+                target.creation_filetime.unwrap_or(0),
+                text,
+                &fam,
+                &|| {
+                    tracked_check
+                        .as_ref()
+                        .ok_or_else(|| "CREATE_TARGET_UNVERIFIED".to_string())?(
+                    )
+                },
+            )?;
             if submit_at_ms > 0 {
                 send_boundary.store(submit_at_ms, std::sync::atomic::Ordering::SeqCst);
             }
@@ -16348,13 +16724,16 @@ fn run_create_pipeline(st: Arc<RemoteState>, run: CreateRun) {
     for _ in 0..crate::inject::create::MATERIALIZE_MAX_ROUNDS {
         (hub.pacer)(crate::inject::create::SCREEN_POLL_STEP_MS);
         let candidates = (hub.discoverer)(&run.tool, since, &run.dir);
+        // 本候选经完整核验后才记下投影实际使用的窗身份（图2 持久 confirmed 原样采用）。
+        let mut verified_identity: Option<String>;
         for sid in candidates {
+            verified_identity = None;
             if let Some((root, target)) = &tracked_identity {
                 if !boundary_proven {
                     continue;
                 }
                 // 观察必须正面确认「该窗打开的就是这个 SID」；否则跳过（不猜）。
-                match (hub.opened_probe)(target.pid, target.created, &sid) {
+                match (hub.opened_probe)(target.pid, target.creation_filetime.unwrap_or(0), &sid) {
                     Some(true) => {}
                     _ => continue,
                 }
@@ -16389,8 +16768,112 @@ fn run_create_pipeline(st: Arc<RemoteState>, run: CreateRun) {
                 if !created_ok || !text_ok {
                     continue;
                 }
+                let Some(pin) = managed.as_ref() else {
+                    continue;
+                };
+                let device_current = || {
+                    matches!(
+                        st.store
+                            .try_with(|conn| crate::remote::pairing::device_valid_checked(
+                                conn,
+                                &run.device_id,
+                                chrono::Utc::now().timestamp_millis()
+                            )),
+                        Some(Ok(true))
+                    )
+                };
+                if !device_current() {
+                    continue;
+                }
+                let Ok((view, projected_identity)) =
+                    (hub.project_created_window)(&st, &sid, target, &run.device_id)
+                else {
+                    continue;
+                };
+                let expected = crate::inject::normalize::strip_mobile_signature(&run.composed);
+                let view_has_first = view
+                    .messages
+                    .iter()
+                    .filter(|message| {
+                        message.role == "user"
+                            && message.ts.is_some_and(|ts| ts >= dispatch_boundary_ms)
+                    })
+                    .min_by_key(|message| (message.ts, message.seq))
+                    .is_some_and(|message| {
+                        crate::inject::normalize::strip_mobile_signature(&message.content)
+                            .trim_end()
+                            == expected.trim_end()
+                    });
+                if !device_current()
+                    || view.session_id != sid
+                    || view.service_id.as_deref()
+                        != Some(pin.descriptor.runtime.service_id.as_str())
+                    || view.service_pid != Some(pin.descriptor.runtime.pid)
+                    || !view_has_first
+                    || (hub.verify_managed_generation)(
+                        &st.opencode_native,
+                        pin,
+                        std::path::Path::new(&run.dir),
+                    )
+                    .is_err()
+                {
+                    continue;
+                }
+                verified_identity = Some(projected_identity);
             } else if !(st.confirm_probe)(&run.tool, &sid, &stamp) {
                 continue;
+            }
+            // 图2：已验证的新窗须先写持久 confirmed 才算交付成功。账本写入失败或
+            // 普通窗身份不可证 → 不冒充成功，内存只给 failed，状态保持 unknown。
+            let confirmed_persisted =
+                match (run.window_request_id.as_deref(), run.window_intent_digest) {
+                    (Some(request_id), Some(digest)) => {
+                        match (verified_identity, tracked_identity.as_ref()) {
+                            (Some(identity), Some((_, target))) => {
+                                // 按投影实际使用的身份 + 原 FILETIME 复核，绝不按裸 SID 另找。
+                                let still_matches = (hub.window_identity_verify)(
+                                    target.pid,
+                                    target.creation_filetime.unwrap_or(0),
+                                    &sid,
+                                    &identity,
+                                );
+                                still_matches && st.store.with(|conn| {
+                                crate::database::dao::opencode_creates::mark_request_confirmed(
+                                    conn,
+                                    &run.device_id,
+                                    request_id,
+                                    &digest,
+                                    &sid,
+                                    &identity,
+                                )
+                            }).unwrap_or(false)
+                            }
+                            _ => false,
+                        }
+                    }
+                    // 非窗口请求不参与本状态机（其它 CLI 语义逐字不变）。
+                    _ => true,
+                };
+            if !confirmed_persisted {
+                log::warn!(
+                    "session-create 已验证但 confirmed 持久写失败（{}）——保守按未知处理",
+                    task_id
+                );
+                hub.update(task_id, |t| {
+                    t.phase = "failed".to_string();
+                    t.detail = Some("OC_STORE_FAILED: 创建结果已核实，但交付状态账本写入失败——保守按未知保留，请核对终端现场".to_string());
+                });
+                endpoint_audit(
+                    &st,
+                    &run.device_id,
+                    &run.device_name,
+                    &run.tool,
+                    &sid,
+                    &create_audit_summary(&run),
+                    "create",
+                    "failed:OC_STORE_FAILED",
+                );
+                return;
             }
             {
                 hub.update(task_id, |t| {
@@ -16471,22 +16954,131 @@ pub async fn session_create_status(
             serde_json::json!({ "error": "no_task" }),
         );
     };
-    if let Some(intent) = t.window_request.as_ref() {
-        if !device_identity(&st, &headers).is_some_and(|(id, _)| id == intent.device_id) {
+    let request_id_param = params.get("requestId").map(String::as_str);
+    let mut retryable_before_launch = t.retryable_before_launch;
+    // 旧客户端（无 requestId）只保留进度展示：不给可清本机 pending 的
+    // retryable=true，也不透出可用于导航/清 pending 的成功 SID。
+    let mut session_id = t.session_id.clone();
+    // 只对同设备、同 requestId 已核身的窗口任务回显 ID（移动端据此走持久确认 GET）；
+    // 非窗口任务/旧客户端不回显，不泄露别设备或内部信息。
+    let mut echo_request_id: Option<&str> = None;
+    match t.window_request.as_ref() {
+        Some(intent) => {
+            if !device_identity(&st, &headers).is_some_and(|(id, _)| id == intent.device_id) {
+                return json_no_store(
+                    StatusCode::NOT_FOUND,
+                    serde_json::json!({"error":"no_task"}),
+                );
+            }
+            // 重启后 taskId 计数归零会与别的设备/请求/工具的新任务撞号：
+            // 带 requestId 必须同设备同窗口 ID 才认领，其余一律 404。
+            match request_id_param {
+                Some(request_id) if !request_id.is_empty() => {
+                    if intent.request_id != request_id {
+                        return json_no_store(
+                            StatusCode::NOT_FOUND,
+                            serde_json::json!({"error":"no_task"}),
+                        );
+                    }
+                    echo_request_id = Some(request_id);
+                }
+                _ => {
+                    retryable_before_launch = false;
+                    session_id = None;
+                }
+            }
+        }
+        // 撞到其它工具的任务：带 requestId 的 OpenCode 客户端必须 404，
+        // 不能靠 taskId 读到别的工具的 done/SID。
+        None if request_id_param.is_some_and(|id| !id.is_empty()) => {
             return json_no_store(
                 StatusCode::NOT_FOUND,
                 serde_json::json!({"error":"no_task"}),
             );
         }
+        None => {}
     }
     json_no_store(
         StatusCode::OK,
         serde_json::json!({
             "phase": t.phase,
             "detail": t.detail,
-            "sessionId": t.session_id,
+            "sessionId": session_id,
             "spawnedPid": t.spawned_pid,
-            "retryableBeforeLaunch": t.retryable_before_launch,
+            "retryableBeforeLaunch": retryable_before_launch,
+            "requestId": echo_request_id,
+        }),
+    )
+}
+
+/// GET /m/api/v1/session-create/request-status?requestId=：图2 单次持久交付状态读口。
+/// 与 `taskId` 的 status 端点独立——内存任务簿丢失（重启/崩溃）后仍可凭**配对设备 +
+/// 原请求 ID**只读核对。参照 `session_open_status`：只做设备验证，不做续期/心跳；
+/// 零 POST、零重投、零首句/路径入 URL。
+/// - `not_started`：主机明确证据从未起窗且已持久落账（唯一可让用户再点生成新 ID）；
+/// - `confirmed`：真实 SID + 已验证普通 windowIdentity 均已持久落账；
+/// - `unknown`：旧占位/缺行/崩溃/意图不符/写失败——保守保留待核对。
+pub async fn session_create_request_status(
+    State(st): State<Arc<RemoteState>>,
+    headers: axum::http::HeaderMap,
+    Query(params): Query<HashMap<String, String>>,
+) -> Response {
+    let Some((device_id, _)) = device_identity(&st, &headers) else {
+        return forbidden_defense();
+    };
+    let Some(request_id) = params.get("requestId").map(String::as_str).filter(|id| {
+        (1..=128).contains(&id.len())
+            && id
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'-')
+    }) else {
+        return bad_request_reason("opencode_window_request_required");
+    };
+    use crate::database::dao::opencode_creates::CreateRequestState;
+    let status = st.store.with(|conn| {
+        crate::database::dao::opencode_creates::get_request_status(conn, &device_id, request_id)
+    });
+    let (state, session_id, window_identity, reason_code, detail) = match status {
+        Ok(Some(record)) => match record.state {
+            // confirmed 却缺 SID 或普通窗身份 = 不可核对，保守 unknown。
+            CreateRequestState::Confirmed
+                if record.session_id.is_some() && record.window_identity.is_some() =>
+            {
+                (
+                    "confirmed",
+                    record.session_id,
+                    record.window_identity,
+                    None,
+                    record.detail,
+                )
+            }
+            CreateRequestState::NotStarted => ("not_started", None, None, None, record.detail),
+            _ => (
+                "unknown",
+                None,
+                None,
+                Some("opencode_window_delivery_unknown"),
+                record.detail,
+            ),
+        },
+        Ok(None) => (
+            "unknown",
+            None,
+            None,
+            Some("opencode_window_delivery_unknown"),
+            None,
+        ),
+        Err(_) => ("unknown", None, None, Some("OC_STORE_FAILED"), None),
+    };
+    json_no_store(
+        StatusCode::OK,
+        serde_json::json!({
+            "requestId": request_id,
+            "status": state,
+            "sessionId": session_id,
+            "windowIdentity": window_identity,
+            "reasonCode": reason_code,
+            "detail": detail,
         }),
     )
 }
@@ -19715,7 +20307,7 @@ mod windows_board_tests {
             subagent_source: std::collections::HashMap::new(),
             subagent_message_source: std::collections::HashMap::new(),
             capability_table: crate::inject::capability::new_table(),
-            session_source: Box::new(scan.clone()),
+            session_source: Box::new(scan),
             board_snapshot_source: Some(Box::new(move || {
                 board_calls_for_source.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 crate::adapter::scan_bus::RemoteSessionSnapshot {

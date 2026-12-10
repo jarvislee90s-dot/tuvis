@@ -857,6 +857,22 @@ export default function OpenCodeNativePanel({
     binding: null as string | null,
     version: readRouteVersion,
   });
+  /** 同一会话挂载后的**首次** null→已归属绑定的采纳（最多一次）。绑定落地前已
+   *  发起的只读核对允许跨这唯一一次代际变化落地；真实换绑（A→B、A→B→A——即使
+   *  最终 token 文本回到 A）、绑定失效后的重新采纳与用户显式重选各有自己的代际，
+   *  旧回包一律丢弃。 */
+  const firstBindingAdoptionRef = useRef<{ sessionId: string; epoch: number } | null>(null);
+  /** 本会话是否曾持有过非空绑定：失效恢复（旧绑定被清空后重新采纳）不得借用
+   *  「首绑」例外——它属于重新绑定，必须按新一代际隔离。 */
+  const heldBindingRef = useRef<string | null>(null);
+  /** 用户显式重选（preview→确认→reselect）的**持久来源标记**：记录最近一次用户
+   *  发起的候选绑定 token。该目标落入视图前的任何 null→绑定采纳都由它屏蔽
+   *  「首绑例外」——判定依据是**投影来源**（绑定是否等于重选候选），不依赖
+   *  in-flight ref 的结束时点（reselect 的 await 返回早于新投影 layout 采纳）。
+   *  只有用户重新发起另一次重选才覆盖；换会话清空。 */
+  const userReselectTargetRef = useRef<{ sessionId: string; bindingToken: string } | null>(null);
+  /** 该候选是否仍未被首次视图采纳（采纳后屏蔽自然失效，无需在 finally 清）。 */
+  const userReselectSettledRef = useRef<string | null>(null);
 
   useLayoutEffect(() => {
     const previous = resultBindingRef.current;
@@ -869,6 +885,35 @@ export default function OpenCodeNativePanel({
       setStopping(false);
       setStopReceipt(null);
     }
+    if (previous.sessionId !== sessionId) {
+      firstBindingAdoptionRef.current = null;
+      heldBindingRef.current = null;
+      userReselectTargetRef.current = null;
+      userReselectSettledRef.current = null;
+    }
+    // 投影来源判定：绑定来自用户显式重选候选 ⇒ 该次 null→绑定不是首绑。
+    const fromUserReselect =
+      readBinding !== null &&
+      userReselectTargetRef.current !== null &&
+      userReselectTargetRef.current.sessionId === sessionId &&
+      userReselectTargetRef.current.bindingToken === readBinding &&
+      userReselectSettledRef.current !== readBinding;
+    if (fromUserReselect) userReselectSettledRef.current = readBinding;
+    if (
+      bindingChanged &&
+      previous.sessionId === sessionId &&
+      previous.binding === null &&
+      readBinding !== null &&
+      !fromUserReselect &&
+      firstBindingAdoptionRef.current === null &&
+      heldBindingRef.current === null
+    ) {
+      // 同一会话挂载后的**第一次** null→已归属绑定：记录采纳时的新代际，作为
+      // 「绑定落地前已发起」的只读核对可跨过的唯一一次代际变化。曾持有过绑定的
+      // 失效重绑、显式重选与随后的 null→绑定都不登记，保持换代硬隔离。
+      firstBindingAdoptionRef.current = { sessionId, epoch: sendBindingEpochRef.current };
+    }
+    if (readBinding !== null) heldBindingRef.current = readBinding;
     if (bindingChanged) {
       attachmentEpoch.current += 1;
       if (previous.sessionId === sessionId && previous.binding) {
@@ -1468,6 +1513,19 @@ export default function OpenCodeNativePanel({
   /** 发送阻断行的文案（单点）：受控码先走本地化映射（含归属族门码专属短语）；
    *  缺原因词 = 能力整键缺席 → 通用句；未收录的能力词原样展示（便于排障，不编文案）。 */
   const sendBlockedCopy = (() => {
+    if (view?.bindingRequired === false && sendReasonCode === "OC_INSTANCE_OWNERSHIP_UNVERIFIED") {
+      const sendEvidence = view.windowsAdmissionEvidence?.operations?.find(
+        (operation) => operation.operation === "send"
+      );
+      if (
+        sendEvidence?.contractSupported &&
+        !sendEvidence.admissionRecorded &&
+        !sendEvidence.allowed
+      ) {
+        return i18n.t("mobile.openCodeNative.composer.sendNotAdmitted");
+      }
+      return i18n.t("mobile.openCodeNative.composer.capabilityBlockedGeneric");
+    }
     const mapped = nativeErrorKey(sendReasonCode);
     if (mapped !== null) return i18n.t(mapped);
     if (sendReasonCode === null)
@@ -1489,7 +1547,9 @@ export default function OpenCodeNativePanel({
    *  仍挂卡以保留题干、草稿与题进度，写入口由 `writeBlocked` 按能力锁住。
    *  R3 复审 F1：绑定阻断**不**在挂卡判据里——同一表单的题卡保持挂载（草稿与题进度
    *  都在卡内状态，卸载重建会丢答案），只经 `writeBlocked` 锁写。 */
-  const answerCardMounted = view !== null && (answerAllowed || readOnlyNative);
+  const answerCardMounted =
+    view !== null &&
+    (answerAllowed || readOnlyNative || (owned && view.windowsAdmissionEvidence != null));
   /** 原生表单结果（R5b）：按官方 `metadata.tool` 归位到原对话。
    *
    *  关联判据（全部满足才挂，任何一条不满足都不挂——绝不把结果挂到另一组题上）：
@@ -1870,15 +1930,17 @@ export default function OpenCodeNativePanel({
       try {
         const action = await verifyOpenCodeActionWithTimeout(actionId);
         if (sendEpochRef.current !== myEpoch) return; // 旧动作的核对：作废
-        if (sendBindingEpochRef.current === bindingEpoch) {
-          setVerifyFailed(false);
-          setVerifyMissing(false);
-          setVerifyErrorCode(null);
-        }
+        // 已跨绑定代际：只读核对结果一律不落地（零 recovery/draft 写）。真正换绑
+        // 的旧动作收敛只允许由**正常 send 回执**的原 actionId 通道完成（handleSend
+        // 侧），不在 verify 的迟到只读结果里补写——否则旧目标的核对会改写新目标的
+        // 锚/回执/草稿现场。
+        if (sendBindingEpochRef.current !== bindingEpoch) return;
+        setVerifyFailed(false);
+        setVerifyMissing(false);
+        setVerifyErrorCode(null);
         if (
-          sendBindingEpochRef.current !== bindingEpoch ||
-          (sendAnchorBindingRef.current !== null &&
-            sendAnchorBindingRef.current !== readBindingRef.current)
+          sendAnchorBindingRef.current !== null &&
+          sendAnchorBindingRef.current !== readBindingRef.current
         ) {
           settleDetachedSend(actionId, action);
         } else {
@@ -2471,6 +2533,20 @@ export default function OpenCodeNativePanel({
       const myStopEpoch = stopActionEpochRef.current;
       const myBindingEpoch = sendBindingEpochRef.current;
       const listEpoch = actionListSuccessEpochRef.current;
+      /** 迟到核对按绑定代际作废；唯一例外 = 同一原窗/会话挂载后的首次
+       *  null→已归属绑定采纳（本发校验跨过的恰好是 adoption.epoch 这一次，
+       *  且发起代际正是它前一代）。真实换绑 A→B→A 的代际链多段前进，绝不满足。 */
+      const bindingEpochStale = () => {
+        const adoption = firstBindingAdoptionRef.current;
+        const current = sendBindingEpochRef.current;
+        if (current === myBindingEpoch) return false;
+        return !(
+          adoption !== null &&
+          adoption.sessionId === sessionId &&
+          adoption.epoch === current &&
+          adoption.epoch === myBindingEpoch + 1
+        );
+      };
       setAnchorVerifying(item.actionId);
       setAnchorChecks((prev) => {
         const next = { ...prev };
@@ -2486,11 +2562,7 @@ export default function OpenCodeNativePanel({
       });
       try {
         const action = await verifyOpenCodeActionWithTimeout(item.actionId);
-        if (
-          anchorSessionEpochRef.current !== mySessionEpoch ||
-          sendBindingEpochRef.current !== myBindingEpoch
-        )
-          return; // 迟到核对：不落地
+        if (anchorSessionEpochRef.current !== mySessionEpoch || bindingEpochStale()) return; // 迟到核对：不落地
         if (isConclusiveAction(action)) {
           removeConcludedAnchor(sessionId, item.actionId);
           setAnchorChecks((prev) => {
@@ -2623,11 +2695,7 @@ export default function OpenCodeNativePanel({
           });
         }
       } catch (e) {
-        if (
-          anchorSessionEpochRef.current !== mySessionEpoch ||
-          sendBindingEpochRef.current !== myBindingEpoch
-        )
-          return;
+        if (anchorSessionEpochRef.current !== mySessionEpoch || bindingEpochStale()) return;
         if (e instanceof ApiError && e.status === 404) {
           // 当前没查到 ≠ 零写出：锚与行都保留（老锚也一样），只提示稍后再核对
           setAnchorChecks((prev) => ({
@@ -3282,6 +3350,13 @@ export default function OpenCodeNativePanel({
 
   const recoverReselect = async (context: NonNullable<typeof lastCandidateRef.current>) => {
     reselectCheckRef.current = context.requestId;
+    // 重选的候选来源持久登记（不依赖本链结束时点）：该候选落进视图前后的
+    // 任何 null→绑定采纳都按「用户重选」隔离，不登记首绑例外。
+    userReselectTargetRef.current = {
+      sessionId: context.sessionId,
+      bindingToken: context.bindingToken,
+    };
+    userReselectSettledRef.current = null;
     try {
       for (let attempt = 0; attempt < 8; attempt += 1) {
         if (lastCandidateRef.current !== context || context.sessionId !== sessionIdRef.current)
@@ -3372,6 +3447,13 @@ export default function OpenCodeNativePanel({
         windowIdentity,
       };
       lastCandidateRef.current = context;
+      // 用户已确认该候选：持久登记来源（pending 拒绝/未提交也不清除——候选若
+      // 后来仍经恢复路径落进视图，同样按重选隔离，绝不冒充首绑）。
+      userReselectTargetRef.current = {
+        sessionId: context.sessionId,
+        bindingToken: context.bindingToken,
+      };
+      userReselectSettledRef.current = null;
       await enterOpenCodeNative(
         selectedSession,
         preview.previousRoute === undefined

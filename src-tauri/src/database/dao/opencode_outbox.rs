@@ -665,6 +665,8 @@ pub(crate) fn retract_in_transaction(
     retract_impl(conn, device_id, session_id, action_id, false)
 }
 
+/// 逐窗撤回（Windows 原生队列专用）：只清逐窗 scope 行，不回退旧目录队列修订。
+#[cfg(windows)]
 pub(crate) fn retract_scoped_in_transaction(
     conn: &Connection,
     device_id: &str,
@@ -815,6 +817,7 @@ pub(crate) fn enqueue_scoped_frozen_capturing_evidence(
 /// `attachment_sha256` 是本端已核验的每份冻结副本内容摘要（与 `attachment_paths`
 /// 一一对应）：随冻结载荷持久化，供队列重投/冷恢复按同一份内容证据复验。带附件
 /// 而证据条数不符时拒绝入队（fail-closed，绝不写「无证据可复验」的排队项）。
+#[cfg(windows)]
 pub(crate) fn enqueue_windows_frozen_capturing_evidence(
     tx: &rusqlite::Transaction<'_>,
     command: &crate::services::opencode_native::types::NativeCommand,
@@ -1217,29 +1220,14 @@ mod tests {
         assert!(!current(), "异 scope 凭据必须拒绝");
     }
 
-    // 手写旧库形状，避免用当前 schema 构造迁移前的数据。
+    // 旧库数据行：先按生产启动顺序 schema::init 建齐专属对象（仲裁/窗口队列等
+    // 迁移前置表），再写入旧行。仅手写 CREATE 会让 migrate 的 OpenCode 专属域
+    // 因前置表缺失判 Shape 降级、跳过 outbox 回填（目标数恒 0）。
     fn legacy_target_fixture() -> Connection {
         let conn = Connection::open_in_memory().unwrap();
+        crate::database::schema::init(&conn).unwrap();
         conn.execute_batch(
             r#"
-            CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
-            CREATE TABLE opencode_outbox_sessions (
-                session_id TEXT PRIMARY KEY, revision INTEGER NOT NULL DEFAULT 0,
-                paused INTEGER NOT NULL DEFAULT 0
-            );
-            CREATE TABLE opencode_outbox (
-                seq INTEGER PRIMARY KEY AUTOINCREMENT, action_id TEXT NOT NULL UNIQUE,
-                session_id TEXT NOT NULL, command_json TEXT, text_summary TEXT NOT NULL,
-                attachment_count INTEGER NOT NULL
-            );
-            CREATE TABLE opencode_native_actions (
-                action_id TEXT PRIMARY KEY, device_id TEXT NOT NULL, session_id TEXT NOT NULL,
-                service_id TEXT NOT NULL, runtime_pid INTEGER NOT NULL,
-                runtime_started_at_ms INTEGER NOT NULL, directory TEXT NOT NULL,
-                operation TEXT NOT NULL, request_key TEXT, payload_sha256 TEXT NOT NULL,
-                occupancy_key TEXT, state TEXT NOT NULL, native_id TEXT, reason_code TEXT,
-                dispatch_epoch TEXT, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL
-            );
             INSERT INTO opencode_outbox_sessions VALUES ('s', 41, 0), ('only', 9, 0);
             INSERT INTO opencode_native_actions
                 (action_id,device_id,session_id,service_id,runtime_pid,runtime_started_at_ms,

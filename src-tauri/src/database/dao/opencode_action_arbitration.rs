@@ -199,16 +199,18 @@ pub fn reserve_legacy_with_target(
     validate_legacy_target(target)?;
     let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
     if let Some((owner, stored)) = existing(&tx, device, session, action)? {
-        if owner != Channel::Legacy {
-            tx.commit()?;
-            return Ok(Outcome::Existing(owner));
-        }
+        // 载荷冲突优先于通道归属（与 reserve() 同口径）：同 ID 不同载荷恒为
+        // PayloadConflict，不因对端通道不同而降级为 Existing 掩盖冲突。
         if stored
             .as_deref()
             .is_some_and(|value| value != payload_hash(queue.content))
         {
             tx.commit()?;
             return Ok(Outcome::PayloadConflict);
+        }
+        if owner != Channel::Legacy {
+            tx.commit()?;
+            return Ok(Outcome::Existing(owner));
         }
         let queue_id: Option<i64> = tx
             .query_row(
@@ -1084,6 +1086,9 @@ mod tests {
     fn mem() -> Connection {
         let conn = Connection::open_in_memory().unwrap();
         crate::database::schema::init(&conn).unwrap();
+        // 与生产启动顺序一致（init → migrate）：伴表/守卫触发器由 migrate 专属域建齐，
+        // claim 的伴表 SQL 才能 prepare（init-only 库缺伴表会 Err 而非 Refused）。
+        crate::database::migration::migrate(&conn).unwrap();
         conn
     }
 
@@ -1094,6 +1099,24 @@ mod tests {
             content,
             enqueued_at: 1,
         }
+    }
+
+    /// 为已 reserve 的 managed 行补伴表原目标：claim 资格 SQL 要求目标行存在
+    /// （无目标的旧行按设计拒认领），期望 Claimed 的用例须先播种真实目标行。
+    fn seed_target(conn: &Connection, device: &str, session: &str, action: &str) {
+        let queue_id = legacy_queue_id(conn, device, session, action)
+            .unwrap()
+            .unwrap();
+        conn.execute(
+            "INSERT INTO main.opencode_legacy_targets \
+             (queue_id, device_id, session_id, action_id, service_id, runtime_pid, \
+              runtime_started_at_ms, service_creation, window_pid, window_started_at_ms, \
+              window_creation, window_boot, launch_form, topology, directory, project_id, \
+              route_state, route_version) \
+             VALUES (?1, ?2, ?3, ?4, 'svc', 1, 1, 1, 1, 1, 1, 'boot', 'tui', 'single', '/a', NULL, NULL, NULL)",
+            rusqlite::params![queue_id, device, session, action],
+        )
+        .unwrap();
     }
 
     /// 旧路获胜：仲裁登记与入队同事务，且只执行一次。
@@ -1144,6 +1167,10 @@ mod tests {
         )
         .unwrap();
         let id = legacy_queue_id(&conn, "d", "s", "a").unwrap().unwrap();
+        // 模拟守卫触发器引入前的存量损坏（关联行丢失）：先卸 no_delete 守卫再删行，
+        // 否则生产守卫会正确拒绝本次篡改、测不到 claim 的缺关联拒绝面。
+        conn.execute_batch("DROP TRIGGER IF EXISTS main.opencode_arbitration_no_delete;")
+            .unwrap();
         conn.execute("DELETE FROM opencode_action_arbitration", [])
             .unwrap();
         assert_eq!(
@@ -1193,6 +1220,7 @@ mod tests {
         )
         .unwrap();
         let id = legacy_queue_id(&conn, "d", "s", "a").unwrap().unwrap();
+        seed_target(&conn, "d", "s", "a");
         assert_eq!(
             claim_legacy_for_queue(&conn, id).unwrap(),
             QueueClaim::Claimed
@@ -1222,6 +1250,7 @@ mod tests {
         )
         .unwrap();
         let id = legacy_queue_id(&conn, "d", "s", "a").unwrap().unwrap();
+        seed_target(&conn, "d", "s", "a");
         assert_eq!(
             claim_legacy_for_queue(&conn, id).unwrap(),
             QueueClaim::Claimed
@@ -1257,6 +1286,7 @@ mod tests {
         )
         .unwrap();
         let id = legacy_queue_id(&conn, "d", "s", "a").unwrap().unwrap();
+        seed_target(&conn, "d", "s", "a");
         assert_eq!(
             claim_legacy_for_queue(&conn, id).unwrap(),
             QueueClaim::Claimed
@@ -1289,6 +1319,7 @@ mod tests {
         )
         .unwrap();
         let id = legacy_queue_id(&conn, "d", "s", "a").unwrap().unwrap();
+        seed_target(&conn, "d", "s", "a");
         assert_eq!(
             claim_legacy_for_queue(&conn, id).unwrap(),
             QueueClaim::Claimed
@@ -1314,6 +1345,7 @@ mod tests {
         let conn = mem();
         let enqueue = legacy("hello");
         reserve(&conn, "d", "s", "a", Channel::Legacy, None, Some(&enqueue)).unwrap();
+        seed_target(&conn, "d", "s", "a");
         assert!(claim_legacy(&conn, "d", "s", "a").unwrap());
         assert!(!claim_legacy(&conn, "d", "s", "a").unwrap());
         assert_eq!(recover_after_restart(&conn).unwrap(), 1);

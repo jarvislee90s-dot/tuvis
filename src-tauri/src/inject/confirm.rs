@@ -14,7 +14,7 @@
 //!     才投递正文；窗尽未停也照投（best-effort），但回执**如实降级**为「已投递未
 //!     确认」（[`DirectReceipt::Submitted`]），不冒充送达；
 //!   - **投递后确认**（其余插队路径）：以**占用排空**确认（Windows
-//!     `wait_input_drained` ≤2s，[`JUMP_DRAIN_TIMEOUT_MS`]）——它判的是「我们投出去
+//!     `wait_input_drained` ≤2s，`JUMP_DRAIN_TIMEOUT_MS`）——它判的是「我们投出去
 //!     的键被终端消费了没」，与「回合停没停」是两件事（见该常量注）。
 //!
 //! 屏读草稿尾在插队路径为 best-effort 诊断（busy TUI 可能在屏读前已把草稿消费进自身
@@ -175,8 +175,7 @@ const SCREEN_PROBE_CHARS: usize = 16;
 /// 由模型侧异步收尾，时长由模型决定；本窗由 TUI 消费速率决定。两者**刻意不等值**
 /// （2026-09-22 R2 复评补此注：旧版把 2000/3000 并列却不解释，被评审点名为「不对称
 /// 无注释」）。
-#[cfg_attr(not(windows), allow(dead_code))]
-#[cfg_attr(not(test), allow(dead_code))]
+#[cfg(windows)]
 const JUMP_DRAIN_TIMEOUT_MS: u64 = 2_000;
 
 /// 插队「等回合停」的**判据串**（忙态标记，claude 真机原文核实）。
@@ -656,179 +655,6 @@ pub(crate) fn triage_screen_recovery(
     }
 }
 
-/// Task 7a：确认基线——注入前捕获原目标会话的已有 user 消息水位。只有**本次动作
-/// 之后新增**且正文可归因的 user 记录才允许确认 Sent；基线不可读时不得猜测。
-#[cfg(test)]
-#[derive(Clone, Debug)]
-pub(crate) struct ConfirmBaseline {
-    pub started_at_ms: i64,
-    pub max_seq: Option<i64>,
-    pub max_ts: Option<i64>,
-    pub readable: bool,
-}
-
-#[cfg(test)]
-impl ConfirmBaseline {
-    pub(crate) fn unavailable() -> Self {
-        Self {
-            started_at_ms: chrono::Utc::now().timestamp_millis(),
-            max_seq: None,
-            max_ts: None,
-            readable: false,
-        }
-    }
-}
-
-/// 注入前调用：读取原目标会话最近消息，记录 user 消息的 seq/ts 水位。
-/// 读取失败 → `readable=false`，后续确认只能保守 Submitted，绝不假确认。
-#[cfg(test)]
-pub(crate) fn capture_confirm_baseline(
-    st: &crate::remote::server::RemoteState,
-    session: &crate::session::Session,
-) -> ConfirmBaseline {
-    let started_at_ms = chrono::Utc::now().timestamp_millis();
-    let page = crate::remote::api::read_session_messages_core(
-        st,
-        session.agent_type.tool_id(),
-        session.id.as_str(),
-        PROBE_MESSAGE_LIMIT,
-    );
-    match page {
-        Ok(page) => {
-            let mut max_seq = None;
-            let mut max_ts = None;
-            for message in page.messages.iter().filter(|m| m.role == "user") {
-                max_seq = Some(max_seq.map_or(message.seq, |v: i64| v.max(message.seq)));
-                if let Some(ts) = message.ts {
-                    max_ts = Some(max_ts.map_or(ts, |v: i64| v.max(ts)));
-                }
-            }
-            ConfirmBaseline {
-                started_at_ms,
-                max_seq,
-                max_ts,
-                readable: true,
-            }
-        }
-        Err(e) => {
-            log::debug!("确认基线读取失败（保守不确认）：{e}");
-            ConfirmBaseline {
-                started_at_ms,
-                max_seq: None,
-                max_ts: None,
-                readable: false,
-            }
-        }
-    }
-}
-
-/// 归因判定：仅接受**本次动作之后新增**、正文与本次注入体可归因的 user 记录。
-/// 旧消息即使尾戳命中也不算；弱尾片段不再单独作为送达证据。
-#[cfg(test)]
-fn new_user_message_matches(
-    st: &crate::remote::server::RemoteState,
-    session: &crate::session::Session,
-    content: &str,
-    baseline: &ConfirmBaseline,
-) -> Result<bool, String> {
-    let expected = super::normalize::strip_mobile_signature(content).trim_end();
-    if expected.is_empty() {
-        return Ok(false);
-    }
-    let page = crate::remote::api::read_session_messages_core(
-        st,
-        session.agent_type.tool_id(),
-        session.id.as_str(),
-        PROBE_MESSAGE_LIMIT,
-    )?;
-    for message in page.messages.iter().filter(|m| m.role == "user") {
-        let body = super::normalize::strip_mobile_signature(&message.content);
-        let attributable = if expected.chars().count() >= 8 {
-            body.contains(expected)
-        } else {
-            body.trim_end() == expected
-        };
-        if !attributable {
-            continue;
-        }
-        let after_start = message
-            .ts
-            .is_some_and(|ts| ts >= baseline.started_at_ms.saturating_sub(1_000));
-        let newer_than_baseline = if baseline.readable {
-            match (message.seq, baseline.max_seq) {
-                (_, None) => after_start,
-                (seq, Some(max_seq)) if seq > max_seq => true,
-                (_, Some(_)) => message
-                    .ts
-                    .zip(baseline.max_ts)
-                    .is_some_and(|(ts, max_ts)| ts > max_ts),
-            }
-        } else {
-            after_start
-        };
-        if newer_than_baseline {
-            return Ok(true);
-        }
-    }
-    Ok(false)
-}
-
-/// 生产直发确认：只认**注入前基线之后新增**且正文可归因的 user 记录。
-/// 不补按回车、不重投；无新证据/读取失败一律 Submitted（中性，不诱导重试）。
-#[cfg(test)]
-pub(crate) fn await_direct_receipt_attributed(
-    st: &crate::remote::server::RemoteState,
-    session: &crate::session::Session,
-    content: &str,
-    timeout_ms: u64,
-    baseline: &ConfirmBaseline,
-) -> DirectReceipt {
-    let deadline = Instant::now() + Duration::from_millis(timeout_ms);
-    loop {
-        match new_user_message_matches(st, session, content, baseline) {
-            Ok(true) => return DirectReceipt::Confirmed,
-            Ok(false) => {}
-            Err(e) => log::debug!("直发确认读取失败（继续等待新证据）：{e}"),
-        }
-        if Instant::now() >= deadline {
-            break;
-        }
-        sleep(PROBE_INTERVAL_MS);
-    }
-    // 不可证明：不自动补键、不重投。滞留只是诊断，结论保持中性 Submitted。
-    if stuck_on_input_line(session.pid, content) {
-        log::warn!(
-            "直发确认超时且输入行仍见草稿（pid={}）：不自动补回车，按已投递未确认处理",
-            session.pid
-        );
-    }
-    DirectReceipt::Submitted
-}
-
-/// 生产插队确认：与直发同一归因判据（新记录 + 正文）。排空/屏读只作诊断，
-/// 不作为 Sent 证据；无新证据/查询失败一律 Submitted，不补键、不重投。
-#[cfg(test)]
-pub(crate) fn await_jump_receipt_attributed(
-    st: &crate::remote::server::RemoteState,
-    session: &crate::session::Session,
-    content: &str,
-    baseline: &ConfirmBaseline,
-) -> DirectReceipt {
-    let deadline = Instant::now() + Duration::from_millis(JUMP_DRAIN_TIMEOUT_MS);
-    loop {
-        match new_user_message_matches(st, session, content, baseline) {
-            Ok(true) => return DirectReceipt::Confirmed,
-            Ok(false) => {}
-            Err(e) => log::debug!("插队确认读取失败（继续等待新证据）：{e}"),
-        }
-        if Instant::now() >= deadline {
-            break;
-        }
-        sleep(PROBE_INTERVAL_MS);
-    }
-    DirectReceipt::Submitted
-}
-
 /// 直发确认（裁决 A1 直发语义 + D7/T3 三态分诊）：轮询会话文件戳 → 超时未中走
 /// 屏读回查（恢复动作：滞留判定 → 补按回车 → 复查 3s）并按屏读结果**分诊三态**
 /// （[`triage_screen_recovery`]，判定因果见其注）：非滞留 = 已投递未确认（中性
@@ -938,12 +764,6 @@ fn stuck_on_input_line(pid: u32, content: &str) -> bool {
         Ok(tail) => tail.contains(&probe),
         Err(_) => false,
     }
-}
-
-/// 非 Windows 无输入行屏读：诊断恒 false（生产确认已不依赖它，仅日志）。
-#[cfg(not(windows))]
-fn stuck_on_input_line(_pid: u32, _content: &str) -> bool {
-    false
 }
 
 /// **插队「等回合停」**（投递**前**的屏读轮询，宪法 D20(a)(b)；2026-09-22 R2 复评）。

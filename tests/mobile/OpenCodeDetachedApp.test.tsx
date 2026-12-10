@@ -15,6 +15,7 @@ interface BoardControls {
   onPaired: () => void;
   onOpenSession: (session: TestSession) => void;
   onSessionsChanged: (sessions: TestSession[]) => void;
+  onOpenHistory: () => void;
 }
 interface DetailProps {
   session: TestSession;
@@ -25,11 +26,27 @@ const controls = vi.hoisted(() => ({
   board: {} as BoardControls,
   detail: {} as DetailProps,
   mounts: 0,
+  openArchive: null as null | ((session: unknown) => void),
+  activated: null as null | ((target?: { sessionId: string; windowIdentity: string }) => void),
 }));
 vi.mock("@/mobile/Board", () => ({
   default: (props: BoardControls) => {
     controls.board = props;
     return null;
+  },
+}));
+vi.mock("@/mobile/ArchiveBoard", () => ({
+  default: (props: { onOpenCard: (session: unknown) => void }) => {
+    controls.openArchive = props.onOpenCard;
+    return null;
+  },
+}));
+vi.mock("@/mobile/ArchiveDetail", () => ({
+  default: (props: {
+    onActivated: (target?: { sessionId: string; windowIdentity: string }) => void;
+  }) => {
+    controls.activated = props.onActivated;
+    return <div data-testid="archive-detail" />;
   },
 }));
 vi.mock("@/mobile/SessionDetail", async () => {
@@ -52,6 +69,8 @@ vi.mock("@/mobile/SessionDetail", async () => {
 afterEach(() => {
   cleanup();
   controls.mounts = 0;
+  controls.openArchive = null;
+  controls.activated = null;
 });
 
 describe("App 扫描行 → 原生行升级", () => {
@@ -107,6 +126,51 @@ describe("App 扫描行 → 原生行升级", () => {
     expect(controls.detail.session.windowIdentity).toBeUndefined();
     expect(screen.getByTestId("detail")).not.toHaveTextContent("opaque-new-generation");
   });
+});
+
+it("归档恢复确认立即命中已有缓存中的精确窗口", () => {
+  render(<App />);
+  const other = { id: "same", agentType: "opencode", windowIdentity: "other", pid: 2 };
+  const target = { ...other, windowIdentity: "target", pid: 3 };
+  act(() => controls.board.onPaired());
+  act(() => controls.board.onSessionsChanged([other, target]));
+  act(() => controls.board.onOpenHistory());
+  act(() => controls.openArchive!({ sessionId: "same", agentType: "opencode" }));
+  act(() => controls.activated!({ sessionId: "same", windowIdentity: "target" }));
+  expect(screen.getByTestId("detail")).toHaveTextContent("target:false");
+  expect(controls.detail.session).toEqual(target);
+});
+
+it("归档恢复确认只进入同 SID 的目标窗口详情", () => {
+  render(<App />);
+  const other = { id: "same", agentType: "opencode", windowIdentity: "other", pid: 2 };
+  const target = { ...other, windowIdentity: "target", pid: 3 };
+  act(() => controls.board.onPaired());
+  act(() => controls.board.onSessionsChanged([other, target]));
+  act(() => controls.board.onOpenHistory());
+  act(() => controls.openArchive!({ sessionId: "same", agentType: "opencode" }));
+  expect(screen.getByTestId("archive-detail")).toBeInTheDocument();
+  act(() => controls.activated!({ sessionId: "same", windowIdentity: "target" }));
+  act(() => controls.board.onSessionsChanged([other, target]));
+  expect(screen.getByTestId("detail")).toHaveTextContent("target:false");
+  expect(controls.detail.session).toEqual(target);
+  act(() => controls.board.onSessionsChanged([other, target]));
+  expect(controls.detail.session).toEqual(target);
+});
+
+it("目标窗口尚未出现时不进入同 SID 的兄弟窗口", () => {
+  render(<App />);
+  const other = { id: "same", agentType: "opencode", windowIdentity: "other", pid: 2 };
+  const target = { ...other, windowIdentity: "target", pid: 3 };
+  act(() => controls.board.onPaired());
+  act(() => controls.board.onSessionsChanged([other]));
+  act(() => controls.board.onOpenHistory());
+  act(() => controls.openArchive!({ sessionId: "same", agentType: "opencode" }));
+  act(() => controls.activated!({ sessionId: "same", windowIdentity: "target" }));
+  expect(screen.queryByTestId("detail")?.textContent ?? "").not.toContain("other");
+  act(() => controls.board.onSessionsChanged([other, target]));
+  expect(screen.getByTestId("detail")).toHaveTextContent("target:false");
+  expect(controls.detail.session).toEqual(target);
 });
 
 it("保留脱离窗口的详情，仅在显式重选且精确窗口出现后切换", () => {

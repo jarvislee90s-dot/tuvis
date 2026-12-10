@@ -805,14 +805,14 @@ mod tests {
             .to_string()
     }
 
-    fn write_stub(dir: &Path, name: &str, executable: bool) -> PathBuf {
+    fn write_stub(dir: &Path, name: &str, _executable: bool) -> PathBuf {
         std::fs::create_dir_all(dir).unwrap();
         let path = dir.join(name);
         std::fs::write(&path, "stub").unwrap();
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            let mode = if executable { 0o755 } else { 0o644 };
+            let mode = if _executable { 0o755 } else { 0o644 };
             std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).unwrap();
         }
         path

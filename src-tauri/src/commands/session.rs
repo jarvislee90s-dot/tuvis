@@ -1078,6 +1078,32 @@ pub async fn session_open(
         let home = dirs::home_dir();
         let trust_prompt =
             crate::inject::resume::normalize_cwd_for_trust(&mut session, home.as_deref());
+        #[cfg(windows)]
+        let flow = if is_opencode
+            && crate::services::opencode_native::history_restore_windows::current_service()
+                .is_ok_and(|service| service.version == "2.4.3")
+        {
+            let tracked = |spawn: &mut dyn FnMut() -> Result<
+                crate::window::launch_track::LaunchAnchor,
+                String,
+            >| {
+                let _delivery = crate::database::dao::opencode_creates::WINDOW_DELIVERY
+                    .lock()
+                    .unwrap_or_else(|err| err.into_inner());
+                if check_creation(&sid)? {
+                    return Err("OC_RESTORE_PENDING: 请先检查原创建记录".to_string());
+                }
+                spawn()
+            };
+            crate::inject::restore_pending::open_windows_history(&session, &tracked, false)
+        } else {
+            crate::inject::restore_pending::open_restore_with_pending(
+                &session,
+                &guard_delivery,
+                false,
+            )
+        };
+        #[cfg(not(windows))]
         let flow = crate::inject::restore_pending::open_restore_with_pending(
             &session,
             &guard_delivery,

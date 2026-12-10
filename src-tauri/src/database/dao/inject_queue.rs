@@ -1027,7 +1027,30 @@ mod tests {
     fn mem() -> Connection {
         let conn = Connection::open_in_memory().unwrap();
         crate::database::schema::init(&conn).unwrap();
+        // 与生产启动顺序一致（init → migrate）：伴表/守卫触发器由 migrate 专属域建齐。
+        crate::database::migration::migrate(&conn).unwrap();
         conn
+    }
+
+    /// claim 资格要求伴表原目标行存在（无目标旧行拒认领）；期望 Claimed 的
+    /// 用例经 plain reserve 入队后须补播种目标行（与生产 reserve_legacy_with_target 同形）。
+    fn seed_legacy_target(
+        conn: &Connection,
+        queue_id: i64,
+        device: &str,
+        session: &str,
+        action: &str,
+    ) {
+        conn.execute(
+            "INSERT INTO main.opencode_legacy_targets \
+             (queue_id, device_id, session_id, action_id, service_id, runtime_pid, \
+              runtime_started_at_ms, service_creation, window_pid, window_started_at_ms, \
+              window_creation, window_boot, launch_form, topology, directory, project_id, \
+              route_state, route_version) \
+             VALUES (?1, ?2, ?3, ?4, 'svc', 1, 1, 1, 1, 1, 1, 'boot', 'tui', 'single', '/a', NULL, NULL, NULL)",
+            rusqlite::params![queue_id, device, session, action],
+        )
+        .unwrap();
     }
 
     #[test]
@@ -1080,6 +1103,7 @@ mod tests {
         let claimed = a::legacy_queue_id(&c, "d", "s", "claimed")
             .unwrap()
             .unwrap();
+        seed_legacy_target(&c, claimed, "d", "s", "claimed");
         assert_eq!(
             a::claim_legacy_for_queue(&c, claimed).unwrap(),
             a::QueueClaim::Claimed
@@ -1108,6 +1132,7 @@ mod tests {
         let managed = a::legacy_queue_id(&c, "d", "s", "managed")
             .unwrap()
             .unwrap();
+        seed_legacy_target(&c, managed, "d", "s", "managed");
         mark_sent_conn(&c, valid, 10);
         assert_eq!(
             next_dispatchable_pending_conn(&c, "s").unwrap().unwrap().id,
@@ -1154,6 +1179,18 @@ mod tests {
         )
         .unwrap();
         let disguised = enqueue_conn(&c, "s", "codex", "d", "p", "linked", 3);
+        // 伪装行须带 managed 身份标记（identity_source/action_id）才构成「托管冲突」：
+        // 非 OpenCode 谓词按设计不引用仲裁旁表（旁表缺失不得阻断其它 CLI 选取），
+        // 仅靠仲裁链接不足以让本行退出普通候选——与 bad/managed_no_link 同口径。
+        c.execute(
+            "UPDATE inject_queue SET identity_source='managed',action_id='linked' WHERE id=?1",
+            [disguised],
+        )
+        .unwrap();
+        // codex 行挂 legacy 仲裁是守卫引入前的损坏形态：先卸 guard_insert 再播种
+        // （守卫在生产路径正确拒绝此类伪装登记，本例测的是选取层对存量行的跳过）。
+        c.execute_batch("DROP TRIGGER IF EXISTS main.opencode_arbitration_guard_insert;")
+            .unwrap();
         c.execute("INSERT INTO opencode_action_arbitration(device_id,session_id,action_id,channel,state,legacy_queue_id,created_at) VALUES('d','s','linked','legacy','reserved',?1,1)",[disguised]).unwrap();
         let frozen = enqueue_conn(&c, "s", "claude", "d", "p", "frozen", 4);
         c.execute(
@@ -1184,6 +1221,10 @@ mod tests {
     fn existing_nonpositive_ids_cannot_be_selected_or_claimed() {
         use crate::database::dao::opencode_action_arbitration as a;
         let c = mem();
+        // 负 id 仲裁行是守卫触发器引入前的存量损坏形态：先卸 guard_insert 再播种，
+        // 否则生产守卫会正确拒绝负指针插入、测不到选取/认领的拒绝面。
+        c.execute_batch("DROP TRIGGER IF EXISTS main.opencode_arbitration_guard_insert;")
+            .unwrap();
         c.execute_batch("INSERT INTO inject_queue(id,session_id,agent_type,device_id,device_name,content,enqueued_at,identity_source,action_id) VALUES(-2,'s','opencode','d','p','managed',1,'managed','a'),(0,'s','opencode','d','p','no-id',2,'no_id',NULL),(-1,'s','claude','d','p','other',3,'unknown',NULL),(1,'s','claude','d','p','good',4,'unknown',NULL); INSERT INTO opencode_action_arbitration(device_id,session_id,action_id,channel,state,legacy_queue_id,created_at) VALUES('d','s','a','legacy','reserved',-2,1);").unwrap();
         assert_eq!(
             a::claim_legacy_for_queue(&c, 0).unwrap(),

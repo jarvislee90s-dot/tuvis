@@ -18,6 +18,8 @@ pub(crate) struct WorkerCallbackHold {
 
 #[cfg(any(test, feature = "opencode-coordinator-tests"))]
 impl WorkerCallbackHold {
+    // 当前无调用方：保留给 worker 代际隔离夹具接入时构造；类型本身仅测试 cfg，局部 allow 不改生产行为。
+    #[allow(dead_code)]
     pub(crate) fn new() -> Self {
         Self {
             reached: tokio::sync::Notify::new(),
@@ -31,6 +33,8 @@ impl WorkerCallbackHold {
 static WORKER_CALLBACK_HOLD: Mutex<Option<Arc<WorkerCallbackHold>>> = Mutex::new(None);
 
 #[cfg(any(test, feature = "opencode-coordinator-tests"))]
+// 当前无调用方：保留给 worker 代际隔离夹具接入；局部 allow 避免 -D warnings 误报。
+#[allow(dead_code)]
 pub(crate) fn arm_worker_callback_hold_for_tests(hold: Arc<WorkerCallbackHold>) {
     *WORKER_CALLBACK_HOLD
         .lock()

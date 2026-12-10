@@ -250,7 +250,7 @@ describe("TPS 前端整链验收（Task 9）", () => {
     await waitFor(() => expect(callsOf("tps_points").length).toBeGreaterThan(0));
 
     const lastPreset = () => {
-      const calls = callsOf("usage_costs");
+      const calls = callsOf("usage_grouped_costs");
       return (
         (calls[calls.length - 1]?.[1] as { range?: { preset?: string } } | undefined)?.range
           ?.preset ?? null
@@ -271,11 +271,11 @@ describe("TPS 前端整链验收（Task 9）", () => {
     // 切 Token 区间不得重发 TPS points 查询
     expect(callsOf("tps_points").length).toBe(tpsCallsAtToday);
 
-    const costCalls = callsOf("usage_costs").length;
+    const costCalls = callsOf("usage_grouped_costs").length;
     fireEvent.click(screen.getByTestId("tps-range-2m"));
     await waitFor(() => expect(lastTpsRange()).toBe("2m"));
     // 切 TPS 区间不得重发费用查询
-    expect(callsOf("usage_costs").length).toBe(costCalls);
+    expect(callsOf("usage_grouped_costs").length).toBe(costCalls);
     expect(screen.getByTestId("usage-cost-body")).toBeTruthy();
   });
 

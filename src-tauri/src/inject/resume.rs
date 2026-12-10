@@ -1280,7 +1280,7 @@ pub(crate) struct PreparedResume {
 ///    discovery `discover` 全链的前置（同 fail-closed 口径）；
 /// ③ 目标会话目录（project_path realpath 化 + is_dir）在恢复流转层前置
 ///    （restore_pending ④，两形态通用），见该模块。
-#[cfg(test)]
+#[cfg(all(test, unix))]
 pub(crate) fn prepare_opencode_resume_with_sources(
     home: Option<&std::path::Path>,
     xdg_state_home: Option<&std::path::Path>,
@@ -1387,7 +1387,7 @@ fn verified_opencode_resume_binary_production() -> Result<String, String> {
 /// 测试注入面（`prepare_opencode_resume_with_sources` 等既有单测使用）：
 /// 显式 IO 入参 → 旧纯解析 [`resolve_opencode_binary_in`] → 版本门。生产装配
 /// **不得**调用本函数（那会绕过统一 locator 的 PATH/已知安装位结论）。
-#[cfg(test)]
+#[cfg(all(test, unix))]
 fn verified_opencode_resume_binary(
     home: Option<&std::path::Path>,
     path_env: Option<&str>,
@@ -1396,6 +1396,41 @@ fn verified_opencode_resume_binary(
     let bin = resolve_opencode_binary_in(home, path_env, env_override)?;
     verify_opencode_resume_version(&bin)?;
     Ok(bin)
+}
+
+/// 历史恢复的独立构建判定，不作为原生写入或新建会话的准入依据。
+#[allow(dead_code)]
+fn verify_opencode_history_restore_build(found_version: &str, fingerprint: Option<&str>) -> bool {
+    found_version == OPENCODE_ANCHORED_VERSION
+        || (found_version == "2.4.3"
+            && fingerprint
+                == Some("fe1f4ea81aae4936aa0c0a8f83c921fe8284aedc50ab23e64c987e2c65b00f1a"))
+}
+
+/// Windows 2.4.3 历史恢复专用：冻结统一定位器给出的真实入口并核验构建。
+/// 不改变创建或其他平台的版本门。
+#[cfg(windows)]
+pub(crate) fn verified_windows_history_binary() -> Result<std::path::PathBuf, String> {
+    let program = crate::linker::program_locator::resolve_tool_program("opencode")
+        .map_err(|error| format!("{}: {}", error.code, error.message))?;
+    let path = program.launch_entry;
+    if !path.is_absolute() {
+        return Err("OC_RUNTIME_UNVERIFIED: OpenCode 入口不是绝对路径".to_string());
+    }
+    let verified =
+        crate::services::opencode_native::history_restore_windows::hold_verified_build(&path)
+            .map_err(|error| format!("{}: {}", error.code, error.message))?;
+    let bin = verified
+        .path
+        .to_str()
+        .ok_or_else(|| "OC_RUNTIME_UNVERIFIED: 无法验证 OpenCode 入口".to_string())?;
+    let version = probe_opencode_version(bin)?;
+    if version != "2.4.3" {
+        return Err(format!(
+            "{OPENCODE_VERSION_MISMATCH}: Windows 历史恢复要求已验证的 2.4.3 构建"
+        ));
+    }
+    Ok(verified.path.clone())
 }
 
 /// 版本门（从解析中拆出，两条装配共用）：`--version` 有界探测 + 登记版本比对。
@@ -2481,6 +2516,36 @@ pub fn open_session_terminal(session: &Session) -> Result<(), String> {
 mod tests {
     use super::*;
 
+    #[test]
+    fn history_restore_accepts_verified_windows_243_build() {
+        assert!(verify_opencode_history_restore_build(
+            "2.4.3",
+            Some("fe1f4ea81aae4936aa0c0a8f83c921fe8284aedc50ab23e64c987e2c65b00f1a"),
+        ));
+    }
+
+    #[test]
+    fn history_restore_rejects_windows_243_with_wrong_or_missing_fingerprint() {
+        assert!(!verify_opencode_history_restore_build(
+            "2.4.3",
+            Some("wrong")
+        ));
+        assert!(!verify_opencode_history_restore_build("2.4.3", None));
+    }
+
+    #[test]
+    fn history_restore_rejects_unverified_version_even_with_verified_fingerprint() {
+        assert!(!verify_opencode_history_restore_build(
+            "2.4.4",
+            Some("fe1f4ea81aae4936aa0c0a8f83c921fe8284aedc50ab23e64c987e2c65b00f1a"),
+        ));
+    }
+
+    #[test]
+    fn history_restore_preserves_225_version_gate_without_fingerprint() {
+        assert!(verify_opencode_history_restore_build("2.2.5", None));
+    }
+
     /// 最小会话夹具（字段形状对齐 remote/server.rs inj_sess 先例）
     fn sess(agent_type: crate::session::AgentType, cwd: &str) -> Session {
         Session {
@@ -2743,10 +2808,13 @@ mod tests {
         assert_eq!(create_command("claude"), "claude");
         assert_eq!(create_command("codex"), "codex");
         assert_eq!(create_command("kimi"), "kimi");
-        // 起窗载荷确实带上（跨平台构造层，conhost 分支）
+        // 起窗载荷确实带上（跨平台构造层，conhost 分支）。
+        // 2026-12-08 分体 token 加固后，程序名与参数各占一个 argv（不再拼成
+        // `"opencode --standalone"` 单 token，避免 cmd 把整串当不存在的程序名）；
+        // `--standalone` 仍如 main 44b34485 生产既有行为固定带上，仅载荷形态变化。
         match build_create_spawn_spec(None, "/tmp/p", "opencode") {
             SpawnSpec::Windows { args, .. } => {
-                assert_eq!(args, vec!["cmd", "/k", "opencode --standalone"]);
+                assert_eq!(args, vec!["cmd", "/k", "opencode", "--standalone"]);
             }
             _ => panic!("conhost 分支"),
         }

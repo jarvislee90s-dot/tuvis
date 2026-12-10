@@ -24,6 +24,14 @@ type Routes = {
   verify?: unknown;
   pending?: unknown[];
   capabilities?: Record<string, unknown>;
+  /** 首次 /view 延迟落地（模拟恢复挂载首帧绑定尚未确认的窗口）。 */
+  viewGate?: Promise<Response> | null;
+  /** /verify 延迟回包（模拟绑定落地后才返回的迟到核对）。 */
+  verifyGate?: Promise<Response> | null;
+  /** 依次返回的绑定序列（消费一个少一个；用尽后回落到 binding）。 */
+  bindingSequence?: string[];
+  /** 依次返回的 routeVersion 序列（消费一个少一个；用尽后回落到 1）。 */
+  routeVersionSequence?: number[];
 };
 
 function installServer(routes: Routes) {
@@ -33,13 +41,23 @@ function installServer(routes: Routes) {
     vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = String(input);
       if (init?.method === "POST" && url.endsWith("/verify")) {
+        if (routes.verifyGate) return routes.verifyGate;
         return json(routes.verify ?? { actionId: "x", state: "confirmed" });
       }
       if (init?.method === "POST") throw new Error(`Unexpected write: ${url}`);
-      if (url.includes("/opencode/view"))
+      if (url.includes("/opencode/view")) {
+        if (routes.viewGate) return routes.viewGate;
+        const nextBinding = routes.bindingSequence?.length
+          ? routes.bindingSequence.shift()!
+          : binding;
+        const nextRouteVersion = routes.routeVersionSequence?.length
+          ? routes.routeVersionSequence.shift()!
+          : 1;
         return json({
           sessionId: session,
-          bindingToken: binding,
+          bindingToken: nextBinding,
+          revision: 1,
+          routeVersion: nextRouteVersion,
           revision: 1,
           complete: true,
           capabilities: {
@@ -58,6 +76,7 @@ function installServer(routes: Routes) {
           route: "opencode_native",
           routeReasonCode: null,
         });
+      }
       if (url.includes("/opencode/agents")) return json({ current: "build", options: [] });
       if (url.includes("/opencode/outbox"))
         return json({ sessionId: session, revision: 0, paused: false, items: [] });
@@ -173,6 +192,180 @@ describe("「核对结果」一次性反馈", () => {
     fireEvent.click(screen.getByTestId("native-action-dismiss-all"));
     expect(screen.queryByTestId("native-action-anchor")).toBeNull();
     expect(screen.queryByTestId("native-unresolved-actions")).toBeNull();
+  });
+
+  // 独立复审：稳定态「原因被丢」的候选根因 = 核对在首次 /view 确认绑定之前发起，
+  // 迟到结果被绑定代际闸丢弃。本用例在绑定落地前点核对，断言未确认原因必须保留、
+  // 只发一次 /verify、零重投。若真因不是该时序，本用例保持绿且不改弱原断言。
+  it("首次 /view 绑定落地前进核对：原因保留、只发一次 /verify、零重投", async () => {
+    addActionAnchor(session, { actionId: "act_early", kind: "answer", targetId: "frm_early" });
+    let releaseView!: (response: Response) => void;
+    const viewGate = new Promise<Response>((resolve) => {
+      releaseView = resolve;
+    });
+    let releaseVerify!: (response: Response) => void;
+    const verifyGate = new Promise<Response>((resolve) => {
+      releaseVerify = resolve;
+    });
+    installServer({
+      viewGate,
+      verifyGate,
+      verify: { actionId: "act_early", state: "unconfirmed", reasonCode: "write_refused" },
+    });
+    render(<OpenCodeNativePanel sessionId={session} />);
+    // 绑定未落地：锚行来自本机存储，核对入口必须已可点。
+    await screen.findByTestId("native-action-anchor");
+    expect(verifyPostCount()).toBe(0);
+    fireEvent.click(screen.getByTestId("native-action-verify"));
+    await waitFor(() => expect(verifyPostCount()).toBe(1));
+
+    // 绑定随后落地：迟到核对结果要么已落地，要么按代际丢弃后仍保留原因。
+    releaseView(
+      json({
+        sessionId: session,
+        bindingToken: binding,
+        revision: 1,
+        complete: true,
+        capabilities: {
+          send: { allowed: true, evidence: "prompt", reasonCode: null },
+          permission_once: { allowed: true, evidence: "once", reasonCode: null },
+          permission_always: { allowed: true, evidence: "always", reasonCode: null },
+          permission_reject: { allowed: true, evidence: "reject", reasonCode: null },
+        },
+        readCapabilities: { readActionList: true },
+        messages: [],
+        pending: [],
+        inbox: [],
+        runtimeState: "ready",
+        files: {},
+        route: "opencode_native",
+        routeReasonCode: null,
+      })
+    );
+    // 绑定随后落地。此处只能等待「首个 /view 已绑定就绪」这一可观察事实
+    // （data-route 由 unclaimed 翻为 opencode_native），不能等待未确认回执——
+    // verify 回包此时仍被 verifyGate 扣着。
+    await waitFor(() =>
+      expect(screen.getByTestId("opencode-native-panel")).toHaveAttribute(
+        "data-route",
+        "opencode_native"
+      )
+    );
+    // 首绑就绪时：核对尚未回包 → 不允许出现任何核对结果 note；锚必须仍在；POST 仍一次。
+    expect(screen.queryByTestId("native-action-verify-note")).toBeNull();
+    expect(screen.getByTestId("native-action-anchor")).toBeTruthy();
+    expect(verifyPostCount()).toBe(1);
+
+    // 绑定落地后才放行 /verify 回包（真实迟到形态）。
+    releaseVerify(
+      json({ actionId: "act_early", state: "unconfirmed", reasonCode: "write_refused" })
+    );
+    const late = await screen.findByTestId("native-action-verify-unconfirmed");
+    expect(late.textContent).toBe(
+      i18n.t("mobile.openCodeNative.unresolvedActions.reason.writeRefused")
+    );
+    expect(verifyPostCount()).toBe(1);
+
+    // 重挂：锚仍在、原因语义仍可重新核对；只读核对不得因重挂自动重投。
+    cleanup();
+    render(<OpenCodeNativePanel sessionId={session} />);
+    expect(await screen.findByTestId("native-action-anchor")).toBeTruthy();
+    expect(verifyPostCount()).toBe(1);
+    expect(
+      vi.mocked(globalThis.fetch).mock.calls.filter(([, init]) => init?.method === "POST")
+    ).toHaveLength(1);
+  });
+
+  // 首绑采纳例外只允许跨过「一次」null→绑定。真实换绑（绑定期内 routeVersion/绑定再变）
+  // 不得被该例外放行——此处构造「核对在途时发生第二次绑定变化」，断言迟到结果被丢弃。
+  it("换绑在途时迟到核对不得借首绑例外落地（原因不显示）", async () => {
+    addActionAnchor(session, { actionId: "act_rebind", kind: "answer", targetId: "frm_rebind" });
+    // /view 依次给：首绑 A、换绑 B。routeVersion 同步前移，逼近真实换代形态。
+    installServer({
+      bindingSequence: ["bind-first", "bind-rebound"],
+      routeVersionSequence: [1, 2],
+      verify: { actionId: "act_rebind", state: "unconfirmed", reasonCode: "write_refused" },
+    });
+    render(<OpenCodeNativePanel sessionId={session} />);
+    await screen.findByTestId("native-action-anchor");
+    await waitFor(() =>
+      expect(screen.getByTestId("opencode-native-panel")).toHaveAttribute(
+        "data-route",
+        "opencode_native"
+      )
+    );
+
+    // 用 SSE 修订信号触发第二次 /view（换绑），让绑定代际在核对在途时前进两段。
+    let releaseVerify!: (response: Response) => void;
+    const verifyGate = new Promise<Response>((resolve) => {
+      releaseVerify = resolve;
+    });
+    // 记录每次 /view 携带的 expected-binding 头（诊断用）；真正的「第二次绑定已被
+    // 采纳」证据在 SSE 重订阅 URL 上——effect 依赖 binding，采纳必然新开连接。
+    const expectedBindings: string[] = [];
+    vi.mocked(globalThis.fetch).mockImplementation(async (input, init) => {
+      const url = String(input);
+      if (init?.method === "POST" && url.endsWith("/verify")) return verifyGate;
+      if (init?.method === "POST") throw new Error(`Unexpected write: ${url}`);
+      if (url.includes("/opencode/view")) {
+        const headers = (init?.headers ?? {}) as Record<string, string>;
+        expectedBindings.push(headers["X-OpenCode-Expected-Binding"] ?? "");
+        const nextBinding =
+          vi
+            .mocked(globalThis.fetch)
+            .mock.calls.filter(([u]) => String(u).includes("/opencode/view")).length > 1
+            ? "bind-rebound"
+            : "bind-first";
+        return json({
+          sessionId: session,
+          bindingToken: nextBinding,
+          revision: 2,
+          routeVersion: nextBinding === "bind-rebound" ? 2 : 1,
+          complete: true,
+          capabilities: {
+            send: { allowed: true, evidence: "prompt", reasonCode: null },
+            permission_once: { allowed: true, evidence: "once", reasonCode: null },
+            permission_always: { allowed: true, evidence: "always", reasonCode: null },
+            permission_reject: { allowed: true, evidence: "reject", reasonCode: null },
+          },
+          readCapabilities: { readActionList: true },
+          messages: [],
+          pending: [],
+          inbox: [],
+          runtimeState: "ready",
+          files: {},
+          route: "opencode_native",
+          routeReasonCode: null,
+        });
+      }
+      return json({});
+    });
+    fireEvent.click(screen.getByTestId("native-action-verify"));
+    await waitFor(() => expect(verifyPostCount()).toBe(1));
+
+    // 触发换绑：SSE revision 前移 → hook 用旧绑定重拉，发现绑定已变 → 清绑定重拉 →
+    // 采纳 bind-rebound。采用后 SSE effect 以新绑定重订阅（URL 带 expected_binding_token），
+    // 这是「第二次绑定确实生效、代际链多段前进」的可观察证据；若无此断言，本用例可能
+    // 因从未换代而空转通过，不能构成对首绑例外的守卫。
+    const es = MockEventSource.latest();
+    act(() => es.emit("revision", 2));
+    await waitFor(() =>
+      expect(MockEventSource.instances.some((s) => s.url.includes("bind-rebound"))).toBe(true)
+    );
+    expect(
+      vi.mocked(globalThis.fetch).mock.calls.filter(([u]) => String(u).includes("/opencode/view"))
+        .length
+    ).toBeGreaterThan(1);
+
+    releaseVerify(
+      json({ actionId: "act_rebind", state: "unconfirmed", reasonCode: "write_refused" })
+    );
+    // 迟到结果不得借首绑例外落地：不显示原因 note。
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 50));
+    });
+    expect(screen.queryByTestId("native-action-verify-unconfirmed")).toBeNull();
+    expect(verifyPostCount()).toBe(1);
   });
 
   it("未收录原因码用通用句，不上屏机器串", async () => {
