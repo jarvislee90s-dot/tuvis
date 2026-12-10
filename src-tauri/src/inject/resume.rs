@@ -3744,11 +3744,26 @@ mod tests {
     // / 假 PATH 串 / 显式 env 值参数），零接触真实 ~/.opencode 与真实 PATH。
 
     /// 写测试桩脚本（unix: sh 脚本 + 0o755；windows: .cmd）。返回其绝对路径串。
+    ///
+    /// **必须显式落盘并关闭写句柄后才能 exec**：`std::fs::write` 打开的写描述符
+    /// 若被并行测试 fork 出来的子进程继承，紧接着 `execve` 同一文件会返回
+    /// ETXTBSY（Text file busy）。这里用 `OpenOptions` 限定作用域、写后
+    /// `sync_all`，确保 exec 前写句柄已确定关闭。
     #[cfg(unix)]
     fn write_exec_stub(dir: &std::path::Path, rel: &str, body: &str) -> String {
+        use std::io::Write as _;
         let p = dir.join(rel);
         std::fs::create_dir_all(p.parent().unwrap()).unwrap();
-        std::fs::write(&p, body).unwrap();
+        {
+            let mut file = std::fs::OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(true)
+                .open(&p)
+                .unwrap();
+            file.write_all(body.as_bytes()).unwrap();
+            file.sync_all().unwrap();
+        }
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
         p.to_string_lossy().to_string()
