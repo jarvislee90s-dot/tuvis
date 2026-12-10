@@ -1,6 +1,6 @@
 {
   "$comment": "能力矩阵唯一维护源。中英 README 由 pnpm sync:capabilities 生成；官网按同名应用 tag 同步此文件。支持状态、名称、备注和单元格说明只在此修改。",
-  "updated": "2026-11-24",
+  "updated": "2026-12-10",
   "legend": {
     "yes": "✅ 支持",
     "partial": "◐ 部分",
@@ -155,21 +155,21 @@
           }
         },
         {
-          "name": "手机 · 发消息（注入）",
-          "nameEn": "Mobile · message injection",
-          "key": "inject",
+          "name": "手机 · 发消息与远程操控",
+          "nameEn": "Mobile · sending & remote control",
+          "key": "send",
           "support": {
-            "claude": "experimental",
-            "codex": "experimental",
-            "opencode": "experimental",
-            "openclaw": "no",
-            "kimi": "experimental",
+            "claude": "yes",
+            "codex": "yes",
+            "opencode": "yes",
+            "kimi": "yes",
             "workbuddy": "no",
             "zcode": "yes",
-            "dsh": "no"
+            "dsh": "yes",
+            "openclaw": "no"
           },
-          "note": "四家试验性：OpenClaw/WorkBuddy 黑盒无外部写通道。dsh 不走终端按键注入，另经 Desktop 通道（受实例/授权/契约门控）；ZCode 走官方桥接（见下行），非终端注入",
-          "noteEn": "Experimental for four CLI tools. OpenClaw and WorkBuddy have no external write channel. dsh does not use terminal keystroke injection; it uses the Desktop channel, gated by instance, authorization and contract. ZCode rides the official bridge (see next row), not terminal injection."
+          "note": "一行代表「手机端能对会话发消息并控制」。**接入方式各工具不同，不单列**：Claude Code / Codex CLI / Kimi Code 走终端注入（试验性），Codex APP 走 Desktop IPC（按操作契约逐项开放），OpenCode 走官方原生通道（macOS 全量；Windows 为已登记 OpenCode v2.4.3 托管服务的逐操作准入，显式 `--server` 只读），ZCode 走官方桥接，dsh 走原生通道。OpenClaw / WorkBuddy 为黑盒形态，无外部写通道，只能看板监控。各工具具体可做什么以界面实际显示为准。",
+          "noteEn": "One row means \"the phone can send messages to a session and control it\". **Access methods differ per tool and are not split into rows**: Claude Code / Codex CLI / Kimi Code use terminal injection (experimental); Codex APP uses Desktop IPC, opened per operation against its contract; OpenCode uses the official native channel (complete on macOS; per-operation admission for the registered OpenCode v2.4.3 managed service on Windows, with explicit `--server` read-only); ZCode uses the official bridge; dsh uses native controls. OpenClaw / WorkBuddy are black-box builds with no external write channel and remain monitor-only. What each tool can actually do is whatever the UI shows."
         },
         {
           "name": "手机 · 新建会话",
@@ -178,13 +178,15 @@
           "support": {
             "claude": "experimental",
             "codex": "experimental",
-            "opencode": "experimental",
+            "opencode": "yes",
             "openclaw": "no",
             "kimi": "experimental",
             "workbuddy": "no",
             "zcode": "no",
             "dsh": "no"
-          }
+          },
+          "note": "Claude Code / Codex CLI / Kimi Code 为试验性终端起窗；OpenCode 两平台均可（macOS 原生创建，Windows 受控直起 + 同代窗口核验，桌面程序入口由设置里的「程序定位」决定）。",
+          "noteEn": "Claude Code / Codex CLI / Kimi Code use experimental terminal launches. OpenCode works on both platforms (native creation on macOS; managed launch with same-generation window verification on Windows), using the program entry resolved in desktop Settings."
         },
         {
           "name": "Token 用量采集",
@@ -217,74 +219,6 @@
           },
           "note": "dsh 的 Windows 实现已就位（句柄锚定 + 拒绝重解析点），但**无运行证据**，暂按部分支持申报",
           "noteEn": "the dsh Windows implementation is in place (handle-anchored, reparse points refused) but has no runtime evidence, so it is reported as partial"
-        },
-        {
-          "name": "Codex APP 会话远程控制（Desktop IPC）",
-          "nameEn": "Codex APP remote control (Desktop IPC)",
-          "key": "codex_app_control",
-          "support": {
-            "claude": "no",
-            "codex": "experimental",
-            "opencode": "no",
-            "kimi": "no",
-            "workbuddy": "no",
-            "zcode": "no",
-            "dsh": "no",
-            "openclaw": "no"
-          },
-          "note": "实验性，按当前桌面版本逐项适配。支持消息与队列、审批、即时与异步答题。符合条件时支持运行中作答、异步单题跳过与恢复，并可在 Windows 尝试关闭关联的桌面卡。详情见移动端远程手册。",
-          "noteEn": "Experimental and verified per operation for the current desktop build. Includes messages and queues, approvals, blocking questions, and async answers. Eligible sessions can answer while running, skip and restore single-question groups, and attempt to close the paired desktop card on Windows. See the mobile remote manual for details."
-        },
-        {
-          "name": "ZCode 会话远程控制（官方桥接）",
-          "nameEn": "ZCode remote control (official bridge)",
-          "key": "zcode_official_control",
-          "support": {
-            "claude": "no",
-            "codex": "no",
-            "opencode": "no",
-            "kimi": "no",
-            "workbuddy": "no",
-            "zcode": "yes",
-            "dsh": "no",
-            "openclaw": "no"
-          },
-          "note": "**0.6.5 重磅：ZCode 全面功能接入**。ZCode 桌面端经官方桥接（单条 relay，BigModel OAuth）把 workspace / 会话投影到看板，手机端可：发送消息（含运行中排队）、应答阻塞问答（单选/多选/自由文本）、批准命令与文件、计划审批（批准或反馈修改意见）、定向打断、切换供应商/模型/思维档位（显式确认修改）、切换协作模式（计划/自动编辑/变更前确认/完全访问）、本地待发队列（入队/插队/再编辑/撤回/继续）。控制走动作账本 + actionId 幂等，按宿主 build 证据逐项开闸（能力 key 随 build/协议变化自动失效重算），账号 JWT 只在系统凭据保险箱与受控内存。**Windows 实机验证**（3.17.2.9661：发送/问答/打断/模型档位/协作模式全通过，队列在 Windows 3.17.2 亦有实机链路）；ZAI 通道仅源码与模拟证据，暂不开放授权。",
-          "noteEn": "**0.6.5 flagship: ZCode full feature integration**. The ZCode desktop app projects its workspace and sessions onto the board over the official bridge (single relay, BigModel OAuth); from the phone you can send messages (queued while a turn runs), answer blocking Q&A (single/multi-select, free text), approve commands and files, review plans (approve or send change feedback), interrupt a running turn, switch provider/model/thinking level (explicit apply), switch collaboration modes (Plan / Auto edit / Confirm-before-changes / Full access), and manage the local outbox (enqueue, prioritise, edit, retract, resume). Control runs on an action ledger with idempotent actionIds, gated per host build evidence (capability keys auto-invalidate on build/protocol changes), and the account JWT lives only in the system credential vault and controlled memory. **Verified on Windows** (3.17.2.9661: send / Q&A / interrupt / model & level / collaboration mode all pass; the outbox is also exercised against Windows 3.17.2). The ZAI channel has source-and-simulation evidence only; authorisation stays closed for now."
-        },
-        {
-          "key": "dsh_native_control",
-          "name": "手机 · DSH 原生操控",
-          "nameEn": "Mobile · DSH native controls",
-          "support": {
-            "claude": "no",
-            "codex": "no",
-            "opencode": "no",
-            "openclaw": "no",
-            "kimi": "no",
-            "workbuddy": "no",
-            "zcode": "no",
-            "dsh": "partial"
-          },
-          "note": "发送文本与附件、停止、整组答题和会话设置。macOS Desktop 有隔离实测，其他组合按宿主能力开放。",
-          "noteEn": "Send text and attachments, stop turns, answer question groups, and change session settings. Isolated macOS Desktop evidence is available. Other combinations depend on host capabilities."
-        },
-        {
-          "key": "opencode_native_control",
-          "name": "手机 · OpenCode 原生操控",
-          "nameEn": "Mobile · OpenCode native controls",
-          "support": {
-            "claude": "no",
-            "codex": "no",
-            "opencode": "partial",
-            "openclaw": "no",
-            "kimi": "no",
-            "workbuddy": "no",
-            "zcode": "no",
-            "dsh": "no"
-          },
-          "note": "macOS 支持官方原生路径，Windows 尚未接入原生写入。",
-          "noteEn": "The official native route is available on macOS. Native writes are unavailable on Windows."
         },
         {
           "name": "手机 · DSH 控制台",
@@ -387,16 +321,68 @@
         "zh": "插件",
         "en": "plugin"
       }
+    },
+    "send": {
+      "claude": {
+        "zh": "终端注入（试验性）",
+        "en": "terminal injection (experimental)"
+      },
+      "codex": {
+        "zh": "CLI 终端注入 / APP 桌面 IPC",
+        "en": "CLI terminal injection / APP Desktop IPC"
+      },
+      "opencode": {
+        "zh": "原生通道 · Windows 逐操作",
+        "en": "native · per-operation on Windows"
+      },
+      "kimi": {
+        "zh": "终端注入（试验性）",
+        "en": "terminal injection (experimental)"
+      },
+      "zcode": {
+        "zh": "官方桥接",
+        "en": "official bridge"
+      },
+      "dsh": {
+        "zh": "原生通道",
+        "en": "native channel"
+      }
+    },
+    "newsession": {
+      "claude": {
+        "zh": "试验性",
+        "en": "experimental"
+      },
+      "codex": {
+        "zh": "试验性",
+        "en": "experimental"
+      },
+      "opencode": {
+        "zh": "macOS 原生 / Windows 受控直起",
+        "en": "native on macOS / managed launch on Windows"
+      },
+      "kimi": {
+        "zh": "试验性",
+        "en": "experimental"
+      }
     }
   },
   "notes": {
     "codex": {
-      "zh": "Codex 列同时涵盖 CLI 与 APP；桌面 APP 的远程控制见独立行，按操作契约证据开放。Windows 26.1103.3517.0 已验证空闲异步答题双向同步。",
-      "en": "The Codex column covers both CLI and APP; Desktop APP control has its own row and is gated per operation by contract evidence. Bidirectional idle async answers are verified on Windows 26.1103.3517.0."
+      "zh": "Codex 列同时涵盖 CLI 与 APP：CLI 走终端注入，APP 走 Desktop IPC 并按操作契约逐项开放，两者不再单列。Windows 26.1103.3517.0 已验证空闲异步答题双向同步。",
+      "en": "The Codex column covers both CLI and APP: the CLI uses terminal injection, the APP uses Desktop IPC opened per operation against its contract, and they are no longer split into rows. Bidirectional idle async answers are verified on Windows 26.1103.3517.0."
     },
     "dshPlatform": {
       "zh": "DSH 0.6.8 新增原生操控和官方控制台。macOS Desktop 已有隔离宿主发送和设置回读证据，子 Agent 提供只读列表与详情。Windows 原生运行待验证，Windows Web 实例归属尚未实现，macOS Web 写入及四渠道真实控制台往返仍待复验。DSH 通过原生通道发送，终端注入不适用。",
       "en": "Tuvis 0.6.8 adds DSH native controls and the official console. Isolated macOS Desktop tests verified sending and settings readback, and macOS offers read-only subagent lists and details. Native behavior on Windows remains unverified, Windows Web instance attribution is unavailable, and macOS Web writes and real console round trips across all four channels await validation. DSH uses its native channel for sending."
+    },
+    "access": {
+      "zh": "「手机 · 发消息与远程操控」一行代表「手机能对会话发消息并控制」，接入方式按工具不同：Claude Code / Codex CLI / Kimi Code 为终端注入，OpenCode 为官方原生通道，ZCode 为官方桥接，dsh 为原生通道，Codex APP 为 Desktop IPC。各工具实际可做的操作以界面为准，未取得证据的操作保持关闭。",
+      "en": "The \"Mobile · sending & remote control\" row means the phone can send messages to a session and control it; how it connects differs per tool: terminal injection for Claude Code / Codex CLI / Kimi Code, the official native channel for OpenCode, the official bridge for ZCode, native controls for dsh, and Desktop IPC for the Codex APP. What each tool can actually do is whatever the UI exposes; operations without evidence stay closed."
+    },
+    "opencodePlatform": {
+      "zh": "OpenCode 0.6.9 起 Windows 接入原生读取与逐操作写准入：仅对已登记 OpenCode v2.4.3 托管服务（普通 `opencode` 启动形态）生效，显式 `--server` 形态只读。Windows 历史恢复与部分操作仍属源码行为，尚待现场验收。",
+      "en": "Starting with 0.6.9, Windows has native reads and per-operation write admission for OpenCode: this covers the registered OpenCode v2.4.3 managed service launched as a plain `opencode` TUI; explicit `--server` forms stay read-only. Windows history restore and some operations are source-level behavior awaiting on-device acceptance."
     }
   }
 }
