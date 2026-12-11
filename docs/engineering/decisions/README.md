@@ -17,3 +17,4 @@
 - [grouped-answering.md](grouped-answering.md)：同组多题、提交、恢复与答案模式。
 - [card-ui.md](card-ui.md)：停靠、审批/问答配色、历史与选中态。
 - [queue-pause.md](queue-pause.md)：打断后的持久暂停、恢复与提示。
+- [2026-12-12-remote-web-claude-merge-rulings.md](2026-12-12-remote-web-claude-merge-rulings.md)：远程 Web 与 Claude/macOS 合入 main 的产品级裁决（通道归属、写路径基座、前端底座、守卫范围、外观归属、白名单契约、D23→D24）。
