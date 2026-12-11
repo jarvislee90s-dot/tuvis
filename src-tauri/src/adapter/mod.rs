@@ -186,6 +186,22 @@ fn apply_hook_event_to_session(
     session.flap_from_subagent_activity = session.active_subagent_count > 0
         && is_post_tool_use_family(&event.event)
         && now_ts - event.ts < SUBAGENT_FLAP_TAG_TTL_SECS;
+    if session.agent_type == AgentType::Claude
+        && session.turn_termination == crate::session::TurnTermination::Aborted
+    {
+        grace.remove(&session.pid);
+        if matches!(event.event.as_str(), "Stop" | "stop") {
+            // 已有原生用户中断，Stop 不得把空输入区重新挂入黄灯 grace。
+            return HookMarkAction::Clear;
+        }
+        if !matches!(event.event.as_str(), "SessionEnd" | "sessionEnd")
+            && chrono::DateTime::parse_from_rfc3339(&session.last_activity_at)
+                .is_ok_and(|ended| event.ts < ended.timestamp())
+        {
+            // 只排除可确认早于中断的事件；同秒证据没有足够精度推翻新的等待提示。
+            return HookMarkAction::None;
+        }
+    }
     // T8+T1：AskUserQuestion 专属分支（先于 match——通用 PreToolUse 映射产
     // Processing 会覆盖问题等待态；清除族（PostToolUse/Stop/UserPromptSubmit/…）
     // 对该会话照常返回 Clear，状态链据此同时清两类标记）。
@@ -271,7 +287,11 @@ fn apply_hook_event_to_session(
             // `Interrupt` = 回合被用户中断（不是完成）；`PostToolUse*` / `PermissionResult`
             // 是回合**内**事件——两者都必须把证据清回 `Unknown`，否则上一轮 `Stop`
             // 留下的 `Completed` 会为这一轮的自动接力背书。
-            session.turn_termination = crate::session::TurnTermination::Unknown;
+            if session.agent_type != AgentType::Claude
+                || session.turn_termination != crate::session::TurnTermination::Aborted
+            {
+                session.turn_termination = crate::session::TurnTermination::Unknown;
+            }
             HookMarkAction::Clear
         }
         // SessionEnd：会话终结=等待终结 → 清标记（F5②）；状态映射维持 Finished。
@@ -5012,6 +5032,71 @@ mod tests {
                 "{tool:?} 的 Stop 不产生完成证据（保持 Unknown）"
             );
         }
+    }
+
+    /// 2026-12-09 跨层回归：解析器对「工具调用被用户中断」序列给出的 `Aborted`
+    /// 必须穿过 adapter 的 hook 合并（Claude `Stop` 紧随其后）仍保持 Aborted——
+    /// Stop 是回合边界的完成来源，但已判定的中止证据不得被洗白成 Completed。
+    #[test]
+    fn parsed_interrupted_tool_use_tail_survives_claude_stop_hook() {
+        use crate::session::TurnTermination;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let jsonl = tmp.path().join("session.jsonl");
+        std::fs::write(
+            &jsonl,
+            concat!(
+                r#"{"sessionId":"sess-int-tooluse-adapter","cwd":"/work/demo","timestamp":"2026-12-09T06:00:00Z","#,
+                r#""type":"assistant","message":{"role":"assistant","content":[{"type":"tool_use","id":"toolu_a","name":"Bash","input":{"command":"true"}}]}}"#,
+                "\n",
+                r#"{"sessionId":"sess-int-tooluse-adapter","cwd":"/work/demo","timestamp":"2026-12-09T06:00:01Z","#,
+                r#""type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_a","is_error":true,"content":"The user doesn't want to proceed with this tool use."}]}}"#,
+                "\n",
+                r#"{"sessionId":"sess-int-tooluse-adapter","cwd":"/work/demo","timestamp":"2026-12-09T06:00:01Z","#,
+                r#""type":"user","message":{"role":"user","content":"[Request interrupted by user for tool use]"}}"#,
+                "\n",
+                r#"{"sessionId":"sess-int-tooluse-adapter","cwd":"/work/demo","timestamp":"2026-12-09T06:00:02Z","#,
+                r#""type":"system","subtype":"stop_hook_summary","hookCount":0,"hookInfos":[],"preventedContinuation":false}"#,
+                "\n"
+            ),
+        )
+        .unwrap();
+        let proc = AgentProcess {
+            pid: 4242,
+            cpu_usage: 0.0,
+            cwd: Some(std::path::PathBuf::from("/work/demo")),
+            exe: None,
+            form: ProcessForm::Cli,
+        };
+        let mut session =
+            crate::monitor::claude_parser::parse_claude_jsonl_for_test(&jsonl, "/work/demo", &proc)
+                .expect("应解析出会话");
+        assert_eq!(
+            session.turn_termination,
+            TurnTermination::Aborted,
+            "前置：解析器把工具中断序列判为 Aborted（本用例锁跨层保持）"
+        );
+
+        let now = 10_000;
+        let mut grace = HashMap::new();
+        apply_hook_event_to_session(&mut session, &hook_ev("Stop", now), &mut grace, now);
+        assert_eq!(
+            session.turn_termination,
+            TurnTermination::Aborted,
+            "Claude Stop 不得把已判定的工具中断洗成 Completed（后续会自动接力误派）"
+        );
+        let trailing = chrono::DateTime::parse_from_rfc3339(&session.last_activity_at)
+            .unwrap()
+            .timestamp()
+            + 1;
+        apply_hook_event_to_session(
+            &mut session,
+            &hook_ev("PostToolUseFailure", trailing),
+            &mut grace,
+            trailing,
+        );
+        assert_eq!(session.turn_termination, TurnTermination::Aborted);
+        assert_eq!(session.status, SessionStatus::Idle);
     }
 
     /// F3① 反向锁补：Stop 的 grace 语义单独锁（保留记录=供过期判定，非清理缺陷）

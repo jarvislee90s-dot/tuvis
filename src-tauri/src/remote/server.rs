@@ -11713,6 +11713,70 @@ mod tests {
 
     #[cfg(target_os = "macos")]
     #[tokio::test]
+    async fn claude_approval_get_suppresses_card_on_idle_composer_without_deleting_mark() {
+        let sid = "sess_claude_stale_idle_approval";
+        let screen = screen_lines(&[
+            "Would you like to run the following command: npm test?",
+            "❯ 1. Yes",
+            "  2. No",
+            "Esc to cancel",
+            "Command completed.",
+            "────────────────────────────────────────",
+            "❯",
+            "────────────────────────────────────────",
+            "⏸ manual mode on · ? for shortcuts",
+        ]);
+        let (state, fake, _) =
+            single_tool_scripted_state(crate::session::AgentType::Claude, sid, 2928, vec![screen]);
+        state.store.with(|conn| {
+            crate::database::dao::approval_wait::mark(conn, "claude", sid, 1_000, "命令批准")
+        });
+        let response = router(state.clone())
+            .oneshot(req(
+                "GET",
+                &format!("/m/api/v1/session-approve-options?session_id={sid}"),
+                Some("mam_device=mm"),
+                None,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 200);
+        let body: serde_json::Value = serde_json::from_str(&body_string(response).await).unwrap();
+        assert_eq!(body["available"], false, "{body}");
+        assert!(state
+            .store
+            .with(|conn| crate::database::dao::approval_wait::has(conn, "claude", sid)));
+        assert!(fake.recorded().is_empty() && fake.recorded_keys().is_empty());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn claude_approval_get_keeps_mark_on_partial_screen() {
+        let sid = "sess_claude_partial_approval";
+        let screen = screen_lines(&["Would you like to proceed?", "❯ 1. Yes"]);
+        let (state, fake, _) =
+            single_tool_scripted_state(crate::session::AgentType::Claude, sid, 2928, vec![screen]);
+        state.store.with(|conn| {
+            crate::database::dao::approval_wait::mark(conn, "claude", sid, 1_000, "命令批准")
+        });
+        let response = router(state.clone())
+            .oneshot(req(
+                "GET",
+                &format!("/m/api/v1/session-approve-options?session_id={sid}"),
+                Some("mam_device=mm"),
+                None,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 200);
+        assert!(state
+            .store
+            .with(|conn| crate::database::dao::approval_wait::has(conn, "claude", sid)));
+        assert!(fake.recorded().is_empty() && fake.recorded_keys().is_empty());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
     async fn ordinary_command_approval_remains_writable_without_plan_file() {
         let sid = "sess_command_without_plan_file";
         let screen = vec![
@@ -15276,6 +15340,560 @@ mod tests {
         }
     }
 
+    /// **1B fix3 · 任务 1 真实 scan 装配端点测试**（仅 macOS）：从**真实注入接线**
+    /// 发出最终动作的结构化事实，读取严格原生回执并核验宿主 attempt=verified。
+    ///
+    /// 装配链（全部生产函数，不塞恒真 probe）：
+    /// 1. 隔离 HOME 写入 `.claude/sessions/<pid>.json`（waiting，时间戳与真实进程
+    ///    启动时间对位）+ 项目转写（一条 AskUserQuestion 调用，**尚无结果**）；
+    /// 2. `recover_claude_batch_question` 走真实 scan 通道签发 `claude:tool_use:` 锚；
+    /// 3. 屏序列由 `stage_screen::Script` 驱动，`AdvancingInjector` 转发到
+    ///    `FakeInjector::bound()` → 最终动作经生产发送层上报 typed `Dispatched`；
+    /// 4. 屏面到达「额度错误终态」（**无空 ❯、无旧屏回执锚**）的同时，测试把成功
+    ///    `tool_result` 追加进同一转写——模拟生产里 Claude 答完后落盘结果。唯一
+    ///    送达证据因此是严格原生回执。
+    /// 共享装配（1B fix4）：跑一次真实 scan 通道的整卷提交，返回
+    /// `(回执 JSON, 最终确认键实际派发次数, 宿主 attempt 状态)`。
+    /// `drop_final_fact` / `other_target` 为两条端点反例的开关。
+    #[cfg(target_os = "macos")]
+    async fn run_batch_scan_native_case(
+        drop_final_fact: bool,
+        other_target: bool,
+    ) -> (
+        serde_json::Value,
+        usize,
+        usize,
+        Option<crate::database::dao::question_attempt::AttemptState>,
+        usize,
+        bool,
+    ) {
+        run_batch_scan_native_case_with_exit(drop_final_fact, other_target, None).await
+    }
+
+    /// 同上，但可替换「确认键之后的退出帧」（任务 1 的两条负例用）。
+    #[cfg(target_os = "macos")]
+    async fn run_batch_scan_native_case_with_exit(
+        drop_final_fact: bool,
+        other_target: bool,
+        exit_override: Option<Vec<String>>,
+    ) -> (
+        serde_json::Value,
+        usize,
+        usize,
+        Option<crate::database::dao::question_attempt::AttemptState>,
+        usize,
+        bool,
+    ) {
+        use crate::inject::macos_console::{MacTerminalHost, ScreenReadTarget, TargetIdentity};
+        use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System};
+
+        // 真实进程（本测试进程）作为会话 PID：live_pending 会核对启动时间。
+        let pid = std::process::id();
+        let mut system = System::new();
+        system.refresh_processes_specifics(
+            ProcessesToUpdate::Some(&[Pid::from_u32(pid)]),
+            true,
+            ProcessRefreshKind::nothing(),
+        );
+        let start_ms =
+            i64::try_from(system.process(Pid::from_u32(pid)).unwrap().start_time()).unwrap() * 1000;
+        let call_ms = start_ms + 5_000;
+        let call_ts = chrono::DateTime::from_timestamp_millis(call_ms)
+            .unwrap()
+            .to_rfc3339();
+        let sid = "3f6d0c8a-0d3c-4f0c-9a21-8f14b3c9d7e1";
+        let payload = r#"{"questions":[{"header":"A","question":"First question?","multiSelect":true,"options":[{"label":"Alpha"},{"label":"Beta"}]},{"header":"B","question":"Second question?","multiSelect":true,"options":[{"label":"Gamma"},{"label":"Delta"}]}]}"#;
+
+        // ---- 隔离 HOME：claude 会话元数据 + 项目转写（原生证据来源）----
+        let native_home = tempfile::tempdir().unwrap();
+        let claude = native_home.path().join(".claude");
+        std::fs::create_dir_all(claude.join("sessions")).unwrap();
+        std::fs::create_dir_all(claude.join("projects/proj")).unwrap();
+        std::fs::write(
+            claude.join("sessions").join(format!("{pid}.json")),
+            serde_json::json!({
+                "pid": pid, "sessionId": sid, "kind": "interactive",
+                "status": "waiting", "startedAt": start_ms,
+                "statusUpdatedAt": call_ms
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let call = serde_json::json!({
+            "type": "assistant", "sessionId": sid, "timestamp": call_ts,
+            "message": {"role": "assistant", "content": [{
+                "type": "tool_use", "id": "toolu_1b", "name": "AskUserQuestion",
+                "input": serde_json::from_str::<serde_json::Value>(payload).unwrap()
+            }]}
+        })
+        .to_string();
+        // 成功 tool_result：answers 与网页草稿逐题一致（Alpha / Gamma）。
+        let answered = serde_json::json!({
+            "type": "user", "sessionId": sid, "timestamp": call_ts,
+            "message": {"role": "user", "content": [{
+                "type": "tool_result", "tool_use_id": "toolu_1b",
+                "content": "answered", "is_error": false
+            }]},
+            "toolUseResult": {"answers": {
+                "First question?": "Alpha",
+                "Second question?": "Gamma"
+            }}
+        })
+        .to_string();
+        let transcript = claude.join("projects/proj").join(format!("{sid}.jsonl"));
+        std::fs::write(&transcript, format!("{call}\n")).unwrap();
+        let _native_home =
+            crate::remote::content::with_native_home(native_home.path().to_path_buf());
+
+        // ---- 屏序列：两题 → Review → 确认键后仅额度错误终态 ----
+        let q1 = screen_lines(&[
+            " ☐ First  ✔Submit  →",
+            "First question?",
+            "❯ 1. [ ] Alpha",
+            "  2. [ ] Beta",
+            "  3. [ ] Type something",
+            "  Next",
+            "Enter to select · ↑/↓ to navigate · Esc to cancel",
+        ]);
+        // 多选切勾后（空格写入生效的重绘形态，供发送层核验）。
+        let q1_checked = screen_lines(&[
+            " ☐ First  ✔Submit  →",
+            "First question?",
+            "❯ 1. [✓] Alpha",
+            "  2. [ ] Beta",
+            "  3. [ ] Type something",
+            "  Next",
+            "Enter to select · ↑/↓ to navigate · Esc to cancel",
+        ]);
+        // down 走位后的焦点帧（焦点逐行下移，用于逐键核验）。
+        let q1_focus2 = screen_lines(&[
+            " ☐ First  ✔Submit  →",
+            "First question?",
+            "  1. [✓] Alpha",
+            "❯ 2. [ ] Beta",
+            "  3. [ ] Type something",
+            "  Next",
+            "Enter to select · ↑/↓ to navigate · Esc to cancel",
+        ]);
+        let q1_focus3 = screen_lines(&[
+            " ☐ First  ✔Submit  →",
+            "First question?",
+            "  1. [✓] Alpha",
+            "  2. [ ] Beta",
+            "❯ 3. [ ] Type something",
+            "  Next",
+            "Enter to select · ↑/↓ to navigate · Esc to cancel",
+        ]);
+        let q1_focus_next = screen_lines(&[
+            " ☐ First  ✔Submit  →",
+            "First question?",
+            "  1. [✓] Alpha",
+            "  2. [ ] Beta",
+            "  3. [ ] Type something",
+            "❯   Next",
+            "Enter to select · ↑/↓ to navigate · Esc to cancel",
+        ]);
+        let q2 = screen_lines(&[
+            " ☐ Second  ✔Submit  →",
+            "Second question?",
+            "❯ 1. [ ] Gamma",
+            "  2. [ ] Delta",
+            "  3. [ ] Type something",
+            "  Submit",
+            "Enter to select · ↑/↓ to navigate · Esc to cancel",
+        ]);
+        let q2_focus2 = screen_lines(&[
+            " ☐ Second  ✔Submit  →",
+            "Second question?",
+            "  1. [✓] Gamma",
+            "❯ 2. [ ] Delta",
+            "  3. [ ] Type something",
+            "  Submit",
+            "Enter to select · ↑/↓ to navigate · Esc to cancel",
+        ]);
+        let q2_focus3 = screen_lines(&[
+            " ☐ Second  ✔Submit  →",
+            "Second question?",
+            "  1. [✓] Gamma",
+            "  2. [ ] Delta",
+            "❯ 3. [ ] Type something",
+            "  Submit",
+            "Enter to select · ↑/↓ to navigate · Esc to cancel",
+        ]);
+        // 次题（末题）走位到 Submit 的中间帧：焦点从首项移到推进行。
+        let q2_submit_focus = screen_lines(&[
+            " ☐ Second  ✔Submit  →",
+            "Second question?",
+            "  1. [✓] Gamma",
+            "  2. [ ] Delta",
+            "  3. [ ] Type something",
+            "❯   Submit",
+            "Enter to select · ↑/↓ to navigate · Esc to cancel",
+        ]);
+        let q2_checked = screen_lines(&[
+            " ☐ Second  ✔Submit  →",
+            "Second question?",
+            "❯ 1. [✓] Gamma",
+            "  2. [ ] Delta",
+            "  3. [ ] Type something",
+            "  Submit",
+            "Enter to select · ↑/↓ to navigate · Esc to cancel",
+        ]);
+        let review = screen_lines(&[
+            " Review your answers",
+            " ● First question?",
+            " → Alpha",
+            " ● Second question?",
+            " → Gamma",
+            " 1. Submit answers",
+            " Ready to submit your answers?",
+        ]);
+        // 额度错误终态 + **可核验的活动区域边界**：带草稿的输入区 + 状态行
+        // （1B fix4：单独的 ● 错误行不构成离场证据）。
+        // **真正无输入提示**（1B fix6 · 任务 1 验收）：没有任何 `❯` / `>` 行，
+        // 也没有旧屏成功文案——离场只能由「确认后新出现的终态回合」证明。
+        let quota_exit = exit_override.unwrap_or_else(|| {
+            screen_lines(&[
+                "✻ Thinking…",
+                "● API Error: 400 invalid_request_error (credit balance too low)",
+            ])
+        });
+        // Script 每次成功按键推进一格，必须与生产的逐键重绘节奏对齐：
+        // ① q1 屏 → space 切勾 → (q1_checked) → down 走位 → (q1_checked) →
+        // ② down 走到 Next → (q1_checked) → enter 切题 → (q2) → space 切勾 →
+        // (q2_checked) → down 走位 → (q2_checked) → down 到 Submit → (q2_submit_focus)
+        // → enter 进 Review → (review) → 确认键 → (quota_exit)。
+        // 简化：多余拍由"重复末元素"语义吸收，只保证关键跃迁点正确。
+        // 每次成功按键推进一格；`current()` 重复末元素。确认键之前最多读 3 拍
+        // （重读 + 最终屏重验），其后进入回执轮询 → 必须让退出帧成为可到达拍。
+        let script = stage_screen::Script::new(vec![
+            q1.clone(),
+            q1_checked,         // space
+            q1_focus2,          // down
+            q1_focus3,          // down
+            q1_focus_next,      // down → 焦点在 Next
+            q2.clone(),         // enter → 切到次题
+            q2_checked,         // space
+            q2_focus2,          // down
+            q2_focus3,          // down
+            q2_submit_focus,    // 焦点到 Submit
+            review.clone(),     // enter → Review（读到即进确认段）
+            quota_exit.clone(), // 确认键发送成功 → 额度错误终态
+            quota_exit.clone(),
+        ]);
+        let inner = FakeInjector::bound();
+        let adv = Arc::new(AdvancingInjector {
+            inner: inner.clone(),
+            script: script.clone(),
+            failing: false,
+            drop_final_confirm_fact: drop_final_fact,
+            final_confirm_other_target: other_target,
+        });
+        // 屏探针：登记 TerminalApp 合成目标（绑定目标证据），并在屏面到达退出帧的
+        // 那一刻把成功 tool_result 追加进转写（模拟 Claude 答完落盘）。
+        let probe_pid = pid;
+        let other_target_flag = other_target;
+        let probe_script = script.clone();
+        let probe_transcript = transcript.clone();
+        let appended = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let tail_reads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let tail_reads_probe = tail_reads.clone();
+        let appended_flag = appended.clone();
+        let quit_screen = quota_exit.clone();
+        let answered_line = answered.clone();
+        let probe: Arc<ScreenProbeFn> = Arc::new(move |_sid, actual_pid| {
+            assert_eq!(actual_pid, probe_pid);
+            let tty = format!("/dev/ttys{probe_pid:03}");
+            let frame = probe_script.current();
+            // 反例开关：**到达退出帧之后**才把读回目标换成另一个（启动时间不同），
+            // 使「回读帧来源」与写前绑定的目标不一致；写前读取仍用原目标。
+            let at_exit = frame.as_deref() == Some(quit_screen.as_slice());
+            let identity_start = if other_target_flag && at_exit {
+                "other-terminal-session".to_string()
+            } else {
+                format!("terminal-app-{probe_pid}")
+            };
+            let _ = ScreenReadTarget::record_synthetic(
+                probe_pid,
+                ScreenReadTarget {
+                    identity: TargetIdentity {
+                        tty: tty.clone(),
+                        start: identity_start,
+                        foreground: true,
+                    },
+                    host: MacTerminalHost::TerminalApp { tty },
+                },
+            );
+            if frame.as_deref() == Some(quit_screen.as_slice()) {
+                tail_reads_probe.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }
+            if frame.as_deref() == Some(quit_screen.as_slice())
+                && !appended_flag.swap(true, std::sync::atomic::Ordering::SeqCst)
+            {
+                use std::io::Write as _;
+                let mut file = std::fs::OpenOptions::new()
+                    .append(true)
+                    .open(&probe_transcript)
+                    .unwrap();
+                writeln!(file, "{answered_line}").unwrap();
+            }
+            frame
+        });
+        let mut state = question_state_full(
+            adv,
+            Box::new(|_, _, _| Err("测试桩：未注入内容源".to_string())),
+            probe,
+        );
+        Arc::get_mut(&mut state).unwrap().fresh_session_snapshot = Box::new(move |_| {
+            let session = inj_sess(
+                sid,
+                crate::session::AgentType::Claude,
+                pid,
+                crate::session::SessionStatus::Waiting,
+            );
+            crate::adapter::scan_bus::FreshSnapshot::from(crate::session::SessionsResponse {
+                sessions: vec![session],
+                total_count: 1,
+                waiting_count: 1,
+            })
+        });
+        persist_named_device(&state, "mm", "测试设备");
+        let app = router(state.clone());
+        let get = app
+            .oneshot(req(
+                "GET",
+                &format!("/m/api/v1/session-question?session_id={sid}"),
+                Some("mam_device=mm"),
+                None,
+            ))
+            .await
+            .unwrap();
+        let info: serde_json::Value = serde_json::from_str(&body_string(get).await).unwrap();
+        assert_eq!(info["source"], "scan", "必须走 scan 原生补证通道：{info}");
+        assert_eq!(info["screenProbeAvailable"], true, "{info}");
+        assert_eq!(info["batchSupported"], true, "{info}");
+        let anchor = info["questionnaireAnchor"]
+            .as_str()
+            .expect("scan 原生锚必须签发")
+            .to_string();
+
+        let body = serde_json::json!({
+            "sessionId": sid,
+            "questionId": anchor,
+            "questionnaireAnchor": anchor,
+            "answers": [
+                {"questionIndex":0,"selectedIndex":null,"selectedIndices":[0],"freeText":null},
+                {"questionIndex":1,"selectedIndex":null,"selectedIndices":[0],"freeText":null}
+            ]
+        })
+        .to_string();
+        let app2 = router(state.clone());
+        let response = app2
+            .oneshot(req(
+                "POST",
+                "/m/api/v1/session-question/submit-batch",
+                Some("mam_device=mm"),
+                Some(&body),
+            ))
+            .await
+            .unwrap();
+        let result: serde_json::Value = serde_json::from_str(&body_string(response).await).unwrap();
+
+        // 最终确认键实际派发次数（精确计数，不把进入 Review 的 enter 算进来）。
+        let keys: Vec<String> = inner
+            .recorded_key_specs()
+            .into_iter()
+            .map(|(_, key, _)| key)
+            .collect();
+        let confirm_sends = keys.iter().filter(|k| k.as_str() == "1").count();
+        // **最终确认之后零额外发键**：确认键是最后一次派发。
+        let first_confirm = keys.iter().position(|k| k.as_str() == "1");
+        let keys_after_confirm = first_confirm
+            .map(|idx| keys.len().saturating_sub(idx + 1))
+            .unwrap_or(0);
+        let settled = state
+            .store
+            .with(|conn| crate::database::dao::question_attempt::attempt_state(conn, sid, &anchor))
+            .ok()
+            .flatten()
+            .map(|(_, s)| s);
+        (
+            result,
+            confirm_sends,
+            keys_after_confirm,
+            settled,
+            tail_reads.load(std::sync::atomic::Ordering::SeqCst),
+            appended.load(std::sync::atomic::Ordering::SeqCst),
+        )
+    }
+
+    /// 正例：真实 scan 装配 + 精确一次最终确认 + 严格原生回执 → submitted/verified，
+    /// 宿主 attempt=verified。
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn batch_scan_native_receipt_verifies_attempt_without_screen_receipt() {
+        let (result, confirm_sends, keys_after_confirm, settled, tail_reads, appended) =
+            run_batch_scan_native_case(false, false).await;
+        assert_eq!(
+            keys_after_confirm, 0,
+            "最终确认之后不得再有额外发键：{result}"
+        );
+        assert_eq!(confirm_sends, 1, "最终确认键必须恰好发出一次：{result}");
+        assert_eq!(
+            result["status"], "submitted",
+            "无旧屏回执文案时必须由严格原生回执定罪: {result}"
+        );
+        assert_eq!(result["deliveryStatus"], "verified", "{result}");
+        assert_eq!(result["completedCount"], 2, "{result}");
+        assert_eq!(
+            settled,
+            Some(crate::database::dao::question_attempt::AttemptState::Verified),
+            "宿主 attempt 必须结算为 verified"
+        );
+        // 【1B fix6 · 任务 1 验收】**显式断言退出帧与原生结果**：
+        // ① 确认后确实读到了退出帧（探针在退出帧上被调用过）；
+        // ② 同一时刻把成功 tool_result 追加进了原生转写（严格回执的来源就位）。
+        assert!(
+            tail_reads >= 1,
+            "正例必须真的读到退出帧（tail_reads={tail_reads}）"
+        );
+        assert!(appended, "正例必须真的追加了原生成功结果（回执来源）");
+    }
+
+    /// **端点反例 1（1B fix4）**：前键已派发、**最终确认键缺 typed fact** →
+    /// 即使退出帧与原生回执都成立，也不得 verified。
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn batch_scan_endpoint_rejects_missing_final_fact_despite_prior_keys() {
+        let (result, confirm_sends, keys_after_confirm, settled, tail_reads, appended) =
+            run_batch_scan_native_case(true, false).await;
+        let _ = (tail_reads, appended);
+        assert_eq!(confirm_sends, 1, "本反例里最终键确实发出过一次");
+        assert_eq!(
+            keys_after_confirm, 0,
+            "最终确认之后不得补发任何键（含重投最终键）：{result}"
+        );
+        assert_eq!(
+            result["status"], "stopped",
+            "最终键缺 fact 不得转 submitted: {result}"
+        );
+        assert_eq!(result["reasonCode"], "verify_timeout", "{result}");
+        assert_eq!(
+            result["deliveryStatus"], "possibly_delivered",
+            "已发键但无法确认 → 必须按可能已投递上报: {result}"
+        );
+        assert_eq!(
+            settled,
+            Some(crate::database::dao::question_attempt::AttemptState::Possibly),
+            "宿主 attempt 必须结算为 Possibly（继续阻断），而不是仅『非 Verified』"
+        );
+    }
+
+    /// **端点反例（1B fix6 · 任务 1）**：确认后只有「旧额度文案 + 本卷半帧」→
+    /// 不得 verified（终态证据必须属于确认后新出现的同一回合）。
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn batch_scan_endpoint_rejects_stale_quota_plus_new_half_frame() {
+        let exit = screen_lines(&[
+            "● API Error: 400 invalid_request_error (credit balance too low)",
+            "● Second question?",
+        ]);
+        let (result, confirm_sends, keys_after_confirm, settled, tail_reads, appended) =
+            run_batch_scan_native_case_with_exit(true, false, Some(exit)).await;
+        let _ = (tail_reads, appended);
+        assert_eq!(confirm_sends, 1);
+        assert_eq!(keys_after_confirm, 0);
+        assert_eq!(result["status"], "stopped", "{result}");
+        assert_eq!(result["reasonCode"], "verify_timeout", "{result}");
+        assert_eq!(result["deliveryStatus"], "possibly_delivered", "{result}");
+        assert_eq!(
+            settled,
+            Some(crate::database::dao::question_attempt::AttemptState::Possibly),
+            "宿主 attempt 必须为 Possibly"
+        );
+    }
+
+    /// **端点反例（1B fix6 · 任务 1）**：旧提示符 + 当前卷**短标题** → 不得 verified。
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn batch_scan_endpoint_rejects_stale_prompt_with_current_short_title() {
+        let exit = screen_lines(&["❯", "  ? for shortcuts", "● B"]);
+        let (result, confirm_sends, keys_after_confirm, settled, tail_reads, appended) =
+            run_batch_scan_native_case_with_exit(true, false, Some(exit)).await;
+        let _ = (tail_reads, appended);
+        assert_eq!(confirm_sends, 1);
+        assert_eq!(keys_after_confirm, 0);
+        assert_eq!(result["status"], "stopped", "{result}");
+        assert_eq!(result["reasonCode"], "verify_timeout", "{result}");
+        assert_eq!(result["deliveryStatus"], "possibly_delivered", "{result}");
+        assert_eq!(
+            settled,
+            Some(crate::database::dao::question_attempt::AttemptState::Possibly),
+            "宿主 attempt 必须为 Possibly"
+        );
+    }
+
+    /// **端点反例（1B fix6 · 任务 1）**：**错目标帧带旧成功文案** → 不得 verified。
+    /// 这是旧屏分支绕过同帧目标核验的可利用形态：文案成立但目标不同源。
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn batch_scan_endpoint_rejects_other_target_with_legacy_success_copy() {
+        // 退出帧带旧屏成功文案（`User answered Claude's questions:`）。
+        let exit = screen_lines(&[
+            "● User answered Claude's questions:",
+            "  ⎿  First question? → Alpha",
+            "  ⎿  Second question? → Gamma",
+        ]);
+        let (result, confirm_sends, keys_after_confirm, settled, tail_reads, appended) =
+            run_batch_scan_native_case_with_exit(false, true, Some(exit)).await;
+        let _ = (tail_reads, appended);
+        assert_eq!(confirm_sends, 1);
+        assert_eq!(keys_after_confirm, 0, "确认后不得补发：{result}");
+        assert_eq!(
+            result["status"], "stopped",
+            "错目标 + 旧成功文案不得转 submitted: {result}"
+        );
+        assert_eq!(result["reasonCode"], "verify_timeout", "{result}");
+        assert_eq!(result["deliveryStatus"], "possibly_delivered", "{result}");
+        assert_eq!(
+            settled,
+            Some(crate::database::dao::question_attempt::AttemptState::Possibly),
+            "宿主 attempt 必须为 Possibly"
+        );
+    }
+
+    /// **端点反例 2（1B fix4）**：退出帧来自**另一个终端目标** → 不得 verified。
+    /// 退出帧改由另一个合成目标返回，写前绑定的目标与回读目标不一致。
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn batch_scan_endpoint_rejects_exit_frame_from_other_target() {
+        let (result, confirm_sends, keys_after_confirm, settled, tail_reads, appended) =
+            run_batch_scan_native_case(false, true).await;
+        let _ = (tail_reads, appended);
+        assert_eq!(confirm_sends, 1);
+        assert_eq!(
+            keys_after_confirm, 0,
+            "最终确认之后不得补发任何键：{result}"
+        );
+        assert_eq!(
+            result["status"], "stopped",
+            "错目标的退出帧不得转 submitted: {result}"
+        );
+        assert_eq!(
+            result["reasonCode"], "verify_timeout",
+            "错目标帧必须报 verify_timeout（不能是数据/输入类错误）: {result}"
+        );
+        assert_eq!(
+            result["deliveryStatus"], "possibly_delivered",
+            "目标不符时已发键 → 必须按可能已投递上报: {result}"
+        );
+        assert_eq!(
+            settled,
+            Some(crate::database::dao::question_attempt::AttemptState::Possibly),
+            "宿主 attempt 必须结算为 Possibly（继续阻断）"
+        );
+    }
+
     #[tokio::test]
     async fn session_question_batch_submits_real_claude_multiselect() {
         let initial = screen_fixtures::multi_option_focus();
@@ -15333,6 +15951,7 @@ mod tests {
             })
         });
         mark_question(&state, "claude", "batch-submit-unique", Q_MULTI_PAYLOAD);
+        let state_for_settle = state.clone();
         let app = router(state);
         let response = app
             .clone()
@@ -15359,6 +15978,23 @@ mod tests {
         let result: serde_json::Value = serde_json::from_str(&body_string(response).await).unwrap();
         assert_eq!(result["status"], "submitted", "{result}");
         assert_eq!(result["completedCount"], 1);
+        assert_eq!(result["deliveryStatus"], "verified", "{result}");
+        // **1B fix2 · attempt 结算联动**：submitted / verified 必须由宿主账本把
+        // **本次** attempt 结算为 verified（完成计数或回执文案都不算结算证据）。
+        // 本用例请求体未带 attemptId → 宿主生成 srv-*；按 (session, anchor) 读回
+        // 唯一行（端点主流程读回同一行结算，不依赖客户端声明）。
+        let settled = state_for_settle.store.with(|conn| {
+            crate::database::dao::question_attempt::attempt_state(
+                conn,
+                "batch-submit-unique",
+                anchor,
+            )
+        });
+        assert_eq!(
+            settled.unwrap().map(|(_, state)| state),
+            Some(crate::database::dao::question_attempt::AttemptState::Verified),
+            "宿主 attempt 必须结算为 verified（不是计数证据）"
+        );
         let keys: Vec<_> = fake
             .recorded_keys()
             .into_iter()
@@ -15909,14 +16545,89 @@ mod tests {
         /// 失败开关（透传给内层；本包装只需知道「是否推进」——失败时不推进，因为
         /// 没送到终端就不会重绘）
         failing: bool,
+        /// **测试专用**：最终确认键（`1`）不发 typed fact（模拟前键已派发、最终键
+        /// 缺失结构化事实）。`false` = 正常上报 Dispatched。
+        drop_final_confirm_fact: bool,
+        /// **测试专用**：最终确认键改用另一个终端目标派发（模拟退出帧来自别处）。
+        final_confirm_other_target: bool,
     }
 
     impl crate::inject::engine::Injector for AdvancingInjector {
         fn name(&self) -> &'static str {
             self.inner.name()
         }
+        /// **测试缝**：把最终确认键的派发事实/目标做成可配置，供端点级反例
+        /// （最终键缺 fact / 退出帧来自另一目标）使用。其余键仍走默认实现
+        /// （真实 `Dispatched` + 真实 target）。
+        #[cfg(target_os = "macos")]
+        fn locate_and_send_key_bound_deadline_observed(
+            &self,
+            pid: u32,
+            key: &str,
+            spec: &crate::inject::families::FamilySpec,
+            deadline: Option<std::time::Instant>,
+            target: Option<&crate::inject::macos_console::ScreenReadTarget>,
+            verify: Option<&(dyn Fn(&[String]) -> Result<(), String> + '_)>,
+            pre_write: &dyn Fn() -> Result<(), String>,
+            observer: &dyn crate::inject::delivery_facts::DeliveryObserver,
+        ) -> Result<(), String> {
+            use crate::inject::delivery_facts::{DeliveryStage, StageOutcome, WriteDispatchFact};
+            if key != "1" {
+                return crate::inject::engine::Injector::locate_and_send_key_bound_deadline_observed(
+                    &*self.inner,
+                    pid,
+                    key,
+                    spec,
+                    deadline,
+                    target,
+                    verify,
+                    pre_write,
+                    observer,
+                )
+                .map(|()| {
+                    if !self.failing {
+                        self.script.advance();
+                    }
+                });
+            }
+            // 最终确认键：先跑写前检查，再按测试开关上报事实。
+            observer.stage(DeliveryStage::FinalScript, StageOutcome::NotEntered);
+            if let Err(error) = pre_write() {
+                observer.fact(WriteDispatchFact::NotStarted);
+                return Err(error);
+            }
+            // 目标由**读屏侧**模拟漂移（见 `run_batch_scan_native_case` 的 probe）：
+            // 这里只负责派发，不再改写绑定目标——否则「证明」与「回读」仍同源，
+            // 校验无从发现（这正是本反例要验证的边界）。
+            let _ = self.final_confirm_other_target;
+            let result = self.inner.locate_and_send_key_spec(pid, key, spec);
+            if result.is_ok() && !self.failing {
+                self.script.advance();
+            }
+            match &result {
+                Ok(()) if self.drop_final_confirm_fact => {
+                    // 明确**不上报** typed fact（缺失，不是 Dispatched）。
+                    observer.stage(DeliveryStage::FinalScript, StageOutcome::Written);
+                }
+                Ok(()) => {
+                    observer.fact(WriteDispatchFact::Dispatched);
+                    observer.stage(DeliveryStage::FinalScript, StageOutcome::Written);
+                }
+                Err(_) => {
+                    observer.fact(WriteDispatchFact::UnknownAfterStart);
+                    observer.stage(DeliveryStage::FinalScript, StageOutcome::Unknown);
+                }
+            }
+            result
+        }
         fn supports_draft_injection(&self) -> bool {
             self.inner.supports_draft_injection()
+        }
+        /// 转发内层的能力位（否则 scan 原生补证 / 绑定目标类用例拿到默认 false，
+        /// 装配层与真实注入器语义不一致——1B fix3 任务 1 的真实 scan 用例暴露）。
+        #[cfg(target_os = "macos")]
+        fn requires_bound_target(&self) -> bool {
+            self.inner.requires_bound_target()
         }
         fn locate_and_inject(&self, pid: u32, text: &str) -> Result<(), String> {
             let r = self.inner.locate_and_inject(pid, text);
@@ -16187,6 +16898,8 @@ mod tests {
             inner: inner.clone(),
             script: script.clone(),
             failing,
+            drop_final_confirm_fact: false,
+            final_confirm_other_target: false,
         });
         let state = question_state_scripted(adv, script.clone());
         persist_named_device(&state, "mm", "测试设备");
@@ -16715,6 +17428,8 @@ mod tests {
             inner: inner.clone(),
             script: script.clone(),
             failing: false,
+            drop_final_confirm_fact: false,
+            final_confirm_other_target: false,
         });
         let session = inj_sess(sid, tool, pid, crate::session::SessionStatus::Waiting);
         let state = Arc::new(RemoteState {

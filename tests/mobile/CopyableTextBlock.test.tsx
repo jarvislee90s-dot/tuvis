@@ -108,6 +108,32 @@ describe("CopyableTextBlock", () => {
     expect(screen.getByTestId("copy-block-text").textContent).toBe("const x = 1;");
   });
 
+  it("局域网 HTTP 无剪贴板 API 时复制原文并恢复焦点", async () => {
+    Reflect.deleteProperty(window.navigator, "clipboard");
+    const original = Object.getOwnPropertyDescriptor(document, "execCommand");
+    const text = '  中文 "原文"\n第二行  ';
+    const exec = vi.fn(() => {
+      const selected = document.activeElement as HTMLTextAreaElement;
+      expect(selected.tagName).toBe("TEXTAREA");
+      expect(selected.value.slice(selected.selectionStart, selected.selectionEnd)).toBe(text);
+      return true;
+    });
+    Object.defineProperty(document, "execCommand", { configurable: true, value: exec });
+    try {
+      render(<CopyableTextBlock kind="code" text={text} />);
+      const button = screen.getByRole("button", { name: /^复制代码/ });
+      button.focus();
+      fireEvent.click(button);
+      expect(exec).toHaveBeenCalledWith("copy");
+      expect(await screen.findByRole("status")).toHaveTextContent("已复制");
+      expect(document.activeElement).toBe(button);
+      expect(document.querySelector("textarea")).toBeNull();
+    } finally {
+      if (original) Object.defineProperty(document, "execCommand", original);
+      else Reflect.deleteProperty(document, "execCommand");
+    }
+  });
+
   it("plain 块直接可用，title 覆盖块标题并进入复制按钮可访问名称", async () => {
     const text = "普通文本\n第二行";
     render(<CopyableTextBlock kind="plain" title="安装步骤" text={text} />);

@@ -2000,12 +2000,24 @@ export interface QuestionInfoView {
    *  true（opencode 的 toggle 双 enter 语义编排已定案）；kimi/codex 未取证恒 false。
    *  缺省 → 按 false 处理（旧后端前向兼容）。 */
   multiFreeText?: boolean;
-  /** **批量自由文本能力位**（Minor 1）：批量提交（submit-batch）的 freeText 在
-   *  macOS（无回车草稿注入未交付）与 OpenCode（批量自由文本未交付）上恒被端点
-   *  `terminal_input_required` 打回。显式 false → 批量卡**填写前**直接提示终端
-   *  作答，不渲染必然被拒的输入框；缺省/true（旧后端 / 支持面）= 既有行为。
-   *  与单题 `freeText` 旗标独立（/answer 单题路径语义不变）。 */
+  /** 整卷提交的自由作答能力。false 时不接受手填正文，卡面引导终端作答。
+   *  Claude 在显式 true 且单题 `freeText` 为 false 时也可填写整卷本地草稿。
+   *  缺省保留原题型门，不改变单题 /answer 的能力。 */
   batchFreeTextSupported?: boolean;
+  /** **宿主未结算投递认领**（GET 只读上报，跨设备/跨重启同源）：
+   *  "pending"（inflight/possibly 阻断中）/ "unknown"（读不明，按锁定处理）/
+   *  null|缺省（无阻断）。**不是解锁凭据**——只用于卡面区分「本次」与「上一笔」
+   *  待核对；结算只发生在宿主持锁的可信阶段。 */
+  submissionPending?: "pending" | "unknown" | string | null;
+  /** **可认领权威事实**（1B fix4 · 任务 2，GET 只读上报，契约与宿主
+   *  `claim_attempt` 同源）：
+   *  - "claimable"：当前锚可以再次认领（无行或 definite_unsent，且会话无其它阻断）；
+   *  - "blocked"：会话/锚有 inflight/possibly/settled 阻断；
+   *  - "anchor_settled"：同锚已 verified / native_closed，**不得再提交**；
+   *  - "unknown"：查询失败或状态不可识别（按锁定处理，不得放行）；
+   *  - null/缺省：无锚（只读卡）。
+   *  **不得**用 `submissionPending:null` 推导可认领。 */
+  claimability?: "claimable" | "blocked" | "anchor_settled" | "unknown" | string | null;
   /** **覆盖写入/清空能力位**（2026-10-05 深夜）：键序语义逐工具实机取证后才渲染
    *  这两个按钮——opencode 已取证（enter 探针走位 + 退格清空闭环）；codex notes
    *  覆盖语义未取证、kimi 多选自由作答未接入 → false（缺省 false，旧后端兼容） */

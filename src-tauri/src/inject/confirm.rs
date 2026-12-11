@@ -205,11 +205,13 @@ pub(crate) fn capture_confirm_baseline(
         Ok(pg) => {
             let users: Vec<&crate::remote::content::SessionMessage> =
                 pg.messages.iter().filter(|m| m.role == "user").collect();
-            // 修复轮 4：floor 只在**可证明无更早 user 被裁掉**时给数值——
-            // 页截断 / 有消息但无 user（历史不可比）/ 任一 user 缺 ts → None。
-            let last_user_ts = if pg.truncated {
-                None
-            } else if users.is_empty() {
+            // floor = 尾窗内 user 的最大 ts：页面是文件序尾部后缀（头部截断只丢
+            // 最旧消息），尾窗最大值即全局最新 user ts，头部截断不影响该值——
+            // 旧口径「截断页一律 None」使任何超过尾窗上限（200 条）的活跃会话
+            // 永远拿不到发送边界（消息明明落盘、草稿永不清除）。只有确实
+            // 不可比才给 None：有消息但无 user（最新 user 在窗外、ts 未知）/
+            // 任一 user 缺 ts。
+            let last_user_ts = if users.is_empty() {
                 if pg.messages.is_empty() {
                     Some(0)
                 } else {
@@ -313,18 +315,18 @@ pub fn confirm_evidence(
             }
         }
     }
-    if untimed_match || pg.truncated {
+    // 正文匹配但 ts 缺失 → 无法定位是否本轮新增，保持待核对（截断与否无关）。
+    if untimed_match {
         return ConfirmEvidence::Unknown;
     }
+    // 命中可在截断尾页成立：本轮消息必落文件尾部、出现在尾窗内（ts > 基线 +
+    // ts 唯一 + 全等三重把关，头部被裁的旧同文 ts 不越基线、基线同文集合另挡）；
+    // 旧口径在此前以 truncated 一票否决命中，使超过尾窗上限的会话永不确认。
     if !matching_new_ts.is_empty() {
         if matching_new_ts.len() == 1 && ts_counts.get(&matching_new_ts[0]) == Some(&1) {
             return ConfirmEvidence::Hit;
         }
         // 同文多条 / 同 ts 多条 → 歧义
-        return ConfirmEvidence::Unknown;
-    }
-    if untimed_match {
-        // 正文匹配但 ts 缺失 → 无法定位，保持待核对
         return ConfirmEvidence::Unknown;
     }
     // 修复轮 3 Important 2：截断页 = 目标区间不被窗口覆盖——命中可以有（新消息在
@@ -797,7 +799,11 @@ thread_local! {
     static CONFIRM_SOURCE_INVALID: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
-/// 基线感知的证据查询：严格读失败时记住本周期源不可用。
+/// 基线感知的证据查询：严格读失败 / 页面结构不可比（user 缺 ts 或 ts 重复）
+/// 时记住本周期源不可用。**普通 `Unknown` 不闩锁**：轮询早拍的「尚无新 user
+/// 活动」与补回车复查的读滞后都是预期 transient，闩锁会让本轮此后永不命中、
+/// 且发送边界被作废（floor=None → 前端永不清稿）；尾页头部截断同样只影响
+/// 「没找到能否判 Miss」（[`confirm_evidence`] 内部区分），不作不可比闩锁。
 fn baseline_evidence(
     st: &crate::remote::server::RemoteState,
     tool: &str,
@@ -808,21 +814,16 @@ fn baseline_evidence(
     match (st.confirm_source)(tool, sid, PROBE_BASELINE_MESSAGE_LIMIT) {
         Ok(pg) if !CONFIRM_SOURCE_INVALID.with(|invalid| invalid.get()) => {
             let mut timestamps = std::collections::HashSet::new();
-            let incomparable = pg.truncated
-                || pg
-                    .messages
-                    .iter()
-                    .filter(|m| m.role == "user")
-                    .any(|m| m.ts.is_none_or(|ts| !timestamps.insert(ts)));
+            let incomparable = pg
+                .messages
+                .iter()
+                .filter(|m| m.role == "user")
+                .any(|m| m.ts.is_none_or(|ts| !timestamps.insert(ts)));
             if incomparable {
                 CONFIRM_SOURCE_INVALID.with(|invalid| invalid.set(true));
                 ConfirmEvidence::Unknown
             } else {
-                let evidence = confirm_evidence(&pg, baseline, submitted_body);
-                if evidence == ConfirmEvidence::Unknown {
-                    CONFIRM_SOURCE_INVALID.with(|invalid| invalid.set(true));
-                }
-                evidence
+                confirm_evidence(&pg, baseline, submitted_body)
             }
         }
         Ok(_) => ConfirmEvidence::Unknown,

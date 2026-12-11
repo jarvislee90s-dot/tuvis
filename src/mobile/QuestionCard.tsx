@@ -60,7 +60,7 @@
 //   （没有任何题目文本可显示，不是逻辑错，是数据未就绪）；
 // - 卡片会在下一次**状态跃迁**驱动的重拉时出现（同属上一条「非跃迁变化不自动重拉」
 //   的限制族）。**不为它加占位卡或轮询**（超 T1 范围；重拉触发机制归丁T2 收口面）。
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import i18n from "@/i18n";
 import { formatInvokeError } from "@/lib/invokeError";
 import InteractiveCard, { toneTokens } from "./InteractiveCard";
@@ -82,6 +82,7 @@ import {
   acquireSubmissionLock,
   clearDeliveryHoldDefinitelyUnsent,
   isDeliveryHeld,
+  isDeliveryHeldExcluding,
   markDeliveryHoldBeforeSend,
 } from "./questionDeliveryHold";
 import { currentPairingEpoch, isPairingEpochCurrent } from "./pairing-epoch";
@@ -315,16 +316,36 @@ interface QuestionCardProps {
   onAvailabilityChange?: (available: boolean) => void;
 }
 
+/** 【1B fix4 · 任务 3】只摘取宿主事实字段（供复查结果合并进既有 `info`）。 */
+function pickHostFacts(v: QuestionInfoView): Partial<QuestionInfoView> {
+  return {
+    submissionPending: v.submissionPending,
+    claimability: v.claimability,
+  };
+}
+
 function BatchQuestionCard({
   info,
+  tool,
   sessionId,
   fontScale,
   stale,
+  hostRecheckPending = false,
+  onRecheckAfterDefiniteUnsent,
 }: {
   info: QuestionInfoView;
+  tool?: string;
   sessionId: string;
   fontScale: number;
   stale: boolean;
+  /** 【任务 3】复查在途/失败：期间不得回退旧快照放行。 */
+  hostRecheckPending?: boolean;
+  /** 【任务 3】整卷确证零写后请求父层做一次带代际的只读复查（结果经 fresh 回传）。 */
+  onRecheckAfterDefiniteUnsent?: (
+    anchor: string,
+    onResult: (fresh: QuestionInfoView | null) => void,
+    isActiveCard?: () => boolean
+  ) => void;
 }) {
   const [index, setIndex] = useState(0);
   const [selected, setSelected] = useState<Record<number, number>>({});
@@ -336,25 +357,149 @@ function BatchQuestionCard({
   const [error, setError] = useState<string | null>(null);
   const [confirmed, setConfirmed] = useState(false);
   const [unavailable, setUnavailable] = useState(false);
+  // 【1B fix2】本卡最近一次 POST 的 attempt 归属：可能已写的本地 hold 归谁。
+  // 用于把「本次写入」与「上一笔待核对」从同一个持久 hold 池里区分开。
+  const [ownAttemptId, setOwnAttemptId] = useState<string | null>(null);
+  // 【1B fix4 · 任务 2/3】**统一的宿主状态**（普通 GET 与回执后复查共用一份）：
+  // 由 `useEffect` 在 `info` 换代（配对/会话/锚/请求代际）时更新——不再让某一次
+  // 复查永久盖住后续 GET，也不在复查未决时回退到旧干净快照。
+  // - claimability：宿主权威「当前锚能否再认领」（claimable/blocked/anchor_settled/unknown）
+  // - pending：宿主阻断视角（submissionPending）
+  const hostState = useMemo(
+    () => ({
+      claimability: (info.claimability ?? "unknown") as
+        | "claimable"
+        | "blocked"
+        | "anchor_settled"
+        | "unknown"
+        | string,
+      pending: Boolean(info.submissionPending),
+    }),
+    [info.claimability, info.submissionPending]
+  );
+  // 【1B fix4 · 任务 2】**本次 attempt 的投递事实**（按 attempt 保存）：
+  // 新 attempt 一开始即把上一条事实清空——第一次零写的「可重试资格」不得跨
+  // attempt 复用；第二次丢回执时出现的是「未知」，不能回落到第一次的零写。
+  // 【1B fix4 · 任务 3】**当前活跃卡片的实时身份**：等锁期间可能换锚/换卷/重新配对，
+  // 发 POST 前必须按**最新渲染**核对，而不是比较闭包里的两个旧变量。
+  // **卡片身份令牌**（1B fix5/6 · 任务 2）：令牌对象放在 ref 里，**每次 effect setup
+  // 新建**、cleanup 只作废**该次自己的**令牌。StrictMode 的 setup→cleanup→setup
+  // 因此不会把仍在挂载的卡误标成已卸载。
+  // - `activeTokenRef`：当前有效令牌（提交开始时捕获它）；
+  // - `revokedTokens`：已被 cleanup 作废的令牌集合（弱引用语义用对象身份比较）。
+  const activeTokenRef = useRef<object>({});
+  const revokedTokensRef = useRef<Set<object>>(new Set());
+  const liveIdentityRef = useRef({
+    sessionId,
+    anchor: info.questionnaireAnchor ?? "",
+    batchSupported: info.batchSupported === true,
+    screenProbeAvailable: info.screenProbeAvailable === true,
+    stale: stale,
+    // 【任务 2 缺口补齐】宿主阻断与复查未决的**实时**值（提交后 effect 同步）。
+    hostPending: Boolean(info.submissionPending),
+    hostClaimability: (info.claimability ?? "unknown") as string,
+    recheckPending: false,
+  });
+  useEffect(() => {
+    // 每次 setup 建立新令牌（StrictMode 二次 setup 也会换新，旧令牌已作废）。
+    const token = {};
+    activeTokenRef.current = token;
+    return () => {
+      // 只作废本次 setup 的令牌；后续 setup 会换新令牌，卡仍被视为活跃。
+      revokedTokensRef.current.add(token);
+    };
+  }, []);
+  // 在提交后（effect）刷新快照，不在渲染期写 ref。
+  const liveAnchor = info.questionnaireAnchor ?? "";
+  const liveBatchSupported = info.batchSupported === true;
+  const liveScreenProbeAvailable = info.screenProbeAvailable === true;
+  const liveHostPending = Boolean(info.submissionPending);
+  const liveHostClaimability = (info.claimability ?? "unknown") as string;
+  // 复查未决是**父层**状态，经 prop 传入；镜像进 live ref 供锁后实时核验
+  // （读 prop 的闭包值会过期，读 ref 才是当前值）。
+  useEffect(() => {
+    liveIdentityRef.current.recheckPending = hostRecheckPending;
+  }, [hostRecheckPending]);
+  useEffect(() => {
+    const live = liveIdentityRef.current;
+    live.sessionId = sessionId;
+    live.anchor = liveAnchor;
+    live.batchSupported = liveBatchSupported;
+    live.screenProbeAvailable = liveScreenProbeAvailable;
+    live.stale = stale;
+    live.hostPending = liveHostPending;
+    live.hostClaimability = liveHostClaimability;
+  }, [
+    sessionId,
+    liveAnchor,
+    liveBatchSupported,
+    liveScreenProbeAvailable,
+    stale,
+    liveHostPending,
+    liveHostClaimability,
+  ]);
+  const [attemptFact, setAttemptFact] = useState<{
+    attemptId: string;
+    status: QuestionBatchResult["status"] | "unknown";
+    deliveryStatus: QuestionBatchResult["deliveryStatus"];
+    reasonCode: string | null;
+  } | null>(null);
   const questions = info.questions;
   const readonly = info.screenProbeAvailable === false || unavailable;
-  // 可能已写：需要**重新确认终端**（专用标记），不能用通用「我已在终端核对」直接重放。
-  // 【第十轮 I2 / T10】优先用**结构化投递阶段**（与停止原因解耦）；旧服务端缺少
-  // deliveryStatus 时回退到 reasonCode 映射（兼容）。
-  const deliveryStatus =
-    result?.deliveryStatus ??
-    (result?.reasonCode === "possibly_delivered"
-      ? "possibly_delivered"
-      : result?.reasonCode === "definitely_unsent"
-        ? "definitely_unsent"
-        : null);
   // 【第十二轮 C2】持久化防重放：按 session+问卷实例（anchor）记录，跨卸载/刷新存在；
   // 只有新鲜屏读证据（下方 applyScreenSync 路径）能解除，不能靠本地 result/重开清掉。
   const holdAnchor = info.questionnaireAnchor ?? info.questionId ?? "";
-  const persistedHold = isDeliveryHeld(sessionId, holdAnchor);
-  const possiblyDelivered = deliveryStatus === "possibly_delivered" || persistedHold;
-  const definitelyUnsent = deliveryStatus === "definitely_unsent";
+  // 【1B fix2】**「本次有没有写」与「同一会话是否还有旧提交待核对」必须分开显示**：
+  // - thisDeliveryPossibly：**本次** POST 的回执明确 possibly（或回执未达但本地
+  //   已为本次登记 hold）——这是「本次可能已写入」的唯一来源；
+  // - legacyHold：**本次 attempt 之外**的持久 hold（另一笔 / 刷新前遗留）或宿主
+  //   GET 上报的 `submissionPending`——这是「上一笔仍待核对」；
+  // 旧实现把两者并成一个 possiblyDelivered，于是「本次零写 + 旧提交阻断」时会同时
+  // 显示「可能已写入」和可重试语义，自相矛盾。
+  const legacyHold = isDeliveryHeldExcluding(sessionId, holdAnchor, ownAttemptId);
+  // **宿主仍阻断**（任一来源）：旧 GET 的 pending、本次回执的 submission_pending、
+  // 或权威可认领事实**明确**为 blocked/anchor_settled。
+  // 注意：`claimability` 缺省（旧后端）或 `unknown` 只在**重试准入**上保守拒绝，
+  // **首投**不据此拦截——POST 的原子认领仍是最后一关。
+  const hostBlockedByReceipt = result?.reasonCode === "submission_pending";
+  const hostExplicitlyBlocked =
+    hostState.claimability === "blocked" || hostState.claimability === "anchor_settled";
+  const legacyHostPending = hostState.pending || hostBlockedByReceipt || hostExplicitlyBlocked;
+  // **本次事实只从本次 attempt 的存根读**：未结案（unknown / 丢失回执）不得回落到
+  // 上一条零写结论。
+  const thisDeliveryPossibly = attemptFact?.deliveryStatus === "possibly_delivered";
+  const thisUnknown = attemptFact?.status === "unknown";
+  // 任何可能已写/未知/仍被阻断的事实都禁止在本卡内重放原草稿。
+  const possiblyDelivered =
+    thisDeliveryPossibly || thisUnknown || legacyHold || legacyHostPending;
+  const definitelyUnsent = attemptFact?.deliveryStatus === "definitely_unsent";
+  // 显式重试只允许：**本次 attempt** 确证整次零写 + 本地无他人 hold + 宿主权威
+  // 事实明确 claimable + 身份未变 + 本次不是未知。按钮、文案、submit() 共用。
+  const identityIntact = Boolean(info.questionnaireAnchor?.trim()) && info.batchSupported === true;
+  // **可重试的宿主条件**：权威事实必须是 claimable（明确可认领）。
+  // `unknown` / 缺省（旧后端）**不算**可认领——这是任务 2 的核心要求：
+  // 「GET 看起来干净」不构成可认领证据。`rejected` 之类的明确零写回执仍可重试，
+  // 因为其 `claimability` 由同一 GET 提供（见测试夹具）。
+  const hostClaimable = hostState.claimability === "claimable";
+  // 【1B fix6 · 任务 3】**唯一准入结果**：按钮 disabled、实际 POST 守卫、
+  // 「可安全重试」文案三处都读这一个值，不再各写一套条件。
+  // 当前不可写（stale / 屏读不可用 / 批量不可用）时不得重试。
+  const retryEligible =
+    !hostRecheckPending &&
+    definitelyUnsent &&
+    !thisUnknown &&
+    !legacyHold &&
+    hostClaimable &&
+    !hostBlockedByReceipt &&
+    !thisDeliveryPossibly &&
+    identityIntact &&
+    !stale &&
+    info.screenProbeAvailable === true;
   const needsConfirmation = result?.status === "stopped" || error !== null;
+  // 首次提交 vs 失败后重试：只有后者受「整次确认零写 + 身份未变 + 无旧阻断」
+  // 的显式重试准入约束（首投不得被 retryEligible 拦下）。
+  const firstSubmit = result === null && error === null;
+  const retryBlocked = !firstSubmit && !retryEligible;
   const filled = questions.filter(
     (q, i) =>
       (q.multiSelect ? (checked[i]?.length ?? 0) > 0 : selected[i] !== undefined) ||
@@ -362,6 +507,12 @@ function BatchQuestionCard({
   ).length;
   const complete = filled === questions.length;
   const submitted = result?.status === "submitted";
+  // 【1B fix5 · 任务 3b】**整份可见回执绑定当前 attempt**：
+  // `result` 是上一次落地的回执；一旦开始新的 attempt（attemptFact.status === "unknown"
+  // 且尚无新回执），旧停止文案不得继续显示「可安全重试」之类的结论。
+  const receiptIsCurrentAttempt =
+    attemptFact === null || result === null ? true : attemptFact.status !== "unknown";
+  const visibleResult = receiptIsCurrentAttempt ? result : null;
   const confirmPage = index >= questions.length;
   const q = questions[Math.min(index, questions.length - 1)];
 
@@ -373,8 +524,12 @@ function BatchQuestionCard({
       submitted ||
       !complete ||
       (needsConfirmation && !confirmed) ||
-      // 【第十一轮 C2】可能已写：**不允许在同一卡片内重放原草稿**——
-      // 必须先到终端/刷新重新读屏核验（刷新会重建卡片状态），此处保守禁止。
+      // 【1B fix2】**显式重试的准入**（不是「任意非 possibly」都能重试）：
+      // 首投不受约束；失败后的再次提交必须整次确认零写（本次回执
+      // definitely_unsent）+ 当前问卷身份未变 + 宿主/本地没有旧阻断；
+      // 未知、部分写入、旧记录待核对一律保留草稿禁用。
+      retryBlocked ||
+      // 兜底（与 retryEligible 同向）：任何可能已写事实都禁止重放原草稿。
       possiblyDelivered
     )
       return;
@@ -383,6 +538,9 @@ function BatchQuestionCard({
     setError(null);
     setConfirmed(false);
     const epoch = currentPairingEpoch();
+    // 【1B fix6 · 任务 2】**提交开始就捕获令牌**（不等锁返回才取）：
+    // StrictMode 的 setup→cleanup→setup 会换代令牌，旧 attempt 只认自己捕获的那枚。
+    const submissionToken = activeTokenRef.current;
     // 外层持有释放函数（finally 用）；try 内重新赋值 → 必须 let。
     // eslint-disable-next-line prefer-const
     let releaseLock: (() => void) | null = null;
@@ -419,12 +577,60 @@ function BatchQuestionCard({
         setError(i18n.t("mobile.question.batchReConfirmTerminal"));
         return;
       }
+      // 【1B fix6 · 任务 2】**获锁后按当前活跃卡核验完整准入**（不只是配对/会话/锚）：
+      // 令牌仍有效（未被 cleanup 作废）+ 配对纪元 + 会话 + 锚 + 可写 + `stale`
+      // + 宿主阻断 + 复查未决。A 等锁期间离开详情页/切 B/变 stale 都不得登记 hold
+      // 或发 POST。
+      //
+      // 注意：判据直接读 `liveIdentityRef`（提交后 effect 同步的最新渲染），
+      // **不**调用闭包里捕获旧 props 的准入函数。
+      const admissionStillValid = () => {
+        const cur = liveIdentityRef.current;
+        const token = submissionToken;
+        if (revokedTokensRef.current.has(token)) return false; // 本卡已卸载
+        if (activeTokenRef.current !== token) return false; // 已被更新的 setup 取代
+        return (
+          isPairingEpochCurrent(epoch) &&
+          cur.sessionId === sessionId &&
+          cur.anchor === anchor &&
+          cur.batchSupported &&
+          cur.screenProbeAvailable &&
+          !cur.stale &&
+          // 宿主阻断：pending 或权威事实明确不可认领（blocked / anchor_settled）
+          !cur.hostPending &&
+          cur.hostClaimability !== "blocked" &&
+          cur.hostClaimability !== "anchor_settled" &&
+          // 复查未决：在途/失败期间不得登记 hold 或发 POST
+          !cur.recheckPending
+        );
+      };
+      if (!admissionStillValid()) {
+        releaseLock?.();
+        setError(i18n.t("mobile.question.batchAnchorMismatch"));
+        return;
+      }
+      // 登记 hold 之前再守一次同一准入（避免两读之间被换/卸载/变 stale）。
+      if (!admissionStillValid()) {
+        releaseLock?.();
+        setError(i18n.t("mobile.question.batchAnchorMismatch"));
+        return;
+      }
       const hold = markDeliveryHoldBeforeSend(sessionId, anchor);
       if (!hold.registered || !hold.durable) {
         releaseLock?.();
         setError(i18n.t("mobile.question.batchHoldRegisterFailed"));
         return;
       }
+      // 【1B fix2】记下本次 attempt 归属：本次 `possibly` 与「旧提交待核对」据此分开。
+      setOwnAttemptId(hold.attemptId);
+      // 【1B fix4 · 任务 2】**新 attempt 开始即撤销上一次的零写重试资格**：
+      // 先把本次记为 `unknown`（回执未到前没有任何可重试依据）。
+      setAttemptFact({
+        attemptId: hold.attemptId,
+        status: "unknown",
+        deliveryStatus: null,
+        reasonCode: null,
+      });
       const response = await sessionQuestionSubmitBatch({
         sessionId,
         questionId: info.questionId ?? anchor,
@@ -458,7 +664,27 @@ function BatchQuestionCard({
       if (!notOurSettlement && (authoritativeUnsent || response.status === "submitted")) {
         clearDeliveryHoldDefinitelyUnsent(sessionId, anchor, hold.attemptId);
       }
+      // 【1B fix4 · 任务 2】把**本次**回执按 attempt 保存（不覆盖历史，不跨 attempt）。
+      setAttemptFact({
+        attemptId: hold.attemptId,
+        status: response.status,
+        deliveryStatus: response.deliveryStatus ?? null,
+        reasonCode: response.reasonCode ?? null,
+      });
       setResult(response);
+      // 【任务 3】整次确证零写 → 发起一次带代际的只读复查（宿主权威事实）。
+      // **不自动发送**；复查结果经父层统一状态落地，不在这里另开状态。
+      if (authoritativeUnsent && response.status !== "submitted") {
+        onRecheckAfterDefiniteUnsent?.(
+          anchor,
+          () => {
+            // 父层的统一宿主状态已经更新；这里无需本地覆盖。
+          },
+          () =>
+            !revokedTokensRef.current.has(submissionToken) &&
+            activeTokenRef.current === submissionToken
+        );
+      }
       if (response.status === "submitted") {
         setSelected({});
         setChecked({});
@@ -466,8 +692,16 @@ function BatchQuestionCard({
       } else if (response.status === "unavailable") setUnavailable(true);
     } catch (e) {
       // 网络中断/客户端超时等服务端未结算情形：**保守保留 hold**（不假称已结算）。
-      if (isPairingEpochCurrent(epoch))
+      // 【1B fix4 · 任务 2】本次 attempt 记为 `unknown`：回执丢失后**不得**回落到
+      // 上一次零写的「可重试」，也不得显示「确定未写」。
+      if (isPairingEpochCurrent(epoch)) {
+        setAttemptFact((prev) =>
+          prev
+            ? { ...prev, status: "unknown", deliveryStatus: null, reasonCode: null }
+            : prev
+        );
         setError(e instanceof ApiError ? questionAnswerErrorCopy(e) : String(e));
+      }
     } finally {
       if (releaseLock) releaseLock();
       busyRef.current = false;
@@ -531,32 +765,32 @@ function BatchQuestionCard({
           {i18n.t("mobile.question.batchSubmitted")}
         </QuestionStatus>
       )}
-      {result?.status === "stopped" && (
+      {visibleResult?.status === "stopped" && (
         <QuestionStatus tone="warning" testId="question-batch-stopped">
           {i18n.t("mobile.question.batchStopped", {
-            index: (result.stoppedAtIndex ?? result.completedCount) + 1,
-            completed: result.completedCount,
-            total: result.totalCount,
+            index: (visibleResult.stoppedAtIndex ?? visibleResult.completedCount) + 1,
+            completed: visibleResult.completedCount,
+            total: visibleResult.totalCount,
           })}{" "}
-          {reasons[result.reasonCode ?? ""] ?? i18n.t("mobile.question.batchReasonUnknown")}{" "}
+          {reasons[visibleResult.reasonCode ?? ""] ?? i18n.t("mobile.question.batchReasonUnknown")}{" "}
           {i18n.t("mobile.question.batchTerminalState")}{" "}
-          {result.screen
+          {visibleResult.screen
             ? [
-                result.screen.heading,
-                result.screen.checked
+                visibleResult.screen.heading,
+                visibleResult.screen.checked
                   ?.map((v) => (v === true ? "✓" : v === false ? "○" : "?"))
                   .join(" "),
-                result.screen.freeText,
+                visibleResult.screen.freeText,
               ]
                 .filter(Boolean)
                 .join(" · ")
             : i18n.t("mobile.question.batchScreenUnknown")}
         </QuestionStatus>
       )}
-      {result?.status === "rejected" && (
+      {visibleResult?.status === "rejected" && (
         <QuestionStatus tone="error">
           {i18n.t("mobile.question.batchRejected")}{" "}
-          {reasons[result.reasonCode ?? ""] ?? i18n.t("mobile.question.batchReasonUnknown")}
+          {reasons[visibleResult.reasonCode ?? ""] ?? i18n.t("mobile.question.batchReasonUnknown")}
         </QuestionStatus>
       )}
       {error && (
@@ -603,15 +837,15 @@ function BatchQuestionCard({
             ))}
           </div>
           {(() => {
-            // **Minor 1 能力位降级**：批量提交的 freeText 在该平台/工具上恒被
-            // `terminal_input_required` 打回（macOS 无回车草稿注入未交付 /
-            // OpenCode 批量自由文本未交付）→ 填写前直接提示终端作答，不渲染
-            // 必然被拒的输入框（单题 /answer 路径的 freeText 旗标不受影响）。
+            // Claude 的整卷手填与单题 /answer 独立。旧后端和其它工具维持原题型门。
+            const isClaude = tool === "claude";
+            const batchOnlyText =
+              isClaude && info.freeText === false && info.batchFreeTextSupported === true;
             const wouldRenderInput =
-              info.freeText === true &&
-              (!q.multiSelect || info.navBoth === true || info.multiFreeText === true);
-            if (!wouldRenderInput) return null;
-            if (info.batchFreeTextSupported === false) {
+              batchOnlyText ||
+              (info.freeText === true &&
+                (!q.multiSelect || info.navBoth === true || info.multiFreeText === true));
+            if (info.batchFreeTextSupported === false && (wouldRenderInput || isClaude)) {
               return (
                 <p
                   data-testid="question-multi-freetext-terminal-hint"
@@ -621,6 +855,7 @@ function BatchQuestionCard({
                 </p>
               );
             }
+            if (!wouldRenderInput) return null;
             return (
               <label className="mt-2 block text-xs">
                 {i18n.t("mobile.question.freeInputLabel")}
@@ -688,13 +923,35 @@ function BatchQuestionCard({
           )}
         </div>
       )}
-      {confirmPage && !submitted && possiblyDelivered && (
+      {confirmPage && !submitted && thisDeliveryPossibly && (
         <QuestionStatus tone="warning" testId="question-possibly-delivered">
           {i18n.t("mobile.question.batchPossiblyDelivered")}{" "}
           {i18n.t("mobile.question.batchReConfirmTerminal")}
         </QuestionStatus>
       )}
-      {confirmPage && !submitted && definitelyUnsent && (
+      {confirmPage && !submitted && !hostClaimable && !hostBlockedByReceipt && (
+        <QuestionStatus tone="warning" testId="question-claim-unverified">
+          {i18n.t("mobile.question.batchHostClaimUnverified")}
+        </QuestionStatus>
+      )}
+      {confirmPage && !submitted && hostBlockedByReceipt && (
+        <QuestionStatus tone="warning" testId="question-host-claim-pending">
+          {i18n.t("mobile.question.batchHostClaimPending")}
+        </QuestionStatus>
+      )}
+      {confirmPage && !submitted && legacyHold && (
+        <QuestionStatus tone="warning" testId="question-legacy-hold">
+          {i18n.t("mobile.question.batchLegacyHoldPending")}
+        </QuestionStatus>
+      )}
+      {confirmPage && !submitted && legacyHostPending && (
+        <QuestionStatus tone="warning" testId="question-legacy-host-pending">
+          {i18n.t("mobile.question.batchLegacyHoldPending")}
+        </QuestionStatus>
+      )}
+      {/* 【1B fix6 · 任务 3】「可安全重试」与按钮/POST 守卫共用 `retryEligible`：
+          复查未决、查询失败、当前不可写或本次投递未知时一律不显示。 */}
+      {confirmPage && !submitted && retryEligible && (
         <QuestionStatus tone="warning" testId="question-definitely-unsent">
           {i18n.t("mobile.question.batchDefinitelyUnsent")}
         </QuestionStatus>
@@ -721,6 +978,7 @@ function BatchQuestionCard({
               stale ||
               !complete ||
               (needsConfirmation && !confirmed) ||
+              retryBlocked ||
               possiblyDelivered
             }
             onClick={submit}
@@ -986,6 +1244,9 @@ export default function QuestionCard({
         setMqChecked({});
       }
       if (fp !== "") lastFingerprint.current = fp;
+      // 【1B fix5 · 任务 3b】普通 GET 落地即视为一次有效宿主事实更新：解除复查未决，
+      // 使「GET 已返回当前锚 claimable」能真正放开按钮（不再只由原复查清理）。
+      setHostRecheckPending(false);
       const tool = session.agentType ?? session.tool_id ?? v.toolId ?? v.tool_id;
       batchSessionRef.current =
         v.available &&
@@ -1057,6 +1318,85 @@ export default function QuestionCard({
     },
     [session.id, acceptQuestion, handleQuestionReadFailure]
   );
+
+  /**
+   * 【1B fix3 · 任务 3】整卷**确证零写**后的带代际只读复查。
+   *
+   * 为什么需要：本次 POST 在途时发出的 GET 可能看到的正是本次认领的
+   * `submissionPending`；之后宿主确认本次整次零写、自己的 hold 已结算，卡片却仍被
+   * 旧 pending 锁住。这里只做**一次只读复查**，并施加三重护栏：
+   * - `requestGeneration` 代际：晚到的旧 GET 不得覆盖本次复查结果；
+   * - 会话 / 问卷锚身份：切锚或换会话的响应一律丢弃；
+   * - **不自动发送**：复查只更新卡面可见的宿主阻断状态，重试仍须用户显式点击。
+   */
+  // 【1B fix4 · 任务 3】**复查未决**标记：复查在途/失败期间不得回退到旧的干净快照
+  // 而放行；只有复查落地（成功且同锚）才解除。
+  const [hostRecheckPending, setHostRecheckPending] = useState(false);
+  // 说明：此回调只在事件处理器（提交回执）内同步调用，不参与渲染期记忆化；
+  // 用普通箭头函数避免 React Compiler 的 memoization 依赖争议。
+  const recheckAfterDefiniteUnsent = (
+    anchor: string,
+    onResult: (fresh: QuestionInfoView | null) => void,
+    /** 【1B fix6 · 任务 2】调用归属：在**递增代际之前**判断这张卡是否仍是活跃卡。 */
+    isActiveCard?: () => boolean
+  ) => {
+      // 旧卡的迟到回执不得抢占新卡的 GET 代际（否则 B 的在途 GET 会被判失效）。
+      if (isActiveCard && !isActiveCard()) {
+        onResult(null);
+        return;
+      }
+      const generation = ++requestGeneration.current;
+      setHostRecheckPending(true);
+      void fetchSessionQuestion(session.id)
+        .then((v2) => {
+          if (generation !== requestGeneration.current) return; // 被更晚的请求取代
+          const sameSession = v2.available && v2.questions.length > 0;
+          const anchorNow = v2.questionnaireAnchor?.trim() ?? "";
+          if (
+            !sameSession ||
+            anchorNow !== anchor ||
+            v2.batchSupported !== true ||
+            v2.screenProbeAvailable !== true
+          ) {
+            // 【1B fix6 · 任务 3】身份/可写性任一不成立：**不能只合并宿主字段**而保留
+            // 旧的可写状态。保留未决标记（不放行），并把不可写如实落到卡上。
+            if (sameSession && anchorNow === anchor) {
+              setInfo((prev) =>
+                prev
+                  ? {
+                      ...prev,
+                      ...pickHostFacts(v2),
+                      screenProbeAvailable: v2.screenProbeAvailable,
+                      batchSupported: v2.batchSupported,
+                    }
+                  : v2
+              );
+            }
+            onResult(null);
+            return;
+          }
+          // **统一宿主状态**：复查结果与普通 GET 走同一份来源（含完整可写状态），
+          // 后续同锚 GET 可继续更新它；先发晚到的旧响应被代际挡在门外。
+          setInfo((prev) =>
+            prev
+              ? {
+                  ...prev,
+                  ...pickHostFacts(v2),
+                  screenProbeAvailable: v2.screenProbeAvailable,
+                  batchSupported: v2.batchSupported,
+                  questionnaireAnchor: v2.questionnaireAnchor,
+                }
+              : v2
+          );
+          setHostRecheckPending(false);
+          onResult(v2);
+        })
+        .catch(() => {
+          // 复查失败：**保持未决**（`hostRecheckPending` 维持 true，不放行），
+          // 也不清既有阻断——按钮/文案共用 `retryEligible`，故不会误报可重试。
+          onResult(null);
+        });
+  };
 
   const handleAnswer = useCallback(
     async (
@@ -1534,6 +1874,20 @@ export default function QuestionCard({
         <QuestionStatus tone="history" testId="question-readonly-hint" className="mt-1.5">
           {i18n.t("mobile.question.answerInTerminal")}
         </QuestionStatus>
+        {tool === "claude" && (
+          <div className="mt-1 flex items-center gap-2 text-xs">
+            <span>
+              {i18n.t(
+                info.screenProbeAvailable === false
+                  ? "mobile.question.batchClearGateUnavailable"
+                  : "mobile.question.batchGenerationUnproven"
+              )}
+            </span>
+            <button type="button" className="ui-button" onClick={() => setReloadTick((t) => t + 1)}>
+              {i18n.t("common.retry")}
+            </button>
+          </div>
+        )}
       </InteractiveCard>
     );
   }
@@ -1542,9 +1896,12 @@ export default function QuestionCard({
       <BatchQuestionCard
         key={`${session.id}:${info.questionnaireAnchor ?? questionFingerprint(info)}`}
         info={info}
+        tool={tool}
         sessionId={session.id}
         fontScale={fontScale}
         stale={batchStale}
+        hostRecheckPending={hostRecheckPending}
+        onRecheckAfterDefiniteUnsent={recheckAfterDefiniteUnsent}
       />
     );
   }
@@ -1559,9 +1916,12 @@ export default function QuestionCard({
       <BatchQuestionCard
         key={`${session.id}:${info.questionnaireAnchor ?? questionFingerprint(info)}`}
         info={info}
+        tool={tool}
         sessionId={session.id}
         fontScale={fontScale}
         stale={batchStale}
+        hostRecheckPending={hostRecheckPending}
+        onRecheckAfterDefiniteUnsent={recheckAfterDefiniteUnsent}
       />
     );
   }

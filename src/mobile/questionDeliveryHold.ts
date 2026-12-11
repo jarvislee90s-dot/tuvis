@@ -109,6 +109,31 @@ export function isDeliveryHeld(sessionId: string, anchor: string): boolean {
   }
 }
 
+/**
+ * **除指定 attempt 之外**是否还有 hold（本次已写 vs 上一笔待核对的区分口）。
+ *
+ * - `ownAttemptId = null`：等价 [`isDeliveryHeld`]（本页尚未登记自己的 attempt）；
+ * - 读不清/参数缺失：保守按「仍有他人 hold」处理——调用方据此禁用重试，
+ *   不得把「读不明」当成「无旧提交」。
+ */
+export function isDeliveryHeldExcluding(
+  sessionId: string,
+  anchor: string,
+  ownAttemptId: string | null
+): boolean {
+  if (!sessionId || !anchor) return true;
+  if (ownAttemptId === null) return isDeliveryHeld(sessionId, anchor);
+  const ownKey = attemptKey(sessionId, anchor, ownAttemptId);
+  for (const k of memoryLocks.keys()) {
+    if (k !== ownKey && k.startsWith(`${scopePrefix(sessionId, anchor)}:`)) return true;
+  }
+  try {
+    return storageKeys(sessionId, anchor).some((k) => k !== ownKey);
+  } catch {
+    return true;
+  }
+}
+
 /** 当前 hold 的归属 attemptId（无 hold → null；读失败 → null，调用方保守）。 */
 export function deliveryHoldOwner(sessionId: string, anchor: string): string | null {
   if (!sessionId || !anchor) return null;

@@ -469,19 +469,27 @@ pub fn iterm_send_key_script(tty_suffix: &str, key: &str) -> String {
                             set index of w to 1
                             activate
                             set ready to false
+                            set sampled to false
                             repeat 20 times
                                 set selectedTTY to tty of current session of current tab of current window
                                 tell application "System Events" to set isFront to frontmost of process "iTerm2"
+                                set sampled to true
                                 if selectedTTY is "/dev/{suffix}" and isFront then
                                     set ready to true
                                     exit repeat
                                 end if
                                 delay 0.02
                             end repeat
-                            if not ready then return "focus mismatch"
-                            if tty of current session of current tab of current window is not "/dev/{suffix}" then return "focus mismatch"
+                            if not ready then
+                                if sampled then
+                                    if selectedTTY is "/dev/{suffix}" and not isFront then return "focus mismatch app"
+                                    if selectedTTY is not "/dev/{suffix}" and isFront then return "focus mismatch tty"
+                                end if
+                                return "focus mismatch ambiguous"
+                            end if
+                            if tty of current session of current tab of current window is not "/dev/{suffix}" then return "focus mismatch tty"
                             tell application "System Events"
-                                if frontmost of process "iTerm2" is false then return "focus mismatch"
+                                if frontmost of process "iTerm2" is false then return "focus mismatch app"
                                 {action}
                             end tell
                             tell application "System Events" to set isFront to frontmost of process "iTerm2"
@@ -527,6 +535,220 @@ pub fn terminal_do_script(tty_suffix: &str, text: &str) -> String {
     )
 }
 
+/// 写前环境守卫的 awk 程序（`terminal_do_script_if_idle` 内嵌，单行）。
+///
+/// 字段形态与 [`crate::inject::macos_console`] 的 `target_identity_collect` 一致：
+/// 首列 TTY，尾部固定三列 `pgid tpgid stat`，第 2 列到 `NF-3` 是**本地化**的
+/// `lstart`（英文 5 段、`zh_CN` 下 4 段，如 `五 12月/11 15:21:17 2026`），因此
+/// 只能从右侧取后缀、不能写死列号。启动时间逐字比较（不与另一语言的字符串比较），
+/// 并要求含 `:`（时刻）以拒绝缺时间的残缺字段。进程组须为正且相等，`stat` 须以
+/// 状态字母起头、含 `+` 且不含 `T`/`Z`。
+///
+/// 契约是「核对可信的 `ps` 输出」而非「任意串都能判否」：因此还要求**恰好一条
+/// 记录**（多行 / 空输入都不算核实成功），任一行不合形即整体否决——正常单 PID
+/// 的 `ps` 只会产出一行，多行意味着管道被污染或目标已漂移。
+#[cfg(target_os = "macos")]
+const FOREGROUND_GUARD_AWK: &str = concat!(
+    "BEGIN { count = 0 } ",
+    "{ count++ } ",
+    "NF < 8 { bad = 1; next } ",
+    "{ obs = $2; for (i = 3; i <= NF - 3; i++) obs = obs \" \" $i; ",
+    "if ($1 == tty && obs == started && obs ~ /:/",
+    " && $(NF-2) ~ /^[0-9]+$/ && $(NF-1) ~ /^[0-9]+$/",
+    " && $(NF-2) == $(NF-1) && $(NF-2)+0 > 0",
+    " && $NF ~ /^[A-Z]/ && $NF ~ /[+]/ && $NF !~ /[TZ]/) ok = 1; else bad = 1 } ",
+    "END { if (ok && !bad && count == 1) print \"bound\" }"
+);
+
+/// 用完整的输入区尾部作为快照，在同一 Terminal 脚本内比对后立即发送。
+#[cfg(target_os = "macos")]
+fn terminal_do_script_if_idle(
+    pid: u32,
+    tty_suffix: &str,
+    start: &str,
+    text: &str,
+    tail: &[&str],
+) -> String {
+    let shell_quote = |value: &str| format!("'{}'", value.replace('\'', "'\"'\"'"));
+    let foreground_check = format!(
+        "/bin/ps -p {pid} -o tty= -o lstart= -o pgid= -o tpgid= -o stat= | /usr/bin/awk -v tty={} -v started={} '{FOREGROUND_GUARD_AWK}'",
+        shell_quote(tty_suffix),
+        shell_quote(start),
+    );
+    let expected = tail
+        .iter()
+        .map(|line| format!("\"{}\"", applescript_escape(line)))
+        .collect::<Vec<_>>()
+        .join(", ");
+    format!(
+        r#"on verifyForeground()
+            return do shell script "{foreground_check}"
+        end verifyForeground
+        {guard}
+        set expectedLines to {{{expected}}}
+        tell application "Terminal"
+            repeat with w in windows
+                set hits to (tabs of w whose tty is "/dev/{suffix}")
+                if (count of hits) is 1 then
+                    set screenText to get contents of (first tab of w whose tty is "/dev/{suffix}")
+                    set observedLines to paragraphs of (screenText as text)
+                    set pos to count of observedLines
+                    repeat with j from (count of expectedLines) to 1 by -1
+                        ignoring white space
+                            repeat while pos > 0
+                                if item pos of observedLines is not "" then exit repeat
+                                set pos to pos - 1
+                            end repeat
+                            if pos is 0 then return "focus mismatch"
+                            if item pos of observedLines is not item j of expectedLines then return "focus mismatch"
+                        end ignoring
+                        set pos to pos - 1
+                    end repeat
+                    if (my verifyForeground()) is not "bound" then return "focus mismatch"
+                    do script "{text}" in (first tab of w whose tty is "/dev/{suffix}")
+                    return "found"
+                end if
+            end repeat
+        end tell
+        return "not found"
+    "#,
+        guard = app_running_guard("Terminal"),
+        suffix = tty_suffix,
+        text = applescript_escape(text),
+        foreground_check = applescript_escape(&foreground_check),
+    )
+}
+
+/// 保留脚本已明确阻止写入与可能已经写入之间的区别。
+#[cfg(target_os = "macos")]
+pub(crate) fn macos_text_write_failure(message: String) -> InjectFailure {
+    let definitely_unsent = message.starts_with("INJECT_SEND_NOT_STARTED")
+        || message.starts_with("INJECT_TARGET_DRIFT")
+        || message.starts_with("INJECT_FOCUS_UNVERIFIED")
+        || message == "Tab not found";
+    InjectFailure {
+        message,
+        fact: if definitely_unsent {
+            InjectWriteFact::NotWritten
+        } else {
+            InjectWriteFact::MayHaveWritten
+        },
+    }
+}
+
+/// 只向已绑定、证实可输入的 Terminal.app 标签页发送正文。
+#[cfg(target_os = "macos")]
+pub(crate) fn send_after_claude_approval(
+    pid: u32,
+    text: &str,
+    target: &crate::inject::macos_console::ScreenReadTarget,
+) -> Result<(), InjectFailure> {
+    use crate::inject::macos_console::{MacTerminalHost, ScreenReadTarget};
+    let unsent = |message: &str| InjectFailure {
+        message: message.into(),
+        fact: InjectWriteFact::NotWritten,
+    };
+    let MacTerminalHost::TerminalApp { .. } = &target.host else {
+        return Err(unsent(
+            "INJECT_TERMINAL_INPUT_REQUIRED: 请在终端手动输入，本次未发送",
+        ));
+    };
+    let _guard = gui_key_lock(None).map_err(|e| unsent(&e))?;
+    let lines = crate::inject::macos_console::read_screen_lines_for_pid(pid)
+        .filter(|lines| crate::remote::api::macos_claude_approval_dismissed(lines))
+        .ok_or_else(|| unsent("INJECT_SCREEN_ABORT: 无法确认审批已退出，本次未发送"))?;
+    if ScreenReadTarget::current(pid).as_ref() != Some(target) {
+        return Err(unsent("INJECT_TARGET_DRIFT: 终端目标已变化，本次未发送"));
+    }
+    let mut tail: Vec<_> = lines
+        .iter()
+        .rev()
+        .map(|line| line.trim())
+        .filter(|line| !line.is_empty())
+        .take(4)
+        .collect();
+    let has_bottom_divider = tail.get(1).is_some_and(|line| {
+        line.chars().filter(|&ch| ch == '─').count() >= 4
+            && line.chars().all(|ch| matches!(ch, '─' | ' '))
+    });
+    if !has_bottom_divider {
+        tail.truncate(3);
+    }
+    tail.reverse();
+    let suffix = target
+        .identity
+        .tty
+        .rsplit('/')
+        .next()
+        .unwrap_or(&target.identity.tty);
+    crate::window::applescript::execute_key_applescript(&terminal_do_script_if_idle(
+        pid,
+        suffix,
+        &target.identity.start,
+        text,
+        &tail,
+    ))
+    .map_err(|message| InjectFailure {
+        fact: if message.starts_with("INJECT_FOCUS_UNVERIFIED")
+            || message.starts_with("INJECT_SEND_NOT_STARTED")
+            || message == "Tab not found"
+        {
+            InjectWriteFact::NotWritten
+        } else {
+            InjectWriteFact::MayHaveWritten
+        },
+        message,
+    })
+}
+
+/// 普通 Claude 正文只在已读屏绑定的宿主上走该宿主原有的文本协议。
+#[cfg(target_os = "macos")]
+pub(crate) fn send_plain_claude_to_bound_host(
+    pid: u32,
+    text: &str,
+    target: &crate::inject::macos_console::ScreenReadTarget,
+) -> Result<(), InjectFailure> {
+    use crate::inject::macos_console::{MacTerminalHost, ScreenReadTarget};
+    if matches!(&target.host, MacTerminalHost::TerminalApp { .. }) {
+        return send_after_claude_approval(pid, text, target);
+    }
+    let _gui = if matches!(&target.host, MacTerminalHost::ITerm2 { .. }) {
+        Some(gui_key_lock(None).map_err(|message| InjectFailure {
+            message,
+            fact: InjectWriteFact::NotWritten,
+        })?)
+    } else {
+        None
+    };
+    let ready = crate::inject::macos_console::read_screen_lines_for_pid(pid)
+        .as_deref()
+        .is_some_and(crate::remote::api::macos_claude_approval_dismissed);
+    if !ready || ScreenReadTarget::current(pid).as_ref() != Some(target) {
+        return Err(InjectFailure {
+            message: "INJECT_TARGET_DRIFT: 未确认原终端可输入，本次未发送".into(),
+            fact: InjectWriteFact::NotWritten,
+        });
+    }
+    match &target.host {
+        MacTerminalHost::Tmux { pane_id } => {
+            run_tmux(&tmux_send_args(pane_id, text)).map_err(|e| InjectFailure {
+                message: format!("INJECT_TMUX_TEXT_FAIL: {e}"),
+                fact: InjectWriteFact::MayHaveWritten,
+            })?;
+            run_tmux(&tmux_enter_args(pane_id)).map_err(|e| InjectFailure {
+                message: format!("INJECT_TMUX_ENTER_FAIL: {e}"),
+                fact: InjectWriteFact::MayHaveWritten,
+            })
+        }
+        MacTerminalHost::ITerm2 { .. } => {
+            let tty = target.identity.tty.trim_start_matches("/dev/");
+            crate::window::applescript::execute_key_applescript(&iterm_write_script(tty, text))
+                .map_err(macos_text_write_failure)
+        }
+        MacTerminalHost::TerminalApp { .. } => unreachable!(),
+    }
+}
+
 /// 构造 Terminal.app 单键脚本（「activate + keystroke」变体，无 do-script
 /// 单键等价形态；按键形态归回传清单实测复核）：**遍历窗口全部标签页**
 /// （P2-4），命中后**先选后发**——`set selected tab of w to t` 拉起后台标签
@@ -556,21 +778,29 @@ pub fn terminal_send_key_script(tty_suffix: &str, key: &str) -> String {
         end tell
         if found then
             set ready to false
+            set sampled to false
             repeat 20 times
                 tell application "Terminal" to set selectedTTY to tty of selected tab of front window
                 tell application "System Events" to set isFront to frontmost of process "Terminal"
+                set sampled to true
                 if selectedTTY is "/dev/{suffix}" and isFront then
                     set ready to true
                     exit repeat
                 end if
                 delay 0.02
             end repeat
-            if not ready then return "focus mismatch"
+            if not ready then
+                if sampled then
+                    if selectedTTY is "/dev/{suffix}" and not isFront then return "focus mismatch app"
+                    if selectedTTY is not "/dev/{suffix}" and isFront then return "focus mismatch tty"
+                end if
+                return "focus mismatch ambiguous"
+            end if
             tell application "Terminal"
-                if tty of selected tab of front window is not "/dev/{suffix}" then return "focus mismatch"
+                if tty of selected tab of front window is not "/dev/{suffix}" then return "focus mismatch tty"
             end tell
             tell application "System Events"
-                if frontmost of process "Terminal" is false then return "focus mismatch"
+                if frontmost of process "Terminal" is false then return "focus mismatch app"
                 {action}
             end tell
             tell application "System Events" to set isFront to frontmost of process "Terminal"
@@ -593,6 +823,7 @@ pub fn terminal_send_key_script(tty_suffix: &str, key: &str) -> String {
 /// 走「聚焦就绪 → Rust 侧复核 → 发键」两段式，杜绝单脚本 400ms ready 窗内
 /// 接收者切换（CLI 退出、shell 接管同 tty）对发键不可见。
 #[cfg(target_os = "macos")]
+#[allow(dead_code, reason = "两段式拆分契约谓词，仅测试锁定高影响键集合")]
 pub(crate) fn is_high_impact_key(key: &str) -> bool {
     matches!(key, "enter" | "tab")
         || (key.len() == 1 && key.as_bytes()[0].is_ascii_digit() && key != "0")
@@ -614,19 +845,27 @@ pub fn iterm_focus_ready_script(tty_suffix: &str) -> String {
                             set index of w to 1
                             activate
                             set ready to false
+                            set sampled to false
                             repeat 20 times
                                 set selectedTTY to tty of current session of current tab of current window
                                 tell application "System Events" to set isFront to frontmost of process "iTerm2"
+                                set sampled to true
                                 if selectedTTY is "/dev/{suffix}" and isFront then
                                     set ready to true
                                     exit repeat
                                 end if
                                 delay 0.02
                             end repeat
-                            if not ready then return "focus mismatch"
-                            if tty of current session of current tab of current window is not "/dev/{suffix}" then return "focus mismatch"
+                            if not ready then
+                                if sampled then
+                                    if selectedTTY is "/dev/{suffix}" and not isFront then return "focus mismatch app"
+                                    if selectedTTY is not "/dev/{suffix}" and isFront then return "focus mismatch tty"
+                                end if
+                                return "focus mismatch ambiguous"
+                            end if
+                            if tty of current session of current tab of current window is not "/dev/{suffix}" then return "focus mismatch tty"
                             tell application "System Events"
-                                if frontmost of process "iTerm2" is false then return "focus mismatch"
+                                if frontmost of process "iTerm2" is false then return "focus mismatch app"
                             end tell
                             return "found"
                         end if
@@ -651,9 +890,9 @@ pub fn iterm_send_key_final_script(tty_suffix: &str, key: &str) -> String {
                 repeat with t in tabs of w
                     repeat with s in sessions of t
                         if tty of s is "/dev/{suffix}" then
-                            if tty of current session of current tab of current window is not "/dev/{suffix}" then return "focus mismatch"
+                            if tty of current session of current tab of current window is not "/dev/{suffix}" then return "focus mismatch tty"
                             tell application "System Events"
-                                if frontmost of process "iTerm2" is false then return "focus mismatch"
+                                if frontmost of process "iTerm2" is false then return "focus mismatch app"
                                 {action}
                             end tell
                             tell application "System Events" to set isFront to frontmost of process "iTerm2"
@@ -697,21 +936,29 @@ pub fn terminal_focus_ready_script(tty_suffix: &str) -> String {
         end tell
         if found then
             set ready to false
+            set sampled to false
             repeat 20 times
                 tell application "Terminal" to set selectedTTY to tty of selected tab of front window
                 tell application "System Events" to set isFront to frontmost of process "Terminal"
+                set sampled to true
                 if selectedTTY is "/dev/{suffix}" and isFront then
                     set ready to true
                     exit repeat
                 end if
                 delay 0.02
             end repeat
-            if not ready then return "focus mismatch"
+            if not ready then
+                if sampled then
+                    if selectedTTY is "/dev/{suffix}" and not isFront then return "focus mismatch app"
+                    if selectedTTY is not "/dev/{suffix}" and isFront then return "focus mismatch tty"
+                end if
+                return "focus mismatch ambiguous"
+            end if
             tell application "Terminal"
-                if tty of selected tab of front window is not "/dev/{suffix}" then return "focus mismatch"
+                if tty of selected tab of front window is not "/dev/{suffix}" then return "focus mismatch tty"
             end tell
             tell application "System Events"
-                if frontmost of process "Terminal" is false then return "focus mismatch"
+                if frontmost of process "Terminal" is false then return "focus mismatch app"
             end tell
             return "found"
         else
@@ -742,10 +989,10 @@ pub fn terminal_send_key_final_script(tty_suffix: &str, key: &str) -> String {
         end tell
         if found then
             tell application "Terminal"
-                if tty of selected tab of front window is not "/dev/{suffix}" then return "focus mismatch"
+                if tty of selected tab of front window is not "/dev/{suffix}" then return "focus mismatch tty"
             end tell
             tell application "System Events"
-                if frontmost of process "Terminal" is false then return "focus mismatch"
+                if frontmost of process "Terminal" is false then return "focus mismatch app"
                 {action}
             end tell
             tell application "System Events" to set isFront to frontmost of process "Terminal"
@@ -1063,6 +1310,27 @@ pub trait Injector: Send + Sync {
             .map(|()| None)
     }
 
+    #[cfg(target_os = "macos")]
+    fn supports_bound_question_draft(
+        &self,
+        _target: &crate::inject::macos_console::ScreenReadTarget,
+    ) -> bool {
+        false
+    }
+
+    #[cfg(target_os = "macos")]
+    fn locate_and_inject_bound_question_draft(
+        &self,
+        _pid: u32,
+        _text: &str,
+        _deadline: std::time::Instant,
+        _target: &crate::inject::macos_console::ScreenReadTarget,
+        _verify: &ScreenVerifier<'_>,
+        _pre_write: &dyn Fn() -> Result<(), String>,
+    ) -> Result<(), String> {
+        Err("INJECT_ZERO_WRITE: terminal_input_required".into())
+    }
+
     /// 【第六轮 I2】Windows 批量正文草稿的「同锁读→验→写」原语：读当前可见窗
     /// 验证活动编辑器与空草稿后，**在同一 attach+锁**内写入正文。默认保守拒绝；
     /// 调用方不得回退到「缓存屏判据 + 独立文本注入」旧路径。
@@ -1112,6 +1380,55 @@ pub trait Injector: Send + Sync {
         let _ = verify;
         pre_write()?;
         self.locate_and_send_key_bound_deadline(pid, key, spec, deadline, target)
+    }
+
+    /// **1A 窄桥**（trait 入口）：与 [`Self::locate_and_send_key_bound_deadline_checked`]
+    /// 同一执行路径，额外把投递事实与请求内阶段上报给 `observer`。默认实现给测试
+    /// 假体：先执行写前检查（写前拒绝 = `NotStarted`），再委托旧入口；结果事实按
+    /// 「成功=Dispatched / 失败=UnknownAfterStart」保守上报——绝不按错误文本猜。
+    #[cfg(target_os = "macos")]
+    #[allow(
+        private_interfaces,
+        reason = "观察者 trait 仅 crate 内实现，方法仍经 pub Injector 分发"
+    )]
+    #[expect(clippy::too_many_arguments, reason = "保留既有平台注入接口与校验边界")]
+    fn locate_and_send_key_bound_deadline_observed(
+        &self,
+        pid: u32,
+        key: &str,
+        spec: &crate::inject::families::FamilySpec,
+        deadline: Option<std::time::Instant>,
+        target: Option<&crate::inject::macos_console::ScreenReadTarget>,
+        verify: Option<&ScreenVerifier<'_>>,
+        pre_write: &dyn Fn() -> Result<(), String>,
+        observer: &dyn crate::inject::delivery_facts::DeliveryObserver,
+    ) -> Result<(), String> {
+        use crate::inject::delivery_facts::{DeliveryStage, StageOutcome, WriteDispatchFact};
+        let _ = verify;
+        // 当次 FinalScript 阶段先重置为未进入（不用前一键结果；spawn 前不冒充
+        // ZeroWrite），随后由当次 spawn/事实覆写。
+        observer.stage(DeliveryStage::FinalScript, StageOutcome::NotEntered);
+        if let Err(error) = pre_write() {
+            observer.fact(WriteDispatchFact::NotStarted);
+            return Err(error);
+        }
+        // 默认实现没有真实 spawn 位置：不起始报 Started（无真实 spawn 不冒充
+        // 已调用）；终局仍由当次 fact 收口（失败保守 Unknown），阶段由
+        // NotEntered 直接覆写为终局值。
+        let result = self.locate_and_send_key_bound_deadline(pid, key, spec, deadline, target);
+        let fact = match result {
+            Ok(()) => WriteDispatchFact::Dispatched,
+            Err(_) => WriteDispatchFact::UnknownAfterStart,
+        };
+        observer.stage(
+            DeliveryStage::FinalScript,
+            match fact {
+                WriteDispatchFact::Dispatched => StageOutcome::Written,
+                _ => StageOutcome::Unknown,
+            },
+        );
+        observer.fact(fact);
+        result
     }
 
     /// 【第十五轮 C3】绑定发键真实实现缝（可选写前检查）：`RealInjector` 覆写。
@@ -1255,12 +1572,7 @@ impl Injector for RealInjector {
         {
             Ok(()) => return Ok(()),
             Err(e) if e == "Tab not found" => errs.push(format!("iTerm2 注入失败：{}", e)),
-            Err(message) => {
-                return Err(InjectFailure {
-                    message,
-                    fact: InjectWriteFact::MayHaveWritten,
-                })
-            }
+            Err(message) => return Err(macos_text_write_failure(message)),
         }
 
         // ③ Terminal.app：do script（自带回车，脚本构造内部完成转义）
@@ -1268,142 +1580,121 @@ impl Injector for RealInjector {
         {
             Ok(()) => Ok(()),
             Err(e) => {
-                errs.push(format!("Terminal.app 注入失败：{}", e));
+                let failure = macos_text_write_failure(e);
+                errs.push(format!("Terminal.app 注入失败：{}", failure.message));
                 Err(InjectFailure {
                     message: format!(
                         "INJECT_ALL_CHANNELS_FAIL: 全部注入通道失败：{}",
                         errs.join("；")
                     ),
-                    fact: InjectWriteFact::MayHaveWritten,
+                    fact: failure.fact,
                 })
             }
         }
     }
 
-    /// 【P1】带写前检查的按键（macOS）：`pre_write` 在目标解析 + GUI 锁之后、
-    /// 真正发键脚本之前执行，使 Clear/代际闸门覆盖到**实际写边界**而非锁外一次。
+    fn supports_bound_question_draft(
+        &self,
+        target: &crate::inject::macos_console::ScreenReadTarget,
+    ) -> bool {
+        // 只验证了底层无回车输入。进程级事件不能锁定 tab，整卷回执也未验收。
+        // GET、POST 和最终写入共用此闸门，不能把已有系统权限当成交付证据。
+        const TERMINAL_APP_BATCH_DRAFT_VERIFIED: bool = false;
+        if !TERMINAL_APP_BATCH_DRAFT_VERIFIED {
+            return false;
+        }
+        matches!(
+            target.host,
+            crate::inject::macos_console::MacTerminalHost::TerminalApp { .. }
+        ) && crate::inject::macos_draft::can_post()
+    }
+
+    fn locate_and_inject_bound_question_draft(
+        &self,
+        pid: u32,
+        text: &str,
+        deadline: std::time::Instant,
+        target: &crate::inject::macos_console::ScreenReadTarget,
+        verify: &ScreenVerifier<'_>,
+        pre_write: &dyn Fn() -> Result<(), String>,
+    ) -> Result<(), String> {
+        use crate::inject::macos_console::ScreenReadTarget;
+        let fail = |error: String| format!("INJECT_ZERO_WRITE: {error}");
+        if !self.supports_bound_question_draft(target) || text.chars().any(char::is_control) {
+            return Err(fail("terminal_input_required".into()));
+        }
+        let _lock = gui_key_lock(Some(deadline)).map_err(fail)?;
+        if ScreenReadTarget::current(pid).as_ref() != Some(target) {
+            return Err(fail("target_changed".into()));
+        }
+        let suffix = target.identity.tty.trim_start_matches("/dev/");
+        crate::window::applescript::execute_key_applescript_with_deadline(
+            &terminal_focus_ready_script(suffix),
+            deadline,
+        )
+        .map_err(fail)?;
+        let frame = crate::inject::macos_console::read_screen_lines_for_pid_until(pid, deadline)
+            .ok_or_else(|| fail("screen_unavailable".into()))?;
+        verify(&frame).map_err(fail)?;
+        let host = crate::inject::macos_console::run_status_until(
+            "/usr/bin/pgrep",
+            &["-a".into(), "-x".into(), "Terminal".into()],
+            deadline,
+        )
+        .map_err(fail)?;
+        let host_pid = host
+            .stdout
+            .trim()
+            .parse::<libc::pid_t>()
+            .ok()
+            .filter(|pid| host.success && *pid > 0)
+            .ok_or_else(|| fail("terminal_host_ambiguous".into()))?;
+        let focus_check = format!(
+            r#"
+            tell application "Terminal"
+                if tty of selected tab of front window is not "/dev/{suffix}" then return "focus mismatch tty"
+            end tell
+            tell application "System Events"
+                if not (exists process "Terminal" whose unix id is {host_pid} and frontmost is true) then return "focus mismatch app"
+            end tell
+            return "found"
+        "#
+        );
+        crate::window::applescript::execute_key_applescript_with_deadline(&focus_check, deadline)
+            .map_err(fail)?;
+        if ScreenReadTarget::current(pid).as_ref() != Some(target) {
+            return Err(fail("target_changed".into()));
+        }
+        pre_write()?;
+        crate::inject::macos_draft::post_draft(host_pid, text)
+    }
+
     fn locate_and_send_key_spec_deadline_checked(
         &self,
         pid: u32,
         key: &str,
-        _spec: &crate::inject::families::FamilySpec,
+        spec: &crate::inject::families::FamilySpec,
         deadline: Option<std::time::Instant>,
         pre_write: &dyn Fn() -> Result<(), String>,
     ) -> Result<(), String> {
         let Some(deadline) = deadline else {
-            // **无截止路径保守拒绝**（P1）：没有 GUI 锁与截止就无法把 pre_write
-            // 放在「焦点确定之后、脚本之前」，写后检查无法撤销已发生的误发。
-            // 因此该通道不支持带闸发键——调用方必须改走带截止路径或停住。
-            let _ = pre_write;
             return Err(
                 "INJECT_TEXT_CHECK_UNSUPPORTED: 该通道无截止，无法保证写前检查在发键脚本之前执行——已拒绝发送"
                     .into(),
             );
         };
-        if let Some(reason) = forbidden_key_reason(key) {
-            return Err(reason);
-        }
-        let mut ps = std::process::Command::new("ps");
-        ps.args(["-p", &pid.to_string(), "-o", "tty="]);
-        let output = crate::window::applescript::command_with_deadline(&mut ps, deadline)?;
-        if !output.success {
-            return Err("INJECT_TTY_LOCATE_FAIL".into());
-        }
-        let tty = output.stdout.trim().to_string();
-        if tty.is_empty() || tty == "??" {
-            return Err("INJECT_TTY_LOCATE_FAIL".into());
-        }
-        let mut list = std::process::Command::new("tmux");
-        list.args(["list-panes", "-a", "-F", "#{pane_tty} #{pane_id}"]);
-        let panes = crate::window::applescript::command_with_deadline(&mut list, deadline);
-        if let Ok(output) = panes {
-            if output.success {
-                let lines = output
-                    .stdout
-                    .lines()
-                    .map(str::to_string)
-                    .collect::<Vec<_>>();
-                if let Some(target) =
-                    parse_panes_find(&lines, &crate::window::normalize_dev_tty(&tty))
-                {
-                    // tmux 宿主：检查后立即 spawn（无 GUI 锁语义）。
-                    pre_write()?;
-                    let mut command = std::process::Command::new("tmux");
-                    command.args(tmux_key_args(&target, key));
-                    let output =
-                        crate::window::applescript::command_with_deadline(&mut command, deadline)?;
-                    return if output.success {
-                        Ok(())
-                    } else {
-                        Err("INJECT_TMUX_KEY_FAIL".into())
-                    };
-                }
-            }
-        } else if std::time::Instant::now() >= deadline {
-            return Err("INJECT_SEND_NOT_STARTED: 本次按键未发送（截止时间已到）".into());
-        }
-        let suffix = tty.rsplit('/').next().unwrap_or(&tty);
-        // **焦点前基线**（P1）：记录当前已核验的目标身份，焦点阶段之后再比对一次，
-        // 防止同 tty 上 shell 接管前台进程组后被误投。
-        let target_before = crate::inject::macos_console::ScreenReadTarget::current(pid);
-        if target_before.is_none() {
-            return Err("INJECT_TARGET_DRIFT: 终端目标不可核验，本次按键未发送".into());
-        }
-        let _guard = gui_key_lock(Some(deadline))?;
-        // **两段式**（P1）：GUI 锁 → 焦点就绪（ready 循环，不带任何发键动作）→
-        // **原目标复核** → pre_write（Clear/代际闸门）→ 无等待的 final 发键脚本。
-        // 这样 Clear 若在「等锁/等焦点」期间到达，一定会被 pre_write 拦住；
-        // Terminal.app 回退分支同样走两段式（其 ready/final 脚本各自独立）。
-        // **宿主选择**（P1）：iTerm 就绪段返回 `Tab not found` 时**显式转 Terminal.app
-        // 路径**（旧实现把 "Tab not found" 当错误直接返回，Terminal 回退不可达）。
-        // 两条路径都是「聚焦就绪（不含发键）→ 原目标复核 → pre_write → final」。
-        let iterm_focus = iterm_focus_ready_script(suffix);
-        let used_terminal_app =
-            match crate::window::applescript::execute_key_applescript_with_deadline(
-                &iterm_focus,
-                deadline,
-            ) {
-                Ok(()) => false,
-                Err(error) if error == "Tab not found" => true,
-                Err(error) => {
-                    return Err(format!(
-                        "INJECT_FOCUS_UNVERIFIED: 终端聚焦就绪失败，本次按键未发送：{error}"
-                    ));
-                }
-            };
-        let (focus_script, final_script) = if used_terminal_app {
-            (
-                terminal_focus_ready_script(suffix),
-                terminal_send_key_final_script(suffix, key),
-            )
-        } else {
-            (String::new(), iterm_send_key_final_script(suffix, key))
-        };
-        if used_terminal_app {
-            crate::window::applescript::execute_key_applescript_with_deadline(
-                &focus_script,
-                deadline,
-            )
-            .map_err(|error| {
-                format!("INJECT_FOCUS_UNVERIFIED: 终端聚焦就绪失败，本次按键未发送：{error}")
-            })?;
-        }
-        // **焦点后重核原目标**（P1）：同 tty 上 shell 接管进程组时不得继续发键。
-        // `ScreenReadTarget::current` 会重跑 ps（tty/lstart/pgid/tpgid/前台）。
-        match (
-            crate::inject::macos_console::ScreenReadTarget::current(pid),
-            target_before.as_ref(),
-        ) {
-            (Some(current), Some(before)) if current == *before => {}
-            _ => {
-                return Err("INJECT_TARGET_DRIFT: 终端前台进程组已变化，本次按键未发送".into());
-            }
-        }
-        if std::time::Instant::now() >= deadline {
-            return Err("INJECT_SEND_NOT_STARTED: 本次按键未发送（截止时间已到）".into());
-        }
-        pre_write()?;
-        crate::window::applescript::execute_key_applescript_with_deadline(&final_script, deadline)
+        // 单题问答的屏读已经绑定宿主。AppleScript 会先编译整个脚本，不能用
+        // 运行时 not found 守卫规避未安装的 iTerm2 字典。
+        let target = crate::inject::macos_console::ScreenReadTarget::current(pid);
+        self.bound_send_with_pre_write(
+            pid,
+            key,
+            spec,
+            Some(deadline),
+            target.as_ref(),
+            None,
+            Some(pre_write),
+        )
     }
 
     fn locate_and_send_key_spec_deadline(
@@ -1497,6 +1788,38 @@ impl Injector for RealInjector {
         self.bound_send_with_pre_write(pid, key, spec, deadline, target, verify, Some(pre_write))
     }
 
+    /// **1A 窄桥**：与 [`Self::locate_and_send_key_bound_deadline_checked`] 同一执行
+    /// 路径，额外把投递事实与请求内阶段上报给 `observer`（生产 = 批量账本桥）。
+    /// 旧入口保留并转调本方法（observer 为空），调用方 API 不变。
+    #[cfg(target_os = "macos")]
+    #[allow(
+        private_interfaces,
+        reason = "观察者 trait 仅 crate 内实现，方法仍经 pub Injector 分发"
+    )]
+    #[expect(clippy::too_many_arguments, reason = "保留既有平台注入接口与校验边界")]
+    fn locate_and_send_key_bound_deadline_observed(
+        &self,
+        pid: u32,
+        key: &str,
+        spec: &crate::inject::families::FamilySpec,
+        deadline: Option<std::time::Instant>,
+        target: Option<&crate::inject::macos_console::ScreenReadTarget>,
+        verify: Option<&ScreenVerifier<'_>>,
+        pre_write: &dyn Fn() -> Result<(), String>,
+        observer: &dyn crate::inject::delivery_facts::DeliveryObserver,
+    ) -> Result<(), String> {
+        macos_bound_send_key_inner(
+            pid,
+            key,
+            spec,
+            deadline,
+            target,
+            verify,
+            pre_write,
+            Some(observer),
+        )
+    }
+
     /// 【第十五轮 C3】绑定发键真实实现：macOS GUI 先锁 + 焦点就绪 + 原目标复核，
     /// 之后才执行可选的写前检查（会话/实例 + Clear proof → spool 复查 + 截止），
     /// 最后发出**不等待/不换焦**的 final 按键脚本。既有 `Ok(())` 去重逻辑保留。
@@ -1521,6 +1844,7 @@ impl Injector for RealInjector {
                 Some(pw) => pw(),
                 None => Ok(()),
             },
+            None,
         )
     }
 
@@ -1937,18 +2261,101 @@ impl Injector for RealInjector {
 ///
 /// 只读、不取 DB、不取会话锁（发键方已持会话读锁）。`verify=None`（非批量调用方）
 /// 跳过；`verify=Some` 时屏读失败或 verify 拒绝 → 零写错误（绝不发旧屏键）。
-#[cfg(target_os = "macos")]
-fn verify_locked_screen(pid: u32, verify: Option<&ScreenVerifier<'_>>) -> Result<(), String> {
+fn verify_locked_screen(
+    pid: u32,
+    verify: Option<&ScreenVerifier<'_>>,
+    observer: Option<&dyn crate::inject::delivery_facts::DeliveryObserver>,
+) -> Result<(), String> {
     let Some(verify) = verify else {
         return Ok(());
     };
+    use crate::inject::delivery_facts::{DeliveryStage, StageOutcome};
     let Some(lines) = crate::inject::macos_console::read_screen_lines_for_pid(pid) else {
         // **实际写入前**的明确零写：question.rs 的 batch_send_reason 把该前缀
         // 映射为 definitely_unsent（不发、不升 possibly），账本据此回落。
+        if let Some(observer) = observer {
+            observer.stage(DeliveryStage::LockedScreenClear, StageOutcome::ZeroWrite);
+            // 1A 窄桥：锁内屏不可用发生在任何写入之前 —— typed fact 同步上报，
+            // 批量账本只认此事实，不再靠错误文案回退分类。
+            observer.fact(crate::inject::delivery_facts::WriteDispatchFact::NotStarted);
+        }
         return Err("INJECT_SCREEN_ABORT: 锁内屏读不可用——未发任何键".into());
     };
-    verify(&lines)
-        .map_err(|reason| format!("INJECT_SCREEN_ABORT: 锁内最终屏漂移（{reason}）——未发任何键"))
+    verify(&lines).map_err(|reason| {
+        if let Some(observer) = observer {
+            observer.stage(DeliveryStage::LockedScreenClear, StageOutcome::ZeroWrite);
+            observer.fact(crate::inject::delivery_facts::WriteDispatchFact::NotStarted);
+        }
+        format!("INJECT_SCREEN_ABORT: 锁内最终屏漂移（{reason}）——未发任何键")
+    })?;
+    if let Some(observer) = observer {
+        observer.stage(DeliveryStage::LockedScreenClear, StageOutcome::Ok);
+    }
+    Ok(())
+}
+
+/// 1A：聚焦就绪脚本失败（**脚本内无任何发键语句**）→ 零写 + 细分阶段。
+#[cfg(target_os = "macos")]
+fn report_focus_ready_failure(
+    observer: Option<&dyn crate::inject::delivery_facts::DeliveryObserver>,
+    run: &crate::window::applescript::KeyScriptRun,
+) -> String {
+    use crate::inject::delivery_facts::{DeliveryStage, FocusDenial, StageOutcome};
+    if let Some(observer) = observer {
+        let outcome = match run.focus_denial {
+            Some(FocusDenial::TtyMismatch) => StageOutcome::TtyMismatch,
+            Some(FocusDenial::AppNotFrontmost) => StageOutcome::AppNotFrontmost,
+            Some(FocusDenial::Ambiguous) => StageOutcome::Ambiguous,
+            None => StageOutcome::ZeroWrite,
+        };
+        observer.stage(DeliveryStage::TerminalTarget, outcome);
+        observer.fact(crate::inject::delivery_facts::WriteDispatchFact::NotStarted);
+    }
+    match &run.result {
+        Err(error) => format!("INJECT_FOCUS_UNVERIFIED: 终端聚焦就绪失败，本次按键未发送：{error}"),
+        Ok(()) => {
+            // 就绪脚本输出 found 也不代表已写；调用方随后会用锁内屏/目标复核继续。
+            String::new()
+        }
+    }
+}
+
+/// 1A：final 发键脚本的结构化结果 → 阶段与事实 + 原错误。
+#[cfg(target_os = "macos")]
+fn report_final_script(
+    observer: Option<&dyn crate::inject::delivery_facts::DeliveryObserver>,
+    run: crate::window::applescript::KeyScriptRun,
+) -> Result<(), String> {
+    use crate::inject::delivery_facts::{DeliveryStage, StageOutcome, WriteDispatchFact};
+    if let Some(observer) = observer {
+        observer.fact(run.fact);
+        let outcome = match run.fact {
+            WriteDispatchFact::NotStarted => StageOutcome::ZeroWrite,
+            WriteDispatchFact::Dispatched => StageOutcome::Written,
+            WriteDispatchFact::UnknownAfterStart => StageOutcome::Unknown,
+        };
+        observer.stage(DeliveryStage::FinalScript, outcome);
+    }
+    run.result
+}
+
+/// 1A：写前闸（锁内 Clear/实例/截止）拒绝 → 零写阶段 + 事实。
+#[cfg(target_os = "macos")]
+fn report_pre_write(
+    observer: Option<&dyn crate::inject::delivery_facts::DeliveryObserver>,
+    result: Result<(), String>,
+) -> Result<(), String> {
+    use crate::inject::delivery_facts::{DeliveryStage, StageOutcome, WriteDispatchFact};
+    match result {
+        Ok(()) => Ok(()),
+        Err(error) => {
+            if let Some(observer) = observer {
+                observer.stage(DeliveryStage::LockedScreenClear, StageOutcome::ZeroWrite);
+                observer.fact(WriteDispatchFact::NotStarted);
+            }
+            Err(error)
+        }
+    }
 }
 
 #[cfg(target_os = "macos")]
@@ -1960,15 +2367,39 @@ fn macos_bound_send_key_inner(
     target: Option<&crate::inject::macos_console::ScreenReadTarget>,
     verify: Option<&ScreenVerifier<'_>>,
     pre_write: &dyn Fn() -> Result<(), String>,
+    observer: Option<&dyn crate::inject::delivery_facts::DeliveryObserver>,
 ) -> Result<(), String> {
+    use crate::inject::delivery_facts::{DeliveryStage, StageOutcome, WriteDispatchFact};
     use crate::inject::macos_console::{MacTerminalHost, ScreenReadTarget};
+    let zero_write = |error: String| {
+        if let Some(observer) = observer {
+            observer.stage(DeliveryStage::TerminalTarget, StageOutcome::ZeroWrite);
+            observer.fact(WriteDispatchFact::NotStarted);
+        }
+        error
+    };
+    // 1A fix2：本键一开始即把 FinalScript 阶段重置为未进入（NotEntered），
+    // final 真实 spawn 时由进程边界回调记 Started，终局再由当次事实覆写——
+    // 快照永不显示**前一键**结果冒充本键，本键在 final 前停住时如实为 NotEntered
+    // （不冒充 ZeroWrite；确定零写只在 final 边界未启动时成立）。
+    if let Some(observer) = observer {
+        observer.stage(DeliveryStage::FinalScript, StageOutcome::NotEntered);
+    }
     if let Some(reason) = forbidden_key_reason(key) {
-        return Err(reason);
+        return Err(zero_write(reason));
     }
     let deadline =
         deadline.unwrap_or_else(|| std::time::Instant::now() + std::time::Duration::from_secs(30));
-    let target = target.ok_or("INJECT_TARGET_DRIFT: 终端目标不可核验，本次按键未发送")?;
+    let Some(target) = target else {
+        return Err(zero_write(
+            "INJECT_TARGET_DRIFT: 终端目标不可核验，本次按键未发送".into(),
+        ));
+    };
     if ScreenReadTarget::current(pid).as_ref() != Some(target) {
+        if let Some(observer) = observer {
+            observer.stage(DeliveryStage::TerminalTarget, StageOutcome::TtyMismatch);
+            observer.fact(WriteDispatchFact::NotStarted);
+        }
         return Err("INJECT_TARGET_DRIFT: 终端目标已变化，本次按键未发送".into());
     }
     match &target.host {
@@ -1977,46 +2408,97 @@ fn macos_bound_send_key_inner(
             // （此处虽无，仍保留纵深）复制模式/死亡/漂移都必须零发键，
             // 明确回报目标变化原因，不回退其他宿主。
             if ScreenReadTarget::current(pid).as_ref() != Some(target) {
+                if let Some(observer) = observer {
+                    observer.stage(DeliveryStage::TerminalTarget, StageOutcome::TtyMismatch);
+                    observer.fact(WriteDispatchFact::NotStarted);
+                }
                 return Err("INJECT_TARGET_DRIFT: 终端 pane 状态已变化，本次按键未发送".into());
             }
             // 【T7 P1】GUI/宿主锁内**新屏**复核（同目标）：锁外缓存屏不得作为
             // 最终验证依据——等待期间用户可能已切题/改选项。读失败或 verify 漂移
             // 一律零写。
-            verify_locked_screen(pid, verify)?;
+            verify_locked_screen(pid, verify, observer)?;
             // round 13：底层写前检查（目标核验完成之后、首次写入之前）。
-            pre_write()?;
+            report_pre_write(observer, pre_write())?;
             let mut command = std::process::Command::new("tmux");
             command.args(tmux_key_args(pane_id, key));
-            let output = crate::window::applescript::command_with_deadline(&mut command, deadline)
-                .map_err(|error| {
-                    // spawn 前失败（并发槽/启动失败/截止先于 spawn）是确定未发送；
-                    // 只有命令已启动后的超时/读错才可能是「已送达但结果未知」。
-                    let definite_zero = [
-                        "COMMAND_SPAWN_FAIL",
-                        "COMMAND_CONCURRENCY_LIMIT",
-                        "COMMAND_DEADLINE_EXPIRED",
-                        "INJECT_DEADLINE_EXPIRED",
-                    ]
-                    .iter()
-                    .any(|prefix| error.starts_with(prefix));
-                    if definite_zero {
-                        format!("INJECT_SEND_NOT_STARTED: 本次按键未发送：{error}")
-                    } else {
-                        format!(
-                            "INJECT_FOCUS_DRIFT_UNCERTAIN: 按键可能已送达，请先核对终端：{error}"
-                        )
+            // 1A fix：共用进程边界的结构化启动事实（command_with_deadline_observed）
+            // 直接定本键阶段/事实——deadline 先于 spawn 时边界保留 NotStarted，
+            // 不再被外层 INJECT_SEND_NOT_STARTED 文案包装后按内层码回猜。
+            let output = match crate::window::applescript::command_with_deadline_observed(
+                &mut command,
+                deadline,
+                &mut || {
+                    // 真实 spawn 成功点：记当次运行中阶段（仅诊断，不改变投递事实）。
+                    if let Some(observer) = observer {
+                        observer.stage(DeliveryStage::FinalScript, StageOutcome::Started);
                     }
-                })?;
+                },
+            ) {
+                run @ crate::window::applescript::CommandWithDeadlineRun {
+                    result: Ok(_), ..
+                } => run.result.expect("Ok 分支已由模式保证"),
+                run => {
+                    let error = run.result.expect_err("Err 分支已由模式保证");
+                    let fact = run.fact;
+                    // Dispatched 只在 Ok 时产生；Err 分支的 Dispatched 不可能出现，
+                    // 保守按启动后未知处置（绝不当零写）。
+                    let fact = if fact == WriteDispatchFact::Dispatched {
+                        WriteDispatchFact::UnknownAfterStart
+                    } else {
+                        fact
+                    };
+                    if let Some(observer) = observer {
+                        observer.stage(
+                            DeliveryStage::FinalScript,
+                            match fact {
+                                WriteDispatchFact::NotStarted => StageOutcome::ZeroWrite,
+                                _ => StageOutcome::Unknown,
+                            },
+                        );
+                        observer.fact(fact);
+                    }
+                    return Err(match fact {
+                        WriteDispatchFact::NotStarted => {
+                            format!("INJECT_SEND_NOT_STARTED: 本次按键未发送：{error}")
+                        }
+                        _ => format!(
+                            "INJECT_FOCUS_DRIFT_UNCERTAIN: 按键可能已送达，请先核对终端：{error}"
+                        ),
+                    });
+                }
+            };
             if output.success {
+                if let Some(observer) = observer {
+                    observer.stage(DeliveryStage::FinalScript, StageOutcome::Written);
+                    observer.fact(WriteDispatchFact::Dispatched);
+                }
                 Ok(())
             } else {
+                if let Some(observer) = observer {
+                    observer.stage(DeliveryStage::FinalScript, StageOutcome::Unknown);
+                    observer.fact(WriteDispatchFact::UnknownAfterStart);
+                }
                 Err("INJECT_TMUX_KEY_FAIL: tmux 按键结果不确定，请核对终端".into())
             }
         }
         host => {
-            let _guard = gui_key_lock(Some(deadline))?;
+            let _guard = match gui_key_lock(Some(deadline)) {
+                Ok(guard) => guard,
+                Err(error) => {
+                    if let Some(observer) = observer {
+                        observer.stage(DeliveryStage::TerminalTarget, StageOutcome::ZeroWrite);
+                        observer.fact(WriteDispatchFact::NotStarted);
+                    }
+                    return Err(error);
+                }
+            };
             if ScreenReadTarget::current(pid).as_ref() != Some(target) {
-                return Err("INJECT_TARGET_DRIFT: 终端目标已变化，本次按键未发送".into());
+                if let Some(observer) = observer {
+                    observer.stage(DeliveryStage::TerminalTarget, StageOutcome::TtyMismatch);
+                    observer.fact(WriteDispatchFact::NotStarted);
+                }
+                return Err("INJECT_TARGET_DRIFT: 终端前台进程组已变化，本次按键未发送".into());
             }
             let suffix = target
                 .identity
@@ -2024,75 +2506,56 @@ fn macos_bound_send_key_inner(
                 .rsplit('/')
                 .next()
                 .unwrap_or(&target.identity.tty);
-            if is_high_impact_key(key) {
-                // 设计 A：聚焦就绪（≤400ms ready 循环）在第一段脚本内完成，
-                // 返回后立即在 Rust 侧重跑 current(pid)（含 ps foreground），
-                // 才把发键脚本交出去——就绪窗内 shell 接管 tty/tpgid 可以拦截。
-                let focus_script = match host {
-                    MacTerminalHost::ITerm2 { .. } => iterm_focus_ready_script(suffix),
-                    MacTerminalHost::TerminalApp { .. } => terminal_focus_ready_script(suffix),
-                    MacTerminalHost::Tmux { .. } => unreachable!(),
-                };
-                // 就绪段不含任何发键动作：超时/启动失败/脚本错误都证明零发送，
-                // 必须映射为确定未发送码（INJECT_FOCUS_UNVERIFIED 在
-                // key_definitely_unsent 白名单内），不得沿用「可能已送达」。
-                crate::window::applescript::execute_key_applescript_with_deadline(
+            let focus_script = match host {
+                MacTerminalHost::ITerm2 { .. } => iterm_focus_ready_script(suffix),
+                MacTerminalHost::TerminalApp { .. } => terminal_focus_ready_script(suffix),
+                MacTerminalHost::Tmux { .. } => unreachable!(),
+            };
+            // 设计 A：聚焦就绪（≤400ms ready 循环）在第一段脚本内完成，返回后
+            // 立即在 Rust 侧重跑 current(pid)（含 ps foreground），才把发键脚本
+            // 交出去——就绪窗内 shell 接管 tty/tpgid 可以拦截。就绪段不含任何
+            // 发键动作：任何失败都证明零发送（事实 = NotStarted）。
+            let ready_run =
+                crate::window::applescript::execute_key_applescript_with_deadline_observed(
                     &focus_script,
                     deadline,
-                )
-                .map_err(|error| {
-                    format!("INJECT_FOCUS_UNVERIFIED: 终端聚焦就绪失败，本次按键未发送：{error}")
-                })?;
-                if ScreenReadTarget::current(pid).as_ref() != Some(target) {
-                    return Err("INJECT_TARGET_DRIFT: 终端前台进程组已变化，本次按键未发送".into());
-                }
-                let key_script = match host {
-                    MacTerminalHost::ITerm2 { .. } => iterm_send_key_final_script(suffix, key),
-                    MacTerminalHost::TerminalApp { .. } => {
-                        terminal_send_key_final_script(suffix, key)
-                    }
-                    MacTerminalHost::Tmux { .. } => unreachable!(),
-                };
-                // 【T7 P1】GUI 锁 + 聚焦就绪 + 原目标复核之后，用**锁内新屏**验证
-                // 不可变 BoundAction；屏不可用/漂移 → 零写（不得凭锁前缓存屏发键）。
-                verify_locked_screen(pid, verify)?;
-                // round 13：首次写前检查。
-                pre_write()?;
-                crate::window::applescript::execute_key_applescript_with_deadline(
-                    &key_script,
-                    deadline,
-                )
-            } else {
-                // round 14：**所有** checked GUI 按键（含非高影响键）都先完成聚焦
-                // 等待 + 目标复核，再 pre_write，最后用**不再等待/换焦**的 final 脚本。
-                let focus_script = match host {
-                    MacTerminalHost::ITerm2 { .. } => iterm_focus_ready_script(suffix),
-                    MacTerminalHost::TerminalApp { .. } => terminal_focus_ready_script(suffix),
-                    MacTerminalHost::Tmux { .. } => unreachable!(),
-                };
-                crate::window::applescript::execute_key_applescript_with_deadline(
-                    &focus_script,
-                    deadline,
-                )
-                .map_err(|error| {
-                    format!("INJECT_FOCUS_UNVERIFIED: 终端聚焦就绪失败，本次按键未发送：{error}")
-                })?;
-                if ScreenReadTarget::current(pid).as_ref() != Some(target) {
-                    return Err("INJECT_TARGET_DRIFT: 终端前台进程组已变化，本次按键未发送".into());
-                }
-                // 【T7 P1】锁内新屏验证（同目标），之后才 pre_write → final 发键。
-                verify_locked_screen(pid, verify)?;
-                pre_write()?;
-                // final 脚本只做「焦点/会话仍是目标」的守卫 + 发键，不再 select/activate。
-                let script = match host {
-                    MacTerminalHost::ITerm2 { .. } => iterm_send_key_final_script(suffix, key),
-                    MacTerminalHost::TerminalApp { .. } => {
-                        terminal_send_key_final_script(suffix, key)
-                    }
-                    MacTerminalHost::Tmux { .. } => unreachable!(),
-                };
-                crate::window::applescript::execute_key_applescript_with_deadline(&script, deadline)
+                );
+            if ready_run.result.is_err() {
+                return Err(report_focus_ready_failure(observer, &ready_run));
             }
+            if ScreenReadTarget::current(pid).as_ref() != Some(target) {
+                if let Some(observer) = observer {
+                    observer.stage(DeliveryStage::TerminalTarget, StageOutcome::TtyMismatch);
+                    observer.fact(WriteDispatchFact::NotStarted);
+                }
+                return Err("INJECT_TARGET_DRIFT: 终端前台进程组已变化，本次按键未发送".into());
+            }
+            if let Some(observer) = observer {
+                observer.stage(DeliveryStage::TerminalTarget, StageOutcome::Ok);
+            }
+            // 【T7 P1】GUI 锁 + 聚焦就绪 + 原目标复核之后，用**锁内新屏**验证
+            // 不可变 BoundAction；屏不可用/漂移 → 零写（不得凭锁前缓存屏发键）。
+            verify_locked_screen(pid, verify, observer)?;
+            // round 13/14：首次写前检查（Clear/实例/截止）。
+            report_pre_write(observer, pre_write())?;
+            // final 脚本只做「焦点/会话仍是目标」的守卫 + 发键，不再 select/activate。
+            let script = match host {
+                MacTerminalHost::ITerm2 { .. } => iterm_send_key_final_script(suffix, key),
+                MacTerminalHost::TerminalApp { .. } => terminal_send_key_final_script(suffix, key),
+                MacTerminalHost::Tmux { .. } => unreachable!(),
+            };
+            let run =
+                crate::window::applescript::execute_key_applescript_with_deadline_observed_started(
+                    &script,
+                    deadline,
+                    &mut || {
+                        // final 子进程真实 spawn 成功点：记当次运行中阶段（仅诊断）。
+                        if let Some(observer) = observer {
+                            observer.stage(DeliveryStage::FinalScript, StageOutcome::Started);
+                        }
+                    },
+                );
+            report_final_script(observer, run)
         }
     }
 }
@@ -2412,7 +2875,8 @@ mod tests {
         .unwrap();
         for (name, script) in [
             ("ps", "#!/bin/sh\nprintf 'ttys987 Mon Jan  1 00:00:00 2024 1234 1234 S+\\n'\n"),
-            ("pgrep", "#!/bin/sh\n[ \"$2\" = tmux ]\n"),
+            // 生产探测已是 `pgrep -a -x <name>`（macos_console），进程名在 $3。
+            ("pgrep", "#!/bin/sh\n[ \"$3\" = tmux ]\n"),
             ("tmux", "#!/bin/sh\ncase \"$1\" in\n list-panes) printf '%%42 /dev/ttys987 0 0\\n' ;;\n capture-pane)\n  printf '%s\\n' \"$4\" >> \"$TUVIS_BOUND_TEXT_DIR/captures\"\n  if [ ! -e \"$TUVIS_BOUND_TEXT_DIR/text\" ]; then printf 'initial screen\\n'; exit 0; fi\n  if [ \"$TUVIS_BOUND_TEXT_CASE\" = missing ]; then exit 1; fi\n  while IFS= read -r line; do printf '%s\\n' \"$line\"; done < \"$TUVIS_BOUND_TEXT_DIR/screen\" ;;\n send-keys)\n  if [ \"$4\" = -l ]; then printf '%s %s\\n' \"$3\" \"$6\" >> \"$TUVIS_BOUND_TEXT_DIR/text\"; else printf '%s %s\\n' \"$3\" \"$4\" >> \"$TUVIS_BOUND_TEXT_DIR/keys\"; fi ;;\n *) exit 2 ;;\nesac\n"),
             ("osascript", "#!/bin/sh\nprintf 'called\\n' >> \"$TUVIS_BOUND_TEXT_DIR/osascript-called\"\nexit 1\n"),
         ] {
@@ -2552,8 +3016,8 @@ printf 'ttys987 Mon Jan  1 00:00:00 2024 1234 1234 S+\n'
 "#;
         const PGREP: &str = r#"#!/bin/sh
 case "$TUVIS_BOUND_KEY_CASE" in
-  foreground|consistent_gui|ready_fail) [ "$2" = Terminal ];;
-  *) [ "$2" = tmux ];;
+  foreground|consistent_gui|ready_fail) [ "$3" = Terminal ];;
+  *) [ "$3" = tmux ];;
 esac
 "#;
         const TMUX: &str = r#"#!/bin/sh
@@ -2758,7 +3222,7 @@ esac
         let dir = tempfile::tempdir().unwrap();
         for (name, script) in [
             ("ps", "#!/bin/sh\nprintf 'ttys987 Mon Jan  1 00:00:00 2024 1234 1234 S+\\n'\n"),
-            ("pgrep", "#!/bin/sh\n[ \"$2\" = Terminal ]\n"),
+            ("pgrep", "#!/bin/sh\n[ \"$3\" = Terminal ]\n"),
             (
                 "tmux",
                 "#!/bin/sh\nif [ -e \"$TUVIS_TERMINAL_APP_BOUND_DIR/dispatch\" ]; then printf '%s\\n' \"$*\" >> \"$TUVIS_TERMINAL_APP_BOUND_DIR/tmux-called\"; exit 0; fi\nexit 1\n",
@@ -3300,6 +3764,202 @@ esac
         assert!(s.contains(r#"do script "hi" in t"#));
     }
 
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn terminal_manual_send_rechecks_idle_frame_before_do_script() {
+        let script = terminal_do_script_if_idle(
+            123,
+            "ttys001",
+            "Wed Dec 9 08:01:02 2026",
+            "hi",
+            &["────", "❯", "────", "⏸ manual mode on"],
+        );
+        let bound = script.find("/dev/ttys001").unwrap();
+        let compare = script
+            .find("item pos of observedLines is not item j of expectedLines")
+            .unwrap();
+        let write = script.find("do script \"hi\"").unwrap();
+        let foreground = script.find("my verifyForeground()").unwrap();
+        assert!(bound < compare && compare < foreground && foreground < write);
+        assert!(script.contains("/bin/ps -p 123"));
+        assert!(script.contains("Wed Dec 9 08:01:02 2026"));
+        assert!(script[compare..write].contains("return \"focus mismatch\""));
+    }
+
+    /// 用**生产脚本内的写前守卫**（`do shell script` 实参里的整条管道）跑合成
+    /// `ps` 行：只把管道左侧的 `/bin/ps` 换成 `printf`，`/usr/bin/awk` 及其程序
+    /// 保持逐字节生产原样。返回值是守卫的真实 stdout（trim 后）。
+    #[cfg(target_os = "macos")]
+    fn run_production_foreground_guard(bound_start: &str, ps_line: &str) -> String {
+        run_production_foreground_guard_raw(bound_start, &format!("printf '%s\\n' '{ps_line}'"))
+    }
+
+    /// 同 [`run_production_foreground_guard`]，但管道左侧由调用方给出完整命令——
+    /// 用于构造零字节输入、多行污染、上游非零退出等 `printf` 表达不了的情形。
+    #[cfg(target_os = "macos")]
+    fn run_production_foreground_guard_raw(bound_start: &str, ps_producer: &str) -> String {
+        let script = terminal_do_script_if_idle(123, "ttys001", bound_start, "hi", &["❯"]);
+        // AppleScript 字符串字面量里的 `\"` / `\\` 在编译后还原为 `"` / `\`；
+        // 这里做同样的还原，保证执行的就是运行时那条 shell 管道。
+        let shell_line = script
+            .lines()
+            .find_map(|line| line.trim().strip_prefix("return do shell script \""))
+            .and_then(|rest| {
+                rest.strip_suffix('"')
+                    .map(|inner| inner.replace("\\\"", "\"").replace("\\\\", "\\"))
+            })
+            .expect("生产脚本必须含写前环境守卫");
+        let awk = shell_line
+            .split_once(" | /usr/bin/awk")
+            .map(|(_, rest)| rest)
+            .unwrap_or_else(|| panic!("守卫必须经 /usr/bin/awk：{shell_line}"));
+        assert!(
+            shell_line.starts_with("/bin/ps -p 123 "),
+            "守卫必须绑定本次 pid：{shell_line}"
+        );
+        let command = format!("{ps_producer} | /usr/bin/awk{awk}");
+        let output = std::process::Command::new("/bin/sh")
+            .arg("-c")
+            .arg(&command)
+            .output()
+            .expect("应能执行生产守卫");
+        if !output.status.success() {
+            panic!("生产守卫必须正常退出：{command}");
+        }
+        String::from_utf8_lossy(&output.stdout).trim().to_string()
+    }
+
+    /// 中文 `lstart` 只有 4 段（整行 8 列），英文 5 段（9 列）。生产守卫必须
+    /// 按右侧固定后缀解析，两种语言各自与已绑定启动时间逐字比较后都只输出
+    /// `bound`——修复前写死 `$2..$6` 会让中文行错位并拒绝写入。
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn terminal_foreground_guard_accepts_en_and_localized_start() {
+        assert_eq!(
+            run_production_foreground_guard(
+                "Fri Dec 11 15:21:17 2026",
+                "ttys001 Fri Dec 11 15:21:17 2026 91401 91401 S+"
+            ),
+            "bound"
+        );
+        assert_eq!(
+            run_production_foreground_guard(
+                "五 12月/11 15:21:17 2026",
+                "ttys001 五 12月/11 15:21:17 2026 91401 91401 S+"
+            ),
+            "bound"
+        );
+    }
+
+    /// 写前守卫的拒绝面：错 TTY / 启动时间不符（含跨语言比较）/ 进程组不等或
+    /// 非正 / 非法进程组 / 无 `+` / `T` `Z` 状态 / 截断 / 空输入，一律不输出
+    /// `bound`（脚本据此 `focus mismatch`，停在写前）。
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn terminal_foreground_guard_rejects_unbound_identities() {
+        let start = "五 12月/11 15:21:17 2026";
+        for (name, line) in [
+            ("错 TTY", "ttys002 五 12月/11 15:21:17 2026 91401 91401 S+"),
+            (
+                "启动时间不符",
+                "ttys001 五 12月/11 15:22:00 2026 91401 91401 S+",
+            ),
+            (
+                "跨语言启动时间",
+                "ttys001 Fri Dec 11 15:21:17 2026 91401 91401 S+",
+            ),
+            (
+                "非前台进程组",
+                "ttys001 五 12月/11 15:21:17 2026 91401 91402 S+",
+            ),
+            ("零进程组", "ttys001 五 12月/11 15:21:17 2026 0 0 S+"),
+            (
+                "pgid 非数字",
+                "ttys001 五 12月/11 15:21:17 2026 abc 91401 S+",
+            ),
+            (
+                "tpgid 非数字",
+                "ttys001 五 12月/11 15:21:17 2026 91401 abc S+",
+            ),
+            ("无 +", "ttys001 五 12月/11 15:21:17 2026 91401 91401 S"),
+            ("T 状态", "ttys001 五 12月/11 15:21:17 2026 91401 91401 T+"),
+            ("Z 状态", "ttys001 五 12月/11 15:21:17 2026 91401 91401 Z+"),
+            (
+                "状态列非状态字母",
+                "ttys001 五 12月/11 15:21:17 2026 91401 91401 ++",
+            ),
+            (
+                "截断缺状态列",
+                "ttys001 五 12月/11 15:21:17 2026 91401 91401",
+            ),
+            ("日期无时刻", "ttys001 五 12月/11 2026 91401 91401 S+"),
+        ] {
+            assert_eq!(
+                run_production_foreground_guard(start, line),
+                "",
+                "{name} 必须停在写前：{line}"
+            );
+        }
+    }
+
+    /// 契约边界：守卫核对的是**可信的单行 `ps` 输出**。零字节输入、恰好 8 列但
+    /// 绑定串也畸形、以及多行污染（哪怕其中一行完全合法）都不算核实成功。
+    /// `ps` 真正失败时 stdout 为空（不产出任何行）→ 守卫无输出，脚本停在写前。
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn terminal_foreground_guard_requires_one_trusted_ps_row() {
+        let start = "五 12月/11 15:21:17 2026";
+        let good = "ttys001 五 12月/11 15:21:17 2026 91401 91401 S+";
+        // 零字节输入（不是「一个空行」）
+        assert_eq!(
+            run_production_foreground_guard_raw(start, "printf ''"),
+            "",
+            "零字节输入必须停在写前"
+        );
+        // 恰好 8 列、但启动时间缺时刻（`Fri Dec 11 2026` 也是 4 段）：
+        // 两侧同形也必须被冒号判据拒绝——这条真正走到 `obs ~ /:/` 那一支。
+        assert_eq!(
+            run_production_foreground_guard(
+                "Fri Dec 11 2026",
+                "ttys001 Fri Dec 11 2026 91401 91401 S+"
+            ),
+            "",
+            "绑定串缺时刻必须停在写前"
+        );
+        assert_eq!(
+            run_production_foreground_guard(
+                "五 12月/11 2026",
+                "ttys001 五 12月/11 2026 91401 91401 S+"
+            ),
+            "",
+            "中文绑定串缺时刻必须停在写前"
+        );
+        // 多行污染：合法行 + 非法行 / 两条合法行
+        assert_eq!(
+            run_production_foreground_guard_raw(
+                start,
+                &format!("printf '%s\\n%s\\n' '{good}' 'ttys001 五 12月/11 15:21:17 2026 91401 91402 S+'")
+            ),
+            "",
+            "混入非法行必须停在写前"
+        );
+        assert_eq!(
+            run_production_foreground_guard_raw(
+                start,
+                &format!("printf '%s\\n%s\\n' '{good}' '{good}'")
+            ),
+            "",
+            "多行输出不得计为核实成功"
+        );
+        // `ps -p <不存在 pid>` 的真实形状：退出码 1，stdout 与 stderr 都为空
+        // → 守卫无输出。这里按同一形状注入（无任何行）。
+        assert_eq!(
+            run_production_foreground_guard_raw(start, "false"),
+            "",
+            "上游无输出时守卫必须停在写前"
+        );
+    }
+
     #[test]
     fn terminal_send_key_script_activate_and_keystroke() {
         // Terminal.app 单键走「activate + keystroke」变体，标签级 tty 精确匹配
@@ -3319,7 +3979,7 @@ esac
             .rfind(tty_guard)
             .expect("缺少发键前最终 TTY 失配终止守卫");
         let focus_guard = format!(
-            "if frontmost of process \"{process}\" is false then return \"focus mismatch\""
+            "if frontmost of process \"{process}\" is false then return \"focus mismatch app\""
         );
         let focus = before_action
             .rfind(&focus_guard)
@@ -3332,7 +3992,7 @@ esac
         let script = iterm_send_key_script("ttys005", "enter");
         assert_key_guards_precede_action(
             &script,
-            r#"if tty of current session of current tab of current window is not "/dev/ttys005" then return "focus mismatch""#,
+            r#"if tty of current session of current tab of current window is not "/dev/ttys005" then return "focus mismatch tty""#,
             "iTerm2",
         );
     }
@@ -3342,7 +4002,7 @@ esac
         let script = terminal_send_key_script("ttys005", "enter");
         assert_key_guards_precede_action(
             &script,
-            r#"if tty of selected tab of front window is not "/dev/ttys005" then return "focus mismatch""#,
+            r#"if tty of selected tab of front window is not "/dev/ttys005" then return "focus mismatch tty""#,
             "Terminal",
         );
     }
@@ -3358,13 +4018,13 @@ esac
                 (
                     iterm_focus_ready_script("ttys005"),
                     iterm_send_key_final_script("ttys005", key),
-                    r#"if tty of current session of current tab of current window is not "/dev/ttys005" then return "focus mismatch""#,
+                    r#"if tty of current session of current tab of current window is not "/dev/ttys005" then return "focus mismatch tty""#,
                     "iTerm2",
                 ),
                 (
                     terminal_focus_ready_script("ttys005"),
                     terminal_send_key_final_script("ttys005", key),
-                    r#"if tty of selected tab of front window is not "/dev/ttys005" then return "focus mismatch""#,
+                    r#"if tty of selected tab of front window is not "/dev/ttys005" then return "focus mismatch tty""#,
                     "Terminal",
                 ),
             ] {

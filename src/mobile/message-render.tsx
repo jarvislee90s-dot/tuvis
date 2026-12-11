@@ -953,8 +953,15 @@ export function useMessageRenderers({
         case "user":
           // md-body：markdown 排版层（Bug 5——preflight 拍平标题/列表的修复锚点）
           return (
-            <div className="md-body text-[length:var(--read-body,14px)]">
-              {renderMarkdown(m.content, messageId)}
+            <div>
+              <div className="md-body text-[length:var(--read-body,14px)]">
+                {renderMarkdown(m.content, messageId)}
+              </div>
+              {m.content !== "" && (
+                <div className="mt-1 flex justify-end">
+                  <CopyButton text={m.content} label={i18n.t("mobile.msgRender.copy")} />
+                </div>
+              )}
             </div>
           );
         case "thinking":
@@ -965,9 +972,16 @@ export function useMessageRenderers({
           );
         case "tool-result":
           return (
-            <pre className="overflow-x-auto rounded-lg border border-[var(--cb)] bg-[var(--cbg)] p-2 text-[length:var(--read-secondary,13px)] break-words whitespace-pre-wrap text-[var(--tx)]">
-              {renderLinkifiedText(m.content, messageId)}
-            </pre>
+            <div>
+              <pre className="overflow-x-auto rounded-lg border border-[var(--cb)] bg-[var(--cbg)] p-2 text-[length:var(--read-secondary,13px)] break-words whitespace-pre-wrap text-[var(--tx)]">
+                {renderLinkifiedText(m.content, messageId)}
+              </pre>
+              {m.content !== "" && (
+                <div className="mt-1 flex justify-end">
+                  <CopyButton text={m.content} label={i18n.t("mobile.msgRender.copy")} />
+                </div>
+              )}
+            </div>
           );
         case "plan": {
           // T1 一等计划卡片：后端已把 ExitPlanMode 形态（input.plan 非空）升格为

@@ -77,7 +77,7 @@ pub(crate) fn read_recent_lines_with_budget_under(
 }
 
 #[cfg(unix)]
-fn open_nofollow_under(trust_root: &Path, path: &Path) -> std::io::Result<File> {
+pub(crate) fn open_nofollow_under(trust_root: &Path, path: &Path) -> std::io::Result<File> {
     use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
     use std::os::unix::ffi::OsStrExt;
 
@@ -150,7 +150,7 @@ fn open_nofollow_under(trust_root: &Path, path: &Path) -> std::io::Result<File> 
 }
 
 #[cfg(windows)]
-fn open_nofollow_under(trust_root: &Path, path: &Path) -> std::io::Result<File> {
+pub(crate) fn open_nofollow_under(trust_root: &Path, path: &Path) -> std::io::Result<File> {
     use std::os::windows::fs::{FileTypeExt, OpenOptionsExt};
     // 0x0020_0000 = FILE_FLAG_OPEN_REPARSE_POINT（打开重解析点本身而非目标）。
     const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;

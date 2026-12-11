@@ -977,20 +977,26 @@ fn parse_claude_footer(lines: &[String]) -> Option<MamMode> {
         .map(|line| line.trim())
         .filter(|line| !line.is_empty())
         .collect();
+    let divider = |line: &str| {
+        line.chars().filter(|&ch| ch == '─').count() >= 4
+            && line.chars().all(|ch| matches!(ch, '─' | ' '))
+    };
     let index = visible.windows(3).rposition(|w| {
-        w[0].chars().filter(|c| *c == '─').count() >= 4 && (w[1] == ">" || w[1] == "❯")
+        w[0].chars().filter(|c| *c == '─').count() >= 4 && matches!(w[1], ">" | "❯")
     })?;
-    if index + 3 != visible.len() {
-        return None;
-    }
-    for line in &visible[index + 2..] {
-        let lower = line.to_lowercase();
-        let structured = lower.contains("shift+tab to cycle")
-            || lower.contains("for agents")
-            || lower.contains("for shortuts");
-        if !structured || !line.starts_with(['⏸', '⏵']) {
-            continue;
-        }
+    // Claude 的输入区也可能上下各有一条纯横线。两种布局都只读最后一行，
+    // 不从正文、历史快捷键提示或弹框回推当前档位。
+    let line = match &visible[index + 2..] {
+        [line] => *line,
+        [separator, line] if divider(visible[index]) && divider(separator) => *line,
+        _ => return None,
+    };
+    let lower = line.to_lowercase();
+    let structured = lower.contains("shift+tab to cycle")
+        || lower.contains("for agents")
+        || lower.contains("for shortuts")
+        || lower.contains("for shortcuts");
+    if structured && line.starts_with(['⏸', '⏵']) {
         if lower.contains("accept edits on") {
             return Some(MamMode::AcceptEdits);
         }
@@ -1004,18 +1010,8 @@ fn parse_claude_footer(lines: &[String]) -> Option<MamMode> {
             return Some(MamMode::Default);
         }
     }
-    let separator = footer
-        .iter()
-        .any(|line| line.trim().chars().filter(|c| *c == '─').count() >= 4);
-    let prompt = footer.iter().any(|line| line.trim() == ">");
-    let shortcuts = footer
-        .iter()
-        .any(|line| line.to_lowercase().contains("? for shortcuts"));
-    if separator && prompt && shortcuts {
-        Some(MamMode::Default)
-    } else {
-        None
-    }
+    (lower == "? for shortcuts" || lower.starts_with("? for shortcuts ·"))
+        .then_some(MamMode::Default)
 }
 
 /// 输入区/底栏边界行判据（`>` / `❯` 输入提示、`╰─…─╯` 圆角框底边、`─`≥4 纯分隔线）。
@@ -5022,6 +5018,45 @@ mod tests {
             parse_mode_from_screen("claude", &screen),
             Some(MamMode::Plan)
         );
+    }
+
+    #[test]
+    fn claude_captured_double_divider_footer_reports_plan() {
+        let screen: Vec<String> =
+            include_str!("../../../tests/fixtures/e-stage2/claude-interrupted-state.txt")
+                .lines()
+                .map(str::to_owned)
+                .collect();
+        assert_eq!(
+            parse_mode_from_screen("claude", &screen),
+            Some(MamMode::Plan)
+        );
+        let mut changed = screen;
+        changed.push("Would you like to proceed?".to_owned());
+        assert_eq!(parse_mode_from_screen("claude", &changed), None);
+    }
+
+    #[test]
+    fn claude_double_divider_does_not_use_historical_shortcuts() {
+        let screen = lines(&[
+            "? for shortcuts",
+            "────────",
+            ">",
+            "────────",
+            "Would you like to proceed?",
+        ]);
+        assert_eq!(parse_mode_from_screen("claude", &screen), None);
+    }
+
+    #[test]
+    fn claude_double_divider_ignores_prose_with_horizontal_rules() {
+        let screen = lines(&[
+            "──── not a divider ────",
+            "❯",
+            "────────",
+            "⏸ plan mode on (shift+tab to cycle)",
+        ]);
+        assert_eq!(parse_mode_from_screen("claude", &screen), None);
     }
 
     #[test]

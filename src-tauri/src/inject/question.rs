@@ -158,6 +158,10 @@ pub(crate) struct BatchWriteLedger {
     /// 分离：HTTP 超时分支用「work_inflight 且 fact 仍为零写」区分「排队中未写」
     /// 与「可能已写」；worker 明确零写终止时必须清掉它。
     work_inflight: std::sync::atomic::AtomicBool,
+    /// 【1A】请求内脱敏阶段账本（仅枚举/计数，无屏面/正文/错误原文）：随本账本
+    /// 生灭，由 macOS checked 按键的 `LedgerObserver` 与端点认领点写入，供 1B
+    /// 同请求定位（`remote::api` 终局 debug 输出快照）与测试读回。
+    stages: crate::inject::delivery_facts::DeliveryStageLedger,
 }
 
 impl BatchWriteLedger {
@@ -248,6 +252,72 @@ impl BatchWriteLedger {
     #[cfg(test)]
     pub(crate) fn has_unresolved_or_written(&self) -> bool {
         !matches!(self.load_level(), BatchWriteFact::DefinitelyUnsent)
+    }
+    /// 【1A】记录请求内阶段（枚举/计数脱敏；见 `DeliveryStageLedger`）。
+    pub(crate) fn record_stage(
+        &self,
+        stage: crate::inject::delivery_facts::DeliveryStage,
+        outcome: crate::inject::delivery_facts::StageOutcome,
+    ) {
+        self.stages.record(stage, outcome);
+    }
+    /// 【1A】阶段快照（供端点终局输出与测试读回；不含任何屏面/正文）。
+    pub(crate) fn stage_snapshot(&self) -> crate::inject::delivery_facts::DeliveryStageSnapshot {
+        self.stages.snapshot()
+    }
+}
+
+/// 【1A 窄桥】批量账本观察者：把 macOS checked 按键路径的 **typed 投递事实**
+/// 直接结算到本请求账本（单调推进：NotStarted 只从 InFlight 回落、Dispatched
+/// 至少 Written、UnknownAfterStart 升 PossiblyWritten——前键已写后键零写
+/// 绝不降级），并把同次尝试聚合的最强事实记入 `attempt` 供发送层结算时
+/// 优先于错误文案。阶段记录同步写入请求内阶段账本。
+#[cfg(any(target_os = "macos", test))]
+pub(crate) struct LedgerObserver<'a> {
+    ledger: &'a BatchWriteLedger,
+    attempt: &'a std::cell::Cell<Option<crate::inject::delivery_facts::WriteDispatchFact>>,
+}
+
+#[cfg(any(target_os = "macos", test))]
+impl<'a> LedgerObserver<'a> {
+    pub(crate) fn new(
+        ledger: &'a BatchWriteLedger,
+        attempt: &'a std::cell::Cell<Option<crate::inject::delivery_facts::WriteDispatchFact>>,
+    ) -> Self {
+        Self { ledger, attempt }
+    }
+}
+
+#[cfg(any(target_os = "macos", test))]
+impl crate::inject::delivery_facts::DeliveryObserver for LedgerObserver<'_> {
+    fn fact(&self, fact: crate::inject::delivery_facts::WriteDispatchFact) {
+        use crate::inject::delivery_facts::WriteDispatchFact;
+        // 聚合本 attempt 最强事实（Unknown > Dispatched > NotStarted），
+        // 供 settle_send_fact_observed 在发送返回后权威结算。
+        let rank = |f: WriteDispatchFact| match f {
+            WriteDispatchFact::NotStarted => 1u8,
+            WriteDispatchFact::Dispatched => 2,
+            WriteDispatchFact::UnknownAfterStart => 3,
+        };
+        if self
+            .attempt
+            .get()
+            .is_none_or(|prev| rank(fact) > rank(prev))
+        {
+            self.attempt.set(Some(fact));
+        }
+        match fact {
+            WriteDispatchFact::NotStarted => self.ledger.mark_definitely_unsent_from_inflight(),
+            WriteDispatchFact::Dispatched => self.ledger.mark_written(),
+            WriteDispatchFact::UnknownAfterStart => self.ledger.mark_possibly_written(),
+        }
+    }
+    fn stage(
+        &self,
+        stage: crate::inject::delivery_facts::DeliveryStage,
+        outcome: crate::inject::delivery_facts::StageOutcome,
+    ) {
+        self.ledger.record_stage(stage, outcome);
     }
 }
 
@@ -4080,9 +4150,26 @@ pub(crate) fn probe_review_screen(lines: &[String]) -> ScreenStep {
 /// 也可能该版本的文案不同，调用方据此下发 `Some(false)` 而不是谎报完成（同 `mode`
 /// 侧 `receipt_seen` 的裁决）。
 pub(crate) fn probe_answered_receipt(lines: &[String]) -> bool {
-    lines
-        .iter()
-        .any(|l| l.to_lowercase().contains(answered_receipt_anchor()))
+    // 【1B fix6 · 任务 1】**匹配账本全部候选锚**（同一终态语义的多种文案）：
+    // 早期实现只比 `candidates().first()`，导致 `⏺ Answered Claude's questions:`
+    // （2.1.332 实机）与 `User answered Claude's questions:`（2.1.251 实机）只能命中其一。
+    let anchors: Vec<&'static str> = crate::inject::anchor_ledger::candidates(
+        "claude",
+        crate::inject::anchor_ledger::scenario::QUESTION,
+        crate::inject::anchor_ledger::slot::RECEIPT,
+    )
+    .into_iter()
+    .map(|row| row.text)
+    .collect();
+    if anchors.is_empty() {
+        return lines
+            .iter()
+            .any(|l| l.to_lowercase().contains("user answered claude"));
+    }
+    lines.iter().any(|line| {
+        let lower = line.to_lowercase();
+        anchors.iter().any(|anchor| lower.contains(anchor))
+    })
 }
 
 // ============================================================
@@ -4209,6 +4296,18 @@ fn parse_question_row(line: &str) -> Option<(Option<u32>, Option<bool>, bool, St
 /// 解析失败（两锚皆不成立）→ 空块（调用方按形态不符中止，不猜——与
 /// [`crate::inject::dialog::navigation_anchors`] 的「不猜起点」同纪律）。
 pub(crate) fn parse_question_rows(lines: &[String]) -> Vec<QuestionRow> {
+    // 全屏读回可能同时带回滚回区的历史题页：先切到最新题页（2026-12-09），
+    // 避免锚 A/锚 B 被上方旧题页劫持。无页签形态原样透传，行为不变。
+    // **只在这里选一次锚**；已确认切片一律走 [`parse_question_rows_in_slice`]。
+    parse_question_rows_in_slice(claude_question_active_slice(lines))
+}
+
+/// 从**已确认切片**解析行块（调用方已选锚；本函数不再找页签、不重切片）。
+///
+/// 2026-12-09 复审 P1：GET 与批量绑定共用同一切片做 rows/heading/identity——
+/// 若对已切好的单页切片再跑一次 `rposition`，题干区里 `☒/☐` 起头的正文行会被
+/// 当成页签，把切片又剪掉一截。
+fn parse_question_rows_in_slice(lines: &[String]) -> Vec<QuestionRow> {
     // 候选行全量收集（编号行 + 推进行；题干/描述/页签/footer 等非编号行由
     // parse_question_row 返回 None 天然跳过）
     let mut parsed: Vec<(Option<u32>, Option<bool>, bool, String)> = Vec::new();
@@ -4277,14 +4376,25 @@ pub(crate) fn parse_question_rows(lines: &[String]) -> Vec<QuestionRow> {
     // claude 2.1.287：单问题 AskUserQuestion 页签只有 ` ☐ Deploy`，无 ←/→/Submit
     // ——既有复合签名不命中 → 双锚皆败 → 0 行中止，0.5.1 用户报障）兜底。两形态
     // 共用下方同一段「向下收编号连续递增块」（分隔线即停天然排除 Chat about this）。
-    let tab_idx = lines
-        .iter()
-        .position(|l| is_question_tab_bar(l))
-        // 单页签兜底取**最靠后**（rposition）：滚回区散落 ☐/☒ 起头行时首匹配会被
-        // 劫持——锚 A 的 2026-10-02 教训（「取第一处被滚回区杂锚劫持」）对新锚同款
-        // 适用；活题屏是屏上最靠下的页签行（其下只有选项/分隔线/footer）。多题复合
-        // 签名维持 position 现状（既有夹具与实测形态全屏恰一条 ←…→ 行）。
-        .or_else(|| lines.iter().rposition(|l| is_single_question_tab_line(l)));
+    //
+    // 2026-12-09 P1：切片（[`claude_question_active_slice`]）命中页签时首行即锚，
+    // 直接取 0——题干区里的 `☐` 起头正文行不再可能被 rposition 选中劫持。无页签
+    // 透传形态维持既有回退（复合 position 优先，单页签 rposition）。
+    let tab_idx = if lines
+        .first()
+        .is_some_and(|l| is_question_tab_bar(l) || is_single_question_tab_line(l))
+    {
+        Some(0)
+    } else {
+        lines
+            .iter()
+            .position(|l| is_question_tab_bar(l))
+            // 单页签兜底取**最靠后**（rposition）：滚回区散落 ☐/☒ 起头行时首匹配会被
+            // 劫持——锚 A 的 2026-10-02 教训（「取第一处被滚回区杂锚劫持」）对新锚同款
+            // 适用；活题屏是屏上最靠下的页签行（其下只有选项/分隔线/footer）。多题复合
+            // 签名维持 position 现状（既有夹具与实测形态全屏恰一条 ←…→ 行）。
+            .or_else(|| lines.iter().rposition(|l| is_single_question_tab_line(l)))
+    };
     let Some(tab_idx) = tab_idx else {
         return Vec::new();
     };
@@ -4360,25 +4470,329 @@ fn is_single_question_tab_line(line: &str) -> bool {
     !rest.trim().is_empty()
 }
 
+/// 题屏操作页脚行（`Enter to select · ↑/ to navigate · Esc to cancel` 族）：
+/// 同时用于复合页签面板的**下边界**判定（页脚之后已离开该面板）。
+/// 2026-12-09 复审收紧：须同时含 `esc`——Claude 题屏页脚实测都带
+/// `Esc to cancel`，避免题干正文里的 `Enter to …` 散文被当成面板结束边界
+/// （否则正文之后的后置单页签候选会被误认成新页）。
+fn is_question_footer_line(line: &str) -> bool {
+    let lower = line.to_lowercase();
+    lower.contains("esc")
+        && (lower.contains("enter to")
+            || lower.contains("esc to")
+            || lower.contains("to navigate")
+            || lower.contains("to select")
+            || lower.contains("to toggle")
+            || lower.contains("enter toggle"))
+}
+
+/// 单页签候选是否**自证**为真题页（2026-12-09 P1）：复合页签之后出现的
+/// `☐`/`☒` 起头正文行不得劫持页签定位——单页签只有在复合面板页脚之后、且其后
+/// 收得到连续编号块 1..n 并带题屏页脚时，才认作新页。页脚即页结束边界
+/// （2026-12-09 复审）：页脚之后的无关编号行不参与自证。
+fn single_tab_page_confirmed(lines: &[String], tab_idx: usize) -> bool {
+    let mut expected = 1u32;
+    let mut options = 0usize;
+    let mut footer = false;
+    for line in &lines[tab_idx + 1..] {
+        if is_question_footer_line(line) {
+            footer = true;
+            break; // 页脚 = 本页结束边界
+        }
+        if is_question_tab_bar(line) {
+            break; // 下一复合页签 = 本页结束
+        }
+        if let Some((num, ..)) = parse_question_row(line) {
+            match num {
+                Some(n) if n == expected => {
+                    expected += 1;
+                    options += 1;
+                }
+                Some(_) => return false, // 断号：不是连续选项块
+                None => {}               // 推进行
+            }
+        }
+    }
+    // 页脚在场是「页画完」的必要证据（复审 P1：只画出第一选项/无页脚 = 绘制中，
+    // 不得认页、也不得回退旧复合页）。
+    options >= 2 && footer
+}
+
+/// **页签锚**（2026-12-09，复合优先）：真多题页签（`← … Submit →`）优先于
+/// `☐`/`☒` 单页签候选——面板题干区里的 `☐` 起头正文行不得劫持页签定位。
+/// 「旧复合页之后的新单页签候选」由 [`claude_question_active_slice`] 在面板
+/// 结束边界之后单独处置；本函数只负责选锚。无复合页签时维持既有单页签行为
+/// （活体单题形态）。
+fn claude_question_tab_anchor(lines: &[String]) -> Option<usize> {
+    lines
+        .iter()
+        .rposition(|l| is_question_tab_bar(l))
+        .or_else(|| lines.iter().rposition(|l| is_single_question_tab_line(l)))
+}
+
+/// **屏尾聊天输入态（composer）判据**（2026-12-09 P1，相对最后界面边界）：
+/// 输入提示行（`❯`/`>`，**可带已输入草稿**）之后只剩空行/分隔线/状态行
+/// （`? for shortcuts`、`⏸ … mode on · ? for shortcuts`、`← for agents`）——
+/// 这是 Claude 聊天输入区的底部结构；旧题页的 `Enter to select` 页脚在其上方，
+/// **不能反过来抵消**这条更后的边界证据。返回 composer 行下标。
+/// **1B fix1**：原生回执出口的同目标核验——最终动作派发时记录的
+/// `ScreenReadTarget`（PID 启动身份/TTY/host/pane）必须与回读时刻同 scoped
+/// 目标标识**精确相等**；缺任一侧 → false（不以 tool/活检代替）。
+#[cfg(target_os = "macos")]
+fn native_final_target_ok(
+    proof: Option<&crate::inject::macos_console::ScreenReadTarget>,
+    current: Option<&crate::inject::macos_console::ScreenReadTarget>,
+) -> bool {
+    matches!((proof, current), (Some(p), Some(c)) if p == c)
+}
+
+/// **1B fix1 · 同帧目标捕获**（仅 macOS 读屏线程）：在本线程开启
+/// `ScopedScreenTarget` 后执行同一次 probe，**立即**在同一线程取
+/// `ScreenReadTarget::current(pid)`，把 `(screen, observed_target)` 作为同一
+/// 条消息带回——observed 与该帧同源，外层线程的 current 缓存不能冒充帧来源。
+/// 读失败/未绑定 → observed=None（调用方清 last_read_target）。
+#[cfg(target_os = "macos")]
+fn read_screen_with_target<F>(
+    pid: u32,
+    probe: F,
+) -> (
+    Option<Vec<String>>,
+    Option<crate::inject::macos_console::ScreenReadTarget>,
+)
+where
+    F: FnOnce() -> Option<Vec<String>>,
+{
+    let _scope = crate::inject::macos_console::ScopedScreenTarget::begin();
+    let screen = probe();
+    let observed = screen
+        .as_ref()
+        .and_then(|_| crate::inject::macos_console::ScreenReadTarget::current(pid));
+    (screen, observed)
+}
+
+fn claude_idle_composer_index(lines: &[String]) -> Option<usize> {
+    let is_status = |line: &str| {
+        let t = line.trim();
+        let lower = t.to_lowercase();
+        t.starts_with('⏸')
+            || t.starts_with('⏵')
+            || lower.starts_with("? for shortcuts")
+            || lower.contains("for shortcuts")
+            || lower.contains("for shortuts")
+            || lower.contains("for agents")
+    };
+    let is_prompt = |line: &str| {
+        let t = line.trim();
+        t == ">" || t == "❯" || t.starts_with("❯ ") || t.starts_with("> ")
+    };
+    let idx = lines.iter().rposition(|l| is_prompt(l))?;
+    let tail = &lines[idx + 1..];
+    let has_status = tail.iter().any(|l| is_status(l));
+    let tail_is_chrome = tail.iter().all(|l| {
+        let t = l.trim();
+        t.is_empty() || is_separator_line(t) || is_status(l)
+    });
+    let empty_prompt = {
+        let t = lines[idx].trim();
+        t == ">" || t == "❯"
+    };
+    // 有草稿时必须带状态行佐证「已回到聊天输入态」；空提示（底部待命）本身即证据。
+    (tail_is_chrome && (has_status || empty_prompt)).then_some(idx)
+}
+
+/// **当前题屏切片**（2026-12-09，全屏读回含滚回历史时的页签定位）：全屏读回会
+/// 把**历史题页**与当前会话尾部一起带回——[`parse_question_rows`] /
+/// [`question_heading_of`] / [`screen_question_matches`] 若从全文找锚，会被上方
+/// 旧题页劫持，把历史题当成当前题。此处取**最新**的真页签
+/// （[`claude_question_tab_anchor`]，复合优先）为界向下切片；无页签的形态
+/// （已证无页签夹具）原样透传，不改既有行为，Review 的单独判据也不经此处。
+///
+/// **强闲态拒绝**：屏尾若已是聊天输入态（[`claude_idle_composer_index`]——空
+/// `❯`/`>` 待命提示，或**带草稿的 composer** 后跟 `? for shortcuts` 等状态行），
+/// 即判定题页已退出——返回空切片（无页签同样拦），调用方按形态不符保守中止，
+/// 不得对旧屏发键。判定**不与最后编号行比较**（草稿本身可能形如 `❯ 1. …`）；
+/// 旧题页 `Enter to select` 页脚不抵消更后的输入区边界；题干/正文里的裸 `>` 或
+/// 快捷键字样不构成 composer（其后还须只剩分隔线/状态行）。
+///
+/// **后置单页签候选**：最新复合页之后、**越过该面板页脚**出现的 `☐/☒` 起头行
+/// 是新页候选——未自证成页（只画到第一选项/无页脚）→ 空切片，不回退旧复合页；
+/// 面板边界内的同类行是题干区正文（真题干可能是多行复选文本），继续用复合页。
+pub(crate) fn claude_question_active_slice(lines: &[String]) -> &[String] {
+    // 闲态边界优先（相对最后界面边界；无页签也拦）：composer 一旦成立即「题页
+    // 已退出」——**不与最后编号行比较**（2026-12-09 复审 P1：`❯ 1. 继续分析`
+    // 这类草稿本身能被编号行解析命中，比较会让它冒充最后编号行、放行历史题页）。
+    // 旧题页 `Enter to select` 页脚在 composer 上方，不抵消这条更后的边界。
+    if claude_idle_composer_index(lines).is_some() {
+        return &[];
+    }
+    // 后置单页签候选链（2026-12-09 复审 P1）：从最新复合页的**第一个页脚**
+    // （面板结束边界）起，沿「页脚 → 下一单页签 → 下一页脚」逐页推进；每次只认
+    // 边界之后**第一处**候选（页内标题区的 `☐` 正文不参与）。**最新实际候选**
+    // 必须自证成页：只画到第一选项/页脚未画 → 空切片（不回退任何更早页）。
+    // 链尾没有更后候选 → 用最后一个已确认页。
+    if let Some(compound) = lines.iter().rposition(|l| is_question_tab_bar(l)) {
+        let panel_end = lines[compound + 1..]
+            .iter()
+            .position(|l| is_question_footer_line(l))
+            .map(|i| compound + 1 + i);
+        if let Some(mut boundary) = panel_end {
+            let mut latest: Option<usize> = None;
+            loop {
+                let next = lines[boundary + 1..]
+                    .iter()
+                    .position(|l| is_single_question_tab_line(l))
+                    .map(|i| boundary + 1 + i);
+                let Some(single) = next else { break };
+                let footer = lines[single + 1..]
+                    .iter()
+                    .position(|l| is_question_footer_line(l))
+                    .map(|i| single + 1 + i);
+                let Some(footer) = footer else {
+                    // 最新候选还在绘制（只画到第一选项等）→ 整屏拒用，不回退旧页。
+                    return &[];
+                };
+                if !single_tab_page_confirmed(lines, single) {
+                    return &[];
+                }
+                latest = Some(single);
+                boundary = footer;
+            }
+            if let Some(single) = latest {
+                return &lines[single..];
+            }
+        }
+    }
+    // 无复合页签：历史完整单页 → 末尾未画完的新单页（2026-12-09 复审反例）。
+    // 只在**已证完整单页**（页签+连续编号块+自身页脚）之后推进：新候选若只画出
+    // 页签/题干/第一项、没有当前页脚 → 空切片，不回退旧页。没有已证完整页时
+    // 维持既有锚行为（已证合法的无 footer 单页夹具不受伤）。
+    if !lines.iter().any(|l| is_question_tab_bar(l)) {
+        // 页起始候选：行首 ☐/☒ 且（屏幕首行 ∨ 上一非空行是分隔线/题屏页脚）——
+        // 题干区里的复选正文行（上一行是题干文字）不会被当成页起始。
+        let is_page_start_single = |idx: usize| {
+            if !is_single_question_tab_line(&lines[idx]) {
+                return false;
+            }
+            match lines[..idx].iter().rposition(|l| !l.trim().is_empty()) {
+                None => true,
+                Some(p) => is_separator_line(lines[p].trim()) || is_question_footer_line(&lines[p]),
+            }
+        };
+        let page_starts: Vec<usize> = (0..lines.len())
+            .filter(|&i| is_page_start_single(i))
+            .collect();
+        let mut last_confirmed: Option<usize> = None;
+        for (pos, &tab) in page_starts.iter().enumerate() {
+            let footer = lines[tab + 1..]
+                .iter()
+                .position(|l| is_question_footer_line(l))
+                .map(|i| tab + 1 + i);
+            let next_page_start = page_starts.get(pos + 1).copied();
+            match footer {
+                Some(end) => {
+                    // 另一个页起始若落在本页页脚之前，本候选只是滚回区噪声（如
+                    // `☐ 待办…` 散文后隔着正文才有真题页）→ 跳过，不认页。
+                    let block_ok = next_page_start.is_none_or(|n| n > end)
+                        && single_page_block_ok(lines, tab, end);
+                    if block_ok {
+                        last_confirmed = Some(tab);
+                    } else if last_confirmed.is_some() {
+                        // 已证完整旧页之后，新候选有页脚但编号块不成立（画到一半/
+                        // 异常重绘）→ 整屏拒用，不回退旧页。
+                        return &[];
+                    }
+                }
+                None => {
+                    // 已证完整旧页之后，任何新页起始候选没有当前页脚 = 绘制中
+                    // （哪怕连编号行都还没画出来）→ 整屏拒用，不回退旧页。
+                    // 判断必须先于「无编号行」的 continue：删去新页唯一编号行后
+                    // 仍有后置页签+题干，continue 会让循环正常结束并回落旧页。
+                    if last_confirmed.is_some() {
+                        return &[];
+                    }
+                    let has_option = lines[tab + 1..]
+                        .iter()
+                        .any(|l| parse_question_row(l).is_some_and(|(num, ..)| num.is_some()));
+                    if !has_option {
+                        continue; // 无旧页可回落时的 ☐ 散文/杂行：不是页候选
+                    }
+                    break; // 无已证历史页：维持既有单页锚行为
+                }
+            }
+        }
+        if let Some(tab) = last_confirmed {
+            return &lines[tab..];
+        }
+    }
+    let Some(tab_idx) = claude_question_tab_anchor(lines) else {
+        return lines; // 已证无页签形态：原样透传
+    };
+    &lines[tab_idx..]
+}
+
+/// 单页候选在自身页脚之前是否是**连续编号块** 1..n（n ≥ 2）：题干区正文
+/// （包括 `☐/☒` 起头的复选文本行）天然跳过，不参与判定；任何断号 → 非页。
+fn single_page_block_ok(lines: &[String], tab_idx: usize, footer_idx: usize) -> bool {
+    let mut expected = 1u32;
+    let mut options = 0usize;
+    for line in &lines[tab_idx + 1..footer_idx] {
+        if let Some((num, ..)) = parse_question_row(line) {
+            match num {
+                Some(n) if n == expected => {
+                    expected += 1;
+                    options += 1;
+                }
+                Some(_) => return false, // 断号：不是连续选项块
+                None => {}               // 推进行
+            }
+        }
+    }
+    options >= 2
+}
+
 /// 题屏的**题干区原文**（页签栏→首个编号行之间，去空白拼接）——切题分类的
 /// 「换页」信号（与 [`screen_question_matches`] 同一提取面；Review 屏也会给出
 /// 非空值，调用方仅在题屏语境下消费）。
 pub(crate) fn question_heading_of(lines: &[String]) -> String {
+    question_heading_of_in_slice(claude_question_active_slice(lines))
+}
+
+/// 从**已确认切片**提取题干区（不再二次选页签——2026-12-09 复审 P1）：
+/// 切片以页签行起头 = 页签已确定，题干自页签之后起算；否则走无页签透传形态的
+/// 既有回落（首个编号行之前最后一处页签样行，再兜底 `←` 行）。
+fn question_heading_of_in_slice(lines: &[String]) -> String {
     let norm = |s: &str| s.chars().filter(|c| !c.is_whitespace()).collect::<String>();
-    // 单题集单页签行也算页签（2026-10-08）：题干从页签之后起算，页签头不混入题干
-    let tab_idx = lines
-        .iter()
-        .position(|l| l.contains('←') || is_single_question_tab_line(l));
-    let first_option = lines
-        .iter()
-        .position(|l| parse_question_row(l).is_some_and(|(num, ..)| num.is_some()));
-    let Some(first) = first_option else {
+    let is_tab = |l: &String| is_question_tab_bar(l) || is_single_question_tab_line(l);
+    let starts_with_tab = lines.first().is_some_and(is_tab);
+    let first_option_rel = if starts_with_tab {
+        lines[1..]
+            .iter()
+            .position(|l| parse_question_row(l).is_some_and(|(num, ..)| num.is_some()))
+            .map(|i| i + 1)
+    } else {
+        lines
+            .iter()
+            .position(|l| parse_question_row(l).is_some_and(|(num, ..)| num.is_some()))
+    };
+    let Some(first) = first_option_rel else {
         return String::new();
+    };
+    let tab_idx = if starts_with_tab {
+        Some(0)
+    } else {
+        // 无页签透传形态的既有回落（不改既有行为）
+        lines[..first]
+            .iter()
+            .rposition(|l| is_tab(l))
+            .or_else(|| lines[..first].iter().rposition(|l| l.contains('←')))
     };
     let start = match tab_idx {
         Some(t) if t < first => t + 1,
         _ => first.saturating_sub(4),
     };
+    // 2026-12-09 复审 P1：题干区**整段保留**——真题干可能就是多行复选/清单
+    // 文本（`☐ …` 起头行），不得在这里按行删除。页签与正文的区分只由页签锚
+    // （复合优先、单页签须越过旧面板边界并自证）解决；快照与对位共用本提取面。
     lines[start..first].iter().map(|l| norm(l)).collect()
 }
 
@@ -4423,8 +4837,26 @@ pub(crate) fn question_screen_snapshot(lines: &[String]) -> Option<QuestionScree
     if matches!(probe_review_screen(lines), ScreenStep::Ready(_)) {
         return None; // Review 确认屏不是题屏（C1：更特异判据优先）
     }
-    let rows = parse_question_rows(lines);
+    question_screen_snapshot_in_slice(claude_question_active_slice(lines))
+}
+
+/// 从**已确认切片**提取快照（2026-12-09 复审 P1：rows/heading 同一切片，
+/// 不再二次选页签——否则题干区里 `☒/☐` 起头正文行会被当成页签再剪一刀）。
+/// Review 屏排除（评审 C1）也在本层判：GET 与批量绑定两个入口同源，Review
+/// 既不是题屏、也不得被批量路径当成题页解析。
+fn question_screen_snapshot_in_slice(lines: &[String]) -> Option<QuestionScreenSnapshot> {
+    if matches!(probe_review_screen(lines), ScreenStep::Ready(_)) {
+        return None; // Review 确认屏不是题屏（C1：更特异判据优先）
+    }
+    let rows = parse_question_rows_in_slice(lines);
     if rows.is_empty() {
+        return None;
+    }
+    // 零真实选项门（2026-12-09 复审 T6）：截断页只剩一条编号行时，该行因「块内
+    // 编号最大」被归为 FreeText——勾选态向量为空，产出的快照没有真正可答选项。
+    // 题屏至少要有 1 个 Option 行（单选项页 = 1 选项 + Type something，选项行
+    // 仍在）；零 Option 一律不是完整题屏（绘制中/屏读截断），保守拒产快照。
+    if !rows.iter().any(|r| r.kind == QuestionRowKind::Option) {
         return None;
     }
     let checked = rows
@@ -4446,7 +4878,7 @@ pub(crate) fn question_screen_snapshot(lines: &[String]) -> Option<QuestionScree
         checked,
         free_text,
         free_text_present,
-        heading: question_heading_of(lines),
+        heading: question_heading_of_in_slice(lines),
     })
 }
 
@@ -4512,14 +4944,26 @@ fn screen_question_matches(lines: &[String], expected: &str) -> bool {
     if expected.chars().count() < 4 {
         return true; // 判别力不足（超短题干）——不硬拦
     }
-    // 单题集单页签行也算页签（2026-10-08，与 question_heading_of 同一提取面——
-    // 评审 P2-1：否则长题干折行超出 4 行回落窗 → 身份区丢题干头部 → 假阴性中止）
-    let tab_idx = lines
+    // 全屏含滚回历史时先切到最新题页（2026-12-09；无页签形态原样透传）
+    let lines = claude_question_active_slice(lines);
+    let is_tab = |l: &String| is_question_tab_bar(l) || is_single_question_tab_line(l);
+    // 2026-12-09 复审 P1：与 question_heading_of_in_slice 同一提取面——切片以
+    // 页签行起头 = 页签已确定，直接取 0；**不再在切片内 rposition**（题干区里
+    // `☒/☐` 起头正文行会被当成页签再剪一刀）。无页签透传形态维持既有回落。
+    let starts_with_tab = lines.first().is_some_and(is_tab);
+    let (tab_idx, search_from) = if starts_with_tab {
+        (Some(0), 1)
+    } else {
+        let tab_idx = lines
+            .iter()
+            .rposition(|l| is_tab(l))
+            .or_else(|| lines.iter().position(|l| l.contains('←')));
+        (tab_idx, tab_idx.map_or(0, |t| t + 1))
+    };
+    let first_option = lines[search_from..]
         .iter()
-        .position(|l| l.contains('←') || is_single_question_tab_line(l));
-    let first_option = lines
-        .iter()
-        .position(|l| parse_question_row(l).is_some_and(|(num, ..)| num.is_some()));
+        .position(|l| parse_question_row(l).is_some_and(|(num, ..)| num.is_some()))
+        .map(|i| i + search_from);
     let Some(first) = first_option else {
         return false; // 连编号行都没有——交给行块解析段报形态不符（此处恒 false 不影响）
     };
@@ -6146,13 +6590,19 @@ fn batch_question_snapshot(
 ) -> Option<QuestionScreenSnapshot> {
     let mut snapshot = match tool {
         "claude" => {
-            let tabs = screen
-                .iter()
-                .filter(|line| is_question_tab_bar(line) || is_single_question_tab_line(line))
-                .count();
-            (tabs == 1)
-                .then(|| question_screen_snapshot(screen))
-                .flatten()
+            // 2026-12-09 协调补丁 + 复审 P1：全屏可能含滚回区历史题页。这里只
+            // **选一次锚**（active_slice），随后对同一已确认切片用内部解析器
+            // （rows/heading/快照同源）——不再把切片喂回会二次选页签的公开入口
+            // （否则题干区里的 `☒/☐` 正文行会被当成页签再剪一刀）。
+            let active = claude_question_active_slice(screen);
+            let has_tab = active
+                .first()
+                .is_some_and(|line| is_question_tab_bar(line) || is_single_question_tab_line(line));
+            if !has_tab {
+                None // 无页签（或空切片）→ 与旧 tabs==1 门禁同口径拒绝
+            } else {
+                question_screen_snapshot_in_slice(active)
+            }
         }
         "opencode" => {
             // 【第七轮 C2】统一从唯一活动面板构造快照（有/无页锚同源）；
@@ -6471,6 +6921,18 @@ fn opencode_active_slice<'a>(screen: &'a [String], question: &Question) -> Optio
     Some(&screen[panel.start..panel.end])
 }
 
+/// OpenCode 的活动面板题干（2026-12-09 P1 修复）：绑定回退**不得**借用 Claude
+/// 的 [`question_heading_of`]（后者会走 Claude 页签切片与首编号行区间，对
+/// OpenCode 屏是错误提取面）。这里直接复用已验证的 [`opencode_active_panel`]：
+/// 活动面板必须成立，题干取面板头（活动块首之前最近的非空行）。
+fn opencode_active_heading(screen: &[String], question: &Question) -> Option<String> {
+    let offset = opencode_question_page_slice(screen)
+        .map(|page| screen.len() - page.len())
+        .unwrap_or(0);
+    let panel = opencode_active_panel(screen, question, offset)?;
+    (!panel.heading.is_empty()).then_some(panel.heading)
+}
+
 fn batch_single_options_verified(tool: &str, screen: &[String], question: &Question) -> bool {
     let rows: Vec<(usize, String)> = match tool {
         "claude" => parse_question_rows(screen)
@@ -6654,6 +7116,12 @@ impl<T: MenuTerminal> MenuTerminal for SingleToggleTerminal<'_, T> {
         screen
     }
     fn send(&mut self, key: &str) -> Result<(), String> {
+        // 【1A fix2】外层每动作重置 FinalScript=NotEntered（不沿用前键 Written；
+        // 本键在绑定/发送前停住时阶段如实为当次未进入）。
+        self.ledger.record_stage(
+            crate::inject::delivery_facts::DeliveryStage::FinalScript,
+            crate::inject::delivery_facts::StageOutcome::NotEntered,
+        );
         if key == "space" && self.toggles != 0 {
             return Err("toggle_replay_forbidden".into());
         }
@@ -6672,6 +7140,14 @@ impl<T: MenuTerminal> MenuTerminal for SingleToggleTerminal<'_, T> {
         match self.terminal.send(key) {
             Ok(()) => self.ledger.mark_written(),
             Err(e) => {
+                // 【1A】权威让渡：底层生产发送（execute_batch_submit 的 Closures）
+                // 已按 typed 投递事实结算账本时（fact 已非 InFlight），本适配器
+                // **不得**再按错误文案二次分类——否则 typed NotStarted 会被
+                // 文案兜底升 Possibly、typed Unknown 会被文案回落。仅当底层
+                // 未结算（仍 InFlight；脚本化终端/旧路由）才走下方遗留分类。
+                if self.ledger.fact() != BatchWriteFact::InFlight {
+                    return Err(e);
+                }
                 let reason = batch_send_reason(&e);
                 // 【第十七轮 C3】发送层/锁内 verify 在实际写入前的拒绝（INJECT_SCREEN_ABORT
                 // 语义，含绑定/题号/verify 失败）→ **结构化确证零写**，不升级为 possibly。
@@ -7303,6 +7779,22 @@ fn editor_box_text(tool: &str, screen: &[String]) -> Option<String> {
     }
 }
 
+#[cfg(target_os = "macos")]
+pub(crate) fn macos_claude_batch_draft_supported(
+    state: &crate::remote::server::RemoteState,
+    tool: &str,
+    sid: &str,
+    pid: u32,
+) -> bool {
+    if tool != "claude" || !state.injector.requires_bound_target() {
+        return false;
+    }
+    let _target_scope = crate::inject::macos_console::ScopedScreenTarget::begin();
+    (state.screen_probe)(sid, pid).is_some()
+        && crate::inject::macos_console::ScreenReadTarget::current(pid)
+            .is_some_and(|target| state.injector.supports_bound_question_draft(&target))
+}
+
 /// 【第六轮 I2】正文写入（TextDraft）的最终屏复核：
 /// 同一编辑器仍在（自由行编号不变）+ 仍在编辑态 + **编辑框实际为空**（读编辑框，
 /// 不是 `Other:` 回显）+ 题干精确一致。任一不符 → 零写并回传原因。
@@ -7444,6 +7936,56 @@ fn idx_check(
         && (tool != "opencode"
             || opencode_question_page_slice(screen).is_some()
             || opencode_confirm_present(screen))
+}
+
+/// Claude 会把同一自由输入框软折成多行，续行固定对齐标签列。
+/// 只在活动编辑器里重组该行，绝不把题目描述、下一编号项或屏面后缀吞进正文。
+fn claude_editor_draft_text(screen: &[String]) -> Option<String> {
+    if !screen
+        .iter()
+        .rev()
+        .take(6)
+        .any(|line| line.to_ascii_lowercase().contains("ctrl+g to edit"))
+    {
+        return None;
+    }
+    let rows = parse_question_rows(screen);
+    let free = rows.get(unique_focused_row(&rows)?)?;
+    if free.kind != QuestionRowKind::FreeText {
+        return None;
+    }
+    let start = screen
+        .iter()
+        .rposition(|line| is_question_tab_bar(line) || is_single_question_tab_line(line))?;
+    let mut visible = screen[start + 1..].iter();
+    while let Some(line) = visible.next() {
+        if is_separator_line(line.trim()) {
+            return None;
+        }
+        let Some((number, _, true, label)) = parse_question_row(line) else {
+            continue;
+        };
+        if number != free.number || label != free.label {
+            continue;
+        }
+        if label.starts_with(FREE_TEXT_ROW_LABEL) {
+            return Some(String::new());
+        }
+        let prefix = line.trim_end().strip_suffix(&label)?;
+        let indent = " ".repeat(prefix.chars().count());
+        let mut text = label;
+        for continuation in visible {
+            if continuation.trim().is_empty()
+                || is_separator_line(continuation.trim())
+                || parse_question_row(continuation).is_some()
+            {
+                break;
+            }
+            text.push_str(continuation.strip_prefix(&indent)?.trim_end());
+        }
+        return Some(strip_trailing_selection_mark(text));
+    }
+    None
 }
 
 fn batch_editor_open(tool: &str, screen: &[String]) -> bool {
@@ -7622,7 +8164,16 @@ impl BatchGate {
                 // 【第五轮 C3】无页锚只接受可唯一定位的活动区块（入口/最终同判据）
                 if tool == "opencode" && active_question_identity_ok(tool, screen, questions, index)
                 {
-                    question_heading_of(screen)
+                    // 2026-12-09 P1：身份闸门维持既有强度（唯一活动面板 + 题干
+                    // 对位），但题干改取**同源面板解析**的 heading——不得借用
+                    // Claude 页签切片/首编号行区间的 heading helper。
+                    match opencode_active_heading(screen, question) {
+                        Some(heading) => heading,
+                        None => {
+                            self.record("screen_unreadable", screen);
+                            return false;
+                        }
+                    }
                 } else {
                     self.record("screen_unreadable", screen);
                     return false;
@@ -7668,7 +8219,16 @@ impl BatchGate {
             None => {
                 if tool == "opencode" && active_question_identity_ok(tool, screen, questions, index)
                 {
-                    question_heading_of(screen)
+                    // 2026-12-09 P1：身份闸门维持既有强度（唯一活动面板 + 题干
+                    // 对位），但题干改取**同源面板解析**的 heading——不得借用
+                    // Claude 页签切片/首编号行区间的 heading helper。
+                    match opencode_active_heading(screen, question) {
+                        Some(heading) => heading,
+                        None => {
+                            self.record("screen_unreadable", screen);
+                            return false;
+                        }
+                    }
                 } else {
                     self.record("screen_unreadable", screen);
                     return false;
@@ -7707,7 +8267,16 @@ impl BatchGate {
             None => {
                 if tool == "opencode" && active_question_identity_ok(tool, screen, questions, index)
                 {
-                    question_heading_of(screen)
+                    // 2026-12-09 P1：身份闸门维持既有强度（唯一活动面板 + 题干
+                    // 对位），但题干改取**同源面板解析**的 heading——不得借用
+                    // Claude 页签切片/首编号行区间的 heading helper。
+                    match opencode_active_heading(screen, question) {
+                        Some(heading) => heading,
+                        None => {
+                            self.record("screen_unreadable", screen);
+                            return false;
+                        }
+                    }
                 } else {
                     self.record("screen_unreadable", screen);
                     return false;
@@ -7779,7 +8348,17 @@ impl BatchGate {
             None => {
                 if tool == "opencode" && active_question_identity_ok(tool, screen, questions, index)
                 {
-                    question_heading_of(screen)
+                    // 2026-12-09 P1：身份闸门维持既有强度，题干取同源面板解析。
+                    match questions
+                        .get(index)
+                        .and_then(|question| opencode_active_heading(screen, question))
+                    {
+                        Some(heading) => heading,
+                        None => {
+                            self.record("screen_unreadable", screen);
+                            return false;
+                        }
+                    }
                 } else {
                     self.record("question_mismatch", screen);
                     return false;
@@ -8272,8 +8851,30 @@ fn batch_review_matches_answers(
 }
 
 fn batch_receipt_count(tool: &str, screen: &[String]) -> usize {
+    // 【1B fix6 · 任务 1】claude 走**账本全部候选**（两种实机文案都要计入增量）；
+    // 其它工具仍是单一锚。
+    if tool == "claude" {
+        let anchors: Vec<&'static str> = crate::inject::anchor_ledger::candidates(
+            "claude",
+            crate::inject::anchor_ledger::scenario::QUESTION,
+            crate::inject::anchor_ledger::slot::RECEIPT,
+        )
+        .into_iter()
+        .map(|row| row.text)
+        .collect();
+        return screen
+            .iter()
+            .filter(|line| {
+                let lower = line.to_lowercase();
+                if anchors.is_empty() {
+                    lower.contains("user answered claude")
+                } else {
+                    anchors.iter().any(|anchor| lower.contains(anchor))
+                }
+            })
+            .count();
+    }
     let anchor = match tool {
-        "claude" => answered_receipt_anchor(),
         "opencode" => opencode_answered_anchor(),
         "kimi" => kimi_answered_anchor(),
         _ => return 0,
@@ -8327,6 +8928,384 @@ fn batch_review_present(tool: &str, screen: &[String]) -> bool {
             }
             _ => false,
         }
+}
+
+/// **最终确认后的问卷界面三态**（1B fix3 · 任务 1）：原生回执采信只接受
+/// 「有证据已离开」，半帧/重绘中/无法确认一律继续有界只读核对。
+///
+/// 为什么需要三态而不是布尔：最新帧可能只画到本卷页签（题干/选项/底栏未画完），
+/// 精确解析返回 None；把它当成「已退出」会在半帧上放行，把它当成「仍在本卷」
+/// 又会让一次瞬时掉帧永久失败。只有明确的正向退出证据才允许采信。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ClaudeQuestionScreenState {
+    /// 明确仍在问卷：Review 在场、任一题精确快照成立、或页签+页脚结构锚在场。
+    StillInQuestionnaire,
+    /// 疑似题页/重绘中/无法确认：半帧（只有页签或页脚缺一）、空帧、读失败、
+    /// 只有任意错误文本或单独 `> 文本` 行。**不得**据此采信，也不得据此判退出。
+    Uncertain,
+    /// 有正向退出证据：现有输入区判据识别出 composer，或面板边界之后出现
+    /// 已渲染的对话回合（`●`/`✻`/`⏺` 起头）。额度错误终态即此形态（无空 ❯ 也合法）。
+    Left,
+}
+
+/// **本卷归属判定**（1B fix5）：一条 `●`/`•` 渲染行所载文本是否属于**当前问卷**。
+///
+/// 这是「误判 Review 残行为助手回合」与「误判助手回合为 Review 残行」的分界线：
+/// - 命中任一题干的归一化文本（`normalize_review_text`，与 `batch_question_snapshot`
+///   同一口径）→ 属于本卷；
+/// - 紧跟 `→ 答案` 摘要形态（`pairs` 风格）→ 属于本卷；
+/// - 含 Review 副题锚 → 属于本卷。
+///
+/// 空 payload（孤立 `●`）**不**属于本卷，但也不构成终态证据——见
+/// [`claude_terminal_turn_evidence`]。
+fn claude_line_claims_current_volume(
+    t: &str,
+    questions: &[Question],
+    answers: &[BatchAnswer],
+) -> bool {
+    let lower = t.to_lowercase();
+    if lower.contains(review_subtitle_anchor()) || lower.contains(review_title_anchor()) {
+        return true;
+    }
+    let payload = t
+        .trim_start()
+        .strip_prefix('●')
+        .or_else(|| t.trim_start().strip_prefix('•'))
+        .unwrap_or("")
+        .trim();
+    if payload.is_empty() {
+        return false;
+    }
+    let normalized = normalize_review_text(payload);
+    if normalized.is_empty() {
+        return false;
+    }
+    // 题干全文命中（`normalize_review_text` 与 `batch_review_answer_rows` 同口径）。
+    if questions
+        .iter()
+        .any(|q| !q.question.is_empty() && normalized.contains(&normalize_review_text(&q.question)))
+    {
+        return true;
+    }
+    // **唯一匹配的题目短标题**（Review 只画出 `● 短标题` 时的归属判据）。
+    // 只认**恰好一题**命中，避免同名分组/共用 header 把别的卷认成本卷。
+    let header_hits: Vec<usize> = questions
+        .iter()
+        .enumerate()
+        .filter(|(_, q)| {
+            let header = normalize_review_text(&q.header);
+            !header.is_empty() && (normalized == header || normalized.contains(&header))
+        })
+        .map(|(index, _)| index)
+        .collect();
+    if header_hits.len() == 1 {
+        return true;
+    }
+    let _ = answers;
+    false
+}
+
+/// **可独立证明退出的终态回合**（1B fix5 · 任务 1a）：无输入框的额度错误/终态帧。
+///
+/// 与「任意错误文本」的区别（全部条件同时成立才算）：
+/// 1. 帧内**存在**带非空 payload 的 `●`/`•` 行；
+/// 2. **没有任何**一条 `●` 行声称属于本卷（题干 / 副题）；
+/// 3. 帧内没有题屏结构（调用方已先行判定：无快照、无页签+页脚、无 Review 残留）；
+/// 4. 帧内没有紧邻的 `→` 答案摘要（避免把 Review 摘要拆开看漏）。
+///
+/// 孤立符号（`●`/`✻`/`⏺` 单独一行、无 payload）**不**满足条件 1 → 仍 `Uncertain`。
+fn claude_terminal_turn_evidence(
+    screen: &[String],
+    questions: &[Question],
+    answers: &[BatchAnswer],
+    pre_confirm: Option<&[String]>,
+) -> bool {
+    // **活动尾部定位**：取最后一个带 payload 的 `●`/`•` 行作为终态回合起点。
+    // 其后的内容只允许 chrome（空白/分隔线/状态行/其它回合行）。
+    let Some(last_turn) = screen.iter().rposition(|line| {
+        let t = line.trim_start();
+        t.strip_prefix('●')
+            .or_else(|| t.strip_prefix('•'))
+            .is_some_and(|rest| !rest.trim().is_empty())
+    }) else {
+        return false; // 没有任何带 payload 的回合行 → 不构成证据
+    };
+    // 该终态回合不得声称属于本卷（Review 残行/半绘制题面）。
+    if claude_line_claims_current_volume(&screen[last_turn], questions, answers) {
+        return false;
+    }
+    // **其后**不得再有：属于本卷的回合行、`→` 摘要、题屏结构行。
+    for line in &screen[last_turn + 1..] {
+        let t = line.trim();
+        if t.is_empty() || is_separator_line(t) || claude_composer_status_line(t) {
+            continue;
+        }
+        if t.starts_with('→') || is_question_footer_line(line) || is_question_tab_bar(line) {
+            return false;
+        }
+        if claude_line_claims_current_volume(line, questions, answers) {
+            return false;
+        }
+    }
+    // **终态文案必须与当前活动回合绑定**（1B fix6 · 任务 1）：
+    // - 只认**最后一个带 payload 的回合行及其之后**的行（`last_turn..`）里的错误文案，
+    //   不能拿屏上更早位置的旧 `quota` / `API Error` 与当前 `●` 拼接；
+    // - `→` 摘要只在**该回合内**否决；历史 `→`（在本回合之前）不得一律否掉新终态；
+    // - 有确认前基线时，终态文案必须是**确认后新出现**的（基线里没有）。
+    let turn_slice = &screen[last_turn..];
+    if turn_slice
+        .iter()
+        .any(|line| line.trim_start().starts_with('→'))
+    {
+        return false;
+    }
+    let terminal_like = turn_slice.iter().any(|line| {
+        let lower = line.to_lowercase();
+        let hit = lower.contains("api error")
+            || lower.contains("rate limit")
+            || lower.contains("rate_limit")
+            || lower.contains("invalid_request_error")
+            || lower.contains("credit balance")
+            || lower.contains("quota")
+            || lower.contains("request interrupted")
+            || lower.contains("authentication_failed")
+            || lower.contains("overloaded")
+            || lower.contains("connection error");
+        if !hit {
+            return false;
+        }
+        // 确认前基线里已有同一行 → 这是历史文案，不能算新回合的终态证据。
+        if let Some(before) = pre_confirm {
+            if before.iter().any(|b| b.trim() == line.trim()) {
+                return false;
+            }
+        }
+        true
+    });
+    terminal_like
+}
+
+/// **本题卷是否仍在屏上**（1B fix3 → fix5）：三态分类，复用现有活动面板与输入区判据。
+///
+/// 判据顺序（先否决、再确认、最后才放行）：
+/// 1. `StillInQuestionnaire`：Review（既有 `batch_review_present`）、任一题精确
+///    快照（既有 `batch_question_snapshot`）、活动尾部页签+页脚结构锚，**或活动
+///    尾部残留可归属本卷的 Review 结构**（提交项 / 答案摘要 / 副题）；
+/// 2. `Uncertain`：缺标题但只剩残页脚、半帧（只有页签无页脚）、空帧、任意错误
+///    文本、孤立 `●`/`✻`/`⏺` 符号行；
+/// 3. `Left`：只有真实 composer（空提示，或带草稿且有状态行）**且其后只剩 chrome**
+///    才算——顺序即证据：先输入区、后画回合，说明已回到对话流。
+///
+/// **fix4 收紧**：不再从整帧找任意 `●`/`✻`/`⏺` 起头的行当作对话回合——Review
+/// 重绘时标题先消失、只剩 `● 题目` / `→ 答案` / `1. Submit answers`，那仍是本卷。
+pub(crate) fn claude_question_screen_state(
+    screen: &[String],
+    questions: &[Question],
+    answers: &[BatchAnswer],
+    pre_confirm: Option<&[String]>,
+) -> ClaudeQuestionScreenState {
+    let composer = claude_composer_boundary(screen);
+    let tail = review_active_tail("claude", screen);
+
+    // ---- 1) 仍在本卷：标题 / 精确快照 / 页签+页脚 / 残留 Review 结构 ----
+    // **顺序纪律（fix6）**：Review 标题若全部位于真 composer **之前**，属历史画面，
+    // 由 composer 截断；只有 composer 之后仍有 Review 在场才否决离场。
+    // Review 只在 **composer 之后**仍在场时否决；全部落在 composer 之前 = 历史画面。
+    let review_after_composer = match composer {
+        Some(idx) => batch_review_present("claude", &screen[idx + 1..]),
+        None => batch_review_present("claude", screen),
+    };
+    if review_after_composer {
+        return ClaudeQuestionScreenState::StillInQuestionnaire;
+    }
+    if (0..questions.len())
+        .any(|index| batch_question_snapshot("claude", screen, questions, index).is_some())
+    {
+        return ClaudeQuestionScreenState::StillInQuestionnaire;
+    }
+    if let Some(tab) = tail
+        .iter()
+        .rposition(|line| is_question_tab_bar(line) || is_single_question_tab_line(line))
+    {
+        // **顺序判据（fix4）**：题页结构行（页签/页脚）之后若已出现**真实 composer**，
+        // 题页只是历史画面——`review_active_tail` 只按页签/裸 `>` 取边界，会把
+        // 「页签+页脚+草稿 composer」整段吞进 tail，不能据此判「仍在本卷」。
+        let page_structure_then_composer = composer.is_some_and(|composer_idx| {
+            tail.iter()
+                .rposition(|line| {
+                    is_question_tab_bar(line)
+                        || is_single_question_tab_line(line)
+                        || is_question_footer_line(line)
+                })
+                .is_some_and(|structure| structure < composer_idx)
+        });
+        if !page_structure_then_composer {
+            // 页签在场且页脚也画出来 = 仍在题页；否则是重绘中的半帧。
+            if tail[tab + 1..]
+                .iter()
+                .any(|line| is_question_footer_line(line))
+            {
+                return ClaudeQuestionScreenState::StillInQuestionnaire;
+            }
+            // 半帧：无 composer 时无法确认离场。
+            if composer.is_none() {
+                return ClaudeQuestionScreenState::Uncertain;
+            }
+        }
+    }
+    // 残留 Review 结构：提交项 / 答案摘要 / 副题（标题可能已被刷掉）。
+    // **顺序纪律（fix5）**：位于真 composer **之前**的 Review 残行属历史画面（下面是
+    // 当前输入区）；只有 **composer 之后**仍画出可归属本卷的 Review 结构才否决离场。
+    // 无 composer 时（任务 1a 的终态帧）按活动尾部整体核验。
+    let residue_scope = match composer {
+        Some(composer_idx) => &screen[composer_idx + 1..],
+        None => tail,
+    };
+    if claude_review_structure_residual(residue_scope, questions, answers) {
+        return ClaudeQuestionScreenState::StillInQuestionnaire;
+    }
+
+    // ---- 2) 候选离场证据：真实 composer，或**可独立证明退出**的终态回合 ----
+    // 任务 1a：无输入框的额度错误终态帧（17:51 形态）没有 `❯`/`>`，但已落盘的原生
+    // 回执 + 带 payload 且不属于本卷的终态回合足以证明离场。
+    let terminal_turn = claude_terminal_turn_evidence(screen, questions, answers, pre_confirm);
+    let Some(composer_idx) = composer else {
+        return if terminal_turn {
+            // 终态回合不得被「属于本卷」的内容夹带：`claude_terminal_turn_evidence`
+            // 已在内部核验。这里要求帧内没有残留的可归属本卷结构（上面已判过
+            // Review/快照/页签，此处再拒绝残留页脚）。
+            if tail.iter().any(|line| is_question_footer_line(line)) {
+                ClaudeQuestionScreenState::Uncertain
+            } else {
+                ClaudeQuestionScreenState::Left
+            }
+        } else {
+            // 无 composer、无可核验终态：残留页脚 / 空帧 / 任意错误文本 / 孤立符号。
+            ClaudeQuestionScreenState::Uncertain
+        };
+    };
+
+    // ---- 3) composer 之后必须仍可核验（只剩 chrome，含已渲染回合行）----
+    let after = &screen[composer_idx + 1..];
+    let mut chrome_only = true;
+    for line in after {
+        let t = line.trim();
+        if t.is_empty() || is_separator_line(t) || claude_composer_status_line(t) {
+            continue;
+        }
+        if claude_rendered_turn_line(t) {
+            // **任务 1b**：输入提示之后若还有**能归属本卷**的内容（半绘制题库面/
+            // Review 残行），不得确认离场——旧 `❯` 不能盖过它之后的当前卷内容。
+            if claude_line_claims_current_volume(t, questions, answers) {
+                return ClaudeQuestionScreenState::StillInQuestionnaire;
+            }
+            continue;
+        }
+        chrome_only = false;
+        break;
+    }
+    if !chrome_only {
+        return ClaudeQuestionScreenState::Uncertain;
+    }
+    ClaudeQuestionScreenState::Left
+}
+
+/// **真实 composer 边界**（1B fix4）：从尾向前找最后一个输入提示行，且要求其后的
+/// 尾部**只能是 chrome**（空白 / 分隔线 / 状态行 / 已渲染回合行）。
+///
+/// 与 `claude_idle_composer_index` 的区别：
+/// - 后者以「空提示」或「带状态行」为充分条件，**不要求尾部只剩 chrome**，
+///   因此正文里的 `> 文本` 后跟无关行会被误判为输入区；
+/// - 本函数额外要求「提示行之后只剩 chrome」，所以「`> 文本` + 任意后续正文」
+///   不构成边界；同时**覆盖带草稿且带状态线索**的输入区（`❯ 继续分析` +
+///   `? for shortcuts`）——fix3 里该形态被历史页脚挡住（见 `review_active_tail`
+///   只按页签/`>` 取最后边界）。
+fn claude_composer_boundary(lines: &[String]) -> Option<usize> {
+    // 提示行形态：整行是 `>` / `❯`（空提示）或 `❯ <草稿>` / `> <草稿>`。
+    let prompt_draft = |line: &str| -> Option<bool> {
+        let t = line.trim();
+        if t == ">" || t == "❯" {
+            return Some(false); // 空提示
+        }
+        if let Some(rest) = t.strip_prefix("❯ ").or_else(|| t.strip_prefix("> ")) {
+            return Some(!rest.trim().is_empty()); // 带草稿
+        }
+        None
+    };
+    for idx in (0..lines.len()).rev() {
+        let Some(has_draft) = prompt_draft(&lines[idx]) else {
+            continue;
+        };
+        let tail = &lines[idx + 1..];
+        let all_chrome = tail.iter().all(|line| {
+            let t = line.trim();
+            t.is_empty()
+                || is_separator_line(t)
+                || claude_composer_status_line(t)
+                || claude_rendered_turn_line(t)
+        });
+        if !all_chrome {
+            continue;
+        }
+        // **空提示**：尾部已全为 chrome，本身即「底部待命」证据。
+        // **带草稿**：必须有状态行佐证（`? for shortcuts` 族 / `⏸`/`⏵` 模式行）——
+        // 否则一行 `> 正文` 会被误当成输入区（正文符号≠输入区）。
+        if !has_draft {
+            return Some(idx);
+        }
+        let has_status = tail
+            .iter()
+            .any(|line| claude_composer_status_line(line.trim()));
+        if has_status {
+            return Some(idx);
+        }
+    }
+    None
+}
+
+/// composer 之后允许出现的**状态行**（`? for shortcuts` 族 / `⏸`/`⏵` 模式行 /
+/// `← for agents`）。与 `claude_idle_composer_index` 的 is_status 同口径。
+fn claude_composer_status_line(t: &str) -> bool {
+    let lower = t.to_lowercase();
+    t.starts_with('⏸')
+        || t.starts_with('⏵')
+        || lower.starts_with("? for shortcuts")
+        || lower.contains("for shortcuts")
+        || lower.contains("for shortuts")
+        || lower.contains("for agents")
+}
+
+/// composer 之后允许出现的**已渲染回合**行。只在它**位于 composer 之后**时才算
+/// （顺序即证据）；这里保留符号判据，但**不再**单独从整帧找符号行——那正是
+/// fix3 的缺陷（Review 重绘的 `● 题目` 会被误当成助手回合）。
+fn claude_rendered_turn_line(t: &str) -> bool {
+    t.starts_with('●') || t.starts_with('✻') || t.starts_with('⏺') || t.starts_with('⎿')
+}
+
+/// **活动尾部的 Review 残留结构**（1B fix4）：Review 重绘时标题可能先消失，只剩
+/// `● 题目` / `→ 答案` / `1. Submit answers`。逐项核验，任一成立即仍可归属本卷：
+/// - 带编号的提交项（`review_confirm_items`）；
+/// - 与本次草稿逐题对得上的答案摘要（`batch_review_answer_rows`，行数齐全）；
+/// - Review 副题锚（`ready to submit` 族）。
+fn claude_review_structure_residual(
+    tail: &[String],
+    questions: &[Question],
+    answers: &[BatchAnswer],
+) -> bool {
+    if !review_confirm_items(tail).is_empty() {
+        return true;
+    }
+    // 答案摘要必须与**本次草稿逐题一致**才算「可归属本卷」的 Review 残留；
+    // 少于/多于题数、或内容对不上（历史卷）→ 不算（否则历史 Review 会永久
+    // 否决离场，任务 1b 反向正例即此形态）。
+    if !questions.is_empty()
+        && questions.len() == answers.len()
+        && batch_review_matches_answers("claude", tail, questions, answers)
+    {
+        return true;
+    }
+    tail.iter()
+        .any(|line| line.to_lowercase().contains(review_subtitle_anchor()))
 }
 
 /// 【第九轮 I2】OpenCode **活动题页**在场判据（与面板解析同源）：页锚后的活动面板
@@ -8627,25 +9606,49 @@ pub(crate) fn batch_send_reason(error: &str) -> &'static str {
         "clear_pending"
     } else if error == "clear_gate_unavailable" {
         "clear_gate_unavailable"
+    } else if error.starts_with("INJECT_FOCUS_DRIFT_UNCERTAIN")
+        || error.starts_with("INJECT_TMUX_KEY_FAIL")
+        || error.starts_with("INJECT_PARTIAL_WRITE")
+        // 【第十三轮 C1 / T9 合流】T9 底层事实接口以 `POSSIBLY_DELIVERED` 文案上报
+        // 已写/未决（Windows drain/watch 失败、Claude 首次 space 部分写等）——必须
+        // 归入 possibly_delivered，绝不降级零写；此判据必须先于任何 deadline/
+        // zero_write 分支，保证「可能已写」优先级最高。
+        // 【1A】macOS 最终发键脚本**已启动后**的未知（漂移不确定/tmux 键失败）
+        // 同归 possibly：其错误文本尾部可能再带裸 `DEADLINE` 字样（如
+        // `...：INJECT_DEADLINE_EXPIRED`），绝不能被泛化 DEADLINE 分支回落零写。
+        // 注：正式 macOS 路径的账本结算以 typed WriteDispatchFact 为权威
+        // （见 settle_send_fact_observed），此映射只服务脚本终端/旧路由回退。
+        || error.contains("POSSIBLY_DELIVERED")
+    {
+        "possibly_delivered"
     } else if error.starts_with("INJECT_SCREEN_ABORT") {
         // 锁内最终屏不可用/漂移是**实际写入前**的结构化中止（引擎专用 sentinel，
         // 只在 verify→pre_write 阶段产生）→ 确定零写，可安全重试。不靠泛化
         // 原因白名单猜测：该前缀只有这一处产生。
         "definitely_unsent"
-    } else if error.starts_with("INJECT_PARTIAL_WRITE")
-        // 【第十三轮 C1 / T9 合流】T9 底层事实接口以 `POSSIBLY_DELIVERED` 文案上报
-        // 已写/未决（Windows drain/watch 失败、Claude 首次 space 部分写等）——必须
-        // 归入 possibly_delivered，绝不降级零写；此判据必须先于任何 deadline/
-        // zero_write 分支，保证「可能已写」优先级最高。
-        || error.contains("POSSIBLY_DELIVERED")
+    } else if error.starts_with("INJECT_SEND_NOT_STARTED")
+        || error.starts_with("INJECT_GUI_BUSY")
+        || error.starts_with("INJECT_TARGET_DRIFT")
+        || error.starts_with("INJECT_FOCUS_UNVERIFIED")
     {
-        "possibly_delivered"
-    } else if error.contains("INJECT_ZERO_WRITE")
-        && (error.contains("DEADLINE") || error.contains("INJECT_TIMEOUT"))
+        // 【1A】macOS checked 按键的明确写前拒绝专属前缀（各自由引擎在写入前
+        // 单点产生）：GUI 锁正忙、目标漂移、聚焦就绪失败（就绪段不含发键
+        // 语句）、按键进程未启动（含启动前截止）→ 确定零写。前缀判定先于
+        // 泛化 DEADLINE 分支：SEND_NOT_STARTED 的尾部可带 COMMAND_DEADLINE_EXPIRED。
+        "definitely_unsent"
+    } else if error
+        .strip_prefix("INJECT_ZERO_WRITE:")
+        .is_some_and(|rest| {
+            rest.starts_with("INJECT_DEADLINE_EXPIRED") || rest.starts_with("INJECT_TIMEOUT")
+        })
     {
-        // T9：纯零写超时——写入事实为确定零写，但原因按可重试的 deadline 回执。
+        // T9/1A fix：零写 sentinel 后紧跟确切机器码（Windows gated 截止零写由产生端
+        // 拼此形）——写入事实确定零写，原因按可重试的 deadline 回执。不用泛化 contains。
         "deadline_exceeded"
-    } else if error.contains("DEADLINE") || error == "deadline_exceeded" {
+    } else if error == "deadline_exceeded" || error == "INJECT_DEADLINE_EXPIRED" {
+        // 仅**裸**截止错误（发送调用前的截止检查）归 deadline_exceeded；
+        // 不再用 contains("DEADLINE") 泛化——已启动后未知尾部带的 DEADLINE
+        // 字样已在上方 possibly 分支截获，未启动尾部已在 definitely 分支截获。
         "deadline_exceeded"
     } else if error == "anchor_mismatch" {
         "anchor_mismatch"
@@ -8744,11 +9747,25 @@ pub(crate) fn execute_batch_submit(
     let spec =
         crate::inject::families::family_for(tool).unwrap_or(crate::inject::families::FALLBACK_SPEC);
     let last_screen = std::cell::RefCell::new(None::<Vec<String>>);
+    // 【1B fix1】最近一帧读屏在读线程内捕获的同源目标（与 last_screen 同步记录/清零）。
+    #[cfg(target_os = "macos")]
+    let last_read_target =
+        std::cell::RefCell::new(None::<crate::inject::macos_console::ScreenReadTarget>);
     let current_index = std::cell::Cell::new(0usize);
     // 【复审第二轮】统一发键闸门：决定动作时绑定目标，锁内最终屏重验，
     // 拒绝原因与触发拒绝的同一帧结构化捕获，接入 BatchSubmitResponse。
     let gate = std::cell::RefCell::new(BatchGate::default());
     let send_action = std::cell::Cell::new(BatchSendAction::Navigate);
+    // 【1B fix】per-action typed fact seam：仅保存**本次发送**的真实
+    // LedgerObserver 聚合事实（无上报=None）。inner 的 send! 每动作开始清零，
+    // 原生回执门只认本最终动作的 Some(Dispatched)——不用累计账本/阶段/Ok 猜。
+    let batch_final_fact =
+        std::cell::Cell::new(None::<crate::inject::delivery_facts::WriteDispatchFact>);
+    // 【1B fix1】per-action 目标证明（仅 macOS）：最终动作 Dispatched 时记下其
+    // 确切 ScreenReadTarget；原生探针要求回读时同 scoped 目标仍精确相等。
+    #[cfg(target_os = "macos")]
+    let batch_final_target =
+        std::cell::RefCell::new(None::<crate::inject::macos_console::ScreenReadTarget>);
     // 编排层当前正在处理的目标选项下标（由 set_target 在决定动作时设置）
     let target_index = std::cell::Cell::new(None::<usize>);
 
@@ -8757,30 +9774,64 @@ pub(crate) fn execute_batch_submit(
             let remaining = deadline.saturating_duration_since(std::time::Instant::now());
             if remaining.is_zero() {
                 *last_screen.borrow_mut() = None;
+                #[cfg(target_os = "macos")]
+                {
+                    *last_read_target.borrow_mut() = None;
+                }
                 return None;
             }
             let probe = state.screen_probe.clone();
             let tool_owned = tool.to_string();
-            let (tx, rx) = std::sync::mpsc::sync_channel(1);
-            std::thread::spawn(move || {
-                let _ = tx.send(probe(&tool_owned, pid));
-            });
-            let screen = rx.recv_timeout(remaining).ok().flatten();
-            *last_screen.borrow_mut() = screen.clone();
-            // 不在读屏时刷新绑定：绑定只在决定按键那一刻发生，走位期间的勾态变化
-            // 会被后续 verify 判为漂移，不会被采纳为预期（复审 Critical 1）。
-            screen
+            // 【1B fix1】macOS：读线程内同源捕获 (screen, observed_target) 同一条
+            // channel 消息带回；超时/失败/未绑定 observed=None 并清 last_read_target。
+            #[cfg(target_os = "macos")]
+            {
+                let (tx, rx) = std::sync::mpsc::sync_channel(1);
+                std::thread::spawn(move || {
+                    let _ = tx.send(read_screen_with_target(pid, || probe(&tool_owned, pid)));
+                });
+                let (screen, observed) = rx.recv_timeout(remaining).unwrap_or((None, None));
+                *last_screen.borrow_mut() = screen.clone();
+                *last_read_target.borrow_mut() = observed;
+                // 不在读屏时刷新绑定：绑定只在决定按键那一刻发生，走位期间的勾态变化
+                // 会被后续 verify 判为漂移，不会被采纳为预期（复审 Critical 1）。
+                screen
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                let (tx, rx) = std::sync::mpsc::sync_channel(1);
+                std::thread::spawn(move || {
+                    let _ = tx.send(probe(&tool_owned, pid));
+                });
+                let screen = rx.recv_timeout(remaining).ok().flatten();
+                *last_screen.borrow_mut() = screen.clone();
+                // 不在读屏时刷新绑定：绑定只在决定按键那一刻发生，走位期间的勾态变化
+                // 会被后续 verify 判为漂移，不会被采纳为预期（复审 Critical 1）。
+                screen
+            }
         },
         send: |key: &str| {
+            // 【1A fix】尚未进入生产 I/O 的 early reject（Clear/实例/截止/屏等）当场
+            // 主动结算 NotStarted（账本 CAS 只回落 InFlight，前键已写不降级），
+            // 不靠外层 send! 的文案回退分类。已进入 injector 的尝试由 typed 事实结算。
+            macro_rules! zero_err {
+                ($e:expr) => {{
+                    ledger.mark_definitely_unsent_from_inflight();
+                    $e
+                }};
+            }
             if std::time::Instant::now() >= deadline {
-                return Err("deadline_exceeded".into());
+                return Err(zero_err!("deadline_exceeded".into()));
             }
             // B4 终审：每次发键前**非消费式**复查该会话是否仍有未处理的 Clear。
             // round 4 Critical 2：与扫描线程「观察即阻写」使用**同一会话读写锁**——
             // 读守卫持有期间扫描线程无法切换 blocked/proven 状态，彻底消除
             // 「查 pending → 扫描回滚 → block 未登记 → 发键读到旧实例」的窗口。
-            let gate_guard = crate::monitor::hooks::clear_gate_read(request.session_id.trim())
-                .ok_or_else(|| "clear_gate_unavailable".to_string())?;
+            let gate_guard = match crate::monitor::hooks::clear_gate_read(request.session_id.trim())
+            {
+                Some(guard) => guard,
+                None => return Err(zero_err!("clear_gate_unavailable".to_string())),
+            };
             // round 12 P1：此处只校验**会话证明**（不查文件）。目标 spool 的复查
             // 放到所有可能阻塞的操作（DB 复核 / 原生重读 / 截止检查 / 屏幕判据）
             // 之后、紧邻实际发送处（见下方 pre-send 复查）——否则「查 spool → 等 DB
@@ -8793,7 +9844,7 @@ pub(crate) fn execute_batch_submit(
                         && p.instance_id == instance_id
                 })
             {
-                return Err("clear_pending".into());
+                return Err(zero_err!("clear_pending".into()));
             }
             // 守卫必须覆盖到真正按键那一刻：此处不显式 drop，随闭包作用域末尾释放。
             // 唯一锁序：会话读守卫已持有 → 才进入下方 state.store.with(DB 锁)。
@@ -8801,7 +9852,20 @@ pub(crate) fn execute_batch_submit(
             // Claude 的实例身份落在 question_wait_marks；OpenCode/Kimi 没有该表行，
             // 其身份来自调用方在会话锁内完成的新鲜扫描（anchor 已比对），执行器
             // 不得跨来源回退或伪造 DAO 行。
-            if tool == "claude" {
+            if tool == "claude" && source == "scan" {
+                #[cfg(target_os = "macos")]
+                if !crate::remote::api::claude_recovered_instance_matches(
+                    state,
+                    request.session_id.trim(),
+                    pid,
+                    instance_id,
+                    questions,
+                ) {
+                    return Err(zero_err!("anchor_mismatch".into()));
+                }
+                #[cfg(not(target_os = "macos"))]
+                return Err(zero_err!("anchor_mismatch".into()));
+            } else if tool == "claude" {
                 let current = state.store.with(|conn| {
                     crate::database::dao::question_wait::instance_payload_of(
                         conn,
@@ -8812,7 +9876,7 @@ pub(crate) fn execute_batch_submit(
                 if !current.is_some_and(|(id, payload)| {
                     id == instance_id && parse_questions(&payload).is_some_and(|q| q == questions)
                 }) {
-                    return Err("anchor_mismatch".into());
+                    return Err(zero_err!("anchor_mismatch".into()));
                 }
             } else {
                 // OpenCode/Kimi（round 7）：**每次发键**都重读严格原生记录，正向核验
@@ -8824,15 +9888,15 @@ pub(crate) fn execute_batch_submit(
                     crate::remote::api::QUESTION_SCAN_TAIL_LIMIT,
                 );
                 if native.as_deref() != Some(instance_id) {
-                    return Err("anchor_mismatch".into());
+                    return Err(zero_err!("anchor_mismatch".into()));
                 }
             }
             if std::time::Instant::now() >= deadline {
-                return Err("deadline_exceeded".into());
+                return Err(zero_err!("deadline_exceeded".into()));
             }
             let screen_guard = last_screen.borrow();
             let Some(cached_screen) = screen_guard.as_ref() else {
-                return Err("screen_unavailable".into());
+                return Err(zero_err!("screen_unavailable".into()));
             };
             // macOS：在**本线程**重新读屏并把目标钉住。发键判据必须用这次
             // 与目标绑定同源的屏幕，不能拿缓存屏（焦点/题面可能已变）。
@@ -8856,30 +9920,25 @@ pub(crate) fn execute_batch_submit(
                 // 打 INJECT_SCREEN_ABORT 前缀（batch_send_reason 归 definitely_unsent），
                 // 让本次 in-flight 正确回落；此前已写过的整体事实仍由 ledger 单调
                 // 保持 possibly（不在此处降级）。
-                return Err(
-                    "INJECT_SCREEN_ABORT: 最终屏与预期问卷不符——未发任何键；请人工核对终端".into(),
-                );
+                return Err(zero_err!(
+                    "INJECT_SCREEN_ABORT: 最终屏与预期问卷不符——未发任何键；请人工核对终端".into()
+                ));
             }
             // round 12 P1：**DB 复核与所有可能阻塞的操作（含 macOS 重新读屏）完成后、
             // 真正发送之前**，再查一次目标 spool。等待 DB 期间外部 hook 可能刚写入
             // 目标 spool；此刻未知/存在都必须零发键（不引入 DB→会话锁反序：仍在
             // 已持有的会话读守卫之下，仅读目录）。
             if crate::monitor::hooks::has_pending_clear_for(events_dir, request.session_id.trim()) {
-                return Err("clear_pending".into());
+                return Err(zero_err!("clear_pending".into()));
             }
             if std::time::Instant::now() >= deadline {
-                return Err("deadline_exceeded".into());
+                return Err(zero_err!("deadline_exceeded".into()));
             }
             // 【第五轮 C1】发送层按**实际键**取阶段机登记的不可变动作对象；
             // 读→验→发全部使用这一个克隆，绝不读另一份可变状态，也绝不按最终屏重分类。
             if let Some(text) = key.strip_prefix("\0text:") {
                 // 【第七轮 I2】文本写入经**同一生产发送入口**：取同一 BoundAction，
                 // 把锁内读→验→写交给 Injector 的「同 attach+锁」文本原语。
-                // macOS 无回车文本通道未交付：必须在任何文本/按键之前停住（选项 A）。
-                if cfg!(target_os = "macos") {
-                    gate.borrow_mut().record("terminal_input_required", screen);
-                    return Err("terminal_input_required".into());
-                }
                 let text = crate::inject::normalize::normalize_newlines(text);
                 // 【第十六轮 C2 / T9 合流】文本：最终屏 verify → pre_write（spool Clear
                 // + 有效截止）→ 首块写入，全在同一锁/附加内（由原语保证顺序）。
@@ -8914,7 +9973,8 @@ pub(crate) fn execute_batch_submit(
                     }
                     Ok(())
                 };
-                dispatch_verified_send(
+                ledger.mark_inflight();
+                let result = dispatch_verified_send(
                     &gate,
                     key,
                     idx,
@@ -8923,6 +9983,30 @@ pub(crate) fn execute_batch_submit(
                     &request.answers,
                     Some(screen),
                     |_bound, verify| {
+                        #[cfg(target_os = "macos")]
+                        {
+                            let target = mac_binding
+                                .as_ref()
+                                .and_then(|binding| binding.2.as_ref())
+                                .ok_or("INJECT_ZERO_WRITE: target_changed")?;
+                            state.injector.locate_and_inject_bound_question_draft(
+                                pid,
+                                &text,
+                                deadline,
+                                target,
+                                &|frame| {
+                                    verify(frame)?;
+                                    if !frame.iter().rev().take(6).any(|line| {
+                                        line.to_ascii_lowercase().contains("ctrl+g to edit")
+                                    }) {
+                                        return Err("editor_not_open".into());
+                                    }
+                                    Ok(())
+                                },
+                                &pre_write_text,
+                            )
+                        }
+                        #[cfg(not(target_os = "macos"))]
                         state.injector.locate_and_inject_text_draft_verified_read(
                             pid,
                             &text,
@@ -8932,7 +10016,13 @@ pub(crate) fn execute_batch_submit(
                             &pre_write_text,
                         )
                     },
-                )
+                );
+                settle_send_fact(
+                    &ledger,
+                    gate.borrow().prewrite_rejected,
+                    result.as_ref().err(),
+                );
+                result
             } else if matches!(key, "space" | "tab" | "up" | "down" | "right" | "enter")
                 || (key.len() == 1 && key.as_bytes()[0].is_ascii_digit() && key != "0")
             {
@@ -8945,7 +10035,7 @@ pub(crate) fn execute_batch_submit(
                         .is_some_and(|b| b.action != BatchSendAction::OpenEditor)
                 {
                     gate.borrow_mut().record("editor_active", screen);
-                    return Err("editor_active".into());
+                    return Err(zero_err!("editor_active".into()));
                 }
                 // 【第七轮 I2】**同一生产发送入口**：所有动作（Toggle/DigitSelect/
                 // OpenEditor/Navigate/Review）都经 `dispatch_verified_send` 取同一
@@ -8962,6 +10052,21 @@ pub(crate) fn execute_batch_submit(
                     // 读取可能阻塞 → 放在 Clear 复查**之前**，让最后一次 Clear 判定
                     // 紧贴写边界。失败用 INJECT_SCREEN_ABORT 结构化零写（裸
                     // anchor_mismatch 会被 settle 误算 possibly 并阻断整会话）。
+                    #[cfg(target_os = "macos")]
+                    if tool == "claude"
+                        && source == "scan"
+                        && !crate::remote::content::claude_live_pending(
+                            request.session_id.trim(),
+                            pid,
+                        )
+                        .is_some_and(|pending| {
+                            instance_id.strip_prefix("claude:tool_use:")
+                                == Some(pending.id.as_str())
+                                && pending.questions == questions
+                        })
+                    {
+                        return Err("INJECT_SCREEN_ABORT: anchor_mismatch".into());
+                    }
                     if matches!(tool, "opencode" | "kimi")
                         && crate::remote::content::native_pending_question_evidence(
                             tool,
@@ -9000,7 +10105,18 @@ pub(crate) fn execute_batch_submit(
                         // 【T7 P1】verify 下传到底层：GUI 锁 + 聚焦 + 原目标复核之后
                         // 用**锁内新屏**验证（不再用锁前缓存屏），随后 pre_write → final。
                         let _ = final_screen;
-                        dispatch_verified_send(
+                        // 【1A 窄桥】typed 事实通道：底层每次尝试把
+                        // NotStarted/Dispatched/UnknownAfterStart 与阶段上报给
+                        // LedgerObserver（实时单调结算 + 聚合本 attempt 事实）；
+                        // 发送返回后由 settle_send_fact_observed 以该 typed 事实
+                        // 权威结算，**不按 DEADLINE/错误文案二次分类**。旧
+                        // checked 入口保留（其余调用方零改动）。
+                        batch_final_fact.set(None);
+                        *batch_final_target.borrow_mut() = None;
+                        let attempt = std::cell::Cell::new(None);
+                        let entered_io = std::cell::Cell::new(false);
+                        let observer = LedgerObserver::new(&ledger, &attempt);
+                        let result = dispatch_verified_send(
                             &gate,
                             key,
                             idx,
@@ -9009,7 +10125,8 @@ pub(crate) fn execute_batch_submit(
                             &request.answers,
                             Some(screen),
                             |_bound, verify| {
-                                state.injector.locate_and_send_key_bound_deadline_checked(
+                                entered_io.set(true);
+                                state.injector.locate_and_send_key_bound_deadline_observed(
                                     pid,
                                     key,
                                     &spec,
@@ -9017,13 +10134,50 @@ pub(crate) fn execute_batch_submit(
                                     target,
                                     Some(verify),
                                     &pre_write,
+                                    &observer,
                                 )
                             },
-                        )
+                        );
+                        // 【1A fix】生产 I/O 边界定性（不再走遗留文案）：
+                        // - dispatch 在 io 前拒绝（未进入）：主动 NotStarted；
+                        // - 已进入生产 I/O 且底层未报告 typed fact：保守 UnknownAfterStart；
+                        // - typed 已上报：只认 typed（settle_send_fact_observed）。
+                        // prewrite_rejected 仍由外层 send! 统一清理。
+                        let prewrite = gate.borrow().prewrite_rejected;
+                        let fact_for_settle = if result.is_ok() {
+                            attempt.get()
+                        } else {
+                            match attempt.get() {
+                                Some(fact) => Some(fact),
+                                None if entered_io.get() => Some(
+                                    crate::inject::delivery_facts::WriteDispatchFact::UnknownAfterStart,
+                                ),
+                                None => Some(
+                                    crate::inject::delivery_facts::WriteDispatchFact::NotStarted,
+                                ),
+                            }
+                        };
+                        settle_send_fact_observed(
+                            &ledger,
+                            prewrite,
+                            result.as_ref().err(),
+                            fact_for_settle,
+                        );
+                        // per-action seam 只写真实 observer 聚合事实（未上报=None，
+                        // 不写合成的 Unknown/NotStarted 定性结果）。
+                        batch_final_fact.set(attempt.get());
+                        // 目标证明与事实同记：仅本动作真实 Dispatched 时记下其
+                        // 确切 ScreenReadTarget（target 为本次 dispatch 实际所用）。
+                        if attempt.get()
+                            == Some(crate::inject::delivery_facts::WriteDispatchFact::Dispatched)
+                        {
+                            *batch_final_target.borrow_mut() = target.cloned();
+                        }
+                        result
                     }
                     #[cfg(not(target_os = "macos"))]
                     {
-                        dispatch_verified_send(
+                        let result = dispatch_verified_send(
                             &gate,
                             key,
                             idx,
@@ -9041,22 +10195,18 @@ pub(crate) fn execute_batch_submit(
                                     &pre_write,
                                 )
                             },
-                        )
+                        );
+                        // 【第十七轮 C3】按**结构化事实**推进账本（不靠前端/原因
+                        // 白名单猜）：成功 → Written；prewrite_rejected 或明确
+                        // 零写 → InFlight 回落；已写后再失败单调保持；其余 → Possibly。
+                        let prewrite = gate.borrow().prewrite_rejected;
+                        settle_send_fact(&ledger, prewrite, result.as_ref().err());
+                        result
                     }
                 };
-                // 【第十七轮 C3】按**结构化事实**推进账本（不靠前端/原因白名单猜）：
-                // - 成功 → Written；
-                // - `prewrite_rejected`（绑定/题号/锁内 verify 失败，均在实际写入前）
-                //   或明确零写 reason → 从 InFlight 回落（首步安全解除 hold）；
-                // - 已写过后再失败 → 单调保持 Possibly（不降级）；
-                // - 其余（partial/uncertain）→ Possibly。
-                let prewrite = gate.borrow().prewrite_rejected;
-                settle_send_fact(&ledger, prewrite, send_result.as_ref().err());
-                // 注意：`prewrite_rejected` 由外侧 `send!` 消费后统一清理（一次发送
-                // 只结算一次）；此处不重置，避免外层再按 reason 二次分类。
                 send_result
             } else {
-                Err("unsupported_batch_key".to_string())
+                zero_err!(Err("unsupported_batch_key".to_string()))
             }
         },
         settle: || {
@@ -9069,6 +10219,81 @@ pub(crate) fn execute_batch_submit(
             );
         },
     };
+    // 【1B fix6 · 任务 1 扩展】**mark 来源的写前原生绑定**：Hook 通道的实例是
+    // DAO 随机 UUID，没有原生 id。这里在**写前**用同会话主转写做一次可独立验证的
+    // 绑定（唯一未闭合调用 + 题面逐题全等），成功后改用与 scan 同形态的
+    // `claude:tool_use:<id>` 参与门禁与严格回执匹配。
+    //
+    // 取不到绑定 → 保持旧的 mark 只读语义（不武装探针，也不放宽任何条件）。
+    #[cfg(target_os = "macos")]
+    let mark_native_binding: Option<String> = (tool == "claude" && source == "mark")
+        .then(|| {
+            crate::remote::content::claude_native_binding_for_mark(
+                request.session_id.trim(),
+                questions,
+            )
+        })
+        .flatten();
+    // 【1B】后置原生回执探针武装条件（fix6 起含 mark 绑定成功的情形）：
+    // 写前必须已证明该 native identity 待答——scan 用 `claude_recovered_instance_matches`，
+    // mark 用上面的绑定结果（两者都产出 `claude:tool_use:` 形态）。
+    #[cfg(target_os = "macos")]
+    let native_armed = tool == "claude"
+        && match source {
+            "scan" => crate::remote::api::claude_recovered_instance_matches(
+                state,
+                request.session_id.trim(),
+                pid,
+                instance_id,
+                questions,
+            ),
+            "mark" => mark_native_binding.is_some(),
+            _ => false,
+        };
+    // 门禁/回执统一使用的原生身份：scan 用原 instance；mark 用绑定结果。
+    #[cfg(target_os = "macos")]
+    let native_instance_id: &str = match (source, mark_native_binding.as_deref()) {
+        ("mark", Some(bound)) => bound,
+        _ => instance_id,
+    };
+    #[cfg(target_os = "macos")]
+    let native_probe_fn = || {
+        if std::time::Instant::now() >= deadline {
+            return false;
+        }
+        // 同帧目标精确核验：最终动作证明必须与**同帧** last_read_target 全等
+        // （读线程内捕获、随该帧带回）。不查外层线程 current()——发键闭包的
+        // ScopedScreenTarget 已随闭包退出销毁，外层槽为空时活检必拒、且不能
+        // 证明先前帧来源；同帧捕获才是帧来源证据。缺证明 → false。
+        let proof = batch_final_target.borrow().clone();
+        let same_frame = last_read_target.borrow().clone();
+        native_final_target_ok(proof.as_ref(), same_frame.as_ref())
+            && crate::remote::content::claude_native_receipt_match(
+                request.session_id.trim(),
+                native_instance_id,
+                questions,
+                &request.answers,
+                deadline,
+            )
+    };
+    #[cfg(target_os = "macos")]
+    let native_receipt_probe: Option<&dyn Fn() -> bool> =
+        native_armed.then_some(&native_probe_fn as &dyn Fn() -> bool);
+    #[cfg(not(target_os = "macos"))]
+    let native_receipt_probe: Option<&dyn Fn() -> bool> = None;
+    // 【1B fix6 · 任务 1】**同帧目标证明**：最终动作记录的 ScreenReadTarget 必须与
+    // 回读帧同源（读线程内捕获）。旧屏成功文案出口也用它，不能再绕过目标核验。
+    #[cfg(target_os = "macos")]
+    let native_target_ok_fn = || {
+        let proof = batch_final_target.borrow().clone();
+        let same_frame = last_read_target.borrow().clone();
+        native_final_target_ok(proof.as_ref(), same_frame.as_ref())
+    };
+    #[cfg(target_os = "macos")]
+    let native_target_ok: Option<&dyn Fn() -> bool> =
+        native_armed.then_some(&native_target_ok_fn as &dyn Fn() -> bool);
+    #[cfg(not(target_os = "macos"))]
+    let native_target_ok: Option<&dyn Fn() -> bool> = None;
     execute_batch_submit_inner(
         tool,
         request,
@@ -9083,7 +10308,16 @@ pub(crate) fn execute_batch_submit(
             progress.store(index, std::sync::atomic::Ordering::Relaxed);
         },
         Some(events_dir),
-        state.injector.supports_draft_injection(),
+        {
+            #[cfg(target_os = "macos")]
+            {
+                macos_claude_batch_draft_supported(state, tool, request.session_id.trim(), pid)
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                state.injector.supports_draft_injection()
+            }
+        },
         true, // 【复审第二轮 Critical 1】严格路径：阶段机决定动作时绑定目标
         |target| {
             target_index.set(target);
@@ -9091,6 +10325,9 @@ pub(crate) fn execute_batch_submit(
         |action| send_action.set(action),
         Some(&gate),
         &ledger,
+        native_receipt_probe,
+        &batch_final_fact,
+        native_target_ok,
     )
 }
 
@@ -9110,17 +10347,35 @@ pub(crate) fn settle_send_fact(
     match error {
         None => ledger.mark_written(),
         Some(e) => {
+            // 【1A】已启动后未知专属前缀**最优先**：最终发键脚本启动后的
+            // 超时/运行期未知以 `INJECT_FOCUS_DRIFT_UNCERTAIN`（含尾部裸
+            // DEADLINE 字样）/`INJECT_TMUX_KEY_FAIL`/`INJECT_PARTIAL_WRITE`/
+            // `INJECT_POSSIBLY_DELIVERED` 上报——绝不被其尾部文案降级零写。
+            if e.starts_with("INJECT_FOCUS_DRIFT_UNCERTAIN")
+                || e.starts_with("INJECT_TMUX_KEY_FAIL")
+                || e.starts_with("INJECT_PARTIAL_WRITE")
+                || e.contains("POSSIBLY_DELIVERED")
+            {
+                ledger.mark_possibly_written();
+                return;
+            }
             // **结构化写前事实**（均来自底层平台层的显式判据，不是文案启发式）：
             // - `INJECT_SCREEN_ABORT`：verify→pre_write 阶段的专用 sentinel
             //   （锁内屏不可用/漂移/外层最终屏不符）——发送调用从未发生；
+            // - `INJECT_SEND_NOT_STARTED`/`INJECT_GUI_BUSY`/`INJECT_TARGET_DRIFT`/
+            //   `INJECT_FOCUS_UNVERIFIED`：macOS checked 按键的明确写前拒绝
+            //   （进程未启动/GUI 锁忙/目标漂移/聚焦就绪失败）；
             // - `INJECT_ZERO_WRITE`：平台层明确零写（首键 Ok(0)/122 缓冲满、
             //   写前 pre_write/截止拒绝）；
             // - 发前全局拒绝（clear_pending / clear_gate_unavailable /
             //   deadline_exceeded / draft_unsupported）同样发生在任何写入调用之前。
-            // 其余（PARTIAL_WRITE / POSSIBLY_DELIVERED / 非 122 未知 FFI）一律
-            // 保守 possibly，绝不按文案白名单降级。
+            // 其余（非 122 未知 FFI 等）一律保守 possibly，绝不按文案白名单降级。
             let prewrite = prewrite_rejected
                 || e.starts_with("INJECT_SCREEN_ABORT")
+                || e.starts_with("INJECT_SEND_NOT_STARTED")
+                || e.starts_with("INJECT_GUI_BUSY")
+                || e.starts_with("INJECT_TARGET_DRIFT")
+                || e.starts_with("INJECT_FOCUS_UNVERIFIED")
                 || e.starts_with("INJECT_ZERO_WRITE")
                 || e.contains("INJECT_ZERO_WRITE")
                 || matches!(
@@ -9129,6 +10384,7 @@ pub(crate) fn settle_send_fact(
                         | "clear_gate_unavailable"
                         | "deadline_exceeded"
                         | "draft_unsupported"
+                        | "definitely_unsent"
                 );
             if prewrite {
                 ledger.mark_definitely_unsent_from_inflight();
@@ -9136,6 +10392,34 @@ pub(crate) fn settle_send_fact(
                 ledger.mark_possibly_written();
             }
         }
+    }
+}
+
+/// 【1A】**typed 事实权威结算**（正式 macOS 批量路径）：底层 observed 入口已把
+/// 本次尝试的 `WriteDispatchFact` 上报给 `LedgerObserver`——有 typed 事实时
+/// 只认该事实（NotStarted 本键零写回落 / Dispatched 已写 / UnknownAfterStart
+/// 未知升 Possibly），**不看错误文案**（含不靠 `contains("DEADLINE")`）；
+/// 无 typed 事实（scripted/其他旧入口调用方）才回退 [`settle_send_fact`] 遗留结算；
+/// 正式 macOS 路径在调用前已按是否进入生产 I/O 定性（未进入 NotStarted / 进入未报
+/// Unknown），到达此处不走文案。
+/// 单调语义不变：前键已写后，后键 NotStarted 不降级整卷（账本 CAS 护栏）。
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn settle_send_fact_observed(
+    ledger: &BatchWriteLedger,
+    prewrite_rejected: bool,
+    error: Option<&String>,
+    fact: Option<crate::inject::delivery_facts::WriteDispatchFact>,
+) {
+    use crate::inject::delivery_facts::WriteDispatchFact;
+    if error.is_none() {
+        ledger.mark_written();
+        return;
+    }
+    match fact {
+        Some(WriteDispatchFact::NotStarted) => ledger.mark_definitely_unsent_from_inflight(),
+        Some(WriteDispatchFact::Dispatched) => ledger.mark_written(),
+        Some(WriteDispatchFact::UnknownAfterStart) => ledger.mark_possibly_written(),
+        None => settle_send_fact(ledger, prewrite_rejected, error),
     }
 }
 
@@ -9176,6 +10460,7 @@ pub(crate) fn execute_batch_submit_with_scripted_screen<T: MenuTerminal>(
     terminal: &mut T,
 ) -> BatchSubmitResponse {
     let ledger = BatchWriteLedger::default();
+    let final_action_fact = std::cell::Cell::new(None);
     execute_batch_submit_inner(
         tool,
         request,
@@ -9191,6 +10476,9 @@ pub(crate) fn execute_batch_submit_with_scripted_screen<T: MenuTerminal>(
         |_| {},
         None,
         &ledger,
+        None,
+        &final_action_fact,
+        None,
     )
 }
 
@@ -9207,6 +10495,7 @@ pub(crate) fn execute_batch_submit_production_strict<T: MenuTerminal>(
 ) -> (BatchSubmitResponse, std::cell::RefCell<BatchGate>) {
     let gate = std::cell::RefCell::new(BatchGate::default());
     let shared_ledger = BatchWriteLedger::default();
+    let final_action_fact = std::cell::Cell::new(None);
     let response = execute_batch_submit_inner(
         tool,
         request,
@@ -9222,6 +10511,9 @@ pub(crate) fn execute_batch_submit_production_strict<T: MenuTerminal>(
         |_| {},
         Some(&gate),
         &shared_ledger,
+        None,
+        &final_action_fact,
+        None,
     );
     (response, gate)
 }
@@ -9242,6 +10534,7 @@ pub(crate) fn execute_batch_submit_with_final_screen_gate<T: MenuTerminal>(
     // strict_screen=false：让 claude 多选走 `gated_send!("space")` 路径
     // （strict 路径由 run_toggle_stages 自有闸门接管）；final_screen_gate=true
     // 仍启用严格题屏对位与发键前最终新屏重验。
+    let final_action_fact = std::cell::Cell::new(None);
     execute_batch_submit_inner(
         tool,
         request,
@@ -9260,6 +10553,9 @@ pub(crate) fn execute_batch_submit_with_final_screen_gate<T: MenuTerminal>(
             // 本入口无跨层超时共享需求：用局部账本
             BatchWriteLedger::default()
         },
+        None,
+        &final_action_fact,
+        None,
     )
 }
 
@@ -9293,6 +10589,11 @@ fn execute_batch_submit_inner<T: MenuTerminal>(
     mut set_action: impl FnMut(BatchSendAction),
     gate: Option<&std::cell::RefCell<BatchGate>>,
     ledger: &BatchWriteLedger,
+    native_receipt_probe: Option<&dyn Fn() -> bool>,
+    final_action_fact: &std::cell::Cell<Option<crate::inject::delivery_facts::WriteDispatchFact>>,
+    // 【1B fix6 · 任务 1】最终动作目标与**回读帧同源**的证明（仅 macOS scan 武装）。
+    // 两个成功出口（旧屏文案 / 原生回执）都必须先过它。
+    final_target_ok: Option<&dyn Fn() -> bool>,
 ) -> BatchSubmitResponse {
     let mut result = BatchSubmitResponse {
         status: BatchSubmitStatus::Stopped,
@@ -9304,8 +10605,18 @@ fn execute_batch_submit_inner<T: MenuTerminal>(
         screen: None,
     };
     // 【第十二轮 C1/C2】每请求投递账本（不再用进程全局计数）。
+    // 【1A fix2】ReviewPending 标记：进入 Review 段置位 + 记 Pending；单一出口
+    // stop!/stop_nav! 在标记有效时统一收口 ReviewReceipt=Failed（绑定/验屏/发送/
+    // 首次回读任一失败出口都不丢阶段），成功在 Submitted 处收口 Ok 并清标记。
+    let review_pending = std::cell::Cell::new(false);
     macro_rules! stop {
         ($status:expr, $index:expr, $reason:expr) => {{
+            if review_pending.get() {
+                ledger.record_stage(
+                    crate::inject::delivery_facts::DeliveryStage::ReviewReceipt,
+                    crate::inject::delivery_facts::StageOutcome::Failed,
+                );
+            }
             result.status = $status;
             result.stopped_at_index = $index;
             result.reason_code = Some($reason.to_string());
@@ -9325,6 +10636,12 @@ fn execute_batch_submit_inner<T: MenuTerminal>(
     /// gate.nav_reject，批量回执直接消费，不再重读换屏、不折叠原因。
     macro_rules! stop_nav {
         ($index:expr, $reason:expr, $frame:expr) => {{
+            if review_pending.get() {
+                ledger.record_stage(
+                    crate::inject::delivery_facts::DeliveryStage::ReviewReceipt,
+                    crate::inject::delivery_facts::StageOutcome::Failed,
+                );
+            }
             let reason = $reason.to_string();
             let frame = $frame.clone();
             if let Some(g) = gate {
@@ -9433,10 +10750,19 @@ fn execute_batch_submit_inner<T: MenuTerminal>(
             terminal.settle();
             match terminal.read() {
                 Some(s) => {
+                    // 【1A】逐题回读成功计数（仅枚举/计数，不记屏面）
+                    ledger.record_stage(
+                        crate::inject::delivery_facts::DeliveryStage::QuestionReadback,
+                        crate::inject::delivery_facts::StageOutcome::Ok,
+                    );
                     screen = s;
                     result.screen = batch_snapshot_value(tool, &screen, questions);
                 }
                 None => {
+                    ledger.record_stage(
+                        crate::inject::delivery_facts::DeliveryStage::QuestionReadback,
+                        crate::inject::delivery_facts::StageOutcome::Failed,
+                    );
                     result.screen = terminal
                         .read()
                         .and_then(|s| batch_snapshot_value(tool, &s, questions));
@@ -9461,6 +10787,13 @@ fn execute_batch_submit_inner<T: MenuTerminal>(
     /// 重验，最后发送。脚本严格路径共用同一内核。
     macro_rules! send_bound {
         ($key:expr, $idx:expr, $bind:block) => {{
+            // 【1A fix3】复位前置到绑定本动作**之前**：绑定/锁前验屏失败的出口
+            // （在 send! 之前）阶段也已是当次 NotEntered，不留前键 Written。
+            // 写后回读不在此复位面内（原动作事实不丢）。
+            ledger.record_stage(
+                crate::inject::delivery_facts::DeliveryStage::FinalScript,
+                crate::inject::delivery_facts::StageOutcome::NotEntered,
+            );
             let bound_key = $key.to_string();
             if final_screen_gate {
                 let bind_ok = $bind;
@@ -9526,6 +10859,16 @@ fn execute_batch_submit_inner<T: MenuTerminal>(
     }
     macro_rules! send {
         ($key:expr, $idx:expr) => {{
+            // 【1A fix2】外层每动作重置 FinalScript=NotEntered（spawn 前不冒充
+            // ZeroWrite；本键 early reject 时阶段如实停在当次 NotEntered，
+            // 不沿用前键 Written）。
+            ledger.record_stage(
+                crate::inject::delivery_facts::DeliveryStage::FinalScript,
+                crate::inject::delivery_facts::StageOutcome::NotEntered,
+            );
+            // 【1B fix】每动作开始清零 per-action typed fact（最终动作开始前清空：
+            // 本键没有真实 Dispatched 上报时回执门恒 false，不沿用前键事实）。
+            final_action_fact.set(None);
             // 【第十三轮 C1】**实际发送调用前**请求级标记 in-flight：即便底层
             // 不回事实、或调用中途 panic/超时，HTTP 超时分支也已看到未决写。
             ledger.mark_inflight();
@@ -10198,9 +11541,14 @@ fn execute_batch_submit_inner<T: MenuTerminal>(
                     }
                     written = if strict_screen {
                         let normalized = crate::inject::normalize::normalize_newlines(text);
-                        batch_question_snapshot(tool, &screen, questions, idx)
-                            .and_then(|snapshot| snapshot.free_text)
-                            .is_some_and(|value| value == normalized)
+                        if tool == "claude" && cfg!(target_os = "macos") {
+                            claude_editor_draft_text(&screen)
+                                .is_some_and(|value| value == normalized)
+                        } else {
+                            batch_question_snapshot(tool, &screen, questions, idx)
+                                .and_then(|snapshot| snapshot.free_text)
+                                .is_some_and(|value| value == normalized)
+                        }
                     } else {
                         screen.join("\n").contains(text)
                     };
@@ -10464,6 +11812,19 @@ fn execute_batch_submit_inner<T: MenuTerminal>(
         result.completed_count += 1;
         set_index(result.completed_count);
     }
+    // 【1A fix2】进入 Review 段：置 Pending marker（单一出口 stop! 收口 Failed，
+    // 成功收口 Ok）——初始不存在/不匹配、绑定/验屏/最终发送/首次回读失败全覆盖。
+    review_pending.set(true);
+    // 【1A fix3】Review 确认键动作构造前复位 FinalScript（绑定/验屏/发送失败
+    // 出口不留前键 Written；其后 send! 复位为同一值仍在发送前）。
+    ledger.record_stage(
+        crate::inject::delivery_facts::DeliveryStage::FinalScript,
+        crate::inject::delivery_facts::StageOutcome::NotEntered,
+    );
+    ledger.record_stage(
+        crate::inject::delivery_facts::DeliveryStage::ReviewReceipt,
+        crate::inject::delivery_facts::StageOutcome::Pending,
+    );
     let Some(confirm_key) = batch_review_key(tool, &screen) else {
         stop!(
             BatchSubmitStatus::Stopped,
@@ -10537,10 +11898,36 @@ fn execute_batch_submit_inner<T: MenuTerminal>(
         result.screen = batch_snapshot_value(tool, &screen, questions);
     }
     let previous_receipts = batch_receipt_count(tool, &screen);
+    // 【1B fix6 · 任务 1】**确认前基线帧**：无 composer 的终态证据必须与它对照——
+    // 只有「确认后新出现」的错误文案才算当前回合，不能拿历史 quota/API Error 拼接。
+    let pre_confirm_frame: Vec<String> = screen.clone();
     send!(&confirm_key, questions.len() - 1);
     let mut submitted = false;
     for _ in 0..8 {
-        refresh!(questions.len() - 1);
+        // 【1B fix3 · 任务 1】回执阶段**瞬时掉帧不中止**：`refresh!` 在首次读失败即
+        // 按 screen_unavailable 停住，会把一次重绘空窗判成失败。这里改成本段专用
+        // 读法：读失败保留上一帧、不判退出、不补发最终键，下一拍在同一窗口内继续
+        // 核对（仍受同一 execution deadline 与 8 拍上限约束，不是无限延长）。
+        terminal.settle();
+        match terminal.read() {
+            Some(fresh) => {
+                ledger.record_stage(
+                    crate::inject::delivery_facts::DeliveryStage::QuestionReadback,
+                    crate::inject::delivery_facts::StageOutcome::Ok,
+                );
+                screen = fresh;
+                result.screen = batch_snapshot_value(tool, &screen, questions);
+            }
+            None => {
+                ledger.record_stage(
+                    crate::inject::delivery_facts::DeliveryStage::QuestionReadback,
+                    crate::inject::delivery_facts::StageOutcome::Failed,
+                );
+                // 拍数上限（本循环 8 拍）负责有界；探针自身以同一 execution
+                // deadline 为界，过期不读原生转写。这里只放弃本拍、不判退出。
+                continue;
+            }
+        }
         let receipt_seen = match tool {
             "claude" => probe_answered_receipt(&screen),
             "opencode" => opencode_answered_present(&screen),
@@ -10554,7 +11941,52 @@ fn execute_batch_submit_inner<T: MenuTerminal>(
         let left_active_screen = !batch_review_present(tool, &screen)
             && (0..questions.len())
                 .all(|index| batch_question_snapshot(tool, &screen, questions, index).is_none());
-        submitted = receipt_seen && left_active_screen;
+        // 【1B】scan-native 追加出口（不改上方旧屏回执口径）：须同时满足——
+        // 本次最终动作经 per-action seam 明确上报 typed Dispatched（每动作开始
+        // 已清零；缺失/Unknown/NotStarted 一律不认，不用累计账本或 send Ok 猜）、
+        // **本帧没有仍在本卷/Review 的明确证据**（三态判据：`StillInQuestionnaire`
+        // 与 `Uncertain` 都不放行，只有 `Left` 才继续；不再要求空 ❯ composer——
+        // 「Claude 已空闲、能继续回复」与「本次答案已送达」是两个事实）、且生产
+        // 探针（同目标精确核验 + 严格同调用原生成功回执逐题核验，同一 deadline）通过。
+        // 仅 parser 不识别不单独成立；探针未武装（非 scan/非 claude/写前未证明
+        // 待答）时此支恒 false，未知仍 verify_timeout 不重投。
+        // 【1B fix1】旧屏回执已成立必须短路：先判旧口径，成立即不再调用探针
+        // （不做原生读）；探针只在前置条件全真时经 && 短路求值。
+        // 【1B fix3 · 任务 1】**三态判据**：只有「有证据已离开」才允许采信原生回执；
+        // 「仍在本卷」与「疑似题页/重绘中/无法确认」都继续有界只读核对（本循环下一拍
+        // 再读，瞬时掉帧可在窗口内恢复，绝不补发最终键）。空帧/读失败由 `refresh!`
+        // 直接停住，不会走到这里。
+        // 【1B fix6 · 任务 1】**两个成功出口共用同一扇门**（macOS Claude，
+        // **scan 与 mark 绑定成功两种来源都适用**）：
+        // 无论最终以「旧屏成功文案」还是「严格原生回执」定罪，都必须先满足：
+        //   ① 本次最终键明确 typed `Dispatched`（不看累计账本/完成数）；
+        //   ② 确认后的新鲜帧来自**同一个终端目标**（`native_final_target_ok`）；
+        //   ③ 该帧被判定为**可靠离场**（`Left`，基线对照下的三态判据）。
+        // 旧屏分支此前可绕过 ②③ 直接短路，正是复审指出的缺口；mark 来源在
+        // 写前若成功绑定原生 id（`claude_native_binding_for_mark`），一并纳入本门禁。
+        let claude_native_gate = tool == "claude"
+            && native_receipt_probe.is_some()
+            && final_action_fact.get()
+                == Some(crate::inject::delivery_facts::WriteDispatchFact::Dispatched)
+            && final_target_ok.is_some_and(|ok| ok())
+            && claude_question_screen_state(
+                &screen,
+                questions,
+                &request.answers,
+                Some(pre_confirm_frame.as_slice()),
+            ) == ClaudeQuestionScreenState::Left;
+        if claude_native_gate {
+            // 门禁已含同帧目标 + 离场；两条证据来源**任一**成立即定罪。
+            submitted = receipt_seen || native_receipt_probe.is_some_and(|probe| probe());
+        } else if tool == "claude" && native_receipt_probe.is_some() {
+            // 已成功绑定原生身份的 claude 来源但门禁未过：不得用旧屏文案绕过
+            // （保持 possibly/超时，等待人工核对）。
+            submitted = false;
+        } else {
+            // 未武装原生探针的来源（mark 未绑定成功 / opencode / kimi）：
+            // 保留既有旧屏口径（Hook 来源在锚匹配时照旧可确认）。
+            submitted = receipt_seen && left_active_screen;
+        }
         if submitted {
             break;
         }
@@ -10566,6 +11998,11 @@ fn execute_batch_submit_inner<T: MenuTerminal>(
             "verify_timeout"
         );
     }
+    review_pending.set(false);
+    ledger.record_stage(
+        crate::inject::delivery_facts::DeliveryStage::ReviewReceipt,
+        crate::inject::delivery_facts::StageOutcome::Ok,
+    );
     result.status = BatchSubmitStatus::Submitted;
     // 【第十轮 I2】全部按键写入并通过逐项核验 → Verified
     result.delivery_status = Some(BatchDeliveryStatus::Verified);
@@ -10979,6 +12416,7 @@ mod tests {
         let gate = std::cell::RefCell::new(BatchGate::default());
         let answers = request.answers.clone();
         let ledger = BatchWriteLedger::default();
+        let final_action_fact = std::cell::Cell::new(None);
         let mut terminal =
             ProductionGateTerminal::new(frames, &gate, tool, questions.to_vec(), answers, &ledger);
         let index = terminal.index.clone();
@@ -10997,6 +12435,9 @@ mod tests {
             |_| {},
             Some(&gate),
             &ledger,
+            None,
+            &final_action_fact,
+            None,
         );
         (response, terminal.sent, gate)
     }
@@ -11016,6 +12457,7 @@ mod tests {
         let gate = std::cell::RefCell::new(BatchGate::default());
         let answers = request.answers.clone();
         let ledger = BatchWriteLedger::default();
+        let final_action_fact = std::cell::Cell::new(None);
         let mut terminal =
             ProductionGateTerminal::new(frames, &gate, tool, questions.to_vec(), answers, &ledger);
         let index = terminal.index.clone();
@@ -11034,6 +12476,9 @@ mod tests {
             |_| {},
             Some(&gate),
             &ledger,
+            None,
+            &final_action_fact,
+            None,
         );
         let writes = terminal.write_count.get();
         (response, terminal.sent, gate, writes)
@@ -11429,6 +12874,30 @@ mod tests {
         assert_eq!(res.status, BatchSubmitStatus::Stopped);
         assert_eq!(res.reason_code.as_deref(), Some("verify_timeout"));
         assert!(!keys.iter().any(|key| key == "enter"));
+    }
+
+    #[test]
+    fn claude_editor_draft_joins_verified_aligned_wrap_without_adding_spaces() {
+        let screen = [
+            "←  ☐ 写字测试  ☐ 后续题  ✔ Submit  →",
+            "请选择一个测试颜色",
+            "  1. 红色",
+            "  2. 绿色",
+            "  3. 蓝色",
+            "❯ 4. K53 中文 \"引号\" 空格a",
+            "     13中文END53 ",
+            "────────────────────────────────────────",
+            "  5. Chat about this",
+            "Enter to select · ctrl+g to edit in Vim · Esc to cancel",
+        ]
+        .map(str::to_owned);
+        assert_eq!(
+            claude_editor_draft_text(&screen).as_deref(),
+            Some("K53 中文 \"引号\" 空格a13中文END53")
+        );
+        let mut corrupted = screen;
+        corrupted[6] = "    13中文END53".into();
+        assert_eq!(claude_editor_draft_text(&corrupted), None);
     }
 
     #[test]
@@ -12303,6 +13772,1425 @@ mod tests {
         ledger.mark_inflight();
         settle_send_fact(&ledger, false, None);
         assert_eq!(ledger.fact(), BatchWriteFact::Written);
+    }
+
+    /// **1A fix2 · typed 接线**：文案与 typed fact 冲突时以 fact 为准（双向）；
+    /// `Started` 阶段只是诊断（不改变账本事实，超时分支不据此判定投递）；
+    /// 每动作 NotEntered 重置覆盖前键阶段。跨平台 test 构建真实使用
+    /// LedgerObserver/DeliveryObserver/settle_send_fact_observed（cfg 依据）。
+    #[test]
+    fn ledger_observer_fact_beats_text_and_started_is_diagnostic_only() {
+        use crate::inject::delivery_facts::{
+            DeliveryObserver, DeliveryStage, StageOutcome, WriteDispatchFact,
+        };
+        // 冲突①：typed NotStarted + 「可能已送达」文案 → DefinitelyUnsent。
+        let ledger = BatchWriteLedger::default();
+        ledger.mark_inflight();
+        let attempt = std::cell::Cell::new(None);
+        let observer = LedgerObserver::new(&ledger, &attempt);
+        observer.stage(DeliveryStage::FinalScript, StageOutcome::NotEntered);
+        assert_eq!(
+            ledger.stage_snapshot().final_script,
+            Some(StageOutcome::NotEntered)
+        );
+        observer.stage(DeliveryStage::FinalScript, StageOutcome::Started);
+        assert_eq!(
+            ledger.stage_snapshot().final_script,
+            Some(StageOutcome::Started),
+            "spawn 成功点记运行中阶段"
+        );
+        assert_eq!(
+            ledger.fact(),
+            BatchWriteFact::InFlight,
+            "Started 只是诊断，不改变投递事实"
+        );
+        observer.fact(WriteDispatchFact::NotStarted);
+        settle_send_fact_observed(
+            &ledger,
+            false,
+            Some(
+                &"INJECT_FOCUS_DRIFT_UNCERTAIN: 按键可能已送达，请先核对终端：COMMAND_TIMEOUT"
+                    .to_string(),
+            ),
+            attempt.get(),
+        );
+        assert_eq!(ledger.fact(), BatchWriteFact::DefinitelyUnsent);
+        // 冲突②：typed UnknownAfterStart + 「未发送」文案 → PossiblyWritten。
+        let ledger = BatchWriteLedger::default();
+        ledger.mark_inflight();
+        let attempt = std::cell::Cell::new(None);
+        let observer = LedgerObserver::new(&ledger, &attempt);
+        observer.fact(WriteDispatchFact::UnknownAfterStart);
+        settle_send_fact_observed(
+            &ledger,
+            false,
+            Some(&"INJECT_SEND_NOT_STARTED: 本次未发送".to_string()),
+            attempt.get(),
+        );
+        assert_eq!(ledger.fact(), BatchWriteFact::PossiblyWritten);
+        // 单调：Dispatched 在先时后到 NotStarted 不降级，attempt 保留最强事实；
+        // 阶段重置 NotEntered 覆写前键 Written（不沿用上一键结果）。
+        let ledger = BatchWriteLedger::default();
+        ledger.mark_inflight();
+        let attempt = std::cell::Cell::new(None);
+        let observer = LedgerObserver::new(&ledger, &attempt);
+        observer.fact(WriteDispatchFact::Dispatched);
+        observer.stage(DeliveryStage::FinalScript, StageOutcome::Written);
+        observer.fact(WriteDispatchFact::NotStarted);
+        assert_eq!(attempt.get(), Some(WriteDispatchFact::Dispatched));
+        assert_eq!(ledger.fact(), BatchWriteFact::Written);
+        observer.stage(DeliveryStage::FinalScript, StageOutcome::NotEntered);
+        assert_eq!(
+            ledger.stage_snapshot().final_script,
+            Some(StageOutcome::NotEntered)
+        );
+    }
+
+    /// **1A red · macOS checked key 结构化事实缺口**：最终发键脚本**已经开始**后
+    /// 出现「截止/结果未知」时，错误文本里的裸 `DEADLINE` 不得被回退分类成
+    /// 「确证零写」。当前 `batch_send_reason` 只要 `contains(\"DEADLINE\")` 就归
+    /// `deadline_exceeded`，`settle_send_fact` 再据此回落 DefinitelyUnsent——一旦
+    /// 最终脚本已启动，这可能把「已送达但结果未知」错误降级为可安全重试。
+    ///
+    /// 生产语义（用户 2026-12-10 裁决）：最终脚本开始后超时/未知 → Possibly；
+    /// 只有脚本明确未启动（spawn 前截止、GUI busy、目标漂移、聚焦预备失败等）
+    /// 才能 authoritative DefinitelyUnsent。此用例停在 red，等待生产侧把
+    /// macOS checked key 的写前/已启动事实结构化下传。
+    #[test]
+    fn settle_send_fact_launch_unknown_with_bare_deadline_is_not_zero_write() {
+        let ledger = BatchWriteLedger::default();
+        ledger.mark_inflight();
+        settle_send_fact(
+            &ledger,
+            false,
+            Some(
+                &"INJECT_FOCUS_DRIFT_UNCERTAIN: 按键可能已送达，请先核对终端：INJECT_DEADLINE_EXPIRED"
+                    .to_string(),
+            ),
+        );
+        assert_eq!(
+            ledger.fact(),
+            BatchWriteFact::PossiblyWritten,
+            "脚本已启动后的裸 DEADLINE 未知不得判零写"
+        );
+    }
+
+    /// 生产严格路径（strict + final_screen_gate）脚本化终端：把 macOS checked
+    /// key 的真实错误串原样从 `send` 返回，驱动整卷回执判定。返回的
+    /// `send_calls` 只是**脚本化 send 被调用的键名计数**，不代表终端实际发键。
+    fn batch_run_production_strict_scripted_sends(
+        tool: &str,
+        request: BatchSubmitRequest,
+        frames: Vec<Option<Vec<String>>>,
+        questions: &[Question],
+        sends: Vec<Result<(), String>>,
+    ) -> (BatchSubmitResponse, Vec<String>) {
+        use std::cell::Cell;
+        let index = Cell::new(0usize);
+        let send_cursor = Cell::new(0usize);
+        let mut send_calls = Vec::new();
+        let mut terminal = crate::inject::mode::Closures {
+            read: || {
+                let i = index.get().min(frames.len().saturating_sub(1));
+                index.set(i + 1);
+                frames.get(i).cloned().flatten()
+            },
+            send: |key: &str| {
+                send_calls.push(key.to_string());
+                let i = send_cursor.get();
+                send_cursor.set(i + 1);
+                sends.get(i).cloned().unwrap_or(Ok(()))
+            },
+            settle: || {},
+        };
+        let (response, _gate) =
+            execute_batch_submit_production_strict(tool, &request, "q1", questions, &mut terminal);
+        (response, send_calls)
+    }
+
+    /// 单题单选 Claude 屏（页签 + 题干 + 选项 + 自由行 + 提交行），与
+    /// `production_strict_review_drift_zero_write` 的已证夹具同形。
+    fn claude_single_select_one_question_screen() -> Vec<String> {
+        lines(&[
+            " ☐ First  ✔Submit  →",
+            "First question?",
+            "❯ 1. Alpha",
+            "  2. Beta",
+            "  3. Type something",
+            "  Submit",
+        ])
+    }
+
+    /// **1A fix3 · 两键退化**：前键阶段已 Written（账本预置模拟），本键在
+    /// `send_bound!` 的最终屏验看失败（send! 之前）停住时，FinalScript 阶段
+    /// 必须是本键的 NotEntered，不得沿用前键 Written。
+    #[test]
+    fn send_bound_verify_failure_resets_final_script_from_previous_written() {
+        use crate::inject::delivery_facts::{DeliveryStage, StageOutcome};
+        let questions = parse_questions(
+            r#"{"questions":[{"header":"A","question":"First question?","multiSelect":false,"options":[{"label":"Alpha"},{"label":"Beta"}]}]}"#,
+        )
+        .unwrap();
+        let request = batch_request(
+            "q1",
+            serde_json::json!([
+                {"questionIndex":0,"selectedIndex":0,"selectedIndices":[],"freeText":null}
+            ]),
+        );
+        let valid = claude_single_select_one_question_screen();
+        let frames = vec![Some(valid), Some(lines(&["drifted garbage"]))];
+        let index = std::cell::Cell::new(0usize);
+        let mut terminal = crate::inject::mode::Closures {
+            read: || {
+                let i = index.get().min(frames.len().saturating_sub(1));
+                index.set(i + 1);
+                frames.get(i).cloned().flatten()
+            },
+            send: |_key: &str| Ok(()),
+            settle: || {},
+        };
+        let gate = std::cell::RefCell::new(BatchGate::default());
+        let ledger = BatchWriteLedger::default();
+        // 模拟前键已写终局阶段（退化两键：前键 Written、本键验屏失败）。
+        ledger.record_stage(DeliveryStage::FinalScript, StageOutcome::Written);
+        let final_action_fact = std::cell::Cell::new(None);
+        let response = execute_batch_submit_inner(
+            "claude",
+            &request,
+            "q1",
+            &questions,
+            &mut terminal,
+            true,
+            |_| {},
+            None,
+            true,
+            true,
+            |_| {},
+            |_| {},
+            Some(&gate),
+            &ledger,
+            None,
+            &final_action_fact,
+            None,
+        );
+        assert_eq!(response.status, BatchSubmitStatus::Stopped);
+        assert_eq!(
+            ledger.stage_snapshot().final_script,
+            Some(StageOutcome::NotEntered),
+            "send_bound 验屏失败出口不得残留前键 Written"
+        );
+    }
+
+    /// **1B · scan-native 追加出口夹具**：脚本化终端按调用次序第 3 键（最终确认键）
+    /// 写入 seam 的 `confirm_fact`，前两键恒 Dispatched（模拟真实 observer）；
+    /// inner 每动作开始清零，最终键未显式 Dispatched 时原生探针不得放行。
+    ///
+    /// `tail_frames` = 最终确认键派发后的回读帧（第一帧被当作发键前最终屏，其余
+    /// 用于回执轮询）；传 `None` 用默认的单帧空 ❯ composer（旧正例形态）。
+    fn native_probe_run_with_tail(
+        confirm_fact: Option<crate::inject::delivery_facts::WriteDispatchFact>,
+        tail_frames: Option<Vec<Vec<String>>>,
+    ) -> (BatchSubmitResponse, Vec<String>, usize) {
+        native_probe_run_with_target(confirm_fact, tail_frames, true)
+    }
+
+    /// 带**同帧目标证明**开关的形态（任务 1 的门禁要求该证明为真）。
+    fn native_probe_run_with_target(
+        confirm_fact: Option<crate::inject::delivery_facts::WriteDispatchFact>,
+        tail_frames: Option<Vec<Vec<String>>>,
+        target_ok: bool,
+    ) -> (BatchSubmitResponse, Vec<String>, usize) {
+        let questions = parse_questions(
+            r#"{"questions":[{"header":"A","question":"First question?","multiSelect":false,"options":[{"label":"Alpha"},{"label":"Beta"}]},{"header":"B","question":"Second question?","multiSelect":false,"options":[{"label":"Gamma"},{"label":"Delta"}]}]}"#,
+        )
+        .unwrap();
+        let request = batch_request(
+            "q1",
+            serde_json::json!([
+                {"questionIndex":0,"selectedIndex":0,"selectedIndices":[],"freeText":null},
+                {"questionIndex":1,"selectedIndex":0,"selectedIndices":[],"freeText":null}
+            ]),
+        );
+        let q1 = lines(&[
+            " ☐ First  ✔Submit  →",
+            "First question?",
+            "❯ 1. Alpha",
+            "  2. Beta",
+            "  3. Type something",
+            "  Submit",
+        ]);
+        let q2 = lines(&[
+            " ☐ Second  ✔Submit  →",
+            "Second question?",
+            "❯ 1. Gamma",
+            "  2. Delta",
+            "  3. Type something",
+            "  Submit",
+        ]);
+        let review = lines(&[
+            "Review your answers",
+            "● First question?",
+            "→ Alpha",
+            "● Second question?",
+            "→ Gamma",
+            "1. Submit answers",
+        ]);
+        // 确认键派发后的回读序列：缺省 = 单帧空 ❯ composer（旧「正向空闲」形态）；
+        // 新用例传额度错误帧等替代形态。
+        let tail: Vec<Option<Vec<String>>> = match tail_frames {
+            Some(frames) => frames.into_iter().map(Some).collect(),
+            None => vec![Some(lines(&[
+                "Claude output snapshot",
+                "❯",
+                "? for shortcuts",
+            ]))],
+        };
+        let mut frames: Vec<Option<Vec<String>>> = vec![
+            Some(q1.clone()),
+            Some(q1),
+            Some(q2.clone()),
+            Some(q2),
+            Some(review.clone()),
+            Some(review.clone()),
+            Some(review),
+        ];
+        frames.extend(tail);
+        let index = std::cell::Cell::new(0usize);
+        let send_count = std::cell::Cell::new(0usize);
+        let read_count = std::cell::Cell::new(0usize);
+        let final_action_fact = std::cell::Cell::new(None);
+        let mut send_calls = Vec::new();
+        let mut terminal = crate::inject::mode::Closures {
+            read: || {
+                let i = index.get().min(frames.len().saturating_sub(1));
+                index.set(i + 1);
+                read_count.set(read_count.get() + 1);
+                frames.get(i).cloned().flatten()
+            },
+            send: |key: &str| {
+                send_calls.push(key.to_string());
+                let n = send_count.get() + 1;
+                send_count.set(n);
+                final_action_fact.set(if n >= 3 {
+                    confirm_fact
+                } else {
+                    Some(crate::inject::delivery_facts::WriteDispatchFact::Dispatched)
+                });
+                Ok(())
+            },
+            settle: || {},
+        };
+        let gate = std::cell::RefCell::new(BatchGate::default());
+        let ledger = BatchWriteLedger::default();
+        let probe = || true;
+        let response = execute_batch_submit_inner(
+            "claude",
+            &request,
+            "q1",
+            &questions,
+            &mut terminal,
+            true,
+            |_| {},
+            None,
+            true,
+            true,
+            |_| {},
+            |_| {},
+            Some(&gate),
+            &ledger,
+            Some(&probe as &dyn Fn() -> bool),
+            &final_action_fact,
+            Some(&(|| target_ok) as &dyn Fn() -> bool),
+        );
+        // 确认键派发前的读次数（7 帧）→ tail_reads = 之后用于回执核对的读拍数。
+        let tail_reads = read_count.get().saturating_sub(7);
+        (response, send_calls, tail_reads)
+    }
+
+    fn native_probe_run(
+        confirm_fact: Option<crate::inject::delivery_facts::WriteDispatchFact>,
+    ) -> BatchSubmitResponse {
+        native_probe_run_with_tail(confirm_fact, None).0
+    }
+
+    /// 正例：最终动作显式 typed Dispatched + 严格原生探针 + 空 composer → 通过。
+    #[test]
+    fn native_probe_with_empty_composer_exits_submitted_without_screen_receipt() {
+        let response = native_probe_run(Some(
+            crate::inject::delivery_facts::WriteDispatchFact::Dispatched,
+        ));
+        assert_eq!(
+            response.status,
+            BatchSubmitStatus::Submitted,
+            "reason={:?}",
+            response.reason_code
+        );
+        assert_eq!(
+            response.delivery_status,
+            Some(BatchDeliveryStatus::Verified)
+        );
+    }
+
+    /// **1B fix2 · 17:51 反例形态（核心验收）**：最终键已 Dispatched、严格原生探针
+    /// 为真（同一原生调用成功回执逐题一致），但确认后 Claude 直接报额度错误、
+    /// 屏上没有空 ❯ composer、也没有旧屏成功回执锚——仍必须判 submitted / verified。
+    ///
+    /// 旧实现把 `claude_idle_composer_index(&screen).is_some()` 当采信前置，这一帧
+    /// 必然落到 verify_timeout / possibly_delivered（正是 17:51 实机故障）。本用例
+    /// 锁定「已送达」与「Claude 已空闲、可继续回复」是两个事实。
+    #[test]
+    fn native_probe_accepts_quota_error_frame_without_idle_composer() {
+        // 17:51 实机形态（**恢复原始无提示夹具**）：**没有任何 `❯` / `>` 输入提示行**，
+        // 屏尾只有额度错误。离场证据只能来自「带 payload、且不属于本卷的终态回合」，
+        // 唯一送达证据仍是严格原生回执。
+        let quota_error = lines(&[
+            "✻ Thinking…",
+            "",
+            "● API Error: 400 {\"type\":\"error\",\"error\":{\"type\":\"invalid_request_error\",\"message\":\"Your credit balance is too low to access the Anthropic API.\"}}",
+        ]);
+        // 前置自检：**真的没有**输入提示行（保留本用例原意）。
+        assert!(
+            quota_error
+                .iter()
+                .all(|l| !l.trim_start().starts_with('❯') && !l.trim_start().starts_with('>')),
+            "夹具必须没有任何输入提示行"
+        );
+        assert!(
+            !probe_answered_receipt(&quota_error),
+            "夹具不得含旧屏成功回执锚"
+        );
+        assert!(
+            !probe_answered_receipt(&quota_error),
+            "夹具不得含旧屏成功回执锚（否则旧路径会抢先接住）"
+        );
+        let (response, sends, _) = native_probe_run_with_tail(
+            Some(crate::inject::delivery_facts::WriteDispatchFact::Dispatched),
+            Some(vec![quota_error]),
+        );
+        assert_eq!(
+            response.status,
+            BatchSubmitStatus::Submitted,
+            "已送达 + 原生成功回执不得因无空 composer 判失败: reason={:?}",
+            response.reason_code
+        );
+        assert_eq!(
+            response.delivery_status,
+            Some(BatchDeliveryStatus::Verified)
+        );
+        // 整卷只发 3 键（两题选择 + 一次最终确认），额度帧没有诱发任何重投。
+        assert_eq!(sends.len(), 3, "回执轮询期间不得重发任何键");
+    }
+
+    /// **1B fix3 · 任务 1 半绘制反例**：确认键派发后，最新帧只画到本卷页签
+    /// （题干/选项/底栏都还没画完）→ 精确解析返回 None。此时即使严格原生探针
+    /// 为真也不得采信（半帧不是退出证据）；窗口内掉帧同理不报成功。
+    #[test]
+    fn native_probe_rejects_half_painted_frame() {
+        let half_frame = lines(&[" ☐ Second  ✔Submit  →"]);
+        let (response, sends, _) = native_probe_run_with_tail(
+            Some(crate::inject::delivery_facts::WriteDispatchFact::Dispatched),
+            Some(vec![half_frame]),
+        );
+        assert_eq!(response.status, BatchSubmitStatus::Stopped);
+        assert_eq!(response.reason_code.as_deref(), Some("verify_timeout"));
+        assert_eq!(sends.len(), 3, "半帧不得诱发任何补发");
+    }
+
+    /// **1B fix3 · 任务 1 假 `>` 边界反例**：页脚之后只有普通「> 文本」行，
+    /// 不构成聊天输入区边界；仍是本卷 → 不得采信。
+    #[test]
+    fn native_probe_rejects_fake_prompt_boundary() {
+        // 题干/选项都不成立（精确快照为 None），只剩页签+页脚结构锚，页脚后跟一行
+        // 普通「> 文本」。该行**不能**单独构成聊天输入区边界。
+        let fake_boundary = lines(&[
+            " ☐ Second  ✔Submit  →",
+            "???",
+            "Enter to select · ↑/↓ to navigate · Esc to cancel",
+            "> 这不是聊天输入区，只是正文",
+        ]);
+        let (response, _, _) = native_probe_run_with_tail(
+            Some(crate::inject::delivery_facts::WriteDispatchFact::Dispatched),
+            Some(vec![fake_boundary]),
+        );
+        assert_eq!(response.status, BatchSubmitStatus::Stopped);
+        assert_eq!(response.reason_code.as_deref(), Some("verify_timeout"));
+    }
+
+    /// **1B fix3 · 任务 1 掉帧反例**：回执轮询期间读屏返回 None（瞬时掉帧）→
+    /// 继续在同一窗口内核对；窗口耗尽仍无退出证据 → 不得报成功。
+    #[test]
+    fn native_probe_dropped_frames_never_report_success() {
+        let questions = parse_questions(
+            r#"{"questions":[{"header":"A","question":"First question?","multiSelect":false,"options":[{"label":"Alpha"},{"label":"Beta"}]},{"header":"B","question":"Second question?","multiSelect":false,"options":[{"label":"Gamma"},{"label":"Delta"}]}]}"#,
+        )
+        .unwrap();
+        let request = batch_request(
+            "q1",
+            serde_json::json!([
+                {"questionIndex":0,"selectedIndex":0,"selectedIndices":[],"freeText":null},
+                {"questionIndex":1,"selectedIndex":0,"selectedIndices":[],"freeText":null}
+            ]),
+        );
+        let q1 = lines(&[
+            " ☐ First  ✔Submit  →",
+            "First question?",
+            "❯ 1. Alpha",
+            "  2. Beta",
+            "  3. Type something",
+            "  Submit",
+        ]);
+        let q2 = lines(&[
+            " ☐ Second  ✔Submit  →",
+            "Second question?",
+            "❯ 1. Gamma",
+            "  2. Delta",
+            "  3. Type something",
+            "  Submit",
+        ]);
+        let review = lines(&[
+            "Review your answers",
+            "● First question?",
+            "→ Alpha",
+            "● Second question?",
+            "→ Gamma",
+            "1. Submit answers",
+        ]);
+        // 第 8 帧起（确认键派发后）恒为掉帧 None。
+        let frames: Vec<Option<Vec<String>>> = vec![
+            Some(q1.clone()),
+            Some(q1),
+            Some(q2.clone()),
+            Some(q2),
+            Some(review.clone()),
+            Some(review.clone()),
+            Some(review),
+            None,
+        ];
+        let index = std::cell::Cell::new(0usize);
+        let send_count = std::cell::Cell::new(0usize);
+        let final_action_fact = std::cell::Cell::new(None);
+        let mut terminal = crate::inject::mode::Closures {
+            read: || {
+                let i = index.get().min(frames.len().saturating_sub(1));
+                index.set(i + 1);
+                frames.get(i).cloned().flatten()
+            },
+            send: |_key: &str| {
+                let n = send_count.get() + 1;
+                send_count.set(n);
+                final_action_fact.set(Some(
+                    crate::inject::delivery_facts::WriteDispatchFact::Dispatched,
+                ));
+                Ok(())
+            },
+            settle: || {},
+        };
+        let gate = std::cell::RefCell::new(BatchGate::default());
+        let ledger = BatchWriteLedger::default();
+        let probe = || true;
+        let response = execute_batch_submit_inner(
+            "claude",
+            &request,
+            "q1",
+            &questions,
+            &mut terminal,
+            true,
+            |_| {},
+            None,
+            true,
+            true,
+            |_| {},
+            |_| {},
+            Some(&gate),
+            &ledger,
+            Some(&probe as &dyn Fn() -> bool),
+            &final_action_fact,
+            None,
+        );
+        assert_eq!(response.status, BatchSubmitStatus::Stopped);
+        assert_eq!(
+            response.reason_code.as_deref(),
+            Some("verify_timeout"),
+            "窗口耗尽（持续掉帧）不得报成功"
+        );
+    }
+
+    /// **1B fix3 · 任务 1 半帧后恢复**：先看到半帧（重绘中），窗口内下一拍出现
+    /// 可核验的退出帧（额度错误、无空 ❯）且原生回执匹配 → 允许成功。
+    #[test]
+    fn native_probe_recovers_from_half_frame_to_verified_exit() {
+        let half_frame = lines(&[" ☐ Second  ✔Submit  →"]);
+        let quota_exit = lines(&[
+            "✻ Thinking…",
+            "● API Error: 400 invalid_request_error (credit balance too low)",
+            "❯",
+            "  ? for shortcuts",
+        ]);
+        let (response, sends, tail_reads) = native_probe_run_with_tail(
+            Some(crate::inject::delivery_facts::WriteDispatchFact::Dispatched),
+            Some(vec![half_frame, quota_exit]),
+        );
+        assert_eq!(
+            response.status,
+            BatchSubmitStatus::Submitted,
+            "半帧恢复后 + 严格原生回执必须成功: reason={:?}",
+            response.reason_code
+        );
+        assert_eq!(
+            response.delivery_status,
+            Some(BatchDeliveryStatus::Verified)
+        );
+        assert_eq!(sends.len(), 3, "恢复过程不得补发最终键");
+        assert!(
+            tail_reads >= 2,
+            "半帧那一拍不得直接放行（须等窗口内出现退出帧）：tail_reads={tail_reads}"
+        );
+    }
+
+    /// **1B fix4 · 任务 1 Review 残行反例（端到端）**：Review 重绘时标题先消失，
+    /// 只剩 `● 题目` / `→ 答案` / `1. Submit answers`——仍可归属本卷，即使原生
+    /// 探针为真也不得 verified，且最终键次数不增加。
+    #[test]
+    fn native_probe_rejects_titleless_review_residual() {
+        let titleless_review = lines(&[
+            "● First question?",
+            "→ Alpha",
+            "● Second question?",
+            "→ Gamma",
+            "1. Submit answers",
+        ]);
+        let (response, sends, _) = native_probe_run_with_tail(
+            Some(crate::inject::delivery_facts::WriteDispatchFact::Dispatched),
+            Some(vec![titleless_review]),
+        );
+        assert_eq!(response.status, BatchSubmitStatus::Stopped);
+        assert_eq!(response.reason_code.as_deref(), Some("verify_timeout"));
+        assert_eq!(sends.len(), 3, "Review 残行不得诱发补发最终键");
+    }
+
+    /// **1B fix6 · 任务 1 复核锚形态**：2.1.332 实机输出 `⏺ Answered Claude's questions:`
+    /// （**无 `User ` 前缀**）——必须被旧屏回执判据与计数共同识别。
+    #[test]
+    fn answered_receipt_accepts_both_real_device_anchor_forms() {
+        // 2.1.251 形态
+        assert!(probe_answered_receipt(&lines(&[
+            " ● User answered Claude's questions:",
+            " L  • color → Red",
+        ])));
+        // 2.1.332 实机形态（本条锚是一切旧屏口径的入口）
+        assert!(probe_answered_receipt(&lines(&[
+            "⏺ Answered Claude's questions:",
+            "  ⎿  · What is your favorite color? → Red",
+        ])));
+        assert_eq!(
+            batch_receipt_count("claude", &lines(&["⏺ Answered Claude's questions:"])),
+            1
+        );
+        // 任意错误文本仍不命中
+        assert!(!probe_answered_receipt(&lines(&["⏺ 随便一段助手正文"])));
+    }
+
+    /// **1B fix6 · 任务 1 反例 A**：旧额度文案 + 确认后新半帧（本卷短标题）→ 不得离场。
+    /// 终态证据必须绑定「当前回合」，不能把历史 `●`/`quota` 与当前半帧拼接。
+    #[test]
+    fn native_probe_rejects_stale_quota_with_new_half_frame() {
+        // 确认前：历史额度文案 + 本卷题面（基线里已有该额度行）。
+        let pre = lines(&[
+            "● API Error: 400 credit balance is too low",
+            " ☐ Second  ✔Submit  →",
+            "Second question?",
+        ]);
+        // 确认后：新半帧只有本卷短标题/题干（无 composer）。
+        let after = lines(&[
+            "● API Error: 400 credit balance is too low",
+            "● Second question?",
+        ]);
+        let questions = parse_questions(
+            r#"{"questions":[{"header":"A","question":"First question?","multiSelect":false,"options":[{"label":"Alpha"},{"label":"Beta"}]},{"header":"B","question":"Second question?","multiSelect":false,"options":[{"label":"Gamma"},{"label":"Delta"}]}]}"#,
+        )
+        .unwrap();
+        let answers: Vec<BatchAnswer> = serde_json::from_value(serde_json::json!([
+            {"questionIndex":0,"selectedIndex":0,"selectedIndices":[],"freeText":null},
+            {"questionIndex":1,"selectedIndex":0,"selectedIndices":[],"freeText":null}
+        ]))
+        .unwrap();
+        // 直接验证分类器：该帧不得判 Left。
+        assert_ne!(
+            claude_question_screen_state(&after, &questions, &answers, Some(&pre)),
+            ClaudeQuestionScreenState::Left,
+            "旧额度文案 + 新半帧不得判离场"
+        );
+    }
+
+    /// **1B fix6 · 任务 1 反例 B**：旧提示符 + 当前卷**短标题**（header 唯一匹配）→
+    /// 不得确认离场（短标题同样属于本卷）。
+    #[test]
+    fn native_probe_rejects_stale_prompt_with_current_short_title() {
+        // 只有 header `B`（唯一），没有题干全文。
+        let frame = lines(&["❯", "  ? for shortcuts", "● B"]);
+        let questions = parse_questions(
+            r#"{"questions":[{"header":"A","question":"First question?","multiSelect":false,"options":[{"label":"Alpha"},{"label":"Beta"}]},{"header":"B","question":"Second question?","multiSelect":false,"options":[{"label":"Gamma"},{"label":"Delta"}]}]}"#,
+        )
+        .unwrap();
+        let answers: Vec<BatchAnswer> = serde_json::from_value(serde_json::json!([
+            {"questionIndex":0,"selectedIndex":0,"selectedIndices":[],"freeText":null},
+            {"questionIndex":1,"selectedIndex":0,"selectedIndices":[],"freeText":null}
+        ]))
+        .unwrap();
+        assert_ne!(
+            claude_question_screen_state(&frame, &questions, &answers, None),
+            ClaudeQuestionScreenState::Left,
+            "旧提示符 + 当前短标题不得判离场"
+        );
+    }
+
+    /// **1B fix6 · 任务 1 正例 C**：历史 Review 标题 + 真草稿 composer → 可以继续核验回执。
+    #[test]
+    fn native_probe_accepts_historical_review_then_draft_composer() {
+        let frame = lines(&[
+            "Review your answers",
+            "● First question?",
+            "→ Alpha",
+            "1. Submit answers",
+            "────────────────────────────────",
+            "❯ 继续分析",
+            "  ? for shortcuts",
+        ]);
+        let questions = parse_questions(
+            r#"{"questions":[{"header":"A","question":"First question?","multiSelect":false,"options":[{"label":"Alpha"},{"label":"Beta"}]},{"header":"B","question":"Second question?","multiSelect":false,"options":[{"label":"Gamma"},{"label":"Delta"}]}]}"#,
+        )
+        .unwrap();
+        let answers: Vec<BatchAnswer> = serde_json::from_value(serde_json::json!([
+            {"questionIndex":0,"selectedIndex":0,"selectedIndices":[],"freeText":null},
+            {"questionIndex":1,"selectedIndex":0,"selectedIndices":[],"freeText":null}
+        ]))
+        .unwrap();
+        assert_eq!(
+            claude_question_screen_state(&frame, &questions, &answers, None),
+            ClaudeQuestionScreenState::Left,
+            "历史 Review 之后的真草稿 composer 应判离场"
+        );
+    }
+
+    /// **1B fix5 · 任务 1a 反例**：没有输入提示、但 `●` 行**声称属于本卷**
+    /// （Review 残行/半绘制题面）→ 不得判离场，即使原生探针为真。
+    #[test]
+    fn native_probe_rejects_payload_turn_claiming_current_volume() {
+        // 半绘制：旧空 `❯` 之后只剩当前卷的 `● 题干`（无选项/页脚）。
+        let stale_prompt_then_heading = lines(&["❯", "  ? for shortcuts", "● Second question?"]);
+        let (response, sends, _) = native_probe_run_with_tail(
+            Some(crate::inject::delivery_facts::WriteDispatchFact::Dispatched),
+            Some(vec![stale_prompt_then_heading]),
+        );
+        assert_eq!(
+            response.status,
+            BatchSubmitStatus::Stopped,
+            "旧提示不得盖过其后的本卷半绘制内容"
+        );
+        assert_eq!(response.reason_code.as_deref(), Some("verify_timeout"));
+        assert_eq!(sends.len(), 3);
+    }
+
+    /// **1B fix5 · 任务 1b 反向正例**：真正的草稿输入区可以盖过**它之前**的历史
+    /// Review 残行。
+    #[test]
+    fn native_probe_accepts_draft_composer_over_prior_review() {
+        let review_then_draft = lines(&[
+            "● First question?",
+            "→ Alpha",
+            "1. Submit answers",
+            "────────────────────────────────",
+            "❯ 继续分析",
+            "  ? for shortcuts",
+        ]);
+        let (response, sends, _) = native_probe_run_with_tail(
+            Some(crate::inject::delivery_facts::WriteDispatchFact::Dispatched),
+            Some(vec![review_then_draft]),
+        );
+        assert_eq!(
+            response.status,
+            BatchSubmitStatus::Submitted,
+            "历史 Review 之后的真草稿输入区必须判离场: reason={:?}",
+            response.reason_code
+        );
+        assert_eq!(
+            response.delivery_status,
+            Some(BatchDeliveryStatus::Verified)
+        );
+        assert_eq!(sends.len(), 3);
+    }
+
+    /// **1B fix5 · 任务 1a 反例**：孤立 `●`/`✻`/`⏺`（无 payload）不构成终态证据。
+    #[test]
+    fn native_probe_rejects_isolated_symbol_frames() {
+        for frame in [
+            lines(&["●"]),
+            lines(&["✻", ""]),
+            lines(&["⏺"]),
+            lines(&["●", "  ? for shortcuts"]),
+        ] {
+            let (response, _, _) = native_probe_run_with_tail(
+                Some(crate::inject::delivery_facts::WriteDispatchFact::Dispatched),
+                Some(vec![frame]),
+            );
+            assert_eq!(
+                response.status,
+                BatchSubmitStatus::Stopped,
+                "孤立符号不得构成离场证据"
+            );
+            assert_eq!(response.reason_code.as_deref(), Some("verify_timeout"));
+        }
+    }
+
+    /// **1B fix4 · 任务 1 历史符号反例**：清理过的对话尾部只有历史 `●`/`✻` 行
+    /// （没有 composer 边界）→ 不得判离场；即使原生探针为真也必须 verify_timeout。
+    #[test]
+    fn native_probe_rejects_historical_symbols_without_composer() {
+        let historical_turns = lines(&[
+            "✻ Sautéed for 4s · done",
+            "● 之前的分析结论如下",
+            "⏺ 工具已执行",
+        ]);
+        let (response, sends, _) = native_probe_run_with_tail(
+            Some(crate::inject::delivery_facts::WriteDispatchFact::Dispatched),
+            Some(vec![historical_turns]),
+        );
+        assert_eq!(response.status, BatchSubmitStatus::Stopped);
+        assert_eq!(response.reason_code.as_deref(), Some("verify_timeout"));
+        assert_eq!(sends.len(), 3, "历史符号不得诱发补发");
+    }
+
+    /// **1B fix4 · 任务 1 旧题页后真实草稿 composer**：历史题页 + 页脚之后出现
+    /// 带草稿的输入区（+ 状态行）→ 题页属历史画面，离场成立。
+    #[test]
+    fn native_probe_accepts_draft_composer_after_historical_page() {
+        let page_then_draft = lines(&[
+            " ☐ Second  ✔Submit  →",
+            "Second question?",
+            "❯ 1. Gamma",
+            "  2. Delta",
+            "  3. Type something",
+            "  Submit",
+            "Enter to select · ↑/↓ to navigate · Esc to cancel",
+            "────────────────────────────────",
+            "❯ 继续分析这个问题",
+            "  ? for shortcuts",
+        ]);
+        let (response, sends, _) = native_probe_run_with_tail(
+            Some(crate::inject::delivery_facts::WriteDispatchFact::Dispatched),
+            Some(vec![page_then_draft]),
+        );
+        assert_eq!(
+            response.status,
+            BatchSubmitStatus::Submitted,
+            "旧题页后的真实草稿输入区必须判离场: reason={:?}",
+            response.reason_code
+        );
+        assert_eq!(
+            response.delivery_status,
+            Some(BatchDeliveryStatus::Verified)
+        );
+        assert_eq!(sends.len(), 3);
+    }
+
+    /// 反例：屏上仍有本卷题屏（题面解析成立）→ 即使探针为 true 也不得采信；
+    /// 删除题面解析能力后（只剩页签+页脚结构锚）同样否决——解析失败不等于已退出。
+    #[test]
+    fn native_probe_rejects_screen_still_in_questionnaire() {
+        let still_on_q2 = lines(&[
+            " ☐ Second  ✔Submit  →",
+            "Second question?",
+            "❯ 1. Gamma",
+            "  2. Delta",
+            "  3. Type something",
+            "  Submit",
+        ]);
+        let (response, sends, _) = native_probe_run_with_tail(
+            Some(crate::inject::delivery_facts::WriteDispatchFact::Dispatched),
+            Some(vec![still_on_q2]),
+        );
+        assert_eq!(response.status, BatchSubmitStatus::Stopped);
+        assert_eq!(response.reason_code.as_deref(), Some("verify_timeout"));
+        assert_eq!(sends.len(), 3, "被否决不构成重投");
+
+        // 结构锚兜底：题面文字改到解析不出（题干/选项都被替换成杂讯），但页签
+        // 与题屏页脚仍在 → 仍必须否决。
+        let unparseable_but_page_struct = lines(&[
+            " ☐ Second  ✔Submit  →",
+            "???",
+            "Enter to select · ↑/↓ to navigate · Esc to cancel",
+        ]);
+        let (response, _, _) = native_probe_run_with_tail(
+            Some(crate::inject::delivery_facts::WriteDispatchFact::Dispatched),
+            Some(vec![unparseable_but_page_struct]),
+        );
+        assert_eq!(response.status, BatchSubmitStatus::Stopped);
+        assert_eq!(response.reason_code.as_deref(), Some("verify_timeout"));
+    }
+
+    /// 反例：Review 仍在屏上 → 否决（不能把「确认页仍停留」当已提交）。
+    #[test]
+    fn native_probe_rejects_review_still_present() {
+        let review = lines(&[
+            "Review your answers",
+            "● First question?",
+            "→ Alpha",
+            "● Second question?",
+            "→ Gamma",
+            "1. Submit answers",
+        ]);
+        let (response, _, _) = native_probe_run_with_tail(
+            Some(crate::inject::delivery_facts::WriteDispatchFact::Dispatched),
+            Some(vec![review]),
+        );
+        assert_eq!(response.status, BatchSubmitStatus::Stopped);
+        assert_eq!(response.reason_code.as_deref(), Some("verify_timeout"));
+    }
+
+    /// 反例：探针为假（无可信原生回执/不是本次调用）→ 即使屏已退出问卷也不得成功。
+    /// 屏面退出信号本身不构成送达证据。
+    #[test]
+    fn native_probe_false_never_submits_even_after_leaving_screen() {
+        let quota_error = lines(&[
+            "● API Error: 400 invalid_request_error",
+            "",
+            "> ",
+            "  ? for shortcuts",
+        ]);
+        let questions = parse_questions(
+            r#"{"questions":[{"header":"A","question":"First question?","multiSelect":false,"options":[{"label":"Alpha"},{"label":"Beta"}]}]}"#,
+        )
+        .unwrap();
+        let request = batch_request(
+            "q1",
+            serde_json::json!([
+                {"questionIndex":0,"selectedIndex":0,"selectedIndices":[],"freeText":null}
+            ]),
+        );
+        let page = claude_single_select_one_question_screen();
+        let review = lines(&[
+            "Review your answers",
+            "● First question?",
+            "→ Alpha",
+            "1. Submit answers",
+        ]);
+        let frames = vec![
+            Some(page.clone()),
+            Some(page),
+            Some(review.clone()),
+            Some(review.clone()),
+            Some(review),
+            Some(quota_error),
+        ];
+        let index = std::cell::Cell::new(0usize);
+        let send_count = std::cell::Cell::new(0usize);
+        let final_action_fact = std::cell::Cell::new(None);
+        let mut terminal = crate::inject::mode::Closures {
+            read: || {
+                let i = index.get().min(frames.len().saturating_sub(1));
+                index.set(i + 1);
+                frames.get(i).cloned().flatten()
+            },
+            send: |_key: &str| {
+                send_count.set(send_count.get() + 1);
+                final_action_fact.set(Some(
+                    crate::inject::delivery_facts::WriteDispatchFact::Dispatched,
+                ));
+                Ok(())
+            },
+            settle: || {},
+        };
+        let gate = std::cell::RefCell::new(BatchGate::default());
+        let ledger = BatchWriteLedger::default();
+        let probe = || false;
+        let response = execute_batch_submit_inner(
+            "claude",
+            &request,
+            "q1",
+            &questions,
+            &mut terminal,
+            true,
+            |_| {},
+            None,
+            true,
+            true,
+            |_| {},
+            |_| {},
+            Some(&gate),
+            &ledger,
+            Some(&probe as &dyn Fn() -> bool),
+            &final_action_fact,
+            None,
+        );
+        assert_eq!(response.status, BatchSubmitStatus::Stopped);
+        assert_eq!(response.reason_code.as_deref(), Some("verify_timeout"));
+    }
+
+    /// 反例（累计事实陷阱）：前键均已 Written（账本累计 Written），但最终动作
+    /// 无 typed fact 上报（None）→ 原生探针+composer 不得转 Submitted。
+    #[test]
+    fn native_probe_missing_final_fact_never_submits_despite_prior_written() {
+        let response = native_probe_run(None);
+        assert_eq!(response.status, BatchSubmitStatus::Stopped);
+        assert_eq!(response.reason_code.as_deref(), Some("verify_timeout"));
+    }
+
+    /// **1B fix2 · 无可信原生 ID 不得借题面报成功**：探针未武装（非 scan 来源 /
+    /// mark 实例 id 不带 `claude:tool_use:` 前缀）时，即使屏已退出问卷、最终键
+    /// Dispatched、探针恒真，整卷也不得转 Submitted。`mark` 来源的真实形态即
+    /// 「无 `claude:tool_use:` 前缀的实例 id」；严格原生匹配的拒绝矩阵
+    /// （错 id/错答案/无 answers/重复 key/截止）在 remote::content 测试锁定。
+    #[test]
+    fn native_receipt_without_scan_source_never_submits() {
+        // 生产装配里 native_armed 要求 source == "scan"：这里以「探针未武装」
+        // （None）等价校验该路径——产物与源不匹配时探针不可能被 Some 武装。
+        let quota_error = lines(&[
+            "● API Error: 400 invalid_request_error",
+            "",
+            "> ",
+            "  ? for shortcuts",
+        ]);
+        let questions = parse_questions(
+            r#"{"questions":[{"header":"A","question":"First question?","multiSelect":false,"options":[{"label":"Alpha"},{"label":"Beta"}]}]}"#,
+        )
+        .unwrap();
+        let request = batch_request(
+            "q1",
+            serde_json::json!([
+                {"questionIndex":0,"selectedIndex":0,"selectedIndices":[],"freeText":null}
+            ]),
+        );
+        let page = claude_single_select_one_question_screen();
+        let review = lines(&[
+            "Review your answers",
+            "● First question?",
+            "→ Alpha",
+            "1. Submit answers",
+        ]);
+        let frames = vec![
+            Some(page.clone()),
+            Some(page),
+            Some(review.clone()),
+            Some(review.clone()),
+            Some(review),
+            Some(quota_error),
+        ];
+        let index = std::cell::Cell::new(0usize);
+        let final_action_fact = std::cell::Cell::new(None);
+        let mut terminal = crate::inject::mode::Closures {
+            read: || {
+                let i = index.get().min(frames.len().saturating_sub(1));
+                index.set(i + 1);
+                frames.get(i).cloned().flatten()
+            },
+            send: |_key: &str| {
+                final_action_fact.set(Some(
+                    crate::inject::delivery_facts::WriteDispatchFact::Dispatched,
+                ));
+                Ok(())
+            },
+            settle: || {},
+        };
+        let gate = std::cell::RefCell::new(BatchGate::default());
+        let ledger = BatchWriteLedger::default();
+        let response = execute_batch_submit_inner(
+            "claude",
+            &request,
+            "q1",
+            &questions,
+            &mut terminal,
+            true,
+            |_| {},
+            None,
+            true,
+            true,
+            |_| {},
+            |_| {},
+            Some(&gate),
+            &ledger,
+            None, // 探针未武装 = 无可信原生来源
+            &final_action_fact,
+            None,
+        );
+        assert_eq!(response.status, BatchSubmitStatus::Stopped);
+        assert_eq!(response.reason_code.as_deref(), Some("verify_timeout"));
+    }
+
+    /// **1B fix3 · 任务 1 三态判据真值表**：区分「仍在本卷或 Review」、
+    /// 「疑似题页/重绘中/无法确认」、「有证据已离开」。解析失败、空帧、单个
+    /// `> 文本` 或任意错误文本都**不能**证明退出。
+    #[test]
+    fn question_screen_state_truth_table() {
+        use ClaudeQuestionScreenState as S;
+        let questions = parse_questions(
+            r#"{"questions":[{"header":"A","question":"First question?","multiSelect":false,"options":[{"label":"Alpha"},{"label":"Beta"}]}]}"#,
+        )
+        .unwrap();
+        let answers: Vec<BatchAnswer> = serde_json::from_value(serde_json::json!([
+            {"questionIndex":0,"selectedIndex":0,"selectedIndices":[],"freeText":null}
+        ]))
+        .unwrap();
+        let state = |screen: &[String]| {
+            claude_question_screen_state(screen, questions.as_slice(), &answers, None)
+        };
+
+        // 1) 仍在本卷 / Review → StillInQuestionnaire
+        let on_question = claude_single_select_one_question_screen();
+        assert_eq!(state(&on_question), S::StillInQuestionnaire);
+        let review = lines(&[
+            "Review your answers",
+            "● First question?",
+            "→ Alpha",
+            "1. Submit answers",
+        ]);
+        assert_eq!(state(&review), S::StillInQuestionnaire);
+        // 题面解析不出，但页签 + 页脚结构在场 → 仍是题页。
+        let struct_only = lines(&[
+            " ☐ First  ✔Submit  →",
+            "garbled",
+            "Enter to select · ↑/↓ to navigate · Esc to cancel",
+        ]);
+        assert_eq!(state(&struct_only), S::StillInQuestionnaire);
+        // 页脚之后出现选项行（重绘残影）同样是题屏内容。
+        let page_then_footer_then_option = lines(&[
+            " ☐ First  ✔Submit  →",
+            "First question?",
+            "Enter to select · ↑/↓ to navigate · Esc to cancel",
+            "❯ 1. Alpha",
+        ]);
+        assert_eq!(
+            state(&page_then_footer_then_option),
+            S::StillInQuestionnaire
+        );
+
+        // 2) 半绘制 / 无法确认 → Uncertain（既不放行也不判退出）
+        // 只有页签、题干/选项/页脚都没画完。
+        let half_painted = lines(&[" ☐ First  ✔Submit  →"]);
+        assert_eq!(state(&half_painted), S::Uncertain);
+        // 只有页签 + 题干，页脚未画。
+        let half_painted_with_heading = lines(&[" ☐ First  ✔Submit  →", "First question?"]);
+        assert_eq!(state(&half_painted_with_heading), S::Uncertain);
+        // 空帧 / 任意错误文本 / 单个 `> 文本` 行都不构成退出证据。
+        assert_eq!(state(&[]), S::Uncertain);
+        assert_eq!(state(&lines(&["some random error text"])), S::Uncertain);
+        assert_eq!(
+            state(&lines(&["User answered Claude's questions:"])),
+            S::Uncertain
+        );
+        assert_eq!(state(&lines(&["> 这是正文，不是聊天输入区"])), S::Uncertain);
+        assert_eq!(
+            state(&lines(&["> not a composer boundary", "still waiting"])),
+            S::Uncertain
+        );
+
+        // 3) 有证据已离开 → Left
+        // 空 ❯ composer（既有输入区判据）。
+        let composer = lines(&["Claude output snapshot", "❯", "? for shortcuts"]);
+        assert_eq!(state(&composer), S::Left);
+        // 额度错误终态：必须同时有**可核验的活动区域边界**（composer），
+        // 单独的 ● 错误行不构成离场证据。
+        let quota_error = lines(&[
+            "✻ Thinking…",
+            "● API Error: 400 invalid_request_error (credit balance too low)",
+            "❯",
+            "  ? for shortcuts",
+        ]);
+        assert_eq!(state(&quota_error), S::Left);
+        // 题页历史画面之后已出现 composer → Left（历史页不算仍在本卷）。
+        let mut historical_page_then_chat = on_question.clone();
+        historical_page_then_chat.push("────────────────".into());
+        historical_page_then_chat.push("> ".into());
+        historical_page_then_chat.push("  ? for shortcuts".into());
+        assert_eq!(state(&historical_page_then_chat), S::Left);
+
+        // 4) 1B fix4 · 任务 1 新增反例（结构判定，不看行首符号）
+        // Review 重绘：标题先消失，只剩「● 题目」「→ 已选答案」「1. Submit answers」
+        // ——仍可归属本卷 → 不得判 Left。
+        let review_without_title = lines(&["● First question?", "→ Alpha", "1. Submit answers"]);
+        assert_eq!(state(&review_without_title), S::StillInQuestionnaire);
+        // 仅剩页脚（题页其余部分被刷走）→ 无法确认 → Uncertain，绝不 Left。
+        assert_eq!(
+            state(&lines(&[
+                "Enter to select · ↑/↓ to navigate · Esc to cancel"
+            ])),
+            S::Uncertain
+        );
+        // 孤立符号 / 空符号行不构成离场证据。
+        assert_eq!(state(&lines(&["●"])), S::Uncertain);
+        assert_eq!(state(&lines(&["✻", ""])), S::Uncertain);
+        assert_eq!(state(&lines(&["⏺"])), S::Uncertain);
+        // 历史思考行（在当前题页之前）不改变「仍在本卷」。
+        let mut historical_thinking_then_page =
+            lines(&["✻ Sautéed for 4s · done", "● historical assistant text"]);
+        historical_thinking_then_page.extend(on_question.clone());
+        assert_eq!(
+            state(&historical_thinking_then_page),
+            S::StillInQuestionnaire
+        );
+        // 旧题页之后出现**真正的带草稿 composer**（提示行带文字 + 状态行）：
+        // 历史页脚不得把它挡回「仍在本卷」。
+        let mut page_then_draft_composer = on_question.clone();
+        page_then_draft_composer.push("────────────────".into());
+        page_then_draft_composer.push("❯ 继续分析这个问题".into());
+        page_then_draft_composer.push("  ? for shortcuts".into());
+        assert_eq!(state(&page_then_draft_composer), S::Left);
+    }
+
+    /// 反例：最终动作 typed UnknownAfterStart（已进入 I/O 但结果未知）→ 不得通过。
+    #[test]
+    fn native_probe_unknown_final_fact_never_submits() {
+        let response = native_probe_run(Some(
+            crate::inject::delivery_facts::WriteDispatchFact::UnknownAfterStart,
+        ));
+        assert_eq!(response.status, BatchSubmitStatus::Stopped);
+        assert_eq!(response.reason_code.as_deref(), Some("verify_timeout"));
+    }
+
+    /// **1B fix1 · wrong target**：原生探针只认最终动作记录的 ScreenReadTarget
+    /// 与回读时同 scoped 目标精确相等（PID 启动/TTY/host/pane 任一漂移不认）。
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn native_final_target_ok_requires_exact_proof_match() {
+        use crate::inject::macos_console::{MacTerminalHost, ScreenReadTarget, TargetIdentity};
+        fn target(start: &str, host: MacTerminalHost) -> ScreenReadTarget {
+            ScreenReadTarget {
+                identity: TargetIdentity {
+                    tty: "/dev/ttys001".to_string(),
+                    start: start.to_string(),
+                    foreground: true,
+                },
+                host,
+            }
+        }
+        let proof = target(
+            "Mon Jan  1 00:00:00 2024",
+            MacTerminalHost::Tmux {
+                pane_id: "%42".into(),
+            },
+        );
+        let same = target(
+            "Mon Jan  1 00:00:00 2024",
+            MacTerminalHost::Tmux {
+                pane_id: "%42".into(),
+            },
+        );
+        let other_start = target(
+            "Tue Jan  2 00:00:00 2024",
+            MacTerminalHost::Tmux {
+                pane_id: "%42".into(),
+            },
+        );
+        let other_pane = target(
+            "Mon Jan  1 00:00:00 2024",
+            MacTerminalHost::Tmux {
+                pane_id: "%43".into(),
+            },
+        );
+        assert!(native_final_target_ok(Some(&proof), Some(&same)));
+        assert!(!native_final_target_ok(Some(&proof), Some(&other_start)));
+        assert!(!native_final_target_ok(Some(&proof), Some(&other_pane)));
+        assert!(!native_final_target_ok(None, Some(&same)));
+        assert!(!native_final_target_ok(Some(&proof), None));
+    }
+
+    /// **1B fix1 · 同帧捕获**：读屏线程在同一次 probe 内记录合成目标，捕获的
+    /// observed_target 与帧同源；与发键证明错配（pane 不同）必须拒，同目标认，
+    /// probe 失败 observed=None（清零语义）。
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn read_screen_with_target_captures_same_frame_target() {
+        use crate::inject::macos_console::{MacTerminalHost, ScreenReadTarget, TargetIdentity};
+        fn target(pane: &str) -> ScreenReadTarget {
+            ScreenReadTarget {
+                identity: TargetIdentity {
+                    tty: "/dev/ttys001".to_string(),
+                    start: "Mon Jan  1 00:00:00 2024".to_string(),
+                    foreground: true,
+                },
+                host: MacTerminalHost::Tmux {
+                    pane_id: pane.to_string(),
+                },
+            }
+        }
+        let proof = target("%42");
+        // 错配：探针内记录 pane %43 → 捕获 observed=%43 → 对 proof 不认。
+        let (screen, observed) = read_screen_with_target(4321, || {
+            assert!(ScreenReadTarget::record_synthetic(4321, target("%43")));
+            Some(vec!["frame".to_string()])
+        });
+        assert!(screen.is_some());
+        assert!(!native_final_target_ok(Some(&proof), observed.as_ref()));
+        // 同目标：探针内记录 pane %42 → 捕获与 proof 全等 → 认。
+        let (_screen, observed_same) = read_screen_with_target(4321, || {
+            assert!(ScreenReadTarget::record_synthetic(4321, target("%42")));
+            Some(vec!["frame".to_string()])
+        });
+        assert!(native_final_target_ok(Some(&proof), observed_same.as_ref()));
+        // 外层槽已销毁（helper 的 ScopedScreenTarget 已 Drop）：外层 current=None
+        // 时同帧捕获仍认——生产门只比同帧，不查外层活检（活检必拒且不证帧来源）。
+        assert!(
+            ScreenReadTarget::current(4321).is_none(),
+            "helper 作用域销毁后外层槽应为空"
+        );
+        assert!(native_final_target_ok(Some(&proof), observed_same.as_ref()));
+        // 失败：probe 返回 None → observed=None（调用方清 last_read_target）。
+        let (screen_none, observed_none) = read_screen_with_target(4321, || None::<Vec<String>>);
+        assert!(screen_none.is_none());
+        assert!(observed_none.is_none());
+        assert!(!native_final_target_ok(
+            Some(&proof),
+            observed_none.as_ref()
+        ));
+    }
+
+    /// **1A red · 首键写前未发 → 整卷 authoritative definite**：脚本化终端把
+    /// macOS checked key 的真实「写前未发」错误串原样返回（GUI busy / 目标漂移 /
+    /// 纯聚焦预备失败 / 按键进程未启动）。当前 `batch_send_reason` 把这些前缀都
+    /// 落到 `send_failed`，`send!` 兜底把 ledger 升到 PossiblyWritten → 回执
+    /// `possibly_delivered`（red）。
+    #[test]
+    fn production_strict_macos_checked_key_prewrite_refusals_are_whole_batch_definite() {
+        let questions = parse_questions(
+            r#"{"questions":[{"header":"A","question":"First question?","multiSelect":false,"options":[{"label":"Alpha"},{"label":"Beta"}]}]}"#,
+        )
+        .unwrap();
+        let request = batch_request(
+            "q1",
+            serde_json::json!([
+                {"questionIndex":0,"selectedIndex":0,"selectedIndices":[],"freeText":null}
+            ]),
+        );
+        let page = claude_single_select_one_question_screen();
+        // 这些错误都发生在**首次写入之前**：GUI 锁竞争、目标漂移、纯聚焦预备
+        // 失败（就绪段不含发键动作）、按键进程未启动。
+        for error in [
+            "INJECT_GUI_BUSY: 终端操作正忙，本次按键未发送",
+            "INJECT_TARGET_DRIFT: 终端目标已变化，本次按键未发送",
+            "INJECT_FOCUS_UNVERIFIED: 终端聚焦就绪失败，本次按键未发送：COMMAND_SPAWN_FAIL: 启动命令失败: osascript",
+            "INJECT_SEND_NOT_STARTED: 按键进程未启动，本次未发送：COMMAND_SPAWN_FAIL: 启动命令失败: osascript",
+        ] {
+            let (res, send_calls) = batch_run_production_strict_scripted_sends(
+                "claude",
+                request.clone(),
+                vec![Some(page.clone()), Some(page.clone())],
+                &questions,
+                vec![Err(error.to_string())],
+            );
+            assert_eq!(
+                res.status,
+                BatchSubmitStatus::Stopped,
+                "首键拒绝应停住: {error}"
+            );
+            assert_eq!(
+                res.delivery_status,
+                Some(BatchDeliveryStatus::DefinitelyUnsent),
+                "首键写前未发必须整卷 definite（reason={:?}, send_calls={send_calls:?}）: {error}",
+                res.reason_code
+            );
+            assert_eq!(
+                send_calls,
+                vec!["1".to_string()],
+                "首键后不得再调用脚本化 send（仅调用计数）: {error}"
+            );
+        }
+    }
+
+    /// **1A red · 最终脚本开始后超时/未知 → possibly**：生产严格路径整卷回执
+    /// 必须报 possibly_delivered，绝不回落 definite。
+    #[test]
+    fn production_strict_macos_checked_key_post_start_unknown_is_possibly_delivered() {
+        let questions = parse_questions(
+            r#"{"questions":[{"header":"A","question":"First question?","multiSelect":false,"options":[{"label":"Alpha"},{"label":"Beta"}]}]}"#,
+        )
+        .unwrap();
+        let request = batch_request(
+            "q1",
+            serde_json::json!([
+                {"questionIndex":0,"selectedIndex":0,"selectedIndices":[],"freeText":null}
+            ]),
+        );
+        let page = claude_single_select_one_question_screen();
+        for error in [
+            "INJECT_FOCUS_DRIFT_UNCERTAIN: 按键可能已送达，请先核对终端：COMMAND_TIMEOUT: osascript 超过截止时间，输出已丢弃",
+            "INJECT_FOCUS_DRIFT_UNCERTAIN: 按键结果不明，请先核对终端",
+            "INJECT_TMUX_KEY_FAIL: tmux 按键结果不确定，请核对终端",
+            // 最终脚本已启动（例如 AppleScript 执行期）后，错误文本里可能仍带
+            // DEADLINE 字样——它不得被归成「确证零写」。
+            "INJECT_FOCUS_DRIFT_UNCERTAIN: 按键可能已送达，请先核对终端：INJECT_DEADLINE_EXPIRED",
+        ] {
+            let (res, _send_calls) = batch_run_production_strict_scripted_sends(
+                "claude",
+                request.clone(),
+                vec![Some(page.clone()), Some(page.clone())],
+                &questions,
+                vec![Err(error.to_string())],
+            );
+            assert_eq!(
+                res.delivery_status,
+                Some(BatchDeliveryStatus::PossiblyDelivered),
+                "最终脚本开始后超时/未知必须 possibly（reason={:?}）: {error}",
+                res.reason_code
+            );
+        }
+    }
+
+    /// **1A 回归守卫**：前一键已确认写入、后键写前零写 → 整卷仍可能是 possibly
+    /// （已写事实单调，不因后键零写降级）。生产严格路径两题单选驱动。
+    #[test]
+    fn production_strict_macos_checked_key_after_written_key_stays_possibly_delivered() {
+        let questions = parse_questions(
+            r#"{"questions":[{"header":"A","question":"First question?","multiSelect":false,"options":[{"label":"Alpha"},{"label":"Beta"}]},{"header":"B","question":"Second question?","multiSelect":false,"options":[{"label":"Gamma"},{"label":"Delta"}]}]}"#,
+        )
+        .unwrap();
+        let request = batch_request(
+            "q1",
+            serde_json::json!([
+                {"questionIndex":0,"selectedIndex":0,"selectedIndices":[],"freeText":null},
+                {"questionIndex":1,"selectedIndex":0,"selectedIndices":[],"freeText":null}
+            ]),
+        );
+        let first = lines(&[
+            " ☐ First  ✔Submit  →",
+            "First question?",
+            "❯ 1. Alpha",
+            "  2. Beta",
+            "  3. Type something",
+            "  Submit",
+        ]);
+        let second = lines(&[
+            " ☐ Second  ✔Submit  →",
+            "Second question?",
+            "❯ 1. Gamma",
+            "  2. Delta",
+            "  3. Type something",
+            "  Submit",
+        ]);
+        let (res, send_calls) = batch_run_production_strict_scripted_sends(
+            "claude",
+            request,
+            vec![
+                Some(first.clone()),
+                Some(first),
+                Some(second.clone()),
+                Some(second),
+            ],
+            &questions,
+            vec![
+                Ok(()),
+                Err("INJECT_TARGET_DRIFT: 终端目标已变化，本次按键未发送".to_string()),
+            ],
+        );
+        assert_eq!(res.status, BatchSubmitStatus::Stopped);
+        assert_eq!(
+            res.delivery_status,
+            Some(BatchDeliveryStatus::PossiblyDelivered),
+            "已写前键后，后键零写不得降级整卷（reason={:?}, send_calls={send_calls:?}）",
+            res.reason_code
+        );
+        assert!(
+            send_calls.len() >= 2,
+            "脚本化 send 必须被调用到第二键（仅调用计数，非实际发键）: send_calls={send_calls:?}"
+        );
     }
 
     /// **T7 P1**：生产最终屏守卫对 OpenCode **无 `Questions` 页锚**的合法 Confirm
@@ -19927,6 +22815,13 @@ mod tests {
         assert!(!out.advanced);
         assert!(sent.is_empty());
     }
+
+    /// 目标 1（2026-12-09）：历史评分卷在上、当前 SQL GROUP BY 首屏的读屏快照与
+    /// 发键前判据同一权威面；残屏不得回找旧屏；单题/Review 形态不回归。
+    /// 夹具在仓库根 `tests/fixtures/e-stage2/`（合成形态，文件头已如实标注）。
+    #[cfg(test)]
+    #[path = "question_historical_scoring_tests.rs"]
+    mod historical_scoring_tests;
 }
 
 /// 丁T2 **实机探测占位**（`#[ignore]`——常规门禁只编译不跑）。

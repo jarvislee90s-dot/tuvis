@@ -3671,6 +3671,103 @@ describe("C11 MessageComposer 附件入口偏好", () => {
   });
 });
 
+// ==== 2026-12-09：Claude 终端来源（CLI）投影运行 + 空稿的主位 ====
+// 证据：Claude CLI 没有 turnControl（仅 Codex APP 持有），历史代码把「运行 + 空稿
+// + 不可停止」降级成禁用发送；本轮要求显式呈现**禁用的终止主位**与就近原因，
+// 且零键盘、零网络（不新造停止端点）。App 形态不经此分支（Codex 夹具不变）。
+describe("Claude 终端来源 运行+空稿 主动作", () => {
+  it("claude_cli_running_empty_shows_disabled_stop_and_hint：主位=禁用的停止（图标/标签/可访问名），就近显示不可停止原因，零停止与零发送", async () => {
+    installFetch();
+    routes.info = sendInfo();
+    render(
+      <MessageComposer
+        session={{ id: "sess-1", agentType: "claude", form: "cli", status: "processing" }}
+      />
+    );
+    const input = (await screen.findByTestId("composer-input")) as HTMLTextAreaElement;
+
+    const stop = screen.getByTestId("composer-stop") as HTMLButtonElement;
+    // 主位是停止（不是发送），但禁用——远程停止未验证前不提供可执行终止
+    expect(stop).toBeDisabled();
+    expect(stop.dataset.primaryMode).toBe("stop");
+    expect(stop.dataset.primaryIcon).toBe("stop");
+    expect(stop.dataset.primaryReason).toBe("stop_unavailable");
+    expect(stop.textContent).toBe("停止");
+    expect(stop.getAttribute("aria-label")).toBe("停止");
+    expect(screen.queryByTestId("composer-send")).toBeNull();
+    // 就近原因：现有「远程停止未支持」文案
+    expect(screen.getByTestId("composer-stop-unavailable").textContent).toContain(
+      "该版本不支持远程停止"
+    );
+    // 点击禁用主位：零打断、零发送（无停止端点、无键盘注入）
+    fireEvent.click(stop);
+    await flushAsync();
+    expect(interruptBodies()).toEqual([]);
+    expect(sendCalls()).toHaveLength(0);
+    expect(input.value).toBe("");
+  });
+
+  it("claude_cli_running_with_draft_stays_send：有稿时主位=发送（入队路径不变），无停止提示；入队成功后草稿清空回到禁用的停止，且无第二次发送", async () => {
+    installFetch();
+    routes.info = sendInfo();
+    routes.send = { status: "queued", itemId: 3, position: 1 };
+    render(
+      <MessageComposer
+        session={{ id: "sess-1", agentType: "claude", form: "cli", status: "thinking" }}
+      />
+    );
+    const input = await screen.findByTestId("composer-input");
+    expect(screen.getByTestId("composer-stop")).toBeDisabled();
+    fireEvent.change(input, { target: { value: "运行中追加一条" } });
+    const send = screen.getByTestId("composer-send") as HTMLButtonElement;
+    expect(send.dataset.primaryMode).toBe("send");
+    expect(send).toBeEnabled();
+    expect(screen.queryByTestId("composer-stop")).toBeNull();
+    // 有稿期间不提示「不可停止」——主位是可用的发送/入队
+    expect(screen.queryByTestId("composer-stop-unavailable")).toBeNull();
+    fireEvent.click(send);
+    await waitFor(() => expect(sendCalls()).toHaveLength(1));
+    expect(interruptBodies()).toEqual([]);
+    await flushAsync();
+    // queued 成功清稿 → 回到「运行 + 空稿」：禁用的停止主位与就近原因重新出现
+    expect(screen.queryByTestId("composer-send")).toBeNull();
+    expect(screen.getByTestId("composer-stop")).toBeDisabled();
+    expect(screen.getByTestId("composer-stop-unavailable")).toBeTruthy();
+    // 入队后绝无第二次 POST
+    await flushAsync();
+    expect(sendCalls()).toHaveLength(1);
+  });
+
+  it("claude_cli_idle_empty_stays_disabled_send：非运行+空稿仍是禁用的发送（非停止主位），无不可停止提示", async () => {
+    installFetch();
+    routes.info = sendInfo();
+    render(
+      <MessageComposer
+        session={{ id: "sess-1", agentType: "claude", form: "cli", status: "idle" }}
+      />
+    );
+    await screen.findByTestId("composer-input");
+    expect(screen.queryByTestId("composer-stop")).toBeNull();
+    expect(screen.queryByTestId("composer-stop-unavailable")).toBeNull();
+    expect(screen.getByTestId("composer-send")).toBeDisabled();
+  });
+
+  it("codex_app_unavailable_keeps_legacy_send：Codex App 形态不进入 Claude 终端分支（既有夹具不变）", async () => {
+    installFetch();
+    routes.info = sendInfo();
+    render(
+      <MessageComposer
+        session={{ id: "sess-1", agentType: "codex", form: "app", status: "processing" }}
+      />
+    );
+    await screen.findByTestId("composer-input");
+    // 无 turnControl（不可停止）→ 旧降级：禁用发送、无停止主位、无不可停止提示
+    expect(screen.getByTestId("composer-send")).toBeDisabled();
+    expect(screen.queryByTestId("composer-stop")).toBeNull();
+    expect(screen.queryByTestId("composer-stop-unavailable")).toBeNull();
+  });
+});
+
 // ==== C11：主动作四态（空闲/运行 × 空稿/有稿），断言真实回调而非按钮换字 ====
 describe("C11 主动作四态", () => {
   it("空闲+空稿：发送禁用，点击/Enter 零出站（无发送、无打断）", async () => {

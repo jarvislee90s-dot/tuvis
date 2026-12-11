@@ -1323,6 +1323,35 @@ pub fn record_generation_proof_bound(proof: GenerationProof) -> bool {
     }
 }
 
+/// 晚启动补证不能覆盖并发收到的 Hook 证明，也不能解除待提交 Clear。
+#[cfg(target_os = "macos")]
+pub(crate) fn record_quiet_question_recovery(
+    proof: GenerationProof,
+    retired: &std::collections::HashSet<String>,
+) -> bool {
+    let Ok(mut guard) = gate_write_timed(session_gate(&proof.session_id)) else {
+        return false;
+    };
+    match &*guard {
+        SessionGate::ClearBlocked => return false,
+        SessionGate::Proven(current) if current == &proof => return true,
+        SessionGate::Proven(current) => {
+            if current.tool != proof.tool
+                || current.source != "scan"
+                || !current
+                    .instance_id
+                    .strip_prefix("claude:tool_use:")
+                    .is_some_and(|id| retired.contains(id))
+            {
+                return false;
+            }
+        }
+        SessionGate::Unproven | SessionGate::Released => {}
+    }
+    *guard = SessionGate::Proven(proof);
+    true
+}
+
 /// 兼容旧调用入口：无实例绑定 ⇒ 无证明能力。但 Released 会话需要显式转成 Blocked，
 /// 防止无证据的旧调用意外放行。新代码必须使用 [`record_generation_proof_bound`]。
 pub fn record_generation_proof(session_id: &str) {

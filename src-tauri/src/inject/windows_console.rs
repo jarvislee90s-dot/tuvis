@@ -1141,7 +1141,11 @@ fn read_verify_send_op(
                 .into(),
         ),
         GatedWriteOutcome::DeadlineExpired => {
-            Err("INJECT_DEADLINE_EXPIRED: 实际写入前截止已到——零写入，未发任何键".into())
+            // 1A fix：本产生端自带显式零写 sentinel（ERR_ZERO_WRITE）+ 确切机器码，
+            // 批量侧据此判确定零写且原因仍为 deadline_exceeded——不再靠裸码/文案回猜。
+            Err(format!(
+                "{ERR_ZERO_WRITE}{DEADLINE_BEFORE_WRITE_ZERO}，未发任何键"
+            ))
         }
     }
 }

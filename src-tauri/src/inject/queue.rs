@@ -1554,6 +1554,38 @@ pub(crate) fn try_flush_with(
     (o, t)
 }
 
+/// 普通 Claude 正文和恢复路径同样需要绑定宿主，不能先编译任意终端脚本。
+#[cfg(target_os = "macos")]
+fn macos_ordinary_claude_needs_target(
+    tool: &str,
+    auto_relay: bool,
+    jump: bool,
+    requires_bound_target: bool,
+) -> bool {
+    tool == "claude" && !auto_relay && !jump && requires_bound_target
+}
+
+/// 显式插队在「已识别 `Aborted` 的非运行 Claude」上必须复用 Terminal.app 守卫
+/// 写入口：非运行本就不会触发 Esc 前置，但普通文本通道没有屏读守卫，可能在残留
+/// 对话框/非空输入区上打字。判据只收窄这一种组合——健康 Idle 的显式插队、自动
+/// 路径与其它工具一律不受影响。
+///
+/// `status`/`termination` 必须取自 `jump` 入口的**新鲜快照**（见
+/// [`read_entry_snapshot`]），不得用动作路径缓存补推。
+#[cfg(target_os = "macos")]
+fn guarded_aborted_claude_jump(
+    jump: bool,
+    auto_relay: bool,
+    agent_type: &str,
+    status: &SessionStatus,
+    termination: crate::session::TurnTermination,
+) -> bool {
+    jump && !auto_relay
+        && agent_type == "claude"
+        && !is_running(status)
+        && termination == crate::session::TurnTermination::Aborted
+}
+
 /// [`try_flush_with`] 的**带复位警告**形态（生产 `flush_one_full_scoped` 消费）：
 /// 第三个返回值是写入成功但控制台复位失败的错误码，独立于 outcome。
 #[allow(clippy::too_many_arguments)]
@@ -1827,6 +1859,82 @@ pub(crate) fn try_flush_with_warning(
             );
         }
     }
+    // 只有显式发送可以从陈旧审批标记恢复，原绑定贯穿认领与真正写入。
+    //
+    // **Aborted 非运行 Claude 的显式插队**：非运行路径本就不发 Esc，但普通文本
+    // 通道没有屏读守卫——插队落进残留对话框/半行 composer 会污染终端。该组合
+    // 复用同一 Terminal.app 守卫写入口（空 composer + 无活动对话框 + 原目标），
+    // 因此也纳入 `approval_recovery` 的**写路径选择**（语义不同，判据同源）。
+    // 其它健康 Idle/Waiting 的显式插队仍走各自既有通道。
+    #[cfg(target_os = "macos")]
+    let guarded_aborted_jump = guarded_aborted_claude_jump(
+        jump,
+        auto_relay,
+        &item.agent_type,
+        &session.status,
+        session.turn_termination,
+    );
+    // 守卫写路径的失败分诊口径：`send_after_claude_approval` 在 `do script` 之后
+    // 失败时是 `MayHaveWritten`——必须按非插队口径落 `HeldReserved(delivery_uncertain)`
+    // 并保留占位，绝不能当普通 Failed 退出队列（那会诱导重发 = 双投）。
+    #[cfg(target_os = "macos")]
+    let jump_failure_triage = jump && !guarded_aborted_jump;
+    #[cfg(not(target_os = "macos"))]
+    let jump_failure_triage = jump;
+    // 守卫写成功也只证明「在已核对的空 composer 上提交了正文」，没有送达确认链
+    // （macOS `await_jump_receipt` 是无证据桩）。回执必须落中性 Submitted，
+    // 不得冒充 Confirmed/Sent。
+    #[cfg(target_os = "macos")]
+    let guarded_jump_unconfirmed = guarded_aborted_jump;
+    #[cfg(not(target_os = "macos"))]
+    let guarded_jump_unconfirmed = false;
+    #[cfg(target_os = "macos")]
+    let approval_recovery = !auto_relay
+        && item.agent_type == "claude"
+        && (guarded_aborted_jump
+            || (!jump
+                && (session.status == crate::session::SessionStatus::Waiting
+                    || st.store.with(|conn| {
+                        crate::database::dao::approval_wait::has(conn, "claude", &session.id)
+                    }))));
+    #[cfg(target_os = "macos")]
+    let bind_claude_text = macos_ordinary_claude_needs_target(
+        &item.agent_type,
+        auto_relay,
+        jump,
+        st.injector.requires_bound_target(),
+    );
+    #[cfg(target_os = "macos")]
+    let bound_claude_send = approval_recovery || bind_claude_text;
+    #[cfg(target_os = "macos")]
+    let _approval_scope =
+        bound_claude_send.then(crate::inject::macos_console::ScopedScreenTarget::begin);
+    #[cfg(target_os = "macos")]
+    let approval_target = if bound_claude_send {
+        let ready = (st.screen_probe)(&session.id, session.pid)
+            .as_deref()
+            .is_some_and(crate::remote::api::macos_claude_approval_dismissed);
+        let target = crate::inject::macos_console::ScreenReadTarget::current(session.pid);
+        if !ready
+            || target.is_none()
+            || (approval_recovery
+                && !matches!(
+                    target.as_ref().map(|target| &target.host),
+                    Some(crate::inject::macos_console::MacTerminalHost::TerminalApp { .. })
+                ))
+        {
+            return (
+                FlushOutcome::Held(HELD_REASON_STOP_UNVERIFIABLE.to_string()),
+                None,
+                None,
+                None,
+            );
+        }
+        target
+    } else {
+        None
+    };
+
     // ===== R01：正文写入前持久化派发占位（不可被自动重领）=====
     //
     // 位置纪律（R01 验收）：必须在**全部 Held/停止证据门之后**（上面所有零写入
@@ -2134,16 +2242,38 @@ pub(crate) fn try_flush_with_warning(
             st.injector
                 .locate_and_inject_spec_release_fact(session.pid, &item.content, &spec);
         #[cfg(not(windows))]
-        let inject_result = st
-            .injector
-            .locate_and_inject_spec_release(session.pid, &item.content, &spec)
-            .map_err(|message| super::engine::InjectFailure {
-                message,
-                fact: super::engine::InjectWriteFact::NotWritten,
-            });
+        let inject_result = {
+            let ordinary = || {
+                st.injector
+                    .locate_and_inject_spec_release(session.pid, &item.content, &spec)
+                    .map_err(|message| super::engine::InjectFailure {
+                        message,
+                        fact: super::engine::InjectWriteFact::NotWritten,
+                    })
+            };
+            #[cfg(target_os = "macos")]
+            if let Some(target) = approval_target.as_ref() {
+                super::engine::send_plain_claude_to_bound_host(session.pid, &item.content, target)
+                    .map(|()| None)
+            } else {
+                ordinary()
+            }
+            #[cfg(not(target_os = "macos"))]
+            ordinary()
+        };
         let inject_release = match inject_result {
             Err(failure) => {
-                let (outcome, possibly_written) = text_inject_failure_outcome(jump, failure);
+                #[cfg(target_os = "macos")]
+                if bound_claude_send && failure.fact == super::engine::InjectWriteFact::NotWritten {
+                    return (
+                        FlushOutcome::Held(HELD_REASON_STOP_UNVERIFIABLE.to_string()),
+                        Some(dispatch_token.clone()),
+                        None,
+                        None,
+                    );
+                }
+                let (outcome, possibly_written) =
+                    text_inject_failure_outcome(jump_failure_triage, failure);
                 if possibly_written {
                     // 不执行零写中止路径，固定接力屏障并保留占位。
                     commit_dispatch!();
@@ -2171,6 +2301,16 @@ pub(crate) fn try_flush_with_warning(
                     && is_running(&session.status)
                     && matches!(seq, crate::inject::mode::JumpSequence::QueueOnly)
                 {
+                    super::confirm::DirectReceipt::Submitted {
+                        confirm_floor_ts: None,
+                        confirm_body: item.content.clone(),
+                        confirm_signature_enabled: confirm_signature_enabled(st),
+                    }
+                } else if guarded_jump_unconfirmed {
+                    // 守卫 Aborted 插队：写入只发生在「屏读确认的空 composer + 无
+                    // 活动对话框 + 原目标」上；macOS 没有送达确认链（
+                    // `await_jump_receipt` 在非 Windows 是无证据桩），不得据此
+                    // 冒充 Confirmed。落中性「已投递未确认」。
                     super::confirm::DirectReceipt::Submitted {
                         confirm_floor_ts: None,
                         confirm_body: item.content.clone(),
@@ -6308,6 +6448,90 @@ mod tests {
             held_reason_of(&st, "s-macos-screen", "macOS 白名单未开不得按 Esc").as_deref(),
             Some(HELD_REASON_STOP_UNVERIFIABLE)
         );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_ordinary_claude_text_requires_bound_target_without_stale_approval() {
+        assert!(macos_ordinary_claude_needs_target(
+            "claude", false, false, true
+        ));
+        assert!(!macos_ordinary_claude_needs_target(
+            "claude", true, false, true
+        ));
+        assert!(!macos_ordinary_claude_needs_target(
+            "claude", false, true, true
+        ));
+        assert!(!macos_ordinary_claude_needs_target(
+            "codex", false, false, true
+        ));
+    }
+
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn guarded_aborted_claude_jump_predicate_is_narrow() {
+        use crate::session::TurnTermination;
+        // 正例：显式插队 + 非自动 + claude + 非运行 + Aborted
+        for status in [SessionStatus::Idle, SessionStatus::Waiting] {
+            assert!(
+                guarded_aborted_claude_jump(
+                    true,
+                    false,
+                    "claude",
+                    &status,
+                    TurnTermination::Aborted
+                ),
+                "{status:?} + Aborted 必须进入守卫写路径"
+            );
+        }
+        // 健康 Idle（无 Aborted 证据）不得改变既有直发通道
+        for termination in [
+            TurnTermination::Completed,
+            TurnTermination::Unknown,
+            TurnTermination::Failed,
+            TurnTermination::SessionEnded,
+        ] {
+            assert!(
+                !guarded_aborted_claude_jump(
+                    true,
+                    false,
+                    "claude",
+                    &SessionStatus::Idle,
+                    termination
+                ),
+                "{termination:?} 不得进入守卫写路径（只收窄 Aborted）"
+            );
+        }
+        // 自动路径/其它工具/运行中一律不走本分支
+        assert!(!guarded_aborted_claude_jump(
+            true,
+            true,
+            "claude",
+            &SessionStatus::Idle,
+            TurnTermination::Aborted
+        ));
+        assert!(!guarded_aborted_claude_jump(
+            true,
+            false,
+            "opencode",
+            &SessionStatus::Idle,
+            TurnTermination::Aborted
+        ));
+        assert!(!guarded_aborted_claude_jump(
+            true,
+            false,
+            "claude",
+            &SessionStatus::Processing,
+            TurnTermination::Aborted
+        ));
+        // 非显式（常规直发）不走插队守卫
+        assert!(!guarded_aborted_claude_jump(
+            false,
+            false,
+            "claude",
+            &SessionStatus::Idle,
+            TurnTermination::Aborted
+        ));
     }
 
     /// **Task 9 B3 复审 round 2**：白名单在 Task 10 真机验证前必须保持为空；

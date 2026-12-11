@@ -30,6 +30,47 @@ type CopyState = "idle" | "copied" | "failed";
 /** 复制成功提示的停留时长；失败提示不自动消失，避免用户还没读到就丢失 */
 const COPY_SUCCESS_MS = 2000;
 
+/** 局域网 HTTP 等上下文没有 Clipboard API，沿用用户点击发起普通复制。 */
+function copyWithSelection(text: string): boolean {
+  if (typeof document.execCommand !== "function") return false;
+  const active = document.activeElement;
+  const selection = document.getSelection();
+  const ranges = selection
+    ? Array.from({ length: selection.rangeCount }, (_, index) =>
+        selection.getRangeAt(index).cloneRange()
+      )
+    : [];
+  const field = document.createElement("textarea");
+  field.value = text;
+  field.readOnly = true;
+  field.tabIndex = -1;
+  field.style.cssText = "position:fixed;top:0;left:0;width:1px;height:1px;opacity:0;";
+  // textarea 会规范化部分换行。支持 copy 事件的浏览器用原串作为纯文本载荷。
+  field.addEventListener("copy", (event) => {
+    if (!event.clipboardData) return;
+    event.clipboardData.setData("text/plain", text);
+    event.preventDefault();
+  });
+  document.body.append(field);
+  try {
+    field.focus({ preventScroll: true });
+    field.select();
+    field.setSelectionRange(0, field.value.length);
+    return document.execCommand("copy");
+  } catch {
+    return false;
+  } finally {
+    field.remove();
+    if (active instanceof HTMLElement && active.isConnected) {
+      active.focus({ preventScroll: true });
+    }
+    if (selection) {
+      selection.removeAllRanges();
+      ranges.forEach((range) => selection.addRange(range));
+    }
+  }
+}
+
 /** kind 对应的默认标题与复制按钮可访问名称（均走 i18n） */
 function labels(kind: CopyableTextKind): { title: string; action: string } {
   switch (kind) {
@@ -100,23 +141,26 @@ export function CopyButton({
   const copy = useCallback(async () => {
     clearTimer();
     setState("idle");
+    let copied = false;
     try {
-      // 非安全上下文/jsdom 可能没有 clipboard：按失败处理，不伪造成功
       const clipboard = navigator.clipboard;
-      if (clipboard === undefined || typeof clipboard.writeText !== "function") {
-        if (aliveRef.current) setState("failed");
-        return;
+      if (typeof clipboard?.writeText === "function") {
+        await clipboard.writeText(text);
+        copied = true;
       }
-      await clipboard.writeText(text);
-      if (!aliveRef.current) return;
-      setState("copied");
-      timerRef.current = window.setTimeout(() => {
-        timerRef.current = null;
-        if (aliveRef.current) setState("idle");
-      }, COPY_SUCCESS_MS);
     } catch {
-      if (aliveRef.current) setState("failed");
+      // 部分浏览器提供 API 但拒绝写入，仍可尝试选择文本复制。
     }
+    if (!aliveRef.current) return;
+    if (!copied && !copyWithSelection(text)) {
+      setState("failed");
+      return;
+    }
+    setState("copied");
+    timerRef.current = window.setTimeout(() => {
+      timerRef.current = null;
+      if (aliveRef.current) setState("idle");
+    }, COPY_SUCCESS_MS);
   }, [clearTimer, text]);
 
   const snippet = context?.trim() || firstLineSnippet(text);

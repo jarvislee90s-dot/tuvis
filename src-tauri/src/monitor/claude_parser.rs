@@ -161,8 +161,9 @@ fn read_claude_digest(jsonl_path: &Path) -> ClaudeFileDigest {
                 git_branch = msg.git_branch;
             }
             if last_timestamp.is_none() {
-                last_timestamp = msg.timestamp;
+                last_timestamp = msg.timestamp.clone();
             }
+            let msg_type = msg.msg_type.as_deref().unwrap_or_default();
 
             if !found_status && !is_compacting {
                 if msg.is_compact_summary == Some(true) {
@@ -180,14 +181,19 @@ fn read_claude_digest(jsonl_path: &Path) -> ClaudeFileDigest {
                             serde_json::Value::Array(arr) => !arr.is_empty(),
                             _ => false,
                         };
-                        if has_content {
+                        if has_content && matches!(msg_type, "user" | "assistant") {
                             last_msg_type = msg.msg_type.clone();
                             last_role = content.role.clone();
                             last_has_tool_use = has_tool_use(c);
                             last_has_text = has_text_block(c);
                             last_has_tool_result = has_tool_result(c);
                             last_is_local = is_local_slash_command(c);
-                            last_is_interrupted = is_interrupted_request(c);
+                            last_is_interrupted = msg_type == "user"
+                                && content.role.as_deref().is_none_or(|role| role == "user")
+                                && is_interrupted_request(c);
+                            if last_is_interrupted && msg.timestamp.is_some() {
+                                last_timestamp = msg.timestamp.clone();
+                            }
                             last_is_user_input = is_waiting_for_user_input(c);
                             found_status = true;
                         }
@@ -282,7 +288,9 @@ fn parse_claude_jsonl(
     let session_id = digest.session_id.clone()?;
     // 卡片前缀统一 8 位（按字符截取，多字节 id 不 panic），与 hook marker（TUVIS:<id 前 8 位>）保持一致
     let session_title = session_id.chars().take(8).collect::<String>();
-    let status = if digest.is_compacting {
+    let status = if digest.last_is_interrupted {
+        SessionStatus::Idle
+    } else if digest.is_compacting {
         SessionStatus::Compacting
     } else {
         determine_status(
@@ -305,7 +313,11 @@ fn parse_claude_jsonl(
     //
     // 代价（如实申报）：无 hook 的 Claude CLI 会话自动接力停用；用户仍可显式发送。
     // **不改 `status.rs::determine_status`**：监控颜色语义保持不变。
-    let turn_termination = crate::session::TurnTermination::Unknown;
+    let turn_termination = if digest.last_is_interrupted {
+        crate::session::TurnTermination::Aborted
+    } else {
+        crate::session::TurnTermination::Unknown
+    };
     Some(Session {
         id: session_id,
         agent_type: AgentType::Claude,
@@ -421,6 +433,87 @@ mod title_tests {
             session.turn_termination,
             crate::session::TurnTermination::Unknown,
             "解析器派生的 Idle 不是完成证据（只有 hook Stop 才是）"
+        );
+    }
+
+    /// 2026-12-09 实机序列（CLI 非运行期落盘）：assistant tool_use → user 错误
+    /// tool_result（原生拒绝回执）→ user 整段 `[Request interrupted by user for
+    /// tool use]` → system 记账行。最后一个有内容的消息是中断标记：会话不得停在
+    /// Thinking（工具等待），终止证据必须是 Aborted。
+    #[test]
+    fn interrupted_tool_use_sequence_terminates_aborted_and_not_running() {
+        let tmp = tempfile::tempdir().unwrap();
+        let jsonl = tmp.path().join("session.jsonl");
+        std::fs::write(
+            &jsonl,
+            concat!(
+                r#"{"sessionId":"sess-int-tooluse-1","cwd":"/work/demo","timestamp":"2026-12-09T05:00:00Z","#,
+                r#""type":"assistant","message":{"role":"assistant","content":[{"type":"tool_use","id":"toolu_1","name":"Bash","input":{"command":"true"}}]}}"#,
+                "\n",
+                r#"{"sessionId":"sess-int-tooluse-1","cwd":"/work/demo","timestamp":"2026-12-09T05:00:01Z","#,
+                r#""type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_1","is_error":true,"content":"The user doesn't want to proceed with this tool use."}]}}"#,
+                "\n",
+                r#"{"sessionId":"sess-int-tooluse-1","cwd":"/work/demo","timestamp":"2026-12-09T05:00:01Z","#,
+                r#""type":"user","message":{"role":"user","content":"[Request interrupted by user for tool use]"}}"#,
+                "\n",
+                r#"{"sessionId":"sess-int-tooluse-1","cwd":"/work/demo","timestamp":"2026-12-09T05:00:02Z","#,
+                r#""type":"system","subtype":"stop_hook_summary","hookCount":0,"hookInfos":[],"preventedContinuation":false}"#,
+                "\n"
+            ),
+        )
+        .unwrap();
+        let session =
+            parse_claude_jsonl(&jsonl, "/work/demo", &fake_process(1)).expect("应解析出会话");
+        assert_eq!(
+            session.turn_termination,
+            crate::session::TurnTermination::Aborted,
+            "工具调用被用户中断（for tool use 标记）是回合中止证据，不是 Unknown/Completed"
+        );
+        assert!(
+            matches!(
+                session.status,
+                crate::session::SessionStatus::Idle | crate::session::SessionStatus::Waiting
+            ),
+            "中断后不得继续显示运行态（Processing/Thinking），实际: {:?}",
+            session.status
+        );
+    }
+
+    /// 反向锁：中断标记之后如果用户又发出了真实输入，新回合开始，中止证据不得
+    /// 粘住（否则自动接力/看板会把仍在进行的新回合当成已中止）。
+    #[test]
+    fn real_later_user_input_supersedes_tool_use_interruption_marker() {
+        let tmp = tempfile::tempdir().unwrap();
+        let jsonl = tmp.path().join("session.jsonl");
+        std::fs::write(
+            &jsonl,
+            concat!(
+                r#"{"sessionId":"sess-int-tooluse-2","cwd":"/work/demo","timestamp":"2026-12-09T05:10:00Z","#,
+                r#""type":"assistant","message":{"role":"assistant","content":[{"type":"tool_use","id":"toolu_2","name":"Bash","input":{"command":"true"}}]}}"#,
+                "\n",
+                r#"{"sessionId":"sess-int-tooluse-2","cwd":"/work/demo","timestamp":"2026-12-09T05:10:01Z","#,
+                r#""type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_2","is_error":true,"content":"rejected"}]}}"#,
+                "\n",
+                r#"{"sessionId":"sess-int-tooluse-2","cwd":"/work/demo","timestamp":"2026-12-09T05:10:02Z","#,
+                r#""type":"user","message":{"role":"user","content":"[Request interrupted by user for tool use]"}}"#,
+                "\n",
+                r#"{"sessionId":"sess-int-tooluse-2","cwd":"/work/demo","timestamp":"2026-12-09T05:10:30Z","#,
+                r#""type":"user","message":{"role":"user","content":"继续，换个方式实现"}}"#,
+                "\n"
+            ),
+        )
+        .unwrap();
+        let session =
+            parse_claude_jsonl(&jsonl, "/work/demo", &fake_process(1)).expect("应解析出会话");
+        assert_eq!(
+            session.status,
+            crate::session::SessionStatus::Thinking,
+            "真实后续输入是新回合，状态回到 Thinking"
+        );
+        assert_eq!(
+            session.turn_termination,
+            crate::session::TurnTermination::Unknown,
+            "旧回合的中止证据不得粘到新回合"
         );
     }
 

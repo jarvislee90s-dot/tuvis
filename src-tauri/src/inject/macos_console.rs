@@ -15,7 +15,7 @@
 //! AppleScript / tmux 非零退出、输出为空、输出超界、子进程超时、并发超限、
 //! 宿主探测失败——一律 `None`，由上层走既有 `Unavailable` 降级。**绝不允许**把
 //! 屏读失败伪装成「无滞留」「Default 档」或「已切档」：本模块不返回任何默认值，
-//! 空输出也按失败处理。宿主是否在场由 **Apple Events 之外**的 `pgrep -x` 判定
+//! 空输出也按失败处理。宿主是否在场由 **Apple Events 之外**的 `pgrep -a -x` 判定
 //! （未运行不向其发 AppleScript——既不拉起未启动的终端 App，也不额外触发授权
 //! 弹窗）；`pgrep` 的超时/spawn 错误是**探测失败**（整次 `None`），不是「未运行」。
 //!
@@ -37,14 +37,14 @@
 //!
 //! # 宿主分发顺序
 //!
-//! 1. **tmux**：`pgrep -x tmux` 在场才列 pane
+//! 1. **tmux**：`pgrep -a -x tmux` 在场才列 pane
 //!    （`tmux list-panes -a -F "#{pane_id} #{pane_tty}"`；exit 1 且 stderr 明确
 //!    为 `no server running` / `no panes` / `can't find pane` → 空清单继续；
 //!    `failed to connect to server` / `no current client` / 其它错误不证明目标
 //!    不存在 → `None`）。按 pane_tty 全路径相等命中 →
 //!    `tmux capture-pane -p -t <pane_id>`。命中即终结：此时 tty 属于 pane，
 //!    读宿主终端窗口只会读到 tmux 客户端 UI，语义不同。
-//! 2. **iTerm2 / Terminal.app**：各自 `pgrep -x` 在场才发 AppleScript；脚本用
+//! 2. **iTerm2 / Terminal.app**：各自 `pgrep -a -x` 在场才发 AppleScript；脚本用
 //!    **单表达式对象绑定** `contents of (first <tab|session> … whose tty is …)`
 //!    ——tty 过滤与 `contents` 读取作用于同一个对象 specifier，不会因多窗口/
 //!    多 tab 重排把别的 tab 内容当目标（变量中转/位置下标双读都不行：`contents`
@@ -226,6 +226,18 @@ pub(crate) fn run_status_until(
     args: &[String],
     deadline: Instant,
 ) -> Result<CommandStatus, String> {
+    run_status_until_started(program, args, deadline, &mut || {})
+}
+
+/// 同 [`run_status_until`]，但在**子进程真实 spawn 成功点**回调 `on_started`
+/// （1A：final 发键脚本的运行中阶段诊断唯一真实边界——回调前绝不冒充已调用；
+/// 回调仅诊断，不改变返回结果与任何投递事实）。
+pub(crate) fn run_status_until_started(
+    program: &str,
+    args: &[String],
+    deadline: Instant,
+    on_started: &mut dyn FnMut(),
+) -> Result<CommandStatus, String> {
     if Instant::now() >= deadline {
         return Err("COMMAND_DEADLINE_EXPIRED".to_string());
     }
@@ -238,6 +250,8 @@ pub(crate) fn run_status_until(
         .stderr(Stdio::piped())
         .spawn()
         .map_err(|e| format!("COMMAND_SPAWN_FAIL: 启动命令失败: {program}: {e}"))?;
+    // 真实 spawn 成功点：进程已创建，尚未读输出/判退出。
+    on_started();
 
     let stdout_pipe = child.stdout.take();
     let stderr_pipe = child.stderr.take();
@@ -559,7 +573,7 @@ enum HostRead {
     Fatal,
 }
 
-/// 宿主在场探测三态（B3 复审 round 2）：`pgrep -x` exit 0 = 运行、exit 1 =
+/// 宿主在场探测三态（B3 复审 round 2）：`pgrep -a -x` exit 0 = 运行、exit 1 =
 /// 明确未运行；**超时/spawn 失败/其它退出码 = 探测失败**——整次屏读必须
 /// `None`，不得把「不知道」当成「未运行」继续换通道。
 enum HostProbe {
@@ -569,7 +583,12 @@ enum HostProbe {
 }
 
 fn probe_host(runner: &dyn CommandRunner, process: &str) -> HostProbe {
-    match runner.run_status("pgrep", &["-x".to_string(), process.to_string()]) {
+    // Tuvis 从 Terminal.app / iTerm2 启动时，宿主可以是 pgrep 的祖先进程。
+    // macOS pgrep 默认排除祖先；-a 只影响宿主在场判断，后续仍按 tty 精确匹配。
+    match runner.run_status(
+        "pgrep",
+        &["-a".to_string(), "-x".to_string(), process.to_string()],
+    ) {
         Ok(status) if status.success => HostProbe::Running,
         Ok(status) if status.code == Some(1) => HostProbe::NotRunning,
         Ok(_) => HostProbe::Failed,
@@ -622,7 +641,7 @@ pub(crate) fn read_screen_with_runner(
     read_hosts_with_runner(runner, &hosts)
 }
 
-/// 生产编排（给定 tty，不依赖 pid）：严格校验 tty → `pgrep -x` 三态判定宿主
+/// 生产编排（给定 tty，不依赖 pid）：严格校验 tty → `pgrep -a -x` 三态判定宿主
 /// （未运行跳过；**探测失败 → 整次 `None`**；tmux 运行中 list 超时/非零 →
 /// `None`，只有 exit 1 = 无 pane 才继续）→ 按 tmux / iTerm2 / Terminal.app
 /// 精确分发。无效 tty 在任何子进程启动前返回 `None`。
@@ -838,7 +857,7 @@ fn parse_screen_output(stdout: &str) -> Option<Vec<String>> {
 /// hits 列表只用于 no-match 判定；contents 行仍按 tty 身份解析（非位置下标），
 /// 多窗口/多 tab 重排不会把 tty 匹配与内容读取拆开。
 ///
-/// **不含 `System Events` 探测**——宿主是否在跑由调用方 `pgrep -x` 在 Apple
+/// **不含 `System Events` 探测**——宿主是否在跑由调用方 `pgrep -a -x` 在 Apple
 /// Events 之外判定，脚本只对已确认在跑的应用发事件，不额外触发授权弹窗、也
 /// 不会拉起未启动的 App。iTerm2 本机无运行实例未实机验证；失败严格 `None`。
 fn iterm_screen_script(tty: &str) -> String {
@@ -1062,9 +1081,12 @@ fn target_identity_collect(runner: &dyn CommandRunner, pid: u32) -> Option<Targe
             ],
         )
         .ok()?;
-    // 尾部三列无空格（pgid / tpgid / stat），lstart 是中间 5 段，从右侧解析最稳。
+    // 尾部三列无空格（pgid / tpgid / stat），lstart 是中间段——英文 locale 为
+    // 5 段，LANG=zh_CN.UTF-8 下 `ps` 输出 4 段（如 `四 12月/10 01:29:08 2026`）。
+    // 从右侧固定列解析，lstart 保留完整非空原串；中间段不足 4 段（缺日期或
+    // 时间）一律判为不可解析。
     let tokens = raw.split_whitespace().collect::<Vec<_>>();
-    if tokens.len() < 1 + 5 + 3 {
+    if tokens.len() < 1 + 4 + 3 {
         return None;
     }
     let tty = normalize_and_validate_tty(tokens[0])?;
@@ -1072,7 +1094,9 @@ fn target_identity_collect(runner: &dyn CommandRunner, pid: u32) -> Option<Targe
     let tpgid = tokens[tokens.len() - 2].parse::<i64>().ok()?;
     let pgid = tokens[tokens.len() - 3].parse::<i64>().ok()?;
     let start = tokens[1..tokens.len() - 3].join(" ");
-    if start.is_empty() {
+    // 启动时间必须含时刻（`HH:MM:SS`）——空串或只有日期（缺时间）都判失败，
+    // 防止把不完整字段当成可比较的身份。
+    if !start.split_whitespace().any(|t| t.contains(':')) {
         return None;
     }
     // 前台进程组：pgid == tpgid 且 stat 含 `+`（前台组成员）、不含 T（停止）/Z（僵尸）。
@@ -1459,6 +1483,53 @@ mod tests {
         assert!(ScreenReadTarget::current_with_runner(&runner, 4242).is_none());
         assert!(
             ScreenReadTarget::current_with_runner(&FakeRunner::panic_if_called(), 4242).is_none()
+        );
+    }
+
+    /// **真实证据：中文 locale 的 `ps` 输出必须被接受**（2026-12-10 实机
+    /// `LANG=zh_CN.UTF-8` 观测：`ttys004 四 12月/10 01:29:08 2026 85448 85448 S+`，
+    /// 仅 8 列——原「9 列门」会拒绝，只换隔离 locale 后立即读出首题与锚）。
+    ///
+    /// 本用例锁接受路径本身：完整 start 原串 + `foreground=true`；同时锁两种
+    /// **保守拒绝**——同一中文日期格式下 pgid != tpgid，或缺时刻的日期串。
+    #[test]
+    fn chinese_locale_ps_identity_accepted_but_non_foreground_and_missing_time_rejected() {
+        // 实机原始行（逐字，仅换进程号前的 pid 字段为测试值）：中文星期/月日、
+        // 8 列、尾部三列 pgid/tpgid/stat。
+        let chinese = |pgid: &str, tpgid: &str, stat: &str| {
+            format!("ttys004 四 12月/10 01:29:08 2026 {pgid} {tpgid} {stat}\n")
+        };
+        // 接受路径：完整身份，start 保留完整中文原串，foreground=true。
+        let runner = FakeRunner::new(vec![Ok(chinese("85448", "85448", "S+"))]);
+        assert_eq!(
+            target_identity_with_runner(&runner, 85448),
+            Some(TargetIdentity {
+                tty: "/dev/ttys004".into(),
+                start: "四 12月/10 01:29:08 2026".into(),
+                foreground: true,
+            }),
+            "中文 locale 的完整 ps 行必须得到完整 start 且前台可注入"
+        );
+        // 采集面保留 foreground=false 的完整身份（漂移判定仍需身份证据）。
+        // 注意：collect 与 with_runner 各读一次 ps，FakeRunner 每行只消费一次，
+        // 故两次调用各用一条相同 mock（同一 fake 连调会 "unexpected extra command"）。
+        let runner = FakeRunner::new(vec![Ok(chinese("85448", "85449", "S+"))]);
+        let collected = target_identity_collect(&runner, 85448).expect("字段可解析时必须返回身份");
+        assert_eq!(collected.tty, "/dev/ttys004");
+        assert_eq!(collected.start, "四 12月/10 01:29:08 2026");
+        assert!(!collected.foreground, "pgid != tpgid 不得判前台");
+        let runner = FakeRunner::new(vec![Ok(chinese("85448", "85449", "S+"))]);
+        assert!(
+            target_identity_with_runner(&runner, 85448).is_none(),
+            "非前台目标不得被当作可注入身份"
+        );
+        // 缺时刻（只有日期）→ 不可解析，保守拒绝（不拿不完整字段当身份）。
+        let runner = FakeRunner::new(vec![Ok(
+            "ttys004 四 12月/10 2026 85448 85448 S+\n".to_string()
+        )]);
+        assert!(
+            target_identity_collect(&runner, 85448).is_none(),
+            "缺时刻的中文日期串必须保守拒绝"
         );
     }
 
@@ -2074,6 +2145,26 @@ mod tests {
         let calls = runner.calls.borrow();
         assert_eq!(calls.len(), 3, "三宿主各判一次在场");
         assert!(calls.iter().all(|(program, _)| program == "pgrep"));
+    }
+
+    #[test]
+    fn pgrep_includes_ancestor_terminal_with_exact_name() {
+        let runner = FakeRunner::from_outcomes(vec![FakeOutcome::Exit {
+            code: 0,
+            stdout: "49647\n".into(),
+            stderr: String::new(),
+        }]);
+        assert!(matches!(
+            probe_host(&runner, "Terminal"),
+            HostProbe::Running
+        ));
+        assert_eq!(
+            runner.calls.borrow().as_slice(),
+            &[(
+                "pgrep".to_string(),
+                vec!["-a".to_string(), "-x".to_string(), "Terminal".to_string()]
+            )]
+        );
     }
 
     #[test]

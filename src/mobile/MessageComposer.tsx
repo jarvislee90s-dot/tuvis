@@ -207,10 +207,15 @@ interface MessageComposerProps {
     id: string;
     /** T08：会话选项 Sheet 的工具/会话归属展示（缺省按 /session-mode 的 tool 回退） */
     agentType?: string;
+    /** 进程形态（CLI / APP）：只用于「Claude 终端来源」的主位分流——App 形态
+     *  永不走终端降级分支（其停止由 turnControl 真值表负责）。缺省 undefined
+     *  = 未知，按非 App 处理（与 SessionDetail 传完整 Session 时一致）。 */
+    form?: "cli" | "app";
     title?: string | null;
     projectName?: string;
-    /** F03：会话状态（wire 串）——仅用于「运行中插队需确认打断」判定。
-     *  缺省 undefined = 未知 → 不显示打断确认（保持既有直达路径；后端硬门仍兜底） */
+    /** F03：会话状态（wire 串）——用于「运行中插队需确认打断」判定，以及
+     *  **Claude 终端来源**「投影运行 + 空稿」主位的运行态来源（见主位真值表分支）。
+     *  缺省 undefined = 未知 → 不显示打断确认、不进入终端主位降级（保持既有直达路径） */
     status?: SessionStatus;
   };
   /** **B2.4：会话流里最近的用户消息**（可选；由 SessionDetail 稳定切片传入）。
@@ -1101,7 +1106,11 @@ export default function MessageComposer({
       );
       return record !== undefined && currentVersion !== record.draftVersion ? null : current;
     });
-    if (recentUserMessages === undefined || recentUserMessagesTruncated) return;
+    // 头部截断页（活跃会话超展示尾窗上限的常态）不再整体拒绝对账：本轮新鲜
+    // 消息必在文件尾部（`ts > confirmFloorTs` + ts 唯一 + 全等才能 hit），
+    // 被裁掉的是最旧消息；无凭据（floor/body 为 null）仍由 matchLateSubmission
+    // 拒清。`recentUserMessagesTruncated` 仅保留在 deps 中触发重跑。
+    if (recentUserMessages === undefined) return;
     const groups = new Map<
       string,
       { pending: PendingSubmittedDraft; outcome: "hit" | "ambiguous" }[]
@@ -1307,26 +1316,35 @@ export default function MessageComposer({
    *  3. `questions.length === 1`（多题只读卡，§2.3：翻页键序未测，后端同样 409）；
    *  4. `!questions[0].multiSelect`（多选屏的自由作答行带勾选框，定位判据不匹配 →
    *     后端恒 409，见 `question::free_text_shape_supported` 的实机证据）。 */
-  const probeCardPresence = useCallback(async (): Promise<TerminalCardPresence> => {
-    // H12：App 形态 = 投影/原生端点唯一来源，**零终端探针**（含发送前复探）。
-    if (disableTerminalProbes) return "none";
-    const [approve, question] = await Promise.all([
-      fetchApproveOptions(session.id).catch(() => null),
-      fetchSessionQuestion(session.id).catch(() => null),
-    ]);
-    // 审批优先（裁3 的安全面更重：审批框放行自由文本 = 误触选项/误批准）
-    if (approve?.available === true) return "approve";
-    if (question?.available !== true) return "none";
-    // 防御：旧后端/异常载荷可能没有 questions 数组（类型是必填，运行时仍设防——
-    // 本函数在挂载 effect 的 `.then` 里跑，抛异常会变成未处理的 rejection）
-    const q = question.questions ?? [];
-    const canFreeText =
-      question.answerable !== false &&
-      question.freeText === true &&
-      q.length === 1 &&
-      !q[0].multiSelect;
-    return canFreeText ? "questionFreeText" : "questionBlocked";
-  }, [session.id, disableTerminalProbes]);
+  const probeCardPresence = useCallback(
+    async (strict = false): Promise<TerminalCardPresence> => {
+      // H12：App 形态 = 投影/原生端点唯一来源，**零终端探针**（含发送前复探）。
+      if (disableTerminalProbes) return "none";
+      const [approve, question] = await Promise.all([
+        fetchApproveOptions(session.id).catch((error) => {
+          if (strict) throw error;
+          return null;
+        }),
+        fetchSessionQuestion(session.id).catch((error) => {
+          if (strict) throw error;
+          return null;
+        }),
+      ]);
+      // 审批优先（裁3 的安全面更重：审批框放行自由文本 = 误触选项/误批准）
+      if (approve?.available === true) return "approve";
+      if (question?.available !== true) return "none";
+      // 防御：旧后端/异常载荷可能没有 questions 数组（类型是必填，运行时仍设防——
+      // 本函数在挂载 effect 的 `.then` 里跑，抛异常会变成未处理的 rejection）
+      const q = question.questions ?? [];
+      const canFreeText =
+        question.answerable !== false &&
+        question.freeText === true &&
+        q.length === 1 &&
+        !q[0].multiSelect;
+      return canFreeText ? "questionFreeText" : "questionBlocked";
+    },
+    [session.id, disableTerminalProbes]
+  );
 
   // 挂载拉取一次输入区可用性；任何失败静默保持隐藏
   const composerSessionRef = useRef(session.id);
@@ -1465,14 +1483,28 @@ export default function MessageComposer({
   // 换来「对话框出现后不必等重挂即被发现」。
   useEffect(() => {
     let alive = true;
+    let readGeneration = 0;
+    const refresh = (strict = false) => {
+      const generation = ++readGeneration;
+      void probeCardPresence(strict)
+        .then((p) => {
+          if (alive && generation === readGeneration) setCardPresence(p);
+        })
+        .catch(() => {
+          // 未核实时保留上一次拦截状态，不能把网络失败当成已退框。
+        });
+    };
+    const onApprovalCleared = (event: Event) => {
+      if ((event as CustomEvent<string>).detail === session.id) refresh(true);
+    };
     setCardPresence("none");
-    void probeCardPresence().then((p) => {
-      if (alive) setCardPresence(p);
-    });
+    refresh();
+    window.addEventListener("tuvis:approval-cleared", onApprovalCleared);
     return () => {
       alive = false;
+      window.removeEventListener("tuvis:approval-cleared", onApprovalCleared);
     };
-  }, [probeCardPresence]);
+  }, [probeCardPresence, session.id]);
 
   // D8 排队列 3s 轮询（复用既有 3s 通道，不另起轮询）：有排队回执 **或** 列表非空
   // 即持续；列表变空（且无排队回执）→ 停轮询。依赖是布尔量而非列表本体——位次
@@ -3271,11 +3303,21 @@ export default function MessageComposer({
   //   的终止能力尚未按 D23 逐来源核验（T13-T 负责取证），故保留旧降级：主位回落
   //   禁用的发送，并在就近短状态（`composer-stop-unavailable`）说明原因。T13-T
   //   核验通过后应移除该降级，直接使用共享真值表的「禁用的终止主位」。
+  // - **Claude 终端来源（CLI/TUI，2026-12-09）**：此类会话没有 turnControl（仅
+  //   Codex APP 持有），但其回合运行态由会话状态投影给出（processing/thinking/
+  //   compacting）。投影运行 + 空稿时按共享真值表第三行呈现**禁用的终止主位**
+  //   （Stop 图标/标签、`composer-stop`、disabled），并在就近短状态说明「远程停止
+  //   未支持」；**零键盘、零网络**（onStop 不会被执行，也不新造停止端点）。有草稿
+  //   时主位仍是发送/入队，非运行仍是既有发送。停止能力实测通过前不伪造可执行
+  //   终止（D23「做不到时如实呈现」）。form="app" 不经此分支（本组件无停止面，
+  //   行为与既有版本一致——停止控制器只由 Codex App 的宿主传入）。
   const turnRunning = turnControl?.turnRunning === true;
   const stopReady = turnControl?.canStop === true && turnRunning;
   const hasDraft = text.trim().length > 0 || attachments.length > 0;
+  const claudeTerminal = session.agentType === "claude" && session.form !== "app";
+  const claudeTerminalRunning = claudeTerminal && sessionRunning;
   const derivedPrimary = derivePrimaryAction({
-    running: turnRunning,
+    running: turnRunning || claudeTerminalRunning,
     hasDraft,
     canSend,
     // stopping 期间主位仍是终止语义，但按钮禁用（禁止双发破坏性指令）
@@ -3663,7 +3705,7 @@ export default function MessageComposer({
           ),
         }
       : null,
-    turnControl?.turnRunning && !turnControl.canStop
+    (turnControl?.turnRunning && !turnControl.canStop) || (claudeTerminalRunning && !hasDraft)
       ? {
           dedupeKey: "stop-unavailable",
           tone: "blocked" as const,

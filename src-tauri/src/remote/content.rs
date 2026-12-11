@@ -25,6 +25,58 @@ use crate::monitor::app_status::EntryOrigin;
 use serde::Serialize;
 use std::path::Path;
 
+#[cfg(any(target_os = "macos", test))]
+#[path = "claude_pending.rs"]
+mod claude_pending;
+#[cfg(test)]
+use claude_pending::claude_native_pending_from_lines;
+
+#[cfg(target_os = "macos")]
+pub(crate) fn claude_live_pending(
+    sid: &str,
+    pid: u32,
+) -> Option<claude_pending::ClaudePendingQuestion> {
+    claude_pending::live_pending(sid, pid)
+}
+
+/// **mark 来源的写前原生绑定**（1B fix6 · 任务 1 扩展）：把 Hook 通道的实例绑定到
+/// 同会话主转写里**唯一**且**题面逐题全等**的未闭合 `AskUserQuestion` 调用，
+/// 返回与 scan 同形态的 `claude:tool_use:<id>`。取不到 → None（保持旧语义）。
+#[cfg(target_os = "macos")]
+pub(crate) fn claude_native_binding_for_mark(
+    sid: &str,
+    questions: &[crate::inject::question::Question],
+) -> Option<String> {
+    claude_pending::native_pending_binding_for_mark(sid, questions)
+}
+
+/// **原生已闭合的 AskUserQuestion 调用**（有界尾读主会话转写；严格配对同会话同
+/// `tool_use.id` 的**成功** tool_result）。只供宿主在持锁路径里重算原生锚做收口，
+/// 不产生答案副本、不当作网页送达证据。读失败/截断/身份不符 → 空集（保守）。
+#[cfg(target_os = "macos")]
+pub(crate) fn claude_closed_question_calls(
+    sid: &str,
+) -> Vec<claude_pending::ClaudeClosedQuestionCall> {
+    claude_pending::closed_calls_for_session(sid)
+}
+
+/// **1B 严格原生回执**（有界快照尾读，macOS 专属）：同会话主转写里是否存在与可信
+/// 精确 native id（`claude:tool_use:<id>`）严格配对的唯一成功 AskUserQuestion
+/// 调用，且 `toolUseResult.answers` 与预设答案逐题全等（见
+/// `claude_pending::claude_native_receipt_answers_match` 的锁定口径）。
+/// 同一绝对 `deadline` 在取信前复核：读期间/读后过期、超窗、读失败/身份不符 → false。
+/// 只产出 bool 证据，不存储/不回传任何答案正文。
+#[cfg(target_os = "macos")]
+pub(crate) fn claude_native_receipt_match(
+    sid: &str,
+    instance_id: &str,
+    questions: &[crate::inject::question::Question],
+    answers: &[crate::inject::question::BatchAnswer],
+    deadline: std::time::Instant,
+) -> bool {
+    claude_pending::native_receipt_match_for_session(sid, instance_id, questions, answers, deadline)
+}
+
 /// 统一消息条目（camelCase 序列化 = 移动端契约，勿改字段名）。
 /// `seq` 是返回数组内的稳定顺序号（0 起文件序递增，前端按 seq 排序稳定）；
 /// `collapsed`：thinking 与 tool-call 默认折叠（plan 一等卡片恒展开）。
@@ -6321,5 +6373,474 @@ mod tests {
             .unwrap_or_default()
             .contains("\"command\":\"ls\""));
         assert_eq!(msgs[3].content, "完成");
+    }
+
+    // ==== Claude 原生待答生命周期（严格主 JSONL 纯函数）====
+
+    /// AUQ tool_use 落盘即待答；只有**同一 tool_use_id** 的 tool_result、或真实
+    /// 用户文本新回合才关闭；无关 tool_result 不关闭。原生 id/时间戳/问卷透出。
+    #[test]
+    fn claude_native_pending_lifecycle_tracks_matching_result_and_user_turn() {
+        let auq = serde_json::json!({
+            "type": "assistant", "sessionId": UUID, "timestamp": "2026-12-09T10:00:01.000Z",
+            "message": {"role": "assistant", "content": [{
+                "type": "tool_use", "id": "toolu_auq_1", "name": "AskUserQuestion",
+                "input": {"questions": [{"header": "水果", "question": "喜欢哪种水果？",
+                    "multiSelect": false, "options": [{"label": "Apple", "description": "苹果"}]}]}
+            }]}
+        })
+        .to_string();
+        let result = |id: &str| {
+            serde_json::json!({
+                "type": "user", "sessionId": UUID, "timestamp": "2026-12-09T10:00:02.000Z",
+                "message": {"role": "user", "content": [
+                    {"type": "tool_result", "tool_use_id": id, "content": "answered"}]}
+            })
+            .to_string()
+        };
+        let user_turn = serde_json::json!({
+            "type": "user", "sessionId": UUID, "timestamp": "2026-12-09T10:00:03.000Z",
+            "message": {"role": "user", "content": "不用问了"}
+        })
+        .to_string();
+
+        // ① 无结果 → 待答，原生身份/时间/问卷透出
+        let pending = claude_native_pending_from_lines(&[auq.clone()], UUID)
+            .expect("AUQ tool_use 在场且无 tool_result 时必须待答");
+        assert_eq!(
+            (
+                pending.id.as_str(),
+                pending.timestamp_ms,
+                pending.questions.len(),
+                pending.questions[0].question.as_str()
+            ),
+            (
+                "toolu_auq_1",
+                iso_to_ms("2026-12-09T10:00:01.000Z").unwrap(),
+                1,
+                "喜欢哪种水果？"
+            )
+        );
+        // ② 无关 tool_result 不关闭
+        assert_eq!(
+            claude_native_pending_from_lines(&[auq.clone(), result("toolu_other")], UUID)
+                .map(|p| p.id),
+            Some("toolu_auq_1".to_string()),
+            "无关工具结果不结束问答"
+        );
+        // ③ 匹配 tool_result 关闭；④ 真实用户文本新回合关闭
+        assert!(
+            claude_native_pending_from_lines(&[auq.clone(), result("toolu_auq_1")], UUID).is_none(),
+            "匹配 tool_result 后不得仍待答"
+        );
+        assert!(
+            claude_native_pending_from_lines(&[auq, user_turn], UUID).is_none(),
+            "真实用户文本新回合后旧待答必须失效"
+        );
+    }
+
+    // ==== Claude 原生已闭合调用（旧 attempt 收口的唯一证据面）====
+
+    fn auq_call(id: &str) -> String {
+        serde_json::json!({
+            "type": "assistant", "sessionId": UUID, "timestamp": "2026-12-09T10:00:01.000Z",
+            "message": {"role": "assistant", "content": [{
+                "type": "tool_use", "id": id, "name": "AskUserQuestion",
+                "input": {"questions": [{"header": "水果", "question": "喜欢哪种水果？",
+                    "multiSelect": false, "options": [{"label": "Apple", "description": "苹果"}]}]}
+            }]}
+        })
+        .to_string()
+    }
+
+    fn tool_result(id: &str, is_error: bool) -> String {
+        serde_json::json!({
+            "type": "user", "sessionId": UUID, "timestamp": "2026-12-09T10:00:02.000Z",
+            "message": {"role": "user", "content": [{
+                "type": "tool_result", "tool_use_id": id, "content": "answered",
+                "is_error": is_error
+            }]}
+        })
+        .to_string()
+    }
+
+    /// **只有同会话、同 id、其后出现的成功 tool_result** 才算一次闭合调用：
+    /// 返回原生 id 与完整题面（供调用方重算旧锚），并且不产生答案副本。
+    #[test]
+    fn claude_closed_calls_require_matching_successful_result() {
+        let closed = super::claude_pending::claude_closed_calls_from_lines(
+            &[
+                auq_call("toolu_auq_1"),
+                tool_result("toolu_other", false),
+                tool_result("toolu_auq_1", false),
+            ],
+            UUID,
+        );
+        assert_eq!(closed.len(), 1, "只应闭合精确配对的那一次调用");
+        assert_eq!(closed[0].id, "toolu_auq_1");
+        assert_eq!(closed[0].questions.len(), 1);
+        assert_eq!(closed[0].questions[0].question, "喜欢哪种水果？");
+        // 结果出现在调用之前 → 不构成闭合证据（时间顺序不可倒置）。
+        assert!(super::claude_pending::claude_closed_calls_from_lines(
+            &[tool_result("toolu_auq_1", false), auq_call("toolu_auq_1")],
+            UUID,
+        )
+        .is_empty());
+    }
+
+    /// 错误终态（`is_error=true`）不放行；id 重复（调用或结果重复）不放行；
+    /// 无结果不放行——这些都不能成为旧 A 的收口证据。
+    #[test]
+    fn claude_closed_calls_reject_error_duplicate_and_unfinished() {
+        // 错误终态：调用被拒绝，不是成功闭合。
+        assert!(super::claude_pending::claude_closed_calls_from_lines(
+            &[auq_call("toolu_auq_1"), tool_result("toolu_auq_1", true)],
+            UUID,
+        )
+        .is_empty());
+        // 同 id 的调用重复出现 → 身份多义，保守丢弃。
+        assert!(super::claude_pending::claude_closed_calls_from_lines(
+            &[
+                auq_call("toolu_auq_1"),
+                auq_call("toolu_auq_1"),
+                tool_result("toolu_auq_1", false),
+            ],
+            UUID,
+        )
+        .is_empty());
+        // 同 id 的结果重复出现 → 终态多义，保守丢弃（不选其一）。
+        assert!(super::claude_pending::claude_closed_calls_from_lines(
+            &[
+                auq_call("toolu_auq_1"),
+                tool_result("toolu_auq_1", false),
+                tool_result("toolu_auq_1", false),
+            ],
+            UUID,
+        )
+        .is_empty());
+        // 未结束：只有调用、无结果。
+        assert!(super::claude_pending::claude_closed_calls_from_lines(
+            &[auq_call("toolu_auq_1")],
+            UUID,
+        )
+        .is_empty());
+    }
+
+    /// 跨会话转写 / 角色身份不符 → 整窗不可信，一律空集；不得把别的会话的
+    /// 成功结果当成本会话旧 A 的收口证据。
+    #[test]
+    fn claude_closed_calls_reject_foreign_or_malformed_identity() {
+        let foreign = auq_call("toolu_auq_1").replace(UUID, "11111111-2222-3333-4444-555555555555");
+        let foreign_result =
+            tool_result("toolu_auq_1", false).replace(UUID, "11111111-2222-3333-4444-555555555555");
+        assert!(super::claude_pending::claude_closed_calls_from_lines(
+            &[auq_call("toolu_auq_1"), foreign_result],
+            UUID,
+        )
+        .is_empty());
+        assert!(super::claude_pending::claude_closed_calls_from_lines(
+            &[foreign, tool_result("toolu_auq_1", false)],
+            UUID,
+        )
+        .is_empty());
+        // 非 JSON / 缺 role 等未知形态 → 空集（不猜）。
+        assert!(super::claude_pending::claude_closed_calls_from_lines(
+            &["not-json".to_string()],
+            UUID
+        )
+        .is_empty());
+        let no_role = serde_json::json!({
+            "type": "assistant", "sessionId": UUID,
+            "message": {"content": []}
+        })
+        .to_string();
+        assert!(super::claude_pending::claude_closed_calls_from_lines(&[no_role], UUID).is_empty());
+    }
+
+    // ==== Task 1B：严格原生回执（toolUseResult.answers）合成夹具（题面/ID 全合成，不读任何真实文件）====
+
+    fn auq_call_two_questions(id: &str) -> String {
+        serde_json::json!({
+            "type": "assistant", "sessionId": UUID, "timestamp": "2026-12-09T10:00:01.000Z",
+            "message": {"role": "assistant", "content": [{
+                "type": "tool_use", "id": id, "name": "AskUserQuestion",
+                "input": {"questions": [
+                    {"header": "Q1", "question": "Synthetic Q1: pick a primary color?",
+                     "multiSelect": false,
+                     "options": [{"label": "Red"}, {"label": "Blue"}]},
+                    {"header": "Q2", "question": "Synthetic Q2: pick pets?",
+                     "multiSelect": true,
+                     "options": [{"label": "Cat"}, {"label": "Dog"}, {"label": "Fish"}]}
+                ]}
+            }]}
+        })
+        .to_string()
+    }
+
+    fn tool_result_with_answers(id: &str, is_error: bool, answers: serde_json::Value) -> String {
+        serde_json::json!({
+            "type": "user", "sessionId": UUID, "timestamp": "2026-12-09T10:00:02.000Z",
+            "message": {"role": "user", "content": [{
+                "type": "tool_result", "tool_use_id": id, "content": "answered",
+                "is_error": is_error
+            }]},
+            "toolUseResult": {"answers": answers}
+        })
+        .to_string()
+    }
+
+    fn synthetic_answers_json() -> serde_json::Value {
+        serde_json::json!({
+            "Synthetic Q1: pick a primary color?": "Red",
+            "Synthetic Q2: pick pets?": "Cat, Fish"
+        })
+    }
+
+    fn synthetic_expected_answers() -> Vec<crate::inject::question::BatchAnswer> {
+        vec![
+            crate::inject::question::BatchAnswer {
+                question_index: 0,
+                selected_index: Some(0),
+                selected_indices: vec![],
+                free_text: None,
+            },
+            // 多选请求顺序 [2, 0]（Fish, Cat）、原生值 "Cat, Fish"（选项序）：
+            // 锁定「排序后集合全等」口径——顺序差异不算错答案，内容差异才算。
+            crate::inject::question::BatchAnswer {
+                question_index: 1,
+                selected_index: None,
+                selected_indices: vec![2, 0],
+                free_text: None,
+            },
+        ]
+    }
+
+    fn closed_call_by_id(
+        lines: &[String],
+        id: &str,
+    ) -> Option<super::claude_pending::ClaudeClosedQuestionCall> {
+        super::claude_pending::claude_closed_calls_from_lines(lines, UUID)
+            .into_iter()
+            .find(|call| call.id == id)
+    }
+
+    fn synthetic_closed(
+        answers: serde_json::Value,
+    ) -> super::claude_pending::ClaudeClosedQuestionCall {
+        closed_call_by_id(
+            &[
+                auq_call_two_questions("toolu_synth_1"),
+                tool_result_with_answers("toolu_synth_1", false, answers),
+            ],
+            "toolu_synth_1",
+        )
+        .expect("合成正例必须闭合")
+    }
+
+    /// 正例 exact shape：同 SID、唯一 id、成功结果、toolUseResult.answers 逐题严格一致
+    /// → 闭合携带 answers 且验证通过；可信 id 只认 `claude:tool_use:` 前缀形态。
+    #[test]
+    fn claude_native_reply_exact_answers_match() {
+        let closed = synthetic_closed(synthetic_answers_json());
+        assert_eq!(closed.answers.as_ref().map(|m| m.len()), Some(2));
+        assert!(super::claude_pending::claude_native_receipt_answers_match(
+            &closed,
+            "toolu_synth_1",
+            &closed.questions.clone(),
+            &synthetic_expected_answers()
+        ));
+        assert_eq!(
+            super::claude_pending::claude_trusted_native_id("claude:tool_use:toolu_synth_1"),
+            Some("toolu_synth_1")
+        );
+        assert_eq!(
+            super::claude_pending::claude_trusted_native_id(UUID),
+            None,
+            "mark 实例 id 不认"
+        );
+        assert_eq!(
+            super::claude_pending::claude_trusted_native_id("claude:tool_use: toolu_synth_1 "),
+            None,
+            "首尾空白坏身份不认（不 trim 后配对）"
+        );
+    }
+
+    /// 读后截止（1B fix1）：快照行集本身完全匹配，但取信前 deadline 已过 → 不认；
+    /// 同一截止在未来 → 认。锁定「fetch 成功后、采信前再 check deadline」。
+    #[test]
+    fn claude_native_receipt_deadline_after_read_rejects() {
+        let lines = vec![
+            auq_call_two_questions("toolu_synth_1"),
+            tool_result_with_answers("toolu_synth_1", false, synthetic_answers_json()),
+        ];
+        let questions = closed_call_by_id(&lines, "toolu_synth_1")
+            .expect("合成正例必须闭合")
+            .questions;
+        let expired = std::time::Instant::now() - std::time::Duration::from_millis(1);
+        assert!(
+            !super::claude_pending::claude_native_receipt_match_from_lines(
+                &lines,
+                UUID,
+                "claude:tool_use:toolu_synth_1",
+                &questions,
+                &synthetic_expected_answers(),
+                expired,
+            )
+        );
+        let future = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        assert!(
+            super::claude_pending::claude_native_receipt_match_from_lines(
+                &lines,
+                UUID,
+                "claude:tool_use:toolu_synth_1",
+                &questions,
+                &synthetic_expected_answers(),
+                future,
+            )
+        );
+    }
+
+    /// 原始 JSON 重复 answers key（1B fix1）：Value 折叠会取后值（此处后值恰为
+    /// 期望答案），严格专用解析必须在构造映射前拒绝——闭合仍在（旧 NativeClosed
+    /// 不受影响），但 answers=None、回执验证不认。
+    #[test]
+    fn claude_native_reply_rejects_duplicate_raw_answer_keys() {
+        let dup_result = format!(
+            r#"{{"type":"user","sessionId":"{UUID}","timestamp":"2026-12-09T10:00:02.000Z","message":{{"role":"user","content":[{{"type":"tool_result","tool_use_id":"toolu_synth_1","content":"answered","is_error":false}}]}},"toolUseResult":{{"answers":{{"Synthetic Q1: pick a primary color?":"Blue","Synthetic Q1: pick a primary color?":"Red","Synthetic Q2: pick pets?":"Cat, Fish"}}}}}}"#
+        );
+        let lines = vec![auq_call_two_questions("toolu_synth_1"), dup_result];
+        let closed = closed_call_by_id(&lines, "toolu_synth_1")
+            .expect("重复 key 不影响旧闭合口径（NativeClosed 不带历史答案）");
+        assert_eq!(closed.answers, None, "重复原始 key 必须整映射不认");
+        assert!(!super::claude_pending::claude_native_receipt_answers_match(
+            &closed,
+            "toolu_synth_1",
+            &closed.questions.clone(),
+            &synthetic_expected_answers()
+        ));
+    }
+
+    /// 错 id / 错答案 / 缺键 / 多键 / 错分隔符 / 题面漂移 / 自由文本 → 一律不认。
+    #[test]
+    fn claude_native_reply_rejects_wrong_id_wrong_answers_and_freetext() {
+        let closed = synthetic_closed(synthetic_answers_json());
+        let questions = closed.questions.clone();
+        let expected = synthetic_expected_answers();
+        // 旧卷 id 已闭合也不得冒充本次可信 id
+        assert!(!super::claude_pending::claude_native_receipt_answers_match(
+            &closed,
+            "toolu_old_9",
+            &questions,
+            &expected
+        ));
+        // 结果 id 与调用 id 不配对 → 无闭合调用（验证根本无从谈起）
+        assert!(closed_call_by_id(
+            &[
+                auq_call_two_questions("toolu_synth_1"),
+                tool_result_with_answers("toolu_other", false, synthetic_answers_json()),
+            ],
+            "toolu_synth_1"
+        )
+        .is_none());
+        // 错答案：Blue ≠ Red
+        let wrong = synthetic_closed(serde_json::json!({
+            "Synthetic Q1: pick a primary color?": "Blue",
+            "Synthetic Q2: pick pets?": "Cat, Fish"
+        }));
+        assert!(!super::claude_pending::claude_native_receipt_answers_match(
+            &wrong,
+            "toolu_synth_1",
+            &questions,
+            &expected
+        ));
+        // 缺键（少 Q2）
+        let missing = synthetic_closed(serde_json::json!({
+            "Synthetic Q1: pick a primary color?": "Red"
+        }));
+        assert!(!super::claude_pending::claude_native_receipt_answers_match(
+            &missing,
+            "toolu_synth_1",
+            &questions,
+            &expected
+        ));
+        // 多键（多一题不在卷内）
+        let extra = synthetic_closed(serde_json::json!({
+            "Synthetic Q1: pick a primary color?": "Red",
+            "Synthetic Q2: pick pets?": "Cat, Fish",
+            "Synthetic Q3: not in this questionnaire?": "Red"
+        }));
+        assert!(!super::claude_pending::claude_native_receipt_answers_match(
+            &extra,
+            "toolu_synth_1",
+            &questions,
+            &expected
+        ));
+        // 错分隔符：仅逗号无空格 → token 含逗号，严格拒
+        let separator = synthetic_closed(serde_json::json!({
+            "Synthetic Q1: pick a primary color?": "Red",
+            "Synthetic Q2: pick pets?": "Cat,Fish"
+        }));
+        assert!(!super::claude_pending::claude_native_receipt_answers_match(
+            &separator,
+            "toolu_synth_1",
+            &questions,
+            &expected
+        ));
+        // 题面漂移（预期题面与闭合调用题面不等）
+        let mut drifted = questions.clone();
+        drifted[0].options[0].label = "Green".to_string();
+        assert!(!super::claude_pending::claude_native_receipt_answers_match(
+            &closed,
+            "toolu_synth_1",
+            &drifted,
+            &expected
+        ));
+        // 自由文本不是预设答案 → 本验证不认（只处理预设单选/多选）
+        let mut with_text = expected.clone();
+        with_text[0].free_text = Some("custom".to_string());
+        assert!(!super::claude_pending::claude_native_receipt_answers_match(
+            &closed,
+            "toolu_synth_1",
+            &questions,
+            &with_text
+        ));
+        // answers 值非字符串 → 携带 None、验证不认（闭合本身不受影响）
+        let malformed = synthetic_closed(serde_json::json!({
+            "Synthetic Q1: pick a primary color?": 3,
+            "Synthetic Q2: pick pets?": "Cat, Fish"
+        }));
+        assert_eq!(malformed.answers, None);
+        assert!(!super::claude_pending::claude_native_receipt_answers_match(
+            &malformed,
+            "toolu_synth_1",
+            &questions,
+            &expected
+        ));
+    }
+
+    /// 严格原生异常 → 无闭合调用（复用既有 parser 严格口径，此处逐条回执照面锁定）。
+    #[test]
+    fn claude_native_reply_rejects_duplicate_error_and_result_before_call() {
+        let auq = auq_call_two_questions("toolu_synth_1");
+        let ok = tool_result_with_answers("toolu_synth_1", false, synthetic_answers_json());
+        // 重复结果 → 终态多义，无闭合
+        assert!(
+            closed_call_by_id(&[auq.clone(), ok.clone(), ok.clone()], "toolu_synth_1").is_none()
+        );
+        // 重复调用（同 id 二次出现）→ 身份多义，无闭合
+        assert!(
+            closed_call_by_id(&[auq.clone(), auq.clone(), ok.clone()], "toolu_synth_1").is_none()
+        );
+        // 错误结果 is_error=true → 非成功终态，无闭合
+        assert!(closed_call_by_id(
+            &[
+                auq.clone(),
+                tool_result_with_answers("toolu_synth_1", true, synthetic_answers_json())
+            ],
+            "toolu_synth_1"
+        )
+        .is_none());
+        // 结果先于调用 → 顺序不可倒置，无闭合
+        assert!(closed_call_by_id(&[ok, auq], "toolu_synth_1").is_none());
     }
 }

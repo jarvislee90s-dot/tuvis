@@ -3859,20 +3859,66 @@ fn macos_approval_dialog_options(
     let first_option = block
         .iter()
         .position(|line| crate::inject::dialog::parse_option_line(line).is_some())?;
-    let last_option = block
-        .iter()
-        .rposition(|line| crate::inject::dialog::parse_option_line(line).is_some())?;
     let boundary_only = |line: &String| {
         let text = line.trim();
-        text.is_empty() || text.chars().all(|c| matches!(c, '─' | '╌' | ' '))
+        text.is_empty() || text.chars().all(|c| matches!(c, '-' | '─' | '╌' | ' '))
     };
-    if !block[..first_option].iter().all(boundary_only)
-        || !block[last_option + 1..].iter().all(boundary_only)
+    if !block[..first_option].iter().all(boundary_only) {
+        return None;
+    }
+    let ordinary_claude = active[title]
+        .trim()
+        .eq_ignore_ascii_case("Do you want to proceed?");
+    if ordinary_claude
+        && !crate::inject::dialog::parse_option_line(&block[first_option])
+            .is_some_and(|(number, label, _)| number == 1 && label.trim() == "Yes")
     {
         return None;
     }
-    let options = crate::inject::dialog::parse_dialog_options(&block[first_option..=last_option])?;
-    (options.iter().filter(|option| option.highlighted).count() == 1).then_some(options)
+    let mut rows: Vec<String> = Vec::new();
+    let mut continuation_column = None;
+    let mut count = 0;
+    let option_lines = &block[first_option..];
+    for (index, line) in option_lines.iter().enumerate() {
+        if let Some((number, label, _)) = crate::inject::dialog::parse_option_line(line) {
+            count += 1;
+            if number as usize != count || count > crate::inject::dialog::MAX_DIALOG_OPTIONS {
+                return None;
+            }
+            let label_start = line.trim_end().len() - label.trim_start().len();
+            continuation_column = (ordinary_claude
+                && number == 2
+                && label.trim().starts_with("Yes, and always allow access to ")
+                && label.trim().ends_with(" from this"))
+            .then(|| line[..label_start].chars().count());
+            rows.push(line.clone());
+        } else if boundary_only(line) {
+            continuation_column = None;
+            rows.push(String::new());
+        } else {
+            let column = continuation_column.take()?;
+            let indent = line.chars().take_while(|c| *c == ' ').count();
+            let next_number = option_lines
+                .get(index + 1)
+                .and_then(|next| crate::inject::dialog::parse_option_line(next))
+                .map(|(number, _, _)| number);
+            if indent != column || line.trim() != "project" || next_number != Some(count as u32 + 1)
+            {
+                return None;
+            }
+            let previous = rows.last_mut()?;
+            previous.push(' ');
+            previous.push_str(line.trim());
+        }
+    }
+    let options = crate::inject::dialog::parse_dialog_options(&rows)?;
+    (options.len() == count
+        && options.iter().filter(|option| option.highlighted).count() == 1
+        && (!ordinary_claude
+            || options
+                .last()
+                .is_some_and(|option| option.label.trim() == "No")))
+    .then_some(options)
 }
 
 #[cfg(any(test, target_os = "macos"))]
@@ -4041,6 +4087,7 @@ fn approve_options_scan(st: &Arc<RemoteState>, session_id: &str) -> Option<Appro
     // T4 红卡接铃铛：Waiting 门改「Waiting ∨ 等待标记」（issue #74 根因①——审批
     // 等待期文件推导判 processing，标记是钩子事件落的一等信号；经 store.with 传
     // 连接，测试内存库零接触真实 ~/.tuvis，生产 Global 与状态链写侧同库）
+
     let marked = st
         .store
         .with(|conn| crate::database::dao::approval_wait::has(conn, &tool, session_id));
@@ -4245,7 +4292,26 @@ fn approve_options_scan(st: &Arc<RemoteState>, session_id: &str) -> Option<Appro
     //    文本比「允许/拒绝」二元更准，这正是本任务的修复目标）。
     #[cfg(target_os = "macos")]
     let (dialog_options, dialog_identity) = if hit {
-        (st.screen_probe)(&session.id, session.pid)
+        let lines = (st.screen_probe)(&session.id, session.pid);
+        if tool == "claude"
+            && !plan_pending
+            && !claude_plan_pending
+            && lines
+                .as_deref()
+                .is_some_and(macos_claude_approval_dismissed)
+            && (!st.injector.requires_bound_target()
+                || crate::inject::macos_console::ScreenReadTarget::current(session.pid).is_some())
+        {
+            // 直接从同一张已绑定的空输入帧撤销旧令牌，不依赖稍后的第二次读屏。
+            // Hook 标记保留：它没有可区分同秒两次审批的实例标识。
+            observe_menu_identity(
+                &st.capability_table,
+                &format!("approval:{session_id}"),
+                None,
+            );
+            return None;
+        }
+        lines
             .and_then(|lines| {
                 let options = macos_approval_dialog_options(&lines)?;
                 let identity = macos_approval_identity(&lines)?;
@@ -4744,6 +4810,9 @@ pub async fn session_approve_options(
                 if let Some(value) = hit.as_mut() {
                     value.dialog_token = token;
                 }
+            } else if hit.is_none() {
+                // 本次无可用审批卡，不用第二帧把刚失效的代际重新登记。
+                observe_menu_identity(&probe_st.capability_table, &identity_key, None);
             } else if let Some(session) = probe_st
                 .fresh_session_source()
                 .sessions
@@ -5125,6 +5194,18 @@ fn macos_approval_identity(lines: &[String]) -> Option<Vec<String>> {
             }
         })
         .collect();
+    // Claude 普通审批的「Tab to amend」只随当前焦点出现或消失，不代表换框。
+    // 只归一这一对已取证的提示；命令、编号、选项标签和其它底栏仍参与身份比较。
+    if lines[title]
+        .trim()
+        .eq_ignore_ascii_case("Do you want to proceed?")
+    {
+        if let Some(footer) = identity.last_mut() {
+            if footer.eq_ignore_ascii_case("Esc to cancel · Tab to amend") {
+                *footer = "Esc to cancel".to_string();
+            }
+        }
+    }
     identity.extend(lines[end + 1..].iter().filter_map(|line| {
         let text = line.trim();
         text.to_lowercase()
@@ -6904,6 +6985,158 @@ enum QuestionScanOutcome {
     Degraded,
 }
 
+#[cfg(target_os = "macos")]
+fn claude_recovery_watermark_allows(st: &RemoteState, sid: &str, timestamp_ms: i64) -> bool {
+    st.store
+        .with(|conn| crate::database::dao::question_wait::clear_watermark_ts_of(conn, sid))
+        .is_ok_and(|watermark| watermark.is_none_or(|ts| timestamp_ms.div_euclid(1000) > ts))
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn claude_recovered_instance_matches(
+    st: &RemoteState,
+    sid: &str,
+    pid: u32,
+    instance: &str,
+    questions: &[crate::inject::question::Question],
+) -> bool {
+    let Some(native_id) = instance.strip_prefix("claude:tool_use:") else {
+        return false;
+    };
+    crate::remote::content::claude_live_pending(sid, pid).is_some_and(|pending| {
+        pending.id == native_id
+            && pending.questions == questions
+            && claude_recovery_watermark_allows(st, sid, pending.timestamp_ms)
+    })
+}
+
+/// **原生成功终态收口**（受锁后的可信宿主阶段；GET 与 POST 共用）。
+///
+/// 只用**同会话原生转写**里「同 `tool_use.id` 且其后有精确成功 `tool_result`」的
+/// AskUserQuestion 调用重算原生锚，与旧认领行**全等**（tool/sid/原生 id/题面哈希
+/// 四项同一入口）才把该行推进为 `native_closed`。不移动旧锚、不新增答案副本、不把
+/// 收口冒充 `verified` 或网页送达；Mark UUID 无法反推 → 一律不匹配（保持阻断）。
+///
+/// 调用方责任：必须已持有该会话的 `try_acquire_inflight`（与发键同一把锁），GET
+/// 取不到锁时跳过（不结算）。返回 `Ok(true)` = 本次确有行被收口。
+#[cfg(target_os = "macos")]
+pub(super) fn claude_native_closed_settle(st: &RemoteState, sid: &str) -> Result<bool, String> {
+    use crate::database::dao::question_attempt;
+    let blocking = st
+        .store
+        .with(|conn| question_attempt::session_blocking_attempts(conn, sid))?;
+    if blocking.is_empty() {
+        return Ok(false);
+    }
+    let calls = crate::remote::content::claude_closed_question_calls(sid);
+    if calls.is_empty() {
+        return Ok(false);
+    }
+    let mut settled = false;
+    for (anchor, attempt_id) in blocking {
+        let Some(call) = calls.iter().find(|call| {
+            questionnaire_anchor(
+                &call.questions,
+                "claude",
+                sid,
+                &format!("claude:tool_use:{}", call.id),
+            )
+            .is_some_and(|native| native == anchor)
+        }) else {
+            continue;
+        };
+        // 二次确认：行仍是同一 attempt 的阻断态才收口（CAS 由 DAO 保证）。
+        let current = st
+            .store
+            .with(|conn| question_attempt::attempt_row(conn, sid, &anchor))?;
+        if !matches!(
+            current,
+            Some((ref owner, state)) if *owner == attempt_id && state.blocks_new_attempt()
+        ) {
+            continue;
+        }
+        let updated = st.store.with(|conn| {
+            question_attempt::settle_attempt_native_closed(
+                conn,
+                sid,
+                &anchor,
+                &attempt_id,
+                now_millis(),
+            )
+        })?;
+        if updated {
+            log::info!(
+                "问答旧认领已按原生成功终态收口: session={sid} native={} (tool_use.id 精确配对)",
+                call.id
+            );
+            settled = true;
+        }
+    }
+    Ok(settled)
+}
+
+#[cfg(target_os = "macos")]
+fn recover_claude_batch_question(st: &RemoteState, sid: &str, pid: u32) -> Option<QuestionScanHit> {
+    use crate::inject::{macos_console, question};
+    let events = crate::monitor::hook_listener::default_events_dir();
+    if !st.injector.requires_bound_target()
+        || crate::monitor::hooks::has_pending_clear_for(&events, sid)
+    {
+        return None;
+    }
+    let pending = crate::remote::content::claude_live_pending(sid, pid)?;
+    if pending.questions.len() < 2
+        || !claude_recovery_watermark_allows(st, sid, pending.timestamp_ms)
+    {
+        return None;
+    }
+    let _scope = macos_console::ScopedScreenTarget::begin();
+    let lines = (st.screen_probe)(sid, pid)?;
+    macos_console::ScreenReadTarget::current(pid)?;
+
+    let mut matched = pending
+        .questions
+        .iter()
+        .enumerate()
+        .filter(|(index, item)| {
+            question::heading_matches("claude", &lines, &pending.questions, *index, &item.question)
+                && question::dialect_option_view("claude", &lines, item).is_some_and(|view| {
+                    view.options
+                        .iter()
+                        .all(|(_, _, checked)| checked.is_some() == item.multi_select)
+                })
+        });
+
+    let (index, _) = matched.next()?;
+    // 现有阶段机要求从首题开始，不能在后续题或 Review 签发可提交锚点。
+    if index != 0
+        || matched.next().is_some()
+        || crate::monitor::hooks::has_pending_clear_for(&events, sid)
+    {
+        return None;
+    }
+    let instance = format!("claude:tool_use:{}", pending.id);
+    if !claude_recovered_instance_matches(st, sid, pid, &instance, &pending.questions)
+        || !crate::monitor::hooks::record_quiet_question_recovery(
+            crate::monitor::hooks::GenerationProof {
+                tool: "claude".into(),
+                session_id: sid.to_owned(),
+                source: "scan".into(),
+                instance_id: instance.clone(),
+            },
+            &pending.retired,
+        )
+    {
+        return None;
+    }
+    Some(QuestionScanHit {
+        questions: pending.questions,
+        source: "scan",
+        instance: Some(instance),
+        native_ok: true,
+    })
+}
+
 /// 问答扫描内核（同步，spawn_blocking 内调用；返回 None = 问答不在场，不给存在性
 /// 预言机之外的信息）。双通道 + 隔离的完整口径见上方端点契约注释。
 fn question_scan_sync(
@@ -6964,21 +7197,34 @@ fn question_scan_sync(
     }
     // 通道 A（主）：hook 问题标记——载荷优先取标记 payload（30s TTL 事件文件已被
     // 覆盖写，payload 是标记写入时刻的定格，读它免竞态）
-    if let Some((instance, payload)) = st.store.with(|conn| {
-        crate::database::dao::question_wait::instance_payload_of(conn, &tool, session_id)
-    }) {
-        if let Some(qs) = crate::inject::question::parse_questions(&payload) {
-            return QuestionScanOutcome::Hit(
-                session,
-                QuestionScanHit {
-                    questions: qs,
-                    source: "mark",
-                    instance: Some(instance),
-                    native_ok: true, // Claude 通道 A：由 adapter 事务提交的绑定证明把关
-                },
-            );
+    let marked = st
+        .store
+        .with(|conn| {
+            crate::database::dao::question_wait::instance_payload_of(conn, &tool, session_id)
+        })
+        .and_then(|(instance, payload)| {
+            Some(QuestionScanHit {
+                questions: crate::inject::question::parse_questions(&payload)?,
+                source: "mark",
+                instance: Some(instance),
+                native_ok: true,
+            })
+        });
+    #[cfg(target_os = "macos")]
+    if tool == "claude"
+        && !marked
+            .as_ref()
+            .and_then(|hit| hit.instance.as_deref())
+            .is_some_and(|id| {
+                crate::monitor::hooks::generation_proof_matches(&tool, session_id, "mark", id)
+            })
+    {
+        if let Some(hit) = recover_claude_batch_question(st, session_id, session.pid) {
+            return QuestionScanOutcome::Hit(session, hit);
         }
-        // 标记在场但 payload 不可解析（helper 旧版 / 64KB 截断丢弃）→ 落通道 B
+    }
+    if let Some(hit) = marked {
+        return QuestionScanOutcome::Hit(session, hit);
     }
     // 通道 B（兜底）：会话消息尾部找最后一条**问答形态** tool-call，且其后无结果。
     //
@@ -7179,6 +7425,17 @@ pub(super) async fn session_question_submit_batch_in(
     // 若在这里直接 mark_inflight，则「首次屏读暂不可用即停」的确定零写会被
     // 永久报成 possibly_delivered 并锁住问卷。
     write_ledger.mark_work_inflight();
+    // 【1A fix】服务端生成的短 trace id（进程内序号 + 时间低位）：同一 id 贯穿
+    // claim busy/early return/worker 终局/HTTP timeout 的阶段日志；不输出客户端
+    // 未约束的 attempt_id，也不输出 sid。
+    static BATCH_TRACE_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let trace_seq = BATCH_TRACE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let trace_id = format!(
+        "tr-{:x}-{:x}",
+        now_millis().rem_euclid(0x1_0000_0000),
+        trace_seq
+    );
+    let trace_id_for_timeout = trace_id.clone();
     let ledger_for_task = write_ledger.clone();
     let task = tokio::task::spawn_blocking(move || {
         use crate::inject::question::{BatchSubmitResponse, BatchSubmitStatus};
@@ -7188,6 +7445,11 @@ pub(super) async fn session_question_submit_batch_in(
             // 【T7 P1】所有写前拒绝/停住出口统一结算 worker（零写），HTTP 超时
             // 分支据此不再把这些可恢复路径报成 possibly_delivered。
             ledger_for_task.mark_work_settled();
+            // 【1A fix】early return 同样落服务端 trace + 脱敏阶段快照
+            log::debug!(
+                "batch-submit stages trace={trace_id} rejected reason={reason} stages={:?}",
+                ledger_for_task.stage_snapshot()
+            );
             BatchSubmitResponse {
                 status,
                 completed_count: 0,
@@ -7216,6 +7478,18 @@ pub(super) async fn session_question_submit_batch_in(
             }
         };
         let tool = session.agent_type.tool_id();
+        // **原生成功终态收口**（与 GET 同一可信宿主阶段、同一把会话 in-flight 锁）：
+        // 旧认领行的问卷在 Claude 原生转写里已有精确成功 tool_result → `native_closed`
+        // 解除会话阻断；同锚仍不可再认领，因此这里只是让**新卷**可正常认领。
+        #[cfg(target_os = "macos")]
+        if tool == "claude" {
+            match claude_native_closed_settle(&worker, &sid) {
+                Ok(_) => {}
+                Err(error) => {
+                    log::warn!("原生终态收口读取失败（保持阻断，不再尝试）: {error}");
+                }
+            }
+        }
         if !matches!(tool, "claude" | "opencode" | "kimi") {
             return rejected(BatchSubmitStatus::Rejected, "unsupported_tool");
         }
@@ -7240,12 +7514,33 @@ pub(super) async fn session_question_submit_batch_in(
         // 选项 A：macOS 无回车自由文本未交付；OpenCode 批量自由文本也后置。二者
         // 必须在任何文本/按键之前停住并明确指向终端。
         let free_text_requested = req.answers.iter().any(|answer| {
-            answer
-                .free_text
-                .as_deref()
-                .is_some_and(|text| !text.trim().is_empty())
+            answer.free_text.as_deref().is_some_and(|text| {
+                // macOS 在任何按键前拒绝正文。不能先 trim，换行仍可能进入草稿阶段。
+                if cfg!(target_os = "macos") {
+                    !text.is_empty()
+                } else {
+                    !text.trim().is_empty()
+                }
+            })
         });
-        if free_text_requested && (cfg!(target_os = "macos") || tool == "opencode") {
+        let batch_draft_available = if !free_text_requested {
+            true
+        } else {
+            #[cfg(target_os = "macos")]
+            {
+                crate::inject::question::macos_claude_batch_draft_supported(
+                    &worker,
+                    tool,
+                    &sid,
+                    session.pid,
+                )
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                tool != "opencode"
+            }
+        };
+        if !batch_draft_available {
             // 「停住」而非「拒绝整卷」：这是能力面未交付，用户在终端补文本后仍可
             // 重新提交，故按 stopped 回执并指明原因。
             return rejected(BatchSubmitStatus::Stopped, "terminal_input_required");
@@ -7259,6 +7554,7 @@ pub(super) async fn session_question_submit_batch_in(
             req.attempt_id.trim().to_string()
         };
         let claim = worker.store.with(|conn| {
+            // DAO 同时检查会话级未决记录，因此 Hook 到达引起的换锚也不能重投。
             crate::database::dao::question_attempt::claim_attempt(
                 conn,
                 &sid,
@@ -7268,8 +7564,18 @@ pub(super) async fn session_question_submit_batch_in(
             )
         });
         match claim {
-            Ok(crate::database::dao::question_attempt::AttemptClaim::Claimed) => {}
+            Ok(crate::database::dao::question_attempt::AttemptClaim::Claimed) => {
+                // 【1A】认领成功即记 ClaimBind 阶段（仅枚举；供同请求定位）
+                ledger_for_task.record_stage(
+                    crate::inject::delivery_facts::DeliveryStage::ClaimBind,
+                    crate::inject::delivery_facts::StageOutcome::Ok,
+                );
+            }
             Ok(crate::database::dao::question_attempt::AttemptClaim::Busy { .. }) => {
+                ledger_for_task.record_stage(
+                    crate::inject::delivery_facts::DeliveryStage::ClaimBind,
+                    crate::inject::delivery_facts::StageOutcome::ZeroWrite,
+                );
                 // 他人 attempt 在途/未结算（含进程重启遗留）：零 POST，且**不得**
                 // 触碰对方的认领记录（不再按回执清 hold）。
                 return rejected(BatchSubmitStatus::Stopped, "submission_pending");
@@ -7406,6 +7712,14 @@ pub(super) async fn session_question_submit_batch_in(
                 "attempted",
             );
         }
+        // 【1A fix】终局阶段快照（脱敏：仅服务端 trace + 枚举/计数）：供 1B 用同一
+        // trace id 在日志中定位本次请求的 ClaimBind→FinalScript→Review 链。
+        log::debug!(
+            "batch-submit stages trace={trace_id} status={:?} delivery={:?} stages={:?}",
+            response.status,
+            response.delivery_status,
+            settle_ledger.stage_snapshot()
+        );
         response
     });
     match tokio::time::timeout_at(tokio::time::Instant::from_std(deadline), task).await {
@@ -7443,6 +7757,12 @@ pub(super) async fn session_question_submit_batch_in(
             } else {
                 ("deadline_exceeded", "definitely_unsent")
             };
+            // 【1A】超时终局同样输出脱敏阶段快照（worker 可能仍在途；快照为当下值）
+            log::debug!(
+                "batch-submit stages trace={trace_id_for_timeout} timeout fact={:?} stages={:?}",
+                write_ledger.fact(),
+                write_ledger.stage_snapshot()
+            );
             json_no_store(
                 StatusCode::OK,
                 serde_json::json!({
@@ -7549,18 +7869,85 @@ pub async fn session_question(
     };
     let batch_supported =
         matches!(tool_id.as_str(), "claude" | "opencode" | "kimi") && anchor.is_some();
+    // **原生成功终态收口（GET 可信宿主阶段）**：与批量 POST 同一把会话 in-flight
+    // 锁——拿不到锁（有投递进行中）就跳过，不结算、不发键。
+    //
+    // 结案依据是**已确认的 Claude 会话身份**（快照里唯一、tool=claude），而不是
+    // 「本次有新卷命中」：没有新卷时旧认领行同样必须能收口，否则原生成功结果会
+    // 先滑出有界尾窗、之后再无证据（GET 只在挂载/跃迁/刷新时触发，恢复时机 =
+    // 下一次 GET；不轮询、不改公共 pending 字符串）。
+    #[cfg(target_os = "macos")]
+    {
+        let settle_st = st.clone();
+        let settle_sid = sid.clone();
+        let settle_tool = tool_id.clone();
+        let _ = tokio::task::spawn_blocking(move || {
+            let is_claude_session = if settle_tool.is_empty() {
+                // 无新卷：只按快照做**身份确认**（唯一会话且 tool_id=claude），
+                // 不读取任何其它会话的原生证据。
+                let snapshot = (settle_st.fresh_session_snapshot)(
+                    crate::remote::server::FreshSessionMode::Cached,
+                );
+                if snapshot.degraded {
+                    return;
+                }
+                let mut matching = snapshot
+                    .data
+                    .sessions
+                    .into_iter()
+                    .filter(|session| session.id == settle_sid);
+                let Some(session) = matching.next() else {
+                    return;
+                };
+                if matching.next().is_some() || session.agent_type.tool_id() != "claude" {
+                    return;
+                }
+                true
+            } else {
+                settle_tool == "claude"
+            };
+            if !is_claude_session {
+                return;
+            }
+            let Some(_guard) = crate::inject::queue::try_acquire_inflight(&settle_sid) else {
+                return;
+            };
+            if let Err(error) = claude_native_closed_settle(&settle_st, &settle_sid) {
+                log::warn!("问答原生终态收口读取失败（保持阻断）: {error}");
+            }
+        })
+        .await;
+    }
     // 只读查询：当前问卷实例是否存在阻断性的投递认领（inflight/possibly）。
     // 读失败 → 保守按 "unknown" 上报（前端同样锁定，不当作空闲）。
-    let submit_pending_state: Option<String> = match anchor.as_deref() {
-        None => None,
-        Some(anchor_str) => match st.store.with(|conn| {
-            crate::database::dao::question_attempt::blocking_attempt(conn, &sid, anchor_str)
-        }) {
-            Ok(Some(_)) => Some("pending".to_string()),
-            Ok(None) => None,
-            // 读错：如实申报不确定（前端按锁定处理）。
-            Err(_) => Some("unknown".to_string()),
-        },
+    // 判据与公共契约**原样不变**：收口只发生在上面持锁的可信阶段，此处照实报告。
+    // **同一数据库快照**（1B fix5 · 任务 3a）：`submissionPending` 与 `claimability`
+    // 必须来自**同一次** `store.with` 调用——分两次查数据库可能在同一 GET 里拼出
+    // 互相矛盾的组合（如 pending=null 但 claimable=false，或反之）。
+    let (submit_pending_state, claimability): (Option<String>, Option<&'static str>) = match anchor
+        .as_deref()
+    {
+        None => (None, None),
+        Some(anchor_str) => {
+            use crate::database::dao::question_attempt;
+            let (pending_state, claimability) = st.store.with(|conn| {
+                let pending = if tool_id == "claude" {
+                    question_attempt::session_blocking_attempt(conn, &sid)
+                        .map(|pending| pending.map(|(_, owner)| owner))
+                } else {
+                    question_attempt::blocking_attempt(conn, &sid, anchor_str)
+                };
+                let claimability = question_attempt::attempt_claimability(conn, &sid, anchor_str);
+                (pending, claimability)
+            });
+            let pending_state = match pending_state {
+                Ok(Some(_)) => Some("pending".to_string()),
+                Ok(None) => None,
+                // 读错：如实申报不确定（前端按锁定处理）。
+                Err(_) => Some("unknown".to_string()),
+            };
+            (pending_state, Some(claimability.as_str()))
+        }
     };
     // T3：工具键序档（前端据此决定渲染可作答按钮还是只读卡）——
     // `answerable=false` 时前端渲染只读卡 + 引导终端作答（zcode/dsh 等未实测工具；
@@ -7580,8 +7967,10 @@ pub async fn session_question(
     // 作答，不渲染必然被拒的输入框。批量族 = claude/opencode/kimi（见上方
     // `batch_supported`），故此处按「族内 ∧ 非 opencode ∧ 非 macOS」判定。
     // 单题 `freeText` 旗标语义不变。
-    let batch_free_text_supported =
-        !cfg!(target_os = "macos") && matches!(tool_id.as_str(), "claude" | "kimi");
+    #[cfg(not(target_os = "macos"))]
+    let batch_free_text_supported = matches!(tool_id.as_str(), "claude" | "kimi");
+    #[cfg(target_os = "macos")]
+    let batch_draft_available = Arc::new(std::sync::atomic::AtomicBool::new(false));
     // **批次戊 E4-E6 + 2026-09-24**：多题交互能力（kimi K-5 / codex Tab 备注 /
     // opencode tab 切页 / claude Next+回车切题——用户实机取证 2.1.278）。
     let multi_question = matches!(tool_id.as_str(), "kimi" | "codex" | "opencode" | "claude");
@@ -7622,9 +8011,19 @@ pub async fn session_question(
                 let st2 = st.clone();
                 let tool2 = tool_id.clone();
                 let probe_available = probe_available.clone();
+                #[cfg(target_os = "macos")]
+                let draft_supported = batch_draft_available.clone();
                 tokio::task::spawn_blocking(move || {
+                    #[cfg(target_os = "macos")]
+                    let _scope = crate::inject::macos_console::ScopedScreenTarget::begin();
                     (st2.screen_probe)(&tool2, pid).and_then(|lines| {
                         probe_available.store(true, std::sync::atomic::Ordering::Relaxed);
+                        #[cfg(target_os = "macos")]
+                        if tool2 == "claude" && crate::inject::macos_console::ScreenReadTarget::current(pid)
+                            .is_some_and(|target| st2.injector.supports_bound_question_draft(&target))
+                        {
+                            draft_supported.store(true, std::sync::atomic::Ordering::Relaxed);
+                        }
                         // opencode 方言解析（题页锚 `enter toggle`；Confirm 页 → review）
                         if tool2 == "opencode" {
                             // **闸门 2「证据自带失败」**（2026-10-06）：单选页同步断链
@@ -7764,6 +8163,9 @@ pub async fn session_question(
         }
         _ => None,
     };
+    #[cfg(target_os = "macos")]
+    let batch_free_text_supported =
+        batch_draft_available.load(std::sync::atomic::Ordering::Relaxed);
     json_no_store(
         StatusCode::OK,
         serde_json::json!({
@@ -7788,16 +8190,15 @@ pub async fn session_question(
             // 有编号 → 全链通；多选 Other 无编号 → 第 1 段如实中止引导终端，
             // 「未验不出手」由阶段机本身把守而非旗标一刀切）
             "multiFreeText": matches!(tool_id.as_str(), "claude" | "opencode" | "kimi"),
-            // **批量自由文本能力位**（Minor 1）：批量提交（submit-batch）的
-            // freeText 在 macOS（无回车草稿注入未交付）与 OpenCode（批量自由文本
-            // 未交付）上恒 `terminal_input_required` 中止——前端批量卡在**填写前**
-            // 据此直接提示终端作答，不渲染必然被拒的输入框。缺省 false（旧后端
-            // 前向兼容：不给出可能被拒的输入面）。与单题 `freeText` 旗标独立。
+            // 批量自由作答取实际宿主能力，与单题 `freeText` 旗标独立。
             "batchFreeTextSupported": batch_free_text_supported,
             // **投递认领状态**（P1：跨设备/旧客户端/重启都能看到同一阻断）：
             // - "inflight"/"possibly" → 前端保持锁定，只提示终端核对；
             // - null = 空闲或已确证终态。**不是解锁凭据**：GET 只读，不结算。
             "submissionPending": submit_pending_state,
+            // **可认领权威事实**："claimable" / "blocked" / "anchor_settled" / "unknown"。
+            // 与宿主认领契约同源；null = 无锚（只读卡）。
+            "claimability": claimability,
             // **覆盖写入/清空能力位**（2026-10-05 深夜）：这两个按钮的键序语义须逐
             // 工具实机取证才可出手——opencode 已取证（enter 探针走位 + 退格清空闭环，
             // 本机自建会话活体验证）→ false（前端不渲染覆盖写入/清空按钮——「未取证
@@ -9107,6 +9508,35 @@ enum QuestionDispatch {
 }
 
 #[cfg(any(test, target_os = "macos"))]
+pub(crate) fn macos_claude_approval_dismissed(lines: &[String]) -> bool {
+    let visible: Vec<_> = lines[lines.len().saturating_sub(6)..]
+        .iter()
+        .map(|line| line.trim())
+        .filter(|line| !line.is_empty())
+        .collect();
+    let divider = |text: &str| {
+        text.chars().filter(|c| *c == '─').count() >= 4
+            && text.chars().all(|c| matches!(c, '─' | ' '))
+    };
+    let has_composer = match visible.as_slice() {
+        [.., top, prompt, bottom, _footer] if divider(bottom) => {
+            divider(top) && matches!(*prompt, "❯" | ">")
+        }
+        [.., top, prompt, _footer] => divider(top) && matches!(*prompt, "❯" | ">"),
+        _ => false,
+    };
+    has_composer
+        && crate::inject::confirm::turn_stopped_in_lines(lines)
+        && !lines.iter().any(|line| {
+            line.to_ascii_lowercase()
+                .contains("press up to edit queued messages")
+        })
+        && crate::inject::mode::parse_mode_from_screen("claude", lines).is_some()
+        && !macos_has_active_approval(lines)
+        && !crate::inject::mode::screen_has_active_question("claude", lines)
+}
+
+#[cfg(any(test, target_os = "macos"))]
 fn verify_macos_approval_after_write(
     mut read: impl FnMut() -> Option<Vec<String>>,
     mut settle: impl FnMut(),
@@ -9120,6 +9550,9 @@ fn verify_macos_approval_after_write(
                 return Err("INJECT_MANUAL_CHECK: 审批屏读为空，请人工核对终端".into())
             }
             Some(lines) => {
+                if macos_claude_approval_dismissed(&lines) {
+                    return Ok(());
+                }
                 let has_marker = lines.iter().any(|line| {
                     macos_approval_title(line)
                         || macos_approval_confirmation(line)
@@ -17837,6 +18270,184 @@ mod tests {
         );
     }
 
+    #[test]
+    fn macos_claude_approval_verifies_idle_composer_after_historical_dialog() {
+        let screen = [
+            "Would you like to proceed?",
+            "❯ 1. Yes",
+            "  2. No",
+            "Esc to cancel",
+            "Completed the requested command.",
+            "────────────────────────────────────────",
+            "❯",
+            "────────────────────────────────────────",
+            "⏸ manual mode on · ? for shortcuts",
+        ]
+        .into_iter()
+        .map(str::to_string)
+        .collect::<Vec<_>>();
+        assert!(
+            super::verify_macos_approval_after_write(|| Some(screen.clone()), || {}, 1).is_ok()
+        );
+    }
+
+    #[test]
+    fn macos_claude_approval_rejects_busy_composer_from_real_capture() {
+        let lines: Vec<String> =
+            include_str!("../../../tests/fixtures/e-stage2/claude-post-esc-echo.txt")
+                .lines()
+                .map(str::to_owned)
+                .collect();
+        assert!(!super::macos_claude_approval_dismissed(&lines));
+    }
+
+    #[test]
+    fn macos_claude_approval_keeps_active_partial_and_unknown_screens_held() {
+        for lines in [
+            vec![
+                "Would you like to proceed?",
+                "❯ 1. Yes",
+                "  2. No",
+                "Esc to cancel",
+            ],
+            vec!["Would you like to proceed?", "❯ 1. Yes"],
+            vec![
+                "────────────────────────────────────────",
+                "❯",
+                "unknown status",
+            ],
+        ] {
+            let screen = lines.into_iter().map(str::to_string).collect::<Vec<_>>();
+            assert!(
+                super::verify_macos_approval_after_write(|| Some(screen.clone()), || {}, 1)
+                    .is_err()
+            );
+        }
+    }
+
+    fn claude_wrapped_bash_approval_screen() -> Vec<String> {
+        [
+            " Do you want to proceed?",
+            " ❯ 1. Yes",
+            "   2. Yes, and always allow access to [project-path] from this",
+            "      project",
+            "   3. Yes, and switch to auto mode · auto mode handles these prompts for you",
+            "   4. No",
+            "",
+            " Esc to cancel · Tab to amend",
+        ]
+        .iter()
+        .map(|line| (*line).to_string())
+        .collect()
+    }
+
+    #[test]
+    fn macos_claude_bash_wrapped_approval_preserves_all_options_and_focus() {
+        let options = super::macos_approval_dialog_options(&claude_wrapped_bash_approval_screen())
+            .expect("完整审批框应可读");
+        assert_eq!(
+            options
+                .iter()
+                .map(|option| option.number)
+                .collect::<Vec<_>>(),
+            vec![1, 2, 3, 4]
+        );
+        assert_eq!(
+            options[1].label,
+            "Yes, and always allow access to [project-path] from this project"
+        );
+        assert_eq!(options[3].label, "No");
+        assert_eq!(
+            options
+                .iter()
+                .filter(|option| option.highlighted)
+                .map(|option| option.number)
+                .collect::<Vec<_>>(),
+            vec![1]
+        );
+    }
+
+    #[test]
+    fn macos_claude_bash_approval_with_missing_number_is_not_writable() {
+        let mut screen = claude_wrapped_bash_approval_screen();
+        screen.remove(4);
+        assert!(super::macos_approval_dialog_options(&screen).is_none());
+    }
+
+    #[test]
+    fn macos_claude_bash_approval_with_unrelated_line_is_not_writable() {
+        let mut screen = claude_wrapped_bash_approval_screen();
+        screen.insert(4, "unrelated content".into());
+        assert!(super::macos_approval_dialog_options(&screen).is_none());
+    }
+
+    #[test]
+    fn macos_claude_bash_approval_requires_final_no() {
+        let mut screen = claude_wrapped_bash_approval_screen();
+        screen.remove(5);
+        assert!(super::macos_approval_dialog_options(&screen).is_none());
+    }
+
+    #[test]
+    fn macos_claude_bash_short_approval_accepts_explicit_no() {
+        for labels in [vec!["Yes", "No"], vec!["Yes", "Yes, always allow", "No"]] {
+            let mut screen = vec!["Do you want to proceed?".to_string()];
+            screen.extend(labels.iter().enumerate().map(|(i, label)| {
+                format!("{}{}. {}", if i == 0 { "❯ " } else { "  " }, i + 1, label)
+            }));
+            screen.push("Esc to cancel".into());
+            let options = super::macos_approval_dialog_options(&screen).expect("完整审批框应可读");
+            assert_eq!(options.len(), labels.len());
+            assert_eq!(options.last().unwrap().label, "No");
+        }
+    }
+
+    #[test]
+    fn macos_claude_bash_approval_rejects_aligned_unknown_content() {
+        for index in [4, 6] {
+            let mut screen = claude_wrapped_bash_approval_screen();
+            screen.insert(index, "      unrelated content".into());
+            assert!(super::macos_approval_dialog_options(&screen).is_none());
+        }
+    }
+
+    #[test]
+    fn macos_claude_bash_approval_rejects_unknown_first_label() {
+        let screen = [
+            "Do you want to proceed?",
+            "❯ 1. Yes (incomplete)",
+            "  2. Yes, and always allow access",
+            "Esc to cancel · Tab to amend",
+        ]
+        .map(str::to_string);
+        assert!(super::macos_approval_dialog_options(&screen).is_none());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn claude_ordinary_approval_identity_survives_focus_only_amend_hint() {
+        let initial = claude_wrapped_bash_approval_screen();
+        let mut focused_second = initial.clone();
+        focused_second[1] = "   1. Yes".into();
+        focused_second[2] = " ❯ 2. Yes, and always allow access to [project-path] from this".into();
+        focused_second[7] = " Esc to cancel".into();
+        assert_eq!(
+            super::macos_approval_identity(&initial),
+            super::macos_approval_identity(&focused_second)
+        );
+        let mut options_changed = focused_second.clone();
+        options_changed[5] = "   4. No, use a different request".into();
+        assert_ne!(
+            super::macos_approval_identity(&initial),
+            super::macos_approval_identity(&options_changed)
+        );
+        focused_second[7] = " Esc to cancel · Another action".into();
+        assert_ne!(
+            super::macos_approval_identity(&initial),
+            super::macos_approval_identity(&focused_second)
+        );
+    }
+
     /// 三轮 C：项目目录同一性——尾斜杠归一、macOS symlink（/tmp ↔ /private/tmp）、
     /// 真实不同目录（canonicalize 后仍不等）。
     #[test]
@@ -20132,6 +20743,9 @@ pub async fn session_question_submit_batch_resolve(
                 AttemptState::Verified => "verified",
                 AttemptState::Inflight => "inflight",
                 AttemptState::Possibly => "possibly",
+                // 原生成功终态收口：只证明同会话同原生 tool_use.id 的调用已完成，
+                // 不证明网页答案送达、不等于 verified；同锚仍不可复投。
+                AttemptState::NativeClosed => "native_closed",
             };
             let blocked = state.blocks_new_attempt();
             json_no_store(

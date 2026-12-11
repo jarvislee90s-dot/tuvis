@@ -172,7 +172,11 @@ export default function ApproveCard({ session, onPlanFeedbackReady }: ApproveCar
     setCheckMissed(false);
     try {
       const v = await fetchApproveOptions(session.id);
+      if (v.dialogToken && v.dialogToken !== options?.dialogToken) setSent(false);
       setOptions(v);
+      if (v.available === false) {
+        window.dispatchEvent(new CustomEvent("tuvis:approval-cleared", { detail: session.id }));
+      }
       setNeedsRefresh(
         (pending) =>
           pending &&
@@ -191,10 +195,11 @@ export default function ApproveCard({ session, onPlanFeedbackReady }: ApproveCar
       setCheckMissed((stillPending && v.options.length === 0) || stillDegraded);
     } catch {
       setCheckMissed(true);
+      if (options?.dialogToken) setNeedsRefresh(true);
     } finally {
       setChecking(false);
     }
-  }, [checking, session.id]);
+  }, [checking, options?.dialogToken, session.id]);
 
   const handleAnswer = useCallback(
     async (optionId: string) => {
@@ -208,6 +213,7 @@ export default function ApproveCard({ session, onPlanFeedbackReady }: ApproveCar
         if (!isPairingEpochCurrent(pairingEpochAtStart)) return;
         if (res.status === "key_sent") {
           setSent(true);
+          if (options?.dialogToken) void handleCheck();
         } else {
           setError(formatInvokeError(res.error, i18n.t));
           if (options?.dialogToken) setNeedsRefresh(true);
@@ -230,7 +236,7 @@ export default function ApproveCard({ session, onPlanFeedbackReady }: ApproveCar
         setBusy(false);
       }
     },
-    [busy, sent, session.id, options]
+    [busy, sent, session.id, options, handleCheck]
   );
 
   /** 2026-10-04 计划批准卡：反馈入口（feedbackOption 行）——**就是点选项 3 本身**

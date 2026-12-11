@@ -2721,6 +2721,9 @@
       "batchClearGateUnavailable": "问卷状态暂不可核验，未发送任何按键，请在终端核对",
       "batchPossiblyDelivered": "⚠ 可能已写入终端（未确认送达）：不要直接重发原草稿。",
       "batchDefinitelyUnsent": "确定未写入终端，可安全重试。",
+      "batchLegacyHoldPending": "本次未写入终端；同一会话上一笔提交仍待宿主核对。请先在终端确认上一笔结果，本卡片暂不提供重试。",
+      "batchHostClaimPending": "宿主仍有未结算的投递认领：本次未写入，但当前问卷暂不可再次提交。请到终端核对后再重新加载。",
+      "batchHostClaimUnverified": "无法确认当前问卷是否仍可提交（宿主尚未给出可认领结论）；草稿已保留，请到终端核对后再重新加载。",
       "batchReConfirmTerminal": "可能已写入终端（未确认送达）：请到终端人工核对并直接在终端完成/清理本卷；本卡片内禁止重放原草稿。注意：仅刷新/重开卡片不会自动解锁此项。",
       "batchHoldRegisterFailed": "无法安全登记防重放状态（本地存储不可用），已阻止发送；请刷新页面后重试。",
       "batchFreeTextTerminalOnly": "当前暂不支持批量提交自由文本——请在终端作答"

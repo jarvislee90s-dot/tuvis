@@ -944,6 +944,8 @@ fn claude_global_store_real_send_vs_cleanup_failure_lock_points_bounded() {
         inner: fake_injector.clone(),
         script: script.clone(),
         failing: false,
+        drop_final_confirm_fact: false,
+        final_confirm_other_target: false,
     });
     let mut state = question_state_full(
         adv,
