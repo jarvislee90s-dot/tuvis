@@ -7823,6 +7823,11 @@ async fn gate_attachment_send_passes_and_rejects_fail_closed() {
     assert_eq!(status, 409, "零 ack 带附件必须拒绝：{reply}");
     assert_eq!(f.peer.prompt_writes(), 0, "零用户会话写");
     assert_eq!(gate_outbox_rows(&f), before, "零新队列项");
+    // 无回执轮可能仍占用远端探针槽，等挑战有效期结束再验证独立的成功场景。
+    tokio::time::sleep(std::time::Duration::from_millis(
+        gate_arm().window_ms.try_into().unwrap(),
+    ))
+    .await;
     // 正例：ack 武装 → 带附件发送 Confirmed，回执携带附件。
     f.peer.arm_gate_ack(GATE_LOCKED_PID, None);
     let (status, reply) = post(
