@@ -7207,6 +7207,8 @@ describe("I2 服务读取失败：旧视图不再被当作当前可写视图", (
       reasonCode: "OC_RUNTIME_UNVERIFIED",
       reason: "opencode runtime is not verified",
     };
+    // 输入框先于原生路由资格出现，等到真实可发送再检验服务端拒绝回执。
+    await waitFor(() => expect(screen.getByTestId("native-send")).toBeEnabled());
     fireEvent.click(screen.getByTestId("native-send"));
     // 确定未发出：按受控拒绝呈现，不进「未知结果」通道
     // （patch3 O2：OC_RUNTIME_UNVERIFIED 已入 nativeErrorKey 本地化映射——写面与
@@ -7239,6 +7241,8 @@ describe("I2 服务读取失败：旧视图不再被当作当前可写视图", (
       reasonCode: "OC_GATE_SEMANTICS_UNPROVEN",
       reason: "this opencode build has no registered ownership semantics evidence",
     };
+    // 输入框先于原生路由资格出现，等到真实可发送再检验服务端拒绝回执。
+    await waitFor(() => expect(screen.getByTestId("native-send")).toBeEnabled());
     fireEvent.click(screen.getByTestId("native-send"));
     // 双语恢复说明经 nativeErrorKey 单处映射（H05）：机器串与后端英文 reason 不上屏。
     expect(await screen.findByTestId("native-receipt-rejected")).toHaveTextContent(

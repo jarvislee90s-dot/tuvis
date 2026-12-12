@@ -923,7 +923,9 @@ fn claude_global_store_real_send_vs_cleanup_failure_lock_points_bounded() {
         inner: fake_injector.clone(),
         script: script.clone(),
         failing: false,
+        #[cfg(target_os = "macos")]
         drop_final_confirm_fact: false,
+        #[cfg(target_os = "macos")]
         final_confirm_other_target: false,
     });
     let mut state = question_state_full(
