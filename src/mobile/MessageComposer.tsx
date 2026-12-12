@@ -59,7 +59,7 @@
 //   探针失败（网络异常）→ 按「不在场」放行（能力缺失不阻断，与后端
 //   `blocks_control_injection` 同裁决）；代价是弱网下退化为无分流，如实申报。
 //
-// - **D23 逐回合派发（T13-T，2026-11-26）**：本组件的通用队列视图**只读**——
+// - **D24 逐回合派发（T13-T，2026-11-26）**：本组件的通用队列视图**只读**——
 //   3s 轮询仅 GET /session-queue，挂载/回执/定时器都不自动派发任何条目（派发权在
 //   服务端 `inject::queue::flush_one_auto` 的逐回合闸门：一个自然终态只派一条）。
 //   逐项状态按接口契约如实呈现「待发送」（/session-queue 只返回 pending 行；
@@ -3290,7 +3290,7 @@ export default function MessageComposer({
     text.trim().length > 0 &&
     !attachments.some((a) => a.status === "uploading");
 
-  // ===== T05/T11：composer 主按钮按状态切换（spec §5 状态表 / §8.2 D23）=====
+  // ===== T05/T11：composer 主按钮按状态切换（spec §5 状态表 / §8.2 D24）=====
   // - 「模型回合运行中」（控制器的新鲜投影事实）与「HTTP 投递中」（sending）是
   //   **两个状态**：主位的可用性只看回合运行态 + canStop + 既有发送闸，**绝不看
   //   sending/busy 决定 kind**（sending/busy 已包含在 canSend 内，只影响发送位）；
@@ -3300,7 +3300,7 @@ export default function MessageComposer({
   //   （`composer-stop-compact`）保留停止；
   // - 空闲/无内容 → 既有发送主位及其禁用规则不变；
   // - 断链/目标不明/能力不足（turnRunning 但 canStop=false）→ 本来源（通用终端）
-  //   的终止能力尚未按 D23 逐来源核验（T13-T 负责取证），故保留旧降级：主位回落
+  //   的终止能力尚未按 D24 逐来源核验（T13-T 负责取证），故保留旧降级：主位回落
   //   禁用的发送，并在就近短状态（`composer-stop-unavailable`）说明原因。T13-T
   //   核验通过后应移除该降级，直接使用共享真值表的「禁用的终止主位」。
   // - **Claude 终端来源（CLI/TUI，2026-12-09）**：此类会话没有 turnControl（仅
@@ -3309,7 +3309,7 @@ export default function MessageComposer({
   //   （Stop 图标/标签、`composer-stop`、disabled），并在就近短状态说明「远程停止
   //   未支持」；**零键盘、零网络**（onStop 不会被执行，也不新造停止端点）。有草稿
   //   时主位仍是发送/入队，非运行仍是既有发送。停止能力实测通过前不伪造可执行
-  //   终止（D23「做不到时如实呈现」）。form="app" 不经此分支（本组件无停止面，
+  //   终止（D24「做不到时如实呈现」）。form="app" 不经此分支（本组件无停止面，
   //   行为与既有版本一致——停止控制器只由 Codex App 的宿主传入）。
   const turnRunning = turnControl?.turnRunning === true;
   const stopReady = turnControl?.canStop === true && turnRunning;
@@ -3836,7 +3836,7 @@ export default function MessageComposer({
           立即发送/修改/撤回三钮（按条 id，不限本端发送的条目）；「排队中 第 N 位」
           chip 已由本列表取代。位次沿用 position=0 容忍口径（并发消费窗口值 →
           「排队中」不带数字）。
-          D23（T13-T）：逐项状态只呈现**待发送**（/session-queue 只返回 pending 行；
+          D24（T13-T）：逐项状态只呈现**待发送**（/session-queue 只返回 pending 行；
           sent/failed/unknown 不在该接口契约内，如实收窄不伪造）。本列表没有任何
           定时器驱动的派发动作——3s 轮询只读 /session-queue；派发权只在服务端
           逐回合闸门（inject::queue::flush_one_auto），浏览器不擅自派发下一条。 */}
@@ -3885,7 +3885,7 @@ export default function MessageComposer({
                   {/* 逐项状态（F03 repair⑤ + R01）：pending = 可自动派发；held =
                       硬门保留；reserved = 派发占位中；unknown = 结果未知待核对。
                       后两态不自动派发，等人工处置。未迁移到共享 QueuedMessageActions
-                      的原因见文件头 D23 段「迁移缺口登记」。 */}
+                      的原因见文件头 D24 段「迁移缺口登记」。 */}
                   <span
                     data-testid={`queue-state-${item.id}`}
                     data-state={state}

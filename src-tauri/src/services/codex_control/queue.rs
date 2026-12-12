@@ -164,7 +164,7 @@ pub struct QueuedAction {
     /// 签名冻结值：Some(true)=已签名，Some(false)=裸正文，None=旧行。
     pub signature_applied: Option<bool>,
     pub client_message_id: String,
-    /// D23（2026-11-26 复审裁决）：该 queued 行自身仍带未解屏障
+    /// D24（2026-11-26 复审裁决）：该 queued 行自身仍带未解屏障
     /// （`compat_outstanding=1`；正常队列行恒为 false，属人工/异常中间态）。
     /// 自动接力遇到它为 true 时**停在队首**，不再像旧 P11 那样跳过它派后继。
     pub has_compat_barrier: bool,
@@ -563,7 +563,7 @@ impl ActionStore {
         })
     }
 
-    /// **历史兼容（D23 起新自动派发不再调用）**：旧版本自然空闲/明确恢复时一次
+    /// **历史兼容（D24 起新自动派发不再调用）**：旧版本自然空闲/明确恢复时一次
     /// 原子领取并冻结普通消息批次。保留该入口只为旧版本已写下的合发批次事实、
     /// 回执核对与回归取证；新接力每回合只走单条 [`Self::reserve`]。
     pub fn reserve_send_batch(&self, action_id: &str) -> Result<Option<String>, StoreError> {
@@ -1609,7 +1609,7 @@ impl ActionStore {
         self.with(|c| dao::barrier_action_ids_conn(c, &key.thread_id).map_err(db_err))
     }
 
-    /// D23（2026-11-26 复审裁决）：自动接力未决未知闸——本 Thread 是否有「普通
+    /// D24（2026-11-26 复审裁决）：自动接力未决未知闸——本 Thread 是否有「普通
     /// 发送的 unknown、无回合身份、保守屏障在册且未人工解除」的行。`true` 时
     /// `flush_thread` 必须停在队首之前（不得跳过它派后继）；手动发送/插队与
     /// 其它 Thread 不受影响。详见 [`dao::unresolved_unknown_without_turn_conn`]。

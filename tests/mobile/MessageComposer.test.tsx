@@ -349,7 +349,7 @@ function queueListCalls(): number {
   }).length;
 }
 
-/** POST /session-queue/jump|retract 调用数（D23：没有用户点击时必须恒 0） */
+/** POST /session-queue/jump|retract 调用数（D24：没有用户点击时必须恒 0） */
 function queueActionResultCalls(): number {
   return fetchMock.mock.calls.filter((c: unknown[]) => {
     const u = String(c[0]);
@@ -1179,7 +1179,7 @@ describe("MessageComposer：排队轮询（3s 定时器，unmount 清理）", ()
   });
 });
 
-// ==== D23（T13-T，2026-11-26）：通用队列逐项状态 + 绝不自动派发 ====
+// ==== D24（T13-T，2026-11-26）：通用队列逐项状态 + 绝不自动派发 ====
 describe("MessageComposer：D23 队列逐项状态与无自动派发", () => {
   it("逐条呈现「待发送」状态；3s 轮询 9 秒只读列表，绝不自动发送/插队/撤回", async () => {
     vi.useFakeTimers();
@@ -3155,7 +3155,7 @@ describe("MessageComposer：T05 主按钮按状态切换（停止/发送）", ()
     expect(screen.queryByTestId("composer-stop")).toBeNull();
     expect(screen.getByTestId("composer-stop-unavailable")).toBeTruthy();
     expect(screen.getByTestId("composer-send")).toBeDisabled(); // 空稿 → 既有禁用规则
-    // T11：来源未完成 D23 终止核验 → 保留旧降级（唯一主位是禁用的发送，不是
+    // T11：来源未完成 D24 终止核验 → 保留旧降级（唯一主位是禁用的发送，不是
     // 不可执行的终止）；共享真值表的「禁用终止」在组件用例与 T17 样板中覆盖。
     expect(document.querySelectorAll("[data-primary-action]")).toHaveLength(1);
     expect(screen.getByTestId("composer-send").dataset.primaryMode).toBe("send");

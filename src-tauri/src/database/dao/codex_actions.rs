@@ -2252,11 +2252,11 @@ pub(crate) fn force_release_barrier_conn(
     Ok(ForceReleaseRow::Released(released))
 }
 
-/// D23（2026-11-26 复审裁决）：自动接力的**未决未知闸**——本 Thread 是否存在
+/// D24（2026-11-26 复审裁决）：自动接力的**未决未知闸**——本 Thread 是否存在
 /// 「普通发送的 unknown、无回合身份、保守屏障在册且未经人工解除」的行。
 ///
 /// 该形态是 `turn_bindings`（P6）主动过滤掉的：无 turn 身份的 unknown 不能被
-/// 重建为「在飞回合」，否则线程会被**永久**冻结（连新消息也发不出去）。但 D23
+/// 重建为「在飞回合」，否则线程会被**永久**冻结（连新消息也发不出去）。但 D24
 /// 要求「未知不得继续自动发送」——因此自动接力必须单独查这一读者，停在队首
 /// 之前；手动发送/插队与其它 Thread 不走本闸（P6/P11 liveness 保留）。
 /// 用户经既有 force-continue（`force_release_barrier_conn`）清屏障后本闸解除。
@@ -2771,7 +2771,7 @@ pub(crate) fn finish_and_settle_claim_conn(
     Ok(())
 }
 
-/// **历史兼容（D23 起新自动派发不再调用）**：同线程 FIFO 原子冻结；只领取同一
+/// **历史兼容（D24 起新自动派发不再调用）**：同线程 FIFO 原子冻结；只领取同一
 /// 设备的连续普通消息，设备权限沿用 canonical 复核。保留用于旧版本已写下的合发
 /// 批次事实、迟到回执与人工继续的整批核对；新接力走单条 `reserve_conn`。
 pub(crate) fn reserve_send_batch_conn(

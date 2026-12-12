@@ -4561,7 +4561,7 @@ async fn p2_native_unknown_without_evidence_stays_frozen() {
         store.has_compat_fence(&f.thread_key()).unwrap(),
         "证据不足必须保持屏障（该条仍是未知、不被自动重发）"
     );
-    // D23（2026-11-26 复审裁决）：unknown 无回合身份且屏障未解除 → 本线程**自动
+    // D24（2026-11-26 复审裁决）：unknown 无回合身份且屏障未解除 → 本线程**自动
     // 接力**必须停住（不得跳过它派后继）。P6/P11 的 liveness 保留给手动动作
     //（`p2_unknown_residue_allows_explicit_prioritize`）与其它 Thread。
     assert_eq!(

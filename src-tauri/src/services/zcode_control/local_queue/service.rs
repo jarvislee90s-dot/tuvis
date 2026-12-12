@@ -440,7 +440,7 @@ impl ZcodeQueueService {
             {
                 return Err(ZcodeError::of(codes::NOT_READY));
             }
-            // D23：只有宿主矩阵已确认可发送/可终止的路径才给可操作入口。
+            // D24：只有宿主矩阵已确认可发送/可终止的路径才给可操作入口。
             // 插队最终要么直接发所选项，要么「先终止当前回合再发所选项」；两者
             // 都必须在**动作前**过能力闸，避免走到 stop 端口才被拒成死路。
             let capability_error = |flag: &super::super::types::CapabilityFlag| ZcodeError {
@@ -1271,7 +1271,7 @@ impl ZcodeQueueService {
         result
     }
 
-    /// **D23 入队快照的唯一来源**：先用宿主已发布的当前视图；没有可用视图时
+    /// **D24 入队快照的唯一来源**：先用宿主已发布的当前视图；没有可用视图时
     /// 尝试一次新鲜读取（读失败 = 无可信快照）。
     ///
     /// 不能「读不到就当空闲」：入队与队列项/版本/前序证据同事务提交，分类错一次
@@ -1910,7 +1910,7 @@ mod tests {
                 }
                 let mut capabilities = CapabilityView::default();
                 capabilities.send.enabled = true;
-                // D23：插队的降级路径 = 先终止当前回合再发所选项；fake 代表
+                // D24：插队的降级路径 = 先终止当前回合再发所选项；fake 代表
                 // 「宿主已确认可终止」的形态，具体能力门由 D23TurnHost 覆写测试。
                 capabilities.interrupt.enabled = true;
                 let works = if *self.busy.lock().unwrap() {
@@ -2232,7 +2232,7 @@ mod tests {
         gate.0.store(true, Ordering::SeqCst);
         svc.on_connected().await;
         assert_eq!(fake.activate_calls.load(Ordering::SeqCst), 2);
-        // D23：连接激活只恢复订阅，不是前序终态证据。无证入队必须保持待发。
+        // D24：连接激活只恢复订阅，不是前序终态证据。无证入队必须保持待发。
         let view = store
             .view(
                 &QueueActor {
@@ -9582,7 +9582,7 @@ mod tests {
         for _ in 0..3 {
             svc.flush_one(&key).await.unwrap();
         }
-        // D23：宿主只是 idle 不是终态证据——未知前序不得因空闲自动放行。
+        // D24：宿主只是 idle 不是终态证据——未知前序不得因空闲自动放行。
         assert!(
             fake.sent.lock().unwrap().is_empty(),
             "idle 不得解除未归因前序"
@@ -9749,7 +9749,7 @@ mod tests {
         );
     }
 
-    // ==== D23（T13-Z）：A→B→C 顺序向量、插队边界与迟到回执 ====
+    // ==== D24（T13-Z）：A→B→C 顺序向量、插队边界与迟到回执 ====
     // 本组用例只经服务层公开路径驱动（`flush_one`/`prioritize`/`recover`），
     // 断言的是**实际出站正文序列**与账本状态，不把「行消失」当成功证据。
     // 宿主能力/回合终态由 `D23TurnHost` 脚本化：真实 ZCode 宿主的可确认自然终态
@@ -10005,7 +10005,7 @@ mod tests {
         })
     }
 
-    /// D23 测试宿主：在 `Fake` 的数据面上脚本化 control / 回合终态 / 能力，并把
+    /// D24 测试宿主：在 `Fake` 的数据面上脚本化 control / 回合终态 / 能力，并把
     /// 发送回执的 inputId 按正文命名（A2 → A2-input、B → B-input、C → C-input），
     /// 用于精确断言「终态只对位到它自己那条发送」。
     struct D23TurnHost {

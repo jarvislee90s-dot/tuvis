@@ -2438,7 +2438,7 @@ impl ZcodeHub {
         body: &super::command::PreparedSend,
         held: Option<&super::types::HeldQueueChoice>,
     ) -> super::command::PreparedResult<ActionReceipt> {
-        // **D23：自动接力也必须带齐首次接纳资格**——本地认领 + 队首原前序放行
+        // **D24：自动接力也必须带齐首次接纳资格**——本地认领 + 队首原前序放行
         // 证据 + 官方队列预期 + 当前输入就绪（后者由命令层/writer 的
         // `requires_idle_input` 复核）。这里只把「本次动作要不要按空闲直发结算」
         // 打开：任何一条不成立都按**确证零写**返回，本地项回队列并如实暂停。
@@ -2533,7 +2533,7 @@ impl ZcodeHub {
             return Err(ZcodeError::of(codes::NO_SESSION).into());
         }
         let store = super::local_queue::store::SqlLocalQueueStore::new(self.store.clone());
-        // **D23 自动接力：首次写前的持久资格复核。**
+        // **D24 自动接力：首次写前的持久资格复核。**
         //
         // 只读、零写：认领仍是本次 action/device，且队首原前序已按原回合释放；
         // 任何一条不成立都按确证零写返回（服务层把本地项放回 queued 并如实暂停）。
@@ -5523,7 +5523,7 @@ mod tests {
     async fn queue_host_sends_frozen_body_once_and_rejects_stale_target() {
         use crate::services::zcode_control::local_queue::host::QueueHostPort;
         let fake = Arc::new(FakeBackend::default());
-        // D23：自动排水要求宿主已宣告的官方队列完整且为空（期待值由当前发布视图
+        // D24：自动排水要求宿主已宣告的官方队列完整且为空（期待值由当前发布视图
         // 捕获）；未宣告队列不得按「空闲」写出。
         fake.queue_ready.store(true, Ordering::SeqCst);
         let hub = paired_hub(fake.clone()).await;
@@ -5552,7 +5552,7 @@ mod tests {
         assert_eq!(*fake.prepared_texts.lock().unwrap(), vec!["frozen"]);
         assert_eq!(fake.execute_calls.load(Ordering::SeqCst), 0);
     }
-    /// D23：自动排水缺少**队首原前序放行证据**时，生产 writer 前即确证零写
+    /// D24：自动排水缺少**队首原前序放行证据**时，生产 writer 前即确证零写
     /// （`execute_prepared` 不会被调用；本地项由服务层放回 queued）。
     #[tokio::test]
     async fn queue_host_auto_dispatch_without_predecessor_release_never_reaches_sender() {

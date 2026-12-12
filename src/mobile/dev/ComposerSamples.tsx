@@ -3,7 +3,7 @@
 // 用途：T17 接入本地开发组件样板入口，供浅深、320/360/720 与粗指针检查。
 // 边界：只消费生产组件与生产 mobile.css；全部数据为静态样例，回调只更新本样板
 // 日志；不接 API、不读写 localStorage、不设置 data-skin，也不被生产入口
-// src/mobile/main.tsx / App.tsx 引用。真实 D23/steer 能力未核验时，这里只展示
+// src/mobile/main.tsx / App.tsx 引用。真实 D24/steer 能力未核验时，这里只展示
 // 共享组件形态与来源降级文案，不宣称任何来源已支持原生 steer。
 import { useState } from "react";
 import { useTranslation } from "react-i18next";

@@ -735,7 +735,7 @@ it("confirm_keeps_reviewed_state_and_shows_reason_when_resume_is_rejected", asyn
   expect(resumes).toHaveLength(1);
 });
 
-// ==== T13-Z / D23：插队入口的宿主证据门、逐项归属与两条队列身份分离 ====
+// ==== T13-Z / D24：插队入口的宿主证据门、逐项归属与两条队列身份分离 ====
 
 const sessionWith = (overrides: Partial<SessionView> = {}): SessionView => ({
   ...session(),

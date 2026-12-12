@@ -10,7 +10,7 @@ export interface ZcodeLocalQueuePanelProps {
   /** 仍有未人工核对的投递/停止结果：继续队列与插队都必须先核对（Task A）。 */
   reviewRequired?: boolean;
   /**
-   * 宿主已验证的插队路径（T13-Z / D23）：
+   * 宿主已验证的插队路径（T13-Z / D24）：
    * - `interrupt` = 已验证「先终止当前回合，再只发送所选项」的降级路径；
    * - `send` = 当前空闲，插队等价于只把所选项提前发送；
    * - `unsupported` = 能力未开闸或目标歧义：入口禁用并给出原因，绝不试发/错停。

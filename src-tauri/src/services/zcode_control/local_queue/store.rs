@@ -334,7 +334,7 @@ fn decode_predecessor_marker(marker: Option<&str>) -> PredecessorEvidence {
     }
 }
 
-/// **D23：队首前序证据是否已按原回合释放**（领取与生产 writer 首次接纳共用）。
+/// **D24：队首前序证据是否已按原回合释放**（领取与生产 writer 首次接纳共用）。
 ///
 /// 入队时持久化的 `predecessor_evidence` 是队首自己的原身份，不能用会话级后来
 /// 事实替换。允许自动派发的只有四类：
@@ -402,7 +402,7 @@ fn actual_predecessor_released(
 }
 
 /// FIFO 队首（`state='queued'` 的最小 seq）的持久前序证据；空队列 = `None`。
-/// 只读队首，绝不为了派发跳过它去找下一条（D23 只派 FIFO 一条）。
+/// 只读队首，绝不为了派发跳过它去找下一条（D24 只派 FIFO 一条）。
 fn head_predecessor_marker_conn(
     conn: &rusqlite::Connection,
     session: &str,
@@ -1653,7 +1653,7 @@ impl SqlLocalQueueStore {
 
     /// C-3 废止：idle（`active_works` 为空）不是「前序已可归因地自然结束」。
     /// 旧实现在宿主一空闲就改写 `unknown:unattributed_active` 并放开
-    /// `auto_drain`，会让后续消息越过一个实际仍在跑/结果未知的前序（违反 D23
+    /// `auto_drain`，会让后续消息越过一个实际仍在跑/结果未知的前序（违反 D24
     /// 排序）。生产释放路径已收敛到 [`Self::observe_previous_turn`] 的 success
     /// 分支（可归因终态才放开），本函数仅保留供历史对照，**不得再被调用**。
     #[allow(dead_code)]
@@ -2277,7 +2277,7 @@ impl SqlLocalQueueStore {
             if stopping != 0 { return Ok(None); }
             // **领取前重核队首自己的原证据**：暂停被其他路径放开（旧账 / 旧版本
             // deferred / 人工 resume 之外的状态漂移）也不能让无证队首出站。只核
-            // 队首、不跳过它找下一条（D23 一次只派 FIFO 一条）。
+            // 队首、不跳过它找下一条（D24 一次只派 FIFO 一条）。
             let Some(marker) = head_predecessor_marker_conn(&tx, &key.session_id)? else {
                 return Ok(None);
             };
@@ -7274,7 +7274,7 @@ mod tests {
         );
     }
 
-    // ==== z03 / D23：队首原前序证据、原身份与水位 ====
+    // ==== z03 / D24：队首原前序证据、原身份与水位 ====
 
     fn z03_observation(
         input_id: &str,

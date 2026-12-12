@@ -36,10 +36,10 @@ pub struct TransitionEvent {
     /// 默认静默（桌面端经 /sessions 快照的同名字段消费，两路同一权威源）
     pub flap_from_subagent_activity: bool,
     /// 时钟字段（仅 UI 展示/排序消费；**不参与任何闸门判定**——墙钟可回拨，
-    /// D23 自动接力闸门只信 [`Self::scan_epoch`] 的扫描纪元）
+    /// D24 自动接力闸门只信 [`Self::scan_epoch`] 的扫描纪元）
     pub ts: i64,
     /// 产生该跃迁的**扫描启动纪元**（`scan_bus::Snapshot.epoch`，即 `diff_transitions`
-    /// 的 `prev/curr` 数据所属快照）。D23 自动接力闸门的唯一新旧判据：该值在
+    /// 的 `prev/curr` 数据所属快照）。D24 自动接力闸门的唯一新旧判据：该值在
     /// **diff 时**由调用方传入（watcher 传 `snap.epoch`），绝不在广播时补打——
     /// watcher 持旧快照被挂起后再广播，旧事件仍是旧纪元，不能冒充新证据。
     /// 0 = 无纪元信息（手工构造 / 旧版本 wire 回放）：不能推进已有派发记忆的闸门。
@@ -173,7 +173,7 @@ fn now_ms() -> i64 {
 /// 不同工具撞 id 不得互相顶掉基线。
 /// `now` 由调用方注入毫秒时间戳（生产 = now_ms；测试注入固定值做确定性断言）；
 /// `scan_epoch` = 产生本次 diff 的快照**启动纪元**（生产 = `snap.epoch`）——**必须
-/// 在 diff 时传入**，不得广播时补打（D23 闸门只信事件归属的扫描纪元，watcher 持
+/// 在 diff 时传入**，不得广播时补打（D24 闸门只信事件归属的扫描纪元，watcher 持
 /// 旧快照被挂起后恢复广播也不会让旧事件冒充新证据）。
 pub fn diff_transitions(
     prev: &[Session],
@@ -447,7 +447,7 @@ mod tests {
         assert_eq!(v["to"], "processing");
     }
 
-    /// D23 闸门判据（review 修复轮次 4）：`diff_transitions` 在 **diff 时**把调用方
+    /// D24 闸门判据（review 修复轮次 4）：`diff_transitions` 在 **diff 时**把调用方
     /// 给的扫描启动纪元原样打进事件——不得由广播路径补打（旧快照被挂起后广播也仍是
     /// 旧纪元）；`ts` 仅作 UI 时钟字段。
     #[test]

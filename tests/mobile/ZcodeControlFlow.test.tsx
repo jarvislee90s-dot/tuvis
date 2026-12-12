@@ -571,7 +571,7 @@ describe("ZCode 生产流：SSE lag 先纠偏 GET 再放写", () => {
 });
 
 describe("ZCode 生产流：本地队列只呈现，浏览器绝不自动派发", () => {
-  // T13-Z / D23：逐回合接力属于 Rust `local_queue` 的职责（后端用例断言实际出站
+  // T13-Z / D24：逐回合接力属于 Rust `local_queue` 的职责（后端用例断言实际出站
   // 正文）。浏览器只消费服务端的本地队列投影；服务端派发后队列帧变化也不得让
   // 浏览器补发任何 POST，更不得自行点“插队/撤回”。
   it("server_queue_progress_via_sse_never_triggers_a_browser_write", async () => {

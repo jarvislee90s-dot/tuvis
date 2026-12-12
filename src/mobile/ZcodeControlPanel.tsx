@@ -60,7 +60,7 @@ import ZcodePendingCard, {
 import ZcodeQueuePanel, { dispatchWritable } from "./ZcodeQueuePanel";
 import { deriveZcodePrimaryAction } from "./zcode-primary-action";
 // T11：共享发送／终止主位（视觉与结构单点；ZCode 的 send/stop 能力门仍在
-// deriveZcodePrimaryAction；D23 队列收敛见下方本地待发插队能力门）
+// deriveZcodePrimaryAction；D24 队列收敛见下方本地待发插队能力门）
 import ComposerPrimaryAction, { type PrimaryActionResult } from "./ComposerPrimaryAction";
 import {
   attachmentMarkup,
@@ -1148,7 +1148,7 @@ export default function ZcodeControlPanel({
   /** 官方新鲜 control 判定「运行中」（不看看板颜色、不猜本地忙态）。 */
   const running = stopTargets.length > 0;
   /**
-   * T13-Z / D23：本地待发「插队」入口的宿主证据门，与服务端
+   * T13-Z / D24：本地待发「插队」入口的宿主证据门，与服务端
    * `prioritize_inner` 的 fresh preflight 同口径：
    * - 投影未就绪 / control 缺失 → 无法判定当前回合（unsupported）；
    * - pending 非空（问题/审批）→ 不是可普通发送的空档（unsupported）；

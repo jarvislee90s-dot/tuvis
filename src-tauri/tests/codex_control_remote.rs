@@ -890,7 +890,7 @@ async fn restart_reserved_becomes_unknown() {
         !head.client_message_id.is_empty(),
         "恢复保留账本持久化的原 client_message_id"
     );
-    // D23（2026-11-26 复审裁决）：act-a 是未决 unknown（无回合身份、保守屏障
+    // D24（2026-11-26 复审裁决）：act-a 是未决 unknown（无回合身份、保守屏障
     // 未解除）——自动接力必须停在 act-b 之前，零出站。这不是把 act-a 重发（它
     // 不在队列、永不自动重发），而是「未知不得继续发送」；手动动作与其它线程
     // 不走本闸（P6/P11 liveness）。
@@ -938,7 +938,7 @@ async fn restart_reserved_becomes_unknown() {
 // 计划场景 3：忙态 FIFO + 审批不堵
 // ============================================================
 
-/// active 时连续 a/b 两条消息落 SQLite FIFO；D23 起 idle 后只派 a 一条，b 等 a
+/// active 时连续 a/b 两条消息落 SQLite FIFO；D24 起 idle 后只派 a 一条，b 等 a
 /// 开启的 Turn 自然终态后作为下一条普通消息派出（不再合为一回合）。期间审批能
 /// 取得短 action 锁响应原 Turn（不等待 Turn 结束）。
 #[tokio::test]
@@ -966,7 +966,7 @@ async fn busy_fifo_allows_pending_response() {
     assert_eq!(rappr.delivery, Delivery::Accepted);
     assert_eq!(h.dispatch.respond_count(), 1, "审批不等待 Turn/队列");
 
-    // idle 后 D23：只派队首 a；b 仍在队列，不得合发。
+    // idle 后 D24：只派队首 a；b 仍在队列，不得合发。
     h.dispatch.set_busy(false);
     let out_a = h.router.flush_thread(&h.key).await.expect("a dispatchable");
     assert_eq!(completed(out_a).delivery, Delivery::Accepted);
@@ -2907,7 +2907,7 @@ async fn queue_pause_blocks_flush_and_survives_restart() {
         "重启后仍冻结"
     );
 
-    // 用户显式「继续发送」→ 恢复 FIFO 接力（D23：本次只派队首一条）
+    // 用户显式「继续发送」→ 恢复 FIFO 接力（D24：本次只派队首一条）
     assert_eq!(clear_current_pause(&h), QueuePauseClear::Cleared);
     let out = h.router.flush_thread(&h.key).await.expect("resumed relay");
     assert_eq!(completed(out).action_id, a, "恢复后按 FIFO 派发队首");
@@ -3385,7 +3385,7 @@ async fn bypass_grant_consumed_then_busy_requeue_keeps_fifo_order() {
     assert_eq!(byp2, "byp-2");
     assert_eq!(h.state_of("byp-2"), ActionState::Queued);
 
-    // ⑤ 写前忙解除 + 显式恢复队列 → D23 只派 FIFO 队首 old-a；byp-2 不凭「曾经
+    // ⑤ 写前忙解除 + 显式恢复队列 → D24 只派 FIFO 队首 old-a；byp-2 不凭「曾经
     //    越队」二次插队（一次授权只买一次插队），仍排在 old-b 之后待发。
     h.dispatch.set_busy_before_write(false);
     assert_eq!(clear_current_pause(&h), QueuePauseClear::Cleared);
@@ -5505,10 +5505,10 @@ async fn f08p_t04_zero_front_budget_means_zero_dispatch() {
 }
 
 // ============================================================
-// T12 · D23：自动接力每回合只领取一条
+// T12 · D24：自动接力每回合只领取一条
 // ============================================================
 
-/// D23（MASTER-PLAN 2026-11-25）：当前回合自然结束且可收后，自动接力**只派队首
+/// D24（MASTER-PLAN 2026-11-25）：当前回合自然结束且可收后，自动接力**只派队首
 /// 一条**；随后必须等该条开启的新回合自然终态，才允许派下一条。重复终态/空闲
 /// 快照/周期对账/重启/旧回执迟到都不得越过 B 的新回合去派 C。断言出站次数与正文
 /// （不以列表行/状态消失为判据），并断言没有产生任何新的合发批次事实。
@@ -5660,7 +5660,7 @@ async fn d23_relay_claims_one_item_per_natural_turn() {
     );
 }
 
-/// D23 接力不借用异步问答的 `steer` 语义：答案/审批/失败/断连/未知都不算自然
+/// D24 接力不借用异步问答的 `steer` 语义：答案/审批/失败/断连/未知都不算自然
 /// 终态。B 派发结果未知（无回合身份）→ C 留队；重启后 P6 不再把 B 重建为在飞
 /// 限制，但自动接力仍必须停住——不得因为「簿记里没有 B」就把 C 发出去。用户经
 /// 既有 force-continue（清保守屏障）确认后，下一次自然事件才恢复接力。
@@ -5697,7 +5697,7 @@ async fn d23_unknown_turn_is_not_natural_terminal_and_never_relays_next() {
     assert_eq!(h.dispatch.send_count(), 1);
 
     // 重启：P6 只重建「有回合身份」的限制——无 turn 身份的 B 不再冒充在飞回合；
-    // 但 D23 的自动接力必须停在未决 unknown 之前：C 仍 queued、零出站。
+    // 但 D24 的自动接力必须停在未决 unknown 之前：C 仍 queued、零出站。
     h.restart();
     assert_eq!(h.state_of("unk-b"), ActionState::Unknown);
     assert_eq!(h.state_of("unk-c"), ActionState::Queued);
@@ -5767,7 +5767,7 @@ async fn d23_unknown_turn_is_not_natural_terminal_and_never_relays_next() {
     );
 }
 
-/// D23：审批 pending、问答 pending、显式停止在途都不是「自然终态」，自动接力
+/// D24：审批 pending、问答 pending、显式停止在途都不是「自然终态」，自动接力
 /// 必须停在队首之前；这些闸解除后也只恢复一条（C 继续等 B 的回合终态）。
 #[tokio::test]
 async fn d23_pending_approval_question_and_stop_are_not_natural_terminal() {
@@ -5836,7 +5836,7 @@ async fn d23_pending_approval_question_and_stop_are_not_natural_terminal() {
     assert!(h.router.flush_thread(&h.key).await.is_none());
 }
 
-/// D23（2026-11-26 复审裁决）：队首自身带未解屏障（queued + compat_outstanding=1
+/// D24（2026-11-26 复审裁决）：队首自身带未解屏障（queued + compat_outstanding=1
 /// 的人工/异常中间态）时，自动接力必须**停在它上面**，不得像旧 P11 那样跳过它
 /// 派后继；用户撤回该条后，下一次自然事件才派后续。
 #[tokio::test]
@@ -5937,7 +5937,7 @@ async fn d23_legacy_batch_late_receipt_is_not_split_or_resent() {
     assert_eq!(h.state_of("legacy-b"), ActionState::Accepted);
 }
 
-/// D23：自然空闲接力只领取队首一条并发送其冻结正文；后继行保持 queued，等该条
+/// D24：自然空闲接力只领取队首一条并发送其冻结正文；后继行保持 queued，等该条
 /// 开启的 Turn 终态后才进入下一次接力（不生成合发批次）。
 #[tokio::test]
 async fn idle_flush_dispatches_only_head_body() {
@@ -6028,7 +6028,7 @@ async fn legacy_batch_members_settle_and_replay_without_second_turn() {
     assert_eq!(h.dispatch.send_count(), 0);
 }
 
-/// D23：写前忙只把**本次领取的队首**放回队列（原文恢复），不触碰后继；恢复空闲
+/// D24：写前忙只把**本次领取的队首**放回队列（原文恢复），不触碰后继；恢复空闲
 /// 后同样只发队首自己的正文。
 #[tokio::test]
 async fn d23_busy_before_write_requeues_head_without_claiming_more() {
@@ -6055,7 +6055,7 @@ async fn d23_busy_before_write_requeues_head_without_claiming_more() {
     assert_eq!(h.state_of("batch-b"), ActionState::Queued);
 }
 
-/// D23：撤回只作用于仍待发的具体一行；它不会进入任何出站正文，其余队列项按
+/// D24：撤回只作用于仍待发的具体一行；它不会进入任何出站正文，其余队列项按
 /// FIFO 逐条接力（本次只派队首）。
 #[tokio::test]
 async fn d23_retracted_item_never_enters_wire() {
@@ -6094,7 +6094,7 @@ async fn legacy_batch_claim_failure_rolls_back_all_members() {
 }
 
 /// 旧版本合发批次落到 unknown：成员随 leader 同事务收敛为 unknown；重启恢复后
-/// 整批仍是历史事实，不得拆批重发。D23 的「未知不是自然终态」对本例同样成立：
+/// 整批仍是历史事实，不得拆批重发。D24 的「未知不是自然终态」对本例同样成立：
 /// 无回合身份的未知不释放顺序限制，后继 queued 行保持待发。
 #[tokio::test]
 async fn legacy_batch_unknown_members_survive_restart_without_resend() {
@@ -6203,7 +6203,7 @@ async fn d23_busy_preserves_unsigned_literal_suffix_for_edit() {
     );
 }
 
-/// D23：非 send 行不进入接力，也不得混入任何出站正文；只派队首 send 自己的正文。
+/// D24：非 send 行不进入接力，也不得混入任何出站正文；只派队首 send 自己的正文。
 #[tokio::test]
 async fn d23_ignores_residual_non_fifo_action_without_mixing_body() {
     let h = harness();
@@ -6238,7 +6238,7 @@ async fn d23_ignores_residual_non_fifo_action_without_mixing_body() {
     assert_eq!(h.state_of("interaction"), ActionState::Queued);
 }
 
-/// D23：大正文也不得触发合发——每次自然终态只发一条；其余保持 queued，逐回合
+/// D24：大正文也不得触发合发——每次自然终态只发一条；其余保持 queued，逐回合
 /// 用各自的原正文派出。老实现的 64KiB 合批预算不再参与自动接力。
 #[tokio::test]
 async fn d23_large_bodies_still_dispatch_one_per_turn() {
@@ -7511,7 +7511,7 @@ async fn followup_codex_resume_same_pause_and_replay_are_safe() {
     );
 }
 
-/// D23（2026-11-26 复审裁决）：本线程存在未决 unknown（无回合身份）时，**自动
+/// D24（2026-11-26 复审裁决）：本线程存在未决 unknown（无回合身份）时，**自动
 /// 接力**必须停在队首之前——不得跳过它去派后继；P6/P11 的 liveness 保留给
 /// **手动动作**（撤回/插队/新发送）与**其它线程**，不冻结全局。
 #[tokio::test]

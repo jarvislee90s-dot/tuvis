@@ -65,7 +65,7 @@ pub fn jump_supported_for(form: ProcessForm) -> bool {
 }
 
 /// 回合结束证据（R03-2）：来自宿主既有事实，**不改变监控颜色**。
-/// 只有 `Completed` 可作为 D23 自动接力的终态证据；其余一律视为「无法证明自然结束」。
+/// 只有 `Completed` 可作为 D24 自动接力的终态证据；其余一律视为「无法证明自然结束」。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum TurnTermination {

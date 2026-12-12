@@ -3540,7 +3540,7 @@ impl CodexControlRouter {
     }
 
     /// 空闲接力（hub 在空闲事件 / 周期对账时调用）。
-    /// **D23（MASTER-PLAN 2026-11-25）**：每次调用最多领取并派发**一条** queued
+    /// **D24（MASTER-PLAN 2026-11-25）**：每次调用最多领取并派发**一条** queued
     /// 消息（非批次 reserve）。派发成功即返回，不再在同一调用里抢下一条；后继
     /// 消息只能在该条开启的 Turn 终态证据（`release_turn_if_complete`）释放顺序
     /// 限制后，由下一次事件/对账触发的接力领取。这样「A 自然终态 → 只派 B →
@@ -3588,9 +3588,9 @@ impl CodexControlRouter {
         if self.is_turn_active(key) {
             return None;
         }
-        // D23（2026-11-26 复审裁决）：未决/带屏障的队首**不跳过**——自动接力
+        // D24（2026-11-26 复审裁决）：未决/带屏障的队首**不跳过**——自动接力
         // 停在队首之前等用户处理。屏障标记的是「这条动作的投递结果不明，别自动
-        // 重发它」；旧 P11 在队首带屏障时跳过去派后继，复审确认这违反 D23
+        // 重发它」；旧 P11 在队首带屏障时跳过去派后继，复审确认这违反 D24
         //「未知不得继续发送」，故语义收窄为：
         // * 队首自身仍带未解屏障（queued+barrier 的人工/异常中间态）→ 停住；
         // * 本线程存在无回合身份的未决 unknown → 停住（后继消息也不自动发）；
@@ -3617,7 +3617,7 @@ impl CodexControlRouter {
                     return None;
                 }
             };
-            // D23（2026-11-26 复审裁决）：队首自身仍带未解屏障（queued+barrier 的
+            // D24（2026-11-26 复审裁决）：队首自身仍带未解屏障（queued+barrier 的
             // 人工/异常中间态）→ 停在这条上，**不再跳过它**去派后继。旧 P11 的
             // skip 语义已删除；自动接力必须等用户撤回/核对。
             if head.has_compat_barrier {
@@ -3633,10 +3633,10 @@ impl CodexControlRouter {
                 log::info!("codex_control: 队首自动接力被回合结果冻结 reason={reason}");
                 return None;
             }
-            // D23（2026-11-26 复审裁决）：本 Thread 存在**未决 unknown**（无回合
+            // D24（2026-11-26 复审裁决）：本 Thread 存在**未决 unknown**（无回合
             // 身份、保守屏障在册且未经人工解除）→ 自动接力停在这里，不得跳过它去
             // 派后继。该 unknown 不在 queued（永不自动重发），但它证明上一回合可能
-            // 已写出；D23「未知不得继续发送」要求后继也不能自动接力。P6/P11 的
+            // 已写出；D24「未知不得继续发送」要求后继也不能自动接力。P6/P11 的
             // liveness 保持在**手动**动作（新发送/插队/撤回）与**其它 Thread**：
             // 它们不走本闸。用户经既有 force-continue 清屏障后，下一次自然事件
             // （释放/对账/空闲帧）恢复接力。读失败按未决处理（保守零投递）。
@@ -3676,7 +3676,7 @@ impl CodexControlRouter {
 
     /// 队首派发（S2 写出前第二道门：新鲜守卫 → reserve → 设备复核 →【越队授权
     /// 消费】→ compose 恰好一次 → A 路独立任务派发 → 任务内自结算落账）。
-    /// **D23（MASTER-PLAN 2026-11-25）**：自动接力每次只领取**一条** queued 行
+    /// **D24（MASTER-PLAN 2026-11-25）**：自动接力每次只领取**一条** queued 行
     ///（非批次 reserve）——这条动作开启的回合终态前，后继消息保持 queued；旧版
     /// 合发批次只作为历史账本事实保留，不再由本路径产生。
     /// R9.2：派发在独立 tokio 任务内持有至落账，HTTP 等待者断开不影响落账。
@@ -3748,7 +3748,7 @@ impl CodexControlRouter {
         if let Some(reason) = auto_relay_recheck.as_ref().and_then(|check| check()) {
             return HeadOutcome::Busy(reason);
         }
-        // D23：只领取这一条（CAS queued→reserved）——不再 reserve 整批。后继
+        // D24：只领取这一条（CAS queued→reserved）——不再 reserve 整批。后继
         // queued 行必须等本条开启的 Turn 终态后才可能被下一次接力领取。
         match self
             .store
@@ -4019,7 +4019,7 @@ impl CodexControlRouter {
     /// 收尾，见上）→ A 路独立任务派发（串行租约随任务持有到 settle，生产伴随缝再
     /// 共享进 Frame 钩子链）→ 任务内自结算落账。`reservation` = 接管预约证明
     ///（Some 时不得再走通用 reserve/consume；调用方已保证目标一致，此处仍防御
-    /// 绑定）。D23 起本主体不再接受批次正文——每条动作只携带自己的冻结 wire。
+    /// 绑定）。D24 起本主体不再接受批次正文——每条动作只携带自己的冻结 wire。
     #[allow(clippy::too_many_arguments)]
     async fn dispatch_head_reserved(
         &self,
@@ -4072,7 +4072,7 @@ impl CodexControlRouter {
         // 最终 wire 文本：新行在登记时已冻结（`raw_text` 即 wire）；旧行按升级前
         // 语义（恒带签名）在此组装一次。两条路径都把同一份 wire 交给 A 路与
         // `wire_text_hash`，不在多个异步阶段各自重读设置或二次拼接。
-        // D23：本动作只发自己的正文，不读取任何批次拼接文本（旧批次历史仍由
+        // D24：本动作只发自己的正文，不读取任何批次拼接文本（旧批次历史仍由
         // DAO/回执侧 `canonical_batch_action_id`/`batch_wire_text` 只读核对）。
         let wire = match head.signature_applied {
             Some(_) => head.raw_text.clone(),
