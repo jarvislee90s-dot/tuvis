@@ -121,6 +121,8 @@ async function renderPanelWithUnknownReceipt() {
   });
   const input = (await screen.findByTestId("native-input")) as HTMLTextAreaElement;
   fireEvent.change(input, { target: { value: "确认未知探针" } });
+  await waitFor(() => expect(screen.queryByTestId("native-loading")).toBeNull());
+  expect(screen.queryByTestId("native-load-error")).toBeNull();
   fireEvent.click(screen.getByTestId("native-send"));
   await screen.findByTestId("native-receipt-unconfirmed");
   return posts;
@@ -164,6 +166,8 @@ describe("确认终态未知（D2）——发送槽", () => {
     });
     const input = (await screen.findByTestId("native-input")) as HTMLTextAreaElement;
     fireEvent.change(input, { target: { value: "拒绝面探针" } });
+    await waitFor(() => expect(screen.queryByTestId("native-loading")).toBeNull());
+    expect(screen.queryByTestId("native-load-error")).toBeNull();
     fireEvent.click(screen.getByTestId("native-send"));
     await screen.findByTestId("native-receipt-unconfirmed");
     fireEvent.click(screen.getByTestId("native-confirm-unknown"));
@@ -240,6 +244,8 @@ describe("confirmUnknown 读取能力隔离", () => {
     installServer({ readCapabilities: capability }, posts);
     render(<OpenCodeNativePanel sessionId={session} />);
     fireEvent.change(await screen.findByTestId("native-input"), { target: { value: "测试" } });
+    await waitFor(() => expect(screen.queryByTestId("native-loading")).toBeNull());
+    expect(screen.queryByTestId("native-load-error")).toBeNull();
     fireEvent.click(screen.getByTestId("native-send"));
     await screen.findByTestId("native-receipt-unconfirmed");
     expect(screen.queryByTestId("native-confirm-unknown")).toBeNull();

@@ -8009,6 +8009,8 @@ describe("patch5 D-N5-3：死亡代际重选被拒面的常驻重选入口（nat
     routes.view = declinedView(over);
     render(<OpenCodeNativePanel sessionId="sess-1" />);
     await waitFor(() => expect(viewCalls).toBeGreaterThan(0));
+    await waitFor(() => expect(screen.queryByTestId("native-loading")).toBeNull());
+    expect(screen.queryByTestId("native-load-error")).toBeNull();
   }
 
   it("legacy_pending + 路由行在场：入口渲染，文案取 i18n 同源值且无机器串（en 值不混中文）", async () => {
