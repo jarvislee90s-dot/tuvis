@@ -110,7 +110,7 @@ async function sendText() {
 describe("原生附件排除警告", () => {
   it.each([true, false])("上传回执警告=%s 时按需显示且附件仍可发送", async (warning) => {
     render(<OpenCodeNativePanel sessionId={target.session} />);
-    await act(async () => {});
+    await waitFor(() => expect(screen.getByTestId("native-file-input")).toBeEnabled());
     add("attachment.txt");
     await act(async () =>
       PendingXHR.requests[0].succeed(
@@ -131,7 +131,7 @@ describe("原生附件排除警告", () => {
 describe("原生附件按会话和绑定隔离", () => {
   it("A 已完成的附件不随 B 的消息发送", async () => {
     const { rerender } = render(<OpenCodeNativePanel sessionId={target.session} />);
-    await act(async () => {});
+    await waitFor(() => expect(screen.getByTestId("native-file-input")).toBeEnabled());
     add("a.txt");
     await act(async () => PendingXHR.requests[0].succeed("/a/secret.txt"));
     await waitFor(() =>
@@ -145,7 +145,7 @@ describe("原生附件按会话和绑定隔离", () => {
 
   it("A 在途上传的迟到回执不污染 B 或随 B 发送", async () => {
     const { rerender } = render(<OpenCodeNativePanel sessionId={target.session} />);
-    await act(async () => {});
+    await waitFor(() => expect(screen.getByTestId("native-file-input")).toBeEnabled());
     add("a.txt");
     const old = PendingXHR.requests[0];
     switchBinding(rerender);
@@ -158,7 +158,7 @@ describe("原生附件按会话和绑定隔离", () => {
 
   it("移除在途附件时中止上传", async () => {
     render(<OpenCodeNativePanel sessionId={target.session} />);
-    await act(async () => {});
+    await waitFor(() => expect(screen.getByTestId("native-file-input")).toBeEnabled());
     add("a.txt");
     fireEvent.click(screen.getByTestId("native-attachment-remove"));
     expect(PendingXHR.requests[0].aborted).toBe(true);
@@ -166,7 +166,7 @@ describe("原生附件按会话和绑定隔离", () => {
 
   it("切换绑定时中止旧上传", async () => {
     const { rerender } = render(<OpenCodeNativePanel sessionId={target.session} />);
-    await act(async () => {});
+    await waitFor(() => expect(screen.getByTestId("native-file-input")).toBeEnabled());
     add("a.txt");
     switchBinding(rerender);
     await act(async () => {});
@@ -175,7 +175,7 @@ describe("原生附件按会话和绑定隔离", () => {
 
   it("切换会话时中止旧上传", async () => {
     const { rerender } = render(<OpenCodeNativePanel sessionId={target.session} />);
-    await act(async () => {});
+    await waitFor(() => expect(screen.getByTestId("native-file-input")).toBeEnabled());
     add("a.txt");
     target.session = "session-b";
     target.binding = "binding-b";
@@ -186,7 +186,7 @@ describe("原生附件按会话和绑定隔离", () => {
 
   it("卸载面板时中止在途上传", async () => {
     const { unmount } = render(<OpenCodeNativePanel sessionId={target.session} />);
-    await act(async () => {});
+    await waitFor(() => expect(screen.getByTestId("native-file-input")).toBeEnabled());
     add("a.txt");
     unmount();
     expect(PendingXHR.requests[0].aborted).toBe(true);
@@ -194,7 +194,7 @@ describe("原生附件按会话和绑定隔离", () => {
 
   it("移除在途上传释放预算前必须中止它，避免旧上传绕过总预算", async () => {
     render(<OpenCodeNativePanel sessionId={target.session} />);
-    await act(async () => {});
+    await waitFor(() => expect(screen.getByTestId("native-file-input")).toBeEnabled());
     add("old.bin", 5 * 1024 * 1024);
     const old = PendingXHR.requests[0];
     fireEvent.click(screen.getByTestId("native-attachment-remove"));

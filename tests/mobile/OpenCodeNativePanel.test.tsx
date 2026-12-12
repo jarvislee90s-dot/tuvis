@@ -951,6 +951,7 @@ describe("OpenCodeNativePanel：原生路由的发送/核对/队列", () => {
     const input = await renderNative();
     routes.attachHang = true;
 
+    await waitFor(() => expect(screen.getByTestId("native-file-input")).toBeEnabled());
     fireEvent.change(screen.getByTestId("native-file-input"), {
       target: { files: [new File(["abc"], "a.txt", { type: "text/plain" })] },
     });
@@ -986,6 +987,7 @@ describe("OpenCodeNativePanel：原生路由的发送/核对/队列", () => {
     expect(screen.queryByTestId("native-attachment-limit")).toBeNull();
 
     const tooBig = new File([new Uint8Array(NATIVE_ATTACHMENT_MAX_BYTES + 1)], "big.bin");
+    await waitFor(() => expect(screen.getByTestId("native-file-input")).toBeEnabled());
     fireEvent.change(screen.getByTestId("native-file-input"), { target: { files: [tooBig] } });
 
     const chip = await screen.findByTestId("native-attachment");
@@ -1005,6 +1007,7 @@ describe("OpenCodeNativePanel：原生路由的发送/核对/队列", () => {
       size: NATIVE_ATTACHMENT_MAX_BYTES,
     };
     const exact = new File([new Uint8Array(NATIVE_ATTACHMENT_MAX_BYTES)], "five.bin");
+    await waitFor(() => expect(screen.getByTestId("native-file-input")).toBeEnabled());
     fireEvent.change(screen.getByTestId("native-file-input"), { target: { files: [exact] } });
 
     await waitFor(() =>
@@ -1069,12 +1072,14 @@ describe("OpenCodeNativePanel：原生路由的发送/核对/队列", () => {
       const input = await renderNative();
       // 先放一个成功附件：移除失败项后，剩余附件仍应随发送提交
       routes.attach = { path: goodPath, size: 1 };
+      await waitFor(() => expect(screen.getByTestId("native-file-input")).toBeEnabled());
       fireEvent.change(screen.getByTestId("native-file-input"), {
         target: { files: [new File(["ok"], "good.txt", { type: "text/plain" })] },
       });
       await waitFor(() => expect(attachmentChip("good.txt").dataset.status).toBe("ready"));
 
       scenario.arrange();
+      await waitFor(() => expect(screen.getByTestId("native-file-input")).toBeEnabled());
       fireEvent.change(screen.getByTestId("native-file-input"), {
         target: { files: [new File(["bad"], "broken.txt", { type: "text/plain" })] },
       });
@@ -1115,6 +1120,7 @@ describe("OpenCodeNativePanel：原生路由的发送/核对/队列", () => {
   it("纯附件：正文为空也可发送，text 为空且附件路径保留", async () => {
     await renderNative();
     routes.attachHang = true;
+    await waitFor(() => expect(screen.getByTestId("native-file-input")).toBeEnabled());
     fireEvent.change(screen.getByTestId("native-file-input"), {
       target: { files: [new File(["only"], "only.txt", { type: "text/plain" })] },
     });
@@ -1272,6 +1278,7 @@ describe("OpenCodeNativePanel：原生路由的发送/核对/队列", () => {
       { length: count },
       (_, i) => new File([new Uint8Array(size)], i + ".bin")
     );
+    await waitFor(() => expect(screen.getByTestId("native-file-input")).toBeEnabled());
     fireEvent.change(screen.getByTestId("native-file-input"), { target: { files } });
     await waitFor(() => expect(screen.getAllByTestId("native-attachment")).toHaveLength(count));
     expect(uploadStarts).toBe(uploads);
@@ -1402,6 +1409,7 @@ describe("OpenCodeNativePanel：原生路由的发送/核对/队列", () => {
     const input = await renderNative();
     routes.attach = { path: "/Users/me/proj/.tuvis-attachments/sess-1/a.txt", size: 1 };
     routes.actionReject = true; // 网络层异常 → 结果未知 + 锚
+    await waitFor(() => expect(screen.getByTestId("native-file-input")).toBeEnabled());
     fireEvent.change(screen.getByTestId("native-file-input"), {
       target: { files: [new File(["x"], "a.txt")] },
     });
@@ -3275,6 +3283,7 @@ describe("SessionDetail × 原生路由：不挂旧写控件，也不打旧链�
       );
       const input = await screen.findByTestId("native-input");
       fireEvent.change(input, { target: { value: "尚未提交" } });
+      await waitFor(() => expect(screen.getByTestId("native-file-input")).toBeEnabled());
       fireEvent.change(screen.getByTestId("native-file-input"), {
         target: { files: [new File(["x"], "draft.txt")] },
       });
@@ -4584,6 +4593,7 @@ describe("OpenCodeNativePanel：原生附件回显（R5c）", () => {
   it("native_attachment_roundtrip_remains_visible_after_refresh", async () => {
     const input = await renderNative();
     routes.attach = { path: sentPath, size: 5 };
+    await waitFor(() => expect(screen.getByTestId("native-file-input")).toBeEnabled());
     fireEvent.change(screen.getByTestId("native-file-input"), {
       target: { files: [new File(["hello"], "中文 space 报告.txt", { type: "text/plain" })] },
     });
@@ -4736,6 +4746,7 @@ describe("T5 预算与纯附件", () => {
     { count: 4, size: NATIVE_ATTACHMENT_MAX_BYTES },
   ])("预算恰好边界可发送 $count/$size", async ({ count, size }) => {
     const input = await renderNative();
+    await waitFor(() => expect(screen.getByTestId("native-file-input")).toBeEnabled());
     fireEvent.change(screen.getByTestId("native-file-input"), {
       target: {
         files: Array.from(
@@ -4763,6 +4774,7 @@ describe("T5 预算与纯附件", () => {
   it("发送中新增附件保留，已确认附件释放预算", async () => {
     const input = await renderNative();
     fireEvent.change(input, { target: { value: "第一条" } });
+    await waitFor(() => expect(screen.getByTestId("native-file-input")).toBeEnabled());
     fireEvent.change(screen.getByTestId("native-file-input"), {
       target: { files: [new File(["a"], "first.txt")] },
     });
@@ -4770,6 +4782,7 @@ describe("T5 预算与纯附件", () => {
     routes.actionHang = true;
     fireEvent.click(screen.getByTestId("native-send"));
     await waitFor(() => expect(actionBodies).toHaveLength(1));
+    await waitFor(() => expect(screen.getByTestId("native-file-input")).toBeEnabled());
     fireEvent.change(screen.getByTestId("native-file-input"), {
       target: { files: [new File(["b"], "second.txt")] },
     });
@@ -5595,6 +5608,7 @@ describe("跨绑定的迟到动作回执", () => {
       const state = await setupLateAction();
       try {
         routes.attach = { path: "/tmp/mock-a.txt", size: 1 };
+        await waitFor(() => expect(screen.getByTestId("native-file-input")).toBeEnabled());
         fireEvent.change(screen.getByTestId("native-file-input"), {
           target: { files: [new File(["a"], "a.txt")] },
         });
@@ -5608,6 +5622,7 @@ describe("跨绑定的迟到动作回执", () => {
         await state.switchToB();
         fireEvent.change(input, { target: { value: "B 的草稿" } });
         routes.attach = { path: "/tmp/mock-b.txt", size: 1 };
+        await waitFor(() => expect(screen.getByTestId("native-file-input")).toBeEnabled());
         fireEvent.change(screen.getByTestId("native-file-input"), {
           target: { files: [new File(["b"], "b.txt")] },
         });
@@ -8654,6 +8669,7 @@ describe("聊天页复审回归", () => {
       const input = await renderNative();
       routes.attach = { path: "/Users/me/proj/.tuvis-attachments/sess-1/a.txt", size: 1 };
       routes.actionReject = true;
+      await waitFor(() => expect(screen.getByTestId("native-file-input")).toBeEnabled());
       fireEvent.change(screen.getByTestId("native-file-input"), {
         target: { files: [new File(["x"], "a.txt")] },
       });

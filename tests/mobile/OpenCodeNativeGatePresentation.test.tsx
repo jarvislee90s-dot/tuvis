@@ -439,11 +439,12 @@ describe("上传口过门 = 提前失败：门拒绝原因如实呈现", () => {
     vi.stubGlobal("XMLHttpRequest", GateRefusedXHR as unknown as typeof XMLHttpRequest);
     render(<OpenCodeNativePanel sessionId={sessionId} />);
     await screen.findByTestId("native-input");
+    await waitFor(() => expect(screen.getByTestId("native-file-input")).toBeEnabled());
     fireEvent.change(screen.getByTestId("native-file-input"), {
       target: { files: [new File(["x"], "gate.txt")] },
     });
     const chip = await screen.findByTestId("native-attachment");
-    expect(chip).toHaveAttribute("data-status", "failed");
+    await waitFor(() => expect(chip).toHaveAttribute("data-status", "failed"));
     const error = screen.getByTestId("native-attachment-error");
     expect(error.textContent).toContain(t("mobile.openCodeNative.errors.gateNoAck"));
     // 上传被阻 = 提前失败：整次发送保持阻断，机器串不上屏，门原因只出现一次

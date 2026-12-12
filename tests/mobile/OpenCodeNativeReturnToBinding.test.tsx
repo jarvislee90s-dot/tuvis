@@ -264,6 +264,7 @@ describe("returning to an OpenCode binding", () => {
     "consumes the submitted A attachment but preserves later text when send returns %s after A → B → A",
     async (outcome) => {
       const state = await setup();
+      await waitFor(() => expect(screen.getByTestId("native-file-input")).toBeEnabled());
       fireEvent.change(screen.getByTestId("native-file-input"), {
         target: { files: [new File(["a"], "old.txt")] },
       });

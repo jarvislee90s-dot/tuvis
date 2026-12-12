@@ -358,6 +358,36 @@ async fn send_to_other_tools_session_is_tool_mismatch_and_writes_nothing() {
     assert_eq!(total, 0, "错工具发送不得在任一队列留行");
 }
 
+/// 支持终端的主机经真实发送入口排队。Linux 先证实平台拒绝且无写入，
+/// 再用同一 DAO 构造已有队列，列表与撤回仍全程走受保护的 HTTP 路由。
+async fn enqueue_for_scope_test(h: &Harness, app: &Router, tool: &str, text: &str) -> i64 {
+    let body = serde_json::json!({
+        "sessionId": SHARED_SID,
+        "text": text,
+        "expectedHostId": HOST_ID,
+        "agentType": tool,
+        "queueOnly": true,
+    })
+    .to_string();
+    let (status, response) = call(app, req("POST", "/m/api/v1/session-send", Some(&body))).await;
+    let receipt: serde_json::Value = serde_json::from_str(&response).expect("合法 JSON");
+    if cfg!(any(windows, target_os = "macos")) {
+        assert_eq!(status, 200, "{tool} 入队失败：{response}");
+        return receipt["itemId"].as_i64().expect("queued 必须带 itemId");
+    }
+    assert_eq!(status, 403, "{response}");
+    assert_eq!(receipt["reasonCode"], "platform");
+    assert!(h.injector.calls().is_empty());
+    h.state.store.with(|conn| {
+        use multi_agents_manager_lib::database::dao::inject_queue;
+        assert!(inject_queue::visible_for_session_tool_conn(conn, SHARED_SID, tool).is_empty());
+        let id =
+            inject_queue::enqueue_conn(conn, SHARED_SID, tool, DEVICE_ID, "c04-scoped", text, 1000);
+        assert!(id > 0);
+        id
+    })
+}
+
 /// 同 id 双工具并存、交换枚举顺序：列表按工具隔离，**两个方向都不混列**。
 #[tokio::test]
 async fn queue_list_isolates_same_session_id_across_tools_in_both_orders() {
@@ -377,17 +407,7 @@ async fn queue_list_isolates_same_session_id_across_tools_in_both_orders() {
 
         // 分别向两个工具各入队一条（模拟两端各自的发送）。
         for (tool, text) in [("claude", "claude 的消息"), ("codex", "codex 的消息")] {
-            let body = serde_json::json!({
-                "sessionId": SHARED_SID,
-                "text": text,
-                "expectedHostId": HOST_ID,
-                "agentType": tool,
-                "queueOnly": true,
-            })
-            .to_string();
-            let (status, response) =
-                call(&app, req("POST", "/m/api/v1/session-send", Some(&body))).await;
-            assert_eq!(status, 200, "{tool} 入队失败：{response}");
+            enqueue_for_scope_test(&h, &app, tool, text).await;
         }
 
         for (tool, own, forbidden) in [
@@ -433,18 +453,7 @@ async fn retract_with_wrong_tool_cannot_touch_other_tools_row() {
     let app = router(h.state.clone());
 
     // codex 侧入队一条，取到它的 itemId。
-    let send = serde_json::json!({
-        "sessionId": SHARED_SID,
-        "text": "codex 独占的行",
-        "expectedHostId": HOST_ID,
-        "agentType": "codex",
-        "queueOnly": true,
-    })
-    .to_string();
-    let (status, response) = call(&app, req("POST", "/m/api/v1/session-send", Some(&send))).await;
-    assert_eq!(status, 200, "{response}");
-    let receipt: serde_json::Value = serde_json::from_str(&response).expect("合法 JSON");
-    let item_id = receipt["itemId"].as_i64().expect("queued 必须带 itemId");
+    let item_id = enqueue_for_scope_test(&h, &app, "codex", "codex 独占的行").await;
 
     // 用 claude 的身份撤回 codex 的行 → 404（归属不含该行）。
     let retract = serde_json::json!({
