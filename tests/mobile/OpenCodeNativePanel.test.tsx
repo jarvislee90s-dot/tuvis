@@ -685,6 +685,12 @@ function attachmentChip(name: string): HTMLElement {
   return chip;
 }
 
+/** 输入框可先于绑定信息挂载，涉及写操作的测试要等首个视图就绪。 */
+async function waitForNativeView() {
+  await waitFor(() => expect(screen.queryByTestId("native-loading")).toBeNull());
+  expect(screen.queryByTestId("native-load-error")).toBeNull();
+}
+
 /** 等原生面板就绪（send-info → 面板 → 首次 view 读取） */
 async function renderNative(viewOver: Partial<PublicNativeView> = {}) {
   installFetch();
@@ -693,6 +699,7 @@ async function renderNative(viewOver: Partial<PublicNativeView> = {}) {
   render(<MessageComposer session={{ id: "sess-1" }} />);
   const input = (await screen.findByTestId("native-input")) as HTMLTextAreaElement;
   await waitFor(() => expect(viewCalls).toBeGreaterThan(0));
+  await waitForNativeView();
   return input;
 }
 
@@ -716,6 +723,7 @@ async function renderWithView(view: PublicNativeView) {
   render(<MessageComposer session={{ id: view.sessionId }} />);
   const input = (await screen.findByTestId("native-input")) as HTMLTextAreaElement;
   await waitFor(() => expect(viewCalls).toBeGreaterThan(0));
+  await waitForNativeView();
   return input;
 }
 
@@ -4285,15 +4293,16 @@ describe("评审 Blocker 2：强制交回的二次确认", () => {
     const onRouteChanged = vi.fn();
     render(<OpenCodeNativePanel sessionId="sess-1" onRouteChanged={onRouteChanged} />);
     await screen.findByTestId("native-input");
+    await waitForNativeView();
     fireEvent.click(screen.getByTestId("native-return-legacy"));
     await screen.findByTestId("native-return-error");
+    expect(returnBodies).toHaveLength(1);
     expect(JSON.parse(returnBodies[0])).toEqual({
       sessionId: "sess-1",
       bindingToken: "bind_1",
       routeVersion: 1,
     });
     expect(screen.queryByTestId("native-force-offer")).toBeNull();
-    expect(returnBodies).toHaveLength(1);
     expect(onRouteChanged).not.toHaveBeenCalled();
   });
 
@@ -4315,6 +4324,7 @@ describe("评审 Blocker 2：强制交回的二次确认", () => {
     await screen.findByTestId("opencode-native-panel");
 
     await waitFor(() => expect(screen.getByTestId("native-return-legacy")).toBeEnabled());
+    await waitForNativeView();
     fireEvent.click(screen.getByTestId("native-return-legacy"));
     await waitFor(() => expect(returnBodies).toHaveLength(1));
     // 第一次**不带** force（不得静默强推）
@@ -7340,8 +7350,7 @@ describe("M2 连接详情的重连宣称限定适用场景", () => {
     render(<OpenCodeNativePanel sessionId="sess-1" allowLegacy={false} />);
     await screen.findByTestId("native-input");
     // 输入框在首个视图返回前就已挂载，等核验结果就绪后再检查诊断区。
-    await waitFor(() => expect(screen.queryByTestId("native-loading")).toBeNull());
-    expect(screen.queryByTestId("native-load-error")).toBeNull();
+    await waitForNativeView();
     expect(screen.queryByTestId("native-connection-details")).toBeNull();
     expect(screen.queryByTestId("native-route-notice")).toBeNull();
     // 「必须重连归属才成立」的矛盾宣称不再出现
@@ -7531,6 +7540,7 @@ describe("只读能力变化的展示隔离", () => {
     routes.actionBody = { error: "OC_BINDING_STALE", reasonCode: "OC_BINDING_STALE" };
     render(<OpenCodeNativePanel sessionId="sess-1" />);
     fireEvent.change(await screen.findByTestId("native-input"), { target: { value: "测试消息" } });
+    await waitForNativeView();
     fireEvent.click(screen.getByTestId("native-send"));
     await screen.findByTestId("native-receipt-rejected");
     expect(screen.queryByTestId("native-reselect-owned-button")).toBeNull();
@@ -8009,8 +8019,7 @@ describe("patch5 D-N5-3：死亡代际重选被拒面的常驻重选入口（nat
     routes.view = declinedView(over);
     render(<OpenCodeNativePanel sessionId="sess-1" />);
     await waitFor(() => expect(viewCalls).toBeGreaterThan(0));
-    await waitFor(() => expect(screen.queryByTestId("native-loading")).toBeNull());
-    expect(screen.queryByTestId("native-load-error")).toBeNull();
+    await waitForNativeView();
   }
 
   it("legacy_pending + 路由行在场：入口渲染，文案取 i18n 同源值且无机器串（en 值不混中文）", async () => {
