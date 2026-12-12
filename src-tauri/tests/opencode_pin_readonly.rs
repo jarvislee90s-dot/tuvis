@@ -1339,9 +1339,20 @@ async fn readonly_unproven_attachment_upload_rejects_without_changing_project() 
 }
 
 async fn attachment_request(f: &Fixture, query: &str, binding: Option<&str>) -> (u16, String) {
+    attachment_request_for(f, "opencode", query, binding).await
+}
+
+async fn attachment_request_for(
+    f: &Fixture,
+    tool: &str,
+    query: &str,
+    binding: Option<&str>,
+) -> (u16, String) {
     let mut request = axum::http::Request::builder()
         .method("POST")
-        .uri(format!("/m/api/v1/session-attachment?expected_host_id=fixture-host&agent_type=opencode&{query}"))
+        .uri(format!(
+            "/m/api/v1/session-attachment?expected_host_id=fixture-host&agent_type={tool}&{query}"
+        ))
         .header("cookie", COOKIE);
     if let Some(token) = binding {
         request = request.header("x-opencode-expected-binding", token);
@@ -1471,7 +1482,8 @@ async fn attachment_legacy_compatible_without_active_route_rejects_without_write
 async fn attachment_other_tool_upload_remains_available_under_native_only() {
     let f = Fixture::new(Switch::On, |dir| vec![codex_session("ses-1", dir)]).await;
     f.state.store.with(|conn| conn.execute("UPDATE settings SET value='native_only' WHERE key='remote.opencode_interaction_policy'", []).unwrap());
-    let (status, body) = attachment_request(&f, "session_id=ses-1&name=sample.txt", None).await;
+    let (status, body) =
+        attachment_request_for(&f, "codex", "session_id=ses-1&name=sample.txt", None).await;
     assert_eq!(status, 200, "其他工具不受 OpenCode 策略影响：{body}");
     assert_eq!(
         std::fs::read(f.dir.join(".tuvis-attachments/ses-1/sample.txt")).unwrap(),

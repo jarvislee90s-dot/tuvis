@@ -1103,7 +1103,7 @@ async fn body_of(resp: axum::http::Response<axum::body::Body>) -> String {
     .expect("utf8")
 }
 
-async fn upload(f: &Fixture, token: Option<&str>) -> (u16, String) {
+async fn upload(f: &Fixture, tool: &str, token: Option<&str>) -> (u16, String) {
     let route = if token.is_some() {
         "&interaction_route=opencode_native"
     } else {
@@ -1112,7 +1112,7 @@ async fn upload(f: &Fixture, token: Option<&str>) -> (u16, String) {
     let mut request = axum::http::Request::builder()
         .method("POST")
         .uri(format!(
-            "/m/api/v1/session-attachment?expected_host_id=fixture-host&agent_type=opencode&session_id=ses-1&name=sample.txt{route}"
+            "/m/api/v1/session-attachment?expected_host_id=fixture-host&agent_type={tool}&session_id=ses-1&name=sample.txt{route}"
         ))
         .header("cookie", COOKIE);
     if let Some(token) = token {
@@ -1179,7 +1179,7 @@ async fn native_upload_after_scan_change(hidden: bool) {
     } else {
         vec![opencode_session("ses-1", &other)]
     });
-    let (status, body) = upload(&f, Some(&token)).await;
+    let (status, body) = upload(&f, "opencode", Some(&token)).await;
     assert_uploaded_to_a(&f, &other, status, &body, "opencode");
     assert_eq!(
         std::fs::read(other.join(".git/info/exclude")).unwrap(),
@@ -1205,7 +1205,7 @@ async fn native_upload_preserves_trailing_space_in_original_directory() {
     assert_eq!(status, 200, "先选中可信注入的 A: {view}");
     assert_eq!(view["route"], "opencode_native");
     let token = view["bindingToken"].as_str().unwrap();
-    let (status, body) = upload(&f, Some(token)).await;
+    let (status, body) = upload(&f, "opencode", Some(token)).await;
     assert_uploaded_to_a(&f, &other, status, &body, "opencode");
 }
 
@@ -1237,7 +1237,7 @@ async fn shared_upload_adds_missing_git_exclude(agent: AgentType, tool: &str) {
         _ => AgentType::Codex,
     };
     *f.scan_override.lock().unwrap() = Some(vec![session]);
-    let (status, body) = upload(&f, None).await;
+    let (status, body) = upload(&f, tool, None).await;
     assert_eq!(status, 200, "{tool} 共享上传应成功: {body}");
     assert_eq!(
         std::fs::read(project.join(".tuvis-attachments/ses-1/sample.txt")).unwrap(),
