@@ -420,7 +420,8 @@ describe("ArchiveWorkspace：列表状态与阅读位置", () => {
 
   it("宽屏：列表与详情并排共存，选择记录不丢列表筛选与滚动", async () => {
     renderWorkspace(2);
-    const listPane = (await screen.findByTestId("archive-list-pane")) as HTMLElement;
+    await screen.findByTestId("archive-card-dead-1");
+    const listPane = screen.getByTestId("archive-list-pane") as HTMLElement;
     const detailPane = screen.getByTestId("archive-detail-pane") as HTMLElement;
     expect(screen.getByTestId("archive-workspace").getAttribute("data-mode")).toBe("wide");
     expect(listPane.hidden).toBe(false);

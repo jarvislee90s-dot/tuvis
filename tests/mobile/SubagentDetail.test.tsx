@@ -433,7 +433,8 @@ describe("SubagentDetail（实时预览对话框）", () => {
         const items = within(screen.getByTestId("subagent-messages")).getAllByRole("listitem");
         expect(items).toHaveLength(1001);
         for (let i = 0; i < TOTAL; i += 1) {
-          expect(screen.getByTestId(`subagent-msg-${i}`).textContent).toContain(`记录 ${i}`);
+          expect(items[i].dataset.testid).toBe(`subagent-msg-${i}`);
+          expect(items[i].textContent).toContain(`记录 ${i}`);
         }
         // 游标逐请求透传：首页不带 before，此后沿响应游标推进
         expect(requestedBefores()).toEqual([null, "801", "601", "401", "201", "1"]);

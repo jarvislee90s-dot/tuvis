@@ -7339,6 +7339,9 @@ describe("M2 连接详情的重连宣称限定适用场景", () => {
     });
     render(<OpenCodeNativePanel sessionId="sess-1" allowLegacy={false} />);
     await screen.findByTestId("native-input");
+    // 输入框在首个视图返回前就已挂载，等核验结果就绪后再检查诊断区。
+    await waitFor(() => expect(screen.queryByTestId("native-loading")).toBeNull());
+    expect(screen.queryByTestId("native-load-error")).toBeNull();
     expect(screen.queryByTestId("native-connection-details")).toBeNull();
     expect(screen.queryByTestId("native-route-notice")).toBeNull();
     // 「必须重连归属才成立」的矛盾宣称不再出现
