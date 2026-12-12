@@ -15063,10 +15063,8 @@ async fn f4_revoke_after_upper_check_must_block_first_write_at_writer() {
     drop(sse);
 }
 
-/// F4 红轮②：兼容许可在 ensure 前捕获——排队期间关闭自动适配，写出边界不重读
-/// 活门 → 兼容连接（caps.send=true）把尚未写出的普通消息发出。定序：
-/// 未知 build fixture（兼容档已连接）→ 新消息入队（busy 冻结）→ 关闭开关 →
-/// settle 放行 → 断言零帧。红轮：compat 值在 send_text 入口取过、写出时用旧值。
+/// F4②：先建立空闲兼容连接，让直发从已知空闲的快照开始。
+/// 等直发到达写守卫后再关闭自动适配，验证已取得的兼容许可不能绕过活门。
 #[tokio::test]
 async fn f4_auto_adapt_off_must_reread_live_gate_at_write_boundary() {
     let mut f = fixture_unknown_build(vec![codex_app_session(THREAD)]);
@@ -15080,8 +15078,15 @@ async fn f4_auto_adapt_off_must_reread_live_gate_at_write_boundary() {
         })));
     let mut peer = f.peer.take().unwrap();
 
-    // 直发（缺省开、未连接）：HTTP 静态门放行（Unverified+auto=true）→ 直发
-    // 路径 ensure 建连挂在 initialize 帧上。
+    let (_sse, _) = tokio::time::timeout(
+        Duration::from_secs(15),
+        sse_hold_ensure(&f, &mut peer, THREAD, vec![], "idle"),
+    )
+    .await
+    .expect("空闲兼容连接建连超时");
+    let adapter = &f.state.codex_control.adapter;
+    let gate = Arc::new(tokio::sync::Notify::new());
+    adapter.set_write_guard_gate(Some(gate.clone()));
     let app = f.app.clone();
     let send_task = tokio::spawn(async move {
         app.oneshot(req(
@@ -15093,11 +15098,13 @@ async fn f4_auto_adapt_off_must_reread_live_gate_at_write_boundary() {
         .await
         .unwrap()
     });
-    let init = recv_within(&mut peer, 15).await;
-    assert_eq!(init["method"], "initialize");
-
-    // —— 在途窗口：关闭自动适配——此后兼容档连接即使装上（caps.send=true），
-    // 也不得再写出普通消息（旧实现：能力检查被兼容档 caps.send 绕过 → 帧照发）——
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while !adapter.write_guard_gate_reached() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("直发未到达写边界守卫");
     f.state.store.with(|c| {
         c.execute(
             "INSERT OR REPLACE INTO settings (key, value) VALUES ('remote.codex_auto_adapt', 'false')",
@@ -15106,41 +15113,8 @@ async fn f4_auto_adapt_off_must_reread_live_gate_at_write_boundary() {
         .unwrap();
     });
 
-    // 放行握手（兼容档装上）→ send_text 继续 → 写出边界守卫重读活门 → 拒绝。
-    peer.send(&serde_json::json!({
-        "type": "response", "requestId": init["requestId"],
-        "resultType": "success", "method": "initialize",
-        "handledByClientId": "owner-1", "result": { "clientId": "owner-1" }
-    }))
-    .await;
-    let disc = recv_within(&mut peer, 10).await;
-    assert_eq!(disc["method"], "thread-owner-discovery");
-    peer.send(&discovery_response(
-        disc["requestId"].as_str().unwrap(),
-        "owner-1",
-    ))
-    .await;
-    let follow = recv_within(&mut peer, 10).await;
-    assert_eq!(follow["method"], "thread-stream-following-changed");
-    peer.send(&serde_json::json!({
-        "type": "broadcast", "method": "thread-stream-state-changed", "version": 11,
-        "sourceClientId": "owner-1",
-        "params": {
-            "conversationId": THREAD, "hostId": "local",
-            "change": {
-                "type": "snapshot", "revision": 7,
-                "conversationState": {
-                    "turns": [], "requests": [],
-                    "threadRuntimeStatus": { "type": "idle" },
-                    "turnHistory": codex_fixture::canonical_turn_history(serde_json::json!({
-                            "t1": { "id": "t1", "type": "turn", "status": "completed", "items": ["u1"] },
-                            "u1": { "id": "u1", "type": "user_message", "text": "seed", "ts": 1 }
-                        }), serde_json::json!([{ "entries": ["t1"] }]))
-                }
-            }
-        }
-    }))
-    .await;
+    adapter.set_write_guard_gate(None);
+    gate.notify_one();
     let body_str = match tokio::time::timeout(Duration::from_secs(15), send_task).await {
         Ok(v) => body_string(v.unwrap()).await,
         Err(_) => {
