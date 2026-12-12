@@ -73,7 +73,8 @@ describe("C04 历史单删：必须带用户确认的原记录版本", () => {
     );
 
     await expect(
-      deleteArchivedSession(SESSION_ID, HOST, {
+      deleteArchivedSession(SESSION_ID, {
+        expectedHostId: HOST,
         agentType: "codex",
         projectPath: "/tmp/c04-version",
         lastSeenAt: SEEN,
@@ -99,7 +100,9 @@ describe("C04 历史单删：必须带用户确认的原记录版本", () => {
       { agentType: "codex", lastSeenAt: "" },
       { agentType: "codex", lastSeenAt: "   " },
     ]) {
-      await expect(deleteArchivedSession(SESSION_ID, HOST, identity)).rejects.toMatchObject({
+      await expect(
+        deleteArchivedSession(SESSION_ID, { expectedHostId: HOST, ...identity })
+      ).rejects.toMatchObject({
         status: 400,
         message: "version_required",
       });
@@ -118,7 +121,7 @@ describe("C04 历史单删：必须带用户确认的原记录版本", () => {
     );
 
     await expect(
-      deleteArchivedSession(undefined, HOST, { agentType: "all", lastSeenAt: SEEN })
+      deleteArchivedSession(undefined, { expectedHostId: HOST, agentType: "all", lastSeenAt: SEEN })
     ).resolves.toBe(3);
 
     expect(calls).toHaveLength(1);

@@ -196,10 +196,9 @@ async fn batch_post_with_old_db_row_after_restart_sends_no_key() {
     assert!(fake.recorded_keys().is_empty() && fake.recorded().is_empty());
 }
 
-/// **真实 OpenCode SQLite 全链**：GET 用真实原生 pending 证据签锚 → POST 走批量发键 →
-/// 把同一 part 置为终态 → 再次 POST 零发键（anchor 不再签发 / 严格原生判据拒绝）。
+/// OpenCode 的旧问答入口必须拒绝。另用真实 SQLite 证据验证执行器与换卷失效。
 #[tokio::test]
-async fn opencode_real_sqlite_get_anchor_post_keys_then_terminal_zero_write() {
+async fn opencode_real_sqlite_native_only_and_executor_rechecks_event() {
     const SID: &str = "oc-real-flow";
     // 与 opencode 真实方言夹具同题同选项（问答屏解析需对位）
     let payload = r#"{"questions":[{"header":"Colors","question":"Which colors do you like? (Select all that apply)","multiSelect":true,"options":[{"label":"Red"},{"label":"Green"},{"label":"Blue"}]}]}"#;
@@ -272,21 +271,24 @@ async fn opencode_real_sqlite_get_anchor_post_keys_then_terminal_zero_write() {
         ))
         .await
         .unwrap();
-    let info: serde_json::Value = serde_json::from_str(&body_string(get).await).unwrap();
-    let anchor = info["questionnaireAnchor"]
-        .as_str()
-        .expect("真实原生 pending 必须签锚")
-        .to_string();
-    assert_eq!(info["batchSupported"], true, "{info}");
-
-    // 批量 POST：发键（fake 终端按脚本推屏）
-    let body = serde_json::json!({
+    assert_eq!(get.status(), 409);
+    assert!(body_string(get).await.contains("OC_LEGACY_DISABLED"));
+    let questions = crate::inject::question::parse_questions(payload).unwrap();
+    let evidence = || crate::remote::content::native_pending_question_evidence("opencode", SID, 40);
+    let instance = evidence().expect("真实 pending 必须提供原生事件身份");
+    assert_eq!(instance, "opencode:part:prt_flow");
+    let anchor_for = |id: &str| {
+        crate::remote::api::questionnaire_anchor_for_test(&questions, "opencode", SID, id)
+    };
+    let anchor = anchor_for(&instance);
+    let mut body = serde_json::json!({
         "sessionId": SID, "questionId": anchor, "questionnaireAnchor": anchor,
         "answers": [{"questionIndex": 0, "selectedIndices": [1]}]
-    })
-    .to_string();
+    });
+    let request = serde_json::from_value(body.clone()).unwrap();
+    body["agentType"] = serde_json::json!("opencode");
+    let body = body.to_string();
     let post = app
-        .clone()
         .oneshot(req(
             "POST",
             "/m/api/v1/session-question/submit-batch",
@@ -295,15 +297,37 @@ async fn opencode_real_sqlite_get_anchor_post_keys_then_terminal_zero_write() {
         ))
         .await
         .unwrap();
-    let result: serde_json::Value = serde_json::from_str(&body_string(post).await).unwrap();
-    // 端到端：同一端点 + 同一真实 SQLite 原生证据，必须**实际观测到发键**
-    // （键序中途因屏幕方言停住不算安全失败，但至少已发出选择键）。
+    assert_eq!(post.status(), 409);
+    assert!(body_string(post).await.contains("OC_LEGACY_DISABLED"));
+    assert!(fake.recorded_keys().is_empty() && fake.recorded().is_empty());
+
+    // 只在测试中直接调用执行器。旧 HTTP 入口不能因原生证据有效而绕过策略。
+    crate::monitor::hooks::seed_generation_proof("opencode", SID, "scan", &instance);
+    let execute = || {
+        crate::inject::question::execute_batch_submit(
+            &state,
+            "opencode",
+            271,
+            &request,
+            &anchor,
+            &questions,
+            (
+                &instance,
+                std::time::Instant::now() + std::time::Duration::from_secs(4),
+                &std::sync::atomic::AtomicUsize::new(0),
+                std::sync::Arc::new(crate::inject::question::BatchWriteLedger::default()),
+            ),
+            temp.path(),
+            "scan",
+        )
+    };
+    let result = execute();
     assert!(
         !fake.recorded_keys().is_empty(),
-        "GET 签锚 → POST 必须实际发键: {result}"
+        "同实例应执行选择键：{result:?}"
     );
-    assert_ne!(result["reasonCode"], "generation_unproven", "{result}");
-
+    let keys_before = fake.recorded_keys().len();
+    let texts_before = fake.recorded().len();
     // 终态：同一 part → completed
     db.execute(
         "UPDATE session_message SET data = ?1 WHERE session_id = ?2",
@@ -316,68 +340,22 @@ async fn opencode_real_sqlite_get_anchor_post_keys_then_terminal_zero_write() {
         None,
         "终态必须只读"
     );
-    // 终态后再次 POST：零发键（generation_unproven / anchor_unverifiable）
-    let keys_before = fake.recorded_keys().len();
-    let post2 = app
-        .clone()
-        .oneshot(req(
-            "POST",
-            "/m/api/v1/session-question/submit-batch",
-            Some("mam_device=mm"),
-            Some(&body),
-        ))
-        .await
-        .unwrap();
-    let result2: serde_json::Value = serde_json::from_str(&body_string(post2).await).unwrap();
-    assert_eq!(result2["status"], "rejected", "{result2}");
+    let _ = execute();
     assert_eq!(fake.recorded_keys().len(), keys_before, "终态后零发键");
+    assert_eq!(fake.recorded().len(), texts_before, "终态后零文本");
 
-    // ---- **T16 P1：新卷已待答时旧锚不得复用** ----
-    // 同一真实 SQLite 会话里再插入一条**新的待答实例**（同内容同选项，仅 id 不同）；
-    // 新 GET 必须签出不同锚，旧锚 POST 必须 anchor_mismatch 且零新增键/文本。
+    // 同题同选项仅实例 ID 不同，旧锚不可复用。
     db.execute(
         "INSERT INTO session_message (session_id, seq, type, data, time_created) VALUES (?1, 2, 'assistant', ?2, 2)",
         rusqlite::params![SID, assistant("pending").replace("prt_flow", "prt_flow_v2")],
     )
     .unwrap();
-    let get2 = app
-        .clone()
-        .oneshot(req(
-            "GET",
-            "/m/api/v1/session-question?session_id=oc-real-flow",
-            Some("mam_device=mm"),
-            None,
-        ))
-        .await
-        .unwrap();
-    let info2: serde_json::Value = serde_json::from_str(&body_string(get2).await).unwrap();
-    let new_anchor = info2["questionnaireAnchor"]
-        .as_str()
-        .expect("新待答卷必须签锚")
-        .to_string();
-    assert_ne!(
-        new_anchor, anchor,
-        "换卷后锚点必须不同（新旧实例内容相同也要区分）"
-    );
-    let keys_before_stale = fake.recorded_keys().len();
-    let texts_before_stale = fake.recorded().len();
-    let post_stale = app
-        .oneshot(req(
-            "POST",
-            "/m/api/v1/session-question/submit-batch",
-            Some("mam_device=mm"),
-            Some(&body),
-        ))
-        .await
-        .unwrap();
-    let stale: serde_json::Value = serde_json::from_str(&body_string(post_stale).await).unwrap();
-    assert_eq!(stale["status"], "rejected", "{stale}");
-    assert_eq!(
-        stale["reasonCode"], "anchor_mismatch",
-        "新卷待答时旧锚必须 anchor_mismatch：{stale}"
-    );
-    assert_eq!(fake.recorded_keys().len(), keys_before_stale, "旧锚零发键");
-    assert_eq!(fake.recorded().len(), texts_before_stale, "旧锚零文本");
+    let new_instance = evidence().expect("新待答事件必须被解析");
+    assert_eq!(new_instance, "opencode:part:prt_flow_v2");
+    assert_ne!(anchor_for(&new_instance), anchor);
+    let _ = execute();
+    assert_eq!(fake.recorded_keys().len(), keys_before, "旧锚零发键");
+    assert_eq!(fake.recorded().len(), texts_before, "旧锚零文本");
 }
 
 /// **真实 SQLite 多行**：旧已答 → 新待答（事件正序）→ 命中新待答；
@@ -534,7 +512,7 @@ async fn kimi_real_index_and_wire_endpoint_terminal_zero_write() {
 
     // POST：实际发键
     let body = serde_json::json!({
-        "sessionId": SID, "questionId": anchor, "questionnaireAnchor": anchor,
+        "sessionId": SID, "agentType":"kimi", "questionId": anchor, "questionnaireAnchor": anchor,
         "answers": [{"questionIndex": 0, "selectedIndex": 0}]
     })
     .to_string();
@@ -850,9 +828,10 @@ fn production_scan_and_real_send_closure_concurrently_do_not_deadlock() {
         })
     });
     let instance = "opencode:part:concurrent";
-    let evidence_guard = crate::remote::content::with_native_evidence_override(Some(Box::new(
-        move |_tool, _sid, _limit| Some(instance.to_string()),
-    )));
+    let evidence_guard = crate::remote::content::with_native_evidence_override(
+        SID,
+        Box::new(move |_tool, _sid, _limit| Some(instance.to_string())),
+    );
     attach_native_question_display_only(&mut state, SID, payload, instance);
     let questions = crate::inject::question::parse_questions(payload).unwrap();
     let request: crate::inject::question::BatchSubmitRequest = serde_json::from_value(
@@ -915,7 +894,7 @@ fn claude_global_store_real_send_vs_cleanup_failure_lock_points_bounded() {
         let conn = crate::database::connection::DB
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        crate::database::schema::init(&conn);
+        crate::database::schema::init(&conn).unwrap();
         crate::database::dao::question_wait::mark_with_ts(
             &conn,
             "claude",

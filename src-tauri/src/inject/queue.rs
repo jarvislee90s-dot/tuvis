@@ -77,8 +77,57 @@
 //! `flush_one` 全部行为，组合本身仅 10 行取件/落账薄壳。
 
 use crate::database::dao::inject_queue::{self, QueueRow};
+use crate::inject::engine::{InjectAction, WriteEvidence};
 use crate::remote::watcher::TransitionEvent;
 use crate::session::SessionStatus;
+
+/// 本轮 attempt 的持久认领句柄（Task 7a）：结算必须使用**认领时生成的同一
+/// queue_id + token**，不得在结算时重读一个新 token。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum DispatchClaim {
+    /// 未取得任何持久认领（前置检查失败/无待发）。
+    None,
+    /// managed OpenCode：仲裁行 reserved → dispatching。
+    Legacy,
+    /// OpenCode 显式 no_id：inject_queue 行 compat CAS。
+    Compat { token: String },
+}
+
+/// 投递内核的完整产出：结论 + 实际认领 + 整次 attempt 的结构化写入证据。
+#[derive(Clone, Debug)]
+pub(crate) struct FlushAttempt {
+    pub outcome: FlushOutcome,
+    pub claim: DispatchClaim,
+    pub write_evidence: WriteEvidence,
+}
+
+impl FlushAttempt {
+    fn deferred(claim: DispatchClaim) -> Self {
+        Self {
+            outcome: FlushOutcome::Deferred,
+            claim,
+            write_evidence: WriteEvidence::None,
+        }
+    }
+}
+
+/// 记录一次注入调用的结构化写入证据：Ok 视为已写入；Err 保留注入器给出的
+/// `WriteEvidence`，并与整次 attempt 的既有证据合并（任一环节可能写入即 unknown）。
+fn record_inject_result(
+    evidence: &mut WriteEvidence,
+    result: Result<(), crate::inject::engine::InjectError>,
+) -> Result<(), String> {
+    match result {
+        Ok(()) => {
+            *evidence = WriteEvidence::MayHaveWritten;
+            Ok(())
+        }
+        Err(error) => {
+            *evidence = (*evidence).merge(error.write_evidence);
+            Err(error.message)
+        }
+    }
+}
 
 /// 运行中三态（黄灯）：flush 常规路径不投递（等 agent 交回输入框）
 pub fn is_running(status: &SessionStatus) -> bool {
@@ -1333,11 +1382,8 @@ pub enum FlushOutcome {
     HeldReserved(String),
 }
 
-fn text_inject_failure_outcome(
-    jump: bool,
-    failure: super::engine::InjectFailure,
-) -> (FlushOutcome, bool) {
-    if !jump && failure.fact == super::engine::InjectWriteFact::MayHaveWritten {
+fn text_inject_failure_outcome(failure: super::engine::InjectFailure) -> (FlushOutcome, bool) {
+    if failure.fact == super::engine::InjectWriteFact::MayHaveWritten {
         (
             FlushOutcome::HeldReserved("delivery_uncertain".to_string()),
             true,
@@ -1603,6 +1649,10 @@ pub(crate) fn try_flush_with_warning(
     Option<u32>,
     Option<WriteStage>,
 ) {
+    // OpenCode 只能经旧队列专用入口，禁止直接占用接力屏障。
+    if item.agent_type == "opencode" {
+        return (FlushOutcome::Deferred, None, None, None);
+    }
     // 会话 id 只在工具内唯一（watcher/dedup 同口径）：必须按 (tool, id) 复合匹配，
     // 跨工具撞 id 时裸 id 匹配会向错误会话的 pid 注入。
     //
@@ -1874,13 +1924,6 @@ pub(crate) fn try_flush_with_warning(
         &session.status,
         session.turn_termination,
     );
-    // 守卫写路径的失败分诊口径：`send_after_claude_approval` 在 `do script` 之后
-    // 失败时是 `MayHaveWritten`——必须按非插队口径落 `HeldReserved(delivery_uncertain)`
-    // 并保留占位，绝不能当普通 Failed 退出队列（那会诱导重发 = 双投）。
-    #[cfg(target_os = "macos")]
-    let jump_failure_triage = jump && !guarded_aborted_jump;
-    #[cfg(not(target_os = "macos"))]
-    let jump_failure_triage = jump;
     // 守卫写成功也只证明「在已核对的空 composer 上提交了正文」，没有送达确认链
     // （macOS `await_jump_receipt` 是无证据桩）。回执必须落中性 Submitted，
     // 不得冒充 Confirmed/Sent。
@@ -2112,8 +2155,7 @@ pub(crate) fn try_flush_with_warning(
     }
     // ===== F03 repair round 4：最终输入行复核是**唯一权威** =====
     //
-    // 旧实现把「等停窗口里的最后一帧」当撤回窗口防护判据（命中 → NotDelivered
-    // 消费行）。该帧可能早于停后强制补扫/最终重读——旧帧残留但用户已清理的新态
+    // 旧实现把「等停窗口里的最后一帧」当撤回窗口防护判据。该帧可能早于停后强制补扫/最终重读——旧帧残留但用户已清理的新态
     // 会被误杀，反过来旧帧干净也不保证写入前干净。现统一以
     // `verify_final_input_line`（上面 Esc 分支内、补扫完成后）读到的**最终帧**
     // 为唯一判据；旧帧不再参与决定是否投递，也不再消费行。
@@ -2237,30 +2279,20 @@ pub(crate) fn try_flush_with_warning(
                 session.id.as_str(),
             ))
         };
-        #[cfg(windows)]
-        let inject_result =
+        // 直发和插队都要保留底层写入事实，不能经字符串错误推断正文未写。
+        let ordinary = || {
             st.injector
-                .locate_and_inject_spec_release_fact(session.pid, &item.content, &spec);
-        #[cfg(not(windows))]
-        let inject_result = {
-            let ordinary = || {
-                st.injector
-                    .locate_and_inject_spec_release(session.pid, &item.content, &spec)
-                    .map_err(|message| super::engine::InjectFailure {
-                        message,
-                        fact: super::engine::InjectWriteFact::NotWritten,
-                    })
-            };
-            #[cfg(target_os = "macos")]
-            if let Some(target) = approval_target.as_ref() {
-                super::engine::send_plain_claude_to_bound_host(session.pid, &item.content, target)
-                    .map(|()| None)
-            } else {
-                ordinary()
-            }
-            #[cfg(not(target_os = "macos"))]
+                .locate_and_inject_spec_release_fact(session.pid, &item.content, &spec)
+        };
+        #[cfg(target_os = "macos")]
+        let inject_result = if let Some(target) = approval_target.as_ref() {
+            super::engine::send_plain_claude_to_bound_host(session.pid, &item.content, target)
+                .map(|()| None)
+        } else {
             ordinary()
         };
+        #[cfg(not(target_os = "macos"))]
+        let inject_result = ordinary();
         let inject_release = match inject_result {
             Err(failure) => {
                 #[cfg(target_os = "macos")]
@@ -2272,8 +2304,7 @@ pub(crate) fn try_flush_with_warning(
                         None,
                     );
                 }
-                let (outcome, possibly_written) =
-                    text_inject_failure_outcome(jump_failure_triage, failure);
+                let (outcome, possibly_written) = text_inject_failure_outcome(failure);
                 if possibly_written {
                     // 不执行零写中止路径，固定接力屏障并保留占位。
                     commit_dispatch!();
@@ -2839,6 +2870,97 @@ pub(crate) fn settle(
     outcome: FlushOutcome,
     reserved_token: Option<&str>,
 ) -> Result<(), String> {
+    settle_inner(conn, st, item, jump, outcome, reserved_token, None)
+}
+
+fn settle_inner(
+    conn: &rusqlite::Connection,
+    st: &crate::remote::server::RemoteState,
+    item: &QueueRow,
+    jump: bool,
+    outcome: FlushOutcome,
+    reserved_token: Option<&str>,
+    legacy: Option<(&DispatchClaim, WriteEvidence)>,
+) -> Result<(), String> {
+    if item.agent_type == "opencode" {
+        if matches!(outcome, FlushOutcome::Deferred | FlushOutcome::Suspended) {
+            return Ok(());
+        }
+        let Some((claim, write_evidence)) = legacy else {
+            return Err("QUEUE_SETTLEMENT_UNKNOWN: 缺少旧队列认领".into());
+        };
+        let outcome = &outcome;
+        if item.identity_source == "managed" {
+            if !matches!(claim, DispatchClaim::Legacy) {
+                return Err(format!(
+                    "QUEUE_SETTLEMENT_UNKNOWN: managed 队列项 {} 缺少仲裁认领，拒绝结算",
+                    item.id
+                ));
+            }
+            use crate::database::dao::opencode_action_arbitration::{
+                settle_legacy_for_queue_with_audit, LegacySettle,
+            };
+            let (settlement, action, result, error) = match outcome {
+                FlushOutcome::Sent => (
+                    LegacySettle::Sent,
+                    if jump { "jump" } else { "flush" },
+                    "ok".to_string(),
+                    None,
+                ),
+                FlushOutcome::Submitted { .. } => (
+                    LegacySettle::Submitted,
+                    if jump { "jump" } else { "flush" },
+                    "unconfirmed".to_string(),
+                    None,
+                ),
+                FlushOutcome::Failed(e) | FlushOutcome::Held(e) | FlushOutcome::HeldReserved(e) => {
+                    (
+                        LegacySettle::Unknown,
+                        "fail",
+                        "unconfirmed".to_string(),
+                        Some(format!(
+                            "QUEUE_DELIVERY_UNKNOWN: 无法确认队列项是否已投递：{e}"
+                        )),
+                    )
+                }
+                FlushOutcome::Suspended | FlushOutcome::Deferred => return Ok(()),
+            };
+            let summary = crate::inject::normalize::summarize(
+                &item.content,
+                crate::inject::normalize::AUDIT_SUMMARY_CHARS,
+            );
+            let channel = st.injector.name();
+            let audit = inject_queue::SettlementAudit {
+                ts: chrono::Utc::now().timestamp_millis(),
+                device_id: &item.device_id,
+                device_name: &item.device_name,
+                agent_type: &item.agent_type,
+                session_id: &item.session_id,
+                channel,
+                action,
+                summary: &summary,
+                result: &result,
+            };
+            settle_legacy_for_queue_with_audit(conn, item.id, settlement, &audit)
+                .map_err(|e| format!("QUEUE_SETTLEMENT_UNKNOWN: 无法确认队列项是否已结算：{e}"))?;
+            crate::remote::events::audit(
+                action,
+                &format!(
+                    "sid={} channel={} result={}",
+                    item.session_id, channel, result
+                ),
+            );
+            return match error {
+                Some(e) => Err(e),
+                None => Ok(()),
+            };
+        }
+
+        let DispatchClaim::Compat { token } = claim else {
+            return Err("QUEUE_SETTLEMENT_UNKNOWN: 缺少兼容队列认领".into());
+        };
+        return settle_compat_claim(conn, st, item, jump, outcome, token, write_evidence);
+    }
     // 四分支共用的审计出口（设备/会话/正文参数整组一致，只 action × result 不同）——
     // 收口为局部闭包防参数漂移：audit_write 的调用面只剩「何时记、记什么」两个决策
     let audit = |conn: &rusqlite::Connection, action: &str, result: &str| {
@@ -2861,17 +2983,16 @@ pub(crate) fn settle(
     // 零出站 Deferred 不同：它在正文前失败，本次 turn 不可能出现，必须撤销自己的
     // 占位而不是形成 committed 屏障，才能让同一合法前序恢复后重试。
     //
-    // **修复轮次 5**：Held / Failed 分支不要求 token——这些 outcome 都**不可能**
-    // 有正文写入（正文已写入只有 `Sent`/`Submitted`/`HeldReserved`），因此把该会话
-    // 指向本行的 `committed=0` 占位提升为已消费是安全的。DAO 侧
-    // `item_id = ? AND committed = 0` 条件保证幂等，也不会碰已提交/他人条目。
-    //
+    // 未认领的 Held / Failed 可以落本行状态，但不得推进其他尝试的屏障占位。
     // **R03-2（2026-11-27）收紧 `Suspended|Deferred` 分支的所有权**：这两类是
     // 「未认领 / 认领后早退」，且**没有**「本次写了正文」的旁证。无 token = 本次
     // 从未认领，DB 里同 item 的 `committed=0` 占位必属另一次派发（CAS 输家 /
     // 他人抢占）——推进它 = 篡改他人状态（会把别人的「待观察起跑」判成已消费，
     // 后继被提前放行）。因此只有 `reserved_token.is_some()` 才推进或撤销占位。
     let finalize_own_placeholder = |conn: &rusqlite::Connection| {
+        if reserved_token.is_none() {
+            return;
+        }
         let settle_epoch = crate::adapter::scan_bus::scan_epoch();
         match promote_own_placeholder(conn, &item.session_id, item.id, settle_epoch) {
             Ok(true) => log::debug!(
@@ -3129,6 +3250,428 @@ pub(crate) fn settle(
     }
 }
 
+/// 兼容行的 token CAS 结算。成功才写审计；DB 错/零行直接上抛
+/// `QUEUE_SETTLEMENT_UNKNOWN`，不冒充成功、不诱导重投。
+fn settle_compat_claim(
+    conn: &rusqlite::Connection,
+    st: &crate::remote::server::RemoteState,
+    item: &QueueRow,
+    jump: bool,
+    outcome: &FlushOutcome,
+    token: &str,
+    write_evidence: WriteEvidence,
+) -> Result<(), String> {
+    use crate::database::dao::inject_queue::CompatSettle;
+    let (settlement, action, result, error) = match outcome {
+        FlushOutcome::Sent => (
+            CompatSettle::Sent,
+            if jump { "jump" } else { "flush" },
+            "ok".to_string(),
+            None,
+        ),
+        FlushOutcome::Submitted { .. } => (
+            CompatSettle::Submitted,
+            if jump { "jump" } else { "flush" },
+            "unconfirmed".to_string(),
+            None,
+        ),
+        // 只有整次 attempt 的结构化证据证明零写入，才允许 not_sent 终态；
+        // 任何先前写入/可能写入（含 Esc 已发出后的确认失败）一律 unknown。
+        FlushOutcome::Failed(e) if write_evidence == WriteEvidence::None => (
+            CompatSettle::NotSent,
+            "fail",
+            format!("failed:{e}"),
+            Some(e.clone()),
+        ),
+        FlushOutcome::Failed(e) => (
+            CompatSettle::Unknown,
+            "fail",
+            "unconfirmed".to_string(),
+            Some(format!(
+                "QUEUE_DELIVERY_UNKNOWN: 无法确认队列项是否已投递：{e}"
+            )),
+        ),
+        // 旧队列认领后若意外进入保留态，
+        // 不能按 not_sent 放回可重试；一律 unknown 保留 token。
+        FlushOutcome::Held(reason) | FlushOutcome::HeldReserved(reason) => (
+            CompatSettle::Unknown,
+            if jump { "jump" } else { "flush" },
+            format!("aborted:{reason}"),
+            Some(format!("QUEUE_NOT_DELIVERED: 未投递：{reason}，请人工确认")),
+        ),
+        // 认领发生在前置检查之后；挂起/等待不应持 token。若确实没有副作用，
+        // 保持原样（不写审计、不动行），由下个跃迁重试。
+        FlushOutcome::Suspended | FlushOutcome::Deferred => return Ok(()),
+    };
+    let reason = match outcome {
+        FlushOutcome::Failed(e) if write_evidence == WriteEvidence::None => Some(e.as_str()),
+        _ => None,
+    };
+    let summary = crate::inject::normalize::summarize(
+        &item.content,
+        crate::inject::normalize::AUDIT_SUMMARY_CHARS,
+    );
+    let channel = st.injector.name();
+    let audit = inject_queue::SettlementAudit {
+        ts: chrono::Utc::now().timestamp_millis(),
+        device_id: &item.device_id,
+        device_name: &item.device_name,
+        agent_type: &item.agent_type,
+        session_id: &item.session_id,
+        channel,
+        action,
+        summary: &summary,
+        result: &result,
+    };
+    // 结算 CAS 与审计同一事务：审计失败 → 整体回滚，行保留 token、不可派发。
+    inject_queue::settle_compat_dispatch_with_audit_conn(
+        conn, item, token, settlement, reason, &audit,
+    )
+    .map_err(|e| format!("QUEUE_SETTLEMENT_UNKNOWN: 无法确认队列项是否已结算：{e}"))?;
+    crate::remote::events::audit(
+        action,
+        &format!(
+            "sid={} channel={} result={}",
+            item.session_id, channel, result
+        ),
+    );
+    match error {
+        Some(e) => Err(e),
+        None => Ok(()),
+    }
+}
+
+/// Task 7a：managed OpenCode 旧行在**首个终端副作用之前**的原目标复核。
+///
+/// 判据（全部只读，任一失配即 false；读取/查询错误同样 false——fail-closed）：
+/// 1. `opencode_legacy_targets` 里该实际队列行有且仅有一份原目标，且与该行的
+///    device/session/action 三元组逐字一致（`legacy_target_for_queue` 已含此核对）；
+/// 2. 该行唯一关联的 legacy 仲裁仍为 `reserved`（尚未被任何路径认领）；
+/// 3. 原窗口进程仍在、创建代/boot 与登记原值一致（观察注册表当前打开窗口；
+///    多窗口同 SID 只认原 pid，不按裸 SID 选新窗）；
+/// 4. 原服务进程仍在且启动毫秒等于登记原值（服务换代 = 目标失效）；
+/// 5. 原窗口的已核验目录 realpath 仍等于原目标目录；
+/// 6. **实际要注入的会话 pid 就是冻结的原窗 pid**——同 SID 可能同时有多个窗口，
+///    按 `(tool, SID)` 选出的候选若已换成新窗，探针/Esc/正文都会落到非原目标上，
+///    必须在此一并拒绝（Deferred、零认领、零按键、零正文）。
+///
+/// 只对 `agent_type == "opencode"` 且 `identity_source == "managed"` 的行调用；
+/// 同 SID 其它工具不会进来，OpenCode 旁表不可读也不触及其它 CLI。
+#[cfg(windows)]
+fn managed_legacy_target_current(
+    st: &crate::remote::server::RemoteState,
+    item: &QueueRow,
+    inject_pid: u32,
+) -> bool {
+    use crate::database::dao::opencode_action_arbitration as arbitration;
+
+    // ① 原目标（含队列行/仲裁行身份核对；缺表/读失败 → None）。
+    let target = match st
+        .store
+        .with(|conn| arbitration::legacy_target_for_queue(conn, item.id))
+    {
+        Ok(Some(target)) => target,
+        _ => return false,
+    };
+    // ② 仲裁仍 reserved 且唯一（claim 会自己做第二次 CAS；这里只是让预检结论与
+    //    实际 claim 同口径，避免对已认领/未知行做任何终端动作）。
+    if !matches!(
+        st.store
+            .with(|conn| arbitration::legacy_state_for_queue(conn, item.id)),
+        Ok(Some(arbitration::LegacyState::Queued))
+    ) {
+        return false;
+    }
+    if target.window_pid <= 0
+        || target.runtime_pid <= 0
+        || u32::try_from(target.window_pid).is_err()
+        || u32::try_from(target.runtime_pid).is_err()
+    {
+        return false;
+    }
+    let window_pid = u32::try_from(target.window_pid).unwrap_or(0);
+    let runtime_pid = u32::try_from(target.runtime_pid).unwrap_or(0);
+    // **原窗绑定**：实际注入目标必须是冻结原窗——同 SID 的同工具会话候选可能已切到
+    // 另一个窗口，按 `(tool, SID)` 选出的 `session.pid` 一旦不是原窗 pid，探针/Esc/
+    // 正文就会落到非原目标；这里在首个终端副作用之前直接拒绝（纯内存比较，零副作用）。
+    if inject_pid != window_pid {
+        return false;
+    }
+    // ③ 原窗创建代仍与实时值一致。
+    if crate::services::opencode_native::process_creation(window_pid)
+        != u64::try_from(target.window_creation).ok()
+    {
+        return false;
+    }
+    // ④ 原窗仍在打开同一会话、boot 未变；多窗口只认原 pid。
+    let opened = st
+        .opencode_native
+        .windows_opened_sessions(Some(&item.session_id));
+    let mut matches = opened.into_iter().filter(|window| window.pid == window_pid);
+    let Some(window) = matches.next() else {
+        return false;
+    };
+    if matches.next().is_some() {
+        return false;
+    }
+    if window.process_creation != u64::try_from(target.window_creation).unwrap_or(0)
+        || window.boot.as_deref() != target.window_boot.as_deref()
+    {
+        return false;
+    }
+    // ⑤ 原服务进程代际仍在（pid+启动毫秒全等）；服务 pid 实时创建时刻仅作附加
+    //    fail-closed：登记时有值就必须仍相等。
+    if crate::monitor::opencode_observation::production_process_fact(runtime_pid)
+        != Some(target.runtime_started_at_ms)
+    {
+        return false;
+    }
+    if target.service_creation > 0
+        && crate::services::opencode_native::process_creation(runtime_pid)
+            != u64::try_from(target.service_creation).ok()
+    {
+        return false;
+    }
+    // ⑥ 原窗口的已核验目录（观察到的 route directory，若观察携带）仍需 realpath
+    //    相等；观察不携带目录 = 该面未知，不影响已核验的 ③–⑥。
+    if let Some(observed_directory) = window.directory.as_deref() {
+        let Some(observed) = std::path::Path::new(observed_directory).canonicalize().ok() else {
+            return false;
+        };
+        if observed.to_string_lossy().as_ref() != target.directory {
+            return false;
+        }
+    }
+    true
+}
+
+#[cfg(not(windows))]
+fn managed_legacy_target_current(
+    _st: &crate::remote::server::RemoteState,
+    _item: &QueueRow,
+    _inject_pid: u32,
+) -> bool {
+    false
+}
+
+/// 调用方持有旧写许可和路由读锁，直到持久结算完成。
+fn try_opencode_attempt(
+    st: &crate::remote::server::RemoteState,
+    item: &QueueRow,
+    jump: bool,
+    confirm_timeout_override: Option<u64>,
+) -> FlushAttempt {
+    // 会话 id 只在工具内唯一（watcher/dedup 同口径）：必须按 (tool, id) 复合匹配，
+    // 跨工具撞 id 时裸 id 匹配会向错误会话的 pid 注入
+    // 动作路径：取新鲜快照（龄超窗补扫并等待），绝不按陈旧快照的会话定位去投递
+    let Some(session) = st
+        .fresh_session_source()
+        .sessions
+        .into_iter()
+        .find(|s| s.id == item.session_id && s.agent_type.tool_id() == item.agent_type)
+    else {
+        return FlushAttempt {
+            outcome: FlushOutcome::Suspended,
+            claim: DispatchClaim::None,
+            write_evidence: WriteEvidence::None,
+        };
+    };
+
+    // OpenCode 无法验证回合停止，运行中绝不盲发 Esc 或正文。
+    if is_running(&session.status) {
+        return FlushAttempt::deferred(DispatchClaim::None);
+    }
+    let route = crate::inject::routing::route(
+        session.agent_type.tool_id(),
+        session.form,
+        session.pid,
+        std::env::consts::OS,
+    );
+    if !crate::inject::routing::has_terminal_candidate(&route)
+        || (st.dialog_probe)(&session.id, session.pid).is_some()
+    {
+        return FlushAttempt::deferred(DispatchClaim::None);
+    }
+    if item.agent_type == "opencode" && crate::database::legacy_recovery_failed() {
+        return FlushAttempt::deferred(DispatchClaim::None);
+    }
+    // ===== Task 7a：managed OpenCode 旧行的原目标复核 =====
+    //
+    // 登记时冻结的 `opencode_legacy_targets` 只证明「入队当时」的目标。首次终端
+    // 副作用之前必须再证明这条实际队列行仍锚定**同一个原控制台/服务代际**：
+    // 原窗进程创建代与 boot、原服务进程创建代与登记代际、已核验目录都得对得上，
+    // 且该行恰好唯一关联一条 legacy 仲裁与一份目标证据。任一不符/读取失败 →
+    // 保守 Deferred：零 claim、零键、零结算；不写失败、不冻结、不改身份。
+    //
+    // 隔离边界：本分支只看 `agent_type == "opencode"` 且 `identity_source ==
+    // "managed"` 的行；同 SID 的 Claude/Codex/Kimi 行不进入，OpenCode 旁表不可读
+    // 也只影响本行。no_id B2 行走既有 compat CAS，不在此列。
+    if item.agent_type == "opencode" && item.identity_source == "managed" {
+        // 复核必须绑定**实际要注入的会话 pid**（`session.pid`），不是裸 SID：原窗仍
+        // 打开但同 SID 的候选已换成另一窗口时，这里必须拒绝（Deferred、零副作用）。
+        if !managed_legacy_target_current(st, item, session.pid) {
+            log::warn!(
+                "managed OpenCode 旧队列项 {} 的原控制台/服务代际或注入 pid {} 无法核对，本轮不认领不投递",
+                item.id,
+                session.pid
+            );
+            return FlushAttempt::deferred(DispatchClaim::None);
+        }
+    }
+    // ===== Task 7a：**仅 OpenCode** 在首个终端副作用之前的持久认领 =====
+    // - managed OpenCode：按实际 queue_id 把仲裁 reserved → dispatching（原生账本
+    //   的全局 actionId 不作为旧队列行的身份）；
+    // - OpenCode 显式 no_id：按实际 queue_id 做 compat CAS
+    //   `compat_delivery='ready'` → `frozen_reason='compat_dispatching:<token>'`，
+    //   验证原 device/session/tool/content、合法无 ID 身份、未冻结未结算、仲裁表
+    //   零引用；恰好一行且 commit 成功才继续。请求 B 触发队首 A 时，认领的是 A。
+    let claim = if item.identity_source == "managed" {
+        use crate::database::dao::opencode_action_arbitration::QueueClaim;
+        match st.store.with(|conn| {
+            crate::database::dao::opencode_action_arbitration::claim_legacy_for_queue(conn, item.id)
+        }) {
+            Ok(QueueClaim::Claimed) => DispatchClaim::Legacy,
+            result => {
+                log::warn!("旧队列项 {} 仲裁拒绝或读取失败: {result:?}", item.id);
+                DispatchClaim::None
+            }
+        }
+    } else {
+        let token = inject_queue::new_compat_attempt_token();
+        match st
+            .store
+            .with(|conn| inject_queue::claim_compat_dispatch_conn(conn, item, &token))
+        {
+            Ok(true) => DispatchClaim::Compat { token },
+            Ok(false) => {
+                log::warn!(
+                    "兼容 OpenCode 队列项 {} 认领被拒绝（状态/身份/仲裁引用/CAS 不符），本轮不投递",
+                    item.id
+                );
+                DispatchClaim::None
+            }
+            Err(e) => {
+                log::warn!(
+                    "兼容 OpenCode 队列项 {} 认领读取失败: {e}——本轮让位",
+                    item.id
+                );
+                DispatchClaim::None
+            }
+        }
+    };
+    if claim == DispatchClaim::None {
+        return FlushAttempt::deferred(claim);
+    }
+    // 整次 attempt 的结构化写入证据：初始零写入；任何注入调用 Ok 或返回
+    // MayHaveWritten 后，后续失败一律不得再按 not_sent 结算。
+    let mut write_evidence = WriteEvidence::None;
+    let spec = crate::inject::families::family_for(&item.agent_type)
+        .unwrap_or(crate::inject::families::FALLBACK_SPEC);
+    let confirm_timeout = confirm_timeout_override.unwrap_or(spec.confirm_timeout_ms);
+
+    let _cycle = crate::remote::content::begin_confirm_cycle(&item.agent_type, &item.session_id);
+    let baseline = (!jump)
+        .then(|| super::confirm::capture_confirm_baseline(st, &item.agent_type, &item.session_id));
+    let receipt = match record_inject_result(
+        &mut write_evidence,
+        st.injector.inject_action_evidence(
+            session.pid,
+            InjectAction::Text {
+                text: &item.content,
+                spec: &spec,
+            },
+        ),
+    ) {
+        Err(e) => super::confirm::DirectReceipt::Failed(e),
+        Ok(()) => match baseline {
+            Some(base) => super::confirm::await_direct_receipt_with_baseline(
+                st,
+                &session,
+                &item.content,
+                confirm_timeout,
+                &base,
+            ),
+            None => match super::confirm::await_jump_receipt(st, &session, &item.content) {
+                Ok(()) => super::confirm::DirectReceipt::Confirmed,
+                Err(e) => super::confirm::DirectReceipt::Failed(e),
+            },
+        },
+    };
+    let outcome = match receipt {
+        super::confirm::DirectReceipt::Confirmed => FlushOutcome::Sent,
+        super::confirm::DirectReceipt::Failed(e) => FlushOutcome::Failed(e),
+        super::confirm::DirectReceipt::DeliveryUncertain => {
+            FlushOutcome::Failed("delivery_uncertain".into())
+        }
+        super::confirm::DirectReceipt::Submitted {
+            confirm_floor_ts,
+            confirm_body,
+            confirm_signature_enabled,
+        } => FlushOutcome::Submitted {
+            confirm_floor_ts,
+            confirm_body,
+            confirm_signature_enabled,
+        },
+    };
+    FlushAttempt {
+        claim,
+        write_evidence,
+        outcome,
+    }
+}
+
+fn dispatch_opencode(
+    st: &crate::remote::server::RemoteState,
+    item: &QueueRow,
+    jump: bool,
+    timeout: Option<u64>,
+) -> DispatchResult {
+    let deferred = DispatchResult {
+        outcome: FlushOutcome::Deferred,
+        attempted_item_id: None,
+        release_warning: None,
+        written_stage: None,
+    };
+    let Some(_route) = st.opencode_native.try_legacy_permit_now(&item.session_id) else {
+        return deferred;
+    };
+    let Ok(_policy) = crate::services::opencode_native::policy::acquire_legacy(
+        &st.store,
+        crate::session::AgentType::OpenCode,
+    ) else {
+        return deferred;
+    };
+    let eligible = st.store.with(|c| -> rusqlite::Result<bool> {
+        Ok(
+            !crate::database::dao::opencode_actions::owns_session_conn(c, &item.session_id)?
+                && inject_queue::get_conn(c, item.id).as_ref() == Some(item)
+                && inject_queue::is_dispatchable_conn(c, item.id)?,
+        )
+    });
+    if !matches!(eligible, Ok(true)) {
+        return deferred;
+    }
+    let attempt = try_opencode_attempt(st, item, jump, timeout);
+    let settled = st.store.with(|c| {
+        settle_inner(
+            c,
+            st,
+            item,
+            jump,
+            attempt.outcome.clone(),
+            None,
+            Some((&attempt.claim, attempt.write_evidence)),
+        )
+    });
+    DispatchResult {
+        outcome: match settled {
+            Ok(()) => attempt.outcome,
+            Err(e) => FlushOutcome::Failed(e),
+        },
+        attempted_item_id: Some(item.id),
+        ..deferred
+    }
+}
 /// 一次派发尝试的完整结果（R01 修复轮 2，Important 2）。
 ///
 /// **为什么需要 `attempted_item_id`**：`/session-send` 先把消息入队（拿到新 id C），
@@ -3364,14 +3907,17 @@ pub(crate) fn flush_one_full_scoped(
     interrupt_confirmed: bool,
     agent_type: Option<&str>,
 ) -> DispatchResult {
+    let _hold_read = crate::database::DISPATCH_HOLD_BARRIER
+        .read()
+        .unwrap_or_else(|e| e.into_inner());
     // 1) 取队首：短临界区，临界区内只做 SQL（M4 死锁教训；DeviceStore::with 即锁语义）
     let pending = st.store.with(|conn| match agent_type {
         Some(tool) => inject_queue::next_pending_for_tool_conn(conn, session_id, tool),
-        None => inject_queue::next_pending_conn(conn, session_id),
+        None => inject_queue::next_non_opencode_pending_conn(conn, session_id).unwrap_or_default(),
     });
     // 2) 无待发：无可投递亦非失败（编排裁决：与黄态同形 Deferred，端点按 queued 回执）
     let Some(item) = pending else {
-        if auto_relay {
+        if auto_relay && agent_type != Some("opencode") {
             if let Ok(Some(existing)) = read_barrier(st, session_id) {
                 refresh_relay_barrier_only(st, session_id, &existing.agent_type);
             }
@@ -3383,6 +3929,9 @@ pub(crate) fn flush_one_full_scoped(
             written_stage: None,
         };
     };
+    if item.agent_type == "opencode" {
+        return dispatch_opencode(st, &item, jump, confirm_timeout_override);
+    }
     // F03 repair round 3：双写失败的强制 held 行——自动路径（事件臂/扫表/对账/
     // session-send 直发）一律 Deferred，且**不跳过它去找后继**。显式 jump 走
     // `flush_given_if_visible_confirmed` 不受此门限制；显式撤回/编辑会清标记。
@@ -3527,6 +4076,32 @@ pub(crate) fn flush_given_detailed(
     turn_stop_mode: TurnStopMode,
     interrupt_confirmed: bool,
 ) -> DispatchResult {
+    let _hold_read = crate::database::DISPATCH_HOLD_BARRIER
+        .read()
+        .unwrap_or_else(|e| e.into_inner());
+
+    if item.agent_type == "opencode" {
+        return dispatch_opencode(st, item, jump, None);
+    }
+    if !st.store.with(|conn| {
+        inject_queue::get_conn(conn, item.id).is_some_and(|row| {
+            row.session_id == item.session_id
+                && row.agent_type == item.agent_type
+                && row.device_id == item.device_id
+                && row.content == item.content
+                && row.sent_at.is_none()
+                && row.failed_reason.is_none()
+                && row.frozen_reason.is_none()
+                && matches!(inject_queue::dispatch_hold_conn(conn, item.id), Ok(None))
+        })
+    }) {
+        return DispatchResult {
+            outcome: FlushOutcome::Deferred,
+            attempted_item_id: None,
+            release_warning: None,
+            written_stage: None,
+        };
+    }
     let (outcome, reserved_token, release_warning, written_stage) = try_flush_with_warning(
         st,
         item,
@@ -3737,8 +4312,6 @@ pub(crate) fn reconcile_once(state: &std::sync::Arc<crate::remote::server::Remot
             FlushOutcome::Failed(e) => log::warn!("对账补投失败（会话 {sid}）: {e}"),
             // Submitted（D7/T3）：已投递未确认，settle 已按 unconfirmed 落账——
             // 非失败静默；Deferred/Suspended：不消费不落账——静默；
-            // NotDelivered（E1① 撤回防护中止）：settle 已按 aborted 落账——静默
-            //（常规路径 jump=false 本不产出本态，穷尽性防御臂）
             FlushOutcome::Submitted { .. } | FlushOutcome::Deferred | FlushOutcome::Suspended => {}
             // F03 Held 仅显式插队路径产出；自动对账穷尽性防御臂——不消费不重试
             FlushOutcome::Held(reason) => {
@@ -3764,6 +4337,124 @@ pub(crate) fn sweep_if_pending(state: &std::sync::Arc<crate::remote::server::Rem
         return;
     }
     reconcile_once(state);
+}
+
+#[derive(Default)]
+struct DispatchState {
+    counts: std::collections::HashMap<u64, usize>,
+    /// 已停止接纳的监听代水位：`generation <= closed_through` 的新派发必须在
+    /// 提交给 spawn_blocking 之前拒绝，避免 stop 看到 0 后旧闭包又开始注入。
+    closed_through: u64,
+}
+
+/// 旧队列真实阻塞派发的退出凭据：按监听 token 统计已登记、可能已进入
+/// `spawn_blocking` 的投递。登记发生在提交之前；退出凭据由闭包 Drop 释放。
+static DISPATCH_INFLIGHT: once_cell::sync::Lazy<std::sync::Mutex<DispatchState>> =
+    once_cell::sync::Lazy::new(|| std::sync::Mutex::new(DispatchState::default()));
+static DISPATCH_IDLE: tokio::sync::Notify = tokio::sync::Notify::const_new();
+
+pub(crate) struct DispatchExitGuard(u64);
+
+impl DispatchExitGuard {
+    /// 提交前登记。返回 None = 该代已进入停服，不得开始新派发。
+    pub(crate) fn enter(generation: u64) -> Option<Self> {
+        let mut state = DISPATCH_INFLIGHT.lock().unwrap_or_else(|e| e.into_inner());
+        if generation != 0 && generation <= state.closed_through {
+            return None;
+        }
+        *state.counts.entry(generation).or_insert(0) += 1;
+        Some(Self(generation))
+    }
+}
+
+/// 停服标记（与 enter 同一临界区线性化）：此后该代不再接纳新派发。
+/// 仅 Windows 停服排空路径调用（Linux 无监听代令牌，也不等真实阻塞派发）。
+#[cfg(windows)]
+pub(crate) fn close_dispatch_generation(generation: u64) {
+    if generation == 0 {
+        return;
+    }
+    let mut state = DISPATCH_INFLIGHT.lock().unwrap_or_else(|e| e.into_inner());
+    state.closed_through = state.closed_through.max(generation);
+}
+
+impl Drop for DispatchExitGuard {
+    fn drop(&mut self) {
+        let mut state = DISPATCH_INFLIGHT.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(count) = state.counts.get_mut(&self.0) {
+            *count = count.saturating_sub(1);
+            if *count == 0 {
+                state.counts.remove(&self.0);
+                drop(state);
+                DISPATCH_IDLE.notify_waiters();
+                DISPATCH_IDLE.notify_one();
+            }
+        }
+    }
+}
+
+/// 停服等待：指定监听代的真实阻塞派发退出。`generation == 0` 时等待全部。
+/// 超时返回错误且**不取消**任何在途派发；调用方保留 DrainWork 并重试。
+/// 仅 Windows DrainWork 调用；Linux 停服不持有监听代令牌。
+#[cfg(windows)]
+pub(crate) async fn wait_dispatches_idle(
+    generation: u64,
+    wait: std::time::Duration,
+) -> Result<(), String> {
+    let deadline = tokio::time::Instant::now() + wait;
+    loop {
+        let pending = {
+            let state = DISPATCH_INFLIGHT.lock().unwrap_or_else(|e| e.into_inner());
+            if generation == 0 {
+                state.counts.values().sum::<usize>()
+            } else {
+                state.counts.get(&generation).copied().unwrap_or(0)
+            }
+        };
+        if pending == 0 {
+            return Ok(());
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return Err("INJECT_QUEUE_DISPATCH_DRAIN_TIMEOUT".into());
+        }
+        let notified = DISPATCH_IDLE.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        // enable 后重新检查，避免计数在检查与等待之间归零造成丢唤醒。
+        let still = {
+            let state = DISPATCH_INFLIGHT.lock().unwrap_or_else(|e| e.into_inner());
+            if generation == 0 {
+                state.counts.values().sum::<usize>()
+            } else {
+                state.counts.get(&generation).copied().unwrap_or(0)
+            }
+        };
+        if still == 0 {
+            return Ok(());
+        }
+        let _ = tokio::time::timeout_at(deadline, notified).await;
+        if tokio::time::Instant::now() >= deadline {
+            return Err("INJECT_QUEUE_DISPATCH_DRAIN_TIMEOUT".into());
+        }
+    }
+}
+
+/// 旧队列真实派发的退出凭据组（按监听 token 计）。flush 循环启动时由生产装配
+/// 传入本代 token；测试/旧入口传 0。
+static FLUSH_DISPATCH_GENERATION: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+pub(crate) fn dispatch_generation() -> u64 {
+    FLUSH_DISPATCH_GENERATION.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+/// 启动本代旧队列循环（生产入口）；保留 `spawn_flush_loop` 作为测试/旧入口包装。
+pub fn spawn_flush_loop_for_listener(
+    state: std::sync::Arc<crate::remote::server::RemoteState>,
+    listener_token: u64,
+) {
+    FLUSH_DISPATCH_GENERATION.store(listener_token, std::sync::atomic::Ordering::SeqCst);
+    spawn_flush_loop(state);
 }
 
 /// per-session in-flight 守卫（Task 6 评审追记 3）：同一会话并发 flush_one 会双投
@@ -3947,6 +4638,7 @@ fn collect_event_batch(
 /// 热重启后的新循环/对账取不到名额即让位（停服→热重启无双投）。结果按 P1-4 五态
 /// 记日志（Sent 高频成功只 debug；Submitted 非失败 debug；Failed warn；其余静默）。
 async fn consume_event_batch(
+    generation: u64,
     state: std::sync::Arc<crate::remote::server::RemoteState>,
     first: TransitionEvent,
     mut next: impl FnMut() -> Option<TransitionEvent>,
@@ -3957,7 +4649,11 @@ async fn consume_event_batch(
         let sid_blocking = sid.clone();
         // **C04 / C-6**：事件批按 (工具, 会话) 结算——自动接力也只领该工具的队首。
         let agent_blocking = agent_type.clone();
+        let Some(exit) = DispatchExitGuard::enter(generation) else {
+            continue;
+        };
         match tokio::task::spawn_blocking(move || {
+            let _exit = exit;
             let Some(_guard) = try_acquire_inflight(&sid_blocking) else {
                 // 该会话已有投递进行中（含停服后 detached 的旧投递）→ 让位：进行中
                 // 的那次已覆盖本会话，队首若仍有残留，下一跃迁/周期兜底自会再触发
@@ -4018,6 +4714,7 @@ async fn consume_event_batch(
 ///    [`abort_flush_loop`] 清槽（裁决 19 冻结队列，重开续跑）。
 pub fn spawn_flush_loop(state: std::sync::Arc<crate::remote::server::RemoteState>) {
     use tokio::sync::broadcast::error::RecvError;
+    let generation = dispatch_generation();
     let mut handle_slot = FLUSH_LOOP_HANDLE.lock().unwrap_or_else(|e| e.into_inner());
     if flush_loop_handle_is_live(&handle_slot) {
         return; // 存活期间幂等：不重复 spawn
@@ -4028,7 +4725,15 @@ pub fn spawn_flush_loop(state: std::sync::Arc<crate::remote::server::RemoteState
         // 与事件臂共守 in-flight 守卫，互斥不双投）
         {
             let st = state.clone();
-            if let Err(e) = tokio::task::spawn_blocking(move || reconcile_once(&st)).await {
+            let Some(exit) = DispatchExitGuard::enter(generation) else {
+                return;
+            };
+            if let Err(e) = tokio::task::spawn_blocking(move || {
+                let _exit = exit;
+                reconcile_once(&st)
+            })
+            .await
+            {
                 log::warn!("flush 循环启动对账任务异常: {e}");
             }
         }
@@ -4049,7 +4754,7 @@ pub fn spawn_flush_loop(state: std::sync::Arc<crate::remote::server::RemoteState
                             // 追记 2 + F01：批收集（运行事件推进闸门 / 可输入事件按
                             // 会话去重入批，均只认「派发之后」的证据）与逐会话投递
                             // 收敛在 consume_event_batch——生产循环与回归测试同一函数
-                            consume_event_batch(state.clone(), ev, || match rx.try_recv() {
+                            consume_event_batch(generation, state.clone(), ev, || match rx.try_recv() {
                                 Ok(more) => Some(more),
                                 Err(tokio::sync::broadcast::error::TryRecvError::Lagged(n)) => {
                                     log::warn!(
@@ -4069,8 +4774,15 @@ pub fn spawn_flush_loop(state: std::sync::Arc<crate::remote::server::RemoteState
                 // Burst 行为，停机/阻塞期间的错失 tick 补拍亦经计数门，无害
                 _ = ticker.tick() => {
                     let st = state.clone();
+                    let Some(exit) = DispatchExitGuard::enter(generation) else {
+                        continue;
+                    };
                     if let Err(e) =
-                        tokio::task::spawn_blocking(move || sweep_if_pending(&st)).await
+                        tokio::task::spawn_blocking(move || {
+                            let _exit = exit;
+                            sweep_if_pending(&st)
+                        })
+                        .await
                     {
                         log::warn!("flush 周期兜底任务异常: {e}");
                     }
@@ -4080,6 +4792,32 @@ pub fn spawn_flush_loop(state: std::sync::Arc<crate::remote::server::RemoteState
     });
     // 句柄落槽（存活期间后续调用幂等返回）
     *handle_slot = Some(spawned);
+}
+
+/// item_id 指实际尝试的条目，无待发/让位时为 None。端点回执必须据此区分「B 触发 A」与「B 自己投递」。
+#[derive(Clone, Debug)]
+pub(crate) struct FlushReport {
+    pub outcome: FlushOutcome,
+    pub item_id: Option<i64>,
+}
+
+impl From<DispatchResult> for FlushReport {
+    fn from(result: DispatchResult) -> Self {
+        Self {
+            outcome: result.outcome,
+            item_id: result.attempted_item_id,
+        }
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn flush_one_reporting_production_for_tool(
+    st: &crate::remote::server::RemoteState,
+    session_id: &str,
+    agent_type: &str,
+    jump: bool,
+) -> FlushReport {
+    flush_one_detailed_scoped(st, session_id, jump, agent_type).into()
 }
 
 #[cfg(test)]
@@ -4377,6 +5115,19 @@ mod tests {
             self.locate_and_inject_spec(pid, text, spec)
                 .map(|()| self.release_fault_text.or(self.release_fault))
         }
+        // 既有失败夹具明确模拟写入前拒绝；生产 trait 的无证据错误仍保守按可能写入处理。
+        fn locate_and_inject_spec_release_fact(
+            &self,
+            pid: u32,
+            text: &str,
+            spec: &crate::inject::families::FamilySpec,
+        ) -> Result<Option<u32>, crate::inject::engine::InjectFailure> {
+            self.locate_and_inject_spec_release(pid, text, spec)
+                .map_err(|message| crate::inject::engine::InjectFailure {
+                    message,
+                    fact: crate::inject::engine::InjectWriteFact::NotWritten,
+                })
+        }
         fn locate_and_inject_draft_spec_release(
             &self,
             pid: u32,
@@ -4442,6 +5193,8 @@ mod tests {
             jump_supported: false,
             unread: false,
             unread_turned_green_at_ms: None,
+            dsh_instance_id: None,
+            dsh_subagent: None,
         }
     }
 
@@ -4652,7 +5405,7 @@ mod tests {
         injector: std::sync::Arc<dyn Injector>,
     ) -> Box<crate::remote::content::MessageSourceFn> {
         Box::new(
-            move |_tool: &str,
+            move |tool: &str,
                   sid: &str,
                   _limit: usize|
                   -> Result<crate::remote::content::MessagesPage, String> {
@@ -4660,7 +5413,7 @@ mod tests {
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
                     .iter()
-                    .find(|session| session.id == sid)
+                    .find(|session| session.id == sid && session.agent_type.tool_id() == tool)
                     .map(|session| session.pid);
                 let messages = pid
                     .map(|pid| injector.injected_bodies_for_test(pid))
@@ -4677,12 +5430,16 @@ mod tests {
                         tool_args: None,
                         collapsed: false,
                         event_id: None,
+                        media: Vec::new(),
+                        blocks: Vec::new(),
                     })
                     .collect();
                 Ok(crate::remote::content::MessagesPage {
                     messages,
                     truncated: false,
                     cwd: None,
+                    older_before: None,
+                    dsh_model_summary: None,
                 })
             },
         )
@@ -4701,17 +5458,59 @@ mod tests {
         let fresh_src = sessions.clone();
         let pages = fixture_page_source(sessions.clone(), injector.clone());
         let confirm_pages = fixture_page_source(sessions.clone(), injector.clone());
+        // 任务 8：state.store 与原生 hub 共用同一内存库——旧路径屏障（归属判定）读
+        // state.store，认领路由写 hub 的库，两者必须同库同锁才构成同一道屏障。
+        let store = crate::remote::pairing::DeviceStore::memory();
+        // 每个夹具独占工作区内的临时根；进程事实闭包持有它，直至 hub 被释放。
+        let root = std::sync::Arc::new(
+            tempfile::Builder::new()
+                .prefix("queue-test-")
+                .tempdir_in(env!("CARGO_MANIFEST_DIR"))
+                .expect("创建队列测试隔离目录"),
+        );
+        let home = root.path().join("home");
+        let input = crate::services::opencode_native::DiscoveryInput {
+            state_file: root.path().join("state").join("opencode.json"),
+            home: home.clone(),
+        };
+        let root_guard = root.clone();
+        let mut hub = crate::services::opencode_native::NativeHub::with_sources(
+            store.clone(),
+            input,
+            std::sync::Arc::new(move |_| {
+                let _keep_root_alive = &root_guard;
+                None
+            }),
+            Some(std::sync::Arc::new(|_| false)),
+            Some(crate::services::opencode_native::ExplicitEvidenceSources {
+                scan: std::sync::Arc::new(|_| Vec::new()),
+                env: std::sync::Arc::new(|_, _| None),
+                info: std::sync::Arc::new(|_, _| panic!("隔离夹具不得请求服务信息")),
+            }),
+        );
+        hub.arm_binding_gate_for_tests(
+            std::sync::Arc::new(|_| None),
+            std::sync::Arc::new(|_| None),
+            std::sync::Arc::new(|_| None),
+            std::sync::Arc::new(|_| None),
+            1,
+            1,
+            home,
+        );
+        let dsh_control = crate::services::dsh_control::disabled_arc();
+        dsh_control.set_auto_adapt_source(std::sync::Arc::new(|| false));
         crate::remote::server::RemoteState {
             ui_config_source: Box::new(|| None),
             subagent_source: std::collections::HashMap::new(),
             subagent_message_source: std::collections::HashMap::new(),
+            board_snapshot_source: None,
             session_source: Box::new(move || snapshot_of(&session_src)),
             // R03 修复轮 3（Blocker 1）：动作路径一次给出完整快照读（健康/非降级）。
             // 降级门用例就地覆盖本字段注入 `degraded = true` 的假读。
             fresh_session_snapshot: Box::new(move |_| {
                 crate::adapter::scan_bus::FreshSnapshot::from(snapshot_of(&fresh_src))
             }),
-            store: crate::remote::pairing::DeviceStore::memory(),
+            store: store.clone(),
             host_source: Box::new(|| serde_json::Value::Null),
             confirm_source: confirm_pages,
             message_source: pages,
@@ -4720,7 +5519,7 @@ mod tests {
             board_hidden_ids: Box::new(Vec::new),
             board_hidden_hide: std::sync::Arc::new(|_| 0usize),
             board_hidden_unhide: std::sync::Arc::new(|_| 0usize),
-            unread_mark_read: std::sync::Arc::new(|_, _| ()),
+            unread_mark_read: std::sync::Arc::new(|_, _, _| ()),
             session_close: std::sync::Arc::new(|_| Ok(())),
             sse_registry: std::sync::Arc::new(crate::remote::server::SseRegistry::default()),
             max_devices_source: Box::new(|| 3),
@@ -4751,7 +5550,18 @@ mod tests {
             ),
             // Codex Desktop IPC：fixture 显式 disabled hub（一切能力关闭）
             codex_control: crate::remote::codex_ipc::CodexControlHub::disabled_arc(),
+            dsh_control,
+            dsh_auto_adapt_source: std::sync::Arc::new(|| false),
+            dsh_console_mount: None,
+            dsh_console_upstream_source: Some(std::sync::Arc::new(|_| {
+                Err(crate::services::dsh_control::error::DshError::new(
+                    crate::services::dsh_control::error::codes::UNSUPPORTED,
+                    "queue test console disabled",
+                ))
+            })),
             desktop_language: Default::default(),
+            // 与 state.store 共用内存库；发现与绑定门的环境来源均由夹具注入。
+            opencode_native: std::sync::Arc::new(hub),
         }
     }
 
@@ -4821,6 +5631,10 @@ mod tests {
             ts,
             scan_epoch,
             source_pid: 0,
+            pid: None,
+            window_creation: None,
+            snapshot_version: None,
+            dsh_instance_id: None,
         }
     }
 
@@ -4900,7 +5714,7 @@ mod tests {
             tx.send(ev).expect("测试通道容量足够");
         }
         let first = rx.try_recv().expect("至少投喂一条事件");
-        consume_event_batch(st.clone(), first, || match rx.try_recv() {
+        consume_event_batch(0, st.clone(), first, || match rx.try_recv() {
             Ok(more) => Some(more),
             Err(tokio::sync::broadcast::error::TryRecvError::Empty) => None,
             Err(other) => panic!("测试批次不应出现排空错误：{other:?}"),
@@ -5015,9 +5829,23 @@ mod tests {
         st.store.with(|c| write_audit::recent_conn(c, 20).len())
     }
 
+    #[test]
+    fn queue_fixture_keeps_discovery_in_workspace_and_disables_dsh_adaptation() {
+        let st = state_with(Vec::new(), FakeInjector::ok());
+        let state_file = st.opencode_native.registration_file();
+        let root = state_file.parent().unwrap().parent().unwrap();
+        assert_eq!(
+            root.parent(),
+            Some(std::path::Path::new(env!("CARGO_MANIFEST_DIR")))
+        );
+        assert!(root.is_dir(), "隔离目录须在夹具存活时保留");
+        assert!(!state_file.exists(), "夹具不使用真实登记文件");
+        assert!(!(st.dsh_auto_adapt_source)());
+    }
+
     fn mem() -> rusqlite::Connection {
         let conn = rusqlite::Connection::open_in_memory().unwrap();
-        crate::database::schema::init(&conn);
+        crate::database::schema::init(&conn).unwrap();
         conn
     }
 
@@ -5025,7 +5853,177 @@ mod tests {
         inject_queue::enqueue_conn(conn, sid, "claude", "dev-1", "测试设备", content, 1000)
     }
 
+    #[test]
+    fn native_only_queue_guard_uses_composite_target() {
+        use std::sync::{
+            atomic::{AtomicUsize, Ordering},
+            Arc,
+        };
+        for agent in [AgentType::Claude, AgentType::Codex, AgentType::Kimi] {
+            for given in [false, true] {
+                let sid = format!("same-id-{}-{given}", agent.tool_id());
+                let mut oc = sess(&sid, SessionStatus::Idle, 901);
+                oc.agent_type = AgentType::OpenCode;
+                let mut target = sess(&sid, SessionStatus::Idle, 902);
+                target.agent_type = agent.clone();
+                let fake = FakeInjector::ok();
+                let mut st = state_with(vec![oc, target], fake.clone());
+                let screens = Arc::new(AtomicUsize::new(0));
+                let probe = screens.clone();
+                st.screen_probe = Arc::new(move |_, _| {
+                    probe.fetch_add(1, Ordering::SeqCst);
+                    None
+                });
+                st.store.with(|c| {
+                    inject_queue::enqueue_conn(
+                        c,
+                        &sid,
+                        agent.tool_id(),
+                        "dev-1",
+                        "test",
+                        "other tool",
+                        1000,
+                    )
+                });
+                let item = st
+                    .store
+                    .with(|c| inject_queue::pending_for_session_conn(c, &sid).remove(0));
+                let outcome = if given {
+                    flush_given_with(&st, &item, false, TurnStopMode::Production, false)
+                } else {
+                    flush_one(&st, &sid, false)
+                };
+                assert_eq!(
+                    outcome,
+                    FlushOutcome::Sent,
+                    "{} given={given}",
+                    agent.tool_id()
+                );
+                assert_eq!(fake.recorded(), vec![(902, "other tool".to_string())]);
+                let operations_before = fake.ops();
+                let screens_before = screens.load(Ordering::SeqCst);
+                st.store.with(|c| {
+                    inject_queue::enqueue_conn(
+                        c,
+                        &sid,
+                        "opencode",
+                        "dev-1",
+                        "test",
+                        "must stay",
+                        1001,
+                    )
+                });
+                let item = st
+                    .store
+                    .with(|c| inject_queue::pending_for_session_conn(c, &sid).remove(0));
+                let outcome = if given {
+                    flush_given_with(&st, &item, false, TurnStopMode::Production, false)
+                } else {
+                    flush_one(&st, &sid, false)
+                };
+                assert_eq!(outcome, FlushOutcome::Deferred);
+                assert_eq!(fake.ops(), operations_before, "OpenCode 不新增正文或键序");
+                assert_eq!(
+                    screens.load(Ordering::SeqCst),
+                    screens_before,
+                    "OpenCode 不读屏"
+                );
+            }
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn flush_one_delivers_other_cli_behind_frozen_opencode_with_same_id() {
+        let sid = "shared-opencode-claude-id";
+        let mut oc = sess(sid, SessionStatus::Idle, 901);
+        oc.agent_type = AgentType::OpenCode;
+        let mut claude = sess(sid, SessionStatus::Idle, 902);
+        claude.agent_type = AgentType::Claude;
+        let fake = FakeInjector::ok();
+        let st = state_with(vec![oc, claude], fake.clone());
+        let (frozen_id, claude_id) = st.store.with(|c| {
+            let frozen_id = inject_queue::enqueue_conn(
+                c,
+                sid,
+                "opencode",
+                "dev-1",
+                "测试设备",
+                "冻结消息",
+                999,
+            );
+            let claude_id = enq(c, sid, "Claude 消息");
+            assert_eq!(
+                inject_queue::pending_for_session_conn(c, sid).remove(0).id,
+                frozen_id
+            );
+            (frozen_id, claude_id)
+        });
+
+        assert_eq!(flush_one(&st, sid, false), FlushOutcome::Sent);
+        assert_eq!(fake.recorded(), vec![(902, "Claude 消息".to_string())]);
+        assert_eq!(fake.ops(), vec!["text:Claude 消息".to_string()]);
+        assert_eq!(flush_one(&st, sid, false), FlushOutcome::Deferred);
+        assert_eq!(fake.ops(), vec!["text:Claude 消息".to_string()]);
+
+        st.store.with(|c| {
+            let frozen = inject_queue::pending_for_session_conn(c, sid).remove(0);
+            assert_eq!(frozen.id, frozen_id);
+            assert_eq!(frozen.content, "冻结消息");
+            assert_eq!(frozen.sent_at, None);
+            assert_eq!(frozen.failed_reason, None);
+            let sent = inject_queue::get_conn(c, claude_id).unwrap();
+            assert!(sent.sent_at.is_some());
+            assert_eq!(sent.failed_reason, None);
+            let audits = write_audit::recent_conn(c, 10);
+            assert_eq!(audits.len(), 1, "冻结项不应产生额外审计");
+            assert_eq!(audits[0].action, "flush");
+            assert_eq!(audits[0].channel, "fake");
+            assert_eq!(audits[0].result, "ok");
+        });
+    }
+
     /// 黄态（Processing）常规路径不消费：不投递、队首仍在、不写审计
+    #[test]
+    fn frozen_opencode_same_id_does_not_change_claude_or_codex_jump_sequence() {
+        for (agent, expected) in [
+            (AgentType::Claude, HELD_REASON_INTERRUPT_NOT_CONFIRMED),
+            (AgentType::Codex, HELD_REASON_STEER_UNVERIFIED),
+        ] {
+            let sid = "shared-jump-id";
+            let mut session = sess(sid, SessionStatus::Processing, 902);
+            session.agent_type = agent.clone();
+            let fake = FakeInjector::ok();
+            let st = state_with(vec![session], fake.clone());
+            let (frozen_id, item) = st.store.with(|c| {
+                let frozen =
+                    inject_queue::enqueue_conn(c, sid, "opencode", "dev-1", "test", "frozen", 1);
+                c.execute(
+                    "UPDATE inject_queue SET frozen_reason='legacy_unknown' WHERE id=?1",
+                    [frozen],
+                )
+                .unwrap();
+                let id =
+                    inject_queue::enqueue_conn(c, sid, agent.tool_id(), "dev-1", "test", "jump", 2);
+                (frozen, inject_queue::get_conn(c, id).unwrap())
+            });
+            // 显式提供忙态屏读能力，确保本例测到未确认打断门，且不会消费帧。
+            let (mode, screens) = scripted(vec![frame(real_frames::BUSY)]);
+            assert_eq!(
+                flush_given_with(&st, &item, true, mode, false),
+                FlushOutcome::Held(expected.into())
+            );
+            assert_eq!(screens.lock().unwrap().len(), 1);
+            assert!(fake.ops().is_empty());
+            st.store.with(|c| {
+                let frozen = inject_queue::get_conn(c, frozen_id).unwrap();
+                assert_eq!(frozen.frozen_reason.as_deref(), Some("legacy_unknown"));
+                assert_eq!(frozen.sent_at, None);
+                assert_eq!(frozen.failed_reason, None);
+            });
+        }
+    }
+
     #[test]
     fn running_session_regular_path_holds_queue_head() {
         let fake = FakeInjector::ok();
@@ -5111,16 +6109,37 @@ mod tests {
             .is_none());
     }
 
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn waiting_claude_without_bound_approval_target_is_held_before_write() {
+        let fake = FakeInjector::ok();
+        let st = state_with(
+            vec![sess("waiting-approval", SessionStatus::Waiting, 8)],
+            fake.clone(),
+        );
+        let item = st.store.with(|c| {
+            let id = enq(c, "waiting-approval", "普通消息");
+            inject_queue::get_conn(c, id).unwrap()
+        });
+        let (outcome, token) = try_flush_token(&st, &item, false);
+        assert_eq!(
+            outcome,
+            FlushOutcome::Held(HELD_REASON_STOP_UNVERIFIABLE.into())
+        );
+        assert!(token.is_none());
+        assert!(fake.ops().is_empty());
+    }
+
     /// Waiting（红·等待）会话常规路径消费队首：投递 + mark_sent + 审计 action=flush
     #[test]
     fn waiting_session_flushes_queue_head() {
         let fake = FakeInjector::ok();
-        let st = state_with(
-            vec![sess("s-wait", SessionStatus::Waiting, 8)],
-            fake.clone(),
-        );
+        // 使用普通 CLI 验证 Waiting 派发，Claude 的审批恢复另测绑定与拒绝。
+        let mut session = sess("s-wait", SessionStatus::Waiting, 8);
+        session.agent_type = AgentType::Codex;
+        let st = state_with(vec![session], fake.clone());
         let item = st.store.with(|c| {
-            enq(c, "s-wait", "常规消息");
+            inject_queue::enqueue_conn(c, "s-wait", "codex", "dev-1", "测试设备", "常规消息", 1000);
             inject_queue::next_pending_conn(c, "s-wait").unwrap()
         });
 
@@ -5146,6 +6165,207 @@ mod tests {
             .store
             .with(|c| inject_queue::next_pending_conn(c, "s-wait"))
             .is_none());
+    }
+
+    #[test]
+    fn winclose_task_7a_opencode_not_injectable_does_not_claim_or_write() {
+        let fake = FakeInjector::ok();
+        let mut session = sess("s-no-terminal", SessionStatus::Waiting, 0);
+        session.agent_type = AgentType::OpenCode;
+        let st = state_with(vec![session], fake.clone());
+        let item = st.store.with(|c| {
+            let id = crate::database::dao::opencode_action_arbitration::enqueue_without_id(
+                c,
+                "device",
+                "s-no-terminal",
+                "opencode",
+                "device",
+                "消息",
+            )
+            .unwrap();
+            inject_queue::get_conn(c, id).unwrap()
+        });
+        assert_eq!(try_flush(&st, &item, false), FlushOutcome::Deferred);
+        assert!(fake.ops().is_empty());
+        assert!(st
+            .store
+            .with(|c| inject_queue::is_pending_conn(c, item.id).unwrap()));
+    }
+
+    #[test]
+    fn winclose_task_7a_opencode_dialog_does_not_claim_or_write() {
+        let fake = FakeInjector::ok();
+        let mut session = sess("s-dialog", SessionStatus::Waiting, 21);
+        session.agent_type = AgentType::OpenCode;
+        let mut st = state_with(vec![session], fake.clone());
+        let probe_calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let calls = probe_calls.clone();
+        st.dialog_probe = std::sync::Arc::new(move |sid, pid| {
+            assert_eq!((sid, pid), ("s-dialog", 21));
+            calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Some(vec![crate::inject::dialog::DialogOption {
+                number: 1,
+                label: "确认".into(),
+                highlighted: true,
+            }])
+        });
+        let item = st.store.with(|c| {
+            let id = crate::database::dao::opencode_action_arbitration::enqueue_without_id(
+                c, "device", "s-dialog", "opencode", "device", "消息",
+            )
+            .unwrap();
+            inject_queue::get_conn(c, id).unwrap()
+        });
+        assert_eq!(try_flush(&st, &item, true), FlushOutcome::Deferred);
+        // NativeOnly 在探针和认领前拒绝旧路。
+        assert_eq!(probe_calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+        assert!(fake.ops().is_empty());
+        assert!(st
+            .store
+            .with(|c| inject_queue::is_pending_conn(c, item.id).unwrap()));
+    }
+
+    #[test]
+    fn winclose_task_7a_native_only_opencode_head_does_not_block_other_tool() {
+        let fake = FakeInjector::ok();
+        let mut oc = sess("s-shared-policy", SessionStatus::Waiting, 31);
+        oc.agent_type = AgentType::OpenCode;
+        // 空闲 Claude 使用普通非绑定通道，避免触发等待审批恢复门。
+        let claude = sess("s-shared-policy", SessionStatus::Idle, 32);
+        let st = state_with(vec![oc, claude], fake.clone());
+        st.store.with(|c| {
+            crate::database::dao::opencode_action_arbitration::enqueue_without_id(
+                c,
+                "device",
+                "s-shared-policy",
+                "opencode",
+                "device",
+                "OC 待发",
+            )
+            .unwrap();
+            enq(c, "s-shared-policy", "Claude 待发");
+        });
+        assert_eq!(flush_one(&st, "s-shared-policy", false), FlushOutcome::Sent);
+        assert_eq!(fake.recorded(), vec![(32, "Claude 待发".to_string())]);
+        st.store.with(|c| {
+            let pending = inject_queue::pending_for_session_conn(c, "s-shared-policy");
+            assert_eq!(pending.len(), 1);
+            assert_eq!(pending[0].agent_type, "opencode");
+        });
+    }
+
+    // ==== 任务 8：旧路径写屏障（flush 侧）====
+
+    /// 让事务（屏障第一半）：切路由进行中（同会话 write permit 在场）→ 本轮整轮让位
+    /// （不投递、不消费队首、不落账）；释放后下一轮照常投递——让位是暂时的，不是
+    /// 永久禁用，也不是失败。
+    ///
+    /// 跨工具隔离后 `flush_one`（无 agent_filter）只取非 OpenCode 队首，永远碰不到
+    /// 本例的 OpenCode 行（Deferred 发生在 permit 检查之前，屏障根本没参与）。要真测
+    /// 「write permit 让位 → 释放恢复」，须走按工具入口 `flush_one_reporting_production_for_tool`
+    /// ——与生产 `reconcile_once` / session-send 的按 SID+工具分流同一内核。
+    #[tokio::test]
+    async fn flush_yields_while_route_switch_holds_write_permit() {
+        let fake = FakeInjector::ok();
+        let mut session = sess("s-race", SessionStatus::Waiting, 21);
+        session.agent_type = AgentType::OpenCode;
+        let st = state_with(vec![session], fake.clone());
+        st.store.with(|c| {
+            crate::database::dao::settings::set_setting_conn(
+                c,
+                crate::services::opencode_native::policy::POLICY_KEY,
+                "legacy_compatible",
+            );
+            crate::database::dao::opencode_action_arbitration::enqueue_without_id(
+                c,
+                "device",
+                "s-race",
+                "opencode",
+                "device",
+                "屏障消息",
+            )
+            .unwrap();
+        });
+        // 生产侧 = `NativeHub::select_native_route` 持有同一把锁的 write permit
+        let switching = st.opencode_native.legacy_lock("s-race").write_owned().await;
+
+        let flush =
+            || flush_one_reporting_production_for_tool(&st, "s-race", "opencode", false).outcome;
+        assert_eq!(
+            flush(),
+            FlushOutcome::Deferred,
+            "切路由进行中必须让位（Deferred，非失败）"
+        );
+        assert!(
+            fake.recorded().is_empty(),
+            "切路由进行中不得向终端投递任何正文"
+        );
+        let left = st
+            .store
+            .with(|c| inject_queue::pending_for_session_conn(c, "s-race").len());
+        assert_eq!(left, 1, "让位轮不得消费队首");
+
+        drop(switching);
+        // 原生-only 策略（ffe4d9e0）下 OpenCode 旧终端写许可恒拒绝：释放屏障后
+        // 本轮仍 Deferred（策略面），但队首不被消费、零投递——屏障让位本身可逆，
+        // 不被误记为失败或已发送。Sent 弧线待策略面恢复旧路时再恢复断言。
+        assert_eq!(
+            flush(),
+            FlushOutcome::Deferred,
+            "原生-only 策略下旧路恒让位（非失败）"
+        );
+        assert!(fake.recorded().is_empty(), "策略拒绝亦零投递");
+        let left = st
+            .store
+            .with(|c| inject_queue::pending_for_session_conn(c, "s-race").len());
+        assert_eq!(left, 1, "策略让位轮亦不得消费队首");
+    }
+
+    /// 归属（屏障第二半）：已归 OpenCode Native 的会话，旧 FIFO 永不向终端投递——
+    /// 零注入、不消费队首、不落账（行留给用户处理，绝不代迁或重发）。
+    #[test]
+    fn native_owned_session_never_flushes_to_terminal() {
+        let fake = FakeInjector::ok();
+        let mut session = sess("s-owned", SessionStatus::Waiting, 22);
+        session.agent_type = AgentType::OpenCode;
+        let st = state_with(vec![session], fake.clone());
+        st.store.with(|c| {
+            crate::database::dao::opencode_action_arbitration::enqueue_without_id(
+                c,
+                "device",
+                "s-owned",
+                "opencode",
+                "device",
+                "旧待发",
+            )
+            .unwrap();
+            c.execute(
+                "INSERT INTO opencode_native_routes (session_id, service_id, runtime_pid, \
+                 runtime_started_at_ms, directory, route_state, claimed_at, updated_at) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, 'active', ?6, ?6)",
+                rusqlite::params![
+                    "s-owned",
+                    "svc-fixture",
+                    4242_i64,
+                    1_000_i64,
+                    "/tmp/p",
+                    2_000_i64
+                ],
+            )
+            .expect("标记原生归属");
+        });
+
+        assert_eq!(flush_one(&st, "s-owned", false), FlushOutcome::Deferred);
+        assert!(
+            fake.recorded().is_empty(),
+            "已归 Native 的会话绝不从旧 FIFO 出终端键"
+        );
+        let left = st
+            .store
+            .with(|c| inject_queue::pending_for_session_conn(c, "s-owned").len());
+        assert_eq!(left, 1, "不消费队首（不 mark_sent / 不 mark_failed）");
+        let audits = st.store.with(|c| write_audit::recent_conn(c, 10));
+        assert!(audits.is_empty(), "让位轮零审计（未投递即无终态）");
     }
 
     /// 快照无该会话（红·中断）不消费：jump=true 也不发（pid 无从定位），行挂起
@@ -5184,10 +6404,7 @@ mod tests {
     #[test]
     fn inject_failure_marks_failed_and_audits() {
         let fake = FakeInjector::failing("定位终端失败：pid 不存在");
-        let st = state_with(
-            vec![sess("s-wait", SessionStatus::Waiting, 9)],
-            fake.clone(),
-        );
+        let st = state_with(vec![sess("s-wait", SessionStatus::Idle, 9)], fake.clone());
         let item = st.store.with(|c| {
             enq(c, "s-wait", "hi");
             inject_queue::next_pending_conn(c, "s-wait").unwrap()
@@ -5388,7 +6605,7 @@ mod tests {
     fn confirm_baseline_page_read_happens_before_injection() {
         let fake = FakeInjector::ok();
         let mut st = state_with(
-            vec![sess("s-before", SessionStatus::Waiting, 251)],
+            vec![sess("s-before", SessionStatus::Idle, 251)],
             fake.clone(),
         );
         let reads: std::sync::Arc<std::sync::Mutex<Vec<usize>>> =
@@ -5409,6 +6626,8 @@ mod tests {
                         messages: Vec::new(),
                         truncated: false,
                         cwd: None,
+                        older_before: None,
+                        dsh_model_summary: None,
                     })
                 },
             ) as Box<crate::remote::content::MessageSourceFn>
@@ -5420,11 +6639,11 @@ mod tests {
         assert_eq!(
             flush_one_with(&st, "s-before", false, Some(60)),
             FlushOutcome::Submitted {
-                confirm_floor_ts: None,
+                confirm_floor_ts: Some(0),
                 confirm_body: "基线先于注入的消息".to_string(),
                 confirm_signature_enabled: false,
             },
-            "恒空复查页为 Unknown，撤销发送边界并保持中性 Submitted"
+            "空基线边界为 0，恒空复查页保持中性 Submitted，不能冒充已确认"
         );
         let reads = reads.lock().unwrap();
         assert!(!reads.is_empty(), "确认链必须取页（基线 + 轮询）");
@@ -5444,7 +6663,7 @@ mod tests {
     fn confirm_source_error_is_neutral_submitted_not_confirmed() {
         let fake = FakeInjector::ok();
         let mut st = state_with(
-            vec![sess("s-cferr", SessionStatus::Waiting, 252)],
+            vec![sess("s-cferr", SessionStatus::Idle, 252)],
             fake.clone(),
         );
         st.message_source = Box::new(|_, _, _| {
@@ -5459,9 +6678,13 @@ mod tests {
                     tool_args: None,
                     collapsed: false,
                     event_id: None,
+                    media: Vec::new(),
+                    blocks: Vec::new(),
                 }],
                 truncated: false,
                 cwd: None,
+                older_before: None,
+                dsh_model_summary: None,
             })
         });
         st.confirm_source = Box::new(|_, _, _| Err("CONTENT_READ_FAILED: 读失败".to_string()));
@@ -5484,7 +6707,7 @@ mod tests {
     fn confirm_floor_ts_is_carried_with_submitted_receipt() {
         let fake = FakeInjector::ok();
         let mut st = state_with(
-            vec![sess("s-floor", SessionStatus::Waiting, 253)],
+            vec![sess("s-floor", SessionStatus::Idle, 253)],
             fake.clone(),
         );
         let reads = std::sync::atomic::AtomicUsize::new(0);
@@ -5501,9 +6724,13 @@ mod tests {
                     tool_args: None,
                     collapsed: false,
                     event_id: None,
+                    media: Vec::new(),
+                    blocks: Vec::new(),
                 }],
                 truncated: false,
                 cwd: None,
+                older_before: None,
+                dsh_model_summary: None,
             })
         });
         st.store.with(|c| enq(c, "s-floor", "new body"));
@@ -5521,7 +6748,7 @@ mod tests {
     #[test]
     fn source_failure_after_baseline_clears_final_receipt_floor() {
         let mut st = state_with(
-            vec![sess("s-invalid", SessionStatus::Waiting, 257)],
+            vec![sess("s-invalid", SessionStatus::Idle, 257)],
             FakeInjector::ok(),
         );
         let reads = std::sync::atomic::AtomicUsize::new(0);
@@ -5538,9 +6765,13 @@ mod tests {
                         tool_args: None,
                         collapsed: false,
                         event_id: None,
+                        media: Vec::new(),
+                        blocks: Vec::new(),
                     }],
                     truncated: false,
                     cwd: None,
+                    older_before: None,
+                    dsh_model_summary: None,
                 })
             } else {
                 Err("CONTENT_CODEX_PIN_CHANGED".into())
@@ -5560,33 +6791,69 @@ mod tests {
         );
     }
 
+    /// 第一次读为注入前基线，后续轮询由用例按序提供页面。
+    fn flush_with_confirm_pages(
+        sid: &str,
+        page: impl Fn(usize) -> crate::remote::content::MessagesPage + Send + Sync + 'static,
+    ) -> FlushOutcome {
+        let fake = FakeInjector::ok();
+        let mut st = state_with(vec![sess(sid, SessionStatus::Idle, 259)], fake.clone());
+        let reads = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let source_reads = reads.clone();
+        st.confirm_source = Box::new(move |_, _, _| {
+            Ok(page(
+                source_reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst),
+            ))
+        });
+        st.store.with(|c| enq(c, sid, "new body"));
+        let outcome = flush_one_with(&st, sid, false, Some(510));
+        assert!(
+            reads.load(std::sync::atomic::Ordering::SeqCst) >= 3,
+            "必须读到基线和至少两拍复查页"
+        );
+        assert_eq!(fake.recorded(), vec![(259, "new body".to_string())]);
+        outcome
+    }
+
+    fn confirm_user_page(
+        rows: &[(&str, Option<i64>)],
+        truncated: bool,
+    ) -> crate::remote::content::MessagesPage {
+        crate::remote::content::MessagesPage {
+            messages: rows
+                .iter()
+                .enumerate()
+                .map(
+                    |(seq, &(body, ts))| crate::remote::content::SessionMessage {
+                        seq: seq as i64,
+                        role: "user".into(),
+                        kind: "user".into(),
+                        content: body.into(),
+                        ts,
+                        tool_name: None,
+                        tool_args: None,
+                        collapsed: false,
+                        event_id: None,
+                        media: Vec::new(),
+                        blocks: Vec::new(),
+                    },
+                )
+                .collect(),
+            truncated,
+            cwd: None,
+            older_before: None,
+            dsh_model_summary: None,
+        }
+    }
+
     #[test]
     fn truncated_followup_revokes_final_floor() {
-        let mut st = state_with(
-            vec![sess("s-trunc", SessionStatus::Waiting, 259)],
-            FakeInjector::ok(),
-        );
-        let reads = std::sync::atomic::AtomicUsize::new(0);
-        st.confirm_source = Box::new(move |_, _, _| {
-            let count = reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            Ok(crate::remote::content::MessagesPage {
-                messages: vec![crate::remote::content::SessionMessage {
-                    seq: 0,
-                    role: "user".into(),
-                    kind: "user".into(),
-                    content: if count == 0 { "old" } else { "new body" }.into(),
-                    ts: Some(if count == 0 { 150 } else { 200 }),
-                    tool_name: None,
-                    tool_args: None,
-                    collapsed: false,
-                    event_id: None,
-                }],
-                truncated: count > 0,
-                cwd: None,
-            })
+        let result = flush_with_confirm_pages("s-trunc", |read| match read {
+            0 => confirm_user_page(&[("old", Some(150))], false),
+            // 截断尾窗内只见同文、没有时间戳，位置无法与基线比较。
+            1 => confirm_user_page(&[("new body", None)], true),
+            _ => confirm_user_page(&[("new body", Some(200))], false),
         });
-        st.store.with(|c| enq(c, "s-trunc", "new body"));
-        let result = flush_one_with(&st, "s-trunc", false, Some(1));
         assert!(
             matches!(
                 result,
@@ -5601,45 +6868,12 @@ mod tests {
 
     #[test]
     fn ambiguous_then_unique_never_restores_confirmation_or_floor() {
-        let mut st = state_with(
-            vec![sess("s-ambiguous-then-unique", SessionStatus::Waiting, 260)],
-            FakeInjector::ok(),
-        );
-        let reads = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let source_reads = reads.clone();
-        st.confirm_source = Box::new(move |_, _, _| {
-            let count = source_reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            let message = |content: &str, ts| crate::remote::content::SessionMessage {
-                seq: 0,
-                role: "user".into(),
-                kind: "user".into(),
-                content: content.into(),
-                ts: Some(ts),
-                tool_name: None,
-                tool_args: None,
-                collapsed: false,
-                event_id: None,
-            };
-            let messages = if count == 0 {
-                vec![message("old", 100)]
-            } else if count == 1 {
-                vec![message("new body", 200), message("new body", 300)]
-            } else {
-                vec![message("new body", 300)]
-            };
-            Ok(crate::remote::content::MessagesPage {
-                messages,
-                truncated: false,
-                cwd: None,
-            })
+        let result = flush_with_confirm_pages("s-ambiguous-then-unique", |read| match read {
+            0 => confirm_user_page(&[("old", Some(100))], false),
+            // 两条记录共享同一源位置；后续仅剩一条也无法追溯是哪一条。
+            1 => confirm_user_page(&[("new body", Some(300)), ("new body", Some(300))], false),
+            _ => confirm_user_page(&[("new body", Some(300))], false),
         });
-        st.store
-            .with(|c| enq(c, "s-ambiguous-then-unique", "new body"));
-        let result = flush_one_with(&st, "s-ambiguous-then-unique", false, Some(510));
-        assert!(
-            reads.load(std::sync::atomic::Ordering::SeqCst) >= 3,
-            "必须读到歧义页与后续单条页"
-        );
         assert!(
             matches!(
                 result,
@@ -5653,9 +6887,50 @@ mod tests {
     }
 
     #[test]
+    fn repeated_body_at_distinct_timestamps_stays_unconfirmed() {
+        let result = flush_with_confirm_pages("s-ambiguous-bodies", |read| match read {
+            0 => confirm_user_page(&[("old", Some(100))], false),
+            _ => confirm_user_page(&[("new body", Some(200)), ("new body", Some(300))], false),
+        });
+        assert!(
+            matches!(
+                result,
+                FlushOutcome::Submitted {
+                    confirm_floor_ts: Some(100),
+                    ..
+                }
+            ),
+            "{result:?}"
+        );
+    }
+
+    #[test]
+    fn early_unknown_then_unique_user_confirms() {
+        let result = flush_with_confirm_pages("s-early-unknown", |read| match read {
+            0 | 1 => confirm_user_page(&[("old", Some(100))], false),
+            _ => confirm_user_page(&[("old", Some(100)), ("new body", Some(200))], false),
+        });
+        assert_eq!(result, FlushOutcome::Sent);
+    }
+
+    #[test]
+    fn truncated_long_history_with_visible_boundary_and_unique_new_user_confirms() {
+        let result = flush_with_confirm_pages("s-long-history", |read| {
+            let limit = super::super::confirm::PROBE_BASELINE_MESSAGE_LIMIT as i64;
+            let mut rows: Vec<_> = (1..=limit).map(|ts| ("old", Some(ts))).collect();
+            if read >= 2 {
+                rows.remove(0);
+                rows.push(("new body", Some(limit + 1)));
+            }
+            confirm_user_page(&rows, true)
+        });
+        assert_eq!(result, FlushOutcome::Sent);
+    }
+
+    #[test]
     fn baseline_keeps_older_than_fifty_user_bodies() {
         let mut st = state_with(
-            vec![sess("s-51", SessionStatus::Waiting, 258)],
+            vec![sess("s-51", SessionStatus::Idle, 258)],
             FakeInjector::ok(),
         );
         st.confirm_source = Box::new(|_, _, _| {
@@ -5671,10 +6946,14 @@ mod tests {
                         tool_args: None,
                         collapsed: false,
                         event_id: None,
+                        media: Vec::new(),
+                        blocks: Vec::new(),
                     })
                     .collect(),
                 truncated: false,
                 cwd: None,
+                older_before: None,
+                dsh_model_summary: None,
             })
         });
         st.store.with(|c| enq(c, "s-51", "body 0"));
@@ -5697,7 +6976,7 @@ mod tests {
     fn confirm_floor_is_none_when_baseline_has_same_body() {
         let fake = FakeInjector::ok();
         let mut st = state_with(
-            vec![sess("s-samefloor", SessionStatus::Waiting, 256)],
+            vec![sess("s-samefloor", SessionStatus::Idle, 256)],
             fake.clone(),
         );
         st.confirm_source = Box::new(|_, _, _| {
@@ -5712,9 +6991,13 @@ mod tests {
                     tool_args: None,
                     collapsed: false,
                     event_id: None,
+                    media: Vec::new(),
+                    blocks: Vec::new(),
                 }],
                 truncated: false,
                 cwd: None,
+                older_before: None,
+                dsh_model_summary: None,
             })
         });
         st.store.with(|c| enq(c, "s-samefloor", "same body"));
@@ -5729,8 +7012,8 @@ mod tests {
         );
     }
 
-    /// 修复轮 4：floor 只在可证明时给数值——页里有消息但无 user（历史不可比）
-    /// 或页截断 → floor None（前端永不清稿）。
+    /// 没有可定位的 user 时不能给出边界。有工具消息却无 user，或截断后
+    /// 只剩无时间戳的 user，均无法证明最新 user 的位置。
     #[test]
     fn confirm_floor_is_none_when_history_incomparable_or_truncated() {
         let cases = [
@@ -5746,21 +7029,25 @@ mod tests {
                     tool_args: None,
                     collapsed: false,
                     event_id: None,
+                    media: Vec::new(),
+                    blocks: Vec::new(),
                 }],
                 false,
             ),
-            // 有 user 但页截断 → 可能丢了更早 user
+            // 截断后只剩无时间戳的 user，无法取得最新源位置。
             (
                 vec![crate::remote::content::SessionMessage {
                     seq: 0,
                     role: "user".into(),
                     kind: "user".into(),
                     content: "visible user".into(),
-                    ts: Some(100),
+                    ts: None,
                     tool_name: None,
                     tool_args: None,
                     collapsed: false,
                     event_id: None,
+                    media: Vec::new(),
+                    blocks: Vec::new(),
                 }],
                 true,
             ),
@@ -5768,7 +7055,7 @@ mod tests {
         for (messages, truncated) in cases {
             let fake = FakeInjector::ok();
             let mut st = state_with(
-                vec![sess("s-floornone", SessionStatus::Waiting, 254)],
+                vec![sess("s-floornone", SessionStatus::Idle, 254)],
                 fake.clone(),
             );
             st.confirm_source = Box::new(move |_, _, _| {
@@ -5776,6 +7063,8 @@ mod tests {
                     messages: messages.clone(),
                     truncated,
                     cwd: None,
+                    older_before: None,
+                    dsh_model_summary: None,
                 })
             });
             st.store.with(|c| enq(c, "s-floornone", "body"));
@@ -5803,7 +7092,7 @@ mod tests {
     fn flush_one_end_to_end_unconfirmed_triage() {
         let fake = FakeInjector::ok();
         let mut st = state_with_probe(
-            vec![sess("s-e2f", SessionStatus::Waiting, 24)],
+            vec![sess("s-e2f", SessionStatus::Idle, 24)],
             fake.clone(),
             std::sync::Arc::new(|_, _, _| false),
         );
@@ -5817,6 +7106,8 @@ mod tests {
                         messages: Vec::new(),
                         truncated: false,
                         cwd: None,
+                        older_before: None,
+                        dsh_model_summary: None,
                     })
                 },
             ) as Box<crate::remote::content::MessageSourceFn>
@@ -5834,7 +7125,7 @@ mod tests {
         assert_eq!(
             outcome,
             FlushOutcome::Submitted {
-                confirm_floor_ts: None,
+                confirm_floor_ts: Some(0),
                 confirm_body: "端到端确认消息".to_string(),
                 confirm_signature_enabled: false,
             },
@@ -5922,7 +7213,7 @@ mod tests {
             std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
         let cap = probe_calls.clone();
         let st = state_with_probe(
-            vec![sess("s-sc", SessionStatus::Waiting, 25)],
+            vec![sess("s-sc", SessionStatus::Idle, 25)],
             FakeInjector::failing("定位终端失败：pid 不存在"),
             std::sync::Arc::new(move |t: &str, s: &str, stamp: &str| {
                 cap.lock()
@@ -6273,31 +7564,30 @@ mod tests {
         s2.agent_type = AgentType::OpenCode;
         let st2 = state_with(vec![s2], inj2.clone());
         st2.store.with(|c| {
-            inject_queue::enqueue_conn(
+            crate::database::dao::opencode_action_arbitration::enqueue_without_id(
                 c,
+                "dev-1",
                 "s-oc",
                 "opencode",
-                "dev-1",
                 "测试设备",
                 "opencode 插队",
-                1000,
             )
+            .unwrap()
         });
-        assert_eq!(
-            flush_one(&st2, "s-oc", true),
-            FlushOutcome::Held(HELD_REASON_STOP_UNVERIFIABLE.to_string()),
-            "opencode 无回合停判据 → Held（零按键，不猜成功）"
-        );
-        assert!(
-            inj2.ops().is_empty(),
-            "opencode 无判据时不得先按 Esc（实际 {:?}）",
-            inj2.ops()
-        );
-        assert_eq!(
-            held_reason_of(&st2, "s-oc", "opencode 插队").as_deref(),
-            Some(HELD_REASON_STOP_UNVERIFIABLE),
-            "Held 行持久 held"
-        );
+        // 退役后兼容策略不可授权，队列必须保留且零注入。
+        let error = crate::services::opencode_native::policy::write_policy(
+            &st2.store,
+            crate::services::opencode_native::policy::OpenCodeInteractionPolicy::LegacyCompatible,
+        )
+        .unwrap_err();
+        assert_eq!(error.code, "OC_LEGACY_DISABLED");
+        assert_eq!(flush_one(&st2, "s-oc", true), FlushOutcome::Deferred);
+        assert!(inj2.ops().is_empty());
+        st2.store.with(|c| {
+            let pending = inject_queue::pending_for_session_conn(c, "s-oc");
+            assert_eq!(pending.len(), 1);
+            assert_eq!(pending[0].content, "opencode 插队");
+        });
 
         // kimi 可输入态：仅正文（排队制，无 Esc/Tab）；无运行中回合 → Sent
         let inj3 = FakeInjector::ok();
@@ -6829,7 +8119,7 @@ mod tests {
     #[test]
     fn sent_persist_failure_marks_sent_persist_failed_and_blocks_jump_retry() {
         let conn = rusqlite::Connection::open_in_memory().unwrap();
-        crate::database::schema::init(&conn);
+        crate::database::schema::init(&conn).unwrap();
         crate::database::migration::migrate(&conn).unwrap();
         conn.execute_batch(
             "CREATE TRIGGER block_sent
@@ -7912,7 +9202,7 @@ mod tests {
     #[test]
     fn held_persist_failure_returns_failed_and_never_leaves_auto_claimable() {
         let conn = rusqlite::Connection::open_in_memory().unwrap();
-        crate::database::schema::init(&conn);
+        crate::database::schema::init(&conn).unwrap();
         // 模拟 held 写入故障（不动表结构，保证 pending/visible 读取仍正常）：
         // 任何写 held_reason 的 UPDATE 都 ABORT。mark_held 必失败；mark_failed 不受影响。
         conn.execute_batch(
@@ -9712,12 +11002,16 @@ mod tests {
             &[sess_completed("s-f01race", SessionStatus::Idle, 95)],
             &[sess("s-f01race", SessionStatus::Processing, 95)],
             1_000,
+            &Default::default(),
+            &Default::default(),
             2,
         );
         let old_ready = crate::remote::watcher::diff_transitions(
             &[sess("s-f01race", SessionStatus::Processing, 95)],
             &[sess_completed("s-f01race", SessionStatus::Idle, 95)],
             1_000,
+            &Default::default(),
+            &Default::default(),
             2,
         );
         assert_eq!(old_running.len(), 1, "旧快照 diff 必须产出运行事件");
@@ -12587,6 +13881,49 @@ mod tests {
     }
 
     #[test]
+    fn ordinary_text_and_jump_keep_uncertain_write_reserved() {
+        // 只实现旧接口，验证 trait 缺少零写证据时的保守默认值也能穿透派发与结算。
+        struct UncertainInjector(std::sync::atomic::AtomicUsize);
+        impl Injector for UncertainInjector {
+            fn locate_and_inject(&self, _pid: u32, _text: &str) -> Result<(), String> {
+                self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Err("提交后失去响应".into())
+            }
+            fn locate_and_send_key_inner(&self, _pid: u32, _key: &str) -> Result<(), String> {
+                panic!("不确定后禁止再发按键")
+            }
+        }
+        for jump in [false, true] {
+            let sid = if jump {
+                "uncertain-jump"
+            } else {
+                "uncertain-ordinary"
+            };
+            let injector =
+                std::sync::Arc::new(UncertainInjector(std::sync::atomic::AtomicUsize::new(0)));
+            let st = state_with(
+                vec![sess_kimi(sid, SessionStatus::Idle, 2724)],
+                injector.clone(),
+            );
+            let id = st.store.with(|c| {
+                let id = inject_queue::enqueue_conn(c, sid, "kimi", "dev", "test", "正文", 1);
+                inject_queue::enqueue_conn(c, sid, "kimi", "dev", "test", "后继", 2);
+                id
+            });
+            assert_eq!(
+                flush_one(&st, sid, jump),
+                FlushOutcome::HeldReserved("delivery_uncertain".into())
+            );
+            let row = st.store.with(|c| inject_queue::get_conn(c, id)).unwrap();
+            assert_eq!(row.recovery_reason.as_deref(), Some("delivery_uncertain"));
+            assert!(row.dispatch_reserved_at.is_some() && row.dispatch_token.is_some());
+            assert!(row.failed_reason.is_none() && row.sent_at.is_none());
+            assert_eq!(flush_one(&st, sid, false), FlushOutcome::Deferred);
+            assert_eq!(injector.0.load(std::sync::atomic::Ordering::SeqCst), 1);
+        }
+    }
+
+    #[test]
     fn uncertain_delivery_keeps_recovery_record_and_blocks_resend() {
         let store = crate::remote::pairing::DeviceStore::memory();
         let fake = FakeInjector::ok();
@@ -12596,21 +13933,16 @@ mod tests {
         let st = std::sync::Arc::new(st_plain);
         let id = store.with(|c| enq(c, "uncertain-send", "hello"));
         let item = store.with(|c| inject_queue::get_conn(c, id)).unwrap();
-        let (outcome, uncertain) = text_inject_failure_outcome(
-            false,
-            super::super::engine::InjectFailure {
+        let (outcome, uncertain) =
+            text_inject_failure_outcome(super::super::engine::InjectFailure {
                 message: "partial".into(),
                 fact: super::super::engine::InjectWriteFact::MayHaveWritten,
-            },
-        );
+            });
         assert!(uncertain);
-        let (zero, uncertain) = text_inject_failure_outcome(
-            false,
-            super::super::engine::InjectFailure {
-                message: "zero".into(),
-                fact: super::super::engine::InjectWriteFact::NotWritten,
-            },
-        );
+        let (zero, uncertain) = text_inject_failure_outcome(super::super::engine::InjectFailure {
+            message: "zero".into(),
+            fact: super::super::engine::InjectWriteFact::NotWritten,
+        });
         assert!(!uncertain);
         assert_eq!(zero, FlushOutcome::Failed("zero".into()));
         assert!(store
@@ -13728,6 +15060,31 @@ mod tests {
         assert_eq!(audit_count(&st), 0, "Deferred 不写审计");
     }
 
+    #[test]
+    fn unowned_held_and_failed_do_not_promote_relay_placeholder() {
+        let st = state_with(vec![], FakeInjector::ok());
+        for (sid, outcome) in [
+            ("held", FlushOutcome::Held("input_line_residue".into())),
+            ("failed", FlushOutcome::Failed("write_failed".into())),
+        ] {
+            let item = st.store.with(|c| {
+                let id = enq(c, sid, "消息");
+                barrier::claim_barrier_placeholder_conn(
+                    c, sid, id, "claude", 7, "other", 4242, 1111,
+                )
+                .unwrap();
+                inject_queue::get_conn(c, id).unwrap()
+            });
+            let before = gate_state(&st, sid).unwrap();
+            let failed = matches!(outcome, FlushOutcome::Failed(_));
+            let result = st
+                .store
+                .with(|c| settle(c, &st, &item, false, outcome, None));
+            assert_eq!(result.is_err(), failed);
+            assert_eq!(gate_state(&st, sid).unwrap(), before);
+        }
+    }
+
     // ===== R03-3（Major 1）：屏障绑定派发目标 pid =====
 
     /// **派发写入屏障时记录目标 pid**：自动派发 B 后，屏障行 `target_pid`
@@ -14517,6 +15874,7 @@ mod tests {
         let parsed = crate::monitor::opencode_parser::get_opencode_sessions_with_db_for_test(
             &db,
             &[process],
+            "ses-e2e-abort",
         );
         assert_eq!(parsed.len(), 1, "真实 SQLite 夹具必须解析出一张卡");
         let sid = parsed[0].id.clone();

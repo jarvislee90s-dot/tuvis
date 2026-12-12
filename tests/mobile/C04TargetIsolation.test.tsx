@@ -15,15 +15,6 @@ const HOST_B = "c04-host-b";
 type Identity = { agentType: "codex" | "claude"; expectedHostId: string };
 const A: Identity = { agentType: "codex", expectedHostId: HOST_A };
 
-// 目标接口暂未实现：保留现有参数位置，在末尾显式传入页面冻结身份。
-// 实施者若采用其他签名，应同步调整此处适配器，不能移除 URL 身份断言。
-const uploadForTarget = uploadAttachment as unknown as (
-  sid: string,
-  file: File,
-  signal: AbortSignal | undefined,
-  progress: undefined,
-  identity: Identity
-) => ReturnType<typeof uploadAttachment>;
 const subscribeForTarget = subscribeCodexThread as unknown as (
   sid: string,
   state: Parameters<typeof subscribeCodexThread>[1],
@@ -115,7 +106,7 @@ afterEach(() => {
 describe("C04 原目标隔离：生产请求入口", () => {
   it("附件上传绑定冻结工具和主机", async () => {
     // 目标：附件只写 A；时序：页面冻结 A 后上传；次数：1 次 POST；用户看到 A 的附件。
-    await uploadForTarget(SID, file(), undefined, undefined, A);
+    await uploadAttachment(SID, file(), { identity: A });
     expect(uploads).toHaveLength(1);
     assertIdentity(uploads[0], A);
   });
@@ -164,7 +155,7 @@ describe("C04 原目标隔离：生产请求入口", () => {
     rememberConfirmedHostId(HOST_A);
     const frozen = { ...A };
     rememberConfirmedHostId(HOST_B);
-    await uploadForTarget(SID, file(), undefined, undefined, frozen);
+    await uploadAttachment(SID, file(), { identity: frozen });
     const { result } = renderHook(() => useThreadForTarget(SID, true, frozen));
     await act(async () => {
       await result.current.refresh();
@@ -188,10 +179,7 @@ describe("C04 原目标隔离：生产请求入口", () => {
   ] as const)("同主机同 SID，工具顺序 %s → %s 时每次上传明确指定工具", async (first, second) => {
     // 目标：工具同 SID 不串台；时序：按两种顺序打开并上传；次数：2 次 POST；各自附件落在所属工具。
     for (const agentType of [first, second]) {
-      await uploadForTarget(SID, file(), undefined, undefined, {
-        agentType,
-        expectedHostId: HOST_A,
-      });
+      await uploadAttachment(SID, file(), { identity: { agentType, expectedHostId: HOST_A } });
     }
     expect(uploads).toHaveLength(2);
     assertIdentity(uploads[0], { agentType: first, expectedHostId: HOST_A });

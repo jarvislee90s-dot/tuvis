@@ -12,6 +12,8 @@ import { tauriInvokeMock } from "../msw/tauriMocks";
 import {
   useUsageBillingQuery,
   useUsageChannelOptionsQuery,
+  useUsageGroupedCostsQuery,
+  useUsageGroupedTrendQuery,
   useUsageModelDisplayNameSet,
   useUsageObservedEntriesQuery,
   useUsageCostsQuery,
@@ -37,7 +39,13 @@ import {
   usageProviderAliasDelete,
   usageProviderAliasUpsert,
 } from "@/lib/api/usageV2";
-import { mockPricingStatus, mockUsageCosts, resetUsageV2MockState } from "@/lib/usage/mockFixtures";
+import {
+  mockPricingStatus,
+  mockUsageCosts,
+  mockUsageGroupedCosts,
+  mockUsageGroupedTrend,
+  resetUsageV2MockState,
+} from "@/lib/usage/mockFixtures";
 import type { UsageFilters, UsageRange } from "@/types/usage";
 import type { ProviderAliasRule, TrendSelection } from "@/types/usageV2";
 
@@ -438,5 +446,107 @@ describe("V2 查询 hooks（src/lib/query/queries/usageV2.ts）", () => {
       result.current.observed.data!.find((entry) => entry.providerRaw === "openai")?.pricingProvider
     ).toBe("openai");
     expect(invokedCommands()).not.toContain("usage_collect");
+  });
+});
+
+describe("Task 3 分组趋势 / 分组费用查询 hooks", () => {
+  it("9. 键形状固定：只随 range / 该卡维度 / fallbackRate 变化，无轮询且不发旧渠道选项", async () => {
+    const { client, wrapper } = createWrapper();
+    const { result } = renderHook(
+      () => ({
+        trendModel: useUsageGroupedTrendQuery(LAST7D, "model"),
+        trendTool: useUsageGroupedTrendQuery(LAST7D, "tool"),
+        trendToday: useUsageGroupedTrendQuery(TODAY, "model"),
+        costsModel: useUsageGroupedCostsQuery(LAST7D, "model", "7.2"),
+        costsDefaultRate: useUsageGroupedCostsQuery(LAST7D, "model", ""),
+        costsTool: useUsageGroupedCostsQuery(LAST7D, "tool", "7.2"),
+      }),
+      { wrapper }
+    );
+
+    await waitFor(() => expect(result.current.trendModel.isSuccess).toBe(true));
+    await waitFor(() => expect(result.current.costsModel.isSuccess).toBe(true));
+    await waitFor(() => expect(result.current.costsDefaultRate.isSuccess).toBe(true));
+
+    const keys = client
+      .getQueryCache()
+      .getAll()
+      .map((query) => query.queryKey);
+    expect(keys).toContainEqual(["usage", "v2", "groupedTrend", LAST7D, "model"]);
+    expect(keys).toContainEqual(["usage", "v2", "groupedTrend", LAST7D, "tool"]);
+    expect(keys).toContainEqual(["usage", "v2", "groupedTrend", TODAY, "model"]);
+    expect(keys).toContainEqual(["usage", "v2", "costs", "grouped", LAST7D, "model", "7.2"]);
+    expect(keys).toContainEqual(["usage", "v2", "costs", "grouped", LAST7D, "model", ""]);
+    expect(keys).toContainEqual(["usage", "v2", "costs", "grouped", LAST7D, "tool", "7.2"]);
+    expect(
+      client
+        .getQueryCache()
+        .getAll()
+        .every((query) => query.options.refetchInterval === false)
+    ).toBe(true);
+    // 分组费用落在旧费用失效前缀之下（价格事件能一并刷新新旧费用缓存）。
+    expect(keys.some((key) => key[0] === "usage" && key[1] === "v2" && key[2] === "costs")).toBe(
+      true
+    );
+    const invoked = invokedCommands();
+    expect(invoked).not.toContain("usage_collect");
+    expect(invoked).not.toContain("usage_pricing_refresh");
+    expect(invoked).not.toContain("usage_channel_options");
+    expect(invoked.filter((cmd) => cmd === "usage_grouped_trend")).toHaveLength(3);
+    expect(invoked.filter((cmd) => cmd === "usage_grouped_costs")).toHaveLength(3);
+  });
+
+  it("10. 隐藏页（enabled:false）不发请求；采集与价格事件沿 USAGE_KEY 失效", async () => {
+    const { client, wrapper } = createWrapper();
+    const { result, rerender } = renderHook(
+      ({ active }: { active: boolean }) => ({
+        trend: useUsageGroupedTrendQuery(LAST7D, "model", { enabled: active }),
+        costs: useUsageGroupedCostsQuery(LAST7D, "model", "7.2", { enabled: active }),
+      }),
+      { wrapper, initialProps: { active: false } }
+    );
+    expect(result.current.trend.fetchStatus).toBe("idle");
+    expect(result.current.costs.fetchStatus).toBe("idle");
+    expect(invokedCommands()).toHaveLength(0);
+
+    rerender({ active: true });
+    await waitFor(() => expect(result.current.trend.isSuccess).toBe(true));
+    await waitFor(() => expect(result.current.costs.isSuccess).toBe(true));
+    expect(invokedCommands().filter((cmd) => cmd === "usage_grouped_trend")).toHaveLength(1);
+    expect(invokedCommands().filter((cmd) => cmd === "usage_grouped_costs")).toHaveLength(1);
+
+    // 采集 / 别名写 / 价格事件都沿既有前缀失效：分组键在同一前缀下被一并覆盖。
+    // 注：当前两条 query 仍有活跃 observer，await invalidate 会立刻重取并清掉 isInvalidated；
+    // 这里用**无 observer 的独立缓存**验证「前缀覆盖」的键匹配语义。
+    const cache = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    cache.setQueryData(["usage", "v2", "groupedTrend", LAST7D, "model"], {});
+    cache.setQueryData(["usage", "v2", "costs", "grouped", LAST7D, "model", "7.2"], {});
+    await cache.invalidateQueries({ queryKey: USAGE_KEY });
+    expect(
+      cache.getQueryState(["usage", "v2", "groupedTrend", LAST7D, "model"])?.isInvalidated
+    ).toBe(true);
+    expect(
+      cache.getQueryState(["usage", "v2", "costs", "grouped", LAST7D, "model", "7.2"])
+        ?.isInvalidated
+    ).toBe(true);
+    // 价格事件的旧前缀 ["usage","v2","costs"] 也覆盖分组费用（前缀匹配）。
+    const pricingCache = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    pricingCache.setQueryData(["usage", "v2", "pricing"], {});
+    pricingCache.setQueryData(["usage", "v2", "costs", "grouped", LAST7D, "model", "7.2"], {});
+    await pricingCache.invalidateQueries({ queryKey: ["usage", "v2", "costs"] });
+    expect(
+      pricingCache.getQueryState(["usage", "v2", "costs", "grouped", LAST7D, "model", "7.2"])
+        ?.isInvalidated
+    ).toBe(true);
+    // 迟到的旧维度数据不会冒充当前状态：切维度后键不同、缓存隔离。
+    expect(client.getQueryState(["usage", "v2", "groupedTrend", LAST7D, "tool"])).toBeUndefined();
+    // 活跃 query 也会因 USAGE_KEY 前缀失效而重取（采集 → 看板更新）。
+    await client.invalidateQueries({ queryKey: USAGE_KEY });
+    await waitFor(() =>
+      expect(invokedCommands().filter((cmd) => cmd === "usage_grouped_trend").length).toBe(2)
+    );
+    expect(invokedCommands().filter((cmd) => cmd === "usage_grouped_costs").length).toBe(2);
+    expect(mockUsageGroupedTrend(LAST7D, "model").series.length).toBeGreaterThan(0);
+    expect(mockUsageGroupedCosts(LAST7D, "model").groups.length).toBeGreaterThan(0);
   });
 });

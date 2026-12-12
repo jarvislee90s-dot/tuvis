@@ -836,7 +836,7 @@ describe("CodexSendFlow：队列暂停展示收敛（C04）", () => {
     expect(screen.queryByTestId("queue-resume")).toBeNull();
   });
 
-  it("queue_panel_empty_pause：无排队条目也无屏障 → 只有陈旧暂停行时面板自隐", async () => {
+  it("queue_panel_empty_pause_manual_resume：无排队条目也无屏障、线程级暂停需手动恢复 → 面板保留恢复队列入口", async () => {
     installFetch();
     routes.queueView = {
       actions: [],
@@ -845,12 +845,17 @@ describe("CodexSendFlow：队列暂停展示收敛（C04）", () => {
       queuePauseReason: "interrupt_uncertain",
     };
     render(<CodexQueuePanel sessionId="sess-1" />);
-    await flushAsync();
-    expect(screen.queryByTestId("codex-queue-panel")).toBeNull();
-    expect(screen.queryByTestId("codex-queue-paused")).toBeNull();
+    // 空队列不是「陈旧暂停」：stopPauseAutoResumes 缺省 = 无自动恢复路径，
+    // 手动 Resume 是唯一出口，不得被空队列自隐吞掉。
+    const resume = await screen.findByTestId("codex-queue-resume");
+    expect(resume).toBeVisible();
+    expect(screen.getByTestId("codex-queue-summary").getAttribute("data-paused")).toBe("true");
+    fireEvent.click(resume);
+    await waitFor(() => expect(queueResumeBodies).toHaveLength(1));
+    expect(JSON.parse(queueResumeBodies[0])).toEqual({ sessionId: "sess-1" });
   });
 
-  it("queue_panel_paused：队列视图 queuePaused=true → 展开后出暂停说明与唯一恢复队列入口（同一解除出口）", async () => {
+  it("queue_panel_paused：队列视图 queuePaused=true → 默认显示暂停说明与唯一恢复队列入口（同一解除出口）", async () => {
     installFetch();
     routes.queueView = {
       actions: [
@@ -862,20 +867,15 @@ describe("CodexSendFlow：队列暂停展示收敛（C04）", () => {
       queuePauseToken: "pause-p1",
     };
     render(<CodexQueuePanel sessionId="sess-1" />);
-    await waitFor(() => expect(screen.getByTestId("codex-queue-panel")).toBeTruthy());
-    // C04：默认折叠（摘要行）；展开后才出暂停说明与恢复入口
-    fireEvent.click(screen.getByTestId("codex-queue-toggle"));
-    expect(screen.getByTestId("codex-queue-paused")).toBeTruthy();
+    expect(await screen.findByTestId("codex-queue-paused")).toBeTruthy();
     fireEvent.click(screen.getByTestId("codex-queue-resume"));
     await flushAsync();
     expect(queueResumeBodies).toHaveLength(1);
-    expect(JSON.parse(queueResumeBodies[0])).toEqual({
-      sessionId: "sess-1",
-      pauseToken: "pause-p1",
-    });
+    // 用户显式继续发送会解除整个线程的暂停，有令牌也不降级成单条恢复。
+    expect(JSON.parse(queueResumeBodies[0])).toEqual({ sessionId: "sess-1" });
   });
 
-  it("queue_panel_pause_without_identity_never_sends_unscoped_resume", async () => {
+  it("queue_panel_without_token_only_resumes_on_explicit_click", async () => {
     installFetch();
     routes.queueView = {
       actions: [
@@ -887,12 +887,12 @@ describe("CodexSendFlow：队列暂停展示收敛（C04）", () => {
     };
     render(<CodexQueuePanel sessionId="sess-1" />);
     await waitFor(() => expect(screen.getByTestId("codex-queue-panel")).toBeTruthy());
-    fireEvent.click(screen.getByTestId("codex-queue-toggle"));
-    const resume = screen.getByTestId("codex-queue-resume") as HTMLButtonElement;
-    expect(resume.disabled).toBe(true);
-    fireEvent.click(resume);
-    await flushAsync();
+    const resume = screen.getByTestId("codex-queue-resume");
     expect(queueResumeBodies).toHaveLength(0);
+    expect(resume).toBeEnabled();
+    fireEvent.click(resume);
+    await waitFor(() => expect(queueResumeBodies).toHaveLength(1));
+    expect(JSON.parse(queueResumeBodies[0])).toEqual({ sessionId: "sess-1" });
   });
 });
 
@@ -1905,8 +1905,8 @@ describe("CodexSendFlow：Q2 round 7 提交时点冻结草稿版本（等待期�
       send: { queued: true, position: 1 },
     };
     await resumeViaPanel();
-    // 独立 composer 的本地草稿版本包含附件变化：原正文保留，提交的附件 A 清理，B 保留
-    expect((screen.getByTestId("composer-input") as HTMLTextAreaElement).value).toBe("A 的原文");
+    // 正文版本独立于附件，原正文及提交的附件 A 清理，新增 B 保留。
+    expect(screen.getByTestId("composer-input")).toHaveValue("");
     expect(screen.queryByText("a.bin")).toBeNull();
     expect(screen.getByText("wait-add.bin")).toBeTruthy();
     expect(screen.getByTestId("send-receipt-codex-queued").textContent).toContain("第1位");
@@ -2473,7 +2473,7 @@ describe("B6 X0 后到送达证据", () => {
     expect(postCount()).toBe(1);
   });
 
-  it("T1-E defense: changing session with the same actionId discards the old GET", async () => {
+  it("T1-E defense: changing session discards the old recovery panel and GET", async () => {
     vi.useFakeTimers();
     let releaseOldSession!: (response: Response) => void;
     const oldSessionResponse = new Promise<Response>((resolve) => {
@@ -2489,27 +2489,25 @@ describe("B6 X0 后到送达证据", () => {
     const view = render(<MessageComposer session={{ id: "sess-1" }} />);
     await flushAsync();
     const actionId = await sendToRecovery("保持动作标识并切换会话");
-    const oldPanel = screen.getByTestId("codex-recovery-panel");
+    expect(screen.getByTestId("codex-recovery-panel")).toBeVisible();
     expect(observeSignal.mock.calls[0][0].aborted).toBe(false);
+    expect(read.mock.calls).toEqual([[actionStatusPath(actionId)]]);
 
     view.rerender(<MessageComposer session={{ id: "sess-2" }} />);
     await flushAsync();
-    expect(screen.getByTestId("codex-recovery-panel")).not.toBe(oldPanel);
-    expect(panelActionShort()).toBe(actionId.slice(0, 8));
-    expect(read.mock.calls.length).toBeGreaterThan(1);
-    for (const [url] of read.mock.calls) {
-      expect(url).toBe(actionStatusPath(actionId));
-    }
+    expect(screen.queryByTestId("codex-recovery-panel")).toBeNull();
     expect(observeSignal.mock.calls[0][0].aborted).toBe(true);
-    expect(observeSignal.mock.calls.at(-1)?.[0].aborted).toBe(false);
+    expect(read.mock.calls).toEqual([[actionStatusPath(actionId)]]);
 
     await act(async () => {
       releaseOldSession(json(actionView(actionId, "old-session-turn")));
     });
     await flushAsync();
-    expect(screen.getByTestId("codex-recovery-title")).toBeVisible();
+    expect(screen.queryByTestId("codex-recovery-panel")).toBeNull();
     expect(screen.queryByText(/^已确认送达/)).toBeNull();
+    expect(read.mock.calls).toEqual([[actionStatusPath(actionId)]]);
     expect(postCount()).toBe(1);
+    expect(JSON.parse(sendBodies[0])).toMatchObject({ sessionId: "sess-1", actionId });
   });
 
   it("T1-E b6_x0_panel_auto_confirms_from_action_state", async () => {

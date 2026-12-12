@@ -43,6 +43,32 @@ pub(crate) fn get_or_create_persistent_id_conn(
     Ok(generated)
 }
 
+/// 删除设置键（不存在即 no-op）：程序定位「清除为自动」等显式归位语义
+pub fn delete_setting(key: &str) {
+    let conn = DB.lock().unwrap();
+    let _ = conn.execute("DELETE FROM settings WHERE key = ?1", [key]);
+}
+
+/// 可失败读取（全局连接版）：区分「缺键 = None」与「读取失败 = Err」。
+/// 程序定位等「失败不得当缺键回落」的路径必须用本函数。
+pub fn try_get_setting(key: &str) -> rusqlite::Result<Option<String>> {
+    let conn = DB.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    try_get_setting_conn(&conn, key)
+}
+
+/// 可失败写入（全局连接版）：报成功 = 真的落库。
+pub fn try_set_setting(key: &str, value: &str) -> rusqlite::Result<()> {
+    let conn = DB.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    try_set_setting_conn(&conn, key, value)
+}
+
+/// 可失败删除（全局连接版）：报成功 = 真的删除（缺键不算失败）。
+pub fn try_delete_setting(key: &str) -> rusqlite::Result<()> {
+    let conn = DB.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    conn.execute("DELETE FROM settings WHERE key = ?1", [key])?;
+    Ok(())
+}
+
 /// 连接级实现（供 DeviceStore.with 短临界区与单测直连内存库，与 session.rs 的 *_conn
 /// 模式一致）：调用方持锁传入 conn，本函数不自取任何锁
 pub(crate) fn get_setting_conn(conn: &Connection, key: &str) -> Option<String> {
@@ -126,7 +152,7 @@ mod tests {
 
     fn mem() -> Connection {
         let conn = Connection::open_in_memory().unwrap();
-        crate::database::schema::init(&conn);
+        crate::database::schema::init(&conn).unwrap();
         conn
     }
 

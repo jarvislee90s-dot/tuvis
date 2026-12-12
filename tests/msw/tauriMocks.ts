@@ -34,10 +34,13 @@ import {
   setMockTokenizerEstimateEnabled,
   mockUsageCollect,
   mockUsageCostCsv,
+  mockUsageCostTrend,
   mockUsageCosts,
   mockUsageCsv,
   mockUsageDashboard,
   mockUsageDistribution,
+  mockUsageGroupedCosts,
+  mockUsageGroupedTrend,
   mockUsageIdentities,
   mockUsageMode,
   mockUsageRecords,
@@ -546,7 +549,33 @@ export const tauriInvokeMock = vi.fn((cmd: string, args?: unknown) => {
     case "usage_distribution": {
       const range = (args as { range?: UsageRange } | undefined)?.range ?? { preset: "today" };
       const groupBy = (args as { groupBy?: DistributionGroup } | undefined)?.groupBy ?? "tool";
-      return Promise.resolve(mockUsageDistribution(range, groupBy));
+      // `.then`：fixture 的区间校验是同步 throw，必须装进 promise 才等价于命令 rejected。
+      return Promise.resolve().then(() => mockUsageDistribution(range, groupBy));
+    }
+    // 2026-12-09 用量看板四维 Task 3：分组趋势 / 分组费用（与浏览器 mock 同源同形）
+    case "usage_grouped_trend": {
+      const range = (args as { range?: UsageRange } | undefined)?.range ?? { preset: "last7d" };
+      const groupBy = (args as { groupBy?: DistributionGroup } | undefined)?.groupBy ?? "model";
+      return mockUsageMode() === "error"
+        ? Promise.reject({ code: "usage-db-failed", detail: "mam-mock-usage=error" })
+        : Promise.resolve().then(() => mockUsageGroupedTrend(range, groupBy));
+    }
+    case "usage_grouped_costs": {
+      const range = (args as { range?: UsageRange } | undefined)?.range ?? { preset: "last7d" };
+      const groupBy =
+        (args as { groupBy?: DistributionGroup } | undefined)?.groupBy ?? "billingProfile";
+      return mockUsageMode() === "error"
+        ? Promise.reject({ code: "usage-db-failed", detail: "mam-mock-usage=error" })
+        : Promise.resolve().then(() => mockUsageGroupedCosts(range, groupBy));
+    }
+    // 2026-12-09 增量 Task 4：费用时序（与 src/tauri-mock.ts 共用同源夹具）
+    case "usage_cost_trend": {
+      const range = (args as { range?: UsageRange } | undefined)?.range ?? { preset: "last7d" };
+      const view =
+        (args as { view?: "billingProfile" | "model" | "total" } | undefined)?.view ?? "total";
+      return mockUsageMode() === "error"
+        ? Promise.reject({ code: "usage-db-failed", detail: "mam-mock-usage=error" })
+        : Promise.resolve().then(() => mockUsageCostTrend(range, view));
     }
     case "usage_pricing_get":
       return mockUsageMode() === "error"

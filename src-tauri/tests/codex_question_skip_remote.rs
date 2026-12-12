@@ -247,7 +247,7 @@ type SharedConn = Arc<StdMutex<rusqlite::Connection>>;
 
 fn shared_conn() -> SharedConn {
     let conn = rusqlite::Connection::open_in_memory().expect("open memory db");
-    multi_agents_manager_lib::database::schema::init(&conn);
+    let _ = multi_agents_manager_lib::database::schema::init(&conn);
     multi_agents_manager_lib::database::migration::migrate(&conn).expect("migrate");
     Arc::new(StdMutex::new(conn))
 }
@@ -290,6 +290,8 @@ fn codex_app_session() -> Session {
         unread: false,
         turn_termination: multi_agents_manager_lib::session::TurnTermination::Unknown,
         unread_turned_green_at_ms: None,
+        dsh_instance_id: None,
+        dsh_subagent: None,
     }
 }
 
@@ -341,6 +343,7 @@ fn fixture() -> Fixture {
                 }
             })
         },
+        board_snapshot_source: None,
         fresh_session_snapshot: {
             let sessions = sessions.clone();
             Box::new(move |_| {
@@ -355,6 +358,8 @@ fn fixture() -> Fixture {
                     degraded: false,
                     scanned_at: std::time::Instant::now(),
                     relay_observations: Vec::new(),
+                    window_creations: Default::default(),
+                    version: 1,
                 }
             })
         },
@@ -362,7 +367,7 @@ fn fixture() -> Fixture {
         board_hidden_ids: Box::new(Vec::new),
         board_hidden_hide: Arc::new(|_| 0usize),
         board_hidden_unhide: Arc::new(|_| 0usize),
-        unread_mark_read: Arc::new(|_, _| ()),
+        unread_mark_read: Arc::new(|_, _, _| ()),
         session_close: Arc::new(|_| Ok(())),
         store: DeviceStore::Owned(conn.clone()),
         host_source: Box::new(
@@ -384,6 +389,11 @@ fn fixture() -> Fixture {
         rate_bucket_channels_source: Box::new(Vec::new),
         home_source: Box::new(|| None),
         injector: Arc::new(multi_agents_manager_lib::inject::engine::RealInjector),
+        opencode_native: std::sync::Arc::new(
+            multi_agents_manager_lib::services::opencode_native::NativeHub::new(
+                multi_agents_manager_lib::remote::pairing::DeviceStore::global(),
+            ),
+        ),
         resume_spawner: Arc::new(|_: &multi_agents_manager_lib::inject::resume::SpawnSpec| Ok(())),
         create_hub: Arc::new(CreateTaskHub::stub()),
         archive_source: Box::new(Vec::new),
@@ -395,6 +405,12 @@ fn fixture() -> Fixture {
         screen_probe: Arc::new(|_, _| None),
         codex_control: hub,
         desktop_language: Default::default(),
+        dsh_control: multi_agents_manager_lib::services::dsh_control::disabled_arc(),
+        dsh_auto_adapt_source: std::sync::Arc::new(
+            multi_agents_manager_lib::services::dsh_control::production::dsh_auto_adapt_enabled,
+        ),
+        dsh_console_mount: None,
+        dsh_console_upstream_source: None,
     });
     let app = router(state.clone());
     Fixture {

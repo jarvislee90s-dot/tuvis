@@ -4783,7 +4783,7 @@ fn question_heading_of_in_slice(lines: &[String]) -> String {
         // 无页签透传形态的既有回落（不改既有行为）
         lines[..first]
             .iter()
-            .rposition(|l| is_tab(l))
+            .rposition(is_tab)
             .or_else(|| lines[..first].iter().rposition(|l| l.contains('←')))
     };
     let start = match tab_idx {
@@ -4956,7 +4956,7 @@ fn screen_question_matches(lines: &[String], expected: &str) -> bool {
     } else {
         let tab_idx = lines
             .iter()
-            .rposition(|l| is_tab(l))
+            .rposition(is_tab)
             .or_else(|| lines.iter().position(|l| l.contains('←')));
         (tab_idx, tab_idx.map_or(0, |t| t + 1))
     };
@@ -13938,7 +13938,7 @@ mod tests {
             ]),
         );
         let valid = claude_single_select_one_question_screen();
-        let frames = vec![Some(valid), Some(lines(&["drifted garbage"]))];
+        let frames = [Some(valid), Some(lines(&["drifted garbage"]))];
         let index = std::cell::Cell::new(0usize);
         let mut terminal = crate::inject::mode::Closures {
             read: || {
@@ -14674,7 +14674,7 @@ mod tests {
             "→ Alpha",
             "1. Submit answers",
         ]);
-        let frames = vec![
+        let frames = [
             Some(page.clone()),
             Some(page),
             Some(review.clone()),
@@ -14767,7 +14767,7 @@ mod tests {
             "→ Alpha",
             "1. Submit answers",
         ]);
-        let frames = vec![
+        let frames = [
             Some(page.clone()),
             Some(page),
             Some(review.clone()),

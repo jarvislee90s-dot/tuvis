@@ -30,7 +30,7 @@ fn fresh_env() -> tempfile::TempDir {
 
 fn mem_db() -> rusqlite::Connection {
     let conn = rusqlite::Connection::open_in_memory().unwrap();
-    crate::database::schema::init(&conn);
+    crate::database::schema::init(&conn).unwrap();
     conn
 }
 
@@ -537,7 +537,7 @@ fn db_guard_and_final_key_session_lock_are_deadlock_free() {
             .unwrap_or_else(|e| e.into_inner());
         // 扫描线程在 DB 守卫内**不**取会话写锁：只写数据库
         let c = rusqlite::Connection::open_in_memory().unwrap();
-        crate::database::schema::init(&c);
+        crate::database::schema::init(&c).unwrap();
         let _ = crate::database::dao::question_wait::instance_payload_of(&c, "claude", &holder_sid);
         tx.send(()).unwrap();
     });
@@ -1072,14 +1072,17 @@ fn multiple_spool_events_same_session_are_consumed_without_copies() {
     assert_eq!(
         crate::monitor::hooks::read_clear_spool_groups(temp.path())
             .iter()
+            .filter(|g| g.session_id == sid)
             .map(|g| g.files.len())
             .sum::<usize>(),
         2
     );
     let first = apply_scan_question_events_with_conn(&conn, temp.path(), &[], &[]);
     assert!(first.ok);
+    // 并发测试共享进程内重试注册表；只核对本用例唯一 SID 的全部文件。
     let remaining: usize = crate::monitor::hooks::read_clear_spool_groups(temp.path())
         .iter()
+        .filter(|g| g.session_id == sid)
         .map(|g| g.files.len())
         .sum();
     assert_eq!(remaining, 0, "提交后不得留任何副本");
@@ -1091,6 +1094,7 @@ fn multiple_spool_events_same_session_are_consumed_without_copies() {
     assert!(second.ok);
     let remaining2: usize = crate::monitor::hooks::read_clear_spool_groups(temp.path())
         .iter()
+        .filter(|g| g.session_id == sid)
         .map(|g| g.files.len())
         .sum();
     assert_eq!(remaining2, 0, "下一轮不得复制 spool");
@@ -1128,7 +1132,9 @@ fn newer_clear_alone_releases_historical_conflict() {
         "较新 Clear 提交后旧冲突标记必须解除"
     );
     assert!(
-        crate::monitor::hooks::read_clear_spool_groups(temp.path()).is_empty(),
+        crate::monitor::hooks::read_clear_spool_groups(temp.path())
+            .iter()
+            .all(|g| g.session_id != sid),
         "解除后 spool 必须清空"
     );
     assert!(

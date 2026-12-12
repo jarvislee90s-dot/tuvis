@@ -407,6 +407,7 @@ function WorkspaceBoundDetail({
   // 本文件要覆盖的 F04 迟回执/清稿路径。
   const binding = useMemo(() => bindWorkspaceSend(store, workspaceId), [store, workspaceId]);
   return createElement(SessionDetail, {
+    expectedHostId: "board-test-host",
     session,
     onBack: () => {},
     workspaceKey: workspaceId,
@@ -457,9 +458,10 @@ function installDetailFetch(options: DetailFetchOptions = {}): string[] {
           { status: 200 }
         );
       }
-      if (url.pathname.endsWith("/session-messages")) {
+      if (url.pathname.endsWith("/session-messages/guarded")) {
         return new Response(
           JSON.stringify({
+            hostId: "board-test-host",
             messages: [
               {
                 seq: 0,
@@ -475,11 +477,12 @@ function installDetailFetch(options: DetailFetchOptions = {}): string[] {
           { status: 200 }
         );
       }
-      if (url.pathname.endsWith("/session-files")) {
+      if (url.pathname.endsWith("/session-files/guarded")) {
         if (options.filesFailure === "http") return new Response("no", { status: 500 });
         if (options.filesFailure === "network") throw new TypeError("network down");
         return new Response(
           JSON.stringify({
+            hostId: "board-test-host",
             files: (options.files ?? []).map((path) => ({
               path,
               lastSeq: 1,
@@ -597,7 +600,9 @@ describe("T05 预览目标校验边界", () => {
       expect(await screen.findByText("工作区消息")).toBeTruthy();
       // 等文件表请求真正完成（degraded 分支已落地）
       await waitFor(() =>
-        expect(calls.filter((path) => path.endsWith("/session-files")).length).toBeGreaterThan(0)
+        expect(
+          calls.filter((path) => path.endsWith("/session-files/guarded")).length
+        ).toBeGreaterThan(0)
       );
       await act(async () => {});
       expect(screen.queryByTestId("preview-stale-notice")).toBeNull();
@@ -732,6 +737,56 @@ describe("F04 发送回执与共享草稿版本", () => {
     const keyB = workspaceKey("https://test-host", sessionB);
     return { store, sessionA, sessionB, keyA, keyB };
   }
+
+  it.each(["submitted", "unknown"] as const)(
+    "普通终端 %s：A→B→A 恢复未核对保护，编辑后可发送新稿",
+    async (status) => {
+      const { store, sessionA, sessionB, keyA, keyB } = setup();
+      const mount = (workspaceId: string, session: Session) =>
+        render(createElement(WorkspaceBoundDetail, { store, workspaceId, session }));
+      const posts = () =>
+        vi
+          .mocked(fetch)
+          .mock.calls.filter(([url]) => String(url).includes("/session-send/guarded"));
+      store.setDraft(keyA, "原稿");
+      store.setAttachments(keyA, [
+        { id: "att-A", name: "a.txt", path: "/tmp/a", status: "ready", isImage: false },
+      ]);
+      const first = mount(keyA, sessionA);
+      await waitComposerInput();
+      await sendAndCaptureHang();
+      await act(async () => {
+        releaseDetailSend!(
+          Response.json(
+            status === "submitted"
+              ? { status, confirmFloorTs: 1, confirmBody: '原稿\n<file path="/tmp/a">' }
+              : { status, itemId: 7, error: "delivery_unknown" }
+          )
+        );
+        releaseDetailSend = null;
+      });
+      await waitFor(() => expect(screen.getByTestId("composer-send")).toBeDisabled());
+      first.unmount();
+      store.setDraft(keyB, "原稿");
+      const other = mount(keyB, sessionB);
+      await waitComposerInput();
+      expect(screen.getByTestId("composer-send")).toBeEnabled();
+      other.unmount();
+      mount(keyA, sessionA);
+      const input = await waitComposerInput();
+      expect(input).toHaveValue("原稿");
+      expect(screen.getByText("a.txt")).toBeVisible();
+      expect(screen.getByTestId("composer-send")).toBeDisabled();
+      fireEvent.click(screen.getByTestId("composer-send"));
+      await flushAsync();
+      expect(posts()).toHaveLength(1);
+      await typeDraft(input, "编辑后的新稿");
+      await sendAndCaptureHang();
+      expect(posts()).toHaveLength(2);
+      await act(async () => releaseDelivered());
+      expect(input).toHaveValue("");
+    }
+  );
 
   it("A 发送挂起 → 切 B → 回 A 输入新稿 → A 旧回执返回：新稿保留、B 不受影响", async () => {
     const { store, sessionA, sessionB, keyA, keyB } = setup();

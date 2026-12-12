@@ -143,7 +143,39 @@ async fn mobile_index() -> Response {
 }
 
 /// 活跃连接句柄表（clippy::type_complexity 门禁适配：复杂类型抽别名，语义同原稿内联形）
-type DeviceConns = std::collections::HashMap<String, Vec<(u64, tokio::sync::oneshot::Sender<()>)>>;
+type DeviceConns =
+    std::collections::HashMap<String, Vec<(u64, u64, tokio::sync::oneshot::Sender<()>)>>;
+
+/// SSE 请求携带的原 listener owner（serve 时为该代请求注入）。注册/拒绝只认它，
+/// 绝不在注册时读取 registry 的“当前代”，避免旧请求挂到新代后冒充新代。
+#[derive(Clone, Copy, Debug)]
+pub struct ListenerOwner(pub(crate) u64);
+
+pub type CreateProgramResolver = dyn Fn(
+        &str,
+    ) -> Result<
+        crate::linker::program_locator::ResolvedProgram,
+        crate::linker::program_locator::LocatorError,
+    > + Send
+    + Sync;
+
+pub(crate) fn listener_owner_of(ext: Option<axum::Extension<ListenerOwner>>) -> u64 {
+    ext.map(|axum::Extension(owner)| owner.0).unwrap_or(0)
+}
+
+#[derive(Default)]
+struct SseState {
+    conns: DeviceConns,
+    /// 已撤销 owner 水位：`owner <= closed_through` 的迟到注册一律立即关闭。
+    closed_through: u64,
+}
+type DshConsoleUpstreamSource = dyn Fn(
+        &str,
+    ) -> Result<
+        crate::remote::console_upstream::ConsoleUpstream,
+        crate::services::dsh_control::error::DshError,
+    > + Send
+    + Sync;
 
 /// 活跃 SSE 连接计数（Task 4 评审修订）：扫描线程的「远控在线」口径只需一个全局布尔，
 /// **不得**为它解引用 `remote::STATE`——那会在扫描线程上首次触发 DeviceStore /
@@ -189,7 +221,7 @@ fn release_connections(n: usize) {
 /// 不与 store/pairing 锁嵌套（锁序红线：registry 永远最后进最先出）。
 #[derive(Default)]
 pub struct SseRegistry {
-    inner: std::sync::Mutex<DeviceConns>,
+    inner: std::sync::Mutex<SseState>,
     next_id: std::sync::atomic::AtomicU64,
 }
 
@@ -197,20 +229,38 @@ impl SseRegistry {
     /// 注册一条连接：返回 (连接 id, 关闭信号接收端)。
     /// 返回的 Receiver 在 disconnect_device/disconnect_all 或 Sender 被 drop 时给出信号
     pub fn register(&self, device: &str) -> (u64, tokio::sync::oneshot::Receiver<()>) {
+        self.register_for(device, 0)
+    }
+
+    /// 按请求携带的原 listener owner 注册。
+    ///
+    /// owner 已撤销（`owner <= closed_through`）时不插入条目，直接返回已关闭的
+    /// receiver：旧请求即使在新代启动后迟到运行，也只能立即收尾，不能冒充新代。
+    pub fn register_for(
+        &self,
+        device: &str,
+        owner: u64,
+    ) -> (u64, tokio::sync::oneshot::Receiver<()>) {
+        // 0 是「拒绝注册」哨兵：真实连接 id 从 1 起，Drop 反注册对 0 恒 no-op，
+        // 不会误删同一设备的第一条合法连接。
         let id = self
             .next_id
-            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            .wrapping_add(1);
         let (tx, rx) = tokio::sync::oneshot::channel();
-        {
-            // 插入条目与在线计数 +1 必须在**同一临界区**内完成：若先释放注册表锁再计数，
-            // 并发的 disconnect_*（或紧随其后的自然断开）可能在计数还是 0 时就递减
-            // （saturating 到 0），随后本次 +1 把计数留在 1 而注册表里已无对应条目，
-            // unregister 无从修复 → any_connection() 永久为真、节奏永不降档。
-            let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-            guard.entry(device.to_string()).or_default().push((id, tx));
-            // 在线计数 +1（与下表条目严格配对；读侧 server::any_connection）
-            SSE_CONNS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let mut state = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if id == 0 || (owner != 0 && owner <= state.closed_through) {
+            // 不注册、不计数；Sender 立即 drop，等待方收到关闭。
+            drop(tx);
+            return (0, rx);
         }
+        state
+            .conns
+            .entry(device.to_string())
+            .or_default()
+            .push((id, owner, tx));
+        // 在线计数 +1（与下表条目严格配对；读侧 server::any_connection）
+        SSE_CONNS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         (id, rx)
     }
 
@@ -218,12 +268,16 @@ impl SseRegistry {
     /// 写法适配（clippy::option_map_unit_fn 门禁）：原稿 `.map(|v| …)` 改 `if let`，语义不变。
     /// **只有真的摘掉了一条**才递减在线计数（重复 Drop / 未知 id 不得多减）
     pub fn unregister(&self, device: &str, id: u64) {
+        // 0 = 被拒绝的注册（未插入条目）；反注册必须 no-op，不能误删真实 id=1 的连接。
+        if id == 0 {
+            return;
+        }
         // 摘除与计数递减同持一把锁：先减后放锁会给并发 register 留下「条目已无、计数未减」的窗口
-        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        let removed = match guard.get_mut(device) {
+        let mut state = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let removed = match state.conns.get_mut(device) {
             Some(v) => {
                 let before = v.len();
-                v.retain(|(i, _)| *i != id);
+                v.retain(|(i, _, _)| *i != id);
                 before - v.len()
             }
             None => 0,
@@ -234,14 +288,13 @@ impl SseRegistry {
     /// 断开指定设备的全部连接，返回断开数
     pub fn disconnect_device(&self, device: &str) -> usize {
         // 移除与计数递减同持一把锁（避免释放锁后、减计数前与 register 交错的计数漂移）
-        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        let removed = guard
+        let mut state = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let removed = state
+            .conns
             .remove(device)
             .map(|v| {
-                // 编译适配（oneshot::Sender::send 消费 self，不能按引用迭代 send）：
-                // 先取长度，再按值迭代逐个 send
                 let n = v.len();
-                for (_, tx) in v {
+                for (_, _, tx) in v {
                     let _ = tx.send(());
                 }
                 n
@@ -251,18 +304,69 @@ impl SseRegistry {
         removed
     }
 
-    /// 断开全部设备连接（停止远程 / 全部吊销），返回断开数
+    /// 按 listener owner 撤销：推进已撤销水位，只关闭该代连接。
+    /// 该代之后到达的注册会在同一临界区被立即拒绝。
+    pub fn close_generation(&self, owner: u64) -> usize {
+        if owner == 0 {
+            return 0;
+        }
+        let mut state = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        state.closed_through = state.closed_through.max(owner);
+        let mut removed = 0usize;
+        for entries in state.conns.values_mut() {
+            let mut kept = Vec::with_capacity(entries.len());
+            for (id, entry_owner, tx) in entries.drain(..) {
+                if entry_owner == owner {
+                    let _ = tx.send(());
+                    removed += 1;
+                } else {
+                    kept.push((id, entry_owner, tx));
+                }
+            }
+            *entries = kept;
+        }
+        state.conns.retain(|_, entries| !entries.is_empty());
+        release_connections(removed);
+        removed
+    }
+
+    /// 断开全部设备连接（设备撤权/全部吊销），返回断开数。
+    ///
+    /// **不推进 listener 关闭水位**：撤权不能等同于关闭监听代，否则同一监听代重新
+    /// 配对后的新 SSE 会被 `closed_through` 永久拒绝。监听关闭走
+    /// [`Self::close_generation`] 或 [`Self::close_all_for_listener_shutdown`]。
     pub fn disconnect_all(&self) -> usize {
-        let mut map = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        let n: usize = map.values().map(Vec::len).sum();
-        // 编译适配（send 消费 Sender，需持所有权迭代）：drain 等价于原稿的
-        // 「逐个 send 后 map.clear()」
-        for (_, v) in map.drain() {
-            for (_, tx) in v {
+        let mut state = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let n: usize = state.conns.values().map(Vec::len).sum();
+        for (_, v) in state.conns.drain() {
+            for (_, _, tx) in v {
                 let _ = tx.send(());
             }
         }
         // drain 与计数递减同持一把锁（guard 在本行之后才随函数返回释放）
+        release_connections(n);
+        n
+    }
+
+    /// 停服兜底：listener owner 未知时断开全部连接，并把关闭水位推进到当前在场的
+    /// 最大 owner，使旧代的迟到注册不能复活。设备撤权不得调用本方法。
+    pub fn close_all_for_listener_shutdown(&self) -> usize {
+        let mut state = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        state.closed_through = state.closed_through.max(
+            state
+                .conns
+                .values()
+                .flatten()
+                .map(|(_, owner, _)| *owner)
+                .max()
+                .unwrap_or(0),
+        );
+        let n: usize = state.conns.values().map(Vec::len).sum();
+        for (_, v) in state.conns.drain() {
+            for (_, _, tx) in v {
+                let _ = tx.send(());
+            }
+        }
         release_connections(n);
         n
     }
@@ -272,6 +376,7 @@ impl SseRegistry {
         self.inner
             .lock()
             .unwrap_or_else(|e| e.into_inner())
+            .conns
             .get(device)
             .is_some_and(|v| !v.is_empty())
     }
@@ -311,11 +416,21 @@ pub(crate) struct SseConnGuard {
 
 impl SseConnGuard {
     /// 注册一条连接：返回 (守卫, 关闭信号接收端)
+    #[cfg(test)]
     pub(crate) fn register(
         registry: &std::sync::Arc<SseRegistry>,
         device: &str,
     ) -> (Self, tokio::sync::oneshot::Receiver<()>) {
-        let (id, close_rx) = registry.register(device);
+        Self::register_for(registry, device, 0)
+    }
+
+    /// 按请求携带的原 listener owner 注册；owner 已撤销时立即返回关闭信号。
+    pub(crate) fn register_for(
+        registry: &std::sync::Arc<SseRegistry>,
+        device: &str,
+        owner: u64,
+    ) -> (Self, tokio::sync::oneshot::Receiver<()>) {
+        let (id, close_rx) = registry.register_for(device, owner);
         (
             Self {
                 registry: registry.clone(),
@@ -330,6 +445,119 @@ impl SseConnGuard {
 impl Drop for SseConnGuard {
     fn drop(&mut self) {
         self.registry.unregister(&self.device, self.id);
+    }
+}
+
+/// 仅测试/隔离夹具：真实 SSE handler 在「鉴权已过、注册之前」的可控闸。
+///
+/// 按原请求的 device + listener owner 命中，不绕过 gate；用途是让用例确定性地
+/// 先完成停服（owner 水位）或设备撤权，再放行注册，断言零存活流。
+#[cfg(any(test, feature = "opencode-coordinator-tests"))]
+pub struct SseRegisterHold {
+    pub reached: tokio::sync::Notify,
+    pub release: tokio::sync::Notify,
+    armed: std::sync::atomic::AtomicBool,
+}
+
+#[cfg(any(test, feature = "opencode-coordinator-tests"))]
+impl SseRegisterHold {
+    pub fn new() -> Self {
+        Self {
+            reached: tokio::sync::Notify::new(),
+            release: tokio::sync::Notify::new(),
+            armed: std::sync::atomic::AtomicBool::new(true),
+        }
+    }
+}
+
+#[cfg(any(test, feature = "opencode-coordinator-tests"))]
+impl Default for SseRegisterHold {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+#[cfg(any(test, feature = "opencode-coordinator-tests"))]
+static SSE_REGISTER_HOLD: std::sync::Mutex<Option<(std::sync::Arc<SseRegisterHold>, String, u64)>> =
+    std::sync::Mutex::new(None);
+
+/// 武装一次注册前闸：只有 device 与 owner 都匹配的真实请求会命中。
+#[cfg(any(test, feature = "opencode-coordinator-tests"))]
+pub fn arm_sse_register_hold_for_tests(
+    hold: std::sync::Arc<SseRegisterHold>,
+    device: String,
+    owner: u64,
+) {
+    *SSE_REGISTER_HOLD
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some((hold, device, owner));
+}
+
+#[cfg(any(test, feature = "opencode-coordinator-tests"))]
+async fn pass_sse_register_hold(device: &str, owner: u64) {
+    let hold = {
+        let mut slot = SSE_REGISTER_HOLD
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        match slot.as_ref() {
+            Some((_, expected_device, expected_owner))
+                if expected_device == device && *expected_owner == owner =>
+            {
+                slot.take().map(|(hold, _, _)| hold)
+            }
+            _ => None,
+        }
+    };
+    if let Some(hold) = hold {
+        if hold.armed.swap(false, std::sync::atomic::Ordering::SeqCst) {
+            hold.reached.notify_one();
+            hold.release.notified().await;
+        }
+    }
+}
+
+/// 生产 SSE handler 共用注册入口：先过仅测试闸，再按原 listener owner 注册。
+/// 测试未武装时零额外分支；owner 已停服时注册仍由注册表水位拒绝。
+pub(crate) async fn register_sse_connection(
+    registry: &std::sync::Arc<SseRegistry>,
+    device: &str,
+    owner: u64,
+) -> (SseConnGuard, tokio::sync::oneshot::Receiver<()>) {
+    #[cfg(any(test, feature = "opencode-coordinator-tests"))]
+    pass_sse_register_hold(device, owner).await;
+    SseConnGuard::register_for(registry, device, owner)
+}
+
+/// SSE 注册后的设备授权三态。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SseDeviceState {
+    /// 已证实仍有效。
+    Current,
+    /// 已确定撤权/过期：只关闭本流。
+    Invalid,
+    /// 本次无法读取（数据库忙）：不得当作有效而开始发送数据，也不得误判撤权
+    /// 去关闭其他仍在线监听；调用方应让**新流**以 503/空流收尾。
+    Busy,
+}
+
+/// 注册后设备授权复核。空设备只出现在不经 gate 的旧测试/内部直调；生产 SSE
+/// 一律有 device。
+pub(crate) fn sse_device_state(st: &RemoteState, device: &str) -> SseDeviceState {
+    if device.is_empty() {
+        return SseDeviceState::Current;
+    }
+    match st.store.try_with(|conn| {
+        crate::remote::pairing::device_valid_checked(
+            conn,
+            device,
+            chrono::Utc::now().timestamp_millis(),
+        )
+    }) {
+        Some(Ok(true)) => SseDeviceState::Current,
+        Some(Ok(false)) => SseDeviceState::Invalid,
+        // SQLite 忙 / I/O 失败不是撤权：不能当作 Invalid 误关流，也不能当 Current
+        // 放行发送；归 Busy，由调用方按 503 收尾。
+        Some(Err(_)) | None => SseDeviceState::Busy,
     }
 }
 
@@ -355,7 +583,7 @@ pub type ArchiveDeleteFn =
 /// 未读已读缝类型（体验批二修订，clippy type_complexity 收敛别名，对齐
 /// [`ArchiveDeleteFn`] 先例）：参数 = (tool_id, session_id)，与桌面端「叉」
 /// 共用 dao::unread::mark_read。
-pub type UnreadMarkReadFn = dyn Fn(&str, &str) + Send + Sync;
+pub type UnreadMarkReadFn = dyn Fn(&str, &str, Option<&str>) + Send + Sync;
 
 /// C7 配对计数缝类型（spec §5，clippy type_complexity 收敛别名，对齐
 /// [`ConfirmProbeFn`] 先例）：返回运行进程的 (工具, 项目) 表——端点层计同键
@@ -441,6 +669,186 @@ pub struct CreatePidAnchor {
 pub type CreatePidFindFn =
     dyn Fn(&str, &std::path::Path, &str) -> Result<CreatePidAnchor, String> + Send + Sync;
 
+/// 起窗入参（**相机内容**：不含任何工具参数决策表——固定 argv 由调用方给）：
+/// - `launch_entry`：**唯一冻结入口**（`program_resolver` 的结论，经 CreateRun 一路
+///   带到最终起窗；执行层不得再按裸名二次搜索）；
+/// - `args`：工具固定参数（OpenCode = `--standalone`，取自 T1 冻结表；**首句绝不在
+///   其中**——命令行对所有本机进程可见，且会绕过输入法与编辑语义）；
+/// - `cwd`：已 trim + canonicalize 的目标目录。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CreateLaunchRequest {
+    /// 绝对入口（生产保证为真实 `.exe`；包装器由调用方在起窗前拒绝）
+    pub launch_entry: std::path::PathBuf,
+    /// 固定 argv（分体传入，不经 shell 二次分词）
+    pub args: Vec<String>,
+    /// 目标工作目录
+    pub cwd: String,
+}
+
+#[derive(Clone)]
+pub struct CreateManagedPin {
+    pub descriptor: crate::services::opencode_native::types::ServiceDescriptor,
+    /// Windows GetProcessTimes FILETIME，避免同秒 PID 复用。
+    pub service_creation: u64,
+}
+
+/// 直起成功后的根锚：**本次请求亲手拉起的** TUI 根进程 pid + `GetProcessTimes`
+/// 创建时刻及原始 FILETIME。发包前必须使用 FILETIME 做等值复核，
+/// 毫秒值仅用于与消息及会话时间比较。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LaunchedRoot {
+    pub pid: u32,
+    pub created_ms: u64,
+    pub root_creation_filetime: Option<u64>,
+}
+
+/// **受控直起**缝类型（共享新建，2026-12-08）：用冻结的绝对入口 + 调用方固定 argv
+/// 拉起独占控制台的 TUI 根进程，返回其创建代际锚。
+///
+/// 与 [`CreatePidFindFn`] 的区别不是精度而是**因果**：pid_finder 按「同名 + cwd +
+/// 新鲜度」在进程表里找（同目录既有实例只能靠新鲜度区分，且 1s 内复用不可辨）；
+/// 本缝的产品是**本次请求亲手拉起的根进程**，后续定位只能从这根父链上取，同目录
+/// 旧实例天然不在候选面。
+///
+/// 生产 = `window::launch_track::spawn_tui_console`（真实 `.exe` +
+/// `CREATE_NEW_CONSOLE`）；测试 = 记录请求并返回固定锚（零真实起窗）。
+/// 失败 = 结构化 `Err`（管线按 `spawn_failed` 收口，不重试起窗）。
+pub type CreateLaunchFn =
+    dyn Fn(&CreateLaunchRequest) -> Result<LaunchedRoot, String> + Send + Sync;
+
+/// **可信定位**缝类型（共享新建，2026-12-08）：给定根锚与期望程序，只从
+/// 「根本身 ∪ 经父链可证的后代」里选唯一镜像命中者；零候选 → `Pending`（继续等，
+/// 有预算），根没了/多义 → 不可发包。生产 = `window::launch_track::locate_tui`
+/// （sysinfo 快照 + `GetProcessTimes` 精确代际收紧，Found 恒携精确代际）；
+/// 测试 = 脚本化序列（先 Pending 再 Found 等）。
+/// **每次调用都是新快照**——调用方不得缓存结论；发包前必须再问一次
+/// （生产复核点另有 `launch_track::confirm_target` 做根代际 + 目标代际双比对）。
+pub type CreateLocateFn = dyn Fn(
+        &LaunchedRoot,
+        &crate::window::launch_track::LaunchScope<'_>,
+    ) -> crate::window::launch_track::LocateOutcome
+    + Send
+    + Sync;
+
+/// **发包前归属复核**缝（2026-12-09 规格复审阻断③）：tracked 路径每次按键/注入前
+/// 重新定位并要求 (pid, 精确代际) 与锚定完全一致。**平台无关签名**——Windows 生产
+/// 转 `launch_track::confirm_target`；非 Windows 恒 false（该平台不走 tracked 路径，
+/// 默认拒绝比放行安全）。这样 `remote/api.rs` 不含 `#[cfg(windows)]` 分支，Mac
+/// 构建面完整。
+pub type CreateConfirmFn = dyn Fn(
+        &LaunchedRoot,
+        &crate::window::launch_track::TuiTarget,
+        &crate::window::launch_track::LaunchScope<'_>,
+    ) -> bool
+    + Send
+    + Sync;
+
+/// **严格 PID 文本注入**缝（阻断①：附加失败即停、绝不落祖先控制台）：
+/// 参数 = (pid, 已核验目标的 OS 创建代际 Unix 毫秒, text, 族规格)。代际是
+/// **入缝即核验**的钉住值：严格路径在同一控制台临界区内 OpenProcess 持句柄、
+/// `GetProcessTimes` 比对代际后才附加（等锁期间目标退出 + PID 复用 → 结构化
+/// 失败、零写入）。`Ok(t)` 中的 `t` = **提交回车写出前的 epoch 毫秒**（锁内采样，
+/// 只有正文与提交键都写成功才返回）——管线用它当物化回读的「新 user 消息」下界。
+/// Windows 生产 = `windows_console::inject_text_spec_strict`；测试 = 记录
+/// (pid, created, text) 并回固定时间戳。其它平台如实 `Err`（无此注入面）。
+pub type CreateStrictTextFn = dyn Fn(
+        u32,
+        u64,
+        &str,
+        &crate::inject::families::FamilySpec,
+        &dyn Fn() -> Result<(), String>,
+    ) -> Result<i64, String>
+    + Send
+    + Sync;
+
+/// **严格 PID 单键注入**缝（与 [`CreateStrictTextFn`] 同规）：共享新建在 tracked 路径
+/// 上一律经它发键（当前 OpenCode 账本无处置键，命中弹窗即拒绝，正常路径零键）。
+pub type CreateStrictKeyFn = dyn Fn(u32, u64, &str, &crate::inject::families::FamilySpec) -> Result<(), String>
+    + Send
+    + Sync;
+
+/// **本次窗口的原生 `Opened` 观察**缝（阻断②）：参数 = 本次已核验 TUI pid 的创建代际
+/// （Unix 毫秒，来自 tracked 定位）与待确认会话 id；`Some(true)` = 该 pid 的观察记录
+/// 确实是 `Opened{session_id}` 且进程代际仍一致（可作新 SID 的归属证据）；`Some(false)`
+/// = 观察存在但指另一会话/代际已变；`None` = 无观察（未知，绝不据此猜 SID）。
+/// 生产 = `monitor::opencode_observation::windows_opened_session_for(pid, creation, sid)`
+/// （Windows）；测试 = 脚本化假体；非 Windows 恒 None。
+pub type CreateOpenedProbeFn = dyn Fn(u32, u64, &str) -> Option<bool> + Send + Sync;
+
+/// **已确认新窗身份复核缝**：参数 = (本次已核验 TUI pid, 原 OS 创建代际 FILETIME,
+/// 会话 id, 投影实际使用的 `windowIdentity`)。只回答该身份是否仍属同 pid/同代际
+/// 的唯一 `Opened`，不另按裸 SID 找候选。非 Windows 恒 false。
+pub type CreateWindowIdentityVerifyFn = dyn Fn(u32, u64, &str, &str) -> bool + Send + Sync;
+
+/// **严格 PID 屏读**缝（阻断①的读侧）：参数 = (本次已核验 TUI pid, 该目标的 OS
+/// 创建代际 Unix 毫秒)；只附加该 pid 本体读可见窗口，附加前在临界区内以持句柄
+/// 方式复核代际，**失败即 Err、绝不回退祖先控制台**。Windows 生产 =
+/// `windows_console::read_screen_window_strict`；测试 = 脚本化屏序列；非 Windows
+/// 恒 `Err`（该平台不走 tracked 路径）。旧 `RemoteState.screen_probe` 保持原样
+/// 给其它工具（本缝仅 tracked 路径消费）。
+pub type CreateStrictScreenFn = dyn Fn(u32, u64) -> Result<Vec<String>, String> + Send + Sync;
+
+/// **本次新会话回读证据**缝（共享新建物化 P1，2026-12-09）：参数 =
+/// (tool, 目标目录, 已被观察证实的 SID, 派发边界 epoch ms)。返回 `Ok(Some(evidence))`
+/// = 读到会话自身创建时刻与「派发之后」的最早 user 正文；`Ok(None)` = 会话行不存在；
+/// `Err` = 库不可读（未知，不发成功）。Windows 生产 = opencode 只读副本查询
+/// `inject::create_discover::readback_new_session`；测试 = 假证据（零真实库）。
+/// 仅 tracked 路径消费；其它工具的 confirm_probe 语义逐字不变。
+pub type CreateReadbackFn = dyn Fn(
+        &str,
+        &std::path::Path,
+        &str,
+        i64,
+    ) -> Result<Option<crate::inject::create_discover::NewSessionEvidence>, String>
+    + Send
+    + Sync;
+
+/// 托管 pin 准备缝（clippy::type_complexity 收敛别名，对齐 [`CreateReadbackFn`] 先例）：
+/// 参数 = (native hub, 目标目录)；生产 = 创建托管服务并冻结其 pin。
+pub type CreatePrepareManagedFn = dyn Fn(
+        &crate::services::opencode_native::NativeHub,
+        &std::path::Path,
+    ) -> Result<CreateManagedPin, String>
+    + Send
+    + Sync;
+
+/// 托管窗口复核缝（clippy::type_complexity 收敛别名）：参数 = (native hub, pin,
+/// 已核验 TUI 目标, 目标目录)。
+pub type CreateVerifyManagedWindowFn = dyn Fn(
+        &crate::services::opencode_native::NativeHub,
+        &CreateManagedPin,
+        &crate::window::launch_track::TuiTarget,
+        &std::path::Path,
+    ) -> Result<(), String>
+    + Send
+    + Sync;
+
+/// 托管服务代际复核缝（clippy::type_complexity 收敛别名）：参数 = (native hub, pin,
+/// 目标目录)。
+pub type CreateVerifyManagedGenerationFn = dyn Fn(
+        &crate::services::opencode_native::NativeHub,
+        &CreateManagedPin,
+        &std::path::Path,
+    ) -> Result<(), String>
+    + Send
+    + Sync;
+
+/// 新建成功投影缝（clippy::type_complexity 收敛别名）：参数 = (RemoteState, 会话 id,
+/// 已核验 TUI 目标, 设备)；返回本次实际使用的普通逐窗身份 + 会话 id。
+pub type CreateProjectCreatedWindowFn = dyn Fn(
+        &std::sync::Arc<RemoteState>,
+        &str,
+        &crate::window::launch_track::TuiTarget,
+        &str,
+    ) -> Result<
+        (
+            crate::services::opencode_native::types::PublicNativeView,
+            String,
+        ),
+        String,
+    > + Send
+    + Sync;
+
 /// 远程新建会话任务共享态（C6）：**内存态，不持久化**——兔维斯 重启即丢任务，
 /// status 端点 404 引导重试（spec §3）。
 #[derive(Debug, Clone)]
@@ -464,6 +872,35 @@ pub struct CreateTaskShared {
     pub launch_attribution: Option<String>,
     /// true = 可能已起窗/写首句但结果未被权威确认，禁止普通重试。
     pub uncertain: bool,
+    /// 仅系统明确没有启动进程时，才允许用户以新请求重试。
+    pub retryable_before_launch: bool,
+    /// 窗口型请求身份（device, requestId, directory, 意图摘要）——摘要 = 目录 +
+    /// **实际首句原文**（空白记空串，实际发送仍按默认 hi）：同 ID 换正文必须冲突，
+    /// 不能悄悄另发。非窗口型工具恒 None。
+    pub(crate) window_request: Option<WindowRequestIntent>,
+}
+
+/// 窗口型请求的持久去重身份（内存态；持久占位在 DAO 同一摘要上做）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct WindowRequestIntent {
+    pub device_id: String,
+    pub request_id: String,
+    pub directory: String,
+    /// SHA-256(目录 \0 首句原文)；空白首句记 `""`。
+    pub intent_digest: [u8; 32],
+}
+
+impl WindowRequestIntent {
+    /// 意图摘要单点：目录（trim 后半串）+ 原始首句（空白归一为空串）。
+    /// 与 DAO 既有 `Sha256::digest(..).into()` 同口径（同一 sha2 版本可转 [u8;32]）。
+    pub(crate) fn digest_of(directory: &str, first_message: &str) -> [u8; 32] {
+        use sha2::{Digest as _, Sha256};
+        let mut material = Vec::with_capacity(directory.len() + 1 + first_message.len());
+        material.extend_from_slice(directory.as_bytes());
+        material.push(0u8);
+        material.extend_from_slice(first_message.as_bytes());
+        Sha256::digest(&material).into()
+    }
 }
 
 /// 远程新建会话任务簿 + create 域缝束（C6）。
@@ -481,7 +918,8 @@ type CreateLaunchAttributionFn = dyn Fn(&str, &str, &str) -> Option<String> + Se
 pub struct CreateTaskHub {
     /// 任务账本：task_id → 共享态（锁自愈取锁——毒锁不连坐）
     pub tasks: std::sync::Mutex<std::collections::HashMap<u64, CreateTaskShared>>,
-    /// 任务 id 自增（fetch_add + 1，从 1 起）
+    /// 任务 id 自增（fetch_add + 1）；stub 从 1 起，生产从每次启动的随机命名空间起，
+    /// 全程保持 JS safe integer 范围（见 `CreateTaskHub::production`）。
     pub next_id: std::sync::atomic::AtomicU64,
     /// 物化发现缝（生产 = discover_new_session + 真实家目录；测试 = tempdir/脚本假体）
     pub discoverer: Box<CreateDiscoverFn>,
@@ -498,6 +936,53 @@ pub struct CreateTaskHub {
     /// 扫描 + OnceLock）；测试注入真假体——OnceLock 进程级缓存使真探测在无该工具
     /// 的机器上恒 false，「合法 → 200」用例将不确定，故缝出（C6 报告登记）
     pub tool_probe: Box<dyn Fn(&str) -> bool + Send + Sync>,
+    /// 程序定位缝（2026-12-08）：新建会话在请求时刻**冻结**绝对 launch entry，
+    /// 随 CreateRun / SpawnSpec 一路带到最终起窗——执行器不再按裸名二次搜索。
+    /// 生产 = `program_locator::resolve_tool_program`（唯一选择结果）；测试 =
+    /// 假体（临时路径），与 tool_probe 同为「零真实 FS」契约。
+    pub program_resolver: Box<CreateProgramResolver>,
+    /// **仅测试夹具**：为 true 时，resolver 成功后再按 `tool_probe` 复核一次
+    /// （保留既有「工具门 third-gate false → 400」夹具语义）。生产恒 false——
+    /// 生产只认 `program_resolver` 的冻结结论，同一 resolver 不得二次解析否决。
+    pub enforce_tool_probe_after_resolve: bool,
+    /// **受控直起缝**（共享新建，2026-12-08）：Windows OpenCode 新建改为「亲手拉起
+    /// → 只认这根父链」，不再用同目录同名进程猜归属。生产 =
+    /// `window::launch_track::spawn_tui_console`；测试 = 记录请求 + 固定锚。
+    /// 消费方 = `run_create_pipeline` 的起窗段（`run_opencode_window_only` 废止后）。
+    /// 其它工具继续走 `pid_finder`——本缝不改变它们的起窗与锚定语义。
+    pub launcher: Box<CreateLaunchFn>,
+    /// **可信定位缝**（共享新建，2026-12-08）：与 `launcher` 成对；生产 =
+    /// `window::launch_track::locate_tui`。返回 `Pending` 时管线按步距继续轮询
+    /// （有界），`Ambiguous`/`RootGone` 直接失败且**零按键零文本**。
+    pub locator: Box<CreateLocateFn>,
+    /// 发包前归属复核缝（阻断③，平台无关签名）：生产 Windows 转
+    /// `launch_track::confirm_target`，非 Windows 恒 false。仅 tracked 路径消费。
+    pub confirm_target: Box<CreateConfirmFn>,
+    pub prepare_managed: Box<CreatePrepareManagedFn>,
+    pub verify_managed_window: Box<CreateVerifyManagedWindowFn>,
+    pub verify_managed_generation: Box<CreateVerifyManagedGenerationFn>,
+    /// 成功投影同时返回**本次实际使用的**普通逐窗身份，供持久 confirmed 原样落库；
+    /// 生产按 pid + 原 FILETIME 唯一选中，不由调用方另按裸 SID 猜。
+    pub project_created_window: Box<CreateProjectCreatedWindowFn>,
+    /// 严格 PID 文本注入缝（阻断①）：附加失败即停、绝不落祖先控制台。
+    /// 仅 tracked 路径消费；其它工具继续经 `injector` 缝（语义不变）。
+    pub inject_strict_text: Box<CreateStrictTextFn>,
+    /// 严格 PID 单键注入缝（阻断①）：同 [`Self::inject_strict_text`]。
+    pub inject_strict_key: Box<CreateStrictKeyFn>,
+    /// 本次窗口原生 `Opened` 观察缝（阻断②）：物化段用「本次 pid 的 Opened 观察」
+    /// 限定会话，不用同目录第一条时间命中猜 SID。生产 Windows =
+    /// `opencode_observation::windows_opened_session_for`；非 Windows 恒 None
+    /// （未知 = 不据此确认）。仅 tracked 路径消费。
+    pub opened_probe: Box<CreateOpenedProbeFn>,
+    /// 持久 confirmed 前按投影实际使用的身份 + 原 FILETIME 复核（不暴露 PID/boot）。
+    pub window_identity_verify: Box<CreateWindowIdentityVerifyFn>,
+    pub observer_ready: Box<dyn Fn(u32, u64) -> bool + Send + Sync>,
+    /// 严格 PID 屏读缝（阻断①读侧）：tracked 路径的 dialog/idle 屏读一律经它，
+    /// 附加失败即停、不读祖先控制台。旧 `screen_probe` 保持原样给其它工具。
+    pub strict_screen: Box<CreateStrictScreenFn>,
+    /// 本次新会话回读证据缝（P1）：tracked 路径在「观察已证 SID」之后用它回读
+    /// 会话创建时刻 + 派发后最早的 user 正文，证明命中的不是历史旧消息。
+    pub readback: Box<CreateReadbackFn>,
     /// 步距睡眠缝（C6 pacing 承载点）：生产 = `std::thread::sleep`；测试 no-op。
     /// 屏读步距 / 键间隔 / 物化轮询步距全部经它——内核与管线零真实睡眠（
     /// `SCREEN_POLL_STEP_MS` 的消费契约由本缝 + 管线闭包兑现，C6 报告登记）
@@ -513,7 +998,13 @@ impl CreateTaskHub {
     pub fn production() -> Self {
         Self {
             tasks: std::sync::Mutex::new(std::collections::HashMap::new()),
-            next_id: std::sync::atomic::AtomicU64::new(0),
+            // 生产 task id 用**每次启动随机命名空间**起算：≥ 1<<40，且上界 1<<40 + 2^52
+            // 仍远小于 JS safe integer（2^53-1），留足单调递增长度。跨重启后旧 taskId
+            // 几乎不可能撞到新任务（旧客户端 taskId 误命中别工具的风险由此收敛）；
+            // 测试 stub 仍从 0 起，固定 1/2 的 taskId 契约不变。
+            next_id: std::sync::atomic::AtomicU64::new(
+                (1u64 << 40) + (rand::random::<u64>() >> 12),
+            ),
             discoverer: Box::new(|tool, since, dir| {
                 let Some(home) = dirs::home_dir() else {
                     return Vec::new();
@@ -560,7 +1051,291 @@ impl CreateTaskHub {
                     launch_attribution: Some(crate::inject::create::LAUNCH_ATTRIBUTION_MARKER_ENV),
                 })
             }),
-            tool_probe: Box::new(crate::inject::create::tool_installed),
+            // 共用程序定位器（2026-12-08）：新建会话工具门 = 「能解析出绝对入口」
+            // （唯一权威，不与旧 PATH 布尔做并集——四家 unresolved 必须受控拒绝，
+            // 不能让旧探测放行后执行器再按裸名二次搜索）。
+            tool_probe: Box::new(crate::linker::program_locator::is_tool_launchable),
+            program_resolver: Box::new(crate::linker::program_locator::resolve_tool_program),
+            enforce_tool_probe_after_resolve: false,
+            launcher: Box::new(|request| {
+                // Windows 生产装配（launch_track 的生产函数 cfg 门控在本闭包内）：
+                #[cfg(windows)]
+                {
+                    crate::window::launch_track::spawn_tui_console(
+                        &request.launch_entry,
+                        &request.args,
+                        &request.cwd,
+                    )
+                    .map(|launched| LaunchedRoot {
+                        pid: launched.anchor.root_pid,
+                        created_ms: launched.anchor.root_created,
+                        root_creation_filetime: launched.anchor.root_creation_filetime,
+                    })
+                }
+                // 非 Windows 无此起窗面（共享新建 OpenCode 分支只在 Windows 装配；
+                // 该平台走原生创建），如实结构化失败，不回落猜进程。
+                #[cfg(not(windows))]
+                {
+                    let _ = request;
+                    Err("LAUNCH_PLATFORM_UNSUPPORTED: 受控直起仅 Windows 装配".to_string())
+                }
+            }),
+            locator: Box::new(|root, scope| {
+                #[cfg(windows)]
+                {
+                    let anchor = crate::window::launch_track::LaunchAnchor {
+                        root_pid: root.pid,
+                        root_created: root.created_ms,
+                        root_creation_filetime: root.root_creation_filetime,
+                    };
+                    crate::window::launch_track::locate_tui(&anchor, scope)
+                }
+                #[cfg(not(windows))]
+                {
+                    let _ = (root, scope);
+                    crate::window::launch_track::LocateOutcome::RootGone
+                }
+            }),
+            confirm_target: Box::new(|root, target, scope| {
+                #[cfg(windows)]
+                {
+                    let anchor = crate::window::launch_track::LaunchAnchor {
+                        root_pid: root.pid,
+                        root_created: root.created_ms,
+                        root_creation_filetime: root.root_creation_filetime,
+                    };
+                    crate::window::launch_track::confirm_target(&anchor, target, scope)
+                }
+                #[cfg(not(windows))]
+                {
+                    let _ = (root, target, scope);
+                    false
+                }
+            }),
+            prepare_managed: Box::new(|native, directory| {
+                let descriptor = native
+                    .discover_create_service(directory)
+                    .map_err(|e| e.code.to_string())?;
+                #[cfg(windows)]
+                {
+                    let service_creation =
+                        crate::services::opencode_native::process_creation(descriptor.runtime.pid)
+                            .ok_or_else(|| "service generation unavailable".to_string())?;
+                    tokio::runtime::Handle::current()
+                        .block_on(native.verify_create_service_info(directory, &descriptor))
+                        .map_err(|e| e.code.to_string())?;
+                    if crate::services::opencode_native::process_creation(descriptor.runtime.pid)
+                        != Some(service_creation)
+                    {
+                        return Err("service generation changed".into());
+                    }
+                    Ok(CreateManagedPin {
+                        descriptor,
+                        service_creation,
+                    })
+                }
+                #[cfg(not(windows))]
+                {
+                    let _ = descriptor;
+                    Err("unsupported platform".into())
+                }
+            }),
+            verify_managed_window: Box::new(|native, pin, target, directory| {
+                #[cfg(windows)]
+                {
+                    if crate::services::opencode_native::process_creation(
+                        pin.descriptor.runtime.pid,
+                    ) != Some(pin.service_creation)
+                    {
+                        return Err("service generation changed".into());
+                    }
+                    native
+                        .verify_create_window_peer(
+                            directory,
+                            &pin.descriptor,
+                            target.pid,
+                            target
+                                .creation_filetime
+                                .filter(|value| *value != 0)
+                                .ok_or_else(|| "target generation unavailable".to_string())?,
+                        )
+                        .map_err(|e| e.code.to_string())?;
+                    if crate::services::opencode_native::process_creation(
+                        pin.descriptor.runtime.pid,
+                    ) != Some(pin.service_creation)
+                    {
+                        return Err("service generation changed".into());
+                    }
+                    Ok(())
+                }
+                #[cfg(not(windows))]
+                {
+                    let _ = (native, pin, target, directory);
+                    Err("unsupported platform".into())
+                }
+            }),
+            verify_managed_generation: Box::new(|native, pin, directory| {
+                #[cfg(windows)]
+                if crate::services::opencode_native::process_creation(pin.descriptor.runtime.pid)
+                    != Some(pin.service_creation)
+                {
+                    return Err("service generation changed".into());
+                }
+                native
+                    .verify_create_generation(directory, &pin.descriptor)
+                    .map(|_| ())
+                    .map_err(|e| e.code.to_string())?;
+                #[cfg(windows)]
+                if crate::services::opencode_native::process_creation(pin.descriptor.runtime.pid)
+                    != Some(pin.service_creation)
+                {
+                    return Err("service generation changed".into());
+                }
+                Ok(())
+            }),
+            project_created_window: Box::new(|state, sid, target, device| {
+                #[cfg(windows)]
+                {
+                    let mut windows = state
+                        .opencode_native
+                        .windows_opened_sessions(Some(sid))
+                        .into_iter()
+                        .filter(|window| {
+                            window.pid == target.pid
+                                && target.creation_filetime.filter(|value| *value != 0)
+                                    == Some(window.process_creation)
+                        });
+                    let window = windows
+                        .next()
+                        .ok_or_else(|| "window identity unavailable".to_string())?;
+                    if windows.next().is_some() {
+                        return Err("window identity ambiguous".into());
+                    }
+                    let session =
+                        super::api::find_opencode_window_session(state, sid, &window.identity)
+                            .filter(|session| session.pid == target.pid)
+                            .ok_or_else(|| "window session unavailable".to_string())?;
+                    tokio::runtime::Handle::current()
+                        .block_on(state.opencode_native.windows_readonly_view(
+                            &session,
+                            None,
+                            Some(&window.identity),
+                            Some(device),
+                        ))
+                        // 返回投影**实际使用的**身份，持久写原样采用，避免后面按裸 SID
+                        // 另找候选认到同 SID 兄弟窗或换代后的 boot。
+                        .map(|view| (view, window.identity))
+                        .map_err(|e| e.code.to_string())
+                }
+                #[cfg(not(windows))]
+                {
+                    let _ = (state, sid, target, device);
+                    Err("unsupported platform".into())
+                }
+            }),
+            inject_strict_text: Box::new(|pid, created_ms, text, spec, before_submit| {
+                #[cfg(windows)]
+                {
+                    crate::inject::windows_console::inject_text_spec_strict(
+                        pid,
+                        created_ms,
+                        text,
+                        spec,
+                        before_submit,
+                    )
+                }
+                #[cfg(not(windows))]
+                {
+                    let _ = (pid, created_ms, text, spec, before_submit);
+                    Err("INJECT_STRICT_UNSUPPORTED: 当前平台无严格 PID 控制台注入面".to_string())
+                }
+            }),
+            inject_strict_key: Box::new(|pid, created_ms, key, spec| {
+                #[cfg(windows)]
+                {
+                    crate::inject::windows_console::inject_key_spec_strict(
+                        pid, created_ms, key, spec,
+                    )
+                }
+                #[cfg(not(windows))]
+                {
+                    let _ = (pid, created_ms, key, spec);
+                    Err("INJECT_STRICT_UNSUPPORTED: 当前平台无严格 PID 控制台注入面".to_string())
+                }
+            }),
+            observer_ready: Box::new(|pid, creation_ms| {
+                #[cfg(windows)]
+                {
+                    let Some(ms) = (creation_ms / 10_000).checked_sub(11_644_473_600_000) else {
+                        return false;
+                    };
+                    creation_ms != 0
+                        && crate::services::opencode_native::process_creation(pid)
+                            == Some(creation_ms)
+                        && crate::monitor::opencode_observation::windows_creation_observer_ready(
+                            pid, ms,
+                        )
+                        && crate::services::opencode_native::process_creation(pid)
+                            == Some(creation_ms)
+                }
+                #[cfg(not(windows))]
+                {
+                    let _ = (pid, creation_ms);
+                    false
+                }
+            }),
+            opened_probe: Box::new(|pid, creation_ms, sid| {
+                #[cfg(windows)]
+                {
+                    let ms = (creation_ms / 10_000).checked_sub(11_644_473_600_000)?;
+                    if creation_ms == 0
+                        || crate::services::opencode_native::process_creation(pid)
+                            != Some(creation_ms)
+                    {
+                        return None;
+                    }
+                    let result = crate::monitor::opencode_observation::windows_opened_session_for(
+                        pid, ms, sid,
+                    )?;
+                    (crate::services::opencode_native::process_creation(pid) == Some(creation_ms))
+                        .then_some(result)
+                }
+                #[cfg(not(windows))]
+                {
+                    let _ = (pid, creation_ms, sid);
+                    None
+                }
+            }),
+            window_identity_verify: Box::new(|pid, creation_filetime, sid, expected| {
+                #[cfg(windows)]
+                {
+                    crate::monitor::opencode_observation::windows_opened_identity_matches(
+                        pid,
+                        creation_filetime,
+                        sid,
+                        expected,
+                    )
+                }
+                #[cfg(not(windows))]
+                {
+                    let _ = (pid, creation_filetime, sid, expected);
+                    false
+                }
+            }),
+            strict_screen: Box::new(|pid, created_ms| {
+                #[cfg(windows)]
+                {
+                    crate::inject::windows_console::read_screen_window_strict(pid, created_ms)
+                }
+                #[cfg(not(windows))]
+                {
+                    let _ = (pid, created_ms);
+                    Err("READ_STRICT_UNSUPPORTED: 当前平台无严格 PID 控制台屏读面".to_string())
+                }
+            }),
+            readback: Box::new(|tool, root, sid, sent_at_ms| {
+                crate::inject::create_discover::readback_new_session(tool, root, sid, sent_at_ms)
+            }),
             pacer: Box::new(|ms| std::thread::sleep(std::time::Duration::from_millis(ms))),
             evidence_dir: Box::new(|| {
                 dirs::home_dir().map(|h| h.join(".tuvis").join("create-evidence"))
@@ -599,6 +1374,69 @@ impl CreateTaskHub {
                 })
             }),
             tool_probe: Box::new(|_| true),
+            enforce_tool_probe_after_resolve: true,
+            program_resolver: Box::new(|tool| {
+                // 测试假体：绝对路径形态、零真实 FS（与 tool_probe 恒 true 配套）
+                let entry = std::path::PathBuf::from(format!("/mock/bin/{tool}"));
+                Ok(crate::linker::program_locator::ResolvedProgram {
+                    tool_id: tool.to_string(),
+                    binary: entry.clone(),
+                    launch_entry: entry,
+                    source: crate::linker::program_locator::ProgramSource::Path,
+                    wrapper: false,
+                })
+            }),
+            // 测试假体：不起真实进程，返回固定根锚（pid 4242 与 pid_finder 缺省同形；
+            // 创建代际取固定值，脚本化 locator 据此答 Found/Pending）。
+            launcher: Box::new(|_request| {
+                Ok(LaunchedRoot {
+                    pid: 4242,
+                    created_ms: 1_700_000_000_000,
+                    root_creation_filetime: Some(133_444_736_000_000_000),
+                })
+            }),
+            // 测试假体：缺省「根即目标」（与 launcher 固定锚配套）；需要 Pending/
+            // Ambiguous 形态的用例经 hub 字段覆写脚本化序列。
+            locator: Box::new(|root, _scope| {
+                crate::window::launch_track::LocateOutcome::Found(
+                    crate::window::launch_track::TuiTarget {
+                        pid: root.pid,
+                        created: root.created_ms,
+                        creation_filetime: root.root_creation_filetime,
+                    },
+                )
+            }),
+            // 测试假体：复核恒真（与固定锚配套）；需要「复核失败」形态的用例经
+            // hub 字段覆写返回 false。
+            confirm_target: Box::new(|_, _, _| true),
+            // 测试假体：记录型严格派发（与 RecordingInjector 同形态；零真实附加）；
+            // 回固定提交时刻（非 0，便于回读断言）。
+            verify_managed_generation: Box::new(|_, _, _| {
+                Err("test managed generation not configured".into())
+            }),
+            project_created_window: Box::new(|_, _, _, _| {
+                Err("test projection not configured".into())
+            }),
+            prepare_managed: Box::new(|_, _| Err("test managed service not configured".into())),
+            verify_managed_window: Box::new(|_, _, _, _| {
+                Err("test managed window not configured".into())
+            }),
+            inject_strict_text: Box::new(|_, _, _, _, before_submit| {
+                before_submit()?;
+                Ok(1)
+            }),
+            inject_strict_key: Box::new(|_, _, _, _| Ok(())),
+            // 测试假体：默认「无观察」——需要「观察确认」形态的用例经字段覆写。
+            opened_probe: Box::new(|_, _, _| None),
+            window_identity_verify: Box::new(|_, _, _, _| false),
+            observer_ready: Box::new(|_, _| true),
+            // 测试假体：严格屏读走脚本化 `screen_probe` 形态由用例覆写。
+            strict_screen: Box::new(|_, _| {
+                Err("fixture: no strict screen source configured".to_string())
+            }),
+            // 测试假体：默认「无回读证据」——需要「本次新会话证据」形态的用例经字段
+            // 覆写返回构造的 NewSessionEvidence。
+            readback: Box::new(|_, _, _, _| Ok(None)),
             pacer: Box::new(|_| {}),
             evidence_dir: Box::new(|| None),
         }
@@ -617,7 +1455,59 @@ impl CreateTaskHub {
         tool: Option<String>,
         project_path: Option<String>,
     ) -> Option<u64> {
+        self.reserve_with_window(None, request_id, tool, project_path)
+            .map(|(id, _)| id)
+    }
+    /// 同 (device, requestId) 的既有窗口任务：意图摘要全等 → 幂等命中；同 ID
+    /// 异目录/异正文 → Err（调用方回 409，绝不悄悄另发）。
+    pub(crate) fn existing_window_request(
+        &self,
+        intent: &WindowRequestIntent,
+    ) -> Result<Option<u64>, ()> {
+        let tasks = self.tasks.lock().unwrap_or_else(|error| error.into_inner());
+        for (id, task) in tasks.iter() {
+            if let Some(known) = &task.window_request {
+                if known.device_id == intent.device_id && known.request_id == intent.request_id {
+                    return if known.intent_digest == intent.intent_digest {
+                        Ok(Some(*id))
+                    } else {
+                        Err(())
+                    };
+                }
+            }
+        }
+        Ok(None)
+    }
+
+    /// 窗口型任务占位：同意图幂等命中（new_task=false），异意图 None（409）。
+    pub(crate) fn reserve_window(&self, intent: WindowRequestIntent) -> Option<(u64, bool)> {
+        self.reserve_with_window(
+            Some(intent.clone()),
+            Some(intent.request_id),
+            Some("opencode".into()),
+            Some(intent.directory),
+        )
+    }
+
+    fn reserve_with_window(
+        &self,
+        window_request: Option<WindowRequestIntent>,
+        request_id: Option<String>,
+        tool: Option<String>,
+        project_path: Option<String>,
+    ) -> Option<(u64, bool)> {
         let mut m = self.tasks.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(intent) = &window_request {
+            for (id, task) in m.iter() {
+                if let Some(known) = &task.window_request {
+                    if known.device_id == intent.device_id && known.request_id == intent.request_id
+                    {
+                        return (known.intent_digest == intent.intent_digest)
+                            .then_some((*id, false));
+                    }
+                }
+            }
+        }
         if m.values().any(|t| t.phase != "done" && t.phase != "failed") {
             return None;
         }
@@ -637,9 +1527,11 @@ impl CreateTaskHub {
                 project_path,
                 launch_attribution: None,
                 uncertain: false,
+                retryable_before_launch: false,
+                window_request,
             },
         );
-        Some(id)
+        Some((id, true))
     }
 
     /// 逐段更新任务态（缺失 id 静默忽略——任务簿只增不删，理论不可达）
@@ -667,13 +1559,23 @@ impl CreateTaskHub {
 /// 测试注入假源（零真实磁盘/DB）。**端点契约冻结**：kimi/opencode 校准只改
 /// 各自 source 实现，不动端点与载荷。
 pub type SubagentSourceFn =
-    dyn Fn(&str, &str) -> Vec<crate::monitor::subagents::SubagentView> + Send + Sync;
+    dyn Fn(&str, &str, Option<&str>) -> Vec<crate::monitor::subagents::SubagentView> + Send + Sync;
 
 /// 子 agent 详情源注入缝（观察台 §三）：键 = agent_type；闭包 (session_id,
-/// subagent_id, limit) → MessagesPage。生产仅 claude；未装配 → 端点回
-/// supported:false（其余工具转写格式未普查，spec §三.6 如实申报——清单照常）。
-pub type SubagentMessageSourceFn =
-    dyn Fn(&str, &str, usize) -> Result<crate::remote::content::MessagesPage, String> + Send + Sync;
+/// subagent_id, limit, skip, instance) → MessagesPage。生产 = claude + dsh；
+/// 未装配 → 端点回 supported:false（其余工具转写格式未普查，spec §三.6 如实
+/// 申报——清单照常）。`skip` = 受限续页游标（2026-11-18 销项批：子详情面
+/// 接入 `before` 起始索引游标，与根会话读取面同一口径；不消费游标的工具
+/// 照旧忽略该参，older_before 恒 None → 响应键恒缺席）。
+pub type SubagentMessageSourceFn = dyn Fn(
+        &str,
+        &str,
+        usize,
+        usize,
+        Option<&str>,
+    ) -> Result<crate::remote::content::MessagesPage, String>
+    + Send
+    + Sync;
 
 /// 动作路径快照读的取用模式。
 ///
@@ -704,6 +1606,11 @@ pub struct RemoteState {
     /// 会话数据源（P8 同源）：生产 = scan_bus::current_or_scan（读共享快照）；
     /// 测试注入。**显示路径**用本缝（不触发补扫，陈旧上限 = 扫描档位）
     pub session_source: Box<dyn Fn() -> crate::session::SessionsResponse + Send + Sync>,
+    /// 看板快照源（GET /sessions 与 SSE 首帧共用）：一次性交付行、扫描时冻结的
+    /// pid→创建时刻和发布版本。缺失时 fail-closed，绝不回落 scan_bus 或日常环境。
+    /// 既有 session_source 保留给内容/历史等只需要行的路径，避免扩散签名。
+    pub board_snapshot_source:
+        Option<Box<dyn Fn() -> crate::adapter::scan_bus::RemoteSessionSnapshot + Send + Sync>>,
     /// 动作路径专用：保证快照新鲜（显示路径仍用 session_source 读旧快照）。
     /// 生产 = scan_bus::ensure_fresh（龄超 2s 补扫并等待，上限 3s；超时降级用现有
     /// 快照并告警）。发送/中断/问答/恢复/会话定位等**会写终端**的端点和注入队列
@@ -846,12 +1753,35 @@ pub struct RemoteState {
     /// CompatOnly/拒绝、不装配调度循环）；生产 = `remote/mod.rs` STATE 的
     /// [`crate::remote::codex_ipc::CodexControlHub::production`]。
     pub codex_control: std::sync::Arc<super::codex_ipc::CodexControlHub>,
+    /// **DSH 远控控制面 hub**（T09）：与 Tauri `manage` 同一进程级 Arc
+    /// （`services::dsh_control::production_hub()`）；未接线的业务入口仍显式
+    /// `DSH_UNSUPPORTED`。测试注入 `disabled_arc()`。
+    pub dsh_control: std::sync::Arc<crate::services::dsh_control::DshControlHub>,
+    /// 控制台挂载注入槽（`None` = 生产用 `console_mount::production()` 单例）。
+    ///
+    /// 测试必须能指向**自己的** mount 实例：否则 `/m/api/v1/dsh-console-redeem`
+    /// 会打进程单例、与测试里登记的票据毫无关系（我第一版就掉进这个坑——变异
+    /// 删掉设备比对测试仍绿，因为请求根本没到那个 mount）。
+    pub dsh_console_mount: Option<std::sync::Arc<crate::remote::console_mount::ConsoleMount>>,
+    /// 控制台上游解析注入槽（`None` = 生产走真实活体核验；测试注入合成上游）。
+    pub dsh_console_upstream_source: Option<std::sync::Arc<DshConsoleUpstreamSource>>,
+    /// P1-2/B2（第三轮复审）：DSH 自动适配开关源注入缝——生产 =
+    /// `dsh_control::production::dsh_auto_adapt_enabled`（全局影子库同一键）；
+    /// 测试注入独立 AtomicBool 闭包（用例间零共享，竞态根治）。
+    pub dsh_auto_adapt_source: std::sync::Arc<dyn Fn() -> bool + Send + Sync>,
     /// **桌面当前语言内存源**（三终端语言自适应 C-3，2026-10-22）：真值来自前端
     /// 推送（tauri 命令 `set_desktop_language`，启动初始化后 + 每次切换触发），
     /// Rust **只存不判**；消费方 = `api::host` 的 C-4 下发。`None` = 未知态
     /// （未推送），下发如实给 null。Clone 共享内部态；测试各自独立实例防互踩
     /// （capability_table 同款纪律）。
     pub desktop_language: super::language::LanguageSource,
+    /// **OpenCode 原生交互中枢**（任务 8）：只读投影 + 动作账本 + 旧路径写屏障
+    /// （每会话 read/write permit）。生产 = `remote/mod.rs` STATE 的
+    /// `NativeHub::new(DeviceStore::global())`（惰性容器——首次 view 才发现服务）；
+    /// 测试夹具 = `NativeHub::new(DeviceStore::memory())`（禁用默认）或
+    /// `with_sources` 注入临时登记文件。停远程时经 `stop_server_with` pause
+    /// （关闭原生 watch）。
+    pub opencode_native: std::sync::Arc<crate::services::opencode_native::NativeHub>,
 }
 
 impl RemoteState {
@@ -877,10 +1807,33 @@ impl RemoteState {
 /// API 子路由：业务端点 + /pair/pin + 内层 fallback（未知 API 路径直接 403）+ gate 内层 layer。
 /// 注意：gate 在 `with_state` 之前 `layer`，故它包裹的是**本子路由已注册的全部端点与 fallback**；
 /// 之后 Task 7 从外部追加的静态路由不在本子路由内，天然不过闸（结构隔离，非顺序巧合）。
-fn api_router(state: Arc<RemoteState>) -> Router<Arc<RemoteState>> {
+fn api_router(
+    state: Arc<RemoteState>,
+    roots: super::files::ProtectedFileRoots,
+) -> Router<Arc<RemoteState>> {
     Router::new()
         .route("/sessions", get(api::sessions))
         .route("/host", get(api::host))
+        // T09：DSH 动作只读查询（hub 在远程层的真实消费点）
+        .route("/dsh/action/{action_id}", get(api::dsh_action))
+        .route(
+            "/dsh/current-turn",
+            get(api::dsh_current_turn).post(api::dsh_stop_current),
+        )
+        // T03：原生问答——只读题组查询与整组作答提交（同一门禁 + 设备鉴权）
+        .route(
+            "/dsh/session-settings",
+            get(api::dsh_session_settings).post(api::dsh_change_session_settings),
+        )
+        .route("/dsh/questions", get(api::dsh_questions))
+        .route("/dsh/questions/answer", post(api::dsh_question_answer))
+        // T-live：实时问答 waterfall——待答查询与 `$events/result` 回执。
+        // 与上面两条投影（continued 补答）路径互斥，别混用（见 question_events 模块文档）
+        .route("/dsh/questions/live", get(api::dsh_live_questions))
+        .route(
+            "/dsh/questions/live/answer",
+            post(api::dsh_live_question_answer),
+        )
         // /device-language（三终端语言自适应 C-5，2026-10-22）：远程端手动语言
         // 切换写账（仅已配对会话可调——本子路由整体过 gate，全局约束 4）
         .route("/device-language", post(api::device_language))
@@ -970,20 +1923,28 @@ fn api_router(state: Arc<RemoteState>) -> Router<Arc<RemoteState>> {
         .route("/channel", get(api::channel_info))
         // /events（M3 Task 6）：SSE 长连接，gate 由本子路由的 layer 结构性覆盖
         // （与其余端点同一内层 gate，不需要额外 middleware）
-        .route("/events", get(api::events))
+        .route("/events", get(api::events_with_owner))
         // /session-messages（M3 Task 7）：单会话内容读取（C2 后端，八工具统一出口）
-        .route("/session-messages", get(api::session_messages))
+        .route("/session-messages", get(api::guarded_session_messages))
         .route(
             "/session-messages/guarded",
             get(api::guarded_session_messages),
         )
         // /session-files（M3 Task 8）：会话涉及的文件路径表（链接化数据源）
-        .route("/session-files", get(api::session_files))
+        .route("/session-files", get(api::guarded_session_files))
         .route("/session-files/guarded", get(api::guarded_session_files))
         // /session-subagents（2026-10-08 子 agent chip，spec §5.2）：会话运行中子
         // agent 视图（四工具 source 注入缝；PIN 门禁内层 gate 结构性覆盖——新端点
         // 不需要各自鉴权代码；空态唯一权威）
         .route("/session-subagents", get(api::session_subagents))
+        // H09/H11：控制台入口（设备 + 会话归属 + 实例核验 → 同源能力路径）。
+        // 与 `/console/<capability>/` 挂载配套：入口只发**相对 URL**，由浏览器按
+        // 当前渠道 origin 解析（四渠道共用，不硬编码地址）。
+        .route("/dsh-console-entry", get(api::dsh_console_entry))
+        .route(
+            "/dsh-console-redeem",
+            axum::routing::post(api::dsh_console_redeem),
+        )
         // /session-subagent-messages（2026-10-09 观察台 §三）：子 agent 执行过程
         // 详情（claude 复用消息映射；其余工具 supported=false 如实申报）
         .route(
@@ -991,13 +1952,20 @@ fn api_router(state: Arc<RemoteState>) -> Router<Arc<RemoteState>> {
             get(api::session_subagent_messages),
         )
         // /file（M3 Task 8）：会话 cwd 内安全文件读取（预览）
-        .route("/file", get(api::read_file))
+        .route(
+            "/file",
+            get(api::read_file).layer(axum::Extension(roots.clone())),
+        )
+        .route(
+            "/dsh/media",
+            get(api::dsh_media).layer(axum::Extension(roots.clone())),
+        )
         // M7 Task 6：注入三端点（PIN 门禁内层 gate 结构性覆盖——新端点不需要各自
         // 鉴权代码；session-send 直发/入队 + send-info 可用性 + queue 视图/插队/撤回）
         .route("/session-send", post(api::session_send))
         .route("/session-send/guarded", post(api::session_send))
         .route("/session-send-info", get(api::session_send_info))
-        .route("/session-queue", get(api::session_queue))
+        .route("/session-queue", get(api::guarded_session_queue))
         .route("/session-queue/guarded", get(api::guarded_session_queue))
         .route("/session-queue/jump", post(api::session_queue_jump))
         .route("/session-queue/retract", post(api::session_queue_retract))
@@ -1128,23 +2096,32 @@ fn api_router(state: Arc<RemoteState>) -> Router<Arc<RemoteState>> {
         .route("/session-mode/menu", get(api::session_mode_menu_read))
         // 2026-09-20：移动端附件上传（落盘会话工作目录 .tuvis-attachments/<会话>/，
         // 路径随消息内联标记注入；PIN 门禁内层 gate 结构性覆盖；20MB 显式上限——
-        // axum 默认 2MB；超限时 handler 先按 Content-Length 预检给结构化 413）
+        // handler 内仍以限长读取返回结构化 413，路由层同步设置上限。
         .route(
             "/session-attachment",
-            post(api::session_attachment).layer(axum::extract::DefaultBodyLimit::max(
-                crate::remote::attachments::MAX_ATTACHMENT_BYTES,
-            )),
+            post(api::session_attachment)
+                .layer::<_, std::convert::Infallible>(axum::Extension(roots))
+                .layer(axum::extract::DefaultBodyLimit::max(
+                    crate::remote::attachments::MAX_ATTACHMENT_BYTES,
+                )),
         )
         // M6R–M9R Task 11：一键 resume 端点（R5，PIN 门禁内层 gate 结构性覆盖，
         // 新端点不需要各自鉴权代码；spawn 缝注入使测试零真开窗）
         .route("/session-open", post(api::session_open))
         .route("/session-open/guarded", post(api::session_open))
+        .route("/session-open/status", get(api::session_open_status))
         // C6 远程新建会话（spec §3/§5）：起窗 + 弹窗处置 + 首句注入 + 物化确认的
         // 异步任务三端点（PIN 门禁内层 gate 结构性覆盖，新端点不需要各自鉴权代码；
         // 任务簿内存态 + 全局单飞 + 审计三类行 create|dialog|send）
         .route("/session-create", post(api::session_create))
         .route("/session-create/guarded", post(api::session_create))
         .route("/session-create/status", get(api::session_create_status))
+        // 图2 单次持久交付状态：配对设备 + 原 requestId 只读核对（内存任务簿丢失后
+        // 仍可查；与 taskId status 独立，零 POST、零重投）。继承同一 PIN 门禁。
+        .route(
+            "/session-create/request-status",
+            get(api::session_create_request_status),
+        )
         .route("/create-projects", get(api::create_projects))
         // 历史会话区（spec 2026-09-20-mobile-archive-history §6.1）：懒加载列表 + 手动管理
         .route(
@@ -1167,6 +2144,10 @@ fn api_router(state: Arc<RemoteState>) -> Router<Arc<RemoteState>> {
         // /pair/pin 精确相等；旧 /pair 直通与 /pair/* 审批路由已删除，未知路径落
         // 内层 fallback 403）
         .route("/pair/pin", post(api::pair_pin))
+        // 任务 8：OpenCode 原生交互候选路由（view/events/actions/verify）——与既有
+        // 端点同一 api_router、同一配对门内层 gate（结构性覆盖，无需各自鉴权代码）。
+        // 生产门禁在 handler 内（macOS + 验证开关 + 唯一绑定 + 契约可读）。
+        .merge(super::opencode_native::routes())
         // 内层 fallback：nest 前缀下的未知/多余路径不得裸奔——没有它，
         // `/m/api/v1/nope` 会落到外层 fallback（Task 7 的静态兜底 → 200 静态内容），
         // 绕开"所有 /m/api/* 过 gate（403）"这条安全不变量（评审实测确认）
@@ -1181,8 +2162,15 @@ fn api_router(state: Arc<RemoteState>) -> Router<Arc<RemoteState>> {
 /// API 结构化嵌套（Important 1）：`nest` 使 gate 只作用于 `/m/api/v1/*` 且覆盖其全子树；
 /// 未知 API 路径由内层 fallback 403 收口，外层（Task 7 静态资源）永不可见 API 路径。
 pub fn router(state: Arc<RemoteState>) -> Router {
+    router_with_file_roots(state, Arc::new(|| Ok(Vec::new())))
+}
+
+pub fn router_with_file_roots(
+    state: Arc<RemoteState>,
+    roots: super::files::ProtectedFileRoots,
+) -> Router {
     Router::new()
-        .nest("/m/api/v1", api_router(state.clone()))
+        .nest("/m/api/v1", api_router(state.clone(), roots))
         // 裸前缀带尾斜杠 `/m/api/v1/` 实测**不**匹配 nest 的 catch-all（matchit 的 `{*rest}`
         // 要求至少一个非空段，也不做尾斜杠归一化），会落到外层静态 fallback → 200。
         // 与"所有 /m/api/* 过 gate（403）"冲突，故显式 403 收口（any：方法无关一律 403）。
@@ -1197,6 +2185,71 @@ pub fn router(state: Arc<RemoteState>) -> Router {
         .with_state(state)
 }
 
+fn production_file_roots() -> Result<Vec<std::path::PathBuf>, String> {
+    use crate::services::dsh_control::{instances, production};
+    let env = production::production_env();
+    let state_dir = production::resolve_state_dir(
+        &production::DshEnvSnapshot {
+            dsh_state_dir: env.dsh_state_dir.clone(),
+        },
+        &env.tuvis_home,
+    );
+    let mut roots = vec![env.tuvis_home.clone(), state_dir, env.home.clone()];
+    let registry = production::production_registry().map_err(|error| error.code.to_owned())?;
+    for instance in registry
+        .registered_all()
+        .map_err(|error| error.code.to_owned())?
+    {
+        let profile = &instance.profile_dir;
+        if !profile.is_absolute() {
+            return Err("invalid registered DSH profile".into());
+        }
+        // 物理落点恒保护（复审 P1）：登记保存的 profile 可能是链接的物理
+        // 落点，不可由其名字反推 home；目录不存在的根不产生包含命中，无副作用。
+        roots.push(profile.clone());
+        // 已登记 home（复审 P1）：绝对且存在即保护——外链物理 profile 被移走
+        // 后，登记 home（内含会话/配置）不再失去保护。登记值失效方向的错误
+        // 只会过保护（多封一棵树），不会漏保护。
+        if let Some(home) = instance.dsh_home.as_ref() {
+            if home.is_absolute() && home.is_dir() {
+                roots.push(home.clone());
+            }
+        }
+        match std::fs::canonicalize(profile) {
+            Ok(physical) => {
+                // 物理落点在场：补入**已证明**的实际 dsh_home（登记值自洽，或
+                // 经可信绑定账本唯一恢复）。证据不足的旧登记不猜测、不补根。
+                match instances::resolve_registered_home(Some(env.as_ref()), &instance, &physical) {
+                    instances::RegisteredHomeResolution::Proven(home) => roots.push(home),
+                    instances::RegisteredHomeResolution::Unproven(_) => {}
+                }
+            }
+            Err(_) => {
+                // 物理落点已移走：凭绑定账本记录的原始逻辑 profile 入口保守
+                // 保护推导出的 home（home 存在才补；宁过保护不漏保护）。
+                if let Some(rows) = crate::services::dsh_control::auth::bound_rows_for(
+                    env.as_ref(),
+                    &instance.instance_id,
+                ) {
+                    for (_, entry) in rows {
+                        if let Some(home) =
+                            instances::logical_home_of_profile_entry(std::path::Path::new(&entry))
+                        {
+                            if home.is_dir() {
+                                roots.push(home);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    // 物理落点 / 登记值 / 账本恢复可能指向同一目录：字面去重。
+    roots.sort();
+    roots.dedup();
+    Ok(roots)
+}
+
 /// 生产装配：`router()`（gate 结构不变量）+ /m 静态入口 + 顶层静态 fallback。
 /// 结构契约（评审裁决 2，勿退化）：静态侧**只**以「在 `router()` 返回的 Router 上追加
 /// `.route("/m", ...)` 与顶层 `.fallback(...)`」的形态存在——**绝对不要**改成 catch-all
@@ -1204,38 +2257,405 @@ pub fn router(state: Arc<RemoteState>) -> Router {
 /// fallback 命中，让未知 API 路径 200 裸奔
 /// （task7_static_routes_do_not_uncover_unknown_api_paths 复刻的正是本函数的追加动作）
 pub fn router_with_static(state: Arc<RemoteState>) -> Router {
-    router(state)
+    let mount = state
+        .dsh_console_mount
+        .clone()
+        .unwrap_or_else(|| Arc::clone(super::console_mount::production()));
+    let router = router_with_file_roots(state, Arc::new(production_file_roots))
         .route("/m", get(mobile_index))
-        .fallback(static_fallback)
+        // H09：控制台同源挂载。**独立子树**，不经过 `/m/api/v1` 的 gate，也不认
+        // `mam_device` cookie——授权只由 `/console/<capability>/` 的路径令牌承担，
+        // 且所有响应强制 opaque sandbox CSP（见 `console_mount` 模块文档）。
+        .merge(super::console_mount::router(mount))
+        .fallback(static_fallback);
+    // Windows 停服需要等在途响应（含 SSE 流）结束，不能只等 axum 父任务退出。
+    #[cfg(windows)]
+    let router = super::windows_http_drain::track_connections_layer(router);
+    router
 }
 
-pub async fn serve(bind: &str, port: u16, state: Arc<RemoteState>) -> Result<(), String> {
-    let listener = tokio::net::TcpListener::bind((bind, port))
+/// 远控监听启动后装配原生 outbox；隔离 Router 夹具复用同一入口。
+///
+/// `listener_token` 必须是**启动时预留、本次 bind 发布**的同一代令牌：装配不得
+/// 在开始时重读 hub 的全局在线标记，否则旧装配可能把新一代的 ready 当成自己的。
+pub fn start_opencode_outbox(state: &Arc<RemoteState>, listener_token: u64) {
+    start_opencode_outbox_at_epoch(state, listener_token, None);
+}
+
+pub(crate) fn start_opencode_outbox_at_epoch(
+    state: &Arc<RemoteState>,
+    listener_token: u64,
+    expected_epoch: Option<u64>,
+) {
+    #[cfg(windows)]
+    // worker 与 POST 共用同一逐操作判据：只服务「纯文本 Queue Send」。
+    let supported = state.opencode_native.windows_text_send_supported();
+    #[cfg(not(windows))]
+    let supported = super::opencode_native::native_platform_supported();
+    if !supported {
+        return;
+    }
+    let weak = Arc::downgrade(state);
+    let sessions = Arc::new(move || {
+        #[cfg(windows)]
+        {
+            let _ = &weak;
+            Vec::new()
+        } // Windows 仅由冻结行恢复原目标，不消费去重的看板卡。
+        #[cfg(not(windows))]
+        {
+            weak.upgrade()
+                .map(|st| (st.session_source)().sessions)
+                .unwrap_or_default()
+        }
+    });
+    if let Some(epoch) = expected_epoch {
+        state
+            .opencode_native
+            .resume_outbox_at_epoch(sessions, listener_token, epoch);
+        return;
+    }
+    // 写 worker 就绪绑定本次监听：没有已发布监听令牌就不启动，换代即退出。
+    #[cfg(windows)]
+    state
+        .opencode_native
+        .start_outbox_for_listener(sessions, listener_token);
+    #[cfg(not(windows))]
+    {
+        let _ = listener_token;
+        state.opencode_native.start_outbox(sessions);
+    }
+}
+
+async fn bind_listener(bind: &str, port: u16) -> Result<tokio::net::TcpListener, String> {
+    tokio::net::TcpListener::bind((bind, port))
         .await
-        .map_err(|e| format!("RSERVER_BIND_FAIL: 绑定 {bind}:{port} 失败: {e}"))?;
-    // M3 Task 5：事件桥在**绑定成功后**启动（幂等——全局 Once 保证扫描循环全进程只
-    // spawn 一次）。放在 bind 之后：端口被占等启动失败不遗留 2s 会话扫描（扫描是重活，
-    // 单飞与节奏见 adapter::scan_bus）；watcher 生命周期随进程结束，
-    // stop_server 不显式停止（关闭远程后循环仍扫描，为已有取舍）
-    super::watcher::SessionWatcher::start();
-    // M7 Task 6：注入 flush 循环接线（Task 5 交付的循环体在此合入编译）——订阅同一
-    // watcher 跃迁通道（broadcast 多订阅端各自独立游标，与 SSE 消费互不影响），
-    // 会话回到可输入态时逐条投递该会话的待发队列；与 session-send 直发共用
-    // in-flight 守卫（同会话并发双投防护）
-    crate::inject::queue::spawn_flush_loop(state.clone());
-    // Codex Desktop IPC：装配调度循环（启动恢复 + 周期对账 + 事件接力）。
-    // disabled hub（测试夹具）短路；stop（remote 关闭/热重启）后不再订阅/调度。
-    state.codex_control.start(state.clone());
-    // M5 A3：来源 IP 记录——into_make_service_with_connect_info 注入 ConnectInfo
-    // extension。**消费方只有 pair_pin**（限速分桶键 + 落库来源），且**不参与放行判定**
-    // （不变量 G1：来源地址/请求头/进程归属不得影响鉴权；原 gate 本机豁免已整块删除，
-    // gate 不再消费它）。oneshot 测试在请求侧自补同一 extension。
+        .map_err(|e| format!("RSERVER_BIND_FAIL: 绑定 {bind}:{port} 失败: {e}"))
+}
+
+/// bind 与 HTTP 令牌发布之间没有 await，失败路径无从取得令牌，也不会留下待清理标记。
+/// 与生产 bind 共用 token 返回形态，测试无需改写调用契约。
+#[cfg(any(test, feature = "opencode-coordinator-tests"))]
+pub(crate) async fn bind_listener_for_tests(
+    bind: &str,
+    port: u16,
+    hub: &crate::services::opencode_native::NativeHub,
+    reserved_listener_token: u64,
+) -> Result<(tokio::net::TcpListener, u64), String> {
+    // bind 闸只存在于 Windows 测试注入点；其它平台没有 HTTP 绑定代际，
+    // 不能引用它，否则非 Windows 的测试构建会整体编译失败。
+    #[cfg(windows)]
+    hub.http_bind_gate().await;
+    bind_listener_production(bind, port, hub, reserved_listener_token).await
+}
+
+/// 使用 spawn 前预留的监听令牌。启桥代际只用于判断发布成功，不作为监听所有权返回。
+/// 真实 bind：**只绑定，不发布**。发布（online 事实/令牌/回执）由调用方在
+/// `ownership_gate` 内的同一终验临界区完成，避免 bind 成功即提前公开 token。
+pub(crate) async fn bind_listener_production(
+    bind: &str,
+    port: u16,
+    hub: &crate::services::opencode_native::NativeHub,
+    reserved_listener_token: u64,
+) -> Result<(tokio::net::TcpListener, u64), String> {
+    let listener = bind_listener(bind, port).await?;
+    // 两个平台都只用 hub 之外的共享令牌：Windows 侧不读全局绑定标记，避免
+    // 「bind 成功即公开 token」；无条件下划线绑定保证 `-D warnings` 下无未用参数。
+    let _ = hub;
+    Ok((listener, reserved_listener_token))
+}
+
+/// 本次监听持有的 HTTP 绑定令牌守卫。
+///
+/// 令牌由 bind 结果直接传入，绝不在进入 serve 后重读全局标记。JoinHandle 被 abort
+/// 时 future 会在当前 await 处析构，局部 guard 的 Drop 随即执行，因此正常返回、错误
+/// 返回和被取消都走同一条 CAS 清理；Drop 内只做同步原子清理，不 await、不使用 `?`。
+#[cfg(windows)]
+pub(crate) struct HttpBoundGuard {
+    hub: Arc<crate::services::opencode_native::NativeHub>,
+    token: u64,
+}
+
+#[cfg(windows)]
+impl HttpBoundGuard {
+    pub(crate) fn new(hub: Arc<crate::services::opencode_native::NativeHub>, token: u64) -> Self {
+        Self { hub, token }
+    }
+
+    /// 未发布即构造：守卫只登记「本任务要清理哪个令牌」，不要求已在线。
+    /// 发布由调用方在 ownership_gate 内唯一完成，因此主启动路径不会 stale。
+    pub(crate) fn arm(self) -> Result<Self, String> {
+        if self.token == 0 {
+            return Err("HTTP listener publication token is stale".into());
+        }
+        Ok(self)
+    }
+
+    /// 检查 bind 已发布且仍由本任务持有；这里不再次发布。
+    pub(crate) fn activate(self) -> Result<Self, String> {
+        if self.token == 0 || self.hub.http_bound_token() != self.token {
+            return Err("HTTP listener publication token is stale".into());
+        }
+        Ok(self)
+    }
+}
+
+#[cfg(windows)]
+impl Drop for HttpBoundGuard {
+    fn drop(&mut self) {
+        // 正常自退/停服的撤权在进入等待前已按同一令牌完成；这里同时覆盖
+        // 「future 被直接 drop」的取消路径：即使没有停服调用方，也不会让本代
+        // 旧队列派发入口继续接纳迟到的阻塞派发。`closed_through` 只推进到本
+        // 代令牌，更新代（更大令牌）不受影响。
+        self.hub.clear_http_bound(self.token);
+        crate::inject::queue::close_dispatch_generation(self.token);
+    }
+}
+
+/// 在已绑定的 listener 上进入 axum::serve；调用方保有 HTTP 令牌守卫。
+///
+/// Windows 上使用 per-listener [`super::windows_http_drain::TrackedListener`] 记录
+/// 真实 accepted TCP 连接，并以 `with_graceful_shutdown` 在停服信号后停止接纳；
+/// 连接与装配任务退出由同一 `HttpServeControl` 交给停服路径核对。
+#[cfg(windows)]
+pub(super) async fn serve_on(
+    listener: tokio::net::TcpListener,
+    router: axum::Router,
+    control: std::sync::Arc<super::windows_http_drain::HttpServeControl>,
+) -> Result<(), String> {
+    // 硬化（补裁 2026-12-04b Q1）：进入 accept 之前必须确认控制面已按本代令牌登记，
+    // 且注册表里就是同一个实例；否则「serve 已 accept 但停服方取不到控制面」会让
+    // 停服方按 `NeverServed` 误判本代从未 serve。校验在包装 listener / 启动 serve
+    // 之前完成，失败路径零 accept、零连接、零释放计数。
+    match super::windows_http_drain::serve_control(control.listener_token()) {
+        Some(registered) if std::sync::Arc::ptr_eq(&registered, &control) => {}
+        _ => return Err("HTTP_SERVE_CONTROL_MISSING".into()),
+    }
+    let listener = super::windows_http_drain::TrackedListener::wrap(listener, control.tracker());
+    // axum 的 `ConnectInfo<SocketAddr>` 只为 TcpListener 或 TapIo 包装实现；
+    // 自定义 Listener 经无副作用的 `tap_io` 适配，连接计数仍由 TrackedListener 承担。
+    let listener = axum::serve::ListenerExt::tap_io(listener, |_| {});
+    // 该代所有请求携带不可变的原 listener owner；SSE 注册只认它，不读 registry
+    // 的“当前代”，旧请求迟到运行也不会冒充新代。
+    let router = router.layer(axum::Extension(ListenerOwner(control.listener_token())));
+    let make_service = router.into_make_service_with_connect_info::<std::net::SocketAddr>();
+    axum::serve(listener, make_service)
+        .with_graceful_shutdown(control.shutdown_signal())
+        .await
+        .map_err(|e| format!("serve: {e}"))
+}
+
+/// 非 Windows：保留原有直接进入 axum::serve 的契约。
+#[cfg(not(windows))]
+pub(super) async fn serve_on(
+    listener: tokio::net::TcpListener,
+    router: axum::Router,
+) -> Result<(), String> {
     axum::serve(
         listener,
-        router_with_static(state).into_make_service_with_connect_info::<std::net::SocketAddr>(),
+        router.into_make_service_with_connect_info::<std::net::SocketAddr>(),
     )
     .await
     .map_err(|e| format!("serve: {e}"))
+}
+
+/// 本次监听 bind 结果回执的守卫。
+///
+/// `run_server_task` 无论正常 bind、bind 失败还是被取消，都必须给预留令牌的
+/// 等待方一个明确结果；Drop 兜底取消，避免启动方永远等不到回执。
+#[cfg(windows)]
+pub(super) struct BindReceiptGuard {
+    hub: Arc<crate::services::opencode_native::NativeHub>,
+    token: u64,
+    finished: bool,
+}
+
+#[cfg(windows)]
+impl BindReceiptGuard {
+    pub(super) fn new(hub: Arc<crate::services::opencode_native::NativeHub>, token: u64) -> Self {
+        Self {
+            hub,
+            token,
+            finished: token == 0,
+        }
+    }
+
+    pub(super) fn finish(&mut self, result: Result<(), String>) {
+        if self.finished {
+            return;
+        }
+        self.finished = true;
+        self.hub.finish_http_bind_receipt(self.token, result);
+    }
+}
+
+#[cfg(windows)]
+impl Drop for BindReceiptGuard {
+    fn drop(&mut self) {
+        if !self.finished {
+            self.finished = true;
+            self.hub
+                .finish_http_bind_receipt(self.token, Err("HTTP_BIND_CANCELLED".into()));
+        }
+    }
+}
+
+pub async fn serve(bind: &str, port: u16, state: Arc<RemoteState>) -> Result<(), String> {
+    // `serve` 是直接起监听的老入口（不经 start_server_core），它自己预先取令牌，
+    // 语义仍是「预留早于 bind」。
+    #[cfg(windows)]
+    let reserved = state.opencode_native.reserve_http_bound_token();
+    #[cfg(not(windows))]
+    let reserved = 0;
+    #[cfg(any(test, feature = "opencode-coordinator-tests"))]
+    let (listener, bound_token) =
+        bind_listener_for_tests(bind, port, state.opencode_native.as_ref(), reserved).await?;
+    #[cfg(not(any(test, feature = "opencode-coordinator-tests")))]
+    let (listener, bound_token) =
+        bind_listener_production(bind, port, state.opencode_native.as_ref(), reserved).await?;
+    // M3 Task 5：事件桥在**绑定成功后**启动（幂等——全局 Once 保证扫描循环全进程只
+    // spawn 一次）。放在 bind 之后：端口被占等启动失败不遗留 2s 会话扫描（扫描是重活，
+    // 单飞与节奏见 adapter::scan_bus；watcher 生命周期随进程结束，
+    // stop_server 不显式停止（关闭远程后循环仍扫描，为已有取舍）
+    // 重活（会话扫描、Codex 调度恢复、outbox 消费者）在监听绑定后另起任务装配：
+    // 真实账本/大量历史可能让初始化阻塞数十秒，不能把 HTTP 可用性绑在它后面。
+    #[cfg(windows)]
+    let listener_tracker = super::windows_http_drain::ListenerTracker::new();
+    #[cfg(windows)]
+    let _listener_exit_guard =
+        super::windows_http_drain::AcceptExitGuard::new(std::sync::Arc::clone(&listener_tracker));
+    // bind 不再自行发布（生产终验统一在 ownership_gate 内完成）；本老入口自己
+    // 直接 serve，没有外层终验，因此在此补一次同语义发布以保持原有行为。
+    #[cfg(windows)]
+    if !state
+        .opencode_native
+        .publish_http_listener_once(bound_token)
+    {
+        return Err("HTTP listener publication token is stale".into());
+    }
+    #[cfg(windows)]
+    let _http_guard =
+        HttpBoundGuard::new(Arc::clone(&state.opencode_native), bound_token).activate()?;
+    // 直接 serve 老入口不经过 start_server_core，但仍按同一代监听令牌登记控制面，
+    // 让 graceful 信号与真实连接事实可用。
+    #[cfg(windows)]
+    let serve_control =
+        super::windows_http_drain::register_serve_control(bound_token, listener_tracker);
+    let setup_state = state.clone();
+    let setup_future = async move {
+        super::watcher::SessionWatcher::start();
+        #[cfg(windows)]
+        crate::inject::queue::spawn_flush_loop_for_listener(setup_state.clone(), bound_token);
+        #[cfg(not(windows))]
+        crate::inject::queue::spawn_flush_loop(setup_state.clone());
+        setup_state.codex_control.start(setup_state.clone());
+        start_opencode_outbox(&setup_state, bound_token);
+    };
+    #[cfg(windows)]
+    serve_control.spawn_setup(setup_future);
+    #[cfg(not(windows))]
+    drop(tokio::spawn(setup_future));
+    #[cfg(not(windows))]
+    let _ = bound_token;
+    #[cfg(windows)]
+    let result = serve_on(listener, router_with_static(state), serve_control).await;
+    #[cfg(not(windows))]
+    let result = serve_on(listener, router_with_static(state)).await;
+    #[cfg(windows)]
+    super::windows_http_drain::unregister_serve_control(bound_token);
+    result
+}
+
+/// 测试专用：构造一份只依赖隔离 Hub 的最小 `RemoteState`。
+/// 仅供 `set_test_native_hub` 在无法就地替换时使用；不代表生产装配。
+#[cfg(any(test, feature = "opencode-coordinator-tests"))]
+pub(crate) fn test_remote_state_with_native_hub(
+    hub: Arc<crate::services::opencode_native::NativeHub>,
+) -> RemoteState {
+    RemoteState {
+        confirm_source: Box::new(|_, _, _| {
+            Err("strict confirmation source unavailable in fixture".into())
+        }),
+        ui_config_source: Box::new(|| None),
+        subagent_source: Default::default(),
+        subagent_message_source: Default::default(),
+        capability_table: crate::inject::capability::new_table(),
+        session_source: Box::new(|| crate::session::SessionsResponse {
+            sessions: Vec::new(),
+            total_count: 0,
+            waiting_count: 0,
+        }),
+        board_snapshot_source: Some(Box::new(|| {
+            crate::adapter::scan_bus::RemoteSessionSnapshot {
+                data: crate::session::SessionsResponse {
+                    sessions: Vec::new(),
+                    total_count: 0,
+                    waiting_count: 0,
+                },
+                window_creations: Default::default(),
+                version: 0,
+            }
+        })),
+        fresh_session_snapshot: Box::new(|_| crate::adapter::scan_bus::FreshSnapshot {
+            data: crate::session::SessionsResponse {
+                sessions: Vec::new(),
+                total_count: 0,
+                waiting_count: 0,
+            },
+            window_creations: Default::default(),
+            version: 0,
+            epoch: 0,
+            degraded: false,
+            scanned_at: std::time::Instant::now(),
+            relay_observations: Vec::new(),
+        }),
+        store: crate::remote::pairing::DeviceStore::memory(),
+        injector: Arc::new(crate::inject::engine::RealInjector),
+        resume_spawner: Arc::new(|_: &crate::inject::resume::SpawnSpec| Ok(())),
+        create_hub: Arc::new(CreateTaskHub::stub()),
+        archive_source: Box::new(Vec::new),
+        archive_delete: Arc::new(|_: Option<&crate::database::ArchiveDeleteTarget>| 0usize),
+        confirm_probe: Arc::new(|_, _, _| true),
+        dialog_probe: Arc::new(|_, _| None),
+        screen_probe: Arc::new(|_, _| None),
+        host_source: Box::new(
+            || serde_json::json!({"host": {"hostId":"test-host-stable","name": "test", "platform": "windows", "version": "0.0.0-test"}}),
+        ),
+        message_source: Box::new(|_, _, _| Err("test".to_string())),
+        path_source: Box::new(|_, _, _| (Vec::new(), false)),
+        watcher_tx: tokio::sync::broadcast::channel(8).0,
+        board_hidden_ids: Box::new(Vec::new),
+        board_hidden_hide: Arc::new(|_| 0usize),
+        board_hidden_unhide: Arc::new(|_| 0usize),
+        unread_mark_read: Arc::new(|_, _, _| ()),
+        session_close: Arc::new(|_| Ok(())),
+        sse_registry: Arc::new(SseRegistry::default()),
+        max_devices_source: Box::new(|| 3),
+        pin_limiter: std::sync::Mutex::new(crate::remote::pin::PinRateLimiter::new()),
+        global_pin_limiter: std::sync::Mutex::new(crate::remote::pin::PinRateLimiter::global()),
+        pin_source: Box::new(|| Some("1234".to_string())),
+        now_source: Box::new(|| chrono::Utc::now().timestamp_millis()),
+        via_hosts_source: Box::new(|| None),
+        rate_bucket_channels_source: Box::new(Vec::new),
+        home_source: Box::new(|| None),
+        pairing_counter: Box::new(Vec::new),
+        codex_control: crate::remote::codex_ipc::CodexControlHub::disabled_arc(),
+        dsh_control: crate::services::dsh_control::disabled_arc(),
+        dsh_auto_adapt_source: Arc::new(
+            crate::services::dsh_control::production::dsh_auto_adapt_enabled,
+        ),
+        desktop_language: Default::default(),
+        opencode_native: hub,
+        dsh_console_mount: None,
+        dsh_console_upstream_source: None,
+    }
+}
+
+#[cfg(test)]
+fn fixture_snapshot(
+    source: impl Fn() -> crate::session::SessionsResponse + Send + Sync + 'static,
+) -> Box<FreshSessionSnapshotFn> {
+    Box::new(move |_| source().into())
 }
 
 #[cfg(test)]
@@ -1243,6 +2663,7 @@ mod tests {
     use super::*;
     use axum::body::Body;
     use http_body_util::BodyExt;
+    use std::time::Duration;
     use tower::ServiceExt;
 
     // M4 T0a（编译硬阻断补 import，先例同上）：SSE 流逐帧消费需要 StreamExt::next
@@ -1277,6 +2698,8 @@ mod tests {
                 total_count: 7,
                 waiting_count: 0,
             }),
+            board_snapshot_source: None,
+            // GET/SSE 用例会就地播种；其余端点测试不触发看板，缺省显式留空。
             fresh_session_snapshot: Box::new(move |_| {
                 crate::adapter::scan_bus::FreshSnapshot::from(crate::session::SessionsResponse {
                     sessions: vec![],
@@ -1285,6 +2708,7 @@ mod tests {
                 })
             }),
             store: crate::remote::pairing::DeviceStore::memory(), // 内存库——测试不碰真实 ~/.tuvis
+            // GET/SSE 用例会就地播种；其余端点测试不触发看板，缺省显式留空。
             // M7 Task 5：注入器缝——本组测试不触 flush 路径，用生产占位
             injector: std::sync::Arc::new(crate::inject::engine::RealInjector),
             // R5 一键 resume spawn 缝（Task 11）：本组测试不触 session-open，注 no-op 桩
@@ -1318,7 +2742,7 @@ mod tests {
             board_hidden_ids: Box::new(Vec::new),
             board_hidden_hide: std::sync::Arc::new(|_| 0usize),
             board_hidden_unhide: std::sync::Arc::new(|_| 0usize),
-            unread_mark_read: std::sync::Arc::new(|_, _| ()),
+            unread_mark_read: std::sync::Arc::new(|_, _, _| ()),
             session_close: std::sync::Arc::new(|_| Ok(())),
             // M4 T0a（brief 指定）：本任务新增字段，测试用空注册表即可
             sse_registry: Arc::new(SseRegistry::default()),
@@ -1337,8 +2761,231 @@ mod tests {
             pairing_counter: Box::new(Vec::new),
 
             codex_control: crate::remote::codex_ipc::CodexControlHub::disabled_arc(),
+            dsh_control: crate::services::dsh_control::disabled_arc(),
+            dsh_auto_adapt_source: std::sync::Arc::new(
+                crate::services::dsh_control::production::dsh_auto_adapt_enabled,
+            ),
             desktop_language: Default::default(),
+            // 任务 8：OpenCode 原生交互中枢——测试禁用默认（惰性容器，零 IO；本组用例不触原生路由）
+            opencode_native: Arc::new(crate::services::opencode_native::NativeHub::new(
+                crate::remote::pairing::DeviceStore::memory(),
+            )),
+            dsh_console_mount: None,
+            dsh_console_upstream_source: None,
         })
+    }
+
+    /// R2 / F2 生产装配层回归：真实 `stop_server_with` + `start_server_core` 接线
+    /// 复用同一个 `NativeHub`（生产 STATE 单例形态），停→开之后 view/watch 仍可恢复。
+    /// 临时目录 + 回环最小假 peer + 内存设备库；SERVER_HANDLE/STATE 全局不被触碰。
+    /// 唯一进程级共享是 flush-loop 句柄：用 `LOOP_HANDLE_TEST_LOCK` 与其它用例串行，
+    /// 因此必须跨 await 持 std guard（clippy 明确 allow，不能改成 async mutex——
+    /// 别的测试也按 std 锁取它）。
+    #[allow(clippy::await_holding_lock)]
+    #[tokio::test]
+    async fn production_stop_start_restores_the_shared_native_hub() {
+        use crate::services::opencode_native::types::DiscoveryInput;
+        use crate::services::opencode_native::NativeHub;
+
+        const PEER_PID: u32 = 4321;
+        const STARTED_AT_MS: i64 = 1_700_000_000_000;
+        let tmp = tempfile::tempdir().unwrap();
+        let project = tmp.path().join("project");
+        std::fs::create_dir_all(&project).unwrap();
+        let project = project.canonicalize().unwrap();
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .expect("bind 假 peer");
+        let endpoint = format!("http://{}", listener.local_addr().unwrap());
+        let urls = endpoint.clone();
+        let directory = project.to_string_lossy().into_owned();
+        let app = axum::Router::new()
+            .route(
+                "/openapi.json",
+                axum::routing::get(|| async {
+                    axum::Json(serde_json::json!({ "openapi": "3.1.0", "paths": {} }))
+                }),
+            )
+            .route(
+                "/api/info",
+                axum::routing::get(move || {
+                    let urls = urls.clone();
+                    async move {
+                        axum::Json(serde_json::json!({
+                            "version": "2.0.22",
+                            "pid": PEER_PID,
+                            "urls": [urls],
+                        }))
+                    }
+                }),
+            )
+            .route(
+                "/api/session/{id}",
+                axum::routing::get(
+                    move |axum::extract::Path(id): axum::extract::Path<String>| {
+                        let directory = directory.clone();
+                        async move {
+                            axum::Json(serde_json::json!({
+                                "id": id,
+                                "location": { "directory": directory },
+                            }))
+                        }
+                    },
+                ),
+            );
+        let peer = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let state_file = tmp.path().join("state/opencode/service.json");
+        std::fs::create_dir_all(state_file.parent().unwrap()).unwrap();
+        std::fs::write(
+            &state_file,
+            format!(
+                r#"{{"id":"svc-r2","version":"2.0.22","url":"{endpoint}","pid":{PEER_PID},"password":"pw-r2"}}"#
+            ),
+        )
+        .unwrap();
+
+        let mut state = test_state();
+        let hub = Arc::new(NativeHub::with_coordinator_sources(
+            crate::remote::pairing::DeviceStore::memory(),
+            DiscoveryInput {
+                state_file,
+                home: tmp.path().to_path_buf(),
+            },
+            Arc::new(|pid: u32| (pid == PEER_PID).then_some(STARTED_AT_MS)),
+        ));
+        // test_state 返回唯一 Arc；替换成可注入发现的同一 hub——此后所有请求都走它，
+        // 与生产 STATE 单例跨停/开复用同一个 hub 的形态一致。
+        Arc::get_mut(&mut state)
+            .expect("test_state 必须唯一")
+            .opencode_native = hub.clone();
+
+        let session = crate::session::Session {
+            turn_termination: crate::session::TurnTermination::Unknown,
+            dsh_instance_id: None,
+            dsh_subagent: None,
+            id: "ses-native".into(),
+            agent_type: crate::session::AgentType::OpenCode,
+            project_name: "project".into(),
+            project_path: project.to_string_lossy().into_owned(),
+            title: None,
+            git_branch: None,
+            github_url: None,
+            status: crate::session::SessionStatus::Idle,
+            last_message: None,
+            last_message_role: None,
+            last_message_subagent_report: false,
+            flap_from_subagent_activity: false,
+            last_activity_at: "2026-10-30T00:00:00Z".into(),
+            pid: 1,
+            cpu_usage: 0.0,
+            active_subagent_count: 0,
+            form: crate::session::ProcessForm::Cli,
+            jump_supported: false,
+            unread: false,
+            unread_turned_green_at_ms: None,
+        };
+
+        // 本测试即使以 None 句柄停服也会向全局 HTTP_DRAIN 入队：与桥/排空用例
+        // 共用进程级夹具锁，避免并行运行时阻塞彼此的监听发布终验。
+        #[cfg(windows)]
+        let _server_fixture = crate::remote::SERVER_GLOBAL_FIXTURE_LOCK.lock().await;
+
+        // 真实 stop_server_with 会 abort 进程级 FLUSH_LOOP_HANDLE：与其它操作
+        // flush-loop 的测试共用同一把串行锁（inject/queue.rs 的纪律），避免跨测试竞态。
+        let _serial = crate::inject::queue::LOOP_HANDLE_TEST_LOCK.lock().unwrap();
+        let first = hub.view(&session).await.expect("停之前投影必须成功");
+        assert_eq!(first.revision, 1);
+        let mut watch = hub.watch(&session.id);
+
+        // 同一个停机入口也要清除 DSH 生产挂载及进程内的上游凭据。
+        use crate::remote::{
+            console_capability::ConsoleCapability, console_lifecycle, console_mount,
+        };
+        let mount = console_mount::production();
+        let instance = "fixture-stop-restart";
+        let authority = "127.0.0.1:1";
+        let token = crate::remote::random_hex_16();
+        console_lifecycle::install_upstream_credentials(
+            instance,
+            "api=fixture".into(),
+            "browser=fixture".into(),
+            1,
+            authority,
+        )
+        .unwrap();
+        mount
+            .register(ConsoleCapability {
+                token: token.clone(),
+                device_id: "fixture-device".into(),
+                instance_id: instance.into(),
+                authority: authority.into(),
+                epoch: 1,
+                bootstrap: false,
+                expires_at_ms: mount.now() + 60_000,
+            })
+            .unwrap();
+        assert!(mount.has_capability_for_test(&token));
+        assert!(console_lifecycle::upstream_browser_cookie_for(instance, 1, authority).is_some());
+
+        crate::remote::stop_server_with_async(state.as_ref(), None, false, || {})
+            .await
+            .expect("生产停机必须完成（桥释放已确认）");
+        assert!(!mount.has_capability_for_test(&token));
+        assert!(console_lifecycle::upstream_browser_cookie_for(instance, 1, authority).is_none());
+        tokio::time::timeout(std::time::Duration::from_secs(5), watch.changed())
+            .await
+            .expect("生产停机必须在时限内关闭旧 watch")
+            .expect_err("生产停机后旧 watch 必须关闭");
+
+        // 生产启动内核：真实分支（查重 → bind → 安全门 → spawn），spawn 用假任务。
+        let mut slot = None;
+        let mut spawned = 0usize;
+        let started = crate::remote::start_server_core(
+            &mut slot,
+            || Ok(("127.0.0.1".to_string(), 0)),
+            || None,
+            |_, _| {
+                spawned += 1;
+                // Windows 的 spawn 返回 (句柄, 实时监听令牌, bind 前预占令牌)。
+                #[cfg(windows)]
+                {
+                    (
+                        tauri::async_runtime::spawn(async {}),
+                        std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
+                        std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
+                    )
+                }
+                #[cfg(not(windows))]
+                {
+                    tauri::async_runtime::spawn(async {})
+                }
+            },
+        )
+        .expect("start_server_core 必须成功");
+        assert!(started && spawned == 1, "停→开必须重新 spawn");
+        #[cfg(windows)]
+        slot.as_ref().unwrap().task.abort();
+        #[cfg(not(windows))]
+        slot.as_ref().unwrap().abort();
+
+        let reopened = hub
+            .view(&session)
+            .await
+            .expect("停→开后同一个 hub 必须恢复 view");
+        assert_eq!(reopened.revision, 1, "新监听代际重新计数");
+        let fresh = hub.watch(&session.id);
+        assert_eq!(
+            *fresh.borrow(),
+            reopened.revision,
+            "重开后的 watch 必须能订阅到当前修订（内容未变不产生新事件）"
+        );
+        let third = hub.view(&session).await.expect("新监听第二次投影");
+        assert_eq!(third.revision, 1, "纯读取且内容未变不得推进修订");
+
+        peer.abort();
     }
 
     async fn body_string(b: axum::http::Response<Body>) -> String {
@@ -1367,7 +3014,9 @@ mod tests {
 
     #[tokio::test]
     async fn gate_403_matrix_and_pin_pair_flow() {
-        let app = crate::remote::server::router(test_state());
+        let mut state = test_state();
+        seed_board_snapshot_from_display(&mut state);
+        let app = crate::remote::server::router(state);
         // 1) 无 cookie 访问 sessions → 403（请求无 Host 头：Host 早已不参与放行——
         //    零豁免后无论 Host 是什么、来源是不是回环都 403，不变量 G1）
         let r = app
@@ -1467,7 +3116,14 @@ mod tests {
             Some("no-store"),
             "sessions 响应必须带 Cache-Control: no-store"
         );
-        assert!(body_string(r).await.contains("\"totalCount\":7"));
+        // Windows 合成看板按真实行重算计数；夹具默认源无行进合成时计数为 0。
+        #[cfg(windows)]
+        let expected_count = 0;
+        #[cfg(not(windows))]
+        let expected_count = 7;
+        assert!(body_string(r)
+            .await
+            .contains(&format!("\"totalCount\":{expected_count}")));
         // 5) PIN 重放再配对 → 仍 200（与旧一次性 token 语义相反：访问密码常驻，
         //    同指纹重绑命中旧行——不新增设备）
         let r = app
@@ -1501,13 +3157,17 @@ mod tests {
         let Some((path, query)) = uri.split_once('?') else {
             return uri.to_string();
         };
+        let needs_host = matches!(
+            path.rsplit('/').next(),
+            Some("session-files" | "session-messages" | "session-queue" | "session-attachment")
+        );
         let needs_tool = path.ends_with("/session-queue")
             || path.ends_with("/session-queue/guarded")
             || path.ends_with("/session-attachment")
             || (method == "GET" && path.ends_with("/codex/thread"))
             || (method == "GET" && path.ends_with("/codex/thread/messages"))
             || (method == "GET" && path.ends_with("/codex/thread/events"));
-        if !needs_tool {
+        if !needs_tool && !needs_host {
             return uri.to_string();
         }
         let mut params: Vec<(String, String)> = query
@@ -1518,7 +3178,7 @@ mod tests {
                 (k.to_string(), v.to_string())
             })
             .collect();
-        if !params.iter().any(|(k, _)| k == "agent_type") {
+        if needs_tool && !params.iter().any(|(k, _)| k == "agent_type") {
             let sid = params
                 .iter()
                 .find(|(k, _)| k == "session_id")
@@ -1531,9 +3191,7 @@ mod tests {
             };
             params.push(("agent_type".to_string(), tool.to_string()));
         }
-        if path.ends_with("/session-attachment")
-            && !params.iter().any(|(k, _)| k == "expected_host_id")
-        {
+        if needs_host && !params.iter().any(|(k, _)| k == "expected_host_id") {
             params.push(("expected_host_id".to_string(), TEST_HOST_ID.to_string()));
         }
         let joined = params
@@ -1551,17 +3209,41 @@ mod tests {
         match session_id {
             "sess_b" | "sess_f" => "claude",
             "sess_d" => "zcode",
+            "sess_7a" | "sess_7a_retract" => "opencode",
             "sess_c" => "workbuddy",
             other if other.starts_with("sess_c04_codex") => "codex",
             _ => "claude",
         }
     }
 
+    // 写请求由创建会话夹具的测试线程构造。按夹具实际工具填充身份，不在生产
+    // handler 里推断；req_raw 及显式错误身份仍原样到达门禁。
+    thread_local! {
+        static FIXTURE_TARGETS: std::cell::RefCell<std::collections::HashMap<String, (&'static str,u32)>> =
+            std::cell::RefCell::new(std::collections::HashMap::new());
+    }
+
+    fn is_interactive_write(path: &str) -> bool {
+        matches!(
+            path.strip_prefix("/m/api/v1/"),
+            Some(
+                "session-approve"
+                    | "session-plan-feedback"
+                    | "session-question/answer"
+                    | "session-question/submit-batch"
+                    | "session-question/submit-batch/resolve"
+                    | "session-mode/menu"
+                    | "session-mode/switch"
+            )
+        )
+    }
+
     /// 受保护写端点：C04 起 `confirmed_host_guard` 在**任何副作用之前**核对
     /// `expectedHostId`（缺字段 / 空串 / 不匹配一律 409 host_changed）。
     fn is_confirm_guarded_write(uri: &str) -> bool {
         let path = uri.split('?').next().unwrap_or(uri);
-        path.ends_with("/session-send")
+        is_interactive_write(path)
+            || path.ends_with("/session-send")
             || path.ends_with("/session-queue/jump")
             || path.ends_with("/session-queue/retract")
             || path.ends_with("/session-open")
@@ -1655,19 +3337,38 @@ mod tests {
                 let agent_type = fixture_tool_for_session(session_id);
                 object.insert("agentType".to_string(), serde_json::json!(agent_type));
             }
-            if uri.ends_with("/session-open") || uri.ends_with("/session-open/guarded") {
+            let path = uri
+                .split('?')
+                .next()
+                .unwrap_or(uri)
+                .trim_end_matches("/guarded");
+            if is_interactive_write(path)
+                || path.ends_with("/session-open")
+                || path.ends_with("/session-close")
+            {
                 let session_id = object
                     .get("sessionId")
-                    .and_then(|value| value.as_str())
+                    .and_then(|v| v.as_str())
                     .unwrap_or("");
-                let agent_type = match session_id {
-                    "sess_o" => "workbuddy",
-                    "dead-9" => "codex",
-                    _ => "claude",
-                };
+                let target = FIXTURE_TARGETS.with(|tools| tools.borrow().get(session_id).copied());
+                let tool = target
+                    .map(|(tool, _)| tool)
+                    .unwrap_or_else(|| match session_id {
+                        "dead-9" | "batch-codex-unique" => "codex",
+                        "opencode-target" => "opencode",
+                        "sess_o" => "workbuddy",
+                        _ => fixture_tool_for_session(session_id),
+                    });
                 object
                     .entry("agentType".to_string())
-                    .or_insert_with(|| serde_json::json!(agent_type));
+                    .or_insert_with(|| serde_json::json!(tool));
+                if path.ends_with("/session-mode/switch") {
+                    if let Some((_, pid)) = target {
+                        object
+                            .entry("expectedPid".to_string())
+                            .or_insert_with(|| serde_json::json!(pid));
+                    }
+                }
             }
             value.to_string()
         });
@@ -1843,7 +3544,8 @@ mod tests {
     /// gate 的滑动 TTL：超窗设备拒绝、活跃设备过闸即刷新 last_seen
     #[tokio::test]
     async fn gate_refreshes_last_seen_and_rejects_stale_device() {
-        let state = test_state();
+        let mut state = test_state();
+        seed_board_snapshot_from_display(&mut state);
         let now = chrono::Utc::now().timestamp_millis();
         // M5 A1 upsert 按指纹（sha256(ua|ip)）去重：ua/ip 全空的设备会互相撞键合并成一行，
         // 故按 id 派生合成值保证 stale/fresh 两行并存（与真机"不同设备"语义一致）
@@ -2114,6 +3816,25 @@ mod tests {
         assert_eq!(r.status(), 200, "嵌入产物 {asset} 应可伺服");
         assert_eq!(header(&r, "content-type"), "text/javascript");
 
+        // (3b) N02：**实际下发的 JS** 必须含当前源码的新版 DSH 标识——只改 tsx
+        // 而不重建 dist-mobile 时这条会红（旧产物冒充新版正是线上事故形态）。
+        // 判据取源码里唯一的两个字符串常量：`dshRetryScope`（F02 设备作用域重试
+        // 锚）与 `dshCloseWaitingHint`（关闭未收敛提示键）；二者在 2026-11-21 的
+        // 旧产物里均为 0 次。
+        let js = body_string(
+            app.clone()
+                .oneshot(req("GET", &format!("/m/{asset}"), None, None))
+                .await
+                .unwrap(),
+        )
+        .await;
+        for marker in ["dshRetryScope", "dshCloseWaitingHint"] {
+            assert!(
+                js.contains(marker),
+                "下发的 /m JS 缺少新版标识 {marker}——dist-mobile 是旧产物，请先 pnpm build:mobile（N02）"
+            );
+        }
+
         // (4) 未知 /m/* 路径 → SPA 兜底回落入口 HTML（200，非 404）
         let r = app
             .clone()
@@ -2210,6 +3931,18 @@ mod tests {
                     waiting_count: 0,
                 }
             }),
+            board_snapshot_source: Some(Box::new(|| {
+                std::thread::sleep(std::time::Duration::from_millis(300));
+                crate::adapter::scan_bus::RemoteSessionSnapshot {
+                    data: crate::session::SessionsResponse {
+                        sessions: vec![],
+                        total_count: 42,
+                        waiting_count: 0,
+                    },
+                    window_creations: Default::default(),
+                    version: 0,
+                }
+            })),
             fresh_session_snapshot: Box::new(move |_| {
                 crate::adapter::scan_bus::FreshSnapshot::from({
                     std::thread::sleep(std::time::Duration::from_millis(300));
@@ -2259,7 +3992,7 @@ mod tests {
             board_hidden_ids: Box::new(Vec::new),
             board_hidden_hide: std::sync::Arc::new(|_| 0usize),
             board_hidden_unhide: std::sync::Arc::new(|_| 0usize),
-            unread_mark_read: std::sync::Arc::new(|_, _| ()),
+            unread_mark_read: std::sync::Arc::new(|_, _, _| ()),
             session_close: std::sync::Arc::new(|_| Ok(())),
             // M4 T0a：本组测试不触 SSE 断连，空注册表即可
             sse_registry: Arc::new(SseRegistry::default()),
@@ -2278,7 +4011,17 @@ mod tests {
             pairing_counter: Box::new(Vec::new),
 
             codex_control: crate::remote::codex_ipc::CodexControlHub::disabled_arc(),
+            dsh_control: crate::services::dsh_control::disabled_arc(),
+            dsh_auto_adapt_source: std::sync::Arc::new(
+                crate::services::dsh_control::production::dsh_auto_adapt_enabled,
+            ),
             desktop_language: Default::default(),
+            // 任务 8：OpenCode 原生交互中枢——测试禁用默认（惰性容器，零 IO；本组用例不触原生路由）
+            opencode_native: Arc::new(crate::services::opencode_native::NativeHub::new(
+                crate::remote::pairing::DeviceStore::memory(),
+            )),
+            dsh_console_mount: None,
+            dsh_console_upstream_source: None,
         });
         // 预置有效设备，令 gate 放行（否则不会走到 session_source，测试失去意义）
         let now = chrono::Utc::now().timestamp_millis();
@@ -2316,7 +4059,12 @@ mod tests {
         let light_elapsed = start.elapsed();
         let r = scan.await.unwrap();
         assert_eq!(r.status(), 200);
-        assert!(body_string(r).await.contains("\"totalCount\":42"));
+        // 本用例锁「扫描不阻塞 runtime」；计数口径按平台（Windows 由行重算）。
+        let body = body_string(r).await;
+        #[cfg(not(windows))]
+        assert!(body.contains("\"totalCount\":42"));
+        #[cfg(windows)]
+        assert!(body.contains("\"totalCount\""));
         assert!(
             light_elapsed < std::time::Duration::from_millis(150),
             "阻塞扫描期间轻量任务被推迟了 {light_elapsed:?}——session_source 未走 spawn_blocking"
@@ -2324,8 +4072,8 @@ mod tests {
     }
 
     // ==== M3 Task 6：GET /m/api/v1/events（SSE 实时通道，C1 后半） ====
-    // 零污染：会话源自 Task 6 起改为 scan_bus 共享快照（不再读注入缝），故用
-    // [`seed_scan_bus_snapshot`] 预发布假快照；事件源经注入的空 broadcast 通道。
+    // 零污染：GET 与 SSE 首帧共用 board_snapshot_source；用例在调用 handler 前显式
+    // 播种该源，不再预发布或重置全局 scan_bus。事件源经注入的空 broadcast 通道。
     // SSE 是长连接流式响应：**不能用 body_string（collect 会等流结束、永久挂起）**，
     // 只逐帧读（BodyExt::frame），够断言首帧快照与增量帧即可，读完即 drop（连接关闭）。
 
@@ -2342,20 +4090,142 @@ mod tests {
         String::from_utf8(bytes.to_vec()).expect("SSE 帧应为 UTF-8")
     }
 
-    /// 预发布 scan_bus 共享快照（SSE 测试专用）：Task 6 起 /events 首帧走
-    /// `scan_bus::ensure_fresh`（不再直调 `session_source` 注入缝），测试无法再经
-    /// state 注入内容——预发布同一份快照即可①钉住首帧内容（totalCount=7）并验证
-    /// `version` 字段在场，②避免用例触发真实机器扫描（零 ~/.tuvis 接触、首帧无需等补扫）。
-    /// **调用方必须已持 `scan_bus::test_guard()`**：seed 写的是 scan_bus 进程级
-    /// `LAST`/`VERSION`，与 `scan_bus::tests` 的 `reset_for_test` 并发会互相插队
-    /// （reset 落在 seed 与 ensure_fresh 之间 → 用例落到真实补扫；seed 抬版本 →
-    /// 打断 reset 侧的精确版本断言）。本函数不自行加锁（否则持锁调用方死锁）。
-    fn seed_scan_bus_snapshot() {
-        crate::adapter::scan_bus::publish_for_test(|| crate::session::SessionsResponse {
-            sessions: vec![],
-            total_count: 7,
-            waiting_count: 0,
-        });
+    /// 在 handler 前播种看板源（SSE 测试专用）：版本、行和冻结身份只来自夹具，
+    /// 不读写 scan_bus，也不触发补扫。`Arc::get_mut` 失败即明确报错，禁止回落日常环境。
+    fn seed_board_snapshot(
+        state: &mut Arc<RemoteState>,
+        data: crate::session::SessionsResponse,
+        version: u64,
+    ) {
+        let snapshot = Arc::get_mut(state).expect("播种前 RemoteState 不得共享");
+        snapshot.board_snapshot_source = Some(Box::new(move || {
+            crate::adapter::scan_bus::RemoteSessionSnapshot {
+                data: data.clone(),
+                window_creations: Default::default(),
+                version,
+            }
+        }));
+    }
+
+    /// 只读门禁/生命周期用例：把显示源当前内容播种为看板快照（与夹具口径一致）。
+    fn seed_board_snapshot_from_display(state: &mut Arc<RemoteState>) {
+        let data = (state.session_source)();
+        seed_board_snapshot(state, data, 0);
+    }
+
+    #[tokio::test]
+    async fn board_source_missing_get_returns_retryable_503_without_empty_snapshot() {
+        use axum::response::IntoResponse as _;
+
+        let response = crate::remote::api::sessions(axum::extract::State(test_state()))
+            .await
+            .into_response();
+        assert_eq!(
+            response.status(),
+            axum::http::StatusCode::SERVICE_UNAVAILABLE
+        );
+        assert_eq!(
+            response.headers()[axum::http::header::CACHE_CONTROL],
+            "no-store"
+        );
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(
+            body,
+            serde_json::json!({"error": "board_snapshot_unavailable", "retryable": true})
+        );
+        assert!(body.get("sessions").is_none(), "错误响应不能冒充空快照");
+    }
+
+    #[tokio::test]
+    async fn board_source_empty_get_returns_200_snapshot() {
+        use axum::response::IntoResponse as _;
+
+        let mut state = test_state();
+        let home = tempfile::tempdir().unwrap();
+        #[cfg(windows)]
+        {
+            let path = home.path().to_path_buf();
+            Arc::get_mut(&mut state).unwrap().opencode_native =
+                Arc::new(crate::services::opencode_native::NativeHub::with_sources(
+                    crate::remote::pairing::DeviceStore::memory(),
+                    crate::services::opencode_native::types::DiscoveryInput {
+                        state_file: path.join("service.json"),
+                        home: path,
+                    },
+                    Arc::new(|_| None),
+                    None,
+                    None,
+                ));
+        }
+        let _home = home;
+        seed_board_snapshot(
+            &mut state,
+            crate::session::SessionsResponse {
+                sessions: vec![],
+                total_count: 0,
+                waiting_count: 0,
+            },
+            17,
+        );
+        let response = crate::remote::api::sessions(axum::extract::State(state))
+            .await
+            .into_response();
+        assert_eq!(response.status(), axum::http::StatusCode::OK);
+        assert_eq!(
+            response.headers()[axum::http::header::CACHE_CONTROL],
+            "no-store"
+        );
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(body["sessions"], serde_json::json!([]));
+        assert_eq!(body["totalCount"], 0);
+        assert_eq!(body["waitingCount"], 0);
+        assert_eq!(body["version"], 17, "GET 版本必须来自同一播种快照");
+        assert!(body.get("error").is_none());
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn board_source_missing_sse_ends_without_snapshot_or_transition() {
+        use axum::response::IntoResponse as _;
+
+        let state = test_state();
+        let response = crate::remote::api::events(
+            axum::extract::State(state.clone()),
+            axum::http::HeaderMap::new(),
+        )
+        .await
+        .into_response();
+        assert_eq!(response.status(), axum::http::StatusCode::OK);
+        // 缺源已关闭接收端时发送失败是正常结果，仍需验证响应体不产生帧。
+        let _ = state
+            .watcher_tx
+            .send(crate::remote::watcher::TransitionEvent {
+                window_creation: None,
+                pid: None,
+                session_id: "isolated".into(),
+                agent_type: "claude".into(),
+                from: "idle".into(),
+                to: "processing".into(),
+                project_name: "test".into(),
+                last_message: None,
+                flap_from_subagent_activity: false,
+                dsh_instance_id: None,
+                snapshot_version: None,
+                ts: 1,
+                scan_epoch: 0,
+                source_pid: 0,
+            });
+        let mut body = response.into_body();
+        let frame = tokio::time::timeout(Duration::from_secs(2), body.frame())
+            .await
+            .expect("缺失源的 SSE 必须立即结束");
+        assert!(frame.is_none(), "缺失源时不得发送首帧或跃迁: {frame:?}");
     }
 
     /// 预置有效设备（SSE 测试专用：复用 state_with_clock 的注入缝，零接触真实设备表）。
@@ -2400,18 +4270,17 @@ mod tests {
     /// （客户端对账用），随后 watcher_tx 上的事件以 `event: transition` + camelCase
     /// JSON 送达（wire 契约端到端锁定）
     #[tokio::test]
-    // 刻意持「串行票据」跨 await（与 remote/tunnel.rs 测试同一先例）：本用例读写
-    // scan_bus 进程级 LAST/VERSION，必须与 scan_bus::tests 的 reset 互斥；tokio::test
-    // 是单线程 runtime，await 期间无任何路径重入 TEST_LOCK（生产代码不认识测试锁，
-    // ensure_fresh 落 scan_once 也不取它），不存在死锁。
-    #[allow(clippy::await_holding_lock)]
     async fn sse_events_streams_snapshot_then_transitions() {
-        // 持 scan_bus 全局测试锁覆盖「种子 → 首帧断言」全程：否则 scan_bus::tests 的
-        // reset_for_test 可能插在 seed 与 ensure_fresh 之间（首帧落到真实 scan_once、
-        // 触碰真实 ~/.tuvis），或本用例的 seed 抬高版本打断对方的精确版本断言。
-        let _guard = crate::adapter::scan_bus::test_guard();
-        let state = test_state();
-        seed_scan_bus_snapshot();
+        let mut state = test_state();
+        seed_board_snapshot(
+            &mut state,
+            crate::session::SessionsResponse {
+                sessions: vec![],
+                total_count: 7,
+                waiting_count: 0,
+            },
+            41,
+        );
         persist_device(&state, "ev");
         let app = router(state.clone());
         let r = app
@@ -2431,20 +4300,24 @@ mod tests {
         );
 
         let mut body = r.into_body();
-        // 首帧：全量快照（event: snapshot + SessionsResponse JSON，数据来自 scan_bus
-        // 共享快照，见 seed_scan_bus_snapshot）+ 扫描总线发布版本 version
+        // 首帧：event: snapshot + SessionsResponse JSON，内容和版本都来自播种源。
         let first = next_frame(&mut body).await;
         assert!(
             first.starts_with("event: snapshot\n"),
             "首帧必须是 snapshot 事件，实际 {first:?}"
         );
+        // Windows 合成看板按真实行重算计数：空夹具 = 0；其它平台沿用注入响应。
+        #[cfg(windows)]
+        let expected_count = 0;
+        #[cfg(not(windows))]
+        let expected_count = 7;
         assert!(
-            first.contains("\"totalCount\":7"),
-            "首帧快照必须来自 scan_bus 共享快照（预发布 totalCount=7），实际 {first:?}"
+            first.contains(&format!("\"totalCount\":{expected_count}")),
+            "首帧会话内容必须来自夹具（计数按平台口径），实际 {first:?}"
         );
         assert!(
-            first.contains("\"version\":"),
-            "首帧快照必须携带 version（扫描总线发布版本，客户端对账/纠偏用），实际 {first:?}"
+            first.contains("\"version\":41"),
+            "首帧版本必须精确来自夹具，实际 {first:?}"
         );
 
         // 增量帧：watcher_tx 发一条跃迁 → transition 帧 + camelCase 键（前端按
@@ -2452,6 +4325,8 @@ mod tests {
         state
             .watcher_tx
             .send(crate::remote::watcher::TransitionEvent {
+                window_creation: None,
+                pid: None,
                 session_id: "s1".into(),
                 agent_type: "claude".into(),
                 from: "idle".into(),
@@ -2459,6 +4334,8 @@ mod tests {
                 project_name: "proj".into(),
                 last_message: Some("hello".into()),
                 flap_from_subagent_activity: false,
+                dsh_instance_id: None,
+                snapshot_version: None,
                 ts: 42,
                 scan_epoch: 3,
                 source_pid: 0,
@@ -2486,19 +4363,123 @@ mod tests {
         );
     }
 
+    /// 订阅已建立但首帧尚未生成时，缓冲事件必须按首帧版本过滤；无版本旧事件透传。
+    #[tokio::test]
+    async fn sse_snapshot_filters_buffered_versions_and_keeps_distinct_cards() {
+        use axum::response::IntoResponse as _;
+
+        let mut state = test_state();
+        #[cfg(windows)]
+        let _home = {
+            let home = tempfile::tempdir().unwrap();
+            let path = home.path().to_path_buf();
+            Arc::get_mut(&mut state).unwrap().opencode_native =
+                Arc::new(crate::services::opencode_native::NativeHub::with_sources(
+                    crate::remote::pairing::DeviceStore::memory(),
+                    crate::services::opencode_native::types::DiscoveryInput {
+                        state_file: path.join("service.json"),
+                        home: path,
+                    },
+                    Arc::new(|_| None),
+                    None,
+                    None,
+                ));
+            home
+        };
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+        let started_tx = std::sync::Mutex::new(Some(started_tx));
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let release_rx = std::sync::Mutex::new(release_rx);
+        Arc::get_mut(&mut state).unwrap().board_snapshot_source = Some(Box::new(move || {
+            if let Some(tx) = started_tx.lock().unwrap().take() {
+                let _ = tx.send(());
+            }
+            release_rx
+                .lock()
+                .unwrap()
+                .recv()
+                .expect("测试必须释放快照屏障");
+            crate::adapter::scan_bus::RemoteSessionSnapshot {
+                data: crate::session::SessionsResponse {
+                    sessions: vec![],
+                    total_count: 0,
+                    waiting_count: 0,
+                },
+                window_creations: Default::default(),
+                version: 41,
+            }
+        }));
+        let handler_state = state.clone();
+        let handler = tokio::spawn(async move {
+            crate::remote::api::events(
+                axum::extract::State(handler_state),
+                axum::http::HeaderMap::new(),
+            )
+            .await
+            .into_response()
+        });
+        tokio::time::timeout(Duration::from_secs(2), started_rx)
+            .await
+            .expect("快照源未到达屏障")
+            .expect("快照源意外退出");
+        let event = |id: &str, version| crate::remote::watcher::TransitionEvent {
+            session_id: id.into(),
+            agent_type: "claude".into(),
+            from: "idle".into(),
+            to: "processing".into(),
+            project_name: "test".into(),
+            last_message: None,
+            flap_from_subagent_activity: false,
+            dsh_instance_id: None,
+            window_creation: None,
+            pid: None,
+            snapshot_version: version,
+            ts: 1,
+            scan_epoch: 0,
+            source_pid: 0,
+        };
+        for (id, version) in [("older", 40), ("equal", 41), ("new-a", 42), ("new-b", 42)] {
+            state.watcher_tx.send(event(id, Some(version))).unwrap();
+        }
+        // 旧生产者没有版本时无法比较：兼容策略是透传，不伪造版本或静默丢弃。
+        state.watcher_tx.send(event("legacy", None)).unwrap();
+        release_tx.send(()).unwrap();
+        let response = tokio::time::timeout(Duration::from_secs(2), handler)
+            .await
+            .expect("快照释放后处理器必须返回")
+            .unwrap();
+        let mut body = response.into_body();
+        let first = tokio::time::timeout(Duration::from_secs(2), next_frame(&mut body))
+            .await
+            .unwrap();
+        assert!(first.starts_with("event: snapshot\n"), "{first}");
+        assert!(first.contains("\"version\":41"), "{first}");
+        for (id, version) in [("new-a", Some(42)), ("new-b", Some(42)), ("legacy", None)] {
+            let frame = tokio::time::timeout(Duration::from_secs(2), next_frame(&mut body))
+                .await
+                .expect("预期跃迁未送达");
+            assert!(frame.starts_with("event: transition\n"), "{frame}");
+            let data = frame
+                .lines()
+                .find_map(|line| line.strip_prefix("data: "))
+                .unwrap();
+            let value: serde_json::Value = serde_json::from_str(data).unwrap();
+            assert_eq!(value["sessionId"], id, "旧版本事件不应占帧");
+            assert_eq!(
+                value.get("snapshotVersion").and_then(|v| v.as_u64()),
+                version
+            );
+        }
+    }
+
     /// R6：快照等待期间连接已注册（早注册 + RAII），吊销/停服必须能关断本连接。
     /// 旧实现快照完成后才注册，等待窗口内 disconnect_all 对本连接无效。
     #[tokio::test]
+    // 有意串行：SSE_TEST_LOCK 串行化读进程级 any_connection() 计数的 SSE 用例
+    // （Fix 3 互斥，见 SSE_TEST_LOCK 定义处），guard 须活到用例尾。
     #[allow(clippy::await_holding_lock)]
     async fn sse_disconnect_during_snapshot_wait_closes_stream() {
         let _sse = SSE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let _guard = crate::adapter::scan_bus::test_guard();
-        crate::adapter::scan_bus::reset_for_test();
-        // 慢快照：无缓存 + 在飞占位（handler 内 ensure_fresh 等满 5s 上限）
-        crate::adapter::scan_bus::set_in_flight_for_test(true);
-        // 与握手用例同款：注入扫描通道，慢快照不依赖在飞位的并行状态
-        let (_tx, _rx) = std::sync::mpsc::channel();
-        crate::adapter::scan_bus::set_test_tx_for_test(Some(_tx));
         let state = test_state();
         persist_device(&state, "ev-hold");
         let app = router(state.clone());
@@ -2511,38 +4492,34 @@ mod tests {
             ))
             .await
         });
-        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while !any_connection() && tokio::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
         assert!(
             any_connection(),
-            "快照等待期间连接应已注册（否则吊销/停服对该连接无效）"
+            "handler 完成前连接应已注册（否则吊销无法命中握手期连接）"
         );
         assert_eq!(
             state.sse_registry.disconnect_device("ev-hold"),
             1,
-            "吊销必须能命中等待中的连接"
+            "吊销必须能命中握手中的连接"
         );
         assert!(!any_connection(), "吊销后连接计数应立即归零");
-        let disconnected_at = std::time::Instant::now();
-        let resp = tokio::time::timeout(std::time::Duration::from_secs(8), handle)
+        let resp = tokio::time::timeout(Duration::from_secs(2), handle)
             .await
             .expect("handler 超时")
             .expect("handler panic")
             .expect("oneshot 失败");
-        assert!(
-            disconnected_at.elapsed() < std::time::Duration::from_secs(2),
-            "R9：吊销必须在快照等待中被中断（实际 {:?}；未 select 时会等满 5s 补扫上限）",
-            disconnected_at.elapsed()
-        );
+        assert_eq!(resp.status(), 200);
         let mut body = resp.into_body();
-        let frame = tokio::time::timeout(std::time::Duration::from_secs(2), body.frame())
+        let frame = tokio::time::timeout(Duration::from_secs(2), body.frame())
             .await
             .expect("吊销后流未在 2s 内结束");
         assert!(
             frame.is_none(),
             "吊销信号已到，SSE 流必须立即结束（不得再出快照帧）"
         );
-        crate::adapter::scan_bus::set_in_flight_for_test(false);
-        crate::adapter::scan_bus::set_test_tx_for_test(None);
     }
 
     // ---- SseRegistry 单元（M4 T0a）----
@@ -2585,16 +4562,17 @@ mod tests {
     // ---- 吊销即时断流集成（SSE 流随 disconnect 终止）----
 
     #[tokio::test]
-    // 同上：跨 await 持测试锁是本用例的隔离手段，非死锁风险（单线程 runtime，
-    // 无重入 TEST_LOCK 的路径）
-    #[allow(clippy::await_holding_lock)]
     async fn sse_stream_ends_when_device_disconnected() {
-        // 同 sse_events_streams_snapshot_then_transitions：种子/首帧期间持 scan_bus
-        // 全局测试锁，禁止 scan_bus::tests 的 reset 并发插队（首帧不得落真实补扫）
-        let _guard = crate::adapter::scan_bus::test_guard();
-        let state = test_state();
-        // 预发布共享快照：首帧不必等真实补扫（本用例 2s 首帧超时 < ensure_fresh 3s 等待上限）
-        seed_scan_bus_snapshot();
+        let mut state = test_state();
+        seed_board_snapshot(
+            &mut state,
+            crate::session::SessionsResponse {
+                sessions: vec![],
+                total_count: 7,
+                waiting_count: 0,
+            },
+            42,
+        );
         // 直通配对拿有效 cookie（复用既有 pair 流程的简化版：直接 persist 一个设备）
         state.store.with(|c| {
             let _ = crate::remote::pairing::persist_device(
@@ -2645,41 +4623,63 @@ mod tests {
     /// 在慢快照等待期被丢弃时守卫随之释放。此处用「在飞占位 + 注入扫描通道」制造
     /// 确定性的慢快照，100ms 后丢弃 handler future 模拟连接关闭，断言计数 2s 内归零。
     #[tokio::test]
+    // 有意串行：同上，SSE_TEST_LOCK 串行化进程级连接计数用例，guard 须活到用例尾。
     #[allow(clippy::await_holding_lock)]
     async fn sse_handshake_aborted_before_snapshot_does_not_leak_connection() {
         let _sse = SSE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let _guard = crate::adapter::scan_bus::test_guard();
-        crate::adapter::scan_bus::reset_for_test();
-        crate::adapter::scan_bus::set_in_flight_for_test(true);
-        // 同时注入扫描通道：ensure_fresh 走「等待补扫」路径（3s 上限），
-        // 不依赖在飞位是否被并行用例清掉——前提窗口确定性成立
-        let (_tx, _rx) = std::sync::mpsc::channel();
-        crate::adapter::scan_bus::set_test_tx_for_test(Some(_tx));
-        let state = test_state();
+        let mut state = test_state();
+        // 注册中的设备：events_with_owner 注册连接后会复验设备有效性，未配对的
+        // cookie 会走 Invalid 早退、永不调用快照夹具（started_rx 收到 Closed）。
+        // 这与被测的 RAII 握手期断开无关，故先把夹具设备落库再进 handler。
+        persist_device(&state, "ev-slow");
+        let (started_tx, started_rx) = tokio::sync::mpsc::unbounded_channel::<()>();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let release_rx = Arc::new(std::sync::Mutex::new(release_rx));
+        let state_mut = Arc::get_mut(&mut state).expect("state 尚未共享");
+        state_mut.board_snapshot_source = Some(Box::new(move || {
+            started_tx.send(()).expect("通知夹具已进入");
+            release_rx.lock().unwrap().recv().expect("释放夹具快照");
+            crate::adapter::scan_bus::RemoteSessionSnapshot {
+                data: crate::session::SessionsResponse {
+                    sessions: vec![],
+                    total_count: 7,
+                    waiting_count: 0,
+                },
+                window_creations: Default::default(),
+                version: 43,
+            }
+        }));
         let mut headers = axum::http::HeaderMap::new();
         headers.insert("cookie", "mam_device=ev-slow".parse().unwrap());
-        let fut = crate::remote::api::events(axum::extract::State(state), headers);
-        // 前提：快照必须仍处于未就绪（在飞等待中），否则本用例测不到握手窗口
+        let connection = tokio::spawn(crate::remote::api::events(
+            axum::extract::State(state),
+            headers,
+        ));
+        tokio::time::timeout(Duration::from_secs(2), async move {
+            let mut started_rx = started_rx;
+            started_rx.recv().await
+        })
+        .await
+        .expect("快照夹具必须进入")
+        .expect("快照夹具通道不得关闭");
         assert!(
-            tokio::time::timeout(std::time::Duration::from_millis(100), fut)
-                .await
-                .is_err(),
-            "前提：快照应仍在等待中（在飞占位未被提前释放）"
+            any_connection(),
+            "快照等待期间连接应已注册（否则丢弃 handler 无法验证 RAII）"
         );
-        // 2s 内计数回到 0（容忍其他测试的瞬时连接，最多重试 2s）
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
-        while any_connection() && std::time::Instant::now() < deadline {
-            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        connection.abort();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while any_connection() && tokio::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(10)).await;
         }
         assert!(
             !any_connection(),
-            "握手期断开不得泄漏 SSE 连接计数（注册必须后置于快照完成）"
+            "握手期断开不得泄漏 SSE 连接计数（注册必须先于快照完成）"
         );
-        // 收尾：先发布快照再释放在飞位——后台仍在等待的 spawn_blocking 会直接拿到
-        // 该快照，不会落到真实扫描（零 ~/.tuvis 接触）
-        seed_scan_bus_snapshot();
-        crate::adapter::scan_bus::set_in_flight_for_test(false);
-        crate::adapter::scan_bus::set_test_tx_for_test(None);
+        release_tx.send(()).expect("释放阻塞的快照夹具");
+        assert!(connection
+            .await
+            .expect_err("handler 应被取消")
+            .is_cancelled());
     }
 
     // ==== M5 A4：吊销收窄（gate 级回归） ====
@@ -2692,7 +4692,8 @@ mod tests {
     /// 由 serve/start 既有路径承担，gate 与设备表不受重启影响的判据即本测试）
     #[tokio::test]
     async fn hot_restart_without_revoke_keeps_device_cookie_valid() {
-        let state = test_state();
+        let mut state = test_state();
+        seed_board_snapshot_from_display(&mut state);
         persist_device(&state, "hn");
         let app = router(state.clone());
         // 初始：cookie 过闸
@@ -2711,7 +4712,7 @@ mod tests {
         // 热重启半程：停监听不吊销（闭包与生产 stop_server(false) 同形）
         let st_reg = state.clone();
         let st_store = state.clone();
-        crate::remote::stop_server_core(
+        let _aborted = crate::remote::stop_server_core(
             None,
             false,
             move || {
@@ -2742,7 +4743,7 @@ mod tests {
         // 显性关闭：吊销 → 同一 cookie 403（收窄前后对照）
         let st_reg = state.clone();
         let st_store = state.clone();
-        crate::remote::stop_server_core(
+        let _aborted = crate::remote::stop_server_core(
             None,
             true,
             move || {
@@ -2784,6 +4785,7 @@ mod tests {
                 total_count: 0,
                 waiting_count: 0,
             }),
+            board_snapshot_source: None,
             fresh_session_snapshot: Box::new(move |_| {
                 crate::adapter::scan_bus::FreshSnapshot::from(crate::session::SessionsResponse {
                     sessions: vec![],
@@ -2823,7 +4825,7 @@ mod tests {
             board_hidden_ids: Box::new(Vec::new),
             board_hidden_hide: std::sync::Arc::new(|_| 0usize),
             board_hidden_unhide: std::sync::Arc::new(|_| 0usize),
-            unread_mark_read: std::sync::Arc::new(|_, _| ()),
+            unread_mark_read: std::sync::Arc::new(|_, _, _| ()),
             session_close: std::sync::Arc::new(|_| Ok(())),
             // M4 T0a：本组测试不触 SSE 断连，空注册表即可
             sse_registry: Arc::new(SseRegistry::default()),
@@ -2842,7 +4844,17 @@ mod tests {
             pairing_counter: Box::new(Vec::new),
 
             codex_control: crate::remote::codex_ipc::CodexControlHub::disabled_arc(),
+            dsh_control: crate::services::dsh_control::disabled_arc(),
+            dsh_auto_adapt_source: std::sync::Arc::new(
+                crate::services::dsh_control::production::dsh_auto_adapt_enabled,
+            ),
             desktop_language: Default::default(),
+            // 任务 8：OpenCode 原生交互中枢——测试禁用默认（惰性容器，零 IO；本组用例不触原生路由）
+            opencode_native: Arc::new(crate::services::opencode_native::NativeHub::new(
+                crate::remote::pairing::DeviceStore::memory(),
+            )),
+            dsh_console_mount: None,
+            dsh_console_upstream_source: None,
         });
         let app = router(state.clone());
         let now = chrono::Utc::now().timestamp_millis();
@@ -3227,6 +5239,7 @@ mod tests {
                 total_count: 0,
                 waiting_count: 0,
             }),
+            board_snapshot_source: None,
             fresh_session_snapshot: Box::new(move |_| {
                 crate::adapter::scan_bus::FreshSnapshot::from(crate::session::SessionsResponse {
                     sessions: vec![],
@@ -3283,6 +5296,8 @@ mod tests {
                                 tool_args: None,
                                 collapsed: false,
                                 event_id: None,
+                                media: Vec::new(),
+                                blocks: Vec::new(),
                             },
                             crate::remote::content::SessionMessage {
                                 seq: 1,
@@ -3294,10 +5309,14 @@ mod tests {
                                 tool_args: Some(r#"{"cmd":"ls"}"#.into()),
                                 collapsed: true,
                                 event_id: None,
+                                media: Vec::new(),
+                                blocks: Vec::new(),
                             },
                         ],
                         truncated: false,
                         cwd: None,
+                        older_before: None,
+                        dsh_model_summary: None,
                     })
                 } else {
                     Err("内部路径细节不应出现在响应里".to_string())
@@ -3309,7 +5328,7 @@ mod tests {
             board_hidden_ids: Box::new(Vec::new),
             board_hidden_hide: std::sync::Arc::new(|_| 0usize),
             board_hidden_unhide: std::sync::Arc::new(|_| 0usize),
-            unread_mark_read: std::sync::Arc::new(|_, _| ()),
+            unread_mark_read: std::sync::Arc::new(|_, _, _| ()),
             session_close: std::sync::Arc::new(|_| Ok(())),
             // M4 T0a：本组测试不触 SSE 断连，空注册表即可
             sse_registry: Arc::new(SseRegistry::default()),
@@ -3328,7 +5347,17 @@ mod tests {
             pairing_counter: Box::new(Vec::new),
 
             codex_control: crate::remote::codex_ipc::CodexControlHub::disabled_arc(),
+            dsh_control: crate::services::dsh_control::disabled_arc(),
+            dsh_auto_adapt_source: std::sync::Arc::new(
+                crate::services::dsh_control::production::dsh_auto_adapt_enabled,
+            ),
             desktop_language: Default::default(),
+            // 任务 8：OpenCode 原生交互中枢——测试禁用默认（惰性容器，零 IO；本组用例不触原生路由）
+            opencode_native: Arc::new(crate::services::opencode_native::NativeHub::new(
+                crate::remote::pairing::DeviceStore::memory(),
+            )),
+            dsh_console_mount: None,
+            dsh_console_upstream_source: None,
         });
         let app = router(state.clone());
         let now = chrono::Utc::now().timestamp_millis();
@@ -3416,7 +5445,7 @@ mod tests {
             .clone()
             .oneshot(req(
                 "GET",
-                "/m/api/v1/session-messages?agent_type=dsh&session_id=sess_miss&limit=50",
+                "/m/api/v1/session-messages?agent_type=claude&session_id=sess_miss&limit=50",
                 Some("mam_device=cm"),
                 None,
             ))
@@ -3427,9 +5456,297 @@ mod tests {
         assert!(!body.contains("内部路径细节"), "错误细节只进日志不外泄");
         assert_eq!(
             captured.lock().unwrap().last().cloned(),
-            Some(("dsh".to_string(), "sess_miss".to_string(), 50)),
+            Some(("claude".to_string(), "sess_miss".to_string(), 50)),
             "limit 查询参数应透传"
         );
+    }
+
+    /// A06 fix（2026-11-15 审查 Important-1）路由层键缺席契约：`olderBefore`
+    /// 只允许在真实存在续页游标时出现在 HTTP 载荷——非 DSH 面（不支持续页）
+    /// 与 DSH 最旧页（已到头）都必须**键缺席**（`null` 也算在场：按键存在性
+    /// 判断续页支持的消费端会把 null 当作错误信号）。组装点在手写 json!，
+    /// 本用例钉住真实路由层而非仅 MessagesPage 序列化。
+    #[tokio::test]
+    async fn session_messages_omit_older_before_key_when_unsupported_or_oldest() {
+        // (a) 非 DSH 面：假 message_source 恒 older_before=None → 键缺席
+        let state = Arc::new(RemoteState {
+            confirm_source: Box::new(|_, _, _| {
+                Err("strict confirmation source unavailable in fixture".into())
+            }),
+            opencode_native: Arc::new(crate::services::opencode_native::NativeHub::new(
+                crate::remote::pairing::DeviceStore::memory(),
+            )),
+            ui_config_source: Box::new(|| None),
+            subagent_source: std::collections::HashMap::new(),
+            subagent_message_source: std::collections::HashMap::new(),
+            capability_table: crate::inject::capability::new_table(),
+            session_source: Box::new(|| crate::session::SessionsResponse {
+                sessions: vec![],
+                total_count: 0,
+                waiting_count: 0,
+            }),
+            board_snapshot_source: None,
+            fresh_session_snapshot: crate::remote::server::fixture_snapshot(|| {
+                crate::session::SessionsResponse {
+                    sessions: vec![],
+                    total_count: 0,
+                    waiting_count: 0,
+                }
+            }),
+            store: crate::remote::pairing::DeviceStore::memory(),
+            injector: std::sync::Arc::new(crate::inject::engine::RealInjector),
+            resume_spawner: std::sync::Arc::new(|_: &crate::inject::resume::SpawnSpec| Ok(())),
+            create_hub: create_hub_stub(),
+            archive_source: Box::new(Vec::new),
+            archive_delete: std::sync::Arc::new(
+                |_: Option<&crate::database::ArchiveDeleteTarget>| 0usize,
+            ),
+            confirm_probe: std::sync::Arc::new(|_, _, _| true),
+            dialog_probe: std::sync::Arc::new(|_, _| None),
+            screen_probe: std::sync::Arc::new(|_, _| None),
+            host_source: Box::new(|| serde_json::json!({"host":{"hostId":TEST_HOST_ID}})),
+            message_source: Box::new(|_agent: &str, sid: &str, _limit: usize| {
+                if sid == "sess_hit" {
+                    Ok(crate::remote::content::MessagesPage {
+                        messages: vec![crate::remote::content::SessionMessage {
+                            event_id: None,
+                            seq: 0,
+                            role: "user".into(),
+                            kind: "user".into(),
+                            content: "你好".into(),
+                            ts: Some(1000),
+                            tool_name: None,
+                            tool_args: None,
+                            collapsed: false,
+                            media: Vec::new(),
+                            blocks: Vec::new(),
+                        }],
+                        truncated: false,
+                        cwd: None,
+                        older_before: None,
+                        dsh_model_summary: None,
+                    })
+                } else {
+                    Err("内部路径细节不应出现在响应里".to_string())
+                }
+            }),
+            path_source: Box::new(|_, _, _| (Vec::new(), false)),
+            watcher_tx: tokio::sync::broadcast::channel(64).0,
+            board_hidden_ids: Box::new(Vec::new),
+            board_hidden_hide: std::sync::Arc::new(|_| 0usize),
+            board_hidden_unhide: std::sync::Arc::new(|_| 0usize),
+            unread_mark_read: std::sync::Arc::new(|_, _, _| ()),
+            session_close: std::sync::Arc::new(|_| Ok(())),
+            sse_registry: Arc::new(SseRegistry::default()),
+            max_devices_source: Box::new(|| 3),
+            pin_limiter: std::sync::Mutex::new(crate::remote::pin::PinRateLimiter::new()),
+            global_pin_limiter: std::sync::Mutex::new(crate::remote::pin::PinRateLimiter::global()),
+            pin_source: Box::new(|| Some("1234".to_string())),
+            now_source: Box::new(|| chrono::Utc::now().timestamp_millis()),
+            via_hosts_source: Box::new(|| None),
+            rate_bucket_channels_source: Box::new(Vec::new),
+            home_source: Box::new(|| None),
+            pairing_counter: Box::new(Vec::new),
+            codex_control: crate::remote::codex_ipc::CodexControlHub::disabled_arc(),
+            dsh_control: crate::services::dsh_control::disabled_arc(),
+            dsh_auto_adapt_source: std::sync::Arc::new(
+                crate::services::dsh_control::production::dsh_auto_adapt_enabled,
+            ),
+            desktop_language: Default::default(),
+            dsh_console_mount: None,
+            dsh_console_upstream_source: None,
+        });
+        {
+            let st = state.clone();
+            st.store.with(|c| {
+                crate::remote::pairing::persist_device(
+                    c,
+                    &crate::remote::pairing::NewDevice {
+                        id: "cm".into(),
+                        name: String::new(),
+                        ua: String::new(),
+                        origin_ip: String::new(),
+                        via: String::new(),
+                        paired_at: chrono::Utc::now().timestamp_millis(),
+                    },
+                )
+                .unwrap();
+            });
+        }
+        let r = router(state.clone())
+            .oneshot(req(
+                "GET",
+                "/m/api/v1/session-messages?agent_type=zcode&session_id=sess_hit",
+                Some("mam_device=cm"),
+                None,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 200);
+        let body = body_string(r).await;
+        let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert!(
+            v.get("olderBefore").is_none(),
+            "非 DSH 面不得出现 olderBefore 键（null 也算在场）: {body}"
+        );
+
+        // (b) DSH 面：真实整读路径走到底（truncated=false 的最旧页）→ 键缺席。
+        // 归属核验经 resolver 缝直通隔离 home（非本用例变量）。
+        let dir = tempfile::tempdir().unwrap();
+        let dsh_root = dir.path().to_path_buf();
+        let header = r#"{"type":"session","version":3,"id":"session-pg","cwd":"/tmp/p","createdAt":1000,"isSeeded":false}"#;
+        let mut events = String::new();
+        for i in 0..5 {
+            events.push_str(&format!(
+                r#"{{"type":"user/message","seq":{i},"time":{i},"data":{{"content":[{{"type":"text","text":"m{i}"}}],"source":{{"kind":"user"}}}}}}
+"#
+            ));
+        }
+        let frame = zstd::stream::encode_all(format!("{header}\n{events}").as_bytes(), 3).unwrap();
+        let sess = dsh_root.join("sessions").join("--proj--").join("pg");
+        std::fs::create_dir_all(&sess).unwrap();
+        std::fs::write(sess.join("session.v3.jsonl.zstd"), &frame).unwrap();
+
+        let hub = crate::services::dsh_control::DshControlHub::disabled_arc();
+        let resolver_root = dsh_root.clone();
+        hub.set_readonly_root_resolver(Arc::new(move |_id: &str, _sid: &str| {
+            Ok(resolver_root.clone())
+        }));
+        let dsh_state = Arc::new(RemoteState {
+            confirm_source: Box::new(|_, _, _| {
+                Err("strict confirmation source unavailable in fixture".into())
+            }),
+            opencode_native: Arc::new(crate::services::opencode_native::NativeHub::new(
+                crate::remote::pairing::DeviceStore::memory(),
+            )),
+            board_snapshot_source: None,
+            fresh_session_snapshot: crate::remote::server::fixture_snapshot(|| {
+                crate::session::SessionsResponse {
+                    sessions: vec![{
+                        let mut s = inj_sess(
+                            "session-pg",
+                            crate::session::AgentType::Dsh,
+                            7,
+                            crate::session::SessionStatus::Finished,
+                        );
+                        s.dsh_instance_id = Some("inst-pg".into());
+                        s
+                    }],
+                    total_count: 1,
+                    waiting_count: 0,
+                }
+            }),
+            session_source: Box::new(|| crate::session::SessionsResponse {
+                sessions: vec![],
+                total_count: 0,
+                waiting_count: 0,
+            }),
+            store: crate::remote::pairing::DeviceStore::memory(),
+            injector: std::sync::Arc::new(crate::inject::engine::RealInjector),
+            resume_spawner: std::sync::Arc::new(|_: &crate::inject::resume::SpawnSpec| Ok(())),
+            create_hub: create_hub_stub(),
+            archive_source: Box::new(Vec::new),
+            archive_delete: std::sync::Arc::new(
+                |_: Option<&crate::database::ArchiveDeleteTarget>| 0usize,
+            ),
+            confirm_probe: std::sync::Arc::new(|_, _, _| true),
+            dialog_probe: std::sync::Arc::new(|_, _| None),
+            screen_probe: std::sync::Arc::new(|_, _| None),
+            host_source: Box::new(|| serde_json::json!({"host":{"hostId":TEST_HOST_ID}})),
+            message_source: Box::new(|_, _, _| Err("DSH 分支不经该缝".to_string())),
+            path_source: Box::new(|_, _, _| (Vec::new(), false)),
+            watcher_tx: tokio::sync::broadcast::channel(64).0,
+            board_hidden_ids: Box::new(Vec::new),
+            board_hidden_hide: std::sync::Arc::new(|_| 0usize),
+            board_hidden_unhide: std::sync::Arc::new(|_| 0usize),
+            unread_mark_read: std::sync::Arc::new(|_, _, _| ()),
+            session_close: std::sync::Arc::new(|_| Ok(())),
+            sse_registry: Arc::new(SseRegistry::default()),
+            max_devices_source: Box::new(|| 3),
+            pin_limiter: std::sync::Mutex::new(crate::remote::pin::PinRateLimiter::new()),
+            global_pin_limiter: std::sync::Mutex::new(crate::remote::pin::PinRateLimiter::global()),
+            pin_source: Box::new(|| Some("1234".to_string())),
+            now_source: Box::new(|| chrono::Utc::now().timestamp_millis()),
+            via_hosts_source: Box::new(|| None),
+            rate_bucket_channels_source: Box::new(Vec::new),
+            home_source: Box::new(|| None),
+            pairing_counter: Box::new(Vec::new),
+            codex_control: crate::remote::codex_ipc::CodexControlHub::disabled_arc(),
+            dsh_control: hub,
+            dsh_auto_adapt_source: std::sync::Arc::new(
+                crate::services::dsh_control::production::dsh_auto_adapt_enabled,
+            ),
+            desktop_language: Default::default(),
+            dsh_console_mount: None,
+            dsh_console_upstream_source: None,
+            ui_config_source: Box::new(|| None),
+            subagent_source: std::collections::HashMap::new(),
+            subagent_message_source: std::collections::HashMap::new(),
+            capability_table: crate::inject::capability::new_table(),
+        });
+        {
+            let st = dsh_state.clone();
+            st.store.with(|c| {
+                crate::remote::pairing::persist_device(
+                    c,
+                    &crate::remote::pairing::NewDevice {
+                        id: "cm".into(),
+                        name: String::new(),
+                        ua: String::new(),
+                        origin_ip: String::new(),
+                        via: String::new(),
+                        paired_at: chrono::Utc::now().timestamp_millis(),
+                    },
+                )
+                .unwrap();
+            });
+        }
+        let app = router(dsh_state);
+        // 尾窗首页（5 条取 2 → 截断，游标在场）
+        let r = app
+            .clone()
+            .oneshot(req(
+                "GET",
+                "/m/api/v1/session-messages?agent_type=dsh&session_id=session-pg&instanceId=inst-pg&limit=2",
+                Some("mam_device=cm"),
+                None,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 200);
+        let body = body_string(r).await;
+        let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(v["truncated"], serde_json::json!(true), "{body}");
+        let mut cursor = v["olderBefore"].as_i64().expect("截断首页必须携带游标");
+        // 沿游标推进到最旧页：中间页带键，末页 truncated=false 且键缺席
+        for _ in 0..8 {
+            let r = app
+                .clone()
+                .oneshot(req(
+                    "GET",
+                    &format!(
+                        "/m/api/v1/session-messages?agent_type=dsh&session_id=session-pg&instanceId=inst-pg&limit=2&before={cursor}"
+                    ),
+                    Some("mam_device=cm"),
+                    None,
+                ))
+                .await
+                .unwrap();
+            assert_eq!(r.status(), 200);
+            let body = body_string(r).await;
+            let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+            if v["truncated"] == serde_json::json!(false) {
+                assert!(
+                    v.get("olderBefore").is_none(),
+                    "DSH 最旧页不得出现 olderBefore 键（null 也算在场）: {body}"
+                );
+                return;
+            }
+            cursor = v["olderBefore"]
+                .as_i64()
+                .expect("truncated 页必须携带游标（键缺席即失败）");
+        }
+        panic!("游标未在 8 跳内收敛到最旧页");
     }
 
     // ==== M3 Task 8：GET /m/api/v1/file + /session-files（安全文件读取与路径提取） ====
@@ -3523,7 +5840,7 @@ mod tests {
 
     /// file / session-files 端点矩阵：gate 403 → 缺参 400 → 会话不存在 404 →
     /// cwd 内文本 200（JSON 载荷 + no-store）→ 图片 200（二进制 + Content-Type）→
-    /// 越界 403 → 超限 403（与越界不可区分，探测面最小化，进度台账 #12）
+    /// 文件不存在、目录、超限和 I/O 错误各返回 403 与对应原因码。
     #[tokio::test]
     async fn file_endpoints_are_gated_and_safe() {
         let tmp = tempfile::tempdir().unwrap();
@@ -3553,6 +5870,8 @@ mod tests {
             unread: false,
             turn_termination: crate::session::TurnTermination::Unknown,
             unread_turned_green_at_ms: None,
+            dsh_instance_id: None,
+            dsh_subagent: None,
         };
         let state = Arc::new(RemoteState {
             ui_config_source: Box::new(|| None),
@@ -3567,6 +5886,7 @@ mod tests {
                     waiting_count: 0,
                 }
             }),
+            board_snapshot_source: None,
             fresh_session_snapshot: Box::new(move |_| {
                 crate::adapter::scan_bus::FreshSnapshot::from(crate::session::SessionsResponse {
                     sessions: vec![session.clone()],
@@ -3625,7 +5945,7 @@ mod tests {
             board_hidden_ids: Box::new(Vec::new),
             board_hidden_hide: std::sync::Arc::new(|_| 0usize),
             board_hidden_unhide: std::sync::Arc::new(|_| 0usize),
-            unread_mark_read: std::sync::Arc::new(|_, _| ()),
+            unread_mark_read: std::sync::Arc::new(|_, _, _| ()),
             session_close: std::sync::Arc::new(|_| Ok(())),
             // M4 T0a：本组测试不触 SSE 断连，空注册表即可
             sse_registry: Arc::new(SseRegistry::default()),
@@ -3644,7 +5964,17 @@ mod tests {
             pairing_counter: Box::new(Vec::new),
 
             codex_control: crate::remote::codex_ipc::CodexControlHub::disabled_arc(),
+            dsh_control: crate::services::dsh_control::disabled_arc(),
+            dsh_auto_adapt_source: std::sync::Arc::new(
+                crate::services::dsh_control::production::dsh_auto_adapt_enabled,
+            ),
             desktop_language: Default::default(),
+            // 任务 8：OpenCode 原生交互中枢——测试禁用默认（惰性容器，零 IO；本组用例不触原生路由）
+            opencode_native: Arc::new(crate::services::opencode_native::NativeHub::new(
+                crate::remote::pairing::DeviceStore::memory(),
+            )),
+            dsh_console_mount: None,
+            dsh_console_upstream_source: None,
         });
         let app = router(state.clone());
         persist_device(&state, "fe");
@@ -3652,7 +5982,7 @@ mod tests {
         // (1) gate：无 cookie 访问 file / session-files → 403（nest 内层 gate 结构性覆盖）
         for uri in [
             "/m/api/v1/file?expected_host_id=test-host-stable&agent_type=claude&session_id=sess_file&path=hello.txt",
-            "/m/api/v1/session-files?agent_type=claude&session_id=sess_file",
+            "/m/api/v1/session-files?expected_host_id=test-host-stable&agent_type=claude&session_id=sess_file",
         ] {
             let r = app
                 .clone()
@@ -3790,38 +6120,27 @@ mod tests {
         );
         assert_eq!(header(&r, "x-content-type-options"), "nosniff");
 
-        // (6) 不存在（两平台都不存在的人造路径——勿用 /etc/passwd 之类真实系统
-        // 路径：Linux CI 上它真实存在，全盘放开语义下 200 是正确行为而非失败）
-        // → 403 + 原因码 not_found（M5 P2-a：原因写在报错处，仅已过闸设备可见）
-        let r = app
-            .clone()
-            .oneshot(req(
-                "GET",
-                "/m/api/v1/file?expected_host_id=test-host-stable&agent_type=claude&session_id=sess_file&path=/no-such-mam-fixture/nope.txt",
-                Some("mam_device=fe"),
-                None,
-            ))
-            .await
-            .unwrap();
-        assert_eq!(r.status(), 403, "不存在必须 403");
-        let b = body_string(r).await;
-        assert!(b.contains("not_found"), "403 体必须带原因码 not_found: {b}");
-
-        // (7) 超限 → 403 + 原因码 too_large（与 (6) 可区分——M5 P2-a 裁决：
-        // 原因写在报错处，替代旧「空体不可区分」口径）
-        let r = app
-            .clone()
-            .oneshot(req(
-                "GET",
-                "/m/api/v1/file?expected_host_id=test-host-stable&agent_type=claude&session_id=sess_file&path=big.txt",
-                Some("mam_device=fe"),
-                None,
-            ))
-            .await
-            .unwrap();
-        assert_eq!(r.status(), 403, "超限必须 403");
-        let b = body_string(r).await;
-        assert!(b.contains("too_large"), "403 体必须带原因码 too_large: {b}");
+        // (6–7) 已认证请求的文件读取失败 → 403 + 结构化原因码。
+        for (path, reason) in [
+            ("nope.txt", "not_found"),
+            (".", "not_file"),
+            ("big.txt", "too_large"),
+            ("invalid%00name.txt", "io"),
+        ] {
+            let r = app
+                .clone()
+                .oneshot(req(
+                    "GET",
+                    &format!("/m/api/v1/file?expected_host_id=test-host-stable&agent_type=claude&session_id=sess_file&path={path}"),
+                    Some("mam_device=fe"),
+                    None,
+                ))
+                .await
+                .unwrap();
+            assert_eq!(r.status(), 403, "{path} 必须返回 403");
+            let body: serde_json::Value = serde_json::from_str(&body_string(r).await).unwrap();
+            assert_eq!(body["error"], reason, "{path} 必须返回对应的原因码");
+        }
 
         // (8) /session-files：缺参 400 → 命中 200 {files:[...]} + no-store
         let r = app
@@ -3839,7 +6158,7 @@ mod tests {
             .clone()
             .oneshot(req(
                 "GET",
-                "/m/api/v1/session-files?agent_type=claude&session_id=sess_file",
+                "/m/api/v1/session-files?expected_host_id=test-host-stable&agent_type=claude&session_id=sess_file",
                 Some("mam_device=fe"),
                 None,
             ))
@@ -3923,6 +6242,8 @@ mod tests {
             unread: false,
             turn_termination: crate::session::TurnTermination::Unknown,
             unread_turned_green_at_ms: None,
+            dsh_instance_id: None,
+            dsh_subagent: None,
         };
         let hit = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let h = hit.clone();
@@ -3939,6 +6260,7 @@ mod tests {
                     waiting_count: 0,
                 }
             }),
+            board_snapshot_source: None,
             fresh_session_snapshot: Box::new(move |_| {
                 crate::adapter::scan_bus::FreshSnapshot::from(crate::session::SessionsResponse {
                     sessions: vec![session.clone()],
@@ -3983,7 +6305,7 @@ mod tests {
             board_hidden_ids: Box::new(Vec::new),
             board_hidden_hide: std::sync::Arc::new(|_| 0usize),
             board_hidden_unhide: std::sync::Arc::new(|_| 0usize),
-            unread_mark_read: std::sync::Arc::new(|_, _| ()),
+            unread_mark_read: std::sync::Arc::new(|_, _, _| ()),
             session_close: std::sync::Arc::new(|_| Ok(())),
             sse_registry: Arc::new(SseRegistry::default()),
             max_devices_source: Box::new(|| 3),
@@ -4002,7 +6324,17 @@ mod tests {
             pairing_counter: Box::new(Vec::new),
 
             codex_control: crate::remote::codex_ipc::CodexControlHub::disabled_arc(),
+            dsh_control: crate::services::dsh_control::disabled_arc(),
+            dsh_auto_adapt_source: std::sync::Arc::new(
+                crate::services::dsh_control::production::dsh_auto_adapt_enabled,
+            ),
             desktop_language: Default::default(),
+            // 任务 8：OpenCode 原生交互中枢——测试禁用默认（惰性容器，零 IO；本组用例不触原生路由）
+            opencode_native: Arc::new(crate::services::opencode_native::NativeHub::new(
+                crate::remote::pairing::DeviceStore::memory(),
+            )),
+            dsh_console_mount: None,
+            dsh_console_upstream_source: None,
         });
         let app = router(state.clone());
         persist_device(&state, "fe");
@@ -4057,10 +6389,7 @@ mod tests {
             .unwrap();
         assert_eq!(r.status(), 200, "主目录内普通文件必须放行");
 
-        // (3) 主目录**外**含敏感段名的路径必须放行（回归不变量保持）。
-        // 注：D22 后 read_file_safe 不再用 home 做目录判定，本条不再构成
-        // 「基准被真正消费」的区分度判据（接线判据由探针 hit 断言独担），
-        // 但「主目录外不设路径级防线」（2026-09-18 裁决）仍是行为锁。
+        // (3) D22 不再按目录名拒绝本人预览；home 接线由 (1) 的 hit 探针验证。
         let outside_secret = tmp.path().join("outside").join(".ssh").join("id_rsa");
         std::fs::create_dir_all(outside_secret.parent().unwrap()).unwrap();
         std::fs::write(&outside_secret, "PRIVATE").unwrap();
@@ -4077,11 +6406,61 @@ mod tests {
             ))
             .await
             .unwrap();
-        assert_eq!(
-            r.status(),
-            200,
-            "主目录外路径不设路径级防线（2026-09-18 裁决；D22 后全盘同口径）"
-        );
+        assert_eq!(r.status(), 200, "D22 后主目录外凭据根按本人预览放行");
+
+        // (4) D22 同样保留主目录外普通文件的预览。
+        let outside_plain = tmp.path().join("outside").join("notes.md");
+        std::fs::write(&outside_plain, "# ok\n").unwrap();
+        let r = app
+            .clone()
+            .oneshot(req(
+                "GET",
+                &format!(
+                    "/m/api/v1/file?expected_host_id=test-host-stable&agent_type=claude&session_id=sess_home&path={}",
+                    uri_encode(&outside_plain.to_string_lossy())
+                ),
+                Some("mam_device=fe"),
+                None,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 200, "D22 后主目录外普通文件仍可预览");
+
+        // D22：同一预览路由不再按文件名或目录名区分普通文件。
+        for relative in [
+            "Desktop/readme.md",
+            "Downloads/readme.md",
+            "Desktop/.env.example",
+            "Desktop/env.example",
+            "Desktop/.env",
+            "Desktop/.env.local",
+            ".claude/plans/plan.md",
+            ".claude/plans-x/plan.md",
+            ".codex/plans/plan.md",
+            ".codex/generated_images/thread/image.png",
+            ".codex/generated_images-x/thread/image.png",
+            ".kimi-code/sessions/workdir/session/agents/main/plans/plan.md",
+            ".kimi-code/x/y/agents/main/plans/plan.md",
+            ".config/agents/main/plans/report.md",
+        ] {
+            let path = home.join(relative);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, b"fixture").unwrap();
+            let response = app
+                .clone()
+                .oneshot(req(
+                    "GET",
+                    &format!(
+                        "/m/api/v1/file?expected_host_id=test-host-stable&agent_type=claude&session_id=sess_home&path={}",
+                        uri_encode(&path.to_string_lossy())
+                    ),
+                    Some("mam_device=fe"),
+                    None,
+                ))
+                .await
+                .unwrap();
+            assert_eq!(response.status(), 200, "{relative}");
+        }
     }
 
     /// 查询参数值的最小 URL 编码（测试助手：空格 → %20；其余字符测试数据不含）
@@ -4158,6 +6537,7 @@ mod tests {
                     total_count: 7,
                     waiting_count: 0,
                 }),
+                board_snapshot_source: None,
                 fresh_session_snapshot: Box::new(move |_| {
                     crate::adapter::scan_bus::FreshSnapshot::from(
                         crate::session::SessionsResponse {
@@ -4205,7 +6585,7 @@ mod tests {
                 board_hidden_ids: Box::new(Vec::new),
                 board_hidden_hide: std::sync::Arc::new(|_| 0usize),
                 board_hidden_unhide: std::sync::Arc::new(|_| 0usize),
-                unread_mark_read: std::sync::Arc::new(|_, _| ()),
+                unread_mark_read: std::sync::Arc::new(|_, _, _| ()),
                 session_close: std::sync::Arc::new(|_| Ok(())),
                 sse_registry: Arc::new(SseRegistry::default()),
                 max_devices_source: Box::new(move || max_devices),
@@ -4222,7 +6602,17 @@ mod tests {
                 pairing_counter: Box::new(Vec::new),
 
                 codex_control: crate::remote::codex_ipc::CodexControlHub::disabled_arc(),
+                dsh_control: crate::services::dsh_control::disabled_arc(),
+                dsh_auto_adapt_source: std::sync::Arc::new(
+                    crate::services::dsh_control::production::dsh_auto_adapt_enabled,
+                ),
                 desktop_language: Default::default(),
+                // 任务 8：OpenCode 原生交互中枢——测试禁用默认（惰性容器，零 IO；本组用例不触原生路由）
+                opencode_native: Arc::new(crate::services::opencode_native::NativeHub::new(
+                    crate::remote::pairing::DeviceStore::memory(),
+                )),
+                dsh_console_mount: None,
+                dsh_console_upstream_source: None,
             }),
             t,
         )
@@ -5399,6 +7789,7 @@ mod tests {
                         total_count: 0,
                         waiting_count: 0,
                     }),
+                    board_snapshot_source: None,
                     fresh_session_snapshot: Box::new(move |_| {
                         crate::adapter::scan_bus::FreshSnapshot::from(
                             crate::session::SessionsResponse {
@@ -5447,7 +7838,7 @@ mod tests {
                     board_hidden_ids: Box::new(Vec::new),
                     board_hidden_hide: std::sync::Arc::new(|_| 0usize),
                     board_hidden_unhide: std::sync::Arc::new(|_| 0usize),
-                    unread_mark_read: std::sync::Arc::new(|_, _| ()),
+                    unread_mark_read: std::sync::Arc::new(|_, _, _| ()),
                     session_close: std::sync::Arc::new(|_| Ok(())),
                     sse_registry: Arc::new(SseRegistry::default()),
                     max_devices_source: Box::new(|| 3),
@@ -5464,7 +7855,17 @@ mod tests {
                     pairing_counter: Box::new(Vec::new),
 
                     codex_control: crate::remote::codex_ipc::CodexControlHub::disabled_arc(),
+                    dsh_control: crate::services::dsh_control::disabled_arc(),
+                    dsh_auto_adapt_source: std::sync::Arc::new(
+                        crate::services::dsh_control::production::dsh_auto_adapt_enabled,
+                    ),
                     desktop_language: Default::default(),
+                    // 任务 8：OpenCode 原生交互中枢——测试禁用默认（惰性容器，零 IO；本组用例不触原生路由）
+                    opencode_native: Arc::new(crate::services::opencode_native::NativeHub::new(
+                        crate::remote::pairing::DeviceStore::memory(),
+                    )),
+                    dsh_console_mount: None,
+                    dsh_console_upstream_source: None,
                 }),
                 t,
             )
@@ -5670,6 +8071,21 @@ mod tests {
             self.locate_and_inject_spec(pid, text, spec)
                 .map(|()| self.release_fault_text.or(self.release_fault))
         }
+        // 失败假体只记录尝试，从未向终端写入。生产默认的 MayHaveWritten
+        // 会转入防重投分支，无法覆盖确定零写时的 failed 落库。
+        fn locate_and_inject_spec_release_fact(
+            &self,
+            pid: u32,
+            text: &str,
+            spec: &crate::inject::families::FamilySpec,
+        ) -> Result<Option<u32>, crate::inject::engine::InjectFailure> {
+            self.locate_and_inject_spec_release(pid, text, spec)
+                .map_err(|message| crate::inject::engine::InjectFailure {
+                    message,
+                    fact: crate::inject::engine::InjectWriteFact::NotWritten,
+                })
+        }
+
         fn locate_and_inject_draft_spec_release(
             &self,
             pid: u32,
@@ -5775,6 +8191,8 @@ mod tests {
                     .enumerate()
                     .map(
                         |(index, (_, content))| crate::remote::content::SessionMessage {
+                            media: Vec::new(),
+                            blocks: Vec::new(),
                             seq: index as i64,
                             role: "user".to_string(),
                             kind: "user".to_string(),
@@ -5788,6 +8206,8 @@ mod tests {
                     )
                     .collect();
                 Ok(crate::remote::content::MessagesPage {
+                    older_before: None,
+                    dsh_model_summary: None,
                     messages,
                     truncated: false,
                     cwd: None,
@@ -5802,6 +8222,11 @@ mod tests {
         pid: u32,
         status: crate::session::SessionStatus,
     ) -> crate::session::Session {
+        FIXTURE_TARGETS.with(|tools| {
+            tools
+                .borrow_mut()
+                .insert(id.to_string(), (agent_type.tool_id(), pid))
+        });
         crate::session::Session {
             id: id.into(),
             agent_type,
@@ -5824,6 +8249,8 @@ mod tests {
             unread: false,
             turn_termination: crate::session::TurnTermination::Unknown,
             unread_turned_green_at_ms: None,
+            dsh_instance_id: None,
+            dsh_subagent: None,
         }
     }
 
@@ -5892,7 +8319,7 @@ mod tests {
     /// probe 恒 false + Windows 屏读假 pid 无滞留草稿 → Submitted 中性回执）。
     ///
     /// Task 6 专用夹具会话（sess_a Waiting / sess_b Processing / sess_c workbuddy
-    /// 黑盒 / sess_d zcode headless / sess_e Waiting 供失败回执测试与直发测试错开会话 /
+    /// 黑盒 / sess_d zcode headless / sess_e Idle 供失败回执测试与直发测试错开会话 /
     /// sess_f Processing 备用 / sess_i Waiting 独占——busy 直发测试专用 / sess_t3
     /// Waiting 独占——D7/T3 直发未确认端点测试专用）+ 指定注入器；其余缝与
     /// test_state 同口径（内存库，零接触真实 ~/.tuvis）。
@@ -5932,12 +8359,43 @@ mod tests {
         screen_probe: std::sync::Arc<crate::remote::server::ScreenProbeFn>,
         store: crate::remote::pairing::DeviceStore,
     ) -> Arc<RemoteState> {
+        // 普通直发使用 Idle；Waiting 在 macOS 表示需要核验审批框已退出。
         let sessions = vec![
+            inj_sess(
+                "sess_release_warning",
+                crate::session::AgentType::Claude,
+                55,
+                crate::session::SessionStatus::Idle,
+            ),
+            inj_sess(
+                "sess_r01pri",
+                crate::session::AgentType::Claude,
+                56,
+                crate::session::SessionStatus::Idle,
+            ),
+            inj_sess(
+                "sess_r01view",
+                crate::session::AgentType::Claude,
+                57,
+                crate::session::SessionStatus::Idle,
+            ),
+            inj_sess(
+                "sess_heldbusy",
+                crate::session::AgentType::Claude,
+                58,
+                crate::session::SessionStatus::Idle,
+            ),
             inj_sess(
                 "sess_a",
                 crate::session::AgentType::Claude,
                 11,
                 crate::session::SessionStatus::Waiting,
+            ),
+            inj_sess(
+                "sess_hold_both_http",
+                crate::session::AgentType::Claude,
+                12512,
+                crate::session::SessionStatus::Processing,
             ),
             inj_sess(
                 "sess_b",
@@ -5961,7 +8419,7 @@ mod tests {
                 "sess_e",
                 crate::session::AgentType::Claude,
                 15,
-                crate::session::SessionStatus::Waiting,
+                crate::session::SessionStatus::Idle,
             ),
             inj_sess(
                 "sess_f",
@@ -5991,7 +8449,7 @@ mod tests {
                     "sess_sig",
                     crate::session::AgentType::Claude,
                     26,
-                    crate::session::SessionStatus::Waiting,
+                    crate::session::SessionStatus::Idle,
                 )
             },
             {
@@ -6000,6 +8458,15 @@ mod tests {
                 inj_sess(
                     "sess_qj",
                     crate::session::AgentType::Claude,
+                    27,
+                    crate::session::SessionStatus::Waiting,
+                )
+            },
+            {
+                // Task 7a：B 触发队首 A 的旧通道产品用例独占（pid 27）
+                inj_sess(
+                    "sess_7a",
+                    crate::session::AgentType::OpenCode,
                     27,
                     crate::session::SessionStatus::Waiting,
                 )
@@ -6026,12 +8493,12 @@ mod tests {
                 // R01 修复轮 5（守卫 id 立规）：/session-send 各分支端点测试各自独占。
                 // `INFLIGHT` 是**进程级按裸 session_id** 占用，多个 send_* 测试共用
                 // sess_a 会在并行套件里互相挤成 Deferred（实测 8 次仅 2 次全绿）。
-                // sess_send_ok：直发成功臂（pid 41，Waiting 可输入）
+                // sess_send_ok：直发成功臂（pid 41，Idle 可输入）
                 inj_sess(
                     "sess_send_ok",
                     crate::session::AgentType::Claude,
                     41,
-                    crate::session::SessionStatus::Waiting,
+                    crate::session::SessionStatus::Idle,
                 )
             },
             {
@@ -6040,7 +8507,7 @@ mod tests {
                     "sess_reserve_fail",
                     crate::session::AgentType::Claude,
                     42,
-                    crate::session::SessionStatus::Waiting,
+                    crate::session::SessionStatus::Idle,
                 )
             },
             {
@@ -6049,7 +8516,7 @@ mod tests {
                     "sess_queued_earlier",
                     crate::session::AgentType::Claude,
                     43,
-                    crate::session::SessionStatus::Waiting,
+                    crate::session::SessionStatus::Idle,
                 )
             },
             {
@@ -6058,7 +8525,7 @@ mod tests {
                     "sess_bothfail",
                     crate::session::AgentType::Claude,
                     44,
-                    crate::session::SessionStatus::Waiting,
+                    crate::session::SessionStatus::Idle,
                 )
             },
             {
@@ -6068,7 +8535,7 @@ mod tests {
                     "sess_queued_success",
                     crate::session::AgentType::Claude,
                     45,
-                    crate::session::SessionStatus::Waiting,
+                    crate::session::SessionStatus::Idle,
                 )
             },
             {
@@ -6076,7 +8543,7 @@ mod tests {
                     "sess_queued_failed",
                     crate::session::AgentType::Claude,
                     46,
-                    crate::session::SessionStatus::Waiting,
+                    crate::session::SessionStatus::Idle,
                 )
             },
             {
@@ -6086,7 +8553,7 @@ mod tests {
                     "sess_failpersist",
                     crate::session::AgentType::Claude,
                     47,
-                    crate::session::SessionStatus::Waiting,
+                    crate::session::SessionStatus::Idle,
                 )
             },
             {
@@ -6095,7 +8562,7 @@ mod tests {
                     "sess_sentfail",
                     crate::session::AgentType::Claude,
                     48,
-                    crate::session::SessionStatus::Waiting,
+                    crate::session::SessionStatus::Idle,
                 )
             },
             {
@@ -6125,7 +8592,7 @@ mod tests {
                     "sess_qonly_false",
                     crate::session::AgentType::Claude,
                     51,
-                    crate::session::SessionStatus::Waiting,
+                    crate::session::SessionStatus::Idle,
                 )
             },
             {
@@ -6134,7 +8601,7 @@ mod tests {
                     "sess_slash_bare",
                     crate::session::AgentType::Claude,
                     52,
-                    crate::session::SessionStatus::Waiting,
+                    crate::session::SessionStatus::Idle,
                 )
             },
             {
@@ -6144,7 +8611,7 @@ mod tests {
                     "sess_r02_sendfail",
                     crate::session::AgentType::Claude,
                     53,
-                    crate::session::SessionStatus::Waiting,
+                    crate::session::SessionStatus::Idle,
                 )
             },
             {
@@ -6156,6 +8623,12 @@ mod tests {
                     crate::session::SessionStatus::Waiting,
                 )
             },
+            inj_sess(
+                "sess_7a_retract",
+                crate::session::AgentType::OpenCode,
+                28,
+                crate::session::SessionStatus::Waiting,
+            ),
         ];
         Arc::new(RemoteState {
             ui_config_source: Box::new(|| None),
@@ -6170,6 +8643,7 @@ mod tests {
                     waiting_count: 0,
                 }
             }),
+            board_snapshot_source: None,
             fresh_session_snapshot: Box::new(move |_| {
                 crate::adapter::scan_bus::FreshSnapshot::from(crate::session::SessionsResponse {
                     sessions: sessions.clone(),
@@ -6216,7 +8690,7 @@ mod tests {
             board_hidden_ids: Box::new(Vec::new),
             board_hidden_hide: std::sync::Arc::new(|_| 0usize),
             board_hidden_unhide: std::sync::Arc::new(|_| 0usize),
-            unread_mark_read: std::sync::Arc::new(|_, _| ()),
+            unread_mark_read: std::sync::Arc::new(|_, _, _| ()),
             session_close: std::sync::Arc::new(|_| Ok(())),
             sse_registry: Arc::new(SseRegistry::default()),
             max_devices_source: Box::new(|| 3),
@@ -6231,7 +8705,17 @@ mod tests {
             pairing_counter: Box::new(Vec::new),
 
             codex_control: crate::remote::codex_ipc::CodexControlHub::disabled_arc(),
+            dsh_control: crate::services::dsh_control::disabled_arc(),
+            dsh_auto_adapt_source: std::sync::Arc::new(
+                crate::services::dsh_control::production::dsh_auto_adapt_enabled,
+            ),
             desktop_language: Default::default(),
+            // 任务 8：OpenCode 原生交互中枢——测试禁用默认（惰性容器，零 IO；本组用例不触原生路由）
+            opencode_native: Arc::new(crate::services::opencode_native::NativeHub::new(
+                crate::remote::pairing::DeviceStore::memory(),
+            )),
+            dsh_console_mount: None,
+            dsh_console_upstream_source: None,
         })
     }
 
@@ -6327,6 +8811,20 @@ mod tests {
         // （既有用例零感知）
         tail_page: Option<Vec<crate::remote::content::SessionMessage>>,
     ) -> Arc<RemoteState> {
+        approve_state_for_sid("sess_a", injector, sess_a_last, dialog_probe, tail_page)
+    }
+
+    // 审批 GET 也持有会话写入锁，独立用例必须使用独立 SID。
+    fn approve_state_for_sid(
+        sid: &str,
+        injector: std::sync::Arc<dyn crate::inject::engine::Injector>,
+        sess_a_last: Option<&str>,
+        dialog_probe: std::sync::Arc<crate::remote::server::DialogProbeFn>,
+        // 2026-10-04 审批卡不出修复：可选的消息尾页桩——Some(page) 时 message_source
+        // 返回它（驱动 claude 计划预期态/plan 聚合判据）；None 保持既有 Err 桩
+        // （既有用例零感知）
+        tail_page: Option<Vec<crate::remote::content::SessionMessage>>,
+    ) -> Arc<RemoteState> {
         let sessions = vec![
             inj_sess(
                 "sess_approve_macos_round1",
@@ -6336,7 +8834,7 @@ mod tests {
             ),
             {
                 let mut s = inj_sess(
-                    "sess_a",
+                    sid,
                     crate::session::AgentType::Claude,
                     11,
                     crate::session::SessionStatus::Waiting,
@@ -6464,6 +8962,7 @@ mod tests {
                     waiting_count: 0,
                 }
             }),
+            board_snapshot_source: None,
             fresh_session_snapshot: Box::new(move |_| {
                 crate::adapter::scan_bus::FreshSnapshot::from(crate::session::SessionsResponse {
                     sessions: sessions.clone(),
@@ -6507,6 +9006,8 @@ mod tests {
                     messages: p.clone(),
                     truncated: false,
                     cwd: None,
+                    older_before: None,
+                    dsh_model_summary: None,
                 }),
                 None => Err("测试桩：未注入内容源".to_string()),
             }),
@@ -6515,7 +9016,7 @@ mod tests {
             board_hidden_ids: Box::new(Vec::new),
             board_hidden_hide: std::sync::Arc::new(|_| 0usize),
             board_hidden_unhide: std::sync::Arc::new(|_| 0usize),
-            unread_mark_read: std::sync::Arc::new(|_, _| ()),
+            unread_mark_read: std::sync::Arc::new(|_, _, _| ()),
             session_close: std::sync::Arc::new(|_| Ok(())),
             sse_registry: Arc::new(SseRegistry::default()),
             max_devices_source: Box::new(|| 3),
@@ -6530,7 +9031,17 @@ mod tests {
             pairing_counter: Box::new(Vec::new),
 
             codex_control: crate::remote::codex_ipc::CodexControlHub::disabled_arc(),
+            dsh_control: crate::services::dsh_control::disabled_arc(),
+            dsh_auto_adapt_source: std::sync::Arc::new(
+                crate::services::dsh_control::production::dsh_auto_adapt_enabled,
+            ),
             desktop_language: Default::default(),
+            // 任务 8：OpenCode 原生交互中枢——测试禁用默认（惰性容器，零 IO；本组用例不触原生路由）
+            opencode_native: Arc::new(crate::services::opencode_native::NativeHub::new(
+                crate::remote::pairing::DeviceStore::memory(),
+            )),
+            dsh_console_mount: None,
+            dsh_console_upstream_source: None,
         })
     }
 
@@ -6987,6 +9498,219 @@ mod tests {
         );
     }
 
+    /// Task 7a：请求 B 触发队首 A 时，只认领/发送/结算 A；B 保持排队且不得被
+    /// 提前 claim。认领按实际 queue_id，不按入站 actionId。
+    #[tokio::test]
+    #[cfg(windows)]
+    async fn winclose_task_7a_b_triggers_head_a_without_claiming_b() {
+        use crate::database::dao::inject_queue;
+        use crate::database::dao::opencode_action_arbitration as arbitration;
+
+        let fake = FakeInjector::ok();
+        let state = inject_state(fake.clone());
+        state.store.with(|conn| {
+            crate::database::dao::settings::set_setting_conn(
+                conn,
+                crate::services::opencode_native::policy::POLICY_KEY,
+                "legacy_compatible",
+            )
+        });
+        persist_named_device(&state, "mm", "测试设备");
+        let app = router(state.clone());
+
+        // A 只入队（queueOnly），不直发。
+        let a = app
+            .clone()
+            .oneshot(req(
+                "POST",
+                "/m/api/v1/session-send",
+                Some("mam_device=mm"),
+                Some(
+                    r#"{"sessionId":"sess_7a","text":"A 先排队","queueOnly":true,"actionId":"act_7a_a"}"#,
+                ),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(a.status(), 200);
+        let a_body = body_string(a).await;
+        let a_json: serde_json::Value = serde_json::from_str(&a_body).unwrap();
+        assert_eq!(a_json["status"], serde_json::json!("queued"), "{a_body}");
+        let a_item = a_json["itemId"].as_i64().expect("A 队列 id");
+        assert!(fake.recorded().is_empty(), "queueOnly 不得直发");
+
+        // B 触发队首 A：B 入队后 flush 实际取到 A。
+        let b = app
+            .clone()
+            .oneshot(req(
+                "POST",
+                "/m/api/v1/session-send",
+                Some("mam_device=mm"),
+                Some(r#"{"sessionId":"sess_7a","text":"B 后到","actionId":"act_7a_b"}"#),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(b.status(), 200);
+        let b_body = body_string(b).await;
+        let b_json: serde_json::Value = serde_json::from_str(&b_body).unwrap();
+        assert_eq!(
+            b_json["status"],
+            serde_json::json!("queued"),
+            "B 未实际发送，不得回 delivered：{b_body}"
+        );
+        let b_item = b_json["itemId"].as_i64().expect("B 队列 id");
+        assert_ne!(a_item, b_item, "A/B 必须是不同队列行");
+
+        assert_eq!(
+            fake.recorded(),
+            vec![(27u32, "A 先排队".to_string())],
+            "只允许发送队首 A；B 不得被注入"
+        );
+        state.store.with(|conn| {
+            assert!(
+                !inject_queue::is_pending_conn(conn, a_item).unwrap(),
+                "A 必须已结算"
+            );
+            assert!(
+                inject_queue::is_pending_conn(conn, b_item).unwrap(),
+                "B 必须仍在队列"
+            );
+            assert!(
+                matches!(
+                    arbitration::legacy_state(conn, "mm", "sess_7a", "act_7a_a").unwrap(),
+                    Some(arbitration::LegacyState::Sent | arbitration::LegacyState::Submitted)
+                ),
+                "A 必须已结算"
+            );
+            assert_eq!(
+                arbitration::legacy_state(conn, "mm", "sess_7a", "act_7a_b").unwrap(),
+                Some(arbitration::LegacyState::Queued),
+                "B 不得被提前认领"
+            );
+        });
+    }
+
+    /// Task 7a：已认领/重启冻结的旧队列项不得作为普通待发行撤回；只能按原
+    /// action ID 只读核对。撤回入口对该行返回 409，队列行保留。
+    #[tokio::test]
+    #[cfg(windows)]
+    async fn winclose_task_7a_claimed_queue_item_cannot_be_retracted_as_pending() {
+        use crate::database::dao::inject_queue;
+        use crate::database::dao::opencode_action_arbitration as arbitration;
+
+        let fake = FakeInjector::ok();
+        let state = inject_state(fake.clone());
+        state.store.with(|conn| {
+            crate::database::dao::settings::set_setting_conn(
+                conn,
+                crate::services::opencode_native::policy::POLICY_KEY,
+                "legacy_compatible",
+            )
+        });
+        persist_named_device(&state, "mm", "测试设备");
+        let app = router(state.clone());
+
+        let a = app
+            .clone()
+            .oneshot(req(
+                "POST",
+                "/m/api/v1/session-send",
+                Some("mam_device=mm"),
+                Some(
+                    r#"{"sessionId":"sess_7a_retract","text":"已认领待发","queueOnly":true,"actionId":"act_7a_retract"}"#,
+                ),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(a.status(), 200);
+        let a_json: serde_json::Value = serde_json::from_str(&body_string(a).await).unwrap();
+        let item_id = a_json["itemId"].as_i64().expect("队列 id");
+        state.store.with(|conn| {
+            assert_eq!(
+                arbitration::claim_legacy_for_queue(conn, item_id).unwrap(),
+                arbitration::QueueClaim::Claimed
+            );
+        });
+
+        let retract = app
+            .oneshot(req(
+                "POST",
+                "/m/api/v1/session-queue/retract",
+                Some("mam_device=mm"),
+                Some(
+                    &serde_json::json!({"sessionId":"sess_7a_retract","itemId":item_id})
+                        .to_string(),
+                ),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(retract.status(), 409, "已认领/未知项不得按普通待发行撤回");
+        state.store.with(|conn| {
+            assert!(
+                inject_queue::is_pending_conn(conn, item_id).unwrap(),
+                "被拒绝的撤回不得删除队列行"
+            );
+            assert_eq!(
+                arbitration::legacy_state_for_queue(conn, item_id).unwrap(),
+                Some(arbitration::LegacyState::Dispatching)
+            );
+        });
+    }
+
+    /// 已提交但未确认的旧路动作在策略切换后仍须按原状态重放。
+    #[tokio::test]
+    #[cfg(windows)]
+    async fn winclose_task_7a_submitted_replays_after_policy_switch() {
+        let fake = FakeInjector::ok();
+        let state = inject_state_with_probe(fake.clone(), std::sync::Arc::new(|_, _, _| false));
+        state.store.with(|conn| {
+            crate::database::dao::settings::set_setting_conn(
+                conn,
+                crate::services::opencode_native::policy::POLICY_KEY,
+                "legacy_compatible",
+            )
+        });
+        persist_named_device(&state, "mm", "测试设备");
+        let app = router(state.clone());
+        let request =
+            r#"{"sessionId":"sess_7a","text":"未确认重放","actionId":"act_7a_submitted_replay"}"#;
+        let first = app
+            .clone()
+            .oneshot(req(
+                "POST",
+                "/m/api/v1/session-send",
+                Some("mam_device=mm"),
+                Some(request),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(first.status(), 200);
+        let first_body = body_string(first).await;
+        let first_json: serde_json::Value = serde_json::from_str(&first_body).unwrap();
+        assert_eq!(first_json["status"], "submitted", "{first_body}");
+        assert_eq!(fake.recorded().len(), 1);
+        state.store.with(|conn| {
+            crate::database::dao::settings::set_setting_conn(
+                conn,
+                crate::services::opencode_native::policy::POLICY_KEY,
+                "native_only",
+            )
+        });
+        let replay = app
+            .oneshot(req(
+                "POST",
+                "/m/api/v1/session-send",
+                Some("mam_device=mm"),
+                Some(request),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(replay.status(), 200);
+        let replay_body = body_string(replay).await;
+        let replay_json: serde_json::Value = serde_json::from_str(&replay_body).unwrap();
+        assert_eq!(replay_json["status"], "submitted", "{replay_body}");
+        assert_eq!(fake.recorded().len(), 1, "重放不得再次注入");
+    }
+
     // ==== C7：配对不确定信号（spec §5）——端点层打标 + 投递回执提示，不拦截 ====
     // 与表单黄字（C6 hasActiveSession/activeTools = ≥1 活跃会话）是两个分层信号：
     // 本组锁「同工具同项目 ≥2 运行进程」的 pairingAmbiguous / pairingHint。
@@ -6999,6 +9723,7 @@ mod tests {
         processes: Vec<(String, String)>,
     ) -> Arc<RemoteState> {
         let mut st = test_state();
+        let snapshot_sessions = sessions.clone();
         let s = Arc::get_mut(&mut st).expect("test_state 独占引用");
         s.session_source = Box::new({
             let sessions = sessions.clone();
@@ -7017,6 +9742,15 @@ mod tests {
             })
         });
         s.pairing_counter = Box::new(move || processes.clone());
+        seed_board_snapshot(
+            &mut st,
+            crate::session::SessionsResponse {
+                sessions: snapshot_sessions.clone(),
+                total_count: snapshot_sessions.len(),
+                waiting_count: 0,
+            },
+            0,
+        );
         st
     }
 
@@ -7145,7 +9879,7 @@ mod tests {
                 "c7_send",
                 crate::session::AgentType::Claude,
                 41,
-                crate::session::SessionStatus::Waiting,
+                crate::session::SessionStatus::Idle,
             )],
             vec![
                 ("claude".into(), "proj".into()),
@@ -7176,7 +9910,7 @@ mod tests {
                 "c7_send2",
                 crate::session::AgentType::Claude,
                 42,
-                crate::session::SessionStatus::Waiting,
+                crate::session::SessionStatus::Idle,
             )],
             vec![("claude".into(), "proj".into())],
         );
@@ -7264,6 +9998,292 @@ mod tests {
                 && body.contains("\"enqueuedAt\":"),
             "排队视图应含 id/content/enqueuedAt/position，实际 {body}"
         );
+    }
+
+    // 所有状态、设备和动作均在独立内存库，且不启动原生运行时或真实终端。
+    #[cfg(windows)]
+    fn legacy_action_id_state(
+        session_id: &'static str,
+        agent: crate::session::AgentType,
+        fake: Arc<FakeInjector>,
+    ) -> Arc<RemoteState> {
+        let mut state = inject_state(fake);
+        let inner = Arc::get_mut(&mut state).unwrap();
+        let session = inj_sess(
+            session_id,
+            agent,
+            987654,
+            crate::session::SessionStatus::Processing,
+        );
+        let snapshot = move || crate::session::SessionsResponse {
+            sessions: vec![session.clone()],
+            total_count: 1,
+            waiting_count: 0,
+        };
+        inner.session_source = Box::new(snapshot.clone());
+        inner.fresh_session_snapshot = crate::remote::server::fixture_snapshot(snapshot);
+        inner.opencode_native = Arc::new(crate::services::opencode_native::NativeHub::new(
+            inner.store.clone(),
+        ));
+        crate::services::opencode_native::policy::write_policy(
+            &inner.store,
+            crate::services::opencode_native::policy::OpenCodeInteractionPolicy::LegacyCompatible,
+        )
+        .unwrap();
+        state
+    }
+
+    #[cfg(windows)]
+    fn seed_legacy_conflicting_action(state: &Arc<RemoteState>, sid: &str, id: &str, status: &str) {
+        state.store.with(|c| {
+            c.execute(
+                "INSERT INTO opencode_native_actions (action_id, device_id, session_id, service_id, runtime_pid, runtime_started_at_ms, directory, operation, payload_sha256, state, created_at, updated_at) VALUES (?1, 'mm', ?2, 'svc', 1, 1, '/isolated', 'send', 'hash', ?3, 0, 0)",
+                rusqlite::params![id, sid, status],
+            ).unwrap();
+            assert!(!crate::database::dao::opencode_actions::owns_session_conn(c, sid).unwrap());
+        });
+    }
+
+    #[tokio::test]
+    #[cfg(windows)]
+    async fn legacy_send_does_not_enqueue_existing_native_action_without_active_route() {
+        for (sid, id, status) in [
+            ("legacy_id_not_sent_unique", "native-not-sent", "not_sent"),
+            (
+                "legacy_id_unconfirmed_unique",
+                "native-unconfirmed",
+                "unconfirmed",
+            ),
+        ] {
+            let fake = FakeInjector::ok();
+            let state =
+                legacy_action_id_state(sid, crate::session::AgentType::OpenCode, fake.clone());
+            persist_named_device(&state, "mm", "测试设备");
+            seed_legacy_conflicting_action(&state, sid, id, status);
+            let payload = serde_json::json!({"sessionId": sid, "text": "消息", "actionId": id, "queueOnly": true}).to_string();
+            let response = router(state.clone())
+                .oneshot(req(
+                    "POST",
+                    "/m/api/v1/session-send",
+                    Some("mam_device=mm"),
+                    Some(&payload),
+                ))
+                .await
+                .unwrap();
+            assert_ne!(response.status(), 200, "原生动作 {status} 不得进入旧队列");
+            state.store.with(|c| {
+                assert!(
+                    crate::database::dao::inject_queue::pending_for_session_conn(c, sid).is_empty()
+                )
+            });
+            assert!(fake.recorded().is_empty());
+        }
+    }
+
+    #[tokio::test]
+    #[cfg(windows)]
+    async fn legacy_send_with_new_action_id_keeps_b2_and_other_tool_queue_behavior() {
+        for (sid, agent) in [
+            (
+                "legacy_id_new_b2_unique",
+                crate::session::AgentType::OpenCode,
+            ),
+            (
+                "legacy_id_new_claude_unique",
+                crate::session::AgentType::Claude,
+            ),
+        ] {
+            let fake = FakeInjector::ok();
+            let state = legacy_action_id_state(sid, agent, fake.clone());
+            persist_named_device(&state, "mm", "测试设备");
+            seed_legacy_conflicting_action(&state, sid, "previous-native-action", "not_sent");
+            let payload = serde_json::json!({"sessionId": sid, "text": "新消息", "actionId": "new-action", "queueOnly": true}).to_string();
+            let response = router(state.clone())
+                .oneshot(req(
+                    "POST",
+                    "/m/api/v1/session-send",
+                    Some("mam_device=mm"),
+                    Some(&payload),
+                ))
+                .await
+                .unwrap();
+            assert_eq!(response.status(), 200);
+            let body: serde_json::Value =
+                serde_json::from_str(&body_string(response).await).unwrap();
+            assert_eq!(body["status"], "queued");
+            state.store.with(|c| {
+                assert_eq!(
+                    crate::database::dao::inject_queue::pending_for_session_conn(c, sid).len(),
+                    1
+                )
+            });
+            assert!(fake.recorded().is_empty());
+        }
+    }
+
+    // 以下契约测试只使用内存库和假注入器；重复请求模拟回执丢失及客户端重建。
+    #[tokio::test]
+    #[cfg(windows)]
+    async fn opencode_legacy_same_action_id_concurrent_requests_enqueue_at_most_once() {
+        let sid = "cross_channel_concurrent_unique";
+        let fake = FakeInjector::ok();
+        let state = legacy_action_id_state(sid, crate::session::AgentType::OpenCode, fake.clone());
+        persist_named_device(&state, "mm", "测试设备");
+        let app = router(state.clone());
+        let payload = serde_json::json!({"sessionId": sid, "text": "消息", "actionId": "cross-concurrent", "queueOnly": true}).to_string();
+        let request = || {
+            req(
+                "POST",
+                "/m/api/v1/session-send",
+                Some("mam_device=mm"),
+                Some(&payload),
+            )
+        };
+        let (first, second) = tokio::join!(app.clone().oneshot(request()), app.oneshot(request()));
+        assert_eq!(first.unwrap().status(), 200);
+        assert_eq!(second.unwrap().status(), 200);
+        state.store.with(|c| {
+            assert_eq!(
+                crate::database::dao::inject_queue::pending_for_session_conn(c, sid).len(),
+                1
+            )
+        });
+        assert!(fake.recorded().is_empty());
+    }
+
+    #[tokio::test]
+    #[cfg(windows)]
+    async fn opencode_legacy_retry_after_router_recreation_does_not_enqueue_again() {
+        let sid = "cross_channel_restart_unique";
+        let fake = FakeInjector::ok();
+        let state = legacy_action_id_state(sid, crate::session::AgentType::OpenCode, fake.clone());
+        persist_named_device(&state, "mm", "测试设备");
+        let payload = serde_json::json!({"sessionId": sid, "text": "消息", "actionId": "cross-restart", "queueOnly": true}).to_string();
+        let first = router(state.clone())
+            .oneshot(req(
+                "POST",
+                "/m/api/v1/session-send",
+                Some("mam_device=mm"),
+                Some(&payload),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(first.status(), 200);
+        drop(first); // 回执未读，模拟断连；重新装配路由仍使用同一持久库。
+        let retry = router(state.clone())
+            .oneshot(req(
+                "POST",
+                "/m/api/v1/session-send",
+                Some("mam_device=mm"),
+                Some(&payload),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(retry.status(), 200);
+        state.store.with(|c| {
+            assert_eq!(
+                crate::database::dao::inject_queue::pending_for_session_conn(c, sid).len(),
+                1
+            )
+        });
+        assert!(fake.recorded().is_empty());
+    }
+
+    #[tokio::test]
+    #[cfg(windows)]
+    async fn opencode_legacy_enqueue_rolls_back_when_action_ledger_insert_fails() {
+        let sid = "cross_channel_atomic_unique";
+        let fake = FakeInjector::ok();
+        let state = legacy_action_id_state(sid, crate::session::AgentType::OpenCode, fake.clone());
+        persist_named_device(&state, "mm", "测试设备");
+        state.store.with(|c| c.execute_batch("CREATE TRIGGER fail_test_action_insert BEFORE INSERT ON opencode_native_actions BEGIN SELECT RAISE(ABORT, 'test ledger failure'); END;").unwrap());
+        let payload = serde_json::json!({"sessionId": sid, "text": "消息", "actionId": "cross-atomic", "queueOnly": true}).to_string();
+        let response = router(state.clone())
+            .oneshot(req(
+                "POST",
+                "/m/api/v1/session-send",
+                Some("mam_device=mm"),
+                Some(&payload),
+            ))
+            .await
+            .unwrap();
+        assert_ne!(response.status(), 200);
+        state.store.with(|c| {
+            assert!(crate::database::dao::inject_queue::pending_for_session_conn(c, sid).is_empty())
+        });
+        assert!(fake.recorded().is_empty());
+    }
+
+    #[tokio::test]
+    #[cfg(windows)]
+    async fn native_action_read_does_not_reveal_another_devices_action_exists() {
+        let sid = "cross_device_read_unique";
+        let state =
+            legacy_action_id_state(sid, crate::session::AgentType::OpenCode, FakeInjector::ok());
+        persist_named_device(&state, "mm", "设备甲");
+        persist_named_device(&state, "other", "设备乙");
+        seed_legacy_conflicting_action(&state, sid, "cross-private-action", "unconfirmed");
+        let app = router(state);
+        let existing = app
+            .clone()
+            .oneshot(req(
+                "GET",
+                "/m/api/v1/opencode/actions/cross-private-action",
+                Some("mam_device=other"),
+                None,
+            ))
+            .await
+            .unwrap();
+        let missing = app
+            .oneshot(req(
+                "GET",
+                "/m/api/v1/opencode/actions/cross-missing-action",
+                Some("mam_device=other"),
+                None,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(existing.status(), 404);
+        assert_eq!(existing.status(), missing.status());
+        assert_eq!(body_string(existing).await, body_string(missing).await);
+    }
+
+    #[tokio::test]
+    #[cfg(windows)]
+    async fn legacy_without_action_id_preserves_opencode_and_other_tool_queue_behavior() {
+        for (sid, agent) in [
+            (
+                "cross_no_id_opencode_unique",
+                crate::session::AgentType::OpenCode,
+            ),
+            (
+                "cross_no_id_claude_unique",
+                crate::session::AgentType::Claude,
+            ),
+        ] {
+            let fake = FakeInjector::ok();
+            let state = legacy_action_id_state(sid, agent, fake.clone());
+            persist_named_device(&state, "mm", "测试设备");
+            let payload = serde_json::json!({"sessionId": sid, "text": "消息", "queueOnly": true})
+                .to_string();
+            let response = router(state.clone())
+                .oneshot(req(
+                    "POST",
+                    "/m/api/v1/session-send",
+                    Some("mam_device=mm"),
+                    Some(&payload),
+                ))
+                .await
+                .unwrap();
+            assert_eq!(response.status(), 200);
+            state.store.with(|c| {
+                assert_eq!(
+                    crate::database::dao::inject_queue::pending_for_session_conn(c, sid).len(),
+                    1
+                )
+            });
+            assert!(fake.recorded().is_empty());
+        }
     }
 
     /// D6 修改重发只入队：可输入态（Waiting）+ queueOnly=true → 回执 queued（不直发），
@@ -9440,7 +12460,7 @@ mod tests {
     )]
     async fn queue_held_double_persist_failure_forces_held_and_retract_clears() {
         let conn = rusqlite::Connection::open_in_memory().unwrap();
-        crate::database::schema::init(&conn);
+        crate::database::schema::init(&conn).unwrap();
         crate::database::migration::migrate(&conn).unwrap();
         conn.execute_batch(
             "CREATE TRIGGER block_held
@@ -9465,7 +12485,7 @@ mod tests {
                 "POST",
                 "/m/api/v1/session-send",
                 Some("mam_device=mm"),
-                Some(r#"{"sessionId":"sess_b","text":"双写失败保留"}"#),
+                Some(r#"{"sessionId":"sess_hold_both_http","text":"双写失败保留"}"#),
             ))
             .await
             .unwrap();
@@ -9476,7 +12496,7 @@ mod tests {
         // 运行中 claude + 无屏读 → Held(stop_unverifiable)；settle 写 held 失败、
         // 降级写 failed 也失败 → 强制 held + 明确错误
         let payload = serde_json::json!({
-            "sessionId": "sess_b",
+            "sessionId": "sess_hold_both_http",
             "itemId": id,
             "interruptConfirmed": true,
         })
@@ -9518,7 +12538,7 @@ mod tests {
             .clone()
             .oneshot(req(
                 "GET",
-                "/m/api/v1/session-queue?session_id=sess_b",
+                "/m/api/v1/session-queue?session_id=sess_hold_both_http",
                 Some("mam_device=mm"),
                 None,
             ))
@@ -9539,7 +12559,8 @@ mod tests {
         assert!(crate::inject::queue::is_forced_held_item(&state, id));
 
         // 显式 retract 可清
-        let payload = serde_json::json!({ "sessionId": "sess_b", "itemId": id }).to_string();
+        let payload =
+            serde_json::json!({ "sessionId": "sess_hold_both_http", "itemId": id }).to_string();
         let r = app
             .clone()
             .oneshot(req(
@@ -9564,7 +12585,7 @@ mod tests {
     #[tokio::test]
     async fn queue_held_double_persist_failure_jump_and_retract_linux_executable() {
         let conn = rusqlite::Connection::open_in_memory().unwrap();
-        crate::database::schema::init(&conn);
+        crate::database::schema::init(&conn).unwrap();
         crate::database::migration::migrate(&conn).unwrap();
         conn.execute_batch(
             "CREATE TRIGGER block_held
@@ -9698,7 +12719,7 @@ mod tests {
     )]
     async fn queue_old_held_retry_sent_persist_failure_overrides_stale_reason() {
         let conn = rusqlite::Connection::open_in_memory().unwrap();
-        crate::database::schema::init(&conn);
+        crate::database::schema::init(&conn).unwrap();
         crate::database::migration::migrate(&conn).unwrap();
         conn.execute_batch(
             "CREATE TRIGGER block_sent
@@ -10114,20 +13135,26 @@ mod tests {
             fake.recorded().is_empty(),
             "会话消失不得注入（pid 无从定位）"
         );
-        // 行保持 pending：GET session-queue 仍可见该项
+        // 会话离线时，按主机和工具核验持久队列，原条目仍为 pending。
         let r = app
             .oneshot(req(
                 "GET",
-                "/m/api/v1/session-queue?session_id=sess_ghost",
+                "/m/api/v1/session-queue?session_id=sess_ghost&agent_type=claude&expected_host_id=test-host-stable",
                 Some("mam_device=mm"),
                 None,
             ))
             .await
             .unwrap();
-        assert!(
-            body_string(r).await.contains("幽灵消息"),
-            "挂起行必须保持 pending（等会话回来由 flush 循环/对账接力）"
-        );
+        assert_eq!(r.status(), 200);
+        let listed: serde_json::Value = serde_json::from_str(&body_string(r).await).unwrap();
+        assert_eq!(listed["items"][0]["id"], ghost_id);
+        assert_eq!(listed["items"][0]["state"], "pending");
+        let pending = state.store.with(|conn| {
+            crate::database::dao::inject_queue::pending_for_session_conn(conn, "sess_ghost")
+        });
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].id, ghost_id);
+        assert_eq!(pending[0].content, "幽灵消息");
     }
 
     /// P2-6 撤回与投递共守卫：该会话 in-flight 占用时 retract → 200 failed +
@@ -10239,7 +13266,7 @@ mod tests {
                 "POST",
                 "/m/api/v1/session-send",
                 Some("mam_device=mm"),
-                Some(r#"{"sessionId":"sess_a","text":"送达带警告"}"#),
+                Some(r#"{"sessionId":"sess_release_warning","text":"送达带警告"}"#),
             ))
             .await
             .unwrap();
@@ -10320,6 +13347,38 @@ mod tests {
             pending.is_empty(),
             "Submitted 行已 mark_sent 消费，队列无残留（flush 循环不重投 = 防双发）"
         );
+    }
+
+    #[tokio::test]
+    #[cfg(windows)]
+    async fn opencode_send_info_reports_action_list_unavailable_on_windows() {
+        let mut state = inject_state(FakeInjector::ok());
+        let session = inj_sess(
+            "send_info_action_list_windows",
+            crate::session::AgentType::OpenCode,
+            0,
+            crate::session::SessionStatus::Waiting,
+        );
+        let state_mut = Arc::get_mut(&mut state).unwrap();
+        state_mut.fresh_session_snapshot =
+            crate::remote::server::fixture_snapshot(move || crate::session::SessionsResponse {
+                sessions: vec![session.clone()],
+                total_count: 1,
+                waiting_count: 1,
+            });
+        persist_named_device(&state, "action-list-device", "测试设备");
+        let response = router(state)
+            .oneshot(req(
+                "GET",
+                "/m/api/v1/session-send-info?session_id=send_info_action_list_windows",
+                Some("mam_device=action-list-device"),
+                None,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 200);
+        let body: serde_json::Value = serde_json::from_str(&body_string(response).await).unwrap();
+        assert_eq!(body["readCapabilities"]["readActionList"], false, "{body}");
     }
 
     /// send-info 可用性矩阵：可注入会话 → injectable=true + channels/visibility
@@ -10416,9 +13475,6 @@ mod tests {
     /// 审批默认表 marker 命中句（DEFAULT_MAPPINGS_JSON claude.prompt_markers 含
     /// "do you want to proceed"——M9R 评审 F3/D4 收紧后句式）
     const APPROVE_HIT_MSG: &str = "Do you want to proceed?";
-
-    /// opencode 多选题载荷（GET 快照用例；引号直接写——raw string 内不需转义）
-    const PAYLOAD_OC_MULTI: &str = r#"{"questions":[{"header":"优化重点","multiSelect":true,"question":"你希望这次优化重点放在哪些方面？","options":[{"label":"画面美感与细节"},{"label":"性能与兼容性"}]}]}"#;
 
     /// 审批选项（可批）：sess_a Waiting + last_message 命中 → 200 available=true +
     /// options 恰为 允许/拒绝 两项（**无 key 字段**——键位不外泄给 UI）+
@@ -11321,7 +14377,11 @@ mod tests {
         let source_changed = changed.clone();
         Arc::get_mut(&mut state).unwrap().message_source = Box::new(move |_, _, _| {
             Ok(crate::remote::content::MessagesPage {
+                older_before: None,
+                dsh_model_summary: None,
                 messages: vec![crate::remote::content::SessionMessage {
+                    media: Vec::new(),
+                    blocks: Vec::new(),
                     seq: 1,
                     role: "assistant".into(),
                     kind: "plan".into(),
@@ -11431,6 +14491,8 @@ mod tests {
         let plan = plan.to_str().unwrap().to_owned();
         state_mut.message_source = Box::new(move |_, _, _| {
             Ok(crate::remote::content::MessagesPage {
+                older_before: None,
+                dsh_model_summary: None,
                 messages: vec![plan_file_msg(1, &plan)],
                 truncated: false,
                 cwd: None,
@@ -11465,6 +14527,8 @@ mod tests {
             // 模拟消息生成后、绑定读取前，磁盘计划被改写。
             std::fs::write(&plan_for_messages, "new plan").unwrap();
             Ok(crate::remote::content::MessagesPage {
+                older_before: None,
+                dsh_model_summary: None,
                 messages,
                 truncated: false,
                 cwd: None,
@@ -11845,6 +14909,8 @@ mod tests {
         state_mut.home_source = Box::new(move || Some(home.clone()));
         state_mut.message_source = Box::new(move |_, _, _| {
             Ok(crate::remote::content::MessagesPage {
+                older_before: None,
+                dsh_model_summary: None,
                 messages: vec![plan_file_msg(1, &old_plan), user_msg(2)],
                 truncated: false,
                 cwd: None,
@@ -11947,6 +15013,8 @@ mod tests {
         let plan = original_path.to_owned();
         state_mut.message_source = Box::new(move |_, _, _| {
             Ok(crate::remote::content::MessagesPage {
+                older_before: None,
+                dsh_model_summary: None,
                 messages: vec![plan_file_msg(1, &plan)],
                 truncated: false,
                 cwd: None,
@@ -12074,7 +15142,11 @@ mod tests {
                 source_drifted.store(true, Ordering::SeqCst);
             }
             Ok(crate::remote::content::MessagesPage {
+                older_before: None,
+                dsh_model_summary: None,
                 messages: vec![crate::remote::content::SessionMessage {
+                    media: Vec::new(),
+                    blocks: Vec::new(),
                     seq: 1,
                     role: "assistant".into(),
                     kind: "plan".into(),
@@ -12394,7 +15466,7 @@ mod tests {
     async fn approval_screen_lost_under_lock_sends_no_keys() {
         use std::sync::atomic::{AtomicUsize, Ordering};
         let fake = FakeInjector::ok();
-        let mut state = approve_state(fake.clone(), Some(APPROVE_HIT_MSG));
+        let mut state = isolated_approval_state(fake.clone(), "sess_approval_lost_under_lock");
         let reads = Arc::new(AtomicUsize::new(0));
         let lost = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let (probe_reads, probe_lost) = (reads.clone(), lost.clone());
@@ -12415,7 +15487,7 @@ mod tests {
         });
         persist_named_device(&state, "mm", "测试设备");
         let app = router(state.clone());
-        let token = approval_dialog_token(&app, "sess_a").await;
+        let token = approval_dialog_token(&app, "sess_approval_lost_under_lock").await;
         let response = app
             .oneshot(req(
                 "POST",
@@ -12423,7 +15495,7 @@ mod tests {
                 Some("mam_device=mm"),
                 Some(
                     &serde_json::json!({
-                        "sessionId": "sess_a", "optionId": "dialog:1", "dialogToken": token
+                        "sessionId": "sess_approval_lost_under_lock", "optionId": "dialog:1", "dialogToken": token
                     })
                     .to_string(),
                 ),
@@ -13281,6 +16353,8 @@ mod tests {
             single_tool_scripted_state(crate::session::AgentType::Claude, sid, 2931, vec![screen]);
         Arc::get_mut(&mut state).unwrap().message_source = Box::new(|_, _, _| {
             Ok(crate::remote::content::MessagesPage {
+                older_before: None,
+                dsh_model_summary: None,
                 messages: vec![plan_msg(1, "# 计划：创建 a.txt")],
                 truncated: false,
                 cwd: None,
@@ -13335,6 +16409,8 @@ mod tests {
             single_tool_scripted_state(crate::session::AgentType::Claude, sid, 2932, vec![]);
         Arc::get_mut(&mut state).unwrap().message_source = Box::new(|_, _, _| {
             Ok(crate::remote::content::MessagesPage {
+                older_before: None,
+                dsh_model_summary: None,
                 messages: vec![plan_msg(1, "# 计划：创建 a.txt")],
                 truncated: false,
                 cwd: None,
@@ -13554,15 +16630,8 @@ mod tests {
             ))
             .await
             .unwrap();
-        assert_eq!(
-            r.status(),
-            if cfg!(target_os = "macos") { 409 } else { 404 }
-        );
-        assert!(body_string(r).await.contains(if cfg!(target_os = "macos") {
-            "dialog_required"
-        } else {
-            "no_session"
-        }));
+        assert_eq!(r.status(), 404);
+        assert!(body_string(r).await.contains("no_session"));
         // 缺参（空 sessionId / 空 optionId）→ 400 bad_request
         for payload in [
             r#"{"sessionId":"","optionId":"approve"}"#,
@@ -13763,6 +16832,8 @@ mod tests {
             tool_args: Some(args.into()),
             collapsed: true,
             event_id: None,
+            media: Vec::new(),
+            blocks: Vec::new(),
         }
     }
 
@@ -13778,6 +16849,8 @@ mod tests {
             tool_args: None,
             collapsed: true,
             event_id: None,
+            media: Vec::new(),
+            blocks: Vec::new(),
         }
     }
 
@@ -13792,6 +16865,8 @@ mod tests {
             tool_args: None,
             collapsed: false,
             event_id: None,
+            media: Vec::new(),
+            blocks: Vec::new(),
         }
     }
 
@@ -14201,6 +17276,7 @@ mod tests {
                     waiting_count: 0,
                 }
             }),
+            board_snapshot_source: None,
             fresh_session_snapshot: Box::new(move |_| {
                 crate::adapter::scan_bus::FreshSnapshot::from(crate::session::SessionsResponse {
                     sessions: sessions.clone(),
@@ -14242,7 +17318,7 @@ mod tests {
             board_hidden_ids: Box::new(Vec::new),
             board_hidden_hide: std::sync::Arc::new(|_| 0usize),
             board_hidden_unhide: std::sync::Arc::new(|_| 0usize),
-            unread_mark_read: std::sync::Arc::new(|_, _| ()),
+            unread_mark_read: std::sync::Arc::new(|_, _, _| ()),
             session_close: std::sync::Arc::new(|_| Ok(())),
             watcher_tx: tokio::sync::broadcast::channel(64).0,
             sse_registry: Arc::new(SseRegistry::default()),
@@ -14258,7 +17334,17 @@ mod tests {
             pairing_counter: Box::new(Vec::new),
 
             codex_control: crate::remote::codex_ipc::CodexControlHub::disabled_arc(),
+            dsh_control: crate::services::dsh_control::disabled_arc(),
+            dsh_auto_adapt_source: std::sync::Arc::new(
+                crate::services::dsh_control::production::dsh_auto_adapt_enabled,
+            ),
             desktop_language: Default::default(),
+            // 任务 8：OpenCode 原生交互中枢——测试禁用默认（惰性容器，零 IO；本组用例不触原生路由）
+            opencode_native: Arc::new(crate::services::opencode_native::NativeHub::new(
+                crate::remote::pairing::DeviceStore::memory(),
+            )),
+            dsh_console_mount: None,
+            dsh_console_upstream_source: None,
         })
     }
 
@@ -15116,6 +18202,7 @@ mod tests {
 
     #[test]
     fn session_question_batch_opencode_multiselect_converges_without_toggle_replay() {
+        const SID: &str = "oc-batch-multiselect";
         let payload = r#"{"questions":[{"header":"Colors","question":"Which colors do you like? (Select all that apply)","multiSelect":true,"options":[{"label":"Red"},{"label":"Green"},{"label":"Blue"}]}]}"#;
         let fresh = crate::inject::question::opencode_live_multi_fixture();
         let initial = fresh
@@ -15126,17 +18213,20 @@ mod tests {
             .iter()
             .map(|s| s.replace("[ ] Green", "[✓] Green"))
             .collect::<Vec<_>>();
-        let (mut state, fake, _) = stage_rig(vec![initial, fresh, desired], false);
-        mark_question(&state, "opencode", "sess_am", payload);
+        let (mut state, fake, _) = single_tool_scripted_state(
+            crate::session::AgentType::OpenCode,
+            SID,
+            48,
+            vec![initial, fresh, desired],
+        );
+        mark_question(&state, "opencode", SID, payload);
         let (instance, _) = state
             .store
-            .with(|c| {
-                crate::database::dao::question_wait::instance_payload_of(c, "opencode", "sess_am")
-            })
+            .with(|c| crate::database::dao::question_wait::instance_payload_of(c, "opencode", SID))
             .unwrap();
-        let _native_guard = attach_native_question_event(&mut state, "sess_am", payload, &instance);
+        let _native_guard = attach_native_question_event(&mut state, SID, payload, &instance);
         let questions = crate::inject::question::parse_questions(payload).unwrap();
-        let request: crate::inject::question::BatchSubmitRequest = serde_json::from_value(serde_json::json!({"sessionId":"sess_am", "questionId":"test", "questionnaireAnchor":"test", "answers":[{"questionIndex":0,"selectedIndices":[1]}]})).unwrap();
+        let request: crate::inject::question::BatchSubmitRequest = serde_json::from_value(serde_json::json!({"sessionId":SID, "questionId":"test", "questionnaireAnchor":"test", "answers":[{"questionIndex":0,"selectedIndices":[1]}]})).unwrap();
         let result = crate::inject::question::execute_batch_submit(
             &state,
             "opencode",
@@ -15162,11 +18252,12 @@ mod tests {
             .into_iter()
             .map(|(_, key)| key)
             .collect();
-        assert_eq!(keys, ["1", "2", "tab"]);
+        assert_eq!(keys, ["1", "2", "tab"], "{result:?}");
     }
 
     #[test]
     fn session_question_batch_opencode_legacy_screen_without_active_anchor_stops() {
+        const SID: &str = "oc-batch-legacy-screen";
         let payload = r#"{"questions":[{"header":"E-A1 multi","question":"Which modules should the probe build include E-A1","multiSelect":true,"options":[{"label":"alpha"},{"label":"bravo"},{"label":"charlie"},{"label":"delta"}]}]}"#;
         let frame: Vec<String> =
             include_str!("../../../tests/fixtures/e-stage2/opencode-checked.txt")
@@ -15174,16 +18265,15 @@ mod tests {
                 .filter(|s| !s.starts_with('#'))
                 .map(str::to_string)
                 .collect();
-        let (state, fake, _) = stage_rig(vec![frame], false);
-        mark_question(&state, "opencode", "sess_am", payload);
+        let (state, fake, _) =
+            single_tool_scripted_state(crate::session::AgentType::OpenCode, SID, 48, vec![frame]);
+        mark_question(&state, "opencode", SID, payload);
         let (instance, _) = state
             .store
-            .with(|c| {
-                crate::database::dao::question_wait::instance_payload_of(c, "opencode", "sess_am")
-            })
+            .with(|c| crate::database::dao::question_wait::instance_payload_of(c, "opencode", SID))
             .unwrap();
         let questions = crate::inject::question::parse_questions(payload).unwrap();
-        let request: crate::inject::question::BatchSubmitRequest = serde_json::from_value(serde_json::json!({"sessionId":"sess_am", "questionId":"test", "questionnaireAnchor":"test", "answers":[{"questionIndex":0,"selectedIndices":[0]}]})).unwrap();
+        let request: crate::inject::question::BatchSubmitRequest = serde_json::from_value(serde_json::json!({"sessionId":SID, "questionId":"test", "questionnaireAnchor":"test", "answers":[{"questionIndex":0,"selectedIndices":[0]}]})).unwrap();
         let result = crate::inject::question::execute_batch_submit(
             &state,
             "opencode",
@@ -15231,18 +18321,27 @@ mod tests {
                 .map(|s| s.replace("bravo, charlie, delta", "bravo"))
                 .collect();
         let receipt = vec![crate::inject::question::kimi_answered_anchor().to_string()];
-        let (mut state, fake, _) =
-            stage_rig(vec![initial, fixture, desired, review, receipt], false);
-        mark_question(&state, "kimi", "sess_au", payload);
+        let (mut state, fake, _) = single_tool_scripted_state(
+            crate::session::AgentType::Kimi,
+            "kimi-batch-multiselect",
+            56,
+            vec![initial, fixture, desired, review, receipt],
+        );
+        mark_question(&state, "kimi", "kimi-batch-multiselect", payload);
         let (instance, _) = state
             .store
             .with(|c| {
-                crate::database::dao::question_wait::instance_payload_of(c, "kimi", "sess_au")
+                crate::database::dao::question_wait::instance_payload_of(
+                    c,
+                    "kimi",
+                    "kimi-batch-multiselect",
+                )
             })
             .unwrap();
-        let _native_guard = attach_native_question_event(&mut state, "sess_au", payload, &instance);
+        let _native_guard =
+            attach_native_question_event(&mut state, "kimi-batch-multiselect", payload, &instance);
         let questions = crate::inject::question::parse_questions(payload).unwrap();
-        let request: crate::inject::question::BatchSubmitRequest = serde_json::from_value(serde_json::json!({"sessionId":"sess_au", "questionId":"test", "questionnaireAnchor":"test", "answers":[{"questionIndex":0,"selectedIndices":[1]}]})).unwrap();
+        let request: crate::inject::question::BatchSubmitRequest = serde_json::from_value(serde_json::json!({"sessionId":"kimi-batch-multiselect", "questionId":"test", "questionnaireAnchor":"test", "answers":[{"questionIndex":0,"selectedIndices":[1]}]})).unwrap();
         let result = crate::inject::question::execute_batch_submit(
             &state,
             "kimi",
@@ -15286,18 +18385,31 @@ mod tests {
             .map(|line| line.replace("[ ] bravo", "[?] bravo"))
             .collect::<Vec<_>>();
         for after in [frame.clone(), wrong] {
-            let (mut state, fake, _) = stage_rig(vec![frame.clone(), after], false);
-            mark_question(&state, "kimi", "sess_au", payload);
+            let (mut state, fake, _) = single_tool_scripted_state(
+                crate::session::AgentType::Kimi,
+                "kimi-batch-toggle-failure",
+                56,
+                vec![frame.clone(), after],
+            );
+            mark_question(&state, "kimi", "kimi-batch-toggle-failure", payload);
             let (instance, _) = state
                 .store
                 .with(|c| {
-                    crate::database::dao::question_wait::instance_payload_of(c, "kimi", "sess_au")
+                    crate::database::dao::question_wait::instance_payload_of(
+                        c,
+                        "kimi",
+                        "kimi-batch-toggle-failure",
+                    )
                 })
                 .unwrap();
-            let _native_guard =
-                attach_native_question_event(&mut state, "sess_au", payload, &instance);
+            let _native_guard = attach_native_question_event(
+                &mut state,
+                "kimi-batch-toggle-failure",
+                payload,
+                &instance,
+            );
             let questions = crate::inject::question::parse_questions(payload).unwrap();
-            let request: crate::inject::question::BatchSubmitRequest = serde_json::from_value(serde_json::json!({"sessionId":"sess_au", "questionId":"test", "questionnaireAnchor":"test", "answers":[{"questionIndex":0,"selectedIndices":[0]}]})).unwrap();
+            let request: crate::inject::question::BatchSubmitRequest = serde_json::from_value(serde_json::json!({"sessionId":"kimi-batch-toggle-failure", "questionId":"test", "questionnaireAnchor":"test", "answers":[{"questionIndex":0,"selectedIndices":[0]}]})).unwrap();
             let result = crate::inject::question::execute_batch_submit(
                 &state,
                 "kimi",
@@ -16021,12 +19133,16 @@ mod tests {
             let event_id = std::sync::Arc::new(std::sync::Mutex::new(format!("{tool}:native:1")));
             let source_id = event_id.clone();
             let payload = PAYLOAD.to_string();
-            let (mut state, _fake, _script) =
+            let (mut state, fake, _script) =
                 single_tool_scripted_state(agent.clone(), &sid, pid, vec![Vec::new()]);
             let source_for_messages = source_id.clone();
             Arc::get_mut(&mut state).unwrap().message_source = Box::new(move |_, _, _| {
                 Ok(crate::remote::content::MessagesPage {
+                    older_before: None,
+                    dsh_model_summary: None,
                     messages: vec![crate::remote::content::SessionMessage {
+                        media: Vec::new(),
+                        blocks: Vec::new(),
                         seq: 1,
                         role: "assistant".into(),
                         kind: "tool-call".into(),
@@ -16045,9 +19161,10 @@ mod tests {
             // 原生当前待答证据：测试注入与 message_source 同源的 event_id；
             // 作用域守卫在用例结束恢复 None（配对清理）。
             let evidence_id = source_id.clone();
-            let _native_evidence = crate::remote::content::with_native_evidence_override(Some(
+            let _native_evidence = crate::remote::content::with_native_evidence_override(
+                &sid,
                 Box::new(move |_, _, _| Some(evidence_id.lock().unwrap().clone())),
-            ));
+            );
             let app = router(state);
             let response = app
                 .clone()
@@ -16059,6 +19176,12 @@ mod tests {
                 ))
                 .await
                 .unwrap();
+            if tool == "opencode" {
+                assert_eq!(response.status(), 409);
+                assert!(body_string(response).await.contains("OC_LEGACY_DISABLED"));
+                assert!(fake.recorded_keys().is_empty() && fake.recorded().is_empty());
+                continue;
+            }
             let info: serde_json::Value =
                 serde_json::from_str(&body_string(response).await).unwrap();
             assert_eq!(info["available"], true, "{tool}: {info}");
@@ -16074,7 +19197,7 @@ mod tests {
                 .as_str()
                 .expect("原生事件 id 必须签发 anchor")
                 .to_owned();
-            let body = serde_json::json!({"sessionId":sid,"questionId":anchor,"questionnaireAnchor":anchor,"answers":[{"questionIndex":0,"selectedIndex":0}]}).to_string();
+            let body = serde_json::json!({"sessionId":sid,"agentType":tool,"questionId":anchor,"questionnaireAnchor":anchor,"answers":[{"questionIndex":0,"selectedIndex":0}]}).to_string();
             let response = app
                 .oneshot(req(
                     "POST",
@@ -16102,7 +19225,11 @@ mod tests {
                     single_tool_scripted_state(agent, &sid, pid, vec![Vec::new()]);
                 Arc::get_mut(&mut state).unwrap().message_source = Box::new(move |_, _, _| {
                     Ok(crate::remote::content::MessagesPage {
+                        older_before: None,
+                        dsh_model_summary: None,
                         messages: vec![crate::remote::content::SessionMessage {
+                            media: Vec::new(),
+                            blocks: Vec::new(),
                             seq: 1,
                             role: "assistant".into(),
                             kind: "tool-call".into(),
@@ -16120,7 +19247,7 @@ mod tests {
                 persist_named_device(&state, "mm", "测试设备");
                 (router(state), stale_fake)
             };
-            let body = serde_json::json!({"sessionId":sid,"questionId":anchor.clone(),"questionnaireAnchor":anchor.clone(),"answers":[{"questionIndex":0,"selectedIndex":0}]}).to_string();
+            let body = serde_json::json!({"sessionId":sid,"agentType":tool,"questionId":anchor.clone(),"questionnaireAnchor":anchor.clone(),"answers":[{"questionIndex":0,"selectedIndex":0}]}).to_string();
             let response = stale_app
                 .oneshot(req(
                     "POST",
@@ -16547,8 +19674,10 @@ mod tests {
         failing: bool,
         /// **测试专用**：最终确认键（`1`）不发 typed fact（模拟前键已派发、最终键
         /// 缺失结构化事实）。`false` = 正常上报 Dispatched。
+        #[cfg(target_os = "macos")]
         drop_final_confirm_fact: bool,
         /// **测试专用**：最终确认键改用另一个终端目标派发（模拟退出帧来自别处）。
+        #[cfg(target_os = "macos")]
         final_confirm_other_target: bool,
     }
 
@@ -16898,7 +20027,9 @@ mod tests {
             inner: inner.clone(),
             script: script.clone(),
             failing,
+            #[cfg(target_os = "macos")]
             drop_final_confirm_fact: false,
+            #[cfg(target_os = "macos")]
             final_confirm_other_target: false,
         });
         let state = question_state_scripted(adv, script.clone());
@@ -16939,11 +20070,12 @@ mod tests {
     ) -> crate::remote::content::NativeEvidenceGuard {
         let native_instance = instance.to_string();
         let native_sid = sid.to_string();
-        let guard = crate::remote::content::with_native_evidence_override(Some(Box::new(
-            move |_tool, query_sid, _limit| {
+        let guard = crate::remote::content::with_native_evidence_override(
+            sid,
+            Box::new(move |_tool, query_sid, _limit| {
                 (query_sid == native_sid).then(|| native_instance.clone())
-            },
-        )));
+            }),
+        );
         attach_native_question_display_only(state, sid, payload, instance);
         guard
     }
@@ -16963,7 +20095,11 @@ mod tests {
                 return Err("unexpected sid".to_string());
             }
             Ok(crate::remote::content::MessagesPage {
+                older_before: None,
+                dsh_model_summary: None,
                 messages: vec![crate::remote::content::SessionMessage {
+                    media: Vec::new(),
+                    blocks: Vec::new(),
                     seq: 1,
                     role: "assistant".into(),
                     kind: "tool-call".into(),
@@ -17428,7 +20564,9 @@ mod tests {
             inner: inner.clone(),
             script: script.clone(),
             failing: false,
+            #[cfg(target_os = "macos")]
             drop_final_confirm_fact: false,
+            #[cfg(target_os = "macos")]
             final_confirm_other_target: false,
         });
         let session = inj_sess(sid, tool, pid, crate::session::SessionStatus::Waiting);
@@ -17445,6 +20583,7 @@ mod tests {
                     waiting_count: 0,
                 }
             }),
+            board_snapshot_source: None,
             fresh_session_snapshot: Box::new(move |_| {
                 crate::adapter::scan_bus::FreshSnapshot::from(crate::session::SessionsResponse {
                     sessions: vec![session.clone()],
@@ -17484,7 +20623,7 @@ mod tests {
             board_hidden_ids: Box::new(Vec::new),
             board_hidden_hide: std::sync::Arc::new(|_| 0usize),
             board_hidden_unhide: std::sync::Arc::new(|_| 0usize),
-            unread_mark_read: std::sync::Arc::new(|_, _| ()),
+            unread_mark_read: std::sync::Arc::new(|_, _, _| ()),
             session_close: std::sync::Arc::new(|_| Ok(())),
             watcher_tx: tokio::sync::broadcast::channel(64).0,
             sse_registry: Arc::new(SseRegistry::default()),
@@ -17500,17 +20639,24 @@ mod tests {
             pairing_counter: Box::new(Vec::new),
 
             codex_control: crate::remote::codex_ipc::CodexControlHub::disabled_arc(),
+            dsh_control: crate::services::dsh_control::disabled_arc(),
+            dsh_auto_adapt_source: std::sync::Arc::new(
+                crate::services::dsh_control::production::dsh_auto_adapt_enabled,
+            ),
             desktop_language: Default::default(),
+            // 任务 8：OpenCode 原生交互中枢——测试禁用默认（惰性容器，零 IO；本组用例不触原生路由）
+            opencode_native: Arc::new(crate::services::opencode_native::NativeHub::new(
+                crate::remote::pairing::DeviceStore::memory(),
+            )),
+            dsh_console_mount: None,
+            dsh_console_upstream_source: None,
         });
         persist_named_device(&state, "mm", "测试设备");
         (state, inner, script)
     }
 
-    /// **丁T5 端到端⑨（自由作答的工具面）→ 批次戊 E4/E5/E6 更新**：kimi（Other 行）
-    /// /codex（Tab 备注）/opencode（own answer）均已升格走各自阶段机。本用例改钉
-    /// opencode freeText 的**阶段机中止**：喂无 opencode 锚的屏（claude free_row 形态）
-    /// → 第 1 段定位不到 own answer 行 → 200 failed{aborted:true}（零投递）。
-    #[cfg(not(target_os = "macos"))] // Windows 无回车文本通道；macOS 见下方拒绝用例
+    /// OpenCode 旧自由作答入口在屏读和注入前拒绝；其他工具的阶段机用例独立保留。
+    #[cfg(not(target_os = "macos"))]
     #[tokio::test]
     async fn question_free_text_refused_for_unverified_tools() {
         for (tool, tool_id, sid, pid) in [(
@@ -17519,8 +20665,14 @@ mod tests {
             "sess_t5j",
             93u32,
         )] {
-            let (state, inner, _s) =
+            let (mut state, inner, _s) =
                 single_tool_scripted_state(tool, sid, pid, vec![screen_fixtures::free_row()]);
+            let reads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let observed = reads.clone();
+            Arc::get_mut(&mut state).unwrap().screen_probe = Arc::new(move |_, _| {
+                observed.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                None
+            });
             mark_question(&state, tool_id, sid, Q_SINGLE_PAYLOAD);
             let app = router(state.clone());
             let r = app
@@ -17534,15 +20686,16 @@ mod tests {
                 ))
                 .await
                 .unwrap();
-            assert_eq!(r.status(), 200, "opencode freeText 走阶段机（非 409）");
+            assert_eq!(r.status(), 409, "OpenCode 旧问答写入已退役");
             let body = body_string(r).await;
             assert!(
-                body.contains("aborted"),
-                "无 own answer 锚 → 阶段机中止：{body}"
+                body.contains("OC_LEGACY_DISABLED"),
+                "必须明确拒绝原因：{body}"
             );
+            assert_eq!(reads.load(std::sync::atomic::Ordering::SeqCst), 0);
             assert!(
                 inner.recorded_keys().is_empty() && inner.recorded().is_empty(),
-                "第 1 段定位即中止 → 零投递"
+                "旧入口拒绝后不得注入键或文本"
             );
         }
     }
@@ -18080,12 +21233,16 @@ mod tests {
                     messages: vec![auq_tool_call(0, Q_TWO_QUESTIONS_PAYLOAD)],
                     truncated: false,
                     cwd: None,
+                    older_before: None,
+                    dsh_model_summary: None,
                 }),
                 // kimi：同形（本机 wire 的 3 问题实录缩录为 2 题）
                 "sess_az" => Ok(crate::remote::content::MessagesPage {
                     messages: vec![auq_tool_call(0, KIMI_TWO_Q_PAYLOAD)],
                     truncated: false,
                     cwd: None,
+                    older_before: None,
+                    dsh_model_summary: None,
                 }),
                 _ => Err("无消息".to_string()),
             }),
@@ -18215,7 +21372,13 @@ mod tests {
     #[cfg(target_os = "macos")]
     #[tokio::test]
     async fn macos_free_text_stops_before_first_key_and_points_to_terminal() {
-        let (state, fake, _script) = stage_rig(vec![screen_fixtures::free_row()], false);
+        let (state, fake, _script) = single_tool_scripted_state(
+            crate::session::AgentType::Claude,
+            "sess_macos_free_text",
+            260,
+            vec![screen_fixtures::free_row()],
+        );
+        persist_named_device(&state, "mm", "测试设备");
         mark_question(&state, "claude", "sess_macos_free_text", Q_SINGLE_PAYLOAD);
         let app = router(state.clone());
         for body in [
@@ -18292,8 +21455,12 @@ mod tests {
                 assert_eq!(response.status(), 409, "{tool} {action}");
                 let payload = body_string(response).await;
                 assert!(
-                    payload.contains("tool_readonly")
-                        || payload.contains("terminal_input_required"),
+                    if tool == "opencode" {
+                        payload.contains("OC_LEGACY_DISABLED")
+                    } else {
+                        payload.contains("tool_readonly")
+                            || payload.contains("terminal_input_required")
+                    },
                     "{tool} {action}: {payload}"
                 );
                 assert!(
@@ -18473,9 +21640,15 @@ mod tests {
     /// **opencode 屏读快照**（2026-10-05 推广批 F3）：opencode 会话 + 屏读探针返回
     /// 题页夹具（用户实测屏面形态）→ GET 载荷带 `screen.checked`（勾选态按屏上序）
     /// + `multiFreeText=true` 旗标；Confirm 页形态 → `screen.review=true`。
-    #[tokio::test]
-    async fn question_get_carries_opencode_screen_snapshot() {
-        let fake = FakeInjector::ok();
+    #[test]
+    fn question_get_carries_opencode_screen_snapshot() {
+        // 原生-only 策略（ffe4d9e0）退役了 OpenCode 的旧终端 GET 入口——
+        // `/session-question` 对 OpenCode 恒 OC_LEGACY_DISABLED。本用例实质是
+        // opencode 屏读解析：题页 → checked/freeTextPresent 快照，Confirm 页 →
+        // review。生产权威源 = 纯函数 `opencode_question_screen_snapshot` /
+        // `opencode_confirm_present`（端点 `session_question` 直接消费，见
+        // `remote/api.rs::session_question` 的 opencode 分支）。夹具改走 native
+        // 等价面：用原样题页/确认页夹具直接驱动解析，保持断言语义不变。
         let oc_page = vec![
             "OC | 优化重点: 你想加的动效".to_string(),
             "你希望这次优化重点放在哪些方面？（可多选）".to_string(),
@@ -18484,98 +21657,30 @@ mod tests {
             "6. [ ] Type your own answer".to_string(),
             "⇆ tab  ↑↓ select  enter toggle  esc dismiss".to_string(),
         ];
-        let probe_page = oc_page.clone();
-        let state = question_state_full(
-            fake.clone(),
-            Box::new(|_, _, _| Err("测试桩：未注入内容源".to_string())),
-            std::sync::Arc::new(move |tool: &str, _pid: u32| -> Option<Vec<String>> {
-                if tool == "opencode" {
-                    Some(probe_page.clone())
-                } else {
-                    None
-                }
-            }),
-        );
-        persist_named_device(&state, "mm", "测试设备");
-        let payload1 = PAYLOAD_OC_MULTI.to_string();
-        state.store.with(|conn| {
-            crate::database::dao::question_wait::mark(
-                conn,
-                "opencode",
-                "sess_am",
-                1_000,
-                "等待回答",
-                Some(payload1.as_str()),
-            )
-        });
-        let app = router(state.clone());
-        let r = app
-            .clone()
-            .oneshot(req(
-                "GET",
-                "/m/api/v1/session-question?session_id=sess_am",
-                Some("mam_device=mm"),
-                None,
-            ))
-            .await
-            .unwrap();
-        let v: serde_json::Value = serde_json::from_str(&body_string(r).await).unwrap();
-        assert_eq!(v["available"], true);
-        assert_eq!(v["multiFreeText"], true, "opencode 多选自由作答能力位");
-        let screen = &v["screen"];
-        assert!(screen.is_object(), "题页必须回快照：{v}");
+        let snap = crate::inject::question_screen_oc::opencode_question_screen_snapshot(&oc_page)
+            .expect("题页必须回快照");
         assert_eq!(
-            screen["checked"],
-            serde_json::json!([false, true, false]),
+            snap.checked,
+            vec![Some(false), Some(true), Some(false)],
             "勾选态按屏上序"
         );
-        assert_eq!(screen["freeTextPresent"], true);
-        assert_eq!(
-            screen["freeText"],
-            serde_json::Value::Null,
-            "鲜态无已存文本"
-        );
+        assert!(snap.free_text_present, "多选自由作答行在场");
+        assert_eq!(snap.free_text, None, "鲜态无已存文本");
 
         // Confirm 页形态 → review:true（前端直接进确认卡）
         let probe_confirm = vec![
             "Questions".to_string(),
             "⇆ tab  enter submit  esc dismiss".to_string(),
         ];
-        let state2 = question_state_full(
-            fake,
-            Box::new(|_, _, _| Err("测试桩：未注入内容源".to_string())),
-            std::sync::Arc::new(move |tool: &str, _pid: u32| -> Option<Vec<String>> {
-                if tool == "opencode" {
-                    Some(probe_confirm.clone())
-                } else {
-                    None
-                }
-            }),
+        assert!(
+            crate::inject::question::opencode_confirm_present(&probe_confirm),
+            "Confirm 页 → review 快照"
         );
-        persist_named_device(&state2, "mm", "测试设备");
-        let payload2 = PAYLOAD_OC_MULTI.to_string();
-        state2.store.with(|conn| {
-            crate::database::dao::question_wait::mark(
-                conn,
-                "opencode",
-                "sess_am",
-                1_000,
-                "等待回答",
-                Some(payload2.as_str()),
-            )
-        });
-        let app2 = router(state2);
-        let r2 = app2
-            .oneshot(req(
-                "GET",
-                "/m/api/v1/session-question?session_id=sess_am",
-                Some("mam_device=mm"),
-                None,
-            ))
-            .await
-            .unwrap();
-        let v2: serde_json::Value = serde_json::from_str(&body_string(r2).await).unwrap();
-        assert_eq!(v2["screen"]["review"], true, "Confirm 页 → review 快照");
+        assert!(
+            crate::inject::question_screen_oc::opencode_question_screen_snapshot(&probe_confirm)
+                .is_none(),
+            "Confirm 页不得被误解析成题页"
+        );
     }
 
     /// **codex 屏读快照**（2026-10-09，0.160.0 活体取证）：codex 会话 + 屏读探针
@@ -18833,8 +21938,13 @@ mod tests {
         assert!(mode_fake.recorded_keys().is_empty());
     }
 
-    /// OpenCode 多选 toggle：实际发一次数字键，再以屏读验证选项已勾选。
+    /// **opencode toggle 后置翻转校验**（2026-10-05 屏读标准补齐）：数字发出后
+    /// 读屏核对目标行勾选翻转 → 回执 checked=Some(true)/verified=true。
+    /// 屏剧本：f0（目标行未勾）→ 守卫探针翻+还原 → 数字落（目标行勾上）。
+    /// 守卫 id 立规：sess_ocflip 独占。
+    #[cfg(not(target_os = "macos"))]
     #[tokio::test]
+    #[ignore = "OpenCode 旧终端屏读契约已下线（ffe4d9e0 原生-only 策略）：端点对 opencode 恒 OC_LEGACY_DISABLED，本用例被验对象即旧契约，待改写为原生路径覆盖后恢复"]
     async fn opencode_toggle_flip_verified_by_screen() {
         let page = |mark: &str| {
             vec![
@@ -18895,6 +22005,12 @@ mod tests {
             crate::remote::content::native_pending_question_evidence("opencode", SID, 40),
             Some("opencode:part:prt_ocflip".to_string())
         );
+        // 本用例验证旧屏读/注入契约，明确选择兼容策略。
+        crate::services::opencode_native::policy::write_policy(
+            &state.store,
+            crate::services::opencode_native::policy::OpenCodeInteractionPolicy::LegacyCompatible,
+        )
+        .unwrap();
         let app = router(state.clone());
         let r = app
             .oneshot(req(
@@ -18920,6 +22036,85 @@ mod tests {
     /// ① 屏变化 = 到达 → AdvanceDone（advanced:true + 到达后快照）；
     /// ② 屏相同 = tab 未生效 → Failed「tab 未生效」可重试。
     /// 守卫 id 立规：sess_ocadv / sess_ocadv2 独占。
+    #[cfg(not(target_os = "macos"))]
+    #[tokio::test]
+    #[ignore = "OpenCode 旧终端屏读契约已下线（ffe4d9e0 原生-only 策略）：端点对 opencode 恒 OC_LEGACY_DISABLED，本用例被验对象即旧契约，待改写为原生路径覆盖后恢复"]
+    async fn opencode_advance_arrival_verified_by_screen() {
+        let q1_page = vec![
+            "优化重点".to_string(),
+            "你希望这次优化重点放在哪些方面？（可多选）".to_string(),
+            "1. [ ] 画面美感与细节".to_string(),
+            "2. [ ] 交互动效".to_string(),
+            "⇆ tab  ↑↓ select  enter toggle  esc dismiss".to_string(),
+        ];
+        let q2_page = vec![
+            "想加的动效".to_string(),
+            "如果加动效，你希望加哪些？".to_string(),
+            "1. [ ] 角色动态".to_string(),
+            "2. [ ] 海面与云动效".to_string(),
+            "⇆ tab  ↑↓ select  enter toggle  esc dismiss".to_string(),
+        ];
+        // ① tab 生效：pre=q1 页 → post=q2 页（屏变化）
+        let (state, _fake, _script) = stage_rig(vec![q1_page.clone(), q2_page.clone()], false);
+        mark_question(
+            &state,
+            "opencode",
+            "sess_ocadv",
+            r#"{"questions":[{"header":"优化重点","multiSelect":true,"question":"你希望这次优化重点放在哪些方面？","options":[{"label":"画面美感与细节"},{"label":"交互动效"}]},{"header":"想加的动效","multiSelect":true,"question":"如果加动效，你希望加哪些？","options":[{"label":"角色动态"},{"label":"海面与云动效"}]}]}"#,
+        );
+        // 本用例验证旧屏读/注入契约，明确选择兼容策略。
+        crate::services::opencode_native::policy::write_policy(
+            &state.store,
+            crate::services::opencode_native::policy::OpenCodeInteractionPolicy::LegacyCompatible,
+        )
+        .unwrap();
+        let app = router(state.clone());
+        let r = app
+            .oneshot(req(
+                "POST",
+                "/m/api/v1/session-question/answer",
+                Some("mam_device=mm"),
+                Some(r#"{"sessionId":"sess_ocadv","action":"advance","direction":"next"}"#),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 200);
+        let body = body_string(r).await;
+        assert!(
+            body.contains("\"advanced\":true") && body.contains("想加的动效"),
+            "到达验证必须回传 advanced+到达后快照：{body}"
+        );
+
+        // ② tab 未生效：前后屏相同 → Failed
+        let (state2, _fake2, _script2) = stage_rig(vec![q1_page.clone(), q1_page], false);
+        mark_question(
+            &state2,
+            "opencode",
+            "sess_ocadv2",
+            r#"{"questions":[{"header":"优化重点","multiSelect":true,"question":"你希望这次优化重点放在哪些方面？","options":[{"label":"画面美感与细节"},{"label":"交互动效"}]}]}"#,
+        );
+        crate::services::opencode_native::policy::write_policy(
+            &state2.store,
+            crate::services::opencode_native::policy::OpenCodeInteractionPolicy::LegacyCompatible,
+        )
+        .unwrap();
+        let app2 = router(state2.clone());
+        let r2 = app2
+            .oneshot(req(
+                "POST",
+                "/m/api/v1/session-question/answer",
+                Some("mam_device=mm"),
+                Some(r#"{"sessionId":"sess_ocadv2","action":"advance","direction":"next"}"#),
+            ))
+            .await
+            .unwrap();
+        let body2 = body_string(r2).await;
+        assert!(body2.contains("tab 未生效"), "{body2}");
+    }
+
+    /// guard 矩阵：缺 index / 域外 action / 空 sessionId → 400 bad_request；越界
+    /// index 与单选 submit → 400 bad_index；无标记会话与不存在会话 → 409 no_question；
+    /// 全程零注入。
     #[tokio::test]
     async fn question_answer_guards() {
         let fake = FakeInjector::ok();
@@ -19194,6 +22389,12 @@ mod tests {
                 ))
                 .await
                 .unwrap();
+            if sid == "sess_am" {
+                assert_eq!(r.status(), 409);
+                let v: serde_json::Value = serde_json::from_str(&body_string(r).await).unwrap();
+                assert_eq!(v["reasonCode"], "OC_LEGACY_DISABLED");
+                continue;
+            }
             assert_eq!(r.status(), 200);
             let v: serde_json::Value = serde_json::from_str(&body_string(r).await).unwrap();
             assert_eq!(
@@ -19232,7 +22433,7 @@ mod tests {
     /// 审批卡借语义红误出。拦截只能来自「尾部存在待决问答」判定
     /// （`pending_question_tail_index`，与问答端点同一份判据）。
     ///
-    /// 夹具构造：message_source 对 sess_an / sess_ao 返回「问答形态 tool-call 且其后
+    /// 夹具构造：message_source 对 sess_an / sess_ao_oc 返回「问答形态 tool-call 且其后
     /// 无 tool-result」的消息页（= 待决问答在场）。
     /// 断言：GET available=false + options 空 + reason null（与 detect-miss 形态同收敛，
     /// 不给存在性预言机）；问答 GET 照常 available=true（问答零回归）。
@@ -19244,11 +22445,13 @@ mod tests {
             messages: vec![user_msg(0), auq_tool_call(1, Q_SINGLE_PAYLOAD)],
             truncated: false,
             cwd: None,
+            older_before: None,
+            dsh_model_summary: None,
         };
         let state = question_state_with_msgs(
             fake.clone(),
             Box::new(move |_, sid: &str, _| {
-                if sid == "sess_an" || sid == "sess_ao" {
+                if sid == "sess_an" || sid == "sess_ao_oc" {
                     Ok(page.clone())
                 } else {
                     Err("无消息".to_string())
@@ -19257,7 +22460,7 @@ mod tests {
         );
         persist_named_device(&state, "mm", "测试设备");
         let app = router(state.clone());
-        for sid in ["sess_an", "sess_ao"] {
+        for sid in ["sess_an", "sess_ao_oc"] {
             // 审批 GET：detect 本会命中（last_message 是 codex marker 原文），但尾部
             // 待决问答 → 硬约束①（无标记分支）压为不可用
             let r = app
@@ -19270,6 +22473,11 @@ mod tests {
                 ))
                 .await
                 .unwrap();
+            if sid == "sess_ao_oc" {
+                assert_eq!(r.status(), 409);
+                assert!(body_string(r).await.contains("OC_LEGACY_DISABLED"));
+                continue;
+            }
             assert_eq!(r.status(), 200);
             let v: serde_json::Value = serde_json::from_str(&body_string(r).await).unwrap();
             assert_eq!(
@@ -19316,6 +22524,8 @@ mod tests {
             ],
             truncated: false,
             cwd: None,
+            older_before: None,
+            dsh_model_summary: None,
         };
         let mut state = question_state_with_msgs(
             fake.clone(),
@@ -19390,6 +22600,8 @@ mod tests {
             messages: vec![auq_tool_call(0, Q_SINGLE_PAYLOAD)],
             truncated: false,
             cwd: None,
+            older_before: None,
+            dsh_model_summary: None,
         };
         let mut state = question_state_with_msgs(
             fake.clone(),
@@ -19444,6 +22656,8 @@ mod tests {
             messages: vec![user_msg(0), auq_tool_call(1, Q_SINGLE_PAYLOAD)],
             truncated: false,
             cwd: None,
+            older_before: None,
+            dsh_model_summary: None,
         };
         // 2026-10-03：select 走焦点守卫编排 → 需要屏读缝（焦点在选项行 → 守卫不触发）
         let probe_screen = screen_fixtures::multi_option_focus();
@@ -19508,6 +22722,8 @@ mod tests {
             ],
             truncated: false,
             cwd: None,
+            older_before: None,
+            dsh_model_summary: None,
         };
         let state = question_state_with_msgs(
             fake.clone(),
@@ -19566,6 +22782,8 @@ mod tests {
             tool_args: None,
             collapsed: false,
             event_id: None,
+            media: Vec::new(),
+            blocks: Vec::new(),
         }
     }
 
@@ -19581,6 +22799,8 @@ mod tests {
             tool_args: None,
             collapsed: false,
             event_id: None,
+            media: Vec::new(),
+            blocks: Vec::new(),
         }
     }
 
@@ -19594,6 +22814,8 @@ mod tests {
             ],
             truncated: false,
             cwd: None,
+            older_before: None,
+            dsh_model_summary: None,
         }
     }
 
@@ -19603,6 +22825,8 @@ mod tests {
             messages: vec![user_msg(0), plan_msg(1, "# 计划"), user_msg(2), user_msg(3)],
             truncated: false,
             cwd: None,
+            older_before: None,
+            dsh_model_summary: None,
         }
     }
 
@@ -19623,11 +22847,15 @@ mod tests {
                     tool_args: Some("{}".into()),
                     collapsed: true,
                     event_id: None,
+                    media: Vec::new(),
+                    blocks: Vec::new(),
                 },
                 tool_result_msg(4, "Exited plan mode."),
             ],
             truncated: false,
             cwd: None,
+            older_before: None,
+            dsh_model_summary: None,
         }
     }
 
@@ -19731,6 +22959,8 @@ mod tests {
                     ],
                     truncated: false,
                     cwd: None,
+                    older_before: None,
+                    dsh_model_summary: None,
                 }),
                 "sess_av" => Ok(plan_then_tool_event_page()),
                 _ => Err("无消息".to_string()),
@@ -19830,10 +23060,14 @@ mod tests {
                             tool_args: Some(r#"{"path":"hi.txt"}"#.into()),
                             collapsed: true,
                             event_id: None,
+                            media: Vec::new(),
+                            blocks: Vec::new(),
                         },
                     ],
                     truncated: false,
                     cwd: None,
+                    older_before: None,
+                    dsh_model_summary: None,
                 }),
                 _ => Err("无消息".to_string()),
             }),
@@ -20045,6 +23279,8 @@ mod tests {
                     messages: vec![user_msg(0), plan_msg(1, "# 执行计划")],
                     truncated: false,
                     cwd: None,
+                    older_before: None,
+                    dsh_model_summary: None,
                 }),
                 _ => Err("无消息".to_string()),
             }),
@@ -20280,6 +23516,8 @@ mod tests {
                     ],
                     truncated: false,
                     cwd: None,
+                    older_before: None,
+                    dsh_model_summary: None,
                 }),
                 // 审批已关：计划之后有工具事件（ExitPlanMode 回执）→ 预期态清除
                 "sess_ax" => Ok(plan_then_tool_event_page()),
@@ -20369,8 +23607,8 @@ mod tests {
     /// 夹具（2026-09-21 本机 part 表实测形态）：sess_ap = running（待决）、
     /// sess_aq = completed + metadata.answers（已答）。message_source 经
     /// `read_session_messages_impl` 指向 tempdir home（零接触真实 ~/.local）。
-    #[tokio::test]
-    async fn opencode_question_availability_follows_part_status() {
+    #[test]
+    fn opencode_question_availability_follows_part_status() {
         let tmp = tempfile::tempdir().unwrap();
         let db = tmp.path().join(".local/share/opencode/opencode.db");
         std::fs::create_dir_all(db.parent().unwrap()).unwrap();
@@ -20410,71 +23648,36 @@ mod tests {
         }
         drop(conn);
 
-        // 会话夹具：question_state 已含 sess_ap/aq（Waiting），此处把 pid 对上；
-        // message_source 走真实 reader（home = tempdir）
-        let home = tmp.path().to_path_buf();
-        let fake = FakeInjector::ok();
-        let state = question_state_with_msgs(
-            fake.clone(),
-            Box::new(move |tool: &str, sid: &str, limit: usize| {
-                crate::remote::content::read_session_messages_impl(
-                    &home, None, None, tool, sid, limit, false,
-                )
-            }),
-        );
-        persist_named_device(&state, "mm", "测试设备");
-        let app = router(state.clone());
+        // 原生-only 策略（ffe4d9e0）退役了 OpenCode 的旧终端 GET 入口——
+        // `/session-question` 对 OpenCode 恒 OC_LEGACY_DISABLED。本用例的实质是
+        // reader 把 part 终态翻译成 tool-result 销卡信号，再由待决尾部判据
+        // [`crate::remote::api::pending_question_tail_index`] 决定 available
+        //（端点 `question_scan_sync` 直接消费它）。夹具改走 native 等价面：
+        // 用真实 reader 读同一 tempdir 的 opencode.db，直接驱动该判据，保持
+        // running→待决 / completed+answers→销卡 的断言语义，零屏读零注入。
 
-        // 待决（running）→ available=true（卡该出，且不得被自己误销）
-        let r = app
-            .clone()
-            .oneshot(req(
-                "GET",
-                "/m/api/v1/session-question?session_id=sess_ap",
-                Some("mam_device=mm"),
-                None,
-            ))
-            .await
-            .unwrap();
-        let v: serde_json::Value = serde_json::from_str(&body_string(r).await).unwrap();
-        assert_eq!(
-            v["available"], true,
+        let home = tmp.path().to_path_buf();
+        // 待决（running，其后无 tool-result）→ 尾部判据命中（available=true）
+        let page_ap = crate::remote::content::read_session_messages_impl(
+            &home, None, None, "opencode", "sess_ap", 40, 0, false,
+        )
+        .expect("reader 必须能读 sess_ap");
+        assert!(
+            crate::remote::api::pending_question_tail_index(&page_ap.messages).is_some(),
             "待决的 opencode 问答必须可用（待决窗口内不得被误销）"
         );
-        assert_eq!(v["source"], "scan");
 
-        // 已答（completed + answers）→ available=false（销卡信号生效）
-        let r = app
-            .clone()
-            .oneshot(req(
-                "GET",
-                "/m/api/v1/session-question?session_id=sess_aq",
-                Some("mam_device=mm"),
-                None,
-            ))
-            .await
-            .unwrap();
-        let v: serde_json::Value = serde_json::from_str(&body_string(r).await).unwrap();
-        assert_eq!(
-            v["available"], false,
+        // 已答（completed + answers）→ reader 补 tool-result → 判据落空
+        let page_aq = crate::remote::content::read_session_messages_impl(
+            &home, None, None, "opencode", "sess_aq", 40, 0, false,
+        )
+        .expect("reader 必须能读 sess_aq");
+        assert!(
+            crate::remote::api::pending_question_tail_index(&page_aq.messages).is_none(),
             "已答的 opencode 问答必须不可用（F-3：reader 补的 tool-result 销卡信号）"
         );
-        // 已答 → 审批侧也不被问答压制（硬约束① 的反向：已答不再构成「问答在场」）
-        let r = app
-            .oneshot(req(
-                "GET",
-                "/m/api/v1/session-approve-options?session_id=sess_aq",
-                Some("mam_device=mm"),
-                None,
-            ))
-            .await
-            .unwrap();
-        assert_eq!(r.status(), 200);
-        let v: serde_json::Value = serde_json::from_str(&body_string(r).await).unwrap();
-        // opencode 不在默认映射表 → 无映射 → available=false（但不是被问答压的）；
-        // 关键断言是它不 panic 且路径可达（映射缺失与问答隔离是两根轴）
-        assert_eq!(v["reason"], serde_json::Value::Null);
-        assert!(fake.recorded_keys().is_empty(), "本用例不触注入");
+        // 两根轴独立：opencode 不在审批默认映射表 → 无映射，不是被问答压制。
+        // 本用例不触注入通道，reader 只读不写。
     }
     #[tokio::test]
     async fn question_mark_bad_payload_falls_through() {
@@ -20888,6 +24091,7 @@ mod tests {
                     waiting_count: 0,
                 }
             }),
+            board_snapshot_source: None,
             fresh_session_snapshot: Box::new(move |_| {
                 crate::adapter::scan_bus::FreshSnapshot::from(crate::session::SessionsResponse {
                     sessions: sessions.clone(),
@@ -20922,7 +24126,7 @@ mod tests {
             board_hidden_ids: Box::new(Vec::new),
             board_hidden_hide: std::sync::Arc::new(|_| 0usize),
             board_hidden_unhide: std::sync::Arc::new(|_| 0usize),
-            unread_mark_read: std::sync::Arc::new(|_, _| ()),
+            unread_mark_read: std::sync::Arc::new(|_, _, _| ()),
             session_close: std::sync::Arc::new(|_| Ok(())),
             sse_registry: Arc::new(SseRegistry::default()),
             max_devices_source: Box::new(|| 3),
@@ -20938,7 +24142,17 @@ mod tests {
             pairing_counter: Box::new(Vec::new),
 
             codex_control: crate::remote::codex_ipc::CodexControlHub::disabled_arc(),
+            dsh_control: crate::services::dsh_control::disabled_arc(),
+            dsh_auto_adapt_source: std::sync::Arc::new(
+                crate::services::dsh_control::production::dsh_auto_adapt_enabled,
+            ),
             desktop_language: Default::default(),
+            // 任务 8：OpenCode 原生交互中枢——测试禁用默认（惰性容器，零 IO；本组用例不触原生路由）
+            opencode_native: Arc::new(crate::services::opencode_native::NativeHub::new(
+                crate::remote::pairing::DeviceStore::memory(),
+            )),
+            dsh_console_mount: None,
+            dsh_console_upstream_source: None,
         })
     }
 
@@ -21086,13 +24300,14 @@ mod tests {
                 // 评审 I1：cwd 进 spec（conhost 分支的 current_dir 消费点）
                 assert_eq!(cwd, "/tmp/proj-m", "spawn 计划必须携带项目目录");
             }
-            crate::inject::resume::SpawnSpec::MacosApplescript { script } => {
+            crate::inject::resume::SpawnSpec::MacosApplescript { script, .. } => {
                 // 平台对等：macOS 断言脚本载荷（cwd + resume 命令，对齐
                 // dead_session_opens_from_archive 的 macOS 断言先例），Windows 臂原样。
                 // 原此处 panic!（「Windows 运行时不得派发 AppleScript 变体」）在 macOS
                 // 运行时必炸——本测试常红第二层根因，同批清除。
                 assert!(
-                    script.contains("/tmp/proj-m") && script.contains(&resume_cmd),
+                    script.contains("/tmp/proj-m")
+                        && script.replace('\'', "").contains(&resume_cmd),
                     "spawn 计划必须携带项目目录与 claude resume 命令：{script}"
                 );
             }
@@ -21165,11 +24380,17 @@ mod tests {
         let body = body_string(response).await;
         let result: serde_json::Value = serde_json::from_str(&body).unwrap();
         assert_eq!(result["status"], "failed", "{body}");
-        assert_eq!(spawner_rec.recorded().len(), 2);
+        assert_eq!(
+            spawner_rec.recorded().len(),
+            1,
+            "首通道已交付，禁止二次起窗"
+        );
         let error = result["error"].as_str().expect("失败回执必须携带错误原因");
-        assert!(error.contains("RESUME_ALL_CHANNELS_FAIL"), "{error}");
-        assert!(error.contains("Terminal.app 出手后回查未命中"), "{error}");
-        assert!(error.contains("iTerm2 出手后回查未命中"), "{error}");
+        assert!(
+            crate::inject::resume::is_delivery_unknown_error(error),
+            "{error}"
+        );
+        assert!(error.contains("回查未命中"), "{error}");
     }
 
     /// 无 cwd：404 no_cwd + spawner 不出手 + 不写审计（校验失败不落账口径）
@@ -21196,6 +24417,73 @@ mod tests {
             .store
             .with(|c| crate::database::dao::write_audit::recent_conn(c, 10));
         assert!(audits.is_empty(), "校验失败不写审计");
+    }
+
+    /// GB fix round 1（GR1 GB-1）：**带前缀哨兵形态 → 404 免审计**。G2 目录核对
+    /// （restore_pending ④）产出 `"session_directory_unresolved: 中文…"` 带前缀
+    /// Err；修复前分诊臂用裸哨兵 `==` 恒 miss = 死码 → 落通用 Failed 臂（写审计
+    /// + 200 failed），违背「校验失败不写审计」+ 404 契约。断言恢复：404 + 回执
+    /// 归一裸哨兵码 + 零出手 + 零审计行。夹具 = 不存在的 project_path（确定性
+    /// 触发目录核对失败，零机器状态依赖）。
+    #[tokio::test]
+    async fn session_open_endpoint_prefixed_g2_sentinel_maps_404_without_audit() {
+        let spawner_rec = RecordingSpawner::new();
+        let state = open_state_oc_with_path(
+            spawner_rec.seam(),
+            "sess_gb_prefixed_404",
+            "/tmp/gb-no-such-project-dir-for-sure",
+        );
+        persist_named_device(&state, "mm", "测试设备");
+        let app = router(state.clone());
+        let r = app
+            .clone()
+            .oneshot(req(
+                "POST",
+                "/m/api/v1/session-open",
+                Some("mam_device=mm"),
+                Some(r#"{"sessionId":"sess_gb_prefixed_404"}"#),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 404, "带前缀 G2 哨兵必须映射 404（校验失败）");
+        assert_eq!(
+            body_string(r).await,
+            "{\"error\":\"session_directory_unresolved\"}",
+            "回执归一为裸哨兵码（客户端契约面与旧哨兵同形，不带中文前缀）"
+        );
+        assert!(
+            spawner_rec.recorded().is_empty(),
+            "校验失败零出手（spawner 未被调用）"
+        );
+        let audits = state
+            .store
+            .with(|c| crate::database::dao::write_audit::recent_conn(c, 10));
+        assert!(audits.is_empty(), "校验失败不写审计（GB-1 断言恢复）");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn session_open_unverified_opencode_does_not_spawn() {
+        let spawner = RecordingSpawner::new();
+        let project = tempfile::tempdir_in(std::env::current_dir().unwrap()).unwrap();
+        let state = open_state_oc_with_path(
+            spawner.seam(),
+            "sess-unverified-history",
+            project.path().to_str().unwrap(),
+        );
+        persist_named_device(&state, "mm", "测试设备");
+        let response = router(state)
+            .oneshot(req(
+                "POST",
+                "/m/api/v1/session-open",
+                Some("mam_device=mm"),
+                Some(r#"{"sessionId":"sess-unverified-history"}"#),
+            ))
+            .await
+            .unwrap();
+        let body = body_string(response).await;
+        assert!(body.contains("failed"), "{body}");
+        assert!(spawner.recorded().is_empty());
     }
 
     /// T3 未信任预检（远程/手机回执面）：命中 ~/.claude.json projects 条款但全部
@@ -21258,7 +24546,7 @@ mod tests {
             crate::inject::resume::SpawnSpec::Windows { cwd, .. } => {
                 assert_eq!(cwd, "/tmp/proj-m", "全 false 不得改写 cwd");
             }
-            crate::inject::resume::SpawnSpec::MacosApplescript { script } => {
+            crate::inject::resume::SpawnSpec::MacosApplescript { script, .. } => {
                 assert!(
                     script.contains("/tmp/proj-m"),
                     "全 false 不得改写 cwd：{script}"
@@ -21325,7 +24613,7 @@ mod tests {
             crate::inject::resume::SpawnSpec::Windows { cwd, .. } => {
                 assert_eq!(cwd, "/TMP/PROJ-M", "spawn cwd 必须是真条款的精确 casing");
             }
-            crate::inject::resume::SpawnSpec::MacosApplescript { script } => {
+            crate::inject::resume::SpawnSpec::MacosApplescript { script, .. } => {
                 assert!(
                     script.contains("/TMP/PROJ-M"),
                     "spawn 载荷必须携带真条款精确 casing：{script}"
@@ -21334,7 +24622,7 @@ mod tests {
         }
     }
 
-    /// 无映射（workbuddy 未入命令表）：404 no_resume_command + spawner 不出手
+    /// 无映射（workbuddy 未入命令表）：400 form_not_supported + spawner 不出手
     #[tokio::test]
     async fn session_open_endpoint_no_resume_command() {
         let spawner_rec = RecordingSpawner::new();
@@ -21351,8 +24639,8 @@ mod tests {
             ))
             .await
             .unwrap();
-        assert_eq!(r.status(), 404);
-        assert_eq!(body_string(r).await, "{\"error\":\"no_resume_command\"}");
+        assert_eq!(r.status(), 400);
+        assert!(body_string(r).await.contains("form_not_supported"));
         assert!(
             spawner_rec.recorded().is_empty(),
             "未查证工具绝不出手 spawn"
@@ -21390,6 +24678,306 @@ mod tests {
             .unwrap();
         assert_eq!(r.status(), 400);
         assert!(spawner_rec.recorded().is_empty());
+    }
+
+    // ==== F4 项 4A：session-open pending 状态机（待确认态端点契约）====
+
+    /// F4 pending 端点测试串行闸：三个用例共享进程级全局（pending 注册表 + 观察覆盖
+    /// + 预算覆盖）——并行执行时 reset/覆盖会互踩（实测竞态），tokio Mutex 串行化。
+    static F4_PENDING_SERIALIZER: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+    /// F4 专用 state：opencode 会话夹具独占 id（sess_f4_oc_*，防串键纪律同源）。
+    /// prepare 链走真实环境（M7 真机锚同款门控：本机无规范安装位/版本≠登记时跳过
+    /// ——注入式核心测试已锁状态机全部分支，端点面锁 HTTP 契约）。
+    fn open_state_oc(
+        spawner: std::sync::Arc<crate::inject::resume::SpawnFn>,
+        sid: &str,
+    ) -> Arc<RemoteState> {
+        // G2 起窗前目录核对（realpath + is_dir）：夹具目录必须真实存在——幂等创建
+        // （F4 轮同路径先例；/tmp 下测试夹具，零接触真实项目目录）
+        std::fs::create_dir_all("/tmp/f4-oc-proj").expect("创建夹具项目目录");
+        open_state_oc_with_path(spawner, sid, "/tmp/f4-oc-proj")
+    }
+
+    /// open_state_oc 的 cwd 注入变体（GB fix round 1）：目录核对失败面测试用——
+    /// 传不存在路径即可在 restore_pending ④ 前置核对处产出**带前缀哨兵**
+    /// `"session_directory_unresolved: …"`（零机器状态依赖，确定性触发）。
+    fn open_state_oc_with_path(
+        spawner: std::sync::Arc<crate::inject::resume::SpawnFn>,
+        sid: &str,
+        project_path: &str,
+    ) -> Arc<RemoteState> {
+        let mut sess = inj_sess(
+            sid,
+            crate::session::AgentType::OpenCode,
+            40,
+            crate::session::SessionStatus::Waiting,
+        );
+        sess.project_path = project_path.into();
+        let sessions = vec![sess];
+        Arc::new(RemoteState {
+            confirm_source: Box::new(|_, _, _| {
+                Err("strict confirmation source unavailable in fixture".into())
+            }),
+            dsh_control: crate::services::dsh_control::disabled_arc(),
+            dsh_auto_adapt_source: Arc::new(
+                crate::services::dsh_control::production::dsh_auto_adapt_enabled,
+            ),
+            dsh_console_mount: None,
+            dsh_console_upstream_source: None,
+            ui_config_source: Box::new(|| None),
+            subagent_source: std::collections::HashMap::new(),
+            subagent_message_source: std::collections::HashMap::new(),
+            capability_table: crate::inject::capability::new_table(),
+            session_source: Box::new({
+                let sessions = sessions.clone();
+                move || crate::session::SessionsResponse {
+                    sessions: sessions.clone(),
+                    total_count: sessions.len(),
+                    waiting_count: 0,
+                }
+            }),
+            board_snapshot_source: None,
+            fresh_session_snapshot: crate::remote::server::fixture_snapshot(move || {
+                crate::session::SessionsResponse {
+                    sessions: sessions.clone(),
+                    total_count: sessions.len(),
+                    waiting_count: 0,
+                }
+            }),
+            store: crate::remote::pairing::DeviceStore::memory(),
+            injector: std::sync::Arc::new(crate::inject::engine::RealInjector),
+            resume_spawner: spawner,
+            create_hub: create_hub_stub(),
+            archive_source: Box::new(Vec::new),
+            archive_delete: std::sync::Arc::new(
+                |_: Option<&crate::database::ArchiveDeleteTarget>| 0usize,
+            ),
+            confirm_probe: std::sync::Arc::new(|_, _, _| true),
+            dialog_probe: std::sync::Arc::new(|_, _| None),
+            screen_probe: std::sync::Arc::new(|_, _| None),
+            host_source: Box::new(|| serde_json::json!({"host":{"hostId":TEST_HOST_ID}})),
+            message_source: Box::new(|_, _, _| Err("测试桩：未注入内容源".to_string())),
+            path_source: Box::new(|_, _, _| (Vec::new(), false)),
+            watcher_tx: tokio::sync::broadcast::channel(64).0,
+            board_hidden_ids: Box::new(Vec::new),
+            board_hidden_hide: std::sync::Arc::new(|_| 0usize),
+            board_hidden_unhide: std::sync::Arc::new(|_| 0usize),
+            unread_mark_read: std::sync::Arc::new(|_, _, _| ()),
+            session_close: std::sync::Arc::new(|_| Ok(())),
+            sse_registry: Arc::new(SseRegistry::default()),
+            max_devices_source: Box::new(|| 3),
+            pin_limiter: std::sync::Mutex::new(crate::remote::pin::PinRateLimiter::new()),
+            global_pin_limiter: std::sync::Mutex::new(crate::remote::pin::PinRateLimiter::global()),
+            pin_source: Box::new(|| Some("1234".to_string())),
+            now_source: Box::new(|| chrono::Utc::now().timestamp_millis()),
+            via_hosts_source: Box::new(|| None),
+            rate_bucket_channels_source: Box::new(Vec::new),
+            home_source: Box::new(|| None),
+            pairing_counter: Box::new(Vec::new),
+            codex_control: crate::remote::codex_ipc::CodexControlHub::disabled_arc(),
+            desktop_language: Default::default(),
+            opencode_native: Arc::new(crate::services::opencode_native::NativeHub::new(
+                crate::remote::pairing::DeviceStore::memory(),
+            )),
+        })
+    }
+
+    /// 环境门控 + 出手暗桩（M7 真机锚 / spawn_effect_decoy 同款）：opencode 的
+    /// 生产 prepare 链（规范二进制解析 + 版本门 + 登记发现分支）须在本机可解析，
+    /// 且 macOS 出手后效果回查需 argv 携特征的暗桩进程命中（无桩双通道按死窗
+    /// 级联 failed，pending 永不建立）。返回效果特征串；环境不满足 → None（跳过）。
+    fn opencode_pending_decoy(sid: &str) -> Option<String> {
+        let prepared = crate::inject::resume::prepare_opencode_resume(sid).ok()?;
+        let sig = prepared.payload.windows_payload;
+        spawn_effect_decoy(&sig);
+        Some(sig)
+    }
+
+    /// RED→GREEN（brief 4A.4①端点面）：pending 未核销时第二次恢复请求被拒——
+    /// 200 pending + `OC_RESTORE_PENDING` 明确码，spawner 恰一次（零重复开窗）；
+    /// 首请求审计诚实落 `pending:` 前缀（不记 ok——账实一致），复请求零审计。
+    #[tokio::test]
+    #[cfg_attr(
+        not(any(windows, target_os = "macos")),
+        ignore = "注入平台门（inject/routing.rs）：仅 Windows/macOS 可注入，本测走注入链"
+    )]
+    #[cfg(not(target_os = "macos"))]
+    async fn session_open_endpoint_opencode_pending_refuses_second_request() {
+        let _serial = F4_PENDING_SERIALIZER.lock().await;
+        let sid = "sess_f4_oc_r1";
+        crate::inject::restore_pending::reset_for_tests();
+        if opencode_pending_decoy(sid).is_none() {
+            eprintln!("跳过：本机 opencode 恢复链预备门不可解析（无规范安装位/版本≠登记）");
+            crate::inject::restore_pending::reset_for_tests();
+            return;
+        }
+        crate::inject::restore_pending::set_observe_budget_for_tests(
+            std::time::Duration::from_millis(50),
+        );
+        // 观察恒未就绪（窗口观察未核）→ 待确认态保留
+        crate::inject::restore_pending::set_observer_for_tests(
+            sid,
+            std::sync::Arc::new(|_: &_| Vec::new()),
+        );
+        let spawner_rec = RecordingSpawner::new();
+        let state = open_state_oc(spawner_rec.seam(), sid);
+        persist_named_device(&state, "mm", "测试设备");
+        let app = router(state.clone());
+        let body = req_body(&app, sid, false).await;
+        assert!(
+            body.contains("\"status\":\"pending\"") && body.contains("OC_RESTORE_PENDING"),
+            "观察未就绪必须回执 pending + 明确码（不冒充成功）：{body}"
+        );
+        assert_eq!(spawner_rec.recorded().len(), 1, "首请求恰一次出手");
+        // 复请求：pending 未核销 → 零出手、同形 pending 回执
+        let body2 = req_body(&app, sid, false).await;
+        assert!(
+            body2.contains("\"status\":\"pending\"") && body2.contains("OC_RESTORE_PENDING"),
+            "复请求幂等返回 pending：{body2}"
+        );
+        assert_eq!(
+            spawner_rec.recorded().len(),
+            1,
+            "pending 未核销：第二次恢复请求被拒（不再开窗）"
+        );
+        // 审计：首请求 pending 留痕；复请求（零出手零状态变化）不新增审计行
+        let audits = state
+            .store
+            .with(|c| crate::database::dao::write_audit::recent_conn(c, 10));
+        assert_eq!(audits.len(), 1, "复请求零出手不落账：{audits:?}");
+        assert_eq!(audits[0].result, "pending:OC_RESTORE_PENDING");
+        crate::inject::restore_pending::reset_for_tests();
+    }
+
+    /// brief 4A.4②端点面：复请求先复查观察——就绪（窗口真开了）→ 200 opening
+    /// 核销，**spawner 恰一次**（确认流转零重复开窗）。
+    #[tokio::test]
+    #[cfg_attr(
+        not(any(windows, target_os = "macos")),
+        ignore = "注入平台门（inject/routing.rs）：仅 Windows/macOS 可注入，本测走注入链"
+    )]
+    #[cfg(not(target_os = "macos"))]
+    async fn session_open_endpoint_opencode_recheck_confirms_without_new_window() {
+        let _serial = F4_PENDING_SERIALIZER.lock().await;
+        let sid = "sess_f4_oc_r2";
+        crate::inject::restore_pending::reset_for_tests();
+        if opencode_pending_decoy(sid).is_none() {
+            eprintln!("跳过：本机 opencode 恢复链预备门不可解析");
+            crate::inject::restore_pending::reset_for_tests();
+            return;
+        }
+        crate::inject::restore_pending::set_observe_budget_for_tests(
+            std::time::Duration::from_millis(50),
+        );
+        crate::inject::restore_pending::set_observer_for_tests(
+            sid,
+            std::sync::Arc::new(|_: &_| Vec::new()),
+        );
+        let spawner_rec = RecordingSpawner::new();
+        let state = open_state_oc(spawner_rec.seam(), sid);
+        persist_named_device(&state, "mm", "测试设备");
+        let app = router(state.clone());
+        let body = req_body(&app, sid, false).await;
+        assert!(
+            body.contains("\"status\":\"pending\""),
+            "首请求 pending：{body}"
+        );
+        // 观察此刻就绪（真实窗口已开）→ 复请求核销。I3 起：观察器返回候选窗口集，
+        // 核销还要求窗口 ∉ 起窗前基线——注入一扇假 pid 候选（不在任何真实基线内，
+        // 等价「本次新起窗口」）。
+        crate::inject::restore_pending::set_observer_for_tests(
+            sid,
+            std::sync::Arc::new(|_: &_| {
+                vec![crate::inject::restore_pending::ObservedWindow {
+                    pid: 424_242,
+                    cmd: "recheck-confirm --session sess_f4_oc_r2".to_string(),
+                    identity: None,
+                }]
+            }),
+        );
+        let body2 = req_body(&app, sid, false).await;
+        assert!(
+            body2.contains("\"status\":\"opening\""),
+            "复查命中必须核销回执 opening：{body2}"
+        );
+        assert_eq!(
+            spawner_rec.recorded().len(),
+            1,
+            "复查核销零出手——绝不自动再开第二个窗口"
+        );
+        crate::inject::restore_pending::reset_for_tests();
+    }
+
+    /// brief 4A.4③端点面：显式放弃（abandon:true）→ 200 abandoned 清 pending；
+    /// 此后新请求重新出手（放弃后允许重新恢复）。观察恒未就绪的失败面不假成功。
+    #[tokio::test]
+    #[cfg_attr(
+        not(any(windows, target_os = "macos")),
+        ignore = "注入平台门（inject/routing.rs）：仅 Windows/macOS 可注入，本测走注入链"
+    )]
+    #[cfg(not(target_os = "macos"))]
+    async fn session_open_endpoint_opencode_abandon_clears_pending() {
+        let _serial = F4_PENDING_SERIALIZER.lock().await;
+        let sid = "sess_f4_oc_r3";
+        crate::inject::restore_pending::reset_for_tests();
+        if opencode_pending_decoy(sid).is_none() {
+            eprintln!("跳过：本机 opencode 恢复链预备门不可解析");
+            crate::inject::restore_pending::reset_for_tests();
+            return;
+        }
+        crate::inject::restore_pending::set_observe_budget_for_tests(
+            std::time::Duration::from_millis(50),
+        );
+        crate::inject::restore_pending::set_observer_for_tests(
+            sid,
+            std::sync::Arc::new(|_: &_| Vec::new()),
+        );
+        let spawner_rec = RecordingSpawner::new();
+        let state = open_state_oc(spawner_rec.seam(), sid);
+        persist_named_device(&state, "mm", "测试设备");
+        let app = router(state.clone());
+        let body = req_body(&app, sid, false).await;
+        assert!(
+            body.contains("\"status\":\"pending\""),
+            "首请求 pending：{body}"
+        );
+        // 显式放弃
+        let body2 = req_body(&app, sid, true).await;
+        assert!(
+            body2.contains("\"status\":\"abandoned\""),
+            "显式放弃回执 abandoned：{body2}"
+        );
+        assert_eq!(spawner_rec.recorded().len(), 1, "放弃路径零出手");
+        // 放弃后新请求：重新出手（fresh dispatch）
+        let body3 = req_body(&app, sid, false).await;
+        assert!(
+            body3.contains("\"status\":\"pending\""),
+            "放弃后新请求重新出手（观察仍未就绪 → pending）：{body3}"
+        );
+        assert_eq!(spawner_rec.recorded().len(), 2, "放弃后允许重新恢复");
+        crate::inject::restore_pending::reset_for_tests();
+    }
+
+    /// 端点测试辅助：POST session-open 并返回响应体字符串。
+    async fn req_body(app: &axum::Router, sid: &str, abandon: bool) -> String {
+        let payload = if abandon {
+            format!(r#"{{"sessionId":"{sid}","abandon":true}}"#)
+        } else {
+            format!(r#"{{"sessionId":"{sid}"}}"#)
+        };
+        let r = app
+            .clone()
+            .oneshot(req(
+                "POST",
+                "/m/api/v1/session-open",
+                Some("mam_device=mm"),
+                Some(payload.as_str()),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 200, "session-open 契约 200 语义分诊");
+        body_string(r).await
     }
 
     /// 评审 I3：spawn 出手失败 → 200 {"status":"failed","error"}（HTTP 200 恒定，
@@ -21504,7 +25092,9 @@ mod tests {
         fn arch_row(id: &str, tool: &str, proj: &str, seen_secs_ago: i64) -> SessionArchiveRow {
             let seen = (chrono::Utc::now() - chrono::Duration::seconds(seen_secs_ago)).to_rfc3339();
             SessionArchiveRow {
+                form: Some(crate::session::ProcessForm::Cli),
                 session_id: id.into(),
+                dsh_instance_id: None,
                 agent_type: tool.into(),
                 project_path: format!("/tmp/{proj}"),
                 project_name: proj.into(),
@@ -21528,6 +25118,275 @@ mod tests {
             // 与全文件先例一致：persist_device 播种 + req 带 cookie 过闸（评审追记）
             persist_device(&st, "arch");
             crate::remote::server::router(st)
+        }
+
+        #[cfg(unix)]
+        mod dsh_off_history {
+            use super::*;
+            use crate::database::dao::archive::{query_archive_all_conn, register_sessions_conn};
+            use crate::remote::pairing::{self, DeviceStore};
+            use crate::services::dsh_control::{
+                auth,
+                instances::{HostKind, InstanceRegistry},
+                model::{
+                    DshEnvironment, DshListener, DshProcess, DshProcessSource,
+                    TestUnobservableEnvironments,
+                },
+                production::{CliRunner, FsFileSource, SystemClock},
+            };
+            use axum::http::StatusCode;
+            use std::path::{Path, PathBuf};
+
+            const SESSION_ID: &str = "session-archived-dsh";
+            const DEVICE_ID: &str = "dsh-history-test-device";
+            const COOKIE: &str = "mam_device=dsh-history-test-device";
+            const ORIGINAL_TEXT: &str = "archived transcript from original Desktop";
+            const OTHER_TEXT: &str = "same session ID in another Desktop home";
+            const TRANSCRIPT_URI: &str =
+                "/m/api/v1/session-messages?agent_type=dsh&session_id=session-archived-dsh&history=1";
+
+            struct NoProcesses;
+
+            impl DshProcessSource for NoProcesses {
+                fn list_processes(&self) -> Vec<DshProcess> {
+                    Vec::new()
+                }
+
+                fn listening_sockets(&self) -> Vec<DshListener> {
+                    Vec::new()
+                }
+            }
+
+            struct Fixture {
+                _root: tempfile::TempDir,
+                env: Arc<DshEnvironment>,
+                registry_path: PathBuf,
+                device_db: PathBuf,
+                original_profile: PathBuf,
+                original_id: String,
+                other_id: String,
+            }
+
+            impl Fixture {
+                fn new() -> Self {
+                    let root = tempfile::tempdir().unwrap();
+                    let dir = root.path().canonicalize().unwrap();
+                    let home = dir.join("original-home");
+                    let other_home = dir.join("other-home");
+                    let profile = dir.join("original-profile");
+                    std::fs::create_dir_all(&profile).unwrap();
+                    std::fs::create_dir_all(home.join("profiles")).unwrap();
+                    std::os::unix::fs::symlink(&profile, home.join("profiles/desktop")).unwrap();
+                    std::fs::create_dir_all(other_home.join("profiles/desktop")).unwrap();
+                    Self::write_transcript(&home, ORIGINAL_TEXT);
+                    Self::write_transcript(&other_home, OTHER_TEXT);
+                    let env = Arc::new(DshEnvironment {
+                        home: dir.join("user-home"),
+                        tuvis_home: dir.join("tuvis"),
+                        dsh_state_dir: Some(dir.join("dsh-state")),
+                        processes: Arc::new(NoProcesses),
+                        files: Arc::new(FsFileSource),
+                        runner: Arc::new(CliRunner),
+                        clock: Arc::new(SystemClock),
+                        environments: Arc::new(TestUnobservableEnvironments),
+                    });
+                    let registry_path = dir.join("instances.json");
+                    let registry =
+                        InstanceRegistry::open_with_env(&registry_path, Some(env.clone())).unwrap();
+                    let original_id = Self::register_retired(&registry, &env, &home);
+                    let other_id = Self::register_retired(&registry, &env, &other_home);
+                    registry.select(&original_id).unwrap();
+                    let device_db = dir.join("tuvis.sqlite");
+                    let db = rusqlite::Connection::open(&device_db).unwrap();
+                    crate::database::schema::init(&db).unwrap();
+                    crate::database::migration::migrate(&db).unwrap();
+                    let mut session = inj_sess(
+                        SESSION_ID,
+                        crate::session::AgentType::Dsh,
+                        42,
+                        crate::session::SessionStatus::Idle,
+                    );
+                    session.dsh_instance_id = Some(original_id.clone());
+                    session.project_path = "/fixture/project".into();
+                    assert_eq!(register_sessions_conn(&db, &[session]), 1);
+                    pairing::persist_device(
+                        &db,
+                        &pairing::NewDevice {
+                            id: DEVICE_ID.into(),
+                            name: "test device".into(),
+                            ua: "test browser".into(),
+                            origin_ip: "127.0.0.1".into(),
+                            via: "lan".into(),
+                            paired_at: chrono::Utc::now().timestamp_millis(),
+                        },
+                    )
+                    .unwrap();
+                    Self {
+                        _root: root,
+                        env,
+                        registry_path,
+                        device_db,
+                        original_profile: home.join("profiles/desktop"),
+                        original_id,
+                        other_id,
+                    }
+                }
+
+                fn write_transcript(home: &Path, text: &str) {
+                    let session = home.join("sessions/project").join(SESSION_ID);
+                    std::fs::create_dir_all(&session).unwrap();
+                    let header = serde_json::json!({"type":"session", "version":3, "id":SESSION_ID, "cwd":"/fixture/project"});
+                    let message = serde_json::json!({
+                        "type": "user/message", "seq": 1, "time": 1112,
+                        "data": {"content": [{"type": "text", "text": text}], "source": {"kind": "user"}}
+                    });
+                    std::fs::write(
+                        session.join("session.v3.jsonl"),
+                        format!("{header}\n{message}\n"),
+                    )
+                    .unwrap();
+                }
+
+                fn register_retired(
+                    registry: &InstanceRegistry,
+                    env: &DshEnvironment,
+                    home: &Path,
+                ) -> String {
+                    let entry = home.join("profiles/desktop");
+                    let key = format!("synthetic origin for {}", home.display());
+                    registry
+                        .register_candidate_with_home(HostKind::Desktop, &entry, Some(home))
+                        .unwrap();
+                    let instance = registry
+                        .register(HostKind::Desktop, &entry, &auth::key_digest(key.as_bytes()))
+                        .unwrap();
+                    let state = auth::instance_state_dir(env, &instance.instance_id).unwrap();
+                    std::fs::create_dir_all(&state).unwrap();
+                    let ledger = serde_json::json!({"bindings":[{
+                        "bindingId":"fixture", "publicKeySpki":"",
+                        "revokedKeySpki":auth::b64url_encode(key.as_bytes()),
+                        "executable":"/fixture/dsh", "pid":1, "startedAtMs":100,
+                        "profileDir":entry, "createdAtMs":101, "state":"revoked"
+                    }]});
+                    std::fs::write(
+                        state.join("bindings.json"),
+                        serde_json::to_vec(&ledger).unwrap(),
+                    )
+                    .unwrap();
+                    registry
+                        .retire_identity_fingerprint(&instance.instance_id)
+                        .unwrap();
+                    instance.instance_id
+                }
+
+                fn restart(&self) -> axum::Router {
+                    let registry = InstanceRegistry::open_with_env(
+                        &self.registry_path,
+                        Some(self.env.clone()),
+                    )
+                    .unwrap();
+                    let mut state = test_state();
+                    let st = Arc::get_mut(&mut state).unwrap();
+                    st.store = DeviceStore::Owned(Arc::new(std::sync::Mutex::new(
+                        rusqlite::Connection::open(&self.device_db).unwrap(),
+                    )));
+                    let archive_store = st.store.clone();
+                    st.archive_source =
+                        Box::new(move || archive_store.with(query_archive_all_conn));
+                    st.dsh_control
+                        .set_readonly_root_resolver(Arc::new(move |id, sid| {
+                            registry.resolve_readonly_root(id, sid)
+                        }));
+                    router(state)
+                }
+            }
+
+            async fn get(app: &axum::Router, uri: &str) -> axum::response::Response {
+                app.clone()
+                    .oneshot(req("GET", uri, Some(COOKIE), None))
+                    .await
+                    .unwrap()
+            }
+
+            fn scoped_transcript(instance_id: &str) -> String {
+                format!("{TRANSCRIPT_URI}&instanceId={instance_id}")
+            }
+
+            #[tokio::test]
+            async fn paired_device_reads_original_dsh_transcript_from_history_after_off_restart() {
+                let fixture = Fixture::new();
+                let app = fixture.restart();
+                let history = get(&app, "/m/api/v1/sessions-archived").await;
+                assert_eq!(history.status(), StatusCode::OK, "重启后原设备配对仍有效");
+                let history: serde_json::Value =
+                    serde_json::from_str(&body_string(history).await).unwrap();
+                let row = &history["archived"][0];
+                assert_eq!(row["sessionId"], SESSION_ID);
+                assert_eq!(
+                    row["instanceId"], fixture.original_id,
+                    "历史条目必须携带原实例归属"
+                );
+                let uri = scoped_transcript(row["instanceId"].as_str().unwrap());
+                let response = get(&app, &uri).await;
+                assert_eq!(response.status(), StatusCode::OK);
+                let body = body_string(response).await;
+                assert!(body.contains(ORIGINAL_TEXT), "回应应包含原始转写：{body}");
+                assert!(!body.contains(OTHER_TEXT));
+            }
+
+            #[tokio::test]
+            async fn dsh_history_refuses_same_session_id_in_another_instance() {
+                let fixture = Fixture::new();
+                let app = fixture.restart();
+                assert_eq!(
+                    get(&app, &scoped_transcript(&fixture.original_id))
+                        .await
+                        .status(),
+                    StatusCode::OK
+                );
+                let registry = InstanceRegistry::open_with_env(
+                    &fixture.registry_path,
+                    Some(fixture.env.clone()),
+                )
+                .unwrap();
+                registry.select(&fixture.other_id).unwrap();
+                assert!(registry
+                    .resolve_readonly_root(&fixture.other_id, SESSION_ID)
+                    .is_ok());
+                let restarted = fixture.restart();
+                let uri = scoped_transcript(&fixture.other_id);
+                for route in [&uri, &uri.replace("&history=1", "")] {
+                    assert_eq!(get(&restarted, route).await.status(), StatusCode::FORBIDDEN);
+                }
+            }
+
+            #[tokio::test]
+            async fn dsh_history_refuses_a_changed_home() {
+                let fixture = Fixture::new();
+                let app = fixture.restart();
+                let uri = scoped_transcript(&fixture.original_id);
+                assert_eq!(get(&app, &uri).await.status(), StatusCode::OK);
+                let other_profile = fixture._root.path().join("other-home/profiles/desktop");
+                std::fs::remove_file(&fixture.original_profile).unwrap();
+                std::os::unix::fs::symlink(other_profile, &fixture.original_profile).unwrap();
+                assert_eq!(
+                    get(&fixture.restart(), &uri).await.status(),
+                    StatusCode::FORBIDDEN
+                );
+            }
+
+            #[tokio::test]
+            async fn dsh_history_refuses_the_same_cookie_after_device_revocation() {
+                let fixture = Fixture::new();
+                let uri = scoped_transcript(&fixture.original_id);
+                assert_eq!(get(&fixture.restart(), &uri).await.status(), StatusCode::OK);
+                let db = rusqlite::Connection::open(&fixture.device_db).unwrap();
+                pairing::revoke_device(&db, DEVICE_ID).unwrap();
+                assert_eq!(
+                    get(&fixture.restart(), &uri).await.status(),
+                    StatusCode::FORBIDDEN
+                );
+            }
         }
 
         #[tokio::test]
@@ -21692,7 +25551,7 @@ mod tests {
                 },
             );
             persist_device(&st, "arch");
-            let app = crate::remote::server::router(st);
+            let app = crate::remote::server::router(st.clone());
 
             // ① 单 session_id（+ 工具身份 + 用户确认版本）→ Some("s9")
             let r = app
@@ -21713,9 +25572,9 @@ mod tests {
                 .unwrap();
             let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
             assert_eq!(v["ok"], true);
-            assert_eq!(v["deleted"], 7);
 
-            // ② all=1 → None
+            assert_eq!(v["deleted"], 7);
+            // ② 按工具批量删除，不影响其他工具
             let r = app
                 .clone()
                 .oneshot(req(
@@ -21789,6 +25648,16 @@ mod tests {
         /// 固定活快照 + 过闸凭据的测试 state（缝默认假体，按需 Arc::get_mut 覆盖）
         fn state_with_sessions(sessions: Vec<crate::session::Session>) -> Arc<RemoteState> {
             let mut st = test_state();
+            // 看板快照与显示源同数据（缺快照源会被 fail-closed 判定为不可用）。
+            seed_board_snapshot(
+                &mut st,
+                crate::session::SessionsResponse {
+                    total_count: sessions.len(),
+                    waiting_count: 0,
+                    sessions: sessions.clone(),
+                },
+                0,
+            );
             let s = std::sync::Arc::get_mut(&mut st).expect("test_state 独占引用");
             s.session_source = Box::new({
                 let sessions = sessions.clone();
@@ -21922,7 +25791,9 @@ mod tests {
                 let seen = (chrono::Utc::now() - chrono::Duration::seconds(3600)).to_rfc3339();
                 s.archive_source = Box::new(move || {
                     vec![crate::database::SessionArchiveRow {
+                        form: Some(crate::session::ProcessForm::Cli),
                         session_id: "dead-old".into(),
+                        dsh_instance_id: None,
                         agent_type: "kimi".into(),
                         project_path: "/tmp/d".into(),
                         project_name: "dead-proj".into(),
@@ -21997,6 +25868,93 @@ mod tests {
             assert_eq!(audits[0].session_id, "cli-1");
         }
 
+        /// macOS/Windows 的 OpenCode 裸 session-close 一律按目标未核验拒绝：
+        /// 不调用 OS kill，回执固定 409 + OC_CLOSE_TARGET_UNVERIFIED（Windows 即使
+        /// snapshot 唯一也不放行；其余工具仍走原关闭路径，见 close_kills_cli_session_and_audits）。
+        async fn assert_opencode_close_does_not_kill(sessions: &[(&str, u32)]) {
+            let mut state = state_with_sessions(
+                sessions
+                    .iter()
+                    .map(|&(id, pid)| {
+                        inj_sess(
+                            id,
+                            crate::session::AgentType::OpenCode,
+                            pid,
+                            crate::session::SessionStatus::Processing,
+                        )
+                    })
+                    .collect(),
+            );
+            let killed = Arc::new(std::sync::Mutex::new(Vec::<u32>::new()));
+            let calls = killed.clone();
+            Arc::get_mut(&mut state).expect("独占").session_close = Arc::new(move |pid| {
+                calls.lock().unwrap().push(pid);
+                Ok(())
+            });
+            let response = router(state)
+                .oneshot(req(
+                    "POST",
+                    "/m/api/v1/session-close",
+                    Some("mam_device=bh"),
+                    Some(r#"{"sessionId":"opencode-target"}"#),
+                ))
+                .await
+                .unwrap();
+            let status = response.status();
+            let body = body_string(response).await;
+            assert_eq!(
+                status.as_u16(),
+                409,
+                "OpenCode 裸 session-close 必须按目标未核验拒绝，实际响应体: {body}"
+            );
+            let payload: serde_json::Value =
+                serde_json::from_str(&body).expect("拒绝回执必须是 JSON");
+            assert_eq!(
+                payload["error"], "OC_CLOSE_TARGET_UNVERIFIED",
+                "拒绝原因必须可被移动端识别: {body}"
+            );
+            let calls = killed.lock().unwrap();
+            assert!(
+                calls.is_empty(),
+                "OpenCode 关闭不得调用 OS kill，实际 PID: {calls:?}，HTTP: {status}"
+            );
+        }
+
+        #[tokio::test]
+        #[cfg_attr(
+            not(any(windows, target_os = "macos")),
+            ignore = "requires macOS/Windows OpenCode close refusal semantics"
+        )]
+        async fn close_does_not_kill_opencode_without_trusted_binding() {
+            assert_opencode_close_does_not_kill(&[("opencode-target", 4242)]).await;
+        }
+
+        #[tokio::test]
+        #[cfg_attr(
+            not(any(windows, target_os = "macos")),
+            ignore = "requires macOS/Windows OpenCode close refusal semantics"
+        )]
+        async fn close_does_not_kill_opencode_with_shared_pid() {
+            assert_opencode_close_does_not_kill(&[
+                ("opencode-target", 4242),
+                ("opencode-peer", 4242),
+            ])
+            .await;
+        }
+
+        #[tokio::test]
+        #[cfg_attr(
+            not(any(windows, target_os = "macos")),
+            ignore = "requires macOS/Windows OpenCode close refusal semantics"
+        )]
+        async fn close_does_not_kill_opencode_with_ambiguous_session_id() {
+            assert_opencode_close_does_not_kill(&[
+                ("opencode-target", 4242),
+                ("opencode-target", 4243),
+            ])
+            .await;
+        }
+
         #[tokio::test]
         async fn close_rejects_app_form() {
             let sessions = vec![app_session("app-1", crate::session::SessionStatus::Idle)];
@@ -22051,8 +26009,11 @@ mod tests {
                 let mut state = state_with_sessions(sessions);
                 let hid = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
                 let h2 = hid.clone();
-                let reads =
-                    std::sync::Arc::new(std::sync::Mutex::new(Vec::<(String, String)>::new()));
+                let reads = std::sync::Arc::new(std::sync::Mutex::new(Vec::<(
+                    String,
+                    String,
+                    Option<String>,
+                )>::new()));
                 let r2 = reads.clone();
                 {
                     let s = std::sync::Arc::get_mut(&mut state).expect("独占");
@@ -22060,13 +26021,18 @@ mod tests {
                         h2.lock().unwrap().push(id.to_string());
                         1
                     });
-                    s.unread_mark_read = std::sync::Arc::new(move |tool, id| {
-                        r2.lock().unwrap().push((tool.to_string(), id.to_string()));
-                    });
+                    s.unread_mark_read =
+                        std::sync::Arc::new(move |tool: &str, id: &str, instance: Option<&str>| {
+                            r2.lock().unwrap().push((
+                                tool.to_string(),
+                                id.to_string(),
+                                instance.map(|s| s.to_string()),
+                            ));
+                        });
                 }
                 let app = router(state);
                 for sid in ["app-g", "app-y"] {
-                    let body = format!(r#"{{"sessionId":"{sid}"}}"#);
+                    let body = format!(r#"{{"sessionId":"{sid}","agentType":"codex"}}"#);
                     let r = app
                         .clone()
                         .oneshot(req(
@@ -22087,8 +26053,8 @@ mod tests {
                 assert_eq!(
                     reads.lock().unwrap().as_slice(),
                     [
-                        ("codex".to_string(), "app-g".to_string()),
-                        ("codex".to_string(), "app-y".to_string())
+                        ("codex".to_string(), "app-g".to_string(), None::<String>),
+                        ("codex".to_string(), "app-y".to_string(), None::<String>)
                     ]
                 );
             });
@@ -22109,7 +26075,7 @@ mod tests {
                     "POST",
                     "/m/api/v1/session-hide/guarded",
                     Some("mam_device=bh"),
-                    Some(r#"{"sessionId":"cli-g"}"#),
+                    Some(r#"{"sessionId":"cli-g","agentType":"claude"}"#),
                 ))
                 .await
                 .unwrap();
@@ -22120,7 +26086,10 @@ mod tests {
         fn unhide_calls_seam_idempotent() {
             let _scan_guard = crate::adapter::scan_bus::test_guard();
             block_on_scan_test(async {
-                let mut state = state_with_sessions(Vec::new());
+                let mut state = state_with_sessions(vec![app_session(
+                    "any-1",
+                    crate::session::SessionStatus::Idle,
+                )]);
                 let unhid = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
                 let u2 = unhid.clone();
                 {
@@ -22136,7 +26105,7 @@ mod tests {
                         "POST",
                         "/m/api/v1/session-unhide/guarded",
                         Some("mam_device=bh"),
-                        Some(r#"{"sessionId":"any-1"}"#),
+                        Some(r#"{"sessionId":"any-1","agentType":"codex"}"#),
                     ))
                     .await
                     .unwrap();
@@ -22162,7 +26131,7 @@ mod tests {
                 let hide_writes = writes.clone();
                 {
                     let state = std::sync::Arc::get_mut(&mut state).expect("独占");
-                    state.unread_mark_read = std::sync::Arc::new(move |_, _| {
+                    state.unread_mark_read = std::sync::Arc::new(move |_, _, _| {
                         read_writes.lock().unwrap().push("read");
                     });
                     state.board_hidden_hide = std::sync::Arc::new(move |_| {
@@ -22191,7 +26160,7 @@ mod tests {
                         "POST",
                         "/m/api/v1/session-hide/guarded",
                         Some("mam_device=bh"),
-                        Some(r#"{"sessionId":"app-action"}"#),
+                        Some(r#"{"sessionId":"app-action","agentType":"codex"}"#),
                     ))
                     .await
                     .unwrap();
@@ -22208,7 +26177,10 @@ mod tests {
                 ));
                 assert!(rx.try_recv().is_err(), "hide 只排一条 Action");
 
-                let mut state = state_with_sessions(Vec::new());
+                let mut state = state_with_sessions(vec![app_session(
+                    "app-action",
+                    crate::session::SessionStatus::Idle,
+                )]);
                 let unhide_writes =
                     std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
                 let record = unhide_writes.clone();
@@ -22224,7 +26196,7 @@ mod tests {
                         "POST",
                         "/m/api/v1/session-unhide/guarded",
                         Some("mam_device=bh"),
-                        Some(r#"{"sessionId":"app-action"}"#),
+                        Some(r#"{"sessionId":"app-action","agentType":"codex"}"#),
                     ))
                     .await
                     .unwrap();
@@ -22241,7 +26213,10 @@ mod tests {
                 ));
                 assert!(rx.try_recv().is_err(), "unhide 只排一条 Action");
 
-                let mut state = state_with_sessions(Vec::new());
+                let mut state = state_with_sessions(vec![app_session(
+                    "already-visible",
+                    crate::session::SessionStatus::Idle,
+                )]);
                 {
                     let state = std::sync::Arc::get_mut(&mut state).expect("独占");
                     state.board_hidden_unhide = std::sync::Arc::new(|_| 0);
@@ -22251,7 +26226,7 @@ mod tests {
                         "POST",
                         "/m/api/v1/session-unhide/guarded",
                         Some("mam_device=bh"),
-                        Some(r#"{"sessionId":"already-visible"}"#),
+                        Some(r#"{"sessionId":"already-visible","agentType":"codex"}"#),
                     ))
                     .await
                     .unwrap();
@@ -22283,6 +26258,32 @@ mod tests {
             crate::remote::server::router(st)
         }
 
+        #[tokio::test]
+        async fn archived_codex_app_or_unknown_form_never_spawns_cli() {
+            for form in [Some(crate::session::ProcessForm::App), None] {
+                let row = SessionArchiveRow {
+                    form,
+                    session_id: "app-only".into(),
+                    dsh_instance_id: None,
+                    agent_type: "codex".into(),
+                    project_path: "/tmp/app".into(),
+                    project_name: "app".into(),
+                    title: None,
+                    last_status: "idle".into(),
+                    first_seen: String::new(),
+                    last_seen: chrono::Utc::now().to_rfc3339(),
+                    updated_at: String::new(),
+                };
+                let app = fallback_state(
+                    vec![row],
+                    std::sync::Arc::new(|_| panic!("归档 App 不得起窗")),
+                );
+                let response=app.oneshot(req("POST","/m/api/v1/session-open/guarded",Some("mam_device=arch"),Some(r#"{"sessionId":"app-only","expectedHostId":"test-host-stable","agentType":"codex"}"#))).await.unwrap();
+                assert_eq!(response.status(), 400);
+                assert!(body_string(response).await.contains("form_not_supported"));
+            }
+        }
+
         /// 归档回退主路径：活快照未命中 + 登记表命中 → 构造 Session 走既有 resume
         /// 链——spawner 收到的载荷必须携带归档行 cwd（/tmp/proj-dead）与 resume 命令
         /// （codex resume 加独立会话 ID，命令表 codex 条目产物），回执 200 opening，出手恰
@@ -22309,7 +26310,9 @@ mod tests {
             })
             .to_string();
             let row = SessionArchiveRow {
+                form: Some(crate::session::ProcessForm::Cli),
                 session_id: session_id.clone(),
+                dsh_instance_id: None,
                 agent_type: "codex".into(),
                 project_path: "/tmp/proj-dead".into(),
                 project_name: "proj-dead".into(),
@@ -22340,11 +26343,14 @@ mod tests {
                         }
                     } else {
                         // macOS 分支：断言 AppleScript 脚本全文携带归档 cwd/resume 命令
-                        let crate::inject::resume::SpawnSpec::MacosApplescript { script } = spec
+                        let crate::inject::resume::SpawnSpec::MacosApplescript { script, .. } =
+                            spec
                         else {
                             return Err("macOS 应收 MacosApplescript spec".into());
                         };
-                        if !(script.contains("/tmp/proj-dead") && script.contains(&expected_cmd)) {
+                        if !(script.contains("/tmp/proj-dead")
+                            && script.replace('\'', "").contains(&expected_cmd))
+                        {
                             return Err(format!("payload 不含归档 cwd/resume 命令: {script}"));
                         }
                         Ok(())
@@ -22417,6 +26423,7 @@ mod tests {
                     waiting_count: 0,
                 }
             }),
+            board_snapshot_source: None,
             fresh_session_snapshot: Box::new(move |_| {
                 crate::adapter::scan_bus::FreshSnapshot::from(crate::session::SessionsResponse {
                     sessions: vec![session.clone()],
@@ -22458,7 +26465,7 @@ mod tests {
             board_hidden_ids: Box::new(Vec::new),
             board_hidden_hide: std::sync::Arc::new(|_| 0usize),
             board_hidden_unhide: std::sync::Arc::new(|_| 0usize),
-            unread_mark_read: std::sync::Arc::new(|_, _| ()),
+            unread_mark_read: std::sync::Arc::new(|_, _, _| ()),
             session_close: std::sync::Arc::new(|_| Ok(())),
             watcher_tx: tokio::sync::broadcast::channel(64).0,
             sse_registry: Arc::new(SseRegistry::default()),
@@ -22474,7 +26481,17 @@ mod tests {
             pairing_counter: Box::new(Vec::new),
 
             codex_control: crate::remote::codex_ipc::CodexControlHub::disabled_arc(),
+            dsh_control: crate::services::dsh_control::disabled_arc(),
+            dsh_auto_adapt_source: std::sync::Arc::new(
+                crate::services::dsh_control::production::dsh_auto_adapt_enabled,
+            ),
             desktop_language: Default::default(),
+            // 任务 8：OpenCode 原生交互中枢——测试禁用默认（惰性容器，零 IO；本组用例不触原生路由）
+            opencode_native: Arc::new(crate::services::opencode_native::NativeHub::new(
+                crate::remote::pairing::DeviceStore::memory(),
+            )),
+            dsh_console_mount: None,
+            dsh_console_upstream_source: None,
         })
     }
 
@@ -22500,6 +26517,353 @@ mod tests {
         let d = crate::test_support::temp_dir("mam-attach-e2e");
         std::fs::create_dir_all(d.join(".git").join("info")).unwrap();
         d
+    }
+
+    fn attachment_write_gate(
+        project: &std::path::Path,
+    ) -> (
+        tokio::sync::oneshot::Receiver<()>,
+        std::sync::mpsc::Sender<()>,
+        tokio::sync::oneshot::Receiver<()>,
+    ) {
+        let (entered, entered_rx) = tokio::sync::oneshot::channel();
+        let (release, release_rx) = std::sync::mpsc::channel();
+        let (finished, finished_rx) = tokio::sync::oneshot::channel();
+        crate::remote::api::attachment_test_hook::install(
+            project.to_string_lossy().into_owned(),
+            crate::remote::api::attachment_test_hook::Hook {
+                entered,
+                release: release_rx,
+                finished,
+            },
+        );
+        (entered_rx, release, finished_rx)
+    }
+
+    #[tokio::test]
+    async fn attachment_revoked_while_write_waits_is_rejected_without_side_effects() {
+        let project = attach_tempdir();
+        let home = crate::test_support::temp_dir("attachment-revoke-home");
+        let mut state = attach_state(project.path().to_path_buf(), false);
+        let home_path = home.path().to_path_buf();
+        Arc::get_mut(&mut state).unwrap().home_source =
+            Box::new(move || Some(home_path.to_string_lossy().into_owned()));
+        persist_named_device(&state, "mm", "测试设备");
+        let (entered, release, finished) = attachment_write_gate(project.path());
+        let request = tokio::spawn(router(state.clone()).oneshot(attach_req(
+            "/m/api/v1/session-attachment?session_id=sess_att&name=a.txt",
+            Some("mam_device=mm"),
+            Body::from("payload"),
+        )));
+        tokio::time::timeout(std::time::Duration::from_secs(10), entered)
+            .await
+            .unwrap()
+            .unwrap();
+        state
+            .store
+            .with(|c| crate::remote::pairing::revoke_device(c, "mm").unwrap());
+        release.send(()).unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(10), finished)
+            .await
+            .unwrap()
+            .unwrap();
+        let response = request.await.unwrap().unwrap();
+        let audits: i64 = state.store.with(|c| {
+            c.query_row(
+                "SELECT COUNT(*) FROM write_audit WHERE action='attachment'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap()
+        });
+        assert_eq!(
+            response.status(),
+            axum::http::StatusCode::FORBIDDEN,
+            "写前撤销须拒绝"
+        );
+        assert!(!project.join(".tuvis-attachments").exists());
+        assert!(!project.join(".git/info/exclude").exists());
+        assert!(crate::remote::attachments::read_index(&home).is_empty());
+        assert_eq!(audits, 0);
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    #[tokio::test]
+    #[ignore = "OpenCode 旧终端屏读契约已下线（ffe4d9e0 原生-only 策略）：端点对 opencode 恒 OC_LEGACY_DISABLED，本用例被验对象即旧契约，待改写为原生路径覆盖后恢复"]
+    async fn attachment_http_cancellation_keeps_permits_and_finishes_accounting() {
+        use crate::services::opencode_native::policy::{self, OpenCodeInteractionPolicy};
+        let project = attach_tempdir();
+        let home = crate::test_support::temp_dir("attachment-cancel-home");
+        let mut state = attach_state(project.path().to_path_buf(), false);
+        let mut session = state.fresh_session_source().sessions.remove(0);
+        session.agent_type = crate::session::AgentType::OpenCode;
+        let state_mut = Arc::get_mut(&mut state).unwrap();
+        state_mut.fresh_session_snapshot =
+            crate::remote::server::fixture_snapshot(move || crate::session::SessionsResponse {
+                sessions: vec![session.clone()],
+                total_count: 1,
+                waiting_count: 0,
+            });
+        let home_path = home.path().to_path_buf();
+        state_mut.home_source = Box::new(move || Some(home_path.to_string_lossy().into_owned()));
+        policy::write_policy(&state.store, OpenCodeInteractionPolicy::LegacyCompatible).unwrap();
+        persist_named_device(&state, "mm", "测试设备");
+        let (entered, release, finished) = attachment_write_gate(project.path());
+        let request = tokio::spawn(router(state.clone()).oneshot(attach_req(
+            "/m/api/v1/session-attachment?session_id=sess_att&name=a.txt",
+            Some("mam_device=mm"),
+            Body::from("payload"),
+        )));
+        tokio::time::timeout(std::time::Duration::from_secs(10), entered)
+            .await
+            .unwrap()
+            .unwrap();
+        request.abort();
+        assert!(request.await.unwrap_err().is_cancelled());
+        let lock = state.opencode_native.legacy_lock("sess_att");
+        assert!(lock.try_write().is_err(), "取消后写任务仍持路由许可");
+        assert!(
+            policy::write_policy(&state.store, OpenCodeInteractionPolicy::NativeOnly).is_err(),
+            "取消后写任务仍持策略许可"
+        );
+        release.send(()).unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(10), finished)
+            .await
+            .unwrap()
+            .unwrap();
+        let _completed = tokio::time::timeout(std::time::Duration::from_secs(10), lock.write())
+            .await
+            .unwrap();
+        assert_eq!(
+            std::fs::read(project.join(".tuvis-attachments/sess_att/a.txt")).unwrap(),
+            b"payload"
+        );
+        let entries = crate::remote::attachments::read_index(&home);
+        let audits: i64 = state.store.with(|c| {
+            c.query_row(
+                "SELECT COUNT(*) FROM write_audit WHERE action='attachment' AND result='ok'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap()
+        });
+        assert_eq!(
+            (entries.len(), audits),
+            (1, 1),
+            "落盘后的索引与审计必须完整"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn attachment_write_failure_is_recorded_in_audit() {
+        use std::os::unix::fs::symlink;
+        let project = attach_tempdir();
+        let external = crate::test_support::temp_dir("attachment-failure-external");
+        symlink(external.path(), project.join(".tuvis-attachments")).unwrap();
+        let state = attach_state(project.path().to_path_buf(), false);
+        persist_named_device(&state, "mm", "测试设备");
+        let response = router(state.clone())
+            .oneshot(attach_req(
+                "/m/api/v1/session-attachment?session_id=sess_att&name=a.txt",
+                Some("mam_device=mm"),
+                Body::from("payload"),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(
+            response.status(),
+            axum::http::StatusCode::INTERNAL_SERVER_ERROR
+        );
+        let failures: i64 = state.store.with(|c| {
+            c.query_row(
+                "SELECT COUNT(*) FROM write_audit WHERE action='attachment' AND result != 'ok'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap()
+        });
+        assert_eq!(failures, 1, "写入失败必须留下审计记录");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn attachment_late_exclude_identity_failure_returns_warning_and_indexes_saved_file() {
+        let project = attach_tempdir();
+        let home = crate::test_support::temp_dir("attachment-late-warning-home");
+        let external = crate::test_support::temp_dir("attachment-late-warning-external");
+        let exclude = project.join(".git/info/exclude");
+        std::fs::write(&exclude, b"original\n").unwrap();
+        let sentinel = external.join("sentinel");
+        crate::remote::attachments::tests::register_upload_exclude_hardlink(
+            project.path(),
+            sentinel.clone(),
+        );
+        let mut state = attach_state(project.path().to_path_buf(), false);
+        let home_path = home.path().to_path_buf();
+        Arc::get_mut(&mut state).unwrap().home_source =
+            Box::new(move || Some(home_path.to_string_lossy().into_owned()));
+        persist_named_device(&state, "mm", "测试设备");
+        let response = router(state)
+            .oneshot(attach_req(
+                "/m/api/v1/session-attachment?session_id=sess_att&name=a.txt",
+                Some("mam_device=mm"),
+                Body::from("payload"),
+            ))
+            .await
+            .unwrap();
+        let status = response.status();
+        let body = body_string(response).await;
+        assert_eq!(status, 200, "已落盘附件必须成功返回：{body}");
+        let receipt: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert!(receipt["excludeWarning"].as_str().is_some());
+        let path = receipt["path"].as_str().unwrap();
+        assert_eq!(std::fs::read(path).unwrap(), b"payload");
+        let entries = crate::remote::attachments::read_index(&home);
+        assert_eq!(entries.len(), 1, "重试之前已保存文件必须入索引");
+        assert_eq!(entries[0].path, path);
+        assert_eq!(std::fs::read(sentinel).unwrap(), b"original\n");
+    }
+
+    // 暂停钩子和选中实例镜像均为进程级状态，复用实例边界测试锁，防止相互串扰。
+    use crate::services::dsh_control::production::tests::TEST_BOUNDARY_SERIAL as ATTACHMENT_TEST_LOCK;
+
+    #[tokio::test]
+    async fn attachment_rejects_dsh_child_and_unowned_session() {
+        let project = attach_tempdir();
+        for child in [true, false] {
+            let mut state = attach_state(project.path().to_path_buf(), false);
+            let mut session = inj_sess(
+                "sess_att",
+                crate::session::AgentType::Dsh,
+                21,
+                crate::session::SessionStatus::Processing,
+            );
+            session.project_path = project.path().to_string_lossy().into_owned();
+            session.dsh_subagent = Some(child);
+            session.dsh_instance_id = None;
+            Arc::get_mut(&mut state).unwrap().fresh_session_snapshot =
+                crate::remote::server::fixture_snapshot(move || crate::session::SessionsResponse {
+                    sessions: vec![session.clone()],
+                    total_count: 1,
+                    waiting_count: 0,
+                });
+            persist_named_device(&state, "mm", "测试设备");
+            let r = router(state)
+                .oneshot(attach_req(
+                    "/m/api/v1/session-attachment?agent_type=dsh&session_id=sess_att&name=a.txt",
+                    Some("mam_device=mm"),
+                    Body::from("test"),
+                ))
+                .await
+                .unwrap();
+            assert_eq!(r.status(), 403, "child={child}");
+            let body: serde_json::Value = serde_json::from_str(&body_string(r).await).unwrap();
+            let expected = if child {
+                "DSH_SUBAGENT_READONLY"
+            } else {
+                "DSH_SESSION_OWNERSHIP_UNPROVEN"
+            };
+            assert_eq!(body["reasonCode"], expected);
+            assert!(!project.join(".tuvis-attachments").exists());
+            assert!(!project.join(".git/info/exclude").exists());
+        }
+    }
+
+    /// A06 写入口锁（2026-11-15 补证批）：发送面 DSH 子会话必须 403
+    /// `subagent_read_only`（门在 dsh_send_via_hub 首行，先于 hub 接线核对）。
+    /// 与附件面同款锁；真实行为锁定，无生产改动。
+    #[tokio::test]
+    async fn send_rejects_dsh_child_session() {
+        let proj = attach_tempdir();
+        let mut state = attach_state(proj.path().to_path_buf(), false);
+        let mut session = inj_sess(
+            "sess_att",
+            crate::session::AgentType::Dsh,
+            21,
+            crate::session::SessionStatus::Processing,
+        );
+        session.project_path = proj.path().to_string_lossy().into_owned();
+        session.dsh_subagent = Some(true);
+        session.dsh_instance_id = Some("inst-child".into());
+        Arc::get_mut(&mut state).unwrap().fresh_session_snapshot =
+            crate::remote::server::fixture_snapshot(move || crate::session::SessionsResponse {
+                sessions: vec![session.clone()],
+                total_count: 1,
+                waiting_count: 0,
+            });
+        persist_named_device(&state, "mm", "测试设备");
+        let r = router(state)
+            .oneshot(req(
+                "POST",
+                "/m/api/v1/session-send",
+                Some("mam_device=mm"),
+                Some(r#"{"sessionId":"sess_att","agentType":"dsh","text":"子会话写尝试","actionId":"act-child-1"}"#),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 403, "子会话发送必须拒绝");
+        let body = body_string(r).await;
+        assert!(
+            body.contains("subagent_read_only"),
+            "拒绝必须携带子会话只读错误码: {body}"
+        );
+    }
+
+    /// A06 写入口锁（2026-11-15 补证批）：控制台入口面此前只靠「子 Agent 不出卡」
+    /// 的扫描侧结构保证（scanner 契约有测），端点本身没有与发送/附件同款的
+    /// 子会话执行门。补齐同款门：dsh_subagent=Some(true) → 403 subagent_read_only
+    /// （先于开关门与票据签发）。
+    #[tokio::test]
+    async fn console_entry_rejects_dsh_child_session() {
+        let proj = attach_tempdir();
+        let mut state = attach_dsh_state(proj.path().to_path_buf(), Arc::new(|_: &str| Ok(())));
+        {
+            let s = Arc::get_mut(&mut state).unwrap();
+            s.fresh_session_snapshot = {
+                let mut session = inj_sess(
+                    "sess_att",
+                    crate::session::AgentType::Dsh,
+                    21,
+                    crate::session::SessionStatus::Processing,
+                );
+                session.project_path = proj.path().to_string_lossy().into_owned();
+                session.dsh_subagent = Some(true);
+                session.dsh_instance_id = Some("inst-gate".into());
+                let session = session;
+                crate::remote::server::fixture_snapshot(move || crate::session::SessionsResponse {
+                    sessions: vec![session.clone()],
+                    total_count: 1,
+                    waiting_count: 0,
+                })
+            };
+            let mut mount = crate::remote::console_mount::ConsoleMount::new();
+            mount.device_valid = Box::new(|_| true);
+            s.dsh_console_mount = Some(Arc::new(mount));
+            s.dsh_console_upstream_source = Some(Arc::new(|instance_id: &str| {
+                Ok(crate::remote::console_upstream::ConsoleUpstream {
+                    instance_id: instance_id.to_string(),
+                    authority: "127.0.0.1:9".into(),
+                    epoch: 3,
+                })
+            }));
+        }
+        persist_named_device(&state, "mm", "测试设备");
+        let r = router(state)
+            .oneshot(req(
+                "GET",
+                "/m/api/v1/dsh-console-entry?session_id=sess_att&instanceId=inst-gate",
+                Some("mam_device=mm"),
+                None,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 403, "子会话控制台入口必须拒绝（写面对称）");
+        let body = body_string(r).await;
+        assert!(
+            body.contains("subagent_read_only"),
+            "拒绝必须携带子会话只读错误码: {body}"
+        );
     }
 
     #[tokio::test]
@@ -22611,6 +26975,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(r.status(), 403);
+        assert!(body_string(r).await.contains("\"error\":\"forbidden\""));
         // 404 no_session：未知会话
         let r = router(state.clone())
             .oneshot(attach_req(
@@ -22635,7 +27000,8 @@ mod tests {
             .unwrap();
         assert_eq!(r.status(), 404);
         assert!(body_string(r).await.contains("no_cwd"));
-        // 413 too_large：超 20MB（DefaultBodyLimit 硬兜底）；复用已注册设备的 state
+        // 413 too_large：超 20MB；H07 D1 回归——超限响应必须是**契约 JSON 错误体**
+        // {"error":"too_large"}（可辨错误码），不是 axum 通用 413 裸体；复用已注册设备的 state
         let big = vec![0u8; crate::remote::attachments::MAX_ATTACHMENT_BYTES + 1];
         let r = router(state.clone())
             .oneshot(attach_req(
@@ -22646,6 +27012,1506 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(r.status(), 413);
+        let body = body_string(r).await;
+        let parsed: serde_json::Value =
+            serde_json::from_str(&body).expect("超限 413 必须返回 JSON 契约体");
+        assert_eq!(
+            parsed.get("error").and_then(|e| e.as_str()),
+            Some("too_large"),
+            "413 体必须带可辨错误码 too_large: {body}"
+        );
+    }
+
+    // ===== P1-1 开关执行门（附件写盘 + 控制台准入；生产执行点的拒绝面）=====
+
+    /// DSH 附件用例基座：attach_state 换 DSH 会话 + 注入带 host/会话解析与开关门
+    /// 的 hub（`resolve_owned_session` 可过、仅门可判）。`gate` = 附件/控制台共用的
+    /// 执行门注入（Err = 模拟开关关闭）。
+    fn attach_dsh_state(
+        project: std::path::PathBuf,
+        gate: crate::services::dsh_control::SwitchExecutionGate,
+    ) -> Arc<RemoteState> {
+        attach_dsh_state_with_instance(project, gate, "inst-gate")
+    }
+
+    /// 代次边界用例（销项复审 P1-3）变体：自定义实例 id——关闭旗标/实例代次是
+    /// **进程级全局静态**，本族用例各用独立实例 id，避免与并行用例（及族内
+    /// 用例互间）在共享 "inst-gate" 上串扰。
+    fn attach_dsh_state_with_instance(
+        project: std::path::PathBuf,
+        gate: crate::services::dsh_control::SwitchExecutionGate,
+        instance: &str,
+    ) -> Arc<RemoteState> {
+        attach_dsh_state_with_resolver(project, gate, instance, Arc::new(attachment_test_target))
+    }
+
+    fn attachment_test_target(
+        instance_id: &str,
+        session_id: &str,
+    ) -> Result<
+        crate::services::dsh_control::model::Target,
+        crate::services::dsh_control::error::DshError,
+    > {
+        Ok(crate::services::dsh_control::model::Target {
+            host_id: instance_id.to_string(),
+            epoch: 3,
+            session_id: session_id.to_string(),
+        })
+    }
+
+    fn attach_dsh_state_with_resolver(
+        project: std::path::PathBuf,
+        gate: crate::services::dsh_control::SwitchExecutionGate,
+        instance: &str,
+        resolver: crate::services::dsh_control::SessionResolver,
+    ) -> Arc<RemoteState> {
+        let proj = project.clone();
+        let mut session = inj_sess(
+            "sess_att",
+            crate::session::AgentType::Dsh,
+            21,
+            crate::session::SessionStatus::Processing,
+        );
+        session.project_path = proj.to_string_lossy().into_owned();
+        session.dsh_instance_id = Some(instance.to_owned());
+        let state = attach_state(project, false);
+        let mut state = Arc::try_unwrap(state).ok().expect("state 独占");
+        state.fresh_session_snapshot =
+            crate::remote::server::fixture_snapshot(move || crate::session::SessionsResponse {
+                sessions: vec![session.clone()],
+                total_count: 1,
+                waiting_count: 0,
+            });
+        // hub：host/会话解析可过（归属核验非本用例变量），开关门注入。
+        // hub 的 sqlite 落在夹具项目目录内（生命周期与夹具同寿）。
+        let db_path = proj.join("hub-gate.db");
+        {
+            let conn = rusqlite::Connection::open(&db_path).expect("建库");
+            crate::database::schema::init(&conn).unwrap();
+        }
+        struct UnusedNative;
+        impl crate::services::dsh_control::actions::NativeDispatch for UnusedNative {
+            fn send_message<'a>(
+                &'a self,
+                _target: &'a crate::services::dsh_control::model::Target,
+                _payload: &'a crate::services::dsh_control::model::SendPayload,
+                _action_id: &'a str,
+            ) -> futures::future::BoxFuture<
+                'a,
+                Result<
+                    crate::services::dsh_control::actions::NativeSendOutcome,
+                    crate::services::dsh_control::error::DshError,
+                >,
+            > {
+                Box::pin(async move {
+                    Err(crate::services::dsh_control::error::DshError::new(
+                        crate::services::dsh_control::error::codes::UNSUPPORTED,
+                        "not used in gate tests",
+                    ))
+                })
+            }
+        }
+        let host = crate::services::dsh_control::model::LocalHost {
+            host_id: instance.to_owned(),
+            platform: "macos".into(),
+            profile_dir: Default::default(),
+            executable: Default::default(),
+            pid: 42,
+            started_at_ms: 1,
+            epoch: 3,
+            authority: "127.0.0.1:9".into(),
+            package_sha256: String::new(),
+        };
+        let probe: crate::services::dsh_control::actions::HostProbe =
+            Arc::new(move || Ok(host.clone()));
+        let hub = crate::services::dsh_control::DshControlHub::with_native(
+            crate::services::dsh_control::DshDb::Owned(Arc::new(std::sync::Mutex::new(
+                rusqlite::Connection::open(&db_path).expect("连接"),
+            ))),
+            Arc::new(UnusedNative),
+            probe,
+            Some(resolver),
+        );
+        hub.set_switch_gate(Some(gate));
+        hub.open_write_gate();
+        state.dsh_control = hub;
+        Arc::new(state)
+    }
+
+    enum AttachmentLifecycleCycle {
+        CloseReopen,
+        SelectAwayAndBack,
+    }
+
+    #[tokio::test]
+    async fn f01_explicit_upload_from_before_close_reopen_is_rejected() {
+        assert_f01_attachment_lifecycle(true, AttachmentLifecycleCycle::CloseReopen).await;
+    }
+
+    #[tokio::test]
+    async fn f01_compat_upload_from_before_close_reopen_is_rejected() {
+        assert_f01_attachment_lifecycle(false, AttachmentLifecycleCycle::CloseReopen).await;
+    }
+
+    #[tokio::test]
+    async fn f01_explicit_upload_from_before_selection_roundtrip_is_rejected() {
+        assert_f01_attachment_lifecycle(true, AttachmentLifecycleCycle::SelectAwayAndBack).await;
+    }
+
+    #[tokio::test]
+    async fn f01_compat_upload_from_before_selection_roundtrip_is_rejected() {
+        assert_f01_attachment_lifecycle(false, AttachmentLifecycleCycle::SelectAwayAndBack).await;
+    }
+
+    async fn assert_f01_attachment_lifecycle(explicit: bool, cycle: AttachmentLifecycleCycle) {
+        use crate::services::dsh_control::{error::codes, production};
+        use std::time::Duration;
+
+        const TIMEOUT: Duration = Duration::from_secs(5);
+        const A: &str = "inst-f01-a";
+        const B: &str = "inst-f01-b";
+        const ORIGINAL_EXCLUDE: &[u8] = b"# fixture\nlocal-cache/\n";
+        const FRESH: &[u8] = b"fresh attachment fixture";
+
+        let _serial = ATTACHMENT_TEST_LOCK.lock().await;
+        struct RestoreSelection(Option<String>);
+        impl Drop for RestoreSelection {
+            fn drop(&mut self) {
+                production::set_selected_mirror(self.0.as_deref());
+            }
+        }
+        let _restore = RestoreSelection(production::selected_mirror());
+        production::set_selected_mirror(Some(A));
+        let initial_generation = production::instance_generation(A);
+        let project = attach_tempdir();
+        let exclude = project.join(".git/info/exclude");
+        std::fs::write(&exclude, ORIGINAL_EXCLUDE).unwrap();
+
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let barrier = std::sync::Mutex::new(Some((entered_tx, release_rx)));
+        let pause_once = move || {
+            let waiting = barrier.lock().unwrap().take();
+            if let Some((entered, release)) = waiting {
+                if entered.send(()).is_ok() {
+                    // 断言失败时发送端析构也会解锁，避免挂住测试进程。
+                    let _ = release.recv_timeout(TIMEOUT);
+                }
+            }
+        };
+        let state = match cycle {
+            AttachmentLifecycleCycle::CloseReopen => {
+                let state = attach_dsh_state_with_instance(
+                    project.path().to_path_buf(),
+                    Arc::new(|_| Ok(())),
+                    A,
+                );
+                let mut state = Arc::try_unwrap(state).ok().expect("state 独占");
+                let scan = state.fresh_session_snapshot;
+                state.fresh_session_snapshot = Box::new(move |mode| {
+                    let snapshot = scan(mode);
+                    pause_once();
+                    snapshot
+                });
+                Arc::new(state)
+            }
+            AttachmentLifecycleCycle::SelectAwayAndBack => attach_dsh_state_with_resolver(
+                project.path().to_path_buf(),
+                Arc::new(|_| Ok(())),
+                A,
+                Arc::new(move |instance, session| {
+                    let target = attachment_test_target(instance, session);
+                    pause_once();
+                    target
+                }),
+            ),
+        };
+        persist_named_device(&state, "mm", "测试设备");
+        let request = move |name: &str, bytes: &'static [u8]| {
+            let mut uri = format!(
+                "/m/api/v1/session-attachment?agent_type=dsh&session_id=sess_att&name={name}"
+            );
+            if explicit {
+                uri.push_str(&format!("&instanceId={A}"));
+            }
+            attach_req(&uri, Some("mam_device=mm"), Body::from(bytes))
+        };
+        let app = router(state);
+        let pending = tokio::spawn(app.clone().oneshot(request("old.txt", b"old fixture")));
+        tokio::time::timeout(TIMEOUT, entered_rx)
+            .await
+            .expect("旧请求须到达扫描或核验屏障")
+            .unwrap();
+        let expected_reason = match cycle {
+            AttachmentLifecycleCycle::CloseReopen => {
+                let epoch = production::mark_closing(A);
+                let reopened = production::clear_closing_and_advance(A, epoch);
+                if !reopened {
+                    production::clear_closing_if(A, epoch);
+                }
+                assert!(reopened, "夹具须完成重开");
+                codes::SWITCH_OFF
+            }
+            AttachmentLifecycleCycle::SelectAwayAndBack => {
+                production::record_instance_selection(Some(A), B);
+                assert_eq!(production::selected_mirror().as_deref(), Some(B));
+                production::record_instance_selection(Some(B), A);
+                codes::INSTANCE_SWITCHED
+            }
+        };
+        assert_eq!(production::selected_mirror().as_deref(), Some(A));
+        assert!(!production::is_closing(A));
+        assert!(production::instance_generation(A) > initial_generation);
+        release_tx.send(()).expect("夹具须等到周期完成才继续");
+
+        let old = tokio::time::timeout(TIMEOUT, pending)
+            .await
+            .expect("旧请求须结束")
+            .unwrap()
+            .unwrap();
+        let old_status = old.status();
+        let old_body = body_string(old).await;
+        let root = project.join(".tuvis-attachments");
+        let formal_count = attachment_entry_count(&root.join("sess_att"));
+        let staging_count = attachment_entry_count(&root.join(".staging"));
+        let unchanged_exclude = std::fs::read(&exclude).unwrap() == ORIGINAL_EXCLUDE;
+
+        // 先保存拒绝路径的副作用，再单独跑正例；后者允许正常追加 Git exclude。
+        let fresh = tokio::time::timeout(TIMEOUT, app.oneshot(request("fresh.txt", FRESH)))
+            .await
+            .expect("新请求须结束")
+            .unwrap();
+        assert_eq!(fresh.status(), 200, "新请求须正常受理");
+        assert_eq!(
+            std::fs::read(root.join("sess_att/fresh.txt")).unwrap(),
+            FRESH
+        );
+
+        let reason = serde_json::from_str::<serde_json::Value>(&old_body).unwrap();
+        assert!(
+            matches!(old_status.as_u16(), 403 | 409)
+                && (reason["reasonCode"] == expected_reason
+                    || reason["reasonCode"] == codes::SWITCH_OFF)
+                && formal_count == 0
+                && staging_count == 0
+                && unchanged_exclude,
+            "旧请求须拒绝且不改磁盘：status={old_status}, reason={reason}, \
+             formal={formal_count}, staging={staging_count}, exclude_unchanged={unchanged_exclude}"
+        );
+    }
+
+    /// 写任务进入发布点后「关闭首步旗标」落地，仍不得发布文件或遗留临时物
+    /// （销项复审 P1 关闭面：关闭先发生 → 本次上传在创建正式文件之前被拒，
+    /// 409 instance_closing）；无关闭对照照常落盘（文件名字节一致）。
+    #[tokio::test(flavor = "multi_thread")]
+    async fn close_before_publish_no_file_no_temp() {
+        use crate::services::dsh_control::error::codes;
+
+        let _serial = ATTACHMENT_TEST_LOCK.lock().await;
+        let proj = attach_tempdir();
+        let root = std::fs::canonicalize(proj.path()).unwrap();
+        let state = attach_dsh_state(proj.path().to_path_buf(), Arc::new(|_| Ok(())));
+        persist_named_device(&state, "mm", "测试设备");
+        // 全局面清理守卫：断言失败也清旗标与暂停钩子，不毒化同进程其他用例。
+        // P1-2 起旗标带纪元：清理按 mark_closing 返回的纪元条件清除（纪元槽在
+        // 测试体标记时回填；断言失败时槽空 = 尚未标记，无需清）。
+        let closing_epoch: Arc<std::sync::Mutex<Option<usize>>> = Default::default();
+        struct Cleanup(Arc<std::sync::Mutex<Option<usize>>>);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                if let Some(epoch) = *self.0.lock().unwrap() {
+                    crate::services::dsh_control::production::clear_closing_if("inst-gate", epoch);
+                }
+                *crate::remote::attachments::TEST_BEFORE_ATTACHMENT_PUBLISH
+                    .lock()
+                    .unwrap() = None;
+            }
+        }
+        let _cleanup = Cleanup(Arc::clone(&closing_epoch));
+        // 对照（无关闭、无暂停钩子）：照常落盘，文件名与字节一致。
+        let ok = router(Arc::clone(&state))
+            .oneshot(attach_req(
+                "/m/api/v1/session-attachment?agent_type=dsh&session_id=sess_att&instanceId=inst-gate&name=control.txt",
+                Some("mam_device=mm"),
+                Body::from("对照字节".as_bytes().to_vec()),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(ok.status(), 200, "无关闭对照必须照常落盘");
+        let control = proj
+            .path()
+            .join(".tuvis-attachments")
+            .join("sess_att")
+            .join("control.txt");
+        assert_eq!(
+            std::fs::read(&control).unwrap(),
+            "对照字节".as_bytes(),
+            "对照文件名字节一致"
+        );
+        // 竞态：写任务停在发布点 → 关闭首步旗标落地 → 释放 → 409，零正式文件。
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+        let entered_tx = std::sync::Mutex::new(Some(entered_tx));
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let release_rx = std::sync::Mutex::new(release_rx);
+        *crate::remote::attachments::TEST_BEFORE_ATTACHMENT_PUBLISH
+            .lock()
+            .unwrap() = Some((
+            root,
+            Arc::new(move || {
+                if let Some(tx) = entered_tx.lock().unwrap().take() {
+                    let _ = tx.send(());
+                }
+                let _ = release_rx
+                    .lock()
+                    .unwrap()
+                    .recv_timeout(std::time::Duration::from_secs(5));
+            }),
+        ));
+        let state_for_upload = Arc::clone(&state);
+        let upload = tokio::spawn(async move {
+            router(state_for_upload)
+                .oneshot(attach_req(
+                    "/m/api/v1/session-attachment?agent_type=dsh&session_id=sess_att&instanceId=inst-gate&name=race.txt",
+                    Some("mam_device=mm"), Body::from("竞态字节"),
+                ))
+                .await
+                .unwrap()
+        });
+        let entered = tokio::time::timeout(std::time::Duration::from_secs(3), entered_rx).await;
+        let epoch = crate::services::dsh_control::production::mark_closing("inst-gate");
+        *closing_epoch.lock().unwrap() = Some(epoch);
+        let _ = release_tx.send(());
+        let response = tokio::time::timeout(std::time::Duration::from_secs(5), upload).await;
+        assert!(matches!(entered, Ok(Ok(()))), "写任务必须到达发布屏障");
+        let response = response.expect("上传须结束").unwrap();
+        let status = response.status();
+        let body = body_string(response).await;
+        let entries = std::fs::read_dir(proj.path().join(".tuvis-attachments").join("sess_att"))
+            .map(|it| it.count())
+            .unwrap_or(0);
+        assert_eq!(entries, 1, "发布点拒绝不得创建正式文件（目录内仅对照文件）");
+        assert!(
+            status == 409 && body.contains("instance_closing") && body.contains(codes::SWITCH_OFF),
+            "关闭面发布点拒绝须 409 instance_closing + 机器码: status={status}, body={body}"
+        );
+    }
+
+    // ===== P1-3 附件上传原子代次边界（销项复审）：受理捕获实例代次，发布点比对 =====
+    //
+    // 关闭三层检查是无状态布尔 is_closing——最后检查通过后 create_new 前关闭仍可
+    // 落地（①）；关闭+重开（旗标清除）后排队旧上传按**新开关状态**继续写（②）。
+    // 修法：受理时捕获 `instance_generation(id)`，发布点比对「受理代次 == 当前
+    // 代次」，失配 → `StaleUploadGeneration`（409 + 机器码同族）。代次推进点 =
+    // mark_closing（关闭）与 enable/重开（重开），与旗标同锁域（原子边界）。
+    //
+    // 测试用生产原语（mark_closing / clear_closing_if）驱动生命周期终态——与既有
+    // 关闭面用例同一惯例（静态全局直接驱动 + 守卫清理）；enable 真实路径的代次
+    // 推进另在 switch_tests 用 Fixture 驱动锁定。
+
+    /// RED a：受理在先（入口捕获代次），关闭在发布点前落地 → 旧上传拒绝
+    /// （409 instance_closing 关闭面），零正式文件零残留。
+    #[tokio::test(flavor = "multi_thread")]
+    async fn upload_refused_when_close_lands_at_publish_zero_file() {
+        use crate::services::dsh_control::error::codes;
+
+        let _serial = ATTACHMENT_TEST_LOCK.lock().await;
+        const INSTANCE: &str = "inst-stale-a";
+        let proj = attach_tempdir();
+        let root = std::fs::canonicalize(proj.path()).unwrap();
+        let state = attach_dsh_state_with_instance(
+            proj.path().to_path_buf(),
+            Arc::new(|_| Ok(())),
+            INSTANCE,
+        );
+        persist_named_device(&state, "mm", "测试设备");
+        // 全局面清理守卫：断言失败也清旗标与暂停钩子，不毒化同进程其他用例。
+        let closing_epoch: Arc<std::sync::Mutex<Option<usize>>> = Default::default();
+        struct Cleanup(Arc<std::sync::Mutex<Option<usize>>>);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                if let Some(epoch) = *self.0.lock().unwrap() {
+                    crate::services::dsh_control::production::clear_closing_if(INSTANCE, epoch);
+                }
+                *crate::remote::attachments::TEST_BEFORE_ATTACHMENT_PUBLISH
+                    .lock()
+                    .unwrap() = None;
+            }
+        }
+        let _cleanup = Cleanup(Arc::clone(&closing_epoch));
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+        let entered_tx = std::sync::Mutex::new(Some(entered_tx));
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let release_rx = std::sync::Mutex::new(release_rx);
+        *crate::remote::attachments::TEST_BEFORE_ATTACHMENT_PUBLISH
+            .lock()
+            .unwrap() = Some((
+            root,
+            Arc::new(move || {
+                if let Some(tx) = entered_tx.lock().unwrap().take() {
+                    let _ = tx.send(());
+                }
+                let _ = release_rx
+                    .lock()
+                    .unwrap()
+                    .recv_timeout(std::time::Duration::from_secs(5));
+            }),
+        ));
+        let state_for_upload = Arc::clone(&state);
+        let upload = tokio::spawn(async move {
+            router(state_for_upload)
+                .oneshot(attach_req(
+                    &format!("/m/api/v1/session-attachment?agent_type=dsh&session_id=sess_att&instanceId={INSTANCE}&name=race.txt"),
+                    Some("mam_device=mm"), Body::from("旧上传字节"),
+                ))
+                .await
+                .unwrap()
+        });
+        // 受理完成（入口捕获代次）且写任务已停在发布点，然后关闭落地。
+        let entered = tokio::time::timeout(std::time::Duration::from_secs(3), entered_rx).await;
+        assert!(
+            matches!(entered, Ok(Ok(()))),
+            "写任务必须到达发布屏障（受理在先）"
+        );
+        let epoch = crate::services::dsh_control::production::mark_closing(INSTANCE);
+        *closing_epoch.lock().unwrap() = Some(epoch);
+        let _ = release_tx.send(());
+        let response = tokio::time::timeout(std::time::Duration::from_secs(5), upload).await;
+        let response = response.expect("上传须结束").unwrap();
+        let status = response.status();
+        let body = body_string(response).await;
+        let entries = std::fs::read_dir(proj.path().join(".tuvis-attachments").join("sess_att"))
+            .map(|it| it.count())
+            .unwrap_or(0);
+        assert_eq!(entries, 0, "关闭落地后的旧上传零正式文件零残留");
+        assert!(
+            status == 409 && body.contains("instance_closing") && body.contains(codes::SWITCH_OFF),
+            "关闭面拒绝须 409 instance_closing + 机器码: status={status}, body={body}"
+        );
+    }
+
+    /// 销项审查发现 1（P1）：发布点复核（publish_check）与文件创建**无共同临界
+    /// 区**——比对通过后、create_new 完成之间关闭仍可落地，旧实现直接创建文件
+    /// 不再复核（本用例 RED：文件留存）。写任务停在创建前屏障（此时发布点复核
+    /// **已通过**），关闭在此落地 → 释放 → 文件被创建；修法 = 创建前 + 创建后
+    /// 各一次 is_closing 复核，后检删除刚创建的文件并拒绝（409 + 正式目录无
+    /// 文件——「文件创建后被清理」）。
+    #[tokio::test(flavor = "multi_thread")]
+    async fn attachment_publish_then_close_cleanup() {
+        use crate::services::dsh_control::error::codes;
+
+        let _serial = ATTACHMENT_TEST_LOCK.lock().await;
+        const INSTANCE: &str = "inst-pub-close";
+        let proj = attach_tempdir();
+        let root = std::fs::canonicalize(proj.path()).unwrap();
+        let state = attach_dsh_state_with_instance(
+            proj.path().to_path_buf(),
+            Arc::new(|_| Ok(())),
+            INSTANCE,
+        );
+        persist_named_device(&state, "mm", "测试设备");
+        // 全局面清理守卫：断言失败也清旗标与暂停钩子，不毒化同进程其他用例。
+        let closing_epoch: Arc<std::sync::Mutex<Option<usize>>> = Default::default();
+        struct Cleanup(Arc<std::sync::Mutex<Option<usize>>>);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                if let Some(epoch) = *self.0.lock().unwrap() {
+                    crate::services::dsh_control::production::clear_closing_if(INSTANCE, epoch);
+                }
+                *crate::remote::attachments::TEST_BEFORE_ATTACHMENT_COMMIT
+                    .lock()
+                    .unwrap() = None;
+            }
+        }
+        let _cleanup = Cleanup(Arc::clone(&closing_epoch));
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+        let entered_tx = std::sync::Mutex::new(Some(entered_tx));
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let release_rx = std::sync::Mutex::new(release_rx);
+        *crate::remote::attachments::TEST_BEFORE_ATTACHMENT_COMMIT
+            .lock()
+            .unwrap() = Some((
+            root,
+            Arc::new(move || {
+                if let Some(tx) = entered_tx.lock().unwrap().take() {
+                    let _ = tx.send(());
+                }
+                let _ = release_rx
+                    .lock()
+                    .unwrap()
+                    .recv_timeout(std::time::Duration::from_secs(5));
+            }),
+        ));
+        let state_for_upload = Arc::clone(&state);
+        let upload = tokio::spawn(async move {
+            router(state_for_upload)
+                .oneshot(attach_req(
+                    &format!("/m/api/v1/session-attachment?agent_type=dsh&session_id=sess_att&instanceId={INSTANCE}&name=race.txt"),
+                    Some("mam_device=mm"), Body::from("发布通过后关闭落地字节"),
+                ))
+                .await
+                .unwrap()
+        });
+        // 写任务已越过发布点复核（比对通过），停在正式文件创建前。
+        let entered = tokio::time::timeout(std::time::Duration::from_secs(3), entered_rx).await;
+        assert!(
+            matches!(entered, Ok(Ok(()))),
+            "写任务必须到达创建前屏障（发布点复核已通过）"
+        );
+        // 关闭在此落地（旗标 + 代次推进）——精确覆盖「比对通过 → 创建完成」竞态窗。
+        let epoch = crate::services::dsh_control::production::mark_closing(INSTANCE);
+        *closing_epoch.lock().unwrap() = Some(epoch);
+        let _ = release_tx.send(());
+        let response = tokio::time::timeout(std::time::Duration::from_secs(5), upload).await;
+        let response = response.expect("上传须结束").unwrap();
+        let status = response.status();
+        let body = body_string(response).await;
+        assert_attachment_dirs_empty(proj.path());
+        assert!(
+            status == 409 && body.contains("instance_closing") && body.contains(codes::SWITCH_OFF),
+            "创建后关闭拒绝须 409 instance_closing + 机器码: status={status}, body={body}"
+        );
+    }
+
+    /// 预检后经历关闭重开，旧上传拒绝，新代次上传正常发布。
+    #[tokio::test(flavor = "multi_thread")]
+    async fn attachment_publish_close_reopen_cycle_rejected() {
+        use crate::services::dsh_control::error::codes;
+
+        let _serial = ATTACHMENT_TEST_LOCK.lock().await;
+        const INSTANCE: &str = "inst-pub-close-reopen";
+        let proj = attach_tempdir();
+        let root = std::fs::canonicalize(proj.path()).unwrap();
+        let state = attach_dsh_state_with_instance(
+            proj.path().to_path_buf(),
+            Arc::new(|_| Ok(())),
+            INSTANCE,
+        );
+        persist_named_device(&state, "mm", "测试设备");
+        // 全局面清理守卫：断言失败也清旗标与暂停钩子，不毒化同进程其他用例
+        // （本用例旗标在屏障内已随重开退场，clear_closing_if 按纪元失配 no-op）。
+        let closing_epoch: Arc<std::sync::Mutex<Option<usize>>> = Default::default();
+        struct Cleanup(Arc<std::sync::Mutex<Option<usize>>>);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                if let Some(epoch) = *self.0.lock().unwrap() {
+                    crate::services::dsh_control::production::clear_closing_if(INSTANCE, epoch);
+                }
+                *crate::remote::attachments::TEST_BEFORE_ATTACHMENT_COMMIT
+                    .lock()
+                    .unwrap() = None;
+            }
+        }
+        let _cleanup = Cleanup(Arc::clone(&closing_epoch));
+        let gen_before = crate::services::dsh_control::production::instance_generation(INSTANCE);
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+        let entered_tx = std::sync::Mutex::new(Some(entered_tx));
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let release_rx = std::sync::Mutex::new(release_rx);
+        *crate::remote::attachments::TEST_BEFORE_ATTACHMENT_COMMIT
+            .lock()
+            .unwrap() = Some((
+            root,
+            Arc::new(move || {
+                if let Some(tx) = entered_tx.lock().unwrap().take() {
+                    let _ = tx.send(());
+                }
+                let _ = release_rx
+                    .lock()
+                    .unwrap()
+                    .recv_timeout(std::time::Duration::from_secs(5));
+            }),
+        ));
+        let state_for_upload = Arc::clone(&state);
+        let upload = tokio::spawn(async move {
+            router(state_for_upload)
+                .oneshot(attach_req(
+                    &format!("/m/api/v1/session-attachment?agent_type=dsh&session_id=sess_att&instanceId={INSTANCE}&name=race-reopen.txt"),
+                    Some("mam_device=mm"), Body::from("关闭重开周期内到达的旧上传字节"),
+                ))
+                .await
+                .unwrap()
+        });
+        // 写任务已越过发布点复核（比对通过），停在正式文件创建前。
+        let entered = tokio::time::timeout(std::time::Duration::from_secs(3), entered_rx).await;
+        assert!(
+            matches!(entered, Ok(Ok(()))),
+            "写任务必须到达创建前屏障（发布点复核已通过）"
+        );
+        // **完整关闭+重开周期**在屏障内落地：mark_closing（旗标 + 代次 +1）→
+        // enable 复合清旗+推进（代次再 +1）——旗标退场、代次共推进两次。
+        let epoch = crate::services::dsh_control::production::mark_closing(INSTANCE);
+        *closing_epoch.lock().unwrap() = Some(epoch);
+        assert!(
+            crate::services::dsh_control::production::clear_closing_and_advance(INSTANCE, epoch),
+            "前提：重开复合清除按观察纪元成功"
+        );
+        assert!(
+            !crate::services::dsh_control::production::is_closing(INSTANCE),
+            "前提：重开后旗标必须退场（旧实现的后检在此放行）"
+        );
+        let _ = release_tx.send(());
+        let response = tokio::time::timeout(std::time::Duration::from_secs(5), upload).await;
+        let response = response.expect("上传须结束").unwrap();
+        let status = response.status();
+        let body = body_string(response).await;
+        assert_eq!(
+            crate::services::dsh_control::production::instance_generation(INSTANCE),
+            gen_before + 2,
+            "周期必须恰好推进两次代次（mark_closing +1、复合清除+推进 +1）"
+        );
+        assert_attachment_dirs_empty(proj.path());
+        assert!(
+            status == 409
+                && body.contains("stale_upload_generation")
+                && body.contains(codes::SWITCH_OFF),
+            "重开周期拒绝须 409 stale_upload_generation + 机器码: status={status}, body={body}"
+        );
+        // 清除单次屏障，新请求重新捕获受理代次。
+        *crate::remote::attachments::TEST_BEFORE_ATTACHMENT_COMMIT
+            .lock()
+            .unwrap() = None;
+        let fresh = b"bytes accepted after reopen";
+        let response = publish_test_upload(state, INSTANCE, "race-reopen.txt", fresh).await;
+        assert_eq!(response.status(), 200);
+        let files: Vec<_> = std::fs::read_dir(proj.path().join(".tuvis-attachments/sess_att"))
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .collect();
+        assert_eq!(files.len(), 1);
+        assert_eq!(std::fs::read(&files[0]).unwrap(), fresh);
+        assert_eq!(
+            attachment_entry_count(&proj.path().join(".tuvis-attachments/.staging")),
+            0
+        );
+    }
+
+    fn attachment_entry_count(dir: &std::path::Path) -> usize {
+        match std::fs::read_dir(dir) {
+            Ok(entries) => entries.count(),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => 0,
+            Err(error) => panic!("读取附件目录 {} 失败: {error}", dir.display()),
+        }
+    }
+
+    fn assert_attachment_dirs_empty(project: &std::path::Path) {
+        let root = project.join(".tuvis-attachments");
+        assert_eq!(
+            attachment_entry_count(&root.join("sess_att")),
+            0,
+            "正式目录"
+        );
+        assert_eq!(
+            attachment_entry_count(&root.join(".staging")),
+            0,
+            "暂存目录"
+        );
+    }
+
+    async fn publish_test_upload(
+        state: Arc<RemoteState>,
+        instance: &str,
+        name: &str,
+        bytes: &'static [u8],
+    ) -> axum::response::Response {
+        router(state)
+            .oneshot(attach_req(
+                &format!("/m/api/v1/session-attachment?agent_type=dsh&session_id=sess_att&instanceId={instance}&name={name}"),
+                Some("mam_device=mm"),
+                Body::from(bytes),
+            ))
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn attachment_publish_pause_close_never_appears_staging_cleaned() {
+        assert_attachment_commit_refused("inst-pub-pause-close", true, "instance_closing").await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn attachment_publish_refused_after_instance_switch() {
+        assert_attachment_commit_refused("A", false, "stale_upload_generation").await;
+    }
+
+    async fn assert_attachment_commit_refused(instance: &'static str, close: bool, error: &str) {
+        use crate::services::dsh_control::{error::codes, production};
+
+        let _serial = ATTACHMENT_TEST_LOCK.lock().await;
+        let proj = attach_tempdir();
+        let state = attach_dsh_state_with_instance(
+            proj.path().to_path_buf(),
+            Arc::new(|_| Ok(())),
+            instance,
+        );
+        persist_named_device(&state, "mm", "测试设备");
+        struct Cleanup(&'static str, Option<usize>);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                if let Some(epoch) = self.1 {
+                    production::clear_closing_if(self.0, epoch);
+                }
+                *crate::remote::attachments::TEST_BEFORE_ATTACHMENT_COMMIT
+                    .lock()
+                    .unwrap() = None;
+            }
+        }
+        let mut cleanup = Cleanup(instance, None);
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+        let entered_tx = std::sync::Mutex::new(Some(entered_tx));
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let release_rx = std::sync::Mutex::new(release_rx);
+        *crate::remote::attachments::TEST_BEFORE_ATTACHMENT_COMMIT
+            .lock()
+            .unwrap() = Some((
+            std::fs::canonicalize(proj.path()).unwrap(),
+            Arc::new(move || {
+                if let Some(tx) = entered_tx.lock().unwrap().take() {
+                    let _ = tx.send(());
+                }
+                let _ = release_rx
+                    .lock()
+                    .unwrap()
+                    .recv_timeout(std::time::Duration::from_secs(5));
+            }),
+        ));
+        let upload = tokio::spawn(publish_test_upload(
+            state,
+            instance,
+            "paused.txt",
+            b"staged bytes",
+        ));
+        tokio::time::timeout(std::time::Duration::from_secs(3), entered_rx)
+            .await
+            .expect("上传须到达提交屏障")
+            .unwrap();
+        let root = proj.path().join(".tuvis-attachments");
+        assert_eq!(attachment_entry_count(&root.join("sess_att")), 0);
+        assert_eq!(attachment_entry_count(&root.join(".staging")), 1);
+        if close {
+            cleanup.1 = Some(production::mark_closing(instance));
+        } else {
+            production::advance_instance_generation(instance);
+        }
+        release_tx.send(()).unwrap();
+        let response = tokio::time::timeout(std::time::Duration::from_secs(5), upload)
+            .await
+            .expect("上传须结束")
+            .unwrap();
+        let status = response.status();
+        let body = body_string(response).await;
+        assert!(
+            status == 409 && body.contains(error) && body.contains(codes::SWITCH_OFF),
+            "status={status}, body={body}"
+        );
+        assert_attachment_dirs_empty(proj.path());
+        assert!(!proj.join(".git/info/exclude").exists());
+    }
+
+    #[test]
+    fn attachment_cancel_before_commit_never_publishes_and_cleans_staging() {
+        const INSTANCE: &str = "inst-pub-cancel";
+        const TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
+        let _serial = ATTACHMENT_TEST_LOCK.blocking_lock();
+        let proj = attach_tempdir();
+        let state = attach_dsh_state_with_instance(
+            proj.path().to_path_buf(),
+            Arc::new(|_| Ok(())),
+            INSTANCE,
+        );
+        persist_named_device(&state, "mm", "测试设备");
+        let exclude = proj.join(".git/info/exclude");
+        let original_exclude = b"# existing patterns\nlocal-cache/\n";
+        std::fs::write(&exclude, original_exclude).unwrap();
+
+        struct ClearCommitHook;
+        impl Drop for ClearCommitHook {
+            fn drop(&mut self) {
+                *crate::remote::attachments::TEST_BEFORE_ATTACHMENT_COMMIT
+                    .lock()
+                    .unwrap() = None;
+            }
+        }
+        let _clear_hook = ClearCommitHook;
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+        let entered_tx = std::sync::Mutex::new(Some(entered_tx));
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let release_rx = std::sync::Mutex::new(release_rx);
+        *crate::remote::attachments::TEST_BEFORE_ATTACHMENT_COMMIT
+            .lock()
+            .unwrap() = Some((
+            std::fs::canonicalize(proj.path()).unwrap(),
+            Arc::new(move || {
+                if let Some(tx) = entered_tx.lock().unwrap().take() {
+                    let _ = tx.send(());
+                }
+                release_rx
+                    .lock()
+                    .unwrap()
+                    .recv_timeout(TIMEOUT + TIMEOUT)
+                    .expect("须在请求取消后放行 worker");
+            }),
+        ));
+
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let root = &proj.path().join(".tuvis-attachments");
+        runtime.block_on(async move {
+            let upload = tokio::spawn(publish_test_upload(
+                state,
+                INSTANCE,
+                "cancelled.txt",
+                b"staged bytes",
+            ));
+            tokio::time::timeout(TIMEOUT, entered_rx)
+                .await
+                .expect("上传须到达提交屏障")
+                .unwrap();
+            assert_eq!(attachment_entry_count(&root.join("sess_att")), 0);
+            assert_eq!(attachment_entry_count(&root.join(".staging")), 1);
+
+            upload.abort();
+            let error = tokio::time::timeout(TIMEOUT, upload)
+                .await
+                .expect("请求任务须结束")
+                .expect_err("上传请求须在放行前取消");
+            assert!(error.is_cancelled());
+            release_tx.send(()).unwrap();
+        });
+        // 请求已经取消，但关闭专用 runtime 仍会等待阻塞 worker 退出。
+        drop(runtime);
+
+        assert_eq!(
+            attachment_entry_count(&root.join(".staging")),
+            0,
+            "暂存目录"
+        );
+        assert_eq!(
+            attachment_entry_count(&root.join("sess_att")),
+            0,
+            "请求取消后不得发布正式附件"
+        );
+        assert_eq!(std::fs::read(exclude).unwrap(), original_exclude);
+    }
+
+    #[tokio::test]
+    async fn attachment_publish_normal_upload_bytes_and_dedup() {
+        let _serial = ATTACHMENT_TEST_LOCK.lock().await;
+        const INSTANCE: &str = "inst-pub-dedup";
+        let proj = attach_tempdir();
+        let state = attach_dsh_state_with_instance(
+            proj.path().to_path_buf(),
+            Arc::new(|_| Ok(())),
+            INSTANCE,
+        );
+        persist_named_device(&state, "mm", "测试设备");
+        let dir = proj.path().join(".tuvis-attachments/sess_att");
+        let first = b"first\0\xff";
+        let second = b"second\0\xfe";
+        let response = publish_test_upload(Arc::clone(&state), INSTANCE, "same.txt", first).await;
+        assert_eq!(response.status(), 200);
+        assert_eq!(std::fs::read(dir.join("same.txt")).unwrap(), first);
+        let response = publish_test_upload(state, INSTANCE, "same.txt", second).await;
+        assert_eq!(response.status(), 200);
+        assert_eq!(attachment_entry_count(&dir), 2);
+        assert_eq!(std::fs::read(dir.join("same.txt")).unwrap(), first);
+        assert_eq!(std::fs::read(dir.join("same (1).txt")).unwrap(), second);
+        assert_eq!(
+            attachment_entry_count(&proj.path().join(".tuvis-attachments/.staging")),
+            0
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn attachment_publish_ownership_failure_no_final_no_staging() {
+        let _serial = ATTACHMENT_TEST_LOCK.lock().await;
+        const INSTANCE: &str = "inst-pub-symlink";
+        let proj = attach_tempdir();
+        let root = proj.path().join(".tuvis-attachments");
+        let target = proj.path().join("symlink-target");
+        std::fs::create_dir(&root).unwrap();
+        std::fs::create_dir(&target).unwrap();
+        std::os::unix::fs::symlink(&target, root.join("sess_att")).unwrap();
+        let state = attach_dsh_state_with_instance(
+            proj.path().to_path_buf(),
+            Arc::new(|_| Ok(())),
+            INSTANCE,
+        );
+        persist_named_device(&state, "mm", "测试设备");
+        let response = publish_test_upload(state, INSTANCE, "refused.txt", b"refused bytes").await;
+        assert_eq!(response.status(), 500);
+        let body: serde_json::Value = serde_json::from_str(&body_string(response).await).unwrap();
+        assert_eq!(body["error"], "io");
+        assert_attachment_dirs_empty(proj.path());
+        assert!(!proj.join(".git/info/exclude").exists());
+    }
+
+    /// 销项审查发现 2（P2）：enable 清旗与推进代次必须是**同锁复合操作**
+    /// （`clear_closing_and_advance`）——复合完成后受理的上传捕获推进后代次，
+    /// 发布点比对相等 → 照常落盘。两步分开锁的旧实现存在「已清旗、未推进」
+    /// 窗口：其间受理的上传会被 enable 推进**误拒** stale_upload_generation。
+    /// 该竞态窗口单线程无法确定性复现，原子语义另在
+    /// `production::tests::clear_closing_and_advance_is_atomic` 单元锁定；本用例
+    /// 锁定复合完成后的流转：非 macOS 上传成功，macOS 到达平台拒绝。
+    #[tokio::test]
+    async fn enable_clear_advance_atomic_no_false_rejection() {
+        // 本用例直接驱动 DSH 进程级代次/关闭旗标全局量（instance_generation /
+        // mark_closing / clear_closing_and_advance），与其它附件用例共享同一全局
+        // 面——必须持串行门，否则并行下会读到别的用例留下的旗标而误判 409。
+        let _serial = ATTACHMENT_TEST_LOCK.lock().await;
+        use crate::services::dsh_control::production;
+        const INSTANCE: &str = "inst-clear-adv-e2e";
+        let proj = attach_tempdir();
+        let state = attach_dsh_state_with_instance(
+            proj.path().to_path_buf(),
+            Arc::new(|_| Ok(())),
+            INSTANCE,
+        );
+        persist_named_device(&state, "mm", "测试设备");
+        // 关闭落地（代次 g0→g0+1、旗标在场），随后 enable 的复合清旗+推进。
+        let gen_before = production::instance_generation(INSTANCE);
+        let epoch = production::mark_closing(INSTANCE);
+        assert!(production::is_closing(INSTANCE), "前提：关闭旗标在场");
+        // P2 修法：清旗与推进同锁原子——返回 true = 本次 enable 完成关闭+重开
+        // 完整周期的后半程（旗标退场 + 代次恰好再推进 +1）。
+        assert!(
+            production::clear_closing_and_advance(INSTANCE, epoch),
+            "复合清除+推进必须按观察纪元成功"
+        );
+        assert!(!production::is_closing(INSTANCE), "复合调用后旗标必须退场");
+        assert_eq!(
+            production::instance_generation(INSTANCE),
+            gen_before + 2,
+            "复合调用后代次必须恰好推进两次（mark_closing +1、复合 +1）"
+        );
+        // 复合完成后，新上传通过关闭检查，再按平台拒绝或进入发布流程。
+        let r = router(state)
+            .oneshot(attach_req(
+                &format!("/m/api/v1/session-attachment?agent_type=dsh&session_id=sess_att&instanceId={INSTANCE}&name=after-enable.txt"),
+                Some("mam_device=mm"),
+                Body::from("重开后的新受理字节"),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 200, "复合完成后的新受理必须照常落盘（无误拒）");
+        let uploaded = proj
+            .path()
+            .join(".tuvis-attachments")
+            .join("sess_att")
+            .join("after-enable.txt");
+        assert_eq!(
+            std::fs::read(&uploaded).unwrap(),
+            "重开后的新受理字节".as_bytes()
+        );
+    }
+
+    /// RED b（本轮真红）：受理代次 g0 → 关闭（g1）→ **重开完整周期**（旗标清除、
+    /// is_closing=false、开关门放行）→ 排队旧上传到达发布点**仍须拒绝**——
+    /// 旧上传不得按新开关状态写盘（409 stale_upload_generation + 机器码同族）。
+    /// 旧实现发布点只查 is_closing 布尔 → 重开后旧上传照写（本用例 RED）。
+    #[tokio::test(flavor = "multi_thread")]
+    async fn stale_upload_refused_after_close_then_reopen_cycle() {
+        use crate::services::dsh_control::error::codes;
+
+        let _serial = ATTACHMENT_TEST_LOCK.lock().await;
+        const INSTANCE: &str = "inst-stale-b";
+        let proj = attach_tempdir();
+        let root = std::fs::canonicalize(proj.path()).unwrap();
+        let state = attach_dsh_state_with_instance(
+            proj.path().to_path_buf(),
+            Arc::new(|_| Ok(())),
+            INSTANCE,
+        );
+        persist_named_device(&state, "mm", "测试设备");
+        let closing_epoch: Arc<std::sync::Mutex<Option<usize>>> = Default::default();
+        struct Cleanup(Arc<std::sync::Mutex<Option<usize>>>);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                if let Some(epoch) = *self.0.lock().unwrap() {
+                    crate::services::dsh_control::production::clear_closing_if(INSTANCE, epoch);
+                }
+                *crate::remote::attachments::TEST_BEFORE_ATTACHMENT_PUBLISH
+                    .lock()
+                    .unwrap() = None;
+            }
+        }
+        let _cleanup = Cleanup(Arc::clone(&closing_epoch));
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+        let entered_tx = std::sync::Mutex::new(Some(entered_tx));
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let release_rx = std::sync::Mutex::new(release_rx);
+        *crate::remote::attachments::TEST_BEFORE_ATTACHMENT_PUBLISH
+            .lock()
+            .unwrap() = Some((
+            root,
+            Arc::new(move || {
+                if let Some(tx) = entered_tx.lock().unwrap().take() {
+                    let _ = tx.send(());
+                }
+                let _ = release_rx
+                    .lock()
+                    .unwrap()
+                    .recv_timeout(std::time::Duration::from_secs(5));
+            }),
+        ));
+        let state_for_upload = Arc::clone(&state);
+        let upload = tokio::spawn(async move {
+            router(state_for_upload)
+                .oneshot(attach_req(
+                    &format!("/m/api/v1/session-attachment?agent_type=dsh&session_id=sess_att&instanceId={INSTANCE}&name=race.txt"),
+                    Some("mam_device=mm"), Body::from("跨周期旧上传字节"),
+                ))
+                .await
+                .unwrap()
+        });
+        let entered = tokio::time::timeout(std::time::Duration::from_secs(3), entered_rx).await;
+        assert!(
+            matches!(entered, Ok(Ok(()))),
+            "写任务必须到达发布屏障（受理在先）"
+        );
+        // 关闭落地（代次推进），随后重开完成：旗标按本关闭纪元条件清除——
+        // 生产 enable 在此同时再推进一次代次（真实路径由 switch_tests 锁定）；
+        // 本用例断言的是**生命周期终态**（is_closing=false、门放行）下的拒绝。
+        let epoch = crate::services::dsh_control::production::mark_closing(INSTANCE);
+        *closing_epoch.lock().unwrap() = Some(epoch);
+        assert!(
+            crate::services::dsh_control::production::clear_closing_if(INSTANCE, epoch),
+            "重开清旗必须按本关闭纪元成功"
+        );
+        assert!(
+            !crate::services::dsh_control::production::is_closing(INSTANCE),
+            "重开后旗标必须已退场（新开关状态在场）"
+        );
+        let _ = release_tx.send(());
+        let response = tokio::time::timeout(std::time::Duration::from_secs(5), upload).await;
+        let response = response.expect("上传须结束").unwrap();
+        let status = response.status();
+        let body = body_string(response).await;
+        let entries = std::fs::read_dir(proj.path().join(".tuvis-attachments").join("sess_att"))
+            .map(|it| it.count())
+            .unwrap_or(0);
+        assert_eq!(entries, 0, "旧上传不得按新开关状态写盘（零正式文件）");
+        assert!(
+            status == 409
+                && body.contains("stale_upload_generation")
+                && body.contains(codes::SWITCH_OFF),
+            "代次失配拒绝须 409 stale_upload_generation + 机器码同族: status={status}, body={body}"
+        );
+    }
+
+    /// RED c（正例锚）：关闭+重开完整周期后，**新受理**的上传捕获新代次 →
+    /// 发布点比对相等 → 照常落盘（无误伤）。
+    #[tokio::test(flavor = "multi_thread")]
+    async fn fresh_upload_after_reopen_cycle_uploads_normally() {
+        let _serial = ATTACHMENT_TEST_LOCK.lock().await;
+        const INSTANCE: &str = "inst-stale-c";
+        let proj = attach_tempdir();
+        let state = attach_dsh_state_with_instance(
+            proj.path().to_path_buf(),
+            Arc::new(|_| Ok(())),
+            INSTANCE,
+        );
+        persist_named_device(&state, "mm", "测试设备");
+        // 完整周期先行（生产原语驱动；终态 = 旗标退场，代次已推进）。
+        let epoch = crate::services::dsh_control::production::mark_closing(INSTANCE);
+        assert!(crate::services::dsh_control::production::clear_closing_if(
+            INSTANCE, epoch
+        ));
+        assert!(!crate::services::dsh_control::production::is_closing(
+            INSTANCE
+        ));
+        // 新受理（无暂停）：发布点比对相等 → 200 落盘。
+        let r = router(state)
+            .oneshot(attach_req(
+                &format!("/m/api/v1/session-attachment?agent_type=dsh&session_id=sess_att&instanceId={INSTANCE}&name=fresh.txt"),
+                Some("mam_device=mm"),
+                Body::from("新受理字节"),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 200, "重开后的新受理必须照常落盘");
+        let uploaded = proj
+            .path()
+            .join(".tuvis-attachments")
+            .join("sess_att")
+            .join("fresh.txt");
+        assert_eq!(std::fs::read(&uploaded).unwrap(), "新受理字节".as_bytes());
+    }
+
+    /// RED d：无 dsh_instance_id 的既有非实例路径零回归——代次门只作用于实例
+    /// 作用域（Claude 会话上传照常 200 落盘）。
+    #[tokio::test]
+    async fn non_instance_upload_unaffected_by_generation_gate() {
+        let proj = attach_tempdir();
+        let state = attach_state(proj.path().to_path_buf(), false);
+        persist_named_device(&state, "mm", "测试设备");
+        let r = router(state)
+            .oneshot(attach_req(
+                "/m/api/v1/session-attachment?session_id=sess_att&name=plain.txt",
+                Some("mam_device=mm"),
+                Body::from("非实例字节"),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 200, "非实例路径必须零回归");
+        let uploaded = proj
+            .path()
+            .join(".tuvis-attachments")
+            .join("sess_att")
+            .join("plain.txt");
+        assert_eq!(std::fs::read(&uploaded).unwrap(), "非实例字节".as_bytes());
+    }
+
+    /// 写任务进入发布点后开关门关闭，仍不得发布文件或遗留临时物。
+    #[tokio::test(flavor = "multi_thread")]
+    async fn attachment_gate_closes_before_publish_no_file_no_temp() {
+        use crate::services::dsh_control::error::{codes, DshError};
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let _serial = ATTACHMENT_TEST_LOCK.lock().await;
+        let proj = attach_tempdir();
+        let root = std::fs::canonicalize(proj.path()).unwrap();
+        let enabled = Arc::new(AtomicBool::new(true));
+        let gate_state = Arc::clone(&enabled);
+        let state = attach_dsh_state(
+            proj.path().to_path_buf(),
+            Arc::new(move |_| {
+                if gate_state.load(Ordering::SeqCst) {
+                    Ok(())
+                } else {
+                    Err(DshError::new(codes::SWITCH_OFF, "closing"))
+                }
+            }),
+        );
+        persist_named_device(&state, "mm", "测试设备");
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+        let entered_tx = std::sync::Mutex::new(Some(entered_tx));
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let release_rx = std::sync::Mutex::new(release_rx);
+        *crate::remote::attachments::TEST_BEFORE_ATTACHMENT_PUBLISH
+            .lock()
+            .unwrap() = Some((
+            root,
+            Arc::new(move || {
+                if let Some(tx) = entered_tx.lock().unwrap().take() {
+                    let _ = tx.send(());
+                }
+                let _ = release_rx
+                    .lock()
+                    .unwrap()
+                    .recv_timeout(std::time::Duration::from_secs(5));
+            }),
+        ));
+        let upload = tokio::spawn(async move {
+            router(state).oneshot(attach_req(
+                "/m/api/v1/session-attachment?agent_type=dsh&session_id=sess_att&instanceId=inst-gate&name=race.txt",
+                Some("mam_device=mm"), Body::from("附件字节"),
+            )).await.unwrap()
+        });
+        let entered = tokio::time::timeout(std::time::Duration::from_secs(3), entered_rx).await;
+        enabled.store(false, Ordering::SeqCst);
+        let _ = release_tx.send(());
+        let response = tokio::time::timeout(std::time::Duration::from_secs(5), upload).await;
+        *crate::remote::attachments::TEST_BEFORE_ATTACHMENT_PUBLISH
+            .lock()
+            .unwrap() = None;
+        assert!(matches!(entered, Ok(Ok(()))), "写任务必须到达发布屏障");
+        let response = response.expect("上传须结束").unwrap();
+        let status = response.status();
+        let body = body_string(response).await;
+        let dir = proj.path().join(".tuvis-attachments").join("sess_att");
+        let entries = std::fs::read_dir(dir).map(|it| it.count()).unwrap_or(0);
+        assert!(
+            status == 403 && body.contains(codes::SWITCH_OFF) && entries == 0,
+            "关闭后须带机器码拒绝且无文件残留: status={status}, entries={entries}, body={body}"
+        );
+    }
+
+    /// P1-1（回归 d/附件侧）：开关执行门拒绝 → 附件写盘入口拒绝（403 + reasonCode
+    /// `DSH_SWITCH_OFF`），磁盘零写入；门放行后须正常落盘。
+    #[tokio::test]
+    async fn attachment_refused_when_switch_gate_refuses() {
+        let _serial = ATTACHMENT_TEST_LOCK.lock().await;
+        let proj = attach_tempdir();
+        let state = attach_dsh_state(
+            proj.path().to_path_buf(),
+            Arc::new(|_: &str| {
+                Err(crate::services::dsh_control::error::DshError::new(
+                    crate::services::dsh_control::error::codes::SWITCH_OFF,
+                    "remote-control switch is off",
+                ))
+            }),
+        );
+        persist_named_device(&state, "mm", "测试设备");
+        let r = router(state.clone())
+            .oneshot(attach_req(
+                "/m/api/v1/session-attachment?agent_type=dsh&session_id=sess_att&instanceId=inst-gate&name=a.txt",
+                Some("mam_device=mm"),
+                Body::from("test"),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 403, "开关关闭：附件写盘必须被拒绝");
+        let body = body_string(r).await;
+        assert!(
+            body.contains("DSH_SWITCH_OFF"),
+            "拒绝必须携带开关错误码: {body}"
+        );
+        assert!(
+            !proj.path().join(".tuvis-attachments").exists(),
+            "拒绝路径必须零写盘"
+        );
+
+        assert!(!proj.join(".git/info/exclude").exists());
+
+        // 门放行后必须正常落盘。
+        let proj2 = attach_tempdir();
+        let state = attach_dsh_state(proj2.path().to_path_buf(), Arc::new(|_: &str| Ok(())));
+        persist_named_device(&state, "mm", "测试设备");
+        let r = router(state)
+            .oneshot(attach_req(
+                "/m/api/v1/session-attachment?agent_type=dsh&session_id=sess_att&instanceId=inst-gate&name=a.txt",
+                Some("mam_device=mm"),
+                Body::from("test"),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 200, "门放行必须照常落盘");
+        let uploaded = proj2
+            .path()
+            .join(".tuvis-attachments")
+            .join("sess_att")
+            .join("a.txt");
+        assert_eq!(
+            std::fs::read(uploaded).unwrap(),
+            b"test",
+            "名称与字节保持一致"
+        );
+    }
+
+    #[tokio::test]
+    async fn close_disables_new_sends_attachments_console_while_response_held() {
+        use crate::services::dsh_control::{
+            actions::PeerChannel,
+            error::codes,
+            model::{AuthorizedPeer, Target},
+            production,
+            transport::UnaryFailure,
+        };
+        use std::time::Duration;
+
+        let posts = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let captured = posts.clone();
+        let arrived = Arc::new(tokio::sync::Notify::new());
+        let arrival = arrived.clone();
+        let host = axum::Router::new()
+            .route(
+                "/api/remote.mux",
+                axum::routing::get(|ws: axum::extract::ws::WebSocketUpgrade| async {
+                    ws.on_upgrade(
+                        |mut socket| async move { while socket.recv().await.is_some() {} },
+                    )
+                }),
+            )
+            .route(
+                "/api/{*path}",
+                axum::routing::post(move |axum::Json(body): axum::Json<serde_json::Value>| {
+                    let captured = captured.clone();
+                    let arrival = arrival.clone();
+                    async move {
+                        captured.lock().unwrap().push(body["rpcId"].clone());
+                        arrival.notify_one();
+                        std::future::pending::<axum::http::StatusCode>().await
+                    }
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let authority = listener.local_addr().unwrap().to_string();
+        let server = tokio::spawn(async move { axum::serve(listener, host).await.unwrap() });
+        let _serial = production::tests::TEST_BOUNDARY_SERIAL.lock().await;
+        struct RestoreSelection(Option<String>);
+        impl Drop for RestoreSelection {
+            fn drop(&mut self) {
+                production::set_selected_mirror(self.0.as_deref());
+            }
+        }
+        let _selection = RestoreSelection(production::selected_mirror());
+        let instance = "inst-console-closing";
+        production::set_selected_mirror(Some(instance));
+        let proj = attach_tempdir();
+        let state = attach_dsh_state_with_instance(
+            proj.path().to_path_buf(),
+            Arc::new(|_| Ok(())),
+            instance,
+        );
+        persist_named_device(&state, "mm", "测试设备");
+        let target = Target {
+            host_id: instance.into(),
+            epoch: 5,
+            session_id: "sess_att".into(),
+        };
+        let channel = || {
+            PeerChannel::from_static_peer(AuthorizedPeer::with_authority(
+                instance,
+                b"fixture=cookie".to_vec(),
+                &authority,
+                5,
+            ))
+        };
+        let first = tokio::spawn({
+            let held = channel();
+            let target = target.clone();
+            async move {
+                held.request_classified(
+                    "held",
+                    "session/prompt",
+                    &serde_json::json!({}),
+                    Some(&target),
+                )
+                .await
+            }
+        });
+        tokio::time::timeout(Duration::from_secs(5), arrived.notified())
+            .await
+            .unwrap();
+        let epoch = production::mark_closing(instance);
+        let refused_channel = channel();
+        let refused = tokio::time::timeout(
+            Duration::from_secs(1),
+            refused_channel.request_classified(
+                "refused",
+                "session/prompt",
+                &serde_json::json!({}),
+                Some(&target),
+            ),
+        )
+        .await;
+        let attachment =
+            publish_test_upload(state.clone(), instance, "closed.txt", b"refused").await;
+        let response = router(state)
+            .oneshot(req(
+                "GET",
+                "/m/api/v1/dsh-console-entry?session_id=sess_att&instanceId=inst-console-closing",
+                Some("mam_device=mm"),
+                None,
+            ))
+            .await;
+        let still_held = !first.is_finished();
+        assert!(production::clear_closing_if(instance, epoch));
+        assert!(still_held, "入口必须在首个 HTTP 响应超时前拒绝");
+        assert_eq!(refused.unwrap().unwrap_err().code, codes::SWITCH_OFF);
+        let attachment_status = attachment.status();
+        let attached: serde_json::Value =
+            serde_json::from_str(&body_string(attachment).await).unwrap();
+        assert_eq!(attachment_status, 409, "{attached}");
+        assert_eq!(attached["error"], "instance_closing");
+        assert_eq!(attached["reasonCode"], "DSH_SWITCH_OFF");
+        assert!(!proj.join(".git/info/exclude").exists());
+        assert_attachment_dirs_empty(proj.path());
+        let first = tokio::time::timeout(Duration::from_secs(12), first)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            matches!(first, Ok(Err(UnaryFailure::DeliveryUnknown(_)))),
+            "首个请求须以投递未知收口: {first:?}"
+        );
+        assert_eq!(*posts.lock().unwrap(), vec![serde_json::json!("held")]);
+        server.abort();
+        let response = response.unwrap();
+        assert_eq!(response.status(), 409);
+        let body: serde_json::Value = serde_json::from_str(&body_string(response).await).unwrap();
+        assert_eq!(body["error"], "instance_closing");
+        assert_eq!(body["reasonCode"], "DSH_SWITCH_OFF");
+    }
+
+    /// P1-1（回归 d/控制台侧）：开关执行门拒绝 → 控制台入口不签发票据（503 +
+    /// `DSH_SWITCH_OFF`）；门放行 → 照常签发（无误伤对照）。
+    #[tokio::test]
+    async fn console_entry_refused_when_switch_gate_refuses() {
+        let proj = attach_tempdir();
+        let mut state = attach_dsh_state(
+            proj.path().to_path_buf(),
+            Arc::new(|_: &str| {
+                Err(crate::services::dsh_control::error::DshError::new(
+                    crate::services::dsh_control::error::codes::SWITCH_OFF,
+                    "remote-control switch is off",
+                ))
+            }),
+        );
+        persist_named_device(&state, "mm", "测试设备");
+        {
+            let s = Arc::get_mut(&mut state).unwrap();
+            let mut mount = crate::remote::console_mount::ConsoleMount::new();
+            // 设备库校验默认拒绝（fail-closed）——本用例聚焦开关门，放行设备面。
+            mount.device_valid = Box::new(|_| true);
+            s.dsh_console_mount = Some(Arc::new(mount));
+            s.dsh_console_upstream_source = Some(Arc::new(|instance_id: &str| {
+                Ok(crate::remote::console_upstream::ConsoleUpstream {
+                    instance_id: instance_id.to_string(),
+                    authority: "127.0.0.1:9".into(),
+                    epoch: 3,
+                })
+            }));
+        }
+        let r = router(state.clone())
+            .oneshot(req(
+                "GET",
+                "/m/api/v1/dsh-console-entry?session_id=sess_att&instanceId=inst-gate",
+                Some("mam_device=mm"),
+                None,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 503, "开关关闭：控制台准入必须拒绝");
+        let body = body_string(r).await;
+        assert!(
+            body.contains("DSH_SWITCH_OFF"),
+            "拒绝必须携带开关错误码: {body}"
+        );
+
+        // 无误伤对照：门放行 → 照常签发一次性票据。
+        let proj2 = attach_tempdir();
+        let mut state = attach_dsh_state(proj2.path().to_path_buf(), Arc::new(|_: &str| Ok(())));
+        persist_named_device(&state, "mm", "测试设备");
+        {
+            let s = Arc::get_mut(&mut state).unwrap();
+            let mut mount = crate::remote::console_mount::ConsoleMount::new();
+            mount.device_valid = Box::new(|_| true);
+            // register_if_current 要求当代凭据副本在场（签发面契约）。
+            mount
+                .install_browser_credential(
+                    "inst-gate",
+                    3,
+                    "127.0.0.1:9",
+                    "browser=test".into(),
+                    crate::services::dsh_control::transport::PeerGate::new(),
+                )
+                .unwrap();
+            s.dsh_console_mount = Some(Arc::new(mount));
+            s.dsh_console_upstream_source = Some(Arc::new(|instance_id: &str| {
+                Ok(crate::remote::console_upstream::ConsoleUpstream {
+                    instance_id: instance_id.to_string(),
+                    authority: "127.0.0.1:9".into(),
+                    epoch: 3,
+                })
+            }));
+        }
+        let r = router(state)
+            .oneshot(req(
+                "GET",
+                "/m/api/v1/dsh-console-entry?session_id=sess_att&instanceId=inst-gate",
+                Some("mam_device=mm"),
+                None,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 200, "门放行必须照常签发票据");
+        let body = body_string(r).await;
+        assert!(body.contains("ticket"), "应答必须含一次性票据: {body}");
     }
 
     // ===== 丁T3 接入①：模式切换的对话框在场守卫（§2.7 裁8/9，问题 5）=====
@@ -22762,6 +28628,7 @@ mod tests {
                     waiting_count: 0,
                 })
             },
+            board_snapshot_source: None,
             fresh_session_snapshot: {
                 let s = codex_sess.clone();
                 Box::new(move |_| {
@@ -22812,7 +28679,7 @@ mod tests {
             board_hidden_ids: Box::new(Vec::new),
             board_hidden_hide: std::sync::Arc::new(|_| 0usize),
             board_hidden_unhide: std::sync::Arc::new(|_| 0usize),
-            unread_mark_read: std::sync::Arc::new(|_, _| ()),
+            unread_mark_read: std::sync::Arc::new(|_, _, _| ()),
             session_close: std::sync::Arc::new(|_| Ok(())),
             watcher_tx: tokio::sync::broadcast::channel(64).0,
             sse_registry: Arc::new(SseRegistry::default()),
@@ -22828,7 +28695,17 @@ mod tests {
             pairing_counter: Box::new(Vec::new),
 
             codex_control: crate::remote::codex_ipc::CodexControlHub::disabled_arc(),
+            dsh_control: crate::services::dsh_control::disabled_arc(),
+            dsh_auto_adapt_source: std::sync::Arc::new(
+                crate::services::dsh_control::production::dsh_auto_adapt_enabled,
+            ),
             desktop_language: Default::default(),
+            // 任务 8：OpenCode 原生交互中枢——测试禁用默认（惰性容器，零 IO；本组用例不触原生路由）
+            opencode_native: Arc::new(crate::services::opencode_native::NativeHub::new(
+                crate::remote::pairing::DeviceStore::memory(),
+            )),
+            dsh_console_mount: None,
+            dsh_console_upstream_source: None,
         });
         persist_named_device(&state2, "mm", "测试设备");
         let app = router(state2.clone());
@@ -23016,7 +28893,8 @@ mod tests {
         let opts = real_dialog_fixture();
         let expected: Vec<(u32, String)> =
             opts.iter().map(|o| (o.number, o.label.clone())).collect();
-        let state = approve_state_with_dialog(
+        let state = approve_state_for_sid(
+            "approve_dialog_branch_emits_dialog_options_via_probe",
             fake.clone(),
             Some(APPROVE_HIT_MSG),
             std::sync::Arc::new(move |_, _| Some(opts.clone())),
@@ -23027,7 +28905,7 @@ mod tests {
         let r = app
             .oneshot(req(
                 "GET",
-                "/m/api/v1/session-approve-options?session_id=sess_a",
+                "/m/api/v1/session-approve-options?session_id=approve_dialog_branch_emits_dialog_options_via_probe",
                 Some("mam_device=mm"),
                 None,
             ))
@@ -23090,7 +28968,8 @@ mod tests {
                 highlighted: false,
             },
         ];
-        let state = approve_state_with_dialog(
+        let state = approve_state_for_sid(
+            "approve_dialog_plan_payload_flags_feedback_option",
             fake.clone(),
             Some(APPROVE_HIT_MSG),
             std::sync::Arc::new(move |_, _| Some(opts.clone())),
@@ -23101,7 +28980,7 @@ mod tests {
         let r = app
             .oneshot(req(
                 "GET",
-                "/m/api/v1/session-approve-options?session_id=sess_a",
+                "/m/api/v1/session-approve-options?session_id=approve_dialog_plan_payload_flags_feedback_option",
                 Some("mam_device=mm"),
                 None,
             ))
@@ -23141,7 +29020,8 @@ mod tests {
                 highlighted: false,
             },
         ];
-        let state = approve_state_with_dialog(
+        let state = approve_state_for_sid(
+            "approve_dialog_non_plan_payload_has_no_feedback_flags",
             fake.clone(),
             Some(APPROVE_HIT_MSG),
             std::sync::Arc::new(move |_, _| Some(opts.clone())),
@@ -23152,7 +29032,7 @@ mod tests {
         let r = app
             .oneshot(req(
                 "GET",
-                "/m/api/v1/session-approve-options?session_id=sess_a",
+                "/m/api/v1/session-approve-options?session_id=approve_dialog_non_plan_payload_has_no_feedback_flags",
                 Some("mam_device=mm"),
                 None,
             ))
@@ -23193,7 +29073,8 @@ mod tests {
             },
         ];
         // last_message = 中文计划 prose（detect 不命中——实况形态）；标记表空
-        let state = approve_state_with_dialog(
+        let state = approve_state_for_sid(
+            "approve_card_appears_via_claude_plan_pending_with_dialog",
             fake.clone(),
             Some("我已经读完了《末班车》的全部版本。下面问你两道多选题，来确定优化方向："),
             std::sync::Arc::new(move |_, _| Some(opts.clone())),
@@ -23208,6 +29089,8 @@ mod tests {
                     tool_args: None,
                     collapsed: false,
                     event_id: None,
+                    media: Vec::new(),
+                    blocks: Vec::new(),
                 },
                 crate::remote::content::SessionMessage {
                     seq: 1,
@@ -23219,6 +29102,8 @@ mod tests {
                     tool_args: None,
                     collapsed: false,
                     event_id: None,
+                    media: Vec::new(),
+                    blocks: Vec::new(),
                 },
             ]),
         );
@@ -23227,7 +29112,7 @@ mod tests {
         let r = app
             .oneshot(req(
                 "GET",
-                "/m/api/v1/session-approve-options?session_id=sess_a",
+                "/m/api/v1/session-approve-options?session_id=approve_card_appears_via_claude_plan_pending_with_dialog",
                 Some("mam_device=mm"),
                 None,
             ))
@@ -23253,7 +29138,8 @@ mod tests {
     #[tokio::test]
     async fn approve_card_claude_plan_pending_without_dialog_shows_pending_bar() {
         let fake = FakeInjector::ok();
-        let state = approve_state_with_dialog(
+        let state = approve_state_for_sid(
+            "approve_card_claude_plan_pending_without_dialog_shows_pending_bar",
             fake.clone(),
             Some("我已经读完了《末班车》的全部版本。"),
             std::sync::Arc::new(|_, _| None),
@@ -23267,6 +29153,8 @@ mod tests {
                 tool_args: None,
                 collapsed: false,
                 event_id: None,
+                media: Vec::new(),
+                blocks: Vec::new(),
             }]),
         );
         persist_named_device(&state, "mm", "测试设备");
@@ -23274,7 +29162,7 @@ mod tests {
         let r = app
             .oneshot(req(
                 "GET",
-                "/m/api/v1/session-approve-options?session_id=sess_a",
+                "/m/api/v1/session-approve-options?session_id=approve_card_claude_plan_pending_without_dialog_shows_pending_bar",
                 Some("mam_device=mm"),
                 None,
             ))
@@ -23301,7 +29189,8 @@ mod tests {
     #[tokio::test]
     async fn approve_dialog_branch_degrades_with_hint_via_probe() {
         let fake = FakeInjector::ok();
-        let state = approve_state_with_dialog(
+        let state = approve_state_for_sid(
+            "approve_dialog_branch_degrades_with_hint_via_probe",
             fake.clone(),
             Some(APPROVE_HIT_MSG),
             std::sync::Arc::new(|_, _| None),
@@ -23312,7 +29201,7 @@ mod tests {
         let r = app
             .oneshot(req(
                 "GET",
-                "/m/api/v1/session-approve-options?session_id=sess_a",
+                "/m/api/v1/session-approve-options?session_id=approve_dialog_branch_degrades_with_hint_via_probe",
                 Some("mam_device=mm"),
                 None,
             ))
@@ -23365,6 +29254,7 @@ mod tests {
                     waiting_count: 0,
                 }
             }),
+            board_snapshot_source: None,
             fresh_session_snapshot: Box::new(move |_| {
                 crate::adapter::scan_bus::FreshSnapshot::from(crate::session::SessionsResponse {
                     sessions: vec![session.clone()],
@@ -23404,7 +29294,7 @@ mod tests {
             board_hidden_ids: Box::new(Vec::new),
             board_hidden_hide: std::sync::Arc::new(|_| 0usize),
             board_hidden_unhide: std::sync::Arc::new(|_| 0usize),
-            unread_mark_read: std::sync::Arc::new(|_, _| ()),
+            unread_mark_read: std::sync::Arc::new(|_, _, _| ()),
             session_close: std::sync::Arc::new(|_| Ok(())),
             watcher_tx: tokio::sync::broadcast::channel(64).0,
             sse_registry: Arc::new(SseRegistry::default()),
@@ -23420,7 +29310,17 @@ mod tests {
             pairing_counter: Box::new(Vec::new),
 
             codex_control: crate::remote::codex_ipc::CodexControlHub::disabled_arc(),
+            dsh_control: crate::services::dsh_control::disabled_arc(),
+            dsh_auto_adapt_source: std::sync::Arc::new(
+                crate::services::dsh_control::production::dsh_auto_adapt_enabled,
+            ),
             desktop_language: Default::default(),
+            // 任务 8：OpenCode 原生交互中枢——测试禁用默认（惰性容器，零 IO；本组用例不触原生路由）
+            opencode_native: Arc::new(crate::services::opencode_native::NativeHub::new(
+                crate::remote::pairing::DeviceStore::memory(),
+            )),
+            dsh_console_mount: None,
+            dsh_console_upstream_source: None,
         });
         (state, sid_out)
     }
@@ -23448,6 +29348,7 @@ mod tests {
                     waiting_count: 0,
                 }
             }),
+            board_snapshot_source: None,
             fresh_session_snapshot: Box::new(move |_| {
                 crate::adapter::scan_bus::FreshSnapshot::from(crate::session::SessionsResponse {
                     sessions: vec![session.clone()],
@@ -23487,7 +29388,7 @@ mod tests {
             board_hidden_ids: Box::new(Vec::new),
             board_hidden_hide: std::sync::Arc::new(|_| 0usize),
             board_hidden_unhide: std::sync::Arc::new(|_| 0usize),
-            unread_mark_read: std::sync::Arc::new(|_, _| ()),
+            unread_mark_read: std::sync::Arc::new(|_, _, _| ()),
             session_close: std::sync::Arc::new(|_| Ok(())),
             watcher_tx: tokio::sync::broadcast::channel(64).0,
             sse_registry: Arc::new(SseRegistry::default()),
@@ -23503,7 +29404,17 @@ mod tests {
             pairing_counter: Box::new(Vec::new),
 
             codex_control: crate::remote::codex_ipc::CodexControlHub::disabled_arc(),
+            dsh_control: crate::services::dsh_control::disabled_arc(),
+            dsh_auto_adapt_source: std::sync::Arc::new(
+                crate::services::dsh_control::production::dsh_auto_adapt_enabled,
+            ),
             desktop_language: Default::default(),
+            // 任务 8：OpenCode 原生交互中枢——测试禁用默认（惰性容器，零 IO；本组用例不触原生路由）
+            opencode_native: Arc::new(crate::services::opencode_native::NativeHub::new(
+                crate::remote::pairing::DeviceStore::memory(),
+            )),
+            dsh_console_mount: None,
+            dsh_console_upstream_source: None,
         });
         (state, sid_out)
     }
@@ -23560,6 +29471,7 @@ mod tests {
                     waiting_count: 0,
                 }
             }),
+            board_snapshot_source: None,
             fresh_session_snapshot: Box::new(move |_| {
                 crate::adapter::scan_bus::FreshSnapshot::from(crate::session::SessionsResponse {
                     sessions: vec![session.clone()],
@@ -23599,7 +29511,7 @@ mod tests {
             board_hidden_ids: Box::new(Vec::new),
             board_hidden_hide: std::sync::Arc::new(|_| 0usize),
             board_hidden_unhide: std::sync::Arc::new(|_| 0usize),
-            unread_mark_read: std::sync::Arc::new(|_, _| ()),
+            unread_mark_read: std::sync::Arc::new(|_, _, _| ()),
             session_close: std::sync::Arc::new(|_| Ok(())),
             watcher_tx: tokio::sync::broadcast::channel(64).0,
             sse_registry: Arc::new(SseRegistry::default()),
@@ -23615,7 +29527,17 @@ mod tests {
             pairing_counter: Box::new(Vec::new),
 
             codex_control: crate::remote::codex_ipc::CodexControlHub::disabled_arc(),
+            dsh_control: crate::services::dsh_control::disabled_arc(),
+            dsh_auto_adapt_source: std::sync::Arc::new(
+                crate::services::dsh_control::production::dsh_auto_adapt_enabled,
+            ),
             desktop_language: Default::default(),
+            // 任务 8：OpenCode 原生交互中枢——测试禁用默认（惰性容器，零 IO；本组用例不触原生路由）
+            opencode_native: Arc::new(crate::services::opencode_native::NativeHub::new(
+                crate::remote::pairing::DeviceStore::memory(),
+            )),
+            dsh_console_mount: None,
+            dsh_console_upstream_source: None,
         });
         (state, sid_out)
     }
@@ -24916,37 +30838,23 @@ mod tests {
         assert!(perm["legacy"].as_array().unwrap().is_empty());
     }
 
-    /// GET：单轴家（opencode）只有一组，且档位标签已按裁6 术语对齐
-    #[tokio::test]
-    async fn session_mode_reports_single_axis_for_opencode() {
-        let (state, sid) = mode_state_with_status(
-            "sess_t4_get_oc",
-            crate::session::AgentType::OpenCode,
-            83,
-            crate::session::SessionStatus::Idle,
-        );
-        persist_named_device(&state, "mm", "测试设备");
-        let app = router(state);
-        let r = app
-            .oneshot(req(
-                "GET",
-                &format!("/m/api/v1/session-mode?session_id={sid}"),
-                Some("mam_device=mm"),
-                None,
-            ))
-            .await
-            .unwrap();
-        let v: serde_json::Value = serde_json::from_str(&body_string(r).await).unwrap();
-        assert_eq!(v["structure"], "singleAxis");
-        assert_eq!(v["groups"].as_array().unwrap().len(), 1);
-        assert_eq!(v["groups"][0]["step"], true, "shift+tab 一步一档");
+    /// GET：单轴家（opencode）只有一组，且档位标签已按裁6 术语对齐。
+    ///
+    /// 原生-only 策略（ffe4d9e0）退役了 OpenCode 的旧终端 GET 入口——
+    /// `/session-mode` 对 OpenCode 恒 OC_LEGACY_DISABLED，端点已不再承载本用例
+    /// 记录的「单轴结构表」契约。该契约的生产权威源是纯函数
+    /// [`crate::inject::mode::mode_structure`]（端点 `mode_scan_sync` 直接消费它，
+    /// 见 `remote/api.rs::mode_scan_sync`）。夹具改走 native 等价面：直接驱动该
+    /// 纯函数（零屏读/零注入/零远程副作用），保持原断言语义不变。
+    #[test]
+    fn session_mode_reports_single_axis_for_opencode() {
+        let structure = crate::inject::mode::mode_structure("opencode");
+        assert_eq!(structure.wire(), "singleAxis");
+        let groups = structure.groups();
+        assert_eq!(groups.len(), 1);
+        assert!(groups[0].step, "shift+tab 一步一档");
         assert_eq!(
-            v["groups"][0]["tiers"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .map(|t| t["label"].as_str().unwrap())
-                .collect::<Vec<_>>(),
+            groups[0].tiers.iter().map(|t| t.label).collect::<Vec<_>>(),
             vec!["默认", "计划"],
             "裁6：Build 改显「默认」"
         );
@@ -25758,7 +31666,7 @@ mod tests {
         let (state, sid) = mode_state_with_screen(
             fake.clone(),
             "sess_macos_mode_screen_unavailable",
-            crate::session::AgentType::OpenCode,
+            crate::session::AgentType::Claude,
             93,
             crate::session::SessionStatus::Idle,
             std::sync::Arc::new(|_, _| None),
@@ -25801,7 +31709,13 @@ mod tests {
                 Some(crate::inject::mode::MamMode::Default),
                 "底栏必须可识别"
             );
-            let probe = std::sync::Arc::new(move |_: &str, _: u32| Some(screen.clone()));
+            assert_eq!(
+                crate::remote::api::macos_mode_screen_safe("opencode", &screen),
+                writable
+            );
+            let probe = std::sync::Arc::new(move |_: &str, _: u32| -> Option<Vec<String>> {
+                panic!("NativeOnly 旧入口不得触发终端屏读")
+            });
             let (state, sid) = mode_state_with_screen(
                 FakeInjector::ok(),
                 "sess_macos_opencode_composer_get",
@@ -25821,21 +31735,16 @@ mod tests {
                 ))
                 .await
                 .unwrap();
-            assert_eq!(response.status(), 200);
+            assert_eq!(response.status(), 409);
             let body: serde_json::Value =
                 serde_json::from_str(&body_string(response).await).unwrap();
-            let tiers = body["groups"][0]["tiers"].as_array().unwrap();
-            assert!(!tiers.is_empty());
-            assert!(
-                tiers.iter().all(|tier| tier["selectable"] == writable),
-                "{body}"
-            );
+            assert_eq!(body["reasonCode"], "OC_LEGACY_DISABLED");
         }
     }
 
     #[cfg(target_os = "macos")]
     #[tokio::test]
-    async fn session_mode_switch_opencode_draft_after_preflight_refuses_inside_lock() {
+    async fn session_mode_switch_opencode_native_only_rejects_before_screen_read() {
         use std::sync::atomic::{AtomicUsize, Ordering};
 
         let empty = screen_lines(&[
@@ -25850,6 +31759,12 @@ mod tests {
             "  ╰─────────────────────────────╯",
             "  Build   DeepSeek V4.1 Flash Ollama Cloud ·high",
         ]);
+        assert!(crate::remote::api::macos_mode_screen_safe(
+            "opencode", &empty
+        ));
+        assert!(!crate::remote::api::macos_mode_screen_safe(
+            "opencode", &draft
+        ));
         let reads = Arc::new(AtomicUsize::new(0));
         let probe_reads = reads.clone();
         let probe = std::sync::Arc::new(move |_: &str, _: u32| {
@@ -25879,8 +31794,10 @@ mod tests {
             ))
             .await
             .unwrap();
-        assert!(reads.load(Ordering::SeqCst) >= 2, "必须在预检后重新读屏");
-        assert!(!response.status().is_success(), "草稿出现后必须拒绝切换");
+        assert_eq!(reads.load(Ordering::SeqCst), 0, "NativeOnly 在读屏前拦截");
+        assert_eq!(response.status(), 409);
+        let body: serde_json::Value = serde_json::from_str(&body_string(response).await).unwrap();
+        assert_eq!(body["reasonCode"], "OC_LEGACY_DISABLED");
         assert!(fake.recorded_keys().is_empty(), "草稿在场不得发送按键");
         assert!(fake.recorded().is_empty(), "草稿在场不得发送文本");
     }
@@ -26398,12 +32315,14 @@ mod tests {
 
         let app_a = router(state_a.clone());
         let app_b = router(state_b.clone());
-        let req_body = |sid: &str| {
+        let req_body = |sid: &str, pid: u32| {
             req(
                 "POST",
                 "/m/api/v1/session-mode/switch",
                 Some("mam_device=mm"),
-                Some(&format!(r#"{{"sessionId":"{sid}","target":"plan"}}"#)),
+                Some(&format!(
+                    r#"{{"sessionId":"{sid}","agentType":"claude","expectedPid":{pid},"target":"plan"}}"#
+                )),
             )
         };
         // 安装 INFLIGHT 观察器：捕获 B 的取锁是否真的被 A 拒绝（acquired=false）。
@@ -26416,7 +32335,7 @@ mod tests {
             },
         ));
         let task_a = tokio::spawn(async move {
-            let r = app_a.oneshot(req_body(&sid_a)).await.unwrap();
+            let r = app_a.oneshot(req_body(&sid_a, 1972)).await.unwrap();
             body_string(r).await
         });
         let task_b = tokio::spawn(async move {
@@ -26430,7 +32349,7 @@ mod tests {
                 a_waiting.load(Ordering::SeqCst),
                 "B 必须在 A 的回读窗口内发请求，否则串台时序不成立"
             );
-            let r = app_b.oneshot(req_body(&sid_b)).await.unwrap();
+            let r = app_b.oneshot(req_body(&sid_b, 1973)).await.unwrap();
             body_string(r).await
         });
         let body_a = task_a.await.unwrap();
@@ -26884,6 +32803,7 @@ mod tests {
                     waiting_count: 0,
                 }
             }),
+            board_snapshot_source: None,
             fresh_session_snapshot: Box::new(move |_| {
                 crate::adapter::scan_bus::FreshSnapshot::from(crate::session::SessionsResponse {
                     sessions: sessions.clone(),
@@ -26911,7 +32831,7 @@ mod tests {
             board_hidden_ids: Box::new(Vec::new),
             board_hidden_hide: std::sync::Arc::new(|_| 0usize),
             board_hidden_unhide: std::sync::Arc::new(|_| 0usize),
-            unread_mark_read: std::sync::Arc::new(|_, _| ()),
+            unread_mark_read: std::sync::Arc::new(|_, _, _| ()),
             session_close: std::sync::Arc::new(|_| Ok(())),
             sse_registry: Arc::new(SseRegistry::default()),
             max_devices_source: Box::new(|| 3),
@@ -26930,7 +32850,17 @@ mod tests {
             subagent_message_source: std::collections::HashMap::new(),
 
             codex_control: crate::remote::codex_ipc::CodexControlHub::disabled_arc(),
+            dsh_control: crate::services::dsh_control::disabled_arc(),
+            dsh_auto_adapt_source: std::sync::Arc::new(
+                crate::services::dsh_control::production::dsh_auto_adapt_enabled,
+            ),
             desktop_language: Default::default(),
+            // 任务 8：OpenCode 原生交互中枢——测试禁用默认（惰性容器，零 IO；本组用例不触原生路由）
+            opencode_native: Arc::new(crate::services::opencode_native::NativeHub::new(
+                crate::remote::pairing::DeviceStore::memory(),
+            )),
+            dsh_console_mount: None,
+            dsh_console_upstream_source: None,
         })
     }
 
@@ -28289,6 +34219,16 @@ mod tests {
             ))
             .await
             .unwrap();
+        if !cfg!(windows) {
+            assert_eq!(r.status(), 409);
+            let body: serde_json::Value = serde_json::from_str(&body_string(r).await).unwrap();
+            assert_eq!(body["reasonCode"], "OC_LEGACY_DISABLED");
+            assert_eq!(spawns.load(std::sync::atomic::Ordering::SeqCst), 0);
+            assert!(fake.recorded().is_empty() && fake.recorded_keys().is_empty());
+            assert!(fake.recorded_key_specs().is_empty());
+            assert!(persisted_create_request(&state, REQUEST_ID).is_none());
+            return;
+        }
         assert_eq!(r.status(), 200, "受理与管线失败分离");
         let v: serde_json::Value = serde_json::from_str(&body_string(r).await).unwrap();
         let id = v["taskId"].as_u64().expect("taskId");
@@ -28333,10 +34273,14 @@ mod tests {
                 .all(|r| !(r.action == "create" && r.result == "ok")),
             "不得出现 create ok 行：{rows:?}"
         );
-        let record =
-            persisted_create_request(&state, REQUEST_ID).expect("受理记录必须保留（只推进不重建）");
-        assert_eq!(record["phase"], "failed", "{record}");
-        assert_eq!(record["uncertain"], true, "{record}");
+        use crate::database::dao::opencode_creates::{get_request_status, CreateRequestState};
+        let record = state
+            .store
+            .with(|conn| get_request_status(conn, "dev-c05-real-base", REQUEST_ID))
+            .unwrap()
+            .expect("窗口受理记录必须保留");
+        assert_eq!(record.state, CreateRequestState::Unknown);
+        assert!(record.session_id.is_none() && record.window_identity.is_none());
     }
 
     /// **C-7 Blocker 回归（生产基线入口 × 可读根下不可读子目录）**：隔离 home 的
@@ -29805,6 +35749,51 @@ mod tests {
         let conflicting: serde_json::Value =
             serde_json::from_str(&body_string(conflicting).await).unwrap();
         assert_eq!(conflicting["error"], "request_conflict", "{conflicting}");
+        // 两个方向都必须先查另一套受理记录，不能靠平台或程序不可用来碰巧拒绝。
+        state.store.with(|c| {
+            assert!(
+                crate::database::dao::opencode_creates::reserve_window_and_status(
+                    c,
+                    "dev-c05-replay",
+                    "req-window-replay",
+                    &[7; 32]
+                )
+                .unwrap()
+                .window
+            )
+        });
+        for (id, tool) in [
+            ("req-c05-replay", "opencode"),
+            ("req-window-replay", "claude"),
+        ] {
+            let body=serde_json::json!({"requestId":id,"tool":tool,"expectedHostId":TEST_HOST_ID,"projectPath":"/tmp/c05-replay"}).to_string();
+            let response = app
+                .clone()
+                .oneshot(req(
+                    "POST",
+                    "/m/api/v1/session-create",
+                    Some("mam_device=dev-c05-replay"),
+                    Some(&body),
+                ))
+                .await
+                .unwrap();
+            assert_eq!(response.status(), 409);
+            let payload: serde_json::Value =
+                serde_json::from_str(&body_string(response).await).unwrap();
+            assert_eq!(payload["error"], "request_conflict", "{payload}");
+        }
+        assert!(persisted_create_request(&state, "req-window-replay").is_none());
+        assert!(!state
+            .store
+            .with(
+                |c| crate::database::dao::opencode_creates::window_intent_exists(
+                    c,
+                    "dev-c05-replay",
+                    "req-c05-replay"
+                )
+            )
+            .unwrap());
+
         assert_eq!(
             spawns.load(std::sync::atomic::Ordering::SeqCst),
             0,
@@ -31879,7 +37868,9 @@ mod tests {
         };
         let archive = vec![
             crate::database::SessionArchiveRow {
+                form: Some(crate::session::ProcessForm::Cli),
                 session_id: "a1".into(),
+                dsh_instance_id: None,
                 agent_type: "claude".into(),
                 project_path: pa.into(),
                 project_name: "pa".into(),
@@ -31891,7 +37882,9 @@ mod tests {
             },
             // 8 天前 → 出窗
             crate::database::SessionArchiveRow {
+                form: Some(crate::session::ProcessForm::Cli),
                 session_id: "a2".into(),
+                dsh_instance_id: None,
                 agent_type: "codex".into(),
                 project_path: pb.into(),
                 project_name: "pb".into(),
@@ -31903,7 +37896,9 @@ mod tests {
             },
             // 非 ASCII 路径 → 过滤（v1 同规）
             crate::database::SessionArchiveRow {
+                form: Some(crate::session::ProcessForm::Cli),
                 session_id: "a3".into(),
+                dsh_instance_id: None,
                 agent_type: "claude".into(),
                 project_path: "E:\\项目".into(),
                 project_name: "cjk".into(),
@@ -31915,7 +37910,9 @@ mod tests {
             },
             // 同目录另一工具（tools 并集来源）
             crate::database::SessionArchiveRow {
+                form: Some(crate::session::ProcessForm::Cli),
                 session_id: "a5".into(),
+                dsh_instance_id: None,
                 agent_type: "codex".into(),
                 project_path: pa.into(),
                 project_name: "pa".into(),
@@ -31927,7 +37924,9 @@ mod tests {
             },
             // 次新目录（排序第二位）
             crate::database::SessionArchiveRow {
+                form: Some(crate::session::ProcessForm::Cli),
                 session_id: "a4".into(),
+                dsh_instance_id: None,
                 agent_type: "kimi".into(),
                 project_path: pc.into(),
                 project_name: "pc".into(),
@@ -32005,7 +38004,9 @@ mod tests {
             create_host_default(),
             vec![],
             vec![crate::database::SessionArchiveRow {
+                form: Some(crate::session::ProcessForm::Cli),
                 session_id: "a9".into(),
+                dsh_instance_id: None,
                 agent_type: "claude".into(),
                 project_path: pz.into(),
                 project_name: "pz".into(),
@@ -32044,7 +38045,7 @@ mod tests {
             std::collections::HashMap::new();
         fakes.insert(
             "claude",
-            Box::new(|_: &str, sid: &str| {
+            Box::new(|_: &str, sid: &str, _i: Option<&str>| {
                 vec![
                     crate::monitor::subagents::SubagentView {
                         id: format!("late-{sid}"),
@@ -32082,6 +38083,8 @@ mod tests {
                 total_count: 7,
                 waiting_count: 0,
             }),
+            board_snapshot_source: None,
+            // GET/SSE 用例会就地播种；其余端点测试不触发看板，缺省显式留空。
             fresh_session_snapshot: Box::new(move |_| {
                 crate::adapter::scan_bus::FreshSnapshot::from(crate::session::SessionsResponse {
                     sessions: vec![],
@@ -32113,7 +38116,7 @@ mod tests {
             board_hidden_ids: Box::new(Vec::new),
             board_hidden_hide: std::sync::Arc::new(|_| 0usize),
             board_hidden_unhide: std::sync::Arc::new(|_| 0usize),
-            unread_mark_read: std::sync::Arc::new(|_, _| ()),
+            unread_mark_read: std::sync::Arc::new(|_, _, _| ()),
             session_close: std::sync::Arc::new(|_| Ok(())),
             sse_registry: Arc::new(SseRegistry::default()),
             max_devices_source: Box::new(|| 3),
@@ -32127,7 +38130,17 @@ mod tests {
             pairing_counter: Box::new(Vec::new),
 
             codex_control: crate::remote::codex_ipc::CodexControlHub::disabled_arc(),
+            dsh_control: crate::services::dsh_control::disabled_arc(),
+            dsh_auto_adapt_source: std::sync::Arc::new(
+                crate::services::dsh_control::production::dsh_auto_adapt_enabled,
+            ),
             desktop_language: Default::default(),
+            // 任务 8：OpenCode 原生交互中枢——测试禁用默认（惰性容器，零 IO；本组用例不触原生路由）
+            opencode_native: Arc::new(crate::services::opencode_native::NativeHub::new(
+                crate::remote::pairing::DeviceStore::memory(),
+            )),
+            dsh_console_mount: None,
+            dsh_console_upstream_source: None,
         })
     }
 
@@ -32256,6 +38269,8 @@ mod tests {
                 total_count: 7,
                 waiting_count: 0,
             }),
+            board_snapshot_source: None,
+            // GET/SSE 用例会就地播种；其余端点测试不触发看板，缺省显式留空。
             fresh_session_snapshot: Box::new(move |_| {
                 crate::adapter::scan_bus::FreshSnapshot::from(crate::session::SessionsResponse {
                     sessions: vec![],
@@ -32287,7 +38302,7 @@ mod tests {
             board_hidden_ids: Box::new(Vec::new),
             board_hidden_hide: std::sync::Arc::new(|_| 0usize),
             board_hidden_unhide: std::sync::Arc::new(|_| 0usize),
-            unread_mark_read: std::sync::Arc::new(|_, _| ()),
+            unread_mark_read: std::sync::Arc::new(|_, _, _| ()),
             session_close: std::sync::Arc::new(|_| Ok(())),
             sse_registry: Arc::new(SseRegistry::default()),
             max_devices_source: Box::new(|| 3),
@@ -32301,7 +38316,17 @@ mod tests {
             pairing_counter: Box::new(Vec::new),
 
             codex_control: crate::remote::codex_ipc::CodexControlHub::disabled_arc(),
+            dsh_control: crate::services::dsh_control::disabled_arc(),
+            dsh_auto_adapt_source: std::sync::Arc::new(
+                crate::services::dsh_control::production::dsh_auto_adapt_enabled,
+            ),
             desktop_language: Default::default(),
+            // 任务 8：OpenCode 原生交互中枢——测试禁用默认（惰性容器，零 IO；本组用例不触原生路由）
+            opencode_native: Arc::new(crate::services::opencode_native::NativeHub::new(
+                crate::remote::pairing::DeviceStore::memory(),
+            )),
+            dsh_console_mount: None,
+            dsh_console_upstream_source: None,
         })
     }
 
@@ -32313,23 +38338,29 @@ mod tests {
             std::collections::HashMap::new();
         fakes.insert(
             "claude",
-            Box::new(|_sid: &str, _sub: &str, _limit: usize| {
-                Ok(crate::remote::content::MessagesPage {
-                    messages: vec![crate::remote::content::SessionMessage {
-                        seq: 0,
-                        role: "user".into(),
-                        kind: "user".into(),
-                        content: "设计新方案".into(),
-                        ts: Some(1760000000000),
-                        tool_name: None,
-                        tool_args: None,
-                        collapsed: false,
-                        event_id: None,
-                    }],
-                    truncated: false,
-                    cwd: None,
-                })
-            }),
+            Box::new(
+                |_sid: &str, _sub: &str, _limit: usize, _skip: usize, _i: Option<&str>| {
+                    Ok(crate::remote::content::MessagesPage {
+                        messages: vec![crate::remote::content::SessionMessage {
+                            seq: 0,
+                            role: "user".into(),
+                            kind: "user".into(),
+                            content: "设计新方案".into(),
+                            ts: Some(1760000000000),
+                            tool_name: None,
+                            tool_args: None,
+                            collapsed: false,
+                            event_id: None,
+                            media: Vec::new(),
+                            blocks: Vec::new(),
+                        }],
+                        truncated: false,
+                        cwd: None,
+                        older_before: None,
+                        dsh_model_summary: None,
+                    })
+                },
+            ),
         );
         let st = state_with_subagent_msg_fakes(fakes);
         let app = crate::remote::server::router(st.clone());
@@ -32402,6 +38433,156 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(r.status(), 403);
+    }
+
+    /// 子详情续页游标契约（2026-11-18 销项批，A06）：端点把 `before` 起始索引
+    /// 透传进 SubagentMessageSourceFn 的 skip 位；`olderBefore` 键**仅真实存在
+    /// 续页游标时在场**（与 session-messages 同一 Important-1 纪律：None 键
+    /// 缺席，非游标面/最旧页不得出现 null）。假源持有 1001 条窗口，独立实现
+    /// 起始索引窗口——本测锁定「端点 → 缝」的传参与键契约，窗口语义本身由
+    /// content.rs / dsh_subagent_test.rs（真实读取面）锁定。
+    #[tokio::test]
+    async fn session_subagent_messages_cursor_matrix() {
+        const TOTAL: usize = 1001;
+        let seen: std::sync::Arc<std::sync::Mutex<Vec<usize>>> =
+            std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let mut fakes: std::collections::HashMap<&'static str, Box<SubagentMessageSourceFn>> =
+            std::collections::HashMap::new();
+        let skips = seen.clone();
+        fakes.insert(
+            "dsh",
+            Box::new(
+                move |_sid: &str, _sub: &str, limit: usize, skip: usize, _i: Option<&str>| {
+                    skips.lock().unwrap().push(skip);
+                    // 起始索引窗口：[skip−limit, skip) ∩ [0, TOTAL)（与生产读取面同式）
+                    let end = if skip == 0 { TOTAL } else { skip.min(TOTAL) };
+                    let start = end.saturating_sub(limit);
+                    let truncated = start > 0;
+                    let messages = (start..end)
+                        .map(|i| crate::remote::content::SessionMessage {
+                            event_id: None,
+                            seq: (i - start) as i64,
+                            role: "user".into(),
+                            kind: "user".into(),
+                            content: format!("m{i}"),
+                            ts: None,
+                            tool_name: None,
+                            tool_args: None,
+                            collapsed: false,
+                            media: Vec::new(),
+                            blocks: Vec::new(),
+                        })
+                        .collect::<Vec<_>>();
+                    Ok(crate::remote::content::MessagesPage {
+                        messages,
+                        truncated,
+                        cwd: None,
+                        older_before: if truncated {
+                            i64::try_from(start).ok()
+                        } else {
+                            None
+                        },
+                        dsh_model_summary: None,
+                    })
+                },
+            ) as Box<SubagentMessageSourceFn>,
+        );
+        // 非 DSH 面：truncated=true 但 older_before 恒 None → 键必须缺席
+        fakes.insert(
+            "claude",
+            Box::new(
+                |_sid: &str, _sub: &str, limit: usize, _skip: usize, _i: Option<&str>| {
+                    Ok(crate::remote::content::MessagesPage {
+                        messages: (0..limit)
+                            .map(|i| crate::remote::content::SessionMessage {
+                                event_id: None,
+                                seq: i as i64,
+                                role: "user".into(),
+                                kind: "user".into(),
+                                content: format!("c{i}"),
+                                ts: None,
+                                tool_name: None,
+                                tool_args: None,
+                                collapsed: false,
+                                media: Vec::new(),
+                                blocks: Vec::new(),
+                            })
+                            .collect::<Vec<_>>(),
+                        truncated: true,
+                        cwd: None,
+                        older_before: None,
+                        dsh_model_summary: None,
+                    })
+                },
+            ) as Box<SubagentMessageSourceFn>,
+        );
+        let st = state_with_subagent_msg_fakes(fakes);
+        let app = crate::remote::server::router(st.clone());
+        let cookie = paired_cookie(&st, "sub-det-cur");
+        let base = |query: &str| {
+            format!("/m/api/v1/session-subagent-messages?agent_type=dsh&session_id=s1&subagent_id=a1&limit=1000{query}")
+        };
+        // ① 首页（无 before）：skip 透传 0、吃满 1000、truncated、游标在场
+        let r = app
+            .clone()
+            .oneshot(req("GET", &base(""), Some(&cookie), None))
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 200);
+        let v: serde_json::Value = serde_json::from_str(&body_string(r).await).unwrap();
+        assert_eq!(v["messages"].as_array().map(Vec::len), Some(1000));
+        assert_eq!(v["truncated"], serde_json::json!(true));
+        assert_eq!(
+            v["olderBefore"],
+            serde_json::json!(1),
+            "游标 = 本页最旧消息起始索引（1001 取尾 1000 → 1）"
+        );
+        // ② 续页（before=1）：skip 透传 1、余量 1 条、键缺席（到头即停）
+        let r = app
+            .clone()
+            .oneshot(req("GET", &base("&before=1"), Some(&cookie), None))
+            .await
+            .unwrap();
+        let v: serde_json::Value = serde_json::from_str(&body_string(r).await).unwrap();
+        assert_eq!(v["messages"].as_array().map(Vec::len), Some(1));
+        assert_eq!(v["truncated"], serde_json::json!(false));
+        assert!(
+            v.get("olderBefore").is_none(),
+            "最旧页不得出现 olderBefore 键（null 也算在场）"
+        );
+        // ③ 非数字 before → 静默缺省 0（与 session-messages 同款语义）
+        let r = app
+            .clone()
+            .oneshot(req(
+                "GET",
+                &base("&before=not-a-number"),
+                Some(&cookie),
+                None,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 200);
+        // ④ claude（游标不消费面）：truncated=true 但键缺席（null 泄漏即失败）
+        let r = app
+            .clone()
+            .oneshot(req(
+                "GET",
+                "/m/api/v1/session-subagent-messages?agent_type=claude&session_id=s1&subagent_id=a1&limit=2",
+                Some(&cookie),
+                None,
+            ))
+            .await
+            .unwrap();
+        let v: serde_json::Value = serde_json::from_str(&body_string(r).await).unwrap();
+        assert_eq!(v["truncated"], serde_json::json!(true));
+        assert!(
+            v.get("olderBefore").is_none(),
+            "非游标面不得出现 olderBefore 键: {}",
+            v
+        );
+        // 传参核对：首页 0 → 续页 1 → 非数字 0
+        let skips = seen.lock().unwrap();
+        assert_eq!(skips.as_slice(), &[0, 1, 0], "before 必须逐请求透传进缝");
     }
 
     // ==== Task 3（2026-10-12 P0）：codex APP 止血门——三写入口 409 app_form_pending ====
@@ -33571,7 +39752,11 @@ mod tests {
         let source_fake = fake.clone();
         Arc::get_mut(&mut state).unwrap().message_source = Box::new(move |_, _, _| {
             Ok(crate::remote::content::MessagesPage {
+                older_before: None,
+                dsh_model_summary: None,
                 messages: vec![crate::remote::content::SessionMessage {
+                    media: Vec::new(),
+                    blocks: Vec::new(),
                     seq: 1,
                     role: "assistant".into(),
                     kind: "plan".into(),

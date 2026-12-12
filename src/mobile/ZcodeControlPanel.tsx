@@ -1370,11 +1370,9 @@ export default function ZcodeControlPanel({
       /** C07：回执必须同时命中 store 级租约——外部替换条目时即使复制了同一
        *  attempt 字符串，也不能让旧 XHR 覆盖新条目（租约不可复用）。 */
       const ownsUpload = () => workspaceSendBinding?.ownsAttachmentUpload(id, attempt) ?? true;
-      void uploadAttachment(
-        sessionId,
-        file,
-        ctrl.signal,
-        (loaded, total) => {
+      void uploadAttachment(sessionId, file, {
+        signal: ctrl.signal,
+        onProgress: (loaded, total) => {
           if (!uploadIsCurrent() || !ownsUpload()) return;
           setAttachments((prev) =>
             prev.map((a) =>
@@ -1386,8 +1384,8 @@ export default function ZcodeControlPanel({
         },
         // **C04 / C-1**：上传是跨宿主写——显式带上页面冻结的 hostId + 本面板固定工具
         // （zcode）。hostId 未知时服务端 409 拒绝（本地不兜底发裸 session_id）。
-        expectedHostId ? { expectedHostId, agentType: "zcode" } : undefined
-      )
+        identity: { expectedHostId: hostSource, agentType: "zcode" },
+      })
         .then((res) => {
           if (!uploadIsCurrent()) return;
           if (res === null) throw new ApiError(403, i18n.t("mobile.zcodeControl.deviceInvalid"));

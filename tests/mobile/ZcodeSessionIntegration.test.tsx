@@ -151,6 +151,7 @@ function installFetch(options: { connectionState?: ConnectionState; injectLegacy
     // 阅读链（正文 / 文件 / 子 agent / 模式 / 书签 bootId）
     if (url.includes("/session-messages")) {
       return json({
+        hostId: "test-host",
         messages: [
           msg({ seq: 0, kind: "user", content: "合成正文甲" }),
           msg({ seq: 1, kind: "assistant", content: "合成正文乙" }),
@@ -159,7 +160,7 @@ function installFetch(options: { connectionState?: ConnectionState; injectLegacy
       });
     }
     if (url.includes("/session-files")) {
-      return json({ files: [fileEntry], truncated: false });
+      return json({ hostId: "test-host", files: [fileEntry], truncated: false });
     }
     if (url.includes("/session-subagents")) return json({ subagents: [] });
     if (url.includes("/session-mode")) {
@@ -173,7 +174,13 @@ function installFetch(options: { connectionState?: ConnectionState; injectLegacy
     }
     if (url.includes("/host")) {
       return json({
-        host: { name: "n", platform: "windows", version: "0", bootId: "boot-test" },
+        host: {
+          hostId: "test-host",
+          name: "n",
+          platform: "windows",
+          version: "0",
+          bootId: "boot-test",
+        },
         enabledTools: [],
         installedTools: [],
       });
@@ -187,7 +194,7 @@ function installFetch(options: { connectionState?: ConnectionState; injectLegacy
       if (!options.injectLegacy) throw new Error(`unexpected fetch: ${url}`);
       return json({ status: "delivered" });
     }
-    if (url.includes("/session-queue")) return json({ items: [] });
+    if (url.includes("/session-queue")) return json({ hostId: "test-host", items: [] });
     if (url.includes("/channel")) {
       return json({ via: "lan", limited: false, est_mbps_down: 0, est_mbps_up: 0 });
     }

@@ -100,6 +100,7 @@ fn strict_row_answers(line: &str) -> Option<std::collections::BTreeMap<String, S
 ///   （结果侧坏 id 进作废集合，调用侧坏 id 整窗拒绝），绝不 trim 后配对；
 /// - tool_result 缺**合法 content**（非字符串且非数组）→ 该结果作废；
 /// - 重复结果 / 错误终态 / 无结果 / 结果先于调用 → 该调用不参与收口。
+///
 /// 窗口截断只会让我们看不到更早的调用，不会把无证据当证据。
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub(super) fn claude_closed_calls_from_lines(
@@ -115,14 +116,12 @@ pub(super) fn claude_closed_calls_from_lines(
     let mut calls: Vec<Call> = Vec::new();
     // tool_use_id → (结果行下标, is_error, 同行 toolUseResult.answers)；作废结果不入表。
     // 多结果块行归属不明 → 该行 answers=None（闭合判定不受影响）。
-    let mut results: std::collections::HashMap<
-        String,
-        (
-            usize,
-            bool,
-            Option<std::collections::BTreeMap<String, String>>,
-        ),
-    > = std::collections::HashMap::new();
+    type ResultEntry = (
+        usize,
+        bool,
+        Option<std::collections::BTreeMap<String, String>>,
+    );
+    let mut results = std::collections::HashMap::<String, ResultEntry>::new();
     let mut duplicated_results: std::collections::HashSet<String> =
         std::collections::HashSet::new();
     // 形态不可信的结果（is_error 非 bool / content 非字符串或数组）：该 id 一律
@@ -431,14 +430,14 @@ pub(super) fn claude_native_pending_from_lines(
                             pending = None;
                         }
                     }
-                    "text" if row.get("isMeta").and_then(Value::as_bool) != Some(true) => {
-                        if block
-                            .get("text")?
-                            .as_str()
-                            .is_some_and(|text| !text.trim().is_empty())
-                        {
-                            pending = None;
-                        }
+                    "text"
+                        if row.get("isMeta").and_then(Value::as_bool) != Some(true)
+                            && block
+                                .get("text")?
+                                .as_str()
+                                .is_some_and(|text| !text.trim().is_empty()) =>
+                    {
+                        pending = None;
                     }
                     _ => {}
                 }

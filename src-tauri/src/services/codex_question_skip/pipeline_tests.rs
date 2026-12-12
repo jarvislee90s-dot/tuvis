@@ -2010,6 +2010,25 @@ fn transaction_fault_after_observer_removes_only_new_binding() {
     transaction_assert_fault_rolls_back_and_allows_new_binding(2);
 }
 
+/// 并发隔离回归（CI flaky：`transaction_fault_after_observer_*` 偶发红）：故障停点
+/// 曾是进程级 `AtomicU8`，任一并行用例 `arm`/`disarm` 都会覆盖另一个用例已 armed
+/// 的阶段、或误伤无辜并行 `bind`（含 `Harness::new` 内的初始真实 bind）。
+/// 本测确定性复现该交叉：主线程 armed 期间在另一线程构造 `Harness`（内含真实
+/// bind），其 bind 必须成功、不受主线程故障停点影响。停点现为线程级 `Cell`——
+/// `arm` 与故障检查均同步发生在调用 `bind` 的同一线程（`binding.rs` 停点注释）。
+#[test]
+fn bind_fault_armed_on_this_thread_does_not_fail_bind_on_another_thread() {
+    test_arm_bind_fault(1);
+    let parallel = std::thread::spawn(|| {
+        let _h = Harness::new(true, true, None);
+    });
+    let joined = parallel.join();
+    test_disarm_bind_faults();
+    joined.expect(
+        "parallel bind on another thread must not be failed by this thread's armed bind fault",
+    );
+}
+
 #[test]
 fn transaction_existing_probe_and_committed_abort_preserve_original_binding() {
     let lock = Arc::new(tokio::sync::Mutex::new(()));

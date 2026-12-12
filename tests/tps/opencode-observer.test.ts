@@ -17,10 +17,27 @@
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, onTestFinished, vi } from "vitest";
 // 被测模块：插件源文件本身就是分发产物（嵌入 Tuvis 的同一份字节）
 import { createTpsObserver } from "../../resources/tps/opencode/tuvis-tps-observer.ts";
 import defaultObserver from "../../resources/tps/opencode/tuvis-tps-observer.ts";
+
+const { append } = vi.hoisted(() => ({
+  append:
+    vi.fn<
+      (
+        file: fs.PathOrFileDescriptor,
+        data: string,
+        encoding: "utf8",
+        callback: (error: NodeJS.ErrnoException | null) => void
+      ) => void
+    >(),
+}));
+
+vi.mock("node:fs", async (importOriginal) => ({
+  ...(await importOriginal<typeof fs>()),
+  appendFile: append,
+}));
 
 // ==== 假宿主 harness ====
 
@@ -30,7 +47,9 @@ function factsPath(home: string): string {
 }
 
 function makeTempHome(): string {
-  return fs.mkdtempSync(path.join(os.tmpdir(), "tps-opencode-test-"));
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "tps-opencode-test-"));
+  onTestFinished(() => fs.rmSync(home, { recursive: true, force: true }));
+  return home;
 }
 
 /** 独立注入的测试依赖：临时 home / 固定时钟 / 即时落盘 / identity hash */
@@ -53,67 +72,82 @@ function ev(
   return { id, created, type, data };
 }
 
+type TestHost = {
+  event: { subscribe: () => Promise<unknown> };
+  isDrained?: () => boolean;
+};
+
 /** 假宿主：subscribe 返回一个**自身没有 next** 的合法 AsyncIterable（acceptance 关卡） */
-function fakeHost(events: Array<Record<string, unknown>>) {
+function fakeHost(events: Array<Record<string, unknown>>): TestHost {
   const queue = [...events];
-  let done = false;
-  const stream: Record<symbol, unknown> = {
+  let drained = false;
+  const stream = {
     [Symbol.asyncIterator]() {
       let i = 0;
       return {
-        next: async () => {
+        async next() {
           if (i < queue.length) return { value: queue[i++]!, done: false };
-          done = true;
+          drained = true;
           return { value: undefined, done: true };
         },
       };
     },
   };
   return {
-    event: {
-      subscribe: async () => stream,
-    },
-    isDone: () => done,
+    event: { subscribe: async () => stream },
+    isDrained: () => drained,
   };
 }
 
-/** 等待预期行实际落盘，避免把异步 append 的发起当作完成。 */
+/** 等事件流读完，再冲刷并等到实际写盘回调完成。 */
 async function observe(
   home: string,
   events: Array<Record<string, unknown>>,
-  host: ReturnType<typeof fakeHost>,
+  host: TestHost,
   depsOverride?: Record<string, unknown>,
   expectedDiagnostic?: string
 ): Promise<Array<Record<string, unknown>>> {
-  const observer = createTpsObserver({ ...testDeps(home), ...depsOverride });
-  const teardown = await observer.setup(host as never);
-  const expectedCount = new Set(
-    events.filter((event) => event.type !== "session.usage.updated").map((event) => event.id)
-  ).size;
-  let rows: Array<Record<string, unknown>> = [];
+  const { appendFile } = await vi.importActual<typeof fs>("node:fs");
+  const writes: Array<Promise<NodeJS.ErrnoException | null>> = [];
+  append.mockImplementation((file, data, encoding, callback) => {
+    writes.push(
+      new Promise((resolve) => {
+        appendFile(file, data, encoding, (error) => {
+          callback(error);
+          resolve(error);
+        });
+      })
+    );
+  });
   try {
-    await expect
-      .poll(
-        () => {
-          try {
-            const text = fs.readFileSync(factsPath(home), "utf8");
-            rows = text
-              .split("\n")
-              .filter((line) => line.trim().length > 0)
-              .map((line) => JSON.parse(line) as Record<string, unknown>);
-            return expectedDiagnostic
-              ? rows.some((row) => row.type === expectedDiagnostic)
-              : host.isDone() && factRows(rows).length >= expectedCount;
-          } catch {
-            return false;
-          }
-        },
-        { timeout: 2000, interval: 10 }
-      )
-      .toBe(true);
+    const observer = createTpsObserver({ ...testDeps(home), ...depsOverride });
+    const teardown = await observer.setup(host as never);
+    const { isDrained } = host;
+    let writeErrors: Array<NodeJS.ErrnoException | null>;
+    try {
+      if (isDrained) await vi.waitFor(() => expect(isDrained()).toBe(true));
+    } finally {
+      await teardown?.();
+      writeErrors = await Promise.all(writes);
+    }
+    for (const error of writeErrors) {
+      if (error) throw error;
+    }
+    const text = fs.readFileSync(factsPath(home), "utf8");
+    const rows = text
+      .split("\n")
+      .filter((l) => l.trim().length > 0)
+      .map((l) => JSON.parse(l) as Record<string, unknown>);
+    if (expectedDiagnostic) expect(rows.some((row) => row.type === expectedDiagnostic)).toBe(true);
+    else
+      expect(factRows(rows)).toHaveLength(
+        new Set(
+          events.filter((event) => event.type !== "session.usage.updated").map((event) => event.id)
+        ).size
+      );
     return rows;
   } finally {
-    await teardown?.();
+    append.mockReset();
   }
 }
 
@@ -213,7 +247,6 @@ describe("OpenCode 观察插件（Task 6）", () => {
   });
 
   it("订阅失败有诊断：subscribe 抛错与不可迭代返回值都不静默", async () => {
-    const home = makeTempHome();
     // subscribe 抛错 → 诊断行，setup 本身不向宿主抛
     const throwing = {
       event: {
@@ -222,7 +255,7 @@ describe("OpenCode 观察插件（Task 6）", () => {
         },
       },
     };
-    const rows1 = await observe(home, [], throwing as never, undefined, "diag:subscribe-throw");
+    const rows1 = await observe(makeTempHome(), [], throwing, undefined, "diag:subscribe-throw");
     expect(rows1.some((r) => String(r.type).startsWith("diag:"))).toBe(true);
 
     // 返回值既不可迭代也不是回调 → 诊断行（不猜接口、不静默吞）
@@ -230,7 +263,7 @@ describe("OpenCode 观察插件（Task 6）", () => {
     const rows2 = await observe(
       makeTempHome(),
       [],
-      unsupported as never,
+      unsupported,
       undefined,
       "diag:stream-unsupported"
     );

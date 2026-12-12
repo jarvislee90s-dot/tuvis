@@ -85,7 +85,9 @@ describe("R08 原请求持久身份", () => {
     const f = vi.fn(async (input: RequestInfo | URL) => {
       const url = String(input);
       if (url.includes("/session-create/status")) {
-        expect(url).toBe("/m/api/v1/session-create/status?requestId=req-original");
+        expect(url).toBe(
+          "/m/api/v1/session-create/status?requestId=req-original&expectedHostId=host-a-stable&tool=claude&projectPath=%2Ftmp%2Fp"
+        );
         return new Response(
           JSON.stringify({
             requestId: "req-original",
@@ -111,7 +113,11 @@ describe("R08 原请求持久身份", () => {
       requestId: "req-original",
     });
     expect(accepted).toMatchObject({ requestId: "req-original", taskId: 1 });
-    await fetchCreateStatus("req-original");
+    await fetchCreateStatus("req-original", {
+      expectedHostId: "host-a-stable",
+      tool: "claude",
+      projectPath: "/tmp/p",
+    });
   });
 
   it("R08：原任务查询同时绑定 expectedHostId 与工具，不能只凭 requestId 认领", async () => {
@@ -132,7 +138,11 @@ describe("R08 原请求持久身份", () => {
         )
     );
     vi.stubGlobal("fetch", f);
-    await fetchCreateStatus("req-original", "host-a-stable", "claude", "/tmp/p");
+    await fetchCreateStatus("req-original", {
+      expectedHostId: "host-a-stable",
+      tool: "claude",
+      projectPath: "/tmp/p",
+    });
     const url = new URL(String(f.mock.calls[0][0]), "http://localhost");
     expect(url.searchParams.get("requestId")).toBe("req-original");
     expect(url.searchParams.get("expectedHostId")).toBe("host-a-stable");
@@ -145,9 +155,10 @@ describe("R05 原会话恢复目标", () => {
   it("恢复写请求同时携带核对 hostId 与原工具身份", async () => {
     const f = vi.fn(async () => new Response('{"status":"opening"}', { status: 200 }));
     vi.stubGlobal("fetch", f);
-    await sessionOpen("dead-1", "host-a-stable", "codex");
+    await sessionOpen("dead-1", { expectedHostId: "host-a-stable", agentType: "codex" });
     expect(bodyOf(f)).toEqual({
       sessionId: "dead-1",
+      abandon: false,
       expectedHostId: "host-a-stable",
       agentType: "codex",
     });
@@ -315,6 +326,37 @@ describe("createSession（C10 新建会话投递）", () => {
     expect((r as { reasonCode?: string }).reasonCode).toBeUndefined();
   });
 
+  it.each(["same-request", "other-request"])(
+    "只接受绑定本次 Windows 创建的起窗前拒绝证据（%s）",
+    async (requestId) => {
+      vi.stubGlobal(
+        "fetch",
+        vi.fn(async () =>
+          Response.json(
+            {
+              error: "bad_request",
+              reasonCode: "not_absolute",
+              requestId,
+              retryableBeforeLaunch: true,
+            },
+            { status: 400 }
+          )
+        )
+      );
+      const result = await createSession({
+        tool: "opencode",
+        projectPath: "relative",
+        requestId: "same-request",
+        expectedHostId: "host-a-stable",
+      });
+      expect(result).toEqual({
+        kind: "bad_request",
+        reasonCode: "not_absolute",
+        ...(requestId === "same-request" ? { retryableBeforeLaunch: true } : {}),
+      });
+    }
+  );
+
   it("409 → {kind:'conflict'}（全局单飞占用，不抛异常）", async () => {
     vi.stubGlobal(
       "fetch",
@@ -328,6 +370,36 @@ describe("createSession（C10 新建会话投递）", () => {
       })
     ).toEqual({
       kind: "conflict",
+    });
+  });
+
+  it("409 OC_LEGACY_DISABLED → {kind:'conflict', reasonCode, reason}（策略门拒绝分診，H14 O1）", async () => {
+    // 实测形态（H14 §3.2）：reason 带「OC_LEGACY_DISABLED: 」机器前缀——上屏分診在
+    // 面板层按码走 i18n，api 层只负责把字段带出（与 400 同构）
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(
+        async () =>
+          new Response(
+            JSON.stringify({
+              error: "OC_LEGACY_DISABLED",
+              reasonCode: "OC_LEGACY_DISABLED",
+              reason: "OC_LEGACY_DISABLED: OpenCode 当前仅允许原生交互，旧终端交互已停用",
+            }),
+            { status: 409 }
+          )
+      )
+    );
+    const r = await createSession({
+      tool: "opencode",
+      projectPath: "/tmp/p",
+      expectedHostId: "host-a-stable",
+      requestId: "req-policy",
+    });
+    expect(r).toEqual({
+      kind: "conflict",
+      reasonCode: "OC_LEGACY_DISABLED",
+      reason: "OC_LEGACY_DISABLED: OpenCode 当前仅允许原生交互，旧终端交互已停用",
     });
   });
 
@@ -405,8 +477,15 @@ describe("fetchCreateStatus（C10 新建任务进度轮询）", () => {
         )
     );
     vi.stubGlobal("fetch", f);
-    const s = await fetchCreateStatus(7);
-    expect(f).toHaveBeenCalledWith("/m/api/v1/session-create/status?taskId=7");
+    const s = await fetchCreateStatus(7, {
+      expectedHostId: "host-a",
+      tool: "opencode",
+      projectPath: "C:/proj",
+      requestId: "req-window",
+    });
+    expect(f).toHaveBeenCalledWith(
+      "/m/api/v1/session-create/status?taskId=7&requestId=req-window&expectedHostId=host-a&tool=opencode&projectPath=C%3A%2Fproj"
+    );
     expect(s).toEqual({
       phase: "injecting_first",
       detail: "已注入首句，等待物化",
@@ -431,7 +510,12 @@ describe("fetchCreateStatus（C10 新建任务进度轮询）", () => {
           )
       )
     );
-    const s = await fetchCreateStatus(1);
+    const s = await fetchCreateStatus(1, {
+      expectedHostId: "host-a",
+      tool: "opencode",
+      projectPath: "C:/proj",
+      requestId: "req-window",
+    });
     expect(s).toEqual({ phase: "done", detail: null, sessionId: "sess-9", spawnedPid: 4242 });
   });
 
@@ -459,7 +543,11 @@ describe("fetchCreateStatus（C10 新建任务进度轮询）", () => {
           )
       )
     );
-    const s = await fetchCreateStatus("req-c05", "host-a", "claude", "E:/Proj/Alpha");
+    const s = await fetchCreateStatus("req-c05", {
+      expectedHostId: "host-a",
+      tool: "claude",
+      projectPath: "E:/Proj/Alpha",
+    });
     expect(s).toMatchObject({
       requestId: "req-c05",
       tool: "claude",
@@ -486,7 +574,14 @@ describe("fetchCreateStatus（C10 新建任务进度轮询）", () => {
       "fetch",
       vi.fn(async () => new Response('{"error":"no_task"}', { status: 404 }))
     );
-    expect(await fetchCreateStatus(999)).toEqual({ kind: "no_task" });
+    expect(
+      await fetchCreateStatus(999, {
+        expectedHostId: "host-a",
+        tool: "opencode",
+        projectPath: "C:/proj",
+        requestId: "req-window",
+      })
+    ).toEqual({ kind: "no_task" });
   });
 
   it("500 → 抛 ApiError(500)", async () => {
@@ -494,7 +589,12 @@ describe("fetchCreateStatus（C10 新建任务进度轮询）", () => {
       "fetch",
       vi.fn(async () => new Response('{"error":"internal"}', { status: 500 }))
     );
-    const err = await fetchCreateStatus(7).catch((e: unknown) => e);
+    const err = await fetchCreateStatus(7, {
+      expectedHostId: "host-a",
+      tool: "opencode",
+      projectPath: "C:/proj",
+      requestId: "req-window",
+    }).catch((e: unknown) => e);
     expect(err).toBeInstanceOf(ApiError);
     expect((err as ApiError).status).toBe(500);
   });
@@ -506,7 +606,12 @@ describe("fetchCreateStatus（C10 新建任务进度轮询）", () => {
         throw new TypeError("network down");
       })
     );
-    const err = await fetchCreateStatus(7).catch((e: unknown) => e);
+    const err = await fetchCreateStatus(7, {
+      expectedHostId: "host-a",
+      tool: "opencode",
+      projectPath: "C:/proj",
+      requestId: "req-window",
+    }).catch((e: unknown) => e);
     expect(err).toBeInstanceOf(ApiError);
     expect((err as ApiError).status).toBeNull();
   });

@@ -321,7 +321,9 @@ describe("C04 首帧身份同步竞态", () => {
       return new Response("{}", { status: 404 });
     });
     vi.stubGlobal("fetch", fetchMock);
-    await expect(fetchSessionFiles("claude", "shared", 200, HOST_A)).rejects.toMatchObject({
+    await expect(
+      fetchSessionFiles("claude", "shared", 200, { expectedHostId: HOST_A })
+    ).rejects.toMatchObject({
       status: 409,
     });
     render(<SessionDetail session={session} onBack={() => {}} expectedHostId={HOST_A} />);

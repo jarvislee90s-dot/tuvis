@@ -1,4 +1,12 @@
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { beforeEach, afterEach, describe, expect, it, vi } from "vitest";
+import {
+  DEFAULT_TEST_HOST_ID,
+  installConfirmedTarget,
+  resetConfirmedTarget,
+} from "./support/confirmedTarget";
+beforeEach(() => installConfirmedTarget({ sessions: [["session-1", "codex"]] }));
+afterEach(() => resetConfirmedTarget());
+
 import { fetchSessionModeMenu, sessionModeMenuOpen, sessionModeMenuPick } from "@/mobile/api";
 
 const endpoint = "/m/api/v1/session-mode/menu";
@@ -34,6 +42,8 @@ describe("session mode menu API contract", () => {
     expect(fetchMock.mock.calls[1][0]).toBe(endpoint);
     expect(JSON.parse(fetchMock.mock.calls[1][1].body)).toEqual({
       sessionId,
+      expectedHostId: DEFAULT_TEST_HOST_ID,
+      agentType: "codex",
       action: "pick",
       number: 1,
       screenIdentity,
@@ -56,6 +66,8 @@ describe("session mode menu API contract", () => {
 
     expect(JSON.parse(fetchMock.mock.calls[1][1].body)).toEqual({
       sessionId,
+      expectedHostId: DEFAULT_TEST_HOST_ID,
+      agentType: "codex",
       action: "pick",
       number: 1,
     });

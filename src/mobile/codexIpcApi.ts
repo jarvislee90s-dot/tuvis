@@ -203,11 +203,13 @@ export interface CodexQueueView {
   blockedReasonCode: string | null;
   blockedActionIds?: string[];
   canInterrupt?: boolean;
-  /** S2：打断后持久暂停状态（serde default 向后兼容；唯一解除出口 = /codex/queue/resume）。 */
+  /** 当前线程存在暂停行。旧后端可能省略暂停字段。 */
   queuePaused?: boolean;
   queuePauseReason?: string | null;
   /** 当前展示的最早暂停的稳定身份；恢复请求必须原样回传。旧后端缺省 = 不可定向恢复。 */
   queuePauseToken?: string | null;
+  /** 所有暂停行都可在绑定回合到达终态后自动解除。 */
+  stopPauseAutoResumes?: boolean;
 }
 
 /** 「已进入桌面队列」发送回执 chip（MessageComposer 持有；actionId 是对账锚）。 */
@@ -305,8 +307,10 @@ export interface ProjectedMessage {
   turnImageCount?: number;
   /** 仅服务端预算省略的附件数；与 UI 的 12 图／6 chip 展示限额无关。 */
   omittedArtifactCount?: number;
-  /** T03：正式答复摘要（正文不再重复内部信封标记）。 */
+  /** 兼容旧载荷和客户端的首条正式答复。 */
   interactionAnswer?: CodexInteractionAnswerSummary | null;
+  /** 同一用户消息内的正式答复，按信封顺序排列。 */
+  interactionAnswers?: CodexInteractionAnswerSummary[];
 }
 
 /** T02：逐操作键（serde snake_case）。 */
@@ -648,8 +652,14 @@ function normalizePendingView(pending: PendingView): PendingView {
  *  其他字段原样保留。缺省 ≠ 服务端省略：`omittedArtifactCount` 只由后端预算给出，
  *  旧载荷不会被伪造成「有附件被省略」；`turnStatus` 缺省也不会被伪造成任何终态。 */
 function normalizeProjectedMessage(message: ProjectedMessage): ProjectedMessage {
+  const { interactionAnswer, interactionAnswers, ...rest } = message;
+  const legacyAnswer = asInteractionAnswer(interactionAnswer);
+  const group = Array.isArray(interactionAnswers)
+    ? interactionAnswers.map(asInteractionAnswer).filter((answer) => answer !== null)
+    : [];
+  if (group.length === 0 && legacyAnswer) group.push(legacyAnswer);
   return {
-    ...message,
+    ...rest,
     turnId: message.turnId ?? null,
     // T15：原始状态标量只透出非空字符串；缺省/空串/脏类型 → undefined（保持旧
     // 载荷形状，且绝不被伪造成任何终态）。
@@ -667,11 +677,8 @@ function normalizeProjectedMessage(message: ProjectedMessage): ProjectedMessage 
       typeof message.omittedArtifactCount === "number" && message.omittedArtifactCount >= 0
         ? message.omittedArtifactCount
         : 0,
-    // T03：正式答复摘要（缺省保持 undefined——不改变旧载荷的字段形状；
-    // 有值时归一化，脏值丢弃不半渲染）。
-    ...(message.interactionAnswer === undefined
-      ? {}
-      : { interactionAnswer: asInteractionAnswer(message.interactionAnswer) }),
+    ...(interactionAnswer === undefined ? {} : { interactionAnswer: legacyAnswer }),
+    ...(group.length > 0 ? { interactionAnswers: group } : {}),
   };
 }
 
@@ -1221,11 +1228,14 @@ export async function fetchCodexAction(
 
 /** 拉取本设备在该 Thread 的队列视图（FIFO 位置/暂停原因）。
  *  403（设备失效）→ null（fetchCodexThread 同口径）；其余非 2xx → ApiError。 */
-export async function fetchCodexQueue(sessionId: string): Promise<CodexQueueView | null> {
+export async function fetchCodexQueue(
+  sessionId: string,
+  signal?: AbortSignal
+): Promise<CodexQueueView | null> {
   const q = new URLSearchParams({ session_id: sessionId });
   let r: Response;
   try {
-    r = await fetch(`${CODEX_QUEUE_PATH}?${q}`);
+    r = await fetch(`${CODEX_QUEUE_PATH}?${q}`, signal ? { signal } : undefined);
   } catch (e) {
     throw networkFail("codex/queue", e);
   }
@@ -1421,13 +1431,13 @@ export async function manualResumeCodexAction(
 }
 
 /**
- * 恢复用户已核对的那条暂停（S2：暂停的**唯一**解除出口）。`pauseToken` 来自同一份
+ * 用户显式继续发送时省略令牌，清除整线程暂停。定向恢复须携带令牌。`pauseToken` 来自同一份
  * 队列视图；目标被其他暂停替代时服务端 409，不得改清新暂停。无暂停的重复请求仍
  * 幂等返回 200 `{ok, paused:false}`。
  */
 export async function resumeCodexQueue(
   sessionId: string,
-  pauseToken: string
+  pauseToken?: string
 ): Promise<{ ok: boolean; paused: boolean }> {
   let r: Response;
   try {

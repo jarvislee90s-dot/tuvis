@@ -1,3 +1,4 @@
+import { installConfirmedTarget, resetConfirmedTarget } from "./support/confirmedTarget";
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
@@ -72,6 +73,69 @@ function msg(
     ...overrides,
   };
 }
+
+describe("SessionDetail 窗口元数据显示", () => {
+  it("已核验窗口使用真实状态颜色且不显示未知提示", () => {
+    installFetch();
+    const { container } = render(
+      <SessionDetail
+        session={makeSession({
+          agentType: "opencode",
+          windowIdentity: "window-123",
+          title: "真实标题",
+          status: "processing",
+        })}
+        onBack={() => {}}
+      />
+    );
+    const header = container.querySelector("header")!;
+    expect(within(header).getByText(/真实标题/)).toBeInTheDocument();
+    expect(within(header).queryByText(/回合状态未知/)).not.toBeInTheDocument();
+    const dot = header.querySelector("span.rounded-full.h-2\\.5")!;
+    expect(dot).toBeInTheDocument();
+    expect(dot.className).not.toContain("bg-[var(--mut)]");
+  });
+
+  it("有标题但没有活动时间的窗口仍显示未知提示和灰色状态点", () => {
+    installFetch();
+    const { container } = render(
+      <SessionDetail
+        session={makeSession({
+          agentType: "opencode",
+          windowIdentity: "window-123",
+          title: "已知标题",
+          lastActivityAt: "",
+          status: "processing",
+        })}
+        onBack={() => {}}
+      />
+    );
+    const header = container.querySelector("header")!;
+    expect(within(header).getByText(/已知标题/)).toBeInTheDocument();
+    expect(within(header).getByText(/回合状态未知/)).toBeInTheDocument();
+    expect(header.querySelector("span.rounded-full.h-2\\.5")).toHaveClass("bg-[var(--mut)]");
+  });
+
+  it("缺少标题和活动时间的窗口显示未知提示和灰色状态点", () => {
+    installFetch();
+    const { container } = render(
+      <SessionDetail
+        session={makeSession({
+          agentType: "opencode",
+          windowIdentity: "window-123",
+          title: null,
+          lastActivityAt: "",
+          status: "processing",
+        })}
+        onBack={() => {}}
+      />
+    );
+    const header = container.querySelector("header")!;
+    expect(within(header).getByText(/回合状态未知/)).toBeInTheDocument();
+    const dot = header.querySelector("span.rounded-full.h-2\\.5")!;
+    expect(dot).toHaveClass("bg-[var(--mut)]");
+  });
+});
 
 interface Routes {
   messages?: SessionMessage[];
@@ -148,6 +212,7 @@ let routes: Routes;
 let fetchMock: ReturnType<typeof vi.fn>;
 
 beforeEach(() => {
+  installConfirmedTarget({ hostId: "board-test-host" });
   routes = {};
   resetSessionOptionOperationsForTests();
   // 书签 store 用例间隔离（模块级单例 + localStorage 镜像，不清理会串场——
@@ -170,6 +235,7 @@ beforeEach(() => {
   });
 });
 afterEach(() => {
+  resetConfirmedTarget();
   cleanup();
   vi.unstubAllGlobals();
 });
@@ -197,13 +263,21 @@ function installFetch() {
         return new Response("gone", { status: routes.messagesStatus });
       }
       return new Response(
-        JSON.stringify({ messages: routes.messages ?? [], truncated: routes.truncated === true }),
+        JSON.stringify({
+          hostId: "board-test-host",
+          messages: routes.messages ?? [],
+          truncated: routes.truncated === true,
+        }),
         { status: 200 }
       );
     }
     if (url.includes("/session-files")) {
       return new Response(
-        JSON.stringify({ files: routes.files ?? [], truncated: routes.filesTruncated === true }),
+        JSON.stringify({
+          hostId: "board-test-host",
+          files: routes.files ?? [],
+          truncated: routes.filesTruncated === true,
+        }),
         { status: 200 }
       );
     }
@@ -329,9 +403,17 @@ function installFetch() {
     if (url.includes("/session-subagent-messages")) {
       // 观察台 T6：SubagentDetail 详情载荷桩（本页既有用例不开详情对话框，
       // 缺省空载荷即可——防御 SubagentDetail 挂载时的意外请求）
-      return new Response(JSON.stringify({ messages: [], truncated: false, supported: true }), {
-        status: 200,
-      });
+      return new Response(
+        JSON.stringify({
+          hostId: "board-test-host",
+          messages: [],
+          truncated: false,
+          supported: true,
+        }),
+        {
+          status: 200,
+        }
+      );
     }
     if (url.includes("/channel")) {
       // FilePanel 挂载即拉的通道能力（装饰）：横屏进详情时面板默认打开 → 必走此路。
@@ -982,6 +1064,37 @@ describe("SessionDetail：文件链接化与预览联动", () => {
     expect(shell.getAttribute("data-mode")).toBe("fullscreen");
   });
 
+  it("OpenCode 逐窗文件面板和预览请求携带窗口身份", async () => {
+    installFetch();
+    routes.files = [fileEntry("/tmp/proj/src/app.rs")];
+    routes.fileContent = "window file content";
+    render(
+      <SessionDetail
+        session={makeSession({ agentType: "opencode", windowIdentity: "window-123" })}
+        onBack={() => {}}
+      />
+    );
+    const button = await screen.findByTestId("file-panel-button");
+    expect(button).toBeVisible();
+    await waitFor(() => {
+      const call = fetchMock.mock.calls.find((args: unknown[]) =>
+        String(args[0]).includes("/session-files/guarded?")
+      );
+      expect(call).toBeDefined();
+      expect(new URL(String(call![0]), "http://localhost").searchParams.get("windowIdentity")).toBe(
+        "window-123"
+      );
+    });
+    fireEvent.click(button);
+    fireEvent.click(await screen.findByTestId("file-row-0-open"));
+    expect(await screen.findByTestId("preview-code")).toHaveTextContent("window file content");
+    const call = fetchMock.mock.calls.find((args: unknown[]) => String(args[0]).includes("/file?"));
+    expect(call).toBeDefined();
+    expect(new URL(String(call![0]), "http://localhost").searchParams.get("windowIdentity")).toBe(
+      "window-123"
+    );
+  });
+
   it("Task 2：宽屏打开面板默认 split-h（左对话右列表）", async () => {
     installFetch();
     routes.messages = [msg({ seq: 0, kind: "assistant", content: "hi" })];
@@ -1205,7 +1318,9 @@ describe("SessionDetail：文件链接化与预览联动", () => {
     // 触发一次手动刷新（等价于「数据到达」）让滚动 effect 有可观测量
     const area = screen.getByTestId("message-area");
     Object.defineProperty(area, "scrollHeight", { value: 5000, configurable: true });
-    fireEvent.click(screen.getByTestId("detail-refresh"));
+    await act(async () => {
+      fireEvent.click(screen.getByTestId("detail-refresh"));
+    });
     await waitFor(() => expect(area.scrollTop).toBe(5000));
 
     // 「加载更早消息」应排在消息列表**之前**（用户往上翻到头才点它）
@@ -1260,7 +1375,11 @@ describe("SessionDetail：文件链接化与预览联动", () => {
       );
     });
     Object.defineProperty(area, "scrollHeight", { value: 8000, configurable: true });
-    release(); // 放行 limit=400 响应 → 数据落地 → 补偿对齐
+    // 在同一个 act 内放行并等待响应，再断言提交后的滚动补偿。
+    await act(async () => {
+      release();
+      await gate;
+    });
     await waitFor(() => {
       // 补偿：1000 + (8000 - 5000) = 4000（视线停在原内容处）
       expect(area.scrollTop).toBe(4000);
@@ -1451,9 +1570,16 @@ describe("书签跨加载窗口跳转（M5 P3-c）", () => {
       const url = String(input);
       if (url.includes("/session-messages")) {
         const limit = Number(new URL(url, "http://x").searchParams.get("limit") ?? 200);
-        return new Response(JSON.stringify({ messages: all.slice(-limit), truncated: true }), {
-          status: 200,
-        });
+        return new Response(
+          JSON.stringify({
+            hostId: "board-test-host",
+            messages: all.slice(-limit),
+            truncated: true,
+          }),
+          {
+            status: 200,
+          }
+        );
       }
       if (url.includes("/host")) {
         return new Response(
@@ -1472,7 +1598,10 @@ describe("书签跨加载窗口跳转（M5 P3-c）", () => {
         );
       }
       if (url.includes("/session-files")) {
-        return new Response(JSON.stringify({ files: [], truncated: false }), { status: 200 });
+        return new Response(
+          JSON.stringify({ hostId: "board-test-host", files: [], truncated: false }),
+          { status: 200 }
+        );
       }
       if (url.includes("/session-subagents")) {
         // 观察台 T5：与 installFetch 同口径读 routes.subagents（缺省 []）
@@ -1480,9 +1609,17 @@ describe("书签跨加载窗口跳转（M5 P3-c）", () => {
       }
       if (url.includes("/session-subagent-messages")) {
         // 观察台 T6：详情载荷桩（同 installFetch，缺省空载荷）
-        return new Response(JSON.stringify({ messages: [], truncated: false, supported: true }), {
-          status: 200,
-        });
+        return new Response(
+          JSON.stringify({
+            hostId: "board-test-host",
+            messages: [],
+            truncated: false,
+            supported: true,
+          }),
+          {
+            status: 200,
+          }
+        );
       }
       throw new Error(`unexpected fetch: ${url}`);
     });
@@ -1528,7 +1665,9 @@ describe("书签跨加载窗口跳转（M5 P3-c）", () => {
     // 只放宽等待上限，断言语义不变
     await waitFor(
       () => {
-        expect(fetchMock).toHaveBeenCalledWith(expect.stringContaining("limit=400"));
+        expect(fetchMock).toHaveBeenCalledWith(expect.stringContaining("limit=400"), {
+          redirect: "error",
+        });
       },
       { timeout: 10_000 }
     );
@@ -1664,6 +1803,63 @@ describe("SessionDetail：详情页 10s 轮询（F6）", () => {
       addSpy.mockRestore();
       removeSpy.mockRestore();
     }
+  });
+});
+
+// ==== P1-4（Round-7 Task 4）：轮询周期内同步刷新发送就绪态 ====
+// DSH 恢复后发送就绪态必须在一个轮询周期内自动恢复（复用既有 10s 轮询与
+// send-info 刷新信号，不新增轮询面）；恢复前输入区保持禁用 + reason 展示。
+describe("SessionDetail：轮询同步刷新发送就绪态（P1-4）", () => {
+  /** 只数 /session-send-info 调用（证明就绪态确实被轮询重拉，断言不空转） */
+  function sendInfoCalls(): number {
+    return fetchMock.mock.calls.filter((c: unknown[]) =>
+      String(c[0]).includes("/session-send-info")
+    ).length;
+  }
+
+  beforeEach(() => {
+    vi.useFakeTimers();
+  });
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  it("DSH 恢复后：输入区在下一个轮询周期内自动恢复可用（无需手动刷新）", async () => {
+    installFetch();
+    // 初始 DSH 不可用：composer 禁用（send-disabled-reason 在场 + 输入框 disabled）
+    routes.sendInfo = { injectable: false, channels: [], visibility: "realtime" };
+    render(<SessionDetail session={makeSession()} onBack={() => {}} />);
+    await act(async () => {}); // 挂载首拉（messages + send-info）落地
+    expect(sendInfoCalls()).toBe(1);
+    expect(screen.getByTestId("send-disabled-reason")).toBeInTheDocument();
+    expect(screen.getByTestId("composer-input")).toBeDisabled();
+
+    // 服务端 DSH 恢复（send-info 变为可注入）；页面未做任何手动操作。
+    routes.sendInfo = { injectable: true, channels: ["tmux"], visibility: "realtime" };
+
+    // 一个轮询周期内：就绪态随轮询重拉自动翻转（RED：旧实现轮询只刷消息，
+    // send-info 不重拉 → 输入区保持禁用直到手动刷新）。
+    await act(async () => {
+      vi.advanceTimersByTime(10_000);
+    });
+    expect(sendInfoCalls()).toBe(2);
+    expect(screen.queryByTestId("send-disabled-reason")).not.toBeInTheDocument();
+    expect(screen.getByTestId("composer-input")).toBeEnabled();
+  });
+
+  it("恢复前不误启用：轮询照跑但服务端仍不可用时输入区保持禁用", async () => {
+    installFetch();
+    routes.sendInfo = { injectable: false, channels: [], visibility: "realtime" };
+    render(<SessionDetail session={makeSession()} onBack={() => {}} />);
+    await act(async () => {});
+    expect(screen.getByTestId("send-disabled-reason")).toBeInTheDocument();
+    await act(async () => {
+      vi.advanceTimersByTime(10_000);
+    });
+    // 轮询确实重拉了 send-info（前提自证），但结论仍是不可注入。
+    expect(sendInfoCalls()).toBe(2);
+    expect(screen.getByTestId("send-disabled-reason")).toBeInTheDocument();
+    expect(screen.getByTestId("composer-input")).toBeDisabled();
   });
 });
 
@@ -2204,7 +2400,10 @@ describe("SessionDetail：活状态流（T1）", () => {
           );
         }
         if (url.includes("/session-files")) {
-          return new Response(JSON.stringify({ files: [], truncated: false }), { status: 200 });
+          return new Response(
+            JSON.stringify({ hostId: "board-test-host", files: [], truncated: false }),
+            { status: 200 }
+          );
         }
         if (url.includes("/session-approve-options")) {
           // available=true：红卡真正渲染（false 会自隐，断言会变假阴性）
@@ -2262,9 +2461,17 @@ describe("SessionDetail：活状态流（T1）", () => {
         }
         if (url.includes("/session-subagent-messages")) {
           // 观察台 T6：详情载荷桩（同 installFetch，缺省空载荷）
-          return new Response(JSON.stringify({ messages: [], truncated: false, supported: true }), {
-            status: 200,
-          });
+          return new Response(
+            JSON.stringify({
+              hostId: "board-test-host",
+              messages: [],
+              truncated: false,
+              supported: true,
+            }),
+            {
+              status: 200,
+            }
+          );
         }
         throw new Error(`unexpected fetch: ${url}`);
       })
@@ -2380,7 +2587,7 @@ describe("SessionDetail：问答卡挂载（批次乙 T8 / 丁T1 放宽）", () 
     render(<SessionDetail session={makeSession({ status: "waiting" })} onBack={() => {}} />);
     const card = await screen.findByTestId("question-card");
     expect(screen.getAllByText("等待回答", { exact: true })).toHaveLength(1);
-    fireEvent.click(screen.getByTestId("question-sheet-toggle"));
+    fireEvent.click(await screen.findByTestId("question-sheet-toggle"));
     const dock = screen.getByRole("dialog", { name: "待处理问答" });
     expect(dock).toHaveClass("max-h-[60dvh]", "overflow-hidden");
     const body = card.querySelector("[data-question-sheet-body]");
@@ -2397,7 +2604,7 @@ describe("SessionDetail：问答卡挂载（批次乙 T8 / 丁T1 放宽）", () 
     routes.questionInfo = questionInfo;
     render(<SessionDetail session={makeSession({ status: "waiting" })} onBack={() => {}} />);
     const card = await screen.findByTestId("question-card");
-    const opener = screen.getByRole("button", { name: "展开题目" });
+    const opener = await screen.findByRole("button", { name: "展开题目" });
     opener.focus();
     fireEvent.click(opener);
     const close = screen.getByRole("button", { name: "收起题目" });
@@ -2749,6 +2956,8 @@ describe("SessionDetail：计划待确认条（丁T2）", () => {
     expect(JSON.parse(String((post?.[1] as RequestInit).body))).toEqual({
       sessionId: "sess-1",
       optionId: "dialog:1",
+      agentType: "codex",
+      expectedHostId: "board-test-host",
     });
   });
 });

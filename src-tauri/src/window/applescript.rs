@@ -242,13 +242,6 @@ fn classify_key_script_stderr(stderr: &str) -> (String, WriteDispatchFact) {
     )
 }
 
-pub(crate) fn execute_key_applescript(script: &str) -> Result<(), String> {
-    execute_key_applescript_with_deadline(
-        script,
-        std::time::Instant::now() + std::time::Duration::from_secs(30),
-    )
-}
-
 /// 执行 AppleScript，成功返回 Ok
 pub(crate) fn execute_applescript(script: &str) -> Result<(), String> {
     let output = Command::new("osascript")

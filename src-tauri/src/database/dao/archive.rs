@@ -14,7 +14,9 @@ const ARCHIVE_REFRESH_SECS: i64 = 60;
 /// 归档行（查询投影；first_seen/last_seen/updated_at 均 RFC3339 UTC）
 #[derive(Debug, Clone)]
 pub struct SessionArchiveRow {
+    pub form: Option<crate::session::ProcessForm>,
     pub session_id: String,
+    pub dsh_instance_id: Option<String>,
     pub agent_type: String,
     pub project_path: String,
     pub project_name: String,
@@ -52,7 +54,7 @@ fn last_seen_stale(last_seen: &str) -> bool {
     }
 }
 
-/// 批量登记（全局 DB；挂点：adapter::get_all_sessions_inner 尾部）。
+/// 批量登记（全局 DB；挂点：adapter::get_all_sessions_commit 尾部——Important-2 提交段专属）。
 /// 返回实际写入行数（测试与调试观测用）。**纯读消费入参，不改扫描产物**。
 pub fn register_sessions(sessions: &[Session]) {
     let conn = DB.lock().unwrap();
@@ -66,18 +68,36 @@ pub fn register_sessions_conn(conn: &Connection, sessions: &[Session]) -> usize 
         if s.project_path.trim().is_empty() {
             continue;
         }
-        let existing: Option<(Option<String>, String, String, String)> = conn
+        let instance_key = if s.agent_type == AgentType::Dsh {
+            let Some(id) = s.dsh_instance_id.as_deref().filter(|id| !id.is_empty()) else {
+                continue;
+            };
+            id
+        } else {
+            ""
+        };
+        let form = match s.form {
+            crate::session::ProcessForm::Cli => "cli",
+            crate::session::ProcessForm::App => "app",
+        };
+        let existing = conn
             .query_row(
-                "SELECT title, last_status, project_path, last_seen FROM session_archive WHERE session_id = ?",
-                [&s.id],
-                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+                // P3-1e：主键含 agent_type——同 session_id 的 opencode/claude 是两行，
+                // 查询必须带工具条件，否则会把另一工具的归档当作本工具旧行改写。
+                "SELECT title, last_status, project_path, last_seen, process_form FROM session_archive
+                 WHERE session_id = ?1 AND instance_key = ?2 AND agent_type = ?3",
+                params![s.id, instance_key, s.agent_type.tool_id()],
+                |row| Ok((row.get::<_,Option<String>>(0)?, row.get::<_,String>(1)?, row.get::<_,String>(2)?, row.get::<_,String>(3)?, row.get::<_,Option<String>>(4)?)),
             )
             .ok();
         let status = format!("{:?}", s.status).to_lowercase();
         let (changed, stale) = match &existing {
             None => (true, true),
-            Some((title, last_status, path, seen)) => (
-                *title != s.title || *last_status != status || *path != s.project_path,
+            Some((title, last_status, path, seen, old_form)) => (
+                old_form.as_deref() != Some(form)
+                    || *title != s.title
+                    || *last_status != status
+                    || *path != s.project_path,
                 last_seen_stale(seen),
             ),
         };
@@ -89,16 +109,21 @@ pub fn register_sessions_conn(conn: &Connection, sessions: &[Session]) -> usize 
         // UPDATE 分支不触碰 first_seen 列（天然保留原值），INSERT 分支三时间列同刻
         if existing.is_some() {
             conn.execute(
+                // WHERE 带 agent_type（与主键一致）：只更新本工具的行，绝不动同 ID 的
+                // 另一工具归档；agent_type 是匹配键，不再重复写入 SET。
                 "UPDATE session_archive SET title=?1, last_status=?2, project_path=?3,
-                 project_name=?4, agent_type=?5, last_seen=?6, updated_at=?6 WHERE session_id=?7",
+                 project_name=?4, last_seen=?5, updated_at=?5, process_form=?9
+                 WHERE session_id=?6 AND instance_key=?7 AND agent_type=?8",
                 params![
                     s.title,
                     status,
                     s.project_path,
                     s.project_name,
-                    s.agent_type.tool_id(),
                     now,
-                    s.id
+                    s.id,
+                    instance_key,
+                    s.agent_type.tool_id(),
+                    form
                 ],
             )
             .map(|_| written += 1)
@@ -107,8 +132,8 @@ pub fn register_sessions_conn(conn: &Connection, sessions: &[Session]) -> usize 
             conn.execute(
                 "INSERT INTO session_archive
                  (session_id, agent_type, project_path, project_name, title, last_status,
-                  first_seen, last_seen, updated_at)
-                 VALUES (?1,?2,?3,?4,?5,?6,?7,?7,?7)",
+                  first_seen, last_seen, updated_at, instance_key, process_form)
+                 VALUES (?1,?2,?3,?4,?5,?6,?7,?7,?7,?8,?9)",
                 params![
                     s.id,
                     s.agent_type.tool_id(),
@@ -116,7 +141,9 @@ pub fn register_sessions_conn(conn: &Connection, sessions: &[Session]) -> usize 
                     s.project_name,
                     s.title,
                     status,
-                    now
+                    now,
+                    instance_key,
+                    form
                 ],
             )
             .map(|_| written += 1)
@@ -137,7 +164,7 @@ pub fn query_archive_all() -> Vec<SessionArchiveRow> {
 pub fn query_archive_all_conn(conn: &Connection) -> Vec<SessionArchiveRow> {
     let mut stmt = match conn.prepare(
         "SELECT session_id, agent_type, project_path, project_name, title, last_status,
-                first_seen, last_seen, updated_at
+                first_seen, last_seen, updated_at, NULLIF(instance_key, ''), process_form
          FROM session_archive ORDER BY last_seen DESC",
     ) {
         Ok(s) => s,
@@ -145,6 +172,11 @@ pub fn query_archive_all_conn(conn: &Connection) -> Vec<SessionArchiveRow> {
     };
     stmt.query_map([], |row| {
         Ok(SessionArchiveRow {
+            form: match row.get::<_, Option<String>>(10)?.as_deref() {
+                Some("cli") => Some(crate::session::ProcessForm::Cli),
+                Some("app") => Some(crate::session::ProcessForm::App),
+                _ => None,
+            },
             session_id: row.get(0)?,
             agent_type: row.get(1)?,
             project_path: row.get(2)?,
@@ -154,18 +186,85 @@ pub fn query_archive_all_conn(conn: &Connection) -> Vec<SessionArchiveRow> {
             first_seen: row.get(6)?,
             last_seen: row.get(7)?,
             updated_at: row.get(8)?,
+            dsh_instance_id: row.get(9)?,
         })
     })
     .map(|rows| rows.filter_map(Result::ok).collect())
     .unwrap_or_default()
 }
 
+/// 按实例删除 DSH 归档。
+#[cfg(test)]
+pub(crate) fn delete_instance_archive_conn(
+    conn: &Connection,
+    session_id: &str,
+    instance_id: &str,
+) -> usize {
+    conn.execute(
+        "DELETE FROM session_archive WHERE session_id = ?1 AND instance_key = ?2 AND agent_type = 'dsh'",
+        params![session_id, instance_id],
+    )
+    .unwrap_or(0)
+}
+
+/// 裸 session_id（空实例键）删除的唯一性判定结果（P3 收官 Task 7b）。
+#[derive(Debug, PartialEq, Eq)]
+#[cfg(test)]
+pub(crate) enum DeleteArchivedByBareSessionOutcome {
+    /// 已完成删除；携带实际删除行数（0 = 无可删）。
+    Deleted(usize),
+    /// 同一 SID 的空实例键归档命中多行（跨工具共存）：未删除任何行，
+    /// 调用方必须要求 `agent_type` 消歧。
+    Ambiguous(usize),
+}
+
+/// 裸 session_id 的归档删除（单事务，P3 收官 Task 7b）。
+///
+/// 统计与删除在同一个 `BEGIN IMMEDIATE` 写事务内完成，消除旧实现
+/// 「先统计、后删除」两段式之间的竞态：
+/// - 命中 0 行 → `Deleted(0)`；
+/// - 命中 1 行 → 读出该行完整主键（`session_id` + `instance_key` + `agent_type`），
+///   按**完整主键**删除（绝不按裸 id 扩大删除面），返回实际删除行数；
+/// - 命中 >1 行 → `Ambiguous(命中数)`，**不删任何行**。
+///
+/// 事务提交后才返回；任何 SQLite 错误原样向上传播（调用方映射受控 500），
+/// 绝不折成 `deleted: 0`。
+#[cfg(test)]
+pub(crate) fn delete_archived_by_bare_session_id_conn(
+    conn: &Connection,
+    session_id: &str,
+) -> rusqlite::Result<DeleteArchivedByBareSessionOutcome> {
+    let tx = rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)?;
+    let count: i64 = tx.query_row(
+        "SELECT COUNT(*) FROM session_archive WHERE session_id = ?1 AND instance_key = ''",
+        params![session_id],
+        |r| r.get(0),
+    )?;
+    let outcome = match count {
+        0 => DeleteArchivedByBareSessionOutcome::Deleted(0),
+        1 => {
+            let (sid, instance_key, agent_type): (String, String, String) = tx.query_row(
+                "SELECT session_id, instance_key, agent_type FROM session_archive
+                 WHERE session_id = ?1 AND instance_key = ''",
+                params![session_id],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )?;
+            let deleted = tx.execute(
+                "DELETE FROM session_archive
+                 WHERE session_id = ?1 AND instance_key = ?2 AND agent_type = ?3",
+                params![sid, instance_key, agent_type],
+            )?;
+            DeleteArchivedByBareSessionOutcome::Deleted(deleted)
+        }
+        n => DeleteArchivedByBareSessionOutcome::Ambiguous(n as usize),
+    };
+    tx.commit()?;
+    Ok(outcome)
+}
+
 /// **I6**：归档删除的目标条件（单条或指定工具的全部归档）。
 ///
-/// 为什么不能再只有 `session_id`：`session_archive.session_id` 是主键，但
-/// `agent_type` 可被 `register_sessions_conn` 的原地 UPDATE 改变——用户看到并确认的
-/// 是「某工具的那条记录」，若删除时只按 session_id，就可能删掉「同 session_id 已被
-/// 另一工具替换」的新行。删除条件必须复现用户看到且仍匹配的身份：
+/// 同一会话 ID 可跨工具、跨 DSH 实例共存，单删必须匹配完整主键。
 /// - `agent_type` 必填（由端点层强制）：工具是身份的必需维度；
 /// - `project_path` 可选：调用方带了就参与条件（目录也是「用户看到的那条」的一部分），
 ///   没带则不参与——保持旧数据的可删性（早期行可能没有可靠 project_path）。
@@ -185,6 +284,8 @@ pub fn query_archive_all_conn(conn: &Connection) -> Vec<SessionArchiveRow> {
 pub struct ArchiveDeleteTarget {
     /// 空字符串表示该工具的全部归档；单条删除的会话 ID 必须非空。
     pub session_id: String,
+    /// 缺省仅匹配空实例键。
+    pub instance_key: Option<String>,
     /// 用户看到并确认的工具身份（必填——由端点校验，DAO 不再允许空）
     pub agent_type: String,
     /// 用户看到的项目目录（可选；提供即参与条件）
@@ -204,8 +305,8 @@ pub fn delete_archive(target: Option<&ArchiveDeleteTarget>) -> usize {
 
 /// 同上（连接注入版）。单条删除是「身份 + 版本核验 + 删除」同一语句：
 /// `DELETE ... WHERE session_id = ? AND agent_type = ? AND last_seen = ?
-///  AND (? IS NULL OR project_path = ?)`。
-/// 旧记录被 `register_sessions_conn` UPDATE 换成另一工具（或同工具同目录的新版本）
+///  AND instance_key = ? AND (? IS NULL OR project_path = ?)`。
+/// 旧记录被另一工具替换或同工具同目录更新版本
 /// 后，旧确认的 DELETE 命中 0 行——新行保留，用户看到的记录没被误删。
 /// 版本缺失（`None` / 空白串）**fail closed**：不发 SQL、直接 0（端点层另有 400
 /// `version_required` 门；DAO 兜底保证任何调用面都不可能退回「只按身份删」）。
@@ -229,12 +330,13 @@ pub fn delete_archive_conn(conn: &Connection, target: Option<&ArchiveDeleteTarge
             conn.execute(
                 "DELETE FROM session_archive
                   WHERE session_id = ?1 AND agent_type = ?2 AND last_seen = ?3
-                    AND (?4 IS NULL OR project_path = ?4)",
+                    AND (?4 IS NULL OR project_path = ?4) AND instance_key = ?5",
                 params![
                     target.session_id,
                     target.agent_type,
                     expected_last_seen,
-                    target.project_path
+                    target.project_path,
+                    target.instance_key.as_deref().unwrap_or_default(),
                 ],
             )
             .unwrap_or(0)
@@ -250,14 +352,18 @@ mod tests {
 
     fn mem_conn() -> Connection {
         let conn = Connection::open_in_memory().unwrap();
-        crate::database::schema::init(&conn);
+        crate::database::schema::init(&conn).unwrap();
         conn
     }
 
     fn sess(id: &str, cwd: &str, title: Option<&str>) -> Session {
+        sess_of(id, cwd, title, AgentType::Codex)
+    }
+
+    fn sess_of(id: &str, cwd: &str, title: Option<&str>, agent_type: AgentType) -> Session {
         Session {
             id: id.into(),
-            agent_type: AgentType::Codex,
+            agent_type,
             project_name: "proj-x".into(),
             project_path: cwd.into(),
             title: title.map(Into::into),
@@ -277,7 +383,21 @@ mod tests {
             unread: false,
             turn_termination: crate::session::TurnTermination::Unknown,
             unread_turned_green_at_ms: None,
+            dsh_instance_id: None,
+            dsh_subagent: None,
         }
+    }
+
+    #[test]
+    fn form_change_refreshes_archive_without_waiting_for_age_threshold() {
+        let c = mem_conn();
+        let mut row = sess_of("shared", "/work", None, AgentType::Codex);
+        row.form = crate::session::ProcessForm::App;
+        assert_eq!(register_sessions_conn(&c, std::slice::from_ref(&row)), 1);
+        assert_eq!(query_archive_all_conn(&c)[0].form, Some(row.form));
+        row.form = crate::session::ProcessForm::Cli;
+        assert_eq!(register_sessions_conn(&c, std::slice::from_ref(&row)), 1);
+        assert_eq!(query_archive_all_conn(&c)[0].form, Some(row.form));
     }
 
     #[test]
@@ -346,6 +466,7 @@ mod tests {
             delete_archive_conn(
                 &conn,
                 Some(&ArchiveDeleteTarget {
+                    instance_key: None,
                     session_id: "s1".into(),
                     agent_type: "codex".into(),
                     project_path: None,
@@ -360,6 +481,111 @@ mod tests {
         assert!(query_archive_all_conn(&conn).is_empty());
     }
 
+    #[test]
+    fn same_session_id_across_tools_coexists_and_updates_never_cross() {
+        let conn = mem_conn();
+        // P3-1e 验收：同 session_id、空 instance_key、不同 agent_type 共存两行，互不覆盖
+        assert_eq!(
+            register_sessions_conn(
+                &conn,
+                &[sess_of(
+                    "shared",
+                    "/tmp/claude",
+                    Some("claude 标题"),
+                    AgentType::Claude
+                )]
+            ),
+            1
+        );
+        assert_eq!(
+            register_sessions_conn(
+                &conn,
+                &[sess_of(
+                    "shared",
+                    "/tmp/opencode",
+                    Some("opencode 标题"),
+                    AgentType::OpenCode
+                )]
+            ),
+            1
+        );
+        let rows = query_archive_all_conn(&conn);
+        assert_eq!(rows.len(), 2, "同 ID 的两个工具必须共存两行");
+        let claude = rows
+            .iter()
+            .find(|r| r.agent_type == "claude")
+            .expect("claude 行");
+        let opencode = rows
+            .iter()
+            .find(|r| r.agent_type == "opencode")
+            .expect("opencode 行");
+        assert_eq!(claude.project_path, "/tmp/claude");
+        assert_eq!(claude.title.as_deref(), Some("claude 标题"));
+        assert_eq!(opencode.project_path, "/tmp/opencode");
+        assert_eq!(opencode.title.as_deref(), Some("opencode 标题"));
+
+        // 只更新 claude 行（目录/标题变化）：opencode 行保持原值
+        assert_eq!(
+            register_sessions_conn(
+                &conn,
+                &[sess_of(
+                    "shared",
+                    "/tmp/claude-renamed",
+                    Some("claude 新标题"),
+                    AgentType::Claude
+                )]
+            ),
+            1
+        );
+        let rows = query_archive_all_conn(&conn);
+        assert_eq!(rows.len(), 2);
+        let claude = rows
+            .iter()
+            .find(|r| r.agent_type == "claude")
+            .expect("claude 行");
+        let opencode = rows
+            .iter()
+            .find(|r| r.agent_type == "opencode")
+            .expect("opencode 行");
+        assert_eq!(claude.project_path, "/tmp/claude-renamed");
+        assert_eq!(claude.title.as_deref(), Some("claude 新标题"));
+        assert_eq!(opencode.project_path, "/tmp/opencode");
+        assert_eq!(opencode.title.as_deref(), Some("opencode 标题"));
+
+        // 工具消歧删除：只删指定工具的行，另一侧仍在
+        assert_eq!(
+            delete_archive_conn(
+                &conn,
+                Some(&ArchiveDeleteTarget {
+                    session_id: "shared".into(),
+                    instance_key: None,
+                    agent_type: "claude".into(),
+                    project_path: None,
+                    expected_last_seen: Some(claude.last_seen.clone())
+                })
+            ),
+            1
+        );
+        let rows = query_archive_all_conn(&conn);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].agent_type, "opencode");
+        // 按工具批删剩余归档。
+        assert_eq!(
+            delete_archive_conn(
+                &conn,
+                Some(&ArchiveDeleteTarget {
+                    session_id: String::new(),
+                    instance_key: None,
+                    agent_type: "opencode".into(),
+                    project_path: None,
+                    expected_last_seen: None
+                })
+            ),
+            1
+        );
+        assert!(query_archive_all_conn(&conn).is_empty());
+    }
+
     /// **T01 fail closed**：单条删除缺版本（`None`）或空白版本 → DAO 直接 0 行，
     /// 归档行原样保留（任何调用面都不能退回「只按身份删」）。
     #[test]
@@ -371,6 +597,7 @@ mod tests {
                 delete_archive_conn(
                     &conn,
                     Some(&ArchiveDeleteTarget {
+                        instance_key: None,
                         session_id: "s1".into(),
                         agent_type: "codex".into(),
                         project_path: None,
@@ -384,31 +611,26 @@ mod tests {
         }
     }
 
-    /// **I6 反例（生产 DAO 入口）**：先用生产注册路径把旧行 UPDATE 成另一工具，
-    /// 再执行「旧确认」的删除——必须影响 0 行，新行完整保留。
-    ///
-    /// T01 修正：旧身份夹具必须是**当时真实写入的工具**（`sess()` 默认 codex）。
-    /// 旧版这里写 `"claude"`，而注册的旧行从来不是 claude——断言虽然也是 0 行，
-    /// 但证明的是「从未存在的身份」，不是「工具被替换后的旧身份」，属于假绿。
+    /// 旧记录被移除后，另一工具复用相同 ID，旧确认不得误删新行。
     #[test]
     fn stale_identity_delete_after_tool_replacement_affects_zero_rows() {
         let conn = mem_conn();
         // 旧行：s1 属于 codex（sess() 默认工具）。
         register_sessions_conn(&conn, &[sess("s1", "/tmp/a", Some("旧"))]);
         let old_version = query_archive_all_conn(&conn)[0].last_seen.clone();
-        // 版本列是 now() 原文；睡 2ms 保证「新版 != 旧版」不依赖时钟巧合。
-        std::thread::sleep(std::time::Duration::from_millis(2));
-        // 同 SID 换工具：生产 register 的 UPDATE 分支原地改写 agent_type。
+        assert_eq!(delete_archive_conn(&conn, None), 1);
         let mut replaced = sess("s1", "/tmp/a", Some("新"));
         replaced.agent_type = AgentType::Kimi;
         assert_eq!(register_sessions_conn(&conn, &[replaced]), 1);
-        let new_version = query_archive_all_conn(&conn)[0].last_seen.clone();
-        assert_ne!(new_version, old_version, "前置：UPDATE 必须推进版本");
-        // 旧确认（仍认为它是 codex，且版本停在旧值）→ 身份/版本都不再匹配，0 行。
+        // 故意使两行版本相同，证明仅凭工具身份就能挡住旧确认。
+        conn.execute("UPDATE session_archive SET last_seen = ?1", [&old_version])
+            .unwrap();
+        let new_version = old_version.clone();
         assert_eq!(
             delete_archive_conn(
                 &conn,
                 Some(&ArchiveDeleteTarget {
+                    instance_key: None,
                     session_id: "s1".into(),
                     agent_type: "codex".into(),
                     project_path: None,
@@ -425,6 +647,7 @@ mod tests {
             delete_archive_conn(
                 &conn,
                 Some(&ArchiveDeleteTarget {
+                    instance_key: None,
                     session_id: "s1".into(),
                     agent_type: "kimi".into(),
                     project_path: None,
@@ -472,6 +695,7 @@ mod tests {
             delete_archive_conn(
                 &conn,
                 Some(&ArchiveDeleteTarget {
+                    instance_key: None,
                     session_id: "s1".into(),
                     agent_type: "codex".into(),
                     project_path: Some("/tmp/a".into()),
@@ -488,6 +712,7 @@ mod tests {
             delete_archive_conn(
                 &conn,
                 Some(&ArchiveDeleteTarget {
+                    instance_key: None,
                     session_id: "s1".into(),
                     agent_type: "codex".into(),
                     project_path: Some("/tmp/a".into()),
@@ -510,6 +735,7 @@ mod tests {
             delete_archive_conn(
                 &conn,
                 Some(&ArchiveDeleteTarget {
+                    instance_key: None,
                     session_id: "s1".into(),
                     agent_type: "codex".into(),
                     project_path: Some("/tmp/other".into()),
@@ -523,6 +749,7 @@ mod tests {
             delete_archive_conn(
                 &conn,
                 Some(&ArchiveDeleteTarget {
+                    instance_key: None,
                     session_id: "s1".into(),
                     agent_type: "codex".into(),
                     project_path: Some("/tmp/a".into()),
@@ -531,6 +758,30 @@ mod tests {
             ),
             1
         );
+    }
+
+    #[test]
+    fn versioned_delete_is_scoped_to_dsh_instance() {
+        let conn = mem_conn();
+        for id in ["a", "b"] {
+            let mut session = sess_of("shared", "/tmp/a", None, AgentType::Dsh);
+            session.dsh_instance_id = Some(id.into());
+            assert_eq!(register_sessions_conn(&conn, &[session]), 1);
+        }
+        conn.execute("UPDATE session_archive SET last_seen = 'same'", [])
+            .unwrap();
+        let mut target = ArchiveDeleteTarget {
+            session_id: "shared".into(),
+            instance_key: None,
+            agent_type: "dsh".into(),
+            project_path: None,
+            expected_last_seen: Some("same".into()),
+        };
+        assert_eq!(delete_archive_conn(&conn, Some(&target)), 0);
+        target.instance_key = Some("a".into());
+        assert_eq!(delete_archive_conn(&conn, Some(&target)), 1);
+        assert_eq!(delete_archive_conn(&conn, Some(&target)), 0);
+        assert_eq!(delete_instance_archive_conn(&conn, "shared", "b"), 1);
     }
 
     #[test]
@@ -544,5 +795,65 @@ mod tests {
             Some(AgentType::Dsh)
         ));
         assert!(agent_type_from_tool_id("unknown-tool").is_none());
+    }
+
+    /// Task 7b：裸 SID 删除单事务——0 行/1 行/>1 行三态，且任何 SQLite 错误向上传播。
+    #[test]
+    fn bare_session_delete_single_transaction_outcomes() {
+        let conn = mem_conn();
+        // 0 行：无可删。
+        assert_eq!(
+            delete_archived_by_bare_session_id_conn(&conn, "absent").unwrap(),
+            DeleteArchivedByBareSessionOutcome::Deleted(0)
+        );
+        // 1 行：按完整主键删除，只删该行（同库其它行保留）。
+        register_sessions_conn(
+            &conn,
+            &[
+                sess_of("bare-one", "/tmp/a", Some("t1"), AgentType::Codex),
+                sess_of("bare-two", "/tmp/b", Some("t2"), AgentType::Kimi),
+            ],
+        );
+        assert_eq!(
+            delete_archived_by_bare_session_id_conn(&conn, "bare-one").unwrap(),
+            DeleteArchivedByBareSessionOutcome::Deleted(1)
+        );
+        let rows = query_archive_all_conn(&conn);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].session_id, "bare-two");
+        // >1 行：多义信号，一行未删。
+        register_sessions_conn(
+            &conn,
+            &[
+                sess_of("shared-bare", "/tmp/c", Some("c"), AgentType::Claude),
+                sess_of("shared-bare", "/tmp/d", Some("d"), AgentType::OpenCode),
+            ],
+        );
+        assert_eq!(
+            delete_archived_by_bare_session_id_conn(&conn, "shared-bare").unwrap(),
+            DeleteArchivedByBareSessionOutcome::Ambiguous(2)
+        );
+        let rows = query_archive_all_conn(&conn);
+        assert_eq!(rows.len(), 3, "多义时不得删除任何行");
+        assert_eq!(
+            rows.iter()
+                .filter(|row| row.session_id == "shared-bare")
+                .count(),
+            2
+        );
+    }
+
+    /// Task 7b：SQLite 错误向上传播（不折成 `deleted: 0`）。
+    #[test]
+    fn bare_session_delete_propagates_sqlite_errors() {
+        let conn = mem_conn();
+        conn.execute_batch("DROP TABLE session_archive").unwrap();
+        let error = delete_archived_by_bare_session_id_conn(&conn, "any")
+            .expect_err("表缺失必须向上传播 SQLite 错误");
+        assert!(
+            error.to_string().to_lowercase().contains("session_archive")
+                || error.to_string().to_lowercase().contains("no such table"),
+            "错误必须来自真实查询失败: {error}"
+        );
     }
 }

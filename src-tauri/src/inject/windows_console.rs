@@ -46,16 +46,19 @@ use once_cell::sync::Lazy;
 use windows::core::Error as WinError;
 use windows::core::HRESULT;
 use windows::Win32::Foundation::{
-    CloseHandle, ERROR_INSUFFICIENT_BUFFER, GENERIC_READ, GENERIC_WRITE, HANDLE,
+    CloseHandle, ERROR_INSUFFICIENT_BUFFER, FILETIME, GENERIC_READ, GENERIC_WRITE, HANDLE,
 };
 use windows::Win32::Storage::FileSystem::{
     CreateFileW, FILE_FLAGS_AND_ATTRIBUTES, FILE_SHARE_MODE, FILE_SHARE_READ, FILE_SHARE_WRITE,
     OPEN_EXISTING,
 };
 use windows::Win32::System::Console::{
-    AttachConsole, FreeConsole, GetConsoleScreenBufferInfo, GetNumberOfConsoleInputEvents,
-    ReadConsoleOutputAttribute, ReadConsoleOutputCharacterW, WriteConsoleInputW,
-    CONSOLE_SCREEN_BUFFER_INFO, COORD, INPUT_RECORD, KEY_EVENT,
+    AttachConsole, FreeConsole, GetConsoleProcessList, GetConsoleScreenBufferInfo,
+    GetNumberOfConsoleInputEvents, ReadConsoleOutputAttribute, ReadConsoleOutputCharacterW,
+    WriteConsoleInputW, CONSOLE_SCREEN_BUFFER_INFO, COORD, INPUT_RECORD, KEY_EVENT,
+};
+use windows::Win32::System::Threading::{
+    GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{MapVirtualKeyW, VkKeyScanW, MAPVK_VK_TO_VSC};
 
@@ -408,6 +411,181 @@ fn attach(pid: u32) -> Result<(), u32> {
     }
 }
 
+/// 严格 PID 注入骨架的**同控制台成员复核**（阻断①的「实际发键验证」落点）：
+/// 附加后读 `GetConsoleProcessList`，要求列表含目标 pid 且**不含本进程**（附加后
+/// 本进程也会在列表里，值 = 调用方自身，允许）——更关键的是：确认我们读/写的
+/// 控制台**确实属于目标进程所在的那个控制台**，而不是意外附加到别处。
+/// 语义边界：`GetConsoleProcessList` 返回的是**当前附加控制台**的进程集合；调用方
+/// 已在 `attach(pid)` 成功之后才调用，故列表必然含 pid。真正要防的是「pid 是宿主
+/// （cmd/conhost）而不是 TUI 本体」——那需要一条**独立于当前附加态**的成员判定，
+/// 因此本函数额外接受 `expected_tui_pid` 之外的第二个 pid（宿主 pid）：
+/// 若 `session_pid == host_pid`（调用方判定目标是宿主而非 TUI），直接返回 false。
+///
+/// 生产消费：共享新建在 tracked 路径上**先 attach 再复核**，复核失败即零写入。
+pub(crate) fn console_contains_pid(session_pid: u32, host_pid: Option<u32>) -> (bool, Vec<u32>) {
+    let mut members = [0u32; 64];
+    // SAFETY: FFI 调用；members 为本函数栈上缓冲，长度即容量。
+    let count = unsafe { GetConsoleProcessList(&mut members) } as usize;
+    let list: Vec<u32> = members[..count.min(members.len())].to_vec();
+    let same_as_host =
+        host_pid.is_some_and(|host| list.contains(&host) && !list.contains(&session_pid));
+    (list.contains(&session_pid) && !same_as_host, list)
+}
+
+/// **严格 PID 注入骨架**（共享新建首句，2026-12-09 规格复审阻断①）：只附加
+/// `pid` 本体——**不做祖先回退**。语义与 [`inject_via`] 的唯一区别就是
+/// [`resolve_target`] 那一层：共享新建的「本请求新窗」在不成立时必须**失败**，
+/// 绝不能把首句写进宿主（cmd/conhost）的祖先控制台（那可能是另一个用户窗口）。
+/// 附加失败 → 结构化 `INJECT_STRICT_ATTACH_FAILED`，零写入。
+///
+/// **代际钉住（2026-12-09 二轮复审）**：调用方在入锁前做过的 `confirm_target`
+/// 只管到那一刻；等 [`CONSOLE_OP`] 锁期间目标可能退出且 PID 被复用。因此本骨架
+/// 在同临界区内：`OpenProcess` 持有候选句柄 → `GetProcessTimes` 比对期望的 OS
+/// 创建毫秒并检查未退出 → `AttachConsole` → 成员复核，全程持句柄（防退出后被
+/// 复用/句柄回收）；任一环节不符即结构化失败、零写入。
+/// **锁纪律同 [`inject_via`]**：调用方须已持 [`CONSOLE_OP`] 锁（本函数无锁内部版）。
+fn inject_via_strict<T>(
+    pid: u32,
+    expected_creation_filetime: u64,
+    write: impl FnOnce(HANDLE) -> Result<T, String>,
+) -> Result<T, String> {
+    let (mut guard, _process) = attach_strict(pid, expected_creation_filetime)?;
+    // SAFETY: FFI 调用；句柄生命周期收敛于本函数（下方无条件 CloseHandle）
+    let handle = unsafe { open_conin() }?;
+    let result = write(handle);
+    // SAFETY: FFI 调用；handle 为本函数刚打开的内核句柄
+    unsafe {
+        let _ = CloseHandle(handle);
+    }
+    if let Err(code) = guard.release() {
+        return Err(format!(
+            "{ERR_POSSIBLY_DELIVERED}INJECT_FREE_CONSOLE_FAILED: 0x{code:08X}"
+        ));
+    }
+    result
+}
+
+/// **严格 PID 屏读骨架**（2026-12-09 复审修正）：与 [`inject_via_strict`] 同一
+/// 「只附加目标本体、代际钉住、成员复核、不落祖先」纪律，但打开的是**屏幕缓冲
+/// `CONOUT$`**——`CONIN$`（输入缓冲）交给 `GetConsoleScreenBufferInfo` /
+/// `ReadConsoleOutputCharacterW` 必读失败。锁纪律同 [`inject_via_strict`]：
+/// 调用方须已持 [`CONSOLE_OP`] 锁。
+fn read_via_strict<T>(
+    pid: u32,
+    expected_creation_filetime: u64,
+    read: impl FnOnce(HANDLE) -> Result<T, String>,
+) -> Result<T, String> {
+    let (mut guard, _process) = attach_strict(pid, expected_creation_filetime)?;
+    // SAFETY: FFI 调用；句柄生命周期收敛于本函数（下方无条件 CloseHandle）
+    let handle = unsafe { open_conout() }?;
+    let result = read(handle);
+    // SAFETY: FFI 调用；handle 为本函数刚打开的内核句柄
+    unsafe {
+        let _ = CloseHandle(handle);
+    }
+    if let Err(code) = guard.release() {
+        return Err(format!(
+            "{ERR_ZERO_WRITE}INJECT_FREE_CONSOLE_FAILED: 0x{code:08X}"
+        ));
+    }
+    result
+}
+
+/// 进程句柄的 RAII 收尾（严格路径**全程持有**：句柄在，PID 即便被系统复用，
+/// 本句柄仍绑定原进程，可据其退出态/创建代际拒绝误附加）。
+struct ProcessHandle(HANDLE);
+impl Drop for ProcessHandle {
+    fn drop(&mut self) {
+        // SAFETY: FFI 调用；句柄由本结构独占拥有
+        unsafe {
+            let _ = CloseHandle(self.0);
+        }
+    }
+}
+
+/// 读取已持有进程句柄的原始 FILETIME 与退出态：`Ok(created)` = 仍在运行
+/// 且创建时刻可读；`Err` = 已退出/读不到（不可证）。
+fn pinned_creation_filetime(handle: HANDLE) -> Result<u64, String> {
+    let mut creation = FILETIME::default();
+    let mut exit = FILETIME::default();
+    let mut kernel = FILETIME::default();
+    let mut user = FILETIME::default();
+    // SAFETY: FFI 调用；四个 FILETIME 均为本函数栈上缓冲，handle 由调用方持有
+    unsafe { GetProcessTimes(handle, &mut creation, &mut exit, &mut kernel, &mut user) }.map_err(
+        |e| {
+            format!(
+                "INJECT_STRICT_PROCESS_GONE: 读取目标进程时间信息失败（0x{:08X}），进程可能已退出",
+                e.code().0 as u32
+            )
+        },
+    )?;
+    // exit 非零 = 进程已退出（即便句柄仍可查询）；退出后被复用的 PID 绝不算「同代」
+    if exit.dwHighDateTime != 0 || exit.dwLowDateTime != 0 {
+        return Err("INJECT_STRICT_PROCESS_GONE: 目标进程已退出，拒绝附加（零写入）".to_string());
+    }
+    let raw = (u64::from(creation.dwHighDateTime) << 32) | u64::from(creation.dwLowDateTime);
+    if raw == 0 {
+        return Err(
+            "INJECT_STRICT_PROCESS_GONE: 目标进程创建时刻不可解析，拒绝附加（零写入）".to_string(),
+        );
+    }
+    Ok(raw)
+}
+
+/// 严格附加（注入/屏读共用前缀）：在**同一临界区**内完成
+/// `OpenProcess`（持句柄）→ 创建代际比对（原始 FILETIME，调用方已核验的目标代际）
+/// → `attach(pid)`（不做祖先回退）→ 附加后成员复核。
+///
+/// 顺序不可换：句柄先于 `AttachConsole` 打开，保证「核验的那个进程」= 「附加的
+/// 那个进程」；等锁期间目标退 + PID 复用 → 句柄指向新进程、代际不符 → 直接
+/// 失败，零附加零写入。返回 `(AttachGuard, ProcessHandle)`，读/写全程持有。
+/// **锁纪律同 [`inject_via_strict`]**：调用方须已持 [`CONSOLE_OP`] 锁。
+fn attach_strict(
+    pid: u32,
+    expected_creation_filetime: u64,
+) -> Result<(AttachGuard<'static>, ProcessHandle), String> {
+    // SAFETY: FFI 调用；成功返回本进程拥有的句柄，由 ProcessHandle 兜底 CloseHandle
+    let process =
+        unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }.map_err(|e| {
+            format!(
+                "INJECT_STRICT_PROCESS_GONE: 打开 pid={pid} 失败（0x{:08X}），目标可能已退出",
+                e.code().0 as u32
+            )
+        })?;
+    let process = ProcessHandle(process);
+    let created = pinned_creation_filetime(process.0)?;
+    if created != expected_creation_filetime {
+        return Err(format!(
+            "INJECT_STRICT_GENERATION_MISMATCH: pid={pid} 的创建代际 {created} ≠ 已核验目标 {expected_creation_filetime}（等锁期间目标已退出且 PID 被复用），拒绝附加（零写入）"
+        ));
+    }
+    recover_attach_state(&REAL_CONSOLE_IO)
+        .map_err(|code| format!("INJECT_FREE_CONSOLE_FAILED: 0x{code:08X}"))?;
+    match attach_until_with(&REAL_CONSOLE_IO, pid, None) {
+        AttachOutcome::Attached => {}
+        AttachOutcome::Deadline => return Err("INJECT_DEADLINE_EXPIRED".into()),
+        AttachOutcome::FreeFailed(code) => return Err(format!("INJECT_FREE_CONSOLE_FAILED: 0x{code:08X}")),
+        AttachOutcome::Failed(code) => return Err(format!("INJECT_STRICT_ATTACH_FAILED: 附加 pid={pid} 的控制台失败（0x{code:08X}）；严格派发不做祖先回退")),
+    }
+    let guard = AttachGuard::new(&REAL_CONSOLE_IO);
+    // 附加后成员复核：当前控制台必须含目标 pid（attach 成功已保证，这里是显式
+    // 证据落点——附加态被并发抢走/pid 已换代时列表会缺目标，宁可失败不操作）。
+    let (member_ok, members) = console_contains_pid(pid, None);
+    if !member_ok {
+        return Err(format!(
+            "INJECT_STRICT_CONSOLE_MISMATCH: 附加后的控制台成员不含 pid={pid}（成员：{members:?}），拒绝操作"
+        ));
+    }
+    // 附加后再次确认进程未退出（成员复核与附加之间仍有窗口）
+    let created_after = pinned_creation_filetime(process.0)?;
+    if created_after != expected_creation_filetime {
+        return Err(format!(
+            "INJECT_STRICT_GENERATION_MISMATCH: 附加后 pid={pid} 的创建代际 {created_after} ≠ 已核验目标 {expected_creation_filetime}，拒绝操作（零写入）"
+        ));
+    }
+    Ok((guard, process))
+}
+
 /// 打开目标控制台输入缓冲（`CONIN$`）。M6 修正：不能用 `GetStdHandle`
 /// （附加后返回旧控制台陈旧句柄，stdin 为管道时必败）。
 /// 需要读+写权（WriteConsoleInput 要求）；共享读写以兼容目标进程自身访问。
@@ -548,6 +726,10 @@ impl OccWatch {
     }
 }
 
+fn console_write_failure(error: &WinError) -> String {
+    format!("WriteConsoleInput 失败（0x{:08X}）", error.code().0 as u32)
+}
+
 /// 背压排空（§8.1）：轮询目标输入缓冲占用直至 ≤ `families::DRAIN_TO`(40) 再继续；
 /// 15ms 步距（[`DRAIN_POLL_GAP`]），同样受 `deadline` 约束（P2-1 真总预算）。
 /// Task 4：每次轮询顺带喂 [`OccWatch`] 判冻监控（复用同一次占用查询，无额外
@@ -607,7 +789,17 @@ fn paced_write_checked(
     deadline: Instant,
     pre_write: &dyn Fn() -> Result<(), String>,
 ) -> Result<PacedOutcome, String> {
-    let attempted = std::cell::Cell::new(false);
+    paced_write_guarded(handle, records, backpressure, deadline, pre_write, None)
+}
+
+fn paced_write_guarded(
+    handle: HANDLE,
+    records: &[KeyRecordSpec],
+    backpressure: bool,
+    deadline: Instant,
+    pre_write: &dyn Fn() -> Result<(), String>,
+    before_first_write: Option<&dyn Fn() -> Result<(), String>>,
+) -> Result<PacedOutcome, String> {
     let mut sent = 0usize;
     let chunk_events = families::CHUNK_CHARS * 2;
     let mut watch = OccWatch::new();
@@ -639,9 +831,17 @@ fn paced_write_checked(
         let end = (sent + chunk_events).min(records.len());
         let chunk: Vec<FlatKeyRecord> =
             records[sent..end].iter().map(FlatKeyRecord::from).collect();
+        // 尚未写入任何回车事件时，每次重试都重新确认目标；部分写后只续余事件。
+        if sent == 0 {
+            if let Some(check) = before_first_write {
+                check()?;
+                if Instant::now() >= deadline {
+                    return Err(format!("{ERR_ZERO_WRITE}{INJECT_TIMEOUT_ZERO}"));
+                }
+            }
+        }
         match unsafe { write_chunk(handle, &chunk) } {
             Ok(written) if written as usize >= chunk.len() => {
-                attempted.set(true);
                 sent = end;
                 if backpressure {
                     // round 16：写后 drain 失败同样可能是「已写后失败」→ 必须分类。
@@ -665,7 +865,6 @@ fn paced_write_checked(
                         .sample(handle)
                         .map_err(|e| classify_write_error(sent, e))?;
                 } else {
-                    attempted.set(true);
                     sent += written as usize;
                 }
             }
@@ -677,7 +876,7 @@ fn paced_write_checked(
                     .map_err(|e| classify_write_error(sent, e))?;
             }
             Err(e) => {
-                let msg = format!("WriteConsoleInput 失败（0x{:08X}）", e.code().0 as u32);
+                let msg = console_write_failure(&e);
                 let msg = if sent > 0 {
                     format!("{msg}{PARTIAL_WARN}")
                 } else {
@@ -764,7 +963,7 @@ fn paced_write_tracked(
             Err(e) => {
                 // 非 122 的直接错误无法证明未写入 → 保守推进「可能已写」。
                 written_or_unknown.set(true);
-                let msg = format!("WriteConsoleInput 失败（0x{:08X}）", e.code().0 as u32);
+                let msg = console_write_failure(&e);
                 return Err(classify_direct_write_error(sent, false, msg));
             }
         }
@@ -1569,6 +1768,85 @@ fn inject_key_spec_core(
     .map(|(_, release)| release)
 }
 
+/// 当前 Unix epoch 毫秒（严格首句的提交起点采样）。
+fn unix_epoch_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}
+
+/// 严格 PID 文本注入（「打字 + 回车」）：正文/回车构造与 [`inject_text_spec`]
+/// **完全同源**（同一 `text_records`/`enter_records`/背压/预算），唯一差别是
+/// [`inject_via_strict`]（附加失败即失败，不落祖先）。消费方 = 共享新建管线经
+/// `CreateTaskHub.inject_strict_text` 缝注入**本次新窗**首句。
+///
+/// **返回值 = 提交回车写入前的 epoch 毫秒**（2026-12-09 证据修正）：发包起点必须
+/// 取在「正文已写入、提交 Enter 尚未发出」的时刻——取在入缝之前会把等锁/附加/
+/// 正文写入的耗时算进去，可能下界到早于本次派发的桌面旧消息。只有正文与 Enter
+/// 都写成功才返回该值；任一失败即 Err（不回传时间戳）。
+pub fn inject_text_spec_strict(
+    pid: u32,
+    expected_creation_filetime: u64,
+    text: &str,
+    spec: &FamilySpec,
+    before_submit: &dyn Fn() -> Result<(), String>,
+) -> Result<i64, String> {
+    let _lock = CONSOLE_OP.lock().unwrap_or_else(|e| e.into_inner());
+    let chars = text.chars().count();
+    let bp = families::use_backpressure(spec, chars);
+    let deadline = Instant::now() + Duration::from_millis(families::inject_budget_ms(spec, chars));
+    let layout = WinKeyLayout;
+    let body = text_records(text, &layout);
+    let enter = enter_records(&layout);
+    inject_via_strict(pid, expected_creation_filetime, move |handle| {
+        paced_write(handle, &body, bp, deadline).map_err(|e| format!("{e}{PARTIAL_WARN}"))?;
+        sleep(Duration::from_millis(families::SUBMIT_DELAY_MS));
+        // 回调不得屏读或重入 CONSOLE_OP；零写重试时重新核验。
+        let submit_at_ms = std::cell::Cell::new(0);
+        let checked_submit = || {
+            before_submit()?;
+            submit_at_ms.set(unix_epoch_ms());
+            Ok(())
+        };
+        paced_write_guarded(
+            handle,
+            &enter,
+            false,
+            deadline,
+            &|| Ok(()),
+            Some(&checked_submit),
+        )
+        .map_err(|e| format!("{e}{PARTIAL_WARN}"))?;
+        let submit_at_ms = submit_at_ms.get();
+        Ok(submit_at_ms)
+    })
+}
+
+/// 严格 PID 单键注入：键域/黑名单/族形态与 [`inject_key_spec`] 同源，附加失败
+/// 即失败（不落祖先）。消费方 = 共享新建管线经 `CreateTaskHub.inject_strict_key`。
+pub fn inject_key_spec_strict(
+    pid: u32,
+    expected_creation_filetime: u64,
+    key: &str,
+    spec: &FamilySpec,
+) -> Result<(), String> {
+    if let Some(reason) = super::engine::forbidden_key_reason(key) {
+        return Err(reason);
+    }
+    let Some(records) = key_records_for(key, spec) else {
+        return Err(format!(
+            "INJECT_BAD_KEY: 不支持的按键：{key}（域：enter/esc/tab/backspace/space/shift+tab/单字符字母数字/方向键）"
+        ));
+    };
+    let _lock = CONSOLE_OP.lock().unwrap_or_else(|e| e.into_inner());
+    let deadline = Instant::now() + Duration::from_millis(families::BASE_BUDGET_MS);
+    inject_via_strict(pid, expected_creation_filetime, move |handle| {
+        paced_write(handle, &records, false, deadline)?;
+        Ok(())
+    })
+}
+
 /// 批量退格（2026-10-04 计划反馈通道）：`count` 个 VK_BACK 成对事件按小步进批量
 /// 写入。退格是**纯删除键、无逐键重绘耦合**——不等 SUBMIT_DELAY（探测定案
 /// 2026-10-04 §S4：claude 2.1.287 composer 上批量 backspace×30 全清实证，日志
@@ -1673,6 +1951,18 @@ fn read_tail_chars(handle: HANDLE, n: usize) -> Result<String, String> {
 /// [`read_via`]（读侧临界区骨架）。
 pub(crate) fn read_screen_window(pid: u32) -> Result<Vec<String>, String> {
     read_via(pid, read_window_lines)
+}
+
+/// **严格 PID 屏读**（共享新建 tracked 路径，2026-12-09 复审）：附加目标本体，
+/// **不做祖先回退**——读不到目标控制台即 Err（调用方按未识别轮计，绝不读宿主
+/// 祖先屏当证据）。解析/行格式与 [`read_screen_window`] 完全同源（同一
+/// [`read_window_lines`] 实现体）。
+pub(crate) fn read_screen_window_strict(
+    pid: u32,
+    expected_creation_filetime: u64,
+) -> Result<Vec<String>, String> {
+    let _lock = CONSOLE_OP.lock().unwrap_or_else(|e| e.into_inner());
+    read_via_strict(pid, expected_creation_filetime, read_window_lines)
 }
 
 /// 可见窗口逐行读取实现体（[`read_screen_window`] 已开 CONOUT$ 句柄）。
@@ -2000,6 +2290,152 @@ fn next_ancestor_from(chain: &[u32], cursor: &mut usize, pid: u32) -> Option<u32
         }
     }
     None
+}
+
+/// 【第八轮 I3】正文草稿严格分块写入：保留分块/背压，但**首次零写即停止**
+/// （不基于旧屏重写同块）。已写入部分块时返回 `INJECT_PARTIAL_WRITE`（可能已写，
+/// 不得当作安全重试）；确定零写返回 `INJECT_ZERO_WRITE`（需重读重验再试）。
+/// 【P1】带**每块写前检查**的严格正文写入（batch draft 路径消费）：每块写入前执行
+/// `pre_write`（首块与中间块同等对待）；已写块后的拒绝返回部分写事实。
+fn paced_write_text_strict_checked(
+    handle: HANDLE,
+    records: &[KeyRecordSpec],
+    backpressure: bool,
+    deadline: Instant,
+    pre_write: &dyn Fn() -> Result<(), String>,
+) -> Result<(), String> {
+    let chunk_events = families::CHUNK_CHARS * 2;
+    let mut sent = 0usize;
+    let mut watch = OccWatch::new();
+    while sent < records.len() {
+        if Instant::now() >= deadline {
+            return Err(if sent > 0 {
+                "INJECT_PARTIAL_WRITE: 正文写入中途截止，可能已写部分字符——不补发，请人工核对"
+                    .into()
+            } else {
+                "INJECT_DEADLINE_EXPIRED: 实际写入前截止已到——零写入，未发任何字符".into()
+            });
+        }
+        // 【P1】每块写前检查（Clear/代际）。
+        if let Err(error) = pre_write() {
+            // 用常量前缀拼接完整固定文案（不产生 `码: {占位}` 同形插值，避免与
+            // 其它域的同形句在门禁归一化后撞车）。
+            // 文案全部来自既有码常量与本文件既有报文（不新增裸中文串）。
+            return Err(if sent > 0 {
+                format!("{ERR_POSSIBLY_DELIVERED}{error}{PARTIAL_WARN}")
+            } else {
+                format!("{ERR_ZERO_WRITE}{error}")
+            });
+        }
+        let end = (sent + chunk_events).min(records.len());
+        let chunk: Vec<FlatKeyRecord> =
+            records[sent..end].iter().map(FlatKeyRecord::from).collect();
+        match unsafe { write_chunk(handle, &chunk) } {
+            Ok(written) if written as usize >= chunk.len() => {
+                sent = end;
+                // 【第九轮 I1】写后 drain/watch 失败也必须**保留已写事实**：该块已
+                // 完整写入，错误只能是 PARTIAL_WRITE（可能已写），绝不能报成零写或原始错误。
+                if backpressure {
+                    if let Err(e) = drain_to(handle, deadline, &mut watch) {
+                        return Err(format!(
+                            "INJECT_PARTIAL_WRITE: 正文该块已写入但背压排空失败（{e}）——不补发，请人工核对"
+                        ));
+                    }
+                } else if sent < records.len() {
+                    sleep(Duration::from_millis(families::CHUNK_GAP_MS));
+                    if let Err(e) = watch.sample(handle) {
+                        return Err(format!(
+                            "INJECT_PARTIAL_WRITE: 正文该块已写入但判冻采样失败（{e}）——不补发，请人工核对"
+                        ));
+                    }
+                }
+            }
+            Ok(0) => {
+                return Err(if sent > 0 {
+                    "INJECT_PARTIAL_WRITE: 正文部分块已写、下一块零写——写入事实不完整，不补发，请人工核对"
+                        .into()
+                } else {
+                    "INJECT_ZERO_WRITE: 正文确定零写入，请重新读屏核对后重试（不用旧屏补发）".into()
+                });
+            }
+            Ok(written) => {
+                // 部分写（< chunk）：推进游标继续下一块（保留「已写部分」事实）
+                sent += written as usize;
+            }
+            Err(e) if is_insufficient_buffer(&e) => {
+                return Err(if sent > 0 {
+                    "INJECT_PARTIAL_WRITE: 正文部分块已写、缓冲满——不盲重发，请人工核对".into()
+                } else {
+                    "INJECT_ZERO_WRITE: 正文确定零写入（缓冲暂满），请重新读屏核对后重试".into()
+                });
+            }
+            Err(e) => {
+                return Err(format!(
+                    "INJECT_PARTIAL_WRITE: WriteConsoleInput 失败（0x{:08X}），可能已写部分字符——不补发",
+                    e.code().0 as u32
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// 【第六轮 I2】批量正文草稿的**单锁单附加**读→验→写入口：与
+/// [`read_verify_send_key_spec_deadline`] 同一纪律——一次取锁、一次 attach、
+/// 同一 `CONOUT$` 读当前可见窗 → `verify(&screen)` → 仅验过后开 `CONIN$` 写正文
+/// （不带提交回车）。**绝不使用缓存屏**：验证与写入在同一临界区的同一读屏上完成。
+pub(crate) fn verify_and_inject_text_draft_spec_deadline(
+    pid: u32,
+    text: &str,
+    spec: &FamilySpec,
+    outer_deadline: Option<std::time::Instant>,
+    verify: &dyn Fn(&[String]) -> Result<(), String>,
+    pre_write: &dyn Fn() -> Result<(), String>,
+) -> Result<(), String> {
+    let _lock = console_lock_deadline(outer_deadline)?;
+    let chars = text.chars().count();
+    let local_deadline =
+        Instant::now() + Duration::from_millis(families::inject_budget_ms(spec, chars));
+    let deadline = outer_deadline.map_or(local_deadline, |outer| outer.min(local_deadline));
+    let bp = families::use_backpressure(spec, chars);
+    let body = text_records(text, &WinKeyLayout);
+    let (_, release) = with_console(pid, false, Some(deadline), open_conout, |conout| {
+        // 1) 同一临界区内重读当前可见窗并验证（零缓存屏）。
+        let screen = read_window_lines(conout)?;
+        verify(&screen)?;
+        // 【第十六轮 C2 / T9 合流】最终屏 verify → pre_write（会话 spool Clear +
+        // 有效截止）→ 首块写入，全部同一锁/附加内。
+        pre_write()?;
+        // pre_write 含文件 I/O：返回后按同一有效截止再查一次（T9 round 15）。
+        if Instant::now() >= deadline {
+            // 单码前缀：投递事实常量拼接，避免双码字面量（错误码门禁）。
+            return Err(format!("{ERR_ZERO_WRITE}{DEADLINE_AFTER_PREWRITE_ZERO}"));
+        }
+        // 2) 验过后才打开 CONIN$ 写正文；写前紧邻绝对截止检查。
+        // SAFETY: FFI 调用；conin 句柄在本闭包内无条件 CloseHandle
+        let conin = match unsafe { open_conin() } {
+            Ok(handle) => handle,
+            Err(_) => {
+                return Err("INJECT_ZERO_WRITE: 打开 CONIN$ 失败，确定未写入".into());
+            }
+        };
+        // 【第八轮 I3】保留分块 + 背压，但**首次零写（Ok(0)/122）后不再用旧屏
+        // 重写同块**；已写部分块 → 可能已写事实。
+        let outcome = if Instant::now() >= deadline {
+            Err(format!("{ERR_ZERO_WRITE}{DEADLINE_BEFORE_WRITE_ZERO}"))
+        } else {
+            paced_write_text_strict_checked(conin, &body, bp, deadline, pre_write)
+        };
+        // SAFETY: FFI 调用；conin 为本闭包刚打开的内核句柄
+        unsafe {
+            let _ = CloseHandle(conin);
+        }
+        outcome
+    })?;
+    if let Some(code) = release {
+        log::error!("批量文本写入后控制台复位失败（0x{code:08X}）→ 写入事实保留，附加态不确定");
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -3071,150 +3507,4 @@ mod tests {
 
         kill_probe(pid);
     }
-}
-
-/// 【第八轮 I3】正文草稿严格分块写入：保留分块/背压，但**首次零写即停止**
-/// （不基于旧屏重写同块）。已写入部分块时返回 `INJECT_PARTIAL_WRITE`（可能已写，
-/// 不得当作安全重试）；确定零写返回 `INJECT_ZERO_WRITE`（需重读重验再试）。
-/// 【P1】带**每块写前检查**的严格正文写入（batch draft 路径消费）：每块写入前执行
-/// `pre_write`（首块与中间块同等对待）；已写块后的拒绝返回部分写事实。
-fn paced_write_text_strict_checked(
-    handle: HANDLE,
-    records: &[KeyRecordSpec],
-    backpressure: bool,
-    deadline: Instant,
-    pre_write: &dyn Fn() -> Result<(), String>,
-) -> Result<(), String> {
-    let chunk_events = families::CHUNK_CHARS * 2;
-    let mut sent = 0usize;
-    let mut watch = OccWatch::new();
-    while sent < records.len() {
-        if Instant::now() >= deadline {
-            return Err(if sent > 0 {
-                "INJECT_PARTIAL_WRITE: 正文写入中途截止，可能已写部分字符——不补发，请人工核对"
-                    .into()
-            } else {
-                "INJECT_DEADLINE_EXPIRED: 实际写入前截止已到——零写入，未发任何字符".into()
-            });
-        }
-        // 【P1】每块写前检查（Clear/代际）。
-        if let Err(error) = pre_write() {
-            // 用常量前缀拼接完整固定文案（不产生 `码: {占位}` 同形插值，避免与
-            // 其它域的同形句在门禁归一化后撞车）。
-            // 文案全部来自既有码常量与本文件既有报文（不新增裸中文串）。
-            return Err(if sent > 0 {
-                format!("{ERR_POSSIBLY_DELIVERED}{error}{PARTIAL_WARN}")
-            } else {
-                format!("{ERR_ZERO_WRITE}{error}")
-            });
-        }
-        let end = (sent + chunk_events).min(records.len());
-        let chunk: Vec<FlatKeyRecord> =
-            records[sent..end].iter().map(FlatKeyRecord::from).collect();
-        match unsafe { write_chunk(handle, &chunk) } {
-            Ok(written) if written as usize >= chunk.len() => {
-                sent = end;
-                // 【第九轮 I1】写后 drain/watch 失败也必须**保留已写事实**：该块已
-                // 完整写入，错误只能是 PARTIAL_WRITE（可能已写），绝不能报成零写或原始错误。
-                if backpressure {
-                    if let Err(e) = drain_to(handle, deadline, &mut watch) {
-                        return Err(format!(
-                            "INJECT_PARTIAL_WRITE: 正文该块已写入但背压排空失败（{e}）——不补发，请人工核对"
-                        ));
-                    }
-                } else if sent < records.len() {
-                    sleep(Duration::from_millis(families::CHUNK_GAP_MS));
-                    if let Err(e) = watch.sample(handle) {
-                        return Err(format!(
-                            "INJECT_PARTIAL_WRITE: 正文该块已写入但判冻采样失败（{e}）——不补发，请人工核对"
-                        ));
-                    }
-                }
-            }
-            Ok(0) => {
-                return Err(if sent > 0 {
-                    "INJECT_PARTIAL_WRITE: 正文部分块已写、下一块零写——写入事实不完整，不补发，请人工核对"
-                        .into()
-                } else {
-                    "INJECT_ZERO_WRITE: 正文确定零写入，请重新读屏核对后重试（不用旧屏补发）".into()
-                });
-            }
-            Ok(written) => {
-                // 部分写（< chunk）：推进游标继续下一块（保留「已写部分」事实）
-                sent += written as usize;
-            }
-            Err(e) if is_insufficient_buffer(&e) => {
-                return Err(if sent > 0 {
-                    "INJECT_PARTIAL_WRITE: 正文部分块已写、缓冲满——不盲重发，请人工核对".into()
-                } else {
-                    "INJECT_ZERO_WRITE: 正文确定零写入（缓冲暂满），请重新读屏核对后重试".into()
-                });
-            }
-            Err(e) => {
-                return Err(format!(
-                    "INJECT_PARTIAL_WRITE: WriteConsoleInput 失败（0x{:08X}），可能已写部分字符——不补发",
-                    e.code().0 as u32
-                ));
-            }
-        }
-    }
-    Ok(())
-}
-
-/// 【第六轮 I2】批量正文草稿的**单锁单附加**读→验→写入口：与
-/// [`read_verify_send_key_spec_deadline`] 同一纪律——一次取锁、一次 attach、
-/// 同一 `CONOUT$` 读当前可见窗 → `verify(&screen)` → 仅验过后开 `CONIN$` 写正文
-/// （不带提交回车）。**绝不使用缓存屏**：验证与写入在同一临界区的同一读屏上完成。
-pub(crate) fn verify_and_inject_text_draft_spec_deadline(
-    pid: u32,
-    text: &str,
-    spec: &FamilySpec,
-    outer_deadline: Option<std::time::Instant>,
-    verify: &dyn Fn(&[String]) -> Result<(), String>,
-    pre_write: &dyn Fn() -> Result<(), String>,
-) -> Result<(), String> {
-    let _lock = console_lock_deadline(outer_deadline)?;
-    let chars = text.chars().count();
-    let local_deadline =
-        Instant::now() + Duration::from_millis(families::inject_budget_ms(spec, chars));
-    let deadline = outer_deadline.map_or(local_deadline, |outer| outer.min(local_deadline));
-    let bp = families::use_backpressure(spec, chars);
-    let body = text_records(text, &WinKeyLayout);
-    let (_, release) = with_console(pid, false, Some(deadline), open_conout, |conout| {
-        // 1) 同一临界区内重读当前可见窗并验证（零缓存屏）。
-        let screen = read_window_lines(conout)?;
-        verify(&screen)?;
-        // 【第十六轮 C2 / T9 合流】最终屏 verify → pre_write（会话 spool Clear +
-        // 有效截止）→ 首块写入，全部同一锁/附加内。
-        pre_write()?;
-        // pre_write 含文件 I/O：返回后按同一有效截止再查一次（T9 round 15）。
-        if Instant::now() >= deadline {
-            // 单码前缀：投递事实常量拼接，避免双码字面量（错误码门禁）。
-            return Err(format!("{ERR_ZERO_WRITE}{DEADLINE_AFTER_PREWRITE_ZERO}"));
-        }
-        // 2) 验过后才打开 CONIN$ 写正文；写前紧邻绝对截止检查。
-        // SAFETY: FFI 调用；conin 句柄在本闭包内无条件 CloseHandle
-        let conin = match unsafe { open_conin() } {
-            Ok(handle) => handle,
-            Err(_) => {
-                return Err("INJECT_ZERO_WRITE: 打开 CONIN$ 失败，确定未写入".into());
-            }
-        };
-        // 【第八轮 I3】保留分块 + 背压，但**首次零写（Ok(0)/122）后不再用旧屏
-        // 重写同块**；已写部分块 → 可能已写事实。
-        let outcome = if Instant::now() >= deadline {
-            Err(format!("{ERR_ZERO_WRITE}{DEADLINE_BEFORE_WRITE_ZERO}"))
-        } else {
-            paced_write_text_strict_checked(conin, &body, bp, deadline, pre_write)
-        };
-        // SAFETY: FFI 调用；conin 为本闭包刚打开的内核句柄
-        unsafe {
-            let _ = CloseHandle(conin);
-        }
-        outcome
-    })?;
-    if let Some(code) = release {
-        log::error!("批量文本写入后控制台复位失败（0x{code:08X}）→ 写入事实保留，附加态不确定");
-    }
-    Ok(())
 }

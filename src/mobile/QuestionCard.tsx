@@ -68,6 +68,7 @@ import QuestionChoiceRow from "./QuestionChoiceRow";
 import QuestionNavigation, { QuestionProgress, QuestionStatus } from "./QuestionNavigation";
 import {
   ApiError,
+  currentConfirmedHostId,
   fetchSessionQuestion,
   questionAnswerErrorCopy,
   sessionQuestionAnswer,
@@ -303,6 +304,7 @@ function questionFingerprint(info: QuestionInfoView): string {
 }
 
 interface QuestionCardProps {
+  expectedHostId?: string;
   /** 会话：只消费 id（请求键）与 status（重拉触发键，丁T1 复评 F-1）。
    *  结构化类型——完整 Session 可直接传入，测试可只给这两字段 */
   session: { id: string; status?: string; agentType?: string; tool_id?: string };
@@ -325,6 +327,7 @@ function pickHostFacts(v: QuestionInfoView): Partial<QuestionInfoView> {
 }
 
 function BatchQuestionCard({
+  expectedHostId,
   info,
   tool,
   sessionId,
@@ -333,6 +336,7 @@ function BatchQuestionCard({
   hostRecheckPending = false,
   onRecheckAfterDefiniteUnsent,
 }: {
+  expectedHostId: string;
   info: QuestionInfoView;
   tool?: string;
   sessionId: string;
@@ -368,11 +372,7 @@ function BatchQuestionCard({
   const hostState = useMemo(
     () => ({
       claimability: (info.claimability ?? "unknown") as
-        | "claimable"
-        | "blocked"
-        | "anchor_settled"
-        | "unknown"
-        | string,
+        "claimable" | "blocked" | "anchor_settled" | "unknown" | string,
       pending: Boolean(info.submissionPending),
     }),
     [info.claimability, info.submissionPending]
@@ -470,8 +470,7 @@ function BatchQuestionCard({
   const thisDeliveryPossibly = attemptFact?.deliveryStatus === "possibly_delivered";
   const thisUnknown = attemptFact?.status === "unknown";
   // 任何可能已写/未知/仍被阻断的事实都禁止在本卡内重放原草稿。
-  const possiblyDelivered =
-    thisDeliveryPossibly || thisUnknown || legacyHold || legacyHostPending;
+  const possiblyDelivered = thisDeliveryPossibly || thisUnknown || legacyHold || legacyHostPending;
   const definitelyUnsent = attemptFact?.deliveryStatus === "definitely_unsent";
   // 显式重试只允许：**本次 attempt** 确证整次零写 + 本地无他人 hold + 宿主权威
   // 事实明确 claimable + 身份未变 + 本次不是未知。按钮、文案、submit() 共用。
@@ -631,20 +630,23 @@ function BatchQuestionCard({
         deliveryStatus: null,
         reasonCode: null,
       });
-      const response = await sessionQuestionSubmitBatch({
-        sessionId,
-        questionId: info.questionId ?? anchor,
-        questionnaireAnchor: anchor,
-        attemptId: hold.attemptId,
-        answers: questions.map((question, i) => ({
-          questionIndex: i,
-          selectedIndex: question.multiSelect ? null : (selected[i] ?? null),
-          selectedIndices: question.multiSelect
-            ? [...(checked[i] ?? [])].sort((a, b) => a - b)
-            : [],
-          freeText: texts[i] || null,
-        })),
-      });
+      const response = await sessionQuestionSubmitBatch(
+        {
+          sessionId,
+          questionId: info.questionId ?? anchor,
+          questionnaireAnchor: anchor,
+          attemptId: hold.attemptId,
+          answers: questions.map((question, i) => ({
+            questionIndex: i,
+            selectedIndex: question.multiSelect ? null : (selected[i] ?? null),
+            selectedIndices: question.multiSelect
+              ? [...(checked[i] ?? [])].sort((a, b) => a - b)
+              : [],
+            freeText: texts[i] || null,
+          })),
+        },
+        { expectedHostId, agentType: tool ?? "" }
+      );
       if (!isPairingEpochCurrent(epoch)) return;
       // 【第十二轮 C2】按 session+问卷实例持久化投递事实：possibly_delivered 落 hold
       // （跨卸载/刷新保持）；确定未写则清除。
@@ -696,9 +698,7 @@ function BatchQuestionCard({
       // 上一次零写的「可重试」，也不得显示「确定未写」。
       if (isPairingEpochCurrent(epoch)) {
         setAttemptFact((prev) =>
-          prev
-            ? { ...prev, status: "unknown", deliveryStatus: null, reasonCode: null }
-            : prev
+          prev ? { ...prev, status: "unknown", deliveryStatus: null, reasonCode: null } : prev
         );
         setError(e instanceof ApiError ? questionAnswerErrorCopy(e) : String(e));
       }
@@ -994,9 +994,12 @@ function BatchQuestionCard({
 
 export default function QuestionCard({
   session,
+  expectedHostId,
   fontScale = 1,
   onAvailabilityChange,
 }: QuestionCardProps) {
+  const [mountedHost] = useState(currentConfirmedHostId);
+  const hostId = expectedHostId ?? mountedHost;
   // 可用性：ready=false（加载中 / 拉取失败）→ 不渲染
   const [info, setInfo] = useState<QuestionInfoView | null>(null);
   const [ready, setReady] = useState(false);
@@ -1340,62 +1343,62 @@ export default function QuestionCard({
     /** 【1B fix6 · 任务 2】调用归属：在**递增代际之前**判断这张卡是否仍是活跃卡。 */
     isActiveCard?: () => boolean
   ) => {
-      // 旧卡的迟到回执不得抢占新卡的 GET 代际（否则 B 的在途 GET 会被判失效）。
-      if (isActiveCard && !isActiveCard()) {
-        onResult(null);
-        return;
-      }
-      const generation = ++requestGeneration.current;
-      setHostRecheckPending(true);
-      void fetchSessionQuestion(session.id)
-        .then((v2) => {
-          if (generation !== requestGeneration.current) return; // 被更晚的请求取代
-          const sameSession = v2.available && v2.questions.length > 0;
-          const anchorNow = v2.questionnaireAnchor?.trim() ?? "";
-          if (
-            !sameSession ||
-            anchorNow !== anchor ||
-            v2.batchSupported !== true ||
-            v2.screenProbeAvailable !== true
-          ) {
-            // 【1B fix6 · 任务 3】身份/可写性任一不成立：**不能只合并宿主字段**而保留
-            // 旧的可写状态。保留未决标记（不放行），并把不可写如实落到卡上。
-            if (sameSession && anchorNow === anchor) {
-              setInfo((prev) =>
-                prev
-                  ? {
-                      ...prev,
-                      ...pickHostFacts(v2),
-                      screenProbeAvailable: v2.screenProbeAvailable,
-                      batchSupported: v2.batchSupported,
-                    }
-                  : v2
-              );
-            }
-            onResult(null);
-            return;
+    // 旧卡的迟到回执不得抢占新卡的 GET 代际（否则 B 的在途 GET 会被判失效）。
+    if (isActiveCard && !isActiveCard()) {
+      onResult(null);
+      return;
+    }
+    const generation = ++requestGeneration.current;
+    setHostRecheckPending(true);
+    void fetchSessionQuestion(session.id)
+      .then((v2) => {
+        if (generation !== requestGeneration.current) return; // 被更晚的请求取代
+        const sameSession = v2.available && v2.questions.length > 0;
+        const anchorNow = v2.questionnaireAnchor?.trim() ?? "";
+        if (
+          !sameSession ||
+          anchorNow !== anchor ||
+          v2.batchSupported !== true ||
+          v2.screenProbeAvailable !== true
+        ) {
+          // 【1B fix6 · 任务 3】身份/可写性任一不成立：**不能只合并宿主字段**而保留
+          // 旧的可写状态。保留未决标记（不放行），并把不可写如实落到卡上。
+          if (sameSession && anchorNow === anchor) {
+            setInfo((prev) =>
+              prev
+                ? {
+                    ...prev,
+                    ...pickHostFacts(v2),
+                    screenProbeAvailable: v2.screenProbeAvailable,
+                    batchSupported: v2.batchSupported,
+                  }
+                : v2
+            );
           }
-          // **统一宿主状态**：复查结果与普通 GET 走同一份来源（含完整可写状态），
-          // 后续同锚 GET 可继续更新它；先发晚到的旧响应被代际挡在门外。
-          setInfo((prev) =>
-            prev
-              ? {
-                  ...prev,
-                  ...pickHostFacts(v2),
-                  screenProbeAvailable: v2.screenProbeAvailable,
-                  batchSupported: v2.batchSupported,
-                  questionnaireAnchor: v2.questionnaireAnchor,
-                }
-              : v2
-          );
-          setHostRecheckPending(false);
-          onResult(v2);
-        })
-        .catch(() => {
-          // 复查失败：**保持未决**（`hostRecheckPending` 维持 true，不放行），
-          // 也不清既有阻断——按钮/文案共用 `retryEligible`，故不会误报可重试。
           onResult(null);
-        });
+          return;
+        }
+        // **统一宿主状态**：复查结果与普通 GET 走同一份来源（含完整可写状态），
+        // 后续同锚 GET 可继续更新它；先发晚到的旧响应被代际挡在门外。
+        setInfo((prev) =>
+          prev
+            ? {
+                ...prev,
+                ...pickHostFacts(v2),
+                screenProbeAvailable: v2.screenProbeAvailable,
+                batchSupported: v2.batchSupported,
+                questionnaireAnchor: v2.questionnaireAnchor,
+              }
+            : v2
+        );
+        setHostRecheckPending(false);
+        onResult(v2);
+      })
+      .catch(() => {
+        // 复查失败：**保持未决**（`hostRecheckPending` 维持 true，不放行），
+        // 也不清既有阻断——按钮/文案共用 `retryEligible`，故不会误报可重试。
+        onResult(null);
+      });
   };
 
   const handleAnswer = useCallback(
@@ -1437,7 +1440,11 @@ export default function QuestionCard({
           text,
           questionIndex,
           direction,
-          overwrite
+          overwrite,
+          {
+            expectedHostId: hostId,
+            agentType: session.agentType ?? session.tool_id ?? info?.toolId ?? info?.tool_id ?? "",
+          }
         );
         if (stalePairing()) return;
         if ((res as { review?: boolean }).review === true) {
@@ -1823,7 +1830,17 @@ export default function QuestionCard({
         setInProgress(null);
       }
     },
-    [busy, sent, session.id, info, mqIndex, repullAndSync]
+    [
+      busy,
+      sent,
+      session.id,
+      session.agentType,
+      session.tool_id,
+      hostId,
+      info,
+      mqIndex,
+      repullAndSync,
+    ]
   );
 
   // 加载中 / 拉取失败 / info 未落地 / 不可用：不渲染（卡自隐）
@@ -1894,6 +1911,7 @@ export default function QuestionCard({
   if (multiQuestion && (batchAnchor || retainedBatch) && info.answerable !== false && batchTool) {
     return (
       <BatchQuestionCard
+        expectedHostId={hostId}
         key={`${session.id}:${info.questionnaireAnchor ?? questionFingerprint(info)}`}
         info={info}
         tool={tool}
@@ -1914,6 +1932,7 @@ export default function QuestionCard({
   ) {
     return (
       <BatchQuestionCard
+        expectedHostId={hostId}
         key={`${session.id}:${info.questionnaireAnchor ?? questionFingerprint(info)}`}
         info={info}
         tool={tool}

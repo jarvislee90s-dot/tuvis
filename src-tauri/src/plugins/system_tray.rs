@@ -339,20 +339,9 @@ pub fn init<R: Runtime>() -> TauriPlugin<R> {
                         // 托盘开关：与设置页同一命令链路（remote_toggle 内含 TLS 门与回滚）。
                         // 菜单勾选态经前端回环刷新（remote-changed 监听重建，见 home.tsx 接线）
                         let next = !crate::remote::tray_display().0;
-                        match crate::remote::remote_toggle(next) {
-                            Ok(()) => {
-                                crate::remote::events::emit_ui(
-                                    "remote-changed",
-                                    serde_json::json!({ "enabled": next }),
-                                );
-                            }
-                            Err(e) => {
-                                crate::remote::events::emit_ui(
-                                    "remote-toggle-failed",
-                                    serde_json::json!({ "error": e }),
-                                );
-                            }
-                        }
+                        // 托盘回调在 GUI 事件线程上：只投递后台协调（内部 await 真实
+                        // 释放并回事件），这里绝不阻塞等待 20s 级停服。
+                        crate::remote::toggle_from_tray(next);
                     }
                     "remote-addr" => {
                         let (_, addr) = crate::remote::tray_display();

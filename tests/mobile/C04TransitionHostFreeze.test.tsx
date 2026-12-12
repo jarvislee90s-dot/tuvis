@@ -301,6 +301,7 @@ describe("C04 transition 的主机冻结门", () => {
     await settle();
     expect(harness.hideRequests).toHaveLength(1);
     expect(harness.hideRequests[0]).toEqual({
+      agentType: "claude",
       sessionId: SESSION_ID,
       expectedHostId: HOST_A,
     });
@@ -378,6 +379,7 @@ describe("C04 transition 的主机冻结门", () => {
     await settle();
     expect(harness.hideRequests).toHaveLength(1);
     expect(harness.hideRequests[0]).toEqual({
+      agentType: "claude",
       sessionId: SESSION_ID,
       expectedHostId: HOST_B,
     });

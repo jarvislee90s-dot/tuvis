@@ -106,6 +106,8 @@ export interface CodexTurnActivityInput {
 export interface UseCodexThreadResult {
   /** 当前实时投影（`messages` 是**实时尾窗**，语义与既有消费方不变）。 */
   state: ThreadProjection | null;
+  /** 快照所属的订阅会话。订阅禁用后撤销归属，直至新订阅收到首帧。 */
+  stateSessionId: string | null;
   /**
    * 缓存页（旧→新）+ 已展示保留缓冲（去重）+ 尾窗（去重），canonical 旧→新、
    * 最新在最后。保留缓冲装「已滚出尾窗、尚未被页覆盖」的消息（≤2000 条 / ≤1 MiB，
@@ -163,7 +165,11 @@ export default function useCodexThread(
   enabled: boolean,
   identity?: SessionTargetIdentity
 ): UseCodexThreadResult {
-  const [state, setState] = useState<ThreadProjection | null>(null);
+  const [snapshot, setSnapshot] = useState<{
+    state: ThreadProjection;
+    sessionId: string | null;
+  } | null>(null);
+  const state = snapshot?.state ?? null;
   const [transport, setTransport] = useState<CodexTransport>("off");
   const [historyPages, setHistoryPages] = useState<CodexHistoryPage[]>([]);
   /** R2 已展示保留缓冲（旧→新；与 ref 同步，供 applyProjection 同步读写） */
@@ -345,7 +351,7 @@ export default function useCodexThread(
         ),
       };
       stateRef.current = landed;
-      setState(landed);
+      setSnapshot({ state: landed, sessionId: context.sessionId });
       // R03 握手票结算：跨 instance 建立消费当前票（先到先得，同票重叠响应随后
       // 全部失去建立权）；同 instance 落地保留未消费的票（它属于后续可能的重启）
       // 并打断连续拒绝计数。SSE snapshot 的跨 instance 建立同样消费（票只属于
@@ -390,7 +396,8 @@ export default function useCodexThread(
     handshakeTicketRef.current = null;
     crossInstanceRejectStreakRef.current = 0;
     if (!enabled) {
-      // 禁用订阅：清历史分页状态（保留最后投影视图——现有 state 语义不变）
+      // 保留最后投影，但重新启用时必须等待新订阅的首帧。
+      setSnapshot((prev) => (prev === null ? null : { ...prev, sessionId: null }));
       setTransport("off");
       invalidateHistory();
       tokenRef.current = "";
@@ -413,7 +420,7 @@ export default function useCodexThread(
         // 身份不可确认 → **不建流、不拉取**（不发裸 session_id 请求）。视图清空并
         // 上报原因；transport=off 表示「未建立通道」，不是「通道断开」。
         stateRef.current = null;
-        setState(null);
+        setSnapshot(null);
         setTransport("off");
         invalidateHistory();
         tokenRef.current = "";
@@ -437,7 +444,7 @@ export default function useCodexThread(
     invalidateHistory();
     tokenRef.current = "";
     stateRef.current = null;
-    setState(null);
+    setSnapshot(null);
     skipFactsRef.current = createQuestionSkipFactsStore();
     setTransport("sse");
 
@@ -526,6 +533,7 @@ export default function useCodexThread(
     // C04：刷新沿用本订阅的冻结身份；未建立订阅（身份不可确认）时**不发请求**。
     const frozen = identityRef.current;
     if (frozen === null) return;
+    if (!enabledRef.current || sessionRef.current !== sid) return;
     // 请求发出时的代际：在途期间已有更新帧落地则丢弃本次响应（旧 token 不覆盖新状态）
     const startedToken = tokenRef.current;
     // T02：响应必须带回发出时的订阅代际才可落地
@@ -742,6 +750,7 @@ export default function useCodexThread(
 
   return {
     state,
+    stateSessionId: snapshot?.sessionId ?? null,
     loadedMessages,
     historyPages,
     retained,

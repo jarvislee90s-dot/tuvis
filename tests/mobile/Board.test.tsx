@@ -2,6 +2,7 @@ import { act, cleanup, fireEvent, render, screen, within } from "@testing-librar
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
+import { sessionIdentityKey } from "@/mobile/board-logic";
 import Board from "@/mobile/Board";
 import { rememberConfirmedHostId, resetConfirmedHostIdForTests } from "@/mobile/api";
 import { applyInitialTheme, applyUiConfig, resetUiConfigForTests } from "@/mobile/theme";
@@ -346,6 +347,53 @@ describe("Board 数据通道契约", () => {
     expect(onPaired).toHaveBeenCalledTimes(1);
   });
 
+  it("对账遇到 503 时保留旧快照且不解除配对", async () => {
+    const old = chipSession({
+      id: "kept",
+      agentType: "claude",
+      lastActivityAt: "2026-01-01T00:00:00Z",
+      title: "保留的会话",
+    });
+    installSse(sessionsWith([old]));
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (url: string) => {
+        if (url === "/m/api/v1/host") return okHost(["claude"]);
+        return new Response('{"error":"snapshot_unavailable"}', { status: 503 });
+      })
+    );
+    const onUnpaired = vi.fn();
+    render(<Board onPaired={vi.fn()} onUnpaired={onUnpaired} />);
+    await advance(0);
+    expect(screen.getByText("保留的会话")).toBeInTheDocument();
+    await advance(RECONCILE_MS);
+    expect(screen.getByText("保留的会话")).toBeInTheDocument();
+    expect(onUnpaired).not.toHaveBeenCalled();
+  });
+
+  it("对账收到成功的空快照时清除旧会话", async () => {
+    const old = chipSession({
+      id: "removed",
+      agentType: "claude",
+      lastActivityAt: "2026-01-01T00:00:00Z",
+      title: "待清除的会话",
+    });
+    installSse(sessionsWith([old]));
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (url: string) => {
+        if (url === "/m/api/v1/host") return okHost(["claude"]);
+        return new Response(JSON.stringify(okSessions()), { status: 200 });
+      })
+    );
+    render(<Board onPaired={vi.fn()} onUnpaired={vi.fn()} />);
+    await advance(0);
+    expect(screen.getByText("待清除的会话")).toBeInTheDocument();
+    await advance(RECONCILE_MS);
+    expect(screen.queryByText("待清除的会话")).not.toBeInTheDocument();
+    expect(screen.getByText("0 个会话")).toBeInTheDocument();
+  });
+
   it("SSE 模式下新会话 30s 对账内上卡（成员资格不再冻结）", async () => {
     // 背景（评审 Critical）：transition 只更新已存在卡（watcher 对新增会话不发事件），
     // SSE 模式又无周期快照——新会话的「上卡/下卡」成员资格在 SSE 主通道里是冻结的。
@@ -402,7 +450,10 @@ describe("Board 数据通道契约", () => {
     await failSse(2);
     // 降级即刻补一拍：403 → 设备失效 → 回配对页（唯一判废通道）
     expect(onUnpaired).toHaveBeenCalledTimes(1);
-    expect(fetchMock).toHaveBeenCalledWith("/m/api/v1/sessions");
+    expect(fetchMock).toHaveBeenCalledWith(
+      "/m/api/v1/sessions",
+      expect.objectContaining({ signal: expect.any(AbortSignal) })
+    );
 
     // 降级后无 SSE 重建：轮询接管期间不再新建连接
     const created = MockEventSource.instances.length;
@@ -1936,7 +1987,13 @@ describe("Board 看板视图（T03 排序 / 密度 / 项目分组）", () => {
     expect(screen.getByTestId("board-density-full")).toHaveAttribute("aria-pressed", "true");
     expect(screen.getByTestId("board-list")).toHaveAttribute("data-density", "full");
     // 时间降序：B(12:00) → C(11:00) → A(10:00) → D(09:00) → E(08:00)
-    expect(keysInDom()).toEqual(["codex:b", "codex:c", "claude:a", "opencode:d", "kimi:e"]);
+    expect(keysInDom()).toEqual([
+      "codex:b",
+      "codex:c",
+      "claude:a",
+      sessionIdentityKey(D),
+      "kimi:e",
+    ]);
     // 完整卡片保留：会话名、最新消息摘要、状态徽标
     const bCard = screen.getByTestId("session-codex-b");
     expect(within(bCard).getByText("New idle B")).toBeInTheDocument();
@@ -2007,7 +2064,13 @@ describe("Board 看板视图（T03 排序 / 密度 / 项目分组）", () => {
 
     // 按状态：A/E（等待）在 B/C/D（空闲）之前；字段沿用时间排序的紧凑字段
     fireEvent.click(screen.getByTestId("board-sort-status"));
-    expect(keysInDom()).toEqual(["claude:a", "kimi:e", "codex:b", "codex:c", "opencode:d"]);
+    expect(keysInDom()).toEqual([
+      "claude:a",
+      "kimi:e",
+      "codex:b",
+      "codex:c",
+      sessionIdentityKey(D),
+    ]);
     const statusRow = screen.getByTestId("session-claude-a");
     expect(statusRow.textContent).toContain("Claude");
     expect(statusRow.textContent).toContain("alpha");
@@ -2307,7 +2370,13 @@ describe("Board 看板偏好（T04 置顶 / 项目顺序 / 持久化）", () => 
     fireEvent.click(screen.getByTestId("board-density-full"));
     fireEvent.click(screen.getByTestId("pin-codex-b"));
     expect(screen.queryByTestId("pinned-section")).not.toBeInTheDocument();
-    expect(keysInDom()).toEqual(["codex:b", "codex:c", "claude:a", "opencode:d", "kimi:e"]);
+    expect(keysInDom()).toEqual([
+      "codex:b",
+      "codex:c",
+      "claude:a",
+      sessionIdentityKey(D),
+      "kimi:e",
+    ]);
   });
 
   it("连续在途动作合并：最终权威态包含全部动作，慢回执不得回退", async () => {
@@ -3934,5 +4003,438 @@ describe("Board 当前会话选中态", () => {
       "aria-current",
       "page"
     );
+  });
+});
+
+describe("Board 窗口元数据显示", () => {
+  it("已核验窗口显示标题、相对时间和真实状态", async () => {
+    vi.setSystemTime(new Date("2026-12-05T12:00:00Z"));
+    installSse(
+      sessionsWith([
+        chipSession({
+          id: "window-known",
+          agentType: "opencode",
+          windowIdentity: "window-123",
+          pid: 123,
+          title: "真实标题",
+          lastActivityAt: "2026-12-05T11:59:00Z",
+          status: "processing",
+        }),
+      ])
+    );
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () => okHost(["opencode"]))
+    );
+    render(<Board onPaired={() => {}} onUnpaired={() => {}} />);
+    await advance(0);
+    const card = screen.getByText("真实标题").closest("li")!;
+    expect(within(card).getByText(/1\s*分钟/)).toBeInTheDocument();
+    expect(within(card).getByText("运行中")).toBeInTheDocument();
+    expect(within(card).queryByText("窗口 123")).not.toBeInTheDocument();
+    expect(within(card).queryByText("回合状态未知")).not.toBeInTheDocument();
+  });
+
+  it("有标题但没有活动时间时仍显示未知状态和窗口标签", async () => {
+    installSse(
+      sessionsWith([
+        chipSession({
+          id: "window-title-unknown",
+          agentType: "opencode",
+          windowIdentity: "window-123",
+          pid: 123,
+          title: "已知标题",
+          lastActivityAt: "",
+          status: "processing",
+        }),
+      ])
+    );
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () => okHost(["opencode"]))
+    );
+    render(<Board onPaired={() => {}} onUnpaired={() => {}} />);
+    await advance(0);
+    const card = screen.getByText("已知标题").closest("li")!;
+    expect(within(card).getByText("回合状态未知")).toBeInTheDocument();
+    expect(within(card).getByText("窗口 123")).toBeInTheDocument();
+  });
+
+  it("缺少标题和活动时间的窗口保留未知占位", async () => {
+    installSse(
+      sessionsWith([
+        chipSession({
+          id: "window-unknown",
+          agentType: "opencode",
+          windowIdentity: "window-123",
+          pid: 123,
+          title: null,
+          lastActivityAt: "",
+          status: "processing",
+        }),
+      ])
+    );
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () => okHost(["opencode"]))
+    );
+    render(<Board onPaired={() => {}} onUnpaired={() => {}} />);
+    await advance(0);
+    expect(screen.getByText("窗口 123")).toBeInTheDocument();
+    expect(screen.getByText("回合状态未知")).toBeInTheDocument();
+  });
+});
+
+// Task 7：实际 Board 回调（不是纯函数）必须按**精确代际**归属。
+// 旧实现只要看板里存在同 SID 的原生卡就整条跃迁 return，会把另一进程的新终端
+// 跃迁一起吞掉；这里用真实 SSE transition 帧驱动 Board 的状态更新。
+describe("Board transition 回调按精确代际归属（Task 7）", () => {
+  function openCodeCard(overrides: Partial<Session> = {}): Session {
+    return chipSession({
+      id: "ses-oc",
+      agentType: "opencode",
+      lastActivityAt: "t",
+      projectName: "mam",
+      status: "processing",
+      lastMessage: "窗口旧消息",
+      pid: 100,
+      windowIdentity: "win-100",
+      windowCreation: 1001,
+      ...overrides,
+    });
+  }
+
+  it("同 SID 新代事件先到时，仅在 GET 精确确认无损代际后提醒一次", async () => {
+    const oldCard = openCodeCard({
+      windowCreation: undefined,
+      windowCreationKey: "133000000000000001",
+    });
+    const newCard = openCodeCard({
+      windowIdentity: undefined,
+      windowCreation: undefined,
+      windowCreationKey: "133000000000000002",
+      status: "waiting",
+      lastMessage: "新代卡片",
+    });
+    const pending = deferred<Response>();
+    const vibrate = vi.fn();
+    Object.defineProperty(navigator, "vibrate", { value: vibrate, configurable: true });
+    installSse(sessionsWith([oldCard]));
+    const fetchMock = vi.fn((url: string) =>
+      url === "/m/api/v1/sessions" ? pending.promise : Promise.resolve(okHost(["opencode"]))
+    );
+    vi.stubGlobal("fetch", fetchMock);
+    try {
+      render(<Board onPaired={() => {}} onUnpaired={() => {}} />);
+      await advance(0);
+      emitFrame(
+        "transition",
+        transitionEvent({
+          sessionId: "ses-oc",
+          agentType: "opencode",
+          pid: 100,
+          windowCreationKey: "133000000000000002",
+          snapshotVersion: 10,
+          projectName: "新代提醒",
+        })
+      );
+      await advance(0);
+      expect(fetchMock).toHaveBeenCalledWith("/m/api/v1/sessions");
+      expect(vibrate).not.toHaveBeenCalled();
+      expect(screen.queryByTestId("transition-banners")).not.toBeInTheDocument();
+      pending.resolve(
+        new Response(JSON.stringify({ ...sessionsWith([oldCard, newCard]), version: 10 }), {
+          status: 200,
+        })
+      );
+      await advance(0);
+      expect(vibrate).toHaveBeenCalledTimes(1);
+      expect(screen.getByTestId("transition-banners")).toHaveTextContent("新代提醒");
+    } finally {
+      delete (navigator as unknown as Record<string, unknown>).vibrate;
+    }
+  });
+
+  it("GET 确认新代但快照状态与事件不符时不补提醒", async () => {
+    const oldCard = openCodeCard({
+      windowCreation: undefined,
+      windowCreationKey: "133000000000000001",
+    });
+    const newCard = openCodeCard({
+      windowIdentity: undefined,
+      windowCreation: undefined,
+      windowCreationKey: "133000000000000002",
+      status: "processing",
+      lastMessage: "状态不符的新代卡片",
+    });
+    const pending = deferred<Response>();
+    const vibrate = vi.fn();
+    Object.defineProperty(navigator, "vibrate", { value: vibrate, configurable: true });
+    installSse(sessionsWith([oldCard]));
+    const fetchMock = vi.fn((url: string) =>
+      url === "/m/api/v1/sessions" ? pending.promise : Promise.resolve(okHost(["opencode"]))
+    );
+    vi.stubGlobal("fetch", fetchMock);
+    try {
+      render(<Board onPaired={() => {}} onUnpaired={() => {}} />);
+      await advance(0);
+      emitFrame(
+        "transition",
+        transitionEvent({
+          sessionId: "ses-oc",
+          agentType: "opencode",
+          pid: 100,
+          windowCreationKey: "133000000000000002",
+          snapshotVersion: 10,
+          to: "waiting",
+        })
+      );
+      await advance(0);
+      expect(fetchMock).toHaveBeenCalledWith("/m/api/v1/sessions");
+      pending.resolve(
+        new Response(JSON.stringify({ ...sessionsWith([oldCard, newCard]), version: 10 }), {
+          status: 200,
+        })
+      );
+      await advance(0);
+      expect(screen.getByText("状态不符的新代卡片")).toBeInTheDocument();
+      expect(vibrate).not.toHaveBeenCalled();
+      expect(screen.queryByTestId("transition-banners")).not.toBeInTheDocument();
+    } finally {
+      delete (navigator as unknown as Record<string, unknown>).vibrate;
+    }
+  });
+
+  it.each([
+    ["事件缺版本", undefined, 10],
+    ["快照缺版本", 10, undefined],
+  ])("%s 时不补提醒", async (_name, eventVersion, snapshotVersion) => {
+    const oldCard = openCodeCard({
+      windowCreation: undefined,
+      windowCreationKey: "133000000000000001",
+    });
+    const newCard = openCodeCard({
+      windowIdentity: undefined,
+      windowCreation: undefined,
+      windowCreationKey: "133000000000000002",
+      status: "waiting",
+      lastMessage: "缺版本的新代卡片",
+    });
+    const pending = deferred<Response>();
+    const vibrate = vi.fn();
+    Object.defineProperty(navigator, "vibrate", { value: vibrate, configurable: true });
+    installSse(sessionsWith([oldCard]));
+    const fetchMock = vi.fn((url: string) =>
+      url === "/m/api/v1/sessions" ? pending.promise : Promise.resolve(okHost(["opencode"]))
+    );
+    vi.stubGlobal("fetch", fetchMock);
+    try {
+      render(<Board onPaired={() => {}} onUnpaired={() => {}} />);
+      await advance(0);
+      emitFrame(
+        "transition",
+        transitionEvent({
+          sessionId: "ses-oc",
+          agentType: "opencode",
+          pid: 100,
+          windowCreationKey: "133000000000000002",
+          snapshotVersion: eventVersion,
+        })
+      );
+      await advance(0);
+      expect(fetchMock).toHaveBeenCalledWith("/m/api/v1/sessions");
+      pending.resolve(
+        new Response(
+          JSON.stringify({ ...sessionsWith([oldCard, newCard]), version: snapshotVersion }),
+          { status: 200 }
+        )
+      );
+      await advance(0);
+      expect(screen.getByText("缺版本的新代卡片")).toBeInTheDocument();
+      expect(vibrate).not.toHaveBeenCalled();
+      expect(screen.queryByTestId("transition-banners")).not.toBeInTheDocument();
+    } finally {
+      delete (navigator as unknown as Record<string, unknown>).vibrate;
+    }
+  });
+
+  it.each([
+    ["非法字符串代际", { windowCreationKey: "invalid" }],
+    ["不安全数字代际", { windowCreation: Number.MAX_SAFE_INTEGER + 1 }],
+    ["多义无代际", {}],
+  ])("%s 不提醒", async (_name, generation) => {
+    const cards = [
+      openCodeCard({ windowIdentity: undefined }),
+      openCodeCard({ windowIdentity: undefined, windowCreation: 1002 }),
+    ];
+    const vibrate = vi.fn();
+    Object.defineProperty(navigator, "vibrate", { value: vibrate, configurable: true });
+    installSse(sessionsWith(cards));
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (url: string) =>
+        url === "/m/api/v1/sessions"
+          ? new Response(JSON.stringify(sessionsWith(cards)), { status: 200 })
+          : okHost(["opencode"])
+      )
+    );
+    try {
+      render(<Board onPaired={() => {}} onUnpaired={() => {}} />);
+      await advance(0);
+      emitFrame(
+        "transition",
+        transitionEvent({ sessionId: "ses-oc", agentType: "opencode", pid: 100, ...generation })
+      );
+      await advance(0);
+      expect(vibrate).not.toHaveBeenCalled();
+      expect(screen.queryByTestId("transition-banners")).not.toBeInTheDocument();
+    } finally {
+      delete (navigator as unknown as Record<string, unknown>).vibrate;
+    }
+  });
+
+  it("迟到旧代事件经 GET 未确认时不提醒", async () => {
+    const current = openCodeCard({ windowIdentity: undefined, windowCreation: 1002 });
+    installSse(sessionsWith([current]));
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (url: string) =>
+        url === "/m/api/v1/sessions"
+          ? new Response(JSON.stringify(sessionsWith([current])), { status: 200 })
+          : okHost(["opencode"])
+      )
+    );
+    const vibrate = vi.fn();
+    Object.defineProperty(navigator, "vibrate", { value: vibrate, configurable: true });
+    try {
+      render(<Board onPaired={() => {}} onUnpaired={() => {}} />);
+      await advance(0);
+      emitFrame(
+        "transition",
+        transitionEvent({
+          sessionId: "ses-oc",
+          agentType: "opencode",
+          pid: 100,
+          windowCreation: 1001,
+          projectName: "迟到旧代",
+        })
+      );
+      await advance(0);
+      expect(vibrate).not.toHaveBeenCalled();
+      expect(screen.queryByTestId("transition-banners")).not.toBeInTheDocument();
+    } finally {
+      delete (navigator as unknown as Record<string, unknown>).vibrate;
+    }
+  });
+
+  it("同 SID 不同代际的横幅各自保留", async () => {
+    const cards = [
+      openCodeCard({ windowIdentity: undefined }),
+      openCodeCard({ windowIdentity: undefined, windowCreation: 1002 }),
+    ];
+    installSse(sessionsWith(cards));
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () => okHost(["opencode"]))
+    );
+    render(<Board onPaired={() => {}} onUnpaired={() => {}} />);
+    await advance(0);
+    emitFrame(
+      "transition",
+      transitionEvent({
+        sessionId: "ses-oc",
+        agentType: "opencode",
+        pid: 100,
+        windowCreation: 1001,
+        projectName: "第一代",
+      })
+    );
+    await advance(0);
+    emitFrame(
+      "transition",
+      transitionEvent({
+        sessionId: "ses-oc",
+        agentType: "opencode",
+        pid: 100,
+        windowCreation: 1002,
+        projectName: "第二代",
+      })
+    );
+    await advance(0);
+    const banners = within(screen.getByTestId("transition-banners")).getAllByRole("listitem");
+    expect(banners).toHaveLength(2);
+    expect(banners.map((item) => item.textContent).join(" ")).toContain("第一代");
+    expect(banners.map((item) => item.textContent).join(" ")).toContain("第二代");
+  });
+
+  it("同 SID 的新进程终端跃迁不被原生卡吞掉（实际 SSE 帧驱动）", async () => {
+    const nativeCard = openCodeCard();
+    const newTerminal = openCodeCard({
+      windowIdentity: undefined,
+      windowCreation: 1002,
+      status: "processing",
+      lastMessage: "新终端旧消息",
+    });
+    installSse(sessionsWith([nativeCard, newTerminal]));
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (url: string) =>
+        String(url).includes("/m/api/v1/sessions")
+          ? new Response(JSON.stringify(sessionsWith([nativeCard, newTerminal])), { status: 200 })
+          : okHost(["opencode"])
+      )
+    );
+    render(<Board onPaired={() => {}} onUnpaired={() => {}} />);
+    await advance(0);
+    expect(screen.getAllByText("新终端旧消息").length).toBeGreaterThan(0);
+
+    // 新进程代际（pid 相同、创建时刻不同）的跃迁：必须落到裸卡上。
+    emitFrame(
+      "transition",
+      transitionEvent({
+        sessionId: "ses-oc",
+        agentType: "opencode",
+        pid: 100,
+        windowCreation: 1002,
+        to: "waiting",
+        lastMessage: "新终端完成",
+      })
+    );
+    await advance(0);
+
+    expect(screen.getAllByText("新终端完成").length).toBeGreaterThan(0);
+    // 原生窗口卡保持自己的旧消息，没有被另一代际的事件改写。
+    expect(screen.getAllByText("窗口旧消息").length).toBeGreaterThan(0);
+  });
+
+  it("代际不符的跃迁不改写原生卡（实际 SSE 帧驱动）", async () => {
+    const nativeCard = openCodeCard();
+    installSse(sessionsWith([nativeCard]));
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (url: string) =>
+        String(url).includes("/m/api/v1/sessions")
+          ? new Response(JSON.stringify(sessionsWith([nativeCard])), { status: 200 })
+          : okHost(["opencode"])
+      )
+    );
+    render(<Board onPaired={() => {}} onUnpaired={() => {}} />);
+    await advance(0);
+
+    emitFrame(
+      "transition",
+      transitionEvent({
+        sessionId: "ses-oc",
+        agentType: "opencode",
+        pid: 100,
+        windowCreation: 9999,
+        to: "waiting",
+        lastMessage: "不该出现的消息",
+      })
+    );
+    await advance(0);
+
+    expect(screen.queryAllByText("不该出现的消息")).toHaveLength(0);
+    expect(screen.getAllByText("窗口旧消息").length).toBeGreaterThan(0);
   });
 });

@@ -619,20 +619,48 @@ fn terminal_do_script_if_idle(
     )
 }
 
-/// 保留脚本已明确阻止写入与可能已经写入之间的区别。
+/// 只在适配层折叠写入事实，写后漂移和启动后未知均不得重发。
 #[cfg(target_os = "macos")]
-pub(crate) fn macos_text_write_failure(message: String) -> InjectFailure {
-    let definitely_unsent = message.starts_with("INJECT_SEND_NOT_STARTED")
-        || message.starts_with("INJECT_TARGET_DRIFT")
-        || message.starts_with("INJECT_FOCUS_UNVERIFIED")
-        || message == "Tab not found";
-    InjectFailure {
+fn mac_script_write(script: &str) -> Result<(), InjectFailure> {
+    let run = crate::window::applescript::execute_key_applescript_with_deadline_observed(
+        script,
+        std::time::Instant::now() + std::time::Duration::from_secs(30),
+    );
+    run.result.map_err(|message| InjectFailure {
         message,
-        fact: if definitely_unsent {
-            InjectWriteFact::NotWritten
-        } else {
-            InjectWriteFact::MayHaveWritten
+        fact: match run.fact {
+            crate::inject::delivery_facts::WriteDispatchFact::NotStarted => {
+                InjectWriteFact::NotWritten
+            }
+            _ => InjectWriteFact::MayHaveWritten,
         },
+    })
+}
+
+#[cfg(target_os = "macos")]
+fn mac_gui_write(first: &str, fallback: impl FnOnce() -> String) -> Result<(), InjectFailure> {
+    let _guard = gui_key_lock(None).map_err(|message| InjectFailure {
+        message,
+        fact: InjectWriteFact::NotWritten,
+    })?;
+    mac_gui_fallback(mac_script_write(first), || mac_script_write(&fallback()))
+}
+
+#[cfg(target_os = "macos")]
+fn mac_gui_fallback(
+    first: Result<(), InjectFailure>,
+    fallback: impl FnOnce() -> Result<(), InjectFailure>,
+) -> Result<(), InjectFailure> {
+    match first {
+        Err(e) if e.fact == InjectWriteFact::NotWritten && e.message == "Tab not found" => {
+            fallback().map_err(|mut error| {
+                if error.fact == InjectWriteFact::NotWritten && error.message == "Tab not found" {
+                    error.message = "INJECT_TTY_LOCATE_FAIL: 未找到目标终端，本次未发送".into();
+                }
+                error
+            })
+        }
+        result => result,
     }
 }
 
@@ -681,24 +709,13 @@ pub(crate) fn send_after_claude_approval(
         .rsplit('/')
         .next()
         .unwrap_or(&target.identity.tty);
-    crate::window::applescript::execute_key_applescript(&terminal_do_script_if_idle(
+    mac_script_write(&terminal_do_script_if_idle(
         pid,
         suffix,
         &target.identity.start,
         text,
         &tail,
     ))
-    .map_err(|message| InjectFailure {
-        fact: if message.starts_with("INJECT_FOCUS_UNVERIFIED")
-            || message.starts_with("INJECT_SEND_NOT_STARTED")
-            || message == "Tab not found"
-        {
-            InjectWriteFact::NotWritten
-        } else {
-            InjectWriteFact::MayHaveWritten
-        },
-        message,
-    })
 }
 
 /// 普通 Claude 正文只在已读屏绑定的宿主上走该宿主原有的文本协议。
@@ -732,18 +749,17 @@ pub(crate) fn send_plain_claude_to_bound_host(
     match &target.host {
         MacTerminalHost::Tmux { pane_id } => {
             run_tmux(&tmux_send_args(pane_id, text)).map_err(|e| InjectFailure {
-                message: format!("INJECT_TMUX_TEXT_FAIL: {e}"),
+                message: format!("INJECT_TMUX_TEXT_FAIL: tmux 正文写入结果无法确认：{e}"),
                 fact: InjectWriteFact::MayHaveWritten,
             })?;
             run_tmux(&tmux_enter_args(pane_id)).map_err(|e| InjectFailure {
-                message: format!("INJECT_TMUX_ENTER_FAIL: {e}"),
+                message: format!("INJECT_TMUX_ENTER_FAIL: tmux 提交回车结果无法确认：{e}"),
                 fact: InjectWriteFact::MayHaveWritten,
             })
         }
         MacTerminalHost::ITerm2 { .. } => {
             let tty = target.identity.tty.trim_start_matches("/dev/");
-            crate::window::applescript::execute_key_applescript(&iterm_write_script(tty, text))
-                .map_err(macos_text_write_failure)
+            mac_script_write(&iterm_write_script(tty, text))
         }
         MacTerminalHost::TerminalApp { .. } => unreachable!(),
     }
@@ -1062,6 +1078,68 @@ pub struct InjectFailure {
 
 #[cfg(target_os = "macos")]
 type ScreenVerifier<'a> = dyn Fn(&[String]) -> Result<(), String> + 'a;
+
+/// 兼容 OpenCode 队列既有接口，所有通道共用同一写入事实。
+pub type WriteEvidence = InjectWriteFact;
+impl InjectWriteFact {
+    #[allow(non_upper_case_globals)]
+    pub const None: Self = Self::NotWritten;
+    pub fn merge(self, other: Self) -> Self {
+        if self == Self::MayHaveWritten || other == Self::MayHaveWritten {
+            Self::MayHaveWritten
+        } else {
+            Self::None
+        }
+    }
+}
+
+/// 注入失败 + 结构化的写入证据（避免上层用错误子串猜测零写）。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct InjectError {
+    pub message: String,
+    pub write_evidence: WriteEvidence,
+}
+
+impl From<InjectFailure> for InjectError {
+    fn from(failure: InjectFailure) -> Self {
+        Self {
+            message: failure.message,
+            write_evidence: failure.fact,
+        }
+    }
+}
+
+impl InjectError {
+    pub fn before_write(message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+            write_evidence: WriteEvidence::None,
+        }
+    }
+
+    pub fn unknown(message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+            write_evidence: WriteEvidence::MayHaveWritten,
+        }
+    }
+}
+
+/// 注入动作（供 [`Injector::inject_action_evidence`] 统一分派）。
+pub enum InjectAction<'a> {
+    Text {
+        text: &'a str,
+        spec: &'a crate::inject::families::FamilySpec,
+    },
+    Draft {
+        text: &'a str,
+        spec: &'a crate::inject::families::FamilySpec,
+    },
+    Key {
+        key: &'a str,
+        spec: &'a crate::inject::families::FamilySpec,
+    },
+}
 
 /// 注入器缝（M7）：定位会话进程所在终端并注入文本/按键。
 /// 生产装配 [`RealInjector`]；测试可替换实现。
@@ -1483,6 +1561,27 @@ pub trait Injector: Send + Sync {
         let _ = spec;
         self.locate_and_send_key(pid, key)
     }
+
+    /// **结构化写入证据入口**（Task 7a）：队列只按本方法的返回值判断是否存在
+    /// 终端副作用，不再从错误字符串猜测。默认实现把既有方法错误保守标为
+    /// `MayHaveWritten`；生产 [`RealInjector`] 按平台执行链覆盖。
+    fn inject_action_evidence(
+        &self,
+        pid: u32,
+        action: InjectAction<'_>,
+    ) -> Result<(), InjectError> {
+        match action {
+            InjectAction::Text { text, spec } => self
+                .locate_and_inject_spec_with_evidence(pid, text, spec)
+                .map_err(InjectError::from),
+            InjectAction::Draft { text, spec } => self
+                .locate_and_inject_draft_spec(pid, text, spec)
+                .map_err(InjectError::unknown),
+            InjectAction::Key { key, spec } => self
+                .locate_and_send_key_spec(pid, key, spec)
+                .map_err(InjectError::unknown),
+        }
+    }
 }
 
 pub struct RealInjector;
@@ -1505,8 +1604,13 @@ fn gui_key_lock(
     }
 }
 
-/// macOS 执行层：tmux → iTerm2 → Terminal.app 三通道链式降级，任一成功即 Ok，
-/// 全败合并中文错误。
+/// macOS 执行层：tmux → iTerm2 → Terminal.app 三通道链式降级（HEAD 原顺序）。
+///
+/// 跨工具安全底线（2026-12-03 裁决）：只有前一通道**可证明零写入**（tmux 未命中
+/// pane、AppleScript 明确返回 `Tab not found`）才允许换下一通道；一旦某通道执行了
+/// 写语句而结果未知（tmux 命令失败、AppleScript 其它错误），立即返回
+/// `MayHaveWritten`，禁止同次跨通道重发。HEAD 在 iTerm2 非 `Tab not found` 错误时
+/// 会继续 Terminal.app；这里保守停止并如实报未知（不引入二次注入）。
 #[cfg(target_os = "macos")]
 impl Injector for RealInjector {
     fn requires_bound_target(&self) -> bool {
@@ -1535,8 +1639,6 @@ impl Injector for RealInjector {
         // tty 形如 /dev/ttys005（ps 也可能返回裸后缀）；iTerm2/Terminal 脚本
         // 收后缀、内部补 /dev/ 全路径相等匹配（P2-3）
         let suffix = tty.rsplit('/').next().unwrap_or(&tty);
-        let mut errs: Vec<String> = Vec::new();
-
         // ① tmux：命中 pane 则文本字面量 + 回车键名两连发。
         // 文本已发出而回车失败 = 半成功态：pane 输入行挂着无回车文本，不可再让
         // fallback 通道对同一会话重复注入（也不该诱导用户重试叠加）——立即返回 Err。
@@ -1563,34 +1665,19 @@ impl Injector for RealInjector {
             }
         }
 
-        // 图形终端文本操作也可能切换焦点，必须与 GUI 发键互斥。
-        let _guard = gui_key_lock(None).map_err(|message| InjectFailure {
-            message,
-            fact: InjectWriteFact::NotWritten,
-        })?;
-        match crate::window::applescript::execute_key_applescript(&iterm_write_script(suffix, text))
-        {
-            Ok(()) => return Ok(()),
-            Err(e) if e == "Tab not found" => errs.push(format!("iTerm2 注入失败：{}", e)),
-            Err(message) => return Err(macos_text_write_failure(message)),
-        }
+        mac_gui_write(&iterm_write_script(suffix, text), || {
+            terminal_do_script(suffix, text)
+        })
+    }
 
-        // ③ Terminal.app：do script（自带回车，脚本构造内部完成转义）
-        match crate::window::applescript::execute_key_applescript(&terminal_do_script(suffix, text))
-        {
-            Ok(()) => Ok(()),
-            Err(e) => {
-                let failure = macos_text_write_failure(e);
-                errs.push(format!("Terminal.app 注入失败：{}", failure.message));
-                Err(InjectFailure {
-                    message: format!(
-                        "INJECT_ALL_CHANNELS_FAIL: 全部注入通道失败：{}",
-                        errs.join("；")
-                    ),
-                    fact: failure.fact,
-                })
-            }
-        }
+    fn locate_and_inject_spec_release_fact(
+        &self,
+        pid: u32,
+        text: &str,
+        spec: &crate::inject::families::FamilySpec,
+    ) -> Result<Option<u32>, InjectFailure> {
+        self.locate_and_inject_spec_with_evidence(pid, text, spec)
+            .map(|()| None)
     }
 
     fn supports_bound_question_draft(
@@ -1619,7 +1706,7 @@ impl Injector for RealInjector {
         pre_write: &dyn Fn() -> Result<(), String>,
     ) -> Result<(), String> {
         use crate::inject::macos_console::ScreenReadTarget;
-        let fail = |error: String| format!("INJECT_ZERO_WRITE: {error}");
+        let fail = |error: String| format!("INJECT_ZERO_WRITE: 写入前检查失败：{error}");
         if !self.supports_bound_question_draft(target) || text.chars().any(char::is_control) {
             return Err(fail("terminal_input_required".into()));
         }
@@ -1796,7 +1883,6 @@ impl Injector for RealInjector {
         private_interfaces,
         reason = "观察者 trait 仅 crate 内实现，方法仍经 pub Injector 分发"
     )]
-    #[expect(clippy::too_many_arguments, reason = "保留既有平台注入接口与校验边界")]
     fn locate_and_send_key_bound_deadline_observed(
         &self,
         pid: u32,
@@ -1966,42 +2052,56 @@ impl Injector for RealInjector {
     }
 
     fn locate_and_send_key_inner(&self, pid: u32, key: &str) -> Result<(), String> {
-        let tty = crate::window::get_tty_for_pid(pid)
-            .map_err(|e| format!("INJECT_TTY_LOCATE_FAIL: 定位终端失败：{}", e))?;
-        let suffix = tty.rsplit('/').next().unwrap_or(&tty);
-        let mut errs: Vec<String> = Vec::new();
+        mac_send_key_evidence(pid, key).map_err(|e| e.message)
+    }
 
-        // ① tmux：单键参数派发（enter/esc 键名，其余字面）
-        if let Some(target) = find_tmux_pane(&tty) {
-            return run_tmux(&tmux_key_args(&target, key))
-                .map_err(|e| format!("INJECT_TMUX_KEY_FAIL: tmux 按键失败：{}", e));
-        }
-
-        // ② iTerm2：只有确定未命中标签才尝试下一个宿主。
-        let _guard = gui_key_lock(None)?;
-        match crate::window::applescript::execute_key_applescript(&iterm_send_key_script(
-            suffix, key,
-        )) {
-            Ok(()) => return Ok(()),
-            Err(e) if e == "Tab not found" => errs.push(format!("iTerm2 按键失败：{}", e)),
-            Err(e) => return Err(e),
-        }
-
-        // ③ Terminal.app：activate + keystroke 变体（按键形态归回传清单实测复核）
-        match crate::window::applescript::execute_key_applescript(&terminal_send_key_script(
-            suffix, key,
-        )) {
-            Ok(()) => Ok(()),
-            Err(e) if e != "Tab not found" => Err(e),
-            Err(e) => {
-                errs.push(format!("Terminal.app 按键失败：{}", e));
-                Err(format!(
-                    "INJECT_TTY_LOCATE_FAIL: 未找到目标终端，本次按键未发送：{}",
-                    errs.join("；")
-                ))
+    fn inject_action_evidence(
+        &self,
+        pid: u32,
+        action: InjectAction<'_>,
+    ) -> Result<(), InjectError> {
+        match action {
+            InjectAction::Text { text, spec } => self
+                .locate_and_inject_spec_with_evidence(pid, text, spec)
+                .map_err(InjectError::from),
+            InjectAction::Draft { .. } => Err(InjectError::before_write(
+                "INJECT_WINDOWS_ONLY_DRAFT: 草稿注入（无提交回车）仅 Windows ConPTY 通道支持",
+            )),
+            InjectAction::Key { key, .. } => {
+                if let Some(reason) = forbidden_key_reason(key) {
+                    return Err(InjectError::before_write(reason));
+                }
+                mac_send_key_evidence(pid, key)
             }
         }
     }
+}
+
+/// 定位 tty 与脚本用的后缀；定位失败 = 尚未触碰任何终端写入。
+#[cfg(target_os = "macos")]
+fn mac_tty_suffix(pid: u32) -> Result<(String, String), InjectError> {
+    let tty = crate::window::get_tty_for_pid(pid).map_err(|e| {
+        InjectError::before_write(format!("INJECT_TTY_LOCATE_FAIL: 定位终端失败：{e}"))
+    })?;
+    let suffix = tty.rsplit('/').next().unwrap_or(&tty).to_string();
+    Ok((tty, suffix))
+}
+
+#[cfg(target_os = "macos")]
+fn mac_send_key_evidence(pid: u32, key: &str) -> Result<(), InjectError> {
+    let (tty, suffix) = mac_tty_suffix(pid)?;
+    if let Some(target) = find_tmux_pane(&tty) {
+        return match run_tmux(&tmux_key_args(&target, key)) {
+            Ok(()) => Ok(()),
+            Err(e) => Err(InjectError::unknown(format!(
+                "INJECT_TMUX_KEY_FAIL: tmux 按键失败（结果未知，禁止换通道）：{e}"
+            ))),
+        };
+    }
+    mac_gui_write(&iterm_send_key_script(&suffix, key), || {
+        terminal_send_key_script(&suffix, key)
+    })
+    .map_err(InjectError::from)
 }
 
 /// 在 tmux 全局 pane 列表中按 tty 定位 pane target（`session:win.pane`）。
@@ -2359,6 +2459,7 @@ fn report_pre_write(
 }
 
 #[cfg(target_os = "macos")]
+#[expect(clippy::too_many_arguments, reason = "保留既有平台注入接口与校验边界")]
 fn macos_bound_send_key_inner(
     pid: u32,
     key: &str,
@@ -3661,6 +3762,10 @@ esac
             tmux_key_args("t", "enter"),
             vec!["send-keys", "-t", "t", "Enter"]
         );
+        assert_eq!(
+            tmux_key_args("t", "shift+tab"),
+            vec!["send-keys", "-t", "t", "BTab"]
+        );
         // 未知一律字面
         assert_eq!(
             tmux_key_args("t", "bad!"),
@@ -3755,6 +3860,55 @@ esac
         assert!(s.contains(r#"keystroke "1""#));
         // esc 键码
         assert!(iterm_send_key_script("ttys005", "esc").contains("key code 53"));
+        let shift_tab = iterm_send_key_script("ttys005", "shift+tab");
+        assert!(shift_tab.contains("key code 48 using shift down"));
+        assert!(!shift_tab.contains(r#"keystroke "shift+tab""#));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn mac_gui_fallback_requires_both_zero_write_and_tab_miss() {
+        for (fact, message, allowed) in [
+            (InjectWriteFact::MayHaveWritten, "Tab not found", false),
+            (
+                InjectWriteFact::NotWritten,
+                "INJECT_FOCUS_UNVERIFIED",
+                false,
+            ),
+            (InjectWriteFact::NotWritten, "Tab not found", true),
+        ] {
+            let first = Err(InjectFailure {
+                fact,
+                message: message.into(),
+            });
+            let mut attempted = false;
+            let result = mac_gui_fallback(first, || {
+                attempted = true;
+                Ok(())
+            });
+            assert_eq!(attempted, allowed);
+            assert_eq!(result.is_ok(), allowed);
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn terminal_foreground_guard_bound_claude_enters_locked_approval_path() {
+        use crate::inject::macos_console::{MacTerminalHost, ScreenReadTarget, TargetIdentity};
+        let tty = "/dev/ttys001".to_string();
+        let target = ScreenReadTarget {
+            identity: TargetIdentity {
+                tty: tty.clone(),
+                start: "test".into(),
+                foreground: true,
+            },
+            host: MacTerminalHost::TerminalApp { tty },
+        };
+        // 占住 GUI 锁，验证生产入口在任何读屏、写入之前进入审批守卫。
+        let _guard = gui_key_lock(None).unwrap();
+        let failure = send_plain_claude_to_bound_host(0, "test", &target).unwrap_err();
+        assert_eq!(failure.fact, InjectWriteFact::NotWritten);
+        assert!(failure.message.starts_with("INJECT_GUI_BUSY"));
     }
 
     #[test]
@@ -3968,6 +4122,9 @@ esac
         assert!(s.contains(r#"keystroke "1""#));
         assert!(terminal_send_key_script("ttys005", "enter").contains("keystroke return"));
         assert!(terminal_send_key_script("ttys005", "esc").contains("key code 53"));
+        let shift_tab = terminal_send_key_script("ttys005", "shift+tab");
+        assert!(shift_tab.contains("key code 48 using shift down"));
+        assert!(!shift_tab.contains(r#"keystroke "shift+tab""#));
     }
 
     // 这里只检查生成的脚本，不执行 AppleScript，不能证明焦点检查与发键的原子性。

@@ -1,6 +1,14 @@
 import { StrictMode } from "react";
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+import {
+  DEFAULT_TEST_HOST_ID,
+  installConfirmedTarget,
+  resetConfirmedTarget,
+} from "./support/confirmedTarget";
+beforeEach(() => installConfirmedTarget());
+afterEach(() => resetConfirmedTarget());
+
 import QuestionCard from "@/mobile/QuestionCard";
 import {
   __resetDeliveryHoldMemoryForTests,
@@ -140,7 +148,7 @@ let statusSeq = 0;
 /** 换 status 触发 GET 重拉（等价一次状态跃迁），并等重拉落地 */
 async function refetch(rerender: (ui: React.ReactElement) => void, id: string) {
   statusSeq += 1;
-  rerender(<QuestionCard session={{ id, status: `s${statusSeq}` }} />);
+  rerender(<QuestionCard session={{ agentType: "codex", id, status: `s${statusSeq}` }} />);
   await flushAsync();
 }
 
@@ -212,7 +220,9 @@ describe("QuestionCard：C09 codex 按题留存未发送草稿", () => {
 
   it("切到另一题时输入框不被旧题草稿污染；切回原题恢复原草稿", async () => {
     question = codexInfo(0, null);
-    const { rerender } = render(<QuestionCard session={{ id: "c09-a", status: "s0" }} />);
+    const { rerender } = render(
+      <QuestionCard session={{ agentType: "codex", id: "c09-a", status: "s0" }} />
+    );
     await screen.findByTestId("question-multi-current");
     type(multiInput(), "第一题的草稿");
     expect(multiInput().value).toBe("第一题的草稿");
@@ -234,7 +244,9 @@ describe("QuestionCard：C09 codex 按题留存未发送草稿", () => {
 
   it("noteText 只在输入为空时回填：新题空输入被回填，切回有草稿的题不被 noteText 覆盖", async () => {
     question = codexInfo(0, null);
-    const { rerender } = render(<QuestionCard session={{ id: "c09-b", status: "s0" }} />);
+    const { rerender } = render(
+      <QuestionCard session={{ agentType: "codex", id: "c09-b", status: "s0" }} />
+    );
     await screen.findByTestId("question-multi-current");
     type(multiInput(), "未发送草稿");
 
@@ -251,7 +263,9 @@ describe("QuestionCard：C09 codex 按题留存未发送草稿", () => {
 
   it("同一题内重拉：已有本地输入不被 noteText 顶掉", async () => {
     question = codexInfo(0, null);
-    const { rerender } = render(<QuestionCard session={{ id: "c09-b2", status: "s0" }} />);
+    const { rerender } = render(
+      <QuestionCard session={{ agentType: "codex", id: "c09-b2", status: "s0" }} />
+    );
     await screen.findByTestId("question-multi-current");
     type(multiInput(), "正在输入");
 
@@ -262,7 +276,9 @@ describe("QuestionCard：C09 codex 按题留存未发送草稿", () => {
 
   it("无快照（screen 缺失 / null）不擦输入框", async () => {
     question = codexInfo(0, null);
-    const { rerender } = render(<QuestionCard session={{ id: "c09-c", status: "s0" }} />);
+    const { rerender } = render(
+      <QuestionCard session={{ agentType: "codex", id: "c09-c", status: "s0" }} />
+    );
     await screen.findByTestId("question-multi-current");
     type(multiInput(), "不能丢的草稿");
 
@@ -279,7 +295,9 @@ describe("QuestionCard：C09 codex 按题留存未发送草稿", () => {
 
   it("异题快照（heading 对不上当前题）不擦单题卡输入框", async () => {
     question = singleFreeTextInfo(undefined);
-    const { rerender } = render(<QuestionCard session={{ id: "c09-d", status: "s0" }} />);
+    const { rerender } = render(
+      <QuestionCard session={{ agentType: "codex", id: "c09-d", status: "s0" }} />
+    );
     await screen.findByTestId("question-card");
     type(singleInput(), "单题草稿");
 
@@ -295,7 +313,9 @@ describe("QuestionCard：C09 codex 按题留存未发送草稿", () => {
   it("freeText 清空成功回执后，切走再切回该题不再恢复已提交的草稿", async () => {
     // 终端该题 note 有旧值 → 回填；用户改成自己的版本（本地草稿）
     question = codexInfo(0, "终端旧值");
-    const { rerender } = render(<QuestionCard session={{ id: "c09-e", status: "s0" }} />);
+    const { rerender } = render(
+      <QuestionCard session={{ agentType: "codex", id: "c09-e", status: "s0" }} />
+    );
     await screen.findByTestId("question-multi-current");
     await waitFor(() => expect(multiInput().value).toBe("终端旧值"));
     type(multiInput(), "我的修改");
@@ -315,6 +335,8 @@ describe("QuestionCard：C09 codex 按题留存未发送草稿", () => {
     await flushAsync();
     expect(answerBodies).toEqual([
       {
+        expectedHostId: DEFAULT_TEST_HOST_ID,
+        agentType: "codex",
         sessionId: "c09-e",
         action: "freeText",
         text: "",
@@ -337,7 +359,9 @@ describe("QuestionCard：C09 codex 按题留存未发送草稿", () => {
 
   it("题集指纹变化（换了一组题）清空草稿表：旧题号草稿不会带到新题集", async () => {
     question = codexInfo(0, null);
-    const { rerender } = render(<QuestionCard session={{ id: "c09-f", status: "s0" }} />);
+    const { rerender } = render(
+      <QuestionCard session={{ agentType: "codex", id: "c09-f", status: "s0" }} />
+    );
     await screen.findByTestId("question-multi-current");
     type(multiInput(), "旧题集草稿");
 
@@ -525,6 +549,8 @@ describe("QuestionCard：B4 整卷草稿与屏读降级", () => {
       expect(sent.attemptId.length).toBeGreaterThan(0);
       delete sent.attemptId;
       expect(sent).toEqual({
+        expectedHostId: DEFAULT_TEST_HOST_ID,
+        agentType: toolId,
         sessionId: "batch-session",
         questionId: "q-anchor",
         questionnaireAnchor: "q-anchor",
@@ -1055,7 +1081,9 @@ describe("QuestionCard：B4 整卷草稿与屏读降级", () => {
     // 不得出现「确定未写入，可安全重试」。
     expect(screen.queryByTestId("question-definitely-unsent")).toBeNull();
     // 必须出现「仍待核对」提示（中性措辞，不写死「上一笔」）。
-    expect(screen.getByTestId("question-host-claim-pending").textContent).toContain("暂不可再次提交");
+    expect(screen.getByTestId("question-host-claim-pending").textContent).toContain(
+      "暂不可再次提交"
+    );
     // 勾选「我已在终端核对」也不得启用提交。
     const confirmBox = screen.queryByRole("checkbox");
     if (confirmBox) fireEvent.click(confirmBox);
@@ -1294,7 +1322,11 @@ describe("QuestionCard：B4 整卷草稿与屏读降级", () => {
 
   it("等锁期间宿主变阻断（claimability=blocked）：A 不登记 hold、不发 POST", async () => {
     const cleanInfo = { ...batchInfo("claude"), claimability: "claimable" as const };
-    const blockedInfo = { ...cleanInfo, submissionPending: "pending", claimability: "blocked" as const };
+    const blockedInfo = {
+      ...cleanInfo,
+      submissionPending: "pending",
+      claimability: "blocked" as const,
+    };
     let posts = 0;
     let gets = 0;
     vi.stubGlobal(
@@ -1428,7 +1460,11 @@ describe("QuestionCard：B4 整卷草稿与屏读降级", () => {
 
   it("第二次 POST 真正 reject 且 GET 返回 pending：提示「仍待核对」而非「本次未写入」", async () => {
     const cleanInfo = { ...batchInfo("claude"), claimability: "claimable" as const };
-    const pendingInfo = { ...cleanInfo, submissionPending: "pending", claimability: "blocked" as const };
+    const pendingInfo = {
+      ...cleanInfo,
+      submissionPending: "pending",
+      claimability: "blocked" as const,
+    };
     let posts = 0;
     let gets = 0;
     vi.stubGlobal(
@@ -1454,9 +1490,7 @@ describe("QuestionCard：B4 整卷草稿与屏读降级", () => {
         gets += 1;
         // 首投前/零写后的复查都返回 cleanInfo（claimable）→ 允许重试；
         // 第二次 POST 期间的 GET 才返回 pending（宿主被其它认领占用）。
-        return new Response(
-          JSON.stringify(posts >= 2 ? pendingInfo : cleanInfo)
-        );
+        return new Response(JSON.stringify(posts >= 2 ? pendingInfo : cleanInfo));
       })
     );
     const session = { id: "fix6-second-reject", agentType: "claude" };
@@ -1554,7 +1588,11 @@ describe("QuestionCard：B4 整卷草稿与屏读降级", () => {
       fireEvent.click(screen.getByTestId("question-confirm-submit"));
       await flushAsync();
       // 等锁期间同会话 GET 变成不可写（screenProbeAvailable=false）→ 卡片 stale。
-      const degraded = { ...batchInfo("claude", false), questionnaireAnchor: "", batchSupported: false };
+      const degraded = {
+        ...batchInfo("claude", false),
+        questionnaireAnchor: "",
+        batchSupported: false,
+      };
       vi.stubGlobal(
         "fetch",
         vi.fn(async (input: RequestInfo | URL, _init?: RequestInit) => {
@@ -1675,10 +1713,9 @@ describe("QuestionCard：B4 整卷草稿与屏读降级", () => {
     await flushAsync();
     await flushAsync();
     // **A 不发复查**：迟到回执不得再发一次 GET。
-    expect(
-      gets,
-      `迟到 A 回执不得发起复查 GET（回执前 ${getsBeforeAReceipt}，现 ${gets}）`
-    ).toBe(getsBeforeAReceipt);
+    expect(gets, `迟到 A 回执不得发起复查 GET（回执前 ${getsBeforeAReceipt}，现 ${gets}）`).toBe(
+      getsBeforeAReceipt
+    );
     expect(posts).toBe(1);
     expect(getsWhileOnA).toBe(getsOnABeforeSwitch);
     await waitFor(
@@ -1952,8 +1989,16 @@ describe("QuestionCard：B4 整卷草稿与屏读降级", () => {
   });
 
   it("A 等锁期间切到 B：A 不登记新 hold、不发 POST，迟到回执不使 B 的 GET 失效", async () => {
-    const anchorA = { ...batchInfo("claude"), questionnaireAnchor: "q-anchor-A", questionId: "q-anchor-A" };
-    const anchorB = { ...batchInfo("claude"), questionnaireAnchor: "q-anchor-B", questionId: "q-anchor-B" };
+    const anchorA = {
+      ...batchInfo("claude"),
+      questionnaireAnchor: "q-anchor-A",
+      questionId: "q-anchor-A",
+    };
+    const anchorB = {
+      ...batchInfo("claude"),
+      questionnaireAnchor: "q-anchor-B",
+      questionId: "q-anchor-B",
+    };
     let posts = 0;
     let gets = 0;
     let releaseAPost!: () => void;
@@ -2130,7 +2175,9 @@ describe("QuestionCard：B4 整卷草稿与屏读降级", () => {
     await flushAsync();
     expect(posts).toBe(1);
     expect(screen.queryByTestId("question-definitely-unsent")).toBeNull();
-    expect(screen.getByTestId("question-legacy-host-pending").textContent).toContain("仍待宿主核对");
+    expect(screen.getByTestId("question-legacy-host-pending").textContent).toContain(
+      "仍待宿主核对"
+    );
     const submit = screen.getByTestId("question-confirm-submit") as HTMLButtonElement;
     expect(submit.disabled).toBe(true);
   });
@@ -2413,7 +2460,9 @@ describe("QuestionCard：C09 heading 分支切题不擦未提交输入", () => {
 
   it("advance 回执无快照：切到新题后旧题输入不残留、也不被伪当清空（草稿按题留住）", async () => {
     question = headingInfo(undefined);
-    const { rerender } = render(<QuestionCard session={{ id: "c09-h1", status: "s0" }} />);
+    const { rerender } = render(
+      <QuestionCard session={{ agentType: "codex", id: "c09-h1", status: "s0" }} />
+    );
     await screen.findByTestId("question-multi-current");
     type(multiInput(), "第一题未提交");
 
@@ -2440,7 +2489,9 @@ describe("QuestionCard：C09 heading 分支切题不擦未提交输入", () => {
 
   it("同题可信快照明确空值（freeText=null）才清输入；异题快照带空值不清", async () => {
     question = headingInfo(undefined);
-    const { rerender } = render(<QuestionCard session={{ id: "c09-h2", status: "s0" }} />);
+    const { rerender } = render(
+      <QuestionCard session={{ agentType: "codex", id: "c09-h2", status: "s0" }} />
+    );
     await screen.findByTestId("question-multi-current");
     type(multiInput(), "待清内容");
 

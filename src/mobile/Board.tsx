@@ -51,12 +51,14 @@ import {
   TOOL_BRAND_COLORS_DARK,
   TOOL_LABEL_KEYS,
   applyTransition,
+  filterBoardSessions,
   filterByAgent,
   filterEnabledTools,
   formatRelativeTime,
   formatTransition,
   sessionIdentityKey,
   sortChipsByActivity,
+  windowGeneration,
   type ToolFilter,
 } from "./board-logic";
 import {
@@ -153,6 +155,40 @@ interface PendingArchive {
   confirmed: boolean;
 }
 
+function isNewerSnapshot(
+  snapshot: SessionsResponse | null,
+  boot: string | null,
+  version: number | null
+): boolean {
+  return (
+    snapshot !== null &&
+    typeof snapshot.bootId === "string" &&
+    Number.isSafeInteger(snapshot.version) &&
+    (snapshot.bootId !== boot || version === null || snapshot.version! > version)
+  );
+}
+
+function transitionIdentity(ev: TransitionEvent): string | null {
+  const generation = windowGeneration(ev);
+  if (
+    ev.agentType !== "opencode" ||
+    typeof generation !== "string" ||
+    ev.pid === undefined ||
+    !Number.isSafeInteger(ev.snapshotVersion) ||
+    (ev.snapshotVersion ?? -1) < 0
+  )
+    return null;
+  return JSON.stringify([
+    ev.bootId ?? "",
+    ev.snapshotVersion,
+    ev.sessionId,
+    ev.pid,
+    generation,
+    ev.from,
+    ev.to,
+  ]);
+}
+
 /** 偏好字段名：用于记住「/host 到达前用户已经改过哪些字段」，装载时只合并这些字段 */
 type PreferenceField = "sort" | "density" | "pinned" | "projectOrder";
 
@@ -198,22 +234,11 @@ function settleConfirmedArchives(
   snapshot: SessionsResponse,
   pending: Map<string, PendingArchive>
 ): void {
-  const present = new Set(snapshot.sessions.map(boardSessionKey));
+  void snapshot;
+  // 只有归档回执后发起且通过代际闸的权威快照可结算遮罩；卡片可能已被另一设备恢复。
   for (const [key, archive] of pending) {
-    if (archive.confirmed && !present.has(key)) pending.delete(key);
+    if (archive.confirmed) pending.delete(key);
   }
-}
-
-function restoreArchivedSession(snapshot: SessionsResponse, session: Session): SessionsResponse {
-  if (snapshot.sessions.some((item) => boardSessionKey(item) === boardSessionKey(session))) {
-    return snapshot;
-  }
-  return {
-    ...snapshot,
-    sessions: [session, ...snapshot.sessions],
-    totalCount: snapshot.totalCount + 1,
-    waitingCount: snapshot.waitingCount + (session.status === "waiting" ? 1 : 0),
-  };
 }
 
 // 提醒音（M3 Task 6 提醒三件套之二）：合成音实现与开关已抽到 ./sound.ts
@@ -449,10 +474,11 @@ export default function Board({
   // 重挂载（403 后重配）时随组件自然复位
   const aliveRef = useRef(false);
   // in-flight 守卫：慢网下上一拍未返回时跳过新拍，防早发慢到的旧响应覆盖新数据
-  const inFlightRef = useRef(false);
+  const inFlightRef = useRef<AbortController | null>(null);
   // data 镜像 ref（体验批二）：handleTransition 是稳定引用（SSE 订阅不重连），
   // 需要在回调内读最新会话列表判断「跃迁会话是否已知」时经本 ref 取
   const dataRef = useRef(data);
+  const remoteDataRef = useRef<SessionsResponse | null>(null);
   useEffect(() => {
     dataRef.current = data;
   }, [data]);
@@ -460,11 +486,24 @@ export default function Board({
   const responseGenerationRef = useRef(0);
   const dataRevisionRef = useRef(0);
   /** C04：身份未对齐的最近一份快照/REST 载荷；/host 确认同主后消费，否则丢弃。 */
+  const pendingHostSourceRef = useRef<"rest" | "sse">("rest");
   const pendingHostDataRef = useRef<SessionsResponse | null>(null);
   const hostConflictRef = useRef(false);
   const hostConflictRevisionRef = useRef(0);
   /** C04：看到未对齐载荷时立即触发 /host 复核（不必等 30s 轮询）。 */
   const hostRecheckRef = useRef<(() => void) | null>(null);
+  const fullSnapshotVersionRef = useRef<number | null>(null);
+  const streamFloorRef = useRef<number | null>(null);
+  const appliedVersionRef = useRef<number | null>(null);
+  const retiredBootsRef = useRef(new Set<string>());
+  const snapshotBootRef = useRef<string | null>(null);
+  const pendingTransitionsRef = useRef(
+    new Map<string, { event: TransitionEvent; expires: number; identity: string }>()
+  );
+  const consumedTransitionsRef = useRef(new Map<string, number>());
+  const targetVersionRef = useRef(new Map<string, number>());
+  const saturatedVersionRef = useRef<number | null>(null);
+  const reconcileTransitionsRef = useRef<(snapshot: SessionsResponse) => void>(() => {});
   // 归档时关闭旧 EventSource；闭包捕获旧代次的晚到回调直接丢弃。
   const eventGenerationRef = useRef(0);
   const eventStopRef = useRef<(() => void) | null>(null);
@@ -473,6 +512,17 @@ export default function Board({
   const degradedRef = useRef(false);
   const pendingArchivesRef = useRef(new Map<string, PendingArchive>());
   const activeArchiveTokensRef = useRef(new Set<symbol>());
+  useEffect(
+    () => () => {
+      responseGenerationRef.current += 1;
+      eventGenerationRef.current += 1;
+      inFlightRef.current?.abort();
+      inFlightRef.current = null;
+      pendingArchivesRef.current.clear();
+      activeArchiveTokensRef.current.clear();
+    },
+    []
+  );
   // 横幅自动消失定时器（键 = 横幅 key）：同会话新跃迁覆盖旧横幅时须撤销旧定时器，
   // 否则旧定时器会提前清掉新横幅
   const bannerTimers = useRef(new Map<string, ReturnType<typeof setTimeout>>());
@@ -665,16 +715,6 @@ export default function Board({
     [trackPreferenceSave]
   );
 
-  const commitData = useCallback((snapshot: SessionsResponse, clearError = false) => {
-    const visible = applyPendingArchives(snapshot, pendingArchivesRef.current);
-    dataRef.current = visible;
-    dataRevisionRef.current += 1;
-    setData(visible);
-    setNow(Date.now());
-    if (clearError) setLoadError(false);
-    return visible;
-  }, []);
-
   /**
    * **T08 跨页偏好刷新**：IDB 是权威，本页只按 token 单调应用权威视图。
    *
@@ -773,44 +813,148 @@ export default function Board({
    *   最近一份并立即触发 `/host` 复核，绝不先把未对齐数据画成当前主机视图。
    * - 缺失、空值或空字符串：身份不可确认，不暂存也不消费。
    */
-  const acceptHostPayload = useCallback((payload: SessionsResponse): boolean => {
-    const hostId = payload.hostId;
-    // C04：进入冲突/待复核时冻结持久写入——旧确认主机的 persistFingerprint 不能
-    // 继续把用户在重确认窗口里的偏好动作写进旧槽位。动作本身仍进 early 缓冲，
-    // 待 /host 同机确认后重放；换机则丢弃（绝不把 A 的卡片动作转给 B）。
-    const freezePersistence = () => {
-      hostConflictRef.current = true;
-      persistFingerprintRef.current = null;
-    };
-    if (typeof hostId !== "string" || hostId.trim() === "") {
+  const acceptHostPayload = useCallback(
+    (payload: SessionsResponse, source: "rest" | "sse" = "rest"): boolean => {
+      const hostId = payload.hostId;
+      // C04：进入冲突/待复核时冻结持久写入——旧确认主机的 persistFingerprint 不能
+      // 继续把用户在重确认窗口里的偏好动作写进旧槽位。动作本身仍进 early 缓冲，
+      // 待 /host 同机确认后重放；换机则丢弃（绝不把 A 的卡片动作转给 B）。
+      const freezePersistence = () => {
+        hostConflictRef.current = true;
+        persistFingerprintRef.current = null;
+      };
+      if (typeof hostId !== "string" || hostId.trim() === "") {
+        freezePersistence();
+        hostConflictRevisionRef.current += 1;
+        hostRecheckRef.current?.();
+        return false;
+      }
+      const confirmed = currentConfirmedHostId();
+      if (hostLoadedRef.current && confirmed !== "" && hostId === confirmed) return true;
       freezePersistence();
       hostConflictRevisionRef.current += 1;
+      const previous = pendingHostDataRef.current;
+      if (
+        previous?.hostId === hostId &&
+        previous?.bootId === payload.bootId &&
+        previous?.version !== undefined &&
+        payload.version !== undefined &&
+        previous.version > payload.version
+      )
+        return false;
+      pendingHostSourceRef.current = source;
+      pendingHostDataRef.current = payload;
       hostRecheckRef.current?.();
       return false;
-    }
-    const confirmed = currentConfirmedHostId();
-    if (hostLoadedRef.current && confirmed !== "" && hostId === confirmed) return true;
-    freezePersistence();
-    hostConflictRevisionRef.current += 1;
-    pendingHostDataRef.current = payload;
-    hostRecheckRef.current?.();
-    return false;
-  }, []);
+    },
+    []
+  );
 
-  const reconcileConfirmedArchives = useCallback((snapshot: SessionsResponse) => {
-    settleConfirmedArchives(snapshot, pendingArchivesRef.current);
+  const resetSnapshotState = useCallback(() => {
+    pendingArchivesRef.current.clear();
+    activeArchiveTokensRef.current.clear();
+    fullSnapshotVersionRef.current = null;
+    streamFloorRef.current = null;
+    appliedVersionRef.current = null;
+    pendingTransitionsRef.current.clear();
+    consumedTransitionsRef.current.clear();
+    targetVersionRef.current.clear();
+    saturatedVersionRef.current = null;
+    lastChimed.current.clear();
+    lastFlapNotified.current.clear();
+    for (const timer of bannerTimers.current.values()) clearTimeout(timer);
+    bannerTimers.current.clear();
+    setBanners([]);
   }, []);
+  const resetSnapshotHost = useCallback(() => {
+    resetSnapshotState();
+    retiredBootsRef.current.clear();
+    snapshotBootRef.current = null;
+    remoteDataRef.current = null;
+    responseGenerationRef.current += 1;
+    inFlightRef.current?.abort();
+    inFlightRef.current = null;
+  }, [resetSnapshotState]);
+
+  const commitData = useCallback(
+    (
+      snapshot: SessionsResponse,
+      clearError = false,
+      full = true,
+      local = false,
+      source: "rest" | "sse" = "rest"
+    ) => {
+      if (
+        full &&
+        typeof snapshot.bootId === "string" &&
+        snapshot.bootId !== snapshotBootRef.current
+      ) {
+        if (retiredBootsRef.current.has(snapshot.bootId)) return false;
+        if (snapshotBootRef.current !== null) retiredBootsRef.current.add(snapshotBootRef.current);
+        if (source === "rest") {
+          stopEventsRef.current();
+          queueMicrotask(() => startEventsRef.current());
+        }
+        const hadBoot = snapshotBootRef.current !== null;
+        snapshotBootRef.current = snapshot.bootId;
+        if (hadBoot) {
+          inFlightRef.current?.abort();
+          inFlightRef.current = null;
+          responseGenerationRef.current += 1;
+        }
+        resetSnapshotState();
+      }
+      const version =
+        Number.isSafeInteger(snapshot.version) && (snapshot.version ?? -1) >= 0
+          ? snapshot.version!
+          : null;
+      if (
+        full &&
+        version !== null &&
+        appliedVersionRef.current !== null &&
+        version < appliedVersionRef.current
+      ) {
+        return false;
+      }
+      if (full && source === "sse") streamFloorRef.current = version;
+      if (full && version !== null) {
+        fullSnapshotVersionRef.current = version;
+        appliedVersionRef.current = Math.max(appliedVersionRef.current ?? version, version);
+      }
+      if (full && source === "rest") settleConfirmedArchives(snapshot, pendingArchivesRef.current);
+      // 归属判定完全在后端按进程代际完成；前端不记住「见过哪个 SID」。
+      const sessions = filterBoardSessions(snapshot.sessions);
+      const scoped =
+        sessions.length === snapshot.sessions.length
+          ? snapshot
+          : {
+              ...snapshot,
+              sessions,
+              totalCount: sessions.length,
+              waitingCount: sessions.filter((session) => session.status === "waiting").length,
+            };
+      if (!local) remoteDataRef.current = scoped;
+      const visible = applyPendingArchives(scoped, pendingArchivesRef.current);
+      dataRef.current = visible;
+      if (full) reconcileTransitionsRef.current(visible);
+      dataRevisionRef.current += 1;
+      setData(visible);
+      setNow(Date.now());
+      if (clearError) setLoadError(false);
+      return true;
+    },
+    [resetSnapshotState]
+  );
 
   /** SSE 首帧快照（也是断线重连后的基线校正）：全量替换看板数据 */
   const handleSnapshot = useCallback(
     (s: SessionsResponse) => {
       // C04：身份未对齐的快照先暂存，等 /host 确认后再决定消费或丢弃。
-      if (!acceptHostPayload(s)) return;
+      if (!acceptHostPayload(s, "sse")) return;
       notifyPairedOnce();
-      reconcileConfirmedArchives(s);
-      commitData(s, true);
+      commitData(s, true, true, false, "sse");
     },
-    [acceptHostPayload, commitData, notifyPairedOnce, reconcileConfirmedArchives]
+    [acceptHostPayload, commitData, notifyPairedOnce]
   );
 
   /** 跃迁横幅入列（提醒三件套之一：横幅）。
@@ -820,7 +964,11 @@ export default function Board({
   const pushBanner = useCallback((ev: TransitionEvent) => {
     // key 取 (工具, 会话 id)：与 watcher diff 同一唯一性口径——会话 id 只在工具内唯一，
     // 跨工具撞 id 不得互相顶掉横幅
-    const key = `${ev.agentType}-${ev.sessionId}`;
+    const generation = windowGeneration(ev);
+    const key =
+      ev.agentType === "opencode" && typeof generation === "string"
+        ? JSON.stringify([ev.agentType, ev.sessionId, ev.pid ?? null, generation])
+        : `${ev.agentType}-${ev.sessionId}`;
     const text = formatTransition(ev);
     setBanners((prev) =>
       [{ key, text }, ...prev.filter((b) => b.key !== key)].slice(0, MAX_BANNERS)
@@ -849,14 +997,84 @@ export default function Board({
     (ev: TransitionEvent) => {
       if (!soundOn) return;
       if (STATUS_COLOR_KIND[ev.to] !== "green") return;
-      const last = lastChimed.current.get(ev.sessionId);
+      // OpenCode 提醒按服务端冻结的 (SID, PID, FILETIME) 代际记账；其它工具
+      // 保持既有 (agentType, sessionId) 键，避免跨工具/历史 SID 互相吞提醒。
+      const chimeKey =
+        ev.agentType === "opencode" && typeof windowGeneration(ev) === "string"
+          ? `${ev.agentType}:${ev.sessionId}:${ev.pid ?? ""}:${windowGeneration(ev)}`
+          : `${ev.agentType}:${ev.sessionId}`;
+      const last = lastChimed.current.get(chimeKey);
       const nowMs = Date.now();
-      if (last !== undefined && nowMs - last < 5000) return; // 5 秒同会话去重
-      lastChimed.current.set(ev.sessionId, nowMs);
+      if (last !== undefined && nowMs - last < 5000) return; // 5 秒同代际去重
+      lastChimed.current.set(chimeKey, nowMs);
       playCompletionChime();
     },
     [soundOn]
   );
+
+  const notifyTransition = useCallback(
+    (ev: TransitionEvent) => {
+      if (ev.flapFromSubagentActivity) return;
+      const flapKey =
+        ev.agentType === "opencode" && typeof windowGeneration(ev) === "string"
+          ? `${ev.agentType}:${ev.sessionId}:${ev.pid ?? ""}:${windowGeneration(ev)}`
+          : sessionNotifyKey(ev.agentType, ev.sessionId, ev.dshInstanceId);
+      const fromColor = STATUS_COLOR_KIND[ev.from];
+      const toColor = STATUS_COLOR_KIND[ev.to];
+      const nowMs = Date.now();
+      if (
+        isSameDirectionThrottled(lastFlapNotified.current.get(flapKey), fromColor, toColor, nowMs)
+      )
+        return;
+      const dirMap = lastFlapNotified.current.get(flapKey) ?? new Map<string, number>();
+      dirMap.set(directionKey(fromColor, toColor), nowMs);
+      lastFlapNotified.current.set(flapKey, dirMap);
+      pushBanner(ev);
+      maybeChime(ev);
+      navigator.vibrate?.(200);
+    },
+    [maybeChime, pushBanner]
+  );
+
+  useEffect(() => {
+    reconcileTransitionsRef.current = (snapshot) => {
+      const now = performance.now();
+      for (const [identity, expiry] of consumedTransitionsRef.current) {
+        if (expiry <= now) consumedTransitionsRef.current.delete(identity);
+      }
+      for (const [key, pending] of pendingTransitionsRef.current) {
+        if (pending.expires <= now) {
+          pendingTransitionsRef.current.delete(key);
+          consumedTransitionsRef.current.set(pending.identity, now + 35_000);
+          continue;
+        }
+        const version = pending.event.snapshotVersion;
+        if (
+          !Number.isSafeInteger(snapshot.version) ||
+          version === undefined ||
+          snapshot.version! < version
+        )
+          continue;
+        const generation = windowGeneration(pending.event);
+        const rows = snapshot.sessions.filter(
+          (row) =>
+            row.agentType === "opencode" &&
+            row.id === pending.event.sessionId &&
+            row.pid === pending.event.pid &&
+            windowGeneration(row) === generation
+        );
+        if (rows.length !== 1) continue;
+        pendingTransitionsRef.current.delete(key);
+        consumedTransitionsRef.current.set(pending.identity, now + 35_000);
+        if (
+          rows[0].windowIdentity === undefined &&
+          rows[0].status === pending.event.to &&
+          !pendingArchivesRef.current.has(boardSessionKey(rows[0]))
+        )
+          notifyTransition(pending.event);
+      }
+    };
+  }, [notifyTransition]);
 
   const handleTransition = useCallback(
     (ev: TransitionEvent) => {
@@ -872,36 +1090,226 @@ export default function Board({
         return;
       }
       if (hostConflictRef.current) return;
-      const eventKey = boardSessionKey({ id: ev.sessionId, agentType: ev.agentType });
-      if (pendingArchivesRef.current.has(eventKey)) {
+      if (!Object.prototype.hasOwnProperty.call(STATUS_COLOR_KIND, ev.to)) return;
+      if (ev.bootId && snapshotBootRef.current && ev.bootId !== snapshotBootRef.current) return;
+      const version =
+        Number.isSafeInteger(ev.snapshotVersion) && (ev.snapshotVersion ?? -1) >= 0
+          ? ev.snapshotVersion!
+          : null;
+      if (version !== null && streamFloorRef.current !== null && version <= streamFloorRef.current)
+        return;
+      if (
+        version !== null &&
+        fullSnapshotVersionRef.current !== null &&
+        version < fullSnapshotVersionRef.current
+      )
+        return;
+      const sameFullVersion = version !== null && version === fullSnapshotVersionRef.current;
+      const identity = transitionIdentity(ev);
+      const now = performance.now();
+      for (const [key, expiry] of consumedTransitionsRef.current) {
+        if (expiry <= now) consumedTransitionsRef.current.delete(key);
+      }
+      if (identity && (consumedTransitionsRef.current.get(identity) ?? 0) > now) return;
+      if (consumedTransitionsRef.current.size >= 256) {
+        const first = consumedTransitionsRef.current.keys().next().value;
+        if (first !== undefined) consumedTransitionsRef.current.delete(first);
+      }
+      const eventKey = boardSessionKey({
+        id: ev.sessionId,
+        agentType: ev.agentType,
+        windowIdentity: undefined,
+        dshInstanceId: ev.dshInstanceId,
+        windowCreation: ev.windowCreation,
+        windowCreationKey: ev.windowCreationKey,
+        pid: ev.pid,
+      });
+      // 先取当前快照，避免后续 commitData 改变 dataRef 后重复判断。
+      const current = dataRef.current;
+      const eventGeneration = windowGeneration(ev);
+      if (
+        identity &&
+        version !== null &&
+        typeof eventGeneration === "string" &&
+        ev.pid !== undefined
+      ) {
+        const target = JSON.stringify([ev.sessionId, ev.pid, eventGeneration]);
+        const previous = targetVersionRef.current.get(target);
+        if (
+          previous !== undefined &&
+          (version < previous ||
+            (version === previous && !pendingTransitionsRef.current.has(target)))
+        )
+          return;
+        if (
+          previous === undefined &&
+          saturatedVersionRef.current !== null &&
+          version <= saturatedVersionRef.current
+        )
+          return;
+        targetVersionRef.current.set(target, version);
+        if (targetVersionRef.current.size > 256) {
+          const first = targetVersionRef.current.keys().next().value;
+          if (first !== undefined) {
+            const evictedVersion = targetVersionRef.current.get(first);
+            targetVersionRef.current.delete(first);
+            if (evictedVersion !== undefined)
+              saturatedVersionRef.current = Math.max(
+                saturatedVersionRef.current ?? evictedVersion,
+                evictedVersion
+              );
+          }
+        }
+      }
+      const sameSidRows =
+        current?.sessions.filter(
+          (row) => row.agentType === "opencode" && row.id === ev.sessionId
+        ) ?? [];
+      // 已提供但无法无损验证、或旧事件对应多行时不归属提醒。
+      if (
+        ev.agentType === "opencode" &&
+        (eventGeneration === null || (eventGeneration === undefined && sameSidRows.length > 1))
+      ) {
+        setNow(Date.now());
+        return;
+      }
+      // 冻结代际匹配优先；匹配不到时兼容无 FILETIME 的旧快照/旧事件。
+      const currentEventKey =
+        current?.sessions.find(
+          (session) =>
+            session.agentType === ev.agentType &&
+            session.id === ev.sessionId &&
+            (ev.agentType !== "dsh" || ev.dshInstanceId === session.dshInstanceId) &&
+            (ev.agentType !== "opencode" ||
+              (ev.pid !== undefined &&
+                session.pid === ev.pid &&
+                typeof windowGeneration(ev) === "string" &&
+                windowGeneration(session) === windowGeneration(ev)))
+        ) ??
+        current?.sessions.find(
+          (session) =>
+            session.agentType === ev.agentType &&
+            session.id === ev.sessionId &&
+            (ev.agentType !== "dsh" || ev.dshInstanceId === session.dshInstanceId) &&
+            (ev.agentType !== "opencode" ||
+              (windowGeneration(ev) === undefined &&
+                windowGeneration(session) === undefined &&
+                (ev.pid === undefined || session.pid === ev.pid)))
+        );
+      const resolvedEventKey = currentEventKey ? boardSessionKey(currentEventKey) : eventKey;
+      if (identity && typeof eventGeneration === "string" && ev.pid !== undefined) {
+        const pendingKey = JSON.stringify([ev.sessionId, ev.pid, eventGeneration]);
+        const old = pendingTransitionsRef.current.get(pendingKey);
+        if (old?.identity === identity && old.expires <= now) {
+          pendingTransitionsRef.current.delete(pendingKey);
+          consumedTransitionsRef.current.set(old.identity, now + 35_000);
+          return;
+        }
+        if (
+          old &&
+          ((old.event.snapshotVersion ?? -1) < (version ?? -1) ||
+            (currentEventKey && old.identity === identity))
+        ) {
+          pendingTransitionsRef.current.delete(pendingKey);
+          consumedTransitionsRef.current.set(old.identity, now + 35_000);
+        }
+      }
+      if (
+        sameFullVersion &&
+        currentEventKey &&
+        (currentEventKey.status !== ev.to ||
+          (ev.agentType === "opencode" &&
+            sameSidRows.filter(
+              (row) =>
+                row.pid === ev.pid &&
+                windowGeneration(row) === eventGeneration &&
+                row.windowIdentity === undefined
+            ).length !== 1))
+      )
+        return;
+      if (
+        identity &&
+        !currentEventKey &&
+        typeof eventGeneration === "string" &&
+        ev.pid !== undefined &&
+        Object.prototype.hasOwnProperty.call(STATUS_COLOR_KIND, ev.to)
+      ) {
+        const pendingKey = JSON.stringify([ev.sessionId, ev.pid, eventGeneration]);
+        const old = pendingTransitionsRef.current.get(pendingKey);
+        if (old?.identity === identity) return;
+        if (!old || (old.event.snapshotVersion ?? -1) < (version ?? -1)) {
+          if (!old && pendingTransitionsRef.current.size >= 64) {
+            const first = pendingTransitionsRef.current.keys().next().value;
+            if (first !== undefined) {
+              const evicted = pendingTransitionsRef.current.get(first);
+              pendingTransitionsRef.current.delete(first);
+              if (evicted) consumedTransitionsRef.current.set(evicted.identity, evicted.expires);
+            }
+          }
+          pendingTransitionsRef.current.set(pendingKey, {
+            event: ev,
+            expires: now + 35_000,
+            identity,
+          });
+        }
+      }
+      // 归属只看**精确代际**（pid + 冻结创建时刻），绝不用「看板里存在同 SID 的
+      // 原生卡」当判据——旧兜底会把合法的「同 SID 新终端」跃迁一并吞掉。
+      //
+      // 唯一保留的放弃条件：事件缺代际证据（旧事件）**且**看板里确有同 SID 的
+      // 原生窗口卡——此时无法判定它属于窗口还是另一进程的裸终端，按「不猜」处理，
+      // 交由全量快照对账。没有原生卡时（普通/其它工具/纯 B2 终端），旧事件照常生效。
+      const hasNativeCardForSid =
+        ev.agentType === "opencode" &&
+        current?.sessions.some((s) => s.id === ev.sessionId && s.windowIdentity !== undefined) ===
+          true;
+      if (
+        hasNativeCardForSid &&
+        (ev.pid === undefined || typeof windowGeneration(ev) !== "string")
+      ) {
+        setNow(Date.now());
+        return;
+      }
+      if (pendingArchivesRef.current.has(resolvedEventKey)) {
         setNow(Date.now());
         return;
       }
       // 命中会话才换数组引用；未命中（新会话 / 已消失 / 坏状态串）返回原引用，
       // setData 走引用相等短路零重渲染
-      const current = dataRef.current;
-      if (current) {
-        commitData({ ...current, sessions: applyTransition(current.sessions, ev) });
+      if (current && !sameFullVersion) {
+        const remote = remoteDataRef.current ?? current;
+        const sessions = applyTransition(remote.sessions, ev);
+        if (sessions !== remote.sessions) {
+          if (version !== null)
+            appliedVersionRef.current = Math.max(appliedVersionRef.current ?? version, version);
+          commitData({ ...remote, sessions }, false, false);
+        }
       }
       // 未知会话的跃迁到达（体验批二）：新会话首拍（此前不在板上）或软归档隐藏
       // 会话的活动（隐藏卡片仍被 /sessions 过滤——无自动回归，重拉无害）——SSE
       // transition 只 patch 已知卡片（applyTransition 忽略未知 id），静默重拉一次
       // 全量把新卡片接进来。经 dataRef 读最新列表（handleTransition 稳定引用，
       // SSE 订阅不因 data 变化重连）
-      if (!(dataRef.current?.sessions.some((x) => boardSessionKey(x) === eventKey) ?? false)) {
+      if (!(
+        dataRef.current?.sessions.some((x) => boardSessionKey(x) === resolvedEventKey) ?? false
+      )) {
         const requestGeneration = responseGenerationRef.current;
         const dataRevision = dataRevisionRef.current;
+        const epochAtRequest = currentPairingEpoch();
+        const requestBoot = snapshotBootRef.current;
         void (async () => {
           try {
             const s = await fetchSessions<SessionsResponse>();
             if (
+              isPairingEpochCurrent(epochAtRequest) &&
               s &&
               requestGeneration === responseGenerationRef.current &&
-              dataRevision === dataRevisionRef.current
+              requestBoot === snapshotBootRef.current &&
+              (dataRevision === dataRevisionRef.current ||
+                isNewerSnapshot(s, requestBoot, appliedVersionRef.current))
             ) {
               // C04：未知会话补拉的全量快照同样过身份门（与首帧/tick 一致）。
               if (!acceptHostPayload(s)) return;
-              reconcileConfirmedArchives(s);
               commitData(s);
             }
           } catch {
@@ -910,32 +1318,16 @@ export default function Board({
         })();
       }
       setNow(Date.now());
-      // F2b 静默门（终审发现 C / 决策 4）：后端打标（活跃子 agent 在场 ∧ 最新 hook
-      // 事件 ∈ PostToolUse 族 ∧ < 30s TTL）的跃迁默认静默——手机端仅消费默认静默
-      // （开关可见面在桌面设置页）。上方卡片数据刷新照常执行（数据与提醒分离），
-      // 此处仅免提醒三件套（横幅/提示音/振动）
-      if (ev.flapFromSubagentActivity) return;
-      // F2a 同方向节流：同会话同一 from→to 颜色对 60s 内不重复提醒（横幅/提示音/
-      // 振动三件套同门）；红/waiting 双向豁免在 isSameDirectionThrottled 内
-      const flapKey = sessionNotifyKey(ev.agentType, ev.sessionId);
-      const fromColor = STATUS_COLOR_KIND[ev.from];
-      const toColor = STATUS_COLOR_KIND[ev.to];
-      const nowMs = Date.now();
+      // 未匹配的精确代际等待快照确认；原生卡不消费旧裸跃迁。
       if (
-        isSameDirectionThrottled(lastFlapNotified.current.get(flapKey), fromColor, toColor, nowMs)
-      ) {
+        ev.agentType === "opencode" &&
+        (!currentEventKey || currentEventKey.windowIdentity !== undefined)
+      )
         return;
-      }
-      // 落账（只在真实提醒时记）：后续同方向 60s 内的跃迁由此被压住
-      const dirMap = lastFlapNotified.current.get(flapKey) ?? new Map<string, number>();
-      dirMap.set(directionKey(fromColor, toColor), nowMs);
-      lastFlapNotified.current.set(flapKey, dirMap);
-      pushBanner(ev);
-      maybeChime(ev);
-      // 振动（能力检测）：桌面浏览器与 iOS Safari 均无此 API，缺失即跳过
-      navigator.vibrate?.(200);
+      if (identity) consumedTransitionsRef.current.set(identity, now + 35_000);
+      notifyTransition(ev);
     },
-    [acceptHostPayload, commitData, maybeChime, pushBanner, reconcileConfirmedArchives]
+    [acceptHostPayload, commitData, notifyTransition]
   );
 
   /** 卡片关闭/归档开关（体验批二，状态点左侧）：CLI=关闭终端（硬杀，进历史归档）；
@@ -948,6 +1340,7 @@ export default function Board({
       if (!isPairingEpochCurrent(epochAtRequest)) return;
       const requestGeneration = ++responseGenerationRef.current;
       const dataRevision = dataRevisionRef.current;
+      const requestBoot = snapshotBootRef.current;
       startEventsRef.current();
       void (async () => {
         try {
@@ -955,7 +1348,9 @@ export default function Board({
           if (!isPairingEpochCurrent(epochAtRequest)) return; // 旧配对迟到响应
           if (
             requestGeneration !== responseGenerationRef.current ||
-            dataRevision !== dataRevisionRef.current
+            requestBoot !== snapshotBootRef.current ||
+            (dataRevision !== dataRevisionRef.current &&
+              !isNewerSnapshot(snapshot, requestBoot, appliedVersionRef.current))
           ) {
             return;
           }
@@ -967,19 +1362,24 @@ export default function Board({
           // C04：未知会话补拉的全量快照同样过身份门。
           if (!acceptHostPayload(snapshot)) return;
           notifyPairedOnce();
-          reconcileConfirmedArchives(snapshot);
           commitData(snapshot, true);
         } catch {
-          if (isPairingEpochCurrent(epochAtRequest)) setLoadError(true);
+          if (
+            isPairingEpochCurrent(epochAtRequest) &&
+            requestGeneration === responseGenerationRef.current &&
+            requestBoot === snapshotBootRef.current &&
+            dataRevision === dataRevisionRef.current
+          )
+            setLoadError(true);
         }
       })();
     },
-    [commitData, notifyPairedOnce, onUnpaired, reconcileConfirmedArchives]
+    [acceptHostPayload, commitData, notifyPairedOnce, onUnpaired]
   );
 
   const finishArchiveAction = useCallback(
     (token: symbol, epochAtStart: number) => {
-      activeArchiveTokensRef.current.delete(token);
+      if (!activeArchiveTokensRef.current.delete(token)) return;
       if (activeArchiveTokensRef.current.size === 0 && isPairingEpochCurrent(epochAtStart)) {
         refreshAfterArchiveActions(epochAtStart);
       }
@@ -992,6 +1392,7 @@ export default function Board({
       const expectedHostId = currentConfirmedHostId();
       const epochAtStart = currentPairingEpoch();
       if (!hostLoadedRef.current || !expectedHostId || hostConflictRef.current) return;
+      if (s.windowIdentity !== undefined) return;
       const isCli = s.form === "cli";
       const msg = isCli
         ? i18n.t("mobile.board.confirmCloseCli")
@@ -1005,27 +1406,43 @@ export default function Board({
         return;
       // 确认前冻结的配对代际用于后续请求和回执。
       if (isCli) {
-        void closeSession(s.id, expectedHostId)
+        const closeBoot = snapshotBootRef.current;
+        const closeGeneration = responseGenerationRef.current;
+        void closeSession(s.id, {
+          expectedHostId,
+          agentType: s.agentType,
+          instanceId: s.dshInstanceId,
+        })
           .then(() => {
-            if (!isPairingEpochCurrent(epochAtStart)) return;
-            const current = dataRef.current;
+            if (
+              !isPairingEpochCurrent(epochAtStart) ||
+              closeBoot !== snapshotBootRef.current ||
+              closeGeneration !== responseGenerationRef.current
+            )
+              return;
+            responseGenerationRef.current += 1;
+            const current = remoteDataRef.current ?? dataRef.current;
             if (!current) return;
             const remaining = current.sessions.filter(
               (item) => boardSessionKey(item) !== boardSessionKey(s)
             );
-            commitData({
-              ...current,
-              sessions: remaining,
-              totalCount: Math.max(
-                0,
-                current.totalCount - (remaining.length < current.sessions.length ? 1 : 0)
-              ),
-              waitingCount: Math.max(
-                0,
-                current.waitingCount -
-                  (remaining.length < current.sessions.length && s.status === "waiting" ? 1 : 0)
-              ),
-            });
+            commitData(
+              {
+                ...current,
+                sessions: remaining,
+                totalCount: Math.max(
+                  0,
+                  current.totalCount - (remaining.length < current.sessions.length ? 1 : 0)
+                ),
+                waitingCount: Math.max(
+                  0,
+                  current.waitingCount -
+                    (remaining.length < current.sessions.length && s.status === "waiting" ? 1 : 0)
+                ),
+              },
+              false,
+              false
+            );
           })
           .catch(() => {});
         return;
@@ -1037,23 +1454,30 @@ export default function Board({
       responseGenerationRef.current += 1;
       activeArchiveTokensRef.current.add(token);
       if (activeArchiveTokensRef.current.size === 1) stopEventsRef.current();
-      const current = dataRef.current;
-      if (current) commitData(current);
+      const current = remoteDataRef.current ?? dataRef.current;
+      if (current) commitData(current, false, false, true);
 
       void (async () => {
         try {
-          await hideSession(s.id, expectedHostId);
+          await hideSession(s.id, {
+            expectedHostId,
+            agentType: s.agentType,
+            instanceId: s.dshInstanceId,
+          });
           if (!isPairingEpochCurrent(epochAtStart)) return;
           const pending = pendingArchivesRef.current.get(key);
-          if (pending?.owner === token) pending.confirmed = true;
+          if (pending?.owner === token) {
+            pending.confirmed = true;
+            responseGenerationRef.current += 1;
+          }
         } catch {
           if (!isPairingEpochCurrent(epochAtStart)) return;
           const pending = pendingArchivesRef.current.get(key);
           if (pending?.owner === token) {
             pendingArchivesRef.current.delete(key);
             responseGenerationRef.current += 1;
-            const latest = dataRef.current ?? current;
-            if (latest) commitData(restoreArchivedSession(latest, s));
+            const latest = remoteDataRef.current;
+            if (latest) commitData(latest, false, false, true);
           }
         } finally {
           finishArchiveAction(token, epochAtStart);
@@ -1065,19 +1489,27 @@ export default function Board({
 
   const tick = useCallback(async () => {
     if (inFlightRef.current) return;
-    inFlightRef.current = true;
+    const controller = new AbortController();
+    inFlightRef.current = controller;
+    const timeout = setTimeout(() => {
+      controller.abort();
+      if (inFlightRef.current === controller) inFlightRef.current = null;
+    }, 15_000);
     const requestGeneration = responseGenerationRef.current;
     const dataRevision = dataRevisionRef.current;
     const epochAtRequest = currentPairingEpoch();
+    const requestBoot = snapshotBootRef.current;
     try {
-      const s = await fetchSessions<SessionsResponse>();
+      const s = await fetchSessions<SessionsResponse>(controller.signal);
       if (!isPairingEpochCurrent(epochAtRequest)) return; // 旧配对迟到响应
       if (
+        controller.signal.aborted ||
         requestGeneration !== responseGenerationRef.current ||
-        dataRevision !== dataRevisionRef.current
-      ) {
+        (requestBoot !== snapshotBootRef.current && requestBoot !== null) ||
+        (dataRevision !== dataRevisionRef.current &&
+          !isNewerSnapshot(s, requestBoot, appliedVersionRef.current))
+      )
         return;
-      }
       if (s === null) {
         pairingInvalidatedRef.current = true;
         onUnpaired(epochAtRequest); // 设备失效 → 回配对页（**唯一判废通道**：SSE 断流不触发）
@@ -1086,15 +1518,21 @@ export default function Board({
       // C04：REST 列表与 SSE 同门——身份未对齐先暂存，不覆盖当前主机视图。
       if (!acceptHostPayload(s)) return;
       notifyPairedOnce();
-      reconcileConfirmedArchives(s);
       commitData(s, true);
     } catch {
-      // 网络异常：保持上次数据与上次时钟，仅提示重试中
-      if (isPairingEpochCurrent(epochAtRequest)) setLoadError(true);
+      // 迟到错误不得覆盖更新后的有效快照。
+      if (
+        isPairingEpochCurrent(epochAtRequest) &&
+        requestGeneration === responseGenerationRef.current &&
+        requestBoot === snapshotBootRef.current &&
+        dataRevision === dataRevisionRef.current
+      )
+        setLoadError(true);
     } finally {
-      inFlightRef.current = false; // 无论成败都放行下一拍
+      clearTimeout(timeout);
+      if (inFlightRef.current === controller) inFlightRef.current = null;
     }
-  }, [commitData, notifyPairedOnce, onUnpaired, reconcileConfirmedArchives]);
+  }, [acceptHostPayload, commitData, notifyPairedOnce, onUnpaired]);
 
   // SSE 主通道（M3 Task 6）+ 30s 低频对账（评审修复 R1）：挂载即连，卸载即断（→ 服务端
   // Receiver 归零 → watcher 停扫，Task 5 守卫闭环）。connectEvents 的回调全部是稳定引用
@@ -1297,8 +1735,7 @@ export default function Board({
           const pendingHostData = pendingHostDataRef.current;
           pendingHostDataRef.current = null;
           if (pendingHostData !== null && pendingHostData.hostId === payload.host?.hostId) {
-            reconcileConfirmedArchives(pendingHostData);
-            commitData(pendingHostData, true);
+            commitData(pendingHostData, true, true, false, pendingHostSourceRef.current);
             // C04：暂存快照被消费也必须推进 paired——否则首帧先于 /host 时
             // App 会停在 probing，直到 30s 对账 tick 才翻转。
             notifyPairedOnce();
@@ -1427,7 +1864,6 @@ export default function Board({
     hostRetryNonce,
     commitData,
     notifyPairedOnce,
-    reconcileConfirmedArchives,
     trackPreferenceSave,
     applyAuthoritativePreferences,
   ]);
@@ -1478,8 +1914,7 @@ export default function Board({
           preferenceFingerprintRef.current = null;
           persistFingerprintRef.current = null;
           pendingHostDataRef.current = null;
-          pendingArchivesRef.current.clear();
-          activeArchiveTokensRef.current.clear();
+          resetSnapshotHost();
           dataRef.current = null;
           dataRevisionRef.current += 1;
           setData(null);
@@ -1505,8 +1940,7 @@ export default function Board({
         }
         // C04：归档隐藏与在途归档 token 同属旧主机事实；不清会让 B 的同 id
         // 卡片被隐藏，且 A 的在途 token 会阻止为 B 建立 SSE。
-        pendingArchivesRef.current.clear();
-        activeArchiveTokensRef.current.clear();
+        resetSnapshotHost();
         dataRef.current = null;
         dataRevisionRef.current += 1;
         setData(null);
@@ -1537,7 +1971,7 @@ export default function Board({
       hostRecheckRef.current = null;
       clearInterval(timer);
     };
-  }, [host, setCreateActive]);
+  }, [host, setCreateActive, resetSnapshotHost]);
 
   // T03/T04 投影：工具过滤（既有）→ 排序/分组/置顶纯函数。排序/密度/置顶/组序切换
   // 只重算这份内存视图，不改 lastActivityAt、不重建会话数组语义、不触发任何网络读取。
@@ -1762,8 +2196,13 @@ export default function Board({
 
   // ==== T03 会话呈现：完整卡片（原四行）与紧凑一行，共用状态/未读/操作入口 ====
   const sessionTitle = (s: Session) => s.title ?? i18n.t("mobile.board.untitled");
+  const unknownWindow = (s: Session) =>
+    s.windowIdentity !== undefined &&
+    !(
+      (s as Session & { runtimeStateKnown?: boolean }).runtimeStateKnown ?? s.lastActivityAt !== ""
+    );
   const statusText = (s: Session) =>
-    `${i18n.t(STATUS_LABEL_KEYS[s.status])}${s.unread ? i18n.t("mobile.board.unreadSuffix") : ""}`;
+    `${i18n.t(unknownWindow(s) ? "mobile.status.windowUnknown" : STATUS_LABEL_KEYS[s.status])}${s.unread ? i18n.t("mobile.board.unreadSuffix") : ""}`;
   // 主按钮可达名：标题 + 状态（紧凑行不显示完整状态文字，靠这里与 title 提供）
   const openSessionLabel = (s: Session) =>
     i18n.t("mobile.board.openSessionAria", { title: sessionTitle(s), status: statusText(s) });
@@ -1772,15 +2211,17 @@ export default function Board({
   const renderStatusBadge = (s: Session) => (
     <span
       className={`mt-2 inline-flex items-center gap-1.5 rounded-full px-2.5 py-0.5 text-[11px] font-medium ${
-        BADGE_CLASS[STATUS_COLOR_KIND[s.status]]
+        unknownWindow(s)
+          ? "bg-[var(--cb)] text-[var(--mut)]"
+          : BADGE_CLASS[STATUS_COLOR_KIND[s.status]]
       }`}
     >
       <span
         className={`h-1.5 w-1.5 rounded-full bg-current ${
-          s.status === "waiting" ? "animate-pulse" : ""
+          !unknownWindow(s) && s.status === "waiting" ? "animate-pulse" : ""
         }`}
       />
-      {i18n.t(STATUS_LABEL_KEYS[s.status])}
+      {i18n.t(unknownWindow(s) ? "mobile.status.windowUnknown" : STATUS_LABEL_KEYS[s.status])}
       {s.unread ? i18n.t("mobile.board.unreadSuffix") : ""}
     </span>
   );
@@ -1824,6 +2265,8 @@ export default function Board({
     return (
       <button
         type="button"
+        hidden={s.windowIdentity !== undefined}
+        data-window-identity={s.windowIdentity}
         data-testid={`card-close-${s.id}`}
         aria-label={label}
         title={label}
@@ -1847,9 +2290,10 @@ export default function Board({
     const selected = selectedSessionKey === boardSessionKey(s);
     return (
       <li
-        key={`${s.agentType}-${s.id}`}
+        key={boardSessionKey(s)}
         data-testid={`session-${s.agentType}-${s.id}`}
         data-session-key={boardSessionKey(s)}
+        data-window-identity={s.windowIdentity}
         data-selected={selected ? "true" : "false"}
         onClick={onOpenSession ? () => onOpenSession(s) : undefined}
         className={`board-full-card relative overflow-hidden rounded-[var(--rr)] border bg-[var(--cbg)] p-3 ${
@@ -1912,7 +2356,9 @@ export default function Board({
             </span>
             <span className="truncate text-xs text-[var(--mut)]">{s.projectName}</span>
             <span className="ml-auto shrink-0 font-mono text-[11px] text-[var(--mut)]">
-              {formatRelativeTime(s.lastActivityAt, now)}
+              {s.windowIdentity && !s.lastActivityAt
+                ? i18n.t("mobile.status.windowLabel", { pid: s.pid })
+                : formatRelativeTime(s.lastActivityAt, now)}
             </span>
           </span>
           {/* 副行（P8c 定稿）：标题+最新消息预览（现有数据重新排布，无新 API） */}
@@ -1949,9 +2395,10 @@ export default function Board({
     const selected = selectedSessionKey === boardSessionKey(s);
     return (
       <li
-        key={`${s.agentType}-${s.id}`}
+        key={boardSessionKey(s)}
         data-testid={`session-${s.agentType}-${s.id}`}
         data-session-key={boardSessionKey(s)}
+        data-window-identity={s.windowIdentity}
         data-selected={selected ? "true" : "false"}
         onClick={onOpenSession ? () => onOpenSession(s) : undefined}
         className={`flex items-center gap-0.5 border-b border-[var(--stroke-subtle)] px-0.5 py-0.5 last:border-b-0 ${
@@ -1991,8 +2438,8 @@ export default function Board({
           </span>
           <span className="inline-flex shrink-0 items-center gap-1" title={statusText(s)}>
             <span
-              className={`h-2 w-2 rounded-full ${STATUS_DOT_COLOR[s.status]} ${
-                s.status === "waiting" ? "animate-pulse" : ""
+              className={`h-2 w-2 rounded-full ${unknownWindow(s) ? "bg-[var(--mut)]" : STATUS_DOT_COLOR[s.status]} ${
+                !unknownWindow(s) && s.status === "waiting" ? "animate-pulse" : ""
               }`}
             />
             {s.unread && (
@@ -2002,7 +2449,9 @@ export default function Board({
             )}
           </span>
           <span className="shrink-0 font-mono text-[11px] text-[var(--mut)]">
-            {formatRelativeTime(s.lastActivityAt, now)}
+            {s.windowIdentity && !s.lastActivityAt
+              ? i18n.t("mobile.status.windowLabel", { pid: s.pid })
+              : formatRelativeTime(s.lastActivityAt, now)}
           </span>
         </button>
         {renderPinAction(s)}

@@ -573,6 +573,27 @@ fn disposal_scenario(lowered: &[String], tool: &str) -> Option<&'static str> {
     })
 }
 
+/// OpenCode 创建弹窗在场判据（**显式拒绝**，见 run_pipeline ⓪ 段）：任一创建场景锚
+/// 命中（不限 TITLE+CONFIRM 合取——半屏也是「有东西在等用户」）或屏面存在 dialog
+/// 解析器认可的编号选项簇。`lowered` = 已小写化屏行（账本匹配用），`screen` = 原文
+/// （编号簇解析用；解析器自带大小写无关的行模式）。
+fn opencode_dialog_present(lowered: &[String], screen: &[String]) -> bool {
+    for sc in [
+        scenario::CREATE_TRUST,
+        scenario::CREATE_UPDATE,
+        scenario::CREATE_HOOKS,
+        scenario::CREATE_ONBOARD,
+    ] {
+        if detect(lowered, "opencode", sc, slot::TITLE).is_some()
+            || detect(lowered, "opencode", sc, slot::CONFIRM).is_some()
+            || detect(lowered, "opencode", sc, slot::PRESENT).is_some()
+        {
+            return true;
+        }
+    }
+    crate::inject::dialog::parse_dialog_options(screen).is_some()
+}
+
 /// 「未识别界面」兜底失败（红线：不盲打——keys_sent 只含此前处置已发的键，
 /// 未识别屏上一键未发）
 fn fail_unrecognized(
@@ -623,6 +644,26 @@ pub fn run_pipeline(deps: &CreateDeps, p: &Params) -> CreateOutcome {
             continue;
         };
         let lowered: Vec<String> = screen.iter().map(|l| l.to_lowercase()).collect();
+        // ⓪ OpenCode 显式拒绝（2026-12-08）：该工具没有任何已核验的创建弹窗账本条目，
+        // 而 `disposal_keys` 的兜底键序是 `enter`——一旦屏面出现未知的编号选项簇或
+        // 任意创建场景锚，默认路径会盲按干预用户终端。判据不依赖「当前账本里恰好
+        // 没有 opencode 条目」：① 任一 create_trust/update/hooks/onboard 场景命中
+        // （含 TITLE-only 半屏形态）；② 或屏面存在 ≥2 项连续编号簇（dialog 解析器
+        // 的在场判据）。命中即失败，**零键零文本**。
+        if p.tool == "opencode" && opencode_dialog_present(&lowered, &screen) {
+            dialog_log.push(("opencode_dialog_present".to_string(), Vec::new()));
+            return CreateOutcome {
+                status: CreateStatus::Failed {
+                    phase: "dialog_handling",
+                    code: "dialog_present".to_string(),
+                    message: "OpenCode 新窗出现未核验的确认/选项对话框——不代按任何键，\
+                              请到终端人工处理（本次未发送首句）"
+                        .to_string(),
+                },
+                keys_sent,
+                dialog_log,
+            };
+        }
         // ① 首装不可处置态：识别即失败，不发键（dialog_log 留空键序）
         if detect(&lowered, &p.tool, scenario::CREATE_ONBOARD, slot::TITLE).is_some() {
             let (code, message) = onboard_failure(&p.tool);

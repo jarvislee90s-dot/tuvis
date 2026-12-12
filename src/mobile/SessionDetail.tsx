@@ -25,6 +25,7 @@ import {
 } from "react";
 import { currentPairingEpoch, isPairingEpochCurrent, subscribePairingEpoch } from "./pairing-epoch";
 import type { ReactNode, Ref } from "react";
+import type { PublicNativeView } from "./opencodeNativeApi";
 import {
   ArrowDownToLine,
   ArrowLeft,
@@ -32,6 +33,7 @@ import {
   ChevronDown,
   ChevronRight,
   FoldVertical,
+  ExternalLink,
   PanelLeft,
   RotateCw,
   UnfoldVertical,
@@ -42,7 +44,13 @@ import i18n from "@/i18n";
 import { currentRemotePreferences, subscribeRemotePreferences } from "./remote-preferences";
 import ApproveCard from "./ApproveCard";
 import PlanFeedbackBar from "./PlanFeedbackBar";
-import { collapsedLabel, isProcessFoldable, stableMessageKeys } from "./message-fold";
+import {
+  collapsedLabel,
+  isProcessKind,
+  nativeProcessKeys,
+  isProcessFoldable,
+  stableMessageKeys,
+} from "./message-fold";
 import TurnActivityGroup, { CommandExecutionCard } from "./TurnActivityGroup";
 import { CopyButton } from "./CopyableTextBlock";
 import { useMessageRenderers } from "./message-render";
@@ -50,6 +58,9 @@ import SubagentChips from "./SubagentChips";
 import SubagentDetail from "./SubagentDetail";
 import SubagentList from "./SubagentList";
 import QuestionCard from "./QuestionCard";
+import DshSessionSettings from "./DshSessionSettings";
+import { useDshTurnControl } from "./useDshTurnControl";
+import { useDshSessionQuestions } from "./DshSessionQuestions";
 // Codex Desktop IPC：原生投影接管内容源与交互卡（Codex APP 会话）
 import CodexQueuePanel from "./CodexQueuePanel";
 import PendingRequestCard, { CodexAvailabilityBanner } from "./PendingRequestCard";
@@ -118,20 +129,25 @@ import BookmarkBar from "./BookmarkBar";
 import FilePanel, { type FilePanelEntry } from "./FilePanel";
 import FilePreview from "./FilePreview";
 import MessageComposer, { type ComposerDraftRequest } from "./MessageComposer";
+import { OpenCodeWindowDetachedContext } from "./OpenCodeNativePanel";
 import ZcodeControlPanel from "./ZcodeControlPanel";
 // T05：页面共享停止控制器（composer 主按钮/紧凑入口与队列面板打断共用同一实例）
 import { useCodexTurnControl } from "./useCodexTurnControl";
+import DshInlineMedia from "./DshInlineMedia";
+import type { DshMediaReference, DshModelSummary } from "./api";
 import PreviewModeSwitcher, { type PreviewMode } from "./PreviewModeSwitcher";
 import SplitHandle from "./SplitHandle";
 import {
   ApiError,
   currentConfirmedHostId,
+  consoleEntryErrorCopy,
   fetchSessionFiles,
   fetchSessionMessages,
   fetchSessionSubagents,
   type SessionFileEntry,
   type SessionMessage,
   type SubagentView,
+  fetchConsoleEntry,
 } from "./api";
 import { STATUS_DOT_COLOR, TOOL_LABEL_KEYS } from "./board-logic";
 import {
@@ -207,6 +223,10 @@ interface SessionDetailBaseProps {
   onProcessControlChange?: (state: { available: boolean; allCollapsed: boolean }) => void;
   /** C11：工作区顶栏「刷新对话」信号——每次自增触发一次重拉。 */
   refreshSignal?: number;
+  /** B1：原窗口已关闭、当前为只读恢复态（由 App 在找不到活匹配时置位）。 */
+  windowDetached?: boolean;
+  /** B1：逐窗重选成功后通知 App 用同 id + 新 windowIdentity 的 live 行替换 selected。 */
+  onWindowIdentityChanged?: (newWindowIdentity: string) => void;
 }
 
 /** T05：工作区数据必须是「快照 + 写回」成对出现（union 拒绝半套 props）。
@@ -535,9 +555,57 @@ function groupCodexQuestions(questions: CodexAsyncQuestionView[]): CodexQuestion
   });
 }
 
-export default function SessionDetail({
+// 只跨目标保留按完整身份分区的草稿；消息、滚动和文件树在新目标首帧即重建。
+export default function SessionDetail(props: SessionDetailProps) {
+  const { session, expectedHostId, workspaceKey: workspaceKeyProp } = props;
+  const identity = JSON.stringify([
+    expectedHostId,
+    workspaceKeyProp,
+    session.agentType,
+    session.id,
+    session.windowIdentity,
+    session.dshInstanceId,
+  ]);
+  const [fallbackStore] = useState(createWorkspaceStore);
+  const [edits, setEdits] = useState<Record<string, ComposerDraftRequest[]>>({});
+  const enqueueEditDraft = useCallback(
+    (draft: ComposerDraftRequest) => {
+      setEdits((current) => ({ ...current, [identity]: [...(current[identity] ?? []), draft] }));
+    },
+    [identity]
+  );
+  const consumeEditDraft = useCallback(
+    (actionId: string) => {
+      setEdits((current) => ({
+        ...current,
+        [identity]: (current[identity] ?? []).filter((draft) => draft.actionId !== actionId),
+      }));
+    },
+    [identity]
+  );
+  return (
+    <SessionDetailContent
+      {...props}
+      key={identity}
+      identity={identity}
+      fallbackStore={fallbackStore}
+      editDraft={edits[identity]?.[0]}
+      enqueueEditDraft={enqueueEditDraft}
+      consumeEditDraft={consumeEditDraft}
+    />
+  );
+}
+
+function SessionDetailContent({
+  identity,
+  fallbackStore,
+  editDraft,
+  enqueueEditDraft,
+  consumeEditDraft,
   session,
   onBack,
+  windowDetached = false,
+  onWindowIdentityChanged,
   workspaceKey: workspaceKeyProp,
   workspaceSendBinding,
   expectedHostId,
@@ -556,26 +624,21 @@ export default function SessionDetail({
   processToggleSignal,
   onProcessControlChange,
   refreshSignal,
-}: SessionDetailProps) {
-  const identity = JSON.stringify([
-    expectedHostId ?? null,
-    workspaceKeyProp ?? null,
-    session.agentType,
-    session.id,
-  ]);
-  const currentIdentity = useRef(identity);
-  useLayoutEffect(() => {
-    currentIdentity.current = identity;
-  }, [identity]);
+}: SessionDetailProps & {
+  identity: string;
+  fallbackStore: ReturnType<typeof createWorkspaceStore>;
+  editDraft?: ComposerDraftRequest;
+  enqueueEditDraft: (draft: ComposerDraftRequest) => void;
+  consumeEditDraft: (actionId: string) => void;
+}) {
   // ===== T05：会话级工作区状态（不属于本展示宿主） =====
   // 生产路径：App 持唯一 store，按 `<origin>|<agentType>:<id>` 订阅后把快照与写回
   // 回调传入本组件——返回看板 / 切换 A→B→A 不丢草稿、阅读锚点、预览目标与筛选。
   // 独立渲染路径（既有测试 / 组件单测）：内建一个临时 store，仍按会话身份隔离，
   // 但不跨卸载存活（与旧行为一致的兜底；生产不依赖此分支）。
-  const [fallbackStore] = useState(createWorkspaceStore);
   // 传了 workspaceKey 但没传数据对（半套 props）时，内建 store 也沿用该 key 口径，
   // 避免出现「外部 key」与「local key」两套状态
-  const fallbackWorkspaceKey = workspaceKeyProp ?? workspaceKey("local", session);
+  const fallbackWorkspaceKey = workspaceKeyProp ?? workspaceKey(expectedHostId ?? "local", session);
   const activeWorkspaceKey = fallbackWorkspaceKey;
   const fallbackSendBinding = useMemo(
     () => bindWorkspaceSend(fallbackStore, fallbackWorkspaceKey),
@@ -744,6 +807,7 @@ export default function SessionDetail({
     workspaceStateRef.current = workspaceState;
   }, [workspaceState]);
 
+  const appForm = session.agentType === "codex" && session.form === "app";
   const [messages, setMessages] = useState<SessionMessage[] | null>(null);
   /** **B2.4**：透传给 MessageComposer 的最近用户消息稳定切片（晚到对账输入）。
    *  只给 `seq` + `ts` + `content`（协议零新增）；**首屏未加载（messages=null）时
@@ -791,18 +855,20 @@ export default function SessionDetail({
     projectionIsCurrent = true;
     setProjectionOwner({ identity, awaitingReset: false });
   }
+  const codexState =
+    appForm && projectionIsCurrent && codex.stateSessionId === session.id ? codex.state : null;
   /** 附件图片资源控制器（Task 6）：整页共用一份，保证同会话消费者共享请求与
    *  object URL、全局最多两个在途；换会话时 hook 内部销毁旧 store。 */
   const artifactImages = useArtifactImages(session.id, session.agentType);
   // T05：页面共享停止控制器——**单例在本层持有**，composer 主按钮/紧凑入口与
   // 队列面板打断确认共用（stopping 互斥闸防多按钮各发一次破坏性打断；结果分诊、
   // 30 秒预算、Unknown 纪律都在 hook 内）。非 App 形态投影恒 null → 惰性控制器。
-  const codexTurnControl = useCodexTurnControl(codex.state, session.id);
+  const codexTurnControl = useCodexTurnControl(codexState, session.id, codex.refresh);
   /** 每条消息的附件上下文（同回合提示词 / 每回合 12 图预算）：以 canonical 合并顺序
    *  的 loadedMessages 为准，翻页合并后仍只按真实回合取提示词，不借上一回合。 */
   const artifactContexts = useMemo(
-    () => buildArtifactMessageContexts(codex.loadedMessages),
-    [codex.loadedMessages]
+    () => buildArtifactMessageContexts(codexState === null ? [] : codex.loadedMessages),
+    [codexState, codex.loadedMessages]
   );
   /** 队列刷新独立信号（2026-10-20 复审 P2）：不依赖 Desktop 必须产生新帧——
    *  投影 revision 变化与发送回执各推进一次；旧会话的回调随组件卸载丢弃。 */
@@ -861,9 +927,80 @@ export default function SessionDetail({
   // send_gate_static 的展示面单点；本组件不另发请求不另判）。能力横幅据此在
   // 可尝试时不再宣称「暂不能远程发送」（设计 §3.4）。换会话由 composer 重报。
   const [codexSendGate, setCodexSendGate] = useState<boolean | undefined>(undefined);
+  /** 任务 9：交互路由（唯一来源 = MessageComposer 读到的 send-info 可选字段）。
+   *  原生路由下**不挂**旧终端写控件（QuestionCard / ApproveCard / ModeBar）——
+   *  这些控件的写动作在服务端已被 409 挡下，挂在界面上只会制造「点了没反应」的
+   *  假象；未接入的能力由 OpenCodeNativePanel 如实说明。null = 旧流程（零变化）。 */
+  const [routeObservation, setRouteObservation] = useState<{
+    sessionId: string;
+    route: "opencode_native" | "legacy" | null;
+  } | null>(null);
+  const routeDecided = routeObservation?.sessionId === session.id;
+  const interactionRoute = routeDecided ? routeObservation.route : null;
+  const [conversationTarget, setConversationTarget] = useState<HTMLDivElement | null>(null);
+  const [showNativeHistory, setShowNativeHistory] = useState<boolean | null>(null);
+  const [nativeSnapshot, setNativeSnapshot] = useState<PublicNativeView | null>(null);
+  // 原生和旧历史的 seq 属于不同投影，不共用折叠覆盖。
+  const [nativeFold, setNativeFold] = useState<{
+    sessionId: string;
+    bindingToken: string;
+    collapsed: boolean;
+    overrides: Map<string, boolean>;
+  } | null>(null);
+  const previousNativeSnapshot = useRef<PublicNativeView | null>(null);
+  const nativeRoute = interactionRoute === "opencode_native";
+  const currentNative = nativeSnapshot?.sessionId === session.id ? nativeSnapshot : null;
+  const windowScoped = session.windowIdentity !== undefined;
+  // 详情页拿到 `/view` 后，顶栏优先使用原生目录/运行态；标题仍来自后端按完整
+  // 窗键维护的原生展示缓存（`session.title`，不读默认库字段）。只对 Windows
+  // 窗口卡生效：非窗口会话的状态还包含 hook/审批等权威信号，不能被消息投影的
+  // runtimeState 覆盖（避免把等待审批的红态误降为运行/空闲）。
+  const nativeHeaderDirectory = windowScoped ? currentNative?.directory?.trim() || null : null;
+  const nativeHeaderProjectName = (() => {
+    if (!nativeHeaderDirectory) return null;
+    const trimmed = nativeHeaderDirectory.replace(/[\\/]+$/, "");
+    const cut = Math.max(trimmed.lastIndexOf("/"), trimmed.lastIndexOf("\\"));
+    return (cut >= 0 ? trimmed.slice(cut + 1) : trimmed) || null;
+  })();
+  const nativeHeaderRuntime = windowScoped ? currentNative?.runtimeState : undefined;
+  const headerProjectName = nativeHeaderProjectName || session.projectName;
+  const headerStatus =
+    nativeHeaderRuntime === "running"
+      ? ("processing" as const)
+      : nativeHeaderRuntime === "idle" || nativeHeaderRuntime?.startsWith("idle:")
+        ? ("idle" as const)
+        : session.status;
+  // 「回合状态是否已知」由服务端显式字段决定（unknown/缺席 = 未知），不看活动
+  // 时间；`/view` 的 runtimeState 在场时优先。标题/更新时间与状态未知互不连带。
+  const sessionRuntimeStateKnown = (session as Session & { runtimeStateKnown?: boolean })
+    .runtimeStateKnown;
+  const windowStatusUnknown =
+    windowScoped &&
+    (nativeHeaderRuntime !== undefined
+      ? nativeHeaderRuntime.trim() === "" || nativeHeaderRuntime === "unknown"
+      : sessionRuntimeStateKnown !== undefined
+        ? !sessionRuntimeStateKnown
+        : session.lastActivityAt === "");
+  const nativeConversation =
+    windowScoped ||
+    (nativeRoute &&
+      showNativeHistory !== true &&
+      (showNativeHistory === false || currentNative?.complete === true));
+  /** 该会话是否可能走原生路由（与 MessageComposer 同一判据：只有 OpenCode 被原生接口服务）。 */
+  const couldBeNative = session.agentType === "opencode";
+  const handleInteractionRoute = useCallback(
+    (route: "opencode_native" | "legacy" | null) => {
+      setRouteObservation({ sessionId: session.id, route });
+    },
+    [session.id]
+  );
+  const routeSessionRef = useRef(session.id);
   useEffect(() => {
-    // 换会话即失效（等新 composer 的 send-info 重报；undefined = 不猜）
+    if (routeSessionRef.current === session.id) return;
+    routeSessionRef.current = session.id;
+    // 换会话即失效（等新 composer 的 send-info 重报；null = 不猜）
     setCodexSendGate(undefined);
+    setShowNativeHistory(null);
   }, [session.id]);
   const sessionPairingEpoch = useSyncExternalStore(
     subscribePairingEpoch,
@@ -886,21 +1023,7 @@ export default function SessionDetail({
   // 草稿正文和待回填队列归详情页持有，布局切换重挂 composer 不丢稿、不重放。
   // T05 起**草稿正文归会话工作区**（workspaceState.draft）：返回看板 / 切 A→B→A
   // 由 App 持有的 store 恢复；这里不再维护 per-session 的本地 map。
-  const [editDrafts, setEditDrafts] = useState<ComposerDraftRequest[]>([]);
-  const editDraft = editDrafts.find((draft) => draft.sessionId === session.id);
   const [composerHasDraft, setComposerHasDraft] = useState(false);
-  useEffect(() => setComposerHasDraft(false), [session.id]);
-  const enqueueEditDraft = useCallback((draft: ComposerDraftRequest) => {
-    setEditDrafts((current) => [...current, draft]);
-  }, []);
-  const consumeEditDraft = useCallback(
-    (actionId: string) => {
-      setEditDrafts((current) =>
-        current.filter((draft) => draft.sessionId !== session.id || draft.actionId !== actionId)
-      );
-    },
-    [session.id]
-  );
   // 草稿即时值由 store 的函数式 setDraft 承担（现读当前值求值）——本组件不再
   // 维护 draftRef；写草稿一律走 changeDraftText（F04 版本前移的唯一入口）。
   const bumpSendInfo = useCallback(() => setSendInfoTick((t) => t + 1), []);
@@ -916,22 +1039,22 @@ export default function SessionDetail({
     if (codexTurnControl.result === null) return;
     bumpQueue();
   }, [codexTurnControl.result, bumpQueue]);
-  const codexAvailability = codex.state?.availability ?? null;
-  const codexRuntime = codex.state?.runtimeStatus ?? null;
-  const codexPendingCount = codex.state?.pending.length ?? -1;
-  const codexRevisionNow = codex.state?.revision ?? null;
+  const codexAvailability = codexState?.availability ?? null;
+  const codexRuntime = codexState?.runtimeStatus ?? null;
+  const codexPendingCount = codexState?.pending.length ?? -1;
+  const codexRevisionNow = codexState?.revision ?? null;
   // R-T4：队列暂停事实（旧载荷缺省 undefined → 与 false 同签——只有真实翻转才触发）
-  const codexQueuePaused = codex.state?.queuePaused === true;
+  const codexQueuePaused = codexState?.queuePaused === true;
   const prevFrameSigRef = useRef<string | null>(null);
   const sendInfoDebounceRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const sendInfoFirstPendingAtRef = useRef<number | null>(null);
   useEffect(() => {
     // 帧签名：档位 / 运行态 / pending 数 / revision / 队列暂停任一变化 = 一帧事件。
     // 首拍（null → 首帧）不触发——composer 挂载时本来就会拉一次。
-    // Gate F 修正：挂载渲染（codex.state=null）**不是帧**——不写哨兵。此前哨兵在
+    // Gate F 修正：挂载渲染（codexState=null）**不是帧**——不写哨兵。此前哨兵在
     // 挂载即被写成 null 态签名字符串，导致首帧（snapshot）被误判为变化：去抖
     // 250ms 后必然多拉一次 send-info（浪费请求；对照测试里会拉到过渡期响应）。
-    // availability=null ⇔ codex.state=null（投影未达），据此判定「非帧」。
+    // availability=null ⇔ codexState=null（投影未达），据此判定「非帧」。
     const sig =
       codexAvailability === null
         ? null
@@ -973,7 +1096,6 @@ export default function SessionDetail({
   );
   // R16：**稳定来源路由**——Codex App 会话只走投影+新控件，断链也不回旧 TUI 卡；
   // CLI 会话保持旧的终端卡路径。
-  const appForm = session.agentType === "codex" && session.form === "app";
   useEffect(() => {
     if (!appForm) return;
     let alive = true;
@@ -995,12 +1117,11 @@ export default function SessionDetail({
       () => undefined
     );
   }, [session.id]);
-  const codexReady = codex.state !== null;
-  const codexRevision = codex.state?.revision ?? null;
+  const codexReady = codexState !== null;
+  const codexRevision = codexState?.revision ?? null;
   useEffect(() => {
     if (codexReady) bumpQueue();
   }, [codexRevision, codexReady, bumpQueue]);
-  const codexState = codex.state;
   // ===== 题卡跳过分层事实（useCodexThread 的 FactLedger 快照；SessionDetail 只派生）=====
   // descriptor（每 source 唯一 canonical gid）、unified（display/history/已受理回执
   // 按 (rev, 同钟 seq) 同 gid 择新）、observation（gid↔题体，exclude token/runtime）
@@ -1226,9 +1347,10 @@ export default function SessionDetail({
   }, [qsDerived, qsFacts, session.id]);
   /** 跳过/恢复后的专用刷新：走真投影 refresh（GET + SSE 自会推进），不混
    *  answer/queue 的 queueTick 语义。 */
+  const refreshCodex = codex.refresh;
   const onSkipChanged = useCallback(() => {
-    void codex.refresh();
-  }, [codex.refresh]);
+    void refreshCodex();
+  }, [refreshCodex]);
   // 有效卡：当前可答组，或本机已发出过动作（sessionStorage 锚）的待核对组。
   // 历史已答/无锚 unknown 一律不渲染（2026-10-28 用户裁决）。
   //
@@ -1371,7 +1493,7 @@ export default function SessionDetail({
           assignment === "timeline" ? [key.slice(session.id.length + 1)] : []
         )
       ),
-    [pendingAssignments]
+    [pendingAssignments, session.id.length]
   );
   const pendingForTimeline = useMemo(
     () => inbox.pending.filter((pending) => pendingTimelineKeys.has(pending.requestKey)),
@@ -1456,12 +1578,19 @@ export default function SessionDetail({
   // 该会话涉及的文件（/session-files 提取结果，M3+）：一份数据两用——
   // fileEntries 驱动文件面板列表，派生 Set 驱动正文路径链接化
   const [fileEntries, setFileEntries] = useState<SessionFileEntry[]>([]);
+  const [fileMedia, setFileMedia] = useState<DshMediaReference[]>([]);
   const [fileTruncated, setFileTruncated] = useState(false);
   // 子 agent 全量名单（观察台 §二）：单一数据源供三处消费——chip（过滤 running）/
   // 文件面板卡区（全量绿灰点）/ 详情对话框（status 查询）。拉取 effect 在下方
   // 文件表拉取旁；**finished 只付首拉一次**（tick 冻结为 0，见 effect 注）；
   // 失败静默保留上一份（不闪断），首拉失败维持 null（卡区/chip 不渲染）
   const [subagentList, setSubagentList] = useState<SubagentView[] | null>(null);
+  // H11：控制台入口——**新浏览上下文**打开，原页面 URL/滚动/草稿一律不变。
+  // 打开失败如实提示，不假装已打开；弹窗被拦截时给出可操作说明。
+  const [consoleOpening, setConsoleOpening] = useState(false);
+  const [consoleError, setConsoleError] = useState<string | null>(null);
+  // T3（spec §5.1）：弹窗被拦截时的「在新页面打开」兜底链接（相对能力路径）。
+  const [consoleFallback, setConsoleFallback] = useState<string | null>(null);
   const subagentTick = session.status === "finished" ? 0 : refreshTick;
   // 追溯档位（M3+ 用户裁决 3）：面板三档 200/500/1000，切档重拉。
   // T05 起初值来自会话工作区（切会话 / 离开返回保留用户选过的档位）
@@ -1546,7 +1675,7 @@ export default function SessionDetail({
   /** 五页定位状态机（纯逻辑在 useArtifactJump；本组件只接线、切布局与高亮）。 */
   const artifactJump = useArtifactJump({
     sessionId: session.id,
-    state: codex.state ?? genericProjection,
+    state: codexState ?? genericProjection,
     historyPages: codexProjectionActive ? codex.historyPages : [],
     retained: codexProjectionActive ? codex.retained : [],
     loadEarlier: codex.loadEarlier,
@@ -1590,8 +1719,17 @@ export default function SessionDetail({
   // UI-2：正文侧仍消费派生倍率（data-font-scale / mobile.css 的 --cb-font-scale）
   const fontScale = remotePreferences.fontScale;
   // 书签表（M3+）：初值从模块级 store 读——SessionDetail 卸载重挂后仍恢复
-  const [bookmarks, setBookmarks] = useState<Bookmark[]>(() => listBookmarks(session.id));
-  // 跳转失败提示（书签指向更早范围，当前窗口内找不到；或目标正文迟迟未挂载）
+  const bookmarkSessionKey =
+    session.windowIdentity || session.dshInstanceId
+      ? JSON.stringify([
+          session.agentType,
+          session.id,
+          session.windowIdentity,
+          session.dshInstanceId,
+        ])
+      : session.id;
+  const [bookmarks, setBookmarks] = useState<Bookmark[]>(() => listBookmarks(bookmarkSessionKey));
+  // 跳转失败提示（书签指向更早范围，当前窗口内找不到）
   const [bookmarkJumpMiss, setBookmarkJumpMiss] = useState(false);
   /** C09：书签定位「壳在但正文始终未挂载（揭示超时）」——与「已到最早」是不同
    *  失败原因，横幅文案分开，不谎报已定位。 */
@@ -1609,6 +1747,8 @@ export default function SessionDetail({
   // 才按当前方向给默认（横屏 = 右栏文件看板 + 左右分屏；竖屏 = null = 聊天框）。
   // previewInitialized 区分「用户主动关掉预览」（preview=null 且 initialized=true）
   // 与「首次进入」——前者返回会话时保持关闭，不被默认布局重新撑开。
+  // N06：该会话的只读模型摘要（DSH 专属；缺失 = 无证不显示）。
+  const [dshModelSummary, setDshModelSummary] = useState<DshModelSummary | null>(null);
   const [preview, setPreview] = useState<PreviewState | null>(() =>
     workspaceState.previewInitialized ? workspaceState.preview : defaultPreviewFor(viewportKind)
   );
@@ -1754,20 +1894,91 @@ export default function SessionDetail({
   // + `/session-question` + 终端按键注入）对 ZCode 一律不挂载——两套卡并存会出现
   // 「官方卡可答、旧只读卡残留在上方」的现场缺陷，且旧链路的写动作对 ZCode 不可达。
   const isZcodeSession = session.agentType === "zcode";
-  const approveMounted = !isZcodeSession && (session.status === "waiting" || planPending);
+  const approveMounted =
+    session.agentType !== "dsh" && !isZcodeSession && (session.status === "waiting" || planPending);
+
+  const nativeHistoryReload = useRef<(() => void) | null>(null);
+  const handleNativeSnapshot = useCallback((next: PublicNativeView) => {
+    const area = messageAreaRef.current;
+    if (previousNativeSnapshot.current?.sessionId === next.sessionId && area) {
+      pollFollowRef.current = isNearBottom(area);
+    }
+    previousNativeSnapshot.current = next;
+    setNativeSnapshot(next);
+    // 不完整原生读可能只有最早前缀：同次 SSE 立即刷新可靠尾部。
+    if (!next.complete) nativeHistoryReload.current?.();
+  }, []);
+
+  // OpenCode 的高频原生通知只合并为一次待刷新；当前有效尾部必须先落地。
+  // 会话/limit 改变才淘汰这一读取代际，其它 CLI 保留原有刷新语义。
+  const lastNativeHistoryTick = useRef(refreshTick);
+  useEffect(() => {
+    if (session.agentType !== "opencode" || windowScoped) return;
+    let alive = true;
+    const pairingEpoch = currentPairingEpoch();
+    let inflight = false;
+    let pending = false;
+    const load = () => {
+      if (!alive || !isPairingEpochCurrent(pairingEpoch)) return;
+      if (inflight) {
+        pending = true;
+        return;
+      }
+      inflight = true;
+      setLoading(true);
+      setError(null);
+      fetchSessionMessages(session.agentType, session.id, limit, {
+        expectedHostId: expectedHostId ?? currentConfirmedHostId(),
+      })
+        .then((pg) => {
+          if (!alive || !isPairingEpochCurrent(pairingEpoch)) return;
+          setMessages(pg.messages);
+          setTruncated(pg.truncated);
+        })
+        .catch((e: unknown) => {
+          if (alive && isPairingEpochCurrent(pairingEpoch))
+            setError({ status: e instanceof ApiError ? e.status : null });
+        })
+        .finally(() => {
+          if (!alive || !isPairingEpochCurrent(pairingEpoch)) return;
+          inflight = false;
+          setLoading(false);
+          if (pending) {
+            pending = false;
+            load();
+          }
+        });
+    };
+    nativeHistoryReload.current = load;
+    load();
+    return () => {
+      alive = false;
+      pending = false;
+      nativeHistoryReload.current = null;
+    };
+  }, [session.agentType, session.id, limit, windowScoped, expectedHostId]);
 
   // 消息流拉取：挂载 / limit 变化 / 手动刷新时重拉（整页替换；M3 不做增量追加
   // 与滚动位置保持——「加载更多」按钮替代无限滚动的裁决即含此简化）
   useEffect(() => {
+    if (session.agentType === "opencode") {
+      if (lastNativeHistoryTick.current !== refreshTick) nativeHistoryReload.current?.();
+      lastNativeHistoryTick.current = refreshTick;
+      return;
+    }
     let alive = true;
     setLoading(true);
     setError(null);
     const pairingEpoch = currentPairingEpoch();
-    fetchSessionMessages(session.agentType, session.id, limit, expectedHostId)
+    fetchSessionMessages(session.agentType, session.id, limit, {
+      expectedHostId: expectedHostId ?? currentConfirmedHostId(),
+      instanceId: session.dshInstanceId,
+    })
       .then((pg) => {
         if (!alive || !isPairingEpochCurrent(pairingEpoch)) return;
         setMessages(pg.messages);
         setTruncated(pg.truncated);
+        setDshModelSummary(pg.dshModelSummary ?? null);
       })
       .catch((e: unknown) => {
         if (
@@ -1783,7 +1994,7 @@ export default function SessionDetail({
     return () => {
       alive = false;
     };
-  }, [session.agentType, session.id, limit, refreshTick, expectedHostId]);
+  }, [session.agentType, session.id, limit, refreshTick, session.dshInstanceId, expectedHostId]);
 
   // F6：页面可见期间每 10s 静默轮询刷新会话内容。复用 refreshTick 信号走上方既有
   // 重拉链路（拉取 / alive 清理 / 错误态单点），手动刷新与看板 SSE 均零改动。
@@ -1796,8 +2007,12 @@ export default function SessionDetail({
       // 数据落地后跟随落底；上翻阅读时刷新不改变滚动位置（ref 为 null 时按
       // 贴底处理，保留旧版无条件落底行为）
       const el = messageAreaRef.current;
-      pollFollowRef.current = el === null || isNearBottom(el);
+      if (!nativeConversation) pollFollowRef.current = el === null || isNearBottom(el);
       setRefreshTick((t) => t + 1);
+      // P1-4：同一拍推进 send-info 刷新信号（复用既有信号与轮询面，不新增轮询）——
+      // DSH 恢复等后端真实状态变化在一个轮询周期内反映到发送就绪态（输入框不再
+      // 停在灰色直到手动刷新）；composer 侧仍以 send-info 响应为唯一权威。
+      setSendInfoTick((t) => t + 1);
     };
     let timer: ReturnType<typeof setInterval> | null = null;
     const stop = () => {
@@ -1822,19 +2037,54 @@ export default function SessionDetail({
       stop();
       document.removeEventListener("visibilitychange", onVisibility);
     };
-  }, [session.agentType, session.id]);
+  }, [session.agentType, session.id, nativeConversation]);
 
   // 文件表拉取（M3+）：挂载 / 切档时重拉。挂载那次（scope=200）即面板首次打开
-  // 复用的数据（一次拉取两用，用户裁决 3 的附带口径）；失败已由 api 层静默降级
+  // 复用的数据（一次拉取两用，用户裁决 3 的附带口径）；失败已由 api 层静默降级。
+  //
+  // N04：面板**已打开**时，宿主在会话里写入新文件（工具改写）也必须自己出现——
+  // 旧实现只在挂载/切档时拉一次，用户得切追溯档或重开面板才看得到。这里复用既有
+  // 正文刷新周期（`refreshTick`，10s + 可见性补拍，不新增定时器），并且只在面板
+  // 打开（或首次挂载/切档）时拉取，隐藏与关闭零增量请求。
+  //
+  // 迟到响应防串：请求序号 + 目标哨兵（实例/窗口身份/会话/档位）。只有最新一次
+  // 请求且目标未变才落地；换实例、换窗口、换会话、换档位后旧回包一律丢弃，不会把
+  // B 的列表写进 A。
+  //
+  // P3-4b（Windows OpenCode 逐窗）：窗口卡（`windowIdentity` 在场）也走同一拉取，
+  // 把身份透传给后端按该窗已验原生 directory 提取；旧实现此处 `windowScoped`
+  // 早退会让窗口详情页永远拿不到文件面板数据。失败仍按 api 层既有静默降级展示
+  // （空表/预览错误态），不做「去掉身份再按全局库重试」的跨窗猜目录。
+  const filePanelOpen = preview !== null && preview.sheet === "files";
+  // 面板打开期间跟随正文刷新周期；关闭时钉在 0（依赖数组需可静态分析的标量）。
+  const fileRefreshTick = filePanelOpen ? refreshTick : 0;
+  const fileRequestSeq = useRef(0);
+  const fileTargetRef = useRef<string>("");
   useEffect(() => {
+    const target = JSON.stringify([
+      session.agentType,
+      session.dshInstanceId ?? null,
+      session.windowIdentity ?? null,
+      session.id,
+      fileScope,
+    ]);
+    fileTargetRef.current = target;
+    const seq = ++fileRequestSeq.current;
     let alive = true;
     setFileLoading(true);
     setFilesLoadedFor(null);
     const pairingEpoch = currentPairingEpoch();
-    fetchSessionFiles(session.agentType, session.id, fileScope, expectedHostId)
+    fetchSessionFiles(session.agentType, session.id, fileScope, {
+      expectedHostId: expectedHostId ?? currentConfirmedHostId(),
+      instanceId: session.dshInstanceId,
+      windowIdentity: session.windowIdentity,
+    })
       .then((pg) => {
         if (!alive || !isPairingEpochCurrent(pairingEpoch)) return;
+        // 双重哨兵：卸载/目标变化 + 请求序号（并发时只认最后一次）。
+        if (fileTargetRef.current !== target || seq !== fileRequestSeq.current) return;
         setFileEntries(pg.files);
+        setFileMedia(pg.media ?? []);
         setFileTruncated(pg.truncated);
         // 成功载荷标记（预览校验只认本会话本档位的**非降级**成功拉取；
         // degraded=true = 网络/HTTP 失败伪造的空表，不能当权威名单用）
@@ -1846,12 +2096,22 @@ export default function SessionDetail({
         // 主机变更时不把失败伪造成权威空表。
       })
       .finally(() => {
-        if (alive && isPairingEpochCurrent(pairingEpoch)) setFileLoading(false);
+        if (alive && seq === fileRequestSeq.current && isPairingEpochCurrent(pairingEpoch))
+          setFileLoading(false);
       });
     return () => {
       alive = false;
     };
-  }, [session.agentType, session.id, fileScope, expectedHostId]);
+  }, [
+    session.agentType,
+    session.id,
+    session.dshInstanceId,
+    session.windowIdentity,
+    fileScope,
+    expectedHostId,
+    // 面板打开期间跟随正文刷新周期（隐藏时 refreshTick 本身停拍，零增量请求）。
+    fileRefreshTick,
+  ]);
 
   // 子 agent 全量名单拉取（观察台 §二，state 见上方 subagentList）：挂载 +
   // subagentTick 变化时重拉。subagentTick = refreshTick（10s 轮询 + 手动刷新
@@ -1860,8 +2120,9 @@ export default function SessionDetail({
   // processing→finished 翻转时 tick N→0 恰好触发最后一次重拉刷新名单终态，之后
   // 停拍；chip 的 finished 挂载门仍在 cardDock）
   useEffect(() => {
+    if (windowScoped) return;
     let alive = true;
-    fetchSessionSubagents(session.agentType, session.id)
+    fetchSessionSubagents(session.agentType, session.id, session.dshInstanceId)
       .then((v) => {
         if (!alive) return;
         setSubagentList(v);
@@ -1873,7 +2134,53 @@ export default function SessionDetail({
     return () => {
       alive = false;
     };
-  }, [session.agentType, session.id, subagentTick]);
+  }, [session.agentType, session.id, session.dshInstanceId, subagentTick, windowScoped]);
+
+  // H11：打开 DSH 控制台。
+  //
+  // 语义要点（与 spec §4/N06 对齐）：
+  // * 入口 URL 是**相对能力路径**，由浏览器按当前渠道 origin 解析；
+  // * `window.open` 只开新上下文，当前页不导航、不改 URL、不丢滚动与草稿；
+  // * 控制台自身跑在 opaque sandbox 里，拿不到兔维斯的设备权限；
+  // * 被拦截或入口不可用时如实报错，绝不静默失败。
+  //
+  // T3（spec §5.1）：弹窗被拦截时仍完成签发+兑换，并给出可点击的
+  // 「在新页面打开」兜底链接（target=_blank + noopener——链接点击是新的用户
+  // 手势，不会再被拦截；原页不导航、草稿与阅读位置保留）。入口/兑换失败按
+  // 安全错误码映射可操作文案（设备授权过期 / 实例不可用 / 网页凭据未就绪 /
+  // 换代失效分开呈现），不折叠成一句通用失败。
+  const openConsole = useCallback(async () => {
+    if (consoleOpening) return;
+    setConsoleOpening(true);
+    setConsoleError(null);
+    setConsoleFallback(null);
+    // 同步开空白页：必须发生在用户手势内，否则浏览器按弹窗拦截。
+    // 不能传 `noopener`——带 noopener 时 `window.open` 恒返回 null，
+    // 用它判断「是否被拦截」会把成功打开误报成拦截。因此先开 about:blank，
+    // 拿到句柄后再 `opener = null` 断链并导航到能力路径。
+    const opened = window.open("about:blank", "_blank");
+    // 断链必须**同步**完成（签发/兑换的网络等待之前）——about:blank 继承本页
+    // origin，句柄不能在等待期间带着 opener 悬置。
+    if (opened !== null) opened.opener = null;
+    try {
+      const entry = await fetchConsoleEntry(session.id, session.dshInstanceId);
+      if (opened === null) {
+        // 弹窗被拦截：不导航原页；签发/兑换已就绪 → 兜底链接接手。
+        setConsoleError(i18n.t("mobile.console.popupBlocked"));
+        setConsoleFallback(entry.url);
+        return;
+      }
+      opened.location.replace(entry.url);
+    } catch (e) {
+      // 入口不可用：关掉刚开的空白页，不留空白标签，也不假装已打开。
+      opened?.close();
+      const err = e instanceof ApiError ? e : null;
+      const code = typeof err?.data?.error === "string" ? err.data.error : null;
+      setConsoleError(consoleEntryErrorCopy(code));
+    } finally {
+      setConsoleOpening(false);
+    }
+  }, [consoleOpening, session.id, session.dshInstanceId]);
 
   // 链接化 Set（派生自面板条目，单一数据源）：正文路径匹配用
   const files = useMemo(() => new Set(fileEntries.map((e) => e.path)), [fileEntries]);
@@ -2097,7 +2404,14 @@ export default function SessionDetail({
         openSeq: (p?.openSeq ?? 0) + 1,
       }));
     },
-    [activeWorkspaceKey, defaultPreviewMode, onRequestDetail, setPreviewStale]
+    [
+      expectedHostId,
+      session.id,
+      session.agentType,
+      defaultPreviewMode,
+      onRequestDetail,
+      setPreviewStale,
+    ]
   );
 
   // 从文件看板进入单文件预览（M3+）：backToList=true → 预览页头显示返回按钮；
@@ -2123,6 +2437,23 @@ export default function SessionDetail({
     },
     [onRequestDetail, setPreviewStale]
   );
+
+  const openDshMedia = (item: DshMediaReference, backToList = false) => {
+    setPreviewStale(false);
+    previewValidationPendingRef.current = false;
+    previewTouchedRef.current = true;
+    onRequestDetail?.();
+    const pairingEpoch = currentPairingEpoch();
+    setPreview((previous) => ({
+      sheet: "files",
+      open: { kind: "file", path: item.name, mediaRefId: item.refId },
+      pairingEpoch,
+      address: null,
+      mode: (backToList ? previous?.mode : undefined) ?? defaultPreviewMode(),
+      backToList,
+      openSeq: (previous?.openSeq ?? 0) + 1,
+    }));
+  };
 
   // chip 直达子 agent 详情（观察台 §二.4）：切到 subagents sheet 并选中该 agent。
   // 2026-10-09 sheet 两层级导航裁决：子 Agent sheet 不做预览区内分屏，清单与详情
@@ -2366,6 +2697,7 @@ export default function SessionDetail({
     artifactJump.reset();
   }, [artifactJump, clearJumpHighlight]);
 
+  const { rejectMissingNode } = artifactJump;
   // 命中：先等目标 DOM（更早页合并是异步渲染），再滚动 + 高亮约两秒。
   // 新动作（phase 离开 hit）与卸载都会清掉上一次高亮，不留下悬挂计时器。
   useEffect(() => {
@@ -2413,7 +2745,7 @@ export default function SessionDetail({
       }
       if (Date.now() >= deadline) {
         endReveal(revealToken);
-        artifactJump.rejectMissingNode(hit);
+        rejectMissingNode(hit);
         return;
       }
       raf = requestAnimationFrame(attempt);
@@ -2424,13 +2756,7 @@ export default function SessionDetail({
       if (raf !== null) cancelAnimationFrame(raf);
       endReveal(revealToken);
     };
-  }, [
-    artifactJump.state,
-    artifactJump.rejectMissingNode,
-    clearJumpHighlight,
-    beginReveal,
-    endReveal,
-  ]);
+  }, [artifactJump.state, rejectMissingNode, clearJumpHighlight, beginReveal, endReveal]);
 
   // 卸载清理高亮计时器；换会话清理高亮与返回快照
   useEffect(() => () => clearJumpHighlight(), [clearJumpHighlight]);
@@ -2498,7 +2824,8 @@ export default function SessionDetail({
     // P2-B：手动刷新（页头刷新按钮 / 错误重试）无条件落底，保留既有行为
     pollFollowRef.current = true;
     setRefreshTick((t) => t + 1);
-  }, []);
+    if (session.agentType === "dsh") bumpSendInfo();
+  }, [session.agentType, bumpSendInfo]);
 
   // UI-3 Blocker：手动刷新必须读**当前可见正文的来源**。
   // - Codex App 原生线程：可见正文是 native 投影，刷新只能走 `codex.refresh()`
@@ -2508,11 +2835,11 @@ export default function SessionDetail({
   // 两条路径都只读当前会话，零 POST。
   const manualRefresh = useCallback(() => {
     if (codexProjectionActive) {
-      void codex.refresh();
+      void refreshCodex();
       return;
     }
     retry();
-  }, [codexProjectionActive, codex.refresh, retry]);
+  }, [codexProjectionActive, refreshCodex, retry]);
 
   // C11：工作区顶栏「刷新对话」→ 与页头刷新同一动作（首渲染不触发）。
   const lastRefreshSignalRef = useRef(refreshSignal);
@@ -2536,57 +2863,71 @@ export default function SessionDetail({
     void ensureBootId().then((boot) => {
       if (!alive || boot === null) return;
       restoreBookmarks(boot);
-      setBookmarks(listBookmarks(session.id));
+      setBookmarks(listBookmarks(bookmarkSessionKey));
     });
     return () => {
       alive = false;
     };
-  }, [session.id]);
+  }, [bookmarkSessionKey]);
 
   // 取锚：当前视口顶部可见的那条消息。消息 li 挂 data-seq，取第一个
   // 「底边越过容器顶边」的条目即视口首条
-  const topVisibleMessage = useCallback((): SessionMessage | null => {
+  const topVisibleMessage = useCallback((): { message: SessionMessage; anchor: string } | null => {
     const el = messageAreaRef.current;
-    if (!el || messages === null) return null;
+    if (!el) return null;
     const areaTop = el.getBoundingClientRect().top;
+    if (nativeConversation && currentNative) {
+      for (const row of el.querySelectorAll<HTMLElement>("[data-native-id]")) {
+        if (row.getBoundingClientRect().bottom <= areaTop) continue;
+        const message = currentNative.messages.find((m) => m.seq === Number(row.dataset.nativeSeq));
+        if (message && row.dataset.nativeId)
+          return { message, anchor: `opencode:${row.dataset.nativeId}` };
+      }
+      return null;
+    }
     const items = el.querySelectorAll<HTMLElement>("[data-seq]");
     for (const it of items) {
       if (it.getBoundingClientRect().bottom > areaTop) {
         const seq = Number(it.dataset.seq);
-        return messages.find((m) => m.seq === seq) ?? null;
+        const message = messages?.find((m) => m.seq === seq);
+        return message ? { message, anchor: messageAnchor(message) } : null;
       }
     }
     return null;
-  }, [messages]);
+  }, [messages, currentNative, nativeConversation]);
 
   const handleAddBookmark = useCallback(
     (color: string) => {
-      const m = topVisibleMessage();
-      if (m === null) return;
-      addBookmark(session.id, {
+      const found = topVisibleMessage();
+      if (found === null) {
+        setBookmarkJumpMiss(true);
+        return;
+      }
+      const { message: m, anchor } = found;
+      addBookmark(bookmarkSessionKey, {
         color,
         seq: m.seq,
-        anchor: messageAnchor(m),
+        anchor,
         preview: bookmarkPreview(m.content),
       });
-      setBookmarks(listBookmarks(session.id));
+      setBookmarks(listBookmarks(bookmarkSessionKey));
       setBookmarkJumpMiss(false);
     },
-    [session.id, topVisibleMessage]
+    [bookmarkSessionKey, topVisibleMessage]
   );
 
   const handleRemoveBookmark = useCallback(
     (color: string) => {
-      removeBookmark(session.id, color);
-      setBookmarks(listBookmarks(session.id));
+      removeBookmark(bookmarkSessionKey, color);
+      setBookmarks(listBookmarks(bookmarkSessionKey));
     },
-    [session.id]
+    [bookmarkSessionKey]
   );
 
   const handleClearBookmarks = useCallback(() => {
-    clearBookmarks(session.id);
+    clearBookmarks(bookmarkSessionKey);
     setBookmarks([]);
-  }, [session.id]);
+  }, [bookmarkSessionKey]);
 
   // 跳转：按指纹在当前窗口查回消息 → seq → 落到**实际正文节点**。
   // C09：`[data-seq]` 壳存在不代表正文挂载（折叠过程消息只有切换头）——目标若被
@@ -2601,6 +2942,14 @@ export default function SessionDetail({
 
   const scrollAnchorIntoView = useCallback(
     (anchor: string): boolean => {
+      if (anchor.startsWith("opencode:")) {
+        const row = Array.from(
+          messageAreaRef.current?.querySelectorAll<HTMLElement>("[data-native-id]") ?? []
+        ).find((el) => `opencode:${el.dataset.nativeId}` === anchor);
+        if (!row) return false;
+        row.scrollIntoView({ block: "start" });
+        return true;
+      }
       if (messages === null) return false;
       const target = messages.find((m) => messageAnchor(m) === anchor);
       if (!target) return false;
@@ -2662,14 +3011,26 @@ export default function SessionDetail({
       requestAnimationFrame(attempt);
       return true;
     },
-    [messages, isSummary, isCollapsed, messageKeyOf, beginReveal, endReveal, session.id]
+    [messages, isCollapsed, messageKeyOf, beginReveal, endReveal, session.id]
   );
 
+  const pendingSourceJump = useRef<string | null>(null);
   const handleJumpBookmark = useCallback(
     (anchor: string) => {
       setBookmarkJumpMiss(false);
       setBookmarkJumpFailed(false);
+      const nativeAnchor = anchor.startsWith("opencode:");
+      if (nativeRoute && nativeAnchor !== nativeConversation) {
+        pendingSourceJump.current = anchor;
+        pollFollowRef.current = false;
+        setShowNativeHistory(!nativeAnchor);
+        return;
+      }
       if (scrollAnchorIntoView(anchor)) {
+        return;
+      }
+      if (nativeAnchor) {
+        setBookmarkJumpMiss(true);
         return;
       }
       // 目标不在当前窗口：能扩则登记自动扩窗（逐级 200，至多 1000），否则 miss。
@@ -2688,8 +3049,15 @@ export default function SessionDetail({
     },
     // setLimit 是 useState 稳定 setter（恒等），列入 deps 只为如实申报引用，
     // 不改变本回调随 limit/scrollAnchorIntoView 变化的重建时机。
-    [limit, scrollAnchorIntoView, setLimit]
+    [limit, scrollAnchorIntoView, setLimit, nativeRoute, nativeConversation, setShowNativeHistory]
   );
+
+  useEffect(() => {
+    const anchor = pendingSourceJump.current;
+    if (anchor === null) return;
+    pendingSourceJump.current = null;
+    handleJumpBookmark(anchor);
+  }, [nativeConversation, handleJumpBookmark]);
 
   // 自动加载跳转的续查：**仅随 messages 变化重查**（deps 不含 limit）——
   // setLimit 引起的中间渲染不会误触发；命中滚动收尾；未命中且还能扩继续扩；
@@ -2714,6 +3082,33 @@ export default function SessionDetail({
     setBookmarkJumpMiss(true);
   }, [messages, scrollAnchorIntoView]);
 
+  const dshQuestionInstance = session.agentType === "dsh" ? session.dshInstanceId : undefined;
+  const lastDshInput = dshQuestionInstance
+    ? messages
+        ?.slice()
+        .reverse()
+        .find((message) => message.kind !== "thinking")
+    : undefined;
+  const dshTranscriptWaiting =
+    !isSummary &&
+    lastDshInput?.kind === "tool-call" &&
+    lastDshInput.toolName === "ask_user_question";
+  const { renderQuestions: renderDshQuestions, groupKey: dshQuestionKey } = useDshSessionQuestions(
+    dshQuestionInstance,
+    session.id,
+    refreshTick,
+    dshTranscriptWaiting ? (lastDshInput?.seq ?? null) : null
+  );
+  const dshQuestionCard =
+    dshQuestionInstance &&
+    renderDshQuestions(
+      dshTranscriptWaiting && (
+        <p className="px-3 text-xs text-[var(--mut)]">
+          {i18n.t("mobile.dshQuestions.consoleFallback")}
+        </p>
+      ),
+      !isSummary
+    );
   // 进入详情默认滚到最底部（最新消息在下方，用户裁决 2026-09-16）；且
   // 「加载更早消息」重拉后**保持原阅读位置**——记录重拉前的滚动高度差，
   // 新内容（更早消息）插在顶部后把差值补回去，视线不跳。
@@ -2726,7 +3121,7 @@ export default function SessionDetail({
   // 依赖 messages（而非 limit）：只在数据真正落地后执行一次对齐
   useEffect(() => {
     const el = messageAreaRef.current;
-    if (!el || messages === null) return;
+    if (!el || messages === null || nativeConversation) return;
     const pending = pendingScrollRef.current;
     if (pending !== null) {
       // 回补：新高度 - 旧高度 = 顶部插入量，往下偏移同等距离保持视线
@@ -2749,7 +3144,13 @@ export default function SessionDetail({
     }
     if (!pollFollowRef.current) return; // P2-B：上翻阅读中的轮询刷新不动滚动位置
     el.scrollTop = el.scrollHeight; // 首次（或手动刷新后）落到底部
-  }, [messages]);
+  }, [messages, nativeConversation, dshQuestionKey]);
+
+  useLayoutEffect(() => {
+    const el = messageAreaRef.current;
+    if (nativeConversation && currentNative && el && pollFollowRef.current)
+      el.scrollTop = el.scrollHeight;
+  }, [currentNative, nativeConversation]);
 
   // 是否渲染折叠切换头：过程消息 + 总结模式下的「更早 assistant」；
   // 最终 assistant 总结直显正文（不给「更早的回复」头）。
@@ -2806,12 +3207,63 @@ export default function SessionDetail({
     },
     []
   );
-  const processAvailable = codexProjectionActive
-    ? codexBatchState.available
-    : toggleableMessages.length > 0;
-  const allProcessCollapsed = codexProjectionActive
-    ? codexBatchState.allCollapsed
-    : toggleableMessages.length > 0 && collapsedCount === toggleableMessages.length;
+  const nativeProcessMessages = useMemo(
+    () => currentNative?.messages.filter((message) => isProcessKind(message.kind)) ?? [],
+    [currentNative]
+  );
+  const nativeFoldKeys = useMemo(() => nativeProcessKeys(currentNative), [currentNative]);
+  const currentNativeFold =
+    nativeFold?.sessionId === session.id && nativeFold.bindingToken === currentNative?.bindingToken
+      ? nativeFold
+      : null;
+  const isNativeProcessCollapsed = (message: SessionMessage) => {
+    const key = nativeFoldKeys.get(message.seq);
+    const override = key === undefined ? undefined : currentNativeFold?.overrides.get(key);
+    return override ?? currentNativeFold?.collapsed ?? true;
+  };
+  const allNativeProcessCollapsed = nativeProcessMessages.every(isNativeProcessCollapsed);
+  const nativeProcessFold = {
+    isCollapsed: isNativeProcessCollapsed,
+    onToggle: (message: SessionMessage) => {
+      const key = nativeFoldKeys.get(message.seq);
+      if (!currentNative || key === undefined) return;
+      const overrides = new Map(currentNativeFold?.overrides);
+      overrides.set(key, !isNativeProcessCollapsed(message));
+      setNativeFold({
+        sessionId: currentNative.sessionId,
+        bindingToken: currentNative.bindingToken,
+        collapsed: currentNativeFold?.collapsed ?? true,
+        overrides,
+      });
+    },
+  };
+  const nativeProcessToggle = useMemo(
+    () =>
+      currentNative && nativeProcessMessages.length > 0
+        ? {
+            allCollapsed: allNativeProcessCollapsed,
+            onToggle: () =>
+              setNativeFold({
+                sessionId: currentNative.sessionId,
+                bindingToken: currentNative.bindingToken,
+                collapsed: !allNativeProcessCollapsed,
+                overrides: new Map(),
+              }),
+          }
+        : undefined,
+    [currentNative, nativeProcessMessages.length, allNativeProcessCollapsed]
+  );
+
+  const processAvailable = nativeConversation
+    ? nativeProcessToggle !== undefined
+    : codexProjectionActive
+      ? codexBatchState.available
+      : toggleableMessages.length > 0;
+  const allProcessCollapsed = nativeConversation
+    ? allNativeProcessCollapsed
+    : codexProjectionActive
+      ? codexBatchState.allCollapsed
+      : toggleableMessages.length > 0 && collapsedCount === toggleableMessages.length;
   useEffect(() => {
     onProcessControlChange?.({ available: processAvailable, allCollapsed: allProcessCollapsed });
   }, [onProcessControlChange, processAvailable, allProcessCollapsed]);
@@ -2821,12 +3273,18 @@ export default function SessionDetail({
     if (lastProcessSignalRef.current === processToggleSignal) return;
     lastProcessSignalRef.current = processToggleSignal;
     // codex 投影：信号由 TurnActivityGroup 的 batchToggleSignal 消费（同一顶层入口）
+    if (nativeConversation) {
+      nativeProcessToggle?.onToggle();
+      return;
+    }
     if (codexProjectionActive) return;
     if (toggleableMessages.length === 0) return;
     if (collapsedCount === toggleableMessages.length) expandAll();
     else collapseAll();
   }, [
     processToggleSignal,
+    nativeConversation,
+    nativeProcessToggle,
     codexProjectionActive,
     toggleableMessages,
     collapsedCount,
@@ -2919,6 +3377,10 @@ export default function SessionDetail({
 
   // 书签条（两个布局分支共用同一份 JSX）。C11 起过程批量开关上收到工作区顶栏
   // （唯一入口），书签条不再挂第二份「过程」开关。
+  // 书签条（两个布局分支共用同一份 JSX）。processToggle：过程一键折叠开关
+  // （2026-09-20）——运行态与总结态都可用（与 summary-banner 的差别就在不看 isSummary）；
+  // 无可折叠过程消息时不渲染。allCollapsed = 当前全部折叠 → 按钮动作变为全部展开
+  // （2026-10-04 起运行态真正可达：collapseAll 置模式位，见其注释）
   const bookmarkBar = (
     <BookmarkBar
       bookmarks={bookmarks}
@@ -3002,6 +3464,17 @@ export default function SessionDetail({
   // （M9R P3），key 必须互异（approve-/question-/mode-/composer- 前缀）——同 key
   // 兄弟在红卡「停留期间插入/卸载」时会让 React 同 key 复用错乱（duplicate key
   // 警告 + 红卡卸不掉）。
+  const dshTurnControl = useDshTurnControl(session, refreshTick);
+  /** 任务 9（R-2）：旧写控件区的挂载规则——
+   *  - 不可能是原生的会话（Codex / Claude / Kimi…）：**首帧就挂**，与历史行为逐字一致
+   *    （绝不因为一条 send-info 而延后审批 UI）；
+   *  - 可能是原生的会话（OpenCode）：等路由判定。已归原生 → 不挂；判定为 legacy → 挂；
+   *    send-info 失败或策略未知时保留原生入口并禁旧；成功重读后按公开 RoutingView
+   *    的策略、实际归属和 legacyAllowed 决定是否挂载。
+   *  未判定期间不挂的唯一原因：QuestionCard / ApproveCard 挂载即各打一发探针，
+   *  「路由未知就先探」会在原生会话上留下无意义的旧链路请求（复审 F6）。 */
+  const dockMounted =
+    !nativeRoute && (!couldBeNative || (routeDecided && interactionRoute === "legacy"));
   // 展开只改变布局，保留同一张卡及其草稿、导航和在途动作。
   const [terminalQuestionAvailable, setTerminalQuestionAvailable] = useState(false);
   const questionSheetKey = codexProjectionActive
@@ -3012,7 +3485,7 @@ export default function SessionDetail({
       ? `${session.id}:terminal`
       : null;
 
-  const cardDock = (
+  const cardDock = dockMounted && (
     <>
       {session.agentType === "codex" && !appForm && !codexProjectionActive && (
         <p
@@ -3036,6 +3509,7 @@ export default function SessionDetail({
           ) &&
           (planFeedbackActive ? null : (
             <ApproveCard
+              expectedHostId={expectedHostId}
               key={`approve-${session.id}`}
               session={session}
               onPlanFeedbackReady={() => setPlanFeedbackActive(true)}
@@ -3043,6 +3517,7 @@ export default function SessionDetail({
           ))}
         {planFeedbackActive && (
           <PlanFeedbackBar
+            expectedHostId={expectedHostId}
             key={`plan-fb-${session.id}`}
             sessionId={session.id}
             onDismiss={() => setPlanFeedbackActive(false)}
@@ -3328,11 +3803,13 @@ export default function SessionDetail({
               onQueueStateChanged={bumpSendInfo}
               onEditDraft={enqueueEditDraft}
               hasDraft={composerHasDraft}
+              keepEditDraftOnUnmount
               readOnly={attachmentsReadOnly}
               turnControl={appForm ? codexTurnControl : undefined}
             />
             {!codexProjectionActive && !isSummary && !appForm && (
               <QuestionCard
+                expectedHostId={expectedHostId}
                 key={`question-${session.id}`}
                 session={session}
                 fontScale={fontScale}
@@ -3352,8 +3829,10 @@ export default function SessionDetail({
           // ZCode：原生 pending 只在 `ZcodeControlPanel` 里渲染（R1）；旧终端问答卡
           // 一律不挂载——它不是原生降级卡，残留只会与官方卡并存。
           !isSummary &&
-          !isZcodeSession && (
+          !isZcodeSession &&
+          !dshQuestionInstance && (
             <QuestionCard
+              expectedHostId={expectedHostId}
               key={`question-${session.id}`}
               session={session}
               fontScale={fontScale}
@@ -3381,6 +3860,46 @@ export default function SessionDetail({
           list={subagentList}
           onOpenDetail={openSubagent}
         />
+      )}
+      {session.agentType === "dsh" && (
+        <button
+          type="button"
+          data-testid="open-dsh-console"
+          disabled={consoleOpening}
+          onClick={() => void openConsole()}
+          className="inline-flex shrink-0 items-center gap-1.5 rounded-full border border-blue-500/70 bg-blue-50 px-2.5 py-1 text-xs font-medium text-blue-700 transition-colors hover:bg-blue-100 focus-visible:ring-2 focus-visible:ring-blue-500 focus-visible:outline-none disabled:opacity-50 dark:border-blue-400/60 dark:bg-blue-400/10 dark:text-blue-300 dark:hover:bg-blue-400/20"
+        >
+          <ExternalLink aria-hidden="true" size={12} />
+          {i18n.t("mobile.console.open")}
+        </button>
+      )}
+      {dshQuestionInstance && (
+        <DshSessionSettings
+          key={JSON.stringify([dshQuestionInstance, session.id])}
+          instanceId={dshQuestionInstance}
+          sessionId={session.id}
+          refreshTick={refreshTick}
+          running={dshTurnControl.running}
+          history={dshModelSummary}
+        />
+      )}
+      {session.agentType === "dsh" && consoleError !== null && (
+        <span data-testid="dsh-console-error" className="text-xs text-rose-600">
+          {consoleError}
+        </span>
+      )}
+      {/* T3（spec §5.1）：弹窗被拦截后的兜底入口——新上下文打开控制台，
+            noopener 断开 opener 控制，原页不导航。 */}
+      {session.agentType === "dsh" && consoleFallback !== null && (
+        <a
+          data-testid="dsh-console-fallback"
+          href={consoleFallback}
+          target="_blank"
+          rel="noopener noreferrer"
+          className="text-xs text-[var(--tx)] underline underline-offset-2"
+        >
+          {i18n.t("mobile.console.fallbackLink")}
+        </a>
       )}
     </div>
   );
@@ -3438,7 +3957,7 @@ export default function SessionDetail({
         onPendingSendChange={changePendingSendForComposer}
         workspaceSendBinding={sendBinding}
         onDraftPresenceChange={setComposerHasDraft}
-        key={`composer-${session.id}`}
+        key={`composer-${identity}`}
         session={session}
         onQueueChanged={bumpQueue}
         onSendGate={setCodexSendGate}
@@ -3446,7 +3965,13 @@ export default function SessionDetail({
         refreshSendInfoSignal={sendInfoTick}
         disableTerminalProbes={appForm}
         turnControl={appForm ? codexTurnControl : undefined}
-        showSessionOptions
+        showSessionOptions={!couldBeNative && !dshQuestionInstance}
+        onInteractionRoute={handleInteractionRoute}
+        conversationTarget={conversationTarget}
+        showConversation={nativeConversation}
+        nativeProcessFold={nativeProcessFold}
+        onNativeSnapshot={handleNativeSnapshot}
+        dshTurnControl={session.agentType === "dsh" ? dshTurnControl : undefined}
       />
     );
 
@@ -3464,8 +3989,17 @@ export default function SessionDetail({
         data-kind={m.kind}
         className={`${isUser ? "flex flex-col items-end" : "flex flex-col items-start"} data-[jump-hit=true]:rounded-xl data-[jump-hit=true]:bg-amber-500/10 data-[jump-hit=true]:ring-2 data-[jump-hit=true]:ring-amber-500/70`}
       >
-        {m.interactionAnswer ? (
-          <AnswerBubble answer={m.interactionAnswer} messageId={m.id} />
+        {m.interactionAnswers?.length || m.interactionAnswer ? (
+          <AnswerBubble
+            answers={
+              m.interactionAnswers?.length
+                ? m.interactionAnswers
+                : m.interactionAnswer
+                  ? [m.interactionAnswer]
+                  : []
+            }
+            messageId={m.id}
+          />
         ) : null}
         {!hasStructuredCommand && m.text !== "" && (
           <div
@@ -3628,34 +4162,37 @@ export default function SessionDetail({
       {/* 总结模式提示行（Bug 8）：仅总结模式且有可折叠过程消息时出现。
           F9（2026-11-12 note §五）：Codex 投影激活时通用消息源被投影取代——
           通用展开/收起控件与通用 ul 同规则隐藏，不得操作隐藏源 */}
-      {!codexProjectionActive && isSummary && toggleableMessages.length > 0 && (
-        <div
-          data-testid="summary-banner"
-          className="mb-2 flex items-center gap-2 rounded-lg bg-[var(--btnp)]/10 px-3 py-2 text-xs text-[var(--tx)]"
-        >
-          <span>{i18n.t("mobile.detail.summaryBanner", { count: collapsedCount })}</span>
-          <button
-            type="button"
-            data-testid="summary-process-toggle"
-            aria-label={i18n.t(
-              allProcessCollapsed ? "mobile.detail.expandAll" : "mobile.detail.collapseAll"
-            )}
-            title={i18n.t(
-              allProcessCollapsed ? "mobile.detail.expandAll" : "mobile.detail.collapseAll"
-            )}
-            onClick={allProcessCollapsed ? expandAll : collapseAll}
-            className="fold-focus ml-auto inline-flex shrink-0 items-center rounded-full bg-[var(--cb)] p-1 text-[var(--mut)]"
+      {!nativeConversation &&
+        !codexProjectionActive &&
+        isSummary &&
+        toggleableMessages.length > 0 && (
+          <div
+            data-testid="summary-banner"
+            className="mb-2 flex items-center gap-2 rounded-lg bg-[var(--btnp)]/10 px-3 py-2 text-xs text-[var(--tx)]"
           >
-            {allProcessCollapsed ? <UnfoldVertical size={14} /> : <FoldVertical size={14} />}
-          </button>
-        </div>
-      )}
-      {loading && messages === null && (
+            <span>{i18n.t("mobile.detail.summaryBanner", { count: collapsedCount })}</span>
+            <button
+              type="button"
+              data-testid="summary-process-toggle"
+              aria-label={i18n.t(
+                allProcessCollapsed ? "mobile.detail.expandAll" : "mobile.detail.collapseAll"
+              )}
+              title={i18n.t(
+                allProcessCollapsed ? "mobile.detail.expandAll" : "mobile.detail.collapseAll"
+              )}
+              onClick={allProcessCollapsed ? expandAll : collapseAll}
+              className="fold-focus ml-auto inline-flex shrink-0 items-center rounded-full bg-[var(--cb)] p-1 text-[var(--mut)]"
+            >
+              {allProcessCollapsed ? <UnfoldVertical size={14} /> : <FoldVertical size={14} />}
+            </button>
+          </div>
+        )}
+      {!nativeConversation && loading && messages === null && (
         <p className="py-16 text-center text-sm text-[var(--mut)]">
           {i18n.t("mobile.detail.loading")}
         </p>
       )}
-      {error && (
+      {!nativeConversation && error && (
         <div className="py-16 text-center">
           <p data-testid="detail-error" className="mb-3 text-sm text-rose-600 dark:text-rose-400">
             {i18n.t(error.status === 404 ? "mobile.detail.error404" : "mobile.detail.errorGeneric")}
@@ -3670,11 +4207,15 @@ export default function SessionDetail({
           </button>
         </div>
       )}
-      {!codexProjectionActive && messages !== null && !error && messages.length === 0 && (
-        <p className="py-16 text-center text-sm text-[var(--mut)]">
-          {i18n.t("mobile.detail.noMessages")}
-        </p>
-      )}
+      {!nativeConversation &&
+        !codexProjectionActive &&
+        messages !== null &&
+        !error &&
+        messages.length === 0 && (
+          <p className="py-16 text-center text-sm text-[var(--mut)]">
+            {i18n.t("mobile.detail.noMessages")}
+          </p>
+        )}
       {/* 书签跳转：自动加载中提示（M5 P3-c）与到顶未命中 miss 提示（M3+） */}
       {jumpLoading && (
         <p
@@ -3706,7 +4247,22 @@ export default function SessionDetail({
           「往前翻到头再加一段更早的」，与阅读方向一致；此前放在列表末尾，
           与「更早」的空间直觉相反。F9：Codex 投影激活时隐藏（通用消息源
           不在显示面；「跳到最新」仅滚动语义不受影响） */}
-      {!codexProjectionActive && hasLoadMore && (
+      {nativeRoute && !windowScoped && (
+        <button
+          type="button"
+          data-testid="native-history-switch"
+          className="mb-2 rounded-full bg-[var(--cb)] px-4 py-1.5 text-xs"
+          onClick={() => setShowNativeHistory(nativeConversation)}
+        >
+          {i18n.t(
+            !nativeConversation
+              ? "mobile.openCodeNative.messages.current"
+              : "mobile.openCodeNative.messages.history"
+          )}
+        </button>
+      )}
+      <div ref={setConversationTarget} />
+      {!codexProjectionActive && !nativeConversation && hasLoadMore && (
         <div className="pt-1 pb-3 text-center">
           <button
             type="button"
@@ -3724,70 +4280,116 @@ export default function SessionDetail({
           </button>
         </div>
       )}
-      {!codexProjectionActive && messages !== null && messages.length > 0 && (
-        <ul className="space-y-2 pb-4">
-          {messages.map((m, index) => {
-            const stableKey = messageKeys[index] ?? `seq:${m.seq}`;
-            const collapsed = isCollapsed(m, stableKey);
-            const toggleable = isToggleable(m);
-            const isUser = m.kind === "user";
-            const msgBookmark = bookmarkByAnchor.get(messageAnchor(m));
-            return (
-              <li
-                key={stableKey}
-                data-testid={`msg-${m.seq}`}
-                data-kind={m.kind}
-                data-seq={m.seq}
-                data-message-id={stableKey}
-                className={
-                  isUser ? "relative flex flex-col items-end" : "relative flex flex-col items-start"
-                }
-              >
-                {/* 书签角标（M3+）：该消息命中书签时在气泡左上显示色点 */}
-                {msgBookmark && (
-                  <span
-                    data-testid={`msg-bookmark-${m.seq}`}
-                    title={i18n.t("mobile.detail.bookmarkTitle", { preview: msgBookmark.preview })}
-                    className="absolute -top-1 -left-1 h-2.5 w-2.5 rounded-full ring-2 ring-[var(--pg)]"
-                    style={{ backgroundColor: msgBookmark.color }}
-                  />
-                )}
-                <div
+      {!nativeConversation &&
+        !codexProjectionActive &&
+        messages !== null &&
+        messages.length > 0 && (
+          <ul className="space-y-2 pb-4">
+            {messages.map((m, index) => {
+              const stableKey = messageKeys[index] ?? `seq:${m.seq}`;
+              const collapsed = isCollapsed(m, stableKey);
+              const toggleable = isToggleable(m);
+              const isUser = m.kind === "user";
+              const msgBookmark = bookmarkByAnchor.get(messageAnchor(m));
+              const renderMedia = (item: DshMediaReference) => (
+                <DshInlineMedia
+                  key={JSON.stringify([session.dshInstanceId, session.id, item.refId])}
+                  media={item}
+                  instanceId={session.dshInstanceId}
+                  sessionId={session.id}
+                  onOpen={() => openDshMedia(item)}
+                />
+              );
+              const dshMedia = session.agentType === "dsh" ? (m.media ?? []) : [];
+              // 交付件是阅读入口，不属于可折叠的工具参数或执行过程。
+              const isDelivery = (item: DshMediaReference) =>
+                toggleable &&
+                m.kind === "tool-call" &&
+                m.toolName === "present" &&
+                item.kind === "file";
+              const deliveries = dshMedia.filter(isDelivery);
+              const inlineMedia = dshMedia.filter((item) => !isDelivery(item));
+              const mediaByRef = new Map(inlineMedia.map((media) => [media.refId, media]));
+              const body = !inlineMedia.length ? (
+                renderGenericBody(m, stableKey)
+              ) : m.blocks?.length ? (
+                <div>
+                  {m.blocks.map((block, index) => {
+                    if (block.kind === "text")
+                      return (
+                        <div key={index} className="whitespace-pre-wrap">
+                          {renderLinkifiedText(block.text)}
+                        </div>
+                      );
+                    const item = mediaByRef.get(block.refId);
+                    return item ? renderMedia(item) : null;
+                  })}
+                </div>
+              ) : (
+                <>
+                  {renderGenericBody(m, stableKey)}
+                  {inlineMedia.map(renderMedia)}
+                </>
+              );
+              return (
+                <li
+                  key={stableKey}
+                  data-message-id={stableKey}
+                  data-testid={`msg-${m.seq}`}
+                  data-kind={m.kind}
+                  data-seq={m.seq}
                   className={
                     isUser
-                      ? "max-w-[85%] rounded-2xl bg-[var(--user-bubble-bg)] px-3 py-2 text-[length:var(--read-body,14px)] text-[var(--tx)]"
-                      : "w-full"
+                      ? "relative flex flex-col items-end"
+                      : "relative flex flex-col items-start"
                   }
                 >
-                  {toggleable ? (
-                    <>
-                      <button
-                        type="button"
-                        data-testid={`msg-${m.seq}-toggle`}
-                        aria-expanded={!collapsed}
-                        onClick={() => toggleCollapsed(m, stableKey)}
-                        className="fold-row-minimal"
-                      >
-                        {collapsed ? <ChevronRight size={13} /> : <ChevronDown size={13} />}
-                        <span className="truncate">{collapsedLabel(m)}</span>
-                      </button>
-                      {/* C09：正文宿主与折叠壳分开标记——书签/锚点定位必须落到
-                          这份真实正文（data-msg-body），不能把 [data-seq] 壳当命中 */}
-                      {!collapsed && (
-                        <div className="fold-body-minimal" data-msg-body={m.seq}>
-                          {renderGenericBody(m, stableKey)}
-                        </div>
-                      )}
-                    </>
-                  ) : (
-                    renderGenericBody(m, stableKey)
+                  {/* 书签角标（M3+）：该消息命中书签时在气泡左上显示色点 */}
+                  {msgBookmark && (
+                    <span
+                      data-testid={`msg-bookmark-${m.seq}`}
+                      title={i18n.t("mobile.detail.bookmarkTitle", {
+                        preview: msgBookmark.preview,
+                      })}
+                      className="absolute -top-1 -left-1 h-2.5 w-2.5 rounded-full ring-2 ring-[var(--pg)]"
+                      style={{ backgroundColor: msgBookmark.color }}
+                    />
                   )}
-                </div>
-              </li>
-            );
-          })}{" "}
-        </ul>
-      )}
+                  <div
+                    className={
+                      isUser
+                        ? "max-w-[85%] rounded-2xl bg-[var(--user-bubble-bg)] px-3 py-2 text-[length:var(--read-body,14px)] text-[var(--tx)]"
+                        : "w-full"
+                    }
+                  >
+                    {toggleable ? (
+                      <>
+                        <button
+                          type="button"
+                          data-testid={`msg-${m.seq}-toggle`}
+                          aria-expanded={!collapsed}
+                          onClick={() => toggleCollapsed(m, stableKey)}
+                          className="fold-row-minimal"
+                        >
+                          {collapsed ? <ChevronRight size={13} /> : <ChevronDown size={13} />}
+                          <span className="truncate">{collapsedLabel(m)}</span>
+                        </button>
+                        {!collapsed && (
+                          <div className="fold-body-minimal" data-msg-body={m.seq}>
+                            {body}
+                          </div>
+                        )}
+                      </>
+                    ) : (
+                      body
+                    )}
+                    {deliveries.map(renderMedia)}
+                  </div>
+                </li>
+              );
+            })}
+          </ul>
+        )}
     </>
   );
 
@@ -3880,10 +4482,21 @@ export default function SessionDetail({
   ) : null;
 
   // sheet 看板（左栏）：文件面板 / 子 Agent 清单（分屏主从布局下选中卡高亮）
+  const dshFileMedia = (() => {
+    if (session.agentType !== "dsh") return [];
+    const references = new Map<string, DshMediaReference>();
+    for (const item of fileMedia) references.set(item.refId, item);
+    for (const message of messages ?? []) {
+      for (const item of message.media ?? []) references.set(item.refId, item);
+    }
+    return [...references.values()];
+  })();
   const sheetBoard = preview ? (
     preview.sheet === "files" ? (
       <FilePanel
         entries={fileView}
+        media={dshFileMedia}
+        onOpenMedia={(item) => openDshMedia(item, true)}
         truncated={fileTruncated}
         scope={fileScope}
         loading={fileLoading}
@@ -3917,6 +4530,8 @@ export default function SessionDetail({
         <FilePreview
           session={session}
           filePath={preview.open.path}
+          mediaRefId={preview.open.mediaRefId}
+          windowIdentity={session.windowIdentity}
           fragment={
             previewAddress?.path === preview.open.path ? previewAddress.fragment : undefined
           }
@@ -3945,10 +4560,12 @@ export default function SessionDetail({
         />
       ) : subagentDetailId !== null ? (
         <SubagentDetail
+          expectedHostId={expectedHostId}
           key={`subagent-detail-${session.id}-${subagentDetailId}`}
           session={session}
           subagentId={subagentDetailId}
           subagentName={subagentList?.find((s) => s.id === subagentDetailId)?.name ?? null}
+          statusUnknown={subagentList?.find((s) => s.id === subagentDetailId)?.status === "unknown"}
           running={subagentList?.find((s) => s.id === subagentDetailId)?.status === "running"}
           onBack={preview.backToList ? backToBoard : undefined}
           openFile={openFile}
@@ -3984,11 +4601,12 @@ export default function SessionDetail({
         ref={messageAreaRef}
       >
         {messageArea}
+        {dshQuestionCard}
       </MessageScrollArea>
       {cardDock}
       {/* F09 修复轮 3：状态行是 composer 上方独立常驻行，**不在 card-dock 的滚动
           容器内**（360 实测问答卡会把状态行挤出 max-h 35dvh 可视区并裁切提示）。 */}
-      {statusRow}
+      {dockMounted && statusRow}
       {/* 发送输入区（M7 Task 7，W4）：**全布局态挂载**（正文 / split / split-h，
           2026-09-19 用户裁决）——分屏时对话列同样可发消息；
           send-info 拉取失败时组件自静默，不影响对话渲染；钥匙口径同上。
@@ -4030,156 +4648,166 @@ export default function SessionDetail({
   const shellBoth = presentation !== undefined && presentation.conversation && presentation.detail;
 
   return (
-    <div
-      data-viewport={viewportKind}
-      data-testid="session-detail"
-      data-presentation={presentation === undefined ? "standalone" : "workspace"}
-      className={
-        presentation === undefined
-          ? "flex h-dvh flex-col bg-[var(--pg)] text-[var(--tx)]"
-          : "flex h-full min-h-0 flex-col bg-[var(--pg)] text-[var(--tx)]"
-      }
-    >
-      {/* C11：工作区外壳下对话顶栏由 App 统一持有（返回/标题/状态/分栏/过程/⋯），
+    <OpenCodeWindowDetachedContext.Provider value={{ windowDetached, onWindowIdentityChanged }}>
+      <div
+        data-viewport={viewportKind}
+        data-testid="session-detail"
+        data-presentation={presentation === undefined ? "standalone" : "workspace"}
+        className={
+          presentation === undefined
+            ? "flex h-dvh flex-col bg-[var(--pg)] text-[var(--tx)]"
+            : "flex h-full min-h-0 flex-col bg-[var(--pg)] text-[var(--tx)]"
+        }
+      >
+        {/* C11：工作区外壳下对话顶栏由 App 统一持有（返回/标题/状态/分栏/过程/⋯），
           本页不再挂第二行工具条；独立渲染路径保留既有页头。 */}
-      {presentation === undefined && (
-        <header className="flex shrink-0 items-center gap-2 border-b border-[var(--cb)] px-3 py-2">
-          {/* 独立路径：页头返回 + 会话身份（既有行为）；外壳路径：返回与身份在
+        {presentation === undefined && (
+          <header className="flex shrink-0 items-center gap-2 border-b border-[var(--cb)] px-3 py-2">
+            {/* 独立路径：页头返回 + 会话身份（既有行为）；外壳路径：返回与身份在
             工作区顶栏，详情页头只保留工具，避免 320px 双行顶栏挤压操作区 */}
-          {presentation === undefined ? (
-            <>
-              <button
-                type="button"
-                data-testid="detail-back"
-                aria-label={i18n.t("mobile.detail.backToBoard")}
-                onClick={handleBack}
-                className="shrink-0 rounded-full p-1 text-[var(--mut)] hover:bg-[var(--cb)] dark:hover:bg-[var(--btnp)]"
-              >
-                <ArrowLeft size={18} />
-              </button>
-              <span className="min-w-0 flex-1">
-                <span className="block truncate text-sm font-semibold text-[var(--tx)]">
-                  {session.projectName}
+            {presentation === undefined ? (
+              <>
+                <button
+                  type="button"
+                  data-testid="detail-back"
+                  aria-label={i18n.t("mobile.detail.backToBoard")}
+                  onClick={handleBack}
+                  className="shrink-0 rounded-full p-1 text-[var(--mut)] hover:bg-[var(--cb)] dark:hover:bg-[var(--btnp)]"
+                >
+                  <ArrowLeft size={18} />
+                </button>
+                <span className="min-w-0 flex-1">
+                  <span className="block truncate text-sm font-semibold text-[var(--tx)]">
+                    {headerProjectName ||
+                      (windowScoped && i18n.t("mobile.status.windowLabel", { pid: session.pid }))}
+                  </span>
+                  <span className="block truncate text-xs text-[var(--mut)]">
+                    {i18n.t(TOOL_LABEL_KEYS[session.agentType])}
+                    {windowStatusUnknown ? ` · ${i18n.t("mobile.status.windowUnknown")}` : ""}
+                    {session.title ? ` · ${session.title}` : ""}
+                  </span>
                 </span>
-                <span className="block truncate text-xs text-[var(--mut)]">
-                  {i18n.t(TOOL_LABEL_KEYS[session.agentType])}
-                  {session.title ? ` · ${session.title}` : ""}
-                </span>
-              </span>
-            </>
-          ) : (
-            <span className="min-w-0 flex-1" />
-          )}
-          {/* 状态点（与看板卡片同语义：waiting 附加呼吸动画） */}
-          <span
-            className={`inline-block h-2.5 w-2.5 shrink-0 rounded-full ${STATUS_DOT_COLOR[session.status]} ${
-              session.status === "waiting" ? "animate-pulse" : ""
-            }`}
-          />
-          {/* 独立渲染路径（无工作区顶栏）保留过程一键折叠；工作区外壳由 App 顶栏
+              </>
+            ) : (
+              <span className="min-w-0 flex-1" />
+            )}
+            {/* 状态点（与看板卡片同语义：waiting 附加呼吸动画） */}
+            <span
+              className={`inline-block h-2.5 w-2.5 shrink-0 rounded-full ${windowStatusUnknown ? "bg-[var(--mut)]" : STATUS_DOT_COLOR[headerStatus]} ${
+                headerStatus === "waiting" ? "animate-pulse" : ""
+              }`}
+            />
+            {/* 独立渲染路径（无工作区顶栏）保留过程一键折叠；工作区外壳由 App 顶栏
             process-toggle 承担唯一入口（C11：不重复挂第二份过程开关）。 */}
-          {toggleableMessages.length > 0 && (
+            {!codexProjectionActive &&
+              (nativeConversation ? processAvailable : toggleableMessages.length > 0) && (
+                <button
+                  type="button"
+                  data-testid="process-collapse-toggle"
+                  aria-label={i18n.t(
+                    allProcessCollapsed
+                      ? "mobile.bookmark.processExpandAria"
+                      : "mobile.bookmark.processCollapseAria"
+                  )}
+                  aria-pressed={!allProcessCollapsed}
+                  title={i18n.t(
+                    allProcessCollapsed
+                      ? "mobile.bookmark.processExpandTitle"
+                      : "mobile.bookmark.processCollapseTitle"
+                  )}
+                  onClick={
+                    nativeConversation
+                      ? nativeProcessToggle?.onToggle
+                      : allProcessCollapsed
+                        ? expandAll
+                        : collapseAll
+                  }
+                  className="shrink-0 rounded-full p-1 text-[var(--mut)] hover:bg-[var(--cb)] dark:hover:bg-[var(--btnp)]"
+                >
+                  {allProcessCollapsed ? <UnfoldVertical size={16} /> : <FoldVertical size={16} />}
+                </button>
+              )}
+            {/* 文件面板入口（M3+；ZCode 式排版，2026-09-16 用户裁决）：页头恒可见
+            （不依赖预览是否打开）；开启态高亮 + tooltip 随状态切换 + 再点收回 */}
             <button
               type="button"
-              data-testid="process-collapse-toggle"
-              aria-label={i18n.t(
-                allProcessCollapsed
-                  ? "mobile.bookmark.processExpandAria"
-                  : "mobile.bookmark.processCollapseAria"
-              )}
-              aria-pressed={!allProcessCollapsed}
+              data-testid="file-panel-button"
+              aria-label={i18n.t("mobile.detail.filePanel")}
+              aria-pressed={panelOpen}
               title={i18n.t(
-                allProcessCollapsed
-                  ? "mobile.bookmark.processExpandTitle"
-                  : "mobile.bookmark.processCollapseTitle"
+                panelOpen ? "mobile.detail.collapseFilePanel" : "mobile.detail.openFilePanel"
               )}
-              onClick={allProcessCollapsed ? expandAll : collapseAll}
+              onClick={togglePanel}
+              className={`shrink-0 rounded-full p-1 ${
+                panelOpen
+                  ? "bg-[var(--cb)] text-[var(--tx)]"
+                  : "text-[var(--mut)] hover:bg-[var(--cb)] dark:hover:bg-[var(--btnp)]"
+              }`}
+            >
+              <PanelLeft size={16} />
+            </button>
+            {/* 字号只归远程设置（UI-3）：独立渲染分支也不挂第二套字号入口。 */}
+            {/* 布局切换器唯一实例已上收顶栏 sheet bar（T1 审查 S5 裁决：预览区 sheet 化后
+            顶栏持有唯一切换器/关闭钮，预览页头不再各自挂载） */}
+            <button
+              type="button"
+              data-testid="detail-refresh"
+              aria-label={i18n.t("mobile.detail.refresh")}
+              onClick={manualRefresh}
               className="shrink-0 rounded-full p-1 text-[var(--mut)] hover:bg-[var(--cb)] dark:hover:bg-[var(--btnp)]"
             >
-              {allProcessCollapsed ? <UnfoldVertical size={16} /> : <FoldVertical size={16} />}
+              <RotateCw size={15} />
             </button>
-          )}
-          {/* 文件面板入口（M3+；ZCode 式排版，2026-09-16 用户裁决）：页头恒可见
-            （不依赖预览是否打开）；开启态高亮 + tooltip 随状态切换 + 再点收回 */}
-          <button
-            type="button"
-            data-testid="file-panel-button"
-            aria-label={i18n.t("mobile.detail.filePanel")}
-            aria-pressed={panelOpen}
-            title={i18n.t(
-              panelOpen ? "mobile.detail.collapseFilePanel" : "mobile.detail.openFilePanel"
-            )}
-            onClick={togglePanel}
-            className={`shrink-0 rounded-full p-1 ${
-              panelOpen
-                ? "bg-[var(--cb)] text-[var(--tx)]"
-                : "text-[var(--mut)] hover:bg-[var(--cb)] dark:hover:bg-[var(--btnp)]"
-            }`}
-          >
-            <PanelLeft size={16} />
-          </button>
-          {/* 字号只归远程设置（UI-3）：独立渲染分支也不挂第二套字号入口。 */}
-          {/* 布局切换器唯一实例已上收顶栏 sheet bar（T1 审查 S5 裁决：预览区 sheet 化后
-            顶栏持有唯一切换器/关闭钮，预览页头不再各自挂载） */}
-          <button
-            type="button"
-            data-testid="detail-refresh"
-            aria-label={i18n.t("mobile.detail.refresh")}
-            onClick={manualRefresh}
-            className="shrink-0 rounded-full p-1 text-[var(--mut)] hover:bg-[var(--cb)] dark:hover:bg-[var(--btnp)]"
-          >
-            <RotateCw size={15} />
-          </button>
-        </header>
-      )}
+          </header>
+        )}
 
-      {presentation !== undefined ? (
-        /* ===== T06 工作区外壳：乙/丙两栏由 App 决定可见性与排列 =====
+        {presentation !== undefined ? (
+          /* ===== T06 工作区外壳：乙/丙两栏由 App 决定可见性与排列 =====
            - 乙子树始终挂载（hidden 只切可见性），布局切换不丢滚动/草稿；
            - 丙子树在预览打开时始终挂载（隐藏时仍是同一 FilePreview 实例，
              再显示恢复原文件/子代理与内部阅读位置）；
            - 全屏阅读不另建 React 子树：丙栏自身改为 fixed 覆盖工作区（顶部留出
              工作区顶栏，布局控件始终可达），因此不会重建阅读内容。 */
-        <div
-          ref={splitRef}
-          data-testid="workspace-panes"
-          data-arrangement="side"
-          className="flex min-h-0 flex-1 flex-row"
-        >
           <div
-            data-testid="pane-conversation"
-            hidden={!presentation.conversation}
-            className="surface-conversation flex min-h-0 min-w-0 flex-1 flex-col"
+            ref={splitRef}
+            data-testid="workspace-panes"
+            data-arrangement="side"
+            className="flex min-h-0 flex-1 flex-row"
           >
-            {conversationContent}
+            <div
+              data-testid="pane-conversation"
+              hidden={!presentation.conversation}
+              className="surface-conversation flex min-h-0 min-w-0 flex-1 flex-col"
+            >
+              {conversationContent}
+            </div>
+            {shellBoth && (
+              <SplitHandle
+                orientation="horizontal"
+                ratio={fileRatio}
+                onRatioChange={setFileRatio}
+                containerRef={splitRef}
+              />
+            )}
+            <div
+              data-testid="pane-detail"
+              hidden={!presentation.detail}
+              className={`surface-detail flex min-h-0 min-w-0 flex-col overflow-hidden ${
+                shellBoth ? "shrink-0" : "flex-1"
+              }`}
+              style={shellBoth ? { width: `${fileRatio * 100}%` } : undefined}
+            >
+              {detailShell}
+            </div>
           </div>
-          {shellBoth && (
-            <SplitHandle
-              orientation="horizontal"
-              ratio={fileRatio}
-              onRatioChange={setFileRatio}
-              containerRef={splitRef}
-            />
-          )}
+        ) : preview?.mode === "split" || preview?.mode === "split-h" ? (
           <div
-            data-testid="pane-detail"
-            hidden={!presentation.detail}
-            className={`surface-detail flex min-h-0 min-w-0 flex-col overflow-hidden ${
-              shellBoth ? "shrink-0" : "flex-1"
-            }`}
-            style={shellBoth ? { width: `${fileRatio * 100}%` } : undefined}
+            ref={splitRef}
+            data-testid="split-container"
+            data-split={preview.mode}
+            className={`flex min-h-0 flex-1 ${preview.mode === "split-h" ? "flex-row" : "flex-col"}`}
           >
-            {detailShell}
-          </div>
-        </div>
-      ) : preview?.mode === "split" || preview?.mode === "split-h" ? (
-        <div
-          ref={splitRef}
-          data-testid="split-container"
-          data-split={preview.mode}
-          className={`flex min-h-0 flex-1 ${preview.mode === "split-h" ? "flex-row" : "flex-col"}`}
-        >
-          {/* 对话列：分屏 = 对话列 + 文件列的并列布局，**对话列须保有完整对话能力**
+            {/* 对话列：分屏 = 对话列 + 文件列的并列布局，**对话列须保有完整对话能力**
               （2026-09-19 用户裁决）——审批红卡与发送输入框在本分支同样挂载。
               原实现把两者排除在分屏外（仅正文视图挂载），致分屏看文件时无法发消息、
               看不到待审批红卡；该行为无设计依据、系实现越权，已修。
@@ -4188,46 +4816,49 @@ export default function SessionDetail({
               （输入框贴底，竖屏顺手）；用 CSS order 视觉换位而非调 DOM 顺序——
               DOM/a11y 顺序与 split-h 保持一致（对话优先）。minHeight = 对话列
               最小高度保护（防 composer 压没消息区），与文件栏 maxHeight 同源常量 */}
-          <div
-            className={`flex min-h-0 min-w-0 flex-1 flex-col ${
-              preview.mode === "split" ? "order-3" : ""
-            }`}
-            style={preview.mode === "split" ? { minHeight: SPLIT_CONVERSATION_MIN_PX } : undefined}
-          >
-            {conversationContent}
+            <div
+              className={`flex min-h-0 min-w-0 flex-1 flex-col ${
+                preview.mode === "split" ? "order-3" : ""
+              }`}
+              style={
+                preview.mode === "split" ? { minHeight: SPLIT_CONVERSATION_MIN_PX } : undefined
+              }
+            >
+              {conversationContent}
+            </div>
+            <SplitHandle
+              orientation={preview.mode === "split-h" ? "horizontal" : "vertical"}
+              ratio={fileRatio}
+              onRatioChange={setFileRatio}
+              containerRef={splitRef}
+              ratioPane={preview.mode === "split" ? "before" : "after"}
+              className={preview.mode === "split" ? "order-2" : ""}
+            />
+            <div
+              data-testid="split-file-pane"
+              className={`shrink-0 overflow-hidden ${preview.mode === "split" ? "order-1" : ""}`}
+              style={
+                preview.mode === "split-h"
+                  ? { width: `${fileRatio * 100}%` }
+                  : {
+                      height: `${fileRatio * 100}%`,
+                      maxHeight: `calc(100% - ${SPLIT_CONVERSATION_MIN_PX}px)`,
+                    }
+              }
+            >
+              {detailShell}
+            </div>
           </div>
-          <SplitHandle
-            orientation={preview.mode === "split-h" ? "horizontal" : "vertical"}
-            ratio={fileRatio}
-            onRatioChange={setFileRatio}
-            containerRef={splitRef}
-            ratioPane={preview.mode === "split" ? "before" : "after"}
-            className={preview.mode === "split" ? "order-2" : ""}
-          />
-          <div
-            data-testid="split-file-pane"
-            className={`shrink-0 overflow-hidden ${preview.mode === "split" ? "order-1" : ""}`}
-            style={
-              preview.mode === "split-h"
-                ? { width: `${fileRatio * 100}%` }
-                : {
-                    height: `${fileRatio * 100}%`,
-                    maxHeight: `calc(100% - ${SPLIT_CONVERSATION_MIN_PX}px)`,
-                  }
-            }
-          >
-            {detailShell}
-          </div>
-        </div>
-      ) : (
-        <div className="flex min-h-0 flex-1 flex-col">{conversationContent}</div>
-      )}
+        ) : (
+          <div className="flex min-h-0 flex-1 flex-col">{conversationContent}</div>
+        )}
 
-      {/* legacy fullscreen = 全屏浮层（覆盖对话，关闭回到原位——sheet 状态由本组件
+        {/* legacy fullscreen = 全屏浮层（覆盖对话，关闭回到原位——sheet 状态由本组件
           持有）。T06 外壳模式由 pane-detail 的 fixed 样式承担，不重复挂载 */}
-      {presentation === undefined && preview?.mode === "fullscreen" && (
-        <div className="fixed inset-0 z-50 flex flex-col bg-[var(--cbg)]">{detailShell}</div>
-      )}
-    </div>
+        {presentation === undefined && preview?.mode === "fullscreen" && (
+          <div className="fixed inset-0 z-50 flex flex-col bg-[var(--cbg)]">{detailShell}</div>
+        )}
+      </div>
+    </OpenCodeWindowDetachedContext.Provider>
   );
 }

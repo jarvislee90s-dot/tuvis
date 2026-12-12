@@ -1,5 +1,13 @@
 import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+import {
+  DEFAULT_TEST_HOST_ID,
+  installConfirmedTarget,
+  resetConfirmedTarget,
+} from "./support/confirmedTarget";
+beforeEach(() => installConfirmedTarget());
+afterEach(() => resetConfirmedTarget());
+
 import ApproveCard from "@/mobile/ApproveCard";
 import type { ApproveOptionsView } from "@/mobile/api";
 
@@ -125,14 +133,14 @@ describe("ApproveCard：红卡审批选项卡（M8 Task 12）", () => {
     installFetch();
     routes.approveStatus = 409;
     routes.approveBody = { error: "macos_interaction_read_only", reason: "请在终端人工核对" };
-    render(<ApproveCard session={{ id: "sess-old" }} />);
+    render(<ApproveCard session={{ agentType: "claude", id: "sess-old" }} />);
     fireEvent.click(await screen.findByTestId("approve-option-approve"));
     expect((await screen.findByTestId("approve-error")).textContent).toContain("请在终端人工核对");
   });
   it("只读审批显示选项但不允许发键", async () => {
     installFetch();
     routes.options = { ...approveOptions(), writeSupported: false } as ApproveOptionsView;
-    render(<ApproveCard session={{ id: "sess-readonly" }} />);
+    render(<ApproveCard session={{ agentType: "claude", id: "sess-readonly" }} />);
     const option = await screen.findByTestId("approve-option-approve");
     expect((option as HTMLButtonElement).disabled).toBe(true);
     expect(screen.getByTestId("approve-readonly-hint")).toBeTruthy();
@@ -142,7 +150,7 @@ describe("ApproveCard：红卡审批选项卡（M8 Task 12）", () => {
   it("available=true：「允许」「拒绝」按钮按 label 渲染（载荷无 key 字段，组件只消费 id/label）", async () => {
     installFetch();
     routes.options = approveOptions();
-    const { container } = render(<ApproveCard session={{ id: "sess-1" }} />);
+    const { container } = render(<ApproveCard session={{ agentType: "claude", id: "sess-1" }} />);
     expect(await screen.findByTestId("approve-option-approve")).toBeTruthy();
     expect(screen.getByTestId("approve-option-approve").textContent).toContain("允许");
     expect(screen.getByTestId("approve-option-reject").textContent).toContain("拒绝");
@@ -157,13 +165,15 @@ describe("ApproveCard：红卡审批选项卡（M8 Task 12）", () => {
     installFetch();
     routes.options = approveOptions();
     routes.approve = { status: "key_sent" };
-    render(<ApproveCard session={{ id: "sess-1" }} />);
+    render(<ApproveCard session={{ agentType: "claude", id: "sess-1" }} />);
     fireEvent.click(await screen.findByTestId("approve-option-approve"));
     expect(await screen.findByTestId("approve-sent").then((el) => el.textContent)).toBe(
       "已发送按键"
     );
     expect(approveCalls()).toHaveLength(1);
     expect(JSON.parse(String((approveCalls()[0][1] as RequestInit).body))).toEqual({
+      expectedHostId: DEFAULT_TEST_HOST_ID,
+      agentType: "claude",
       sessionId: "sess-1",
       optionId: "approve",
     });
@@ -175,7 +185,7 @@ describe("ApproveCard：红卡审批选项卡（M8 Task 12）", () => {
   it("available=false：组件不渲染（container empty，卡自身自隐）", async () => {
     installFetch();
     routes.options = approveOptions({ available: false, options: [] });
-    const { container } = render(<ApproveCard session={{ id: "sess-1" }} />);
+    const { container } = render(<ApproveCard session={{ agentType: "claude", id: "sess-1" }} />);
     await flushAsync(); // 选项落地（available=false）后依旧不渲染
     expect(container.firstElementChild).toBeNull();
   });
@@ -183,7 +193,7 @@ describe("ApproveCard：红卡审批选项卡（M8 Task 12）", () => {
   it("drift=true：提示条「映射待实测确认，若提示不符请用普通发送」出现", async () => {
     installFetch();
     routes.options = approveOptions({ drift: true, currentVersion: "claude 2.0.0" });
-    render(<ApproveCard session={{ id: "sess-1" }} />);
+    render(<ApproveCard session={{ agentType: "claude", id: "sess-1" }} />);
     expect(await screen.findByTestId("approve-drift").then((el) => el.textContent)).toContain(
       "映射待实测确认，若提示不符请用普通发送"
     );
@@ -193,7 +203,7 @@ describe("ApproveCard：红卡审批选项卡（M8 Task 12）", () => {
     installFetch();
     routes.options = approveOptions();
     routes.approve = { status: "failed", error: "该会话投递进行中，请稍后重试" };
-    render(<ApproveCard session={{ id: "sess-1" }} />);
+    render(<ApproveCard session={{ agentType: "claude", id: "sess-1" }} />);
     fireEvent.click(await screen.findByTestId("approve-option-approve"));
     expect(await screen.findByTestId("approve-error").then((el) => el.textContent)).toContain(
       "该会话投递进行中，请稍后重试"
@@ -213,7 +223,7 @@ describe("ApproveCard：红卡审批选项卡（M8 Task 12）", () => {
     routes.options = approveOptions();
     routes.approveStatus = 409;
     routes.approveBody = { error: "not_waiting" };
-    render(<ApproveCard session={{ id: "sess-1" }} />);
+    render(<ApproveCard session={{ agentType: "claude", id: "sess-1" }} />);
     fireEvent.click(await screen.findByTestId("approve-option-approve"));
     expect(await screen.findByTestId("approve-error").then((el) => el.textContent)).toContain(
       "会话不在等待状态"
@@ -226,7 +236,7 @@ describe("ApproveCard：红卡审批选项卡（M8 Task 12）", () => {
     routes.options = approveOptions();
     routes.approveStatus = 404;
     routes.approveBody = { error: "no_mapping" };
-    render(<ApproveCard session={{ id: "sess-1" }} />);
+    render(<ApproveCard session={{ agentType: "claude", id: "sess-1" }} />);
     fireEvent.click(await screen.findByTestId("approve-option-approve"));
     expect(await screen.findByTestId("approve-error").then((el) => el.textContent)).toContain(
       "该工具暂不支持审批应答，请用普通发送"
@@ -243,7 +253,7 @@ describe("ApproveCard：M9R 严格档与补锁", () => {
       available: false,
       reason: "键位待实测确认，请用普通发送",
     });
-    render(<ApproveCard session={{ id: "sess-1" }} />);
+    render(<ApproveCard session={{ agentType: "claude", id: "sess-1" }} />);
     // 提示条在场：后端中文 reason 原文内联展示
     expect(await screen.findByTestId("approve-hint").then((el) => el.textContent)).toBe(
       "键位待实测确认，请用普通发送"
@@ -259,7 +269,7 @@ describe("ApproveCard：M9R 严格档与补锁", () => {
     routes.options = approveOptions();
     routes.approveStatus = 404;
     routes.approveBody = { error: "no_session" };
-    render(<ApproveCard session={{ id: "sess-1" }} />);
+    render(<ApproveCard session={{ agentType: "claude", id: "sess-1" }} />);
     fireEvent.click(await screen.findByTestId("approve-option-approve"));
     expect(await screen.findByTestId("approve-error").then((el) => el.textContent)).toContain(
       "会话已结束"
@@ -280,7 +290,7 @@ describe("ApproveCard：N 选项对话框模式（T5）", () => {
         { id: "dialog:3", label: "Tell Claude what to do differently" },
       ],
     });
-    render(<ApproveCard session={{ id: "sess-dlg" }} />);
+    render(<ApproveCard session={{ agentType: "claude", id: "sess-dlg" }} />);
     // 卡在场 + 对话框模式标记 + 说明行
     const card = await screen.findByTestId("approve-card");
     expect(card.getAttribute("data-mode")).toBe("dialog");
@@ -299,7 +309,12 @@ describe("ApproveCard：N 选项对话框模式（T5）", () => {
     await flushAsync();
     expect(approveCalls()).toHaveLength(1);
     const body = JSON.parse(String((approveCalls()[0][1] as RequestInit).body));
-    expect(body).toEqual({ sessionId: "sess-dlg", optionId: "dialog:3" });
+    expect(body).toEqual({
+      expectedHostId: DEFAULT_TEST_HOST_ID,
+      agentType: "claude",
+      sessionId: "sess-dlg",
+      optionId: "dialog:3",
+    });
     expect(await screen.findByTestId("approve-sent")).toBeTruthy();
   });
 
@@ -312,11 +327,13 @@ describe("ApproveCard：N 选项对话框模式（T5）", () => {
       }),
       dialogToken: "dialog-token-123",
     } as ApproveOptionsView & { dialogToken: string };
-    render(<ApproveCard session={{ id: "sess-token" }} />);
+    render(<ApproveCard session={{ agentType: "claude", id: "sess-token" }} />);
     fireEvent.click(await screen.findByTestId("approve-option-dialog:1"));
     await screen.findByTestId("approve-sent");
     expect(approveCalls()).toHaveLength(1);
     expect(JSON.parse(String((approveCalls()[0][1] as RequestInit).body))).toEqual({
+      expectedHostId: DEFAULT_TEST_HOST_ID,
+      agentType: "claude",
       sessionId: "sess-token",
       optionId: "dialog:1",
       dialogToken: "dialog-token-123",
@@ -334,7 +351,7 @@ describe("ApproveCard：N 选项对话框模式（T5）", () => {
     } as ApproveOptionsView & { dialogToken: string };
     routes.approveStatus = 409;
     routes.approveBody = { error: "dialog_changed", reason: "终端对话框已变化，请重新核对" };
-    render(<ApproveCard session={{ id: "sess-changed" }} />);
+    render(<ApproveCard session={{ agentType: "claude", id: "sess-changed" }} />);
     fireEvent.click(await screen.findByTestId("approve-option-dialog:1"));
     expect((await screen.findByTestId("approve-error")).textContent).toContain(
       "终端对话框已变化，请重新核对"
@@ -352,12 +369,14 @@ describe("ApproveCard：N 选项对话框模式（T5）", () => {
     });
     routes.approveStatus = 409;
     routes.approveBody = { error: "dialog_changed", reason: "终端对话框已变化，请重新核对" };
-    render(<ApproveCard session={{ id: "sess-macos-changed" }} />);
+    render(<ApproveCard session={{ agentType: "claude", id: "sess-macos-changed" }} />);
 
     fireEvent.click(await screen.findByTestId("approve-option-dialog:1"));
     await screen.findByTestId("approve-error");
     expect(approveCalls()).toHaveLength(1);
     expect(JSON.parse(String((approveCalls()[0][1] as RequestInit).body))).toEqual({
+      expectedHostId: DEFAULT_TEST_HOST_ID,
+      agentType: "claude",
       sessionId: "sess-macos-changed",
       optionId: "dialog:1",
       dialogToken: "macos-old-token",
@@ -388,6 +407,8 @@ describe("ApproveCard：N 选项对话框模式（T5）", () => {
     await screen.findByTestId("approve-sent");
     expect(approveCalls()).toHaveLength(2);
     expect(JSON.parse(String((approveCalls()[1][1] as RequestInit).body))).toEqual({
+      expectedHostId: DEFAULT_TEST_HOST_ID,
+      agentType: "claude",
       sessionId: "sess-macos-changed",
       optionId: "dialog:2",
       dialogToken: "macos-new-token",
@@ -397,7 +418,7 @@ describe("ApproveCard：N 选项对话框模式（T5）", () => {
   it("dialog 缺省：维持二元渲染（前向兼容旧后端）", async () => {
     installFetch();
     routes.options = approveOptions(); // 无 dialog 字段
-    render(<ApproveCard session={{ id: "sess-bin" }} />);
+    render(<ApproveCard session={{ agentType: "claude", id: "sess-bin" }} />);
     expect((await screen.findByTestId("approve-card")).getAttribute("data-mode")).toBe("binary");
     expect(screen.getByTestId("approve-card").textContent).toContain("等待批准");
     expect(screen.queryByTestId("approve-dialog-label")).toBeNull();
@@ -427,7 +448,7 @@ describe("ApproveCard：dialogToken 投递不确定（断网/回包不可解析�
       installFetch();
       routes.options = dialogTokenOptions("token-net-drop");
       routes.approveNetworkError = true;
-      render(<ApproveCard session={{ id: "sess-net-drop" }} />);
+      render(<ApproveCard session={{ agentType: "claude", id: "sess-net-drop" }} />);
 
       fireEvent.click(await screen.findByTestId("approve-option-dialog:1"));
       // 请求已离机（恰一次）但回执丢失：不显示已发送，给出核对入口
@@ -460,7 +481,7 @@ describe("ApproveCard：dialogToken 投递不确定（断网/回包不可解析�
     installFetch();
     routes.options = dialogTokenOptions("token-bad-body");
     routes.approveUnparseable = true;
-    render(<ApproveCard session={{ id: "sess-bad-body" }} />);
+    render(<ApproveCard session={{ agentType: "claude", id: "sess-bad-body" }} />);
 
     fireEvent.click(await screen.findByTestId("approve-option-dialog:1"));
     expect(await screen.findByTestId("approve-degraded-check")).toBeTruthy();
@@ -479,7 +500,7 @@ describe("ApproveCard：dialogToken 投递不确定（断网/回包不可解析�
     routes.options = dialogTokenOptions("token-zero-delivery");
     routes.approveStatus = 409;
     routes.approveBody = { error: "not_waiting" };
-    render(<ApproveCard session={{ id: "sess-zero-delivery" }} />);
+    render(<ApproveCard session={{ agentType: "claude", id: "sess-zero-delivery" }} />);
 
     fireEvent.click(await screen.findByTestId("approve-option-dialog:1"));
     expect(await screen.findByTestId("approve-error").then((el) => el.textContent)).toContain(
@@ -503,7 +524,7 @@ describe("ApproveCard：dialogToken 投递不确定（断网/回包不可解析�
       status: "failed",
       error: "RAPI_APPROVAL_CHANGED: 审批对话框已变化，请在终端核对 (sent keys: 1)",
     };
-    render(<ApproveCard session={{ id: "sess-token-consumed" }} />);
+    render(<ApproveCard session={{ agentType: "claude", id: "sess-token-consumed" }} />);
 
     fireEvent.click(await screen.findByTestId("approve-option-dialog:1"));
     expect(await screen.findByTestId("approve-error")).toBeTruthy();
@@ -549,7 +570,7 @@ describe("ApproveCard：审批点 plan 聚合（T8）", () => {
       ],
       plan: { content: "# 实施计划\n\n- 第一步\n- 第二步", isFile: false },
     });
-    render(<ApproveCard session={{ id: "sess-plan" }} />);
+    render(<ApproveCard session={{ agentType: "claude", id: "sess-plan" }} />);
     const planBox = await screen.findByTestId("approve-plan");
     expect(planBox.getAttribute("data-plan-file")).toBe("false");
     // markdown 结构化渲染（# → H1，- → LI）
@@ -564,7 +585,7 @@ describe("ApproveCard：审批点 plan 聚合（T8）", () => {
     routes.options = approveOptions({
       plan: { content: "/w/.kimi-code/sessions/x/agents/main/plans/p.md", isFile: true },
     });
-    render(<ApproveCard session={{ id: "sess-pf" }} />);
+    render(<ApproveCard session={{ agentType: "claude", id: "sess-pf" }} />);
     const planBox = await screen.findByTestId("approve-plan");
     expect(planBox.getAttribute("data-plan-file")).toBe("true");
     expect(planBox.textContent).toContain("计划文件");
@@ -574,7 +595,7 @@ describe("ApproveCard：审批点 plan 聚合（T8）", () => {
   it("plan 为 null/缺省：不渲染计划主体（降级——只渲染选项，不阻塞审批）", async () => {
     installFetch();
     routes.options = approveOptions(); // 无 plan 字段
-    render(<ApproveCard session={{ id: "sess-noplan" }} />);
+    render(<ApproveCard session={{ agentType: "claude", id: "sess-noplan" }} />);
     await screen.findByTestId("approve-option-approve");
     expect(screen.queryByTestId("approve-plan")).toBeNull();
   });
@@ -587,7 +608,7 @@ describe("ApproveCard：降级警示脚注（R1-3）", () => {
     routes.options = approveOptions({
       degradedHint: "未读到终端对话框选项——终端可能正显示多选项，二元键可能错位，建议到终端确认",
     });
-    render(<ApproveCard session={{ id: "sess-deg" }} />);
+    render(<ApproveCard session={{ agentType: "claude", id: "sess-deg" }} />);
     const hint = await screen.findByTestId("approve-degraded-hint");
     expect(hint.textContent).toContain("未读到终端对话框选项");
     expect(hint.textContent).toContain("建议到终端确认");
@@ -605,7 +626,7 @@ describe("ApproveCard：降级警示脚注（R1-3）", () => {
   it("degradedHint=null/缺省：不渲染脚注（未降级零变化）", async () => {
     installFetch();
     routes.options = approveOptions({ degradedHint: null });
-    render(<ApproveCard session={{ id: "sess-nodeg" }} />);
+    render(<ApproveCard session={{ agentType: "claude", id: "sess-nodeg" }} />);
     await screen.findByTestId("approve-option-approve");
     expect(screen.queryByTestId("approve-degraded-hint")).toBeNull();
   });
@@ -633,7 +654,7 @@ describe("ApproveCard：降级警示脚注（R1-3）", () => {
           return optionsGets === 1 ? degraded : recovered;
         },
       });
-      render(<ApproveCard session={{ id: "sess-deg-retry" }} />);
+      render(<ApproveCard session={{ agentType: "claude", id: "sess-deg-retry" }} />);
       const allow = await screen.findByTestId("approve-option-approve");
       expect((allow as HTMLButtonElement).disabled).toBe(true);
 
@@ -655,7 +676,7 @@ describe("ApproveCard：降级警示脚注（R1-3）", () => {
       routes.options = approveOptions({
         degradedHint: "未读到终端对话框选项——终端可能正显示多选项，二元键可能错位，建议到终端确认",
       });
-      render(<ApproveCard session={{ id: "sess-deg-still" }} />);
+      render(<ApproveCard session={{ agentType: "claude", id: "sess-deg-still" }} />);
       const allow = await screen.findByTestId("approve-option-approve");
       expect((allow as HTMLButtonElement).disabled).toBe(true);
       await vi.advanceTimersByTimeAsync(2600);
@@ -679,7 +700,7 @@ describe("ApproveCard：降级警示脚注（R1-3）", () => {
         { id: "dialog:2", label: "No" },
       ],
     });
-    render(<ApproveCard session={{ id: "sess-ok" }} />);
+    render(<ApproveCard session={{ agentType: "claude", id: "sess-ok" }} />);
     await screen.findByTestId("approve-option-dialog:1");
     expect(screen.queryByTestId("approve-degraded-hint")).toBeNull();
   });
@@ -701,7 +722,7 @@ describe("ApproveCard：计划待确认条（丁T2）", () => {
   it("planPending=true + 零选项：渲染计划待确认条 +「检查终端对话框」按钮，不出任何键位按钮", async () => {
     installFetch();
     routes.options = planPendingOptions();
-    render(<ApproveCard session={{ id: "sess-pp" }} />);
+    render(<ApproveCard session={{ agentType: "claude", id: "sess-pp" }} />);
     const bar = await screen.findByTestId("approve-plan-pending");
     expect(bar.textContent).toContain("终端正在等待这个计划的确认");
     // 卡标题（红卡语义：这是审批卡，不是普通消息）
@@ -718,7 +739,7 @@ describe("ApproveCard：计划待确认条（丁T2）", () => {
   it("点「检查终端对话框」：重拉一次选项端点；未命中时给降级提示（不假装成功）", async () => {
     installFetch();
     routes.options = planPendingOptions();
-    render(<ApproveCard session={{ id: "sess-pp2" }} />);
+    render(<ApproveCard session={{ agentType: "claude", id: "sess-pp2" }} />);
     await screen.findByTestId("approve-plan-pending");
     // 检查前无未命中提示（用户还没点过——提示只在点过之后出现）
     expect(screen.queryByTestId("approve-plan-check-miss")).toBeNull();
@@ -743,7 +764,7 @@ describe("ApproveCard：计划待确认条（丁T2）", () => {
   it("检查后屏读命中（dialog 选项）：切到 N 选项编号按钮组，待确认条消失", async () => {
     installFetch();
     routes.options = planPendingOptions();
-    render(<ApproveCard session={{ id: "sess-pp3" }} />);
+    render(<ApproveCard session={{ agentType: "claude", id: "sess-pp3" }} />);
     await screen.findByTestId("approve-plan-pending");
     // 第二次拉取（点检查后）返回屏读选项
     routes.options = approveOptions({
@@ -762,6 +783,8 @@ describe("ApproveCard：计划待确认条（丁T2）", () => {
     fireEvent.click(opt);
     await flushAsync();
     expect(JSON.parse(String((approveCalls()[0][1] as RequestInit).body))).toEqual({
+      expectedHostId: DEFAULT_TEST_HOST_ID,
+      agentType: "claude",
       sessionId: "sess-pp3",
       optionId: "dialog:1",
     });
@@ -770,7 +793,7 @@ describe("ApproveCard：计划待确认条（丁T2）", () => {
   it("planPending 缺省/ false：不渲染待确认条（前向兼容旧后端 + 普通审批零变化）", async () => {
     installFetch();
     routes.options = approveOptions();
-    render(<ApproveCard session={{ id: "sess-pp0" }} />);
+    render(<ApproveCard session={{ agentType: "claude", id: "sess-pp0" }} />);
     await screen.findByTestId("approve-option-approve");
     expect(screen.queryByTestId("approve-plan-pending")).toBeNull();
   });
@@ -781,7 +804,7 @@ describe("ApproveCard：计划待确认条（丁T2）", () => {
       dialog: true,
       options: [{ id: "dialog:1", label: "Approve" }],
     });
-    render(<ApproveCard session={{ id: "sess-pp4" }} />);
+    render(<ApproveCard session={{ agentType: "claude", id: "sess-pp4" }} />);
     await screen.findByTestId("approve-option-dialog:1");
     expect(screen.queryByTestId("approve-plan-pending")).toBeNull();
   });
@@ -796,7 +819,7 @@ describe("ApproveCard：F3-4 kimi 审批卡不带 plan 正文", () => {
       options: [{ id: "dialog:1", label: "Approve" }],
       plan: null,
     });
-    render(<ApproveCard session={{ id: "sess-kimi-noplan" }} />);
+    render(<ApproveCard session={{ agentType: "claude", id: "sess-kimi-noplan" }} />);
     await screen.findByTestId("approve-option-dialog:1");
     expect(screen.queryByTestId("approve-plan")).toBeNull();
     expect(screen.queryByTestId("approve-plan-file")).toBeNull();
@@ -810,7 +833,7 @@ describe("ApproveCard：F3-4 kimi 审批卡不带 plan 正文", () => {
       planPending: true,
       plan: null,
     });
-    render(<ApproveCard session={{ id: "sess-kimi-pp" }} />);
+    render(<ApproveCard session={{ agentType: "claude", id: "sess-kimi-pp" }} />);
     expect(await screen.findByTestId("approve-plan-pending")).toBeTruthy();
     expect(screen.getByTestId("approve-plan-check")).toBeTruthy();
     expect(screen.queryByTestId("approve-plan")).toBeNull();
@@ -821,7 +844,7 @@ describe("ApproveCard：F3-4 kimi 审批卡不带 plan 正文", () => {
     routes.options = approveOptions({
       plan: { content: "# 计划正文", isFile: false },
     });
-    render(<ApproveCard session={{ id: "sess-claude-plan" }} />);
+    render(<ApproveCard session={{ agentType: "claude", id: "sess-claude-plan" }} />);
     expect((await screen.findByTestId("approve-plan")).textContent).toContain("计划正文");
   });
 });
@@ -834,7 +857,7 @@ describe("ApproveCard：裁12 计划正文折叠", () => {
   it("长内容默认折叠：data-collapsed=true + 渲染「展开全文」按钮", async () => {
     installFetch();
     routes.options = approveOptions({ plan: { content: longPlan, isFile: false } });
-    render(<ApproveCard session={{ id: "sess-e2-fold" }} />);
+    render(<ApproveCard session={{ agentType: "claude", id: "sess-e2-fold" }} />);
     const body = await screen.findByTestId("approve-plan");
     expect(body.getAttribute("data-collapsed")).toBe("true");
     expect(body.className).toContain("max-h-24");
@@ -845,7 +868,7 @@ describe("ApproveCard：裁12 计划正文折叠", () => {
   it("点开切换：展开后 data-collapsed=false + max-h-64 内滚 + 按钮变「收起计划」", async () => {
     installFetch();
     routes.options = approveOptions({ plan: { content: longPlan, isFile: false } });
-    render(<ApproveCard session={{ id: "sess-e2-open" }} />);
+    render(<ApproveCard session={{ agentType: "claude", id: "sess-e2-open" }} />);
     await screen.findByTestId("approve-plan");
     await act(async () => {
       fireEvent.click(screen.getByTestId("approve-plan-toggle"));
@@ -859,7 +882,7 @@ describe("ApproveCard：裁12 计划正文折叠", () => {
   it("短内容不折叠：无按钮、data-collapsed=false（完整渲染）", async () => {
     installFetch();
     routes.options = approveOptions({ plan: { content: "# 短计划\n\n一两行。", isFile: false } });
-    render(<ApproveCard session={{ id: "sess-e2-short" }} />);
+    render(<ApproveCard session={{ agentType: "claude", id: "sess-e2-short" }} />);
     const body = await screen.findByTestId("approve-plan");
     expect(body.getAttribute("data-collapsed")).toBe("false");
     expect(screen.queryByTestId("approve-plan-toggle")).toBeNull();
@@ -877,7 +900,7 @@ describe("ApproveCard：审批卡红卡 tone 映射", () => {
         { id: "dialog:2", label: "Yes, manually approve edits" },
       ],
     });
-    render(<ApproveCard session={{ id: "sess-e7-dialog" }} />);
+    render(<ApproveCard session={{ agentType: "claude", id: "sess-e7-dialog" }} />);
     const card = await screen.findByTestId("approve-card");
     expect(card.getAttribute("data-tone")).toBe("approve");
     expect(card.className).toContain("border-rose-500/60");
@@ -889,7 +912,7 @@ describe("ApproveCard：审批卡红卡 tone 映射", () => {
   it("二元审批卡：data-tone=approve 红卡 + 纵向列表；徽标只在 dialog 分支渲染（二元键位不外泄，编造序号=谎报）", async () => {
     installFetch();
     routes.options = approveOptions();
-    render(<ApproveCard session={{ id: "sess-e7-binary" }} />);
+    render(<ApproveCard session={{ agentType: "claude", id: "sess-e7-binary" }} />);
     const card = await screen.findByTestId("approve-card");
     expect(card.getAttribute("data-tone")).toBe("approve");
     expect(card.className).toContain("border-rose-500/60");
@@ -921,7 +944,7 @@ describe("ApproveCard：计划批准卡（2026-10-04）", () => {
   it("planDialog 形态：标题「计划批准」+ 反馈项渲染为入口（其余项照常渲染）", async () => {
     installFetch();
     routes.options = planDialogOptions();
-    render(<ApproveCard session={{ id: "sess-plan-1" }} />);
+    render(<ApproveCard session={{ agentType: "claude", id: "sess-plan-1" }} />);
     expect(
       await screen
         .findByTestId("approve-card")
@@ -942,13 +965,20 @@ describe("ApproveCard：计划批准卡（2026-10-04）", () => {
     routes.options = planDialogOptions();
     routes.approve = { status: "key_sent" };
     const onReady = vi.fn();
-    render(<ApproveCard session={{ id: "sess-plan-2" }} onPlanFeedbackReady={onReady} />);
+    render(
+      <ApproveCard
+        session={{ agentType: "claude", id: "sess-plan-2" }}
+        onPlanFeedbackReady={onReady}
+      />
+    );
     fireEvent.click(await screen.findByTestId("approve-option-feedback"));
     await flushAsync();
     expect(onReady).toHaveBeenCalledTimes(1);
     // 选 3 = 走既有审批端点（探测定案 2026-10-04 §S3：选 3 = 回空 composer）
     expect(approveCalls()).toHaveLength(1);
     expect(JSON.parse(String((approveCalls()[0][1] as RequestInit).body))).toEqual({
+      expectedHostId: DEFAULT_TEST_HOST_ID,
+      agentType: "claude",
       sessionId: "sess-plan-2",
       optionId: "dialog:3",
     });
@@ -963,7 +993,12 @@ describe("ApproveCard：计划批准卡（2026-10-04）", () => {
     routes.options = planDialogOptions();
     routes.approve = { status: "failed", error: "对话框已不在场，请到终端核对" };
     const onReady = vi.fn();
-    render(<ApproveCard session={{ id: "sess-plan-3" }} onPlanFeedbackReady={onReady} />);
+    render(
+      <ApproveCard
+        session={{ agentType: "claude", id: "sess-plan-3" }}
+        onPlanFeedbackReady={onReady}
+      />
+    );
     fireEvent.click(await screen.findByTestId("approve-option-feedback"));
     expect(
       await screen
@@ -984,7 +1019,12 @@ describe("ApproveCard：计划批准卡（2026-10-04）", () => {
       planFeedbackSupported: false,
     });
     const onReady = vi.fn();
-    render(<ApproveCard session={{ id: "sess-plan-macos" }} onPlanFeedbackReady={onReady} />);
+    render(
+      <ApproveCard
+        session={{ agentType: "claude", id: "sess-plan-macos" }}
+        onPlanFeedbackReady={onReady}
+      />
+    );
     // 反馈行降级为提示（无按钮）——文案为终端操作引导
     const hint = await screen.findByTestId("approve-feedback-terminal-hint");
     expect(hint.textContent).toContain("终端输入修改意见");
@@ -1011,7 +1051,12 @@ describe("ApproveCard：计划批准卡（2026-10-04）", () => {
     routes.options = planDialogOptions();
     routes.approve = { status: "key_sent" };
     const onReady = vi.fn();
-    render(<ApproveCard session={{ id: "sess-plan-win" }} onPlanFeedbackReady={onReady} />);
+    render(
+      <ApproveCard
+        session={{ agentType: "claude", id: "sess-plan-win" }}
+        onPlanFeedbackReady={onReady}
+      />
+    );
     fireEvent.click(await screen.findByTestId("approve-option-feedback"));
     await flushAsync();
     expect(onReady).toHaveBeenCalledTimes(1);
@@ -1037,7 +1082,7 @@ describe("ApproveCard：app_form_pending 分诊（Task 15 止血门）", () => {
     routes.options = approveOptions();
     routes.approveStatus = 409;
     routes.approveBody = { error: "app_form_pending", reason: REASON };
-    render(<ApproveCard session={{ id: "sess-app-form-1" }} />);
+    render(<ApproveCard session={{ agentType: "claude", id: "sess-app-form-1" }} />);
     fireEvent.click(await screen.findByTestId("approve-option-approve"));
     const err = await screen.findByTestId("approve-error");
     expect(err.textContent).toBe(REASON);
@@ -1049,7 +1094,7 @@ describe("ApproveCard：app_form_pending 分诊（Task 15 止血门）", () => {
     routes.options = approveOptions();
     routes.approveStatus = 409;
     routes.approveBody = { error: "app_form_pending" };
-    render(<ApproveCard session={{ id: "sess-app-form-2" }} />);
+    render(<ApproveCard session={{ agentType: "claude", id: "sess-app-form-2" }} />);
     fireEvent.click(await screen.findByTestId("approve-option-approve"));
     const err = await screen.findByTestId("approve-error");
     expect(err.textContent).toBe(REASON);
@@ -1071,7 +1116,12 @@ describe("ApproveCard：app_form_pending 分诊（Task 15 止血门）", () => {
     routes.approveStatus = 409;
     routes.approveBody = { error: "app_form_pending", reason: REASON };
     const onReady = vi.fn();
-    render(<ApproveCard session={{ id: "sess-app-form-3" }} onPlanFeedbackReady={onReady} />);
+    render(
+      <ApproveCard
+        session={{ agentType: "claude", id: "sess-app-form-3" }}
+        onPlanFeedbackReady={onReady}
+      />
+    );
     fireEvent.click(await screen.findByTestId("approve-option-feedback"));
     const err = await screen.findByTestId("approve-error");
     expect(err.textContent).toBe(REASON);
@@ -1096,7 +1146,10 @@ describe("ApproveCard：app_form_pending 分诊（Task 15 止血门）", () => {
     routes.approveBody = { status: "held", error: "terminal_input_required" };
     const onReady = vi.fn();
     render(
-      <ApproveCard session={{ id: "sess-old-page-feedback" }} onPlanFeedbackReady={onReady} />
+      <ApproveCard
+        session={{ agentType: "claude", id: "sess-old-page-feedback" }}
+        onPlanFeedbackReady={onReady}
+      />
     );
     fireEvent.click(await screen.findByTestId("approve-option-feedback"));
     const err = await screen.findByTestId("approve-error");
@@ -1121,7 +1174,7 @@ describe("ApproveCard：无令牌中间态的重新核对入口（Task 13）", (
       degradedHint: null,
       options: [{ id: "dialog:1", label: "Approve" }],
     });
-    render(<ApproveCard session={{ id: "sess-no-token" }} />);
+    render(<ApproveCard session={{ agentType: "claude", id: "sess-no-token" }} />);
     await screen.findByTestId("approve-card");
 
     const guidance = await screen.findByTestId("approve-token-missing-hint");
@@ -1146,7 +1199,7 @@ describe("ApproveCard：无令牌中间态的重新核对入口（Task 13）", (
       degradedHint: null,
       options: [{ id: "dialog:1", label: "旧选项" }],
     });
-    render(<ApproveCard session={{ id: "sess-no-token-recover" }} />);
+    render(<ApproveCard session={{ agentType: "claude", id: "sess-no-token-recover" }} />);
     await screen.findByTestId("approve-token-missing-hint");
 
     routes.options = approveOptions({

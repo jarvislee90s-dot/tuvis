@@ -194,7 +194,8 @@ describe("C04 历史删除客户端身份门", () => {
     const harness = installHarness();
     for (const bad of [undefined, null, "", "   "]) {
       await expect(
-        deleteArchivedSession("dead-host-history", bad as unknown as string, {
+        deleteArchivedSession("dead-host-history", {
+          expectedHostId: bad as unknown as string,
           agentType: "codex",
         })
       ).rejects.toMatchObject({ status: 409 });
@@ -206,7 +207,8 @@ describe("C04 历史删除客户端身份门", () => {
   it("单删请求携带冻结的 expectedHostId 与用户确认的行版本", async () => {
     const harness = installHarness(HOST_A);
     await expect(
-      deleteArchivedSession("dead-host-history", HOST_A, {
+      deleteArchivedSession("dead-host-history", {
+        expectedHostId: HOST_A,
         agentType: "codex",
         lastSeenAt: "2026-11-30T00:00:00Z",
       })
@@ -221,7 +223,9 @@ describe("C04 历史删除客户端身份门", () => {
 
   it("清空请求携带冻结的 expectedHostId", async () => {
     const harness = installHarness(HOST_A);
-    await expect(deleteArchivedSession(undefined, HOST_A, { agentType: "all" })).resolves.toBe(1);
+    await expect(
+      deleteArchivedSession(undefined, { expectedHostId: HOST_A, agentType: "all" })
+    ).resolves.toBe(1);
     const calls = deleteCalls(harness);
     expect(calls).toHaveLength(1);
     expect(calls[0].url).toContain("/m/api/v1/sessions-archived/guarded");

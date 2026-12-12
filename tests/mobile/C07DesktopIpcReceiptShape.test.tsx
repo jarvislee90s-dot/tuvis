@@ -137,8 +137,8 @@ function installFetch(): void {
       const payload = typeof routes.send === "function" ? routes.send(body) : routes.send;
       return json(payload ?? { status: "delivered" });
     }
-    if (url.pathname === "/m/api/v1/session-queue") {
-      return json({ items: [] });
+    if (url.pathname === "/m/api/v1/session-queue/guarded") {
+      return json({ hostId: "test-host", items: [] });
     }
     throw new Error(`C07 desktop_ipc 回执形状用例 unexpected fetch: ${url} ${method}`);
   });
@@ -177,7 +177,7 @@ function SharedWorkspaceComposer({
     <MessageComposer
       expectedHostId="test-host"
       key={`composer-${sessionId}-${workspaceId}`}
-      session={{ id: sessionId }}
+      session={{ id: sessionId, agentType: "codex" }}
       workspaceSendBinding={workspaceSendBinding}
       draftText={state.draft}
       draftVersion={state.draftVersion}

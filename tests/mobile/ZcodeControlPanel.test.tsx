@@ -2253,8 +2253,10 @@ describe("ZCode 控制面板：模型/档位按能力开放", () => {
     expect([...thought.options].map((option) => option.value)).toEqual(["low", "high"]);
     expect(thought.value).toBe("high");
 
+    // 首次宿主选择加载后，先让清空待选的 effect 完成。
+    await act(async () => {});
     fireEvent.change(thought, { target: { value: "low" } });
-    await waitFor(() => expect(thought.value).toBe("low"));
+    await waitFor(() => expect(thought).toHaveValue("low"));
     // 只会改本地待选：确认前零 POST。
     expect(postedActions()).toHaveLength(0);
     fireEvent.click(within(sheet).getByTestId("session-options-apply"));

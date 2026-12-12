@@ -541,7 +541,7 @@ async fn new_id_reaches_remote_reading() {
     // ===== RemoteState 假源装配（zcode_config_remote.rs 同款风格）=====
     let conn: SharedConn = {
         let c = Connection::open_in_memory().expect("open memory db");
-        multi_agents_manager_lib::database::schema::init(&c);
+        let _ = multi_agents_manager_lib::database::schema::init(&c);
         multi_agents_manager_lib::database::migration::migrate(&c).expect("migrate");
         Arc::new(Mutex::new(c))
     };
@@ -561,10 +561,13 @@ async fn new_id_reaches_remote_reading() {
         })
         .expect("seed device");
 
-    // 快照（session_source）与正文／文件读取全部指向同一 tempdir home 夹具，
-    // 零真实 ~/.zcode 接触
+    // 快照（session_source / board_snapshot_source）与正文／文件读取全部指向同一
+    // tempdir home 夹具，零真实 ~/.zcode 接触；/sessions 只读 board_snapshot_source，
+    // 故看板源必须与 session_source 同源（同一 snap_roots/host 构建逻辑），不得为 None
     let snap_roots = roots.clone();
     let host = fake_host();
+    let board_roots = roots.clone();
+    let board_host = fake_host();
     let fresh_roots = roots.clone();
     let fresh_host = fake_host();
     let session_source = Box::new(move || {
@@ -600,8 +603,39 @@ async fn new_id_reaches_remote_reading() {
             degraded: false,
             scanned_at: std::time::Instant::now(),
             relay_observations: Vec::new(),
+            window_creations: Default::default(),
+            version: 1,
         }
     });
+    // 看板快照源：与 session_source 同一隔离数据源（board_roots/board_host），
+    // 行的等待计数口径一致；window_creations / version 按 seed_board_snapshot
+    // 同款显式交付（空冻结表 + 固定版本 1），缺失即 503 fail-closed
+    let board_snapshot_source: Option<
+        Box<
+            dyn Fn() -> multi_agents_manager_lib::adapter::scan_bus::RemoteSessionSnapshot
+                + Send
+                + Sync,
+        >,
+    > = Some(Box::new(move || {
+        let sessions: Vec<Session> = build_sessions(
+            &board_roots,
+            &board_host,
+            chrono::Utc::now().timestamp_millis(),
+        );
+        let waiting_count = sessions
+            .iter()
+            .filter(|s| matches!(s.status, SessionStatus::Waiting))
+            .count();
+        multi_agents_manager_lib::adapter::scan_bus::RemoteSessionSnapshot {
+            data: SessionsResponse {
+                total_count: sessions.len(),
+                waiting_count,
+                sessions,
+            },
+            window_creations: Default::default(),
+            version: 1,
+        }
+    }));
     let msg_home = home.clone();
     let message_source = Box::new(move |agent: &str, sid: &str, limit: usize| {
         read_session_messages_with(&msg_home, agent, sid, limit)
@@ -619,15 +653,18 @@ async fn new_id_reaches_remote_reading() {
         subagent_message_source: std::collections::HashMap::new(),
         capability_table: multi_agents_manager_lib::inject::capability::new_table(),
         session_source,
+        board_snapshot_source,
         fresh_session_snapshot,
         pairing_counter: Box::new(Vec::new),
         board_hidden_ids: Box::new(move || hidden_src.lock().unwrap().clone()),
         board_hidden_hide: Arc::new(|_| 0usize),
         board_hidden_unhide: Arc::new(|_| 0usize),
-        unread_mark_read: Arc::new(|_, _| ()),
+        unread_mark_read: Arc::new(|_, _, _| ()),
         session_close: Arc::new(|_| Ok(())),
         store: DeviceStore::Owned(conn.clone()),
-        host_source: Box::new(|| serde_json::json!({ "host": { "name": "test-host" } })),
+        host_source: Box::new(
+            || serde_json::json!({ "host": { "name": "test-host", "hostId": "test-host-id" } }),
+        ),
         confirm_source: Box::new(|_, _, _| Err("测试桩：未注入严格确认源".to_string())),
         message_source,
         path_source,
@@ -644,6 +681,11 @@ async fn new_id_reaches_remote_reading() {
         rate_bucket_channels_source: Box::new(Vec::new),
         home_source: Box::new(|| None),
         injector: Arc::new(multi_agents_manager_lib::inject::engine::RealInjector),
+        opencode_native: std::sync::Arc::new(
+            multi_agents_manager_lib::services::opencode_native::NativeHub::new(
+                multi_agents_manager_lib::remote::pairing::DeviceStore::global(),
+            ),
+        ),
         resume_spawner: Arc::new(|_: &multi_agents_manager_lib::inject::resume::SpawnSpec| Ok(())),
         create_hub: Arc::new(multi_agents_manager_lib::remote::server::CreateTaskHub::stub()),
         archive_source: Box::new(Vec::new),
@@ -657,6 +699,12 @@ async fn new_id_reaches_remote_reading() {
             conn.clone(),
         ))),
         desktop_language: Default::default(),
+        dsh_control: multi_agents_manager_lib::services::dsh_control::disabled_arc(),
+        dsh_auto_adapt_source: std::sync::Arc::new(
+            multi_agents_manager_lib::services::dsh_control::production::dsh_auto_adapt_enabled,
+        ),
+        dsh_console_mount: None,
+        dsh_console_upstream_source: None,
     });
     let app = router(state);
 
@@ -711,7 +759,7 @@ async fn new_id_reaches_remote_reading() {
     // (2) 正文：新 ID 走 /session-messages 读到合成正文；合成注入被过滤（口径不变）
     let (status, body) = get_json(
         app.clone(),
-        &format!("/m/api/v1/session-messages?agent_type=zcode&session_id={NEW_MAIN}"),
+        &format!("/m/api/v1/session-messages?agent_type=zcode&session_id={NEW_MAIN}&expected_host_id=test-host-id"),
     )
     .await;
     assert_eq!(
@@ -729,7 +777,7 @@ async fn new_id_reaches_remote_reading() {
     );
     let (status, body) = get_json(
         app.clone(),
-        &format!("/m/api/v1/session-messages?agent_type=zcode&session_id={OLD_MAIN}"),
+        &format!("/m/api/v1/session-messages?agent_type=zcode&session_id={OLD_MAIN}&expected_host_id=test-host-id"),
     )
     .await;
     assert_eq!(status, axum::http::StatusCode::OK);
@@ -739,7 +787,7 @@ async fn new_id_reaches_remote_reading() {
     // 旧会话（同消息流、无附件 part）不得串到别人的附件（原 id 各自为键）
     let (status, body) = get_json(
         app.clone(),
-        &format!("/m/api/v1/session-files?agent_type=zcode&session_id={NEW_MAIN}"),
+        &format!("/m/api/v1/session-files?agent_type=zcode&session_id={NEW_MAIN}&expected_host_id=test-host-id"),
     )
     .await;
     assert_eq!(status, axum::http::StatusCode::OK);
@@ -749,7 +797,7 @@ async fn new_id_reaches_remote_reading() {
     );
     let (status, body) = get_json(
         app.clone(),
-        &format!("/m/api/v1/session-files?agent_type=zcode&session_id={OLD_MAIN}"),
+        &format!("/m/api/v1/session-files?agent_type=zcode&session_id={OLD_MAIN}&expected_host_id=test-host-id"),
     )
     .await;
     assert_eq!(status, axum::http::StatusCode::OK);

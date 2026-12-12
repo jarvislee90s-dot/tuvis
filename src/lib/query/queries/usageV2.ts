@@ -12,8 +12,11 @@ import { listen } from "@tauri-apps/api/event";
 import {
   usageBillingGet,
   usageChannelOptions,
+  usageCostTrend,
   usageCosts,
   usageDistribution,
+  usageGroupedCosts,
+  usageGroupedTrend,
   usageIdentities,
   usageModelDisplayNameSet,
   usageObservedEntriesGet,
@@ -31,6 +34,7 @@ import type { UsageFilters, UsageRange } from "@/types/usage";
 import type {
   BillingConfig,
   ChannelOption,
+  CostTrendView,
   DistributionGroup,
   IdentityUsage,
   ModelDisplayNameRequest,
@@ -44,8 +48,11 @@ import type {
   PricingStatus,
   ProviderAliasConfig,
   TrendSelection,
+  UsageCostTrend,
   UsageCosts,
   UsageDistribution,
+  UsageGroupedCosts,
+  UsageGroupedTrend,
   UsageTrend,
 } from "@/types/usageV2";
 
@@ -126,6 +133,66 @@ export function useUsageCostsQuery(
   return useQuery<UsageCosts>({
     queryKey: ["usage", "v2", "costs", range, fallbackRate],
     queryFn: () => usageCosts(range, fallbackRate),
+    staleTime: 30_000,
+    refetchInterval: false,
+    enabled: opts?.enabled ?? true,
+  });
+}
+
+/**
+ * 四维分组趋势（Task 3）：键为 `["usage","v2","groupedTrend",range,groupBy]`。
+ * 只切范围或该卡维度时换键；模式/展开/悬浮不新查（它们不在键里）。无轮询。
+ * 失效沿 `USAGE_KEY` 前缀（采集 / 归因 / 别名变更都会带走旧维度数据）。
+ */
+export function useUsageGroupedTrendQuery(
+  range: UsageRange,
+  groupBy: DistributionGroup,
+  opts?: { enabled?: boolean }
+) {
+  return useQuery<UsageGroupedTrend>({
+    queryKey: ["usage", "v2", "groupedTrend", range, groupBy],
+    queryFn: () => usageGroupedTrend(range, groupBy),
+    staleTime: 30_000,
+    refetchInterval: false,
+    enabled: opts?.enabled ?? true,
+  });
+}
+
+/**
+ * 四维分组费用（Task 3）：键为 `["usage","v2","costs","grouped",range,groupBy,fallbackRate]`，
+ * 位于旧失效前缀 `["usage","v2","costs"]` 之下——价格事件与费用失效会一并刷新新旧费用缓存。
+ * 显示币种切换只改展示、不换键（fallbackRate 是设置项，不是显示币种）。无轮询。
+ */
+export function useUsageGroupedCostsQuery(
+  range: UsageRange,
+  groupBy: DistributionGroup,
+  fallbackRate: string,
+  opts?: { enabled?: boolean }
+) {
+  return useQuery<UsageGroupedCosts>({
+    queryKey: ["usage", "v2", "costs", "grouped", range, groupBy, fallbackRate],
+    queryFn: () => usageGroupedCosts(range, groupBy, fallbackRate),
+    staleTime: 30_000,
+    refetchInterval: false,
+    enabled: opts?.enabled ?? true,
+  });
+}
+
+/**
+ * 费用时序（增量 Task 4）：键为 `["usage","v2","costs","trend",range,view,fallbackRate]`，
+ * 位于旧失效前缀 `["usage","v2","costs"]` 之下——价格事件与费用失效会一并刷新。
+ * 只查当前视图；币种/展开/悬浮都不在键里（不新查）。`fallbackRate` 是备用汇率设置，不是显示币种。
+ * 无轮询；隐藏期间由 `opts.enabled` 门控，迟到结果按 view 隔离不串档。
+ */
+export function useUsageCostTrendQuery(
+  range: UsageRange,
+  view: CostTrendView,
+  fallbackRate: string,
+  opts?: { enabled?: boolean }
+) {
+  return useQuery<UsageCostTrend>({
+    queryKey: ["usage", "v2", "costs", "trend", range, view, fallbackRate],
+    queryFn: () => usageCostTrend(range, view, fallbackRate),
     staleTime: 30_000,
     refetchInterval: false,
     enabled: opts?.enabled ?? true,

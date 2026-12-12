@@ -470,7 +470,7 @@ type SharedConn = Arc<StdMutex<Connection>>;
 
 fn shared_conn() -> SharedConn {
     let conn = Connection::open_in_memory().expect("open memory db");
-    schema::init(&conn);
+    let _ = schema::init(&conn);
     migration::migrate(&conn).expect("migrate");
     Arc::new(StdMutex::new(conn))
 }
@@ -511,6 +511,8 @@ fn codex_session(id: &str) -> Session {
         unread: false,
         turn_termination: crate::session::TurnTermination::Unknown,
         unread_turned_green_at_ms: None,
+        dsh_instance_id: None,
+        dsh_subagent: None,
     }
 }
 
@@ -546,6 +548,7 @@ fn remote_state_with_holder(
         subagent_message_source: std::collections::HashMap::new(),
         capability_table: crate::inject::capability::new_table(),
         session_source: Box::new(move || read(&sessions_for_source)),
+        board_snapshot_source: None,
         fresh_session_snapshot: Box::new(move |_| {
             crate::adapter::scan_bus::FreshSnapshot::from(read(&sessions_for_fresh))
         }),
@@ -553,7 +556,7 @@ fn remote_state_with_holder(
         board_hidden_ids: Box::new(Vec::new),
         board_hidden_hide: Arc::new(|_| 0usize),
         board_hidden_unhide: Arc::new(|_| 0usize),
-        unread_mark_read: Arc::new(|_, _| ()),
+        unread_mark_read: Arc::new(|_, _, _| ()),
         session_close: Arc::new(|_| Ok(())),
         store: DeviceStore::Owned(conn.clone()),
         // C04/C-1 起 `GET /codex/thread` 前置 `thread_identity_gate`：必须能核对宿主
@@ -574,6 +577,9 @@ fn remote_state_with_holder(
         rate_bucket_channels_source: Box::new(Vec::new),
         home_source: Box::new(|| None),
         injector: Arc::new(crate::inject::engine::RealInjector),
+        opencode_native: std::sync::Arc::new(crate::services::opencode_native::NativeHub::new(
+            crate::remote::pairing::DeviceStore::global(),
+        )),
         resume_spawner: Arc::new(|_: &crate::inject::resume::SpawnSpec| Ok(())),
         create_hub: Arc::new(CreateTaskHub::stub()),
         archive_source: Box::new(Vec::new),
@@ -583,6 +589,12 @@ fn remote_state_with_holder(
         screen_probe: Arc::new(|_, _| None),
         codex_control: hub,
         desktop_language: Default::default(),
+        dsh_control: crate::services::dsh_control::disabled_arc(),
+        dsh_auto_adapt_source: std::sync::Arc::new(
+            crate::services::dsh_control::production::dsh_auto_adapt_enabled,
+        ),
+        dsh_console_mount: None,
+        dsh_console_upstream_source: None,
     })
 }
 
@@ -1435,7 +1447,9 @@ async fn b2_hot_restart_preserves_inflight_adapter_claims() {
     );
 
     // ④ 热重启的 live 段（= start() 前三步）：shutdown → 新 generation → resume。
-    f.hub.stop();
+    // 这里只重启 live 层。hub.stop() 会异步释放 following，使新世代的
+    // source 票在签发与提交之间失效，干扰本用例对 Adapter 占位的独立核验。
+    f.live.shutdown();
     f.live
         .start_new_generation()
         .expect("hot restart opens a new live generation");
@@ -1503,7 +1517,9 @@ async fn b2_hot_restart_without_inflight_installs_known_empty_adapter_layer() {
     // 走与兄弟用例相同的重启路径（start() 的 live 三步 + 真初装载）。
     set_healthy_facts(&f.live);
     let _ = publish_source(&f.live);
-    f.hub.stop();
+    // 这里只重启 live 层。hub.stop() 会异步释放 following，使新世代的
+    // source 票在签发与提交之间失效，干扰本用例对 Adapter 占位的独立核验。
+    f.live.shutdown();
     f.live
         .start_new_generation()
         .expect("hot restart opens a new live generation");
@@ -2453,7 +2469,7 @@ async fn br2c_stop_write_failure_then_db_recovery_restores_bound_skip() {
     // ③ 恢复 DB：schema::init（IF NOT EXISTS）重建暂停表——不重启、不换代。
     {
         let conn = f.conn.lock().unwrap_or_else(|e| e.into_inner());
-        crate::database::schema::init(&conn);
+        let _ = crate::database::schema::init(&conn);
     }
 
     // ④ 首用重装合同：preview/confirm 200 → 绑定 skip 必须 closed_verified +

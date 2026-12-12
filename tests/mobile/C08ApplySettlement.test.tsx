@@ -36,10 +36,11 @@ afterAll(() => {
 beforeEach(() => {
   resetPairingEpochForTests();
   resetSessionOptionOperationsForTests();
-  resetConfirmedHostIdForTests();
+  rememberConfirmedHostId("test-host");
 });
 
 afterEach(() => {
+  resetConfirmedHostIdForTests();
   cleanup();
   vi.unstubAllGlobals();
   vi.restoreAllMocks();
@@ -47,8 +48,8 @@ afterEach(() => {
 
 const SID = "session_0000000000000000000000000000000a";
 const SID_2 = "session_0000000000000000000000000000000b";
-const session = { id: SID, agentType: "codex", title: "结算测试" };
-const session2 = { id: SID_2, agentType: "codex", title: "另一个会话" };
+const session = { id: SID, pid: 1711, agentType: "codex", title: "结算测试" };
+const session2 = { id: SID_2, pid: 1712, agentType: "codex", title: "另一个会话" };
 
 const json = (body: unknown, status = 200) =>
   new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json" } });

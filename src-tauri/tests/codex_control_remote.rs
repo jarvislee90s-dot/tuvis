@@ -30,7 +30,7 @@ type SharedConn = Arc<Mutex<rusqlite::Connection>>;
 /// 但保留 Arc 以便模拟「进程重启仍在同一 DB 上」）。
 fn shared_conn() -> SharedConn {
     let conn = rusqlite::Connection::open_in_memory().expect("open memory db");
-    multi_agents_manager_lib::database::schema::init(&conn);
+    multi_agents_manager_lib::database::schema::init(&conn).unwrap();
     multi_agents_manager_lib::database::migration::migrate(&conn).expect("migrate");
     Arc::new(Mutex::new(conn))
 }
@@ -720,6 +720,7 @@ fn projection_with_rev(thread_id: &str, status: &str, revision: u64) -> ThreadPr
         turn_image_count: 0,
         omitted_artifact_count: 0,
         interaction_answer: None,
+        interaction_answers: Vec::new(),
     }];
     projection.truncated = false;
     projection.history_token = String::new();

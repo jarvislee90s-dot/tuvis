@@ -1163,6 +1163,7 @@ pub async fn events(
     State(st): State<Arc<RemoteState>>,
     headers: HeaderMap,
     Query(params): Query<HashMap<String, String>>,
+    listener_owner: Option<axum::Extension<super::server::ListenerOwner>>,
 ) -> Response {
     let Some(session_id) = params
         .get("sessionId")
@@ -1189,7 +1190,31 @@ pub async fn events(
     };
     // M4 T0a 同规：注册连接，吊销/停服信号经 take_until 终止流。
     let device = super::gate::extract_device(&headers).unwrap_or_default();
-    let (conn_guard, close_rx) = super::server::SseConnGuard::register(&st.sse_registry, &device);
+    let (conn_guard, close_rx) = super::server::register_sse_connection(
+        &st.sse_registry,
+        &device,
+        super::server::listener_owner_of(listener_owner),
+    )
+    .await;
+    // 注册后复验设备授权：Invalid 只结束本流；Busy 表示新流无法证权，不得开始
+    // 发送数据（也不去关闭同设备其他在线流）。
+    match super::server::sse_device_state(&st, &device) {
+        super::server::SseDeviceState::Current => {}
+        super::server::SseDeviceState::Invalid => {
+            drop(conn_guard);
+            return json_no_store(
+                StatusCode::FORBIDDEN,
+                serde_json::json!({ "error": "forbidden" }),
+            );
+        }
+        super::server::SseDeviceState::Busy => {
+            drop(conn_guard);
+            return json_no_store(
+                StatusCode::SERVICE_UNAVAILABLE,
+                serde_json::json!({ "error": "authorization_unavailable" }),
+            );
+        }
+    }
     // 先订阅、后取首帧（顺序刻意，勿换）：订阅与首帧之间产生的跃迁落进广播缓冲，
     // 在首帧之后依次送出；反序会永久漏掉窗口内的更新。
     let rx = hub.subscribe();

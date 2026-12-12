@@ -24,6 +24,7 @@ const payload: ArchivedPayload = {
   archived: [
     {
       sessionId: "dead-1",
+      form: "cli",
       agentType: "codex",
       projectPath: "/tmp/p1",
       projectName: "proj-1",
@@ -43,6 +44,7 @@ const payload: ArchivedPayload = {
     },
     {
       sessionId: "nopath-1",
+      form: "cli",
       agentType: "codex",
       projectPath: "",
       projectName: "proj-3",
@@ -52,6 +54,7 @@ const payload: ArchivedPayload = {
     },
     {
       sessionId: "unsup-1",
+      form: "app",
       agentType: "workbuddy",
       projectPath: "/tmp/p4",
       projectName: "proj-4",
@@ -208,6 +211,7 @@ describe("ArchiveWorkspace：历史浏览、恢复原会话与移回看板", () 
     expect(body).toEqual({
       sessionId: "dead-1",
       agentType: "codex",
+      abandon: false,
       expectedHostId: WORKSPACE_HOST_ID,
     });
     expect(body).not.toHaveProperty("firstMessage");
@@ -295,14 +299,12 @@ describe("ArchiveWorkspace：历史浏览、恢复原会话与移回看板", () 
     expect(resumeCalls()).toHaveLength(0);
   });
 
-  it("不支持恢复的工具：可读归档但恢复动作禁用并说明原因", async () => {
+  it("App 类归档可查看，不显示恢复入口", async () => {
     renderWorkspace(1);
     await openCard("unsup-1");
     expect(await screen.findByText("旧消息")).toBeTruthy();
-
-    const reason = await screen.findByTestId("resume-blocked-reason");
-    expect(reason.textContent).toContain("暂不支持一键打开");
-    expect((screen.getByTestId("session-open") as HTMLButtonElement).disabled).toBe(true);
+    expect(screen.getByTestId("archive-readonly")).toBeTruthy();
+    expect(screen.queryByTestId("session-open")).toBeNull();
     expect(resumeCalls()).toHaveLength(0);
   });
 
@@ -341,6 +343,7 @@ describe("ArchiveWorkspace：历史浏览、恢复原会话与移回看板", () 
     // 请求体与 App 已核对的 hostId 完全一致（与 session-open/hide 同契约）
     expect(JSON.parse(String(request.init?.body))).toEqual({
       sessionId: "alive-1",
+      agentType: "claude",
       expectedHostId: WORKSPACE_HOST_ID,
     });
     expect(resumeCalls()).toHaveLength(0);

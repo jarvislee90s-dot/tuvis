@@ -60,7 +60,10 @@ import { NamedDomainWizard } from "@/components/settings/NamedDomainWizard";
 import { ChannelQr } from "@/components/settings/ChannelQr";
 import { ProcessHint } from "@/components/settings/ProcessHint";
 // S5：Codex 自动适配卡（开关 + 状态详情 + 首次一次轻提示 + 报告入口）
+import { OpenCodeNativeSection } from "./OpenCodeNativeSection";
 import { CodexAdaptSection } from "@/components/settings/CodexAdaptSection";
+// T05：DSH 桌面端远控管理卡（安装/修复/卸载 + 进度/取消 + 绑定/撤权 + 自动适配开关）
+import { DshRemoteSection } from "@/components/settings/DshRemoteSection";
 import { ToolConfigCard } from "@/components/settings/ToolConfigCard";
 import { ToolRemoteSettingsSection } from "@/components/settings/ToolRemoteSettingsSection";
 
@@ -1328,7 +1331,7 @@ export function RemoteSection() {
             )}
           </div>
 
-          {/* ③ 工具特殊配置（Codex APP / ZCode 各一张折叠卡，默认收起） */}
+          {/* ③ 工具特殊配置（Codex APP / ZCode / OpenCode） */}
           <h3 data-group="tools" className={`${SETTINGS_SECTION_TITLE} mt-4`}>
             {t("settings.remote.groupTools")}
           </h3>
@@ -1341,7 +1344,11 @@ export function RemoteSection() {
               onToggle={(v) => void applyCodexAdapt(v)}
             />
           </ToolConfigCard>
+          {/* DSH 远控（T01）：与 Codex APP 同款工具卡——单开关推进安装/授权/卸载，
+              步骤、就绪、修复与自动适配全在卡内正文；移动端无本卡入口。 */}
+          <DshRemoteSection />
           <ToolRemoteSettingsSection />
+          <OpenCodeNativeSection />
           {/* ④ 访问与安全 */}
           <h3 data-group="security" className={`${SETTINGS_SECTION_TITLE} mt-4`}>
             {t("settings.remote.groupSecurity")}

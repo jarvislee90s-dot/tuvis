@@ -26,6 +26,7 @@ import remarkGfm from "remark-gfm";
 import InteractiveCard, { toneTokens, type InteractiveCardTone } from "./InteractiveCard";
 import {
   ApiError,
+  currentConfirmedHostId,
   approveErrorCopy,
   fetchApproveOptions,
   sessionApprove,
@@ -39,7 +40,8 @@ interface ApproveCardProps {
    *  会话已离开 waiting（执行已开始）→ 本卡自隐——终端在跑新回合时挂着
    *  「已发送按键」会被误读为卡死（用户裁决 2026-10-04）。status 缺省（旧调用方）
    *  → 不启用该规则（行为同旧版）。 */
-  session: { id: string; status?: string };
+  session: { id: string; status?: string; agentType?: string };
+  expectedHostId?: string;
   /** 2026-10-04 计划批准卡：反馈入口 start 成功（终端已进反馈编辑态）→ 上报父级
    *  换渲染 PlanFeedbackBar（本卡随状态转黄自然卸载，反馈条独立存活） */
   onPlanFeedbackReady?: () => void;
@@ -84,7 +86,7 @@ function PlanBody({ plan }: { plan: { content: string; isFile: boolean } }) {
             {plan.content}
           </p>
         ) : (
-          <div className="prose-sm max-w-none">
+          <div className="approval-plan-markdown prose-sm max-w-none">
             <ReactMarkdown remarkPlugins={[remarkGfm]}>{plan.content}</ReactMarkdown>
           </div>
         )}
@@ -103,7 +105,13 @@ function PlanBody({ plan }: { plan: { content: string; isFile: boolean } }) {
   );
 }
 
-export default function ApproveCard({ session, onPlanFeedbackReady }: ApproveCardProps) {
+export default function ApproveCard({
+  session,
+  onPlanFeedbackReady,
+  expectedHostId,
+}: ApproveCardProps) {
+  const [mountedHost] = useState(currentConfirmedHostId);
+  const hostId = expectedHostId ?? mountedHost;
   // 选项可用性：ready=false（加载中 / 拉取失败）→ 不渲染（available/reason 分诊在渲染侧）
   const [options, setOptions] = useState<ApproveOptionsView | null>(null);
   const [ready, setReady] = useState(false);
@@ -199,7 +207,7 @@ export default function ApproveCard({ session, onPlanFeedbackReady }: ApproveCar
     } finally {
       setChecking(false);
     }
-  }, [checking, options?.dialogToken, session.id]);
+  }, [checking, options, session.id]);
 
   const handleAnswer = useCallback(
     async (optionId: string) => {
@@ -209,7 +217,10 @@ export default function ApproveCard({ session, onPlanFeedbackReady }: ApproveCar
       const pairingEpochAtStart = currentPairingEpoch();
       try {
         if (!isPairingEpochCurrent(pairingEpochAtStart)) return;
-        const res = await sessionApprove(session.id, optionId, options?.dialogToken);
+        const res = await sessionApprove(session.id, optionId, options?.dialogToken, {
+          expectedHostId: hostId,
+          agentType: session.agentType ?? "",
+        });
         if (!isPairingEpochCurrent(pairingEpochAtStart)) return;
         if (res.status === "key_sent") {
           setSent(true);
@@ -236,7 +247,7 @@ export default function ApproveCard({ session, onPlanFeedbackReady }: ApproveCar
         setBusy(false);
       }
     },
-    [busy, sent, session.id, options, handleCheck]
+    [busy, sent, session.id, session.agentType, hostId, options, handleCheck]
   );
 
   /** 2026-10-04 计划批准卡：反馈入口（feedbackOption 行）——**就是点选项 3 本身**
@@ -257,7 +268,8 @@ export default function ApproveCard({ session, onPlanFeedbackReady }: ApproveCar
       const res = await sessionApprove(
         session.id,
         options?.feedbackOption ?? "dialog:3",
-        options?.dialogToken
+        options?.dialogToken,
+        { expectedHostId: hostId, agentType: session.agentType ?? "" }
       );
       if (!isPairingEpochCurrent(pairingEpochAtStart)) return;
       if (res.status === "key_sent") {
@@ -283,7 +295,7 @@ export default function ApproveCard({ session, onPlanFeedbackReady }: ApproveCar
     } finally {
       setBusy(false);
     }
-  }, [busy, sent, session.id, onPlanFeedbackReady, options]);
+  }, [busy, sent, session.id, session.agentType, hostId, onPlanFeedbackReady, options]);
 
   // 降级态自动重读 effect（handleCheckRef 提交后同步 + 每 2.5s 重拉）——置于全部
   // useCallback 之后（React Compiler：memoized 链中间插 ref 写入会跳过其记忆化）

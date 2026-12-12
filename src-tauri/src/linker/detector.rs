@@ -13,6 +13,12 @@ pub struct ToolDetection {
     pub base_dir: String,
     pub dir_exists: bool,
     pub cli_available: bool,
+    /// 程序定位结果（仅 claude/codex/kimi/opencode 四家；其余工具 None）。
+    /// `dir_exists/cli_available` 仍是「安装证据」，本字段是「起窗入口解析」
+    /// ——两者分开申报，不把安装证据冒充可启动。
+    pub program: Option<crate::linker::program_locator::ResolvedProgram>,
+    /// 定位失败原因（明确错误，供设置页展示；None = 未尝试或已命中）
+    pub program_error: Option<String>,
 }
 
 /// 检测所有已安装的工具
@@ -24,8 +30,10 @@ pub fn detect_all_tools() -> Vec<ToolDetection> {
         .map(|adapter| {
             let base = adapter.base_dir();
             let dir_exists = base.exists();
+            let tool_id = format!("{:?}", adapter.agent_type()).to_lowercase();
             // 防御空切片：心跳驱动工具（workbuddy）无进程名 → cli_available=false
             let cli_available = cli_available(adapter.as_ref());
+            let (program, program_error) = locate_program(&tool_id);
 
             debug!(
                 "{}: dir={}, cli={}",
@@ -35,14 +43,35 @@ pub fn detect_all_tools() -> Vec<ToolDetection> {
             );
 
             ToolDetection {
-                tool_id: format!("{:?}", adapter.agent_type()).to_lowercase(),
+                tool_id,
                 name: adapter.name().to_string(),
                 base_dir: base.to_string_lossy().to_string(),
                 dir_exists,
+                // 安装证据（配置线索）：dir 原生内容见 is_tool_installed；这里的
+                // cli_available 只是「PATH 有同名命令」的历史口径，不等于可启动
+                // ——能否起窗以 program 为准（两者分开申报）。
                 cli_available,
+                program,
+                program_error,
             }
         })
         .collect()
+}
+
+/// 程序定位（仅四家支持；其余返回 (None, None) 保持既有检测语义）。
+fn locate_program(
+    tool_id: &str,
+) -> (
+    Option<crate::linker::program_locator::ResolvedProgram>,
+    Option<String>,
+) {
+    if !crate::linker::program_locator::LOCATOR_TOOLS.contains(&tool_id) {
+        return (None, None);
+    }
+    match crate::linker::program_locator::resolve_tool_program(tool_id) {
+        Ok(program) => (Some(program), None),
+        Err(error) => (None, Some(format!("{}: {}", error.code, error.message))),
+    }
 }
 
 /// CLI 可用性（dir OR CLI 口径的 CLI 半边，detect_all_tools 与 is_tool_installed
@@ -263,7 +292,10 @@ fn which(cmd: &str) -> bool {
 ///   继承的 PATH 可能残缺（自更新后仅机器级 PATH、用户级丢失），CLI 实际可达
 ///   却误判未安装
 /// - 非 Windows：进程 PATH 直读
-fn effective_path() -> String {
+///
+/// pub(crate)：程序定位器（`linker::program_locator`）复用同一合并口径，
+/// 保证「安装检测」与「起窗解析」不会看到两份不同的 PATH。
+pub(crate) fn effective_path() -> String {
     #[cfg(windows)]
     {
         effective_path_win()

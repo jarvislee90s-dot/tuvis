@@ -1,3 +1,4 @@
+import { newOpenCodeCreateRequestId } from "./opencodeNativeApi";
 import {
   useCallback,
   useEffect,
@@ -20,6 +21,7 @@ import {
   ApiError,
   deleteArchivedSession,
   fetchSessionMessages,
+  fetchSessionOpenStatus,
   sessionOpen,
   unhideSession,
   type ArchivedSession,
@@ -117,6 +119,7 @@ export default function ArchiveDetail({
     hostId: string;
     epoch: number;
     agentType: string;
+    instanceId?: string;
     projectPath: string;
     lastSeenAt: string;
   } | null>(null);
@@ -145,6 +148,12 @@ export default function ArchiveDetail({
   // 相对时长基准时钟（react-hooks/purity 禁渲染期调 Date.now，同 Board 惯例）：
   // 挂载时取一次快照（归档详情为静态只读页，无需定时走动）
   const [now] = useState(() => Date.now());
+  const canResume = session.form === "cli";
+  const restoreAttempt = useRef<string | null>(null);
+  const [legacyPending, setLegacyPending] = useState(false);
+  const checking = useRef<AbortController | null>(null);
+  useEffect(() => () => checking.current?.abort(), []);
+
   const reason = hostBlockedReason ?? resumeUnavailableReason(session);
   const resumeInFlight = resume.kind === "requesting" || resume.kind === "accepted";
   const resumeLabel =
@@ -191,13 +200,17 @@ export default function ArchiveDetail({
     setContentError(false);
     setTruncated(false);
     setExpandedOverride(new Map());
-  }, [hostId, session.sessionId, session.agentType]);
+  }, [hostId, session.sessionId, session.agentType, session.instanceId]);
 
   useEffect(() => {
     let alive = true;
     const epoch = currentPairingEpoch();
     if (!hostId || !hostId.trim()) return;
-    fetchSessionMessages(session.agentType, session.sessionId, limit, hostId)
+    fetchSessionMessages(session.agentType, session.sessionId, limit, {
+      expectedHostId: hostId,
+      instanceId: session.instanceId,
+      history: true,
+    })
       .then((p) => {
         if (!alive || !isPairingEpochCurrent(epoch)) return;
         setMessages(p.messages);
@@ -209,7 +222,7 @@ export default function ArchiveDetail({
     return () => {
       alive = false;
     };
-  }, [session.agentType, session.sessionId, limit, hostId]);
+  }, [session.agentType, session.sessionId, session.instanceId, limit, hostId]);
 
   // 消息稳定身份（C09/UI-4）：seq 每页重编号，不能当身份；键 = 内容指纹 +
   // 从尾部数的同指纹序号（见 message-fold.stableMessageKeys）。
@@ -336,15 +349,102 @@ export default function ArchiveDetail({
     el.scrollTop = el.scrollHeight;
   }, [messages]);
 
+  const pendingRestore = resume.kind === "unknown" && session.agentType === "opencode";
+  const checkRestore = async (attempt: string, epochAtStart: number) => {
+    checking.current?.abort();
+    const controller = new AbortController();
+    checking.current = controller;
+    const timeout = setTimeout(() => controller.abort(), 5000);
+    try {
+      const status = await fetchSessionOpenStatus(session.sessionId, attempt, controller.signal);
+      if (!isPairingEpochCurrent(epochAtStart) || restoreAttempt.current !== attempt) return;
+      if (
+        status.status === "confirmed" &&
+        status.restoreAttemptId === attempt &&
+        status.windowIdentity
+      ) {
+        restoreAttempt.current = null;
+        setResume({ kind: "accepted", trustPromptExpected: false });
+        return;
+      }
+    } catch {
+      // 查证失败不改变原请求归属。
+    } finally {
+      clearTimeout(timeout);
+    }
+    if (isPairingEpochCurrent(epochAtStart))
+      setResume({ kind: "unknown", message: i18n.t("mobile.archive.restorePendingHint") });
+  };
+  const abandonRestore = async () => {
+    if (!hostId || !legacyPending) return;
+    const epoch = currentPairingEpoch();
+    checking.current?.abort();
+    setResume({ kind: "requesting" });
+    try {
+      const r = await sessionOpen(session.sessionId, {
+        agentType: session.agentType,
+        expectedHostId: hostId,
+        abandon: true,
+      });
+      if (!isPairingEpochCurrent(epoch)) return;
+      if (r.status === "opening") {
+        setLegacyPending(false);
+        restoreAttempt.current = null;
+        setResume({ kind: "accepted", trustPromptExpected: r.trustPromptExpected === true });
+        return;
+      }
+      if (r.status === "abandoned") {
+        setLegacyPending(false);
+        restoreAttempt.current = null;
+        setResume({ kind: "idle" });
+        return;
+      }
+    } catch {
+      /* 不确定时仍留在核对状态 */
+    }
+    if (isPairingEpochCurrent(epoch))
+      setResume({ kind: "unknown", message: i18n.t("mobile.archive.restorePendingHint") });
+  };
   const handleOpen = async () => {
-    if (reason !== null || resumeInFlight) return;
+    if (!canResume || !hostId || reason !== null || resumeInFlight) return;
     const epochAtStart = currentPairingEpoch();
     setResume({ kind: "requesting" });
+    if (restoreAttempt.current) return checkRestore(restoreAttempt.current, epochAtStart);
+    const attempt =
+      session.agentType === "opencode" && !legacyPending ? newOpenCodeCreateRequestId() : undefined;
+    restoreAttempt.current = attempt ?? null;
     try {
       // 既有 sessionOpen 契约：只带原会话身份（主机按会话查找登记行里的工具/目录），
       // 不携带首句/正文/新建字段。不乐观跳看板——回执只决定状态展示。
-      const r = await sessionOpen(session.sessionId, hostId ?? undefined, session.agentType);
+      const r = await sessionOpen(session.sessionId, {
+        restoreAttemptId: attempt,
+        expectedHostId: hostId,
+        agentType: session.agentType,
+        instanceId: session.instanceId,
+      });
       if (!isPairingEpochCurrent(epochAtStart)) return;
+      if (
+        r.status === "pending" ||
+        (attempt &&
+          r.status === "opening" &&
+          r.restoreAttemptId !== undefined &&
+          (!r.windowIdentity || r.restoreAttemptId !== attempt))
+      ) {
+        if (attempt && r.restoreAttemptId === attempt) return checkRestore(attempt, epochAtStart);
+        // 旧恢复通道不登记 Windows 尝试号，仅允许原端点核对或显式放弃。
+        if (r.restoreAttemptId === undefined) {
+          restoreAttempt.current = null;
+          setLegacyPending(true);
+        }
+        setResume({ kind: "unknown", message: i18n.t("mobile.archive.restorePendingHint") });
+        return;
+      }
+      setLegacyPending(false);
+      restoreAttempt.current = null;
+      if (r.status === "abandoned") {
+        setResume({ kind: "idle" });
+        return;
+      }
       if (r.status === "opening") {
         // T3 未信任预检：主机将弹终端信任提示，手机注入答不了。状态条如实显示
         // 「去主机终端应答」，会话不自动上板也不伪造成功。
@@ -361,6 +461,15 @@ export default function ArchiveDetail({
       // 失败（目录不可用/工具无恢复命令）同时禁用入口；无错误码（网络等）归「结果未知」，
       // 不宣称已开始打开。
       const code = e instanceof ApiError ? (e.data?.error as string | undefined) : undefined;
+      // 主机明确拒绝且未登记本次尝试时，不查询一个不存在的窗口收据。
+      // 网络异常和 5xx 仍须保留原尝试号，避免另开一个窗口。
+      if (
+        e instanceof ApiError &&
+        (e.status === 400 ||
+          e.status === 404 ||
+          (e.status === 409 && code === "OC_RESTORE_PENDING"))
+      )
+        restoreAttempt.current = null;
       if (code === "no_cwd") {
         setHostBlockedReason(i18n.t("mobile.resume.noProjectDir"));
         setResume({ kind: "failed", message: resumeFailureCopy(code) });
@@ -584,7 +693,11 @@ export default function ArchiveDetail({
               onClick={() => {
                 setUnhideError(false);
                 const epochAtStart = currentPairingEpoch();
-                unhideSession(session.sessionId, hostId ?? "")
+                unhideSession(session.sessionId, {
+                  expectedHostId: hostId ?? "",
+                  agentType: session.agentType,
+                  instanceId: session.instanceId,
+                })
                   .then(() => {
                     if (!isPairingEpochCurrent(epochAtStart)) return;
                     onArchiveChanged?.(epochAtStart);
@@ -604,7 +717,7 @@ export default function ArchiveDetail({
               </p>
             )}
           </>
-        ) : (
+        ) : canResume ? (
           <>
             <div
               data-testid="resume-target"
@@ -633,8 +746,18 @@ export default function ArchiveDetail({
               onClick={() => void handleOpen()}
               className="w-full rounded-lg bg-green-700 px-3 py-2 text-sm text-white enabled:hover:bg-green-800 disabled:opacity-50"
             >
-              {resumeLabel}
+              {pendingRestore ? i18n.t("mobile.archive.restorePending") : resumeLabel}
             </button>
+            {pendingRestore && legacyPending && (
+              <button
+                data-testid="session-abandon"
+                type="button"
+                className="mt-2 text-sm underline"
+                onClick={() => void abandonRestore()}
+              >
+                {i18n.t("mobile.archive.restoreAbandon")}
+              </button>
+            )}
             {reason && (
               <p
                 data-testid="resume-blocked-reason"
@@ -645,7 +768,7 @@ export default function ArchiveDetail({
             )}
             {resumeStatus !== null && (
               <p
-                data-testid="resume-status"
+                data-testid={pendingRestore ? "session-open-pending-hint" : "resume-status"}
                 role="status"
                 aria-live="polite"
                 className={`mt-1 text-center text-xs ${
@@ -668,6 +791,10 @@ export default function ArchiveDetail({
               </p>
             )}
           </>
+        ) : (
+          <p data-testid="archive-readonly" className="text-sm text-[var(--mut)]">
+            {i18n.t("mobile.archive.readOnly")}
+          </p>
         )}
       </div>
 
@@ -690,7 +817,9 @@ export default function ArchiveDetail({
                     return;
                   }
                   const epochAtStart = owner.epoch;
-                  deleteArchivedSession(session.sessionId, owner.hostId, {
+                  deleteArchivedSession(session.sessionId, {
+                    expectedHostId: owner.hostId,
+                    instanceId: owner.instanceId,
                     agentType: owner.agentType,
                     projectPath: owner.projectPath,
                     lastSeenAt: owner.lastSeenAt,
@@ -734,6 +863,7 @@ export default function ArchiveDetail({
                   hostId: hostId ?? "",
                   epoch: currentPairingEpoch(),
                   agentType: session.agentType,
+                  instanceId: session.instanceId,
                   projectPath: session.projectPath,
                   // 原文透传：不做格式转换/trim，后端按同一文本比对版本
                   lastSeenAt: typeof session.lastSeenAt === "string" ? session.lastSeenAt : "",

@@ -7139,6 +7139,84 @@ impl DesktopIpcAdapter {
         found.map(str::to_owned)
     }
 
+    /// 同时读取入口运行态并绑定显式插队的 owner 与回合观察。
+    pub(crate) async fn priority_turn_scope(
+        &self,
+        key: &ThreadKey,
+        requested_stop: Option<&str>,
+    ) -> Option<(
+        crate::services::codex_control::SendGate,
+        Arc<super::mirror::PriorityTurnScope>,
+    )> {
+        use crate::services::codex_control::SendGate;
+        let mut mirrors = self.inner.mirrors.lock().await;
+        let mirror = mirrors.get_mut(key)?;
+        let (runtime, pending) = mirror.operation_preview();
+        let gate = if mirror.is_stale() {
+            SendGate::StateUnknown
+        } else if pending {
+            SendGate::NativePending
+        } else {
+            match runtime.as_str() {
+                // 新鲜镜像的 unknown 沿用入口的停止确认语义。发送仍须通过下方的写前门。
+                "active" | "unknown" => SendGate::Busy,
+                "idle" | "failed" => SendGate::Clear,
+                _ => SendGate::StateUnknown,
+            }
+        };
+        let expected_stop = requested_stop.filter(|_| gate == SendGate::Busy);
+        Some((gate, mirror.watch_priority_turns(expected_stop)?))
+    }
+
+    /// 无法读取镜像时等待。若连接刚换代，或曾有新回合，本次授权失效。
+    pub(crate) fn priority_scope_gate(
+        &self,
+        key: &ThreadKey,
+        scope: &super::mirror::PriorityTurnScope,
+        stopped_turn: Option<&str>,
+        remote_generation: u64,
+    ) -> Option<crate::services::codex_control::SendGate> {
+        use crate::services::codex_control::SendGate;
+        let lease = &scope.lease;
+        if !self.inner.remote_write_generation.valid(remote_generation)
+            || self.inner.epoch.load(Ordering::SeqCst) != lease.epoch
+        {
+            return None;
+        }
+        {
+            let Ok(owners) = self.inner.owners.try_lock() else {
+                return Some(SendGate::StateUnknown);
+            };
+            if !owners.is_current(lease) {
+                return None;
+            }
+        }
+        let Ok(mirrors) = self.inner.mirrors.try_lock() else {
+            return Some(SendGate::StateUnknown);
+        };
+        let mirror = mirrors.get(key)?;
+        if scope.invalid()
+            || mirror.lease() != Some(lease)
+            || mirror.is_stale()
+            || stopped_turn.is_some_and(|turn| {
+                // 已核对的目标终态可跨历史窗口裁剪，仍在窗口内的目标必须继续通过终态校验。
+                !mirror.turn_is_terminal(turn)
+                    && (!scope.observed_stop_terminal(turn) || mirror.turn_ids().contains(turn))
+            })
+        {
+            return None;
+        }
+        let (runtime, pending) = mirror.operation_preview();
+        if pending {
+            return Some(SendGate::NativePending);
+        }
+        match runtime.as_str() {
+            "active" => None,
+            "idle" | "failed" => Some(SendGate::Clear),
+            _ => Some(SendGate::StateUnknown),
+        }
+    }
+
     /// **派发边界快照**（2026-10-20 复审 P1）：ensure 之后、start-turn 之前的忙态与
     /// 已存在 Turn 集合，**同一把镜像锁**取出（保证两判据来自同一时刻状态）。
     /// 忙 = active/unknown **或任一 pending 在场**（S2：入队与写出之间新出现的原生
@@ -7907,6 +7985,7 @@ impl DesktopIpcAdapter {
                 admission: None,
                 auto_relay_write_plan: None,
                 relay_write_boundary: None,
+                first_write_deadline: None,
             }),
             None,
             None,
@@ -8799,7 +8878,9 @@ impl DesktopIpcAdapter {
             async_write_recheck,
             wire_text,
         };
+        let first_write_deadline = write_context.and_then(|context| context.first_write_deadline);
         let request_fut = if frame_admission.is_some()
+            || first_write_deadline.is_some()
             || auto_relay_first_poll.is_some()
             || relay_write_boundary.is_some()
         {
@@ -8808,6 +8889,7 @@ impl DesktopIpcAdapter {
                 frame_admission,
                 auto_relay_first_poll,
                 relay_write_boundary,
+                first_write_deadline,
             )
         } else {
             conn.request(request)
@@ -9512,19 +9594,24 @@ type SourceActorPauseGate = (
 );
 
 #[cfg(test)]
-static SOURCE_ACTOR_PAUSE_GATE: std::sync::Mutex<Option<SourceActorPauseGate>> =
-    std::sync::Mutex::new(None);
+static SOURCE_ACTOR_PAUSE_GATES: std::sync::Mutex<Vec<SourceActorPauseGate>> =
+    std::sync::Mutex::new(Vec::new());
 
 /// 驻停点：仅命中 armed 的 thread_id；一次性取走 gate 后等待 resume。
+///
+/// **按 thread_id 存多槽而不是全局单槽**：并行测试各自武装自己的 thread_id，
+/// 单槽会让后武装者覆盖先武装者（丢弃其 entered sender）→ 先者收到 `RecvError`
+/// 并误判「handler 没到驻停点」。同 ID 重复武装仍只服务一次（取走唯一命中项）。
 #[cfg(test)]
 async fn test_pause_after_source_ticket(thread_id: &str) {
     let gate = {
-        let mut gate = SOURCE_ACTOR_PAUSE_GATE.lock().unwrap();
-        if gate.as_ref().is_some_and(|(id, _, _)| id == thread_id) {
-            gate.take()
-        } else {
-            None
-        }
+        let mut gates = SOURCE_ACTOR_PAUSE_GATES
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        gates
+            .iter()
+            .position(|(id, _, _)| id == thread_id)
+            .map(|index| gates.remove(index))
     };
     if let Some((_, entered, resume)) = gate {
         let _ = entered.send(());
@@ -9542,14 +9629,21 @@ fn arm_source_actor_pause(
 ) {
     let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
     let (resume_tx, resume_rx) = tokio::sync::oneshot::channel();
-    *SOURCE_ACTOR_PAUSE_GATE.lock().unwrap() = Some((thread_id.to_string(), entered_tx, resume_rx));
+    SOURCE_ACTOR_PAUSE_GATES
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .push((thread_id.to_string(), entered_tx, resume_rx));
     (entered_rx, resume_tx)
 }
 
-/// RAII 清理：移除未消费的 gate，不留跨测试驻停点（测试侧 guard Drop 调用）。
+/// RAII 清理：只移除本测试武装的那一槽（按 thread_id 精确匹配），既不留跨测试
+/// 驻停点，也不误清并行测试仍在等待的槽。
 #[cfg(test)]
-fn clear_source_actor_pause() {
-    *SOURCE_ACTOR_PAUSE_GATE.lock().unwrap() = None;
+fn clear_source_actor_pause(thread_id: &str) {
+    let mut gates = SOURCE_ACTOR_PAUSE_GATES
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    gates.retain(|(id, _, _)| id != thread_id);
 }
 
 /// state-changed：来源核对（R2.4）→ 原子应用 → changed 发布 / need_snapshot 或
@@ -10631,7 +10725,7 @@ mod dispatch_tests {
         use crate::remote::codex_ipc::StoreProbeLedger;
         use crate::remote::pairing::DeviceStore;
         let conn = rusqlite::Connection::open_in_memory().unwrap();
-        crate::database::schema::init(&conn);
+        let _ = crate::database::schema::init(&conn);
         crate::database::migration::migrate(&conn).unwrap();
         let db = Arc::new(std::sync::Mutex::new(conn));
         let adapter = DesktopIpcAdapter::new(
@@ -10839,7 +10933,7 @@ mod dispatch_tests {
             }
         }
         let conn = rusqlite::Connection::open_in_memory().unwrap();
-        crate::database::schema::init(&conn);
+        let _ = crate::database::schema::init(&conn);
         crate::database::migration::migrate(&conn).unwrap();
         let db = Arc::new(std::sync::Mutex::new(conn));
         let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
@@ -10915,7 +11009,7 @@ mod dispatch_tests {
             .is_none());
         {
             let conn = db.lock().unwrap();
-            crate::database::schema::init(&conn);
+            let _ = crate::database::schema::init(&conn);
             crate::database::migration::migrate(&conn).unwrap();
         }
         assert_eq!(
@@ -13338,7 +13432,7 @@ mod pr202_hint_init_tests {
         use crate::remote::codex_evidence::StoreInteractionHints;
         use crate::remote::pairing::DeviceStore;
         let conn = rusqlite::Connection::open_in_memory().unwrap();
-        crate::database::schema::init(&conn);
+        let _ = crate::database::schema::init(&conn);
         crate::database::migration::migrate(&conn).unwrap();
         let store = Arc::new(StoreInteractionHints::new(DeviceStore::Owned(Arc::new(
             std::sync::Mutex::new(conn),
@@ -14088,7 +14182,7 @@ mod b1_transition_forwarder_tests {
         let writer = rusqlite::Connection::open(&path).unwrap();
         writer.execute_batch("PRAGMA journal_mode=DELETE").unwrap();
         writer.busy_timeout(Duration::from_secs(20)).unwrap();
-        crate::database::schema::init(&writer);
+        let _ = crate::database::schema::init(&writer);
         crate::database::migration::migrate(&writer).unwrap();
         let epoch =
             crate::database::dao::codex_interactions::next_hint_epoch_conn(&writer).unwrap();
@@ -14537,7 +14631,7 @@ mod b1_a22_contract_tests {
         let path = dir.path().join("a22-isolated.sqlite");
         let conn = rusqlite::Connection::open(&path).unwrap();
         conn.execute_batch("PRAGMA journal_mode=DELETE").unwrap();
-        crate::database::schema::init(&conn);
+        let _ = crate::database::schema::init(&conn);
         crate::database::migration::migrate(&conn).unwrap();
         (dir, Arc::new(std::sync::Mutex::new(conn)))
     }
@@ -15371,7 +15465,7 @@ mod b1_t101_handoff_tests {
             .await
             .is_ok();
         resume_tx.send(()).unwrap();
-        clear_source_actor_pause();
+        clear_source_actor_pause("hand-a");
         let landed = wait_fresh_mirror(&adapter, &key, 100, "owner-2").await;
         assert!(
             !init_arrived && !landed,
@@ -15449,7 +15543,7 @@ mod b1_t101_handoff_tests {
         // 已非现行，旧观察者的写请求在 apply 前被 is_current 拒绝。
         drop(peer);
         resume_tx.send(()).unwrap();
-        clear_source_actor_pause();
+        clear_source_actor_pause("hand-b");
         let mut peer2 = Peer::new(server2);
         bootstrap_epoch(
             &adapter,
@@ -15610,7 +15704,7 @@ mod b1_t101_handoff_tests {
         let path = dir.path().join("a4-handoff.sqlite");
         let conn = rusqlite::Connection::open(&path).unwrap();
         conn.execute_batch("PRAGMA journal_mode=DELETE").unwrap();
-        crate::database::schema::init(&conn);
+        let _ = crate::database::schema::init(&conn);
         crate::database::migration::migrate(&conn).unwrap();
         let conn = Arc::new(std::sync::Mutex::new(conn));
         let store = Arc::new(crate::remote::codex_evidence::StoreInteractionHints::new(

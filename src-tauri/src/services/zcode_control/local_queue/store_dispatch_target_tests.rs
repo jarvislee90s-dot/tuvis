@@ -90,7 +90,7 @@ fn reopening_dispatch_recovers_original_action_as_unknown_without_redispatch() {
     let path = dir.path().join("queue.sqlite");
     let open = || {
         let conn = rusqlite::Connection::open(&path).unwrap();
-        crate::database::schema::init(&conn);
+        crate::database::schema::init(&conn).unwrap();
         crate::database::migration::migrate(&conn).unwrap();
         SqlLocalQueueStore::new(DeviceStore::Owned(std::sync::Arc::new(
             std::sync::Mutex::new(conn),

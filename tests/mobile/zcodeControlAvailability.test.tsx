@@ -1,3 +1,4 @@
+import { installConfirmedTarget, resetConfirmedTarget } from "./support/confirmedTarget";
 // tests/mobile/zcodeControlAvailability.test.tsx — A5（设计 §4.3/§5.1）：
 // ZCode 手机控制面的可用性只由**活的统一控制路径**承担：SessionDetail 对 zcode 会话
 // 路由到 ZcodeControlPanel（连接态只来自官方 GET），旧 composer 的 ZCode 只读分支
@@ -138,6 +139,7 @@ function installDetailFetch() {
     if (url.includes("/session-messages")) {
       return new Response(
         JSON.stringify({
+          hostId: "test-host",
           messages: [
             msg({ seq: 0, kind: "user", content: "合成正文甲" }),
             msg({ seq: 1, kind: "assistant", content: "合成正文乙" }),
@@ -149,14 +151,24 @@ function installDetailFetch() {
     }
     if (url.includes("/session-files")) {
       return new Response(
-        JSON.stringify({ files: [fileEntry("/tmp/proj/synthetic.rs")], truncated: false }),
+        JSON.stringify({
+          hostId: "test-host",
+          files: [fileEntry("/tmp/proj/synthetic.rs")],
+          truncated: false,
+        }),
         { status: 200 }
       );
     }
     if (url.includes("/host")) {
       return new Response(
         JSON.stringify({
-          host: { name: "n", platform: "windows", version: "0", bootId: "boot-test" },
+          host: {
+            hostId: "test-host",
+            name: "n",
+            platform: "windows",
+            version: "0",
+            bootId: "boot-test",
+          },
           enabledTools: [],
           installedTools: [],
         }),
@@ -174,7 +186,7 @@ function installDetailFetch() {
       return new Response(JSON.stringify(info), { status: 200 });
     }
     if (url.includes("/session-queue")) {
-      return new Response(JSON.stringify({ items: [] }), { status: 200 });
+      return new Response(JSON.stringify({ hostId: "test-host", items: [] }), { status: 200 });
     }
     if (url.includes("/channel")) {
       return new Response(
@@ -211,7 +223,8 @@ function installInjectableFetch() {
         { status: 200 }
       );
     }
-    if (url.includes("/session-queue")) return new Response(JSON.stringify({ items: [] }));
+    if (url.includes("/session-queue"))
+      return new Response(JSON.stringify({ hostId: "test-host", items: [] }));
     if (url.includes("/channel")) {
       return new Response(
         JSON.stringify({ via: "lan", limited: false, est_mbps_down: 0, est_mbps_up: 0 })
@@ -260,11 +273,13 @@ const legacySendCalls = () =>
   }).length;
 
 beforeEach(() => {
+  installConfirmedTarget({ hostId: "test-host" });
   controlRoute = { kind: "missing" };
   // jsdom 无 EventSource；显式置空让 hook 走「GET 首拍权威」路径（本文件只测可用性）。
   vi.stubGlobal("EventSource", undefined);
 });
 afterEach(() => {
+  resetConfirmedTarget();
   cleanup();
   vi.unstubAllGlobals();
 });

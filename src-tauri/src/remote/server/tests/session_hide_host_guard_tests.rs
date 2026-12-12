@@ -56,7 +56,7 @@ fn hide_side_effect_state() -> (Arc<RemoteState>, HideSideEffectProbe) {
             })
         });
         let reads = probe.reads.clone();
-        s.unread_mark_read = Arc::new(move |tool, id| {
+        s.unread_mark_read = Arc::new(move |tool, id, _instance| {
             reads
                 .lock()
                 .expect("测试单线程持锁")
@@ -174,6 +174,7 @@ async fn c04_session_hide_matching_expected_host_id_archives_app_session() {
     let body = serde_json::json!({
         "sessionId": SESSION_ID,
         "expectedHostId": TEST_HOST_ID,
+        "agentType":"codex",
     })
     .to_string();
     let (status, response_body) = post_hide(&app, &body).await;
@@ -206,4 +207,16 @@ async fn c04_session_hide_matching_expected_host_id_archives_app_session() {
         vec![SESSION_ID],
         "正例必须写隐藏集一次"
     );
+}
+
+#[tokio::test]
+async fn c04_session_hide_missing_tool_refuses_before_scan() {
+    let (state, probe) = hide_side_effect_state();
+    let app = router(state);
+    let body =
+        serde_json::json!({"sessionId":SESSION_ID,"expectedHostId":TEST_HOST_ID}).to_string();
+    let (status, body) = post_hide(&app, &body).await;
+    assert_eq!(status, 400, "{body}");
+    assert!(body.contains("tool_required"));
+    assert_zero_side_effects(&probe);
 }

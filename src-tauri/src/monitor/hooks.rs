@@ -1036,23 +1036,29 @@ pub fn full_spool_evidence_index(
 /// - `Err(())` = 目录/文件读取失败（未知，不得解闸）。
 #[expect(clippy::result_unit_err, reason = "保留现有未知状态接口及调用方判据")]
 pub fn session_spool_cleared(events_dir: &std::path::Path, sid: &str) -> Result<bool, ()> {
+    remaining_spool_sessions(events_dir).map(|set| !set.contains(sid))
+}
+
+pub(crate) fn remaining_spool_sessions(
+    events_dir: &std::path::Path,
+) -> Result<std::collections::HashSet<String>, ()> {
+    let mut sessions = std::collections::HashSet::new();
     let entries = match fs::read_dir(events_dir) {
-        Ok(e) => e,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(true),
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(sessions),
         Err(_) => return Err(()),
     };
     for entry in entries {
         let entry = entry.map_err(|_| ())?;
-        let Some(filename) = entry.file_name().to_str().map(str::to_string) else {
-            continue;
-        };
-        if let Some((fsid, _)) = parse_clear_spool_name(&filename) {
-            if fsid == sid {
-                return Ok(false);
-            }
+        if let Some(sid) = entry
+            .file_name()
+            .to_str()
+            .and_then(parse_spool_sid_for_adapter)
+        {
+            sessions.insert(sid);
         }
     }
-    Ok(true)
+    Ok(sessions)
 }
 
 /// 读取 clear spool 分组但**不删除任何文件**（生产消费方必须先更新 DB 再删除；
@@ -5177,7 +5183,7 @@ mod signal_health_tests {
     /// 内存库（settings 表就绪），供 KV 一次性通知标志断言
     fn mem_conn() -> rusqlite::Connection {
         let conn = rusqlite::Connection::open_in_memory().unwrap();
-        crate::database::schema::init(&conn);
+        crate::database::schema::init(&conn).unwrap();
         conn
     }
 
@@ -5215,6 +5221,8 @@ mod signal_health_tests {
             unread: false,
             turn_termination: crate::session::TurnTermination::Unknown,
             unread_turned_green_at_ms: None,
+            dsh_instance_id: None,
+            dsh_subagent: None,
         }
     }
 

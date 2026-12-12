@@ -1,3 +1,4 @@
+import { installConfirmedTarget, resetConfirmedTarget } from "./support/confirmedTarget";
 // 任务 6：附件图片懒加载与资源生命周期锁。
 // 覆盖：无视口不请求；同会话消费者共享一次请求 / 一个 object URL；最多两个在途；
 // 最后一个消费者离开、换会话、卸载均释放；迟到结果不回填；解码失败回收；
@@ -41,6 +42,7 @@ let revokeObjectURL: ReturnType<typeof vi.fn>;
 let urlSeq = 0;
 
 beforeEach(() => {
+  installConfirmedTarget();
   MockIntersectionObserver.install();
   urlSeq = 0;
   createObjectURL = vi.fn(() => `blob:artifact-${++urlSeq}`);
@@ -60,12 +62,13 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  resetConfirmedTarget();
   cleanup();
   vi.unstubAllGlobals();
 });
 
 function mount(sessionId = "sess-1") {
-  return renderHook(({ sid }: { sid: string }) => useArtifactImages(sid), {
+  return renderHook(({ sid }: { sid: string }) => useArtifactImages(sid, "codex"), {
     initialProps: { sid: sessionId },
   });
 }
@@ -76,7 +79,7 @@ function fileCalls(): string[] {
 
 describe("useArtifactImages：视口门与共享", () => {
   it("StrictMode 开发期「挂载→清理→再挂载」后仍能懒加载（dispose 只释放资源）", async () => {
-    const { result } = renderHook(() => useArtifactImages("sess-strict"), {
+    const { result } = renderHook(() => useArtifactImages("sess-strict", "codex"), {
       wrapper: StrictMode,
     });
     const el = document.createElement("div");
@@ -98,6 +101,23 @@ describe("useArtifactImages：视口门与共享", () => {
     expect(fetchMock).not.toHaveBeenCalled();
     expect(MockIntersectionObserver.instances.length).toBe(1);
     expect(MockIntersectionObserver.instances[0].elements.has(el)).toBe(true);
+  });
+
+  it.each(["permission_denied", "io"])("保留 /file 返回的 %s 原因码", async (reason) => {
+    fetchMock.mockResolvedValueOnce(
+      new Response(JSON.stringify({ error: reason }), {
+        status: 403,
+        headers: { "content-type": "application/json" },
+      })
+    );
+    const { result } = mount();
+    act(() => {
+      result.current.attach("/tmp/a.png", document.createElement("div"));
+      MockIntersectionObserver.triggerAll(true);
+    });
+    await waitFor(() =>
+      expect(result.current.stateFor("/tmp/a.png")).toEqual({ status: "error", url: null, reason })
+    );
   });
 
   it("进入视口才读取；同一路径的两个消费者共享一次请求与同一个 object URL", async () => {

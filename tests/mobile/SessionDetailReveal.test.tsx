@@ -143,7 +143,7 @@ beforeEach(async () => {
   MockIntersectionObserver.install();
   vi.stubGlobal("EventSource", MockEventSource as unknown as typeof EventSource);
   // C04 / C-1：Codex 线程读面需完整目标身份（主机 + 工具）。
-  installConfirmedTarget({ sessions: [["sess-codex", "codex"]] });
+  installConfirmedTarget({ hostId: "boot-host", sessions: [["sess-codex", "codex"]] });
   Object.defineProperty(window, "matchMedia", {
     writable: true,
     configurable: true,
@@ -182,11 +182,12 @@ beforeEach(async () => {
       }
       if (url.includes("/codex/thread")) return json(projection([]));
       if (url.includes("/session-messages")) {
-        return json({ messages: genericMessages, truncated: false });
+        return json({ hostId: "boot-host", messages: genericMessages, truncated: false });
       }
-      if (url.includes("/session-files")) return json({ files: [fileEntry()], truncated: false });
+      if (url.includes("/session-files"))
+        return json({ hostId: "boot-host", files: [fileEntry()], truncated: false });
       if (url.includes("/session-subagents")) return json({ subagents: [] });
-      if (url.includes("/session-queue")) return json({ items: [] });
+      if (url.includes("/session-queue")) return json({ hostId: "boot-host", items: [] });
       if (url.includes("/session-approve-options")) {
         return json({
           available: false,

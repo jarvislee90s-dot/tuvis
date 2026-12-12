@@ -66,16 +66,25 @@ export default function ArchiveBoard({
   // 相对时长基准时钟（react-hooks/purity 禁渲染期调 Date.now，同 Board 惯例）：
   // 挂载时取一次快照。历史页是死数据静态页（页内不轮询），时长冻结在进页时刻即可
   const [now] = useState(() => Date.now());
+  const loadGeneration = useRef(0);
+  useEffect(
+    () => () => {
+      loadGeneration.current += 1;
+    },
+    []
+  );
 
   const load = useCallback(
     async (d: Days, epochAtRequest: number = currentPairingEpoch()) => {
       // F05 修复轮 2：归档操作开始时的 epoch 已过期 → 不发起后续读请求
       if (!isPairingEpochCurrent(epochAtRequest)) return;
+      const generation = ++loadGeneration.current;
       setError(false);
       try {
         const p = await fetchArchivedSessions(d);
         // 旧配对迟到响应：不回写、不判废（B 可能已配对）
         if (!isPairingEpochCurrent(epochAtRequest)) return;
+        if (generation !== loadGeneration.current) return;
         if (p === null) {
           // 403：配对态在本页过期 → 透传 App 回配对页（评审 Minor：原静默吞掉，
           // 用户停在历史页假活状态）
@@ -89,7 +98,8 @@ export default function ArchiveBoard({
         }
         setData(p);
       } catch {
-        if (isPairingEpochCurrent(epochAtRequest)) setError(true);
+        if (generation === loadGeneration.current && isPairingEpochCurrent(epochAtRequest))
+          setError(true);
       }
     },
     [onUnpaired, hostId]
@@ -139,14 +149,22 @@ export default function ArchiveBoard({
             onClick={() => {
               const epochAtStart = currentPairingEpoch();
               const expectedHostId = hostId ?? "";
-              if (!window.confirm(i18n.t("mobile.archive.clearConfirm"))) return;
+              if (
+                !window.confirm(
+                  tool === "all"
+                    ? i18n.t("mobile.archive.clearConfirm")
+                    : i18n.t("mobile.archive.clearToolConfirm", { tool: chipLabel(tool) })
+                )
+              )
+                return;
               if (!isPairingEpochCurrent(epochAtStart)) return;
               setManageError(false);
               // I6：批量清空必须带作用域声明（后端对缺字段一律 400 identity_required，
-              // 旧客户端不再能只凭 session 目标清库）。此处的作用域就是「全部工具归档」，
-              // 用显式令牌 `all` 表达，而不是伪造某个具体工具名。
-              deleteArchivedSession(undefined, expectedHostId, {
-                agentType: ARCHIVE_SCOPE_ALL,
+              // 旧客户端不再能只凭 session 目标清库）。按当前工具筛选决定范围，
+              // 仅「全部」使用显式令牌 `all`。
+              deleteArchivedSession(undefined, {
+                expectedHostId,
+                agentType: tool === "all" ? ARCHIVE_SCOPE_ALL : tool,
               })
                 .then(() => {
                   if (!isPairingEpochCurrent(epochAtStart)) return;
@@ -157,7 +175,9 @@ export default function ArchiveBoard({
                 });
             }}
           >
-            {i18n.t("mobile.archive.clear")}
+            {tool === "all"
+              ? i18n.t("mobile.archive.clear")
+              : i18n.t("mobile.archive.clearTool", { tool: chipLabel(tool) })}
           </button>
         </span>
       </header>
@@ -239,7 +259,7 @@ export default function ArchiveBoard({
       <div className="flex flex-col gap-2 pb-8">
         {rows.map((s) => (
           <button
-            key={s.sessionId}
+            key={JSON.stringify([s.agentType, s.sessionId, s.instanceId])}
             type="button"
             data-testid={`archive-card-${s.sessionId}`}
             onClick={() => onOpenCard(s)}
@@ -364,7 +384,12 @@ export function ArchiveWorkspace({
         {lastDetail !== null && (
           <div data-testid="archive-detail-content" hidden={viewing === null} className="h-full">
             <ArchiveDetail
-              key={lastDetail.sessionId}
+              key={JSON.stringify([
+                hostId,
+                lastDetail.agentType,
+                lastDetail.sessionId,
+                lastDetail.instanceId,
+              ])}
               session={lastDetail}
               onBack={closeDetail}
               onArchiveChanged={(epoch) => {

@@ -12,6 +12,14 @@ pub struct ToolSetting {
     pub enabled: bool,
     pub installed: bool,
     pub managed: bool,
+    /// 通用程序定位结果（claude/codex/kimi/opencode）：来源 + 绝对入口 +
+    /// 真实 binary + 是否包装器。`installed` 仍是安装证据口径，本字段是
+    /// 「可起窗入口」口径——两者分开申报，不把安装证据冒充可启动。
+    pub program: Option<crate::linker::program_locator::ResolvedProgram>,
+    /// 定位失败原因（None = 未尝试或已命中）
+    pub program_error: Option<String>,
+    /// 桌面显式选择的绝对路径（未设置 = None，前端据此显示「自动」）
+    pub explicit_path: Option<String>,
 }
 
 #[derive(Debug, Clone, serde::Deserialize)]
@@ -41,14 +49,34 @@ pub fn get_tool_settings() -> Vec<ToolSetting> {
         .iter()
         .filter_map(|id| {
             let adapter = crate::adapter::adapter_by_id(id)?;
+            // 程序定位（四家才尝试；其余 None 保持既有语义）
+            let (program, program_error) =
+                if crate::linker::program_locator::LOCATOR_TOOLS.contains(id) {
+                    match crate::linker::program_locator::resolve_tool_program(id) {
+                        Ok(program) => (Some(program), None),
+                        Err(error) => (None, Some(format!("{}: {}", error.code, error.message))),
+                    }
+                } else {
+                    (None, None)
+                };
             Some(ToolSetting {
                 tool_id: id.to_string(),
                 name: adapter.name().to_string(),
                 enabled: agent_tool::get_tool_enabled(id),
-                // issue #36-7：与 detect_all_tools 同口径（dir OR CLI），装了 CLI
-                // 但从未运行过（无 base 目录）的工具不再显示「未检测到」
-                installed: crate::linker::detector::is_tool_installed(adapter.as_ref()),
+                // 安装证据 = 配置线索（base 目录原生内容 / PATH 旧探测）∨ 通用定位
+                // 已解析（显式选择或已知安装位命中）——手选/已知目录可启动却显示
+                // 「未检测到」的误报由此消除；「已发现但不可启动」仍由 program
+                // 字段与 programError 分开申报。
+                installed: crate::linker::detector::is_tool_installed(adapter.as_ref())
+                    || program.is_some(),
                 managed: tool_has_managed_content(id),
+                program,
+                program_error,
+                explicit_path: crate::database::dao::settings::get_setting(
+                    &crate::linker::program_locator::setting_key(id),
+                )
+                .map(|path| path.trim().to_string())
+                .filter(|path| !path.is_empty()),
             })
         })
         .collect()
@@ -681,8 +709,8 @@ mod ensure_guard_tests {
     #[test]
     fn ensure_tool_enabled_conn_blocks_disabled_tool() {
         let conn = rusqlite::Connection::open_in_memory().unwrap();
-        crate::database::schema::init(&conn);
-        agent_tool::ensure_tool_rows_conn(&conn);
+        crate::database::schema::init(&conn).unwrap();
+        let _ = agent_tool::ensure_tool_rows_conn(&conn);
         agent_tool::set_tool_enabled_conn(&conn, "opencode", false);
         let err = ensure_tool_enabled_conn(&conn, "opencode").unwrap_err();
         assert_eq!(

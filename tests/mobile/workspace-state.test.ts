@@ -49,6 +49,20 @@ afterEach(() => {
 });
 
 describe("workspaceKey：主机 + 工具 + 会话身份", () => {
+  it("同工具同 SID 的 OpenCode 窗口与 DSH 实例独立保存草稿", () => {
+    const store = createWorkspaceStore();
+    const keys = [
+      ...["w1", "w2"].map((windowIdentity) =>
+        workspaceKey("host", { agentType: "opencode", id: "same", pid: 42, windowIdentity })
+      ),
+      ...["a", "b"].map((dshInstanceId) =>
+        workspaceKey("host", { agentType: "dsh", id: "same", dshInstanceId })
+      ),
+    ];
+    keys.forEach((key, i) => store.setDraft(key, String(i)));
+    expect(keys.map((key) => store.get(key).draft)).toEqual(["0", "1", "2", "3"]);
+  });
+
   it("键 = scope|agentType:id，不同主机 / 工具 / 会话互不相等", () => {
     expect(workspaceKey("https://host-a", SESSION_A)).toBe("https://host-a|claude:sess-a");
     expect(workspaceKey("https://host-b", SESSION_A)).not.toBe(
@@ -1210,4 +1224,21 @@ describe("挂载/卸载模拟：状态不再由单个 SessionDetail 生命周期
     expect(store.get("some-key")).not.toBe(EMPTY_WORKSPACE_STATE);
     expect(store.get("some-key")).toEqual(EMPTY_WORKSPACE_STATE as WorkspaceState);
   });
+});
+
+it("终端防重记录随工作区和配对代际隔离，旧回执不能写入新作用域", () => {
+  const store = createWorkspaceStore();
+  const a = workspaceKey("host", SESSION_A);
+  const b = workspaceKey("host", SESSION_B);
+  const epoch = currentPairingEpoch();
+  const old = store.terminalReceipts(a, "A", epoch);
+  old.setUnknown("original");
+  expect(store.terminalReceipts(b, "B", epoch).snapshot().unknown).toBeNull();
+  expect(store.terminalReceipts(a, "A", epoch).snapshot().unknown).toBe("original");
+  const next = store.terminalReceipts(a, "A", epoch + 1);
+  old.setUnknown("late");
+  expect(next.snapshot().unknown).toBeNull();
+  next.setUnknown("fresh");
+  store.drop(a);
+  expect(store.terminalReceipts(a, "A", epoch + 1).snapshot().unknown).toBeNull();
 });

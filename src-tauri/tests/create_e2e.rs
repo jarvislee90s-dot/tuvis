@@ -939,6 +939,7 @@ async fn c9_http_harness(
                 .data
                 .clone()
         }),
+        board_snapshot_source: None,
         fresh_session_snapshot: Box::new(|_| {
             multi_agents_manager_lib::adapter::scan_bus::FreshSnapshot::from_snapshot(
                 &multi_agents_manager_lib::adapter::scan_bus::scan_now_blocking(),
@@ -982,7 +983,7 @@ async fn c9_http_harness(
         board_hidden_ids: Box::new(Vec::new),
         board_hidden_hide: std::sync::Arc::new(|_| 0usize),
         board_hidden_unhide: std::sync::Arc::new(|_| 0usize),
-        unread_mark_read: std::sync::Arc::new(|_, _| ()),
+        unread_mark_read: std::sync::Arc::new(|_, _, _| ()),
         session_close: std::sync::Arc::new(|_| Ok(())),
         sse_registry: Arc::new(SseRegistry::default()),
         max_devices_source: Box::new(|| 3),
@@ -999,7 +1000,18 @@ async fn c9_http_harness(
         screen_probe: Arc::new(|_sid: &str, pid: u32| read_screen_lines(pid)),
 
         codex_control: multi_agents_manager_lib::remote::codex_ipc::CodexControlHub::disabled_arc(),
+        dsh_control: multi_agents_manager_lib::services::dsh_control::disabled_arc(),
+        dsh_console_mount: None,
+        dsh_console_upstream_source: None,
+        dsh_auto_adapt_source: std::sync::Arc::new(|| true),
         desktop_language: Default::default(),
+        // 任务 8：OpenCode 原生交互中枢——禁用默认（惰性容器零 IO；本 E2E 不触原生
+        // 路由，业务断言不变）
+        opencode_native: Arc::new(
+            multi_agents_manager_lib::services::opencode_native::NativeHub::new(
+                DeviceStore::memory(),
+            ),
+        ),
     });
 
     // ② 预置配对设备（内存库直插设备行；cookie 名 mam_device——m9r 先例）

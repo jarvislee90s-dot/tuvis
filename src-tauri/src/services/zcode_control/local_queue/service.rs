@@ -7345,7 +7345,7 @@ mod tests {
         let path = dir.path().join("queue.sqlite");
         let open = || {
             let conn = rusqlite::Connection::open(&path).unwrap();
-            crate::database::schema::init(&conn);
+            let _ = crate::database::schema::init(&conn);
             crate::database::migration::migrate(&conn).unwrap();
             SqlLocalQueueStore::new(DeviceStore::Owned(Arc::new(std::sync::Mutex::new(conn))))
         };
@@ -8582,7 +8582,7 @@ mod tests {
         let path = dir.path().join("queue.sqlite");
         let open = || {
             let conn = rusqlite::Connection::open(&path).unwrap();
-            crate::database::schema::init(&conn);
+            let _ = crate::database::schema::init(&conn);
             crate::database::migration::migrate(&conn).unwrap();
             DeviceStore::Owned(Arc::new(std::sync::Mutex::new(conn)))
         };
@@ -9658,7 +9658,7 @@ mod tests {
         let path = dir.path().join("z03-no-snapshot.sqlite");
         let open = || {
             let conn = rusqlite::Connection::open(&path).unwrap();
-            crate::database::schema::init(&conn);
+            crate::database::schema::init(&conn).unwrap();
             crate::database::migration::migrate(&conn).unwrap();
             SqlLocalQueueStore::new(DeviceStore::Owned(Arc::new(Mutex::new(conn))))
         };
@@ -9813,7 +9813,7 @@ mod tests {
         let path = dir.path().join("queue.sqlite");
         let open = || {
             let conn = rusqlite::Connection::open(&path).unwrap();
-            crate::database::schema::init(&conn);
+            crate::database::schema::init(&conn).unwrap();
             crate::database::migration::migrate(&conn).unwrap();
             SqlLocalQueueStore::new(DeviceStore::Owned(Arc::new(Mutex::new(conn))))
         };
@@ -10316,7 +10316,7 @@ mod tests {
         };
         {
             let conn = rusqlite::Connection::open(&path).unwrap();
-            crate::database::schema::init(&conn);
+            crate::database::schema::init(&conn).unwrap();
             for column in [
                 "result_type",
                 "previous_turn_active",
@@ -10376,7 +10376,7 @@ mod tests {
         }
         let open = || {
             let conn = rusqlite::Connection::open(&path).unwrap();
-            crate::database::schema::init(&conn);
+            crate::database::schema::init(&conn).unwrap();
             crate::database::migration::migrate(&conn).unwrap();
             let db = DeviceStore::Owned(std::sync::Arc::new(std::sync::Mutex::new(conn)));
             let store = SqlLocalQueueStore::new(db.clone());

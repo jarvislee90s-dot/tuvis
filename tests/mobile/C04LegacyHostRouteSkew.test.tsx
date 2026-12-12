@@ -267,7 +267,11 @@ describe("C04 新客户端 × 旧宿主：删除只走受保护路由", () => {
 
       // A 下建立的确认：携带 A 的稳定 hostId 与用户确认的原记录版本，旧 B 会忽略它。
       const outcome = await settle(
-        deleteArchivedSession(SESSION_ID, HOST_A, { agentType: "codex", lastSeenAt: SEEN })
+        deleteArchivedSession(SESSION_ID, {
+          expectedHostId: HOST_A,
+          agentType: "codex",
+          lastSeenAt: SEEN,
+        })
       );
 
       // 先看危险副作用：旧宿主的原 DELETE 若被触达，B 的历史已经被删。
@@ -295,7 +299,9 @@ describe("C04 新客户端 × 旧宿主：删除只走受保护路由", () => {
   it("旧宿主拒绝受保护清空路由时，不回退原 DELETE（A 的旧确认不得清空 B）", async () => {
     const harness = installLegacyHostHarness(403);
 
-    const outcome = await settle(deleteArchivedSession(undefined, HOST_A, { agentType: "all" }));
+    const outcome = await settle(
+      deleteArchivedSession(undefined, { expectedHostId: HOST_A, agentType: "all" })
+    );
 
     expect(harness.legacyDeletes, "清空确认不得回退旧宿主的原 DELETE").toEqual([]);
     expect(outcome).toMatchObject({
@@ -317,7 +323,7 @@ describe("C04 新客户端 × 旧宿主：删除只走受保护路由", () => {
 
     for (const bad of ["", "   "]) {
       await expect(
-        deleteArchivedSession(bad, HOST_A, { agentType: "codex", lastSeenAt: SEEN })
+        deleteArchivedSession(bad, { expectedHostId: HOST_A, agentType: "codex", lastSeenAt: SEEN })
       ).rejects.toMatchObject({
         status: 400,
       });
@@ -341,7 +347,9 @@ describe("C04 新客户端 × 旧宿主：close/hide/unhide 只走受保护路�
     async (_name, action, guardedPath, legacyAction) => {
       const harness = installLegacyHostHarness(403);
 
-      const outcome = await settle(action(SESSION_ID, HOST_A));
+      const outcome = await settle(
+        action(SESSION_ID, { expectedHostId: HOST_A, agentType: "codex" })
+      );
 
       expect(
         harness.legacyActions,
@@ -366,7 +374,11 @@ describe("C04 新客户端 × 新宿主：受保护路由正例", () => {
     const harness = installGuardedHostHarness();
 
     const outcome = await settle(
-      deleteArchivedSession(SESSION_ID, HOST_A, { agentType: "codex", lastSeenAt: SEEN })
+      deleteArchivedSession(SESSION_ID, {
+        expectedHostId: HOST_A,
+        agentType: "codex",
+        lastSeenAt: SEEN,
+      })
     );
 
     expect(harness.legacyDeletes, "正例也不得走旧路径").toEqual([]);
@@ -378,9 +390,9 @@ describe("C04 新客户端 × 新宿主：受保护路由正例", () => {
     const harness = installGuardedHostHarness();
 
     const outcomes = [
-      await settle(closeSession(SESSION_ID, HOST_A)),
-      await settle(hideSession(SESSION_ID, HOST_A)),
-      await settle(unhideSession(SESSION_ID, HOST_A)),
+      await settle(closeSession(SESSION_ID, { expectedHostId: HOST_A, agentType: "codex" })),
+      await settle(hideSession(SESSION_ID, { expectedHostId: HOST_A, agentType: "codex" })),
+      await settle(unhideSession(SESSION_ID, { expectedHostId: HOST_A, agentType: "codex" })),
     ];
 
     expect(harness.legacyActions, "正例也不得走旧端点").toEqual([]);

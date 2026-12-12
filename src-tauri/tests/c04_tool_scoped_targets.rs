@@ -1,7 +1,7 @@
 //! C04 / C-6 + I6 + C-1：会话目标身份（host + tool + session_id）在**生产入口**的契约。
 //!
 //! 背景（2026-12-02 复审 C-6 / I6 / C-1）：`session_id` 只在工具内唯一，队列行本身
-//! 携带 `agent_type`，归档行的 `agent_type` 可被生产注册路径原地 UPDATE。只按
+//! 携带 `agent_type`，归档主键还包括工具和实例。只按
 //! `session_id` 出手的端点会在「同 id 不同工具」时混列、错写、误删。
 //!
 //! 本文件锁定三类事实，全部在真实 router + 真实 DAO/内存库上取数：
@@ -12,7 +12,7 @@
 //!    同 id 属于别的工具 → 409 `tool_mismatch`；三者都必须在落盘之前（目标目录里
 //!    **零文件**）。
 //! 3. **I6 归档删除**：缺 `agent_type` → 400 `identity_required` 且删除缝零调用；
-//!    生产注册路径把旧行 UPDATE 成另一工具后，旧身份删除影响 0 行、新行仍在；
+//!    同名会话被另一工具重用后，旧身份删除影响 0 行、新行仍在；
 //!    正确身份删除恰好一次。
 //!
 //! 隔离纪律：`DeviceStore::memory()` + 注入式 host/session 源；附件用例在
@@ -68,6 +68,9 @@ const SHARED_SID: &str = "c04-scoped-shared";
 
 fn session(id: &str, tool: AgentType, pid: u32, cwd: &str) -> Session {
     Session {
+        dsh_instance_id: None,
+        dsh_subagent: None,
+
         id: id.into(),
         agent_type: tool,
         project_name: "c04-scoped".into(),
@@ -140,6 +143,15 @@ fn harness(sessions: Vec<Session>) -> Harness {
     let src = sessions.clone();
     let fresh = sessions;
     let state = Arc::new(RemoteState {
+        board_snapshot_source: None,
+        dsh_control: multi_agents_manager_lib::services::dsh_control::disabled_arc(),
+        dsh_console_mount: None,
+        dsh_console_upstream_source: None,
+        dsh_auto_adapt_source: std::sync::Arc::new(|| false),
+        opencode_native: std::sync::Arc::new(
+            multi_agents_manager_lib::services::opencode_native::NativeHub::new(store.clone()),
+        ),
+
         ui_config_source: Box::new(|| None),
         subagent_source: std::collections::HashMap::new(),
         subagent_message_source: std::collections::HashMap::new(),
@@ -151,6 +163,9 @@ fn harness(sessions: Vec<Session>) -> Harness {
         }),
         fresh_session_snapshot: Box::new(move |_| {
             multi_agents_manager_lib::adapter::scan_bus::FreshSnapshot {
+                window_creations: Default::default(),
+                version: 1,
+
                 data: SessionsResponse {
                     total_count: fresh.len(),
                     waiting_count: 0,
@@ -189,7 +204,7 @@ fn harness(sessions: Vec<Session>) -> Harness {
         board_hidden_ids: Box::new(Vec::new),
         board_hidden_hide: Arc::new(|_| 0usize),
         board_hidden_unhide: Arc::new(|_| 0usize),
-        unread_mark_read: Arc::new(|_, _| ()),
+        unread_mark_read: Arc::new(|_, _, _| ()),
         session_close: Arc::new(|_| Ok(())),
         sse_registry: Arc::new(SseRegistry::default()),
         max_devices_source: Box::new(|| 3),
@@ -230,7 +245,8 @@ impl multi_agents_manager_lib::inject::engine::Injector for RecordingInjector {
             .push((pid, text.into()));
         Ok(())
     }
-    fn locate_and_send_key_inner(&self, _pid: u32, _key: &str) -> Result<(), String> {
+    fn locate_and_send_key_inner(&self, pid: u32, key: &str) -> Result<(), String> {
+        self.calls.lock().unwrap().push((pid, format!("key:{key}")));
         Ok(())
     }
 }
@@ -295,7 +311,7 @@ async fn send_without_agent_type_is_rejected_before_any_write() {
         "被拒绝的发送不得注入任何正文"
     );
     // 队列也必须为空（零入队）：走工具范围的列表接口读。
-    let q = format!("/m/api/v1/session-queue?session_id={SHARED_SID}&agent_type=claude");
+    let q = format!("/m/api/v1/session-queue?session_id={SHARED_SID}&expected_host_id={HOST_ID}&agent_type=claude");
     let (qstatus, qbody) = call(&app, req("GET", &q, None)).await;
     assert_eq!(qstatus, 200, "{qbody}");
     let items: serde_json::Value = serde_json::from_str(&qbody).expect("合法 JSON");
@@ -325,14 +341,21 @@ async fn send_to_other_tools_session_is_tool_mismatch_and_writes_nothing() {
     let value: serde_json::Value = serde_json::from_str(&response).expect("合法 JSON");
     assert_eq!(value["error"], "tool_mismatch", "{response}");
     assert!(h.injector.calls().is_empty(), "错工具的会话不得收到正文");
-    let q = format!("/m/api/v1/session-queue?session_id={SHARED_SID}&agent_type=claude");
-    let (_, qbody) = call(&app, req("GET", &q, None)).await;
-    let items: serde_json::Value = serde_json::from_str(&qbody).expect("合法 JSON");
+    let q = format!("/m/api/v1/session-queue?session_id={SHARED_SID}&expected_host_id={HOST_ID}&agent_type=claude");
+    let (status, qbody) = call(&app, req("GET", &q, None)).await;
     assert_eq!(
-        items["items"].as_array().map(Vec::len),
-        Some(0),
-        "错工具的发送不得在本工具队列留行：{qbody}"
+        status, 404,
+        "没有对应工具的活会话或队列行，不得泄露其他工具的数据：{qbody}"
     );
+    let total: i64 = h.state.store.with(|conn| {
+        conn.query_row(
+            "SELECT COUNT(*) FROM inject_queue WHERE session_id=?1",
+            [SHARED_SID],
+            |row| row.get(0),
+        )
+        .unwrap()
+    });
+    assert_eq!(total, 0, "错工具发送不得在任一队列留行");
 }
 
 /// 同 id 双工具并存、交换枚举顺序：列表按工具隔离，**两个方向都不混列**。
@@ -371,7 +394,7 @@ async fn queue_list_isolates_same_session_id_across_tools_in_both_orders() {
             ("claude", "claude 的消息", "codex 的消息"),
             ("codex", "codex 的消息", "claude 的消息"),
         ] {
-            let uri = format!("/m/api/v1/session-queue?session_id={SHARED_SID}&agent_type={tool}");
+            let uri = format!("/m/api/v1/session-queue?session_id={SHARED_SID}&expected_host_id={HOST_ID}&agent_type={tool}");
             let (status, body) = call(&app, req("GET", &uri, None)).await;
             assert_eq!(status, 200, "{body}");
             let value: serde_json::Value = serde_json::from_str(&body).expect("合法 JSON");
@@ -393,7 +416,7 @@ async fn queue_list_isolates_same_session_id_across_tools_in_both_orders() {
 async fn queue_list_without_agent_type_is_rejected() {
     let h = harness(vec![session(SHARED_SID, AgentType::Claude, 9201, "/tmp/a")]);
     let app = router(h.state.clone());
-    let uri = format!("/m/api/v1/session-queue?session_id={SHARED_SID}");
+    let uri = format!("/m/api/v1/session-queue?session_id={SHARED_SID}&expected_host_id={HOST_ID}");
     let (status, body) = call(&app, req("GET", &uri, None)).await;
     assert_eq!(status, 400, "缺工具身份必须 400：{body}");
     let value: serde_json::Value = serde_json::from_str(&body).expect("合法 JSON");
@@ -439,7 +462,7 @@ async fn retract_with_wrong_tool_cannot_touch_other_tools_row() {
     assert_eq!(status, 404, "错工具不得撤回别人的行：{response}");
 
     // codex 的行必须仍在（同工具列表可见）。
-    let uri = format!("/m/api/v1/session-queue?session_id={SHARED_SID}&agent_type=codex");
+    let uri = format!("/m/api/v1/session-queue?session_id={SHARED_SID}&expected_host_id={HOST_ID}&agent_type=codex");
     let (_, body) = call(&app, req("GET", &uri, None)).await;
     let value: serde_json::Value = serde_json::from_str(&body).expect("合法 JSON");
     let items = value["items"].as_array().expect("items 数组");
@@ -763,6 +786,7 @@ async fn archive_delete_rejects_duplicate_scope_parameters_without_deleting() {
     for query in [
         "all=1&agent_type=codex&agent_type=all",
         "all=0&all=1&agent_type=codex",
+        "session_id=dsh-1&agent_type=dsh&instance_id=a&instance_id=b&expected_last_seen=1",
         // T01：版本键同样属安全字段——重复即歧义（否则后值覆盖前值）
         "session_id=codex-1&expected_last_seen=aaa&expected_last_seen=bbb",
     ] {
@@ -828,16 +852,11 @@ async fn archive_delete_rejects_duplicate_scope_parameters_without_deleting() {
 }
 
 // ============================================================
-// I6：生产 DAO 入口的「注册 UPDATE 换工具 → 旧删除 0 行」
-// ============================================================
-//
-// 这条不是端点映射测试：它直接用**生产注册路径**（`register_sessions_conn` 的
-// UPDATE 分支）把同 SID 的旧行换成另一工具，再执行「用户看到的旧身份」的删除，
-// 断言影响 0 行、新行仍在；随后正确身份删除恰好一次。旧实现在这里会误删新行。
+// I6：旧工具的归档已移除，同名会话被另一工具重新注册，旧确认不得误删新行。
 
 fn memory_conn() -> rusqlite::Connection {
     let conn = rusqlite::Connection::open_in_memory().expect("内存库");
-    multi_agents_manager_lib::database::schema::init(&conn);
+    multi_agents_manager_lib::database::schema::init(&conn).unwrap();
     conn
 }
 
@@ -861,27 +880,23 @@ fn i6_stale_identity_delete_after_registration_update_affects_zero_rows() {
         1
     );
     let old_version = query_archive_all_conn(&conn)[0].last_seen.clone();
-    // 版本列是 now() 原文；睡 2ms 保证「新版 != 旧版」不依赖时钟巧合。
-    std::thread::sleep(std::time::Duration::from_millis(2));
-    // 生产注册路径原地 UPDATE：同 SID 换成 kimi（真实运行中会发生：会话文件被
-    // 另一工具接管/同名 SID 复用时）。注意 `register_sessions_conn` 的重写判据是
-    // 「title/status/path 变化 ∨ last_seen 超 60s」——**不含 agent_type 单独变化**，
-    // 所以这里同时改 title 触发真实 UPDATE 分支（工具切换时标题/状态通常也变）。
+    // 三元主键允许同名跨工具共存，先删除旧归档再模拟另一工具复用 ID。
+    assert_eq!(delete_archive_conn(&conn, None), 1);
     let mut replaced = archive_session(SHARED_SID, AgentType::Kimi, "/tmp/p");
     replaced.title = Some("换成 kimi 后的标题".into());
     assert_eq!(
         register_sessions_conn(&conn, &[replaced]),
         1,
-        "注册 UPDATE 分支必须真正改写行（否则本反例没有意义）"
+        "必须成功注册新工具"
     );
     let rows = query_archive_all_conn(&conn);
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0].agent_type, "kimi", "前置：行已换成新工具");
     let new_version = rows[0].last_seen.clone();
-    assert_ne!(new_version, old_version, "前置：注册 UPDATE 必须推进版本");
 
     // 旧确认（仍认为它是 codex，版本也停在旧值）→ 身份/版本不符，影响 0 行。
     let stale = ArchiveDeleteTarget {
+        instance_key: None,
         session_id: SHARED_SID.into(),
         agent_type: "codex".into(),
         project_path: None,
@@ -898,6 +913,7 @@ fn i6_stale_identity_delete_after_registration_update_affects_zero_rows() {
 
     // 正确身份 + 当前版本（用户看到的当前工具）→ 恰好删除一次。
     let current = ArchiveDeleteTarget {
+        instance_key: None,
         session_id: SHARED_SID.into(),
         agent_type: "kimi".into(),
         project_path: None,
@@ -905,4 +921,84 @@ fn i6_stale_identity_delete_after_registration_update_affects_zero_rows() {
     };
     assert_eq!(delete_archive_conn(&conn, Some(&current)), 1);
     assert!(query_archive_all_conn(&conn).is_empty());
+}
+
+#[tokio::test]
+async fn terminal_control_posts_require_host_and_tool_before_dispatch() {
+    let h = harness(vec![session(SHARED_SID, AgentType::Claude, 9701, "/tmp/a")]);
+    let app = router(h.state.clone());
+    for path in [
+        "session-approve",
+        "session-plan-feedback",
+        "session-mode/menu",
+        "session-mode/switch",
+        "session-question/answer",
+        "session-question/submit-batch",
+        "session-question/submit-batch/resolve",
+    ] {
+        let uri = format!("/m/api/v1/{path}");
+        let mut payload = serde_json::json!({
+            "sessionId": SHARED_SID, "agentType":"claude", "expectedPid":9701,
+            "optionId":"approve", "target":"plan", "action":"cancel",
+            "questionId":"q","questionnaireAnchor":"anchor","attemptId":"attempt",
+            "answers":[{"questionIndex":0,"selectedIndex":0}]
+        });
+        for (host, code, reason) in [
+            (None, 409, "host_changed"),
+            (Some("foreign"), 409, "host_changed"),
+            (Some(HOST_ID), 400, "tool_required"),
+        ] {
+            if let Some(host) = host {
+                payload["expectedHostId"] = host.into();
+            }
+            if host == Some(HOST_ID) {
+                payload.as_object_mut().unwrap().remove("agentType");
+            }
+            let (status, body) = call(&app, req("POST", &uri, Some(&payload.to_string()))).await;
+            assert_eq!(status, code, "{uri}: {body}");
+            let result: serde_json::Value = serde_json::from_str(&body).unwrap();
+            assert_eq!(result["error"], reason, "{uri}: {body}");
+            assert!(
+                h.injector.calls().is_empty(),
+                "{uri} 身份未通过时不得写正文或按键"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn archive_delete_binds_instance_and_observed_version() {
+    use multi_agents_manager_lib::database::dao::archive::delete_archive_conn;
+    let mut h = harness(vec![]);
+    let store = h.state.store.clone();
+    store.with(|c| {
+        for instance in ["a","b"] {
+            c.execute("INSERT INTO session_archive (session_id,instance_key,agent_type,project_path,project_name,last_status,first_seen,last_seen,updated_at) VALUES (?1,?2,'dsh','','','','','current','')",[SHARED_SID,instance]).unwrap();
+        }
+    });
+    let delete_store = store.clone();
+    Arc::get_mut(&mut h.state).unwrap().archive_delete =
+        Arc::new(move |target| delete_store.with(|c| delete_archive_conn(c, target)));
+    let app = router(h.state);
+    for (scope, deleted) in [
+        ("expected_last_seen=current", 0),
+        ("instance_id=a&expected_last_seen=old", 0),
+        ("instance_id=a&expected_last_seen=current", 1),
+    ] {
+        let uri=format!("/m/api/v1/sessions-archived?session_id={SHARED_SID}&expectedHostId={HOST_ID}&agent_type=dsh&{scope}");
+        let (status, body) = call(&app, req("DELETE", &uri, None)).await;
+        assert_eq!(status, 200, "{body}");
+        let value: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(value["deleted"], deleted, "{body}");
+    }
+    store.with(|c| {
+        let keys: String = c
+            .query_row(
+                "SELECT group_concat(instance_key) FROM session_archive WHERE session_id=?1",
+                [SHARED_SID],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(keys, "b");
+    });
 }

@@ -20,6 +20,7 @@ afterAll(() => {
 });
 
 const card: ArchivedSession = {
+  form: "cli",
   sessionId: "dead-1",
   agentType: "codex",
   projectPath: "/tmp/p1",
@@ -119,6 +120,7 @@ describe("ArchiveDetail：归档详情与恢复", () => {
     expect(call).toBeTruthy();
     expect(JSON.parse(String((call?.[1] as RequestInit).body))).toMatchObject({
       sessionId: "dead-1",
+      agentType: "codex",
       expectedHostId: HOST_ID,
       agentType: "codex",
     });
@@ -140,6 +142,247 @@ describe("ArchiveDetail：归档详情与恢复", () => {
     fireEvent.click(screen.getByTestId("session-open"));
     expect(await screen.findByText("恢复失败：终端启动失败（模拟）")).toBeTruthy();
     expect((screen.getByTestId("session-open") as HTMLButtonElement).disabled).toBe(false);
+  });
+
+  // ==== F4 项 4A：pending 待确认态（回执=真实窗口观察，不冒充成功）====
+
+  it("同一会话已有其他恢复时，明确拒绝的请求号不得用于后续核对", async () => {
+    const submitted: string[] = [];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        if (String(input).includes("/session-open/guarded")) {
+          submitted.push(JSON.parse(String(init?.body)).restoreAttemptId);
+          return submitted.length === 1
+            ? Response.json({ error: "OC_RESTORE_PENDING" }, { status: 409 })
+            : Response.json({ status: "opening" });
+        }
+        return Response.json({ ...DEFAULT_PAGE, hostId: HOST_ID });
+      })
+    );
+    render(
+      <ArchiveDetail
+        session={{ ...card, agentType: "opencode" }}
+        hostId={HOST_ID}
+        onBack={() => {}}
+      />
+    );
+    fireEvent.click(screen.getByTestId("session-open"));
+    await waitFor(() => expect(screen.getByTestId("session-open")).not.toBeDisabled());
+    expect(submitted).toHaveLength(1);
+    fireEvent.click(screen.getByTestId("session-open"));
+    await waitFor(() =>
+      expect(screen.getByTestId("resume-status")).toHaveTextContent("主机正在打开")
+    );
+    expect(new Set(submitted).size).toBe(2);
+    expect(
+      vi.mocked(fetch).mock.calls.some(([url]) => String(url).includes("/session-open/status"))
+    ).toBe(false);
+  });
+
+  it("OpenCode 旧通道已起窗且无尝试号时留在历史区，不轮询 Windows 状态", async () => {
+    installFetch({ sessionOpen: { status: "opening" } });
+    const back = vi.fn();
+    render(
+      <ArchiveDetail session={{ ...card, agentType: "opencode" }} hostId={HOST_ID} onBack={back} />
+    );
+    fireEvent.click(screen.getByTestId("session-open"));
+    await waitFor(() =>
+      expect(screen.getByTestId("resume-status")).toHaveTextContent("主机正在打开")
+    );
+    expect(back).not.toHaveBeenCalled();
+    expect(
+      vi.mocked(fetch).mock.calls.some(([url]) => String(url).includes("/session-open/status"))
+    ).toBe(false);
+    expect(screen.queryByTestId("session-abandon")).toBeNull();
+  });
+  it("pending 回执 → 按钮态转待确认 + 提示行，不回调 onActivated（不假成功）", async () => {
+    const activated = vi.fn();
+    installFetch({
+      sessionOpen: { status: "pending", code: "OC_RESTORE_PENDING" },
+    });
+    render(
+      <ArchiveDetail
+        session={{ ...card, agentType: "opencode" }}
+        hostId={HOST_ID}
+        onBack={activated}
+      />
+    );
+    fireEvent.click(screen.getByTestId("session-open"));
+    // 按钮态随 pending：文案切换为待确认（不再显示「正在打开终端…」这类成功态）
+    expect(await screen.findByTestId("session-open")).toBeTruthy();
+    await waitFor(() => expect(screen.getByTestId("session-open").textContent).toBe("恢复待确认…"));
+    // 提示行（人工核对指引）在场
+    expect(screen.getByTestId("session-open-pending-hint").textContent).toContain("不会重复开窗");
+    // pending 不是成功：乐观回看板不触发
+    expect(activated).not.toHaveBeenCalled();
+  });
+
+  it("OpenCode 待确认后仅查询状态，确认精确窗口后留在历史区", async () => {
+    const activated = vi.fn();
+    const requests: Array<{ url: string; method: string }> = [];
+    let attempt = "";
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        const method = init?.method ?? "GET";
+        requests.push({ url, method });
+        if (url.includes("/session-open") && method === "POST") {
+          attempt = JSON.parse(String(init?.body)).restoreAttemptId;
+        }
+        const body = url.includes("/session-open/status")
+          ? { status: "confirmed", windowIdentity: "window-exact", restoreAttemptId: attempt }
+          : url.includes("/session-open")
+            ? { status: "pending", code: "OC_RESTORE_PENDING", restoreAttemptId: attempt }
+            : DEFAULT_PAGE;
+        return new Response(JSON.stringify(body), {
+          headers: { "content-type": "application/json" },
+        });
+      })
+    );
+    render(
+      <ArchiveDetail
+        session={{ ...card, agentType: "opencode" }}
+        hostId={HOST_ID}
+        onBack={activated}
+      />
+    );
+    fireEvent.click(screen.getByTestId("session-open"));
+    await waitFor(() => expect(screen.getByTestId("resume-status")).toHaveTextContent("主机"));
+    const status = requests.find((request) => request.url.includes("/session-open/status"));
+    expect(status?.method).toBe("GET");
+    const query = new URL(status!.url, "http://localhost").searchParams;
+    expect(query.get("sessionId")).toBe(card.sessionId);
+    expect(attempt).toMatch(/^[0-9a-f]{32}$/);
+    expect(query.get("restoreAttemptId")).toBe(attempt);
+    expect(activated).not.toHaveBeenCalled();
+    expect(requests.filter((request) => request.method !== "GET")).toHaveLength(1);
+  });
+
+  it("状态仍待确认时不交接且不重复打开", async () => {
+    const activated = vi.fn();
+    let attempt = "";
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url.includes("/session-open") && init?.method === "POST") {
+        attempt = JSON.parse(String(init.body)).restoreAttemptId;
+      }
+      const body = url.includes("/session-open/status")
+        ? { status: "pending", restoreAttemptId: attempt }
+        : url.includes("/session-open")
+          ? { status: "pending", code: "OC_RESTORE_PENDING", restoreAttemptId: attempt }
+          : DEFAULT_PAGE;
+      return new Response(JSON.stringify(body), {
+        headers: { "content-type": "application/json" },
+      });
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    render(
+      <ArchiveDetail
+        session={{ ...card, agentType: "opencode" }}
+        hostId={HOST_ID}
+        onBack={activated}
+      />
+    );
+    fireEvent.click(screen.getByTestId("session-open"));
+    await waitFor(() =>
+      expect(
+        fetchMock.mock.calls.some(([url]) => String(url).includes("/session-open/status"))
+      ).toBe(true)
+    );
+    expect(activated).not.toHaveBeenCalled();
+    expect(fetchMock.mock.calls.filter(([, init]) => init?.method === "POST")).toHaveLength(1);
+    expect(screen.getByTestId("session-open-pending-hint")).toBeInTheDocument();
+  });
+
+  it("确认结果缺少窗口身份时不交接", async () => {
+    const activated = vi.fn();
+    let attempt = "";
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url.includes("/session-open") && init?.method === "POST") {
+        attempt = JSON.parse(String(init.body)).restoreAttemptId;
+      }
+      const body = url.includes("/session-open/status")
+        ? { status: "confirmed", restoreAttemptId: attempt }
+        : url.includes("/session-open")
+          ? { status: "pending", code: "OC_RESTORE_PENDING", restoreAttemptId: attempt }
+          : DEFAULT_PAGE;
+      return new Response(JSON.stringify(body), {
+        headers: { "content-type": "application/json" },
+      });
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    render(
+      <ArchiveDetail
+        session={{ ...card, agentType: "opencode" }}
+        hostId={HOST_ID}
+        onBack={activated}
+      />
+    );
+    fireEvent.click(screen.getByTestId("session-open"));
+    await waitFor(() =>
+      expect(
+        fetchMock.mock.calls.some(([url]) => String(url).includes("/session-open/status"))
+      ).toBe(true)
+    );
+    expect(activated).not.toHaveBeenCalled();
+  });
+
+  it("pending 态下放弃入口 → POST 携 abandon:true → abandoned 回执解除 pending", async () => {
+    const calls: Array<Record<string, unknown>> = [];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        if (url.includes("/session-open/status")) return Response.json({ status: "pending" });
+        if (url.includes("/session-open")) {
+          const body = JSON.parse((init?.body as string) ?? "{}");
+          calls.push(body);
+          // 第一次请求 → pending；带 abandon 的请求 → abandoned
+          return new Response(
+            JSON.stringify(
+              body.abandon
+                ? { status: "abandoned" }
+                : { status: "pending", code: "OC_RESTORE_PENDING" }
+            ),
+            { status: 200, headers: { "content-type": "application/json" } }
+          );
+        }
+        if (url.includes("/session-messages")) {
+          return new Response(JSON.stringify(DEFAULT_PAGE), {
+            headers: { "content-type": "application/json" },
+          });
+        }
+        return new Response("{}", { status: 404 });
+      })
+    );
+    render(
+      <ArchiveDetail
+        session={{ ...card, agentType: "opencode" }}
+        hostId={HOST_ID}
+        onBack={() => {}}
+      />
+    );
+    fireEvent.click(screen.getByTestId("session-open"));
+    await screen.findByTestId("session-open-pending-hint");
+    // 放弃入口在 pending 态在场
+    fireEvent.click(screen.getByTestId("session-abandon"));
+    // pending 解除：按钮回到「在桌面端打开」，提示行消失
+    await waitFor(() =>
+      expect(screen.getByTestId("session-open").textContent).toBe("在主机恢复原会话")
+    );
+    expect(screen.queryByTestId("session-open-pending-hint")).toBeNull();
+    expect(calls[1]?.abandon).toBe(true);
+    expect(calls[1]).not.toHaveProperty("restoreAttemptId");
+  });
+
+  it.each(["app", null] as const)("归档形态 %s 仅查看，不提供恢复入口", async (form) => {
+    installFetch({});
+    render(<ArchiveDetail session={{ ...card, form }} hostId={HOST_ID} onBack={() => {}} />);
+    expect(await screen.findByText("旧消息")).toBeTruthy();
+    expect(screen.queryByTestId("session-open")).toBeNull();
   });
 
   it("恢复失败哨兵分诊：no_session（404 载荷）→ 归档不存在文案", async () => {
@@ -613,6 +856,7 @@ describe("ArchiveDetail 软归档与加载更早（体验批二）", () => {
     // 请求体与已确认 hostId 完全一致（与 session-open 的 expectedHostId 同契约）
     expect(JSON.parse(String(unhideCalls[0].init?.body))).toEqual({
       sessionId: "dead-1",
+      agentType: "codex",
       expectedHostId: HOST_ID,
     });
     // 成功后：先通知外层刷新列表，再返回历史页

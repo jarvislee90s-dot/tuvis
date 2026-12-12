@@ -166,6 +166,29 @@ pub fn device_valid(conn: &rusqlite::Connection, device_id: &str, now: i64) -> b
     .unwrap_or(false)
 }
 
+/// 与 [`device_valid`] **同判据**，但把存储错误与「设备无效」分开：
+/// * `Ok(true)`  = 行存在、未吊销且在 TTL 内；
+/// * `Ok(false)` = 行不存在（或已吊销 / 已过期）——确定无效；
+/// * `Err(_)`    = 查询本身失败（锁超时 / I/O / 损坏），**不等于**「设备无效」。
+///
+/// 仅供 OpenCode 本地路径使用（需要区分「确定未授权」与「读不出授权」）；
+/// 共享 `device_valid` 的 `unwrap_or(false)` 语义保持不变，其它工具不受影响。
+pub(crate) fn device_valid_checked(
+    conn: &rusqlite::Connection,
+    device_id: &str,
+    now: i64,
+) -> rusqlite::Result<bool> {
+    use rusqlite::OptionalExtension;
+    let row: Option<(i64, i64)> = conn
+        .query_row(
+            "SELECT revoked, last_seen_at FROM remote_devices WHERE id = ?1",
+            [device_id],
+            |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)),
+        )
+        .optional()?;
+    Ok(row.is_some_and(|(revoked, seen)| revoked == 0 && now - seen <= DEVICE_TTL_MS))
+}
+
 pub fn touch_device(conn: &rusqlite::Connection, device_id: &str, now: i64) {
     let _ = conn.execute(
         "UPDATE remote_devices SET last_seen_at = ?2 WHERE id = ?1",
@@ -243,7 +266,12 @@ impl DeviceStore {
     /// （真机调用序见 `src/database/mod.rs` 的 `init()`）
     pub fn memory() -> Self {
         let conn = rusqlite::Connection::open_in_memory().expect("打开内存库失败");
-        crate::database::schema::init(&conn);
+        // 托管连接安全态必须在首条 SQL 之前（foreign_keys/recursive_triggers 回读 ON）。
+        crate::database::connection::configure_managed_connection(&conn)
+            .expect("内存库托管 PRAGMA 设置失败");
+        // M4：schema::init 改返回 Result（不再内部 panic）；内存库建表失败与下行 migrate
+        // 同语义 expect（测试构造器的既有失败面不变）
+        crate::database::schema::init(&conn).expect("内存库建表失败");
         crate::database::migration::migrate(&conn).expect("内存库建表失败");
         Self::Owned(std::sync::Arc::new(std::sync::Mutex::new(conn)))
     }
@@ -270,6 +298,15 @@ impl DeviceStore {
         f: impl FnOnce(&rusqlite::Connection) -> R,
     ) -> Result<R, ()> {
         self.with_core(f, probe)
+    }
+
+    pub(crate) fn try_with<R>(&self, f: impl FnOnce(&rusqlite::Connection) -> R) -> Option<R> {
+        let mutex = match self {
+            Self::Global => &*crate::database::connection::DB,
+            Self::Owned(arc) => &**arc,
+        };
+        let guard = mutex.try_lock().ok()?;
+        Some(f(&guard))
     }
 
     fn with_core<R>(
@@ -327,7 +364,7 @@ static DB_REFCHECK_HOOK: std::sync::Mutex<
 > = std::sync::Mutex::new(None);
 
 /// 绑定本次发送线程的同步钩子（只对该线程的 Global `with` 触发）。
-#[cfg(test)]
+#[cfg(all(test, unix))]
 pub(crate) fn set_db_refcheck_hook(
     thread: std::thread::ThreadId,
     tx: Option<std::sync::mpsc::Sender<()>>,
@@ -355,7 +392,7 @@ mod tests {
     fn device_ttl_180d() {
         let conn = rusqlite::Connection::open_in_memory().unwrap();
         // 同上：schema::init → migration::migrate（控制者裁决）
-        crate::database::schema::init(&conn);
+        crate::database::schema::init(&conn).unwrap();
         crate::database::migration::migrate(&conn).unwrap();
         persist_device(
             &conn,
@@ -423,7 +460,7 @@ mod tests {
     /// 内存库构造（真机调用序：schema::init → migration::migrate，见 DeviceStore::memory 注释）
     fn memory_conn() -> rusqlite::Connection {
         let conn = rusqlite::Connection::open_in_memory().unwrap();
-        crate::database::schema::init(&conn);
+        crate::database::schema::init(&conn).unwrap();
         crate::database::migration::migrate(&conn).unwrap();
         conn
     }

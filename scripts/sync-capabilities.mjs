@@ -30,6 +30,9 @@ export function validateMatrix(data) {
       throw new Error(`缺少工具名称：${tool}`);
   }
   validateBilingual(data.notes?.codex, "Codex 说明");
+  for (const [key, value] of Object.entries(data.notes ?? {})) {
+    validateBilingual(value, `矩阵尾注 ${key}`);
+  }
   for (const group of data.groups) {
     if (!Array.isArray(group.rows) || !group.rows.length) throw new Error("能力矩阵分组为空");
     for (const row of group.rows) {
@@ -91,7 +94,13 @@ export function renderMatrix(data, language) {
   const source = zh
     ? "数据唯一维护源：[`docs/capabilities.json`](docs/capabilities.json)，与官网同源。"
     : "Single maintained source: [`docs/capabilities.json`](docs/capabilities.json), shared with the website.";
-  return `<!-- capabilities:start (generated; run pnpm sync:capabilities) -->\n\n${intro}\n\n${source}\n\n${table}\n\n${data.notes.codex[language]}\n\n<!-- capabilities:end -->`;
+  // 尾注顺序固定：能力口径在前，平台边界在后；新增尾注只需在 JSON 里加键。
+  const noteOrder = ["access", "codex", "opencodePlatform", "dshPlatform"];
+  const notes = noteOrder
+    .map((key) => data.notes?.[key]?.[language])
+    .filter(Boolean)
+    .join("\n\n");
+  return `<!-- capabilities:start (generated; run pnpm sync:capabilities) -->\n\n${intro}\n\n${source}\n\n${table}\n\n${notes}\n\n<!-- capabilities:end -->`;
 }
 
 export function replaceMatrix(readme, data, language) {

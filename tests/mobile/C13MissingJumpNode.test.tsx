@@ -13,7 +13,8 @@ it("引用消息存在但文件节点缺失时不显示定位命中", async () =
   // C04 / C-1：Codex 线程读面需完整目标身份（主机 + 工具）。
   installConfirmedTarget({ sessions: [["sess-codex", "codex"]] });
   const path = "/tmp/proj/notes.md";
-  const json = (body: unknown) => new Response(JSON.stringify(body), { status: 200 });
+  const json = (body: object) =>
+    new Response(JSON.stringify({ hostId: "test-confirmed-host", ...body }), { status: 200 });
   vi.stubGlobal(
     "fetch",
     vi.fn(async (input: RequestInfo | URL) => {

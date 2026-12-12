@@ -415,6 +415,244 @@ pub struct UsageDistribution {
     pub rows: Vec<DistributionRow>,
 }
 
+/// 分组趋势的桶粒度（wire：`hour` / `day`）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum UsageGranularity {
+    Hour,
+    Day,
+}
+
+/// 分组趋势的单桶总量（Token = `requestTotal + output`）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GroupedTrendBucket {
+    pub key: String,
+    pub label: String,
+    pub total_tokens: i64,
+}
+
+/// 分组趋势的单条系列：组身份、展示证据与按桶对齐的 Token 值。
+///
+/// `values` 与 [`UsageGroupedTrend::buckets`] 等长同序，空桶补 0；
+/// 组 key 与同窗分布行的 key 完全一致（标签不是组 key）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GroupedTrendSeries {
+    pub key: String,
+    pub label: String,
+    pub source_ids: Vec<UsageSourceId>,
+    pub billing_profile_id: Option<String>,
+    pub attribution_kind: AttributionKind,
+    pub channel_key: Option<String>,
+    pub channel_kind: Option<ChannelKind>,
+    pub display_provider: Option<String>,
+    /// 该组恰好一个非空原始 provider 且不含空 provider 行时的兼容证据。
+    pub observed_provider: Option<String>,
+    /// 组内全部去重后的非空原始 provider（排序稳定）。
+    pub observed_providers: Vec<String>,
+    pub has_empty_provider: bool,
+    pub model_id: Option<String>,
+    pub total_tokens: i64,
+    pub values: Vec<i64>,
+}
+
+/// 四维分组多序列趋势。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UsageGroupedTrend {
+    pub group_by: DistributionGroup,
+    pub granularity: UsageGranularity,
+    /// 本窗是否真有**进入当前桶**的非零计量行（原始四桶或 hero 非零）。
+    /// 与净额解耦：`+5/-5` 相抵 `totalTokens=0` 仍为 true；关闭/无观测为 false。
+    /// 仅新增字段，`tokens`/分组/分享/wire 其余部分不变。
+    pub has_measured_tokens: bool,
+    /// 范围内有序桶（空桶保留，总量 0）。
+    pub buckets: Vec<GroupedTrendBucket>,
+    /// 按窗口 Token 合计降序、key 升序排列的全部系列。
+    pub series: Vec<GroupedTrendSeries>,
+    pub total_tokens: i64,
+    /// 上一等长周期 Token 合计；无上期数据为 null。
+    pub previous_total_tokens: Option<i64>,
+}
+
+/// 四维分组费用的单个组。
+///
+/// 组金额是**该维度行自身**的等效估价：由成员按原身份/原计价上下文逐条估价后，
+/// 在同一币种内把**未格式化的定点金额**相加得出；不是全卡合计、渠道小计或实际账单。
+/// `rows` 是可展开的原始计价明细（每条保留自己的参考价/快照/分时分布/原因）。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UsageCostGroup {
+    /// 稳定组 key（与趋势/分布共用 `distribution_slot`；标签不参与 key）。
+    pub key: String,
+    pub label: String,
+    pub source_ids: Vec<UsageSourceId>,
+    pub billing_profile_id: Option<String>,
+    pub attribution_kind: AttributionKind,
+    pub channel_key: Option<String>,
+    pub channel_kind: Option<ChannelKind>,
+    pub display_provider: Option<String>,
+    /// 该组恰好一个非空原始 provider 且不含空 provider 行时的兼容证据。
+    pub observed_provider: Option<String>,
+    /// 组内全部去重后的非空原始 provider（排序稳定）。
+    pub observed_providers: Vec<String>,
+    pub has_empty_provider: bool,
+    pub model_id: Option<String>,
+    pub token_usage: i64,
+    pub cache_hit_rate: Option<f64>,
+    /// USD 估价（**未格式化定点金额相加后格式化一次**；无已计价 Token 时 null，不是 0）。
+    pub estimated_usd: Option<String>,
+    /// CNY 独立估价（原生人民币价或换算价；与 USD 口径分别维护）。
+    pub estimated_cny: Option<String>,
+    /// 该组 USD/CNY 金额是否含汇率换算而来的分量。
+    pub usd_converted: bool,
+    pub cny_converted: bool,
+    pub status: CostStatus,
+    pub status_cny: CostStatus,
+    pub priced_tokens: i64,
+    pub unpriced_tokens: i64,
+    pub coverage_rate: Option<f64>,
+    pub priced_tokens_cny: i64,
+    pub unpriced_tokens_cny: i64,
+    pub coverage_rate_cny: Option<f64>,
+    /// 组内成员在 `usage_model_config` 里一致配置的自定义模型名；分歧/未配置为 null。
+    pub display_model_name: Option<String>,
+    /// 原始计价明细：按原身份 + 原计价上下文聚合，`key` 已与父组 key 复合隔离。
+    pub rows: Vec<CostRow>,
+}
+
+/// 四维分组费用结果。
+///
+/// 与旧 `UsageCosts` 隔离：旧 `rows` 契约不变，本类型只服务新看板；无任何全卡总额字段。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UsageGroupedCosts {
+    pub group_by: DistributionGroup,
+    /// 按窗口 Token 合计降序、key 升序排列。
+    pub groups: Vec<UsageCostGroup>,
+    pub pricing: PricingStatus,
+    /// 本次金额所用的当日 USD→CNY 汇率（含 cached/default/settings 回退）。
+    pub fx_rate: Option<String>,
+    pub fx_fetched_at: Option<i64>,
+    pub fx_source: Option<String>,
+    pub fx_fallback: bool,
+}
+
+// ── 费用时序投影（Task 3；同窗同计价单元按展示桶聚合，不改旧费用 wire）────────
+
+/// 费用时序的展示视图。`total` 不是 `DistributionGroup`（前端独立按钮，无系列）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum CostTrendView {
+    BillingProfile,
+    Model,
+    Total,
+}
+
+/// 本次时序的实际取数来源（与费用查询的 Detail/Daily 覆盖判定一致）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum CostTrendProvenance {
+    Detail,
+    Daily,
+}
+
+/// 关闭 / 窗口无样本 / 有样本。关闭态不带桶，空态带窗口桶但无系列。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum CostTrendState {
+    Closed,
+    Empty,
+    HasSamples,
+}
+
+/// 单币种金额与覆盖。`amount` = 10^-15 定点十进制串；无已估分量时 `null`（不是 0），
+/// 已估但费率为零时为 `"0"`。`converted` 表示该币种含汇率换算分量。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CostTrendCurrency {
+    pub amount: Option<String>,
+    pub priced_tokens: i64,
+    pub unpriced_tokens: i64,
+    pub coverage_rate: Option<f64>,
+    pub status: CostStatus,
+    pub converted: bool,
+}
+
+/// 一个展示桶 / 组单元的样本状态与双币估价（USD、CNY 各自独立覆盖口径）。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CostTrendValue {
+    /// 该单元是否有可证明的账本样本；无样本时不虚构零估价。
+    pub has_samples: bool,
+    pub token_usage: i64,
+    pub usd: CostTrendCurrency,
+    pub cny: CostTrendCurrency,
+}
+
+/// 有序唯一展示桶（空桶保留，与分组趋势同一窗口键与标签）。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CostTrendBucket {
+    pub key: String,
+    pub label: String,
+    pub total: CostTrendValue,
+}
+
+/// 费用时序的分组系列：组身份复用 `distribution_slot`，`values` 与桶等长同序。
+/// `total` 为该组窗口全集，与图组累加一致（不按展示舍入）。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CostTrendSeries {
+    pub key: String,
+    pub label: String,
+    pub source_ids: Vec<UsageSourceId>,
+    pub billing_profile_id: Option<String>,
+    pub attribution_kind: AttributionKind,
+    pub channel_key: Option<String>,
+    pub channel_kind: Option<ChannelKind>,
+    pub display_provider: Option<String>,
+    pub observed_provider: Option<String>,
+    pub observed_providers: Vec<String>,
+    pub has_empty_provider: bool,
+    pub model_id: Option<String>,
+    pub total: CostTrendValue,
+    /// 与 [`UsageCostTrend::buckets`] 等长同序；空位 `hasSamples = false`。
+    pub values: Vec<CostTrendValue>,
+}
+
+/// 新费用时序结果：按展示桶投影的双币定点金额与覆盖，不改旧费用/CSV wire。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UsageCostTrend {
+    pub view: CostTrendView,
+    /// 展示粒度（按范围档位）。
+    pub granularity: UsageGranularity,
+    /// 实际计价粒度（有分时规则且明细覆盖时可以是 `hour`）。
+    pub pricing_granularity: UsageGranularity,
+    pub provenance: Option<CostTrendProvenance>,
+    pub state: CostTrendState,
+    pub buckets: Vec<CostTrendBucket>,
+    /// 按窗口金额降序、key 升序；`total` 视图为空。
+    pub series: Vec<CostTrendSeries>,
+    /// 窗口全集（等于各桶之和，不用展示串累加）。
+    pub total: CostTrendValue,
+    /// 计价粒度为小时但本窗没有任何可解析小时键（如全为 dsh 日键补录）。
+    pub no_usable_hours: bool,
+    /// 有账本行但无法证明应落哪个展示桶的 Token；不向任一柱补差。
+    pub unplaceable_tokens: i64,
+    /// 分时计价含日档降级：`true` 表示本窗至少有一行**无真实小时证据**
+    /// （hour_key 为日键的补录行，或整窗 Daily 回退），其峰谷/低谷价只是日档假设，
+    /// 不是已知小时。金额仍按四维同投影保留；小时展示档下这些行不落任何小时柱。
+    pub daily_fallback: bool,
+    pub pricing: PricingStatus,
+    pub fx_rate: Option<String>,
+    pub fx_fetched_at: Option<i64>,
+    pub fx_source: Option<String>,
+    pub fx_fallback: bool,
+}
+
 /// 保存前预览（不写库）。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]

@@ -28,6 +28,8 @@ export type PendingAttachment = {
   total?: number | null;
   /** 瞬时速率估算（字节/秒；仅 MessageComposer 使用，ZCode 面板不带）。 */
   rateBps?: number | null;
+  /** 上传成功但本地排除规则未确认追加（服务端回执给的提示文本；缺省 = 无告警）。 */
+  excludeWarning?: string;
 };
 
 /** 附件 MIME 身份：扩展名明确为 TIFF 时不依赖浏览器可能为空或误报的 MIME。 */

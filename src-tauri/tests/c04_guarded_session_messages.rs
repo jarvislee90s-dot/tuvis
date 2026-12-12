@@ -7,10 +7,7 @@
 //!    拒绝）；
 //! 2. 正确宿主：正文源恰好读取一次（agent/session/limit 原样透传），响应带宿主源
 //!    里的真实 `hostId`，正文与 `truncated` 按原契约返回且 `Cache-Control: no-store`；
-//! 3. 旧版 `/session-messages` 继续按旧客户端契约（无 `expected_host_id`）服务，
-//!    不冒充 guarded 的主机门语义——新客户端不得把它的 200 当作 guarded 成功证据，
-//!    也不得在 guarded 失败时回退到它（前端契约见
-//!    `tests/mobile/C04HistoryDetailHostScope.test.tsx`）。
+//! 3. 主路由与 guarded 别名执行同一主机校验，旧客户端不得绕过。
 //!
 //! 隔离夹具：`DeviceStore::memory()` + 注入式 host/message 源；零真实 `~/.tuvis`、
 //! 零真实工具数据目录、零真实文件/进程操作。
@@ -82,6 +79,9 @@ impl Default for GuardedMessagesFixture {
                 "enabledTools": [AGENT]
             }),
             page: MessagesPage {
+                older_before: None,
+                dsh_model_summary: None,
+
                 messages: vec![SessionMessage {
                     seq: 7,
                     role: "assistant".into(),
@@ -92,6 +92,8 @@ impl Default for GuardedMessagesFixture {
                     tool_args: None,
                     collapsed: false,
                     event_id: None,
+                    media: Vec::new(),
+                    blocks: Vec::new(),
                 }],
                 truncated: true,
                 cwd: None,
@@ -124,6 +126,15 @@ fn state_with_probe(fixture: GuardedMessagesFixture) -> (Arc<RemoteState>, ReadP
     });
 
     let state = Arc::new(RemoteState {
+        board_snapshot_source: None,
+        dsh_control: multi_agents_manager_lib::services::dsh_control::disabled_arc(),
+        dsh_console_mount: None,
+        dsh_console_upstream_source: None,
+        dsh_auto_adapt_source: std::sync::Arc::new(|| false),
+        opencode_native: std::sync::Arc::new(
+            multi_agents_manager_lib::services::opencode_native::NativeHub::new(store.clone()),
+        ),
+
         ui_config_source: Box::new(|| None),
         subagent_source: std::collections::HashMap::new(),
         subagent_message_source: std::collections::HashMap::new(),
@@ -135,6 +146,9 @@ fn state_with_probe(fixture: GuardedMessagesFixture) -> (Arc<RemoteState>, ReadP
         }),
         // lib 的 `From<SessionsResponse>` 只在 cfg(test) 下存在；集成测试按公开字段构造。
         fresh_session_snapshot: Box::new(|_| FreshSnapshot {
+            window_creations: Default::default(),
+            version: 1,
+
             data: SessionsResponse {
                 total_count: 0,
                 waiting_count: 0,
@@ -171,7 +185,7 @@ fn state_with_probe(fixture: GuardedMessagesFixture) -> (Arc<RemoteState>, ReadP
         board_hidden_ids: Box::new(Vec::new),
         board_hidden_hide: Arc::new(|_| 0usize),
         board_hidden_unhide: Arc::new(|_| 0usize),
-        unread_mark_read: Arc::new(|_, _| ()),
+        unread_mark_read: Arc::new(|_, _, _| ()),
         session_close: Arc::new(|_| Ok(())),
         sse_registry: Arc::new(SseRegistry::default()),
         max_devices_source: Box::new(|| 3),
@@ -338,28 +352,12 @@ async fn guarded_messages_current_host_reads_once_and_returns_real_host_id() {
     );
 }
 
-/// 旧版 `/session-messages` 不冒充 guarded：无 `expected_host_id` 时仍按旧契约
-/// 200 服务（guarded 路由在同样参数下必须 409）。因此新客户端不得在 guarded
-/// 失败时回退到本路由，也不得把这里的 200 当作主机门已通过的证据。
+/// 主路由同样必须在访问正文前拒绝没有主机身份的请求。
 #[tokio::test]
-async fn legacy_messages_without_host_identity_keeps_unguarded_contract() {
+async fn main_messages_without_host_identity_rejects_before_reading_source() {
     let (state, probe) = state_with_probe(GuardedMessagesFixture::default());
     let app = router(state);
-
     let (status, body) = call(&app, get(&legacy_uri())).await;
-
-    assert_eq!(
-        status, 200,
-        "旧版正文接口必须继续服务无身份参数的旧客户端：{body}"
-    );
-    assert_eq!(
-        probe.calls(),
-        vec![(AGENT.to_string(), SESSION_ID.to_string(), 200)],
-        "旧版接口按自身契约读取一次正文源"
-    );
-    let value: serde_json::Value = serde_json::from_str(&body).expect("合法 JSON 回执");
-    assert_eq!(
-        value["messages"][0]["content"], "隔离夹具中的会话正文",
-        "{body}"
-    );
+    assert_eq!(status, 409, "{body}");
+    probe.assert_zero_reads("主路由缺少主机身份");
 }

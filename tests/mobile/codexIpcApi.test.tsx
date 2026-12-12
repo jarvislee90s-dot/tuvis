@@ -491,21 +491,18 @@ describe("codexIpcApi：动作查询 / 队列查看与撤回", () => {
 });
 
 describe("codexIpcApi：sessionSend 的 Codex APP actionId 契约", () => {
-  // 本组锁的是「actionId 键的有无」这一旧合同（零漂移）；C04 的 expectedHostId
-  // 注入是既有独立契约（见 api 层 sessionSend），这里清空确认主机保持请求体原形。
-  beforeEach(() => {
-    resetConfirmedHostIdForTests();
-  });
+  const identity = { expectedHostId: "host-api", agentType: "codex" };
   it("session_send_with_action_id：传入 actionId → body 携带；desktop_ipc / codex_queued 回执透传", async () => {
     installFetch();
     routes.send = {
       status: "desktop_ipc",
       receipt: receipt("accepted"),
     } as unknown as SendResult;
-    const r1 = await sessionSend("s1", "hi", undefined, "act-9");
+    const r1 = await sessionSend("s1", "hi", { ...identity, actionId: "act-9" });
     expect(r1).toEqual(routes.send);
     let call = fetchMock.mock.calls.find(([u]) => /\/session-send(?:\/guarded)?$/.test(String(u)));
     expect(JSON.parse(String((call![1] as RequestInit).body))).toEqual({
+      ...identity,
       sessionId: "s1",
       text: "hi",
       actionId: "act-9",
@@ -516,7 +513,7 @@ describe("codexIpcApi：sessionSend 的 Codex APP actionId 契约", () => {
       actionId: "act-9",
       position: 2,
     } as unknown as SendResult;
-    const r2 = await sessionSend("s1", "hi", undefined, "act-9");
+    const r2 = await sessionSend("s1", "hi", { ...identity, actionId: "act-9" });
     expect(r2).toEqual(routes.send);
     call = fetchMock.mock.calls.filter(([u]) => /\/session-send(?:\/guarded)?$/.test(String(u)))[1];
     expect(JSON.parse(String((call![1] as RequestInit).body)).actionId).toBe("act-9");
@@ -525,11 +522,12 @@ describe("codexIpcApi：sessionSend 的 Codex APP actionId 契约", () => {
   it("session_send_without_action_id：CLI 旧合同零漂移——body 不含 actionId 键", async () => {
     installFetch();
     routes.send = { status: "delivered" };
-    await sessionSend("s1", "hi");
+    await sessionSend("s1", "hi", identity);
     const call = fetchMock.mock.calls.find(([u]) =>
       /\/session-send(?:\/guarded)?$/.test(String(u))
     );
     expect(JSON.parse(String((call![1] as RequestInit).body))).toEqual({
+      ...identity,
       sessionId: "s1",
       text: "hi",
     });
@@ -543,7 +541,7 @@ describe("codexIpcApi：sessionSend 的 Codex APP actionId 契约", () => {
       actionId: "act-9",
       receipt: { status: "queued", sessionId: "s1", durationMs: 5 },
     } as unknown as SendResult;
-    const r = await sessionSend("s1", "hi", undefined, "act-9");
+    const r = await sessionSend("s1", "hi", { ...identity, actionId: "act-9" });
     if (r.status !== "headless") throw new Error("expected headless envelope");
     expect(r.actionId).toBe("act-9");
     expect(r.receipt.status).toBe("queued");
@@ -1259,6 +1257,41 @@ describe("codexIpcApi：historyToken 归一化（Task 5）", () => {
     expect(onState.mock.calls[1][0].historyToken).toBe("v1-new");
     expect(onState).toHaveBeenCalledTimes(2);
     stop();
+  });
+});
+
+describe("正式答复消息归一化", () => {
+  it("keeps the ordered group once in both current snapshots and older pages", async () => {
+    installFetch();
+    const answers = [3, 1, 2].map((n) => ({
+      questionKey: `q-${n}`,
+      question: `Question ${n}`,
+      answer: `Answer ${n}`,
+      correlated: n !== 3,
+    }));
+    const message = {
+      ...legacyMessage("group"),
+      text: "",
+      interactionAnswer: answers[0],
+      interactionAnswers: answers,
+    };
+    routes.thread = projection({ messages: [message] });
+    routes.messages = messagesPage({ status: "ready", messages: [message] });
+
+    const current = await fetchCodexThread("s1");
+    const older = await fetchCodexMessagesPage({ sessionId: "s1", historyToken: "v1-curr" });
+    expect(current?.messages[0]?.interactionAnswers).toEqual(answers);
+    expect(older.messages[0]).toEqual(current?.messages[0]);
+  });
+
+  it("normalizes the legacy singular field to a one-answer group", async () => {
+    installFetch();
+    const answer = { questionKey: "q", question: "Question", answer: "Answer", correlated: true };
+    routes.thread = projection({
+      messages: [{ ...legacyMessage("single"), text: "", interactionAnswer: answer }],
+    });
+    const current = await fetchCodexThread("s1");
+    expect(current?.messages[0]?.interactionAnswers).toEqual([answer]);
   });
 });
 

@@ -20,8 +20,7 @@
 //!    只有显式 `all=1` 才清空，且仍须通过主机门；
 //! 3. 正确主机正例保留原语义（单删 `Some(sid)`、清空 `None`）。
 //!
-//! 现状：生产尚未注册这些路径 → 全部请求落内层 fallback 403，以下用例先红灯。
-//! 本文件只新增测试，不修改生产实现；`RemoteState` 用内存库 + 记录型假缝，
+//! `RemoteState` 用内存库 + 记录型假缝，
 //! 零真实 `~/.tuvis` / 零真实进程操作。
 
 use std::sync::{Arc, Mutex};
@@ -114,6 +113,9 @@ struct C04Fixture {
 /// 跨工具同 ID 会话夹具：只构造端点判定所需字段，零真实进程/文件接触。
 fn session(id: &str, tool: AgentType, pid: u32, form: ProcessForm) -> Session {
     Session {
+        dsh_instance_id: None,
+        dsh_subagent: None,
+
         id: id.into(),
         agent_type: tool,
         project_name: "c04-ambiguity".into(),
@@ -141,6 +143,9 @@ fn session(id: &str, tool: AgentType, pid: u32, form: ProcessForm) -> Session {
 /// 历史归档行夹具：session_id 相同、agent_type 不同即构成跨工具同 ID 二义性。
 fn archive_row(id: &str, tool: &str) -> SessionArchiveRow {
     SessionArchiveRow {
+        form: Some(ProcessForm::Cli),
+        dsh_instance_id: None,
+
         session_id: id.into(),
         agent_type: tool.into(),
         project_path: "/tmp/c04-ambiguity".into(),
@@ -196,7 +201,7 @@ fn state_with_probes_and(fixture: C04Fixture) -> (Arc<RemoteState>, Probes) {
     };
     let unread_mark_read = {
         let recorded = probes.unread_mark_reads.clone();
-        Arc::new(move |tool: &str, id: &str| {
+        Arc::new(move |tool: &str, id: &str, _: Option<&str>| {
             recorded
                 .lock()
                 .unwrap()
@@ -235,6 +240,15 @@ fn state_with_probes_and(fixture: C04Fixture) -> (Arc<RemoteState>, Probes) {
     });
 
     let state = Arc::new(RemoteState {
+        board_snapshot_source: None,
+        dsh_control: multi_agents_manager_lib::services::dsh_control::disabled_arc(),
+        dsh_console_mount: None,
+        dsh_console_upstream_source: None,
+        dsh_auto_adapt_source: std::sync::Arc::new(|| false),
+        opencode_native: std::sync::Arc::new(
+            multi_agents_manager_lib::services::opencode_native::NativeHub::new(store.clone()),
+        ),
+
         ui_config_source: Box::new(|| None),
         subagent_source: std::collections::HashMap::new(),
         subagent_message_source: std::collections::HashMap::new(),
@@ -247,6 +261,9 @@ fn state_with_probes_and(fixture: C04Fixture) -> (Arc<RemoteState>, Probes) {
         // `From<SessionsResponse>` 只在 lib 的 `cfg(test)` 下存在；集成测试直接按
         // 公开字段构造快照。默认健康（epoch=0 / degraded=false），降级用例显式翻标记。
         fresh_session_snapshot: Box::new(move |_| FreshSnapshot {
+            window_creations: Default::default(),
+            version: 1,
+
             data: SessionsResponse {
                 total_count: fresh_sessions.len(),
                 waiting_count: 0,
@@ -598,13 +615,6 @@ fn assert_ambiguity_fail_closed(status: u16, body: &str, scene: &str) {
     );
 }
 
-fn assert_not_success(status: u16, body: &str, scene: &str) {
-    assert!(
-        !(200..300).contains(&status),
-        "{scene}: 必须非 2xx，实际 {status}: {body}"
-    );
-}
-
 /// 关闭：同 id 的 codex/claude 两个 CLI 会话并存 → 不得按第一个匹配杀进程。
 #[tokio::test]
 async fn c04_guarded_close_same_session_id_across_tools_never_kills_decoy() {
@@ -626,6 +636,18 @@ async fn c04_guarded_close_same_session_id_across_tools_never_kills_decoy() {
 
     probes.assert_zero_side_effects("跨工具同 ID 关闭二义性");
     assert_ambiguity_fail_closed(status, &response_body, "跨工具同 ID 关闭二义性");
+    assert_eq!(status, 400, "{response_body}");
+    assert!(response_body.contains("tool_required"), "{response_body}");
+    let scoped =
+        serde_json::json!({"sessionId":SESSION_ID,"expectedHostId":HOST_ID,"agentType":"claude"})
+            .to_string();
+    let (status, body) = call(&app, req("POST", GUARDED_CLOSE, Some(&scoped))).await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(
+        probes.session_closes.lock().unwrap().as_slice(),
+        &[7302],
+        "必须关闭请求指定的工具，不能选第一张卡"
+    );
 }
 
 /// 关闭正例：唯一 id 的 CLI 会话仍按原语义杀一次（防止「一律拒绝」的假修复）。
@@ -644,6 +666,7 @@ async fn c04_guarded_close_unique_cli_session_still_kills_once() {
     let body = serde_json::json!({
         "sessionId": SESSION_ID,
         "expectedHostId": HOST_ID,
+        "agentType":"claude",
     })
     .to_string();
 
@@ -674,6 +697,7 @@ async fn c04_guarded_close_degraded_source_snapshot_never_kills() {
     let body = serde_json::json!({
         "sessionId": SESSION_ID,
         "expectedHostId": HOST_ID,
+        "agentType":"claude",
     })
     .to_string();
 
@@ -686,7 +710,8 @@ async fn c04_guarded_close_degraded_source_snapshot_never_kills() {
         kills.as_slice()
     );
     drop(kills);
-    assert_not_success(status, &response_body, "降级来源快照关闭");
+    assert_eq!(status, 409, "{response_body}");
+    assert!(response_body.contains("not_ready"), "{response_body}");
 }
 
 /// 隐藏：同 id 的 codex/claude 两个 APP 会话并存 → 不得 mark_read/隐藏任一。
@@ -703,6 +728,7 @@ async fn c04_guarded_hide_same_session_id_across_tools_never_hides_decoy() {
     let body = serde_json::json!({
         "sessionId": SESSION_ID,
         "expectedHostId": HOST_ID,
+        "agentType":"codex",
     })
     .to_string();
 
@@ -728,6 +754,7 @@ async fn c04_guarded_hide_unique_app_session_still_hides_once() {
     let body = serde_json::json!({
         "sessionId": SESSION_ID,
         "expectedHostId": HOST_ID,
+        "agentType":"codex",
     })
     .to_string();
 
@@ -761,6 +788,7 @@ async fn c04_guarded_unhide_same_session_id_across_tools_never_unhides_decoy() {
     let body = serde_json::json!({
         "sessionId": SESSION_ID,
         "expectedHostId": HOST_ID,
+        "agentType":"codex",
     })
     .to_string();
 
@@ -787,6 +815,7 @@ async fn c04_guarded_unhide_unique_session_still_unhides_once() {
     let body = serde_json::json!({
         "sessionId": SESSION_ID,
         "expectedHostId": HOST_ID,
+        "agentType":"codex",
     })
     .to_string();
 
@@ -800,14 +829,18 @@ async fn c04_guarded_unhide_unique_session_still_unhides_once() {
     );
 }
 
-/// 归档 session_id 为单列主键：不同工具不能同时存储相同 ID。
+/// 同名会话可以按工具和实例并存，同一个三元主键不可重复。
 #[test]
-fn c04_archive_rejects_same_session_id_across_tools() {
+fn c04_archive_is_unique_by_session_instance_and_tool() {
     let store = DeviceStore::memory();
     store.with(|conn| {
-        let insert = "INSERT INTO session_archive (session_id, agent_type, project_path, project_name, last_status, first_seen, last_seen, updated_at) VALUES (?1, ?2, '', '', '', '', '', '')";
-        conn.execute(insert, [SESSION_ID, "codex"]).unwrap();
-        assert!(conn.execute(insert, [SESSION_ID, "claude"]).is_err());
+        let insert = "INSERT INTO session_archive (session_id, instance_key, agent_type, project_path, project_name, last_status, first_seen, last_seen, updated_at) VALUES (?1, ?2, ?3, '', '', '', '', '', '')";
+        for (instance,tool) in [("","codex"),("","claude"),("host-a","dsh"),("host-b","dsh")] {
+            assert_eq!(conn.execute(insert,[SESSION_ID,instance,tool]).unwrap(),1);
+            assert!(conn.execute(insert,[SESSION_ID,instance,tool]).is_err());
+        }
+        let count:i64=conn.query_row("SELECT COUNT(*) FROM session_archive WHERE session_id=?1",[SESSION_ID],|row|row.get(0)).unwrap();
+        assert_eq!(count,4);
     });
 }
 
@@ -846,4 +879,52 @@ async fn c04_guarded_archive_delete_unique_session_still_deletes_once() {
         ))],
         "唯一命中时归档删除缝收到请求指定的单条（带工具身份与用户确认版本）"
     );
+}
+
+#[tokio::test]
+async fn visibility_requires_live_tool_and_dsh_instance_before_any_write() {
+    for route in [GUARDED_HIDE, GUARDED_UNHIDE] {
+        let mut dsh = session(SESSION_ID, AgentType::Dsh, 7400, ProcessForm::App);
+        dsh.dsh_instance_id = Some("instance-a".into());
+        let (state, probes) = state_with_probes_and(C04Fixture {
+            sessions: vec![dsh],
+            ..Default::default()
+        });
+        let app = router(state);
+        for (agent, instance, expected) in [
+            ("", None, 400),
+            ("claude", None, 409),
+            ("dsh", None, 409),
+            ("dsh", Some("instance-b"), 409),
+            ("dsh", Some(" "), 409),
+        ] {
+            let body=serde_json::json!({"sessionId":SESSION_ID,"agentType":agent,"instanceId":instance,"expectedHostId":HOST_ID}).to_string();
+            let (status, body) = call(&app, req("POST", route, Some(&body))).await;
+            assert_eq!(status, expected, "{route}: {body}");
+            probes.assert_zero_side_effects(route);
+        }
+        let body=serde_json::json!({"sessionId":SESSION_ID,"agentType":"dsh","instanceId":"instance-a","expectedHostId":HOST_ID}).to_string();
+        let (status, body) = call(&app, req("POST", route, Some(&body))).await;
+        assert_eq!(status, 200, "{body}");
+        assert_eq!(
+            probes.hidden_hides.lock().unwrap().len() + probes.hidden_unhides.lock().unwrap().len(),
+            1
+        );
+    }
+}
+
+#[tokio::test]
+async fn unhide_missing_live_session_never_removes_hidden_record() {
+    let (state, probes) = state_with_probes_and(C04Fixture {
+        sessions: vec![],
+        hidden_ids: vec![SESSION_ID.into()],
+        ..Default::default()
+    });
+    let app = router(state);
+    let body =
+        serde_json::json!({"sessionId":SESSION_ID,"agentType":"codex","expectedHostId":HOST_ID})
+            .to_string();
+    let (status, body) = call(&app, req("POST", "/m/api/v1/session-unhide", Some(&body))).await;
+    assert_eq!(status, 404, "{body}");
+    probes.assert_zero_side_effects("缺少活会话");
 }

@@ -960,6 +960,7 @@ async fn review_r2_same_hub_restart_watermark_advances_across_two_cycles() {
             subagent_message_source: Default::default(),
             capability_table: crate::inject::capability::new_table(),
             session_source: Box::new(empty_sessions),
+            board_snapshot_source: None,
             fresh_session_snapshot: Box::new(move |_| {
                 crate::adapter::scan_bus::FreshSnapshot::from((empty_sessions)())
             }),
@@ -967,7 +968,7 @@ async fn review_r2_same_hub_restart_watermark_advances_across_two_cycles() {
             board_hidden_ids: Box::new(Vec::new),
             board_hidden_hide: Arc::new(|_| 0usize),
             board_hidden_unhide: Arc::new(|_| 0usize),
-            unread_mark_read: Arc::new(|_, _| ()),
+            unread_mark_read: Arc::new(|_, _, _| ()),
             session_close: Arc::new(|_| Ok(())),
             store: store.clone(),
             host_source: Box::new(|| json!({})),
@@ -985,6 +986,9 @@ async fn review_r2_same_hub_restart_watermark_advances_across_two_cycles() {
             rate_bucket_channels_source: Box::new(Vec::new),
             home_source: Box::new(|| None),
             injector: Arc::new(crate::inject::engine::RealInjector),
+            opencode_native: std::sync::Arc::new(crate::services::opencode_native::NativeHub::new(
+                crate::remote::pairing::DeviceStore::global(),
+            )),
             resume_spawner: Arc::new(|_| Ok(())),
             create_hub: Arc::new(CreateTaskHub::stub()),
             archive_source: Box::new(Vec::new),
@@ -994,6 +998,12 @@ async fn review_r2_same_hub_restart_watermark_advances_across_two_cycles() {
             screen_probe: Arc::new(|_, _| None),
             codex_control: hub.clone(),
             desktop_language: Default::default(),
+            dsh_control: crate::services::dsh_control::disabled_arc(),
+            dsh_auto_adapt_source: std::sync::Arc::new(
+                crate::services::dsh_control::production::dsh_auto_adapt_enabled,
+            ),
+            dsh_console_mount: None,
+            dsh_console_upstream_source: None,
         })
     };
     hub.start(make_state());
@@ -1077,6 +1087,7 @@ async fn run_hub_restart_check(check_sequence: bool) {
         subagent_message_source: Default::default(),
         capability_table: crate::inject::capability::new_table(),
         session_source: Box::new(empty_sessions),
+        board_snapshot_source: None,
         fresh_session_snapshot: Box::new(move |_| {
             crate::adapter::scan_bus::FreshSnapshot::from((empty_sessions)())
         }),
@@ -1084,7 +1095,7 @@ async fn run_hub_restart_check(check_sequence: bool) {
         board_hidden_ids: Box::new(Vec::new),
         board_hidden_hide: Arc::new(|_| 0usize),
         board_hidden_unhide: Arc::new(|_| 0usize),
-        unread_mark_read: Arc::new(|_, _| ()),
+        unread_mark_read: Arc::new(|_, _, _| ()),
         session_close: Arc::new(|_| Ok(())),
         store,
         host_source: Box::new(|| json!({})),
@@ -1102,6 +1113,9 @@ async fn run_hub_restart_check(check_sequence: bool) {
         rate_bucket_channels_source: Box::new(Vec::new),
         home_source: Box::new(|| None),
         injector: Arc::new(crate::inject::engine::RealInjector),
+        opencode_native: std::sync::Arc::new(crate::services::opencode_native::NativeHub::new(
+            crate::remote::pairing::DeviceStore::global(),
+        )),
         resume_spawner: Arc::new(|_| Ok(())),
         create_hub: Arc::new(CreateTaskHub::stub()),
         archive_source: Box::new(Vec::new),
@@ -1111,6 +1125,12 @@ async fn run_hub_restart_check(check_sequence: bool) {
         screen_probe: Arc::new(|_, _| None),
         codex_control: hub.clone(),
         desktop_language: Default::default(),
+        dsh_control: crate::services::dsh_control::disabled_arc(),
+        dsh_auto_adapt_source: std::sync::Arc::new(
+            crate::services::dsh_control::production::dsh_auto_adapt_enabled,
+        ),
+        dsh_console_mount: None,
+        dsh_console_upstream_source: None,
     });
     hub.start(state.clone());
     let mut f = GuardFixture::with_live(live.clone()).await;

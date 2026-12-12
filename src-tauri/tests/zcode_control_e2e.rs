@@ -432,7 +432,7 @@ const PREVIEW_BODY: &str = "synthetic preview body";
 
 fn shared_conn() -> SharedConn {
     let conn = Connection::open_in_memory().expect("open memory db");
-    multi_agents_manager_lib::database::schema::init(&conn);
+    let _ = multi_agents_manager_lib::database::schema::init(&conn);
     multi_agents_manager_lib::database::migration::migrate(&conn).expect("migrate");
     Arc::new(Mutex::new(conn))
 }
@@ -629,6 +629,8 @@ fn read_state(conn: &SharedConn, home: &std::path::Path) -> Arc<RemoteState> {
             degraded: false,
             scanned_at: std::time::Instant::now(),
             relay_observations: Vec::new(),
+            window_creations: Default::default(),
+            version: 1,
         }
     });
     let msg_home = home.to_path_buf();
@@ -647,12 +649,13 @@ fn read_state(conn: &SharedConn, home: &std::path::Path) -> Arc<RemoteState> {
         subagent_message_source: std::collections::HashMap::new(),
         capability_table: multi_agents_manager_lib::inject::capability::new_table(),
         session_source,
+        board_snapshot_source: None,
         fresh_session_snapshot,
         pairing_counter: Box::new(Vec::new),
         board_hidden_ids: Box::new(Vec::new),
         board_hidden_hide: Arc::new(|_| 0usize),
         board_hidden_unhide: Arc::new(|_| 0usize),
-        unread_mark_read: Arc::new(|_, _| ()),
+        unread_mark_read: Arc::new(|_, _, _| ()),
         session_close: Arc::new(|_| Ok(())),
         store: DeviceStore::Owned(conn.clone()),
         host_source: Box::new(
@@ -674,6 +677,11 @@ fn read_state(conn: &SharedConn, home: &std::path::Path) -> Arc<RemoteState> {
         rate_bucket_channels_source: Box::new(Vec::new),
         home_source: Box::new(move || Some(blacklist_home.clone())),
         injector: Arc::new(multi_agents_manager_lib::inject::engine::RealInjector),
+        opencode_native: std::sync::Arc::new(
+            multi_agents_manager_lib::services::opencode_native::NativeHub::new(
+                multi_agents_manager_lib::remote::pairing::DeviceStore::global(),
+            ),
+        ),
         resume_spawner: Arc::new(|_: &multi_agents_manager_lib::inject::resume::SpawnSpec| Ok(())),
         create_hub: Arc::new(multi_agents_manager_lib::remote::server::CreateTaskHub::stub()),
         archive_source: Box::new(Vec::new),
@@ -687,6 +695,12 @@ fn read_state(conn: &SharedConn, home: &std::path::Path) -> Arc<RemoteState> {
             conn.clone(),
         ))),
         desktop_language: Default::default(),
+        dsh_control: multi_agents_manager_lib::services::dsh_control::disabled_arc(),
+        dsh_auto_adapt_source: std::sync::Arc::new(
+            multi_agents_manager_lib::services::dsh_control::production::dsh_auto_adapt_enabled,
+        ),
+        dsh_console_mount: None,
+        dsh_console_upstream_source: None,
     })
 }
 
@@ -747,7 +761,7 @@ async fn get_json_expected(
 async fn assert_read_chain_intact(app: axum::Router) {
     let (status, body) = get_json(
         app.clone(),
-        &format!("/m/api/v1/session-messages?agent_type=zcode&session_id={SESSION}"),
+        &format!("/m/api/v1/session-messages?agent_type=zcode&session_id={SESSION}&expected_host_id=test-host-id"),
     )
     .await;
     assert_eq!(
@@ -776,7 +790,7 @@ async fn assert_read_chain_intact(app: axum::Router) {
 
     let (status, body) = get_json(
         app.clone(),
-        &format!("/m/api/v1/session-files?agent_type=zcode&session_id={SESSION}"),
+        &format!("/m/api/v1/session-files?agent_type=zcode&session_id={SESSION}&expected_host_id=test-host-id"),
     )
     .await;
     assert_eq!(status, axum::http::StatusCode::OK, "附件表读链保持可用");

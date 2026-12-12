@@ -1,3 +1,4 @@
+import { rememberConfirmedHostId, resetConfirmedHostIdForTests } from "@/mobile/api";
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import i18n from "@/i18n";
@@ -17,7 +18,7 @@ import {
 import { pinZhNavigator } from "./pinZhNavigator";
 
 const SID = "session_0000000000000000000000000000000a";
-const session = { id: SID, agentType: "codex", title: "测试会话" };
+const session = { id: SID, pid: 1711, agentType: "codex", title: "测试会话" };
 const json = (body: unknown) =>
   new Response(JSON.stringify(body), { headers: { "content-type": "application/json" } });
 function view(current: "plan" | "default" = "plan") {
@@ -89,8 +90,10 @@ afterAll(() => unpin());
 beforeEach(() => {
   resetPairingEpochForTests();
   resetSessionOptionOperationsForTests();
+  rememberConfirmedHostId("test-host");
 });
 afterEach(() => {
+  resetConfirmedHostIdForTests();
   cleanup();
   vi.unstubAllGlobals();
   vi.restoreAllMocks();
@@ -907,10 +910,12 @@ describe("C08 终端 Sheet 核对所有权", () => {
         throw new Error(`unexpected fetch ${url}`);
       })
     );
-    const mounted = render(<ModeBar session={{ id: SID }} onReceiptChange={receipts} />);
+    const mounted = render(<ModeBar session={session} onReceiptChange={receipts} />);
     fireEvent.click(await screen.findByTestId("mode-switch-mode-default"));
     await waitFor(() => expect(posts).toBe(1));
-    mounted.rerender(<ModeBar session={{ id: sidB }} onReceiptChange={receipts} />);
+    mounted.rerender(
+      <ModeBar session={{ ...session, id: sidB, pid: 1712 }} onReceiptChange={receipts} />
+    );
     await waitFor(() => expect(screen.getByTestId("mode-current-mode")).toHaveTextContent("操作"));
     receipts.mockClear();
     await act(async () => {
@@ -1019,10 +1024,10 @@ describe("C08 终端 Sheet 核对所有权", () => {
         throw new Error(`unexpected fetch ${url}`);
       })
     );
-    const mounted = render(<ModeBar session={{ id: SID }} />);
+    const mounted = render(<ModeBar session={session} />);
     fireEvent.click(await screen.findByTestId("mode-switch-mode-default"));
     await waitFor(() => expect(posts).toBe(1));
-    mounted.rerender(<ModeBar session={{ id: sidB }} />);
+    mounted.rerender(<ModeBar session={{ ...session, id: sidB, pid: 1712 }} />);
     await waitFor(() => expect(bGets).toBe(1));
     await act(async () => {
       aPost.resolve(json({ status: "key_sent", verified: true }));
@@ -1045,12 +1050,12 @@ describe("C08 终端 Sheet 核对所有权", () => {
         return gets === 1 ? json(view()) : newRead.promise;
       })
     );
-    const mounted = render(<ModeBar session={{ id: SID }} />);
+    const mounted = render(<ModeBar session={session} />);
     expect(await screen.findByTestId("mode-current-mode")).toHaveTextContent("计划");
     act(() => {
       advancePairingEpoch();
     });
-    mounted.rerender(<ModeBar session={{ id: SID }} />);
+    mounted.rerender(<ModeBar session={session} />);
     expect.soft(screen.queryByTestId("mode-current-mode")).toBeNull();
     expect.soft(screen.queryByTestId("mode-switch-mode-default")).toBeNull();
     await act(async () => {
@@ -1081,11 +1086,11 @@ describe("C08 终端 Sheet 核对所有权", () => {
         throw new Error(`unexpected fetch ${url}`);
       })
     );
-    const mounted = render(<ModeBar session={{ id: SID }} />);
+    const mounted = render(<ModeBar session={session} />);
     fireEvent.click(await screen.findByTestId("mode-switch-mode-default"));
     await waitFor(() => expect(aGets).toBe(2));
     expect(posts).toBe(1);
-    mounted.rerender(<ModeBar session={{ id: sidB }} />);
+    mounted.rerender(<ModeBar session={{ ...session, id: sidB, pid: 1712 }} />);
     await waitFor(() => expect(screen.getByTestId("mode-current-mode")).toHaveTextContent("操作"));
     await act(async () => {
       oldRead.resolve(json(view()));
@@ -1109,9 +1114,9 @@ describe("C08 终端 Sheet 核对所有权", () => {
         return json(view());
       })
     );
-    const mounted = render(<ModeBar session={{ id: SID }} />);
+    const mounted = render(<ModeBar session={session} />);
     expect(await screen.findByTestId("mode-switch-mode-default")).toBeVisible();
-    mounted.rerender(<ModeBar session={{ id: sidB }} />);
+    mounted.rerender(<ModeBar session={{ ...session, id: sidB, pid: 1712 }} />);
     await waitFor(() => expect(bGets).toBe(1));
     expect.soft(screen.queryByTestId("mode-switch-mode-default")).toBeNull();
     expect.soft(screen.queryByTestId("mode-switch-mode-plan")).toBeNull();
@@ -1143,11 +1148,11 @@ describe("C08 终端 Sheet 核对所有权", () => {
         "mode",
       ]);
     });
-    const mounted = render(<ModeBar session={{ id: SID }} />);
+    const mounted = render(<ModeBar session={session} />);
     await screen.findByTestId("mode-current-mode");
     fireEvent.click(screen.getByRole("button", { name: /重新核对/ }));
     await waitFor(() => expect(aGets).toBe(2));
-    mounted.rerender(<ModeBar session={{ id: sidB }} />);
+    mounted.rerender(<ModeBar session={{ ...session, id: sidB, pid: 1712 }} />);
     await waitFor(() => expect(screen.getByTestId("mode-current-mode")).toHaveTextContent("操作"));
     await act(async () => {
       oldRecheck.resolve(json(view()));

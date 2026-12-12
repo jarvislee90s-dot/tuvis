@@ -54,9 +54,9 @@ const MAX_LEASES: usize = 64;
 
 // 0 = 未armed；1 = 登记后停点；2 = observer 安装后停点。armed 时 bind 在该停点
 // 以 NativeUnavailable 真实失败，tx Drop 走生产 abort 路径（票据校验回滚本次）。
+// arm 与 bind 同步执行在同一测试线程，避免并行测试互相覆盖或消费故障。
 #[cfg(test)]
 thread_local! {
-    // 故障只作用于当前测试线程，避免并行测试互相注入故障。
     static TEST_BIND_FAULT: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
 }
 

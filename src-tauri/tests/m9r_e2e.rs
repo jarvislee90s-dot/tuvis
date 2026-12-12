@@ -1027,6 +1027,8 @@ async fn e2e_http_full_chain() {
         unread: false,
         turn_termination: multi_agents_manager_lib::session::TurnTermination::Unknown,
         unread_turned_green_at_ms: None,
+        dsh_instance_id: None,
+        dsh_subagent: None,
     };
     let sessions = vec![session];
     let total = sessions.len();
@@ -1045,11 +1047,15 @@ async fn e2e_http_full_chain() {
                 },
             )
         },
+        board_snapshot_source: None,
         // 动作路径同源（Task 4）：镜像 session_source，保证端点测试数据一致
         fresh_session_snapshot: {
             let sessions = sessions.clone();
             Box::new(
                 move |_| multi_agents_manager_lib::adapter::scan_bus::FreshSnapshot {
+                    window_creations: Default::default(),
+                    version: 1,
+
                     data: multi_agents_manager_lib::session::SessionsResponse {
                         sessions: sessions.clone(),
                         total_count: total,
@@ -1092,7 +1098,7 @@ async fn e2e_http_full_chain() {
         board_hidden_ids: Box::new(Vec::new),
         board_hidden_hide: std::sync::Arc::new(|_| 0usize),
         board_hidden_unhide: std::sync::Arc::new(|_| 0usize),
-        unread_mark_read: std::sync::Arc::new(|_, _| ()),
+        unread_mark_read: std::sync::Arc::new(|_, _, _| ()),
         session_close: std::sync::Arc::new(|_| Ok(())),
         sse_registry: Arc::new(SseRegistry::default()),
         max_devices_source: Box::new(|| 3),
@@ -1139,7 +1145,19 @@ async fn e2e_http_full_chain() {
         },
 
         codex_control: multi_agents_manager_lib::remote::codex_ipc::CodexControlHub::disabled_arc(),
+        dsh_control: multi_agents_manager_lib::services::dsh_control::disabled_arc(),
+        dsh_console_mount: None,
+        dsh_console_upstream_source: None,
+        dsh_auto_adapt_source: std::sync::Arc::new(|| true),
         desktop_language: Default::default(),
+        // 任务 8：OpenCode 原生交互中枢——禁用默认（惰性容器零 IO；本 E2E 不触原生
+        // 路由，业务断言不变）。本文件 #![cfg(windows)]——macOS 上编译为空，漏补会在
+        // Windows 测试构建上 E0063 missing fields
+        opencode_native: Arc::new(
+            multi_agents_manager_lib::services::opencode_native::NativeHub::new(
+                DeviceStore::memory(),
+            ),
+        ),
     });
 
     // 配对设备（server.rs 既有 persist_named_device 先例）：cookie 直指内存库设备行

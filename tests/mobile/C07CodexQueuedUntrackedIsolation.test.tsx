@@ -145,8 +145,8 @@ function installFetch(): void {
       const payload = typeof routes.send === "function" ? routes.send(body) : routes.send;
       return json(payload ?? { status: "delivered" });
     }
-    if (parsed.pathname === "/m/api/v1/session-queue") {
-      return json({ items: [] });
+    if (parsed.pathname === "/m/api/v1/session-queue/guarded") {
+      return json({ hostId: "test-host", items: [] });
     }
     throw new Error(`C07 队列归属用例 unexpected fetch: ${url} ${method}`);
   });
@@ -187,7 +187,7 @@ function ComposerHarness({
   return (
     <MessageComposer
       expectedHostId="test-host"
-      session={{ id: sessionId }}
+      session={{ id: sessionId, agentType: "codex" }}
       workspaceSendBinding={binding}
       draftText={state.draft}
       draftVersion={state.draftVersion}

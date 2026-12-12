@@ -224,13 +224,12 @@ fn remove_mcp_toml(path: &std::path::Path, name: &str) -> Result<(), String> {
 
 // ===== JSONC (OpenCode: opencode.json mcp) =====
 
-fn write_mcp_jsonc(
+pub(super) fn write_mcp_jsonc(
     path: &std::path::Path,
     section: &[&'static str],
     name: &str,
     config: &McpConfig,
 ) -> Result<(), String> {
-    let content = std::fs::read_to_string(path).unwrap_or_else(|_| "{}".to_string());
     // OpenCode 格式：command 是数组，env 是 environment
     let mut cmd_array = vec![config.command.clone()];
     cmd_array.extend(config.args.iter().cloned());
@@ -239,8 +238,9 @@ fn write_mcp_jsonc(
         "command": cmd_array,
         "environment": config.env,
     });
-    let next = jsonc::upsert_entry(&content, single_section(section)?, name, &value.to_string())?;
-    crate::linker::write_config_locked(path, &next)
+    edit_mcp_jsonc(path, |content| {
+        jsonc::upsert_entry(content, single_section(section)?, name, &value.to_string())
+    })
 }
 
 fn remove_mcp_jsonc(
@@ -248,8 +248,24 @@ fn remove_mcp_jsonc(
     section: &[&'static str],
     name: &str,
 ) -> Result<(), String> {
+    edit_mcp_jsonc(path, |content| {
+        jsonc::remove_entry(content, single_section(section)?, name)
+    })
+}
+
+fn edit_mcp_jsonc(
+    path: &std::path::Path,
+    edit: impl FnOnce(&str) -> Result<String, String>,
+) -> Result<(), String> {
+    // OpenCode 走与桥装卸共用的读-改-写事务；不改变其他配置的 linker 写法。
+    if path.file_name().is_some_and(|name| name == "opencode.json") {
+        return crate::services::opencode_native::bridge_install::edit_config(
+            path,
+            |content, _| edit(content),
+        );
+    }
     let content = std::fs::read_to_string(path).unwrap_or_else(|_| "{}".to_string());
-    let next = jsonc::remove_entry(&content, single_section(section)?, name)?;
+    let next = edit(&content)?;
     crate::linker::write_config_locked(path, &next)
 }
 

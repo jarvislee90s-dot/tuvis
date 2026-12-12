@@ -183,6 +183,8 @@ struct FrameCmd {
     /// N03：**首次写出硬截止**——writer 授予写权与 write_all 前都要检查；到点即
     /// 强零投递（不再保留“未发帧的永久首写资格”）。
     first_write_deadline: Option<tokio::time::Instant>,
+    /// 首字节后按后台预算收尾，显式插队的前台截止只限制首写资格。
+    frame_deadline: Option<tokio::time::Instant>,
     /// Task7：调度准入伴随（crate 内 request_with_admission 注入；`None` = 无
     /// 优先伴随，writer 预 claim 准入点直通）。经私有载体（FrameWriteContext）
     /// 而非 public `RpcRequest` 字段传递。
@@ -234,6 +236,7 @@ impl FrameCmd {
             interaction_recheck: None,
             async_write_recheck: None,
             first_write_deadline: None,
+            frame_deadline: None,
             admission: None,
             auto_relay_first_poll: None,
             relay_write_boundary: None,
@@ -444,6 +447,7 @@ impl ConnectionHandle {
                 interaction_recheck: None,
                 async_write_recheck: None,
                 first_write_deadline: None,
+                frame_deadline: None,
                 admission: None,
                 auto_relay_first_poll: None,
                 relay_write_boundary: None,
@@ -469,7 +473,7 @@ impl ConnectionHandle {
         req: RpcRequest,
     ) -> Pin<Box<dyn std::future::Future<Output = RpcOutcome> + Send + '_>> {
         let this = self.clone();
-        Box::pin(async move { this.request_inner(req, None, None, None).await })
+        Box::pin(async move { this.request_inner(req, None, None, None, None).await })
     }
 
     /// Task7：携带调度准入伴随的 crate 内请求入口（public `RpcRequest` 字段与
@@ -486,11 +490,18 @@ impl ConnectionHandle {
         relay_write_boundary: Option<
             std::sync::Arc<crate::services::codex_desktop_ipc::types::RelayWriteBoundary>,
         >,
+        first_write_deadline: Option<tokio::time::Instant>,
     ) -> Pin<Box<dyn std::future::Future<Output = RpcOutcome> + Send + '_>> {
         let this = self.clone();
         Box::pin(async move {
-            this.request_inner(req, admission, auto_relay_first_poll, relay_write_boundary)
-                .await
+            this.request_inner(
+                req,
+                admission,
+                auto_relay_first_poll,
+                relay_write_boundary,
+                first_write_deadline,
+            )
+            .await
         })
     }
 
@@ -572,6 +583,7 @@ impl ConnectionHandle {
         relay_write_boundary: Option<
             std::sync::Arc<crate::services::codex_desktop_ipc::types::RelayWriteBoundary>,
         >,
+        first_write_deadline: Option<tokio::time::Instant>,
     ) -> RpcOutcome {
         let envelope_id = super::types::new_uuid();
         // C03：构帧前零写守卫——本帧尚未进入 writer 队列前，请求 future 被外层
@@ -712,7 +724,8 @@ impl ConnectionHandle {
             compat_licensed: req.compat_licensed,
             interaction_recheck: req.interaction_recheck.clone(),
             async_write_recheck: req.async_write_recheck.clone(),
-            first_write_deadline: req.deadline,
+            first_write_deadline: first_write_deadline.or(req.deadline),
+            frame_deadline: req.deadline,
             admission,
             auto_relay_first_poll,
             relay_write_boundary,
@@ -1379,6 +1392,12 @@ async fn writer_task<W: tokio::io::AsyncWrite + Unpin + Send>(
                     }
                 };
                 tokio::select! {
+                    _ = async {
+                        match cmd.first_write_deadline {
+                            Some(deadline) => tokio::time::sleep_until(deadline).await,
+                            None => std::future::pending::<()>().await,
+                        }
+                    } => break Err("front_budget_exhausted".to_string()),
                     result = first_poll => break result,
                     _ = validity_wait => break Err("owner_invalid".to_string()),
                     changed = change_wait => if !changed { break Err("owner_invalid".to_string()); },
@@ -1387,14 +1406,7 @@ async fn writer_task<W: tokio::io::AsyncWrite + Unpin + Send>(
                 }
             }
         };
-        let first_write = match cmd.first_write_deadline {
-            Some(deadline) => match tokio::time::timeout_at(deadline, wait_first).await {
-                Ok(result) => result,
-                Err(_) => Err("front_budget_exhausted".to_string()),
-            },
-            None => wait_first.await,
-        };
-        let first = match first_write {
+        let first = match wait_first.await {
             Ok(result) => result,
             Err(reason) => {
                 // I2：首字节之前放弃（取消/资格/租约/截止/断链）——零写可证，
@@ -1418,7 +1430,7 @@ async fn writer_task<W: tokio::io::AsyncWrite + Unpin + Send>(
                 }
                 let finish_deadline = tokio::time::Instant::now() + FRAME_FINISH_TIMEOUT;
                 let finish_deadline = cmd
-                    .first_write_deadline
+                    .frame_deadline
                     .map_or(finish_deadline, |deadline| deadline.min(finish_deadline));
                 let mut offset = n;
                 let finish = std::future::poll_fn(|cx| {
@@ -1625,6 +1637,7 @@ async fn handle_frame(
                     interaction_recheck: None,
                     async_write_recheck: None,
                     first_write_deadline: None,
+                    frame_deadline: None,
                     admission: None,
                     auto_relay_first_poll: None,
                     relay_write_boundary: None,
@@ -1753,6 +1766,7 @@ async fn initialize_handshake(handle: ConnectionHandle, shared: Arc<ConnectionSh
             interaction_recheck: None,
             async_write_recheck: None,
             first_write_deadline: None,
+            frame_deadline: None,
             admission: None,
             auto_relay_first_poll: None,
             relay_write_boundary: None,
@@ -1901,6 +1915,7 @@ mod tests {
                 compat_licensed: false,
                 interaction_recheck: None,
                 async_write_recheck: None,
+                frame_deadline: None,
                 first_write_deadline: expire
                     .then(|| tokio::time::Instant::now() + std::time::Duration::from_millis(250)),
                 admission: None,
@@ -1979,6 +1994,7 @@ mod tests {
                 interaction_recheck: None,
                 async_write_recheck: None,
                 first_write_deadline: None,
+                frame_deadline: None,
                 admission: None,
                 auto_relay_first_poll: None,
                 relay_write_boundary: Some(boundary.clone()),
@@ -2039,6 +2055,7 @@ mod tests {
                 interaction_recheck: None,
                 async_write_recheck: None,
                 first_write_deadline: None,
+                frame_deadline: None,
                 admission: None,
                 auto_relay_first_poll: None,
                 relay_write_boundary: Some(boundary.clone()),
@@ -2053,6 +2070,32 @@ mod tests {
         assert_eq!(outcome.reason_code.as_deref(), Some("disconnected"));
         assert_eq!(boundary.outcome(), RelaySealOutcome::NotSent);
         assert_eq!(boundary.not_sent_reason().as_deref(), Some("disconnected"));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn partial_frame_finishes_after_priority_front_deadline() {
+        use tokio::io::AsyncReadExt;
+        let (shared, _) = test_shared();
+        let (main_tx, main_rx) = mpsc::channel(4);
+        let (_disc_tx, disc_rx) = mpsc::channel(4);
+        // 一字节缓冲确保首写后还有余帧，读端暂停时无法继续写完。
+        let (writer, mut reader) = tokio::io::duplex(1);
+        let now = tokio::time::Instant::now();
+        let mut cmd = FrameCmd::shutdown();
+        cmd.envelope_id = "partial-priority".into();
+        cmd.frame = b"abc".to_vec();
+        cmd.first_write_deadline = Some(now + Duration::from_millis(100));
+        cmd.frame_deadline = Some(now + Duration::from_secs(2));
+        assert!(shared.budget.try_reserve(cmd.frame.len()));
+        main_tx.send(cmd).await.unwrap();
+        let task = tokio::spawn(writer_task(writer, shared, main_rx, disc_rx));
+        let mut bytes = [0; 3];
+        reader.read_exact(&mut bytes[..1]).await.unwrap();
+        tokio::time::advance(Duration::from_millis(200)).await;
+        reader.read_exact(&mut bytes[1..]).await.unwrap();
+        assert_eq!(&bytes, b"abc");
+        main_tx.send(FrameCmd::shutdown()).await.unwrap();
+        task.await.unwrap();
     }
 
     #[tokio::test]
@@ -2092,6 +2135,7 @@ mod tests {
                 interaction_recheck: None,
                 async_write_recheck: None,
                 first_write_deadline: Some(tokio::time::Instant::now()),
+                frame_deadline: None,
                 admission: None,
                 auto_relay_first_poll: None,
                 relay_write_boundary: Some(boundary.clone()),
@@ -2235,6 +2279,7 @@ mod tests {
                 interaction_recheck: Some(interaction_recheck),
                 async_write_recheck: None,
                 first_write_deadline: None,
+                frame_deadline: None,
                 admission: None,
                 auto_relay_first_poll: None,
                 relay_write_boundary: None,
@@ -2398,6 +2443,7 @@ mod tests {
                 interaction_recheck: Some(interaction_recheck),
                 async_write_recheck: None,
                 first_write_deadline: None,
+                frame_deadline: None,
                 admission: None,
                 auto_relay_first_poll: None,
                 relay_write_boundary: None,

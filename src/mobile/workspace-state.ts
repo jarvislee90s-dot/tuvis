@@ -14,7 +14,6 @@
 // 名单验证存下来的目标；目标不存在 → 回到文件列表并带 stale 原因，绝不让无效目标
 // 继续指向已不存在的文件。
 import { sessionIdentityKey } from "./board-logic";
-import type { Session } from "@/types/session";
 import type { PendingAttachment } from "./attachments";
 import type { ActionReceipt } from "./codexIpcApi";
 import type { ArtifactAddress } from "./artifact-links";
@@ -26,7 +25,9 @@ export type WorkspacePreviewMode = "split" | "split-h" | "fullscreen";
 
 /** 预览 sheet 内选中态（可序列化）：none = 看板态；file/subagent = 二级内容 */
 export type WorkspacePreviewOpen =
-  { kind: "none" } | { kind: "file"; path: string } | { kind: "subagent"; id: string };
+  | { kind: "none" }
+  | { kind: "file"; path: string; mediaRefId?: string }
+  | { kind: "subagent"; id: string };
 
 /** 预览区可持久化的最小状态（SessionDetail.PreviewState 的同形物）：
  *  - sheet：当前看板（文件 / 子 Agent）；
@@ -171,7 +172,10 @@ export type WorkspacePatch = Partial<
  *  scope 由 App 计算：F05 起为 `window.location.origin + 已核实主机身份`
  *  （`name|platform`）；主机未确认时为 `origin|unconfirmed`——同一地址换绑
  *  另一台主机或多台主机恰有相同工具/会话 ID 时，状态绝不串用。 */
-export function workspaceKey(scope: string, session: Pick<Session, "agentType" | "id">): string {
+export function workspaceKey(
+  scope: string,
+  session: Parameters<typeof sessionIdentityKey>[0]
+): string {
   return `${scope}|${sessionIdentityKey(session)}`;
 }
 
@@ -225,7 +229,61 @@ export function validatePreview(
 // 极薄订阅 store（useSyncExternalStore 友好）
 // ============================================================
 
+/** B2.4 待核对提交（修复轮 4：只保留可证明值）：
+ *  - `submissionId` / `draftVersion` / `attachmentIds` 同前；
+ *  - `confirmFloorTs`：后端严格读取后给出的可比较发送边界。
+ *    `null` = 不可证明 → 永不清稿；
+ *  - `confirmBody`：本次**实际注入体**（签名开关已在入队时冻结）。晚到匹配只做
+ *    `message.content === confirmBody` 全等；前端不剥任何尾签、不做归一化。 */
+export interface PendingSubmittedDraft {
+  submissionId: number;
+  draftVersion: number;
+  fingerprint: string;
+  releaseWarning?: string;
+  confirmFloorTs: number | null;
+  confirmBody: string | null;
+  attachmentIds: readonly string[];
+}
+
+interface TerminalPending {
+  items: PendingSubmittedDraft[];
+  ambiguous: ReadonlySet<string>;
+  ambiguousOverflow: boolean;
+}
+
+// 不写浏览器持久存储。旧挂载的异步回执与当前挂载通过同一份快照对账。
+export function createTerminalReceipts() {
+  const listeners = new Set<() => void>();
+  let sequence = 0;
+  let state: { pending: TerminalPending; unknown: string | null } = {
+    pending: { items: [], ambiguous: new Set(), ambiguousOverflow: false },
+    unknown: null,
+  };
+  function publish(next: typeof state) {
+    state = next;
+    for (const listener of listeners) listener();
+  }
+  return {
+    snapshot: () => state,
+    subscribe(listener: () => void) {
+      listeners.add(listener);
+      return () => {
+        listeners.delete(listener);
+      };
+    },
+    nextId: () => ++sequence,
+    updatePending(update: (previous: TerminalPending) => TerminalPending) {
+      publish({ ...state, pending: update(state.pending) });
+    },
+    setUnknown(unknown: string | null) {
+      publish({ ...state, unknown });
+    },
+  };
+}
+type TerminalReceipts = ReturnType<typeof createTerminalReceipts>;
+
 export interface WorkspaceStore {
+  terminalReceipts(key: string, target: string, epoch: number): TerminalReceipts;
   /** 读该 key 的当前快照；未知 key 落默认状态并缓存（同 key 反复读引用稳定） */
   get(key: string): WorkspaceState;
   /** 不可变合并；无实际变化时保持快照引用且不通知。
@@ -359,6 +417,7 @@ export interface WorkspaceStore {
 }
 
 export interface WorkspaceSendBinding {
+  terminalReceipts?(target: string, epoch: number): TerminalReceipts;
   readonly operationScope?: string;
   /** 工作区键里的**主机分区段**（`<origin>|<host>|...` 的第二段）。生产 scope 的
    *  该段就是已证 hostId；`local`/无 origin 的合成键返回空串（绝不当主机）。
@@ -1713,6 +1772,7 @@ export function bindWorkspaceSend(store: WorkspaceStore, key: string): Workspace
     storeOperationIds.set(store, storeId);
   }
   return {
+    terminalReceipts: (target, epoch) => store.terminalReceipts(key, target, epoch),
     operationScope: JSON.stringify([storeId, key]),
     hostPartition: hostPartitionOfKey(key),
     owns: (epoch, actionId) => store.ownsPendingSend(key, epoch, actionId),
@@ -1757,6 +1817,17 @@ export function bindWorkspaceSend(store: WorkspaceStore, key: string): Workspace
 /** 创建一个独立的工作区 store。App 只建一个实例并在 Board/Detail 切换间持有。 */
 export function createWorkspaceStore(): WorkspaceStore {
   const states = new Map<string, WorkspaceState>();
+  const terminalScopes = new Map<
+    string,
+    { target: string; epoch: number; receipts: TerminalReceipts }
+  >();
+  const terminalReceipts = (key: string, target: string, epoch: number) => {
+    const entry = terminalScopes.get(key);
+    if (entry && entry.epoch === epoch && entry.target === target) return entry.receipts;
+    const receipts = createTerminalReceipts();
+    terminalScopes.set(key, { target, epoch, receipts });
+    return receipts;
+  };
   const untrackedScopes = new Map<string, UntrackedSendScope>();
   const retryTokens = new Map<string, { pairingEpoch: number; actionId: string }>();
   const notifiedOutcomes = new WeakSet<WorkspaceSendOutcome>();
@@ -2587,6 +2658,7 @@ export function createWorkspaceStore(): WorkspaceStore {
   };
 
   const drop = (key: string): void => {
+    terminalScopes.delete(key);
     if (!states.has(key)) return;
     retryTokens.delete(key);
     attachmentUploads.delete(key);
@@ -2596,6 +2668,7 @@ export function createWorkspaceStore(): WorkspaceStore {
   };
 
   return {
+    terminalReceipts,
     get,
     update,
     setDraft,

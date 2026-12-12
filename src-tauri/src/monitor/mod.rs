@@ -14,7 +14,9 @@ pub mod host;
 pub mod jsonl;
 pub mod kimi_parser;
 pub mod openclaw_parser;
+pub mod opencode_observation;
 pub mod opencode_parser;
+pub mod opencode_tui_observer_install;
 pub mod path_codec;
 pub mod process;
 pub mod project;
@@ -22,6 +24,7 @@ pub mod session_scan;
 pub mod sqlite;
 pub mod status;
 pub mod subagents;
+pub mod walk_budget;
 pub mod workbuddy_parser;
 pub mod zcode_parser;
 
@@ -80,6 +83,8 @@ mod dismissed_filter_tests {
             unread: false,
             turn_termination: crate::session::TurnTermination::Unknown,
             unread_turned_green_at_ms: None,
+            dsh_instance_id: None,
+            dsh_subagent: None,
         }
     }
 
@@ -185,13 +190,13 @@ mod dismissed_filter_tests {
 }
 
 /// HOME 环境变量注入基建（#66/#151 测试用）：部分生产入口硬编码
-/// `dirs::home_dir()`（services::detect_subagents / subagents::opencode::
-/// child_updated_anchors / subagents::codex::collect），无 path/env 参数缝——
+/// `dirs::home_dir()`（services::detect_subagents / subagents::codex::collect），
+/// 无 path/env 参数缝——
 /// Unix 下 `dirs::home_dir` 优先读 `$HOME`，重定向 HOME 即可控数据根。
 ///
 /// 串行化纪律（家族先例：`kimi_parser::HOME_LOCK`，见其模块注释的实测教训）：
 /// HOME 是**进程级**量，并行测试线程共享——所有 set HOME 的用例必须共用
-/// **同一把锁**（services / codex_parser / opencode_parser 三处），各自持私有锁
+/// **同一把锁**（services / codex_parser 等处），各自持私有锁
 /// 等于没锁。窗口内其余读 HOME 的并行路径（各家 collect 生产入口）均期待
 /// 「无数据 → 空态」，tempdir home 同样返回空，语义安全。
 #[cfg(test)]

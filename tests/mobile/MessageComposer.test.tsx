@@ -1,13 +1,18 @@
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import MessageComposer from "@/mobile/MessageComposer";
-import type { QueueItemView, SendInfo } from "@/mobile/api";
+import type { DshActionReceipt, QueueItemView, SendInfo } from "@/mobile/api";
+import { OPENCODE_RESELECT_POST_TIMEOUT_MS } from "@/mobile/opencodeNativeApi";
 // T05：停止控制器（Harness 挂真实 hook——SessionDetail 持有单例的组件级等价）
 import { useCodexTurnControl } from "@/mobile/useCodexTurnControl";
 import type { ThreadProjection } from "@/mobile/codexIpcApi";
 import { advancePairingEpoch, resetPairingEpochForTests } from "@/mobile/pairing-epoch";
 import { setRemotePreferencesScope, updateRemotePreferences } from "@/mobile/remote-preferences";
-import { installConfirmedTarget, resetConfirmedTarget } from "./support/confirmedTarget";
+import {
+  DEFAULT_TEST_HOST_ID,
+  installConfirmedTarget,
+  resetConfirmedTarget,
+} from "./support/confirmedTarget";
 
 // 文案走 mobile.* 双语键后按 zh 断言（Board.test 同款：显式引入并固定中文）。
 // 只 changeLanguage 不够：jsdom 默认 en-US 会在语言重评估时翻回 en——浏览器
@@ -82,6 +87,10 @@ interface Routes {
   answerBody?: Record<string, unknown>;
   /** POST /session-send 回执；函数形态按请求体回显（真实后端 actionId 契约）。 */
   send?: Record<string, unknown> | ((body: Record<string, unknown>) => Record<string, unknown>);
+  answerAction?: (init?: RequestInit) => Promise<Response>;
+  dshSend?: (actionId: string) => DshActionReceipt;
+  dshDuplicate?: true;
+  dshAction?: (actionId: string, init?: RequestInit) => Promise<Response>;
   sendStatus?: number;
   /** 非 2xx 时响应体 JSON（403 not_injectable{reason,reasonCode} 等，P2-10） */
   sendBody?: Record<string, unknown>;
@@ -89,6 +98,7 @@ interface Routes {
   sendHang?: boolean;
   queue?: QueueItemView[];
   jump?: Record<string, unknown>;
+  queueAction?: (kind: "jump" | "retract", init?: RequestInit) => Promise<Response>;
   retractOk?: boolean;
   /** 撤回网络层异常（fetch 直接 reject，P2-7 对账测试用） */
   retractReject?: boolean;
@@ -102,6 +112,7 @@ interface Routes {
   attach?: { path: string; size: number };
   attachStatus?: number;
   attachError?: string;
+  attachReasonCode?: string;
   /** 附件上传挂起不响应（上传中禁发测试） */
   attachHang?: boolean;
   /** 上传进度事件（Task 10 §C5）：FakeXHR 在 send 时先发一发 onprogress（loaded,total） */
@@ -119,7 +130,21 @@ interface Routes {
   interruptErrorBody?: Record<string, unknown>;
   /** T05：interrupt 挂起不响应（定序/30 秒预算场景；releaseInterrupt 放行） */
   interruptHang?: boolean;
+  /** GET /opencode/view 载荷（评审 Blocker 1：候选路由挂面板后的首次投影） */
+  nativeView?: Record<string, unknown>;
+  /** POST /opencode/route/native 的应答码（评审 R-2：显式重新进入；缺省 200） */
+  routeNativeStatus?: number;
+  routeNativeBinding?: string;
+  routeNativeReject?: boolean;
+  routeNativeHang?: boolean;
+  routeNativeInProgress?: boolean;
+  routePreviewReject?: boolean;
+  /** send-info 的**序列**载荷（评审 R-2 多设备：首次给候选，重拉给退回态） */
+  infoQueue?: SendInfo[];
 }
+
+/** POST /opencode/route/native 的调用次数（评审 R-2：绝不能有隐式重新进入） */
+let routeNativeCalls = 0;
 
 let routes: Routes;
 let fetchMock: ReturnType<typeof vi.fn>;
@@ -133,7 +158,9 @@ let releaseQueue: ((r: Response) => void) | null = null;
 let releaseInterrupt: ((r: Response) => void) | null = null;
 
 beforeEach(() => {
+  sessionStorage.clear();
   routes = {};
+  routeNativeCalls = 0;
   releaseSend = null;
   releaseAttach = null;
   releaseQueue = null;
@@ -144,6 +171,10 @@ beforeEach(() => {
       ["sess-1", "claude"],
       ["sess-2", "claude"],
       ["sess-3", "claude"],
+      ["session-A", "claude"],
+      ["session-B", "claude"],
+      ["terminal-session", "claude"],
+      ["same", "claude"],
     ],
   });
 });
@@ -152,12 +183,31 @@ afterEach(() => {
   vi.useRealTimers();
   vi.unstubAllGlobals();
   resetConfirmedTarget();
+  vi.restoreAllMocks();
 });
 
 /** 按 URL 分路的 fetch stub（判序：长路径在前，避免前缀误吞） */
 function installFetch() {
+  const nativeRoute = "/m/api/v1/opencode/route/native";
+  let nativeRequestId: string | undefined;
+  const committedReceipt = (requestId: string) => ({
+    sessionId: "sess-1",
+    route: "opencode_native",
+    requestId,
+    state: "committed",
+    current: true,
+    bindingToken: routes.routeNativeBinding ?? "bind_1",
+    routeVersion: 1,
+    window: { pid: 123, startedAtMs: 123, boot: "boot" },
+  });
   fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
     const url = String(input);
+    const dshAction = /^\/m\/api\/v1\/dsh\/action\/([^/]+)$/.exec(
+      new URL(url, window.location.href).pathname
+    );
+    if (dshAction && routes.dshAction) {
+      return routes.dshAction(decodeURIComponent(dshAction[1]), init);
+    }
     // §C5 带宽提示（装饰）：缺省 = 局域网直连不限速（不出横幅）；403/网络异常
     // 由 fetchChannel 内部静默降级为 null
     if (url.includes("/m/api/v1/channel")) {
@@ -190,8 +240,86 @@ function installFetch() {
       );
     }
     if (url.includes("/session-send-info")) {
+      // R05：捕获 send-info 请求 URL（Composer 实际请求断言实例在场用）
+      (globalThis as unknown as { __sendInfoUrls?: string[] }).__sendInfoUrls =
+        (globalThis as unknown as { __sendInfoUrls?: string[] }).__sendInfoUrls ?? [];
+      (globalThis as unknown as { __sendInfoUrls?: string[] }).__sendInfoUrls.push(url);
       if (routes.infoStatus) return new Response("no", { status: routes.infoStatus });
-      return new Response(JSON.stringify(routes.info ?? sendInfo()), { status: 200 });
+      const queued = routes.infoQueue?.shift();
+      return new Response(JSON.stringify(queued ?? routes.info ?? sendInfo()), { status: 200 });
+    }
+    if (url.includes("/opencode/route/preview?")) {
+      if (routes.routePreviewReject) throw new TypeError("preview network");
+      return new Response(
+        JSON.stringify({
+          sessionId: "sess-1",
+          candidate: {
+            sessionId: "sess-1",
+            directory: "/project",
+            serviceId: "service",
+            pid: 1,
+            startedAtMs: 1,
+            bindingToken: "bind_1",
+          },
+          previewToken: "preview-token",
+          expiresAtMs: 9999999999999,
+        }),
+        { status: 200 }
+      );
+    }
+    if (url.startsWith(`${nativeRoute}/status?`) && (init?.method ?? "GET") === "GET") {
+      const query = new URL(url, "http://localhost").searchParams;
+      if (
+        !nativeRequestId ||
+        query.get("requestId") !== nativeRequestId ||
+        query.get("sessionId") !== "sess-1"
+      ) {
+        return new Response(null, { status: 404 });
+      }
+      const receipt = routes.routeNativeInProgress
+        ? { sessionId: "sess-1", requestId: nativeRequestId, state: "in_progress" }
+        : committedReceipt(nativeRequestId);
+      return new Response(JSON.stringify(receipt));
+    }
+    // 评审 R-2：显式重新进入原生（只有用户点按钮才会打到这里）
+    if (url === nativeRoute && init?.method === "POST") {
+      const { candidateToken, requestId } = JSON.parse(String(init.body));
+      expect(candidateToken).toBe("preview-token");
+      routeNativeCalls += 1;
+      if (routes.routeNativeReject) throw new TypeError("route network");
+      if (routes.routeNativeStatus && routes.routeNativeStatus !== 200) {
+        return new Response(JSON.stringify({ error: "OC_ROUTE_CHANGED", reason: "旧队列未清" }), {
+          status: routes.routeNativeStatus,
+        });
+      }
+      nativeRequestId = requestId;
+      if (routes.routeNativeHang) {
+        return new Promise<Response>((_, reject) => {
+          init.signal?.addEventListener("abort", () => reject(init.signal?.reason), { once: true });
+        });
+      }
+      return new Response(JSON.stringify(committedReceipt(requestId)));
+    }
+    // 评审 Blocker 1：候选路由挂上面板后，面板的首次投影（认领动作）走这里
+    if (url.includes("/opencode/view")) {
+      return new Response(
+        JSON.stringify(
+          routes.nativeView ?? {
+            sessionId: "sess-1",
+            bindingToken: "bind_1",
+            revision: 1,
+            complete: true,
+            capabilities: {},
+            messages: [],
+            pending: [],
+            inbox: [],
+            runtimeState: "ready",
+            route: "legacy",
+            routeReasonCode: null,
+          }
+        ),
+        { status: 200 }
+      );
     }
     // 丁T3 接入②：卡片在场探针（两条 GET，判序在 /session-send 之前——长路径优先）
     if (url.includes("/session-approve-options")) {
@@ -215,6 +343,7 @@ function installFetch() {
     // /session-question 之前**——`/session-question/answer` ⊃ `/session-question`
     // （与前缀包含关系同一惯例：长路径先判）
     if (url.includes("/session-question/answer")) {
+      if (routes.answerAction) return routes.answerAction(init);
       if (routes.answerStatus) {
         return new Response(JSON.stringify(routes.answerBody ?? { error: "internal" }), {
           status: routes.answerStatus,
@@ -233,9 +362,11 @@ function installFetch() {
       );
     }
     if (url.includes("/session-queue/jump")) {
+      if (routes.queueAction) return routes.queueAction("jump", init);
       return new Response(JSON.stringify(routes.jump ?? { status: "delivered" }), { status: 200 });
     }
     if (url.includes("/session-queue/retract")) {
+      if (routes.queueAction) return routes.queueAction("retract", init);
       if (routes.retractReject) throw new TypeError("retract 网络断开（模拟网络层异常）");
       if (routes.retractBusy) {
         return new Response(JSON.stringify({ status: "failed", error: "投递进行中，请稍后重试" }), {
@@ -255,6 +386,14 @@ function installFetch() {
           status: routes.sendStatus,
         });
       }
+      if (routes.dshSend) {
+        const { actionId } = JSON.parse(String(init?.body)) as { actionId: string };
+        return Response.json({
+          status: "dsh",
+          receipt: routes.dshSend(actionId),
+          ...(routes.dshDuplicate && { duplicate: true }),
+        });
+      }
       const payload =
         typeof routes.send === "function"
           ? routes.send(JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>)
@@ -268,7 +407,10 @@ function installFetch() {
         });
       }
       if (routes.queueReject) throw new TypeError("queue 网络断开（模拟复核失败）");
-      return new Response(JSON.stringify({ items: routes.queue ?? [] }), { status: 200 });
+      return new Response(
+        JSON.stringify({ hostId: DEFAULT_TEST_HOST_ID, items: routes.queue ?? [] }),
+        { status: 200 }
+      );
     }
     throw new Error(`unexpected fetch: ${url}`);
   });
@@ -317,7 +459,10 @@ class FakeXHR {
       routes.attachStatus ?? 200,
       JSON.stringify(
         routes.attachStatus
-          ? { error: routes.attachError ?? "too_large" }
+          ? {
+              error: routes.attachError ?? "too_large",
+              ...(routes.attachReasonCode ? { reasonCode: routes.attachReasonCode } : {}),
+            }
           : (routes.attach ?? { path: "E:/proj/.tuvis-attachments/s-1/1-a.bin", size: 0 })
       )
     );
@@ -345,7 +490,7 @@ function sendCalls(): Array<Array<unknown>> {
 function queueListCalls(): number {
   return fetchMock.mock.calls.filter((c: unknown[]) => {
     const u = String(c[0]);
-    return u.includes("/session-queue?") || u.endsWith("/session-queue");
+    return /\/session-queue(?:\/guarded)?(?:\?|$)/.test(u);
   }).length;
 }
 
@@ -1142,13 +1287,1015 @@ describe("MessageComposer：发送与回执（W4）", () => {
   });
 });
 
+describe("MessageComposer：普通队列未知投递", () => {
+  function expectUnknownRow() {
+    const row = screen.getByTestId("queue-row-7");
+    expect(row).toHaveTextContent(/待核对|待核实|投递结果未知/);
+    expect(row).not.toHaveTextContent(/排队中|第\s*\d+\s*位|可重试|已送达/);
+    for (const id of ["queue-jump", "queue-edit", "queue-retract"]) {
+      const button = within(row).queryByTestId(id);
+      if (button) {
+        expect(button).toBeDisabled();
+        fireEvent.click(button);
+      }
+    }
+    expect(screen.queryByTestId("send-receipt-failed")).toBeNull();
+    expect(screen.queryByTestId("send-receipt-delivered")).toBeNull();
+    expect(screen.queryByTestId("send-receipt-gone")).toBeNull();
+  }
+
+  it("发送返回 unknown 后按条目显示待核对，禁止队列动作且不自动重发", async () => {
+    vi.useFakeTimers();
+    installFetch();
+    routes.send = { status: "unknown", itemId: 7, error: "delivery_unknown" };
+    render(<MessageComposer session={{ id: "sess-1" }} />);
+    await flushAsync();
+    fireEvent.change(screen.getByTestId("composer-input"), { target: { value: "可能已投递" } });
+    fireEvent.click(screen.getByTestId("composer-send"));
+    await flushAsync();
+    expectUnknownRow();
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(9000);
+    });
+    expectUnknownRow();
+    expect(sendCalls()).toHaveLength(1);
+    expect(
+      fetchMock.mock.calls.filter((c: unknown[]) =>
+        /\/session-queue\/(jump|retract)/.test(String(c[0]))
+      )
+    ).toHaveLength(0);
+  });
+
+  it("插队返回 unknown 后，旧队列快照和空快照不能恢复操作或假称已离队", async () => {
+    vi.useFakeTimers();
+    installFetch();
+    routes.queue = [queueItem({ deliveryState: "ready" })];
+    routes.jump = { status: "unknown", itemId: 7, error: "delivery_unknown" };
+    render(<MessageComposer session={{ id: "sess-1" }} />);
+    await flushAsync();
+    fireEvent.click(screen.getByTestId("queue-jump"));
+    await flushAsync();
+    expectUnknownRow();
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(3000);
+    });
+    expectUnknownRow();
+    routes.queue = [];
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(3000);
+    });
+    expectUnknownRow();
+    expect(sendCalls()).toHaveLength(0);
+    expect(
+      fetchMock.mock.calls.filter((c: unknown[]) => String(c[0]).includes("/session-queue/jump"))
+    ).toHaveLength(1);
+    expect(
+      fetchMock.mock.calls.filter((c: unknown[]) => String(c[0]).includes("/session-queue/retract"))
+    ).toHaveLength(0);
+    expect(queueListCalls()).toBeGreaterThan(1);
+  });
+});
+
+describe("MessageComposer：普通队列异步隔离与保守恢复", () => {
+  const ready = () => queueItem({ deliveryState: "ready" });
+  const unknown = () => queueItem({ deliveryState: "unknown" });
+  const actionCalls = () =>
+    fetchMock.mock.calls.filter((c: unknown[]) =>
+      /\/session-queue\/(jump|retract)/.test(String(c[0]))
+    );
+  const assertReadonly = () => {
+    const row = screen.getByTestId("queue-row-7");
+    expect(row).toHaveTextContent(/待核对|待核实|投递结果未知/);
+    for (const id of ["queue-jump", "queue-edit", "queue-retract"]) {
+      const button = within(row).queryByTestId(id);
+      if (button) {
+        expect(button).toBeDisabled();
+        fireEvent.click(button);
+      }
+    }
+  };
+
+  it.each(["claude", "codex"] as const)(
+    "所选 %s 卡片发送携带自身工具、会话和实例身份",
+    async (agentType) => {
+      installFetch();
+      render(
+        <MessageComposer
+          session={{ id: "shared-sid", agentType, dshInstanceId: "instance-selected" }}
+        />
+      );
+      const input = await screen.findByTestId("composer-input");
+      fireEvent.change(input, { target: { value: "选中卡片的消息" } });
+      fireEvent.click(screen.getByTestId("composer-send"));
+      await waitFor(() => expect(sendCalls()).toHaveLength(1));
+      const body = JSON.parse(String((sendCalls()[0][1] as RequestInit).body));
+      expect(body).toMatchObject({
+        sessionId: "shared-sid",
+        instanceId: "instance-selected",
+        agentType,
+        text: "选中卡片的消息",
+      });
+    }
+  );
+
+  it.each([
+    { name: "A 原生专用", policy: "native_only", nativeOwned: false, legacyAllowed: false },
+    { name: "B1 原生已占有", policy: "legacy_compatible", nativeOwned: true, legacyAllowed: false },
+  ] as const)("OpenCode $name 走原生面板且不调用旧发送", async (routing) => {
+    installFetch();
+    routes.info = sendInfo({
+      interactionRoute: "opencode_native",
+      openCodeRouting: {
+        platform: "windows",
+        policy: routing.policy,
+        connection: "ready",
+        nativeOwned: routing.nativeOwned,
+        legacyAllowed: routing.legacyAllowed,
+        reasonCode: null,
+      },
+    });
+    render(
+      <MessageComposer
+        session={{ id: "shared-sid", agentType: "opencode", dshInstanceId: "instance-selected" }}
+      />
+    );
+    await screen.findByTestId("opencode-native-panel");
+    await flushAsync();
+    expect(screen.queryByTestId("composer-input")).toBeNull();
+    expect(sendCalls()).toHaveLength(0);
+  });
+
+  it("OpenCode B2 旧路径发送携带所选工具、会话和实例且不原生代投", async () => {
+    installFetch();
+    routes.info = sendInfo({
+      routeState: "none",
+      openCodeRouting: {
+        platform: "windows",
+        policy: "legacy_compatible",
+        connection: "unavailable",
+        nativeOwned: false,
+        legacyAllowed: true,
+        reasonCode: null,
+      },
+    });
+    render(
+      <MessageComposer
+        session={{ id: "shared-sid", agentType: "opencode", dshInstanceId: "instance-selected" }}
+      />
+    );
+    const input = await screen.findByTestId("composer-input");
+    expect(screen.queryByTestId("opencode-native-panel")).toBeNull();
+    fireEvent.change(input, { target: { value: "选中卡片的消息" } });
+    fireEvent.click(screen.getByTestId("composer-send"));
+    await waitFor(() => expect(sendCalls()).toHaveLength(1));
+    const body = JSON.parse(String((sendCalls()[0][1] as RequestInit).body));
+    expect(body).toMatchObject({
+      sessionId: "shared-sid",
+      instanceId: "instance-selected",
+      agentType: "opencode",
+      text: "选中卡片的消息",
+    });
+    expect(
+      fetchMock.mock.calls.filter(
+        ([url, init]) =>
+          String(url).includes("/opencode/") && (init as RequestInit | undefined)?.method === "POST"
+      )
+    ).toHaveLength(0);
+  });
+
+  it.each([undefined, "future-tool"])("卡片类型 %s 不伪造已知工具", async (agentType) => {
+    installFetch();
+    render(<MessageComposer session={{ id: "shared-sid", agentType }} />);
+    const input = await screen.findByTestId("composer-input");
+    fireEvent.change(input, { target: { value: "消息" } });
+    fireEvent.click(screen.getByTestId("composer-send"));
+    if (agentType === undefined) {
+      await screen.findByTestId("send-receipt-failed");
+      expect(sendCalls()).toHaveLength(0);
+      expect(input).toHaveValue("消息");
+      return;
+    }
+    await waitFor(() => expect(sendCalls()).toHaveLength(1));
+    const body = JSON.parse(String((sendCalls()[0][1] as RequestInit).body));
+    expect(["claude", "codex", "opencode"]).not.toContain(body.agentType);
+    expect(body.agentType).toBe(agentType);
+  });
+
+  it("同 SID 切换工具后旧回执不污染新卡片及其发送目标", async () => {
+    installFetch();
+    routes.sendHang = true;
+    const view = render(
+      <MessageComposer
+        session={{ id: "shared-sid", agentType: "claude", dshInstanceId: "instance-A" }}
+      />
+    );
+    const input = await screen.findByTestId("composer-input");
+    fireEvent.change(input, { target: { value: "Claude 消息" } });
+    fireEvent.click(screen.getByTestId("composer-send"));
+    await waitFor(() => expect(sendCalls()).toHaveLength(1));
+    const releaseOld = releaseSend!;
+    view.rerender(
+      <MessageComposer
+        session={{ id: "shared-sid", agentType: "codex", dshInstanceId: "instance-B" }}
+      />
+    );
+    await flushAsync();
+    fireEvent.change(screen.getByTestId("composer-input"), { target: { value: "Codex 草稿" } });
+    await act(async () => {
+      releaseOld(Response.json({ status: "unknown", itemId: 7, error: "delivery_unknown" }));
+    });
+    await flushAsync();
+    expect(screen.getByTestId("composer-input")).toHaveValue("Codex 草稿");
+    expect(screen.queryByTestId("send-receipt-unknown")).toBeNull();
+    expect(screen.queryByTestId("queue-row-7")).toBeNull();
+    routes.sendHang = false;
+    fireEvent.click(screen.getByTestId("composer-send"));
+    await waitFor(() => expect(sendCalls()).toHaveLength(2));
+    const bodies = sendCalls().map((call) => JSON.parse(String((call[1] as RequestInit).body)));
+    expect(bodies[0]).toMatchObject({
+      sessionId: "shared-sid",
+      agentType: "claude",
+      instanceId: "instance-A",
+      text: "Claude 消息",
+    });
+    expect(bodies[1]).toMatchObject({
+      sessionId: "shared-sid",
+      agentType: "codex",
+      instanceId: "instance-B",
+      text: "Codex 草稿",
+    });
+  });
+
+  it.each([undefined, 0, Number.MAX_SAFE_INTEGER + 1])(
+    "unknown 的无效 itemId %s 不能让原提交重投，但独立新消息可发送",
+    async (itemId) => {
+      installFetch();
+      routes.send = { status: "unknown", itemId, error: "delivery_unknown" };
+      render(<MessageComposer session={{ id: "sess-1" }} />);
+      const input = await screen.findByTestId("composer-input");
+      fireEvent.change(input, { target: { value: "原提交" } });
+      fireEvent.click(screen.getByTestId("composer-send"));
+      await screen.findByTestId("send-receipt-unknown");
+      fireEvent.change(input, { target: { value: "原提交" } });
+      fireEvent.click(screen.getByTestId("composer-send"));
+      await flushAsync();
+      expect(sendCalls()).toHaveLength(1);
+      routes.send = { status: "delivered" };
+      fireEvent.change(input, { target: { value: "独立新消息" } });
+      fireEvent.click(screen.getByTestId("composer-send"));
+      await screen.findByTestId("send-receipt-delivered");
+      expect(sendCalls()).toHaveLength(2);
+      expect(JSON.parse(String((sendCalls()[1][1] as RequestInit).body))).toMatchObject({
+        sessionId: "sess-1",
+        text: "独立新消息",
+      });
+    }
+  );
+
+  it.each([undefined, "invalid", null])("GET 条目状态 %s 不提供操作授权", async (state) => {
+    installFetch();
+    routes.queue = [{ ...ready(), deliveryState: state } as QueueItemView];
+    render(
+      <MessageComposer
+        session={{ id: "sess-1", agentType: "future-tool" }}
+        expectedHostId={DEFAULT_TEST_HOST_ID}
+      />
+    );
+    await screen.findByTestId("queue-row-7");
+    assertReadonly();
+    expect(actionCalls()).toHaveLength(0);
+  });
+
+  it("重新挂载从服务端 GET 的 unknown 恢复只读", async () => {
+    installFetch();
+    routes.queue = [unknown()];
+    const view = render(<MessageComposer session={{ id: "sess-1" }} />);
+    await screen.findByTestId("queue-row-7");
+    assertReadonly();
+    view.unmount();
+    const before = queueListCalls();
+    render(<MessageComposer session={{ id: "sess-1" }} />);
+    await screen.findByTestId("queue-row-7");
+    expect(queueListCalls()).toBeGreaterThan(before);
+    assertReadonly();
+    expect(actionCalls()).toHaveLength(0);
+  });
+
+  it.each(["windowIdentity", "dshInstanceId"] as const)(
+    "同会话 %s 切换后旧发送回执不污染新目标",
+    async (field) => {
+      installFetch();
+      routes.sendHang = true;
+      const view = render(<MessageComposer session={{ id: "same", [field]: "identity-A" }} />);
+      const input = await screen.findByTestId("composer-input");
+      fireEvent.change(input, { target: { value: "旧身份正文" } });
+      fireEvent.click(screen.getByTestId("composer-send"));
+      await waitFor(() => expect(sendCalls()).toHaveLength(1));
+      view.rerender(<MessageComposer session={{ id: "same", [field]: "identity-B" }} />);
+      await flushAsync();
+      fireEvent.change(screen.getByTestId("composer-input"), { target: { value: "新身份草稿" } });
+      await act(async () => {
+        releaseSend!(Response.json({ status: "unknown", itemId: 7, error: "delivery_unknown" }));
+      });
+      await flushAsync();
+      expect(screen.getByTestId("composer-input")).toHaveValue("新身份草稿");
+      expect(screen.queryByTestId("queue-row-7")).toBeNull();
+      expect(screen.queryByTestId("send-receipt-unknown")).toBeNull();
+      expect(sendCalls()).toHaveLength(1);
+    }
+  );
+
+  it.each(["success", "404"] as const)(
+    "修改在途时 GET 获知 unknown，迟到撤回 %s 不回填或假称离队",
+    async (outcome) => {
+      vi.useFakeTimers();
+      installFetch();
+      routes.queue = [ready()];
+      let resolveAction!: (response: Response) => void;
+      routes.queueAction = () =>
+        new Promise<Response>((resolve) => {
+          resolveAction = resolve;
+        });
+      render(<MessageComposer session={{ id: "sess-1" }} />);
+      await flushAsync();
+      fireEvent.click(screen.getByTestId("queue-edit"));
+      await flushAsync();
+      expect(actionCalls()).toHaveLength(1);
+      routes.queue = [unknown()];
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(3000);
+      });
+      assertReadonly();
+      await act(async () => {
+        resolveAction(
+          outcome === "success" ? Response.json({ ok: true }) : new Response("{}", { status: 404 })
+        );
+      });
+      await flushAsync();
+      assertReadonly();
+      expect(screen.getByTestId("composer-input")).toHaveValue("");
+      expect(screen.queryByTestId("send-receipt-gone")).toBeNull();
+      expect(actionCalls()).toHaveLength(1);
+    }
+  );
+
+  it.each([
+    ["send", false],
+    ["jump", false],
+    ["edit", false],
+    ["retract", false],
+    ["send", true],
+    ["jump", true],
+    ["edit", true],
+    ["retract", true],
+  ] as const)("%s 迟到响应不能污染新目标（返回同 ID：%s）", async (operation, returnToA) => {
+    installFetch();
+    routes.queue = [ready()];
+    routes.sendHang = true;
+    let resolveAction!: (response: Response) => void;
+    routes.queueAction = () =>
+      new Promise<Response>((resolve) => {
+        resolveAction = resolve;
+      });
+    const view = render(<MessageComposer session={{ id: "session-A" }} />);
+    await screen.findByTestId("queue-row-7");
+    if (operation === "send") {
+      fireEvent.change(screen.getByTestId("composer-input"), { target: { value: "A 的正文" } });
+      fireEvent.click(screen.getByTestId("composer-send"));
+      await waitFor(() => expect(sendCalls()).toHaveLength(1));
+      expect(JSON.parse(String((sendCalls()[0][1] as RequestInit).body))).toMatchObject({
+        sessionId: "session-A",
+        text: "A 的正文",
+      });
+    } else {
+      fireEvent.click(screen.getByTestId(`queue-${operation}`));
+      await waitFor(() => expect(actionCalls()).toHaveLength(1));
+      expect(JSON.parse(String((actionCalls()[0][1] as RequestInit).body))).toMatchObject({
+        sessionId: "session-A",
+        itemId: 7,
+      });
+    }
+    routes.queue = [];
+    view.rerender(<MessageComposer session={{ id: "session-B" }} />);
+    await flushAsync();
+    // A→B→A 验证相同会话 ID 的新代际也不能接纳旧结果。
+    if (returnToA) {
+      view.rerender(<MessageComposer session={{ id: "session-A" }} />);
+      await flushAsync();
+    }
+    fireEvent.change(screen.getByTestId("composer-input"), { target: { value: "新代际草稿" } });
+    await act(async () => {
+      const response =
+        operation === "retract"
+          ? new Response("{}", { status: 404 })
+          : operation === "edit"
+            ? Response.json({ ok: true })
+            : Response.json({ status: "unknown", itemId: 7, error: "delivery_unknown" });
+      if (operation === "send") releaseSend!(response);
+      else resolveAction(response);
+    });
+    await flushAsync();
+    expect(screen.getByTestId("composer-input")).toHaveValue("新代际草稿");
+    expect(screen.queryByTestId("queue-row-7")).toBeNull();
+    expect(screen.queryByTestId("send-receipt-unknown")).toBeNull();
+    expect(screen.queryByTestId("send-receipt-gone")).toBeNull();
+    expect(sendCalls()).toHaveLength(operation === "send" ? 1 : 0);
+    expect(actionCalls()).toHaveLength(operation === "send" ? 0 : 1);
+  });
+});
+
+describe("普通发送与异步目标隔离回归", () => {
+  it("A 结果未知后，审批阻止 B 不得解除 A 的防重投", async () => {
+    installFetch();
+    routes.sendHang = true;
+    const view = render(<MessageComposer session={{ id: "sess-1" }} />);
+    const input = await screen.findByTestId("composer-input");
+    fireEvent.change(input, { target: { value: "消息 A" } });
+    fireEvent.click(screen.getByTestId("composer-send"));
+    await waitFor(() => expect(sendCalls()).toHaveLength(1));
+    await act(async () =>
+      releaseSend!(Response.json({ status: "unknown", error: "delivery_unknown" }))
+    );
+    await screen.findByTestId("send-receipt-unknown");
+    routes.sendHang = false;
+    routes.approveOptions = { available: true };
+    // 重新触发探针，保留同一组件的未决动作。
+    view.rerender(<MessageComposer session={{ id: "sess-1" }} />);
+    fireEvent.change(input, { target: { value: "消息 B" } });
+    fireEvent.click(screen.getByTestId("composer-send"));
+    await screen.findByTestId("send-receipt-blocked");
+    expect(sendCalls()).toHaveLength(1);
+    routes.approveOptions = { available: false };
+    fireEvent.change(input, { target: { value: "消息 A" } });
+    fireEvent.click(screen.getByTestId("composer-send"));
+    await flushAsync();
+    expect(sendCalls()).toHaveLength(1);
+    expect(JSON.parse(String((sendCalls()[0][1] as RequestInit).body))).toMatchObject({
+      sessionId: "sess-1",
+      text: "消息 A",
+    });
+  });
+
+  it.each(["切换", "返回同一目标", "卸载"] as const)(
+    "自由作答期间普通输入框不代答，%s后不能写入父级草稿或新回执",
+    async (transition) => {
+      installFetch();
+      routes.questionInfo = freeTextQuestionInfo();
+      const setter = vi.fn();
+      const view = render(
+        <MessageComposer
+          session={{ id: "session-A", windowIdentity: "one" }}
+          draftText="A 的回答"
+          onDraftTextChange={setter}
+        />
+      );
+      await screen.findByTestId("composer-card-presence");
+      fireEvent.click(screen.getByTestId("composer-send"));
+      expect(screen.getByTestId("composer-send")).toBeDisabled();
+      expect(answerCalls()).toHaveLength(0);
+      expect(sendCalls()).toHaveLength(0);
+      if (transition === "卸载") view.unmount();
+      else {
+        view.rerender(
+          <MessageComposer
+            session={{ id: "session-B", windowIdentity: "two" }}
+            draftText="新草稿"
+            onDraftTextChange={setter}
+          />
+        );
+        if (transition === "返回同一目标")
+          view.rerender(
+            <MessageComposer
+              session={{ id: "session-A", windowIdentity: "one" }}
+              draftText="新草稿"
+              onDraftTextChange={setter}
+            />
+          );
+      }
+      setter.mockClear();
+      await flushAsync();
+      expect(setter).not.toHaveBeenCalled();
+      if (transition !== "卸载") {
+        expect(screen.getByTestId("composer-input")).toHaveValue("新草稿");
+        expect(screen.queryByTestId("send-receipt-failed")).toBeNull();
+      }
+      expect(answerCalls()).toHaveLength(0);
+      expect(sendCalls()).toHaveLength(0);
+    }
+  );
+
+  it("旧目标附件上传完成后不继续上传第二个文件或污染新草稿", async () => {
+    installFetch();
+    routes.attachHang = true;
+    const before = attachOpens.length;
+    const view = render(<MessageComposer session={{ id: "session-A" }} />);
+    await screen.findByTestId("composer-input");
+    fireEvent.change(screen.getByTestId("attach-file-input"), {
+      target: { files: [new File(["a"], "a.txt"), new File(["b"], "b.txt")] },
+    });
+    await waitFor(() => expect(attachOpens.length - before).toBe(1));
+    const oldXhr = pendingAttachXhr!;
+    expect(attachOpens[before]).toContain("session-A");
+    view.rerender(<MessageComposer session={{ id: "session-B" }} />);
+    await flushAsync();
+    fireEvent.change(screen.getByTestId("composer-input"), { target: { value: "B 草稿" } });
+    await act(async () => {
+      oldXhr.upload.onprogress?.(new ProgressEvent("progress", { loaded: 1, total: 2 }));
+      oldXhr.respond(200, JSON.stringify({ path: "/old/a.txt", size: 1 }));
+    });
+    await flushAsync();
+    expect(attachOpens.length - before).toBe(1);
+    expect(screen.getByTestId("composer-input")).toHaveValue("B 草稿");
+    expect(screen.queryByText("a.txt")).toBeNull();
+    expect(screen.queryByTestId(/^attach-progress-/)).toBeNull();
+    expect(sendCalls()).toHaveLength(0);
+  });
+
+  it("对账 A 的列表发现 B 未知时立即清除 B 的编辑正文并禁用操作", async () => {
+    installFetch();
+    routes.queue = [
+      queueItem({ id: 7, content: "消息 A", deliveryState: "ready" }),
+      queueItem({ id: 8, content: "消息 B", deliveryState: "ready" }),
+    ];
+    let rejectA!: (error: Error) => void;
+    routes.queueAction = (_kind, init) => {
+      const body = JSON.parse(String(init?.body)) as { itemId: number };
+      if (body.itemId === 7)
+        return new Promise<Response>((_, reject) => {
+          rejectA = reject;
+        });
+      return Promise.resolve(Response.json({ ok: true }));
+    };
+    render(<MessageComposer session={{ id: "sess-1" }} />);
+    await screen.findByTestId("queue-row-8");
+    fireEvent.click(within(screen.getByTestId("queue-row-8")).getByTestId("queue-edit"));
+    await waitFor(() => expect(screen.getByTestId("composer-input")).toHaveValue("消息 B"));
+    // B 已撤回并回填，等待共享 busy 释放后才能发起 A 的操作。
+    await waitFor(() =>
+      expect(within(screen.getByTestId("queue-row-7")).getByTestId("queue-retract")).toBeEnabled()
+    );
+    fireEvent.click(within(screen.getByTestId("queue-row-7")).getByTestId("queue-retract"));
+    await waitFor(() => expect(rejectA).toBeDefined());
+    // 模拟并发或迟到快照：A 对账的 GET 在 B 成功撤回后仍返回 B unknown。
+    routes.queueHang = true;
+    await act(async () => rejectA(new TypeError("对账 A")));
+    await waitFor(() => expect(releaseQueue).not.toBeNull());
+    await act(async () =>
+      releaseQueue!(
+        Response.json({
+          hostId: DEFAULT_TEST_HOST_ID,
+          items: [
+            queueItem({ id: 7, content: "消息 A", deliveryState: "ready" }),
+            queueItem({ id: 8, content: "消息 B", deliveryState: "unknown" }),
+          ],
+        })
+      )
+    );
+    await waitFor(() =>
+      expect(screen.getByTestId("queue-row-8")).toHaveTextContent(/待核对|待核实|投递结果未知/)
+    );
+    expect(screen.getByTestId("composer-input")).not.toHaveValue("消息 B");
+    for (const button of within(screen.getByTestId("queue-row-8")).queryAllByRole("button"))
+      expect(button).toBeDisabled();
+    expect(sendCalls()).toHaveLength(0);
+    const calls = fetchMock.mock.calls.filter((call: unknown[]) =>
+      /\/session-queue\/(jump|retract)/.test(String(call[0]))
+    );
+    expect(calls).toHaveLength(2);
+    expect(
+      calls.map((call: unknown[]) => JSON.parse(String((call[1] as RequestInit).body)).itemId)
+    ).toEqual([8, 7]);
+  });
+
+  // 待接线：需产品提供显式新动作入口及后端持久化作用域/幂等契约。
+  it.todo("同正文的新独立动作须显式确认，并使用不同动作身份");
+  it.todo("重挂或存储丢失后，未决提交必须由后端持久幂等保护，不能假称安全");
+  it.todo("重新进入候选、预览 token 和路由版本在目标代际变化及卸载后不能提交或生效");
+});
+
+describe("MessageComposer：T04 DSH 账本回执", () => {
+  const targetA = { hostId: "instance-A", epoch: 1, sessionId: "session-dsh" };
+  const instanceA = { id: targetA.sessionId, dshInstanceId: targetA.hostId };
+  const accepted = /DSH 已受理/;
+  const succeeded = /已进入 DSH 会话/;
+  const unverified = /待核实/;
+
+  function receipt(actionId: string, state: DshActionReceipt["state"]): DshActionReceipt {
+    return {
+      actionId,
+      state,
+      nativeId: state === "queued" ? null : actionId,
+      reasonCode: null,
+    };
+  }
+
+  function installDsh() {
+    vi.useFakeTimers();
+    installFetch();
+    routes.info = sendInfo({ channels: ["dsh_desktop"] });
+    const queries: Array<{
+      actionId: string;
+      method: string;
+      signal: AbortSignal | null | undefined;
+      resolve: (response: Response) => void;
+      reject: (error: Error) => void;
+    }> = [];
+    // 故意不随 AbortSignal 自动拒绝：测试仍可放行已取消的旧响应，验证 UI 的过期保护。
+    routes.dshAction = (actionId, init) =>
+      new Promise<Response>((resolve, reject) => {
+        queries.push({
+          actionId,
+          method: init?.method ?? "GET",
+          signal: init?.signal,
+          resolve,
+          reject,
+        });
+      });
+    return queries;
+  }
+
+  async function advance(ms: number) {
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(ms);
+    });
+  }
+
+  async function submitDsh(text: string) {
+    fireEvent.change(screen.getByTestId("composer-input"), { target: { value: text } });
+    fireEvent.click(screen.getByTestId("composer-send"));
+    await flushAsync();
+    const body = JSON.parse(String((sendCalls().at(-1)?.[1] as RequestInit)?.body)) as {
+      actionId: string;
+      text: string;
+    };
+    expect(body.text).toBe(text);
+    expect(body.actionId).toBeTruthy();
+    return body.actionId;
+  }
+
+  async function sendDsh(state: "queued" | "accepted", text = "同一句话") {
+    routes.dshSend = (actionId) => receipt(actionId, state);
+    return submitDsh(text);
+  }
+
+  async function reply(
+    query: ReturnType<typeof installDsh>[number],
+    state: "accepted" | "succeeded",
+    target = targetA
+  ) {
+    await act(async () => {
+      query.resolve(
+        Response.json({
+          receipt: receipt(query.actionId, state),
+          target,
+          updatedAtMs: Date.now(),
+          evidence:
+            state === "succeeded"
+              ? {
+                  operation: "send",
+                  nativeId: query.actionId,
+                  epoch: target.epoch,
+                  effectKind: "message",
+                }
+              : null,
+        })
+      );
+    });
+  }
+
+  function postCount() {
+    return fetchMock.mock.calls.filter((call) => (call[1] as RequestInit)?.method === "POST")
+      .length;
+  }
+
+  beforeEach(() => {
+    sessionStorage.clear();
+  });
+
+  it("按动作 GET 推进排队、受理和宿主确认；DSH 成功仅保留 3 秒", async () => {
+    const queries = installDsh();
+    render(<MessageComposer session={instanceA} />);
+    await flushAsync();
+    const actionId = await sendDsh("queued");
+    expect(screen.getByText(/排队中/)).toBeTruthy();
+    expect(screen.queryByText(succeeded)).toBeNull();
+
+    await advance(999);
+    expect(queries).toHaveLength(0);
+    await advance(1);
+    expect(queries).toMatchObject([{ actionId, method: "GET" }]);
+    await reply(queries[0], "accepted");
+    expect(screen.getByText(accepted)).toBeTruthy();
+    expect(screen.queryByText(succeeded)).toBeNull();
+
+    await advance(5_000);
+    expect(queries).toMatchObject([
+      { actionId, method: "GET" },
+      { actionId, method: "GET" },
+    ]);
+    await reply(queries[1], "succeeded");
+    expect(screen.getByText(succeeded)).toBeTruthy();
+    expect(screen.queryByText(accepted)).toBeNull();
+    expect(screen.queryByText("已送达终端")).toBeNull();
+    await advance(2_999);
+    expect(screen.getByText(succeeded)).toBeTruthy();
+    await advance(1);
+    expect(screen.queryByText(succeeded)).toBeNull();
+    await advance(5_000);
+    expect(queries).toHaveLength(2);
+    expect(postCount()).toBe(1);
+  });
+
+  it("先发动作的迟到成功独立显示 3 秒，不盖掉同正文后发动作的受理态", async () => {
+    const queries = installDsh();
+    render(<MessageComposer session={instanceA} />);
+    await flushAsync();
+    const first = await sendDsh("queued");
+    await advance(1_000); // 第一笔查询已发出，在第二笔发送后才返回。
+    expect(queries).toMatchObject([{ actionId: first, method: "GET" }]);
+    const second = await sendDsh("accepted");
+    expect(first).not.toBe(second);
+    await advance(1_000);
+    expect(queries).toMatchObject([
+      { actionId: first, method: "GET" },
+      { actionId: second, method: "GET" },
+    ]);
+    expect(screen.getByText(accepted)).toBeTruthy();
+
+    await reply(queries[0], "succeeded");
+    expect(screen.getByText(succeeded)).toBeVisible();
+    expect(screen.getByText(accepted)).toBeVisible();
+    await advance(2_999);
+    expect(screen.getByText(succeeded)).toBeVisible();
+    await advance(1);
+    expect(screen.queryByText(succeeded)).toBeNull();
+    expect(screen.getByText(accepted)).toBeVisible();
+
+    await reply(queries[1], "succeeded");
+    expect(screen.queryByText(accepted)).toBeNull();
+    expect(screen.getByText(succeeded)).toBeVisible();
+    expect(postCount()).toBe(2);
+  });
+
+  it("身份未核实的重复 POST 不采信旧成功，即使查询回执与动作 ID 和目标吻合", async () => {
+    const queries = installDsh();
+    routes.dshDuplicate = true;
+    routes.dshSend = (actionId) => ({
+      ...receipt(actionId, "succeeded"),
+      reasonCode: "identity_unverified",
+    });
+    render(<MessageComposer session={instanceA} />);
+    await flushAsync();
+    const draft = "这条消息与旧动作的载荷未能核实";
+    const actionId = await submitDsh(draft);
+    expect(screen.getByText(unverified)).toBeVisible();
+    expect(screen.queryByText(succeeded)).toBeNull();
+
+    await advance(5_000);
+    // 可以从一开始就禁查；若发了 GET，旧账本会给出看似完整的成功证据。
+    for (const query of queries) {
+      expect(query).toMatchObject({ actionId, method: "GET" });
+      await reply(query, "succeeded");
+    }
+    expect(screen.queryByText(succeeded)).toBeNull();
+    expect(screen.getByText(unverified)).toBeVisible();
+    expect(screen.getByTestId("composer-input")).toHaveValue(draft);
+    expect(postCount()).toBe(1);
+  });
+
+  it.each(["挂起", "丢响应"] as const)(
+    "身份未核实后手动同 ID 重试%s，不恢复查询资格或显示旧成功",
+    async (failure) => {
+      const queries = installDsh();
+      routes.dshDuplicate = true;
+      routes.dshSend = (actionId) => ({
+        ...receipt(actionId, "succeeded"),
+        reasonCode: "identity_unverified",
+      });
+      render(<MessageComposer session={instanceA} />);
+      await flushAsync();
+      const draft = "同文重试仍不能确认旧动作的身份";
+      const actionId = await submitDsh(draft);
+      expect(screen.getByText(unverified)).toBeVisible();
+
+      if (failure === "挂起") routes.sendHang = true;
+      else {
+        routes.dshSend = () => {
+          throw new TypeError("connection lost on same-ID retry");
+        };
+      }
+      expect(await submitDsh(draft)).toBe(actionId);
+      expect(postCount()).toBe(2);
+      if (failure === "挂起") await advance(30_000);
+      await advance(1_000);
+
+      // 若错误地恢复了查账，返回与目标、动作 ID 均吻合的旧成功证据。
+      for (const query of queries) await reply(query, "succeeded");
+      expect(screen.queryByText(succeeded)).toBeNull();
+      expect(queries).toHaveLength(0);
+      expect(screen.getByText(unverified)).toBeVisible();
+      expect(screen.getByTestId("composer-input")).toHaveValue(draft);
+      expect(postCount()).toBe(2);
+    }
+  );
+
+  it("拒绝 actionId 不匹配的 DSH POST 成功回执，保留原草稿和重试锚", async () => {
+    const queries = installDsh();
+    // 故意模拟串回执：只有这个负例不回显 POST 的 actionId。
+    const wrongId = "0f000000-0000-4000-8000-000000000001";
+    routes.dshSend = () => receipt(wrongId, "succeeded");
+    render(<MessageComposer session={instanceA} />);
+    await flushAsync();
+    const draft = "不采信其他动作的成功回执";
+    const originalId = await submitDsh(draft);
+    expect(originalId).not.toBe(wrongId);
+    expect(screen.queryByText(succeeded)).toBeNull();
+    expect(screen.getByText(unverified)).toBeVisible();
+    expect(screen.getByTestId("composer-input")).toHaveValue(draft);
+    await advance(1_000);
+    expect(queries).toMatchObject([{ actionId: originalId, method: "GET" }]);
+    expect(postCount()).toBe(1);
+
+    routes.dshDuplicate = true;
+    routes.dshSend = (actionId) => receipt(actionId, "accepted");
+    expect(await submitDsh(draft)).toBe(originalId);
+    expect(postCount()).toBe(2);
+    expect(screen.getByText(accepted)).toBeVisible();
+  });
+
+  it("DSH POST 丢响应保持中性，沿提交生成的 ID 查原动作，不自动再 POST", async () => {
+    const queries = installDsh();
+    routes.dshSend = () => {
+      throw new TypeError("connection lost after sending POST");
+    };
+    render(<MessageComposer session={instanceA} />);
+    await flushAsync();
+    const draft = "响应丢失前可能已送达";
+    const actionId = await submitDsh(draft);
+    expect(screen.getByTestId("composer-input")).toHaveValue(draft);
+    expect(screen.getByText(unverified)).toBeVisible();
+    expect(screen.queryByTestId("send-receipt-failed")).toBeNull();
+    expect(screen.queryByText(succeeded)).toBeNull();
+
+    await advance(1_000);
+    expect(queries).toMatchObject([{ actionId, method: "GET" }]);
+    await reply(queries[0], "succeeded");
+    expect(screen.getByText(succeeded)).toBeVisible();
+    expect(screen.queryByText(unverified)).toBeNull();
+    await advance(30_000);
+    expect(postCount()).toBe(1);
+  });
+
+  it("DSH POST 尚未返回时刷新同一目标，1 秒后只查原动作，不重发", async () => {
+    const queries = installDsh();
+    routes.sendHang = true;
+    const original = render(<MessageComposer session={instanceA} />);
+    await flushAsync();
+    const actionId = await submitDsh("请求已发出，响应尚未到达");
+    expect(screen.getByTestId("send-receipt-delivering")).toBeVisible();
+    expect(postCount()).toBe(1);
+    original.unmount();
+
+    // 模拟同一标签页刷新：不放行 POST，也不预填会话存储。
+    render(<MessageComposer session={instanceA} />);
+    await flushAsync();
+    await advance(999);
+    expect(queries).toHaveLength(0);
+    await advance(1);
+    expect(queries).toMatchObject([{ actionId, method: "GET" }]);
+    await reply(queries[0], "succeeded");
+    expect(screen.getByText(succeeded)).toBeVisible();
+    expect(postCount()).toBe(1);
+  });
+
+  it("DSH POST 挂起 30 秒后显示待核实，只查原动作而不自动重发", async () => {
+    const queries = installDsh();
+    routes.sendHang = true;
+    render(<MessageComposer session={instanceA} />);
+    await flushAsync();
+    const draft = "未收到响应，先核对是否送达";
+    const actionId = await submitDsh(draft);
+    await advance(29_999);
+    expect(screen.getByTestId("send-receipt-delivering")).toBeVisible();
+
+    await advance(1);
+    expect(screen.getByText(unverified)).toBeVisible();
+    expect(screen.queryByTestId("send-receipt-delivering")).toBeNull();
+    expect(screen.queryByTestId("send-receipt-failed")).toBeNull();
+    expect(screen.queryByText(succeeded)).toBeNull();
+    expect(screen.getByTestId("composer-input")).toHaveValue(draft);
+
+    await advance(1_000);
+    expect(queries).toMatchObject([{ actionId, method: "GET" }]);
+    await reply(queries[0], "succeeded");
+    expect(screen.getByText(succeeded)).toBeVisible();
+    expect(postCount()).toBe(1);
+  });
+
+  it.each([
+    ["实例", { id: "session-dsh", dshInstanceId: "instance-B" }],
+    ["会话", { id: "session-other", dshInstanceId: "instance-A" }],
+  ] as const)("切换%s取消旧查询；即使响应随后到达也不显示旧成功", async (_scope, next) => {
+    const queries = installDsh();
+    const view = render(<MessageComposer session={instanceA} />);
+    await flushAsync();
+    const oldId = await sendDsh("accepted");
+    await advance(1_000);
+    expect(queries).toMatchObject([{ actionId: oldId, method: "GET" }]);
+
+    view.rerender(<MessageComposer session={next} />);
+    await flushAsync();
+    expect(queries[0].signal?.aborted).toBe(true);
+    await reply(queries[0], "succeeded");
+    expect(screen.queryByText(succeeded)).toBeNull();
+    await advance(5_000);
+    expect(queries).toHaveLength(1);
+    expect(postCount()).toBe(1);
+  });
+
+  it("查账断网或挂起最多消耗 30 秒前台窗口，回到前台只续查而不重发", async () => {
+    const queries = installDsh();
+    let visibility: DocumentVisibilityState = "visible";
+    const visibilityState = vi
+      .spyOn(document, "visibilityState", "get")
+      .mockImplementation(() => visibility);
+    const hidden = vi
+      .spyOn(document, "hidden", "get")
+      .mockImplementation(() => visibility === "hidden");
+    try {
+      render(<MessageComposer session={instanceA} />);
+      await flushAsync();
+      const actionId = await sendDsh("accepted");
+      await advance(1_000);
+      expect(queries).toMatchObject([{ actionId, method: "GET" }]);
+      await act(async () => queries[0].reject(new TypeError("network unavailable")));
+      expect(screen.getByText(unverified)).toBeTruthy();
+      expect(screen.queryByText(succeeded)).toBeNull();
+      expect(screen.queryByTestId("send-receipt-failed")).toBeNull();
+
+      await advance(29_000); // 下一次 GET 挂起；前台窗口仍须结束。
+      expect(queries.length).toBeGreaterThan(1);
+      const countAtDeadline = queries.length;
+      expect(queries.at(-1)?.signal?.aborted).toBe(true);
+      await advance(10_000);
+      expect(queries).toHaveLength(countAtDeadline);
+      expect(screen.getByText(unverified)).toBeTruthy();
+      expect(postCount()).toBe(1);
+
+      visibility = "hidden";
+      fireEvent(document, new Event("visibilitychange"));
+      visibility = "visible";
+      fireEvent(document, new Event("visibilitychange"));
+      await advance(1_000);
+      expect(queries.slice(countAtDeadline)).toMatchObject([{ actionId, method: "GET" }]);
+      await reply(queries[countAtDeadline], "succeeded");
+      expect(screen.getByText(succeeded)).toBeTruthy();
+      expect(postCount()).toBe(1);
+    } finally {
+      visibilityState.mockRestore();
+      hidden.mockRestore();
+    }
+  });
+
+  it("刷新同一目标补查未决动作，读到宿主结果但不重发", async () => {
+    const queries = installDsh();
+    const original = render(<MessageComposer session={instanceA} />);
+    await flushAsync();
+    const actionId = await sendDsh("accepted");
+    original.unmount();
+
+    // 重挂组件保留标签页会话存储，不预填实现专用键。
+    render(<MessageComposer session={instanceA} />);
+    await flushAsync();
+    await advance(1_000);
+    expect(queries).toMatchObject([{ actionId, method: "GET" }]);
+    await reply(queries[0], "succeeded");
+    expect(screen.getByText(succeeded)).toBeTruthy();
+    expect(postCount()).toBe(1);
+  });
+
+  it("普通终端投递继续显示原回执，不查询 DSH 账本", async () => {
+    const queries = installDsh();
+    routes.info = sendInfo();
+    render(<MessageComposer session={{ id: "terminal-session" }} />);
+    await flushAsync();
+    fireEvent.change(screen.getByTestId("composer-input"), { target: { value: "普通终端" } });
+    fireEvent.click(screen.getByTestId("composer-send"));
+    await flushAsync();
+    expect(screen.getByText("已送达终端")).toBeTruthy();
+    await advance(30_000);
+    expect(queries).toHaveLength(0);
+    expect(postCount()).toBe(1);
+  });
+});
+
 describe("MessageComposer：排队轮询（3s 定时器，unmount 清理）", () => {
   it("排队态 3s 轮询刷新队位；条目从队列消失则行收敛；卸载后停止轮询", async () => {
     vi.useFakeTimers();
     installFetch();
     routes.info = sendInfo();
     routes.send = { status: "queued", itemId: 7, position: 1 };
-    routes.queue = [queueItem({ id: 7, position: 2 })];
+    routes.queue = [queueItem({ id: 7, position: 2, deliveryState: "ready" })];
     const { unmount } = render(<MessageComposer session={{ id: "sess-1" }} />);
     await flushAsync(); // send-info + 挂载队列拉取落地（D8：此时已有 id7 行，队位 2）
     fireEvent.change(screen.getByTestId("composer-input"), { target: { value: "长任务" } });
@@ -1284,7 +2431,7 @@ describe("MessageComposer：M9R 注入加固（P2-7 / 灰3 / P2-10）", () => {
     routes.info = sendInfo();
     routes.send = { status: "queued", itemId: 7, position: 1 };
     routes.jump = { status: "failed", error: "投递进行中，请稍后重试" };
-    routes.queue = [queueItem({ id: 7, position: 2 })];
+    routes.queue = [queueItem({ id: 7, position: 2, deliveryState: "ready" })];
     render(<MessageComposer session={{ id: "sess-1" }} />);
     const input = await screen.findByTestId("composer-input");
     fireEvent.change(input, { target: { value: "插队一下" } });
@@ -1317,7 +2464,7 @@ describe("MessageComposer：M9R 注入加固（P2-7 / 灰3 / P2-10）", () => {
     routes.info = sendInfo();
     routes.send = { status: "queued", itemId: 7, position: 1 };
     routes.retractReject = true;
-    routes.queue = [queueItem({ id: 7, position: 1 })];
+    routes.queue = [queueItem({ id: 7, position: 1, deliveryState: "ready" })];
     render(<MessageComposer session={{ id: "sess-1" }} />);
     const input = await screen.findByTestId("composer-input");
     fireEvent.change(input, { target: { value: "待撤回" } });
@@ -1381,6 +2528,71 @@ describe("MessageComposer：M9R 注入加固（P2-7 / 灰3 / P2-10）", () => {
     expect(chip.textContent).toContain("会话形态已漂移为黑盒，无法注入");
   });
 
+  // R05（复审）：Composer 实际请求断言——DSH 会话 send-info 携带 instanceId；
+  // 非 DSH 不携带。URL 经 fetch 捕获钩子核验（不是只测后端传参）。
+  it("send-info request carries instanceId for dsh sessions", async () => {
+    installFetch();
+    (globalThis as unknown as { __sendInfoUrls?: string[] }).__sendInfoUrls = [];
+    routes.info = sendInfo({ channels: ["dsh_desktop"] });
+    // 唯一 session id 定位本用例请求（前序用例的迟到捕获不污染断言）
+    const uniqueId = "sess-instance-scope-check";
+    render(<MessageComposer session={{ id: uniqueId, dshInstanceId: "instance-A" }} />);
+    await screen.findByTestId("composer-input");
+    const urls = (globalThis as unknown as { __sendInfoUrls?: string[] }).__sendInfoUrls ?? [];
+    const mine = urls.filter(
+      (u) => u.includes("session-send-info") && u.includes(`session_id=${uniqueId}`)
+    );
+    expect(mine.length).toBeGreaterThan(0);
+    expect(mine.every((u) => u.includes("instanceId=instance-A"))).toBe(true);
+
+    // 非 DSH 对照：同机制渲染不携带 instanceId
+    const uniqueNonDsh = "sess-non-dsh-check";
+    render(<MessageComposer session={{ id: uniqueNonDsh }} />);
+    await screen.findByTestId("composer-input");
+    const mine2 = (
+      (globalThis as unknown as { __sendInfoUrls?: string[] }).__sendInfoUrls ?? []
+    ).filter((u) => u.includes("session-send-info") && u.includes(`session_id=${uniqueNonDsh}`));
+    expect(mine2.length).toBeGreaterThan(0);
+    expect(mine2.every((u) => !u.includes("instanceId"))).toBe(true);
+  });
+
+  it("DSH 会话可以添加通用附件", async () => {
+    installFetch();
+    routes.info = sendInfo({ channels: ["dsh_desktop"] });
+    render(<MessageComposer session={{ id: "sess-1" }} />);
+    await screen.findByTestId("composer-input");
+    expect((screen.getByTestId("attach-add") as HTMLButtonElement).disabled).toBe(false);
+  });
+
+  it("dsh_unknown_keeps_action_id：unknown_delivery 回执保留幂等键——重按同 ID（不双投）（P1-C 复审）", async () => {
+    installFetch();
+    routes.info = sendInfo({ channels: ["dsh_desktop"] });
+    // 第一次发送：原生已受理但落库失败 → 服务端按执行相位回 unknown_delivery。
+    routes.dshSend = (actionId) => ({
+      actionId,
+      state: "unknown_delivery",
+      nativeId: null,
+      reasonCode: "dsh_ledger_write_failed",
+    });
+    render(<MessageComposer session={{ id: "sess-1" }} />);
+    const input = await screen.findByTestId("composer-input");
+    fireEvent.change(input, { target: { value: "同一句话" } });
+    fireEvent.click(screen.getByTestId("composer-send"));
+    await screen.findByText(/待核实|投递结果未知/);
+    // 草稿保留（unknown 不清稿），锚保留。
+    expect((input as HTMLTextAreaElement).value).toBe("同一句话");
+    fireEvent.click(screen.getByTestId("composer-send"));
+    await waitFor(() => {
+      expect(sendCalls().length).toBe(2);
+    });
+    const bodyOf = (call: unknown[]) => JSON.parse(String((call[1] as RequestInit)?.body ?? "{}"));
+    const firstBody = bodyOf(sendCalls()[0]);
+    const secondBody = bodyOf(sendCalls()[1]);
+    expect(firstBody.actionId).toBeTruthy();
+    // 重按必须复用同幂等键（防双投）
+    expect(secondBody.actionId).toBe(firstBody.actionId);
+  });
+
   it("queued position=0 容忍：并发消费窗口返回位次 0 → 行显示「排队中」不带位次数字，按钮保留", async () => {
     installFetch();
     routes.info = sendInfo();
@@ -1400,7 +2612,7 @@ describe("MessageComposer：M9R 注入加固（P2-7 / 灰3 / P2-10）", () => {
     routes.info = sendInfo();
     routes.send = { status: "queued", itemId: 7, position: 1 };
     routes.retractBusy = true; // 后端忙时拒收：200 {status:"failed"}，条目未被撤
-    routes.queue = [queueItem({ id: 7, position: 2 })];
+    routes.queue = [queueItem({ id: 7, position: 2, deliveryState: "ready" })];
     render(<MessageComposer session={{ id: "sess-1" }} />);
     const input = await screen.findByTestId("composer-input");
     fireEvent.change(input, { target: { value: "撤回我" } });
@@ -1662,7 +2874,9 @@ describe("排队回执：修改按钮（撤回保持丢弃语义）", () => {
 
   it("修改：忙时 failed（条目仍在队）→ 排队视图保留、输入框保持为空（防双份）", async () => {
     routes.retractBusy = true;
-    routes.queue = [queueItem({ id: 7, position: 1, content: "跑个长任务" })];
+    routes.queue = [
+      queueItem({ id: 7, position: 1, content: "跑个长任务", deliveryState: "ready" }),
+    ];
     await sendIntoQueued("跑个长任务");
     // 复核发现条目仍在队 → 恢复排队视图；正文不得放回（否则队里 + 输入框双份）。
     // 挂载拉取已计入列表调用，改用增量断言锁定「复核确已发生」
@@ -1796,7 +3010,9 @@ describe("修改重发只入队（D6）", () => {
 
   it("edit_busy_failure_does_not_arm_flag：修改忙时失败（复核条目仍在队）→ 不置标志，随后的新文本发送不含 queueOnly", async () => {
     routes.retractBusy = true; // 忙时拒收：条目未被撤、仍在队
-    routes.queue = [queueItem({ id: 7, position: 1, content: "跑个长任务" })];
+    routes.queue = [
+      queueItem({ id: 7, position: 1, content: "跑个长任务", deliveryState: "ready" }),
+    ];
     const input = await sendIntoQueued("跑个长任务");
     // 复核条目仍在队 → 排队视图恢复、正文不放回（onConfirmed 未触发 → 标志未置位）。
     // 挂载拉取已计入列表调用，改用增量断言锁定「复核确已发生」
@@ -1950,6 +3166,33 @@ describe("移动端附件上传（2026-09-20）", () => {
     await screen.findByTestId("send-receipt-delivered");
   }
 
+  it("DSH 上传与标记发送都绑定卡片实例", async () => {
+    installFetch();
+    routes.info = sendInfo({ channels: ["dsh_desktop"] });
+    routes.dshSend = (actionId) => ({
+      actionId,
+      state: "accepted",
+      nativeId: "n",
+      reasonCode: null,
+    });
+    routes.attach = { path: "/project/.tuvis-attachments/sess-1/note.png", size: 2 };
+    render(
+      <MessageComposer session={{ id: "sess-1", agentType: "dsh", dshInstanceId: "instance-A" }} />
+    );
+    const input = await screen.findByTestId("composer-input");
+    fireEvent.change(input, { target: { value: "请看" } });
+    fireEvent.change(screen.getByTestId("attach-file-input"), {
+      target: { files: [pngFile("note.png")] },
+    });
+    await screen.findByText("note.png");
+    expect(attachOpens.some((url) => url.includes("instanceId=instance-A"))).toBe(true);
+    fireEvent.click(screen.getByTestId("composer-send"));
+    await waitFor(() => expect(sendCalls().length).toBe(1));
+    const body = JSON.parse(String((sendCalls()[0]![1] as RequestInit).body));
+    expect(body.instanceId).toBe("instance-A");
+    expect(body.text).toContain('<image path="/project/.tuvis-attachments/sess-1/note.png">');
+  });
+
   it("选文件上传：chip 状态机 uploading→ready；发送文本含 <image path> 标记行", async () => {
     await sendIntoQueuedWithAttachment();
     const sendCall = sendCalls()[0];
@@ -1987,6 +3230,50 @@ describe("移动端附件上传（2026-09-20）", () => {
     // 旧配对的上传回执也不得把 chip 写成 ready（B 不继承 A 的上传结果）
     expect(screen.getAllByTestId(/^attach-chip-/)).toHaveLength(1);
     expect(screen.getByTestId(/^attach-chip-/).textContent).toContain("a.png");
+  });
+
+  it("迟到的成功回执清理已发送正文和附件，保留之后新增的上传", async () => {
+    installFetch();
+    routes.info = sendInfo();
+    routes.sendHang = true;
+    const originalPath = "E:/proj/.tuvis-attachments/s-1/original.png";
+    const nextPath = "E:/proj/.tuvis-attachments/s-1/next.png";
+    routes.attach = { path: originalPath, size: 2 };
+    render(<MessageComposer session={{ id: "sess-1" }} />);
+    const input = await screen.findByTestId("composer-input");
+    fireEvent.change(input, { target: { value: "正文 A" } });
+    fireEvent.change(screen.getByTestId("attach-file-input"), {
+      target: { files: [pngFile("original.png")] },
+    });
+    await screen.findByText("original.png");
+    fireEvent.click(screen.getByTestId("composer-send"));
+    await waitFor(() => expect(releaseSend).toBeTypeOf("function"));
+
+    routes.attachHang = true;
+    fireEvent.change(screen.getByTestId("attach-file-input"), {
+      target: { files: [pngFile("next.png")] },
+    });
+    await waitFor(() => expect(pendingAttachXhr).not.toBeNull());
+    await act(async () => {
+      releaseSend!(new Response(JSON.stringify({ status: "delivered" })));
+    });
+    expect(await screen.findByTestId("send-receipt-delivered")).toBeVisible();
+    expect(screen.queryByText("original.png")).toBeNull();
+    expect(input).toHaveValue("");
+
+    await act(async () => {
+      releaseAttach!(new Response(JSON.stringify({ path: nextPath, size: 2 })));
+    });
+    expect(await screen.findByText("next.png")).toBeVisible();
+    routes.sendHang = false;
+    fireEvent.change(input, { target: { value: "正文 B" } });
+    fireEvent.click(screen.getByTestId("composer-send"));
+    await waitFor(() => expect(sendCalls()).toHaveLength(2));
+    const sent = sendCalls().map(([, init]) => JSON.parse(String((init as RequestInit).body)).text);
+    expect(sent).toEqual([
+      `正文 A\n<image path="${originalPath}">`,
+      `正文 B\n<image path="${nextPath}">`,
+    ]);
   });
 
   it("文档附件（非图片）发送拼 <file path> 标记行", async () => {
@@ -2248,6 +3535,64 @@ describe("移动端附件上传（2026-09-20）", () => {
     expect((screen.getByTestId("composer-input") as HTMLTextAreaElement).disabled).toBe(false);
   });
 
+  describe("A05：macOS DSH 附件不可用", () => {
+    async function renderDshComposerWithAttachmentRefusal() {
+      installFetch();
+      const info = {
+        ...sendInfo({ channels: ["dsh_desktop"] }),
+        attachmentUnavailableReasonCode: "DSH_ATTACHMENT_MACOS_UNSAFE",
+      };
+      routes.info = info;
+      render(
+        <MessageComposer
+          session={{ id: "sess-1", agentType: "dsh", dshInstanceId: "instance-A" }}
+        />
+      );
+      return (await screen.findByTestId("composer-input")) as HTMLTextAreaElement;
+    }
+
+    it("在选择文件前禁用添加附件，同时保留文字输入", async () => {
+      const input = await renderDshComposerWithAttachmentRefusal();
+      expect(screen.getByTestId("attach-add")).toBeDisabled();
+      expect(input).toBeEnabled();
+    });
+
+    it("在选择文件前显示 macOS 无法保证写入目录归属的原因", async () => {
+      await renderDshComposerWithAttachmentRefusal();
+      expect(screen.getByText(/macOS.*(?:目录|路径).*(?:归属|安全)/i)).toBeVisible();
+    });
+
+    it("粘贴图片时不发起上传", async () => {
+      const input = await renderDshComposerWithAttachmentRefusal();
+      const opensBeforePaste = attachOpens.length;
+      fireEvent.paste(input, { clipboardData: { files: [pngFile("a05-paste.png")] } });
+      expect(attachOpens.length - opensBeforePaste).toBe(0);
+    });
+  });
+
+  it.each([
+    ["DSH_INSTANCE_SWITCHED", "所选实例已变化"],
+    ["DSH_HOST_NOT_RUNNING", "DeepSeek Harness 桌面端未在运行"],
+    ["DSH_SESSION_OWNERSHIP_UNPROVEN", "无法证明该会话由所选实例提供"],
+    ["DSH_SUBAGENT_READONLY", "子 Agent 会话只读"],
+  ])("附件错误 %s 显示正确恢复提示", async (code, expected) => {
+    installFetch();
+    routes.info = sendInfo({ channels: ["dsh_desktop"] });
+    routes.attachStatus = 403;
+    routes.attachError = "dsh_attachment_unavailable";
+    routes.attachReasonCode = code;
+    render(
+      <MessageComposer session={{ id: "sess-1", agentType: "dsh", dshInstanceId: "instance-A" }} />
+    );
+    await screen.findByTestId("composer-input");
+    fireEvent.change(screen.getByTestId("attach-file-input"), {
+      target: { files: [pngFile("bad.png")] },
+    });
+    const chip = await screen.findByText("失败：bad.png", { exact: false });
+    expect(chip.textContent).toContain(expected);
+    expect(chip.textContent).not.toContain("设备失效");
+  });
+
   it("404 no_cwd：chip 标失败 + 「+」钮不再渲染（C11：不是 disabled；与 resume 禁用口径同源）", async () => {
     installFetch();
     routes.info = sendInfo();
@@ -2288,11 +3633,47 @@ describe("多列队 UI（D8）：完整队列列表", () => {
         id: 11,
         position: 1,
         content: "这是一条超过十二个字符的长消息需要截断显示 [mobile 测试机]",
+        deliveryState: "ready",
       }),
-      queueItem({ id: 12, position: 2, content: "短消息" }),
-      queueItem({ id: 13, position: 3, content: '<image path="E:/pool/a.png">看这张截图' }),
+      queueItem({ id: 12, position: 2, content: "短消息", deliveryState: "ready" }),
+      queueItem({
+        id: 13,
+        position: 3,
+        content: '<image path="E:/pool/a.png">看这张截图',
+        deliveryState: "ready",
+      }),
     ];
   }
+
+  it("OpenCode 旧队列隐藏插队但保留修改和撤回", async () => {
+    installFetch();
+    routes.info = sendInfo({
+      routeState: "none",
+      openCodeRouting: {
+        platform: "windows",
+        policy: "legacy_compatible",
+        connection: "unavailable",
+        nativeOwned: false,
+        legacyAllowed: true,
+        reasonCode: null,
+      },
+    });
+    routes.queue = threeQueueItems();
+    render(<MessageComposer session={{ id: "sess-1", agentType: "opencode" }} />);
+    const row = await screen.findByTestId("queue-row-11");
+    expect(within(row).queryByTestId("queue-jump")).toBeNull();
+    expect(within(row).getByTestId("queue-edit")).toBeTruthy();
+    expect(within(row).getByTestId("queue-retract")).toBeTruthy();
+  });
+
+  it.each(["claude", "codex", "kimi"])("%s 旧队列保留插队", async (agentType) => {
+    installFetch();
+    routes.info = sendInfo();
+    routes.queue = threeQueueItems();
+    render(<MessageComposer session={{ id: "sess-1", agentType }} />);
+    const row = await screen.findByTestId("queue-row-11");
+    expect(within(row).getByTestId("queue-jump")).toBeTruthy();
+  });
 
   it("挂载即拉既有队列：三行预览（去 [mobile] 前缀/截 12 字符/附件替换）+ 各自三钮 + 底部说明", async () => {
     installFetch();
@@ -2440,7 +3821,14 @@ describe("多列队 UI（D8）：列表消费收敛与轮询生命周期", () =>
     expect(screen.getByTestId("queue-row-7")).toBeTruthy();
     // 轮询一：我方条目已被消费（他端 flush / 桌面处理），他条仍在 → gone 中性留痕，
     // 我方行随权威列表移除、他条保留可操作
-    routes.queue = [queueItem({ id: 9, position: 1, content: "他端排的队 [mobile 台式机]" })];
+    routes.queue = [
+      queueItem({
+        id: 9,
+        position: 1,
+        content: "他端排的队 [mobile 台式机]",
+        deliveryState: "ready",
+      }),
+    ];
     await act(async () => {
       await vi.advanceTimersByTimeAsync(3000);
     });
@@ -2469,8 +3857,8 @@ describe("多列队 UI（D8）：单回执槽独立性", () => {
     installFetch();
     routes.info = sendInfo();
     routes.queue = [
-      queueItem({ id: 21, position: 1, content: "既有甲" }),
-      queueItem({ id: 22, position: 2, content: "既有乙" }),
+      queueItem({ id: 21, position: 1, content: "既有甲", deliveryState: "ready" }),
+      queueItem({ id: 22, position: 2, content: "既有乙", deliveryState: "ready" }),
     ];
     render(<MessageComposer session={{ id: "sess-1" }} />);
     await screen.findByTestId("queue-row-21");
@@ -2511,7 +3899,7 @@ describe("多列队 UI（D8）复评：在途 tick 快照时序防御", () => {
     installFetch();
     routes.info = sendInfo();
     // 挂载即有既有条目（先让轮询转起来，才能制造「早于入队发出的 GET」）
-    routes.queue = [queueItem({ id: 9, position: 1, content: "既有条目" })];
+    routes.queue = [queueItem({ id: 9, position: 1, content: "既有条目", deliveryState: "ready" })];
     render(<MessageComposer session={{ id: "sess-1" }} />);
     await flushAsync(); // 挂载拉取落地 → 列表 [9]，轮询启动
     routes.queueHang = true;
@@ -2529,9 +3917,15 @@ describe("多列队 UI（D8）复评：在途 tick 快照时序防御", () => {
     // 不抹乐观行、不落假 gone（否则 X 实际仍在队、转闲会被 flush，用户重发=重复注入）
     await act(async () => {
       releaseQueue!(
-        new Response(JSON.stringify({ items: [queueItem({ id: 9, position: 1 })] }), {
-          status: 200,
-        })
+        new Response(
+          JSON.stringify({
+            hostId: DEFAULT_TEST_HOST_ID,
+            items: [queueItem({ id: 9, position: 1, deliveryState: "ready" })],
+          }),
+          {
+            status: 200,
+          }
+        )
       );
     });
     expect(screen.getByTestId("queue-row-7")).toBeTruthy();
@@ -2539,8 +3933,8 @@ describe("多列队 UI（D8）复评：在途 tick 快照时序防御", () => {
     expect(screen.getByTestId("queue-row-9")).toBeTruthy(); // 旧视图未整表覆盖回退
     // 下一轮（晚于入队发起）的快照正常应用：权威列表上板、轮询自愈未停摆
     routes.queue = [
-      queueItem({ id: 9, position: 1, content: "既有条目" }),
-      queueItem({ id: 7, position: 2, content: "新入队条目" }),
+      queueItem({ id: 9, position: 1, content: "既有条目", deliveryState: "ready" }),
+      queueItem({ id: 7, position: 2, content: "新入队条目", deliveryState: "ready" }),
     ];
     await act(async () => {
       await vi.advanceTimersByTimeAsync(3000);
@@ -2552,7 +3946,7 @@ describe("多列队 UI（D8）复评：在途 tick 快照时序防御", () => {
     vi.useFakeTimers();
     installFetch();
     routes.info = sendInfo();
-    routes.queue = [queueItem({ id: 7, position: 1, content: "待撤条目" })];
+    routes.queue = [queueItem({ id: 7, position: 1, content: "待撤条目", deliveryState: "ready" })];
     render(<MessageComposer session={{ id: "sess-1" }} />);
     await flushAsync(); // 挂载拉取 → 行 7 在列，轮询启动
     routes.queueHang = true;
@@ -2568,7 +3962,10 @@ describe("多列队 UI（D8）复评：在途 tick 快照时序防御", () => {
     await act(async () => {
       releaseQueue!(
         new Response(
-          JSON.stringify({ items: [queueItem({ id: 7, position: 1, content: "待撤条目" })] }),
+          JSON.stringify({
+            hostId: DEFAULT_TEST_HOST_ID,
+            items: [queueItem({ id: 7, position: 1, content: "待撤条目", deliveryState: "ready" })],
+          }),
           { status: 200 }
         )
       );
@@ -2580,7 +3977,9 @@ describe("多列队 UI（D8）复评：在途 tick 快照时序防御", () => {
     vi.useFakeTimers();
     installFetch();
     routes.info = sendInfo();
-    routes.queue = [queueItem({ id: 9, position: 1, content: "旧会话的队列条目" })];
+    routes.queue = [
+      queueItem({ id: 9, position: 1, content: "旧会话的队列条目", deliveryState: "ready" }),
+    ];
     const view = render(<MessageComposer session={{ id: "sess-1" }} />);
     await flushAsync(); // sess-1 挂载拉取 → [9]，轮询启动
     routes.queueHang = true;
@@ -2598,7 +3997,15 @@ describe("多列队 UI（D8）复评：在途 tick 快照时序防御", () => {
       releaseQueue!(
         new Response(
           JSON.stringify({
-            items: [queueItem({ id: 9, position: 1, content: "旧会话的队列条目" })],
+            hostId: DEFAULT_TEST_HOST_ID,
+            items: [
+              queueItem({
+                id: 9,
+                position: 1,
+                content: "旧会话的队列条目",
+                deliveryState: "ready",
+              }),
+            ],
           }),
           { status: 200 }
         )
@@ -2619,8 +4026,14 @@ describe("丁T3 签名后置：尾部签名剥离", () => {
         id: 31,
         position: 1,
         content: "这是一条超过十二个字符的长消息 [mobile iPhone 15]",
+        deliveryState: "ready",
       }),
-      queueItem({ id: 32, position: 2, content: "短消息 [mobile iPhone 15]" }),
+      queueItem({
+        id: 32,
+        position: 2,
+        content: "短消息 [mobile iPhone 15]",
+        deliveryState: "ready",
+      }),
     ];
     render(<MessageComposer session={{ id: "sess-1" }} />);
     const row31 = await screen.findByTestId("queue-row-31");
@@ -2633,7 +4046,14 @@ describe("丁T3 签名后置：尾部签名剥离", () => {
   it("「修改」回填剥尾部签名（防重发二次叠加）", async () => {
     installFetch();
     routes.info = sendInfo();
-    routes.queue = [queueItem({ id: 41, position: 1, content: "跑个长任务 [mobile 测试机]" })];
+    routes.queue = [
+      queueItem({
+        id: 41,
+        position: 1,
+        content: "跑个长任务 [mobile 测试机]",
+        deliveryState: "ready",
+      }),
+    ];
     render(<MessageComposer session={{ id: "sess-1" }} />);
     await screen.findByTestId("queue-row-41");
     fireEvent.click(screen.getByTestId("queue-edit"));
@@ -2645,7 +4065,12 @@ describe("丁T3 签名后置：尾部签名剥离", () => {
     installFetch();
     routes.info = sendInfo();
     routes.queue = [
-      queueItem({ id: 42, position: 1, content: "看看 [mobile X] 这个标签怎么写 [mobile 测试机]" }),
+      queueItem({
+        id: 42,
+        position: 1,
+        content: "看看 [mobile X] 这个标签怎么写 [mobile 测试机]",
+        deliveryState: "ready",
+      }),
     ];
     render(<MessageComposer session={{ id: "sess-2" }} />);
     await screen.findByTestId("queue-row-42");
@@ -2659,7 +4084,9 @@ describe("丁T3 签名后置：尾部签名剥离", () => {
   it("无签名的队列条目（斜杠命令裸注入形态）原样回填，不被剥离改造", async () => {
     installFetch();
     routes.info = sendInfo();
-    routes.queue = [queueItem({ id: 43, position: 1, content: "/permissions" })];
+    routes.queue = [
+      queueItem({ id: 43, position: 1, content: "/permissions", deliveryState: "ready" }),
+    ];
     render(<MessageComposer session={{ id: "sess-3" }} />);
     await screen.findByTestId("queue-row-43");
     fireEvent.click(screen.getByTestId("queue-edit"));
@@ -3858,4 +5285,481 @@ describe("C11 主动作四态", () => {
     await flushAsync();
     expect(interruptBodies()).toEqual([]);
   });
+});
+// 评审 Blocker 1：候选路由必须有「挂面板 → 认领被拒 → 回旧输入区」的完整出口
+// ============================================================
+describe("评审 Blocker 1：候选路由的进入与退回", () => {
+  it("候选挂面板；视图返回 legacy 时立刻回旧输入区（原因一次），旧发送立即可用", async () => {
+    installFetch();
+    routes.info = sendInfo({
+      interactionRoute: "opencode_native",
+      interactionRouteCandidate: true,
+    });
+    routes.nativeView = {
+      sessionId: "sess-1",
+      bindingToken: "bind_1",
+      revision: 1,
+      complete: true,
+      capabilities: {},
+      messages: [],
+      pending: [],
+      inbox: [],
+      runtimeState: "ready",
+      route: "legacy",
+      routeReasonCode: "legacy_pending",
+    };
+    const onRoute = vi.fn();
+    render(<MessageComposer session={{ id: "sess-1" }} onInteractionRoute={onRoute} />);
+
+    // 候选必须真的挂上原生面板（这是唯一能触发认领的入口）
+    await screen.findByTestId("opencode-native-panel");
+    // 认领被拒：立刻回到旧输入区，并把原因说一次
+    const notice = await screen.findByTestId("native-route-fallback");
+    expect(notice.textContent).toContain("旧队列");
+    expect(screen.queryByTestId("opencode-native-panel")).toBeNull();
+
+    // 旧写入口本来就没被认领 → 旧发送必须立刻可用（不是 409 死区）
+    const input = (await screen.findByTestId("composer-input")) as HTMLTextAreaElement;
+    fireEvent.change(input, { target: { value: "退回后的旧消息" } });
+    fireEvent.click(screen.getByTestId("composer-send"));
+    expect(await screen.findByTestId("send-receipt-delivered")).toBeTruthy();
+    expect(sendCalls()).toHaveLength(1);
+
+    // 同页必须收到 legacy（否则旧写控件区仍被卸下）
+    await waitFor(() => expect(onRoute).toHaveBeenLastCalledWith("legacy"));
+  });
+
+  it("H05 小补丁④：认领被拒的门码退回提示用门码专属短语（不落通用句/机器串）", async () => {
+    installFetch();
+    routes.info = sendInfo({
+      interactionRoute: "opencode_native",
+      interactionRouteCandidate: true,
+    });
+    routes.nativeView = {
+      sessionId: "sess-1",
+      bindingToken: "bind_1",
+      revision: 1,
+      complete: true,
+      capabilities: {},
+      messages: [],
+      pending: [],
+      inbox: [],
+      runtimeState: "ready",
+      route: "legacy",
+      routeReasonCode: "OC_GATE_PROBE_TARGET",
+    };
+    render(<MessageComposer session={{ id: "sess-1" }} />);
+
+    const notice = await screen.findByTestId("native-route-fallback");
+    // 门码经 opencodeNativeApi 的 nativeErrorKey 单点映射 → 专属短语
+    expect(notice.textContent).toContain(i18n.t("mobile.openCodeNative.errors.gateProbeTarget"));
+    // 不落「当前无法进入原生交互」通用兜底句，机器串不上屏
+    expect(notice.textContent).not.toContain(
+      i18n.t("mobile.openCodeNative.route.declinedUnavailable")
+    );
+    expect(notice.textContent).not.toContain("OC_GATE_");
+  });
+
+  it("已显式退回（draining）不自动复活；只有点「重新进入」才打 route/native", async () => {
+    vi.spyOn(window, "confirm").mockReturnValue(true);
+    installFetch();
+    // 服务端三态：draining = 用户上次点过「交回旧路径」
+    routes.info = sendInfo({
+      interactionRoute: "legacy",
+      routeState: "draining",
+    });
+    render(<MessageComposer session={{ id: "sess-1" }} />);
+
+    // 关键：不得自动挂原生面板（挂上就会认领，等于把退回操作静默撤销）
+    const reenter = await screen.findByTestId("native-route-reenter");
+    expect(screen.queryByTestId("opencode-native-panel")).toBeNull();
+    expect(routeNativeCalls).toBe(0);
+    // 旧输入区照常可用
+    expect(await screen.findByTestId("composer-input")).toBeTruthy();
+    expect(reenter.textContent).toContain("重新进入原生交互");
+
+    // 用户显式点击 → 恰好一次 POST /opencode/route/native
+    fireEvent.click(screen.getByTestId("native-route-reenter-button"));
+    await waitFor(() => expect(routeNativeCalls).toBe(1));
+  });
+
+  it("刷新后重新进入先从 view 恢复绑定和版本，再预览确认并提交", async () => {
+    sessionStorage.clear();
+    const confirm = vi.spyOn(window, "confirm").mockReturnValue(true);
+    installFetch();
+    routes.info = sendInfo({ interactionRoute: "legacy", routeState: "draining" });
+    routes.nativeView = {
+      sessionId: "sess-1",
+      bindingToken: "recovered-binding",
+      routeVersion: 17,
+      revision: 1,
+      complete: true,
+      capabilities: {},
+      messages: [],
+      pending: [],
+      inbox: [],
+      runtimeState: "ready",
+      route: "legacy",
+      routeReasonCode: "returned_to_legacy",
+    };
+    render(<MessageComposer session={{ id: "sess-1" }} />);
+    const button = await screen.findByTestId("native-route-reenter-button");
+    await act(async () => fireEvent.click(button));
+    expect(routeNativeCalls).toBe(1);
+    expect(button).toHaveTextContent(i18n.t("mobile.openCodeNative.route.reenter"));
+    const calls = fetchMock.mock.calls;
+    const viewIndex = calls.findIndex(([url]) => String(url).includes("/opencode/view"));
+    const previewIndex = calls.findIndex(([url]) =>
+      String(url).includes("/opencode/route/preview?")
+    );
+    const postIndex = calls.findIndex(
+      ([url, init]) => String(url).endsWith("/opencode/route/native") && init?.method === "POST"
+    );
+    expect(viewIndex).toBeGreaterThanOrEqual(0);
+    expect(previewIndex).toBeGreaterThan(viewIndex);
+    expect(postIndex).toBeGreaterThan(previewIndex);
+    expect(confirm).toHaveBeenCalledOnce();
+    expect(JSON.parse(String((calls[postIndex][1] as RequestInit).body))).toEqual({
+      sessionId: "sess-1",
+      bindingToken: "recovered-binding",
+      routeVersion: 17,
+      candidateToken: "preview-token",
+      requestId: expect.stringMatching(/\S/),
+    });
+  });
+
+  it("重新进入 POST 超时后只按原请求 ID 核对，直到收到已提交回执", async () => {
+    const confirm = vi.spyOn(window, "confirm").mockReturnValue(true);
+    installFetch();
+    routes.info = sendInfo({ interactionRoute: "legacy", routeState: "draining" });
+    routes.routeNativeHang = true;
+    routes.routeNativeInProgress = true;
+    render(<MessageComposer session={{ id: "sess-1" }} />);
+    const button = await screen.findByTestId("native-route-reenter-button");
+
+    vi.useFakeTimers();
+    await act(async () => fireEvent.click(button));
+    const post = fetchMock.mock.calls.find(
+      ([url, init]) => String(url).endsWith("/opencode/route/native") && init?.method === "POST"
+    );
+    expect(post).toBeDefined();
+    const { requestId } = JSON.parse(String(post?.[1]?.body));
+    expect(requestId).toEqual(expect.stringMatching(/\S/));
+    const statusCalls = () =>
+      fetchMock.mock.calls.filter(([url]) =>
+        String(url).includes("/opencode/route/native/status?")
+      );
+    const statusUrl = `/m/api/v1/opencode/route/native/status?${new URLSearchParams({ sessionId: "sess-1", requestId })}`;
+    expect(statusCalls()).toHaveLength(0);
+    expect(button).toBeDisabled();
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(OPENCODE_RESELECT_POST_TIMEOUT_MS);
+    });
+    expect(screen.getByTestId("native-route-reenter-unconfirmed")).toBeVisible();
+    expect(button).toHaveTextContent(i18n.t("mobile.openCodeNative.reselectCheckRequest"));
+    expect(statusCalls().map(([url, init]) => [url, init?.method ?? "GET"])).toEqual([
+      [statusUrl, "GET"],
+    ]);
+    expect(screen.getByTestId("composer-input")).toBeInTheDocument();
+
+    routes.routeNativeInProgress = false;
+    await act(async () => fireEvent.click(button));
+    expect(statusCalls().map(([url, init]) => [url, init?.method ?? "GET"])).toEqual([
+      [statusUrl, "GET"],
+      [statusUrl, "GET"],
+    ]);
+    expect(screen.queryByTestId("native-route-reenter-unconfirmed")).toBeNull();
+    expect(button).toHaveTextContent(i18n.t("mobile.openCodeNative.route.reenter"));
+    expect(routeNativeCalls).toBe(1);
+    expect(confirm).toHaveBeenCalledOnce();
+    expect(
+      fetchMock.mock.calls.filter(([url]) => String(url).includes("/opencode/route/preview?"))
+    ).toHaveLength(1);
+  });
+
+  it("预览后取消重新进入时展示目标且不提交", async () => {
+    const confirm = vi.spyOn(window, "confirm").mockReturnValue(false);
+    installFetch();
+    routes.info = sendInfo({ interactionRoute: "legacy", routeState: "draining" });
+    render(<MessageComposer session={{ id: "sess-1" }} />);
+    fireEvent.click(await screen.findByTestId("native-route-reenter-button"));
+    await waitFor(() => expect(confirm).toHaveBeenCalledOnce());
+    expect(confirm.mock.calls[0][0]).toEqual(expect.stringContaining("/project"));
+    expect(confirm.mock.calls[0][0]).toEqual(expect.stringContaining("service"));
+    expect(confirm.mock.calls[0][0]).toEqual(expect.stringContaining("1"));
+    await waitFor(() => expect(screen.getByTestId("native-route-reenter-button")).toBeEnabled());
+    expect(routeNativeCalls).toBe(0);
+    expect(screen.getByTestId("composer-input")).toBeInTheDocument();
+  });
+
+  it.each(["目标不符", "网络失败"] as const)("重新进入%s时提示未确认且不重发", async (kind) => {
+    vi.spyOn(window, "confirm").mockReturnValue(true);
+    installFetch();
+    routes.info = sendInfo({ interactionRoute: "legacy", routeState: "draining" });
+    if (kind === "目标不符") routes.routeNativeBinding = "bind_other";
+    else routes.routeNativeReject = true;
+    render(<MessageComposer session={{ id: "sess-1" }} />);
+    fireEvent.click(await screen.findByTestId("native-route-reenter-button"));
+    expect(
+      await screen.findByText(i18n.t("mobile.openCodeNative.route.reenterUnconfirmed"))
+    ).toBeVisible();
+    expect(routeNativeCalls).toBe(1);
+    expect(screen.getByTestId("composer-input")).toBeInTheDocument();
+    expect(screen.queryByTestId("opencode-native-panel")).toBeNull();
+  });
+
+  it("重新进入预览网络失败时提示失败且不提交", async () => {
+    const confirm = vi.spyOn(window, "confirm").mockReturnValue(true);
+    installFetch();
+    routes.info = sendInfo({ interactionRoute: "legacy", routeState: "draining" });
+    routes.routePreviewReject = true;
+    render(<MessageComposer session={{ id: "sess-1" }} />);
+    fireEvent.click(await screen.findByTestId("native-route-reenter-button"));
+    expect(await screen.findByTestId("native-route-reenter-failed")).toBeVisible();
+    expect(confirm).not.toHaveBeenCalled();
+    expect(routeNativeCalls).toBe(0);
+  });
+
+  it("另一台设备交回后：本端如实说「已被交回」并给出重入口", async () => {
+    installFetch();
+    // 首次 send-info：仍是候选（本端不知道已被交回）；点开面板后被拒，重拉变 draining
+    routes.infoQueue = [
+      sendInfo({ interactionRoute: "opencode_native", interactionRouteCandidate: true }),
+      sendInfo({ interactionRoute: "legacy", routeState: "draining" }),
+    ];
+    routes.nativeView = {
+      sessionId: "sess-1",
+      bindingToken: "bind_1",
+      revision: 1,
+      complete: true,
+      capabilities: {},
+      messages: [],
+      pending: [],
+      inbox: [],
+      runtimeState: "ready",
+      route: "legacy",
+      routeReasonCode: "returned_to_legacy",
+    };
+    render(<MessageComposer session={{ id: "sess-1" }} />);
+
+    // 被拒原因必须是「已交回旧路径」，不是「当前无法进入原生交互」
+    const notice = await screen.findByTestId("native-route-fallback");
+    expect(notice.textContent).toContain("交回旧路径");
+    expect(notice.textContent).not.toContain("当前无法进入原生交互");
+    // 重拉后进入退回态：重入口必须出现（否则该设备上没有回到原生的路）
+    expect(await screen.findByTestId("native-route-reenter")).toBeTruthy();
+    expect(screen.queryByTestId("opencode-native-panel")).toBeNull();
+    expect(routeNativeCalls).toBe(0);
+  });
+
+  it("B1 归属未证时保留原生只读面板，禁用写入且不回旧路径", async () => {
+    installFetch();
+    routes.info = sendInfo({
+      interactionRoute: "opencode_native",
+      interactionRouteCandidate: true,
+    });
+    routes.nativeView = {
+      sessionId: "sess-1",
+      bindingToken: "bind_1",
+      revision: 1,
+      complete: true,
+      capabilities: {
+        send: { allowed: false, evidence: "", reasonCode: "OC_INSTANCE_OWNERSHIP_UNVERIFIED" },
+      },
+      messages: [],
+      pending: [],
+      inbox: [],
+      runtimeState: "ready",
+      route: "legacy",
+      routeReasonCode: "OC_INSTANCE_OWNERSHIP_UNVERIFIED",
+    };
+    render(<MessageComposer session={{ id: "sess-1" }} />);
+
+    const gate = await screen.findByTestId("native-binding-gate");
+    expect(gate.textContent).toContain("尚无法验证此终端与原生服务属于同一实例");
+    expect(gate.textContent).toContain("本会话当前仅供只读查看");
+    expect(screen.getByTestId("opencode-native-panel")).toBeTruthy();
+    expect(screen.getByTestId("native-messages-toggle")).toBeTruthy();
+    fireEvent.change(screen.getByTestId("native-input"), { target: { value: "待发送草稿" } });
+    expect(screen.getByTestId("native-send")).toBeDisabled();
+    expect(screen.queryByTestId("native-route-fallback")).toBeNull();
+    expect(screen.queryByTestId("composer-input")).toBeNull();
+    expect(screen.queryByTestId("composer-send")).toBeNull();
+    expect(sendCalls()).toHaveLength(0);
+  });
+
+  it("重新进入被拒时留在旧输入区并说明原因（服务端零变更）", async () => {
+    vi.spyOn(window, "confirm").mockReturnValue(true);
+    installFetch();
+    routes.info = sendInfo({ interactionRoute: "legacy", routeState: "draining" });
+    routes.routeNativeStatus = 409;
+    render(<MessageComposer session={{ id: "sess-1" }} />);
+
+    fireEvent.click(await screen.findByTestId("native-route-reenter-button"));
+    const failed = await screen.findByTestId("native-route-reenter-failed");
+    expect(failed.textContent).toContain("重新进入失败");
+    // 仍不挂面板、仍可用旧输入区
+    expect(screen.queryByTestId("opencode-native-panel")).toBeNull();
+    expect(screen.getByTestId("composer-input")).toBeTruthy();
+  });
+});
+
+describe("OpenCode 原生默认入口", () => {
+  it("send-info 失败时展示原生连接状态且不探测旧交互", async () => {
+    installFetch();
+    routes.infoStatus = 500;
+    render(<MessageComposer session={{ id: "sess-1", agentType: "opencode" }} />);
+    expect(await screen.findByTestId("opencode-native-panel")).toBeTruthy();
+    expect(screen.queryByTestId("composer-input")).toBeNull();
+    const probes = fetchMock.mock.calls.filter(([u]) =>
+      /session-approve-options|session-question/.test(String(u))
+    );
+    expect(probes).toHaveLength(0);
+  });
+});
+
+// ============================================================
+// P2（第四轮复审）：锚三行为连续操作——
+// ① failed（明确拒绝）→ 重按 = 新 ID 真重试（不清锚会永远重放旧失败）；
+// ② duplicate accepted（重放已终结）→ 之后同文再发 = 新 ID 新动作
+//    （不清锚会命中旧动作静默不发送）。
+// ============================================================
+
+it.each([
+  { status: 403, reasonCode: "DSH_SESSION_OWNERSHIP_UNPROVEN" },
+  { status: 403, reasonCode: "DSH_INSTANCE_SWITCHED" },
+  { status: 503, reasonCode: "DSH_SWITCH_OFF", retrySameAction: true },
+])(
+  "DSH 发送遇 $status $reasonCode 后保留草稿与原 actionId",
+  async ({ status, reasonCode, retrySameAction }) => {
+    installFetch();
+    routes.info = sendInfo({ channels: ["dsh_desktop"] });
+    routes.sendStatus = status;
+    routes.sendBody = { error: reasonCode, reasonCode, retrySameAction };
+    render(<MessageComposer session={{ id: "sess-1" }} />);
+    const input = (await screen.findByTestId("composer-input")) as HTMLTextAreaElement;
+    const draft = "保留这条尚未确认的消息";
+    fireEvent.change(input, { target: { value: draft } });
+    fireEvent.click(screen.getByTestId("composer-send"));
+    if (status === 503) {
+      expect(
+        await screen.findByText("DSH 投递待核实，不会自动重发", { selector: '[role="status"]' })
+      ).toBeVisible();
+      expect(screen.queryByTestId("send-receipt-failed")).toBeNull();
+    } else {
+      await screen.findByTestId("send-receipt-failed");
+    }
+    expect(input.value).toBe(draft);
+    const firstBody = String((sendCalls()[0][1] as RequestInit).body);
+    expect(JSON.parse(firstBody)).toMatchObject({ actionId: expect.any(String) });
+
+    await waitFor(() => expect(screen.getByTestId("composer-send")).toBeEnabled());
+    fireEvent.click(screen.getByTestId("composer-send"));
+    await waitFor(() => expect(sendCalls()).toHaveLength(2));
+    expect((sendCalls()[1][1] as RequestInit).body).toBe(firstBody);
+    expect(input.value).toBe(draft);
+  }
+);
+
+it("dsh_failed_retry_gets_fresh_id：明确失败清锚——重按 = 新 actionId 真重试（P2）", async () => {
+  installFetch();
+  routes.info = sendInfo({ channels: ["dsh_desktop"] });
+  // 第一次：明确失败（服务端拒绝）。
+  routes.dshSend = (actionId) => ({
+    actionId,
+    state: "failed",
+    nativeId: null,
+    reasonCode: "gateway/arguments-invalid",
+  });
+  render(<MessageComposer session={{ id: "sess-1" }} />);
+  const input = await screen.findByTestId("composer-input");
+  fireEvent.change(input, { target: { value: "同一句话" } });
+  fireEvent.click(screen.getByTestId("composer-send"));
+  await screen.findByTestId("send-receipt-failed");
+  // 草稿保留（failed 不清稿），重按 = 新 actionId 真重试。
+  expect(input).toHaveValue("同一句话");
+  expect(sendCalls()).toHaveLength(1);
+  const firstBody = JSON.parse(String((sendCalls()[0][1] as RequestInit).body));
+  expect(firstBody).toMatchObject({ text: "同一句话", actionId: expect.any(String) });
+  fireEvent.click(screen.getByTestId("composer-send"));
+  await waitFor(() => expect(sendCalls()).toHaveLength(2));
+  const secondBody = JSON.parse(String((sendCalls()[1][1] as RequestInit).body));
+  expect(secondBody).toMatchObject({ text: firstBody.text, actionId: expect.any(String) });
+  expect(secondBody.actionId).not.toBe(firstBody.actionId);
+});
+
+it("dsh_duplicate_accepted_then_resend：duplicate 已终结态清锚——同文再发 = 新 ID 新动作（P2）", async () => {
+  installFetch();
+  routes.info = sendInfo({ channels: ["dsh_desktop"] });
+  routes.dshSend = () => {
+    throw new TypeError("宿主受理后连接断开");
+  };
+  render(<MessageComposer session={{ id: "sess-1" }} />);
+  const input = await screen.findByTestId("composer-input");
+  const draft = "重放后的新发送";
+  fireEvent.change(input, { target: { value: draft } });
+  fireEvent.click(screen.getByTestId("composer-send"));
+  await screen.findByText(/待核实/);
+  expect(sendCalls()).toHaveLength(1);
+  expect(input).toHaveValue(draft);
+  const firstBody = JSON.parse(String((sendCalls()[0][1] as RequestInit).body));
+  expect(firstBody.actionId).toEqual(expect.any(String));
+
+  // 重放回执应回显同一 POST 的 ID；受理清稿后，用户再输入同文才是新动作。
+  routes.dshDuplicate = true;
+  routes.dshSend = (actionId) => ({
+    actionId,
+    state: "accepted",
+    nativeId: "n-old",
+    reasonCode: null,
+  });
+  fireEvent.click(screen.getByTestId("composer-send"));
+  await screen.findByText(/DSH 已受理/);
+  expect(sendCalls()).toHaveLength(2);
+  expect(JSON.parse(String((sendCalls()[1][1] as RequestInit).body))).toEqual(firstBody);
+  expect(input).toHaveValue("");
+
+  routes.dshDuplicate = undefined;
+  routes.dshSend = (actionId) => ({
+    actionId,
+    state: "accepted",
+    nativeId: "n-new",
+    reasonCode: null,
+  });
+  fireEvent.change(input, { target: { value: draft } });
+  fireEvent.click(screen.getByTestId("composer-send"));
+  await waitFor(() => expect(sendCalls()).toHaveLength(3));
+  const thirdBody = JSON.parse(String((sendCalls()[2][1] as RequestInit).body));
+  expect(thirdBody).toMatchObject({ text: draft, actionId: expect.any(String) });
+  expect(thirdBody.actionId).not.toBe(firstBody.actionId);
+});
+
+it("dsh_identity_unverified_keeps_anchor：旧终态行身份无法确证——duplicate 保留原锚（P2 第六轮）", async () => {
+  installFetch();
+  routes.info = sendInfo({ channels: ["dsh_desktop"] });
+  // 服务端对 identity_unverified 的旧行回 duplicate（保守语义）。
+  routes.dshDuplicate = true;
+  routes.dshSend = (actionId) => ({
+    actionId,
+    state: "accepted",
+    nativeId: "n-old",
+    reasonCode: "identity_unverified",
+  });
+  render(<MessageComposer session={{ id: "sess-1" }} />);
+  const input = await screen.findByTestId("composer-input");
+  fireEvent.change(input, { target: { value: "旧动作的重放" } });
+  fireEvent.click(screen.getByTestId("composer-send"));
+  await waitFor(() => {
+    expect(sendCalls().length).toBe(1);
+  });
+  const firstBody = JSON.parse(String((sendCalls()[0][1] as RequestInit)?.body ?? "{}"));
+  // 草稿保留（identity_unverified 不清稿不清锚）→ 重按 = 同 ID 幂等重放（零双投）。
+  expect((input as HTMLTextAreaElement).value).toBe("旧动作的重放");
+  fireEvent.click(screen.getByTestId("composer-send"));
+  await waitFor(() => {
+    expect(sendCalls().length).toBe(2);
+  });
+  const secondBody = JSON.parse(String((sendCalls()[1][1] as RequestInit)?.body ?? "{}"));
+  expect(secondBody.actionId).toBe(firstBody.actionId);
 });

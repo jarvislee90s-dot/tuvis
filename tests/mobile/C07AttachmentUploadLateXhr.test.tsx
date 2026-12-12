@@ -149,6 +149,7 @@ function installFetch(queued = false) {
       if (url.includes("/session-queue/retract")) return json({ ok: true });
       if (url.includes("/session-queue")) {
         return json({
+          hostId: TEST_HOST_ID,
           items: queued ? [{ id: 7, content: "队列原稿", enqueuedAt: 1000, position: 1 }] : [],
         });
       }

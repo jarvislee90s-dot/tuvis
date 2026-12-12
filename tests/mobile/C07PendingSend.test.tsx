@@ -234,7 +234,7 @@ function installFetch() {
       return json({ status: "delivered" });
     }
     if (url.includes("/session-queue")) {
-      return json({ items: [] });
+      return json({ hostId: "test-host", items: [] });
     }
     throw new Error(`unexpected fetch: ${url} ${method}`);
   });
@@ -309,7 +309,7 @@ function SharedWorkspaceComposer({
       onQueueChanged={onQueueChanged}
       refreshSendInfoSignal={refreshSendInfoSignal}
       key={`composer-${sessionId}-${workspaceId}`}
-      session={{ id: sessionId }}
+      session={{ id: sessionId, agentType: "codex" }}
       draftText={state.draft}
       draftVersion={state.draftVersion}
       onDraftTextChange={(value) => store.setDraft(workspaceId, value)}

@@ -14,8 +14,13 @@ import type { SessionFileEntry } from "@/mobile/api";
 // 只 changeLanguage 不够：jsdom 默认 en-US 会在语言重评估时翻回 en——浏览器
 // 语言一并钉到 zh（language-toggle 同款）
 import { pinZhNavigator } from "./pinZhNavigator";
-import { installConfirmedTarget, resetConfirmedTarget } from "./support/confirmedTarget";
+import {
+  DEFAULT_TEST_HOST_ID,
+  installConfirmedTarget,
+  resetConfirmedTarget,
+} from "./support/confirmedTarget";
 
+const identity = { expectedHostId: DEFAULT_TEST_HOST_ID, agentType: "claude" };
 let unpinZh: () => void;
 
 beforeAll(async () => {
@@ -84,7 +89,10 @@ describe("下行进度：fetchFile 流式读（§C5）", () => {
     };
     const seen: Array<[number, number | null]> = [];
     vi.stubGlobal("fetch", vi.fn().mockResolvedValue(fake));
-    await fetchFile("s1", "/tmp/a.png", (loaded, total) => seen.push([loaded, total]));
+    await fetchFile("s1", "/tmp/a.png", {
+      identity,
+      onProgress: (loaded, total) => seen.push([loaded, total]),
+    });
     expect(seen).toEqual([
       [100, 250],
       [250, 250],
@@ -104,7 +112,10 @@ describe("下行进度：fetchFile 流式读（§C5）", () => {
     };
     const seen: Array<[number, number | null]> = [];
     vi.stubGlobal("fetch", vi.fn().mockResolvedValue(fake));
-    await fetchFile("s1", "/tmp/a.png", (loaded, total) => seen.push([loaded, total]));
+    await fetchFile("s1", "/tmp/a.png", {
+      identity,
+      onProgress: (loaded, total) => seen.push([loaded, total]),
+    });
     expect(seen).toEqual([[68, null]]);
   });
 
@@ -254,7 +265,7 @@ describe("图片压缩字节与解码尺寸双预算", () => {
         "fetch",
         vi.fn(async () => new Response(bytes, { headers: { "content-type": mime } }))
       );
-      await expect(fetchFile("s1", "/tmp/image")).resolves.toMatchObject({
+      await expect(fetchFile("s1", "/tmp/image", { identity })).resolves.toMatchObject({
         kind: "image",
         mime,
         url: "blob:mock-url",
@@ -273,7 +284,7 @@ describe("图片压缩字节与解码尺寸双预算", () => {
       "fetch",
       vi.fn(async () => new Response("not a png", { headers: { "content-type": "image/png" } }))
     );
-    await expect(fetchFile("s1", "/tmp/bad.png")).rejects.toMatchObject({
+    await expect(fetchFile("s1", "/tmp/bad.png", { identity })).rejects.toMatchObject({
       data: { error: "image_dimensions_unknown" },
     });
     expect(createObjectURL).not.toHaveBeenCalled();
@@ -289,7 +300,7 @@ describe("图片压缩字节与解码尺寸双预算", () => {
             new Response(pngBytes(width, height), { headers: { "content-type": "image/png" } })
         )
       );
-      await expect(fetchFile("s1", "/tmp/bomb.png")).rejects.toMatchObject({
+      await expect(fetchFile("s1", "/tmp/bomb.png", { identity })).rejects.toMatchObject({
         data: { error: "image_pixel_budget" },
       });
     }
@@ -304,7 +315,9 @@ describe("图片压缩字节与解码尺寸双预算", () => {
           })
       )
     );
-    await expect(fetchFile("s1", "/tmp/exact.png")).resolves.toMatchObject({ kind: "image" });
+    await expect(fetchFile("s1", "/tmp/exact.png", { identity })).resolves.toMatchObject({
+      kind: "image",
+    });
     expect(createObjectURL).toHaveBeenCalledTimes(1);
 
     vi.stubGlobal(
@@ -319,7 +332,7 @@ describe("图片压缩字节与解码尺寸双预算", () => {
           })
       )
     );
-    await expect(fetchFile("s1", "/tmp/over.png")).rejects.toMatchObject({
+    await expect(fetchFile("s1", "/tmp/over.png", { identity })).rejects.toMatchObject({
       data: { error: "too_large" },
     });
     expect(createObjectURL).toHaveBeenCalledTimes(1);
@@ -348,7 +361,7 @@ describe("图片压缩字节与解码尺寸双预算", () => {
           )
       )
     );
-    await expect(fetchFile("s1", "/tmp/growing.png")).rejects.toMatchObject({
+    await expect(fetchFile("s1", "/tmp/growing.png", { identity })).rejects.toMatchObject({
       data: { error: "too_large" },
     });
     expect(createObjectURL).toHaveBeenCalledTimes(1);
@@ -499,11 +512,12 @@ describe("上行进度：uploadAttachment 换 XHR（§C5）", () => {
     }
     vi.stubGlobal("XMLHttpRequest", FakeXHR as unknown as typeof XMLHttpRequest);
     const seen: number[] = [];
-    // ⚠️ onProgress 是**第 4 参**——第 3 参是既有签名里的 signal（传 undefined 占位）。
-    // 真实签名：uploadAttachment(sessionId, file, signal?, onProgress?)（api.ts:426-430）
-    await uploadAttachment("s1", new File([new Uint8Array(10)], "a.bin"), undefined, (loaded) => {
-      order.push("progress");
-      seen.push(loaded);
+    await uploadAttachment("s1", new File([new Uint8Array(10)], "a.bin"), {
+      identity,
+      onProgress: (loaded) => {
+        order.push("progress");
+        seen.push(loaded);
+      },
     });
     expect(seen).toEqual([5]);
     // 「注册早于 send」的编码修正（简报断言字面恒假，报告已披露）：progress 事件在
@@ -533,12 +547,14 @@ describe("附件原始字节边界与 TIFF 身份", () => {
     }
     vi.stubGlobal("XMLHttpRequest", BoundaryXHR as unknown as typeof XMLHttpRequest);
     for (const size of [MAX_ATTACHMENT_BYTES - 1, MAX_ATTACHMENT_BYTES]) {
-      await uploadAttachment("s1", new File([new Uint8Array(size)], `${size}.bin`));
+      await uploadAttachment("s1", new File([new Uint8Array(size)], `${size}.bin`), { identity });
     }
     expect(BoundaryXHR.sent).toEqual([MAX_ATTACHMENT_BYTES - 1, MAX_ATTACHMENT_BYTES]);
     const expectedCopy = i18n.t("mobile.composer.attachmentTooLarge");
     await expect(
-      uploadAttachment("s1", new File([new Uint8Array(MAX_ATTACHMENT_BYTES + 1)], "over.bin"))
+      uploadAttachment("s1", new File([new Uint8Array(MAX_ATTACHMENT_BYTES + 1)], "over.bin"), {
+        identity,
+      })
     ).rejects.toMatchObject({
       status: 413,
       message: expectedCopy,
@@ -566,9 +582,9 @@ describe("附件原始字节边界与 TIFF 身份", () => {
       }
     }
     vi.stubGlobal("XMLHttpRequest", Server413XHR as unknown as typeof XMLHttpRequest);
-    const error = await uploadAttachment("s1", new File(["small"], "small.bin")).catch(
-      (reason: unknown) => reason
-    );
+    const error = await uploadAttachment("s1", new File(["small"], "small.bin"), {
+      identity,
+    }).catch((reason: unknown) => reason);
     expect(error).toMatchObject({
       status: 413,
       message: i18n.t("mobile.composer.attachmentTooLarge"),

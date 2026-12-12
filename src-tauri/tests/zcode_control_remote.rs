@@ -35,7 +35,7 @@ const TEST_HOST_ID: &str = "test-host-stable";
 
 fn shared_conn() -> SharedConn {
     let conn = rusqlite::Connection::open_in_memory().expect("open memory db");
-    multi_agents_manager_lib::database::schema::init(&conn);
+    let _ = multi_agents_manager_lib::database::schema::init(&conn);
     multi_agents_manager_lib::database::migration::migrate(&conn).expect("migrate");
     Arc::new(Mutex::new(conn))
 }
@@ -103,6 +103,8 @@ fn zcode_session() -> Session {
         unread: false,
         turn_termination: multi_agents_manager_lib::session::TurnTermination::Unknown,
         unread_turned_green_at_ms: None,
+        dsh_instance_id: None,
+        dsh_subagent: None,
     }
 }
 
@@ -136,6 +138,7 @@ fn state_with_hidden(
             sessions: sessions.clone(),
             waiting_count: 0,
         }),
+        board_snapshot_source: None,
         fresh_session_snapshot: Box::new(move |_| {
             multi_agents_manager_lib::adapter::scan_bus::FreshSnapshot {
                 data: SessionsResponse {
@@ -147,13 +150,15 @@ fn state_with_hidden(
                 degraded: false,
                 scanned_at: std::time::Instant::now(),
                 relay_observations: Vec::new(),
+                window_creations: Default::default(),
+                version: 1,
             }
         }),
         pairing_counter: Box::new(Vec::new),
         board_hidden_ids: Box::new(move || hidden.clone()),
         board_hidden_hide: Arc::new(|_| 0usize),
         board_hidden_unhide: Arc::new(|_| 0usize),
-        unread_mark_read: Arc::new(|_, _| ()),
+        unread_mark_read: Arc::new(|_, _, _| ()),
         session_close: Arc::new(|_| Ok(())),
         store: DeviceStore::Owned(conn.clone()),
         host_source: Box::new(|| {
@@ -177,6 +182,11 @@ fn state_with_hidden(
         rate_bucket_channels_source: Box::new(Vec::new),
         home_source: Box::new(|| None),
         injector,
+        opencode_native: std::sync::Arc::new(
+            multi_agents_manager_lib::services::opencode_native::NativeHub::new(
+                multi_agents_manager_lib::remote::pairing::DeviceStore::global(),
+            ),
+        ),
         resume_spawner: Arc::new(|_: &multi_agents_manager_lib::inject::resume::SpawnSpec| Ok(())),
         create_hub: Arc::new(multi_agents_manager_lib::remote::server::CreateTaskHub::stub()),
         archive_source: Box::new(Vec::new),
@@ -190,6 +200,12 @@ fn state_with_hidden(
             conn.clone(),
         ))),
         desktop_language: Default::default(),
+        dsh_control: multi_agents_manager_lib::services::dsh_control::disabled_arc(),
+        dsh_auto_adapt_source: std::sync::Arc::new(
+            multi_agents_manager_lib::services::dsh_control::production::dsh_auto_adapt_enabled,
+        ),
+        dsh_console_mount: None,
+        dsh_console_upstream_source: None,
     })
 }
 
@@ -1005,7 +1021,7 @@ async fn first_enqueue_then_reopen(
     let conn: SharedConn = Arc::new(Mutex::new(rusqlite::Connection::open(&db_path).unwrap()));
     {
         let db = conn.lock().unwrap();
-        multi_agents_manager_lib::database::schema::init(&db);
+        multi_agents_manager_lib::database::schema::init(&db).unwrap();
         multi_agents_manager_lib::database::migration::migrate(&db).unwrap();
         db.execute(
             "INSERT OR REPLACE INTO settings(key,value) VALUES('remote.enabled','true')",

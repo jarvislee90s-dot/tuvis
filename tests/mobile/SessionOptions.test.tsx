@@ -1,3 +1,4 @@
+import { installConfirmedTarget, resetConfirmedTarget } from "./support/confirmedTarget";
 // T08：会话选项（四类可用性、宽屏短标签、窄屏摘要、手机底部 Sheet）。
 //
 // 本文件先红后绿：SessionOptions 的实现必须满足这里的用户可见契约。
@@ -62,10 +63,12 @@ afterAll(() => {
 });
 
 beforeEach(() => {
+  installConfirmedTarget({ hostId: "test-host" });
   resetSessionOptionOperationsForTests();
 });
 
 afterEach(() => {
+  resetConfirmedTarget();
   cleanup();
   vi.unstubAllGlobals();
   vi.restoreAllMocks();
@@ -1123,7 +1126,11 @@ describe("SessionOptions：终端适配器", () => {
     });
     vi.stubGlobal("fetch", fetchMock);
 
-    render(<TerminalSessionOptions session={{ id: SID, agentType: "codex", title: "修复登录" }} />);
+    render(
+      <TerminalSessionOptions
+        session={{ id: SID, agentType: "codex", pid: 4242, title: "修复登录" }}
+      />
+    );
     expect(await screen.findByTestId("session-options-summary")).toHaveTextContent("计划");
     expect(modeGets).toBe(1);
 
@@ -1154,7 +1161,11 @@ describe("SessionOptions：终端适配器", () => {
     });
     vi.stubGlobal("fetch", fetchMock);
 
-    render(<TerminalSessionOptions session={{ id: SID, agentType: "codex", title: "修复登录" }} />);
+    render(
+      <TerminalSessionOptions
+        session={{ id: SID, agentType: "codex", pid: 4242, title: "修复登录" }}
+      />
+    );
     fireEvent.click(await screen.findByTestId("session-options-summary"));
     const sheet = await screen.findByTestId("session-options-sheet");
     await waitFor(() => expect(modeGets).toBe(2));
@@ -1205,7 +1216,11 @@ describe("SessionOptions：终端适配器", () => {
     });
     vi.stubGlobal("fetch", fetchMock);
 
-    render(<TerminalSessionOptions session={{ id: SID, agentType: "codex", title: "修复登录" }} />);
+    render(
+      <TerminalSessionOptions
+        session={{ id: SID, agentType: "codex", pid: 4242, title: "修复登录" }}
+      />
+    );
     fireEvent.click(await screen.findByTestId("session-options-summary"));
     const sheet = await screen.findByTestId("session-options-sheet");
     fireEvent.change(within(sheet).getByTestId("session-option-select-mode"), {
@@ -1242,7 +1257,11 @@ describe("SessionOptions：终端适配器", () => {
     });
     vi.stubGlobal("fetch", fetchMock);
 
-    render(<TerminalSessionOptions session={{ id: SID, agentType: "codex", title: "修复登录" }} />);
+    render(
+      <TerminalSessionOptions
+        session={{ id: SID, agentType: "codex", pid: 4242, title: "修复登录" }}
+      />
+    );
     fireEvent.click(await screen.findByTestId("session-options-summary"));
     const sheet = await screen.findByTestId("session-options-sheet");
     fireEvent.change(within(sheet).getByTestId("session-option-select-mode"), {
@@ -1266,7 +1285,7 @@ describe("SessionOptions：终端适配器", () => {
     const seen: boolean[] = [];
     const first = render(
       <TerminalSessionOptions
-        session={{ id: SID, agentType: "codex", title: "修复登录" }}
+        session={{ id: SID, agentType: "codex", pid: 4242, title: "修复登录" }}
         onAvailabilityChange={(available) => seen.push(available)}
       />
     );
@@ -1278,7 +1297,7 @@ describe("SessionOptions：终端适配器", () => {
     const disabledSeen: boolean[] = [];
     render(
       <TerminalSessionOptions
-        session={{ id: SID, agentType: "codex", title: "修复登录" }}
+        session={{ id: SID, agentType: "codex", pid: 4242, title: "修复登录" }}
         disabled
         onAvailabilityChange={(available) => disabledSeen.push(available)}
       />
@@ -1310,7 +1329,7 @@ describe("SessionOptions：终端适配器", () => {
         throw new Error(`unexpected fetch: ${url}`);
       })
     );
-    render(<TerminalSessionOptions session={{ id: SID, agentType: "opencode" }} />);
+    render(<TerminalSessionOptions session={{ id: SID, agentType: "opencode", pid: 4242 }} />);
     fireEvent.click(await screen.findByTestId("session-options-summary"));
     fireEvent.click(await screen.findByTestId("session-option-step-mode"));
     await waitFor(() =>
@@ -1336,7 +1355,7 @@ describe("SessionOptions：终端适配器", () => {
     const seen: boolean[] = [];
     render(
       <TerminalSessionOptions
-        session={{ id: SID, agentType: "opencode" }}
+        session={{ id: SID, agentType: "opencode", pid: 4242 }}
         onAvailabilityChange={(available) => seen.push(available)}
       />
     );
@@ -1386,7 +1405,7 @@ describe("SessionOptions：终端适配器", () => {
       })
     );
 
-    render(<TerminalSessionOptions session={{ id: SID, agentType: "opencode" }} />);
+    render(<TerminalSessionOptions session={{ id: SID, agentType: "opencode", pid: 4242 }} />);
     fireEvent.click(await screen.findByTestId("session-options-summary"));
     fireEvent.click(await screen.findByTestId("session-option-step-mode"));
 
@@ -1427,7 +1446,7 @@ describe("SessionOptions：终端适配器", () => {
       })
     );
 
-    render(<TerminalSessionOptions session={{ id: SID, agentType: "opencode" }} />);
+    render(<TerminalSessionOptions session={{ id: SID, agentType: "opencode", pid: 4242 }} />);
     fireEvent.click(await screen.findByTestId("session-options-summary"));
     const sheet = await screen.findByTestId("session-options-sheet");
     fireEvent.click(within(sheet).getByTestId("session-option-step-mode"));
@@ -1466,7 +1485,7 @@ describe("SessionOptions：终端适配器", () => {
       })
     );
 
-    render(<TerminalSessionOptions session={{ id: SID, agentType: "opencode" }} />);
+    render(<TerminalSessionOptions session={{ id: SID, agentType: "opencode", pid: 4242 }} />);
     fireEvent.click(await screen.findByTestId("session-options-summary"));
     const sheet = await screen.findByTestId("session-options-sheet");
     fireEvent.click(within(sheet).getByTestId("session-option-step-mode"));
@@ -1491,7 +1510,7 @@ describe("SessionOptions：终端适配器", () => {
       })
     );
 
-    render(<TerminalSessionOptions session={{ id: SID, agentType: "opencode" }} />);
+    render(<TerminalSessionOptions session={{ id: SID, agentType: "opencode", pid: 4242 }} />);
     fireEvent.click(await screen.findByTestId("session-options-summary"));
     const sheet = await screen.findByTestId("session-options-sheet");
     fireEvent.click(within(sheet).getByTestId("session-option-step-mode"));
@@ -1534,7 +1553,7 @@ describe("SessionOptions：终端适配器", () => {
       })
     );
 
-    render(<TerminalSessionOptions session={{ id: SID, agentType: "kimi" }} />);
+    render(<TerminalSessionOptions session={{ id: SID, agentType: "kimi", pid: 4242 }} />);
     fireEvent.click(await screen.findByTestId("session-options-summary"));
     const sheet = await screen.findByTestId("session-options-sheet");
     fireEvent.change(within(sheet).getByTestId("session-option-select-mode"), {
@@ -1575,7 +1594,7 @@ describe("SessionOptions：终端适配器", () => {
         return json(view);
       })
     );
-    render(<TerminalSessionOptions session={{ id: SID, agentType: "claude" }} />);
+    render(<TerminalSessionOptions session={{ id: SID, agentType: "claude", pid: 4242 }} />);
     fireEvent.click(await screen.findByTestId("session-options-summary"));
     fireEvent.click(await screen.findByTestId("session-option-step-mode"));
     expect(await screen.findByTestId("session-options-widen-confirm")).toBeVisible();
@@ -1609,7 +1628,7 @@ describe("SessionOptions：终端适配器", () => {
     });
     vi.stubGlobal("fetch", fetchMock);
 
-    render(<TerminalSessionOptions session={{ id: SID, agentType: "claude" }} />);
+    render(<TerminalSessionOptions session={{ id: SID, agentType: "claude", pid: 4242 }} />);
     fireEvent.click(await screen.findByTestId("session-options-summary"));
     const sheet = await screen.findByTestId("session-options-sheet");
     expect(within(sheet).getByTestId("session-option-unavailable-mode")).toBeVisible();
@@ -1657,7 +1676,7 @@ describe("SessionOptions：终端适配器", () => {
     const seen: boolean[] = [];
     render(
       <TerminalSessionOptions
-        session={{ id: SID, agentType: "claude" }}
+        session={{ id: SID, agentType: "claude", pid: 4242 }}
         onAvailabilityChange={(available) => seen.push(available)}
       />
     );
@@ -1713,7 +1732,7 @@ describe("SessionOptions：终端适配器", () => {
     const seen: boolean[] = [];
     render(
       <TerminalSessionOptions
-        session={{ id: SID, agentType: "codex" }}
+        session={{ id: SID, agentType: "codex", pid: 4242 }}
         onAvailabilityChange={(available) => seen.push(available)}
       />
     );
@@ -1778,7 +1797,7 @@ describe("SessionOptions：终端适配器", () => {
     const seen: boolean[] = [];
     render(
       <TerminalSessionOptions
-        session={{ id: SID, agentType: "codex" }}
+        session={{ id: SID, agentType: "codex", pid: 4242 }}
         onAvailabilityChange={(available) => seen.push(available)}
       />
     );
@@ -1809,7 +1828,7 @@ describe("SessionOptions：终端适配器", () => {
     const seen: boolean[] = [];
     render(
       <TerminalSessionOptions
-        session={{ id: SID, agentType: "zcode" }}
+        session={{ id: SID, agentType: "zcode", pid: 4242 }}
         onAvailabilityChange={(available) => seen.push(available)}
       />
     );
@@ -1895,7 +1914,7 @@ function installComposerFetch(routes: ComposerRoutes) {
       return json({ status: "delivered" });
     }
     if (url.includes("/session-queue")) {
-      return json({ items: routes.queue ?? [] });
+      return json({ hostId: "test-host", items: routes.queue ?? [] });
     }
     if (url.includes("/codex/turn/interrupt")) {
       return json({ ok: true, uncertain: false, interruptedTurnId: "turn-A" });
@@ -1949,8 +1968,8 @@ describe("R10 会话选项共享写门与有序回读", () => {
     vi.stubGlobal("fetch", fetchMock);
     render(
       <>
-        <ModeBar session={{ id: SID }} />
-        <TerminalSessionOptions session={{ id: SID, agentType: "codex" }} />
+        <ModeBar session={{ id: SID, agentType: "codex", pid: 4242 }} />
+        <TerminalSessionOptions session={{ id: SID, agentType: "codex", pid: 4242 }} />
       </>
     );
     const oldWrite = await screen.findByTestId("mode-switch-permission-acceptEdits");
@@ -1994,8 +2013,8 @@ describe("R10 会话选项共享写门与有序回读", () => {
     vi.stubGlobal("fetch", fetchMock);
     render(
       <>
-        <ModeBar session={{ id: SID }} />
-        <TerminalSessionOptions session={{ id: SID, agentType: "codex" }} />
+        <ModeBar session={{ id: SID, agentType: "codex", pid: 4242 }} />
+        <TerminalSessionOptions session={{ id: SID, agentType: "codex", pid: 4242 }} />
       </>
     );
     await screen.findByTestId("mode-switch-permission-acceptEdits");
@@ -2036,7 +2055,7 @@ describe("R10 会话选项共享写门与有序回读", () => {
     vi.stubGlobal("fetch", fetchMock);
     render(
       <ModeBar
-        session={{ id: SID }}
+        session={{ id: SID, agentType: "codex", pid: 4242 }}
         onReceiptChange={(receipt) => {
           if (receipt !== null) receipts.push(receipt);
         }}
@@ -2076,7 +2095,8 @@ describe("SessionOptions：320px 输入区", () => {
     });
     render(
       <MessageComposer
-        session={{ id: SID, agentType: "codex", title: "修复登录" }}
+        expectedHostId="test-host"
+        session={{ id: SID, agentType: "codex", pid: 4242, title: "修复登录" }}
         showSessionOptions
       />
     );
@@ -2107,7 +2127,7 @@ describe("SessionOptions：320px 输入区", () => {
     const fetchMock = installComposerFetch({});
     render(
       <MessageComposer
-        session={{ id: SID, agentType: "codex", title: "修复登录" }}
+        session={{ id: SID, agentType: "codex", pid: 4242, title: "修复登录" }}
         showSessionOptions
       />
     );
@@ -2193,7 +2213,7 @@ describe("C08：会话选项写前重读", () => {
           throw new Error(`unexpected fetch: ${url}`);
         })
       );
-      render(<TerminalSessionOptions session={{ id: SID, agentType: "codex" }} />);
+      render(<TerminalSessionOptions session={{ id: SID, agentType: "codex", pid: 4242 }} />);
       fireEvent.click(await screen.findByTestId("session-options-summary"));
       const sheet = await screen.findByTestId("session-options-sheet");
       await waitFor(() => expect(reads).toBe(2));
@@ -2239,7 +2259,7 @@ describe("C08：会话选项写前重读", () => {
           throw new Error(`unexpected fetch: ${url}`);
         })
       );
-      render(<TerminalSessionOptions session={{ id: SID, agentType: "codex" }} />);
+      render(<TerminalSessionOptions session={{ id: SID, agentType: "codex", pid: 4242 }} />);
       fireEvent.click(await screen.findByTestId("session-options-summary"));
       const sheet = await screen.findByTestId("session-options-sheet");
       await waitFor(() => expect(reads).toBe(2));
@@ -2302,7 +2322,7 @@ describe("C08：会话选项写前重读", () => {
         throw new Error(`unexpected fetch: ${url}`);
       })
     );
-    render(<TerminalSessionOptions session={{ id: SID, agentType: "codex" }} />);
+    render(<TerminalSessionOptions session={{ id: SID, agentType: "codex", pid: 4242 }} />);
     fireEvent.click(await screen.findByTestId("session-options-summary"));
     const sheet = await screen.findByTestId("session-options-sheet");
     await waitFor(() => expect(reads).toBe(2));
@@ -2355,7 +2375,7 @@ describe("C08：会话选项写前重读", () => {
         throw new Error(`unexpected fetch: ${url}`);
       })
     );
-    render(<TerminalSessionOptions session={{ id: SID, agentType: "codex" }} />);
+    render(<TerminalSessionOptions session={{ id: SID, agentType: "codex", pid: 4242 }} />);
     fireEvent.click(await screen.findByTestId("session-options-summary"));
     const sheet = await screen.findByTestId("session-options-sheet");
     await waitFor(() => expect(reads).toBe(2));
@@ -2408,7 +2428,7 @@ describe("C08：会话选项写前重读", () => {
         throw new Error(`unexpected fetch: ${url}`);
       })
     );
-    render(<TerminalSessionOptions session={{ id: SID, agentType: "codex" }} />);
+    render(<TerminalSessionOptions session={{ id: SID, agentType: "codex", pid: 4242 }} />);
     fireEvent.click(await screen.findByTestId("session-options-summary"));
     const sheet = await screen.findByTestId("session-options-sheet");
     await waitFor(() => expect(reads).toBe(2));
@@ -2461,7 +2481,7 @@ describe("C08：会话选项写前重读", () => {
         throw new Error(`unexpected fetch: ${url}`);
       })
     );
-    render(<TerminalSessionOptions session={{ id: SID, agentType: "codex" }} />);
+    render(<TerminalSessionOptions session={{ id: SID, agentType: "codex", pid: 4242 }} />);
     fireEvent.click(await screen.findByTestId("session-options-summary"));
     const sheet = await screen.findByTestId("session-options-sheet");
     await waitFor(() => expect(reads).toBe(2));
@@ -2522,7 +2542,9 @@ describe("C08：会话选项写前重读", () => {
       );
 
       render(
-        <TerminalSessionOptions session={{ id: SID, agentType: "codex", title: "修复登录" }} />
+        <TerminalSessionOptions
+          session={{ id: SID, agentType: "codex", pid: 4242, title: "修复登录" }}
+        />
       );
       fireEvent.click(await screen.findByTestId("session-options-summary"));
       const sheet = await screen.findByTestId("session-options-sheet");
@@ -2567,7 +2589,11 @@ describe("C08：会话选项写前重读", () => {
     });
     vi.stubGlobal("fetch", fetchMock);
 
-    render(<TerminalSessionOptions session={{ id: SID, agentType: "codex", title: "修复登录" }} />);
+    render(
+      <TerminalSessionOptions
+        session={{ id: SID, agentType: "codex", pid: 4242, title: "修复登录" }}
+      />
+    );
     expect(await screen.findByTestId("session-options-summary")).toHaveTextContent("计划");
 
     // 只改权限（不碰模式）。
@@ -2674,7 +2700,11 @@ describe("SessionOptions：terminal_input_required 档位提示", () => {
       })
     );
 
-    render(<TerminalSessionOptions session={{ id: SID, agentType: "codex", title: "修复登录" }} />);
+    render(
+      <TerminalSessionOptions
+        session={{ id: SID, agentType: "codex", pid: 4242, title: "修复登录" }}
+      />
+    );
     fireEvent.click(await screen.findByTestId("session-options-summary"));
     const sheet = await screen.findByTestId("session-options-sheet");
 
@@ -2735,7 +2765,7 @@ describe("SessionOptions：terminal_input_required 档位提示", () => {
 // - 明确未发送错误（INJECT_SEND_NOT_STARTED）→ 不登记锁、可立即重试，也不得
 //   显示成「结果未知」。
 describe("SessionOptions：failed 回执的投递确定度", () => {
-  const targetKey = sessionOptionTargetKey({ agentType: "codex" });
+  const targetKey = sessionOptionTargetKey({ agentType: "codex", pid: 4242 });
 
   function stubSwitchFailure(error: string) {
     const posts: Array<Record<string, unknown>> = [];
@@ -2755,7 +2785,7 @@ describe("SessionOptions：failed 回执的投递确定度", () => {
   }
 
   async function openSheetAndApplyMode() {
-    render(<TerminalSessionOptions session={{ id: SID, agentType: "codex" }} />);
+    render(<TerminalSessionOptions session={{ id: SID, agentType: "codex", pid: 4242 }} />);
     fireEvent.click(await screen.findByTestId("session-options-summary"));
     const sheet = await screen.findByTestId("session-options-sheet");
     // 打开 Sheet 触发的权威重读在途时表单禁用；等它落地再操作。
@@ -2818,7 +2848,7 @@ describe("SessionOptions：failed 回执的投递确定度", () => {
 
 // ==== 独立审查回归：相对动作的核对解锁 / 明确零投递不锁死 ====
 describe("SessionOptions：相对 step 的屏读核对与明确零投递", () => {
-  const opencodeTargetKey = sessionOptionTargetKey({ agentType: "opencode" });
+  const opencodeTargetKey = sessionOptionTargetKey({ agentType: "opencode", pid: 4242 });
 
   /** OpenCode 单轴视图，current 由屏读现场决定。 */
   function opencodeAt(current: "default" | "plan"): SessionModeView {
@@ -2849,7 +2879,7 @@ describe("SessionOptions：相对 step 的屏读核对与明确零投递", () =>
       })
     );
 
-    render(<TerminalSessionOptions session={{ id: SID, agentType: "opencode" }} />);
+    render(<TerminalSessionOptions session={{ id: SID, agentType: "opencode", pid: 4242 }} />);
     fireEvent.click(await screen.findByTestId("session-options-summary"));
     const sheet = await screen.findByTestId("session-options-sheet");
     const step = within(sheet).getByTestId("session-option-step-mode");
@@ -2878,7 +2908,7 @@ describe("SessionOptions：相对 step 的屏读核对与明确零投递", () =>
   });
 
   it("明确 409 screen_unavailable 是零投递：显示未提交、不登记待核对锁，可立即重试", async () => {
-    const targetKey = sessionOptionTargetKey({ agentType: "codex" });
+    const targetKey = sessionOptionTargetKey({ agentType: "codex", pid: 4242 });
     let switchCalls = 0;
     vi.stubGlobal(
       "fetch",
@@ -2894,7 +2924,7 @@ describe("SessionOptions：相对 step 的屏读核对与明确零投递", () =>
       })
     );
 
-    render(<TerminalSessionOptions session={{ id: SID, agentType: "codex" }} />);
+    render(<TerminalSessionOptions session={{ id: SID, agentType: "codex", pid: 4242 }} />);
     fireEvent.click(await screen.findByTestId("session-options-summary"));
     const sheet = await screen.findByTestId("session-options-sheet");
     const select = within(sheet).getByTestId("session-option-select-mode") as HTMLSelectElement;
@@ -2962,7 +2992,7 @@ describe("TerminalSessionOptions：模式降级提示与手动重读（Task 13 �
       })
     );
 
-    render(<TerminalSessionOptions session={{ id: SID_T13, agentType: "codex" }} />);
+    render(<TerminalSessionOptions session={{ id: SID_T13, agentType: "codex", pid: 4242 }} />);
     fireEvent.click(await screen.findByTestId("session-options-summary"));
     const sheet = await screen.findByTestId("session-options-sheet");
     expect(within(sheet).getByTestId("session-options-mode-degraded-hint")).toHaveTextContent(
@@ -3010,11 +3040,11 @@ describe("TerminalSessionOptions：模式降级提示与手动重读（Task 13 �
         undefined,
         ["mode"],
         { mode: "default" },
-        sessionOptionTargetKey({ agentType: "codex" })
+        sessionOptionTargetKey({ agentType: "codex", pid: 4242 })
       )
     );
 
-    render(<TerminalSessionOptions session={{ id: SID_T13, agentType: "codex" }} />);
+    render(<TerminalSessionOptions session={{ id: SID_T13, agentType: "codex", pid: 4242 }} />);
     fireEvent.click(await screen.findByTestId("session-options-summary"));
     const sheet = await screen.findByTestId("session-options-sheet");
     const hint = await within(sheet).findByTestId("session-options-mode-degraded-hint");
@@ -3023,7 +3053,7 @@ describe("TerminalSessionOptions：模式降级提示与手动重读（Task 13 �
       sessionOptionNeedsRecheck(
         SID_T13,
         TERMINAL_MODE_OPERATION_CHANNEL,
-        sessionOptionTargetKey({ agentType: "codex" })
+        sessionOptionTargetKey({ agentType: "codex", pid: 4242 })
       )
     ).toBe(true);
     fireEvent.click(within(sheet).getByTestId("session-options-recheck"));
@@ -3032,7 +3062,7 @@ describe("TerminalSessionOptions：模式降级提示与手动重读（Task 13 �
         sessionOptionNeedsRecheck(
           SID_T13,
           TERMINAL_MODE_OPERATION_CHANNEL,
-          sessionOptionTargetKey({ agentType: "codex" })
+          sessionOptionTargetKey({ agentType: "codex", pid: 4242 })
         )
       ).toBe(false)
     );
@@ -3060,7 +3090,7 @@ describe("TerminalSessionOptions：模式降级提示与手动重读（Task 13 �
         throw new Error(`unexpected fetch: ${url}`);
       })
     );
-    const targetKey = sessionOptionTargetKey({ agentType: "codex" });
+    const targetKey = sessionOptionTargetKey({ agentType: "codex", pid: 4242 });
     act(() =>
       setSessionOptionNeedsRecheck(
         SID_T13,
@@ -3074,7 +3104,7 @@ describe("TerminalSessionOptions：模式降级提示与手动重读（Task 13 �
       )
     );
 
-    render(<TerminalSessionOptions session={{ id: SID_T13, agentType: "codex" }} />);
+    render(<TerminalSessionOptions session={{ id: SID_T13, agentType: "codex", pid: 4242 }} />);
     fireEvent.click(await screen.findByTestId("session-options-summary"));
     const sheet = await screen.findByTestId("session-options-sheet");
     const recheck = await within(sheet).findByTestId("session-options-recheck");
@@ -3173,7 +3203,7 @@ describe("TerminalSessionOptions：核对冻结身份与降级 Sheet 契约（T1
         throw new Error(`unexpected fetch: ${String(input)}`);
       })
     );
-    const targetKey = keyFor();
+    const targetKey = keyFor(4242);
     act(() =>
       setSessionOptionNeedsRecheck(
         SID_T13B,
@@ -3186,7 +3216,7 @@ describe("TerminalSessionOptions：核对冻结身份与降级 Sheet 契约（T1
         targetKey
       )
     );
-    render(<TerminalSessionOptions session={{ id: SID_T13B, agentType: "codex" }} />);
+    render(<TerminalSessionOptions session={{ id: SID_T13B, agentType: "codex", pid: 4242 }} />);
     fireEvent.click(await screen.findByTestId("session-options-summary"));
     const sheet = await screen.findByTestId("session-options-sheet");
     // 既有 outcome 的「结果未知」重读钮 + 模式缺证重读钮必须收敛为一处。
@@ -3221,7 +3251,9 @@ describe("TerminalSessionOptions：核对冻结身份与降级 Sheet 契约（T1
         throw new Error(`unexpected fetch: ${String(input)}`);
       })
     );
-    render(<TerminalSessionOptions session={{ id: SID_T13B, agentType: "workbuddy" }} />);
+    render(
+      <TerminalSessionOptions session={{ id: SID_T13B, agentType: "workbuddy", pid: 4242 }} />
+    );
     const summary = await screen.findByTestId("session-options-summary");
     expect(summary.getAttribute("aria-label")).toBeTruthy();
     fireEvent.click(summary);
@@ -3263,7 +3295,7 @@ describe("TerminalSessionOptions：核对冻结身份与降级 Sheet 契约（T1
       throw new Error(`unexpected fetch: ${url} ${init?.method ?? "GET"}`);
     });
     vi.stubGlobal("fetch", fetchMock);
-    const targetKey = keyFor();
+    const targetKey = keyFor(4242);
     act(() =>
       setSessionOptionNeedsRecheck(
         SID_T13B,
@@ -3278,7 +3310,7 @@ describe("TerminalSessionOptions：核对冻结身份与降级 Sheet 契约（T1
     );
     render(
       <MessageComposer
-        session={{ id: SID_T13B, agentType: "codex", title: "真实挂载" }}
+        session={{ id: SID_T13B, agentType: "codex", pid: 4242, title: "真实挂载" }}
         showSessionOptions
       />
     );
@@ -3395,7 +3427,7 @@ describe("TerminalSessionOptions：开窗 GET 身份冻结与 Sheet 键盘契约
       throw new Error(`unexpected fetch: ${url}`);
     });
     vi.stubGlobal("fetch", fetchMock);
-    const targetKey = keyFor();
+    const targetKey = keyFor(4242);
     act(() =>
       setSessionOptionNeedsRecheck(
         SID_T13C,
@@ -3408,7 +3440,7 @@ describe("TerminalSessionOptions：开窗 GET 身份冻结与 Sheet 键盘契约
         targetKey
       )
     );
-    render(<TerminalSessionOptions session={{ id: SID_T13C, agentType: "codex" }} />);
+    render(<TerminalSessionOptions session={{ id: SID_T13C, agentType: "codex", pid: 4242 }} />);
     fireEvent.click(await screen.findByTestId("session-options-summary"));
     const sheet = await screen.findByTestId("session-options-sheet");
     const button = within(sheet).getByTestId("session-options-recheck") as HTMLButtonElement;
@@ -3439,7 +3471,7 @@ describe("TerminalSessionOptions：开窗 GET 身份冻结与 Sheet 键盘契约
         throw new Error(`unexpected fetch: ${String(input)}`);
       })
     );
-    render(<TerminalSessionOptions session={{ id: SID_T13C, agentType: "codex" }} />);
+    render(<TerminalSessionOptions session={{ id: SID_T13C, agentType: "codex", pid: 4242 }} />);
     fireEvent.click(await screen.findByTestId("session-options-summary"));
     const sheet = await screen.findByTestId("session-options-sheet");
     const focusables = Array.from(
@@ -3600,7 +3632,7 @@ describe("TerminalSessionOptions：身份切换主动失效与过期回调隔离
         throw new Error(`unexpected fetch: ${String(input)}`);
       })
     );
-    const targetKey = keyFor();
+    const targetKey = keyFor(4242);
     act(() =>
       setSessionOptionNeedsRecheck(
         SID_T13D,
@@ -3666,7 +3698,7 @@ describe("TerminalSessionOptions：身份切换主动失效与过期回调隔离
       throw new Error(`unexpected fetch: ${url}`);
     });
     vi.stubGlobal("fetch", fetchMock);
-    render(<TerminalSessionOptions session={{ id: SID_T13D, agentType: "codex" }} />);
+    render(<TerminalSessionOptions session={{ id: SID_T13D, agentType: "codex", pid: 4242 }} />);
     await screen.findByTestId("session-options-summary"); // 首读缺证 → 降级入口
     await waitFor(() => expect(gets).toBe(1));
 
@@ -3703,7 +3735,7 @@ describe("TerminalSessionOptions：身份切换主动失效与过期回调隔离
       throw new Error(`unexpected fetch: ${url}`);
     });
     vi.stubGlobal("fetch", fetchMock);
-    render(<TerminalSessionOptions session={{ id: SID_T13D, agentType: "codex" }} />);
+    render(<TerminalSessionOptions session={{ id: SID_T13D, agentType: "codex", pid: 4242 }} />);
     await waitFor(() => expect(gets).toBe(1));
 
     // 宿主晚到：发起新目标首读（view 仍为空，GET 挂起）。
@@ -3750,7 +3782,7 @@ describe("TerminalSessionOptions：身份切换主动失效与过期回调隔离
         throw new Error(`unexpected fetch: ${url}`);
       })
     );
-    render(<TerminalSessionOptions session={{ id: SID_T13D, agentType: "codex" }} />);
+    render(<TerminalSessionOptions session={{ id: SID_T13D, agentType: "codex", pid: 4242 }} />);
     await waitFor(() => expect(gets).toBe(1));
 
     await act(async () => {
@@ -3792,14 +3824,20 @@ describe("TerminalSessionOptions：身份切换主动失效与过期回调隔离
       rememberConfirmedHostId("host-t13-round7");
     });
     const { rerender } = render(
-      <TerminalSessionOptions session={{ id: SID_T13D, agentType: "codex" }} refreshSignal={0} />
+      <TerminalSessionOptions
+        session={{ id: SID_T13D, agentType: "codex", pid: 4242 }}
+        refreshSignal={0}
+      />
     );
     await waitFor(() => expect(gets).toBe(1));
 
     // 同步刷新 GET ②：同目标、较新读序，① 已被它作废；② 返回 500，view 仍空。
     await act(async () => {
       rerender(
-        <TerminalSessionOptions session={{ id: SID_T13D, agentType: "codex" }} refreshSignal={1} />
+        <TerminalSessionOptions
+          session={{ id: SID_T13D, agentType: "codex", pid: 4242 }}
+          refreshSignal={1}
+        />
       );
     });
     await waitFor(() => expect(gets).toBe(2));
@@ -3855,7 +3893,7 @@ describe("TerminalSessionOptions：身份切换主动失效与过期回调隔离
     // 另一个写 owner 在途：首读票被阻挡；首读保持挂起，view 仍为空。
     const owner = beginSessionOptionOperation(SID_T13D, TERMINAL_MODE_OPERATION_CHANNEL);
     expect(owner).not.toBeNull();
-    render(<TerminalSessionOptions session={{ id: SID_T13D, agentType: "codex" }} />);
+    render(<TerminalSessionOptions session={{ id: SID_T13D, agentType: "codex", pid: 4242 }} />);
     await waitFor(() => expect(gets).toBe(1));
     if (owner === null) throw new Error("owner 必须取得写锁");
 
@@ -3901,7 +3939,7 @@ describe("TerminalSessionOptions：身份切换主动失效与过期回调隔离
     await act(async () => {
       rememberConfirmedHostId("host-t13-round8-epoch");
     });
-    render(<TerminalSessionOptions session={{ id: SID_T13D, agentType: "codex" }} />);
+    render(<TerminalSessionOptions session={{ id: SID_T13D, agentType: "codex", pid: 4242 }} />);
     await waitFor(() => expect(gets).toBe(1));
 
     await act(async () => {
@@ -3938,7 +3976,7 @@ describe("TerminalSessionOptions：身份切换主动失效与过期回调隔离
         throw new Error(`unexpected fetch: ${String(input)}`);
       })
     );
-    const targetKey = keyFor();
+    const targetKey = keyFor(4242);
     act(() =>
       setSessionOptionNeedsRecheck(
         SID_T13D,

@@ -564,6 +564,8 @@ fn build_one_session(
         unread: false, // 未读态由 adapter 层未读池管线统一标记
         turn_termination,
         unread_turned_green_at_ms: None,
+        dsh_instance_id: None,
+        dsh_subagent: None,
     })
 }
 

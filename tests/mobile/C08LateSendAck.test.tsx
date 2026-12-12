@@ -116,6 +116,7 @@ function composerWithMessages(
     onRefreshMessages?: () => void;
     attachments?: ComponentProps<typeof MessageComposer>["attachments"];
     attachmentVersion?: number;
+    onClearSubmittedAttachments?: (ids: readonly string[]) => void;
     truncated?: boolean;
   } = {}
 ) {
@@ -125,6 +126,7 @@ function composerWithMessages(
     session: { id: "sess-1" },
     recentUserMessages,
     recentUserMessagesTruncated: options.truncated,
+    onClearSubmittedAttachments: options.onClearSubmittedAttachments,
     ...(options.onRefreshMessages ? { onRefreshMessages: options.onRefreshMessages } : {}),
     ...(options.attachments ? { attachments: options.attachments } : {}),
     ...(options.attachmentVersion !== undefined
@@ -419,14 +421,42 @@ describe("B2.4 submitted late reconciliation", () => {
     expect(screen.getByTestId("send-receipt-submitted")).toBeInTheDocument();
   });
 
-  it("晚到页截断时即使 floor 有效且同文也保留草稿", async () => {
+  it("长历史只截去头部时，完整可见的唯一新消息仍能确认", async () => {
+    installSubmittedFetch({ confirmFloorTs: 100, confirmBody: "first msg" });
+    const view = render(composerWithMessages([]));
+    const input = await screen.findByTestId("composer-input");
+    fireEvent.change(input, { target: { value: "first msg" } });
+    fireEvent.click(screen.getByTestId("composer-send"));
+    await screen.findByTestId("send-receipt-submitted");
+    view.rerender(
+      composerWithMessages(
+        [
+          { ts: 100, content: "old" },
+          { ts: 200, content: "first msg" },
+        ],
+        { truncated: true }
+      )
+    );
+    expect(await screen.findByTestId("send-receipt-delivered")).toBeInTheDocument();
+    expect(input).toHaveValue("");
+  });
+
+  it("截断尾页内候选时间戳歧义时即使 floor 有效且同文也保留草稿", async () => {
     installSubmittedFetch({ confirmFloorTs: 100, confirmBody: "first msg" });
     const view = render(composerWithMessages([]));
     const input = await screen.findByTestId("composer-input");
     fireEvent.change(input, { target: { value: "first msg" } });
     fireEvent.click(screen.getByTestId("composer-send"));
     expect(await screen.findByTestId("send-receipt-submitted")).toBeInTheDocument();
-    view.rerender(composerWithMessages([{ ts: 200, content: "first msg" }], { truncated: true }));
+    view.rerender(
+      composerWithMessages(
+        [
+          { ts: 200, content: "first msg" },
+          { ts: 200, content: "other" },
+        ],
+        { truncated: true }
+      )
+    );
     await act(async () => {});
     expect(input).toHaveValue("first msg");
     expect(screen.getByTestId("send-receipt-submitted")).toBeInTheDocument();
@@ -566,19 +596,24 @@ describe("B2.4 submitted late reconciliation", () => {
     expect(screen.getByTestId("send-receipt-delivered")).toBeInTheDocument();
   });
 
-  it("附件批次变化（正文未变）→ 不清正文", async () => {
+  it("附件批次变化（正文未变）→ 只清提交的正文和原附件", async () => {
     installSubmittedFetch();
+    const clearIds = vi.fn();
     const initialAttachments = [
       { id: "a1", name: "a.txt", isImage: false, status: "ready" as const, path: "/tmp/a" },
     ];
     const view = render(
-      composerWithMessages([], { attachments: initialAttachments, attachmentVersion: 1 })
+      composerWithMessages([], {
+        attachments: initialAttachments,
+        attachmentVersion: 1,
+        onClearSubmittedAttachments: clearIds,
+      })
     );
     const input = await screen.findByTestId("composer-input");
     fireEvent.change(input, { target: { value: "first msg" } });
     fireEvent.click(screen.getByTestId("composer-send"));
     expect(await screen.findByTestId("send-receipt-submitted")).toBeInTheDocument();
-    // 只新增附件（正文未改）→ 即使晚到消息匹配，也不得清正文
+    // 只新增附件（正文未改）→ 晚到消息匹配可清原正文，保留新增附件
     view.rerender(
       composerWithMessages([{ seq: 1, ts: 1000, content: 'first msg\n<file path="/tmp/a">' }], {
         attachments: [
@@ -586,12 +621,14 @@ describe("B2.4 submitted late reconciliation", () => {
           { id: "a2", name: "b.txt", isImage: false, status: "ready", path: "/tmp/b" },
         ],
         attachmentVersion: 2,
+        onClearSubmittedAttachments: clearIds,
       })
     );
     await act(async () => {});
-    // 消息已落地，正文与旧、新附件都不能被代清。
+    // 校验实际清理请求只含提交过的附件，父组件尚未回写前两张卡仍在。
+    expect(clearIds).toHaveBeenCalledExactlyOnceWith(["a1"]);
     expect(screen.getByTestId("send-receipt-delivered")).toBeInTheDocument();
-    expect(input).toHaveValue("first msg");
+    expect(input).toHaveValue("");
     expect(screen.getByText("a.txt")).toBeInTheDocument();
     expect(screen.getByText("b.txt")).toBeInTheDocument();
   });

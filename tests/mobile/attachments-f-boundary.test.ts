@@ -3,6 +3,7 @@ import { attachmentMime, isImageFile, MAX_ATTACHMENT_BYTES } from "@/mobile/atta
 import { uploadAttachment } from "@/mobile/api";
 
 afterEach(() => vi.unstubAllGlobals());
+const identity = { agentType: "claude", expectedHostId: "host" };
 
 describe("附件上传大小与图片身份", () => {
   it.each([-1, 0])("上限偏移 %i 字节时允许发送", async (offset) => {
@@ -16,10 +17,7 @@ describe("附件上传大小与图片身份", () => {
     vi.stubGlobal("XMLHttpRequest", MockXhr);
     const file = new File([], "file.txt");
     Object.defineProperty(file, "size", { value: MAX_ATTACHMENT_BYTES + offset });
-    void uploadAttachment("session", file, undefined, undefined, {
-      agentType: "claude",
-      expectedHostId: "host",
-    });
+    void uploadAttachment("session", file, { identity });
     expect(MAX_ATTACHMENT_BYTES).toBe(20 * 1024 * 1024);
     expect(send).toHaveBeenCalledOnce();
   });
@@ -29,7 +27,9 @@ describe("附件上传大小与图片身份", () => {
     vi.stubGlobal("XMLHttpRequest", xhr);
     const file = new File([], "file.txt");
     Object.defineProperty(file, "size", { value: MAX_ATTACHMENT_BYTES + 1 });
-    await expect(uploadAttachment("session", file)).rejects.toMatchObject({ status: 413 });
+    await expect(uploadAttachment("session", file, { identity })).rejects.toMatchObject({
+      status: 413,
+    });
     expect(xhr).not.toHaveBeenCalled();
   });
 

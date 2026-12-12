@@ -23,6 +23,20 @@
 //   与 3s 轮询仍以它驱动；单回执槽只保留最近一次发送的送达/中性/失败终态；
 // - 排队列 3s 轮询 /session-queue（unmount 清理定时器）；我方条目从队列消失
 //   （已被 flush 送达 / 他端撤回）→ 回执收敛留痕 + 行随权威列表移除；
+// - **普通队列投递结果未知（Task 7a）**：POST /session-send 或 /session-queue/jump
+//   返回 `{status:"unknown", itemId, error}` 时，按 itemId 渲染「投递结果未知，待
+//   核对」行——不是失败/排队/已送达，不提供重试，jump/edit/retract 全部禁用（动作
+//   可能已提交，任何重投都可能是双投）。没有合法 itemId（缺失/0/超安全整数）时
+//   不伪造行，只落中性 unknown 回执，但原提交仍按草稿指纹防重。
+//   后端为防裸 SID 泄露已撤回逐行 `deliveryState`：重挂后只有显式 `ready` 可操作，
+//   OpenCode/未知工具缺省或非法状态一律只读；旧 CLI 按架构师 D8 旧契约保持。
+//   本页内存登记只做即时反馈与合并兜底；轮询/旧快照缺字段/该条缺失/查询失败时
+//   一律保持未知（绝不降回可操作）；同一会话内一旦得知 unknown 即粘性只读，晚到
+//   的显式 `ready` 也不解除（当前 API 无修订号/原动作核对结果）。未知行只保留
+//   无正文待核对标记，不缓存 GET 返回的他设备正文。未知发送保留草稿（不假清），
+//   但「原样再按发送」被草稿指纹闸拦截；不同内容的独立动作**真正发出**后才解除
+//   旧锁（被审批/问答/存储检查拦截的候选草稿不解锁），不按全会话历史正文永久
+//   封禁同文；
 // - 插队/撤回失败对账（M9R P2-7）：忙时失败 / 网络异常先 fetchQueue 复核——条目
 //   仍在 pending → 恢复排队视图（刷新队位、按钮保留，可重试）；确认不在队 →
 //   中性收敛文案（gone chip，评审裁决：忙时失败的守卫方正是正在投递的 flush 循环，
@@ -74,6 +88,7 @@ import {
   useCallback,
   useEffect,
   useLayoutEffect,
+  useMemo,
   useRef,
   useState,
   useSyncExternalStore,
@@ -81,15 +96,20 @@ import {
 import { formatInvokeError } from "@/lib/invokeError";
 import i18n from "@/i18n";
 import type { ClipboardEvent as ReactClipboardEvent } from "react";
+import { hash } from "fast-sha256";
+import { DshSendReceipt, useDshSendReceipts } from "./DshSendReceipt";
 import { Plus } from "lucide-react";
 import {
   ApiError,
   currentConfirmedHostId,
+  rememberedAgentTypeFor,
+  dshReasonCopy,
   fetchApproveOptions,
   fetchChannel,
   fetchQueue,
   fetchSendInfo,
   fetchSessionQuestion,
+  isPositiveQueueItemId,
   queueJump,
   queueRetract,
   resolveSessionTargetIdentity,
@@ -138,19 +158,41 @@ import ComposerPrimaryAction, {
   type PrimaryActionResult,
 } from "./ComposerPrimaryAction";
 import type { SessionStatus } from "@/types/session";
-import { untrackedSendScope } from "./workspace-state";
+import {
+  untrackedSendScope,
+  createTerminalReceipts,
+  type PendingSubmittedDraft,
+} from "./workspace-state";
 import type {
   PersistentSuccessorIdentity,
   WorkspacePendingSend,
   WorkspaceSendBinding,
   WorkspaceSendOutcome,
 } from "./workspace-state";
+// 任务 9：OpenCode 原生交互区（原生路由下**取代**整条旧终端写链）
+import OpenCodeNativePanel, { type NativeDeclineInfo } from "./OpenCodeNativePanel";
+import type { NativeProcessFold } from "./message-fold";
+// 评审 R-2：显式「重新进入原生交互」（退回旧路径后不得被刷新自动撤销）
+import {
+  enterOpenCodeNative,
+  newOpenCodeCreateRequestId,
+  readOpenCodeReselectReceipt,
+  OPENCODE_RESELECT_POST_TIMEOUT_MS,
+  fetchOpenCodeView,
+  isOwnershipRefusalCode,
+  nativeErrorKey,
+  OC_RESPONSE_INVALID_MARKER,
+  previewOpenCodeCandidate,
+  type PublicNativeView,
+} from "./opencodeNativeApi";
 
 export interface ComposerDraftRequest {
   sessionId: string;
   actionId: string;
   text: string;
 }
+
+import type { DshTurnControl } from "./useDshTurnControl";
 
 interface MessageComposerProps {
   expectedHostId?: string;
@@ -186,6 +228,10 @@ interface MessageComposerProps {
   workspaceSendBinding?: WorkspaceSendBinding;
   /** 上报正文或附件草稿是否存在，供 CodexQueuePanel 在撤回取回前保护现场。 */
   onDraftPresenceChange?: (hasDraft: boolean) => void;
+  conversationTarget?: HTMLElement | null;
+  onNativeSnapshot?: (view: PublicNativeView) => void;
+  showConversation?: boolean;
+  nativeProcessFold?: NativeProcessFold;
   /** 发送回执触发的队列刷新信号（2026-10-20 复审 P2）：本地队列可见性不依赖
    *  Desktop 必须产生新帧——queued / desktop_ipc 回执都会让队列视图变化。 */
   onQueueChanged?: () => void;
@@ -207,6 +253,8 @@ interface MessageComposerProps {
     id: string;
     /** T08：会话选项 Sheet 的工具/会话归属展示（缺省按 /session-mode 的 tool 回退） */
     agentType?: string;
+    dshInstanceId?: string;
+    windowIdentity?: string;
     /** 进程形态（CLI / APP）：只用于「Claude 终端来源」的主位分流——App 形态
      *  永不走终端降级分支（其停止由 turnControl 真值表负责）。缺省 undefined
      *  = 未知，按非 App 处理（与 SessionDetail 传完整 Session 时一致）。 */
@@ -249,6 +297,11 @@ interface MessageComposerProps {
    *  stopping 期间多入口互斥，不会各发一次打断）。未提供 = 非 Codex App 会话，
    *  无停止面（行为与既有版本完全一致）。 */
   turnControl?: CodexTurnControl;
+  /** 任务 9：交互路由上报（send-info 的 `interactionRoute`，null = 旧流程）——
+   *  SessionDetail 据此卸下旧写控件（QuestionCard / ApproveCard / ModeBar），
+   *  路由的真实来源仍是服务端，本回调只是把已读到的事实同步给同页。 */
+  onInteractionRoute?: (route: "opencode_native" | "legacy" | null) => void;
+  dshTurnControl?: DshTurnControl;
 }
 
 /** 待发附件条目（组件内态）：status=uploading → ready/failed；
@@ -315,6 +368,13 @@ type Receipt =
       seen: boolean;
     }
   | {
+      /** Task 7a：普通队列投递结果未知但**没有可定位的条目身份**（itemId 缺失/
+       *  非正整数）。中性 chip 如实呈现「待核对」，无重试语义；正常路径的未知
+       *  按 itemId 落队列行（见 queueUnknown 行渲染），不走本回执。 */
+      kind: "unknown";
+      message: string;
+    }
+  | {
       /** 丁T3 接入②：**被分流拦截**（终端卡片在场，本轮未发送）。与 failed 分列
        *  的理由：拦截不是失败——没有任何注入尝试、没有「可重试」语义（重按发送
        *  在同一形态下仍会被拦），文案是**指路**（去卡片按钮 / 去卡片输入框）。
@@ -375,8 +435,51 @@ type Receipt =
     }
   | null;
 
+/** 未知投递的草稿指纹（正文 + ready 附件路径）：仅用于识别「原样再按发送」的
+ *  重复风险。正文或附件任一变化即视为新的用户动作——不阻塞真正的新操作。 */
+function queueSendFingerprint(body: string, attachmentPaths: string[]): string {
+  return `${body}\u0000${[...attachmentPaths].sort().join("\u0000")}`;
+}
+
 /** 排队列 3s 轮询间隔（毫秒）：有排队项时刷新队位（与看板轮询同量级） */
 const QUEUE_POLL_MS = 3000;
+
+/** 旧 CLI 队列契约白名单（架构师 D8 裁决）：这些工具的 `/session-queue` 在
+ *  后端未提供逐行 `deliveryState` 时仍按历史契约可操作。OpenCode（原生路由）与
+ *  未知工具**不得**猜 ready——缺省/非法状态一律只读未知。后端为避免裸 SID 泄露
+ *  已撤回 `deliveryState`，可信范围接口就绪前，严格工具的重挂只能保守展示。 */
+const LEGACY_QUEUE_CONTRACT_TOOLS = new Set([
+  "claude",
+  "codex",
+  "dsh",
+  "openclaw",
+  "kimi",
+  "zcode",
+]);
+
+function hasLegacyQueueContract(agentType: string | undefined): boolean {
+  return agentType !== undefined && LEGACY_QUEUE_CONTRACT_TOOLS.has(agentType);
+}
+
+/** 逐行投递态归一：显式 ready/unknown 直接采信；缺省/非法值只在旧 CLI 契约下
+ *  按 D8 视为 ready，其余（OpenCode/未知工具）保守为 unknown。 */
+function queueDeliveryState(item: QueueItemView, legacyContract: boolean): "ready" | "unknown" {
+  if (item.deliveryState === "unknown") return "unknown";
+  if (item.deliveryState === "ready") return "ready";
+  return legacyContract ? "ready" : "unknown";
+}
+
+/** 未知行的最小标记：**不缓存正文**（GET 按裸 SID 仍可能返回他设备条目，
+ *  设备授权缺口在后端修复前不在客户端复制正文），只保留可定位 id 与只读态。 */
+function bodylessUnknownMarker(item: Pick<QueueItemView, "id">): QueueItemView {
+  return {
+    id: item.id,
+    content: "",
+    enqueuedAt: 0,
+    position: 0,
+    deliveryState: "unknown",
+  };
+}
 
 /** S3 前台统一预算的前台面（30 秒）：前端本地单调计时——从点击发送起算，到期
  *  强制结束转圈（不依赖服务端时钟同步）；此后按服务端动作 stage/核对结果呈现
@@ -438,22 +541,6 @@ export function withAmbiguousBodies(
     overflowed = true;
   }
   return { bodies: changed ? next : current, overflow: overflowed };
-}
-
-/** B2.4 待核对提交（修复轮 4：只保留可证明值）：
- *  - `submissionId` / `draftVersion` / `attachmentIds` 同前；
- *  - `confirmFloorTs`：后端证明的发送边界（严格页未截断、无更早 user 被裁）。
- *    `null` = 不可证明 → 永不清稿；
- *  - `confirmBody`：本次**实际注入体**（签名开关已在入队时冻结）。晚到匹配只做
- *    `message.content === confirmBody` 全等；前端不剥任何尾签、不做归一化。 */
-interface PendingSubmittedDraft {
-  submissionId: number;
-  draftVersion: number;
-  /** 附件批次版本（修复轮 5）：晚到清稿必须正文与附件都未变。 */
-  attachmentVersion: number;
-  confirmFloorTs: number | null;
-  confirmBody: string | null;
-  attachmentIds: readonly string[];
 }
 
 /** 晚到匹配（修复轮 4）：必须同时满足
@@ -562,7 +649,7 @@ const QUESTION_REDIRECT_RECEIPT = "mobile.composer.questionRedirect";
  *  签名/附件正则与剥离占位逻辑单源于 ./messagePreview（P4 抽出，队列面板行预览
  *  共用同一份正则，两处口径不得漂移）。 */
 function queueItemNeedsReview(item: QueueItemView): boolean {
-  const state = item.state ?? "pending";
+  const state = item.deliveryState === "unknown" ? "unknown" : (item.state ?? "pending");
   return state === "reserved" || state === "unknown" || item.reason === "sent_persist_failed";
 }
 
@@ -664,6 +751,21 @@ function jumpUnavailableCopy(reason: string): string {
 function isSessionRunning(status: SessionStatus | undefined): boolean {
   return status === "processing" || status === "thinking" || status === "compacting";
 }
+/** T3：不可发送原因的可读文案——DSH 机器码走 `errors.*` 双语词表
+ *  （dshReasonCopy，每码一句准确原因），其余回落服务端 reason / 通用文案。 */
+function sendDisabledCopy(info: SendInfo): string {
+  const mapped = info.reasonCode ? dshReasonCopy(info.reasonCode) : null;
+  return mapped ?? info.reason ?? i18n.t("mobile.composer.sendDisabledFallback");
+}
+
+/** T3：DSH 发送失败的回执文案——已知 DSH 码给按码映射的可操作文案（词表外
+ *  原样显示机器码，不猜）；DSH_ACTION_WRITE_GATED 保留既有专属文案。 */
+function dshSendFailureCopy(dshCode: string): string {
+  if (dshCode === "DSH_ACTION_WRITE_GATED") {
+    return i18n.t("mobile.composer.dshWriteGated");
+  }
+  return dshReasonCopy(dshCode) ?? dshCode;
+}
 
 /** 行按 id upsert（乐观插入/更新共用的收敛入口）：命中替换、未命中尾部追加——
  *  发送入队的即时反馈与复核保守恢复都经它把行放回列表，3s 轮询随后以服务端
@@ -694,6 +796,70 @@ function isConfirmedSuccess(res: SendResult): boolean {
       return false;
   }
 }
+/** 原生路由「退回旧输入区」的事实（每个会话只记一次；换会话即失效）。 */
+interface RouteFallback {
+  sessionId: string;
+  kind: "declined" | "returned";
+  code: string | null;
+  reason: string | null;
+  /** 仅 `returned` 有意义：本次显式 force 作废的动作条数。 */
+  abandoned: number;
+}
+
+/** 上报给同页的**有效**路由（评审 Blocker 1）：本会话已退回旧输入区时一律报 `legacy`
+ *  ——否则同页会按「候选/已归原生」继续卸下旧写控件，而输入区已经回到旧路径。 */
+function effectiveRouteFor(
+  sessionId: string,
+  fallback: RouteFallback | null,
+  route: "opencode_native" | "legacy" | null | undefined
+): "opencode_native" | "legacy" | null {
+  if (fallback !== null && fallback.sessionId === sessionId) return "legacy";
+  return route ?? null;
+}
+
+/** 退回提示文案（一次；受控码走本地化句，后端 reason 只做兜底）。 */
+function fallbackNotice(f: RouteFallback | null): string | null {
+  if (f === null) return null;
+  if (f.kind === "returned") {
+    return f.abandoned > 0
+      ? i18n.t("mobile.openCodeNative.route.abandonedNotice", { n: f.abandoned })
+      : i18n.t("mobile.openCodeNative.route.returnedNotice");
+  }
+  // 评审 R-2：`returned_to_legacy` = 该会话已被（本端或另一台设备）显式交回。
+  // 这不是「不可用」，而是「用户退回过」——必须如实说，并按退回态给出重入口。
+  if (f.code === "returned_to_legacy") {
+    return i18n.t("mobile.openCodeNative.route.declinedReturned");
+  }
+  // B1 同实例归属未证：不能复用“发送、答题、审批与队列派发已暂停”的原生面板文案——
+  // 本提示出现在**旧输入区已恢复**的分支，旧通道按既有规则仍可能可发送。
+  // 只说明「原生写入被暂停」，并保留「已回到旧输入区」的上下文。
+  if (f.code === "OC_INSTANCE_OWNERSHIP_UNVERIFIED") {
+    return i18n.t("mobile.openCodeNative.route.declinedNotice", {
+      reason: i18n.t("mobile.openCodeNative.route.declinedOwnership"),
+    });
+  }
+  // H05 小补丁④：其余归属未证族码（`OC_GATE_*` / `OC_INSTANCE_AMBIGUOUS` /
+  // `OC_DESKTOP_BINDING_REQUIRED`）经 opencodeNativeApi 的 nativeErrorKey 单点
+  // 映射出门码专属短语——同一阻断只解释一处，不落「不可用」通用句、机器串不上屏
+  // （与上方 OC_INSTANCE 分支同一呈现槽：declinedNotice 模板 + 本地化 reason）。
+  if (isOwnershipRefusalCode(f.code)) {
+    const mapped = nativeErrorKey(f.code);
+    if (mapped !== null) {
+      return i18n.t("mobile.openCodeNative.route.declinedNotice", { reason: i18n.t(mapped) });
+    }
+  }
+  const reason =
+    f.code === "legacy_pending"
+      ? i18n.t("mobile.openCodeNative.route.declinedPending")
+      : (f.reason ?? i18n.t("mobile.openCodeNative.route.declinedUnavailable"));
+  return i18n.t("mobile.openCodeNative.route.declinedNotice", { reason });
+}
+
+function digestDshSend(value: string): string {
+  return Array.from(hash(new TextEncoder().encode(value)), (byte) =>
+    byte.toString(16).padStart(2, "0")
+  ).join("");
+}
 
 export default function MessageComposer({
   session,
@@ -702,11 +868,17 @@ export default function MessageComposer({
   onRefreshMessages,
   expectedHostId,
   onQueueChanged,
+  conversationTarget,
+  onNativeSnapshot,
+  showConversation,
+  nativeProcessFold,
   onSendGate,
   onAttentionChange,
+  onInteractionRoute,
   refreshSendInfoSignal = 0,
   disableTerminalProbes = false,
   turnControl,
+  dshTurnControl,
   editDraft,
   onEditDraftConsumed,
   draftText,
@@ -728,12 +900,143 @@ export default function MessageComposer({
   onSessionOptionsNoticeChange,
   sessionOptionsSyncSignal = 0,
 }: MessageComposerProps) {
-  // 可用性：sendInfo=null 且未就绪 → 不渲染（加载中 / 拉取失败 / 403）
+  // OpenCode 策略未知时保留原生入口，旧工具等待 send-info。
+  const tool =
+    session.agentType ??
+    rememberedAgentTypeFor(expectedHostId ?? currentConfirmedHostId(), session.id);
   const [sendInfo, setSendInfo] = useState<SendInfo | null>(null);
+  const [sendInfoScope, setSendInfoScope] = useState<string | null>(null);
+  const currentSendInfoScope = JSON.stringify([
+    session.id,
+    session.agentType ?? null,
+    session.dshInstanceId,
+    session.windowIdentity,
+  ]);
+  /** 完整目标身份（工具 + SID + 实例/窗口）：同 SID 跨工具/跨实例必须整体区分。
+   *  身份变化在布局阶段（DOM 提交后、浏览器事件/微任务之前）**同步**推进代际；
+   *  所有异步回写与 finally 收尾先校验自己发起时的代际，旧目标的迟到响应不得
+   *  污染或清理新目标。 */
+  const targetIdentity = JSON.stringify([
+    expectedHostId,
+    session.id,
+    session.agentType ?? null,
+    session.dshInstanceId ?? null,
+    session.windowIdentity ?? null,
+  ]);
+  /** 代际的权威值：身份切换时在布局阶段前移，异步闭包/事件入口只读它做归属校验。 */
+  const targetGenerationRef = useRef(0);
   const [infoReady, setInfoReady] = useState(false);
+  const [localSendInfoTick, setLocalSendInfoTick] = useState(0);
+  const sendInfoRequestRef = useRef(0);
+  const seenSendInfoSignalsRef = useRef({
+    external: refreshSendInfoSignal,
+    local: 0,
+    route: 0,
+    sessionId: session.id,
+    instanceId: session.dshInstanceId,
+    windowIdentity: session.windowIdentity,
+  });
   const [localText, setLocalText] = useState("");
   const text = draftText ?? localText;
   const setText = onDraftTextChange ?? setLocalText;
+  /** 仅未退役且明确授权的 Windows 保留旧链；缺字段不能作为授权。 */
+  const routing = sendInfo?.openCodeRouting;
+  const windowsReadOnly = routing?.platform === "windows" && routing.connection === "read_only";
+  const nativeOnly =
+    session.agentType === "opencode" &&
+    (session.windowIdentity !== undefined ||
+      !(routing?.platform === "windows" && routing.policy === "legacy_compatible"));
+
+  /** 原生面板「交回旧路径」成功后的 send-info 重拉信号（路由以服务端为准） */
+  const [routeReloadTick, setRouteReloadTick] = useState(0);
+  /** 原生面板「退回旧输入区」的事实（每个会话只记一次）：
+   *  - `declined`：候选被拒（旧队列未清等）或不可恢复错误 → 立刻恢复旧输入区 + 原因；
+   *  - `returned`：用户显式交回成功（`abandoned` = 本次作废条数，0 = 普通交回）。 */
+  const [routeFallback, setRouteFallback] = useState<RouteFallback | null>(null);
+  /** 「重新进入原生交互」的在途/失败态（成功则重拉 send-info，路由以服务端为准） */
+  const [reentry, setReentry] = useState<"idle" | "pending" | "failed" | "unconfirmed">("idle");
+  const [reentryBinding, setReentryBinding] = useState<{
+    /** 完整目标身份（SID+工具+实例/窗口）：同 SID 换实例/窗口后旧绑定不得沿用 */
+    targetIdentity: string;
+    token: string;
+    routeVersion: number;
+  } | null>(null);
+  const reentryRequestRef = useRef<{
+    requestId: string;
+    bindingToken: string;
+    windowIdentity?: string;
+  } | null>(null);
+  const reentryBusyRef = useRef(false);
+  const reentryEpochRef = useRef(0);
+  // 布局阶段推进重入代际：目标切换的提交一完成就隔离旧目标在途回执（早于
+  // 被动 effect 与 Promise 微任务），同 SID 换实例/窗口同样适用。
+  useLayoutEffect(() => {
+    reentryEpochRef.current += 1;
+    reentryBusyRef.current = false;
+    reentryRequestRef.current = null;
+    // 目标切换（含同 SID 换实例/窗口）：旧目标在途重入的迟到回执已被 epoch 隔离；
+    // 展示态也必须复位，否则新目标的按钮被上一目标的 pending 卡死、提示跨目标遗留。
+    setReentry("idle");
+    return () => {
+      reentryEpochRef.current += 1;
+    };
+  }, [targetIdentity]);
+  const fallenBack = routeFallback !== null && routeFallback.sessionId === session.id;
+  const useLegacyRoute =
+    !nativeOnly &&
+    !windowsReadOnly &&
+    routing?.legacyAllowed === true &&
+    !routing.nativeOwned &&
+    (sendInfo?.interactionRoute !== "opencode_native" || fallenBack);
+  const uiRoute =
+    session.agentType === "opencode"
+      ? useLegacyRoute
+        ? "legacy"
+        : "opencode_native"
+      : effectiveRouteFor(session.id, routeFallback, sendInfo?.interactionRoute);
+  const nativeRoute = uiRoute === "opencode_native";
+  const routeReturned = sendInfo?.routeState === "draining" && !nativeRoute;
+  const nativeCandidate = nativeRoute && sendInfo?.interactionRouteCandidate === true;
+  useEffect(() => {
+    onInteractionRoute?.(uiRoute);
+  }, [uiRoute, onInteractionRoute]);
+  // 策略事件仅失效并重读；断流和迟到结果不得放行旧链。
+  const routingGeneration = useRef(0);
+  useEffect(() => {
+    if (session.agentType !== "opencode") return;
+    let events: EventSource;
+    const invalidate = () => {
+      routingGeneration.current += 1;
+      setSendInfo(null);
+      setInfoReady(false);
+      setRouteFallback(null);
+    };
+    try {
+      events = new EventSource("/m/api/v1/opencode/policy/events");
+    } catch {
+      return;
+    }
+    events.addEventListener("policy", () => {
+      invalidate();
+      setRouteReloadTick((t) => t + 1);
+    });
+    events.onerror = invalidate;
+    return () => events.close();
+  }, [session.id, session.agentType]);
+  /** 换会话：退回事实必须失效（它属于上一个会话） */
+  useEffect(() => {
+    setRouteFallback(null);
+  }, [session.id]);
+  /** 该会话**是否可能**走原生路由：只有 OpenCode 会话会被原生接口服务（后端
+   *  `not_opencode` 400）。判据只用工具名，不做任何路由猜测——它只用来决定
+   *  「旧的队列/卡片探针要不要等到 send-info 回来再发」：
+   *  - 不可能是原生（其他工具 / 调用方没给 agentType）→ 与历史行为完全一致（挂载即探）；
+   *  - 可能是原生 → 路由未判定前一律不探，避免在原生会话上打无意义的旧链路请求（F6）。 */
+  const couldBeNative = session.agentType === "opencode";
+  /** 旧链路的等待条件（派生布尔量）：只有「可能是原生的会话且路由还没判定」才等。
+   *  用布尔量而不是 `infoReady` 本身做依赖——否则非 OpenCode 会话也会在 send-info
+   *  到达时让 effect 重跑一次（挂载期队列请求会变成两次）。 */
+  const waitForRoute = couldBeNative && !infoReady;
   /** 输入框 ref：「修改」确认出队后把正文放回输入框时聚焦（移动端直接可改） */
   const inputRef = useRef<HTMLTextAreaElement>(null);
   /** 在途上传的中断器（id → controller）：上传中移除 chip 时中断传输（XHR abort） */
@@ -808,23 +1111,28 @@ export default function MessageComposer({
   /** F03：会话是否运行中（仅此判定决定插队前是否弹打断确认） */
   const sessionRunning = isSessionRunning(session.status);
   const [receipt, setReceipt] = useState<Receipt>(null);
-  /** B2.4（修复轮 4 Important 4）：未决提交 + 同文歧义集合**单一原子状态**。
-   *  所有更新走函数式 setState，回执/清稿不得用闭包旧快照复活已结算记录。 */
-  const [pendingState, setPendingState] = useState<{
-    items: PendingSubmittedDraft[];
-    ambiguous: ReadonlySet<string>;
-    ambiguousOverflow: boolean;
-  }>({ items: [], ambiguous: new Set(), ambiguousOverflow: false });
-  const pendingSubmissions = pendingState.items;
-  const ambiguousBodies = pendingState.ambiguous;
-  /** B2.4（Important 4）：提交身份计数器——每次提交一个独立 submissionId，
-   *  回执/晚到对账都按它归属（旧记录不得收敛新提交的横幅）。 */
-  const submissionIdRef = useRef(0);
   const pairingEpoch = useSyncExternalStore(
     subscribePairingEpoch,
     currentPairingEpoch,
     currentPairingEpoch
   );
+  // 普通终端回执与工作区同寿命；独立调用方仅持有当前目标的一份内存记录。
+  const receipts = useMemo(
+    () =>
+      workspaceSendBinding?.terminalReceipts?.(targetIdentity, pairingEpoch) ??
+      createTerminalReceipts(),
+    [workspaceSendBinding, targetIdentity, pairingEpoch]
+  );
+  const terminal = useSyncExternalStore(receipts.subscribe, receipts.snapshot, receipts.snapshot);
+  const pendingState = terminal.pending;
+  const setPendingState = receipts.updatePending;
+  const pendingSubmissions = pendingState.items;
+  const ambiguousBodies = pendingState.ambiguous;
+  const draftFingerprint = queueSendFingerprint(
+    text,
+    attachments.filter((a) => a.status === "ready" && a.path).map((a) => a.path!)
+  );
+  const unknownSameDraft = terminal.unknown === draftFingerprint;
   const scope = untrackedSendScope(attachments);
   const [localScope] = useState(() => ({
     unknown: null as { pairingEpoch: number; sessionId: string; requestId: string } | null,
@@ -840,6 +1148,19 @@ export default function MessageComposer({
       return current;
     });
   }, [untrackedSend, session.id, pairingEpoch]);
+  const dshReceipts = useDshSendReceipts(
+    session.id,
+    session.dshInstanceId,
+    sendInfo?.dshRetryScope
+  );
+  const {
+    arm: armDshReceipt,
+    record: recordDshReceipt,
+    discardArmed: discardDshArm,
+    findRetry: findDshRetry,
+    releaseSettled: releaseSettledDsh,
+  } = dshReceipts;
+  const dshSendingRef = useRef(false);
   /** **本次用户动作的 actionId**（Codex APP 原生发送的账本锚）。
    *
    *  一次用户动作生成一次：用 ref 而非 state——双击在同一渲染帧内会两次进入
@@ -1089,6 +1410,33 @@ export default function MessageComposer({
     [onClearSubmittedAttachments, setAttachments]
   );
 
+  useLayoutEffect(() => {
+    setReceipt((current) =>
+      current?.kind === "submitted" || current?.kind === "unknown" ? null : current
+    );
+  }, [receipts]);
+
+  // 重新进入原工作区时恢复当前稿的待核对提示，不能覆盖后来产生的回执。
+  useEffect(() => {
+    const pending = pendingSubmissions.find(
+      (item) =>
+        item.draftVersion === (draftVersion ?? renderDraftVersion) &&
+        item.fingerprint === draftFingerprint
+    );
+    setReceipt((current) => {
+      if (current !== null) return current;
+      if (pending)
+        return {
+          kind: "submitted",
+          submissionId: pending.submissionId,
+          releaseWarning: pending.releaseWarning,
+        };
+      if (unknownSameDraft)
+        return { kind: "unknown", message: "mobile.composer.queueUnknownResendBlocked" };
+      return null;
+    });
+  }, [pendingSubmissions, draftVersion, renderDraftVersion, draftFingerprint, unknownSameDraft]);
+
   /** **B2.4 晚到对账（修复轮 4：按正文逐条判定，可证明值才动作）**：
    *  - 编辑消退：只隐藏「属于已编辑草稿」的可见横幅；未决记录保留；
    *  - 每个正文独立成组：`ts > confirmFloorTs` 且 `content === confirmBody` 的唯一
@@ -1180,11 +1528,8 @@ export default function MessageComposer({
           ? { kind: "delivered" }
           : current
       );
-      if (
-        currentVersion === pending.draftVersion &&
-        attachmentVersion === pending.attachmentVersion
-      ) {
-        // 正文与附件批次都未变 = 草稿仍是本次提交的那一份
+      if (currentVersion === pending.draftVersion) {
+        // 正文版本匹配才清稿；附件按提交时的 ID 清理，不动之后新增的附件。
         clearSubmittedDraftText(pending.draftVersion);
         clearSubmittedAttachments(pending.attachmentIds);
       }
@@ -1194,6 +1539,8 @@ export default function MessageComposer({
     recentUserMessagesTruncated,
     pendingSubmissions,
     ambiguousBodies,
+    pendingState.ambiguousOverflow,
+    setPendingState,
     draftVersion,
     renderDraftVersion,
     attachmentVersion,
@@ -1236,6 +1583,7 @@ export default function MessageComposer({
       if (!onEditDraftConsumed) setPendingEdits((current) => [...current, editDraft]);
     } else {
       draftVersionRef.current += 1;
+
       setText(editDraft.text);
       onEditDraftConsumed?.(editDraft.actionId);
       inputRef.current?.focus();
@@ -1280,6 +1628,112 @@ export default function MessageComposer({
       setRecallConfirmItem(null);
     }
   }, [queueItems, jumpConfirmItem, recallConfirmItem]);
+  /** 本会话已知「投递结果未知」条目（id → **无正文**待核对标记）。**仅本页内存
+   *  乐观认知，不是跨刷新的持久证据**：后端为防裸 SID 泄露已撤回 `deliveryState`，
+   *  可信范围接口就绪前不能在重挂后假装恢复可操作。同一会话内一旦得知某条
+   *  unknown 就保持只读——旧并发快照/晚到的显式 ready 不得解除（当前 API 没有
+   *  修订号/原动作核对结果，无法证明 ready 快照晚于 unknown）；快照缺该字段、
+   *  该条缺失或查询失败时同样保持 unknown，绝不降回可操作。 */
+  const unknownQueueRef = useRef(new Map<number, QueueItemView>());
+  /** 「修改」确认出队后回填到输入框的队列条 {itemId, text}：若后续对账快照把
+   *  该条判为 unknown，且输入框仍是这份**未改动**的回填正文，立即清空——
+   *  unknown 原条目可能已投出，保留这份正文再发送会造成双投。用户已编辑出的
+   *  新稿不代清（不同内容 = 新的独立动作，由草稿指纹闸另行判断）。 */
+  const restoredEditRef = useRef<{ itemId: number; text: string } | null>(null);
+  /** 完整目标身份切换时的 UI 现场复位（代际已在渲染期同步推进）。旧闭包的迟到
+   *  回执由代际校验丢弃；这里只保证新目标从干净状态开始，且旧 finally 不会清理
+   *  新目标的状态。 */
+  const resetTargetRef = useRef(targetIdentity);
+  const [activeTargetIdentity, setActiveTargetIdentity] = useState(targetIdentity);
+  useLayoutEffect(() => {
+    if (resetTargetRef.current === targetIdentity) return;
+    resetTargetRef.current = targetIdentity;
+    setActiveTargetIdentity(targetIdentity);
+    codexActionIdRef.current = null;
+    codexActionPayloadRef.current = null;
+    codexRecoveryOwnerRef.current = null;
+    retriedFromRef.current = null;
+    // 同步推进代际（布局阶段，早于浏览器事件与微任务）；所有异步闭包在发起时
+    // 捕获该值、回写前比对权威 ref。UI 复位与代际前移同点完成。
+    targetGenerationRef.current += 1;
+    sendEpochRef.current += 1;
+    dshSendingRef.current = false;
+    if (deadlineTimerRef.current !== null) {
+      clearTimeout(deadlineTimerRef.current.timer);
+      deadlineTimerRef.current = null;
+    }
+    setSending(false);
+    setBusy(false);
+    setReceipt(null);
+    setQueueItems([]);
+    unknownQueueRef.current.clear();
+    restoredEditRef.current = null;
+    queueMutatedAtRef.current = 0;
+    // 旧目标的在途附件上传：中断传输并清空 chip——旧会话的落盘路径/进度/完成
+    // 回调不得写入新目标的附件区（异步回写另有代际校验，这里是同步止血）。
+    for (const ctrl of uploadCtrlsRef.current.values()) ctrl.abort();
+    uploadCtrlsRef.current.clear();
+    uploadFirstSampleRef.current.clear();
+    setLocalAttachments([]);
+    setNoCwd(false);
+    setRouteFallback(null);
+    setSendInfo(null);
+    setInfoReady(false);
+  }, [targetIdentity]);
+  /** 队列快照合并（Task 7a 单点）——服务端逐行 `deliveryState` 与本地未知登记
+   *  的保守合并：
+   *  1. 显式 `unknown` 或（严格工具下）缺失/非法状态 → 只读未知；正文不落地，
+   *     仅保留无正文待核对标记（GET 裸 SID 设备授权缺口不在客户端复制正文）；
+   *  2. 本地已知未知 **永远保持只读**（同一会话内不因显式 ready/旧快照/缺字段
+   *     解除——当前 API 无修订号可证明快照更新）；
+   *  3. 快照缺该条 → 保留本地未知标记（空快照不是「已离队/已送达」证据）；
+   *  4. 其余条目按服务端快照展示。缺省/非法 `deliveryState` 只在旧 CLI 契约
+   *     （D8）下按 ready 兼容；OpenCode/未知工具一律不猜 ready。
+   *  注意：GET /session-queue 当前按裸 SID 返回多设备队列，尚未做原设备授权与
+   *  一致快照；本函数不把 deliveryState 的存在当作授权证明，仅用它禁止重投。 */
+  const mergeQueueSnapshot = useCallback(
+    (snapshot: QueueItemView[]): QueueItemView[] => {
+      const legacyContract = hasLegacyQueueContract(tool);
+      const next: QueueItemView[] = [];
+      const seen = new Set<number>();
+      for (const item of snapshot) {
+        // 队列主键必须是正安全整数；畸形容器不落卡（也不能冒认其它条目）
+        if (!isPositiveQueueItemId(item.id)) continue;
+        seen.add(item.id);
+        if (queueDeliveryState(item, legacyContract) === "unknown") {
+          const marker = bodylessUnknownMarker(item);
+          unknownQueueRef.current.set(item.id, marker);
+          next.push(marker);
+          continue;
+        }
+        const localUnknown = unknownQueueRef.current.get(item.id);
+        if (localUnknown) {
+          // 本会话已知未知：即使本次快照显式 ready 也保持只读（晚到旧快照防御）；
+          // 只保留本地无正文标记，不把服务端正文再拉进内存
+          next.push({ ...localUnknown, deliveryState: "unknown" });
+          continue;
+        }
+        next.push(item);
+      }
+      // 快照缺失的本地未知行：保守保留（查询成功但为空 ≠ 已结算证据；查询失败
+      // 走 catch 分支，同样不清）
+      for (const [id, item] of unknownQueueRef.current) {
+        if (!seen.has(id)) next.push({ ...item, deliveryState: "unknown" });
+      }
+      return next;
+    },
+    [tool]
+  );
+  /** 把一条队列项原子落为「未知」：登记无正文标记、前移认知时刻（作废旧在途
+   *  快照）、更新行并清掉可重试/已送达回执槽。非法 id 零副作用。 */
+  const markQueueItemUnknown = useCallback((item: QueueItemView) => {
+    if (!isPositiveQueueItemId(item.id)) return;
+    const marker = bodylessUnknownMarker(item);
+    unknownQueueRef.current.set(item.id, marker);
+    queueMutatedAtRef.current = Date.now();
+    setQueueItems((prev) => upsertQueueItem(prev, marker));
+    setReceipt(null);
+  }, []);
   /** codexQueued 回执最近一次设置/更换的时刻（2026-10-22 复审 Important-1，与
    *  queueMutatedAtRef 同款 I1 时序防御）：忙线程连发时新 receipt 以新 actionId
    *  原子换入，此前发起的 /codex/queue tick 快照必不含新锚——若放行会把「刚入队」
@@ -1293,6 +1747,22 @@ export default function MessageComposer({
    *  分钟级）。队列存储不携带该标志（后端仅影响入队决策，flush 循环对
    *  queueOnly 项与普通队列项同权） */
   const [queueOnlyNext, setQueueOnlyNext] = useState(false);
+  /** 对账/轮询快照把「修改」回填行判为 unknown：输入框若仍是那份**未改动**的
+   *  回填正文，立即清空——unknown 的原条目可能已投出，保留正文会诱导重发双投。
+   *  用户已编辑出的新稿不代清（不同内容 = 新的独立动作，由草稿指纹闸另行判断）。
+   *  本 effect 只看当前渲染的 queueItems/text，不做异步回写，故不需要代际。 */
+  useEffect(() => {
+    const restored = restoredEditRef.current;
+    if (restored === null) return;
+    const item = queueItems.find((row) => row.id === restored.itemId);
+    if (item === undefined || item.deliveryState !== "unknown") return;
+    restoredEditRef.current = null;
+    if (text !== restored.text) return;
+    // 回填正文被撤下：这次「修改再发」的入队意图也一并作废，避免用户随后
+    // 手打的新草稿被 queueOnly 标志强制入队。
+    setQueueOnlyNext(false);
+    clearSubmittedDraftText(draftVersion ?? draftVersionRef.current);
+  }, [queueItems, text, draftVersion, clearSubmittedDraftText]);
   /** 终端卡片在场态（丁T3 接入②）：挂载/换会话拉一次 + **发送时刻复探**（快照会
    *  陈旧——对话框可能在挂载之后才出现，而复探是发送前的最后一道前端闸）。
    *  探针失败 = 不在场（能力缺失不阻断，与后端同裁决；见文件头注释）。 */
@@ -1319,7 +1789,8 @@ export default function MessageComposer({
   const probeCardPresence = useCallback(
     async (strict = false): Promise<TerminalCardPresence> => {
       // H12：App 形态 = 投影/原生端点唯一来源，**零终端探针**（含发送前复探）。
-      if (disableTerminalProbes) return "none";
+      if (disableTerminalProbes || session.agentType === "dsh" || session.agentType === "opencode")
+        return "none";
       const [approve, question] = await Promise.all([
         fetchApproveOptions(session.id).catch((error) => {
           if (strict) throw error;
@@ -1343,7 +1814,7 @@ export default function MessageComposer({
         !q[0].multiSelect;
       return canFreeText ? "questionFreeText" : "questionBlocked";
     },
-    [session.id, disableTerminalProbes]
+    [session.id, session.agentType, disableTerminalProbes]
   );
 
   // 挂载拉取一次输入区可用性；任何失败静默保持隐藏
@@ -1352,12 +1823,12 @@ export default function MessageComposer({
   const sendInfoAppliedRef = useRef(0);
   const sendInfoInvalidEpochRef = useRef<number | null>(null);
   const sendInfoLifecycleRef = useRef(0);
-  useEffect(() => {
+  useLayoutEffect(() => {
     const lifecycle = ++sendInfoLifecycleRef.current;
     return () => {
       if (sendInfoLifecycleRef.current === lifecycle) sendInfoLifecycleRef.current += 1;
     };
-  }, [session.id]);
+  }, [targetIdentity]);
   useEffect(() => {
     let alive = true;
     const sequence = ++sendInfoSequenceRef.current;
@@ -1385,9 +1856,16 @@ export default function MessageComposer({
         deadlineTimerRef.current = null;
       }
     }
-    fetchSendInfo(session.id)
+    const generation = routingGeneration.current;
+    const request = ++sendInfoRequestRef.current;
+    fetchSendInfo(session.id, session.dshInstanceId, session.windowIdentity, session.agentType)
       .then((info) => {
-        if (!alive || !isPairingEpochCurrent(pairingEpoch)) return;
+        if (
+          !alive ||
+          generation !== routingGeneration.current ||
+          !isPairingEpochCurrent(pairingEpoch)
+        )
+          return;
         if (info === null) {
           sendInfoInvalidEpochRef.current = pairingEpoch;
           setSendInfo(null);
@@ -1396,11 +1874,20 @@ export default function MessageComposer({
         }
         if (
           sendInfoInvalidEpochRef.current === pairingEpoch ||
+          (session.agentType === "opencode" && request !== sendInfoRequestRef.current) ||
           sequence < sendInfoAppliedRef.current
         )
           return;
         sendInfoAppliedRef.current = sequence;
         setSendInfo(info);
+        setSendInfoScope(
+          JSON.stringify([
+            session.id,
+            session.agentType ?? null,
+            session.dshInstanceId,
+            session.windowIdentity,
+          ])
+        );
         setInfoReady(info !== null);
         // S5：静态门结论上报（能力横幅的「可尝试」唯一来源）
         if (info !== null) {
@@ -1408,53 +1895,124 @@ export default function MessageComposer({
         }
       })
       .catch(() => {
-        if (alive && isPairingEpochCurrent(pairingEpoch) && sequence >= sendInfoAppliedRef.current)
-          setInfoReady(false);
+        if (
+          !alive ||
+          !isPairingEpochCurrent(pairingEpoch) ||
+          generation !== routingGeneration.current ||
+          request !== sendInfoRequestRef.current
+        )
+          return;
+        setInfoReady(false);
+        // 原生策略未知时保持禁旧；这里只决定入口，不宣称原生已经认领。
+        setSendInfo(null);
       });
     return () => {
       alive = false;
     };
-  }, [session.id, onSendGate]);
+  }, [
+    session.id,
+    session.dshInstanceId,
+    session.windowIdentity,
+    session.agentType,
+    onSendGate,
+    onInteractionRoute,
+  ]);
 
   // F8：外部信号（同页打断受理 / 恢复队列 / 投影能力档位翻转）→ 事件驱动重拉
   // send-info（队列暂停态、静态门结论都可能已变）。失败静默——下一次信号或重挂
   // 自愈；403（设备失效）返回 null 跳过（全局判废通道处理）。
+  // 任务 9：`routeReloadTick` 与之同一条重拉通道——原生面板「交回旧路径」成功后
+  // 推一次，路由翻转的唯一权威仍是服务端 send-info（前端不自行改判）。
   useEffect(() => {
-    if (refreshSendInfoSignal <= 0) return;
+    const previous = seenSendInfoSignalsRef.current;
+    const targetChanged =
+      previous.sessionId !== session.id ||
+      previous.instanceId !== session.dshInstanceId ||
+      previous.windowIdentity !== session.windowIdentity;
+    seenSendInfoSignalsRef.current = {
+      external: refreshSendInfoSignal,
+      local: localSendInfoTick,
+      route: routeReloadTick,
+      sessionId: session.id,
+      instanceId: session.dshInstanceId,
+      windowIdentity: session.windowIdentity,
+    };
+    if (
+      targetChanged ||
+      (previous.external === refreshSendInfoSignal &&
+        previous.local === localSendInfoTick &&
+        previous.route === routeReloadTick)
+    )
+      return;
+    // 同一目标可并发刷新。只有较新的成功结果淘汰旧成功；403 始终使本配对失效。
+    // 原生路由还必须核对策略代际和最新请求，不能用旧许可恢复写通道。
     const lifecycle = sendInfoLifecycleRef.current;
-    const sequence = ++sendInfoSequenceRef.current;
     const pairingEpoch = currentPairingEpoch();
-    fetchSendInfo(session.id)
+    const generation = routingGeneration.current;
+    const sequence = ++sendInfoSequenceRef.current;
+    const request = ++sendInfoRequestRef.current;
+    fetchSendInfo(session.id, session.dshInstanceId, session.windowIdentity, session.agentType)
       .then((info) => {
-        if (lifecycle !== sendInfoLifecycleRef.current || !isPairingEpochCurrent(pairingEpoch))
+        if (
+          lifecycle !== sendInfoLifecycleRef.current ||
+          !isPairingEpochCurrent(pairingEpoch) ||
+          generation !== routingGeneration.current
+        )
           return;
         if (info === null) {
           sendInfoInvalidEpochRef.current = pairingEpoch;
-          setSendInfo(null);
           setInfoReady(false);
+          setSendInfo(null);
           return;
         }
         if (
           sendInfoInvalidEpochRef.current === pairingEpoch ||
+          (session.agentType === "opencode" && request !== sendInfoRequestRef.current) ||
           sequence < sendInfoAppliedRef.current
         )
           return;
         sendInfoAppliedRef.current = sequence;
         setSendInfo(info);
-        setInfoReady(info !== null);
-        if (info !== null) onSendGate?.(sendGateAttemptable(info));
+        setSendInfoScope(
+          JSON.stringify([
+            session.id,
+            session.agentType ?? null,
+            session.dshInstanceId,
+            session.windowIdentity,
+          ])
+        );
+        setInfoReady(true);
+        onSendGate?.(sendGateAttemptable(info));
       })
       .catch(() => {
         /* 单次刷新失败静默 */
       });
-  }, [refreshSendInfoSignal, session.id, onSendGate]);
+  }, [
+    refreshSendInfoSignal,
+    routeReloadTick,
+    localSendInfoTick,
+    session.dshInstanceId,
+    session.id,
+    session.windowIdentity,
+    session.agentType,
+    onSendGate,
+    onInteractionRoute,
+  ]);
+
+  // Task 7a：完整身份切换的未知登记/防重指纹复位由上方 useLayoutEffect 统一
+  // 负责（SID 单独变化只是完整身份变化的一种）。后端撤回 deliveryState 后，重挂
+  // 不再假装能持久恢复可操作；严格工具缺状态即只读。
 
   // D8：挂载/换会话拉一次完整队列——进入会话即见既有队列（桌面端/他端排的队也要
   // 能看到）；换会话先清列表防串台。拉取失败静默（列表留空），排队回执在场的 3s
   // 轮询通道随后自愈
   useEffect(() => {
+    // 任务 9（F6）：可能走原生的会话在路由**未判定**或已归原生时不读旧本机队列——
+    // 「未知路由就先打一发旧请求」会在原生会话上留下无意义的旧链路流量。
+    if (nativeRoute || waitForRoute) return;
     let alive = true;
     const pairingEpoch = currentPairingEpoch();
+    const myTargetGeneration = targetGenerationRef.current;
     setQueueItems([]);
     const identity =
       expectedHostId && session.agentType
@@ -1462,7 +2020,9 @@ export default function MessageComposer({
         : undefined;
     fetchQueue(session.id, identity)
       .then((items) => {
-        if (alive && isPairingEpochCurrent(pairingEpoch)) setQueueItems(items);
+        if (!alive || !isPairingEpochCurrent(pairingEpoch)) return;
+        if (targetGenerationRef.current !== myTargetGeneration) return;
+        setQueueItems(mergeQueueSnapshot(items));
       })
       .catch(() => {
         /* 挂载拉取失败静默：留空待轮询/复核自愈 */
@@ -1470,7 +2030,15 @@ export default function MessageComposer({
     return () => {
       alive = false;
     };
-  }, [session.id, session.agentType, expectedHostId]);
+  }, [
+    targetIdentity,
+    session.id,
+    expectedHostId,
+    session.agentType,
+    nativeRoute,
+    waitForRoute,
+    mergeQueueSnapshot,
+  ]);
 
   // 丁T3 接入②：挂载/换会话探一次卡片在场（placeholder 分流的数据源）。
   // 成本申报：本组件因此每次挂载/换会话多打**两发** GET（/session-approve-options
@@ -1482,6 +2050,10 @@ export default function MessageComposer({
   // 行为，不会因多打而误判）。发送时刻另有复探（见 handleSend）——两发探针的成本
   // 换来「对话框出现后不必等重挂即被发现」。
   useEffect(() => {
+    // 任务 9（F6）：原生路由不探旧终端卡片（旧写入口在该路由下本就会 409，探针只会
+    // 误导占位文案；原生待处理项由 OpenCodeNativePanel 展示）；可能是原生的会话在
+    // 路由判定前也不探（判定前探针 = 在原生会话上打旧链路请求）。
+    if (nativeRoute || waitForRoute) return;
     let alive = true;
     let readGeneration = 0;
     const refresh = (strict = false) => {
@@ -1504,7 +2076,7 @@ export default function MessageComposer({
       alive = false;
       window.removeEventListener("tuvis:approval-cleared", onApprovalCleared);
     };
-  }, [probeCardPresence, session.id]);
+  }, [probeCardPresence, session.id, nativeRoute, waitForRoute]);
 
   // D8 排队列 3s 轮询（复用既有 3s 通道，不另起轮询）：有排队回执 **或** 列表非空
   // 即持续；列表变空（且无排队回执）→ 停轮询。依赖是布尔量而非列表本体——位次
@@ -1519,6 +2091,7 @@ export default function MessageComposer({
     receipt?.kind === "queued" || receipt?.kind === "unavailable" || queueItems.length > 0;
   useEffect(() => {
     if (!queueTracked) return;
+    if (nativeRoute) return; // 任务 9：原生路由不轮询旧本机队列
     // I2：换会话/停轮询触发 effect 重建时置 false——此前会话的在途 tick 响应
     // 一律作废（旧会话的行不得经无条件 setQueueItems 落入新会话，与挂载 effect
     // 的 alive 守卫同款）
@@ -1528,14 +2101,19 @@ export default function MessageComposer({
       expectedHostId && session.agentType
         ? { expectedHostId, agentType: session.agentType }
         : undefined;
+    const myTargetGeneration = targetGenerationRef.current;
     const iv = setInterval(() => {
       if (!isPairingEpochCurrent(pairingEpoch)) return;
       // I1：先记快照发起时刻，再发 GET——响应到货时与本地认知翻转时刻比对
       const issuedAt = Date.now();
       void fetchQueue(session.id, identity)
-        .then((items) => {
+        .then((snapshot) => {
           if (!alive || !isPairingEpochCurrent(pairingEpoch)) return; // I2：换会话/停轮询后的在途响应作废
+          if (targetGenerationRef.current !== myTargetGeneration) return; // Task 7a：旧目标快照不得回写
           if (issuedAt <= queueMutatedAtRef.current) return; // I1/M1：早于本地认知翻转的旧快照整份作废（防御见 ref 声明处）
+          // Task 7a：未知登记与快照逐行 deliveryState 在单点合并；本地已知未知
+          // 的行即使快照缺失/旧字段/显式 ready 也保持只读
+          const items = mergeQueueSnapshot(snapshot);
           setQueueItems(items);
           setReceipt((prev) => {
             // **R01 修复轮 3（Important 3）：unavailable 回执的收敛**。
@@ -1551,6 +2129,10 @@ export default function MessageComposer({
               // 是静默 return null，用户实测困惑；队列会话级共享、无归属标记，
               // 移动端分不清谁触发，故落中性提示留痕）；行随权威列表一并移除
               return { kind: "gone", message: GONE_POLL_CONSUMED_MESSAGE };
+            }
+            if (mine.deliveryState === "unknown" || unknownQueueRef.current.has(mine.id)) {
+              // Task 7a：持久/本页证据为未知 → 不再用 queued 回执驱动可操作视图
+              return null;
             }
             return mine.position === prev.position
               ? prev
@@ -1568,7 +2150,15 @@ export default function MessageComposer({
       alive = false;
       clearInterval(iv);
     };
-  }, [queueTracked, session.id, session.agentType, expectedHostId]);
+  }, [
+    queueTracked,
+    targetIdentity,
+    session.id,
+    expectedHostId,
+    session.agentType,
+    nativeRoute,
+    mergeQueueSnapshot,
+  ]);
 
   // 列表缺席可能是 reserved，保留动作身份并继续对账。
   const queuedActionId = receipt?.kind === "codexQueued" ? receipt.actionId : null;
@@ -1703,6 +2293,7 @@ export default function MessageComposer({
    *  - sendInfo 未就绪或拉取失败 → 不猜阻断（工作区仍保留中性的「进入对话」入口）。 */
   const composerAttention =
     (infoReady && sendInfo !== null && !sendInfo.injectable) ||
+    receipt?.kind === "unknown" ||
     receipt?.kind === "failed" ||
     receipt?.kind === "blocked" ||
     receipt?.kind === "codexUnknown" ||
@@ -1761,6 +2352,7 @@ export default function MessageComposer({
     }
   }, [lastReportRef, session.id]);
 
+  const dshRunning = dshTurnControl?.running === true;
   /** **T05**：异步持久认领在途时同步占住本页发送位（React 状态在同一 tick 内
    *  读不到新值，两次点击会并发进入认领）。 */
   const claimOwnedRef = useRef(false);
@@ -1782,9 +2374,13 @@ export default function MessageComposer({
         claimOwnedRef.current ||
         // **B2.4 Important 4**：同一草稿的 submitted 尚未核对 → 禁止再次发送
         // （防隐式重发；用户编辑后版本前移，编辑已消退旧横幅并放行）
-        pendingSubmissions.some(
-          (pending) => (draftVersion ?? draftVersionRef.current) === pending.draftVersion
-        ) ||
+        receipts
+          .snapshot()
+          .pending.items.some(
+            (pending) =>
+              (draftVersion ?? draftVersionRef.current) === pending.draftVersion &&
+              pending.fingerprint === draftFingerprint
+          ) ||
         (untrackedScope.unknown?.pairingEpoch === currentPairingEpoch() &&
           untrackedScope.unknown.sessionId === session.id) ||
         sendInfo === null ||
@@ -1814,10 +2410,25 @@ export default function MessageComposer({
         );
         return;
       }
+      const dshChannel = sendInfo.channels?.includes("dsh_desktop") ?? false;
+      if (dshChannel && dshSendingRef.current) return;
+      const legacyQueueChannel =
+        !dshChannel && !(sendInfo.channels?.some((c) => c.startsWith("headless_codex_")) ?? false);
+      const replacesUnknownGuard =
+        legacyQueueChannel &&
+        receipts.snapshot().unknown !== null &&
+        receipts.snapshot().unknown !== draftFingerprint;
+      if (legacyQueueChannel && receipts.snapshot().unknown === draftFingerprint) {
+        setReceipt({ kind: "unknown", message: "mobile.composer.queueUnknownResendBlocked" });
+        return;
+      }
+      if (dshRunning || nativeRoute || waitForRoute) return;
       setSending(true);
       // F05 修复轮 1：配对代际在动作开始时冻结。换主机/重新配对后，旧动作的每个
       // await 之后都不得再发写请求，也不得把迟到回执写进新主机。
       const pairingEpochAtStart = currentPairingEpoch();
+      const submittedGeneration = targetGenerationRef.current;
+      const submittedDeadline = performance.now() + FRONT_DEADLINE_MS;
       // C04 / R05：目标主机在动作建立时冻结；真正发请求时不得再从可变缓存重推。
       const frozenHostId = expectedHostId ?? currentConfirmedHostId();
       const stalePairing = () =>
@@ -1835,10 +2446,7 @@ export default function MessageComposer({
       const submittedAttachmentIds = attachments
         .filter((a) => a.status === "ready" && a.path)
         .map((a) => a.id);
-      const markup = attachments
-        .filter((a) => a.status === "ready" && a.path)
-        .map((a) => (a.isImage ? `<image path="${a.path}">` : `<file path="${a.path}">`))
-        .join("\n");
+      const markup = attachmentMarkup(attachments);
       const fullText = markup ? `${text}\n${markup}` : text;
       // Q2/F04：草稿版本在**提交时点**冻结（与 fullText 同刻定格）——textarea 在发送
       // 等待期间仍可编辑，回执/计时器落地时再采样当前版本会把等待期编辑出的新稿版本
@@ -1850,11 +2458,170 @@ export default function MessageComposer({
       const submittedDraftVersion = draftVersion ?? draftVersionRef.current;
       // B2.4（Important 4）：本次提交的独立身份（每次提交一个——回执与晚到对账
       // 按它归属；旧记录不得收敛新提交的横幅）。
-      const submissionId = ++submissionIdRef.current;
+      const submissionId = receipts.nextId();
       // Q2/F04：附件等**本地草稿**变更的快照（附件不在共享 store，需单独一个本地
       // 版本面；正文+附件的本地计数器在 onChange/addFiles/removeAttachment/handleEdit
       // 各自前移）。人工继续清附件时与当前值比对——在途新增附件绝不代清。
       const localSubmittedDraftVersion = draftVersionRef.current;
+      if (dshChannel) {
+        // DSH 的重试身份由原生回执账本持有，不占用 Codex 的工作区动作槽。
+        const generation = targetGenerationRef.current;
+        const stale = () => stalePairing() || generation !== targetGenerationRef.current;
+        const payload = digestDshSend(JSON.stringify({ text: fullText, queueOnly: queueOnlyNext }));
+        const draft = markup || queueOnlyNext ? digestDshSend(text) : undefined;
+        const retry = findDshRetry(
+          payload,
+          draft === undefined ? digestDshSend(text) : undefined,
+          sendInfo.dshRetryScope
+        );
+        if (retry === null) {
+          setReceipt({ kind: "blocked", message: i18n.t("mobile.composer.dshVerifyPending") });
+          setSending(false);
+          return;
+        }
+        const actionId = retry ?? newActionId();
+        dshSendingRef.current = true;
+        let timer: ReturnType<typeof setTimeout> | undefined;
+        try {
+          if (stale()) return;
+          if (!armDshReceipt(actionId, payload, draft, sendInfo.dshRetryScope)) {
+            setReceipt({
+              kind: "blocked",
+              message: i18n.t("mobile.composer.dshRetryStorageUnavailable"),
+            });
+            return;
+          }
+          const controller = new AbortController();
+          const res = await Promise.race([
+            sessionSend(session.id, fullText, {
+              expectedHostId: frozenHostId,
+              agentType: "dsh",
+              instanceId: session.dshInstanceId,
+              actionId,
+              queueOnly: queueOnlyNext || undefined,
+              signal: controller.signal,
+              dshRetryScope: sendInfo.dshRetryScope,
+            }),
+            new Promise<never>((_, reject) => {
+              timer = setTimeout(() => {
+                controller.abort();
+                reject(new ApiError(null, "DSH send receipt timeout"));
+              }, FRONT_DEADLINE_MS);
+            }),
+          ]);
+          if (stale()) return;
+          if (res.status !== "dsh") {
+            recordDshReceipt({
+              actionId,
+              state: "unknown_delivery",
+              nativeId: null,
+              reasonCode: null,
+            });
+            return;
+          }
+          setReceipt(null);
+          if (actionId && res.receipt.actionId !== actionId) {
+            recordDshReceipt({
+              actionId,
+              state: "unknown_delivery",
+              nativeId: null,
+              reasonCode: null,
+            });
+            return;
+          }
+          if (
+            res.receipt.reasonCode !== "identity_unverified" &&
+            res.receipt.state !== "unknown_delivery" &&
+            res.receipt.state !== "reserved"
+          ) {
+            setQueueOnlyNext(false);
+          }
+          recordDshReceipt(
+            res.receipt.reasonCode === "identity_unverified"
+              ? { ...res.receipt, state: "unknown_delivery" }
+              : res.receipt
+          );
+          if (
+            res.receipt.reasonCode !== "identity_unverified" &&
+            (res.receipt.state === "queued" ||
+              res.receipt.state === "accepted" ||
+              res.receipt.state === "running" ||
+              res.receipt.state === "succeeded")
+          ) {
+            clearSubmittedDraftText(submittedDraftVersion);
+            clearSubmittedAttachments(submittedAttachmentIds);
+          }
+        } catch (e) {
+          if (stale()) return;
+          if (e instanceof ApiError) {
+            const definiteRefusal = e.status !== null && e.status < 500 && e.status !== 408;
+            // HTTP 拒绝只描述当前请求。若同 ID 仍可能在受理中，保留原动作供重试。
+            if (e.data?.error === "dsh_retry_scope_changed") {
+              if (actionId) discardDshArm(actionId);
+              setLocalSendInfoTick((tick) => tick + 1);
+              setReceipt({ kind: "blocked", message: i18n.t("mobile.composer.deviceInvalid") });
+              return;
+            }
+            const dshCode = typeof e.data?.reasonCode === "string" ? e.data.reasonCode : null;
+            if (dshCode !== null) {
+              setLocalSendInfoTick((tick) => tick + 1);
+              if (actionId && !definiteRefusal) {
+                setReceipt(null);
+                recordDshReceipt({
+                  actionId,
+                  state: "unknown_delivery",
+                  nativeId: null,
+                  reasonCode: dshCode,
+                });
+                return;
+              }
+              const retrySameAction =
+                e.data?.retrySameAction === true ||
+                (e.status === 403 &&
+                  (dshCode === "DSH_SESSION_OWNERSHIP_UNPROVEN" ||
+                    dshCode === "DSH_INSTANCE_SWITCHED"));
+              if (actionId) {
+                if (retrySameAction) {
+                  recordDshReceipt({
+                    actionId,
+                    state: "unknown_delivery",
+                    nativeId: null,
+                    reasonCode: null,
+                  });
+                } else discardDshArm(actionId);
+              }
+              setReceipt({ kind: "failed", error: dshSendFailureCopy(dshCode) });
+              return;
+            }
+            if (actionId && !definiteRefusal) {
+              setReceipt(null);
+              recordDshReceipt({
+                actionId,
+                state: "unknown_delivery",
+                nativeId: null,
+                reasonCode: null,
+              });
+            } else {
+              if (actionId) discardDshArm(actionId);
+              setReceipt({ kind: "failed", error: i18n.t("mobile.composer.dshNetworkUnknown") });
+            }
+            return;
+          }
+          recordDshReceipt({
+            actionId,
+            state: "unknown_delivery",
+            nativeId: null,
+            reasonCode: null,
+          });
+        } finally {
+          clearTimeout(timer);
+          if (!stale()) {
+            dshSendingRef.current = false;
+            setSending(false);
+          }
+        }
+        return;
+      }
       const needsActionId =
         sendInfo?.channels?.some((c) => c.startsWith("headless_codex_")) ?? false;
       // F6：actionId 按逻辑发送的载荷键控（见 codexActionPayloadRef 声明处）——
@@ -2043,8 +2810,6 @@ export default function MessageComposer({
         }
         // 附件标记行（文件池既有约定 <image|file path>）：拼在正文之后随消息注入，
         // agent 据路径读文件；failed 附件不拼（未落盘，拼了 agent 也读不到）
-        const markup = attachmentMarkup(attachments);
-        const fullText = markup ? `${text}\n${markup}` : text;
         // D6：修改重发的下一次发送带 queueOnly=true 强制入队，消费即清——本次发送
         // 失败的话，用户重试走的是普通发送语义（后端失败行已退出 pending，可重发）
         const forceQueue = queueOnlyNext;
@@ -2055,22 +2820,47 @@ export default function MessageComposer({
         // 发送不再携带 bypassPausedQueue。
         // F05：真正写请求前再核一次配对代际（探针/状态切换之后可能已换主机）
         if (stalePairing()) return;
-        const res = await sessionSend(
-          session.id,
-          fullText,
-          forceQueue ? true : undefined,
+        if (replacesUnknownGuard) receipts.setUnknown(null);
+        const res = await sessionSend(session.id, fullText, {
+          queueOnly: forceQueue || undefined,
           actionId,
-          undefined,
-          frozenHostId,
-          // **C04 / C-6**：目标工具随写请求上行——同 id 不同工具并存时后端按
-          // (session_id, agent_type) 选取并落库，绝不跨工具串行。
-          session.agentType
-        );
+          expectedHostId: frozenHostId,
+          agentType: tool ?? "",
+          instanceId: session.dshInstanceId,
+        });
         // S5：代际已前进（新发送已开）或本次预算已到期移交面板的，本响应一律
         // 作废不回写（计时器清理在 finally，按闭包归属——碰不到新动作的计时器）。
         // F05：换配对后同样作废（迟到回执不得写 B 的草稿/回执）。
         if (stalePairing()) return;
         if (staleEpoch() && !workspaceSendBinding) return;
+        // 重挂后，无动作 ID 的旧通用回执不能在前台截止后替 Codex 核销或清稿。
+        // 有原动作 ID 的正式 IPC / queued 回执仍由下方账本同一性校验接管。
+        if (
+          actionId &&
+          workspaceSendBinding &&
+          submittedGeneration !== targetGenerationRef.current &&
+          performance.now() >= submittedDeadline &&
+          (res.status === "delivered" || res.status === "submitted" || res.status === "queued")
+        ) {
+          workspaceSendBinding.markUnknown(pairingEpochAtStart, actionId);
+          return;
+        }
+        if (
+          res.status === "unknown" ||
+          (res.status === "queued" &&
+            (!isPositiveQueueItemId(res.itemId) || unknownQueueRef.current.has(res.itemId)))
+        ) {
+          if (staleEpoch()) return;
+          receipts.setUnknown(draftFingerprint);
+          if (isPositiveQueueItemId(res.itemId))
+            markQueueItemUnknown(bodylessUnknownMarker({ id: res.itemId }));
+          else setReceipt({ kind: "unknown", message: "mobile.composer.queueUnknownNoItem" });
+          return;
+        }
+        if (res.status === "dsh") {
+          setReceipt({ kind: "unknown", message: "mobile.composer.dshNetworkUnknown" });
+          return;
+        }
         if (res.status === "desktop_ipc") {
           const wireReceipt: unknown = res.receipt;
           const validReceipt =
@@ -2198,7 +2988,8 @@ export default function MessageComposer({
           const pendingRecord: PendingSubmittedDraft = {
             submissionId,
             draftVersion: submittedDraftVersion,
-            attachmentVersion,
+            fingerprint: draftFingerprint,
+            releaseWarning: res.releaseWarning,
             confirmFloorTs,
             confirmBody,
             attachmentIds: submittedAttachmentIds,
@@ -2282,7 +3073,7 @@ export default function MessageComposer({
           )
             .then((items) => {
               if (staleEpoch() || stalePairing()) return;
-              setQueueItems(items);
+              setQueueItems(mergeQueueSnapshot(items));
               setReceipt((prev) =>
                 prev?.kind === "unavailable" ? reconcileUnavailable(prev, items) : prev
               );
@@ -2474,11 +3265,23 @@ export default function MessageComposer({
       queueOnlyNext,
       probeCardPresence,
       onQueueChanged,
-      recentUserMessages,
-      pendingSubmissions,
-      ambiguousBodies,
+      dshRunning,
+      nativeRoute,
+      waitForRoute,
+      findDshRetry,
+      armDshReceipt,
+      recordDshReceipt,
+      discardDshArm,
+      markQueueItemUnknown,
+      mergeQueueSnapshot,
+      tool,
+      session.dshInstanceId,
+      attachmentsReadOnly,
+      untrackedScope,
+      receipts,
+      draftFingerprint,
+      setPendingState,
       draftVersion,
-      attachmentVersion,
       clearSubmittedDraftText,
       clearSubmittedAttachments,
       workspaceSendBinding,
@@ -2569,7 +3372,13 @@ export default function MessageComposer({
       codexRecoveryOwnerRef.current = null;
       setReceipt({ kind: "delivered" });
     },
-    [clearSubmittedDraftText, clearSubmittedAttachments, onPendingSendChange, workspaceSendBinding]
+    [
+      clearSubmittedDraftText,
+      clearSubmittedAttachments,
+      onPendingSendChange,
+      workspaceSendBinding,
+      attachmentsReadOnly,
+    ]
   );
 
   // W2（复审 round 5）：人工继续后继的真实结果按五分类接管。resumed 响应的
@@ -2753,6 +3562,9 @@ export default function MessageComposer({
     },
     [
       onQueueChanged,
+      session.id,
+      expectedHostId,
+      attachmentsReadOnly,
       clearSubmittedDraftText,
       clearSubmittedAttachments,
       onPendingSendChange,
@@ -2761,9 +3573,13 @@ export default function MessageComposer({
   );
 
   // S5/F6：卸载清理当前发送的 30 秒计时器（挂起 promise 的迟到回调经代际/闭包
-  // 作废；这里只兜底清掉真实挂在事件循环上的那一个）
-  useEffect(
+  // 作废；这里只兜底清掉真实挂在事件循环上的那一个）。**布局阶段清理**：真实
+  // 卸载时同步推进代际，Promise 微任务最早也要等提交结束才可能落回，旧闭包
+  // 不会再写状态或调用父级草稿 setter。
+  useLayoutEffect(
     () => () => {
+      targetGenerationRef.current += 1;
+      dshSendingRef.current = false;
       if (workspaceSendBinding) return;
       if (deadlineTimerRef.current !== null) {
         clearTimeout(deadlineTimerRef.current.timer);
@@ -2792,21 +3608,29 @@ export default function MessageComposer({
     ) => {
       const epoch = options?.epoch ?? currentPairingEpoch();
       const hostId = options?.hostId ?? expectedHostId ?? currentConfirmedHostId();
+      const generation = targetGenerationRef.current;
       const stale = () =>
+        generation !== targetGenerationRef.current ||
         !isPairingEpochCurrent(epoch) ||
         (expectedHostId !== undefined && hostId !== expectedHostId) ||
         (hostId !== "" && currentConfirmedHostId() !== "" && currentConfirmedHostId() !== hostId);
       if (stale()) return;
       try {
-        const items = await fetchQueue(
+        const snapshot = await fetchQueue(
           session.id,
           hostId && session.agentType
             ? { expectedHostId: hostId, agentType: session.agentType }
             : undefined
         );
         if (stale()) return;
+        const items = mergeQueueSnapshot(snapshot);
+        setQueueItems(items);
         const mine = items.find((i) => i.id === itemId);
         if (mine) {
+          if (mine.deliveryState === "unknown" || unknownQueueRef.current.has(itemId)) {
+            markQueueItemUnknown(mine);
+            return;
+          }
           // 复核快照是点击时刻之后的服务端视图，比此前在途的 tick 更具新：落地即
           // 前移认知时刻，作废可能显示「不在队」的旧 tick（防假 gone）
           queueMutatedAtRef.current = Date.now();
@@ -2824,6 +3648,7 @@ export default function MessageComposer({
               position: mine.position,
               state: mine.state ?? "pending",
               reason: mine.reason ?? null,
+              deliveryState: mine.deliveryState,
             })
           );
         } else {
@@ -2840,6 +3665,12 @@ export default function MessageComposer({
         }
         // 保守恢复也是一次本地认知落地（「该条仍在队」）：同样作废此前在途旧快照
         queueMutatedAtRef.current = Date.now();
+        if (unknownQueueRef.current.has(itemId)) {
+          const known = unknownQueueRef.current.get(itemId) as QueueItemView;
+          setQueueItems((prev) => upsertQueueItem(prev, known));
+          setReceipt(null);
+          return;
+        }
         setReceipt({ kind: "queued", itemId, position: prevPosition, content: prevContent });
         setQueueItems((prev) =>
           prev.some((i) => i.id === itemId)
@@ -2855,7 +3686,7 @@ export default function MessageComposer({
         );
       }
     },
-    [session.id, session.agentType, expectedHostId]
+    [session.id, session.agentType, expectedHostId, markQueueItemUnknown, mergeQueueSnapshot]
   );
 
   /** 只读核对：不发 stop/send/retract；reserved/unknown 未澄清前不提供普通重投。 */
@@ -2891,7 +3722,9 @@ export default function MessageComposer({
       // C04 / R05：插队目标主机在点击时冻结。
       const frozenHostId = expectedHostId ?? currentConfirmedHostId();
       const epoch = currentPairingEpoch();
+      const generation = targetGenerationRef.current;
       const stale = () =>
+        generation !== targetGenerationRef.current ||
         !isPairingEpochCurrent(epoch) ||
         (frozenHostId !== "" &&
           currentConfirmedHostId() !== "" &&
@@ -2922,6 +3755,8 @@ export default function MessageComposer({
           queueMutatedAtRef.current = Date.now();
           setReceipt({ kind: "submitted", releaseWarning: j.releaseWarning });
           setQueueItems((prev) => prev.filter((i) => i.id !== itemId));
+        } else if (j.status === "unknown") {
+          markQueueItemUnknown(item);
         } else if (j.status === "unavailable") {
           // F03 repair⑤ + R01 修复轮 1（Important 3）：`unavailable` 不是单一状态，
           // 按后端稳定原因码映射——一律写 held 会让 reserved/unknown 行在本地显示成
@@ -2985,7 +3820,15 @@ export default function MessageComposer({
         if (!stale()) setBusy(false);
       }
     },
-    [busy, session.id, session.agentType, expectedHostId, reconcileQueued]
+    [
+      busy,
+      session.id,
+      session.agentType,
+      expectedHostId,
+      reconcileQueued,
+      attachmentsReadOnly,
+      markQueueItemUnknown,
+    ]
   );
 
   /** 撤回/修改共用的出队执行器（评审必须1 的复核收敛逻辑单点保留，两钮不复制）：
@@ -2995,11 +3838,18 @@ export default function MessageComposer({
    *  修改用它把正文放回输入框 */
   const retractWithOutcome = useCallback(
     async (itemId: number, position: number, content: string, onConfirmed: () => void) => {
-      if (attachmentsReadOnly) return;
+      if (
+        attachmentsReadOnly ||
+        !isPositiveQueueItemId(itemId) ||
+        unknownQueueRef.current.has(itemId)
+      )
+        return;
       // C04 / R05：撤回目标主机在动作建立时冻结。
       const frozenHostId = expectedHostId ?? currentConfirmedHostId();
       const epoch = currentPairingEpoch();
+      const generation = targetGenerationRef.current;
       const stale = () =>
+        generation !== targetGenerationRef.current ||
         !isPairingEpochCurrent(epoch) ||
         (frozenHostId !== "" &&
           currentConfirmedHostId() !== "" &&
@@ -3009,6 +3859,7 @@ export default function MessageComposer({
       try {
         const r = await queueRetract(session.id, itemId, frozenHostId, session.agentType);
         if (stale()) return;
+        if (unknownQueueRef.current.has(itemId)) return;
         if ("ok" in r) {
           /* 服务端确认已撤（{ok:true}）：免复核，直接收敛（评审必须1——撤回目的已达成）；
              行同步移除（快路径不拉队列，列表即权威呈现）。本地认知翻转前移，作废
@@ -3029,7 +3880,12 @@ export default function MessageComposer({
           );
         }
       } catch (e) {
-        if (stale() || (e instanceof ApiError && e.status === 409)) return;
+        if (
+          stale() ||
+          unknownQueueRef.current.has(itemId) ||
+          (e instanceof ApiError && e.status === 409)
+        )
+          return;
         if (e instanceof ApiError && e.status === 404) {
           /* 404 not_found（已送达 / 他端撤回）：条目已不在队 → 中性收敛（不作失败
              提示），行同步移除；本地认知翻转前移（同 M1 防幽灵行） */
@@ -3050,7 +3906,7 @@ export default function MessageComposer({
         if (!stale()) setBusy(false);
       }
     },
-    [session.id, session.agentType, expectedHostId, reconcileQueued]
+    [session.id, session.agentType, expectedHostId, reconcileQueued, attachmentsReadOnly]
   );
 
   /** 撤回（W4）：完全取消——确认出队后清回执 + 行移除，正文不保留（2026-09-20
@@ -3083,7 +3939,9 @@ export default function MessageComposer({
       await retractWithOutcome(item.id, item.position, item.content, () => {
         // Q2：「修改」回填 = 草稿被整体替换（版本前移）
         draftVersionRef.current += 1;
-        setText(stripMobileSignature(item.content).slice(0, MAX_SEND_CHARS));
+        const restoredText = stripMobileSignature(item.content).slice(0, MAX_SEND_CHARS);
+        restoredEditRef.current = { itemId: item.id, text: restoredText };
+        setText(restoredText);
         // 用户确认替换整个草稿后，旧附件才随草稿一起替换；队列正文中的
         // 附件标记仍指向原落盘文件。与发送成功的批次清理不是同一语义。
         // C07：被替换批次里仍在途的上传只撤销**这些条目自己**的 XHR——迟到的
@@ -3097,7 +3955,7 @@ export default function MessageComposer({
         inputRef.current?.focus();
       });
     },
-    [busy, retractWithOutcome, setText]
+    [busy, retractWithOutcome, setText, setAttachments]
   );
 
   const handleEdit = useCallback(
@@ -3111,28 +3969,35 @@ export default function MessageComposer({
       }
       void retractForEdit(item);
     },
-    [busy, text, attachments.length, retractForEdit]
+    [busy, text, attachments.length, retractForEdit, attachmentsReadOnly]
   );
 
   // 附件上传（2026-09-20）：逐个上传 → chips 状态机（uploading → ready/failed）。
   // 404 no_cwd 一次即置 noCwd（会话无项目目录，+ 钮禁用——与 R5 禁用口径同源）；
   // 403 设备失效抛 ApiError(403, "设备已失效…") → failed chip（Board 侧另有 403
   // 全局判废通道，此处不重复处理）
+  const attachmentUnavailable =
+    sendInfo?.attachmentUnavailableReasonCode === "DSH_ATTACHMENT_MACOS_UNSAFE";
+  const attachmentUnavailableCopy = attachmentUnavailable
+    ? i18n.t("errors.dshAttachmentMacosUnsafe")
+    : null;
   const addFiles = useCallback(
     async (files: File[]) => {
       if (busy || attachmentsReadOnly) return;
       // C11：浏览器附件偏好关闭 = 任何入口（+ / 粘贴 / 文件选择）都不新增附件。
       // 已有批次与在途上传不动（关闭开关不清理历史）。
-      if (!attachmentsEnabled) return;
+      if (!attachmentsEnabled || attachmentUnavailable) return;
       // F05 修复轮 2：整批上传冻结配对代际；换主机后不再上传后续附件、不写回执
       const pairingEpochAtStart = currentPairingEpoch();
       const uploadOwner = uploadOwnerRef.current;
+      const targetGeneration = targetGenerationRef.current;
       const uploadIsCurrent = () =>
-        uploadOwnerRef.current === uploadOwner && isPairingEpochCurrent(pairingEpochAtStart);
+        targetGenerationRef.current === targetGeneration &&
+        uploadOwnerRef.current === uploadOwner &&
+        isPairingEpochCurrent(pairingEpochAtStart);
       for (const f of files) {
         if (!uploadIsCurrent()) return;
-        // Q2：附件增补也是草稿变更（版本前移）
-        draftVersionRef.current += 1;
+
         const id = newAttachmentId();
         const isImage = isImageFile(f);
         setAttachments((prev) => [
@@ -3162,11 +4027,10 @@ export default function MessageComposer({
                 session.id
               )
             : resolveSessionTargetIdentity(undefined, session.id);
-          const res = await uploadAttachment(
-            session.id,
-            f,
-            ctrl.signal,
-            (loaded, total) => {
+          const res = await uploadAttachment(session.id, f, {
+            signal: ctrl.signal,
+            context: session.dshInstanceId ? { instanceId: session.dshInstanceId } : undefined,
+            onProgress: (loaded, total) => {
               if (!uploadIsCurrent()) return;
               const atMs = Date.now();
               const first = uploadFirstSampleRef.current.get(id) ?? { loaded, atMs };
@@ -3184,26 +4048,29 @@ export default function MessageComposer({
                 )
               );
             },
-            {
-              expectedHostId: frozenUploadTarget.expectedHostId,
-              agentType: frozenUploadTarget.agentType,
-            }
-          );
+            identity: frozenUploadTarget,
+          });
           uploadFirstSampleRef.current.delete(id);
           // 换主机后：本次上传已是旧配对残影，不写 chip、不再进入下一轮
           if (!uploadIsCurrent()) return;
           if (res === null) throw new ApiError(403, i18n.t("mobile.composer.deviceInvalid"));
           setAttachments((prev) =>
-            prev.map((a) => (a.id === id ? { ...a, status: "ready", path: res.path } : a))
+            prev.map((a) =>
+              a.id === id
+                ? { ...a, status: "ready", path: res.path, excludeWarning: res.excludeWarning }
+                : a
+            )
           );
         } catch (e) {
           uploadFirstSampleRef.current.delete(id);
           if (!uploadIsCurrent()) return;
           if (ctrl.signal.aborted) {
-            // 用户取消：chip 已随 removeAttachment 移除，静默收尾
+            // 用户取消或目标切换中断：chip 已随 removeAttachment/目标复位移除，
+            // 静默收尾；旧目标不得再写新目标附件区。
             setAttachments((prev) => prev.filter((a) => a.id !== id));
             continue;
           }
+
           const isNoCwd = e instanceof ApiError && e.status === 404 && e.message === "no_cwd";
           if (isNoCwd) setNoCwd(true);
           const reason =
@@ -3218,21 +4085,30 @@ export default function MessageComposer({
         }
       }
     },
-    [session.id, session.agentType, expectedHostId, busy, attachmentsEnabled, attachmentsReadOnly]
+    [
+      session.id,
+      session.dshInstanceId,
+      session.agentType,
+      expectedHostId,
+      busy,
+      attachmentsEnabled,
+      attachmentsReadOnly,
+      attachmentUnavailable,
+      setAttachments,
+    ]
   );
 
   const removeAttachment = useCallback(
     (id: string) => {
       if (busy || attachmentsReadOnly) return;
-      // Q2：附件移除也是草稿变更（版本前移）
-      draftVersionRef.current += 1;
+
       // 上传中移除 = 取消：中断在途传输（XHR abort），防止白传到底（2026-09-20 用户反馈）
       uploadCtrlsRef.current.get(id)?.abort();
       uploadCtrlsRef.current.delete(id);
       uploadFirstSampleRef.current.delete(id);
       setAttachments((prev) => prev.filter((a) => a.id !== id));
     },
-    [busy, attachmentsReadOnly]
+    [busy, attachmentsReadOnly, setAttachments]
   );
 
   /** 粘贴图片（2026-09-20）：clipboard 里的图片文件走同上传链路（桌面浏览器粘贴
@@ -3249,9 +4125,117 @@ export default function MessageComposer({
     [addFiles]
   );
 
+  // OpenCode 默认保留原生连接与错误入口；旧流程仍等待 send-info。
+
+  // 任务 9：原生路由 → 输入区整体换成原生交互区（旧终端写链在这条路由上已不可用：
+  // 服务端对 send/approve/question-answer/mode-switch 一律 409）。原生面板自己负责
+  // 上传、草稿、恢复锚与只读核对；本组件不再渲染任何旧发送/队列控件。
+  /** 本渲染所属的目标代际：原生面板的回调可能在目标切换的过渡帧里迟到触发；
+   *  调用时以权威 ref 比对，旧面板事件不得改写新目标的退回事实/路由信号/快照。 */
+  const renderTargetGeneration = targetGenerationRef.current;
+  if (nativeRoute) {
+    return (
+      <OpenCodeNativePanel
+        // 完整目标身份参与 key：同 SID 换工具/实例/窗口 = 不同目标，原生面板的
+        // 在途 view/清单/候选/预览 token 与回调一律随旧实例卸载作废，不得跨目标沿用。
+        key={`opencode-native-${targetIdentity}`}
+        sessionId={session.id}
+        expectedHostId={expectedHostId}
+        windowIdentity={session.windowIdentity}
+        initialReadActionList={
+          sendInfoScope === currentSendInfoScope
+            ? sendInfo?.readCapabilities?.readActionList
+            : undefined
+        }
+        initialReselect={
+          sendInfoScope === currentSendInfoScope ? sendInfo?.readCapabilities?.reselect : undefined
+        }
+        initialConfirmUnknown={
+          sendInfoScope === currentSendInfoScope
+            ? sendInfo?.readCapabilities?.confirmUnknown
+            : undefined
+        }
+        initialBindingToken={
+          reentryBinding?.targetIdentity === targetIdentity ? reentryBinding.token : null
+        }
+        initialRouteVersion={
+          reentryBinding?.targetIdentity === targetIdentity
+            ? reentryBinding.routeVersion
+            : undefined
+        }
+        conversationTarget={conversationTarget}
+        onSnapshot={(view) => {
+          if (targetGenerationRef.current !== renderTargetGeneration) return;
+          onNativeSnapshot?.(view);
+        }}
+        showConversation={showConversation}
+        processFold={nativeProcessFold}
+        // 候选形态没有「已归原生」的说明句（后端只在已归时才给）
+        allowLegacy={!nativeOnly && !windowsReadOnly}
+        routeReason={nativeCandidate ? null : (sendInfo?.interactionRouteReason ?? null)}
+        onRouteChanged={({ abandoned, bindingToken, routeVersion }) => {
+          if (targetGenerationRef.current !== renderTargetGeneration) return;
+          setReentryBinding({ targetIdentity, token: bindingToken, routeVersion });
+          setRouteFallback({
+            sessionId: session.id,
+            kind: "returned",
+            code: null,
+            reason: null,
+            abandoned,
+          });
+          setRouteReloadTick((t) => t + 1);
+        }}
+        onDeclined={(info: NativeDeclineInfo) => {
+          if (targetGenerationRef.current !== renderTargetGeneration) return;
+          if (nativeOnly || windowsReadOnly) return;
+          // 认领被拒 / 不可恢复错误：**立刻**退回旧输入区（路由从未被认领，
+          // 旧写入口本来就不会 409，所以旧发送立刻可用）
+          setRouteFallback({
+            sessionId: session.id,
+            kind: "declined",
+            code: info.code,
+            reason: info.reason,
+            abandoned: 0,
+          });
+          // 评审 R-2：如果是「已被显式交回」被拒（多设备场景），必须重拉 send-info，
+          // 让 routeState 变成 draining —— 否则本端不知道这是退回态，也就没有重入口。
+          if (info.code === "returned_to_legacy") {
+            setRouteReloadTick((t) => t + 1);
+          }
+        }}
+      />
+    );
+  }
+
+  const dshReceiptCards = dshReceipts.actions
+    .filter((item) => !item.awaitingPost && !item.hidden)
+    .map((item) => (
+      <DshSendReceipt
+        key={`${dshReceipts.key}:${item.receipt.actionId}`}
+        item={item}
+        sessionId={session.id}
+        instanceId={session.dshInstanceId}
+        update={dshReceipts.update}
+      />
+    ));
   // 发送能力不可用时仍展示本配对已确认的工作区终态。
   if (!infoReady || sendInfo === null) {
-    if (!sendOutcome?.terminal || !isPairingEpochCurrent(sendOutcome.pairingEpoch)) return null;
+    if (dshRunning)
+      return (
+        <>
+          {dshReceiptCards}
+          <ComposerPrimaryAction
+            action={{ kind: "stop", enabled: dshTurnControl.ready }}
+            onSend={() => {}}
+            onStop={() => void dshTurnControl.stop()}
+            testId="dsh-composer-stop"
+            stopBusy={dshTurnControl.phase === "stopping"}
+            stopLabel={i18n.t("mobile.dshQuestions.stopTurn")}
+          />
+        </>
+      );
+    if (!sendOutcome?.terminal || !isPairingEpochCurrent(sendOutcome.pairingEpoch))
+      return dshReceiptCards.length ? dshReceiptCards : null;
     return (
       <span
         data-testid={
@@ -3276,7 +4260,9 @@ export default function MessageComposer({
   /** B2.4 Important 4：同一草稿的 submitted 待核对期间禁用发送（防隐式重发）；
    *  用户编辑后版本前移（旧横幅已消退）→ 自动放行。 */
   const submittedSameDraft = pendingSubmissions.some(
-    (pending) => (draftVersion ?? renderDraftVersion) === pending.draftVersion
+    (pending) =>
+      (draftVersion ?? renderDraftVersion) === pending.draftVersion &&
+      pending.fingerprint === draftFingerprint
   );
   const canSend =
     injectable &&
@@ -3284,6 +4270,7 @@ export default function MessageComposer({
     !sending &&
     !busy &&
     !submittedSameDraft &&
+    !unknownSameDraft &&
     !attachmentsReadOnly &&
     // UI-3：问答待答时普通 composer 不是作答入口——禁用发送，零问答/正文 POST。
     cardPresence !== "questionFreeText" &&
@@ -3335,11 +4322,142 @@ export default function MessageComposer({
     if (!turnControl) return;
     void turnControl.stop();
   };
+  const fallbackNoticeText = fallenBack ? fallbackNotice(routeFallback) : null;
+
+  /** 评审 R-2：显式重新进入原生。成功 → 清掉本页的退回事实并重拉 send-info；
+   *  失败 → 只改本地提示（服务端零变更，旧路径照常可用）。 */
+  const checkReentry = async (epoch: number): Promise<void> => {
+    const request = reentryRequestRef.current;
+    if (!request) return;
+    const receipt = await readOpenCodeReselectReceipt(
+      session.id,
+      request.requestId,
+      request.windowIdentity
+    ).catch(() => null);
+    if (reentryEpochRef.current !== epoch || reentryRequestRef.current !== request) return;
+    if (receipt?.state === "not_applied" || (receipt?.state === "committed" && !receipt.current)) {
+      reentryRequestRef.current = null;
+      setReentry("failed");
+      return;
+    }
+    if (receipt?.state !== "committed" || receipt.bindingToken !== request.bindingToken) {
+      setReentry("unconfirmed");
+      return;
+    }
+    setReentryBinding({
+      targetIdentity,
+      token: receipt.bindingToken,
+      routeVersion: receipt.routeVersion,
+    });
+    reentryRequestRef.current = null;
+    setRouteFallback(null);
+    setReentry("idle");
+    setRouteReloadTick((tick) => tick + 1);
+  };
+
+  const reenterNative = async (): Promise<void> => {
+    if (reentryBusyRef.current) return;
+    reentryBusyRef.current = true;
+    const epoch = reentryEpochRef.current;
+    let remembered = reentryBinding?.targetIdentity === targetIdentity ? reentryBinding : null;
+    setReentry("pending");
+    try {
+      if (reentryRequestRef.current) {
+        await checkReentry(epoch);
+        return;
+      }
+      if (!remembered) {
+        // 刷新/他端交回后本地没有旧绑定与版本：先只读恢复 draining 路由行状态。
+        // 已显式退回的会话不会被 view 重新认领（评审 R-2），返回的绑定/版本即路由行现状。
+        const view = await fetchOpenCodeView(
+          session.id,
+          undefined,
+          undefined,
+          session.windowIdentity
+        );
+        if (reentryEpochRef.current !== epoch) return;
+        if (
+          view.routeReasonCode === "returned_to_legacy" &&
+          typeof view.bindingToken === "string" &&
+          view.bindingToken &&
+          typeof view.routeVersion === "number" &&
+          Number.isSafeInteger(view.routeVersion) &&
+          view.routeVersion >= 1
+        ) {
+          remembered = {
+            targetIdentity,
+            token: view.bindingToken,
+            routeVersion: view.routeVersion,
+          };
+        }
+      }
+      // 先预览固定候选（只读、零副作用），用户确认的就是这个 previewToken；
+      // 服务端在提交点复核候选未变（B→C 拒绝零变更）。
+      const preview = await previewOpenCodeCandidate(session.id, undefined, session.windowIdentity);
+      if (reentryEpochRef.current !== epoch) return;
+      if (
+        !window.confirm(
+          i18n.t("mobile.openCodeNative.route.reenterConfirmTarget", {
+            directory: preview.candidate.directory,
+            service: preview.candidate.serviceId,
+            pid: preview.candidate.pid,
+          })
+        )
+      ) {
+        setReentry("idle");
+        return;
+      }
+      if (reentryEpochRef.current !== epoch) return;
+      const requestId = newOpenCodeCreateRequestId();
+      reentryRequestRef.current = {
+        requestId,
+        bindingToken: preview.candidate.bindingToken,
+        windowIdentity: session.windowIdentity,
+      };
+      await enterOpenCodeNative(
+        session.id,
+        preview.previousRoute === undefined
+          ? (remembered?.token ?? null)
+          : (preview.previousRoute?.bindingToken ?? null),
+        preview.previousRoute === undefined
+          ? (remembered?.routeVersion ?? null)
+          : (preview.previousRoute?.routeVersion ?? null),
+        preview.previewToken,
+        undefined,
+        OPENCODE_RESELECT_POST_TIMEOUT_MS,
+        requestId,
+        reentryRequestRef.current.windowIdentity
+      );
+      if (reentryEpochRef.current === epoch) await checkReentry(epoch);
+    } catch (e) {
+      if (reentryEpochRef.current !== epoch) return;
+      if (
+        reentryRequestRef.current &&
+        (!(e instanceof ApiError) ||
+          e.status === null ||
+          e.status >= 500 ||
+          [OC_RESPONSE_INVALID_MARKER, "OC_STORE_FAILED"].includes(String(e.data?.reasonCode)))
+      ) {
+        setReentry("unconfirmed");
+        await checkReentry(epoch);
+      } else {
+        reentryRequestRef.current = null;
+        setReentry("failed");
+      }
+    } finally {
+      if (reentryEpochRef.current === epoch) reentryBusyRef.current = false;
+    }
+  };
 
   /** 单回执槽（T4 复评 M3 语义对齐）——作为共享输入状态区的一个条目呈现。 */
   const deliveryReceipt =
     receipt !== null && receipt.kind !== "queued" && receipt.kind !== "codexUnknown" ? (
       <div className="mb-2 flex flex-wrap items-center gap-2">
+        {receipt.kind === "unknown" && (
+          <span data-testid="send-receipt-unknown" className="text-xs text-[var(--status-warn)]">
+            {i18n.t(receipt.message)}
+          </span>
+        )}
         {receipt.kind === "delivered" && (
           <span
             data-testid="send-receipt-delivered"
@@ -3605,7 +4723,7 @@ export default function MessageComposer({
               className="text-xs text-[var(--mut)]"
             >
               {i18n.t("mobile.composer.sendDisabledPrefix")}
-              {sendInfo.reason ?? i18n.t("mobile.composer.sendDisabledFallback")}
+              {sendDisabledCopy(sendInfo)}
             </p>
           ),
           // UI-3：原始 reason code 只进按需诊断，不再拼进面向用户的首行文案。
@@ -3774,6 +4892,7 @@ export default function MessageComposer({
             type="button"
             onClick={() => {
               draftVersionRef.current += 1;
+
               setText(pendingEdit.text);
               if (onEditDraftConsumed) onEditDraftConsumed(pendingEdit.actionId);
               else setPendingEdits((current) => current.filter((draft) => draft !== pendingEdit));
@@ -3786,6 +4905,7 @@ export default function MessageComposer({
             type="button"
             onClick={() => {
               draftVersionRef.current += 1;
+
               setText((current) =>
                 current ? `${current}\n\n${pendingEdit.text}` : pendingEdit.text
               );
@@ -3799,6 +4919,69 @@ export default function MessageComposer({
         </div>
       )}
       <InputStatusArea entries={statusEntries} testId="composer-status" />
+      {dshReceiptCards}
+      {fallbackNoticeText !== null && (
+        <p
+          data-testid="native-route-fallback"
+          className="mb-2 rounded-lg bg-amber-500/10 px-3 py-2 text-xs text-amber-700 dark:text-amber-300"
+        >
+          {fallbackNoticeText}
+        </p>
+      )}
+      {/* 评审 R-2：该会话已被显式交回旧路径——重新进入必须由用户再点一次，
+          绝不由刷新/换端自动撤销（旧输入区此时照常可用）。 */}
+      {routeReturned && (
+        <div
+          data-testid="native-route-reenter"
+          className="mb-2 flex flex-wrap items-center gap-2 rounded-lg bg-[var(--cb)]/40 px-3 py-2 text-xs text-[var(--mut)]"
+        >
+          <span>{i18n.t("mobile.openCodeNative.route.returnedHint")}</span>
+          <button
+            type="button"
+            data-testid="native-route-reenter-button"
+            disabled={reentry === "pending"}
+            onClick={() => void reenterNative()}
+            className="rounded-md border border-[var(--cb)] px-2 py-1 text-xs font-medium text-[var(--fg)] disabled:opacity-50"
+          >
+            {reentry === "pending"
+              ? i18n.t("mobile.openCodeNative.route.reentering")
+              : reentry === "unconfirmed"
+                ? i18n.t("mobile.openCodeNative.reselectCheckRequest")
+                : i18n.t("mobile.openCodeNative.route.reenter")}
+          </button>
+          {reentry === "failed" && (
+            <span
+              data-testid="native-route-reenter-failed"
+              className="text-amber-700 dark:text-amber-300"
+            >
+              {i18n.t("mobile.openCodeNative.route.reenterFailed")}
+            </span>
+          )}
+          {reentry === "unconfirmed" && (
+            <span
+              data-testid="native-route-reenter-unconfirmed"
+              className="text-amber-700 dark:text-amber-300"
+            >
+              {i18n.t("mobile.openCodeNative.route.reenterUnconfirmed")}
+            </span>
+          )}
+        </div>
+      )}
+      {dshTurnControl?.phase === "unknown" && (
+        <p role="status" className="text-xs text-[var(--mut)]">
+          {i18n.t("mobile.codex.queue.interruptUncertain")}
+        </p>
+      )}
+      {dshTurnControl?.phase === "failed" && (
+        <p role="status" className="text-xs text-[var(--mut)]">
+          {i18n.t("mobile.composer.stopUnavailable")}
+        </p>
+      )}
+      {attachmentUnavailableCopy && (
+        <p id="composer-attachment-unavailable" className="text-xs text-[var(--mut)]">
+          {attachmentUnavailableCopy}
+        </p>
+      )}
       {/* C04（队列展示收纳）：codex 队列暂停的解释与恢复入口**只在队列区**
           （CodexQueuePanel）——composer 不再常驻暂停说明/恢复/「本条先发送」；
           发送后只保留简短入队回执。C05：暂停期发送**入队但不派发**（服务端回
@@ -3811,26 +4994,28 @@ export default function MessageComposer({
           其驱动。codexUnknown 由待确认面板接管（下方独立块），不进状态区 */}
       {/* S5：发送结果待确认（第五分类）——面板接管（结束转圈后保留消息与原动作；
           检查是否送达 / 报告问题 / 人工继续三件风险；绝不普通重试） */}
-      {receipt !== null && receipt.kind === "codexUnknown" && (
-        <div className="mb-2">
-          {/* F7：按 actionId 键控重挂——新动作不继承旧动作的核对结论 / 确认臂 /
+      {activeTargetIdentity === targetIdentity &&
+        receipt !== null &&
+        receipt.kind === "codexUnknown" && (
+          <div className="mb-2">
+            {/* F7：按 actionId 键控重挂——新动作不继承旧动作的核对结论 / 确认臂 /
               busy 态；旧面板实例卸载后其核对 promise 的迟到 setState 一并作废 */}
-          <CodexSendRecoveryPanel
-            key={JSON.stringify([session.id, receipt.actionId])}
-            sessionId={session.id}
-            actionId={receipt.actionId}
-            text={receipt.text}
-            deadlineExceeded={receipt.deadline === true}
-            initialReasonCode={receipt.reasonCode}
-            resumedFrom={receipt.resumedFrom}
-            onRetryNewAction={retryNotSent}
-            writeBlocked={attachmentsReadOnly}
-            onReportIssue={(code) => handleReportIssue(code, receipt.actionId)}
-            onSuccessorResolved={handleSuccessorResolved}
-            onDeliveryConfirmed={handleDeliveryConfirmed}
-          />
-        </div>
-      )}
+            <CodexSendRecoveryPanel
+              key={JSON.stringify([session.id, receipt.actionId])}
+              sessionId={session.id}
+              actionId={receipt.actionId}
+              text={receipt.text}
+              deadlineExceeded={receipt.deadline === true}
+              initialReasonCode={receipt.reasonCode}
+              resumedFrom={receipt.resumedFrom}
+              onRetryNewAction={retryNotSent}
+              writeBlocked={attachmentsReadOnly}
+              onReportIssue={(code) => handleReportIssue(code, receipt.actionId)}
+              onSuccessorResolved={handleSuccessorResolved}
+              onDeliveryConfirmed={handleDeliveryConfirmed}
+            />
+          </div>
+        )}
       {/* S5：诊断服务未部署的如实出口由共享状态区按需展开（上方 diagnostic）。 */}
       {/* D8 多列队列表（验收问题 #6）：完整 /session-queue 渲染——逐条预览 + 位次 +
           立即发送/修改/撤回三钮（按条 id，不限本端发送的条目）；「排队中 第 N 位」
@@ -3847,7 +5032,8 @@ export default function MessageComposer({
               // R01 四态（后端口径）：pending 可自动派发；held 硬门保留；reserved
               // 派发占位中；unknown 可能已发送待人工核对。后两态都**不是**「待发送」，
               // 渲染时必须如实区分（否则用户会以为还能自动发）。
-              const state = item.state ?? "pending";
+              const state =
+                item.deliveryState === "unknown" ? "unknown" : (item.state ?? "pending");
               const terminal = state === "held" || state === "unknown";
               const reserved = state === "reserved";
               // F03 repair round 4 + R01：正文可能已发送但落账失败——禁止普通重试，
@@ -3878,9 +5064,11 @@ export default function MessageComposer({
                     data-testid={`queue-position-${item.id}`}
                     className="shrink-0 text-xs text-amber-700 dark:text-amber-300"
                   >
-                    {item.position >= 1
-                      ? i18n.t("mobile.codex.queue.position", { n: item.position })
-                      : i18n.t("mobile.composer.queuedNoPosition")}
+                    {item.deliveryState === "unknown"
+                      ? i18n.t("mobile.composer.queueUnknownPending")
+                      : item.position >= 1
+                        ? i18n.t("mobile.codex.queue.position", { n: item.position })
+                        : i18n.t("mobile.composer.queuedNoPosition")}
                   </span>
                   {/* 逐项状态（F03 repair⑤ + R01）：pending = 可自动派发；held =
                       硬门保留；reserved = 派发占位中；unknown = 结果未知待核对。
@@ -3926,7 +5114,7 @@ export default function MessageComposer({
                       {jumpUnavailableCopy(item.reason)}
                     </span>
                   )}
-                  {reviewRequired && (
+                  {reviewRequired && item.deliveryState !== "unknown" && (
                     <button
                       type="button"
                       data-testid={`queue-recheck-${item.id}`}
@@ -3939,25 +5127,27 @@ export default function MessageComposer({
                       )}
                     </button>
                   )}
-                  <button
-                    type="button"
-                    data-testid="queue-jump"
-                    data-sent-persist-failed={sentPersistFailed ? "true" : undefined}
-                    data-reserved={reserved ? "true" : undefined}
-                    disabled={jumpDisabled}
-                    onClick={() => {
-                      if (jumpDisabled) return;
-                      // F03：运行中插队会打断当前回合——先确认（取消 = 零请求）；
-                      // 非运行态无回合可打断，保持既有直达路径
-                      if (sessionRunning) {
-                        jumpConfirmEpochRef.current = currentPairingEpoch();
-                        setJumpConfirmItem(item);
-                      } else void handleJump(item);
-                    }}
-                    className="rounded-full bg-amber-500/20 px-2 py-0.5 text-xs text-amber-700 disabled:opacity-40 dark:bg-amber-400/20 dark:text-amber-300"
-                  >
-                    {i18n.t("mobile.composer.jumpNow")}
-                  </button>
+                  {session.agentType !== "opencode" && (
+                    <button
+                      type="button"
+                      data-testid="queue-jump"
+                      data-sent-persist-failed={sentPersistFailed ? "true" : undefined}
+                      data-reserved={reserved ? "true" : undefined}
+                      disabled={jumpDisabled}
+                      onClick={() => {
+                        if (jumpDisabled) return;
+                        // F03：运行中插队会打断当前回合——先确认（取消 = 零请求）；
+                        // 非运行态无回合可打断，保持既有直达路径
+                        if (sessionRunning) {
+                          jumpConfirmEpochRef.current = currentPairingEpoch();
+                          setJumpConfirmItem(item);
+                        } else void handleJump(item);
+                      }}
+                      className="rounded-full bg-amber-500/20 px-2 py-0.5 text-xs text-amber-700 disabled:opacity-40 dark:bg-amber-400/20 dark:text-amber-300"
+                    >
+                      {i18n.t("mobile.composer.jumpNow")}
+                    </button>
+                  )}
                   <button
                     type="button"
                     data-testid="queue-edit"
@@ -3984,9 +5174,16 @@ export default function MessageComposer({
               );
             })}
           </ul>
-          <p data-testid="queue-hint" className="mt-1 text-[11px] text-[var(--mut)]">
-            {i18n.t("mobile.composer.queueHint")}
-          </p>
+          {queueItems.some((item) => item.deliveryState !== "unknown") && (
+            <p data-testid="queue-hint" className="mt-1 text-[11px] text-[var(--mut)]">
+              {i18n.t("mobile.composer.queueHint")}
+            </p>
+          )}
+          {queueItems.some((item) => item.deliveryState === "unknown") && (
+            <p data-testid="queue-unknown-hint" className="mt-1 text-[11px] text-[var(--mut)]">
+              {i18n.t("mobile.composer.queueUnknownHint")}
+            </p>
+          )}
         </div>
       )}
       {recallConfirmItem !== null && (
@@ -4093,6 +5290,7 @@ export default function MessageComposer({
                 uploading && a.loaded !== undefined && a.total != null
                   ? Math.min(100, Math.floor((a.loaded / a.total) * 100))
                   : null;
+              const excludeWarning = a.status === "ready" ? a.excludeWarning : undefined;
               return (
                 // 包裹层用 div（块级 flex 项）：chip 是 span、进度条是 div，
                 // 包在 span 里属非法嵌套（span 只能含短语内容）——换 div 即合法
@@ -4113,6 +5311,14 @@ export default function MessageComposer({
                             error: a.error ?? "",
                           })
                         : a.name}
+                    {excludeWarning && (
+                      <span
+                        data-testid="attach-exclude-warning"
+                        className="text-amber-700 dark:text-amber-300"
+                      >
+                        {i18n.t("mobile.openCodeNative.composer.excludeWarning")}
+                      </span>
+                    )}
                     {uploading && a.loaded !== undefined && (
                       <span
                         data-testid={`attach-progress-${a.id}`}
@@ -4128,7 +5334,7 @@ export default function MessageComposer({
                     <button
                       type="button"
                       data-testid={`attach-remove-${a.id}`}
-                      disabled={busy || attachmentsReadOnly}
+                      disabled={busy || attachmentsReadOnly || attachmentUnavailable}
                       aria-label={i18n.t("mobile.composer.removeAttachmentAria", { name: a.name })}
                       onClick={() => removeAttachment(a.id)}
                       className="text-[var(--mut)] hover:text-[var(--mut)]"
@@ -4178,6 +5384,8 @@ export default function MessageComposer({
         onChange={(e) => {
           // Q2：用户编辑即前移草稿版本（在途人工继续的迟到入队不得代清新草稿）
           draftVersionRef.current += 1;
+          if (sendInfo.channels?.includes("dsh_desktop")) releaseSettledDsh();
+          restoredEditRef.current = null;
           setText(e.target.value.slice(0, MAX_SEND_CHARS));
         }}
         onPaste={handlePaste}
@@ -4219,7 +5427,7 @@ export default function MessageComposer({
               multiple
               className="hidden"
               data-testid="attach-file-input"
-              disabled={busy || attachmentsReadOnly}
+              disabled={busy || attachmentsReadOnly || attachmentUnavailable}
               onChange={(e) => {
                 const fs = Array.from(e.target.files ?? []);
                 e.target.value = "";
@@ -4235,7 +5443,7 @@ export default function MessageComposer({
                   ? i18n.t("mobile.composer.attachReadOnlyTitle")
                   : i18n.t("mobile.composer.attachAddTitle")
               }
-              disabled={busy || attachmentsReadOnly}
+              disabled={busy || attachmentsReadOnly || attachmentUnavailable}
               onClick={() => fileInputRef.current?.click()}
               className="ui-button composer-attachment-button"
             >
@@ -4258,15 +5466,23 @@ export default function MessageComposer({
               回归用例定位。运行中且有稿时主位=发送（入队），不再另挂常驻停止钮
               （C11：不得另加常驻停止或插队按钮）。 */}
           <ComposerPrimaryAction
-            action={primaryAction}
+            action={dshRunning ? { kind: "stop", enabled: dshTurnControl.ready } : primaryAction}
             onSend={() => void handleSend()}
-            onStop={handleStopTurn}
+            onStop={dshRunning ? () => void dshTurnControl.stop() : handleStopTurn}
             sendBusy={sending}
-            stopBusy={turnControl?.stopping === true}
-            testId={primaryAction.kind === "stop" ? "composer-stop" : "composer-send"}
+            stopBusy={
+              dshRunning ? dshTurnControl.phase === "stopping" : turnControl?.stopping === true
+            }
+            testId={
+              dshRunning
+                ? "dsh-composer-stop"
+                : primaryAction.kind === "stop"
+                  ? "composer-stop"
+                  : "composer-send"
+            }
             sendLabel={i18n.t("mobile.composer.send")}
             sendingLabel={i18n.t("mobile.composer.sending")}
-            stopLabel={i18n.t("mobile.composer.stop")}
+            stopLabel={i18n.t(dshRunning ? "mobile.dshQuestions.stopTurn" : "mobile.composer.stop")}
             stoppingLabel={i18n.t("mobile.composer.stopStopping")}
           />
         </span>

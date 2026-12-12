@@ -588,11 +588,8 @@ pub fn retract_with_barrier_conn(
     item_id: i64,
 ) -> rusqlite::Result<bool> {
     let tx = conn.unchecked_transaction()?;
-    let removed = tx.execute(
-        "DELETE FROM inject_queue WHERE session_id = ?1 AND id = ?2",
-        params![session_id, item_id],
-    )?;
-    if removed == 0 {
+    // 预检后可能发生认领；在删除屏障的同一事务里再次检查冻结与托管身份。
+    if !super::inject_queue::retract_checked_conn(&tx, session_id, item_id)? {
         // 行已不在：不提交任何屏障变更（回滚是个空操作）
         drop(tx);
         return Ok(false);
@@ -611,7 +608,7 @@ mod tests {
 
     fn mem() -> Connection {
         let conn = Connection::open_in_memory().unwrap();
-        crate::database::schema::init(&conn);
+        crate::database::schema::init(&conn).unwrap();
         conn
     }
 
@@ -746,11 +743,28 @@ mod tests {
         assert!(!delete_barrier_conn(&c, "s1").unwrap());
     }
 
+    #[test]
+    fn retract_rechecks_hold_before_deleting_barrier() {
+        let c = mem();
+        let id = crate::database::dao::inject_queue::enqueue_conn(
+            &c, "s1", "claude", "d", "dev", "pending", 1000,
+        );
+        seed(&c, "s1", id, "boot-A", 10);
+        c.execute(
+            "UPDATE inject_queue SET dispatch_hold = 'unknown' WHERE id = ?1",
+            [id],
+        )
+        .unwrap();
+        assert!(!retract_with_barrier_conn(&c, "s1", id).unwrap());
+        assert!(crate::database::dao::inject_queue::get_conn(&c, id).is_some());
+        assert!(get_barrier_conn(&c, "s1").is_some());
+    }
+
     /// 撤回：删行 + 删屏障同一事务；只删 item_id 匹配的屏障；行不存在时不动屏障
     #[test]
     fn retract_deletes_row_and_matching_barrier() {
         let c = mem();
-        crate::database::schema::init(&c);
+        crate::database::schema::init(&c).unwrap();
         let id = crate::database::dao::inject_queue::enqueue_conn(
             &c,
             "s1",

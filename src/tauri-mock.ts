@@ -25,10 +25,13 @@ import {
   mockProviderAliasUpsert,
   mockUsageCollect,
   mockUsageCostCsv,
+  mockUsageCostTrend,
   mockUsageCosts,
   mockUsageCsv,
   mockUsageDashboard,
   mockUsageDistribution,
+  mockUsageGroupedCosts,
+  mockUsageGroupedTrend,
   mockUsageIdentities,
   mockUsageMode,
   mockUsageRecords,
@@ -919,6 +922,40 @@ if (!isTauri) {
           skippedLost: [],
         });
 
+      // 程序定位（2026-12-08）：浏览器渲染只给假解析结果，不接触真实路径；
+      // get_tool_program / set_tool_program 均为桌面命令，手机端不消费。
+      case "get_tool_program": {
+        const toolId = String(args?.toolId ?? "");
+        const supported = ["claude", "codex", "kimi", "opencode"].includes(toolId);
+        if (!supported) return Promise.reject(`CLI_UNSUPPORTED: ${toolId}`);
+        const explicit = localStorage.getItem(`mam-mock-cli-program-${toolId}`);
+        return Promise.resolve({
+          toolId,
+          resolved: true,
+          source: explicit ? "explicitSetting" : "path",
+          launchEntry: explicit ?? `/mock/bin/${toolId}`,
+          binary: explicit ?? `/mock/bin/${toolId}`,
+          wrapper: false,
+          version: "0.0.0-mock",
+          explicitPath: explicit,
+          error: null,
+        });
+      }
+
+      case "set_tool_program": {
+        const toolId = String(args?.toolId ?? "");
+        if (!["claude", "codex", "kimi", "opencode"].includes(toolId)) {
+          return Promise.reject(`CLI_UNSUPPORTED: ${toolId}`);
+        }
+        const path = args?.path as string | null | undefined;
+        if (path && !path.startsWith("/")) {
+          return Promise.reject("CLI_OVERRIDE_INVALID: mock 只接受绝对路径");
+        }
+        if (path) localStorage.setItem(`mam-mock-cli-program-${toolId}`, path);
+        else localStorage.removeItem(`mam-mock-cli-program-${toolId}`);
+        return Promise.resolve(undefined);
+      }
+
       // 工具管理行（ToolSetting，camelCase）：七工具全量行，浏览器渲染下
       // 设置页「工具管理」分区可出数据
       case "get_tool_settings":
@@ -1127,7 +1164,33 @@ if (!isTauri) {
       case "usage_distribution": {
         const range = (args as { range?: UsageRange } | undefined)?.range ?? { preset: "today" };
         const groupBy = (args as { groupBy?: DistributionGroup } | undefined)?.groupBy ?? "tool";
-        return Promise.resolve(mockUsageDistribution(range, groupBy));
+        // `.then`：fixture 的区间校验是同步 throw，必须装进 promise 才等价于命令 rejected。
+        return Promise.resolve().then(() => mockUsageDistribution(range, groupBy));
+      }
+      // 2026-12-09 用量看板四维 Task 3：分组趋势 / 分组费用（只读 mock 数据源）
+      case "usage_grouped_trend": {
+        const range = (args as { range?: UsageRange } | undefined)?.range ?? { preset: "last7d" };
+        const groupBy = (args as { groupBy?: DistributionGroup } | undefined)?.groupBy ?? "model";
+        return mockUsageMode() === "error"
+          ? Promise.reject({ code: "usage-db-failed", detail: "mam-mock-usage=error" })
+          : Promise.resolve().then(() => mockUsageGroupedTrend(range, groupBy));
+      }
+      case "usage_grouped_costs": {
+        const range = (args as { range?: UsageRange } | undefined)?.range ?? { preset: "last7d" };
+        const groupBy =
+          (args as { groupBy?: DistributionGroup } | undefined)?.groupBy ?? "billingProfile";
+        return mockUsageMode() === "error"
+          ? Promise.reject({ code: "usage-db-failed", detail: "mam-mock-usage=error" })
+          : Promise.resolve().then(() => mockUsageGroupedCosts(range, groupBy));
+      }
+      // 2026-12-09 增量 Task 4：费用时序（与 tests/msw/tauriMocks.ts 共用同源夹具）
+      case "usage_cost_trend": {
+        const range = (args as { range?: UsageRange } | undefined)?.range ?? { preset: "last7d" };
+        const view =
+          (args as { view?: "billingProfile" | "model" | "total" } | undefined)?.view ?? "total";
+        return mockUsageMode() === "error"
+          ? Promise.reject({ code: "usage-db-failed", detail: "mam-mock-usage=error" })
+          : Promise.resolve().then(() => mockUsageCostTrend(range, view));
       }
       case "usage_pricing_get":
         return mockUsageMode() === "error"

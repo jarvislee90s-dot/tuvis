@@ -16,6 +16,7 @@ export interface QuestionChoiceRowProps {
   index: number;
   label: string;
   description?: string;
+  inlineDescription?: boolean;
   checked?: boolean;
   multiSelect?: boolean;
   /** 左侧标记形态：number=旧编号徽标；radio/checkbox=终端同形选择标记 */
@@ -24,6 +25,8 @@ export interface QuestionChoiceRowProps {
   testId?: string;
   /** 来源选项原值（协议卡提交需要原始 value；只作 DOM 数据锚，不参与渲染）。 */
   dataValue?: string;
+  /** 额外 `data-*` 钩子：挂在**按钮本身**上，调用方的既有定位语义不变。 */
+  dataAttributes?: Record<string, string | undefined>;
   onClick: () => void;
 }
 
@@ -31,12 +34,14 @@ export default function QuestionChoiceRow({
   index,
   label,
   description,
+  inlineDescription = false,
   checked = false,
   multiSelect = false,
   marker = "number",
   disabled = false,
   testId,
   dataValue,
+  dataAttributes,
   onClick,
 }: QuestionChoiceRowProps) {
   // 多选契约优先于 marker：没有 multiSelect 契约的调用方不得显示复选语义
@@ -50,7 +55,10 @@ export default function QuestionChoiceRow({
     <button
       type="button"
       data-testid={testId}
-      data-value={dataValue}
+      {...Object.fromEntries(
+        Object.entries(dataAttributes ?? {}).filter(([, value]) => value !== undefined)
+      )}
+      data-value={dataValue ?? dataAttributes?.["data-value"]}
       data-checked={checked ? "true" : undefined}
       data-marker={markerKind}
       aria-pressed={checked}
@@ -111,9 +119,18 @@ export default function QuestionChoiceRow({
         </span>
       )}
       <span className="min-w-0">
-        <span className="block font-medium">{label}</span>
+        <span className={inlineDescription ? "font-medium" : "block font-medium"}>{label}</span>
         {description && (
-          <span className="question-choice-secondary mt-0.5 block text-xs">{description}</span>
+          <span
+            className={
+              inlineDescription
+                ? "text-xs text-[var(--mut)]"
+                : "question-choice-secondary mt-0.5 block text-xs"
+            }
+          >
+            {inlineDescription && " "}
+            {description}
+          </span>
         )}
       </span>
     </button>

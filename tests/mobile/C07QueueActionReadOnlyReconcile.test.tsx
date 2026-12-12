@@ -106,7 +106,7 @@ function WorkspaceComposer({ store }: { store: WorkspaceStore }) {
     <MessageComposer
       expectedHostId="test-host"
       workspaceSendBinding={workspaceSendBinding}
-      session={{ id: "sess-c07-queue" }}
+      session={{ id: "sess-c07-queue", agentType: "codex" }}
       draftText={state.draft}
       draftVersion={state.draftVersion}
       onDraftTextChange={(value) => store.setDraft(WORKSPACE_KEY, value)}
@@ -204,8 +204,8 @@ function installFetch(): void {
     if (parsed.pathname === "/m/api/v1/session-question") {
       return json({ available: false, questions: [] });
     }
-    if (parsed.pathname === "/m/api/v1/session-queue") {
-      return json({ items: [] });
+    if (parsed.pathname === "/m/api/v1/session-queue/guarded") {
+      return json({ hostId: "test-host", items: [] });
     }
     if (parsed.pathname === "/m/api/v1/session-files") {
       return json({ files: [], truncated: false });

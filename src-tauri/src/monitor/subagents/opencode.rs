@@ -8,6 +8,7 @@
 //! output→output；tokens_reasoning 不计入展示合计（§4.2）。
 
 use super::{ms_to_iso, sort_views, SubagentStatus, SubagentView, TokenUsage, ACTIVE_SECS};
+use rusqlite::Connection;
 use std::path::Path;
 
 /// 生产入口
@@ -80,29 +81,20 @@ pub(crate) fn collect_with(db_path: &Path, session_id: &str, now_ms: i64) -> Vec
     views
 }
 
-/// 回报提醒打标锚（#151 全工具化）：子会话 time_updated 毫秒列表。取原始活动
-/// 毫秒、不经 Running/Idle 分诊——90s 活跃窗滞后会让「刚完成 10s」的子代理
-/// 在视图里还是 Running，恰是打标最需要的时刻。SQLite 查询即最新（豁免
-/// L2/L3 预算纪律），绿会话闸住成本（一次 readonly 连接 + parent_id 等值查询）。
-pub fn child_updated_anchors(session_id: &str) -> Vec<i64> {
-    let Some(db) = dirs::home_dir().map(|h| {
-        h.join(".local")
-            .join("share")
-            .join("opencode")
-            .join("opencode.db")
-    }) else {
-        return Vec::new();
-    };
-    child_updated_anchors_with(&db, session_id)
-}
-
-/// 可注入核心（db 路径注入；测试 tempdir）
-pub(crate) fn child_updated_anchors_with(db_path: &Path, session_id: &str) -> Vec<i64> {
+/// 测试通过临时路径打开独立连接。
+#[cfg(test)]
+fn child_updated_anchors_with(db_path: &Path, session_id: &str) -> Vec<i64> {
     let Some(conn) = crate::monitor::sqlite::open_readonly_with_timeout(db_path) else {
         return Vec::new();
     };
+    child_updated_anchors_conn(&conn, session_id)
+}
+
+/// 回报打标使用子会话原始活动时间；与父会话共用连接，避免路径替换后跨库拼接。
+/// 查询只在有非空消息的空闲会话执行，以 `parent_id` 限定范围。
+pub(crate) fn child_updated_anchors_conn(conn: &Connection, session_id: &str) -> Vec<i64> {
     // 2.x 判据单点（同 collect_with）
-    if !crate::monitor::opencode_parser::schema_is_v2(&conn) {
+    if !crate::monitor::opencode_parser::schema_is_v2(conn) {
         return Vec::new();
     }
     let sql = "SELECT time_updated FROM session_v2 \

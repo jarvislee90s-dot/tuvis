@@ -1,3 +1,4 @@
+import { installConfirmedTarget, resetConfirmedTarget } from "./support/confirmedTarget";
 // T12 · Codex Desktop D23 逐回合接力（前端契约测试）
 //
 // 边界说明（职责分工，避免把模拟当实现）：
@@ -28,11 +29,13 @@ beforeAll(async () => {
 
 afterEach(() => {
   cleanup();
+  resetConfirmedTarget();
   vi.unstubAllGlobals();
   vi.restoreAllMocks();
 });
 
 beforeEach(() => {
+  installConfirmedTarget({ sessions: [["sess-1", "codex"]] });
   let actionSequence = 0;
   vi.spyOn(codexIpcApi, "newActionId").mockImplementation(() => `user-${++actionSequence}`);
   sendPosts.length = 0;
@@ -275,10 +278,8 @@ async function sendText(text: string) {
   await flushAsync();
 }
 
-async function openQueuePanel() {
-  await screen.findByTestId("codex-queue-toggle");
-  fireEvent.click(screen.getByTestId("codex-queue-toggle"));
-  await screen.findByTestId("codex-queue-panel");
+async function waitForComposer() {
+  await screen.findByTestId("composer-input");
 }
 
 // ============================================================
@@ -291,7 +292,7 @@ describe("CodexD23Queue：逐回合接力只产出一条正文", () => {
     installFetch(sim);
 
     const view = render(<D23Host running externalRefresh={0} />);
-    await openQueuePanel();
+    await waitForComposer();
 
     // A 运行期间用户发送 B、C：只产生两次**用户** POST，无自动出站。
     await sendText("B 正文");
@@ -334,7 +335,7 @@ describe("CodexD23Queue：逐回合接力只产出一条正文", () => {
     // 重启（前端重挂载）同样不改变出站序列；C 仍在账本待发。
     view.unmount();
     render(<D23Host running externalRefresh={10} />);
-    await openQueuePanel();
+    await waitForComposer();
     await flushAsync();
     expect(sim.relayOutbound.map((item) => item.body)).toEqual(["B 正文"]);
     expect(sendPosts).toEqual(["B 正文", "C 正文"]);
@@ -354,7 +355,7 @@ describe("CodexD23Queue：逐回合接力只产出一条正文", () => {
     const sim = new D23HostSim();
     installFetch(sim);
     const view = render(<D23Host running externalRefresh={0} />);
-    await openQueuePanel();
+    await waitForComposer();
     await sendText("B 正文");
     await sendText("C 正文");
 
@@ -378,7 +379,7 @@ describe("CodexD23Queue：逐回合接力只产出一条正文", () => {
     // 重启：未知 B 不得被拆发/重发；C 仍需等真实回合终态。
     view.unmount();
     render(<D23Host running={false} externalRefresh={10} />);
-    await openQueuePanel();
+    await waitForComposer();
     await flushAsync();
     expect(sim.relayOutbound.map((item) => item.body)).toEqual(["B 正文"]);
     expect(sendPosts).toEqual(["B 正文", "C 正文"]);
@@ -404,7 +405,7 @@ describe("CodexD23Queue：逐回合接力只产出一条正文", () => {
     installFetch(sim);
 
     render(<D23Host running={false} externalRefresh={0} />);
-    await openQueuePanel();
+    await waitForComposer();
     // 两个旧成员是历史行：只显示状态，不出现任何逐项动作/重试入口。
     for (const id of ["legacy-a", "legacy-b"]) {
       await waitFor(() => expect(screen.getByTestId(`codex-queue-row-${id}`)).toBeTruthy());

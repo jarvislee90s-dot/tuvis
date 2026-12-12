@@ -1,5 +1,13 @@
 import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+import {
+  DEFAULT_TEST_HOST_ID,
+  installConfirmedTarget,
+  resetConfirmedTarget,
+} from "./support/confirmedTarget";
+beforeEach(() => installConfirmedTarget());
+afterEach(() => resetConfirmedTarget());
+
 import ApproveCard from "@/mobile/ApproveCard";
 import QuestionCard from "@/mobile/QuestionCard";
 import { __resetDeliveryHoldMemoryForTests } from "@/mobile/questionDeliveryHold";
@@ -141,7 +149,7 @@ describe("QuestionCard：问答卡渲染与应答（批次乙 T8）", () => {
   it("单选渲染：题干（header 徽标 + question）+ 选项按钮（编号+label+description）", async () => {
     installFetch();
     routes.question = singleQuestionInfo();
-    render(<QuestionCard session={{ id: "sess-1" }} />);
+    render(<QuestionCard session={{ agentType: "codex", id: "sess-1" }} />);
     expect(await screen.findByTestId("question-card")).toBeTruthy();
     expect(screen.getByTestId("question-card").getAttribute("data-mode")).toBe("single");
     expect(screen.getByTestId("question-header").textContent).toBe("Next step");
@@ -173,13 +181,15 @@ describe("QuestionCard：问答卡渲染与应答（批次乙 T8）", () => {
     installFetch();
     routes.question = singleQuestionInfo();
     routes.answer = { status: "key_sent" };
-    render(<QuestionCard session={{ id: "sess-1" }} />);
+    render(<QuestionCard session={{ agentType: "codex", id: "sess-1" }} />);
     fireEvent.click(await screen.findByTestId("question-option-1")); // UI 第 2 项
     expect(await screen.findByTestId("question-sent").then((el) => el.textContent)).toBe(
       "已发送按键"
     );
     expect(answerCalls()).toHaveLength(1);
     expect(JSON.parse(String((answerCalls()[0][1] as RequestInit).body))).toEqual({
+      expectedHostId: DEFAULT_TEST_HOST_ID,
+      agentType: "codex",
       sessionId: "sess-1",
       action: "select",
       index: 1,
@@ -195,7 +205,7 @@ describe("QuestionCard：问答卡渲染与应答（批次乙 T8）", () => {
     installFetch();
     routes.question = multiQuestionInfo();
     routes.answer = { status: "key_sent" };
-    render(<QuestionCard session={{ id: "sess-2" }} />);
+    render(<QuestionCard session={{ agentType: "codex", id: "sess-2" }} />);
     const card = await screen.findByTestId("question-card");
     expect(card.getAttribute("data-mode")).toBe("multi");
     // 未勾选：提交钮禁用（防空提交）
@@ -222,10 +232,33 @@ describe("QuestionCard：问答卡渲染与应答（批次乙 T8）", () => {
     expect(await screen.findByTestId("question-sent")).toBeTruthy();
     const bodies = answerCalls().map((c) => JSON.parse(String((c[1] as RequestInit).body)));
     expect(bodies).toEqual([
-      { sessionId: "sess-2", action: "toggle", index: 0 },
-      { sessionId: "sess-2", action: "toggle", index: 2 },
-      { sessionId: "sess-2", action: "toggle", index: 0 },
-      { sessionId: "sess-2", action: "submit" },
+      {
+        expectedHostId: DEFAULT_TEST_HOST_ID,
+        agentType: "codex",
+        sessionId: "sess-2",
+        action: "toggle",
+        index: 0,
+      },
+      {
+        expectedHostId: DEFAULT_TEST_HOST_ID,
+        agentType: "codex",
+        sessionId: "sess-2",
+        action: "toggle",
+        index: 2,
+      },
+      {
+        expectedHostId: DEFAULT_TEST_HOST_ID,
+        agentType: "codex",
+        sessionId: "sess-2",
+        action: "toggle",
+        index: 0,
+      },
+      {
+        expectedHostId: DEFAULT_TEST_HOST_ID,
+        agentType: "codex",
+        sessionId: "sess-2",
+        action: "submit",
+      },
     ]);
   });
 
@@ -234,7 +267,7 @@ describe("QuestionCard：问答卡渲染与应答（批次乙 T8）", () => {
     routes.question = multiQuestionInfo();
     // 回执带 checked（claude 切勾闭环的屏读核验真值）
     routes.answer = { status: "key_sent", done: true, stage: "toggle-row", checked: true };
-    render(<QuestionCard session={{ id: "sess-2b" }} />);
+    render(<QuestionCard session={{ agentType: "codex", id: "sess-2b" }} />);
     const card = await screen.findByTestId("question-card");
     // 初始：未勾 → 字形 [ ]（与终端多选屏同形，2026-09-24「手机端同步终端操作逻辑」）
     expect(card.textContent).toContain("[ ]");
@@ -262,7 +295,7 @@ describe("QuestionCard：问答卡渲染与应答（批次乙 T8）", () => {
     installFetch();
     routes.question = multiQuestionInfo();
     routes.answer = { status: "key_sent" };
-    render(<QuestionCard session={{ id: "sess-2c" }} />);
+    render(<QuestionCard session={{ agentType: "codex", id: "sess-2c" }} />);
     await screen.findByTestId("question-card");
     fireEvent.click(screen.getByTestId("question-option-0"));
     await flushAsync();
@@ -276,7 +309,7 @@ describe("QuestionCard：问答卡渲染与应答（批次乙 T8）", () => {
     installFetch();
     routes.question = singleQuestionInfo();
     routes.answer = { status: "key_sent" };
-    render(<QuestionCard session={{ id: "sess-3" }} />);
+    render(<QuestionCard session={{ agentType: "codex", id: "sess-3" }} />);
     const cancel = await screen.findByTestId("question-cancel");
     // #80（2026-10-18 裁决放开）：codex cancel = esc 中断整个回合（破坏性语义，
     // 非 claude 的 is_error 拒答）——按钮文案前置警示（mobile.question.cancelInterrupt），
@@ -285,6 +318,8 @@ describe("QuestionCard：问答卡渲染与应答（批次乙 T8）", () => {
     fireEvent.click(cancel);
     expect(await screen.findByTestId("question-sent")).toBeTruthy();
     expect(JSON.parse(String((answerCalls()[0][1] as RequestInit).body))).toEqual({
+      expectedHostId: DEFAULT_TEST_HOST_ID,
+      agentType: "codex",
       sessionId: "sess-3",
       action: "cancel",
     });
@@ -317,7 +352,7 @@ describe("QuestionCard：问答卡渲染与应答（批次乙 T8）", () => {
         },
       ],
     };
-    const { container } = render(<QuestionCard session={{ id: "sess-4" }} />);
+    const { container } = render(<QuestionCard session={{ agentType: "codex", id: "sess-4" }} />);
     expect(await screen.findByTestId("question-card")).toBeTruthy();
     expect(screen.getByTestId("question-card").getAttribute("data-mode")).toBe("readonly");
     expect(screen.getByTestId("question-readonly-0").textContent).toContain("First?");
@@ -336,7 +371,9 @@ describe("QuestionCard：问答卡渲染与应答（批次乙 T8）", () => {
   it("answerable=false（工具键序未验）：只读卡渲染题干+选项文本，零注入按钮", async () => {
     installFetch();
     routes.question = singleQuestionInfo({ answerable: false });
-    const { container } = render(<QuestionCard session={{ id: "sess-codex" }} />);
+    const { container } = render(
+      <QuestionCard session={{ agentType: "codex", id: "sess-codex" }} />
+    );
     expect(await screen.findByTestId("question-card")).toBeTruthy();
     expect(screen.getByTestId("question-card").getAttribute("data-mode")).toBe("tool-readonly");
     // 题干与选项以**文本**呈现（用户能读到问题内容——JSON 裸奔问题在此消失）
@@ -375,7 +412,7 @@ describe("QuestionCard：问答卡渲染与应答（批次乙 T8）", () => {
       return new Response(JSON.stringify(multiQuestionInfo()), { status: 200 });
     });
     vi.stubGlobal("fetch", fetchMock);
-    render(<QuestionCard session={{ id: "sess-t5a" }} />);
+    render(<QuestionCard session={{ agentType: "codex", id: "sess-t5a" }} />);
     await screen.findByTestId("question-card");
     fireEvent.click(screen.getByTestId("question-option-0"));
     await flushAsync();
@@ -407,7 +444,7 @@ describe("QuestionCard：问答卡渲染与应答（批次乙 T8）", () => {
       error:
         "已发回车但屏上未出现 Review 确认屏（未见「review your answers」/「ready to submit」）——已中止，未发确认键；请人工核对终端",
     };
-    render(<QuestionCard session={{ id: "sess-t5b" }} />);
+    render(<QuestionCard session={{ agentType: "codex", id: "sess-t5b" }} />);
     await screen.findByTestId("question-card");
     fireEvent.click(screen.getByTestId("question-option-0"));
     await flushAsync();
@@ -429,7 +466,7 @@ describe("QuestionCard：问答卡渲染与应答（批次乙 T8）", () => {
     installFetch();
     routes.question = singleQuestionInfo();
     routes.answer = { status: "failed" };
-    render(<QuestionCard session={{ id: "sess-malformed" }} />);
+    render(<QuestionCard session={{ agentType: "codex", id: "sess-malformed" }} />);
     fireEvent.click(await screen.findByTestId("question-option-0"));
     const error = await screen.findByTestId("question-error");
     expect(error.textContent).toContain("提交失败");
@@ -440,7 +477,7 @@ describe("QuestionCard：问答卡渲染与应答（批次乙 T8）", () => {
     installFetch();
     routes.question = multiQuestionInfo();
     routes.answer = { status: "key_sent", done: true, stage: "receipt", verified: false };
-    render(<QuestionCard session={{ id: "sess-t5c" }} />);
+    render(<QuestionCard session={{ agentType: "codex", id: "sess-t5c" }} />);
     await screen.findByTestId("question-card");
     fireEvent.click(screen.getByTestId("question-option-0"));
     await flushAsync();
@@ -455,7 +492,7 @@ describe("QuestionCard：问答卡渲染与应答（批次乙 T8）", () => {
     installFetch();
     routes.question = singleQuestionInfo({ freeText: true });
     routes.answer = { status: "key_sent", done: true, stage: "free-text", verified: true };
-    render(<QuestionCard session={{ id: "sess-t5d" }} />);
+    render(<QuestionCard session={{ agentType: "codex", id: "sess-t5d" }} />);
     await screen.findByTestId("question-card");
     // 输入框与发送钮在场；空文本时发送钮禁用（防空提交）
     const input = (await screen.findByTestId("question-freetext-input")) as HTMLInputElement;
@@ -469,7 +506,13 @@ describe("QuestionCard：问答卡渲染与应答（批次乙 T8）", () => {
     // POST body：action=freeText + text 原文（归一在后端；前端不加工）
     const bodies = answerCalls().map((c) => JSON.parse(String((c[1] as RequestInit).body)));
     expect(bodies).toEqual([
-      { sessionId: "sess-t5d", action: "freeText", text: "green tea please" },
+      {
+        expectedHostId: DEFAULT_TEST_HOST_ID,
+        agentType: "codex",
+        sessionId: "sess-t5d",
+        action: "freeText",
+        text: "green tea please",
+      },
     ]);
     // 成功后输入框清空（已投递；留着会让用户以为没发出去）——但终态下输入框整块不渲染
     expect(screen.queryByTestId("question-freetext-input")).toBeNull();
@@ -480,7 +523,7 @@ describe("QuestionCard：问答卡渲染与应答（批次乙 T8）", () => {
     routes.question = singleQuestionInfo({ freeText: true });
     routes.answerStatus = 409;
     routes.answerBody = { status: "held", error: "terminal_input_required" };
-    render(<QuestionCard session={{ id: "sess-question-macos" }} />);
+    render(<QuestionCard session={{ agentType: "codex", id: "sess-question-macos" }} />);
     const input = (await screen.findByTestId("question-freetext-input")) as HTMLInputElement;
     fireEvent.change(input, { target: { value: "我的回答" } });
     fireEvent.click(screen.getByTestId("question-freetext-send"));
@@ -491,7 +534,13 @@ describe("QuestionCard：问答卡渲染与应答（批次乙 T8）", () => {
     expect(input.value).toBe("我的回答");
     expect(screen.queryByTestId("question-sent")).toBeNull();
     expect(answerCalls().map((c) => JSON.parse(String((c[1] as RequestInit).body)))).toEqual([
-      { sessionId: "sess-question-macos", action: "freeText", text: "我的回答" },
+      {
+        expectedHostId: DEFAULT_TEST_HOST_ID,
+        agentType: "codex",
+        sessionId: "sess-question-macos",
+        action: "freeText",
+        text: "我的回答",
+      },
     ]);
   });
 
@@ -504,7 +553,7 @@ describe("QuestionCard：问答卡渲染与应答（批次乙 T8）", () => {
     installFetch();
     routes.question = multiQuestionInfo();
     routes.question.freeText = true; // 工具支持，但题目是多选 → 仍不给
-    render(<QuestionCard session={{ id: "sess-t5e" }} />);
+    render(<QuestionCard session={{ agentType: "codex", id: "sess-t5e" }} />);
     await screen.findByTestId("question-card");
     // 勾选路与提交钮照常（多选的主路径）
     expect(await screen.findByTestId("question-option-0")).toBeTruthy();
@@ -525,7 +574,7 @@ describe("QuestionCard：问答卡渲染与应答（批次乙 T8）", () => {
     const info = singleQuestionInfo();
     delete (info as { freeText?: boolean }).freeText;
     routes.question = info;
-    render(<QuestionCard session={{ id: "sess-t5f" }} />);
+    render(<QuestionCard session={{ agentType: "codex", id: "sess-t5f" }} />);
     await screen.findByTestId("question-card");
     expect(screen.queryByTestId("question-freetext-input")).toBeNull();
     expect(screen.queryByTestId("question-freetext-send")).toBeNull();
@@ -537,7 +586,7 @@ describe("QuestionCard：问答卡渲染与应答（批次乙 T8）", () => {
     routes.question = singleQuestionInfo({ freeText: true });
     routes.answerStatus = 409;
     routes.answerBody = { error: "tool_readonly" };
-    render(<QuestionCard session={{ id: "sess-t5g" }} />);
+    render(<QuestionCard session={{ agentType: "codex", id: "sess-t5g" }} />);
     await screen.findByTestId("question-card");
     fireEvent.change(await screen.findByTestId("question-freetext-input"), {
       target: { value: "hi" },
@@ -551,7 +600,7 @@ describe("QuestionCard：问答卡渲染与应答（批次乙 T8）", () => {
   it("answerable 缺省（旧后端）：仍走可作答路径（前向兼容）", async () => {
     installFetch();
     // 夹具不带 answerable 字段
-    render(<QuestionCard session={{ id: "sess-legacy" }} />);
+    render(<QuestionCard session={{ agentType: "codex", id: "sess-legacy" }} />);
     expect(await screen.findByTestId("question-option-0")).toBeTruthy();
     expect(screen.queryByTestId("question-tool-readonly-hint")).toBeNull();
   });
@@ -559,12 +608,14 @@ describe("QuestionCard：问答卡渲染与应答（批次乙 T8）", () => {
   it("available=false / 拉取失败：组件自隐（container empty）", async () => {
     installFetch();
     routes.question = singleQuestionInfo({ available: false, questions: [] });
-    const { container } = render(<QuestionCard session={{ id: "sess-5" }} />);
+    const { container } = render(<QuestionCard session={{ agentType: "codex", id: "sess-5" }} />);
     await flushAsync();
     expect(container.firstElementChild).toBeNull();
     cleanup();
     routes.questionNetworkFail = true;
-    const { container: c2 } = render(<QuestionCard session={{ id: "sess-5" }} />);
+    const { container: c2 } = render(
+      <QuestionCard session={{ agentType: "codex", id: "sess-5" }} />
+    );
     await flushAsync();
     expect(c2.firstElementChild).toBeNull();
   });
@@ -573,7 +624,7 @@ describe("QuestionCard：问答卡渲染与应答（批次乙 T8）", () => {
     installFetch();
     routes.question = singleQuestionInfo();
     routes.answer = { status: "failed", error: "投递进行中，请稍后重试" };
-    render(<QuestionCard session={{ id: "sess-6" }} />);
+    render(<QuestionCard session={{ agentType: "codex", id: "sess-6" }} />);
     fireEvent.click(await screen.findByTestId("question-option-0"));
     expect(await screen.findByTestId("question-error").then((el) => el.textContent)).toContain(
       "投递进行中，请稍后重试"
@@ -597,7 +648,7 @@ describe("QuestionCard：问答卡渲染与应答（批次乙 T8）", () => {
     for (const [status, body, copy] of cases) {
       routes.answerStatus = status;
       routes.answerBody = body;
-      const { unmount } = render(<QuestionCard session={{ id: "sess-7" }} />);
+      const { unmount } = render(<QuestionCard session={{ agentType: "codex", id: "sess-7" }} />);
       fireEvent.click(await screen.findByTestId("question-option-0"));
       expect(await screen.findByTestId("question-error").then((el) => el.textContent)).toContain(
         copy
@@ -614,7 +665,7 @@ describe("QuestionCard：问答卡渲染与应答（批次乙 T8）", () => {
     // ① 后端带 reason：原样渲染（文案单一来源在 api.rs 的 APP_FORM_PENDING_REASON）
     routes.answerStatus = 409;
     routes.answerBody = { error: "app_form_pending", reason: REASON };
-    const first = render(<QuestionCard session={{ id: "sess-app-form" }} />);
+    const first = render(<QuestionCard session={{ agentType: "codex", id: "sess-app-form" }} />);
     fireEvent.click(await screen.findByTestId("question-option-0"));
     const el = await screen.findByTestId("question-error");
     expect(el.textContent).toBe(REASON);
@@ -623,7 +674,7 @@ describe("QuestionCard：问答卡渲染与应答（批次乙 T8）", () => {
     cleanup();
     // ② 无 reason（旧后端/异体）：同义兜底，仍不是无意义串
     routes.answerBody = { error: "app_form_pending" };
-    render(<QuestionCard session={{ id: "sess-app-form" }} />);
+    render(<QuestionCard session={{ agentType: "codex", id: "sess-app-form" }} />);
     fireEvent.click(await screen.findByTestId("question-option-0"));
     const el2 = await screen.findByTestId("question-error");
     expect(el2.textContent).toBe(REASON);
@@ -639,7 +690,7 @@ describe("QuestionCard：T04 字号同口径", () => {
   it("t04_question_content_in_font_scale_scope_while_actions_and_header_stay_fixed", async () => {
     installFetch();
     routes.question = singleQuestionInfo();
-    render(<QuestionCard session={{ id: "sess-font" }} fontScale={1.25} />);
+    render(<QuestionCard session={{ agentType: "codex", id: "sess-font" }} fontScale={1.25} />);
     await screen.findByTestId("question-card");
     // 题干与选项在 [data-font-scale] 作用域内（text-sm 相对档位，100% = 14px 基准）；
     // 题干/选项是同档位的两个作用域兄弟（值一致即可，不要求同一节点）
@@ -662,7 +713,7 @@ describe("QuestionCard：T04 字号同口径", () => {
     // 面积不随档位缩放）。
     installFetch();
     routes.question = singleQuestionInfo({ freeText: true });
-    render(<QuestionCard session={{ id: "sess-font-ft" }} fontScale={1.25} />);
+    render(<QuestionCard session={{ agentType: "codex", id: "sess-font-ft" }} fontScale={1.25} />);
     await screen.findByTestId("question-card");
     const input = screen.getByTestId("question-freetext-input");
     expect(input.closest("[data-font-scale]")?.getAttribute("data-font-scale")).toBe("1.25");
@@ -686,7 +737,7 @@ describe("QuestionCard：T04 字号同口径", () => {
     info.freeText = true;
     info.navBoth = true;
     routes.question = info;
-    render(<QuestionCard session={{ id: "sess-font-mft" }} fontScale={1.25} />);
+    render(<QuestionCard session={{ agentType: "codex", id: "sess-font-mft" }} fontScale={1.25} />);
     await screen.findByTestId("question-card");
     const input = screen.getByTestId("question-multi-freetext-input");
     expect(input.closest("[data-font-scale]")?.getAttribute("data-font-scale")).toBe("1.25");
@@ -709,8 +760,8 @@ describe("QuestionCard 与 ApproveCard 联合（硬约束① UI 面）", () => {
     // 同层挂载（SessionDetail 同构：approve-*/question-*/composer- 前缀互异）
     const { container } = render(
       <div>
-        <ApproveCard key="approve-sess-8" session={{ id: "sess-8" }} />
-        <QuestionCard key="question-sess-8" session={{ id: "sess-8" }} />
+        <ApproveCard key="approve-sess-8" session={{ agentType: "codex", id: "sess-8" }} />
+        <QuestionCard key="question-sess-8" session={{ agentType: "codex", id: "sess-8" }} />
       </div>
     );
     // 问答卡在场（单选渲染就绪）
@@ -731,8 +782,8 @@ describe("QuestionCard 与 ApproveCard 联合（硬约束① UI 面）", () => {
     routes.question = singleQuestionInfo({ available: false, questions: [] });
     render(
       <div>
-        <ApproveCard key="approve-sess-9" session={{ id: "sess-9" }} />
-        <QuestionCard key="question-sess-9" session={{ id: "sess-9" }} />
+        <ApproveCard key="approve-sess-9" session={{ agentType: "codex", id: "sess-9" }} />
+        <QuestionCard key="question-sess-9" session={{ agentType: "codex", id: "sess-9" }} />
       </div>
     );
     await flushAsync();
@@ -784,7 +835,7 @@ describe("QuestionCard：E4 多题交互（multiQuestion 旗标）", () => {
     installFetch();
     routes.question = twoQuestionInteractive();
     routes.answer = { status: "key_sent" };
-    render(<QuestionCard session={{ id: "sess-e4-mq" }} />);
+    render(<QuestionCard session={{ agentType: "codex", id: "sess-e4-mq" }} />);
     await screen.findByTestId("question-multi-current");
     expect(screen.getByTestId("question-multi-current").textContent).toContain("First?");
     // 答第 1 题（单选）→ 本地推进到第 2 题（questionIndex=0 上行）
@@ -810,11 +861,43 @@ describe("QuestionCard：E4 多题交互（multiQuestion 旗标）", () => {
     expect(await screen.findByTestId("question-sent")).toBeTruthy();
     const bodies = answerCalls().map((c) => JSON.parse(String((c[1] as RequestInit).body)));
     expect(bodies).toEqual([
-      { sessionId: "sess-e4-mq", action: "select", index: 0, questionIndex: 0 },
-      { sessionId: "sess-e4-mq", action: "toggle", index: 0, questionIndex: 1 },
-      { sessionId: "sess-e4-mq", action: "toggle", index: 1, questionIndex: 1 },
-      { sessionId: "sess-e4-mq", action: "advance", direction: "next" },
-      { sessionId: "sess-e4-mq", action: "submit" },
+      {
+        expectedHostId: DEFAULT_TEST_HOST_ID,
+        agentType: "codex",
+        sessionId: "sess-e4-mq",
+        action: "select",
+        index: 0,
+        questionIndex: 0,
+      },
+      {
+        expectedHostId: DEFAULT_TEST_HOST_ID,
+        agentType: "codex",
+        sessionId: "sess-e4-mq",
+        action: "toggle",
+        index: 0,
+        questionIndex: 1,
+      },
+      {
+        expectedHostId: DEFAULT_TEST_HOST_ID,
+        agentType: "codex",
+        sessionId: "sess-e4-mq",
+        action: "toggle",
+        index: 1,
+        questionIndex: 1,
+      },
+      {
+        expectedHostId: DEFAULT_TEST_HOST_ID,
+        agentType: "codex",
+        sessionId: "sess-e4-mq",
+        action: "advance",
+        direction: "next",
+      },
+      {
+        expectedHostId: DEFAULT_TEST_HOST_ID,
+        agentType: "codex",
+        sessionId: "sess-e4-mq",
+        action: "submit",
+      },
     ]);
   });
 
@@ -827,14 +910,21 @@ describe("QuestionCard：E4 多题交互（multiQuestion 旗标）", () => {
     mqFirst.questions[1].multiSelect = false;
     routes.question = mqFirst;
     routes.answer = { status: "key_sent" };
-    render(<QuestionCard session={{ id: "sess-e4-misalign" }} />);
+    render(<QuestionCard session={{ agentType: "codex", id: "sess-e4-misalign" }} />);
     await screen.findByTestId("question-multi-current");
     fireEvent.click(screen.getByTestId("question-multi-option-0"));
     await flushAsync();
     expect(screen.getByTestId("question-multi-current").textContent).toContain("First?");
     const bodies = answerCalls().map((c) => JSON.parse(String((c[1] as RequestInit).body)));
     expect(bodies).toEqual([
-      { sessionId: "sess-e4-misalign", action: "toggle", index: 0, questionIndex: 0 },
+      {
+        expectedHostId: DEFAULT_TEST_HOST_ID,
+        agentType: "codex",
+        sessionId: "sess-e4-misalign",
+        action: "toggle",
+        index: 0,
+        questionIndex: 0,
+      },
     ]);
   });
 
@@ -846,7 +936,7 @@ describe("QuestionCard：E4 多题交互（multiQuestion 旗标）", () => {
     routes.question = mq;
     // 前半程：advance 正常前移（advanced:true——claude 走位到 Next+回车成功的回执）
     routes.answer = { status: "key_sent", done: true, stage: "advance", advanced: true };
-    render(<QuestionCard session={{ id: "sess-e4-advfalse" }} />);
+    render(<QuestionCard session={{ agentType: "codex", id: "sess-e4-advfalse" }} />);
     await screen.findByTestId("question-multi-current");
     // 第 1 题（多选）勾选 → 切换题目 → 第 2 题
     fireEvent.click(screen.getByTestId("question-multi-option-0"));
@@ -879,7 +969,7 @@ describe("QuestionCard：E4 多题交互（multiQuestion 旗标）", () => {
     mq.questions[1].multiSelect = false;
     routes.question = mq;
     routes.answer = { status: "key_sent" };
-    render(<QuestionCard session={{ id: "sess-e4-last" }} />);
+    render(<QuestionCard session={{ agentType: "codex", id: "sess-e4-last" }} />);
     await screen.findByTestId("question-multi-current");
     // 第 1 题（多选）勾选 → 切换题目 → 第 2 题
     fireEvent.click(screen.getByTestId("question-multi-option-0"));
@@ -899,12 +989,16 @@ describe("QuestionCard：E4 多题交互（multiQuestion 旗标）", () => {
     expect(screen.getByTestId("question-multi-current").textContent).toContain("First?");
     const bodies = answerCalls().map((c) => JSON.parse(String((c[1] as RequestInit).body)));
     expect(bodies[2]).toEqual({
+      expectedHostId: DEFAULT_TEST_HOST_ID,
+      agentType: "codex",
       sessionId: "sess-e4-last",
       action: "select",
       index: 1,
       questionIndex: 1,
     });
     expect(bodies[3]).toEqual({
+      expectedHostId: DEFAULT_TEST_HOST_ID,
+      agentType: "codex",
       sessionId: "sess-e4-last",
       action: "advance",
       direction: "prev",
@@ -915,7 +1009,7 @@ describe("QuestionCard：E4 多题交互（multiQuestion 旗标）", () => {
     installFetch();
     routes.question = twoQuestionInteractive();
     routes.answer = { status: "key_sent" };
-    render(<QuestionCard session={{ id: "sess-e4-nav" }} />);
+    render(<QuestionCard session={{ agentType: "codex", id: "sess-e4-nav" }} />);
     await screen.findByTestId("question-multi-current");
     // 第 1 题：◀ 上一题隐藏
     expect(screen.queryByTestId("question-nav-prev")).toBeNull();
@@ -935,6 +1029,8 @@ describe("QuestionCard：E4 多题交互（multiQuestion 旗标）", () => {
     expect(screen.getByTestId("question-multi-current").textContent).toContain("First?");
     const bodies = answerCalls().map((c) => JSON.parse(String((c[1] as RequestInit).body)));
     expect(bodies[1]).toEqual({
+      expectedHostId: DEFAULT_TEST_HOST_ID,
+      agentType: "codex",
       sessionId: "sess-e4-nav",
       action: "advance",
       direction: "prev",
@@ -946,7 +1042,7 @@ describe("QuestionCard：E4 多题交互（multiQuestion 旗标）", () => {
     routes.question = twoQuestionInteractive();
     // 第 1 题单选答完（自动推进第 2 题）→ 第 2 题多选勾选 → 下一题 → 确认卡（mqIndex=2）
     routes.answer = { status: "key_sent" };
-    render(<QuestionCard session={{ id: "sess-e4-navback" }} />);
+    render(<QuestionCard session={{ agentType: "codex", id: "sess-e4-navback" }} />);
     await screen.findByTestId("question-multi-current");
     fireEvent.click(screen.getByTestId("question-multi-option-0"));
     await flushAsync();
@@ -984,7 +1080,7 @@ describe("QuestionCard：E4 多题交互（multiQuestion 旗标）", () => {
     info.navBoth = true;
     routes.question = info;
     routes.answer = { status: "key_sent", done: true, stage: "free-text" };
-    render(<QuestionCard session={{ id: "sess-single-mft" }} />);
+    render(<QuestionCard session={{ agentType: "codex", id: "sess-single-mft" }} />);
     await screen.findByTestId("question-card");
     // 多选卡渲染自由作答输入框（内联编辑编排与题数无关）
     expect(screen.getByTestId("question-multi-freetext-input")).toBeTruthy();
@@ -998,6 +1094,8 @@ describe("QuestionCard：E4 多题交互（multiQuestion 旗标）", () => {
     // 首发也带 overwrite:true
     const bodies = answerCalls().map((c) => JSON.parse(String((c[1] as RequestInit).body)));
     expect(bodies[0]).toEqual({
+      expectedHostId: DEFAULT_TEST_HOST_ID,
+      agentType: "codex",
       sessionId: "sess-single-mft",
       action: "freeText",
       text: "内联文字",
@@ -1020,7 +1118,7 @@ describe("QuestionCard：E4 多题交互（multiQuestion 旗标）", () => {
       text: "自定义补充",
       checked: true,
     };
-    render(<QuestionCard session={{ id: "sess-e4-mft" }} />);
+    render(<QuestionCard session={{ agentType: "codex", id: "sess-e4-mft" }} />);
     await screen.findByTestId("question-multi-current");
     // 2026-10-03：单选子题同样有自由作答输入框（复用同一编排——终端屏的单选子题
     // 也有 Type something 行）
@@ -1054,6 +1152,8 @@ describe("QuestionCard：E4 多题交互（multiQuestion 旗标）", () => {
     const bodies = answerCalls().map((c) => JSON.parse(String((c[1] as RequestInit).body)));
     // 04d3c87：输入非空即覆盖写入语义 → freeText 首发也带 overwrite:true
     expect(bodies[bodies.length - 2]).toEqual({
+      expectedHostId: DEFAULT_TEST_HOST_ID,
+      agentType: "codex",
       sessionId: "sess-e4-mft",
       action: "freeText",
       text: "自定义补充",
@@ -1072,7 +1172,7 @@ describe("QuestionCard：E4 多题交互（multiQuestion 旗标）", () => {
       text: "第一版",
       checked: true,
     };
-    render(<QuestionCard session={{ id: "sess-e4-edit" }} />);
+    render(<QuestionCard session={{ agentType: "codex", id: "sess-e4-edit" }} />);
     await screen.findByTestId("question-multi-current");
     fireEvent.click(screen.getByTestId("question-multi-option-0"));
     await flushAsync();
@@ -1108,6 +1208,8 @@ describe("QuestionCard：E4 多题交互（multiQuestion 旗标）", () => {
     await flushAsync();
     const bodies = answerCalls().map((c) => JSON.parse(String((c[1] as RequestInit).body)));
     expect(bodies[bodies.length - 1]).toEqual({
+      expectedHostId: DEFAULT_TEST_HOST_ID,
+      agentType: "codex",
       sessionId: "sess-e4-edit",
       action: "freeText",
       text: "第二版",
@@ -1127,7 +1229,7 @@ describe("QuestionCard：E4 多题交互（multiQuestion 旗标）", () => {
     installFetch();
     routes.question = twoQuestionInteractive();
     routes.answer = { status: "key_sent" };
-    render(<QuestionCard session={{ id: "sess-e4-ans" }} />);
+    render(<QuestionCard session={{ agentType: "codex", id: "sess-e4-ans" }} />);
     await screen.findByTestId("question-multi-current");
     // 第 1 题（单选）选 a2（index 1）→ 自动推进
     fireEvent.click(screen.getByTestId("question-multi-option-1"));
@@ -1156,7 +1258,7 @@ describe("QuestionCard：E4 多题交互（multiQuestion 旗标）", () => {
     routes.question = twoQuestionInteractive();
     // 回执 text 缺失 = 收尾读屏失败（未核验）——不把本地发送文本虚报成已写入
     routes.answer = { status: "key_sent", done: true, stage: "free-text" };
-    render(<QuestionCard session={{ id: "sess-e4-unverif" }} />);
+    render(<QuestionCard session={{ agentType: "codex", id: "sess-e4-unverif" }} />);
     await screen.findByTestId("question-multi-current");
     fireEvent.click(screen.getByTestId("question-multi-option-0"));
     await flushAsync();
@@ -1193,7 +1295,7 @@ describe("QuestionCard：E4 多题交互（multiQuestion 旗标）", () => {
       text: "单选作答",
       checked: true,
     };
-    render(<QuestionCard session={{ id: "sess-single-sub" }} />);
+    render(<QuestionCard session={{ agentType: "codex", id: "sess-single-sub" }} />);
     await screen.findByTestId("question-multi-current");
     // 单选子题也有自由作答输入框
     expect(screen.getByTestId("question-multi-freetext-input")).toBeTruthy();
@@ -1228,7 +1330,7 @@ describe("QuestionCard：E4 多题交互（multiQuestion 旗标）", () => {
       text: "旧内容",
       checked: true,
     };
-    render(<QuestionCard session={{ id: "sess-clear" }} />);
+    render(<QuestionCard session={{ agentType: "codex", id: "sess-clear" }} />);
     await screen.findByTestId("question-multi-current");
     fireEvent.click(screen.getByTestId("question-multi-option-0"));
     await flushAsync();
@@ -1246,6 +1348,8 @@ describe("QuestionCard：E4 多题交互（multiQuestion 旗标）", () => {
     await flushAsync();
     const bodies = answerCalls().map((c) => JSON.parse(String((c[1] as RequestInit).body)));
     expect(bodies[bodies.length - 1]).toEqual({
+      expectedHostId: DEFAULT_TEST_HOST_ID,
+      agentType: "codex",
       sessionId: "sess-clear",
       action: "freeText",
       text: "",
@@ -1272,7 +1376,7 @@ describe("QuestionCard：E4 多题交互（multiQuestion 旗标）", () => {
     };
     routes.question = info;
     routes.answer = { status: "key_sent" };
-    render(<QuestionCard session={{ id: "sess-screen-sync" }} />);
+    render(<QuestionCard session={{ agentType: "codex", id: "sess-screen-sync" }} />);
     await screen.findByTestId("question-multi-current");
     // 卡直接对位到第 2 题（不是 mqIndex=0）
     expect(screen.getByTestId("question-multi-current").textContent).toContain("Second?");
@@ -1297,7 +1401,7 @@ describe("QuestionCard：E4 多题交互（multiQuestion 旗标）", () => {
     info.screen = { review: true };
     routes.question = info;
     routes.answer = { status: "key_sent" };
-    render(<QuestionCard session={{ id: "sess-screen-review" }} />);
+    render(<QuestionCard session={{ agentType: "codex", id: "sess-screen-review" }} />);
     await screen.findByTestId("question-card");
     expect(screen.getByTestId("question-confirm-hint")).toBeTruthy();
   });
@@ -1318,7 +1422,7 @@ describe("QuestionCard：E4 多题交互（multiQuestion 旗标）", () => {
     };
     routes.question = info;
     routes.answer = { status: "key_sent" };
-    render(<QuestionCard session={{ id: "sess-codex-idx" }} />);
+    render(<QuestionCard session={{ agentType: "codex", id: "sess-codex-idx" }} />);
     await screen.findByTestId("question-multi-current");
     // 核心断言①：卡直接对位到第 2 题（questionIdx=1 → mqIndex=1，不是 0）
     expect(screen.getByTestId("question-multi-current").textContent).toContain("Second?");
@@ -1344,7 +1448,7 @@ describe("QuestionCard：E4 多题交互（multiQuestion 旗标）", () => {
     };
     routes.question = info;
     routes.answer = { status: "key_sent" };
-    render(<QuestionCard session={{ id: "sess-codex-zero" }} />);
+    render(<QuestionCard session={{ agentType: "codex", id: "sess-codex-zero" }} />);
     await screen.findByTestId("question-multi-current");
     expect(screen.getByTestId("question-multi-current").textContent).toContain("First?");
     expect(screen.queryByTestId("question-unanswered-hint")).toBeNull();
@@ -1402,7 +1506,7 @@ describe("QuestionCard：E4 多题交互（multiQuestion 旗标）", () => {
         isLast: false,
       },
     };
-    render(<QuestionCard session={{ id: "sess-codex-adv-wrap" }} />);
+    render(<QuestionCard session={{ agentType: "codex", id: "sess-codex-adv-wrap" }} />);
     await screen.findByTestId("question-multi-current");
     // 先把卡面带到第 2 题（点选/切换等价——这里直接靠 GET 快照 questionIdx=1 对位）
     fireEvent.click(screen.getByTestId("question-multi-advance"));
@@ -1436,7 +1540,7 @@ describe("QuestionCard：E4 多题交互（multiQuestion 旗标）", () => {
         isLast: true,
       },
     };
-    render(<QuestionCard session={{ id: "sess-codex-sel-idx" }} />);
+    render(<QuestionCard session={{ agentType: "codex", id: "sess-codex-sel-idx" }} />);
     await screen.findByTestId("question-multi-current");
     fireEvent.click(screen.getByTestId("question-multi-option-0"));
     await flushAsync();
@@ -1463,7 +1567,7 @@ describe("QuestionCard：E4 多题交互（multiQuestion 旗标）", () => {
     };
     routes.question = info;
     routes.answer = { status: "key_sent" };
-    render(<QuestionCard session={{ id: "sess-screen-summary" }} />);
+    render(<QuestionCard session={{ agentType: "codex", id: "sess-screen-summary" }} />);
     // 无任何交互：挂载 GET 即进确认卡
     expect(await screen.findByTestId("question-confirm-hint")).toBeTruthy();
     // 核心断言：summary 答案落位（修复前的刷新路径不落 summary，这里会显示
@@ -1483,7 +1587,9 @@ describe("QuestionCard：E4 多题交互（multiQuestion 旗标）", () => {
     claudeForm.screen = { heading: "First?", checked: [true, null] };
     routes.question = claudeForm;
     routes.answer = { status: "key_sent" };
-    const view = render(<QuestionCard session={{ id: "sess-readability-gate" }} />);
+    const view = render(
+      <QuestionCard session={{ agentType: "codex", id: "sess-readability-gate" }} />
+    );
     await screen.findByTestId("question-multi-current");
     // mqSelected 已落：第 1 题选项 0 选中（单选选中态出口 = data-checked，见
     // QuestionCard.tsx selectedHere → activeHere 分支）
@@ -1494,7 +1600,9 @@ describe("QuestionCard：E4 多题交互（multiQuestion 旗标）", () => {
     const kimiForm = twoQuestionInteractive();
     kimiForm.screen = { heading: "First?", checked: [] };
     routes.question = kimiForm;
-    view.rerender(<QuestionCard session={{ id: "sess-readability-gate", status: "busy" }} />);
+    view.rerender(
+      <QuestionCard session={{ agentType: "codex", id: "sess-readability-gate", status: "busy" }} />
+    );
     await flushAsync();
     // 空 checked 数组 = 「读不到」≠「没有」→ 可读性门保留本地选中记忆。
     // 无门时（旧逻辑）：checked.length=0 照走清除分支删 mqSelected → 此处变
@@ -1518,7 +1626,7 @@ describe("QuestionCard：E4 多题交互（multiQuestion 旗标）", () => {
         freeTextPresent: true,
       },
     };
-    render(<QuestionCard session={{ id: "sess-adv-snap" }} />);
+    render(<QuestionCard session={{ agentType: "codex", id: "sess-adv-snap" }} />);
     await screen.findByTestId("question-multi-current");
     fireEvent.click(screen.getByTestId("question-multi-advance"));
     await flushAsync();
@@ -1535,7 +1643,7 @@ describe("QuestionCard：E4 多题交互（multiQuestion 旗标）", () => {
     delete kimiLike.advance;
     routes.question = kimiLike;
     routes.answer = { status: "key_sent" };
-    render(<QuestionCard session={{ id: "sess-e4-noadvance" }} />);
+    render(<QuestionCard session={{ agentType: "codex", id: "sess-e4-noadvance" }} />);
     await screen.findByTestId("question-multi-current");
     fireEvent.click(screen.getByTestId("question-multi-option-0"));
     await flushAsync();
@@ -1570,7 +1678,7 @@ describe("QuestionCard：E4 多题交互（multiQuestion 旗标）", () => {
         },
       ],
     };
-    render(<QuestionCard session={{ id: "sess-e4-ro" }} />);
+    render(<QuestionCard session={{ agentType: "codex", id: "sess-e4-ro" }} />);
     expect(await screen.findByTestId("question-readonly-hint")).toBeTruthy();
     expect(screen.queryByTestId("question-multi-option-0")).toBeNull();
   });
@@ -1584,7 +1692,7 @@ describe("QuestionCard：E4 多题交互（multiQuestion 旗标）", () => {
     info.multiFreeText = true;
     info.freeTextOverwrite = false;
     routes.question = info;
-    render(<QuestionCard session={{ id: "sess-ovw-gate" }} />);
+    render(<QuestionCard session={{ agentType: "codex", id: "sess-ovw-gate" }} />);
     await screen.findByTestId("question-card");
     // 先答第 1 题（单选数字即答）点到第 2 题再作答：f097a29 起单选保存后卡面
     // 自动推进，而门控分支渲染在「已写入的那道题」的输入区——多选保存不推进，

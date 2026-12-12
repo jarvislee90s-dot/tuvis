@@ -648,6 +648,27 @@ fn discover_kimi(root: &Path, since: SystemTime, dir: &str) -> Vec<String> {
 /// 正常路径末尾 best-effort 删除）
 const OC_COPY_PREFIX: &str = "mam-oc-probe-copy-";
 
+/// 把 opencode 库三件套拷到临时目录（**P4 红线**：主库直连读不到 WAL 未 checkpoint
+/// 的新写入）。返回 (临时目录, 副本库路径)；建目录失败 → None。调用方负责
+/// [`cleanup_opencode_copy`]。`discover_opencode` 与 [`readback_new_session`] 共用。
+fn copy_opencode_bundle(db: &Path) -> Option<(PathBuf, PathBuf)> {
+    let copy_dir = std::env::temp_dir().join(oc_copy_dir_name());
+    std::fs::create_dir(&copy_dir).ok()?;
+    let copy_db = copy_dir.join("opencode.db");
+    for ext in ["", "-wal", "-shm"] {
+        let src = PathBuf::from(format!("{}{ext}", db.display()));
+        if src.exists() {
+            let _ = std::fs::copy(&src, PathBuf::from(format!("{}{ext}", copy_db.display())));
+        }
+    }
+    Some((copy_dir, copy_db))
+}
+
+fn cleanup_opencode_copy(copy_dir: &Path) {
+    // best-effort 清理（失败不碍事——只读副本，系统临时目录最终回收）
+    let _ = std::fs::remove_dir_all(copy_dir);
+}
+
 fn discover_opencode(root: &Path, since: SystemTime, dir: &str) -> Vec<String> {
     let db = root.join("opencode.db");
     if !db.exists() {
@@ -656,21 +677,247 @@ fn discover_opencode(root: &Path, since: SystemTime, dir: &str) -> Vec<String> {
     // P4 红线：主库直接连会读不到 WAL 里未 checkpoint 的新写入（探测首轮 120s 全
     // miss 的教训）——拷 db/-wal/-shm 三件套到临时目录，对副本查询。tempfile 是
     // dev-dep，运行时目录用 std::env::temp_dir + 唯一名（C6 报告登记）。
-    let copy_dir = std::env::temp_dir().join(oc_copy_dir_name());
-    if std::fs::create_dir_all(&copy_dir).is_err() {
+    let Some((copy_dir, copy_db)) = copy_opencode_bundle(&db) else {
         return Vec::new();
+    };
+    let out = query_opencode_copy(&copy_db, since, dir);
+    cleanup_opencode_copy(&copy_dir);
+    out
+}
+
+/// **本次新会话的回读证据**（共享新建物化，2026-12-09 规格复审 P1）：对一个**已被
+/// 本次窗口原生观察证实**的候选 SID，只读回答两件事：
+/// - `session_created_ms`：该会话自身创建时刻（`session_v2.time_created`；v1 库
+///   `session` 表若无此列则为 None——**证据缺失保持未知**，不拿 `time_updated`
+///   或最早消息时刻冒充）；
+/// - `first_user_text_after`：该会话 `user` 消息中 `time_created >= sent_at_ms`
+///   的最早一条正文（拼接该消息全部 text 部件）。`sent_at_ms` 必须是**本次真实
+///   发包起点**（注入前采样）——查询层按该时间戳过滤，历史旧 `hi` 不会中选。
+///
+/// 返回 `Err` = 库/表不可读（调用方按未知处理）；`Ok(None)` = 会话行不存在。
+/// **只读**：仍走三件套副本（WAL 可见性），不写主库、不建索引。
+pub fn readback_new_session(
+    tool: &str,
+    store_root: &Path,
+    session_id: &str,
+    sent_at_ms: i64,
+) -> Result<Option<NewSessionEvidence>, String> {
+    if tool != "opencode" {
+        return Ok(None);
     }
-    let copy_db = copy_dir.join("opencode.db");
-    for ext in ["", "-wal", "-shm"] {
-        let src = PathBuf::from(format!("{}{ext}", db.display()));
-        if src.exists() {
-            let _ = std::fs::copy(&src, PathBuf::from(format!("{}{ext}", copy_db.display())));
+    let db = store_root.join("opencode.db");
+    if !db.exists() {
+        return Err("OPENCODE_DB_MISSING: opencode.db 不存在".to_string());
+    }
+    let (copy_dir, copy_db) = copy_opencode_bundle(&db)
+        .ok_or_else(|| "OPENCODE_DB_COPY_FAIL: 无法创建只读副本".to_string())?;
+    let result = readback_opencode_copy(&copy_db, session_id, sent_at_ms);
+    cleanup_opencode_copy(&copy_dir);
+    result
+}
+
+/// 回读证据载荷（见 [`readback_new_session`]）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NewSessionEvidence {
+    /// 会话创建时刻（epoch ms；schema 无此列 / 查询失败 = None，保持未知）
+    pub session_created_ms: Option<i64>,
+    /// `time_created >= sent_at_ms` 的最早一条 user 消息正文；无 = None
+    pub first_user_text_after: Option<String>,
+}
+
+fn readback_opencode_copy(
+    copy_db: &Path,
+    session_id: &str,
+    sent_at_ms: i64,
+) -> Result<Option<NewSessionEvidence>, String> {
+    let conn = crate::monitor::sqlite::open_readonly_with_timeout(copy_db)
+        .ok_or_else(|| "OPENCODE_DB_UNREADABLE: 副本库不可读".to_string())?;
+    if crate::monitor::opencode_parser::schema_is_v2(&conn) {
+        readback_v2(&conn, session_id, sent_at_ms)
+    } else {
+        readback_v1(&conn, session_id, sent_at_ms)
+    }
+}
+
+/// 列存在性探针（`PRAGMA table_info`；表不存在/查询失败 → false）。
+fn table_has_column(conn: &rusqlite::Connection, table: &str, column: &str) -> bool {
+    let Ok(mut stmt) = conn.prepare(&format!("PRAGMA table_info({table})")) else {
+        return false;
+    };
+    let Ok(rows) = stmt.query_map([], |row| row.get::<_, String>(1)) else {
+        return false;
+    };
+    let mut names = rows.flatten();
+    names.any(|name| name.eq_ignore_ascii_case(column))
+}
+
+/// 2.x：会话创建时刻只认 `session_v2.time_created` 真列（真实 schema 存在此列）。
+/// **列缺失 → None（未知）**：绝不用「最早消息时刻」代替——一个从未发过消息的旧
+/// 会话没有消息行，MIN 为空或被旧消息抬高都不能证明它是本次新建。消息正文筛选
+/// 同样用 `session_message.time_created` 真值作 `>= sent_at_ms` 下界。
+fn readback_v2(
+    conn: &rusqlite::Connection,
+    session_id: &str,
+    sent_at_ms: i64,
+) -> Result<Option<NewSessionEvidence>, String> {
+    let exists: bool = conn
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM session_v2 WHERE id = ?1)",
+            [session_id],
+            |row| row.get(0),
+        )
+        .map_err(|_| "OPENCODE_SESSION_TABLE_FAIL: session_v2 不可查".to_string())?;
+    if !exists {
+        return Ok(None); // 会话行不存在
+    }
+    let session_created_ms = if table_has_column(conn, "session_v2", "time_created") {
+        conn.query_row(
+            "SELECT time_created FROM session_v2 WHERE id = ?1",
+            [session_id],
+            |row| row.get::<_, Option<i64>>(0),
+        )
+        .ok()
+        .flatten()
+    } else {
+        None // 无创建列：证据缺失保持未知（不回落 time_updated / 最早消息）
+    };
+    let first_user_text_after = first_user_v2(conn, session_id, sent_at_ms)?;
+    Ok(Some(NewSessionEvidence {
+        session_created_ms,
+        first_user_text_after,
+    }))
+}
+
+fn first_user_v2(
+    conn: &rusqlite::Connection,
+    session_id: &str,
+    sent_at_ms: i64,
+) -> Result<Option<String>, String> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT data FROM session_message \
+             WHERE session_id = ?1 AND type = 'user' AND time_created >= ?2 \
+             ORDER BY seq ASC LIMIT 1",
+        )
+        .map_err(|_| "OPENCODE_MESSAGE_TABLE_FAIL: session_message 不可查".to_string())?;
+    let mut rows = stmt
+        .query(rusqlite::params![session_id, sent_at_ms])
+        .map_err(|_| "OPENCODE_QUERY_FAIL: session_message 查询失败".to_string())?;
+    let first = rows
+        .next()
+        .map_err(|_| "OPENCODE_QUERY_FAIL: 读取首条用户消息失败".to_string())?;
+    // 首条记录不可读时保持未知，不能拿后续用户消息替代首句。
+    Ok(first
+        .and_then(|row| row.get::<_, String>(0).ok())
+        .and_then(|data| user_text_from_v2_data(&data)))
+}
+
+/// 2.x user 消息正文：`data.text`（与 `remote::content` v2 读取同口径）。
+fn user_text_from_v2_data(data: &str) -> Option<String> {
+    let value: serde_json::Value = serde_json::from_str(data).ok()?;
+    let text = value.get("text")?.as_str()?.trim();
+    (!text.is_empty()).then(|| text.to_string())
+}
+
+/// 1.x：`session` 表通常无 `time_created` 列（实测 schema 只有 time_updated）——
+/// 查询失败即「未知」(None)，**不回落 time_updated 冒充创建时刻**。消息正文按
+/// `message`(role=user) + `part`(type=text) 拼装，与 `remote::content` v1 同口径；
+/// `message.time_created >= sent_at_ms` 作派发边界下界。
+fn readback_v1(
+    conn: &rusqlite::Connection,
+    session_id: &str,
+    sent_at_ms: i64,
+) -> Result<Option<NewSessionEvidence>, String> {
+    let exists: bool = conn
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM session WHERE id = ?1)",
+            [session_id],
+            |row| row.get(0),
+        )
+        .map_err(|_| "OPENCODE_QUERY_FAIL: session 查询失败".to_string())?;
+    if !exists {
+        return Ok(None);
+    }
+    // 列存在性探针：无 time_created → None（未知），有则取值。
+    let session_created_ms = conn
+        .query_row(
+            "SELECT time_created FROM session WHERE id = ?1",
+            [session_id],
+            |row| row.get::<_, Option<i64>>(0),
+        )
+        .ok()
+        .flatten();
+    let first_user_text_after = first_user_v1(conn, session_id, sent_at_ms)?;
+    Ok(Some(NewSessionEvidence {
+        session_created_ms,
+        first_user_text_after,
+    }))
+}
+
+fn first_user_v1(
+    conn: &rusqlite::Connection,
+    session_id: &str,
+    sent_at_ms: i64,
+) -> Result<Option<String>, String> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT m.id, m.data, p.data FROM message m LEFT JOIN part p ON p.message_id = m.id \
+             WHERE m.session_id = ?1 AND m.time_created >= ?2 \
+             ORDER BY m.time_created ASC, m.id ASC, p.time_created ASC, p.id ASC",
+        )
+        .map_err(|_| "OPENCODE_MESSAGE_TABLE_FAIL: message/part 不可查".to_string())?;
+    let mut rows = stmt
+        .query(rusqlite::params![session_id, sent_at_ms])
+        .map_err(|_| "OPENCODE_QUERY_FAIL: message/part 查询失败".to_string())?;
+    let mut first_id: Option<String> = None;
+    let mut text = String::new();
+    while let Some(row) = rows
+        .next()
+        .map_err(|_| "OPENCODE_QUERY_FAIL: 读取旧会话消息失败".to_string())?
+    {
+        let Ok(id) = row.get::<_, String>(0) else {
+            return Ok(None);
+        };
+        if let Some(first) = &first_id {
+            if first != &id {
+                break;
+            }
+        } else {
+            let Some(message) = row
+                .get::<_, String>(1)
+                .ok()
+                .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())
+            else {
+                return Ok(None);
+            };
+            match message.get("role").and_then(serde_json::Value::as_str) {
+                Some("user") => first_id = Some(id),
+                Some(_) => continue,
+                None => return Ok(None),
+            }
+        }
+        // LEFT JOIN 保留没有 part 的首条消息，不能改用后续记录。
+        let Some(part) = row
+            .get::<_, Option<String>>(2)
+            .ok()
+            .flatten()
+            .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())
+        else {
+            return Ok(None);
+        };
+        match part.get("type").and_then(serde_json::Value::as_str) {
+            Some("text") => {
+                let Some(fragment) = part.get("text").and_then(serde_json::Value::as_str) else {
+                    return Ok(None);
+                };
+                text.push_str(fragment);
+            }
+            Some(_) => {}
+            None => return Ok(None),
         }
     }
-    let out = query_opencode_copy(&copy_db, since, dir);
-    // best-effort 清理（失败不碍事——只读副本，系统临时目录最终回收）
-    let _ = std::fs::remove_dir_all(&copy_dir);
-    out
+    let trimmed = text.trim();
+    Ok((!trimmed.is_empty()).then(|| trimmed.to_owned()))
 }
 
 /// 副本查询：会话表 directory 归一匹配 + time_updated > since（毫秒 int）。

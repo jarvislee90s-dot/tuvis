@@ -1,5 +1,13 @@
 import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
-import { afterEach, afterAll, beforeAll, describe, expect, it, vi } from "vitest";
+import { beforeEach, afterEach, afterAll, beforeAll, describe, expect, it, vi } from "vitest";
+import {
+  DEFAULT_TEST_HOST_ID,
+  installConfirmedTarget,
+  resetConfirmedTarget,
+} from "./support/confirmedTarget";
+beforeEach(() => installConfirmedTarget());
+afterEach(() => resetConfirmedTarget());
+
 import PlanFeedbackBar from "@/mobile/PlanFeedbackBar";
 
 // 文案走 mobile.* 双语键后按 zh 断言（Board.test 同款：显式引入并固定中文）。
@@ -79,6 +87,8 @@ describe("PlanFeedbackBar：计划反馈条（2026-10-04）", () => {
       });
       const init = callsTo("type")[0][1] as RequestInit;
       expect(JSON.parse(String(init.body))).toEqual({
+        expectedHostId: DEFAULT_TEST_HOST_ID,
+        agentType: "claude",
         sessionId: "sess-fb-1",
         action: "type",
         text: "第二版压缩到 800 字",
@@ -106,6 +116,8 @@ describe("PlanFeedbackBar：计划反馈条（2026-10-04）", () => {
     await flushAsync();
     const init = callsTo("type")[0][1] as RequestInit;
     expect(JSON.parse(String(init.body))).toEqual({
+      expectedHostId: DEFAULT_TEST_HOST_ID,
+      agentType: "claude",
       sessionId: "sess-fb-2",
       action: "type",
       text: "暂存内容",

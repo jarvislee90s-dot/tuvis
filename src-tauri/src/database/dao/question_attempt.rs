@@ -400,7 +400,7 @@ mod tests {
 
     fn db() -> Connection {
         let conn = Connection::open_in_memory().unwrap();
-        crate::database::schema::init(&conn);
+        crate::database::schema::init(&conn).unwrap();
         conn
     }
 
@@ -553,7 +553,7 @@ mod tests {
         let path = temp.path().join("db.sqlite");
         {
             let conn = Connection::open(&path).unwrap();
-            crate::database::schema::init(&conn);
+            crate::database::schema::init(&conn).unwrap();
             claim_attempt(&conn, "s1", "a1", "A", 1).unwrap();
         }
         let conn = Connection::open(&path).unwrap();

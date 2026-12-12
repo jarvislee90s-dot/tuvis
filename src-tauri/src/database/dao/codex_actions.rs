@@ -43,10 +43,8 @@ const COLS: &str = "seq, action_id, device_id, device_name, thread_id, kind, req
 /// 只允许开回合路径建立顺序屏障；未知新词也不能按旧 idle 放行。
 const TURN_FENCE_ELIGIBLE: &str = "(kind <> 'async_question' OR async_answer_route IS NULL \
      OR async_answer_route = 'idle_start')";
-// ============================================================
-// 枚举 ⇄ 存储串（serde snake_case 同形；手工映射保证坏值显式报错不静默）
-// ============================================================
-
+// =====================================================// 枚举 ⇄ 存储串（serde snake_case 同形；手工映射保证坏值显式报错不静默）
+// =====================================================
 pub(crate) fn state_to_str(s: ActionState) -> &'static str {
     match s {
         ActionState::Queued => "queued",
@@ -96,10 +94,8 @@ fn delivery_to_state(d: Delivery) -> ActionState {
     }
 }
 
-// ============================================================
-// 行结构与 PR #117 兼容 fence
-// ============================================================
-
+// =====================================================// 行结构与 PR #117 兼容 fence
+// =====================================================
 /// 账本整行（内部读取类型；不发给浏览器——对外只出 [`CodexActionView`]）
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct ActionRow {
@@ -227,10 +223,8 @@ pub(crate) fn get_row(conn: &Connection, action_id: &str) -> rusqlite::Result<Op
     conn.query_row(&sql, [action_id], row_action).optional()
 }
 
-// ============================================================
-// 登记 / 查询
-// ============================================================
-
+// =====================================================// 登记 / 查询
+// =====================================================
 /// 登记新动作（UNIQUE(action_id) 冲突由调用方 [`get_row`] 复查做幂等/冲突判定）
 #[cfg(test)]
 #[allow(clippy::too_many_arguments)]
@@ -624,10 +618,8 @@ fn recover_one_conn(conn: &Connection, action_id: &str, now_ms: i64) -> rusqlite
     Ok(n)
 }
 
-// ============================================================
-// 派发状态机（CAS）
-// ============================================================
-
+// =====================================================// 派发状态机（CAS）
+// =====================================================
 /// CAS queued→reserved，**与审计起始行同事务**（reserve 被审计表拒绝时整体回滚，
 /// 动作保持 queued——DB 失败零投递）。queued_text 照旧在派发时清零（队列视图
 /// 语义不变），但原文与签名事实**同语句拷贝到冻结列**——此后零写回队的持久事务
@@ -812,10 +804,8 @@ pub(crate) fn requeue_after_busy_conn(
     Ok(true)
 }
 
-// ============================================================
-// S2：打断后队列持久暂停 + 一次性越队授权（设计 §4.2/§4.3）
-// ============================================================
-
+// =====================================================// S2：打断后队列持久暂停 + 一次性越队授权（设计 §4.2/§4.3）
+// =====================================================
 /// 置 Thread 队列暂停（打断端点 `interrupt_pending` 前置档调用）。复审 R-T2 起
 /// **按 token 多行共存**：每次打断落自己的行（复合主键 thread_id+pause_token，
 /// 同 token 重放幂等——返回 false）。「暂停中 = EXISTS 任意行」由读取侧承载。
@@ -842,6 +832,9 @@ pub(crate) fn set_queue_pause_conn(
 /// [`stop_pause_rows_conn`]）。
 pub(crate) type StopPauseRow = (Option<String>, Option<String>);
 
+const STOP_PAUSE_REASONS: &str =
+    "('interrupt_pending','interrupt_accepted','interrupt_uncertain','cancel_pending')";
+
 /// P3（2026-10-30）：该 Thread 的**停止类**暂停行 `(pause_token, pause_turn_id)`，
 /// 按 paused_at 升序。停止类档位 = stop/cancel 端点写入的原因码；settle 路径对
 /// 每行按其绑定 Turn 的终态证据逐行自动清除（清仍走 [`clear_queue_pause_owned_conn`]
@@ -850,12 +843,11 @@ pub(crate) fn stop_pause_rows_conn(
     conn: &Connection,
     thread_id: &str,
 ) -> rusqlite::Result<Vec<StopPauseRow>> {
-    let mut stmt = conn.prepare(
+    let mut stmt = conn.prepare(&format!(
         "SELECT pause_token, pause_turn_id FROM codex_queue_pause \
- WHERE thread_id = ?1 AND pause_reason IN \
- ('interrupt_pending','interrupt_accepted','interrupt_uncertain','cancel_pending') \
- ORDER BY paused_at ASC, rowid ASC",
-    )?;
+ WHERE thread_id = ?1 AND pause_reason IN {STOP_PAUSE_REASONS} \
+ ORDER BY paused_at ASC, rowid ASC"
+    ))?;
     let rows = stmt.query_map([thread_id], |r| {
         Ok((
             r.get::<_, Option<String>>(0)?,
@@ -881,6 +873,37 @@ pub(crate) fn queue_pause_conn(
         Some(row) => row.map(Some),
         None => Ok(None),
     }
+}
+
+/// 在同一快照中读取最早暂停原因、令牌及该线程是否只剩可随目标终态解除的停止暂停。
+pub(crate) fn queue_pause_view_conn(
+    conn: &Connection,
+    thread_id: &str,
+) -> rusqlite::Result<Option<(String, bool, Option<String>)>> {
+    conn.query_row(
+        &format!(
+            "SELECT pause_reason, NOT EXISTS (
+                SELECT 1 FROM codex_queue_pause AS pending WHERE pending.thread_id = ?1 AND (
+                    pending.pause_reason NOT IN {STOP_PAUSE_REASONS}
+                    OR COALESCE(TRIM(pending.pause_token), '') = ''
+                    OR COALESCE(TRIM(pending.pause_turn_id), '') = ''
+                )
+            ), pause_token FROM codex_queue_pause WHERE thread_id = ?1 ORDER BY paused_at ASC, rowid ASC LIMIT 1"
+        ),
+        [thread_id],
+        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+    )
+    .optional()
+}
+
+/// 用户显式「继续发送」：删该 Thread **全部**暂停行（解除唯一出口，无视归属
+/// ——用户裁决优先）。返回是否确有暂停被解除。
+pub(crate) fn clear_queue_pause_conn(conn: &Connection, thread_id: &str) -> rusqlite::Result<bool> {
+    let n = conn.execute(
+        "DELETE FROM codex_queue_pause WHERE thread_id = ?1",
+        params![thread_id],
+    )?;
+    Ok(n > 0)
 }
 
 /// 终审 R3 + 复审 R-T2：撤回本次打断建立的暂停——**只清本次 token 拥有的行**
@@ -1004,9 +1027,22 @@ pub(crate) fn mint_bypass_grant_attempt_checked_conn(
     conn: &Connection,
     action_id: &str,
     thread_id: &str,
+    previous_attempt: Option<i64>,
     authorize: impl FnOnce() -> Option<i64>,
 ) -> rusqlite::Result<CheckedMutation<i64>> {
     let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
+    if let Some(previous_attempt) = previous_attempt {
+        let retryable: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM codex_actions a JOIN codex_bypass_grant g USING(action_id)
+             WHERE a.action_id=?1 AND a.thread_id=?2 AND a.state='queued' AND g.thread_id=?2
+               AND g.attempt=?3 AND g.consumed_at IS NOT NULL)",
+            params![action_id, thread_id, previous_attempt],
+            |row| row.get(0),
+        )?;
+        if !retryable {
+            return Ok(CheckedMutation::StaleIntent);
+        }
+    }
     let Some(granted_at) = authorize() else {
         return Ok(CheckedMutation::StaleIntent);
     };
@@ -1453,10 +1489,8 @@ pub(crate) fn finish_with_turn_barrier_conn(
     Ok(())
 }
 
-// ============================================================
-// Task2（2026-11-11 队列占位与强制插队 TDD）：屏障核销 / 强制插队接管
-// ============================================================
-// 两入口均为**单事务**（unchecked_transaction + 全 SQL 在闭包内，不嵌套锁不跨
+// =====================================================// Task2（2026-11-11 队列占位与强制插队 TDD）：屏障核销 / 强制插队接管
+// =====================================================// 两入口均为**单事务**（unchecked_transaction + 全 SQL 在闭包内，不嵌套锁不跨
 // await）：任何一步失败整事务回滚（含 SQLite 注入故障——rusqlite 错误原样传播，
 // 不 map 掩盖）。核销事实不含正文/题干/答案/原始帧；真实终态证明与设备权限由
 // 上层负责（DAO 不 RPC 不查 book，不从这里发送任何 Frame）。
@@ -1476,6 +1510,42 @@ pub(crate) fn resolve_barrier_verified_conn(
     source_action_id: &str,
     evidence_turn_id: &str,
     resolved_at: i64,
+) -> rusqlite::Result<bool> {
+    resolve_barrier_verified_inner(
+        conn,
+        scope,
+        source_action_id,
+        evidence_turn_id,
+        resolved_at,
+        false,
+    )
+}
+
+/// 仅消费显式停止时保存的证据。写事务内重新核对已接受的原生发送及其回合绑定。
+pub(crate) fn resolve_stopped_send_verified_conn(
+    conn: &Connection,
+    scope: &ThreadKey,
+    source_action_id: &str,
+    evidence_turn_id: &str,
+    resolved_at: i64,
+) -> rusqlite::Result<bool> {
+    resolve_barrier_verified_inner(
+        conn,
+        scope,
+        source_action_id,
+        evidence_turn_id,
+        resolved_at,
+        true,
+    )
+}
+
+fn resolve_barrier_verified_inner(
+    conn: &Connection,
+    scope: &ThreadKey,
+    source_action_id: &str,
+    evidence_turn_id: &str,
+    resolved_at: i64,
+    require_bound_send: bool,
 ) -> rusqlite::Result<bool> {
     // 前置：证据 Turn 非空（「真实」由上层证明，DAO 只挡结构性空值）
     if evidence_turn_id.is_empty() {
@@ -1523,6 +1593,21 @@ pub(crate) fn resolve_barrier_verified_conn(
     }
     if reserved_writer {
         // 等原 ACK 或显式核对落账，保留回显确认入口和原书本身份。
+        return Ok(false);
+    }
+    if require_bound_send
+        && !get_row(&tx, source_action_id)?.is_some_and(|row| {
+            row.kind == "send"
+                && row.state == ActionState::Accepted
+                && row.route == ControlRoute::DesktopIpc
+                && row.compat_outstanding
+                && row.compat_turn_id.as_deref() == Some(evidence_turn_id)
+                && row.receipt.is_some_and(|receipt| {
+                    receipt.delivery == Delivery::Accepted
+                        && receipt.turn_id.as_deref() == Some(evidence_turn_id)
+                })
+        })
+    {
         return Ok(false);
     }
     tx.execute(
@@ -1853,10 +1938,8 @@ pub(crate) fn retract_conn(
     Ok(true)
 }
 
-// ============================================================
-// PR #117 兼容 fence
-// ============================================================
-
+// =====================================================// PR #117 兼容 fence
+// =====================================================
 /// 置 fence（bridge 在 compat 发送前调用：持久 reserved + fence）。
 /// `barrier_force_released_at IS NULL` 守卫（2026-10-19）：人工解除过的行不回置
 /// 屏障（单调性——解除后任何路径不得再置 1）；verified 核销在册的源动作同守卫
@@ -2179,10 +2262,8 @@ pub(crate) fn clear_compat_fence_conn(
     Ok(true)
 }
 
-// ============================================================
-// 人工解除屏障（2026-10-19 无出口屏障修复，PR #165 复审 Important）
-// ============================================================
-
+// =====================================================// 人工解除屏障（2026-10-19 无出口屏障修复，PR #165 复审 Important）
+// =====================================================
 /// [`force_release_barrier_conn`] 的结果（内部类型；HTTP 映射在 remote::codex_ipc）。
 #[derive(Debug)]
 pub(crate) enum ForceReleaseRow {
@@ -2296,10 +2377,8 @@ pub(crate) fn barrier_action_ids_conn(
     rows.collect()
 }
 
-// ============================================================
-// S4：人工继续（撤销写出权 + 解除屏障 + 唯一后继，单事务）与补绑
-// ============================================================
-
+// =====================================================// S4：人工继续（撤销写出权 + 解除屏障 + 唯一后继，单事务）与补绑
+// =====================================================
 /// 复审 round 4（V2）：收尾落 Unknown 时**演进 claim**（清 `claimed_at`，行保留）。
 ///
 /// 语义：claim 的含义是「首次写出权已被 writer 取得、尝试在途」——而 Unknown 收尾
@@ -2598,10 +2677,8 @@ pub(crate) fn rebind_turn_conn(
     Ok(n > 0)
 }
 
-// ============================================================
-// 终态行保留清理（PR #165 复审 Important：表只增无清理）
-// ============================================================
-
+// =====================================================// 终态行保留清理（PR #165 复审 Important：表只增无清理）
+// =====================================================
 /// 墓碑化候选行选取（与 idx_codex_actions_terminal_retention partial index 同源，
 /// EXPLAIN 回归测试用同一文本）：仅「无屏障在册的终态行」，按 updated_at 范围 SEEK
 /// + LIMIT 早停。
@@ -2639,10 +2716,8 @@ pub(crate) fn tombstone_expired_terminal_conn(
     conn.execute(&sql, params![cutoff, batch_limit, now_ms])
 }
 
-// ============================================================
-// 审计词表映射（reserve 起始行 / handoff 降级行；终态行由 Task 8 bridge 落）
-// ============================================================
-
+// =====================================================// 审计词表映射（reserve 起始行 / handoff 降级行；终态行由 Task 8 bridge 落）
+// =====================================================
 fn audit_action_of(kind: &str) -> &'static str {
     match kind {
         "send" => "codex_send",
@@ -2903,7 +2978,7 @@ mod tests {
 
     fn mem() -> Connection {
         let conn = Connection::open_in_memory().unwrap();
-        crate::database::schema::init(&conn);
+        crate::database::schema::init(&conn).unwrap();
         crate::database::migration::migrate(&conn).unwrap();
         conn
     }
@@ -3286,7 +3361,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("checked-mint.db");
         let conn = Connection::open(&path).unwrap();
-        crate::database::schema::init(&conn);
+        let _ = crate::database::schema::init(&conn);
         crate::database::migration::migrate(&conn).unwrap();
         insert(&conn, "mint-expired-q", Some("selected"), 1000);
         let audit_before: i64 = conn
@@ -3300,9 +3375,13 @@ mod tests {
             let mut contender = Connection::open(path).unwrap();
             contender.busy_handler(Some(observe_busy)).unwrap();
             started_tx.send(Instant::now() < deadline).unwrap();
-            mint_bypass_grant_attempt_checked_conn(&contender, "mint-expired-q", THREAD, || {
-                (Instant::now() < deadline).then_some(2000)
-            })
+            mint_bypass_grant_attempt_checked_conn(
+                &contender,
+                "mint-expired-q",
+                THREAD,
+                None,
+                || (Instant::now() < deadline).then_some(2000),
+            )
         });
         assert!(
             started_rx.recv_timeout(Duration::from_secs(1)).unwrap(),
@@ -3334,9 +3413,13 @@ mod tests {
         assert_eq!(audit_after, audit_before, "过期意图不得新增业务审计");
         assert!(
             matches!(
-                mint_bypass_grant_attempt_checked_conn(&conn, "mint-expired-q", THREAD, || Some(
-                    3000
-                ))
+                mint_bypass_grant_attempt_checked_conn(
+                    &conn,
+                    "mint-expired-q",
+                    THREAD,
+                    None,
+                    || Some(3000)
+                )
                 .unwrap(),
                 CheckedMutation::Applied(1)
             ),
@@ -3385,7 +3468,7 @@ mod tests {
             .unwrap();
         assert_eq!(journal, "delete");
         writer.busy_timeout(std::time::Duration::ZERO).unwrap();
-        crate::database::schema::init(&writer);
+        let _ = crate::database::schema::init(&writer);
         crate::database::migration::migrate(&writer).unwrap();
         resolution_source(&writer);
         let original = get_row(&writer, "source-a").unwrap().unwrap();
@@ -3939,7 +4022,7 @@ mod tests {
         let path = dir.path().join("resolution.sqlite");
         {
             let c = Connection::open(&path).unwrap();
-            crate::database::schema::init(&c);
+            let _ = crate::database::schema::init(&c);
             crate::database::migration::migrate(&c).unwrap();
             resolution_source(&c);
             resolve_verified(&c).unwrap();
@@ -4000,7 +4083,7 @@ mod tests {
         let path = dir.path().join("recovery.sqlite");
         {
             let c = Connection::open(&path).unwrap();
-            crate::database::schema::init(&c);
+            let _ = crate::database::schema::init(&c);
             crate::database::migration::migrate(&c).unwrap();
             insert(&c, "source-a", Some("source"), 1000);
             assert!(reserve_conn(&c, "source-a", ControlRoute::DesktopIpc, 1100).unwrap());
@@ -4093,7 +4176,7 @@ mod tests {
     #[test]
     fn zero_write_evidence_restores_original_item_after_restart() {
         let conn = Connection::open_in_memory().unwrap();
-        crate::database::schema::init(&conn);
+        crate::database::schema::init(&conn).unwrap();
         crate::database::migration::migrate(&conn).unwrap();
         insert(&conn, "b", Some("乙原文"), 1000);
         insert(&conn, "c", Some("丙原文"), 1001);
@@ -4171,7 +4254,7 @@ mod tests {
     #[test]
     fn restart_without_persisted_zero_write_keeps_unknown_barrier() {
         let conn = Connection::open_in_memory().unwrap();
-        crate::database::schema::init(&conn);
+        crate::database::schema::init(&conn).unwrap();
         crate::database::migration::migrate(&conn).unwrap();
         insert(&conn, "b", Some("乙原文"), 1000);
         assert!(reserve_conn(&conn, "b", ControlRoute::DesktopIpc, 2000).unwrap());
@@ -5346,10 +5429,8 @@ mod tests {
         );
     }
 
-    // ============================================================
-    // PR #165 复审三项修复
-    // ============================================================
-
+    // =====================================================    // PR #165 复审三项修复
+    // =====================================================
     /// 指定 thread 的 send 行登记（多 thread 夹具用；`insert` 固定本文件 THREAD）。
     fn insert_on(c: &Connection, thread: &str, action_id: &str, text: Option<&str>, now: i64) {
         insert_action_conn(

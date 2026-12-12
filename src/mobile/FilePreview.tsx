@@ -26,7 +26,14 @@ import { ArrowLeft, Crosshair, X } from "lucide-react";
 import i18n from "@/i18n";
 import PreviewModeSwitcher, { type PreviewMode } from "./PreviewModeSwitcher";
 import { fileKindOf } from "./FilePanel";
-import { ApiError, currentConfirmedHostId, fetchFile, fetchHost, type FilePayload } from "./api";
+import {
+  ApiError,
+  currentConfirmedHostId,
+  fetchDshMedia,
+  fetchFile,
+  fetchHost,
+  type FilePayload,
+} from "./api";
 import { etaRemainingText, formatBytes, transferRateBps, type TransferSample } from "./board-logic";
 import type { ArtifactAddress } from "./artifact-links";
 import type { Session } from "@/types/session";
@@ -38,6 +45,7 @@ interface FilePreviewProps {
   filePath: string;
   /** 链接片段独立于授权文件路径。 */
   fragment?: string;
+  mediaRefId?: string;
   /** 呈现形态：split=上对话下文件 / split-h=左对话右文件 / fullscreen=全屏浮层
    *  （只影响容器布局语义，布局本身由 SessionDetail 承担） */
   mode: PreviewMode;
@@ -73,6 +81,10 @@ interface FilePreviewProps {
    *  message；否则 → restore。T12 接线后应从 `openFile`/`openFileFromList`
    *  分别显式传 "message"/"tree"，消除推断。 */
   openFrom?: "message" | "tree";
+  /** 逐窗归属（P3-4b，Windows OpenCode 原生窗口）：透传给 `/file` 的
+   *  `windowIdentity`，由后端按该窗已验原生 directory 解析相对路径。缺省回落
+   *  `session.windowIdentity`（同源，避免调用方漏传）；都无 = 旧全局路径不变。 */
+  windowIdentity?: string;
 }
 
 type LoadState =
@@ -80,7 +92,7 @@ type LoadState =
   | {
       phase: "error";
       status: number | null;
-      /** 403 响应体的结构化原因码（M5 P2-a：sensitive/too_large/not_found/not_file/io） */
+      /** 403 响应体的结构化原因码。 */
       errorData: Record<string, unknown> | null;
     }
   | { phase: "ok"; payload: FilePayload };
@@ -290,6 +302,7 @@ export default function FilePreview({
   session,
   filePath,
   fragment,
+  mediaRefId,
   mode,
   onModeChange,
   onBack,
@@ -299,7 +312,11 @@ export default function FilePreview({
   onLocate,
   address,
   openFrom,
+  windowIdentity,
 }: FilePreviewProps) {
+  // 逐窗归属唯一取值点：显式 prop 优先，其次会话自带（同一份身份，两条入口一致）；
+  // DSH 媒体分支按 refId 取，不需要本值。
+  const windowIdentityTarget = windowIdentity ?? session.windowIdentity;
   const [state, setState] = useState<LoadState>({ phase: "loading" }); // 手动重试信号（403 时文件可能已被 agent 补写回限内 / 网络恢复后再试）
   const [retryTick, setRetryTick] = useState(0);
   const [hostInvalidated, setHostInvalidated] = useState(false);
@@ -350,7 +367,14 @@ export default function FilePreview({
   const frameKey = previewFrameKey(initialHostForOpen, pairingEpoch, session);
   /** 一次「打开动作」的完整身份：帧 + 文件 + 显式重开计数。复核/迟到回执/缓存
    *  只对同一 openActionKey 生效；换文件、换主机代际、再点一次都算新动作。 */
-  const openActionKey = `${frameKey}|${filePath}|${refreshKey}`;
+  const openActionKey = JSON.stringify([
+    frameKey,
+    filePath,
+    refreshKey,
+    mediaRefId,
+    session.dshInstanceId,
+    windowIdentityTarget,
+  ]);
   /** 本次打开冻结的目标主机（复核采用值或地址冻结值；空串 = 客户端缺证）。 */
   const previewHostRef = useRef<string>(initialHostForOpen);
   /** 最近一次提交的打开动作（layout effect 同步，供异步复核核对所有权）。 */
@@ -450,19 +474,23 @@ export default function FilePreview({
     // 再经「重新确认主机」取得身份；不伪造、不静默跳过校验。
     const expectedHostId = previewHostRef.current || initialHostForOpen;
     previewHostRef.current = expectedHostId;
-    fetchFile(
-      session.id,
-      filePath,
-      (loaded, total) => {
-        if (!alive) return;
-        const atMs = Date.now(); // 事件回调里取样（非渲染期），供剩余时间估算
-        const first = firstSampleRef.current ?? { loaded, atMs };
-        firstSampleRef.current = first;
-        setProgress({ loaded, total, rateBps: transferRateBps(first, { loaded, atMs }) });
-      },
-      ctrl.signal,
-      { expectedHostId, agentType: session.agentType }
-    )
+    const onProgress = (loaded: number, total: number | null) => {
+      if (!alive) return;
+      const atMs = Date.now();
+      const first = firstSampleRef.current ?? { loaded, atMs };
+      firstSampleRef.current = first;
+      setProgress({ loaded, total, rateBps: transferRateBps(first, { loaded, atMs }) });
+    };
+    const read = mediaRefId
+      ? fetchDshMedia(session.dshInstanceId, session.id, mediaRefId, onProgress, ctrl.signal)
+      : fetchFile(session.id, filePath, {
+          identity: { expectedHostId, agentType: session.agentType },
+          onProgress,
+          signal: ctrl.signal,
+          instanceId: session.dshInstanceId,
+          windowIdentity: windowIdentityTarget,
+        });
+    read
       .then((p) => {
         if (!alive) {
           if (p.kind === "image") URL.revokeObjectURL(p.url); // 迟到的图片响应直接释放
@@ -498,14 +526,15 @@ export default function FilePreview({
     initialHostForOpen,
     openActionKey,
     frameKey,
+    session.dshInstanceId,
+    mediaRefId,
+    windowIdentityTarget,
   ]);
 
   // 路径末段作标题（分隔符双态：win 反斜杠 / unix 斜杠）
   const baseName = filePath.split(/[\\/]/).pop() || filePath;
 
-  // M5 P2-a：403 原因分診——后端响应体 error ∈ sensitive/too_large/not_found/
-  // not_file/io（snake_case），已过闸设备可见原因便于排障；404 会话级与网络异常
-  // 保留原兜底文案
+  // 已认证请求的 403 响应可携带文件读取原因码；会话 404 与网络异常保留兜底文案。
   const errorReason =
     state.phase === "error"
       ? typeof (state.errorData ?? {})?.error === "string"
@@ -554,6 +583,8 @@ export default function FilePreview({
     // 403 原因分诊文案走 i18n 键（M5 双语）；未列原因保留兜底。
     // D22（2026-11-12 note §三/§六）：sensitive 原因码已随预览目录准入取消退役，
     // 后端不再产生该分支（旧服务端残留值走 errUnpreviewable 兜底）
+    if (errorReason === "media_unavailable") return i18n.t("mobile.preview.dshMediaUnavailable");
+    if (errorReason === "io") return i18n.t("mobile.preview.errIo");
     if (errorReason === "too_large") return i18n.t("mobile.preview.errTooLarge");
     if (errorReason === "image_dimensions_unknown" || errorReason === "image_pixel_budget")
       return i18n.t("mobile.preview.errImageBudget");

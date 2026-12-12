@@ -112,11 +112,13 @@ function setup(agentType: "codex" | "zcode") {
           truncated: false,
           pending: [],
         });
-      if (url.includes("/session-messages")) return json({ messages: [], truncated: false });
-      if (url.includes("/session-files")) return json({ files: [], truncated: false });
+      if (url.includes("/session-messages"))
+        return json({ hostId: "test-confirmed-host", messages: [], truncated: false });
+      if (url.includes("/session-files"))
+        return json({ hostId: "test-confirmed-host", files: [], truncated: false });
       if (url.includes("/session-subagents")) return json({ subagents: [] });
       if (url.includes("/session-question")) return json({ available: false, questions: [] });
-      if (url.includes("/session-queue")) return json({ items: [] });
+      if (url.includes("/session-queue")) return json({ hostId: "test-confirmed-host", items: [] });
       return json({});
     })
   );
@@ -342,7 +344,7 @@ describe.each(["codex", "zcode"] as const)(
       );
       render(<CodexQueuePanel sessionId={SID} readOnly onEditDraft={() => {}} />);
       await screen.findByTestId("codex-queue-panel");
-      fireEvent.click(screen.getByTestId("codex-queue-toggle"));
+      expect(screen.getByTestId("codex-queue-toggle")).toHaveAttribute("aria-expanded", "true");
       // 解除屏障（armed 两段）
       fireEvent.click(screen.getByTestId("codex-queue-force-continue"));
       const forceYes = screen.queryByTestId("codex-queue-force-yes");
@@ -398,7 +400,7 @@ describe.each(["codex", "zcode"] as const)(
       );
       const view = render(<CodexQueuePanel sessionId={SID} onEditDraft={() => {}} />);
       await screen.findByTestId("codex-queue-panel");
-      fireEvent.click(screen.getByTestId("codex-queue-toggle"));
+      expect(screen.getByTestId("codex-queue-toggle")).toHaveAttribute("aria-expanded", "true");
       // 可写 → 只读（同一实例）
       view.rerender(<CodexQueuePanel sessionId={SID} readOnly onEditDraft={() => {}} />);
       fireEvent.click(screen.getByTestId("codex-queue-force-continue"));
@@ -452,7 +454,7 @@ describe.each(["codex", "zcode"] as const)(
       );
       const view = render(<CodexQueuePanel sessionId={SID} onEditDraft={() => {}} />);
       await screen.findByTestId("codex-queue-panel");
-      fireEvent.click(screen.getByTestId("codex-queue-toggle"));
+      expect(screen.getByTestId("codex-queue-toggle")).toHaveAttribute("aria-expanded", "true");
       fireEvent.click(screen.getByTestId("codex-queue-force-continue"));
       fireEvent.click(await screen.findByTestId("codex-queue-force-yes"));
       await waitFor(() => expect(posts).toHaveLength(1));
@@ -492,7 +494,7 @@ describe.each(["codex", "zcode"] as const)(
       );
       const view = render(<CodexQueuePanel sessionId={SID} onEditDraft={() => {}} />);
       await screen.findByTestId("codex-queue-panel");
-      fireEvent.click(screen.getByTestId("codex-queue-toggle"));
+      expect(screen.getByTestId("codex-queue-toggle")).toHaveAttribute("aria-expanded", "true");
       fireEvent.click(screen.getByTestId("codex-queue-force-continue"));
       fireEvent.click(await screen.findByTestId("codex-queue-force-yes"));
       await waitFor(() => expect(posts).toHaveLength(2));

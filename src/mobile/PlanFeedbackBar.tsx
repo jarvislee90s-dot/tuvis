@@ -14,7 +14,7 @@
 import { useCallback, useState } from "react";
 import { formatInvokeError } from "@/lib/invokeError";
 import i18n from "@/i18n";
-import { ApiError, sessionPlanFeedback } from "./api";
+import { ApiError, currentConfirmedHostId, sessionPlanFeedback } from "./api";
 import { currentPairingEpoch, isPairingEpochCurrent } from "./pairing-epoch";
 
 const MAX_FEEDBACK_CHARS = 2000;
@@ -22,12 +22,16 @@ const SENT_DISMISS_MS = 1600;
 
 export default function PlanFeedbackBar({
   sessionId,
+  expectedHostId,
   onDismiss,
 }: {
   sessionId: string;
+  expectedHostId?: string;
   /** 发送成功（自隐倒计时）或用户点收起 → 通知父级卸载本条 */
   onDismiss?: () => void;
 }) {
+  const [mountedHost] = useState(currentConfirmedHostId);
+  const hostId = expectedHostId ?? mountedHost;
   const [text, setText] = useState("");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -58,7 +62,10 @@ export default function PlanFeedbackBar({
       const pairingEpochAtStart = currentPairingEpoch();
       try {
         if (!isPairingEpochCurrent(pairingEpochAtStart)) return;
-        const res = await sessionPlanFeedback(sessionId, action, opts);
+        const res = await sessionPlanFeedback(sessionId, action, opts, {
+          expectedHostId: hostId,
+          agentType: "claude",
+        });
         if (!isPairingEpochCurrent(pairingEpochAtStart)) return;
         if (res.status === "failed") {
           setError(formatInvokeError(res.error, i18n.t));
@@ -83,7 +90,7 @@ export default function PlanFeedbackBar({
         setBusy(false);
       }
     },
-    [busy, sessionId, onDismiss, fail]
+    [busy, sessionId, hostId, onDismiss, fail]
   );
 
   const canSend = !busy && !sentDone && (text.trim() !== "" || staged);

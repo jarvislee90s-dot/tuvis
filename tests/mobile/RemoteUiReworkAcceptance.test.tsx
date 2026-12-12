@@ -408,6 +408,7 @@ describe("T17 历史会话：只读查看无恢复请求", () => {
   it("打开归档详情只读消息；不自动 POST /session-open；恢复入口独立存在", async () => {
     const archived: ArchivedSession = {
       sessionId: "dead-t17",
+      form: "cli",
       agentType: "claude",
       projectPath: "/tmp/proj-t17",
       projectName: "proj-验收",
