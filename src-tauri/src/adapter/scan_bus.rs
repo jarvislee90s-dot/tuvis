@@ -16,9 +16,63 @@ use super::cadence::{Cadence, Mode, Signals};
 use super::wakeup_coverage::{
     is_tool_uncovered, runtime_hook_coverage_snapshot, RuntimeHookCoverage,
 };
+use crate::session::{SessionStatus, SessionsResponse, TurnTermination};
+
+/// 同一来源快照里的回合归属事实。`turn_id` 与 `origin_action_id` 都来自宿主，
+/// 不是 PID、扫描纪元或本地显示状态；缺席即不可证明，自动接力必须保守阻断。
+#[derive(Debug, Clone, PartialEq)]
+pub struct RelayObservation {
+    pub session_id: String,
+    pub agent_type: String,
+    pub channel: String,
+    pub turn_id: String,
+    pub origin_action_id: Option<String>,
+    pub status: SessionStatus,
+    pub termination: TurnTermination,
+    /// 只有宿主的普通输入能力被明确确认时才为 `Some(true)`。
+    pub input_writable: Option<bool>,
+}
+
+#[cfg(test)]
+static TEST_RELAY_OBSERVATIONS: Lazy<
+    Mutex<std::collections::HashMap<(String, String), RelayObservation>>,
+> = Lazy::new(|| Mutex::new(std::collections::HashMap::new()));
+
+#[cfg(test)]
+pub(crate) fn set_relay_observation_for_test(observation: RelayObservation) {
+    TEST_RELAY_OBSERVATIONS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(
+            (
+                observation.session_id.clone(),
+                observation.agent_type.clone(),
+            ),
+            observation,
+        );
+}
+
+#[cfg(test)]
+pub(crate) fn clear_relay_observation_for_test(session_id: &str, agent_type: &str) {
+    TEST_RELAY_OBSERVATIONS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(&(session_id.to_owned(), agent_type.to_owned()));
+}
+
+#[cfg(test)]
+pub(crate) fn relay_observation_for_test(
+    session_id: &str,
+    agent_type: &str,
+) -> Option<RelayObservation> {
+    TEST_RELAY_OBSERVATIONS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&(session_id.to_owned(), agent_type.to_owned()))
+        .cloned()
+}
 use crate::adapter::WalkedScan;
 use crate::monitor::walk_budget::{self, WalkError};
-use crate::session::{SessionStatus, SessionsResponse};
 
 /// 一次扫描的不可变产物；消费方只读，不做原地修改
 #[derive(Debug, Clone)]
@@ -35,6 +89,8 @@ pub struct Snapshot {
     /// 降级产物（空快照 / 补扫超时）：不得当作「新鲜扫描」使用，诊断口可查
     pub degraded: bool,
     pub data: SessionsResponse,
+    /// 与 `data` 同一次扫描产生的回合归属事实；无可靠来源时为空。
+    pub relay_observations: Vec<RelayObservation>,
     /// **生成时冻结**的 pid → 进程创建时刻（Windows FILETIME）。
     /// 与 `data` 同一时刻捕获：消费方（watcher / 看板）只读这份身份，
     /// 绝不在消费时按当前 pid 重新查询——pid 可能已被复用，重查会把新进程的
@@ -60,6 +116,91 @@ pub struct SnapshotRead {
     pub mode: Mode,
     pub degraded: bool,
     pub data: SessionsResponse,
+}
+
+/// 动作路径快照读的**完整产物**（R03 修复轮 3 / Blocker 1）：`data` 与决策
+/// 元数据（`epoch` / `degraded` / `scanned_at`）来自**同一次** `ensure_fresh`
+/// 调用，调用方必须从本结构一次性取全部判据，**不得**再去读 `snapshot()` /
+/// `scan_bus::LAST` 的第二份快照——否则「超时降级」标记会被换成另一份（通常是
+/// 健康）快照的标记，降级门形同虚设。
+///
+/// 为什么不复用 [`SnapshotRead`]：那是 IPC 载荷（`Serialize`，无 `Instant`）；
+/// 本结构是进程内决策产物。字段语义一一对应，不引入第二套扫描语义。
+#[derive(Debug, Clone)]
+pub struct FreshSnapshot {
+    pub window_creations: std::collections::HashMap<u32, u64>,
+    pub version: u64,
+    pub data: SessionsResponse,
+    /// 该次扫描**启动**时的纪元（与 `Snapshot::epoch` 同义）
+    pub epoch: u64,
+    /// 降级产物（补扫超时 / 上次超时产物）→ 不得当作「自然终态」证据
+    pub degraded: bool,
+    /// 扫描完成时刻（诊断/龄判定用）
+    pub scanned_at: Instant,
+    /// 与同一份 `data` 同时采样的真实 turn 归属；不得从事后另一帧补齐。
+    pub relay_observations: Vec<RelayObservation>,
+}
+
+#[cfg(test)]
+fn attach_test_relay_observations(
+    mut data: SessionsResponse,
+) -> (SessionsResponse, Vec<RelayObservation>) {
+    let mut observations = Vec::new();
+    for session in &mut data.sessions {
+        let Some(observation) =
+            relay_observation_for_test(&session.id, session.agent_type.tool_id())
+        else {
+            continue;
+        };
+        // 合成宿主与 Session 的颜色/终态仍必须同源，避免测试拿两份矛盾事实假绿。
+        session.status = observation.status.clone();
+        session.turn_termination = observation.termination;
+        observations.push(observation);
+    }
+    (data, observations)
+}
+
+impl FreshSnapshot {
+    /// 由已发布快照派生（生产闭包唯一入口）
+    pub fn from_snapshot(snap: &Snapshot) -> Self {
+        Self {
+            data: snap.data.clone(),
+            window_creations: snap.window_creations.clone(),
+            version: snap.version,
+            epoch: snap.epoch,
+            degraded: snap.degraded,
+            scanned_at: snap.scanned_at,
+            relay_observations: snap.relay_observations.clone(),
+        }
+    }
+
+    /// 测试夹具：以给定数据构造「健康」快照读（`epoch = 0`、`degraded = false`）。
+    ///
+    /// 非 jump 路径只消费 `data` / `degraded`；entry/post-stop 的 epoch 判定另有
+    /// 测试覆盖缝，故 0 不参与任何断言。生产代码不使用本构造。
+    #[cfg(test)]
+    pub(crate) fn from_sessions(data: SessionsResponse) -> Self {
+        let (data, relay_observations) = attach_test_relay_observations(data);
+        Self {
+            data,
+            window_creations: Default::default(),
+            version: 0,
+            epoch: 0,
+            degraded: false,
+            scanned_at: Instant::now(),
+            relay_observations,
+        }
+    }
+}
+
+/// 测试/夹具便利：把一份会话载荷当作**健康**快照读（`epoch = 0`、
+/// `degraded = false`）。生产代码不得使用（生产只能来自 [`FreshSnapshot::from_snapshot`]，
+/// 否则降级标记又被绕开）。
+#[cfg(test)]
+impl From<SessionsResponse> for FreshSnapshot {
+    fn from(data: SessionsResponse) -> Self {
+        Self::from_sessions(data)
+    }
 }
 
 /// 触发一次扫描的原因（用于节流策略区分）
@@ -574,6 +715,48 @@ pub fn ensure_fresh(max_age: Duration, wait: Duration) -> Arc<Snapshot> {
         std::thread::sleep(remaining.min(Duration::from_millis(20)));
     }
     // 超时：记录 30s 诊断窗口，返回 degraded 快照（applied/调用方不得当新鲜用）
+    note_timeout();
+    degraded_snapshot()
+}
+
+/// 动作后补扫（F03 停后复核）：等待一份**启动晚于 `barrier_epoch`** 且非 degraded
+/// 的快照。与 [`ensure_fresh`] 的差别：
+/// - 不按 `scanned_at` 龄短就复用旧快照——barrier 之前的快照即使刚扫完也不算
+///   「本次动作之后启动的扫描」，不能作为「刚才的 Esc 已让回合停」的证据；
+/// - 判据是 `snapshot.epoch > barrier_epoch && !degraded`（epoch 在扫描**启动**时
+///   递增，严格大于 barrier 才保证该扫描在动作之后启动）。
+///
+/// 超时返回 degraded 快照（调用方必须按 Held 处理，不得当停证据）。
+#[cfg_attr(test, allow(dead_code))]
+pub(crate) fn ensure_fresh_after(barrier_epoch: u64, wait: Duration) -> Arc<Snapshot> {
+    let deadline = Instant::now() + wait;
+    if let Some(s) = snapshot() {
+        if !s.degraded && s.epoch > barrier_epoch {
+            return s;
+        }
+    }
+    request_fresh_scan();
+    let mut last_request = Instant::now();
+    loop {
+        if let Some(s) = snapshot() {
+            if !s.degraded && s.epoch > barrier_epoch {
+                return s;
+            }
+        }
+        // 已发布快照仍是 barrier 前产物且当前无在飞扫描（上一次补扫已结束或被
+        // 前置的在飞扫描挡回）→ 限频再请求一次；epoch 只在扫描**启动**时递增，
+        // 新扫描必然越过 barrier。
+        if !IN_FLIGHT.load(Ordering::SeqCst) && last_request.elapsed() >= Duration::from_millis(100)
+        {
+            request_fresh_scan();
+            last_request = Instant::now();
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            break;
+        }
+        std::thread::sleep(remaining.min(Duration::from_millis(20)));
+    }
     note_timeout();
     degraded_snapshot()
 }
@@ -1352,6 +1535,7 @@ fn empty_snapshot() -> Arc<Snapshot> {
             total_count: 0,
             waiting_count: 0,
         },
+        relay_observations: Vec::new(),
     })
 }
 
@@ -1368,6 +1552,7 @@ fn degraded_snapshot() -> Arc<Snapshot> {
             // 降级快照描述的是同一份 data，沿用原快照冻结的身份。
             window_creations: s.window_creations.clone(),
             data: s.data.clone(),
+            relay_observations: s.relay_observations.clone(),
         }),
         None => empty_snapshot(),
     }
@@ -1431,6 +1616,10 @@ fn publish(
     started_ms: u64,
     epoch: u64,
 ) -> Arc<Snapshot> {
+    #[cfg(test)]
+    let (data, relay_observations) = attach_test_relay_observations(data);
+    #[cfg(not(test))]
+    let relay_observations = Vec::new();
     let scan_mode = mode();
     let mut guard = LAST.lock().unwrap_or_else(|e| e.into_inner());
     let version = guard.as_ref().map(|s| s.version + 1).unwrap_or(1);
@@ -1442,6 +1631,7 @@ fn publish(
         degraded: false,
         window_creations,
         data,
+        relay_observations,
     });
     *guard = Some(snap.clone());
     VERSION.store(version, Ordering::SeqCst);
@@ -2115,6 +2305,10 @@ pub fn reset_for_test() {
         .unwrap_or_else(|e| e.into_inner())
         .clear();
     LAST_TIMEOUT_MS.store(0, Ordering::SeqCst);
+    TEST_RELAY_OBSERVATIONS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clear();
     // 「在跑工具」是扫描 Phase 1 的进程事实，跨用例会互相污染（本机可能真在跑 dsh）
     super::record_running_tools(std::iter::empty());
     // R11：一并清测试通道，防止某用例中途 panic 留下死通道影响后续用例
@@ -2189,6 +2383,17 @@ pub(crate) fn set_in_flight_for_test(on: bool) {
 pub fn publish_for_test(f: impl FnOnce() -> SessionsResponse) -> Arc<Snapshot> {
     let epoch = SCAN_EPOCH.fetch_add(1, Ordering::SeqCst) + 1;
     publish(f(), std::collections::HashMap::new(), mono_now_ms(), epoch)
+}
+
+/// 单测用：把扫描纪元直接推到指定值（F01 派发边界用例显式构造「决策 epoch /
+/// 注入过程中启动的扫描 epoch」时序，不依赖真实扫描）。
+///
+/// **调用方必须持 [`test_guard`]**：`SCAN_EPOCH` 是进程级原子量，与 scan_bus 自身
+/// 及其它模块（`remote::server` / `commands::session`）的 reset/publish 共用同一把
+/// 测试锁，否则并行用例互相改写会让边界断言假红。生产路径没有等价写入口。
+#[cfg(test)]
+pub(crate) fn set_scan_epoch_for_test(epoch: u64) {
+    SCAN_EPOCH.store(epoch, Ordering::SeqCst);
 }
 
 /// 单测用：以指定启动时刻（单调毫秒）发布（验证 R10 的超时窗口复位条件）
@@ -2390,6 +2595,7 @@ mod tests {
             last_message_subagent_report: false,
             flap_from_subagent_activity: false,
             last_activity_at: String::new(),
+            turn_termination: crate::session::TurnTermination::Unknown,
             unread_turned_green_at_ms: None,
             dsh_instance_id: None,
             dsh_subagent: None,
@@ -2530,6 +2736,9 @@ mod tests {
                 workbuddy_host_alive: false,
                 observations: Vec::new(),
                 hook_events: std::collections::HashMap::new(),
+                persisted_clears: Default::default(),
+                pending_clears: Default::default(),
+                spool_groups: vec![],
                 workbuddy_compensation:
                     crate::monitor::workbuddy_parser::WorkbuddyCompensationPlan::empty(),
                 #[cfg(windows)]
@@ -3663,6 +3872,7 @@ mod tests {
             degraded: false,
             window_creations: published.window_creations.clone(),
             data: published.data.clone(),
+            relay_observations: Vec::new(),
         };
         let degraded = Snapshot {
             version: published.version + 1,
@@ -3672,6 +3882,7 @@ mod tests {
             degraded: true,
             window_creations: published.window_creations.clone(),
             data: published.data.clone(),
+            relay_observations: Vec::new(),
         };
 
         assert!(mutation_snapshot_is_applied(&published, gate_epoch - 1));
@@ -4716,6 +4927,7 @@ mod tests {
                 total_count: 2,
                 waiting_count: 1,
             },
+            relay_observations: Vec::new(),
         };
         assert_eq!(
             TrayState::from_snapshot(&snap),

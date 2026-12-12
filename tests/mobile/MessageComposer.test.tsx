@@ -6,6 +6,13 @@ import { OPENCODE_RESELECT_POST_TIMEOUT_MS } from "@/mobile/opencodeNativeApi";
 // T05：停止控制器（Harness 挂真实 hook——SessionDetail 持有单例的组件级等价）
 import { useCodexTurnControl } from "@/mobile/useCodexTurnControl";
 import type { ThreadProjection } from "@/mobile/codexIpcApi";
+import { advancePairingEpoch, resetPairingEpochForTests } from "@/mobile/pairing-epoch";
+import { setRemotePreferencesScope, updateRemotePreferences } from "@/mobile/remote-preferences";
+import {
+  DEFAULT_TEST_HOST_ID,
+  installConfirmedTarget,
+  resetConfirmedTarget,
+} from "./support/confirmedTarget";
 
 // 文案走 mobile.* 双语键后按 zh 断言（Board.test 同款：显式引入并固定中文）。
 // 只 changeLanguage 不够：jsdom 默认 en-US 会在语言重评估时翻回 en——浏览器
@@ -78,8 +85,9 @@ interface Routes {
    *  `reason` 字段**不同**，丁T6 复评核出并加锁） */
   answerStatus?: number;
   answerBody?: Record<string, unknown>;
+  /** POST /session-send 回执；函数形态按请求体回显（真实后端 actionId 契约）。 */
+  send?: Record<string, unknown> | ((body: Record<string, unknown>) => Record<string, unknown>);
   answerAction?: (init?: RequestInit) => Promise<Response>;
-  send?: Record<string, unknown>;
   dshSend?: (actionId: string) => DshActionReceipt;
   dshDuplicate?: true;
   dshAction?: (actionId: string, init?: RequestInit) => Promise<Response>;
@@ -157,11 +165,24 @@ beforeEach(() => {
   releaseAttach = null;
   releaseQueue = null;
   releaseInterrupt = null;
+  // C04 / C-1：附件上传需完整目标身份（主机 + 工具）；未确认时按契约 fail-closed。
+  installConfirmedTarget({
+    sessions: [
+      ["sess-1", "claude"],
+      ["sess-2", "claude"],
+      ["sess-3", "claude"],
+      ["session-A", "claude"],
+      ["session-B", "claude"],
+      ["terminal-session", "claude"],
+      ["same", "claude"],
+    ],
+  });
 });
 afterEach(() => {
   cleanup();
   vi.useRealTimers();
   vi.unstubAllGlobals();
+  resetConfirmedTarget();
   vi.restoreAllMocks();
 });
 
@@ -373,7 +394,11 @@ function installFetch() {
           ...(routes.dshDuplicate && { duplicate: true }),
         });
       }
-      return new Response(JSON.stringify(routes.send ?? { status: "delivered" }), { status: 200 });
+      const payload =
+        typeof routes.send === "function"
+          ? routes.send(JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>)
+          : routes.send;
+      return new Response(JSON.stringify(payload ?? { status: "delivered" }), { status: 200 });
     }
     if (url.includes("/session-queue")) {
       if (routes.queueHang) {
@@ -382,7 +407,10 @@ function installFetch() {
         });
       }
       if (routes.queueReject) throw new TypeError("queue 网络断开（模拟复核失败）");
-      return new Response(JSON.stringify({ items: routes.queue ?? [] }), { status: 200 });
+      return new Response(
+        JSON.stringify({ hostId: DEFAULT_TEST_HOST_ID, items: routes.queue ?? [] }),
+        { status: 200 }
+      );
     }
     throw new Error(`unexpected fetch: ${url}`);
   });
@@ -450,17 +478,35 @@ class FakeXHR {
   }
 }
 
-/** POST /session-send 的调用（URL 精确到 /session-send 结尾，排除 -info 前缀） */
+/** POST /session-send（含受保护 /guarded）的调用（排除 -info 前缀）。
+ *  同时认旧路径：零发送断言不得因生产回退旧路由而失效。 */
 function sendCalls(): Array<Array<unknown>> {
-  return fetchMock.mock.calls.filter((c: unknown[]) => /\/session-send$/.test(String(c[0])));
+  return fetchMock.mock.calls.filter((c: unknown[]) =>
+    /\/session-send(?:\/guarded)?$/.test(String(c[0]))
+  );
 }
 
 /** GET /session-queue（列表）调用数（列表带 ?session_id= 查询串，排除 jump/retract） */
 function queueListCalls(): number {
   return fetchMock.mock.calls.filter((c: unknown[]) => {
     const u = String(c[0]);
-    return u.includes("/session-queue?") || u.endsWith("/session-queue");
+    return /\/session-queue(?:\/guarded)?(?:\?|$)/.test(u);
   }).length;
+}
+
+/** POST /session-queue/jump|retract 调用数（D24：没有用户点击时必须恒 0） */
+function queueActionResultCalls(): number {
+  return fetchMock.mock.calls.filter((c: unknown[]) => {
+    const u = String(c[0]);
+    return u.includes("/session-queue/jump") || u.includes("/session-queue/retract");
+  }).length;
+}
+
+/** POST /session-queue/jump 的调用（F03：确认/回执路径的次数与参数断言） */
+function jumpCalls(): Array<Array<unknown>> {
+  return fetchMock.mock.calls.filter((c: unknown[]) =>
+    String(c[0]).includes("/session-queue/jump")
+  );
 }
 
 /** POST /session-question/answer 的调用（丁T6：composer 转向 freeText 的出口） */
@@ -505,6 +551,9 @@ describe("MessageComposer：发送与回执（W4）", () => {
     expect(sendCalls()).toHaveLength(1);
     expect(JSON.parse(String((sendCalls()[0][1] as RequestInit).body))).toEqual({
       sessionId: "sess-1",
+      // C04：写请求必须携带冻结目标（主机 + 工具，见 api.ts）
+      expectedHostId: "test-confirmed-host",
+      agentType: "claude",
       text: "第一行\n第二行",
     });
     // 送达成功 → 输入清空
@@ -568,10 +617,618 @@ describe("MessageComposer：发送与回执（W4）", () => {
     expect(jumpCall).toBeTruthy();
     expect(JSON.parse(String((jumpCall![1] as RequestInit).body))).toEqual({
       sessionId: "sess-1",
+      // C04：写请求必须携带冻结目标（主机 + 工具，见 api.ts）
+      expectedHostId: "test-confirmed-host",
+      agentType: "claude",
       itemId: 7,
+      interruptConfirmed: false,
     });
     // 条目已出队：行即时移除（原 queued chip 收敛断言的列表等价）
     expect(screen.queryByTestId("queue-row-7")).toBeNull();
+  });
+
+  it("立即发送：delivered 携带 releaseWarning → 显示复位警告 chip，且无可重试提示", async () => {
+    installFetch();
+    routes.info = sendInfo();
+    routes.send = { status: "queued", itemId: 7, position: 1 };
+    routes.jump = {
+      status: "delivered",
+      releaseWarning:
+        "INJECT_ATTACH_RELEASE_FAILED: 已送达但终端控制台复位失败（0x00001234），附加态不确定——请人工核对终端",
+    };
+    render(<MessageComposer session={{ id: "sess-1" }} />);
+    const input = await screen.findByTestId("composer-input");
+    fireEvent.change(input, { target: { value: "插队带警告" } });
+    fireEvent.click(screen.getByTestId("composer-send"));
+    await screen.findByTestId("queue-row-7");
+    fireEvent.click(screen.getByTestId("queue-jump"));
+    // 终态仍是「已送达」+ 独立警告 chip；页面不得出现「可重试」字样。
+    expect(await screen.findByTestId("send-receipt-delivered")).toBeTruthy();
+    const warning = await screen.findByTestId("send-receipt-release-warning");
+    expect(warning.textContent).toContain("请勿重复发送");
+    expect(screen.queryByTestId("send-receipt-failed")).toBeNull();
+    expect(document.body.textContent ?? "").not.toContain("可重试");
+  });
+
+  it("插队 delivered：releaseWarning → 警告 chip 文案不称未确认且无重试入口", async () => {
+    installFetch();
+    routes.info = sendInfo();
+    routes.send = { status: "queued", itemId: 7, position: 1 };
+    routes.jump = {
+      status: "delivered",
+      releaseWarning: "INJECT_ATTACH_RELEASE_FAILED: 附加态不确定",
+    };
+    render(<MessageComposer session={{ id: "sess-1" }} />);
+    const input = await screen.findByTestId("composer-input");
+    fireEvent.change(input, { target: { value: "警告文案分层" } });
+    fireEvent.click(screen.getByTestId("composer-send"));
+    await screen.findByTestId("queue-row-7");
+    fireEvent.click(screen.getByTestId("queue-jump"));
+    expect(await screen.findByTestId("send-receipt-delivered")).toBeTruthy();
+    const warn = await screen.findByTestId("send-receipt-release-warning");
+    // delivered 侧警告：明确「已送达」，且提示勿重复；不得出现「可重试」
+    expect(warn.textContent).toContain("已送达终端");
+    expect(warn.textContent).toContain("请勿重复发送");
+    expect(document.body.textContent ?? "").not.toContain("可重试");
+  });
+
+  it("插队 failed 带 writtenStage：显示「已进入终端队列」阶段，不压平成通用失败", async () => {
+    installFetch();
+    routes.info = sendInfo();
+    routes.send = { status: "queued", itemId: 7, position: 1 };
+    routes.jump = {
+      status: "failed",
+      error: "QUEUE_ESC_FAIL: Esc 直插失败",
+      writtenStage: "enqueued",
+      releaseWarning: "INJECT_ATTACH_RELEASE_FAILED: 附加态不确定",
+    };
+    render(<MessageComposer session={{ id: "sess-1" }} />);
+    const input = await screen.findByTestId("composer-input");
+    fireEvent.change(input, { target: { value: "阶段失败" } });
+    fireEvent.click(screen.getByTestId("composer-send"));
+    await screen.findByTestId("queue-row-7");
+    fireEvent.click(screen.getByTestId("queue-jump"));
+    const failed = await screen.findByTestId("send-receipt-failed");
+    expect(failed.textContent).toContain("已进入终端队列");
+    expect(await screen.findByTestId("send-receipt-release-warning-failed")).toBeTruthy();
+  });
+
+  // ==== F03（2026-11-26 review 修复）：运行中插队先确认打断，未证实停止不发送 ====
+
+  it("运行中立即发送：先出打断确认；取消 → 0 请求且行保留", async () => {
+    installFetch();
+    routes.info = sendInfo();
+    routes.queue = [queueItem({ id: 7, position: 1 })];
+    routes.jump = { status: "delivered" };
+    render(<MessageComposer session={{ id: "sess-1", status: "processing" }} />);
+    await screen.findByTestId("queue-row-7");
+
+    fireEvent.click(screen.getByTestId("queue-jump"));
+    const confirm = await screen.findByTestId("queue-jump-confirm");
+    expect(confirm.textContent).toContain("将打断当前回合");
+    expect(confirm.textContent).toContain("只有确认停止后才发送所选项");
+    // 确认对话框在场时还没发任何请求
+    expect(jumpCalls()).toHaveLength(0);
+
+    fireEvent.click(screen.getByTestId("queue-jump-confirm-cancel"));
+    expect(screen.queryByTestId("queue-jump-confirm")).toBeNull();
+    expect(screen.getByTestId("queue-row-7")).toBeTruthy();
+    expect(jumpCalls()).toHaveLength(0);
+    expect(queueActionResultCalls()).toBe(0);
+  });
+
+  it("运行中立即发送：确认后恰一次 jump 请求，delivered 才移除行", async () => {
+    installFetch();
+    routes.info = sendInfo();
+    routes.queue = [queueItem({ id: 7, position: 1 })];
+    routes.jump = { status: "delivered" };
+    render(<MessageComposer session={{ id: "sess-1", status: "thinking" }} />);
+    await screen.findByTestId("queue-row-7");
+
+    fireEvent.click(screen.getByTestId("queue-jump"));
+    await screen.findByTestId("queue-jump-confirm");
+    fireEvent.click(screen.getByTestId("queue-jump-confirm-yes"));
+
+    await waitFor(() => expect(screen.queryByTestId("queue-row-7")).toBeNull());
+    expect(await screen.findByTestId("send-receipt-delivered")).toBeTruthy();
+    expect(jumpCalls()).toHaveLength(1);
+    expect(JSON.parse(String((jumpCalls()[0][1] as RequestInit).body))).toEqual({
+      sessionId: "sess-1",
+      // C04：写请求必须携带冻结目标（主机 + 工具，见 api.ts）
+      expectedHostId: "test-confirmed-host",
+      agentType: "claude",
+      itemId: 7,
+      // F03 repair③：只有确认框点确认才传 true
+      interruptConfirmed: true,
+    });
+  });
+
+  it("非运行态立即发送：不显示打断确认，直接一次请求", async () => {
+    installFetch();
+    routes.info = sendInfo();
+    routes.queue = [queueItem({ id: 7, position: 1 })];
+    routes.jump = { status: "delivered" };
+    render(<MessageComposer session={{ id: "sess-1", status: "idle" }} />);
+    await screen.findByTestId("queue-row-7");
+
+    fireEvent.click(screen.getByTestId("queue-jump"));
+    // 非运行态没有回合可打断：确认框不得出现
+    expect(screen.queryByTestId("queue-jump-confirm")).toBeNull();
+    await waitFor(() => expect(screen.queryByTestId("queue-row-7")).toBeNull());
+    expect(jumpCalls()).toHaveLength(1);
+    expect(JSON.parse(String((jumpCalls()[0][1] as RequestInit).body))).toEqual({
+      sessionId: "sess-1",
+      // C04：写请求必须携带冻结目标（主机 + 工具，见 api.ts）
+      expectedHostId: "test-confirmed-host",
+      agentType: "claude",
+      itemId: 7,
+      interruptConfirmed: false,
+    });
+  });
+
+  it("unavailable 回执（未证实回合已停）：行保留、显示原因、不自动重试也无第二次请求", async () => {
+    installFetch();
+    routes.info = sendInfo();
+    routes.queue = [queueItem({ id: 7, position: 1 })];
+    routes.jump = {
+      status: "unavailable",
+      itemId: 7,
+      position: 1,
+      reason: "stop_unconfirmed",
+    };
+    render(<MessageComposer session={{ id: "sess-1", status: "idle" }} />);
+    await screen.findByTestId("queue-row-7");
+
+    fireEvent.click(screen.getByTestId("queue-jump"));
+    const receipt = await screen.findByTestId("send-receipt-unavailable");
+    expect(receipt.textContent).toContain("无法确认当前回合已停止");
+    expect(receipt.textContent).toContain("队列");
+    // 行必须保留（未发送），且不得走 reconcile 复核（无第二次请求）
+    expect(screen.getByTestId("queue-row-7")).toBeTruthy();
+    const listCallsBefore = queueListCalls();
+    expect(jumpCalls()).toHaveLength(1);
+    await flushAsync();
+    expect(jumpCalls()).toHaveLength(1);
+    expect(queueListCalls()).toBe(listCallsBefore);
+    // 没有 failed 可重试回执（不诱导重试）
+    expect(screen.queryByTestId("send-receipt-failed")).toBeNull();
+  });
+
+  it("held 行：显示保留状态与原因，保留三钮；显式立即发送只发一次并按 false 请求", async () => {
+    installFetch();
+    routes.info = sendInfo();
+    routes.queue = [queueItem({ id: 7, position: 1, state: "held", reason: "stop_unverifiable" })];
+    routes.jump = { status: "delivered" };
+    render(<MessageComposer session={{ id: "sess-1", status: "idle" }} />);
+    await screen.findByTestId("queue-row-7");
+
+    // held 状态 + 原因可见（中英 i18n 键已对齐）
+    expect(screen.getByTestId("queue-row-7").getAttribute("data-state")).toBe("held");
+    expect(screen.getByTestId("queue-state-7").textContent).toBe("已保留，待手动处理");
+    expect(screen.getByTestId("queue-held-reason-7").textContent).toContain(
+      "无法验证回合是否已停止"
+    );
+    // 三个入口都保留（用户可显式处理）
+    expect(screen.getByTestId("queue-jump")).toBeTruthy();
+    expect(screen.getByTestId("queue-edit")).toBeTruthy();
+    expect(screen.getByTestId("queue-retract")).toBeTruthy();
+
+    // 显式立即发送：非运行态无需确认，一次请求 + interruptConfirmed=false
+    fireEvent.click(screen.getByTestId("queue-jump"));
+    expect(screen.queryByTestId("queue-jump-confirm")).toBeNull();
+    await waitFor(() => expect(screen.queryByTestId("queue-row-7")).toBeNull());
+    expect(jumpCalls()).toHaveLength(1);
+    expect(JSON.parse(String((jumpCalls()[0][1] as RequestInit).body))).toEqual({
+      sessionId: "sess-1",
+      // C04：写请求必须携带冻结目标（主机 + 工具，见 api.ts）
+      expectedHostId: "test-confirmed-host",
+      agentType: "claude",
+      itemId: 7,
+      interruptConfirmed: false,
+    });
+  });
+
+  it("强制 held 行：held_persist_failed 显示保留写入失败原因，且不自动重试", async () => {
+    installFetch();
+    routes.info = sendInfo();
+    routes.queue = [
+      queueItem({ id: 7, position: 1, state: "held", reason: "held_persist_failed" }),
+    ];
+    render(<MessageComposer session={{ id: "sess-1", status: "idle" }} />);
+    await screen.findByTestId("queue-row-7");
+    expect(screen.getByTestId("queue-row-7").getAttribute("data-state")).toBe("held");
+    expect(screen.getByTestId("queue-held-reason-7").textContent).toContain("保留状态写入失败");
+    expect(screen.getByTestId("queue-jump")).toBeTruthy();
+    expect(screen.getByTestId("queue-edit")).toBeTruthy();
+    expect(screen.getByTestId("queue-retract")).toBeTruthy();
+    await flushAsync();
+    expect(jumpCalls()).toHaveLength(0);
+  });
+
+  it("sent_persist_failed 行：可能已发送，普通三钮禁用，仅提供只读核对", async () => {
+    installFetch();
+    routes.info = sendInfo();
+    routes.queue = [
+      queueItem({ id: 7, position: 1, state: "held", reason: "sent_persist_failed" }),
+    ];
+    render(<MessageComposer session={{ id: "sess-1", status: "idle" }} />);
+    await screen.findByTestId("queue-row-7");
+    expect(screen.getByTestId("queue-row-7").getAttribute("data-state")).toBe("held");
+    expect(screen.getByTestId("queue-held-reason-7").textContent).toContain("可能已发送");
+    const jump = screen.getByTestId("queue-jump") as HTMLButtonElement;
+    expect(jump.disabled).toBe(true);
+    expect(jump.getAttribute("data-sent-persist-failed")).toBe("true");
+    expect((screen.getByTestId("queue-edit") as HTMLButtonElement).disabled).toBe(true);
+    expect((screen.getByTestId("queue-retract") as HTMLButtonElement).disabled).toBe(true);
+    expect(screen.getByTestId("queue-recheck-7")).toBeTruthy();
+    fireEvent.click(jump);
+    await flushAsync();
+    expect(jumpCalls()).toHaveLength(0);
+  });
+
+  it("unknown 行（R01 recovery）：显示「结果未知，待人工核对」状态与原因，普通三钮禁用，仅提供只读核对", async () => {
+    installFetch();
+    routes.info = sendInfo();
+    routes.queue = [
+      queueItem({ id: 7, position: 1, state: "unknown", reason: "sent_persist_failed" }),
+    ];
+    render(<MessageComposer session={{ id: "sess-1", status: "idle" }} />);
+    await screen.findByTestId("queue-row-7");
+    // 状态必须如实标注「结果未知」（不是「待发送」，也不是普通 held）
+    expect(screen.getByTestId("queue-row-7").getAttribute("data-state")).toBe("unknown");
+    expect(screen.getByTestId("queue-state-7").textContent).toContain("结果未知");
+    // 原因：正文可能已发送 / 请先核对终端
+    expect(screen.getByTestId("queue-held-reason-7").textContent).toContain("可能已发送");
+    const jump = screen.getByTestId("queue-jump") as HTMLButtonElement;
+    expect(jump.disabled).toBe(true);
+    expect(jump.getAttribute("data-sent-persist-failed")).toBe("true");
+    expect((screen.getByTestId("queue-edit") as HTMLButtonElement).disabled).toBe(true);
+    expect((screen.getByTestId("queue-retract") as HTMLButtonElement).disabled).toBe(true);
+    expect(screen.getByTestId("queue-recheck-7")).toBeTruthy();
+    fireEvent.click(jump);
+    await flushAsync();
+    expect(jumpCalls()).toHaveLength(0);
+    const listBefore = queueListCalls();
+    fireEvent.click(screen.getByTestId("queue-recheck-7"));
+    await waitFor(() => expect(queueListCalls()).toBeGreaterThan(listBefore));
+    expect(jumpCalls()).toHaveLength(0);
+    expect(
+      fetchMock.mock.calls.filter((c: unknown[]) => String(c[0]).includes("/session-queue/retract"))
+    ).toHaveLength(0);
+  });
+
+  it("reserved 行（R01 占位）：显示「派发中」状态与原因，普通三钮禁用，仅提供只读核对", async () => {
+    installFetch();
+    routes.info = sendInfo();
+    routes.queue = [
+      queueItem({ id: 7, position: 1, state: "reserved", reason: "dispatch_reserved" }),
+    ];
+    render(<MessageComposer session={{ id: "sess-1", status: "idle" }} />);
+    await screen.findByTestId("queue-row-7");
+    expect(screen.getByTestId("queue-row-7").getAttribute("data-state")).toBe("reserved");
+    expect(screen.getByTestId("queue-state-7").textContent).toContain("派发中");
+    expect(screen.getByTestId("queue-held-reason-7").textContent).toContain("正在派发");
+    const jump = screen.getByTestId("queue-jump") as HTMLButtonElement;
+    expect(jump.disabled).toBe(true);
+    expect(jump.getAttribute("data-reserved")).toBe("true");
+    // forwarded 否：dispatch_reserved 不是「可能已发送」，不得误标
+    expect(jump.getAttribute("data-sent-persist-failed")).toBeNull();
+    expect((screen.getByTestId("queue-edit") as HTMLButtonElement).disabled).toBe(true);
+    expect((screen.getByTestId("queue-retract") as HTMLButtonElement).disabled).toBe(true);
+    expect(screen.getByTestId("queue-recheck-7")).toBeTruthy();
+    fireEvent.click(jump);
+    await flushAsync();
+    expect(jumpCalls()).toHaveLength(0);
+  });
+
+  it("unavailable(dispatch_reserved)：本地行按 reason 映射成 reserved，不写 held", async () => {
+    installFetch();
+    routes.info = sendInfo();
+    routes.queue = [queueItem({ id: 7, position: 1 })];
+    routes.jump = {
+      status: "unavailable",
+      itemId: 7,
+      position: 1,
+      reason: "dispatch_reserved",
+    };
+    render(<MessageComposer session={{ id: "sess-1", status: "idle" }} />);
+    await screen.findByTestId("queue-row-7");
+    fireEvent.click(screen.getByTestId("queue-jump"));
+    await screen.findByTestId("send-receipt-unavailable");
+    // 状态必须按 reason 映射为 reserved（"一律写 held" 会把它显示成可重试）
+    await waitFor(() =>
+      expect(screen.getByTestId("queue-row-7").getAttribute("data-state")).toBe("reserved")
+    );
+    expect(screen.getByTestId("queue-state-7").textContent).toContain("派发中");
+    expect((screen.getByTestId("queue-jump") as HTMLButtonElement).disabled).toBe(true);
+    expect(jumpCalls()).toHaveLength(1);
+  });
+
+  it("unavailable(sent_persist_failed)：本地行按 reason 映射成 unknown，不写 held", async () => {
+    installFetch();
+    routes.info = sendInfo();
+    routes.queue = [queueItem({ id: 7, position: 1 })];
+    routes.jump = {
+      status: "unavailable",
+      itemId: 7,
+      position: 1,
+      reason: "sent_persist_failed",
+    };
+    render(<MessageComposer session={{ id: "sess-1", status: "idle" }} />);
+    await screen.findByTestId("queue-row-7");
+    fireEvent.click(screen.getByTestId("queue-jump"));
+    await screen.findByTestId("send-receipt-unavailable");
+    await waitFor(() =>
+      expect(screen.getByTestId("queue-row-7").getAttribute("data-state")).toBe("unknown")
+    );
+    expect((screen.getByTestId("queue-jump") as HTMLButtonElement).disabled).toBe(true);
+  });
+
+  it("/session-send 回 unavailable 且首次 GET 失败：仍持续轮询，恢复后行可见并可撤回/编辑", async () => {
+    installFetch();
+    routes.info = sendInfo();
+    // 首次（挂载 + unavailable 后的重拉）都拿不到列表：queueReject 让 GET 抛错
+    routes.queueReject = true;
+    routes.send = {
+      status: "unavailable",
+      itemId: 7,
+      position: 1,
+      reason: "reserve_persist_failed",
+    };
+    render(<MessageComposer session={{ id: "sess-1", status: "idle" }} />);
+    const input = await screen.findByTestId("composer-input");
+    fireEvent.change(input, { target: { value: "你好" } });
+    fireEvent.click(screen.getByTestId("composer-send"));
+    await screen.findByTestId("send-receipt-unavailable");
+    // 此刻列表为空且拉取失败：行还看不到，但轮询必须已经启动
+    expect(screen.queryByTestId("queue-row-7")).toBeNull();
+    const callsWhileFailing = queueListCalls();
+
+    // 恢复：后续轮询成功，行以 held（reserve_persist_failed）出现
+    routes.queueReject = false;
+    routes.queue = [
+      queueItem({
+        id: 7,
+        position: 1,
+        state: "held",
+        reason: "reserve_persist_failed",
+      }),
+    ];
+    // 3s 轮询一跳（vitest fake timers 未启，这里直接推进真实定时器）
+    await vi.waitFor(
+      () => {
+        expect(queueListCalls()).toBeGreaterThan(callsWhileFailing);
+      },
+      { timeout: 8000 }
+    );
+    const row = await screen.findByTestId("queue-row-7", undefined, { timeout: 8000 });
+    expect(row.getAttribute("data-state")).toBe("held");
+    // 人工处置入口必须在（这是「保留」而非「失败终态」的关键区别）
+    expect((screen.getByTestId("queue-retract") as HTMLButtonElement).disabled).toBe(false);
+    expect((screen.getByTestId("queue-edit") as HTMLButtonElement).disabled).toBe(false);
+  });
+
+  it("双写失败（held_persist_failed）：列表原为空 + 主动 GET 失败 + 后续恢复 → 行最终可见可撤回/编辑", async () => {
+    installFetch();
+    routes.info = sendInfo();
+    routes.queue = []; // 原为空
+    routes.send = {
+      status: "unavailable",
+      itemId: 7,
+      position: 1,
+      reason: "held_persist_failed",
+    };
+    render(<MessageComposer session={{ id: "sess-1", status: "idle" }} />);
+    const input = await screen.findByTestId("composer-input");
+    fireEvent.change(input, { target: { value: "双写失败" } });
+
+    // 主动 GET 失败（reserve+held 双写失败的形态：行仍在库里，但此刻拉不到）
+    routes.queueReject = true;
+    fireEvent.click(screen.getByTestId("composer-send"));
+    const receipt = await screen.findByTestId("send-receipt-unavailable");
+    expect(receipt).toBeTruthy();
+    // 关键：不得乐观造 pending 行
+    expect(screen.queryByTestId("queue-row-7")).toBeNull();
+    expect(screen.queryByTestId("send-receipt-queued")).toBeNull();
+
+    // 恢复：周期轮询拿到 held 行
+    routes.queueReject = false;
+    routes.queue = [
+      queueItem({ id: 7, position: 1, state: "held", reason: "held_persist_failed" }),
+    ];
+    const row = await screen.findByTestId("queue-row-7", undefined, { timeout: 10000 });
+    expect(row.getAttribute("data-state")).toBe("held");
+    expect(screen.getByTestId("queue-held-reason-7").textContent).toContain("保留状态写入失败");
+    expect((screen.getByTestId("queue-retract") as HTMLButtonElement).disabled).toBe(false);
+    expect((screen.getByTestId("queue-edit") as HTMLButtonElement).disabled).toBe(false);
+  }, 20000);
+
+  it("unavailable 回执：主动 GET 已显示该行，首个轮询即消失 → 立即收敛 gone", async () => {
+    installFetch();
+    routes.info = sendInfo();
+    // 主动 GET（send 回执后的即刻重拉）能拿到该行 → seen=true
+    routes.queue = [
+      queueItem({ id: 7, position: 1, state: "held", reason: "held_persist_failed" }),
+    ];
+    routes.send = {
+      status: "unavailable",
+      itemId: 7,
+      position: 1,
+      reason: "held_persist_failed",
+    };
+    render(<MessageComposer session={{ id: "sess-1", status: "idle" }} />);
+    const input = await screen.findByTestId("composer-input");
+    fireEvent.change(input, { target: { value: "双写失败" } });
+
+    // 发送后主动 GET 会显示该行；紧接着让它消失（他端撤回）
+    fireEvent.click(screen.getByTestId("composer-send"));
+    await screen.findByTestId("send-receipt-unavailable");
+    await screen.findByTestId("queue-row-7", undefined, { timeout: 8000 });
+    routes.queue = [];
+    const gone = await screen.findByTestId("send-receipt-gone", undefined, { timeout: 8000 });
+    expect(gone.textContent).toBeTruthy();
+    expect(screen.queryByTestId("queue-row-7")).toBeNull();
+  }, 20000);
+
+  it("unavailable 回执：从未见到条目时，空列表不得判离队（继续等，不落 gone）", async () => {
+    installFetch();
+    routes.info = sendInfo();
+    routes.queue = [];
+    routes.send = {
+      status: "unavailable",
+      itemId: 7,
+      position: 1,
+      reason: "reserve_persist_failed",
+    };
+    render(<MessageComposer session={{ id: "sess-1", status: "idle" }} />);
+    const input = await screen.findByTestId("composer-input");
+    fireEvent.change(input, { target: { value: "触发保留" } });
+    fireEvent.click(screen.getByTestId("composer-send"));
+    await screen.findByTestId("send-receipt-unavailable");
+
+    // 权威列表连续返回空（尚未覆盖到该条）：绝不能因此判「已离队」
+    const before = queueListCalls();
+    await vi.waitFor(
+      () => {
+        expect(queueListCalls()).toBeGreaterThan(before);
+      },
+      { timeout: 8000 }
+    );
+    expect(screen.queryByTestId("send-receipt-gone")).toBeNull();
+    expect(screen.getByTestId("send-receipt-unavailable")).toBeTruthy();
+    // 轮询仍在跑（空列表不停止追踪）
+    const afterFirstTick = queueListCalls();
+    await vi.waitFor(
+      () => {
+        expect(queueListCalls()).toBeGreaterThan(afterFirstTick);
+      },
+      { timeout: 8000 }
+    );
+  }, 20000);
+
+  it("unavailable 回执：已见到条目后被他端撤回 → 收敛为中性离队回执（不误判为未见过）", async () => {
+    installFetch();
+    routes.info = sendInfo();
+    // 初始就有该行：保证「回执建立时它已在列表里」（= 已见到）
+    routes.queue = [queueItem({ id: 7, position: 1 })];
+    routes.send = {
+      status: "unavailable",
+      itemId: 7,
+      position: 1,
+      reason: "reserve_persist_failed",
+    };
+    render(<MessageComposer session={{ id: "sess-1", status: "idle" }} />);
+    await screen.findByTestId("queue-row-7");
+
+    const input = screen.getByTestId("composer-input");
+    fireEvent.change(input, { target: { value: "触发保留" } });
+    fireEvent.click(screen.getByTestId("composer-send"));
+    await screen.findByTestId("send-receipt-unavailable");
+    // 后端将该行保留 → 权威列表把它标成 held（本地据此更新，仍算「已见到」）
+    routes.queue = [
+      queueItem({ id: 7, position: 1, state: "held", reason: "reserve_persist_failed" }),
+    ];
+    await screen.findByTestId("queue-held-reason-7", undefined, { timeout: 8000 });
+
+    // 他端撤回：正常路径同为「列表已空 + 无该行」
+    routes.queue = [];
+    const gone = await screen.findByTestId("send-receipt-gone", undefined, { timeout: 8000 });
+    expect(gone.textContent).toBeTruthy();
+    expect(screen.queryByTestId("queue-row-7")).toBeNull();
+  }, 15000);
+
+  it("/session-send 回 unavailable(reserve_persist_failed)：不造 pending 行，回执可见，行由权威列表补齐", async () => {
+    installFetch();
+    routes.info = sendInfo();
+    // 发送被保留：后端行是 held，因此权威列表这也返回该行
+    routes.queue = [
+      queueItem({
+        id: 7,
+        position: 1,
+        state: "held",
+        reason: "reserve_persist_failed",
+        content: "你好 [mobile 测试机]",
+      }),
+    ];
+    routes.send = {
+      status: "unavailable",
+      itemId: 7,
+      position: 1,
+      reason: "reserve_persist_failed",
+    };
+    render(<MessageComposer session={{ id: "sess-1", status: "idle" }} />);
+    const input = await screen.findByTestId("composer-input");
+    fireEvent.change(input, { target: { value: "你好" } });
+    fireEvent.click(screen.getByTestId("composer-send"));
+    await screen.findByTestId("send-receipt-unavailable");
+    // 关键：不得出现乐观的 pending 行（不得 upsert 一条 state=pending 的本地行）
+    await waitFor(() => expect(screen.getByTestId("queue-row-7")).toBeTruthy());
+    expect(screen.getByTestId("queue-row-7").getAttribute("data-state")).toBe("held");
+    expect(screen.queryByTestId("send-receipt-queued")).toBeNull();
+    // 保留原因可见
+    expect(screen.getByTestId("queue-held-reason-7").textContent).toContain("派发占位写入失败");
+  });
+
+  it("reserve_persist_failed（R01 占位写入失败）：held 原因可见，仍可显式重试", async () => {
+    installFetch();
+    routes.info = sendInfo();
+    routes.queue = [
+      queueItem({ id: 7, position: 1, state: "held", reason: "reserve_persist_failed" }),
+    ];
+    routes.jump = { status: "delivered" };
+    render(<MessageComposer session={{ id: "sess-1", status: "idle" }} />);
+    await screen.findByTestId("queue-row-7");
+    expect(screen.getByTestId("queue-held-reason-7").textContent).toContain("派发占位写入失败");
+    // 这是「未发送」，不是「可能已发送」——允许用户显式重试
+    const jump = screen.getByTestId("queue-jump") as HTMLButtonElement;
+    expect(jump.disabled).toBe(false);
+    expect((screen.getByTestId("queue-edit") as HTMLButtonElement).disabled).toBe(false);
+    expect((screen.getByTestId("queue-retract") as HTMLButtonElement).disabled).toBe(false);
+    fireEvent.click(jump);
+    await waitFor(() => expect(jumpCalls()).toHaveLength(1));
+  });
+
+  it("运行中确认 → unavailable(stop_unconfirmed)：body 含 interruptConfirmed=true、1 请求、行保留为 held 且显示原因", async () => {
+    installFetch();
+    routes.info = sendInfo();
+    routes.queue = [queueItem({ id: 7, position: 1 })];
+    routes.jump = {
+      status: "unavailable",
+      itemId: 7,
+      position: 1,
+      // F03 repair round 2：确认后的实际可达回执 = 等停超时/未证实停止，
+      // 不再是 interrupt_not_confirmed（后端未确认门在确认后不会触发）。
+      reason: "stop_unconfirmed",
+    };
+    render(<MessageComposer session={{ id: "sess-1", status: "processing" }} />);
+    await screen.findByTestId("queue-row-7");
+
+    fireEvent.click(screen.getByTestId("queue-jump"));
+    await screen.findByTestId("queue-jump-confirm");
+    fireEvent.click(screen.getByTestId("queue-jump-confirm-yes"));
+
+    const receipt = await screen.findByTestId("send-receipt-unavailable");
+    expect(receipt.textContent).toContain("无法确认当前回合已停止");
+    expect(jumpCalls()).toHaveLength(1);
+    expect(JSON.parse(String((jumpCalls()[0][1] as RequestInit).body))).toEqual({
+      sessionId: "sess-1",
+      // C04：写请求必须携带冻结目标（主机 + 工具，见 api.ts）
+      expectedHostId: "test-confirmed-host",
+      agentType: "claude",
+      itemId: 7,
+      interruptConfirmed: true,
+    });
+    // 行保留并翻成 held，原因可见
+    expect(screen.getByTestId("queue-row-7").getAttribute("data-state")).toBe("held");
+    expect(screen.getByTestId("queue-held-reason-7").textContent).toContain(
+      "无法确认当前回合已停止"
+    );
+    expect(screen.queryByTestId("send-receipt-failed")).toBeNull();
+    // 不自动重试、不额外复核请求
+    const listBefore = queueListCalls();
+    await flushAsync();
+    expect(jumpCalls()).toHaveLength(1);
+    expect(queueListCalls()).toBe(listBefore);
   });
 
   it("回车不触发发送（textarea 天然换行）；text.trim() 为空时发送按钮禁用", async () => {
@@ -812,11 +1469,16 @@ describe("MessageComposer：普通队列异步隔离与保守恢复", () => {
     const input = await screen.findByTestId("composer-input");
     fireEvent.change(input, { target: { value: "消息" } });
     fireEvent.click(screen.getByTestId("composer-send"));
+    if (agentType === undefined) {
+      await screen.findByTestId("send-receipt-failed");
+      expect(sendCalls()).toHaveLength(0);
+      expect(input).toHaveValue("消息");
+      return;
+    }
     await waitFor(() => expect(sendCalls()).toHaveLength(1));
     const body = JSON.parse(String((sendCalls()[0][1] as RequestInit).body));
     expect(["claude", "codex", "opencode"]).not.toContain(body.agentType);
-    if (agentType === undefined) expect(body).not.toHaveProperty("agentType");
-    else expect([undefined, agentType]).toContain(body.agentType);
+    expect(body.agentType).toBe(agentType);
   });
 
   it("同 SID 切换工具后旧回执不污染新卡片及其发送目标", async () => {
@@ -893,7 +1555,12 @@ describe("MessageComposer：普通队列异步隔离与保守恢复", () => {
   it.each([undefined, "invalid", null])("GET 条目状态 %s 不提供操作授权", async (state) => {
     installFetch();
     routes.queue = [{ ...ready(), deliveryState: state } as QueueItemView];
-    render(<MessageComposer session={{ id: "sess-1" }} />);
+    render(
+      <MessageComposer
+        session={{ id: "sess-1", agentType: "future-tool" }}
+        expectedHostId={DEFAULT_TEST_HOST_ID}
+      />
+    );
     await screen.findByTestId("queue-row-7");
     assertReadonly();
     expect(actionCalls()).toHaveLength(0);
@@ -1070,15 +1737,10 @@ describe("普通发送与异步目标隔离回归", () => {
   });
 
   it.each(["切换", "返回同一目标", "卸载"] as const)(
-    "旧自由作答异常在%s后不能写入父级草稿或新回执",
+    "自由作答期间普通输入框不代答，%s后不能写入父级草稿或新回执",
     async (transition) => {
       installFetch();
       routes.questionInfo = freeTextQuestionInfo();
-      let rejectAnswer!: (error: Error) => void;
-      routes.answerAction = () =>
-        new Promise<Response>((_, reject) => {
-          rejectAnswer = reject;
-        });
       const setter = vi.fn();
       const view = render(
         <MessageComposer
@@ -1089,11 +1751,9 @@ describe("普通发送与异步目标隔离回归", () => {
       );
       await screen.findByTestId("composer-card-presence");
       fireEvent.click(screen.getByTestId("composer-send"));
-      await waitFor(() => expect(answerCalls()).toHaveLength(1));
-      expect(JSON.parse(String((answerCalls()[0][1] as RequestInit).body))).toMatchObject({
-        sessionId: "session-A",
-        text: "A 的回答",
-      });
+      expect(screen.getByTestId("composer-send")).toBeDisabled();
+      expect(answerCalls()).toHaveLength(0);
+      expect(sendCalls()).toHaveLength(0);
       if (transition === "卸载") view.unmount();
       else {
         view.rerender(
@@ -1113,14 +1773,13 @@ describe("普通发送与异步目标隔离回归", () => {
           );
       }
       setter.mockClear();
-      await act(async () => rejectAnswer(new TypeError("旧请求断网")));
       await flushAsync();
       expect(setter).not.toHaveBeenCalled();
       if (transition !== "卸载") {
         expect(screen.getByTestId("composer-input")).toHaveValue("新草稿");
         expect(screen.queryByTestId("send-receipt-failed")).toBeNull();
       }
-      expect(answerCalls()).toHaveLength(1);
+      expect(answerCalls()).toHaveLength(0);
       expect(sendCalls()).toHaveLength(0);
     }
   );
@@ -1184,6 +1843,7 @@ describe("普通发送与异步目标隔离回归", () => {
     await act(async () =>
       releaseQueue!(
         Response.json({
+          hostId: DEFAULT_TEST_HOST_ID,
           items: [
             queueItem({ id: 7, content: "消息 A", deliveryState: "ready" }),
             queueItem({ id: 8, content: "消息 B", deliveryState: "unknown" }),
@@ -1666,6 +2326,104 @@ describe("MessageComposer：排队轮询（3s 定时器，unmount 清理）", ()
   });
 });
 
+// ==== D24（T13-T，2026-11-26）：通用队列逐项状态 + 绝不自动派发 ====
+describe("MessageComposer：D23 队列逐项状态与无自动派发", () => {
+  it("逐条呈现「待发送」状态；3s 轮询 9 秒只读列表，绝不自动发送/插队/撤回", async () => {
+    vi.useFakeTimers();
+    installFetch();
+    routes.info = sendInfo();
+    routes.queue = [
+      queueItem({ id: 7, position: 1 }),
+      queueItem({ id: 8, position: 2, content: "第二条 [mobile 测试机]" }),
+    ];
+    render(<MessageComposer session={{ id: "sess-1" }} />);
+    await flushAsync();
+
+    // 挂载拉取后两行都在：逐项状态 = 待发送（行 data-state + 可见状态词）
+    for (const id of [7, 8]) {
+      expect(screen.getByTestId(`queue-row-${id}`).getAttribute("data-state")).toBe("pending");
+      expect(screen.getByTestId(`queue-state-${id}`).getAttribute("data-state")).toBe("pending");
+      expect(screen.getByTestId(`queue-state-${id}`).textContent).toBe("待发送");
+    }
+    // 挂载/首帧没有任何派发动作
+    expect(sendCalls()).toHaveLength(0);
+    expect(queueActionResultCalls()).toBe(0);
+
+    // 3 个轮询周期（3s × 3）：只发生 GET /session-queue，绝无 POST 派发/撤回
+    const listBefore = queueListCalls();
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(9000);
+    });
+    expect(queueListCalls()).toBe(listBefore + 3);
+    expect(queueActionResultCalls()).toBe(0);
+    expect(sendCalls()).toHaveLength(0);
+    // 队列行与逐项状态保持（浏览器不擅自派发下一条）
+    expect(screen.getByTestId("queue-row-7")).toBeTruthy();
+    expect(screen.getByTestId("queue-row-8")).toBeTruthy();
+    expect(screen.getByTestId("queue-state-8").textContent).toBe("待发送");
+  });
+
+  it("逐项动作只作用于所点条目：插队送达后另一条保持待发，不串联派发下一条", async () => {
+    installFetch();
+    routes.info = sendInfo();
+    routes.queue = [
+      queueItem({ id: 7, position: 1 }),
+      queueItem({ id: 8, position: 2, content: "第二条 [mobile 测试机]" }),
+    ];
+    routes.jump = { status: "delivered" };
+    render(<MessageComposer session={{ id: "sess-1" }} />);
+    await flushAsync();
+    await screen.findByTestId("queue-row-7");
+
+    // 两个条目各自一个「立即发送」按钮：点第一条
+    const jumps = screen.getAllByTestId("queue-jump");
+    expect(jumps).toHaveLength(2);
+    fireEvent.click(jumps[0]);
+    await waitFor(() => expect(screen.queryByTestId("queue-row-7")).toBeNull());
+
+    // 只发一次 jump，目标恰是 itemId=7；没有对第 8 条的自动/连锁动作
+    const jumpReqs = fetchMock.mock.calls.filter((c: unknown[]) =>
+      String(c[0]).includes("/session-queue/jump")
+    );
+    expect(jumpReqs).toHaveLength(1);
+    expect(JSON.parse(String((jumpReqs[0][1] as RequestInit).body))).toEqual({
+      sessionId: "sess-1",
+      // C04：写请求必须携带冻结目标（主机 + 工具，见 api.ts）
+      expectedHostId: "test-confirmed-host",
+      agentType: "claude",
+      itemId: 7,
+      interruptConfirmed: false,
+    });
+    expect(queueActionResultCalls()).toBe(1);
+    expect(sendCalls()).toHaveLength(0);
+    expect(screen.getByTestId("queue-row-8")).toBeTruthy();
+    expect(screen.getByTestId("queue-state-8").textContent).toBe("待发送");
+  });
+
+  it("仅浏览器离线（队列轮询网络失败）：不触发任何派发/撤回/发送，既有行保留为待发送", async () => {
+    vi.useFakeTimers();
+    installFetch();
+    routes.info = sendInfo();
+    routes.queue = [queueItem({ id: 7, position: 1 })];
+    render(<MessageComposer session={{ id: "sess-1" }} />);
+    await flushAsync();
+    // fake timers 下不用 findBy（waitFor 依赖真实定时器）：挂载拉取落地后直接断言
+    expect(screen.getByTestId("queue-row-7")).toBeTruthy();
+
+    // 断网：之后每次队列拉取都 reject（组件应静默保留下一次自愈）
+    routes.queueReject = true;
+    const listBefore = queueListCalls();
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(9000);
+    });
+    expect(queueListCalls()).toBe(listBefore + 3); // 轮询仍在尝试（如实重试）
+    expect(queueActionResultCalls()).toBe(0); // 但绝不自动派发/撤回
+    expect(sendCalls()).toHaveLength(0);
+    expect(screen.getByTestId("queue-row-7")).toBeTruthy();
+    expect(screen.getByTestId("queue-state-7").textContent).toBe("待发送");
+  });
+});
+
 // ==== M9R 注入加固前端对齐（P2-7 对账恢复 / 灰3 投递中 chip / P2-10 补锁）====
 describe("MessageComposer：M9R 注入加固（P2-7 / 灰3 / P2-10）", () => {
   it("jump_busy_restores_queued_view：插队遇忙（200 failed）→ fetchQueue 复核条目仍在 → 恢复排队视图与按钮；复核确认不在队 → 中性 gone 收敛（不落 failed）", async () => {
@@ -1958,6 +2716,144 @@ describe("排队回执：修改按钮（撤回保持丢弃语义）", () => {
     expect(screen.getByTestId("queue-retract").textContent).toContain("撤回");
   });
 
+  it("UI-B：已有草稿取回先确认；取消零撤回，确认只处理所选项", async () => {
+    installFetch();
+    routes.info = sendInfo();
+    routes.queue = [
+      queueItem({ id: 7, position: 1, content: "队列原稿 A" }),
+      queueItem({ id: 8, position: 2, content: "队列原稿 B" }),
+    ];
+    render(<MessageComposer session={{ id: "sess-1" }} />);
+    const input = await screen.findByTestId("composer-input");
+    fireEvent.change(input, { target: { value: "尚未发送的新草稿" } });
+    const retractCalls = () =>
+      fetchMock.mock.calls.filter((c: unknown[]) =>
+        String(c[0]).includes("/session-queue/retract")
+      );
+
+    fireEvent.click(screen.getByTestId("queue-row-7").querySelector('[data-testid="queue-edit"]')!);
+    expect(await screen.findByTestId("queue-recall-confirm")).toBeTruthy();
+    expect(retractCalls()).toHaveLength(0);
+    expect((input as HTMLTextAreaElement).value).toBe("尚未发送的新草稿");
+    fireEvent.click(screen.getByTestId("queue-recall-confirm-cancel"));
+    expect(retractCalls()).toHaveLength(0);
+    expect(screen.getByTestId("queue-row-7")).toBeTruthy();
+    expect(screen.getByTestId("queue-row-8")).toBeTruthy();
+
+    fireEvent.click(screen.getByTestId("queue-row-7").querySelector('[data-testid="queue-edit"]')!);
+    fireEvent.click(await screen.findByTestId("queue-recall-confirm-yes"));
+    await waitFor(() => expect(screen.queryByTestId("queue-row-7")).toBeNull());
+    expect(screen.getByTestId("queue-row-8")).toBeTruthy();
+    expect(retractCalls()).toHaveLength(1);
+    expect(JSON.parse(String((retractCalls()[0][1] as RequestInit).body))).toEqual({
+      sessionId: "sess-1",
+      // C04：写请求必须携带冻结目标（主机 + 工具，见 api.ts）
+      expectedHostId: "test-confirmed-host",
+      agentType: "claude",
+      itemId: 7,
+    });
+    expect((input as HTMLTextAreaElement).value).toBe("队列原稿 A");
+  });
+
+  it("UI-B：确认期间条目升级为 unknown，确认自动失效且零写请求", async () => {
+    installFetch();
+    routes.info = sendInfo();
+    routes.queue = [queueItem({ id: 7, position: 1, content: "队列原稿" })];
+    render(<MessageComposer session={{ id: "sess-1", status: "processing" }} />);
+    const input = await screen.findByTestId("composer-input");
+    fireEvent.change(input, { target: { value: "保护中的草稿" } });
+    fireEvent.click(screen.getByTestId("queue-edit"));
+    expect(await screen.findByTestId("queue-recall-confirm")).toBeTruthy();
+    routes.queue[0].state = "unknown";
+    routes.queue[0].reason = "sent_persist_failed";
+    await waitFor(() => expect(screen.queryByTestId("queue-recall-confirm")).toBeNull(), {
+      timeout: 8000,
+    });
+    expect(
+      fetchMock.mock.calls.filter((c: unknown[]) => String(c[0]).includes("/session-queue/retract"))
+    ).toHaveLength(0);
+    expect((input as HTMLTextAreaElement).value).toBe("保护中的草稿");
+  });
+
+  it("UI-B：jump 确认期间条目升级为 reserved，执行前复核仍为零出站", async () => {
+    installFetch();
+    routes.info = sendInfo();
+    routes.queue = [queueItem({ id: 7, position: 1 })];
+    render(<MessageComposer session={{ id: "sess-1", status: "processing" }} />);
+    fireEvent.click(await screen.findByTestId("queue-jump"));
+    expect(await screen.findByTestId("queue-jump-confirm")).toBeTruthy();
+    routes.queue[0].state = "reserved";
+    routes.queue[0].reason = "dispatch_reserved";
+    await waitFor(() => expect(screen.queryByTestId("queue-jump-confirm")).toBeNull(), {
+      timeout: 8000,
+    });
+    expect(jumpCalls()).toHaveLength(0);
+  });
+
+  it("UI-B：权威消失后核对失败不得把保护态行复活成 pending", async () => {
+    installFetch();
+    routes.info = sendInfo();
+    routes.queue = [
+      queueItem({ id: 7, position: 1, state: "unknown", reason: "sent_persist_failed" }),
+    ];
+    render(<MessageComposer session={{ id: "sess-1", status: "idle" }} />);
+    await screen.findByTestId("queue-recheck-7");
+    const original = fetchMock.getMockImplementation()!;
+    let rejectRecheck!: (reason: unknown) => void;
+    let blockNextQueue = true;
+    fetchMock.mockImplementation((input: RequestInfo | URL, init?: RequestInit) => {
+      if (String(input).includes("/session-queue") && blockNextQueue) {
+        blockNextQueue = false;
+        return new Promise<Response>((_resolve, reject) => {
+          rejectRecheck = reject;
+        });
+      }
+      return original(input, init);
+    });
+    fireEvent.click(screen.getByTestId("queue-recheck-7"));
+    routes.queue = [];
+    await waitFor(() => expect(screen.queryByTestId("queue-row-7")).toBeNull(), {
+      timeout: 8000,
+    });
+    rejectRecheck(new TypeError("recheck failed"));
+    await flushAsync();
+    expect(screen.queryByTestId("queue-row-7")).toBeNull();
+    expect(screen.queryByTestId("queue-jump")).toBeNull();
+    expect(screen.queryByTestId("queue-edit")).toBeNull();
+    expect(screen.queryByTestId("queue-retract")).toBeNull();
+    expect(queueActionResultCalls()).toBe(0);
+  });
+
+  it("UI-B：取回在途锁定正文和附件入口，迟到成功不会覆盖在途新现场", async () => {
+    installFetch();
+    routes.info = sendInfo();
+    routes.queue = [queueItem({ id: 7, position: 1, content: "队列原稿" })];
+    render(<MessageComposer session={{ id: "sess-1" }} />);
+    const input = await screen.findByTestId("composer-input");
+    fireEvent.change(input, { target: { value: "确认前草稿" } });
+    fireEvent.click(screen.getByTestId("queue-edit"));
+    await screen.findByTestId("queue-recall-confirm");
+
+    const original = fetchMock.getMockImplementation()!;
+    let releaseRetract!: (response: Response) => void;
+    fetchMock.mockImplementation((input: RequestInfo | URL, init?: RequestInit) => {
+      if (String(input).includes("/session-queue/retract")) {
+        return new Promise<Response>((resolve) => {
+          releaseRetract = resolve;
+        });
+      }
+      return original(input, init);
+    });
+    fireEvent.click(screen.getByTestId("queue-recall-confirm-yes"));
+    await waitFor(() => expect((input as HTMLTextAreaElement).disabled).toBe(true));
+    expect((screen.getByTestId("attach-add") as HTMLButtonElement).disabled).toBe(true);
+    expect((screen.getByTestId("attach-file-input") as HTMLInputElement).disabled).toBe(true);
+
+    releaseRetract(new Response(JSON.stringify({ ok: true }), { status: 200 }));
+    await waitFor(() => expect((input as HTMLTextAreaElement).value).toBe("队列原稿"));
+    expect((input as HTMLTextAreaElement).disabled).toBe(false);
+  });
+
   it("修改：确认出队（{ok:true}）→ 正文放回输入框（可继续编辑），行收敛", async () => {
     await sendIntoQueued("跑个长任务");
     fireEvent.click(screen.getByTestId("queue-edit"));
@@ -2031,6 +2927,9 @@ describe("修改重发只入队（D6）", () => {
     expect("queueOnly" in JSON.parse(String((sendCalls()[0][1] as RequestInit).body))).toBe(false);
     expect(JSON.parse(String((sendCalls()[1][1] as RequestInit).body))).toEqual({
       sessionId: "sess-1",
+      // C04：写请求必须携带冻结目标（主机 + 工具，见 api.ts）
+      expectedHostId: "test-confirmed-host",
+      agentType: "claude",
       text: "改好的重发",
       queueOnly: true,
     });
@@ -2049,7 +2948,13 @@ describe("修改重发只入队（D6）", () => {
     const body = JSON.parse(String((sendCalls()[0][1] as RequestInit).body));
     // api.ts 口径：未修改不带该键（缺省键，保持既有请求体形态零漂移）
     expect("queueOnly" in body).toBe(false);
-    expect(body).toEqual({ sessionId: "sess-1", text: "普通发送" });
+    // C04：写请求必须携带冻结目标（主机 + 工具，见 api.ts）。
+    expect(body).toEqual({
+      sessionId: "sess-1",
+      text: "普通发送",
+      expectedHostId: "test-confirmed-host",
+      agentType: "claude",
+    });
   });
 
   it("flag_consumed_on_send：修改→发送（带标志）→再发送 → 第二次不再带标志（消费即清）", async () => {
@@ -2095,7 +3000,12 @@ describe("修改重发只入队（D6）", () => {
     expect(sendCalls()).toHaveLength(2);
     const body = JSON.parse(String((sendCalls()[1][1] as RequestInit).body));
     expect("queueOnly" in body).toBe(false);
-    expect(body).toEqual({ sessionId: "sess-2", text: "新会话首条" });
+    expect(body).toEqual({
+      sessionId: "sess-2",
+      text: "新会话首条",
+      expectedHostId: "test-confirmed-host",
+      agentType: "claude",
+    });
   });
 
   it("edit_busy_failure_does_not_arm_flag：修改忙时失败（复核条目仍在队）→ 不置标志，随后的新文本发送不含 queueOnly", async () => {
@@ -2148,7 +3058,7 @@ describe("排队条目他端消失（2026-09-20 调查修复）：轮询收敛�
 
 // ==== 直发确认分诊回执（D7/T3，验收问题 #5）：submitted 中性回执非失败 ====
 describe("直发确认分诊回执（D7/T3）", () => {
-  it("submitted 中性回执：中性文案、不带可重试、输入框已清空（对齐 delivered 口径）", async () => {
+  it("submitted 中性回执：中性文案、不带可重试、草稿保留待会话流晚到对账（B2.4）", async () => {
     installFetch();
     routes.info = sendInfo();
     routes.send = { status: "submitted" };
@@ -2157,13 +3067,37 @@ describe("直发确认分诊回执（D7/T3）", () => {
     fireEvent.change(input, { target: { value: "已被 TUI 收进队列的消息" } });
     fireEvent.click(screen.getByTestId("composer-send"));
     const chip = await screen.findByTestId("send-receipt-submitted");
-    expect(chip.textContent).toBe("已投递至终端输入，agent 空闲后处理（未确认落盘）");
+    expect(chip.textContent).toBe("已尝试投递，尚未确认送达");
     // 中性态：不冒充失败——failed chip 不在场、无「可重试」语义（重试 = 双发，
     // TUI 那份无法撤回）
     expect(chip.textContent).not.toContain("可重试");
     expect(screen.queryByTestId("send-receipt-failed")).toBeNull();
-    // 消息已离开前端 → 输入框清空（对齐 delivered 口径）
-    expect((screen.getByTestId("composer-input") as HTMLTextAreaElement).value).toBe("");
+    // B2.4：submitted 不再立即清稿——草稿保留 + 待核对横幅在场，等会话流刷出
+    // 匹配的已送达用户消息后再自动清稿并收敛（C08LateSendAck 覆盖清稿路径）
+    expect((screen.getByTestId("composer-input") as HTMLTextAreaElement).value).toBe(
+      "已被 TUI 收进队列的消息"
+    );
+  });
+
+  it("submitted 带 releaseWarning：出现未确认警告 chip，文案称尚未确认，不含「可重试」", async () => {
+    installFetch();
+    routes.info = sendInfo();
+    routes.send = {
+      status: "submitted",
+      releaseWarning:
+        "INJECT_ATTACH_RELEASE_FAILED: 已写入但尚未确认送达，且终端控制台复位失败（0x00001234）",
+    };
+    render(<MessageComposer session={{ id: "sess-1" }} />);
+    const input = await screen.findByTestId("composer-input");
+    fireEvent.change(input, { target: { value: "未确认带警告" } });
+    fireEvent.click(screen.getByTestId("composer-send"));
+    expect(await screen.findByTestId("send-receipt-submitted")).toBeTruthy();
+    const warn = await screen.findByTestId("send-receipt-release-warning-unconfirmed");
+    // 未确认态文案：明确「尚未确认送达」，绝不能说「已送达」
+    expect(warn.textContent).toContain("尚未确认送达");
+    expect(warn.textContent).toContain("请勿重复发送");
+    expect(warn.textContent).not.toContain("已送达终端");
+    expect(document.body.textContent ?? "").not.toContain("可重试");
   });
 
   it("failed 防重警示回执照旧（T3 回归）：红 chip 携带后端防重文案与（可重试）", async () =>
@@ -2189,6 +3123,17 @@ describe("直发确认分诊回执（D7/T3）", () => {
 
 // ==== 附件上传（2026-09-20）：+ 钮 / 粘贴图片 / 发送拼内联标记行 ====
 describe("移动端附件上传（2026-09-20）", () => {
+  // C04 / C-1：上传需完整目标身份（主机 + 工具）；未确认时按契约 fail-closed。
+  beforeEach(() => {
+    installConfirmedTarget({
+      sessions: [
+        ["sess-1", "claude"],
+        ["sess-2", "claude"],
+        ["sess-3", "claude"],
+      ],
+    });
+  });
+  afterEach(() => resetConfirmedTarget());
   /** jsdom 的 Blob 可能缺 arrayBuffer（Node 内建 File 才有）——兜底补齐 */
   function ensureFileArrayBuffer(file: File) {
     const proto = Object.getPrototypeOf(file) as { arrayBuffer?: unknown };
@@ -2231,7 +3176,9 @@ describe("移动端附件上传（2026-09-20）", () => {
       reasonCode: null,
     });
     routes.attach = { path: "/project/.tuvis-attachments/sess-1/note.png", size: 2 };
-    render(<MessageComposer session={{ id: "sess-1", dshInstanceId: "instance-A" }} />);
+    render(
+      <MessageComposer session={{ id: "sess-1", agentType: "dsh", dshInstanceId: "instance-A" }} />
+    );
     const input = await screen.findByTestId("composer-input");
     fireEvent.change(input, { target: { value: "请看" } });
     fireEvent.change(screen.getByTestId("attach-file-input"), {
@@ -2256,6 +3203,33 @@ describe("移动端附件上传（2026-09-20）", () => {
     expect(screen.queryByTestId(/^attach-chip-/)).toBeNull();
     // 上传端点被调用（XHR open URL 含 session_id 与文件名；上行已换 XHR，§C5）
     expect(attachOpens.some((u) => u.includes("name=shot.png"))).toBe(true);
+  });
+
+  it("F05 修复轮 2：首个附件上传挂起后换配对 → 不再上传后续附件", async () => {
+    resetPairingEpochForTests();
+    installFetch();
+    routes.attachHang = true;
+    render(<MessageComposer session={{ id: "sess-1" }} />);
+    await screen.findByTestId("composer-input");
+    const opensBefore = attachOpens.length;
+    fireEvent.change(screen.getByTestId("attach-file-input"), {
+      target: { files: [pngFile("a.png"), pngFile("b.png")] },
+    });
+    await waitFor(() => expect(attachOpens.length).toBe(opensBefore + 1));
+
+    // A 的第一个上传在途时进入 B 配对代际；释放后不得发起第二个上传
+    advancePairingEpoch();
+    await act(async () => {
+      releaseAttach!(new Response(JSON.stringify({ path: "E:/a.png", size: 1 }), { status: 200 }));
+      await Promise.resolve();
+    });
+    await act(async () => {
+      await new Promise((r) => setTimeout(r, 0));
+    });
+    expect(attachOpens.length).toBe(opensBefore + 1);
+    // 旧配对的上传回执也不得把 chip 写成 ready（B 不继承 A 的上传结果）
+    expect(screen.getAllByTestId(/^attach-chip-/)).toHaveLength(1);
+    expect(screen.getByTestId(/^attach-chip-/).textContent).toContain("a.png");
   });
 
   it("迟到的成功回执清理已发送正文和附件，保留之后新增的上传", async () => {
@@ -2569,7 +3543,11 @@ describe("移动端附件上传（2026-09-20）", () => {
         attachmentUnavailableReasonCode: "DSH_ATTACHMENT_MACOS_UNSAFE",
       };
       routes.info = info;
-      render(<MessageComposer session={{ id: "sess-1", dshInstanceId: "instance-A" }} />);
+      render(
+        <MessageComposer
+          session={{ id: "sess-1", agentType: "dsh", dshInstanceId: "instance-A" }}
+        />
+      );
       return (await screen.findByTestId("composer-input")) as HTMLTextAreaElement;
     }
 
@@ -2603,7 +3581,9 @@ describe("移动端附件上传（2026-09-20）", () => {
     routes.attachStatus = 403;
     routes.attachError = "dsh_attachment_unavailable";
     routes.attachReasonCode = code;
-    render(<MessageComposer session={{ id: "sess-1", dshInstanceId: "instance-A" }} />);
+    render(
+      <MessageComposer session={{ id: "sess-1", agentType: "dsh", dshInstanceId: "instance-A" }} />
+    );
     await screen.findByTestId("composer-input");
     fireEvent.change(screen.getByTestId("attach-file-input"), {
       target: { files: [pngFile("bad.png")] },
@@ -2613,7 +3593,7 @@ describe("移动端附件上传（2026-09-20）", () => {
     expect(chip.textContent).not.toContain("设备失效");
   });
 
-  it("404 no_cwd：chip 标失败 + 「+」钮禁用（与 resume 禁用口径同源）", async () => {
+  it("404 no_cwd：chip 标失败 + 「+」钮不再渲染（C11：不是 disabled；与 resume 禁用口径同源）", async () => {
     installFetch();
     routes.info = sendInfo();
     routes.send = { status: "delivered" };
@@ -2626,21 +3606,20 @@ describe("移动端附件上传（2026-09-20）", () => {
     });
     const chip = await screen.findByText("失败：nc.png", { exact: false });
     expect(chip.textContent).toContain("该会话没有项目目录信息");
-    expect((screen.getByTestId("attach-add") as HTMLButtonElement).disabled).toBe(true);
+    // C11：无项目目录 → 入口整体不渲染（含隐藏的 file input），而不是置灰
+    expect(screen.queryByTestId("attach-add")).toBeNull();
+    expect(screen.queryByTestId("attach-file-input")).toBeNull();
   });
 
-  it("「?」徽标：点开展开存储说明（含用户项目目录字样），再点收起", async () => {
+  it("C11：「?」徽标与 attach-hint 区块已移除（说明移到远程设置的附件开关行）", async () => {
     installFetch();
     routes.info = sendInfo();
     render(<MessageComposer session={{ id: "sess-1" }} />);
     await screen.findByTestId("composer-input");
+    expect(screen.getByTestId("attach-add")).toBeTruthy();
+    expect(screen.queryByTestId("attach-help")).toBeNull();
     expect(screen.queryByTestId("attach-hint")).toBeNull();
-    fireEvent.click(screen.getByTestId("attach-help"));
-    const hint = screen.getByTestId("attach-hint");
-    expect(hint.textContent).toContain("用户项目目录");
-    expect(hint.textContent).toContain(".tuvis-attachments");
-    fireEvent.click(screen.getByTestId("attach-help"));
-    expect(screen.queryByTestId("attach-hint")).toBeNull();
+    expect(screen.queryByText(/用户项目目录/)).toBeNull();
   });
 });
 
@@ -2720,8 +3699,34 @@ describe("多列队 UI（D8）：完整队列列表", () => {
       expect(within(row).getByTestId("queue-edit").textContent).toContain("修改");
       expect(within(row).getByTestId("queue-retract").textContent).toContain("撤回");
     }
-    // 底部说明
-    expect(screen.getByTestId("queue-hint").textContent).toBe("空闲时将按序自动发送");
+    // 底部说明必须存在且不承诺无证据的自动接力（具体文案由 C00 回归用例约束）
+    const hintText = screen.getByTestId("queue-hint").textContent ?? "";
+    expect(hintText.length).toBeGreaterThan(0);
+    expect(/空闲时将按序自动发送/.test(hintText)).toBe(false);
+  });
+
+  // C00 独立复审：通用队列的「空闲时将按序自动发送」暗示有生产回合证据支撑的自动接力，
+  // 但 scan_bus::publish 在生产构建下 relay_observations 恒空——通用来源没有自动出站证据。
+  // 回归：非空通用队列的说明不得承诺自动放行，逐条「立即发送」手动入口必须保留。
+  it("C00：通用队列非空时底部说明不承诺自动接力，仍保留逐条「立即发送」手动入口", async () => {
+    installFetch();
+    routes.info = sendInfo();
+    routes.queue = [queueItem({ id: 7, position: 1 })];
+    render(<MessageComposer session={{ id: "sess-1" }} />);
+    await screen.findByTestId("queue-row-7");
+
+    const hint = screen.getByTestId("queue-hint").textContent ?? "";
+    expect(hint.length).toBeGreaterThan(0);
+    // 要么完全不提「自动」，要么明确否定（不会/不/未/无自动…）；
+    // 「空闲时将按序自动发送」这类肯定式承诺一律不接受。
+    expect(!hint.includes("自动") || /不会自动|不自动|未自动|无自动|不保证自动/.test(hint)).toBe(
+      true
+    );
+
+    // 手动入口仍在：每条队列项各自的「立即发送」按钮可用（无自动接力也要能人工放行）
+    const jump = within(screen.getByTestId("queue-row-7")).getByTestId("queue-jump");
+    expect(jump.textContent).toContain("立即发送");
+    expect((jump as HTMLButtonElement).disabled).toBe(false);
   });
 
   it("逐条操作带对 id：第二条立即发送 / 第三条撤回 / 第一条修改（放回正文去前缀）", async () => {
@@ -2739,7 +3744,11 @@ describe("多列队 UI（D8）：完整队列列表", () => {
     );
     expect(JSON.parse(String((jumpCall![1] as RequestInit).body))).toEqual({
       sessionId: "sess-1",
+      // C04：写请求必须携带冻结目标（主机 + 工具，见 api.ts）
+      expectedHostId: "test-confirmed-host",
+      agentType: "claude",
       itemId: 12,
+      interruptConfirmed: false,
     });
     expect(screen.getByTestId("queue-row-11")).toBeTruthy();
     expect(screen.getByTestId("queue-row-13")).toBeTruthy();
@@ -2751,6 +3760,9 @@ describe("多列队 UI（D8）：完整队列列表", () => {
     );
     expect(JSON.parse(String((retractCalls[0][1] as RequestInit).body))).toEqual({
       sessionId: "sess-1",
+      // C04：写请求必须携带冻结目标（主机 + 工具，见 api.ts）
+      expectedHostId: "test-confirmed-host",
+      agentType: "claude",
       itemId: 13,
     });
     // 第一条「修改」→ retract 携带 itemId 11；放回正文剥离 [mobile] **尾**签名
@@ -2763,6 +3775,9 @@ describe("多列队 UI（D8）：完整队列列表", () => {
     expect(retractCallsAfterEdit).toHaveLength(2);
     expect(JSON.parse(String((retractCallsAfterEdit[1][1] as RequestInit).body))).toEqual({
       sessionId: "sess-1",
+      // C04：写请求必须携带冻结目标（主机 + 工具，见 api.ts）
+      expectedHostId: "test-confirmed-host",
+      agentType: "claude",
       itemId: 11,
     });
     expect((screen.getByTestId("composer-input") as HTMLTextAreaElement).value).toBe(
@@ -2903,7 +3918,10 @@ describe("多列队 UI（D8）复评：在途 tick 快照时序防御", () => {
     await act(async () => {
       releaseQueue!(
         new Response(
-          JSON.stringify({ items: [queueItem({ id: 9, position: 1, deliveryState: "ready" })] }),
+          JSON.stringify({
+            hostId: DEFAULT_TEST_HOST_ID,
+            items: [queueItem({ id: 9, position: 1, deliveryState: "ready" })],
+          }),
           {
             status: 200,
           }
@@ -2945,6 +3963,7 @@ describe("多列队 UI（D8）复评：在途 tick 快照时序防御", () => {
       releaseQueue!(
         new Response(
           JSON.stringify({
+            hostId: DEFAULT_TEST_HOST_ID,
             items: [queueItem({ id: 7, position: 1, content: "待撤条目", deliveryState: "ready" })],
           }),
           { status: 200 }
@@ -2978,6 +3997,7 @@ describe("多列队 UI（D8）复评：在途 tick 快照时序防御", () => {
       releaseQueue!(
         new Response(
           JSON.stringify({
+            hostId: DEFAULT_TEST_HOST_ID,
             items: [
               queueItem({
                 id: 9,
@@ -3077,16 +4097,14 @@ describe("丁T3 签名后置：尾部签名剥离", () => {
   });
 });
 
-// ==== 丁T3 接入② / 丁T6 复评：卡片在场分流（§2.4 裁3）====
-// 四态矩阵：approve / questionFreeText / questionBlocked / none——各一条主用例。
-describe("卡片在场分流：审批拦截 / 问答转向自由作答 / 不可作答拦截", () => {
+// ==== UI-3：卡片在场分流——审批/问答都只经各自卡片处理，普通 composer 不再作答 ====
+describe("卡片在场分流：审批拦截 / 问答只指路问答案卡 / 不可作答拦截", () => {
   it("审批卡在场：发送被拦截（零 /session-send 调用）+ 回执提示用卡片按钮 + 输入保留", async () => {
     installFetch();
     routes.info = sendInfo();
     routes.approveOptions = { available: true };
     render(<MessageComposer session={{ id: "sess-1" }} />);
     const input = (await screen.findByTestId("composer-input")) as HTMLTextAreaElement;
-    // 在场提示条（挂载探针落地后）
     await screen.findByTestId("composer-card-presence");
     expect(screen.getByTestId("composer-card-presence").getAttribute("data-presence")).toBe(
       "approve"
@@ -3095,63 +4113,55 @@ describe("卡片在场分流：审批拦截 / 问答转向自由作答 / 不可�
     fireEvent.click(screen.getByTestId("composer-send"));
     const chip = await screen.findByTestId("send-receipt-blocked");
     expect(chip.textContent).toContain("终端等待审批，请用卡片按钮");
-    // 零注入：session-send 未被调用（裁3 安全面——放行 = 误触选项/误批准）
     expect(sendCalls()).toHaveLength(0);
-    // 拦截 ≠ 失败：不得渲染 failed（红 chip 带「可重试」会误导——重按仍会被拦）
     expect(screen.queryByTestId("send-receipt-failed")).toBeNull();
-    // 输入保留（用户可复制到卡片输入框或终端）
     expect((screen.getByTestId("composer-input") as HTMLTextAreaElement).value).toBe("帮我改一下");
   });
 
-  // ===== 丁T6 复评（契约 §2.4 裁3）：问答在场 + answerable + 单题 → **转向** freeText =====
-  it("问答可自由作答（claude 单题单选）：发送转向 freeText 端点（非 sessionSend）+ 成功清输入框", async () => {
+  it("问答可自由作答（单题单选）：普通 composer 只指路问答案卡，发送禁用且零问答/正文 POST", async () => {
     installFetch();
     routes.info = sendInfo();
     routes.questionInfo = freeTextQuestionInfo();
-    routes.answer = { status: "key_sent", done: true, stage: "free-text", verified: true };
     render(<MessageComposer session={{ id: "sess-1" }} />);
     const input = (await screen.findByTestId("composer-input")) as HTMLTextAreaElement;
-    await screen.findByTestId("composer-card-presence");
-    expect(screen.getByTestId("composer-card-presence").getAttribute("data-presence")).toBe(
-      "questionFreeText"
-    );
-    expect(input.placeholder).toBe("输入内容将作为本题的回答发送");
+    const presence = await screen.findByTestId("composer-card-presence");
+    expect(presence.getAttribute("data-presence")).toBe("questionFreeText");
+    // 提示去处，不再承诺「作为回答发送」。
+    expect(presence.textContent).toContain("请在问答卡中作答");
+    expect(input.placeholder).toBe("请在问答卡中作答；此处内容会保留为草稿");
     fireEvent.change(input, { target: { value: "构建产物放 dist" } });
-    fireEvent.click(screen.getByTestId("composer-send"));
-    // 回执：verified=true（走完整条闭环）→ delivered（与卡内路径同口径）
-    expect(await screen.findByTestId("send-receipt-delivered")).toBeTruthy();
-    // **断言调用参数含用户文本**（转向的核心契约：走的是同一条 freeText 出口）
-    expect(answerCalls()).toHaveLength(1);
-    expect(JSON.parse(String((answerCalls()[0][1] as RequestInit).body))).toEqual({
-      sessionId: "sess-1",
-      action: "freeText",
-      text: "构建产物放 dist",
-    });
-    // 零 /session-send：转向路径**不得**走原直发（否则又落回「自由文本被读成选项」）
+    const send = screen.getByTestId("composer-send") as HTMLButtonElement;
+    expect(send.disabled).toBe(true);
+    fireEvent.click(send);
+    await flushAsync();
+    // 唯一可操作表单是问答卡：两个写端点都零调用，草稿保留。
+    expect(answerCalls()).toHaveLength(0);
     expect(sendCalls()).toHaveLength(0);
-    // 成功后清空输入框（与 delivered 同口径——留着会让用户以为没发出去）
-    expect((screen.getByTestId("composer-input") as HTMLTextAreaElement).value).toBe("");
+    expect((screen.getByTestId("composer-input") as HTMLTextAreaElement).value).toBe(
+      "构建产物放 dist"
+    );
   });
 
-  it("问答可自由作答但回执 verified=false：中性 submitted 回执（不冒充完成）+ 仍清输入框", async () => {
+  it("answerable 缺省（旧后端兼容）：freeText=true 单题仍只指路问答案卡，零 POST", async () => {
     installFetch();
     routes.info = sendInfo();
-    routes.questionInfo = freeTextQuestionInfo();
-    routes.answer = { status: "key_sent", done: true, stage: "free-text", verified: false };
+    routes.questionInfo = {
+      available: true,
+      freeText: true,
+      questions: [{ question: "接下来做什么？", multiSelect: false }],
+    };
     render(<MessageComposer session={{ id: "sess-1" }} />);
     const input = (await screen.findByTestId("composer-input")) as HTMLTextAreaElement;
     await screen.findByTestId("composer-card-presence");
-    fireEvent.change(input, { target: { value: "回答内容" } });
+    fireEvent.change(input, { target: { value: "继续" } });
     fireEvent.click(screen.getByTestId("composer-send"));
-    // false = 「读到屏但未见终态锚」（不谎报完成）→ 走中性 submitted（D7/T3 同一纪律）
-    expect(await screen.findByTestId("send-receipt-submitted")).toBeTruthy();
-    expect(screen.queryByTestId("send-receipt-delivered")).toBeNull();
-    expect(answerCalls()).toHaveLength(1);
+    await flushAsync();
+    expect(answerCalls()).toHaveLength(0);
     expect(sendCalls()).toHaveLength(0);
-    expect((screen.getByTestId("composer-input") as HTMLTextAreaElement).value).toBe("");
+    expect((screen.getByTestId("composer-input") as HTMLTextAreaElement).value).toBe("继续");
   });
 
-  it("问答多题：仍拦截（不调 freeText、不调 sessionSend），placeholder 不承诺发送", async () => {
+  it("问答不可自由作答（多题）：发送拦截并提示去问答案卡/终端，零问答/正文 POST", async () => {
     installFetch();
     routes.info = sendInfo();
     routes.questionInfo = {
@@ -3159,332 +4169,55 @@ describe("卡片在场分流：审批拦截 / 问答转向自由作答 / 不可�
       answerable: true,
       freeText: true,
       questions: [
-        { question: "问题一", multiSelect: false },
-        { question: "问题二", multiSelect: false },
+        { question: "第一题？", multiSelect: false },
+        { question: "第二题？", multiSelect: false },
       ],
     };
     render(<MessageComposer session={{ id: "sess-1" }} />);
     const input = (await screen.findByTestId("composer-input")) as HTMLTextAreaElement;
-    // 提示去重（2026-10-10 用户指令）：questionBlocked 段不再渲染——同一条指引由
-    // ModeBar 提示与输入框占位语各承载一次，不再三处堆叠
-    expect(screen.queryByTestId("composer-card-presence")).toBeNull();
-    expect(input.placeholder).toContain("本题请到卡片或终端作答");
-    fireEvent.change(input, { target: { value: "回答" } });
-    fireEvent.click(screen.getByTestId("composer-send"));
-    const chip = await screen.findByTestId("send-receipt-blocked");
-    expect(chip.textContent).toContain("本题不能在本输入框作答");
-    expect(answerCalls()).toHaveLength(0);
-    expect(sendCalls()).toHaveLength(0);
-    expect((screen.getByTestId("composer-input") as HTMLTextAreaElement).value).toBe("回答");
-  });
-
-  it("问答 answerable=false（未验工具）：仍拦截（不调 freeText、不调 sessionSend）", async () => {
-    installFetch();
-    routes.info = sendInfo();
-    routes.questionInfo = {
-      available: true,
-      answerable: false,
-      freeText: false,
-      questions: [{ question: "codex 的题", multiSelect: false }],
-    };
-    render(<MessageComposer session={{ id: "sess-1" }} />);
-    const input = (await screen.findByTestId("composer-input")) as HTMLTextAreaElement;
-    // 提示去重（2026-10-10 用户指令）：questionBlocked 段不再渲染——同一条指引由
-    // ModeBar 提示与输入框占位语各承载一次，不再三处堆叠
-    expect(screen.queryByTestId("composer-card-presence")).toBeNull();
-    fireEvent.change(input, { target: { value: "回答" } });
-    fireEvent.click(screen.getByTestId("composer-send"));
-    await screen.findByTestId("send-receipt-blocked");
-    expect(answerCalls()).toHaveLength(0);
-    expect(sendCalls()).toHaveLength(0);
-  });
-
-  it("问答 freeText 未定案（answerable=true 但 freeText 缺省）：仍拦截（未验不出键）", async () => {
-    installFetch();
-    routes.info = sendInfo();
-    // codex/opencode/kimi 形态：点选已验（answerable=true）但自由作答未定案
-    routes.questionInfo = {
-      available: true,
-      answerable: true,
-      questions: [{ question: "点选可答但自由作答未验", multiSelect: false }],
-    };
-    render(<MessageComposer session={{ id: "sess-1" }} />);
-    const input = (await screen.findByTestId("composer-input")) as HTMLTextAreaElement;
-    // 提示去重（2026-10-10 用户指令）：questionBlocked 段不再渲染——同一条指引由
-    // ModeBar 提示与输入框占位语各承载一次，不再三处堆叠
-    expect(screen.queryByTestId("composer-card-presence")).toBeNull();
-    fireEvent.change(input, { target: { value: "回答" } });
-    fireEvent.click(screen.getByTestId("composer-send"));
-    await screen.findByTestId("send-receipt-blocked");
-    expect(answerCalls()).toHaveLength(0);
-    expect(sendCalls()).toHaveLength(0);
-  });
-
-  it("answerable=false 是**独立判据**：freeText=true 也仍拦截（未验不出键优先）", async () => {
-    installFetch();
-    routes.info = sendInfo();
-    // 夹具刻意让 freeText=true（其他三条判据全过）——只有 answerable=false 拦住它。
-    // 这是「answerable 守卫不可省」的**隔离锁**（若只测「freeText 缺省」那种夹具，
-    // 把 answerable 条件删掉测试也不会红 = 空断言）
-    routes.questionInfo = {
-      available: true,
-      answerable: false,
-      freeText: true,
-      questions: [{ question: "未验工具的题", multiSelect: false }],
-    };
-    render(<MessageComposer session={{ id: "sess-1" }} />);
-    const input = (await screen.findByTestId("composer-input")) as HTMLTextAreaElement;
-    // 提示去重（2026-10-10 用户指令）：questionBlocked 段不再渲染——同一条指引由
-    // ModeBar 提示与输入框占位语各承载一次，不再三处堆叠
-    expect(screen.queryByTestId("composer-card-presence")).toBeNull();
-    fireEvent.change(input, { target: { value: "回答" } });
-    fireEvent.click(screen.getByTestId("composer-send"));
-    await screen.findByTestId("send-receipt-blocked");
-    expect(answerCalls()).toHaveLength(0);
-    expect(sendCalls()).toHaveLength(0);
-  });
-
-  it("answerable 缺省（旧后端兼容）：freeText=true 单题单选 → 走转向（缺省按 true）", async () => {
-    installFetch();
-    routes.info = sendInfo();
-    // 旧后端不带 answerable 字段 → 按 true 处理（api.ts:610 注释的口径）。本用例锁
-    // 「缺省语义」：若有人把判据写成 `=== true`（严格要求字段在场），本测试会红
-    routes.questionInfo = {
-      available: true,
-      freeText: true,
-      questions: [{ question: "旧后端的题", multiSelect: false }],
-    };
-    render(<MessageComposer session={{ id: "sess-1" }} />);
-    const input = (await screen.findByTestId("composer-input")) as HTMLTextAreaElement;
-    await screen.findByTestId("composer-card-presence");
-    expect(screen.getByTestId("composer-card-presence").getAttribute("data-presence")).toBe(
-      "questionFreeText"
-    );
-    fireEvent.change(input, { target: { value: "回答" } });
-    fireEvent.click(screen.getByTestId("composer-send"));
-    expect(await screen.findByTestId("send-receipt-delivered")).toBeTruthy();
-    expect(answerCalls()).toHaveLength(1);
-    expect(sendCalls()).toHaveLength(0);
-  });
-
-  it("问答多选题：仍拦截（多选屏自由作答行判据不匹配，后端恒 409）", async () => {
-    installFetch();
-    routes.info = sendInfo();
-    routes.questionInfo = {
-      available: true,
-      answerable: true,
-      freeText: true,
-      questions: [{ question: "选哪些？", multiSelect: true }],
-    };
-    render(<MessageComposer session={{ id: "sess-1" }} />);
-    const input = (await screen.findByTestId("composer-input")) as HTMLTextAreaElement;
-    // 提示去重（2026-10-10 用户指令）：questionBlocked 段不再渲染——同一条指引由
-    // ModeBar 提示与输入框占位语各承载一次，不再三处堆叠
-    expect(screen.queryByTestId("composer-card-presence")).toBeNull();
-    fireEvent.change(input, { target: { value: "回答" } });
-    fireEvent.click(screen.getByTestId("composer-send"));
-    await screen.findByTestId("send-receipt-blocked");
-    expect(answerCalls()).toHaveLength(0);
-  });
-
-  it("转向自由作答 + 带附件：拦截并提示（**不静默丢附件**）", async () => {
-    installFetch();
-    routes.info = sendInfo();
-    routes.questionInfo = freeTextQuestionInfo();
-    routes.attach = { path: "E:/proj/.tuvis-attachments/s-1/1-a.png", size: 5 };
-    render(<MessageComposer session={{ id: "sess-1" }} />);
-    const input = await screen.findByTestId("composer-input");
-    await screen.findByTestId("composer-card-presence");
-    // 上传一个附件（走 + 钮同链路）
-    fireEvent.change(screen.getByTestId("attach-file-input"), {
-      target: { files: [new File(["x"], "a.png", { type: "image/png" })] },
-    });
-    await screen.findByTestId("attachment-chips");
-    fireEvent.change(input, { target: { value: "带附件的回答" } });
-    fireEvent.click(screen.getByTestId("composer-send"));
-    const chip = await screen.findByTestId("send-receipt-blocked");
-    expect(chip.textContent).toContain("附件不能随「回答」发送");
-    // 零调用：既不发 freeText（会丢附件）也不发 sessionSend（自由文本会被读成选项）
-    expect(answerCalls()).toHaveLength(0);
-    expect(sendCalls()).toHaveLength(0);
-  });
-
-  it("转向 freeText 失败（failed 回执）：红 chip 展示后端 error 原文 + 输入保留可重试", async () => {
-    installFetch();
-    routes.info = sendInfo();
-    routes.questionInfo = freeTextQuestionInfo();
-    routes.answer = {
-      status: "failed",
-      aborted: true,
-      stage: "free-row",
-      error: "屏上未出现自由作答行",
-    };
-    render(<MessageComposer session={{ id: "sess-1" }} />);
-    const input = (await screen.findByTestId("composer-input")) as HTMLTextAreaElement;
-    await screen.findByTestId("composer-card-presence");
-    fireEvent.change(input, { target: { value: "回答内容" } });
-    fireEvent.click(screen.getByTestId("composer-send"));
-    const chip = await screen.findByTestId("send-receipt-failed");
-    expect(chip.textContent).toContain("屏上未出现自由作答行");
-    expect(sendCalls()).toHaveLength(0);
-    // 失败保留输入（与既有 failed 态同口径：可重试）
-    expect((screen.getByTestId("composer-input") as HTMLTextAreaElement).value).toBe("回答内容");
-  });
-
-  // ===== 丁T6 复评：问答端点的错误码分诊（**字段名与 /session-send 不同**）=====
-  // 问答端点的错误码在响应体 `error` 字段（`{error:"multi_questions"}`），而
-  // `/session-send` 的失败细节在 `reason` 字段——两条路径**不能复用同一段读取**。
-  // 下面三条锁住「按 `error` 读并映射成中文」（若误读 `reason`，会显示成
-  // 「session-question/answer 409」这种对用户无意义的串）。
-  it("转向 freeText 遇 409 multi_questions（TOCTOU：探针后终端换了多题）→ 中文分诊文案", async () => {
-    installFetch();
-    routes.info = sendInfo();
-    routes.questionInfo = freeTextQuestionInfo();
-    routes.answerStatus = 409;
-    routes.answerBody = { error: "multi_questions" };
-    render(<MessageComposer session={{ id: "sess-1" }} />);
-    const input = (await screen.findByTestId("composer-input")) as HTMLTextAreaElement;
-    await screen.findByTestId("composer-card-presence");
-    fireEvent.change(input, { target: { value: "回答内容" } });
-    fireEvent.click(screen.getByTestId("composer-send"));
-    const chip = await screen.findByTestId("send-receipt-failed");
-    expect(chip.textContent).toContain("多个问题请回到终端完成作答");
-    expect(chip.textContent).not.toContain("409");
-    // 失败保留输入（可重试）
-    expect((screen.getByTestId("composer-input") as HTMLTextAreaElement).value).toBe("回答内容");
-  });
-
-  it("转向 freeText 遇 409 tool_readonly → 中文分诊文案（未验不出键）", async () => {
-    installFetch();
-    routes.info = sendInfo();
-    routes.questionInfo = freeTextQuestionInfo();
-    routes.answerStatus = 409;
-    routes.answerBody = { error: "tool_readonly" };
-    render(<MessageComposer session={{ id: "sess-1" }} />);
-    const input = (await screen.findByTestId("composer-input")) as HTMLTextAreaElement;
-    await screen.findByTestId("composer-card-presence");
-    fireEvent.change(input, { target: { value: "回答内容" } });
-    fireEvent.click(screen.getByTestId("composer-send"));
-    const chip = await screen.findByTestId("send-receipt-failed");
-    expect(chip.textContent).toContain("该工具的远程作答尚未实测，请在终端完成作答");
-  });
-
-  it("转向 freeText 遇 409 no_question（问答已消失）→ 中文分诊文案", async () => {
-    installFetch();
-    routes.info = sendInfo();
-    routes.questionInfo = freeTextQuestionInfo();
-    routes.answerStatus = 409;
-    routes.answerBody = { error: "no_question" };
-    render(<MessageComposer session={{ id: "sess-1" }} />);
-    const input = (await screen.findByTestId("composer-input")) as HTMLTextAreaElement;
-    await screen.findByTestId("composer-card-presence");
-    fireEvent.change(input, { target: { value: "回答内容" } });
-    fireEvent.click(screen.getByTestId("composer-send"));
-    const chip = await screen.findByTestId("send-receipt-failed");
-    expect(chip.textContent).toContain("当前没有待回答的问题");
-  });
-
-  it("转向 freeText 遇 409 app_form_pending（Task 15 止血门）→ 中文引导文案，不是「... 409」", async () => {
-    installFetch();
-    routes.info = sendInfo();
-    routes.questionInfo = freeTextQuestionInfo();
-    routes.answerStatus = 409;
-    routes.answerBody = {
-      error: "app_form_pending",
-      reason: "APP 会话该操作走协议通道，开发中——请在 APP 内操作",
-    };
-    render(<MessageComposer session={{ id: "sess-1" }} />);
-    const input = (await screen.findByTestId("composer-input")) as HTMLTextAreaElement;
-    await screen.findByTestId("composer-card-presence");
-    fireEvent.change(input, { target: { value: "回答内容" } });
-    fireEvent.click(screen.getByTestId("composer-send"));
-    const chip = await screen.findByTestId("send-receipt-failed");
-    expect(chip.textContent).toContain("请在 APP 内操作");
-    expect(chip.textContent).not.toContain("409");
-    // 失败保留输入（与既有 failed 态同口径：可重试）
-    expect((screen.getByTestId("composer-input") as HTMLTextAreaElement).value).toBe("回答内容");
-  });
-
-  it("两者都在场：审批优先（裁3 安全面更重——审批框放行自由文本 = 误触选项）", async () => {
-    installFetch();
-    routes.info = sendInfo();
-    routes.approveOptions = { available: true, planPending: true };
-    routes.questionInfo = freeTextQuestionInfo();
-    render(<MessageComposer session={{ id: "sess-1" }} />);
-    await screen.findByTestId("composer-card-presence");
-    expect(screen.getByTestId("composer-card-presence").getAttribute("data-presence")).toBe(
-      "approve"
-    );
-  });
-
-  it("都不在场：placeholder 与发送行为完全不变（回归锁——分流不得污染正常路径）", async () => {
-    installFetch();
-    routes.info = sendInfo();
-    routes.send = { status: "delivered" };
-    render(<MessageComposer session={{ id: "sess-1" }} />);
-    const input = (await screen.findByTestId("composer-input")) as HTMLTextAreaElement;
-    expect(input.placeholder).toBe("输入消息发送到终端…");
-    expect(screen.queryByTestId("composer-card-presence")).toBeNull();
-    fireEvent.change(input, { target: { value: "普通消息" } });
-    fireEvent.click(screen.getByTestId("composer-send"));
-    expect(await screen.findByTestId("send-receipt-delivered")).toBeTruthy();
-    expect(sendCalls()).toHaveLength(1);
-    expect(answerCalls()).toHaveLength(0);
-  });
-
-  it("发送时刻复探（快照陈旧防线）：挂载时不在场，发送前对话框出现 → 本次发送被拦截", async () => {
-    installFetch();
-    routes.info = sendInfo();
-    routes.send = { status: "delivered" };
-    render(<MessageComposer session={{ id: "sess-1" }} />);
-    const input = await screen.findByTestId("composer-input");
-    // 挂载探针已落地（不在场）
     await flushAsync();
-    expect(screen.queryByTestId("composer-card-presence")).toBeNull();
-    // 对话框在挂载之后出现（模型刚提问）——快照变陈旧
-    routes.approveOptions = { available: true };
-    fireEvent.change(input, { target: { value: "这条不能直发" } });
+    fireEvent.change(input, { target: { value: "随便答" } });
     fireEvent.click(screen.getByTestId("composer-send"));
     const chip = await screen.findByTestId("send-receipt-blocked");
-    expect(chip.textContent).toContain("终端等待审批");
+    expect(chip.textContent).toContain("请在问答卡中作答");
+    expect(answerCalls()).toHaveLength(0);
     expect(sendCalls()).toHaveLength(0);
+    expect((screen.getByTestId("composer-input") as HTMLTextAreaElement).value).toBe("随便答");
   });
 
-  it("探针失败（非 2xx）→ 按不在场放行（能力缺失不阻断，与后端 blocks_control_injection 同裁决）", async () => {
+  it("问答不可自由作答（freeText=false）：同样拦截，零问答/正文 POST", async () => {
     installFetch();
     routes.info = sendInfo();
-    routes.send = { status: "delivered" };
-    // 两个探针端点都返回非 2xx（api.ts 抛 ApiError → probeCardPresence 的 catch →
-    // 「none」）→ 发送照常。裁决依据：能力缺失 ≠ 对话框在场，混同会让弱网下
-    // 输入区永久失效，且回执文案会说假话（我们并不知道有没有对话框）。
-    routes.approveOptionsStatus = 500;
-    routes.questionStatus = 500;
+    routes.questionInfo = {
+      available: true,
+      answerable: true,
+      freeText: false,
+      questions: [{ question: "选一个？", multiSelect: false }],
+    };
     render(<MessageComposer session={{ id: "sess-1" }} />);
-    const input = await screen.findByTestId("composer-input");
-    fireEvent.change(input, { target: { value: "照发" } });
+    const input = (await screen.findByTestId("composer-input")) as HTMLTextAreaElement;
+    await flushAsync();
+    fireEvent.change(input, { target: { value: "自由文本" } });
     fireEvent.click(screen.getByTestId("composer-send"));
-    expect(await screen.findByTestId("send-receipt-delivered")).toBeTruthy();
-    expect(sendCalls()).toHaveLength(1);
-    expect(screen.queryByTestId("composer-card-presence")).toBeNull();
+    await screen.findByTestId("send-receipt-blocked");
+    expect(answerCalls()).toHaveLength(0);
+    expect(sendCalls()).toHaveLength(0);
   });
 });
 
-// ============================================================
-// 2026-10-20 复审 P2：Codex actionId 生命周期 + 队列刷新信号
-// ============================================================
-
 describe("MessageComposer：Codex 动作账本与队列刷新", () => {
-  const unknownReceipt = {
+  /** 真实后端回执回显请求 actionId；夹具按请求体生成，不写死假身份。 */
+  const unknownReceipt = (body: Record<string, unknown>) => ({
     status: "desktop_ipc",
     receipt: {
-      actionId: "act-old",
+      actionId: body.actionId,
       delivery: "unknown_delivery",
       route: "desktop_ipc",
       turnId: null,
       envelopeId: "env-1",
       reasonCode: "ipc_timeout",
     },
-  };
+  });
 
   it("unknown 回执保留核对锚，但下一条新发送必须换新 actionId（不复用旧 ID）", async () => {
     installFetch();
@@ -3506,7 +4239,6 @@ describe("MessageComposer：Codex 动作账本与队列刷新", () => {
     expect(first.actionId).toBeTruthy();
     expect(second.actionId).toBeTruthy();
     expect(second.actionId).not.toBe(first.actionId);
-    expect(second.actionId).not.toBe("act-old");
   });
 
   it("403 headless_disabled 显示服务端 reason（不是裸 session-send 403）", async () =>
@@ -3533,30 +4265,37 @@ describe("MessageComposer：Codex 动作账本与队列刷新", () => {
   it("codex_queued 回执触发 onQueueChanged（本地队列刷新不依赖 Desktop 新帧）", async () => {
     installFetch();
     routes.info = sendInfo({ channels: ["headless_codex_queue"] });
-    routes.send = { status: "codex_queued", actionId: "act-q", position: 2 };
+    // 真实后端契约：codex_queued 的 actionId 原样回显请求锚（不是固定夹具 ID）。
+    let requestedActionId: string | undefined;
+    routes.send = (body) => {
+      requestedActionId = typeof body.actionId === "string" ? body.actionId : undefined;
+      return { status: "codex_queued", actionId: body.actionId, position: 2 };
+    };
     const onQueueChanged = vi.fn();
     render(<MessageComposer session={{ id: "sess-1" }} onQueueChanged={onQueueChanged} />);
     const input = await screen.findByTestId("composer-input");
     fireEvent.change(input, { target: { value: "排队" } });
     fireEvent.click(screen.getByTestId("composer-send"));
     expect(await screen.findByTestId("send-receipt-codex-queued")).toBeTruthy();
+    expect(requestedActionId).toBeTruthy();
     await waitFor(() => expect(onQueueChanged).toHaveBeenCalled());
   });
 
   it("desktop_ipc 终态回执同样触发 onQueueChanged（条目出队）", async () => {
     installFetch();
     routes.info = sendInfo({ channels: ["headless_codex_queue"] });
-    routes.send = {
+    // 真实后端回执回显请求 actionId（夹具按请求体生成，不写死假身份）
+    routes.send = (body) => ({
       status: "desktop_ipc",
       receipt: {
-        actionId: "act-ok",
+        actionId: body.actionId,
         delivery: "accepted",
         route: "desktop_ipc",
         turnId: "turn-1",
         envelopeId: "env-2",
         reasonCode: null,
       },
-    };
+    });
     const onQueueChanged = vi.fn();
     render(<MessageComposer session={{ id: "sess-1" }} onQueueChanged={onQueueChanged} />);
     const input = await screen.findByTestId("composer-input");
@@ -3657,7 +4396,8 @@ function StopHarness({
   const control = useCodexTurnControl(projection, sessionId);
   return (
     <div>
-      <MessageComposer session={{ id: sessionId }} turnControl={control} />
+      {/* C04：生产 SessionDetail 恒传 agentType；写请求必须带工具身份。 */}
+      <MessageComposer session={{ id: sessionId, agentType: "claude" }} turnControl={control} />
       <span data-testid="hook-stopping">{control.stopping ? "1" : "0"}</span>
       <span data-testid="hook-result">{control.result?.kind ?? ""}</span>
     </div>
@@ -3679,6 +4419,44 @@ async function attachReadyFile(name = "a.png") {
   });
   await screen.findByTestId("attachment-chips");
 }
+
+describe("R07 MessageComposer 附件提交批次", () => {
+  // C04 / C-1：附件上传需完整目标身份（主机 + 工具）。
+  beforeEach(() => installConfirmedTarget({ sessions: [["sess-1", "claude"]] }));
+  afterEach(() => resetConfirmedTarget());
+  it("A 提交后 B 仍上传；B 删除后同名重加的新 ID 不被旧成功清理", async () => {
+    installFetch();
+    routes.info = sendInfo();
+    routes.sendHang = true;
+    render(<MessageComposer session={{ id: "sess-1" }} />);
+    const input = await screen.findByTestId("composer-input");
+    await attachReadyFile("a.png");
+    fireEvent.change(input, { target: { value: "A 正文" } });
+    fireEvent.click(screen.getByTestId("composer-send"));
+    await flushAsync();
+
+    routes.attachHang = true;
+    await attachReadyFile("b.png");
+    expect(screen.getByText(/上传中：b.png/)).toBeTruthy();
+    releaseSend!(new Response(JSON.stringify({ status: "delivered" }), { status: 200 }));
+    await flushAsync();
+    expect(screen.queryByText("a.png")).toBeNull();
+    expect(screen.getByText(/上传中：b.png/)).toBeTruthy();
+
+    releaseAttach!(new Response(JSON.stringify({ path: "E:/b.png", size: 1 }), { status: 200 }));
+    routes.attachHang = false;
+    await flushAsync();
+    fireEvent.change(input, { target: { value: "B 正文" } });
+    fireEvent.click(screen.getByTestId("composer-send"));
+    await flushAsync();
+    fireEvent.click(screen.getByRole("button", { name: "移除附件 b.png" }));
+    await attachReadyFile("b.png");
+    releaseSend!(new Response(JSON.stringify({ status: "delivered" }), { status: 200 }));
+    await flushAsync();
+    expect(screen.getByText("b.png")).toBeTruthy();
+    expect(sendCalls()).toHaveLength(2);
+  });
+});
 
 describe("MessageComposer：T05 主按钮按状态切换（停止/发送）", () => {
   // ---- 表驱动反例（spec §5 状态表）----
@@ -3736,8 +4514,9 @@ describe("MessageComposer：T05 主按钮按状态切换（停止/发送）", ()
     const send = screen.getByTestId("composer-send") as HTMLButtonElement;
     expect(send.disabled).toBe(true);
     expect(interruptBodies()).toEqual([]);
-    // 紧凑停止入口在场（spec：已有草稿时另保留停止入口）
-    expect(screen.getByTestId("composer-stop-compact")).toBeEnabled();
+    // C11：紧凑停止钮整体移除——有附件也只有唯一发送主位，没有第二个停止入口
+    expect(screen.queryByTestId("composer-stop-compact")).toBeNull();
+    expect(document.querySelectorAll("[data-primary-action]")).toHaveLength(1);
   });
 
   it("table_idle_empty_disabled：idle+空内容 → 禁用的发送、无停止面（主表第四行）", async () => {
@@ -3756,6 +4535,42 @@ describe("MessageComposer：T05 主按钮按状态切换（停止/发送）", ()
     expect(interruptBodies()).toEqual([]);
   });
 
+  it("shared_primary_slot：每个状态只渲染一个主位，图标/标签/可访问名称/回调同步", async () => {
+    installFetch();
+    routes.info = sendInfo();
+    render(<StopHarness projection={activeStopProjection()} />);
+    const input = (await screen.findByTestId("composer-input")) as HTMLTextAreaElement;
+
+    const primaryCount = () => document.querySelectorAll("[data-primary-action]").length;
+    const primary = () => document.querySelector("[data-primary-action]") as HTMLButtonElement;
+
+    // 运行 + 空：主位 = 终止（唯一；发送主位不并存）
+    expect(primaryCount()).toBe(1);
+    expect(primary().dataset.primaryMode).toBe("stop");
+    expect(primary().dataset.primaryIcon).toBe("stop");
+    expect(primary().getAttribute("aria-label")).toBe("停止");
+    expect(primary().textContent).toBe("停止");
+    expect(screen.queryByTestId("composer-send")).toBeNull();
+
+    // 输入草稿 → 主位切回发送；C11：不再有任何非主位的紧凑停止入口
+    fireEvent.change(input, { target: { value: "运行中排队一条" } });
+    expect(primaryCount()).toBe(1);
+    expect(primary().dataset.primaryMode).toBe("send");
+    expect(primary().dataset.primaryIcon).toBe("send");
+    expect(primary().getAttribute("aria-label")).toBe("发送");
+    expect(primary().textContent).toBe("发送");
+    expect(screen.queryByTestId("composer-stop-compact")).toBeNull();
+    expect(screen.queryByTestId("composer-stop")).toBeNull();
+
+    // 清空草稿 → 再次只剩终止主位
+    fireEvent.change(input, { target: { value: "" } });
+    expect(primaryCount()).toBe(1);
+    expect(primary().dataset.primaryMode).toBe("stop");
+    expect(screen.queryByTestId("composer-send")).toBeNull();
+    expect(screen.queryByTestId("composer-stop-compact")).toBeNull();
+    expect(interruptBodies()).toEqual([]);
+  });
+
   // ---- 不可执行停止的三种就近短状态（spec §5 最后行）----
 
   it("table_unexecutable_no_stop：stale / 无 activeTurnId / interrupt 不允许 → 不提供可执行停止，就近显示短状态", async () => {
@@ -3767,6 +4582,11 @@ describe("MessageComposer：T05 主按钮按状态切换（停止/发送）", ()
     expect(screen.queryByTestId("composer-stop")).toBeNull();
     expect(screen.getByTestId("composer-stop-unavailable")).toBeTruthy();
     expect(screen.getByTestId("composer-send")).toBeDisabled(); // 空稿 → 既有禁用规则
+    // T11：来源未完成 D24 终止核验 → 保留旧降级（唯一主位是禁用的发送，不是
+    // 不可执行的终止）；共享真值表的「禁用终止」在组件用例与 T17 样板中覆盖。
+    expect(document.querySelectorAll("[data-primary-action]")).toHaveLength(1);
+    expect(screen.getByTestId("composer-send").dataset.primaryMode).toBe("send");
+    expect(screen.getByTestId("composer-send").dataset.primaryReason).toBe("stop_unavailable");
     r1.unmount();
     // ② 无目标（activeTurnId 缺失 = 目标不明）
     const r2 = render(<StopHarness projection={activeStopProjection({ activeTurnId: null })} />);
@@ -4017,30 +4837,39 @@ describe("MessageComposer：T05 主按钮按状态切换（停止/发送）", ()
     await flushAsync();
     // HTTP 投递中 chip 在场（sending=true 的呈现面）
     expect(screen.getByTestId("send-receipt-delivering")).toBeTruthy();
-    // 草稿在 → 主按钮=发送（禁用=发送在飞），紧凑停止入口在场且**可用**（不看 sending busy）
+    // 草稿在 → 主按钮=发送（禁用=发送在飞）；C11：紧凑停止钮已移除，投递中也不另挂停止入口
     expect(screen.getByTestId("composer-send")).toBeDisabled();
-    const compact = screen.getByTestId("composer-stop-compact") as HTMLButtonElement;
-    expect(compact.disabled).toBe(false);
+    expect(screen.queryByTestId("composer-stop-compact")).toBeNull();
+    expect(screen.queryByTestId("composer-stop")).toBeNull();
+    expect(document.querySelectorAll("[data-primary-action]")).toHaveLength(1);
+    // 投递在飞期间没有任何打断请求（sending 与回合运行是两个状态）
+    expect(interruptBodies()).toEqual([]);
   });
 
-  it("compact_stop_entry：草稿在场时紧凑菜单保留停止入口；点击仍走共享控制器（冻结 turn）", async () => {
+  it("running_with_draft_send_only：运行中+有稿 → 唯一发送主位、无停止钮；点击走既有发送/入队路径，不打断回合", async () => {
     installFetch();
     routes.info = sendInfo();
+    routes.send = { status: "queued", itemId: 9, position: 1 };
     render(<StopHarness projection={activeStopProjection()} />);
     const input = await screen.findByTestId("composer-input");
     fireEvent.change(input, { target: { value: "有草稿的意见" } });
-    const compact = await screen.findByTestId("composer-stop-compact");
-    expect(screen.getByTestId("composer-send")).toBeEnabled(); // 主按钮=发送
-    fireEvent.click(compact);
-    await waitFor(() =>
-      expect(interruptBodies()).toEqual(['{"sessionId":"sess-stop","turnId":"turn-A"}'])
-    );
+    expect(await screen.findByTestId("composer-send")).toBeEnabled();
+    expect(screen.queryByTestId("composer-stop")).toBeNull();
+    expect(screen.queryByTestId("composer-stop-compact")).toBeNull();
+    expect(document.querySelectorAll("[data-primary-action]")).toHaveLength(1);
+
+    fireEvent.click(screen.getByTestId("composer-send"));
+    await waitFor(() => expect(sendCalls()).toHaveLength(1));
+    expect(JSON.parse(String((sendCalls()[0][1] as RequestInit).body))).toEqual({
+      sessionId: "sess-stop",
+      // C04：写请求必须携带冻结目标（主机 + 工具，见 api.ts）
+      expectedHostId: "test-confirmed-host",
+      agentType: "claude",
+      text: "有草稿的意见",
+    });
     await flushAsync();
-    // 打断不动草稿（停止的是回合，不是用户输入）
-    expect((screen.getByTestId("composer-input") as HTMLTextAreaElement).value).toBe(
-      "有草稿的意见"
-    );
-    expect(sendCalls()).toHaveLength(0);
+    // 点击发送绝不等于打断
+    expect(interruptBodies()).toEqual([]);
   });
 });
 
@@ -4128,6 +4957,334 @@ it("parent-owned edit queue survives composer remount and acknowledges consumed 
   view.rerender(<MessageComposer key="sent" {...props()} />);
   expect(((await screen.findByTestId("composer-input")) as HTMLTextAreaElement).value).toBe("");
   expect(screen.queryByTestId("composer-edit-choice")).toBeNull();
+});
+
+// ==== C11：附件入口偏好（只拦新增，不清已有批次）====
+describe("C11 MessageComposer 附件入口偏好", () => {
+  // C04 / C-1：附件上传需完整目标身份（主机 + 工具）。
+  beforeEach(() => installConfirmedTarget({ sessions: [["sess-1", "claude"]] }));
+  afterEach(() => resetConfirmedTarget());
+  beforeEach(() => {
+    localStorage.clear();
+    setRemotePreferencesScope("https://c11-composer.example");
+  });
+  afterEach(() => {
+    setRemotePreferencesScope(null);
+    localStorage.clear();
+  });
+
+  const disableEntry = () => act(() => void updateRemotePreferences({ attachmentEntry: false }));
+  const enableEntry = () => act(() => void updateRemotePreferences({ attachmentEntry: true }));
+  const uploadRequests = () => attachOpens.length;
+  const imageFile = (name: string) => new File(["x"], name, { type: "image/png" });
+
+  it("attachmentEntry=false：不渲染 attach-add 与 attach-file-input；开启后恢复", async () => {
+    installFetch();
+    routes.info = sendInfo();
+    disableEntry();
+    render(<MessageComposer session={{ id: "sess-1" }} />);
+    await screen.findByTestId("composer-input");
+    expect(screen.queryByTestId("attach-add")).toBeNull();
+    expect(screen.queryByTestId("attach-file-input")).toBeNull();
+    enableEntry();
+    expect(screen.getByTestId("attach-add")).toBeTruthy();
+    expect(screen.getByTestId("attach-file-input")).toBeTruthy();
+  });
+
+  it("关闭后向输入框粘贴图片：不新增 chip、不发上传请求", async () => {
+    installFetch();
+    routes.info = sendInfo();
+    disableEntry();
+    render(<MessageComposer session={{ id: "sess-1" }} />);
+    const input = await screen.findByTestId("composer-input");
+    const before = uploadRequests();
+    fireEvent.paste(input, {
+      clipboardData: { files: [imageFile("clip.png")], getData: () => "" },
+    });
+    await flushAsync();
+    expect(screen.queryByTestId("attachment-chips")).toBeNull();
+    expect(uploadRequests()).toBe(before);
+  });
+
+  it("开启时粘贴图片仍走上传链路（对照：证明上面的零上传来自开关而非夹具）", async () => {
+    installFetch();
+    routes.info = sendInfo();
+    routes.attach = { path: "E:/proj/.tuvis-attachments/s/1-clip.png", size: 1 };
+    render(<MessageComposer session={{ id: "sess-1" }} />);
+    const input = await screen.findByTestId("composer-input");
+    const before = uploadRequests();
+    fireEvent.paste(input, {
+      clipboardData: { files: [imageFile("clip.png")], getData: () => "" },
+    });
+    await screen.findByTestId("attachment-chips");
+    expect(uploadRequests()).toBe(before + 1);
+  });
+
+  it("关闭瞬间向（仍在 DOM 的）file input 派发 change：不新增 chip、不发上传请求", async () => {
+    installFetch();
+    routes.info = sendInfo();
+    render(<MessageComposer session={{ id: "sess-1" }} />);
+    await screen.findByTestId("composer-input");
+    const fileInput = screen.getByTestId("attach-file-input");
+    disableEntry();
+    // 关闭后入口已卸载；对旧节点的 change 不得导致新增（addFiles 也要自带闸）
+    const before = uploadRequests();
+    fireEvent.change(fileInput, { target: { files: [imageFile("late.png")] } });
+    await flushAsync();
+    expect(screen.queryByTestId("attach-file-input")).toBeNull();
+    expect(screen.queryByTestId("attachment-chips")).toBeNull();
+    expect(uploadRequests()).toBe(before);
+  });
+
+  it("已有附件在关闭后仍显示且可移除；重开开关后 + 恢复，已有批次不被清", async () => {
+    installFetch();
+    routes.info = sendInfo();
+    render(<MessageComposer session={{ id: "sess-1" }} />);
+    await screen.findByTestId("composer-input");
+    await attachReadyFile("keep.png");
+    await attachReadyFile("drop.png");
+    expect(screen.getByText("keep.png")).toBeTruthy();
+    expect(screen.getByText("drop.png")).toBeTruthy();
+
+    disableEntry();
+    expect(screen.queryByTestId("attach-add")).toBeNull();
+    // 关闭只拦新增：已有 chip 原样在场
+    expect(screen.getByText("keep.png")).toBeTruthy();
+    expect(screen.getByText("drop.png")).toBeTruthy();
+    // 仍可移除
+    fireEvent.click(screen.getByRole("button", { name: "移除附件 drop.png" }));
+    expect(screen.queryByText("drop.png")).toBeNull();
+    expect(screen.getByText("keep.png")).toBeTruthy();
+
+    enableEntry();
+    expect(screen.getByTestId("attach-add")).toBeTruthy();
+    expect(screen.getByText("keep.png")).toBeTruthy();
+  });
+
+  it("关闭附件开关只阻止新拖放，已开始的上传继续完成", async () => {
+    installFetch();
+    routes.info = sendInfo();
+    routes.attachHang = true;
+    render(<MessageComposer session={{ id: "sess-1" }} />);
+    const input = await screen.findByTestId("composer-input");
+    const before = uploadRequests();
+    fireEvent.drop(input, { dataTransfer: { files: [imageFile("in-flight.png")] } });
+    expect(await screen.findByText("上传中：in-flight.png")).toBeTruthy();
+    disableEntry();
+    fireEvent.drop(input, { dataTransfer: { files: [imageFile("blocked.png")] } });
+    expect(screen.getByText("上传中：in-flight.png")).toBeTruthy();
+    expect(uploadRequests()).toBe(before + 1);
+    expect(screen.queryByText(/blocked\.png/)).toBeNull();
+    act(() => {
+      releaseAttach!(new Response(JSON.stringify({ path: "E:/in-flight.png", size: 1 })));
+    });
+    expect(await screen.findByText("in-flight.png")).toBeTruthy();
+  });
+
+  it("有已有附件且开关关闭时：正文+附件仍可正常发送（附件随稿，不因开关丢失）", async () => {
+    installFetch();
+    routes.info = sendInfo();
+    routes.send = { status: "delivered" };
+    render(<MessageComposer session={{ id: "sess-1" }} />);
+    const input = await screen.findByTestId("composer-input");
+    await attachReadyFile("keep.png");
+    disableEntry();
+    fireEvent.change(input, { target: { value: "带附件发送" } });
+    fireEvent.click(screen.getByTestId("composer-send"));
+    await waitFor(() => expect(sendCalls()).toHaveLength(1));
+    const body = JSON.parse(String((sendCalls()[0][1] as RequestInit).body));
+    expect(body.text).toContain("带附件发送");
+    expect(body.text).toContain("keep.png");
+  });
+});
+
+// ==== 2026-12-09：Claude 终端来源（CLI）投影运行 + 空稿的主位 ====
+// 证据：Claude CLI 没有 turnControl（仅 Codex APP 持有），历史代码把「运行 + 空稿
+// + 不可停止」降级成禁用发送；本轮要求显式呈现**禁用的终止主位**与就近原因，
+// 且零键盘、零网络（不新造停止端点）。App 形态不经此分支（Codex 夹具不变）。
+describe("Claude 终端来源 运行+空稿 主动作", () => {
+  it("claude_cli_running_empty_shows_disabled_stop_and_hint：主位=禁用的停止（图标/标签/可访问名），就近显示不可停止原因，零停止与零发送", async () => {
+    installFetch();
+    routes.info = sendInfo();
+    render(
+      <MessageComposer
+        session={{ id: "sess-1", agentType: "claude", form: "cli", status: "processing" }}
+      />
+    );
+    const input = (await screen.findByTestId("composer-input")) as HTMLTextAreaElement;
+
+    const stop = screen.getByTestId("composer-stop") as HTMLButtonElement;
+    // 主位是停止（不是发送），但禁用——远程停止未验证前不提供可执行终止
+    expect(stop).toBeDisabled();
+    expect(stop.dataset.primaryMode).toBe("stop");
+    expect(stop.dataset.primaryIcon).toBe("stop");
+    expect(stop.dataset.primaryReason).toBe("stop_unavailable");
+    expect(stop.textContent).toBe("停止");
+    expect(stop.getAttribute("aria-label")).toBe("停止");
+    expect(screen.queryByTestId("composer-send")).toBeNull();
+    // 就近原因：现有「远程停止未支持」文案
+    expect(screen.getByTestId("composer-stop-unavailable").textContent).toContain(
+      "该版本不支持远程停止"
+    );
+    // 点击禁用主位：零打断、零发送（无停止端点、无键盘注入）
+    fireEvent.click(stop);
+    await flushAsync();
+    expect(interruptBodies()).toEqual([]);
+    expect(sendCalls()).toHaveLength(0);
+    expect(input.value).toBe("");
+  });
+
+  it("claude_cli_running_with_draft_stays_send：有稿时主位=发送（入队路径不变），无停止提示；入队成功后草稿清空回到禁用的停止，且无第二次发送", async () => {
+    installFetch();
+    routes.info = sendInfo();
+    routes.send = { status: "queued", itemId: 3, position: 1 };
+    render(
+      <MessageComposer
+        session={{ id: "sess-1", agentType: "claude", form: "cli", status: "thinking" }}
+      />
+    );
+    const input = await screen.findByTestId("composer-input");
+    expect(screen.getByTestId("composer-stop")).toBeDisabled();
+    fireEvent.change(input, { target: { value: "运行中追加一条" } });
+    const send = screen.getByTestId("composer-send") as HTMLButtonElement;
+    expect(send.dataset.primaryMode).toBe("send");
+    expect(send).toBeEnabled();
+    expect(screen.queryByTestId("composer-stop")).toBeNull();
+    // 有稿期间不提示「不可停止」——主位是可用的发送/入队
+    expect(screen.queryByTestId("composer-stop-unavailable")).toBeNull();
+    fireEvent.click(send);
+    await waitFor(() => expect(sendCalls()).toHaveLength(1));
+    expect(interruptBodies()).toEqual([]);
+    await flushAsync();
+    // queued 成功清稿 → 回到「运行 + 空稿」：禁用的停止主位与就近原因重新出现
+    expect(screen.queryByTestId("composer-send")).toBeNull();
+    expect(screen.getByTestId("composer-stop")).toBeDisabled();
+    expect(screen.getByTestId("composer-stop-unavailable")).toBeTruthy();
+    // 入队后绝无第二次 POST
+    await flushAsync();
+    expect(sendCalls()).toHaveLength(1);
+  });
+
+  it("claude_cli_idle_empty_stays_disabled_send：非运行+空稿仍是禁用的发送（非停止主位），无不可停止提示", async () => {
+    installFetch();
+    routes.info = sendInfo();
+    render(
+      <MessageComposer
+        session={{ id: "sess-1", agentType: "claude", form: "cli", status: "idle" }}
+      />
+    );
+    await screen.findByTestId("composer-input");
+    expect(screen.queryByTestId("composer-stop")).toBeNull();
+    expect(screen.queryByTestId("composer-stop-unavailable")).toBeNull();
+    expect(screen.getByTestId("composer-send")).toBeDisabled();
+  });
+
+  it("codex_app_unavailable_keeps_legacy_send：Codex App 形态不进入 Claude 终端分支（既有夹具不变）", async () => {
+    installFetch();
+    routes.info = sendInfo();
+    render(
+      <MessageComposer
+        session={{ id: "sess-1", agentType: "codex", form: "app", status: "processing" }}
+      />
+    );
+    await screen.findByTestId("composer-input");
+    // 无 turnControl（不可停止）→ 旧降级：禁用发送、无停止主位、无不可停止提示
+    expect(screen.getByTestId("composer-send")).toBeDisabled();
+    expect(screen.queryByTestId("composer-stop")).toBeNull();
+    expect(screen.queryByTestId("composer-stop-unavailable")).toBeNull();
+  });
+});
+
+// ==== C11：主动作四态（空闲/运行 × 空稿/有稿），断言真实回调而非按钮换字 ====
+describe("C11 主动作四态", () => {
+  it("空闲+空稿：发送禁用，点击/Enter 零出站（无发送、无打断）", async () => {
+    installFetch();
+    routes.info = sendInfo();
+    render(
+      <StopHarness
+        projection={activeStopProjection({ runtimeStatus: "idle", activeTurnId: null })}
+      />
+    );
+    const input = await screen.findByTestId("composer-input");
+    const send = screen.getByTestId("composer-send");
+    expect(send).toBeDisabled();
+    expect(screen.queryByTestId("composer-stop")).toBeNull();
+    fireEvent.click(send);
+    fireEvent.keyDown(input, { key: "Enter" });
+    await flushAsync();
+    expect(sendCalls()).toHaveLength(0);
+    expect(interruptBodies()).toEqual([]);
+  });
+
+  it("空闲+有稿：发送可用，点击走 /session-send（正文原样），不触发打断", async () => {
+    installFetch();
+    routes.info = sendInfo();
+    routes.send = { status: "delivered" };
+    render(
+      <StopHarness
+        projection={activeStopProjection({ runtimeStatus: "idle", activeTurnId: null })}
+      />
+    );
+    const input = await screen.findByTestId("composer-input");
+    fireEvent.change(input, { target: { value: "空闲发送" } });
+    const send = screen.getByTestId("composer-send");
+    expect(send).toBeEnabled();
+    fireEvent.click(send);
+    await waitFor(() => expect(sendCalls()).toHaveLength(1));
+    expect(JSON.parse(String((sendCalls()[0][1] as RequestInit).body))).toEqual({
+      sessionId: "sess-stop",
+      // C04：写请求必须携带冻结目标（主机 + 工具，见 api.ts）
+      expectedHostId: "test-confirmed-host",
+      agentType: "claude",
+      text: "空闲发送",
+    });
+    await flushAsync();
+    expect(interruptBodies()).toEqual([]);
+  });
+
+  it("运行+空稿：停止是主位且可用、无发送钮；点击冻结当前 turn 发打断，不发消息", async () => {
+    installFetch();
+    routes.info = sendInfo();
+    render(<StopHarness projection={activeStopProjection()} />);
+    const stop = await screen.findByTestId("composer-stop");
+    expect(stop).toBeEnabled();
+    expect(stop.dataset.primaryMode).toBe("stop");
+    expect(screen.queryByTestId("composer-send")).toBeNull();
+    expect(screen.queryByTestId("composer-stop-compact")).toBeNull();
+    expect(interruptBodies()).toEqual([]);
+    fireEvent.click(stop);
+    await waitFor(() =>
+      expect(interruptBodies()).toEqual(['{"sessionId":"sess-stop","turnId":"turn-A"}'])
+    );
+    await flushAsync();
+    expect(sendCalls()).toHaveLength(0);
+  });
+
+  it("运行+有稿：发送是主位、无停止钮；点击进入既有发送/入队路径，打断请求恒 0", async () => {
+    installFetch();
+    routes.info = sendInfo();
+    routes.send = { status: "queued", itemId: 3, position: 1 };
+    render(<StopHarness projection={activeStopProjection()} />);
+    const input = await screen.findByTestId("composer-input");
+    expect(await screen.findByTestId("composer-stop")).toBeTruthy();
+    fireEvent.change(input, { target: { value: "运行中追加一条" } });
+    const send = screen.getByTestId("composer-send");
+    expect(send.dataset.primaryMode).toBe("send");
+    expect(send).toBeEnabled();
+    expect(screen.queryByTestId("composer-stop")).toBeNull();
+    expect(screen.queryByTestId("composer-stop-compact")).toBeNull();
+    fireEvent.click(send);
+    await waitFor(() => expect(sendCalls()).toHaveLength(1));
+    expect(JSON.parse(String((sendCalls()[0][1] as RequestInit).body))).toEqual({
+      sessionId: "sess-stop",
+      // C04：写请求必须携带冻结目标（主机 + 工具，见 api.ts）
+      expectedHostId: "test-confirmed-host",
+      agentType: "claude",
+      text: "运行中追加一条",
+    });
+    await flushAsync();
+    expect(interruptBodies()).toEqual([]);
+  });
 });
 // 评审 Blocker 1：候选路由必须有「挂面板 → 认领被拒 → 回旧输入区」的完整出口
 // ============================================================

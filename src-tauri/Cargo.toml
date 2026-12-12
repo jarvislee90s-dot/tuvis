@@ -170,8 +170,6 @@ http = "1"
 
 # ZCode 系统凭据存储（设计 §3.2）：macOS 只用用户 Keychain 的 apple-native 后端。
 # 版本精确锁定 =3.6.3（MSRV 1.75 < 项目 1.89）；default-features=false 避免其他平台后端。
-[target.'cfg(unix)'.dependencies]
-libc = "0.2"
 
 [target.'cfg(target_os = "macos")'.dependencies]
 keyring = { version = "=3.6.3", default-features = false, features = ["apple-native"] }

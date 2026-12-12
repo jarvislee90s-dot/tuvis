@@ -2955,6 +2955,8 @@ fn assemble_remote_state_with_injector(
     let ordinary_response = make_response.clone();
     let fresh_response = make_response;
     let state = Arc::new(RemoteState {
+        confirm_source: Box::new(|_, _, _| Err("测试未配置严格确认源".into())),
+
         dsh_control: multi_agents_manager_lib::services::dsh_control::disabled_arc(),
         dsh_auto_adapt_source: Arc::new(|| true),
         dsh_console_mount: None,
@@ -2976,7 +2978,20 @@ fn assemble_remote_state_with_injector(
                 version: 1,
             }
         })),
-        fresh_session_source: Box::new(move || fresh_response()),
+        fresh_session_snapshot: {
+            let source = move || fresh_response();
+            Box::new(
+                move |_| multi_agents_manager_lib::adapter::scan_bus::FreshSnapshot {
+                    data: source(),
+                    window_creations: Default::default(),
+                    version: 1,
+                    epoch: 1,
+                    degraded: false,
+                    scanned_at: std::time::Instant::now(),
+                    relay_observations: Vec::new(),
+                },
+            )
+        },
         pairing_counter: Box::new(Vec::new),
         board_hidden_ids: Box::new(Vec::new),
         board_hidden_hide: Arc::new(|_| 0usize),
@@ -2985,7 +3000,7 @@ fn assemble_remote_state_with_injector(
         session_close: Arc::new(|_| Ok(())),
         store,
         host_source: Box::new(
-            || serde_json::json!({ "host": { "name": "windows-first-send-fixture" } }),
+            || serde_json::json!({ "host": { "name": "windows-first-send-fixture", "hostId":"fixture-host" } }),
         ),
         message_source: Box::new(|_, _, _| Err("fixture: 未注入会话内容源".to_string())),
         path_source: Box::new(|_, _, _| (Vec::new(), false)),
@@ -3005,7 +3020,7 @@ fn assemble_remote_state_with_injector(
         resume_spawner: Arc::new(|_: &multi_agents_manager_lib::inject::resume::SpawnSpec| Ok(())),
         create_hub: Arc::new(CreateTaskHub::stub()),
         archive_source: Box::new(Vec::new),
-        archive_delete: Arc::new(|_: Option<&str>| 0usize),
+        archive_delete: Arc::new(|_| 0usize),
         confirm_probe: Arc::new(|_, _, _| true),
         dialog_probe: Arc::new(|_, _| None),
         screen_probe: Arc::new(|_, _| None),
@@ -3019,6 +3034,8 @@ fn assemble_remote_state_with_injector(
 
 fn session_with_pid(id: &str, agent_type: AgentType, dir: &StdPath, pid: u32) -> Session {
     Session {
+        turn_termination: multi_agents_manager_lib::session::TurnTermination::Unknown,
+
         dsh_instance_id: None,
         dsh_subagent: None,
         id: id.to_string(),
@@ -10306,7 +10323,7 @@ async fn p2_upload(
         .finish();
     let request = Request::builder()
         .method("POST")
-        .uri(format!("/m/api/v1/session-attachment?{query}"))
+        .uri(format!("/m/api/v1/session-attachment?expected_host_id=fixture-host&agent_type=opencode&{query}"))
         .header(header::COOKIE, COOKIE)
         .header("x-opencode-expected-binding", &f.binding_token)
         .body(Body::from(bytes))
@@ -11821,7 +11838,7 @@ async fn winclose_task_7a_b_triggers_head_a_without_claiming_b_through_product_r
     // A 是带完整原目标的历史队列行；路由只回读该行。
     let seeded_a = task_7a_seed(&store, "ses-7a", "A 先排队", "act_7a_a");
     let a_body = json!({
-        "sessionId": "ses-7a",
+        "sessionId": "ses-7a", "expectedHostId":"fixture-host", "agentType":"opencode",
         "text": "A 先排队",
         "queueOnly": true,
         "actionId": "act_7a_a",
@@ -11849,7 +11866,7 @@ async fn winclose_task_7a_b_triggers_head_a_without_claiming_b_through_product_r
          conn.query_row("SELECT COUNT(*) FROM write_audit", [], |r| r.get::<_, i64>(0)).unwrap())
     });
     let b_body = json!({
-        "sessionId": "ses-7a",
+        "sessionId": "ses-7a", "expectedHostId":"fixture-host", "agentType":"opencode",
         "text": "B 后到",
         "actionId": "act_7a_b",
     })
@@ -11967,6 +11984,7 @@ fn task_7a_seed(store: &DeviceStore, session: &str, text: &str, action: &str) ->
 }
 
 struct Task7aFixture {
+    tool: &'static str,
     _temp: tempfile::TempDir,
     store: DeviceStore,
     app: Router,
@@ -11979,6 +11997,7 @@ impl Task7aFixture {
     }
 
     fn with_agents(agents: Vec<AgentType>) -> Self {
+        let tool = agents[0].tool_id();
         let temp = tempfile::tempdir().unwrap();
         let project = temp.path().join("project");
         std::fs::create_dir_all(&project).unwrap();
@@ -12021,6 +12040,7 @@ impl Task7aFixture {
         let (_, app) =
             assemble_remote_state_with_injector(hub, store.clone(), sessions, injector.clone());
         Self {
+            tool,
             _temp: temp,
             store,
             app,
@@ -12034,7 +12054,8 @@ impl Task7aFixture {
         action: Option<&str>,
         queue_only: bool,
     ) -> (StatusCode, Value) {
-        let mut body = json!({"sessionId":"ses-task7a-extra", "text":text, "queueOnly":queue_only});
+        let mut body = json!({"expectedHostId":"fixture-host","sessionId":"ses-task7a-extra", "text":text, "queueOnly":queue_only});
+        body["agentType"] = json!(self.tool);
         if let Some(action) = action {
             body["actionId"] = json!(action);
         }
@@ -12052,7 +12073,7 @@ impl Task7aFixture {
     }
 
     async fn retract(&self, item: i64) -> (StatusCode, Value) {
-        let body = json!({"sessionId":"ses-task7a-extra", "itemId":item}).to_string();
+        let body = json!({"expectedHostId":"fixture-host", "agentType":self.tool, "sessionId":"ses-task7a-extra", "itemId":item}).to_string();
         let (status, text) = call(
             &self.app,
             opencode_http::req(
@@ -12097,7 +12118,7 @@ impl Task7aFixture {
         text: &str,
         queue_only: bool,
     ) -> (StatusCode, Value) {
-        let mut body = json!({"sessionId":"ses-task7a-extra", "text":text, "queueOnly":queue_only});
+        let mut body = json!({"expectedHostId":"fixture-host","sessionId":"ses-task7a-extra", "text":text, "queueOnly":queue_only});
         if let Some(agent) = agent {
             body["agentType"] = json!(agent);
         }
@@ -12114,8 +12135,8 @@ impl Task7aFixture {
         (status, json(&response))
     }
 
-    async fn jump(&self, item: i64) -> (StatusCode, Value) {
-        let body = json!({"sessionId":"ses-task7a-extra", "itemId":item}).to_string();
+    async fn jump(&self, item: i64, tool: &str) -> (StatusCode, Value) {
+        let body = json!({"expectedHostId":"fixture-host", "agentType":tool, "sessionId":"ses-task7a-extra", "itemId":item}).to_string();
         let (status, response) = call(
             &self.app,
             opencode_http::req(
@@ -12185,7 +12206,7 @@ async fn winclose_task_7a_same_sid_requires_tool_when_ambiguous() {
     let (status, body) = f.typed_send(None, "ambiguous", false).await;
     assert_eq!(
         status,
-        StatusCode::CONFLICT,
+        StatusCode::BAD_REQUEST,
         "同 SID 多工具必须明确拒绝：{body}"
     );
     f.assert_no_effects();
@@ -12207,7 +12228,7 @@ async fn winclose_task_7a_named_tool_must_match_an_actual_session() {
 async fn winclose_task_7a_named_tool_cannot_override_instance_identity() {
     let _serial = fixture_serial_guard().await;
     let f = Task7aFixture::with_agents(vec![AgentType::OpenCode, AgentType::Claude]);
-    let body = json!({"sessionId":"ses-task7a-extra", "instanceId":"not-the-target", "agentType":"claude", "text":"wrong instance"}).to_string();
+    let body = json!({"expectedHostId":"fixture-host","sessionId":"ses-task7a-extra", "instanceId":"not-the-target", "agentType":"claude", "text":"wrong instance"}).to_string();
     let (status, response) = call(
         &f.app,
         opencode_http::req("POST", "/m/api/v1/session-send", Some(COOKIE), Some(body)),
@@ -12245,15 +12266,13 @@ async fn winclose_task_7a_named_same_sid_routes_to_the_selected_tool() {
 }
 
 #[tokio::test]
-async fn winclose_task_7a_omitted_tool_keeps_unique_session_compatible() {
+async fn winclose_task_7a_omitted_tool_rejects_even_unique_session() {
     let _serial = fixture_serial_guard().await;
     let f = Task7aFixture::new(AgentType::Claude);
     let (status, body) = f.typed_send(None, "old client", false).await;
-    assert_eq!(status, StatusCode::OK, "{body}");
-    assert_eq!(
-        *f.injector.calls.lock().unwrap(),
-        vec![(27, "old client".to_string())]
-    );
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert_eq!(body["reasonCode"], "tool_required");
+    f.assert_no_effects();
 }
 
 #[tokio::test]
@@ -12286,7 +12305,7 @@ async fn winclose_task_7a_jump_uses_target_queue_row_tool_policy() {
     assert_eq!(status, StatusCode::OK, "{claude}");
     let claude_id = claude["itemId"].as_i64().unwrap();
     f.set_opencode_policy("native_only");
-    let (status, body) = f.jump(claude_id).await;
+    let (status, body) = f.jump(claude_id, "claude").await;
     assert_eq!(
         status,
         StatusCode::OK,
@@ -12302,7 +12321,7 @@ async fn winclose_task_7a_jump_uses_target_queue_row_tool_policy() {
     );
     let before_calls = f.injector.calls.lock().unwrap().clone();
     let before_keys = f.injector.keys.lock().unwrap().clone();
-    let (_status, body) = f.jump(oc_id).await;
+    let (_status, body) = f.jump(oc_id, "opencode").await;
     assert!(
         !matches!(body["status"].as_str(), Some("delivered" | "submitted")),
         "OpenCode hold 不得放行：{body}"
@@ -12686,7 +12705,7 @@ async fn task_7a_settle_failure_reopen_does_not_resend(agent: AgentType) {
     };
     let injector = Arc::new(LegacyTask7aInjector::default());
     let (state, app) = build(store.clone(), injector.clone());
-    let body = json!({"sessionId":"ses-task7a-disk", "text":"first", "queueOnly":true}).to_string();
+    let body = json!({"expectedHostId":"fixture-host", "agentType":agent.tool_id(), "sessionId":"ses-task7a-disk", "text":"first", "queueOnly":true}).to_string();
     let (status, response) = call(
         &app,
         opencode_http::req("POST", "/m/api/v1/session-send", Some(COOKIE), Some(body)),
@@ -12697,7 +12716,7 @@ async fn task_7a_settle_failure_reopen_does_not_resend(agent: AgentType) {
     store.with(|conn| conn.execute_batch(&format!(
         "CREATE TRIGGER task_7a_fail_settle BEFORE UPDATE OF sent_at ON inject_queue WHEN OLD.id = {item} AND NEW.sent_at IS NOT NULL BEGIN SELECT RAISE(ABORT, 'task 7a settle failure'); END;"
     )).unwrap());
-    let body = json!({"sessionId":"ses-task7a-disk", "text":"trigger"}).to_string();
+    let body = json!({"expectedHostId":"fixture-host", "agentType":agent.tool_id(), "sessionId":"ses-task7a-disk", "text":"trigger"}).to_string();
     let _ = call(
         &app,
         opencode_http::req("POST", "/m/api/v1/session-send", Some(COOKIE), Some(body)),

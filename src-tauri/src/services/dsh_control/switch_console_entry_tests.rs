@@ -22,6 +22,7 @@ fn selected_session(registry: &instances::InstanceRegistry) -> SessionsResponse 
     let id = registry.selected().unwrap().unwrap().instance_id;
     SessionsResponse {
         sessions: vec![Session {
+            turn_termination: crate::session::TurnTermination::Unknown,
             id: "shared-session".into(),
             agent_type: AgentType::Dsh,
             project_name: "fixture".into(),
@@ -55,12 +56,19 @@ fn state(f: &SelectFixture) -> Arc<server::RemoteState> {
     let source = Arc::clone(&f.base.registry);
     let fresh = Arc::clone(&f.base.registry);
     Arc::new(server::RemoteState {
+        confirm_source: Box::new(|_, _, _| {
+            Err("strict confirmation source unavailable in fixture".into())
+        }),
+
         board_snapshot_source: None,
         opencode_native: Arc::new(crate::services::opencode_native::NativeHub::new(
             crate::remote::pairing::DeviceStore::memory(),
         )),
         session_source: Box::new(move || selected_session(&source)),
-        fresh_session_source: Box::new(move || selected_session(&fresh)),
+        fresh_session_snapshot: {
+            let source = move || selected_session(&fresh);
+            Box::new(move |_| crate::adapter::scan_bus::FreshSnapshot::from(source()))
+        },
         pairing_counter: Box::new(Vec::new),
         board_hidden_ids: Box::new(Vec::new),
         board_hidden_hide: Arc::new(|_| panic!("不得隐藏会话")),

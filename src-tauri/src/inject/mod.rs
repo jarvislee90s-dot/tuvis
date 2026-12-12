@@ -51,9 +51,19 @@ pub mod routing;
 // 注入时序常量族（**单一事实源**，D20 / 计划 §2.9）：注入后屏读轮询的步长与各阶段
 // 总窗 + 文本分块/提交延迟；模块文档含 D20 三条规则与 (c) 例外、以及每条自裁值
 // 指向的 `#[ignore]` 实测项。改时序常量前先读那里。
+/// 底层投递事实分类与请求内阶段账本（跨平台纯函数/原子计数）。
+/// Windows 写路径、macOS checked 按键与批量回执共用；模块本身无平台依赖，
+/// 平台专用分类函数各自 `cfg` 门控避免死代码告警。
+pub mod delivery_facts;
 pub mod timing;
 #[cfg(windows)]
 pub mod windows_console;
+// macOS 只读屏读底座（批次 B3.1）：pid → tty → 宿主（tmux / iTerm2 /
+// Terminal.app）精确分发；失败/无权限/超时严格 None，绝不伪造屏面结论。
+#[cfg(target_os = "macos")]
+pub mod macos_console;
+#[cfg(target_os = "macos")]
+mod macos_draft;
 
 /// 实机 E2E 专用测试支撑面（M9R–M9R 批次 Task 12 起，`tests/m9r_e2e.rs` 与
 /// C8 `tests/create_e2e.rs` 两个集成测试目标消费）。

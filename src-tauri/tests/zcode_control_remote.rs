@@ -29,6 +29,9 @@ type SharedConn = Arc<Mutex<rusqlite::Connection>>;
 const COOKIE: &str = "mam_device=dev-z1";
 const ZCODE_SESSION: &str = "zcode-B1-0001";
 const SYNTH_URL: &str = "https://zcode.z.ai/remote/v4?sid=synthetic-sid-b1-0001";
+/// C04 起 `session-send` 无条件核对 `expectedHostId`（缺字段即 409 host_changed）；
+/// 夹具 `host_source` 与本常量同源，确保本文件的关注点仍是 ZCode 路由边界。
+const TEST_HOST_ID: &str = "test-host-stable";
 
 fn shared_conn() -> SharedConn {
     let conn = rusqlite::Connection::open_in_memory().expect("open memory db");
@@ -98,6 +101,7 @@ fn zcode_session() -> Session {
         form: ProcessForm::Cli,
         jump_supported: false,
         unread: false,
+        turn_termination: multi_agents_manager_lib::session::TurnTermination::Unknown,
         unread_turned_green_at_ms: None,
         dsh_instance_id: None,
         dsh_subagent: None,
@@ -135,10 +139,20 @@ fn state_with_hidden(
             waiting_count: 0,
         }),
         board_snapshot_source: None,
-        fresh_session_source: Box::new(move || SessionsResponse {
-            total_count: fresh_sessions.len(),
-            sessions: fresh_sessions.clone(),
-            waiting_count: 0,
+        fresh_session_snapshot: Box::new(move |_| {
+            multi_agents_manager_lib::adapter::scan_bus::FreshSnapshot {
+                data: SessionsResponse {
+                    total_count: fresh_sessions.len(),
+                    sessions: fresh_sessions.clone(),
+                    waiting_count: 0,
+                },
+                epoch: 1,
+                degraded: false,
+                scanned_at: std::time::Instant::now(),
+                relay_observations: Vec::new(),
+                window_creations: Default::default(),
+                version: 1,
+            }
         }),
         pairing_counter: Box::new(Vec::new),
         board_hidden_ids: Box::new(move || hidden.clone()),
@@ -147,7 +161,12 @@ fn state_with_hidden(
         unread_mark_read: Arc::new(|_, _, _| ()),
         session_close: Arc::new(|_| Ok(())),
         store: DeviceStore::Owned(conn.clone()),
-        host_source: Box::new(|| serde_json::json!({ "host": { "name": "test-host" } })),
+        host_source: Box::new(|| {
+            serde_json::json!({
+                "host": { "hostId": TEST_HOST_ID, "name": "test-host" }
+            })
+        }),
+        confirm_source: Box::new(|_, _, _| Err("测试桩：未注入严格确认源".to_string())),
         message_source: Box::new(|_, _, _| Err("测试桩：无内容".to_string())),
         path_source: Box::new(|_, _, _| (Vec::new(), false)),
         watcher_tx: tokio::sync::broadcast::channel(64).0,
@@ -171,7 +190,9 @@ fn state_with_hidden(
         resume_spawner: Arc::new(|_: &multi_agents_manager_lib::inject::resume::SpawnSpec| Ok(())),
         create_hub: Arc::new(multi_agents_manager_lib::remote::server::CreateTaskHub::stub()),
         archive_source: Box::new(Vec::new),
-        archive_delete: Arc::new(|_: Option<&str>| 0usize),
+        archive_delete: Arc::new(
+            |_: Option<&multi_agents_manager_lib::database::ArchiveDeleteTarget>| 0usize,
+        ),
         confirm_probe: Arc::new(|_, _, _| true),
         dialog_probe: Arc::new(|_, _| None),
         screen_probe: Arc::new(|_, _| None),
@@ -198,7 +219,15 @@ fn get_req(uri: &str) -> axum::http::Request<axum::body::Body> {
 }
 
 fn send_req(session_id: &str, text: &str) -> axum::http::Request<axum::body::Body> {
-    let body = serde_json::json!({ "sessionId": session_id, "text": text }).to_string();
+    let body = serde_json::json!({
+        "sessionId": session_id,
+        "text": text,
+        "expectedHostId": TEST_HOST_ID,
+        // C04/C-6：通用发送要求工具身份；缺它会先在参数门 400，走不到本用例要验的
+        // ZCode 官方控制短路（409 official_control_required）。
+        "agentType": "zcode",
+    })
+    .to_string();
     axum::http::Request::builder()
         .method("POST")
         .uri("/m/api/v1/session-send")
@@ -288,6 +317,10 @@ async fn send_info_advertises_official_control_without_connected() {
 struct FakeHubBackend {
     workspace: Mutex<Option<String>>,
     busy: AtomicBool,
+    idle_projection: AtomicBool,
+    source_command_id: Mutex<Option<String>>,
+    terminal:
+        Mutex<Option<multi_agents_manager_lib::services::zcode_control::types::ExecutionTerminal>>,
     session_calls: AtomicUsize,
     connect_calls: AtomicUsize,
     /// T8 抢回观察：`disconnect` 被调次数（quiesce 两段语义与 hub 单测同口径）。
@@ -412,6 +445,7 @@ impl HubBackend for FakeHubBackend {
                 workspace_key: workspace,
                 generation: 1,
                 bridge_generation: None,
+                binding_lease: None,
             })
         })
     }
@@ -421,10 +455,11 @@ impl HubBackend for FakeHubBackend {
         target: &'a BoundTarget,
     ) -> futures::future::BoxFuture<'a, ZResult<SessionView>> {
         self.session_calls.fetch_add(1, Ordering::SeqCst);
+        let terminal = self.terminal.lock().unwrap().clone();
         let view = SessionView {
             session_id: target.session_id.clone(),
             generation: target.generation,
-            revision: Some(1),
+            revision: Some(if terminal.is_some() { 2 } else { 1 }),
             ready: true,
             pending: Vec::new(),
             control: if self.busy.load(Ordering::SeqCst) {
@@ -434,9 +469,15 @@ impl HubBackend for FakeHubBackend {
                             multi_agents_manager_lib::services::zcode_control::ActiveWork {
                                 kind: "primaryTurn".into(),
                                 foreground_execution_id: Some("synthetic-running".into()),
-                                source_command_id: None,
+                                source_command_id: self.source_command_id.lock().unwrap().clone(),
                             },
                         ],
+                    },
+                )
+            } else if self.idle_projection.load(Ordering::SeqCst) {
+                Some(
+                    multi_agents_manager_lib::services::zcode_control::ControlView {
+                        active_works: Vec::new(),
                     },
                 )
             } else {
@@ -444,7 +485,9 @@ impl HubBackend for FakeHubBackend {
             },
             selection: None,
             capabilities: CapabilityView::default(),
-            queue: if self.busy.load(Ordering::SeqCst) {
+            queue: if self.busy.load(Ordering::SeqCst)
+                || self.idle_projection.load(Ordering::SeqCst)
+            {
                 QueueView {
                     known: true,
                     paused: Some(false),
@@ -453,7 +496,7 @@ impl HubBackend for FakeHubBackend {
             } else {
                 QueueView::default()
             },
-            execution_terminal: None,
+            execution_terminal: terminal,
             input_routing: None,
         };
         Box::pin(async move { Ok(view) })
@@ -967,6 +1010,132 @@ async fn local_queue_running_host_persists_without_sending() {
     assert!(view["pauseReason"].is_null());
     assert_eq!(backend.execute_calls(), 0);
     assert_eq!(injector.calls(), 0);
+}
+
+#[cfg(feature = "zcode-bridge-evidence")]
+async fn first_enqueue_then_reopen(
+    terminal_result: Option<&str>,
+) -> (usize, Option<String>, String) {
+    let tmp = tempfile::tempdir().unwrap();
+    let db_path = tmp.path().join("queue.sqlite");
+    let conn: SharedConn = Arc::new(Mutex::new(rusqlite::Connection::open(&db_path).unwrap()));
+    {
+        let db = conn.lock().unwrap();
+        multi_agents_manager_lib::database::schema::init(&db).unwrap();
+        multi_agents_manager_lib::database::migration::migrate(&db).unwrap();
+        db.execute(
+            "INSERT OR REPLACE INTO settings(key,value) VALUES('remote.enabled','true')",
+            [],
+        )
+        .unwrap();
+    }
+    seed_device(&conn);
+    let backend = Arc::new(FakeHubBackend::default());
+    backend.busy.store(true, Ordering::SeqCst);
+    *backend.source_command_id.lock().unwrap() = Some("synthetic-A-input".into());
+    *backend.workspace.lock().unwrap() = Some(tmp.path().to_string_lossy().into_owned());
+    let hub = paired_hub_open(&conn, backend.clone()).await;
+    let queue = hub.evidence_install_queue().await;
+    let mut session = zcode_session();
+    session.project_path = tmp.path().to_string_lossy().into_owned();
+    let st = state_with_sessions(&conn, Arc::new(RecordingInjector::default()), vec![session]);
+    st.set_zcode_hub(hub.clone());
+    let app = router(st);
+    let request = axum::http::Request::builder()
+        .method("POST")
+        .uri("/m/api/v1/zcode/local-queue/enqueue")
+        .header("cookie", COOKIE)
+        .header("content-type", "application/json")
+        .body(axum::body::Body::from(
+            serde_json::json!({
+                "requestId":"first-B", "sessionId":ZCODE_SESSION,
+                "draft":{"text":"B","attachments":[]}
+            })
+            .to_string(),
+        ))
+        .unwrap();
+    assert_eq!(
+        app.oneshot(request).await.unwrap().status(),
+        axum::http::StatusCode::OK
+    );
+    assert_eq!(backend.execute_calls(), 0);
+    let predecessor: Option<String> = conn
+        .lock()
+        .unwrap()
+        .query_row(
+            "SELECT previous_turn_active FROM zcode_queue_state WHERE session_id=?1",
+            [ZCODE_SESSION],
+            |row| row.get(0),
+        )
+        .unwrap();
+    drop(queue);
+    drop(hub);
+    drop(conn);
+
+    let reopened: SharedConn = Arc::new(Mutex::new(rusqlite::Connection::open(&db_path).unwrap()));
+    let backend = Arc::new(FakeHubBackend::default());
+    backend.idle_projection.store(true, Ordering::SeqCst);
+    *backend.workspace.lock().unwrap() = Some(tmp.path().to_string_lossy().into_owned());
+    if let Some(result) = terminal_result {
+        *backend.terminal.lock().unwrap() = Some(
+            multi_agents_manager_lib::services::zcode_control::types::ExecutionTerminal {
+                input_id: "synthetic-A-input".into(),
+                result_type: result.into(),
+                revision: 2,
+            },
+        );
+    }
+    let hub = paired_hub_open(&reopened, backend.clone()).await;
+    let mut events = hub.subscribe();
+    let _queue = hub.evidence_start_queue().await;
+    hub.evidence_notify_queue(ZCODE_SESSION);
+    tokio::time::timeout(std::time::Duration::from_secs(3), async {
+        let mut count = 0;
+        while count < 2 {
+            if events.recv().await.unwrap().kind == ControlEventKind::LocalQueue {
+                count += 1;
+            }
+        }
+    })
+    .await
+    .expect("worker 应完成一次队列检查");
+    let state: String = reopened
+        .lock()
+        .unwrap()
+        .query_row(
+            "SELECT state FROM zcode_send_queue WHERE request_id='first-B'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    (backend.execute_calls(), predecessor, state)
+}
+
+#[cfg(feature = "zcode-bridge-evidence")]
+#[tokio::test]
+async fn first_http_enqueue_restart_without_predecessor_terminal_does_not_send() {
+    let (calls, predecessor, state) = first_enqueue_then_reopen(None).await;
+    assert_eq!(calls, 0, "A 无终态时 B 必须留队");
+    assert_eq!(state, "queued");
+    assert!(
+        predecessor
+            .as_deref()
+            .is_some_and(|value| value.contains("synthetic-A-input")),
+        "首次入队必须持久绑定 A"
+    );
+}
+
+#[cfg(feature = "zcode-bridge-evidence")]
+#[tokio::test]
+async fn first_http_enqueue_restart_after_predecessor_success_sends_once() {
+    let (calls, predecessor, _) = first_enqueue_then_reopen(Some("success")).await;
+    assert_eq!(calls, 1, "A 成功后只派发 B 一次");
+    assert!(
+        predecessor
+            .as_deref()
+            .is_some_and(|value| value.contains("synthetic-A-input")),
+        "首次入队必须持久绑定 A"
+    );
 }
 
 #[cfg(feature = "zcode-bridge-evidence")]

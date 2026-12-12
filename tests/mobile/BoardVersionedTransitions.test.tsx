@@ -26,6 +26,7 @@ const card = (id: string, generation = "133000000000000001", status = "processin
   windowCreationKey: generation,
 });
 const snapshot = (version: number, sessions: Session[]) => ({
+  hostId: "board-test-host",
   version,
   sessions,
   totalCount: sessions.length,
@@ -38,6 +39,7 @@ const event = (
   to = "waiting"
 ) => ({
   bootId: "boot-a",
+  hostId: "board-test-host",
   snapshotVersion,
   sessionId: id,
   agentType: "opencode",
@@ -65,6 +67,14 @@ function deferred<T>() {
 }
 let vibrate: ReturnType<typeof vi.fn>;
 
+const hostResponse = () =>
+  Promise.resolve(
+    Response.json({
+      host: { hostId: "board-test-host", name: "test", platform: "windows", version: "1" },
+      enabledTools: ["opencode"],
+      installedTools: ["opencode"],
+    })
+  );
 beforeEach(() => {
   vi.useFakeTimers();
   MockEventSource.reset();
@@ -74,18 +84,7 @@ beforeEach(() => {
   vi.stubGlobal(
     "fetch",
     vi.fn((url: string) =>
-      url === "/m/api/v1/sessions"
-        ? new Promise<Response>(() => {})
-        : Promise.resolve(
-            new Response(
-              JSON.stringify({
-                host: { name: "test", platform: "windows", version: "1" },
-                enabledTools: ["opencode"],
-                installedTools: ["opencode"],
-              }),
-              { status: 200 }
-            )
-          )
+      url === "/m/api/v1/sessions" ? new Promise<Response>(() => {}) : hostResponse()
     )
   );
 });
@@ -104,6 +103,33 @@ async function start(sessions: Session[] = []) {
 }
 
 describe("版本跃迁与新代际待确认", () => {
+  it("换主机清除旧 boot 退休记录和水位，拒绝旧主机抢占新快照", async () => {
+    await start([card("old")]);
+    emit("snapshot", { ...snapshot(50, [card("old-restarted")]), bootId: "boot-b" });
+    expect(screen.getByTestId("card-close-old-restarted")).toBeTruthy();
+    const newHost = "second-host";
+    vi.mocked(fetch).mockImplementation(async (url) => {
+      if (String(url).endsWith("/host"))
+        return Response.json({
+          host: { hostId: newHost, name: "second", platform: "windows", version: "1" },
+          enabledTools: ["opencode"],
+          installedTools: ["opencode"],
+        });
+      throw new Error("unexpected fetch: " + String(url));
+    });
+    emit("snapshot", { ...snapshot(1, [card("new")]), hostId: newHost, bootId: "boot-a" });
+    await advance(0);
+    await advance(0);
+    expect(screen.getByTestId("card-close-new")).toBeTruthy();
+    expect(screen.queryByTestId("card-close-old-restarted")).toBeNull();
+    emit("snapshot", { ...snapshot(99, [card("stale")]), bootId: "boot-b" });
+    await advance(0);
+    expect(screen.queryByTestId("card-close-stale")).toBeNull();
+    expect(screen.getByTestId("card-close-new")).toBeTruthy();
+    emit("transition", { ...event("new", 2), hostId: newHost });
+    expect(vibrate).toHaveBeenCalledTimes(1);
+  });
+
   it("首帧后丢弃不高于首帧的跃迁，同一新版本不同卡均生效", async () => {
     await start([card("a"), card("b")]);
     emit("transition", event("a", 9));
@@ -183,9 +209,7 @@ describe("版本跃迁与新代际待确认", () => {
     const get = deferred<Response>();
     const fetchMock = vi.mocked(fetch);
     fetchMock.mockImplementation((url) =>
-      String(url).includes("/m/api/v1/sessions")
-        ? get.promise
-        : Promise.resolve(new Response("{}", { status: 404 }))
+      String(url).includes("/m/api/v1/sessions") ? get.promise : hostResponse()
     );
     await start([card("a"), card("b")]);
     emit("transition", event("a", 11));
@@ -220,9 +244,7 @@ describe("版本跃迁与新代际待确认", () => {
   it("同版本 GET 状态与后到跃迁目标不符时不提醒", async () => {
     const get = deferred<Response>();
     vi.mocked(fetch).mockImplementation((url) =>
-      String(url).includes("/m/api/v1/sessions")
-        ? get.promise
-        : Promise.resolve(new Response("{}", { status: 404 }))
+      String(url).includes("/m/api/v1/sessions") ? get.promise : hostResponse()
     );
     await start([card("a"), card("b")]);
     emit("transition", event("a", 11));
@@ -243,7 +265,11 @@ describe("版本跃迁与新代际待确认", () => {
     const hide = deferred<Response>();
     const session = { ...card("archive"), form: "app" as const };
     vi.mocked(fetch).mockImplementation((url) =>
-      String(url).includes("/session-hide") ? hide.promise : new Promise<Response>(() => {})
+      String(url).includes("/host")
+        ? hostResponse()
+        : String(url).includes("/session-hide")
+          ? hide.promise
+          : new Promise<Response>(() => {})
     );
     const confirm = vi.spyOn(window, "confirm").mockReturnValue(true);
     try {
@@ -300,9 +326,7 @@ describe("版本跃迁与新代际待确认", () => {
   it("同版 GET 未包含目标后，更高版本事件淘汰旧 pending", async () => {
     const get = deferred<Response>();
     vi.mocked(fetch).mockImplementation((url) =>
-      String(url).includes("/m/api/v1/sessions")
-        ? get.promise
-        : Promise.resolve(new Response("{}", { status: 404 }))
+      String(url).includes("/m/api/v1/sessions") ? get.promise : hostResponse()
     );
     await start();
     emit("transition", event("a", 11));
@@ -328,7 +352,7 @@ describe("版本跃迁与新代际待确认", () => {
         ? hide.promise
         : String(url).includes("/sessions")
           ? get.promise
-          : Promise.resolve(new Response("{}", { status: 404 }))
+          : hostResponse()
     );
     const confirm = vi.spyOn(window, "confirm").mockReturnValue(true);
     try {
@@ -367,7 +391,7 @@ describe("版本跃迁与新代际待确认", () => {
         ? hide.promise
         : String(url).includes("/sessions")
           ? get.promise
-          : Promise.resolve(new Response("{}", { status: 404 }))
+          : hostResponse()
     );
     const confirm = vi.spyOn(window, "confirm").mockReturnValue(true);
     try {
@@ -397,9 +421,7 @@ describe("版本跃迁与新代际待确认", () => {
     const get = deferred<Response>();
     const fetchMock = vi.mocked(fetch);
     fetchMock.mockImplementation((url) =>
-      String(url).includes("/sessions")
-        ? get.promise
-        : Promise.resolve(new Response("{}", { status: 404 }))
+      String(url).includes("/sessions") ? get.promise : hostResponse()
     );
     await start([card("a")]);
     await advance(30_000);
@@ -423,9 +445,7 @@ describe("版本跃迁与新代际待确认", () => {
     const get = deferred<Response>();
     const fetchMock = vi.mocked(fetch);
     fetchMock.mockImplementation((url) =>
-      String(url).includes("/sessions")
-        ? get.promise
-        : Promise.resolve(new Response("{}", { status: 404 }))
+      String(url).includes("/sessions") ? get.promise : hostResponse()
     );
     await start([card("a")]);
     await advance(30_000);
@@ -457,9 +477,7 @@ describe("版本跃迁与新代际待确认", () => {
   it("GET 切到新 boot 后旧物理 SSE 的迟到首帧不能回切", async () => {
     const get = deferred<Response>();
     vi.mocked(fetch).mockImplementation((url) =>
-      String(url).includes("/sessions")
-        ? get.promise
-        : Promise.resolve(new Response("{}", { status: 404 }))
+      String(url).includes("/sessions") ? get.promise : hostResponse()
     );
     await start([card("old")]);
     const old = MockEventSource.latest();
@@ -487,7 +505,7 @@ describe("版本跃迁与新代际待确认", () => {
         ? hide.promise
         : String(url).includes("/sessions")
           ? get.promise
-          : Promise.resolve(new Response("{}", { status: 404 }))
+          : hostResponse()
     );
     const confirm = vi.spyOn(window, "confirm").mockReturnValue(true);
     try {
@@ -529,7 +547,7 @@ describe("版本跃迁与新代际待确认", () => {
     });
     const fetchMock = vi.mocked(fetch);
     fetchMock.mockImplementation((url) =>
-      String(url).includes("/sessions") ? get : Promise.resolve(new Response("{}", { status: 404 }))
+      String(url).includes("/sessions") ? get : hostResponse()
     );
     const oldUnpaired = vi.fn();
     const newUnpaired = vi.fn();
@@ -589,7 +607,7 @@ describe("版本跃迁与新代际待确认", () => {
   it("同版本旧 GET 晚于 SSE 快照时不回滚原生投影", async () => {
     const get = deferred<Response>();
     vi.mocked(fetch).mockImplementation((url) =>
-      String(url).includes("/sessions") ? get.promise : Promise.resolve(new Response("{}"))
+      String(url).includes("/sessions") ? get.promise : hostResponse()
     );
     await start([{ ...card("a"), lastMessage: "旧投影" }]);
     await advance(30_000);
@@ -619,7 +637,7 @@ describe("版本跃迁与新代际待确认", () => {
         ? hide.promise
         : String(url).includes("/sessions")
           ? get.promise
-          : Promise.resolve(new Response("{}"))
+          : hostResponse()
     );
     const confirm = vi.spyOn(window, "confirm").mockReturnValue(true);
     try {
@@ -643,7 +661,7 @@ describe("版本跃迁与新代际待确认", () => {
     const fetchMock = vi.mocked(fetch);
     let calls = 0;
     fetchMock.mockImplementation((url) => {
-      if (!String(url).includes("/sessions")) return Promise.resolve(new Response("{}"));
+      if (!String(url).includes("/sessions")) return hostResponse();
       calls++;
       return calls === 1
         ? oldGet.promise

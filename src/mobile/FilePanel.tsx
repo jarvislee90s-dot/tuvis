@@ -41,10 +41,13 @@ export function ChannelBwNote({
   channel,
   testId,
   className = "",
+  reading = false,
 }: {
   channel: ChannelInfo | null;
   testId: string;
   className?: string;
+  /** 阅读作用域内（文件面板）随内容字号 R 缩放；附件区等外围提示保持固定 11px。 */
+  reading?: boolean;
 }) {
   if (!channel?.limited) return null;
   // 速率要能算出有意义的耗时：非有限正数（0 / NaN / Infinity）一律不渲染横幅
@@ -55,7 +58,9 @@ export function ChannelBwNote({
   return (
     <div
       data-testid={testId}
-      className={`rounded-lg bg-[var(--cbg)] px-2 py-1.5 text-[11px] leading-4 text-[var(--mut)] ${className}`}
+      className={`rounded-lg bg-[var(--cbg)] px-2 py-1.5 ${
+        reading ? "text-[length:var(--read-meta,12px)]" : "bw-note-peripheral"
+      } leading-4 text-[var(--mut)] ${className}`}
     >
       {i18n.t("mobile.file.bwNote", {
         down: channel.estMbpsDown,
@@ -504,7 +509,7 @@ export default function FilePanel({
             局域网直连与拉取失败都不渲染——升级指引不占通道卡片位（§C4 4 卡不变），
             只在用户真会遇到大文件传输时就地告知。判据/文案/有限正数守卫见
             ChannelBwNote（附件区复用同一份，评审 I-2） */}
-        <ChannelBwNote channel={channel} testId="panel-bw-note" className="mt-3" />
+        <ChannelBwNote channel={channel} testId="panel-bw-note" className="mt-3" reading />
       </div>
     </section>
   );

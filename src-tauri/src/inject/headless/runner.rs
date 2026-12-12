@@ -1574,7 +1574,9 @@ mod tests {
                 "--ignored",
                 "--nocapture",
             ])
-            .timeout_ms(5_000)
+            // 子进程也是完整测试二进制；全套并行时冷启动可超过 5s。延长 watchdog
+            // 只扩大启动预算，不改变 kill 后缓冲必须保留的被测语义。
+            .timeout_ms(20_000)
             .sem(GlobalSem::new(4));
         let out = r.run().await;
         assert!(matches!(out.stage, Some(Stage::Timeout)), "{out:?}");
@@ -1585,13 +1587,13 @@ mod tests {
         );
     }
 
-    /// 上面 kill 缓冲缝测的**子进程桩**：打印标记行 + JSON 后挂 30s（逼 watchdog kill）。
+    /// 上面 kill 缓冲缝测的**子进程桩**：打印标记行 + JSON 后挂 60s（逼 watchdog kill）。
     /// `#[ignore]` = 正常套件不跑；只由缝测以 `--ignored --exact` 拉起。
     #[test]
     #[ignore]
     fn stdout_helper_prints_then_hangs() {
         println!("MAW-KILL-BUFFER-MARKER");
         println!("{{\"sessionId\":\"s-kill-buffer\",\"response\":\"late\"}}");
-        std::thread::sleep(std::time::Duration::from_secs(30));
+        std::thread::sleep(std::time::Duration::from_secs(60));
     }
 }

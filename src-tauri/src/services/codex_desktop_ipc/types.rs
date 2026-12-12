@@ -147,6 +147,167 @@ impl AttemptAdmission {
     }
 }
 
+/// 自动接力单次派发的首写边界：writer 的首次 poll 证据与 RPC waiter 生命周期
+/// 解耦。RPC 软超时 / 调用方 future 被丢弃只结束 ACK 等待；首写是否发生仍由
+/// writer 在这张边界上裁决，router 据此决定「零写回队」还是保守 Unknown。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum RelayWriteState {
+    Undecided,
+    /// 确证零字节写出（禁止再取首写资格）。
+    NotSent(String),
+    /// 已有字节写出（或不可证零写）：此后只能按可能已送达处理。
+    PossiblyWritten,
+}
+
+pub(crate) struct RelayWriteBoundary {
+    state: std::sync::Mutex<RelayWriteState>,
+    cancelled: std::sync::atomic::AtomicBool,
+    notify: tokio::sync::Notify,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RelaySealOutcome {
+    NotSent,
+    PossiblyWritten,
+    Undecided,
+}
+
+impl RelayWriteBoundary {
+    pub(crate) fn new() -> std::sync::Arc<Self> {
+        std::sync::Arc::new(Self {
+            state: std::sync::Mutex::new(RelayWriteState::Undecided),
+            cancelled: std::sync::atomic::AtomicBool::new(false),
+            notify: tokio::sync::Notify::new(),
+        })
+    }
+
+    fn set(&self, state: RelayWriteState) {
+        let mut current = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        // 第一次裁决生效：已写出绝不能被后来的零写证据降级。
+        if matches!(*current, RelayWriteState::Undecided) {
+            *current = state;
+            drop(current);
+            self.notify.notify_waiters();
+        }
+    }
+
+    /// writer 在**任何真实字节写出前**的放弃点（资格拒绝/截止/断链/取消）。
+    pub(crate) fn seal_not_sent(&self, reason: &str) {
+        self.set(RelayWriteState::NotSent(reason.to_owned()));
+    }
+
+    /// writer 已取得首写或无法再证明零写。
+    pub(crate) fn mark_possibly_written(&self) {
+        self.set(RelayWriteState::PossiblyWritten);
+    }
+
+    /// router 收尾到期：请求 writer 在下一次 poll 前放弃首写。
+    pub(crate) fn cancel(&self) {
+        self.cancelled
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        self.notify.notify_waiters();
+    }
+
+    pub(crate) fn is_cancelled(&self) -> bool {
+        self.cancelled.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// 等待取消信号（粘性：已取消立即就绪，不再挂起）。
+    pub(crate) async fn cancelled_notified(&self) {
+        loop {
+            let wait = self.notify.notified();
+            tokio::pin!(wait);
+            wait.as_mut().enable();
+            if self.is_cancelled() {
+                return;
+            }
+            wait.await;
+        }
+    }
+
+    pub(crate) fn outcome(&self) -> RelaySealOutcome {
+        match &*self.state.lock().unwrap_or_else(|e| e.into_inner()) {
+            RelayWriteState::Undecided => RelaySealOutcome::Undecided,
+            RelayWriteState::NotSent(_) => RelaySealOutcome::NotSent,
+            RelayWriteState::PossiblyWritten => RelaySealOutcome::PossiblyWritten,
+        }
+    }
+
+    pub(crate) fn not_sent_reason(&self) -> Option<String> {
+        match &*self.state.lock().unwrap_or_else(|e| e.into_inner()) {
+            RelayWriteState::NotSent(reason) => Some(reason.clone()),
+            _ => None,
+        }
+    }
+
+    /// 等待首写裁决，调用方必须提供有限截止时间。
+    pub(crate) async fn wait_sealed(&self, deadline: tokio::time::Instant) -> RelaySealOutcome {
+        loop {
+            let outcome = self.outcome();
+            if outcome != RelaySealOutcome::Undecided {
+                return outcome;
+            }
+            let wait = self.notify.notified();
+            tokio::pin!(wait);
+            wait.as_mut().enable();
+            // 注册后再复核，避免裁决发生在检查与挂起之间。
+            if self.outcome() != RelaySealOutcome::Undecided {
+                return self.outcome();
+            }
+            if tokio::time::Instant::now() >= deadline {
+                return self.outcome();
+            }
+            let _ = tokio::time::timeout_at(deadline, wait).await;
+        }
+    }
+}
+
+/// C03：构帧前请求 future 被丢弃时写入首写边界的零写原因码。帧尚未交给 writer
+/// 队列 → 结构上可证零字节写出；外层 wrap 到期/调用方取消不得把它误落为 Unknown。
+pub(crate) const PRE_FRAME_ZERO_WRITE_REASON: &str = "pre_frame_zero_write";
+
+/// C03：构帧前零写守卫。持有一条尚未交给 writer 的首写边界；若请求 future 在
+/// **任何 await 点**被丢弃（外层 wrap 到期、调用方取消），`Drop` 把「零字节可证」
+/// 封存到边界上——外层即按明确零写收尾（回队/终态），而不是退化为 Unknown。
+///
+/// 交棒纪律：帧一旦进入 writer 队列（`FrameCmd` 已生成并入队）必须立即
+/// [`Self::disarm`]；此后由 `FrameCmd` 的 Drop / writer 首写裁决负责，守卫不得
+/// 再替 writer 声称零写（否则会把已写出的帧误判为可重发）。
+pub(crate) struct PreFrameZeroWriteGuard {
+    boundary: Option<std::sync::Arc<RelayWriteBoundary>>,
+    armed: bool,
+    reason: &'static str,
+}
+
+impl PreFrameZeroWriteGuard {
+    pub(crate) fn new(
+        boundary: Option<std::sync::Arc<RelayWriteBoundary>>,
+        reason: &'static str,
+    ) -> Self {
+        Self {
+            boundary,
+            armed: true,
+            reason,
+        }
+    }
+
+    /// 帧已交给 writer 队列（或调用方已显式封存）：此后 Drop 不再发言。
+    pub(crate) fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for PreFrameZeroWriteGuard {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        if let Some(boundary) = self.boundary.as_deref() {
+            boundary.seal_not_sent(self.reason);
+        }
+    }
+}
+
 /// Task7：私有 Frame 写出伴随（crate 内可见、可 Clone）——租约 keepalive 钩子
 /// 与调度准入标记成组传递（adapter 私有 start-turn/dispatch → connection crate
 /// 内 `request_with_admission`）。不进 public 协议面：`RpcRequest` 字段与 public
@@ -157,6 +318,11 @@ pub(crate) struct FrameWriteContext {
     pub(crate) interaction_hook: Option<InteractionRecheck>,
     /// 本帧的调度准入标记；`None` = 无优先调度伴随（普通读 RPC/假体路径）。
     pub(crate) admission: Option<std::sync::Arc<AttemptAdmission>>,
+    /// 自动接力专用首写事务；其他路径不设置。
+    pub(crate) auto_relay_write_plan:
+        Option<crate::services::codex_control::router::AutoRelayWritePlan>,
+    /// 自动接力本次派发的独立首写证据（RPC waiter 生命周期之外）。
+    pub(crate) relay_write_boundary: Option<std::sync::Arc<RelayWriteBoundary>>,
     pub(crate) first_write_deadline: Option<tokio::time::Instant>,
 }
 
@@ -386,6 +552,14 @@ pub struct CodexQueueView {
         rename = "queuePauseReason"
     )]
     pub queue_pause_reason: Option<String>,
+    /// 用户当前核对的最早暂停的稳定身份（现有 pause_token）。恢复请求必须原样
+    /// 回传；老库 NULL 行/旧载荷缺省 = None，前端不得猜测清除任意暂停。
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        rename = "queuePauseToken"
+    )]
+    pub queue_pause_token: Option<String>,
     /// 所有暂停行都可在绑定回合到达终态后自动解除。
     #[serde(default)]
     pub stop_pause_auto_resumes: bool,
@@ -766,6 +940,23 @@ pub enum ContentState {
     Unsupported,
 }
 
+/// UI-A：canonical `commandExecution` 的安全结构化投影。只含命令、工作目录、
+/// 聚合输出、item 原始状态与退出码；不携带 processId/source/原始 action 等内部字段。
+/// `status` 不映射 Turn 成功；`durationMs` 语义未验，刻意不投影。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProjectedCommandExecution {
+    pub command: Option<String>,
+    pub cwd: Option<String>,
+    pub output: Option<String>,
+    pub status: Option<String>,
+    pub exit_code: Option<i64>,
+    /// 任一文本字段发生敏感赋值脱敏即为 true（不说明脱敏原文）。
+    pub redacted: bool,
+    /// 任一文本字段超过服务端上限即为 true；正文已有显式截断标记。
+    pub truncated: bool,
+}
+
 /// 投影消息（正文条目）。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -778,6 +969,23 @@ pub struct ProjectedMessage {
     /// 稳定回合身份；旧载荷缺省 → None（不参与消息去重/投递判定）。
     #[serde(default)]
     pub turn_id: Option<String>,
+    /// **兼容扩展（T15）**：Desktop canonical Turn 实体的原始 `status` 标量
+    /// （已知枚举：`inProgress` / `completed` / `failed` / `interrupted` /
+    /// `cancelled`）。只在该 Turn 于 canonical 引用链上**无歧义**时下发：
+    /// 缺 status、同 turnId 多副本缺状态或状态冲突 → None（不猜）。
+    ///
+    /// **不是生命周期承诺**：本字段不表示"成功/终态"，消费方必须自行白名单；
+    /// 未知值原样透出，绝不映射为 completed。旧载荷缺字段 → None（兼容）。
+    /// 超长畸形状态不原样下发：投影前按 `bounded_id` 纪律换成 `sha256:<hex>`
+    /// 稳定摘要（常规短值原样保留），避免单条元数据击穿尾窗/历史页预算。
+    /// 本字段**不参与**内容指纹与历史页 token（`mirror::fingerprint_message`）——
+    /// 回合从 inProgress 转终态不得使已翻出的历史页失效；客户端缓存页可能因此
+    /// 保留旧状态（T16 消费时必须定义新鲜度规则）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn_status: Option<String>,
+    /// UI-A：`commandExecution` 的结构化安全内容；其它 item/旧载荷为 None。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub command_execution: Option<ProjectedCommandExecution>,
     /// 结构化附件（每消息 ≤128；省略见 `omitted_artifact_count`）。
     #[serde(default)]
     pub artifacts: Vec<ProjectedArtifact>,
@@ -933,6 +1141,14 @@ pub struct PendingView {
     #[serde(rename = "permissionSummary")]
     pub permission_summary: Option<String>,
     pub questions: Vec<QuestionView>,
+    /// UI-A：pending 请求 params 自带的稳定归属；缺失/空串 = None，不从 requestKey 猜。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub item_id: Option<String>,
+    /// 与该 turnId 同源且无歧义的原始 Turn 状态；未知/冲突为 None。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn_status: Option<String>,
 }
 
 /// 结构化问题（Plan blocking input）。`is_secret` 的回答不入审计/日志/错误文本。
@@ -1275,6 +1491,7 @@ mod tests {
             can_interrupt: false,
             queue_paused: false,
             queue_pause_reason: None,
+            queue_pause_token: None,
             stop_pause_auto_resumes: false,
         };
         let v = serde_json::to_value(&view).unwrap();

@@ -106,6 +106,11 @@ impl Projection {
         &self.target
     }
 
+    /// 宿主原始未决交互数组是否明确为空。
+    pub(crate) fn host_pending_is_empty(&self) -> bool {
+        self.book.host_pending_is_empty()
+    }
+
     /// 是否新鲜（收到快照且此后无缺口）。
     pub fn is_ready(&self) -> bool {
         self.ready
@@ -234,7 +239,9 @@ impl Projection {
                     return Err(ZcodeError::of(codes::NOT_READY));
                 }
                 let prior_revision = self.revision;
-                self.execution_terminal = None;
+                // 整帧应用到副本，后续补丁无效时不得泄漏先前部分观察。
+                let mut staged = self.clone();
+                staged.execution_terminal = None;
                 let mut terminals = Vec::new();
                 for delta in deltas {
                     if let Some(row) = delta
@@ -265,28 +272,33 @@ impl Projection {
                         continue;
                     }
                     let Some(patch) = record.get("patch") else {
-                        continue;
+                        self.mark_unready();
+                        return Err(unsupported());
                     };
                     if !patch.is_object() {
                         self.mark_unready();
                         return Err(unsupported());
                     }
-                    self.apply_patch(patch)?;
+                    if let Err(error) = staged.apply_patch(patch) {
+                        self.mark_unready();
+                        return Err(error);
+                    }
                 }
                 if terminals.len() == 1
-                    && self
+                    && staged
                         .revision
                         .is_some_and(|r| prior_revision.is_some_and(|old| r > old))
                 {
                     let (input_id, result_type) = terminals.remove(0);
-                    self.execution_terminal = Some(super::types::ExecutionTerminal {
+                    staged.execution_terminal = Some(super::types::ExecutionTerminal {
                         input_id,
                         result_type,
-                        revision: self.revision.unwrap(),
+                        revision: staged.revision.unwrap(),
                     });
                 }
-                self.last_to_seq = Some(to_seq);
-                self.applied_frames = self.applied_frames.saturating_add(1);
+                staged.last_to_seq = Some(to_seq);
+                staged.applied_frames = staged.applied_frames.saturating_add(1);
+                *self = staged;
                 Ok(())
             }
             _ => {
@@ -389,6 +401,19 @@ impl Projection {
 /// - `availability` 位于状态根，不在这里解析（调用方用 [`parse_queue_availability`]
 ///   补齐）；本函数产出的 `availability` 恒为默认（未知/全关）。
 fn parse_queue(value: &Value) -> QueueView {
+    // C01（review Major 3）：`value` 存在但不可用 ≠ 宿主从未宣告队列。
+    //
+    // - 宿主**没有** `queue` 键（`apply_snapshot` 走 `unwrap_or_default`）→ 真正的
+    //   「未宣告」：旧宿主语义，普通发送按其既有契约继续（37 个既有正例）。
+    // - 宿主**给了** `queue` 键，但形状坏（非对象 / 缺 `items` / 缺 `autoDrain`）
+    //   → 这是「宣告了却给出不可用载荷」，与丢条同级：必须按不可核对处理。
+    //   旧实现在这里也返回 `default()`，于是 `known=false` 与「从未宣告」混为一体。
+    if !value.is_object() {
+        return QueueView {
+            unparsed_items: 1,
+            ..QueueView::default()
+        };
+    }
     let Some(object) = value.as_object() else {
         return QueueView::default();
     };
@@ -396,7 +421,11 @@ fn parse_queue(value: &Value) -> QueueView {
         object.get("items").and_then(Value::as_array),
         object.get("autoDrain").and_then(Value::as_bool),
     ) else {
-        return QueueView::default();
+        // 形状坏：同样计 1 条不可解析（`unparsed_items > 0` 让写侧拒绝）。
+        return QueueView {
+            unparsed_items: 1,
+            ..QueueView::default()
+        };
     };
     // 官方暂停是容器级状态：`autoDrain=false` 时即使 `items` 已空也保留暂停事实
     // （R0 §3：`{…queue, autoDrain:!1, pauseReason:"stopped"|"error"}`）。
@@ -406,8 +435,12 @@ fn parse_queue(value: &Value) -> QueueView {
         .filter(|reason| matches!(*reason, "stopped" | "manual" | "error"))
         .map(str::to_owned);
     let mut queue_items = Vec::with_capacity(items.len());
+    // R04：丢条计数。任何一条不能完整解析，本份队列的 `inputId` 序列就不是官方
+    // 完整有序队列——展示面照旧只渲染能解析的条目，但写侧必须靠这个数拒绝。
+    let mut unparsed_items = 0usize;
     for item in items {
         let Some(record) = item.as_object() else {
+            unparsed_items += 1;
             continue;
         };
         let Some(input_id) = record
@@ -415,9 +448,11 @@ fn parse_queue(value: &Value) -> QueueView {
             .and_then(Value::as_str)
             .filter(|text| !text.is_empty())
         else {
+            unparsed_items += 1;
             continue;
         };
         let Some(text) = record.get("text").and_then(Value::as_str) else {
+            unparsed_items += 1;
             continue;
         };
         let position = record
@@ -459,6 +494,9 @@ fn parse_queue(value: &Value) -> QueueView {
         });
     }
     QueueView {
+        // R04：丢条数照实上报；> 0 时写侧必须拒绝（`decision_grade`）。
+        // 已解析条目仍下发供展示——前端不得因此把整份队列显示成空。
+        unparsed_items,
         known: true,
         paused: Some(!auto_drain),
         pause_reason,
@@ -611,6 +649,7 @@ mod tests {
             workspace_key: "/tmp/synthetic-workspace".to_owned(),
             generation,
             bridge_generation: None,
+            binding_lease: None,
         }
     }
 
@@ -708,6 +747,63 @@ mod tests {
         // 拒收不污染既有有效视图。
         assert!(projection.view().ready);
         assert_eq!(projection.view().revision, Some(4));
+    }
+
+    #[test]
+    fn c01_state_updated_without_patch_invalidates_ready_projection() {
+        let mut projection = Projection::new(target(1));
+        projection.activate(SUB);
+        projection
+            .apply(1, snapshot_frame(SUB, base_snapshot(), 0, 1))
+            .unwrap();
+        assert!(projection.view().ready, "有效快照必须先建立投影");
+        let frame = json!({
+            "topic": format!("conversation/{SESSION}"), "subscriptionId": SUB,
+            "fromSeq": 1, "toSeq": 2,
+            "payload": {"kind": "deltas", "deltas": [{"op": "state.updated"}]}
+        });
+        let result = projection.apply(1, frame);
+        assert!(result.is_err(), "缺失 patch 不能被当作有效增量：{result:?}");
+        assert!(!projection.view().ready, "缺失 patch 必须作废旧投影");
+    }
+
+    #[test]
+    fn c01_mixed_delta_with_missing_patch_preserves_host_pending_atomically() {
+        let mut projection = Projection::new(target(1));
+        projection.activate(SUB);
+        projection
+            .apply(1, snapshot_frame(SUB, base_snapshot(), 0, 1))
+            .unwrap();
+        let before_revision = projection.book.host_pending_revision();
+        let before_watermark = projection.last_to_seq;
+        assert!(projection.book.host_has_pending("pi-synthetic-1001"));
+        let frame = json!({
+            "topic": format!("conversation/{SESSION}"), "subscriptionId": SUB,
+            "fromSeq": 1, "toSeq": 2,
+            "payload": {"kind": "deltas", "deltas": [
+                {"op": "state.updated", "patch": {"pendingInteractions": [], "revision": 5}},
+                {"op": "state.updated"}
+            ]}
+        });
+        let result = projection.apply(1, frame);
+        assert!(
+            result
+                .as_ref()
+                .is_err_and(|e| e.is(codes::UNSUPPORTED_PROTOCOL)),
+            "缺 patch 必须报协议错误：{result:?}"
+        );
+        assert!(!projection.view().ready);
+        assert!(
+            projection.book.host_has_pending("pi-synthetic-1001"),
+            "失败帧不能伪造宿主撤卡"
+        );
+        assert_eq!(projection.book.host_pending_revision(), before_revision);
+        assert_eq!(projection.last_to_seq, before_watermark);
+        projection
+            .apply(1, snapshot_frame(SUB, base_snapshot(), 0, 3))
+            .expect("新快照应恢复");
+        assert!(projection.view().ready);
+        assert!(projection.book.host_has_pending("pi-synthetic-1001"));
     }
 
     #[test]
@@ -1265,6 +1361,84 @@ mod tests {
         let queue = projection.view().queue;
         assert!(!queue.known, "缺 autoDrain 的坏形状必须按未宣告处理");
         assert_eq!(queue.paused, None, "不得把未知暂停猜成未暂停");
+    }
+
+    /// **C01 / R04-A1**：官方 `items` 里混入无法解析的条目时，投影**仍可展示**
+    /// 已解析条目，但必须记为「不完整」——不得让残缺列表冒充「完整有序队列」
+    /// 进入写侧 CAS。
+    ///
+    /// 反例（修复前）：`parse_queue` 对坏条目 `continue`，最后照旧 `known: true`
+    /// 且少了几条 `items`；`PriorityQueueExpectation::capture` 把残缺 ID 列表记为
+    /// 期望值，`matches` 拿同一份残缺投影再比就能通过。
+    #[test]
+    fn c01_incomplete_official_queue_is_not_decision_grade() {
+        // 三条里中间一条缺 `queueItemId`：可展示条目 = 2，丢条 = 1。
+        let queue = super::parse_queue(&json!({
+            "items": [
+                queue_item("queue_a", "first", 0),
+                {"text": "no identity", "kind": "sendText"},
+                queue_item("queue_c", "third", 2),
+            ],
+            "autoDrain": true
+        }));
+        assert!(queue.known, "宿主宣告了 queue → 展示面仍按已知处理");
+        assert_eq!(queue.items.len(), 2, "可展示条目只含能解析的两条");
+        assert_eq!(queue.unparsed_items, 1, "必须记录丢了几条，不能静默跳过");
+        assert!(
+            !queue.decision_grade(),
+            "有未解析条目的队列不得作为写入决策依据"
+        );
+
+        // 反向：三条全部可解析 → 完整，可用于写入决策。
+        let complete = super::parse_queue(&json!({
+            "items": [
+                queue_item("queue_a", "first", 0),
+                queue_item("queue_b", "second", 1),
+                queue_item("queue_c", "third", 2),
+            ],
+            "autoDrain": true
+        }));
+        assert_eq!(complete.unparsed_items, 0, "全部可解析 = 完整");
+        assert!(complete.decision_grade(), "完整队列可用于写入决策");
+
+        // 缺 `text` 同样算丢条（正文是必需字段）。
+        let missing_text = super::parse_queue(&json!({
+            "items": [
+                queue_item("queue_a", "first", 0),
+                {"queueItemId": "queue_b", "kind": "sendText"},
+            ],
+            "autoDrain": true
+        }));
+        assert_eq!(missing_text.unparsed_items, 1, "缺 text 也算未解析条目");
+        assert!(!missing_text.decision_grade());
+
+        // 非对象条目同样算丢条。
+        let not_object = super::parse_queue(&json!({
+            "items": ["not-an-object", queue_item("queue_a", "first", 0)],
+            "autoDrain": true
+        }));
+        assert_eq!(not_object.unparsed_items, 1, "非对象条目也算未解析");
+        assert!(!not_object.decision_grade());
+
+        // 重复 `queueItemId`：条数没丢，但身份不唯一 → 同样不是决策级。
+        let duplicated = super::parse_queue(&json!({
+            "items": [
+                queue_item("queue_same", "first", 0),
+                queue_item("queue_same", "second", 1),
+            ],
+            "autoDrain": true
+        }));
+        assert_eq!(duplicated.unparsed_items, 0, "两条都解析成功");
+        assert!(
+            !duplicated.decision_grade(),
+            "重复 ID 无法唯一标定两项，不得作为写入决策依据"
+        );
+
+        // 未知队列永远不是决策级（未知 ≠ 空）。
+        assert!(
+            !super::QueueView::default().decision_grade(),
+            "未知队列不得作为写入决策依据"
+        );
     }
 
     #[test]

@@ -64,6 +64,27 @@
 //! 其余事件（无 tool_name / 无 message）正文与 T8 前**逐字节一致**（读取侧 serde
 //! default 兼容 bash 兜底脚本形态——bash 解析嵌套 tool_input 不可靠，问题通道不
 //! 承载，见 hooks.rs HOOK_SCRIPT 注释）。
+//!
+//! # B4 收口（2026-12-06，用户授权保留 Clear 事件，不新增 Hook 类型/令牌/通道）
+//!
+//! **竞态**：事件文件 `<sid>.json` 每会话覆盖写。旧问卷的清除族事件（如
+//! `PostToolUse`）与新问卷的 Mark 事件（同 tool_input 内容）若落在同一扫描间隔，
+//! 后者覆盖前者 → 读取侧只见最新 Mark，`question_wait_marks.instance_id` 保留旧
+//! ID，旧 anchor 仍可能投给同内容的新实例。
+//!
+//! **处置（方案 B：独立 clear spool）**：helper 写事件时，若事件属于**清除族**
+//! （[`is_clear_family`]，与读取侧 adapter 的 Clear 动作事件集同口径），在同目录
+//! 落一个独立小文件 `<sid>.clear.<ts>.<pid>.<seq>.json`（内容即该清除事件的正文）。
+//! 主事件文件仍按原语义覆盖写（Mark 兼容不变）。读取侧 `read_hook_events_from`
+//! 先按 session 消费所有 clear spool（删 `question_wait_marks` 行），再消费主
+//! 事件（Mark 生成新 instance_id）——同一扫描间隔内 clear→mark 严格按序，旧
+//! anchor 在端点锁内被拒（instance_id 校验，已有逻辑无需改端点）。
+//!
+//! **不丢失、不无限增长**：clear spool 独立文件不互相覆盖（ts+pid+单调 seq 后缀
+//! 唯一），消费后即删；读取侧按 30s TTL 过滤，且带**数量上限**（[`CLEAR_SPOOL_MAX_PER_SESSION`]）
+//! 与**总扫描上限**（[`CLEAR_SPOOL_MAX_TOTAL`]）——超限只保留最新，旧的无主 spool
+//! 由「超 TTL / 超上限被裁剪」两道闸回收，绝不无限增长。文件写入同目录临时文件+
+//! rename 原子完成，文件名 sid 白名单防注入，并发 helper（不同 pid）互不踩。
 
 use serde_json::json;
 
@@ -336,6 +357,12 @@ pub fn write_event_file(
     ts: i64,
 ) -> std::io::Result<()> {
     std::fs::create_dir_all(events_dir)?;
+    // B4 收口：清除族事件额外落独立 spool（不覆盖、消费后删）。这是「保留 Clear」
+    // 的载体——主事件文件仍按原语义覆盖写（Mark 兼容不变）。spool 写失败不阻断
+    // 主事件文件（红线 1：错误路径静默，且旧路径行为零回归）。
+    if is_clear_family(&parsed.event_name) {
+        let _ = write_clear_spool(events_dir, parsed, ts);
+    }
     let effective = with_carried_question_fields(events_dir, parsed, ts);
     let body = event_body(&effective, ts);
     // sid+pid 双唯一：同会话并发 helper（不同进程）互不踩临时文件
@@ -346,6 +373,82 @@ pub fn write_event_file(
         Ok(()) => Ok(()),
         Err(e) => {
             // 覆盖失败不留半截临时文件（目录被杀毒锁住等瞬态；下一个事件自然重试）
+            let _ = std::fs::remove_file(&tmp);
+            Err(e)
+        }
+    }
+}
+
+// ===== B4 收口：Clear 事件独立 spool（保留 Clear，消除同间隔覆盖竞态） =====
+
+/// 清除族事件名（与读取侧 `adapter::apply_hook_event_to_session` 的 Clear 动作集合
+/// 同口径——漏一个就可能让该清除事件被后续同内容 Mark 覆盖而丢实例身份）。读取侧
+/// 另有 `preToolUse` 小写形态（kimi/claude 兼容），一并纳入。
+///
+/// 注意：`QuestionEntry` 判据（`is_question_entry_event`）在 adapter 里**先于**清除族
+/// match——带 AskUserQuestion 工具名的 `PreToolUse`/`PermissionRequest`/`Notification`
+/// 属 Mark 而非 Clear（其中 `Notification` 不在本集合内；`PreToolUse` 也不在）。
+/// `PostToolUse(AUQ)` 虽带 AskUserQuestion 工具名，但不在 QuestionEntry 事件集，
+/// 仍走清除族——正需保留。
+pub fn is_clear_family(event: &str) -> bool {
+    matches!(
+        event,
+        "Stop"
+            | "stop"
+            | "PostToolUse"
+            | "postToolUse"
+            | "PostToolUseFailure"
+            | "Interrupt"
+            | "PermissionResult"
+            | "UserPromptSubmit"
+            | "userPromptSubmit"
+            | "SessionEnd"
+            | "sessionEnd"
+    )
+}
+
+/// clear spool 文件后缀（读取侧据此识别并消费，主事件文件 `<sid>.json` 不受影响）
+pub const CLEAR_SPOOL_SUFFIX: &str = "clear";
+
+/// 单会话 clear spool 数量上限（超出只保留最新，防病态高频 clear 无限增长）
+/// 仅读取侧（hooks.rs 消费端）使用——helper bin 经 `#[path]` 引入本模块时不用，
+/// 故 `allow(dead_code)`（严格 clippy -D warnings 门禁）。
+#[allow(dead_code)]
+pub const CLEAR_SPOOL_MAX_PER_SESSION: usize = 64;
+
+/// 读取侧一次扫描的 clear spool 总处理上限（防海量会话 spool 拖慢扫描；保留 ts
+/// 最大的那些，旧的若仍超上限则在裁剪时删除）
+#[allow(dead_code)]
+pub const CLEAR_SPOOL_MAX_TOTAL: usize = 512;
+
+/// clear spool 文件名：`<sid>.clear.<ts>.<pid>.<seq>.json`，唯一且按 ts 递增。
+/// seq 为进程内单调计数（同 pid 同 ts 多次 clear 也不撞名）。
+fn clear_spool_filename(sid: &str, ts: i64, pid: u32, seq: u64) -> String {
+    format!("{sid}.{CLEAR_SPOOL_SUFFIX}.{ts}.{pid}.{seq}.json")
+}
+
+/// 进程内单调序列（helper 是短命进程，同进程内多次调用递增即可保证唯一）。
+static CLEAR_SPOOL_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// 写 clear spool（清除族事件专用）：独立文件、不覆盖，与主事件文件原子写同款
+/// 临时文件 + rename（Windows MoveFileExW 替换语义；本文件名天然唯一，rename 只会
+/// 新建）。失败返回 Err（bin 层吞掉，红线 1）。调用方 [`write_event_file`] 负责
+/// 先判 [`is_clear_family`] 再调本函数。
+pub fn write_clear_spool(
+    events_dir: &std::path::Path,
+    parsed: &ParsedHook,
+    ts: i64,
+) -> std::io::Result<()> {
+    std::fs::create_dir_all(events_dir)?;
+    let body = event_body(parsed, ts);
+    let seq = CLEAR_SPOOL_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let pid = std::process::id();
+    let dst = events_dir.join(clear_spool_filename(&parsed.session_id, ts, pid, seq));
+    let tmp = events_dir.join(format!("{}.{}.{}.tmp", parsed.session_id, pid, seq));
+    std::fs::write(&tmp, body.as_bytes())?;
+    match std::fs::rename(&tmp, &dst) {
+        Ok(()) => Ok(()),
+        Err(e) => {
             let _ = std::fs::remove_file(&tmp);
             Err(e)
         }
@@ -363,12 +466,28 @@ pub fn app_data_home() -> std::path::PathBuf {
                 return std::path::PathBuf::from(home);
             }
         }
+        // **R03-5（测试 hermetic 兜底）**：lib 单测是独立 crate、不经 `tests/support.rs`
+        // 的 `TUVIS_HOME` 重定向 ⇒ 没有本分支时，任何走 `read_hook_events()`（生产读侧）
+        // 的用例都会读写用户**真实** `~/.tuvis/events`。与 `database::connection` 的
+        // 同名兜底同形（2026-10-03 账本事故的两侧纪律）。
+        //
+        // 形态纪律：仍在 `cfg!(debug_assertions)` 门控之内（release 不会被重定向）；
+        // 不得改成 panic（会打断既有用例）；helper 二进制（`tuvis-hook-listener`）
+        // 走的是非 test 构建，本分支在那边不存在，写读两侧的 `TUVIS_HOME` 语义不变。
+        #[cfg(test)]
+        return std::env::temp_dir().join(format!("tuvis-test-{}", std::process::id()));
     }
     dirs::home_dir().unwrap_or_default()
 }
 
 /// 事件目录（helper 写侧与读取侧 read_hook_events 的同源定位点：写读两侧经同一
 /// 函数出路径，任何配置下都不会互看不到对方）
+///
+/// **不得在此引入测试用进程级 override**（2026-12-09 复审裁决）：该模块被
+/// `tuvis-hook-listener` helper bin 以 `#[path]` 复用为独立编译单元，
+/// `cfg(test)` 全局静态会在 bin 的测试构建里成为 dead_code，且进程级目录覆盖会
+/// 让并行用例互相串扰。测试隔离一律走**请求/状态级目录注入**（如
+/// `remote::api::session_question_answer_in` 的 `events_dir` 参数）。
 pub fn default_events_dir() -> std::path::PathBuf {
     app_data_home().join(".tuvis").join("events")
 }
@@ -585,16 +704,36 @@ mod tests {
             "覆盖写必须以最新事件为准"
         );
 
-        // 原子写的临时文件零残留（读取侧视角只有 .json）
+        // 原子写的临时文件零残留：B4 收口后清除族（Stop）额外落独立 clear spool，
+        // 主事件文件仍只有 <sid>.json；spool 形态 <sid>.clear.<ts>.<pid>.<seq>.json
+        // 2 次 Stop → 2 个 spool（不互相覆盖，消费侧按序处理）
         let residue: Vec<_> = std::fs::read_dir(&dir)
             .unwrap()
             .filter_map(|e| e.ok())
             .map(|e| e.file_name().to_string_lossy().to_string())
             .collect();
-        assert_eq!(
-            residue,
-            vec!["01a08083-5ca0.json".to_string()],
-            "{residue:?}"
+        assert!(
+            residue.contains(&"01a08083-5ca0.json".to_string()),
+            "主事件文件必在: {residue:?}"
+        );
+        let spools: Vec<_> = residue
+            .iter()
+            .filter(|n| n.contains(&format!(".{CLEAR_SPOOL_SUFFIX}.")))
+            .collect();
+        assert_eq!(spools.len(), 2, "两次 Stop 落两个独立 spool: {residue:?}");
+        assert_eq!(residue.len(), 3, "只允许主文件和两条 spool: {residue:?}");
+        for ts in [1_789_171_200, second_ts] {
+            assert_eq!(
+                spools
+                    .iter()
+                    .filter(|name| name.starts_with(&format!("01a08083-5ca0.clear.{ts}.")))
+                    .count(),
+                1
+            );
+        }
+        assert!(
+            residue.iter().all(|n| !n.ends_with(".tmp")),
+            "原子写临时文件零残留: {residue:?}"
         );
     }
 
@@ -1129,5 +1268,94 @@ mod tests {
         )
         .unwrap();
         assert!(v.get("tool_name").is_none(), "清除族打断承接链: {v}");
+    }
+
+    // ---------- B4 收口：Clear 事件独立 spool（保留 Clear，不新增 Hook 类型） ----------
+
+    /// 清除族事件落独立 spool，Mark（PreToolUse/AUQ）不落 spool——主事件文件语义
+    /// 不变（Mark 兼容），只有清除族多一份消费后可删的独立文件。
+    #[test]
+    fn clear_family_writes_spool_mark_does_not() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        // 清除族（Stop）
+        let clear = parse_hook_stdin(r#"{"session_id":"s-b4","hook_event_name":"Stop"}"#).unwrap();
+        write_event_file(dir, &clear, 1_000).unwrap();
+        assert!(
+            std::fs::read_dir(dir)
+                .unwrap()
+                .filter_map(|e| e.ok())
+                .any(|e| e.file_name().to_string_lossy().contains(CLEAR_SPOOL_SUFFIX)),
+            "清除族必须落独立 spool"
+        );
+        // 清空目录，单独测 Mark
+        for e in std::fs::read_dir(dir).unwrap().flatten() {
+            let _ = std::fs::remove_file(e.path());
+        }
+        let mark = parse_hook_stdin(
+            r#"{"session_id":"s-b4","hook_event_name":"PreToolUse","tool_name":"AskUserQuestion","tool_input":{"questions":[]}}"#,
+        )
+        .unwrap();
+        write_event_file(dir, &mark, 1_001).unwrap();
+        assert!(
+            !std::fs::read_dir(dir)
+                .unwrap()
+                .filter_map(|e| e.ok())
+                .any(|e| e.file_name().to_string_lossy().contains(CLEAR_SPOOL_SUFFIX)),
+            "Mark 不得落 spool（保持兼容）"
+        );
+    }
+
+    /// 清除族事件集完备性：与读取侧 adapter 的 Clear 动作集合逐项对齐——漏一个
+    /// 就可能让该清除事件被后续同内容 Mark 覆盖而丢实例身份。
+    #[test]
+    fn clear_family_covers_all_clear_action_events() {
+        for name in [
+            "Stop",
+            "stop",
+            "PostToolUse",
+            "postToolUse",
+            "PostToolUseFailure",
+            "Interrupt",
+            "PermissionResult",
+            "UserPromptSubmit",
+            "userPromptSubmit",
+            "SessionEnd",
+            "sessionEnd",
+        ] {
+            assert!(is_clear_family(name), "{name} 必须属清除族");
+        }
+        // Mark 面与承接面不得误入 spool
+        for name in [
+            "PreToolUse",
+            "preToolUse",
+            "PermissionRequest",
+            "Notification",
+            "SessionStart",
+        ] {
+            assert!(!is_clear_family(name), "{name} 不得属清除族");
+        }
+    }
+
+    /// spool 唯一性：同 pid 同 ts 连续写多个清除事件，文件名不撞（seq 单调）——
+    /// 并发/高频下不覆盖，消费侧才能按序全收。
+    #[test]
+    fn clear_spool_filenames_are_unique_under_same_ts() {
+        let tmp = tempfile::tempdir().unwrap();
+        let clear =
+            parse_hook_stdin(r#"{"session_id":"s-b4","hook_event_name":"PostToolUse"}"#).unwrap();
+        for _ in 0..5 {
+            write_event_file(tmp.path(), &clear, 1_000).unwrap();
+        }
+        let spools: Vec<_> = std::fs::read_dir(tmp.path())
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().contains(CLEAR_SPOOL_SUFFIX))
+            .collect();
+        assert_eq!(
+            spools.len(),
+            5,
+            "同 ts 连写 5 次 = 5 个独立 spool，互不覆盖"
+        );
     }
 }

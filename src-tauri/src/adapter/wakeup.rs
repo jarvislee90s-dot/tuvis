@@ -352,6 +352,17 @@ fn event_directory_snapshot_blocking(
         if path.extension().and_then(|extension| extension.to_str()) != Some("json") {
             continue;
         }
+        // T9 round 3：待消费 Clear spool 是「旧实例已失效」的唯一持久证据，
+        // 必须豁免通用 300s 清理——只能由数据库提交确认后的消费路径删除。
+        // 未定序冲突标记同样是发键闸的持久依据，一并豁免。
+        if crate::monitor::hooks::is_clear_spool_path(&path)
+            || path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.contains(".clear-unordered."))
+        {
+            continue;
+        }
         let Ok(file_type) = entry.file_type() else {
             snapshot.uncertain = true;
             continue;
@@ -724,6 +735,7 @@ mod tests {
             last_message_subagent_report: false,
             flap_from_subagent_activity: false,
             last_activity_at: String::new(),
+            turn_termination: crate::session::TurnTermination::Unknown,
             unread_turned_green_at_ms: None,
             dsh_instance_id: None,
             dsh_subagent: None,
@@ -1316,6 +1328,36 @@ mod tests {
             !baseline.observe(&signature_with_fixed(dir.path(), &ids, &[])),
             "清理后的下一拍不得把删除当成事件"
         );
+    }
+
+    /// T9 round 3：待消费 Clear spool 必须豁免通用 300s 清理——它只能在
+    /// 数据库提交确认后由消费路径删除，否则发键闸失去阻写依据。
+    #[test]
+    fn pending_clear_spool_survives_generic_cleanup() {
+        let dir = tempfile::tempdir().unwrap();
+        let sid = "cleanup-spool";
+        let clear_spool = dir.path().join(format!("{sid}.clear.1000.1.0.json"));
+        let stale_json = dir.path().join("stale.json");
+        std::fs::write(&clear_spool, b"{}").unwrap();
+        std::fs::write(&stale_json, b"{}").unwrap();
+        let old = filetime::FileTime::from_system_time(
+            SystemTime::now()
+                .checked_sub(Duration::from_secs(600))
+                .unwrap(),
+        );
+        filetime::set_file_mtime(&clear_spool, old).unwrap();
+        filetime::set_file_mtime(&stale_json, old).unwrap();
+
+        let ids = vec![sid.to_string()];
+        let mut baseline = Baseline::default();
+        let cur = signature_with_fixed(dir.path(), &ids, &[]);
+        assert!(!baseline.observe(&cur));
+        let _ = run_cleanup_tick(&mut baseline, dir.path(), &ids, &cur, SystemTime::now());
+        assert!(
+            clear_spool.exists(),
+            "待消费 Clear spool 不得被通用清理删除"
+        );
+        assert!(!stale_json.exists(), "普通陈旧事件仍应被清理");
     }
 
     /// 复核 R-1：清理拍之后基线必须**仍然有效**。

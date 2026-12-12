@@ -355,14 +355,25 @@ fn tool_not_on_path_is_not_found() {
     let elsewhere = tempfile::tempdir().unwrap();
     write_exec_stub(elsewhere.path(), &platform_tool_name("claude"));
 
-    let error = resolve_program("claude", &input(home.path(), ""))
-        .expect_err("未列入 PATH 的目录不得被隐式搜索");
-    assert_eq!(error.code, CLI_NOT_FOUND, "{}", error.message);
-    assert!(
-        error.message.contains("PATH") || error.message.contains("安装"),
-        "错误必须披露搜索面：{}",
-        error.message
-    );
+    // GUI 允许包管理器固定安装位兜底；空 PATH 仍不得命中任意临时目录。
+    match resolve_program("claude", &input(home.path(), "")) {
+        Ok(found) => {
+            assert_eq!(found.source, ProgramSource::KnownPath);
+            assert!(!found.launch_entry.starts_with(elsewhere.path()));
+            assert!(matches!(
+                found.launch_entry.to_str(),
+                Some("/opt/homebrew/bin/claude" | "/usr/local/bin/claude")
+            ));
+        }
+        Err(error) => {
+            assert_eq!(error.code, CLI_NOT_FOUND, "{}", error.message);
+            assert!(
+                error.message.contains("PATH") || error.message.contains("安装"),
+                "错误必须披露搜索面：{}",
+                error.message
+            );
+        }
+    }
 }
 
 #[test]

@@ -193,8 +193,13 @@ async function readRegistrationEventually(
   const deadline = performance.now() + 2_000;
   for (;;) {
     try {
-      const registration = JSON.parse(await readFile(path, "utf8")) as Registration;
-      if (accept(registration)) return registration;
+      // 同 PID 重载会先截断旧注册文件再写入新一代。仅空文件沿用原有等待预算，
+      // 非空但格式损坏仍立即失败，代际与端口断言保持不变。
+      const raw = await readFile(path, "utf8");
+      if (raw.length > 0) {
+        const registration = JSON.parse(raw) as Registration;
+        if (accept(registration)) return registration;
+      }
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
     }

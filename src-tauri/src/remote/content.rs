@@ -25,9 +25,647 @@ use crate::monitor::app_status::EntryOrigin;
 use serde::Serialize;
 use std::path::Path;
 
+#[cfg(any(target_os = "macos", test))]
+#[path = "claude_pending.rs"]
+mod claude_pending;
+#[cfg(test)]
+use claude_pending::claude_native_pending_from_lines;
+
+#[cfg(target_os = "macos")]
+pub(crate) fn claude_live_pending(
+    sid: &str,
+    pid: u32,
+) -> Option<claude_pending::ClaudePendingQuestion> {
+    claude_pending::live_pending(sid, pid)
+}
+
+/// **mark 来源的写前原生绑定**（1B fix6 · 任务 1 扩展）：把 Hook 通道的实例绑定到
+/// 同会话主转写里**唯一**且**题面逐题全等**的未闭合 `AskUserQuestion` 调用，
+/// 返回与 scan 同形态的 `claude:tool_use:<id>`。取不到 → None（保持旧语义）。
+#[cfg(target_os = "macos")]
+pub(crate) fn claude_native_binding_for_mark(
+    sid: &str,
+    questions: &[crate::inject::question::Question],
+) -> Option<String> {
+    claude_pending::native_pending_binding_for_mark(sid, questions)
+}
+
+/// **原生已闭合的 AskUserQuestion 调用**（有界尾读主会话转写；严格配对同会话同
+/// `tool_use.id` 的**成功** tool_result）。只供宿主在持锁路径里重算原生锚做收口，
+/// 不产生答案副本、不当作网页送达证据。读失败/截断/身份不符 → 空集（保守）。
+#[cfg(target_os = "macos")]
+pub(crate) fn claude_closed_question_calls(
+    sid: &str,
+) -> Vec<claude_pending::ClaudeClosedQuestionCall> {
+    claude_pending::closed_calls_for_session(sid)
+}
+
+/// **1B 严格原生回执**（有界快照尾读，macOS 专属）：同会话主转写里是否存在与可信
+/// 精确 native id（`claude:tool_use:<id>`）严格配对的唯一成功 AskUserQuestion
+/// 调用，且 `toolUseResult.answers` 与预设答案逐题全等（见
+/// `claude_pending::claude_native_receipt_answers_match` 的锁定口径）。
+/// 同一绝对 `deadline` 在取信前复核：读期间/读后过期、超窗、读失败/身份不符 → false。
+/// 只产出 bool 证据，不存储/不回传任何答案正文。
+#[cfg(target_os = "macos")]
+pub(crate) fn claude_native_receipt_match(
+    sid: &str,
+    instance_id: &str,
+    questions: &[crate::inject::question::Question],
+    answers: &[crate::inject::question::BatchAnswer],
+    deadline: std::time::Instant,
+) -> bool {
+    claude_pending::native_receipt_match_for_session(sid, instance_id, questions, answers, deadline)
+}
+
 /// 统一消息条目（camelCase 序列化 = 移动端契约，勿改字段名）。
 /// `seq` 是返回数组内的稳定顺序号（0 起文件序递增，前端按 seq 排序稳定）；
 /// `collapsed`：thinking 与 tool-call 默认折叠（plan 一等卡片恒展开）。
+/// **原生待答实例的可核验生命周期证据**（round 6）。
+///
+/// 展示投影会跳过 `turn.ended` / `interaction.resolved` 等终止事件；只靠严格读取
+/// 展示页会把历史问答当成当前待答。这里对**原始记录**做正向核验：
+///
+/// - Kimi：最后一条 `tool.call`（question 形态）后不得有 `tool.result`、`turn.end`、
+///   `interaction.resolved`、`cancelled`/`rejected`/`aborted` 等终止事件；实例取
+///   `toolCallId`；解析失败/空 id/终态在场 → None。
+/// - OpenCode：最后一条 question part 必须处于**待答状态**（`state.status == "pending"`
+///   或其等价正向字段），且无后续 tool-result；实例取 part id/callID。
+///
+/// 两个入口都是纯函数，便于用真实 raw 夹具回归；读失败/未知一律 None（只读）。
+/// wire 事件流内携带的会话 id 是否与目标会话不符（P1：跨会话日志冒用）。
+///
+/// Kimi wire 行可能带 `session_id` / `sessionId`（顶层或 `event` 内）；只要出现
+/// 任何一个非空且不等于目标 sid 的值即视为不符（拒绝）；未携带则视为无法核对，
+/// 由「目录归属 + 无跟链」承担证明（不额外拒绝）。
+/// 单行级身份门：非计划审批事件一律通过；`kind=approval` 且
+/// `request.display.kind=plan_review` 的事件，必须自带 `request.sessionId` 且等于
+/// 目标会话，否则整行丢弃（无法证明 → 不产卡片、不签令牌）。
+fn kimi_plan_event_identity_ok(line: &str, sid: &str) -> bool {
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(line) else {
+        return true; // 非 JSON 行映射层自行跳过；不在此处放大拒绝面
+    };
+    let is_plan_review = v.get("kind").and_then(|k| k.as_str()) == Some("approval")
+        && v.pointer("/request/display/kind").and_then(|k| k.as_str()) == Some("plan_review");
+    if !is_plan_review {
+        return true;
+    }
+    v.pointer("/request/sessionId")
+        .or_else(|| v.pointer("/request/session_id"))
+        .and_then(|x| x.as_str())
+        == Some(sid)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum KimiWireIdentity {
+    /// 每一行都携带身份且全部等于目标 sid（正向证明）。
+    Match,
+    /// 出现过不等于目标 sid 的身份，或行无法解析（明确不可信）。
+    Mismatch,
+    /// 未携带任何身份字段 / 空流：位置可信但身份无证 → 只读降级。
+    Absent,
+}
+
+fn kimi_wire_identity(lines: &[String], sid: &str) -> KimiWireIdentity {
+    let mut saw_id = false;
+    for line in lines {
+        let Ok(v) = serde_json::from_str::<serde_json::Value>(line) else {
+            // 解析失败 = 未知：保守按不可信处理。
+            return KimiWireIdentity::Mismatch;
+        };
+        // 真实 wire 的审批请求把身份嵌在 `request.sessionId`（黄金夹具同形）；
+        // 兼容顶层与 `event` 包裹，三处都要核对。
+        let event = v.get("event").unwrap_or(&v);
+        let request = v
+            .get("request")
+            .or_else(|| event.get("request"))
+            .unwrap_or(&serde_json::Value::Null);
+        for holder in [&v, event, request] {
+            for key in ["session_id", "sessionId", "sessionID"] {
+                if let Some(id) = holder.get(key).and_then(|x| x.as_str()) {
+                    if !id.is_empty() {
+                        saw_id = true;
+                        if id != sid {
+                            return KimiWireIdentity::Mismatch;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if saw_id {
+        KimiWireIdentity::Match
+    } else {
+        KimiWireIdentity::Absent
+    }
+}
+
+/// 问答证据读口：只拒**明确不一致**。事件流未携带身份字段时（Absent）保持
+/// 既有「目录归属 + 全链 nofollow」证明（真实 wire 的问答事件常不带 sessionId，
+/// 一律拒绝会把正常问答打死）；计划令牌另有逐事件**正证**（缺字段即丢行）。
+fn kimi_lines_session_id_mismatch(lines: &[String], sid: &str) -> bool {
+    kimi_wire_identity(lines, sid) == KimiWireIdentity::Mismatch
+}
+
+/// Kimi wire.jsonl 的**受限读**（审批展示/令牌与问答证据共用，P1）：
+/// 从 sessions 数据根起逐级 O_NOFOLLOW 打开（不允许 wire 或中间目录是 symlink/
+/// junction），并核对事件流内的原生会话 id（见 [`kimi_lines_session_id_mismatch`]）。
+/// 任何一项无法证明 → Err / None（调用方拒绝，不降级到跟随读）。
+pub(crate) fn read_kimi_wire_nofollow(
+    sessions_root: &Path,
+    wire: &Path,
+    size_hint: usize,
+) -> Result<(Vec<String>, bool), String> {
+    // 严格/展示两条调用方共用同一安全边界：不因调用方 strict=false 而退化为
+    // 跟随读（那是「A 的 wire 指向 B 日志」冒用面的来源）。
+    let max_bytes = byte_budget(size_hint);
+    crate::monitor::jsonl::read_recent_lines_with_budget_under(
+        sessions_root,
+        wire,
+        line_budget(size_hint),
+        max_bytes,
+    )
+    .map_err(|e| format!("CONTENT_KIMI_WIRE_SYMLINK: kimi wire 不可安全打开: {e}"))
+}
+
+pub fn kimi_native_pending_from_lines(lines: &[String]) -> Option<String> {
+    // 真实 wire 形态（2026-10 实录）：`tool.call` 位于
+    // `{"type":"context.append_loop_event","event":{...}}`，`args` 是**对象**，
+    // 实例 ID 规范与展示层一致：`kimi:tool_call:<toolCallId>`。
+    //
+    // round 8 Critical：**发起调用 ≠ 仍在等答案**。必须找到与该 toolCallId 配对的
+    // 当前挂起证据 `interaction.request`（并确认其后无 `interaction.resolved`），
+    // 且该调用属于**当前回合**（其前最近的回合边界是 `turn.prompt`）。任何新用户
+    // 回合 / 终止 / 不完整包装 / 未知结构都会使旧候选失效。
+    //
+    // 返回值：真正命中当前挂起问答时返回 `kimi:tool_call:<id>`；否则 None。
+    let mut pending_call: Option<String> = None;
+    let mut pending_requested = false;
+    let mut loop_lines_ok = true;
+    for line in lines {
+        let Ok(v) = serde_json::from_str::<serde_json::Value>(line) else {
+            return None; // 原始行解析失败 = 未知 → 只读
+        };
+        // round 11 P1：外层 type 缺失 / null / 非字符串 = 无法判定记录种类 → 未知。
+        let outer = v.get("type").and_then(|x| x.as_str())?;
+        // round 9：append_loop_event 的结构必须**有效**——事件对象缺失 / null /
+        // 非对象 / 事件 type 非字符串，都是「无法重建生命周期」→ 整体未知。
+        if outer == "context.append_loop_event" {
+            match v.get("event") {
+                Some(serde_json::Value::Object(ev)) => match ev.get("type") {
+                    Some(serde_json::Value::String(_)) => {}
+                    _ => {
+                        loop_lines_ok = false;
+                        continue;
+                    }
+                },
+                _ => {
+                    loop_lines_ok = false;
+                    continue;
+                }
+            }
+        }
+        let event = v.get("event").unwrap_or(&v);
+        let kind = event.get("type").and_then(|x| x.as_str()).unwrap_or("");
+        let is_loop = outer == "context.append_loop_event";
+        match (is_loop, kind) {
+            (true, "tool.call") | (false, "tool.call") | (false, "tool_call") => {
+                let args_json: Option<String> = match event.get("args") {
+                    Some(serde_json::Value::String(s)) => Some(s.clone()),
+                    Some(v) if !v.is_null() => serde_json::to_string(v).ok(),
+                    _ => event
+                        .get("toolInput")
+                        .or_else(|| event.get("arguments"))
+                        .or_else(|| event.get("input"))
+                        .and_then(|x| x.as_str())
+                        .map(str::to_string),
+                };
+                let is_question = args_json
+                    .as_deref()
+                    .is_some_and(|a| crate::inject::question::parse_questions(a).is_some());
+                if is_question {
+                    pending_call = event
+                        .get("toolCallId")
+                        .or_else(|| event.get("id"))
+                        .and_then(|x| x.as_str())
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string);
+                    pending_requested = false;
+                }
+            }
+            // 新的用户回合开始：旧调用不再属于当前回合。
+            (true, "turn.prompt")
+            | (false, "turn.prompt")
+            | (true, "turn.steer")
+            | (false, "turn.steer") => {
+                pending_call = None;
+                pending_requested = false;
+            }
+            (true, "tool.result") | (false, "tool.result") | (false, "tool_result") => {
+                pending_call = None;
+                pending_requested = false;
+            }
+            (true, "turn.cancel")
+            | (true, "turn.ended")
+            | (true, "turn.end")
+            | (true, "prompt.aborted")
+            | (true, "interaction.cancel")
+            | (true, "session.end")
+            | (true, "prompt.end")
+            | (true, "turn.failed") => {
+                pending_call = None;
+                pending_requested = false;
+            }
+            (false, "turn.cancel")
+            | (false, "turn.ended")
+            | (false, "turn.end")
+            | (false, "prompt.aborted")
+            | (false, "interaction.cancel")
+            | (false, "session.end")
+            | (false, "prompt.end")
+            | (false, "turn.failed") => {
+                pending_call = None;
+                pending_requested = false;
+            }
+            _ => {}
+        }
+        // 挂起证据：interaction.request 必须与当前 toolCallId 配对。
+        if outer == "interaction.request" || kind == "interaction.request" {
+            // round 10 Important：**先校验生命周期请求的结构**，再据调用 ID 更新。
+            // 字段缺省 = question（兼容旧夹具）；显式 null / 非字符串 / 未知枚举
+            // 都是无效值 → 整体未知（不能被当成兼容缺省）。
+            let kind_value = v.get("kind");
+            let kind_is_valid = match kind_value {
+                None => true,
+                Some(serde_json::Value::String(k)) => k == "question" || k == "approval",
+                Some(_) => false, // 显式 null / 数字 / 对象 → 无效
+            };
+            if !kind_is_valid {
+                loop_lines_ok = false;
+                pending_requested = false;
+            } else {
+                let is_question =
+                    kind_value.is_none() || kind_value.and_then(|k| k.as_str()) == Some("question");
+                // 调用 ID：缺失或非字符串 = 结构损坏 → 未知。
+                let req_id = v
+                    .get("toolCallId")
+                    .or_else(|| v.pointer("/request/toolCallId"));
+                match req_id {
+                    None => {
+                        // 无 ID 的请求不能改变生命周期（可能是无关/损坏记录）→ 未知。
+                        loop_lines_ok = false;
+                        pending_requested = false;
+                    }
+                    Some(serde_json::Value::String(id)) => {
+                        if pending_call.as_deref() == Some(id) {
+                            pending_requested = is_question;
+                        } else if pending_call.is_none() {
+                            // 合法请求但当前无待答调用：不影响已有状态。
+                        }
+                    }
+                    Some(_) => {
+                        loop_lines_ok = false; // ID 非字符串 → 未知
+                        pending_requested = false;
+                    }
+                }
+            }
+        }
+        // interaction.resolved 关闭挂起证据（无论是否带 id）。
+        if (outer == "interaction.resolved" || kind == "interaction.resolved")
+            && v.get("toolCallId")
+                .and_then(|x| x.as_str())
+                .is_none_or(|id| Some(id) == pending_call.as_deref())
+        {
+            pending_requested = false;
+        }
+    }
+    if !loop_lines_ok {
+        return None; // 存在结构不完整的 loop 包装 → 无法重建生命周期
+    }
+    match (pending_call, pending_requested) {
+        (Some(id), true) => Some(format!("kimi:tool_call:{id}")),
+        _ => None,
+    }
+}
+
+/// OpenCode 原始行 → 当前待答 part 原生 id（规范：`opencode:part:<id>`）。
+///
+/// round 8 Critical：
+/// - **顺序 = 事件正序**（调用方必须按真实事件序传入，2.x 需 `seq ASC`）；
+/// - 只认**当前回合**内的正向 pending part：遇到 `idle`/`system`/新 `user` 回合
+///   或非问答终态，旧候选立即失效；
+/// - 行读取/JSON 解析失败、未知消息类型 → None（只读）。
+///
+/// 输入形态同时覆盖：
+/// - 2.x `session_message` 的 `(type, data)` 行（type ∈ user/assistant/idle/…）；
+/// - 1.x `part` 表的单 part JSON（type = "part"）。
+pub fn opencode_native_pending_from_rows(rows: &[(String, String)]) -> Option<String> {
+    let mut pending: Option<String> = None;
+    for (mtype, data) in rows {
+        let Ok(v) = serde_json::from_str::<serde_json::Value>(data) else {
+            return None;
+        };
+        match mtype.as_str() {
+            // 用户新回合：上一条待答不再属于当前回合。
+            "user" => pending = None,
+            // 回合空闲 / 系统 / 合成：没有当前待答。
+            "idle" | "system" | "synthetic" => pending = None,
+            "assistant" => {
+                // round 9 Critical：2.x 回合终态 = 消息级 `finish == "stop"` 或
+                // `outcome == "completed"`。含文本尾巴的旧 pending 必须失效。
+                let finished = opencode_message_finished(&v);
+                let content = v.get("content").and_then(|c| c.as_array());
+                if content.is_none() {
+                    if finished {
+                        pending = None;
+                    }
+                    continue;
+                }
+                for part in content.unwrap_or(&Vec::new()) {
+                    let ptype = part.get("type").and_then(|t| t.as_str()).unwrap_or("");
+                    if ptype == "text" || ptype == "reasoning" {
+                        continue; // 正文/推理本身不改变工具生命周期
+                    }
+                    if let Some(id) = opencode_part_pending_id(part) {
+                        pending = Some(id);
+                    } else if opencode_part_is_terminal_question(part) {
+                        pending = None;
+                    }
+                }
+                if finished {
+                    // 回合结束：无论尾巴是什么，旧待答都不再属于当前回合。
+                    pending = None;
+                }
+            }
+            // 1.x part 行：data 即 part 对象；`step-finish(reason=stop)` = 回合终态
+            "part" | "tool" => {
+                if opencode_step_finish_stopped(&v) {
+                    pending = None;
+                } else if let Some(id) = opencode_part_pending_id(&v) {
+                    pending = Some(id);
+                } else if opencode_part_is_terminal_question(&v) {
+                    pending = None;
+                }
+            }
+            _ => {}
+        }
+    }
+    pending
+}
+
+fn opencode_part_pending_id(part: &serde_json::Value) -> Option<String> {
+    if !crate::monitor::opencode_parser::pending_question_part_pub(part) {
+        return None;
+    }
+    part.get("id")
+        .or_else(|| part.get("callID"))
+        .and_then(|x| x.as_str())
+        .filter(|s| !s.is_empty())
+        .map(|id| format!("opencode:part:{id}"))
+}
+
+fn opencode_part_is_terminal_question(part: &serde_json::Value) -> bool {
+    is_answered_question_part(part)
+}
+
+/// 2.x 消息级回合终态：`finish == "stop"` 或 `outcome == "completed"`。
+fn opencode_message_finished(msg: &serde_json::Value) -> bool {
+    matches!(msg.get("finish").and_then(|f| f.as_str()), Some("stop"))
+        || matches!(
+            msg.get("outcome").and_then(|o| o.as_str()),
+            Some("completed")
+        )
+}
+
+/// 1.x `step-finish` 部件且 `reason == "stop"` = 回合结束。
+fn opencode_step_finish_stopped(part: &serde_json::Value) -> bool {
+    part.get("type").and_then(|t| t.as_str()) == Some("step-finish")
+        && part.get("reason").and_then(|r| r.as_str()) == Some("stop")
+}
+
+/// 测试专用 home 覆写（零真实数据目录接触）：原生读取器用它替代 `dirs::home_dir()`。
+#[cfg(test)]
+static NATIVE_HOME_OVERRIDE: std::sync::Mutex<Option<std::path::PathBuf>> =
+    std::sync::Mutex::new(None);
+
+#[cfg(test)]
+pub(crate) fn set_native_home_for_test(home: Option<std::path::PathBuf>) {
+    *NATIVE_HOME_OVERRIDE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = home;
+}
+
+#[cfg(test)]
+fn native_home() -> Option<std::path::PathBuf> {
+    NATIVE_HOME_OVERRIDE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
+        .or_else(dirs::home_dir)
+}
+
+#[cfg(not(test))]
+fn native_home() -> Option<std::path::PathBuf> {
+    dirs::home_dir()
+}
+
+#[cfg(test)]
+type NativeEvidenceFn = dyn Fn(&str, &str, usize) -> Option<String> + Send + Sync;
+
+// 测试执行器会跨线程读取证据，按独占的会话 ID 隔离，避免覆盖其他用例。
+#[cfg(test)]
+static NATIVE_EVIDENCE_OVERRIDE: std::sync::Mutex<
+    std::collections::BTreeMap<String, std::sync::Arc<NativeEvidenceFn>>,
+> = std::sync::Mutex::new(std::collections::BTreeMap::new());
+
+#[cfg(test)]
+pub(crate) struct NativeEvidenceGuard(String);
+
+#[cfg(test)]
+impl Drop for NativeEvidenceGuard {
+    fn drop(&mut self) {
+        NATIVE_EVIDENCE_OVERRIDE
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&self.0);
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn with_native_evidence_override(
+    sid: &str,
+    f: Box<NativeEvidenceFn>,
+) -> NativeEvidenceGuard {
+    let mut overrides = NATIVE_EVIDENCE_OVERRIDE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    assert!(
+        !overrides.contains_key(sid),
+        "原生证据夹具必须独占会话 {sid}"
+    );
+    overrides.insert(sid.to_owned(), f.into());
+    NativeEvidenceGuard(sid.to_owned())
+}
+
+/// 测试作用域守卫：设置原生 home 并在 Drop 时恢复。
+///
+/// **串行纪律**（P1）：原生 home 是进程级静态覆盖，两个并行用例同时设置会
+/// 互相串扰（A 读到 B 的数据根）。该守卫**独占**一把进程级串行锁，直到 Drop
+/// 才释放——同一时刻只允许一个用例使用覆盖。
+#[cfg(test)]
+pub(crate) struct NativeHomeGuard {
+    _serial: std::sync::MutexGuard<'static, ()>,
+}
+
+#[cfg(test)]
+static NATIVE_HOME_SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+#[cfg(test)]
+impl Drop for NativeHomeGuard {
+    fn drop(&mut self) {
+        set_native_home_for_test(None);
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn with_native_home(home: std::path::PathBuf) -> NativeHomeGuard {
+    let serial = NATIVE_HOME_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    set_native_home_for_test(Some(home));
+    NativeHomeGuard { _serial: serial }
+}
+
+/// 生产严格读：读取原生原始记录并交给上面的纯函数核验；任何读失败 → None。
+pub fn native_pending_question_evidence(tool: &str, sid: &str, limit: usize) -> Option<String> {
+    #[cfg(test)]
+    {
+        let evidence = NATIVE_EVIDENCE_OVERRIDE
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(sid)
+            .cloned();
+        if let Some(override_fn) = evidence {
+            return override_fn(tool, sid, limit);
+        }
+    }
+    match tool {
+        "kimi" => {
+            let home = native_home()?;
+            let (_, kimi_env) = read_env_homes();
+            let root = crate::monitor::kimi_parser::resolve_data_root(kimi_env.as_deref(), &home)?;
+            let entry = crate::monitor::kimi_parser::parse_session_index(&root)
+                .into_iter()
+                .find(|e| e.session_id == sid)?;
+            let dir = crate::monitor::kimi_parser::resolve_session_dir(&root, &entry.session_dir);
+            let wire = dir.join("agents").join("main").join("wire.jsonl");
+            // **无跟链 + 会话身份核对**（P1）：A 的 wire.jsonl 若是指向 B 日志的
+            // symlink，跟随读取会把 B 的待答事件当成 A 的证据（并据此为 A 签令牌/
+            // 发键）。读取走逐级 O_NOFOLLOW 句柄（不只 pre-stat，避免 TOCTOU），
+            // 事件流内原生 session id 与目标不符即拒绝。
+            let (lines, truncated) = read_kimi_wire_nofollow(&root.sessions, &wire, limit).ok()?;
+            if truncated {
+                return None; // 截断可能漏掉终止/新回合 → 不能重建生命周期
+            }
+            if kimi_lines_session_id_mismatch(&lines, sid) {
+                return None;
+            }
+            kimi_native_pending_from_lines(&lines)
+        }
+        "opencode" => native_opencode_pending_evidence(sid, limit),
+        _ => None,
+    }
+}
+
+/// OpenCode 原生待答证据（严格）：schema 分派与展示读一致；任何 SQL/JSON 行错误、
+/// 截断（可能漏掉终态）或空集 → None（只读）。**不得** filter_map 跳过错误行。
+fn native_opencode_pending_evidence(sid: &str, limit: usize) -> Option<String> {
+    let home = native_home()?;
+    let db = home
+        .join(".local")
+        .join("share")
+        .join("opencode")
+        .join("opencode.db");
+    let conn = crate::monitor::sqlite::open_readonly_with_timeout(&db)?;
+    let mut rows: Vec<(String, String)> = Vec::new();
+    if crate::monitor::opencode_parser::schema_is_v2(&conn) {
+        // round 8 Critical：**事件正序**（seq ASC）——DESC 会让较新的待答被较早的
+        // 已答 part 覆盖，也会漏掉较新 idle 终止。
+        let sql = format!(
+            "SELECT type, data FROM session_message WHERE session_id = ?1 \
+             ORDER BY seq ASC LIMIT {limit}"
+        );
+        let mut stmt = conn.prepare(&sql).ok()?;
+        let mapped = stmt
+            .query_map([sid], |r| Ok((sqlite_text(r, 0)?, sqlite_text(r, 1)?)))
+            .ok()?;
+        let mut count = 0usize;
+        for row in mapped {
+            let pair = row.ok()?; // 任一行错误 → None（严格）
+            count += 1;
+            rows.push(pair);
+        }
+        if count == 0 || count >= limit {
+            return None; // 空集或截断都可能隐藏终态 → 只读
+        }
+    } else {
+        // 1.x：message 表按事件正序定位消息，再按 message_id 查 part 表；同时把
+        // user 消息作为回合边界传入，避免上一回合的旧 pending 被当成当前待答。
+        let sql = format!(
+            "SELECT id FROM message WHERE session_id = ?1 ORDER BY time_created ASC LIMIT {limit}"
+        );
+        let mut stmt = conn.prepare(&sql).ok()?;
+        let ids = stmt.query_map([sid], |r| sqlite_text(r, 0)).ok()?;
+        let mut message_ids: Vec<String> = Vec::new();
+        for row in ids {
+            message_ids.push(row.ok()?);
+        }
+        if message_ids.is_empty() || message_ids.len() >= limit {
+            return None;
+        }
+        for mid in message_ids {
+            // round 9 Critical：1.x 消息读取 / role 解码**失败即未知**，不得 .ok() 吞掉
+            // （否则无法识别的较新用户回合会从证据里消失，旧 pending 被误判当前）。
+            let data: String = conn
+                .query_row(
+                    "SELECT data FROM message WHERE id = ?1",
+                    [mid.as_str()],
+                    |r| sqlite_text(r, 0),
+                )
+                .map_err(|_| ())
+                .ok()?;
+            let Ok(mv) = serde_json::from_str::<serde_json::Value>(&data) else {
+                return None;
+            };
+            let Some(role) = mv.get("role").and_then(|r| r.as_str()) else {
+                return None; // role 缺失/非字符串 → 无法确定回合边界
+            };
+            // round 10 Important：未知 role = 无法确定回合边界 → 未知。
+            if role != "user" && role != "assistant" {
+                return None;
+            }
+            // 先推进本消息的回合边界：user → 清空旧候选。
+            if role == "user" {
+                rows.push(("user".to_string(), "{}".to_string()));
+            }
+            // **先消费本消息的全部 parts**，再应用消息级终态——否则同一已终止
+            // 消息里的旧 pending part 会在终态之后把候选重新立起来（1.x 顺序反例）。
+            let mut pstmt = conn
+                .prepare("SELECT data FROM part WHERE message_id = ?1 ORDER BY time_created ASC")
+                .ok()?;
+            let prows = pstmt.query_map([mid], |r| sqlite_text(r, 0)).ok()?;
+            for prow in prows {
+                rows.push(("part".to_string(), prow.ok()?));
+            }
+            if role == "assistant" && opencode_message_finished(&mv) {
+                // parts 之后再落消息终态（finish/outcome）。
+                rows.push((
+                    "assistant".to_string(),
+                    serde_json::json!({"finish": "stop"}).to_string(),
+                ));
+            }
+        }
+    }
+    opencode_native_pending_from_rows(&rows)
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SessionMessage {
@@ -47,6 +685,12 @@ pub struct SessionMessage {
     /// 计划正文已升格进 content，参数串不再透传）
     pub tool_args: Option<String>,
     pub collapsed: bool,
+    /// 原生事件身份（仅后端内部使用，不序列化）：工具调用/计划事件在各自原生存储
+    /// 里的稳定 id（Claude tool_use.id、OpenCode part.id/callID、Kimi toolCallId、
+    /// Codex call_id）。问答锚点与计划审批令牌用它区分「同文不同事件」；丢失时
+    /// 调用方必须保守降级，不得用行号/序号冒充。
+    #[serde(skip)]
+    pub event_id: Option<String>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub media: Vec<SessionMedia>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -196,6 +840,7 @@ impl SessionMessage {
             ts,
             tool_name: None,
             tool_args: None,
+            event_id: None,
         }
     }
 
@@ -212,6 +857,7 @@ impl SessionMessage {
             tool_name,
             tool_args: None,
             collapsed: false,
+            event_id: None,
             media: Vec::new(),
             blocks: Vec::new(),
         }
@@ -244,10 +890,22 @@ impl SessionMessage {
     /// 卡片与 tool-result **并存**（不替换）：工具结果原文（"Wrote 4263 bytes to …"）
     /// 是操作事实，计划文件卡是「去读正文」的入口——两者对不同读者都有价值。
     fn tool_result_with_plan_ref(content: impl Into<String>, ts: Option<i64>) -> Vec<Self> {
+        Self::tool_result_with_plan_ref_event(content, ts, None)
+    }
+
+    /// 同 [`Self::tool_result_with_plan_ref`]，并给产出的每条消息附着原生事件身份
+    /// （Claude `tool_result.tool_use_id` / Kimi `toolCallId`）——计划文件卡与
+    /// 工具结果同属一个事件，身份必须一致。
+    fn tool_result_with_plan_ref_event(
+        content: impl Into<String>,
+        ts: Option<i64>,
+        event_id: Option<String>,
+    ) -> Vec<Self> {
         let text: String = content.into();
-        let mut out = vec![Self::text("tool-result", text.clone(), ts)];
+        let mut out =
+            vec![Self::text("tool-result", text.clone(), ts).with_event_id(event_id.clone())];
         if let Some(path) = extract_plan_file_ref(&text) {
-            out.push(Self::plan_card("plan-file", path, ts, None));
+            out.push(Self::plan_card("plan-file", path, ts, None).with_event_id(event_id));
         }
         out
     }
@@ -287,9 +945,16 @@ impl SessionMessage {
             tool_name: name,
             tool_args: args,
             collapsed: true,
+            event_id: None,
             media: Vec::new(),
             blocks: Vec::new(),
         }
+    }
+
+    /// 附着原生事件身份（仅后端内部；不改 JSON 契约）。
+    fn with_event_id(mut self, event_id: Option<String>) -> Self {
+        self.event_id = event_id;
+        self
     }
 }
 
@@ -367,7 +1032,49 @@ pub fn read_session_messages(
     session_id: &str,
     limit: usize,
 ) -> Result<MessagesPage, String> {
-    let home = dirs::home_dir().ok_or_else(|| "无法确定用户主目录".to_string())?;
+    read_session_messages_prod(agent_type, session_id, limit, false)
+}
+
+/// 测试用生产读口：与  共用**同一 home 覆写**
+/// （），确保展示投影与严格原生证据读同一份临时存储。
+#[cfg(test)]
+pub(crate) fn read_session_messages_for_native_test(
+    tool: &str,
+    sid: &str,
+    limit: usize,
+) -> Result<MessagesPage, String> {
+    let home = native_home().ok_or_else(|| "no native home".to_string())?;
+    let (dsh, kimi) = read_env_homes();
+    read_session_messages_impl(
+        &home,
+        dsh.as_deref(),
+        kimi.as_deref(),
+        tool,
+        sid,
+        limit,
+        0,
+        false,
+    )
+}
+
+/// **严格读入口**（B2.3 复审 Critical 1）：确认链专用——JSONL 读失败返回
+/// `Err`（不得吞成空页）。展示层继续走 [`read_session_messages`] 的空页降级。
+pub fn read_session_messages_strict(
+    agent_type: &str,
+    session_id: &str,
+    limit: usize,
+) -> Result<MessagesPage, String> {
+    read_session_messages_prod(agent_type, session_id, limit, true)
+}
+
+fn read_session_messages_prod(
+    agent_type: &str,
+    session_id: &str,
+    limit: usize,
+    strict: bool,
+) -> Result<MessagesPage, String> {
+    let home = dirs::home_dir()
+        .ok_or_else(|| "CONTENT_HOME_UNAVAILABLE: 无法确定用户主目录".to_string())?;
     // env 只在生产薄壳读取（fix round 1 Important 1；读取归口 read_env_homes，
     // 终审 Important 1 起 files.rs 生产薄壳同源复用）
     let (dsh_env, kimi_env) = read_env_homes();
@@ -379,6 +1086,7 @@ pub fn read_session_messages(
         session_id,
         limit,
         0,
+        strict,
     )
 }
 
@@ -389,12 +1097,16 @@ pub fn read_session_messages_with(
     session_id: &str,
     limit: usize,
 ) -> Result<MessagesPage, String> {
-    read_session_messages_impl(home, None, None, agent_type, session_id, limit, 0)
+    read_session_messages_impl(home, None, None, agent_type, session_id, limit, 0, false)
 }
 
 /// 派发核（env 双参注入，dsh/kimi 消费；kimi 的 resolve_data_root 双参模式同款）。
 /// `pub(crate)`（终审 Important 1）：files.rs 的 env 注入核（extract_file_paths_with_env）
-/// 同源复用——文件面板提取与 /session-messages 走同一派发路径
+/// 同源复用——文件面板提取与 /session-messages 走同一派发路径。
+///
+/// `strict`（B2.3 复审）：JSONL 家经严格尾读（I/O 错误 → Err）；SQLite 家查询
+/// 失败本就返回 Err，无动态空页降级。
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn read_session_messages_impl(
     home: &Path,
     dsh_env_home: Option<&str>,
@@ -403,6 +1115,7 @@ pub(crate) fn read_session_messages_impl(
     session_id: &str,
     limit: usize,
     skip: usize,
+    strict: bool,
 ) -> Result<MessagesPage, String> {
     // 防御：空 session_id 直接拒绝（各工具文件名/SQL 均以 id 拼 key，空串会形成
     // ".jsonl" 这类危险形态）；路径分隔符与 ".." 拒绝——claude/workbuddy 的文件
@@ -420,17 +1133,23 @@ pub(crate) fn read_session_messages_impl(
         ));
     }
     let limit = limit.clamp(1, 1000);
-    match agent_type {
-        "zcode" => read_zcode_messages_with(home, session_id, limit),
+    let mut pg = match agent_type {
+        "zcode" => read_zcode_messages_with(home, session_id, limit, strict),
         "dsh" => read_dsh_messages_with(home, dsh_env_home, session_id, limit, skip),
-        "claude" => read_claude_messages_with(home, session_id, limit),
-        "codex" => read_codex_messages_with(home, session_id, limit),
-        "kimi" => read_kimi_messages_with(home, kimi_env_home, session_id, limit),
-        "workbuddy" => read_workbuddy_messages_with(home, session_id, limit),
-        "opencode" => read_opencode_messages_with(home, session_id, limit),
-        "openclaw" => read_openclaw_messages_with(home, session_id, limit),
-        _ => Err(format!("CONTENT_UNKNOWN_TOOL: 未知工具: {agent_type}")),
+        "claude" => read_claude_messages_with(home, session_id, limit, strict),
+        "codex" => read_codex_messages_with(home, session_id, limit, strict),
+        "kimi" => read_kimi_messages_with(home, kimi_env_home, session_id, limit, strict),
+        "workbuddy" => read_workbuddy_messages_with(home, session_id, limit, strict),
+        "opencode" => read_opencode_messages_with(home, session_id, limit, strict),
+        "openclaw" => read_openclaw_messages_with(home, session_id, limit, strict),
+        _ => return Err(format!("CONTENT_UNKNOWN_TOOL: 未知工具: {agent_type}")),
+    }?;
+    // 修复轮 4：严格模式下「页满 = 可能仍有更早消息」——已分页裁剪，不能证明
+    // 历史完整（SQLite 家没有字节窗标记），保守置 truncated（确认层据此 Unknown）。
+    if strict && pg.messages.len() >= limit {
+        pg.truncated = true;
     }
+    Ok(pg)
 }
 
 // ============================================================
@@ -449,14 +1168,65 @@ fn finalize(mut msgs: Vec<SessionMessage>, limit: usize) -> Vec<SessionMessage> 
     msgs
 }
 
-/// 组页小件：finalize + 截断标记打包（各工具读取器统一出口）
+/// 组页小件：finalize + 截断标记打包（各工具读取器统一出口）。
+/// 修复轮 4：**最终 limit 裁剪也置 truncated**（丢头 = 页面不完整）。
 fn page(msgs: Vec<SessionMessage>, limit: usize, truncated: bool) -> MessagesPage {
+    let dropped_by_limit = msgs.len() > limit;
     MessagesPage {
         messages: finalize(msgs, limit),
-        truncated,
+        truncated: truncated || dropped_by_limit,
         cwd: None,
         older_before: None,
         dsh_model_summary: None,
+    }
+}
+
+/// JSONL 尾读单点（B2.3 复审 Critical 1）：展示模式保持「读失败 = 空页」降级；
+/// 严格模式（确认链）把 I/O 错误上抛为 Err——绝不把读失败伪装成「没有新消息」。
+fn read_jsonl_lines(
+    path: &Path,
+    max_lines: usize,
+    max_bytes: u64,
+    strict: bool,
+) -> Result<(Vec<String>, bool), String> {
+    if strict {
+        crate::monitor::jsonl::read_recent_lines_with_budget_strict(path, max_lines, max_bytes)
+            .map_err(|e| format!("CONTENT_READ_FAILED: 读取内容失败: {e}"))
+    } else {
+        Ok(crate::monitor::jsonl::read_recent_lines_with_budget(
+            path, max_lines, max_bytes,
+        ))
+    }
+}
+
+fn collect_sql_rows<T>(
+    rows: impl Iterator<Item = rusqlite::Result<T>>,
+    strict: bool,
+) -> Result<Vec<T>, String> {
+    if strict {
+        rows.collect::<rusqlite::Result<Vec<_>>>()
+            .map_err(|e| format!("CONTENT_READ_FAILED: SQL 行解码失败: {e}"))
+    } else {
+        Ok(rows.filter_map(Result::ok).collect())
+    }
+}
+
+/// 原始 SQL 行数必须在丢弃无法解码的行或映射前记录。
+fn collect_sql_page<T>(
+    rows: impl Iterator<Item = rusqlite::Result<T>>,
+    strict: bool,
+    limit: usize,
+) -> Result<(Vec<T>, bool), String> {
+    let mut raw_count = 0usize;
+    let values = collect_sql_rows(rows.inspect(|_| raw_count += 1), strict)?;
+    Ok((values, raw_count >= limit))
+}
+
+fn parse_sql_json(data: &str, strict: bool) -> Result<Option<serde_json::Value>, String> {
+    match serde_json::from_str(data) {
+        Ok(value) => Ok(Some(value)),
+        Err(error) if strict => Err(format!("CONTENT_READ_FAILED: SQL JSON 解码失败: {error}")),
+        Err(_) => Ok(None),
     }
 }
 
@@ -615,6 +1385,7 @@ fn read_zcode_projection_with(
     home: &Path,
     session_id: &str,
     limit: usize,
+    strict: bool,
 ) -> Result<(ZcodeProjection, ZcodeAttachmentRefs), String> {
     use crate::monitor::zcode_parser::ZcodeRoots;
     // limit 夹取 [1,1000] 在投影内自持（派发核同款幂等口径）：附件锚点路径
@@ -655,7 +1426,8 @@ fn read_zcode_projection_with(
         })
         .map_err(|e| format!("CONTENT_ZCODE_QUERY_FAIL: ZCode 查询失败: {e}"))?;
     // 查询取「最新在前」，反转为文件序（旧 → 新）
-    let mut messages: Vec<(String, String, Option<i64>)> = rows.filter_map(|r| r.ok()).collect();
+    let (mut messages, raw_truncated): (Vec<(String, String, Option<i64>)>, bool) =
+        collect_sql_page(rows, strict, limit)?;
     messages.reverse();
     // 会话不存在（0 行）→ Err（404 语义），与「存在但无消息条目」区分
     if messages.is_empty() {
@@ -665,7 +1437,7 @@ fn read_zcode_projection_with(
     }
 
     // parts 按 message_id 分组（IN 子句单查询，保序同 load_parts_for_messages）
-    let parts = zcode_parts_by_message(&conn, &messages)?;
+    let parts = zcode_parts_by_message(&conn, &messages, strict)?;
 
     // (owner 数据库 message ID, 显示条目)——seq 由 finalize_with_sources 统一重排
     let mut out: Vec<(String, SessionMessage)> = Vec::new();
@@ -690,8 +1462,8 @@ fn read_zcode_projection_with(
                 }
             }
         }
-        let Ok(v) = serde_json::from_str::<serde_json::Value>(data) else {
-            continue; // data 损坏 → 跳过该消息（防御）
+        let Some(v) = parse_sql_json(data, strict)? else {
+            continue;
         };
         let role = v.get("role").and_then(|r| r.as_str()).unwrap_or_default();
         // 合成注入整条跳过（Z-P2 新口径，2026-10-18 适配追记③同步）：判据单点
@@ -768,12 +1540,13 @@ fn read_zcode_projection_with(
             _ => {} // 未知角色 → 跳过
         }
     }
-    // SQLite 查询自带 LIMIT：无「头部截断」语义（truncated 恒 false，Bug 1 契约）
+    // SQL 原始查询满 LIMIT 时，展示与确认页都必须声明候选集可能不完整。
+    let mapped_overflow = out.len() > limit;
     let (messages, source_anchors) = finalize_with_sources(out, limit);
     let proj = ZcodeProjection {
         messages: MessagesPage {
             messages,
-            truncated: false,
+            truncated: raw_truncated || mapped_overflow,
             cwd: None,
             // ZCode SQLite 读取面不支持续页游标（键缺席，与同文件其它非 DSH 面一致）
             older_before: None,
@@ -804,8 +1577,9 @@ fn read_zcode_messages_with(
     home: &Path,
     session_id: &str,
     limit: usize,
+    strict: bool,
 ) -> Result<MessagesPage, String> {
-    read_zcode_projection_with(home, session_id, limit).map(|(proj, _)| proj.messages)
+    read_zcode_projection_with(home, session_id, limit, strict).map(|(proj, _)| proj.messages)
 }
 
 /// M5 B2：zcode 用户附件第二抽取源——窗口内消息的 part 表 `type=file` 行
@@ -823,7 +1597,7 @@ pub(crate) fn read_zcode_attachment_refs_with(
     session_id: &str,
     limit: usize,
 ) -> Vec<(i64, String, Option<i64>)> {
-    match read_zcode_projection_with(home, session_id, limit) {
+    match read_zcode_projection_with(home, session_id, limit, false) {
         Ok((_, refs)) => refs,
         Err(_) => Vec::new(),
     }
@@ -833,6 +1607,7 @@ pub(crate) fn read_zcode_attachment_refs_with(
 fn zcode_parts_by_message(
     conn: &rusqlite::Connection,
     messages: &[(String, String, Option<i64>)],
+    strict: bool,
 ) -> Result<std::collections::HashMap<String, Vec<serde_json::Value>>, String> {
     let mut map: std::collections::HashMap<String, Vec<serde_json::Value>> =
         std::collections::HashMap::new();
@@ -862,8 +1637,8 @@ fn zcode_parts_by_message(
             Ok((sqlite_text(row, 0)?, sqlite_text(row, 1)?))
         })
         .map_err(|e| format!("CONTENT_ZCODE_PARTS_QUERY_FAIL: ZCode parts 查询失败: {e}"))?;
-    for row in rows.filter_map(|r| r.ok()) {
-        if let Ok(v) = serde_json::from_str::<serde_json::Value>(&row.1) {
+    for row in collect_sql_rows(rows, strict)? {
+        if let Some(v) = parse_sql_json(&row.1, strict)? {
             map.entry(row.0).or_default().push(v);
         }
     }
@@ -1386,12 +2161,20 @@ fn map_dsh_events(events: &[crate::monitor::dsh::log::DshEvent]) -> Vec<SessionM
                                     present_calls.insert(id, out.len());
                                 }
                             }
-                            out.push(SessionMessage::tool_call(
-                                tool_summary(name),
-                                ts,
-                                name.map(String::from),
-                                args,
-                            ));
+                            let event_id = c
+                                .get("id")
+                                .and_then(|x| x.as_str())
+                                .or_else(|| e.data.get("callId").and_then(|x| x.as_str()))
+                                .map(|id| format!("dsh:call:{id}"));
+                            out.push(
+                                SessionMessage::tool_call(
+                                    tool_summary(name),
+                                    ts,
+                                    name.map(String::from),
+                                    args,
+                                )
+                                .with_event_id(event_id),
+                            );
                         }
                         _ => {}
                     }
@@ -1483,14 +2266,12 @@ fn read_claude_messages_with(
     home: &Path,
     session_id: &str,
     limit: usize,
+    strict: bool,
 ) -> Result<MessagesPage, String> {
     let path = find_jsonl_in_projects(home, ".claude", session_id)?;
     // Bug 1：字节窗随 limit 放大（byte_budget），头部截断经 truncated 上报
-    let (lines, truncated) = crate::monitor::jsonl::read_recent_lines_with_budget(
-        &path,
-        line_budget(limit),
-        byte_budget(limit),
-    );
+    let (lines, truncated) =
+        read_jsonl_lines(&path, line_budget(limit), byte_budget(limit), strict)?;
     Ok(page(map_claude_lines(&lines), limit, truncated))
 }
 
@@ -1536,8 +2317,14 @@ fn map_claude_lines(lines: &[String]) -> Vec<SessionMessage> {
                                     .get("content")
                                     .and_then(content_block_text)
                                     .unwrap_or_else(|| "工具结果".to_string());
+                                let event_id = b
+                                    .get("tool_use_id")
+                                    .and_then(|x| x.as_str())
+                                    .map(|id| format!("claude:tool_result:{id}"));
                                 // T7：含计划文件引用 → 追加计划文件卡（形态判据跨工具）
-                                out.extend(SessionMessage::tool_result_with_plan_ref(text, ts));
+                                out.extend(SessionMessage::tool_result_with_plan_ref_event(
+                                    text, ts, event_id,
+                                ));
                             }
                             _ => {}
                         }
@@ -1572,12 +2359,20 @@ fn map_claude_lines(lines: &[String]) -> Vec<SessionMessage> {
                                 .get("input")
                                 .filter(|v| !v.is_null())
                                 .and_then(|v| serde_json::to_string(v).ok());
-                            out.push(SessionMessage::tool_call(
-                                tool_summary(name),
-                                ts,
-                                name.map(String::from),
-                                args,
-                            ));
+                            let event_id = b
+                                .get("id")
+                                .and_then(|x| x.as_str())
+                                .or_else(|| v.get("uuid").and_then(|x| x.as_str()))
+                                .map(|id| format!("claude:tool_use:{id}"));
+                            out.push(
+                                SessionMessage::tool_call(
+                                    tool_summary(name),
+                                    ts,
+                                    name.map(String::from),
+                                    args,
+                                )
+                                .with_event_id(event_id),
+                            );
                         }
                         _ => {}
                     }
@@ -1712,7 +2507,8 @@ pub fn read_claude_subagent_messages(
     subagent_id: &str,
     limit: usize,
 ) -> Result<MessagesPage, String> {
-    let home = dirs::home_dir().ok_or_else(|| "无法确定用户主目录".to_string())?;
+    let home = dirs::home_dir()
+        .ok_or_else(|| "CONTENT_HOME_UNAVAILABLE: 无法确定用户主目录".to_string())?;
     read_claude_subagent_messages_with(&home, session_id, subagent_id, limit)
 }
 
@@ -1750,14 +2546,168 @@ pub(crate) fn read_claude_subagent_messages_with(
 // Codex：rollout JSONL（CLI 线路）→ 未命中回退 thread_history SQLite（APP 线路）
 // ============================================================
 
+/// 确认周期内固定使用的 rollout 文件身份（修复轮 5 Critical 2）：
+/// 周期开始打开一次文件句柄并记录 path + (unix) dev/inode + size/mtime；
+/// 基线与复查只读该句柄。每次复查校验 dev/inode、size 不得回退（截短）、
+/// 同 size 下 mtime 变化（原地替换）→ Err；正常追加允许并刷新 size/mtime。
+struct CodexPinFile {
+    session_id: String,
+    path: std::path::PathBuf,
+    file: std::fs::File,
+    #[cfg(unix)]
+    dev: u64,
+    #[cfg(unix)]
+    ino: u64,
+    size: u64,
+    mtime: std::time::SystemTime,
+}
+
+thread_local! {
+    static CODEX_CONFIRM_PIN: std::cell::RefCell<Option<Result<CodexPinFile, String>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// 确认周期守卫：Drop 时清除线程内 pin（关闭文件句柄）。
+pub(crate) struct ConfirmCycleGuard;
+
+impl Drop for ConfirmCycleGuard {
+    fn drop(&mut self) {
+        CODEX_CONFIRM_PIN.with(|cell| *cell.borrow_mut() = None);
+    }
+}
+
+/// 开始一个确认周期：codex 先严格定位 rollout 并打开/钉住文件句柄；其余工具空操作。
+/// 必须在基线捕获**之前**调用，并在全部复查结束后 Drop。
+pub(crate) fn begin_confirm_cycle(tool: &str, session_id: &str) -> ConfirmCycleGuard {
+    let state = if tool == "codex" {
+        let sessions_dir = dirs::home_dir()
+            .map(|home| home.join(".codex").join("sessions"))
+            .ok_or_else(|| "CONTENT_HOME_UNAVAILABLE: 无法确定用户主目录".to_string());
+        Some(match sessions_dir {
+            Ok(dir) => resolve_codex_pin_in(&dir, session_id),
+            Err(e) => Err(e),
+        })
+    } else {
+        None
+    };
+    CODEX_CONFIRM_PIN.with(|cell| *cell.borrow_mut() = state);
+    ConfirmCycleGuard
+}
+
+#[cfg(test)]
+pub(crate) fn begin_confirm_cycle_at(home: &Path, session_id: &str) -> ConfirmCycleGuard {
+    let state = Some(resolve_codex_pin_in(
+        &home.join(".codex").join("sessions"),
+        session_id,
+    ));
+    CODEX_CONFIRM_PIN.with(|cell| *cell.borrow_mut() = state);
+    ConfirmCycleGuard
+}
+
+fn resolve_codex_pin_in(sessions_dir: &Path, session_id: &str) -> Result<CodexPinFile, String> {
+    let path = locate_codex_rollout(sessions_dir, session_id, true)?;
+    let file = std::fs::File::open(&path)
+        .map_err(|e| format!("CONTENT_READ_FAILED: rollout pin 打开失败: {e}"))?;
+    let meta = file
+        .metadata()
+        .map_err(|e| format!("CONTENT_READ_FAILED: rollout pin stat 失败: {e}"))?;
+    let size = meta.len();
+    let mtime = meta.modified().unwrap_or(std::time::UNIX_EPOCH);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        Ok(CodexPinFile {
+            session_id: session_id.to_string(),
+            path,
+            file,
+            dev: meta.dev(),
+            ino: meta.ino(),
+            size,
+            mtime,
+        })
+    }
+    #[cfg(not(unix))]
+    {
+        Ok(CodexPinFile {
+            session_id: session_id.to_string(),
+            path,
+            file,
+            size,
+            mtime,
+        })
+    }
+}
+
+/// 读 pin 文件（同一句柄；不定位、不枚举）。身份失效/截短/原地替换 → Err。
+fn read_codex_pinned(
+    pin: &mut CodexPinFile,
+    limit: usize,
+    session_id: &str,
+) -> Result<MessagesPage, String> {
+    if pin.session_id != session_id {
+        return Err("CONTENT_CODEX_PIN_MISMATCH: 确认周期 pinned 会话不一致".to_string());
+    }
+    // 身份以**路径的当前 stat** 为准（句柄仍指向旧 inode 时也能发现替换）
+    let meta = std::fs::metadata(&pin.path)
+        .map_err(|e| format!("CONTENT_READ_FAILED: rollout pin stat 失败: {e}"))?;
+    let len = meta.len();
+    let mtime = meta.modified().unwrap_or(std::time::UNIX_EPOCH);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if meta.dev() != pin.dev || meta.ino() != pin.ino {
+            return Err("CONTENT_CODEX_PIN_CHANGED: rollout 文件身份已变化".to_string());
+        }
+    }
+    // 截短 = 文件被重写/截断；同 size 但 mtime 变化 = 原地替换（追加会增大 size）。
+    if len < pin.size {
+        return Err("CONTENT_CODEX_PIN_TRUNCATED: rollout 文件被截短".to_string());
+    }
+    if len == pin.size && mtime != pin.mtime {
+        return Err("CONTENT_CODEX_PIN_CHANGED: rollout 内容被原地替换".to_string());
+    }
+    let (lines, truncated) = crate::monitor::jsonl::read_recent_lines_from_handle(
+        &mut pin.file,
+        line_budget(limit),
+        byte_budget(limit),
+    )
+    .map_err(|e| format!("CONTENT_READ_FAILED: rollout pin 读取失败: {e}"))?;
+    // 正常追加后刷新水位（下一轮以新 size/mtime 为基准）
+    if let Ok(latest) = std::fs::metadata(&pin.path) {
+        pin.size = latest.len();
+        pin.mtime = latest.modified().unwrap_or(std::time::UNIX_EPOCH);
+    }
+    let mut pg = page(map_codex_lines(&lines), limit, truncated);
+    pg.cwd = rollout_session_cwd(&pin.path);
+    Ok(pg)
+}
+
 fn read_codex_messages_with(
     home: &Path,
     session_id: &str,
     limit: usize,
+    strict: bool,
 ) -> Result<MessagesPage, String> {
+    // 严格确认链（修复轮 3/4 Critical）：**单源 + 固定文件身份**。
+    // 周期 pin 存在时只读 pin 文件（身份变化 → Err），绝不重新枚举/换源；
+    // 无 pin（异常调用序）才做一次严格定位，仍不回退 thread_history。
+    if strict {
+        let pinned = CODEX_CONFIRM_PIN.with(|cell| {
+            let mut borrowed = cell.borrow_mut();
+            match borrowed.as_mut() {
+                None => None,
+                Some(Err(e)) => Some(Err(e.clone())),
+                Some(Ok(pin)) => Some(read_codex_pinned(pin, limit, session_id)),
+            }
+        });
+        if let Some(result) = pinned {
+            return result;
+        }
+        return read_codex_rollout_with(home, session_id, limit, true);
+    }
     // 路线 1：rollout JSONL（CLI 前端线路；两条线路共享同一会话 id 空间——
     // codex_thread_parser 以 rollout session id 排除 DB 侧重复出卡，即此结论）
-    if let Ok(msgs) = read_codex_rollout_with(home, session_id, limit) {
+    if let Ok(msgs) = read_codex_rollout_with(home, session_id, limit, false) {
         return Ok(msgs);
     }
     // 路线 2：thread_history_*.sqlite 内容投影（APP 线路；remote_control 活跃对话
@@ -1771,35 +2721,83 @@ fn read_codex_messages_with(
 }
 
 /// rollout 递归收集（sessions/<y>/<m>/<d>/rollout-*.jsonl；codex_parser
-/// is_rollout_file 判据的本地同款——原函数私有，判据三行不值得跨模块提权）
-fn collect_rollout_files(dir: &Path, out: &mut Vec<std::path::PathBuf>) {
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return;
+/// is_rollout_file 判据的本地同款——原函数私有，判据三行不值得跨模块提权）。
+/// `strict`（修复轮 3 Critical 1）：目录存在但读失败 → Err（确认链不得折叠成
+/// 「目录为空」）；展示模式保持静默跳过。
+fn collect_rollout_files(
+    dir: &Path,
+    out: &mut Vec<std::path::PathBuf>,
+    strict: bool,
+) -> Result<(), String> {
+    let entries = match std::fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(e) => {
+            // 严格确认链：任何目录枚举失败（含不存在）都 Err → Unknown；
+            // 不依赖 exists() 猜测、不静默空集（修复轮 5 Critical 2）。
+            if strict {
+                return Err(format!("CONTENT_READ_FAILED: rollout 目录读失败: {e}"));
+            }
+            return Ok(());
+        }
     };
-    for e in entries.flatten() {
-        let p = e.path();
-        if p.is_dir() {
-            collect_rollout_files(&p, out);
-        } else if p
-            .file_name()
-            .and_then(|n| n.to_str())
-            .map(|n| n.starts_with("rollout") && n.ends_with(".jsonl"))
-            .unwrap_or(false)
+    for entry in entries {
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(e) => {
+                if strict {
+                    return Err(format!("CONTENT_READ_FAILED: rollout 目录项读失败: {e}"));
+                }
+                continue;
+            }
+        };
+        let p = entry.path();
+        let file_type = match entry.file_type() {
+            Ok(file_type) => file_type,
+            Err(e) => {
+                if strict {
+                    return Err(format!(
+                        "CONTENT_READ_FAILED: rollout 目录项类型读失败: {e}"
+                    ));
+                }
+                continue;
+            }
+        };
+        if file_type.is_dir() {
+            collect_rollout_files(&p, out, strict)?;
+        } else if file_type.is_file()
+            && p.file_name()
+                .and_then(|n| n.to_str())
+                .map(|n| n.starts_with("rollout") && n.ends_with(".jsonl"))
+                .unwrap_or(false)
         {
             out.push(p);
         }
     }
+    Ok(())
 }
 
-/// rollout 首行 session_meta → 会话 id（payload.id；缺失/损坏 None）
-fn rollout_session_id(path: &Path) -> Option<String> {
-    let first = crate::monitor::jsonl::read_first_lines(path, 1)
-        .into_iter()
-        .next()?;
-    let v: serde_json::Value = serde_json::from_str(&first).ok()?;
-    v.pointer("/payload/id")
+/// rollout 首行 session_meta → 会话 id（payload.id；缺失/损坏 None）。
+/// `strict`：首行 I/O 错误 → Err（不得折叠成「未找到」后换源）。
+fn rollout_session_id(path: &Path, strict: bool) -> Result<Option<String>, String> {
+    let first = if strict {
+        match crate::monitor::jsonl::read_first_lines_strict(path, 1) {
+            Ok(lines) => lines.into_iter().next(),
+            Err(e) => return Err(format!("CONTENT_READ_FAILED: rollout 首行读失败: {e}")),
+        }
+    } else {
+        crate::monitor::jsonl::read_first_lines(path, 1)
+            .into_iter()
+            .next()
+    };
+    let Some(first) = first else {
+        return Ok(None);
+    };
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(&first) else {
+        return Ok(None);
+    };
+    Ok(v.pointer("/payload/id")
         .and_then(|i| i.as_str())
-        .map(String::from)
+        .map(String::from))
 }
 
 /// rollout 首行 session_meta → 会话工作目录（payload.cwd；缺失/损坏 None）。
@@ -1825,9 +2823,10 @@ fn rollout_session_cwd(path: &Path) -> Option<String> {
 fn locate_codex_rollout(
     sessions_dir: &Path,
     session_id: &str,
+    strict: bool,
 ) -> Result<std::path::PathBuf, String> {
     let mut files = Vec::new();
-    collect_rollout_files(sessions_dir, &mut files);
+    collect_rollout_files(sessions_dir, &mut files, strict)?;
     if files.is_empty() {
         return Err("CONTENT_CODEX_ROLLOUT_EMPTY: codex rollout 目录为空".to_string());
     }
@@ -1841,13 +2840,13 @@ fn locate_codex_rollout(
             .map(|n| n.contains(session_id))
             .unwrap_or(false)
     }) {
-        if rollout_session_id(f).as_deref() == Some(session_id) {
+        if rollout_session_id(f, strict)?.as_deref() == Some(session_id) {
             hit = Some(f.clone());
         }
     }
     if hit.is_none() {
         for f in &files {
-            if rollout_session_id(f).as_deref() == Some(session_id) {
+            if rollout_session_id(f, strict)?.as_deref() == Some(session_id) {
                 hit = Some(f.clone());
                 break;
             }
@@ -1860,15 +2859,12 @@ fn read_codex_rollout_with(
     home: &Path,
     session_id: &str,
     limit: usize,
+    strict: bool,
 ) -> Result<MessagesPage, String> {
     let sessions_dir = home.join(".codex").join("sessions");
-    let f = locate_codex_rollout(&sessions_dir, session_id)?;
+    let f = locate_codex_rollout(&sessions_dir, session_id, strict)?;
     // Bug 1：字节窗随 limit 放大，头部截断经 truncated 上报
-    let (lines, truncated) = crate::monitor::jsonl::read_recent_lines_with_budget(
-        &f,
-        line_budget(limit),
-        byte_budget(limit),
-    );
+    let (lines, truncated) = read_jsonl_lines(&f, line_budget(limit), byte_budget(limit), strict)?;
     let mut pg = page(map_codex_lines(&lines), limit, truncated);
     // 会话产物批（2026-10-13）：cwd 作相对路径产物的解析基准。这里会**再读一次**
     // rollout 首行（rollout_session_id 已读过一次）——每请求 1 次、微秒级，代价可忽略
@@ -1897,7 +2893,7 @@ pub(crate) fn read_codex_local_images_refs_with(
     limit: usize,
 ) -> Vec<(i64, String, Option<i64>)> {
     let sessions_dir = home.join(".codex").join("sessions");
-    let Ok(f) = locate_codex_rollout(&sessions_dir, session_id) else {
+    let Ok(f) = locate_codex_rollout(&sessions_dir, session_id, false) else {
         return Vec::new();
     };
     let (lines, _truncated) = crate::monitor::jsonl::read_recent_lines_with_budget(
@@ -2022,6 +3018,34 @@ pub(crate) fn read_codex_generated_image_refs_with(
         .collect()
 }
 
+/// Codex CLI `request_user_input_async` 的只读题文。
+///
+/// 只认精确工具名和 rollout 实际的字符串 arguments；整组 questions 都必须含非空字符串
+/// question，否则保留原 tool-call，绝不把部分参数或选项 JSON 冒充助手正文。返回每条
+/// `kind=assistant` 的消息后，现有折叠层不会把它归入过程，也不会生成可答卡。
+fn codex_async_question_texts(payload: &serde_json::Value) -> Option<Vec<String>> {
+    if payload.get("name").and_then(|name| name.as_str()) != Some("request_user_input_async") {
+        return None;
+    }
+    let arguments = payload.get("arguments")?.as_str()?;
+    let arguments: serde_json::Value = serde_json::from_str(arguments).ok()?;
+    let questions = arguments.get("questions")?.as_array()?;
+    if questions.is_empty() {
+        return None;
+    }
+    questions
+        .iter()
+        .map(|question| {
+            question
+                .get("question")?
+                .as_str()
+                .map(str::trim)
+                .filter(|text| !text.is_empty())
+                .map(String::from)
+        })
+        .collect()
+}
+
 /// Codex rollout 行 → 统一条目（纯函数；codex_entry_kind 的内容版映射）。
 /// response_item 外壳：message(user/assistant)、function_call、function_call_output、
 /// reasoning(summary)；session_meta / event_msg / turn_context 记账跳过
@@ -2058,24 +3082,44 @@ fn map_codex_lines(lines: &[String]) -> Vec<SessionMessage> {
                 // `<proposed_plan>` 标签时升格一等计划卡（剥标签 + 前导文本保留）
                 if matches!(role, "user" | "assistant") && !text.trim().is_empty() {
                     if role == "assistant" {
-                        out.extend(SessionMessage::assistant_text(text, ts));
+                        let event_id = payload
+                            .get("id")
+                            .and_then(|x| x.as_str())
+                            .map(|id| format!("codex:msg:{id}"));
+                        out.extend(
+                            SessionMessage::assistant_text(text, ts)
+                                .into_iter()
+                                .map(|m| m.with_event_id(event_id.clone())),
+                        );
                     } else {
                         out.push(SessionMessage::text(role, text, ts));
                     }
                 }
             }
             "function_call" => {
+                if let Some(questions) = codex_async_question_texts(payload) {
+                    // 保持该工具调用在原始 assistant 阅读流中的位置与题序；不带 toolName/
+                    // toolArgs，也不构造 pending，因此只是直显题文而不是可答卡或过程行。
+                    out.extend(
+                        questions
+                            .into_iter()
+                            .map(|question| SessionMessage::text("assistant", question, ts)),
+                    );
+                    continue;
+                }
                 let name = payload.get("name").and_then(|t| t.as_str());
                 let args = payload
                     .get("arguments")
                     .and_then(|a| a.as_str())
                     .map(String::from);
-                out.push(SessionMessage::tool_call(
-                    tool_summary(name),
-                    ts,
-                    name.map(String::from),
-                    args,
-                ));
+                let event_id = payload
+                    .get("call_id")
+                    .and_then(|x| x.as_str())
+                    .map(|id| format!("codex:call:{id}"));
+                out.push(
+                    SessionMessage::tool_call(tool_summary(name), ts, name.map(String::from), args)
+                        .with_event_id(event_id),
+                );
             }
             "custom_tool_call" => {
                 // T5（手工验收修复批 D5）：apply_patch 补丁调用——从补丁**头行**提取
@@ -2194,7 +3238,8 @@ fn read_codex_thread_with(
             "CONTENT_CODEX_THREAD_MISSING: codex thread 未命中: {session_id}"
         ));
     };
-    let mut items: Vec<(String, String, Option<i64>)> = rows.filter_map(|r| r.ok()).collect();
+    let (mut items, raw_truncated): (Vec<(String, String, Option<i64>)>, bool) =
+        collect_sql_page(rows, false, line_budget(limit))?;
     if items.is_empty() {
         return Err(format!(
             "CONTENT_CODEX_THREAD_MISSING: codex thread 未命中: {session_id}"
@@ -2281,8 +3326,8 @@ fn read_codex_thread_with(
             _ => {}
         }
     }
-    // SQLite 查询自带 LIMIT：无「头部截断」语义（truncated 恒 false，Bug 1 契约）
-    Ok(page(out, limit, false))
+    // 原始 SQL 行填满查询上限时，展示页亦须报告候选集可能不完整。
+    Ok(page(out, limit, raw_truncated))
 }
 
 // ============================================================
@@ -2294,6 +3339,9 @@ fn read_kimi_messages_with(
     env_home: Option<&str>,
     session_id: &str,
     limit: usize,
+    // 严格/展示共用同一安全路径（无跟链读取失败一律拒绝），故 strict 不再
+    // 改变 kimi 行为；保留形参以维持调用方签名与调用点一致。
+    _strict: bool,
 ) -> Result<MessagesPage, String> {
     use crate::monitor::kimi_parser::{
         parse_session_index, resolve_data_root, resolve_session_dir,
@@ -2321,18 +3369,47 @@ fn read_kimi_messages_with(
     }
     let wire = session_dir.join("agents").join("main").join("wire.jsonl");
     // Bug 1：字节窗随 limit 放大，头部截断经 truncated 上报（kimi 实测 854KB 胖
-    // 会话头部 39.5% 被旧 512KB 恒定窗切掉）
-    let (lines, truncated) = crate::monitor::jsonl::read_recent_lines_with_budget(
-        &wire,
-        line_budget(limit),
-        byte_budget(limit),
-    );
+    // 会话头部 39.5% 被旧 512KB 恒定窗切掉）。
+    // **审批展示/签令牌同源安全**（P1）：本函数同时供养 GET 审批卡正文与
+    // POST resolve_plan_binding（计划文件哈希/令牌），因此与问答证据路径一样
+    // 必须逐级无跟链打开，并核对原生会话身份——否则 A 的 wire 指向 B 日志时，
+    // B 的计划正文会被当作 A 的计划展示并为 A 签令牌。
+    let (lines, truncated) = read_kimi_wire_nofollow(&root.sessions, &wire, limit)?;
+    // 三方判定（P1）：Mismatch = 明确不一致 → 拒绝；Match = 事件流携带且全部
+    // 等于目标 sid → 可签计划令牌；Absent = 事件流未携带身份字段 → 只读降级
+    // （目录归属+无跟链只能证明「位置」，不能证明「身份」）。
+    let identity = kimi_wire_identity(&lines, session_id);
+    if identity == KimiWireIdentity::Mismatch {
+        return Err(format!(
+            "CONTENT_KIMI_WIRE_IDENTITY_MISMATCH: kimi wire 会话身份不符: {session_id}"
+        ));
+    }
     if lines.is_empty() {
         return Err(format!(
             "CONTENT_KIMI_WIRE_UNREADABLE: kimi wire.jsonl 不可读: {session_id}"
         ));
     }
-    let msgs = map_kimi_lines(&lines);
+    // **事件级身份正证**（P1）：计划审批令牌只允许绑定「自带匹配 sessionId 的
+    // 那个原生 interaction.request」。页面级 Match 不够——某一处匹配的 id 不能
+    // 为另一条无 id 的事件借证（跨事件借证）。因此逐行过滤：plan_review 审批
+    // 事件的 `request.sessionId` 缺失/不符 → 该行不参与映射（正文卡与令牌来源
+    // 一并消失 = 只读降级）。
+    // 保留无身份审批事件作为边界，防止前一条 Write 计划文件卡被当作当前审批；
+    // 后续新回合仍可正常展示和审批，历史事件不会使整页永久不可读。
+    let gated: Vec<String> = lines
+        .into_iter()
+        .map(|line| {
+            if kimi_plan_event_identity_ok(&line, session_id) {
+                line
+            } else {
+                serde_json::json!({"type":"context.append_loop_event", "event":{
+                    "type":"tool.result", "toolCallId":"unverified-plan-session", "result":{"output":"CONTENT_KIMI_WIRE_IDENTITY_MISMATCH: 计划审批身份未能核验"}
+                }})
+                .to_string()
+            }
+        })
+        .collect();
+    let msgs = map_kimi_lines(&gated);
     Ok(page(msgs, limit, truncated))
 }
 
@@ -2437,12 +3514,19 @@ pub(crate) fn map_kimi_lines(lines: &[String]) -> Vec<SessionMessage> {
                             Some(v) if !v.is_null() => serde_json::to_string(v).ok(),
                             _ => None,
                         };
-                        out.push(SessionMessage::tool_call(
-                            tool_summary(name),
-                            ts,
-                            name.map(String::from),
-                            args,
-                        ));
+                        let event_id = event
+                            .get("toolCallId")
+                            .and_then(|x| x.as_str())
+                            .map(|id| format!("kimi:tool_call:{id}"));
+                        out.push(
+                            SessionMessage::tool_call(
+                                tool_summary(name),
+                                ts,
+                                name.map(String::from),
+                                args,
+                            )
+                            .with_event_id(event_id),
+                        );
                     }
                     "tool.result" => {
                         // 实测 result 是对象：{"output": "..."}
@@ -2460,7 +3544,13 @@ pub(crate) fn map_kimi_lines(lines: &[String]) -> Vec<SessionMessage> {
                             .unwrap_or_else(|| "工具结果".to_string());
                         // T7：含计划文件引用 → 追加计划文件卡（kimi 计划是一等文件，
                         // 消息流只有 "Wrote N bytes to …/plans/x.md" 一行——图1 诉求）
-                        out.extend(SessionMessage::tool_result_with_plan_ref(text, ts));
+                        let event_id = event
+                            .get("toolCallId")
+                            .and_then(|x| x.as_str())
+                            .map(|id| format!("kimi:tool_result:{id}"));
+                        out.extend(SessionMessage::tool_result_with_plan_ref_event(
+                            text, ts, event_id,
+                        ));
                     }
                     _ => {} // step.begin/end 等边界 → 跳过
                 }
@@ -2491,7 +3581,17 @@ pub(crate) fn map_kimi_lines(lines: &[String]) -> Vec<SessionMessage> {
             // - 两者皆缺 → 零产出（不产空卡，§2.8 兜底）。
             "interaction.request" => {
                 if let Some((plan, path)) = kimi_plan_review_parts(&v) {
-                    out.extend(kimi_plan_cards(plan.as_deref(), path.as_deref(), ts));
+                    let event_id = v
+                        .get("id")
+                        .and_then(|x| x.as_str())
+                        .or_else(|| v.pointer("/request/id").and_then(|x| x.as_str()))
+                        .map(|id| format!("kimi:req:{id}"));
+                    out.extend(kimi_plan_cards(
+                        plan.as_deref(),
+                        path.as_deref(),
+                        ts,
+                        event_id,
+                    ));
                 }
             }
             // metadata / config.update / usage.record / turn.ended / interaction.resolved
@@ -2537,23 +3637,24 @@ fn kimi_plan_review_parts(v: &serde_json::Value) -> Option<(Option<String>, Opti
 /// 与 claude/codex 的升格口径一致（content=计划原文、role=assistant、collapsed=false
 /// ——一等卡默认展开），故前端渲染分支零新增（`SessionDetail.tsx` 的 plan / plan-file
 /// 两个 case 直接接住）。
-fn kimi_plan_cards(plan: Option<&str>, path: Option<&str>, ts: Option<i64>) -> Vec<SessionMessage> {
+fn kimi_plan_cards(
+    plan: Option<&str>,
+    path: Option<&str>,
+    ts: Option<i64>,
+    event_id: Option<String>,
+) -> Vec<SessionMessage> {
     let mut out = Vec::with_capacity(2);
     if let Some(plan) = plan {
-        out.push(SessionMessage::plan_card(
-            "plan",
-            plan.to_string(),
-            ts,
-            None,
-        ));
+        out.push(
+            SessionMessage::plan_card("plan", plan.to_string(), ts, None)
+                .with_event_id(event_id.clone()),
+        );
     }
     if let Some(path) = path {
-        out.push(SessionMessage::plan_card(
-            "plan-file",
-            path.to_string(),
-            ts,
-            None,
-        ));
+        out.push(
+            SessionMessage::plan_card("plan-file", path.to_string(), ts, None)
+                .with_event_id(event_id),
+        );
     }
     out
 }
@@ -2590,14 +3691,12 @@ fn read_workbuddy_messages_with(
     home: &Path,
     session_id: &str,
     limit: usize,
+    strict: bool,
 ) -> Result<MessagesPage, String> {
     let path = find_jsonl_in_projects(home, ".workbuddy", session_id)?;
     // Bug 1：字节窗随 limit 放大，头部截断经 truncated 上报
-    let (lines, truncated) = crate::monitor::jsonl::read_recent_lines_with_budget(
-        &path,
-        line_budget(limit),
-        byte_budget(limit),
-    );
+    let (lines, truncated) =
+        read_jsonl_lines(&path, line_budget(limit), byte_budget(limit), strict)?;
     Ok(page(map_workbuddy_lines(&lines), limit, truncated))
 }
 
@@ -2717,6 +3816,7 @@ fn read_opencode_messages_with(
     home: &Path,
     session_id: &str,
     limit: usize,
+    strict: bool,
 ) -> Result<MessagesPage, String> {
     let db = home
         .join(".local")
@@ -2732,7 +3832,7 @@ fn read_opencode_messages_with(
     // monitor::opencode_parser::Schema::detect（评审 P2 收口：parser/content 双实现
     // 漂移会让状态与内容走不同 schema）
     if crate::monitor::opencode_parser::schema_is_v2(&conn) {
-        return read_opencode_messages_v2(&conn, session_id, limit);
+        return read_opencode_messages_v2(&conn, session_id, limit, strict);
     }
     let sql = format!(
         "SELECT id, data, time_created FROM message WHERE session_id = ?1 \
@@ -2753,16 +3853,18 @@ fn read_opencode_messages_with(
             "CONTENT_OPENCODE_QUERY_FAIL: opencode 查询失败: {session_id}"
         ));
     };
-    let mut messages: Vec<(String, String, Option<i64>)> = rows.filter_map(|r| r.ok()).collect();
+    let (mut messages, raw_truncated): (Vec<(String, String, Option<i64>)>, bool) =
+        collect_sql_page(rows, strict, limit)?;
     if messages.is_empty() {
         return Err(format!(
             "CONTENT_OPENCODE_SESSION_MISSING: opencode 会话不存在: {session_id}"
         ));
     }
+    // 原始 SQL 满 LIMIT 时，展示与确认页都必须声明截断。
     messages.reverse(); // 文件序
     let mut out = Vec::new();
     for (id, data, ts) in &messages {
-        let Ok(mv) = serde_json::from_str::<serde_json::Value>(data) else {
+        let Some(mv) = parse_sql_json(data, strict)? else {
             continue;
         };
         let role = mv.get("role").and_then(|r| r.as_str()).unwrap_or_default();
@@ -2777,8 +3879,8 @@ fn read_opencode_messages_with(
         };
         let prows = pstmt.query_map([id], |row| sqlite_text(row, 0));
         let Ok(prows) = prows else { continue };
-        for pdata in prows.filter_map(|r| r.ok()) {
-            let Ok(pv) = serde_json::from_str::<serde_json::Value>(&pdata) else {
+        for pdata in collect_sql_rows(prows, strict)? {
+            let Some(pv) = parse_sql_json(&pdata, strict)? else {
                 continue;
             };
             match pv.get("type").and_then(|t| t.as_str()).unwrap_or_default() {
@@ -2808,12 +3910,20 @@ fn read_opencode_messages_with(
                         .pointer("/state/input")
                         .filter(|v| !v.is_null())
                         .and_then(|v| serde_json::to_string(v).ok());
-                    out.push(SessionMessage::tool_call(
-                        tool_summary(name),
-                        *ts,
-                        name.map(String::from),
-                        args,
-                    ));
+                    let event_id = pv
+                        .get("id")
+                        .and_then(|x| x.as_str())
+                        .or_else(|| pv.get("callID").and_then(|x| x.as_str()))
+                        .map(|id| format!("opencode:part:{id}"));
+                    out.push(
+                        SessionMessage::tool_call(
+                            tool_summary(name),
+                            *ts,
+                            name.map(String::from),
+                            args,
+                        )
+                        .with_event_id(event_id),
+                    );
                     // ===== 丁T1 复评 F-3：问答类部件的**销卡信号** =====
                     //
                     // 根因：本 reader 的 tool 分支**只产 tool-call、不产 tool-result**
@@ -2850,8 +3960,8 @@ fn read_opencode_messages_with(
             }
         }
     }
-    // SQLite 查询自带 LIMIT：无「头部截断」语义（truncated 恒 false，Bug 1 契约）
-    Ok(page(out, limit, false))
+    // 原始 SQL 满 LIMIT 时，展示与确认页均标记截断。
+    Ok(page(out, limit, raw_truncated))
 }
 
 /// 2.x（`session_v2`/`session_message`）消息读取（D1 定案 §D0-1）。
@@ -2870,6 +3980,7 @@ fn read_opencode_messages_v2(
     conn: &rusqlite::Connection,
     session_id: &str,
     limit: usize,
+    strict: bool,
 ) -> Result<MessagesPage, String> {
     let sql = format!(
         "SELECT type, data, time_created FROM session_message WHERE session_id = ?1 \
@@ -2890,12 +4001,14 @@ fn read_opencode_messages_v2(
             "CONTENT_OPENCODE_QUERY_FAIL: opencode 查询失败: {session_id}"
         ));
     };
-    let mut messages: Vec<(String, String, Option<i64>)> = rows.filter_map(|r| r.ok()).collect();
+    let (mut messages, raw_truncated): (Vec<(String, String, Option<i64>)>, bool) =
+        collect_sql_page(rows, strict, limit)?;
     if messages.is_empty() {
         return Err(format!(
             "CONTENT_OPENCODE_SESSION_MISSING: opencode 会话不存在: {session_id}"
         ));
     }
+    // 原始 SQL 满 LIMIT → 截断
     messages.reverse(); // seq 升序（文件序）
     let mut out = Vec::new();
     for (mtype, data, ts) in &messages {
@@ -2904,7 +4017,7 @@ fn read_opencode_messages_v2(
             "user" | "assistant" => mtype.as_str(),
             _ => continue,
         };
-        let Ok(mv) = serde_json::from_str::<serde_json::Value>(data) else {
+        let Some(mv) = parse_sql_json(data, strict)? else {
             continue;
         };
         // user 消息：文本在 data.text（1.x 同）；assistant：内容在 data.content[]
@@ -2943,12 +4056,20 @@ fn read_opencode_messages_v2(
                         .pointer("/state/input")
                         .filter(|v| !v.is_null())
                         .and_then(|v| serde_json::to_string(v).ok());
-                    out.push(SessionMessage::tool_call(
-                        tool_summary(name),
-                        *ts,
-                        name.map(String::from),
-                        args,
-                    ));
+                    let event_id = c
+                        .get("id")
+                        .and_then(|x| x.as_str())
+                        .or_else(|| c.get("callID").and_then(|x| x.as_str()))
+                        .map(|id| format!("opencode:part:{id}"));
+                    out.push(
+                        SessionMessage::tool_call(
+                            tool_summary(name),
+                            *ts,
+                            name.map(String::from),
+                            args,
+                        )
+                        .with_event_id(event_id),
+                    );
                     // 问答类终态 → 补 tool-result 销卡（与 1.x 路径同判据、同形）
                     if is_answered_question_part(c) {
                         let text = c
@@ -2985,7 +4106,7 @@ fn read_opencode_messages_v2(
             }
         }
     }
-    Ok(page(out, limit, false))
+    Ok(page(out, limit, raw_truncated))
 }
 
 // ============================================================
@@ -3000,6 +4121,7 @@ fn read_openclaw_messages_with(
     home: &Path,
     session_id: &str,
     limit: usize,
+    strict: bool,
 ) -> Result<MessagesPage, String> {
     let db = home.join(".openclaw").join("state").join("openclaw.sqlite");
     if !db.exists() {
@@ -3026,13 +4148,15 @@ fn read_openclaw_messages_with(
     let Ok(rows) = rows else {
         return Err(OPENCLAW_NO_HISTORY.to_string());
     };
-    let events: Vec<(i64, Option<i64>, String)> = rows.filter_map(|r| r.ok()).collect();
+    let (events, raw_truncated): (Vec<(i64, Option<i64>, String)>, bool) =
+        collect_sql_page(rows, strict, line_budget(limit))?;
     if events.is_empty() {
         return Err(OPENCLAW_NO_HISTORY.to_string());
     }
+    // 原始事件行满查询 LIMIT → 截断
     let mut out = Vec::new();
     for (_seq, at, update_json) in &events {
-        let Ok(v) = serde_json::from_str::<serde_json::Value>(update_json) else {
+        let Some(v) = parse_sql_json(update_json, strict)? else {
             continue;
         };
         let update = v
@@ -3091,7 +4215,7 @@ fn read_openclaw_messages_with(
         }
     }
     // SQLite 查询自带 LIMIT：无「头部截断」语义（truncated 恒 false，Bug 1 契约）
-    Ok(page(out, limit, false))
+    Ok(page(out, limit, raw_truncated))
 }
 
 // ============================================================
@@ -3280,6 +4404,7 @@ mod tests {
                 "session-part",
                 limit,
                 skip,
+                false,
             )
             .unwrap();
             assert!(pg.messages.len() <= limit, "单页预算不得超过 limit");
@@ -3333,9 +4458,17 @@ mod tests {
             events.push('\n');
         }
         write_dsh_session_text(&dsh_root, "session-big", &events);
-        let first =
-            read_session_messages_impl(tmp.path(), None, None, "dsh", "session-big", 2000, 0)
-                .unwrap();
+        let first = read_session_messages_impl(
+            tmp.path(),
+            None,
+            None,
+            "dsh",
+            "session-big",
+            2000,
+            0,
+            false,
+        )
+        .unwrap();
         assert_eq!(
             first.messages.len(),
             1000,
@@ -3347,9 +4480,17 @@ mod tests {
             Some(2),
             "游标 = 尾窗起始索引（fix round 重定锚）"
         );
-        let older =
-            read_session_messages_impl(tmp.path(), None, None, "dsh", "session-big", 1000, 2)
-                .unwrap();
+        let older = read_session_messages_impl(
+            tmp.path(),
+            None,
+            None,
+            "dsh",
+            "session-big",
+            1000,
+            2,
+            false,
+        )
+        .unwrap();
         assert_eq!(older.messages.len(), 2, "最旧 2 条全量到位");
         assert!(
             !older.truncated && older.older_before.is_none(),
@@ -3386,9 +4527,17 @@ mod tests {
         };
         write_dsh_session_text(&dsh_root, "session-grow", &build_events(5));
         let limit = 2usize;
-        let first =
-            read_session_messages_impl(tmp.path(), None, None, "dsh", "session-grow", limit, 0)
-                .unwrap();
+        let first = read_session_messages_impl(
+            tmp.path(),
+            None,
+            None,
+            "dsh",
+            "session-grow",
+            limit,
+            0,
+            false,
+        )
+        .unwrap();
         let got0: Vec<String> = first.messages.iter().map(|m| m.content.clone()).collect();
         assert_eq!(got0, ["m3", "m4"], "尾窗首页");
         let cursor = first.older_before.expect("截断首页必须携带游标");
@@ -3407,6 +4556,7 @@ mod tests {
             "session-grow",
             limit,
             cursor as usize,
+            false,
         )
         .unwrap();
         let got1: Vec<String> = second.messages.iter().map(|m| m.content.clone()).collect();
@@ -3418,9 +4568,17 @@ mod tests {
         assert_eq!(second.older_before, Some(1));
 
         // 推进到最旧：truncated=false、游标缺席
-        let last =
-            read_session_messages_impl(tmp.path(), None, None, "dsh", "session-grow", limit, 1)
-                .unwrap();
+        let last = read_session_messages_impl(
+            tmp.path(),
+            None,
+            None,
+            "dsh",
+            "session-grow",
+            limit,
+            1,
+            false,
+        )
+        .unwrap();
         let got2: Vec<String> = last.messages.iter().map(|m| m.content.clone()).collect();
         assert_eq!(got2, ["m0"]);
         assert!(!last.truncated && last.older_before.is_none(), "到最旧即停");
@@ -3629,6 +4787,14 @@ mod tests {
 
     // ==== ZCode（tmp sqlite：message + part 表）====
 
+    #[test]
+    fn strict_sql_decode_errors_are_not_discarded() {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        let mut stmt = conn.prepare("SELECT 'not an integer'").unwrap();
+        let rows = stmt.query_map([], |row| row.get::<_, i64>(0)).unwrap();
+        assert!(collect_sql_rows(rows, true).is_err());
+    }
+
     fn zcode_db(path: &Path) -> Connection {
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         let conn = Connection::open(path).unwrap();
@@ -3811,6 +4977,56 @@ mod tests {
         assert_eq!(msgs[2].seq, 2);
     }
 
+    #[test]
+    fn strict_zcode_reader_rejects_invalid_message_and_part_json() {
+        let tmp = tempfile::tempdir().unwrap();
+        let conn = zcode_db(&tmp.path().join(".zcode/cli/db/db.sqlite"));
+        zcode_msg(&conn, "m1", 1, 1000, "user", "user_prompt");
+        zcode_part(&conn, "p1", "m1", 1, "{broken");
+        assert!(
+            read_session_messages_impl(tmp.path(), None, None, "zcode", SID, 10, 0, true).is_err()
+        );
+        assert!(
+            read_session_messages_impl(tmp.path(), None, None, "zcode", SID, 10, 0, false).is_ok()
+        );
+        conn.execute("UPDATE part SET data = '{}'", []).unwrap();
+        conn.execute("UPDATE message SET data = '{broken'", [])
+            .unwrap();
+        assert!(
+            read_session_messages_impl(tmp.path(), None, None, "zcode", SID, 10, 0, true).is_err()
+        );
+        assert!(
+            read_session_messages_impl(tmp.path(), None, None, "zcode", SID, 10, 0, false).is_ok()
+        );
+    }
+
+    /// 修复轮 5 Critical 1：SQL 原始行数满 LIMIT → 严格确认链 truncated=true
+    /// （floor 不可用）；展示模式保持既有 truncated=false 契约。
+    #[test]
+    fn zcode_strict_raw_limit_marks_truncated() {
+        let tmp = tempfile::tempdir().unwrap();
+        let conn = zcode_db(&tmp.path().join(".zcode/cli/db/db.sqlite"));
+        for i in 0..5 {
+            zcode_msg(&conn, &format!("m{i}"), i, 1000 + i, "user", "user_prompt");
+            zcode_part(
+                &conn,
+                &format!("p{i}"),
+                &format!("m{i}"),
+                1,
+                &format!(r#"{{"type":"text","text":"msg{i}"}}"#),
+            );
+        }
+        let strict_full =
+            read_session_messages_impl(tmp.path(), None, None, "zcode", SID, 5, 0, true).unwrap();
+        assert!(strict_full.truncated, "原始行数满 LIMIT → 严格模式截断");
+        let strict_room =
+            read_session_messages_impl(tmp.path(), None, None, "zcode", SID, 6, 0, true).unwrap();
+        assert!(!strict_room.truncated, "未满 LIMIT → 完整");
+        let display =
+            read_session_messages_impl(tmp.path(), None, None, "zcode", SID, 5, 0, false).unwrap();
+        assert!(display.truncated, "展示模式也必须暴露原始满页截断");
+    }
+
     /// fix round 1 Minor②：limit 夹取边界——0（未传/坏参路径的 0 值）按 1 生效、
     /// 超大值截回上限 1000（读端在 impl 入口 clamp，此处锁定两端行为）。
     /// 两套独立 tmp home（ZCodeRoots 固定读 .zcode/cli/db/db.sqlite，不能同目录换库）
@@ -3847,7 +5063,7 @@ mod tests {
                 &format!(r#"{{"type":"text","text":"big{i}"}}"#),
             );
         }
-        let r = read_session_messages_impl(big.path(), None, None, "zcode", SID, 999_999, 0)
+        let r = read_session_messages_impl(big.path(), None, None, "zcode", SID, 999_999, 0, false)
             .unwrap()
             .messages;
         assert_eq!(r.len(), 1000, "limit 上限截回 1000");
@@ -4165,7 +5381,8 @@ mod tests {
 
         // limit=200：字节窗 512KB → truncated=true，头部行缺席（旧实现的静默截断）
         let page =
-            read_session_messages_impl(tmp.path(), None, None, "claude", UUID, 200, 0).unwrap();
+            read_session_messages_impl(tmp.path(), None, None, "claude", UUID, 200, 0, false)
+                .unwrap();
         assert!(page.truncated, "超窗文件必须报告头部截断");
         assert!(
             !page.messages.iter().any(|m| m.content == "首条指令"),
@@ -4173,9 +5390,64 @@ mod tests {
         );
         // limit=400：字节窗放大到 1MB → 全文件进窗，头部行回归
         let page =
-            read_session_messages_impl(tmp.path(), None, None, "claude", UUID, 400, 0).unwrap();
+            read_session_messages_impl(tmp.path(), None, None, "claude", UUID, 400, 0, false)
+                .unwrap();
         assert!(!page.truncated, "放大窗后不得再报告截断");
         assert_eq!(page.messages[0].content, "首条指令", "头部行必须可见");
+    }
+
+    /// B2.3 复审 Important 2 / Critical 2：真实 JSONL 读取链——目标 user 消息在
+    /// 前、150 条大输出在后（总量 < 512KB 字节窗），严格读仍能拿到该 user 的 ts，
+    /// 确认证据按 ts 判据命中（不被工具输出挤出）。
+    #[test]
+    fn claude_large_tool_burst_keeps_target_user_ts() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join(".claude/projects/-Users-x-demo");
+        std::fs::create_dir_all(&dir).unwrap();
+        let target = "please run tests [mobile Mac]";
+        let mut content = String::new();
+        content.push_str(&format!(
+            r#"{{"type":"user","timestamp":"2026-09-15T00:00:01.000Z","message":{{"role":"user","content":"{target}"}}}}"#
+        ));
+        content.push('\n');
+        for i in 0..150 {
+            let big = "tool-output-line ".repeat(110);
+            content.push_str(&format!(
+                r#"{{"type":"assistant","timestamp":"2026-09-15T00:00:02.000Z","message":{{"role":"assistant","content":[{{"type":"text","text":"{big} #{i}"}}]}}}}"#
+            ));
+            content.push('\n');
+        }
+        std::fs::write(dir.join(format!("{UUID}.jsonl")), content).unwrap();
+
+        let page = read_session_messages_impl(tmp.path(), None, None, "claude", UUID, 200, 0, true)
+            .unwrap();
+        let target_msg = page
+            .messages
+            .iter()
+            .find(|m| m.role == "user" && m.content == target)
+            .unwrap_or_else(|| {
+                panic!(
+                    "目标 user 消息必须仍在窗口内（count={}, truncated={}, first={:?}）",
+                    page.messages.len(),
+                    page.truncated,
+                    page.messages
+                        .first()
+                        .map(|m| m.content.chars().take(40).collect::<String>())
+                )
+            });
+        assert!(target_msg.ts.is_some(), "user 消息必须带 ts 才能做位置判定");
+
+        let baseline = crate::inject::confirm::ConfirmBaseline {
+            available: true,
+            last_user_ts: Some(0),
+            user_contents: Vec::new(),
+            captured_at_ms: 0,
+        };
+        assert_eq!(
+            crate::inject::confirm::confirm_evidence(&page, &baseline, target),
+            crate::inject::confirm::ConfirmEvidence::Hit,
+            "大输出不得把目标 user 挤出 ts 判据"
+        );
     }
 
     #[test]
@@ -4647,6 +5919,116 @@ mod tests {
     }
 
     #[test]
+    fn codex_request_user_input_async_projects_readonly_questions_in_reading_order() {
+        let assistant = |text: &str| {
+            serde_json::json!({
+                "timestamp": "2026-12-04T10:00:00.000Z",
+                "type": "response_item",
+                "payload": {
+                    "type": "message",
+                    "role": "assistant",
+                    "content": [{"type": "output_text", "text": text}]
+                }
+            })
+            .to_string()
+        };
+        let arguments = serde_json::json!({
+            "questions": [
+                {"header": "第一题", "question": "先选择哪个目录？", "options": [{"label": "src"}]},
+                {"header": "第二题", "question": "是否继续？", "options": [{"label": "继续"}]}
+            ]
+        })
+        .to_string();
+        let call = serde_json::json!({
+            "timestamp": "2026-12-04T10:00:01.000Z",
+            "type": "response_item",
+            "payload": {
+                "type": "function_call",
+                "id": "fc_async",
+                "call_id": "call_async",
+                "name": "request_user_input_async",
+                "arguments": arguments
+            }
+        })
+        .to_string();
+        let messages = map_codex_lines(&[assistant("提问前"), call, assistant("提问后")]);
+
+        assert_eq!(messages.len(), 4);
+        assert_eq!(
+            messages.iter().map(|m| m.kind.as_str()).collect::<Vec<_>>(),
+            vec!["assistant", "assistant", "assistant", "assistant"]
+        );
+        assert_eq!(
+            messages
+                .iter()
+                .map(|m| m.content.as_str())
+                .collect::<Vec<_>>(),
+            vec!["提问前", "先选择哪个目录？", "是否继续？", "提问后"]
+        );
+        assert!(messages.iter().all(|message| !message.collapsed));
+        assert!(messages.iter().all(|message| message.tool_name.is_none()));
+        assert!(messages.iter().all(|message| message.tool_args.is_none()));
+    }
+
+    #[test]
+    fn codex_async_question_projection_is_exact_and_ordinary_request_is_unchanged() {
+        let arguments = serde_json::json!({
+            "questions": [{"question": "普通问题", "options": [{"label": "继续"}]}]
+        })
+        .to_string();
+        let call = |name: &str, arguments: serde_json::Value| {
+            serde_json::json!({
+                "type": "response_item",
+                "payload": {
+                    "type": "function_call",
+                    "name": name,
+                    "arguments": arguments,
+                }
+            })
+            .to_string()
+        };
+
+        for line in [
+            call(
+                "request_user_input",
+                serde_json::Value::String(arguments.clone()),
+            ),
+            call(
+                "request_user_input_async_suffix",
+                serde_json::Value::String(arguments.clone()),
+            ),
+            call(
+                "request_user_input_async",
+                serde_json::Value::String("{}".into()),
+            ),
+            call(
+                "request_user_input_async",
+                serde_json::Value::String(
+                    serde_json::json!({"questions": [{"question": "可见"}, {"options": []}]})
+                        .to_string(),
+                ),
+            ),
+            call(
+                "request_user_input_async",
+                serde_json::json!({"questions": [{"question": "对象参数"}]}),
+            ),
+        ] {
+            let messages = map_codex_lines(&[line]);
+            assert_eq!(messages.len(), 1);
+            assert_eq!(messages[0].kind, "tool-call");
+            assert!(messages[0].collapsed);
+            assert_ne!(messages[0].content, "普通问题");
+            assert_ne!(messages[0].content, "可见");
+        }
+        let ordinary = map_codex_lines(&[call(
+            "request_user_input",
+            serde_json::Value::String(arguments),
+        )]);
+        assert_eq!(ordinary[0].tool_name.as_deref(), Some("request_user_input"));
+        assert!(ordinary[0].tool_args.is_some());
+    }
+
+    #[test]
     fn codex_custom_tool_call_extracts_files() {
         // T5（D5）：apply_patch（custom_tool_call）从整条丢弃改为头行提取上板——
         // md×3（新增×2 + 更新×1）/svg×1 出路径、PNG 照旧（view_image 结构化引用）、
@@ -4693,6 +6075,34 @@ mod tests {
         // PNG 照旧 + 串内不误收
         assert!(msgs[1].tool_args.as_deref().unwrap().contains("img.png"));
         assert!(msgs[2].tool_args.as_deref().unwrap().contains("src/lib.rs"));
+    }
+
+    #[test]
+    fn codex_history_display_raw_limit_marks_short_mapped_page_truncated() {
+        let tmp = tempfile::tempdir().unwrap();
+        let db = tmp.path().join(".codex/thread_history_1.sqlite");
+        std::fs::create_dir_all(db.parent().unwrap()).unwrap();
+        let conn = Connection::open(&db).unwrap();
+        conn.execute_batch("CREATE TABLE thread_items (thread_id TEXT, turn_id TEXT, item_id TEXT, rollout_ordinal INTEGER, created_at_ms INTEGER, item_json TEXT NOT NULL, item_type TEXT NOT NULL DEFAULT '');").unwrap();
+        for i in 0..500 {
+            let (kind, data) = if i == 499 {
+                (
+                    "userMessage",
+                    r#"{"type":"userMessage","content":[{"type":"text","text":"late body"}]}"#,
+                )
+            } else {
+                ("unmapped", "{}")
+            };
+            conn.execute("INSERT INTO thread_items (thread_id, item_id, rollout_ordinal, created_at_ms, item_json, item_type) VALUES (?1, ?2, ?3, ?4, ?5, ?6)", rusqlite::params![UUID, format!("i{i}"), i, 1000+i, data, kind]).unwrap();
+        }
+        drop(conn);
+        let page = read_session_messages_with(tmp.path(), "codex", UUID, 3).unwrap();
+        assert_eq!(page.messages.len(), 1, "仅一条原始记录映射出正文");
+        assert_eq!(page.messages[0].content, "late body");
+        assert!(
+            page.truncated,
+            "原始 SQL 行填满 500 行查询上限时必须标记截断"
+        );
     }
 
     #[test]
@@ -4869,14 +6279,14 @@ mod tests {
         // 两份都在 → 快路径胜（文件名内嵌 id 者命中，与 collect_rollout_files 的
         // readdir 序无关——「未排序取首个含 id」提取侧口径）
         assert_eq!(
-            locate_codex_rollout(&sessions, UUID).unwrap(),
+            locate_codex_rollout(&sessions, UUID, false).unwrap(),
             fast,
             "快路径确定性命中，不受 readdir 序影响"
         );
         // 快路径文件缺席（只剩旧形态）→ 全量首行兜底命中
         std::fs::remove_file(&fast).unwrap();
         assert_eq!(
-            locate_codex_rollout(&sessions, UUID).unwrap(),
+            locate_codex_rollout(&sessions, UUID, false).unwrap(),
             legacy,
             "文件名未含 id → 首行 payload.id 兜底"
         );
@@ -4889,7 +6299,7 @@ mod tests {
         )
         .unwrap();
         assert!(
-            locate_codex_rollout(&sessions, UUID)
+            locate_codex_rollout(&sessions, UUID, false)
                 .unwrap_err()
                 .contains("CONTENT_CODEX_ROLLOUT_MISSING"),
             "首行校验不符的文件名巧合不得命中"
@@ -4904,7 +6314,7 @@ mod tests {
         let sessions = tmp.path().join(".codex/sessions");
         std::fs::create_dir_all(&sessions).unwrap();
         assert!(
-            locate_codex_rollout(&sessions, UUID)
+            locate_codex_rollout(&sessions, UUID, false)
                 .unwrap_err()
                 .contains("CONTENT_CODEX_ROLLOUT_EMPTY"),
             "目录存在但无 rollout 文件 → EMPTY"
@@ -4915,11 +6325,60 @@ mod tests {
         )
         .unwrap();
         assert!(
-            locate_codex_rollout(&sessions, UUID)
+            locate_codex_rollout(&sessions, UUID, false)
                 .unwrap_err()
                 .contains("CONTENT_CODEX_ROLLOUT_MISSING"),
             "有文件但 id 全不命中 → MISSING（EMPTY 与 MISSING 语义分立）"
         );
+    }
+
+    /// 修复轮 5 Critical 2：确认周期固定文件句柄；截短/替换 → Err（Unknown），
+    /// 不重新枚举/换源。
+    #[test]
+    fn codex_confirm_pin_detects_truncation_and_replacement() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join(".codex/sessions/2026/12/06");
+        std::fs::create_dir_all(&dir).unwrap();
+        let rollout = dir.join(format!("rollout-2026-12-06T00-00-00-{UUID}.jsonl"));
+        let meta_line = format!(
+            r#"{{"timestamp":"2026-12-06T00:00:00.000Z","type":"session_meta","payload":{{"id":"{UUID}","cwd":"/w"}}}}"#
+        );
+        std::fs::write(&rollout, format!("{meta_line}\n")).unwrap();
+
+        let guard = begin_confirm_cycle_at(tmp.path(), UUID);
+        let ok = read_session_messages_impl(tmp.path(), None, None, "codex", UUID, 50, 0, true);
+        assert!(ok.is_ok(), "pin 首次读取成功: {ok:?}");
+        // 截短：同 inode 写短 → size 回退
+        std::fs::write(&rollout, "").unwrap();
+        let truncated =
+            read_session_messages_impl(tmp.path(), None, None, "codex", UUID, 50, 0, true)
+                .unwrap_err();
+        assert!(
+            truncated.contains("PIN_TRUNCATED"),
+            "截短必须报 PIN_TRUNCATED：{truncated}"
+        );
+        drop(guard);
+
+        // 替换：新周期打开后 remove+重建（新 inode）
+        std::fs::write(&rollout, format!("{meta_line}\n")).unwrap();
+        let guard = begin_confirm_cycle_at(tmp.path(), UUID);
+        assert!(
+            read_session_messages_impl(tmp.path(), None, None, "codex", UUID, 50, 0, true).is_ok()
+        );
+        std::fs::remove_file(&rollout).unwrap();
+        std::fs::write(&rollout, format!("{meta_line}\n")).unwrap();
+        let replaced =
+            read_session_messages_impl(tmp.path(), None, None, "codex", UUID, 50, 0, true)
+                .unwrap_err();
+        #[cfg(unix)]
+        assert!(
+            replaced.contains("PIN_CHANGED"),
+            "替换必须报 PIN_CHANGED：{replaced}"
+        );
+        // 非 unix：只验证确实报错（保持变量在两平台都被消费，避免 dead_code）。
+        #[cfg(not(unix))]
+        assert!(!replaced.is_empty());
+        drop(guard);
     }
 
     /// #69 新函数主行为锁：payload 主判据（字符串 + 对象 path 双形态条目都收）、
@@ -5376,6 +6835,177 @@ mod tests {
         .is_err());
     }
 
+    /// **P1：wire 跨会话冒用**——A 的 wire.jsonl 是指向 B 日志的 symlink 时，
+    /// 展示/审批读口必须拒绝（不能把 B 的计划正文/问答当成 A 的），问答原生
+    /// 证据读口必须 None（不能给 A 签令牌）。
+    #[cfg(unix)]
+    #[test]
+    fn kimi_wire_symlink_to_other_session_is_rejected() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join(".kimi-code");
+        let sessions = home.join("sessions");
+        let dir_a = sessions.join("wd").join("session_a");
+        let dir_b = sessions.join("wd").join("session_b");
+        std::fs::create_dir_all(dir_a.join("agents/main")).unwrap();
+        std::fs::create_dir_all(dir_b.join("agents/main")).unwrap();
+        let b_wire = dir_b.join("agents/main/wire.jsonl");
+        std::fs::write(
+            &b_wire,
+            r#"{"type":"turn.prompt","input":[{"type":"text","text":"secret of B"}],"time":1}"#,
+        )
+        .unwrap();
+        // A 的 wire 是指向 B 的 symlink（真实攻击形态）
+        std::os::unix::fs::symlink(&b_wire, dir_a.join("agents/main/wire.jsonl")).unwrap();
+        let index = [
+            serde_json::json!({"sessionId":"sess_a","sessionDir":dir_a.to_string_lossy(),"workDir":"/w"}),
+            serde_json::json!({"sessionId":"sess_b","sessionDir":dir_b.to_string_lossy(),"workDir":"/w"}),
+        ]
+        .into_iter()
+        .map(|v| v.to_string())
+        .collect::<Vec<_>>()
+        .join("\n");
+        std::fs::write(home.join("session_index.jsonl"), format!("{index}\n")).unwrap();
+
+        let err = read_session_messages_with(tmp.path(), "kimi", "sess_a", 200).unwrap_err();
+        assert!(
+            err.contains("CONTENT_KIMI_WIRE_SYMLINK"),
+            "symlink wire 必须拒绝，实际: {err}"
+        );
+        // B 自己的（常规文件）仍可读
+        let ok = read_session_messages_with(tmp.path(), "kimi", "sess_b", 200).unwrap();
+        assert_eq!(ok.messages[0].content, "secret of B");
+    }
+
+    /// **P1：中间目录 symlink**（agents 或 agents/main 指向别处）同样拒绝。
+    #[cfg(unix)]
+    #[test]
+    fn kimi_wire_symlinked_parent_dir_is_rejected() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join(".kimi-code");
+        let sessions = home.join("sessions");
+        let dir_a = sessions.join("wd").join("session_a");
+        let dir_b = sessions.join("wd").join("session_b");
+        std::fs::create_dir_all(&dir_a).unwrap();
+        std::fs::create_dir_all(dir_b.join("agents/main")).unwrap();
+        std::fs::write(
+            dir_b.join("agents/main/wire.jsonl"),
+            r#"{"type":"turn.prompt","input":[{"type":"text","text":"B only"}],"time":1}"#,
+        )
+        .unwrap();
+        // A/agents -> B/agents（末段文件名仍是真实文件，但父链是 symlink）
+        std::os::unix::fs::symlink(dir_b.join("agents"), dir_a.join("agents")).unwrap();
+        let index = [
+            serde_json::json!({"sessionId":"sess_a","sessionDir":dir_a.to_string_lossy(),"workDir":"/w"}),
+            serde_json::json!({"sessionId":"sess_b","sessionDir":dir_b.to_string_lossy(),"workDir":"/w"}),
+        ]
+        .into_iter()
+        .map(|v| v.to_string())
+        .collect::<Vec<_>>()
+        .join("\n");
+        std::fs::write(home.join("session_index.jsonl"), format!("{index}\n")).unwrap();
+
+        assert!(
+            read_session_messages_with(tmp.path(), "kimi", "sess_a", 200)
+                .unwrap_err()
+                .contains("CONTENT_KIMI_WIRE_SYMLINK"),
+            "父链 symlink 必须拒绝"
+        );
+        let _ = sessions;
+    }
+
+    /// **P1：原生会话身份核对**——A 的 wire 是常规文件但内容携带 B 的
+    /// `request.sessionId`：展示/审批读口拒绝，问答证据 None（不跨会话签令牌）。
+    #[test]
+    fn kimi_wire_foreign_session_id_is_rejected() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join(".kimi-code");
+        let dir_a = home.join("sessions/wd/session_a");
+        std::fs::create_dir_all(dir_a.join("agents/main")).unwrap();
+        std::fs::write(
+            dir_a.join("agents/main/wire.jsonl"),
+            concat!(
+                r#"{"type":"interaction.request","kind":"question","toolCallId":"call_1","#,
+                r#""request":{"sessionId":"sess_b","toolCallId":"call_1"},"time":2}"#,
+                "\n"
+            ),
+        )
+        .unwrap();
+        let index = serde_json::json!({
+            "sessionId": "sess_a",
+            "sessionDir": dir_a.to_string_lossy(),
+            "workDir": "/w",
+        })
+        .to_string();
+        std::fs::write(home.join("session_index.jsonl"), format!("{index}\n")).unwrap();
+
+        let err = read_session_messages_with(tmp.path(), "kimi", "sess_a", 200).unwrap_err();
+        assert!(
+            err.contains("CONTENT_KIMI_WIRE_IDENTITY_MISMATCH"),
+            "外来 sessionId 必须拒绝，实际: {err}"
+        );
+        let _home_guard = with_native_home(tmp.path().to_path_buf());
+        assert_eq!(
+            native_pending_question_evidence("kimi", "sess_a", 40),
+            None,
+            "外来 sessionId 不得为 A 签出待答证据"
+        );
+    }
+
+    /// **P1：wire 硬链接**——A 的 wire.jsonl 是 B 日志的硬链接时 symlink 判据
+    /// 不适用（同一 inode），必须由句柄 nlink==1 拒绝读取。
+    #[cfg(unix)]
+    #[test]
+    fn kimi_wire_hardlink_to_other_session_is_rejected() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join(".kimi-code");
+        let dir_a = home.join("sessions/wd/session_a");
+        let dir_b = home.join("sessions/wd/session_b");
+        std::fs::create_dir_all(dir_a.join("agents/main")).unwrap();
+        std::fs::create_dir_all(dir_b.join("agents/main")).unwrap();
+        let b_wire = dir_b.join("agents/main/wire.jsonl");
+        std::fs::write(
+            &b_wire,
+            r#"{"type":"turn.prompt","input":[{"type":"text","text":"B"}],"time":1}"#,
+        )
+        .unwrap();
+        std::fs::hard_link(&b_wire, dir_a.join("agents/main/wire.jsonl")).unwrap();
+        let index = [
+            serde_json::json!({"sessionId":"sess_a","sessionDir":dir_a.to_string_lossy(),"workDir":"/w"}),
+            serde_json::json!({"sessionId":"sess_b","sessionDir":dir_b.to_string_lossy(),"workDir":"/w"}),
+        ]
+        .into_iter()
+        .map(|v| v.to_string())
+        .collect::<Vec<_>>()
+        .join("\n");
+        std::fs::write(home.join("session_index.jsonl"), format!("{index}\n")).unwrap();
+        let err = read_session_messages_with(tmp.path(), "kimi", "sess_a", 200).unwrap_err();
+        assert!(
+            err.contains("CONTENT_KIMI_WIRE_SYMLINK"),
+            "硬链接必须拒绝，实际: {err}"
+        );
+    }
+
+    /// **P1：计划令牌只认事件级身份**——plan_review 事件缺 request.sessionId 时
+    /// 整行丢弃（不产计划卡），即使同一页别处有匹配 id 也不能借证。
+    #[test]
+    fn kimi_plan_review_without_request_session_id_yields_no_card() {
+        let foreign = r#"{"type":"interaction.request","kind":"approval","id":"a1","request":{"id":"a1","sessionId":"sess_other","display":{"kind":"plan_review","plan":"P","path":"p.md"}},"time":1}"#;
+        let anonymous = r#"{"type":"interaction.request","kind":"approval","id":"a2","request":{"id":"a2","display":{"kind":"plan_review","plan":"Q","path":"q.md"}},"time":2}"#;
+        assert!(!kimi_plan_event_identity_ok(foreign, "sess_a"));
+        assert!(!kimi_plan_event_identity_ok(anonymous, "sess_a"));
+        // 生产读层按同一门过滤后再映射：缺身份 → 零卡（不是映射层自己丢）
+        let gated: Vec<String> = [anonymous.to_string()]
+            .into_iter()
+            .filter(|l| kimi_plan_event_identity_ok(l, "sess_a"))
+            .collect();
+        assert_eq!(map_kimi_lines(&gated).len(), 0, "缺身份不产卡");
+        let bound = r#"{"type":"interaction.request","kind":"approval","id":"a3","request":{"id":"a3","sessionId":"sess_a","display":{"kind":"plan_review","plan":"R","path":"r.md"}},"time":3}"#;
+        assert!(kimi_plan_event_identity_ok(bound, "sess_a"));
+        let cards = map_kimi_lines(&[bound.to_string()]);
+        assert_eq!(cards.len(), 2, "绑定身份的计划事件照常出双卡");
+        assert!(cards[0].event_id.as_deref() == Some("kimi:req:a3"));
+    }
+
     /// fix round 1 Minor①：KIMI_CODE_HOME 重定向以**参数**注入（env 值作参，
     /// 测试不读真实进程 env——与 kimi_parser 的 run_with_home 互斥锁不再有交集）。
     /// Some(env 根) → 命中 env 根下的索引与会话；None → 回落 home/.kimi-code
@@ -5406,12 +7036,12 @@ mod tests {
         .unwrap();
         let env = env_dir.path().to_str().unwrap().to_string();
 
-        let msgs = read_kimi_messages_with(tmp.path(), Some(env.as_str()), UUID, 200)
+        let msgs = read_kimi_messages_with(tmp.path(), Some(env.as_str()), UUID, 200, false)
             .unwrap()
             .messages;
         assert_eq!(msgs[0].content, "kimi in env", "env 根指向必须生效");
         // env 未设（None）→ 回落 home/.kimi-code → 找不到
-        assert!(read_kimi_messages_with(tmp.path(), None, UUID, 200).is_err());
+        assert!(read_kimi_messages_with(tmp.path(), None, UUID, 200, false).is_err());
     }
 
     // ==== WorkBuddy（合成 JSONL 行 + tmp home projects 扫描）====
@@ -5460,6 +7090,34 @@ mod tests {
     }
 
     // ==== OpenCode（tmp sqlite）====
+
+    #[test]
+    fn opencode_display_raw_full_page_is_truncated_even_when_mapping_is_short() {
+        let tmp = tempfile::tempdir().unwrap();
+        let db = tmp.path().join(".local/share/opencode/opencode.db");
+        std::fs::create_dir_all(db.parent().unwrap()).unwrap();
+        let conn = Connection::open(&db).unwrap();
+        conn.execute_batch("CREATE TABLE message (id TEXT PRIMARY KEY, session_id TEXT, time_created INTEGER, data TEXT); CREATE TABLE part (message_id TEXT, data TEXT, time_created INTEGER);").unwrap();
+        for i in 0..3 {
+            conn.execute(
+                "INSERT INTO message VALUES (?1, ?2, ?3, ?4)",
+                rusqlite::params![format!("m{i}"), SID, 100 + i, r#"{"role":"user"}"#],
+            )
+            .unwrap();
+        }
+        conn.execute(
+            "INSERT INTO part VALUES ('m2', ?1, 1)",
+            [r#"{"type":"text","text":"late body"}"#],
+        )
+        .unwrap();
+        let page = read_session_messages_with(tmp.path(), "opencode", SID, 3).unwrap();
+        assert_eq!(page.messages.len(), 1, "仅一条原始记录映射出正文");
+        assert_eq!(page.messages[0].content, "late body");
+        assert!(
+            page.truncated,
+            "三条原始记录填满 LIMIT，截断必须传播到展示页"
+        );
+    }
 
     #[test]
     fn opencode_maps_message_parts() {
@@ -5954,6 +7612,476 @@ mod tests {
             .contains("\"command\":\"ls\""));
         assert_eq!(msgs[3].content, "完成");
     }
+
+    // ==== Claude 原生待答生命周期（严格主 JSONL 纯函数）====
+
+    /// AUQ tool_use 落盘即待答；只有**同一 tool_use_id** 的 tool_result、或真实
+    /// 用户文本新回合才关闭；无关 tool_result 不关闭。原生 id/时间戳/问卷透出。
+    #[test]
+    fn claude_native_pending_lifecycle_tracks_matching_result_and_user_turn() {
+        let auq = serde_json::json!({
+            "type": "assistant", "sessionId": UUID, "timestamp": "2026-12-09T10:00:01.000Z",
+            "message": {"role": "assistant", "content": [{
+                "type": "tool_use", "id": "toolu_auq_1", "name": "AskUserQuestion",
+                "input": {"questions": [{"header": "水果", "question": "喜欢哪种水果？",
+                    "multiSelect": false, "options": [{"label": "Apple", "description": "苹果"}]}]}
+            }]}
+        })
+        .to_string();
+        let result = |id: &str| {
+            serde_json::json!({
+                "type": "user", "sessionId": UUID, "timestamp": "2026-12-09T10:00:02.000Z",
+                "message": {"role": "user", "content": [
+                    {"type": "tool_result", "tool_use_id": id, "content": "answered"}]}
+            })
+            .to_string()
+        };
+        let user_turn = serde_json::json!({
+            "type": "user", "sessionId": UUID, "timestamp": "2026-12-09T10:00:03.000Z",
+            "message": {"role": "user", "content": "不用问了"}
+        })
+        .to_string();
+
+        // ① 无结果 → 待答，原生身份/时间/问卷透出
+        let pending = claude_native_pending_from_lines(std::slice::from_ref(&auq), UUID)
+            .expect("AUQ tool_use 在场且无 tool_result 时必须待答");
+        assert_eq!(
+            (
+                pending.id.as_str(),
+                pending.timestamp_ms,
+                pending.questions.len(),
+                pending.questions[0].question.as_str()
+            ),
+            (
+                "toolu_auq_1",
+                iso_to_ms("2026-12-09T10:00:01.000Z").unwrap(),
+                1,
+                "喜欢哪种水果？"
+            )
+        );
+        // ② 无关 tool_result 不关闭
+        assert_eq!(
+            claude_native_pending_from_lines(&[auq.clone(), result("toolu_other")], UUID)
+                .map(|p| p.id),
+            Some("toolu_auq_1".to_string()),
+            "无关工具结果不结束问答"
+        );
+        // ③ 匹配 tool_result 关闭；④ 真实用户文本新回合关闭
+        assert!(
+            claude_native_pending_from_lines(&[auq.clone(), result("toolu_auq_1")], UUID).is_none(),
+            "匹配 tool_result 后不得仍待答"
+        );
+        assert!(
+            claude_native_pending_from_lines(&[auq, user_turn], UUID).is_none(),
+            "真实用户文本新回合后旧待答必须失效"
+        );
+    }
+
+    // ==== Claude 原生已闭合调用（旧 attempt 收口的唯一证据面）====
+
+    fn auq_call(id: &str) -> String {
+        serde_json::json!({
+            "type": "assistant", "sessionId": UUID, "timestamp": "2026-12-09T10:00:01.000Z",
+            "message": {"role": "assistant", "content": [{
+                "type": "tool_use", "id": id, "name": "AskUserQuestion",
+                "input": {"questions": [{"header": "水果", "question": "喜欢哪种水果？",
+                    "multiSelect": false, "options": [{"label": "Apple", "description": "苹果"}]}]}
+            }]}
+        })
+        .to_string()
+    }
+
+    fn tool_result(id: &str, is_error: bool) -> String {
+        serde_json::json!({
+            "type": "user", "sessionId": UUID, "timestamp": "2026-12-09T10:00:02.000Z",
+            "message": {"role": "user", "content": [{
+                "type": "tool_result", "tool_use_id": id, "content": "answered",
+                "is_error": is_error
+            }]}
+        })
+        .to_string()
+    }
+
+    /// **只有同会话、同 id、其后出现的成功 tool_result** 才算一次闭合调用：
+    /// 返回原生 id 与完整题面（供调用方重算旧锚），并且不产生答案副本。
+    #[test]
+    fn claude_closed_calls_require_matching_successful_result() {
+        let closed = super::claude_pending::claude_closed_calls_from_lines(
+            &[
+                auq_call("toolu_auq_1"),
+                tool_result("toolu_other", false),
+                tool_result("toolu_auq_1", false),
+            ],
+            UUID,
+        );
+        assert_eq!(closed.len(), 1, "只应闭合精确配对的那一次调用");
+        assert_eq!(closed[0].id, "toolu_auq_1");
+        assert_eq!(closed[0].questions.len(), 1);
+        assert_eq!(closed[0].questions[0].question, "喜欢哪种水果？");
+        // 结果出现在调用之前 → 不构成闭合证据（时间顺序不可倒置）。
+        assert!(super::claude_pending::claude_closed_calls_from_lines(
+            &[tool_result("toolu_auq_1", false), auq_call("toolu_auq_1")],
+            UUID,
+        )
+        .is_empty());
+    }
+
+    /// 错误终态（`is_error=true`）不放行；id 重复（调用或结果重复）不放行；
+    /// 无结果不放行——这些都不能成为旧 A 的收口证据。
+    #[test]
+    fn claude_closed_calls_reject_error_duplicate_and_unfinished() {
+        // 错误终态：调用被拒绝，不是成功闭合。
+        assert!(super::claude_pending::claude_closed_calls_from_lines(
+            &[auq_call("toolu_auq_1"), tool_result("toolu_auq_1", true)],
+            UUID,
+        )
+        .is_empty());
+        // 同 id 的调用重复出现 → 身份多义，保守丢弃。
+        assert!(super::claude_pending::claude_closed_calls_from_lines(
+            &[
+                auq_call("toolu_auq_1"),
+                auq_call("toolu_auq_1"),
+                tool_result("toolu_auq_1", false),
+            ],
+            UUID,
+        )
+        .is_empty());
+        // 同 id 的结果重复出现 → 终态多义，保守丢弃（不选其一）。
+        assert!(super::claude_pending::claude_closed_calls_from_lines(
+            &[
+                auq_call("toolu_auq_1"),
+                tool_result("toolu_auq_1", false),
+                tool_result("toolu_auq_1", false),
+            ],
+            UUID,
+        )
+        .is_empty());
+        // 未结束：只有调用、无结果。
+        assert!(super::claude_pending::claude_closed_calls_from_lines(
+            &[auq_call("toolu_auq_1")],
+            UUID,
+        )
+        .is_empty());
+    }
+
+    /// 跨会话转写 / 角色身份不符 → 整窗不可信，一律空集；不得把别的会话的
+    /// 成功结果当成本会话旧 A 的收口证据。
+    #[test]
+    fn claude_closed_calls_reject_foreign_or_malformed_identity() {
+        let foreign = auq_call("toolu_auq_1").replace(UUID, "11111111-2222-3333-4444-555555555555");
+        let foreign_result =
+            tool_result("toolu_auq_1", false).replace(UUID, "11111111-2222-3333-4444-555555555555");
+        assert!(super::claude_pending::claude_closed_calls_from_lines(
+            &[auq_call("toolu_auq_1"), foreign_result],
+            UUID,
+        )
+        .is_empty());
+        assert!(super::claude_pending::claude_closed_calls_from_lines(
+            &[foreign, tool_result("toolu_auq_1", false)],
+            UUID,
+        )
+        .is_empty());
+        // 非 JSON / 缺 role 等未知形态 → 空集（不猜）。
+        assert!(super::claude_pending::claude_closed_calls_from_lines(
+            &["not-json".to_string()],
+            UUID
+        )
+        .is_empty());
+        let no_role = serde_json::json!({
+            "type": "assistant", "sessionId": UUID,
+            "message": {"content": []}
+        })
+        .to_string();
+        assert!(super::claude_pending::claude_closed_calls_from_lines(&[no_role], UUID).is_empty());
+    }
+
+    // ==== Task 1B：严格原生回执（toolUseResult.answers）合成夹具（题面/ID 全合成，不读任何真实文件）====
+
+    fn auq_call_two_questions(id: &str) -> String {
+        serde_json::json!({
+            "type": "assistant", "sessionId": UUID, "timestamp": "2026-12-09T10:00:01.000Z",
+            "message": {"role": "assistant", "content": [{
+                "type": "tool_use", "id": id, "name": "AskUserQuestion",
+                "input": {"questions": [
+                    {"header": "Q1", "question": "Synthetic Q1: pick a primary color?",
+                     "multiSelect": false,
+                     "options": [{"label": "Red"}, {"label": "Blue"}]},
+                    {"header": "Q2", "question": "Synthetic Q2: pick pets?",
+                     "multiSelect": true,
+                     "options": [{"label": "Cat"}, {"label": "Dog"}, {"label": "Fish"}]}
+                ]}
+            }]}
+        })
+        .to_string()
+    }
+
+    fn tool_result_with_answers(id: &str, is_error: bool, answers: serde_json::Value) -> String {
+        serde_json::json!({
+            "type": "user", "sessionId": UUID, "timestamp": "2026-12-09T10:00:02.000Z",
+            "message": {"role": "user", "content": [{
+                "type": "tool_result", "tool_use_id": id, "content": "answered",
+                "is_error": is_error
+            }]},
+            "toolUseResult": {"answers": answers}
+        })
+        .to_string()
+    }
+
+    fn synthetic_answers_json() -> serde_json::Value {
+        serde_json::json!({
+            "Synthetic Q1: pick a primary color?": "Red",
+            "Synthetic Q2: pick pets?": "Cat, Fish"
+        })
+    }
+
+    fn synthetic_expected_answers() -> Vec<crate::inject::question::BatchAnswer> {
+        vec![
+            crate::inject::question::BatchAnswer {
+                question_index: 0,
+                selected_index: Some(0),
+                selected_indices: vec![],
+                free_text: None,
+            },
+            // 多选请求顺序 [2, 0]（Fish, Cat）、原生值 "Cat, Fish"（选项序）：
+            // 锁定「排序后集合全等」口径——顺序差异不算错答案，内容差异才算。
+            crate::inject::question::BatchAnswer {
+                question_index: 1,
+                selected_index: None,
+                selected_indices: vec![2, 0],
+                free_text: None,
+            },
+        ]
+    }
+
+    fn closed_call_by_id(
+        lines: &[String],
+        id: &str,
+    ) -> Option<super::claude_pending::ClaudeClosedQuestionCall> {
+        super::claude_pending::claude_closed_calls_from_lines(lines, UUID)
+            .into_iter()
+            .find(|call| call.id == id)
+    }
+
+    fn synthetic_closed(
+        answers: serde_json::Value,
+    ) -> super::claude_pending::ClaudeClosedQuestionCall {
+        closed_call_by_id(
+            &[
+                auq_call_two_questions("toolu_synth_1"),
+                tool_result_with_answers("toolu_synth_1", false, answers),
+            ],
+            "toolu_synth_1",
+        )
+        .expect("合成正例必须闭合")
+    }
+
+    /// 正例 exact shape：同 SID、唯一 id、成功结果、toolUseResult.answers 逐题严格一致
+    /// → 闭合携带 answers 且验证通过；可信 id 只认 `claude:tool_use:` 前缀形态。
+    #[test]
+    fn claude_native_reply_exact_answers_match() {
+        let closed = synthetic_closed(synthetic_answers_json());
+        assert_eq!(closed.answers.as_ref().map(|m| m.len()), Some(2));
+        assert!(super::claude_pending::claude_native_receipt_answers_match(
+            &closed,
+            "toolu_synth_1",
+            &closed.questions.clone(),
+            &synthetic_expected_answers()
+        ));
+        assert_eq!(
+            super::claude_pending::claude_trusted_native_id("claude:tool_use:toolu_synth_1"),
+            Some("toolu_synth_1")
+        );
+        assert_eq!(
+            super::claude_pending::claude_trusted_native_id(UUID),
+            None,
+            "mark 实例 id 不认"
+        );
+        assert_eq!(
+            super::claude_pending::claude_trusted_native_id("claude:tool_use: toolu_synth_1 "),
+            None,
+            "首尾空白坏身份不认（不 trim 后配对）"
+        );
+    }
+
+    /// 读后截止（1B fix1）：快照行集本身完全匹配，但取信前 deadline 已过 → 不认；
+    /// 同一截止在未来 → 认。锁定「fetch 成功后、采信前再 check deadline」。
+    #[test]
+    fn claude_native_receipt_deadline_after_read_rejects() {
+        let lines = vec![
+            auq_call_two_questions("toolu_synth_1"),
+            tool_result_with_answers("toolu_synth_1", false, synthetic_answers_json()),
+        ];
+        let questions = closed_call_by_id(&lines, "toolu_synth_1")
+            .expect("合成正例必须闭合")
+            .questions;
+        let expired = std::time::Instant::now() - std::time::Duration::from_millis(1);
+        assert!(
+            !super::claude_pending::claude_native_receipt_match_from_lines(
+                &lines,
+                UUID,
+                "claude:tool_use:toolu_synth_1",
+                &questions,
+                &synthetic_expected_answers(),
+                expired,
+            )
+        );
+        let future = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        assert!(
+            super::claude_pending::claude_native_receipt_match_from_lines(
+                &lines,
+                UUID,
+                "claude:tool_use:toolu_synth_1",
+                &questions,
+                &synthetic_expected_answers(),
+                future,
+            )
+        );
+    }
+
+    /// 原始 JSON 重复 answers key（1B fix1）：Value 折叠会取后值（此处后值恰为
+    /// 期望答案），严格专用解析必须在构造映射前拒绝——闭合仍在（旧 NativeClosed
+    /// 不受影响），但 answers=None、回执验证不认。
+    #[test]
+    fn claude_native_reply_rejects_duplicate_raw_answer_keys() {
+        let dup_result = format!(
+            r#"{{"type":"user","sessionId":"{UUID}","timestamp":"2026-12-09T10:00:02.000Z","message":{{"role":"user","content":[{{"type":"tool_result","tool_use_id":"toolu_synth_1","content":"answered","is_error":false}}]}},"toolUseResult":{{"answers":{{"Synthetic Q1: pick a primary color?":"Blue","Synthetic Q1: pick a primary color?":"Red","Synthetic Q2: pick pets?":"Cat, Fish"}}}}}}"#
+        );
+        let lines = vec![auq_call_two_questions("toolu_synth_1"), dup_result];
+        let closed = closed_call_by_id(&lines, "toolu_synth_1")
+            .expect("重复 key 不影响旧闭合口径（NativeClosed 不带历史答案）");
+        assert_eq!(closed.answers, None, "重复原始 key 必须整映射不认");
+        assert!(!super::claude_pending::claude_native_receipt_answers_match(
+            &closed,
+            "toolu_synth_1",
+            &closed.questions.clone(),
+            &synthetic_expected_answers()
+        ));
+    }
+
+    /// 错 id / 错答案 / 缺键 / 多键 / 错分隔符 / 题面漂移 / 自由文本 → 一律不认。
+    #[test]
+    fn claude_native_reply_rejects_wrong_id_wrong_answers_and_freetext() {
+        let closed = synthetic_closed(synthetic_answers_json());
+        let questions = closed.questions.clone();
+        let expected = synthetic_expected_answers();
+        // 旧卷 id 已闭合也不得冒充本次可信 id
+        assert!(!super::claude_pending::claude_native_receipt_answers_match(
+            &closed,
+            "toolu_old_9",
+            &questions,
+            &expected
+        ));
+        // 结果 id 与调用 id 不配对 → 无闭合调用（验证根本无从谈起）
+        assert!(closed_call_by_id(
+            &[
+                auq_call_two_questions("toolu_synth_1"),
+                tool_result_with_answers("toolu_other", false, synthetic_answers_json()),
+            ],
+            "toolu_synth_1"
+        )
+        .is_none());
+        // 错答案：Blue ≠ Red
+        let wrong = synthetic_closed(serde_json::json!({
+            "Synthetic Q1: pick a primary color?": "Blue",
+            "Synthetic Q2: pick pets?": "Cat, Fish"
+        }));
+        assert!(!super::claude_pending::claude_native_receipt_answers_match(
+            &wrong,
+            "toolu_synth_1",
+            &questions,
+            &expected
+        ));
+        // 缺键（少 Q2）
+        let missing = synthetic_closed(serde_json::json!({
+            "Synthetic Q1: pick a primary color?": "Red"
+        }));
+        assert!(!super::claude_pending::claude_native_receipt_answers_match(
+            &missing,
+            "toolu_synth_1",
+            &questions,
+            &expected
+        ));
+        // 多键（多一题不在卷内）
+        let extra = synthetic_closed(serde_json::json!({
+            "Synthetic Q1: pick a primary color?": "Red",
+            "Synthetic Q2: pick pets?": "Cat, Fish",
+            "Synthetic Q3: not in this questionnaire?": "Red"
+        }));
+        assert!(!super::claude_pending::claude_native_receipt_answers_match(
+            &extra,
+            "toolu_synth_1",
+            &questions,
+            &expected
+        ));
+        // 错分隔符：仅逗号无空格 → token 含逗号，严格拒
+        let separator = synthetic_closed(serde_json::json!({
+            "Synthetic Q1: pick a primary color?": "Red",
+            "Synthetic Q2: pick pets?": "Cat,Fish"
+        }));
+        assert!(!super::claude_pending::claude_native_receipt_answers_match(
+            &separator,
+            "toolu_synth_1",
+            &questions,
+            &expected
+        ));
+        // 题面漂移（预期题面与闭合调用题面不等）
+        let mut drifted = questions.clone();
+        drifted[0].options[0].label = "Green".to_string();
+        assert!(!super::claude_pending::claude_native_receipt_answers_match(
+            &closed,
+            "toolu_synth_1",
+            &drifted,
+            &expected
+        ));
+        // 自由文本不是预设答案 → 本验证不认（只处理预设单选/多选）
+        let mut with_text = expected.clone();
+        with_text[0].free_text = Some("custom".to_string());
+        assert!(!super::claude_pending::claude_native_receipt_answers_match(
+            &closed,
+            "toolu_synth_1",
+            &questions,
+            &with_text
+        ));
+        // answers 值非字符串 → 携带 None、验证不认（闭合本身不受影响）
+        let malformed = synthetic_closed(serde_json::json!({
+            "Synthetic Q1: pick a primary color?": 3,
+            "Synthetic Q2: pick pets?": "Cat, Fish"
+        }));
+        assert_eq!(malformed.answers, None);
+        assert!(!super::claude_pending::claude_native_receipt_answers_match(
+            &malformed,
+            "toolu_synth_1",
+            &questions,
+            &expected
+        ));
+    }
+
+    /// 严格原生异常 → 无闭合调用（复用既有 parser 严格口径，此处逐条回执照面锁定）。
+    #[test]
+    fn claude_native_reply_rejects_duplicate_error_and_result_before_call() {
+        let auq = auq_call_two_questions("toolu_synth_1");
+        let ok = tool_result_with_answers("toolu_synth_1", false, synthetic_answers_json());
+        // 重复结果 → 终态多义，无闭合
+        assert!(
+            closed_call_by_id(&[auq.clone(), ok.clone(), ok.clone()], "toolu_synth_1").is_none()
+        );
+        // 重复调用（同 id 二次出现）→ 身份多义，无闭合
+        assert!(
+            closed_call_by_id(&[auq.clone(), auq.clone(), ok.clone()], "toolu_synth_1").is_none()
+        );
+        // 错误结果 is_error=true → 非成功终态，无闭合
+        assert!(closed_call_by_id(
+            &[
+                auq.clone(),
+                tool_result_with_answers("toolu_synth_1", true, synthetic_answers_json())
+            ],
+            "toolu_synth_1"
+        )
+        .is_none());
+        // 结果先于调用 → 顺序不可倒置，无闭合
+        assert!(closed_call_by_id(&[ok, auq], "toolu_synth_1").is_none());
+    }
+
     // 将归档外壳中的原始 header 和工具结果事件投影成临时 JSONL，经过真实内容入口。
     fn dsh_web_child_tool_results() -> Vec<SessionMessage> {
         let fixture: serde_json::Value = serde_json::from_str(include_str!(

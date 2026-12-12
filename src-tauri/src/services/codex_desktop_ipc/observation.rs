@@ -42,10 +42,26 @@ pub struct BodyFrame {
 }
 
 /// 远程写入权限代际；关闭后已捕获的许可不得在重开时复活。
-pub(crate) struct RemoteWriteGeneration(std::sync::atomic::AtomicU64);
+pub(crate) struct RemoteWriteGeneration(
+    std::sync::atomic::AtomicU64,
+    std::sync::Mutex<()>,
+    tokio::sync::watch::Sender<u64>,
+);
+
+struct GenerationChangeOnDrop<'a>(&'a tokio::sync::watch::Sender<u64>);
+impl Drop for GenerationChangeOnDrop<'_> {
+    fn drop(&mut self) {
+        self.0
+            .send_modify(|revision| *revision = revision.wrapping_add(1));
+    }
+}
 impl Default for RemoteWriteGeneration {
     fn default() -> Self {
-        Self(std::sync::atomic::AtomicU64::new(1))
+        Self(
+            std::sync::atomic::AtomicU64::new(1),
+            std::sync::Mutex::new(()),
+            tokio::sync::watch::channel(0).0,
+        )
     }
 }
 impl RemoteWriteGeneration {
@@ -53,6 +69,8 @@ impl RemoteWriteGeneration {
         self.0.load(std::sync::atomic::Ordering::SeqCst)
     }
     pub fn stop(&self) {
+        let _notify = GenerationChangeOnDrop(&self.2);
+        let _permit = self.1.lock().unwrap_or_else(|e| e.into_inner());
         use std::sync::atomic::Ordering;
         // 不用 Atomic::fetch_update：新版 Rust 已把它标记为 deprecated，CI 的
         // `-D warnings` 会直接失败。CAS 循环语义相同，且不依赖版本。
@@ -70,6 +88,8 @@ impl RemoteWriteGeneration {
         }
     }
     pub fn resume(&self) {
+        let _notify = GenerationChangeOnDrop(&self.2);
+        let _permit = self.1.lock().unwrap_or_else(|e| e.into_inner());
         use std::sync::atomic::Ordering;
         // 同 stop：CAS 循环替代已弃用的 fetch_update。
         let mut current = self.0.load(Ordering::SeqCst);
@@ -85,6 +105,16 @@ impl RemoteWriteGeneration {
     }
     pub fn valid(&self, generation: u64) -> bool {
         generation % 2 == 1 && self.capture() == generation
+    }
+
+    pub(crate) fn subscribe(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.2.subscribe()
+    }
+
+    /// 与停用/重开共用一次非阻塞首写的短许可；回调不得等待或异步挂起。
+    pub(crate) fn with_first_write<R>(&self, generation: u64, f: impl FnOnce() -> R) -> Option<R> {
+        let _permit = self.1.lock().unwrap_or_else(|e| e.into_inner());
+        self.valid(generation).then(f)
     }
 }
 

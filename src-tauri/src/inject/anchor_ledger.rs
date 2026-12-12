@@ -343,6 +343,17 @@ pub const ANCHOR_LEDGER: &[AnchorRow] = &[
         observed_version: "2.1.251",
         evidence: "C-s8-final 截图 `User answered Claude's questions:`（question.rs ANSWERED_RECEIPT_ANCHOR）",
     },
+    // 2026-12-11 实机（Claude Code 2.1.332，非 Anthropic 官方模型路由）：提交后终端在
+    // 空 composer 之上输出 `⏺ Answered Claude's questions:`（**无 `User ` 前缀**）。
+    // 与上一条是同一终态语义的两种文案；旧锚匹配不到会导致已送达被报 verify_timeout。
+    AnchorRow {
+        tool: "claude",
+        scenario: scenario::QUESTION,
+        slot: slot::RECEIPT,
+        text: "answered claude",
+        observed_version: "2.1.332",
+        evidence: "2026-12-11 专用卷 5bfba30f 实机屏面 `⏺ Answered Claude's questions:`（隔离实例，未改用户数据）",
+    },
     // ===== kimi 问答 Review 汇总屏 + 终态回执（戊探B 实机 + 用户 K-5 实录）=====
     AnchorRow {
         tool: "kimi",

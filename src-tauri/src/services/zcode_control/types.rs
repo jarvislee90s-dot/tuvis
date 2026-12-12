@@ -80,6 +80,10 @@ pub mod codes {
     pub const PAYLOAD_TOO_LARGE: &str = "payload_too_large";
     /// stop 目标在执行途中变化。
     pub const STOP_TARGET_CHANGED: &str = "stop_target_changed";
+    /// C01：帧已确证写出，但没有收到可信 ACK（已写待确认；绝不自动重投）。
+    pub const WRITTEN_UNCONFIRMED: &str = "written_unconfirmed";
+    /// C01：已交给 writer 但无法确认是否写出（写出未知；绝不自动重投）。
+    pub const WRITE_UNKNOWN: &str = "write_unknown";
 }
 
 /// 本域统一错误：`{code:String}`，只允许 [`codes`] 中的冻结码。
@@ -190,6 +194,70 @@ impl ConnectionView {
 // 端口：relay 发送面（T2.2 裁决的最小抽象）
 // ---------------------------------------------------------------------------
 
+/// **C-2**：首次接纳的同步提交回调（writer 在「桥资格锁存活期间」调用）。
+///
+/// 只允许同步动作（取 relay 状态锁 + `start_send`），不得 `await`。
+pub type AcceptWriteFn<'a> = dyn FnMut() -> Result<(), ZcodeError> + 'a;
+
+/// **C-2**：桥级写资格提交结果。
+#[derive(Debug)]
+pub enum QualificationOutcome {
+    /// 桥资格拒绝（确证零接纳）。
+    Refused(&'static str),
+    /// 已执行接纳提交：`Ok` = 帧已交给 transport sink；`Err` = 接纳前失败（零接纳）。
+    Committed(Result<(), ZcodeError>),
+}
+
+/// **C-2**：桥级写资格。
+///
+/// 实现方必须在**自身资格锁存活期间**调用 `accept`，把「最后资格复核」与
+/// 「底层首次接纳」做成一次不可分割的提交（既有锁序：桥状态锁 → relay 状态锁）。
+pub trait WriteQualification: Send + Sync {
+    fn qualify(&self, accept: &mut AcceptWriteFn<'_>) -> QualificationOutcome;
+}
+
+/// **C-2 / Major 4**：writer 写出回执：把「本帧是否已被 transport 接纳」与
+/// 连接结果分开，禁止再按错误码猜是否写出。
+///
+/// - `accepted == true`：帧已交给 transport sink（`Ok` = 已 flush；`Err` = 未知，
+///   只能按「可能已写」结算，绝不重投）；
+/// - `accepted == false`：帧从未被接纳（拒绝/代际失效/就绪失败/start_send 失败），
+///   可确证零写（`WriteFact::NotWritten`）。
+#[derive(Debug)]
+pub struct WriteReceipt {
+    pub accepted: bool,
+    pub result: ZResult<()>,
+}
+
+impl WriteReceipt {
+    /// 确证零接纳。
+    pub fn not_accepted(error: ZcodeError) -> Self {
+        Self {
+            accepted: false,
+            result: Err(error),
+        }
+    }
+
+    /// 已接纳；`result` 只表达 flush 结果（Err = 未知）。
+    pub fn accepted(result: ZResult<()>) -> Self {
+        Self {
+            accepted: true,
+            result,
+        }
+    }
+
+    /// C01 三态写出事实：未接纳 = 确证零写；接纳后 Err = 未知。
+    pub fn write_fact(&self) -> WriteFact {
+        if !self.accepted {
+            WriteFact::NotWritten
+        } else if self.result.is_ok() {
+            WriteFact::Written
+        } else {
+            WriteFact::Unknown
+        }
+    }
+}
+
 /// 桥接域唯一需要的 relay 能力：把一条 `data` 帧写到已配对的 socket。
 ///
 /// 生产实现 = [`RelayClient`](super::relay::RelayClient)（见 `relay.rs` 的
@@ -198,6 +266,110 @@ impl ConnectionView {
 pub trait RelaySink: Send + Sync {
     /// 发送一条 `data` 帧（未配对等失败以冻结码返回，不携带底层原因）。
     fn send_data(&self, payload: Value) -> BoxFuture<'_, ZResult<()>>;
+
+    /// C01：普通 `data` 帧的物理连接代际约束（workspace-bridge-open 等建立
+    /// 逻辑桥的帧）。默认忽略代际（假体无物理连接）；生产 relay 必须覆盖。
+    fn send_data_with_expected_generation(
+        &self,
+        payload: Value,
+        _expected_generation: u64,
+    ) -> BoxFuture<'_, ZResult<()>> {
+        self.send_data(payload)
+    }
+
+    fn connection_generation(&self) -> Option<u64> {
+        None
+    }
+
+    /// 带序号的帧需要区分确证零写和可能已写。未知结果不能回收序号。
+    ///
+    /// **C-2**：bool 的语义收紧为「本帧是否已被 transport 接纳」（`accepted`）。
+    /// 就绪失败/代际失效 = `false`（确证零写）；接纳后的 flush 失败 = `true`（未知）。
+    fn send_sequenced_data(
+        &self,
+        payload: Value,
+        _expected_generation: Option<u64>,
+    ) -> BoxFuture<'_, (bool, ZResult<()>)> {
+        Box::pin(async move { (true, self.send_data(payload).await) })
+    }
+
+    /// 同步入队，返回本次 writer 的独立写出回执。外层错误表示未入队。
+    fn enqueue_guarded_data(
+        &self,
+        _expected_generation: Option<u64>,
+        _payload: Value,
+        _pre_write_recheck: std::sync::Arc<dyn Fn() -> Option<&'static str> + Send + Sync>,
+    ) -> ZResult<tokio::sync::oneshot::Receiver<ZResult<()>>> {
+        Err(ZcodeError::of(codes::NOT_READY))
+    }
+
+    /// **C-2**：原子资格提交入口。桥的最终复核与首次接纳在同一临界区完成
+    /// （实现方在 `qualification.qualify(accept)` 内调用 `accept`）。
+    ///
+    /// 默认实现把旧式 `enqueue_guarded_data` 适配成「入队时评估一次」的接收面
+    /// （仅测试假体；生产 `RelayClient` 必须覆盖，才能把 accept 纳入桥锁）。
+    fn enqueue_qualified_data(
+        &self,
+        expected_generation: Option<u64>,
+        payload: Value,
+        qualification: std::sync::Arc<dyn WriteQualification>,
+    ) -> ZResult<tokio::sync::oneshot::Receiver<WriteReceipt>> {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let accepted = Arc::new(AtomicBool::new(false));
+        let accepted_in_check = accepted.clone();
+        let qualification_in_check = qualification.clone();
+        let check: Arc<dyn Fn() -> Option<&'static str> + Send + Sync> = Arc::new(move || {
+            match qualification_in_check.qualify(&mut || {
+                accepted_in_check.store(true, Ordering::SeqCst);
+                Ok(())
+            }) {
+                QualificationOutcome::Refused(reason) => Some(reason),
+                QualificationOutcome::Committed(Ok(())) => None,
+                QualificationOutcome::Committed(Err(_)) => Some("qualification_failed"),
+            }
+        });
+        let receiver = self.enqueue_guarded_data(expected_generation, payload, check)?;
+        let (sender, out) = tokio::sync::oneshot::channel();
+        tokio::spawn(async move {
+            let receipt = match receiver.await {
+                Ok(Ok(())) => WriteReceipt {
+                    accepted: accepted.load(Ordering::SeqCst),
+                    result: Ok(()),
+                },
+                Ok(Err(error)) => WriteReceipt::not_accepted(error),
+                // writer 通道断开：未接纳无法证明，按未知保守结算。
+                Err(_) => WriteReceipt {
+                    accepted: true,
+                    result: Err(ZcodeError::offline()),
+                },
+            };
+            let _ = sender.send(receipt);
+        });
+        Ok(out)
+    }
+
+    /// **C01 / R04**：被写前复核拒绝、未真正写出的出站帧计数（序号欠账）。
+    ///
+    /// 默认 `None`（假体没有真实写窗口，不需要回退序号）。
+    fn skipped_outbound(&self) -> Option<&std::sync::atomic::AtomicUsize> {
+        None
+    }
+
+    /// **C01 / R04**：某信封是否在写出前被复核拒绝（= 确证零写）。
+    ///
+    /// 桥在 ACK 超时后查它：命中即按「确证未提交」结算。默认 `false`
+    /// （假体没有真实写窗口，无需区分）。
+    fn was_refused_before_write(&self, _envelope_id: &str) -> bool {
+        false
+    }
+
+    /// **C01 / R04**：是否仍有「已交给事件泵、但 Hub 尚未应用」的入站帧。
+    ///
+    /// 写帧复核必须要求为 `false`：投影此时还不包含那些增量，读它得出的
+    /// 「队列仍然完整」不可信。默认 `false`（假体没有入站泵）。
+    fn has_unapplied_inbound(&self) -> bool {
+        false
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -232,6 +404,9 @@ pub struct BoundTarget {
     /// 公开面时把原值收在这里；桥内 call/pending/stop/selection 一律按它核对。
     #[serde(skip)]
     pub bridge_generation: Option<u64>,
+    /// 本次会话桥的不可复用内部身份；不向手机端暴露。
+    #[serde(skip)]
+    pub binding_lease: Option<String>,
 }
 
 impl BoundTarget {
@@ -248,6 +423,7 @@ impl BoundTarget {
             && self.workspace_identity == other.workspace_identity
             && self.workspace_key == other.workspace_key
             && self.bridge_generation() == other.bridge_generation()
+            && self.binding_lease == other.binding_lease
     }
 }
 
@@ -615,6 +791,25 @@ impl ControlAction {
 // 端口：写命令发送面（T3 裁决的最小抽象）
 // ---------------------------------------------------------------------------
 
+/// **C01**：最终写帧前必须复核的**操作资格**（纯数据，随 guarded 调用一路送到 writer）。
+///
+/// 队列身份只证明「官方队列没有漂移」；stop/send 还各自依赖宿主回合与输入面事实：
+/// - `stop`：本次要打断的前台回合必须仍是投影里的同一 `primaryTurn`；
+/// - `send`：必须已确认空闲（`ready`、无未决交互、control 已宣告且无活动工作）。
+///
+/// 命令层在 reserve 前已核过一次，但那是「检查通过、写帧之前」的窗口：入站增量
+/// 可在这段时间改变回合/交互而不改队列。因此同一判据必须由 actor 与 relay writer
+/// 在真正写 socket 前再核一次。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct WriteEligibility {
+    /// stop：目标前台 execution id（必须仍是同一 primaryTurn）。
+    pub expected_foreground_execution_id: Option<String>,
+    /// send：要求已确认空闲（无 pending、control 已宣告且无 activeWork）。
+    pub requires_idle_input: bool,
+    /// 插队事务的绝对截止时间；手动及自动排水不设预算。
+    pub deadline: Option<tokio::time::Instant>,
+}
+
 /// 写命令发送面的最小能力：在已绑定的会话桥上发一次 RPC 并等待应答。
 ///
 /// 生产实现 = [`BridgeManager`](super::bridge::BridgeManager)（`command.rs` 的
@@ -643,6 +838,118 @@ pub trait CommandPort: Send + Sync {
         args: Vec<Value>,
         timeout: Duration,
     ) -> BoxFuture<'a, ZResult<Value>>;
+
+    /// **C01 / R04**：插队写帧专用入口——把官方队列身份一路带到真正写帧前，
+    /// 并**明确区分**「确证未提交」与「已提交但结果不明」。
+    ///
+    /// 为什么必须用类型而不是错误码区分：`rpc_call` 在等应答超时后也返回
+    /// `not_ready`，而此时帧早已写出、宿主可能已执行。若按错误码推断「没写过」，
+    /// 停机会被记成零写、发送项会被放回队列**导致重复投递**。
+    ///
+    /// 参数用**纯数据**（有序 `inputId` 列表 + 是否要求处置），不暴露内部类型：
+    /// 该 trait 是生产注入面，不能让 `pub(crate)` 结构泄漏到公开签名。
+    ///
+    /// **默认实现直接拒绝**（`not_ready`）：假体必须显式选择「支持队列闸」还是
+    /// 「不支持」，不允许编译通过却静默丢掉期待值。
+    #[allow(clippy::too_many_arguments)]
+    fn call_with_queue_expectation<'a>(
+        &'a self,
+        target: &'a BoundTarget,
+        channel: &'a str,
+        method: &'a str,
+        args: Vec<Value>,
+        timeout: Duration,
+        _queue_item_ids: &'a [String],
+        _requires_choice: bool,
+        _eligibility: WriteEligibility,
+    ) -> BoxFuture<'a, QueueGuardedCall> {
+        let _ = (target, channel, method, args, timeout);
+        Box::pin(async { QueueGuardedCall::NotSubmitted(ZcodeError::of(codes::NOT_READY)) })
+    }
+
+    /// **C-2**：手动 Stop 的写入口——只携带**回合资格**（目标前台执行 id），
+    /// 不要求队列身份。执行 id 一路带到 writer 的首次接纳前复核：命令层复核
+    /// 之后、真正写帧之前回合已结束/已换 → 零 stop 帧。
+    ///
+    /// **默认实现直接拒绝**（fail-closed）：假体必须显式选择支持与否。
+    fn call_with_turn_eligibility<'a>(
+        &'a self,
+        target: &'a BoundTarget,
+        channel: &'a str,
+        method: &'a str,
+        args: Vec<Value>,
+        timeout: Duration,
+        _eligibility: WriteEligibility,
+    ) -> BoxFuture<'a, QueueGuardedCall> {
+        let _ = (target, channel, method, args, timeout, _eligibility);
+        Box::pin(async { QueueGuardedCall::NotSubmitted(ZcodeError::of(codes::NOT_READY)) })
+    }
+
+    /// **C-2 / Major 4**：普通写入口的「接纳事实」回执——不能按错误码猜是否写出。
+    ///
+    /// 默认保守：`Ok` = 已写；`Err` = 未知（假体不区分零写）。生产 `BridgeManager`
+    /// 覆盖为 writer 的真实回执（就绪失败/代际失效 → `NotWritten`）。
+    fn call_with_write_fact<'a>(
+        &'a self,
+        target: &'a BoundTarget,
+        channel: &'a str,
+        method: &'a str,
+        args: Vec<Value>,
+        timeout: Duration,
+    ) -> BoxFuture<'a, (WriteFact, ZResult<Value>)> {
+        Box::pin(async move {
+            match self.call(target, channel, method, args, timeout).await {
+                Ok(value) => (WriteFact::Written, Ok(value)),
+                Err(error) => (WriteFact::Unknown, Err(error)),
+            }
+        })
+    }
+}
+
+/// **C01**：一次写尝试的写出事实。必须区分三类，不能用错误码猜：
+/// - `NotWritten`：确证未进入 socket（未入队 / 写前复核拒绝 / 未配对）；
+/// - `Written`：socket 写已完成（其后 ACK 可能成功、超时或被上游拒绝）；
+/// - `Unknown`：已交给 writer 但无法确认是否写出（写超时/半开连接）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WriteFact {
+    NotWritten,
+    Written,
+    Unknown,
+}
+
+/// **C01 / R04**：插队写帧的结果——必须能区分「确证未写」「已写待确认」
+/// 「写出未知」，不能靠错误码猜。
+#[derive(Debug)]
+pub enum QueueGuardedCall {
+    /// 确证零写（队列身份/回合/输入面复核失败 / relay 队列满 / 未配对）。
+    /// 调用方可安全保留待发、按零写出结算。
+    NotSubmitted(ZcodeError),
+    /// 帧已确证写进 socket。`Ok(body)` = 收到官方应答；`Err(error)` = 已写但
+    /// 没有可信应答（ACK 超时/上游失败）。必须保留「已写待确认」，绝不重发。
+    Written(ZResult<Value>),
+    /// 已进入 writer 但无法确认是否写出。保守按「可能已写」结算，绝不重发。
+    Unknown(ZcodeError),
+}
+
+impl QueueGuardedCall {
+    /// 归一成 `(是否可能已写, 结果)`，供只需要二分类的兼容调用方使用。
+    /// 新代码应直接 match 三个变体，保留「已写待确认」与「写出未知」的差别。
+    pub fn into_parts(self) -> (bool, ZResult<Value>) {
+        match self {
+            Self::NotSubmitted(error) => (false, Err(error)),
+            Self::Written(result) => (true, result),
+            Self::Unknown(error) => (true, Err(error)),
+        }
+    }
+
+    /// 本次调用的写出事实（调用方用于账本/反馈分流）。
+    pub fn write_fact(&self) -> WriteFact {
+        match self {
+            Self::NotSubmitted(_) => WriteFact::NotWritten,
+            Self::Written(_) => WriteFact::Written,
+            Self::Unknown(_) => WriteFact::Unknown,
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1358,12 +1665,65 @@ pub struct QueueView {
     #[serde(default)]
     pub pause_reason: Option<String>,
     pub items: Vec<QueueItemView>,
+    /// **R04：投影完整性** —— 官方 `items` 里有多少条**没能解析**（缺 `queueItemId` /
+    /// 缺 `text` / 条目不是对象）。
+    ///
+    /// 展示面可以照常只渲染已解析条目；但**写入决策**必须先看这个数：
+    /// 只要 `> 0`，本份队列的 `inputId` 序列就不是官方完整有序队列，
+    /// 任何 stop/send 的 CAS 期望值都不可信（`PriorityQueueExpectation::capture`
+    /// 会把残缺列表当身份）→ 写前一律拒绝。
+    ///
+    /// `#[serde(default)]`：旧载荷 / 旧快照没有该字段 = 0（视为完整），
+    /// 保持既有反序列化兼容；生产投影（`parse_queue`）总会在有丢条时置正值。
+    #[serde(default)]
+    pub unparsed_items: usize,
     /// 队列写操作的运行时资格（官方 `state.availability` 的白名单投影）。
     ///
     /// 默认 `known=false`（全关）：旧载荷/坏形状/投影降级都落到这里，调用方必须
     /// 当作「不可写」。它只是**必要条件之一**——写操作还要过能力闸与新鲜队列复核。
     #[serde(default)]
     pub availability: QueueActionAvailability,
+}
+
+impl QueueView {
+    /// **R04：本份队列能否作为写入决策依据**。
+    ///
+    /// 三个条件缺一不可：
+    /// - `known`：宿主宣告过队列（未知 ≠ 空队列）；
+    /// - `unparsed_items == 0`：没有丢条（丢条的列表不是完整有序队列）；
+    /// - 已解析条目的 `input_id` 唯一且非空（同一 ID 不能唯一标定两项）。
+    ///
+    /// 注意：**不含** `paused` —— 暂停状态不参与身份比较（既有口径），
+    /// 它另有自己的闸。展示面不需要调用本函数。
+    pub fn decision_grade(&self) -> bool {
+        if !self.known || self.unparsed_items != 0 {
+            return false;
+        }
+        self.has_unique_item_ids()
+    }
+
+    /// **R04（C01）：投影是否自相矛盾到不可作任何写入依据**。
+    ///
+    /// 与 [`Self::decision_grade`] 的区别只在一处：**`known=false` 本身不算矛盾**。
+    /// 旧宿主/旧载荷从不宣告 `queue`，此时「队列里有什么」不可知，但也没有
+    /// 任何残损的 `inputId` 序列会被当成身份——这类宿主既有的空闲直发语义
+    /// 必须保留（`command::tests::*` 里大量 `input_routing: None` 的正例）。
+    ///
+    /// 真正必须拒绝的是：**宿主宣告了队列，却给出了不可用的条目序列**。
+    /// 两种情况都会让 `unparsed_items > 0`：
+    /// - 数组内丢条（缺 `queueItemId` / 缺 `text` / 非对象元素）；
+    /// - 容器形状坏（`queue` 不是对象 / 缺 `items` / 缺 `autoDrain`）。
+    pub fn projection_consistent(&self) -> bool {
+        self.unparsed_items == 0 && self.has_unique_item_ids()
+    }
+
+    /// 已解析条目是否具备唯一非空 `input_id`（同一 ID 不能唯一标定两项）。
+    fn has_unique_item_ids(&self) -> bool {
+        let mut ids = std::collections::HashSet::with_capacity(self.items.len());
+        self.items
+            .iter()
+            .all(|item| !item.input_id.is_empty() && ids.insert(item.input_id.as_str()))
+    }
 }
 
 /// 同一订阅中经关联标识确认的最小回合终态。
@@ -1620,6 +1980,7 @@ mod tests {
                 selection: None,
                 capabilities: CapabilityView::default(),
                 queue: QueueView {
+                    unparsed_items: 0,
                     known: true,
                     paused: Some(true),
                     pause_reason: Some("stopped".to_owned()),

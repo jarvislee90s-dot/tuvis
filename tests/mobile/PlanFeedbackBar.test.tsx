@@ -1,5 +1,13 @@
 import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
-import { afterEach, afterAll, beforeAll, describe, expect, it, vi } from "vitest";
+import { beforeEach, afterEach, afterAll, beforeAll, describe, expect, it, vi } from "vitest";
+import {
+  DEFAULT_TEST_HOST_ID,
+  installConfirmedTarget,
+  resetConfirmedTarget,
+} from "./support/confirmedTarget";
+beforeEach(() => installConfirmedTarget());
+afterEach(() => resetConfirmedTarget());
+
 import PlanFeedbackBar from "@/mobile/PlanFeedbackBar";
 
 // 文案走 mobile.* 双语键后按 zh 断言（Board.test 同款：显式引入并固定中文）。
@@ -33,7 +41,9 @@ function installFetch() {
     const url = String(input);
     if (url.includes("/session-plan-feedback")) {
       if (routes.status) {
-        return new Response(JSON.stringify({ error: "internal" }), { status: routes.status });
+        return new Response(JSON.stringify(routes.body ?? { error: "internal" }), {
+          status: routes.status,
+        });
       }
       return new Response(JSON.stringify(routes.body ?? { status: "done" }), { status: 200 });
     }
@@ -77,6 +87,8 @@ describe("PlanFeedbackBar：计划反馈条（2026-10-04）", () => {
       });
       const init = callsTo("type")[0][1] as RequestInit;
       expect(JSON.parse(String(init.body))).toEqual({
+        expectedHostId: DEFAULT_TEST_HOST_ID,
+        agentType: "claude",
         sessionId: "sess-fb-1",
         action: "type",
         text: "第二版压缩到 800 字",
@@ -104,6 +116,8 @@ describe("PlanFeedbackBar：计划反馈条（2026-10-04）", () => {
     await flushAsync();
     const init = callsTo("type")[0][1] as RequestInit;
     expect(JSON.parse(String(init.body))).toEqual({
+      expectedHostId: DEFAULT_TEST_HOST_ID,
+      agentType: "claude",
       sessionId: "sess-fb-2",
       action: "type",
       text: "暂存内容",
@@ -116,6 +130,25 @@ describe("PlanFeedbackBar：计划反馈条（2026-10-04）", () => {
     fireEvent.click(screen.getByTestId("plan-feedback-clear"));
     await flushAsync();
     expect(callsTo("clear")).toHaveLength(1);
+  });
+
+  it("macOS 拒绝计划反馈时提示用户到终端手动输入", async () => {
+    installFetch();
+    routes = { status: 409, body: { status: "held", error: "terminal_input_required" } };
+    const onDismiss = vi.fn();
+    render(<PlanFeedbackBar sessionId="sess-fb-macos" onDismiss={onDismiss} />);
+    fireEvent.change(screen.getByTestId("plan-feedback-input"), { target: { value: "修改计划" } });
+    fireEvent.click(screen.getByTestId("plan-feedback-send"));
+
+    const error = await screen.findByTestId("plan-feedback-error");
+    expect(error.textContent).toMatch(/终端/);
+    expect(error.textContent).toMatch(/手动输入/);
+    expect((screen.getByTestId("plan-feedback-input") as HTMLTextAreaElement).value).toBe(
+      "修改计划"
+    );
+    expect(screen.queryByTestId("plan-feedback-sent")).toBeNull();
+    expect(onDismiss).not.toHaveBeenCalled();
+    expect(callsTo("type")).toHaveLength(1);
   });
 
   it("failed 回执：显示错误文案；输入框为空且无暂存 → 发送禁用", async () => {

@@ -2749,6 +2749,7 @@ mod tests {
             capabilities,
             read_capabilities: Default::default(),
             messages: vec![SessionMessage {
+                event_id: None,
                 blocks: Vec::new(),
                 media: Vec::new(),
                 seq: 0,

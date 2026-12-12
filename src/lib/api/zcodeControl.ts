@@ -103,6 +103,8 @@ export const ZCODE_ERROR_CODES = [
   "storage_failed",
   "payload_too_large",
   "stop_target_changed",
+  "written_unconfirmed",
+  "write_unknown",
 ] as const;
 
 export type ZcodeErrorCode = (typeof ZCODE_ERROR_CODES)[number];
@@ -259,11 +261,9 @@ export interface PendingView {
    * 用户不会「选完才被 `needs_evidence` 拒」。`kind=permission` 恒为 `false`：
    * 审批的可答性由 `approvalReply` 能力与选项白名单决定，不看本字段。
    *
-   * **可选字段（缺字段 = 未声明 ⇒ 按旧口径兼容；显式 false = 不可答）**：
-   * 服务端（Rust `services::zcode_control::types::PendingView`）**总是**下发本字段，
-   * 但旧服务端载荷 / 增量 merge 的帧可能不带它。缺字段时前端按**旧口径**
-   * （`kind=userInput` ∧ `toolName=AskUserQuestion` ∧ 合法 `schemaInteraction`）
-   * 兼容回退，**不是**第二套权威规则；只有服务端**显式** `false` 才降级为只读卡。
+   * **可选字段仅用于反序列化兼容；缺字段 = 无当代可答证据，必须只读。**
+   * 只有显式 `true`，且原 pending、精确白名单、会话归属与有效载荷同时成立，
+   * 前端才挂载一个可操作问答卡；旧服务端或增量 merge 缺字段不得回退推断可答。
    */
   answerable?: boolean;
   /**
@@ -456,6 +456,13 @@ export interface HeldQueueChoice {
 }
 
 /** 统一控制动作（tagged `kind`；全部携带 `sessionId,generation`）。 */
+/** 会话选项写入的显式编辑意图（见 `ControlAction.selection.edited`）。 */
+export interface SelectionFieldIntent {
+  provider?: boolean;
+  model?: boolean;
+  thought?: boolean;
+}
+
 export type ControlAction =
   | {
       kind: "send";
@@ -500,6 +507,11 @@ export type ControlAction =
       provider?: string;
       model: string;
       thought: string;
+      /**
+       * 本次操作显式编辑的字段。写前权威回读只替换**未编辑**字段；编辑字段若与
+       * 权威生效值冲突则整笔拒绝（不拿旧组合覆盖宿主）。仅客户端语义，不上送宿主。
+       */
+      edited?: SelectionFieldIntent;
       /** 目标 provider 可用性未知时，用户已显式确认；仅在 true 时上行。 */
       confirmUnknownProvider?: boolean;
     }
@@ -629,11 +641,26 @@ export async function getZcodeSession(sessionId: string): Promise<SessionView> {
 }
 
 /**
+ * **C08 / T06：ZCode 会话配置 Apply 的写能力（未交付）。**
+ *
+ * 现有 `/zcode/actions` 信封**不携带**服务端可验证的冻结宿主身份：服务端能证明
+ * 「设备与当前主机配对」和「会话代际未过期」，但无法证明「用户看到的正是原宿主
+ * 上的原会话实例」。这两个常量属于旧接口返回值，**当前 SessionOptions 并未消费它们
+ * 作为写入总闸**：生产 selection/mode 仍按宿主能力提交，不能据此声称该路径只读。
+ * 原宿主证明缺口仍是 T01/T02 的未决边界；可信读取（connection/session/SSE）不受影响。
+ */
+export const ZCODE_OPTION_APPLY_WRITABLE = false;
+export const ZCODE_OPTION_APPLY_BLOCK_REASON = "host_unverifiable";
+
+/**
  * 提交一次统一控制动作（POST `/m/api/v1/zcode/actions`）。
  *
  * 请求体**只有** `{actionId, action}`：设备身份/workspace/能力/供应商字段由服务端
  * 配对门与本机 DB 填充，多一个键都会被 400 `invalid_action` 拒绝。回执 `state`
  * 区分 accepted/confirmed/noop/unknown（200 恒定），`accepted` ≠ 已生效。
+ *
+ * **C08**：`selection`/`mode` 的 Apply 写能力未交付（见
+ * [`ZCODE_OPTION_APPLY_WRITABLE`]）；调用方必须先检查该契约，不得提交这两类动作。
  */
 export async function postZcodeAction(
   actionId: string,
@@ -644,6 +671,102 @@ export async function postZcodeAction(
     headers: { "content-type": "application/json" },
     body: JSON.stringify({ actionId, action }),
   });
+}
+
+/**
+ * **C07 只读原 ID 核对**：直发动作的 guarded GET。
+ *
+ * 只按冻结的原身份查询；任何非 200 / 坏响应都抛错，由调用方保持 unknown。
+ * 本函数**绝不** POST、不建连、不派发。
+ */
+export async function getGuardedZcodeAction(input: {
+  expectedHostId: string;
+  sessionId: string;
+  actionId: string;
+  generation: number;
+}): Promise<ActionReceipt> {
+  const params = new URLSearchParams({
+    expectedHostId: input.expectedHostId,
+    sessionId: input.sessionId,
+    actionId: input.actionId,
+    kind: "send",
+    generation: String(input.generation),
+  });
+  const receipt = await request<ActionReceipt & { kind?: unknown }>(
+    `${ZCODE_ACTIONS_PATH}/verify/guarded?${params.toString()}`
+  );
+  if (
+    !receipt ||
+    receipt.kind !== "send" ||
+    receipt.actionId !== input.actionId ||
+    receipt.sessionId !== input.sessionId ||
+    receipt.generation !== input.generation ||
+    !["accepted", "confirmed", "noop", "rejected", "send_failed", "unknown"].includes(
+      receipt.state
+    ) ||
+    (receipt.reasonCode != null && typeof receipt.reasonCode !== "string")
+  )
+    throw new Error("Invalid guarded action receipt");
+  return receipt;
+}
+
+/**
+ * **C07 只读原 ID 核对**：入队请求的 guarded GET。
+ *
+ * 返回 `completed + receipt` 才证明原入队已完成；未命中/坏响应一律抛错，
+ * 调用方保持 unknown，绝不据此释放原稿或重投。
+ */
+export async function getGuardedZcodeEnqueue(input: {
+  expectedHostId: string;
+  sessionId: string;
+  requestId: string;
+}): Promise<EnqueueReceipt & { requestId: string; sessionId: string }> {
+  const params = new URLSearchParams({
+    expectedHostId: input.expectedHostId,
+    sessionId: input.sessionId,
+    requestId: input.requestId,
+  });
+  const body = await request<{
+    requestId?: unknown;
+    sessionId?: unknown;
+    kind?: unknown;
+    state?: unknown;
+    receipt?: unknown;
+  }>(`${ZCODE_LOCAL_QUEUE_PATH}/operations/guarded?${params.toString()}`);
+  // 运行时严格校验：身份回显必须原样；receipt 必须是 1..u32 的合法入队回执。
+  if (
+    body.requestId !== input.requestId ||
+    body.sessionId !== input.sessionId ||
+    body.kind !== "enqueue" ||
+    body.state !== "completed" ||
+    typeof body.receipt !== "object" ||
+    body.receipt === null ||
+    Array.isArray(body.receipt)
+  ) {
+    throw new Error("unverified_enqueue_receipt");
+  }
+  const receipt = body.receipt as Record<string, unknown>;
+  if (
+    typeof receipt.itemId !== "string" ||
+    receipt.itemId.trim() === "" ||
+    !Number.isSafeInteger(receipt.itemVersion) ||
+    (receipt.itemVersion as number) < 1 ||
+    !Number.isSafeInteger(receipt.queueVersion) ||
+    (receipt.queueVersion as number) < 1 ||
+    !Number.isSafeInteger(receipt.position) ||
+    (receipt.position as number) < 1 ||
+    (receipt.position as number) > 0xffff_ffff
+  ) {
+    throw new Error("unverified_enqueue_receipt");
+  }
+  return {
+    requestId: body.requestId,
+    sessionId: body.sessionId,
+    itemId: receipt.itemId,
+    itemVersion: receipt.itemVersion as number,
+    queueVersion: receipt.queueVersion as number,
+    position: receipt.position as number,
+  };
 }
 
 /** 配对 SSE 事件流地址（会话作用域：唯一查询参数 = 原样编码的 sessionId）。 */

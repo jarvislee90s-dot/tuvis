@@ -54,7 +54,7 @@ const REDEEM = "/m/api/v1/dsh-console-redeem";
 const ticket = "synthetic-one-time-ticket";
 const consoleUrl = "/console/deadbeefdeadbeefdeadbeefdeadbeef/";
 const TRANSCRIPT = "/m/api/v1/session-subagent-messages";
-const FILES = "/m/api/v1/session-files";
+const FILES = "/m/api/v1/session-files/guarded";
 const draft = "先保留草稿，读完子任务再发送\n第二行也要保留";
 let selectedSession: Session;
 let strictPaths: Set<string>;
@@ -63,7 +63,7 @@ let unexpectedRequests: string[];
 let unpinZh: () => void;
 
 function snapshot(sessions: Session[]): SessionsResponse {
-  return { sessions, totalCount: sessions.length, waitingCount: 0 };
+  return { hostId: "fixture-host", sessions, totalCount: sessions.length, waitingCount: 0 };
 }
 
 function callsTo(path: string) {
@@ -108,27 +108,34 @@ beforeEach(() => {
         return json({ ticket });
       case "/m/api/v1/host":
         return json({
-          host: { name: "H11 host", platform: "darwin", version: "0", bootId: "h11-boot" },
+          host: {
+            hostId: "fixture-host",
+            name: "H11 host",
+            platform: "darwin",
+            version: "0",
+            bootId: "h11-boot",
+          },
           enabledTools: ["dsh"],
           installedTools: ["dsh"],
         });
       case "/m/api/v1/sessions":
         return json(snapshot([selectedSession]));
-      case "/m/api/v1/session-messages":
+      case "/m/api/v1/session-messages/guarded":
         return json({
+          hostId: "fixture-host",
           messages: [{ ...childMessage, seq: 0, content: "H11 parent transcript" }],
           truncated: false,
         });
       case FILES:
-        return json({ files: [], truncated: false });
+        return json({ hostId: "fixture-host", files: [], truncated: false });
       case LIST:
         return json({ subagents: [child] });
       case TRANSCRIPT:
         return json({ supported: true, messages: [childMessage], truncated: false });
       case "/m/api/v1/session-send-info":
         return json({ injectable: true, channels: ["dsh_desktop"], visibility: "after_refresh" });
-      case "/m/api/v1/session-queue":
-        return json({ items: [] });
+      case "/m/api/v1/session-queue/guarded":
+        return json({ hostId: "fixture-host", items: [] });
       case "/m/api/v1/session-mode":
         return json({ switchKind: "unsupported" });
       case "/m/api/v1/session-approve-options":
@@ -322,8 +329,10 @@ describe("H11：DSH chip 复用手机详情流（不依赖 H09）", () => {
     expect(screen.getByTestId("detail-back").parentElement).toHaveTextContent("H11 parent A");
     expect(screen.getByTestId("composer-input")).toHaveValue(draft);
     fireEvent.click(screen.getByTestId("detail-refresh"));
-    await waitFor(() => expect(callsTo("/m/api/v1/session-messages").length).toBeGreaterThan(1));
-    const latest = callsTo("/m/api/v1/session-messages").at(-1)!;
+    await waitFor(() =>
+      expect(callsTo("/m/api/v1/session-messages/guarded").length).toBeGreaterThan(1)
+    );
+    const latest = callsTo("/m/api/v1/session-messages/guarded").at(-1)!;
     expect(latest.url.searchParams.get("instanceId")).toBe("h11-instance-A");
   });
 });

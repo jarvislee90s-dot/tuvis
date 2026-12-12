@@ -1,3 +1,4 @@
+import { rememberConfirmedHostId, resetConfirmedHostIdForTests } from "@/mobile/api";
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import OpenCodeNativePanel from "@/mobile/OpenCodeNativePanel";
@@ -54,6 +55,7 @@ let release: (response: Response) => void;
 let posts: Array<{ actionId: string; operation: { text: string; attachmentPaths: string[] } }>;
 
 beforeEach(() => {
+  rememberConfirmedHostId("fixture-host");
   target.binding = "binding-a";
   target.version = 1;
   Upload.requests = [];
@@ -83,12 +85,14 @@ beforeEach(() => {
 
 afterEach(() => {
   cleanup();
+  resetConfirmedHostIdForTests();
   vi.unstubAllGlobals();
   sessionStorage.clear();
   resetActionAnchorMemoryForTests();
 });
 
 async function addFile(name: string) {
+  await waitFor(() => expect(screen.getByTestId("native-file-input")).toBeEnabled());
   const index = Upload.requests.length;
   fireEvent.change(screen.getByTestId("native-file-input"), {
     target: { files: [new File(["x"], name)] },

@@ -361,6 +361,16 @@ fn build_one(
     if latest_turn.as_deref() == Some("failed") {
         status = SessionStatus::Finished;
     }
+    // R03-2：回合结束证据来自 `thread_turns.status`（宿主写下的生命周期事实）：
+    // `completed → Completed`、`failed → Failed`、`interrupted → Aborted`；
+    // `inProgress` 与「无 turns 投影」（时间兜底 Idle）→ `Unknown`——时间猜的
+    // Idle 证明不了回合结束，不得冒充完成。
+    let turn_termination = match latest_turn.as_deref() {
+        Some("completed") => crate::session::TurnTermination::Completed,
+        Some("failed") => crate::session::TurnTermination::Failed,
+        Some("interrupted") => crate::session::TurnTermination::Aborted,
+        _ => crate::session::TurnTermination::Unknown,
+    };
 
     // 末条消息：有投影取尾部文本（agent/user）；无投影降级 threads.first_user_message
     let (last_message, last_role) = items
@@ -439,6 +449,7 @@ fn build_one(
         form: ProcessForm::App,
         jump_supported: jump_supported_for(ProcessForm::App),
         unread: false, // 未读态由 adapter 层未读池管线统一标记
+        turn_termination,
         unread_turned_green_at_ms: None,
         dsh_instance_id: None,
         dsh_subagent: None,
@@ -959,6 +970,69 @@ mod tests {
         assert!(
             via_home.state_db.starts_with(&codex_dir),
             "不得拼出 .codex/.codex"
+        );
+    }
+
+    // ===== R03-2（2026-11-27）：回合结束证据 =====
+    //
+    // `latest_turn`（thread_turns.status）是宿主写下的生命周期事实：
+    // `completed → Completed`、`failed → Failed`、`interrupted → Aborted`；
+    // 无投影兜底 Idle（时间猜的）→ `Unknown`——不得把时间兜底冒充完成证据。
+
+    /// latest_turn 三态映射 + 无投影兜底必须 Unknown。
+    #[test]
+    fn turn_termination_codex_thread_failed_is_failed() {
+        use crate::session::TurnTermination;
+
+        let run_case = |turn_status: Option<&str>| {
+            let tmp = tempfile::tempdir().unwrap();
+            let roots = fixture_roots(tmp.path());
+            let state = build_state_db(&roots.state_db);
+            insert_thread(
+                &state,
+                UUID_A,
+                "/tmp/proj",
+                "",
+                NOW - 5,
+                false,
+                "vscode",
+                "",
+                "",
+            );
+            drop(state);
+            if let Some(ts) = turn_status {
+                let history = build_history_db(&roots.history_db);
+                insert_turn(&history, UUID_A, 1, ts);
+            }
+            let out = build_sessions(&roots, &fake_host(), NOW, &HashSet::new());
+            assert_eq!(out.len(), 1);
+            out[0].turn_termination
+        };
+
+        assert_eq!(
+            run_case(Some("completed")),
+            TurnTermination::Completed,
+            "thread_turns.status=completed 是宿主报告的回合完成"
+        );
+        assert_eq!(
+            run_case(Some("failed")),
+            TurnTermination::Failed,
+            "status=failed 是宿主报告的回合失败"
+        );
+        assert_eq!(
+            run_case(Some("interrupted")),
+            TurnTermination::Aborted,
+            "status=interrupted 是用户/宿主中断"
+        );
+        assert_eq!(
+            run_case(Some("inProgress")),
+            TurnTermination::Unknown,
+            "inProgress 不是终态证据"
+        );
+        assert_eq!(
+            run_case(None),
+            TurnTermination::Unknown,
+            "无 turns 投影（时间兜底 Idle）不得冒充 Completed"
         );
     }
 }

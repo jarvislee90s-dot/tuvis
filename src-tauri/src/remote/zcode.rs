@@ -221,6 +221,122 @@ pub async fn local_queue_operation(
     }
 }
 
+/// **C07**：按原 actionId 只读核对直发账本（不派发、不建连、不触发桥）。
+///
+/// 身份链：配对设备（cookie）→ 持久 hostId 核对 → 账本 device/session/
+/// generation/kind 精确匹配。未命中返回 `not_registered`——它只表示本作用域
+/// 这次读取没找到登记，**不是**「未执行」，客户端必须保持 unknown。
+pub async fn guarded_original_action(
+    State(st): State<Arc<RemoteState>>,
+    headers: HeaderMap,
+    Query(params): Query<HashMap<String, String>>,
+) -> Response {
+    let expected_host = params
+        .get("expectedHostId")
+        .map(String::as_str)
+        .unwrap_or("");
+    if let Some(response) = super::api::confirmed_host_guard(&st, expected_host) {
+        return response;
+    }
+    let field = |name: &str| {
+        params
+            .get(name)
+            .map(String::as_str)
+            .filter(|value| !value.trim().is_empty() && value.len() <= 128)
+    };
+    let Some(session_id) = field("sessionId") else {
+        return action_error(codes::INVALID_ACTION);
+    };
+    let Some(action_id) = field("actionId") else {
+        return action_error(codes::INVALID_ACTION);
+    };
+    let Some(kind) = field("kind") else {
+        return action_error(codes::INVALID_ACTION);
+    };
+    if kind != "send" {
+        return action_error(codes::INVALID_ACTION);
+    }
+    let Some(generation) = field("generation").and_then(|value| value.parse::<u64>().ok()) else {
+        return action_error(codes::INVALID_ACTION);
+    };
+    let Some(device_id) = super::gate::extract_device(&headers) else {
+        return StatusCode::FORBIDDEN.into_response();
+    };
+    let Some(hub) = st.zcode_hub() else {
+        return action_error(codes::NOT_READY);
+    };
+    match hub.original_action_receipt(action_id, &device_id, session_id, generation, kind) {
+        Ok(Some(receipt)) => {
+            let mut body = serde_json::to_value(receipt).unwrap_or_default();
+            // C07：回显本次核对的 kind（仅 send），供客户端原样校验响应身份。
+            if let Some(object) = body.as_object_mut() {
+                object.insert("kind".to_owned(), serde_json::Value::from(kind));
+            }
+            json_no_store(StatusCode::OK, body)
+        }
+        Ok(None) => action_error(codes::NO_SESSION),
+        Err(error) => action_error(&error.code),
+    }
+}
+
+/// **C07**：按原 requestId 只读核对入队登记（不派发、不建连、不触发桥）。
+///
+/// `zcode_send_queue` 行本身 = enqueue 已完成的登记证据；返回入队时冻结的
+/// item/版本/位置。未命中同样只表示本作用域未见登记，客户端保持 unknown。
+pub async fn guarded_original_enqueue(
+    State(st): State<Arc<RemoteState>>,
+    headers: HeaderMap,
+    Query(params): Query<HashMap<String, String>>,
+) -> Response {
+    let expected_host = params
+        .get("expectedHostId")
+        .map(String::as_str)
+        .unwrap_or("");
+    if let Some(response) = super::api::confirmed_host_guard(&st, expected_host) {
+        return response;
+    }
+    let field = |name: &str| {
+        params
+            .get(name)
+            .map(String::as_str)
+            .filter(|value| !value.trim().is_empty() && value.len() <= 128)
+    };
+    let Some(session_id) = field("sessionId") else {
+        return action_error(codes::INVALID_ACTION);
+    };
+    let Some(request_id) = field("requestId") else {
+        return action_error(codes::INVALID_ACTION);
+    };
+    let Some(device_id) = super::gate::extract_device(&headers) else {
+        return StatusCode::FORBIDDEN.into_response();
+    };
+    let Some(queue) = st.zcode_hub().and_then(|hub| hub.queue_service()) else {
+        return action_error(codes::NOT_READY);
+    };
+    match queue
+        .store()
+        .original_enqueue_receipt(request_id, &device_id, session_id)
+    {
+        Ok(Some(receipt)) => json_no_store(
+            StatusCode::OK,
+            serde_json::json!({
+                "requestId": request_id,
+                "sessionId": session_id,
+                "kind": "enqueue",
+                "state": "completed",
+                "receipt": {
+                    "itemId": receipt.item_id,
+                    "itemVersion": receipt.item_version,
+                    "queueVersion": receipt.queue_version,
+                    "position": receipt.position,
+                },
+            }),
+        ),
+        Ok(None) => action_error(codes::NO_SESSION),
+        Err(error) => action_error(&error.code),
+    }
+}
+
 pub async fn local_queue_recovery(
     State(st): State<Arc<RemoteState>>,
     headers: HeaderMap,
@@ -345,6 +461,7 @@ pub async fn local_queue_stop(
     let Ok(input) = serde_json::from_value::<LocalStopRequest>(value) else {
         return action_error(codes::INVALID_ACTION);
     };
+
     if input.request_id.trim().is_empty()
         || input.request_id.len() > 128
         || input.expected_execution_id.trim().is_empty()
@@ -397,6 +514,7 @@ pub async fn local_queue_resume(
     let Ok(input) = serde_json::from_value::<LocalResumeRequest>(value) else {
         return action_error(codes::INVALID_ACTION);
     };
+
     if input.request_id.trim().is_empty() || input.request_id.len() > 128 {
         return action_error(codes::INVALID_ACTION);
     }
@@ -440,6 +558,7 @@ pub async fn local_queue_prioritize(
     let Ok(input) = serde_json::from_value::<LocalPriorityRequest>(value) else {
         return action_error(codes::INVALID_ACTION);
     };
+
     if input.request_id.trim().is_empty()
         || input.request_id.len() > 128
         || input.item_id.trim().is_empty()
@@ -509,6 +628,7 @@ pub async fn local_queue_finish_edit(
     let Ok(input) = serde_json::from_value::<LocalSessionRequest>(value) else {
         return action_error(codes::INVALID_ACTION);
     };
+
     if input.request_id.trim().is_empty() || input.request_id.len() > 128 {
         return action_error(codes::INVALID_ACTION);
     }
@@ -570,6 +690,7 @@ pub async fn local_queue_edit(
     let Ok(input) = serde_json::from_value::<LocalItemRequest>(value) else {
         return action_error(codes::INVALID_ACTION);
     };
+
     if input.request_id.trim().is_empty()
         || input.request_id.len() > 128
         || input.item_id.trim().is_empty()
@@ -656,6 +777,7 @@ pub async fn local_queue_retract(
     let Ok(input) = serde_json::from_value::<LocalItemRequest>(value) else {
         return action_error(codes::INVALID_ACTION);
     };
+
     if input.request_id.trim().is_empty()
         || input.request_id.len() > 128
         || input.item_id.trim().is_empty()
@@ -710,6 +832,7 @@ pub async fn local_queue_enqueue(
     let Ok(input) = serde_json::from_value::<LocalEnqueueRequest>(value) else {
         return action_error(codes::INVALID_ACTION);
     };
+
     if input.request_id.trim().is_empty()
         || input.request_id.len() > 128
         || input.request_id.chars().any(char::is_control)

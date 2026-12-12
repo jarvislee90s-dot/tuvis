@@ -2,6 +2,9 @@
 //!
 //! - **直发**（可输入态）：以**会话文件命中**定「已送达」（提交即时发生、秒级
 //!   命中）——轮询 `confirm_probe` 缝（500ms 步距、首轮立即查）查 24 字符尾戳；
+//!   **B2.3 起带发送前基线**（[`ConfirmBaseline`] + [`body_hit_after_baseline`]）：
+//!   确认只认「基线之后新增的最后一条 user 正文全等提交体」；基线不可用 → 中性
+//!   Submitted（不无基线报送达、不诬失败）；
 //!   超时未中走**屏读回查 + 三态分诊**（D7/T3 确认判据收紧，全程为恢复动作）：
 //!   滞留输入行判定 → 补按回车 → 复查 3s；**分诊口径**——非滞留（屏读无滞留
 //!   草稿）= 字已被 TUI 收进内部队列 → 中性「已投递未确认」（Submitted，不重试）；
@@ -28,8 +31,9 @@
 //!   判定因果见该函数注）/ [`turn_stopped_in_lines`] + [`poll_turn_stopped`]
 //!   （插队「等回合停」：判据纯函数 + 动态轮询内核，测试用脚本化屏序列驱动）；
 //! - **契约/测试面 API**：[`session_stamp_hit`]（复用会话消息读路径；flush_one 不直接
-//!   用它——生产确认调用全部经 `RemoteState.confirm_probe` 缝，本函数不参加生产
-//!   调用链，当前唯一消费者是 queue 测试，零接触真实文件）；
+//!   用它——生产直发确认走「发送前基线 + [`body_hit_after_baseline`]」（经
+//!   `RemoteState.message_source` 缝），`confirm_probe` 仍服务 create 发现链等其它
+//!   消费者；本函数不参加生产调用链，当前唯一消费者是 queue 测试）；
 //! - **执行侧**：[`await_direct_receipt`] / [`await_jump_receipt`]（flush_one 内嵌，
 //!   调用方均在 spawn_blocking——轮询用线程睡眠的阻塞语义，DB 锁外）；屏读/占用
 //!   API 走 `windows_console`（cfg windows），macOS 无对应 API → 降级注释于各分支。
@@ -72,7 +76,8 @@ const STAMP_CHARS: usize = 24;
 /// TUI/会话文件丢弃，戳含尾空格会系统性失配）；短于 24 字符取全串；char 边界安全
 /// 截取（多字节字符不可按字节切）。**斜杠命令裸注入**（裁2）本就无签名，剥签名恒等。
 pub fn stamp_of(content: &str) -> &str {
-    let trimmed = super::normalize::strip_mobile_signature(content);
+    // 严格签名剥除后不再自带 trim（无签名内容原样返回）；F8 尾空白修剪在此单点补
+    let trimmed = super::normalize::strip_mobile_signature(content).trim_end();
     let total = trimmed.chars().count();
     if total <= STAMP_CHARS {
         return trimmed;
@@ -111,6 +116,243 @@ pub fn stamp_hit_in_page(pg: &crate::remote::content::MessagesPage, stamp: &str)
     stamp_in_messages(&user_texts, stamp)
 }
 
+/// 直发确认基线（B2.3，修复轮 2 复审）：**发送动作开始之前**的消息页位置快照。
+///
+/// **源位置 = 消息 `ts`**（不计数、不存 `seq`、不用正文集合判新）：
+/// - `available`：严格读源是否成功（读失败 = Unknown，绝不冒充空页基线）；
+/// - `last_user_ts`：基线时 user 消息的最大 `ts`。页内**无 user 消息**时取 `Some(0)`
+///   （空会话的位置下限；任何带 ts 的未来消息都更新）；页内有 user 但全无 `ts`
+///   → `None`（位置不可比，永远不确认）；
+/// - `user_contents`：基线时最近若干条（有界 [`BASELINE_BODY_LIMIT`]）user 正文的
+///   **规范化指纹**——提交体已在基线集合中（同文重发/多标签同文）时归属不可分，
+///   不确认；
+/// - `captured_at_ms`：捕获时刻（仅诊断日志）。
+///
+/// 分页重编号 / 计数窗口滑动都不再影响判定：`ts` 是稳定源位置。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConfirmBaseline {
+    pub available: bool,
+    pub last_user_ts: Option<i64>,
+    pub user_contents: Vec<String>,
+    pub captured_at_ms: i64,
+}
+
+/// 基线保留的 user 正文条数上限（有界集合）。
+pub(crate) const BASELINE_BODY_LIMIT: usize = PROBE_BASELINE_MESSAGE_LIMIT;
+
+/// 直发确认基线取数上限（条，B2.3）：**有界**放大查询窗口。
+///
+/// 不改变 [`PROBE_MESSAGE_LIMIT`]（20）对其它路径的既有语义——确认链单独走本上限。
+/// 200 条覆盖「高产工具回合把用户消息挤出 20 条窗」：JSONL 家尾窗
+/// `line_budget(200)`=800 行、`byte_budget(200)`=512KB；SQLite 家 `LIMIT 200`。
+pub(crate) const PROBE_BASELINE_MESSAGE_LIMIT: usize = 200;
+
+/// 提交体规范化（前后端同口径，Important 3 / 修复轮 3）：
+/// - **不剥签名**：入参是**实际注入体**（队列 content 已按签名开关 compose 完毕，
+///   含或不含服务端尾签都由队列冻结），会话落盘正文应与它逐字同源；对用户正文
+///   调用 `strip_mobile_signature` 会把用户自己写的 `[mobile …]` 误剥；
+/// - 镜像 [`super::normalize::normalize_newlines`]：CRLF/LF 真实换行 → 字面 `\n`，
+///   并剥 C0/DEL/C1 控制字符（Tab 等）。
+///
+/// 不 trim、不做模糊包含；归一后全等比较。
+pub(crate) fn normalize_submission_body(content: &str) -> String {
+    super::normalize::normalize_newlines(content)
+}
+
+/// 确认证据三态（Important 2）：读不到/不可比 ≠ 明确未中。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConfirmEvidence {
+    /// 页面可见：存在 `ts > 基线 ts` 且正文全等的唯一 user 消息
+    Hit,
+    /// 页面可比：可见新的 user 活动但**没有**我们的提交体（补回车复查的明确未中）
+    Miss,
+    /// 无证据：读失败 / 基线不可用 / ts 缺失 / 同 ts 多条 / 同文歧义
+    Unknown,
+}
+
+/// 签名开关现值（只作回执附加信息；确认全等以 `confirm_body` 为准）。
+fn signature_enabled(st: &crate::remote::server::RemoteState) -> bool {
+    st.store
+        .with(super::normalize::message_signature_enabled_conn)
+}
+
+/// 可下发的发送边界（修复轮 5 Important 3）：基线已存在同文 → 即使证据链
+/// 只到 Unknown，也不得给可用 floor（前端不认领）。
+fn effective_confirm_floor(baseline: &ConfirmBaseline, content: &str) -> Option<i64> {
+    if !baseline.available {
+        return None;
+    }
+    let body = normalize_submission_body(content);
+    if baseline
+        .user_contents
+        .iter()
+        .any(|existing| existing == &body)
+    {
+        return None;
+    }
+    baseline.last_user_ts
+}
+
+/// 在注入动作之前捕获确认基线：走**严格确认源**（`RemoteState.confirm_source`），
+/// 读失败 → `available=false`（不冒充空页）。
+pub(crate) fn capture_confirm_baseline(
+    st: &crate::remote::server::RemoteState,
+    tool: &str,
+    sid: &str,
+) -> ConfirmBaseline {
+    let captured_at_ms = chrono::Utc::now().timestamp_millis();
+    match (st.confirm_source)(tool, sid, PROBE_BASELINE_MESSAGE_LIMIT) {
+        Ok(pg) => {
+            let users: Vec<&crate::remote::content::SessionMessage> =
+                pg.messages.iter().filter(|m| m.role == "user").collect();
+            // floor = 尾窗内 user 的最大 ts：页面是文件序尾部后缀（头部截断只丢
+            // 最旧消息），尾窗最大值即全局最新 user ts，头部截断不影响该值——
+            // 旧口径「截断页一律 None」使任何超过尾窗上限（200 条）的活跃会话
+            // 永远拿不到发送边界（消息明明落盘、草稿永不清除）。只有确实
+            // 不可比才给 None：有消息但无 user（最新 user 在窗外、ts 未知）/
+            // 任一 user 缺 ts。
+            let last_user_ts = if users.is_empty() {
+                if pg.messages.is_empty() {
+                    Some(0)
+                } else {
+                    None
+                }
+            } else if users.iter().any(|m| m.ts.is_none()) {
+                None
+            } else {
+                users.iter().filter_map(|m| m.ts).max()
+            };
+            let mut contents: Vec<String> = users
+                .iter()
+                .map(|m| normalize_submission_body(&m.content))
+                .collect();
+            let skip = contents.len().saturating_sub(BASELINE_BODY_LIMIT);
+            contents.drain(..skip);
+            let baseline = ConfirmBaseline {
+                available: true,
+                last_user_ts,
+                user_contents: contents,
+                captured_at_ms,
+            };
+            log::debug!(
+                "直发确认基线捕获：tool={tool} sid={sid} users={} last_user_ts={:?} captured_at_ms={captured_at_ms}",
+                baseline.user_contents.len(),
+                baseline.last_user_ts
+            );
+            baseline
+        }
+        Err(e) => {
+            log::debug!(
+                "直发确认基线不可用：tool={tool} sid={sid} captured_at_ms={captured_at_ms} err={e}"
+            );
+            ConfirmBaseline {
+                available: false,
+                last_user_ts: None,
+                user_contents: Vec::new(),
+                captured_at_ms,
+            }
+        }
+    }
+}
+
+/// 基线与消息页的确认证据（纯核，B2.3 修复轮 2）。
+///
+/// 全部满足才 `Hit`：
+/// 1. 基线 `available` 且 `last_user_ts` 有值（严格读成功、位置可比）；
+/// 2. 页内存在 `role == "user"` 且 `ts > baseline.last_user_ts`（**严格大于**）的消息；
+/// 3. 该消息规范化正文 == 本次预期落盘体（全等，非包含）；
+/// 4. 该正文不在基线 `user_contents` 集合中（同文无法区分新旧）；
+/// 5. 该消息的 `ts` 在页内 **唯一**（同一 ts 多条 → 歧义）。
+///
+/// `Miss`（补回车复查可判失败）仅在「页面明确可见新的 user 活动（存在
+/// `ts > 基线 ts` 的 user 消息）但没有任何一条是提交体」时成立；页内无新 user
+/// 活动（窗口丢失/读滞后）→ `Unknown`（保守 Submitted，不诬失败）。
+pub fn confirm_evidence(
+    pg: &crate::remote::content::MessagesPage,
+    baseline: &ConfirmBaseline,
+    expected_body: &str,
+) -> ConfirmEvidence {
+    if !baseline.available {
+        return ConfirmEvidence::Unknown;
+    }
+    let Some(baseline_ts) = baseline.last_user_ts else {
+        return ConfirmEvidence::Unknown;
+    };
+    let want = normalize_submission_body(expected_body);
+    if want.is_empty() {
+        return ConfirmEvidence::Unknown;
+    }
+    // 同文重发 / 多标签同文：归属不可分
+    if baseline.user_contents.iter().any(|body| body == &want) {
+        return ConfirmEvidence::Unknown;
+    }
+    let users: Vec<&crate::remote::content::SessionMessage> =
+        pg.messages.iter().filter(|m| m.role == "user").collect();
+    // ts 唯一性（页内 user 维度）
+    let mut ts_counts = std::collections::HashMap::<i64, usize>::new();
+    for message in &users {
+        if let Some(ts) = message.ts {
+            *ts_counts.entry(ts).or_insert(0) += 1;
+        }
+    }
+    let mut matching_new_ts: Vec<i64> = Vec::new();
+    let mut untimed_match = false;
+    let mut saw_new_ts = false;
+    for message in &users {
+        let is_match = normalize_submission_body(&message.content) == want;
+        match message.ts {
+            Some(ts) if ts > baseline_ts => {
+                saw_new_ts = true;
+                if is_match {
+                    matching_new_ts.push(ts);
+                }
+            }
+            Some(_) => {}
+            None => {
+                if is_match {
+                    untimed_match = true;
+                }
+            }
+        }
+    }
+    // 正文匹配但 ts 缺失 → 无法定位是否本轮新增，保持待核对（截断与否无关）。
+    if untimed_match {
+        return ConfirmEvidence::Unknown;
+    }
+    // 命中可在截断尾页成立：本轮消息必落文件尾部、出现在尾窗内（ts > 基线 +
+    // ts 唯一 + 全等三重把关，头部被裁的旧同文 ts 不越基线、基线同文集合另挡）；
+    // 旧口径在此前以 truncated 一票否决命中，使超过尾窗上限的会话永不确认。
+    if !matching_new_ts.is_empty() {
+        if matching_new_ts.len() == 1 && ts_counts.get(&matching_new_ts[0]) == Some(&1) {
+            return ConfirmEvidence::Hit;
+        }
+        // 同文多条 / 同 ts 多条 → 歧义
+        return ConfirmEvidence::Unknown;
+    }
+    // 修复轮 3 Important 2：截断页 = 目标区间不被窗口覆盖——命中可以有（新消息在
+    // 尾部），但「没找到」不能当明确未中（旧消息可能已被窗口丢弃）→ Unknown。
+    if pg.truncated {
+        return ConfirmEvidence::Unknown;
+    }
+    if saw_new_ts {
+        ConfirmEvidence::Miss
+    } else {
+        ConfirmEvidence::Unknown
+    }
+}
+
+/// 布尔包装（任务书原接口名保留）：仅 `Hit` 为真。
+pub fn body_hit_after_baseline(
+    pg: &crate::remote::content::MessagesPage,
+    baseline: &ConfirmBaseline,
+    expected_body: &str,
+) -> bool {
+    matches!(
+        confirm_evidence(pg, baseline, expected_body),
+        ConfirmEvidence::Hit
+    )
+}
+
 /// 戳探测取数上限（条）：注入命中必然落在最近几条，20 条兼顾覆盖与读开销。
 /// **读量口径（质量评审 Minor 4 纠正）**：SQLite 家（zcode/opencode 等）是 SQL
 /// `LIMIT 20`，便宜；JSONL 家并非逐条读取——`read_session_messages` 经
@@ -122,10 +364,10 @@ pub(crate) const PROBE_MESSAGE_LIMIT: usize = 20;
 /// 契约/测试面 API（跨任务接口命名保留）：复用会话消息读路径
 /// （`remote/api::read_session_messages_core`，与 /session-messages 端点数据同源）
 /// 取最近 20 条查戳。**读失败 = 未命中**（诚实口径：确认不足不伪装成功）。
-/// **不参加生产调用链（M9R 评审 F7 核实口径，2026-09-19 grep 调用点）**：生产确认
-/// 路径走 `RemoteState.confirm_probe` 缝（remote/mod.rs 生产装配直调
-/// `content::read_session_messages` + `stamp_hit_in_page`，不经本函数）；当前唯一
-/// 消费者是 queue 测试（读路径失败语义回归）。
+/// **不参加生产调用链**：B2.3 起直发确认走发送前基线与
+/// [`body_hit_after_baseline`]（经 `message_source` 缝，不再消费
+/// `RemoteState.confirm_probe`）；本函数当前唯一消费者是 queue 测试（读路径失败
+/// 语义回归）。
 pub fn session_stamp_hit(
     st: &crate::remote::server::RemoteState,
     tool: &str,
@@ -275,11 +517,6 @@ fn claude_queue_hint() -> &'static str {
     .map(|r| r.text)
     .unwrap_or("press up to edit queued messages")
 }
-
-/// 输入行残留的中止原因短语（[`claude_input_line_has_residue`] 命中时
-/// [`crate::inject::queue::FlushOutcome::NotDelivered`] 的载荷；回执文案
-/// 「未投递：<本短语>，请人工确认」由端点/settle 统一拼接——单一措辞出口）。
-pub const INPUT_LINE_RESIDUE_REASON: &str = "终端输入行有残留内容（可能是被撤回的消息）";
 
 /// **claude 输入行残留判定**（批次戊 E1① 撤回窗口防护的纯核）：投递正文前检查
 /// composer 输入行是否留有疑似被撤回的消息——命中则中止投递（A1 危害：残留正文
@@ -504,22 +741,21 @@ impl TurnStopPoll {
 
 /// 等回合停的**观察结果**（执行侧产出、[`crate::inject::queue::try_flush_with`] 消费）
 /// ——三态，与回执三态（Sent/Submitted/Failed）**不是**一一对应：投递本身另有成败。
+/// **F03 起**：Esc 前置插队的硬门只允许 `Stopped` 继续投递；`StillRunning` /
+/// `Unverifiable` 一律返回非消费的 `FlushOutcome::Held`（正文零注入、行保持 pending）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum TurnStopWait {
-    /// 屏读到忙态串消失 = 回合真的停了 → 可投递且回执可为 `Sent`
+    /// 屏读到忙态串消失 = 回合真的停了 → 允许投递正文
     Stopped,
-    /// **等过但没等到**：屏读可用但窗内每拍都是忙态 → **照投**（best-effort，用户消息
-    /// 不能丢），但回执只能落到「已投递未确认」（[`DirectReceipt::Submitted`]）——
-    /// 这正是 2026-09-22 实机 bug 的形态：消息可能落进旧回合的内部队列
+    /// **等过但没等到**：屏读可用但窗内每拍都是忙态 → F03 硬门：未证实停止，
+    /// **不注入正文**，队列项保持 pending（`FlushOutcome::Held`）
     StillRunning,
     /// **判据不可用**（首拍屏读 `None`：非 Windows / attach 失败 / 无可见控制台）：
-    /// 「没读到」不是「回合没停」——回执**保持既有 best-effort 口径**（投递成功即
-    /// `Sent`），与 D7/T3 在非 Windows 上「分诊不可达 → 行为与 T3 前一致」同一裁决
-    /// （macOS 没有屏读能力，若因能力缺失就一律降级，等于把 macOS 的插队回执永久
-    /// 打成「已投递未确认」——那是**编造**，我们并不知道回合停没停）。
+    /// 「没读到」不是「回合没停」→ F03 硬门：无法确认已停，**不注入正文**，
+    /// 队列项保持 pending（`FlushOutcome::Held`）
     Unverifiable,
-    /// **本路径不需要等**：非 claude（Esc 语义未实测 → 不发 Esc）、或会话不在运行中
-    /// （本来就空闲，无回合可停）。回执按投递结果定（best-effort 语义不变）
+    /// **本路径不需要等**：不发 Esc 的路径（codex 尾部 Esc / kimi 排队制）或会话
+    /// 本来就不在运行中。回执按投递结果定
     NotApplicable,
 }
 
@@ -537,7 +773,7 @@ impl TurnStopWait {
 /// 排空超时回执（对齐 PARTIAL_WARN 防重纪律，质量评审 Minor 3）：目标可能仍在
 /// 消费，盲目重试会叠加正文——先引导人工检查终端
 #[cfg_attr(not(windows), allow(dead_code))]
-const DELIVERY_TIMEOUT_MSG: &str = "投递超时（目标可能仍在消费，重试前请检查终端）";
+pub(crate) const DELIVERY_TIMEOUT_MSG: &str = "投递超时（目标可能仍在消费，重试前请检查终端）";
 
 /// 直发确认失败文案选择（纯函数，F2 更正：文案按「工具 × 平台」感知，跨平台
 /// 可测）：`os == "macos"` 且 [`super::families::macos_enter_swallowed`]（codex/kimi）
@@ -559,9 +795,43 @@ pub(crate) fn direct_confirm_fail_copy(tool: &str, os: &str) -> &'static str {
     }
 }
 
-/// 戳命中查询（经 `confirm_probe` 缝——queue 测试装恒真/恒假假体，零接触真实文件）
-fn probe_hits(st: &crate::remote::server::RemoteState, tool: &str, sid: &str, stamp: &str) -> bool {
-    (st.confirm_probe)(tool, sid, stamp)
+thread_local! {
+    static CONFIRM_SOURCE_INVALID: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// 基线感知的证据查询：严格读失败 / 页面结构不可比（user 缺 ts 或 ts 重复）
+/// 时记住本周期源不可用。**普通 `Unknown` 不闩锁**：轮询早拍的「尚无新 user
+/// 活动」与补回车复查的读滞后都是预期 transient，闩锁会让本轮此后永不命中、
+/// 且发送边界被作废（floor=None → 前端永不清稿）；尾页头部截断同样只影响
+/// 「没找到能否判 Miss」（[`confirm_evidence`] 内部区分），不作不可比闩锁。
+fn baseline_evidence(
+    st: &crate::remote::server::RemoteState,
+    tool: &str,
+    sid: &str,
+    baseline: &ConfirmBaseline,
+    submitted_body: &str,
+) -> ConfirmEvidence {
+    match (st.confirm_source)(tool, sid, PROBE_BASELINE_MESSAGE_LIMIT) {
+        Ok(pg) if !CONFIRM_SOURCE_INVALID.with(|invalid| invalid.get()) => {
+            let mut timestamps = std::collections::HashSet::new();
+            let incomparable = pg
+                .messages
+                .iter()
+                .filter(|m| m.role == "user")
+                .any(|m| m.ts.is_none_or(|ts| !timestamps.insert(ts)));
+            if incomparable {
+                CONFIRM_SOURCE_INVALID.with(|invalid| invalid.set(true));
+                ConfirmEvidence::Unknown
+            } else {
+                confirm_evidence(&pg, baseline, submitted_body)
+            }
+        }
+        Ok(_) => ConfirmEvidence::Unknown,
+        Err(_) => {
+            CONFIRM_SOURCE_INVALID.with(|invalid| invalid.set(true));
+            ConfirmEvidence::Unknown
+        }
+    }
 }
 
 /// 屏读探针（**签名之前的**正文末尾至多 16 字符，char 边界安全）。
@@ -571,9 +841,38 @@ fn probe_hits(st: &crate::remote::server::RemoteState, tool: &str, sid: &str, st
 /// 仅 Windows 执行侧（direct_recovery 屏读分诊）调用。
 #[cfg_attr(not(windows), allow(dead_code))]
 fn screen_probe(content: &str) -> String {
-    let trimmed = super::normalize::strip_mobile_signature(content);
+    let trimmed = super::normalize::strip_mobile_signature(content).trim_end();
     let skip = trimmed.chars().count().saturating_sub(SCREEN_PROBE_CHARS);
     trimmed.chars().skip(skip).collect()
+}
+
+#[cfg(all(test, windows))]
+thread_local! {
+    /// 测试缝：强制「输入行有滞留」判定（真实 Windows 复查臂用例）
+    static FORCE_STUCK_FOR_TEST: std::cell::Cell<Option<bool>> =
+        const { std::cell::Cell::new(None) };
+    /// 测试缝：缩短复查窗（避免 3s 慢测）
+    static RECHECK_MS_FOR_TEST: std::cell::Cell<Option<u64>> =
+        const { std::cell::Cell::new(None) };
+}
+
+#[cfg(all(test, windows))]
+pub(crate) fn set_force_stuck_for_test(value: Option<bool>) {
+    FORCE_STUCK_FOR_TEST.with(|cell| cell.set(value));
+}
+
+#[cfg(all(test, windows))]
+pub(crate) fn set_recheck_ms_for_test(value: Option<u64>) {
+    RECHECK_MS_FOR_TEST.with(|cell| cell.set(value));
+}
+
+/// 复查窗（Windows 执行侧；测试可缩短）。
+fn recheck_window_ms() -> u64 {
+    #[cfg(all(test, windows))]
+    if let Some(value) = RECHECK_MS_FOR_TEST.with(|cell| cell.get()) {
+        return value;
+    }
+    RECHECK_MS
 }
 
 /// 屏读回查结果（D7/T3 分诊输入，平台执行侧产出、纯核消费）：
@@ -594,9 +893,12 @@ pub(crate) enum ScreenRecovery {
     RecheckMissed,
     /// 滞留但补按回车失败（携带原始错误，文案拼接交纯核统一处理）
     EnterFailed(String),
-    /// 平台无屏读/占用 API（macOS 等）：分诊不可达——维持「未中即失败」既有口径。
-    /// 构造点仅非 Windows 执行侧（`direct_recovery` 降级臂）与 cfg(test) 分诊表
-    /// 测试——Windows 非测试构建下永不构造，按 resume.rs 先例条件化 allow
+    /// 补回车可能已写出，不能据此重发正文。
+    EnterUncertain,
+    /// 平台无屏读/占用 API（macOS 等）**或复查窗内会话读全部失败**：分诊不可达
+    /// ——B2.3 起归**中性未确认**（读不到证据不是失败证据；不得 Failed 诱导重试）。
+    /// 构造点仅非 Windows 执行侧（`direct_recovery` 降级臂）、Windows 复查全读
+    /// 失败臂与 cfg(test) 分诊表测试。
     #[cfg_attr(all(windows, not(test)), allow(dead_code))]
     Unavailable,
 }
@@ -607,18 +909,29 @@ pub(crate) enum ScreenRecovery {
 /// 的构造点与载荷随路径而异（见各变体注）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum DirectReceipt {
-    /// 确认通过（→ Sent）。**跨路径载荷差异**：直发 = 戳命中（轮询窗内，或屏读
-    /// 回查补回车后 3s 窗内）= 已确认落盘；插队 = 占用排空 / best-effort（无戳
-    /// 可查，屏读只作诊断不 Gate）。
+    /// 确认通过（→ Sent）。**跨路径载荷差异**：直发 = 基线之后新增的末条 user
+    /// 正文与提交体全等（轮询窗内，或屏读回查补回车后 3s 窗内）= 已确认落盘；
+    /// 插队 = 占用排空 / best-effort（无正文可查，屏读只作诊断不 Gate）。
     Confirmed,
-    /// 注入 Ok + 戳未中 + 屏读无滞留草稿 = **已投递未确认**（中性，仅直发分诊
-    /// 产出）：消息已被 TUI 收进内部队列，agent 空闲后处理——不失败、不提供重试
-    /// （重试 = 双发，且 TUI 那份无法撤回；验收问题 #5 的「假失败诱导重试」根因
-    /// 即此态被误判）
-    Submitted,
+    /// 注入 Ok + 无页面级确认证据 = **已投递未确认**（中性，仅直发确认产出）：
+    /// 消息可能已被 TUI 收进内部队列（agent 空闲后处理），也可能基线不可用/
+    /// 读页失败而无法确认——不失败、不提供重试（重试 = 双发，且 TUI 那份无法
+    /// 撤回；验收问题 #5 的「假失败诱导重试」根因即此态被误判）。
+    /// `confirm_floor_ts`（B2.3 修复轮 3 Critical 2）：基线最大 user ts——
+    /// 前端晚到对账必须以 `message.ts > confirmFloorTs` 定「本轮新增」；
+    /// `None` = 无发送边界（不得自动清稿）。
+    Submitted {
+        confirm_floor_ts: Option<i64>,
+        /// 本次实际注入体（队列 content：签名开关已在入队时冻结；前端只做全等）
+        confirm_body: String,
+        /// 签名开关现值（展示/诊断；全等判据以 confirm_body 为准）
+        confirm_signature_enabled: bool,
+    },
     /// 失败（载荷随路径而异）：直发确认 = 防重警示文案 ± 补按回车失败原因（真
     /// 失败，重试由用户判断）；注入失败 = 注入器错误原文（裸注入错误，短路确认）。
     Failed(String),
+    /// 补回车可能已写出，保留占位等待人工核对。
+    DeliveryUncertain,
 }
 
 /// D7/T3 分诊纯核：屏读回查结果 → 直发确认三态结论。三条判定与因果（防后人
@@ -633,9 +946,10 @@ pub(crate) enum DirectReceipt {
 /// ④ **滞留 + 补回车 + 3s 复查仍未中**（[`ScreenRecovery::RecheckMissed`]）→
 ///    [`DirectReceipt::Failed`]：防重警示文案（[`direct_confirm_fail_copy`]），
 ///    真失败、重试由用户判断；
-/// ⑤ **无屏读能力**（[`ScreenRecovery::Unavailable`]，macOS）→
-///    [`DirectReceipt::Failed`]：分诊不可达，行为与 T3 前一致（任务书明确不扩
-///    macOS 分诊；吞回车专用文案路径保持）。
+/// ⑤ **无屏读能力 / 复查读失败**（[`ScreenRecovery::Unavailable`]）
+///    → [`DirectReceipt::Submitted`]：**读不到证据不是失败证据**（B2.3）——
+///    macOS 无屏读 API、会话文件读失败都只说明「无法确认」，消息可能已被 TUI
+///    收进内部队列；落中性 Submitted 不诱导重试（Failed 会诱导双发）。
 /// `tool` × `os` 参数化（同 [`direct_confirm_fail_copy`]）：任一平台可钉全表。
 pub(crate) fn triage_screen_recovery(
     recovery: ScreenRecovery,
@@ -643,13 +957,18 @@ pub(crate) fn triage_screen_recovery(
     os: &str,
 ) -> DirectReceipt {
     match recovery {
-        ScreenRecovery::NotStuck => DirectReceipt::Submitted,
+        ScreenRecovery::NotStuck | ScreenRecovery::Unavailable => DirectReceipt::Submitted {
+            confirm_floor_ts: None,
+            confirm_body: String::new(),
+            confirm_signature_enabled: false,
+        },
         ScreenRecovery::Recovered => DirectReceipt::Confirmed,
+        ScreenRecovery::EnterUncertain => DirectReceipt::DeliveryUncertain,
         ScreenRecovery::EnterFailed(e) => DirectReceipt::Failed(format!(
             "{}；补按回车失败：{e}",
             direct_confirm_fail_copy(tool, os)
         )),
-        ScreenRecovery::RecheckMissed | ScreenRecovery::Unavailable => {
+        ScreenRecovery::RecheckMissed => {
             DirectReceipt::Failed(direct_confirm_fail_copy(tool, os).to_string())
         }
     }
@@ -664,19 +983,59 @@ pub(crate) fn triage_screen_recovery(
 /// `queue::flush_one_with` 小超时覆盖，保持套件无 5s 级慢测）。失败文案按
 /// 「工具 × 平台」感知（[`direct_confirm_fail_copy`]），os 在本函数取
 /// `std::env::consts::OS`。
+/// 入口即捕获基线（自包含入口；生产 flush 路径为消除「注入完成 → 基线捕获」
+/// 之间的竞态，改用 [`await_direct_receipt_with_baseline`] 传入**注入动作之前**
+/// 捕获的基线，本路径仅剩测试直调——按先例条件化 allow）
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn await_direct_receipt(
     st: &crate::remote::server::RemoteState,
     session: &crate::session::Session,
     content: &str,
     timeout_ms: u64,
 ) -> DirectReceipt {
-    let stamp = stamp_of(content);
     let tool = session.agent_type.tool_id();
     let sid = session.id.as_str();
-    // ① 轮询会话文件戳：首轮立即查（提交即时发生口径），不预睡
+    let _confirm_cycle = crate::remote::content::begin_confirm_cycle(tool, sid);
+    let baseline = capture_confirm_baseline(st, tool, sid);
+    await_direct_receipt_with_baseline(st, session, content, timeout_ms, &baseline)
+}
+
+/// 带**发送前基线**的直发确认（B2.3 生产入口）：判定口径与
+/// [`await_direct_receipt`] 完全一致，唯一差异是基线由调用方在注入动作之前
+/// 捕获并传入——彻底消除「消息已落盘后才捕获基线 → 本次命中被判成基线内
+/// 旧消息」的竞态。
+///
+/// **基线 `available=false` = 本次确认没有可信证据来源**（Critical 1）：
+/// - 轮询期不读无基线尾页、不消费 `confirm_probe`；
+/// - 窗尽中性 `Submitted`——读不到证据不是失败证据，也绝不报 `Delivered`。
+pub(crate) fn await_direct_receipt_with_baseline(
+    st: &crate::remote::server::RemoteState,
+    session: &crate::session::Session,
+    content: &str,
+    timeout_ms: u64,
+    baseline: &ConfirmBaseline,
+) -> DirectReceipt {
+    let tool = session.agent_type.tool_id();
+    let sid = session.id.as_str();
+    CONFIRM_SOURCE_INVALID.with(|invalid| invalid.set(false));
     let deadline = Instant::now() + Duration::from_millis(timeout_ms);
+    if !baseline.available {
+        // 基线不可用：把确认窗等满（TUI 仍可能在消费）后落中性未确认——不读
+        // 无基线页、不冒充送达、不诬失败
+        while Instant::now() < deadline {
+            sleep(PROBE_INTERVAL_MS);
+        }
+        log::debug!("直发确认基线不可用（tool={tool} sid={sid}）→ Submitted（本轮无确认证据）");
+        return DirectReceipt::Submitted {
+            confirm_floor_ts: None,
+            confirm_body: content.to_string(),
+            confirm_signature_enabled: signature_enabled(st),
+        };
+    }
+    // ① 轮询严格源：首轮立即查。只有「ts > 基线 ts 且正文全等的唯一 user 消息」
+    //    才算命中；读失败/不可比 = Unknown（本轮无证据，继续等）。
     loop {
-        if probe_hits(st, tool, sid, stamp) {
+        if baseline_evidence(st, tool, sid, baseline, content) == ConfirmEvidence::Hit {
             return DirectReceipt::Confirmed;
         }
         if Instant::now() >= deadline {
@@ -684,16 +1043,40 @@ pub(crate) fn await_direct_receipt(
         }
         sleep(PROBE_INTERVAL_MS);
     }
-    // ② 屏读回查（恢复动作）+ D7/T3 分诊：戳超时未中**不是失败的充分证据**——
+    // ② 屏读回查（恢复动作）+ D7/T3 分诊：无命中**不是失败的充分证据**——
     //    屏读无滞留草稿 = 消息已被 TUI 收进内部队列（中性 Submitted，不重试）；
-    //    滞留 + 补回车 + 命中 = 已送达；滞留 + 补回车失败 / 3s 仍未中 = 真失败
-    //    （防重警示保留）。macOS 无屏读 API → Unavailable → Failed（分诊不可达，
-    //    行为与 T3 前一致，吞回车专用文案路径保持）
-    triage_screen_recovery(
-        direct_recovery(st, session, content, stamp),
+    //    滞留 + 补回车 + 命中 = 已送达；补回车失败 / 复查明确 Miss = 真失败。
+    //    Unknown（读失败/窗口不可比）一律中性成 Submitted，不诬失败。
+    let verdict = triage_screen_recovery(
+        direct_recovery(st, session, content, baseline),
         tool,
         std::env::consts::OS,
-    )
+    );
+    // B2.3 修复轮 3：Submitted 必须携带发送边界（基线最大 user ts），前端据此
+    // 判定「晚到消息是否本轮新增」——不依赖点击时页面快照。
+    match verdict {
+        DirectReceipt::Submitted { .. } => DirectReceipt::Submitted {
+            confirm_floor_ts: if CONFIRM_SOURCE_INVALID.with(|invalid| invalid.get()) {
+                None
+            } else {
+                effective_confirm_floor(baseline, content)
+            },
+            confirm_body: content.to_string(),
+            confirm_signature_enabled: signature_enabled(st),
+        },
+        other => other,
+    }
+}
+
+#[cfg(any(windows, test))]
+fn recovery_enter_result(
+    result: Result<Option<u32>, super::engine::InjectFailure>,
+    may_have_written: &std::cell::Cell<bool>,
+) -> Result<(), String> {
+    result.map(|_| ()).map_err(|failure| {
+        may_have_written.set(failure.fact == super::engine::InjectWriteFact::MayHaveWritten);
+        failure.message
+    })
 }
 
 /// 屏读回查恢复动作（Windows）：滞留输入行判定 → 补按回车（跨平台缝经
@@ -701,69 +1084,234 @@ pub(crate) fn await_direct_receipt(
 /// [`ScreenRecovery`] 四种结局（分诊结论交 [`triage_screen_recovery`] 纯核）：
 /// 无滞留 → `NotStuck`（**非滞留≠失败**——D7/T3 判据收紧的落点，此处只如实
 /// 上报观察，不定结论）；补键失败 → `EnterFailed`；复查命中 → `Recovered`；
-/// 复查未中 → `RecheckMissed`。
+/// 复查窗内**出现过明确 `Miss`**（页面可见新的 user 活动但无提交体）→
+/// `RecheckMissed`；其余（读失败 / 窗口不可比 / 无新 user 活动）→ `Unavailable`
+/// （无证据不是否定证据，B2.3 中性收敛）。
 ///
 /// **双投后果披露（质量评审 Minor 2）**：补按回车的窗口内（屏读判定+补键数十 ms
 /// 级）若用户焦点恰落在该会话的审批对话框/选择菜单上，这颗空回车会激活其默认
 /// 项——概率低（要求屏读滞留判定成立且焦点恰好重叠），属既有注入面的边际扩大；
 /// 焦点行为实机验证归 Task 12 清单。
-#[cfg(windows)]
-fn direct_recovery(
+pub(crate) fn direct_recovery(
     st: &crate::remote::server::RemoteState,
     session: &crate::session::Session,
     content: &str,
-    stamp: &str,
+    baseline: &ConfirmBaseline,
 ) -> ScreenRecovery {
-    if !stuck_on_input_line(session.pid, content) {
-        // D7/T3：屏读未见滞留草稿（含屏读 Err——无滞留证据，保守不补键）。
-        // 字已被 TUI 收进内部队列属常态，非滞留≠失败；结论由纯核分诊
-        // （NotStuck → Submitted 中性回执），本函数只如实上报观察
-        return ScreenRecovery::NotStuck;
-    }
-    // 补按回车（提交滞留行）：失败即无法恢复，原始错误上抛（文案拼接在纯核）
-    if let Err(e) = st.injector.locate_and_send_key(session.pid, "enter") {
-        return ScreenRecovery::EnterFailed(e);
-    }
     let tool = session.agent_type.tool_id();
-    let sid = session.id.as_str();
-    let recheck = Instant::now() + Duration::from_millis(RECHECK_MS);
+    #[cfg(target_os = "macos")]
+    let _target_scope = super::macos_console::ScopedScreenTarget::begin();
+    let enter_may_have_written = std::cell::Cell::new(false);
+    let recovery = direct_recovery_with(
+        tool,
+        content,
+        || {
+            #[cfg(windows)]
+            {
+                super::windows_console::read_input_tail(session.pid, 64)
+                    .ok()
+                    .map(|tail| vec![format!("{} {tail}", if tool == "kimi" { '>' } else { '›' })])
+            }
+            #[cfg(target_os = "macos")]
+            {
+                (st.screen_probe)(session.id.as_str(), session.pid)
+            }
+            #[cfg(not(any(windows, target_os = "macos")))]
+            {
+                None
+            }
+        },
+        || {
+            #[cfg(target_os = "macos")]
+            {
+                let spec =
+                    super::families::family_for(tool).unwrap_or(super::families::FALLBACK_SPEC);
+                st.injector.locate_and_send_key_bound_deadline(
+                    session.pid,
+                    "enter",
+                    &spec,
+                    None,
+                    super::macos_console::ScreenReadTarget::current(session.pid).as_ref(),
+                )
+            }
+            #[cfg(windows)]
+            {
+                let spec =
+                    super::families::family_for(tool).unwrap_or(super::families::FALLBACK_SPEC);
+                recovery_enter_result(
+                    st.injector
+                        .locate_and_send_key_spec_release_fact(session.pid, "enter", &spec),
+                    &enter_may_have_written,
+                )
+            }
+            #[cfg(not(any(windows, target_os = "macos")))]
+            {
+                st.injector.locate_and_send_key(session.pid, "enter")
+            }
+        },
+        || baseline_evidence(st, tool, session.id.as_str(), baseline, content),
+        recheck_window_ms(),
+    );
+    if enter_may_have_written.get() && matches!(recovery, ScreenRecovery::EnterFailed(_)) {
+        ScreenRecovery::EnterUncertain
+    } else {
+        recovery
+    }
+}
+
+fn direct_recovery_with(
+    tool: &str,
+    content: &str,
+    read: impl FnOnce() -> Option<Vec<String>>,
+    send: impl FnOnce() -> Result<(), String>,
+    mut evidence: impl FnMut() -> ConfirmEvidence,
+    recheck_ms: u64,
+) -> ScreenRecovery {
+    let uncertain = match send_stranded_enter(tool, content, read, send) {
+        Ok(()) => false,
+        Err(ScreenRecovery::EnterFailed(error))
+            if error.contains("INJECT_FOCUS_DRIFT_UNCERTAIN") =>
+        {
+            true
+        }
+        Err(outcome) => return outcome,
+    };
+    let recheck = Instant::now() + Duration::from_millis(recheck_ms);
+    let mut saw_miss = false;
+    let mut saw_unknown = false;
     loop {
-        if probe_hits(st, tool, sid, stamp) {
-            return ScreenRecovery::Recovered;
+        match evidence() {
+            ConfirmEvidence::Hit => return ScreenRecovery::Recovered,
+            // 只有「页面可比且明确没有提交体」才算 miss；Unknown 不得升级成 miss
+            ConfirmEvidence::Miss => saw_miss = true,
+            ConfirmEvidence::Unknown => saw_unknown = true,
         }
         if Instant::now() >= recheck {
-            return ScreenRecovery::RecheckMissed;
+            return if uncertain {
+                ScreenRecovery::Unavailable
+            } else {
+                recheck_verdict(saw_miss, saw_unknown)
+            };
         }
         sleep(PROBE_INTERVAL_MS);
     }
 }
 
-/// 屏读回查降级（macOS 等非 Windows）：无屏读/占用 API——不回查、分诊不可达
-/// （`Unavailable` → 纯核判 Failed），维持「未中即失败」既有口径（屏读门槛语义
-/// 的字面执行 + T3 任务书明确不扩 macOS 分诊；Mac 回传清单已有确认机制复验项）。
-#[cfg(not(windows))]
-fn direct_recovery(
-    _st: &crate::remote::server::RemoteState,
-    _session: &crate::session::Session,
-    _content: &str,
-    _stamp: &str,
-) -> ScreenRecovery {
-    ScreenRecovery::Unavailable
+/// 补回车复查窗结论（纯核，修复轮 3 Important 2）：出现任何 Unknown（读失败/
+/// 窗口不可比/截断）就没有「明确未中」——落 `Unavailable`（→ 中性 Submitted）；
+/// 只有全程可读且至少一次 Miss 才判 `RecheckMissed`（→ Failed）。
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn recheck_verdict(saw_miss: bool, saw_unknown: bool) -> ScreenRecovery {
+    if saw_miss && !saw_unknown {
+        ScreenRecovery::RecheckMissed
+    } else {
+        ScreenRecovery::Unavailable
+    }
 }
 
-/// 滞留输入行判定（屏读门槛，Windows）：`read_input_tail(pid, 64)` 返回串含
-/// 屏读探针 → 判「草稿在场」（启发式，性质见 [`SCREEN_PROBE_CHARS`] 注）；
-/// 屏读 Err 或不含 → 门槛不成立（保守：不动作、不补键）。
-#[cfg(windows)]
-fn stuck_on_input_line(pid: u32, content: &str) -> bool {
+/// 仅对已经确认会吞回车的工具补键。
+pub(crate) fn allows_stranded_enter_recovery(tool_id: &str) -> bool {
+    (cfg!(windows) && matches!(tool_id, "kimi" | "codex"))
+        || (cfg!(target_os = "macos") && tool_id == "kimi")
+}
+
+fn send_stranded_enter(
+    tool: &str,
+    content: &str,
+    read: impl FnOnce() -> Option<Vec<String>>,
+    send: impl FnOnce() -> Result<(), String>,
+) -> Result<(), ScreenRecovery> {
+    if !allows_stranded_enter_recovery(tool) {
+        return Err(ScreenRecovery::Unavailable);
+    }
+    #[cfg(all(test, windows))]
+    if let Some(forced) = FORCE_STUCK_FOR_TEST.with(|cell| cell.get()) {
+        return if forced {
+            send().map_err(ScreenRecovery::EnterFailed)
+        } else {
+            Err(ScreenRecovery::NotStuck)
+        };
+    }
+    let screen = read();
+    match stranded_on_screen(tool, content, screen.as_deref()) {
+        Some(true) => send().map_err(ScreenRecovery::EnterFailed),
+        Some(false) => Err(ScreenRecovery::NotStuck),
+        None => Err(ScreenRecovery::Unavailable),
+    }
+}
+
+/// 只在最后一个输入提示行中查找尾探针，避免将对话正文当作草稿。
+fn stranded_on_screen(tool: &str, content: &str, lines: Option<&[String]>) -> Option<bool> {
+    let lines = lines?;
     let probe = screen_probe(content);
     if probe.is_empty() {
-        return false;
+        return Some(false);
     }
-    match super::windows_console::read_input_tail(pid, 64) {
-        Ok(tail) => tail.contains(&probe),
-        Err(_) => false,
+    #[cfg(target_os = "macos")]
+    if tool == "kimi" {
+        let footer = lines.iter().rposition(|line| {
+            line.split_whitespace().any(|word| {
+                word.eq_ignore_ascii_case("thinking")
+                    || word.to_ascii_lowercase().starts_with("thinking:")
+            })
+        })?;
+        if lines[footer + 1..].iter().any(|line| {
+            let text = line.trim().to_lowercase();
+            !text.is_empty() && !text.starts_with("context:")
+        }) {
+            return None;
+        }
+        let bottom = lines[..footer]
+            .iter()
+            .rposition(|line| !line.trim().is_empty())?;
+        let edge = lines[bottom].trim();
+        if !(edge.starts_with('╰') && edge.ends_with('╯') && edge.contains('─')) {
+            return None;
+        }
+        let top = lines[..bottom].iter().rposition(|line| {
+            let edge = line.trim();
+            edge.starts_with('╭') && edge.ends_with('╮') && edge.contains('─')
+        })?;
+        let interior = &lines[top + 1..bottom];
+        if interior.len() != 1 {
+            return None;
+        }
+        let mut prompts = interior.iter().filter_map(|line| {
+            let line = line.trim().strip_prefix('│')?.strip_suffix('│')?.trim();
+            line.strip_prefix('>').map(str::trim)
+        });
+        let input = prompts.next()?;
+        if prompts.next().is_some() || probe.chars().count() != 16 {
+            return None;
+        }
+        let expected = content.trim_end();
+        if expected.trim() != expected {
+            return None;
+        }
+        return Some(input == expected && screen_probe(input) == probe);
     }
+    let marker = match tool {
+        "kimi" => '>',
+        "codex" => '›',
+        _ => return Some(false),
+    };
+    let mut candidates = lines
+        .iter()
+        .filter_map(|line| line.trim_start().strip_prefix(marker));
+    let Some(candidate) = candidates.next() else {
+        return Some(false);
+    };
+    if candidates.next().is_some() {
+        return Some(false);
+    }
+    Some(
+        lines
+            .iter()
+            .rev()
+            .find(|line| !line.trim().is_empty())
+            .and_then(|line| line.trim_start().strip_prefix(marker))
+            .is_some_and(|last| last == candidate && last.contains(&probe)),
+    )
 }
 
 /// **插队「等回合停」**（投递**前**的屏读轮询，宪法 D20(a)(b)；2026-09-22 R2 复评）。
@@ -841,26 +1389,47 @@ pub(crate) fn await_jump_receipt(
 /// 插队确认平台实现分派（见 [`await_jump_receipt`] 语义注）。
 #[cfg(windows)]
 fn jump_receipt(session: &crate::session::Session, content: &str) -> Result<(), String> {
+    // 第八轮复审 Important 2：排空结论与复位故障**分离**——排空超时（false）
+    // 仍是超时，不得因复位失败被反转成成功；复位故障只记日志（清理异常）。
     match super::windows_console::wait_input_drained(session.pid, JUMP_DRAIN_TIMEOUT_MS) {
-        Ok(true) => {
-            // 屏读草稿尾：best-effort 诊断（裁决「屏读失败则以写入成功+排空为准」；
-            // busy TUI 消费后草稿离开输入行亦属正常，故不含也只记日志）
-            let probe = screen_probe(content);
-            match super::windows_console::read_input_tail(session.pid, 64) {
-                Ok(tail) if !probe.is_empty() && !tail.contains(&probe) => {
-                    log::debug!("插队屏读未见草稿尾（best-effort 不 Gate）：tail={tail:?}");
-                }
-                Ok(_) => {}
-                Err(e) => log::debug!("插队屏读失败（best-effort 不 Gate）：{e}"),
+        Ok((drained, release)) => {
+            if let Some(code) = release {
+                log::error!("插队排空后控制台复位失败（0x{code:08X}）→ 排空结论保留");
             }
-            Ok(())
+            drain_verdict_for_confirm(drained).and_then(|()| drain_confirmed(session.pid, content))
         }
-        Ok(false) => Err(DELIVERY_TIMEOUT_MSG.to_string()),
         Err(e) => {
             log::debug!("插队排空查询失败（best-effort 以写入成功为准）：{e}");
             Ok(())
         }
     }
+}
+
+/// 排空结论 → 确认结论（单点，生产路径与单测共用）：`drained=false` 恒为
+/// 投递超时；复位故障**不参与**该判定（只由调用方记日志）。
+#[cfg(windows)]
+pub(crate) fn drain_verdict_for_confirm(drained: bool) -> Result<(), String> {
+    if drained {
+        Ok(())
+    } else {
+        Err(DELIVERY_TIMEOUT_MSG.to_string())
+    }
+}
+
+/// 排空确认后的 best-effort 屏读诊断（原 `Ok(true)` 分支逻辑抽出）。
+#[cfg(windows)]
+fn drain_confirmed(pid: u32, content: &str) -> Result<(), String> {
+    // 屏读草稿尾：best-effort 诊断（裁决「屏读失败则以写入成功+排空为准」；
+    // busy TUI 消费后草稿离开输入行亦属正常，故不含也只记日志）
+    let probe = screen_probe(content);
+    match super::windows_console::read_input_tail(pid, 64) {
+        Ok(tail) if !probe.is_empty() && !tail.contains(&probe) => {
+            log::debug!("插队屏读未见草稿尾（best-effort 不 Gate）：tail={tail:?}");
+        }
+        Ok(_) => {}
+        Err(e) => log::debug!("插队屏读失败（best-effort 不 Gate）：{e}"),
+    }
+    Ok(())
 }
 
 /// 插队确认平台实现分派（macOS 降级：无 drain 可等，直接 Sent 保持既有行为）。
@@ -874,6 +1443,866 @@ fn jump_receipt(session: &crate::session::Session, content: &str) -> Result<(), 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn recovery_enter_write_fact_preserves_uncertainty() {
+        let may = std::cell::Cell::new(false);
+        let failure = super::super::engine::InjectFailure {
+            message: "INJECT_POSSIBLY_DELIVERED: sampling failed".into(),
+            fact: super::super::engine::InjectWriteFact::MayHaveWritten,
+        };
+        assert!(recovery_enter_result(Err(failure), &may).is_err());
+        assert!(may.get());
+        assert_eq!(
+            triage_screen_recovery(ScreenRecovery::EnterUncertain, "claude", "windows"),
+            DirectReceipt::DeliveryUncertain
+        );
+        let failure = super::super::engine::InjectFailure {
+            message: "INJECT_ZERO_WRITE: no input".into(),
+            fact: super::super::engine::InjectWriteFact::NotWritten,
+        };
+        assert!(recovery_enter_result(Err(failure), &may).is_err());
+        assert!(!may.get());
+    }
+
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn macos_kimi_active_input_tail_sends_enter_once() {
+        let calls = std::cell::Cell::new(0);
+        let result = send_stranded_enter(
+            "kimi",
+            "test stranded input tail 123456",
+            || Some(sample_lines(KIMI_COMPOSER_SAMPLE)),
+            || {
+                calls.set(calls.get() + 1);
+                Ok(())
+            },
+        );
+        assert_eq!(result, Ok(()));
+        assert_eq!(calls.get(), 1);
+    }
+
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn macos_missing_screen_or_unsupported_tools_never_send_enter() {
+        for (tool, screen) in [
+            ("kimi", None),
+            ("claude", Some(vec!["> 1234567890abcdef".into()])),
+            ("opencode", Some(vec!["> 1234567890abcdef".into()])),
+        ] {
+            let calls = std::cell::Cell::new(0);
+            let result = send_stranded_enter(
+                tool,
+                "prefix 1234567890abcdef",
+                || screen,
+                || {
+                    calls.set(calls.get() + 1);
+                    Ok(())
+                },
+            );
+            assert_eq!(result, Err(ScreenRecovery::Unavailable), "{tool}");
+            assert_eq!(calls.get(), 0, "{tool}");
+        }
+    }
+
+    #[test]
+    fn recovery_recheck_requires_miss_without_unknown() {
+        assert_eq!(recheck_verdict(true, false), ScreenRecovery::RecheckMissed);
+        assert_eq!(recheck_verdict(true, true), ScreenRecovery::Unavailable);
+        assert_eq!(recheck_verdict(false, true), ScreenRecovery::Unavailable);
+        assert_eq!(recheck_verdict(false, false), ScreenRecovery::Unavailable);
+    }
+
+    // 补 Enter 焦点漂移的复查边界：`INJECT_FOCUS_DRIFT_UNCERTAIN` 表示按键
+    // 「可能已送达」，不得像明确未发送那样短路成失败——必须继续走原确认源复查。
+    // 复查窗传 0ms：循环先查证据再判窗，零毫秒窗保证只查一轮就返回，零真实等待。
+
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn uncertain_stranded_enter_recovers_when_recheck_hits_body() {
+        let content = "test stranded input tail 123456";
+        let reads = std::cell::Cell::new(0usize);
+        let sends = std::cell::Cell::new(0usize);
+        let evidence_calls = std::cell::Cell::new(0usize);
+        let recovery = direct_recovery_with(
+            "kimi",
+            content,
+            || {
+                reads.set(reads.get() + 1);
+                Some(sample_lines(KIMI_COMPOSER_SAMPLE))
+            },
+            || {
+                sends.set(sends.get() + 1);
+                Err(
+                    "INJECT_FOCUS_DRIFT_UNCERTAIN: 按键可能已送达，请先核对终端：focus drift"
+                        .into(),
+                )
+            },
+            || {
+                evidence_calls.set(evidence_calls.get() + 1);
+                ConfirmEvidence::Hit
+            },
+            0,
+        );
+
+        assert_eq!(recovery, ScreenRecovery::Recovered);
+        assert_eq!(reads.get(), 1, "滞留判定只读一屏");
+        assert_eq!(sends.get(), 1, "补 Enter 只发一次");
+        assert_eq!(evidence_calls.get(), 1, "命中后立即返回，不再复查");
+        assert_eq!(
+            triage_screen_recovery(recovery, "kimi", "macos"),
+            DirectReceipt::Confirmed
+        );
+    }
+
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn uncertain_stranded_enter_miss_stays_neutral_unavailable() {
+        let evidence_calls = std::cell::Cell::new(0usize);
+        let recovery = direct_recovery_with(
+            "kimi",
+            "test stranded input tail 123456",
+            || Some(sample_lines(KIMI_COMPOSER_SAMPLE)),
+            || Err("INJECT_FOCUS_DRIFT_UNCERTAIN: 按键可能已送达".into()),
+            || {
+                evidence_calls.set(evidence_calls.get() + 1);
+                ConfirmEvidence::Miss
+            },
+            0,
+        );
+
+        assert_eq!(recovery, ScreenRecovery::Unavailable);
+        assert_eq!(evidence_calls.get(), 1, "0ms 复查窗只做一轮，不睡眠");
+        assert_eq!(
+            triage_screen_recovery(recovery, "kimi", "macos"),
+            DirectReceipt::Submitted {
+                confirm_floor_ts: None,
+                confirm_body: String::new(),
+                confirm_signature_enabled: false,
+            },
+            "焦点漂移路径的明确 Miss 也不得 Failed 提示重发"
+        );
+    }
+
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn uncertain_stranded_enter_unknown_stays_neutral_unavailable() {
+        let recovery = direct_recovery_with(
+            "kimi",
+            "test stranded input tail 123456",
+            || Some(sample_lines(KIMI_COMPOSER_SAMPLE)),
+            || Err("INJECT_FOCUS_DRIFT_UNCERTAIN: 按键可能已送达".into()),
+            || ConfirmEvidence::Unknown,
+            0,
+        );
+
+        assert_eq!(recovery, ScreenRecovery::Unavailable);
+        assert_eq!(
+            triage_screen_recovery(recovery, "kimi", "macos"),
+            DirectReceipt::Submitted {
+                confirm_floor_ts: None,
+                confirm_body: String::new(),
+                confirm_signature_enabled: false,
+            },
+            "不可比/读失败是中性未确认，不是失败"
+        );
+    }
+
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn explicit_not_sent_stranded_enter_keeps_enter_failed_without_recheck() {
+        let error = "INJECT_TARGET_DRIFT: 终端目标已变化，本次按键未发送";
+        let evidence_calls = std::cell::Cell::new(0usize);
+        let recovery = direct_recovery_with(
+            "kimi",
+            "test stranded input tail 123456",
+            || Some(sample_lines(KIMI_COMPOSER_SAMPLE)),
+            || Err(error.to_string()),
+            || {
+                evidence_calls.set(evidence_calls.get() + 1);
+                ConfirmEvidence::Hit
+            },
+            0,
+        );
+
+        assert_eq!(recovery, ScreenRecovery::EnterFailed(error.to_string()));
+        assert_eq!(evidence_calls.get(), 0, "明确未发送不得进入确认源复查");
+        assert!(
+            matches!(
+                triage_screen_recovery(recovery, "kimi", "macos"),
+                DirectReceipt::Failed(_)
+            ),
+            "明确未发送保留既有失败分诊"
+        );
+    }
+
+    #[test]
+    fn stranded_enter_recovery_gate_only_allows_kimi_and_codex() {
+        for tool in ["kimi", "codex"] {
+            assert_eq!(
+                allows_stranded_enter_recovery(tool),
+                cfg!(windows) || (cfg!(target_os = "macos") && tool == "kimi")
+            );
+        }
+        for tool in ["claude", "opencode", "unknown"] {
+            assert!(!allows_stranded_enter_recovery(tool));
+        }
+    }
+
+    #[test]
+    fn stranded_enter_sends_once_only_with_supported_tool_and_evidence() {
+        #[cfg(target_os = "macos")]
+        let kimi_screen = sample_lines(&KIMI_COMPOSER_SAMPLE.replace(
+            "test stranded input tail 123456",
+            "distinctive message tail",
+        ));
+        #[cfg(not(target_os = "macos"))]
+        let kimi_screen = vec!["> distinctive message tail".into()];
+
+        for (tool, screen, expected) in [
+            ("kimi", Some(kimi_screen), 1),
+            (
+                "kimi",
+                Some(vec!["> distinctive message tail".into()]),
+                usize::from(cfg!(windows)),
+            ),
+            ("codex", Some(vec!["› distinctive message tail".into()]), 1),
+            ("kimi", None, 0),
+            (
+                "kimi",
+                Some(vec!["> distinctive message tail".into(), "footer".into()]),
+                0,
+            ),
+            ("kimi", Some(vec!["> message tail".into()]), 0),
+            (
+                "kimi",
+                Some(vec![
+                    "> previous".into(),
+                    "> distinctive message tail".into(),
+                ]),
+                0,
+            ),
+            ("claude", Some(vec!["> distinctive message tail".into()]), 0),
+            (
+                "opencode",
+                Some(vec!["> distinctive message tail".into()]),
+                0,
+            ),
+        ] {
+            let calls = std::cell::Cell::new(0);
+            let _ = send_stranded_enter(
+                tool,
+                "distinctive message tail",
+                || screen,
+                || {
+                    calls.set(calls.get() + 1);
+                    Ok(())
+                },
+            );
+            assert_eq!(
+                calls.get(),
+                if cfg!(windows) || (cfg!(target_os = "macos") && tool == "kimi") {
+                    expected
+                } else {
+                    0
+                },
+                "{tool}"
+            );
+        }
+    }
+
+    #[test]
+    fn stranded_probe_requires_last_input_prompt_and_screen() {
+        let body = "a distinctive message tail";
+        assert_eq!(stranded_on_screen("kimi", body, None), None);
+        #[cfg(not(target_os = "macos"))]
+        assert_eq!(
+            stranded_on_screen("kimi", body, Some(&["> a distinctive message tail".into()])),
+            Some(true)
+        );
+        #[cfg(target_os = "macos")]
+        assert_eq!(
+            stranded_on_screen(
+                "kimi",
+                body,
+                Some(&sample_lines(
+                    &KIMI_COMPOSER_SAMPLE.replace("test stranded input tail 123456", body,)
+                ))
+            ),
+            Some(true)
+        );
+        assert_eq!(
+            stranded_on_screen(
+                "codex",
+                body,
+                Some(&["› a distinctive message tail".into(), "› ".into()])
+            ),
+            Some(false)
+        );
+        #[cfg(not(target_os = "macos"))]
+        assert_eq!(
+            stranded_on_screen("kimi", body, Some(&["a distinctive message tail".into()])),
+            Some(false)
+        );
+        #[cfg(target_os = "macos")]
+        assert_eq!(
+            stranded_on_screen("kimi", body, Some(&["a distinctive message tail".into()])),
+            None
+        );
+    }
+
+    // 根据 macOS 屏读样本保留布局，路径、会话和正文均使用虚构内容。
+    #[cfg(target_os = "macos")]
+    const KIMI_COMPOSER_SAMPLE: &str = "\
+ ❯ earlier message
+ ● Earlier response
+ ╭────────────────────────────────────────────────────╮
+ │ > test stranded input tail 123456                  │
+ ╰────────────────────────────────────────────────────╯
+ Model thinking                         @: mention files
+ context: 3%";
+
+    #[cfg(target_os = "macos")]
+    const KIMI_APPROVAL_SAMPLE: &str = "\
+ ❯ earlier message
+ ● Earlier response
+ ──────────────────────────────────────────────────────
+   ▶ Run this command?
+
+   cwd: /example/project
+   $ touch example.txt
+
+   ▶ 1. Approve once
+     2. Approve for this session
+     3. Reject
+     4. Reject with feedback
+
+   ↑/↓ select · 1/2/3/4 choose · ↵ confirm
+ ──────────────────────────────────────────────────────
+ Model thinking                         @: mention files
+ context: 3%";
+
+    #[cfg(target_os = "macos")]
+    fn sample_lines(sample: &str) -> Vec<String> {
+        sample.lines().map(str::to_owned).collect()
+    }
+
+    #[cfg(target_os = "macos")]
+    fn sample_enter_calls(tool: &str, screen: Option<Vec<String>>) -> usize {
+        let calls = std::cell::Cell::new(0);
+        let _ = send_stranded_enter(
+            tool,
+            "test stranded input tail 123456",
+            || screen,
+            || {
+                calls.set(calls.get() + 1);
+                Ok(())
+            },
+        );
+        calls.get()
+    }
+
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn kimi_rounded_active_composer_with_sixteen_character_tail_sends_once() {
+        assert_eq!(
+            screen_probe("test stranded input tail 123456")
+                .chars()
+                .count(),
+            16
+        );
+        assert_eq!(
+            sample_enter_calls("kimi", Some(sample_lines(KIMI_COMPOSER_SAMPLE))),
+            1
+        );
+    }
+
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn kimi_different_draft_with_same_tail_does_not_send() {
+        let expected = "test stranded input tail 123456";
+        let other = "different draft input tail 123456";
+        assert_ne!(expected, other);
+        assert_eq!(screen_probe(expected), screen_probe(other));
+        assert_eq!(screen_probe(expected).chars().count(), 16);
+        let screen = sample_lines(&KIMI_COMPOSER_SAMPLE.replace(expected, other));
+        assert_ne!(
+            stranded_on_screen("kimi", expected, Some(&screen)),
+            Some(true)
+        );
+        assert_eq!(sample_enter_calls("kimi", Some(screen)), 0);
+    }
+
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn kimi_truncated_draft_with_matching_tail_does_not_send() {
+        let expected = "test stranded input tail 123456";
+        let truncated = screen_probe(expected);
+        let screen = sample_lines(&KIMI_COMPOSER_SAMPLE.replace(expected, &truncated));
+        assert_ne!(
+            stranded_on_screen("kimi", expected, Some(&screen)),
+            Some(true)
+        );
+        assert_eq!(sample_enter_calls("kimi", Some(screen)), 0);
+    }
+
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn kimi_empty_rounded_composer_does_not_send() {
+        let sample = KIMI_COMPOSER_SAMPLE.replace("test stranded input tail 123456", "");
+        assert_eq!(sample_enter_calls("kimi", Some(sample_lines(&sample))), 0);
+    }
+
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn kimi_approval_menu_does_not_send() {
+        assert_eq!(
+            sample_enter_calls("kimi", Some(sample_lines(KIMI_APPROVAL_SAMPLE))),
+            0
+        );
+    }
+
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn kimi_history_with_matching_tail_outside_empty_composer_does_not_send() {
+        let sample = KIMI_COMPOSER_SAMPLE
+            .replace("❯ earlier message", "❯ test stranded input tail 123456")
+            .replace("│ > test stranded input tail 123456", "│ > ");
+        assert_eq!(sample_enter_calls("kimi", Some(sample_lines(&sample))), 0);
+    }
+
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn kimi_unavailable_screen_does_not_send() {
+        assert_eq!(sample_enter_calls("kimi", None), 0);
+    }
+
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn claude_and_opencode_do_not_send_for_kimi_composer_sample() {
+        for tool in ["claude", "opencode"] {
+            assert_eq!(
+                sample_enter_calls(tool, Some(sample_lines(KIMI_COMPOSER_SAMPLE))),
+                0,
+                "{tool}"
+            );
+        }
+    }
+
+    fn baseline_test_message(role: &str, content: &str) -> crate::remote::content::SessionMessage {
+        crate::remote::content::SessionMessage {
+            seq: 0,
+            role: role.into(),
+            kind: if role == "user" {
+                "user"
+            } else {
+                "tool-result"
+            }
+            .into(),
+            content: content.into(),
+            ts: None,
+            tool_name: None,
+            tool_args: None,
+            collapsed: role != "user",
+            event_id: None,
+            media: Vec::new(),
+            blocks: Vec::new(),
+        }
+    }
+
+    fn baseline_test_page(
+        messages: Vec<crate::remote::content::SessionMessage>,
+    ) -> crate::remote::content::MessagesPage {
+        crate::remote::content::MessagesPage {
+            messages,
+            truncated: false,
+            cwd: None,
+            older_before: None,
+            dsh_model_summary: None,
+        }
+    }
+
+    /// 基线夹具：正文集合按提交体同口径规范化；位置 = 基线最后 user 的 ts。
+    fn baseline_with(user_bodies: &[&str], last_user_ts: i64) -> ConfirmBaseline {
+        ConfirmBaseline {
+            available: true,
+            last_user_ts: Some(last_user_ts),
+            user_contents: user_bodies
+                .iter()
+                .map(|body| normalize_submission_body(body))
+                .collect(),
+            captured_at_ms: 1000,
+        }
+    }
+
+    fn user_at(content: &str, ts: i64) -> crate::remote::content::SessionMessage {
+        let mut message = baseline_test_message("user", content);
+        message.ts = Some(ts);
+        message
+    }
+
+    #[test]
+    fn baseline_hits_new_user_message_even_after_heavy_tool_burst() {
+        let baseline = baseline_with(&["old msg"], 100);
+        let submitted = "please run tests [mobile Mac]";
+        let mut messages = vec![user_at("old msg", 100), user_at(submitted, 200)];
+        for i in 0..25 {
+            messages.push(baseline_test_message(
+                "assistant",
+                &format!("tool output {i}"),
+            ));
+        }
+        assert_eq!(
+            confirm_evidence(&baseline_test_page(messages), &baseline, submitted),
+            ConfirmEvidence::Hit
+        );
+    }
+
+    /// 旧 user 同文 + assistant 回显都不算命中（角色过滤 + 无新 user ts 两道防线；
+    /// Minor：assistant 正文只是包含锚点/提交体也必须拒绝）。
+    #[test]
+    fn baseline_rejects_old_user_and_assistant_echo() {
+        let baseline = baseline_with(&["old msg"], 100);
+        let page = baseline_test_page(vec![
+            user_at("old msg", 100),
+            baseline_test_message("assistant", "old msg"),
+            baseline_test_message("assistant", "old msg + 提交体包含关系也无效"),
+        ]);
+        assert_eq!(
+            confirm_evidence(&page, &baseline, "old msg"),
+            ConfirmEvidence::Unknown,
+            "无新 user 活动 → 不确认（也非明确未中）"
+        );
+    }
+
+    #[test]
+    fn baseline_hits_new_user_after_twenty_tool_outputs() {
+        let baseline = baseline_with(&["old msg"], 100);
+        let mut messages = vec![user_at("old msg", 100)];
+        for i in 0..20 {
+            messages.push(baseline_test_message(
+                "assistant",
+                &format!("tool output {i}"),
+            ));
+        }
+        messages.push(user_at("new message", 200));
+        assert_eq!(
+            confirm_evidence(&baseline_test_page(messages), &baseline, "new message"),
+            ConfirmEvidence::Hit
+        );
+    }
+
+    /// Important 2：高产回合（150 条工具输出 + 大正文）后仍按 ts 命中——
+    /// 用户消息在前、大输出在后，位置判据不被挤出。
+    #[test]
+    fn baseline_hits_new_user_after_150_large_tool_outputs() {
+        let baseline = baseline_with(&["old msg"], 100);
+        let submitted = "please run the full mobile suite";
+        let big = "tool output line ".repeat(400);
+        let mut messages = vec![user_at("old msg", 100), user_at(submitted, 200)];
+        for i in 0..150 {
+            messages.push(baseline_test_message("assistant", &format!("{big} #{i}")));
+        }
+        assert_eq!(
+            confirm_evidence(&baseline_test_page(messages), &baseline, submitted),
+            ConfirmEvidence::Hit
+        );
+    }
+
+    /// Critical 2：同文重发 / 多标签同文不可区分 → Unknown；无新 ts（窗口丢失）
+    /// → Unknown；同 ts 多条 → Unknown；基线 ts 缺失 → Unknown。
+    #[test]
+    fn baseline_rejects_same_text_window_loss_and_duplicate_ts() {
+        let baseline = baseline_with(&["same text"], 100);
+        let resend = baseline_test_page(vec![user_at("same text", 100), user_at("same text", 200)]);
+        assert_eq!(
+            confirm_evidence(&resend, &baseline, "same text"),
+            ConfirmEvidence::Unknown,
+            "基线已有同文 → 无法区分新旧，不得确认"
+        );
+
+        let window_lost = baseline_test_page(vec![user_at("same text", 50)]);
+        assert_eq!(
+            confirm_evidence(&window_lost, &baseline, "same text"),
+            ConfirmEvidence::Unknown,
+            "页内无 ts > 基线 ts 的 user 消息（窗口丢失/读滞后）→ Submitted"
+        );
+
+        let duplicate_ts = baseline_test_page(vec![
+            user_at("old msg", 100),
+            user_at("target", 200),
+            user_at("other", 200),
+        ]);
+        assert_eq!(
+            confirm_evidence(&duplicate_ts, &baseline, "target"),
+            ConfirmEvidence::Unknown,
+            "同一 ts 多条 → 歧义不确认"
+        );
+
+        let no_ts_baseline = ConfirmBaseline {
+            available: true,
+            last_user_ts: None,
+            user_contents: vec![],
+            captured_at_ms: 1000,
+        };
+        let page = baseline_test_page(vec![user_at("target", 200)]);
+        assert_eq!(
+            confirm_evidence(&page, &no_ts_baseline, "target"),
+            ConfirmEvidence::Unknown,
+            "基线位置不可比（ts 缺失）→ 不确认"
+        );
+
+        let unavailable = ConfirmBaseline {
+            available: false,
+            last_user_ts: Some(100),
+            user_contents: vec![],
+            captured_at_ms: 1000,
+        };
+        assert_eq!(
+            confirm_evidence(&page, &unavailable, "target"),
+            ConfirmEvidence::Unknown,
+            "严格读失败（available=false）→ Unknown，绝不当空页确认"
+        );
+    }
+
+    /// 严格大于：新消息 ts 必须 > 基线 ts（同 ts 不算新）。
+    #[test]
+    fn baseline_requires_strictly_greater_ts() {
+        let baseline = baseline_with(&["old msg"], 200);
+        let page = baseline_test_page(vec![user_at("old msg", 200), user_at("target", 200)]);
+        assert_eq!(
+            confirm_evidence(&page, &baseline, "target"),
+            ConfirmEvidence::Unknown
+        );
+    }
+
+    /// 正文匹配但 ts 缺失 → Unknown（不确认、不清稿）。
+    #[test]
+    fn baseline_untimed_match_is_unknown() {
+        let baseline = baseline_with(&["old msg"], 100);
+        let page = baseline_test_page(vec![
+            user_at("old msg", 100),
+            baseline_test_message("user", "target"),
+        ]);
+        assert_eq!(
+            confirm_evidence(&page, &baseline, "target"),
+            ConfirmEvidence::Unknown
+        );
+    }
+
+    /// Important 1：只做规范化后全等比较——新消息「包含」提交体不算命中；
+    /// 但页面可见新的 user 活动且无提交体 = 明确 Miss（补回车复查可判失败）。
+    #[test]
+    fn baseline_requires_exact_normalized_body_not_contains() {
+        let baseline = baseline_with(&["old msg"], 100);
+        let page = baseline_test_page(vec![
+            user_at("old msg", 100),
+            user_at("prefix 目标正文 suffix", 200),
+        ]);
+        assert_eq!(
+            confirm_evidence(&page, &baseline, "目标正文"),
+            ConfirmEvidence::Miss
+        );
+    }
+
+    /// Important 3：提交体与会话正文按实际注入形态归一比较——服务端把真实换行
+    /// 归一为字面 `\n` 并追加尾签名；CRLF 与 LF 等价；只剥严格尾签名；
+    /// Tab 等 C0 控制字符随 normalize_newlines 剥除。
+    #[test]
+    fn baseline_normalizes_newlines_controls_and_tail_signature() {
+        let baseline = baseline_with(&["old msg"], 100);
+        let page = baseline_test_page(vec![user_at("old msg", 100), user_at("line1\\nline2", 200)]);
+        assert_eq!(
+            confirm_evidence(&page, &baseline, "line1\nline2"),
+            ConfirmEvidence::Hit
+        );
+        assert_eq!(
+            confirm_evidence(&page, &baseline, "line1\r\nline2"),
+            ConfirmEvidence::Hit
+        );
+        assert_eq!(
+            confirm_evidence(&page, &baseline, "line1\nline2\t"),
+            ConfirmEvidence::Hit,
+            "Tab 属 C0 控制字符，按 normalize_newlines 剥除后仍应命中"
+        );
+        assert_eq!(
+            confirm_evidence(&page, &baseline, "line1\nline2\textra"),
+            ConfirmEvidence::Miss,
+            "多出的正文不得借控制字符归一蒙混"
+        );
+    }
+
+    /// 严格尾签名：`A [mobile note] [x]` 不得被剥成 `A`（B2.3 复审 Important 3）。
+    #[test]
+    fn baseline_strict_signature_does_not_swallow_trailing_bracket() {
+        let baseline = baseline_with(&["old msg"], 100);
+        let page = baseline_test_page(vec![
+            user_at("old msg", 100),
+            user_at("A [mobile note] [x]", 200),
+        ]);
+        // 页面正文规范化后 = 原串（严格签名拒绝剥离）；提交体若为 `A` 不应命中
+        assert_eq!(
+            confirm_evidence(&page, &baseline, "A"),
+            ConfirmEvidence::Miss
+        );
+        assert_eq!(
+            confirm_evidence(&page, &baseline, "A [mobile note] [x]"),
+            ConfirmEvidence::Hit,
+            "原串全等才命中（签名不被误剥）"
+        );
+    }
+
+    /// Critical 1 语义回归：严格读失败（available=false）后，页面上只有历史
+    /// 同文 user 消息，也不得确认（更不得据此判 Miss/Failed）。
+    #[test]
+    fn read_failure_with_historical_same_text_stays_unknown() {
+        let baseline = ConfirmBaseline {
+            available: false,
+            last_user_ts: None,
+            user_contents: Vec::new(),
+            captured_at_ms: 1000,
+        };
+        let page = baseline_test_page(vec![user_at("historical same", 100)]);
+        assert_eq!(
+            confirm_evidence(&page, &baseline, "historical same"),
+            ConfirmEvidence::Unknown
+        );
+    }
+
+    /// Critical 2 / Important 2：ts 是稳定源位置——分页 `seq` 重编号不影响判定；
+    /// 窗口丢失（页内无 ts > 基线）→ Unknown，配合分诊落中性 Submitted。
+    #[test]
+    fn ts_position_survives_seq_renumbering_and_window_loss_is_submitted() {
+        let baseline = baseline_with(&["old msg"], 100);
+        let mut target = user_at("target", 200);
+        target.seq = 0; // 分页重编号后的任意值
+        let mut old = user_at("old msg", 100);
+        old.seq = 999;
+        let page = baseline_test_page(vec![old, target]);
+        assert_eq!(
+            confirm_evidence(&page, &baseline, "target"),
+            ConfirmEvidence::Hit,
+            "seq 不参与判定"
+        );
+
+        let lost = baseline_test_page(vec![user_at("old msg", 90)]);
+        assert_eq!(
+            confirm_evidence(&lost, &baseline, "target"),
+            ConfirmEvidence::Unknown,
+            "窗口丢失 → 无证据"
+        );
+        assert_eq!(
+            triage_screen_recovery(ScreenRecovery::Unavailable, "claude", "windows"),
+            DirectReceipt::Submitted {
+                confirm_floor_ts: None,
+                confirm_body: String::new(),
+                confirm_signature_enabled: false,
+            },
+            "Windows 窗口丢失最终 Submitted（不诬 Failed）"
+        );
+    }
+
+    /// Important 3（修复轮 3）：附件标记 + 多行真实换行 + Tab 控制字符按实际
+    /// 注入变换归一；预期落盘体是**实际注入体**（按签名开关含或不含尾签），
+    /// 不对用户正文剥签。
+    #[test]
+    fn composed_attachment_multiline_body_matches_expected() {
+        // 签名开启：实际注入体 = 正文 + 附件行 + 服务端尾签
+        let expected_signed = "line1\n<file path=\"/tmp/a\">\t [mobile iPhone]";
+        let persisted_signed = "line1\\n<file path=\"/tmp/a\"> [mobile iPhone]";
+        assert_eq!(
+            normalize_submission_body(expected_signed),
+            normalize_submission_body(persisted_signed),
+            "真实换行→字面 \\n、Tab 剥除后与落盘体全等"
+        );
+        // 签名关闭：用户正文尾部 `[mobile note]` 属于正文，不得剥（显式期望值，
+        // 不用同一表达式自比）
+        assert_eq!(
+            normalize_submission_body("A [mobile note]"),
+            "A [mobile note]",
+            "签名关闭时用户原文尾 [mobile ...] 不得被剥"
+        );
+        let baseline = baseline_with(&["old msg"], 100);
+        let signed_off_page = baseline_test_page(vec![
+            user_at("old msg", 100),
+            user_at("A [mobile note]", 200),
+        ]);
+        assert_eq!(
+            confirm_evidence(&signed_off_page, &baseline, "A [mobile note]"),
+            ConfirmEvidence::Hit,
+            "签名关闭：用户原文全等才命中"
+        );
+        assert_eq!(
+            confirm_evidence(&signed_off_page, &baseline, "A"),
+            ConfirmEvidence::Miss,
+            "签名关闭：裸 A 不得认领 A [mobile note] 的落盘"
+        );
+    }
+
+    /// 修复轮 3 Important 2：截断页即使含其他新 user，也不得判 Miss（旧消息可能
+    /// 被窗口丢弃）——Unknown → 中性 Submitted。
+    #[test]
+    fn truncated_page_with_new_user_is_unknown_not_miss() {
+        let baseline = baseline_with(&["old msg"], 100);
+        let page = crate::remote::content::MessagesPage {
+            messages: vec![user_at("other", 200)],
+            truncated: true,
+            cwd: None,
+            older_before: None,
+            dsh_model_summary: None,
+        };
+        assert_eq!(
+            confirm_evidence(&page, &baseline, "target"),
+            ConfirmEvidence::Unknown,
+            "截断页不能证明「没送到」"
+        );
+        assert_eq!(
+            triage_screen_recovery(ScreenRecovery::Unavailable, "claude", "windows"),
+            DirectReceipt::Submitted {
+                confirm_floor_ts: None,
+                confirm_body: String::new(),
+                confirm_signature_enabled: false,
+            }
+        );
+    }
+
+    /// 修复轮 3 Important 2：补回车复查只要出现 Unknown 且无明确失败，最终
+    /// Submitted（Unavailable）；只有全程可读且出现 Miss 才 Failed。
+    #[test]
+    fn recheck_verdict_unknown_wins_over_single_miss() {
+        assert_eq!(
+            recheck_verdict(true, true),
+            ScreenRecovery::Unavailable,
+            "一次 Miss + Unknown → 无明确失败，中性 Submitted"
+        );
+        assert_eq!(
+            recheck_verdict(true, false),
+            ScreenRecovery::RecheckMissed,
+            "全程可读且明确未中 → 真失败"
+        );
+        assert_eq!(recheck_verdict(false, false), ScreenRecovery::Unavailable);
+    }
+
+    #[test]
+    fn matching_candidate_with_missing_or_duplicate_timestamp_is_ambiguous() {
+        let baseline = baseline_with(&["old"], 100);
+        let mut untimed = baseline_test_message("user", "target");
+        untimed.ts = None;
+        let page = baseline_test_page(vec![user_at("target", 200), untimed]);
+        assert_eq!(
+            confirm_evidence(&page, &baseline, "target"),
+            ConfirmEvidence::Unknown
+        );
+        let page = baseline_test_page(vec![
+            user_at("target", 200),
+            user_at("target", 300),
+            user_at("other", 300),
+        ]);
+        assert_eq!(
+            confirm_evidence(&page, &baseline, "target"),
+            ConfirmEvidence::Unknown
+        );
+    }
 
     // ==== Step 1 失败测试（纯核契约） ====
 
@@ -1014,6 +2443,7 @@ mod tests {
             tool_name: None,
             tool_args: None,
             collapsed: kind != "user",
+            event_id: None,
             media: Vec::new(),
             blocks: Vec::new(),
         };
@@ -1065,6 +2495,7 @@ mod tests {
             tool_name: None,
             tool_args: None,
             collapsed: false,
+            event_id: None,
             media: Vec::new(),
             blocks: Vec::new(),
         };
@@ -1163,7 +2594,11 @@ mod tests {
                 ScreenRecovery::NotStuck,
                 "claude",
                 "windows",
-                DirectReceipt::Submitted,
+                DirectReceipt::Submitted {
+                    confirm_floor_ts: None,
+                    confirm_body: String::new(),
+                    confirm_signature_enabled: false,
+                },
             ),
             // ② 滞留 + 补回车 + 命中 → Confirmed（= Sent）
             (
@@ -1186,14 +2621,20 @@ mod tests {
                 "windows",
                 DirectReceipt::Failed(old_copy.to_string()),
             ),
-            // ⑤ 无屏读能力（macOS 形态）→ Failed（分诊不可达，行为与 T3 前一致）
+            // ⑤ 无屏读能力 / 复查全读失败（macOS 形态）→ **Submitted 中性**
+            // （B2.3：读不到证据不是失败证据；Failed 会诱导重试双发）
             (
                 ScreenRecovery::Unavailable,
                 "claude",
                 "windows",
-                DirectReceipt::Failed(old_copy.to_string()),
+                DirectReceipt::Submitted {
+                    confirm_floor_ts: None,
+                    confirm_body: String::new(),
+                    confirm_signature_enabled: false,
+                },
             ),
-            // kimi × macos：Failed 三格走吞回车专用文案（工具 × 平台感知保持）
+            // kimi × macos：仅「明确未中/补回车失败」两格走吞回车专用文案
+            // （工具 × 平台感知保持；Unavailable 已归中性 Submitted）
             (
                 ScreenRecovery::RecheckMissed,
                 "kimi",
@@ -1204,7 +2645,11 @@ mod tests {
                 ScreenRecovery::Unavailable,
                 "kimi",
                 "macos",
-                DirectReceipt::Failed(mac_copy.to_string()),
+                DirectReceipt::Submitted {
+                    confirm_floor_ts: None,
+                    confirm_body: String::new(),
+                    confirm_signature_enabled: false,
+                },
             ),
             (
                 ScreenRecovery::EnterFailed("no console".to_string()),

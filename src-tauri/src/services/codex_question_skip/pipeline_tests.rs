@@ -1897,6 +1897,17 @@ fn ownership_claimed_reentry_same_command_preserves_pending() {
     ownership_assert_reentry_preserves_pending(false, 2);
 }
 
+#[test]
+fn bind_fault_does_not_affect_another_test_thread() {
+    test_arm_bind_fault(1);
+    let other = std::thread::spawn(|| {
+        let _harness = Harness::new(true, false, None);
+    });
+    let result = other.join();
+    test_disarm_bind_faults();
+    assert!(result.is_ok(), "another thread must not inherit the fault");
+}
+
 fn transaction_assert_fault_rolls_back_and_allows_new_binding(stage: u8) {
     let mut h = Harness::new(true, true, None);
     let first = execute_bound(

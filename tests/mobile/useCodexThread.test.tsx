@@ -12,7 +12,11 @@ import type {
   ProjectedMessage,
   ThreadProjection,
 } from "@/mobile/codexIpcApi";
+import { rememberConfirmedHostId, resetConfirmedHostIdForTests } from "@/mobile/api";
 import { MockEventSource } from "./eventSourceMock";
+
+/** C04 / C-1：订阅建立时解析并冻结的目标身份（本套件统一确认这台测试主机）。 */
+const TEST_HOST_ID = "codex-thread-test-host";
 
 // Task 9：useCodexThread 行为锁（计划 Step 1「SSE 首帧/增量、3 次失败降级轮询、
 // 卸载关流、session 切换不串台」逐条落地）。SSE 用 MockEventSource 手动驱动；
@@ -91,11 +95,16 @@ beforeEach(() => {
   MockEventSource.reset();
   vi.useFakeTimers();
   vi.stubGlobal("EventSource", MockEventSource);
+  // C04 / C-1：hook 在订阅建立时解析并冻结目标身份（主机 + 工具）。未确认主机
+  // 时按契约 fail-closed（不建流、不拉取）——本套件测的是通道行为，先确认一台。
+  resetConfirmedHostIdForTests();
+  rememberConfirmedHostId(TEST_HOST_ID);
 });
 afterEach(() => {
   cleanup();
   vi.useRealTimers();
   vi.unstubAllGlobals();
+  resetConfirmedHostIdForTests();
 });
 
 /** Task 3/5 消息默认值（测试夹具；服务端新载荷恒带这些字段） */
@@ -228,6 +237,80 @@ async function flushMicro() {
 }
 
 describe("useCodexThread：SSE 订阅（Task 9）", () => {
+  it("identity_frozen_on_open：建流/轮询/分页都用打开时冻结的身份，确认主机变化不改目标", async () => {
+    installFetch();
+    routes.thread = projection({ revision: 3, historyToken: "v1-tok" });
+    const { result } = renderHook(() => useCodexThread("s1", true));
+    const es = MockEventSource.latest();
+    const url = new URL(es.url, "http://localhost");
+    expect(url.searchParams.get("session_id")).toBe("s1");
+    expect(url.searchParams.get("agent_type")).toBe("codex");
+    expect(url.searchParams.get("expected_host_id")).toBe(TEST_HOST_ID);
+
+    // 首帧落地（提供 historyToken 以便分页），再让「已确认主机」换成 B。
+    es.emit("snapshot", projection({ revision: 1, historyToken: "v1-tok" }));
+    await act(async () => {});
+    rememberConfirmedHostId("late-arriving-host-b");
+    await act(async () => {});
+
+    // 冻结语义：身份变化不得重挂订阅（不新建 EventSource），也不改已有视图。
+    expect(MockEventSource.instances).toHaveLength(1);
+    expect(result.current.state?.revision).toBe(1);
+
+    // 降级 GET 仍带冻结的 A（绝不落到晚到的 B）。每次失败后要等线性退避新建
+    // 连接（MockEventSource 关闭后 fail 是 no-op）。
+    MockEventSource.latest().fail();
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(CODEX_THREAD_POLL_MS);
+    });
+    MockEventSource.latest().fail();
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(CODEX_THREAD_POLL_MS);
+    });
+    MockEventSource.latest().fail();
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(CODEX_THREAD_POLL_MS);
+    });
+    expect(result.current.transport).toBe("poll");
+    const threadCalls = fetchMock.mock.calls
+      .map(([u]) => String(u))
+      .filter((u) => u.includes("/codex/thread?"));
+    expect(threadCalls.length).toBeGreaterThan(0);
+    for (const call of threadCalls) {
+      const u = new URL(call, "http://localhost");
+      expect(u.searchParams.get("expected_host_id")).toBe(TEST_HOST_ID);
+      expect(u.searchParams.get("agent_type")).toBe("codex");
+    }
+
+    // 历史分页同属冻结目标。
+    routes.page = page({ messages: [msg("m0")], nextBefore: "m0", historyToken: "v1-p2" });
+    await act(async () => {
+      await result.current.loadEarlier();
+    });
+    const pageCall = pageCalls().at(-1)!;
+    expect(pageParam(pageCall, "expected_host_id")).toBe(TEST_HOST_ID);
+    expect(pageParam(pageCall, "agent_type")).toBe("codex");
+  });
+
+  it("identity_required_without_confirmed_host：未确认主机不建流/不拉取，identityError 说明原因", async () => {
+    installFetch();
+    resetConfirmedHostIdForTests();
+    const { result } = renderHook(() => useCodexThread("s1", true));
+    await flushMicro();
+    expect(result.current.identityError).toBe("host_required");
+    expect(result.current.transport).toBe("off");
+    expect(result.current.state).toBeNull();
+    expect(MockEventSource.instances).toHaveLength(0);
+    expect(threadGetCalls()).toBe(0);
+    // refresh / loadEarlier 同样零请求（不变相绕过身份门）。
+    await act(async () => {
+      await result.current.refresh();
+      await result.current.loadEarlier();
+    });
+    expect(threadGetCalls()).toBe(0);
+    expect(pageCalls()).toHaveLength(0);
+  });
+
   it("sse_first_frame_then_delta：snapshot 首帧与 state 增量同 DTO 落 state；transport=sse", async () => {
     installFetch();
     const { result } = renderHook(() => useCodexThread("s1", true));
@@ -265,6 +348,84 @@ describe("useCodexThread：SSE 订阅（Task 9）", () => {
     expect(result.current.state?.revision).toBe(11);
     expect(result.current.transport).toBe("sse");
     expect(threadGetCalls()).toBe(1);
+  });
+});
+
+describe("useCodexThread：UI-A turnActivity 生产接入口", () => {
+  it("同 id 尾窗新状态覆盖旧帧，pending 只取当前帧，partial/stale 明确降级", async () => {
+    installFetch();
+    const { result } = renderHook(() => useCodexThread("s1", true));
+    const es = MockEventSource.latest();
+    const executing = msg("exec1", {
+      kind: "commandExecution",
+      role: "system",
+      turnId: "t1",
+      turnStatus: "inProgress",
+      commandExecution: {
+        command: "pnpm test",
+        cwd: "/workspace",
+        output: null,
+        status: "inProgress",
+        exitCode: null,
+        redacted: false,
+        truncated: false,
+      },
+    });
+    es.emit(
+      "snapshot",
+      projection({
+        revision: 1,
+        messages: [executing],
+        pending: [{ requestKey: "old" } as never],
+      })
+    );
+    await act(async () => {});
+    expect(result.current.turnActivity.messages[0].turnStatus).toBe("inProgress");
+    expect(result.current.turnActivity.pending[0].requestKey).toBe("old");
+
+    es.emit(
+      "state",
+      projection({
+        revision: 2,
+        messages: [{ ...executing, turnStatus: "completed" }],
+        pending: [{ requestKey: "current", turnId: "t1", itemId: "exec1" } as never],
+      })
+    );
+    await act(async () => {});
+    expect(result.current.turnActivity.messages[0]).toMatchObject({
+      id: "exec1",
+      turnId: "t1",
+      turnStatus: "completed",
+    });
+    expect(result.current.turnActivity.source).toMatchObject({
+      kind: "codexDesktop",
+      contentState: "ready",
+      stale: false,
+    });
+    const freshSource = result.current.turnActivity.source;
+    if (freshSource.kind !== "codexDesktop") throw new Error("expected codex source");
+    expect(freshSource.freshMessageIds.has("exec1")).toBe(true);
+    expect(freshSource.freshTurnIds.has("t1")).toBe(true);
+    expect(result.current.turnActivity.pending.map((card) => card.requestKey)).toEqual(["current"]);
+
+    es.emit(
+      "state",
+      projection({
+        revision: 3,
+        contentState: "partial",
+        stale: true,
+        messages: [{ ...executing, turnStatus: "completed" }],
+        pending: [],
+      })
+    );
+    await act(async () => {});
+    expect(result.current.turnActivity.source).toMatchObject({
+      kind: "codexDesktop",
+      contentState: "partial",
+      stale: true,
+    });
+    expect(result.current.turnActivity.messages).toHaveLength(1);
+    expect(result.current.turnActivity.pending).toEqual([]);
   });
 });
 

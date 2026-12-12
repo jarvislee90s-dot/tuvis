@@ -29,7 +29,13 @@
 //   否则「空队列时发送 codex_queued」面板仍自隐、SSE 推进后队位不刷新（新入队
 //   消息在当前详情页不可见不可撤，违反宪法 F2.2）。同会话密集触发去抖合并为
 //   一次重拉；重拉带请求序号 + 会话哨兵，旧会话/过期响应一律不回灌。
-import { useCallback, useEffect, useRef, useState } from "react";
+// - **T12/D24 迁移边界（2026-11-26）**：本面板**未**切换为共享
+//   `QueuedMessageActions`——Codex 的插队必须携带「确认点击时刻冻结的
+//   expectedTurnId + confirmInterrupt」宿主契约，并与暂停恢复/人工解除/在途停止
+//   共用同一状态机；直接换共用组件会丢失两段确认与暂停语义（宿主契约变更不在
+//   T12 范围）。D24 的「每回合只派一条」已在服务端 router/flush 生效；共享组件
+//   的生产接线留给后续按来源核验的批次（T17 验收面）。
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import i18n from "@/i18n";
 import {
   fetchCodexQueue,
@@ -47,6 +53,7 @@ import { formatInvokeError } from "../lib/invokeError";
 // P4：正文预览共享词法（剥尾签名 + 附件占位）——与 MessageComposer 同一份正则，
 // 不复制两份（两处口径漂移会让同一正文在发送区与队列剥出不同结果）
 import { previewBody } from "./messagePreview";
+import { currentPairingEpoch, isPairingEpochCurrent } from "./pairing-epoch";
 // T05：页面共享停止控制器（SessionDetail 单例；打断确认经它发起——与 composer
 // 停止入口共用 stopping 互斥闸，多按钮不会各发一次打断）。分诊/文案单源复用。
 import type { CodexTurnControl } from "./useCodexTurnControl";
@@ -310,9 +317,15 @@ export default function CodexQueuePanel({
   turnControl,
   onEditDraft,
   keepEditDraftOnUnmount = false,
+  hasDraft = false,
+  readOnly = false,
 }: {
   onEditDraft?: (draft: { sessionId: string; actionId: string; text: string }) => void;
-  /** 由按会话持有草稿的父组件接收已成功取回的正文。 */
+  /** 当前 Composer 是否有正文或附件草稿；true 时必须先确认再执行撤回取回。 */
+  hasDraft?: boolean;
+  /** **T05 / Blocker 2**：发送主权未证（partial 外部绑定）时，本面板只读：
+   *  取回编辑/撤回/解除屏障/恢复队列/插队一律不发出任何写请求。 */
+  readOnly?: boolean;
   keepEditDraftOnUnmount?: boolean;
   sessionId: string;
   /** R11：外部刷新信号（单调递增 tick）。每次递增 → 去抖重拉一次队列视图；
@@ -345,12 +358,15 @@ export default function CodexQueuePanel({
   const [resumeBusy, setResumeBusy] = useState(false);
   /** T06：优先处理的确认臂（哪个 queued 行处于确认态；未确认不发任何请求） */
   const [prioritizeArmedId, setPrioritizeArmedId] = useState<string | null>(null);
+  /** 取回编辑的草稿冲突确认目标；确认前不得调用 editCodexQueueMessage。 */
+  const [editArmedId, setEditArmedId] = useState<string | null>(null);
   /** 每次挂载默认展开。收起只隐藏界面，刷新和空队列自隐都保留用户选择，
    *  确认状态、在途操作和提示也继续保存在组件中。 */
   const [expanded, setExpanded] = useState(true);
   /** T06：优先处理请求在飞（按行禁用；回执关联原 actionId） */
   const [prioritizeBusyId, setPrioritizeBusyId] = useState<string | null>(null);
-  const operationBusy = busyId !== null || forceBusy || resumeBusy || prioritizeBusyId !== null;
+  const operationBusy =
+    readOnly || busyId !== null || forceBusy || resumeBusy || prioritizeBusyId !== null;
   /** 乱序防护（R11）：请求序号——每次发起 +1，响应落地时不再是最新序号即作废
    *  （先发后至的响应不得覆盖后发请求的结果） */
   const seqRef = useRef(0);
@@ -457,6 +473,15 @@ export default function CodexQueuePanel({
     };
   }, [sessionId, load, stopQueueObservation]);
 
+  useEffect(() => {
+    if (
+      editArmedId !== null &&
+      !view?.actions.some((action) => action.actionId === editArmedId && action.state === "queued")
+    ) {
+      setEditArmedId(null);
+    }
+  }, [view, editArmedId]);
+
   // R11 + C6：外部触发 → 去抖合并重拉（信号为 0 = 尚无外部触发，不拉）。
   // 去抖带 maxWait 上限：流式 revision 每 ~100ms 推进会不断重置去抖——自首个
   // 未处理触发起超过 QUEUE_REFRESH_MAX_WAIT_MS 即立即重拉（入队条目在明确上限
@@ -479,6 +504,9 @@ export default function CodexQueuePanel({
   }, [refreshSignal, load]);
 
   const edit = async (actionId: string) => {
+    if (readOnly) return;
+    const target = view?.actions.find((action) => action.actionId === actionId);
+    if (target?.state !== "queued" || (hasDraft && editArmedId !== actionId)) return;
     if (operationBusy) return;
     const sid = sessionId;
     stopQueueObservation();
@@ -501,6 +529,14 @@ export default function CodexQueuePanel({
         await load();
       }
     }
+  };
+
+  const requestEdit = (actionId: string) => {
+    if (hasDraft) {
+      setEditArmedId(actionId);
+      return;
+    }
+    void edit(actionId);
   };
 
   const retract = useCallback(
@@ -536,33 +572,51 @@ export default function CodexQueuePanel({
   // 自动路径清除、该行派发在飞有自动路径等）只收尾该 id，**不中断**剩余 id
   // （2026-10-19 复审 Minor：一败全停修复）；仅真失败（网络/5xx/403 等）→
   // 显示错误不静默（已成功的保留——重拉以服务端账本为权威）。
+  // **T05（第六轮）**：写权限的**实时**镜像。批量解除在每笔写前都要重查——
+  // 第一笔在途期间绑定可能降级为 partial（readOnly=true），返回后不得继续 POST。
+  const readOnlyRef = useRef(readOnly);
+  // 提交阶段（layout effect）同步镜像：批量解除的下一笔写可能在同一个 tick 内
+  // 恢复（被动 effect 尚未运行），必须在这里就拿到最新权限。
+  useLayoutEffect(() => {
+    readOnlyRef.current = readOnly;
+  }, [readOnly]);
+
   const forceContinue = useCallback(async () => {
     if (operationBusy) return;
     const ids = view?.blockedActionIds ?? [];
     setForceArmed(false);
     if (ids.length === 0) return;
+    // F05 修复轮 2：整批解除冻结配对代际——换主机后不再 POST 后续 id、不重拉
+    const pairingEpochAtStart = currentPairingEpoch();
+    const stalePairing = () => !isPairingEpochCurrent(pairingEpochAtStart);
     stopQueueObservation();
     setForceBusy(true);
     setNote(null);
     try {
       for (const id of ids) {
+        if (stalePairing() || readOnlyRef.current) return;
         try {
           await forceContinueCodexAction(id);
+          if (stalePairing()) return;
         } catch (e) {
+          if (stalePairing()) return;
           if (!isPerIdSettledRefusal(e)) throw e; // 真失败：中断，剩余未解除
         }
       }
     } catch (e) {
+      if (stalePairing()) return;
       const message = e instanceof ApiError ? apiErrorReason(e) : String(e);
       setNote(i18n.t("mobile.codex.queue.forceContinueFailed", { message }));
     } finally {
-      setForceBusy(false);
-      await load();
+      if (!stalePairing()) {
+        setForceBusy(false);
+        await load();
+      }
     }
   }, [operationBusy, view, load, stopQueueObservation]);
 
-  // S5：恢复被打断暂停的队列（唯一解除出口；幂等——未暂停同样 200 paused:false）。
-  // 成功/失败都重拉：暂停态以服务端为唯一权威。
+  // S5：恢复用户在这份视图中核对的暂停（唯一解除出口）。token 在点击时冻结；
+  // 旧后端/老库 NULL 行没有身份时不得退化为清除“当前任意暂停”。成功/失败都重拉。
   const resumeQueue = useCallback(async () => {
     if (operationBusy) return;
     stopQueueObservation();
@@ -1011,7 +1065,7 @@ export default function CodexQueuePanel({
                     data-testid={`codex-queue-edit-${a.actionId}`}
                     disabled={operationBusy}
                     onClick={() => {
-                      void edit(a.actionId);
+                      void requestEdit(a.actionId);
                     }}
                     className="rounded-full bg-[var(--cb)] px-2 py-0.5 text-xs text-[var(--mut)] disabled:opacity-40"
                   >
@@ -1035,6 +1089,38 @@ export default function CodexQueuePanel({
               </li>
             ))}
           </ul>
+          {editArmedId !== null && (
+            <div
+              role="alertdialog"
+              data-testid={`codex-queue-edit-confirm-${editArmedId}`}
+              aria-label={i18n.t("mobile.composer.queue.confirmAria")}
+              className="mt-1 flex w-full flex-wrap items-center gap-2 rounded-lg bg-amber-500/10 px-2 py-1 text-[11px] text-amber-800 dark:text-amber-300"
+            >
+              <span>{i18n.t("mobile.composer.queue.editConfirmText")}</span>
+              <button
+                type="button"
+                data-testid={`codex-queue-edit-confirm-yes-${editArmedId}`}
+                disabled={operationBusy}
+                onClick={() => {
+                  const actionId = editArmedId;
+                  setEditArmedId(null);
+                  void edit(actionId);
+                }}
+                className="rounded-full bg-amber-600 px-2 py-0.5 font-semibold text-white disabled:opacity-40 dark:bg-amber-500"
+              >
+                {i18n.t("mobile.composer.queue.editConfirmAction")}
+              </button>
+              <button
+                type="button"
+                data-testid={`codex-queue-edit-confirm-cancel-${editArmedId}`}
+                disabled={busyId !== null}
+                onClick={() => setEditArmedId(null)}
+                className="rounded-full bg-[var(--cb)] px-2 py-0.5 text-[var(--tx)] disabled:opacity-40"
+              >
+                {i18n.t("mobile.composer.queue.cancel")}
+              </button>
+            </div>
+          )}
           {/* T06：优先处理确认臂（两步确认；文案按运行态分流——运行中披露停止风险，
           暂停空闲只确认越队；未确认不发任何请求） */}
           {(() => {

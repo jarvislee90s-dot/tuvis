@@ -1,6 +1,7 @@
 // 移动端 API：纯 fetch，零 Tauri 依赖（PWA/浏览器同构）
 import i18n from "@/i18n";
 import type { SessionsResponse, TransitionEvent } from "@/types/session";
+import { MAX_ATTACHMENT_BYTES } from "./attachments";
 // Codex Desktop IPC：SendResult 的 desktop_ipc 分支引用 ActionReceipt（type-only，无运行时环）
 import type { ActionReceipt } from "./codexIpcApi";
 // A5：ZCode 官方远控链接的 wire DTO 与桌面端**同一个形状**（type-only import：
@@ -69,13 +70,19 @@ export async function fetchSessions<T>(signal?: AbortSignal): Promise<T | null> 
     }
     throw new ApiError(r.status, `sessions ${r.status}`, data);
   }
-  return r.json() as Promise<T>;
+  const payload = (await r.json()) as T;
+  // C04 / C-1：快照带回权威 (hostId, agentType, sessionId) 三元组——登记后
+  // 只拿得到 sessionId 的入口（附件上传等）才能派生完整目标身份。
+  rememberSessionsSnapshotTargets(payload);
+  return payload;
 }
 
 // host 载荷（GET /m/api/v1/host）：host 部分对应 Rust host_payload 的 "host" 键；
 // enabledTools 为 P8d 受管工具 id 列表（Task 3 chips 过滤的数据源）；
 // bootId 为 兔维斯 进程生命周期标识（书签等「随进程消失」的客户端态的恢复守卫）
 export interface HostInfo {
+  /** 持久安装级主机身份；旧后端缺失时仅可展示，不能替代写操作目标核对。 */
+  hostId?: string;
   name: string;
   platform: "macos" | "windows" | "linux";
   version: string;
@@ -96,10 +103,49 @@ export interface HostPayload {
   manualLanguage?: "zh" | "en" | null;
 }
 
-export async function fetchHost<T = HostPayload>(): Promise<T | null> {
-  const r = await fetch("/m/api/v1/host");
+/** 最近一次成功 `/host` 回执里的主机平台（C-7：新建会话的 Windows 能力门）。
+ *
+ * 为什么做模块级缓存而不是让 `CreateSessionSheet` 再拉一次：新建面板是看板
+ * 动作的子视图，Board 挂载时已拉过 `/host`；重复拉取既增加配对通道流量，也会
+ * 打乱「同地址换主机」回归里的 host 请求计数。未确认时返回 null（平台未知
+ * 不猜；服务端仍有最终门禁）。
+ */
+let confirmedHostPlatform: { hostId: string; platform: string } | null = null;
+export function currentHostPlatform(hostId?: string | null): string | null {
+  if (confirmedHostPlatform === null) return null;
+  // 平台必须对应到本次目标的已确认主机身份：同地址换主机后，旧主机的平台
+  // 不能拿来判新主机的能力（例如 Windows → macOS）。
+  if (hostId && confirmedHostPlatform.hostId && confirmedHostPlatform.hostId !== hostId) {
+    return null;
+  }
+  return confirmedHostPlatform.platform;
+}
+
+function rememberHostPlatform(payload: unknown): void {
+  const host = (payload as { host?: { hostId?: unknown; platform?: unknown } } | null)?.host;
+  const platform = host?.platform;
+  if (typeof platform === "string" && platform.trim()) {
+    confirmedHostPlatform = {
+      hostId: typeof host?.hostId === "string" ? host.hostId.trim() : "",
+      platform: platform.trim(),
+    };
+  }
+}
+
+export async function fetchHost<T = HostPayload>(
+  signal?: AbortSignal,
+  options?: { cachePlatform?: boolean }
+): Promise<T | null> {
+  // F05 修复轮 2：可选 signal——Board 的 /host 重试链用应用层超时取消挂起请求
+  const r =
+    signal === undefined
+      ? await fetch("/m/api/v1/host")
+      : await fetch("/m/api/v1/host", { signal });
   if (r.status === 403) return null; // 设备失效 → 与 sessions 同语义
-  return r.json() as Promise<T>;
+  if (!r.ok && options?.cachePlatform === false) throw new Error(`host ${r.status}`);
+  const payload = (await r.json()) as T;
+  if (options?.cachePlatform !== false) rememberHostPlatform(payload);
+  return payload;
 }
 
 /** 远程端手动语言记账回执（POST /device-language 响应，与 Rust `device_language`
@@ -184,31 +230,138 @@ export async function fetchChannel(): Promise<ChannelInfo | null> {
   }
 }
 
-import type { UiConfig } from "./theme";
+import {
+  parseRemoteAppearance,
+  type RemoteAppearanceField,
+  type RemoteAppearanceSnapshot,
+} from "./remote-appearance";
 
-// ==== 2026-10-05 UI 改版：远程端外观配置（spec §6.2）====
-// 载荷结构 UiConfig 定义在 theme.ts（配置应用与镜像同域），此处仅消费
+export type RemoteUiConfigResponse = RemoteAppearanceSnapshot & { hostId?: string };
 
-/** 拉取远程端外观配置。403（设备失效）→ null（与 fetchHost 同口径）；
- *  其余非 2xx / 网络异常 → 抛 ApiError，调用方静默保留现有属性（外观是增强
- *  能力，任何失败都不阻塞看板——spec §6.2 回退口径） */
-export async function fetchUiConfig(): Promise<UiConfig | null> {
-  let r: Response;
-  try {
-    r = await fetch("/m/api/v1/ui-config");
-  } catch (e) {
-    throw new ApiError(null, `MOBILE_NETWORK_FAIL:ui-config: ui-config 网络异常: ${String(e)}`);
+const DEFAULT_UI_CONFIG_READ_TIMEOUT_MS = 8_000;
+const DEFAULT_UI_CONFIG_SAVE_TIMEOUT_MS = 10_000;
+
+function raceWithAbort<T>(promise: Promise<T>, signal: AbortSignal): Promise<T> {
+  if (signal.aborted) return Promise.reject(new Error("aborted"));
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = () => reject(new Error("aborted"));
+    signal.addEventListener("abort", onAbort, { once: true });
+    promise.then(
+      (value) => {
+        signal.removeEventListener("abort", onAbort);
+        resolve(value);
+      },
+      (error) => {
+        signal.removeEventListener("abort", onAbort);
+        reject(error);
+      }
+    );
+  });
+}
+
+/** 页面打开/主动核对时读取主机最后保存的完整远程外观。 */
+export async function fetchUiConfig(
+  signal?: AbortSignal,
+  timeoutMs = DEFAULT_UI_CONFIG_READ_TIMEOUT_MS
+): Promise<RemoteUiConfigResponse | null> {
+  const controller = new AbortController();
+  const onExternalAbort = () => controller.abort();
+  if (signal?.aborted) {
+    controller.abort();
+  } else {
+    signal?.addEventListener("abort", onExternalAbort, { once: true });
   }
-  if (r.status === 403) return null;
-  if (!r.ok) throw new ApiError(r.status, `ui-config ${r.status}`);
-  const j = (await r.json()) as Partial<UiConfig>;
-  return {
-    daySkin: String(j.daySkin ?? "lpaper"),
-    nightSkin: String(j.nightSkin ?? "npaper"),
-    font: String(j.font ?? "std"),
-    radius: typeof j.radius === "number" ? j.radius : 12,
-    accent: String(j.accent ?? "edge"),
-  };
+  const timer =
+    timeoutMs > 0 && typeof globalThis.setTimeout === "function"
+      ? globalThis.setTimeout(() => controller.abort(), timeoutMs)
+      : null;
+  try {
+    let r: Response;
+    try {
+      r = await fetch("/m/api/v1/ui-config", { signal: controller.signal });
+    } catch (e) {
+      throw new ApiError(null, `MOBILE_NETWORK_FAIL:ui-config: ui-config 网络异常: ${String(e)}`);
+    }
+    if (r.status === 403) return null;
+    if (!r.ok) throw new ApiError(r.status, `ui-config ${r.status}`);
+    let body: Record<string, unknown>;
+    try {
+      body = (await raceWithAbort(r.json(), controller.signal)) as Record<string, unknown>;
+    } catch (e) {
+      throw new ApiError(null, `MOBILE_NETWORK_FAIL:ui-config: ${String(e)}`);
+    }
+    const snapshot = parseRemoteAppearance(body);
+    if (snapshot === null) throw new ApiError(r.status, "ui-config invalid snapshot");
+    return {
+      ...snapshot,
+      ...(typeof body.hostId === "string" && body.hostId.trim() !== ""
+        ? { hostId: body.hostId }
+        : {}),
+    };
+  } finally {
+    if (timer !== null) globalThis.clearTimeout(timer);
+    signal?.removeEventListener("abort", onExternalAbort);
+  }
+}
+
+/** S5 写入口：初读前提交编辑字段来源，已知基线仍提交完整替换快照。 */
+export async function saveUiConfig(
+  snapshot: RemoteAppearanceSnapshot,
+  expectedHostId: string,
+  signal?: AbortSignal,
+  provenance?: {
+    baseKnown: boolean;
+    editedFields: readonly RemoteAppearanceField[];
+    timeoutMs?: number;
+  }
+): Promise<RemoteUiConfigResponse> {
+  if (expectedHostId.trim() === "") throw new ApiError(409, "host_unverified");
+  const provenanceBody =
+    provenance?.baseKnown === false
+      ? { baseKnown: false, editedFields: [...provenance.editedFields] }
+      : {};
+  const timeoutMs = provenance?.timeoutMs ?? DEFAULT_UI_CONFIG_SAVE_TIMEOUT_MS;
+  const controller = new AbortController();
+  const onExternalAbort = () => controller.abort();
+  if (signal?.aborted) {
+    controller.abort();
+  } else {
+    signal?.addEventListener("abort", onExternalAbort, { once: true });
+  }
+  const timer =
+    timeoutMs > 0 && typeof globalThis.setTimeout === "function"
+      ? globalThis.setTimeout(() => controller.abort(), timeoutMs)
+      : null;
+  try {
+    let r: Response;
+    try {
+      r = await fetch("/m/api/v1/ui-config", {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ ...snapshot, ...provenanceBody, expectedHostId }),
+        signal: controller.signal,
+      });
+    } catch (e) {
+      throw new ApiError(null, `MOBILE_NETWORK_FAIL:ui-config-save: ${String(e)}`);
+    }
+    if (!r.ok) throw new ApiError(r.status, `ui-config save ${r.status}`);
+    let body: Record<string, unknown>;
+    try {
+      body = (await raceWithAbort(r.json(), controller.signal)) as Record<string, unknown>;
+    } catch {
+      // 2xx 响应正文超时或无法解析时写操作结果未知，不得伪造成确定拒绝 409。
+      throw new ApiError(null, "ui-config save unverified response");
+    }
+    const saved = parseRemoteAppearance(body);
+    if (saved === null || body.hostId !== expectedHostId) {
+      // 2xx 但快照或主机身份不可验证时必须归为未知（status: null），禁止自动重投或误报 409。
+      throw new ApiError(null, "ui-config save unverified response");
+    }
+    return { ...saved, hostId: expectedHostId };
+  } finally {
+    if (timer !== null) globalThis.clearTimeout(timer);
+    signal?.removeEventListener("abort", onExternalAbort);
+  }
 }
 
 // ==== M3 Task 8：会话详情（ZCode 式对话视图）+ 文件预览 ====
@@ -278,19 +431,24 @@ export async function fetchSessionMessages(
   agentType: string,
   sessionId: string,
   limit: number,
-  instanceId?: string,
-  history = false
+  {
+    expectedHostId,
+    instanceId,
+    history = false,
+  }: { expectedHostId: string | undefined; instanceId?: string; history?: boolean }
 ): Promise<SessionMessagesPage> {
   const q = new URLSearchParams({
     agent_type: agentType,
     session_id: sessionId,
     limit: String(limit),
   });
+  if (!expectedHostId?.trim() || !agentType.trim()) throw new ApiError(409, "host_unverified");
+  q.set("expected_host_id", expectedHostId);
   if (instanceId !== undefined) q.set("instanceId", instanceId);
   if (history && agentType === "dsh") q.set("history", "1");
   let r: Response;
   try {
-    r = await fetch(`/m/api/v1/session-messages?${q}`);
+    r = await fetch(`/m/api/v1/session-messages/guarded?${q}`, { redirect: "error" });
   } catch (e) {
     throw new ApiError(
       null,
@@ -302,7 +460,9 @@ export async function fetchSessionMessages(
     messages?: SessionMessage[];
     truncated?: boolean;
     dshModelSummary?: DshModelSummary;
+    hostId?: string;
   };
+  if (expectedHostId && j.hostId !== expectedHostId) throw new ApiError(409, "host_changed");
   return {
     messages: Array.isArray(j.messages) ? j.messages : [],
     truncated: j.truncated === true,
@@ -334,6 +494,8 @@ export interface SessionFileEntry {
 /** 拉取该会话涉及的文件表（/session-files，泛化提取）。一份数据两用：正文
  *  路径链接化（取 path 集）+ 文件面板列表（全字段）。增强能力：任何失败
  *  （含 404/403）静默降级为空表——详情页正文照常渲染。
+ *  `degraded` 显式区分「空表」与「拉取失败」：调用方（如会话工作区的预览目标校验）
+ *  不得把失败伪造的空表当成权威名单。
  *  limit = 追溯档位（面板 200/500/1000 三档），透传后端窗口机制；
  *  truncated = 该档位下还有更早文件未纳入（面板据此提示）。
  *  windowIdentity（P3-4b，可选）：Windows OpenCode 逐窗文件表归属——只有该值
@@ -343,9 +505,17 @@ export async function fetchSessionFiles(
   agentType: string,
   sessionId: string,
   limit: number,
-  instanceId?: string,
-  windowIdentity?: string
-): Promise<{ files: SessionFileEntry[]; truncated: boolean; media?: DshMediaReference[] }> {
+  {
+    expectedHostId,
+    instanceId,
+    windowIdentity,
+  }: { expectedHostId: string | undefined; instanceId?: string; windowIdentity?: string }
+): Promise<{
+  files: SessionFileEntry[];
+  truncated: boolean;
+  degraded: boolean;
+  media?: DshMediaReference[];
+}> {
   const q = new URLSearchParams({
     agent_type: agentType,
     session_id: sessionId,
@@ -353,28 +523,350 @@ export async function fetchSessionFiles(
   });
   if (instanceId !== undefined) q.set("instanceId", instanceId);
   if (windowIdentity) q.set("windowIdentity", windowIdentity);
+  if (!expectedHostId?.trim() || !agentType.trim()) throw new ApiError(409, "host_unverified");
+  q.set("expected_host_id", expectedHostId);
   try {
-    const r = await fetch(`/m/api/v1/session-files?${q}`);
-    if (!r.ok) return { files: [], truncated: false };
+    const r = await fetch(`/m/api/v1/session-files/guarded?${q}`, { redirect: "error" });
+    if (expectedHostId && r.status === 409) throw new ApiError(409, "host_changed");
+    if (!r.ok) return { files: [], truncated: false, degraded: true };
     const j = (await r.json()) as {
       files?: SessionFileEntry[];
       truncated?: boolean;
+      hostId?: string;
       media?: DshMediaReference[];
     };
+    if (expectedHostId && j.hostId !== expectedHostId) throw new ApiError(409, "host_changed");
     return {
       files: Array.isArray(j.files) ? j.files : [],
       ...(agentType === "dsh" && Array.isArray(j.media) ? { media: j.media } : {}),
       truncated: j.truncated === true,
+      degraded: false,
     };
-  } catch {
-    return { files: [], truncated: false };
+  } catch (e) {
+    if (e instanceof ApiError && e.status === 409) throw e;
+    return { files: [], truncated: false, degraded: true };
   }
 }
 
 /** 文件预览载荷：图片 → 同源 fetch blob 后的 object URL（调用方负责 revoke）；
  *  其余 → 文本内容 + 后端判定的 mime */
 export type FilePayload =
-  { kind: "image"; url: string; mime: string } | { kind: "text"; content: string; mime: string };
+  | { kind: "image"; url: string; mime: string }
+  | { kind: "text"; content: string; mime: string }
+  | { kind: "unsupported"; mime: string };
+
+/** 图片在创建 object URL / 交给 <img> 前必须证明的解码尺寸预算。
+ *  16,777,216 像素的 RGBA 基础像素存储为 64 MiB；单边预算同时避免极端长条图。
+ *  这不是对浏览器所有内部解码缓冲区的总内存承诺，只是明确、可测试的像素上限。 */
+const MAX_PREVIEW_BYTES = 20 * 1024 * 1024;
+const MAX_PREVIEW_IMAGE_DIMENSION = 16 * 1024;
+const MAX_PREVIEW_IMAGE_PIXELS = 16 * 1024 * 1024;
+const SVG_METADATA_PROBE_BYTES = 64 * 1024;
+
+interface ImageDimensions {
+  width: number;
+  height: number;
+}
+
+function asciiAt(bytes: Uint8Array, offset: number, text: string): boolean {
+  if (offset < 0 || offset + text.length > bytes.byteLength) return false;
+  for (let i = 0; i < text.length; i += 1) {
+    if (bytes[offset + i] !== text.charCodeAt(i)) return false;
+  }
+  return true;
+}
+
+function dataView(bytes: Uint8Array): DataView {
+  return new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+}
+
+function positiveDimensions(width: number, height: number): ImageDimensions | null {
+  return Number.isSafeInteger(width) && Number.isSafeInteger(height) && width > 0 && height > 0
+    ? { width, height }
+    : null;
+}
+
+function pngDimensions(bytes: Uint8Array): ImageDimensions | null {
+  const signature = [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a];
+  if (bytes.byteLength < 24 || !signature.every((value, index) => bytes[index] === value))
+    return null;
+  if (dataView(bytes).getUint32(8) !== 13 || !asciiAt(bytes, 12, "IHDR")) return null;
+  return positiveDimensions(dataView(bytes).getUint32(16), dataView(bytes).getUint32(20));
+}
+
+function jpegDimensions(bytes: Uint8Array): ImageDimensions | null {
+  if (bytes.byteLength < 4 || bytes[0] !== 0xff || bytes[1] !== 0xd8) return null;
+  const view = dataView(bytes);
+  const sofMarkers = new Set([
+    0xc0, 0xc1, 0xc2, 0xc3, 0xc5, 0xc6, 0xc7, 0xc9, 0xca, 0xcb, 0xcd, 0xce, 0xcf,
+  ]);
+  let offset = 2;
+  while (offset < bytes.byteLength) {
+    if (bytes[offset] !== 0xff) return null;
+    while (offset < bytes.byteLength && bytes[offset] === 0xff) offset += 1;
+    if (offset >= bytes.byteLength) return null;
+    const marker = bytes[offset++];
+    if (marker === 0x00) return null;
+    if (marker === 0xd8 || marker === 0x01 || (marker >= 0xd0 && marker <= 0xd7)) continue;
+    if (marker === 0xd9 || marker === 0xda || offset + 2 > bytes.byteLength) return null;
+    const segmentLength = view.getUint16(offset);
+    if (segmentLength < 2 || offset + segmentLength > bytes.byteLength) return null;
+    if (sofMarkers.has(marker)) {
+      if (segmentLength < 7) return null;
+      return positiveDimensions(view.getUint16(offset + 5), view.getUint16(offset + 3));
+    }
+    offset += segmentLength;
+  }
+  return null;
+}
+
+function gifDimensions(bytes: Uint8Array): ImageDimensions | null {
+  if (!asciiAt(bytes, 0, "GIF87a") && !asciiAt(bytes, 0, "GIF89a")) return null;
+  const view = dataView(bytes);
+  return positiveDimensions(view.getUint16(6, true), view.getUint16(8, true));
+}
+
+function uint24LE(bytes: Uint8Array, offset: number): number {
+  return bytes[offset] | (bytes[offset + 1] << 8) | (bytes[offset + 2] << 16);
+}
+
+function webpDimensions(bytes: Uint8Array): ImageDimensions | null {
+  if (!asciiAt(bytes, 0, "RIFF") || !asciiAt(bytes, 8, "WEBP")) return null;
+  const view = dataView(bytes);
+  if (asciiAt(bytes, 12, "VP8X")) {
+    if (bytes.byteLength < 30) return null;
+    return positiveDimensions(1 + uint24LE(bytes, 24), 1 + uint24LE(bytes, 27));
+  }
+  if (asciiAt(bytes, 12, "VP8 ")) {
+    if (bytes[23] !== 0x9d || bytes[24] !== 0x01 || bytes[25] !== 0x2a) return null;
+    return positiveDimensions(view.getUint16(26, true) & 0x3fff, view.getUint16(28, true) & 0x3fff);
+  }
+  if (asciiAt(bytes, 12, "VP8L")) {
+    if (bytes[20] !== 0x2f) return null;
+    const bits = view.getUint32(21, true);
+    return positiveDimensions(1 + (bits & 0x3fff), 1 + ((bits >>> 14) & 0x3fff));
+  }
+  return null;
+}
+
+/** BMP 与 ICO 内嵌 DIB 共用尺寸读取。ICO 的 DIB 高度包含 XOR + AND 两张掩码。 */
+function dibDimensions(
+  bytes: Uint8Array,
+  offset: number,
+  icoMaskIncluded: boolean
+): ImageDimensions | null {
+  const view = dataView(bytes);
+  const headerSize = view.getUint32(offset, true);
+  if (headerSize === 12) {
+    return positiveDimensions(view.getUint16(offset + 4, true), view.getUint16(offset + 6, true));
+  }
+  if (headerSize < 40) return null;
+  const width = view.getInt32(offset + 4, true);
+  const storedHeight = view.getInt32(offset + 8, true);
+  if (icoMaskIncluded && (storedHeight <= 0 || storedHeight % 2 !== 0)) return null;
+  const height = icoMaskIncluded ? storedHeight / 2 : Math.abs(storedHeight);
+  return positiveDimensions(width, height);
+}
+
+function bmpDimensions(bytes: Uint8Array): ImageDimensions | null {
+  if (!asciiAt(bytes, 0, "BM")) return null;
+  return dibDimensions(bytes, 14, false);
+}
+
+function icoDimensions(bytes: Uint8Array): ImageDimensions | null {
+  const view = dataView(bytes);
+  if (view.getUint16(0, true) !== 0 || view.getUint16(2, true) !== 1) return null;
+  const count = view.getUint16(4, true);
+  if (count === 0 || 6 + count * 16 > bytes.byteLength) return null;
+  let maxWidth = 0;
+  let maxHeight = 0;
+  for (let index = 0; index < count; index += 1) {
+    const entry = 6 + index * 16;
+    const directoryWidth = bytes[entry] || 256;
+    const directoryHeight = bytes[entry + 1] || 256;
+    const payloadSize = view.getUint32(entry + 8, true);
+    const payloadOffset = view.getUint32(entry + 12, true);
+    if (payloadSize === 0 || payloadOffset + payloadSize > bytes.byteLength) return null;
+    const payload = bytes.subarray(payloadOffset, payloadOffset + payloadSize);
+    // ICO 目录声明与真实 PNG/DIB 头都必须有界，避免伪造小目录藏入大位图。
+    const payloadDimensions = asciiAt(payload, 0, "\x89PNG")
+      ? pngDimensions(payload)
+      : dibDimensions(payload, 0, true);
+    if (payloadDimensions === null) return null;
+    maxWidth = Math.max(maxWidth, directoryWidth, payloadDimensions.width);
+    maxHeight = Math.max(maxHeight, directoryHeight, payloadDimensions.height);
+  }
+  return positiveDimensions(maxWidth, maxHeight);
+}
+
+/** 只扫描 SVG 根元素起始标签，不构建 XML DOM、不执行脚本或展开实体。 */
+function markupEnd(text: string, start: number, doctype: boolean): number {
+  let quote = "";
+  let subsetDepth = 0;
+  for (let i = start; i < text.length; i += 1) {
+    const char = text[i];
+    if (quote !== "") {
+      if (char === quote) quote = "";
+      continue;
+    }
+    if (char === '"' || char === "'") {
+      quote = char;
+      continue;
+    }
+    if (doctype && char === "[") subsetDepth += 1;
+    if (doctype && char === "]") subsetDepth = Math.max(0, subsetDepth - 1);
+    if (char === ">" && subsetDepth === 0) return i;
+  }
+  return -1;
+}
+
+function svgRootTag(text: string): string | null {
+  let offset = 0;
+  while (offset < text.length) {
+    const rest = text.slice(offset);
+    const leading = /^\s+/.exec(rest)?.[0].length ?? 0;
+    offset += leading;
+    if (text.startsWith("<?", offset)) {
+      const end = text.indexOf("?>", offset + 2);
+      if (end < 0) return null;
+      offset = end + 2;
+      continue;
+    }
+    if (text.startsWith("<!--", offset)) {
+      const end = text.indexOf("-->", offset + 4);
+      if (end < 0) return null;
+      offset = end + 3;
+      continue;
+    }
+    if (text.slice(offset, offset + 9).toUpperCase() === "<!DOCTYPE") {
+      const end = markupEnd(text, offset + 9, true);
+      if (end < 0) return null;
+      offset = end + 1;
+      continue;
+    }
+    if (text.startsWith("<svg", offset) && /^[\s/>]$/.test(text[offset + 4] ?? "")) {
+      const end = markupEnd(text, offset + 4, false);
+      return end < 0 ? null : text.slice(offset, end + 1);
+    }
+    return null;
+  }
+  return null;
+}
+
+/** null = 未指定/百分比（由 viewBox 或浏览器默认尺寸补足）；NaN = 无法安全解释。 */
+function svgLength(raw: string | undefined): number | null {
+  const value = raw?.trim() ?? "";
+  if (value === "" || value.endsWith("%")) return null;
+  const match = /^((?:\d+(?:\.\d*)?)|(?:\.\d+))(px|pt|pc|mm|cm|in|q)?$/i.exec(value);
+  if (match === null) return Number.NaN;
+  const amount = Number(match[1]);
+  const scales: Record<string, number> = {
+    px: 1,
+    pt: 96 / 72,
+    pc: 16,
+    mm: 96 / 25.4,
+    cm: 96 / 2.54,
+    in: 96,
+    q: 96 / 101.6,
+  };
+  return amount * (scales[(match[2] ?? "px").toLowerCase()] ?? Number.NaN);
+}
+
+function svgViewBox(raw: string | undefined): ImageDimensions | null {
+  if (raw === undefined) return null;
+  const values = raw
+    .trim()
+    .split(/[\s,]+/)
+    .filter(Boolean)
+    .map(Number);
+  if (values.length !== 4 || values.some((value) => !Number.isFinite(value))) return null;
+  return values[2] > 0 && values[3] > 0 ? { width: values[2], height: values[3] } : null;
+}
+
+function svgDimensions(bytes: Uint8Array): ImageDimensions | null {
+  const bomLE = bytes[0] === 0xff && bytes[1] === 0xfe;
+  const bomBE = bytes[0] === 0xfe && bytes[1] === 0xff;
+  const encoding = bomLE ? "utf-16le" : bomBE ? "utf-16be" : "utf-8";
+  const probe = bytes.subarray(0, Math.min(bytes.byteLength, SVG_METADATA_PROBE_BYTES));
+  const root = svgRootTag(new TextDecoder(encoding).decode(probe));
+  if (root === null) return null;
+  const attributes: Record<string, string> = {};
+  const pattern = /([A-Za-z_][\w:.-]*)\s*=\s*(?:"([^"]*)"|'([^']*)')/g;
+  for (let match = pattern.exec(root); match !== null; match = pattern.exec(root)) {
+    attributes[match[1]] = match[2] ?? match[3] ?? "";
+  }
+  const viewBox = svgViewBox(attributes.viewBox);
+  if (attributes.viewBox !== undefined && viewBox === null) return null;
+  const parsedWidth = svgLength(attributes.width);
+  const parsedHeight = svgLength(attributes.height);
+  if (
+    (typeof parsedWidth === "number" && !Number.isFinite(parsedWidth)) ||
+    (typeof parsedHeight === "number" && !Number.isFinite(parsedHeight))
+  )
+    return null;
+  if (parsedWidth === null && parsedHeight === null) {
+    return viewBox ?? { width: 300, height: 150 };
+  }
+  const width =
+    parsedWidth ??
+    (viewBox !== null && parsedHeight !== null
+      ? (parsedHeight * viewBox.width) / viewBox.height
+      : 300);
+  const height =
+    parsedHeight ??
+    (viewBox !== null && parsedWidth !== null
+      ? (parsedWidth * viewBox.height) / viewBox.width
+      : 150);
+  return positiveDimensions(Math.ceil(width), Math.ceil(height));
+}
+
+function probeImageDimensions(bytes: Uint8Array, mime: string): ImageDimensions | null {
+  try {
+    switch (mime) {
+      case "image/png":
+        return pngDimensions(bytes);
+      case "image/jpeg":
+      case "image/jpg":
+        return jpegDimensions(bytes);
+      case "image/gif":
+        return gifDimensions(bytes);
+      case "image/webp":
+        return webpDimensions(bytes);
+      case "image/bmp":
+        return bmpDimensions(bytes);
+      case "image/x-icon":
+      case "image/vnd.microsoft.icon":
+        return icoDimensions(bytes);
+      case "image/svg+xml":
+        return svgDimensions(bytes);
+      default:
+        return null;
+    }
+  } catch {
+    // 短头、越界偏移、畸形尺寸都走同一个明确拒绝，不回落到浏览器盲解码。
+    return null;
+  }
+}
+
+function imagePreviewError(code: "image_dimensions_unknown" | "image_pixel_budget"): ApiError {
+  return new ApiError(403, code, { error: code });
+}
+
+function assertImagePreviewBudget(bytes: Uint8Array, mime: string): void {
+  const dimensions = probeImageDimensions(bytes, mime);
+  if (dimensions === null) throw imagePreviewError("image_dimensions_unknown");
+  if (
+    dimensions.width > MAX_PREVIEW_IMAGE_DIMENSION ||
+    dimensions.height > MAX_PREVIEW_IMAGE_DIMENSION ||
+    dimensions.width * dimensions.height > MAX_PREVIEW_IMAGE_PIXELS
+  ) {
+    throw imagePreviewError("image_pixel_budget");
+  }
+}
+
+function previewTooLargeError(): ApiError {
+  return new ApiError(403, "too_large", { error: "too_large" });
+}
 
 /** 安全读取会话项目目录内的文件（/file）。越界 / 超限 / 不存在对外一律 403
  *  （后端探测面最小化，不可区分）；session_id 不在快照 → 404；网络异常 → status=null。
@@ -392,14 +884,21 @@ export type FilePayload =
 export async function fetchFile(
   sessionId: string,
   filePath: string,
-  onProgress?: (loaded: number, total: number | null) => void,
-  signal?: AbortSignal,
-  // R05（复审 P2）：DSH 会话按实例限定文件归属（非 DSH / 旧调用省略）
-  instanceId?: string,
-  windowIdentity?: string
+  options: {
+    onProgress?: (loaded: number, total: number | null) => void;
+    signal?: AbortSignal;
+    identity: SessionTargetIdentity;
+    instanceId?: string;
+    windowIdentity?: string;
+  }
 ): Promise<FilePayload> {
+  const { onProgress, signal, identity, instanceId, windowIdentity } = options;
   if (signal?.aborted) throw new DOMException("aborted", "AbortError");
   const q = new URLSearchParams({ session_id: sessionId, path: filePath });
+  // C13：点击时冻结的主机 + 完整会话身份随请求下发；后端在文件 I/O 前校验。
+  // 预览缺证时仍由只读端点返回明确的缺参原因，供卡片原地重新确认主机。
+  q.set("expected_host_id", identity.expectedHostId.trim());
+  q.set("agent_type", identity.agentType.trim());
   if (instanceId) q.set("instanceId", instanceId);
   if (windowIdentity) q.set("windowIdentity", windowIdentity);
   return fetchFilePayload(`/m/api/v1/file?${q}`, onProgress, signal);
@@ -425,8 +924,7 @@ async function fetchFilePayload(
   if (signal?.aborted) throw new DOMException("aborted", "AbortError");
   let r: Response;
   try {
-    // 无 signal 时保持旧调用形态（单参 fetch；既有契约测试逐参断言）
-    r = signal ? await fetch(url, { signal }) : await fetch(url);
+    r = await fetch(url, { signal, redirect: "error" });
   } catch (e) {
     if (signal?.aborted) throw e; // 主动中止：交给调用方按取消处理
     throw new ApiError(null, `MOBILE_NETWORK_FAIL:file: file 网络异常: ${String(e)}`);
@@ -443,29 +941,70 @@ async function fetchFilePayload(
     throw new ApiError(r.status, `file ${r.status}`, data);
   }
   const mime = r.headers.get("content-type")?.split(";")[0]?.trim() ?? "";
+  // TIFF 只承诺原始文件身份；没有解码能力时不创建 object URL 或伪装成文本。
+  if (mime === "image/tiff") return { kind: "unsupported", mime };
   if (mime.startsWith("image/")) {
-    // 下行进度：分块读 + 累计字节。total 取 content-length（axum/hyper 隐式写入，
-    // 隧道是否透传待真机确认——拿不到就传 null，不编百分比，见函数注释）
+    // 下行进度：分块读 + 累计字节。无论调用方是否订阅进度都走同一有界读取，
+    // 恰 20 MiB 放行，实际字节或声明长度超过一字节即拒绝，不创建 object URL。
     const total = Number(r.headers.get("content-length") ?? "") || null;
+    if (total !== null && total > MAX_PREVIEW_BYTES) {
+      try {
+        await r.body?.cancel();
+      } catch {
+        /* 已确定超限；取消失败不改变拒绝结果 */
+      }
+      throw previewTooLargeError();
+    }
     let loaded = 0;
     const chunks: Uint8Array[] = [];
-    if (r.body && onProgress) {
+    let blob: Blob;
+    let bytes: Uint8Array;
+    if (r.body) {
       const reader = r.body.getReader();
       for (;;) {
-        if (signal?.aborted) throw new DOMException("aborted", "AbortError");
+        // FilePreview（有进度订阅）保持主动取消；无进度旧调用仍让迟到响应落地，
+        // 由 useArtifactImages 按既有生命周期立即 revoke，不改变其资源契约。
+        if (onProgress !== undefined && signal?.aborted)
+          throw new DOMException("aborted", "AbortError");
         const { done, value } = await reader.read();
         if (done) break;
+        if (loaded + value.byteLength > MAX_PREVIEW_BYTES) {
+          try {
+            await reader.cancel();
+          } catch {
+            /* 已确定超限；取消失败不改变拒绝结果 */
+          }
+          throw previewTooLargeError();
+        }
         chunks.push(value);
         loaded += value.byteLength;
-        onProgress(loaded, total);
+        onProgress?.(loaded, total);
       }
+      bytes = new Uint8Array(loaded);
+      let offset = 0;
+      for (const chunk of chunks) {
+        bytes.set(chunk, offset);
+        offset += chunk.byteLength;
+      }
+      blob = new Blob([bytes as BlobPart], { type: r.headers.get("content-type") ?? "" });
+    } else {
+      blob = await r.blob();
+      if (blob.size > MAX_PREVIEW_BYTES) throw previewTooLargeError();
+      bytes = new Uint8Array(await blob.arrayBuffer());
     }
-    const blob = chunks.length
-      ? new Blob(chunks as BlobPart[], { type: r.headers.get("content-type") ?? "" })
-      : await r.blob();
+    if (onProgress !== undefined && signal?.aborted)
+      throw new DOMException("aborted", "AbortError");
+    // 仅解析有界压缩字节里的尺寸头；探不出可信尺寸或超过像素预算就明确拒绝，
+    // 绝不把 20 MiB 压缩炸弹直接交给 <img> 做无界完整解码。
+    assertImagePreviewBudget(bytes, mime);
     return { kind: "image", url: URL.createObjectURL(blob), mime };
   }
-  const j = (await r.json()) as { content: string; mime: string };
+  const j = (await r.json()) as { content: string; mime: string; size?: number };
+  if (
+    (j.size ?? 0) > MAX_PREVIEW_BYTES ||
+    (j.size === undefined && new TextEncoder().encode(j.content).byteLength > MAX_PREVIEW_BYTES)
+  )
+    throw previewTooLargeError();
   return { kind: "text", content: j.content, mime: j.mime };
 }
 
@@ -552,10 +1091,26 @@ export function connectEvents(
     }
     es = next;
     next.addEventListener("snapshot", (e) => {
-      if (!stopped && !degraded && es === next) dispatch(e, onSnapshot);
+      if (stopped || degraded || es !== next) return;
+      dispatch(e, (data: SessionsResponse) => {
+        // C04 / C-1：SSE 快照同样是权威 (hostId, agentType, sessionId) 来源——
+        // 登记供附件上传一类只拿得到 sessionId 的入口派生完整目标身份。
+        rememberSessionsSnapshotTargets(data);
+        onSnapshot(data);
+      });
     });
     next.addEventListener("transition", (e) => {
-      if (!stopped && !degraded && es === next) dispatch(e, onTransition);
+      if (stopped || degraded || es !== next) return;
+      // C04 / C-1：跃迁帧带 (hostId, agentType, sessionId)——先登记再转交回调，
+      // 让只拿得到 sessionId 的上传入口也能派生完整目标身份。
+      dispatch(e, (ev: TransitionEvent) => {
+        rememberSessionTool({
+          hostId: ev.hostId ?? null,
+          sessionId: ev.sessionId,
+          agentType: ev.agentType,
+        });
+        onTransition(ev);
+      });
     });
     next.onerror = () => {
       if (stopped || degraded || es !== next) return;
@@ -580,6 +1135,220 @@ export function connectEvents(
 }
 
 // ==== M7 Task 7：注入发送（W4 移动端发送 UI）====
+
+// ============================================================
+// C04 / R05：当前已确认的目标主机身份
+// ============================================================
+
+/** 最后一次由 `/host` 确认的稳定 hostId。
+ *
+ * 为什么放在模块级而不是穿透组件树：确认类写请求（session-send / queue-jump）
+ * 分散在多个组件里，而 hostId 只有一个来源（`/host` 响应）。这里做单点缓存，
+ * 由 `rememberConfirmedHostId` 在每次成功读取 `/host` 后写入；写请求自动带上。
+ *
+ * 语义边界：**它不是授权**——只是让后端能判断「这条确认属于哪台主机」。
+ * 生产写入口在动作建立时**冻结**并显式传值；调用方漏传时才回退本缓存。
+ * 为空时请求不带 `expectedHostId`，后端对缺失/空值一律 409 fail-closed
+ * （旧客户端兼容例外已在 C04 取消）。
+ */
+let confirmedHostId = "";
+
+/** 目标身份变更版本号（已确认主机或会话工具登记实际变化时 +1；供 hook 订阅）。 */
+let identityRevision = 0;
+
+/** 目标身份变更的订阅者（身份晚到时让尚未建立读面的 hook 补一次解析机会）。 */
+const identityListeners = new Set<() => void>();
+
+function notifyIdentityChanged(): void {
+  identityRevision += 1;
+  for (const listener of identityListeners) listener();
+}
+
+/**
+ * 订阅「目标身份」变化（C04：主机确认或会话工具登记可能晚于详情挂载）。
+ *
+ * 只在实际变化（含清空）时回调；订阅方**不得**据此重新瞄准已冻结的目标——
+ * 它的用途只有一个：身份此前不可得、读面尚未建立时补一次解析机会。
+ */
+export function subscribeIdentityRevision(listener: () => void): () => void {
+  identityListeners.add(listener);
+  return () => {
+    identityListeners.delete(listener);
+  };
+}
+
+/** 目标身份版本号快照（`useSyncExternalStore` 的 getSnapshot）。 */
+export function currentIdentityRevision(): number {
+  return identityRevision;
+}
+
+/** 记录当前已确认的 hostId（由 `/host` 读取方调用）。 */
+export function rememberConfirmedHostId(hostId: string | null | undefined): void {
+  const next = typeof hostId === "string" ? hostId.trim() : "";
+  if (next === confirmedHostId) return;
+  confirmedHostId = next;
+  // C-7：主机身份被清空/切换时，平台能力缓存随之失效——不能拿上一台主机的
+  // 平台判定本台是否支持新建会话。
+  if (confirmedHostPlatform?.hostId !== next) confirmedHostPlatform = null;
+  notifyIdentityChanged();
+}
+
+/** 读取当前已确认的 hostId（空串 = 尚未确认）。 */
+export function currentConfirmedHostId(): string {
+  return confirmedHostId;
+}
+
+/**
+ * C04 / C-1：一条请求要绑定的**完整目标身份**——已确认主机 + 会话所属工具。
+ *
+ * 为什么必须成对：`sessionId` 只在工具内唯一、`agentType` 与 `hostId` 共同限定
+ * 后端该读/写哪一份同名对象。只带 `session_id` 的请求在「同地址换主机」时会被
+ * 落到另一台主机的同名会话上（C-1 缺陷本体）。
+ */
+export interface SessionTargetIdentity {
+  /** 会话所属工具（wire `agent_type`） */
+  agentType: string;
+  /** 动作建立/页面打开时冻结的已确认 hostId */
+  expectedHostId: string;
+}
+
+/**
+ * 目标身份不可确认时的**可识别客户端错误**（`reasonCode` 即机器码）。
+ *
+ * 语义：fail-closed——主机或工具身份任一未知，调用方**不得**发只有 `session_id`
+ * 的请求（旧客户端兼容例外已在 C04 取消）。调用方据 `reasonCode` 分诊展示原因。
+ */
+export class HostNotConfirmedError extends ApiError {
+  readonly reasonCode: HostNotConfirmedReason;
+  constructor(reasonCode: HostNotConfirmedReason, detail: string) {
+    super(null, `${reasonCode}: ${detail}`, { error: reasonCode });
+    this.name = "HostNotConfirmedError";
+    this.reasonCode = reasonCode;
+  }
+}
+
+/** 身份不可确认的原因码（`host_required` = 主机未知；`agent_type_required` = 工具未知）。 */
+export type HostNotConfirmedReason = "host_required" | "agent_type_required";
+
+/**
+ * 会话工具登记表：`(hostId, sessionId) → agentType`。
+ *
+ * 为什么需要：`uploadAttachment` 一类入口只拿得到 `sessionId`（调用方本来就知道
+ * `agentType`，但现有调用面尚未传第五参）。快照/读取回执天然携带权威的
+ * `(hostId, agentType)`，这里做单点登记供缺省身份派生；**按 hostId 分键**——
+ * 同 `sessionId` 在两台主机上可能是不同工具，绝不能跨主机复用。
+ */
+const rememberedSessionTools = new Map<string, string>();
+
+function sessionToolKey(hostId: string, sessionId: string): string {
+  return `${hostId}\u0000${sessionId}`;
+}
+
+/** 登记一条会话工具身份（快照/读取回执的消费点调用；任一字段空则忽略）。 */
+export function rememberSessionTool(input: {
+  hostId?: string | null;
+  sessionId?: string | null;
+  agentType?: string | null;
+}): void {
+  const hostId = typeof input.hostId === "string" ? input.hostId.trim() : "";
+  const sessionId = typeof input.sessionId === "string" ? input.sessionId.trim() : "";
+  const agentType = typeof input.agentType === "string" ? input.agentType.trim() : "";
+  if (hostId === "" || sessionId === "" || agentType === "") return;
+  const key = sessionToolKey(hostId, sessionId);
+  // 同一主机的同名跨工具会话无法靠 SID 唯一定位，必须由页面显式传入工具。
+  const prior = rememberedSessionTools.get(key);
+  if (prior === agentType || prior === "") return;
+  rememberedSessionTools.set(key, prior === undefined ? agentType : "");
+  notifyIdentityChanged();
+}
+
+/**
+ * 只读查询：某主机下该会话登记的工具（未登记 → `undefined`）。
+ *
+ * 写入口（发送/插队/撤回）在调用方没直接拿到 `agentType` 时据此补齐目标工具；
+ * **不抛错**——身份缺失的最终裁决在后端（400 `tool_required`），这里只做尽力补齐，
+ * 避免把「未登记」误报成前端阻塞。
+ */
+export function rememberedAgentTypeFor(hostId: string, sessionId: string): string | undefined {
+  const hid = hostId.trim();
+  const sid = sessionId.trim();
+  if (hid === "" || sid === "") return undefined;
+  return rememberedSessionTools.get(sessionToolKey(hid, sid)) || undefined;
+}
+
+/** 测试隔离：清空会话工具登记（与 hostId 缓存同生命周期）。 */
+export function resetRememberedSessionToolsForTests(): void {
+  rememberedSessionTools.clear();
+}
+
+/** `/sessions` 快照登记：载荷宿主身份 + 每条会话的 `(id, agentType)`。 */
+function rememberSessionsSnapshotTargets(payload: unknown): void {
+  if (payload === null || typeof payload !== "object") return;
+  const record = payload as { hostId?: unknown; sessions?: unknown };
+  const hostId = typeof record.hostId === "string" ? record.hostId : "";
+  if (hostId.trim() === "" || !Array.isArray(record.sessions)) return;
+  for (const entry of record.sessions) {
+    if (entry === null || typeof entry !== "object") continue;
+    const session = entry as { id?: unknown; agentType?: unknown };
+    if (typeof session.id !== "string" || typeof session.agentType !== "string") continue;
+    rememberSessionTool({ hostId, sessionId: session.id, agentType: session.agentType });
+  }
+}
+
+/**
+ * 解析**一次请求**的目标身份（C04 / C-1）。
+ *
+ * - 显式传入 → 以传入为准（调用方在动作建立/页面打开时冻结）；字段不合法即抛
+ *   [`HostNotConfirmedError`]，**不**与当前缓存混合拼出一个「半新半旧」目标；
+ * - 未传入 → `currentConfirmedHostId()` + 会话工具登记派生（`fixedAgentType`
+ *   用于端点域已固定的场景，如 codex 线程端点恒为 codex）；
+ * - 任一未知 → 抛 [`HostNotConfirmedError`]，绝不发裸 `session_id` 请求。
+ */
+export function resolveSessionTargetIdentity(
+  identity: SessionTargetIdentity | undefined,
+  sessionId: string,
+  options: { fixedAgentType?: string } = {}
+): SessionTargetIdentity {
+  if (identity !== undefined) {
+    const expectedHostId =
+      typeof identity.expectedHostId === "string" ? identity.expectedHostId.trim() : "";
+    const agentType = typeof identity.agentType === "string" ? identity.agentType.trim() : "";
+    if (expectedHostId === "") {
+      throw new HostNotConfirmedError("host_required", "显式目标缺少已确认主机，拒绝发送");
+    }
+    if (agentType === "") {
+      throw new HostNotConfirmedError("agent_type_required", "显式目标缺少会话工具，拒绝发送");
+    }
+    return { agentType, expectedHostId };
+  }
+  const expectedHostId = currentConfirmedHostId();
+  if (expectedHostId === "") {
+    throw new HostNotConfirmedError("host_required", "尚未确认主机身份，拒绝发送无主机目标的请求");
+  }
+  const fixedAgentType =
+    typeof options.fixedAgentType === "string" ? options.fixedAgentType.trim() : "";
+  const agentType =
+    fixedAgentType !== ""
+      ? fixedAgentType
+      : (rememberedSessionTools.get(sessionToolKey(expectedHostId, sessionId)) ?? "");
+  if (agentType === "") {
+    throw new HostNotConfirmedError(
+      "agent_type_required",
+      `会话 ${sessionId} 的工具身份未登记，拒绝发送无工具目标的请求`
+    );
+  }
+  return { agentType, expectedHostId };
+}
+
+/** 测试隔离：清空缓存，避免用例间串味（hostId + 会话工具登记一并清）。 */
+export function resetConfirmedHostIdForTests(): void {
+  confirmedHostId = "";
+  // C-7：平台能力缓存与主机身份同源——测试隔离时一并清空，避免用例间串味。
+  confirmedHostPlatform = null;
+  resetRememberedSessionToolsForTests();
+  // 无条件通知：登记表可能变过（身份派生结果随之变化），订阅方需要重算一次。
+  notifyIdentityChanged();
+}
 
 /** 输入区可用性矩阵（GET /session-send-info 载荷，与 Rust `session_send_info`
  *  的 JSON 逐字段对应，勿漂移）：injectable=false 时 reasonCode/reason 携带不可
@@ -648,11 +1417,13 @@ export async function fetchSendInfo(
   sessionId: string,
   // R05（复审残留）：DSH 会话按实例限定 send-info 归属（非 DSH / 旧调用省略）
   instanceId?: string,
-  windowIdentity?: string
+  windowIdentity?: string,
+  agentType?: string
 ): Promise<SendInfo | null> {
   const q = new URLSearchParams({ session_id: sessionId });
   if (instanceId) q.set("instanceId", instanceId);
   if (windowIdentity) q.set("windowIdentity", windowIdentity);
+  if (agentType) q.set("agentType", agentType);
   let r: Response;
   try {
     r = await fetch(`/m/api/v1/session-send-info?${q}`);
@@ -825,8 +1596,21 @@ export async function fetchDshAction(
 }
 
 export type SendResult =
-  | { status: "delivered" }
-  | { status: "submitted" }
+  | {
+      status: "delivered";
+      /** 第八轮复审 Important 1：已送达但终端控制台复位失败的独立警告。
+       *  **终态仍是已送达**——不出现「可重试」提示，仅提示人工核对终端。 */
+      releaseWarning?: string;
+    }
+  | {
+      status: "submitted";
+      /** 已写入但终端控制台复位失败的独立警告（中性终态不变） */
+      releaseWarning?: string;
+      confirmFloorTs?: number | null;
+      /** 本次实际注入体（含/不含签名由开关决定）；前端只做全等 */
+      confirmBody?: string;
+      confirmSignatureEnabled?: boolean;
+    }
   | { status: "queued"; itemId: number; position: number }
   /** **普通队列投递结果未知**（Task 7a，HTTP 200 非失败）：本次派发已尝试但队列项
    *  未落结算/状态读取失败。`itemId` 是服务端持久队列条目身份（正整数），调用方
@@ -834,6 +1618,12 @@ export type SendResult =
    *  **绝不自动重发**。跨刷新权威恢复见 `QueueItemView.deliveryState`。 */
   | { status: "unknown"; itemId: number; error: string }
   | { status: "failed"; error: string }
+  /** **R01 修复轮 1**：本次未发送，行已被服务端**保留**（held / reserved 语义）。
+   *  `reason` 是稳定原因码（`reserve_persist_failed` / `stop_unconfirmed` /
+   *  `dispatch_reserved` …）。与 `failed` 的区别：失败行已退出队列、可原样重发；
+   * 本态行仍在队列且**不可自动重试**，前端须按码映射行状态（见
+   *  `localStateForUnavailable`），绝不能乐观造一条 pending 行。 */
+  | { status: "unavailable"; itemId: number; position: number; reason: string }
   /** **兼容无头回执**：`receipt` 是后端归一产物原样透出；与终端四态分列
    *  （无头回合没有「入队」概念——每回合 spawn）。`actionId` 只在 Codex APP
    *  兼容分支出现（请求里传的那个原样回显）。 */
@@ -874,29 +1664,25 @@ export type SendResult =
  *  本条先发送」——后端为**本 action** 建绑定授权（消费即失效，不穿透 pending）。
  *  **缺省不带该键**；授权失效重放会得 NotSent(`grant_consumed`)——前端引导重选
  *  而非原样重放。
- *  agentType（Task 7a，可选）：本次发送所属的**实际操作工具**（取自用户选中卡片）——
- *  同一 SID 跨工具撞名时后端据此精确消歧；缺省时后端只在 SID 唯一工具下兼容，
- *  多工具返回 409 `SESSION_AGENT_TYPE_REQUIRED`（不静默选首个）。
- *  **缺省不带该键**（旧调用方请求体零漂移）；空值/缺失一律省略——调用方只透传
- *  选中卡片自带的工具标识，不猜测、不替换成默认工具（未知标识由后端判定）。
- *  有独立绑定/账本的分支（DSH 实例、Codex Desktop IPC 等）不传该键，请求体保持
- *  原样。 */
+ *  所有通道都传发起时冻结的主机和工具，DSH 还传实例与重试作用域。 */
 export async function sessionSend(
   sessionId: string,
   text: string,
-  queueOnly?: boolean,
-  actionId?: string,
-  bypassPausedQueue?: boolean,
-  instanceId?: string,
-  signal?: AbortSignal,
-  dshRetryScope?: string,
-  agentType?: string
+  options: SessionTargetIdentity & {
+    queueOnly?: boolean;
+    actionId?: string;
+    bypassPausedQueue?: boolean;
+    instanceId?: string;
+    signal?: AbortSignal;
+    dshRetryScope?: string;
+  }
 ): Promise<SendResult> {
-  // Task 7a：工具限定只接受非空标识（trim 后为空 = 无可信工具，不上行、不伪造）
-  const sendAgentType = agentType?.trim();
+  const { queueOnly, actionId, bypassPausedQueue, instanceId, signal, dshRetryScope } = options;
+  const target = resolveSessionTargetIdentity(options, sessionId);
   let r: Response;
   try {
-    r = await fetch("/m/api/v1/session-send", {
+    r = await fetch("/m/api/v1/session-send/guarded", {
+      redirect: "error",
       method: "POST",
       ...(signal ? { signal } : {}),
       headers: {
@@ -909,8 +1695,8 @@ export async function sessionSend(
         ...(queueOnly ? { queueOnly: true } : {}),
         ...(actionId !== undefined ? { actionId } : {}),
         ...(bypassPausedQueue ? { bypassPausedQueue: true } : {}),
-        ...(instanceId !== undefined ? { instanceId } : {}),
-        ...(sendAgentType ? { agentType: sendAgentType } : {}),
+        ...target,
+        instanceId,
       }),
     });
   } catch (e) {
@@ -933,14 +1719,20 @@ export async function sessionSend(
   return (await r.json()) as SendResult;
 }
 
+function attachmentTooLargeError(): ApiError {
+  // 预检与服务器 413 共用同一份双语用户文案；机器码只留在结构化 data 中。
+  return new ApiError(413, i18n.t("mobile.composer.attachmentTooLarge"), {
+    error: "too_large",
+  });
+}
+
 /** 上传附件（2026-09-20）：原始字节 POST 到 /session-attachment——服务端落盘到
  *  **用户项目目录** .tuvis-attachments/<会话>/，返回绝对路径供消息内联标记
  *  （<image|file path>，文件池既有约定）引用。
  *  **上行走 XHR 而非 fetch（Task 10 §C5）**：fetch 规范不暴露上传进度事件
  *  （2026-10-07 全仓核查原零 XMLHttpRequest），大文件在 1–2 Mbps 受限通道上
  *  动辄数分钟，零进度不可接受。`xhr.upload.onprogress` 必须**先于 send() 注册**
- *  （顺序错收不到任何事件）。onProgress 是**第 4 参**——第 3 参是既有 signal
- *  （插错位会被当成 signal，编译期不一定报错、运行时静默失效）。
+ *  （顺序错收不到任何事件）。进度与取消信号通过命名参数传入。
  *  signal 语义保留：已中止 → 不发请求直接拒绝；中止事件 → xhr.abort()。
  *  原生路由（P2-1）：响应额外带 `objectId`——上传签发的不透明上传对象身份，
  *  发送时作为 `attachmentPaths` 逐项提交，后端按对象校验并原子消费；`path`/`size`
@@ -964,20 +1756,33 @@ export interface AttachmentUploadReceipt {
 export async function uploadAttachment(
   sessionId: string,
   file: File,
-  signal?: AbortSignal,
-  onProgress?: (loaded: number, total: number) => void,
-  context?:
-    | { route: "opencode_native"; bindingToken: string; windowIdentity?: string }
-    | { route: "legacy" }
-    | { instanceId: string; route?: never }
+  options: {
+    signal?: AbortSignal;
+    onProgress?: (loaded: number, total: number) => void;
+    identity: SessionTargetIdentity;
+    context?:
+      | { route: "opencode_native"; bindingToken: string; windowIdentity?: string }
+      | { route: "legacy" }
+      | { instanceId: string; route?: never };
+  }
 ): Promise<AttachmentUploadReceipt | null> {
+  const { signal, onProgress, identity, context } = options;
   if (signal?.aborted) {
     throw new ApiError(
       null,
       `MOBILE_NETWORK_FAIL:session-attachment: session-attachment 网络异常: AbortError（上传已取消）`
     );
   }
-  const q = new URLSearchParams({ session_id: sessionId, name: file.name });
+  // 与后端共享同一原始文件字节边界：恰上限放行，超过一字节即拒绝且零请求。
+  if (file.size > MAX_ATTACHMENT_BYTES) throw attachmentTooLargeError();
+  // C04 / C-1：目标身份在发请求前解析；未知即拒绝，不发裸 session_id 请求。
+  const target = resolveSessionTargetIdentity(identity, sessionId);
+  const q = new URLSearchParams({
+    session_id: sessionId,
+    name: file.name,
+    agent_type: target.agentType,
+    expected_host_id: target.expectedHostId,
+  });
   if (context?.route) q.set("interaction_route", context.route);
   if (context && "instanceId" in context) q.set("instanceId", context.instanceId);
   // 逐窗上下文只属于原生路由：仅非空时上行（macOS 默认服务/旧调用不带该键，请求形态零漂移）
@@ -1001,6 +1806,7 @@ export async function uploadAttachment(
     };
     xhr.onload = () => {
       finish();
+      if (xhr.status === 413) return reject(attachmentTooLargeError());
       if (xhr.status >= 200 && xhr.status < 300) {
         try {
           resolve(JSON.parse(xhr.responseText) as AttachmentUploadReceipt);
@@ -1049,16 +1855,23 @@ export async function uploadAttachment(
 
 /** 排队条目视图（GET /session-queue 的 items 元素，camelCase 契约）：position =
  *  1 起队位；content 为入队时 compose 完成的最终注入文本（含设备名前缀）。
- *  `deliveryState`（Task 7a）曾是后端逐行持久状态：`ready` = 可派发/可操作；
- *  `unknown` = 该条投递结果未知（持久队列/仲裁读取失败也 fail-closed 为
- *  unknown）。后端为避免裸 SID 泄露已撤回该字段；客户端只在**显式**拿到它时采信，
- *  缺失/非法值不得猜 ready（旧 CLI 契约由 UI 层按 D8 裁决单独处理）。
- *  注意：GET 当前按裸 SID 返回多设备队列，原设备授权/一致快照仍待后端修复。 */
+ *  F03 repair⑤：state = pending（可自动派发）/ held（硬门保留，等待用户显式处理）；
+ *  held 行带 reason（稳定原因码），仍保留立即发送/撤回/编辑入口。
+ *  R01（第二轮 review 修复）：新增两态——
+ *  - `reserved`：派发占位中（正文写入前的持久占位）。可能是另一次派发正在进行，
+ *    或上次派发在落账前崩溃——**普通 jump 由后端让位**，用户可撤回/编辑；
+ *  - `unknown`：正文可能已写入但状态落账失败（`recovery_reason`）。**必须先人工
+ *    核对终端**；普通 jump 由后端拒绝，只允许撤回/编辑后新建（重复发送 = 双发）。 */
 export interface QueueItemView {
   id: number;
   content: string;
   enqueuedAt: number;
   position: number;
+  /** 缺省按 pending 兼容旧载荷 */
+  state?: "pending" | "held" | "reserved" | "unknown";
+  /** 非 pending 行有值（后端原因码：held_reason / recovery_reason /
+   *  reserved 合成的 `dispatch_reserved`） */
+  reason?: string | null;
   deliveryState?: "ready" | "unknown";
 }
 
@@ -1069,15 +1882,20 @@ export function isPositiveQueueItemId(value: unknown): value is number {
   return typeof value === "number" && Number.isSafeInteger(value) && value > 0;
 }
 
-/** 拉取该会话待发队列（FIFO，W4 排队指示/轮询刷新的数据源）。非 2xx → 抛 ApiError。
- *  Task 7a：GET 响应逐项校验——主键必须是正安全整数；`deliveryState` 只接受
- *  `"ready"`/`"unknown"`，缺失或非法值**不进入客户端语义**（调用方按工具契约
- *  保守处理，绝不把非法状态猜成 ready）。 */
-export async function fetchQueue(sessionId: string): Promise<QueueItemView[]> {
-  const q = new URLSearchParams({ session_id: sessionId });
+/** 拉取该会话待发队列（FIFO，W4 排队指示/轮询刷新的数据源）。非 2xx → 抛 ApiError */
+export async function fetchQueue(
+  sessionId: string,
+  identity?: { expectedHostId: string; agentType: string }
+): Promise<QueueItemView[]> {
+  const target = resolveSessionTargetIdentity(identity, sessionId);
+  const q = new URLSearchParams({
+    session_id: sessionId,
+    expected_host_id: target.expectedHostId,
+    agent_type: target.agentType,
+  });
   let r: Response;
   try {
-    r = await fetch(`/m/api/v1/session-queue?${q}`);
+    r = await fetch(`/m/api/v1/session-queue/guarded?${q}`, { redirect: "error" });
   } catch (e) {
     throw new ApiError(
       null,
@@ -1085,7 +1903,8 @@ export async function fetchQueue(sessionId: string): Promise<QueueItemView[]> {
     );
   }
   if (!r.ok) throw new ApiError(r.status, `session-queue ${r.status}`);
-  const j = (await r.json()) as { items?: QueueItemView[] };
+  const j = (await r.json()) as { items?: QueueItemView[]; hostId?: string };
+  if (j.hostId !== target.expectedHostId) throw new ApiError(409, "host_changed");
   const items = Array.isArray(j.items) ? j.items : [];
   return items
     .filter(
@@ -1096,6 +1915,8 @@ export async function fetchQueue(sessionId: string): Promise<QueueItemView[]> {
     )
     .map((item) => ({
       id: item.id,
+      state: item.state,
+      reason: item.reason,
       content: typeof item.content === "string" ? item.content : "",
       enqueuedAt: typeof item.enqueuedAt === "number" ? item.enqueuedAt : 0,
       position: typeof item.position === "number" ? item.position : 0,
@@ -1105,35 +1926,76 @@ export async function fetchQueue(sessionId: string): Promise<QueueItemView[]> {
     }));
 }
 
-/** 插队直发（裁决 12）：按 itemId 点名该会话 pending 中的一条即刻注入。
- *  回执六态精确映射（F7④ + D7/T3 + Task 7a 与后端契约对齐）：Sent → delivered；
- *  Failed(e) → failed{error}（注入失败行已退出 pending，可重发）；submitted →
- *  submitted（防御性契约对齐：Submitted 仅直发分诊产出，插队以占用排空定论、
- *  后端本臂实际不可达——前端按非 delivered 走对账收敛即可）；Deferred | Suspended →
- *  queued{itemId,position}（行保持 pending，语义即排队）；守卫忙（该会话
- *  in-flight 投递占用）→ queued{itemId,position}（F1 新语义：旧忙时回 failed
- *  逼客户端重试，现改 queued 让位给进行中的投递）；派发已尝试但队列项未落结算 /
- *  状态读取失败 / 条目已不在持久队列 → unknown{itemId,error}（**绝不回 queued
- *  恢复操作，也绝不自动重发**）。非 2xx（404 not_found 条目已不在队）→ 抛 ApiError */
+/** 插队直发（裁决 12）：按 itemId 点名该会话**仍在队列**（pending/held）的一条即刻
+ *  注入；显式重试 held 行由后端先清 held 再走原硬门。
+ *  回执精确映射（F7④ + D7/T3 + F03）：Sent → delivered；Failed(e) → failed{error}
+ *  （注入失败行已退出队列，可重发）；submitted → submitted（防御性契约对齐）；
+ *  Deferred | Suspended → queued{itemId,position}（行保持队列语义）；守卫忙 →
+ *  queued{itemId,position}（F1 新语义：旧忙时回 failed 逼客户端重试，现改 queued
+ *  让位给进行中的投递）。
+ *  **F03 unavailable**：运行中无已验证 steer / 无停止判据 / 未确认打断 / Esc 失败 /
+ *  等停超时 / 停后快照不健康 / 目标变化 → 正文**未注入**、行 held 保留、
+ *  `{status:"unavailable", itemId, position, reason}`；这是「不可用/未执行」，
+ *  **不是 failed 可重试**、也不是 delivered（前端保留队列行并显示原因，不自动重试）。
+ *  `interruptConfirmed`（F03 repair③）：运行中插队只有用户在打断确认框点确认后
+ *  才传 true；缺省 false。后端只在 `is_running` 时要求 true（状态漂移时零按键 Held）。
+ *  非 2xx（404 not_found 条目已不在队）→ 抛 ApiError */
 export type QueueJumpResult =
-  | { status: "delivered" }
-  | { status: "submitted" }
+  | {
+      status: "delivered";
+      /** 已送达但终端控制台复位失败的独立警告（终态仍为 delivered，不可重发） */
+      releaseWarning?: string;
+    }
+  | {
+      status: "submitted";
+      releaseWarning?: string;
+      confirmFloorTs?: number | null;
+      /** 本次实际注入体（含/不含签名由开关决定）；前端只做全等 */
+      confirmBody?: string;
+      confirmSignatureEnabled?: boolean;
+    }
   | { status: "queued"; itemId: number; position: number }
-  /** 点名插队结果未知（Task 7a）：条目可能已被消费/投递，也可能仍在持久队列。
-   *  只按 `itemId` 落「待核对」行，**不得**回 queued 恢复操作、也不得当成
-   *  delivered/gone；后续以 GET /session-queue 的逐行 `deliveryState` 收敛。 */
   | { status: "unknown"; itemId: number; error: string }
-  | { status: "failed"; error: string };
+  | { status: "unavailable"; itemId: number; position: number; reason: string }
+  | {
+      status: "failed";
+      error: string;
+      /** 最后已写阶段（draft = 草稿已写 / enqueued = Tab 已入队 /
+       *  final_key = 最终键已写；null = 零写入）——独立于 error 文案。 */
+      writtenStage?: string | null;
+      /** 已写入但终端控制台复位失败的独立警告（与阶段同时出现） */
+      releaseWarning?: string | null;
+    };
 
-export async function queueJump(sessionId: string, itemId: number): Promise<QueueJumpResult> {
-  // Task 7a：所有队列 POST 入口共同验证条目身份；非法 id 零请求拒绝
+export async function queueJump(
+  sessionId: string,
+  itemId: number,
+  interruptConfirmed = false,
+  // C04 / R05：动作建立时冻结的目标主机；缺省时退回当前确认缓存（测试/旧调用面）。
+  expectedHostId?: string,
+  // **C04 / C-6**：目标工具（缺省 → 后端 400 tool_required；绝不跨工具点名）。
+  agentType?: string
+): Promise<QueueJumpResult> {
+  const frozenAgentType =
+    agentType !== undefined && agentType.trim() !== ""
+      ? agentType.trim()
+      : rememberedAgentTypeFor(expectedHostId ?? currentConfirmedHostId(), sessionId);
   if (!isPositiveQueueItemId(itemId)) throw new ApiError(400, "invalid_item_id");
   let r: Response;
   try {
-    r = await fetch("/m/api/v1/session-queue/jump", {
+    r = await fetch("/m/api/v1/session-queue/jump/guarded", {
+      redirect: "error",
       method: "POST",
       headers: { "content-type": "application/json" },
-      body: JSON.stringify({ sessionId, itemId }),
+      body: JSON.stringify({
+        sessionId,
+        itemId,
+        interruptConfirmed,
+        ...((expectedHostId ?? currentConfirmedHostId())
+          ? { expectedHostId: expectedHostId ?? currentConfirmedHostId() }
+          : {}),
+        ...(frozenAgentType !== undefined ? { agentType: frozenAgentType } : {}),
+      }),
     });
   } catch (e) {
     throw new ApiError(
@@ -1151,16 +2013,32 @@ export async function queueJump(sessionId: string, itemId: number): Promise<Queu
  *  → 404 not_found → 抛 ApiError（调用方按「已不在队列」收敛，不作失败提示） */
 export async function queueRetract(
   sessionId: string,
-  itemId: number
+  itemId: number,
+  // C04 / R05：动作建立时冻结的目标主机；缺省时退回当前确认缓存（测试/旧调用面）。
+  expectedHostId?: string,
+  // **C04 / C-6**：目标工具（缺省 → 后端 400 tool_required；绝不跨工具撤回）。
+  agentType?: string
 ): Promise<{ ok: true } | { status: "failed"; error: string }> {
   // Task 7a：所有队列 POST 入口共同验证条目身份；非法 id 零请求拒绝
   if (!isPositiveQueueItemId(itemId)) throw new ApiError(400, "invalid_item_id");
+  const frozenAgentType =
+    agentType !== undefined && agentType.trim() !== ""
+      ? agentType.trim()
+      : rememberedAgentTypeFor(expectedHostId ?? currentConfirmedHostId(), sessionId);
   let r: Response;
   try {
-    r = await fetch("/m/api/v1/session-queue/retract", {
+    r = await fetch("/m/api/v1/session-queue/retract/guarded", {
+      redirect: "error",
       method: "POST",
       headers: { "content-type": "application/json" },
-      body: JSON.stringify({ sessionId, itemId }),
+      body: JSON.stringify({
+        sessionId,
+        itemId,
+        ...((expectedHostId ?? currentConfirmedHostId())
+          ? { expectedHostId: expectedHostId ?? currentConfirmedHostId() }
+          : {}),
+        ...(frozenAgentType !== undefined ? { agentType: frozenAgentType } : {}),
+      }),
     });
   } catch (e) {
     throw new ApiError(
@@ -1184,7 +2062,10 @@ export async function queueRetract(
  *  旧分支（非 Waiting / 无映射 / 未命中）不给该键 → optional */
 export interface ApproveOptionsView {
   available: boolean;
-  options: { id: string; label: string }[];
+  /** 缺省兼容旧后端；false 表示可查看但不能远程审批。 */
+  writeSupported?: boolean;
+  dialogToken?: string | null;
+  options: { id: string; label: string; selectable?: boolean }[];
   verifiedWith: string;
   currentVersion: string | null;
   drift: boolean;
@@ -1213,6 +2094,11 @@ export interface ApproveOptionsView {
    *  「告诉 Claude 要改什么」入口，点击走 /session-plan-feedback 的 start 动作
    *  （选中该选项进入反馈编辑态），而非直发按键。 */
   feedbackOption?: string | null;
+  /** **计划反馈能力位**（Important 9）：计划反馈要「先发反馈键退出审批框、再走
+   *  /session-plan-feedback 打字」两步，而该端点 macOS 恒 409 `terminal_input_required`。
+   *  显式 false（macOS 计划框）→ 反馈入口**点击前**直接呈现「请在终端操作」，
+   *  绝不出键；缺省/true（旧后端 / Windows 计划框）→ 维持既有入口行为。 */
+  planFeedbackSupported?: boolean;
 }
 
 /** 拉取审批选项卡数据源（红卡挂载时一次）。非 2xx → 抛 ApiError（调用方静默
@@ -1241,13 +2127,25 @@ export type ApproveResult = { status: "key_sent" } | { status: "failed"; error: 
  *  409 {error:"not_waiting"} | 404 {error:"no_mapping"|"no_session"} → 非 2xx 抛
  *  ApiError（错误码解析进 data.error，调用方分診中文文案——not_waiting 已不在
  *  等待、no_mapping 降级走普通发送） */
-export async function sessionApprove(sessionId: string, optionId: string): Promise<ApproveResult> {
+export async function sessionApprove(
+  sessionId: string,
+  optionId: string,
+  dialogToken?: string | null,
+  identity?: SessionTargetIdentity
+): Promise<ApproveResult> {
+  const target = resolveSessionTargetIdentity(identity, sessionId);
   let r: Response;
   try {
     r = await fetch("/m/api/v1/session-approve", {
       method: "POST",
+      redirect: "error",
       headers: { "content-type": "application/json" },
-      body: JSON.stringify({ sessionId, optionId }),
+      body: JSON.stringify({
+        ...target,
+        sessionId,
+        optionId,
+        ...(dialogToken ? { dialogToken } : {}),
+      }),
     });
   } catch (e) {
     throw new ApiError(
@@ -1288,14 +2186,17 @@ export type PlanFeedbackResult =
 export async function sessionPlanFeedback(
   sessionId: string,
   action: PlanFeedbackAction,
-  opts: { text?: string; submit?: boolean } = {}
+  opts: { text?: string; submit?: boolean } = {},
+  identity?: SessionTargetIdentity
 ): Promise<PlanFeedbackResult> {
+  const target = resolveSessionTargetIdentity(identity, sessionId);
   let r: Response;
   try {
     r = await fetch("/m/api/v1/session-plan-feedback", {
       method: "POST",
+      redirect: "error",
       headers: { "content-type": "application/json" },
-      body: JSON.stringify({ sessionId, action, text: opts.text, submit: opts.submit }),
+      body: JSON.stringify({ ...target, sessionId, action, text: opts.text, submit: opts.submit }),
     });
   } catch (e) {
     throw new ApiError(
@@ -1343,6 +2244,14 @@ export interface QuestionView {
  *  （"mark"=hook 标记〔通道 A〕/"scan"=会话消息兜底〔通道 B〕） */
 export interface QuestionInfoView {
   available: boolean;
+  toolId?: string;
+  tool_id?: string;
+  questionId?: string;
+  questionnaireAnchor?: string;
+  screenProbeAvailable?: boolean;
+  /** B4 批量整卷能力：仅当服务端有可靠问卷实例 anchor 时为 true；缺省/旧后端按
+   *  anchor 与屏读能力保守判定，无 anchor 时绝不回落逐题即时 POST。 */
+  batchSupported?: boolean;
   /** 可选：旧后端不带该字段时按 true 处理（前向兼容——只有明确 false 才降只读） */
   answerable?: boolean;
   /** 丁T5 §2.4：卡内自由作答输入框是否可用（**独立于 `answerable`**——
@@ -1365,6 +2274,24 @@ export interface QuestionInfoView {
    *  true（opencode 的 toggle 双 enter 语义编排已定案）；kimi/codex 未取证恒 false。
    *  缺省 → 按 false 处理（旧后端前向兼容）。 */
   multiFreeText?: boolean;
+  /** 整卷提交的自由作答能力。false 时不接受手填正文，卡面引导终端作答。
+   *  Claude 在显式 true 且单题 `freeText` 为 false 时也可填写整卷本地草稿。
+   *  缺省保留原题型门，不改变单题 /answer 的能力。 */
+  batchFreeTextSupported?: boolean;
+  /** **宿主未结算投递认领**（GET 只读上报，跨设备/跨重启同源）：
+   *  "pending"（inflight/possibly 阻断中）/ "unknown"（读不明，按锁定处理）/
+   *  null|缺省（无阻断）。**不是解锁凭据**——只用于卡面区分「本次」与「上一笔」
+   *  待核对；结算只发生在宿主持锁的可信阶段。 */
+  submissionPending?: "pending" | "unknown" | string | null;
+  /** **可认领权威事实**（1B fix4 · 任务 2，GET 只读上报，契约与宿主
+   *  `claim_attempt` 同源）：
+   *  - "claimable"：当前锚可以再次认领（无行或 definite_unsent，且会话无其它阻断）；
+   *  - "blocked"：会话/锚有 inflight/possibly/settled 阻断；
+   *  - "anchor_settled"：同锚已 verified / native_closed，**不得再提交**；
+   *  - "unknown"：查询失败或状态不可识别（按锁定处理，不得放行）；
+   *  - null/缺省：无锚（只读卡）。
+   *  **不得**用 `submissionPending:null` 推导可认领。 */
+  claimability?: "claimable" | "blocked" | "anchor_settled" | "unknown" | string | null;
   /** **覆盖写入/清空能力位**（2026-10-05 深夜）：键序语义逐工具实机取证后才渲染
    *  这两个按钮——opencode 已取证（enter 探针走位 + 退格清空闭环）；codex notes
    *  覆盖语义未取证、kimi 多选自由作答未接入 → false（缺省 false，旧后端兼容） */
@@ -1412,6 +2339,93 @@ export async function fetchSessionQuestion(sessionId: string): Promise<QuestionI
   }
   if (!r.ok) throw new ApiError(r.status, `session-question ${r.status}`);
   return (await r.json()) as QuestionInfoView;
+}
+
+export interface QuestionBatchAnswer {
+  questionIndex: number;
+  selectedIndex: number | null;
+  selectedIndices: number[];
+  freeText: string | null;
+}
+
+export interface QuestionBatchResult {
+  status: "submitted" | "stopped" | "unavailable" | "rejected";
+  completedCount: number;
+  totalCount: number;
+  stoppedAtIndex: number | null;
+  reasonCode: string | null;
+  /// 【第十轮 I2 / T10】结构化投递阶段（与 reasonCode 解耦）：
+  /// - "definitely_unsent"：确定未写入（可安全重试）
+  /// - "possibly_delivered"：可能已写入（禁止直接重放，须先核对终端）
+  /// - "verified"：全部写入并通过核验
+  deliveryStatus?: "definitely_unsent" | "possibly_delivered" | "verified" | null;
+  screen: QuestionInfoView["screen"];
+}
+
+/** 整卷提交只发送一次；网络异常时结果未知，不自动重试。 */
+export async function sessionQuestionSubmitBatch(
+  input: {
+    sessionId: string;
+    questionId: string;
+    questionnaireAnchor: string;
+    answers: QuestionBatchAnswer[];
+    /** 本次提交的唯一 attempt 标识（宿主原子认领/结算凭据；旧后端忽略）。 */
+    attemptId?: string;
+  },
+  identity?: SessionTargetIdentity
+): Promise<QuestionBatchResult> {
+  const target = resolveSessionTargetIdentity(identity, input.sessionId);
+  const controller = new AbortController();
+  // 【T7 P1】客户端预算必须**大于**服务端 180s D20 总预算并留响应余量：否则
+  // 网络延迟会让客户端先 abort，拿不到服务端权威的零写/possibly 回执，可恢复
+  // 请求被持久 hold 永久锁住。不缩短服务端预算。
+  const timer = setTimeout(() => controller.abort(), 195_000);
+  try {
+    let response: Response;
+    try {
+      response = await fetch("/m/api/v1/session-question/submit-batch", {
+        method: "POST",
+        redirect: "error",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ ...input, ...target }),
+        signal: controller.signal,
+      });
+    } catch (e) {
+      throw new ApiError(null, `MOBILE_NETWORK_FAIL:session-question/submit-batch: ${String(e)}`);
+    }
+    if (!response.ok) {
+      let data: Record<string, unknown> | null = null;
+      try {
+        data = (await response.json()) as Record<string, unknown>;
+      } catch {
+        // 非 JSON 错误体。
+      }
+      throw new ApiError(response.status, `session-question/submit-batch ${response.status}`, data);
+    }
+    try {
+      return (await raceWithAbort(response.json(), controller.signal)) as QuestionBatchResult;
+    } catch (e) {
+      throw new ApiError(null, `MOBILE_NETWORK_FAIL:session-question/submit-batch: ${String(e)}`);
+    }
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/** 只查原提交的服务端账本，绝不重放答案。 */
+export async function sessionQuestionSubmitBatchResolve(
+  input: { sessionId: string; questionnaireAnchor: string; attemptId: string },
+  identity?: SessionTargetIdentity
+): Promise<{ status: "blocked" | "settled"; attemptState: string; detail?: string | null }> {
+  const target = resolveSessionTargetIdentity(identity, input.sessionId);
+  const response = await fetch("/m/api/v1/session-question/submit-batch/resolve", {
+    method: "POST",
+    redirect: "error",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ ...input, ...target }),
+  });
+  if (!response.ok) throw new ApiError(response.status, "session-question/submit-batch/resolve");
+  return response.json();
 }
 
 /** 问答应答动作：select=单选点选项（数字直接提交）；toggle=多选勾选切换（**claude
@@ -1515,6 +2529,12 @@ export type QuestionAnswerResult =
  *  `ModeBar` 的 409 分诊。此前只抽出了常量 `APP_FORM_PENDING_FALLBACK`（已随 M5 键化
  *  退役），而「取后端 `reason`、缺省兜底」这段**选择逻辑**仍被逐字抄了三份——正是抽
  *  常量要防的那种漂移（常量单点了、逻辑还在漂）。调用方**勿再另写三元表达式**。 */
+export function macosReadOnlyCopy(e: ApiError): string {
+  return typeof e.data?.reason === "string"
+    ? e.data.reason
+    : i18n.t("mobile.errors.macosInteractionReadOnly");
+}
+
 export function appFormPendingCopy(e: ApiError): string {
   return typeof e.data?.reason === "string"
     ? e.data.reason
@@ -1535,6 +2555,7 @@ export function appFormPendingCopy(e: ApiError): string {
  *  （不编文案）。 */
 export function questionAnswerErrorCopy(e: ApiError): string {
   const code = typeof e.data?.error === "string" ? e.data.error : null;
+  if (code === "terminal_input_required") return i18n.t("mobile.question.terminalInputRequired");
   if (code === "no_question") return i18n.t("mobile.question.answerNoQuestion");
   if (code === "multi_questions") return i18n.t("mobile.question.answerMultiQuestions");
   if (code === "tool_readonly") return i18n.t("mobile.question.answerToolReadonly");
@@ -1544,6 +2565,105 @@ export function questionAnswerErrorCopy(e: ApiError): string {
   // 存在理由同上）。取值逻辑单点见 [`appFormPendingCopy`]（reason 优先、缺省键兜底）
   if (code === "app_form_pending") return appFormPendingCopy(e);
   return e.message;
+}
+
+/** 投递可能已经发生，必须先核对终端再重试。 */
+export function terminalDeliveryUncertain(error: string | null | undefined): boolean {
+  return (
+    typeof error === "string" &&
+    (error.includes("INJECT_FOCUS_DRIFT_UNCERTAIN") ||
+      error.includes("INJECT_TMUX_KEY_FAIL") ||
+      error.includes("(sent keys:"))
+  );
+}
+
+/** **核对策略三态**（P1 复审）：两个入口（ModeBar / SessionOptions）共用。
+ *  - `uncommitted`：明确未提交（draft/menu_open/selected）——核对只需看到权威
+ *    非 null 原档即可恢复（不需要目标档、也不要求「变化」）；
+ *  - `committed`：最终提交已发出（final_key / verified）——核对必须命中目标档；
+ *  - `unknown`：提交状态未知（可能已写但无阶段记录）——**不得**仅凭无基线旧档
+ *    解锁，必须确认离开操作前基线（无基线时保持锁）。
+ */
+export type ModeRecheckPolicy = "uncommitted" | "committed" | "unknown";
+
+/** 失败回执 → 核对策略。deliveryFact 为权威：definitely_unsent = 无锁（不返回
+ *  策略）；possibly_delivered 时按阶段细分；老后端按旧文案保守判 unknown。 */
+export function modeRecheckPolicy(result: {
+  error?: string | null;
+  writtenStage?: string | null;
+  releaseWarning?: string | null;
+  deliveryFact?: "definitely_unsent" | "possibly_delivered" | "verified" | null;
+}): ModeRecheckPolicy | null {
+  const stage = result.writtenStage ?? null;
+  if ("deliveryFact" in result && result.deliveryFact != null) {
+    if (result.deliveryFact === "definitely_unsent") return null;
+    if (result.deliveryFact === "verified") return "committed";
+    // final_uncertain = 最终确认键可能已写入但结果未知：按提交未知核对，
+    // 绝不落 uncommitted（那会让旧档解锁并误判「没提交」）。
+    if (stage === "final_key") return "committed";
+    if (stage === "final_uncertain") return "unknown";
+    // cleanup/draft/menu_open/selected = 明确未提交：核对读到权威原档即可恢复。
+    if (stage !== null) return "uncommitted";
+    return "unknown";
+  }
+  if ("writtenStage" in result || "releaseWarning" in result) {
+    if (stage === "final_key") return "committed";
+    if (stage === "final_uncertain") return "unknown";
+    if (stage !== null || result.releaseWarning) return "uncommitted";
+    // 全 null：macOS 不确定支路（可能已写但无阶段记录）
+    return terminalDeliveryUncertain(result.error) ? "unknown" : null;
+  }
+  // 老后端：旧不确定文案 / 旧复位失败码 → 未知（保守防重）
+  return terminalDeliveryUncertain(result.error) ||
+    (typeof result.error === "string" && result.error.includes("INJECT_ATTACH_RELEASE_FAILED"))
+    ? "unknown"
+    : null;
+}
+
+/** 终端回读值是否可作为**本次写**的权威证据（C08 / I5）。
+ *
+ * `screen` = 终端实时屏读；缺省（旧载荷未区分）= 沿用既有按屏读处理；
+ * `memory` = 「上次切换」记忆、`null` = 未知——都只是**上次状态**，不得据此确认
+ * 写入成功，也不得据此解除待核对锁。ModeBar / SessionOptions 共用。 */
+export function isAuthoritativeModeObservation(
+  source: "screen" | "memory" | "null" | undefined
+): boolean {
+  return source === undefined || source === "screen";
+}
+
+/** 回读到的权威值是否满足给定策略的解锁条件（ModeBar / SessionOptions 共用）。
+ *  - uncommitted：读到任何权威非 null 值即可（原档也可）；
+ *  - committed：必须命中本次提交目标；
+ *  - unknown：**不能仅凭无基线的旧档解锁**——命中目标（提交确实落地）或
+ *    已离开操作前基线才可解锁；无基线且未命中目标 → 保持锁；
+ *  - legacy（历史锁记录）：沿用旧两个入口的合并口径——有基线键时要求满足
+ *    该基线约束（null 基线 = 任意权威值），否则有目标值须命中目标。 */
+export function modeRecheckSatisfied(
+  policy: ModeRecheckPolicy | "legacy",
+  current: string | null | undefined,
+  target: string | undefined,
+  baseline: string | null | undefined
+): boolean {
+  if (policy === "uncommitted") return current != null;
+  if (policy === "committed") {
+    // 最终提交已发出：必须命中目标档；相对动作（无可预测目标）退为「已离开基线」。
+    if (target !== undefined) return current === target;
+    if (baseline !== undefined)
+      return current != null && (baseline === null || current !== baseline);
+    return false;
+  }
+  if (policy === "unknown") {
+    // 提交状态未知：命中本次目标 = 提交确实落地的强证据，可解锁；
+    // 其余必须**有操作前基线且已离开基线**——无基线时读到旧档绝不放行重发。
+    if (target !== undefined && current != null && current === target) return true;
+    if (baseline == null) return false;
+    return current != null && current !== baseline;
+  }
+  // legacy（历史锁记录）：沿用旧两个入口的合并口径——有基线键时按基线约束
+  // （null 基线 = 任意权威值），否则有目标值须命中目标。
+  if (baseline !== undefined) return current != null && (baseline === null || current !== baseline);
+  if (target !== undefined) return current === target;
+  return current != null;
 }
 
 /** 审批应答**错误码 → 用户可读文案**（第二轮复评 J1 抽出：ApproveCard 的
@@ -1564,9 +2684,16 @@ export function questionAnswerErrorCopy(e: ApiError): string {
  *  「该工具暂不支持审批应答，请用普通发送」——严格优于原来的无意义串。 */
 export function approveErrorCopy(e: ApiError): string {
   const code = typeof e.data?.error === "string" ? e.data.error : null;
+  if (code === "macos_interaction_read_only") return macosReadOnlyCopy(e);
+  if (code === "dialog_changed") return i18n.t("mobile.approve.dialogChanged");
+  if (code === "dialog_context_required") return i18n.t("mobile.approve.dialogContextRequired");
   if (code === "not_waiting") return i18n.t("mobile.approve.notWaiting");
   if (code === "no_mapping") return i18n.t("mobile.approve.noMapping");
   if (code === "no_session") return i18n.t("mobile.approve.noSession");
+  // Important 9 服务端收口：旧页面（不认识 planFeedbackSupported）仍可能携有效
+  // dialogToken 请求反馈项——macOS 审批端点在任何键之前以 terminal_input_required
+  // 拒绝（反馈通道未交付）。这里按同一终端引导文案分诊，不落「session-approve 409」。
+  if (code === "terminal_input_required") return i18n.t("mobile.approve.feedbackTerminalOnly");
   // Task 15 止血门（I2 新开的 409 出口）：codex APP 会话的审批写动作走协议通道
   //（开发中）——**必须**消费这条码，否则用户看到的是「session-approve 409」。
   // 取值逻辑单点见 [`appFormPendingCopy`]（与问答侧 / ModeBar 侧**同一实现**，不漂移）
@@ -1592,14 +2719,26 @@ export async function sessionQuestionAnswer(
   direction?: "prev" | "next",
   /** 覆盖写入（2026-10-02 多选自由作答编辑；仅 freeText 消费）：true = 该行已有
    *  内容时先退格清空再打新字；缺省 false = 已有内容即中止 */
-  overwrite?: boolean
+  overwrite?: boolean,
+  identity?: SessionTargetIdentity
 ): Promise<QuestionAnswerResult> {
+  const target = resolveSessionTargetIdentity(identity, sessionId);
   let r: Response;
   try {
     r = await fetch("/m/api/v1/session-question/answer", {
       method: "POST",
+      redirect: "error",
       headers: { "content-type": "application/json" },
-      body: JSON.stringify({ sessionId, action, index, text, questionIndex, direction, overwrite }),
+      body: JSON.stringify({
+        ...target,
+        sessionId,
+        action,
+        index,
+        text,
+        questionIndex,
+        direction,
+        overwrite,
+      }),
     });
   } catch (e) {
     throw new ApiError(
@@ -1689,6 +2828,8 @@ export interface SessionModeView {
   currentLabel: string | null;
   readback: boolean;
   switchKind: "shiftTab" | "slashCommand" | "unsupported";
+  /** 缺省兼容旧后端；false 表示仅显示当前档位。 */
+  writeSupported?: boolean;
   /** E3④：终端问答待决（消息尾部形态）——切档注入含回车会被问答框误消费
    *  （codex 交默认答案 / kimi 误选推进待决态）→ 前端置灰按钮 + 原因文案。
    *  旧后端无此字段（undefined = 未知，不置灰——与「无法判定放行」同一取向）。 */
@@ -1714,16 +2855,79 @@ export type SessionModeSwitchResult =
       status: "key_sent";
       verified: boolean;
       hint?: string | null;
+      releaseWarning?: string | null;
       dialogChecked?: boolean;
       current?: MamMode | null;
       currentLabel?: string | null;
       observed?: MamMode | null;
     }
-  | { status: "failed"; error: string; dialogChecked?: boolean };
+  | {
+      status: "failed";
+      error: string;
+      dialogChecked?: boolean;
+      /** 已写入阶段（draft / menu_open / selected / enqueued / final_key；
+       *  null = 无阶段记录）。阶段事实独立于 error 文案，不被本地化压平。 */
+      writtenStage?: string | null;
+      /** 已写入但终端控制台复位失败的独立警告 */
+      releaseWarning?: string | null;
+      /** 权威投递事实（新后端）：definitely_unsent = 确定零写（可重试）；
+       *  possibly_delivered = 可能已写（必须核对）；verified = 已确认。
+       *  缺省 = 老后端（无结构化事实，按旧文案判据保守处理）。 */
+      deliveryFact?: "definitely_unsent" | "possibly_delivered" | "verified" | null;
+    };
 
-/** 拉取当前模式（卡头显示用）。非 2xx → 抛 ApiError（调用方静默降级不显示） */
-export async function fetchSessionMode(sessionId: string): Promise<SessionModeView> {
+/** 终端配置读写（GET /session-mode、POST /session-mode/switch）的**冻结目标身份**
+ *  （C08 / T01 共用语义）。
+ *
+ * 会话 id 只在工具内唯一，且同地址可换主机——只带 `session_id` 的终端配置读写
+ * 可能落到另一台主机的同名会话/另一个工具的同 id 会话。新入口（会话选项 Sheet）
+ * 在动作开始时冻结并显式传入本身份：
+ * - `expectedHostId`：`/host` 已确认的稳定主机身份；空串 = 未确认 → 后端
+ *   fail-closed（零写）；
+ * - `agentType`：会话所属工具；空串 = 未确认 → 后端 400 `tool_required`；
+ * - `expectedPid`：来源已有的**实例证据**（扫描快照 pid）；进程被 resume/替换后
+ *   同 SID 不再是原目标，后端 409 `target_changed`。
+ *
+ * **旧调用方兼容**：省略 `identity` 时按已确认 hostId + 会话工具登记尽力补齐；
+ * 仍缺的键不发送（后端按旧口径处理）。Sheet 一律显式传 identity（含空值），
+ * 不允许回落到裸 SID。 */
+export interface SessionModeTargetIdentity {
+  expectedHostId: string;
+  agentType: string;
+  expectedPid?: number;
+}
+
+function appendSessionModeIdentity(
+  params: URLSearchParams,
+  identity: SessionModeTargetIdentity
+): void {
+  params.set("expected_host_id", identity.expectedHostId.trim());
+  params.set("agent_type", identity.agentType.trim());
+  if (
+    identity.expectedPid !== undefined &&
+    Number.isSafeInteger(identity.expectedPid) &&
+    identity.expectedPid > 0
+  ) {
+    params.set("expected_pid", String(identity.expectedPid));
+  }
+}
+
+/** 拉取当前模式（卡头显示用）。非 2xx → 抛 ApiError（调用方静默降级不显示）。
+ *  `identity` 缺省 = 旧调用方：尽力派生已确认身份，缺失键不发送。 */
+export async function fetchSessionMode(
+  sessionId: string,
+  identity?: SessionModeTargetIdentity
+): Promise<SessionModeView> {
   const q = new URLSearchParams({ session_id: sessionId });
+  if (identity !== undefined) {
+    appendSessionModeIdentity(q, identity);
+  } else {
+    const host = currentConfirmedHostId();
+    const tool = rememberedAgentTypeFor(host, sessionId);
+    if (host !== "" && tool !== undefined) {
+      appendSessionModeIdentity(q, { expectedHostId: host, agentType: tool });
+    }
+  }
   let r: Response;
   try {
     r = await fetch(`/m/api/v1/session-mode?${q}`);
@@ -1742,22 +2946,38 @@ export async function fetchSessionMode(sessionId: string): Promise<SessionModeVi
  *  为中文文案）→ 非 2xx 抛 ApiError。
  *
  *  `group` 是**可选**参数（丁T4）：不传 = 由后端按 target 归组（旧客户端的调用面，
- *  语义见 Rust `inject::mode::resolve_group`）；二维工具（codex/kimi）的新前端传它。 */
+ *  语义见 Rust `inject::mode::resolve_group`）；二维工具（codex/kimi）的新前端传它。
+ *  `identity` 缺省 = 旧调用方（尽力派生；缺失不发送），Sheet 一律显式传入。 */
 export async function sessionModeSwitch(
   sessionId: string,
   target: MamMode,
-  group?: ModeGroupId
+  group?: ModeGroupId,
+  identity?: SessionModeTargetIdentity,
+  step?: { from: string; confirmed: boolean }
 ): Promise<SessionModeSwitchResult> {
+  const body: Record<string, unknown> = { sessionId, target };
+  if (step) {
+    body.expectedCurrent = step.from;
+    body.confirmWiden = step.confirmed;
+  }
+  if (group !== undefined) body.group = group;
+  Object.assign(body, resolveSessionTargetIdentity(identity, sessionId));
+  if (
+    !identity?.expectedPid ||
+    !Number.isSafeInteger(identity.expectedPid) ||
+    identity.expectedPid <= 0
+  )
+    throw new ApiError(409, "target_changed");
+  body.expectedPid = identity.expectedPid;
   let r: Response;
   try {
     r = await fetch("/m/api/v1/session-mode/switch", {
+      redirect: "error",
       method: "POST",
       headers: { "content-type": "application/json" },
       // group 缺省时**不发字段**（旧后端不认识它，发了也只是被 serde 忽略——
       // 但省掉字段可让请求体与旧版本逐字一致，便于抓包比对）
-      body: JSON.stringify(
-        group === undefined ? { sessionId, target } : { sessionId, target, group }
-      ),
+      body: JSON.stringify(body),
     });
   } catch (e) {
     throw new ApiError(
@@ -1774,7 +2994,54 @@ export async function sessionModeSwitch(
     }
     throw new ApiError(r.status, `session-mode/switch ${r.status}`, data);
   }
-  return (await r.json()) as SessionModeSwitchResult;
+  const result: unknown = await r.json();
+  if (
+    typeof result !== "object" ||
+    result === null ||
+    !(
+      ("status" in result &&
+        result.status === "key_sent" &&
+        "verified" in result &&
+        typeof result.verified === "boolean") ||
+      ("status" in result &&
+        result.status === "failed" &&
+        "error" in result &&
+        typeof result.error === "string")
+    )
+  ) {
+    throw new ApiError(null, "session-mode/switch: invalid response");
+  }
+  return result as SessionModeSwitchResult;
+}
+
+export function explicitZeroWriteCode(code: string | null | undefined): boolean {
+  return [
+    "no_session",
+    "no_mechanism",
+    "blocked_by_dialog",
+    "blocked_by_question",
+    "screen_unavailable",
+    "app_form_pending",
+    "macos_interaction_read_only",
+    "host_changed",
+    "tool_mismatch",
+    "target_changed",
+    "tool_required",
+    "bad_request",
+  ].includes(code ?? "");
+}
+
+export function classifyTerminalModeWriteError(error: unknown): "failed" | "unknown" {
+  if (
+    error instanceof ApiError &&
+    error.status !== null &&
+    error.status >= 400 &&
+    error.status < 500
+  ) {
+    const code = error.data?.error;
+    if (typeof code === "string" && explicitZeroWriteCode(code)) return "failed";
+  }
+  return "unknown";
 }
 
 // ==== 2026-09-23：codex 权限组的「终端菜单单选题」（用户方案）====
@@ -1806,12 +3073,18 @@ export interface ModeMenuOption {
  *  - `none`：屏上无菜单/确认框（仅 GET 重读会给）；
  *  - `failed`：如实失败文案。 */
 export type ModeMenuResult =
-  | { status: "menu"; options: ModeMenuOption[]; dialogChecked?: boolean }
+  | {
+      status: "menu";
+      options: ModeMenuOption[];
+      dialogChecked?: boolean;
+      screenIdentity?: string | null;
+    }
   | {
       status: "confirm";
       options: ModeMenuOption[];
       hint?: string | null;
       dialogChecked?: boolean;
+      screenIdentity?: string | null;
     }
   | {
       status: "done";
@@ -1853,12 +3126,17 @@ async function modeMenuFetch(init: RequestInit, path: string): Promise<ModeMenuR
 
 /** **打开终端权限菜单**并读回选项表（注入 `/permissions` + 回车）。
  *  非 2xx → ApiError（409 blocked_by_dialog 等，与切档端点同分诊）。 */
-export async function sessionModeMenuOpen(sessionId: string): Promise<ModeMenuResult> {
+export async function sessionModeMenuOpen(
+  sessionId: string,
+  identity?: SessionTargetIdentity
+): Promise<ModeMenuResult> {
+  const target = resolveSessionTargetIdentity(identity, sessionId);
   return modeMenuFetch(
     {
       method: "POST",
+      redirect: "error",
       headers: { "content-type": "application/json" },
-      body: JSON.stringify({ sessionId, action: "open" }),
+      body: JSON.stringify({ ...target, sessionId, action: "open" }),
     },
     "/m/api/v1/session-mode/menu"
   );
@@ -1868,13 +3146,23 @@ export async function sessionModeMenuOpen(sessionId: string): Promise<ModeMenuRe
  *  零投递并如实报错（`failed` 或抛 ApiError）。 */
 export async function sessionModeMenuPick(
   sessionId: string,
-  number: number
+  number: number,
+  screenIdentity?: string | null,
+  identity?: SessionTargetIdentity
 ): Promise<ModeMenuResult> {
+  const target = resolveSessionTargetIdentity(identity, sessionId);
   return modeMenuFetch(
     {
       method: "POST",
+      redirect: "error",
       headers: { "content-type": "application/json" },
-      body: JSON.stringify({ sessionId, action: "pick", number }),
+      body: JSON.stringify({
+        ...target,
+        sessionId,
+        action: "pick",
+        number,
+        ...(screenIdentity ? { screenIdentity } : {}),
+      }),
     },
     "/m/api/v1/session-mode/menu"
   );
@@ -1914,17 +3202,24 @@ export type SessionOpenResult =
  *  前端按钮本就禁用，404 是挂载后会话漂移的兜底） */
 export async function sessionOpen(
   sessionId: string,
-  opts?: { abandon?: boolean; agentType?: string; restoreAttemptId?: string; signal?: AbortSignal }
+  opts: SessionTargetIdentity & {
+    abandon?: boolean;
+    restoreAttemptId?: string;
+    signal?: AbortSignal;
+    instanceId?: string;
+  }
 ): Promise<SessionOpenResult> {
+  const target = resolveSessionTargetIdentity(opts, sessionId);
   let r: Response;
   try {
-    r = await fetch("/m/api/v1/session-open", {
+    r = await fetch("/m/api/v1/session-open/guarded", {
+      redirect: "error",
       method: "POST",
       headers: { "content-type": "application/json" },
       ...(opts?.signal ? { signal: opts.signal } : {}),
       body: JSON.stringify({
         sessionId,
-        agentType: opts?.agentType,
+        ...target,
         restoreAttemptId: opts?.restoreAttemptId,
         abandon: opts?.abandon === true,
       }),
@@ -1966,6 +3261,7 @@ export async function fetchSessionOpenStatus(
 
 // ==== 历史会话区（spec 2026-09-20-mobile-archive-history §6.1）====
 export interface ArchivedSession {
+  form?: "app" | "cli" | null;
   sessionId: string;
   instanceId?: string;
   agentType: string;
@@ -1980,6 +3276,7 @@ export interface ArchivedSession {
 }
 
 export interface ArchivedPayload {
+  hostId?: string | null;
   archived: ArchivedSession[];
   projects: string[];
 }
@@ -1994,18 +3291,57 @@ export async function fetchArchivedSessions(days: 1 | 3 | 7): Promise<ArchivedPa
   return r.json() as Promise<ArchivedPayload>;
 }
 
-/** 归档手动管理（spec 裁决 8）：带 id = 单条移除；缺省 = 清空全部。
- *  `agentType` 可选：同 SID 多工具归档行共存时按工具消歧（主键含 agent_type），
- *  仅在非空时附加 `agent_type` 查询参数；旧调用方不传 → 后端保持旧删除行为 */
+/**
+ * 归档手动管理（spec 裁决 8）：带 id = 单条移除；缺省 = 清空全部。
+ *
+ * **I6（2026-12-02）**：删除必须复现「用户看到且仍匹配」的记录身份——
+ * - `identity.agentType` **必填**：`agent_type` 可被桌面注册路径原地 UPDATE 改变，
+ *   只按 `session_id` 删除会在「确认后、删除前」被另一工具的行替换时误删新行；
+ *   缺工具身份时本地即拒绝（400 `identity_required`），不发请求（后端同码兜底）；
+ * - `identity.projectPath` 可选：列表回执里带了项目目录就一并作为条件。
+ *
+ * **T01（2026-12-04）**：单条删除还必须带「用户看到并确认的原记录版本」——
+ * - `identity.lastSeenAt` **单删必填**：同工具同目录换版本（归档行被原地改写）
+ *   时，只按 `session_id + agent_type + project_path` 会误删新版本行；后端把
+ *   `expected_last_seen` 与 `last_seen` 放同一条 DELETE 条件里核验（不拆开）；
+ * - 值 = 用户确认的归档行 `lastSeenAt` **原文**（不做格式转换、不 trim 内部），
+ *   缺版本时本地即拒绝（400 `version_required`），不发请求（fail closed）；
+ * - 批量清空不发送该参数（一次确认不得绑定到某个具体行版本）。
+ *
+ * 批量清空（`sessionId === undefined`）同样要求 `agentType`：一次确认不得跨工具清空。
+ */
 export async function deleteArchivedSession(
-  sessionId?: string,
-  instanceId?: string,
-  agentType?: string
+  sessionId: string | undefined,
+  identity: SessionTargetIdentity & {
+    instanceId?: string;
+    projectPath?: string;
+    lastSeenAt?: string;
+  }
 ): Promise<number> {
-  const query = new URLSearchParams(sessionId ? { session_id: sessionId } : { all: "1" });
-  if (sessionId && instanceId) query.set("instanceId", instanceId);
-  if (sessionId && agentType) query.set("agent_type", agentType);
-  const r = await fetch(`/m/api/v1/sessions-archived?${query}`, { method: "DELETE" });
+  const expectedHostId = identity?.expectedHostId;
+  if (typeof expectedHostId !== "string" || !expectedHostId.trim())
+    throw new ApiError(409, "host_changed");
+  if (sessionId !== undefined && !sessionId.trim()) throw new ApiError(400, "invalid_action");
+  const agentType = typeof identity?.agentType === "string" ? identity.agentType.trim() : "";
+  if (agentType === "") throw new ApiError(400, "identity_required");
+  // 版本原文直接透传；只在判空时看 trim（空白串按缺失处理，避免后端拿空版本匹配）
+  const lastSeenAt = typeof identity?.lastSeenAt === "string" ? identity.lastSeenAt : "";
+  if (sessionId !== undefined && lastSeenAt.trim() === "")
+    throw new ApiError(400, "version_required");
+  const params = new URLSearchParams(
+    sessionId !== undefined ? { session_id: sessionId } : { all: "1" }
+  );
+  params.set("expectedHostId", expectedHostId);
+  params.set("agent_type", agentType);
+  if (identity.instanceId !== undefined) params.set("instance_id", identity.instanceId);
+  const projectPath = typeof identity?.projectPath === "string" ? identity.projectPath.trim() : "";
+  if (projectPath !== "") params.set("project_path", projectPath);
+  // T01：单删把用户确认的版本放进同一条 DELETE 查询串（后端核验与删除同一条 SQL）
+  if (sessionId !== undefined) params.set("expected_last_seen", lastSeenAt);
+  const r = await fetch(`/m/api/v1/sessions-archived/guarded?${params}`, {
+    method: "DELETE",
+    redirect: "error",
+  });
   if (!r.ok) throw new ApiError(r.status, `sessions-archived DELETE ${r.status}`);
   const data = (await r.json()) as { deleted: number };
   return data.deleted;
@@ -2014,17 +3350,20 @@ export async function deleteArchivedSession(
 // ==== 看板关闭/软归档（2026-09-20 体验批二）====
 
 /** {sessionId} 请求体（close/hide/unhide 三端点共用） */
-function sessionActionBody(sessionId: string): string {
-  return JSON.stringify({ sessionId });
+type VisibilityOptions = SessionTargetIdentity & { instanceId?: string };
+function sessionActionBody(sessionId: string, identity: VisibilityOptions): string {
+  const target = resolveSessionTargetIdentity(identity, sessionId);
+  return JSON.stringify({ sessionId, ...target, instanceId: identity.instanceId });
 }
 
 /** 远程硬杀 CLI 会话终端（桌面 kill_session 同内核）：进程死 → 3s 内下板 → 进历史归档。
  *  App 形态端点拒绝（400 form_not_supported）——软归档走 hideSession */
-export async function closeSession(sessionId: string, agentType?: string): Promise<void> {
-  const r = await fetch("/m/api/v1/session-close", {
+export async function closeSession(sessionId: string, identity: VisibilityOptions): Promise<void> {
+  const r = await fetch("/m/api/v1/session-close/guarded", {
+    redirect: "error",
     method: "POST",
     headers: { "content-type": "application/json" },
-    body: JSON.stringify({ sessionId, agentType }),
+    body: sessionActionBody(sessionId, identity),
   });
   if (!r.ok) throw new ApiError(r.status, `session-close ${r.status}`);
 }
@@ -2032,21 +3371,23 @@ export async function closeSession(sessionId: string, agentType?: string): Promi
 /** APP 形态软归档（看板隐藏，不杀进程、可逆）：任意状态可归档（叉不挑颜色），
  *  等同桌面端叉掉——不自动回归，恢复唯一路径 = 历史页「移回看板」（unhideSession）；
  *  CLI 会话端点拒绝（400 form_not_supported）——硬杀走 closeSession */
-export async function hideSession(sessionId: string): Promise<void> {
-  const r = await fetch("/m/api/v1/session-hide", {
+export async function hideSession(sessionId: string, identity: VisibilityOptions): Promise<void> {
+  const r = await fetch("/m/api/v1/session-hide/guarded", {
+    redirect: "error",
     method: "POST",
     headers: { "content-type": "application/json" },
-    body: sessionActionBody(sessionId),
+    body: sessionActionBody(sessionId, identity),
   });
   if (!r.ok) throw new ApiError(r.status, `session-hide ${r.status}`);
 }
 
 /** 解除软归档（移回看板）。幂等：不在隐藏集也 ok（removed=0） */
-export async function unhideSession(sessionId: string): Promise<void> {
-  const r = await fetch("/m/api/v1/session-unhide", {
+export async function unhideSession(sessionId: string, identity: VisibilityOptions): Promise<void> {
+  const r = await fetch("/m/api/v1/session-unhide/guarded", {
+    redirect: "error",
     method: "POST",
     headers: { "content-type": "application/json" },
-    body: sessionActionBody(sessionId),
+    body: sessionActionBody(sessionId, identity),
   });
   if (!r.ok) throw new ApiError(r.status, `session-unhide ${r.status}`);
 }
@@ -2095,6 +3436,9 @@ export async function fetchCreateProjects(days = 7): Promise<CreateProjectsPaylo
  *  信号（同工具同目录已有活跃会话——**不拦截**，C11 据此展示提示） */
 export interface CreateSessionAccepted {
   taskId: number;
+  /** 原请求持久身份；旧后端缺失时只能走兼容轮询，不得据此跨重启认领。 */
+  requestId?: string;
+  projectPath?: string;
   hasActiveSession: boolean;
 }
 
@@ -2110,27 +3454,36 @@ export interface CreateSessionAccepted {
  *    与 400 同构带出——展示层按码分診（CreateSessionSheet 冲突码表），**reason
  *    原串含「OC_LEGACY_DISABLED: 」机器前缀，禁止直接上屏（H05 纪律）**。 */
 export type CreateSessionError =
+  | { kind: "host_changed" }
   | { kind: "bad_request"; reasonCode?: string; reason?: string; retryableBeforeLaunch?: true }
   | { kind: "conflict"; reasonCode?: string; reason?: string };
 
 /** 发起远程新建会话任务（异步管线：起窗 → 处置弹窗 → 注入首句 → 等物化；管线
  *  detached 推进，不依赖手机持续在线）。200 → 任务已占单飞并立即回执，进度轮询
  *  [`fetchCreateStatus`]；400/409 → **返回类型化结果**（不抛异常）；
- *  其余非 2xx（403 设备失效 / 5xx）与网络异常 → 抛 ApiError（既有 POST 惯例，
- *  错误体 JSON 解析进 data）。 */
-export async function createSession(body: {
-  tool: string;
-  projectPath: string;
-  firstMessage?: string;
-  requestId?: string;
-}): Promise<CreateSessionAccepted | CreateSessionError> {
+ *  其余非 2xx（403 设备失效 / 5xx）、网络异常，以及 2xx 但回执非法（非 JSON /
+ *  缺合法 taskId / 携带业务失败 kind）→ 抛 ApiError（既有 POST 惯例，错误体 JSON
+ *  解析进 data；调用侧须把非 400/409/403 的异常归入「受理未知」）。 */
+export async function createSession(
+  body: {
+    tool: string;
+    projectPath: string;
+    firstMessage?: string;
+    expectedHostId?: string;
+    requestId?: string;
+  },
+  signal?: AbortSignal
+): Promise<CreateSessionAccepted | CreateSessionError> {
+  if (!body.expectedHostId?.trim()) return { kind: "host_changed" };
   let r: Response;
   try {
-    r = await fetch("/m/api/v1/session-create", {
+    r = await fetch("/m/api/v1/session-create/guarded", {
+      redirect: "error",
       method: "POST",
       headers: { "content-type": "application/json" },
       // firstMessage 缺省时 JSON.stringify 自动省略该键（后端缺省探针 hi）
       body: JSON.stringify(body),
+      ...(signal === undefined ? {} : { signal }),
     });
   } catch (e) {
     throw new ApiError(
@@ -2172,6 +3525,7 @@ export async function createSession(body: {
     } catch {
       /* 非 JSON 错误体（代理注入页等）：reasonCode 缺省 */
     }
+    if (data?.error === "host_changed") return { kind: "host_changed" };
     const raw = data?.reasonCode;
     const rawReason = data?.reason;
     return {
@@ -2189,7 +3543,37 @@ export async function createSession(body: {
     }
     throw new ApiError(r.status, `session-create ${r.status}`, data);
   }
-  return (await r.json()) as CreateSessionAccepted;
+  // 2xx 回执必须带合法 taskId（正整数）：非 JSON / 缺字段 / 非法值一律按异常抛出，
+  // 由调用侧归入「受理未知」——绝不把残缺回执照单接受（undefined taskId 会启动
+  // 无效轮询），也不把带 kind 的异常 2xx 误判为明确拒绝
+  let data: unknown;
+  try {
+    data = await r.json();
+  } catch (e) {
+    throw new ApiError(r.status, `session-create 回执非 JSON: ${String(e)}`);
+  }
+  const record =
+    typeof data === "object" && data !== null ? (data as Record<string, unknown>) : null;
+  // 2xx 携带业务失败 kind（哪怕同时有合法 taskId）同样不可信：200 通道只接受
+  // 成功回执，绝不把异常 2xx 当已受理启动进度态
+  if (record !== null && "kind" in record) {
+    throw new ApiError(r.status, "session-create 回执携带业务失败 kind", record);
+  }
+  const taskId = record?.taskId;
+  if (typeof taskId !== "number" || !Number.isInteger(taskId) || taskId <= 0) {
+    throw new ApiError(r.status, "session-create 回执缺少合法 taskId", record);
+  }
+  // hasActiveSession 缺失/非布尔按 false 处理（黄字是提示，不作启动依据）
+  return {
+    taskId,
+    ...(typeof record?.requestId === "string" && record.requestId.trim()
+      ? { requestId: record.requestId }
+      : {}),
+    ...(typeof record?.projectPath === "string" && record.projectPath.trim()
+      ? { projectPath: record.projectPath }
+      : {}),
+    hasActiveSession: record?.hasActiveSession === true,
+  };
 }
 
 /** 新建任务快照（GET /session-create/status 载荷，与 Rust `CreateTaskShared`
@@ -2200,21 +3584,24 @@ export async function createSession(body: {
  *  缺省 null）；sessionId 仅成功终态有值；spawnedPid = 起窗后锚定的 TUI pid
  *  （锚定前 null）。 */
 export interface CreateStatusPayload {
+  requestId?: string;
+  taskId?: number;
+  tool?: string;
+  projectPath?: string;
+  /** C05：宿主规范化后的实际目录（原 `projectPath` 仅原提交串）。旧后端缺省。 */
+  hostPath?: string | null;
+  /** true = 可能已创建/写首句但结果未确认，只能手动核对，禁止普通重试。 */
+  uncertain?: boolean;
   windowRequested?: boolean;
   retryableBeforeLaunch?: boolean;
   phase: string;
   detail: string | null;
   sessionId: string | null;
   spawnedPid: number | null;
-  /** 图2 绑定回显（后端补核对后下发）：该 task 归属的原 requestId。**OpenCode 带
-   *  原 ID 轮询时必需且必须相等**；缺席 = 不能证明归属，前端转原 ID 的持久 GET，
-   *  绝不清 pending / 绝不导航。其它工具旧调用缺席不受影响。 */
-  requestId?: string;
-  /** 图2 绑定回显（后端补核对后下发）：该 task 的工具标识，用于挡「同 taskId
-   *  被另一工具复用」——出现且不符时不得认领 A 的 pending。 */
-  tool?: string;
-  /** 图2 已验普通逐窗身份（后端确认附件后下发）：done 导航必须与持久 GET 的
-   *  SID+identity 一致；缺席时前端走持久 GET，绝不选裸 SID 的兄弟窗。 */
+  /** C-8：本次启动归属的已证实来源（当前唯一取值 `launch_marker_env`：目标进程
+   *  环境复核到本次 launch 唯一标记）。null/缺省 = 归属未证明——只能按「待核对」
+   *  呈现，不得当作自动导航的成功依据。旧后端缺省。 */
+  launchAttribution?: string | null;
   windowIdentity?: string;
 }
 
@@ -2230,13 +3617,26 @@ export type CreateStatusError = { kind: "no_task" };
  *  调用方转 GET /session-create/request-status?requestId=原ID 持久核对。
  *  缺省时请求形态逐字不变（其它工具 / 旧调用零漂移）。 */
 export async function fetchCreateStatus(
-  taskId: number,
-  requestId?: string
+  request: number | string,
+  {
+    expectedHostId,
+    tool,
+    projectPath,
+    requestId,
+  }: { expectedHostId: string; tool: string; projectPath: string; requestId?: string }
 ): Promise<CreateStatusPayload | CreateStatusError> {
-  const q = `taskId=${taskId}${requestId ? `&requestId=${encodeURIComponent(requestId)}` : ""}`;
   let r: Response;
+  const params = new URLSearchParams();
+  if (typeof request === "number") {
+    params.set("taskId", String(request));
+    if (requestId) params.set("requestId", requestId);
+  } else params.set("requestId", request);
+  if (expectedHostId) params.set("expectedHostId", expectedHostId);
+  if (tool) params.set("tool", tool);
+  if (projectPath) params.set("projectPath", projectPath);
+  const query = params.toString();
   try {
-    r = await fetch(`/m/api/v1/session-create/status?${q}`);
+    r = await fetch(`/m/api/v1/session-create/status?${query}`);
   } catch (e) {
     throw new ApiError(
       null,

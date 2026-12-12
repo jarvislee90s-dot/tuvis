@@ -983,6 +983,7 @@ pub fn get_workbuddy_sessions_with(
             form: ProcessForm::App,
             jump_supported: jump_supported_for(ProcessForm::App),
             unread: false, // 扫描出的活跃卡默认非未读；未读卡由 adapter 层合并
+            turn_termination: crate::session::TurnTermination::Unknown,
             unread_turned_green_at_ms: None,
             dsh_instance_id: None,
             dsh_subagent: None,

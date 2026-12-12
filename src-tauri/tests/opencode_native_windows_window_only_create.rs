@@ -669,6 +669,8 @@ fn build_fixture_configured(
         waiting_count: 0,
     };
     let state = Arc::new(RemoteState {
+        confirm_source: Box::new(|_, _, _| Err("测试未配置严格确认源".into())),
+
         session_source: Box::new(empty),
         board_snapshot_source: Some(Box::new(|| {
             multi_agents_manager_lib::adapter::scan_bus::RemoteSessionSnapshot {
@@ -681,7 +683,19 @@ fn build_fixture_configured(
                 version: 1,
             }
         })),
-        fresh_session_source: Box::new(empty),
+        fresh_session_snapshot: {
+            Box::new(
+                move |_| multi_agents_manager_lib::adapter::scan_bus::FreshSnapshot {
+                    data: empty(),
+                    window_creations: Default::default(),
+                    version: 1,
+                    epoch: 1,
+                    degraded: false,
+                    scanned_at: std::time::Instant::now(),
+                    relay_observations: Vec::new(),
+                },
+            )
+        },
         // 函数体（不是已求值的 Vec）：这些字段是注入缝，不能被调用一次就固化成空表。
         pairing_counter: Box::new(Vec::new),
         board_hidden_ids: Box::new(Vec::new),
@@ -712,7 +726,7 @@ fn build_fixture_configured(
         injector: injector.clone(),
         resume_spawner: spawner_fn,
         archive_source: Box::new(Vec::new),
-        archive_delete: Arc::new(|_: Option<&str>| 0usize),
+        archive_delete: Arc::new(|_| 0usize),
         confirm_probe: Arc::new(move |_tool, _sid, _stamp| {
             // tracked 路径已改用 opened_probe + readback 认 SID：普通 confirm_probe
             // 不得被调用（只计数，恒 false，误用即零调用断言失败）。
@@ -1228,6 +1242,7 @@ fn projected_first_message_fixture(sid: &str, text: &str) -> PublicNativeView {
         capabilities: Default::default(),
         read_capabilities: Default::default(),
         messages: vec![SessionMessage {
+            event_id: None,
             seq: 0,
             role: "user".into(),
             kind: "user".into(),

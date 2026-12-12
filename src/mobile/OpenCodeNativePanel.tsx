@@ -65,6 +65,7 @@ import { queuePreview } from "./queuePreview";
 import {
   ApiError,
   fetchFile,
+  currentConfirmedHostId,
   uploadAttachment,
   type FilePayload,
   type SessionMessage,
@@ -514,6 +515,7 @@ export const OpenCodeWindowDetachedContext = createContext<OpenCodeWindowDetache
 });
 
 export interface OpenCodeNativePanelProps {
+  expectedHostId?: string;
   windowIdentity?: string;
   /** 显式透传入口（默认 false）：与 Context 取或，便于不经 SessionDetail 的直挂调用方。 */
   windowDetached?: boolean;
@@ -575,6 +577,7 @@ export function resetAttachmentDraftsForTests(): void {
 
 export default function OpenCodeNativePanel({
   sessionId,
+  expectedHostId,
   windowIdentity,
   windowDetached: windowDetachedProp = false,
   onWindowIdentityChanged: onWindowIdentityChangedProp,
@@ -593,6 +596,8 @@ export default function OpenCodeNativePanel({
   onRouteChanged,
   onDeclined,
 }: OpenCodeNativePanelProps) {
+  const [initialHost] = useState(() => currentConfirmedHostId());
+  const frozenHostId = expectedHostId ?? initialHost;
   const detachedContext = useContext(OpenCodeWindowDetachedContext);
   const windowDetached = windowDetachedProp || detachedContext.windowDetached;
   const onWindowIdentityChanged =
@@ -2951,11 +2956,15 @@ export default function OpenCodeNativePanel({
         const epoch = attachmentEpoch.current;
         attachmentControllers.current.set(id, controller);
         setAttachments((prev) => [...prev, { id, name: file.name, status: "uploading" }]);
-        void uploadAttachment(sessionId, file, controller.signal, undefined, {
-          route: "opencode_native",
-          bindingToken: readBinding,
-          // 逐窗上下文：只透传本面板已有的窗口身份，不新造身份来源（undefined → 旧形态）
-          windowIdentity,
+        void uploadAttachment(sessionId, file, {
+          signal: controller.signal,
+          identity: { expectedHostId: frozenHostId, agentType: "opencode" },
+          context: {
+            route: "opencode_native",
+            bindingToken: readBinding,
+            // 逐窗上下文：只透传本面板已有的窗口身份，不新造身份来源（undefined → 旧形态）
+            windowIdentity,
+          },
         })
           .then((res) => {
             if (epoch !== attachmentEpoch.current || controller.signal.aborted) return;
@@ -3006,7 +3015,7 @@ export default function OpenCodeNativePanel({
           });
       }
     },
-    [sessionId, attachmentEntryAllowed, readBinding, windowIdentity]
+    [sessionId, attachmentEntryAllowed, readBinding, windowIdentity, frozenHostId]
   );
 
   const { renderBody } = useMessageRenderers({
@@ -3708,7 +3717,7 @@ export default function OpenCodeNativePanel({
         <div
           data-testid="native-window-detached"
           role="note"
-          className="mb-2 rounded-lg border border-amber-500/40 bg-amber-500/10 px-2 py-1.5 text-xs text-amber-700 dark:text-amber-300"
+          className="mb-2 rounded-lg border border-[var(--status-warn)]/40 bg-[var(--status-warn)]/10 px-2 py-1.5 text-xs text-[var(--status-warn)]"
         >
           <p>{i18n.t("mobile.openCodeNative.windowDetached")}</p>
           <button
@@ -3874,7 +3883,7 @@ export default function OpenCodeNativePanel({
             {/* R3 能力告警/兼容详情也收进连接详情（默认收起），不再常驻主聊天页 */}
             <p
               data-testid="native-limitations"
-              className="mt-1.5 rounded-lg bg-amber-500/10 px-2 py-1.5 text-xs text-amber-700 dark:text-amber-300"
+              className="mt-1.5 rounded-lg bg-[var(--status-warn)]/10 px-2 py-1.5 text-xs text-[var(--status-warn)]"
             >
               {i18n.t("mobile.openCodeNative.limitations")}
             </p>
@@ -3908,9 +3917,9 @@ export default function OpenCodeNativePanel({
             {allowLegacy && forceOffer !== null && (
               <div
                 data-testid="native-force-offer"
-                className="mt-1.5 rounded-lg border border-amber-500/40 bg-amber-500/10 px-2 py-1.5 text-xs"
+                className="mt-1.5 rounded-lg border border-[var(--status-warn)]/40 bg-[var(--status-warn)]/10 px-2 py-1.5 text-xs"
               >
-                <p data-testid="native-force-copy" className="text-amber-700 dark:text-amber-300">
+                <p data-testid="native-force-copy" className="text-[var(--status-warn)]">
                   {i18n.t("mobile.openCodeNative.route.forceOffer", { n: forceOffer })}
                 </p>
                 <div className="mt-1 flex flex-wrap items-center gap-2">
@@ -4121,7 +4130,7 @@ export default function OpenCodeNativePanel({
         <p
           data-testid="native-partial-history"
           role="note"
-          className="mb-2 rounded-lg border border-amber-500/40 bg-amber-500/10 px-2 py-1.5 text-xs text-amber-700 dark:text-amber-300"
+          className="mb-2 rounded-lg border border-[var(--status-warn)]/40 bg-[var(--status-warn)]/10 px-2 py-1.5 text-xs text-[var(--status-warn)]"
         >
           {view.partialReason === "OC_RESPONSE_TOO_LARGE"
             ? i18n.t("mobile.openCodeNative.messages.partialOversize")
@@ -4270,7 +4279,7 @@ export default function OpenCodeNativePanel({
             {view.permissionRulesKnown === false ? (
               <p
                 data-testid="native-permission-rules-unknown"
-                className="mt-0.5 text-amber-700 dark:text-amber-300"
+                className="mt-0.5 text-[var(--status-warn)]"
               >
                 {i18n.t("mobile.openCodeNative.permissionRules.unknown")}
               </p>
@@ -4307,7 +4316,7 @@ export default function OpenCodeNativePanel({
         <p
           role="status"
           data-testid="native-action-verify-success"
-          className="mb-2 flex flex-wrap items-center gap-2 rounded-lg bg-emerald-500/10 px-3 py-2 text-xs text-emerald-700 dark:text-emerald-300"
+          className="mb-2 flex flex-wrap items-center gap-2 rounded-lg bg-[var(--status-good)]/10 px-3 py-2 text-xs text-[var(--status-good)]"
         >
           <span>{anchorVerifyNotice.text}</span>
           <button
@@ -4736,9 +4745,9 @@ export default function OpenCodeNativePanel({
       {ownedReselectEntry && (
         <div
           data-testid="native-reselect-owned"
-          className="mb-2 rounded-lg border border-amber-500/40 bg-amber-500/10 px-2 py-1.5 text-xs"
+          className="mb-2 rounded-lg border border-[var(--status-warn)]/40 bg-[var(--status-warn)]/10 px-2 py-1.5 text-xs"
         >
-          <p className="text-amber-700 dark:text-amber-300">
+          <p className="text-[var(--status-warn)]">
             {i18n.t("mobile.openCodeNative.reselectOwnedHint")}
           </p>
           <button
@@ -4782,11 +4791,11 @@ export default function OpenCodeNativePanel({
       {bindingGateVisible && (
         <section
           data-testid="native-binding-gate"
-          className="mb-2 rounded-lg border border-amber-500/40 bg-amber-500/10 px-2 py-1.5 text-xs"
+          className="mb-2 rounded-lg border border-[var(--status-warn)]/40 bg-[var(--status-warn)]/10 px-2 py-1.5 text-xs"
         >
           {/* I1：门上的原因与下一步必须与实际原因相符——身份拒绝给身份文案 +
                 重新读取（每次只读投影都会重跑身份核验）；桌面未连接才给重连指引。 */}
-          <p className="text-amber-700 dark:text-amber-300">
+          <p className="text-[var(--status-warn)]">
             {identityRefused
               ? i18n.t("mobile.openCodeNative.route.bindingGateIdentityRefused")
               : i18n.t("mobile.openCodeNative.route.bindingGate")}
@@ -4828,7 +4837,7 @@ export default function OpenCodeNativePanel({
               {a.status === "ready" && a.excludeWarning ? (
                 <span
                   data-testid="native-attachment-exclude-warning"
-                  className="ml-1 text-amber-700 dark:text-amber-300"
+                  className="ml-1 text-[var(--status-warn)]"
                 >
                   {i18n.t("mobile.openCodeNative.composer.excludeWarning")}
                 </span>
@@ -5025,6 +5034,7 @@ export default function OpenCodeNativePanel({
       )}
       {attachmentPreview !== null && (
         <NativeAttachmentPreview
+          frozenHostId={frozenHostId}
           sessionId={sessionId}
           name={attachmentPreview.name}
           path={attachmentPreview.path}
@@ -5155,7 +5165,7 @@ function QuestionResultBlock({ state }: { state: FormResultState }) {
         data-state="not_read"
         role="status"
         aria-live="polite"
-        className="text-xs text-amber-700 dark:text-amber-300"
+        className="text-xs text-[var(--status-warn)]"
       >
         {i18n.t("mobile.openCodeNative.formResults.notRead")}
       </p>
@@ -5259,7 +5269,7 @@ function PendingFormRow({
     >
       <p className="text-[var(--tx)]">{item.title}</p>
       <p className="text-[var(--mut)]">{i18n.t("mobile.openCodeNative.pending.formReadOnly")}</p>
-      <p data-testid="native-pending-form-blocked" className="text-amber-700 dark:text-amber-300">
+      <p data-testid="native-pending-form-blocked" className="text-[var(--status-warn)]">
         {blockedReason === null
           ? i18n.t("mobile.openCodeNative.questions.capabilityBlockedGeneric")
           : i18n.t("mobile.openCodeNative.questions.capabilityBlocked", {
@@ -5509,7 +5519,7 @@ function InboxRow({
       <div className="flex flex-nowrap items-center gap-1.5">
         <span
           data-testid={`inbox-position-${item.id}`}
-          className="shrink-0 text-amber-700 dark:text-amber-300"
+          className="shrink-0 text-[var(--status-warn)]"
         >
           {i18n.t("mobile.openCodeNative.outbox.position", { n: position })}
         </span>
@@ -5582,9 +5592,7 @@ function InboxRow({
         <p
           data-testid="native-inbox-note"
           data-note={note}
-          className={
-            note === "retracted" ? "text-emerald-700 dark:text-emerald-300" : RECEIPT_NEUTRAL
-          }
+          className={note === "retracted" ? "text-[var(--status-good)]" : RECEIPT_NEUTRAL}
         >
           {note === "retracted"
             ? i18n.t("mobile.openCodeNative.inbox.retracted")
@@ -5764,12 +5772,14 @@ type AttachmentPreviewState =
 /** 原生附件预览（R5c）：只读 `previewPath`，复用既有受控入口 `fetchFile`——
  *  不自行拼 URL、不读任意本机路径（后端只下发受控目录内的 canonical 路径）。 */
 function NativeAttachmentPreview({
+  frozenHostId,
   sessionId,
   name,
   path,
   windowIdentity,
   onClose,
 }: {
+  frozenHostId: string;
   sessionId: string;
   name: string;
   path: string;
@@ -5784,7 +5794,11 @@ function NativeAttachmentPreview({
     let objectUrl: string | null = null;
     const ctrl = new AbortController();
     setState({ phase: "loading" });
-    fetchFile(sessionId, path, undefined, ctrl.signal, undefined, windowIdentity)
+    fetchFile(sessionId, path, {
+      signal: ctrl.signal,
+      windowIdentity,
+      identity: { expectedHostId: frozenHostId, agentType: "opencode" },
+    })
       .then((payload) => {
         if (!alive) {
           if (payload.kind === "image") URL.revokeObjectURL(payload.url);
@@ -5801,7 +5815,7 @@ function NativeAttachmentPreview({
       ctrl.abort();
       if (objectUrl !== null) URL.revokeObjectURL(objectUrl);
     };
-  }, [sessionId, path, windowIdentity]);
+  }, [sessionId, path, windowIdentity, frozenHostId]);
 
   return (
     <div
@@ -5831,7 +5845,7 @@ function NativeAttachmentPreview({
             <p data-testid="native-file-preview-loading">
               {i18n.t("mobile.openCodeNative.messages.previewLoading")}
             </p>
-          ) : state.phase === "error" ? (
+          ) : state.phase === "error" || state.payload.kind === "unsupported" ? (
             <p data-testid="native-file-preview-error">
               {i18n.t("mobile.openCodeNative.messages.previewFailed")}
             </p>

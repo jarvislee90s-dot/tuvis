@@ -82,6 +82,7 @@ export interface UseArtifactJumpOptions {
   loadEarlier: (beforeId?: string | null) => Promise<CodexHistoryLoadResult>;
   /** 已知文件条目（正文链接 → fileKey 映射；不从正文抽新文件）。 */
   fileEntries: readonly SessionFileEntry[];
+  projectPath?: string;
 }
 
 export interface UseArtifactJumpResult {
@@ -90,6 +91,8 @@ export interface UseArtifactJumpResult {
   jump: (target: ArtifactJumpTarget) => Promise<void>;
   /** 重试上一目标（失败态的可重试入口；没有目标时 no-op）。 */
   retry: () => Promise<void>;
+  /** 文件节点未出现时，不把候选消息冒充定位成功。 */
+  rejectMissingNode: (hit: ArtifactJumpHit) => void;
   /** 结束本次动作（关闭提示；清空状态）。 */
   reset: () => void;
 }
@@ -126,6 +129,7 @@ export default function useArtifactJump(options: UseArtifactJumpOptions): UseArt
     retained = [],
     loadEarlier,
     fileEntries,
+    projectPath,
   } = options;
   const [state, setState] = useState<ArtifactJumpState>(IDLE);
   /** 动作代际：新动作/换会话/卸载都递增，旧动作的迟到结果一律丢弃。 */
@@ -200,7 +204,7 @@ export default function useArtifactJump(options: UseArtifactJumpOptions): UseArt
       let searched = 1;
       let reads = 0;
       markSearched(projection.messages);
-      const tailHit = findLastFileReference(projection.messages, target, fileEntries);
+      const tailHit = findLastFileReference(projection.messages, target, fileEntries, projectPath);
       if (tailHit !== null) {
         setState({
           phase: "hit",
@@ -225,7 +229,7 @@ export default function useArtifactJump(options: UseArtifactJumpOptions): UseArt
         if (!isCurrent()) return;
         if (freshCount(batch) === 0) continue;
         searched += 1;
-        const hit = findLastFileReference(batch, target, fileEntries);
+        const hit = findLastFileReference(batch, target, fileEntries, projectPath);
         markSearched(batch);
         if (hit !== null) {
           setState({
@@ -274,7 +278,7 @@ export default function useArtifactJump(options: UseArtifactJumpOptions): UseArt
           }
           frontier = page.nextBefore;
           searched += 1;
-          const hit = findLastFileReference(page.messages, target, fileEntries);
+          const hit = findLastFileReference(page.messages, target, fileEntries, projectPath);
           markSearched(page.messages);
           if (hit !== null) {
             setState({
@@ -319,7 +323,7 @@ export default function useArtifactJump(options: UseArtifactJumpOptions): UseArt
         failure: { kind: "load_failed", code: "page_repeated" },
       });
     },
-    [sessionId, projection, historyPages, retained, loadEarlier, fileEntries]
+    [sessionId, projection, historyPages, retained, loadEarlier, fileEntries, projectPath]
   );
 
   const retry = useCallback(async (): Promise<void> => {
@@ -328,11 +332,24 @@ export default function useArtifactJump(options: UseArtifactJumpOptions): UseArt
     await jump(target);
   }, [jump]);
 
+  const rejectMissingNode = useCallback((hit: ArtifactJumpHit): void => {
+    setState((current) =>
+      current.phase === "hit" && current.hit === hit
+        ? {
+            ...current,
+            phase: "failed",
+            hit: null,
+            failure: { kind: "load_failed", code: "node_missing" },
+          }
+        : current
+    );
+  }, []);
+
   const reset = useCallback((): void => {
     actionRef.current += 1;
     targetRef.current = null;
     setState(IDLE);
   }, []);
 
-  return { state, jump, retry, reset };
+  return { state, jump, retry, rejectMissingNode, reset };
 }

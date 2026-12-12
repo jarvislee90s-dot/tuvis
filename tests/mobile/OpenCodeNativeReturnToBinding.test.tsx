@@ -1,3 +1,4 @@
+import { rememberConfirmedHostId, resetConfirmedHostIdForTests } from "@/mobile/api";
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import OpenCodeNativePanel from "@/mobile/OpenCodeNativePanel";
@@ -81,11 +82,13 @@ class Upload {
 }
 
 beforeEach(() => {
+  rememberConfirmedHostId("fixture-host");
   sessionStorage.clear();
   MockEventSource.reset();
 });
 afterEach(() => {
   cleanup();
+  resetConfirmedHostIdForTests();
   vi.unstubAllGlobals();
   vi.restoreAllMocks();
 });
@@ -261,6 +264,7 @@ describe("returning to an OpenCode binding", () => {
     "consumes the submitted A attachment but preserves later text when send returns %s after A → B → A",
     async (outcome) => {
       const state = await setup();
+      await waitFor(() => expect(screen.getByTestId("native-file-input")).toBeEnabled());
       fireEvent.change(screen.getByTestId("native-file-input"), {
         target: { files: [new File(["a"], "old.txt")] },
       });

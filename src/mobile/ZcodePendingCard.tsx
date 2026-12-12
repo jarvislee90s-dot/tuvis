@@ -22,10 +22,9 @@
 //   不在本轮范围。
 // - `detail`（官方 `payload.detail`，Bash 即命令正文）默认折叠、展开只读；它不参与
 //   任何提交动作。
-// - 不可代答的 userInput 子型（服务端**显式** `answerable=false`，如 plan_approval /
-//   MCP elicitation）渲染**只读卡**：只有原因 +「打开官方页面」，不渲染选项与提交键——
-//   绝不「选完才被 `needs_evidence` 拒」。是否可答由服务端与应答闸共用的同一纯判定给出，
-//   前端不另判；字段**缺失**时按旧口径兼容回退（见 [`isPendingAnswerable`）。
+// - 不可代答的 userInput 子型（`answerable=false`，如 plan_approval / MCP elicitation）
+//   以及缺少当代 answerable 证据的旧载荷渲染**只读卡**：不渲染选项与提交键——
+//   绝不「选完才被 needs_evidence 拒」。显式 true 仍须通过白名单与载荷完整性检查。
 // - C1 计划批准（服务端 `planApproval=true`）：标题/tab 用「计划批准」，只读原因用专用
 //   文案（说明这是计划批准、需去官方页面批准或继续修改），保留「打开官方页面」；
 //   其余只读面同上（零选项/零提交/零 snooze/零 resolve）。C2 原生批准仍 BLOCKED。
@@ -44,6 +43,8 @@ import {
   type ZcodeErrorCode,
 } from "@/lib/api/zcodeControl";
 import InteractiveCard from "./InteractiveCard";
+import QuestionChoiceRow from "./QuestionChoiceRow";
+import QuestionNavigation, { QuestionProgress } from "./QuestionNavigation";
 
 /**
  * 冻结原因码 → 本地化文案键（全码覆盖；`Record<ZcodeErrorCode, string>` 保证漏码
@@ -64,7 +65,9 @@ export const ZCODE_REASON_KEYS: Record<ZcodeErrorCode, string> = {
   unsupported: "mobile.zcodeControl.reasonUnsupported",
   // 协议身份不一致（命令 clientId ≠ 握手身份）：确定性客户端缺陷，提示升级/反馈，不重试。
   client_mismatch: "mobile.zcodeControl.reasonClientMismatch",
-  needs_evidence: "mobile.zcodeControl.reasonNeedsEvidence",
+  // 版本未收录：静态能力知识缺位（未知 build / 白名单外）——提示等待版本核验，
+  // 不误导用户去终端「确认」一个尚未收录的能力。
+  needs_evidence: "mobile.zcode.needsEvidenceHint",
   no_session: "mobile.zcodeControl.reasonNoSession",
   target_ambiguous: "mobile.zcodeControl.reasonTargetAmbiguous",
   stale_generation: "mobile.zcodeControl.reasonStaleGeneration",
@@ -80,6 +83,9 @@ export const ZCODE_REASON_KEYS: Record<ZcodeErrorCode, string> = {
   storage_failed: "mobile.zcodeControl.reasonStorageFailed",
   payload_too_large: "mobile.zcodeControl.reasonPayloadTooLarge",
   stop_target_changed: "mobile.zcodeControl.reasonStopTargetChanged",
+  // C01 写出事实：已写待确认 vs 写出未知（两者都绝不自动重投）。
+  written_unconfirmed: "mobile.zcodeControl.reasonWrittenUnconfirmed",
+  write_unknown: "mobile.zcodeControl.reasonWriteUnknown",
 };
 
 /** 原因码 → 当前语言的用户文案；词表外的码一律中性兜底（绝不回显码原文）。 */
@@ -153,33 +159,51 @@ function domIdHash(value: string): string {
 }
 
 /**
- * 问答卡是否**可远程作答**（三分语义；不是第二套权威规则）。
+ * 问答卡是否具备当代远程作答证据。
  *
- * - `answerable === false` → 服务端**显式**说不可答（plan_approval / MCP elicitation 等
- *   子型）→ 只读卡（F4 的安全目标：用户不会「选完才被 `needs_evidence` 拒」）。
- * - `answerable === true` → 可答。
- * - `answerable === undefined`（**字段缺失**：旧服务端 / 增量 merge 未带该字段）→
- *   回退**旧口径**判定：`kind==="userInput"` ∧ `toolName==="AskUserQuestion"` ∧
- *   `schemaInteraction` 合法（缺省或恰为 `AskUserQuestion`）⇒ 可答，否则只读。
- *
- * 兼容回退的理由：缺字段只说明服务端**未声明**，不等于「不可答」——若一律按不可答
- * 处理，同代 SSE 新推来的可答卡会被误判成只读（U7 回归）。但回退**只**在字段缺失时
- * 生效，服务端一旦**显式**给出 `false`，一律以服务端为准（绝不覆盖 F4 的安全目标）。
- *
- * 权威仍在服务端：Rust `pending::answerable_parts` 与应答闸共用同一纯判定，前端这里
- * 只是「字段没到」时的兼容分支，不另建一套权威规则。
+ * C2 起缺 `answerable` 的旧服务端/旧增量帧一律只读，不能再用相似工具形状补授写资格。
+ * 显式 true 也不是单独通行证：仍须精确命中 AskUserQuestion 白名单，并具备唯一、可
+ * 回传的题干/选项载荷。归属与当代 pending 闸门由调用方传入的 session/generation 及
+ * gateReason 继续硬闸；本函数不从前端记忆或正文推导所有权。
  */
 export function isPendingAnswerable(pending: PendingView): boolean {
-  if (pending.answerable !== undefined) return pending.answerable;
-  // 旧服务端/增量 merge 的帧可能连 `schemaInteraction` 都没有 → 显式放宽可空性。
-  const schemaInteraction: string | null | undefined = pending.schemaInteraction;
-  return (
-    pending.kind === "userInput" &&
-    pending.toolName === "AskUserQuestion" &&
-    (schemaInteraction === null ||
-      schemaInteraction === undefined ||
-      schemaInteraction === "AskUserQuestion")
-  );
+  if (pending.answerable !== true) return false;
+  if (
+    pending.kind !== "userInput" ||
+    pending.toolName !== "AskUserQuestion" ||
+    (pending.schemaInteraction !== null && pending.schemaInteraction !== "AskUserQuestion") ||
+    pending.interactionId.trim() === "" ||
+    !Array.isArray(pending.questions) ||
+    pending.questions.length === 0
+  ) {
+    return false;
+  }
+  const questionTexts = new Set<string>();
+  for (const question of pending.questions) {
+    if (
+      typeof question.questionText !== "string" ||
+      question.questionText.trim() === "" ||
+      questionTexts.has(question.questionText) ||
+      !Array.isArray(question.options) ||
+      (question.options.length === 0 && question.freeTextAllowed !== true)
+    ) {
+      return false;
+    }
+    questionTexts.add(question.questionText);
+    const optionValues = new Set<string>();
+    for (const option of question.options) {
+      if (
+        typeof option.value !== "string" ||
+        option.value === "" ||
+        typeof option.label !== "string" ||
+        optionValues.has(option.value)
+      ) {
+        return false;
+      }
+      optionValues.add(option.value);
+    }
+  }
+  return true;
 }
 
 /**
@@ -302,12 +326,14 @@ function ZcodePendingCard({
   const planApproval = isPendingPlanApproval(pending);
   /** 计划批准只读面：标识只在 userInput 卡上消费（标题/原因/只读分支同一判据）。 */
   const planApprovalReadonly = isUserInput && planApproval;
+  /** 计划批准也必须同时具备当代 answerable=false；legacy 缺字段只读，不能批准。 */
+  const planApprovalContemporary = planApprovalReadonly && pending.answerable === false;
   /**
    * 只读问答卡：宿主把 `plan_approval` / MCP elicitation 等子型也投影成 `userInput`，
    * 但它们**不可远程代答**（服务端用与 `build_user_answer` 同一个纯判定给出
    * `answerable=false`）。此处绝不渲染选项/提交，从结构上消除「选完才被 needs_evidence 拒」。
-   * 字段**缺失**时按旧口径兼容回退（见 [`isPendingAnswerable`]），不把「未声明」当「不可答」。
-   * 计划批准标识 `true` 时恒为只读（C1 没有批准动作，即便载荷自相矛盾也不放开）。
+   * 字段缺失时 C2 fail-closed（见 [`isPendingAnswerable`]），不把旧形状当成写资格。
+   * 计划批准标识 `true` 时走独立的精确批准形状，不进入普通问答提交。
    */
   const readOnlyInput = isUserInput && (planApproval || !isPendingAnswerable(pending));
   /** 审批正文被服务端按上限截断：看不到全貌 → 不提供盲批（允许一次）。 */
@@ -348,33 +374,37 @@ function ZcodePendingCard({
     pending.questions[0].options.length === 1 &&
     pending.questions[0].options[0].value === "approve";
   const planApprovalBlockedReason = planApprovalReadonly
-    ? gateReason !== null
-      ? gateReason
-      : !capabilities.singleSelect.enabled
-        ? (capabilities.singleSelect.reasonCode ?? "needs_evidence")
-        : !planApprovalShapeOk
-          ? "invalid_action"
-          : null
+    ? pending.answerable !== false
+      ? "needs_evidence"
+      : gateReason !== null
+        ? gateReason
+        : !capabilities.singleSelect.enabled
+          ? (capabilities.singleSelect.reasonCode ?? "needs_evidence")
+          : !planApprovalShapeOk
+            ? "invalid_action"
+            : null
     : null;
   const canApprovePlan =
-    planApprovalReadonly &&
+    planApprovalContemporary &&
     planApprovalBlockedReason === null &&
     settledState === null &&
     !submitting;
   /** 反馈与批准共享同一 interaction：只改 answer content，不另开动作。 */
   const planFeedbackBlockedReason = planApprovalReadonly
-    ? gateReason !== null
-      ? gateReason
-      : !capabilities.singleSelect.enabled
-        ? (capabilities.singleSelect.reasonCode ?? "needs_evidence")
-        : !capabilities.freeText.enabled
-          ? (capabilities.freeText.reasonCode ?? "needs_evidence")
-          : !planApprovalShapeOk
-            ? "invalid_action"
-            : null
+    ? pending.answerable !== false
+      ? "needs_evidence"
+      : gateReason !== null
+        ? gateReason
+        : !capabilities.singleSelect.enabled
+          ? (capabilities.singleSelect.reasonCode ?? "needs_evidence")
+          : !capabilities.freeText.enabled
+            ? (capabilities.freeText.reasonCode ?? "needs_evidence")
+            : !planApprovalShapeOk
+              ? "invalid_action"
+              : null
     : null;
   const canFeedbackPlan =
-    planApprovalReadonly &&
+    planApprovalContemporary &&
     planFeedbackBlockedReason === null &&
     planFeedback.trim().length > 0 &&
     settledState === null &&
@@ -488,7 +518,7 @@ function ZcodePendingCard({
 
   const footer = (
     <>
-      {readOnlyInput && planApprovalReadonly && (
+      {readOnlyInput && planApprovalContemporary && (
         <>
           <div className="mt-1 flex flex-wrap items-center gap-3">
             {pending.detail !== null && (
@@ -602,7 +632,7 @@ function ZcodePendingCard({
           )}
         </>
       )}
-      {readOnlyInput && !planApprovalReadonly && (
+      {readOnlyInput && !planApprovalContemporary && (
         <>
           <p
             data-testid="zcode-pending-readonly-reason"
@@ -676,32 +706,31 @@ function ZcodePendingCard({
               {i18n.t("mobile.zcodeControl.pendingReviewBack")}
             </button>
           ) : (
-            <>
-              <button
-                type="button"
-                data-testid="zcode-pending-prev"
-                disabled={current === 0}
-                onClick={() => setStep(Math.max(current - 1, 0))}
-                className="rounded-full border border-[var(--cb)] px-3 py-1 text-sm text-[var(--tx)] disabled:opacity-40"
-              >
-                {i18n.t("mobile.zcodeControl.pendingPrev")}
-              </button>
-              <button
-                type="button"
-                data-testid="zcode-pending-next"
-                onClick={() => {
-                  if (current < total - 1) setStep(current + 1);
-                  else setConfirming(true);
-                }}
-                className="rounded-full border border-[var(--cb)] px-3 py-1 text-sm text-[var(--tx)]"
-              >
-                {i18n.t(
-                  current < total - 1
-                    ? "mobile.zcodeControl.pendingNext"
-                    : "mobile.zcodeControl.pendingReview"
-                )}
-              </button>
-            </>
+            // C12：逐题导航使用共享组件（单题不渲染上一题/下一题）；
+            // 末题的「下一题」语义保持为进入确认页（pendingReview）。
+            <QuestionNavigation
+              current={current}
+              total={total}
+              mode="host"
+              onPrev={() => setStep(Math.max(current - 1, 0))}
+              onNext={() => {
+                if (current < total - 1) setStep(current + 1);
+                else setConfirming(true);
+              }}
+              prevDisabled={current === 0}
+              prevLabel={i18n.t("mobile.zcodeControl.pendingPrev")}
+              nextLabel={i18n.t(
+                current < total - 1
+                  ? "mobile.zcodeControl.pendingNext"
+                  : "mobile.zcodeControl.pendingReview"
+              )}
+              prevTestId="zcode-pending-prev"
+              nextTestId="zcode-pending-next"
+              // 单题仍需「确认答案」这一真实步骤（提交只在确认页可用）——
+              // 只渲染确认键，不渲染题号/上一题（C12 短单题内联纪律）。
+              showForSingle
+              className="mt-0"
+            />
           )}
           <button
             type="button"
@@ -720,6 +749,7 @@ function ZcodePendingCard({
   return (
     <div
       data-testid="zcode-pending-card"
+      data-question-sheet-branch
       data-interaction-id={pending.interactionId}
       data-kind={pending.kind}
       data-plan-approval={planApprovalReadonly ? "true" : "false"}
@@ -742,9 +772,14 @@ function ZcodePendingCard({
         {!planApprovalReadonly && pending.toolName !== null && (
           <p className="text-xs text-[var(--mut)]">{pending.toolName}</p>
         )}
-        {!planApprovalReadonly && pending.summary !== null && (
-          <p className="text-sm text-[var(--tx)]">{pending.summary}</p>
-        )}
+        {!planApprovalReadonly &&
+          pending.summary !== null &&
+          !(
+            isUserInput &&
+            pending.questions.length === 1 &&
+            typeof pending.questions[0].questionText === "string" &&
+            pending.summary.trim() === pending.questions[0].questionText.trim()
+          ) && <p className="text-sm text-[var(--tx)]">{pending.summary}</p>}
         {/* 命令正文（官方 payload.detail）：普通审批默认折叠；计划卡使用专用入口。 */}
         {isPermission && pending.detail !== null && (
           <div className="mt-1">
@@ -807,16 +842,19 @@ function ZcodePendingCard({
             ))}
           </div>
         )}
-        {isUserInput && readOnlyInput && !planApprovalReadonly && pending.questions.length > 0 && (
-          // 只读问答子型：只展示问了什么，不给任何可提交控件。
-          <ul data-testid="zcode-pending-readonly-questions" className="mt-1 flex flex-col gap-1">
-            {pending.questions.map((item, index) => (
-              <li key={`${index}-${item.questionText}`} className="text-sm text-[var(--tx)]">
-                {item.questionText}
-              </li>
-            ))}
-          </ul>
-        )}
+        {isUserInput &&
+          readOnlyInput &&
+          !planApprovalContemporary &&
+          pending.questions.length > 0 && (
+            // 只读问答子型：只展示问了什么，不给任何可提交控件。
+            <ul data-testid="zcode-pending-readonly-questions" className="mt-1 flex flex-col gap-1">
+              {pending.questions.map((item, index) => (
+                <li key={`${index}-${item.questionText}`} className="text-sm text-[var(--tx)]">
+                  {item.questionText}
+                </li>
+              ))}
+            </ul>
+          )}
         {isUserInput && !readOnlyInput && confirming && (
           <div data-testid="zcode-pending-confirm" className="mt-1">
             <p className="text-sm font-semibold text-[var(--tx)]">
@@ -843,12 +881,8 @@ function ZcodePendingCard({
         )}
         {isUserInput && !readOnlyInput && !confirming && question !== null && (
           <div className="mt-1">
-            <p data-testid="zcode-pending-step" className="text-xs text-[var(--mut)]">
-              {i18n.t("mobile.zcodeControl.pendingStep", {
-                current: current + 1,
-                total,
-              })}
-            </p>
+            {/* C12：题号进度使用共享组件；单题（1/1）不渲染无意义页码。 */}
+            <QuestionProgress current={current + 1} total={total} testId="zcode-pending-step" />
             <p className="text-sm text-[var(--tx)]">{question.header}</p>
             <p className="text-sm text-[var(--tx)]">{question.questionText}</p>
             {question.options.length > 0 && (
@@ -861,12 +895,16 @@ function ZcodePendingCard({
                   const flag = flagFor(question);
                   const selected = picked[question.questionText]?.includes(option.value) === true;
                   return (
-                    <button
+                    <QuestionChoiceRow
                       key={option.value}
-                      type="button"
-                      data-testid={`zcode-pending-option-${index}`}
-                      data-value={option.value}
-                      aria-pressed={selected}
+                      index={index}
+                      label={option.label}
+                      description={option.description ?? undefined}
+                      checked={selected}
+                      multiSelect={question.multiSelect}
+                      marker={question.multiSelect ? "checkbox" : "radio"}
+                      dataValue={option.value}
+                      testId={`zcode-pending-option-${index}`}
                       disabled={answerDisabled || !flag.enabled}
                       onClick={() => {
                         if (blocked !== null || submitting || settledRef.current || !flag.enabled) {
@@ -898,12 +936,7 @@ function ZcodePendingCard({
                         });
                         snoozeOnce();
                       }}
-                      className={`w-full rounded-lg border px-3 py-2 text-left text-sm text-[var(--tx)] disabled:opacity-40 ${
-                        selected ? "border-[var(--btnp)] bg-[var(--btnp)]/10" : "border-[var(--cb)]"
-                      }`}
-                    >
-                      {option.label}
-                    </button>
+                    />
                   );
                 })}
               </div>

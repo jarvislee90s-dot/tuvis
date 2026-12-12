@@ -1,4 +1,6 @@
 use rusqlite::Connection;
+#[cfg(test)]
+use rusqlite::OptionalExtension;
 
 /// 列是否存在（**main 限定**，且区分「缺列」与「查询本身失败」）。
 ///
@@ -1024,6 +1026,10 @@ fn ensure_inject_queue_identity_columns_in_tx(conn: &Connection) -> rusqlite::Re
         "frozen_reason",
         "compat_delivery",
         "dispatch_hold",
+        "held_reason",
+        "dispatch_reserved_at",
+        "dispatch_token",
+        "recovery_reason",
     ];
     {
         let mut stmt =
@@ -1075,6 +1081,10 @@ fn ensure_inject_queue_identity_columns_in_tx(conn: &Connection) -> rusqlite::Re
         ("frozen_reason", "TEXT", false, None, 0),
         ("compat_delivery", "TEXT", false, None, 0),
         ("dispatch_hold", "TEXT", false, None, 0),
+        ("held_reason", "TEXT", false, None, 0),
+        ("dispatch_reserved_at", "INTEGER", false, None, 0),
+        ("dispatch_token", "TEXT", false, None, 0),
+        ("recovery_reason", "TEXT", false, None, 0),
         // 旧库遗留死列：存在时必须可被显式列名 INSERT 安全跳过——
         // INTEGER、NOT NULL、DEFAULT 0、非主键；形状不符仍拒绝。
         ("jumped", "INTEGER", true, Some("0"), 0),
@@ -2766,6 +2776,24 @@ pub fn migrate(conn: &Connection) -> Result<(), String> {
         }
     }
 
+    // D-011：旧记录无宿主形态证据，禁止按工具名伪造；下次扫描按真实进程补齐。
+    if table_exists(conn, "session_archive")
+        && !column_exists(conn, "session_archive", "process_form")
+    {
+        let tx =
+            rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)
+                .map_err(|e| format!("archive form migration: {e}"))?;
+        if !column_exists(&tx, "session_archive", "process_form") {
+            tx.execute(
+                "ALTER TABLE session_archive ADD COLUMN process_form TEXT",
+                [],
+            )
+            .map_err(|e| format!("archive form migration: {e}"))?;
+        }
+        tx.commit()
+            .map_err(|e| format!("archive form migration: {e}"))?;
+    }
+
     // ---- DSH 动作账本（T09）：epoch/revision 由 INTEGER 改 TEXT ----
     // 复审 Ma3：`CREATE TABLE IF NOT EXISTS` 不会改动已存在的表。早期原型（5e1b1e46
     // ~ 273ea403 之间建过表的开发/狗粮机）的 `dsh_actions.epoch` 是 INTEGER——
@@ -2991,6 +3019,41 @@ pub fn migrate(conn: &Connection) -> Result<(), String> {
     // 上面 DROP 掉的预览版账本四表，由这次 init 按新 DDL 重建为空表。
     crate::database::schema::init(conn)
         .map_err(|e| format!("MIGRATE_SCHEMA_REPLAY_FAIL: 幂等重放全量 DDL 失败: {e}"))?;
+    if !column_exists(conn, "question_wait_marks", "instance_id") {
+        conn.execute(
+            "ALTER TABLE question_wait_marks ADD COLUMN instance_id TEXT",
+            [],
+        )
+        .map_err(|e| format!("MIGRATE_QUESTION_INSTANCE_FAIL: 添加问答实例标识失败: {e}"))?;
+    }
+    conn.execute("UPDATE question_wait_marks SET instance_id = lower(hex(randomblob(4))) || '-' || lower(hex(randomblob(2))) || '-4' || substr(lower(hex(randomblob(2))), 2) || '-a' || substr(lower(hex(randomblob(2))), 2) || '-' || lower(hex(randomblob(6))) WHERE instance_id IS NULL OR instance_id = ''", [])
+        .map_err(|e| format!("MIGRATE_QUESTION_INSTANCE_FILL_FAIL: 回填问答实例标识失败: {e}"))?;
+    // T9 fix round 2：代际起点列。老行 NULL = 未知代际，**不回填成 0**（0 会被
+    // 误读成「任意 Clear 之前」之外的伪事实）；DAO 对 NULL 采取保守轮换策略。
+    // 新行由 mark 写入时带上事件 ts。幂等：已有列直接短路。
+    if !column_exists(conn, "question_wait_marks", "generation_ts") {
+        conn.execute(
+            "ALTER TABLE question_wait_marks ADD COLUMN generation_ts INTEGER",
+            [],
+        )
+        .map_err(|e| format!("MIGRATE_QUESTION_GENERATION_FAIL: 添加问答代际起点列失败: {e}"))?;
+    }
+    // T9：Clear 水位表（无行 Clear 也要跨扫描/重启生效）。schema::init 已按新 DDL
+    // 建好本表，本段只为老库补建（幂等）。**不回填任何默认行**：缺行/NULL = 从未
+    // Clear，绝不能落成 ts=0（否则 0 会吞掉事件 ts>=0 的正常 Mark——AGENTS.md
+    // 采集域「老游标语义变更=迁移」纪律的直接类比）。
+    if !table_exists(conn, "question_wait_clear_watermarks") {
+        conn.execute(
+            "CREATE TABLE question_wait_clear_watermarks (
+                session_id TEXT PRIMARY KEY,
+                ts INTEGER NOT NULL
+            )",
+            [],
+        )
+        .map_err(|e| {
+            format!("MIGRATE_QUESTION_CLEAR_WATERMARK_FAIL: 补建问答 Clear 水位表失败: {e}")
+        })?;
+    }
     migrate_b1_hint_schema(conn)
         .map_err(|e| format!("MIGRATE_B1_HINT_SCHEMA_FAIL: 迁移 Codex 答题提示表失败: {e}"))?;
 
@@ -3014,19 +3077,84 @@ pub fn migrate(conn: &Connection) -> Result<(), String> {
     // codex_question_skip_actions 无历史形状（首版即全列 DDL，动作账本不删行）：
     // 老库缺表由 schema::init 直接补建，无 ALTER 需求，不在此重复。
 
+    // C03（2026-12-03）：reserve 时冻结原载荷（queued_text/签名事实）与持久零写
+    // 证据列。老库缺列 → ALTER 补可空列（存量行 NULL = 升级前无冻结副本/无零写
+    // 证据，读侧保守：不得据此自动恢复待发）。新库已由 schema::init 建表带全列。
+    for (column, ddl) in [
+        (
+            "frozen_text",
+            "ALTER TABLE codex_actions ADD COLUMN frozen_text TEXT",
+        ),
+        (
+            "frozen_signature_applied",
+            "ALTER TABLE codex_actions ADD COLUMN frozen_signature_applied INTEGER",
+        ),
+        (
+            "zero_write_at",
+            "ALTER TABLE codex_actions ADD COLUMN zero_write_at INTEGER",
+        ),
+        (
+            "zero_write_reason",
+            "ALTER TABLE codex_actions ADD COLUMN zero_write_reason TEXT",
+        ),
+    ] {
+        if !column_exists(conn, "codex_actions", column) {
+            conn.execute(ddl, []).map_err(|e| {
+                format!("MIGRATE_CODEX_FROZEN_FAIL: alter codex_actions failed: {e}")
+            })?;
+        }
+    }
     if !column_exists(conn, "zcode_actions", "send_admission") {
         conn.execute(
             "ALTER TABLE zcode_actions ADD COLUMN send_admission TEXT",
             [],
         )
-        .map_err(|e| format!("MIGRATE_FAIL: {}", e))?;
+        .map_err(|e| format!("MIGRATE_FAIL: ddl failed: {}", e))?;
     }
     if !column_exists(conn, "zcode_send_queue", "request_input_hash") {
         conn.execute(
             "ALTER TABLE zcode_send_queue ADD COLUMN request_input_hash TEXT",
             [],
         )
-        .map_err(|e| format!("MIGRATE_FAIL: {}", e))?;
+        .map_err(|e| format!("MIGRATE_FAIL: ddl failed: {}", e))?;
+    }
+    // R03 第 7 修轮：官方回合终态结果必须跨重启保留。旧行 NULL = 升级前
+    // 未记录结果，由读取侧保守暂停，不得把「统一 terminal」猜成 success。
+    if !column_exists(conn, "zcode_send_queue", "result_type") {
+        conn.execute(
+            "ALTER TABLE zcode_send_queue ADD COLUMN result_type TEXT",
+            [],
+        )
+        .map_err(|e| {
+            format!("MIGRATE_ZCODE_QUEUE_RESULT_TYPE_FAIL: 旧库补列 zcode_send_queue.result_type 失败: {e}")
+        })?;
+    }
+    if !column_exists(conn, "zcode_send_queue", "predecessor_evidence") {
+        conn.execute(
+            "ALTER TABLE zcode_send_queue ADD COLUMN predecessor_evidence TEXT",
+            [],
+        )
+        .map_err(|e| format!("MIGRATE_FAIL: ddl failed: {e}"))?;
+    }
+    // §12.2：宿主本地回合也可成为 FIFO 的实际前序。两列仅存最小关联事实；
+    // 旧行 NULL = 无前序记录，绝不据 `_queueTerminal` 回填成功。幂等补列后由
+    // recover/claim 读取既有 receipt；缺 result_type 的旧终态在领取前保守暂停。
+    for column in [
+        "previous_turn_active",
+        "previous_turn_terminal",
+        "previous_turn_reviewed",
+    ] {
+        if !column_exists(conn, "zcode_queue_state", column) {
+            conn.execute(
+                &format!("ALTER TABLE zcode_queue_state ADD COLUMN {column} TEXT"),
+                [],
+            )
+            .map_err(|e| {
+                format!(
+                    "MIGRATE_ZCODE_QUEUE_PREDECESSOR_FAIL: 旧库补列 zcode_queue_state.{column} 失败: {e}"
+                )
+            })?;
+        }
     }
 
     // ===== OpenCode 原生：路由版本与旧队列迁移（我方新增）=====
@@ -3126,6 +3254,144 @@ pub fn migrate(conn: &Connection) -> Result<(), String> {
             [],
         )
         .map_err(|e| format!("MIGRATE_FAIL: 迁移失败: {}", e))?;
+    }
+    // F03（2026-11-26 review 修复轮次 1）：通用注入队列的「保留待处理」原因列。
+    // held 行不是 pending（自动派发/对账永不领取），但必须持久可见（/session-queue
+    // 返回 state=held + reason）且阻塞同会话后继，直到用户显式重试/撤回/编辑。
+    // 新库由 schema.rs 建表 DDL 直接带上；老库（表已存在、缺列）在此幂等补列——
+    // 不加会读列失败（no such column）。
+    if table_exists(conn, "inject_queue") && !column_exists(conn, "inject_queue", "held_reason") {
+        conn.execute("ALTER TABLE inject_queue ADD COLUMN held_reason TEXT", [])
+            .map_err(|e| format!("MIGRATE_INJECT_QUEUE_HELD_FAIL: 补 held_reason 列失败: {e}"))?;
+    }
+    // R01（2026-11-26 第二轮 review 修复）：持久化派发状态两列（R01–R03 共用）。
+    // dispatch_reserved_at 非 NULL = 正文写入前已占位（自动路径不得重领）；
+    // recovery_reason 非 NULL = 正文可能已写入但落账失败，重启后按「待人工核对」
+    // 处理。新库由 schema.rs 建表 DDL 直接带上；老库在此幂等补列——不加会读列失败
+    // （no such column）。**老行两列 NULL = 旧语义（未占位/无待核对），仍可自动派发**
+    // （语义迁移纪律：新列缺省值必须等于旧语义，否则升级后历史排队行全部卡死）。
+    if table_exists(conn, "inject_queue")
+        && !column_exists(conn, "inject_queue", "dispatch_reserved_at")
+    {
+        conn.execute(
+            "ALTER TABLE inject_queue ADD COLUMN dispatch_reserved_at INTEGER",
+            [],
+        )
+        .map_err(|e| {
+            format!("MIGRATE_INJECT_QUEUE_DISPATCH_FAIL: 补 dispatch_reserved_at 列失败: {e}")
+        })?;
+    }
+    if table_exists(conn, "inject_queue") && !column_exists(conn, "inject_queue", "recovery_reason")
+    {
+        conn.execute(
+            "ALTER TABLE inject_queue ADD COLUMN recovery_reason TEXT",
+            [],
+        )
+        .map_err(|e| {
+            format!("MIGRATE_INJECT_QUEUE_RECOVERY_FAIL: 补 recovery_reason 列失败: {e}")
+        })?;
+    }
+    // R01 修复轮 1：占位**所有权 token**（与 dispatch_reserved_at 同批写入）。
+    // 为什么必须单独一列：CAS 输家（没占到）在结算时不得清掉赢家的占位——只靠
+    // 「按 id 清」会把赢家已写入正文的那条打回 pending，重启即重发。
+    // 老行 NULL = 无占位（旧语义，仍可自动派发）。
+    if table_exists(conn, "inject_queue") && !column_exists(conn, "inject_queue", "dispatch_token")
+    {
+        conn.execute(
+            "ALTER TABLE inject_queue ADD COLUMN dispatch_token TEXT",
+            [],
+        )
+        .map_err(|e| {
+            format!("MIGRATE_INJECT_QUEUE_DISPATCH_TOKEN_FAIL: 补 dispatch_token 列失败: {e}")
+        })?;
+    }
+    // R02（2026-11-26 第二轮 review 修复）：**跨进程接力屏障表**。老库完全没有这张表
+    // ——建表必须幂等可重入（`IF NOT EXISTS`），且不依赖 inject_queue 是否存在
+    // （两表相互独立；缺队列表时屏障无行可指，但建空表无害）。
+    // 老库升级后屏障表为空 = 「无在途接力」——与旧语义一致：下一个可输入态由启动
+    // 对账按当时快照重新判定（本任务**不放宽**这一行为，只是不再把已派出但未观测
+    // 回合的记录丢在重启里）。
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS inject_relay_barriers (
+             session_id          TEXT PRIMARY KEY,
+             item_id             INTEGER NOT NULL,
+             phase               TEXT NOT NULL CHECK(phase IN ('awaiting_turn_start','awaiting_terminal')),
+             dispatch_scan_epoch INTEGER NOT NULL,
+             agent_type          TEXT NOT NULL,
+             boot_id             TEXT NOT NULL,
+             committed           INTEGER NOT NULL DEFAULT 0,
+             target_pid          INTEGER NOT NULL DEFAULT 0,
+             pending_turn_epoch   INTEGER,
+             updated_at          INTEGER NOT NULL,
+             previous_turn_id    TEXT,
+             target_turn_id      TEXT,
+             pending_turn_id     TEXT,
+             source_channel      TEXT NOT NULL DEFAULT '',
+             dispatch_action_id  TEXT NOT NULL DEFAULT ''
+         );",
+    )
+    .map_err(|e| format!("MIGRATE_INJECT_RELAY_BARRIERS_FAIL: 建接力屏障表失败: {e}"))?;
+    // R02 修复轮次 1（2026-11-27）：屏障表补三列——agent_type（事件归属）/ boot_id
+    // （进程代际）/ committed（0=占位预写、1=正文已提交）。上一版建出的表只有前五列，
+    // 这里逐列幂等补；新表由上面的 `CREATE TABLE` 直接带齐，`column_exists` 早退。
+    //
+    // **老库（含上一版建出的屏障表）的旧行**：`agent_type` / `boot_id` 用空串填充、
+    // `committed` 用 DEFAULT 0（= 占位预写）。语义保守：空 boot_id 与任何真实 boot
+    // 都不同 → 视为「上一个进程代际」，事件可直接推进；committed=0 要求先经提交
+    // 落账，最坏情形是该会话停滞到下一次真实跃迁/显式动作，绝不提前放行后继。
+    if table_exists(conn, "inject_relay_barriers") {
+        for (column, ddl) in [
+            (
+                "agent_type",
+                "ALTER TABLE inject_relay_barriers ADD COLUMN agent_type TEXT NOT NULL DEFAULT ''",
+            ),
+            (
+                "boot_id",
+                "ALTER TABLE inject_relay_barriers ADD COLUMN boot_id TEXT NOT NULL DEFAULT ''",
+            ),
+            (
+                "committed",
+                "ALTER TABLE inject_relay_barriers ADD COLUMN committed INTEGER NOT NULL DEFAULT 0",
+            ),
+            (
+                "pending_turn_epoch",
+                "ALTER TABLE inject_relay_barriers ADD COLUMN pending_turn_epoch INTEGER",
+            ),
+            // R03-3（Major 1）：屏障绑定派发目标 pid。老行 DEFAULT 0 = 不可核验 →
+            // 推进条件与放行条件一律拒绝（保守：宁可停用自动接力，也不让改绑后的
+            // 会话借旧进程的证据放行后继）。幂等：`column_exists` 早退。
+            (
+                "target_pid",
+                "ALTER TABLE inject_relay_barriers ADD COLUMN target_pid INTEGER NOT NULL DEFAULT 0",
+            ),
+            // Follow-up R02：旧行 NULL/空串 = 无真实 turn 归属，读取侧一律保持阻塞。
+            (
+                "previous_turn_id",
+                "ALTER TABLE inject_relay_barriers ADD COLUMN previous_turn_id TEXT",
+            ),
+            (
+                "target_turn_id",
+                "ALTER TABLE inject_relay_barriers ADD COLUMN target_turn_id TEXT",
+            ),
+            (
+                "pending_turn_id",
+                "ALTER TABLE inject_relay_barriers ADD COLUMN pending_turn_id TEXT",
+            ),
+            (
+                "source_channel",
+                "ALTER TABLE inject_relay_barriers ADD COLUMN source_channel TEXT NOT NULL DEFAULT ''",
+            ),
+            (
+                "dispatch_action_id",
+                "ALTER TABLE inject_relay_barriers ADD COLUMN dispatch_action_id TEXT NOT NULL DEFAULT ''",
+            ),
+        ] {
+            if !column_exists(conn, "inject_relay_barriers", column) {
+                conn.execute(ddl, []).map_err(|e| {
+                    format!("MIGRATE_INJECT_RELAY_BARRIERS_FAIL: 补 {column} 列失败: {e}")
+                })?;
+            }
+        }
     }
     // S1（2026-10-23 设计 §3.2）：成功证据与最近失败观测分离——补两列成功证据列。
     // 幂等可重入；**不改任何旧行的既有列值**（「老数据」由读侧 has_evidence 按
@@ -3722,6 +3988,144 @@ mod tests {
     use super::*;
 
     #[test]
+    fn fresh_inject_queue_schema_passes_full_column_allowlist() {
+        let conn = Connection::open_in_memory().unwrap();
+        crate::database::schema::init(&conn).unwrap();
+        // 直接校验建表 DDL 的所有列，避免迁移重建掩盖白名单遗漏。
+        let tx = conn.unchecked_transaction().unwrap();
+        ensure_inject_queue_identity_columns_in_tx(&tx).unwrap();
+        tx.commit().unwrap();
+        migrate(&conn).unwrap();
+        migrate(&conn).unwrap();
+    }
+
+    #[test]
+    fn inject_queue_v069_upgrade_survives_second_start() {
+        let conn = Connection::open_in_memory().unwrap();
+        crate::database::schema::init(&conn).unwrap();
+        conn.execute_batch(
+            "ALTER TABLE inject_queue DROP COLUMN held_reason;
+             ALTER TABLE inject_queue DROP COLUMN dispatch_reserved_at;
+             ALTER TABLE inject_queue DROP COLUMN dispatch_token;
+             ALTER TABLE inject_queue DROP COLUMN recovery_reason;
+             INSERT INTO inject_queue
+                (session_id, agent_type, device_id, device_name, content, enqueued_at, frozen_reason)
+             VALUES ('s','opencode','d','phone','old',1,'legacy_unknown');",
+        ).unwrap();
+        for _ in 0..2 {
+            crate::database::schema::init(&conn).unwrap();
+            migrate(&conn).unwrap();
+            let preserved: bool = conn
+                .query_row(
+                    "SELECT frozen_reason='legacy_unknown' AND held_reason IS NULL
+                    AND dispatch_reserved_at IS NULL AND dispatch_token IS NULL
+                    AND recovery_reason IS NULL FROM inject_queue WHERE content='old'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert!(preserved);
+        }
+    }
+
+    #[test]
+    fn question_instance_migration_backfills_legacy_row_and_is_idempotent() {
+        let c = Connection::open_in_memory().unwrap();
+        crate::database::schema::init(&c).unwrap();
+        c.execute_batch("ALTER TABLE question_wait_marks DROP COLUMN instance_id; INSERT INTO question_wait_marks(tool_id,session_id,ts,payload) VALUES ('claude','legacy-instance',1,'{}')").unwrap();
+        migrate(&c).unwrap();
+        let id: String = c
+            .query_row(
+                "SELECT instance_id FROM question_wait_marks WHERE session_id='legacy-instance'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(id.len(), 36);
+        migrate(&c).unwrap();
+        let again: String = c
+            .query_row(
+                "SELECT instance_id FROM question_wait_marks WHERE session_id='legacy-instance'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(id, again);
+    }
+
+    /// T9：老库（无水位表）迁移后缺行 = 从未 Clear，绝不能被当成
+    /// 水位 0；幂等重入不得把 NULL 改写成 0。
+    #[test]
+    fn question_clear_watermark_migration_keeps_legacy_null_as_never_cleared() {
+        let c = Connection::open_in_memory().unwrap();
+        crate::database::schema::init(&c).unwrap();
+        c.execute_batch("DROP TABLE question_wait_clear_watermarks; INSERT INTO question_wait_marks(tool_id,session_id,ts,payload) VALUES ('claude','legacy-clear',1,'{}')").unwrap();
+        migrate(&c).unwrap();
+        let watermark: Option<i64> = c
+            .query_row(
+                "SELECT ts FROM question_wait_clear_watermarks WHERE session_id='legacy-clear'",
+                [],
+                |r| r.get(0),
+            )
+            .optional()
+            .unwrap();
+        assert_eq!(
+            watermark, None,
+            "老行水位为 NULL = 从未 Clear，不能读成 0 吞掉新 Mark"
+        );
+        assert_eq!(
+            crate::database::dao::question_wait::clear_watermark_ts_of(&c, "legacy-clear").unwrap(),
+            None
+        );
+        assert!(crate::database::dao::question_wait::mark_with_ts(
+            &c,
+            "claude",
+            "legacy-clear",
+            1,
+            "x",
+            None,
+            false
+        ));
+        migrate(&c).unwrap();
+        let again: Option<i64> = c
+            .query_row(
+                "SELECT ts FROM question_wait_clear_watermarks WHERE session_id='legacy-clear'",
+                [],
+                |r| r.get(0),
+            )
+            .optional()
+            .unwrap();
+        assert_eq!(again, None, "迁移重入不得改变老行 NULL 语义");
+    }
+
+    /// T9 fix round 2：老库缺 generation_ts 列迁移后保持 NULL（未知代际），
+    /// 不被回填成 0/事件 ts——DAO 对 NULL 采取保守轮换策略。
+    #[test]
+    fn question_generation_column_migration_keeps_legacy_null() {
+        let c = Connection::open_in_memory().unwrap();
+        crate::database::schema::init(&c).unwrap();
+        c.execute_batch("ALTER TABLE question_wait_marks DROP COLUMN generation_ts; INSERT INTO question_wait_marks(tool_id,session_id,ts,payload,instance_id) VALUES ('claude','legacy-gen',1,'{}','id');").unwrap();
+        migrate(&c).unwrap();
+        let generation: Option<i64> = c
+            .query_row(
+                "SELECT generation_ts FROM question_wait_marks WHERE session_id='legacy-gen'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(generation, None, "老行代际未知，不能伪造任何时间戳");
+        migrate(&c).unwrap();
+        let again: Option<i64> = c
+            .query_row(
+                "SELECT generation_ts FROM question_wait_marks WHERE session_id='legacy-gen'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(again, None, "迁移重入不得改写 NULL 语义");
+    }
+
+    #[test]
     fn legacy_shape_warning_does_not_block_native_action_columns_or_backfill_history() {
         let c = Connection::open_in_memory().unwrap();
         crate::database::schema::init(&c).unwrap();
@@ -3844,7 +4248,7 @@ mod tests {
     #[test]
     fn async_active_store_fresh_schema_has_one_nullable_route_column() {
         let c = Connection::open_in_memory().unwrap();
-        let _ = crate::database::schema::init(&c);
+        crate::database::schema::init(&c).unwrap();
         let columns: Vec<(String, String, i64, Option<String>)> = c
             .prepare("PRAGMA table_info(codex_actions)")
             .unwrap()
@@ -3868,7 +4272,7 @@ mod tests {
     #[test]
     fn async_active_store_legacy_migration_preserves_null_and_facts_idempotently() {
         let c = Connection::open_in_memory().unwrap();
-        let _ = crate::database::schema::init(&c);
+        crate::database::schema::init(&c).unwrap();
         let exists: i64 = c.query_row("SELECT count(*) FROM pragma_table_info('codex_actions') WHERE name='async_answer_route'", [], |r| r.get(0)).unwrap();
         if exists != 0 {
             c.execute_batch("ALTER TABLE codex_actions DROP COLUMN async_answer_route")
@@ -3890,6 +4294,40 @@ mod tests {
                 Some("turn-a".into())
             )
         );
+    }
+
+    #[test]
+    fn r03r7_zcode_queue_result_type_migration_is_idempotent_and_preserves_facts() {
+        let conn = Connection::open_in_memory().unwrap();
+        crate::database::schema::init(&conn).unwrap();
+        conn.execute_batch("ALTER TABLE zcode_send_queue DROP COLUMN result_type")
+            .unwrap();
+        conn.execute_batch(
+            "INSERT INTO zcode_send_queue \
+             (request_id,item_id,payload_hash,device_id,session_id,device_name,workspace_path,prepared,receipt_queue_version,receipt_position,created_at,state,item_version,receipt) \
+             VALUES ('r03r7-old','r03r7-old-item','hash','r03r7-device','r03r7-migration-session','phone','/synthetic','body',1,1,1,'accepted',2,'{\"sendAdmission\":{\"delivery\":\"startNow\",\"inputId\":\"r03r7-input\"},\"_queueTerminal\":true}')",
+        )
+        .unwrap();
+        migrate(&conn).unwrap();
+        migrate(&conn).unwrap();
+        let columns: i64 = conn
+            .query_row(
+                "SELECT count(*) FROM pragma_table_info('zcode_send_queue') WHERE name='result_type' AND type='TEXT' AND [notnull]=0",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(columns, 1, "旧库与新库都必须恰好一列可空 result_type");
+        let row: (Option<String>, String, String) = conn
+            .query_row(
+                "SELECT result_type,state,receipt FROM zcode_send_queue WHERE item_id='r03r7-old-item'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(row.0, None, "旧统一 terminal 不得被猜成 success");
+        assert_eq!(row.1, "accepted");
+        assert!(row.2.contains("\"_queueTerminal\":true"));
     }
 
     #[test]
@@ -5113,7 +5551,7 @@ mod b1_hint_migration_tests {
             INSERT INTO codex_interaction_hints VALUES ('th','turn','item',0,'answered',1);",
         )
         .unwrap();
-        let _ = crate::database::schema::init(&conn);
+        crate::database::schema::init(&conn).unwrap();
         migrate(&conn).unwrap();
         migrate(&conn).unwrap();
         for column in [
@@ -5233,7 +5671,7 @@ mod b1_hint_migration_tests {
         for shape in 0..3 {
             for fault in 1..=3 {
                 let conn = Connection::open_in_memory().unwrap();
-                let _ = crate::database::schema::init(&conn);
+                crate::database::schema::init(&conn).unwrap();
                 conn.execute("INSERT INTO codex_interaction_hints VALUES ('th','turn','item',0,'answered',7)", []).unwrap();
                 if shape == 1 {
                     conn.execute_batch("CREATE TABLE codex_hint_writer_state (singleton INTEGER PRIMARY KEY CHECK(singleton=1), epoch INTEGER NOT NULL CHECK(epoch>=0)); INSERT INTO codex_hint_writer_state VALUES(1,7);").unwrap();
@@ -5280,7 +5718,7 @@ mod b1_hint_migration_tests {
     fn b1_fresh_database_uses_atomic_migration() {
         for fault in 1..=3 {
             let conn = Connection::open_in_memory().unwrap();
-            let _ = crate::database::schema::init(&conn);
+            crate::database::schema::init(&conn).unwrap();
             let before = b1_shape(&conn);
             assert!(!table_exists(&conn, "codex_hint_writer_state"));
             assert!(!column_exists(
@@ -5305,6 +5743,264 @@ mod b1_hint_migration_tests {
         let conn = Connection::open_in_memory().unwrap();
         run_b1_injected(&conn, None).unwrap();
         assert!(!table_exists(&conn, "codex_hint_writer_state"));
+    }
+
+    /// **F03 repair⑤：老库 inject_queue 缺 held_reason → migrate 幂等补列**。
+    /// 新库由 schema.rs 直接带上（column_exists 短路）；本测模拟老库形状（表存在、
+    /// 缺列），migrate 后补列且已有行保持可用。
+    #[test]
+    fn inject_queue_held_reason_migration_adds_column() {
+        let conn = Connection::open_in_memory().unwrap();
+        crate::database::schema::init(&conn).unwrap();
+        // 重建为 F03 前的旧形状（无 held_reason）
+        conn.execute_batch(
+            "DROP TABLE inject_queue;
+             CREATE TABLE inject_queue (
+                 id            INTEGER PRIMARY KEY AUTOINCREMENT,
+                 session_id    TEXT NOT NULL,
+                 agent_type    TEXT NOT NULL,
+                 device_id     TEXT NOT NULL,
+                 device_name   TEXT NOT NULL,
+                 content       TEXT NOT NULL,
+                 enqueued_at   INTEGER NOT NULL,
+                 sent_at       INTEGER,
+                 failed_reason TEXT
+             );
+             INSERT INTO inject_queue
+                 (session_id, agent_type, device_id, device_name, content, enqueued_at)
+             VALUES ('s1','claude','d1','iPhone','old-row',1000);",
+        )
+        .unwrap();
+        assert!(!column_exists(&conn, "inject_queue", "held_reason"));
+        migrate(&conn).unwrap();
+        assert!(
+            column_exists(&conn, "inject_queue", "held_reason"),
+            "migrate 必须补 held_reason 列"
+        );
+        let v: Option<String> = conn
+            .query_row(
+                "SELECT held_reason FROM inject_queue WHERE content='old-row'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(v, None, "老行 held_reason 为 NULL（仍可派发）");
+        // 幂等：再跑一次不报错
+        migrate(&conn).unwrap();
+    }
+
+    /// **R01：老库 inject_queue 缺 dispatch_reserved_at / recovery_reason → migrate
+    /// 幂等补两列；老行两列均为 NULL（= 未占位、无 recovery，语义同旧版 pending）。**
+    ///
+    /// 老行的 NULL 不得被读成「已占位/待核对」——否则升级后所有历史排队行都会
+    /// 永久不可自动派发（语义迁移纪律：新列缺省值必须等于旧语义）。
+    #[test]
+    fn inject_queue_dispatch_state_migration_adds_columns() {
+        let conn = Connection::open_in_memory().unwrap();
+        crate::database::schema::init(&conn).unwrap();
+        // 重建为 R01 前的旧形状（无 dispatch_reserved_at / recovery_reason）
+        conn.execute_batch(
+            "DROP TABLE inject_queue;
+             CREATE TABLE inject_queue (
+                 id            INTEGER PRIMARY KEY AUTOINCREMENT,
+                 session_id    TEXT NOT NULL,
+                 agent_type    TEXT NOT NULL,
+                 device_id     TEXT NOT NULL,
+                 device_name   TEXT NOT NULL,
+                 content       TEXT NOT NULL,
+                 enqueued_at   INTEGER NOT NULL,
+                 sent_at       INTEGER,
+                 failed_reason TEXT,
+                 held_reason   TEXT
+             );
+             INSERT INTO inject_queue
+                 (session_id, agent_type, device_id, device_name, content, enqueued_at)
+             VALUES ('s1','claude','d1','iPhone','old-row',1000);",
+        )
+        .unwrap();
+        assert!(!column_exists(
+            &conn,
+            "inject_queue",
+            "dispatch_reserved_at"
+        ));
+        assert!(!column_exists(&conn, "inject_queue", "recovery_reason"));
+        migrate(&conn).unwrap();
+        assert!(
+            column_exists(&conn, "inject_queue", "dispatch_reserved_at"),
+            "migrate 必须补 dispatch_reserved_at 列"
+        );
+        assert!(
+            column_exists(&conn, "inject_queue", "recovery_reason"),
+            "migrate 必须补 recovery_reason 列"
+        );
+        let (reserved, recovery): (Option<i64>, Option<String>) = conn
+            .query_row(
+                "SELECT dispatch_reserved_at, recovery_reason FROM inject_queue WHERE content='old-row'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(
+            reserved, None,
+            "老行 dispatch_reserved_at 为 NULL（未占位）"
+        );
+        assert_eq!(recovery, None, "老行 recovery_reason 为 NULL（无待核对）");
+        // 老行仍是 pending（新列缺省值 = 旧语义）
+        let pending: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM inject_queue WHERE content='old-row' AND sent_at IS NULL \
+                 AND failed_reason IS NULL AND held_reason IS NULL \
+                 AND dispatch_reserved_at IS NULL AND recovery_reason IS NULL",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(pending, 1, "迁移后老行必须仍是可自动派发的 pending");
+        // 幂等：再跑一次不报错
+        migrate(&conn).unwrap();
+    }
+
+    /// **R02：老库完全没有 `inject_relay_barriers` → migrate 幂等建表；新表为空
+    /// （= 无在途接力，旧语义：下一个可输入态由启动对账重新判定）。**
+    ///
+    /// 为什么必须用 `IF NOT EXISTS` 而不是 `ALTER`：这是**新表**而非补列。老库升级后
+    /// 空表完全等价于旧行为（屏障只影响「已派出但未观测回合」的窗口），不会卡住任何
+    /// 历史排队行。
+    #[test]
+    fn inject_relay_barriers_migration_creates_table_idempotently() {
+        let conn = Connection::open_in_memory().unwrap();
+        crate::database::schema::init(&conn).unwrap();
+        conn.execute_batch("DROP TABLE inject_relay_barriers;")
+            .unwrap();
+        assert!(
+            !table_exists(&conn, "inject_relay_barriers"),
+            "夹具必须先退回老库形状（无屏障表）"
+        );
+        migrate(&conn).unwrap();
+        assert!(
+            table_exists(&conn, "inject_relay_barriers"),
+            "migrate 必须给老库建出接力屏障表"
+        );
+        let rows: i64 = conn
+            .query_row("SELECT COUNT(*) FROM inject_relay_barriers", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(rows, 0, "新表初始为空（无在途接力）");
+        // phase 约束在建表时就生效（不是靠调用方自觉）
+        assert!(
+            conn.execute(
+                "INSERT INTO inject_relay_barriers
+                     (session_id, item_id, phase, dispatch_scan_epoch, updated_at)
+                 VALUES ('s1', 1, 'bogus_phase', 0, 0)",
+                [],
+            )
+            .is_err(),
+            "非法 phase 必须被 CHECK 拒绝"
+        );
+        // 幂等：再跑一次不报错
+        migrate(&conn).unwrap();
+        assert!(table_exists(&conn, "inject_relay_barriers"));
+    }
+
+    /// **R03-3（Major 1）：老库（上一版屏障表无 `target_pid`）补列幂等**。
+    ///
+    /// 语义：老行的 `target_pid` 取 DEFAULT 0 = 不可核验 → 推进/放行一律拒绝
+    /// （保守：宁可停用自动接力，也不让改绑后的会话借旧证据放行后继）。
+    #[test]
+    fn inject_relay_barriers_migration_adds_target_pid_idempotently() {
+        let conn = Connection::open_in_memory().unwrap();
+        crate::database::schema::init(&conn).unwrap();
+        // 退回上一版形状：无 target_pid 列的表 + 一条已提交屏障老行
+        conn.execute_batch(
+            "DROP TABLE inject_relay_barriers;
+             CREATE TABLE inject_relay_barriers (
+                 session_id          TEXT PRIMARY KEY,
+                 item_id             INTEGER NOT NULL,
+                 phase               TEXT NOT NULL CHECK(phase IN ('awaiting_turn_start','awaiting_terminal')),
+                 dispatch_scan_epoch INTEGER NOT NULL,
+                 agent_type          TEXT NOT NULL,
+                 boot_id             TEXT NOT NULL,
+                 committed           INTEGER NOT NULL DEFAULT 0,
+                 pending_turn_epoch   INTEGER,
+                 updated_at          INTEGER NOT NULL
+             );
+             INSERT INTO inject_relay_barriers
+                 (session_id, item_id, phase, dispatch_scan_epoch, agent_type, boot_id,
+                  committed, pending_turn_epoch, updated_at)
+             VALUES ('s-old', 7, 'awaiting_terminal', 10, 'claude', 'boot-A', 1, NULL, 1000);",
+        )
+        .unwrap();
+        assert!(!column_exists(&conn, "inject_relay_barriers", "target_pid"));
+
+        migrate(&conn).unwrap();
+        assert!(
+            column_exists(&conn, "inject_relay_barriers", "target_pid"),
+            "migrate 必须给老库补出 target_pid 列"
+        );
+        let pid: i64 = conn
+            .query_row(
+                "SELECT target_pid FROM inject_relay_barriers WHERE session_id = 's-old'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(pid, 0, "老行 target_pid = 0（不可核验，保守拒绝推进）");
+
+        // 幂等：再跑一次不报错、值不变
+        migrate(&conn).unwrap();
+        let pid2: i64 = conn
+            .query_row(
+                "SELECT target_pid FROM inject_relay_barriers WHERE session_id = 's-old'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(pid2, 0);
+    }
+
+    #[test]
+    fn r02_followup_relay_identity_migration_is_idempotent_and_keeps_legacy_unverified() {
+        let conn = Connection::open_in_memory().unwrap();
+        crate::database::schema::init(&conn).unwrap();
+        for column in [
+            "previous_turn_id",
+            "target_turn_id",
+            "pending_turn_id",
+            "source_channel",
+            "dispatch_action_id",
+        ] {
+            conn.execute(
+                &format!("ALTER TABLE inject_relay_barriers DROP COLUMN {column}"),
+                [],
+            )
+            .unwrap();
+        }
+        crate::database::dao::inject_relay_barrier::upsert_barrier_conn(
+            &conn,
+            "s-legacy-relay",
+            7,
+            crate::database::dao::inject_relay_barrier::PHASE_AWAITING_TERMINAL,
+            10,
+            "claude",
+            "boot-A",
+            1,
+            4242,
+            1000,
+        )
+        .unwrap();
+
+        migrate(&conn).unwrap();
+        migrate(&conn).unwrap();
+        let barrier =
+            crate::database::dao::inject_relay_barrier::get_barrier_conn(&conn, "s-legacy-relay")
+                .expect("迁移不得删除历史屏障");
+        assert_eq!(barrier.previous_turn_id, None);
+        assert_eq!(barrier.target_turn_id, None);
+        assert_eq!(barrier.pending_turn_id, None);
+        assert_eq!(barrier.source_channel, "");
+        assert_eq!(barrier.dispatch_action_id, "");
+        assert_eq!(barrier.target_pid, 4242, "既有辅助事实原样保留");
     }
 
     // ===== P3-1e（B2 归档主键补 agent_type）：老库重建 + 幂等 =====

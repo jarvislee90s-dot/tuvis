@@ -1,3 +1,4 @@
+import { rememberConfirmedHostId, resetConfirmedHostIdForTests } from "@/mobile/api";
 // 任务 9 红测：OpenCode 原生交互区（原生路由的发送 / 上传门 / 内容冻结 / 未知只核对 /
 // 原生 inbox 的 queue-steer 区分与撤回回读 / 草稿存活 / SSE 断线只刷新不提交）。
 //
@@ -319,6 +320,7 @@ function json(body: unknown, status = 200) {
 }
 
 beforeEach(() => {
+  rememberConfirmedHostId("fixture-host");
   routes = {};
   actionBodies = [];
   verifyCalls = 0;
@@ -344,6 +346,7 @@ beforeEach(() => {
 
 afterEach(() => {
   cleanup();
+  resetConfirmedHostIdForTests();
   vi.useRealTimers();
   vi.unstubAllGlobals();
 });
@@ -584,7 +587,7 @@ function installFetch() {
     if (url.includes("/session-send-info")) {
       return json(routes.info ?? nativeSendInfo());
     }
-    if (/\/session-send$/.test(url)) {
+    if (/\/session-send(?:\/guarded)?$/.test(url)) {
       legacySendCalls += 1;
       return json({ status: "delivered" });
     }
@@ -618,7 +621,14 @@ class FakeXHR {
   onabort: (() => void) | null = null;
   status = 0;
   responseText = "";
-  open(_method: string, _url: string) {}
+  open(method: string, url: string) {
+    const request = new URL(url, window.location.href);
+    expect(method).toBe("POST");
+    expect(request.pathname).toBe("/m/api/v1/session-attachment");
+    expect(request.searchParams.get("expected_host_id")).toBe("fixture-host");
+    expect(request.searchParams.get("agent_type")).toBe("opencode");
+    expect(request.searchParams.get("interaction_route")).toBe("opencode_native");
+  }
   setRequestHeader() {}
   send() {
     uploadStarts += 1;
@@ -675,6 +685,12 @@ function attachmentChip(name: string): HTMLElement {
   return chip;
 }
 
+/** 输入框可先于绑定信息挂载，涉及写操作的测试要等首个视图就绪。 */
+async function waitForNativeView() {
+  await waitFor(() => expect(screen.queryByTestId("native-loading")).toBeNull());
+  expect(screen.queryByTestId("native-load-error")).toBeNull();
+}
+
 /** 等原生面板就绪（send-info → 面板 → 首次 view 读取） */
 async function renderNative(viewOver: Partial<PublicNativeView> = {}) {
   installFetch();
@@ -683,6 +699,7 @@ async function renderNative(viewOver: Partial<PublicNativeView> = {}) {
   render(<MessageComposer session={{ id: "sess-1" }} />);
   const input = (await screen.findByTestId("native-input")) as HTMLTextAreaElement;
   await waitFor(() => expect(viewCalls).toBeGreaterThan(0));
+  await waitForNativeView();
   return input;
 }
 
@@ -706,6 +723,7 @@ async function renderWithView(view: PublicNativeView) {
   render(<MessageComposer session={{ id: view.sessionId }} />);
   const input = (await screen.findByTestId("native-input")) as HTMLTextAreaElement;
   await waitFor(() => expect(viewCalls).toBeGreaterThan(0));
+  await waitForNativeView();
   return input;
 }
 
@@ -797,9 +815,9 @@ describe("OpenCodeNativePanel：原生路由的发送/核对/队列", () => {
     expect(await expectReceipt("confirmed")).toBeTruthy();
     expect(actionBodies).toHaveLength(1);
     expect(legacySendCalls).toBe(0);
-    expect(fetchMock.mock.calls.filter((c) => /\/session-send$/.test(String(c[0])))).toHaveLength(
-      0
-    );
+    expect(
+      fetchMock.mock.calls.filter((c) => /\/session-send(?:\/guarded)?$/.test(String(c[0])))
+    ).toHaveLength(0);
 
     const body = JSON.parse(actionBodies[0]) as {
       actionId: string;
@@ -941,6 +959,7 @@ describe("OpenCodeNativePanel：原生路由的发送/核对/队列", () => {
     const input = await renderNative();
     routes.attachHang = true;
 
+    await waitFor(() => expect(screen.getByTestId("native-file-input")).toBeEnabled());
     fireEvent.change(screen.getByTestId("native-file-input"), {
       target: { files: [new File(["abc"], "a.txt", { type: "text/plain" })] },
     });
@@ -976,6 +995,7 @@ describe("OpenCodeNativePanel：原生路由的发送/核对/队列", () => {
     expect(screen.queryByTestId("native-attachment-limit")).toBeNull();
 
     const tooBig = new File([new Uint8Array(NATIVE_ATTACHMENT_MAX_BYTES + 1)], "big.bin");
+    await waitFor(() => expect(screen.getByTestId("native-file-input")).toBeEnabled());
     fireEvent.change(screen.getByTestId("native-file-input"), { target: { files: [tooBig] } });
 
     const chip = await screen.findByTestId("native-attachment");
@@ -995,6 +1015,7 @@ describe("OpenCodeNativePanel：原生路由的发送/核对/队列", () => {
       size: NATIVE_ATTACHMENT_MAX_BYTES,
     };
     const exact = new File([new Uint8Array(NATIVE_ATTACHMENT_MAX_BYTES)], "five.bin");
+    await waitFor(() => expect(screen.getByTestId("native-file-input")).toBeEnabled());
     fireEvent.change(screen.getByTestId("native-file-input"), { target: { files: [exact] } });
 
     await waitFor(() =>
@@ -1059,12 +1080,14 @@ describe("OpenCodeNativePanel：原生路由的发送/核对/队列", () => {
       const input = await renderNative();
       // 先放一个成功附件：移除失败项后，剩余附件仍应随发送提交
       routes.attach = { path: goodPath, size: 1 };
+      await waitFor(() => expect(screen.getByTestId("native-file-input")).toBeEnabled());
       fireEvent.change(screen.getByTestId("native-file-input"), {
         target: { files: [new File(["ok"], "good.txt", { type: "text/plain" })] },
       });
       await waitFor(() => expect(attachmentChip("good.txt").dataset.status).toBe("ready"));
 
       scenario.arrange();
+      await waitFor(() => expect(screen.getByTestId("native-file-input")).toBeEnabled());
       fireEvent.change(screen.getByTestId("native-file-input"), {
         target: { files: [new File(["bad"], "broken.txt", { type: "text/plain" })] },
       });
@@ -1105,6 +1128,7 @@ describe("OpenCodeNativePanel：原生路由的发送/核对/队列", () => {
   it("纯附件：正文为空也可发送，text 为空且附件路径保留", async () => {
     await renderNative();
     routes.attachHang = true;
+    await waitFor(() => expect(screen.getByTestId("native-file-input")).toBeEnabled());
     fireEvent.change(screen.getByTestId("native-file-input"), {
       target: { files: [new File(["only"], "only.txt", { type: "text/plain" })] },
     });
@@ -1262,6 +1286,7 @@ describe("OpenCodeNativePanel：原生路由的发送/核对/队列", () => {
       { length: count },
       (_, i) => new File([new Uint8Array(size)], i + ".bin")
     );
+    await waitFor(() => expect(screen.getByTestId("native-file-input")).toBeEnabled());
     fireEvent.change(screen.getByTestId("native-file-input"), { target: { files } });
     await waitFor(() => expect(screen.getAllByTestId("native-attachment")).toHaveLength(count));
     expect(uploadStarts).toBe(uploads);
@@ -1392,6 +1417,7 @@ describe("OpenCodeNativePanel：原生路由的发送/核对/队列", () => {
     const input = await renderNative();
     routes.attach = { path: "/Users/me/proj/.tuvis-attachments/sess-1/a.txt", size: 1 };
     routes.actionReject = true; // 网络层异常 → 结果未知 + 锚
+    await waitFor(() => expect(screen.getByTestId("native-file-input")).toBeEnabled());
     fireEvent.change(screen.getByTestId("native-file-input"), {
       target: { files: [new File(["x"], "a.txt")] },
     });
@@ -3147,8 +3173,10 @@ describe("SessionDetail × 原生路由：不挂旧写控件，也不打旧链�
       vi.fn(async (input: RequestInfo | URL) => {
         const url = String(input);
         calls.push(url);
-        if (url.includes("/session-messages")) return json({ messages: [], truncated: false });
-        if (url.includes("/session-files")) return json({ files: [], truncated: false });
+        if (url.includes("/session-messages"))
+          return json({ hostId: "fixture-host", messages: [], truncated: false });
+        if (url.includes("/session-files"))
+          return json({ hostId: "fixture-host", files: [], truncated: false });
         if (url.includes("/session-subagents")) return json({ subagents: [] });
         if (url.includes("/session-send-info")) {
           if (mode === "hang") return new Promise<Response>(() => {});
@@ -3168,7 +3196,15 @@ describe("SessionDetail × 原生路由：不挂旧写控件，也不打旧链�
         if (url.includes("/opencode/events")) throw new Error("EventSource only");
         if (url.includes("/channel")) return json({ via: "lan", limited: false });
         if (url.includes("/host"))
-          return json({ host: { name: "n", platform: "darwin", version: "0", bootId: "b" } });
+          return json({
+            host: {
+              hostId: "fixture-host",
+              name: "n",
+              platform: "darwin",
+              version: "0",
+              bootId: "b",
+            },
+          });
         return json({});
       })
     );
@@ -3217,12 +3253,15 @@ describe("SessionDetail × 原生路由：不挂旧写控件，也不打旧链�
           const url = String(input);
           if (
             init?.method === "POST" &&
-            (url.endsWith("/opencode/actions") || url.endsWith("/session-send"))
+            (url.endsWith("/opencode/actions") ||
+              url.endsWith("/session-send") ||
+              url.endsWith("/session-send/guarded"))
           )
             sendRequests.push(url);
           if (url.includes("/session-files"))
             return Promise.resolve(
               json({
+                hostId: "fixture-host",
                 files: [
                   { path: "/tmp/proj/a.txt", lastSeq: 1, lastTs: 1, hits: 1, modified: true },
                 ],
@@ -3243,9 +3282,16 @@ describe("SessionDetail × 原生路由：不挂旧写控件，也不打旧链�
         })
       );
       routes.attachHang = attachmentState === "pending";
-      render(<SessionDetail session={shellSession("opencode")} onBack={() => {}} />);
+      render(
+        <SessionDetail
+          expectedHostId="fixture-host"
+          session={shellSession("opencode")}
+          onBack={() => {}}
+        />
+      );
       const input = await screen.findByTestId("native-input");
       fireEvent.change(input, { target: { value: "尚未提交" } });
+      await waitFor(() => expect(screen.getByTestId("native-file-input")).toBeEnabled());
       fireEvent.change(screen.getByTestId("native-file-input"), {
         target: { files: [new File(["x"], "draft.txt")] },
       });
@@ -3328,7 +3374,13 @@ describe("SessionDetail × 原生路由：不挂旧写控件，也不打旧链�
         ],
       }),
     });
-    render(<SessionDetail session={shellSession("opencode")} onBack={() => {}} />);
+    render(
+      <SessionDetail
+        expectedHostId="fixture-host"
+        session={shellSession("opencode")}
+        onBack={() => {}}
+      />
+    );
   }
 
   it("原生过程默认收起，即使原生工具结果未标记折叠", async () => {
@@ -3407,7 +3459,13 @@ describe("SessionDetail × 原生路由：不挂旧写控件，也不打旧链�
       })
     );
     await act(async () => {
-      render(<SessionDetail session={shellSession("opencode")} onBack={() => {}} />);
+      render(
+        <SessionDetail
+          expectedHostId="fixture-host"
+          session={shellSession("opencode")}
+          onBack={() => {}}
+        />
+      );
     });
     expect(calls.some((url) => url.includes("/session-send-info"))).toBe(true);
     expect.soft(screen.queryByTestId("opencode-native-panel")).toBeInTheDocument();
@@ -3480,7 +3538,13 @@ describe("SessionDetail × 原生路由：不挂旧写控件，也不打旧链�
           return fallback(input, init);
         })
       );
-      render(<SessionDetail session={shellSession("opencode")} onBack={() => {}} />);
+      render(
+        <SessionDetail
+          expectedHostId="fixture-host"
+          session={shellSession("opencode")}
+          onBack={() => {}}
+        />
+      );
       await waitFor(() => expect(viewAttempts).toBeGreaterThan(0));
       expect(await screen.findByTestId("opencode-native-panel")).toBeInTheDocument();
       if (expectReadError) {
@@ -3528,7 +3592,13 @@ describe("SessionDetail × 原生路由：不挂旧写控件，也不打旧链�
         return oldFetch(input, init);
       })
     );
-    render(<SessionDetail session={shellSession("opencode")} onBack={() => {}} />);
+    render(
+      <SessionDetail
+        expectedHostId="fixture-host"
+        session={shellSession("opencode")}
+        onBack={() => {}}
+      />
+    );
     expect(await screen.findByTestId("card-dock")).toBeTruthy();
   });
 
@@ -3612,7 +3682,13 @@ describe("SessionDetail × 原生路由：不挂旧写控件，也不打旧链�
         return oldFetch(input, init);
       })
     );
-    render(<SessionDetail session={shellSession("opencode")} onBack={() => {}} />);
+    render(
+      <SessionDetail
+        expectedHostId="fixture-host"
+        session={shellSession("opencode")}
+        onBack={() => {}}
+      />
+    );
     await screen.findByTestId("opencode-native-panel");
     policy = "legacy_compatible";
     await act(async () => {
@@ -3632,7 +3708,13 @@ describe("SessionDetail × 原生路由：不挂旧写控件，也不打旧链�
   });
   it("非原生会话：卡片区**首帧**就挂载，不等 send-info（R-2）", async () => {
     installShellFetch({ sendInfo: "hang" });
-    render(<SessionDetail session={shellSession("codex")} onBack={() => {}} />);
+    render(
+      <SessionDetail
+        expectedHostId="fixture-host"
+        session={shellSession("codex")}
+        onBack={() => {}}
+      />
+    );
     // 同步断言：send-info 永远不返回，卡片区仍然在首帧渲染
     expect(screen.getByTestId("card-dock")).toBeTruthy();
     // 审批/模式控件随之在场（不是「等到了才出现」）
@@ -3643,7 +3725,13 @@ describe("SessionDetail × 原生路由：不挂旧写控件，也不打旧链�
     "opencode_native_only_first_frame_never_mounts_legacy: %s",
     async (mode) => {
       installShellFetch({ sendInfo: mode });
-      render(<SessionDetail session={shellSession("opencode")} onBack={() => {}} />);
+      render(
+        <SessionDetail
+          expectedHostId="fixture-host"
+          session={shellSession("opencode")}
+          onBack={() => {}}
+        />
+      );
       expect(await screen.findByTestId("opencode-native-panel")).toBeTruthy();
       expect(screen.queryByTestId("card-dock")).toBeNull();
       await waitFor(() => expect(calls.some((u) => u.includes("/opencode/view"))).toBe(true));
@@ -3692,7 +3780,11 @@ describe("SessionDetail × 原生路由：不挂旧写控件，也不打旧链�
       })
     );
     const { rerender } = render(
-      <SessionDetail session={shellSession("opencode")} onBack={() => {}} />
+      <SessionDetail
+        expectedHostId="fixture-host"
+        session={shellSession("opencode")}
+        onBack={() => {}}
+      />
     );
     await waitFor(() => expect(nativeReads).toBe(1));
     await waitFor(() =>
@@ -3716,12 +3808,16 @@ describe("SessionDetail × 原生路由：不挂旧写控件，也不打旧链�
       expect(nativeReads).toBe(revision);
     }
     await act(async () =>
-      releases.shift()!(json({ messages: [message("在途有效尾部")], truncated: true }))
+      releases.shift()!(
+        json({ hostId: "fixture-host", messages: [message("在途有效尾部")], truncated: true })
+      )
     );
     expect(await screen.findByText("在途有效尾部")).toBeTruthy();
     expect(historyCalls).toBe(2);
     await act(async () =>
-      releases.shift()!(json({ messages: [message("合并刷新最新尾部")], truncated: true }))
+      releases.shift()!(
+        json({ hostId: "fixture-host", messages: [message("合并刷新最新尾部")], truncated: true })
+      )
     );
     expect(await screen.findByText("合并刷新最新尾部")).toBeTruthy();
     expect(historyCalls).toBe(2);
@@ -3729,15 +3825,23 @@ describe("SessionDetail × 原生路由：不挂旧写控件，也不打旧链�
     fireEvent.click(screen.getByTestId("load-more"));
     await waitFor(() => expect(historyCalls).toBe(3));
     rerender(
-      <SessionDetail session={{ ...shellSession("opencode"), id: "sess-new" }} onBack={() => {}} />
+      <SessionDetail
+        expectedHostId="fixture-host"
+        session={{ ...shellSession("opencode"), id: "sess-new" }}
+        onBack={() => {}}
+      />
     );
     await waitFor(() => expect(historyCalls).toBe(4));
     await act(async () =>
-      releases.shift()!(json({ messages: [message("旧会话迟到结果")], truncated: true }))
+      releases.shift()!(
+        json({ hostId: "fixture-host", messages: [message("旧会话迟到结果")], truncated: true })
+      )
     );
     expect(screen.queryByText("旧会话迟到结果")).toBeNull();
     await act(async () =>
-      releases.shift()!(json({ messages: [message("新会话有效尾部")], truncated: true }))
+      releases.shift()!(
+        json({ hostId: "fixture-host", messages: [message("新会话有效尾部")], truncated: true })
+      )
     );
     expect(await screen.findByText("新会话有效尾部")).toBeTruthy();
   });
@@ -3759,7 +3863,7 @@ describe("SessionDetail × 原生路由：不挂旧写控件，也不打旧链�
       "fetch",
       vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
         if (String(input).includes("/session-messages"))
-          return json({ messages: tail, truncated: true });
+          return json({ hostId: "fixture-host", messages: tail, truncated: true });
         if (String(input).includes("/opencode/view"))
           return json(
             nativeView({
@@ -3771,7 +3875,13 @@ describe("SessionDetail × 原生路由：不挂旧写控件，也不打旧链�
         return fallback(input, init);
       })
     );
-    render(<SessionDetail session={shellSession("opencode")} onBack={() => {}} />);
+    render(
+      <SessionDetail
+        expectedHostId="fixture-host"
+        session={shellSession("opencode")}
+        onBack={() => {}}
+      />
+    );
     await waitFor(() => expect(screen.getByText("第405条最新正文")).toBeTruthy());
     expect(screen.getByTestId("native-partial-history")).toBeTruthy();
     tail = [...tail, msg(406, "SSE后最新正文"), msg(407, "SSE后工具终态结果", "tool-result")];
@@ -3811,7 +3921,13 @@ describe("SessionDetail × 原生路由：不挂旧写控件，也不打旧链�
         return fallback(input, init);
       })
     );
-    render(<SessionDetail session={shellSession("opencode")} onBack={() => {}} />);
+    render(
+      <SessionDetail
+        expectedHostId="fixture-host"
+        session={shellSession("opencode")}
+        onBack={() => {}}
+      />
+    );
     await waitFor(() => expect(release).toBeDefined());
     const area = screen.getByTestId("message-area");
     let height = 1000;
@@ -3866,11 +3982,17 @@ describe("SessionDetail × 原生路由：不挂旧写控件，也不打旧链�
       vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
         if (String(input).includes("/opencode/view")) return json(next);
         if (String(input).includes("/session-messages"))
-          return json({ messages: [history], truncated: false });
+          return json({ hostId: "fixture-host", messages: [history], truncated: false });
         return fallback(input, init);
       })
     );
-    render(<SessionDetail session={shellSession("opencode")} onBack={() => {}} />);
+    render(
+      <SessionDetail
+        expectedHostId="fixture-host"
+        session={shellSession("opencode")}
+        onBack={() => {}}
+      />
+    );
     await screen.findByText("原生书签正文");
     screen.getByTestId("message-area").getBoundingClientRect = () => ({ top: 0 }) as DOMRect;
     screen.getByTestId("native-msg-0").getBoundingClientRect = () => ({ bottom: 100 }) as DOMRect;
@@ -3902,7 +4024,13 @@ describe("SessionDetail × 原生路由：不挂旧写控件，也不打旧链�
       preview: history.content,
     });
     cleanup();
-    render(<SessionDetail session={shellSession("opencode")} onBack={() => {}} />);
+    render(
+      <SessionDetail
+        expectedHostId="fixture-host"
+        session={shellSession("opencode")}
+        onBack={() => {}}
+      />
+    );
     await screen.findByText("修订后的原生正文");
     const historyScroll = vi
       .spyOn(Element.prototype, "scrollIntoView")
@@ -3938,6 +4066,7 @@ describe("SessionDetail × 原生路由：不挂旧写控件，也不打旧链�
           if (!String(input).includes("/session-messages")) return fallback(input, init);
           historyReady();
           return json({
+            hostId: "fixture-host",
             messages: [
               {
                 seq: 1,
@@ -3960,7 +4089,13 @@ describe("SessionDetail × 原生路由：不挂旧写控件，也不打旧链�
           });
         })
       );
-      render(<SessionDetail session={{ ...shellSession("opencode"), status }} onBack={() => {}} />);
+      render(
+        <SessionDetail
+          expectedHostId="fixture-host"
+          session={{ ...shellSession("opencode"), status }}
+          onBack={() => {}}
+        />
+      );
       expect(await screen.findByText("原生正文")).toBeVisible();
       await waitFor(() => expect(historyReady).toHaveBeenCalled());
       expect.soft(screen.queryByTestId("summary-banner")).not.toBeInTheDocument();
@@ -4006,7 +4141,13 @@ describe("SessionDetail × 原生路由：不挂旧写控件，也不打旧链�
         return fallback(input, init);
       })
     );
-    render(<SessionDetail session={shellSession("opencode")} onBack={() => {}} />);
+    render(
+      <SessionDetail
+        expectedHostId="fixture-host"
+        session={shellSession("opencode")}
+        onBack={() => {}}
+      />
+    );
     fireEvent.click(await screen.findByTestId("native-msg-2-toggle"));
     expect(screen.getByTestId("tool-args-2")).toHaveTextContent("pnpm build");
 
@@ -4060,7 +4201,11 @@ describe("SessionDetail × 原生路由：不挂旧写控件，也不打旧链�
       "fetch",
       vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
         if (String(input).includes("/session-messages"))
-          return json({ messages: [{ ...message, content: "历史旧结果" }], truncated: true });
+          return json({
+            hostId: "fixture-host",
+            messages: [{ ...message, content: "历史旧结果" }],
+            truncated: true,
+          });
         if (String(input).includes("/opencode/view"))
           return json(
             nativeView({
@@ -4075,7 +4220,11 @@ describe("SessionDetail × 原生路由：不挂旧写控件，也不打旧链�
       })
     );
     const { rerender } = render(
-      <SessionDetail session={shellSession("opencode")} onBack={() => {}} />
+      <SessionDetail
+        expectedHostId="fixture-host"
+        session={shellSession("opencode")}
+        onBack={() => {}}
+      />
     );
     expect(await screen.findByText("原生最新结果")).toBeTruthy();
     expect(screen.queryByText("历史旧结果")).toBeNull();
@@ -4088,7 +4237,11 @@ describe("SessionDetail × 原生路由：不挂旧写控件，也不打旧链�
     fireEvent.click(screen.getByTestId("native-history-switch"));
     expect(await screen.findByText("原生最新结果")).toBeTruthy();
     rerender(
-      <SessionDetail session={{ ...shellSession("opencode"), id: "sess-2" }} onBack={() => {}} />
+      <SessionDetail
+        expectedHostId="fixture-host"
+        session={{ ...shellSession("opencode"), id: "sess-2" }}
+        onBack={() => {}}
+      />
     );
     await screen.findByText("原生最新结果");
     expect(screen.getByTestId("native-history-switch")).toBeTruthy();
@@ -4097,7 +4250,13 @@ describe("SessionDetail × 原生路由：不挂旧写控件，也不打旧链�
 
   it("cardDock 不挂载，且零 /session-queue、零卡片探针", async () => {
     installShellFetch();
-    render(<SessionDetail session={shellSession("opencode")} onBack={() => {}} />);
+    render(
+      <SessionDetail
+        expectedHostId="fixture-host"
+        session={shellSession("opencode")}
+        onBack={() => {}}
+      />
+    );
 
     // 原生面板真的出来了（否则「零探针」可能只是 composer 没渲染）
     expect(await screen.findByTestId("opencode-native-panel")).toBeTruthy();
@@ -4134,15 +4293,16 @@ describe("评审 Blocker 2：强制交回的二次确认", () => {
     const onRouteChanged = vi.fn();
     render(<OpenCodeNativePanel sessionId="sess-1" onRouteChanged={onRouteChanged} />);
     await screen.findByTestId("native-input");
+    await waitForNativeView();
     fireEvent.click(screen.getByTestId("native-return-legacy"));
     await screen.findByTestId("native-return-error");
+    expect(returnBodies).toHaveLength(1);
     expect(JSON.parse(returnBodies[0])).toEqual({
       sessionId: "sess-1",
       bindingToken: "bind_1",
       routeVersion: 1,
     });
     expect(screen.queryByTestId("native-force-offer")).toBeNull();
-    expect(returnBodies).toHaveLength(1);
     expect(onRouteChanged).not.toHaveBeenCalled();
   });
 
@@ -4163,6 +4323,8 @@ describe("评审 Blocker 2：强制交回的二次确认", () => {
     render(<OpenCodeNativePanel sessionId="sess-1" onRouteChanged={onRouteChanged} />);
     await screen.findByTestId("opencode-native-panel");
 
+    await waitFor(() => expect(screen.getByTestId("native-return-legacy")).toBeEnabled());
+    await waitForNativeView();
     fireEvent.click(screen.getByTestId("native-return-legacy"));
     await waitFor(() => expect(returnBodies).toHaveLength(1));
     // 第一次**不带** force（不得静默强推）
@@ -4441,6 +4603,7 @@ describe("OpenCodeNativePanel：原生附件回显（R5c）", () => {
   it("native_attachment_roundtrip_remains_visible_after_refresh", async () => {
     const input = await renderNative();
     routes.attach = { path: sentPath, size: 5 };
+    await waitFor(() => expect(screen.getByTestId("native-file-input")).toBeEnabled());
     fireEvent.change(screen.getByTestId("native-file-input"), {
       target: { files: [new File(["hello"], "中文 space 报告.txt", { type: "text/plain" })] },
     });
@@ -4593,6 +4756,7 @@ describe("T5 预算与纯附件", () => {
     { count: 4, size: NATIVE_ATTACHMENT_MAX_BYTES },
   ])("预算恰好边界可发送 $count/$size", async ({ count, size }) => {
     const input = await renderNative();
+    await waitFor(() => expect(screen.getByTestId("native-file-input")).toBeEnabled());
     fireEvent.change(screen.getByTestId("native-file-input"), {
       target: {
         files: Array.from(
@@ -4620,6 +4784,7 @@ describe("T5 预算与纯附件", () => {
   it("发送中新增附件保留，已确认附件释放预算", async () => {
     const input = await renderNative();
     fireEvent.change(input, { target: { value: "第一条" } });
+    await waitFor(() => expect(screen.getByTestId("native-file-input")).toBeEnabled());
     fireEvent.change(screen.getByTestId("native-file-input"), {
       target: { files: [new File(["a"], "first.txt")] },
     });
@@ -4627,6 +4792,7 @@ describe("T5 预算与纯附件", () => {
     routes.actionHang = true;
     fireEvent.click(screen.getByTestId("native-send"));
     await waitFor(() => expect(actionBodies).toHaveLength(1));
+    await waitFor(() => expect(screen.getByTestId("native-file-input")).toBeEnabled());
     fireEvent.change(screen.getByTestId("native-file-input"), {
       target: { files: [new File(["b"], "second.txt")] },
     });
@@ -4667,7 +4833,13 @@ describe("T5 原生预览边界", () => {
   });
 
   it("图片读取实际响应字节并释放资源，解码失败显示错误", async () => {
-    const bytes = new Uint8Array([137, 80, 78, 71]);
+    // 使用完整 1×1 PNG，通过文件读取层尺寸预算检查后再模拟浏览器解码失败。
+    const bytes = Uint8Array.from(
+      atob(
+        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
+      ),
+      (c) => c.charCodeAt(0)
+    );
     routes.fileResponse = new Response(bytes, { headers: { "content-type": "image/png" } });
     const create = vi.fn(() => "blob:real-file");
     const revoke = vi.fn();
@@ -5446,6 +5618,7 @@ describe("跨绑定的迟到动作回执", () => {
       const state = await setupLateAction();
       try {
         routes.attach = { path: "/tmp/mock-a.txt", size: 1 };
+        await waitFor(() => expect(screen.getByTestId("native-file-input")).toBeEnabled());
         fireEvent.change(screen.getByTestId("native-file-input"), {
           target: { files: [new File(["a"], "a.txt")] },
         });
@@ -5459,6 +5632,7 @@ describe("跨绑定的迟到动作回执", () => {
         await state.switchToB();
         fireEvent.change(input, { target: { value: "B 的草稿" } });
         routes.attach = { path: "/tmp/mock-b.txt", size: 1 };
+        await waitFor(() => expect(screen.getByTestId("native-file-input")).toBeEnabled());
         fireEvent.change(screen.getByTestId("native-file-input"), {
           target: { files: [new File(["b"], "b.txt")] },
         });
@@ -7058,6 +7232,8 @@ describe("I2 服务读取失败：旧视图不再被当作当前可写视图", (
       reasonCode: "OC_RUNTIME_UNVERIFIED",
       reason: "opencode runtime is not verified",
     };
+    // 输入框先于原生路由资格出现，等到真实可发送再检验服务端拒绝回执。
+    await waitFor(() => expect(screen.getByTestId("native-send")).toBeEnabled());
     fireEvent.click(screen.getByTestId("native-send"));
     // 确定未发出：按受控拒绝呈现，不进「未知结果」通道
     // （patch3 O2：OC_RUNTIME_UNVERIFIED 已入 nativeErrorKey 本地化映射——写面与
@@ -7090,6 +7266,8 @@ describe("I2 服务读取失败：旧视图不再被当作当前可写视图", (
       reasonCode: "OC_GATE_SEMANTICS_UNPROVEN",
       reason: "this opencode build has no registered ownership semantics evidence",
     };
+    // 输入框先于原生路由资格出现，等到真实可发送再检验服务端拒绝回执。
+    await waitFor(() => expect(screen.getByTestId("native-send")).toBeEnabled());
     fireEvent.click(screen.getByTestId("native-send"));
     // 双语恢复说明经 nativeErrorKey 单处映射（H05）：机器串与后端英文 reason 不上屏。
     expect(await screen.findByTestId("native-receipt-rejected")).toHaveTextContent(
@@ -7171,6 +7349,8 @@ describe("M2 连接详情的重连宣称限定适用场景", () => {
     });
     render(<OpenCodeNativePanel sessionId="sess-1" allowLegacy={false} />);
     await screen.findByTestId("native-input");
+    // 输入框在首个视图返回前就已挂载，等核验结果就绪后再检查诊断区。
+    await waitForNativeView();
     expect(screen.queryByTestId("native-connection-details")).toBeNull();
     expect(screen.queryByTestId("native-route-notice")).toBeNull();
     // 「必须重连归属才成立」的矛盾宣称不再出现
@@ -7360,6 +7540,7 @@ describe("只读能力变化的展示隔离", () => {
     routes.actionBody = { error: "OC_BINDING_STALE", reasonCode: "OC_BINDING_STALE" };
     render(<OpenCodeNativePanel sessionId="sess-1" />);
     fireEvent.change(await screen.findByTestId("native-input"), { target: { value: "测试消息" } });
+    await waitForNativeView();
     fireEvent.click(screen.getByTestId("native-send"));
     await screen.findByTestId("native-receipt-rejected");
     expect(screen.queryByTestId("native-reselect-owned-button")).toBeNull();
@@ -7838,6 +8019,7 @@ describe("patch5 D-N5-3：死亡代际重选被拒面的常驻重选入口（nat
     routes.view = declinedView(over);
     render(<OpenCodeNativePanel sessionId="sess-1" />);
     await waitFor(() => expect(viewCalls).toBeGreaterThan(0));
+    await waitForNativeView();
   }
 
   it("legacy_pending + 路由行在场：入口渲染，文案取 i18n 同源值且无机器串（en 值不混中文）", async () => {
@@ -8306,7 +8488,7 @@ describe("G4 patch7：已接管详情错误区的重选入口（native-reselect-
     routes.view = nativeView({ route: "legacy", routeReasonCode: "legacy_pending" });
     render(<OpenCodeNativePanel sessionId="sess-1" />);
     await waitFor(() => expect(viewCalls).toBeGreaterThan(0));
-    expect(screen.getByTestId("native-reselect-declined")).toBeTruthy();
+    expect(await screen.findByTestId("native-reselect-declined")).toBeTruthy();
     expect(screen.queryByTestId("native-reselect-owned")).toBeNull();
   });
 
@@ -8501,6 +8683,7 @@ describe("聊天页复审回归", () => {
       const input = await renderNative();
       routes.attach = { path: "/Users/me/proj/.tuvis-attachments/sess-1/a.txt", size: 1 };
       routes.actionReject = true;
+      await waitFor(() => expect(screen.getByTestId("native-file-input")).toBeEnabled());
       fireEvent.change(screen.getByTestId("native-file-input"), {
         target: { files: [new File(["x"], "a.txt")] },
       });

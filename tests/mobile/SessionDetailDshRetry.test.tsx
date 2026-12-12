@@ -24,7 +24,7 @@ const firstDeviceScope = "a".repeat(64);
 const otherDeviceScope = "b".repeat(64);
 
 function detail(target = session) {
-  return <SessionDetail session={target} onBack={() => {}} />;
+  return <SessionDetail expectedHostId="fixture-host" session={target} onBack={() => {}} />;
 }
 
 function composerInput() {
@@ -159,8 +159,14 @@ function installHost(firstResponse: "lost" | "held" = "lost") {
           })
         );
       }
-      switch (url.pathname.split("/").at(-1)) {
+      switch (
+        url.pathname
+          .replace(/\/guarded$/, "")
+          .split("/")
+          .at(-1)
+      ) {
         case "session-send": {
+          expect(url.pathname).toBe("/m/api/v1/session-send/guarded");
           expect(init?.method).toBe("POST");
           const body = JSON.parse(String(init?.body)) as SendBody;
           const scope = new Headers(init?.headers).get("x-tuvis-dsh-retry-scope");
@@ -218,6 +224,7 @@ function installHost(firstResponse: "lost" | "held" = "lost") {
           });
         case "session-messages":
           return Response.json({
+            hostId: "fixture-host",
             messages: [
               {
                 seq: 1,
@@ -232,6 +239,7 @@ function installHost(firstResponse: "lost" | "held" = "lost") {
           });
         case "session-files":
           return Response.json({
+            hostId: "fixture-host",
             files: [
               {
                 path,
@@ -248,7 +256,7 @@ function installHost(firstResponse: "lost" | "held" = "lost") {
         case "file":
           return Response.json({ content: "笔记正文", mime: "text/plain" });
         case "session-queue":
-          return Response.json({ items: queueItems });
+          return Response.json({ hostId: "fixture-host", items: queueItems });
         case "retract":
           queueItems = [];
           return Response.json({ ok: true });
@@ -297,6 +305,8 @@ async function sendAndLoseResponse(host: Host, expectedText = draft) {
   expect(host.posts).toEqual([
     expect.objectContaining({
       actionId: expect.any(String),
+      expectedHostId: "fixture-host",
+      agentType: "dsh",
       instanceId: session.dshInstanceId,
       sessionId: session.id,
       text: expectedText,
@@ -542,6 +552,11 @@ describe("SessionDetail：F02 DSH 未决发送", () => {
     await act(async () => {
       fireEvent.click(within(screen.getByTestId("queue-row-7")).getByTestId("queue-edit"));
     });
+    expect(screen.getByTestId("queue-row-7")).toBeVisible();
+    expect(host.posts).toEqual([original]);
+    await act(async () => {
+      fireEvent.click(screen.getByTestId("queue-recall-confirm-yes"));
+    });
     expect(screen.queryByTestId("queue-row-7")).toBeNull();
     expect(composerInput()).toHaveValue(draft);
 
@@ -599,7 +614,7 @@ describe("SessionDetail：F02 DSH 未决发送", () => {
     expect(host.hostEffects).toEqual(host.posts);
   });
 
-  it("分屏重挂丢失附件标记后，重按相同正文不会创建新动作", async () => {
+  it("分屏重挂后附件与正文都保留，重按相同正文不会创建新动作", async () => {
     const host = installHost();
     await act(async () => {
       render(detail());
@@ -609,8 +624,8 @@ describe("SessionDetail：F02 DSH 未决发送", () => {
     expect(screen.getByTestId(/^attach-chip-/)).toBeVisible();
 
     await openFileSplit();
-    // 不是用户主动移除附件；重挂重建了 Composer，正文仍然是同一份。
-    expect(screen.queryByTestId(/^attach-chip-/)).toBeNull();
+    // 工作区绑定会在重挂后恢复原附件，重按仍须核对同一个动作。
+    expect(screen.getByTestId(/^attach-chip-/)).toHaveTextContent("note.txt");
     expect(host.posts).toEqual([original]);
 
     await expectSameActionOnRetry(host, original);

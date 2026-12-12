@@ -10,7 +10,7 @@
 //   raw method 由服务端 Owner Registry 解析（S3），HTTP 写请求一律不上送；
 // - `unknown_delivery` 是 200 的**明确回执**（S5：不确定结果绝不自动重试、绝不
 //   自动 fallback），不是网络错误——调用方不得按可重试异常处理。
-import { ApiError } from "./api";
+import { ApiError, resolveSessionTargetIdentity, type SessionTargetIdentity } from "./api";
 import {
   parseQuestionSkipFactFrame,
   recordQuestionSkipFactFrame,
@@ -206,6 +206,8 @@ export interface CodexQueueView {
   /** 当前线程存在暂停行。旧后端可能省略暂停字段。 */
   queuePaused?: boolean;
   queuePauseReason?: string | null;
+  /** 当前展示的最早暂停的稳定身份；恢复请求必须原样回传。旧后端缺省 = 不可定向恢复。 */
+  queuePauseToken?: string | null;
   /** 所有暂停行都可在绑定回合到达终态后自动解除。 */
   stopPauseAutoResumes?: boolean;
 }
@@ -213,23 +215,18 @@ export interface CodexQueueView {
 /** 「已进入桌面队列」发送回执 chip（MessageComposer 持有；actionId 是对账锚）。 */
 export interface CodexQueuedReceipt {
   kind: "codexQueued";
-  position: number;
+  position: number | null;
   actionId: string;
 }
 
-/** codexQueued 回执对齐 codex 队列视图真值（2026-10-22 B1 收敛修复）：动作已不在
- *  队列（派发/撤回）→ null（chip 收敛清除）；位次变化 → 跟随；其余 → 原样返回。
- *  纯函数——轮询 effect 每 tick 调用，测试直接钉行为。 */
+/** 对齐队列位次；列表缺席可能是 reserved，保留动作身份并将位次设为未知。 */
 export function reconcileCodexQueuedReceipt(
   prev: CodexQueuedReceipt,
   view: CodexQueueView
-): CodexQueuedReceipt | null {
+): CodexQueuedReceipt {
   const mine = view.actions.find((a) => a.actionId === prev.actionId);
-  if (!mine) return null;
-  if (mine.position !== null && mine.position !== prev.position) {
-    return { ...prev, position: mine.position };
-  }
-  return prev;
+  const position = mine?.position ?? null;
+  return position === prev.position ? prev : { ...prev, position };
 }
 
 /** 平台能力集。false = 该 build 尚未活体验证，不表示协议实现不存在。 */
@@ -273,6 +270,18 @@ export interface ProjectedArtifact {
   unavailableReason: string | null;
 }
 
+/** UI-A：canonical commandExecution 的安全结构化投影。字段值已经由服务端
+ *  脱敏/有界化；status 是 item 原始标量，不能映射成 Turn 成功。 */
+export interface ProjectedCommandExecution {
+  command: string | null;
+  cwd: string | null;
+  output: string | null;
+  status: string | null;
+  exitCode: number | null;
+  redacted: boolean;
+  truncated: boolean;
+}
+
 /** 投影消息（正文条目）。附件字段为兼容扩展：旧载荷缺省时由
  *  `asThreadProjection` 归一化为空数组/0/null，不崩溃。 */
 export interface ProjectedMessage {
@@ -283,6 +292,15 @@ export interface ProjectedMessage {
   ts: number | null;
   /** 稳定回合身份；旧载荷缺省 → null。 */
   turnId?: string | null;
+  /** **兼容扩展（T15）**：Desktop canonical Turn 的原始状态标量（如 completed /
+   *  failed / interrupted / cancelled / inProgress）。仅在该回合无歧义时由服务端
+   *  下发；缺省（旧载荷/缺状态/多副本冲突）→ undefined。**不是终态或成功承诺**：
+   *  消费方必须按白名单自行判定，未知值不得当作 completed。超长畸形值服务端会
+   *  换成 `sha256:<hex>` 摘要（按未知处理）。该字段不参与历史 token，缓存页可能
+   *  保留旧状态——T16 消费时必须限定当前尾窗/新鲜帧，不得把缓存值当实时终态。 */
+  turnStatus?: string | null;
+  /** UI-A：执行项安全结构；旧载荷/脏结构 → undefined，不以 text 猜参数或成功。 */
+  commandExecution?: ProjectedCommandExecution;
   /** 结构化附件；旧载荷缺省 → []。 */
   artifacts?: ProjectedArtifact[];
   /** 完整 canonical 回合的图片卡总数（尾窗裁剪不改变；UI 12 图限额另行展示）。 */
@@ -439,6 +457,11 @@ export interface PendingView {
   fileSummary?: string | null;
   permissionSummary: string | null;
   questions: QuestionView[];
+  /** UI-A：请求参数中稳定回合/item 身份；缺省或脏值 = 无归属，不从 requestKey 猜。 */
+  turnId?: string | null;
+  itemId?: string | null;
+  /** 同源 Turn 的原始状态；没有明确 turnId 时不单独给出。 */
+  turnStatus?: string | null;
 }
 
 /** 内容健康状态（2026-10-18 形态适配）：与写能力（availability）正交——
@@ -579,10 +602,55 @@ async function toApiError(path: string, r: Response): Promise<ApiError> {
  *  拿不到真值宁可报错也不把 loading/unsupported 冒充成 ready 空会话）。 */
 const CONTENT_STATES = new Set(["loading", "ready", "partial", "unsupported"]);
 
-/** 消息兼容归一化（2026-10-20 Task 3）：`turnId`/`artifacts`/`turnImageCount`/
- *  `omittedArtifactCount` 是兼容扩展，旧载荷缺省时补 null/[]/0；其他字段原样保留。
- *  缺省 ≠ 服务端省略：`omittedArtifactCount` 只由后端预算给出，旧载荷不会被伪造成
- *  「有附件被省略」。 */
+function nonEmptyDtoString(value: unknown): string | undefined {
+  return typeof value === "string" && value.trim().length > 0 ? value : undefined;
+}
+
+function asCommandExecution(raw: unknown): ProjectedCommandExecution | undefined {
+  if (raw === null || typeof raw !== "object") return undefined;
+  const value = raw as Record<string, unknown>;
+  const nullableString = (input: unknown): input is string | null =>
+    input === null || typeof input === "string";
+  if (
+    !nullableString(value.command) ||
+    !nullableString(value.cwd) ||
+    !nullableString(value.output) ||
+    !nullableString(value.status) ||
+    !(
+      value.exitCode === null ||
+      (typeof value.exitCode === "number" && Number.isInteger(value.exitCode))
+    ) ||
+    typeof value.redacted !== "boolean" ||
+    typeof value.truncated !== "boolean"
+  ) {
+    return undefined;
+  }
+  return {
+    command: value.command,
+    cwd: value.cwd,
+    output: value.output,
+    status: value.status,
+    exitCode: value.exitCode as number | null,
+    redacted: value.redacted,
+    truncated: value.truncated,
+  };
+}
+
+function normalizePendingView(pending: PendingView): PendingView {
+  const turnId = nonEmptyDtoString(pending.turnId);
+  const itemId = nonEmptyDtoString(pending.itemId);
+  return {
+    ...pending,
+    turnId,
+    itemId,
+    turnStatus: turnId === undefined ? undefined : nonEmptyDtoString(pending.turnStatus),
+  };
+}
+
+/** 消息兼容归一化（2026-10-20 Task 3）：`turnId`/`turnStatus`/`artifacts`/
+ *  `turnImageCount`/`omittedArtifactCount` 是兼容扩展，旧载荷缺省时补 null/[]/0；
+ *  其他字段原样保留。缺省 ≠ 服务端省略：`omittedArtifactCount` 只由后端预算给出，
+ *  旧载荷不会被伪造成「有附件被省略」；`turnStatus` 缺省也不会被伪造成任何终态。 */
 function normalizeProjectedMessage(message: ProjectedMessage): ProjectedMessage {
   const { interactionAnswer, interactionAnswers, ...rest } = message;
   const legacyAnswer = asInteractionAnswer(interactionAnswer);
@@ -593,6 +661,13 @@ function normalizeProjectedMessage(message: ProjectedMessage): ProjectedMessage 
   return {
     ...rest,
     turnId: message.turnId ?? null,
+    // T15：原始状态标量只透出非空字符串；缺省/空串/脏类型 → undefined（保持旧
+    // 载荷形状，且绝不被伪造成任何终态）。
+    turnStatus:
+      typeof message.turnStatus === "string" && message.turnStatus.length > 0
+        ? message.turnStatus
+        : undefined,
+    commandExecution: asCommandExecution(message.commandExecution),
     artifacts: Array.isArray(message.artifacts) ? message.artifacts : [],
     turnImageCount:
       typeof message.turnImageCount === "number" && message.turnImageCount >= 0
@@ -776,6 +851,7 @@ function asThreadProjection(v: unknown): ThreadProjection {
     // 历史代际 token 是兼容扩展：旧载荷缺省补空串（服务端新载荷恒序列化）。
     historyToken: typeof p.historyToken === "string" ? p.historyToken : "",
     messages: p.messages.map(normalizeProjectedMessage),
+    pending: p.pending.map(normalizePendingView),
     // 探测事实（#172/T9a）：老后端不下发 → undefined；下发但形状脏 → 归一。
     // 归一放在守卫之后：投影的**主干**字段缺失仍然按残缺载荷报错（不拿半截 DTO
     // 渲染界面），而探测事实是**附加**只读字段，脏值只降级不致命。
@@ -833,12 +909,23 @@ function asThreadProjection(v: unknown): ThreadProjection {
 
 /** 拉取 Thread 投影（useCodexThread 的轮询/refresh 通道）。
  *  403（设备失效）→ null，与 fetchSendInfo 同语义——由上层全局判废通道处理；
- *  其余非 2xx / 网络异常 / 残缺载荷 → 抛 ApiError。 */
+ *  其余非 2xx / 网络异常 / 残缺载荷 → 抛 ApiError。
+ *
+ *  **C04 / C-1**：可选 `identity`（主机 + 工具，页面打开时冻结）。未传时从已确认
+ *  hostId 派生、工具域固定为 `codex`（本端点只服务 codex 线程）；主机未确认 →
+ *  抛 `HostNotConfirmedError`（`host_required`），**绝不发裸 session_id 请求**。
+ *  同主机换 SID 的延迟响应由调用方的代际守卫作废，本层只保证请求目标正确。 */
 export async function fetchCodexThread(
   sessionId: string,
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  identity?: SessionTargetIdentity
 ): Promise<ThreadProjection | null> {
-  const q = new URLSearchParams({ session_id: sessionId });
+  const target = resolveSessionTargetIdentity(identity, sessionId, { fixedAgentType: "codex" });
+  const q = new URLSearchParams({
+    session_id: sessionId,
+    agent_type: target.agentType,
+    expected_host_id: target.expectedHostId,
+  });
   let r: Response;
   try {
     r = await fetch(`${CODEX_THREAD_PATH}?${q}`, { signal });
@@ -900,6 +987,9 @@ export interface CodexMessagesPageQuery {
   /** 页大小（1..=50）；缺省由服务端按 50 处理。 */
   limit?: number;
   signal?: AbortSignal;
+  /** C04 / C-1：目标身份（主机 + 工具）。缺省从已确认 hostId 派生（工具域固定
+   *  `codex`）；主机未确认 → `HostNotConfirmedError`（不发裸 session_id 请求）。 */
+  identity?: SessionTargetIdentity;
 }
 
 /**
@@ -911,9 +1001,14 @@ export interface CodexMessagesPageQuery {
  * 改变设备失效语义（与 `fetchCodexThread` 的 null 约定分列）。
  */
 export async function fetchCodexMessagesPage(query: CodexMessagesPageQuery): Promise<MessagesPage> {
+  const target = resolveSessionTargetIdentity(query.identity, query.sessionId, {
+    fixedAgentType: "codex",
+  });
   const params = new URLSearchParams({
     session_id: query.sessionId,
     history_token: query.historyToken,
+    agent_type: target.agentType,
+    expected_host_id: target.expectedHostId,
   });
   if (query.beforeId) params.set("before_id", query.beforeId);
   if (query.limit !== undefined) params.set("limit", String(query.limit));
@@ -948,13 +1043,27 @@ export const CODEX_SSE_DEGRADE_AFTER = 3;
  * 由调用方接管轮询。坏帧（截断/代理注入/合法 JSON 但缺字段的残缺载荷）跳过该帧
  * 不断流——与 GET 通道同一形状守卫（asThreadProjection），残缺 DTO 绝不直入
  * onState 渲染出「四档全空」的假界面。
+ *
+ * **C04 / C-1**：第 4 参 `identity`（可选）——订阅是一次目标绑定：建流 URL 带
+ * `agent_type` + `expected_host_id`，**重连沿用同一份值**（本函数内只解析一次）；
+ * 未传时从已确认 hostId 派生（工具域固定 `codex`），主机未确认 →
+ * `HostNotConfirmedError`（不建裸 session_id 的流，也不调 onUnavailable 假装
+ * "通道不可用"——身份缺失是配置错误，由调用方展示原因）。
  */
 export function subscribeCodexThread(
   sessionId: string,
   onState: (s: ThreadProjection, event: "snapshot" | "state") => void,
-  onUnavailable: () => void
+  onUnavailable: () => void,
+  identity?: SessionTargetIdentity
 ): () => void {
-  const path = `${CODEX_THREAD_EVENTS_PATH}?${new URLSearchParams({ session_id: sessionId })}`;
+  // C04：身份在订阅建立时解析一次并冻结——重连 URL 与首建完全一致（不在重连时
+  // 重读可变缓存，避免订阅中途换主机后新连接落到另一台主机）。
+  const target = resolveSessionTargetIdentity(identity, sessionId, { fixedAgentType: "codex" });
+  const path = `${CODEX_THREAD_EVENTS_PATH}?${new URLSearchParams({
+    session_id: sessionId,
+    agent_type: target.agentType,
+    expected_host_id: target.expectedHostId,
+  })}`;
   let es: EventSource | null = null;
   let failures = 0;
   let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
@@ -1322,18 +1431,20 @@ export async function manualResumeCodexAction(
 }
 
 /**
- * 恢复被打断暂停的发送队列（S2：暂停的**唯一**解除出口；幂等——未暂停同样 200
- * `{ok, paused:false}`）。
+ * 用户显式继续发送时省略令牌，清除整线程暂停。定向恢复须携带令牌。`pauseToken` 来自同一份
+ * 队列视图；目标被其他暂停替代时服务端 409，不得改清新暂停。无暂停的重复请求仍
+ * 幂等返回 200 `{ok, paused:false}`。
  */
 export async function resumeCodexQueue(
-  sessionId: string
+  sessionId: string,
+  pauseToken?: string
 ): Promise<{ ok: boolean; paused: boolean }> {
   let r: Response;
   try {
     r = await fetch(CODEX_QUEUE_RESUME_PATH, {
       method: "POST",
       headers: { "content-type": "application/json" },
-      body: JSON.stringify({ sessionId }),
+      body: JSON.stringify({ sessionId, pauseToken }),
     });
   } catch (e) {
     throw networkFail("codex/queue/resume", e);

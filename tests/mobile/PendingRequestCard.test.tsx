@@ -196,8 +196,12 @@ describe("PendingRequestCard：command / permissions 两按钮", () => {
     const onReceipt = vi.fn();
     render(<PendingRequestCard sessionId="s1" request={commandPending()} onReceipt={onReceipt} />);
     expect(screen.getByText("rm -rf build/")).toBeInTheDocument();
+    // 等待处置信息从首帧起保持实色，不参与整卡透明淡入。
+    expect(screen.getByTestId("codex-pending-card")).not.toHaveClass("card-slide-enter");
     expect(screen.getByTestId("codex-pending-approve").textContent).toBe("批准");
     expect(screen.getByTestId("codex-pending-reject").textContent).toBe("拒绝");
+    expect(screen.getByTestId("codex-pending-approve")).toBeEnabled();
+    expect(screen.getByTestId("codex-pending-reject")).toBeEnabled();
     fireEvent.click(screen.getByTestId("codex-pending-approve"));
     const body = (await waitFor(() => respondBodies()))[0];
     // requestKey 永远是 string：大整数 2^53+ 无损（计划 Review Focus 3）
@@ -694,6 +698,47 @@ describe("PendingRequestCard：user_input 阻塞问答", () => {
     expect(body.requestKey).toBe("n:12");
     expect(body.contextToken).toBe("tok-3");
     await waitFor(() => expect(onReceipt).toHaveBeenCalledTimes(1));
+  });
+
+  it("progress copy follows i18n（英文侧本地化，不回落硬编码）", async () => {
+    await i18n.changeLanguage("en");
+    try {
+      render(
+        <PendingRequestCard
+          sessionId="s1"
+          request={userInputPending([question(), question({ id: "q2" })])}
+        />
+      );
+      expect(screen.getByTestId("codex-pending-progress")).toHaveTextContent("Question 1 of 2");
+      expect(screen.getByTestId("codex-pending-progress")).not.toHaveTextContent("／");
+    } finally {
+      await i18n.changeLanguage("zh");
+    }
+  });
+
+  it("four_questions_step_chips_gate_forward_until_current_answered", () => {
+    const four = [1, 2, 3, 4].map((n) =>
+      question({
+        id: `q${n}`,
+        header: "",
+        question: `问题${n}？`,
+        options: [{ label: `选项${n}`, description: "" }],
+      })
+    );
+    render(<PendingRequestCard sessionId="s1" request={userInputPending(four)} />);
+    expect(screen.getByTestId("codex-pending-progress").textContent).toContain("1／4");
+    // 当前题未答：向前跳的题号 chip 禁用（与 Next 同口径），点击不改变当前题
+    const step2 = screen.getByTestId("codex-pending-step-2") as HTMLButtonElement;
+    expect(step2.disabled).toBe(true);
+    fireEvent.click(step2);
+    expect(screen.getByTestId("codex-pending-progress").textContent).toContain("1／4");
+    expect(screen.queryByTestId("codex-q-q3")).toBeNull();
+    // 答完当前题后，向前跳解锁（仍是本地草稿切换，不提交）
+    fireEvent.click(screen.getByTestId("codex-q-q1-opt-0"));
+    expect((screen.getByTestId("codex-pending-step-2") as HTMLButtonElement).disabled).toBe(false);
+    fireEvent.click(screen.getByTestId("codex-pending-step-2"));
+    expect(screen.getByTestId("codex-pending-progress").textContent).toContain("3／4");
+    expect(screen.getByTestId("codex-q-q3")).toBeTruthy();
   });
 
   it("is_other_free_text：isOther=true 允许自由作答；isOther=false 只有选项（无自由输入框）", async () => {
@@ -1311,6 +1356,8 @@ describe("R08 cancel 语义", () => {
     );
     fireEvent.click(screen.getByTestId("codex-pending-reject"));
     await waitFor(() => expect(respondBodies().length).toBe(1));
+    await screen.findByText(i18n.t("mobile.codex.pending.notSent"));
+    expect(screen.getByTestId("codex-pending-cancel-turn")).toBeEnabled();
     fireEvent.click(screen.getByTestId("codex-pending-cancel-turn"));
     await waitFor(() => expect(respondBodies().length).toBe(2));
     const words = respondBodies().map((body) => body.action);

@@ -15,7 +15,13 @@ import { ChevronDown, ChevronRight } from "lucide-react";
 import i18n from "@/i18n";
 import { collapsedLabel, isProcessKind } from "./message-fold";
 import { useMessageRenderers } from "./message-render";
-import { ApiError, fetchSessionFiles, fetchSubagentMessages, type SessionMessage } from "./api";
+import {
+  ApiError,
+  currentConfirmedHostId,
+  fetchSessionFiles,
+  fetchSubagentMessages,
+  type SessionMessage,
+} from "./api";
 import type { Session } from "@/types/session";
 
 /** 自动刷新周期（观察台 §三.3「数秒一拍」）：详情页 10s 轮询的一半——
@@ -29,6 +35,7 @@ const SUBAGENT_PAGE_LIMIT = 200;
 const SUBAGENT_MAX_LIMIT = 1000;
 
 interface SubagentDetailProps {
+  expectedHostId?: string;
   session: Session;
   subagentId: string;
   /** 显示名（来自名单快照；null = 名单未拉到 → 显示 id） */
@@ -111,6 +118,7 @@ export function renderPagedList(paging: {
 
 export default function SubagentDetail({
   session,
+  expectedHostId,
   subagentId,
   subagentName,
   running,
@@ -119,6 +127,8 @@ export default function SubagentDetail({
   fontScale = 1,
   openFile,
 }: SubagentDetailProps) {
+  const [mountedHost] = useState(currentConfirmedHostId);
+  const hostId = expectedHostId ?? mountedHost;
   const [messages, setMessages] = useState<SessionMessage[] | null>(null);
   // 截断即后端省略了更早可见消息：legacy 面与父会话同口径逐级扩窗（200 → 1000）；
   // cursor 面（DSH）尾窗恒 200/页，更早内容由游标逐页补前（见下方 pagingRef）。
@@ -288,7 +298,11 @@ export default function SubagentDetail({
   const [files, setFiles] = useState<Set<string>>(new Set());
   useEffect(() => {
     let alive = true;
-    fetchSessionFiles(session.agentType, session.id, 200, session.dshInstanceId)
+    fetchSessionFiles(session.agentType, session.id, 200, {
+      expectedHostId: hostId,
+      instanceId: session.dshInstanceId,
+      windowIdentity: session.windowIdentity,
+    })
       .then((pg) => {
         if (alive) setFiles(new Set(pg.files.map((f) => f.path)));
       })
@@ -296,7 +310,7 @@ export default function SubagentDetail({
     return () => {
       alive = false;
     };
-  }, [session.agentType, session.id, session.dshInstanceId]);
+  }, [session.agentType, session.id, session.dshInstanceId, session.windowIdentity, hostId]);
 
   const { renderBody } = useMessageRenderers({ openFile, files });
 

@@ -1189,6 +1189,7 @@ fn set_create_error(
 
 fn created_session(sid: &str, directory: &str) -> Session {
     Session {
+        turn_termination: crate::session::TurnTermination::Unknown,
         dsh_instance_id: None,
         dsh_subagent: None,
         id: sid.to_owned(),

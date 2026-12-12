@@ -374,6 +374,8 @@ fn project_records_with_seq(records: &[Value]) -> Result<MessageProjection, Nati
         match record.get("type").and_then(Value::as_str) {
             Some("user") => {
                 messages.push(SessionMessage {
+                    event_id: None,
+
                     blocks: Vec::new(),
                     media: Vec::new(),
                     seq: 0,
@@ -407,6 +409,8 @@ fn project_records_with_seq(records: &[Value]) -> Result<MessageProjection, Nati
                     let body = strip_system_reminder_tags(text);
                     if !body.is_empty() {
                         messages.push(SessionMessage {
+                            event_id: None,
+
                             blocks: Vec::new(),
                             media: Vec::new(),
                             seq: 0,
@@ -606,6 +610,8 @@ fn project_assistant(
                     continue;
                 };
                 messages.push(SessionMessage {
+                    event_id: None,
+
                     blocks: Vec::new(),
                     media: Vec::new(),
                     seq: 0,
@@ -654,6 +660,8 @@ fn project_assistant(
                     }
                 }
                 messages.push(SessionMessage {
+                    event_id: tool_call_ids.get(&call_index).cloned(),
+
                     blocks: Vec::new(),
                     media: Vec::new(),
                     seq: 0,
@@ -676,6 +684,8 @@ fn project_assistant(
                         .or_else(|| block.pointer("/state/content"));
                     if let Some(text) = render_tool_output(output) {
                         messages.push(SessionMessage {
+                            event_id: tool_call_ids.get(&call_index).cloned(),
+
                             blocks: Vec::new(),
                             media: Vec::new(),
                             seq: 0,
@@ -1004,6 +1014,8 @@ fn render_tool_output(output: Option<&Value>) -> Option<String> {
 
 fn assistant_text(text: &str, ts: Option<i64>) -> SessionMessage {
     SessionMessage {
+        event_id: None,
+
         blocks: Vec::new(),
         media: Vec::new(),
         seq: 0,
@@ -9855,6 +9867,8 @@ mod tests {
         std::fs::create_dir_all(&home).unwrap();
         let state_file = tmp.path().join("state/opencode/service.json");
         let card = Session {
+            turn_termination: crate::session::TurnTermination::Unknown,
+
             dsh_instance_id: None,
             dsh_subagent: None,
             id: SESSION_ID.to_string(),
@@ -11766,7 +11780,7 @@ mod tests {
             ]
         })];
         let projection = project_records_with_seq(&records).unwrap();
-        // 三条消息：thinking(0) / tool-call(1) / tool-result(2) / text(3) —— 共 4 条；
+        // 四条消息：thinking(0) / tool-call(1) / tool-result(2) / text(3) —— 共 4 条；
         // 关键是 tool-call 的下标 1 必须映射到 call_q1，其余下标不得映射。
         assert_eq!(
             projection.tool_call_ids.get(&1).map(String::as_str),
@@ -11778,6 +11792,10 @@ mod tests {
             "{:?}",
             projection.tool_call_ids
         );
+        assert_eq!(projection.messages[1].event_id.as_deref(), Some("call_q1"));
+        assert_eq!(projection.messages[2].event_id.as_deref(), Some("call_q1"));
+        assert!(projection.messages[0].event_id.is_none());
+        assert!(projection.messages[3].event_id.is_none());
         assert_eq!(projection.messages[1].kind, "tool-call");
         assert_eq!(
             projection.messages[1].tool_name.as_deref(),

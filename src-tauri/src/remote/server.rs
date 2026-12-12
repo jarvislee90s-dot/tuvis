@@ -570,8 +570,15 @@ pub type ViaHostsSource = dyn Fn() -> Option<(Vec<String>, Vec<String>, Vec<Stri
 pub type ConfirmProbeFn = dyn Fn(&str, &str, &str) -> bool + Send + Sync;
 
 /// 归档删除缝类型（spec §6.1，clippy type_complexity 收敛别名，对齐
-/// [`ConfirmProbeFn`] 先例）：参数 = None（全删）| Some(session_id)。
-pub type ArchiveDeleteFn = dyn Fn(Option<&str>) -> usize + Send + Sync;
+/// [`ConfirmProbeFn`] 先例）：参数 = None（全删）| Some(身份条件)。
+///
+/// **I6（2026-12-02）**：参数从裸 `session_id` 收宽为
+/// [`crate::database::ArchiveDeleteTarget`]——删除必须复现用户看到且仍匹配的身份
+/// （session_id + agent_type + 可选 project_path）。核验与删除在 DAO 内是同一
+/// 语句；`agent_type` 可被 `register_sessions_conn` 原地 UPDATE 改变，裸 id 删除
+/// 会误删「已被另一工具替换的新行」。
+pub type ArchiveDeleteFn =
+    dyn Fn(Option<&crate::database::ArchiveDeleteTarget>) -> usize + Send + Sync;
 
 /// 未读已读缝类型（体验批二修订，clippy type_complexity 收敛别名，对齐
 /// [`ArchiveDeleteFn`] 先例）：参数 = (tool_id, session_id)，与桌面端「叉」
@@ -630,10 +637,37 @@ pub type ScreenProbeFn = dyn Fn(&str, u32) -> Option<Vec<String>> + Send + Sync;
 /// `create_store_root` 推导）；测试注入 tempdir/脚本化假体。
 pub type CreateDiscoverFn = dyn Fn(&str, std::time::SystemTime, &str) -> Vec<String> + Send + Sync;
 
-/// TUI pid 锚定缝类型（C6）：参数 = (tool, 目标目录)。生产 =
-/// `create::find_tui_pid`（30s 轮询，真实 sysinfo 扫描）；测试注入即时
-/// Ok(pid)/Err 假体——真实轮询含 1.2s 步距睡眠，不缝则全链端点测试必烧 30s。
-pub type CreatePidFindFn = dyn Fn(&str, &std::path::Path) -> Result<u32, String> + Send + Sync;
+/// **C05 / R08**：起窗前「该 (tool, dir) 下已存在的会话 id」快照缝。
+///
+/// 用途：物化归属排除「本次创建开始之前就已经存在」的旧会话。旧实现只靠
+/// 「目录 + mtime>since + 首句尾戳」，同目录的旧会话 A 只要在请求开始后有
+/// mtime 更新（例如它仍在运行、继续写日志），就会被误认成本次物化结果。
+///
+/// `Err(reason)` = 已存在但读不出来（fail-closed：调用方不得进入 `done` 判定）；
+/// `Ok(empty)` = 该目录/库尚不存在（新装工具的正常情形，不是错误）。
+pub type CreateBaselineFn =
+    dyn Fn(&str, &str) -> Result<std::collections::HashSet<String>, String> + Send + Sync;
+
+/// **C-8**：锚定结果 = pid + 本次 launch 与目标进程之间**已复核的关联来源**。
+/// `launch_attribution = None` 表示只是找到了一个候选（目录/最新 PID/同名等），
+/// **不是**归属证明——管线必须在发任何键/正文之前 fail-closed。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CreatePidAnchor {
+    pub pid: u32,
+    /// 已证实的关联来源（当前生产唯一取值 = `launch_marker_env`）。
+    pub launch_attribution: Option<&'static str>,
+}
+
+/// TUI pid 锚定缝类型（C6/C-8）：参数 = (tool, 目标目录, **本次 launch 唯一标记**)。
+/// 生产 = `create::find_tui_pid_attributed`（30s 轮询，且只在目标进程环境复核到同一
+/// 标记时才认定归属）；测试注入即时 Ok(pid)/Err 假体——真实轮询含 1.2s 步距睡眠，
+/// 不缝则全链端点测试必烧 30s。
+///
+/// **C-8**：缝签名带 launch 标记是刻意的——任何实现都只能拿到「本次启动的标记」，
+/// 没有标记就无法证明归属；旧的无标记 `find_tui_pid` 只保留给实机探针/兼容调用，
+/// 不接入生产管线。
+pub type CreatePidFindFn =
+    dyn Fn(&str, &std::path::Path, &str) -> Result<CreatePidAnchor, String> + Send + Sync;
 
 /// 起窗入参（**相机内容**：不含任何工具参数决策表——固定 argv 由调用方给）：
 /// - `launch_entry`：**唯一冻结入口**（`program_resolver` 的结论，经 CreateRun 一路
@@ -828,6 +862,16 @@ pub struct CreateTaskShared {
     pub session_id: Option<String>,
     /// 起窗后锚定的 TUI pid
     pub spawned_pid: Option<u32>,
+    /// R08：数字 taskId 只是游标，必须同时匹配原请求与工具才可被查询认领。
+    pub request_id: Option<String>,
+    pub tool: Option<String>,
+    pub project_path: Option<String>,
+    /// **C-8**：已证实的启动归属来源（当前唯一来源 = `launch_marker_env`：目标
+    /// 进程环境复核到本次 launch 唯一标记）。`None` = 未能证明归属——必须如实
+    /// 呈现为「待核对」，不得当作成功或自动跳转依据。
+    pub launch_attribution: Option<String>,
+    /// true = 可能已起窗/写首句但结果未被权威确认，禁止普通重试。
+    pub uncertain: bool,
     /// 仅系统明确没有启动进程时，才允许用户以新请求重试。
     pub retryable_before_launch: bool,
     /// 窗口型请求身份（device, requestId, directory, 意图摘要）——摘要 = 目录 +
@@ -868,6 +912,9 @@ impl WindowRequestIntent {
 /// `next_id`（AtomicU64，计划授权的计数器形态）、`discoverer`（裁决缝）与计划语义
 /// 一一对应，pid_finder / tool_probe / pacer 为计划测试契约（零真实 FS / 零真实
 /// 睡眠 / 确定性工具门）所要求的配套缝，见各字段文档。任务簿仅内存态。
+/// C05：启动实例 → 宿主会话的已证实归属缝类型（生产恒 None；测试可注入）。
+type CreateLaunchAttributionFn = dyn Fn(&str, &str, &str) -> Option<String> + Send + Sync;
+
 pub struct CreateTaskHub {
     /// 任务账本：task_id → 共享态（锁自愈取锁——毒锁不连坐）
     pub tasks: std::sync::Mutex<std::collections::HashMap<u64, CreateTaskShared>>,
@@ -876,6 +923,13 @@ pub struct CreateTaskHub {
     pub next_id: std::sync::atomic::AtomicU64,
     /// 物化发现缝（生产 = discover_new_session + 真实家目录；测试 = tempdir/脚本假体）
     pub discoverer: Box<CreateDiscoverFn>,
+    /// **C05 / R08**：起窗前既有会话快照（生产 = 真实数据根扫描；测试缺省空集）
+    pub baseline_sessions: Box<CreateBaselineFn>,
+    /// **C05**：启动实例 → 宿主会话的**已证实归属**缝。
+    ///
+    /// 生产在真实启动令牌机制落地前恒 `None`（目录/首句/唯一候选只作线索，
+    /// 不作绑定）；测试注入 `request_id → sid` 假体以覆盖「已证实正例」。
+    pub launch_attribution: Box<CreateLaunchAttributionFn>,
     /// TUI pid 锚定缝（生产 = find_tui_pid 30s；测试 = 即时假体）
     pub pid_finder: Box<CreatePidFindFn>,
     /// 工具安装探测缝（C6 工具门第三道）：生产 = `create::tool_installed`（PATH
@@ -961,8 +1015,41 @@ impl CreateTaskHub {
                 };
                 crate::inject::create_discover::discover_new_session(tool, &root, since, dir)
             }),
-            pid_finder: Box::new(|tool, dir| {
-                crate::inject::create::find_tui_pid(tool, dir, std::time::Duration::from_secs(30))
+            baseline_sessions: Box::new(|tool, dir| {
+                let Some(home) = dirs::home_dir() else {
+                    return Err("home_dir_unavailable".to_string());
+                };
+                // C-7：生产基线唯一入口——严格完整性（坏库/坏行/不可读子目录 →
+                // Err → 调用方零起窗、零处置键、零正文），不再经容错发现器把
+                // 读失败吞成空集。
+                crate::inject::create_discover::snapshot_existing_session_ids_for_home(
+                    tool, &home, dir,
+                )
+            }),
+            // 真实启动归属 = 本次 spawn 写入目标进程环境的唯一标记（C-8）：
+            // 目录/最新 PID/同名/同首句都不充分，只有标记复核通过才算证明。
+            // 读不到环境（权限/平台）→ 超时未证明，调用方不注入。
+            //
+            // **C05 SID 归属未交付（2026-12-04 T07 审计）**：这里的返回值是
+            // 「启动实例 → 宿主会话 SID」的**完成臂**归属证明。当前生产没有任何
+            // 可在现行契约内验证 SID 归属的通道（`discover_new_session(tool, root,
+            // since, dir)` 不带 pid，目录 + 尾戳 + 唯一候选都只是线索），因此
+            // 恒 `None`：物化候选一律停在「待核对」，**自动完成未交付**，安全
+            // 降级（零处置键/零正文之外不冒充成功）是本轮可验收口径。不得用
+            // 猜测规则、首句令牌或通用强制 Hook 补位；将来要有可验证的 SID 归属
+            // 证据源时才替换本闭包。
+            launch_attribution: Box::new(|_, _, _| None),
+            pid_finder: Box::new(|tool, dir, launch_marker| {
+                crate::inject::create::find_tui_pid_attributed(
+                    tool,
+                    dir,
+                    std::time::Duration::from_secs(30),
+                    launch_marker,
+                )
+                .map(|pid| CreatePidAnchor {
+                    pid,
+                    launch_attribution: Some(crate::inject::create::LAUNCH_ATTRIBUTION_MARKER_ENV),
+                })
             }),
             // 共用程序定位器（2026-12-08）：新建会话工具门 = 「能解析出绝对入口」
             // （唯一权威，不与旧 PATH 布尔做并集——四家 unresolved 必须受控拒绝，
@@ -1273,7 +1360,19 @@ impl CreateTaskHub {
             tasks: std::sync::Mutex::new(std::collections::HashMap::new()),
             next_id: std::sync::atomic::AtomicU64::new(0),
             discoverer,
-            pid_finder: Box::new(|_, _| Ok(4242)),
+            // 测试缺省：空基线（既有用例的发现缝自带完整候选集）。
+            baseline_sessions: Box::new(|_, _| Ok(std::collections::HashSet::new())),
+            // 测试缺省：无已验证归属（需要「已证实正例」的用例自行覆盖）。
+            launch_attribution: Box::new(|_, _, _| None),
+            // 测试桩模拟「带 launch 标记的成功锚定」（生产路径的同形产物）。
+            // **这不证明生产实现有归因**——生产覆盖见 `production()` 与报告；
+            // 需要「未证明 → 不注入」的用例自行把本桩覆写为 None。
+            pid_finder: Box::new(|_, _, _| {
+                Ok(CreatePidAnchor {
+                    pid: 4242,
+                    launch_attribution: Some(crate::inject::create::LAUNCH_ATTRIBUTION_MARKER_ENV),
+                })
+            }),
             tool_probe: Box::new(|_| true),
             enforce_tool_probe_after_resolve: true,
             program_resolver: Box::new(|tool| {
@@ -1346,9 +1445,19 @@ impl CreateTaskHub {
     /// 单飞占位（原子）：无在飞任务时登记新任务并返回 id；有在飞（phase ≠
     /// done/failed）→ None。终态任务保留在账本（可查、不占额度）。
     pub fn reserve(&self) -> Option<u64> {
-        self.reserve_with_window(None).map(|(id, _)| id)
+        self.reserve_for(None, None, None)
     }
 
+    /// 带原请求身份的单飞占位；旧测试/旧客户端经 [`reserve`] 保持原调用面。
+    pub fn reserve_for(
+        &self,
+        request_id: Option<String>,
+        tool: Option<String>,
+        project_path: Option<String>,
+    ) -> Option<u64> {
+        self.reserve_with_window(None, request_id, tool, project_path)
+            .map(|(id, _)| id)
+    }
     /// 同 (device, requestId) 的既有窗口任务：意图摘要全等 → 幂等命中；同 ID
     /// 异目录/异正文 → Err（调用方回 409，绝不悄悄另发）。
     pub(crate) fn existing_window_request(
@@ -1372,12 +1481,20 @@ impl CreateTaskHub {
 
     /// 窗口型任务占位：同意图幂等命中（new_task=false），异意图 None（409）。
     pub(crate) fn reserve_window(&self, intent: WindowRequestIntent) -> Option<(u64, bool)> {
-        self.reserve_with_window(Some(intent))
+        self.reserve_with_window(
+            Some(intent.clone()),
+            Some(intent.request_id),
+            Some("opencode".into()),
+            Some(intent.directory),
+        )
     }
 
     fn reserve_with_window(
         &self,
         window_request: Option<WindowRequestIntent>,
+        request_id: Option<String>,
+        tool: Option<String>,
+        project_path: Option<String>,
     ) -> Option<(u64, bool)> {
         let mut m = self.tasks.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(intent) = &window_request {
@@ -1405,6 +1522,11 @@ impl CreateTaskHub {
                 detail: None,
                 session_id: None,
                 spawned_pid: None,
+                request_id,
+                tool,
+                project_path,
+                launch_attribution: None,
+                uncertain: false,
                 retryable_before_launch: false,
                 window_request,
             },
@@ -1455,6 +1577,31 @@ pub type SubagentMessageSourceFn = dyn Fn(
     + Send
     + Sync;
 
+/// 动作路径快照读的取用模式。
+///
+/// - [`FreshSessionMode::Cached`]：既有动作路径语义——龄 ≤2s 的快照可直接复用，
+///   超龄补扫、超时降级（`ensure_fresh(2s, 3s)`）；
+/// - [`FreshSessionMode::Forced`]：**必须**等到一次「本次调用之后启动」的扫描
+///   （`ensure_fresh_after`），不接受 ≤2s 缓存快照，也不接受降级快照。批量问答
+///   提交用本模式：Clear spool 的消费发生在扫描线程内，只有强制新鲜扫描才能保证
+///   「发键前」看到 Clear 已落库；降级快照直接按 unavailable 零发键处理。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FreshSessionMode {
+    Cached,
+    Forced,
+}
+
+/// 动作路径快照读注入缝（R03 修复轮 3 / Blocker 1）：**一次调用**返回数据与全部
+/// 决策元数据（[`crate::adapter::scan_bus::FreshSnapshot`]）。生产实现按
+/// [`FreshSessionMode`] 选择 `scan_bus::ensure_fresh(2s, 3s)` 或
+/// `scan_bus::ensure_fresh_after(epoch, 3s)`；测试注入假源（零真实扫描）。
+///
+/// 为什么不能拆成两个缝（数据一个、健康度一个）：那样两次读取可能拿到**不同**的
+/// 快照（超时降级 vs 已发布的健康快照），降级门就会被健康快照骗过——这正是修复轮 2
+/// 的缺陷形态。
+pub type FreshSessionSnapshotFn =
+    dyn Fn(FreshSessionMode) -> crate::adapter::scan_bus::FreshSnapshot + Send + Sync;
+
 pub struct RemoteState {
     /// 会话数据源（P8 同源）：生产 = scan_bus::current_or_scan（读共享快照）；
     /// 测试注入。**显示路径**用本缝（不触发补扫，陈旧上限 = 扫描档位）
@@ -1467,8 +1614,14 @@ pub struct RemoteState {
     /// 动作路径专用：保证快照新鲜（显示路径仍用 session_source 读旧快照）。
     /// 生产 = scan_bus::ensure_fresh（龄超 2s 补扫并等待，上限 3s；超时降级用现有
     /// 快照并告警）。发送/中断/问答/恢复/会话定位等**会写终端**的端点和注入队列
-    /// 只消费本缝——绝不拿陈旧快照定位会话后动手
-    pub fresh_session_source: Box<dyn Fn() -> crate::session::SessionsResponse + Send + Sync>,
+    /// 只消费本缝——绝不拿陈旧快照定位会话后动手。
+    ///
+    /// **R03 修复轮 3（Blocker 1）**：一次调用同时给出 `data / epoch / degraded /
+    /// scanned_at`（[`FreshSessionSnapshotFn`]）。自动接力的降级门必须从**这一份**
+    /// 判，不得再读 `scan_bus::snapshot()`（那是另一份已发布快照，超时降级时多半
+    /// 是健康的 → 门形同虚设）。`fresh_session_source()` 方法在它之上取 `.data`，
+    /// 给所有只关心会话数据的既有消费方。
+    pub fresh_session_snapshot: Box<FreshSessionSnapshotFn>,
     /// C7 配对不确定信号缝（spec §5）：运行进程的 (工具, 项目) 表——/sessions 打标
     /// `pairingAmbiguous`、session-send 成功回执附 `pairingHint`（**只提示不拦截**）。
     /// 生产 = sysinfo 全量快照 + 桌面跳转门同款 `running_projects_from_processes`
@@ -1495,6 +1648,11 @@ pub struct RemoteState {
     /// 会话内容源注入缝（M3 Task 7）：生产 = content::read_session_messages（八工具
     /// 统一出口）；测试注入假源（零接触真实 ~/.zcode ~/.dsh 等数据目录）
     pub message_source: Box<super::content::MessageSourceFn>,
+    /// **确认链严格读源缝**（B2.3 复审 Critical 1）：与 `message_source` 同参数，
+    /// 但**读失败必须返回 Err**（生产 = `content::read_session_messages_strict`）——
+    /// 确认链不得复用展示层的「I/O 错误吞成空页」降级，否则读失败会被当成
+    /// 「没有新消息」甚至据此确认。展示层继续用 `message_source`。
+    pub confirm_source: Box<super::content::MessageSourceFn>,
     /// 文件路径源注入缝（M3 Task 8）：生产 = files::extract_file_paths（复用
     /// content 层读取的泛化提取）；测试注入假源（返回固定路径表）
     pub path_source: Box<super::files::PathSourceFn>,
@@ -1626,6 +1784,26 @@ pub struct RemoteState {
     pub opencode_native: std::sync::Arc<crate::services::opencode_native::NativeHub>,
 }
 
+impl RemoteState {
+    /// 动作路径的**会话数据**读（既有消费方通用入口）：内部调一次
+    /// `fresh_session_snapshot` 并取 `.data`。
+    ///
+    /// **纪律（R03 修复轮 3 / Blocker 1）**：需要健康度/纪元的调用方（注入队列自动
+    /// 接力的降级门）**必须直接调 `fresh_session_snapshot` 拿同一份**，不得用本方法
+    /// 取数据后再去读 `scan_bus::snapshot()`——那是另一份快照，超时降级时会被健康
+    /// 快照掩盖。
+    pub fn fresh_session_source(&self) -> crate::session::SessionsResponse {
+        (self.fresh_session_snapshot)(FreshSessionMode::Cached).data
+    }
+
+    /// **强制新鲜**动作路径快照：等到一次本次调用之后启动的扫描（不接受 ≤2s
+    /// 缓存快照）。超时返回 `degraded=true` 的降级快照——调用方必须按不可用处理，
+    /// 不得继续发键。
+    pub fn forced_session_snapshot(&self) -> crate::adapter::scan_bus::FreshSnapshot {
+        (self.fresh_session_snapshot)(FreshSessionMode::Forced)
+    }
+}
+
 /// API 子路由：业务端点 + /pair/pin + 内层 fallback（未知 API 路径直接 403）+ gate 内层 layer。
 /// 注意：gate 在 `with_state` 之前 `layer`，故它包裹的是**本子路由已注册的全部端点与 fallback**；
 /// 之后 Task 7 从外部追加的静态路由不在本子路由内，天然不过闸（结构隔离，非顺序巧合）。
@@ -1661,7 +1839,7 @@ fn api_router(
         .route("/device-language", post(api::device_language))
         // /ui-config（2026-10-05 UI 改版）：远程端外观配置下发（settings KV 只读缝；
         // PIN 门禁内层 gate 结构性覆盖——新端点不需要各自鉴权代码）
-        .route("/ui-config", get(api::ui_config))
+        .route("/ui-config", get(api::ui_config).put(api::save_ui_config))
         // /official-control（A4）：ZCode 官方远控链接配置只读下发（settings KV，
         // 读取即复验）。PIN 门禁内层 gate 结构性覆盖；移动端无写接口——
         // 保存只走桌面端 Tauri 命令（设计 §4.2「首版桌面编辑」）
@@ -1704,6 +1882,15 @@ fn api_router(
             "/zcode/local-queue/operations",
             get(super::zcode::local_queue_operation),
         )
+        // C07：原 ID 只读核对（GET，纯读，无派发/无桥/无续期）。
+        .route(
+            "/zcode/local-queue/operations/guarded",
+            get(super::zcode::guarded_original_enqueue),
+        )
+        .route(
+            "/zcode/actions/verify/guarded",
+            get(super::zcode::guarded_original_action),
+        )
         .route(
             "/zcode/local-queue/recovery",
             get(super::zcode::local_queue_recovery),
@@ -1738,9 +1925,14 @@ fn api_router(
         // （与其余端点同一内层 gate，不需要额外 middleware）
         .route("/events", get(api::events_with_owner))
         // /session-messages（M3 Task 7）：单会话内容读取（C2 后端，八工具统一出口）
-        .route("/session-messages", get(api::session_messages))
+        .route("/session-messages", get(api::guarded_session_messages))
+        .route(
+            "/session-messages/guarded",
+            get(api::guarded_session_messages),
+        )
         // /session-files（M3 Task 8）：会话涉及的文件路径表（链接化数据源）
-        .route("/session-files", get(api::session_files))
+        .route("/session-files", get(api::guarded_session_files))
+        .route("/session-files/guarded", get(api::guarded_session_files))
         // /session-subagents（2026-10-08 子 agent chip，spec §5.2）：会话运行中子
         // agent 视图（四工具 source 注入缝；PIN 门禁内层 gate 结构性覆盖——新端点
         // 不需要各自鉴权代码；空态唯一权威）
@@ -1771,10 +1963,17 @@ fn api_router(
         // M7 Task 6：注入三端点（PIN 门禁内层 gate 结构性覆盖——新端点不需要各自
         // 鉴权代码；session-send 直发/入队 + send-info 可用性 + queue 视图/插队/撤回）
         .route("/session-send", post(api::session_send))
+        .route("/session-send/guarded", post(api::session_send))
         .route("/session-send-info", get(api::session_send_info))
-        .route("/session-queue", get(api::session_queue))
+        .route("/session-queue", get(api::guarded_session_queue))
+        .route("/session-queue/guarded", get(api::guarded_session_queue))
         .route("/session-queue/jump", post(api::session_queue_jump))
         .route("/session-queue/retract", post(api::session_queue_retract))
+        .route("/session-queue/jump/guarded", post(api::session_queue_jump))
+        .route(
+            "/session-queue/retract/guarded",
+            post(api::session_queue_retract),
+        )
         // Codex Desktop IPC 远程控制：原生投影 / SSE / 动作查询 / 队列查看撤回 /
         // 原生审批与阻塞问答应答。**全部走既有 gated nest**——PIN 门禁内层 gate
         // 结构性覆盖，新端点不需要各自鉴权代码；所有响应 no-store。
@@ -1875,6 +2074,15 @@ fn api_router(
         // 序列；PIN 门禁内层 gate 结构性覆盖，新端点不需要各自鉴权代码）
         .route("/session-question", get(api::session_question))
         .route(
+            "/session-question/submit-batch",
+            post(api::session_question_submit_batch),
+        )
+        // P1：投递认领的证据式恢复（崩溃遗留/部分写后的唯一安全解锁路径）
+        .route(
+            "/session-question/submit-batch/resolve",
+            post(api::session_question_submit_batch_resolve),
+        )
+        .route(
             "/session-question/answer",
             post(api::session_question_answer),
         )
@@ -1888,22 +2096,25 @@ fn api_router(
         .route("/session-mode/menu", get(api::session_mode_menu_read))
         // 2026-09-20：移动端附件上传（落盘会话工作目录 .tuvis-attachments/<会话>/，
         // 路径随消息内联标记注入；PIN 门禁内层 gate 结构性覆盖；20MB 显式上限——
-        // H07 D1：上限在 handler 内以限长读取（axum::body::to_bytes）单点收口，
-        // 超限响应契约 JSON 413 体（{"error":"too_large"}）；不挂 DefaultBodyLimit
-        // 层——框架兜底的通用 413 体不可辨错误码，且会把 handler 的结构化拒绝
-        // 挡成不可达）
+        // handler 内仍以限长读取返回结构化 413，路由层同步设置上限。
         .route(
             "/session-attachment",
-            post(api::session_attachment).layer(axum::Extension(roots)),
+            post(api::session_attachment)
+                .layer::<_, std::convert::Infallible>(axum::Extension(roots))
+                .layer(axum::extract::DefaultBodyLimit::max(
+                    crate::remote::attachments::MAX_ATTACHMENT_BYTES,
+                )),
         )
         // M6R–M9R Task 11：一键 resume 端点（R5，PIN 门禁内层 gate 结构性覆盖，
         // 新端点不需要各自鉴权代码；spawn 缝注入使测试零真开窗）
         .route("/session-open", post(api::session_open))
+        .route("/session-open/guarded", post(api::session_open))
         .route("/session-open/status", get(api::session_open_status))
         // C6 远程新建会话（spec §3/§5）：起窗 + 弹窗处置 + 首句注入 + 物化确认的
         // 异步任务三端点（PIN 门禁内层 gate 结构性覆盖，新端点不需要各自鉴权代码；
         // 任务簿内存态 + 全局单飞 + 审计三类行 create|dialog|send）
         .route("/session-create", post(api::session_create))
+        .route("/session-create/guarded", post(api::session_create))
         .route("/session-create/status", get(api::session_create_status))
         // 图2 单次持久交付状态：配对设备 + 原 requestId 只读核对（内存任务簿丢失后
         // 仍可查；与 taskId status 独立，零 POST、零重投）。继承同一 PIN 门禁。
@@ -1922,6 +2133,13 @@ fn api_router(
         .route("/session-close", post(api::session_close))
         .route("/session-hide", post(api::session_hide))
         .route("/session-unhide", post(api::session_unhide))
+        .route("/session-close/guarded", post(api::session_close))
+        .route("/session-hide/guarded", post(api::session_hide))
+        .route("/session-unhide/guarded", post(api::session_unhide))
+        .route(
+            "/sessions-archived/guarded",
+            axum::routing::delete(api::sessions_archived_delete),
+        )
         // M5 A3：访问密码端点——密码制唯一换 cookie 入口（gate 放行名单同步收口为
         // /pair/pin 精确相等；旧 /pair 直通与 /pair/* 审批路由已删除，未知路径落
         // 内层 fallback 403）
@@ -2355,6 +2573,9 @@ pub(crate) fn test_remote_state_with_native_hub(
     hub: Arc<crate::services::opencode_native::NativeHub>,
 ) -> RemoteState {
     RemoteState {
+        confirm_source: Box::new(|_, _, _| {
+            Err("strict confirmation source unavailable in fixture".into())
+        }),
         ui_config_source: Box::new(|| None),
         subagent_source: Default::default(),
         subagent_message_source: Default::default(),
@@ -2375,22 +2596,30 @@ pub(crate) fn test_remote_state_with_native_hub(
                 version: 0,
             }
         })),
-        fresh_session_source: Box::new(|| crate::session::SessionsResponse {
-            sessions: Vec::new(),
-            total_count: 0,
-            waiting_count: 0,
+        fresh_session_snapshot: Box::new(|_| crate::adapter::scan_bus::FreshSnapshot {
+            data: crate::session::SessionsResponse {
+                sessions: Vec::new(),
+                total_count: 0,
+                waiting_count: 0,
+            },
+            window_creations: Default::default(),
+            version: 0,
+            epoch: 0,
+            degraded: false,
+            scanned_at: std::time::Instant::now(),
+            relay_observations: Vec::new(),
         }),
         store: crate::remote::pairing::DeviceStore::memory(),
         injector: Arc::new(crate::inject::engine::RealInjector),
         resume_spawner: Arc::new(|_: &crate::inject::resume::SpawnSpec| Ok(())),
         create_hub: Arc::new(CreateTaskHub::stub()),
         archive_source: Box::new(Vec::new),
-        archive_delete: Arc::new(|_: Option<&str>| 0usize),
+        archive_delete: Arc::new(|_: Option<&crate::database::ArchiveDeleteTarget>| 0usize),
         confirm_probe: Arc::new(|_, _, _| true),
         dialog_probe: Arc::new(|_, _| None),
         screen_probe: Arc::new(|_, _| None),
         host_source: Box::new(
-            || serde_json::json!({"host": {"name": "test", "platform": "windows", "version": "0.0.0-test"}}),
+            || serde_json::json!({"host": {"hostId":"test-host-stable","name": "test", "platform": "windows", "version": "0.0.0-test"}}),
         ),
         message_source: Box::new(|_, _, _| Err("test".to_string())),
         path_source: Box::new(|_, _, _| (Vec::new(), false)),
@@ -2423,6 +2652,13 @@ pub(crate) fn test_remote_state_with_native_hub(
 }
 
 #[cfg(test)]
+fn fixture_snapshot(
+    source: impl Fn() -> crate::session::SessionsResponse + Send + Sync + 'static,
+) -> Box<FreshSessionSnapshotFn> {
+    Box::new(move |_| source().into())
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use axum::body::Body;
@@ -2432,6 +2668,24 @@ mod tests {
 
     // M4 T0a（编译硬阻断补 import，先例同上）：SSE 流逐帧消费需要 StreamExt::next
     use futures::StreamExt as _;
+
+    // T9 round 4：重启后旧 DB 行的端点级只读闸回归（独立文件，零真实 ~/.tuvis）。
+    #[path = "t9_restart_gate_tests.rs"]
+    mod t9_restart_gate;
+
+    // C04 / R05：`/session-hide` 的 expectedHostId 主机门隔离用例（独立文件，
+    // 与既有 hide/unhide 用例解耦；只读父模块的测试夹具，零生产路径改动）。
+    #[path = "session_hide_host_guard_tests.rs"]
+    mod session_hide_host_guard_tests;
+
+    // C04 / R05：历史归档单删/清空的 expectedHostId 主机门隔离用例（独立文件；
+    // 只锁「拒绝先于 archive_delete 副作用」与正确主机正例，不改生产路径）。
+    #[path = "session_archive_delete_host_guard_tests.rs"]
+    mod session_archive_delete_host_guard_tests;
+
+    // S5 初读前保存：字段来源合并与旧完整替换契约的隔离回归。
+    #[path = "ui_config_s5_provenance_tests.rs"]
+    mod ui_config_s5_provenance_tests;
 
     fn test_state() -> Arc<RemoteState> {
         Arc::new(RemoteState {
@@ -2446,10 +2700,12 @@ mod tests {
             }),
             board_snapshot_source: None,
             // GET/SSE 用例会就地播种；其余端点测试不触发看板，缺省显式留空。
-            fresh_session_source: Box::new(|| crate::session::SessionsResponse {
-                sessions: vec![],
-                total_count: 7,
-                waiting_count: 0,
+            fresh_session_snapshot: Box::new(move |_| {
+                crate::adapter::scan_bus::FreshSnapshot::from(crate::session::SessionsResponse {
+                    sessions: vec![],
+                    total_count: 7,
+                    waiting_count: 0,
+                })
             }),
             store: crate::remote::pairing::DeviceStore::memory(), // 内存库——测试不碰真实 ~/.tuvis
             // GET/SSE 用例会就地播种；其余端点测试不触发看板，缺省显式留空。
@@ -2461,7 +2717,9 @@ mod tests {
             // session-create 用例就地覆盖
             create_hub: create_hub_stub(),
             archive_source: Box::new(Vec::new),
-            archive_delete: std::sync::Arc::new(|_: Option<&str>| 0usize),
+            archive_delete: std::sync::Arc::new(
+                |_: Option<&crate::database::ArchiveDeleteTarget>| 0usize,
+            ),
             // A1 写入确认缝（M9R Task 5）：测试恒命中（首轮即中，零延迟零等待）
             confirm_probe: std::sync::Arc::new(|_, _, _| true),
             // 丁T3：本组测试的对话框在场探针缺省「无法判定」（None）——控制类注入
@@ -2470,11 +2728,12 @@ mod tests {
             screen_probe: std::sync::Arc::new(|_, _| None),
             host_source: Box::new(|| {
                 serde_json::json!({
-                    "host": { "name": "test-host", "platform": "macos", "version": "0.0.0-test" },
+                    "host": { "hostId": "test-host-stable", "name": "test-host", "platform": "macos", "version": "0.0.0-test" },
                     "enabledTools": ["claude"]
                 })
             }),
             // M3 Task 7：本组测试不触 /session-messages，注入恒 Err 的桩
+            confirm_source: Box::new(|_, _, _| Err("测试桩：未注入严格确认源".to_string())),
             message_source: Box::new(|_, _, _| Err("测试桩：未注入内容源".to_string())),
             // 本组测试不触 /session-files /file：注入恒空的路径源
             path_source: Box::new(|_, _, _| (Vec::new(), false)),
@@ -2604,6 +2863,7 @@ mod tests {
             .opencode_native = hub.clone();
 
         let session = crate::session::Session {
+            turn_termination: crate::session::TurnTermination::Unknown,
             dsh_instance_id: None,
             dsh_subagent: None,
             id: "ses-native".into(),
@@ -2730,6 +2990,19 @@ mod tests {
 
     async fn body_string(b: axum::http::Response<Body>) -> String {
         String::from_utf8(b.into_body().collect().await.unwrap().to_bytes().to_vec()).unwrap()
+    }
+
+    /// 测试查询串的 UTF-8 percent-encoding（不新增 crate 依赖）。
+    fn query_encode_for_test(value: &str) -> String {
+        let mut encoded = String::new();
+        for byte in value.bytes() {
+            if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
+                encoded.push(char::from(byte));
+            } else {
+                encoded.push_str(&format!("%{byte:02X}"));
+            }
+        }
+        encoded
     }
 
     /// C6：create 缝束缺省测试装配（安装探测恒真 / pid 锚定即时 Ok(4242) / 物化
@@ -2873,15 +3146,234 @@ mod tests {
 
     // ==== 追加测试（简报单个之外；理由：锁定简报未覆盖但已裁决的契约） ====
 
-    /// 构造请求的收敛助手（cookie / body 可选）
+    /// 夹具主机的稳定 hostId（`inject_state_full` / `open_state` / `create_state` 的
+    /// `host_source` 默认值）。C04 起确认类写端点缺字段一律 fail-closed，故受保护
+    /// 端点的测试请求默认补齐该字段；测试显式提供（含 `""`/错误 id）绝不覆盖。
+    const TEST_HOST_ID: &str = "test-host-stable";
+
+    /// **C04 / C-6 + C-1**：给需要工具身份的**读/上传**端点补查询串身份
+    /// （`agent_type`；附件另补 `expected_host_id`）。只作用于本函数的夹具。
+    fn with_fixture_query_identity(method: &str, uri: &str) -> String {
+        let Some((path, query)) = uri.split_once('?') else {
+            return uri.to_string();
+        };
+        let needs_host = matches!(
+            path.rsplit('/').next(),
+            Some("session-files" | "session-messages" | "session-queue" | "session-attachment")
+        );
+        let needs_tool = path.ends_with("/session-queue")
+            || path.ends_with("/session-queue/guarded")
+            || path.ends_with("/session-attachment")
+            || (method == "GET" && path.ends_with("/codex/thread"))
+            || (method == "GET" && path.ends_with("/codex/thread/messages"))
+            || (method == "GET" && path.ends_with("/codex/thread/events"));
+        if !needs_tool && !needs_host {
+            return uri.to_string();
+        }
+        let mut params: Vec<(String, String)> = query
+            .split('&')
+            .filter(|pair| !pair.is_empty())
+            .map(|pair| {
+                let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
+                (k.to_string(), v.to_string())
+            })
+            .collect();
+        if needs_tool && !params.iter().any(|(k, _)| k == "agent_type") {
+            let sid = params
+                .iter()
+                .find(|(k, _)| k == "session_id")
+                .map(|(_, v)| v.as_str())
+                .unwrap_or("");
+            let tool = if path.contains("/codex/thread") {
+                "codex"
+            } else {
+                fixture_tool_for_session(sid)
+            };
+            params.push(("agent_type".to_string(), tool.to_string()));
+        }
+        if needs_host && !params.iter().any(|(k, _)| k == "expected_host_id") {
+            params.push(("expected_host_id".to_string(), TEST_HOST_ID.to_string()));
+        }
+        let joined = params
+            .into_iter()
+            .map(|(k, v)| format!("{k}={v}"))
+            .collect::<Vec<_>>()
+            .join("&");
+        format!("{path}?{joined}")
+    }
+
+    /// **C04 / C-6** 夹具会话 → 工具映射（与 `inject_state_full` 的会话表同源）：
+    /// 发送/队列点名端点的测试请求据此补齐 `agentType`；未列出的 id 按 claude
+    /// （夹具里的多数会话工具）。
+    fn fixture_tool_for_session(session_id: &str) -> &'static str {
+        match session_id {
+            "sess_b" | "sess_f" => "claude",
+            "sess_d" => "zcode",
+            "sess_7a" | "sess_7a_retract" => "opencode",
+            "sess_c" => "workbuddy",
+            other if other.starts_with("sess_c04_codex") => "codex",
+            _ => "claude",
+        }
+    }
+
+    // 写请求由创建会话夹具的测试线程构造。按夹具实际工具填充身份，不在生产
+    // handler 里推断；req_raw 及显式错误身份仍原样到达门禁。
+    thread_local! {
+        static FIXTURE_TARGETS: std::cell::RefCell<std::collections::HashMap<String, (&'static str,u32)>> =
+            std::cell::RefCell::new(std::collections::HashMap::new());
+    }
+
+    fn is_interactive_write(path: &str) -> bool {
+        matches!(
+            path.strip_prefix("/m/api/v1/"),
+            Some(
+                "session-approve"
+                    | "session-plan-feedback"
+                    | "session-question/answer"
+                    | "session-question/submit-batch"
+                    | "session-question/submit-batch/resolve"
+                    | "session-mode/menu"
+                    | "session-mode/switch"
+            )
+        )
+    }
+
+    /// 受保护写端点：C04 起 `confirmed_host_guard` 在**任何副作用之前**核对
+    /// `expectedHostId`（缺字段 / 空串 / 不匹配一律 409 host_changed）。
+    fn is_confirm_guarded_write(uri: &str) -> bool {
+        let path = uri.split('?').next().unwrap_or(uri);
+        is_interactive_write(path)
+            || path.ends_with("/session-send")
+            || path.ends_with("/session-queue/jump")
+            || path.ends_with("/session-queue/retract")
+            || path.ends_with("/session-open")
+            || path.ends_with("/session-open/guarded")
+            || path.ends_with("/session-create")
+            || path.ends_with("/session-hide")
+            || path.ends_with("/session-hide/guarded")
+            || path.ends_with("/session-close")
+            || path.ends_with("/session-close/guarded")
+            || path.ends_with("/session-unhide")
+            || path.ends_with("/session-unhide/guarded")
+    }
+
+    /// 构造请求的收敛助手（cookie / body 可选）。
+    ///
+    /// 受保护写端点会按夹具主机补齐 `expectedHostId`；`entry().or_insert_with()`
+    /// 只补缺字段——测试显式写入的值（尤其 `""`、错误 id）原样保留。
     fn req(
         method: &str,
         uri: &str,
         cookie: Option<&str>,
         body: Option<&str>,
     ) -> axum::http::Request<Body> {
+        req_impl(method, uri, cookie, body, true)
+    }
+
+    /// 裸请求构造（**不**补齐 `expectedHostId`）：C04 fail-closed 负例专用——
+    /// 必须让请求体真的缺字段，不能用 `req()` 的夹具注入掩盖。
+    fn req_raw(
+        method: &str,
+        uri: &str,
+        cookie: Option<&str>,
+        body: Option<&str>,
+    ) -> axum::http::Request<Body> {
+        req_impl(method, uri, cookie, body, false)
+    }
+
+    fn req_impl(
+        method: &str,
+        uri: &str,
+        cookie: Option<&str>,
+        body: Option<&str>,
+        inject_confirm_host: bool,
+    ) -> axum::http::Request<Body> {
+        // **C04 / C-6 + C-1**：读列表（/session-queue）、附件上传（/session-attachment）
+        // 与受保护队列读同样要求工具身份。夹具按会话 id 约定工具补齐查询串；
+        // 显式传入的值原样保留（失败关闭负例见 c04 独立文件）。
+        let uri_owned = if inject_confirm_host {
+            with_fixture_query_identity(method, uri)
+        } else {
+            uri.to_string()
+        };
+        let uri = uri_owned.as_str();
+        let bound_body = body.map(|raw| {
+            if !inject_confirm_host || !is_confirm_guarded_write(uri) {
+                return raw.to_string();
+            }
+            let Ok(mut value) = serde_json::from_str::<serde_json::Value>(raw) else {
+                return raw.to_string();
+            };
+            let Some(object) = value.as_object_mut() else {
+                return raw.to_string();
+            };
+            object
+                .entry("expectedHostId".to_string())
+                .or_insert_with(|| serde_json::json!(TEST_HOST_ID));
+            if uri.ends_with("/session-create") {
+                static NEXT_REQUEST_ID: std::sync::atomic::AtomicU64 =
+                    std::sync::atomic::AtomicU64::new(1);
+                let request_id = NEXT_REQUEST_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                object.entry("requestId".to_string()).or_insert_with(|| {
+                    serde_json::json!(format!("test-create-request-{request_id}"))
+                });
+            }
+            // **C04 / C-6**：通用发送与队列点名操作在会话 id 之外还要求工具身份
+            // （同 id 不同工具不得混写）。夹具按会话 id 约定工具（见 inject_state_full
+            // 的会话表）；显式写入的值原样保留。
+            if (uri
+                .split('?')
+                .next()
+                .unwrap_or(uri)
+                .ends_with("/session-send")
+                || uri.ends_with("/session-queue/jump")
+                || uri.ends_with("/session-queue/retract"))
+                && !object.contains_key("agentType")
+            {
+                let session_id = object
+                    .get("sessionId")
+                    .and_then(|value| value.as_str())
+                    .unwrap_or("");
+                let agent_type = fixture_tool_for_session(session_id);
+                object.insert("agentType".to_string(), serde_json::json!(agent_type));
+            }
+            let path = uri
+                .split('?')
+                .next()
+                .unwrap_or(uri)
+                .trim_end_matches("/guarded");
+            if is_interactive_write(path)
+                || path.ends_with("/session-open")
+                || path.ends_with("/session-close")
+            {
+                let session_id = object
+                    .get("sessionId")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                let target = FIXTURE_TARGETS.with(|tools| tools.borrow().get(session_id).copied());
+                let tool = target
+                    .map(|(tool, _)| tool)
+                    .unwrap_or_else(|| match session_id {
+                        "dead-9" | "batch-codex-unique" => "codex",
+                        "opencode-target" => "opencode",
+                        "sess_o" => "workbuddy",
+                        _ => fixture_tool_for_session(session_id),
+                    });
+                object
+                    .entry("agentType".to_string())
+                    .or_insert_with(|| serde_json::json!(tool));
+                if path.ends_with("/session-mode/switch") {
+                    if let Some((_, pid)) = target {
+                        object
+                            .entry("expectedPid".to_string())
+                            .or_insert_with(|| serde_json::json!(pid));
+                    }
+                }
+            }
+            value.to_string()
+        });
         let mut b = axum::http::Request::builder().method(method).uri(uri);
-        if body.is_some() {
+        if bound_body.is_some() {
             b = b.header("content-type", "application/json");
         }
         if let Some(c) = cookie {
@@ -2892,8 +3384,8 @@ mod tests {
         b = b.extension(axum::extract::ConnectInfo(
             "127.0.0.1:12345".parse::<std::net::SocketAddr>().unwrap(),
         ));
-        b.body(match body {
-            Some(s) => Body::from(s.to_string()),
+        b.body(match bound_body {
+            Some(s) => Body::from(s),
             None => Body::empty(),
         })
         .unwrap()
@@ -2941,6 +3433,10 @@ mod tests {
         assert_eq!(v["font"], "std");
         assert_eq!(v["radius"], 12);
         assert_eq!(v["accent"], "edge");
+        assert_eq!(v["theme"], "system");
+        assert_eq!(v["textSize"], "standard");
+        assert_eq!(v["uiScale"], 100);
+        assert_eq!(v["hostId"], "test-host-stable");
     }
 
     #[tokio::test]
@@ -2967,6 +3463,82 @@ mod tests {
         assert_eq!(v["font"], "term");
         assert_eq!(v["radius"], 18);
         assert_eq!(v["accent"], "tint");
+        assert_eq!(v["theme"], "system");
+        assert_eq!(v["textSize"], "standard");
+        assert_eq!(v["uiScale"], 100);
+    }
+
+    #[tokio::test]
+    async fn ui_config_put_persists_complete_snapshot_for_original_host() {
+        let state = test_state();
+        let cookie = paired_cookie(&state, "ui-dev-save");
+        let body = r#"{
+            "theme":"dark","textSize":"large","uiScale":125,
+            "daySkin":"lmist","nightSkin":"ndeep","font":"round","radius":22,"accent":"tint",
+            "expectedHostId":"test-host-stable"
+        }"#;
+        let saved = router(state.clone())
+            .oneshot(req("PUT", "/m/api/v1/ui-config", Some(&cookie), Some(body)))
+            .await
+            .unwrap();
+        assert_eq!(saved.status(), 200);
+        let saved_json: serde_json::Value =
+            serde_json::from_str(&body_string(saved).await).unwrap();
+        assert_eq!(saved_json["hostId"], "test-host-stable");
+        assert_eq!(saved_json["textSize"], "large");
+        assert!(saved_json.get("expectedHostId").is_none());
+
+        let read = router(state)
+            .oneshot(req("GET", "/m/api/v1/ui-config", Some(&cookie), None))
+            .await
+            .unwrap();
+        let read_json: serde_json::Value = serde_json::from_str(&body_string(read).await).unwrap();
+        assert_eq!(read_json, saved_json);
+    }
+
+    #[tokio::test]
+    async fn ui_config_put_rejects_wrong_host_invalid_values_and_unpaired_device() {
+        let state = test_state();
+        let cookie = paired_cookie(&state, "ui-dev-reject");
+        let wrong_host = r#"{
+            "theme":"dark","textSize":"large","uiScale":125,
+            "daySkin":"lmist","nightSkin":"ndeep","font":"round","radius":22,"accent":"tint",
+            "expectedHostId":"another-host"
+        }"#;
+        let wrong = router(state.clone())
+            .oneshot(req(
+                "PUT",
+                "/m/api/v1/ui-config",
+                Some(&cookie),
+                Some(wrong_host),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(wrong.status(), 409);
+
+        let invalid = wrong_host
+            .replace("\"uiScale\":125", "\"uiScale\":101")
+            .replace("another-host", "test-host-stable");
+        let invalid = router(state.clone())
+            .oneshot(req(
+                "PUT",
+                "/m/api/v1/ui-config",
+                Some(&cookie),
+                Some(&invalid),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(invalid.status(), 400);
+
+        let unpaired = router(state.clone())
+            .oneshot(req("PUT", "/m/api/v1/ui-config", None, Some(wrong_host)))
+            .await
+            .unwrap();
+        assert_eq!(unpaired.status(), 403);
+        assert!(state
+            .store
+            .with(super::super::appearance::read_saved)
+            .is_none());
     }
 
     /// gate 的滑动 TTL：超窗设备拒绝、活跃设备过闸即刷新 last_seen
@@ -3371,13 +3943,15 @@ mod tests {
                     version: 0,
                 }
             })),
-            fresh_session_source: Box::new(|| {
-                std::thread::sleep(std::time::Duration::from_millis(300));
-                crate::session::SessionsResponse {
-                    sessions: vec![],
-                    total_count: 42,
-                    waiting_count: 0,
-                }
+            fresh_session_snapshot: Box::new(move |_| {
+                crate::adapter::scan_bus::FreshSnapshot::from({
+                    std::thread::sleep(std::time::Duration::from_millis(300));
+                    crate::session::SessionsResponse {
+                        sessions: vec![],
+                        total_count: 42,
+                        waiting_count: 0,
+                    }
+                })
             }),
             store: crate::remote::pairing::DeviceStore::memory(),
             // M7 Task 5：注入器缝——端点测试不触 flush 路径，用生产占位（Windows 为 Err 桩）
@@ -3388,14 +3962,29 @@ mod tests {
             // session-create 用例就地覆盖
             create_hub: create_hub_stub(),
             archive_source: Box::new(Vec::new),
-            archive_delete: std::sync::Arc::new(|_: Option<&str>| 0usize),
+            archive_delete: std::sync::Arc::new(
+                |_: Option<&crate::database::ArchiveDeleteTarget>| 0usize,
+            ),
             // A1 写入确认缝（M9R Task 5）：测试恒命中（首轮即中，零延迟零等待）
             confirm_probe: std::sync::Arc::new(|_, _, _| true),
             // 丁T3：本组测试的对话框在场探针缺省「无法判定」（None）——控制类注入
             // 照常投递；「在场即拒」的用例就地建 state 覆盖为假体（见 mode_switch_* 用例）
             dialog_probe: std::sync::Arc::new(|_, _| None),
             screen_probe: std::sync::Arc::new(|_, _| None),
-            host_source: Box::new(|| serde_json::Value::Null), // 本测试不触 /host
+            // 测试夹具默认下发稳定 hostId：C04/R05 之后，确认类端点会拿它
+            // 与请求携带的 `expectedHostId` 比对（缺字段/空串同样 409；测试请求经
+            // `req()` 自动补齐夹具 hostId）。
+            host_source: Box::new(|| {
+                serde_json::json!({
+                    "host": {
+                        "hostId": "test-host-stable",
+                        "name": "test-host",
+                        "platform": "macos",
+                        "version": "0.0.0-test",
+                    }
+                })
+            }), // 本测试不触 /host
+            confirm_source: Box::new(|_, _, _| Err("测试桩：未注入严格确认源".to_string())),
             message_source: Box::new(|_, _, _| Err("测试桩：未注入内容源".to_string())),
             // 本组测试不触 /session-files /file：注入恒空的路径源
             path_source: Box::new(|_, _, _| (Vec::new(), false)),
@@ -3629,6 +4218,8 @@ mod tests {
                 dsh_instance_id: None,
                 snapshot_version: None,
                 ts: 1,
+                scan_epoch: 0,
+                source_pid: 0,
             });
         let mut body = response.into_body();
         let frame = tokio::time::timeout(Duration::from_secs(2), body.frame())
@@ -3746,6 +4337,8 @@ mod tests {
                 dsh_instance_id: None,
                 snapshot_version: None,
                 ts: 42,
+                scan_epoch: 3,
+                source_pid: 0,
             })
             .unwrap();
         let second = next_frame(&mut body).await;
@@ -3753,7 +4346,12 @@ mod tests {
             second.starts_with("event: transition\n"),
             "增量帧必须是 transition 事件，实际 {second:?}"
         );
-        for key in ["\"sessionId\":\"s1\"", "\"to\":\"processing\"", "\"ts\":42"] {
+        for key in [
+            "\"sessionId\":\"s1\"",
+            "\"to\":\"processing\"",
+            "\"ts\":42",
+            "\"scanEpoch\":3",
+        ] {
             assert!(
                 second.contains(key),
                 "transition 帧缺少 {key}（camelCase wire 契约），实际 {second:?}"
@@ -3837,6 +4435,8 @@ mod tests {
             pid: None,
             snapshot_version: version,
             ts: 1,
+            scan_epoch: 0,
+            source_pid: 0,
         };
         for (id, version) in [("older", 40), ("equal", 41), ("new-a", 42), ("new-b", 42)] {
             state.watcher_tx.send(event(id, Some(version))).unwrap();
@@ -4186,10 +4786,12 @@ mod tests {
                 waiting_count: 0,
             }),
             board_snapshot_source: None,
-            fresh_session_source: Box::new(|| crate::session::SessionsResponse {
-                sessions: vec![],
-                total_count: 0,
-                waiting_count: 0,
+            fresh_session_snapshot: Box::new(move |_| {
+                crate::adapter::scan_bus::FreshSnapshot::from(crate::session::SessionsResponse {
+                    sessions: vec![],
+                    total_count: 0,
+                    waiting_count: 0,
+                })
             }),
             store: crate::remote::pairing::DeviceStore::memory(),
             // M7 Task 5：注入器缝——端点测试不触 flush 路径，用生产占位（Windows 为 Err 桩）
@@ -4200,7 +4802,9 @@ mod tests {
             // session-create 用例就地覆盖
             create_hub: create_hub_stub(),
             archive_source: Box::new(Vec::new),
-            archive_delete: std::sync::Arc::new(|_: Option<&str>| 0usize),
+            archive_delete: std::sync::Arc::new(
+                |_: Option<&crate::database::ArchiveDeleteTarget>| 0usize,
+            ),
             // A1 写入确认缝（M9R Task 5）：测试恒命中（首轮即中，零延迟零等待）
             confirm_probe: std::sync::Arc::new(|_, _, _| true),
             // 丁T3：本组测试的对话框在场探针缺省「无法判定」（None）——控制类注入
@@ -4213,6 +4817,7 @@ mod tests {
                     "enabledTools": ["claude", "zcode"]
                 })
             }),
+            confirm_source: Box::new(|_, _, _| Err("测试桩：未注入严格确认源".to_string())),
             message_source: Box::new(|_, _, _| Err("测试桩：未注入内容源".to_string())),
             // 本组测试不触 /session-files /file：注入恒空的路径源
             path_source: Box::new(|_, _, _| (Vec::new(), false)),
@@ -4635,10 +5240,12 @@ mod tests {
                 waiting_count: 0,
             }),
             board_snapshot_source: None,
-            fresh_session_source: Box::new(|| crate::session::SessionsResponse {
-                sessions: vec![],
-                total_count: 0,
-                waiting_count: 0,
+            fresh_session_snapshot: Box::new(move |_| {
+                crate::adapter::scan_bus::FreshSnapshot::from(crate::session::SessionsResponse {
+                    sessions: vec![],
+                    total_count: 0,
+                    waiting_count: 0,
+                })
             }),
             store: crate::remote::pairing::DeviceStore::memory(),
             // M7 Task 5：注入器缝——端点测试不触 flush 路径，用生产占位（Windows 为 Err 桩）
@@ -4649,14 +5256,29 @@ mod tests {
             // session-create 用例就地覆盖
             create_hub: create_hub_stub(),
             archive_source: Box::new(Vec::new),
-            archive_delete: std::sync::Arc::new(|_: Option<&str>| 0usize),
+            archive_delete: std::sync::Arc::new(
+                |_: Option<&crate::database::ArchiveDeleteTarget>| 0usize,
+            ),
             // A1 写入确认缝（M9R Task 5）：测试恒命中（首轮即中，零延迟零等待）
             confirm_probe: std::sync::Arc::new(|_, _, _| true),
             // 丁T3：本组测试的对话框在场探针缺省「无法判定」（None）——控制类注入
             // 照常投递；「在场即拒」的用例就地建 state 覆盖为假体（见 mode_switch_* 用例）
             dialog_probe: std::sync::Arc::new(|_, _| None),
             screen_probe: std::sync::Arc::new(|_, _| None),
-            host_source: Box::new(|| serde_json::Value::Null),
+            // 测试夹具默认下发稳定 hostId：C04/R05 之后，确认类端点会拿它
+            // 与请求携带的 `expectedHostId` 比对（缺字段/空串同样 409；测试请求经
+            // `req()` 自动补齐夹具 hostId）。
+            host_source: Box::new(|| {
+                serde_json::json!({
+                    "host": {
+                        "hostId": "test-host-stable",
+                        "name": "test-host",
+                        "platform": "macos",
+                        "version": "0.0.0-test",
+                    }
+                })
+            }),
+            confirm_source: Box::new(|_, _, _| Err("测试桩：未注入严格确认源".to_string())),
             message_source: Box::new(move |agent: &str, sid: &str, limit: usize| {
                 cap.lock()
                     .unwrap()
@@ -4673,6 +5295,7 @@ mod tests {
                                 tool_name: None,
                                 tool_args: None,
                                 collapsed: false,
+                                event_id: None,
                                 media: Vec::new(),
                                 blocks: Vec::new(),
                             },
@@ -4685,6 +5308,7 @@ mod tests {
                                 tool_name: Some("Bash".into()),
                                 tool_args: Some(r#"{"cmd":"ls"}"#.into()),
                                 collapsed: true,
+                                event_id: None,
                                 media: Vec::new(),
                                 blocks: Vec::new(),
                             },
@@ -4846,6 +5470,9 @@ mod tests {
     async fn session_messages_omit_older_before_key_when_unsupported_or_oldest() {
         // (a) 非 DSH 面：假 message_source 恒 older_before=None → 键缺席
         let state = Arc::new(RemoteState {
+            confirm_source: Box::new(|_, _, _| {
+                Err("strict confirmation source unavailable in fixture".into())
+            }),
             opencode_native: Arc::new(crate::services::opencode_native::NativeHub::new(
                 crate::remote::pairing::DeviceStore::memory(),
             )),
@@ -4859,25 +5486,30 @@ mod tests {
                 waiting_count: 0,
             }),
             board_snapshot_source: None,
-            fresh_session_source: Box::new(|| crate::session::SessionsResponse {
-                sessions: vec![],
-                total_count: 0,
-                waiting_count: 0,
+            fresh_session_snapshot: crate::remote::server::fixture_snapshot(|| {
+                crate::session::SessionsResponse {
+                    sessions: vec![],
+                    total_count: 0,
+                    waiting_count: 0,
+                }
             }),
             store: crate::remote::pairing::DeviceStore::memory(),
             injector: std::sync::Arc::new(crate::inject::engine::RealInjector),
             resume_spawner: std::sync::Arc::new(|_: &crate::inject::resume::SpawnSpec| Ok(())),
             create_hub: create_hub_stub(),
             archive_source: Box::new(Vec::new),
-            archive_delete: std::sync::Arc::new(|_: Option<&str>| 0usize),
+            archive_delete: std::sync::Arc::new(
+                |_: Option<&crate::database::ArchiveDeleteTarget>| 0usize,
+            ),
             confirm_probe: std::sync::Arc::new(|_, _, _| true),
             dialog_probe: std::sync::Arc::new(|_, _| None),
             screen_probe: std::sync::Arc::new(|_, _| None),
-            host_source: Box::new(|| serde_json::Value::Null),
+            host_source: Box::new(|| serde_json::json!({"host":{"hostId":TEST_HOST_ID}})),
             message_source: Box::new(|_agent: &str, sid: &str, _limit: usize| {
                 if sid == "sess_hit" {
                     Ok(crate::remote::content::MessagesPage {
                         messages: vec![crate::remote::content::SessionMessage {
+                            event_id: None,
                             seq: 0,
                             role: "user".into(),
                             kind: "user".into(),
@@ -4981,23 +5613,28 @@ mod tests {
             Ok(resolver_root.clone())
         }));
         let dsh_state = Arc::new(RemoteState {
+            confirm_source: Box::new(|_, _, _| {
+                Err("strict confirmation source unavailable in fixture".into())
+            }),
             opencode_native: Arc::new(crate::services::opencode_native::NativeHub::new(
                 crate::remote::pairing::DeviceStore::memory(),
             )),
             board_snapshot_source: None,
-            fresh_session_source: Box::new(|| crate::session::SessionsResponse {
-                sessions: vec![{
-                    let mut s = inj_sess(
-                        "session-pg",
-                        crate::session::AgentType::Dsh,
-                        7,
-                        crate::session::SessionStatus::Finished,
-                    );
-                    s.dsh_instance_id = Some("inst-pg".into());
-                    s
-                }],
-                total_count: 1,
-                waiting_count: 0,
+            fresh_session_snapshot: crate::remote::server::fixture_snapshot(|| {
+                crate::session::SessionsResponse {
+                    sessions: vec![{
+                        let mut s = inj_sess(
+                            "session-pg",
+                            crate::session::AgentType::Dsh,
+                            7,
+                            crate::session::SessionStatus::Finished,
+                        );
+                        s.dsh_instance_id = Some("inst-pg".into());
+                        s
+                    }],
+                    total_count: 1,
+                    waiting_count: 0,
+                }
             }),
             session_source: Box::new(|| crate::session::SessionsResponse {
                 sessions: vec![],
@@ -5009,11 +5646,13 @@ mod tests {
             resume_spawner: std::sync::Arc::new(|_: &crate::inject::resume::SpawnSpec| Ok(())),
             create_hub: create_hub_stub(),
             archive_source: Box::new(Vec::new),
-            archive_delete: std::sync::Arc::new(|_: Option<&str>| 0usize),
+            archive_delete: std::sync::Arc::new(
+                |_: Option<&crate::database::ArchiveDeleteTarget>| 0usize,
+            ),
             confirm_probe: std::sync::Arc::new(|_, _, _| true),
             dialog_probe: std::sync::Arc::new(|_, _| None),
             screen_probe: std::sync::Arc::new(|_, _| None),
-            host_source: Box::new(|| serde_json::Value::Null),
+            host_source: Box::new(|| serde_json::json!({"host":{"hostId":TEST_HOST_ID}})),
             message_source: Box::new(|_, _, _| Err("DSH 分支不经该缝".to_string())),
             path_source: Box::new(|_, _, _| (Vec::new(), false)),
             watcher_tx: tokio::sync::broadcast::channel(64).0,
@@ -5114,6 +5753,91 @@ mod tests {
     // 零污染：session_source 注入 tempdir 项目目录的会话，被读文件均为 tempdir 内
     // 现造文件；path_source 注入固定路径表——不触任何真实数据目录
 
+    #[tokio::test]
+    async fn file_missing_parameters_return_reason_codes() {
+        let state = test_state();
+        persist_device(&state, "fe");
+        let app = router(state);
+        for (uri, reason) in [
+            ("/m/api/v1/file?path=hello.txt&expected_host_id=test-host-stable&agent_type=claude", "missing_session_id"),
+            ("/m/api/v1/file?session_id=sess_file&expected_host_id=test-host-stable&agent_type=claude", "missing_path"),
+            ("/m/api/v1/file?session_id=sess_file&path=hello.txt&agent_type=claude", "missing_expected_host_id"),
+            ("/m/api/v1/file?session_id=sess_file&path=hello.txt&expected_host_id=test-host-stable", "missing_agent_type"),
+        ] {
+            let response = app.clone().oneshot(req("GET", uri, Some("mam_device=fe"), None)).await.unwrap();
+            assert_eq!(response.status(), 400, "{reason}");
+            let cache_control = response.headers().get("cache-control").cloned();
+            let body = body_string(response).await;
+            let json: serde_json::Value = serde_json::from_str(&body).unwrap_or(serde_json::Value::Null);
+            assert_eq!(json, serde_json::json!({"error": "bad_request", "reasonCode": reason}), "{reason}");
+            assert_eq!(cache_control.as_ref().and_then(|v| v.to_str().ok()), Some("no-store"));
+        }
+    }
+
+    #[tokio::test]
+    async fn file_wrong_host_returns_conflict_before_session_lookup() {
+        let mut state = test_state();
+        Arc::get_mut(&mut state).unwrap().session_source =
+            Box::new(|| panic!("主机不匹配时不得读取会话快照"));
+        persist_device(&state, "fe");
+        let response = router(state)
+            .oneshot(req("GET", "/m/api/v1/file?session_id=sess_file&path=hello.txt&expected_host_id=wrong-host-B&agent_type=claude", Some("mam_device=fe"), None))
+            .await.unwrap();
+        assert_eq!(response.status(), 409);
+        assert_eq!(header(&response, "cache-control"), "no-store");
+        let body = body_string(response).await;
+        let json: serde_json::Value = serde_json::from_str(&body).unwrap();
+        // T09：409 同时带机器码 reasonCode（前端按两字段任一识别 host_changed）
+        assert_eq!(
+            json,
+            serde_json::json!({"error": "host_changed", "reasonCode": "host_changed"})
+        );
+    }
+
+    /// T09 Major 1：**服务器自己**拿不出 hostId 时不得报 host_changed（那会让前端
+    /// 把「身份暂不可验证」误判成已证换主机并永久失效预览）。503 host_unverified
+    /// 与客户端缺参（400）语义分开，且在任何会话读取之前拒绝。
+    #[tokio::test]
+    async fn file_unverifiable_server_host_is_not_reported_as_host_changed() {
+        let mut state = test_state();
+        {
+            let state_mut = Arc::get_mut(&mut state).unwrap();
+            state_mut.host_source = Box::new(|| serde_json::json!({ "host": {} }));
+            state_mut.session_source = Box::new(|| panic!("服务器身份不可验证时不得读取会话快照"));
+        }
+        persist_device(&state, "fe");
+        // (1) 客户端有目标身份、服务器验证不了自己 → 503 host_unverified
+        let response = router(state.clone())
+            .oneshot(req("GET", "/m/api/v1/file?session_id=sess_file&path=hello.txt&expected_host_id=test-host-stable&agent_type=claude", Some("mam_device=fe"), None))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 503);
+        assert_eq!(header(&response, "cache-control"), "no-store");
+        let body = body_string(response).await;
+        let json: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(
+            json,
+            serde_json::json!({"error": "host_unverified", "reasonCode": "host_unverified"})
+        );
+        // (2) 客户端自己也缺身份 → 仍是可识别的 400（先补本地身份，不落到 503）
+        let response = router(state)
+            .oneshot(req(
+                "GET",
+                "/m/api/v1/file?session_id=sess_file&path=hello.txt&agent_type=claude",
+                Some("mam_device=fe"),
+                None,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 400);
+        let body = body_string(response).await;
+        let json: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(
+            json,
+            serde_json::json!({"error": "bad_request", "reasonCode": "missing_expected_host_id"})
+        );
+    }
+
     /// file / session-files 端点矩阵：gate 403 → 缺参 400 → 会话不存在 404 →
     /// cwd 内文本 200（JSON 载荷 + no-store）→ 图片 200（二进制 + Content-Type）→
     /// 文件不存在、目录、超限和 I/O 错误各返回 403 与对应原因码。
@@ -5123,7 +5847,7 @@ mod tests {
         let cwd = tmp.path().to_str().unwrap().to_string();
         std::fs::write(tmp.path().join("hello.txt"), "hello mam").unwrap();
         std::fs::write(tmp.path().join("pic.png"), [0x89u8, b'P', b'N', b'G']).unwrap();
-        std::fs::write(tmp.path().join("big.txt"), vec![b'a'; 500 * 1024 + 1]).unwrap();
+        std::fs::write(tmp.path().join("big.txt"), vec![b'a'; 20 * 1024 * 1024 + 1]).unwrap();
         let session = crate::session::Session {
             id: "sess_file".into(),
             agent_type: crate::session::AgentType::Claude,
@@ -5144,6 +5868,7 @@ mod tests {
             form: crate::session::ProcessForm::Cli,
             jump_supported: false,
             unread: false,
+            turn_termination: crate::session::TurnTermination::Unknown,
             unread_turned_green_at_ms: None,
             dsh_instance_id: None,
             dsh_subagent: None,
@@ -5162,10 +5887,12 @@ mod tests {
                 }
             }),
             board_snapshot_source: None,
-            fresh_session_source: Box::new(move || crate::session::SessionsResponse {
-                sessions: vec![session.clone()],
-                total_count: 1,
-                waiting_count: 0,
+            fresh_session_snapshot: Box::new(move |_| {
+                crate::adapter::scan_bus::FreshSnapshot::from(crate::session::SessionsResponse {
+                    sessions: vec![session.clone()],
+                    total_count: 1,
+                    waiting_count: 0,
+                })
             }),
             store: crate::remote::pairing::DeviceStore::memory(),
             // M7 Task 5：注入器缝——端点测试不触 flush 路径，用生产占位（Windows 为 Err 桩）
@@ -5176,14 +5903,29 @@ mod tests {
             // session-create 用例就地覆盖
             create_hub: create_hub_stub(),
             archive_source: Box::new(Vec::new),
-            archive_delete: std::sync::Arc::new(|_: Option<&str>| 0usize),
+            archive_delete: std::sync::Arc::new(
+                |_: Option<&crate::database::ArchiveDeleteTarget>| 0usize,
+            ),
             // A1 写入确认缝（M9R Task 5）：测试恒命中（首轮即中，零延迟零等待）
             confirm_probe: std::sync::Arc::new(|_, _, _| true),
             // 丁T3：本组测试的对话框在场探针缺省「无法判定」（None）——控制类注入
             // 照常投递；「在场即拒」的用例就地建 state 覆盖为假体（见 mode_switch_* 用例）
             dialog_probe: std::sync::Arc::new(|_, _| None),
             screen_probe: std::sync::Arc::new(|_, _| None),
-            host_source: Box::new(|| serde_json::Value::Null),
+            // 测试夹具默认下发稳定 hostId：C04/R05 之后，确认类端点会拿它
+            // 与请求携带的 `expectedHostId` 比对（缺字段/空串同样 409；测试请求经
+            // `req()` 自动补齐夹具 hostId）。
+            host_source: Box::new(|| {
+                serde_json::json!({
+                    "host": {
+                        "hostId": "test-host-stable",
+                        "name": "test-host",
+                        "platform": "macos",
+                        "version": "0.0.0-test",
+                    }
+                })
+            }),
+            confirm_source: Box::new(|_, _, _| Err("测试桩：未注入严格确认源".to_string())),
             message_source: Box::new(|_, _, _| Err("测试桩：未注入内容源".to_string())),
             path_source: Box::new(|_, _, _| {
                 (
@@ -5239,8 +5981,8 @@ mod tests {
 
         // (1) gate：无 cookie 访问 file / session-files → 403（nest 内层 gate 结构性覆盖）
         for uri in [
-            "/m/api/v1/file?session_id=sess_file&path=hello.txt",
-            "/m/api/v1/session-files?agent_type=claude&session_id=sess_file",
+            "/m/api/v1/file?expected_host_id=test-host-stable&agent_type=claude&session_id=sess_file&path=hello.txt",
+            "/m/api/v1/session-files?expected_host_id=test-host-stable&agent_type=claude&session_id=sess_file",
         ] {
             let r = app
                 .clone()
@@ -5253,10 +5995,8 @@ mod tests {
         // (2) 缺参 / 空白参数 → 400
         for uri in [
             "/m/api/v1/file?path=hello.txt",
-            "/m/api/v1/file?session_id=sess_file",
-            "/m/api/v1/file?session_id=sess_file&path=",
-            "/m/api/v1/file?session_id=sess_file&path=%20",
-            "/m/api/v1/file?session_id=%20&path=hello.txt",
+            "/m/api/v1/file?expected_host_id=test-host-stable&agent_type=claude&session_id=sess_file",
+            "/m/api/v1/file?expected_host_id=test-host-stable&agent_type=claude&session_id=%20&path=hello.txt",
         ] {
             let r = app
                 .clone()
@@ -5271,20 +6011,42 @@ mod tests {
             .clone()
             .oneshot(req(
                 "GET",
-                "/m/api/v1/file?session_id=sess_miss&path=hello.txt",
+                "/m/api/v1/file?expected_host_id=test-host-stable&agent_type=claude&session_id=sess_miss&path=hello.txt",
                 Some("mam_device=fe"),
                 None,
             ))
             .await
             .unwrap();
         assert_eq!(r.status(), 404, "session_id 不在快照必须 404");
+        let body = body_string(r).await;
+        assert!(body.contains("live_session_required"));
+
+        // Unix 下通过真实权限位、总闸与 handler 验证权限拒绝。
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let locked = tmp.path().join("locked.txt");
+            std::fs::write(&locked, "secret").unwrap();
+            std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o0)).unwrap();
+            let probe = std::fs::File::open(&locked).unwrap_err();
+            assert_eq!(probe.kind(), std::io::ErrorKind::PermissionDenied);
+            let r = app.clone().oneshot(req(
+                "GET",
+                "/m/api/v1/file?expected_host_id=test-host-stable&agent_type=claude&session_id=sess_file&path=locked.txt",
+                Some("mam_device=fe"), None,
+            )).await.unwrap();
+            std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o600)).unwrap();
+            assert_eq!(r.status(), 403);
+            let body = body_string(r).await;
+            assert!(body.contains("permission_denied"), "{body}");
+        }
 
         // (4) cwd 内文本 → 200 JSON {content, mime, size} + no-store（相对路径形态）
         let r = app
             .clone()
             .oneshot(req(
                 "GET",
-                "/m/api/v1/file?session_id=sess_file&path=hello.txt",
+                "/m/api/v1/file?expected_host_id=test-host-stable&agent_type=claude&session_id=sess_file&path=hello.txt",
                 Some("mam_device=fe"),
                 None,
             ))
@@ -5314,7 +6076,7 @@ mod tests {
             .oneshot(req(
                 "GET",
                 &format!(
-                    "/m/api/v1/file?session_id=sess_file&path={}",
+                    "/m/api/v1/file?expected_host_id=test-host-stable&agent_type=claude&session_id=sess_file&path={}",
                     uri_encode(&tmp.path().join("with space.png").to_string_lossy())
                 ),
                 Some("mam_device=fe"),
@@ -5343,7 +6105,7 @@ mod tests {
             .clone()
             .oneshot(req(
                 "GET",
-                "/m/api/v1/file?session_id=sess_file&path=icon.svg",
+                "/m/api/v1/file?expected_host_id=test-host-stable&agent_type=claude&session_id=sess_file&path=icon.svg",
                 Some("mam_device=fe"),
                 None,
             ))
@@ -5369,7 +6131,7 @@ mod tests {
                 .clone()
                 .oneshot(req(
                     "GET",
-                    &format!("/m/api/v1/file?session_id=sess_file&path={path}"),
+                    &format!("/m/api/v1/file?expected_host_id=test-host-stable&agent_type=claude&session_id=sess_file&path={path}"),
                     Some("mam_device=fe"),
                     None,
                 ))
@@ -5396,7 +6158,7 @@ mod tests {
             .clone()
             .oneshot(req(
                 "GET",
-                "/m/api/v1/session-files?agent_type=claude&session_id=sess_file",
+                "/m/api/v1/session-files?expected_host_id=test-host-stable&agent_type=claude&session_id=sess_file",
                 Some("mam_device=fe"),
                 None,
             ))
@@ -5478,6 +6240,7 @@ mod tests {
             form: crate::session::ProcessForm::Cli,
             jump_supported: false,
             unread: false,
+            turn_termination: crate::session::TurnTermination::Unknown,
             unread_turned_green_at_ms: None,
             dsh_instance_id: None,
             dsh_subagent: None,
@@ -5498,10 +6261,12 @@ mod tests {
                 }
             }),
             board_snapshot_source: None,
-            fresh_session_source: Box::new(move || crate::session::SessionsResponse {
-                sessions: vec![session.clone()],
-                total_count: 1,
-                waiting_count: 0,
+            fresh_session_snapshot: Box::new(move |_| {
+                crate::adapter::scan_bus::FreshSnapshot::from(crate::session::SessionsResponse {
+                    sessions: vec![session.clone()],
+                    total_count: 1,
+                    waiting_count: 0,
+                })
             }),
             store: crate::remote::pairing::DeviceStore::memory(),
             injector: std::sync::Arc::new(crate::inject::engine::RealInjector),
@@ -5511,14 +6276,29 @@ mod tests {
             // session-create 用例就地覆盖
             create_hub: create_hub_stub(),
             archive_source: Box::new(Vec::new),
-            archive_delete: std::sync::Arc::new(|_: Option<&str>| 0usize),
+            archive_delete: std::sync::Arc::new(
+                |_: Option<&crate::database::ArchiveDeleteTarget>| 0usize,
+            ),
             // A1 写入确认缝（M9R Task 5）：测试恒命中（首轮即中，零延迟零等待）
             confirm_probe: std::sync::Arc::new(|_, _, _| true),
             // 丁T3：本组测试的对话框在场探针缺省「无法判定」（None）——控制类注入
             // 照常投递；「在场即拒」的用例就地建 state 覆盖为假体（见 mode_switch_* 用例）
             dialog_probe: std::sync::Arc::new(|_, _| None),
             screen_probe: std::sync::Arc::new(|_, _| None),
-            host_source: Box::new(|| serde_json::Value::Null),
+            // 测试夹具默认下发稳定 hostId：C04/R05 之后，确认类端点会拿它
+            // 与请求携带的 `expectedHostId` 比对（缺字段/空串同样 409；测试请求经
+            // `req()` 自动补齐夹具 hostId）。
+            host_source: Box::new(|| {
+                serde_json::json!({
+                    "host": {
+                        "hostId": "test-host-stable",
+                        "name": "test-host",
+                        "platform": "macos",
+                        "version": "0.0.0-test",
+                    }
+                })
+            }),
+            confirm_source: Box::new(|_, _, _| Err("测试桩：未注入严格确认源".to_string())),
             message_source: Box::new(|_, _, _| Err("测试桩：未注入内容源".to_string())),
             path_source: Box::new(|_, _, _| (Vec::new(), false)),
             watcher_tx: tokio::sync::broadcast::channel(64).0,
@@ -5566,7 +6346,7 @@ mod tests {
             .oneshot(req(
                 "GET",
                 &format!(
-                    "/m/api/v1/file?session_id=sess_home&path={}",
+                    "/m/api/v1/file?expected_host_id=test-host-stable&agent_type=claude&session_id=sess_home&path={}",
                     uri_encode(&secret.to_string_lossy())
                 ),
                 Some("mam_device=fe"),
@@ -5599,7 +6379,7 @@ mod tests {
             .oneshot(req(
                 "GET",
                 &format!(
-                    "/m/api/v1/file?session_id=sess_home&path={}",
+                    "/m/api/v1/file?expected_host_id=test-host-stable&agent_type=claude&session_id=sess_home&path={}",
                     uri_encode(&ok_file.to_string_lossy())
                 ),
                 Some("mam_device=fe"),
@@ -5618,7 +6398,7 @@ mod tests {
             .oneshot(req(
                 "GET",
                 &format!(
-                    "/m/api/v1/file?session_id=sess_home&path={}",
+                    "/m/api/v1/file?expected_host_id=test-host-stable&agent_type=claude&session_id=sess_home&path={}",
                     uri_encode(&outside_secret.to_string_lossy())
                 ),
                 Some("mam_device=fe"),
@@ -5636,7 +6416,7 @@ mod tests {
             .oneshot(req(
                 "GET",
                 &format!(
-                    "/m/api/v1/file?session_id=sess_home&path={}",
+                    "/m/api/v1/file?expected_host_id=test-host-stable&agent_type=claude&session_id=sess_home&path={}",
                     uri_encode(&outside_plain.to_string_lossy())
                 ),
                 Some("mam_device=fe"),
@@ -5671,7 +6451,7 @@ mod tests {
                 .oneshot(req(
                     "GET",
                     &format!(
-                        "/m/api/v1/file?session_id=sess_home&path={}",
+                        "/m/api/v1/file?expected_host_id=test-host-stable&agent_type=claude&session_id=sess_home&path={}",
                         uri_encode(&path.to_string_lossy())
                     ),
                     Some("mam_device=fe"),
@@ -5758,10 +6538,14 @@ mod tests {
                     waiting_count: 0,
                 }),
                 board_snapshot_source: None,
-                fresh_session_source: Box::new(|| crate::session::SessionsResponse {
-                    sessions: vec![],
-                    total_count: 7,
-                    waiting_count: 0,
+                fresh_session_snapshot: Box::new(move |_| {
+                    crate::adapter::scan_bus::FreshSnapshot::from(
+                        crate::session::SessionsResponse {
+                            sessions: vec![],
+                            total_count: 7,
+                            waiting_count: 0,
+                        },
+                    )
                 }),
                 store: crate::remote::pairing::DeviceStore::memory(),
                 // M7 Task 5：注入器缝——端点测试不触 flush 路径，用生产占位（Windows 为 Err 桩）
@@ -5772,14 +6556,29 @@ mod tests {
                 // session-create 用例就地覆盖
                 create_hub: create_hub_stub(),
                 archive_source: Box::new(Vec::new),
-                archive_delete: std::sync::Arc::new(|_: Option<&str>| 0usize),
+                archive_delete: std::sync::Arc::new(
+                    |_: Option<&crate::database::ArchiveDeleteTarget>| 0usize,
+                ),
                 // A1 写入确认缝（M9R Task 5）：测试恒命中（首轮即中，零延迟零等待）
                 confirm_probe: std::sync::Arc::new(|_, _, _| true),
                 // 丁T3：本组测试的对话框在场探针缺省「无法判定」（None）——控制类注入
                 // 照常投递；「在场即拒」的用例就地建 state 覆盖为假体（见 mode_switch_* 用例）
                 dialog_probe: std::sync::Arc::new(|_, _| None),
                 screen_probe: std::sync::Arc::new(|_, _| None),
-                host_source: Box::new(|| serde_json::Value::Null),
+                // 测试夹具默认下发稳定 hostId：C04/R05 之后，确认类端点会拿它
+                // 与请求携带的 `expectedHostId` 比对（缺字段/空串同样 409；测试请求经
+                // `req()` 自动补齐夹具 hostId）。
+                host_source: Box::new(|| {
+                    serde_json::json!({
+                        "host": {
+                            "hostId": "test-host-stable",
+                            "name": "test-host",
+                            "platform": "macos",
+                            "version": "0.0.0-test",
+                        }
+                    })
+                }),
+                confirm_source: Box::new(|_, _, _| Err("测试桩：未注入严格确认源".to_string())),
                 message_source: Box::new(|_, _, _| Err("测试桩：未注入内容源".to_string())),
                 path_source: Box::new(|_, _, _| (Vec::new(), false)),
                 watcher_tx: tokio::sync::broadcast::channel(64).0,
@@ -6991,10 +7790,14 @@ mod tests {
                         waiting_count: 0,
                     }),
                     board_snapshot_source: None,
-                    fresh_session_source: Box::new(|| crate::session::SessionsResponse {
-                        sessions: vec![],
-                        total_count: 0,
-                        waiting_count: 0,
+                    fresh_session_snapshot: Box::new(move |_| {
+                        crate::adapter::scan_bus::FreshSnapshot::from(
+                            crate::session::SessionsResponse {
+                                sessions: vec![],
+                                total_count: 0,
+                                waiting_count: 0,
+                            },
+                        )
                     }),
                     store: crate::remote::pairing::DeviceStore::memory(),
                     // M7 Task 5：注入器缝——端点测试不触 flush 路径，用生产占位（Windows 为 Err 桩）
@@ -7006,14 +7809,29 @@ mod tests {
                     // C6：create 缝束缺省 stub（仅 session-create 用例就地覆盖）
                     create_hub: create_hub_stub(),
                     archive_source: Box::new(Vec::new),
-                    archive_delete: std::sync::Arc::new(|_: Option<&str>| 0usize),
+                    archive_delete: std::sync::Arc::new(
+                        |_: Option<&crate::database::ArchiveDeleteTarget>| 0usize,
+                    ),
                     // A1 写入确认缝（M9R Task 5）：测试恒命中（首轮即中，零延迟零等待）
                     confirm_probe: std::sync::Arc::new(|_, _, _| true),
                     // 丁T3：本组测试的对话框在场探针缺省「无法判定」（None）——控制类注入
                     // 照常投递；「在场即拒」的用例就地建 state 覆盖为假体（见 mode_switch_* 用例）
                     dialog_probe: std::sync::Arc::new(|_, _| None),
                     screen_probe: std::sync::Arc::new(|_, _| None),
-                    host_source: Box::new(|| serde_json::Value::Null),
+                    // 测试夹具默认下发稳定 hostId：C04/R05 之后，确认类端点会拿它
+                    // 与请求携带的 `expectedHostId` 比对（缺字段/空串同样 409；测试请求经
+                    // `req()` 自动补齐夹具 hostId）。
+                    host_source: Box::new(|| {
+                        serde_json::json!({
+                            "host": {
+                                "hostId": "test-host-stable",
+                                "name": "test-host",
+                                "platform": "macos",
+                                "version": "0.0.0-test",
+                            }
+                        })
+                    }),
+                    confirm_source: Box::new(|_, _, _| Err("测试桩：未注入严格确认源".to_string())),
                     message_source: Box::new(|_, _, _| Err("测试桩：未注入内容源".to_string())),
                     path_source: Box::new(|_, _, _| (Vec::new(), false)),
                     watcher_tx: tokio::sync::broadcast::channel(64).0,
@@ -7129,20 +7947,34 @@ mod tests {
     /// 既有键位断言不受影响，fail 语义同源）
     /// 注入器桩（记录派发，不真注入）。
     ///
-    /// **零投递断言的盲区（复评 M3，如实申报，本轮不改）**：本桩覆写了
+    /// **零投递断言的盲区（复评 M3）——Task 3 已收口草稿路**：本桩覆写了
     /// [`crate::inject::engine::Injector`] 的 `locate_and_inject` /
-    /// `locate_and_send_key` / `locate_and_send_key_spec` 三条（有记录），但**未覆写**
-    /// 默认方法 `locate_and_inject_draft_spec`（草稿注入）与
-    /// `locate_and_send_backspaces_spec`（批量退格）——`inject/engine.rs` 的默认实现
-    /// 恒返回 `Err` 且**不记录**。故凡「零投递」断言（含止血门用例）覆盖的只有前三条；
-    /// 若将来有路径经这两条默认方法被误触达，用例拿到的是 Err 而非「记录非空」，
-    /// **不会被判红**（属断言面缺口，不是行为已正确）。收口办法：在桩里补这两个方法
-    /// 并把调用推进同一份记录表（本轮不动：会改变既有用例的 Err 语义面，属独立改动）。
+    /// `locate_and_send_key` / `locate_and_send_key_spec` 三条（有记录）；
+    /// `locate_and_inject_draft_spec` / `..._deadline` 已补覆写并推进**同一份** `calls`
+    /// 记录表（草稿路径的 Windows 双提交/盲 Tab 断言因此可见）。
+    /// `locate_and_send_backspaces_spec`（批量退格）仍未覆写——默认实现恒 Err 且不记录；
+    /// 收口办法同草稿路，留待后续任务（本任务不触达）。
     struct FakeInjector {
         calls: std::sync::Mutex<Vec<(u32, String)>>,
         key_calls: std::sync::Mutex<Vec<(u32, String)>>,
         key_spec_calls: std::sync::Mutex<Vec<(u32, String, crate::inject::families::TuiFamily)>>,
         fail: Option<&'static str>,
+        /// true = 该平台通道要求**已绑定的真实屏读目标**（macOS 注入路径：
+        /// `ScreenReadTarget::current(pid)`）才构成写能力证据。缺省 false 维持
+        /// 既有用例的「有屏即证据」语义；需要锁目标绑定判据的用例用 `Self::bound()`。
+        /// 只被 macOS 的 `bound()` / `requires_bound_target()` 使用，跨平台门控一致。
+        #[cfg(target_os = "macos")]
+        requires_bound_target: bool,
+        /// 写入成功但控制台复位失败的码（第八轮复审 Important 1：切档臂必须
+        /// 仍报 key_sent + 复位故障提示，不得压成 failed）。
+        release_fault: Option<u32>,
+        /// **仅正文/草稿**写入路径注入的复位故障（第十轮复审 Important 4：
+        /// 与按键故障分开，避免「每步同一故障码」无法证明来源）。
+        release_fault_text: Option<u32>,
+        /// **仅指定键**写入路径注入的复位故障（`None` = 所有键）。
+        release_fault_key: Option<(&'static str, u32)>,
+        /// 指定键写入**失败**（Esc 失败等分步失败路径）。
+        key_fail_on: Option<&'static str>,
     }
 
     impl FakeInjector {
@@ -7152,6 +7984,30 @@ mod tests {
                 key_calls: std::sync::Mutex::new(Vec::new()),
                 key_spec_calls: std::sync::Mutex::new(Vec::new()),
                 fail: None,
+                #[cfg(target_os = "macos")]
+                requires_bound_target: false,
+                release_fault: None,
+                release_fault_text: None,
+                release_fault_key: None,
+                key_fail_on: None,
+            })
+        }
+        /// 要求绑定屏读目标的假体：屏文本可用但没有 `ScreenReadTarget` 时，
+        /// GET 的写能力/菜单/审批 token 都必须按「无目标证据」降级。
+        /// 仅 macOS 用例消费（其余平台的注入器默认不要求绑定目标）。
+        #[cfg(target_os = "macos")]
+        fn bound() -> std::sync::Arc<Self> {
+            std::sync::Arc::new(Self {
+                calls: std::sync::Mutex::new(Vec::new()),
+                key_calls: std::sync::Mutex::new(Vec::new()),
+                key_spec_calls: std::sync::Mutex::new(Vec::new()),
+                fail: None,
+                #[cfg(target_os = "macos")]
+                requires_bound_target: true,
+                release_fault: None,
+                release_fault_text: None,
+                release_fault_key: None,
+                key_fail_on: None,
             })
         }
         fn failing(reason: &'static str) -> std::sync::Arc<Self> {
@@ -7160,7 +8016,27 @@ mod tests {
                 key_calls: std::sync::Mutex::new(Vec::new()),
                 key_spec_calls: std::sync::Mutex::new(Vec::new()),
                 fail: Some(reason),
+                #[cfg(target_os = "macos")]
+                requires_bound_target: false,
+                release_fault: None,
+                release_fault_text: None,
+                release_fault_key: None,
+                key_fail_on: None,
             })
+        }
+        /// 仅正文写入注入复位故障（按键不受影响）。
+        fn with_text_release_fault(code: u32) -> std::sync::Arc<Self> {
+            let mut inj = Self::ok();
+            let inner = std::sync::Arc::get_mut(&mut inj).expect("新建 Arc 独占");
+            inner.release_fault_text = Some(code);
+            inj
+        }
+        /// 仅指定键注入复位故障（正文/其他键不受影响）。
+        fn with_key_release_fault(key: &'static str, code: u32) -> std::sync::Arc<Self> {
+            let mut inj = Self::ok();
+            let inner = std::sync::Arc::get_mut(&mut inj).expect("新建 Arc 独占");
+            inner.release_fault_key = Some((key, code));
+            inj
         }
         fn recorded(&self) -> Vec<(u32, String)> {
             self.calls.lock().unwrap().clone()
@@ -7177,6 +8053,53 @@ mod tests {
         fn name(&self) -> &'static str {
             "fake"
         }
+        // 脚本屏按读次推进。不要让系统调度延迟把「读到不同档」变成「超时未读到」。
+        fn settle_mode_readback_for_test(&self, _delay: std::time::Duration) {
+            std::thread::yield_now();
+        }
+
+        fn supports_draft_injection(&self) -> bool {
+            // 测试假体模拟具备无回车草稿通道的平台（Windows ConPTY 语义），
+            // 使批量自由文本状态机在门禁内可驱动。
+            true
+        }
+        #[cfg(target_os = "macos")]
+        fn requires_bound_target(&self) -> bool {
+            self.requires_bound_target
+        }
+        fn locate_and_inject_spec_release(
+            &self,
+            pid: u32,
+            text: &str,
+            spec: &crate::inject::families::FamilySpec,
+        ) -> Result<Option<u32>, String> {
+            self.locate_and_inject_spec(pid, text, spec)
+                .map(|()| self.release_fault_text.or(self.release_fault))
+        }
+        // 失败假体只记录尝试，从未向终端写入。生产默认的 MayHaveWritten
+        // 会转入防重投分支，无法覆盖确定零写时的 failed 落库。
+        fn locate_and_inject_spec_release_fact(
+            &self,
+            pid: u32,
+            text: &str,
+            spec: &crate::inject::families::FamilySpec,
+        ) -> Result<Option<u32>, crate::inject::engine::InjectFailure> {
+            self.locate_and_inject_spec_release(pid, text, spec)
+                .map_err(|message| crate::inject::engine::InjectFailure {
+                    message,
+                    fact: crate::inject::engine::InjectWriteFact::NotWritten,
+                })
+        }
+
+        fn locate_and_inject_draft_spec_release(
+            &self,
+            pid: u32,
+            text: &str,
+            spec: &crate::inject::families::FamilySpec,
+        ) -> Result<Option<u32>, String> {
+            self.locate_and_inject_draft_spec(pid, text, spec)
+                .map(|()| self.release_fault_text.or(self.release_fault))
+        }
         fn locate_and_inject(&self, pid: u32, text: &str) -> Result<(), String> {
             self.calls.lock().unwrap().push((pid, text.to_string()));
             match self.fail {
@@ -7191,6 +8114,42 @@ mod tests {
                 None => Ok(()),
             }
         }
+        // 仅测试注入器提供可复核的锁内输入屏，真实宿主仍需实现同锁读验写。
+        #[cfg(not(target_os = "macos"))]
+        fn locate_and_send_key_verified_read_release(
+            &self,
+            pid: u32,
+            key: &str,
+            spec: &crate::inject::families::FamilySpec,
+            deadline: Option<std::time::Instant>,
+            verify: &dyn Fn(&[String]) -> Result<(), String>,
+            pre_write: &dyn Fn() -> Result<(), String>,
+        ) -> Result<Option<u32>, String> {
+            if deadline.is_some_and(|d| std::time::Instant::now() >= d) {
+                return Err("INJECT_DEADLINE_EXPIRED".into());
+            }
+            verify(&screen_lines(&[
+                "────────────────────────",
+                ">",
+                "  ⏸ manual mode on · ? for shortcuts",
+            ]))?;
+            pre_write()?;
+            self.locate_and_send_key_spec_release(pid, key, spec)
+        }
+
+        fn locate_and_send_key_spec_release(
+            &self,
+            pid: u32,
+            key: &str,
+            spec: &crate::inject::families::FamilySpec,
+        ) -> Result<Option<u32>, String> {
+            self.locate_and_send_key_spec(pid, key, spec).map(|()| {
+                self.release_fault_key
+                    .filter(|(k, _)| *k == key)
+                    .map(|(_, code)| code)
+                    .or(self.release_fault)
+            })
+        }
         fn locate_and_send_key_spec(
             &self,
             pid: u32,
@@ -7201,8 +8160,87 @@ mod tests {
                 .lock()
                 .unwrap()
                 .push((pid, key.to_string(), spec.family));
+            if self.key_fail_on == Some(key) {
+                return Err(format!("按键写入失败（假体：指定 {key} 失败）"));
+            }
             self.locate_and_send_key(pid, key)
         }
+        fn locate_and_send_key_spec_deadline(
+            &self,
+            pid: u32,
+            key: &str,
+            spec: &crate::inject::families::FamilySpec,
+            deadline: Option<std::time::Instant>,
+        ) -> Result<(), String> {
+            if deadline.is_some_and(|d| std::time::Instant::now() >= d) {
+                return Err("INJECT_DEADLINE_EXPIRED".into());
+            }
+            self.locate_and_send_key_spec(pid, key, spec)
+        }
+        /// Task 3：草稿注入（无尾回车）覆写——推进同一份 `calls` 表，使 Windows
+        /// 「写 `/permissions` 草稿 → 屏面判据到达 → 发一次 Tab」在假体上可断言。
+        fn locate_and_inject_draft_spec(
+            &self,
+            pid: u32,
+            text: &str,
+            _spec: &crate::inject::families::FamilySpec,
+        ) -> Result<(), String> {
+            self.locate_and_inject(pid, text)
+        }
+        fn locate_and_inject_draft_spec_deadline(
+            &self,
+            pid: u32,
+            text: &str,
+            spec: &crate::inject::families::FamilySpec,
+            deadline: Option<std::time::Instant>,
+        ) -> Result<(), String> {
+            if deadline.is_some_and(|d| std::time::Instant::now() >= d) {
+                return Err("INJECT_DEADLINE_EXPIRED".into());
+            }
+            self.locate_and_inject_draft_spec(pid, text, spec)
+        }
+    }
+
+    /// 仅为明确验证直发成功的用例提供严格消息源：注入前为空页，注入后读到
+    /// 假注入器记录的用户消息，从而经过生产确认判据获得 delivered。
+    fn install_delivered_confirm_source(
+        state: &mut Arc<RemoteState>,
+        injector: Arc<FakeInjector>,
+        expected_session_id: &'static str,
+    ) {
+        Arc::get_mut(state).expect("测试状态应独占").confirm_source =
+            Box::new(move |_tool, session_id, _limit| {
+                if session_id != expected_session_id {
+                    return Err("测试确认源会话不匹配".to_string());
+                }
+                let messages = injector
+                    .recorded()
+                    .into_iter()
+                    .enumerate()
+                    .map(
+                        |(index, (_, content))| crate::remote::content::SessionMessage {
+                            media: Vec::new(),
+                            blocks: Vec::new(),
+                            seq: index as i64,
+                            role: "user".to_string(),
+                            kind: "user".to_string(),
+                            content,
+                            ts: Some(index as i64 + 1),
+                            tool_name: None,
+                            tool_args: None,
+                            collapsed: false,
+                            event_id: None,
+                        },
+                    )
+                    .collect();
+                Ok(crate::remote::content::MessagesPage {
+                    older_before: None,
+                    dsh_model_summary: None,
+                    messages,
+                    truncated: false,
+                    cwd: None,
+                })
+            });
     }
 
     /// 会话夹具（字段形状对齐 file_endpoints_* 既有构造）
@@ -7212,6 +8250,11 @@ mod tests {
         pid: u32,
         status: crate::session::SessionStatus,
     ) -> crate::session::Session {
+        FIXTURE_TARGETS.with(|tools| {
+            tools
+                .borrow_mut()
+                .insert(id.to_string(), (agent_type.tool_id(), pid))
+        });
         crate::session::Session {
             id: id.into(),
             agent_type,
@@ -7232,6 +8275,7 @@ mod tests {
             form: crate::session::ProcessForm::Cli,
             jump_supported: false,
             unread: false,
+            turn_termination: crate::session::TurnTermination::Unknown,
             unread_turned_green_at_ms: None,
             dsh_instance_id: None,
             dsh_subagent: None,
@@ -7247,6 +8291,40 @@ mod tests {
             injector,
             std::sync::Arc::new(|_, _, _| true),
             std::sync::Arc::new(|_, _| None),
+            std::sync::Arc::new(|_, _| None),
+            crate::remote::pairing::DeviceStore::memory(),
+        )
+    }
+
+    /// store 可注入的 state（F03 repair round 3 双写失败端点用例）：与会话夹具同形，
+    /// 但注入自定义连接（可用 trigger 阻止 held/failed UPDATE）。
+    fn inject_state_with_store(
+        injector: std::sync::Arc<dyn crate::inject::engine::Injector>,
+        store: crate::remote::pairing::DeviceStore,
+    ) -> Arc<RemoteState> {
+        inject_state_full(
+            injector,
+            std::sync::Arc::new(|_, _, _| true),
+            std::sync::Arc::new(|_, _| None),
+            std::sync::Arc::new(|_, _| None),
+            store,
+        )
+    }
+
+    /// 屏读探针可注入的 state（F03 repair②/③ 端点用例）：其余缝缺省（确认恒命中、
+    /// 无对话框、无屏读）。`screen_probe` 恒 Some 即可让 claude 运行中插队通过
+    /// 「有停止判据」前置检查，进而验证 `interruptConfirmed` 门。
+    #[allow(dead_code)]
+    fn inject_state_with_screen(
+        injector: std::sync::Arc<dyn crate::inject::engine::Injector>,
+        screen_probe: std::sync::Arc<crate::remote::server::ScreenProbeFn>,
+    ) -> Arc<RemoteState> {
+        inject_state_full(
+            injector,
+            std::sync::Arc::new(|_, _, _| true),
+            std::sync::Arc::new(|_, _| None),
+            screen_probe,
+            crate::remote::pairing::DeviceStore::memory(),
         )
     }
 
@@ -7256,14 +8334,20 @@ mod tests {
         injector: std::sync::Arc<dyn crate::inject::engine::Injector>,
         dialog_probe: std::sync::Arc<crate::remote::server::DialogProbeFn>,
     ) -> Arc<RemoteState> {
-        inject_state_full(injector, std::sync::Arc::new(|_, _, _| true), dialog_probe)
+        inject_state_full(
+            injector,
+            std::sync::Arc::new(|_, _, _| true),
+            dialog_probe.clone(),
+            dialog_probe_as_synthetic_screen(dialog_probe),
+            crate::remote::pairing::DeviceStore::memory(),
+        )
     }
 
     /// inject_state 变体：confirm_probe 可注入（D7/T3 直发未确认端点测试用——
     /// probe 恒 false + Windows 屏读假 pid 无滞留草稿 → Submitted 中性回执）。
     ///
     /// Task 6 专用夹具会话（sess_a Waiting / sess_b Processing / sess_c workbuddy
-    /// 黑盒 / sess_d zcode headless / sess_e Waiting 供失败回执测试与直发测试错开会话 /
+    /// 黑盒 / sess_d zcode headless / sess_e Idle 供失败回执测试与直发测试错开会话 /
     /// sess_f Processing 备用 / sess_i Waiting 独占——busy 直发测试专用 / sess_t3
     /// Waiting 独占——D7/T3 直发未确认端点测试专用）+ 指定注入器；其余缝与
     /// test_state 同口径（内存库，零接触真实 ~/.tuvis）。
@@ -7286,21 +8370,60 @@ mod tests {
         injector: std::sync::Arc<dyn crate::inject::engine::Injector>,
         confirm_probe: std::sync::Arc<crate::remote::server::ConfirmProbeFn>,
     ) -> Arc<RemoteState> {
-        inject_state_full(injector, confirm_probe, std::sync::Arc::new(|_, _| None))
+        inject_state_full(
+            injector,
+            confirm_probe,
+            std::sync::Arc::new(|_, _| None),
+            std::sync::Arc::new(|_, _| None),
+            crate::remote::pairing::DeviceStore::memory(),
+        )
     }
 
-    /// 全参数建造器（丁T3 起三缝可分）：确认探针 + 对话框在场探针。
+    /// 全参数建造器（丁T3 起缝可分）：确认探针 + 对话框在场探针 + 屏读探针。
     fn inject_state_full(
         injector: std::sync::Arc<dyn crate::inject::engine::Injector>,
         confirm_probe: std::sync::Arc<crate::remote::server::ConfirmProbeFn>,
         dialog_probe: std::sync::Arc<crate::remote::server::DialogProbeFn>,
+        screen_probe: std::sync::Arc<crate::remote::server::ScreenProbeFn>,
+        store: crate::remote::pairing::DeviceStore,
     ) -> Arc<RemoteState> {
+        // 普通直发使用 Idle；Waiting 在 macOS 表示需要核验审批框已退出。
         let sessions = vec![
+            inj_sess(
+                "sess_release_warning",
+                crate::session::AgentType::Claude,
+                55,
+                crate::session::SessionStatus::Idle,
+            ),
+            inj_sess(
+                "sess_r01pri",
+                crate::session::AgentType::Claude,
+                56,
+                crate::session::SessionStatus::Idle,
+            ),
+            inj_sess(
+                "sess_r01view",
+                crate::session::AgentType::Claude,
+                57,
+                crate::session::SessionStatus::Idle,
+            ),
+            inj_sess(
+                "sess_heldbusy",
+                crate::session::AgentType::Claude,
+                58,
+                crate::session::SessionStatus::Idle,
+            ),
             inj_sess(
                 "sess_a",
                 crate::session::AgentType::Claude,
                 11,
                 crate::session::SessionStatus::Waiting,
+            ),
+            inj_sess(
+                "sess_hold_both_http",
+                crate::session::AgentType::Claude,
+                12512,
+                crate::session::SessionStatus::Processing,
             ),
             inj_sess(
                 "sess_b",
@@ -7324,7 +8447,7 @@ mod tests {
                 "sess_e",
                 crate::session::AgentType::Claude,
                 15,
-                crate::session::SessionStatus::Waiting,
+                crate::session::SessionStatus::Idle,
             ),
             inj_sess(
                 "sess_f",
@@ -7354,6 +8477,16 @@ mod tests {
                     "sess_sig",
                     crate::session::AgentType::Claude,
                     26,
+                    crate::session::SessionStatus::Idle,
+                )
+            },
+            {
+                // F03 队列插队端点测试独占（守卫 id 立规）：queue_jump_and_retract 的
+                // 可输入态直达投递会话（pid 27）——运行中插队另用 sess_b（Held 用例）
+                inj_sess(
+                    "sess_qj",
+                    crate::session::AgentType::Claude,
+                    27,
                     crate::session::SessionStatus::Waiting,
                 )
             },
@@ -7363,6 +8496,158 @@ mod tests {
                     "sess_7a",
                     crate::session::AgentType::OpenCode,
                     27,
+                    crate::session::SessionStatus::Waiting,
+                )
+            },
+            {
+                // F03 held 行端点测试独占（守卫 id 立规）：列表/撤回/显式重试（pid 28）
+                inj_sess(
+                    "sess_held",
+                    crate::session::AgentType::Claude,
+                    28,
+                    crate::session::SessionStatus::Waiting,
+                )
+            },
+            {
+                // F03 round 5：旧 held 重试 + mark_sent 失败回归独占（pid 30）
+                inj_sess(
+                    "sess_sentretry",
+                    crate::session::AgentType::Claude,
+                    30,
+                    crate::session::SessionStatus::Waiting,
+                )
+            },
+            {
+                // R01 修复轮 5（守卫 id 立规）：/session-send 各分支端点测试各自独占。
+                // `INFLIGHT` 是**进程级按裸 session_id** 占用，多个 send_* 测试共用
+                // sess_a 会在并行套件里互相挤成 Deferred（实测 8 次仅 2 次全绿）。
+                // sess_send_ok：直发成功臂（pid 41，Idle 可输入）
+                inj_sess(
+                    "sess_send_ok",
+                    crate::session::AgentType::Claude,
+                    41,
+                    crate::session::SessionStatus::Idle,
+                )
+            },
+            {
+                // reserve 持久化失败臂（pid 42）
+                inj_sess(
+                    "sess_reserve_fail",
+                    crate::session::AgentType::Claude,
+                    42,
+                    crate::session::SessionStatus::Idle,
+                )
+            },
+            {
+                // 「更早的 B 在队」臂（pid 43）
+                inj_sess(
+                    "sess_queued_earlier",
+                    crate::session::AgentType::Claude,
+                    43,
+                    crate::session::SessionStatus::Idle,
+                )
+            },
+            {
+                // reserve+held 双写失败臂（pid 44）
+                inj_sess(
+                    "sess_bothfail",
+                    crate::session::AgentType::Claude,
+                    44,
+                    crate::session::SessionStatus::Idle,
+                )
+            },
+            {
+                // 「更早的 B 成功/失败」两臂各自独占（pid 45/46）：INFLIGHT 按裸
+                // session_id 占用，共用一个 id 会在并行套件里互相挤成 Deferred
+                inj_sess(
+                    "sess_queued_success",
+                    crate::session::AgentType::Claude,
+                    45,
+                    crate::session::SessionStatus::Idle,
+                )
+            },
+            {
+                inj_sess(
+                    "sess_queued_failed",
+                    crate::session::AgentType::Claude,
+                    46,
+                    crate::session::SessionStatus::Idle,
+                )
+            },
+            {
+                // failed 落库失败臂独占（pid 47）：此前与 sess_reserve_fail 共用，
+                // INFLIGHT 按裸 session_id 占用，并行套件里仍是串键隐患
+                inj_sess(
+                    "sess_failpersist",
+                    crate::session::AgentType::Claude,
+                    47,
+                    crate::session::SessionStatus::Idle,
+                )
+            },
+            {
+                // sent 落账失败臂独占（pid 48）：正文写入成功但 sent_at 被阻断
+                inj_sess(
+                    "sess_sentfail",
+                    crate::session::AgentType::Claude,
+                    48,
+                    crate::session::SessionStatus::Idle,
+                )
+            },
+            {
+                // R02（守卫 id 立规）：/session-queue/jump 三码 unavailable 各自独占。
+                // 与 send_* 同规——INFLIGHT 按裸 session_id 进程级占用，共用 sess_a
+                // 会在并行套件里互相挤成 queued 假红。
+                // jump 时 sent 落账失败（pid 49）：正文写入成功但 sent_at 被阻断
+                inj_sess(
+                    "sess_jump_sentfail",
+                    crate::session::AgentType::Claude,
+                    49,
+                    crate::session::SessionStatus::Waiting,
+                )
+            },
+            {
+                // jump 时 failed 落库失败（pid 50）：注入失败 + failed_reason 被阻断
+                inj_sess(
+                    "sess_jump_failpersist",
+                    crate::session::AgentType::Claude,
+                    50,
+                    crate::session::SessionStatus::Waiting,
+                )
+            },
+            {
+                // R02 入场清理（守卫 id 立规）：queueOnly=false 直发对照专用（pid 51）
+                inj_sess(
+                    "sess_qonly_false",
+                    crate::session::AgentType::Claude,
+                    51,
+                    crate::session::SessionStatus::Idle,
+                )
+            },
+            {
+                // R02 入场清理（守卫 id 立规）：斜杠命令裸注入专用（pid 52）
+                inj_sess(
+                    "sess_slash_bare",
+                    crate::session::AgentType::Claude,
+                    52,
+                    crate::session::SessionStatus::Idle,
+                )
+            },
+            {
+                // R02 修复轮次 2（守卫 id 立规）：屏障提交失败端点用例独占（pid 53）。
+                // 不得复用 sess_send_ok——INFLIGHT 按裸 session_id 进程级占用。
+                inj_sess(
+                    "sess_r02_sendfail",
+                    crate::session::AgentType::Claude,
+                    53,
+                    crate::session::SessionStatus::Idle,
+                )
+            },
+            {
+                // R02 修复轮次 2：jump 屏障提交失败端点用例独占（pid 54）
+                inj_sess(
+                    "sess_r02_jumpfail",
+                    crate::session::AgentType::Claude,
+                    54,
                     crate::session::SessionStatus::Waiting,
                 )
             },
@@ -7387,12 +8672,14 @@ mod tests {
                 }
             }),
             board_snapshot_source: None,
-            fresh_session_source: Box::new(move || crate::session::SessionsResponse {
-                sessions: sessions.clone(),
-                total_count: sessions.len(),
-                waiting_count: 0,
+            fresh_session_snapshot: Box::new(move |_| {
+                crate::adapter::scan_bus::FreshSnapshot::from(crate::session::SessionsResponse {
+                    sessions: sessions.clone(),
+                    total_count: sessions.len(),
+                    waiting_count: 0,
+                })
             }),
-            store: crate::remote::pairing::DeviceStore::memory(),
+            store,
             injector,
             // R5 一键 resume spawn 缝（Task 11）：本夹具不触 session-open，注 no-op 桩
             resume_spawner: std::sync::Arc::new(|_: &crate::inject::resume::SpawnSpec| Ok(())),
@@ -7400,14 +8687,31 @@ mod tests {
             // session-create 用例就地覆盖
             create_hub: create_hub_stub(),
             archive_source: Box::new(Vec::new),
-            archive_delete: std::sync::Arc::new(|_: Option<&str>| 0usize),
+            archive_delete: std::sync::Arc::new(
+                |_: Option<&crate::database::ArchiveDeleteTarget>| 0usize,
+            ),
             // A1 写入确认缝（M9R Task 5）：参数化（inject_state 缺省恒命中）
             confirm_probe,
             // 丁T3：对话框在场探针（同参数化）——缺省 None = 无法判定 ⇒ 控制类注入
             // 照常投递；「在场即拒」用例经 inject_state_with_dialog 注入假体
             dialog_probe,
-            screen_probe: std::sync::Arc::new(|_, _| None),
-            host_source: Box::new(|| serde_json::Value::Null),
+            // F03 repair②：屏读探针亦参数化（缺省 None = 无停止判据；端点用例经
+            // inject_state_with_screen 注入假屏读验证 interruptConfirmed 门）
+            screen_probe,
+            // 测试夹具默认下发稳定 hostId：C04/R05 之后，确认类端点会拿它
+            // 与请求携带的 `expectedHostId` 比对（缺字段/空串同样 409；测试请求经
+            // `req()` 自动补齐夹具 hostId）。
+            host_source: Box::new(|| {
+                serde_json::json!({
+                    "host": {
+                        "hostId": "test-host-stable",
+                        "name": "test-host",
+                        "platform": "macos",
+                        "version": "0.0.0-test",
+                    }
+                })
+            }),
+            confirm_source: Box::new(|_, _, _| Err("测试桩：未注入严格确认源".to_string())),
             message_source: Box::new(|_, _, _| Err("测试桩：未注入内容源".to_string())),
             path_source: Box::new(|_, _, _| (Vec::new(), false)),
             watcher_tx: tokio::sync::broadcast::channel(64).0,
@@ -7488,6 +8792,28 @@ mod tests {
     /// **守卫 id 立规（复检裁决，全测试集适用）**：①守卫持到测尾的测试必须占**全测试集
     /// 唯一** id；②两个夹具不得共享同一 id 字符串——INFLIGHT 按裸 id 字符串全局占用，
     /// 跨夹具撞 id 即跨夹具串键（详见 inject_state doc）
+    fn dialog_probe_as_synthetic_screen(
+        dialog_probe: std::sync::Arc<crate::remote::server::DialogProbeFn>,
+    ) -> std::sync::Arc<crate::remote::server::ScreenProbeFn> {
+        std::sync::Arc::new(move |sid, pid| {
+            let options = dialog_probe(sid, pid)?;
+            if options.is_empty() {
+                return Some(vec![">".into()]);
+            }
+            let mut lines = vec!["Would you like to proceed?".to_string()];
+            lines.extend(options.iter().map(|option| {
+                format!(
+                    "{}{}. {}",
+                    if option.highlighted { "❯ " } else { "  " },
+                    option.number,
+                    option.label
+                )
+            }));
+            lines.push("Esc to cancel".to_string());
+            Some(lines)
+        })
+    }
+
     fn approve_state(
         injector: std::sync::Arc<dyn crate::inject::engine::Injector>,
         sess_a_last: Option<&str>,
@@ -7513,10 +8839,30 @@ mod tests {
         // （既有用例零感知）
         tail_page: Option<Vec<crate::remote::content::SessionMessage>>,
     ) -> Arc<RemoteState> {
+        approve_state_for_sid("sess_a", injector, sess_a_last, dialog_probe, tail_page)
+    }
+
+    // 审批 GET 也持有会话写入锁，独立用例必须使用独立 SID。
+    fn approve_state_for_sid(
+        sid: &str,
+        injector: std::sync::Arc<dyn crate::inject::engine::Injector>,
+        sess_a_last: Option<&str>,
+        dialog_probe: std::sync::Arc<crate::remote::server::DialogProbeFn>,
+        // 2026-10-04 审批卡不出修复：可选的消息尾页桩——Some(page) 时 message_source
+        // 返回它（驱动 claude 计划预期态/plan 聚合判据）；None 保持既有 Err 桩
+        // （既有用例零感知）
+        tail_page: Option<Vec<crate::remote::content::SessionMessage>>,
+    ) -> Arc<RemoteState> {
         let sessions = vec![
+            inj_sess(
+                "sess_approve_macos_round1",
+                crate::session::AgentType::Claude,
+                2810,
+                crate::session::SessionStatus::Waiting,
+            ),
             {
                 let mut s = inj_sess(
-                    "sess_a",
+                    sid,
                     crate::session::AgentType::Claude,
                     11,
                     crate::session::SessionStatus::Waiting,
@@ -7645,10 +8991,12 @@ mod tests {
                 }
             }),
             board_snapshot_source: None,
-            fresh_session_source: Box::new(move || crate::session::SessionsResponse {
-                sessions: sessions.clone(),
-                total_count: sessions.len(),
-                waiting_count: 0,
+            fresh_session_snapshot: Box::new(move |_| {
+                crate::adapter::scan_bus::FreshSnapshot::from(crate::session::SessionsResponse {
+                    sessions: sessions.clone(),
+                    total_count: sessions.len(),
+                    waiting_count: 0,
+                })
             }),
             store: crate::remote::pairing::DeviceStore::memory(),
             injector,
@@ -7658,14 +9006,29 @@ mod tests {
             // session-create 用例就地覆盖
             create_hub: create_hub_stub(),
             archive_source: Box::new(Vec::new),
-            archive_delete: std::sync::Arc::new(|_: Option<&str>| 0usize),
+            archive_delete: std::sync::Arc::new(
+                |_: Option<&crate::database::ArchiveDeleteTarget>| 0usize,
+            ),
             // A1 写入确认缝（M9R Task 5）：测试恒命中（首轮即中，零延迟零等待）
             confirm_probe: std::sync::Arc::new(|_, _, _| true),
             // 丁T3 F4-2：对话框探针参数化（缺省「无法判定」；dialog 分支用例经
             // approve_state_with_dialog 注入**真机屏幕原文**假体）
-            dialog_probe,
-            screen_probe: std::sync::Arc::new(|_, _| None),
-            host_source: Box::new(|| serde_json::Value::Null),
+            dialog_probe: dialog_probe.clone(),
+            screen_probe: dialog_probe_as_synthetic_screen(dialog_probe),
+            // 测试夹具默认下发稳定 hostId：C04/R05 之后，确认类端点会拿它
+            // 与请求携带的 `expectedHostId` 比对（缺字段/空串同样 409；测试请求经
+            // `req()` 自动补齐夹具 hostId）。
+            host_source: Box::new(|| {
+                serde_json::json!({
+                    "host": {
+                        "hostId": "test-host-stable",
+                        "name": "test-host",
+                        "platform": "macos",
+                        "version": "0.0.0-test",
+                    }
+                })
+            }),
+            confirm_source: Box::new(|_, _, _| Err("测试桩：未注入严格确认源".to_string())),
             message_source: Box::new(move |_, _, _| match &tail_page {
                 Some(p) => Ok(crate::remote::content::MessagesPage {
                     messages: p.clone(),
@@ -7708,6 +9071,351 @@ mod tests {
             dsh_console_mount: None,
             dsh_console_upstream_source: None,
         })
+    }
+
+    /// **C04 / R05**：`session-send` 带 `expectedHostId` 时必须与当前主机一致。
+    ///
+    /// 同 origin 换了主机以后，旧页面手里的在途确认不得在新主机上执行
+    /// （在**任何**副作用之前 409）。
+    #[tokio::test]
+    #[cfg_attr(
+        not(any(windows, target_os = "macos")),
+        ignore = "注入平台门（inject/routing.rs）：仅 Windows/macOS 可注入，本测走注入链"
+    )]
+    async fn c04_session_send_rejects_foreign_host_before_any_side_effect() {
+        let fake = FakeInjector::ok();
+        // 夹具已下发稳定 `test-host-stable`（见 `inject_state_full` 的 host_source）。
+        let state = inject_state(fake.clone());
+        persist_named_device(&state, "c04-dev", "手机C04");
+        let app = router(state);
+
+        // 外来主机：409 host_changed（先于会话查找与注入）。
+        let r = app
+            .clone()
+            .oneshot(req(
+                "POST",
+                "/m/api/v1/session-send",
+                Some("mam_device=c04-dev"),
+                Some(
+                    r#"{"sessionId":"sess_c04","text":"旧页面的确认","expectedHostId":"other-host"}"#,
+                ),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 409, "外来主机必须 409");
+        assert!(fake.recorded().is_empty(), "外来主机的确认不得产生任何注入");
+
+        // 同主机：主机门放行（后续 404/200 取决于夹具会话，均可接受）。
+        let r = app
+            .oneshot(req(
+                "POST",
+                "/m/api/v1/session-send",
+                Some("mam_device=c04-dev"),
+                Some(
+                    r#"{"sessionId":"sess_c04","text":"同主机的确认","expectedHostId":"test-host-stable"}"#,
+                ),
+            ))
+            .await
+            .unwrap();
+        assert_ne!(r.status(), 409, "同主机不得被主机门拒绝");
+    }
+
+    /// **C04 / R05（旧语义作废）**：`session-send` 缺 `expectedHostId` 同样
+    /// fail-closed——409 host_changed 且零副作用（不入队、不审计、不注入）。
+    /// 用 `req_raw` 裸构造请求，确保请求体真的缺字段（`req()` 会补夹具 hostId）。
+    #[tokio::test]
+    async fn c04_session_send_without_host_id_fails_closed_without_side_effects() {
+        let fake = FakeInjector::ok();
+        let state = inject_state(fake.clone());
+        // 夹具主机身份已知（host_source 有稳定 id）——409 只因请求缺字段，
+        // 不是「宿主没有身份」的退化路径。
+        assert_eq!(
+            (state.host_source)()["host"]["hostId"],
+            TEST_HOST_ID,
+            "夹具主机身份必须已知"
+        );
+        persist_named_device(&state, "c04-legacy", "手机C04旧");
+        let audits_before = state
+            .store
+            .with(|c| crate::database::dao::write_audit::recent_conn(c, 100));
+        let app = router(state.clone());
+        let r = app
+            .oneshot(req_raw(
+                "POST",
+                "/m/api/v1/session-send",
+                Some("mam_device=c04-legacy"),
+                Some(r#"{"sessionId":"sess_c04_legacy","text":"旧客户端"}"#),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 409, "缺 expectedHostId 必须 fail-closed");
+        let body = body_string(r).await;
+        let v: serde_json::Value = serde_json::from_str(&body).expect("合法 JSON");
+        assert_eq!(v["error"], "host_changed", "{body}");
+        assert_eq!(v["reasonCode"], "host_changed", "{body}");
+        // 零副作用：无注入/按键、队列无行、审计无新增
+        assert!(
+            fake.recorded().is_empty() && fake.recorded_key_specs().is_empty(),
+            "缺主机身份的确认不得产生任何注入/按键"
+        );
+        let queued = state.store.with(|c| {
+            crate::database::dao::inject_queue::visible_for_session_conn(c, "sess_c04_legacy")
+        });
+        assert!(queued.is_empty(), "缺主机身份不得入队：{queued:?}");
+        let audits_after = state
+            .store
+            .with(|c| crate::database::dao::write_audit::recent_conn(c, 100));
+        assert_eq!(audits_after, audits_before, "缺主机身份不得写审计");
+    }
+
+    /// C04 队列写端点负例的 409 回执断言（状态码 + error/reasonCode 双字段）。
+    fn assert_host_changed_receipt(status: u16, body: &str, expected_host_id: &str) {
+        assert_eq!(status, 409, "必须 fail-closed：{body}");
+        let v: serde_json::Value = serde_json::from_str(body).expect("合法 JSON");
+        assert_eq!(v["error"], "host_changed", "{body}");
+        assert_eq!(v["reasonCode"], "host_changed", "{body}");
+        assert_eq!(v["expectedHostId"], expected_host_id, "{body}");
+    }
+
+    /// C04 队列负例夹具：直接入队两条（jump/retract 各一，唯一会话 id），
+    /// 返回 (state, jump 行 id, retract 行 id)。DAO 直入零审计。
+    fn c04_queue_gate_state(fake: std::sync::Arc<FakeInjector>) -> (Arc<RemoteState>, i64, i64) {
+        let state = inject_state(fake);
+        persist_named_device(&state, "c04-queue", "手机C04队列");
+        let (jump_id, retract_id) = state.store.with(|c| {
+            (
+                crate::database::dao::inject_queue::enqueue_conn(
+                    c,
+                    "sess_c04_gate_jump",
+                    "claude",
+                    "c04-queue",
+                    "手机C04队列",
+                    "待插队",
+                    1000,
+                ),
+                crate::database::dao::inject_queue::enqueue_conn(
+                    c,
+                    "sess_c04_gate_retract",
+                    "claude",
+                    "c04-queue",
+                    "手机C04队列",
+                    "待撤回",
+                    1001,
+                ),
+            )
+        });
+        (state, jump_id, retract_id)
+    }
+
+    /// C04 队列负例的零副作用断言：目标行原样在队（字段逐一相等）、审计零新增、
+    /// 注入器零调用。会话源另行由调用方用计数缝断言未被扫到。
+    fn assert_c04_queue_untouched(
+        state: &Arc<RemoteState>,
+        fake: &FakeInjector,
+        session_id: &str,
+        before: &crate::database::dao::inject_queue::QueueRow,
+        audits_before: &[crate::database::dao::write_audit::AuditRow],
+    ) {
+        let after = state
+            .store
+            .with(|c| crate::database::dao::inject_queue::get_conn(c, before.id));
+        assert_eq!(
+            after.as_ref(),
+            Some(before),
+            "409 后队列行必须原样在队（字段未变）"
+        );
+        let visible = state
+            .store
+            .with(|c| crate::database::dao::inject_queue::visible_for_session_conn(c, session_id));
+        assert_eq!(visible, vec![before.clone()], "行必须仍可见于队列");
+        let audits_after = state
+            .store
+            .with(|c| crate::database::dao::write_audit::recent_conn(c, 100));
+        assert_eq!(audits_after, audits_before, "409 不得写审计");
+        assert!(
+            fake.recorded().is_empty() && fake.recorded_key_specs().is_empty(),
+            "409 不得产生任何注入/按键"
+        );
+    }
+
+    /// **C04 负例①**：`session-queue/jump` 与 `/retract` 缺 `expectedHostId`
+    /// → 409 host_changed 且零副作用（行原样在队、审计不增、注入不触达、会话源
+    /// 零扫描）。
+    #[tokio::test]
+    async fn c04_queue_mutations_without_host_id_fail_closed_without_side_effects() {
+        let fake = FakeInjector::ok();
+        let (mut state, jump_id, retract_id) = c04_queue_gate_state(fake.clone());
+        // 会话源计数缝：主机门必须在会话扫描/投递写路径之前短路
+        let scans = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let scans_seam = scans.clone();
+        Arc::get_mut(&mut state).expect("独占 state").session_source = Box::new(move || {
+            scans_seam.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            crate::session::SessionsResponse {
+                sessions: Vec::new(),
+                total_count: 0,
+                waiting_count: 0,
+            }
+        });
+        let jump_before = state
+            .store
+            .with(|c| crate::database::dao::inject_queue::get_conn(c, jump_id))
+            .expect("jump 行在队");
+        let retract_before = state
+            .store
+            .with(|c| crate::database::dao::inject_queue::get_conn(c, retract_id))
+            .expect("retract 行在队");
+        let audits_before = state
+            .store
+            .with(|c| crate::database::dao::write_audit::recent_conn(c, 100));
+        let app = router(state.clone());
+
+        // ① jump 缺 hostId
+        let r = app
+            .clone()
+            .oneshot(req_raw(
+                "POST",
+                "/m/api/v1/session-queue/jump",
+                Some("mam_device=c04-queue"),
+                Some(
+                    &serde_json::json!({ "sessionId": "sess_c04_gate_jump", "itemId": jump_id })
+                        .to_string(),
+                ),
+            ))
+            .await
+            .unwrap();
+        let status = r.status().as_u16();
+        let body = body_string(r).await;
+        assert_host_changed_receipt(status, &body, "");
+        assert_c04_queue_untouched(
+            &state,
+            &fake,
+            "sess_c04_gate_jump",
+            &jump_before,
+            &audits_before,
+        );
+
+        // ② retract 缺 hostId
+        let r = app
+            .oneshot(req_raw(
+                "POST",
+                "/m/api/v1/session-queue/retract",
+                Some("mam_device=c04-queue"),
+                Some(
+                    &serde_json::json!({ "sessionId": "sess_c04_gate_retract", "itemId": retract_id })
+                        .to_string(),
+                ),
+            ))
+            .await
+            .unwrap();
+        let status = r.status().as_u16();
+        let body = body_string(r).await;
+        assert_host_changed_receipt(status, &body, "");
+        assert_c04_queue_untouched(
+            &state,
+            &fake,
+            "sess_c04_gate_retract",
+            &retract_before,
+            &audits_before,
+        );
+
+        assert_eq!(
+            scans.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "主机门必须在会话源扫描/投递写路径之前短路"
+        );
+    }
+
+    /// **C04 负例②**：`session-queue/jump` 与 `/retract` 带**错误** `expectedHostId`
+    /// → 同样 409 且零副作用（显式值不被 `req()` 覆盖；本测用裸构造把它们原样送达）。
+    #[tokio::test]
+    async fn c04_queue_mutations_with_foreign_host_id_fail_closed_without_side_effects() {
+        let fake = FakeInjector::ok();
+        let (mut state, jump_id, retract_id) = c04_queue_gate_state(fake.clone());
+        let scans = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let scans_seam = scans.clone();
+        Arc::get_mut(&mut state).expect("独占 state").session_source = Box::new(move || {
+            scans_seam.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            crate::session::SessionsResponse {
+                sessions: Vec::new(),
+                total_count: 0,
+                waiting_count: 0,
+            }
+        });
+        let jump_before = state
+            .store
+            .with(|c| crate::database::dao::inject_queue::get_conn(c, jump_id))
+            .expect("jump 行在队");
+        let retract_before = state
+            .store
+            .with(|c| crate::database::dao::inject_queue::get_conn(c, retract_id))
+            .expect("retract 行在队");
+        let audits_before = state
+            .store
+            .with(|c| crate::database::dao::write_audit::recent_conn(c, 100));
+        let app = router(state.clone());
+
+        // ① jump 带外来主机 id
+        let r = app
+            .clone()
+            .oneshot(req_raw(
+                "POST",
+                "/m/api/v1/session-queue/jump",
+                Some("mam_device=c04-queue"),
+                Some(
+                    &serde_json::json!({
+                        "sessionId": "sess_c04_gate_jump",
+                        "itemId": jump_id,
+                        "expectedHostId": "other-host"
+                    })
+                    .to_string(),
+                ),
+            ))
+            .await
+            .unwrap();
+        let status = r.status().as_u16();
+        let body = body_string(r).await;
+        assert_host_changed_receipt(status, &body, "other-host");
+        assert_c04_queue_untouched(
+            &state,
+            &fake,
+            "sess_c04_gate_jump",
+            &jump_before,
+            &audits_before,
+        );
+
+        // ② retract 带外来主机 id
+        let r = app
+            .oneshot(req_raw(
+                "POST",
+                "/m/api/v1/session-queue/retract",
+                Some("mam_device=c04-queue"),
+                Some(
+                    &serde_json::json!({
+                        "sessionId": "sess_c04_gate_retract",
+                        "itemId": retract_id,
+                        "expectedHostId": "other-host"
+                    })
+                    .to_string(),
+                ),
+            ))
+            .await
+            .unwrap();
+        let status = r.status().as_u16();
+        let body = body_string(r).await;
+        assert_host_changed_receipt(status, &body, "other-host");
+        assert_c04_queue_untouched(
+            &state,
+            &fake,
+            "sess_c04_gate_retract",
+            &retract_before,
+            &audits_before,
+        );
+
+        assert_eq!(
+            scans.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "主机门必须在会话源扫描/投递写路径之前短路"
+        );
     }
 
     /// **签名开关开**（2026-10-05 用户裁决的另一半）：settings KV
@@ -7754,16 +9462,18 @@ mod tests {
     )]
     async fn send_delivers_when_input_ready() {
         let fake = FakeInjector::ok();
-        let state = inject_state(fake.clone());
+        let mut state = inject_state(fake.clone());
+        install_delivered_confirm_source(&mut state, fake.clone(), "sess_send_ok");
         persist_named_device(&state, "mm", "测试设备");
         let app = router(state.clone());
+        // R01 修复轮 5：独占会话（INFLIGHT 按裸 session_id 进程级占用）
         let r = app
             .clone()
             .oneshot(req(
                 "POST",
                 "/m/api/v1/session-send",
                 Some("mam_device=mm"),
-                Some(r#"{"sessionId":"sess_a","text":"你好\n继续"}"#),
+                Some(r#"{"sessionId":"sess_send_ok","text":"你好\n继续"}"#),
             ))
             .await
             .unwrap();
@@ -7785,7 +9495,7 @@ mod tests {
         // 由 send_composes_signature_when_setting_on 专测覆盖
         assert_eq!(
             fake.recorded(),
-            vec![(11u32, "你好\\n继续".to_string())],
+            vec![(41u32, "你好\\n继续".to_string())],
             "直发必须携带归一正文（签名默认关=裸注入）"
         );
         // 审计：最新一条 action=send result=ok channel=fake
@@ -7797,13 +9507,13 @@ mod tests {
         assert_eq!(audits[0].action, "send");
         assert_eq!(audits[0].result, "ok");
         assert_eq!(audits[0].channel, "fake");
-        assert_eq!(audits[0].session_id, "sess_a");
+        assert_eq!(audits[0].session_id, "sess_send_ok");
         assert_eq!(audits[0].device_name, "测试设备");
         // 队列无残留（直发行 mark_sent 退出 pending）
         let r = app
             .oneshot(req(
                 "GET",
-                "/m/api/v1/session-queue?session_id=sess_a",
+                "/m/api/v1/session-queue?session_id=sess_send_ok",
                 Some("mam_device=mm"),
                 None,
             ))
@@ -8052,10 +9762,12 @@ mod tests {
             }
         });
         // 动作路径同源（Task 4）：镜像 session_source 的数据
-        s.fresh_session_source = Box::new(move || crate::session::SessionsResponse {
-            sessions: sessions.clone(),
-            total_count: sessions.len(),
-            waiting_count: 0,
+        s.fresh_session_snapshot = Box::new(move |_| {
+            crate::adapter::scan_bus::FreshSnapshot::from(crate::session::SessionsResponse {
+                sessions: sessions.clone(),
+                total_count: sessions.len(),
+                waiting_count: 0,
+            })
         });
         s.pairing_counter = Box::new(move || processes.clone());
         seed_board_snapshot(
@@ -8195,7 +9907,7 @@ mod tests {
                 "c7_send",
                 crate::session::AgentType::Claude,
                 41,
-                crate::session::SessionStatus::Waiting,
+                crate::session::SessionStatus::Idle,
             )],
             vec![
                 ("claude".into(), "proj".into()),
@@ -8203,6 +9915,7 @@ mod tests {
             ],
         );
         Arc::get_mut(&mut st).unwrap().injector = fake.clone();
+        install_delivered_confirm_source(&mut st, fake.clone(), "c7_send");
         persist_device(&st, "c7");
         let r = router(st)
             .oneshot(req(
@@ -8225,11 +9938,12 @@ mod tests {
                 "c7_send2",
                 crate::session::AgentType::Claude,
                 42,
-                crate::session::SessionStatus::Waiting,
+                crate::session::SessionStatus::Idle,
             )],
             vec![("claude".into(), "proj".into())],
         );
         Arc::get_mut(&mut st2).unwrap().injector = fake2.clone();
+        install_delivered_confirm_source(&mut st2, fake2.clone(), "c7_send2");
         persist_device(&st2, "c7");
         let r = router(st2)
             .oneshot(req(
@@ -8335,7 +10049,7 @@ mod tests {
             waiting_count: 0,
         };
         inner.session_source = Box::new(snapshot.clone());
-        inner.fresh_session_source = Box::new(snapshot);
+        inner.fresh_session_snapshot = crate::remote::server::fixture_snapshot(snapshot);
         inner.opencode_native = Arc::new(crate::services::opencode_native::NativeHub::new(
             inner.store.clone(),
         ));
@@ -8659,6 +10373,10 @@ mod tests {
 
     /// D6 防回归对照：queueOnly 显式 false（与缺省同义）→ 可输入态直发行为不变
     /// （200 delivered + 注入器收到 compose 产物），既有调用面零漂移
+    ///
+    /// **R02 入场清理（守卫 id 立规）**：原用 `sess_a`（与 `send_delivers_when_input_ready`
+    /// 等并行用例共享）→ INFLIGHT 按裸 session_id 进程级占用，并行套件互相挤成
+    /// queued 假红。改为独占会话 `sess_qonly_false`（pid 51）。
     #[tokio::test]
     #[cfg_attr(
         not(any(windows, target_os = "macos")),
@@ -8666,7 +10384,8 @@ mod tests {
     )]
     async fn send_queue_only_false_keeps_direct_delivery() {
         let fake = FakeInjector::ok();
-        let state = inject_state(fake.clone());
+        let mut state = inject_state(fake.clone());
+        install_delivered_confirm_source(&mut state, fake.clone(), "sess_qonly_false");
         persist_named_device(&state, "mm", "测试设备");
         let app = router(state.clone());
         let r = app
@@ -8674,7 +10393,7 @@ mod tests {
                 "POST",
                 "/m/api/v1/session-send",
                 Some("mam_device=mm"),
-                Some(r#"{"sessionId":"sess_a","text":"普通发送","queueOnly":false}"#),
+                Some(r#"{"sessionId":"sess_qonly_false","text":"普通发送","queueOnly":false}"#),
             ))
             .await
             .unwrap();
@@ -8685,7 +10404,7 @@ mod tests {
         );
         assert_eq!(
             fake.recorded(),
-            vec![(11u32, "普通发送".to_string())],
+            vec![(51u32, "普通发送".to_string())],
             "queueOnly=false 直发行为不得漂移"
         );
     }
@@ -8695,6 +10414,10 @@ mod tests {
     /// **斜杠命令直发（可输入态）**：注入文本必须**裸**（无签名——问题 8 实锤：
     /// 前缀会毁掉 `/permissons`；后缀同样破坏命令与参数），审计 action=**slash**
     /// 且 device_name 在账（裁2：终端不留痕，溯源只此一处）。
+    ///
+    /// **R02 入场清理（守卫 id 立规）**：原用 `sess_a`（与 queueOnly=false 对照等
+    /// 并行用例共享）→ INFLIGHT 按裸 session_id 进程级占用，并行套件互相挤成
+    /// queued 假红。改为独占会话 `sess_slash_bare`（pid 52）。
     #[tokio::test]
     #[cfg_attr(
         not(any(windows, target_os = "macos")),
@@ -8702,7 +10425,8 @@ mod tests {
     )]
     async fn slash_message_bare_injects_and_audits_slash() {
         let fake = FakeInjector::ok();
-        let state = inject_state(fake.clone());
+        let mut state = inject_state(fake.clone());
+        install_delivered_confirm_source(&mut state, fake.clone(), "sess_slash_bare");
         persist_named_device(&state, "mm", "测试设备");
         let app = router(state.clone());
         let r = app
@@ -8710,7 +10434,7 @@ mod tests {
                 "POST",
                 "/m/api/v1/session-send",
                 Some("mam_device=mm"),
-                Some(r#"{"sessionId":"sess_a","text":"/permissions"}"#),
+                Some(r#"{"sessionId":"sess_slash_bare","text":"/permissions"}"#),
             ))
             .await
             .unwrap();
@@ -8719,7 +10443,7 @@ mod tests {
         assert!(body.contains("\"status\":\"delivered\""), "{body}");
         assert_eq!(
             fake.recorded(),
-            vec![(11u32, "/permissions".to_string())],
+            vec![(52u32, "/permissions".to_string())],
             "斜杠命令必须裸注入（不加签名——签名会破坏命令解析）"
         );
         let audits = state
@@ -8735,7 +10459,7 @@ mod tests {
             audits[0].device_name, "测试设备",
             "slash 的溯源靠设备名在账"
         );
-        assert_eq!(audits[0].session_id, "sess_a");
+        assert_eq!(audits[0].session_id, "sess_slash_bare");
         assert_eq!(
             audits[0].summary, "/permissions",
             "摘要即裸命令原文（无签名可读）"
@@ -9020,8 +10744,10 @@ mod tests {
         assert_eq!(audits[0].result, "ok");
     }
 
-    /// 插队 + 撤回：黄态入队两条 → jump 第二条 delivered（插队语义：黄态照发，注入器
-    /// 收到第二条 compose 产物）+ 审计 action=jump → retract 第一条 ok:true → queue 空
+    /// 插队 + 撤回（F03 后口径）：可输入态会话（sess_qj）→ jump 第二条 delivered
+    /// （无回合可打断，直达语义不变）+ 审计 action=jump → retract 第一条 ok:true →
+    /// queue 空。**运行中插队的未证实停止回执**另由
+    /// `queue_jump_running_unconfirmed_returns_unavailable` 钉住。
     #[tokio::test]
     #[cfg_attr(
         not(any(windows, target_os = "macos")),
@@ -9032,35 +10758,41 @@ mod tests {
         let state = inject_state(fake.clone());
         persist_named_device(&state, "mm", "测试设备");
         let app = router(state.clone());
-        // 入队两条（sess_b Processing 黄态）
-        let r = app
-            .clone()
-            .oneshot(req(
-                "POST",
-                "/m/api/v1/session-send",
-                Some("mam_device=mm"),
-                Some(r#"{"sessionId":"sess_b","text":"第一条"}"#),
-            ))
-            .await
-            .unwrap();
-        let v: serde_json::Value = serde_json::from_str(&body_string(r).await).unwrap();
-        let id1 = v["itemId"].as_i64().unwrap();
-        let r = app
-            .clone()
-            .oneshot(req(
-                "POST",
-                "/m/api/v1/session-send",
-                Some("mam_device=mm"),
-                Some(r#"{"sessionId":"sess_b","text":"第二条"}"#),
-            ))
-            .await
-            .unwrap();
-        let v: serde_json::Value = serde_json::from_str(&body_string(r).await).unwrap();
-        let id2 = v["itemId"].as_i64().unwrap();
-        assert_eq!(v["position"], 2, "第二条排位 2");
+        // 直接入队两条（sess_qj Waiting：可输入态直达；session-send 对可输入态会
+        // 走直发而不入队，故按 DAO 缝构造——同一内存库，零接触真实 ~/.tuvis）
+        let (id1, id2) = state.store.with(|c| {
+            (
+                crate::database::dao::inject_queue::enqueue_conn(
+                    c,
+                    "sess_qj",
+                    "claude",
+                    "mm",
+                    "测试设备",
+                    "第一条",
+                    1000,
+                ),
+                crate::database::dao::inject_queue::enqueue_conn(
+                    c,
+                    "sess_qj",
+                    "claude",
+                    "mm",
+                    "测试设备",
+                    "第二条",
+                    1001,
+                ),
+            )
+        });
+        let position2 = state.store.with(|c| {
+            crate::database::dao::inject_queue::pending_for_session_conn(c, "sess_qj")
+                .iter()
+                .position(|i| i.id == id2)
+                .map(|p| p as i64 + 1)
+                .unwrap_or(0)
+        });
+        assert_eq!(position2, 2, "第二条排位 2");
 
-        // jump 第二条 → delivered（插队语义：黄态照发）
-        let payload = serde_json::json!({ "sessionId": "sess_b", "itemId": id2 }).to_string();
+        // jump 第二条 → delivered（可输入态直达语义）
+        let payload = serde_json::json!({ "sessionId": "sess_qj", "itemId": id2 }).to_string();
         let r = app
             .clone()
             .oneshot(req(
@@ -9076,8 +10808,8 @@ mod tests {
         // 注入器收到的是插队目标（第二条）的 compose 产物
         assert_eq!(
             fake.recorded(),
-            vec![(12u32, "第二条".to_string())],
-            "插队必须照发目标条目（运行中 TUI 把消息放进自身输入缓冲）"
+            vec![(27u32, "第二条".to_string())],
+            "可输入态插队必须照发目标条目"
         );
         // 审计 action=jump（settle 落账写入；此刻 retract 尚未发生，最新一条即 jump）
         let audits = state
@@ -9087,7 +10819,7 @@ mod tests {
         assert_eq!(audits[0].result, "ok");
 
         // retract 第一条 → ok:true
-        let payload = serde_json::json!({ "sessionId": "sess_b", "itemId": id1 }).to_string();
+        let payload = serde_json::json!({ "sessionId": "sess_qj", "itemId": id1 }).to_string();
         let r = app
             .clone()
             .oneshot(req(
@@ -9104,7 +10836,7 @@ mod tests {
         let r = app
             .oneshot(req(
                 "GET",
-                "/m/api/v1/session-queue?session_id=sess_b",
+                "/m/api/v1/session-queue?session_id=sess_qj",
                 Some("mam_device=mm"),
                 None,
             ))
@@ -9113,6 +10845,2272 @@ mod tests {
         assert!(
             body_string(r).await.contains("\"items\":[]"),
             "撤回 + 插队发完后队列应为空"
+        );
+    }
+
+    /// **R01 修复轮 1（Important 2）：直发 reserve 失败 → `/session-send` 回
+    /// `unavailable{itemId,position,reason:"reserve_persist_failed"}`，不是 queued。**
+    /// 回 queued 会让前端乐观造一条 pending 行、显示「待发送」并可被重试，
+    /// 与后端「正文零写入 + 行已 held」的实际状态不符。
+    #[tokio::test]
+    #[cfg_attr(
+        not(any(windows, target_os = "macos")),
+        ignore = "注入平台门（inject/routing.rs）：仅 Windows/macOS 可注入，本测走注入链"
+    )]
+    async fn send_reports_unavailable_when_reserve_persist_fails() {
+        let fake = FakeInjector::ok();
+        let store = crate::remote::pairing::DeviceStore::memory();
+        // 只阻止「写入占位」，不阻止 Held 结算清占位
+        store
+            .with(|c| {
+                c.execute_batch(
+                    "CREATE TRIGGER block_reserve
+                     BEFORE UPDATE OF dispatch_reserved_at ON inject_queue
+                     WHEN NEW.dispatch_reserved_at IS NOT NULL
+                     BEGIN SELECT RAISE(ABORT, 'reserve blocked'); END;",
+                )
+            })
+            .unwrap();
+        let state = inject_state_with_store(fake.clone(), store.clone());
+        persist_named_device(&state, "mm", "测试设备");
+        let app = router(state.clone());
+
+        let r = app
+            .clone()
+            .oneshot(req(
+                "POST",
+                "/m/api/v1/session-send",
+                Some("mam_device=mm"),
+                Some(r#"{"sessionId":"sess_reserve_fail","text":"占位失败不得入队"}"#),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 200);
+        let body = body_string(r).await;
+        let v: serde_json::Value = serde_json::from_str(&body).expect("合法 JSON");
+        assert_eq!(
+            v["status"], "unavailable",
+            "reserve 失败必须可辨识，不得并入 queued：{body}"
+        );
+        assert_eq!(
+            v["reason"],
+            crate::inject::queue::HELD_REASON_RESERVE_PERSIST_FAILED,
+            "{body}"
+        );
+        assert!(v["itemId"].as_i64().is_some_and(|id| id > 0), "{body}");
+        assert!(fake.recorded().is_empty(), "零正文");
+
+        // 行仍在队列且是 held（未被隐藏、也无恢复重试语义）
+        let items = state.store.with(|c| {
+            crate::database::dao::inject_queue::visible_for_session_conn(c, "sess_reserve_fail")
+        });
+        assert_eq!(items.len(), 1, "行必须保留可见：{body}");
+        assert_eq!(
+            items[0].held_reason.as_deref(),
+            Some(crate::inject::queue::HELD_REASON_RESERVE_PERSIST_FAILED)
+        );
+        assert_eq!(items[0].dispatch_reserved_at, None);
+        assert!(
+            items[0].failed_reason.is_none(),
+            "hold 成功时不得降级成 failed（否则行被隐藏成终态）"
+        );
+
+        // 列表投影也必须是 held + 该原因
+        let r = app
+            .oneshot(req(
+                "GET",
+                "/m/api/v1/session-queue?session_id=sess_reserve_fail",
+                Some("mam_device=mm"),
+                None,
+            ))
+            .await
+            .unwrap();
+        let body = body_string(r).await;
+        assert!(body.contains("\"state\":\"held\""), "{body}");
+        assert!(
+            body.contains(crate::inject::queue::HELD_REASON_RESERVE_PERSIST_FAILED),
+            "{body}"
+        );
+        // Minor（修复轮 5）：位次必须是 1（唯一行）
+        assert!(body.contains("\"position\":1"), "held 行位次：{body}");
+    }
+
+    /// **R01 修复轮 4（Important 1）：reserve+held 双写失败 → `/session-send` 回
+    /// `unavailable{itemId,position,reason:"held_persist_failed"}`。**
+    ///
+    /// 这类失败的成因是存储故障（占位与 held 都写不进），行仍留在库里可见；若按
+    /// 普通 failed 回执（无 itemId），前端既不知道拉哪一条也不会显示它，列表本来为空
+    /// 时用户永远看不到那条可撤回/编辑的行。
+    #[tokio::test]
+    #[cfg_attr(
+        not(any(windows, target_os = "macos")),
+        ignore = "注入平台门（inject/routing.rs）：仅 Windows/macOS 可注入，本测走注入链"
+    )]
+    async fn send_reports_unavailable_when_reserve_and_held_both_fail() {
+        let fake = FakeInjector::ok();
+        let store = crate::remote::pairing::DeviceStore::memory();
+        // 同时阻断占位写入与 held 写入；**放行** failed（验证「不藏成 failed」）
+        store
+            .with(|c| {
+                c.execute_batch(
+                    "CREATE TRIGGER block_reserve
+                     BEFORE UPDATE OF dispatch_reserved_at ON inject_queue
+                     WHEN NEW.dispatch_reserved_at IS NOT NULL
+                     BEGIN SELECT RAISE(ABORT, 'reserve blocked'); END;
+                     CREATE TRIGGER block_held
+                     BEFORE UPDATE OF held_reason ON inject_queue
+                     WHEN NEW.held_reason IS NOT NULL
+                     BEGIN SELECT RAISE(ABORT, 'held blocked'); END;",
+                )
+            })
+            .unwrap();
+        let state = inject_state_with_store(fake.clone(), store.clone());
+        persist_named_device(&state, "mm", "测试设备");
+        let app = router(state.clone());
+
+        let r = app
+            .clone()
+            .oneshot(req(
+                "POST",
+                "/m/api/v1/session-send",
+                Some("mam_device=mm"),
+                Some(r#"{"sessionId":"sess_bothfail","text":"双写失败也不得隐藏"}"#),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 200);
+        let body = body_string(r).await;
+        let v: serde_json::Value = serde_json::from_str(&body).expect("合法 JSON");
+        assert_eq!(
+            v["status"], "unavailable",
+            "双写失败必须回带 itemId 的可用回执，不得只回 failed{{error}}：{body}"
+        );
+        assert_eq!(
+            v["reason"],
+            crate::inject::queue::HELD_REASON_HELD_PERSIST_FAILED,
+            "{body}"
+        );
+        let item_id = v["itemId"].as_i64().expect("必须带 itemId");
+        assert!(item_id > 0);
+        assert!(fake.recorded().is_empty(), "正文零注入");
+
+        // 行仍可见（未被藏成 failed 终态），reason 由进程内 forced-held 提供
+        let items = state.store.with(|c| {
+            crate::database::dao::inject_queue::visible_for_session_conn(c, "sess_bothfail")
+        });
+        assert_eq!(items.len(), 1, "行必须仍可见：{body}");
+        assert_eq!(items[0].id, item_id);
+        assert!(
+            items[0].failed_reason.is_none(),
+            "不得把从未发送的行标成 failed 终态"
+        );
+        assert!(
+            crate::inject::queue::is_forced_held_item(&state, item_id),
+            "进程内 forced-held 必须兜底阻止自动重领"
+        );
+
+        // 列表投影：held + held_persist_failed
+        let r = app
+            .oneshot(req(
+                "GET",
+                "/m/api/v1/session-queue?session_id=sess_bothfail",
+                Some("mam_device=mm"),
+                None,
+            ))
+            .await
+            .unwrap();
+        let body = body_string(r).await;
+        assert!(body.contains("\"state\":\"held\""), "{body}");
+        assert!(
+            body.contains(crate::inject::queue::HELD_REASON_HELD_PERSIST_FAILED),
+            "{body}"
+        );
+        assert!(body.contains("\"position\":1"), "held 行位次：{body}");
+    }
+
+    /// **R01 修复轮 5（Important 2）：已有 B + 发送 C，B **注入成功** → C 必须回
+    /// queued（不得把 B 的 delivered 套给 C），且不得写以 C 为内容的 send 成功审计。**
+    #[tokio::test]
+    #[cfg_attr(
+        not(any(windows, target_os = "macos")),
+        ignore = "注入平台门（inject/routing.rs）：仅 Windows/macOS 可注入，本测走注入链"
+    )]
+    async fn send_returns_queued_when_success_belongs_to_earlier_item() {
+        let fake = FakeInjector::ok();
+        let store = crate::remote::pairing::DeviceStore::memory();
+        let state = inject_state_with_store(fake.clone(), store.clone());
+        persist_named_device(&state, "mm", "测试设备");
+        // 独占会话（INFLIGHT 按裸 session_id 进程级占用）：B 先入队
+        let b_id = state.store.with(|c| {
+            crate::database::dao::inject_queue::enqueue_conn(
+                c,
+                "sess_queued_success",
+                "claude",
+                "d",
+                "dev",
+                "B 旧条目",
+                1000,
+            )
+        });
+        let app = router(state.clone());
+
+        let r = app
+            .clone()
+            .oneshot(req(
+                "POST",
+                "/m/api/v1/session-send",
+                Some("mam_device=mm"),
+                Some(r#"{"sessionId":"sess_queued_success","text":"C 新消息"}"#),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 200);
+        let body = body_string(r).await;
+        let v: serde_json::Value = serde_json::from_str(&body).expect("合法 JSON");
+        assert_eq!(
+            v["status"], "queued",
+            "B 被投递成功，但 C 只是入队——不得把 B 的 delivered 套给 C：{body}"
+        );
+        let c_id = v["itemId"].as_i64().expect("queued 必须带新条目 id");
+        assert_ne!(c_id, b_id, "回执的 itemId 必须是刚入队的 C");
+        // Minor（修复轮 6）：C 的实时位次（B 已 consumed 退出 visible → C 为 1）
+        assert_eq!(v["position"], 1, "C 的实时位次：{body}");
+        assert!(v["position"].as_i64().is_some_and(|p| p >= 1), "{body}");
+        // B 恰出站一次（正文为 B 的内容）
+        assert_eq!(
+            fake.recorded().len(),
+            1,
+            "只有 B 被投递一次：{:?}",
+            fake.recorded()
+        );
+        assert_eq!(fake.recorded()[0].1, "B 旧条目", "出站正文必须是 B 而非 C");
+        // C 仍在队列（未被消费）
+        let rows = state.store.with(|c| {
+            crate::database::dao::inject_queue::visible_for_session_conn(c, "sess_queued_success")
+        });
+        let c_row = rows.iter().find(|r| r.id == c_id).expect("C 仍在队列");
+        assert_eq!(c_row.sent_at, None, "C 不得被标成已发送");
+        assert_eq!(c_row.failed_reason, None);
+        // **不得**以 C 的内容写 send 成功审计
+        let audits = state
+            .store
+            .with(|c| crate::database::dao::write_audit::recent_conn(c, 20));
+        assert!(
+            !audits
+                .iter()
+                .any(|a| a.action == "send" && a.summary.contains("C 新消息")),
+            "不得以 C 的内容写 send 审计（B 的结果不能记到 C 头上）：{audits:?}"
+        );
+    }
+
+    /// **R01 修复轮 5（Important 2）：已有 B + 发送 C，B **注入失败** → C 必须回
+    /// queued（不得把 B 的 failed 套给 C，否则会诱导用户重发一条从未被尝试的消息）。**
+    #[tokio::test]
+    #[cfg_attr(
+        not(any(windows, target_os = "macos")),
+        ignore = "注入平台门（inject/routing.rs）：仅 Windows/macOS 可注入，本测走注入链"
+    )]
+    async fn send_returns_queued_when_failure_belongs_to_earlier_item() {
+        let fake = FakeInjector::failing("定位终端失败：模拟 B 失败");
+        let store = crate::remote::pairing::DeviceStore::memory();
+        let state = inject_state_with_store(fake.clone(), store.clone());
+        persist_named_device(&state, "mm", "测试设备");
+        let b_id = state.store.with(|c| {
+            crate::database::dao::inject_queue::enqueue_conn(
+                c,
+                "sess_queued_failed",
+                "claude",
+                "d",
+                "dev",
+                "B 旧条目",
+                1000,
+            )
+        });
+        let app = router(state.clone());
+
+        let r = app
+            .clone()
+            .oneshot(req(
+                "POST",
+                "/m/api/v1/session-send",
+                Some("mam_device=mm"),
+                Some(r#"{"sessionId":"sess_queued_failed","text":"C 新消息"}"#),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 200);
+        let body = body_string(r).await;
+        let v: serde_json::Value = serde_json::from_str(&body).expect("合法 JSON");
+        assert_eq!(
+            v["status"], "queued",
+            "B 失败不等于 C 失败——C 只是入队，必须回 queued 而非 failed：{body}"
+        );
+        let c_id = v["itemId"].as_i64().expect("queued 必须带新条目 id");
+        assert_ne!(c_id, b_id);
+        // Minor（修复轮 6）：B 恰出站 1 次（正文是 B 的内容，且失败在注入器内部），
+        // 且 C 一次都没有被尝试
+        assert_eq!(
+            fake.recorded(),
+            vec![(46u32, "B 旧条目".to_string())],
+            "只有 B 出站一次（内容为 B），C 不得被尝试：{:?}",
+            fake.recorded()
+        );
+        // Minor（修复轮 6）：位次断言——C 是该会话唯一可见行（B 已 failed 退出 visible）
+        assert_eq!(v["position"], 1, "C 的实时位次：{body}");
+        // C 仍在队列（B 的失败已消耗 B 自己）
+        let rows = state.store.with(|c| {
+            crate::database::dao::inject_queue::visible_for_session_conn(c, "sess_queued_failed")
+        });
+        let c_row = rows.iter().find(|r| r.id == c_id).expect("C 仍在队列");
+        assert_eq!(c_row.failed_reason, None, "C 不得被标成失败");
+        assert_eq!(c_row.sent_at, None);
+        // 不得以 C 的内容写 send failed 审计
+        let audits = state
+            .store
+            .with(|c| crate::database::dao::write_audit::recent_conn(c, 20));
+        assert!(
+            !audits
+                .iter()
+                .any(|a| a.action == "send" && a.result.starts_with("failed")),
+            "不得以 C 的内容写 send failed 审计：{audits:?}"
+        );
+    }
+
+    /// **R01 修复轮 5（Important 4）：failed 落库失败 → unavailable{failed_persist_failed}
+    /// 带 itemId（否则前端不轮询、行永不出现）。**
+    #[tokio::test]
+    #[cfg_attr(
+        not(any(windows, target_os = "macos")),
+        ignore = "注入平台门（inject/routing.rs）：仅 Windows/macOS 可注入，本测走注入链"
+    )]
+    async fn send_reports_unavailable_when_failed_persist_fails() {
+        let fake = FakeInjector::failing("定位终端失败：模拟");
+        let store = crate::remote::pairing::DeviceStore::memory();
+        // 阻断 failed_reason 写入（行既不能变 failed，也不会变 sent）
+        store
+            .with(|c| {
+                c.execute_batch(
+                    "CREATE TRIGGER block_failed
+                     BEFORE UPDATE OF failed_reason ON inject_queue
+                     WHEN NEW.failed_reason IS NOT NULL
+                     BEGIN SELECT RAISE(ABORT, 'failed blocked'); END;",
+                )
+            })
+            .unwrap();
+        let state = inject_state_with_store(fake.clone(), store.clone());
+        persist_named_device(&state, "mm", "测试设备");
+        let app = router(state.clone());
+
+        let r = app
+            .clone()
+            .oneshot(req(
+                "POST",
+                "/m/api/v1/session-send",
+                Some("mam_device=mm"),
+                Some(r#"{"sessionId":"sess_failpersist","text":"失败落库也失败"}"#),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 200);
+        let body = body_string(r).await;
+        let v: serde_json::Value = serde_json::from_str(&body).expect("合法 JSON");
+        assert_eq!(
+            v["status"], "unavailable",
+            "失败状态落库失败必须回带 itemId 的 unavailable（否则前端不轮询）：{body}"
+        );
+        assert_eq!(
+            v["reason"],
+            crate::inject::queue::REASON_FAILED_PERSIST_FAILED
+        );
+        assert!(v["itemId"].as_i64().is_some_and(|id| id > 0), "{body}");
+        assert!(v["position"].as_i64().is_some_and(|p| p >= 1), "{body}");
+        // 行仍在库里（未被藏成 failed）
+        let rows = state.store.with(|c| {
+            crate::database::dao::inject_queue::visible_for_session_conn(c, "sess_failpersist")
+        });
+        assert_eq!(rows.len(), 1, "行必须仍可见：{body}");
+        assert_eq!(rows[0].failed_reason, None);
+        assert_eq!(rows[0].sent_at, None);
+    }
+
+    /// **R01 修复轮 6（Important 2）：正文写入成功但 `sent_at` 落账失败 →
+    /// `/session-send` 回 `unavailable{itemId,position,reason:"sent_persist_failed"}`。**
+    ///
+    /// 缺陷形态：`persist_sent_state` 的 `QUEUE_SENT_PERSIST_FAIL` 经 `flush_one_full`
+    /// 的统一上抛变成 `Failed(e)`，而端点原先只按 HELD/FAILED 两个前缀分流——
+    /// 它落到通用 failed 臂（无 itemId、前端提示可重试、不轮询），于是**正文已经
+    /// 写进终端**的那一行对用户完全不可见，还可能被诱导重发。
+    ///
+    /// 断言链：正文恰 1 次 → 回执带 itemId/position/reason → 行 recovery=Some 且
+    /// sent_at=None → 再 jump 零新增正文（可能已发送，不得重投）。
+    #[tokio::test]
+    #[cfg_attr(
+        not(any(windows, target_os = "macos")),
+        ignore = "注入平台门（inject/routing.rs）：仅 Windows/macOS 可注入，本测走注入链"
+    )]
+    async fn send_reports_unavailable_when_sent_persist_fails() {
+        let fake = FakeInjector::ok();
+        let store = crate::remote::pairing::DeviceStore::memory();
+        // 阻断 sent_at 写入（正文写入与 recovery 落库都放行）
+        store
+            .with(|c| {
+                c.execute_batch(
+                    "CREATE TRIGGER block_sent
+                     BEFORE UPDATE OF sent_at ON inject_queue
+                     WHEN NEW.sent_at IS NOT NULL
+                     BEGIN SELECT RAISE(ABORT, 'sent blocked'); END;",
+                )
+            })
+            .unwrap();
+        let state = inject_state_with_store(fake.clone(), store.clone());
+        persist_named_device(&state, "mm", "测试设备");
+        let app = router(state.clone());
+
+        let r = app
+            .clone()
+            .oneshot(req(
+                "POST",
+                "/m/api/v1/session-send",
+                Some("mam_device=mm"),
+                Some(r#"{"sessionId":"sess_sentfail","text":"正文已写出"}"#),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 200);
+        let body = body_string(r).await;
+        let v: serde_json::Value = serde_json::from_str(&body).expect("合法 JSON");
+        assert_eq!(
+            v["status"], "unavailable",
+            "sent 落账失败必须回带 itemId 的 unavailable（否则行对用户不可见）：{body}"
+        );
+        assert_eq!(
+            v["reason"],
+            crate::inject::queue::HELD_REASON_SENT_PERSIST_FAILED,
+            "{body}"
+        );
+        assert!(v["itemId"].as_i64().is_some_and(|id| id > 0), "{body}");
+        // Minor（修复轮 6）：position 必须是 1（行仍在 visible 的首位）
+        assert_eq!(v["position"], 1, "recovery 行位次：{body}");
+        // 正文恰 1 次（sent_at 被阻断不影响已写入的事实）
+        assert_eq!(
+            fake.recorded(),
+            vec![(48u32, "正文已写出".to_string())],
+            "正文必须恰写入一次"
+        );
+
+        // 行：recovery 已持久化、sent_at 仍未写
+        let item_id = v["itemId"].as_i64().unwrap();
+        let row = state
+            .store
+            .with(|c| crate::database::dao::inject_queue::get_conn(c, item_id))
+            .expect("行保留");
+        assert_eq!(
+            row.recovery_reason.as_deref(),
+            Some(crate::inject::queue::RECOVERY_REASON_SENT_PERSIST_FAILED),
+            "mark_sent 失败必须持久化 recovery（跨重启唯一证据）"
+        );
+        assert_eq!(row.sent_at, None, "sent_at 不得写入");
+        assert_eq!(row.failed_reason, None, "落账失败不得伪装成 failed");
+
+        // 再 jump → 零新增正文（可能已发送，普通重试一律被挡）
+        let payload =
+            serde_json::json!({ "sessionId": "sess_sentfail", "itemId": item_id }).to_string();
+        let r = app
+            .oneshot(req(
+                "POST",
+                "/m/api/v1/session-queue/jump",
+                Some("mam_device=mm"),
+                Some(&payload),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 200);
+        let body = body_string(r).await;
+        let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(v["status"], "unavailable", "{body}");
+        assert_eq!(
+            v["reason"],
+            crate::inject::queue::HELD_REASON_SENT_PERSIST_FAILED
+        );
+        assert_eq!(
+            fake.recorded(),
+            vec![(48u32, "正文已写出".to_string())],
+            "再次 jump 必须零新增正文"
+        );
+    }
+
+    /// **R01 修复轮 2（Important 2）：已有 B 在队且 B 占位失败时，发送 C 必须回
+    /// queued（C 只是正常排队），不得把 B 的 unavailable 套在 C 上。**
+    ///
+    /// 形态：`/session-send` 先入队 C，再尝试直发——但领的是**队首 B**。若把结果
+    /// 无条件套给 C，前端会把 C 标成不可用/待人工处理，而 C 其实好好排在队尾。
+    #[tokio::test]
+    #[cfg_attr(
+        not(any(windows, target_os = "macos")),
+        ignore = "注入平台门（inject/routing.rs）：仅 Windows/macOS 可注入，本测走注入链"
+    )]
+    async fn send_returns_queued_when_held_attempt_belongs_to_earlier_item() {
+        let fake = FakeInjector::ok();
+        let store = crate::remote::pairing::DeviceStore::memory();
+        // 只阻止「写入占位」：让队首 B 的 reserve 失败
+        store
+            .with(|c| {
+                c.execute_batch(
+                    "CREATE TRIGGER block_reserve
+                     BEFORE UPDATE OF dispatch_reserved_at ON inject_queue
+                     WHEN NEW.dispatch_reserved_at IS NOT NULL
+                     BEGIN SELECT RAISE(ABORT, 'reserve blocked'); END;",
+                )
+            })
+            .unwrap();
+        let state = inject_state_with_store(fake.clone(), store.clone());
+        persist_named_device(&state, "mm", "测试设备");
+        // 先在队里放一条 B（独占会话，直发会尝试它）
+        let b_id = state.store.with(|c| {
+            crate::database::dao::inject_queue::enqueue_conn(
+                c,
+                "sess_queued_earlier",
+                "claude",
+                "d",
+                "dev",
+                "B 旧条目",
+                1000,
+            )
+        });
+        let app = router(state.clone());
+
+        let r = app
+            .clone()
+            .oneshot(req(
+                "POST",
+                "/m/api/v1/session-send",
+                Some("mam_device=mm"),
+                Some(r#"{"sessionId":"sess_queued_earlier","text":"C 新消息"}"#),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 200);
+        let body = body_string(r).await;
+        let v: serde_json::Value = serde_json::from_str(&body).expect("合法 JSON");
+        assert_eq!(
+            v["status"], "queued",
+            "尝试的是更早的 B → 新条目 C 只是排队，必须回 queued：{body}"
+        );
+        let c_id = v["itemId"].as_i64().expect("queued 必须带新条目 id");
+        assert_ne!(c_id, b_id, "回执的 itemId 必须是刚入队的 C");
+        // Minor（修复轮 6）：C 在 visible 列表里的实时位次（B 仍被保留 → C 排第 2）
+        assert_eq!(v["position"], 2, "B（held）+ C → C 位次为 2：{body}");
+
+        // B 被保留（held），C 仍是普通 pending
+        let rows = state.store.with(|c| {
+            crate::database::dao::inject_queue::visible_for_session_conn(c, "sess_queued_earlier")
+        });
+        let b = rows.iter().find(|r| r.id == b_id).expect("B 可见");
+        assert_eq!(
+            b.held_reason.as_deref(),
+            Some(crate::inject::queue::HELD_REASON_RESERVE_PERSIST_FAILED),
+            "B 是被保留的那条"
+        );
+        let c_row = rows.iter().find(|r| r.id == c_id).expect("C 可见");
+        assert_eq!(c_row.held_reason, None, "C 不得被标成保留");
+        assert_eq!(c_row.dispatch_reserved_at, None);
+        assert_eq!(c_row.failed_reason, None, "C 不得被标成失败");
+        let pending = state.store.with(|c| {
+            crate::database::dao::inject_queue::pending_for_session_conn(c, "sess_queued_earlier")
+        });
+        assert_eq!(pending.len(), 1, "C 是唯一可自动派发的行（B 已 held）");
+        assert_eq!(pending[0].id, c_id);
+    }
+
+    /// **R01 修复轮 1（Important 3）：reserved 投影必须压过旧 held_reason。**
+    /// 显式重试会先占位、行上常仍带上一轮的 held 原因；若 held 优先投影，前端会
+    /// 把「正在派发」显示成「可显式重试的保留行」，再点一次就是双投。
+    #[tokio::test]
+    #[cfg_attr(
+        not(any(windows, target_os = "macos")),
+        ignore = "注入平台门（inject/routing.rs）：仅 Windows/macOS 可注入，本测走注入链"
+    )]
+    async fn session_queue_projects_reserved_over_stale_held_reason() {
+        let fake = FakeInjector::ok();
+        let state = inject_state(fake.clone());
+        persist_named_device(&state, "mm", "测试设备");
+        let app = router(state.clone());
+        state.store.with(|c| {
+            use crate::database::dao::inject_queue;
+            let id = inject_queue::enqueue_conn(
+                c,
+                "sess_r01pri",
+                "claude",
+                "d",
+                "dev",
+                "占位覆盖旧 held",
+                1000,
+            );
+            inject_queue::mark_held_conn(
+                c,
+                id,
+                crate::inject::queue::HELD_REASON_STOP_UNCONFIRMED,
+                None,
+            )
+            .unwrap();
+            // 显式重试认领：held 清空 + 占位写入
+            assert!(inject_queue::claim_dispatch_reserved_from_held_conn(
+                c,
+                id,
+                crate::inject::queue::HELD_REASON_STOP_UNCONFIRMED,
+                1500,
+            )
+            .unwrap()
+            .is_some());
+        });
+        // 再手工把旧 held 写回（模拟「占位仍在、旧 held 未清」的历史形态——
+        // 早期版本先清 held 再占位，中间态可能留下这种组合）
+        state.store.with(|c| {
+            c.execute(
+                "UPDATE inject_queue SET held_reason = 'stop_unconfirmed' WHERE session_id='sess_r01pri'",
+                [],
+            )
+            .unwrap();
+        });
+
+        let r = app
+            .oneshot(req(
+                "GET",
+                "/m/api/v1/session-queue?session_id=sess_r01pri",
+                Some("mam_device=mm"),
+                None,
+            ))
+            .await
+            .unwrap();
+        let body = body_string(r).await;
+        assert!(
+            body.contains("\"state\":\"reserved\""),
+            "reserved 必须压过旧 held_reason：{body}"
+        );
+        assert!(
+            body.contains(crate::inject::queue::RESERVED_REASON_DISPATCH_RESERVED),
+            "{body}"
+        );
+        assert!(
+            !body.contains("\"state\":\"held\""),
+            "不得投影成 held：{body}"
+        );
+    }
+
+    /// **R01 端点投影：`/session-queue` 必须把 recovery 行投影为 `unknown` + reason，
+    /// reserved 行投影为 `reserved`；两者都不得出现在 pending（自动路径不可见）。**
+    ///
+    /// 这是跨重启语义的唯一用户可见面：不做的话行虽在库里，但 UI 显示「待发送」，
+    /// 用户会以为还能自动发（实际会被静默挡住）。
+    #[tokio::test]
+    #[cfg_attr(
+        not(any(windows, target_os = "macos")),
+        ignore = "注入平台门（inject/routing.rs）：仅 Windows/macOS 可注入，本测走注入链"
+    )]
+    async fn session_queue_projects_reserved_and_recovery_states() {
+        let fake = FakeInjector::ok();
+        let state = inject_state(fake.clone());
+        persist_named_device(&state, "mm", "测试设备");
+        let app = router(state.clone());
+        // 三条行：reserved / recovery / 正常 pending
+        let (reserved_id, recovery_id, pending_id) = state.store.with(|c| {
+            use crate::database::dao::inject_queue;
+            let reserved =
+                inject_queue::enqueue_conn(c, "sess_r01view", "claude", "d", "dev", "占位中", 1000);
+            assert!(
+                inject_queue::claim_dispatch_reserved_conn(c, reserved, 1500)
+                    .unwrap()
+                    .is_some()
+            );
+            let recovery = inject_queue::enqueue_conn(
+                c,
+                "sess_r01view",
+                "claude",
+                "d",
+                "dev",
+                "可能已发送",
+                1001,
+            );
+            assert!(inject_queue::mark_recovery_conn(
+                c,
+                recovery,
+                crate::inject::queue::RECOVERY_REASON_SENT_PERSIST_FAILED,
+                None,
+            )
+            .unwrap());
+            let pending = inject_queue::enqueue_conn(
+                c,
+                "sess_r01view",
+                "claude",
+                "d",
+                "dev",
+                "正常待发",
+                1002,
+            );
+            (reserved, recovery, pending)
+        });
+
+        let r = app
+            .clone()
+            .oneshot(req(
+                "GET",
+                "/m/api/v1/session-queue?session_id=sess_r01view",
+                Some("mam_device=mm"),
+                None,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 200);
+        let body = body_string(r).await;
+        let v: serde_json::Value = serde_json::from_str(&body).expect("合法 JSON");
+        let items = v["items"].as_array().expect("items 数组");
+        assert_eq!(items.len(), 3, "三条行都必须可见：{body}");
+        let by_id = |id: i64| {
+            items
+                .iter()
+                .find(|i| i["id"].as_i64() == Some(id))
+                .unwrap_or_else(|| panic!("缺 id={id}: {body}"))
+        };
+        assert_eq!(by_id(reserved_id)["state"], "reserved", "{body}");
+        assert_eq!(
+            by_id(reserved_id)["reason"],
+            crate::inject::queue::RESERVED_REASON_DISPATCH_RESERVED
+        );
+        assert_eq!(by_id(recovery_id)["state"], "unknown", "{body}");
+        assert_eq!(
+            by_id(recovery_id)["reason"],
+            crate::inject::queue::RECOVERY_REASON_SENT_PERSIST_FAILED
+        );
+        assert_eq!(by_id(pending_id)["state"], "pending", "{body}");
+        assert!(
+            by_id(pending_id).get("reason").is_none(),
+            "pending 行不带 reason：{body}"
+        );
+        // 自动路径完全不可见（reserved/recovery 不在 pending 谓词内）
+        let pending_rows = state.store.with(|c| {
+            crate::database::dao::inject_queue::pending_for_session_conn(c, "sess_r01view")
+        });
+        assert_eq!(pending_rows.len(), 1);
+        assert_eq!(pending_rows[0].id, pending_id);
+        // 普通 jump 对 recovery 行零正文返回 unavailable{sent_persist_failed}
+        let payload =
+            serde_json::json!({ "sessionId": "sess_r01view", "itemId": recovery_id }).to_string();
+        let r = app
+            .clone()
+            .oneshot(req(
+                "POST",
+                "/m/api/v1/session-queue/jump",
+                Some("mam_device=mm"),
+                Some(&payload),
+            ))
+            .await
+            .unwrap();
+        let body = body_string(r).await;
+        let jv: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(jv["status"], "unavailable", "{body}");
+        assert_eq!(
+            jv["reason"],
+            crate::inject::queue::HELD_REASON_SENT_PERSIST_FAILED
+        );
+        assert!(fake.recorded().is_empty(), "recovery 行零正文");
+    }
+
+    /// **第九轮复审 Important 1（jump HTTP）**：已送达 + 复位失败 → `delivered` 终态
+    /// 不变，独立 `releaseWarning` 透出，且**不得**出现「可重试」语义。
+    #[tokio::test]
+    #[cfg_attr(
+        not(any(windows, target_os = "macos")),
+        ignore = "注入平台门（inject/routing.rs）：仅 Windows/macOS 可注入，本测走注入链"
+    )]
+    async fn session_queue_jump_delivered_carries_release_warning() {
+        // **故障只打在正文写入**（Claude 单段）——精确证明警告来源。
+        let with_fault = FakeInjector::with_text_release_fault(0x1234);
+        let state = inject_state(with_fault.clone());
+        persist_named_device(&state, "mm", "测试设备");
+        let app = router(state.clone());
+        let id = state.store.with(|c| {
+            crate::database::dao::inject_queue::enqueue_conn(
+                c,
+                "sess_e",
+                "claude",
+                "d",
+                "dev",
+                "带警告",
+                1000,
+            )
+        });
+        let payload = serde_json::json!({ "sessionId": "sess_e", "itemId": id }).to_string();
+        let r = app
+            .oneshot(req(
+                "POST",
+                "/m/api/v1/session-queue/jump",
+                Some("mam_device=mm"),
+                Some(&payload),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 200);
+        let body = body_string(r).await;
+        let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(v["status"], "delivered", "终态必须仍是 delivered：{body}");
+        assert!(
+            v["releaseWarning"]
+                .as_str()
+                .is_some_and(|w| w.contains("INJECT_ATTACH_RELEASE_FAILED")),
+            "delivered 必须携带独立复位警告：{body}"
+        );
+        assert!(!body.contains("可重试"), "不得出现重发提示：{body}");
+        // 屏障/落账/队列消费的精确事实
+        let (visible, sent_at) = state.store.with(|c| {
+            let vis = crate::database::dao::inject_queue::visible_for_session_tool_conn(
+                c, "sess_e", "claude",
+            )
+            .len();
+            let sent = c
+                .query_row("SELECT sent_at FROM inject_queue WHERE id=?1", [id], |r| {
+                    r.get::<_, Option<i64>>(0)
+                })
+                .unwrap_or(None);
+            (vis, sent)
+        });
+        assert_eq!(visible, 0, "已送达的行必须被消费（重投即双发）");
+        assert!(sent_at.is_some(), "sent_at 必须落库");
+        assert_eq!(with_fault.recorded().len(), 1, "正文只写一次");
+    }
+
+    /// **第十轮复审 Important 3（jump 失败阶段）**：写入已发生后 Esc 失败 → HTTP
+    /// `failed` 回执仍带 `writtenStage=enqueued` 与独立 `releaseWarning`（不被
+    /// 错误码本地化压平）。
+    #[tokio::test]
+    #[cfg_attr(
+        not(any(windows, target_os = "macos")),
+        ignore = "注入平台门（inject/routing.rs）：仅 Windows/macOS 可注入，本测走注入链"
+    )]
+    async fn session_queue_jump_failure_keeps_written_stage_and_warning() {
+        // **场景 A**：草稿+Tab 成功、Esc **写入失败** → 阶段必须是 enqueued，
+        // 且因终键未写入，**不应**有复位警告（警告只属于已写步骤）。
+        let mut fail_esc = FakeInjector::ok();
+        {
+            let m = std::sync::Arc::get_mut(&mut fail_esc).unwrap();
+            m.key_fail_on = Some("esc");
+        }
+        let state_a = codex_form_state(
+            fail_esc.clone(),
+            crate::session::ProcessForm::Cli,
+            &[("sess_r10_stage_a", 991)],
+        );
+        persist_named_device(&state_a, "mm", "测试设备");
+        let id_a = state_a.store.with(|c| {
+            crate::database::dao::inject_queue::enqueue_conn(
+                c,
+                "sess_r10_stage_a",
+                "codex",
+                "d",
+                "dev",
+                "阶段A",
+                1000,
+            )
+        });
+        let body_a = body_string(
+            router(state_a.clone())
+                .oneshot(req(
+                    "POST",
+                    "/m/api/v1/session-queue/jump",
+                    Some("mam_device=mm"),
+                    Some(
+                        &serde_json::json!({
+                            "sessionId": "sess_r10_stage_a",
+                            "itemId": id_a,
+                            "agentType": "codex",
+                        })
+                        .to_string(),
+                    ),
+                ))
+                .await
+                .unwrap(),
+        )
+        .await;
+        let va: serde_json::Value = serde_json::from_str(&body_a).unwrap();
+        assert_eq!(va["status"], "failed", "{body_a}");
+        assert_eq!(
+            va["writtenStage"], "enqueued",
+            "Tab 成功后失败必须标「已入队」：{body_a}"
+        );
+        assert!(
+            va["releaseWarning"].is_null(),
+            "终键未写入时不得伪造复位警告：{body_a}"
+        );
+
+        // **场景 B**：三步全成功、但**终键 Esc** 复位失败 → delivered +
+        // 仅由 Esc 触发的独立警告（正文/Tab 均无故障）。
+        let esc_release = FakeInjector::with_key_release_fault("esc", 0x3456);
+        let state_b = codex_form_state(
+            esc_release.clone(),
+            crate::session::ProcessForm::Cli,
+            &[("sess_r10_stage_b", 992)],
+        );
+        persist_named_device(&state_b, "mm", "测试设备");
+        let id_b = state_b.store.with(|c| {
+            crate::database::dao::inject_queue::enqueue_conn(
+                c,
+                "sess_r10_stage_b",
+                "codex",
+                "d",
+                "dev",
+                "阶段B",
+                1000,
+            )
+        });
+        let body_b = body_string(
+            router(state_b.clone())
+                .oneshot(req(
+                    "POST",
+                    "/m/api/v1/session-queue/jump",
+                    Some("mam_device=mm"),
+                    Some(
+                        &serde_json::json!({
+                            "sessionId": "sess_r10_stage_b",
+                            "itemId": id_b,
+                            "agentType": "codex",
+                        })
+                        .to_string(),
+                    ),
+                ))
+                .await
+                .unwrap(),
+        )
+        .await;
+        let vb: serde_json::Value = serde_json::from_str(&body_b).unwrap();
+        assert_eq!(vb["status"], "delivered", "{body_b}");
+        assert!(
+            vb["releaseWarning"]
+                .as_str()
+                .is_some_and(|w| w.contains("INJECT_ATTACH_RELEASE_FAILED")),
+            "终键复位故障必须透出独立警告：{body_b}"
+        );
+        assert!(!body_b.contains("可重试"), "不得出现重发提示：{body_b}");
+
+        // **场景 C**：草稿**复位失败**（已写）+ 随后 Tab **写入失败** → 同一失败
+        // 响应必须同时保留「已写阶段 draft」与「复位警告」两项事实。
+        let mut draft_release_tab_fail = FakeInjector::ok();
+        {
+            let m = std::sync::Arc::get_mut(&mut draft_release_tab_fail).unwrap();
+            m.release_fault_text = Some(0x7788); // 草稿写入成功但复位失败
+            m.key_fail_on = Some("tab"); // 下一步写失败
+        }
+        let state_c = codex_form_state(
+            draft_release_tab_fail.clone(),
+            crate::session::ProcessForm::Cli,
+            &[("sess_r10_stage_c", 993)],
+        );
+        persist_named_device(&state_c, "mm", "测试设备");
+        let id_c = state_c.store.with(|c| {
+            crate::database::dao::inject_queue::enqueue_conn(
+                c,
+                "sess_r10_stage_c",
+                "codex",
+                "d",
+                "dev",
+                "阶段C",
+                1000,
+            )
+        });
+        let body_c = body_string(
+            router(state_c.clone())
+                .oneshot(req(
+                    "POST",
+                    "/m/api/v1/session-queue/jump",
+                    Some("mam_device=mm"),
+                    Some(
+                        &serde_json::json!({
+                            "sessionId": "sess_r10_stage_c",
+                            "itemId": id_c,
+                            "agentType": "codex",
+                        })
+                        .to_string(),
+                    ),
+                ))
+                .await
+                .unwrap(),
+        )
+        .await;
+        let vc: serde_json::Value = serde_json::from_str(&body_c).unwrap();
+        assert_eq!(vc["status"], "failed", "{body_c}");
+        assert_eq!(
+            vc["writtenStage"], "draft",
+            "草稿已写、Tab 失败 → 阶段必须是 draft：{body_c}"
+        );
+        assert!(
+            vc["releaseWarning"]
+                .as_str()
+                .is_some_and(|w| w.contains("INJECT_ATTACH_RELEASE_FAILED")),
+            "前步复位失败必须在同一响应保留警告：{body_c}"
+        );
+    }
+
+    /// **R01 端点投影：reserved 行普通 jump 让位（零正文，unavailable + reason）。**
+    #[tokio::test]
+    #[cfg_attr(
+        not(any(windows, target_os = "macos")),
+        ignore = "注入平台门（inject/routing.rs）：仅 Windows/macOS 可注入，本测走注入链"
+    )]
+    async fn session_queue_jump_on_reserved_row_yields_without_text() {
+        let fake = FakeInjector::ok();
+        let state = inject_state(fake.clone());
+        persist_named_device(&state, "mm", "测试设备");
+        let app = router(state.clone());
+        let id = state.store.with(|c| {
+            use crate::database::dao::inject_queue;
+            let id = inject_queue::enqueue_conn(
+                c,
+                "sess_r01res",
+                "claude",
+                "d",
+                "dev",
+                "占位中不得重投",
+                1000,
+            );
+            assert!(inject_queue::claim_dispatch_reserved_conn(c, id, 1500)
+                .unwrap()
+                .is_some());
+            id
+        });
+        let payload = serde_json::json!({ "sessionId": "sess_r01res", "itemId": id }).to_string();
+        let r = app
+            .clone()
+            .oneshot(req(
+                "POST",
+                "/m/api/v1/session-queue/jump",
+                Some("mam_device=mm"),
+                Some(&payload),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 200);
+        let body = body_string(r).await;
+        let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(v["status"], "unavailable", "{body}");
+        assert_eq!(
+            v["reason"],
+            crate::inject::queue::RESERVED_REASON_DISPATCH_RESERVED
+        );
+        assert!(
+            fake.recorded().is_empty(),
+            "reserved 行普通 jump 必须零正文"
+        );
+        assert!(fake.recorded_key_specs().is_empty(), "零按键");
+        // 占位未被清（不能因为被拒绝就解除别人的占位）
+        let row = state
+            .store
+            .with(|c| crate::database::dao::inject_queue::get_conn(c, id))
+            .expect("行保留");
+        assert!(row.dispatch_reserved_at.is_some(), "让位不得解除既有占位");
+        // 撤回仍可用
+        let payload = serde_json::json!({ "sessionId": "sess_r01res", "itemId": id }).to_string();
+        let r = app
+            .oneshot(req(
+                "POST",
+                "/m/api/v1/session-queue/retract",
+                Some("mam_device=mm"),
+                Some(&payload),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 200);
+        assert!(body_string(r).await.contains("\"ok\":true"));
+    }
+
+    /// **R02：`/session-queue/jump` 的 sent 落账失败必须回带 itemId 的
+    /// `unavailable{sent_persist_failed}`**（与 `/session-send` 同口径）。
+    ///
+    /// 缺陷形态：jump 路径的 `persist_sent_state` 失败经 `settle` 上抛成
+    /// `Failed(QUEUE_SENT_PERSIST_FAIL…)`，端点原样落到通用 failed 臂（无 itemId、
+    /// 前端提示可重试且不轮询）——而正文**已经写进终端**，用户既看不到那一行也拿
+    /// 不到「可能已发送，勿重发」的警示。
+    #[tokio::test]
+    #[cfg_attr(
+        not(any(windows, target_os = "macos")),
+        ignore = "注入平台门（inject/routing.rs）：仅 Windows/macOS 可注入，本测走注入链"
+    )]
+    async fn r02_jump_on_sent_persist_failure_returns_unavailable() {
+        let fake = FakeInjector::ok();
+        let store = crate::remote::pairing::DeviceStore::memory();
+        // 阻断 sent_at 写入（正文写入与 recovery 落库都放行）
+        store
+            .with(|c| {
+                c.execute_batch(
+                    "CREATE TRIGGER block_sent
+                     BEFORE UPDATE OF sent_at ON inject_queue
+                     WHEN NEW.sent_at IS NOT NULL
+                     BEGIN SELECT RAISE(ABORT, 'sent blocked'); END;",
+                )
+            })
+            .unwrap();
+        let state = inject_state_with_store(fake.clone(), store.clone());
+        persist_named_device(&state, "mm", "测试设备");
+        let app = router(state.clone());
+        let id = store.with(|c| {
+            crate::database::dao::inject_queue::enqueue_conn(
+                c,
+                "sess_jump_sentfail",
+                "claude",
+                "d",
+                "dev",
+                "插队正文已写出",
+                1000,
+            )
+        });
+        let payload =
+            serde_json::json!({ "sessionId": "sess_jump_sentfail", "itemId": id }).to_string();
+        let r = app
+            .oneshot(req(
+                "POST",
+                "/m/api/v1/session-queue/jump",
+                Some("mam_device=mm"),
+                Some(&payload),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 200);
+        let body = body_string(r).await;
+        let v: serde_json::Value = serde_json::from_str(&body).expect("合法 JSON");
+        assert_eq!(
+            v["status"], "unavailable",
+            "jump 的 sent 落账失败必须回带 itemId 的 unavailable：{body}"
+        );
+        assert_eq!(
+            v["reason"],
+            crate::inject::queue::HELD_REASON_SENT_PERSIST_FAILED,
+            "{body}"
+        );
+        assert_eq!(v["itemId"], id, "回执必须指向被尝试的条目：{body}");
+        assert_eq!(v["position"], 1, "recovery 行实时位次：{body}");
+        assert_eq!(
+            fake.recorded(),
+            vec![(49u32, "插队正文已写出".to_string())],
+            "正文恰好写入一次"
+        );
+        // 行：recovery 已持久化、sent_at 未写（跨重启唯一证据）
+        let row = store
+            .with(|c| crate::database::dao::inject_queue::get_conn(c, id))
+            .expect("行保留");
+        assert_eq!(
+            row.recovery_reason.as_deref(),
+            Some(crate::inject::queue::RECOVERY_REASON_SENT_PERSIST_FAILED)
+        );
+        assert_eq!(row.sent_at, None);
+    }
+
+    /// **R02：`/session-queue/jump` 的 failed 落库失败必须回带 itemId 的
+    /// `unavailable{failed_persist_failed}`**（与 `/session-send` 同口径）。
+    ///
+    /// 缺陷形态：注入失败 → `mark_failed` 也写不进库（`QUEUE_FAILED_PERSIST_FAIL`）→
+    /// 行既没变 failed 也没变 sent，仍是 reserved/pending。端点若回通用 failed
+    /// （无 itemId、不轮询），行就永远不出现，用户无法撤回/编辑。
+    #[tokio::test]
+    #[cfg_attr(
+        not(any(windows, target_os = "macos")),
+        ignore = "注入平台门（inject/routing.rs）：仅 Windows/macOS 可注入，本测走注入链"
+    )]
+    async fn r02_jump_on_failed_persist_failure_returns_unavailable() {
+        let fake = FakeInjector::failing("定位终端失败：模拟");
+        let store = crate::remote::pairing::DeviceStore::memory();
+        // 阻断 failed_reason 写入（行既不能变 failed，也不会变 sent）
+        store
+            .with(|c| {
+                c.execute_batch(
+                    "CREATE TRIGGER block_failed
+                     BEFORE UPDATE OF failed_reason ON inject_queue
+                     WHEN NEW.failed_reason IS NOT NULL
+                     BEGIN SELECT RAISE(ABORT, 'failed blocked'); END;",
+                )
+            })
+            .unwrap();
+        let state = inject_state_with_store(fake.clone(), store.clone());
+        persist_named_device(&state, "mm", "测试设备");
+        let app = router(state.clone());
+        let id = store.with(|c| {
+            crate::database::dao::inject_queue::enqueue_conn(
+                c,
+                "sess_jump_failpersist",
+                "claude",
+                "d",
+                "dev",
+                "插队失败落库也失败",
+                1000,
+            )
+        });
+        let payload =
+            serde_json::json!({ "sessionId": "sess_jump_failpersist", "itemId": id }).to_string();
+        let r = app
+            .oneshot(req(
+                "POST",
+                "/m/api/v1/session-queue/jump",
+                Some("mam_device=mm"),
+                Some(&payload),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 200);
+        let body = body_string(r).await;
+        let v: serde_json::Value = serde_json::from_str(&body).expect("合法 JSON");
+        assert_eq!(
+            v["status"], "unavailable",
+            "jump 的 failed 落库失败必须回带 itemId 的 unavailable：{body}"
+        );
+        assert_eq!(
+            v["reason"],
+            crate::inject::queue::REASON_FAILED_PERSIST_FAILED,
+            "{body}"
+        );
+        assert_eq!(v["itemId"], id, "{body}");
+        assert_eq!(v["position"], 1, "{body}");
+        // 行仍在库里可见（未被藏成 failed）
+        let row = store
+            .with(|c| crate::database::dao::inject_queue::get_conn(c, id))
+            .expect("行保留");
+        assert_eq!(row.failed_reason, None);
+        assert_eq!(row.sent_at, None);
+    }
+
+    /// **R02：撤回被屏障保护的条目时，屏障行必须随之消失**（屏障失去对象）；
+    /// 且不得误删指向其它 item 的屏障。
+    #[tokio::test]
+    async fn r02_retract_clears_barrier_for_retracted_item() {
+        use crate::database::dao::inject_relay_barrier;
+        let fake = FakeInjector::ok();
+        let state = inject_state(fake.clone());
+        persist_named_device(&state, "mm", "测试设备");
+        let app = router(state.clone());
+        let id = state.store.with(|c| {
+            crate::database::dao::inject_queue::enqueue_conn(
+                c,
+                "sess_retract_bar",
+                "claude",
+                "d",
+                "dev",
+                "被屏障保护的行",
+                1000,
+            )
+        });
+        // 屏障指向该条目
+        state.store.with(|c| {
+            inject_relay_barrier::upsert_barrier_conn(
+                c,
+                "sess_retract_bar",
+                id,
+                inject_relay_barrier::PHASE_AWAITING_TURN_START,
+                10,
+                "claude",
+                "boot-A",
+                inject_relay_barrier::COMMITTED_CONFIRMED,
+                4242,
+                1000,
+            )
+            .unwrap()
+        });
+        // 另一个会话的屏障（指向别的 item）不得受影响
+        state.store.with(|c| {
+            inject_relay_barrier::upsert_barrier_conn(
+                c,
+                "sess_other_bar",
+                9999,
+                inject_relay_barrier::PHASE_AWAITING_TERMINAL,
+                10,
+                "claude",
+                "boot-A",
+                inject_relay_barrier::COMMITTED_CONFIRMED,
+                4242,
+                1000,
+            )
+            .unwrap()
+        });
+        let payload =
+            serde_json::json!({ "sessionId": "sess_retract_bar", "itemId": id }).to_string();
+        let r = app
+            .oneshot(req(
+                "POST",
+                "/m/api/v1/session-queue/retract",
+                Some("mam_device=mm"),
+                Some(&payload),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 200);
+        assert!(body_string(r).await.contains("\"ok\":true"));
+        assert!(
+            state
+                .store
+                .with(|c| inject_relay_barrier::get_barrier_conn(c, "sess_retract_bar"))
+                .is_none(),
+            "被撤回条目的屏障必须删除（屏障失去对象）"
+        );
+        assert!(
+            state
+                .store
+                .with(|c| inject_relay_barrier::get_barrier_conn(c, "sess_other_bar"))
+                .is_some(),
+            "其它会话的屏障不得被误删"
+        );
+        // R02 修复轮次 1：撤回 = 删行 + 删屏障同一事务
+        assert!(
+            state
+                .store
+                .with(|c| crate::database::dao::inject_queue::get_conn(c, id))
+                .is_none(),
+            "撤回后队列行必须消失"
+        );
+    }
+
+    /// **R02 修复轮次 1：`/session-send` 的 barrier 提交失败 → `unavailable`
+    /// `{barrier_persist_failed}`**（正文已写入、行保留占位）。
+    ///
+    /// 用 trigger 阻断屏障表的 **UPDATE**：显式路径的占位预写（`INSERT`）通过，正文
+    /// 写入成功后的提交（upsert → `UPDATE`）失败 → `HeldReserved`。
+    #[tokio::test]
+    #[cfg_attr(
+        not(any(windows, target_os = "macos")),
+        ignore = "注入平台门（inject/routing.rs）：仅 Windows/macOS 可注入，本测走注入链"
+    )]
+    async fn r02_send_reports_unavailable_when_barrier_commit_fails() {
+        let fake = FakeInjector::ok();
+        let store = crate::remote::pairing::DeviceStore::memory();
+        store
+            .with(|c| {
+                c.execute_batch(
+                    "CREATE TRIGGER block_barrier_update
+                     BEFORE UPDATE ON inject_relay_barriers
+                     BEGIN SELECT RAISE(ABORT, 'barrier update blocked'); END;",
+                )
+            })
+            .unwrap();
+        let state = inject_state_with_store(fake.clone(), store.clone());
+        persist_named_device(&state, "mm", "测试设备");
+        let app = router(state.clone());
+        let r = app
+            .oneshot(req(
+                "POST",
+                "/m/api/v1/session-send",
+                Some("mam_device=mm"),
+                Some(r#"{"sessionId":"sess_r02_sendfail","text":"屏障提交会失败"}"#),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 200);
+        let body = body_string(r).await;
+        let v: serde_json::Value = serde_json::from_str(&body).expect("合法 JSON");
+        assert_eq!(
+            v["status"], "unavailable",
+            "屏障提交失败必须回可地址化 unavailable：{body}"
+        );
+        assert_eq!(
+            v["reason"],
+            crate::inject::queue::HELD_REASON_BARRIER_PERSIST_FAILED,
+            "{body}"
+        );
+        assert!(v["itemId"].as_i64().is_some_and(|id| id > 0), "{body}");
+        assert!(
+            v["position"].as_i64().is_some_and(|p| p >= 1),
+            "行仍可见（保留占位）：{body}"
+        );
+        assert_eq!(
+            fake.recorded(),
+            vec![(53u32, "屏障提交会失败".to_string())],
+            "正文必须恰写入一次（越界：复用 sess_send_ok 会让并行套件串键）"
+        );
+        // 行：占位保留、sent/failed 均未写
+        let item_id = v["itemId"].as_i64().unwrap();
+        let row = store
+            .with(|c| crate::database::dao::inject_queue::get_conn(c, item_id))
+            .expect("行保留");
+        assert!(row.dispatch_reserved_at.is_some(), "占位必须保留");
+        assert_eq!(row.sent_at, None);
+        assert_eq!(row.failed_reason, None);
+    }
+
+    /// **R02 修复轮次 1：`/session-queue/jump` 的 barrier 提交失败 → `unavailable`
+    /// `{barrier_persist_failed}`**（同口径）。
+    #[tokio::test]
+    #[cfg_attr(
+        not(any(windows, target_os = "macos")),
+        ignore = "注入平台门（inject/routing.rs）：仅 Windows/macOS 可注入，本测走注入链"
+    )]
+    async fn r02_jump_reports_unavailable_when_barrier_commit_fails() {
+        let fake = FakeInjector::ok();
+        let store = crate::remote::pairing::DeviceStore::memory();
+        store
+            .with(|c| {
+                c.execute_batch(
+                    "CREATE TRIGGER block_barrier_update
+                     BEFORE UPDATE ON inject_relay_barriers
+                     BEGIN SELECT RAISE(ABORT, 'barrier update blocked'); END;",
+                )
+            })
+            .unwrap();
+        let state = inject_state_with_store(fake.clone(), store.clone());
+        persist_named_device(&state, "mm", "测试设备");
+        let app = router(state.clone());
+        let id = store.with(|c| {
+            crate::database::dao::inject_queue::enqueue_conn(
+                c,
+                "sess_r02_jumpfail",
+                "claude",
+                "d",
+                "dev",
+                "插队屏障提交会失败",
+                1000,
+            )
+        });
+        let payload =
+            serde_json::json!({ "sessionId": "sess_r02_jumpfail", "itemId": id }).to_string();
+        let r = app
+            .oneshot(req(
+                "POST",
+                "/m/api/v1/session-queue/jump",
+                Some("mam_device=mm"),
+                Some(&payload),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 200);
+        let body = body_string(r).await;
+        let v: serde_json::Value = serde_json::from_str(&body).expect("合法 JSON");
+        assert_eq!(v["status"], "unavailable", "{body}");
+        assert_eq!(
+            v["reason"],
+            crate::inject::queue::HELD_REASON_BARRIER_PERSIST_FAILED,
+            "{body}"
+        );
+        assert_eq!(v["itemId"], id, "{body}");
+        assert_eq!(
+            fake.recorded(),
+            vec![(54u32, "插队屏障提交会失败".to_string())],
+            "正文恰一次（独占会话，避免与其他 jump 用例串键）"
+        );
+        let row = store
+            .with(|c| crate::database::dao::inject_queue::get_conn(c, id))
+            .unwrap();
+        assert!(row.dispatch_reserved_at.is_some());
+        assert_eq!(row.sent_at, None);
+    }
+
+    /// `{status:"unavailable", itemId, position, reason:"stop_unverifiable"}`；
+    /// **正文零注入**、行 held（GET session-queue 仍可见且 state=held）、审计只有
+    /// deferred 痕迹（不是 failed/ok）。
+    #[tokio::test]
+    #[cfg_attr(
+        not(any(windows, target_os = "macos")),
+        ignore = "注入平台门（inject/routing.rs）：仅 Windows/macOS 可注入，本测走注入链"
+    )]
+    async fn queue_jump_running_without_screen_returns_stop_unverifiable() {
+        let fake = FakeInjector::ok();
+        let state = inject_state(fake.clone());
+        persist_named_device(&state, "mm", "测试设备");
+        let app = router(state.clone());
+        // 运行中入队（session-send 对黄态只入队，不直发）
+        let r = app
+            .clone()
+            .oneshot(req(
+                "POST",
+                "/m/api/v1/session-send",
+                Some("mam_device=mm"),
+                Some(r#"{"sessionId":"sess_b","text":"运行中插队"}"#),
+            ))
+            .await
+            .unwrap();
+        let v: serde_json::Value = serde_json::from_str(&body_string(r).await).unwrap();
+        let id = v["itemId"].as_i64().unwrap();
+        assert_eq!(v["status"], "queued");
+
+        let payload = serde_json::json!({ "sessionId": "sess_b", "itemId": id }).to_string();
+        let r = app
+            .clone()
+            .oneshot(req(
+                "POST",
+                "/m/api/v1/session-queue/jump",
+                Some("mam_device=mm"),
+                Some(&payload),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 200);
+        let body = body_string(r).await;
+        let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(
+            v["status"], "unavailable",
+            "未证实回合已停 → unavailable（不是 failed/queued/delivered）：{body}"
+        );
+        assert_eq!(v["itemId"], id);
+        assert_eq!(v["position"], 1, "行 held，实时位次 1");
+        assert_eq!(
+            v["reason"],
+            crate::inject::queue::HELD_REASON_STOP_UNVERIFIABLE,
+            "无停止判据必须在 Esc 之前收口（原因码供前端 i18n）"
+        );
+        assert!(
+            fake.recorded().is_empty(),
+            "正文必须零注入（实际 {:?}）",
+            fake.recorded()
+        );
+        assert!(
+            fake.recorded_key_specs().is_empty(),
+            "无停止判据不得先按 Esc（实际 {:?}）",
+            fake.recorded_key_specs()
+        );
+
+        // 行 held 且可见：GET session-queue 必须带 state=held + reason
+        let r = app
+            .clone()
+            .oneshot(req(
+                "GET",
+                "/m/api/v1/session-queue?session_id=sess_b",
+                Some("mam_device=mm"),
+                None,
+            ))
+            .await
+            .unwrap();
+        let body = body_string(r).await;
+        assert!(body.contains("运行中插队"), "held 行必须可见：{body}");
+        assert!(
+            body.contains("\"state\":\"held\""),
+            "必须返回 held 状态：{body}"
+        );
+        assert!(
+            body.contains(crate::inject::queue::HELD_REASON_STOP_UNVERIFIABLE),
+            "必须返回 held 原因：{body}"
+        );
+
+        // 审计：Held 只写 deferred 痕迹；不得冒充 ok/failed
+        let audits = state
+            .store
+            .with(|c| crate::database::dao::write_audit::recent_conn(c, 10));
+        assert_eq!(audits.len(), 2, "入队 queue|ok + Held deferred 各一条");
+        assert_eq!(audits[0].action, "jump");
+        assert_eq!(
+            audits[0].result,
+            format!(
+                "deferred:{}",
+                crate::inject::queue::HELD_REASON_STOP_UNVERIFIABLE
+            )
+        );
+        assert_eq!(audits[1].action, "queue");
+        assert_eq!(audits[1].result, "ok");
+    }
+
+    /// **F03 repair③ 端点锁**：屏读可用（有停止判据）但请求未带
+    /// `interruptConfirmed:true` → 200 unavailable{interrupt_not_confirmed}，
+    /// **零按键**。macOS 的 Claude Esc 路径尚未验证，因此在 Windows 验证该分支。
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn queue_jump_running_requires_interrupt_confirmation() {
+        let fake = FakeInjector::ok();
+        // 有屏读能力（预检查通过），但不会走到等停（未确认先收口）
+        let state = inject_state_with_screen(
+            fake.clone(),
+            std::sync::Arc::new(|_, _| Some(vec!["  idle composer".to_string()])),
+        );
+        persist_named_device(&state, "mm", "测试设备");
+        let app = router(state.clone());
+        let r = app
+            .clone()
+            .oneshot(req(
+                "POST",
+                "/m/api/v1/session-send",
+                Some("mam_device=mm"),
+                Some(r#"{"sessionId":"sess_b","text":"运行中未确认"}"#),
+            ))
+            .await
+            .unwrap();
+        let v: serde_json::Value = serde_json::from_str(&body_string(r).await).unwrap();
+        let id = v["itemId"].as_i64().unwrap();
+
+        // 缺 interruptConfirmed（默认 false）
+        let payload = serde_json::json!({ "sessionId": "sess_b", "itemId": id }).to_string();
+        let r = app
+            .clone()
+            .oneshot(req(
+                "POST",
+                "/m/api/v1/session-queue/jump",
+                Some("mam_device=mm"),
+                Some(&payload),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 200);
+        let body = body_string(r).await;
+        let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(v["status"], "unavailable", "{body}");
+        assert_eq!(
+            v["reason"],
+            crate::inject::queue::HELD_REASON_INTERRUPT_NOT_CONFIRMED
+        );
+        assert!(
+            fake.recorded_key_specs().is_empty(),
+            "未确认不得按 Esc（实际 {:?}）",
+            fake.recorded_key_specs()
+        );
+        assert!(fake.recorded().is_empty(), "正文零注入");
+
+        // 显式 false 同口径（防「只认缺省」实现）
+        let payload = serde_json::json!({
+            "sessionId": "sess_b",
+            "itemId": id,
+            "interruptConfirmed": false,
+        })
+        .to_string();
+        let r = app
+            .oneshot(req(
+                "POST",
+                "/m/api/v1/session-queue/jump",
+                Some("mam_device=mm"),
+                Some(&payload),
+            ))
+            .await
+            .unwrap();
+        let v: serde_json::Value = serde_json::from_str(&body_string(r).await).unwrap();
+        assert_eq!(
+            v["reason"],
+            crate::inject::queue::HELD_REASON_INTERRUPT_NOT_CONFIRMED
+        );
+        assert!(fake.recorded_key_specs().is_empty());
+    }
+
+    /// **F03 repair round 3 端点锁 + R02 回执契约更新**：held 与 failed 两次 UPDATE
+    /// 都失败 → 端点必须回**可地址化**的 `unavailable{itemId,position,
+    /// reason:"held_persist_failed"}`（R02：三个落账失败码统一按 `/session-send`
+    /// 口径回 unavailable，旧口径的 `failed{error}` 让前端不轮询、行永远不出现），
+    /// item 进入进程内强制 held；列表按 held 呈现；sweep/reconcile 不领取；
+    /// 显式 retract 可清。
+    #[tokio::test]
+    #[cfg_attr(
+        not(any(windows, target_os = "macos")),
+        ignore = "注入平台门（inject/routing.rs）：仅 Windows/macOS 可注入，本测走注入链"
+    )]
+    async fn queue_held_double_persist_failure_forces_held_and_retract_clears() {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        crate::database::schema::init(&conn).unwrap();
+        crate::database::migration::migrate(&conn).unwrap();
+        conn.execute_batch(
+            "CREATE TRIGGER block_held
+             BEFORE UPDATE OF held_reason ON inject_queue
+             BEGIN SELECT RAISE(ABORT, 'held blocked'); END;
+             CREATE TRIGGER block_failed
+             BEFORE UPDATE OF failed_reason ON inject_queue
+             BEGIN SELECT RAISE(ABORT, 'failed blocked'); END;",
+        )
+        .unwrap();
+        let store = crate::remote::pairing::DeviceStore::Owned(std::sync::Arc::new(
+            std::sync::Mutex::new(conn),
+        ));
+        let fake = FakeInjector::ok();
+        let state = inject_state_with_store(fake.clone(), store);
+        persist_named_device(&state, "mm", "测试设备");
+        let app = router(state.clone());
+        // 运行中入队（session-send 黄态只入队）
+        let r = app
+            .clone()
+            .oneshot(req(
+                "POST",
+                "/m/api/v1/session-send",
+                Some("mam_device=mm"),
+                Some(r#"{"sessionId":"sess_hold_both_http","text":"双写失败保留"}"#),
+            ))
+            .await
+            .unwrap();
+        let v: serde_json::Value = serde_json::from_str(&body_string(r).await).unwrap();
+        assert_eq!(v["status"], "queued", "FIRST session-send 回执：{v}");
+        let id = v["itemId"].as_i64().unwrap();
+
+        // 运行中 claude + 无屏读 → Held(stop_unverifiable)；settle 写 held 失败、
+        // 降级写 failed 也失败 → 强制 held + 明确错误
+        let payload = serde_json::json!({
+            "sessionId": "sess_hold_both_http",
+            "itemId": id,
+            "interruptConfirmed": true,
+        })
+        .to_string();
+        let r = app
+            .clone()
+            .oneshot(req(
+                "POST",
+                "/m/api/v1/session-queue/jump",
+                Some("mam_device=mm"),
+                Some(&payload),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 200);
+        let body = body_string(r).await;
+        let v: serde_json::Value = serde_json::from_str(&body).expect("合法 JSON");
+        assert_eq!(
+            v["status"], "unavailable",
+            "双写失败必须回可地址化 unavailable（R02 口径）：{body}"
+        );
+        assert_eq!(
+            v["reason"],
+            crate::inject::queue::HELD_REASON_HELD_PERSIST_FAILED,
+            "reason 必须为 held_persist_failed：{body}"
+        );
+        assert_eq!(v["itemId"], id, "回执必须指向被尝试的条目：{body}");
+        assert!(
+            fake.recorded().is_empty() && fake.recorded_key_specs().is_empty(),
+            "零正文/零按键"
+        );
+        assert!(
+            crate::inject::queue::is_forced_held_item(&state, id),
+            "DB 双写失败后必须进入进程内强制 held"
+        );
+
+        // 列表仍按 held 呈现（state=held + held_persist_failed）
+        let r = app
+            .clone()
+            .oneshot(req(
+                "GET",
+                "/m/api/v1/session-queue?session_id=sess_hold_both_http",
+                Some("mam_device=mm"),
+                None,
+            ))
+            .await
+            .unwrap();
+        let body = body_string(r).await;
+        assert!(body.contains("\"state\":\"held\""), "{body}");
+        assert!(body.contains("held_persist_failed"), "{body}");
+
+        // sweep / reconcile 不得领取
+        crate::inject::queue::sweep_if_pending(&state);
+        crate::inject::queue::reconcile_once(&state);
+        assert!(
+            fake.recorded().is_empty(),
+            "强制 held 行不得被自动路径重新领取：{:?}",
+            fake.recorded()
+        );
+        assert!(crate::inject::queue::is_forced_held_item(&state, id));
+
+        // 显式 retract 可清
+        let payload =
+            serde_json::json!({ "sessionId": "sess_hold_both_http", "itemId": id }).to_string();
+        let r = app
+            .clone()
+            .oneshot(req(
+                "POST",
+                "/m/api/v1/session-queue/retract",
+                Some("mam_device=mm"),
+                Some(&payload),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 200);
+        assert!(body_string(r).await.contains("\"ok\":true"));
+        assert!(
+            !crate::inject::queue::is_forced_held_item(&state, id),
+            "显式撤回必须清除强制 held"
+        );
+    }
+
+    /// 与上方 HTTP 全链用例共享同一故障形态，但直接持久化队首，避开仅负责
+    /// `/session-send` 的 routing 平台门。真实 jump / 列表 / sweep / reconcile /
+    /// retract 均经 HTTP 或生产队列入口执行，Linux 也必须实际跑完这些断言。
+    #[tokio::test]
+    async fn queue_held_double_persist_failure_jump_and_retract_linux_executable() {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        crate::database::schema::init(&conn).unwrap();
+        crate::database::migration::migrate(&conn).unwrap();
+        conn.execute_batch(
+            "CREATE TRIGGER block_held
+             BEFORE UPDATE OF held_reason ON inject_queue
+             BEGIN SELECT RAISE(ABORT, 'held blocked'); END;
+             CREATE TRIGGER block_failed
+             BEFORE UPDATE OF failed_reason ON inject_queue
+             BEGIN SELECT RAISE(ABORT, 'failed blocked'); END;",
+        )
+        .unwrap();
+        let store = crate::remote::pairing::DeviceStore::Owned(std::sync::Arc::new(
+            std::sync::Mutex::new(conn),
+        ));
+        let fake = FakeInjector::ok();
+        let state = inject_state_with_store(fake.clone(), store);
+        persist_named_device(&state, "mm", "测试设备");
+        let id = state.store.with(|c| {
+            crate::database::dao::inject_queue::enqueue_conn(
+                c,
+                "sess_b",
+                "claude",
+                "mm",
+                "测试设备",
+                "双写失败保留",
+                1,
+            )
+        });
+        assert!(id > 0);
+        let app = router(state.clone());
+        let payload = serde_json::json!({
+            "sessionId": "sess_b",
+            "itemId": id,
+            "interruptConfirmed": true,
+        })
+        .to_string();
+        let r = app
+            .clone()
+            .oneshot(req(
+                "POST",
+                "/m/api/v1/session-queue/jump",
+                Some("mam_device=mm"),
+                Some(&payload),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 200);
+        let body = body_string(r).await;
+        let v: serde_json::Value = serde_json::from_str(&body).expect("合法 JSON");
+        assert_eq!(
+            v["status"], "unavailable",
+            "双写失败必须回可地址化 unavailable（R02 口径）：{body}"
+        );
+        assert_eq!(
+            v["reason"],
+            crate::inject::queue::HELD_REASON_HELD_PERSIST_FAILED,
+            "reason 必须为 held_persist_failed：{body}"
+        );
+        assert_eq!(v["itemId"], id, "回执必须指向被尝试的条目：{body}");
+        assert!(
+            fake.recorded().is_empty() && fake.recorded_key_specs().is_empty(),
+            "零正文/零按键"
+        );
+        assert!(
+            crate::inject::queue::is_forced_held_item(&state, id),
+            "DB 双写失败后必须进入进程内强制 held"
+        );
+
+        let r = app
+            .clone()
+            .oneshot(req(
+                "GET",
+                "/m/api/v1/session-queue?session_id=sess_b",
+                Some("mam_device=mm"),
+                None,
+            ))
+            .await
+            .unwrap();
+        let body = body_string(r).await;
+        assert!(body.contains("\"state\":\"held\""), "{body}");
+        assert!(body.contains("held_persist_failed"), "{body}");
+
+        crate::inject::queue::sweep_if_pending(&state);
+        crate::inject::queue::reconcile_once(&state);
+        assert!(
+            fake.recorded().is_empty(),
+            "强制 held 行不得被自动路径重新领取：{:?}",
+            fake.recorded()
+        );
+        assert!(crate::inject::queue::is_forced_held_item(&state, id));
+
+        let payload = serde_json::json!({ "sessionId": "sess_b", "itemId": id }).to_string();
+        let r = app
+            .oneshot(req(
+                "POST",
+                "/m/api/v1/session-queue/retract",
+                Some("mam_device=mm"),
+                Some(&payload),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 200);
+        assert!(body_string(r).await.contains("\"ok\":true"));
+        assert!(
+            !crate::inject::queue::is_forced_held_item(&state, id),
+            "显式撤回必须清除强制 held"
+        );
+    }
+
+    /// **F03 repair round 5 / R01 修复轮 6 端点回归（docstring 按新语义同步）**：
+    ///
+    /// 流程：已有持久 held（`stop_unconfirmed`）→ 显式重试正文写入一次 → mark_sent
+    /// 失败 → `/session-queue` 必须投影 `sent_persist_failed`，再次 jump 零正文返回
+    /// `unavailable{sent_persist_failed}`；编辑/撤回仍可用。
+    ///
+    /// **落库后的真实行形态（不是旧口径）**：显式重试走
+    /// `claim_dispatch_reserved_from_held_conn`——认领在**同一条 UPDATE** 里把
+    /// `held_reason` 原子转成本次占位，所以 mark_sent 失败后行上是：
+    /// - `held_reason = None`（旧 `stop_unconfirmed` 已被认领消费，不得残留——
+    ///   残留会让投影与前端把「可能已发送」误显示成「可重试的旧原因」）；
+    /// - `dispatch_reserved_at = Some(..)`（保留占位时间戳作「确已开始派发」的审计
+    ///   证据；唯一的占位清空者是 mark_sent 成功）；
+    /// - `recovery_reason = Some("sent_persist_failed")`（跨重启的唯一证据）；
+    /// - `sent_at = None` / `failed_reason = None`（落账失败既不伪装送达也不伪装失败）。
+    ///
+    /// 投影优先级 `unknown(recovery) > reserved > held` 保证结果落在 `unknown` +
+    /// `sent_persist_failed`，而不是 `reserved` 或旧 held。
+    #[tokio::test]
+    #[cfg_attr(
+        not(any(windows, target_os = "macos")),
+        ignore = "注入平台门（inject/routing.rs）：仅 Windows/macOS 可注入，本测走注入链"
+    )]
+    async fn queue_old_held_retry_sent_persist_failure_overrides_stale_reason() {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        crate::database::schema::init(&conn).unwrap();
+        crate::database::migration::migrate(&conn).unwrap();
+        conn.execute_batch(
+            "CREATE TRIGGER block_sent
+             BEFORE UPDATE OF sent_at ON inject_queue
+             BEGIN SELECT RAISE(ABORT, 'sent blocked'); END;",
+        )
+        .unwrap();
+        let store = crate::remote::pairing::DeviceStore::Owned(std::sync::Arc::new(
+            std::sync::Mutex::new(conn),
+        ));
+        let fake = FakeInjector::ok();
+        let state = inject_state_with_store(fake.clone(), store);
+        persist_named_device(&state, "mm", "测试设备");
+        let app = router(state.clone());
+        // 已有持久 held（stop_unconfirmed）
+        let id = state.store.with(|c| {
+            let id = crate::database::dao::inject_queue::enqueue_conn(
+                c,
+                "sess_sentretry",
+                "claude",
+                "mm",
+                "测试设备",
+                "旧 held 重试正文",
+                1000,
+            );
+            crate::database::dao::inject_queue::mark_held_conn(
+                c,
+                id,
+                crate::inject::queue::HELD_REASON_STOP_UNCONFIRMED,
+                None,
+            )
+            .unwrap();
+            id
+        });
+        let r = app
+            .clone()
+            .oneshot(req(
+                "GET",
+                "/m/api/v1/session-queue?session_id=sess_sentretry",
+                Some("mam_device=mm"),
+                None,
+            ))
+            .await
+            .unwrap();
+        let body = body_string(r).await;
+        assert!(
+            body.contains(crate::inject::queue::HELD_REASON_STOP_UNCONFIRMED),
+            "{body}"
+        );
+
+        // 显式重试：正文写入一次，mark_sent 失败
+        let payload = serde_json::json!({
+            "sessionId": "sess_sentretry",
+            "itemId": id,
+            "interruptConfirmed": true,
+        })
+        .to_string();
+        let r = app
+            .clone()
+            .oneshot(req(
+                "POST",
+                "/m/api/v1/session-queue/jump",
+                Some("mam_device=mm"),
+                Some(&payload),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 200);
+        let body = body_string(r).await;
+        let v: serde_json::Value = serde_json::from_str(&body).expect("合法 JSON");
+        assert_eq!(
+            v["status"], "unavailable",
+            "sent 落账失败必须回带 itemId 的 unavailable（R02 口径）：{body}"
+        );
+        assert_eq!(
+            v["reason"],
+            crate::inject::queue::HELD_REASON_SENT_PERSIST_FAILED,
+            "{body}"
+        );
+        assert_eq!(v["itemId"], id, "回执必须指向被尝试的条目：{body}");
+        assert_eq!(
+            fake.recorded(),
+            vec![(30u32, "旧 held 重试正文".to_string())],
+            "正文写入恰一次"
+        );
+        let row = state
+            .store
+            .with(|c| crate::database::dao::inject_queue::get_conn(c, id))
+            .expect("行保留");
+        // **R01 新语义（修复轮 5 更新）**：显式重试走
+        // `claim_dispatch_reserved_from_held_conn`——认领时把旧 held 原子转成
+        // 「本次占位」，所以 mark_sent 失败后行上不再是旧 held_reason，而是
+        // 「占位 + recovery」。三者都要断言（不是放宽，而是按实际状态收紧）：
+        // 旧 held 已清、本次占位在、recovery 已落、sent_at 未写。
+        assert_eq!(
+            row.held_reason, None,
+            "认领已把旧 held_reason 转成占位（不得残留）"
+        );
+        assert!(
+            row.dispatch_reserved_at.is_some(),
+            "recovery 行保留占位时间戳作「确已开始派发」的审计证据"
+        );
+        assert_eq!(
+            row.recovery_reason.as_deref(),
+            Some(crate::inject::queue::RECOVERY_REASON_SENT_PERSIST_FAILED),
+            "mark_sent 失败必须持久化 recovery（重启后唯一证据）"
+        );
+        assert_eq!(row.sent_at, None);
+        assert_eq!(row.failed_reason, None, "落账失败不得伪装成 failed");
+
+        // 列表投影必须覆盖旧 held_reason，显示 sent_persist_failed。
+        // **R01 起状态是 `unknown`**（正文可能已写入、结果待核对），不再是 held——
+        // held 语义专指「正文确定未写入」，混用会让前端误以为可以重试。
+        let r = app
+            .clone()
+            .oneshot(req(
+                "GET",
+                "/m/api/v1/session-queue?session_id=sess_sentretry",
+                Some("mam_device=mm"),
+                None,
+            ))
+            .await
+            .unwrap();
+        let body = body_string(r).await;
+        assert!(body.contains("\"state\":\"unknown\""), "{body}");
+        assert!(
+            body.contains(crate::inject::queue::HELD_REASON_SENT_PERSIST_FAILED),
+            "列表必须优先投影 sent_persist_failed：{body}"
+        );
+        assert!(
+            !body.contains(crate::inject::queue::HELD_REASON_STOP_UNCONFIRMED),
+            "不得再显示旧 held_reason：{body}"
+        );
+
+        // 再次普通 jump → 零正文 Held(sent_persist_failed)
+        let r = app
+            .clone()
+            .oneshot(req(
+                "POST",
+                "/m/api/v1/session-queue/jump",
+                Some("mam_device=mm"),
+                Some(&payload),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 200);
+        let body = body_string(r).await;
+        let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(v["status"], "unavailable", "{body}");
+        assert_eq!(
+            v["reason"],
+            crate::inject::queue::HELD_REASON_SENT_PERSIST_FAILED
+        );
+        assert_eq!(
+            fake.recorded(),
+            vec![(30u32, "旧 held 重试正文".to_string())],
+            "再次 jump 必须零新增正文"
+        );
+
+        // 撤回仍可用并清强制 held
+        let payload =
+            serde_json::json!({ "sessionId": "sess_sentretry", "itemId": id }).to_string();
+        let r = app
+            .oneshot(req(
+                "POST",
+                "/m/api/v1/session-queue/retract",
+                Some("mam_device=mm"),
+                Some(&payload),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 200);
+        assert!(body_string(r).await.contains("\"ok\":true"));
+        assert!(!crate::inject::queue::is_forced_held_item(&state, id));
+    }
+
+    /// **F03 repair round 2② 端点锁**：显式重试 held 行遇 in-flight 忙（Deferred）→
+    /// 回 queued、held 保持；不得在入口先清 held（否则守卫释放后会被自动领取）。
+    #[tokio::test]
+    async fn queue_held_jump_busy_keeps_held() {
+        let fake = FakeInjector::ok();
+        let state = inject_state(fake.clone());
+        persist_named_device(&state, "mm", "测试设备");
+        let app = router(state.clone());
+        // 独占 id（不在夹具/其他用例），守卫持到测尾
+        let id = state.store.with(|c| {
+            let id = crate::database::dao::inject_queue::enqueue_conn(
+                c,
+                "sess_heldbusy",
+                "claude",
+                "mm",
+                "测试设备",
+                "忙时保留行",
+                1000,
+            );
+            crate::database::dao::inject_queue::mark_held_conn(
+                c,
+                id,
+                crate::inject::queue::HELD_REASON_STOP_UNCONFIRMED,
+                None,
+            )
+            .unwrap();
+            id
+        });
+        let _busy = crate::inject::queue::try_acquire_inflight("sess_heldbusy").unwrap();
+        let payload = serde_json::json!({
+            "sessionId": "sess_heldbusy",
+            "itemId": id,
+            "interruptConfirmed": true,
+        })
+        .to_string();
+        let r = app
+            .clone()
+            .oneshot(req(
+                "POST",
+                "/m/api/v1/session-queue/jump",
+                Some("mam_device=mm"),
+                Some(&payload),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 200);
+        let body = body_string(r).await;
+        assert!(body.contains("\"status\":\"queued\""), "{body}");
+        assert!(fake.recorded().is_empty(), "守卫忙不得注入");
+        // held 仍在（GET 列表可见 state=held + 原因）
+        let r = app
+            .oneshot(req(
+                "GET",
+                "/m/api/v1/session-queue?session_id=sess_heldbusy",
+                Some("mam_device=mm"),
+                None,
+            ))
+            .await
+            .unwrap();
+        let body = body_string(r).await;
+        assert!(body.contains("\"state\":\"held\""), "{body}");
+        assert!(
+            body.contains(crate::inject::queue::HELD_REASON_STOP_UNCONFIRMED),
+            "Deferred 早退不得清 held：{body}"
+        );
+    }
+
+    /// **F03 repair⑤ 端点锁**：held 行在 `/session-queue` 可见（state+reason）、
+    /// 可撤回；显式 jump 重试会清 held 并只发一次。
+    #[tokio::test]
+    async fn queue_held_row_list_retract_and_explicit_retry() {
+        let fake = FakeInjector::ok();
+        let state = inject_state(fake.clone());
+        persist_named_device(&state, "mm", "测试设备");
+        let app = router(state.clone());
+        // 直接造 held 行（可输入态 sess_held；零真实目录）
+        let id = state.store.with(|c| {
+            let id = crate::database::dao::inject_queue::enqueue_conn(
+                c,
+                "sess_held",
+                "claude",
+                "mm",
+                "测试设备",
+                "保留待处理",
+                1000,
+            );
+            crate::database::dao::inject_queue::mark_held_conn(
+                c,
+                id,
+                crate::inject::queue::HELD_REASON_STOP_UNVERIFIABLE,
+                None,
+            )
+            .unwrap();
+            id
+        });
+        // GET：held 可见 + state/reason
+        let r = app
+            .clone()
+            .oneshot(req(
+                "GET",
+                "/m/api/v1/session-queue?session_id=sess_held",
+                Some("mam_device=mm"),
+                None,
+            ))
+            .await
+            .unwrap();
+        let body = body_string(r).await;
+        assert!(body.contains("保留待处理"), "{body}");
+        assert!(body.contains("\"state\":\"held\""), "{body}");
+        assert!(
+            body.contains(crate::inject::queue::HELD_REASON_STOP_UNVERIFIABLE),
+            "{body}"
+        );
+
+        // 显式 jump 重试：interruptConfirmed=true（可输入态本不要求，但客户端会传）
+        let payload = serde_json::json!({
+            "sessionId": "sess_held",
+            "itemId": id,
+            "interruptConfirmed": true,
+        })
+        .to_string();
+        let r = app
+            .clone()
+            .oneshot(req(
+                "POST",
+                "/m/api/v1/session-queue/jump",
+                Some("mam_device=mm"),
+                Some(&payload),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 200);
+        let body = body_string(r).await;
+        assert!(
+            body.contains("\"status\":\"delivered\""),
+            "显式重试 held 行应直达送达：{body}"
+        );
+        assert_eq!(
+            fake.recorded(),
+            vec![(28u32, "保留待处理".to_string())],
+            "只发一次"
+        );
+        let row = state
+            .store
+            .with(|c| crate::database::dao::inject_queue::get_conn(c, id))
+            .expect("行保留");
+        assert!(row.sent_at.is_some(), "送达后 mark_sent");
+        assert_eq!(row.held_reason, None, "显式重试清 held");
+
+        // 另造一条 held 行验证撤回
+        let id2 = state.store.with(|c| {
+            let id = crate::database::dao::inject_queue::enqueue_conn(
+                c,
+                "sess_held",
+                "claude",
+                "mm",
+                "测试设备",
+                "保留可撤回",
+                1001,
+            );
+            crate::database::dao::inject_queue::mark_held_conn(
+                c,
+                id,
+                crate::inject::queue::HELD_REASON_TARGET_CHANGED,
+                None,
+            )
+            .unwrap();
+            id
+        });
+        let payload = serde_json::json!({ "sessionId": "sess_held", "itemId": id2 }).to_string();
+        let r = app
+            .oneshot(req(
+                "POST",
+                "/m/api/v1/session-queue/retract",
+                Some("mam_device=mm"),
+                Some(&payload),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 200);
+        assert!(body_string(r).await.contains("\"ok\":true"));
+        assert!(
+            state
+                .store
+                .with(|c| crate::database::dao::inject_queue::get_conn(c, id2))
+                .is_none(),
+            "held 行必须可撤回"
         );
     }
 
@@ -9165,20 +13163,26 @@ mod tests {
             fake.recorded().is_empty(),
             "会话消失不得注入（pid 无从定位）"
         );
-        // 行保持 pending：GET session-queue 仍可见该项
+        // 会话离线时，按主机和工具核验持久队列，原条目仍为 pending。
         let r = app
             .oneshot(req(
                 "GET",
-                "/m/api/v1/session-queue?session_id=sess_ghost",
+                "/m/api/v1/session-queue?session_id=sess_ghost&agent_type=claude&expected_host_id=test-host-stable",
                 Some("mam_device=mm"),
                 None,
             ))
             .await
             .unwrap();
-        assert!(
-            body_string(r).await.contains("幽灵消息"),
-            "挂起行必须保持 pending（等会话回来由 flush 循环/对账接力）"
-        );
+        assert_eq!(r.status(), 200);
+        let listed: serde_json::Value = serde_json::from_str(&body_string(r).await).unwrap();
+        assert_eq!(listed["items"][0]["id"], ghost_id);
+        assert_eq!(listed["items"][0]["state"], "pending");
+        let pending = state.store.with(|conn| {
+            crate::database::dao::inject_queue::pending_for_session_conn(conn, "sess_ghost")
+        });
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].id, ghost_id);
+        assert_eq!(pending[0].content, "幽灵消息");
     }
 
     /// P2-6 撤回与投递共守卫：该会话 in-flight 占用时 retract → 200 failed +
@@ -9271,6 +13275,53 @@ mod tests {
     /// 同为 unconfirmed）+ 行 mark_sent 退出 pending（队列无残留，flush 循环不
     /// 重投 = 防双发）。probe 恒 false 时直发确认走满族规格轮询窗（claude 快族
     /// 5s，端点无超时缝），本例为全测试集唯一 5s 级用例（申报：套件「无 5s 级
+    /// **第九轮复审 Important 1（直发 HTTP）**：已确认送达 + 复位失败 → `delivered`
+    /// 终态不变，独立 `releaseWarning` 透出，**无「可重试」提示**。
+    #[tokio::test]
+    async fn session_send_delivered_carries_release_warning_without_retry_hint() {
+        // 故障打在**正文**写入路径（按键不受影响），精确证明警告来源。
+        let inj = FakeInjector::with_text_release_fault(0x1234);
+        let state = inject_state_full(
+            inj.clone(),
+            std::sync::Arc::new(|_, _, _| true),
+            std::sync::Arc::new(|_, _| None),
+            std::sync::Arc::new(|_, _| None),
+            crate::remote::pairing::DeviceStore::memory(),
+        );
+        persist_named_device(&state, "mm", "测试设备");
+        let r = router(state.clone())
+            .oneshot(req(
+                "POST",
+                "/m/api/v1/session-send",
+                Some("mam_device=mm"),
+                Some(r#"{"sessionId":"sess_release_warning","text":"送达带警告"}"#),
+            ))
+            .await
+            .unwrap();
+        if !cfg!(any(target_os = "macos", windows)) {
+            assert_eq!(r.status(), 403);
+            assert!(body_string(r).await.contains("not_injectable"));
+            assert!(inj.recorded().is_empty());
+            return;
+        }
+        assert_eq!(r.status(), 200);
+        let body = body_string(r).await;
+        let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+        // 终态取决于确认链，但**绝不能是 failed**（写入成功的事实必须保留）。
+        assert!(
+            v["status"] == "delivered" || v["status"] == "submitted",
+            "写入成功 + 复位失败不得落 failed：{body}"
+        );
+        assert!(
+            v["releaseWarning"]
+                .as_str()
+                .is_some_and(|w| w.contains("INJECT_ATTACH_RELEASE_FAILED")),
+            "两个终态都必须携带独立复位警告：{body}"
+        );
+        assert!(!body.contains("可重试"), "不得出现重发提示：{body}");
+        assert_eq!(inj.recorded().len(), 1, "正文只写一次");
+    }
+
     /// 慢测」纪律的已知例外，见 T3 报告）；会话用全测试集唯一 id sess_t3——
     /// ~5s 轮询期间 in-flight 守卫全程占用（守卫按裸 id 全局串键，守卫 id 立规）
     #[cfg(windows)]
@@ -9343,11 +13394,12 @@ mod tests {
             crate::session::SessionStatus::Waiting,
         );
         let state_mut = Arc::get_mut(&mut state).unwrap();
-        state_mut.fresh_session_source = Box::new(move || crate::session::SessionsResponse {
-            sessions: vec![session.clone()],
-            total_count: 1,
-            waiting_count: 1,
-        });
+        state_mut.fresh_session_snapshot =
+            crate::remote::server::fixture_snapshot(move || crate::session::SessionsResponse {
+                sessions: vec![session.clone()],
+                total_count: 1,
+                waiting_count: 1,
+            });
         persist_named_device(&state, "action-list-device", "测试设备");
         let response = router(state)
             .oneshot(req(
@@ -9502,11 +13554,15 @@ mod tests {
         let v: serde_json::Value = serde_json::from_str(&body_string(r).await).unwrap();
         assert_eq!(v["available"], true);
         let options = v["options"].as_array().expect("options 应为数组");
-        assert_eq!(options.len(), 2);
-        assert_eq!(options[0]["id"], "approve");
-        assert_eq!(options[0]["label"], "允许");
-        assert_eq!(options[1]["id"], "reject");
-        assert_eq!(options[1]["label"], "拒绝");
+        if cfg!(target_os = "macos") {
+            assert!(options.is_empty(), "无屏读时只读");
+        } else {
+            assert_eq!(options.len(), 2);
+            assert_eq!(options[0]["id"], "approve");
+            assert_eq!(options[0]["label"], "允许");
+            assert_eq!(options[1]["id"], "reject");
+            assert_eq!(options[1]["label"], "拒绝");
+        }
         for o in options {
             assert!(
                 o.get("key").is_none(),
@@ -9633,7 +13689,11 @@ mod tests {
         let v: serde_json::Value = serde_json::from_str(&body_string(r).await).unwrap();
         assert_eq!(v["available"], true, "标记存在即 available（跳过 detect）");
         let options = v["options"].as_array().expect("标记路径应出全选项");
-        assert_eq!(options.len(), 2, "标记路径跳过 marker detect 直接出全选项");
+        assert_eq!(
+            options.len(),
+            if cfg!(target_os = "macos") { 0 } else { 2 },
+            "标记可显示审批；macOS 无屏读时保持只读"
+        );
         for o in options {
             assert!(o.get("key").is_none(), "键位不外泄");
         }
@@ -9648,6 +13708,12 @@ mod tests {
             ))
             .await
             .unwrap();
+        if cfg!(target_os = "macos") {
+            assert_eq!(r.status(), 409, "macOS 审批写必须 Held");
+            assert!(body_string(r).await.contains("\"status\":\"held\""));
+            assert!(fake.recorded_keys().is_empty());
+            return;
+        }
         assert_eq!(r.status(), 200, "标记路径越过 409 not_waiting");
         assert!(
             fake.recorded_keys().iter().any(|k| k.1 == "1"),
@@ -9675,6 +13741,2775 @@ mod tests {
         assert_eq!(r.status(), 409, "无标记 Processing 仍 409 not_waiting");
     }
 
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn macos_approval_receipt_requires_readable_screen_and_no_fallback_keys() {
+        let no_screen_fake = FakeInjector::ok();
+        let no_screen_state = approve_state(no_screen_fake.clone(), Some(APPROVE_HIT_MSG));
+        persist_named_device(&no_screen_state, "mm", "测试设备");
+        let denied = router(no_screen_state)
+            .oneshot(req(
+                "POST",
+                "/m/api/v1/session-approve",
+                Some("mam_device=mm"),
+                Some(r#"{"sessionId":"sess_approve_macos_round1","optionId":"dialog:1"}"#),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(denied.status(), 409);
+        assert!(body_string(denied).await.contains("\"status\":\"held\""));
+        assert!(no_screen_fake.recorded_keys().is_empty());
+        let list_fake = FakeInjector::ok();
+        let mut list_state = approve_state(list_fake.clone(), Some(APPROVE_HIT_MSG));
+        Arc::get_mut(&mut list_state).unwrap().screen_probe = std::sync::Arc::new(|_, _| {
+            Some(vec!["1. ordinary item".into(), "2. another item".into()])
+        });
+        persist_named_device(&list_state, "mm", "测试设备");
+        let list_app = router(list_state);
+        let list_response = list_app
+            .clone()
+            .oneshot(req(
+                "GET",
+                "/m/api/v1/session-approve-options?session_id=sess_a",
+                Some("mam_device=mm"),
+                None,
+            ))
+            .await
+            .unwrap();
+        let list_body: serde_json::Value =
+            serde_json::from_str(&body_string(list_response).await).unwrap();
+        assert!(list_body["options"].as_array().unwrap().is_empty());
+        let list_denied = list_app
+            .oneshot(req(
+                "POST",
+                "/m/api/v1/session-approve",
+                Some("mam_device=mm"),
+                Some(r#"{"sessionId":"sess_approve_macos_round1","optionId":"dialog:1"}"#),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(list_denied.status(), 409);
+        assert!(body_string(list_denied)
+            .await
+            .contains("\"status\":\"held\""));
+        assert!(list_fake.recorded_keys().is_empty());
+        for outcome in ["unavailable", "empty", "partial", "hint", "gone", "present"] {
+            let fake = FakeInjector::ok();
+            let mut state = approve_state(fake.clone(), Some(APPROVE_HIT_MSG));
+            let reads = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let probe_reads = reads.clone();
+            Arc::get_mut(&mut state).unwrap().screen_probe = std::sync::Arc::new(move |_, _| {
+                let call = probe_reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let dialog = || {
+                    vec![
+                        "Would you like to proceed?".into(),
+                        "❯ 1. Yes".into(),
+                        "  2. No".into(),
+                        "Esc to cancel".into(),
+                    ]
+                };
+                if call == 0 {
+                    return Some(dialog());
+                }
+                match outcome {
+                    "gone" => Some(vec![">".into()]),
+                    "empty" => Some(Vec::new()),
+                    "partial" => Some(vec!["❯ 1. Yes".into()]),
+                    "hint" => Some(vec!["Esc to cancel".into()]),
+                    "present" => Some(dialog()),
+                    _ => None,
+                }
+            });
+            persist_named_device(&state, "mm", "测试设备");
+            let response = router(state.clone())
+                .oneshot(req(
+                    "POST",
+                    "/m/api/v1/session-approve",
+                    Some("mam_device=mm"),
+                    Some(r#"{"sessionId":"sess_approve_macos_round1","optionId":"dialog:1"}"#),
+                ))
+                .await
+                .unwrap();
+            assert_eq!(response.status(), 409, "{outcome}");
+            let body: serde_json::Value =
+                serde_json::from_str(&body_string(response).await).unwrap();
+            assert_eq!(body["status"], "held", "{outcome}");
+            assert!(fake.recorded_keys().is_empty(), "{outcome}");
+            assert_eq!(
+                reads.load(std::sync::atomic::Ordering::SeqCst),
+                0,
+                "{outcome}"
+            );
+            let audits = state
+                .store
+                .with(|c| crate::database::dao::write_audit::recent_conn(c, 10));
+            assert!(audits.is_empty(), "没有投递不能记录成功：{outcome}");
+        }
+    }
+
+    // 根据 Kimi 2.9 macOS 审批屏的结构缩录；目录和命令均为虚构值。
+    #[cfg(target_os = "macos")]
+    fn kimi_29_approval_screen(focus: usize, command: &str) -> Vec<String> {
+        let mut lines = vec![
+            " ──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────".to_string(),
+            "  ▶ Run this command?".to_string(),
+            "".to_string(),
+            "  cwd: /example/workspace".to_string(),
+            format!("  $ {command}"),
+            "".to_string(),
+        ];
+        for (i, label) in [
+            "Approve once",
+            "Approve for this session",
+            "Reject",
+            "Reject with feedback",
+        ]
+        .iter()
+        .enumerate()
+        {
+            lines.push(format!(
+                "  {} {}. {label}",
+                if i + 1 == focus { "▶" } else { " " },
+                i + 1
+            ));
+        }
+        lines.push("".to_string());
+        lines.push("  ↑/↓ select · 1/2/3/4 choose · ↵ confirm".to_string());
+        lines.push(" ──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────".to_string());
+        lines
+    }
+
+    #[cfg(target_os = "macos")]
+    fn kimi_29_approval_state(sid: &str) -> (Arc<RemoteState>, Arc<FakeInjector>) {
+        let (state, fake, _) = single_tool_scripted_state(
+            crate::session::AgentType::Kimi,
+            sid,
+            2910,
+            vec![kimi_29_approval_screen(1, "touch example.txt")],
+        );
+        persist_named_device(&state, "mm", "测试设备");
+        state.store.with(|conn| {
+            crate::database::dao::approval_wait::mark(conn, "kimi", sid, 1_000, "工具审批")
+        });
+        (state, fake)
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn kimi_dispatch_final_read_of_other_approval_invalidates_old_token_on_reentry() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        let sid = "sess_kimi_dispatch_final_other_approval";
+        let (mut state, fake) = kimi_29_approval_state(sid);
+        Arc::get_mut(&mut state).unwrap().home_source = Box::new(|| None);
+        let posting = Arc::new(AtomicBool::new(false));
+        let locked_reads = Arc::new(AtomicUsize::new(0));
+        let saw_b = Arc::new(AtomicBool::new(false));
+        let (probe_posting, probe_reads, probe_saw_b) =
+            (posting.clone(), locked_reads.clone(), saw_b.clone());
+        Arc::get_mut(&mut state).unwrap().screen_probe = Arc::new(move |_, _| {
+            let locked = match crate::inject::queue::try_acquire_inflight(sid) {
+                Some(guard) => {
+                    drop(guard);
+                    false
+                }
+                None => true,
+            };
+            let b = probe_posting.load(Ordering::SeqCst)
+                && locked
+                && probe_reads.fetch_add(1, Ordering::SeqCst) == 2;
+            if b {
+                probe_saw_b.store(true, Ordering::SeqCst);
+            }
+            Some(kimi_29_approval_screen(
+                1,
+                if b {
+                    "touch other.txt"
+                } else {
+                    "touch example.txt"
+                },
+            ))
+        });
+        let app = router(state.clone());
+        let token = approval_dialog_token(&app, sid).await;
+        let body =
+            serde_json::json!({"sessionId": sid, "optionId": "dialog:1", "dialogToken": token})
+                .to_string();
+        posting.store(true, Ordering::SeqCst);
+        let first = app
+            .clone()
+            .oneshot(req(
+                "POST",
+                "/m/api/v1/session-approve",
+                Some("mam_device=mm"),
+                Some(&body),
+            ))
+            .await
+            .unwrap();
+        let _ = body_string(first).await;
+        assert!(
+            saw_b.load(Ordering::SeqCst),
+            "dispatch 最终屏读必须观察到有效审批 B"
+        );
+        assert!(
+            fake.recorded().is_empty()
+                && fake.recorded_keys().is_empty()
+                && fake.recorded_key_specs().is_empty()
+        );
+        posting.store(false, Ordering::SeqCst);
+        let second = app
+            .oneshot(req(
+                "POST",
+                "/m/api/v1/session-approve",
+                Some("mam_device=mm"),
+                Some(&body),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(second.status(), 409, "观察 B 后旧令牌不得批准同文 A");
+        assert!(
+            fake.recorded().is_empty()
+                && fake.recorded_keys().is_empty()
+                && fake.recorded_key_specs().is_empty()
+        );
+        assert!(state
+            .store
+            .with(|conn| crate::database::dao::write_audit::recent_conn(conn, 10))
+            .is_empty());
+    }
+
+    #[cfg(target_os = "macos")]
+    async fn approval_dialog_token(app: &axum::Router, sid: &str) -> String {
+        let uri = format!("/m/api/v1/session-approve-options?session_id={sid}");
+        let response = app
+            .clone()
+            .oneshot(req("GET", &uri, Some("mam_device=mm"), None))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 200);
+        let value: serde_json::Value = serde_json::from_str(&body_string(response).await).unwrap();
+        value["dialogToken"]
+            .as_str()
+            .filter(|token| !token.is_empty())
+            .expect("GET 必须返回非空屏面身份")
+            .to_owned()
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn kimi_approval_duplicate_token_does_not_send_enter_twice_without_redraw() {
+        let sid = "sess_kimi_approval_duplicate_no_redraw";
+        let (state, fake) = kimi_29_approval_state(sid);
+        let app = router(state.clone());
+        let token = approval_dialog_token(&app, sid).await;
+        let request_body =
+            serde_json::json!({"sessionId": sid, "optionId": "dialog:1", "dialogToken": token})
+                .to_string();
+        let first = app
+            .clone()
+            .oneshot(req(
+                "POST",
+                "/m/api/v1/session-approve",
+                Some("mam_device=mm"),
+                Some(&request_body),
+            ))
+            .await
+            .unwrap();
+        let first_body = body_string(first).await;
+        assert_eq!(
+            fake.recorded_keys(),
+            vec![(2910, "enter".to_string())],
+            "首次必须发送一次 Enter：{first_body}"
+        );
+        assert!(fake.recorded().is_empty());
+        let first_audits = state
+            .store
+            .with(|conn| crate::database::dao::write_audit::recent_conn(conn, 10));
+        assert_eq!(first_audits.len(), 1, "首次发键必须记审计：{first_body}");
+        assert_eq!(first_audits[0].action, "approve");
+        assert_eq!(first_audits[0].session_id, sid);
+
+        let second = app
+            .oneshot(req(
+                "POST",
+                "/m/api/v1/session-approve",
+                Some("mam_device=mm"),
+                Some(&request_body),
+            ))
+            .await
+            .unwrap();
+        let status = second.status();
+        let second_body = body_string(second).await;
+        assert_eq!(status, 409, "重复提交必须拒绝：{second_body}");
+        assert_eq!(
+            fake.recorded_keys(),
+            vec![(2910, "enter".to_string())],
+            "未重绘不得再次发键：{second_body}"
+        );
+        assert!(fake.recorded().is_empty());
+        let audits = state
+            .store
+            .with(|conn| crate::database::dao::write_audit::recent_conn(conn, 10));
+        assert_eq!(audits.len(), 1, "重复提交不得新增审计：{audits:?}");
+        assert_eq!(audits[0].action, first_audits[0].action);
+        assert_eq!(audits[0].result, first_audits[0].result);
+        assert_eq!(audits[0].session_id, sid);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn kimi_approval_old_token_cannot_authorize_identical_dialog_after_composer() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        let sid = "sess_kimi_approval_identical_after_composer";
+        let (mut state, fake) = kimi_29_approval_state(sid);
+        let composer = Arc::new(AtomicBool::new(false));
+        let composer_reads = Arc::new(AtomicUsize::new(0));
+        let (probe_composer, probe_reads) = (composer.clone(), composer_reads.clone());
+        Arc::get_mut(&mut state).unwrap().screen_probe = Arc::new(move |_, _| {
+            if probe_composer.load(Ordering::SeqCst) {
+                probe_reads.fetch_add(1, Ordering::SeqCst);
+                Some(screen_lines(&[
+                    " ❯ earlier message",
+                    " ● Earlier response",
+                    " ╭────────────────────────────────────────────────────╮",
+                    " │ >                                                  │",
+                    " ╰────────────────────────────────────────────────────╯",
+                    " Model thinking                         @: mention files",
+                    " context: 3%",
+                ]))
+            } else {
+                Some(kimi_29_approval_screen(1, "touch example.txt"))
+            }
+        });
+        let app = router(state.clone());
+        let token_a = approval_dialog_token(&app, sid).await;
+        composer.store(true, Ordering::SeqCst);
+        let url = format!("/m/api/v1/session-approve-options?session_id={sid}");
+        let response = app
+            .clone()
+            .oneshot(req("GET", &url, Some("mam_device=mm"), None))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 200);
+        let observed: serde_json::Value =
+            serde_json::from_str(&body_string(response).await).unwrap();
+        assert!(
+            composer_reads.load(Ordering::SeqCst) > 0,
+            "必须可靠观察输入屏：{observed}"
+        );
+        assert!(
+            observed["dialogToken"].is_null(),
+            "输入屏不得签发审批身份：{observed}"
+        );
+        composer.store(false, Ordering::SeqCst);
+        let token_b = approval_dialog_token(&app, sid).await;
+        assert_ne!(token_a, token_b, "同文新审批必须获得新身份");
+        let request_body =
+            serde_json::json!({"sessionId": sid, "optionId": "dialog:1", "dialogToken": token_a})
+                .to_string();
+        let response = app
+            .oneshot(req(
+                "POST",
+                "/m/api/v1/session-approve",
+                Some("mam_device=mm"),
+                Some(&request_body),
+            ))
+            .await
+            .unwrap();
+        let status = response.status();
+        let body = body_string(response).await;
+        assert_eq!(status, 409, "旧 token 不得批准新对话：{body}");
+        assert!(fake.recorded_keys().is_empty(), "不得发送按键：{body}");
+        assert!(
+            fake.recorded_key_specs().is_empty(),
+            "不得发送规格按键：{body}"
+        );
+        assert!(fake.recorded().is_empty(), "不得发送文本：{body}");
+        let audits = state
+            .store
+            .with(|conn| crate::database::dao::write_audit::recent_conn(conn, 10));
+        assert!(audits.is_empty(), "未投递不得记审计：{audits:?}");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn kimi_approval_old_token_cannot_authorize_identical_dialog_after_post_observes_composer(
+    ) {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        let sid = "sess_kimi_approval_post_observes_composer";
+        let (mut state, fake) = kimi_29_approval_state(sid);
+        let composer = Arc::new(AtomicBool::new(false));
+        let composer_reads = Arc::new(AtomicUsize::new(0));
+        let (probe_composer, probe_reads) = (composer.clone(), composer_reads.clone());
+        Arc::get_mut(&mut state).unwrap().screen_probe = Arc::new(move |_, _| {
+            if probe_composer.load(Ordering::SeqCst) {
+                probe_reads.fetch_add(1, Ordering::SeqCst);
+                Some(screen_lines(&[
+                    " ❯ earlier message",
+                    " ● Earlier response",
+                    " ╭────────────────────────────────────────────────────╮",
+                    " │ >                                                  │",
+                    " ╰────────────────────────────────────────────────────╯",
+                    " Model thinking                         @: mention files",
+                    " context: 3%",
+                ]))
+            } else {
+                Some(kimi_29_approval_screen(1, "touch example.txt"))
+            }
+        });
+        let app = router(state.clone());
+        let token_a = approval_dialog_token(&app, sid).await;
+        let request_body =
+            serde_json::json!({"sessionId": sid, "optionId": "dialog:1", "dialogToken": token_a})
+                .to_string();
+
+        composer.store(true, Ordering::SeqCst);
+        let response = app
+            .clone()
+            .oneshot(req(
+                "POST",
+                "/m/api/v1/session-approve",
+                Some("mam_device=mm"),
+                Some(&request_body),
+            ))
+            .await
+            .unwrap();
+        let status = response.status();
+        let body = body_string(response).await;
+        assert_eq!(status, 409, "输入屏必须拒绝审批：{body}");
+        assert!(
+            composer_reads.load(Ordering::SeqCst) > 0,
+            "POST 必须读到输入屏：{body}"
+        );
+        assert!(
+            fake.recorded_keys().is_empty(),
+            "输入屏不得发送按键：{body}"
+        );
+        assert!(
+            fake.recorded_key_specs().is_empty(),
+            "输入屏不得发送规格按键：{body}"
+        );
+        assert!(fake.recorded().is_empty(), "输入屏不得发送文本：{body}");
+        let audits = state
+            .store
+            .with(|conn| crate::database::dao::write_audit::recent_conn(conn, 10));
+        assert!(audits.is_empty(), "输入屏未投递不得记审计：{audits:?}");
+
+        composer.store(false, Ordering::SeqCst);
+        let response = app
+            .oneshot(req(
+                "POST",
+                "/m/api/v1/session-approve",
+                Some("mam_device=mm"),
+                Some(&request_body),
+            ))
+            .await
+            .unwrap();
+        let status = response.status();
+        let body = body_string(response).await;
+        assert_eq!(status, 409, "旧 token 不得批准同文新对话：{body}");
+        assert!(fake.recorded_keys().is_empty(), "不得发送按键：{body}");
+        assert!(
+            fake.recorded_key_specs().is_empty(),
+            "不得发送规格按键：{body}"
+        );
+        assert!(fake.recorded().is_empty(), "不得发送文本：{body}");
+        let audits = state
+            .store
+            .with(|conn| crate::database::dao::write_audit::recent_conn(conn, 10));
+        assert!(audits.is_empty(), "未投递不得记审计：{audits:?}");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn kimi_29_approval_get_reads_all_numbered_menu_options() {
+        let (state, _) = kimi_29_approval_state("sess_kimi29_menu");
+        let response = router(state)
+            .oneshot(req(
+                "GET",
+                "/m/api/v1/session-approve-options?session_id=sess_kimi29_menu",
+                Some("mam_device=mm"),
+                None,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 200);
+        let value: serde_json::Value = serde_json::from_str(&body_string(response).await).unwrap();
+        assert_eq!(value["dialog"], true);
+        let options = value["options"].as_array().unwrap();
+        assert_eq!(options.len(), 4);
+        for (i, label) in [
+            "Approve once",
+            "Approve for this session",
+            "Reject",
+            "Reject with feedback",
+        ]
+        .iter()
+        .enumerate()
+        {
+            assert_eq!(options[i]["id"], format!("dialog:{}", i + 1));
+            assert_eq!(options[i]["label"], *label);
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn kimi_29_get_option_rejects_command_changed_before_post_without_keys_or_audit() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        let (mut state, fake) = kimi_29_approval_state("sess_kimi29_stale_option");
+        let changed = Arc::new(AtomicBool::new(false));
+        let reads = Arc::new(AtomicUsize::new(0));
+        let (probe_changed, probe_reads) = (changed.clone(), reads.clone());
+        Arc::get_mut(&mut state).unwrap().screen_probe = Arc::new(move |_, _| {
+            probe_reads.fetch_add(1, Ordering::SeqCst);
+            Some(kimi_29_approval_screen(
+                1,
+                if probe_changed.load(Ordering::SeqCst) {
+                    "touch other.txt"
+                } else {
+                    "touch example.txt"
+                },
+            ))
+        });
+        let app = router(state.clone());
+        let response = app
+            .clone()
+            .oneshot(req(
+                "GET",
+                "/m/api/v1/session-approve-options?session_id=sess_kimi29_stale_option",
+                Some("mam_device=mm"),
+                None,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 200);
+        let value: serde_json::Value = serde_json::from_str(&body_string(response).await).unwrap();
+        assert_eq!(value["dialog"], true);
+        let option_id = value["options"][0]["id"].as_str().unwrap().to_owned();
+        assert_eq!(value["options"][0]["label"], "Approve once");
+        let reads_after_get = reads.load(Ordering::SeqCst);
+        assert!(reads_after_get > 0, "GET 必须读取命令 A 的屏幕");
+
+        changed.store(true, Ordering::SeqCst);
+        let request_body = serde_json::json!({
+            "sessionId": "sess_kimi29_stale_option",
+            "optionId": option_id,
+            "dialogToken": value["dialogToken"].as_str().filter(|token| !token.is_empty()).expect("GET 必须返回非空屏面身份"),
+        })
+        .to_string();
+        let response = app
+            .oneshot(req(
+                "POST",
+                "/m/api/v1/session-approve",
+                Some("mam_device=mm"),
+                Some(&request_body),
+            ))
+            .await
+            .unwrap();
+        let status = response.status();
+        let body = body_string(response).await;
+        let value: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert!(
+            reads.load(Ordering::SeqCst) > reads_after_get,
+            "POST 必须读取命令 B 的屏幕"
+        );
+        assert!(
+            (status == 409 && value["status"] == "held")
+                || (status == 200 && value["status"] == "failed"),
+            "旧选项不得批准新命令：{body}"
+        );
+        assert!(
+            fake.recorded_keys().is_empty() && fake.recorded().is_empty(),
+            "不得投递按键：{body}"
+        );
+        let audits = state
+            .store
+            .with(|conn| crate::database::dao::write_audit::recent_conn(conn, 10));
+        assert!(audits.is_empty(), "不得写入审计：{body}");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn kimi_29_dialog_token_rejects_same_option_on_different_command() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let sid = "sess_kimi29_token_changed";
+        let (mut state, fake) = kimi_29_approval_state(sid);
+        let changed = Arc::new(AtomicBool::new(false));
+        let probe_changed = changed.clone();
+        Arc::get_mut(&mut state).unwrap().screen_probe = Arc::new(move |_, _| {
+            Some(kimi_29_approval_screen(
+                1,
+                if probe_changed.load(Ordering::SeqCst) {
+                    "touch other.txt"
+                } else {
+                    "touch example.txt"
+                },
+            ))
+        });
+        let app = router(state.clone());
+        let response = app
+            .clone()
+            .oneshot(req(
+                "GET",
+                "/m/api/v1/session-approve-options?session_id=sess_kimi29_token_changed",
+                Some("mam_device=mm"),
+                None,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 200);
+        let value: serde_json::Value = serde_json::from_str(&body_string(response).await).unwrap();
+        let token = value["dialogToken"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .expect("GET 必须返回非空屏面身份");
+        assert_eq!(value["options"][0]["id"], "dialog:1");
+        changed.store(true, Ordering::SeqCst);
+        let request_body =
+            serde_json::json!({"sessionId": sid, "optionId": "dialog:1", "dialogToken": token})
+                .to_string();
+        let response = app
+            .oneshot(req(
+                "POST",
+                "/m/api/v1/session-approve",
+                Some("mam_device=mm"),
+                Some(&request_body),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 409);
+        assert!(fake.recorded_keys().is_empty());
+        assert!(fake.recorded().is_empty());
+        assert!(state
+            .store
+            .with(|conn| crate::database::dao::write_audit::recent_conn(conn, 10))
+            .is_empty());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn claude_plan_dialog_token_rejects_changed_plan_without_keys_or_audit() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let sid = "sess_claude_plan_token_changed";
+        // 与 inject::dialog 的 Claude 真机计划审批屏夹具同源。
+        let screen = vec![
+            " Claude has written up a plan and is ready to execute. Would you like to proceed?"
+                .to_string(),
+            String::new(),
+            " ❯ 1. Yes, and use auto mode".to_string(),
+            "   2. Yes, manually approve edits".to_string(),
+            "   3. Tell Claude what to change".to_string(),
+            "      shift+tab to approve with this feedback".to_string(),
+        ];
+        let (mut state, fake, _) =
+            single_tool_scripted_state(crate::session::AgentType::Claude, sid, 2920, vec![screen]);
+        let changed = Arc::new(AtomicBool::new(false));
+        let source_changed = changed.clone();
+        Arc::get_mut(&mut state).unwrap().message_source = Box::new(move |_, _, _| {
+            Ok(crate::remote::content::MessagesPage {
+                older_before: None,
+                dsh_model_summary: None,
+                messages: vec![crate::remote::content::SessionMessage {
+                    media: Vec::new(),
+                    blocks: Vec::new(),
+                    seq: 1,
+                    role: "assistant".into(),
+                    kind: "plan".into(),
+                    content: if source_changed.load(Ordering::SeqCst) {
+                        "# 计划：创建 b.txt"
+                    } else {
+                        "# 计划：创建 a.txt"
+                    }
+                    .into(),
+                    ts: Some(2000),
+                    tool_name: Some("ExitPlanMode".into()),
+                    tool_args: None,
+                    collapsed: false,
+                    event_id: None,
+                }],
+                truncated: false,
+                cwd: None,
+            })
+        });
+        persist_named_device(&state, "mm", "测试设备");
+        let app = router(state.clone());
+        let response = app
+            .clone()
+            .oneshot(req(
+                "GET",
+                "/m/api/v1/session-approve-options?session_id=sess_claude_plan_token_changed",
+                Some("mam_device=mm"),
+                None,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 200);
+        let value: serde_json::Value = serde_json::from_str(&body_string(response).await).unwrap();
+        assert_eq!(value["plan"]["content"], "# 计划：创建 a.txt");
+        assert_eq!(value["dialog"], true);
+        assert_eq!(value["options"][0]["id"], "dialog:1");
+        assert_eq!(value["options"][0]["label"], "Yes, and use auto mode");
+        let token = value["dialogToken"]
+            .as_str()
+            .filter(|token| !token.is_empty())
+            .expect("GET 必须返回非空屏面身份");
+
+        changed.store(true, Ordering::SeqCst);
+        let request_body =
+            serde_json::json!({"sessionId": sid, "optionId": "dialog:1", "dialogToken": token})
+                .to_string();
+        let response = app
+            .oneshot(req(
+                "POST",
+                "/m/api/v1/session-approve",
+                Some("mam_device=mm"),
+                Some(&request_body),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 409, "计划变化后旧令牌必须被拒绝");
+        assert!(fake.recorded_keys().is_empty());
+        assert!(fake.recorded().is_empty());
+        assert!(state
+            .store
+            .with(|conn| crate::database::dao::write_audit::recent_conn(conn, 10))
+            .is_empty());
+    }
+
+    #[cfg(target_os = "macos")]
+    fn plan_file_approval_state(
+        sid: &str,
+        project: &std::path::Path,
+        home: &std::path::Path,
+        plan: &std::path::Path,
+    ) -> (Arc<RemoteState>, Arc<FakeInjector>) {
+        let fixture = include_str!("../../../tests/fixtures/e-stage2/claude-approve-dialog-e1.txt");
+        let fixture_path = r"~\.claude\plans\e-e1-write-a-detailed-magical-aurora.md";
+        let plan_path = plan.to_str().unwrap();
+        let screen = fixture
+            .lines()
+            .skip(1)
+            .map(|line| line.replace(fixture_path, plan_path))
+            .collect();
+        let (mut state, fake, _) =
+            single_tool_scripted_state(crate::session::AgentType::Claude, sid, 2927, vec![screen]);
+        let mut session = inj_sess(
+            sid,
+            crate::session::AgentType::Claude,
+            2927,
+            crate::session::SessionStatus::Waiting,
+        );
+        session.project_path = project.to_str().unwrap().to_owned();
+        let state_mut = Arc::get_mut(&mut state).unwrap();
+        state_mut.session_source = Box::new({
+            let session = session.clone();
+            move || crate::session::SessionsResponse {
+                sessions: vec![session.clone()],
+                total_count: 1,
+                waiting_count: 0,
+            }
+        });
+        state_mut.fresh_session_snapshot = Box::new(move |_| {
+            crate::adapter::scan_bus::FreshSnapshot::from(crate::session::SessionsResponse {
+                sessions: vec![session.clone()],
+                total_count: 1,
+                waiting_count: 0,
+            })
+        });
+        let home = home.to_str().unwrap().to_owned();
+        state_mut.home_source = Box::new(move || Some(home.clone()));
+        let plan = plan.to_str().unwrap().to_owned();
+        state_mut.message_source = Box::new(move |_, _, _| {
+            Ok(crate::remote::content::MessagesPage {
+                older_before: None,
+                dsh_model_summary: None,
+                messages: vec![plan_file_msg(1, &plan)],
+                truncated: false,
+                cwd: None,
+            })
+        });
+        persist_named_device(&state, "mm", "测试设备");
+        state.store.with(|conn| {
+            crate::database::dao::approval_wait::mark(conn, "claude", sid, 1_000, "计划批准")
+        });
+        (state, fake)
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn regression_plan_get_displays_and_signs_the_same_fresh_file_contents() {
+        let temp = tempfile::tempdir().unwrap();
+        let project = temp.path().join("project");
+        std::fs::create_dir(&project).unwrap();
+        let plan = project.join("plan.md");
+        std::fs::write(&plan, "old plan").unwrap();
+        let sid = "regression_plan_get_rewrite";
+        let (mut state, _) = plan_file_approval_state(sid, &project, temp.path(), &plan);
+        let plan_for_messages = plan.clone();
+        Arc::get_mut(&mut state).unwrap().message_source = Box::new(move |_, _, _| {
+            let body = std::fs::read_to_string(&plan_for_messages).unwrap();
+            // 同一原生事件的两半（kimi 固定顺序 body→file）：event_id 相同。
+            let mut body_card = plan_msg(1, &body);
+            let mut file_card = plan_file_msg(2, plan_for_messages.to_str().unwrap());
+            body_card.event_id = Some("evt-plan-same".into());
+            file_card.event_id = Some("evt-plan-same".into());
+            let messages = vec![body_card, file_card];
+            // 模拟消息生成后、绑定读取前，磁盘计划被改写。
+            std::fs::write(&plan_for_messages, "new plan").unwrap();
+            Ok(crate::remote::content::MessagesPage {
+                older_before: None,
+                dsh_model_summary: None,
+                messages,
+                truncated: false,
+                cwd: None,
+            })
+        });
+        let response = router(state)
+            .oneshot(req(
+                "GET",
+                &format!("/m/api/v1/session-approve-options?session_id={sid}"),
+                Some("mam_device=mm"),
+                None,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 200);
+        let value: serde_json::Value = serde_json::from_str(&body_string(response).await).unwrap();
+        assert_eq!(value["dialog"], true, "夹具必须到达真实计划对话框");
+        assert_eq!(
+            (
+                value["plan"]["content"].as_str(),
+                value["plan"]["isFile"].as_bool(),
+                value["dialogToken"].as_str().is_some_and(|s| !s.is_empty()),
+                value["writeSupported"].as_bool()
+            ),
+            (Some("new plan"), Some(false), true, Some(true)),
+            "GET 显示的正文和签发的令牌必须对应同一次文件读取，响应为 {value}"
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    async fn regression_kimi_indexed_plan_get(case: &str) -> serde_json::Value {
+        let temp = tempfile::tempdir().unwrap();
+        let project = temp.path().join("project");
+        let root = temp.path().join(".kimi-code");
+        let sid = match case {
+            "current" => "11111111-1111-4111-8111-111111111111",
+            "other" => "33333333-3333-4333-8333-333333333333",
+            "link" => "44444444-4444-4444-8444-444444444444",
+            _ => unreachable!(),
+        };
+        let other_sid = "22222222-2222-4222-8222-222222222222";
+        let current = root.join("sessions/wd_demo").join(format!("session_{sid}"));
+        let other = root
+            .join("sessions/wd_demo")
+            .join(format!("session_{other_sid}"));
+        let current_plans = current.join("agents/main/plans");
+        let other_plans = other.join("agents/main/plans");
+        std::fs::create_dir_all(&project).unwrap();
+        std::fs::create_dir_all(&current_plans).unwrap();
+        std::fs::create_dir_all(&other_plans).unwrap();
+        let current_plan = current_plans.join("plan.md");
+        let other_plan = other_plans.join("plan.md");
+        std::fs::write(&current_plan, "current plan").unwrap();
+        std::fs::write(&other_plan, "current plan").unwrap();
+        let link = current_plans.join("link.md");
+        std::os::unix::fs::symlink(&current_plan, &link).unwrap();
+        let path = match case {
+            "current" => &current_plan,
+            "other" => &other_plan,
+            "link" => &link,
+            _ => unreachable!(),
+        };
+        let index = [(&sid, &current), (&other_sid, &other)]
+            .into_iter()
+            .map(|(id, dir)| {
+                serde_json::json!({"sessionId": id, "sessionDir": dir, "workDir": project})
+                    .to_string()
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        std::fs::write(root.join("session_index.jsonl"), index).unwrap();
+        let wire = serde_json::json!({"type":"interaction.request", "agentId":"main", "id":"approval_1", "kind":"approval", "toolCallId":"call_1", "request":{"id":"approval_1", "sessionId":sid, "agentId":"main", "turnId":0, "toolCallId":"call_1", "toolName":"ExitPlanMode", "action":"Presenting plan and exiting plan mode", "display":{"kind":"plan_review", "plan":"current plan", "path":path}}, "time":1789977432472i64});
+        std::fs::write(current.join("agents/main/wire.jsonl"), wire.to_string()).unwrap();
+        let fixture = include_str!("../../../tests/fixtures/e-stage2/claude-approve-dialog-e1.txt");
+        let screen = fixture
+            .lines()
+            .skip(1)
+            .map(|line| {
+                line.replace(
+                    r"~\.claude\plans\e-e1-write-a-detailed-magical-aurora.md",
+                    path.to_str().unwrap(),
+                )
+            })
+            .collect();
+        let (mut state, _, _) =
+            single_tool_scripted_state(crate::session::AgentType::Kimi, sid, 2931, vec![screen]);
+        let mut session = inj_sess(
+            sid,
+            crate::session::AgentType::Kimi,
+            2931,
+            crate::session::SessionStatus::Waiting,
+        );
+        session.project_path = project.to_str().unwrap().into();
+        let state_mut = Arc::get_mut(&mut state).unwrap();
+        state_mut.session_source = Box::new({
+            let session = session.clone();
+            move || crate::session::SessionsResponse {
+                sessions: vec![session.clone()],
+                total_count: 1,
+                waiting_count: 1,
+            }
+        });
+        state_mut.fresh_session_snapshot = Box::new(move |_| {
+            crate::adapter::scan_bus::FreshSnapshot::from(crate::session::SessionsResponse {
+                sessions: vec![session.clone()],
+                total_count: 1,
+                waiting_count: 1,
+            })
+        });
+        let home = temp.path().to_path_buf();
+        state_mut.home_source = Box::new({
+            let home = home.clone();
+            move || Some(home.to_string_lossy().into_owned())
+        });
+        state_mut.message_source = Box::new(move |tool, session_id, limit| {
+            crate::remote::content::read_session_messages_with(&home, tool, session_id, limit)
+        });
+        let response = router(state)
+            .oneshot(req(
+                "GET",
+                &format!("/m/api/v1/session-approve-options?session_id={sid}"),
+                Some("mam_device=mm"),
+                None,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 200);
+        let value: serde_json::Value = serde_json::from_str(&body_string(response).await).unwrap();
+        assert_eq!(
+            value["dialog"], true,
+            "屏幕夹具必须解析为审批对话框: {value}"
+        );
+        assert_eq!(
+            value["planPending"], true,
+            "真实索引必须读出当前会话计划: {value}"
+        );
+        value
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn regression_kimi_indexed_current_session_plan_allows_token() {
+        let value = regression_kimi_indexed_plan_get("current").await;
+        assert_eq!(
+            value["writeSupported"], true,
+            "当前会话的项目外计划应可审批: {value}"
+        );
+        assert!(value["dialogToken"].as_str().is_some_and(|s| !s.is_empty()));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn regression_kimi_indexed_other_session_plan_rejects_token() {
+        let value = regression_kimi_indexed_plan_get("other").await;
+        assert_eq!(value["writeSupported"], false);
+        assert!(value["dialogToken"].is_null());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn regression_kimi_indexed_symlink_plan_rejects_token() {
+        let value = regression_kimi_indexed_plan_get("link").await;
+        assert_eq!(value["writeSupported"], false);
+        assert!(value["dialogToken"].is_null());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn plan_file_content_change_rejects_old_token_without_keys_or_audit() {
+        let temp = tempfile::tempdir().unwrap();
+        let project = temp.path().join("project");
+        std::fs::create_dir(&project).unwrap();
+        let plan = project.join("plan.md");
+        std::fs::write(&plan, "first plan").unwrap();
+        let sid = "sess_plan_file_content_change";
+        let (state, fake) = plan_file_approval_state(sid, &project, temp.path(), &plan);
+        let app = router(state.clone());
+        let token = approval_dialog_token(&app, sid).await;
+        std::fs::write(&plan, "other plan").unwrap();
+        let body =
+            serde_json::json!({"sessionId": sid, "optionId": "dialog:1", "dialogToken": token})
+                .to_string();
+        let response = app
+            .oneshot(req(
+                "POST",
+                "/m/api/v1/session-approve",
+                Some("mam_device=mm"),
+                Some(&body),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 409);
+        assert!(fake.recorded_keys().is_empty() && fake.recorded().is_empty());
+        assert!(state
+            .store
+            .with(|conn| crate::database::dao::write_audit::recent_conn(conn, 10))
+            .is_empty());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn unsafe_plan_file_paths_disable_approval_without_keys_or_audit() {
+        let temp = tempfile::tempdir().unwrap();
+        let project = temp.path().join("project");
+        std::fs::create_dir(&project).unwrap();
+        let outside = temp.path().join("outside.md");
+        std::fs::write(&outside, "outside").unwrap();
+        let link = project.join("link.md");
+        std::os::unix::fs::symlink(&outside, &link).unwrap();
+        for (sid, plan) in [
+            ("sess_plan_outside_root", &outside),
+            ("sess_plan_symlink", &link),
+        ] {
+            let (state, fake) = plan_file_approval_state(sid, &project, temp.path(), plan);
+            let app = router(state.clone());
+            let uri = format!("/m/api/v1/session-approve-options?session_id={sid}");
+            let response = app
+                .clone()
+                .oneshot(req("GET", &uri, Some("mam_device=mm"), None))
+                .await
+                .unwrap();
+            assert_eq!(response.status(), 200);
+            let value: serde_json::Value =
+                serde_json::from_str(&body_string(response).await).unwrap();
+            assert_eq!(value["plan"]["isFile"], true);
+            assert_eq!(value["writeSupported"], false);
+            assert!(value["dialogToken"].is_null());
+            let body = serde_json::json!({"sessionId": sid, "optionId": "dialog:1", "dialogToken": "stale"}).to_string();
+            let response = app
+                .oneshot(req(
+                    "POST",
+                    "/m/api/v1/session-approve",
+                    Some("mam_device=mm"),
+                    Some(&body),
+                ))
+                .await
+                .unwrap();
+            assert_eq!(response.status(), 409);
+            assert!(fake.recorded_keys().is_empty() && fake.recorded().is_empty());
+            assert!(state
+                .store
+                .with(|conn| crate::database::dao::write_audit::recent_conn(conn, 10))
+                .is_empty());
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn claude_approval_get_suppresses_card_on_idle_composer_without_deleting_mark() {
+        let sid = "sess_claude_stale_idle_approval";
+        let screen = screen_lines(&[
+            "Would you like to run the following command: npm test?",
+            "❯ 1. Yes",
+            "  2. No",
+            "Esc to cancel",
+            "Command completed.",
+            "────────────────────────────────────────",
+            "❯",
+            "────────────────────────────────────────",
+            "⏸ manual mode on · ? for shortcuts",
+        ]);
+        let (state, fake, _) =
+            single_tool_scripted_state(crate::session::AgentType::Claude, sid, 2928, vec![screen]);
+        state.store.with(|conn| {
+            crate::database::dao::approval_wait::mark(conn, "claude", sid, 1_000, "命令批准")
+        });
+        let response = router(state.clone())
+            .oneshot(req(
+                "GET",
+                &format!("/m/api/v1/session-approve-options?session_id={sid}"),
+                Some("mam_device=mm"),
+                None,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 200);
+        let body: serde_json::Value = serde_json::from_str(&body_string(response).await).unwrap();
+        assert_eq!(body["available"], false, "{body}");
+        assert!(state
+            .store
+            .with(|conn| crate::database::dao::approval_wait::has(conn, "claude", sid)));
+        assert!(fake.recorded().is_empty() && fake.recorded_keys().is_empty());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn claude_approval_get_keeps_mark_on_partial_screen() {
+        let sid = "sess_claude_partial_approval";
+        let screen = screen_lines(&["Would you like to proceed?", "❯ 1. Yes"]);
+        let (state, fake, _) =
+            single_tool_scripted_state(crate::session::AgentType::Claude, sid, 2928, vec![screen]);
+        state.store.with(|conn| {
+            crate::database::dao::approval_wait::mark(conn, "claude", sid, 1_000, "命令批准")
+        });
+        let response = router(state.clone())
+            .oneshot(req(
+                "GET",
+                &format!("/m/api/v1/session-approve-options?session_id={sid}"),
+                Some("mam_device=mm"),
+                None,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 200);
+        assert!(state
+            .store
+            .with(|conn| crate::database::dao::approval_wait::has(conn, "claude", sid)));
+        assert!(fake.recorded().is_empty() && fake.recorded_keys().is_empty());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn ordinary_command_approval_remains_writable_without_plan_file() {
+        let sid = "sess_command_without_plan_file";
+        let screen = vec![
+            "Would you like to run the following command: npm test?".to_string(),
+            "❯ 1. Yes".to_string(),
+            "  2. No".to_string(),
+            "Esc to cancel".to_string(),
+        ];
+        let (state, fake, _) =
+            single_tool_scripted_state(crate::session::AgentType::Claude, sid, 2928, vec![screen]);
+        persist_named_device(&state, "mm", "测试设备");
+        state.store.with(|conn| {
+            crate::database::dao::approval_wait::mark(conn, "claude", sid, 1_000, "命令批准")
+        });
+        let app = router(state.clone());
+        let uri = format!("/m/api/v1/session-approve-options?session_id={sid}");
+        let response = app
+            .clone()
+            .oneshot(req("GET", &uri, Some("mam_device=mm"), None))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 200);
+        let value: serde_json::Value = serde_json::from_str(&body_string(response).await).unwrap();
+        assert_eq!(value["writeSupported"], true);
+        assert!(value["plan"].is_null());
+        let token = value["dialogToken"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .unwrap();
+        let body =
+            serde_json::json!({"sessionId": sid, "optionId": "dialog:1", "dialogToken": token})
+                .to_string();
+        let response = app
+            .oneshot(req(
+                "POST",
+                "/m/api/v1/session-approve",
+                Some("mam_device=mm"),
+                Some(&body),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 200);
+        assert!(!fake.recorded_keys().is_empty(), "普通命令审批应发送按键");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn ordinary_command_approval_remains_writable_after_historical_plan_file() {
+        let temp = tempfile::tempdir().unwrap();
+        let sid = "sess_command_after_historical_plan_file";
+        let screen = vec![
+            "Would you like to run the following command: npm test?".to_string(),
+            "❯ 1. Yes".to_string(),
+            "  2. No".to_string(),
+            "Esc to cancel".to_string(),
+        ];
+        let (mut state, fake, _) =
+            single_tool_scripted_state(crate::session::AgentType::Claude, sid, 2928, vec![screen]);
+        let old_plan = temp
+            .path()
+            .join("missing-historical-plan.md")
+            .to_string_lossy()
+            .into_owned();
+        let home = temp.path().to_str().unwrap().to_owned();
+        let state_mut = Arc::get_mut(&mut state).unwrap();
+        state_mut.home_source = Box::new(move || Some(home.clone()));
+        state_mut.message_source = Box::new(move |_, _, _| {
+            Ok(crate::remote::content::MessagesPage {
+                older_before: None,
+                dsh_model_summary: None,
+                messages: vec![plan_file_msg(1, &old_plan), user_msg(2)],
+                truncated: false,
+                cwd: None,
+            })
+        });
+        persist_named_device(&state, "mm", "测试设备");
+        state.store.with(|conn| {
+            crate::database::dao::approval_wait::mark(conn, "claude", sid, 1_000, "命令批准")
+        });
+        let app = router(state.clone());
+        let uri = format!("/m/api/v1/session-approve-options?session_id={sid}");
+        let response = app
+            .clone()
+            .oneshot(req("GET", &uri, Some("mam_device=mm"), None))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 200);
+        let value: serde_json::Value = serde_json::from_str(&body_string(response).await).unwrap();
+        assert_eq!(value["writeSupported"], true);
+        assert!(value["plan"].is_null());
+        let token = value["dialogToken"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .unwrap();
+        let body =
+            serde_json::json!({"sessionId": sid, "optionId": "dialog:1", "dialogToken": token})
+                .to_string();
+        let response = app
+            .oneshot(req(
+                "POST",
+                "/m/api/v1/session-approve",
+                Some("mam_device=mm"),
+                Some(&body),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 200);
+        assert!(!fake.recorded_keys().is_empty());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn claude_plan_dialog_token_rejects_changed_plan_path_without_keys_or_audit() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        let sid = "sess_claude_plan_path_token_changed";
+        let fixture = include_str!("../../../tests/fixtures/e-stage2/claude-approve-dialog-e1.txt");
+        let temp = tempfile::tempdir().unwrap();
+        let project = temp.path().join("project");
+        std::fs::create_dir(&project).unwrap();
+        let original_plan = project.join("original.md");
+        let changed_plan = project.join("changed.md");
+        std::fs::write(&original_plan, "original plan").unwrap();
+        std::fs::write(&changed_plan, "changed plan").unwrap();
+        let fixture_path = r"~\.claude\plans\e-e1-write-a-detailed-magical-aurora.md";
+        let original_path = original_plan.to_str().unwrap();
+        let changed_path = changed_plan.to_str().unwrap();
+        let screen: Vec<String> = fixture
+            .lines()
+            .skip(1)
+            .map(|line| line.replace(fixture_path, original_path))
+            .collect();
+        let mut changed_screen = screen.clone();
+        let path_line = changed_screen
+            .iter_mut()
+            .find(|line| line.contains("ctrl+g") && line.contains(original_path))
+            .expect("真实夹具必须包含确认提示后的计划路径");
+        *path_line = path_line.replace(original_path, changed_path);
+        let (mut state, fake, _) = single_tool_scripted_state(
+            crate::session::AgentType::Claude,
+            sid,
+            2921,
+            vec![screen.clone()],
+        );
+        let mut session = inj_sess(
+            sid,
+            crate::session::AgentType::Claude,
+            2921,
+            crate::session::SessionStatus::Waiting,
+        );
+        session.project_path = project.to_str().unwrap().to_owned();
+        let state_mut = Arc::get_mut(&mut state).unwrap();
+        state_mut.session_source = Box::new({
+            let session = session.clone();
+            move || crate::session::SessionsResponse {
+                sessions: vec![session.clone()],
+                total_count: 1,
+                waiting_count: 0,
+            }
+        });
+        state_mut.fresh_session_snapshot = Box::new(move |_| {
+            crate::adapter::scan_bus::FreshSnapshot::from(crate::session::SessionsResponse {
+                sessions: vec![session.clone()],
+                total_count: 1,
+                waiting_count: 0,
+            })
+        });
+        let home = temp.path().to_str().unwrap().to_owned();
+        state_mut.home_source = Box::new(move || Some(home.clone()));
+        let plan = original_path.to_owned();
+        state_mut.message_source = Box::new(move |_, _, _| {
+            Ok(crate::remote::content::MessagesPage {
+                older_before: None,
+                dsh_model_summary: None,
+                messages: vec![plan_file_msg(1, &plan)],
+                truncated: false,
+                cwd: None,
+            })
+        });
+        let changed = Arc::new(AtomicBool::new(false));
+        let reads = Arc::new(AtomicUsize::new(0));
+        let (probe_changed, probe_reads) = (changed.clone(), reads.clone());
+        Arc::get_mut(&mut state).unwrap().screen_probe = Arc::new(move |_, _| {
+            probe_reads.fetch_add(1, Ordering::SeqCst);
+            Some(if probe_changed.load(Ordering::SeqCst) {
+                changed_screen.clone()
+            } else {
+                screen.clone()
+            })
+        });
+        persist_named_device(&state, "mm", "测试设备");
+        state.store.with(|conn| {
+            crate::database::dao::approval_wait::mark(conn, "claude", sid, 1_000, "计划批准")
+        });
+        let app = router(state.clone());
+        let token = approval_dialog_token(&app, sid).await;
+        let reads_after_get = reads.load(Ordering::SeqCst);
+        assert!(reads_after_get > 0, "GET 必须读取原始屏幕");
+
+        changed.store(true, Ordering::SeqCst);
+        let request_body =
+            serde_json::json!({"sessionId": sid, "optionId": "dialog:1", "dialogToken": token})
+                .to_string();
+        let response = app
+            .oneshot(req(
+                "POST",
+                "/m/api/v1/session-approve",
+                Some("mam_device=mm"),
+                Some(&request_body),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 409, "计划路径变化后旧令牌必须被拒绝");
+        assert!(
+            reads.load(Ordering::SeqCst) > reads_after_get,
+            "POST 必须重新屏读"
+        );
+        assert!(fake.recorded_keys().is_empty());
+        assert!(fake.recorded().is_empty());
+        assert!(state
+            .store
+            .with(|conn| crate::database::dao::write_audit::recent_conn(conn, 10))
+            .is_empty());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn claude_plan_focus_drift_during_final_recheck_stops_before_enter_and_audits_arrow() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        let sid = "sess_claude_plan_final_focus_drift";
+        let screen = |focus: usize| {
+            vec![
+                " Claude has written up a plan and is ready to execute. Would you like to proceed?"
+                    .to_string(),
+                String::new(),
+                format!(
+                    " {} 1. Yes, and use auto mode",
+                    if focus == 1 { "❯" } else { " " }
+                ),
+                format!(
+                    " {} 2. Yes, manually approve edits",
+                    if focus == 2 { "❯" } else { " " }
+                ),
+                "   3. Tell Claude what to change".to_string(),
+                "      shift+tab to approve with this feedback".to_string(),
+                String::new(),
+            ]
+        };
+        let (mut state, fake, _) = single_tool_scripted_state(
+            crate::session::AgentType::Claude,
+            sid,
+            2921,
+            vec![screen(1)],
+        );
+        let drifted = Arc::new(AtomicBool::new(false));
+        let target_reads = Arc::new(AtomicUsize::new(0));
+        let drift_reads = Arc::new(AtomicUsize::new(0));
+        let message_reads = Arc::new(AtomicUsize::new(0));
+        let rechecks_after_arrow = Arc::new(AtomicUsize::new(0));
+        let (probe_fake, probe_drifted, probe_target, probe_drift) = (
+            fake.clone(),
+            drifted.clone(),
+            target_reads.clone(),
+            drift_reads.clone(),
+        );
+        Arc::get_mut(&mut state).unwrap().screen_probe = Arc::new(move |_, _| {
+            let after_arrow = probe_fake
+                .recorded_keys()
+                .iter()
+                .any(|(_, key)| key == "down");
+            let focus = if after_arrow && !probe_drifted.load(Ordering::SeqCst) {
+                probe_target.fetch_add(1, Ordering::SeqCst);
+                2
+            } else {
+                if after_arrow && probe_drifted.load(Ordering::SeqCst) {
+                    probe_drift.fetch_add(1, Ordering::SeqCst);
+                }
+                1
+            };
+            Some(screen(focus))
+        });
+        let (source_fake, source_drifted, source_target, source_reads, source_rechecks) = (
+            fake.clone(),
+            drifted.clone(),
+            target_reads.clone(),
+            message_reads.clone(),
+            rechecks_after_arrow.clone(),
+        );
+        Arc::get_mut(&mut state).unwrap().message_source = Box::new(move |_, _, _| {
+            source_reads.fetch_add(1, Ordering::SeqCst);
+            if source_fake
+                .recorded_keys()
+                .iter()
+                .any(|(_, key)| key == "down")
+                && source_target.load(Ordering::SeqCst) > 0
+            {
+                source_rechecks.fetch_add(1, Ordering::SeqCst);
+                source_drifted.store(true, Ordering::SeqCst);
+            }
+            Ok(crate::remote::content::MessagesPage {
+                older_before: None,
+                dsh_model_summary: None,
+                messages: vec![crate::remote::content::SessionMessage {
+                    media: Vec::new(),
+                    blocks: Vec::new(),
+                    seq: 1,
+                    role: "assistant".into(),
+                    kind: "plan".into(),
+                    content: "# 计划：创建 a.txt".into(),
+                    ts: Some(2000),
+                    tool_name: Some("ExitPlanMode".into()),
+                    tool_args: None,
+                    collapsed: false,
+                    event_id: None,
+                }],
+                truncated: false,
+                cwd: None,
+            })
+        });
+        persist_named_device(&state, "mm", "测试设备");
+        let app = router(state.clone());
+        let token = approval_dialog_token(&app, sid).await;
+        let reads_after_get = message_reads.load(Ordering::SeqCst);
+        assert!(reads_after_get > 0, "GET 必须读取计划以生成身份");
+        let request_body = serde_json::json!({
+            "sessionId": sid, "optionId": "dialog:2", "dialogToken": token
+        })
+        .to_string();
+        let response = app
+            .oneshot(req(
+                "POST",
+                "/m/api/v1/session-approve",
+                Some("mam_device=mm"),
+                Some(&request_body),
+            ))
+            .await
+            .unwrap();
+        let status = response.status();
+        let body = body_string(response).await;
+        let value: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert!(
+            message_reads.load(Ordering::SeqCst) >= reads_after_get + 2,
+            "POST 须复核计划：{body}"
+        );
+        assert!(
+            target_reads.load(Ordering::SeqCst) > 0,
+            "方向键后必须读到目标焦点：{body}"
+        );
+        assert!(
+            rechecks_after_arrow.load(Ordering::SeqCst) > 0,
+            "必须在到达目标后复核相同计划：{body}"
+        );
+        assert!(
+            drift_reads.load(Ordering::SeqCst) > 0,
+            "计划复核后必须屏读发现焦点漂移：{body}"
+        );
+        assert_eq!(status, 200, "已投递方向键须返回失败回执：{body}");
+        assert_eq!(value["status"], "failed", "不得报告审批成功：{body}");
+        assert_eq!(
+            fake.recorded_keys(),
+            vec![(2921, "down".into())],
+            "只能发送方向键，不得发送 Enter：{body}"
+        );
+        assert!(fake.recorded().is_empty(), "不得发送文本：{body}");
+        let audits = state
+            .store
+            .with(|conn| crate::database::dao::write_audit::recent_conn(conn, 10));
+        assert_eq!(audits.len(), 1, "已发送方向键必须保留审计：{audits:?}");
+        assert_eq!(audits[0].session_id, sid);
+        assert!(
+            audits[0].result.starts_with("failed:"),
+            "审计不得报告成功：{:?}",
+            audits[0]
+        );
+        assert!(
+            audits[0].result.contains("down") || audits[0].result.contains("方向键"),
+            "审计必须如实记录已发方向键：{:?}",
+            audits[0]
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn kimi_29_dialog_without_token_is_rejected_without_keys_or_audit() {
+        let sid = "sess_kimi29_token_missing";
+        let (state, fake) = kimi_29_approval_state(sid);
+        let app = router(state.clone());
+        let response = app
+            .clone()
+            .oneshot(req(
+                "GET",
+                "/m/api/v1/session-approve-options?session_id=sess_kimi29_token_missing",
+                Some("mam_device=mm"),
+                None,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 200);
+        let value: serde_json::Value = serde_json::from_str(&body_string(response).await).unwrap();
+        assert_eq!(value["options"][0]["id"], "dialog:1");
+        let request_body =
+            serde_json::json!({"sessionId": sid, "optionId": "dialog:1"}).to_string();
+        let response = app
+            .oneshot(req(
+                "POST",
+                "/m/api/v1/session-approve",
+                Some("mam_device=mm"),
+                Some(&request_body),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 409);
+        assert!(fake.recorded_keys().is_empty());
+        assert!(fake.recorded().is_empty());
+        assert!(state
+            .store
+            .with(|conn| crate::database::dao::write_audit::recent_conn(conn, 10))
+            .is_empty());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn kimi_29_dialog_token_survives_focus_changes_and_allows_screen_by_screen_navigation() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let sid = "sess_kimi29_token_focus";
+        let (mut state, fake) = kimi_29_approval_state(sid);
+        let focus = Arc::new(AtomicUsize::new(1));
+        let (probe_focus, probe_fake) = (focus.clone(), fake.clone());
+        let seen_focus_two = Arc::new(AtomicUsize::new(0));
+        let probe_seen = seen_focus_two.clone();
+        Arc::get_mut(&mut state).unwrap().screen_probe = Arc::new(move |_, _| {
+            let keys = probe_fake.recorded_keys();
+            if keys.iter().any(|(_, key)| key == "enter") {
+                return Some(vec![">".into()]);
+            }
+            let current = (probe_focus.load(Ordering::SeqCst)
+                + keys.iter().filter(|(_, key)| key == "down").count())
+            .min(4);
+            if current == 2 {
+                probe_seen.fetch_add(1, Ordering::SeqCst);
+            }
+            Some(kimi_29_approval_screen(current, "touch example.txt"))
+        });
+        let app = router(state.clone());
+        let get = || {
+            req(
+                "GET",
+                "/m/api/v1/session-approve-options?session_id=sess_kimi29_token_focus",
+                Some("mam_device=mm"),
+                None,
+            )
+        };
+        let response = app.clone().oneshot(get()).await.unwrap();
+        assert_eq!(response.status(), 200);
+        let first: serde_json::Value = serde_json::from_str(&body_string(response).await).unwrap();
+        let token = first["dialogToken"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .expect("GET 必须返回非空屏面身份")
+            .to_owned();
+        focus.store(2, Ordering::SeqCst);
+        let response = app.clone().oneshot(get()).await.unwrap();
+        assert_eq!(response.status(), 200);
+        let second: serde_json::Value = serde_json::from_str(&body_string(response).await).unwrap();
+        assert_eq!(second["dialogToken"], token, "焦点移动不得改变屏面身份");
+        focus.store(1, Ordering::SeqCst);
+        seen_focus_two.store(0, Ordering::SeqCst);
+        let request_body =
+            serde_json::json!({"sessionId": sid, "optionId": "dialog:3", "dialogToken": token})
+                .to_string();
+        let response = app
+            .oneshot(req(
+                "POST",
+                "/m/api/v1/session-approve",
+                Some("mam_device=mm"),
+                Some(&request_body),
+            ))
+            .await
+            .unwrap();
+        let status = response.status();
+        let body = body_string(response).await;
+        assert_eq!(status, 200, "{body}");
+        assert_eq!(
+            fake.recorded_keys(),
+            vec![
+                (2910, "down".into()),
+                (2910, "down".into()),
+                (2910, "enter".into())
+            ]
+        );
+        assert!(
+            seen_focus_two.load(Ordering::SeqCst) > 0,
+            "须读取中间焦点屏：{body}"
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn kimi_29_changed_command_under_lock_sends_no_keys() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let (mut state, fake) = kimi_29_approval_state("sess_kimi29_changed");
+        let reads = Arc::new(AtomicUsize::new(0));
+        let changed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (probe_reads, probe_changed) = (reads.clone(), changed.clone());
+        Arc::get_mut(&mut state).unwrap().screen_probe = Arc::new(move |_, _| {
+            let n = probe_reads.fetch_add(1, Ordering::SeqCst) + 1;
+            // 时序收紧（T16）：GET 读 #1、POST 初检 #2 仍见原命令；#3 起（锁内）
+            // 才切命令——证明「初检通过后持投递锁切屏」同样零写。
+            if n >= 3 {
+                probe_changed.store(true, Ordering::SeqCst);
+            }
+            Some(kimi_29_approval_screen(
+                1,
+                if probe_changed.load(Ordering::SeqCst) {
+                    "touch other.txt"
+                } else {
+                    "touch example.txt"
+                },
+            ))
+        });
+        let app = router(state.clone());
+        let token = approval_dialog_token(&app, "sess_kimi29_changed").await;
+        let request_body = serde_json::json!({"sessionId": "sess_kimi29_changed", "optionId": "dialog:2", "dialogToken": token}).to_string();
+        let response = app
+            .oneshot(req(
+                "POST",
+                "/m/api/v1/session-approve",
+                Some("mam_device=mm"),
+                Some(&request_body),
+            ))
+            .await
+            .unwrap();
+        let status = response.status();
+        let body = body_string(response).await;
+        let value: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert!(
+            reads.load(Ordering::SeqCst) >= 3 && changed.load(Ordering::SeqCst),
+            "须在锁内（第 3 次读）复读并观察到变化：{body}"
+        );
+        assert!(
+            (status == 409 && value["status"] == "held")
+                || (status == 200 && value["status"] == "failed"),
+            "变框须拒绝：{body}"
+        );
+        assert!(
+            fake.recorded_keys().is_empty() && fake.recorded().is_empty(),
+            "变框不得投递：{body}"
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn kimi_29_arrow_focus_advances_one_screen_at_a_time_before_one_enter() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let (mut state, fake) = kimi_29_approval_state("sess_kimi29_navigation");
+        let seen_first_move = Arc::new(AtomicUsize::new(0));
+        let seen_second_move = Arc::new(AtomicUsize::new(0));
+        let (first, second, probe_fake) = (
+            seen_first_move.clone(),
+            seen_second_move.clone(),
+            fake.clone(),
+        );
+        Arc::get_mut(&mut state).unwrap().screen_probe = Arc::new(move |_, _| {
+            let keys = probe_fake.recorded_keys();
+            if keys.iter().any(|(_, key)| key == "enter") {
+                return Some(vec![
+                    " ╭────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╮".into(),
+                    " │ >                                                                                                                  │".into(),
+                    " ╰────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯".into(),
+                ]);
+            }
+            let down = keys.iter().filter(|(_, key)| key == "down").count();
+            if down == 1 {
+                first.fetch_add(1, Ordering::SeqCst);
+            }
+            if down == 2 {
+                second.fetch_add(1, Ordering::SeqCst);
+            }
+            Some(kimi_29_approval_screen(
+                (down + 1).min(4),
+                "touch example.txt",
+            ))
+        });
+        let app = router(state.clone());
+        let token = approval_dialog_token(&app, "sess_kimi29_navigation").await;
+        let request_body = serde_json::json!({"sessionId": "sess_kimi29_navigation", "optionId": "dialog:3", "dialogToken": token}).to_string();
+        let response = app
+            .oneshot(req(
+                "POST",
+                "/m/api/v1/session-approve",
+                Some("mam_device=mm"),
+                Some(&request_body),
+            ))
+            .await
+            .unwrap();
+        let status = response.status();
+        let body = body_string(response).await;
+        assert_eq!(status, 200, "{body}");
+        assert_eq!(
+            fake.recorded_keys(),
+            vec![
+                (2910, "down".into()),
+                (2910, "down".into()),
+                (2910, "enter".into())
+            ],
+            "逐屏移动且只确认一次：{body}"
+        );
+        assert!(
+            seen_first_move.load(Ordering::SeqCst) > 0
+                && seen_second_move.load(Ordering::SeqCst) > 0,
+            "每次方向键后须读到焦点：{body}"
+        );
+    }
+
+    /// **T16 P1**：锁内屏读丢失（None）必须零写——初检 #2 仍见原屏，第 3 次读
+    /// （持投递锁）返回 None。（「同选项不同操作」由
+    /// `kimi_29_changed_command_under_lock_sends_no_keys` 覆盖：同一组 Yes/No
+    /// 选项、仅命令文案变化。）
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn approval_screen_lost_under_lock_sends_no_keys() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let fake = FakeInjector::ok();
+        let mut state = isolated_approval_state(fake.clone(), "sess_approval_lost_under_lock");
+        let reads = Arc::new(AtomicUsize::new(0));
+        let lost = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (probe_reads, probe_lost) = (reads.clone(), lost.clone());
+        Arc::get_mut(&mut state).unwrap().screen_probe = Arc::new(move |_, _| {
+            let n = probe_reads.fetch_add(1, Ordering::SeqCst) + 1;
+            if n >= 3 {
+                probe_lost.store(true, Ordering::SeqCst);
+            }
+            if probe_lost.load(Ordering::SeqCst) {
+                return None;
+            }
+            Some(vec![
+                "Would you like to proceed?".into(),
+                "❯ 1. Yes".into(),
+                "  2. No".into(),
+                "Esc to cancel".into(),
+            ])
+        });
+        persist_named_device(&state, "mm", "测试设备");
+        let app = router(state.clone());
+        let token = approval_dialog_token(&app, "sess_approval_lost_under_lock").await;
+        let response = app
+            .oneshot(req(
+                "POST",
+                "/m/api/v1/session-approve",
+                Some("mam_device=mm"),
+                Some(
+                    &serde_json::json!({
+                        "sessionId": "sess_approval_lost_under_lock", "optionId": "dialog:1", "dialogToken": token
+                    })
+                    .to_string(),
+                ),
+            ))
+            .await
+            .unwrap();
+        let status = response.status();
+        let body = body_string(response).await;
+        assert!(
+            reads.load(Ordering::SeqCst) >= 3 && lost.load(Ordering::SeqCst),
+            "锁内必须发生读屏丢失：{body}"
+        );
+        assert!(
+            (status == 409 && body.contains("\"held\""))
+                || (status == 200 && body.contains("\"failed\"")),
+            "屏读丢失须拒绝：{body}"
+        );
+        assert!(
+            fake.recorded().is_empty() && fake.recorded_keys().is_empty(),
+            "屏读丢失不得写入：{body}"
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn kimi_29_unchanged_arrow_focus_never_confirms() {
+        let (mut state, fake) = kimi_29_approval_state("sess_kimi29_stuck");
+        Arc::get_mut(&mut state).unwrap().screen_probe =
+            Arc::new(|_, _| Some(kimi_29_approval_screen(1, "touch example.txt")));
+        let app = router(state.clone());
+        let token = approval_dialog_token(&app, "sess_kimi29_stuck").await;
+        let request_body = serde_json::json!({"sessionId": "sess_kimi29_stuck", "optionId": "dialog:2", "dialogToken": token}).to_string();
+        let response = app
+            .oneshot(req(
+                "POST",
+                "/m/api/v1/session-approve",
+                Some("mam_device=mm"),
+                Some(&request_body),
+            ))
+            .await
+            .unwrap();
+        let body = body_string(response).await;
+        assert_eq!(
+            fake.recorded_keys(),
+            vec![(2910, "down".into())],
+            "焦点未变化不得 Enter 或重试方向键：{body}"
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn approval_final_locked_screen_drift_sends_no_keys() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        struct LockedDrift {
+            checks: AtomicUsize,
+            writes: AtomicUsize,
+        }
+        impl crate::inject::engine::Injector for LockedDrift {
+            fn locate_and_inject(&self, _: u32, _: &str) -> Result<(), String> {
+                unreachable!()
+            }
+            fn locate_and_send_key_inner(&self, _: u32, _: &str) -> Result<(), String> {
+                self.writes.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            }
+            fn locate_and_send_key_bound_deadline_checked(
+                &self,
+                _: u32,
+                _: &str,
+                _: &crate::inject::families::FamilySpec,
+                _: Option<std::time::Instant>,
+                _: Option<&crate::inject::macos_console::ScreenReadTarget>,
+                verify: Option<&dyn Fn(&[String]) -> Result<(), String>>,
+                pre_write: &dyn Fn() -> Result<(), String>,
+            ) -> Result<(), String> {
+                self.checks.fetch_add(1, Ordering::SeqCst);
+                let changed = vec![
+                    "Would you like to proceed?".into(),
+                    "  1. Yes".into(),
+                    "❯ 2. No".into(),
+                    "Esc to cancel".into(),
+                ];
+                verify.expect("必须传入焦点后核验回调")(&changed)?;
+                pre_write()?;
+                self.writes.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            }
+        }
+        let fake = Arc::new(LockedDrift {
+            checks: AtomicUsize::new(0),
+            writes: AtomicUsize::new(0),
+        });
+        let mut state = approve_state(fake.clone(), Some(APPROVE_HIT_MSG));
+        Arc::get_mut(&mut state).unwrap().screen_probe = Arc::new(|_, _| {
+            Some(vec![
+                "Would you like to proceed?".into(),
+                "❯ 1. Yes".into(),
+                "  2. No".into(),
+                "Esc to cancel".into(),
+            ])
+        });
+        persist_named_device(&state, "mm", "测试设备");
+        let app = router(state);
+        let token = approval_dialog_token(&app, "sess_a").await;
+        let body =
+            serde_json::json!({"sessionId":"sess_a", "optionId":"dialog:1", "dialogToken":token})
+                .to_string();
+        let response = app
+            .oneshot(req(
+                "POST",
+                "/m/api/v1/session-approve",
+                Some("mam_device=mm"),
+                Some(&body),
+            ))
+            .await
+            .unwrap();
+        let body = body_string(response).await;
+        assert_eq!(
+            fake.checks.load(Ordering::SeqCst),
+            1,
+            "必须到达最终发键前回调: {body}"
+        );
+        assert_eq!(
+            fake.writes.load(Ordering::SeqCst),
+            0,
+            "焦点后漂移不得发键: {body}"
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn task10_approval_changed_dialog_under_lock_sends_no_keys() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let fake = FakeInjector::ok();
+        let mut state = approve_state(fake.clone(), Some(APPROVE_HIT_MSG));
+        let reads = Arc::new(AtomicUsize::new(0));
+        let changed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let probe_reads = reads.clone();
+        let probe_changed = changed.clone();
+        Arc::get_mut(&mut state).unwrap().screen_probe = Arc::new(move |_, _| {
+            let n = probe_reads.fetch_add(1, Ordering::SeqCst) + 1;
+            // **时序收紧（T16）**：第 1 次读 = GET 签发 token；第 2 次 = POST
+            // 初检（仍读到 A，允许通过）；**第 3 次起**才切 B/C——即漂移只发生在
+            // 投递锁内的后续读屏，证明「初检通过后持锁切屏」也被拦住。
+            if n >= 3 {
+                probe_changed.store(true, Ordering::SeqCst);
+            }
+            Some(if probe_changed.load(Ordering::SeqCst) {
+                vec![
+                    "Would you like to run the following command?".into(),
+                    "❯ 1. Allow".into(),
+                    "  2. Deny".into(),
+                    "Esc to cancel".into(),
+                ]
+            } else {
+                vec![
+                    "Would you like to proceed?".into(),
+                    "❯ 1. Yes".into(),
+                    "  2. No".into(),
+                    "Esc to cancel".into(),
+                ]
+            })
+        });
+        persist_named_device(&state, "mm", "测试设备");
+        let app = router(state.clone());
+        // token 期读 #1（A）
+        let token = approval_dialog_token(&app, "sess_a").await;
+        let request_body = serde_json::json!({"sessionId": "sess_a", "optionId": "dialog:2", "dialogToken": token}).to_string();
+        let response = app
+            .oneshot(req(
+                "POST",
+                "/m/api/v1/session-approve",
+                Some("mam_device=mm"),
+                Some(&request_body),
+            ))
+            .await
+            .unwrap();
+        let status = response.status();
+        let body = body_string(response).await;
+        let json: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert!(
+            reads.load(Ordering::SeqCst) >= 3,
+            "GET + POST 初检 + 锁内读均须发生（漂移发生在第 3 次读即锁内）：{body}"
+        );
+        assert!(
+            changed.load(Ordering::SeqCst),
+            "第二次读屏必须持有会话锁：{body}"
+        );
+        assert!(
+            (status == 409 && json["status"] == "held")
+                || (status == 200 && json["status"] == "failed"),
+            "对话框变化须返回拒绝：{body}"
+        );
+        assert!(
+            json["error"]
+                .as_str()
+                .is_some_and(|error| !error.is_empty()),
+            "拒绝须说明原因：{body}"
+        );
+        assert!(
+            fake.recorded().is_empty() && fake.recorded_keys().is_empty(),
+            "对话框变化时不得写入"
+        );
+        let audits = state
+            .store
+            .with(|c| crate::database::dao::write_audit::recent_conn(c, 10));
+        assert!(audits.is_empty(), "未投递不得写审计：{audits:?}");
+    }
+
+    #[cfg(target_os = "macos")]
+    struct CancelApprovalInjector {
+        entered: std::sync::Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
+        release: std::sync::Mutex<std::sync::mpsc::Receiver<()>>,
+        keys: std::sync::Mutex<Vec<String>>,
+    }
+
+    #[cfg(target_os = "macos")]
+    impl crate::inject::engine::Injector for CancelApprovalInjector {
+        fn name(&self) -> &'static str {
+            "cancel-approval-fake"
+        }
+
+        fn locate_and_inject(&self, _: u32, _: &str) -> Result<(), String> {
+            Err("unexpected text injection".into())
+        }
+
+        fn locate_and_send_key_inner(&self, _: u32, _: &str) -> Result<(), String> {
+            Err("unexpected key injection path".into())
+        }
+
+        fn locate_and_send_key_spec_deadline(
+            &self,
+            _: u32,
+            key: &str,
+            _: &crate::inject::families::FamilySpec,
+            _: Option<std::time::Instant>,
+        ) -> Result<(), String> {
+            self.entered
+                .lock()
+                .unwrap()
+                .take()
+                .unwrap()
+                .send(())
+                .unwrap();
+            self.release
+                .lock()
+                .unwrap()
+                .recv_timeout(std::time::Duration::from_secs(10))
+                .map_err(|_| "test release timed out".to_string())?;
+            self.keys.lock().unwrap().push(key.to_string());
+            Ok(())
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    fn isolated_approval_state(
+        injector: Arc<dyn crate::inject::engine::Injector>,
+        sid: &'static str,
+    ) -> Arc<RemoteState> {
+        let mut state = approve_state(injector, Some(APPROVE_HIT_MSG));
+        let state_mut = Arc::get_mut(&mut state).unwrap();
+        let mut session = inj_sess(
+            sid,
+            crate::session::AgentType::Claude,
+            11,
+            crate::session::SessionStatus::Waiting,
+        );
+        session.last_message = Some(APPROVE_HIT_MSG.to_string());
+        let sessions = vec![session];
+        let fresh_sessions = sessions.clone();
+        state_mut.session_source = Box::new(move || crate::session::SessionsResponse {
+            sessions: sessions.clone(),
+            total_count: 1,
+            waiting_count: 1,
+        });
+        state_mut.fresh_session_snapshot = Box::new(move |_| {
+            crate::adapter::scan_bus::FreshSnapshot::from(crate::session::SessionsResponse {
+                sessions: fresh_sessions.clone(),
+                total_count: 1,
+                waiting_count: 1,
+            })
+        });
+        state
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn macos_approval_cancelled_during_delivery_still_audits_sent_key() {
+        const SID: &str = "test_cancel_approval_audit_isolated";
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let fake = Arc::new(CancelApprovalInjector {
+            entered: std::sync::Mutex::new(Some(entered_tx)),
+            release: std::sync::Mutex::new(release_rx),
+            keys: std::sync::Mutex::new(Vec::new()),
+        });
+        let mut state = isolated_approval_state(fake.clone(), SID);
+        let screen_fake = fake.clone();
+        Arc::get_mut(&mut state).unwrap().screen_probe = Arc::new(move |_, _| {
+            Some(if screen_fake.keys.lock().unwrap().is_empty() {
+                vec![
+                    "Would you like to proceed?".into(),
+                    "❯ 1. Yes".into(),
+                    "  2. No".into(),
+                    "Esc to cancel".into(),
+                ]
+            } else {
+                vec!["Command finished".into()]
+            })
+        });
+        persist_named_device(&state, "mm", "测试设备");
+        let app = router(state.clone());
+        let token = approval_dialog_token(&app, SID).await;
+        let body =
+            serde_json::json!({"sessionId": SID, "optionId": "dialog:1", "dialogToken": token})
+                .to_string();
+        let task = tokio::spawn(app.oneshot(req(
+            "POST",
+            "/m/api/v1/session-approve",
+            Some("mam_device=mm"),
+            Some(&body),
+        )));
+        tokio::time::timeout(std::time::Duration::from_secs(5), entered_rx)
+            .await
+            .unwrap()
+            .unwrap();
+        task.abort();
+        assert!(task.await.unwrap_err().is_cancelled());
+        release_tx.send(()).unwrap();
+        let _guard = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                if let Some(guard) = crate::inject::queue::try_acquire_inflight(SID) {
+                    break guard;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("投递任务未释放会话锁");
+        assert_eq!(*fake.keys.lock().unwrap(), vec!["enter"]);
+        let audits = state
+            .store
+            .with(|c| crate::database::dao::write_audit::recent_conn(c, 10));
+        assert_eq!(
+            audits.len(),
+            1,
+            "已投递的取消请求须恰好记一条审计：{audits:?}"
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn macos_approval_busy_sends_no_key_and_writes_no_audit() {
+        const SID: &str = "test_busy_approval_audit_isolated";
+        let fake = FakeInjector::ok();
+        let mut state = isolated_approval_state(fake.clone(), SID);
+        Arc::get_mut(&mut state).unwrap().screen_probe = Arc::new(|_, _| {
+            Some(vec![
+                "Would you like to proceed?".into(),
+                "❯ 1. Yes".into(),
+                "  2. No".into(),
+                "Esc to cancel".into(),
+            ])
+        });
+        persist_named_device(&state, "mm", "测试设备");
+        let app = router(state.clone());
+        let token = approval_dialog_token(&app, SID).await;
+        let _busy = crate::inject::queue::try_acquire_inflight(SID).unwrap();
+        let body =
+            serde_json::json!({"sessionId": SID, "optionId": "dialog:1", "dialogToken": token})
+                .to_string();
+        let response = app
+            .oneshot(req(
+                "POST",
+                "/m/api/v1/session-approve",
+                Some("mam_device=mm"),
+                Some(&body),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 409, "忙让位必须结构化拒绝");
+        assert!(body_string(response).await.contains("busy"));
+        assert!(fake.recorded_keys().is_empty() && fake.recorded_key_specs().is_empty());
+        let audits = state
+            .store
+            .with(|c| crate::database::dao::write_audit::recent_conn(c, 10));
+        assert!(audits.is_empty(), "忙让位无投递时不得写审计：{audits:?}");
+    }
+
+    #[cfg(target_os = "macos")]
+    struct ApprovalDeadlineInjector {
+        keys: std::sync::Mutex<Vec<(String, Option<std::time::Instant>)>>,
+        timeout_first: bool,
+    }
+
+    #[cfg(target_os = "macos")]
+    impl crate::inject::engine::Injector for ApprovalDeadlineInjector {
+        fn name(&self) -> &'static str {
+            "approval-deadline-fake"
+        }
+
+        fn locate_and_inject(&self, _: u32, _: &str) -> Result<(), String> {
+            Err("unexpected text injection".into())
+        }
+
+        fn locate_and_send_key_inner(&self, _: u32, key: &str) -> Result<(), String> {
+            self.keys.lock().unwrap().push((key.into(), None));
+            if self.timeout_first {
+                Err("deadline_exceeded".into())
+            } else {
+                Ok(())
+            }
+        }
+
+        fn locate_and_send_key_spec_deadline(
+            &self,
+            _: u32,
+            key: &str,
+            _: &crate::inject::families::FamilySpec,
+            deadline: Option<std::time::Instant>,
+        ) -> Result<(), String> {
+            self.keys.lock().unwrap().push((key.into(), deadline));
+            if self.timeout_first {
+                Err("deadline_exceeded".into())
+            } else {
+                Ok(())
+            }
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    async fn exercise_approval_deadline(session_id: &str, timeout_first: bool) {
+        let fake = Arc::new(ApprovalDeadlineInjector {
+            keys: std::sync::Mutex::new(Vec::new()),
+            timeout_first,
+        });
+        let mut state = approve_state(fake.clone(), Some(APPROVE_HIT_MSG));
+        let screen_fake = fake.clone();
+        Arc::get_mut(&mut state).unwrap().screen_probe = Arc::new(move |_, _| {
+            let count = screen_fake.keys.lock().unwrap().len();
+            Some(match count {
+                0 => vec![
+                    "Would you like to proceed?".into(),
+                    "❯ 1. Yes".into(),
+                    "  2. No".into(),
+                    "Esc to cancel".into(),
+                ],
+                1 => vec![
+                    "Would you like to proceed?".into(),
+                    "  1. Yes".into(),
+                    "❯ 2. No".into(),
+                    "Esc to cancel".into(),
+                ],
+                _ => vec!["Command finished".into()],
+            })
+        });
+        persist_named_device(&state, "mm", "测试设备");
+        if timeout_first && session_id == "sess_e" {
+            state.store.with(|conn| {
+                crate::database::dao::approval_wait::mark(
+                    conn,
+                    "claude",
+                    "sess_e",
+                    1_000,
+                    "测试标记",
+                )
+            });
+        }
+        let app = router(state);
+        let token = approval_dialog_token(&app, session_id).await;
+        let body = serde_json::json!({"sessionId": session_id, "optionId": "dialog:2", "dialogToken": token}).to_string();
+        let started = std::time::Instant::now();
+        let response = app
+            .oneshot(req(
+                "POST",
+                "/m/api/v1/session-approve",
+                Some("mam_device=mm"),
+                Some(&body),
+            ))
+            .await
+            .unwrap();
+        let response_body = body_string(response).await;
+        let keys = fake.keys.lock().unwrap();
+        assert_eq!(
+            keys.len(),
+            if timeout_first { 1 } else { 2 },
+            "{response_body}: {keys:?}"
+        );
+        let deadline = keys[0].1.expect("审批按键必须携带截止时间");
+        assert!(
+            deadline > started && deadline <= started + std::time::Duration::from_secs(180),
+            "截止时间必须有界"
+        );
+        assert!(
+            keys.iter().all(|(_, value)| *value == Some(deadline)),
+            "所有按键必须使用同一截止时间: {keys:?}"
+        );
+        if !timeout_first {
+            assert_eq!(keys[0].0, "down");
+            assert_eq!(keys[1].0, "enter");
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn macos_approval_navigation_shares_bounded_deadline() {
+        exercise_approval_deadline("sess_h", false).await;
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn macos_approval_timeout_stops_before_next_key() {
+        exercise_approval_deadline("sess_e", true).await;
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn task10_approval_same_options_different_operation_is_refused_under_lock() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let fake = FakeInjector::ok();
+        let mut state = approve_state(fake.clone(), Some(APPROVE_HIT_MSG));
+        let reads = Arc::new(AtomicUsize::new(0));
+        let changed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let probe_reads = reads.clone();
+        let probe_changed = changed.clone();
+        Arc::get_mut(&mut state).unwrap().screen_probe = Arc::new(move |_, _| {
+            probe_reads.fetch_add(1, Ordering::SeqCst);
+            let title = if probe_changed.load(Ordering::SeqCst) {
+                "Would you like to make the following edits to config.toml?"
+            } else {
+                "Would you like to run the following command: npm test?"
+            };
+            Some(vec![
+                title.into(),
+                "❯ 1. Yes".into(),
+                "  2. No".into(),
+                "Esc to cancel".into(),
+            ])
+        });
+        persist_named_device(&state, "mm", "测试设备");
+        let app = router(state.clone());
+        state.store.with(|conn| {
+            crate::database::dao::approval_wait::mark(
+                conn,
+                "claude",
+                "sess_approve_macos_round1",
+                1_000,
+                "测试标记",
+            )
+        });
+        let token = approval_dialog_token(&app, "sess_approve_macos_round1").await;
+        changed.store(true, Ordering::SeqCst);
+        let request_body = serde_json::json!({"sessionId": "sess_approve_macos_round1", "optionId": "dialog:2", "dialogToken": token}).to_string();
+        let response = app
+            .oneshot(req(
+                "POST",
+                "/m/api/v1/session-approve",
+                Some("mam_device=mm"),
+                Some(&request_body),
+            ))
+            .await
+            .unwrap();
+        let status = response.status();
+        let body = body_string(response).await;
+        let json: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert!(
+            reads.load(Ordering::SeqCst) >= 2,
+            "必须对两个活动审批框分别屏读：{body}"
+        );
+        assert!(
+            changed.load(Ordering::SeqCst),
+            "变化后的框必须被重新读取：{body}"
+        );
+        assert!(
+            (status == 409 && json["status"] == "held")
+                || (status == 200 && json["status"] == "failed"),
+            "操作上下文变化必须拒绝：{body}"
+        );
+        assert!(
+            json["error"]
+                .as_str()
+                .is_some_and(|error| !error.is_empty()),
+            "拒绝须说明原因：{body}"
+        );
+        assert!(
+            fake.recorded().is_empty() && fake.recorded_keys().is_empty(),
+            "上下文变化不得发送文本或按键：{body}"
+        );
+        let audits = state
+            .store
+            .with(|c| crate::database::dao::write_audit::recent_conn(c, 10));
+        assert!(audits.is_empty(), "零投递不得写审计：{audits:?}");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn task10_approval_screen_unavailable_under_lock_sends_nothing() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let fake = FakeInjector::ok();
+        let mut state = approve_state(fake.clone(), Some(APPROVE_HIT_MSG));
+        let reads = Arc::new(AtomicUsize::new(0));
+        let probe_reads = reads.clone();
+        let lost = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let probe_lost = lost.clone();
+        Arc::get_mut(&mut state).unwrap().screen_probe = Arc::new(move |_, _| {
+            probe_reads.fetch_add(1, Ordering::SeqCst);
+            if probe_lost.load(Ordering::SeqCst) {
+                None
+            } else {
+                Some(vec![
+                    "Would you like to proceed?".into(),
+                    "❯ 1. Yes".into(),
+                    "  2. No".into(),
+                    "Esc to cancel".into(),
+                ])
+            }
+        });
+        persist_named_device(&state, "mm", "测试设备");
+        let app = router(state.clone());
+        state.store.with(|conn| {
+            crate::database::dao::approval_wait::mark(conn, "claude", "sess_j", 1_000, "测试标记")
+        });
+        let token = approval_dialog_token(&app, "sess_j").await;
+        lost.store(true, Ordering::SeqCst);
+        let request_body = serde_json::json!({"sessionId": "sess_j", "optionId": "dialog:2", "dialogToken": token}).to_string();
+        let response = app
+            .oneshot(req(
+                "POST",
+                "/m/api/v1/session-approve",
+                Some("mam_device=mm"),
+                Some(&request_body),
+            ))
+            .await
+            .unwrap();
+        let status = response.status();
+        let body = body_string(response).await;
+        assert!(
+            reads.load(Ordering::SeqCst) >= 2,
+            "须在锁内首键前重新屏读：{body}"
+        );
+        assert!(
+            lost.load(Ordering::SeqCst),
+            "屏读丢失必须发生在锁内复查：{body}"
+        );
+        assert_eq!(status, 409, "屏读丢失须拒绝：{body}");
+        let json: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(
+            json["error"], "screen_unavailable",
+            "屏读丢失须返回结构化零写原因：{body}"
+        );
+        assert!(
+            fake.recorded().is_empty() && fake.recorded_keys().is_empty(),
+            "屏读丢失不得写入：{body}"
+        );
+        let audits = state
+            .store
+            .with(|c| crate::database::dao::write_audit::recent_conn(c, 10));
+        assert!(audits.is_empty(), "未投递不得写审计：{audits:?}");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn task10_approval_unchanged_focus_after_direction_does_not_enter() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let fake = FakeInjector::ok();
+        let mut state = approve_state_with_dialog(
+            fake.clone(),
+            Some(APPROVE_HIT_MSG),
+            std::sync::Arc::new(|_, _| None),
+            Some(vec![plan_msg(1, "# 计划")]),
+        );
+        let reads = Arc::new(AtomicUsize::new(0));
+        let reads_after_down = Arc::new(AtomicUsize::new(0));
+        let probe_reads = reads.clone();
+        let probe_after_down = reads_after_down.clone();
+        let probe_fake = fake.clone();
+        Arc::get_mut(&mut state).unwrap().screen_probe = Arc::new(move |_, _| {
+            probe_reads.fetch_add(1, Ordering::SeqCst);
+            if probe_fake
+                .recorded_keys()
+                .iter()
+                .any(|(_, key)| key == "down")
+            {
+                probe_after_down.fetch_add(1, Ordering::SeqCst);
+            }
+            Some(vec![
+                "Would you like to proceed?".into(),
+                "❯ 1. Yes, and use auto mode".into(),
+                "  2. Yes, manually approve edits".into(),
+                "  3. Tell Claude what to change".into(),
+                "Esc to cancel".into(),
+            ])
+        });
+        persist_named_device(&state, "mm", "测试设备");
+        let app = router(state.clone());
+        let token = approval_dialog_token(&app, "sess_h").await;
+        let request_body = serde_json::json!({"sessionId": "sess_h", "optionId": "dialog:2", "dialogToken": token}).to_string();
+        let response = app
+            .oneshot(req(
+                "POST",
+                "/m/api/v1/session-approve",
+                Some("mam_device=mm"),
+                Some(&request_body),
+            ))
+            .await
+            .unwrap();
+        let status = response.status();
+        let body = body_string(response).await;
+        let json: serde_json::Value = serde_json::from_str(&body).unwrap();
+        let keys = fake.recorded_keys();
+        assert_eq!(
+            keys,
+            vec![(18, "down".to_string())],
+            "必须仅向目标进程发送一次方向键：{body}"
+        );
+        assert!(
+            reads.load(Ordering::SeqCst) >= 3,
+            "须在锁前、锁内及方向键后屏读：{body}"
+        );
+        assert!(
+            reads_after_down.load(Ordering::SeqCst) >= 1,
+            "方向键后必须轮询焦点：{body}"
+        );
+        assert!(
+            (status == 409 && json["status"] == "held")
+                || (status == 200 && json["status"] == "failed"),
+            "焦点未变化须返回失败：{body}"
+        );
+        assert!(
+            json["error"]
+                .as_str()
+                .is_some_and(|error| !error.is_empty()),
+            "失败须说明原因：{body}"
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn task10_approval_navigation_confirms_focus_then_returns_to_input() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let fake = FakeInjector::ok();
+        let mut state = approve_state_with_dialog(
+            fake.clone(),
+            Some(APPROVE_HIT_MSG),
+            std::sync::Arc::new(|_, _| None),
+            Some(vec![plan_msg(1, "# 计划")]),
+        );
+        let focused_reads = Arc::new(AtomicUsize::new(0));
+        let input_reads = Arc::new(AtomicUsize::new(0));
+        let probe_focused = focused_reads.clone();
+        let probe_input = input_reads.clone();
+        let probe_fake = fake.clone();
+        Arc::get_mut(&mut state).unwrap().screen_probe = Arc::new(move |_, _| {
+            let keys = probe_fake.recorded_keys();
+            if keys.iter().any(|(_, key)| key == "enter") {
+                probe_input.fetch_add(1, Ordering::SeqCst);
+                Some(vec!["❯".into()])
+            } else {
+                let focused = keys.iter().any(|(_, key)| key == "down");
+                if focused {
+                    probe_focused.fetch_add(1, Ordering::SeqCst);
+                }
+                Some(vec![
+                    "Would you like to proceed?".into(),
+                    if focused {
+                        "  1. Yes, and use auto mode"
+                    } else {
+                        "❯ 1. Yes, and use auto mode"
+                    }
+                    .into(),
+                    if focused {
+                        "❯ 2. Yes, manually approve edits"
+                    } else {
+                        "  2. Yes, manually approve edits"
+                    }
+                    .into(),
+                    "  3. Tell Claude what to change".into(),
+                    "Esc to cancel".into(),
+                ])
+            }
+        });
+        persist_named_device(&state, "mm", "测试设备");
+        let app = router(state.clone());
+        state.store.with(|conn| {
+            crate::database::dao::approval_wait::mark(conn, "claude", "sess_e", 1_000, "测试标记")
+        });
+        let token = approval_dialog_token(&app, "sess_e").await;
+        let request_body = serde_json::json!({"sessionId": "sess_e", "optionId": "dialog:2", "dialogToken": token}).to_string();
+        let response = app
+            .oneshot(req(
+                "POST",
+                "/m/api/v1/session-approve",
+                Some("mam_device=mm"),
+                Some(&request_body),
+            ))
+            .await
+            .unwrap();
+        let status = response.status();
+        let body = body_string(response).await;
+        assert_eq!(
+            fake.recorded_keys(),
+            vec![(15, "down".to_string()), (15, "enter".to_string())],
+            "必须先移动焦点再确认：{body}"
+        );
+        assert!(fake.recorded().is_empty(), "审批不应发送文本：{body}");
+        assert!(
+            focused_reads.load(Ordering::SeqCst) > 0,
+            "Enter 前必须读到目标焦点：{body}"
+        );
+        assert!(
+            input_reads.load(Ordering::SeqCst) > 0,
+            "确认后必须读到输入区：{body}"
+        );
+        assert_eq!(status, 200, "成功回执：{body}");
+        let json: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(json["status"], "key_sent", "成功回执：{body}");
+        let audits = state
+            .store
+            .with(|c| crate::database::dao::write_audit::recent_conn(c, 10));
+        assert_eq!(audits.len(), 1, "只记录一次成功投递：{audits:?}");
+        assert_eq!(audits[0].action, "approve");
+        assert_eq!(audits[0].result, "ok");
+        assert_eq!(audits[0].channel, "fake");
+        assert_eq!(audits[0].session_id, "sess_e");
+    }
+
+    /// **Important 9（服务端收口）**：macOS 审批写端点必须在**任何键之前**识别
+    /// 「被请求的编号是计划批准框的反馈项（FEEDBACK_OPTION）」并拒绝——旧页面
+    /// （不认识 `planFeedbackSupported`）仍会携有效 dialogToken 请求 `dialog:3`；
+    /// 若放行，会先发导航/确认键**退出审批框**，随后 /session-plan-feedback 才报
+    /// `terminal_input_required`。本用例走真实路由 + 真实挂载 + FakeInjector：
+    /// 409 held `terminal_input_required`、零键、零审计。会话 id 独占
+    /// （投递类用例守卫 id 立规）。
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn macos_approve_feedback_option_rejected_before_any_key() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let sid = "sess_macos_feedback_gate";
+        // 与 inject::dialog 的 Claude 真机计划审批屏夹具同源（含反馈锚行）。
+        let screen = vec![
+            " Claude has written up a plan and is ready to execute. Would you like to proceed?"
+                .to_string(),
+            String::new(),
+            " ❯ 1. Yes, and use auto mode".to_string(),
+            "   2. Yes, manually approve edits".to_string(),
+            "   3. Tell Claude what to change".to_string(),
+            "      shift+tab to approve with this feedback".to_string(),
+        ];
+        let (mut state, fake, _) =
+            single_tool_scripted_state(crate::session::AgentType::Claude, sid, 2931, vec![screen]);
+        Arc::get_mut(&mut state).unwrap().message_source = Box::new(|_, _, _| {
+            Ok(crate::remote::content::MessagesPage {
+                older_before: None,
+                dsh_model_summary: None,
+                messages: vec![plan_msg(1, "# 计划：创建 a.txt")],
+                truncated: false,
+                cwd: None,
+            })
+        });
+        persist_named_device(&state, "mm", "测试设备");
+        // 锁内实时屏读计数（反馈项判定依赖它；也为「未出键」留第二道证据）。
+        let reads = Arc::new(AtomicUsize::new(0));
+        let reads_probe = reads.clone();
+        let inner_probe = state.screen_probe.clone();
+        Arc::get_mut(&mut state).unwrap().screen_probe = Arc::new(move |sid_arg, pid| {
+            reads_probe.fetch_add(1, Ordering::SeqCst);
+            (inner_probe)(sid_arg, pid)
+        });
+        let app = router(state.clone());
+        let token = approval_dialog_token(&app, sid).await;
+        let request_body =
+            serde_json::json!({"sessionId": sid, "optionId": "dialog:3", "dialogToken": token})
+                .to_string();
+        let response = app
+            .oneshot(req(
+                "POST",
+                "/m/api/v1/session-approve",
+                Some("mam_device=mm"),
+                Some(&request_body),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 409, "反馈项必须在出键前拒绝");
+        let value: serde_json::Value = serde_json::from_str(&body_string(response).await).unwrap();
+        assert_eq!(value["status"], "held");
+        assert_eq!(value["error"], "terminal_input_required");
+        assert!(
+            fake.recorded_keys().is_empty() && fake.recorded().is_empty(),
+            "拒绝必须零投递（不得先退出审批框）"
+        );
+        assert!(reads.load(Ordering::SeqCst) > 0, "须先做锁内实时屏读");
+        let audits = state
+            .store
+            .with(|c| crate::database::dao::write_audit::recent_conn(c, 10));
+        assert!(audits.is_empty(), "零投递不得写审计：{audits:?}");
+    }
+
+    /// **Important 9 反向锁（普通选项不回归）**：同一计划批准框的非反馈项
+    /// （`dialog:2`）照常走导航→确认，回执 key_sent 且只发 `down`+`enter`。
+    /// 屏读缝随按键推屏（焦点/输入区），与 task10 导航用例同骨架；会话 id 独占。
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn macos_approve_normal_option_still_sends_keys() {
+        let sid = "sess_macos_normal_option";
+        let (mut state, fake, _) =
+            single_tool_scripted_state(crate::session::AgentType::Claude, sid, 2932, vec![]);
+        Arc::get_mut(&mut state).unwrap().message_source = Box::new(|_, _, _| {
+            Ok(crate::remote::content::MessagesPage {
+                older_before: None,
+                dsh_model_summary: None,
+                messages: vec![plan_msg(1, "# 计划：创建 a.txt")],
+                truncated: false,
+                cwd: None,
+            })
+        });
+        let probe_fake = fake.clone();
+        Arc::get_mut(&mut state).unwrap().screen_probe = std::sync::Arc::new(move |_, _| {
+            let keys = probe_fake.recorded_keys();
+            if keys.iter().any(|(_, key)| key == "enter") {
+                return Some(vec!["❯".into()]);
+            }
+            let focus_moved = keys.iter().any(|(_, key)| key == "down");
+            Some(vec![
+                " Claude has written up a plan and is ready to execute. Would you like to proceed?"
+                    .into(),
+                String::new(),
+                if focus_moved {
+                    "   1. Yes, and use auto mode"
+                } else {
+                    " ❯ 1. Yes, and use auto mode"
+                }
+                .into(),
+                if focus_moved {
+                    " ❯ 2. Yes, manually approve edits"
+                } else {
+                    "   2. Yes, manually approve edits"
+                }
+                .into(),
+                "   3. Tell Claude what to change".into(),
+                "      shift+tab to approve with this feedback".into(),
+            ])
+        });
+        persist_named_device(&state, "mm", "测试设备");
+        let app = router(state.clone());
+        let token = approval_dialog_token(&app, sid).await;
+        let request_body =
+            serde_json::json!({"sessionId": sid, "optionId": "dialog:2", "dialogToken": token})
+                .to_string();
+        let response = app
+            .oneshot(req(
+                "POST",
+                "/m/api/v1/session-approve",
+                Some("mam_device=mm"),
+                Some(&request_body),
+            ))
+            .await
+            .unwrap();
+        let status = response.status();
+        let body = body_string(response).await;
+        assert_eq!(
+            fake.recorded_keys(),
+            vec![(2932, "down".to_string()), (2932, "enter".to_string())],
+            "普通选项必须照常导航并确认：{body}"
+        );
+        assert_eq!(status, 200, "普通选项不得回归为拒绝：{body}");
+        let value: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(value["status"], "key_sent", "{body}");
+        let audits = state
+            .store
+            .with(|c| crate::database::dao::write_audit::recent_conn(c, 10));
+        assert_eq!(audits.len(), 1, "成功投递须留一条审计：{audits:?}");
+        assert_eq!(audits[0].action, "approve");
+        assert_eq!(audits[0].result, "ok");
+    }
+
     /// 审批应答（批准）：sess_h optionId=approve → 200 key_sent + FakeInjector 收到
     /// (pid=18, "1")（**无 [mobile] 前缀**——按键非文本）+ 审计 action=approve result=ok。
     /// 独占会话 sess_h——契约行为不变（按键映射/无前缀/审计）；sess_h 全测试集唯一归
@@ -9695,6 +16530,12 @@ mod tests {
             ))
             .await
             .unwrap();
+        if cfg!(target_os = "macos") {
+            assert_eq!(r.status(), 409, "macOS 审批写必须 Held");
+            assert!(body_string(r).await.contains("\"status\":\"held\""));
+            assert!(fake.recorded_keys().is_empty());
+            return;
+        }
         assert_eq!(r.status(), 200);
         assert_eq!(
             r.headers()
@@ -9742,6 +16583,12 @@ mod tests {
             ))
             .await
             .unwrap();
+        if cfg!(target_os = "macos") {
+            assert_eq!(r.status(), 409, "macOS 审批写必须 Held");
+            assert!(body_string(r).await.contains("\"status\":\"held\""));
+            assert!(fake.recorded_keys().is_empty());
+            return;
+        }
         assert_eq!(r.status(), 200);
         let body = body_string(r).await;
         assert!(
@@ -9780,8 +16627,15 @@ mod tests {
             ))
             .await
             .unwrap();
-        assert_eq!(r.status(), 404);
-        assert!(body_string(r).await.contains("no_mapping"));
+        assert_eq!(
+            r.status(),
+            if cfg!(target_os = "macos") { 409 } else { 404 }
+        );
+        assert!(body_string(r).await.contains(if cfg!(target_os = "macos") {
+            "dialog_required"
+        } else {
+            "no_mapping"
+        }));
         // 非 Waiting（sess_t5m Processing）→ 409 not_waiting
         let r = app
             .clone()
@@ -9794,7 +16648,11 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(r.status(), 409);
-        assert!(body_string(r).await.contains("not_waiting"));
+        assert!(body_string(r).await.contains(if cfg!(target_os = "macos") {
+            "dialog_required"
+        } else {
+            "not_waiting"
+        }));
         // 不存在会话 → 404 no_session
         let r = app
             .clone()
@@ -9838,7 +16696,17 @@ mod tests {
     #[tokio::test]
     async fn approve_busy_inflight_returns_failed_without_key() {
         let fake = FakeInjector::ok();
-        let state = approve_state(fake.clone(), Some(APPROVE_HIT_MSG));
+        let mut state = approve_state(fake.clone(), Some(APPROVE_HIT_MSG));
+        if cfg!(target_os = "macos") {
+            Arc::get_mut(&mut state).unwrap().screen_probe = std::sync::Arc::new(|_, _| {
+                Some(vec![
+                    "Would you like to proceed?".into(),
+                    "❯ 1. Yes".into(),
+                    "2. No".into(),
+                    "Esc to cancel".into(),
+                ])
+            });
+        }
         persist_named_device(&state, "mm", "测试设备");
         let app = router(state.clone());
         let _busy = crate::inject::queue::try_acquire_inflight("sess_p").unwrap();
@@ -9848,10 +16716,20 @@ mod tests {
                 "POST",
                 "/m/api/v1/session-approve",
                 Some("mam_device=mm"),
-                Some(r#"{"sessionId":"sess_p","optionId":"approve"}"#),
+                Some(if cfg!(target_os = "macos") {
+                    r#"{"sessionId":"sess_p","optionId":"dialog:1"}"#
+                } else {
+                    r#"{"sessionId":"sess_p","optionId":"approve"}"#
+                }),
             ))
             .await
             .unwrap();
+        if cfg!(target_os = "macos") {
+            assert_eq!(r.status(), 409);
+            assert!(body_string(r).await.contains("\"status\":\"held\""));
+            assert!(fake.recorded_keys().is_empty());
+            return;
+        }
         assert_eq!(r.status(), 200);
         let body = body_string(r).await;
         assert!(
@@ -9880,7 +16758,22 @@ mod tests {
     #[tokio::test]
     async fn approve_passes_family_spec_to_injector() {
         let fake = FakeInjector::ok();
-        let state = approve_state(fake.clone(), Some(APPROVE_HIT_MSG));
+        let mut state = approve_state(fake.clone(), Some(APPROVE_HIT_MSG));
+        if cfg!(target_os = "macos") {
+            let probe_fake = fake.clone();
+            Arc::get_mut(&mut state).unwrap().screen_probe = std::sync::Arc::new(move |_, _| {
+                if probe_fake.recorded_keys().is_empty() {
+                    Some(vec![
+                        "Would you like to proceed?".into(),
+                        "❯ 1. Yes".into(),
+                        "2. No".into(),
+                        "Esc to cancel".into(),
+                    ])
+                } else {
+                    Some(vec![">".into()])
+                }
+            });
+        }
         persist_named_device(&state, "mm", "测试设备");
         let app = router(state.clone());
         let r = app
@@ -9889,10 +16782,20 @@ mod tests {
                 "POST",
                 "/m/api/v1/session-approve",
                 Some("mam_device=mm"),
-                Some(r#"{"sessionId":"sess_q","optionId":"approve"}"#),
+                Some(if cfg!(target_os = "macos") {
+                    r#"{"sessionId":"sess_q","optionId":"dialog:1"}"#
+                } else {
+                    r#"{"sessionId":"sess_q","optionId":"approve"}"#
+                }),
             ))
             .await
             .unwrap();
+        if cfg!(target_os = "macos") {
+            assert_eq!(r.status(), 409);
+            assert!(body_string(r).await.contains("\"status\":\"held\""));
+            assert!(fake.recorded_keys().is_empty());
+            return;
+        }
         assert_eq!(r.status(), 200);
         let body = body_string(r).await;
         assert!(
@@ -9903,14 +16806,17 @@ mod tests {
             fake.recorded_key_specs(),
             vec![(
                 24u32,
-                "y".to_string(),
+                if cfg!(target_os = "macos") { "1" } else { "y" }.to_string(),
                 crate::inject::families::TuiFamily::Crossterm
             )],
             "审批按键必须携带 codex 的 B 族（Crossterm）规格送达注入器"
         );
         assert_eq!(
             fake.recorded_keys(),
-            vec![(24u32, "y".to_string())],
+            vec![(
+                24u32,
+                if cfg!(target_os = "macos") { "1" } else { "y" }.to_string()
+            )],
             "键位经 spec 覆写委托照旧记录（无 [mobile] 前缀）"
         );
         assert!(fake.recorded().is_empty(), "审批走按键通道，不走文本注入");
@@ -9959,6 +16865,7 @@ mod tests {
             tool_name: Some("AskUserQuestion".into()),
             tool_args: Some(args.into()),
             collapsed: true,
+            event_id: None,
             media: Vec::new(),
             blocks: Vec::new(),
         }
@@ -9975,6 +16882,7 @@ mod tests {
             tool_name: None,
             tool_args: None,
             collapsed: true,
+            event_id: None,
             media: Vec::new(),
             blocks: Vec::new(),
         }
@@ -9990,6 +16898,7 @@ mod tests {
             tool_name: None,
             tool_args: None,
             collapsed: false,
+            event_id: None,
             media: Vec::new(),
             blocks: Vec::new(),
         }
@@ -10079,6 +16988,11 @@ mod tests {
             // 串行 3/3 绿）；sess_ad 归还给它的既定主人「仅审批标记——隔离反差用」。
             sess("sess_qadv", 26, crate::session::SessionStatus::Waiting),
             sess("sess_qsub", 27, crate::session::SessionStatus::Waiting),
+            // 守卫 id 立规：Clear 闸门 cancel 用例独占（不与 sess_y 共享证据）。
+            sess("sess_qclear", 28, crate::session::SessionStatus::Waiting),
+            // Clear「首检后发布」写边界用例独占（INFLIGHT 按裸 id 占用）。
+            sess("sess_qclear2", 29, crate::session::SessionStatus::Waiting),
+            sess("sess_qclear3", 30, crate::session::SessionStatus::Waiting),
             {
                 // 最强隔离形态：问题标记 + last_message 恰为审批 marker 命中句——
                 // 证明问题标记压审批卡不依赖 detect 未达
@@ -10152,7 +17066,7 @@ mod tests {
             },
             {
                 let mut s = inj_sess(
-                    "sess_ao",
+                    "sess_ao_oc",
                     crate::session::AgentType::OpenCode,
                     50,
                     crate::session::SessionStatus::Waiting,
@@ -10397,10 +17311,12 @@ mod tests {
                 }
             }),
             board_snapshot_source: None,
-            fresh_session_source: Box::new(move || crate::session::SessionsResponse {
-                sessions: sessions.clone(),
-                total_count: sessions.len(),
-                waiting_count: 0,
+            fresh_session_snapshot: Box::new(move |_| {
+                crate::adapter::scan_bus::FreshSnapshot::from(crate::session::SessionsResponse {
+                    sessions: sessions.clone(),
+                    total_count: sessions.len(),
+                    waiting_count: 0,
+                })
             }),
             store: crate::remote::pairing::DeviceStore::memory(),
             injector,
@@ -10413,11 +17329,26 @@ mod tests {
             // 照常投递；「在场即拒」的用例就地建 state 覆盖为假体（见 mode_switch_* 用例）
             dialog_probe: std::sync::Arc::new(|_, _| None),
             screen_probe,
-            host_source: Box::new(|| serde_json::Value::Null),
+            // 测试夹具默认下发稳定 hostId：C04/R05 之后，确认类端点会拿它
+            // 与请求携带的 `expectedHostId` 比对（缺字段/空串同样 409；测试请求经
+            // `req()` 自动补齐夹具 hostId）。
+            host_source: Box::new(|| {
+                serde_json::json!({
+                    "host": {
+                        "hostId": "test-host-stable",
+                        "name": "test-host",
+                        "platform": "macos",
+                        "version": "0.0.0-test",
+                    }
+                })
+            }),
+            confirm_source: Box::new(|_, _, _| Err("测试桩：未注入严格确认源".to_string())),
             message_source,
             path_source: Box::new(|_, _, _| (Vec::new(), false)),
             archive_source: Box::new(Vec::new),
-            archive_delete: std::sync::Arc::new(|_: Option<&str>| 0usize),
+            archive_delete: std::sync::Arc::new(
+                |_: Option<&crate::database::ArchiveDeleteTarget>| 0usize,
+            ),
             board_hidden_ids: Box::new(Vec::new),
             board_hidden_hide: std::sync::Arc::new(|_| 0usize),
             board_hidden_unhide: std::sync::Arc::new(|_| 0usize),
@@ -10523,6 +17454,2069 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn claude_mark_native_instance_advertises_batch() {
+        let sid = "b4-unproven-get";
+        let fake = FakeInjector::ok();
+        let mut state = question_state(fake.clone());
+        Arc::get_mut(&mut state).unwrap().fresh_session_snapshot = Box::new(move |_| {
+            let session = inj_sess(
+                sid,
+                crate::session::AgentType::Claude,
+                391,
+                crate::session::SessionStatus::Waiting,
+            );
+            crate::adapter::scan_bus::FreshSnapshot::from(crate::session::SessionsResponse {
+                sessions: vec![session],
+                total_count: 1,
+                waiting_count: 1,
+            })
+        });
+        persist_named_device(&state, "mm", "测试设备");
+        // Claude 标记通道的原生实例身份 = question_wait_marks.instance_id（Task 11
+        // 起视为可靠证据，GET 与批量 POST 共用同一入口）。
+        mark_question(&state, "claude", sid, Q_SINGLE_PAYLOAD);
+        let response = router(state)
+            .oneshot(req(
+                "GET",
+                "/m/api/v1/session-question?session_id=b4-unproven-get",
+                Some("mam_device=mm"),
+                None,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 200);
+        let result: serde_json::Value = serde_json::from_str(&body_string(response).await).unwrap();
+        assert_eq!(result["available"], true);
+        assert_eq!(
+            result["batchSupported"], true,
+            "标记实例在场必须宣称批量可用"
+        );
+        // Minor 1：claude 在非 macOS 上批量自由文本可用（Windows 语义 true）。
+        assert_eq!(
+            result["batchFreeTextSupported"],
+            !cfg!(target_os = "macos"),
+            "claude 批量自由文本能力位必须显式下发（macOS false）"
+        );
+        assert!(result["questionnaireAnchor"]
+            .as_str()
+            .is_some_and(|anchor| !anchor.is_empty()));
+        assert!(fake.recorded_keys().is_empty() && fake.recorded().is_empty());
+    }
+
+    #[tokio::test]
+    async fn batch_post_rejects_mismatched_anchor_without_keys() {
+        let sid = "b4-unproven-post";
+        let (mut state, fake, _) = stage_rig(vec![screen_fixtures::multi_option_focus()], false);
+        Arc::get_mut(&mut state).unwrap().fresh_session_snapshot = Box::new(move |_| {
+            let session = inj_sess(
+                sid,
+                crate::session::AgentType::Claude,
+                392,
+                crate::session::SessionStatus::Waiting,
+            );
+            crate::adapter::scan_bus::FreshSnapshot::from(crate::session::SessionsResponse {
+                sessions: vec![session],
+                total_count: 1,
+                waiting_count: 1,
+            })
+        });
+        mark_question(&state, "claude", sid, Q_SINGLE_PAYLOAD);
+        // 模拟旧客户端缓存的 anchor：按旧实现以 DAO 实例 ID 和载荷计算。
+        let anchor = state.store.with(|conn| {
+            let (instance, payload) = crate::database::dao::question_wait::instance_payload_of(conn, "claude", sid).unwrap();
+            let questions = crate::inject::question::parse_questions(&payload).unwrap();
+            let value: Vec<_> = questions.iter().map(|q| serde_json::json!({
+                "header": q.header, "question": q.question, "multiSelect": q.multi_select,
+                "options": q.options.iter().map(|o| serde_json::json!({"label": o.label, "description": o.description})).collect::<Vec<_>>()
+            })).collect();
+            use sha2::Digest;
+            let bytes = serde_json::to_vec(&("claude", sid, instance, value)).unwrap();
+            sha2::Sha256::digest(bytes).iter().map(|b| format!("{b:02x}")).collect::<String>()
+        });
+        let temp = tempfile::tempdir().unwrap();
+        let events_dir = temp.path().to_path_buf();
+        let app = axum::Router::new().route(
+            "/m/api/v1/session-question/submit-batch",
+            axum::routing::post(
+                move |headers: axum::http::HeaderMap,
+                      axum::Json(request): axum::Json<
+                    crate::inject::question::BatchSubmitRequest,
+                >| {
+                    let state = state.clone();
+                    let events_dir = events_dir.clone();
+                    async move {
+                        crate::remote::api::session_question_submit_batch_in(
+                            state, headers, request, events_dir,
+                        )
+                        .await
+                    }
+                },
+            ),
+        );
+        // 客户端持有过期锚点（与锁内现算不一致）→ 零发键拒绝。
+        let stale = format!("{anchor}0");
+        let body = serde_json::json!({"sessionId":sid,"questionId":stale,"questionnaireAnchor":stale,"answers":[{"questionIndex":0,"selectedIndex":0}]}).to_string();
+        let response = app
+            .oneshot(req(
+                "POST",
+                "/m/api/v1/session-question/submit-batch",
+                Some("mam_device=mm"),
+                Some(&body),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 200);
+        let result: serde_json::Value = serde_json::from_str(&body_string(response).await).unwrap();
+        assert!(
+            fake.recorded_keys().is_empty() && fake.recorded().is_empty(),
+            "身份不可证明时必须零发键，实际响应 {result}"
+        );
+        assert_eq!(result["status"], "rejected");
+        assert_eq!(result["reasonCode"], "anchor_mismatch");
+    }
+
+    #[tokio::test]
+    async fn session_question_batch_rejects_previous_same_content_instance() {
+        let fake = FakeInjector::ok();
+        let mut state = question_state(fake.clone());
+        let state_mut = Arc::get_mut(&mut state).unwrap();
+        state_mut.fresh_session_snapshot = Box::new(|_| {
+            let s = inj_sess(
+                "batch-instance-unique",
+                crate::session::AgentType::Claude,
+                351,
+                crate::session::SessionStatus::Waiting,
+            );
+            crate::adapter::scan_bus::FreshSnapshot::from(crate::session::SessionsResponse {
+                sessions: vec![s],
+                total_count: 1,
+                waiting_count: 1,
+            })
+        });
+        persist_named_device(&state, "mm", "测试设备");
+        state.store.with(|c| {
+            crate::database::dao::question_wait::mark(
+                c,
+                "claude",
+                "batch-instance-unique",
+                1,
+                "",
+                Some(Q_SINGLE_PAYLOAD),
+            )
+        });
+        let instance = state.store.with(|c| {
+            crate::database::dao::question_wait::instance_payload_of(
+                c,
+                "claude",
+                "batch-instance-unique",
+            )
+            .map(|(id, _)| id)
+            .unwrap_or_default()
+        });
+        crate::monitor::hooks::seed_generation_proof(
+            "claude",
+            "batch-instance-unique",
+            "mark",
+            &instance,
+        );
+        let app = router(state.clone());
+        let get = || {
+            req(
+                "GET",
+                "/m/api/v1/session-question?session_id=batch-instance-unique",
+                Some("mam_device=mm"),
+                None,
+            )
+        };
+        let before: serde_json::Value =
+            serde_json::from_str(&body_string(app.clone().oneshot(get()).await.unwrap()).await)
+                .unwrap();
+        let anchor = before["questionnaireAnchor"].as_str().unwrap().to_string();
+        state.store.with(|c| {
+            crate::database::dao::question_wait::mark(
+                c,
+                "claude",
+                "batch-instance-unique",
+                2,
+                "",
+                Some(Q_SINGLE_PAYLOAD),
+            )
+        });
+        let refreshed: serde_json::Value =
+            serde_json::from_str(&body_string(app.clone().oneshot(get()).await.unwrap()).await)
+                .unwrap();
+        assert_eq!(refreshed["questionnaireAnchor"], anchor);
+        state.store.with(|c| {
+            crate::database::dao::question_wait::clear(c, "claude", "batch-instance-unique");
+            crate::database::dao::question_wait::mark(
+                c,
+                "claude",
+                "batch-instance-unique",
+                3,
+                "",
+                Some(Q_SINGLE_PAYLOAD),
+            );
+        });
+        let body = serde_json::json!({"sessionId":"batch-instance-unique", "questionId":anchor, "questionnaireAnchor":anchor, "answers":[{"questionIndex":0,"selectedIndex":0}]}).to_string();
+        let response = app
+            .clone()
+            .oneshot(req(
+                "POST",
+                "/m/api/v1/session-question/submit-batch",
+                Some("mam_device=mm"),
+                Some(&body),
+            ))
+            .await
+            .unwrap();
+        let result: serde_json::Value = serde_json::from_str(&body_string(response).await).unwrap();
+        assert_eq!(result["status"], "rejected");
+        assert!(
+            result["reasonCode"] == "anchor_mismatch"
+                || result["reasonCode"] == "generation_unproven"
+        );
+        state.store.with(|c| {
+            crate::database::dao::question_wait::clear(c, "claude", "batch-instance-unique")
+        });
+        let response = app
+            .oneshot(req(
+                "POST",
+                "/m/api/v1/session-question/submit-batch",
+                Some("mam_device=mm"),
+                Some(&body),
+            ))
+            .await
+            .unwrap();
+        let result: serde_json::Value = serde_json::from_str(&body_string(response).await).unwrap();
+        assert_eq!(result["status"], "rejected");
+        assert_eq!(result["reasonCode"], "anchor_unverifiable");
+        state.store.with(|c| {
+            crate::database::dao::question_wait::mark(
+                c,
+                "claude",
+                "batch-instance-unique",
+                4,
+                "",
+                None,
+            )
+        });
+        let response = router(state.clone())
+            .oneshot(req(
+                "POST",
+                "/m/api/v1/session-question/submit-batch",
+                Some("mam_device=mm"),
+                Some(&body),
+            ))
+            .await
+            .unwrap();
+        let result: serde_json::Value = serde_json::from_str(&body_string(response).await).unwrap();
+        assert_eq!(result["status"], "rejected");
+        assert_eq!(result["reasonCode"], "anchor_unverifiable");
+        assert!(fake.recorded_keys().is_empty() && fake.recorded().is_empty());
+    }
+
+    /// B4 收口：Clear+同内容 Mark 落在同一扫描间隔——Clear 由独立 spool 保留、
+    /// 消费端先清行再落 Mark（生成新 instance_id），旧 anchor 在端点锁内被拒且
+    /// **零发键**。模拟主循环的 clear→mark 序列（spool 消费 + DAO，均内存库，
+    /// 零接触真实 ~/.tuvis）——若 Clear 被 Mark 覆盖丢失，instance_id 不变，
+    /// 旧 anchor 会被误验通过并发键，本用例即红。
+    #[tokio::test]
+    async fn session_question_batch_clear_spool_then_same_content_mark_rejects_old_anchor() {
+        let fake = FakeInjector::ok();
+        let mut state = question_state(fake.clone());
+        let state_mut = Arc::get_mut(&mut state).unwrap();
+        state_mut.fresh_session_snapshot = Box::new(|_| {
+            let s = inj_sess(
+                "b4-clear-spool",
+                crate::session::AgentType::Claude,
+                352,
+                crate::session::SessionStatus::Waiting,
+            );
+            crate::adapter::scan_bus::FreshSnapshot::from(crate::session::SessionsResponse {
+                sessions: vec![s],
+                total_count: 1,
+                waiting_count: 1,
+            })
+        });
+        persist_named_device(&state, "mm", "测试设备");
+
+        // ① 旧实例：落 Mark（带同内容载荷），GET 拿旧 anchor
+        let now = chrono::Utc::now().timestamp();
+        state.store.with(|c| {
+            crate::database::dao::question_wait::mark(
+                c,
+                "claude",
+                "b4-clear-spool",
+                now - 2,
+                "",
+                Some(Q_SINGLE_PAYLOAD),
+            )
+        });
+        let instance = state.store.with(|c| {
+            crate::database::dao::question_wait::instance_payload_of(c, "claude", "b4-clear-spool")
+                .map(|(id, _)| id)
+                .unwrap_or_default()
+        });
+        crate::monitor::hooks::seed_generation_proof("claude", "b4-clear-spool", "mark", &instance);
+        let app = router(state.clone());
+        let get = || {
+            req(
+                "GET",
+                "/m/api/v1/session-question?session_id=b4-clear-spool",
+                Some("mam_device=mm"),
+                None,
+            )
+        };
+        let before: serde_json::Value =
+            serde_json::from_str(&body_string(app.clone().oneshot(get()).await.unwrap()).await)
+                .unwrap();
+        let old_anchor = before["questionnaireAnchor"].as_str().unwrap().to_string();
+        let old_instance = state.store.with(|c| {
+            crate::database::dao::question_wait::instance_payload_of(c, "claude", "b4-clear-spool")
+                .unwrap()
+                .0
+        });
+
+        // ② 同扫描间隔：旧问卷 Clear + 新问卷同内容 Mark。Clear 落独立 spool；
+        // 主事件文件被 Mark 覆盖（helper 不写 Mark spool）。
+        let tmp = tempfile::tempdir().unwrap();
+        let events_dir = tmp.path();
+        {
+            let clear = crate::monitor::hook_listener::parse_hook_stdin(
+                r#"{"session_id":"b4-clear-spool","hook_event_name":"PostToolUse"}"#,
+            )
+            .unwrap();
+            crate::monitor::hook_listener::write_event_file(events_dir, &clear, now - 1).unwrap();
+            let mark = crate::monitor::hook_listener::parse_hook_stdin(&format!(
+                r#"{{"session_id":"b4-clear-spool","hook_event_name":"PreToolUse","tool_name":"AskUserQuestion","tool_input":{Q_SINGLE_PAYLOAD}}}"#
+            ))
+            .unwrap();
+            crate::monitor::hook_listener::write_event_file(events_dir, &mark, now).unwrap();
+        }
+
+        // ③ 模拟主循环消费：clear spool 消费后删 question_wait 行 → 主事件 Mark
+        // 落新行（生成新 instance_id）。顺序与 adapter 主循环一致（clear→mark）。
+        let clears = crate::monitor::hooks::consume_clear_events_from(events_dir);
+        assert!(
+            clears.contains_key("b4-clear-spool"),
+            "Clear 不得被同内容 Mark 覆盖丢失"
+        );
+        state.store.with(|c| {
+            for sid in clears.keys() {
+                for tool in [
+                    "claude",
+                    "codex",
+                    "opencode",
+                    "openclaw",
+                    "kimi",
+                    "workbuddy",
+                    "zcode",
+                    "dsh",
+                ] {
+                    crate::database::dao::question_wait::clear(c, tool, sid);
+                }
+            }
+            crate::database::dao::question_wait::mark(
+                c,
+                "claude",
+                "b4-clear-spool",
+                now,
+                "",
+                Some(Q_SINGLE_PAYLOAD),
+            );
+        });
+        let new_instance = state.store.with(|c| {
+            crate::database::dao::question_wait::instance_payload_of(c, "claude", "b4-clear-spool")
+                .unwrap()
+                .0
+        });
+        assert_ne!(
+            old_instance, new_instance,
+            "clear→mark 后 instance_id 必须变化"
+        );
+        // 仅 Mark 刷新（无 Clear）应保留 instance_id——DAO 既有测试已覆盖，
+        // 这里显式再验一次同内容：spool 无 Clear 时不重新生成
+        let empty_dir = tempfile::tempdir().unwrap();
+        assert!(crate::monitor::hooks::consume_clear_events_from(empty_dir.path()).is_empty());
+
+        // ④ 旧 anchor 对同内容新实例 → 端点拒绝 + 零发键
+        let body = serde_json::json!({"sessionId":"b4-clear-spool", "questionId":old_anchor, "questionnaireAnchor":old_anchor, "answers":[{"questionIndex":0,"selectedIndex":0}]}).to_string();
+        let response = app
+            .clone()
+            .oneshot(req(
+                "POST",
+                "/m/api/v1/session-question/submit-batch",
+                Some("mam_device=mm"),
+                Some(&body),
+            ))
+            .await
+            .unwrap();
+        let result: serde_json::Value = serde_json::from_str(&body_string(response).await).unwrap();
+        // 端点既有语义：新实例在场但 anchor 不符 → anchor_mismatch；无有效标记 →
+        // anchor_unverifiable。两者都是「拒绝 + 零发键」，本用例锁安全属性（旧
+        // anchor 不得验过），reason code 按端点实际分支断言。
+        assert_eq!(result["status"], "rejected");
+        assert!(
+            result["reasonCode"] == "anchor_mismatch"
+                || result["reasonCode"] == "generation_unproven",
+            "旧 anchor 对同内容新实例必须零发键: {result}"
+        );
+        assert!(
+            fake.recorded_keys().is_empty() && fake.recorded().is_empty(),
+            "旧 anchor 对同内容新实例必须零发键"
+        );
+        // 无有效标记场景（Clear 后未落 Mark）→ anchor_unverifiable + 零键
+        state
+            .store
+            .with(|c| crate::database::dao::question_wait::clear(c, "claude", "b4-clear-spool"));
+        let response = app
+            .oneshot(req(
+                "POST",
+                "/m/api/v1/session-question/submit-batch",
+                Some("mam_device=mm"),
+                Some(&body),
+            ))
+            .await
+            .unwrap();
+        let result: serde_json::Value = serde_json::from_str(&body_string(response).await).unwrap();
+        assert_eq!(result["status"], "rejected");
+        assert_eq!(result["reasonCode"], "anchor_unverifiable");
+        assert!(fake.recorded_keys().is_empty() && fake.recorded().is_empty());
+    }
+
+    #[tokio::test]
+    async fn batch_post_with_unconsumed_clear_sends_no_key() {
+        let sid = "b4-post-pending-clear-isolated";
+        let (mut state, fake, _) = stage_rig(vec![screen_fixtures::multi_option_focus()], false);
+        Arc::get_mut(&mut state).unwrap().fresh_session_snapshot = Box::new(move |_| {
+            let session = inj_sess(
+                sid,
+                crate::session::AgentType::Claude,
+                357,
+                crate::session::SessionStatus::Waiting,
+            );
+            crate::adapter::scan_bus::FreshSnapshot::from(crate::session::SessionsResponse {
+                sessions: vec![session],
+                total_count: 1,
+                waiting_count: 1,
+            })
+        });
+        mark_question(&state, "claude", sid, Q_SINGLE_PAYLOAD);
+        let app = router(state.clone());
+        let get = app
+            .oneshot(req(
+                "GET",
+                "/m/api/v1/session-question?session_id=b4-post-pending-clear-isolated",
+                Some("mam_device=mm"),
+                None,
+            ))
+            .await
+            .unwrap();
+        let info: serde_json::Value = serde_json::from_str(&body_string(get).await).unwrap();
+        let anchor = info["questionnaireAnchor"].as_str().unwrap();
+        let temp = tempfile::tempdir().unwrap();
+        let clear = crate::monitor::hook_listener::parse_hook_stdin(&format!(
+            r#"{{"session_id":"{sid}","hook_event_name":"Stop"}}"#
+        ))
+        .unwrap();
+        crate::monitor::hook_listener::write_event_file(
+            temp.path(),
+            &clear,
+            chrono::Utc::now().timestamp(),
+        )
+        .unwrap();
+        let events_dir = temp.path().to_path_buf();
+        let test_app = axum::Router::new().route(
+            "/m/api/v1/session-question/submit-batch",
+            axum::routing::post(
+                move |headers: axum::http::HeaderMap,
+                      axum::Json(request): axum::Json<
+                    crate::inject::question::BatchSubmitRequest,
+                >| {
+                    let state = state.clone();
+                    let events_dir = events_dir.clone();
+                    async move {
+                        crate::remote::api::session_question_submit_batch_in(
+                            state, headers, request, events_dir,
+                        )
+                        .await
+                    }
+                },
+            ),
+        );
+        let body = serde_json::json!({"sessionId":sid,"questionId":anchor,"questionnaireAnchor":anchor,"answers":[{"questionIndex":0,"selectedIndex":0}]}).to_string();
+        let response = test_app
+            .oneshot(req(
+                "POST",
+                "/m/api/v1/session-question/submit-batch",
+                Some("mam_device=mm"),
+                Some(&body),
+            ))
+            .await
+            .unwrap();
+        let result: serde_json::Value = serde_json::from_str(&body_string(response).await).unwrap();
+        assert_eq!(result["status"], "stopped");
+        assert_eq!(result["reasonCode"], "clear_pending");
+        assert!(fake.recorded_keys().is_empty() && fake.recorded().is_empty());
+        assert!(crate::monitor::hooks::has_pending_clear_for(
+            temp.path(),
+            sid
+        ));
+    }
+
+    #[tokio::test]
+    async fn batch_post_forces_scan_and_rejects_degraded_snapshot() {
+        let sid = "b4-forced-scan-isolated";
+        let (mut state, fake, _) = stage_rig(vec![screen_fixtures::multi_option_focus()], false);
+        let modes = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = modes.clone();
+        Arc::get_mut(&mut state).unwrap().fresh_session_snapshot = Box::new(move |mode| {
+            seen.lock().unwrap().push(mode);
+            let session = inj_sess(
+                sid,
+                crate::session::AgentType::Claude,
+                357,
+                crate::session::SessionStatus::Waiting,
+            );
+            let mut snapshot =
+                crate::adapter::scan_bus::FreshSnapshot::from(crate::session::SessionsResponse {
+                    sessions: vec![session],
+                    total_count: 1,
+                    waiting_count: 1,
+                });
+            snapshot.degraded = mode == FreshSessionMode::Forced;
+            snapshot
+        });
+        mark_question(&state, "claude", sid, Q_SINGLE_PAYLOAD);
+        let app = router(state);
+        let get = app
+            .clone()
+            .oneshot(req(
+                "GET",
+                "/m/api/v1/session-question?session_id=b4-forced-scan-isolated",
+                Some("mam_device=mm"),
+                None,
+            ))
+            .await
+            .unwrap();
+        let info: serde_json::Value = serde_json::from_str(&body_string(get).await).unwrap();
+        let anchor = info["questionnaireAnchor"].as_str().unwrap();
+        let body = serde_json::json!({"sessionId":sid,"questionId":anchor,"questionnaireAnchor":anchor,"answers":[{"questionIndex":0,"selectedIndex":0}]}).to_string();
+        let response = app
+            .oneshot(req(
+                "POST",
+                "/m/api/v1/session-question/submit-batch",
+                Some("mam_device=mm"),
+                Some(&body),
+            ))
+            .await
+            .unwrap();
+        let result: serde_json::Value = serde_json::from_str(&body_string(response).await).unwrap();
+        assert_eq!(result["status"], "unavailable");
+        assert_eq!(result["reasonCode"], "fresh_scan_unavailable");
+        assert_eq!(
+            *modes.lock().unwrap(),
+            vec![FreshSessionMode::Cached, FreshSessionMode::Forced]
+        );
+        assert!(fake.recorded_keys().is_empty() && fake.recorded().is_empty());
+    }
+
+    #[test]
+    fn batch_executor_pending_clear_preserves_spool_and_sends_no_key() {
+        let sid = "b4-pending-clear-isolated";
+        let questions = crate::inject::question::parse_questions(Q_SINGLE_PAYLOAD).unwrap();
+        let (state, fake, _) = stage_rig(vec![screen_fixtures::multi_option_focus()], false);
+        mark_question(&state, "claude", sid, Q_SINGLE_PAYLOAD);
+        let (instance, _) = state
+            .store
+            .with(|c| crate::database::dao::question_wait::instance_payload_of(c, "claude", sid))
+            .unwrap();
+        let temp = tempfile::tempdir().unwrap();
+        let clear = crate::monitor::hook_listener::parse_hook_stdin(&format!(
+            r#"{{"session_id":"{sid}","hook_event_name":"Stop"}}"#
+        ))
+        .unwrap();
+        crate::monitor::hook_listener::write_event_file(
+            temp.path(),
+            &clear,
+            chrono::Utc::now().timestamp(),
+        )
+        .unwrap();
+        let request: crate::inject::question::BatchSubmitRequest = serde_json::from_value(serde_json::json!({"sessionId":sid,"questionId":"test","questionnaireAnchor":"test","answers":[{"questionIndex":0,"selectedIndex":0}]})).unwrap();
+        let result = crate::inject::question::execute_batch_submit(
+            &state,
+            "claude",
+            357,
+            &request,
+            "test",
+            &questions,
+            (
+                &instance,
+                std::time::Instant::now() + std::time::Duration::from_secs(2),
+                &std::sync::atomic::AtomicUsize::new(0),
+                std::sync::Arc::new(crate::inject::question::BatchWriteLedger::default()),
+            ),
+            temp.path(),
+            "mark",
+        );
+        assert_eq!(result.reason_code.as_deref(), Some("clear_pending"));
+        assert!(fake.recorded_keys().is_empty() && fake.recorded().is_empty());
+        assert!(crate::monitor::hooks::has_pending_clear_for(
+            temp.path(),
+            sid
+        ));
+    }
+
+    #[test]
+    fn session_question_batch_expired_deadline_sends_no_key() {
+        let questions = crate::inject::question::parse_questions(Q_SINGLE_PAYLOAD).unwrap();
+        let page = vec![questions[0].question.clone()];
+        let (state, fake, _) = stage_rig(vec![page], false);
+        mark_question(&state, "claude", "sess_v", Q_SINGLE_PAYLOAD);
+        let (instance, _) = state
+            .store
+            .with(|c| {
+                crate::database::dao::question_wait::instance_payload_of(c, "claude", "sess_v")
+            })
+            .unwrap();
+        let request: crate::inject::question::BatchSubmitRequest = serde_json::from_value(serde_json::json!({"sessionId":"sess_v", "questionId":"test", "questionnaireAnchor":"test", "answers":[{"questionIndex":0,"selectedIndex":0}]})).unwrap();
+        let result = crate::inject::question::execute_batch_submit(
+            &state,
+            "claude",
+            32,
+            &request,
+            "test",
+            &questions,
+            (
+                &instance,
+                std::time::Instant::now() - std::time::Duration::from_millis(1),
+                &std::sync::atomic::AtomicUsize::new(0),
+                std::sync::Arc::new(crate::inject::question::BatchWriteLedger::default()),
+            ),
+            tempfile::tempdir().unwrap().path(),
+            "mark",
+        );
+        assert_eq!(
+            result.status,
+            crate::inject::question::BatchSubmitStatus::Stopped
+        );
+        assert_eq!(result.reason_code.as_deref(), Some("deadline_exceeded"));
+        assert!(fake.recorded_keys().is_empty() && fake.recorded().is_empty());
+    }
+
+    #[test]
+    fn session_question_batch_ignores_historical_question_text() {
+        let payload = r#"{"questions":[{"header":"old","question":"Historical question?","options":[{"label":"Old option"}]}]}"#;
+        let questions = crate::inject::question::parse_questions(payload).unwrap();
+        let mut frame: Vec<String> =
+            include_str!("../../../tests/fixtures/e-stage2/kimi-211-question-single.txt")
+                .lines()
+                .filter(|s| !s.starts_with('#'))
+                .map(str::to_string)
+                .collect();
+        frame.insert(0, "Historical question?".to_string());
+        let (state, fake, _) = stage_rig(vec![frame], false);
+        mark_question(&state, "kimi", "sess_au", payload);
+        let (instance, _) = state
+            .store
+            .with(|c| {
+                crate::database::dao::question_wait::instance_payload_of(c, "kimi", "sess_au")
+            })
+            .unwrap();
+        let request: crate::inject::question::BatchSubmitRequest = serde_json::from_value(serde_json::json!({"sessionId":"sess_au", "questionId":"test", "questionnaireAnchor":"test", "answers":[{"questionIndex":0,"selectedIndex":0}]})).unwrap();
+        let result = crate::inject::question::execute_batch_submit(
+            &state,
+            "kimi",
+            56,
+            &request,
+            "test",
+            &questions,
+            (
+                &instance,
+                std::time::Instant::now() + std::time::Duration::from_secs(1),
+                &std::sync::atomic::AtomicUsize::new(0),
+                std::sync::Arc::new(crate::inject::question::BatchWriteLedger::default()),
+            ),
+            tempfile::tempdir().unwrap().path(),
+            "mark",
+        );
+        assert_eq!(
+            result.status,
+            crate::inject::question::BatchSubmitStatus::Stopped
+        );
+        assert!(fake.recorded_keys().is_empty() && fake.recorded().is_empty());
+    }
+
+    #[tokio::test]
+    async fn session_question_batch_codex_is_rejected_without_writes() {
+        let fake = FakeInjector::ok();
+        let mut state = question_state(fake.clone());
+        Arc::get_mut(&mut state).unwrap().fresh_session_snapshot = Box::new(|_| {
+            let session = inj_sess(
+                "batch-codex-unique",
+                crate::session::AgentType::Codex,
+                358,
+                crate::session::SessionStatus::Waiting,
+            );
+            crate::adapter::scan_bus::FreshSnapshot::from(crate::session::SessionsResponse {
+                sessions: vec![session],
+                total_count: 1,
+                waiting_count: 1,
+            })
+        });
+        persist_named_device(&state, "mm", "测试设备");
+        mark_question(&state, "codex", "batch-codex-unique", Q_SINGLE_PAYLOAD);
+        let body = serde_json::json!({"sessionId":"batch-codex-unique", "questionId":"x", "questionnaireAnchor":"x", "answers":[{"questionIndex":0,"selectedIndex":0}]}).to_string();
+        let response = router(state)
+            .oneshot(req(
+                "POST",
+                "/m/api/v1/session-question/submit-batch",
+                Some("mam_device=mm"),
+                Some(&body),
+            ))
+            .await
+            .unwrap();
+        let result: serde_json::Value = serde_json::from_str(&body_string(response).await).unwrap();
+        assert_eq!(result["status"], "rejected");
+        assert_eq!(result["reasonCode"], "unsupported_tool");
+        assert!(fake.recorded_keys().is_empty() && fake.recorded().is_empty());
+    }
+
+    #[test]
+    fn session_question_batch_multiselect_removes_extra_and_adds_missing() {
+        let checked = screen_fixtures::multi_option_focus_checked();
+        let unchecked = screen_fixtures::multi_option_focus();
+        let banana = unchecked
+            .iter()
+            .map(|s| {
+                s.replace("❯ 1.", "  1.")
+                    .replace(" 2. [ ] Banana", " ❯ 2. [ ] Banana")
+            })
+            .collect::<Vec<_>>();
+        let banana_checked = banana
+            .iter()
+            .map(|s| s.replace("[ ] Banana", "[✓] Banana"))
+            .collect::<Vec<_>>();
+        let (state, fake, _) = single_tool_scripted_state(
+            crate::session::AgentType::Claude,
+            "claude-batch-remove-extra",
+            33,
+            vec![checked, unchecked, banana, banana_checked],
+        );
+        mark_question(
+            &state,
+            "claude",
+            "claude-batch-remove-extra",
+            Q_MULTI_PAYLOAD,
+        );
+        let (instance, _) = state
+            .store
+            .with(|c| {
+                crate::database::dao::question_wait::instance_payload_of(
+                    c,
+                    "claude",
+                    "claude-batch-remove-extra",
+                )
+            })
+            .unwrap();
+        let questions = crate::inject::question::parse_questions(Q_MULTI_PAYLOAD).unwrap();
+        let request: crate::inject::question::BatchSubmitRequest = serde_json::from_value(serde_json::json!({"sessionId":"claude-batch-remove-extra", "questionId":"test", "questionnaireAnchor":"test", "answers":[{"questionIndex":0,"selectedIndices":[1]}]})).unwrap();
+        let result = crate::inject::question::execute_batch_submit(
+            &state,
+            "claude",
+            33,
+            &request,
+            "test",
+            &questions,
+            (
+                &instance,
+                std::time::Instant::now() + std::time::Duration::from_secs(3),
+                &std::sync::atomic::AtomicUsize::new(0),
+                std::sync::Arc::new(crate::inject::question::BatchWriteLedger::default()),
+            ),
+            tempfile::tempdir().unwrap().path(),
+            "mark",
+        );
+        assert_eq!(
+            result.status,
+            crate::inject::question::BatchSubmitStatus::Stopped
+        );
+        let keys: Vec<_> = fake.recorded_keys().into_iter().map(|(_, k)| k).collect();
+        assert!(
+            keys.starts_with(&["space".into(), "down".into(), "space".into()]),
+            "keys: {keys:?}"
+        );
+    }
+
+    #[test]
+    fn session_question_batch_opencode_multiselect_converges_without_toggle_replay() {
+        const SID: &str = "oc-batch-multiselect";
+        let payload = r#"{"questions":[{"header":"Colors","question":"Which colors do you like? (Select all that apply)","multiSelect":true,"options":[{"label":"Red"},{"label":"Green"},{"label":"Blue"}]}]}"#;
+        let fresh = crate::inject::question::opencode_live_multi_fixture();
+        let initial = fresh
+            .iter()
+            .map(|s| s.replace("[ ] Red", "[✓] Red"))
+            .collect::<Vec<_>>();
+        let desired = fresh
+            .iter()
+            .map(|s| s.replace("[ ] Green", "[✓] Green"))
+            .collect::<Vec<_>>();
+        let (mut state, fake, _) = single_tool_scripted_state(
+            crate::session::AgentType::OpenCode,
+            SID,
+            48,
+            vec![initial, fresh, desired],
+        );
+        mark_question(&state, "opencode", SID, payload);
+        let (instance, _) = state
+            .store
+            .with(|c| crate::database::dao::question_wait::instance_payload_of(c, "opencode", SID))
+            .unwrap();
+        let _native_guard = attach_native_question_event(&mut state, SID, payload, &instance);
+        let questions = crate::inject::question::parse_questions(payload).unwrap();
+        let request: crate::inject::question::BatchSubmitRequest = serde_json::from_value(serde_json::json!({"sessionId":SID, "questionId":"test", "questionnaireAnchor":"test", "answers":[{"questionIndex":0,"selectedIndices":[1]}]})).unwrap();
+        let result = crate::inject::question::execute_batch_submit(
+            &state,
+            "opencode",
+            48,
+            &request,
+            "test",
+            &questions,
+            (
+                &instance,
+                std::time::Instant::now() + std::time::Duration::from_secs(3),
+                &std::sync::atomic::AtomicUsize::new(0),
+                std::sync::Arc::new(crate::inject::question::BatchWriteLedger::default()),
+            ),
+            tempfile::tempdir().unwrap().path(),
+            "mark",
+        );
+        assert_eq!(
+            result.status,
+            crate::inject::question::BatchSubmitStatus::Stopped
+        );
+        let keys: Vec<_> = fake
+            .recorded_keys()
+            .into_iter()
+            .map(|(_, key)| key)
+            .collect();
+        assert_eq!(keys, ["1", "2", "tab"], "{result:?}");
+    }
+
+    #[test]
+    fn session_question_batch_opencode_legacy_screen_without_active_anchor_stops() {
+        const SID: &str = "oc-batch-legacy-screen";
+        let payload = r#"{"questions":[{"header":"E-A1 multi","question":"Which modules should the probe build include E-A1","multiSelect":true,"options":[{"label":"alpha"},{"label":"bravo"},{"label":"charlie"},{"label":"delta"}]}]}"#;
+        let frame: Vec<String> =
+            include_str!("../../../tests/fixtures/e-stage2/opencode-checked.txt")
+                .lines()
+                .filter(|s| !s.starts_with('#'))
+                .map(str::to_string)
+                .collect();
+        let (state, fake, _) =
+            single_tool_scripted_state(crate::session::AgentType::OpenCode, SID, 48, vec![frame]);
+        mark_question(&state, "opencode", SID, payload);
+        let (instance, _) = state
+            .store
+            .with(|c| crate::database::dao::question_wait::instance_payload_of(c, "opencode", SID))
+            .unwrap();
+        let questions = crate::inject::question::parse_questions(payload).unwrap();
+        let request: crate::inject::question::BatchSubmitRequest = serde_json::from_value(serde_json::json!({"sessionId":SID, "questionId":"test", "questionnaireAnchor":"test", "answers":[{"questionIndex":0,"selectedIndices":[0]}]})).unwrap();
+        let result = crate::inject::question::execute_batch_submit(
+            &state,
+            "opencode",
+            48,
+            &request,
+            "test",
+            &questions,
+            (
+                &instance,
+                std::time::Instant::now() + std::time::Duration::from_secs(3),
+                &std::sync::atomic::AtomicUsize::new(0),
+                std::sync::Arc::new(crate::inject::question::BatchWriteLedger::default()),
+            ),
+            tempfile::tempdir().unwrap().path(),
+            "mark",
+        );
+        assert_eq!(
+            result.status,
+            crate::inject::question::BatchSubmitStatus::Stopped
+        );
+        assert!(fake.recorded_keys().is_empty() && fake.recorded().is_empty());
+    }
+
+    #[test]
+    fn session_question_batch_kimi_multiselect_converges_and_submits() {
+        let payload = r#"{"questions":[{"header":"Techs","question":"Which techs do you use?","multiSelect":true,"options":[{"label":"alpha"},{"label":"bravo"},{"label":"charlie"},{"label":"delta"}]}]}"#;
+        let fixture: Vec<String> =
+            include_str!("../../../tests/fixtures/e-stage2/kimi-question-multiselect.txt")
+                .lines()
+                .filter(|s| !s.starts_with('#'))
+                .map(str::to_string)
+                .collect();
+        let initial = fixture
+            .iter()
+            .map(|s| s.replace("[ ] alpha", "[?] alpha"))
+            .collect::<Vec<_>>();
+        let desired = fixture
+            .iter()
+            .map(|s| s.replace("[ ] bravo", "[?] bravo"))
+            .collect::<Vec<_>>();
+        let review: Vec<String> =
+            include_str!("../../../tests/fixtures/e-stage2/kimi-question-multi-q.txt")
+                .lines()
+                .filter(|s| !s.starts_with('#'))
+                .map(|s| s.replace("bravo, charlie, delta", "bravo"))
+                .collect();
+        let receipt = vec![crate::inject::question::kimi_answered_anchor().to_string()];
+        let (mut state, fake, _) = single_tool_scripted_state(
+            crate::session::AgentType::Kimi,
+            "kimi-batch-multiselect",
+            56,
+            vec![initial, fixture, desired, review, receipt],
+        );
+        mark_question(&state, "kimi", "kimi-batch-multiselect", payload);
+        let (instance, _) = state
+            .store
+            .with(|c| {
+                crate::database::dao::question_wait::instance_payload_of(
+                    c,
+                    "kimi",
+                    "kimi-batch-multiselect",
+                )
+            })
+            .unwrap();
+        let _native_guard =
+            attach_native_question_event(&mut state, "kimi-batch-multiselect", payload, &instance);
+        let questions = crate::inject::question::parse_questions(payload).unwrap();
+        let request: crate::inject::question::BatchSubmitRequest = serde_json::from_value(serde_json::json!({"sessionId":"kimi-batch-multiselect", "questionId":"test", "questionnaireAnchor":"test", "answers":[{"questionIndex":0,"selectedIndices":[1]}]})).unwrap();
+        let result = crate::inject::question::execute_batch_submit(
+            &state,
+            "kimi",
+            56,
+            &request,
+            "test",
+            &questions,
+            (
+                &instance,
+                std::time::Instant::now() + std::time::Duration::from_secs(4),
+                &std::sync::atomic::AtomicUsize::new(0),
+                std::sync::Arc::new(crate::inject::question::BatchWriteLedger::default()),
+            ),
+            tempfile::tempdir().unwrap().path(),
+            "mark",
+        );
+        let keys: Vec<_> = fake
+            .recorded_keys()
+            .into_iter()
+            .map(|(_, key)| key)
+            .collect();
+        assert_eq!(
+            result.status,
+            crate::inject::question::BatchSubmitStatus::Submitted,
+            "{result:?} {keys:?}"
+        );
+        assert_eq!(keys, ["1", "2", "right", "1"]);
+    }
+
+    #[test]
+    fn session_question_batch_kimi_toggle_failure_never_replays() {
+        let payload = r#"{"questions":[{"header":"Techs","question":"Which techs do you use?","multiSelect":true,"options":[{"label":"alpha"},{"label":"bravo"},{"label":"charlie"},{"label":"delta"}]}]}"#;
+        let frame: Vec<String> =
+            include_str!("../../../tests/fixtures/e-stage2/kimi-question-multiselect.txt")
+                .lines()
+                .filter(|s| !s.starts_with('#'))
+                .map(str::to_string)
+                .collect();
+        let wrong = frame
+            .iter()
+            .map(|line| line.replace("[ ] bravo", "[?] bravo"))
+            .collect::<Vec<_>>();
+        for after in [frame.clone(), wrong] {
+            let (mut state, fake, _) = single_tool_scripted_state(
+                crate::session::AgentType::Kimi,
+                "kimi-batch-toggle-failure",
+                56,
+                vec![frame.clone(), after],
+            );
+            mark_question(&state, "kimi", "kimi-batch-toggle-failure", payload);
+            let (instance, _) = state
+                .store
+                .with(|c| {
+                    crate::database::dao::question_wait::instance_payload_of(
+                        c,
+                        "kimi",
+                        "kimi-batch-toggle-failure",
+                    )
+                })
+                .unwrap();
+            let _native_guard = attach_native_question_event(
+                &mut state,
+                "kimi-batch-toggle-failure",
+                payload,
+                &instance,
+            );
+            let questions = crate::inject::question::parse_questions(payload).unwrap();
+            let request: crate::inject::question::BatchSubmitRequest = serde_json::from_value(serde_json::json!({"sessionId":"kimi-batch-toggle-failure", "questionId":"test", "questionnaireAnchor":"test", "answers":[{"questionIndex":0,"selectedIndices":[0]}]})).unwrap();
+            let result = crate::inject::question::execute_batch_submit(
+                &state,
+                "kimi",
+                56,
+                &request,
+                "test",
+                &questions,
+                (
+                    &instance,
+                    std::time::Instant::now() + std::time::Duration::from_secs(3),
+                    &std::sync::atomic::AtomicUsize::new(0),
+                    std::sync::Arc::new(crate::inject::question::BatchWriteLedger::default()),
+                ),
+                tempfile::tempdir().unwrap().path(),
+                "mark",
+            );
+            assert_eq!(
+                result.status,
+                crate::inject::question::BatchSubmitStatus::Stopped
+            );
+            // T7 步进细化：切勾期间可归因到具体漂移（other 位漂移/身份漂移）时
+            // 回具体原因码（前端同样提示人工核对），旧契约 toggle_unverified 仍
+            // 作为通用未核验原因保留。二者都是「停住 + 零重放」。
+            assert!(
+                matches!(
+                    result.reason_code.as_deref(),
+                    Some("toggle_unverified") | Some("toggle_other_bits_drift")
+                ),
+                "切勾失败必须停住并给出可核对原因: {:?}",
+                result.reason_code
+            );
+            assert_eq!(
+                fake.recorded_keys()
+                    .iter()
+                    .map(|(_, key)| key.clone())
+                    .collect::<Vec<_>>(),
+                vec!["1"],
+                "失败后绝不重放切勾键"
+            );
+        }
+    }
+
+    /// **1B fix3 · 任务 1 真实 scan 装配端点测试**（仅 macOS）：从**真实注入接线**
+    /// 发出最终动作的结构化事实，读取严格原生回执并核验宿主 attempt=verified。
+    ///
+    /// 装配链（全部生产函数，不塞恒真 probe）：
+    /// 1. 隔离 HOME 写入 `.claude/sessions/<pid>.json`（waiting，时间戳与真实进程
+    ///    启动时间对位）+ 项目转写（一条 AskUserQuestion 调用，**尚无结果**）；
+    /// 2. `recover_claude_batch_question` 走真实 scan 通道签发 `claude:tool_use:` 锚；
+    /// 3. 屏序列由 `stage_screen::Script` 驱动，`AdvancingInjector` 转发到
+    ///    `FakeInjector::bound()` → 最终动作经生产发送层上报 typed `Dispatched`；
+    /// 4. 屏面到达「额度错误终态」（**无空 ❯、无旧屏回执锚**）的同时，测试把成功
+    ///    `tool_result` 追加进同一转写——模拟生产里 Claude 答完后落盘结果。唯一
+    ///    送达证据因此是严格原生回执。
+    /// 共享装配（1B fix4）：跑一次真实 scan 通道的整卷提交，返回
+    /// `(回执 JSON, 最终确认键实际派发次数, 宿主 attempt 状态)`。
+    /// `drop_final_fact` / `other_target` 为两条端点反例的开关。
+    #[cfg(target_os = "macos")]
+    async fn run_batch_scan_native_case(
+        drop_final_fact: bool,
+        other_target: bool,
+    ) -> (
+        serde_json::Value,
+        usize,
+        usize,
+        Option<crate::database::dao::question_attempt::AttemptState>,
+        usize,
+        bool,
+    ) {
+        run_batch_scan_native_case_with_exit(drop_final_fact, other_target, None).await
+    }
+
+    /// 同上，但可替换「确认键之后的退出帧」（任务 1 的两条负例用）。
+    #[cfg(target_os = "macos")]
+    async fn run_batch_scan_native_case_with_exit(
+        drop_final_fact: bool,
+        other_target: bool,
+        exit_override: Option<Vec<String>>,
+    ) -> (
+        serde_json::Value,
+        usize,
+        usize,
+        Option<crate::database::dao::question_attempt::AttemptState>,
+        usize,
+        bool,
+    ) {
+        use crate::inject::macos_console::{MacTerminalHost, ScreenReadTarget, TargetIdentity};
+        use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System};
+
+        // 真实进程（本测试进程）作为会话 PID：live_pending 会核对启动时间。
+        let pid = std::process::id();
+        let mut system = System::new();
+        system.refresh_processes_specifics(
+            ProcessesToUpdate::Some(&[Pid::from_u32(pid)]),
+            true,
+            ProcessRefreshKind::nothing(),
+        );
+        let start_ms =
+            i64::try_from(system.process(Pid::from_u32(pid)).unwrap().start_time()).unwrap() * 1000;
+        let call_ms = start_ms + 5_000;
+        let call_ts = chrono::DateTime::from_timestamp_millis(call_ms)
+            .unwrap()
+            .to_rfc3339();
+        let sid = "3f6d0c8a-0d3c-4f0c-9a21-8f14b3c9d7e1";
+        let payload = r#"{"questions":[{"header":"A","question":"First question?","multiSelect":true,"options":[{"label":"Alpha"},{"label":"Beta"}]},{"header":"B","question":"Second question?","multiSelect":true,"options":[{"label":"Gamma"},{"label":"Delta"}]}]}"#;
+
+        // ---- 隔离 HOME：claude 会话元数据 + 项目转写（原生证据来源）----
+        let native_home = tempfile::tempdir().unwrap();
+        let claude = native_home.path().join(".claude");
+        std::fs::create_dir_all(claude.join("sessions")).unwrap();
+        std::fs::create_dir_all(claude.join("projects/proj")).unwrap();
+        std::fs::write(
+            claude.join("sessions").join(format!("{pid}.json")),
+            serde_json::json!({
+                "pid": pid, "sessionId": sid, "kind": "interactive",
+                "status": "waiting", "startedAt": start_ms,
+                "statusUpdatedAt": call_ms
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let call = serde_json::json!({
+            "type": "assistant", "sessionId": sid, "timestamp": call_ts,
+            "message": {"role": "assistant", "content": [{
+                "type": "tool_use", "id": "toolu_1b", "name": "AskUserQuestion",
+                "input": serde_json::from_str::<serde_json::Value>(payload).unwrap()
+            }]}
+        })
+        .to_string();
+        // 成功 tool_result：answers 与网页草稿逐题一致（Alpha / Gamma）。
+        let answered = serde_json::json!({
+            "type": "user", "sessionId": sid, "timestamp": call_ts,
+            "message": {"role": "user", "content": [{
+                "type": "tool_result", "tool_use_id": "toolu_1b",
+                "content": "answered", "is_error": false
+            }]},
+            "toolUseResult": {"answers": {
+                "First question?": "Alpha",
+                "Second question?": "Gamma"
+            }}
+        })
+        .to_string();
+        let transcript = claude.join("projects/proj").join(format!("{sid}.jsonl"));
+        std::fs::write(&transcript, format!("{call}\n")).unwrap();
+        let _native_home =
+            crate::remote::content::with_native_home(native_home.path().to_path_buf());
+
+        // ---- 屏序列：两题 → Review → 确认键后仅额度错误终态 ----
+        let q1 = screen_lines(&[
+            " ☐ First  ✔Submit  →",
+            "First question?",
+            "❯ 1. [ ] Alpha",
+            "  2. [ ] Beta",
+            "  3. [ ] Type something",
+            "  Next",
+            "Enter to select · ↑/↓ to navigate · Esc to cancel",
+        ]);
+        // 多选切勾后（空格写入生效的重绘形态，供发送层核验）。
+        let q1_checked = screen_lines(&[
+            " ☐ First  ✔Submit  →",
+            "First question?",
+            "❯ 1. [✓] Alpha",
+            "  2. [ ] Beta",
+            "  3. [ ] Type something",
+            "  Next",
+            "Enter to select · ↑/↓ to navigate · Esc to cancel",
+        ]);
+        // down 走位后的焦点帧（焦点逐行下移，用于逐键核验）。
+        let q1_focus2 = screen_lines(&[
+            " ☐ First  ✔Submit  →",
+            "First question?",
+            "  1. [✓] Alpha",
+            "❯ 2. [ ] Beta",
+            "  3. [ ] Type something",
+            "  Next",
+            "Enter to select · ↑/↓ to navigate · Esc to cancel",
+        ]);
+        let q1_focus3 = screen_lines(&[
+            " ☐ First  ✔Submit  →",
+            "First question?",
+            "  1. [✓] Alpha",
+            "  2. [ ] Beta",
+            "❯ 3. [ ] Type something",
+            "  Next",
+            "Enter to select · ↑/↓ to navigate · Esc to cancel",
+        ]);
+        let q1_focus_next = screen_lines(&[
+            " ☐ First  ✔Submit  →",
+            "First question?",
+            "  1. [✓] Alpha",
+            "  2. [ ] Beta",
+            "  3. [ ] Type something",
+            "❯   Next",
+            "Enter to select · ↑/↓ to navigate · Esc to cancel",
+        ]);
+        let q2 = screen_lines(&[
+            " ☐ Second  ✔Submit  →",
+            "Second question?",
+            "❯ 1. [ ] Gamma",
+            "  2. [ ] Delta",
+            "  3. [ ] Type something",
+            "  Submit",
+            "Enter to select · ↑/↓ to navigate · Esc to cancel",
+        ]);
+        let q2_focus2 = screen_lines(&[
+            " ☐ Second  ✔Submit  →",
+            "Second question?",
+            "  1. [✓] Gamma",
+            "❯ 2. [ ] Delta",
+            "  3. [ ] Type something",
+            "  Submit",
+            "Enter to select · ↑/↓ to navigate · Esc to cancel",
+        ]);
+        let q2_focus3 = screen_lines(&[
+            " ☐ Second  ✔Submit  →",
+            "Second question?",
+            "  1. [✓] Gamma",
+            "  2. [ ] Delta",
+            "❯ 3. [ ] Type something",
+            "  Submit",
+            "Enter to select · ↑/↓ to navigate · Esc to cancel",
+        ]);
+        // 次题（末题）走位到 Submit 的中间帧：焦点从首项移到推进行。
+        let q2_submit_focus = screen_lines(&[
+            " ☐ Second  ✔Submit  →",
+            "Second question?",
+            "  1. [✓] Gamma",
+            "  2. [ ] Delta",
+            "  3. [ ] Type something",
+            "❯   Submit",
+            "Enter to select · ↑/↓ to navigate · Esc to cancel",
+        ]);
+        let q2_checked = screen_lines(&[
+            " ☐ Second  ✔Submit  →",
+            "Second question?",
+            "❯ 1. [✓] Gamma",
+            "  2. [ ] Delta",
+            "  3. [ ] Type something",
+            "  Submit",
+            "Enter to select · ↑/↓ to navigate · Esc to cancel",
+        ]);
+        let review = screen_lines(&[
+            " Review your answers",
+            " ● First question?",
+            " → Alpha",
+            " ● Second question?",
+            " → Gamma",
+            " 1. Submit answers",
+            " Ready to submit your answers?",
+        ]);
+        // 额度错误终态 + **可核验的活动区域边界**：带草稿的输入区 + 状态行
+        // （1B fix4：单独的 ● 错误行不构成离场证据）。
+        // **真正无输入提示**（1B fix6 · 任务 1 验收）：没有任何 `❯` / `>` 行，
+        // 也没有旧屏成功文案——离场只能由「确认后新出现的终态回合」证明。
+        let quota_exit = exit_override.unwrap_or_else(|| {
+            screen_lines(&[
+                "✻ Thinking…",
+                "● API Error: 400 invalid_request_error (credit balance too low)",
+            ])
+        });
+        // Script 每次成功按键推进一格，必须与生产的逐键重绘节奏对齐：
+        // ① q1 屏 → space 切勾 → (q1_checked) → down 走位 → (q1_checked) →
+        // ② down 走到 Next → (q1_checked) → enter 切题 → (q2) → space 切勾 →
+        // (q2_checked) → down 走位 → (q2_checked) → down 到 Submit → (q2_submit_focus)
+        // → enter 进 Review → (review) → 确认键 → (quota_exit)。
+        // 简化：多余拍由"重复末元素"语义吸收，只保证关键跃迁点正确。
+        // 每次成功按键推进一格；`current()` 重复末元素。确认键之前最多读 3 拍
+        // （重读 + 最终屏重验），其后进入回执轮询 → 必须让退出帧成为可到达拍。
+        let script = stage_screen::Script::new(vec![
+            q1.clone(),
+            q1_checked,         // space
+            q1_focus2,          // down
+            q1_focus3,          // down
+            q1_focus_next,      // down → 焦点在 Next
+            q2.clone(),         // enter → 切到次题
+            q2_checked,         // space
+            q2_focus2,          // down
+            q2_focus3,          // down
+            q2_submit_focus,    // 焦点到 Submit
+            review.clone(),     // enter → Review（读到即进确认段）
+            quota_exit.clone(), // 确认键发送成功 → 额度错误终态
+            quota_exit.clone(),
+        ]);
+        let inner = FakeInjector::bound();
+        let adv = Arc::new(AdvancingInjector {
+            inner: inner.clone(),
+            script: script.clone(),
+            failing: false,
+            drop_final_confirm_fact: drop_final_fact,
+            final_confirm_other_target: other_target,
+        });
+        // 屏探针：登记 TerminalApp 合成目标（绑定目标证据），并在屏面到达退出帧的
+        // 那一刻把成功 tool_result 追加进转写（模拟 Claude 答完落盘）。
+        let probe_pid = pid;
+        let other_target_flag = other_target;
+        let probe_script = script.clone();
+        let probe_transcript = transcript.clone();
+        let appended = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let tail_reads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let tail_reads_probe = tail_reads.clone();
+        let appended_flag = appended.clone();
+        let quit_screen = quota_exit.clone();
+        let answered_line = answered.clone();
+        let probe: Arc<ScreenProbeFn> = Arc::new(move |_sid, actual_pid| {
+            assert_eq!(actual_pid, probe_pid);
+            let tty = format!("/dev/ttys{probe_pid:03}");
+            let frame = probe_script.current();
+            // 反例开关：**到达退出帧之后**才把读回目标换成另一个（启动时间不同），
+            // 使「回读帧来源」与写前绑定的目标不一致；写前读取仍用原目标。
+            let at_exit = frame.as_deref() == Some(quit_screen.as_slice());
+            let identity_start = if other_target_flag && at_exit {
+                "other-terminal-session".to_string()
+            } else {
+                format!("terminal-app-{probe_pid}")
+            };
+            let _ = ScreenReadTarget::record_synthetic(
+                probe_pid,
+                ScreenReadTarget {
+                    identity: TargetIdentity {
+                        tty: tty.clone(),
+                        start: identity_start,
+                        foreground: true,
+                    },
+                    host: MacTerminalHost::TerminalApp { tty },
+                },
+            );
+            if frame.as_deref() == Some(quit_screen.as_slice()) {
+                tail_reads_probe.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }
+            if frame.as_deref() == Some(quit_screen.as_slice())
+                && !appended_flag.swap(true, std::sync::atomic::Ordering::SeqCst)
+            {
+                use std::io::Write as _;
+                let mut file = std::fs::OpenOptions::new()
+                    .append(true)
+                    .open(&probe_transcript)
+                    .unwrap();
+                writeln!(file, "{answered_line}").unwrap();
+            }
+            frame
+        });
+        let mut state = question_state_full(
+            adv,
+            Box::new(|_, _, _| Err("测试桩：未注入内容源".to_string())),
+            probe,
+        );
+        Arc::get_mut(&mut state).unwrap().fresh_session_snapshot = Box::new(move |_| {
+            let session = inj_sess(
+                sid,
+                crate::session::AgentType::Claude,
+                pid,
+                crate::session::SessionStatus::Waiting,
+            );
+            crate::adapter::scan_bus::FreshSnapshot::from(crate::session::SessionsResponse {
+                sessions: vec![session],
+                total_count: 1,
+                waiting_count: 1,
+            })
+        });
+        persist_named_device(&state, "mm", "测试设备");
+        let app = router(state.clone());
+        let get = app
+            .oneshot(req(
+                "GET",
+                &format!("/m/api/v1/session-question?session_id={sid}"),
+                Some("mam_device=mm"),
+                None,
+            ))
+            .await
+            .unwrap();
+        let info: serde_json::Value = serde_json::from_str(&body_string(get).await).unwrap();
+        assert_eq!(info["source"], "scan", "必须走 scan 原生补证通道：{info}");
+        assert_eq!(info["screenProbeAvailable"], true, "{info}");
+        assert_eq!(info["batchSupported"], true, "{info}");
+        let anchor = info["questionnaireAnchor"]
+            .as_str()
+            .expect("scan 原生锚必须签发")
+            .to_string();
+
+        let body = serde_json::json!({
+            "sessionId": sid,
+            "questionId": anchor,
+            "questionnaireAnchor": anchor,
+            "answers": [
+                {"questionIndex":0,"selectedIndex":null,"selectedIndices":[0],"freeText":null},
+                {"questionIndex":1,"selectedIndex":null,"selectedIndices":[0],"freeText":null}
+            ]
+        })
+        .to_string();
+        let app2 = router(state.clone());
+        let response = app2
+            .oneshot(req(
+                "POST",
+                "/m/api/v1/session-question/submit-batch",
+                Some("mam_device=mm"),
+                Some(&body),
+            ))
+            .await
+            .unwrap();
+        let result: serde_json::Value = serde_json::from_str(&body_string(response).await).unwrap();
+
+        // 最终确认键实际派发次数（精确计数，不把进入 Review 的 enter 算进来）。
+        let keys: Vec<String> = inner
+            .recorded_key_specs()
+            .into_iter()
+            .map(|(_, key, _)| key)
+            .collect();
+        let confirm_sends = keys.iter().filter(|k| k.as_str() == "1").count();
+        // **最终确认之后零额外发键**：确认键是最后一次派发。
+        let first_confirm = keys.iter().position(|k| k.as_str() == "1");
+        let keys_after_confirm = first_confirm
+            .map(|idx| keys.len().saturating_sub(idx + 1))
+            .unwrap_or(0);
+        let settled = state
+            .store
+            .with(|conn| crate::database::dao::question_attempt::attempt_state(conn, sid, &anchor))
+            .ok()
+            .flatten()
+            .map(|(_, s)| s);
+        (
+            result,
+            confirm_sends,
+            keys_after_confirm,
+            settled,
+            tail_reads.load(std::sync::atomic::Ordering::SeqCst),
+            appended.load(std::sync::atomic::Ordering::SeqCst),
+        )
+    }
+
+    /// 正例：真实 scan 装配 + 精确一次最终确认 + 严格原生回执 → submitted/verified，
+    /// 宿主 attempt=verified。
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn batch_scan_native_receipt_verifies_attempt_without_screen_receipt() {
+        let (result, confirm_sends, keys_after_confirm, settled, tail_reads, appended) =
+            run_batch_scan_native_case(false, false).await;
+        assert_eq!(
+            keys_after_confirm, 0,
+            "最终确认之后不得再有额外发键：{result}"
+        );
+        assert_eq!(confirm_sends, 1, "最终确认键必须恰好发出一次：{result}");
+        assert_eq!(
+            result["status"], "submitted",
+            "无旧屏回执文案时必须由严格原生回执定罪: {result}"
+        );
+        assert_eq!(result["deliveryStatus"], "verified", "{result}");
+        assert_eq!(result["completedCount"], 2, "{result}");
+        assert_eq!(
+            settled,
+            Some(crate::database::dao::question_attempt::AttemptState::Verified),
+            "宿主 attempt 必须结算为 verified"
+        );
+        // 【1B fix6 · 任务 1 验收】**显式断言退出帧与原生结果**：
+        // ① 确认后确实读到了退出帧（探针在退出帧上被调用过）；
+        // ② 同一时刻把成功 tool_result 追加进了原生转写（严格回执的来源就位）。
+        assert!(
+            tail_reads >= 1,
+            "正例必须真的读到退出帧（tail_reads={tail_reads}）"
+        );
+        assert!(appended, "正例必须真的追加了原生成功结果（回执来源）");
+    }
+
+    /// **端点反例 1（1B fix4）**：前键已派发、**最终确认键缺 typed fact** →
+    /// 即使退出帧与原生回执都成立，也不得 verified。
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn batch_scan_endpoint_rejects_missing_final_fact_despite_prior_keys() {
+        let (result, confirm_sends, keys_after_confirm, settled, tail_reads, appended) =
+            run_batch_scan_native_case(true, false).await;
+        let _ = (tail_reads, appended);
+        assert_eq!(confirm_sends, 1, "本反例里最终键确实发出过一次");
+        assert_eq!(
+            keys_after_confirm, 0,
+            "最终确认之后不得补发任何键（含重投最终键）：{result}"
+        );
+        assert_eq!(
+            result["status"], "stopped",
+            "最终键缺 fact 不得转 submitted: {result}"
+        );
+        assert_eq!(result["reasonCode"], "verify_timeout", "{result}");
+        assert_eq!(
+            result["deliveryStatus"], "possibly_delivered",
+            "已发键但无法确认 → 必须按可能已投递上报: {result}"
+        );
+        assert_eq!(
+            settled,
+            Some(crate::database::dao::question_attempt::AttemptState::Possibly),
+            "宿主 attempt 必须结算为 Possibly（继续阻断），而不是仅『非 Verified』"
+        );
+    }
+
+    /// **端点反例（1B fix6 · 任务 1）**：确认后只有「旧额度文案 + 本卷半帧」→
+    /// 不得 verified（终态证据必须属于确认后新出现的同一回合）。
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn batch_scan_endpoint_rejects_stale_quota_plus_new_half_frame() {
+        let exit = screen_lines(&[
+            "● API Error: 400 invalid_request_error (credit balance too low)",
+            "● Second question?",
+        ]);
+        let (result, confirm_sends, keys_after_confirm, settled, tail_reads, appended) =
+            run_batch_scan_native_case_with_exit(true, false, Some(exit)).await;
+        let _ = (tail_reads, appended);
+        assert_eq!(confirm_sends, 1);
+        assert_eq!(keys_after_confirm, 0);
+        assert_eq!(result["status"], "stopped", "{result}");
+        assert_eq!(result["reasonCode"], "verify_timeout", "{result}");
+        assert_eq!(result["deliveryStatus"], "possibly_delivered", "{result}");
+        assert_eq!(
+            settled,
+            Some(crate::database::dao::question_attempt::AttemptState::Possibly),
+            "宿主 attempt 必须为 Possibly"
+        );
+    }
+
+    /// **端点反例（1B fix6 · 任务 1）**：旧提示符 + 当前卷**短标题** → 不得 verified。
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn batch_scan_endpoint_rejects_stale_prompt_with_current_short_title() {
+        let exit = screen_lines(&["❯", "  ? for shortcuts", "● B"]);
+        let (result, confirm_sends, keys_after_confirm, settled, tail_reads, appended) =
+            run_batch_scan_native_case_with_exit(true, false, Some(exit)).await;
+        let _ = (tail_reads, appended);
+        assert_eq!(confirm_sends, 1);
+        assert_eq!(keys_after_confirm, 0);
+        assert_eq!(result["status"], "stopped", "{result}");
+        assert_eq!(result["reasonCode"], "verify_timeout", "{result}");
+        assert_eq!(result["deliveryStatus"], "possibly_delivered", "{result}");
+        assert_eq!(
+            settled,
+            Some(crate::database::dao::question_attempt::AttemptState::Possibly),
+            "宿主 attempt 必须为 Possibly"
+        );
+    }
+
+    /// **端点反例（1B fix6 · 任务 1）**：**错目标帧带旧成功文案** → 不得 verified。
+    /// 这是旧屏分支绕过同帧目标核验的可利用形态：文案成立但目标不同源。
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn batch_scan_endpoint_rejects_other_target_with_legacy_success_copy() {
+        // 退出帧带旧屏成功文案（`User answered Claude's questions:`）。
+        let exit = screen_lines(&[
+            "● User answered Claude's questions:",
+            "  ⎿  First question? → Alpha",
+            "  ⎿  Second question? → Gamma",
+        ]);
+        let (result, confirm_sends, keys_after_confirm, settled, tail_reads, appended) =
+            run_batch_scan_native_case_with_exit(false, true, Some(exit)).await;
+        let _ = (tail_reads, appended);
+        assert_eq!(confirm_sends, 1);
+        assert_eq!(keys_after_confirm, 0, "确认后不得补发：{result}");
+        assert_eq!(
+            result["status"], "stopped",
+            "错目标 + 旧成功文案不得转 submitted: {result}"
+        );
+        assert_eq!(result["reasonCode"], "verify_timeout", "{result}");
+        assert_eq!(result["deliveryStatus"], "possibly_delivered", "{result}");
+        assert_eq!(
+            settled,
+            Some(crate::database::dao::question_attempt::AttemptState::Possibly),
+            "宿主 attempt 必须为 Possibly"
+        );
+    }
+
+    /// **端点反例 2（1B fix4）**：退出帧来自**另一个终端目标** → 不得 verified。
+    /// 退出帧改由另一个合成目标返回，写前绑定的目标与回读目标不一致。
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn batch_scan_endpoint_rejects_exit_frame_from_other_target() {
+        let (result, confirm_sends, keys_after_confirm, settled, tail_reads, appended) =
+            run_batch_scan_native_case(false, true).await;
+        let _ = (tail_reads, appended);
+        assert_eq!(confirm_sends, 1);
+        assert_eq!(
+            keys_after_confirm, 0,
+            "最终确认之后不得补发任何键：{result}"
+        );
+        assert_eq!(
+            result["status"], "stopped",
+            "错目标的退出帧不得转 submitted: {result}"
+        );
+        assert_eq!(
+            result["reasonCode"], "verify_timeout",
+            "错目标帧必须报 verify_timeout（不能是数据/输入类错误）: {result}"
+        );
+        assert_eq!(
+            result["deliveryStatus"], "possibly_delivered",
+            "目标不符时已发键 → 必须按可能已投递上报: {result}"
+        );
+        assert_eq!(
+            settled,
+            Some(crate::database::dao::question_attempt::AttemptState::Possibly),
+            "宿主 attempt 必须结算为 Possibly（继续阻断）"
+        );
+    }
+
+    #[tokio::test]
+    async fn session_question_batch_submits_real_claude_multiselect() {
+        let initial = screen_fixtures::multi_option_focus();
+        let checked = screen_fixtures::multi_option_focus_checked();
+        let focus = |index: usize| {
+            checked
+                .iter()
+                .map(|line| {
+                    let unfocused = line.replace("❯ 1.", "  1.");
+                    match index {
+                        2 => unfocused.replace(" 2. [ ] Banana", " ❯ 2. [ ] Banana"),
+                        3 => unfocused.replace(" 3. [ ] Peach", " ❯ 3. [ ] Peach"),
+                        4 => {
+                            unfocused.replace(" 4. [ ] Type something", " ❯ 4. [ ] Type something")
+                        }
+                        _ => unfocused,
+                    }
+                })
+                .collect::<Vec<_>>()
+        };
+        let review: Vec<String> = screen_fixtures::review()
+            .into_iter()
+            .map(|line| {
+                if line.contains("Banana, Apple") {
+                    " → Apple".to_string()
+                } else {
+                    line
+                }
+            })
+            .collect();
+        let (mut state, fake, _) = stage_rig(
+            vec![
+                initial,
+                checked.clone(),
+                focus(2),
+                focus(3),
+                focus(4),
+                screen_fixtures::submit_focused(),
+                review,
+                screen_fixtures::answered(),
+            ],
+            false,
+        );
+        Arc::get_mut(&mut state).unwrap().fresh_session_snapshot = Box::new(|_| {
+            let session = inj_sess(
+                "batch-submit-unique",
+                crate::session::AgentType::Claude,
+                357,
+                crate::session::SessionStatus::Waiting,
+            );
+            crate::adapter::scan_bus::FreshSnapshot::from(crate::session::SessionsResponse {
+                sessions: vec![session],
+                total_count: 1,
+                waiting_count: 1,
+            })
+        });
+        mark_question(&state, "claude", "batch-submit-unique", Q_MULTI_PAYLOAD);
+        let state_for_settle = state.clone();
+        let app = router(state);
+        let response = app
+            .clone()
+            .oneshot(req(
+                "GET",
+                "/m/api/v1/session-question?session_id=batch-submit-unique",
+                Some("mam_device=mm"),
+                None,
+            ))
+            .await
+            .unwrap();
+        let info: serde_json::Value = serde_json::from_str(&body_string(response).await).unwrap();
+        let anchor = info["questionnaireAnchor"].as_str().unwrap();
+        let body = serde_json::json!({"sessionId":"batch-submit-unique", "questionId":anchor, "questionnaireAnchor":anchor, "answers":[{"questionIndex":0,"selectedIndices":[0]}]}).to_string();
+        let response = app
+            .oneshot(req(
+                "POST",
+                "/m/api/v1/session-question/submit-batch",
+                Some("mam_device=mm"),
+                Some(&body),
+            ))
+            .await
+            .unwrap();
+        let result: serde_json::Value = serde_json::from_str(&body_string(response).await).unwrap();
+        assert_eq!(result["status"], "submitted", "{result}");
+        assert_eq!(result["completedCount"], 1);
+        assert_eq!(result["deliveryStatus"], "verified", "{result}");
+        // **1B fix2 · attempt 结算联动**：submitted / verified 必须由宿主账本把
+        // **本次** attempt 结算为 verified（完成计数或回执文案都不算结算证据）。
+        // 本用例请求体未带 attemptId → 宿主生成 srv-*；按 (session, anchor) 读回
+        // 唯一行（端点主流程读回同一行结算，不依赖客户端声明）。
+        let settled = state_for_settle.store.with(|conn| {
+            crate::database::dao::question_attempt::attempt_state(
+                conn,
+                "batch-submit-unique",
+                anchor,
+            )
+        });
+        assert_eq!(
+            settled.unwrap().map(|(_, state)| state),
+            Some(crate::database::dao::question_attempt::AttemptState::Verified),
+            "宿主 attempt 必须结算为 verified（不是计数证据）"
+        );
+        let keys: Vec<_> = fake
+            .recorded_keys()
+            .into_iter()
+            .map(|(_, key)| key)
+            .collect();
+        assert_eq!(
+            keys,
+            ["space", "down", "down", "down", "down", "enter", "1"]
+        );
+    }
+
+    /// **OpenCode / Kimi 原生事件身份直连批量链路**（Task 11）：消息尾的
+    /// `event_id`（part id / toolCallId）直接充当问卷实例；GET 签发 anchor，POST
+    /// 同锚放行到执行层；扫描期间实例变化（同一内容新事件）→ `anchor_mismatch`
+    /// 零发键。
+    #[tokio::test]
+    async fn opencode_and_kimi_native_event_ids_anchor_batch_and_stale_is_rejected() {
+        const PAYLOAD: &str = r#"{"questions":[{"header":"H","question":"Q?","options":[{"label":"A"},{"label":"B"}]}]}"#;
+        for (tool, agent, pid) in [
+            ("opencode", crate::session::AgentType::OpenCode, 271u32),
+            ("kimi", crate::session::AgentType::Kimi, 272u32),
+        ] {
+            let sid = format!("sess_native_event_{tool}");
+            let event_id = std::sync::Arc::new(std::sync::Mutex::new(format!("{tool}:native:1")));
+            let source_id = event_id.clone();
+            let payload = PAYLOAD.to_string();
+            let (mut state, fake, _script) =
+                single_tool_scripted_state(agent.clone(), &sid, pid, vec![Vec::new()]);
+            let source_for_messages = source_id.clone();
+            Arc::get_mut(&mut state).unwrap().message_source = Box::new(move |_, _, _| {
+                Ok(crate::remote::content::MessagesPage {
+                    older_before: None,
+                    dsh_model_summary: None,
+                    messages: vec![crate::remote::content::SessionMessage {
+                        media: Vec::new(),
+                        blocks: Vec::new(),
+                        seq: 1,
+                        role: "assistant".into(),
+                        kind: "tool-call".into(),
+                        content: "question".into(),
+                        ts: Some(1000),
+                        tool_name: Some("question".into()),
+                        tool_args: Some(payload.clone()),
+                        collapsed: true,
+                        event_id: Some(source_for_messages.lock().unwrap().clone()),
+                    }],
+                    truncated: false,
+                    cwd: None,
+                })
+            });
+            persist_named_device(&state, "mm", "测试设备");
+            // 原生当前待答证据：测试注入与 message_source 同源的 event_id；
+            // 作用域守卫在用例结束恢复 None（配对清理）。
+            let evidence_id = source_id.clone();
+            let _native_evidence = crate::remote::content::with_native_evidence_override(
+                &sid,
+                Box::new(move |_, _, _| Some(evidence_id.lock().unwrap().clone())),
+            );
+            let app = router(state);
+            let response = app
+                .clone()
+                .oneshot(req(
+                    "GET",
+                    &format!("/m/api/v1/session-question?session_id={sid}"),
+                    Some("mam_device=mm"),
+                    None,
+                ))
+                .await
+                .unwrap();
+            if tool == "opencode" {
+                assert_eq!(response.status(), 409);
+                assert!(body_string(response).await.contains("OC_LEGACY_DISABLED"));
+                assert!(fake.recorded_keys().is_empty() && fake.recorded().is_empty());
+                continue;
+            }
+            let info: serde_json::Value =
+                serde_json::from_str(&body_string(response).await).unwrap();
+            assert_eq!(info["available"], true, "{tool}: {info}");
+            assert_eq!(info["batchSupported"], true, "{tool}: {info}");
+            // Minor 1：批量自由文本能力位——OpenCode 恒 false（批量自由文本未
+            // 交付，端点 terminal_input_required 前截）；Kimi 在非 macOS 为 true。
+            assert_eq!(
+                info["batchFreeTextSupported"],
+                tool == "kimi" && !cfg!(target_os = "macos"),
+                "{tool}: 批量自由文本能力位必须与批量端点支持面一致：{info}"
+            );
+            let anchor = info["questionnaireAnchor"]
+                .as_str()
+                .expect("原生事件 id 必须签发 anchor")
+                .to_owned();
+            let body = serde_json::json!({"sessionId":sid,"agentType":tool,"questionId":anchor,"questionnaireAnchor":anchor,"answers":[{"questionIndex":0,"selectedIndex":0}]}).to_string();
+            let response = app
+                .oneshot(req(
+                    "POST",
+                    "/m/api/v1/session-question/submit-batch",
+                    Some("mam_device=mm"),
+                    Some(&body),
+                ))
+                .await
+                .unwrap();
+            let result: serde_json::Value =
+                serde_json::from_str(&body_string(response).await).unwrap();
+            assert_ne!(
+                result["reasonCode"], "anchor_unverifiable",
+                "{tool} 原生实例必须可锚定：{result}"
+            );
+            assert_ne!(
+                result["reasonCode"], "anchor_mismatch",
+                "{tool} 同锚必须放行到执行层：{result}"
+            );
+
+            // 同一正文、新原生事件 id（模拟 Clear/Mark 之后的新实例）→ 旧 anchor 拒。
+            let (stale_app, stale_fake) = {
+                let payload = PAYLOAD.to_string();
+                let (mut state, stale_fake, _script) =
+                    single_tool_scripted_state(agent, &sid, pid, vec![Vec::new()]);
+                Arc::get_mut(&mut state).unwrap().message_source = Box::new(move |_, _, _| {
+                    Ok(crate::remote::content::MessagesPage {
+                        older_before: None,
+                        dsh_model_summary: None,
+                        messages: vec![crate::remote::content::SessionMessage {
+                            media: Vec::new(),
+                            blocks: Vec::new(),
+                            seq: 1,
+                            role: "assistant".into(),
+                            kind: "tool-call".into(),
+                            content: "question".into(),
+                            ts: Some(2000),
+                            tool_name: Some("question".into()),
+                            tool_args: Some(payload.clone()),
+                            collapsed: true,
+                            event_id: Some(format!("{tool}:native:2")),
+                        }],
+                        truncated: false,
+                        cwd: None,
+                    })
+                });
+                persist_named_device(&state, "mm", "测试设备");
+                (router(state), stale_fake)
+            };
+            let body = serde_json::json!({"sessionId":sid,"agentType":tool,"questionId":anchor.clone(),"questionnaireAnchor":anchor.clone(),"answers":[{"questionIndex":0,"selectedIndex":0}]}).to_string();
+            let response = stale_app
+                .oneshot(req(
+                    "POST",
+                    "/m/api/v1/session-question/submit-batch",
+                    Some("mam_device=mm"),
+                    Some(&body),
+                ))
+                .await
+                .unwrap();
+            let result: serde_json::Value =
+                serde_json::from_str(&body_string(response).await).unwrap();
+            assert_eq!(result["status"], "rejected", "{tool}: {result}");
+            assert!(
+                result["reasonCode"] == "anchor_mismatch"
+                    || result["reasonCode"] == "generation_unproven",
+                "旧实例必须零发键并给出拒绝回执: {result}"
+            );
+            assert!(
+                stale_fake.recorded_keys().is_empty() && stale_fake.recorded().is_empty(),
+                "{tool} 旧实例锚点必须零发键：{result}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn session_question_batch_auth_and_empty_request() {
+        let state = question_state(FakeInjector::ok());
+        persist_named_device(&state, "mm", "测试设备");
+        let app = router(state);
+        let path = "/m/api/v1/session-question/submit-batch";
+        let body = r#"{"sessionId":"","questionId":"","questionnaireAnchor":"","answers":[]}"#;
+        let denied = app
+            .clone()
+            .oneshot(req("POST", path, None, Some(body)))
+            .await
+            .unwrap();
+        assert_eq!(denied.status(), 403);
+        let invalid = app
+            .oneshot(req("POST", path, Some("mam_device=mm"), Some(body)))
+            .await
+            .unwrap();
+        assert_eq!(invalid.status(), 400);
+    }
+
+    #[tokio::test]
+    async fn session_question_batch_anchor_and_screen_unavailable() {
+        let fake = FakeInjector::ok();
+        let state = question_state(fake.clone());
+        persist_named_device(&state, "mm", "测试设备");
+        mark_question(&state, "claude", "sess_u", Q_SINGLE_PAYLOAD);
+        let app = router(state);
+        let get = app
+            .clone()
+            .oneshot(req(
+                "GET",
+                "/m/api/v1/session-question?session_id=sess_u",
+                Some("mam_device=mm"),
+                None,
+            ))
+            .await
+            .unwrap();
+        let value: serde_json::Value = serde_json::from_str(&body_string(get).await).unwrap();
+        let anchor = value["questionnaireAnchor"].as_str().unwrap();
+        assert_eq!(value["questionId"], anchor);
+        assert_eq!(value["screenProbeAvailable"], false);
+        assert_eq!(value["available"], true);
+        assert!(value["questions"].is_array());
+        let path = "/m/api/v1/session-question/submit-batch";
+        for (id, expected) in [("stale", "rejected"), (anchor, "unavailable")] {
+            let body = serde_json::json!({"sessionId":"sess_u", "questionId":id, "questionnaireAnchor":anchor,
+                "answers":[{"questionIndex":0,"selectedIndex":0}]}).to_string();
+            let response = app
+                .clone()
+                .oneshot(req("POST", path, Some("mam_device=mm"), Some(&body)))
+                .await
+                .unwrap();
+            assert_eq!(response.status(), 200);
+            let value: serde_json::Value =
+                serde_json::from_str(&body_string(response).await).unwrap();
+            assert_eq!(value["status"], expected);
+            if expected == "rejected" {
+                assert_eq!(value["reasonCode"], "anchor_mismatch");
+            }
+        }
+        assert!(fake.recorded_keys().is_empty());
+        assert!(fake.recorded().is_empty());
+    }
+
+    #[tokio::test]
+    async fn session_question_batch_scripted_toggle_stops_without_replay() {
+        let page = screen_fixtures::multi_option_focus();
+        let (state, fake, _) = single_tool_scripted_state(
+            crate::session::AgentType::Claude,
+            "claude-batch-toggle-stop",
+            32,
+            vec![page.clone(), page],
+        );
+        mark_question(
+            &state,
+            "claude",
+            "claude-batch-toggle-stop",
+            Q_MULTI_PAYLOAD,
+        );
+        let app = router(state);
+        let get = app
+            .clone()
+            .oneshot(req(
+                "GET",
+                "/m/api/v1/session-question?session_id=claude-batch-toggle-stop",
+                Some("mam_device=mm"),
+                None,
+            ))
+            .await
+            .unwrap();
+        let value: serde_json::Value = serde_json::from_str(&body_string(get).await).unwrap();
+        assert_eq!(value["screenProbeAvailable"], true);
+        let anchor = value["questionnaireAnchor"].as_str().unwrap();
+        let body = serde_json::json!({"sessionId":"claude-batch-toggle-stop", "questionId":anchor, "questionnaireAnchor":anchor,
+            "answers":[{"questionIndex":0,"selectedIndices":[0]}]}).to_string();
+        let response = app
+            .oneshot(req(
+                "POST",
+                "/m/api/v1/session-question/submit-batch",
+                Some("mam_device=mm"),
+                Some(&body),
+            ))
+            .await
+            .unwrap();
+        let value: serde_json::Value = serde_json::from_str(&body_string(response).await).unwrap();
+        assert_eq!(value["status"], "stopped");
+        assert_eq!(value["reasonCode"], "toggle_unverified");
+        assert_eq!(
+            fake.recorded_keys()
+                .iter()
+                .filter(|(_, key)| key == "space")
+                .count(),
+            1
+        );
+    }
+
+    #[tokio::test]
+    async fn session_question_batch_kimi_text_never_sends_enter() {
+        let payload = r#"{"questions":[{"header":"Intent","question":"What did you mean by \"plan off\"?","options":[{"label":"Exit plan mode"},{"label":"Start a task first"},{"label":"Nothing / accidental"}]},{"header":"B","question":"Second question?","options":[{"label":"Beta"}]}]}"#;
+        let initial: Vec<String> =
+            include_str!("../../../tests/fixtures/e-stage2/kimi-211-question-single.txt")
+                .lines()
+                .filter(|s| !s.starts_with('#'))
+                .map(str::to_string)
+                .collect();
+        let editor: Vec<String> =
+            include_str!("../../../tests/fixtures/e-stage2/kimi-211-other-editor.txt")
+                .lines()
+                .filter(|s| !s.starts_with('#'))
+                .map(|s| s.replace("probe-test-", ""))
+                .collect();
+        let written = editor
+            .iter()
+            .map(|s| s.replace("Other:", "Other: custom answer"))
+            .collect::<Vec<_>>();
+        let (mut state, fake, _) = single_tool_scripted_state(
+            crate::session::AgentType::Kimi,
+            "kimi-batch-free-text",
+            56,
+            vec![initial, editor, written],
+        );
+        mark_question(&state, "kimi", "kimi-batch-free-text", payload);
+        let (instance, _) = state
+            .store
+            .with(|conn| {
+                crate::database::dao::question_wait::instance_payload_of(
+                    conn,
+                    "kimi",
+                    "kimi-batch-free-text",
+                )
+            })
+            .unwrap();
+        let _native =
+            attach_native_question_event(&mut state, "kimi-batch-free-text", payload, &instance);
+        let app = router(state);
+        let get = app
+            .clone()
+            .oneshot(req(
+                "GET",
+                "/m/api/v1/session-question?session_id=kimi-batch-free-text",
+                Some("mam_device=mm"),
+                None,
+            ))
+            .await
+            .unwrap();
+        let value: serde_json::Value = serde_json::from_str(&body_string(get).await).unwrap();
+        let anchor = value["questionnaireAnchor"].as_str().unwrap();
+        let body = serde_json::json!({"sessionId":"kimi-batch-free-text", "questionId":anchor, "questionnaireAnchor":anchor,
+            "answers":[{"questionIndex":0,"freeText":"custom answer"},{"questionIndex":1,"selectedIndex":0}]}).to_string();
+        let response = app
+            .oneshot(req(
+                "POST",
+                "/m/api/v1/session-question/submit-batch",
+                Some("mam_device=mm"),
+                Some(&body),
+            ))
+            .await
+            .unwrap();
+        let value: serde_json::Value = serde_json::from_str(&body_string(response).await).unwrap();
+        assert_eq!(value["status"], "stopped");
+        if cfg!(target_os = "macos") {
+            // 选项 A：macOS 无回车自由文本未交付 → 首键前停住。
+            assert_eq!(value["reasonCode"], "terminal_input_required");
+            assert!(fake.recorded().is_empty() && fake.recorded_keys().is_empty());
+        } else {
+            assert_eq!(value["reasonCode"], "kimi_manual_confirm_required");
+            assert_eq!(fake.recorded().len(), 1);
+            assert_eq!(
+                fake.recorded_keys()
+                    .iter()
+                    .map(|(_, key)| key.as_str())
+                    .collect::<Vec<_>>(),
+                vec!["4"]
+            );
+        }
+    }
+
     /// 问答应答（单选 select）：sess_v → 200 key_sent + FakeInjector 收到 (pid=32, "2")
     /// 恰一键（**无回车无 Esc**——探测 K1/K2：数字直接提交，后补 Esc 中断模型回合）+
     /// 审计 action=answer result=ok content=select#2。
@@ -10537,16 +19531,7 @@ mod tests {
             ],
             false,
         );
-        state.store.with(|conn| {
-            crate::database::dao::question_wait::mark(
-                conn,
-                "claude",
-                "sess_v",
-                1_000,
-                "等待回答",
-                Some(Q_SINGLE_PAYLOAD),
-            )
-        });
+        mark_question(&state, "claude", "sess_v", Q_SINGLE_PAYLOAD);
         let app = router(state.clone());
         let r = app
             .clone()
@@ -10762,11 +19747,91 @@ mod tests {
         /// 失败开关（透传给内层；本包装只需知道「是否推进」——失败时不推进，因为
         /// 没送到终端就不会重绘）
         failing: bool,
+        /// **测试专用**：最终确认键（`1`）不发 typed fact（模拟前键已派发、最终键
+        /// 缺失结构化事实）。`false` = 正常上报 Dispatched。
+        #[cfg(target_os = "macos")]
+        drop_final_confirm_fact: bool,
+        /// **测试专用**：最终确认键改用另一个终端目标派发（模拟退出帧来自别处）。
+        #[cfg(target_os = "macos")]
+        final_confirm_other_target: bool,
     }
 
     impl crate::inject::engine::Injector for AdvancingInjector {
         fn name(&self) -> &'static str {
             self.inner.name()
+        }
+        /// **测试缝**：把最终确认键的派发事实/目标做成可配置，供端点级反例
+        /// （最终键缺 fact / 退出帧来自另一目标）使用。其余键仍走默认实现
+        /// （真实 `Dispatched` + 真实 target）。
+        #[cfg(target_os = "macos")]
+        fn locate_and_send_key_bound_deadline_observed(
+            &self,
+            pid: u32,
+            key: &str,
+            spec: &crate::inject::families::FamilySpec,
+            deadline: Option<std::time::Instant>,
+            target: Option<&crate::inject::macos_console::ScreenReadTarget>,
+            verify: Option<&(dyn Fn(&[String]) -> Result<(), String> + '_)>,
+            pre_write: &dyn Fn() -> Result<(), String>,
+            observer: &dyn crate::inject::delivery_facts::DeliveryObserver,
+        ) -> Result<(), String> {
+            use crate::inject::delivery_facts::{DeliveryStage, StageOutcome, WriteDispatchFact};
+            if key != "1" {
+                return crate::inject::engine::Injector::locate_and_send_key_bound_deadline_observed(
+                    &*self.inner,
+                    pid,
+                    key,
+                    spec,
+                    deadline,
+                    target,
+                    verify,
+                    pre_write,
+                    observer,
+                )
+                .map(|()| {
+                    if !self.failing {
+                        self.script.advance();
+                    }
+                });
+            }
+            // 最终确认键：先跑写前检查，再按测试开关上报事实。
+            observer.stage(DeliveryStage::FinalScript, StageOutcome::NotEntered);
+            if let Err(error) = pre_write() {
+                observer.fact(WriteDispatchFact::NotStarted);
+                return Err(error);
+            }
+            // 目标由**读屏侧**模拟漂移（见 `run_batch_scan_native_case` 的 probe）：
+            // 这里只负责派发，不再改写绑定目标——否则「证明」与「回读」仍同源，
+            // 校验无从发现（这正是本反例要验证的边界）。
+            let _ = self.final_confirm_other_target;
+            let result = self.inner.locate_and_send_key_spec(pid, key, spec);
+            if result.is_ok() && !self.failing {
+                self.script.advance();
+            }
+            match &result {
+                Ok(()) if self.drop_final_confirm_fact => {
+                    // 明确**不上报** typed fact（缺失，不是 Dispatched）。
+                    observer.stage(DeliveryStage::FinalScript, StageOutcome::Written);
+                }
+                Ok(()) => {
+                    observer.fact(WriteDispatchFact::Dispatched);
+                    observer.stage(DeliveryStage::FinalScript, StageOutcome::Written);
+                }
+                Err(_) => {
+                    observer.fact(WriteDispatchFact::UnknownAfterStart);
+                    observer.stage(DeliveryStage::FinalScript, StageOutcome::Unknown);
+                }
+            }
+            result
+        }
+        fn supports_draft_injection(&self) -> bool {
+            self.inner.supports_draft_injection()
+        }
+        /// 转发内层的能力位（否则 scan 原生补证 / 绑定目标类用例拿到默认 false，
+        /// 装配层与真实注入器语义不一致——1B fix3 任务 1 的真实 scan 用例暴露）。
+        #[cfg(target_os = "macos")]
+        fn requires_bound_target(&self) -> bool {
+            self.inner.requires_bound_target()
         }
         fn locate_and_inject(&self, pid: u32, text: &str) -> Result<(), String> {
             let r = self.inner.locate_and_inject(pid, text);
@@ -10806,6 +19871,114 @@ mod tests {
             }
             r
         }
+        fn locate_and_inject_draft_spec(
+            &self,
+            pid: u32,
+            text: &str,
+            _spec: &crate::inject::families::FamilySpec,
+        ) -> Result<(), String> {
+            let result = self.inner.locate_and_inject(pid, text);
+            if result.is_ok() && !self.failing {
+                self.script.advance();
+            }
+            result
+        }
+        /// 【P1】checked 文本：先执行写前检查（测试假体必执行，不得静默跳过），
+        /// 再走与普通文本同一的脚本推进语义。
+        fn locate_and_inject_spec_checked(
+            &self,
+            pid: u32,
+            text: &str,
+            spec: &crate::inject::families::FamilySpec,
+            pre_write: &dyn Fn() -> Result<(), String>,
+        ) -> Result<(), String> {
+            pre_write()?;
+            self.locate_and_inject_spec(pid, text, spec)
+        }
+        // 脚本只在写入成功后推进。非 macOS 的批量路径必须重新读当前帧，
+        // 通过真实阶段机校验和写前闸，再由假注入器记账，不调用平台控制台。
+        #[cfg(not(target_os = "macos"))]
+        fn locate_and_send_key_verified_read(
+            &self,
+            pid: u32,
+            key: &str,
+            spec: &crate::inject::families::FamilySpec,
+            deadline: Option<std::time::Instant>,
+            verify: &dyn Fn(&[String]) -> Result<(), String>,
+            pre_write: &dyn Fn() -> Result<(), String>,
+        ) -> Result<(), String> {
+            let frame = self
+                .script
+                .current()
+                .ok_or("INJECT_SCREEN_ABORT: screen_unavailable")?;
+            verify(&frame)?;
+            self.locate_and_send_key_spec_deadline_checked(pid, key, spec, deadline, pre_write)
+        }
+
+        #[cfg(not(target_os = "macos"))]
+        fn locate_and_inject_text_draft_verified_read(
+            &self,
+            pid: u32,
+            text: &str,
+            spec: &crate::inject::families::FamilySpec,
+            deadline: Option<std::time::Instant>,
+            verify: &dyn Fn(&[String]) -> Result<(), String>,
+            pre_write: &dyn Fn() -> Result<(), String>,
+        ) -> Result<(), String> {
+            let frame = self
+                .script
+                .current()
+                .ok_or("INJECT_SCREEN_ABORT: screen_unavailable")?;
+            verify(&frame)?;
+            self.locate_and_inject_draft_spec_deadline_checked(pid, text, spec, deadline, pre_write)
+        }
+
+        fn locate_and_send_key_spec_deadline_checked(
+            &self,
+            pid: u32,
+            key: &str,
+            spec: &crate::inject::families::FamilySpec,
+            deadline: Option<std::time::Instant>,
+            pre_write: &dyn Fn() -> Result<(), String>,
+        ) -> Result<(), String> {
+            pre_write()?;
+            self.locate_and_send_key_spec_deadline(pid, key, spec, deadline)
+        }
+        fn locate_and_inject_draft_spec_deadline_checked(
+            &self,
+            pid: u32,
+            text: &str,
+            spec: &crate::inject::families::FamilySpec,
+            deadline: Option<std::time::Instant>,
+            pre_write: &dyn Fn() -> Result<(), String>,
+        ) -> Result<(), String> {
+            pre_write()?;
+            self.locate_and_inject_draft_spec_deadline(pid, text, spec, deadline)
+        }
+        fn locate_and_send_key_spec_deadline(
+            &self,
+            pid: u32,
+            key: &str,
+            spec: &crate::inject::families::FamilySpec,
+            deadline: Option<std::time::Instant>,
+        ) -> Result<(), String> {
+            if deadline.is_some_and(|d| std::time::Instant::now() >= d) {
+                return Err("INJECT_DEADLINE_EXPIRED".into());
+            }
+            self.locate_and_send_key_spec(pid, key, spec)
+        }
+        fn locate_and_inject_draft_spec_deadline(
+            &self,
+            pid: u32,
+            text: &str,
+            spec: &crate::inject::families::FamilySpec,
+            deadline: Option<std::time::Instant>,
+        ) -> Result<(), String> {
+            if deadline.is_some_and(|d| std::time::Instant::now() >= d) {
+                return Err("INJECT_DEADLINE_EXPIRED".into());
+            }
+            self.locate_and_inject_draft_spec(pid, text, spec)
+        }
     }
 
     /// 阶段机用例的 state：`question_state_full` + 脚本化屏读缝（会话清单同）。
@@ -10823,6 +19996,7 @@ mod tests {
     /// 阶段机用例的真机屏幕夹具（探测档案 2026-09-21 原文，逐字；与
     /// `inject::question::tests` 的同名夹具同源——两处都是「一份原文两处引用」，
     /// 端点侧需要独立可用的副本，否则测试模块间要提权互引）。
+    #[allow(dead_code)] // 平台专用用例门控后，部分夹具在 macOS 构建中无消费者
     mod screen_fixtures {
         fn lines(v: &[&str]) -> Vec<String> {
             v.iter().map(|s| s.to_string()).collect()
@@ -10966,6 +20140,10 @@ mod tests {
             inner: inner.clone(),
             script: script.clone(),
             failing,
+            #[cfg(target_os = "macos")]
+            drop_final_confirm_fact: false,
+            #[cfg(target_os = "macos")]
+            final_confirm_other_target: false,
         });
         let state = question_state_scripted(adv, script.clone());
         persist_named_device(&state, "mm", "测试设备");
@@ -10983,6 +20161,71 @@ mod tests {
                 "等待回答",
                 Some(payload),
             )
+        });
+        // round 5：证明绑定到本夹具真实写入的实例（tool/session/mark 来源）。
+        let instance = state.store.with(|conn| {
+            crate::database::dao::question_wait::instance_payload_of(conn, tool, sid)
+                .map(|(id, _)| id)
+                .unwrap_or_default()
+        });
+        crate::monitor::hooks::seed_generation_proof(tool, sid, "mark", &instance);
+    }
+
+    /// 给 OpenCode/Kimi 批量执行器提供**原生待答事件**（event_id 与 mark 实例一致），
+    /// 供首键前的原生来源复核。返回**配对清理守卫**——调用方必须绑定
+    /// （`let _g = ...`）使其活到用例结束，防止全局静态泄漏。真实 SQLite/wire
+    /// 全链请直接用 `attach_native_question_display_only`。
+    fn attach_native_question_event(
+        state: &mut Arc<RemoteState>,
+        sid: &str,
+        payload: &str,
+        instance: &str,
+    ) -> crate::remote::content::NativeEvidenceGuard {
+        let native_instance = instance.to_string();
+        let native_sid = sid.to_string();
+        let guard = crate::remote::content::with_native_evidence_override(
+            sid,
+            Box::new(move |_tool, query_sid, _limit| {
+                (query_sid == native_sid).then(|| native_instance.clone())
+            }),
+        );
+        attach_native_question_display_only(state, sid, payload, instance);
+        guard
+    }
+
+    /// 仅展示源（不设置原生证据覆盖）——真实 SQLite/wire 全链用。
+    fn attach_native_question_display_only(
+        state: &mut Arc<RemoteState>,
+        sid: &str,
+        payload: &str,
+        instance: &str,
+    ) {
+        let payload = payload.to_string();
+        let sid = sid.to_string();
+        let instance = instance.to_string();
+        Arc::get_mut(state).unwrap().message_source = Box::new(move |_, query_sid, _| {
+            if query_sid != sid {
+                return Err("unexpected sid".to_string());
+            }
+            Ok(crate::remote::content::MessagesPage {
+                older_before: None,
+                dsh_model_summary: None,
+                messages: vec![crate::remote::content::SessionMessage {
+                    media: Vec::new(),
+                    blocks: Vec::new(),
+                    seq: 1,
+                    role: "assistant".into(),
+                    kind: "tool-call".into(),
+                    content: "question".into(),
+                    ts: Some(1_000),
+                    tool_name: Some("question".into()),
+                    tool_args: Some(payload.clone()),
+                    collapsed: true,
+                    event_id: Some(instance.clone()),
+                }],
+                truncated: false,
+                cwd: None,
+            })
         });
     }
 
@@ -11207,16 +20450,7 @@ mod tests {
             }
         }
         let (state, fake, _script) = stage_rig(vec![stuck], true); // failing=true
-        state.store.with(|conn| {
-            crate::database::dao::question_wait::mark(
-                conn,
-                "claude",
-                "sess_ak",
-                1_000,
-                "等待回答",
-                Some(Q_MULTI_PAYLOAD),
-            )
-        });
+        mark_question(&state, "claude", "sess_ak", Q_MULTI_PAYLOAD);
         let app = router(state.clone());
         let r = app
             .oneshot(req(
@@ -11294,6 +20528,7 @@ mod tests {
     /// 内容 = 用户文本、**不带** `[mobile]` 签名；回执 `done:true` +
     /// `verified:true`；审计摘要 = `freeText::free-text`（**不含正文**）。
     /// 还原动作：把文本改走 `locate_and_send_key_spec`（键通道）→ 第二句断言先红。
+    #[cfg(not(target_os = "macos"))] // Windows 无回车文本通道；macOS 见下方拒绝用例
     #[tokio::test]
     async fn question_free_text_stage_happy_path_sends_text_via_text_channel() {
         let (state, fake, _script) = stage_rig(
@@ -11350,6 +20585,7 @@ mod tests {
     /// **丁T5 端到端⑦（自由作答文本归一）**：换行/控制字符经 `normalize_newlines`
     /// 后的形态进字符通道（**不含裸换行 / 控制字符**——注入通道安全面）。
     /// 还原动作：把归一那行删掉（直接投原文）→ 断言先红（文本里会出现裸换行）。
+    #[cfg(not(target_os = "macos"))] // Windows 无回车文本通道；macOS 见下方拒绝用例
     #[tokio::test]
     async fn question_free_text_text_is_normalized_before_injection() {
         let (state, fake, _script) = stage_rig(
@@ -11441,6 +20677,10 @@ mod tests {
             inner: inner.clone(),
             script: script.clone(),
             failing: false,
+            #[cfg(target_os = "macos")]
+            drop_final_confirm_fact: false,
+            #[cfg(target_os = "macos")]
+            final_confirm_other_target: false,
         });
         let session = inj_sess(sid, tool, pid, crate::session::SessionStatus::Waiting);
         let state = Arc::new(RemoteState {
@@ -11457,10 +20697,12 @@ mod tests {
                 }
             }),
             board_snapshot_source: None,
-            fresh_session_source: Box::new(move || crate::session::SessionsResponse {
-                sessions: vec![session.clone()],
-                total_count: 1,
-                waiting_count: 0,
+            fresh_session_snapshot: Box::new(move |_| {
+                crate::adapter::scan_bus::FreshSnapshot::from(crate::session::SessionsResponse {
+                    sessions: vec![session.clone()],
+                    total_count: 1,
+                    waiting_count: 0,
+                })
             }),
             store: crate::remote::pairing::DeviceStore::memory(),
             injector: adv,
@@ -11471,11 +20713,26 @@ mod tests {
             confirm_probe: std::sync::Arc::new(|_, _, _| true),
             dialog_probe: std::sync::Arc::new(|_, _| None),
             screen_probe: script.probe(),
-            host_source: Box::new(|| serde_json::Value::Null),
+            // 测试夹具默认下发稳定 hostId：C04/R05 之后，确认类端点会拿它
+            // 与请求携带的 `expectedHostId` 比对（缺字段/空串同样 409；测试请求经
+            // `req()` 自动补齐夹具 hostId）。
+            host_source: Box::new(|| {
+                serde_json::json!({
+                    "host": {
+                        "hostId": "test-host-stable",
+                        "name": "test-host",
+                        "platform": "macos",
+                        "version": "0.0.0-test",
+                    }
+                })
+            }),
+            confirm_source: Box::new(|_, _, _| Err("测试桩：未注入严格确认源".to_string())),
             message_source: Box::new(|_, _, _| Err("测试桩：未注入内容源".to_string())),
             path_source: Box::new(|_, _, _| (Vec::new(), false)),
             archive_source: Box::new(Vec::new),
-            archive_delete: std::sync::Arc::new(|_: Option<&str>| 0usize),
+            archive_delete: std::sync::Arc::new(
+                |_: Option<&crate::database::ArchiveDeleteTarget>| 0usize,
+            ),
             board_hidden_ids: Box::new(Vec::new),
             board_hidden_hide: std::sync::Arc::new(|_| 0usize),
             board_hidden_unhide: std::sync::Arc::new(|_| 0usize),
@@ -11561,131 +20818,7 @@ mod tests {
     ///（方向键，多选屏数字无效）→ 字符通道打字 → 屏读核验「文字入行 + 勾选保持」→
     /// **零后续键**（回车会取消勾选——活体取证）。
     /// 还原动作（变异）：编排补发 enter → 键序断言先红。
-    #[tokio::test]
-    async fn question_claude_multi_select_free_text_inline_edits() {
-        let (state, inner, _s) = single_tool_scripted_state(
-            crate::session::AgentType::Claude,
-            "sess_t5mft",
-            95u32,
-            vec![
-                crate::inject::question::live_fixtures::q1_multi(), // 首段 + 走位 read（焦点选项1）
-                crate::inject::question::live_fixtures::q1_focus_at(1),
-                crate::inject::question::live_fixtures::q1_focus_at(2),
-                crate::inject::question::live_fixtures::q1_focus_at(3),
-                crate::inject::question::live_fixtures::q1_focus_at(4), // 焦点到 FreeText 行
-                crate::inject::question::live_fixtures::q1_typed_at("hi", true, 37), // 打字后（注入推进一屏）
-            ],
-        );
-        mark_question(&state, "claude", "sess_t5mft", Q_MULTI_PAYLOAD);
-        let app = router(state.clone());
-        let r = app
-            .oneshot(req(
-                "POST",
-                "/m/api/v1/session-question/answer",
-                Some("mam_device=mm"),
-                Some(r#"{"sessionId":"sess_t5mft","action":"freeText","text":"hi","questionIndex":0}"#),
-            ))
-            .await
-            .unwrap();
-        assert_eq!(r.status(), 200, "claude 多选自由作答放行（2026-10-02）");
-        let body = body_string(r).await;
-        assert!(
-            body.contains("\"status\":\"key_sent\"") && body.contains("\"stage\":\"free-text\""),
-            "走完全链的回执：{body}"
-        );
-        // 键序 = down×4（走位）+ 文本（字符通道）；**无 enter**（回车会取消勾选）
-        assert_eq!(
-            inner.recorded_keys(),
-            vec![
-                (95u32, "down".to_string()),
-                (95u32, "down".to_string()),
-                (95u32, "down".to_string()),
-                (95u32, "down".to_string()),
-            ],
-            "键序 = down×4（走位到 Type something 行）：{:?}",
-            inner.recorded_keys()
-        );
-        assert_eq!(
-            inner.recorded(),
-            vec![(95u32, "hi".to_string())],
-            "文本走字符通道"
-        );
-        let audits = state
-            .store
-            .with(|c| crate::database::dao::write_audit::recent_conn(c, 10));
-        // 多选自由作答不做终态回执核验（receipt_seen=None）→ 审计如实记不可验证
-        assert_eq!(audits[0].result, "ok:receipt-unverifiable");
-    }
-
-    /// **多选自由作答·编辑覆盖**（2026-10-02）：overwrite=true 时已有内容行先退格
-    /// 清空（按屏读长度迭代）再打新字 + 勾选兜底。断言键序 = down×4 + backspace×3 +
-    /// text + space（**无 enter**——回车会取消勾选）。
-    #[tokio::test]
-    async fn question_claude_multi_select_free_text_overwrite_edits() {
-        let (state, inner, _s) = single_tool_scripted_state(
-            crate::session::AgentType::Claude,
-            "sess_t5mfo",
-            95u32,
-            vec![
-                crate::inject::question::live_fixtures::q1_typed_at("旧内容", true, 29),
-                crate::inject::question::live_fixtures::q1_typed_at("旧内容", true, 31),
-                crate::inject::question::live_fixtures::q1_typed_at("旧内容", true, 33),
-                crate::inject::question::live_fixtures::q1_typed_at("旧内容", true, 35),
-                crate::inject::question::live_fixtures::q1_typed_at("旧内容", true, 37),
-                // right×3（推到行尾，屏不变）——2026-10-03 行首光标 bug 修复
-                crate::inject::question::live_fixtures::q1_typed_at("旧内容", true, 37),
-                crate::inject::question::live_fixtures::q1_typed_at("旧内容", true, 37),
-                crate::inject::question::live_fixtures::q1_typed_at("旧内容", true, 37),
-                crate::inject::question::live_fixtures::q1_typed_at("旧", true, 37),
-                crate::inject::question::live_fixtures::q1_typed_at("旧", true, 37),
-                crate::inject::question::live_fixtures::q1_typed_at("Type something", false, 37),
-                crate::inject::question::live_fixtures::q1_typed_at("新内容", false, 37),
-                crate::inject::question::live_fixtures::q1_typed_at("新内容", true, 37),
-            ],
-        );
-        mark_question(&state, "claude", "sess_t5mfo", Q_MULTI_PAYLOAD);
-        let app = router(state.clone());
-        let r = app
-            .oneshot(req(
-                "POST",
-                "/m/api/v1/session-question/answer",
-                Some("mam_device=mm"),
-                Some(
-                    r#"{"sessionId":"sess_t5mfo","action":"freeText","text":"新内容","questionIndex":0,"overwrite":true}"#,
-                ),
-            ))
-            .await
-            .unwrap();
-        assert_eq!(r.status(), 200);
-        let body = body_string(r).await;
-        assert!(
-            body.contains("\"status\":\"key_sent\""),
-            "编辑覆盖全链：{body}"
-        );
-        assert_eq!(
-            inner.recorded_keys(),
-            vec![
-                (95u32, "down".to_string()),
-                (95u32, "down".to_string()),
-                (95u32, "down".to_string()),
-                (95u32, "down".to_string()),
-                (95u32, "right".to_string()),
-                (95u32, "right".to_string()),
-                (95u32, "right".to_string()),
-                (95u32, "backspace".to_string()),
-                (95u32, "backspace".to_string()),
-                (95u32, "backspace".to_string()),
-                (95u32, "space".to_string()),
-            ],
-            "键序 = down×4 + right×3 + backspace×3 + space：{:?}",
-            inner.recorded_keys()
-        );
-        assert_eq!(inner.recorded(), vec![(95u32, "新内容".to_string())]);
-    }
-
-    /// **清空请求端到端**（2026-10-03 回归锁）：空文本 + overwrite=true → 走清空
-    /// 模式（right×3 + backspace×3 恢复占位，**零打字零数字**）→ 200 key_sent。
-    /// 还原动作（变异）：删掉 handler 的 overwrite 放行 → 400、本用例先红。
+    #[cfg(not(target_os = "macos"))] // Windows 无回车文本通道；macOS 见下方拒绝用例
     #[tokio::test]
     async fn question_free_text_clear_request_passes_handler() {
         let (state, inner, _s) = single_tool_scripted_state(
@@ -11747,15 +20880,28 @@ mod tests {
 
     /// **kimi 多选自由作答维持拒绝**（2026-10-02 放行面仅 claude——kimi 多选形态
     /// 未取证）：409 tool_readonly + 零投递。
+    #[cfg(not(target_os = "macos"))] // Windows 无回车文本通道；macOS 见下方拒绝用例
     #[tokio::test]
     async fn question_free_text_still_refused_on_kimi_multi_select() {
-        let (state, inner, _s) = single_tool_scripted_state(
+        let (mut state, inner, _s) = single_tool_scripted_state(
             crate::session::AgentType::Kimi,
             "sess_t5mftk",
             95u32,
             vec![screen_fixtures::free_row()],
         );
         mark_question(&state, "kimi", "sess_t5mftk", Q_MULTI_PAYLOAD);
+        let (instance, _) = state
+            .store
+            .with(|conn| {
+                crate::database::dao::question_wait::instance_payload_of(
+                    conn,
+                    "kimi",
+                    "sess_t5mftk",
+                )
+            })
+            .unwrap();
+        let _native =
+            attach_native_question_event(&mut state, "sess_t5mftk", Q_MULTI_PAYLOAD, &instance);
         let app = router(state.clone());
         let r = app
             .oneshot(req(
@@ -11783,13 +20929,53 @@ mod tests {
     /// 场的第一步），不发确认键。
     #[tokio::test]
     async fn question_submit_kimi_goes_through_stage_machine() {
-        let (state, inner, _s) = single_tool_scripted_state(
+        let (mut state, inner, _s) = single_tool_scripted_state(
             crate::session::AgentType::Kimi,
             "sess_t5k",
             94u32,
             vec![screen_fixtures::submit_focused()],
         );
-        mark_question(&state, "kimi", "sess_t5k", Q_MULTI_PAYLOAD);
+        // **真实 wire 夹具**（不用证据 override）：c6873a6e 起 /answer 在分派前
+        // 重读严格原生证据并与本次实例比对。这里落一份真实 `.kimi-code` 数据根
+        // （session_index + agents/main/wire.jsonl），让通道 B 的实例 = 原生
+        // toolCallId、写前复核真跑生产读取链；零 mark（不伪造 hook 通道）。
+        let native_home = tempfile::tempdir().unwrap();
+        let kimi_root = native_home.path().join(".kimi-code");
+        let sess_dir = kimi_root.join("sessions/wd_demo/session_t5k");
+        std::fs::create_dir_all(sess_dir.join("agents/main")).unwrap();
+        std::fs::write(
+            kimi_root.join("session_index.jsonl"),
+            r#"{"sessionId":"sess_t5k","sessionDir":"wd_demo/session_t5k","workDir":"/w"}"#
+                .to_string()
+                + "\n",
+        )
+        .unwrap();
+        let payload_val: serde_json::Value = serde_json::from_str(Q_MULTI_PAYLOAD).unwrap();
+        let call = serde_json::json!({
+            "type": "context.append_loop_event",
+            "event": {
+                "type": "tool.call", "toolCallId": "call_t5k",
+                "name": "AskUserQuestion", "args": payload_val,
+            },
+            "time": 1,
+        })
+        .to_string();
+        let request = serde_json::json!({
+            "type": "interaction.request", "kind": "question",
+            "toolCallId": "call_t5k", "time": 2,
+        })
+        .to_string();
+        std::fs::write(
+            sess_dir.join("agents/main/wire.jsonl"),
+            format!("{call}\n{request}\n"),
+        )
+        .unwrap();
+        let _native_home_guard =
+            crate::remote::content::with_native_home(native_home.path().to_path_buf());
+        let message_home = native_home.path().to_path_buf();
+        Arc::get_mut(&mut state).unwrap().message_source = Box::new(move |tool, sid, limit| {
+            crate::remote::content::read_session_messages_with(&message_home, tool, sid, limit)
+        });
         let app = router(state.clone());
         let r = app
             .oneshot(req(
@@ -11822,16 +21008,7 @@ mod tests {
         let fake = FakeInjector::ok();
         let state = question_state(fake.clone());
         persist_named_device(&state, "mm", "测试设备");
-        state.store.with(|conn| {
-            crate::database::dao::question_wait::mark(
-                conn,
-                "claude",
-                "sess_y",
-                1_000,
-                "等待回答",
-                Some(Q_SINGLE_PAYLOAD),
-            )
-        });
+        mark_question(&state, "claude", "sess_y", Q_SINGLE_PAYLOAD);
         let app = router(state.clone());
         let r = app
             .clone()
@@ -11856,6 +21033,202 @@ mod tests {
             .with(|c| crate::database::dao::write_audit::recent_conn(c, 10));
         assert_eq!(audits[0].action, "answer");
         assert_eq!(audits[0].summary, "cancel");
+    }
+
+    /// 问答端点测试路由：挂 `session_question_answer_in`，把**请求级 events 目录**
+    /// 注入到用例 tempdir——不设置任何进程级全局状态，并行用例零串扰。
+    fn question_answer_router_with_events(
+        state: Arc<RemoteState>,
+        events_dir: std::path::PathBuf,
+    ) -> axum::Router {
+        axum::Router::new().route(
+            "/m/api/v1/session-question/answer",
+            axum::routing::post(
+                move |headers: axum::http::HeaderMap,
+                      axum::Json(request): axum::Json<
+                    crate::remote::api::SessionQuestionAnswerReq,
+                >| {
+                    let state = state.clone();
+                    let events_dir = events_dir.clone();
+                    async move {
+                        crate::remote::api::session_question_answer_in(
+                            state, headers, request, events_dir,
+                        )
+                        .await
+                    }
+                },
+            ),
+        )
+    }
+
+    /// **P1**：cancel 也必须受「首键前待处理 Clear」门约束——spool 有未消费
+    /// Clear 时零键（此前 cancel 不查 spool，会向已换卷/失效实例发 Esc）。
+    #[tokio::test]
+    async fn question_answer_cancel_blocked_by_pending_clear_spool() {
+        // **独立临时 events 目录**（请求级注入；生产磁盘判据实际读该目录）+
+        // 落盘 spool，显式断言 409 + clear_pending + 零键。
+        let sid = "sess_qclear";
+        let temp = tempfile::tempdir().unwrap();
+        let fake = FakeInjector::ok();
+        let state = question_state(fake.clone());
+        persist_named_device(&state, "mm", "测试设备");
+        mark_question(&state, "claude", sid, Q_SINGLE_PAYLOAD);
+        let instance = state.store.with(|conn| {
+            crate::database::dao::question_wait::instance_payload_of(conn, "claude", sid)
+                .map(|(id, _)| id)
+                .unwrap_or_default()
+        });
+        crate::monitor::hooks::seed_generation_proof("claude", sid, "mark", &instance);
+        let clear = crate::monitor::hooks::HookEvent {
+            event: "Stop".into(),
+            ts: chrono::Utc::now().timestamp(),
+            last_event_at: String::new(),
+            session_id: sid.into(),
+            tool_name: String::new(),
+            tool_input: None,
+            message: None,
+        };
+        crate::monitor::hooks::write_clear_spool_from_event(temp.path(), &clear).unwrap();
+        assert!(
+            crate::monitor::hooks::has_pending_clear_for(temp.path(), sid),
+            "前置：spool 必须被生产判据看到"
+        );
+        let app = question_answer_router_with_events(state.clone(), temp.path().to_path_buf());
+        let body = serde_json::json!({"sessionId": sid, "action": "cancel"}).to_string();
+        let r = app
+            .oneshot(req(
+                "POST",
+                "/m/api/v1/session-question/answer",
+                Some("mam_device=mm"),
+                Some(&body),
+            ))
+            .await
+            .unwrap();
+        let status = r.status();
+        let payload = body_string(r).await;
+        assert!(
+            fake.recorded_keys().is_empty() && fake.recorded().is_empty(),
+            "待处理 Clear 下 cancel 必须零键：{payload}"
+        );
+        assert_eq!(status, axum::http::StatusCode::CONFLICT, "{payload}");
+        assert!(
+            payload.contains("clear_pending"),
+            "必须精确报 clear_pending（不得以 question_mismatch 假绿）：{payload}"
+        );
+    }
+
+    /// **P1 写边界时序**：Clear 在请求执行期间、首检（锁内复扫）之后、平台写入
+    /// 回调之前发布——只能由 `pre_write` 闸拦住。用测试包装器在 checked 发键入口
+    /// 先落 spool 再调用 `pre_write`，断言零键 + clear_pending。
+    #[tokio::test]
+    async fn question_answer_cancel_clear_published_inside_request_after_first_check() {
+        struct ClearPublishingInjector {
+            inner: Arc<FakeInjector>,
+            events_dir: std::path::PathBuf,
+            session_id: String,
+            published: Arc<std::sync::atomic::AtomicBool>,
+        }
+        impl crate::inject::engine::Injector for ClearPublishingInjector {
+            fn name(&self) -> &'static str {
+                "clear-publishing"
+            }
+            fn locate_and_inject(&self, pid: u32, text: &str) -> Result<(), String> {
+                self.inner.locate_and_inject(pid, text)
+            }
+            fn locate_and_send_key_inner(&self, pid: u32, key: &str) -> Result<(), String> {
+                self.inner.locate_and_send_key(pid, key)
+            }
+            /// **普通入口直接失败**（P1）：本假体只允许经 checked 分支发布 Clear 并
+            /// 调用传入的 pre_write。若生产某天绕过 checked 调普通入口，测试立即变红，
+            /// 不会因假体自己落盘+自查而假绿。
+            fn locate_and_send_key_spec(
+                &self,
+                _pid: u32,
+                _key: &str,
+                _spec: &crate::inject::families::FamilySpec,
+            ) -> Result<(), String> {
+                Err("TEST_INJECTOR_PLAIN_BYPASS: 生产路径必须走 checked 入口（写前闸）".into())
+            }
+            fn locate_and_send_key_spec_deadline_checked(
+                &self,
+                pid: u32,
+                key: &str,
+                spec: &crate::inject::families::FamilySpec,
+                deadline: Option<std::time::Instant>,
+                pre_write: &dyn Fn() -> Result<(), String>,
+            ) -> Result<(), String> {
+                // 关键时序：发布 spool **之前**还没有 Clear（首检已过），发布后
+                // 由 pre_write 拦下。
+                if !self
+                    .published
+                    .swap(true, std::sync::atomic::Ordering::SeqCst)
+                {
+                    let clear = crate::monitor::hooks::HookEvent {
+                        event: "Stop".into(),
+                        ts: chrono::Utc::now().timestamp(),
+                        last_event_at: String::new(),
+                        session_id: self.session_id.clone(),
+                        tool_name: String::new(),
+                        tool_input: None,
+                        message: None,
+                    };
+                    crate::monitor::hooks::write_clear_spool_from_event(&self.events_dir, &clear)
+                        .unwrap();
+                }
+                pre_write()?;
+                self.inner
+                    .locate_and_send_key_spec_deadline_checked(pid, key, spec, deadline, pre_write)
+            }
+        }
+
+        let sid = "sess_qclear3";
+        let temp = tempfile::tempdir().unwrap();
+        let fake = FakeInjector::ok();
+        let published = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let injector = Arc::new(ClearPublishingInjector {
+            inner: fake.clone(),
+            events_dir: temp.path().to_path_buf(),
+            session_id: sid.to_string(),
+            published: published.clone(),
+        });
+        let state = question_state_full(
+            injector,
+            Box::new(|_, _, _| Err("测试桩：未注入内容源".to_string())),
+            std::sync::Arc::new(|_, _| None),
+        );
+        persist_named_device(&state, "mm", "测试设备");
+        mark_question(&state, "claude", sid, Q_SINGLE_PAYLOAD);
+        let instance = state.store.with(|conn| {
+            crate::database::dao::question_wait::instance_payload_of(conn, "claude", sid)
+                .map(|(id, _)| id)
+                .unwrap_or_default()
+        });
+        crate::monitor::hooks::seed_generation_proof("claude", sid, "mark", &instance);
+        assert!(
+            !crate::monitor::hooks::has_pending_clear_for(temp.path(), sid),
+            "前置：首检前不得有 Clear"
+        );
+        let app = question_answer_router_with_events(state.clone(), temp.path().to_path_buf());
+        let body = serde_json::json!({"sessionId": sid, "action": "cancel"}).to_string();
+        let r = app
+            .oneshot(req(
+                "POST",
+                "/m/api/v1/session-question/answer",
+                Some("mam_device=mm"),
+                Some(&body),
+            ))
+            .await
+            .unwrap();
+        let payload = body_string(r).await;
+        assert!(
+            published.load(std::sync::atomic::Ordering::SeqCst),
+            "请求内必须确实发布过 Clear（首检后）：{payload}"
+        );
+        assert!(
+            fake.recorded_keys().is_empty() && fake.recorded().is_empty(),
+            "首检后发布的 Clear 必须由写边界闸拦下，零键：{payload}"
+        );
+        assert!(payload.contains("clear_pending"), "{payload}");
     }
 
     /// 问答应答（取消，codex）：sess_cli_qcx（form=Cli——APP 形态会被止血门
@@ -12036,15 +21409,12 @@ mod tests {
             .unwrap();
         assert_eq!(
             r.status(),
-            200,
-            "kimi 多题 select：交互放行（DigitAdvance）"
+            409,
+            "kimi 多题旧逐题端点：迁移后整卷批量专属，必须拒绝"
         );
-        assert_eq!(
-            fake.recorded_keys(),
-            vec![(61u32, "1".to_string())],
-            "kimi 多题 select = 单个数字（无尾随 Enter——A3 禁令锁）：{:?}",
-            fake.recorded_keys()
-        );
+        let body = body_string(r).await;
+        assert!(body.contains("tool_readonly"), "{body}");
+        assert!(fake.recorded_keys().is_empty(), "旧端点拒绝必须零键");
         let r = app
             .oneshot(req(
                 "POST",
@@ -12067,10 +21437,9 @@ mod tests {
             body.contains("\"status\":\"failed\"") && body.contains("\"aborted\":true"),
             "codex select 零键中止 = failed+aborted（不出手纪律）：{body}"
         );
-        assert_eq!(
-            fake.recorded_keys(),
-            vec![(61u32, "1".to_string())],
-            "kimi 多题 DigitAdvance 恰一键；codex 阶段机中止零注入"
+        assert!(
+            fake.recorded_keys().is_empty(),
+            "旧 /answer 路径全部零注入（kimi 拒绝 + codex 阶段机中止）"
         );
     }
 
@@ -12121,6 +21490,149 @@ mod tests {
         assert_eq!(r.status(), 409);
         assert!(body_string(r).await.contains("multi_questions"));
         assert!(fake.recorded_keys().is_empty(), "多问题零注入");
+    }
+
+    /// **macOS 无回车自由文本：首键前安全停住**（用户拍板选项 A）——`freeText` /
+    /// `clear` 一律 409 `terminal_input_required`，零文本零按键，引导用户回终端。
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn macos_free_text_stops_before_first_key_and_points_to_terminal() {
+        let (state, fake, _script) = single_tool_scripted_state(
+            crate::session::AgentType::Claude,
+            "sess_macos_free_text",
+            260,
+            vec![screen_fixtures::free_row()],
+        );
+        persist_named_device(&state, "mm", "测试设备");
+        mark_question(&state, "claude", "sess_macos_free_text", Q_SINGLE_PAYLOAD);
+        let app = router(state.clone());
+        for body in [
+            r#"{"sessionId":"sess_macos_free_text","action":"freeText","text":"hello"}"#,
+            r#"{"sessionId":"sess_macos_free_text","action":"freeText","text":"","questionIndex":0,"overwrite":true}"#,
+        ] {
+            let response = app
+                .clone()
+                .oneshot(req(
+                    "POST",
+                    "/m/api/v1/session-question/answer",
+                    Some("mam_device=mm"),
+                    Some(body),
+                ))
+                .await
+                .unwrap();
+            assert_eq!(response.status(), 409, "{body}");
+            let payload = body_string(response).await;
+            assert!(payload.contains("terminal_input_required"), "{payload}");
+            assert!(
+                fake.recorded_keys().is_empty() && fake.recorded().is_empty(),
+                "首键前必须零投递：{payload}"
+            );
+        }
+    }
+
+    /// **迁移后三家的旧逐题端点永久拒绝**（Task 11）：Claude / OpenCode / Kimi 的
+    /// 多题形态一律走整卷批量；`/session-question/answer` 在构造任何键序之前返回
+    /// 409 `tool_readonly`，与批量能力是否可用解耦（防旁路）。Codex 与单题路径不变。
+    #[tokio::test]
+    async fn legacy_answer_multi_question_rejected_for_migrated_tools() {
+        for (tool, agent, pid) in [
+            ("claude", crate::session::AgentType::Claude, 261u32),
+            ("opencode", crate::session::AgentType::OpenCode, 262u32),
+            ("kimi", crate::session::AgentType::Kimi, 263u32),
+        ] {
+            let sid = format!("sess_legacy_multi_{tool}");
+            // **断言夹具实际挂载的记录器**（此前另建 fake 与 state.injector 脱钩，
+            // 断言恒真）。夹具返回的 Arc<FakeInjector> 正是 AdvancingInjector 的
+            // 内层记录器，端点投递会落到它上面。
+            let (state, fake, _script) =
+                single_tool_scripted_state(agent, &sid, pid, vec![Vec::new()]);
+            persist_named_device(&state, "mm", "测试设备");
+            state.store.with(|conn| {
+                crate::database::dao::question_wait::mark(
+                    conn,
+                    tool,
+                    &sid,
+                    1_000,
+                    "等待回答",
+                    Some(Q_TWO_Q_MULTI_FIRST_PAYLOAD),
+                )
+            });
+            let app = router(state.clone());
+            for action in [
+                r#""action":"select","index":0"#,
+                r#""action":"toggle","index":0,"questionIndex":0"#,
+                r#""action":"submit""#,
+                r#""action":"advance","direction":"next""#,
+                r#""action":"freeText","text":"x""#,
+                r#""action":"cancel""#,
+            ] {
+                let body = format!(r#"{{"sessionId":"{sid}",{action}}}"#);
+                let response = app
+                    .clone()
+                    .oneshot(req(
+                        "POST",
+                        "/m/api/v1/session-question/answer",
+                        Some("mam_device=mm"),
+                        Some(&body),
+                    ))
+                    .await
+                    .unwrap();
+                assert_eq!(response.status(), 409, "{tool} {action}");
+                let payload = body_string(response).await;
+                assert!(
+                    if tool == "opencode" {
+                        payload.contains("OC_LEGACY_DISABLED")
+                    } else {
+                        payload.contains("tool_readonly")
+                            || payload.contains("terminal_input_required")
+                    },
+                    "{tool} {action}: {payload}"
+                );
+                assert!(
+                    fake.recorded_keys().is_empty() && fake.recorded().is_empty(),
+                    "{tool} {action} 不得投递：{payload}"
+                );
+            }
+        }
+    }
+
+    /// Codex 单题旧路径保持可用：多题迁移不得波及 Codex（Issue #215 明确排除）。
+    #[tokio::test]
+    async fn legacy_answer_codex_single_cancel_remains_available() {
+        let sid = "sess_legacy_codex_single_cancel";
+        let (state, fake, _script) = single_tool_scripted_state(
+            crate::session::AgentType::Codex,
+            sid,
+            264,
+            vec![Vec::new()],
+        );
+        persist_named_device(&state, "mm", "测试设备");
+        state.store.with(|conn| {
+            crate::database::dao::question_wait::mark(
+                conn,
+                "codex",
+                sid,
+                1_000,
+                "等待回答",
+                Some(Q_SINGLE_PAYLOAD),
+            )
+        });
+        let response = router(state)
+            .oneshot(req(
+                "POST",
+                "/m/api/v1/session-question/answer",
+                Some("mam_device=mm"),
+                Some(r#"{"sessionId":"sess_legacy_codex_single_cancel","action":"cancel"}"#),
+            ))
+            .await
+            .unwrap();
+        let status = response.status();
+        let body = body_string(response).await;
+        assert_eq!(status, 200, "{body}");
+        assert!(
+            fake.recorded_keys().iter().any(|(_, key)| key == "esc"),
+            "{body}"
+        );
     }
 
     /// **能力位契约逐工具断言**（2026-10-05 推广批 T8/F6）：GET 载荷的
@@ -12364,24 +21876,73 @@ mod tests {
         );
     }
 
-    /// **claude 多题接入**（2026-09-24）：GET 旗标（multiQuestion=true + advance=true）
-    /// + 多题 toggle 走闭环切勾阶段机（脚本：焦点在首选项 → 空格后已勾）。
-    /// 还原动作：把 GET 闸门里的 claude 摘掉 → 前两句断言先红。
+    #[cfg(target_os = "macos")]
     #[tokio::test]
-    async fn question_claude_multi_question_flags_and_toggle() {
-        let (state, fake, _script) = stage_rig(
-            vec![
-                screen_fixtures::multi_option_focus(),
-                screen_fixtures::multi_option_focus_checked(),
-            ],
-            false,
-        );
-        // 两题载荷（第 1 题多选——Q_TWO_QUESTIONS_PAYLOAD 的形态）
+    async fn r12_macos_approval_get_is_structured_read_only() {
+        for visible in [true, false] {
+            let fake = FakeInjector::ok();
+            let mut state = approve_state(fake.clone(), Some(APPROVE_HIT_MSG));
+            Arc::get_mut(&mut state).unwrap().screen_probe = std::sync::Arc::new(move |_, _| {
+                visible.then(|| {
+                    vec![
+                        "SECRET_SCREEN_BODY".into(),
+                        "Would you like to proceed?".into(),
+                        "❯ 1. Yes".into(),
+                        "2. No".into(),
+                        "Esc to cancel".into(),
+                    ]
+                })
+            });
+            persist_named_device(&state, "mm", "测试设备");
+            let response = router(state)
+                .oneshot(req(
+                    "GET",
+                    "/m/api/v1/session-approve-options?session_id=sess_a",
+                    Some("mam_device=mm"),
+                    None,
+                ))
+                .await
+                .unwrap();
+            let body = body_string(response).await;
+            assert!(!body.contains("SECRET_SCREEN_BODY"));
+            let value: serde_json::Value = serde_json::from_str(&body).unwrap();
+            // 动态能力：读到活动审批框且签发令牌 → 可写；读不到 → 结构化只读。
+            assert_eq!(value["writeSupported"], visible);
+            assert_eq!(value["dialog"], visible);
+            assert_eq!(
+                value["options"].as_array().unwrap().len(),
+                if visible { 2 } else { 0 }
+            );
+            assert!(value["options"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|option| option["selectable"] == visible));
+            if visible {
+                assert!(
+                    value["dialogToken"].as_str().is_some_and(|t| !t.is_empty()),
+                    "活动审批框必须签发写令牌：{value}"
+                );
+            }
+            assert!(fake.recorded_keys().is_empty());
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn r12_macos_approval_and_mode_writes_are_held_and_reads_remain() {
+        let (mut state, fake, _) =
+            stage_rig(vec![screen_fixtures::multi_option_focus_checked()], false);
+        let reads = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let reads_probe = reads.clone();
+        let inner_probe = state.screen_probe.clone();
+        Arc::get_mut(&mut state).unwrap().screen_probe = std::sync::Arc::new(move |sid, pid| {
+            reads_probe.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            inner_probe(sid, pid)
+        });
         mark_question(&state, "claude", "sess_aa", Q_TWO_Q_MULTI_FIRST_PAYLOAD);
-        // Q_TWO_QUESTIONS_PAYLOAD 是 2 题；脚本屏是 3 选项多选屏——toggle#0 对得上
-        // 屏上编号 1 行（切勾机按屏上编号定位，与载荷题号无关）
         let app = router(state.clone());
-        let r = app
+        let response = app
             .clone()
             .oneshot(req(
                 "GET",
@@ -12391,265 +21952,115 @@ mod tests {
             ))
             .await
             .unwrap();
-        let v: serde_json::Value = serde_json::from_str(&body_string(r).await).unwrap();
-        assert_eq!(v["multiQuestion"], true, "claude 多题 GET 放行交互旗标");
-        assert_eq!(v["advance"], true, "claude 多题下发切题能力旗标");
-        let r = app
-            .oneshot(req(
-                "POST",
-                "/m/api/v1/session-question/answer",
-                Some("mam_device=mm"),
-                Some(r#"{"sessionId":"sess_aa","action":"toggle","index":0,"questionIndex":0}"#),
-            ))
-            .await
-            .unwrap();
-        assert_eq!(
-            r.status(),
-            200,
-            "claude 多题 toggle 走切勾阶段机（不再 409）"
-        );
-        let body = body_string(r).await;
-        assert!(
-            body.contains("\"status\":\"key_sent\"") && body.contains("\"checked\":true"),
-            "切勾回执带屏读真值：{body}"
-        );
-        assert_eq!(
-            fake.recorded_keys(),
-            vec![(37u32, "1".to_string())],
-            "键序 = [数字]（探测翻转成功 → Supported，2026-10-03）：{:?}",
-            fake.recorded_keys()
-        );
-    }
-
-    /// claude 多题切题（2026-10-02 ←/→ 双向导航，走位+回车退役）：多选子题发 `→`
-    /// → 下一题屏（题干区变化）。断言键序 = ["right"]、回执 `advanced:true` +
-    /// `direction:"next"` echo。
-    /// 还原动作（变异）：导航分支改回走位+回车 → 键序断言先红。
-    #[tokio::test]
-    async fn question_claude_advance_walks_to_next_row() {
-        let (state, fake, _script) = stage_rig(
-            vec![
-                crate::inject::question::live_fixtures::q1_multi(),
-                crate::inject::question::live_fixtures::q2_single(),
-            ],
-            false,
-        );
-        mark_question(&state, "claude", "sess_ab", Q_TWO_Q_MULTI_FIRST_PAYLOAD);
-        let app = router(state.clone());
-        let r = app
-            .oneshot(req(
-                "POST",
-                "/m/api/v1/session-question/answer",
-                Some("mam_device=mm"),
-                Some(r#"{"sessionId":"sess_ab","action":"advance","direction":"next"}"#),
-            ))
-            .await
-            .unwrap();
-        assert_eq!(r.status(), 200);
-        let body = body_string(r).await;
-        assert!(
-            body.contains("\"status\":\"key_sent\"")
-                && body.contains("\"advanced\":true")
-                && body.contains("\"direction\":\"next\""),
-            "切题回执 advanced:true + direction echo：{body}"
-        );
-        assert_eq!(
-            fake.recorded_keys(),
-            vec![(38u32, "right".to_string())],
-            "键序 = [→]（←/→ 通用导航，零走位）：{:?}",
-            fake.recorded_keys()
-        );
-    }
-
-    /// claude 多题切题·**上一题**（2026-10-02）：Review 确认屏发 `←` 退回上一题页
-    ///（活体取证步骤 2 复刻）——「返回上一题修改」按钮的后端全链。
-    #[tokio::test]
-    async fn question_claude_advance_prev_from_review_returns() {
-        let (state, fake, _script) = stage_rig(
-            vec![
-                crate::inject::question::live_fixtures::review_unanswered(),
-                crate::inject::question::live_fixtures::q2_single(),
-            ],
-            false,
-        );
-        mark_question(&state, "claude", "sess_af", Q_TWO_Q_MULTI_FIRST_PAYLOAD);
-        let app = router(state.clone());
-        let r = app
-            .oneshot(req(
-                "POST",
-                "/m/api/v1/session-question/answer",
-                Some("mam_device=mm"),
-                Some(r#"{"sessionId":"sess_af","action":"advance","direction":"prev"}"#),
-            ))
-            .await
-            .unwrap();
-        assert_eq!(r.status(), 200);
-        let body = body_string(r).await;
-        assert!(
-            body.contains("\"status\":\"key_sent\"")
-                && body.contains("\"advanced\":true")
-                && body.contains("\"direction\":\"prev\""),
-            "prev 从 Review 退回：{body}"
-        );
-        assert_eq!(
-            fake.recorded_keys(),
-            vec![(42u32, "left".to_string())],
-            "键序 = [←]：{:?}",
-            fake.recorded_keys()
-        );
-    }
-
-    /// claude 多题切题·已在 Review 屏（2026-09-24）：零按键、`advanced:false`
-    /// （「返回题目」在 claude 上不可达——← 未实测，显式报告不发键乱试）。
-    #[tokio::test]
-    async fn question_claude_advance_on_review_is_zero_key() {
-        let (state, fake, _script) = stage_rig(vec![screen_fixtures::review()], false);
-        mark_question(&state, "claude", "sess_ac", Q_TWO_Q_MULTI_FIRST_PAYLOAD);
-        let app = router(state.clone());
-        let r = app
-            .oneshot(req(
-                "POST",
-                "/m/api/v1/session-question/answer",
-                Some("mam_device=mm"),
-                Some(r#"{"sessionId":"sess_ac","action":"advance","direction":"next"}"#),
-            ))
-            .await
-            .unwrap();
-        assert_eq!(r.status(), 200);
-        let body = body_string(r).await;
-        assert!(
-            body.contains("\"advanced\":false"),
-            "已在 Review 屏 → 零按键 advanced:false：{body}"
-        );
-        assert!(
-            fake.recorded_keys().is_empty(),
-            "不发任何键：{:?}",
-            fake.recorded_keys()
-        );
-    }
-
-    /// claude 多题切题·**单选子题**（2026-10-02 活体批次）：单选子题没有独立
-    /// 推进行 → `→` 切题；末题 `→` 直达 Review 屏（活体取证步骤 1 的端点级复刻，
-    /// 屏面 = live_fixtures 逐字黄金夹具）。
-    /// 还原动作（变异）：单选分支改回「无推进行即中止」→ 本用例先红。
-    #[tokio::test]
-    async fn question_claude_advance_single_select_sends_right() {
-        let (state, fake, _script) = stage_rig(
-            vec![
-                crate::inject::question::live_fixtures::q2_single(),
-                crate::inject::question::live_fixtures::review_unanswered(),
-            ],
-            false,
-        );
-        // 守卫 id 立规：本用例独占 sess_qadv（原借 sess_ad 与 submit 用例并行串键）
-        mark_question(&state, "claude", "sess_qadv", Q_TWO_Q_MULTI_FIRST_PAYLOAD);
-        let app = router(state.clone());
-        let r = app
-            .oneshot(req(
-                "POST",
-                "/m/api/v1/session-question/answer",
-                Some("mam_device=mm"),
-                Some(r#"{"sessionId":"sess_qadv","action":"advance","direction":"next"}"#),
-            ))
-            .await
-            .unwrap();
-        assert_eq!(r.status(), 200);
-        let body = body_string(r).await;
-        assert!(
-            body.contains("\"status\":\"key_sent\"") && body.contains("\"advanced\":true"),
-            "单选子题 → 直达 Review → advanced:true：{body}"
-        );
-        let recorded = fake.recorded_keys();
-        let keys: Vec<&str> = recorded.iter().map(|(_, k)| k.as_str()).collect();
-        assert_eq!(keys, vec!["right"], "键序 = [→]：{keys:?}");
-    }
-
-    /// claude 多选切勾落在**单选子题屏**（卡片与终端脱钩的实机形态）→ 身份闸
-    /// 中止（stage=toggle-row、零键）——旧行块解析在这里恒 0 行，误报「读不到问答屏」。
-    #[tokio::test]
-    async fn question_claude_toggle_identity_abort_on_live_single_select() {
-        let (state, fake, _script) = stage_rig(
-            vec![crate::inject::question::live_fixtures::q2_single()],
-            false,
-        );
-        mark_question(&state, "claude", "sess_ae", Q_TWO_Q_MULTI_FIRST_PAYLOAD);
-        let app = router(state.clone());
-        let r = app
-            .oneshot(req(
-                "POST",
-                "/m/api/v1/session-question/answer",
-                Some("mam_device=mm"),
-                Some(r#"{"sessionId":"sess_ae","action":"toggle","index":0,"questionIndex":0}"#),
-            ))
-            .await
-            .unwrap();
-        assert_eq!(r.status(), 200, "中止走 200 failed 槽");
-        let body = body_string(r).await;
-        assert!(
-            body.contains("\"failed\"") && body.contains("\"aborted\":true"),
-            "身份闸中止：{body}"
-        );
-        assert!(
-            body.contains("手机卡片不一致"),
-            "中止文案点名身份核验：{body}"
-        );
-        assert!(
-            fake.recorded_keys().is_empty(),
-            "零按键：{:?}",
-            fake.recorded_keys()
-        );
-    }
-
-    /// claude 多题提交·已在 Review 屏（2026-09-24 第 1.5 段）：直接取屏上编号确认
-    /// （零走位零回车）——多题流末题 Next 已把终端带到确认屏的形态。
-    #[tokio::test]
-    async fn question_claude_submit_already_on_review_confirms_directly() {
-        let (state, fake, _script) = stage_rig(
-            vec![screen_fixtures::review(), screen_fixtures::answered()],
-            false,
-        );
-        // 守卫 id 立规：本用例独占 sess_qsub（原借 sess_ad 与 advance 用例并行串键）
-        mark_question(&state, "claude", "sess_qsub", Q_TWO_Q_MULTI_FIRST_PAYLOAD);
-        let app = router(state.clone());
-        let r = app
+        let snapshot: serde_json::Value =
+            serde_json::from_str(&body_string(response).await).unwrap();
+        assert!(snapshot["screen"].is_object(), "快照仍可读：{snapshot}");
+        assert_eq!(snapshot["answerable"], true);
+        assert_eq!(snapshot["freeText"], false, "macOS 无回车自由文本未开放");
+        assert_eq!(snapshot["advance"], true);
+        let reads_after_get = reads.load(std::sync::atomic::Ordering::SeqCst);
+        assert!(reads_after_get > 0, "GET 应读取快照");
+        for (path, body) in [
+            (
+                "/m/api/v1/session-approve",
+                r#"{"sessionId":"sess_aa","optionId":"dialog:1"}"#,
+            ),
+            (
+                "/m/api/v1/session-mode/switch",
+                r#"{"sessionId":"sess_aa","target":"plan"}"#,
+            ),
+            (
+                "/m/api/v1/session-mode/menu",
+                r#"{"sessionId":"sess_aa","action":"open"}"#,
+            ),
+            (
+                "/m/api/v1/session-mode/menu",
+                r#"{"sessionId":"sess_aa","action":"pick","number":1}"#,
+            ),
+        ] {
+            let response = app
+                .clone()
+                .oneshot(req("POST", path, Some("mam_device=mm"), Some(body)))
+                .await
+                .unwrap();
+            assert_eq!(response.status(), 409, "{path}");
+            let payload: serde_json::Value =
+                serde_json::from_str(&body_string(response).await).unwrap();
+            let code = payload["error"].as_str().unwrap_or_default();
+            assert!(
+                matches!(
+                    code,
+                    "held"
+                        | "dialog_required"
+                        | "blocked_by_dialog"
+                        | "blocked_by_question"
+                        | "no_mechanism"
+                ) || payload["status"] == "held",
+                "{path}: 活动问答/审批在场必须结构化拒绝：{payload}"
+            );
+        }
+        assert!(fake.recorded_keys().is_empty());
+        assert!(fake.recorded().is_empty());
+        let feedback = app
             .clone()
             .oneshot(req(
                 "POST",
-                "/m/api/v1/session-question/answer",
+                "/m/api/v1/session-plan-feedback",
                 Some("mam_device=mm"),
-                Some(r#"{"sessionId":"sess_qsub","action":"submit"}"#),
+                Some(r#"{"sessionId":"sess_aa","action":"clear"}"#),
             ))
             .await
             .unwrap();
-        assert_eq!(r.status(), 200);
-        let mut body = body_string(r).await;
-        // INFLIGHT 守卫按裸 id 全局占用（守卫 id 立规注）：并行测试偶尔让位 →
-        // 「投递进行中」是良性可重试态（2026-10-05 起连续全量命中的已知 flaky
-        // 根治——仅测试侧重试，生产语义零改动）
-        if body.contains("RAPI_DELIVERY_BUSY: 投递进行中") {
-            let r = app
-                .clone()
-                .oneshot(req(
-                    "POST",
-                    "/m/api/v1/session-question/answer",
-                    Some("mam_device=mm"),
-                    Some(r#"{"sessionId":"sess_qsub","action":"submit"}"#),
-                ))
-                .await
-                .unwrap();
-            assert_eq!(r.status(), 200);
-            body = body_string(r).await;
-        }
-        assert!(
-            body.contains("\"status\":\"key_sent\"") && body.contains("\"verified\":true"),
-            "已在 Review 屏 → 直接确认并核验终态：{body}"
-        );
         assert_eq!(
-            fake.recorded_keys(),
-            vec![(27u32, "1".to_string())],
-            "键序 = ['1']（抄屏上编号；零走位零回车）：{:?}",
-            fake.recorded_keys()
+            feedback.status(),
+            409,
+            "macOS 无回车自由文本：计划反馈在首键前安全拒绝"
         );
+        let feedback_body: serde_json::Value =
+            serde_json::from_str(&body_string(feedback).await).unwrap();
+        assert_eq!(
+            feedback_body["error"], "terminal_input_required",
+            "反馈必须给出终端手动输入原因：{feedback_body}"
+        );
+        assert!(fake.recorded_keys().is_empty());
+        let mode_fake = FakeInjector::ok();
+        let probe = std::sync::Arc::new(|_: &str, _: u32| {
+            Some(vec![
+                "────────────────".into(),
+                ">".into(),
+                "⏸ plan mode on (shift+tab to cycle)".into(),
+            ])
+        });
+        let (mode_state, sid) = mode_state_with_screen(
+            mode_fake.clone(),
+            "sess_r12_mode_get",
+            crate::session::AgentType::Claude,
+            2812,
+            crate::session::SessionStatus::Waiting,
+            std::sync::Arc::new(|_, _| None),
+            probe,
+        );
+        persist_named_device(&mode_state, "mm", "测试设备");
+        let response = router(mode_state)
+            .oneshot(req(
+                "GET",
+                &format!("/m/api/v1/session-mode?session_id={sid}"),
+                Some("mam_device=mm"),
+                None,
+            ))
+            .await
+            .unwrap();
+        let mode: serde_json::Value = serde_json::from_str(&body_string(response).await).unwrap();
+        assert_eq!(mode["current"], "plan", "模式回读应继续可用：{mode}");
+        // 安全单键通道 + 无绑定目标要求的假体 → 动作级可写（非平台总锁）。
+        assert_eq!(mode["writeSupported"], true);
+        assert!(mode["groups"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .flat_map(|g| g["tiers"].as_array().unwrap())
+            .all(|tier| tier["selectable"] == true));
+        assert!(mode_fake.recorded_keys().is_empty());
     }
 
     /// **opencode toggle 后置翻转校验**（2026-10-05 屏读标准补齐）：数字发出后
@@ -12671,15 +22082,53 @@ mod tests {
                 "⇆ tab  ↑↓ select  enter toggle  esc dismiss".to_string(),
             ]
         };
-        let (state, _fake, _script) = stage_rig(
+        const SID: &str = "sess_ocflip";
+        let payload = r#"{"questions":[{"header":"h","multiSelect":true,"question":"q?","options":[{"label":"a"},{"label":"b"},{"label":"c"},{"label":"d"},{"label":"e"},{"label":"f"}]}]}"#;
+        let (mut state, fake, _script) = stage_rig(
             vec![page("[ ]"), page("[✓]"), page("[ ]"), page("[✓]")],
             false,
         );
-        mark_question(
-            &state,
-            "opencode",
-            "sess_ocflip",
-            r#"{"questions":[{"header":"h","multiSelect":true,"question":"q?","options":[{"label":"a"},{"label":"b"},{"label":"c"},{"label":"d"},{"label":"e"},{"label":"f"}]}]}"#,
+        Arc::get_mut(&mut state).unwrap().fresh_session_snapshot = Box::new(|_| {
+            let session = inj_sess(
+                SID,
+                crate::session::AgentType::OpenCode,
+                271,
+                crate::session::SessionStatus::Waiting,
+            );
+            crate::adapter::scan_bus::FreshSnapshot::from(crate::session::SessionsResponse {
+                sessions: vec![session],
+                total_count: 1,
+                waiting_count: 1,
+            })
+        });
+        Arc::get_mut(&mut state).unwrap().message_source = Box::new(|tool, sid, limit| {
+            crate::remote::content::read_session_messages_for_native_test(tool, sid, limit)
+        });
+        let temp = tempfile::tempdir().unwrap();
+        let db_dir = temp.path().join(".local/share/opencode");
+        std::fs::create_dir_all(&db_dir).unwrap();
+        let db = rusqlite::Connection::open(db_dir.join("opencode.db")).unwrap();
+        db.execute_batch(
+            "CREATE TABLE session_v2 (id TEXT PRIMARY KEY);
+             CREATE TABLE session_message (
+                 session_id TEXT NOT NULL, seq INTEGER NOT NULL,
+                 type TEXT NOT NULL, data TEXT NOT NULL, time_created INTEGER
+             );",
+        )
+        .unwrap();
+        let pending = serde_json::json!({
+            "content": [{"type": "tool", "id": "prt_ocflip", "name": "question",
+                "state": {"status": "pending", "input": serde_json::from_str::<serde_json::Value>(payload).unwrap()}}]
+        });
+        db.execute(
+            "INSERT INTO session_message (session_id, seq, type, data, time_created) VALUES (?1, 1, 'assistant', ?2, 1)",
+            rusqlite::params![SID, pending.to_string()],
+        )
+        .unwrap();
+        let _native_home = crate::remote::content::with_native_home(temp.path().to_path_buf());
+        assert_eq!(
+            crate::remote::content::native_pending_question_evidence("opencode", SID, 40),
+            Some("opencode:part:prt_ocflip".to_string())
         );
         // 本用例验证旧屏读/注入契约，明确选择兼容策略。
         crate::services::opencode_native::policy::write_policy(
@@ -12703,6 +22152,9 @@ mod tests {
             body.contains("\"checked\":true") && body.contains("\"verified\":true"),
             "翻转校验必须实证回传：{body}"
         );
+        let keys = fake.recorded_keys();
+        assert_eq!(keys.len(), 1, "必须恰好发一次切换键：{keys:?}");
+        assert_eq!(keys[0].1, "1", "必须发送首选项数字键");
     }
 
     /// **opencode 切题到达验证**（2026-10-05 屏读标准补齐）：tab 前后各读一屏——
@@ -13002,7 +22454,11 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(r.status(), 409);
-        assert!(body_string(r).await.contains("not_waiting"));
+        assert!(body_string(r).await.contains(if cfg!(target_os = "macos") {
+            "dialog_required"
+        } else {
+            "not_waiting"
+        }));
         assert!(fake.recorded_keys().is_empty(), "审批键零出手");
         // 问答 GET：available=true（问答行为零回归）
         let r = app
@@ -13102,7 +22558,7 @@ mod tests {
     /// 审批卡借语义红误出。拦截只能来自「尾部存在待决问答」判定
     /// （`pending_question_tail_index`，与问答端点同一份判据）。
     ///
-    /// 夹具构造：message_source 对 sess_an / sess_ao 返回「问答形态 tool-call 且其后
+    /// 夹具构造：message_source 对 sess_an / sess_ao_oc 返回「问答形态 tool-call 且其后
     /// 无 tool-result」的消息页（= 待决问答在场）。
     /// 断言：GET available=false + options 空 + reason null（与 detect-miss 形态同收敛，
     /// 不给存在性预言机）；问答 GET 照常 available=true（问答零回归）。
@@ -13120,7 +22576,7 @@ mod tests {
         let state = question_state_with_msgs(
             fake.clone(),
             Box::new(move |_, sid: &str, _| {
-                if sid == "sess_an" || sid == "sess_ao" {
+                if sid == "sess_an" || sid == "sess_ao_oc" {
                     Ok(page.clone())
                 } else {
                     Err("无消息".to_string())
@@ -13129,7 +22585,7 @@ mod tests {
         );
         persist_named_device(&state, "mm", "测试设备");
         let app = router(state.clone());
-        for sid in ["sess_an", "sess_ao"] {
+        for sid in ["sess_an", "sess_ao_oc"] {
             // 审批 GET：detect 本会命中（last_message 是 codex marker 原文），但尾部
             // 待决问答 → 硬约束①（无标记分支）压为不可用
             let r = app
@@ -13142,7 +22598,7 @@ mod tests {
                 ))
                 .await
                 .unwrap();
-            if sid == "sess_ao" {
+            if sid == "sess_ao_oc" {
                 assert_eq!(r.status(), 409);
                 assert!(body_string(r).await.contains("OC_LEGACY_DISABLED"));
                 continue;
@@ -13196,7 +22652,7 @@ mod tests {
             older_before: None,
             dsh_model_summary: None,
         };
-        let state = question_state_with_msgs(
+        let mut state = question_state_with_msgs(
             fake.clone(),
             Box::new(move |_, sid: &str, _| {
                 if sid == "sess_an" {
@@ -13206,6 +22662,14 @@ mod tests {
                 }
             }),
         );
+        Arc::get_mut(&mut state).unwrap().screen_probe = std::sync::Arc::new(|_, _| {
+            Some(vec![
+                "Would you like to proceed?".into(),
+                "❯ 1. Yes".into(),
+                "2. No".into(),
+                "Esc to cancel".into(),
+            ])
+        });
         persist_named_device(&state, "mm", "测试设备");
         let app = router(state.clone());
         // sess_an：Waiting + last_message 命中 codex marker + 已答问答尾部 → 审批照常可用
@@ -13264,7 +22728,7 @@ mod tests {
             older_before: None,
             dsh_model_summary: None,
         };
-        let state = question_state_with_msgs(
+        let mut state = question_state_with_msgs(
             fake.clone(),
             Box::new(move |_, sid: &str, _| {
                 if sid == "sess_ar" {
@@ -13274,6 +22738,14 @@ mod tests {
                 }
             }),
         );
+        Arc::get_mut(&mut state).unwrap().screen_probe = std::sync::Arc::new(|_, _| {
+            Some(vec![
+                "Would you like to proceed?".into(),
+                "❯ 1. Yes".into(),
+                "2. No".into(),
+                "Esc to cancel".into(),
+            ])
+        });
         persist_named_device(&state, "mm", "测试设备");
         let app = router(state.clone());
         let r = app
@@ -13342,7 +22814,9 @@ mod tests {
         assert_eq!(v["available"], true, "未答 AUQ tool-call 在场 → 可用");
         assert_eq!(v["source"], "scan", "通道 B 识别口径");
         assert_eq!(v["questions"][0]["header"], "Next step");
-        // POST select：通道 B 会话照常出手
+        // POST select：claude 的**消息尾通道没有当前待答的正证据**（native 证据
+        // 只覆盖 wire 工具）→ 首键前零写拒绝（T12：不得仅凭题面相同放行，cancel
+        // 的 Esc 同样受此门约束）。claude 的可写路径是 marks 通道（通道 A）。
         let r = app
             .clone()
             .oneshot(req(
@@ -13353,12 +22827,10 @@ mod tests {
             ))
             .await
             .unwrap();
-        assert_eq!(r.status(), 200);
-        assert!(body_string(r).await.contains("\"status\":\"key_sent\""));
-        assert_eq!(
-            fake.recorded_keys(),
-            vec![(44u32, "1".to_string())],
-            "通道 B select 出键：{:?}",
+        assert_eq!(r.status(), 409, "无当前待答正证据必须零写拒绝");
+        assert!(
+            fake.recorded_keys().is_empty() && fake.recorded().is_empty(),
+            "拒绝时不得出键：{:?}",
             fake.recorded_keys()
         );
     }
@@ -13430,10 +22902,11 @@ mod tests {
             role: "assistant".into(),
             kind: "plan".into(),
             content: content.into(),
-            ts: None,
+            ts: Some(1000 + seq),
             tool_name: None,
             tool_args: None,
             collapsed: false,
+            event_id: None,
             media: Vec::new(),
             blocks: Vec::new(),
         }
@@ -13446,10 +22919,11 @@ mod tests {
             role: "assistant".into(),
             kind: "plan-file".into(),
             content: path.into(),
-            ts: None,
+            ts: Some(1000 + seq),
             tool_name: None,
             tool_args: None,
             collapsed: false,
+            event_id: None,
             media: Vec::new(),
             blocks: Vec::new(),
         }
@@ -13497,6 +22971,7 @@ mod tests {
                     tool_name: Some("ExitPlanMode".into()),
                     tool_args: Some("{}".into()),
                     collapsed: true,
+                    event_id: None,
                     media: Vec::new(),
                     blocks: Vec::new(),
                 },
@@ -13709,6 +23184,7 @@ mod tests {
                             tool_name: Some("Write".into()),
                             tool_args: Some(r#"{"path":"hi.txt"}"#.into()),
                             collapsed: true,
+                            event_id: None,
                             media: Vec::new(),
                             blocks: Vec::new(),
                         },
@@ -13775,6 +23251,8 @@ mod tests {
     /// 断言的是 **POST 越过了 not_waiting 门**（错误码不再是 not_waiting，而是走到
     /// 映射/选项层），这才是 F3-2 的缺陷面。键序列投递的成功路径由既有
     /// `approve_sends_key`（Waiting 会话）与 `dialog:<n>` 用例覆盖。
+    // 计划门 POST 的映射拒绝路径在 macOS 由 dialogToken 门先短路；令牌/拒绝面见 task10 审批用例
+    #[cfg(not(target_os = "macos"))]
     #[tokio::test]
     async fn codex_plan_pending_opens_approve_post_gate() {
         let fake = FakeInjector::ok();
@@ -13865,6 +23343,8 @@ mod tests {
     /// 对照面（kimi 同锁）：kimi 的计划审批同样在预期态下——其映射表 options 本就为空，
     /// 但 KV 定制可能给出非空表，故 N1 的收敛点在 kimi 上同样成立（本用例用 codex，
     /// 因为它的默认表**有** `approve="y"`，正是插桩实测命中的键）。
+    // 同上：macOS 无令牌的 POST 在映射层之前结构化拒绝
+    #[cfg(not(target_os = "macos"))]
     #[tokio::test]
     async fn plan_pending_post_rejects_mapped_option_ids() {
         let fake = FakeInjector::ok();
@@ -13917,7 +23397,7 @@ mod tests {
     #[tokio::test]
     async fn waiting_state_post_still_delivers_mapped_keys() {
         let fake = FakeInjector::ok();
-        let state = question_state_with_msgs(
+        let mut state = question_state_with_msgs(
             fake.clone(),
             Box::new(|_, sid: &str, _| match sid {
                 "sess_bh" => Ok(crate::remote::content::MessagesPage {
@@ -13930,27 +23410,60 @@ mod tests {
                 _ => Err("无消息".to_string()),
             }),
         );
+        if cfg!(target_os = "macos") {
+            let probe_fake = fake.clone();
+            Arc::get_mut(&mut state).unwrap().screen_probe = std::sync::Arc::new(move |_, _| {
+                if probe_fake.recorded_keys().is_empty() {
+                    Some(vec![
+                        "Would you like to proceed?".into(),
+                        "❯ 1. Yes".into(),
+                        "2. No".into(),
+                        "Esc to cancel".into(),
+                    ])
+                } else {
+                    Some(vec![">".into()])
+                }
+            });
+        }
         persist_named_device(&state, "mm", "测试设备");
         state.store.with(|conn| {
             crate::database::dao::approval_wait::mark(conn, "claude", "sess_bh", 1_000, "计划批准")
         });
         let app = router(state.clone());
+        #[cfg(target_os = "macos")]
+        let body = {
+            let token = approval_dialog_token(&app, "sess_bh").await;
+            serde_json::json!({"sessionId":"sess_bh","optionId":"dialog:1","dialogToken":token})
+                .to_string()
+        };
+        #[cfg(not(target_os = "macos"))]
+        let body = r#"{"sessionId":"sess_bh","optionId":"approve"}"#.to_string();
         let r = app
             .oneshot(req(
                 "POST",
                 "/m/api/v1/session-approve",
                 Some("mam_device=mm"),
-                Some(r#"{"sessionId":"sess_bh","optionId":"approve"}"#),
+                Some(&body),
             ))
             .await
             .unwrap();
-        assert_eq!(r.status(), 200);
-        assert!(body_string(r).await.contains("key_sent"));
-        assert_eq!(
-            fake.recorded_keys(),
-            vec![(69u32, "1".to_string())],
-            "N1 反向锁：非预期态（标记路径）的映射键位路径零回归"
-        );
+        let status = r.status();
+        let response_body = body_string(r).await;
+        assert_eq!(status, 200, "{response_body}");
+        assert!(response_body.contains("key_sent"), "{response_body}");
+        if cfg!(target_os = "macos") {
+            assert_eq!(
+                fake.recorded_keys(),
+                vec![(69u32, "enter".to_string())],
+                "macOS 屏面选项按焦点确认（enter）：{response_body}"
+            );
+        } else {
+            assert_eq!(
+                fake.recorded_keys(),
+                vec![(69u32, "1".to_string())],
+                "N1 反向锁：非预期态（标记路径）的映射键位路径零回归：{response_body}"
+            );
+        }
     }
 
     /// **N3（复审 Minor）**：F3-2 的**短路序/零 IO 口径**必须有回归锁——复审实测
@@ -13969,6 +23482,8 @@ mod tests {
     /// **计数语义**：计数 `message_source` 的**调用次数**（不是成功次数）——桩返回 Err
     /// 也计数（`ok()` 的失败路径同样是一次调用尝试）。用 Err 桩让用例不依赖消息内容，
     /// 把断言收敛到「读没读」这一个自由度；需要「尾部有计划」的两例才给真页。
+    // 读页计数依赖 Windows 的计划门短路序；macOS 由屏读/令牌门先行
+    #[cfg(not(target_os = "macos"))]
     #[tokio::test]
     async fn post_plan_pending_read_page_only_when_needed() {
         use std::sync::atomic::{AtomicUsize, Ordering};
@@ -14004,7 +23519,11 @@ mod tests {
             .await
             .unwrap();
         let s1 = r.status();
-        assert_ne!(s1, 404, "Waiting 态映射存在 → 不该 no_mapping");
+        if cfg!(target_os = "macos") {
+            assert_eq!(s1, 404, "无屏读时拒绝映射键");
+        } else {
+            assert_ne!(s1, 404, "Waiting 态映射存在 → 不该 no_mapping");
+        }
         assert_eq!(
             calls.load(Ordering::SeqCst),
             0,
@@ -14265,7 +23784,7 @@ mod tests {
         let home = tmp.path().to_path_buf();
         // 待决（running，其后无 tool-result）→ 尾部判据命中（available=true）
         let page_ap = crate::remote::content::read_session_messages_impl(
-            &home, None, None, "opencode", "sess_ap", 40, 0,
+            &home, None, None, "opencode", "sess_ap", 40, 0, false,
         )
         .expect("reader 必须能读 sess_ap");
         assert!(
@@ -14275,7 +23794,7 @@ mod tests {
 
         // 已答（completed + answers）→ reader 补 tool-result → 判据落空
         let page_aq = crate::remote::content::read_session_messages_impl(
-            &home, None, None, "opencode", "sess_aq", 40, 0,
+            &home, None, None, "opencode", "sess_aq", 40, 0, false,
         )
         .expect("reader 必须能读 sess_aq");
         assert!(
@@ -14356,6 +23875,12 @@ mod tests {
             ))
             .await
             .unwrap();
+        if cfg!(target_os = "macos") {
+            assert_eq!(r.status(), 409, "macOS 审批写必须 Held");
+            assert!(body_string(r).await.contains("\"status\":\"held\""));
+            assert!(fake.recorded_keys().is_empty());
+            return;
+        }
         assert_eq!(r.status(), 200);
         let body = body_string(r).await;
         assert!(
@@ -14436,8 +23961,15 @@ mod tests {
             ))
             .await
             .unwrap();
-        assert_eq!(r.status(), 404);
-        assert!(body_string(r).await.contains("no_mapping"));
+        assert_eq!(
+            r.status(),
+            if cfg!(target_os = "macos") { 409 } else { 404 }
+        );
+        assert!(body_string(r).await.contains(if cfg!(target_os = "macos") {
+            "dialog_required"
+        } else {
+            "no_mapping"
+        }));
         assert!(fake.recorded_keys().is_empty(), "严格档不得有任何按键投递");
     }
 
@@ -14593,33 +24125,38 @@ mod tests {
         }
     }
 
-    /// macOS 端点路径固定接生产效果回查探针（open_session_terminal_with →
-    /// open_macos_with → macos_effect_probe：轮询进程表 3s 找 resume 特征子串，
-    /// resume_effect_in_snapshot 按 cmd 拼接串 contains 命中）。spawner 假体 Ok
-    /// 后若探针未命中，双通道按「死窗」级联 failed——既有
-    /// session_open_endpoint_opens_and_audits 预存失败即此根因（task-3-report）。
-    /// 故出手时顺手种一个 argv 携 resume 特征的暗桩进程（`sh -c "sleep 5 # 特征"`，
-    /// 首轮/次轮采样即命中；5s > 3s 回查窗自灭，非终端窗口——「零真开窗」约束
-    /// 不破，~/.tuvis 零污染）。非 macOS 平台无回查探针，运行时 no-op。
-    /// 共享作用域（原 nested 于 session_open_archive_fallback_tests，常红修复
-    /// 时上提）：opens_and_audits 与归档回退两类 session-open 测试同用。
-    fn spawn_effect_decoy(resume_cmd: &str) {
-        if !cfg!(target_os = "macos") {
-            return;
+    /// macOS 效果回查读取进程命令行。用 shell 内建 read 持有特征，直到守卫
+    /// 离开作用域；不能用 `sleep 5`，shell 可能 exec sleep 而丢失特征，且固定
+    /// 寿命在并行负载下可能先于探针结束。非 macOS 不启动进程。
+    struct EffectDecoy(Option<std::process::Child>);
+
+    impl Drop for EffectDecoy {
+        fn drop(&mut self) {
+            if let Some(child) = &mut self.0 {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
         }
-        // F4 修正（活体实测）：旧形态 `sleep 5 # {sig}` 会被 /bin/sh **exec 替换**
-        // （单简单命令优化 → 进程 argv 变为 `sleep 5`，特征从进程表消失——效果回查
-        // 恒假阴性；此前测试「时过时不过」实为外层 shell 命令行偶含特征串的污染，
-        // 2026-11-17 F4 轮以 ps 实拍定案）。改用 M7 隔离活体已验证的复合命令形态
-        // （`sleep N & wait # sig`：复合命令不可 exec 优化，sh fork+wait 存活，
-        // 原始 argv（含特征）全程在进程表——resume.rs live 测试注释同款结论）。
-        let _ = std::process::Command::new("/bin/sh")
+    }
+
+    fn spawn_effect_decoy(resume_cmd: &str) -> EffectDecoy {
+        if !cfg!(target_os = "macos") {
+            return EffectDecoy(None);
+        }
+        let child = std::process::Command::new("/bin/sh")
             .arg("-c")
-            .arg(format!("sleep 5 & wait # {resume_cmd}"))
-            .stdin(std::process::Stdio::null())
+            .arg(format!("read -r _ # {resume_cmd}"))
+            .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
-            .spawn();
+            .spawn()
+            .expect("启动效果回查暗桩失败");
+        EffectDecoy(Some(child))
+    }
+
+    /// 每次调用生成独立标识，避免并行测试或不同测试进程的效果回查串命中。
+    fn unique_open_session_id() -> String {
+        format!("tuvis-test-{:032x}", rand::random::<u128>())
     }
 
     /// Task 11 专用 state：会话夹具独占 id（守卫 id 立规的防串键纪律同源）——
@@ -14637,8 +24174,16 @@ mod tests {
         spawner: std::sync::Arc<crate::inject::resume::SpawnFn>,
         home: Option<std::path::PathBuf>,
     ) -> Arc<RemoteState> {
+        open_state_with_session_id(spawner, home, "sess_m")
+    }
+
+    fn open_state_with_session_id(
+        spawner: std::sync::Arc<crate::inject::resume::SpawnFn>,
+        home: Option<std::path::PathBuf>,
+        session_id: &str,
+    ) -> Arc<RemoteState> {
         let mut sess_m = inj_sess(
-            "sess_m",
+            session_id,
             crate::session::AgentType::Claude,
             30,
             crate::session::SessionStatus::Waiting,
@@ -14672,10 +24217,12 @@ mod tests {
                 }
             }),
             board_snapshot_source: None,
-            fresh_session_source: Box::new(move || crate::session::SessionsResponse {
-                sessions: sessions.clone(),
-                total_count: sessions.len(),
-                waiting_count: 0,
+            fresh_session_snapshot: Box::new(move |_| {
+                crate::adapter::scan_bus::FreshSnapshot::from(crate::session::SessionsResponse {
+                    sessions: sessions.clone(),
+                    total_count: sessions.len(),
+                    waiting_count: 0,
+                })
             }),
             store: crate::remote::pairing::DeviceStore::memory(),
             injector: std::sync::Arc::new(crate::inject::engine::RealInjector),
@@ -14683,13 +24230,21 @@ mod tests {
             // C6：create 缝束缺省 stub（仅 session-create 用例就地覆盖）
             create_hub: create_hub_stub(),
             archive_source: Box::new(Vec::new),
-            archive_delete: std::sync::Arc::new(|_: Option<&str>| 0usize),
+            archive_delete: std::sync::Arc::new(
+                |_: Option<&crate::database::ArchiveDeleteTarget>| 0usize,
+            ),
             confirm_probe: std::sync::Arc::new(|_, _, _| true),
             // 丁T3：本组测试的对话框在场探针缺省「无法判定」（None）——控制类注入
             // 照常投递；「在场即拒」的用例就地建 state 覆盖为假体（见 mode_switch_* 用例）
             dialog_probe: std::sync::Arc::new(|_, _| None),
             screen_probe: std::sync::Arc::new(|_, _| None),
-            host_source: Box::new(|| serde_json::Value::Null),
+            host_source: Box::new(|| {
+                serde_json::json!({
+                    "host": { "hostId": "test-host-stable", "name": "test-host", "platform": "linux" },
+                    "enabledTools": ["claude", "codex", "workbuddy"]
+                })
+            }),
+            confirm_source: Box::new(|_, _, _| Err("测试桩：未注入严格确认源".to_string())),
             message_source: Box::new(|_, _, _| Err("测试桩：未注入内容源".to_string())),
             path_source: Box::new(|_, _, _| (Vec::new(), false)),
             watcher_tx: tokio::sync::broadcast::channel(64).0,
@@ -14726,6 +24281,79 @@ mod tests {
         })
     }
 
+    /// R05：恢复动作同样先核对真实 hostId，错误主机不得调用恢复 spawner。
+    #[tokio::test]
+    async fn r05_open_rejects_confirmed_host_mismatch_before_spawn() {
+        let spawner_rec = RecordingSpawner::new();
+        let mut state = open_state(spawner_rec.seam());
+        std::sync::Arc::get_mut(&mut state)
+            .expect("独占 state")
+            .host_source = Box::new(|| {
+            serde_json::json!({
+                "host": { "hostId": "host-b-stable", "name": "same-name", "platform": "linux" },
+                "enabledTools": ["claude"]
+            })
+        });
+        persist_named_device(&state, "dev-r05-open", "手机R05");
+        let response = router(state)
+            .oneshot(req(
+                "POST",
+                "/m/api/v1/session-open/guarded",
+                Some("mam_device=dev-r05-open"),
+                Some(
+                    &serde_json::json!({
+                        "sessionId": "sess_m",
+                        "expectedHostId": "host-a-stable",
+                        "agentType": "claude"
+                    })
+                    .to_string(),
+                ),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 409);
+        assert!(
+            spawner_rec.recorded().is_empty(),
+            "host 不匹配时恢复 spawn 必须为零"
+        );
+    }
+
+    #[tokio::test]
+    async fn r05_open_missing_host_or_tool_identity_fails_closed_before_spawn() {
+        let spawner_rec = RecordingSpawner::new();
+        let mut missing_host = open_state(spawner_rec.seam());
+        std::sync::Arc::get_mut(&mut missing_host)
+            .expect("独占 state")
+            .host_source = Box::new(|| serde_json::Value::Null);
+        persist_named_device(&missing_host, "dev-r05-missing-host", "手机R05");
+        let response = router(missing_host)
+            .oneshot(req(
+                "POST",
+                "/m/api/v1/session-open/guarded",
+                Some("mam_device=dev-r05-missing-host"),
+                Some(r#"{"sessionId":"sess_m","expectedHostId":"","agentType":""}"#),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 409);
+
+        let valid_host = open_state(spawner_rec.seam());
+        persist_named_device(&valid_host, "dev-r05-missing-tool", "手机R05");
+        let response = router(valid_host)
+            .oneshot(req(
+                "POST",
+                "/m/api/v1/session-open/guarded",
+                Some("mam_device=dev-r05-missing-tool"),
+                Some(
+                    r#"{"sessionId":"sess_m","expectedHostId":"test-host-stable","agentType":""}"#,
+                ),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 400);
+        assert!(spawner_rec.recorded().is_empty());
+    }
+
     /// 一键 resume 出手：200 opening + no-store + spawner 收到命令表产物 +
     /// 审计 action=open result=ok；无 cookie → 403（PIN gate 照旧覆盖）
     #[tokio::test]
@@ -14734,8 +24362,16 @@ mod tests {
         ignore = "注入平台门（inject/routing.rs）：仅 Windows/macOS 可注入，本测走注入链"
     )]
     async fn session_open_endpoint_opens_and_audits() {
+        let session_id = unique_open_session_id();
+        let resume_cmd = format!("claude --resume {session_id}");
+        let request = serde_json::json!({
+            "sessionId": session_id,
+            "expectedHostId": "test-host-stable",
+            "agentType": "claude"
+        })
+        .to_string();
         let spawner_rec = RecordingSpawner::new();
-        let state = open_state(spawner_rec.seam());
+        let state = open_state_with_session_id(spawner_rec.seam(), None, &session_id);
         persist_named_device(&state, "mm", "测试设备");
         let app = router(state.clone());
         // 无 cookie → 403（nest 内层 gate 结构性覆盖新端点）
@@ -14743,25 +24379,23 @@ mod tests {
             .clone()
             .oneshot(req(
                 "POST",
-                "/m/api/v1/session-open",
+                "/m/api/v1/session-open/guarded",
                 None,
-                Some(r#"{"sessionId":"sess_m"}"#),
+                Some(&request),
             ))
             .await
             .unwrap();
         assert_eq!(r.status(), 403, "session-open 必须过 PIN 门禁");
-        // 有 cookie → 200 opening + no-store。出手前种 argv 携特征的暗桩进程：
-        // 生产效果回查探针（macos_effect_probe）要在进程表里找到 resume 特征才判
-        // opening——无窗测试环境不种桩必级联 failed（本测试原常红根因之一，见
-        // spawn_effect_decoy 注）。非 macOS 平台 no-op。
-        spawn_effect_decoy("claude --resume sess_m");
+        // 有 cookie → 200 opening + no-store。暗桩在请求完成前保持存活，供
+        // macOS 效果回查从进程表找到 resume 特征；非 macOS 平台 no-op。
+        let _decoy = spawn_effect_decoy(&resume_cmd);
         let r = app
             .clone()
             .oneshot(req(
                 "POST",
-                "/m/api/v1/session-open",
+                "/m/api/v1/session-open/guarded",
                 Some("mam_device=mm"),
-                Some(r#"{"sessionId":"sess_m"}"#),
+                Some(&request),
             ))
             .await
             .unwrap();
@@ -14784,7 +24418,7 @@ mod tests {
         match &recorded[0] {
             crate::inject::resume::SpawnSpec::Windows { args, cwd, .. } => {
                 assert!(
-                    args.iter().any(|a| a == "claude --resume sess_m"),
+                    args.iter().any(|a| a == &resume_cmd),
                     "spawn 计划必须携带 claude 的 resume 命令：{:?}",
                     recorded[0]
                 );
@@ -14797,7 +24431,8 @@ mod tests {
                 // 原此处 panic!（「Windows 运行时不得派发 AppleScript 变体」）在 macOS
                 // 运行时必炸——本测试常红第二层根因，同批清除。
                 assert!(
-                    script.contains("/tmp/proj-m") && script.contains("claude --resume sess_m"),
+                    script.contains("/tmp/proj-m")
+                        && script.replace('\'', "").contains(&resume_cmd),
                     "spawn 计划必须携带项目目录与 claude resume 命令：{script}"
                 );
             }
@@ -14808,9 +24443,79 @@ mod tests {
             .with(|c| crate::database::dao::write_audit::recent_conn(c, 10));
         assert_eq!(audits[0].action, "open");
         assert_eq!(audits[0].result, "ok");
-        assert_eq!(audits[0].session_id, "sess_m");
+        assert_eq!(audits[0].session_id, session_id);
         assert_eq!(audits[0].device_name, "测试设备");
         assert_eq!(audits[0].agent_type, "claude");
+    }
+
+    /// 另一会话的暗桩不能让当前会话的真实效果回查误报成功。
+    #[tokio::test]
+    #[cfg(target_os = "macos")]
+    async fn session_open_endpoint_does_not_match_another_sessions_decoy() {
+        let session_id = unique_open_session_id();
+        let other_session_id = unique_open_session_id();
+        let _other_decoy = spawn_effect_decoy(&format!("claude --resume {other_session_id}"));
+        // 通过相同端点走生产效果探针，先证明暗桩对自身 ID 可见。
+        let control_spawner = RecordingSpawner::new();
+        let control_state =
+            open_state_with_session_id(control_spawner.seam(), None, &other_session_id);
+        persist_named_device(&control_state, "mm", "测试设备");
+        let control_request = serde_json::json!({
+            "sessionId": other_session_id,
+            "expectedHostId": "test-host-stable",
+            "agentType": "claude"
+        })
+        .to_string();
+        let control = router(control_state)
+            .oneshot(req(
+                "POST",
+                "/m/api/v1/session-open/guarded",
+                Some("mam_device=mm"),
+                Some(&control_request),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(control.status(), 200);
+        let control_body = body_string(control).await;
+        assert!(
+            control_body.contains("\"status\":\"opening\""),
+            "{control_body}"
+        );
+        assert_eq!(control_spawner.recorded().len(), 1);
+
+        let spawner_rec = RecordingSpawner::new();
+        let state = open_state_with_session_id(spawner_rec.seam(), None, &session_id);
+        persist_named_device(&state, "mm", "测试设备");
+        let request = serde_json::json!({
+            "sessionId": session_id,
+            "expectedHostId": "test-host-stable",
+            "agentType": "claude"
+        })
+        .to_string();
+        let response = router(state)
+            .oneshot(req(
+                "POST",
+                "/m/api/v1/session-open/guarded",
+                Some("mam_device=mm"),
+                Some(&request),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 200);
+        let body = body_string(response).await;
+        let result: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(result["status"], "failed", "{body}");
+        assert_eq!(
+            spawner_rec.recorded().len(),
+            1,
+            "首通道已交付，禁止二次起窗"
+        );
+        let error = result["error"].as_str().expect("失败回执必须携带错误原因");
+        assert!(
+            crate::inject::resume::is_delivery_unknown_error(error),
+            "{error}"
+        );
+        assert!(error.contains("回查未命中"), "{error}");
     }
 
     /// 无 cwd：404 no_cwd + spawner 不出手 + 不写审计（校验失败不落账口径）
@@ -14824,9 +24529,9 @@ mod tests {
             .clone()
             .oneshot(req(
                 "POST",
-                "/m/api/v1/session-open",
+                "/m/api/v1/session-open/guarded",
                 Some("mam_device=mm"),
-                Some(r#"{"sessionId":"sess_n"}"#),
+                Some(r#"{"sessionId":"sess_n","expectedHostId":"test-host-stable","agentType":"claude"}"#),
             ))
             .await
             .unwrap();
@@ -14923,17 +24628,29 @@ mod tests {
         )
         .unwrap();
         let spawner_rec = RecordingSpawner::new();
-        let state = open_state_with_home(spawner_rec.seam(), Some(home.path().to_path_buf()));
+        let session_id = unique_open_session_id();
+        let resume_cmd = format!("claude --resume {session_id}");
+        let request = serde_json::json!({
+            "sessionId": session_id,
+            "expectedHostId": "test-host-stable",
+            "agentType": "claude"
+        })
+        .to_string();
+        let state = open_state_with_session_id(
+            spawner_rec.seam(),
+            Some(home.path().to_path_buf()),
+            &session_id,
+        );
         persist_named_device(&state, "mm", "测试设备");
         let app = router(state.clone());
         // macOS 生产效果回查探针需要 argv 暗桩（opens_and_audits 同口径）；非 macOS no-op
-        spawn_effect_decoy("claude --resume sess_m");
+        let _decoy = spawn_effect_decoy(&resume_cmd);
         let r = app
             .oneshot(req(
                 "POST",
-                "/m/api/v1/session-open",
+                "/m/api/v1/session-open/guarded",
                 Some("mam_device=mm"),
-                Some(r#"{"sessionId":"sess_m"}"#),
+                Some(&request),
             ))
             .await
             .unwrap();
@@ -14979,21 +24696,37 @@ mod tests {
         )
         .unwrap();
         let spawner_rec = RecordingSpawner::new();
-        let state = open_state_with_home(spawner_rec.seam(), Some(home.path().to_path_buf()));
+        let session_id = unique_open_session_id();
+        let resume_cmd = format!("claude --resume {session_id}");
+        let request = serde_json::json!({
+            "sessionId": session_id,
+            "expectedHostId": "test-host-stable",
+            "agentType": "claude"
+        })
+        .to_string();
+        let state = open_state_with_session_id(
+            spawner_rec.seam(),
+            Some(home.path().to_path_buf()),
+            &session_id,
+        );
         persist_named_device(&state, "mm", "测试设备");
         let app = router(state.clone());
-        spawn_effect_decoy("claude --resume sess_m");
+        let _decoy = spawn_effect_decoy(&resume_cmd);
         let r = app
             .oneshot(req(
                 "POST",
-                "/m/api/v1/session-open",
+                "/m/api/v1/session-open/guarded",
                 Some("mam_device=mm"),
-                Some(r#"{"sessionId":"sess_m"}"#),
+                Some(&request),
             ))
             .await
             .unwrap();
         assert_eq!(r.status(), 200);
         let body = body_string(r).await;
+        assert!(
+            body.contains("\"status\":\"opening\""),
+            "照常 opening：{body}"
+        );
         assert!(
             !body.contains("trustPromptExpected"),
             "复用真条款（已信任）不得误报预检提醒：{body}"
@@ -15014,7 +24747,7 @@ mod tests {
         }
     }
 
-    /// 无映射（workbuddy 未入命令表）：404 no_resume_command + spawner 不出手
+    /// 无映射（workbuddy 未入命令表）：400 form_not_supported + spawner 不出手
     #[tokio::test]
     async fn session_open_endpoint_no_resume_command() {
         let spawner_rec = RecordingSpawner::new();
@@ -15025,14 +24758,14 @@ mod tests {
             .clone()
             .oneshot(req(
                 "POST",
-                "/m/api/v1/session-open",
+                "/m/api/v1/session-open/guarded",
                 Some("mam_device=mm"),
-                Some(r#"{"sessionId":"sess_o"}"#),
+                Some(r#"{"sessionId":"sess_o","expectedHostId":"test-host-stable","agentType":"workbuddy"}"#),
             ))
             .await
             .unwrap();
-        assert_eq!(r.status(), 404);
-        assert_eq!(body_string(r).await, "{\"error\":\"no_resume_command\"}");
+        assert_eq!(r.status(), 400);
+        assert!(body_string(r).await.contains("form_not_supported"));
         assert!(
             spawner_rec.recorded().is_empty(),
             "未查证工具绝不出手 spawn"
@@ -15050,9 +24783,9 @@ mod tests {
             .clone()
             .oneshot(req(
                 "POST",
-                "/m/api/v1/session-open",
+                "/m/api/v1/session-open/guarded",
                 Some("mam_device=mm"),
-                Some(r#"{"sessionId":"sess_zzz"}"#),
+                Some(r#"{"sessionId":"sess_zzz","expectedHostId":"test-host-stable","agentType":"claude"}"#),
             ))
             .await
             .unwrap();
@@ -15062,7 +24795,7 @@ mod tests {
         let r = app
             .oneshot(req(
                 "POST",
-                "/m/api/v1/session-open",
+                "/m/api/v1/session-open/guarded",
                 Some("mam_device=mm"),
                 Some(r#"{"sessionId":""}"#),
             ))
@@ -15108,6 +24841,9 @@ mod tests {
         sess.project_path = project_path.into();
         let sessions = vec![sess];
         Arc::new(RemoteState {
+            confirm_source: Box::new(|_, _, _| {
+                Err("strict confirmation source unavailable in fixture".into())
+            }),
             dsh_control: crate::services::dsh_control::disabled_arc(),
             dsh_auto_adapt_source: Arc::new(
                 crate::services::dsh_control::production::dsh_auto_adapt_enabled,
@@ -15127,21 +24863,25 @@ mod tests {
                 }
             }),
             board_snapshot_source: None,
-            fresh_session_source: Box::new(move || crate::session::SessionsResponse {
-                sessions: sessions.clone(),
-                total_count: sessions.len(),
-                waiting_count: 0,
+            fresh_session_snapshot: crate::remote::server::fixture_snapshot(move || {
+                crate::session::SessionsResponse {
+                    sessions: sessions.clone(),
+                    total_count: sessions.len(),
+                    waiting_count: 0,
+                }
             }),
             store: crate::remote::pairing::DeviceStore::memory(),
             injector: std::sync::Arc::new(crate::inject::engine::RealInjector),
             resume_spawner: spawner,
             create_hub: create_hub_stub(),
             archive_source: Box::new(Vec::new),
-            archive_delete: std::sync::Arc::new(|_: Option<&str>| 0usize),
+            archive_delete: std::sync::Arc::new(
+                |_: Option<&crate::database::ArchiveDeleteTarget>| 0usize,
+            ),
             confirm_probe: std::sync::Arc::new(|_, _, _| true),
             dialog_probe: std::sync::Arc::new(|_, _| None),
             screen_probe: std::sync::Arc::new(|_, _| None),
-            host_source: Box::new(|| serde_json::Value::Null),
+            host_source: Box::new(|| serde_json::json!({"host":{"hostId":TEST_HOST_ID}})),
             message_source: Box::new(|_, _, _| Err("测试桩：未注入内容源".to_string())),
             path_source: Box::new(|_, _, _| (Vec::new(), false)),
             watcher_tx: tokio::sync::broadcast::channel(64).0,
@@ -15382,9 +25122,9 @@ mod tests {
             .clone()
             .oneshot(req(
                 "POST",
-                "/m/api/v1/session-open",
+                "/m/api/v1/session-open/guarded",
                 Some("mam_device=mm"),
-                Some(r#"{"sessionId":"sess_m"}"#),
+                Some(r#"{"sessionId":"sess_m","expectedHostId":"test-host-stable","agentType":"claude"}"#),
             ))
             .await
             .unwrap();
@@ -15440,9 +25180,9 @@ mod tests {
             .clone()
             .oneshot(req(
                 "POST",
-                "/m/api/v1/session-open",
+                "/m/api/v1/session-open/guarded",
                 Some("mam_device=mm"),
-                Some(r#"{"sessionId":"sess_m"}"#),
+                Some(r#"{"sessionId":"sess_m","expectedHostId":"test-host-stable","agentType":"claude"}"#),
             ))
             .await
             .unwrap();
@@ -15477,6 +25217,7 @@ mod tests {
         fn arch_row(id: &str, tool: &str, proj: &str, seen_secs_ago: i64) -> SessionArchiveRow {
             let seen = (chrono::Utc::now() - chrono::Duration::seconds(seen_secs_ago)).to_rfc3339();
             SessionArchiveRow {
+                form: Some(crate::session::ProcessForm::Cli),
                 session_id: id.into(),
                 dsh_instance_id: None,
                 agent_type: tool.into(),
@@ -15799,6 +25540,9 @@ mod tests {
             assert_eq!(arr[0]["sessionId"], "fresh");
             let projects = v["projects"].as_array().unwrap();
             assert_eq!(projects, &[serde_json::Value::from("a")]); // 窗口内项目聚合
+
+            // C04：列表也必须带可信主机身份，前端消费前与已配对 hostId 对齐。
+            assert_eq!(v["hostId"], TEST_HOST_ID);
         }
 
         #[tokio::test]
@@ -15843,15 +25587,17 @@ mod tests {
                 waiting_count: 0,
             });
             // 动作路径同源（Task 4）：镜像 session_source 的数据
-            s.fresh_session_source = Box::new(|| crate::session::SessionsResponse {
-                sessions: vec![inj_sess(
-                    "live-1",
-                    crate::session::AgentType::Codex,
-                    1,
-                    crate::session::SessionStatus::Waiting,
-                )],
-                total_count: 1,
-                waiting_count: 0,
+            s.fresh_session_snapshot = Box::new(move |_| {
+                crate::adapter::scan_bus::FreshSnapshot::from(crate::session::SessionsResponse {
+                    sessions: vec![inj_sess(
+                        "live-1",
+                        crate::session::AgentType::Codex,
+                        1,
+                        crate::session::SessionStatus::Waiting,
+                    )],
+                    total_count: 1,
+                    waiting_count: 0,
+                })
             });
             persist_device(&st, "arch");
             let app = crate::remote::server::router(st);
@@ -15876,10 +25622,13 @@ mod tests {
         #[tokio::test]
         async fn delete_requires_param() {
             let app = archive_state(vec![]);
+            // C04：主机门先于目标参数校验；本用例只锁「无 session_id/all」→ 400，
+            // 故携带夹具真实 hostId 让请求到达目标参数分支。缺失/错误主机负例见
+            // session_archive_delete_host_guard_tests（独立文件）。
             let r = app
                 .oneshot(req(
                     "DELETE",
-                    "/m/api/v1/sessions-archived",
+                    &format!("/m/api/v1/sessions-archived/guarded?expectedHostId={TEST_HOST_ID}"),
                     Some("mam_device=arch"),
                     None,
                 ))
@@ -15888,166 +25637,124 @@ mod tests {
             assert_eq!(r.status(), 400);
         }
 
-        /// DELETE 参数→存储映射（P3 收官 Task 7b：内存库真实播种 `session_archive`
-        /// 行，替代旧记录型假体）。覆盖：零条 200/deleted 0；单条裸 SID 200/deleted 1
-        /// 且只删该行；同 SID 跨工具多条 → 409 `session_ambiguous` 且一行未删；
-        /// `all=1` 清空全部；`all=1&agentType=…` → 400；工具级 `agentType` 消歧只删
-        /// 该工具行。
-        ///
-        /// 查询/存储失败路径：本用例以真实内存库 + 事务 DAO 覆盖 SQLite 错误向上
-        /// 传播的代码路径（受控 500）。当前 store 缝无 SQL 失败注入点（`DeviceStore`
-        /// 只注入连接，不注入故障），故「统计失败不再折成 deleted: 0」由 DAO 事务
-        /// 单测（`database::dao::archive`）与本节 409/200 真实行数断言共同锁住，
-        /// 此处如实申报不能注入。
-        fn seed_archive_rows(state: &Arc<RemoteState>, rows: &[(&str, &str, &str)]) {
-            let now = chrono::Utc::now().to_rfc3339();
-            state.store.with(|conn| {
-                for (session_id, agent_type, project) in rows {
-                    conn.execute(
-                        "INSERT INTO session_archive
-                         (session_id, instance_key, agent_type, project_path, project_name,
-                          title, last_status, first_seen, last_seen, updated_at)
-                         VALUES (?1, '', ?2, ?3, ?4, ?5, 'idle', ?6, ?6, ?6)",
-                        rusqlite::params![
-                            session_id,
-                            agent_type,
-                            format!("/tmp/{project}"),
-                            project,
-                            format!("{agent_type}-{session_id}"),
-                            now,
-                        ],
-                    )
-                    .unwrap();
-                }
-            });
-        }
+        /// DELETE 参数→缝映射（终审 Important：破坏性端点成功路径零自动化覆盖）——
+        /// 记录型假体（Arc<Mutex<Vec>> 收参 + 固定返回 7）锁定四件事：
+        /// ①`?session_id=s9`（+ 身份条件 agent_type=codex）→ 缝收到 `Some((s9, codex, 无目录))`；
+        /// ②`?all=1&agent_type=all`（**显式全库令牌**）→ 收到 `None`；
+        /// ③`?all=1&agent_type=codex`（具体工具批量）→ 收到 `Some((空ID, codex, None))`，
+        /// **绝不传 `None`**——否则会跨工具清空全库（I6 缺陷，2026-12-03 修复）；
+        /// ④`?all=1&session_id=s9`（冲突范围）→ **400 `conflicting_scope` 且缝零调用**
+        /// （旧行为"all 优先静默放行"已废除）。响应形态
+        /// `{"ok":true,"deleted":<假体返回值>}` 一并断言。
+        /// 换缝沿用本模块 Arc::get_mut 先例；过闸沿用 persist_device + cookie 先例。
+        /// C04：请求都携带夹具真实 hostId——主机门负例由独立文件覆盖，本用例
+        /// 只锁参数映射，不重复混入主机语义。
+        /// **I6（2026-12-02）**：单删与批量都必须带 `agent_type`（身份条件）；
+        /// 缺身份 → 400 `identity_required` 且缝零调用（负例见 c04 独立文件）。
+        /// **T01（2026-12-04）**：单删还必须带 `expected_last_seen`（用户确认的行
+        /// 版本，随 target 透传到删除缝）；批量清空不绑定版本。缺版本 → 400
+        /// `version_required`（负例见 `tests/c04_tool_scoped_targets.rs`）。
+        #[tokio::test]
+        async fn delete_param_mapping_and_all_precedence() {
+            let calls = std::sync::Arc::new(std::sync::Mutex::new(Vec::<
+                Option<(String, String, Option<String>, Option<String>)>,
+            >::new()));
+            let c2 = calls.clone();
+            let mut st = test_state();
+            let s = std::sync::Arc::get_mut(&mut st).expect("test_state 独占引用");
+            s.archive_delete = std::sync::Arc::new(
+                move |target: Option<&crate::database::ArchiveDeleteTarget>| {
+                    c2.lock().expect("测试单线程持锁").push(target.map(|t| {
+                        (
+                            t.session_id.clone(),
+                            t.agent_type.clone(),
+                            t.project_path.clone(),
+                            t.expected_last_seen.clone(),
+                        )
+                    }));
+                    7 // 固定返回计数：响应 deleted 字段断言其来源是缝返回值
+                },
+            );
+            persist_device(&st, "arch");
+            let app = crate::remote::server::router(st.clone());
 
-        fn archive_ids(state: &Arc<RemoteState>) -> Vec<(String, String)> {
-            state.store.with(|conn| {
-                let mut stmt = conn
-                    .prepare("SELECT session_id, agent_type FROM session_archive ORDER BY session_id, agent_type")
-                    .unwrap();
-                stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
-                    .unwrap()
-                    .filter_map(Result::ok)
-                    .collect()
-            })
-        }
-
-        async fn delete_req(
-            app: &axum::Router,
-            uri: &str,
-        ) -> (axum::http::StatusCode, serde_json::Value) {
+            // ① 单 session_id（+ 工具身份 + 用户确认版本）→ Some("s9")
             let r = app
                 .clone()
-                .oneshot(req("DELETE", uri, Some("mam_device=arch"), None))
+                .oneshot(req(
+                    "DELETE",
+                    &format!(
+                        "/m/api/v1/sessions-archived/guarded?session_id=s9&expectedHostId={TEST_HOST_ID}&agent_type=codex&expected_last_seen=2026-12-01T00%3A00%3A00Z"
+                    ),
+                    Some("mam_device=arch"),
+                    None,
+                ))
                 .await
                 .unwrap();
-            let status = r.status();
+            assert_eq!(r.status(), 200);
             let body = axum::body::to_bytes(r.into_body(), usize::MAX)
                 .await
                 .unwrap();
-            (
-                status,
-                serde_json::from_slice(&body).unwrap_or(serde_json::Value::Null),
-            )
-        }
-
-        #[tokio::test]
-        async fn delete_param_mapping_and_all_precedence() {
-            let mut st = test_state();
-            // all=1 分支仍经 `archive_delete` 缝（生产 = database::delete_archive）：
-            // 测试把缝接到同一内存库，保证「清空全部」真实作用在播种行上。
-            let store_for_delete = st.store.clone();
-            {
-                let s = std::sync::Arc::get_mut(&mut st).expect("test_state 独占引用");
-                s.archive_delete = std::sync::Arc::new(move |target: Option<&str>| {
-                    store_for_delete.with(|conn| {
-                        crate::database::dao::archive::delete_archive_conn(conn, target, None)
-                    })
-                });
-            }
-            persist_device(&st, "arch");
-            seed_archive_rows(
-                &st,
-                &[
-                    ("s9", "codex", "proj-a"),
-                    ("s10", "claude", "proj-b"),
-                    ("shared", "claude", "proj-c"),
-                    ("shared", "opencode", "proj-d"),
-                ],
-            );
-            let app = crate::remote::server::router(st.clone());
-
-            // ① 零条：裸 SID 未命中 → 200 deleted 0，其余行不动。
-            let (status, v) =
-                delete_req(&app, "/m/api/v1/sessions-archived?session_id=no-such").await;
-            assert_eq!(status, 200);
+            let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
             assert_eq!(v["ok"], true);
-            assert_eq!(v["deleted"], 0);
-            assert_eq!(archive_ids(&st).len(), 4);
 
-            // ② 单条裸 SID → 200 deleted 1，且只删该行。
-            let (status, v) = delete_req(&app, "/m/api/v1/sessions-archived?session_id=s9").await;
-            assert_eq!(status, 200);
-            assert_eq!(v["deleted"], 1);
-            let left = archive_ids(&st);
-            assert_eq!(left.len(), 3);
-            assert!(
-                !left.iter().any(|(sid, _)| sid == "s9"),
-                "单条裸 SID 删除必须移走该行"
-            );
-            assert!(
-                left.iter()
-                    .any(|(sid, tool)| sid == "s10" && tool == "claude"),
-                "未命中的行必须保留"
-            );
-
-            // ③ 同 SID 跨工具多条 → 409 `session_ambiguous`，一行未删。
-            let (status, v) =
-                delete_req(&app, "/m/api/v1/sessions-archived?session_id=shared").await;
-            assert_eq!(status, axum::http::StatusCode::CONFLICT);
-            assert_eq!(v["error"], "session_ambiguous");
-            assert_eq!(v["reasonCode"], "AGENT_TYPE_REQUIRED");
-            let shared_rows = archive_ids(&st)
-                .into_iter()
-                .filter(|(sid, _)| sid == "shared")
-                .count();
-            assert_eq!(shared_rows, 2, "多义时必须一行未删");
-
-            // ④ 工具级 agentType 消歧 → 只删该工具行（另一工具行保留）。
-            let (status, v) = delete_req(
-                &app,
-                "/m/api/v1/sessions-archived?session_id=shared&agent_type=claude",
-            )
-            .await;
-            assert_eq!(status, 200);
-            assert_eq!(v["deleted"], 1);
-            let left = archive_ids(&st);
-            assert!(
-                !left
-                    .iter()
-                    .any(|(sid, tool)| sid == "shared" && tool == "claude"),
-                "工具级删除必须移走 claude 行"
-            );
-            assert!(
-                left.iter()
-                    .any(|(sid, tool)| sid == "shared" && tool == "opencode"),
-                "工具级删除不得动另一工具行"
-            );
-
-            // ⑤ all=1&agentType=… → 400（拒绝静默混用，不得清空全部）。
-            let (status, _) =
-                delete_req(&app, "/m/api/v1/sessions-archived?all=1&agent_type=claude").await;
-            assert_eq!(status, 400);
-            assert_eq!(archive_ids(&st).len(), 2, "400 不得删除任何行");
-
-            // ⑥ all=1 → 清空全部（含双参同在时 all 优先）。
-            let (status, v) =
-                delete_req(&app, "/m/api/v1/sessions-archived?all=1&session_id=s10").await;
-            assert_eq!(status, 200);
+            assert_eq!(v["deleted"], 7);
+            // ② 按工具批量删除，不影响其他工具
+            let r = app
+                .clone()
+                .oneshot(req(
+                    "DELETE",
+                    &format!(
+                        "/m/api/v1/sessions-archived/guarded?all=1&expectedHostId={TEST_HOST_ID}&agent_type=codex"
+                    ),
+                    Some("mam_device=arch"),
+                    None,
+                ))
+                .await
+                .unwrap();
+            assert_eq!(r.status(), 200);
+            let body = axum::body::to_bytes(r.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
             assert_eq!(v["ok"], true);
-            assert!(archive_ids(&st).is_empty(), "all=1 必须清空全部归档行");
+            assert_eq!(v["deleted"], 7);
+
+            // ③ 双参同在 → 400，删除缝零调用
+            let r = app
+                .oneshot(req(
+                    "DELETE",
+                    &format!(
+                        "/m/api/v1/sessions-archived/guarded?all=1&session_id=s9&expectedHostId={TEST_HOST_ID}&agent_type=codex"
+                    ),
+                    Some("mam_device=arch"),
+                    None,
+                ))
+                .await
+                .unwrap();
+            assert_eq!(r.status(), 400);
+            let body = axum::body::to_bytes(r.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(v["error"], "conflicting_scope");
+
+            let got = calls.lock().expect("测试单线程持锁");
+            assert_eq!(got.len(), 2);
+            assert_eq!(
+                got[0].as_ref(),
+                Some(&(
+                    "s9".to_string(),
+                    "codex".to_string(),
+                    None,
+                    Some("2026-12-01T00:00:00Z".to_string())
+                )),
+                "单删必须把身份条件与用户确认版本带给删除缝"
+            );
+            assert_eq!(
+                got[1],
+                Some((String::new(), "codex".to_string(), None, None))
+            );
         }
     }
 
@@ -16086,10 +25793,12 @@ mod tests {
                 }
             });
             // 动作路径同源（Task 4）：镜像 session_source 的数据
-            s.fresh_session_source = Box::new(move || crate::session::SessionsResponse {
-                total_count: sessions.len(),
-                waiting_count: 0,
-                sessions: sessions.clone(),
+            s.fresh_session_snapshot = Box::new(move |_| {
+                crate::adapter::scan_bus::FreshSnapshot::from(crate::session::SessionsResponse {
+                    total_count: sessions.len(),
+                    waiting_count: 0,
+                    sessions: sessions.clone(),
+                })
             });
             persist_device(&st, "bh");
             st
@@ -16194,15 +25903,20 @@ mod tests {
                     }
                 });
                 // 动作路径同源（Task 4）：镜像 session_source 的数据
-                s.fresh_session_source = Box::new(move || crate::session::SessionsResponse {
-                    total_count: 1,
-                    waiting_count: 0,
-                    sessions: sessions.clone(),
+                s.fresh_session_snapshot = Box::new(move |_| {
+                    crate::adapter::scan_bus::FreshSnapshot::from(
+                        crate::session::SessionsResponse {
+                            total_count: 1,
+                            waiting_count: 0,
+                            sessions: sessions.clone(),
+                        },
+                    )
                 });
                 s.board_hidden_ids = Box::new(|| vec!["alive-hidden".into()]);
                 let seen = (chrono::Utc::now() - chrono::Duration::seconds(3600)).to_rfc3339();
                 s.archive_source = Box::new(move || {
                     vec![crate::database::SessionArchiveRow {
+                        form: Some(crate::session::ProcessForm::Cli),
                         session_id: "dead-old".into(),
                         dsh_instance_id: None,
                         agent_type: "kimi".into(),
@@ -16258,7 +25972,7 @@ mod tests {
             let r = app
                 .oneshot(req(
                     "POST",
-                    "/m/api/v1/session-close",
+                    "/m/api/v1/session-close/guarded",
                     Some("mam_device=bh"),
                     Some(r#"{"sessionId":"cli-1"}"#),
                 ))
@@ -16374,7 +26088,7 @@ mod tests {
             let r = app
                 .oneshot(req(
                     "POST",
-                    "/m/api/v1/session-close",
+                    "/m/api/v1/session-close/guarded",
                     Some("mam_device=bh"),
                     Some(r#"{"sessionId":"app-1"}"#),
                 ))
@@ -16399,9 +26113,9 @@ mod tests {
             let r = app
                 .oneshot(req(
                     "POST",
-                    "/m/api/v1/session-close",
+                    "/m/api/v1/session-close/guarded",
                     Some("mam_device=bh"),
-                    Some(r#"{"sessionId":"ghost"}"#),
+                    Some(r#"{"sessionId":"ghost","expectedHostId":"test-host-stable","agentType":"codex"}"#),
                 ))
                 .await
                 .unwrap();
@@ -16443,12 +26157,12 @@ mod tests {
                 }
                 let app = router(state);
                 for sid in ["app-g", "app-y"] {
-                    let body = format!(r#"{{"sessionId":"{sid}"}}"#);
+                    let body = format!(r#"{{"sessionId":"{sid}","agentType":"codex"}}"#);
                     let r = app
                         .clone()
                         .oneshot(req(
                             "POST",
-                            "/m/api/v1/session-hide",
+                            "/m/api/v1/session-hide/guarded",
                             Some("mam_device=bh"),
                             Some(&body),
                         ))
@@ -16484,9 +26198,9 @@ mod tests {
             let r = app
                 .oneshot(req(
                     "POST",
-                    "/m/api/v1/session-hide",
+                    "/m/api/v1/session-hide/guarded",
                     Some("mam_device=bh"),
-                    Some(r#"{"sessionId":"cli-g"}"#),
+                    Some(r#"{"sessionId":"cli-g","agentType":"claude"}"#),
                 ))
                 .await
                 .unwrap();
@@ -16497,7 +26211,10 @@ mod tests {
         fn unhide_calls_seam_idempotent() {
             let _scan_guard = crate::adapter::scan_bus::test_guard();
             block_on_scan_test(async {
-                let mut state = state_with_sessions(Vec::new());
+                let mut state = state_with_sessions(vec![app_session(
+                    "any-1",
+                    crate::session::SessionStatus::Idle,
+                )]);
                 let unhid = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
                 let u2 = unhid.clone();
                 {
@@ -16511,9 +26228,9 @@ mod tests {
                 let r = app
                     .oneshot(req(
                         "POST",
-                        "/m/api/v1/session-unhide",
+                        "/m/api/v1/session-unhide/guarded",
                         Some("mam_device=bh"),
-                        Some(r#"{"sessionId":"any-1"}"#),
+                        Some(r#"{"sessionId":"any-1","agentType":"codex"}"#),
                     ))
                     .await
                     .unwrap();
@@ -16566,9 +26283,9 @@ mod tests {
                 let response = app
                     .oneshot(req(
                         "POST",
-                        "/m/api/v1/session-hide",
+                        "/m/api/v1/session-hide/guarded",
                         Some("mam_device=bh"),
-                        Some(r#"{"sessionId":"app-action"}"#),
+                        Some(r#"{"sessionId":"app-action","agentType":"codex"}"#),
                     ))
                     .await
                     .unwrap();
@@ -16585,7 +26302,10 @@ mod tests {
                 ));
                 assert!(rx.try_recv().is_err(), "hide 只排一条 Action");
 
-                let mut state = state_with_sessions(Vec::new());
+                let mut state = state_with_sessions(vec![app_session(
+                    "app-action",
+                    crate::session::SessionStatus::Idle,
+                )]);
                 let unhide_writes =
                     std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
                 let record = unhide_writes.clone();
@@ -16599,9 +26319,9 @@ mod tests {
                 let response = router(state)
                     .oneshot(req(
                         "POST",
-                        "/m/api/v1/session-unhide",
+                        "/m/api/v1/session-unhide/guarded",
                         Some("mam_device=bh"),
-                        Some(r#"{"sessionId":"app-action"}"#),
+                        Some(r#"{"sessionId":"app-action","agentType":"codex"}"#),
                     ))
                     .await
                     .unwrap();
@@ -16618,7 +26338,10 @@ mod tests {
                 ));
                 assert!(rx.try_recv().is_err(), "unhide 只排一条 Action");
 
-                let mut state = state_with_sessions(Vec::new());
+                let mut state = state_with_sessions(vec![app_session(
+                    "already-visible",
+                    crate::session::SessionStatus::Idle,
+                )]);
                 {
                     let state = std::sync::Arc::get_mut(&mut state).expect("独占");
                     state.board_hidden_unhide = std::sync::Arc::new(|_| 0);
@@ -16626,9 +26349,9 @@ mod tests {
                 let response = router(state)
                     .oneshot(req(
                         "POST",
-                        "/m/api/v1/session-unhide",
+                        "/m/api/v1/session-unhide/guarded",
                         Some("mam_device=bh"),
-                        Some(r#"{"sessionId":"already-visible"}"#),
+                        Some(r#"{"sessionId":"already-visible","agentType":"codex"}"#),
                     ))
                     .await
                     .unwrap();
@@ -16660,9 +26383,35 @@ mod tests {
             crate::remote::server::router(st)
         }
 
+        #[tokio::test]
+        async fn archived_codex_app_or_unknown_form_never_spawns_cli() {
+            for form in [Some(crate::session::ProcessForm::App), None] {
+                let row = SessionArchiveRow {
+                    form,
+                    session_id: "app-only".into(),
+                    dsh_instance_id: None,
+                    agent_type: "codex".into(),
+                    project_path: "/tmp/app".into(),
+                    project_name: "app".into(),
+                    title: None,
+                    last_status: "idle".into(),
+                    first_seen: String::new(),
+                    last_seen: chrono::Utc::now().to_rfc3339(),
+                    updated_at: String::new(),
+                };
+                let app = fallback_state(
+                    vec![row],
+                    std::sync::Arc::new(|_| panic!("归档 App 不得起窗")),
+                );
+                let response=app.oneshot(req("POST","/m/api/v1/session-open/guarded",Some("mam_device=arch"),Some(r#"{"sessionId":"app-only","expectedHostId":"test-host-stable","agentType":"codex"}"#))).await.unwrap();
+                assert_eq!(response.status(), 400);
+                assert!(body_string(response).await.contains("form_not_supported"));
+            }
+        }
+
         /// 归档回退主路径：活快照未命中 + 登记表命中 → 构造 Session 走既有 resume
         /// 链——spawner 收到的载荷必须携带归档行 cwd（/tmp/proj-dead）与 resume 命令
-        /// （codex resume dead-9，命令表 codex 条目产物），回执 200 opening，出手恰
+        /// （codex resume 加独立会话 ID，命令表 codex 条目产物），回执 200 opening，出手恰
         /// 一次（id 取自登记行而非远端输入的口径由实现侧保证：载荷命令里的是登记行
         /// session_id，若实现误回显远端输入，本测试输入与登记行同 id 无法区分——
         /// 双未命中 404 用例 + 实现注释守此口径）。
@@ -16677,8 +26426,17 @@ mod tests {
             ignore = "归档回退 resume 走注入/开窗链（platform 门）：仅 Windows/macOS"
         )]
         async fn dead_session_opens_from_archive() {
+            let session_id = unique_open_session_id();
+            let resume_cmd = format!("codex resume {session_id}");
+            let request = serde_json::json!({
+                "sessionId": session_id,
+                "expectedHostId": "test-host-stable",
+                "agentType": "codex"
+            })
+            .to_string();
             let row = SessionArchiveRow {
-                session_id: "dead-9".into(),
+                form: Some(crate::session::ProcessForm::Cli),
+                session_id: session_id.clone(),
                 dsh_instance_id: None,
                 agent_type: "codex".into(),
                 project_path: "/tmp/proj-dead".into(),
@@ -16691,6 +26449,7 @@ mod tests {
             };
             let fired = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
             let f2 = fired.clone();
+            let expected_cmd = resume_cmd.clone();
             let spawner: std::sync::Arc<crate::inject::resume::SpawnFn> =
                 std::sync::Arc::new(move |spec: &crate::inject::resume::SpawnSpec| {
                     f2.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
@@ -16701,8 +26460,7 @@ mod tests {
                         else {
                             return Err("Windows 应收 Windows spec".into());
                         };
-                        if cwd == "/tmp/proj-dead"
-                            && args.iter().any(|a| a.contains("codex resume dead-9"))
+                        if cwd == "/tmp/proj-dead" && args.iter().any(|a| a.contains(&expected_cmd))
                         {
                             Ok(())
                         } else {
@@ -16716,22 +26474,21 @@ mod tests {
                             return Err("macOS 应收 MacosApplescript spec".into());
                         };
                         if !(script.contains("/tmp/proj-dead")
-                            && script.contains("codex resume dead-9"))
+                            && script.replace('\'', "").contains(&expected_cmd))
                         {
                             return Err(format!("payload 不含归档 cwd/resume 命令: {script}"));
                         }
-                        // 效果回查要真命中：种 argv 携特征的暗桩（见外层 spawn_effect_decoy 注）
-                        super::spawn_effect_decoy("codex resume dead-9");
                         Ok(())
                     }
                 });
+            let _decoy = super::spawn_effect_decoy(&resume_cmd);
             let app = fallback_state(vec![row], spawner);
             let r = app
                 .oneshot(req(
                     "POST",
-                    "/m/api/v1/session-open",
+                    "/m/api/v1/session-open/guarded",
                     Some("mam_device=arch"),
-                    Some(r#"{"sessionId":"dead-9"}"#),
+                    Some(&request),
                 ))
                 .await
                 .unwrap();
@@ -16754,9 +26511,9 @@ mod tests {
             let r = app
                 .oneshot(req(
                     "POST",
-                    "/m/api/v1/session-open",
+                    "/m/api/v1/session-open/guarded",
                     Some("mam_device=arch"),
-                    Some(r#"{"sessionId":"ghost"}"#),
+                    Some(r#"{"sessionId":"ghost","expectedHostId":"test-host-stable","agentType":"codex"}"#),
                 ))
                 .await
                 .unwrap();
@@ -16792,10 +26549,12 @@ mod tests {
                 }
             }),
             board_snapshot_source: None,
-            fresh_session_source: Box::new(move || crate::session::SessionsResponse {
-                sessions: vec![session.clone()],
-                total_count: 1,
-                waiting_count: 0,
+            fresh_session_snapshot: Box::new(move |_| {
+                crate::adapter::scan_bus::FreshSnapshot::from(crate::session::SessionsResponse {
+                    sessions: vec![session.clone()],
+                    total_count: 1,
+                    waiting_count: 0,
+                })
             }),
             store: crate::remote::pairing::DeviceStore::memory(),
             injector: std::sync::Arc::new(crate::inject::engine::RealInjector),
@@ -16808,16 +26567,26 @@ mod tests {
             // 照常投递；「在场即拒」的用例就地建 state 覆盖为假体（见 mode_switch_* 用例）
             dialog_probe: std::sync::Arc::new(|_, _| None),
             screen_probe: std::sync::Arc::new(|_, _| None),
+            // C04 / C-1：附件上传是跨宿主写——门要求宿主身份在场；夹具给稳定 hostId
+            // （与 `TEST_HOST_ID` 同源），与其它端点夹具一致。
             host_source: Box::new(|| {
                 serde_json::json!({
-                    "host": { "name": "t", "platform": "macos", "version": "0.0.0-test" },
+                    "host": {
+                        "hostId": crate::remote::server::tests::TEST_HOST_ID,
+                        "name": "t",
+                        "platform": "macos",
+                        "version": "0.0.0-test"
+                    },
                     "enabledTools": ["claude"]
                 })
             }),
+            confirm_source: Box::new(|_, _, _| Err("测试桩：未注入严格确认源".to_string())),
             message_source: Box::new(|_, _, _| Err("测试桩：未注入内容源".to_string())),
             path_source: Box::new(|_, _, _| (Vec::new(), false)),
             archive_source: Box::new(Vec::new),
-            archive_delete: std::sync::Arc::new(|_: Option<&str>| 0usize),
+            archive_delete: std::sync::Arc::new(
+                |_: Option<&crate::database::ArchiveDeleteTarget>| 0usize,
+            ),
             board_hidden_ids: Box::new(Vec::new),
             board_hidden_hide: std::sync::Arc::new(|_| 0usize),
             board_hidden_unhide: std::sync::Arc::new(|_| 0usize),
@@ -16852,9 +26621,12 @@ mod tests {
     }
 
     fn attach_req(uri: &str, cookie: Option<&str>, body: Body) -> axum::http::Request<Body> {
+        // C04 / C-1：上传是跨宿主写——门要求宿主 + 工具身份在场。夹具补齐
+        // （缺身份 / 错工具的反例见 c04 独立文件）。
+        let uri = with_fixture_query_identity("POST", uri);
         let mut b = axum::http::Request::builder()
             .method("POST")
-            .uri(uri)
+            .uri(uri.as_str())
             .header("content-type", "application/octet-stream");
         if let Some(c) = cookie {
             b = b.header("cookie", c);
@@ -16948,14 +26720,15 @@ mod tests {
         let project = attach_tempdir();
         let home = crate::test_support::temp_dir("attachment-cancel-home");
         let mut state = attach_state(project.path().to_path_buf(), false);
-        let mut session = (state.fresh_session_source)().sessions.remove(0);
+        let mut session = state.fresh_session_source().sessions.remove(0);
         session.agent_type = crate::session::AgentType::OpenCode;
         let state_mut = Arc::get_mut(&mut state).unwrap();
-        state_mut.fresh_session_source = Box::new(move || crate::session::SessionsResponse {
-            sessions: vec![session.clone()],
-            total_count: 1,
-            waiting_count: 0,
-        });
+        state_mut.fresh_session_snapshot =
+            crate::remote::server::fixture_snapshot(move || crate::session::SessionsResponse {
+                sessions: vec![session.clone()],
+                total_count: 1,
+                waiting_count: 0,
+            });
         let home_path = home.path().to_path_buf();
         state_mut.home_source = Box::new(move || Some(home_path.to_string_lossy().into_owned()));
         policy::write_policy(&state.store, OpenCodeInteractionPolicy::LegacyCompatible).unwrap();
@@ -17094,8 +26867,8 @@ mod tests {
             session.project_path = project.path().to_string_lossy().into_owned();
             session.dsh_subagent = Some(child);
             session.dsh_instance_id = None;
-            Arc::get_mut(&mut state).unwrap().fresh_session_source =
-                Box::new(move || crate::session::SessionsResponse {
+            Arc::get_mut(&mut state).unwrap().fresh_session_snapshot =
+                crate::remote::server::fixture_snapshot(move || crate::session::SessionsResponse {
                     sessions: vec![session.clone()],
                     total_count: 1,
                     waiting_count: 0,
@@ -17103,7 +26876,7 @@ mod tests {
             persist_named_device(&state, "mm", "测试设备");
             let r = router(state)
                 .oneshot(attach_req(
-                    "/m/api/v1/session-attachment?session_id=sess_att&name=a.txt",
+                    "/m/api/v1/session-attachment?agent_type=dsh&session_id=sess_att&name=a.txt",
                     Some("mam_device=mm"),
                     Body::from("test"),
                 ))
@@ -17138,8 +26911,8 @@ mod tests {
         session.project_path = proj.path().to_string_lossy().into_owned();
         session.dsh_subagent = Some(true);
         session.dsh_instance_id = Some("inst-child".into());
-        Arc::get_mut(&mut state).unwrap().fresh_session_source =
-            Box::new(move || crate::session::SessionsResponse {
+        Arc::get_mut(&mut state).unwrap().fresh_session_snapshot =
+            crate::remote::server::fixture_snapshot(move || crate::session::SessionsResponse {
                 sessions: vec![session.clone()],
                 total_count: 1,
                 waiting_count: 0,
@@ -17150,7 +26923,7 @@ mod tests {
                 "POST",
                 "/m/api/v1/session-send",
                 Some("mam_device=mm"),
-                Some(r#"{"sessionId":"sess_att","text":"子会话写尝试","actionId":"act-child-1"}"#),
+                Some(r#"{"sessionId":"sess_att","agentType":"dsh","text":"子会话写尝试","actionId":"act-child-1"}"#),
             ))
             .await
             .unwrap();
@@ -17172,7 +26945,7 @@ mod tests {
         let mut state = attach_dsh_state(proj.path().to_path_buf(), Arc::new(|_: &str| Ok(())));
         {
             let s = Arc::get_mut(&mut state).unwrap();
-            s.fresh_session_source = {
+            s.fresh_session_snapshot = {
                 let mut session = inj_sess(
                     "sess_att",
                     crate::session::AgentType::Dsh,
@@ -17183,7 +26956,7 @@ mod tests {
                 session.dsh_subagent = Some(true);
                 session.dsh_instance_id = Some("inst-gate".into());
                 let session = session;
-                Box::new(move || crate::session::SessionsResponse {
+                crate::remote::server::fixture_snapshot(move || crate::session::SessionsResponse {
                     sessions: vec![session.clone()],
                     total_count: 1,
                     waiting_count: 0,
@@ -17271,6 +27044,44 @@ mod tests {
         let exclude =
             std::fs::read_to_string(proj.join(".git").join("info").join("exclude")).unwrap();
         assert_eq!(exclude.matches(".tuvis-attachments/").count(), 1, "幂等");
+    }
+
+    #[tokio::test]
+    async fn attachment_upload_uses_raw_20_mib_boundary_for_every_file_kind() {
+        let proj = attach_tempdir();
+        let state = attach_state(proj.path().to_path_buf(), false);
+        persist_named_device(&state, "mm", "测试设备");
+        for name in ["plain.txt", "image.png", "scan.tiff", "missing-mime.bin"] {
+            for size in [
+                crate::remote::attachments::MAX_ATTACHMENT_BYTES - 1,
+                crate::remote::attachments::MAX_ATTACHMENT_BYTES,
+            ] {
+                let uri =
+                    format!("/m/api/v1/session-attachment?session_id=sess_att&name={size}-{name}");
+                let response = router(state.clone())
+                    .oneshot(attach_req(
+                        &uri,
+                        Some("mam_device=mm"),
+                        Body::from(vec![0u8; size]),
+                    ))
+                    .await
+                    .unwrap();
+                assert_eq!(response.status(), 200, "{name} 的 {size} 字节必须接受");
+            }
+            let uri = format!("/m/api/v1/session-attachment?session_id=sess_att&name=over-{name}");
+            let response = router(state.clone())
+                .oneshot(attach_req(
+                    &uri,
+                    Some("mam_device=mm"),
+                    Body::from(vec![
+                        0u8;
+                        crate::remote::attachments::MAX_ATTACHMENT_BYTES + 1
+                    ]),
+                ))
+                .await
+                .unwrap();
+            assert_eq!(response.status(), 413, "{name} 超过一字节必须拒绝");
+        }
     }
 
     #[tokio::test]
@@ -17390,11 +27201,12 @@ mod tests {
         session.dsh_instance_id = Some(instance.to_owned());
         let state = attach_state(project, false);
         let mut state = Arc::try_unwrap(state).ok().expect("state 独占");
-        state.fresh_session_source = Box::new(move || crate::session::SessionsResponse {
-            sessions: vec![session.clone()],
-            total_count: 1,
-            waiting_count: 0,
-        });
+        state.fresh_session_snapshot =
+            crate::remote::server::fixture_snapshot(move || crate::session::SessionsResponse {
+                sessions: vec![session.clone()],
+                total_count: 1,
+                waiting_count: 0,
+            });
         // hub：host/会话解析可过（归属核验非本用例变量），开关门注入。
         // hub 的 sqlite 落在夹具项目目录内（生命周期与夹具同寿）。
         let db_path = proj.join("hub-gate.db");
@@ -17520,9 +27332,9 @@ mod tests {
                     A,
                 );
                 let mut state = Arc::try_unwrap(state).ok().expect("state 独占");
-                let scan = state.fresh_session_source;
-                state.fresh_session_source = Box::new(move || {
-                    let snapshot = scan();
+                let scan = state.fresh_session_snapshot;
+                state.fresh_session_snapshot = Box::new(move |mode| {
+                    let snapshot = scan(mode);
                     pause_once();
                     snapshot
                 });
@@ -17541,7 +27353,9 @@ mod tests {
         };
         persist_named_device(&state, "mm", "测试设备");
         let request = move |name: &str, bytes: &'static [u8]| {
-            let mut uri = format!("/m/api/v1/session-attachment?session_id=sess_att&name={name}");
+            let mut uri = format!(
+                "/m/api/v1/session-attachment?agent_type=dsh&session_id=sess_att&name={name}"
+            );
             if explicit {
                 uri.push_str(&format!("&instanceId={A}"));
             }
@@ -17642,7 +27456,7 @@ mod tests {
         // 对照（无关闭、无暂停钩子）：照常落盘，文件名与字节一致。
         let ok = router(Arc::clone(&state))
             .oneshot(attach_req(
-                "/m/api/v1/session-attachment?session_id=sess_att&instanceId=inst-gate&name=control.txt",
+                "/m/api/v1/session-attachment?agent_type=dsh&session_id=sess_att&instanceId=inst-gate&name=control.txt",
                 Some("mam_device=mm"),
                 Body::from("对照字节".as_bytes().to_vec()),
             ))
@@ -17682,7 +27496,7 @@ mod tests {
         let upload = tokio::spawn(async move {
             router(state_for_upload)
                 .oneshot(attach_req(
-                    "/m/api/v1/session-attachment?session_id=sess_att&instanceId=inst-gate&name=race.txt",
+                    "/m/api/v1/session-attachment?agent_type=dsh&session_id=sess_att&instanceId=inst-gate&name=race.txt",
                     Some("mam_device=mm"), Body::from("竞态字节"),
                 ))
                 .await
@@ -17771,7 +27585,7 @@ mod tests {
         let upload = tokio::spawn(async move {
             router(state_for_upload)
                 .oneshot(attach_req(
-                    &format!("/m/api/v1/session-attachment?session_id=sess_att&instanceId={INSTANCE}&name=race.txt"),
+                    &format!("/m/api/v1/session-attachment?agent_type=dsh&session_id=sess_att&instanceId={INSTANCE}&name=race.txt"),
                     Some("mam_device=mm"), Body::from("旧上传字节"),
                 ))
                 .await
@@ -17856,7 +27670,7 @@ mod tests {
         let upload = tokio::spawn(async move {
             router(state_for_upload)
                 .oneshot(attach_req(
-                    &format!("/m/api/v1/session-attachment?session_id=sess_att&instanceId={INSTANCE}&name=race.txt"),
+                    &format!("/m/api/v1/session-attachment?agent_type=dsh&session_id=sess_att&instanceId={INSTANCE}&name=race.txt"),
                     Some("mam_device=mm"), Body::from("发布通过后关闭落地字节"),
                 ))
                 .await
@@ -17936,7 +27750,7 @@ mod tests {
         let upload = tokio::spawn(async move {
             router(state_for_upload)
                 .oneshot(attach_req(
-                    &format!("/m/api/v1/session-attachment?session_id=sess_att&instanceId={INSTANCE}&name=race-reopen.txt"),
+                    &format!("/m/api/v1/session-attachment?agent_type=dsh&session_id=sess_att&instanceId={INSTANCE}&name=race-reopen.txt"),
                     Some("mam_device=mm"), Body::from("关闭重开周期内到达的旧上传字节"),
                 ))
                 .await
@@ -18026,7 +27840,7 @@ mod tests {
     ) -> axum::response::Response {
         router(state)
             .oneshot(attach_req(
-                &format!("/m/api/v1/session-attachment?session_id=sess_att&instanceId={instance}&name={name}"),
+                &format!("/m/api/v1/session-attachment?agent_type=dsh&session_id=sess_att&instanceId={instance}&name={name}"),
                 Some("mam_device=mm"),
                 Body::from(bytes),
             ))
@@ -18301,7 +28115,7 @@ mod tests {
         // 复合完成后，新上传通过关闭检查，再按平台拒绝或进入发布流程。
         let r = router(state)
             .oneshot(attach_req(
-                &format!("/m/api/v1/session-attachment?session_id=sess_att&instanceId={INSTANCE}&name=after-enable.txt"),
+                &format!("/m/api/v1/session-attachment?agent_type=dsh&session_id=sess_att&instanceId={INSTANCE}&name=after-enable.txt"),
                 Some("mam_device=mm"),
                 Body::from("重开后的新受理字节"),
             ))
@@ -18372,7 +28186,7 @@ mod tests {
         let upload = tokio::spawn(async move {
             router(state_for_upload)
                 .oneshot(attach_req(
-                    &format!("/m/api/v1/session-attachment?session_id=sess_att&instanceId={INSTANCE}&name=race.txt"),
+                    &format!("/m/api/v1/session-attachment?agent_type=dsh&session_id=sess_att&instanceId={INSTANCE}&name=race.txt"),
                     Some("mam_device=mm"), Body::from("跨周期旧上传字节"),
                 ))
                 .await
@@ -18437,7 +28251,7 @@ mod tests {
         // 新受理（无暂停）：发布点比对相等 → 200 落盘。
         let r = router(state)
             .oneshot(attach_req(
-                &format!("/m/api/v1/session-attachment?session_id=sess_att&instanceId={INSTANCE}&name=fresh.txt"),
+                &format!("/m/api/v1/session-attachment?agent_type=dsh&session_id=sess_att&instanceId={INSTANCE}&name=fresh.txt"),
                 Some("mam_device=mm"),
                 Body::from("新受理字节"),
             ))
@@ -18518,7 +28332,7 @@ mod tests {
         ));
         let upload = tokio::spawn(async move {
             router(state).oneshot(attach_req(
-                "/m/api/v1/session-attachment?session_id=sess_att&instanceId=inst-gate&name=race.txt",
+                "/m/api/v1/session-attachment?agent_type=dsh&session_id=sess_att&instanceId=inst-gate&name=race.txt",
                 Some("mam_device=mm"), Body::from("附件字节"),
             )).await.unwrap()
         });
@@ -18559,7 +28373,7 @@ mod tests {
         persist_named_device(&state, "mm", "测试设备");
         let r = router(state.clone())
             .oneshot(attach_req(
-                "/m/api/v1/session-attachment?session_id=sess_att&instanceId=inst-gate&name=a.txt",
+                "/m/api/v1/session-attachment?agent_type=dsh&session_id=sess_att&instanceId=inst-gate&name=a.txt",
                 Some("mam_device=mm"),
                 Body::from("test"),
             ))
@@ -18584,7 +28398,7 @@ mod tests {
         persist_named_device(&state, "mm", "测试设备");
         let r = router(state)
             .oneshot(attach_req(
-                "/m/api/v1/session-attachment?session_id=sess_att&instanceId=inst-gate&name=a.txt",
+                "/m/api/v1/session-attachment?agent_type=dsh&session_id=sess_att&instanceId=inst-gate&name=a.txt",
                 Some("mam_device=mm"),
                 Body::from("test"),
             ))
@@ -18940,12 +28754,16 @@ mod tests {
                 })
             },
             board_snapshot_source: None,
-            fresh_session_source: {
+            fresh_session_snapshot: {
                 let s = codex_sess.clone();
-                Box::new(move || crate::session::SessionsResponse {
-                    sessions: vec![s.clone()],
-                    total_count: 1,
-                    waiting_count: 0,
+                Box::new(move |_| {
+                    crate::adapter::scan_bus::FreshSnapshot::from(
+                        crate::session::SessionsResponse {
+                            sessions: vec![s.clone()],
+                            total_count: 1,
+                            waiting_count: 0,
+                        },
+                    )
                 })
             },
             store: crate::remote::pairing::DeviceStore::memory(),
@@ -18959,14 +28777,30 @@ mod tests {
                 let opts = real_dialog_fixture();
                 std::sync::Arc::new(move |_, _| Some(opts.clone()))
             },
-            // 本用例只验控制类注入守卫（对话框在场即拒）——问答阶段机的屏读缝
-            // 缺省「读不到屏」（该用例不走问答路径）
-            screen_probe: std::sync::Arc::new(|_, _| None),
-            host_source: Box::new(|| serde_json::Value::Null),
+            // macOS 守卫以屏读帧为权威源。
+            screen_probe: dialog_probe_as_synthetic_screen(std::sync::Arc::new(|_, _| {
+                Some(real_dialog_fixture())
+            })),
+            // 测试夹具默认下发稳定 hostId：C04/R05 之后，确认类端点会拿它
+            // 与请求携带的 `expectedHostId` 比对（缺字段/空串同样 409；测试请求经
+            // `req()` 自动补齐夹具 hostId）。
+            host_source: Box::new(|| {
+                serde_json::json!({
+                    "host": {
+                        "hostId": "test-host-stable",
+                        "name": "test-host",
+                        "platform": "macos",
+                        "version": "0.0.0-test",
+                    }
+                })
+            }),
+            confirm_source: Box::new(|_, _, _| Err("测试桩：未注入严格确认源".to_string())),
             message_source: Box::new(|_, _, _| Err("测试桩：未注入内容源".to_string())),
             path_source: Box::new(|_, _, _| (Vec::new(), false)),
             archive_source: Box::new(Vec::new),
-            archive_delete: std::sync::Arc::new(|_: Option<&str>| 0usize),
+            archive_delete: std::sync::Arc::new(
+                |_: Option<&crate::database::ArchiveDeleteTarget>| 0usize,
+            ),
             board_hidden_ids: Box::new(Vec::new),
             board_hidden_hide: std::sync::Arc::new(|_| 0usize),
             board_hidden_unhide: std::sync::Arc::new(|_| 0usize),
@@ -19025,6 +28859,42 @@ mod tests {
         assert!(audits.is_empty(), "零审计：{audits:?}");
     }
 
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn macos_mode_guard_ignores_numbered_prose() {
+        let fake = FakeInjector::ok();
+        let probe = std::sync::Arc::new(|_: &str, _: u32| {
+            Some(vec!["1. ordinary item".into(), "2. another item".into()])
+        });
+        let (state, sid) = mode_state_with_screen(
+            fake.clone(),
+            "sess_t10r2_numbered_body",
+            crate::session::AgentType::Claude,
+            2811,
+            crate::session::SessionStatus::Waiting,
+            std::sync::Arc::new(|_, _| None),
+            probe,
+        );
+        persist_named_device(&state, "mm", "测试设备");
+        let response = router(state)
+            .oneshot(req(
+                "POST",
+                "/m/api/v1/session-mode/switch",
+                Some("mam_device=mm"),
+                Some(&format!(r#"{{"sessionId":"{sid}","target":"plan"}}"#)),
+            ))
+            .await
+            .unwrap();
+        // 编号正文不是对话框，但屏上没有可证的安全输入框 → 拒绝盲发（零键）。
+        assert_eq!(response.status(), 409);
+        let body = body_string(response).await;
+        assert!(body.contains("screen_unavailable"), "{body}");
+        assert!(
+            fake.recorded_keys().is_empty() && fake.recorded().is_empty(),
+            "不安全输入区不得投递：{body}"
+        );
+    }
+
     /// **不在场正常投递**（回归锁：守卫不得把正常路径也拒掉）：假体返回 None →
     /// 既有行为原样（claude shift+tab 入 key_calls + 审计 action=mode result=ok）。
     /// 独占会话 `sess_t3c`（守卫 id 立规：INFLIGHT 按裸 id 全局占用，真投递的用例
@@ -19050,40 +28920,44 @@ mod tests {
             ))
             .await
             .unwrap();
-        assert_eq!(r.status(), 200, "无对话框 → 照常投递");
+        assert_eq!(r.status(), 409, "无输入区证据必须拒绝");
         let body = body_string(r).await;
-        assert!(body.contains("\"status\":\"key_sent\""), "{body}");
-        // 丁T3：如实标注「本次是否真的检测过」——None ≠ 在场，回执不得暗示已检查
         assert!(
-            body.contains("\"dialogChecked\":false"),
-            "探针不可用时须如实标注未检测：{body}"
+            body.contains("screen_unavailable") || body.contains("input_not_proven"),
+            "{body}"
         );
-        assert_eq!(
-            fake.recorded_keys(),
-            vec![(72u32, "shift+tab".to_string())],
-            "shift+tab 键照常投递"
+        assert!(
+            fake.recorded().is_empty() && fake.recorded_keys().is_empty(),
+            "不得盲发：{body}"
         );
-        let audits = state
-            .store
-            .with(|c| crate::database::dao::write_audit::recent_conn(c, 10));
-        assert_eq!(audits[0].action, "mode", "正常路径审计不变");
-        assert_eq!(audits[0].result, "ok");
     }
 
     /// **在场检测成功 → 回执标注 dialogChecked:true**（与上一用例的 false 成对锁：
     /// 该字段必须真实反映探针是否给出结论，而不是恒 true/false 的装饰）。独占会话
     /// `sess_t3d`（守卫 id 立规，同上）。
+    // macOS 的 dialogChecked 来自屏读：解析到对话框必然阻断切换，故「继续投递且
+    // dialogChecked=true」只在 Windows 的 dialog_probe 缝语义下成立。
+    #[cfg(not(target_os = "macos"))]
     #[tokio::test]
     async fn mode_switch_reports_dialog_checked_when_probe_answered() {
         let fake = FakeInjector::ok();
         // 假体返回**空表**（构造上不可达——解析器下界 ≥2——但恰好用来表达「探针给出了
         // 答案（Some）且判不在场」这一格：blocks_control_injection(Some(&[])) == false）
-        let (state, sid) = mode_guard_state(
+        let safe_screen = std::sync::Arc::new(|_: &str, _: u32| {
+            Some(vec![
+                "────────────────".into(),
+                ">".into(),
+                "⏸ manual mode on · ? for shortcuts".into(),
+            ])
+        });
+        let (state, sid) = mode_state_with_screen(
             fake.clone(),
             "sess_t3d",
             crate::session::AgentType::Claude,
             73,
+            crate::session::SessionStatus::Waiting,
             std::sync::Arc::new(|_, _| Some(vec![])),
+            safe_screen,
         );
         persist_named_device(&state, "mm", "测试设备");
         let app = router(state.clone());
@@ -19092,12 +28966,15 @@ mod tests {
                 "POST",
                 "/m/api/v1/session-mode/switch",
                 Some("mam_device=mm"),
-                Some(&format!(r#"{{"sessionId":"{sid}","target":"plan"}}"#)),
+                Some(&format!(
+                    r#"{{"sessionId":"{sid}","target":"acceptEdits","expectedCurrent":"default"}}"#
+                )),
             ))
             .await
             .unwrap();
-        assert_eq!(r.status(), 200);
+        let status = r.status();
         let body = body_string(r).await;
+        assert_eq!(status, 200, "{body}");
         assert!(body.contains("\"dialogChecked\":true"), "{body}");
         assert_eq!(fake.recorded_keys(), vec![(73u32, "shift+tab".to_string())]);
     }
@@ -19121,7 +28998,8 @@ mod tests {
         let opts = real_dialog_fixture();
         let expected: Vec<(u32, String)> =
             opts.iter().map(|o| (o.number, o.label.clone())).collect();
-        let state = approve_state_with_dialog(
+        let state = approve_state_for_sid(
+            "approve_dialog_branch_emits_dialog_options_via_probe",
             fake.clone(),
             Some(APPROVE_HIT_MSG),
             std::sync::Arc::new(move |_, _| Some(opts.clone())),
@@ -19132,14 +29010,16 @@ mod tests {
         let r = app
             .oneshot(req(
                 "GET",
-                "/m/api/v1/session-approve-options?session_id=sess_a",
+                "/m/api/v1/session-approve-options?session_id=approve_dialog_branch_emits_dialog_options_via_probe",
                 Some("mam_device=mm"),
                 None,
             ))
             .await
             .unwrap();
-        assert_eq!(r.status(), 200);
-        let v: serde_json::Value = serde_json::from_str(&body_string(r).await).unwrap();
+        let status = r.status();
+        let raw = body_string(r).await;
+        assert_eq!(status, 200, "{raw}");
+        let v: serde_json::Value = serde_json::from_str(&raw).unwrap();
         assert_eq!(v["available"], true);
         assert_eq!(v["dialog"], true, "缝给选项表 ⇒ dialog 分支必须成立");
         let options = v["options"].as_array().expect("options 应为数组");
@@ -19193,7 +29073,8 @@ mod tests {
                 highlighted: false,
             },
         ];
-        let state = approve_state_with_dialog(
+        let state = approve_state_for_sid(
+            "approve_dialog_plan_payload_flags_feedback_option",
             fake.clone(),
             Some(APPROVE_HIT_MSG),
             std::sync::Arc::new(move |_, _| Some(opts.clone())),
@@ -19204,7 +29085,7 @@ mod tests {
         let r = app
             .oneshot(req(
                 "GET",
-                "/m/api/v1/session-approve-options?session_id=sess_a",
+                "/m/api/v1/session-approve-options?session_id=approve_dialog_plan_payload_flags_feedback_option",
                 Some("mam_device=mm"),
                 None,
             ))
@@ -19218,6 +29099,13 @@ mod tests {
             v["feedbackOption"], "dialog:3",
             "反馈选项 id = 账本锚命中的屏上编号"
         );
+        // Important 9：计划反馈能力位显式下发——非 macOS 为 true，macOS 为 false
+        // （/session-plan-feedback 在 macOS 恒 terminal_input_required）。
+        assert_eq!(
+            v["planFeedbackSupported"],
+            !cfg!(target_os = "macos"),
+            "计划反馈能力位必须显式下发（macOS false）"
+        );
     }
 
     /// 反向锁：缝给**非计划框**的普通对话框选项（无 FEEDBACK_OPTION 锚）→
@@ -19229,7 +29117,7 @@ mod tests {
             crate::inject::dialog::DialogOption {
                 number: 1,
                 label: "允许".into(),
-                highlighted: false,
+                highlighted: true,
             },
             crate::inject::dialog::DialogOption {
                 number: 2,
@@ -19237,7 +29125,8 @@ mod tests {
                 highlighted: false,
             },
         ];
-        let state = approve_state_with_dialog(
+        let state = approve_state_for_sid(
+            "approve_dialog_non_plan_payload_has_no_feedback_flags",
             fake.clone(),
             Some(APPROVE_HIT_MSG),
             std::sync::Arc::new(move |_, _| Some(opts.clone())),
@@ -19248,7 +29137,7 @@ mod tests {
         let r = app
             .oneshot(req(
                 "GET",
-                "/m/api/v1/session-approve-options?session_id=sess_a",
+                "/m/api/v1/session-approve-options?session_id=approve_dialog_non_plan_payload_has_no_feedback_flags",
                 Some("mam_device=mm"),
                 None,
             ))
@@ -19259,6 +29148,8 @@ mod tests {
         assert_eq!(v["dialog"], true);
         assert_eq!(v["planDialog"], false);
         assert_eq!(v["feedbackOption"], serde_json::Value::Null);
+        // Important 9：非计划框恒无反馈通道 → 能力位 false（前端据此不进反馈态）。
+        assert_eq!(v["planFeedbackSupported"], false);
     }
 
     /// 2026-10-04 审批卡不出修复：**claude 计划预期态 → 屏读出 1/2/3**。
@@ -19287,7 +29178,8 @@ mod tests {
             },
         ];
         // last_message = 中文计划 prose（detect 不命中——实况形态）；标记表空
-        let state = approve_state_with_dialog(
+        let state = approve_state_for_sid(
+            "approve_card_appears_via_claude_plan_pending_with_dialog",
             fake.clone(),
             Some("我已经读完了《末班车》的全部版本。下面问你两道多选题，来确定优化方向："),
             std::sync::Arc::new(move |_, _| Some(opts.clone())),
@@ -19301,6 +29193,7 @@ mod tests {
                     tool_name: None,
                     tool_args: None,
                     collapsed: false,
+                    event_id: None,
                     media: Vec::new(),
                     blocks: Vec::new(),
                 },
@@ -19313,6 +29206,7 @@ mod tests {
                     tool_name: Some("ExitPlanMode".into()),
                     tool_args: None,
                     collapsed: false,
+                    event_id: None,
                     media: Vec::new(),
                     blocks: Vec::new(),
                 },
@@ -19323,7 +29217,7 @@ mod tests {
         let r = app
             .oneshot(req(
                 "GET",
-                "/m/api/v1/session-approve-options?session_id=sess_a",
+                "/m/api/v1/session-approve-options?session_id=approve_card_appears_via_claude_plan_pending_with_dialog",
                 Some("mam_device=mm"),
                 None,
             ))
@@ -19349,7 +29243,8 @@ mod tests {
     #[tokio::test]
     async fn approve_card_claude_plan_pending_without_dialog_shows_pending_bar() {
         let fake = FakeInjector::ok();
-        let state = approve_state_with_dialog(
+        let state = approve_state_for_sid(
+            "approve_card_claude_plan_pending_without_dialog_shows_pending_bar",
             fake.clone(),
             Some("我已经读完了《末班车》的全部版本。"),
             std::sync::Arc::new(|_, _| None),
@@ -19362,6 +29257,7 @@ mod tests {
                 tool_name: Some("ExitPlanMode".into()),
                 tool_args: None,
                 collapsed: false,
+                event_id: None,
                 media: Vec::new(),
                 blocks: Vec::new(),
             }]),
@@ -19371,7 +29267,7 @@ mod tests {
         let r = app
             .oneshot(req(
                 "GET",
-                "/m/api/v1/session-approve-options?session_id=sess_a",
+                "/m/api/v1/session-approve-options?session_id=approve_card_claude_plan_pending_without_dialog_shows_pending_bar",
                 Some("mam_device=mm"),
                 None,
             ))
@@ -19398,7 +29294,8 @@ mod tests {
     #[tokio::test]
     async fn approve_dialog_branch_degrades_with_hint_via_probe() {
         let fake = FakeInjector::ok();
-        let state = approve_state_with_dialog(
+        let state = approve_state_for_sid(
+            "approve_dialog_branch_degrades_with_hint_via_probe",
             fake.clone(),
             Some(APPROVE_HIT_MSG),
             std::sync::Arc::new(|_, _| None),
@@ -19409,7 +29306,7 @@ mod tests {
         let r = app
             .oneshot(req(
                 "GET",
-                "/m/api/v1/session-approve-options?session_id=sess_a",
+                "/m/api/v1/session-approve-options?session_id=approve_dialog_branch_degrades_with_hint_via_probe",
                 Some("mam_device=mm"),
                 None,
             ))
@@ -19420,7 +29317,11 @@ mod tests {
         assert_eq!(v["available"], true, "命中审批（映射存在且 detect 命中）");
         assert_eq!(v["dialog"], false, "缝给 None ⇒ 降级二元卡");
         let options = v["options"].as_array().unwrap();
-        assert_eq!(options.len(), 2, "降级 = 映射表二元项（允许/拒绝）");
+        assert_eq!(
+            options.len(),
+            if cfg!(target_os = "macos") { 0 } else { 2 },
+            "macOS 无屏读时只读，其余平台沿用映射表"
+        );
         assert!(
             options
                 .iter()
@@ -19459,10 +29360,12 @@ mod tests {
                 }
             }),
             board_snapshot_source: None,
-            fresh_session_source: Box::new(move || crate::session::SessionsResponse {
-                sessions: vec![session.clone()],
-                total_count: 1,
-                waiting_count: 0,
+            fresh_session_snapshot: Box::new(move |_| {
+                crate::adapter::scan_bus::FreshSnapshot::from(crate::session::SessionsResponse {
+                    sessions: vec![session.clone()],
+                    total_count: 1,
+                    waiting_count: 0,
+                })
             }),
             store: crate::remote::pairing::DeviceStore::memory(),
             injector,
@@ -19471,13 +29374,28 @@ mod tests {
             // session-create 用例就地覆盖
             create_hub: create_hub_stub(),
             confirm_probe: std::sync::Arc::new(|_, _, _| true),
-            dialog_probe,
-            screen_probe: std::sync::Arc::new(|_, _| None),
-            host_source: Box::new(|| serde_json::Value::Null),
+            dialog_probe: dialog_probe.clone(),
+            screen_probe: dialog_probe_as_synthetic_screen(dialog_probe),
+            // 测试夹具默认下发稳定 hostId：C04/R05 之后，确认类端点会拿它
+            // 与请求携带的 `expectedHostId` 比对（缺字段/空串同样 409；测试请求经
+            // `req()` 自动补齐夹具 hostId）。
+            host_source: Box::new(|| {
+                serde_json::json!({
+                    "host": {
+                        "hostId": "test-host-stable",
+                        "name": "test-host",
+                        "platform": "macos",
+                        "version": "0.0.0-test",
+                    }
+                })
+            }),
+            confirm_source: Box::new(|_, _, _| Err("测试桩：未注入严格确认源".to_string())),
             message_source: Box::new(|_, _, _| Err("测试桩：未注入内容源".to_string())),
             path_source: Box::new(|_, _, _| (Vec::new(), false)),
             archive_source: Box::new(Vec::new),
-            archive_delete: std::sync::Arc::new(|_: Option<&str>| 0usize),
+            archive_delete: std::sync::Arc::new(
+                |_: Option<&crate::database::ArchiveDeleteTarget>| 0usize,
+            ),
             board_hidden_ids: Box::new(Vec::new),
             board_hidden_hide: std::sync::Arc::new(|_| 0usize),
             board_hidden_unhide: std::sync::Arc::new(|_| 0usize),
@@ -19536,10 +29454,12 @@ mod tests {
                 }
             }),
             board_snapshot_source: None,
-            fresh_session_source: Box::new(move || crate::session::SessionsResponse {
-                sessions: vec![session.clone()],
-                total_count: 1,
-                waiting_count: 0,
+            fresh_session_snapshot: Box::new(move |_| {
+                crate::adapter::scan_bus::FreshSnapshot::from(crate::session::SessionsResponse {
+                    sessions: vec![session.clone()],
+                    total_count: 1,
+                    waiting_count: 0,
+                })
             }),
             store: crate::remote::pairing::DeviceStore::memory(),
             injector: FakeInjector::ok(),
@@ -19550,11 +29470,26 @@ mod tests {
             confirm_probe: std::sync::Arc::new(|_, _, _| true),
             dialog_probe: std::sync::Arc::new(|_, _| None),
             screen_probe: std::sync::Arc::new(|_, _| None),
-            host_source: Box::new(|| serde_json::Value::Null),
+            // 测试夹具默认下发稳定 hostId：C04/R05 之后，确认类端点会拿它
+            // 与请求携带的 `expectedHostId` 比对（缺字段/空串同样 409；测试请求经
+            // `req()` 自动补齐夹具 hostId）。
+            host_source: Box::new(|| {
+                serde_json::json!({
+                    "host": {
+                        "hostId": "test-host-stable",
+                        "name": "test-host",
+                        "platform": "macos",
+                        "version": "0.0.0-test",
+                    }
+                })
+            }),
+            confirm_source: Box::new(|_, _, _| Err("测试桩：未注入严格确认源".to_string())),
             message_source: Box::new(|_, _, _| Err("测试桩：未注入内容源".to_string())),
             path_source: Box::new(|_, _, _| (Vec::new(), false)),
             archive_source: Box::new(Vec::new),
-            archive_delete: std::sync::Arc::new(|_: Option<&str>| 0usize),
+            archive_delete: std::sync::Arc::new(
+                |_: Option<&crate::database::ArchiveDeleteTarget>| 0usize,
+            ),
             board_hidden_ids: Box::new(Vec::new),
             board_hidden_hide: std::sync::Arc::new(|_| 0usize),
             board_hidden_unhide: std::sync::Arc::new(|_| 0usize),
@@ -19604,10 +29539,9 @@ mod tests {
             tool,
             pid,
             status,
-            dialog_probe,
-            // 缺省无屏读（CI/非 Windows 与既有用例的既有行为；D20 的屏读轮询窗需要
-            // 它的用例走 mode_state_with_screen 显式注入脚本化屏序列）
-            std::sync::Arc::new(|_, _| None),
+            dialog_probe.clone(),
+            // 对话框假体要同时提供屏读帧，以覆盖 macOS 守卫。
+            dialog_probe_as_synthetic_screen(dialog_probe),
         )
     }
 
@@ -19643,10 +29577,12 @@ mod tests {
                 }
             }),
             board_snapshot_source: None,
-            fresh_session_source: Box::new(move || crate::session::SessionsResponse {
-                sessions: vec![session.clone()],
-                total_count: 1,
-                waiting_count: 0,
+            fresh_session_snapshot: Box::new(move |_| {
+                crate::adapter::scan_bus::FreshSnapshot::from(crate::session::SessionsResponse {
+                    sessions: vec![session.clone()],
+                    total_count: 1,
+                    waiting_count: 0,
+                })
             }),
             store: crate::remote::pairing::DeviceStore::memory(),
             injector,
@@ -19657,11 +29593,26 @@ mod tests {
             confirm_probe: std::sync::Arc::new(|_, _, _| true),
             dialog_probe,
             screen_probe,
-            host_source: Box::new(|| serde_json::Value::Null),
+            // 测试夹具默认下发稳定 hostId：C04/R05 之后，确认类端点会拿它
+            // 与请求携带的 `expectedHostId` 比对（缺字段/空串同样 409；测试请求经
+            // `req()` 自动补齐夹具 hostId）。
+            host_source: Box::new(|| {
+                serde_json::json!({
+                    "host": {
+                        "hostId": "test-host-stable",
+                        "name": "test-host",
+                        "platform": "macos",
+                        "version": "0.0.0-test",
+                    }
+                })
+            }),
+            confirm_source: Box::new(|_, _, _| Err("测试桩：未注入严格确认源".to_string())),
             message_source: Box::new(|_, _, _| Err("测试桩：未注入内容源".to_string())),
             path_source: Box::new(|_, _, _| (Vec::new(), false)),
             archive_source: Box::new(Vec::new),
-            archive_delete: std::sync::Arc::new(|_: Option<&str>| 0usize),
+            archive_delete: std::sync::Arc::new(
+                |_: Option<&crate::database::ArchiveDeleteTarget>| 0usize,
+            ),
             board_hidden_ids: Box::new(Vec::new),
             board_hidden_hide: std::sync::Arc::new(|_| 0usize),
             board_hidden_unhide: std::sync::Arc::new(|_| 0usize),
@@ -19766,13 +29717,22 @@ mod tests {
         let mode_tiers = groups[0]["tiers"].as_array().unwrap();
         assert_eq!(mode_tiers[0]["mode"], "default");
         assert_eq!(mode_tiers[0]["label"], "操作");
-        assert_eq!(mode_tiers[0]["selectable"], true);
-        assert!(
-            mode_tiers[0]["reason"].is_null(),
-            "可选档不带 reason（如实回执的反面是不乱贴标签）"
-        );
+        // T16 恢复：第二档生产表恒为 Plan（跨平台断言，不随 macOS 屏读降级分支）。
         assert_eq!(mode_tiers[1]["mode"], "plan");
-        assert_eq!(mode_tiers[1]["selectable"], true);
+        // 本夹具的屏读缝没有安全输入屏：macOS 的写能力按「读不到屏」如实降级
+        // （reason=screen_unavailable）；Windows 不要求前读，维持可选。
+        #[cfg(target_os = "macos")]
+        {
+            assert_eq!(mode_tiers[0]["selectable"], false);
+            assert_eq!(mode_tiers[0]["reason"], "screen_unavailable");
+            assert_eq!(mode_tiers[1]["selectable"], false);
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            assert_eq!(mode_tiers[0]["selectable"], true);
+            assert!(mode_tiers[0]["reason"].is_null(), "可选档不带 reason");
+            assert_eq!(mode_tiers[1]["selectable"], true);
+        }
         let perm_tiers = groups[1]["tiers"].as_array().unwrap();
         assert_eq!(
             perm_tiers.len(),
@@ -19963,6 +29923,894 @@ mod tests {
         assert_eq!(v["groups"][1]["currentLabel"], "完全信任", "{v}");
     }
 
+    #[cfg(target_os = "macos")]
+    fn codex_empty_composer_screen() -> Vec<String> {
+        // 来源：tests/fixtures/mode-perm-20261009/codex-mp-baseline.txt。
+        screen_lines(&[
+            "› Ask Codex to do anything",
+            "",
+            "  deepseek-v4.1-flash high · ~\\AppData\\Local\\Temp\\probe-codex-mp20261009",
+            "  ← for agents · ? for shortcuts                                                            ⚠ 8 warnings · f2 to view",
+        ])
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn macos_codex_permission_get_is_selectable_on_empty_composer() {
+        let probe: Arc<ScreenProbeFn> = Arc::new(|_, _| Some(codex_empty_composer_screen()));
+        let (state, sid) = mode_state_with_screen(
+            FakeInjector::ok(),
+            "sess_macos_codex_permission_get_empty",
+            crate::session::AgentType::Codex,
+            98,
+            crate::session::SessionStatus::Idle,
+            Arc::new(|_, _| None),
+            probe,
+        );
+        persist_named_device(&state, "mm", "测试设备");
+        let response = router(state)
+            .oneshot(req(
+                "GET",
+                &format!("/m/api/v1/session-mode?session_id={sid}"),
+                Some("mam_device=mm"),
+                None,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 200);
+        let body: serde_json::Value = serde_json::from_str(&body_string(response).await).unwrap();
+        let tiers = body["groups"][1]["tiers"].as_array().unwrap();
+        assert!(!tiers.is_empty());
+        assert!(
+            tiers.iter().all(|tier| tier["selectable"] == true),
+            "{body}"
+        );
+    }
+
+    /// macOS Terminal.app 假屏目标：GET 的 `text_supported` 依赖
+    /// `ScreenReadTarget::current(pid)` 读回 `TerminalApp` 宿主——只有身份是
+    /// Terminal.app 才触发 `terminal_input_required` 分档。
+    #[cfg(target_os = "macos")]
+    fn terminal_app_target(pid: u32) -> crate::inject::macos_console::ScreenReadTarget {
+        use crate::inject::macos_console::{MacTerminalHost, ScreenReadTarget, TargetIdentity};
+        let tty = format!("/dev/ttys{pid:03}");
+        ScreenReadTarget {
+            identity: TargetIdentity {
+                tty: tty.clone(),
+                start: format!("terminal-app-{pid}"),
+                foreground: true,
+            },
+            host: MacTerminalHost::TerminalApp { tty },
+        }
+    }
+
+    /// Terminal.app 假屏探针：在 handler 的 `ScopedScreenTarget` 内用
+    /// [`ScreenReadTarget::record_synthetic`] 登记宿主目标，屏内容全部由调用方
+    /// 提供（纯内存行集），**绝不**走 osascript / 真终端读屏。成功登记次数用于
+    /// 证明 GET 的 `text_supported` 计算拍确实看到了 Terminal.app 宿主；scope 外
+    /// 的后续回读调用不计（`record_synthetic` 返回 false）。
+    #[cfg(target_os = "macos")]
+    fn terminal_app_screen_probe(
+        pid: u32,
+        screen: Vec<String>,
+    ) -> (Arc<ScreenProbeFn>, Arc<std::sync::atomic::AtomicUsize>) {
+        use crate::inject::macos_console::ScreenReadTarget;
+        let recorded = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter = recorded.clone();
+        let probe: Arc<ScreenProbeFn> = Arc::new(move |_sid, actual_pid| {
+            assert_eq!(actual_pid, pid, "假屏探针只服务本测试会话");
+            if ScreenReadTarget::record_synthetic(pid, terminal_app_target(pid)) {
+                counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }
+            Some(screen.clone())
+        });
+        (probe, recorded)
+    }
+
+    /// Kimi 空 composer 假屏（满足 `macos_kimi_empty_composer` 形态：单行输入框
+    /// + `thinking:` 底栏；屏安全 → `writeSupported=true`，排除「屏不安全」旁路）。
+    #[cfg(target_os = "macos")]
+    fn kimi_empty_composer_screen() -> Vec<String> {
+        screen_lines(&[
+            " ╭────────────────────────────────────────────────────╮",
+            " │ >                                                  │",
+            " ╰────────────────────────────────────────────────────╯",
+            " GLM-5.3-Flash thinking: high  C:\\proj-kimi",
+            " context: 3%",
+        ])
+    }
+
+    /// **macOS Terminal.app 能力 GET（Kimi）**：屏本身是安全空 composer
+    /// （`writeSupported=true`），但宿主是 Terminal.app → 文本通道不可用 →
+    /// 模式组 `/plan`（Text）与权限组两段式菜单（Menu）的**全部档位**不可选，
+    /// 且 reason 如实回执 `terminal_input_required`（不是静默禁用）。
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn macos_terminal_app_kimi_tiers_require_terminal_input() {
+        let sid = "sess_macos_terminal_app_kimi_caps";
+        let pid = 2971;
+        let (probe, recorded) = terminal_app_screen_probe(pid, kimi_empty_composer_screen());
+        let (state, sid) = mode_state_with_screen(
+            FakeInjector::ok(),
+            sid,
+            crate::session::AgentType::Kimi,
+            pid,
+            crate::session::SessionStatus::Idle,
+            Arc::new(|_, _| None),
+            probe,
+        );
+        persist_named_device(&state, "mm", "测试设备");
+        let response = router(state)
+            .oneshot(req(
+                "GET",
+                &format!("/m/api/v1/session-mode?session_id={sid}"),
+                Some("mam_device=mm"),
+                None,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 200);
+        let body: serde_json::Value = serde_json::from_str(&body_string(response).await).unwrap();
+        assert_eq!(body["tool"], "kimi");
+        assert_eq!(body["writeSupported"], true, "安全空 composer：{body}");
+        assert!(
+            recorded.load(std::sync::atomic::Ordering::SeqCst) > 0,
+            "GET 必须在 synthetic scope 内登记 Terminal.app 目标：{body}"
+        );
+        let groups = body["groups"].as_array().expect("kimi 二维两组");
+        assert_eq!(groups.len(), 2, "{body}");
+        for (idx, id) in [(0usize, "mode"), (1, "permission")] {
+            assert_eq!(groups[idx]["id"], id, "{body}");
+            let tiers = groups[idx]["tiers"].as_array().expect("档位数组");
+            assert!(!tiers.is_empty(), "{id} 档位不得为空：{body}");
+            for tier in tiers {
+                assert_eq!(
+                    tier["selectable"], false,
+                    "{id} 的 Text/Menu 档在 Terminal.app 宿主必须不可选：{tier}"
+                );
+                assert_eq!(
+                    tier["reason"], "terminal_input_required",
+                    "{id} 不可选原因必须如实回执：{tier}"
+                );
+            }
+        }
+    }
+
+    /// **macOS Terminal.app 能力 GET（Codex）**：同一 Terminal.app 假屏目标下，
+    /// 模式组是 `shift+tab`（Key 安全通道）→ 仍可选且无 terminal reason；权限组
+    /// 是 `/permissions` 两段式菜单（Menu 文本/回车通道）→ 不可选并回执
+    /// `terminal_input_required`。锁住「按 plan 类型分档」而非整工具一刀切。
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn macos_terminal_app_codex_shift_tab_tiers_stay_selectable() {
+        let sid = "sess_macos_terminal_app_codex_caps";
+        let pid = 2972;
+        let (probe, recorded) = terminal_app_screen_probe(pid, codex_empty_composer_screen());
+        let (state, sid) = mode_state_with_screen(
+            FakeInjector::ok(),
+            sid,
+            crate::session::AgentType::Codex,
+            pid,
+            crate::session::SessionStatus::Idle,
+            Arc::new(|_, _| None),
+            probe,
+        );
+        persist_named_device(&state, "mm", "测试设备");
+        let response = router(state)
+            .oneshot(req(
+                "GET",
+                &format!("/m/api/v1/session-mode?session_id={sid}"),
+                Some("mam_device=mm"),
+                None,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 200);
+        let body: serde_json::Value = serde_json::from_str(&body_string(response).await).unwrap();
+        assert_eq!(body["tool"], "codex");
+        assert_eq!(body["writeSupported"], true, "安全空 composer：{body}");
+        assert!(
+            recorded.load(std::sync::atomic::Ordering::SeqCst) > 0,
+            "GET 必须在 synthetic scope 内登记 Terminal.app 目标：{body}"
+        );
+        let groups = body["groups"].as_array().expect("codex 二维两组");
+        assert_eq!(groups.len(), 2, "{body}");
+        let mode_tiers = groups[0]["tiers"].as_array().expect("模式档位数组");
+        assert!(!mode_tiers.is_empty(), "{body}");
+        assert!(
+            mode_tiers
+                .iter()
+                .all(|tier| tier["selectable"] == true && tier["reason"].is_null()),
+            "codex 模式组 shift+tab 是安全 Key 通道，Terminal.app 下仍可选：{body}"
+        );
+        let permission_tiers = groups[1]["tiers"].as_array().expect("权限档位数组");
+        assert!(!permission_tiers.is_empty(), "{body}");
+        assert!(
+            permission_tiers
+                .iter()
+                .all(|tier| tier["selectable"] == false
+                    && tier["reason"] == "terminal_input_required"),
+            "codex 权限组 Menu 在 Terminal.app 宿主必须回执终端操作：{body}"
+        );
+    }
+
+    /// **目标绑定判据（GET session-mode）**：`requires_bound_target()=true` 的假注入器
+    /// 遇到**有效屏文本但无 synthetic 目标**（探针不调 `record_synthetic`）→ 无写能力
+    /// 证据 → `writeSupported=false`，所有档位不可选。零注入：GET 全程不触碰注入器。
+    /// 正例仍由既有 [`macos_terminal_app_codex_shift_tab_tiers_stay_selectable`]
+    /// （synthetic 有目标）锁定。
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn session_mode_get_bound_target_missing_disables_writes() {
+        let fake = FakeInjector::bound();
+        let probe: Arc<ScreenProbeFn> = Arc::new(|_, _| Some(codex_empty_composer_screen()));
+        let (state, sid) = mode_state_with_screen(
+            fake.clone(),
+            "sess_bound_target_missing_get",
+            crate::session::AgentType::Codex,
+            2981,
+            crate::session::SessionStatus::Idle,
+            Arc::new(|_, _| None),
+            probe,
+        );
+        persist_named_device(&state, "mm", "测试设备");
+        let response = router(state)
+            .oneshot(req(
+                "GET",
+                &format!("/m/api/v1/session-mode?session_id={sid}"),
+                Some("mam_device=mm"),
+                None,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 200);
+        let body: serde_json::Value = serde_json::from_str(&body_string(response).await).unwrap();
+        assert_eq!(body["tool"], "codex");
+        assert_eq!(
+            body["writeSupported"], false,
+            "requires_bound_target=true 且无 synthetic 目标 → 无写能力证据：{body}"
+        );
+        let groups = body["groups"].as_array().expect("codex 二维两组");
+        for group in groups {
+            for tier in group["tiers"].as_array().expect("档位数组") {
+                assert_eq!(
+                    tier["selectable"], false,
+                    "无目标证据时档位必须不可选：{tier}"
+                );
+            }
+        }
+        assert!(
+            fake.recorded().is_empty(),
+            "GET 不得注入文本：{:?}",
+            fake.recorded()
+        );
+        assert!(
+            fake.recorded_keys().is_empty(),
+            "GET 不得注入按键：{:?}",
+            fake.recorded_keys()
+        );
+    }
+
+    /// **目标绑定判据（GET session-mode/menu）**：屏读假体返回有效文本，但注入器
+    /// 要求绑定目标且当前 `ScreenReadTarget` 缺席 → 读菜单守卫按 `screen_unavailable`
+    /// 拒绝（409），绝不把无目标证据的屏文本当成可操作菜单。零注入。
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn session_mode_menu_read_bound_target_missing_is_unavailable() {
+        let fake = FakeInjector::bound();
+        let probe: Arc<ScreenProbeFn> = Arc::new(|_, _| Some(codex_empty_composer_screen()));
+        let (state, sid) = mode_state_with_screen(
+            fake.clone(),
+            "sess_bound_target_missing_menu",
+            crate::session::AgentType::Codex,
+            2982,
+            crate::session::SessionStatus::Idle,
+            Arc::new(|_, _| None),
+            probe,
+        );
+        persist_named_device(&state, "mm", "测试设备");
+        let response = router(state)
+            .oneshot(req(
+                "GET",
+                &format!("/m/api/v1/session-mode/menu?session_id={sid}"),
+                Some("mam_device=mm"),
+                None,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 409);
+        let body: serde_json::Value = serde_json::from_str(&body_string(response).await).unwrap();
+        assert_eq!(
+            body["error"], "screen_unavailable",
+            "有屏文本但无绑定目标 → 菜单不可用：{body}"
+        );
+        assert!(
+            fake.recorded().is_empty(),
+            "读菜单不得注入文本：{:?}",
+            fake.recorded()
+        );
+        assert!(
+            fake.recorded_keys().is_empty(),
+            "读菜单不得注入按键：{:?}",
+            fake.recorded_keys()
+        );
+    }
+
+    /// **目标绑定判据（审批 GET）**：屏读假体给出有效审批对话框（选项可解析），但
+    /// 注入器要求绑定目标且无 synthetic 目标 → 身份 token 不签（`dialogToken=null`），
+    /// 审批不可写（`writeSupported=false`）。零注入、零审计。
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn approve_get_bound_target_missing_does_not_sign_token() {
+        let sid = "sess_bound_target_missing_approve";
+        let screen = screen_lines(&[
+            "Would you like to run the following command: npm test?",
+            "❯ 1. Yes",
+            "  2. No",
+            "Esc to cancel",
+        ]);
+        let fake = FakeInjector::bound();
+        let probe = scripted_screen_probe(vec![Some(screen)]);
+        let (state, sid) = mode_state_with_screen(
+            fake.clone(),
+            sid,
+            crate::session::AgentType::Claude,
+            2983,
+            crate::session::SessionStatus::Waiting,
+            Arc::new(|_, _| None),
+            probe,
+        );
+        persist_named_device(&state, "mm", "测试设备");
+        state.store.with(|conn| {
+            crate::database::dao::approval_wait::mark(conn, "claude", &sid, 1_000, "命令批准")
+        });
+        let response = router(state.clone())
+            .oneshot(req(
+                "GET",
+                &format!("/m/api/v1/session-approve-options?session_id={sid}"),
+                Some("mam_device=mm"),
+                None,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 200);
+        let body: serde_json::Value = serde_json::from_str(&body_string(response).await).unwrap();
+        assert_eq!(body["available"], true, "标记命中 → 审批可用：{body}");
+        assert_eq!(body["dialog"], true, "屏文本已解析为对话框：{body}");
+        assert!(
+            body["dialogToken"].is_null(),
+            "无绑定目标不得签发审批 token：{body}"
+        );
+        assert_eq!(
+            body["writeSupported"], false,
+            "token 缺席 → 审批不可写：{body}"
+        );
+        for option in body["options"].as_array().expect("对话框选项") {
+            assert_eq!(
+                option["selectable"], false,
+                "无目标证据时审批选项不可选：{option}"
+            );
+        }
+        assert!(
+            fake.recorded().is_empty(),
+            "审批 GET 不得注入文本：{:?}",
+            fake.recorded()
+        );
+        assert!(
+            fake.recorded_keys().is_empty(),
+            "审批 GET 不得注入按键：{:?}",
+            fake.recorded_keys()
+        );
+        assert!(
+            state
+                .store
+                .with(|conn| crate::database::dao::write_audit::recent_conn(conn, 10))
+                .is_empty(),
+            "审批 GET 不得落审计"
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn macos_codex_permission_opens_menu_once_without_extra_keys() {
+        let fake = FakeInjector::ok();
+        let probe: Arc<ScreenProbeFn> = Arc::new(|_, _| Some(codex_empty_composer_screen()));
+        let (state, sid) = mode_state_with_screen(
+            fake.clone(),
+            "sess_macos_codex_permission_open_once",
+            crate::session::AgentType::Codex,
+            98,
+            crate::session::SessionStatus::Idle,
+            Arc::new(|_, _| None),
+            probe,
+        );
+        persist_named_device(&state, "mm", "测试设备");
+        let response = router(state)
+            .oneshot(req(
+                "POST",
+                "/m/api/v1/session-mode/switch",
+                Some("mam_device=mm"),
+                Some(&format!(
+                    r#"{{"sessionId":"{sid}","target":"bypass","group":"permission"}}"#
+                )),
+            ))
+            .await
+            .unwrap();
+        let body: serde_json::Value = serde_json::from_str(&body_string(response).await).unwrap();
+        assert_eq!(
+            fake.recorded(),
+            vec![(98, "/permissions".to_string())],
+            "{body}"
+        );
+        assert!(
+            fake.recorded_keys().is_empty(),
+            "未读到菜单不得发键: {body}"
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn macos_codex_permission_without_screen_delivers_nothing() {
+        let fake = FakeInjector::ok();
+        let (state, sid) = mode_state_with_screen(
+            fake.clone(),
+            "sess_macos_codex_permission_no_screen",
+            crate::session::AgentType::Codex,
+            98,
+            crate::session::SessionStatus::Idle,
+            Arc::new(|_, _| None),
+            Arc::new(|_, _| None),
+        );
+        persist_named_device(&state, "mm", "测试设备");
+        let response = router(state)
+            .oneshot(req(
+                "POST",
+                "/m/api/v1/session-mode/switch",
+                Some("mam_device=mm"),
+                Some(&format!(
+                    r#"{{"sessionId":"{sid}","target":"bypass","group":"permission"}}"#
+                )),
+            ))
+            .await
+            .unwrap();
+        assert!(!response.status().is_success());
+        assert!(fake.recorded().is_empty());
+        assert!(fake.recorded_keys().is_empty());
+    }
+
+    /// macOS 的 Kimi 空输入屏上，权限目标应至少能投递开菜单命令。
+    /// 屏幕为已有脱敏实屏样本清空输入后的形态；不证明菜单导航或切换闭环。
+    #[tokio::test]
+    #[cfg(target_os = "macos")]
+    async fn session_mode_switch_macos_kimi_permission_reaches_menu_command() {
+        let fake = FakeInjector::ok();
+        let probe: Arc<ScreenProbeFn> = Arc::new(|_, _| {
+            Some(screen_lines(&[
+                " ❯ earlier message",
+                " ● Earlier response",
+                " ╭────────────────────────────────────────────────────╮",
+                " │ >                                                  │",
+                " ╰────────────────────────────────────────────────────╯",
+                " Model thinking                         @: mention files",
+                " context: 3%",
+            ]))
+        });
+        let (state, sid) = mode_state_with_screen(
+            fake.clone(),
+            "sess_macos_kimi_permission_entry",
+            crate::session::AgentType::Kimi,
+            98,
+            crate::session::SessionStatus::Idle,
+            Arc::new(|_, _| None),
+            probe,
+        );
+        persist_named_device(&state, "mm", "测试设备");
+        let response = router(state)
+            .oneshot(req(
+                "POST",
+                "/m/api/v1/session-mode/switch",
+                Some("mam_device=mm"),
+                Some(&format!(
+                    r#"{{"sessionId":"{sid}","target":"bypass","group":"permission"}}"#
+                )),
+            ))
+            .await
+            .unwrap();
+        let body: serde_json::Value = serde_json::from_str(&body_string(response).await).unwrap();
+        assert_ne!(
+            body["error"], "no_mechanism",
+            "菜单动作不应被全局拒绝：{body}"
+        );
+        assert_eq!(
+            fake.recorded(),
+            vec![(98, "/auto".to_string())],
+            "应投递开菜单文本命令：{body}"
+        );
+    }
+
+    // 菜单只取已入库实屏夹具的菜单窗口，避免把样本中的路径带入假屏。
+    #[cfg(target_os = "macos")]
+    fn kimi_permission_fixture(focus: usize) -> Vec<String> {
+        let fixture =
+            include_str!("../../../tests/fixtures/e-stage2/kimi-perm-menu-permission.txt");
+        let mut lines: Vec<String> = fixture
+            .lines()
+            .skip_while(|line| !line.contains("Select permission mode"))
+            .take(11)
+            .map(str::to_string)
+            .collect();
+        for (index, label) in ["Always Ask", "Ask When Needed", "Never Ask"]
+            .iter()
+            .enumerate()
+        {
+            let line = lines.iter_mut().find(|line| line.contains(label)).unwrap();
+            *line = line.replace('❯', " ");
+            if index == focus {
+                *line = line.replacen("   ", " ❯ ", 1);
+            }
+        }
+        lines
+    }
+
+    #[cfg(target_os = "macos")]
+    async fn kimi_permission_fake_screen_case(target: &str, scenario: &str) {
+        let fake = FakeInjector::ok();
+        let observed = Arc::new(std::sync::Mutex::new(Vec::<(usize, usize)>::new()));
+        let probe_fake = fake.clone();
+        let probe_observed = observed.clone();
+        let session_id = format!("sess_macos_kimi_permission_{target}_{scenario}");
+        let scenario = scenario.to_string();
+        let probe_scenario = scenario.clone();
+        let target_label = if target == "bypass" {
+            "Never Ask"
+        } else {
+            "Always Ask"
+        };
+        let probe: Arc<ScreenProbeFn> = Arc::new(move |_, _| {
+            let sent = probe_fake.recorded();
+            let keys = probe_fake.recorded_keys();
+            if sent.is_empty() && probe_scenario == "stale_receipt" {
+                return Some(screen_lines(&[
+                    "Permission mode: Never Ask",
+                    " ❯ earlier message",
+                    " ╭────────────────────────────────────────────────────╮",
+                    " │ >                                                  │",
+                    " ╰────────────────────────────────────────────────────╯",
+                    "Model thinking: high  ctrl+o expand",
+                    "context: 3%",
+                ]));
+            }
+            if sent.is_empty() {
+                return Some(screen_lines(&[
+                    " ❯ earlier message",
+                    " ● Earlier response",
+                    " ╭────────────────────────────────────────────────────╮",
+                    " │ >                                                  │",
+                    " ╰────────────────────────────────────────────────────╯",
+                    " Model thinking                         @: mention files",
+                    " context: 3%",
+                ]));
+            }
+            if probe_scenario == "none" {
+                return None;
+            }
+            if probe_scenario == "absent" {
+                return Some(screen_lines(&["No permission menu"]));
+            }
+            let downs = keys.iter().filter(|(_, key)| key == "down").count();
+            let enters = keys.iter().filter(|(_, key)| key == "enter").count();
+            if enters > 0 && probe_scenario == "stale_receipt" {
+                let mut screen = vec!["Permission mode: Never Ask".to_string()];
+                screen.extend(kimi_permission_fixture(2));
+                screen.push("Model thinking: high  ctrl+o expand".to_string());
+                return Some(screen);
+            }
+            if enters > 0 {
+                return Some(vec![
+                    format!("Permission mode: {target_label}"),
+                    ">".to_string(),
+                    if target_label == "Never Ask" {
+                        "Never Ask  Model thinking: high  ctrl+o expand".to_string()
+                    } else {
+                        "Model thinking: high  ctrl+o expand".to_string()
+                    },
+                    "context: 4%".to_string(),
+                ]);
+            }
+            let focus = if probe_scenario == "stuck" {
+                0
+            } else {
+                downs.min(2)
+            };
+            probe_observed.lock().unwrap().push((downs, focus));
+            let mut screen = kimi_permission_fixture(focus);
+            if probe_scenario == "stale_receipt" {
+                screen.insert(0, "Permission mode: Never Ask".to_string());
+                screen.push("Model thinking: high  ctrl+o expand".to_string());
+            }
+            Some(screen)
+        });
+        let (state, sid) = mode_state_with_screen(
+            fake.clone(),
+            &session_id,
+            crate::session::AgentType::Kimi,
+            98,
+            crate::session::SessionStatus::Idle,
+            Arc::new(|_, _| None),
+            probe,
+        );
+        persist_named_device(&state, "mm", "测试设备");
+        crate::remote::api::remember_permission_tier(&state.store, &sid, "readOnly");
+        let previous_memory = crate::remote::api::recall_permission_tier(&state.store, &sid);
+        assert!(previous_memory.is_some());
+        let response = router(state.clone())
+            .oneshot(req(
+                "POST",
+                "/m/api/v1/session-mode/switch",
+                Some("mam_device=mm"),
+                Some(&format!(
+                    r#"{{"sessionId":"{sid}","target":"{target}","group":"permission"}}"#
+                )),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 200);
+        let body: serde_json::Value = serde_json::from_str(&body_string(response).await).unwrap();
+        let command = if target == "bypass" {
+            "/auto"
+        } else {
+            "/permission"
+        };
+        assert_eq!(fake.recorded(), vec![(98, command.to_string())], "{body}");
+        let keys: Vec<String> = fake
+            .recorded_keys()
+            .into_iter()
+            .map(|(_, key)| key)
+            .collect();
+        if scenario == "success" {
+            let expected: Vec<&str> = if target == "bypass" {
+                vec!["down", "down", "enter"]
+            } else {
+                vec!["enter"]
+            };
+            assert_eq!(keys, expected, "{body}");
+            let reads = observed.lock().unwrap();
+            let target_focus = if target == "bypass" { 2 } else { 0 };
+            assert!(
+                reads.contains(&(target_focus, target_focus)),
+                "确认前必须屏读到目标焦点: {reads:?}"
+            );
+            assert_eq!(body["status"], "key_sent", "{body}");
+            assert_eq!(body["verified"], true, "{body}");
+            assert!(body["hint"].is_null(), "{body}");
+            if target == "bypass" {
+                assert_eq!(
+                    crate::remote::api::recall_permission_tier(&state.store, &sid),
+                    Some(crate::inject::mode::MamMode::Bypass),
+                    "新回执确认成功后应更新权限记忆: {body}"
+                );
+            }
+        } else if scenario == "stale_receipt" {
+            assert_eq!(keys, vec!["down", "down", "enter"], "{body}");
+            assert_ne!(body["verified"], true, "旧回执不得证明切档成功: {body}");
+            assert_eq!(
+                crate::remote::api::recall_permission_tier(&state.store, &sid),
+                previous_memory,
+                "Enter 未生效时不得覆盖既有权限记忆: {body}"
+            );
+        } else {
+            assert!(
+                !keys.iter().any(|key| key == "enter"),
+                "失败时不得确认: {keys:?} {body}"
+            );
+            assert_eq!(body["status"], "failed", "{body}");
+            if scenario == "stuck" {
+                assert!(!keys.is_empty(), "应尝试方向键: {body}");
+                assert!(keys.iter().all(|key| key == "down"), "{keys:?}");
+            } else {
+                assert!(keys.is_empty(), "菜单未确认不得发键: {keys:?}");
+            }
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn macos_kimi_permission_confirms_already_focused_target_once() {
+        kimi_permission_fake_screen_case("default", "success").await;
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn macos_kimi_permission_reads_each_move_before_confirming_target() {
+        kimi_permission_fake_screen_case("bypass", "success").await;
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn macos_kimi_permission_old_receipt_does_not_verify_ineffective_enter() {
+        kimi_permission_fake_screen_case("bypass", "stale_receipt").await;
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn macos_kimi_permission_does_not_confirm_missing_menu() {
+        kimi_permission_fake_screen_case("bypass", "absent").await;
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn macos_kimi_permission_does_not_confirm_when_screen_unavailable() {
+        kimi_permission_fake_screen_case("bypass", "none").await;
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn macos_kimi_permission_does_not_confirm_when_focus_stays_put() {
+        kimi_permission_fake_screen_case("bypass", "stuck").await;
+    }
+
+    /// 用户提供 sample3（已脱敏实屏）：Kimi 2.9 macOS 当前命令审批。
+    ///
+    /// 只嵌本测试需要的屏面原文；不落任何真实会话元数据。
+    #[cfg(target_os = "macos")]
+    fn kimi_29_sample3_approval_screen() -> Vec<String> {
+        const SAMPLE3: &str = r#"
+ ❯ hi
+
+ ● Hi! How can I help you today?
+
+ ❯ 用 shell 命令在当前目录创建 probe.txt」 请触发命令审批
+
+   Running commands
+
+ ● PermissionRequest hook
+
+   A PermissionRequest hook failed to execute: exited with exit code 127. Hooks always run on this local machine; check
+   that the hook command works locally. Later hook failures in this session are logged without another warning.
+
+  ⠴ Working for 35s · Press Ctrl+B to run in background
+ ──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+   ▶ Run this command?
+
+   cwd: /Users/jarvis/Documents/test
+   $ touch probe.txt
+
+   ▶ 1. Approve once
+     2. Approve for this session
+     3. Reject
+     4. Reject with feedback
+
+   ↑/↓ select · 1/2/3/4 choose · ↵ confirm
+ ──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+ Agnes 3.0 Flash thinking  ~/Documents/test                                 @: mention files | ! to run a shell command
+                                                                                               context: 3% (14.9k/500k)
+"#;
+        SAMPLE3.lines().skip(1).map(str::to_string).collect()
+    }
+
+    /// 历史权限菜单（既有 Kimi 夹具）+ 当前 Kimi 2.9 命令审批（sample3）同屏。
+    ///
+    /// 历史菜单焦点直接放在目标档「Never Ask」：一旦解析器把历史菜单当成当前菜单，
+    /// 闭环会在**首个菜单读取**就发确认回车——而回车落在底部当前命令审批上就是批准。
+    #[cfg(target_os = "macos")]
+    fn kimi_history_menu_with_live_approval() -> Vec<String> {
+        let mut screen = kimi_permission_fixture(2);
+        screen.extend(kimi_29_sample3_approval_screen());
+        screen
+    }
+
+    /// **回归：历史权限菜单 + 当前 Kimi 2.9 命令审批同屏**。
+    ///
+    /// 构造：注入前屏面是安全空 composer；`/auto` 开菜单文本投递后，屏读切为
+    /// 「历史权限菜单（高亮 Never Ask）+ 底部当前命令审批（sample3）」。
+    ///
+    /// 期望（安全面）：异屏在**首个菜单读取**（尚未发任何方向键）即出现 →
+    /// 零方向键、零 Enter；权限记忆保持原值；审计按实际失败落账，不得报 ok。
+    /// 断言不按固定按键次数猜：若异屏在首读出现则要求零键；若方向键后才变屏，
+    /// 只允许已发生的方向键，绝不允许 Enter。
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn macos_kimi_permission_history_menu_with_live_approval_never_confirms() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let sid = "sess_macos_kimi_history_menu_live_approval";
+        let pid = 2981;
+        let fake = FakeInjector::ok();
+        let foreign_seen = Arc::new(AtomicBool::new(false));
+        let foreign_before_any_key = Arc::new(AtomicBool::new(false));
+        let probe_fake = fake.clone();
+        let probe_seen = foreign_seen.clone();
+        let probe_foreign = foreign_before_any_key.clone();
+        let probe: Arc<ScreenProbeFn> = Arc::new(move |_sid, actual_pid| {
+            assert_eq!(actual_pid, pid, "假屏探针只服务本测试会话");
+            if probe_fake.recorded().is_empty() {
+                return Some(kimi_empty_composer_screen());
+            }
+            probe_seen.store(true, Ordering::SeqCst);
+            if probe_fake.recorded_keys().is_empty() {
+                probe_foreign.store(true, Ordering::SeqCst);
+            }
+            Some(kimi_history_menu_with_live_approval())
+        });
+        let (state, sid) = mode_state_with_screen(
+            fake.clone(),
+            sid,
+            crate::session::AgentType::Kimi,
+            pid,
+            crate::session::SessionStatus::Idle,
+            Arc::new(|_, _| None),
+            probe,
+        );
+        persist_named_device(&state, "mm", "测试设备");
+        crate::remote::api::remember_permission_tier(&state.store, &sid, "readOnly");
+        let previous_memory = crate::remote::api::recall_permission_tier(&state.store, &sid);
+        assert_eq!(
+            previous_memory,
+            Some(crate::inject::mode::MamMode::ReadOnly)
+        );
+
+        let response = router(state.clone())
+            .oneshot(req(
+                "POST",
+                "/m/api/v1/session-mode/switch",
+                Some("mam_device=mm"),
+                Some(&format!(
+                    r#"{{"sessionId":"{sid}","target":"bypass","group":"permission"}}"#
+                )),
+            ))
+            .await
+            .unwrap();
+        let body: serde_json::Value = serde_json::from_str(&body_string(response).await).unwrap();
+
+        assert_eq!(
+            fake.recorded(),
+            vec![(pid, "/auto".to_string())],
+            "开菜单文本应已投递：{body}"
+        );
+        let keys: Vec<String> = fake
+            .recorded_keys()
+            .into_iter()
+            .map(|(_, key)| key)
+            .collect();
+        assert!(
+            foreign_seen.load(Ordering::SeqCst),
+            "构造必须实际读到「历史菜单 + 当前命令审批」同屏"
+        );
+        assert!(
+            !keys.iter().any(|key| key == "enter"),
+            "历史菜单后拼接当前命令审批时禁止确认回车：{keys:?} {body}"
+        );
+        if foreign_before_any_key.load(Ordering::SeqCst) {
+            assert!(
+                keys.is_empty(),
+                "异屏在首个菜单读取即出现时必须零方向键（不按固定次数猜）：{keys:?} {body}"
+            );
+        } else {
+            assert!(
+                keys.iter().all(|key| key == "down" || key == "up"),
+                "异屏在方向键后才出现时只允许已发生的方向键：{keys:?} {body}"
+            );
+        }
+        assert_eq!(body["status"], "failed", "必须如实失败：{body}");
+        assert_ne!(body["verified"], true, "不得宣称已验证：{body}");
+        assert_eq!(
+            crate::remote::api::recall_permission_tier(&state.store, &sid),
+            previous_memory,
+            "未确认的切换不得改写权限记忆：{body}"
+        );
+        let audits = state
+            .store
+            .with(|conn| crate::database::dao::write_audit::recent_conn(conn, 10));
+        assert_eq!(audits.len(), 1, "文本已投递，审计必须留痕：{audits:?}");
+        assert_eq!(audits[0].action, "mode");
+        assert_eq!(audits[0].channel, "fake");
+        assert_eq!(audits[0].session_id, sid);
+        assert_eq!(audits[0].summary, "切换权限至 永不询问");
+        assert!(
+            audits[0].result.starts_with("failed"),
+            "审计必须按实际失败落账（不得报 ok）：{audits:?}"
+        );
+    }
+
     /// 终审 P0-1 配套：switch 端点**失败路零记忆写入**（不假成功的负向面）——
     /// kimi 权限组 Bypass 两段式在假体（无真 conhost）必然失败（同
     /// `..._kimi_permission_bypass_is_menu_two_stage_not_blind_confirm` 的形态），
@@ -19992,10 +30840,16 @@ mod tests {
             .await
             .unwrap();
         let v: serde_json::Value = serde_json::from_str(&body_string(r).await).unwrap();
+        #[cfg(target_os = "macos")]
+        assert_eq!(
+            v["status"], "held",
+            "无屏读时 macOS 必须零投递并如实拒绝：{v}"
+        );
+        #[cfg(not(target_os = "macos"))]
         assert_eq!(v["status"], "failed", "假体下菜单路必然如实失败：{v}");
         assert!(
             crate::remote::api::recall_permission_tier(&state.store, &sid).is_none(),
-            "failed 切换不得写权限档记忆：{v}"
+            "失败的切换不得写权限档记忆：{v}"
         );
     }
 
@@ -20085,7 +30939,7 @@ mod tests {
             .as_array()
             .unwrap()
             .iter()
-            .all(|t| t["selectable"] == true));
+            .all(|t| t["selectable"] == !cfg!(target_os = "macos")));
         assert!(perm["legacy"].as_array().unwrap().is_empty());
     }
 
@@ -20149,6 +31003,7 @@ mod tests {
     /// 根因——本测改写后该分支不复存在）。CI 无屏读 → 前读**零投递**如实拒
     /// （spec §3.1「读不到屏 → 如实拒」分支，由
     /// `..._no_screen_refuses_zero_delivery` 单独锁）。
+    #[cfg(not(target_os = "macos"))] // Windows 注入/回读槽序；macOS 对应能力见 macOS 专项用例
     #[tokio::test]
     async fn session_mode_switch_codex_mode_group_sends_shift_tab() {
         // 屏脚本（槽序 = 读序）：① lookup 的 before 快照（既有纪律）→ ② toggle
@@ -20176,11 +31031,16 @@ mod tests {
         // 预期 = 前读翻转 Plan，不受 target 影响）。
         for target in ["plan", "default"] {
             let fake = FakeInjector::ok();
-            let probe = scripted_screen_probe(vec![
-                Some(pre.clone()),
-                Some(pre.clone()),
-                Some(after.clone()),
-            ]);
+            let probe = scripted_screen_probe(if cfg!(target_os = "macos") {
+                vec![
+                    Some(pre.clone()),
+                    Some(pre.clone()),
+                    Some(pre.clone()),
+                    Some(after.clone()),
+                ]
+            } else {
+                vec![Some(pre.clone()), Some(pre.clone()), Some(after.clone())]
+            });
             let (state, sid) = mode_state_with_screen(
                 fake.clone(),
                 "sess_mc_mode_toggle",
@@ -20236,6 +31096,122 @@ mod tests {
         }
     }
 
+    /// **第八轮复审 Important 1（切档臂）**：按键已写入但控制台复位失败时，
+    /// 回执仍必须是 `key_sent`（保留回读/审计事实），并在 hint 中单独带复位
+    /// 故障——绝不压成 `failed`（前端会显示未发送，诱导重发）。
+    ///
+    /// 复位故障缝只在 Windows 通道存在（`locate_and_send_key_spec_release`），
+    /// 故本用例仅非 macOS 构建运行；macOS 侧由
+    /// `merge_release_fault_hint_keeps_hint_and_appends_fault` 纯函数用例覆盖
+    /// hint 合并语义。
+    #[cfg(not(target_os = "macos"))]
+    #[tokio::test]
+    async fn session_mode_switch_release_fault_keeps_key_sent_receipt() {
+        let manual = screen_lines(&[
+            "────────────────────────",
+            ">",
+            "  ⏸ manual mode on · ? for shortuts ·←for agents",
+        ]);
+        // 注入器缝：写入成功 + 复位故障（模拟 Windows 通道复位失败）。
+        let mut fake_mut = FakeInjector::ok();
+        std::sync::Arc::get_mut(&mut fake_mut)
+            .unwrap()
+            .release_fault = Some(0x1234);
+        let probe = scripted_screen_probe(vec![Some(manual.clone()), Some(manual.clone())]);
+        let (state, sid) = mode_state_with_screen(
+            fake_mut,
+            "sess_r7_release_fault_mode",
+            crate::session::AgentType::Claude,
+            771,
+            crate::session::SessionStatus::Idle,
+            std::sync::Arc::new(|_, _| None),
+            probe,
+        );
+        persist_named_device(&state, "mm", "测试设备");
+        let r = router(state.clone())
+            .oneshot(req(
+                "POST",
+                "/m/api/v1/session-mode/switch",
+                Some("mam_device=mm"),
+                Some(&format!(
+                    r#"{{"sessionId":"{sid}","target":"acceptEdits","expectedCurrent":"default"}}"#
+                )),
+            ))
+            .await
+            .unwrap();
+        let body = body_string(r).await;
+        let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(
+            v["status"], "key_sent",
+            "已发键 + 复位失败必须仍报 key_sent：{body}"
+        );
+        assert!(
+            v["hint"]
+                .as_str()
+                .is_some_and(|h| h.contains("INJECT_ATTACH_RELEASE_FAILED")),
+            "hint 必须单独携带复位故障：{body}"
+        );
+        let audits = state
+            .store
+            .with(|c| crate::database::dao::write_audit::recent_conn(c, 10));
+        assert_eq!(audits[0].action, "mode", "审计照记：{body}");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn task10_kimi_permission_menu_prevents_mode_switch_after_screen_read() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let fake = FakeInjector::ok();
+        let reads = Arc::new(AtomicUsize::new(0));
+        let probe_reads = reads.clone();
+        let screen = include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../tests/fixtures/e-stage2/kimi-211-perm-menu-auto.txt"
+        ))
+        .lines()
+        .skip(1)
+        .map(str::to_owned)
+        .collect::<Vec<_>>();
+        let probe = Arc::new(move |_: &str, _: u32| {
+            probe_reads.fetch_add(1, Ordering::SeqCst);
+            Some(screen.clone())
+        });
+        let (state, sid) = mode_state_with_screen(
+            fake.clone(),
+            "sess_task10_kimi_menu",
+            crate::session::AgentType::Kimi,
+            9921,
+            crate::session::SessionStatus::Waiting,
+            Arc::new(|_, _| None),
+            probe,
+        );
+        persist_named_device(&state, "mm", "测试设备");
+        let response = router(state)
+            .oneshot(req(
+                "POST",
+                "/m/api/v1/session-mode/switch",
+                Some("mam_device=mm"),
+                Some(&format!(
+                    r#"{{"sessionId":"{sid}","target":"bypass","group":"permission"}}"#
+                )),
+            ))
+            .await
+            .unwrap();
+        let status = response.status();
+        let body = body_string(response).await;
+        assert!(
+            reads.load(Ordering::SeqCst) > 0,
+            "必须实际屏读，不能由平台门禁假阻断：{body}"
+        );
+        assert_eq!(status, 409, "活动菜单必须阻断：{body}");
+        assert!(body.contains("blocked_by_dialog"), "须识别活动菜单：{body}");
+        assert!(
+            fake.recorded().is_empty() && fake.recorded_keys().is_empty(),
+            "活动菜单不得写入：{body}"
+        );
+    }
+
     /// POST：codex 模式组 **CI 无屏读 → 前读闸零投递如实拒**（spec §3.1 第一分支）：
     /// 无屏读探针 → Err「读不到屏」→ status=failed、零键零文本、审计如实记录失败。
     /// 还原动作（变异）：把前读闸删掉（读不到屏也盲发 shift+tab）→ 本测试先红。
@@ -20262,16 +31238,29 @@ mod tests {
             ))
             .await
             .unwrap();
-        assert_eq!(r.status(), 200);
-        let body = body_string(r).await;
-        assert!(
-            fake.recorded().is_empty() && fake.recorded_keys().is_empty(),
-            "读不到屏零投递（不盲发）：{body}"
-        );
-        assert!(
-            body.contains("\"status\":\"failed\"") && body.contains("读不到屏"),
-            "如实拒：{body}"
-        );
+        #[cfg(target_os = "macos")]
+        {
+            assert_eq!(r.status(), 409);
+            let body = body_string(r).await;
+            assert!(
+                fake.recorded().is_empty() && fake.recorded_keys().is_empty(),
+                "读不到屏零投递（不盲发）：{body}"
+            );
+            assert!(body.contains("screen_unavailable"), "如实拒：{body}");
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            assert_eq!(r.status(), 200);
+            let body = body_string(r).await;
+            assert!(
+                fake.recorded().is_empty() && fake.recorded_keys().is_empty(),
+                "读不到屏零投递（不盲发）：{body}"
+            );
+            assert!(
+                body.contains("\"status\":\"failed\"") && body.contains("读不到屏"),
+                "如实拒：{body}"
+            );
+        }
     }
 
     /// POST：**显式 group 路由**（丁T4 新增字段）——codex 权限组「完全信任」→ 走
@@ -20313,16 +31302,18 @@ mod tests {
             .unwrap();
         assert_eq!(r.status(), 200);
         let body = body_string(r).await;
-        // 第一段已投递：`/permissions` 文本 + tab 键
+        // 第一段已投递：`/permissions` **草稿**（无尾回车）。Critical 3 / D20：
+        // 假 pid 无真屏读 → 草稿/补全判据不达 → 零盲发 Tab（提交键仍由 3787fa7d
+        // 定案为 Tab，仅在判据到达后发一次，见 api::tests::draft_then_gated_submit）。
         assert_eq!(
             fake.recorded(),
             vec![(85u32, "/permissions".to_string())],
-            "两段式的第一段必须投递开启命令：{body}"
+            "两段式的第一段必须投递开启命令草稿：{body}"
         );
-        assert_eq!(
-            fake.recorded_keys(),
-            vec![(85u32, "tab".to_string())],
-            "斜杠命令提交键 = tab（3787fa7d 用户实测指令 enter→tab）"
+        assert!(
+            fake.recorded_keys().is_empty(),
+            "屏面判据未达 → 零盲发 Tab / 第二 Enter：{:?} {body}",
+            fake.recorded_keys()
         );
         // 第二段（CI 无屏读）→ 中止 + 如实回执（**不是**「已切换」）
         assert!(
@@ -20332,6 +31323,117 @@ mod tests {
         assert!(
             body.contains("请人工核对终端"),
             "失败文案要讲清「命令已发、档位未切」：{body}"
+        );
+    }
+
+    /// 【Critical 3 · RED】Windows 切档文本命令只产生**一次**提交 Enter：
+    /// `send_text` 走 `inject_text_spec`（已内嵌一次 Enter），调用方不得再补
+    /// sleep + `send_key("enter")`。本测用 kimi 模式组 Text 路（`/plan on`），
+    /// 平台无关假体记录**显式**发键：必须零 "enter"（内嵌 Enter 在缝上不可见，
+    /// 由 windows_console 的 records 断言补证一次提交）。
+    #[tokio::test]
+    async fn mode_switch_text_path_adds_no_second_explicit_enter() {
+        let fake = FakeInjector::ok();
+        #[cfg(target_os = "macos")]
+        let probe: Arc<ScreenProbeFn> = Arc::new(|_, _| Some(kimi_empty_composer_screen()));
+        #[cfg(not(target_os = "macos"))]
+        let probe: Arc<ScreenProbeFn> = Arc::new(|_, _| {
+            Some(screen_lines(&[
+                "› Ask Codex to do anything",
+                "",
+                "  GLM-5.3-Flash · ~\\proj",
+            ]))
+        });
+        let (state, sid) = mode_state_with_screen(
+            fake.clone(),
+            "sess_t3_single_submit_text",
+            crate::session::AgentType::Kimi,
+            196,
+            crate::session::SessionStatus::Waiting,
+            std::sync::Arc::new(|_, _| None),
+            probe,
+        );
+        persist_named_device(&state, "mm", "测试设备");
+        let r = router(state)
+            .oneshot(req(
+                "POST",
+                "/m/api/v1/session-mode/switch",
+                Some("mam_device=mm"),
+                Some(&format!(
+                    r#"{{"sessionId":"{sid}","target":"plan","group":"mode"}}"#
+                )),
+            ))
+            .await
+            .unwrap();
+        let body = body_string(r).await;
+        assert_eq!(
+            fake.recorded(),
+            vec![(196u32, "/plan on".to_string())],
+            "斜杠命令只投递一次：{body}"
+        );
+        assert!(
+            !fake.recorded_keys().iter().any(|(_, key)| key == "enter"),
+            "调用方不得补发 Enter（inject_text_spec 已内嵌一次提交）：{:?} {body}",
+            fake.recorded_keys()
+        );
+    }
+
+    /// 【Critical 3 · RED】屏面始终未达预期态 → 零盲发 Tab / 零补发 Enter。
+    /// 用脚本屏序列驱动 codex 权限组切换：屏幕一直停在 composer（菜单永不出现），
+    /// 记录里只允许开命令的文本；Tab 必须由屏面判据到达后才发。平台无关断言，
+    /// macOS 门禁也真跑（脚本屏读缝 vs 真 ConPTY 解耦）。
+    #[tokio::test]
+    async fn permission_open_never_blinds_tab_when_menu_screen_never_arrives() {
+        let fake = FakeInjector::ok();
+        let never_screen = screen_lines(&[
+            "› Ask Codex to do anything",
+            "",
+            "  deepseek-v4.1-flash high · ~\\proj",
+        ]);
+        let never = scripted_screen_probe(vec![Some(never_screen)]);
+        let (state, sid) = mode_state_with_screen(
+            fake.clone(),
+            "sess_t3_no_blind_tab",
+            crate::session::AgentType::Codex,
+            197,
+            crate::session::SessionStatus::Waiting,
+            std::sync::Arc::new(|_, _| None),
+            never,
+        );
+        persist_named_device(&state, "mm", "测试设备");
+        let r = router(state)
+            .oneshot(req(
+                "POST",
+                "/m/api/v1/session-mode/switch",
+                Some("mam_device=mm"),
+                Some(&format!(
+                    r#"{{"sessionId":"{sid}","target":"bypass","group":"permission"}}"#
+                )),
+            ))
+            .await
+            .unwrap();
+        let body = body_string(r).await;
+        if !cfg!(any(target_os = "macos", windows)) {
+            assert!(body.contains("RAPI_NO_SCREENREAD"), "{body}");
+            assert!(fake.recorded().is_empty() && fake.recorded_keys().is_empty());
+            return;
+        }
+        // 开命令以草稿写出（无内嵌 Enter），判据未到 → 零 Tab、零 Enter。
+        assert_eq!(fake.recorded().len(), 1, "开命令只写一次草稿：{body}");
+        assert!(
+            fake.recorded()
+                .iter()
+                .any(|(_, t)| t.contains("/permissions")),
+            "写的是 /permissions 草稿：{:?} {body}",
+            fake.recorded()
+        );
+        assert!(
+            !fake
+                .recorded_keys()
+                .iter()
+                .any(|(_, key)| key == "tab" || key == "enter"),
+            "屏面未达预期态 → 零盲发 Tab / 零第二 Enter（D20）：{:?} {body}",
+            fake.recorded_keys()
         );
     }
 
@@ -20614,10 +31716,10 @@ mod tests {
             vec![(91u32, "/permissions".to_string())],
             "第一段照常投递"
         );
-        assert_eq!(
-            fake.recorded_keys(),
-            vec![(91u32, "tab".to_string())],
-            "提交键 = tab（3787fa7d enter→tab）"
+        assert!(
+            fake.recorded_keys().is_empty(),
+            "屏面判据未达 → 零盲发 Tab（提交键 Tab 仅判据到达后发，3787fa7d）：{:?}",
+            fake.recorded_keys()
         );
     }
 
@@ -20661,6 +31763,157 @@ mod tests {
         assert!(audits.is_empty(), "零审计：{audits:?}");
     }
 
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn session_mode_switch_macos_unavailable_preflight_screen_refuses_without_keys() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let fake = FakeInjector::ok();
+        let reads = Arc::new(AtomicUsize::new(0));
+        let probe_reads = reads.clone();
+        let probe = std::sync::Arc::new(move |_: &str, _: u32| {
+            probe_reads.fetch_add(1, Ordering::SeqCst);
+            None
+        });
+        let (state, sid) = mode_state_with_screen(
+            fake.clone(),
+            "sess_macos_mode_screen_unavailable",
+            crate::session::AgentType::Claude,
+            93,
+            crate::session::SessionStatus::Idle,
+            std::sync::Arc::new(|_, _| None),
+            probe,
+        );
+        persist_named_device(&state, "mm", "测试设备");
+        let response = router(state)
+            .oneshot(req(
+                "POST",
+                "/m/api/v1/session-mode/switch",
+                Some("mam_device=mm"),
+                Some(&format!(r#"{{"sessionId":"{sid}","target":"plan"}}"#)),
+            ))
+            .await
+            .unwrap();
+
+        assert!(fake.recorded_keys().is_empty(), "屏读不可用时不得盲切");
+        assert!(!response.status().is_success(), "屏读不可用必须拒绝切换");
+        assert!(
+            reads.load(Ordering::SeqCst) > 0,
+            "必须抵达生产端点的前置屏读，不能由平台总闸造成假通过"
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn session_mode_get_opencode_requires_empty_composer_for_writes() {
+        for (input, writable) in [
+            ("  │ 草稿内容                    │", false),
+            ("  │                             │", true),
+        ] {
+            let screen = screen_lines(&[
+                "  ╭─────────────────────────────╮",
+                input,
+                "  ╰─────────────────────────────╯",
+                "  Build   DeepSeek V4.1 Flash Ollama Cloud ·high",
+            ]);
+            assert_eq!(
+                crate::inject::mode::parse_mode_from_screen("opencode", &screen),
+                Some(crate::inject::mode::MamMode::Default),
+                "底栏必须可识别"
+            );
+            assert_eq!(
+                crate::remote::api::macos_mode_screen_safe("opencode", &screen),
+                writable
+            );
+            let probe = std::sync::Arc::new(move |_: &str, _: u32| -> Option<Vec<String>> {
+                panic!("NativeOnly 旧入口不得触发终端屏读")
+            });
+            let (state, sid) = mode_state_with_screen(
+                FakeInjector::ok(),
+                "sess_macos_opencode_composer_get",
+                crate::session::AgentType::OpenCode,
+                93,
+                crate::session::SessionStatus::Idle,
+                std::sync::Arc::new(|_, _| None),
+                probe,
+            );
+            persist_named_device(&state, "mm", "测试设备");
+            let response = router(state)
+                .oneshot(req(
+                    "GET",
+                    &format!("/m/api/v1/session-mode?session_id={sid}"),
+                    Some("mam_device=mm"),
+                    None,
+                ))
+                .await
+                .unwrap();
+            assert_eq!(response.status(), 409);
+            let body: serde_json::Value =
+                serde_json::from_str(&body_string(response).await).unwrap();
+            assert_eq!(body["reasonCode"], "OC_LEGACY_DISABLED");
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn session_mode_switch_opencode_native_only_rejects_before_screen_read() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let empty = screen_lines(&[
+            "  ╭─────────────────────────────╮",
+            "  │                             │",
+            "  ╰─────────────────────────────╯",
+            "  Build   DeepSeek V4.1 Flash Ollama Cloud ·high",
+        ]);
+        let draft = screen_lines(&[
+            "  ╭─────────────────────────────╮",
+            "  │ 草稿内容                    │",
+            "  ╰─────────────────────────────╯",
+            "  Build   DeepSeek V4.1 Flash Ollama Cloud ·high",
+        ]);
+        assert!(crate::remote::api::macos_mode_screen_safe(
+            "opencode", &empty
+        ));
+        assert!(!crate::remote::api::macos_mode_screen_safe(
+            "opencode", &draft
+        ));
+        let reads = Arc::new(AtomicUsize::new(0));
+        let probe_reads = reads.clone();
+        let probe = std::sync::Arc::new(move |_: &str, _: u32| {
+            if probe_reads.fetch_add(1, Ordering::SeqCst) == 0 {
+                Some(empty.clone())
+            } else {
+                Some(draft.clone())
+            }
+        });
+        let fake = FakeInjector::ok();
+        let (state, sid) = mode_state_with_screen(
+            fake.clone(),
+            "sess_macos_opencode_composer_lock",
+            crate::session::AgentType::OpenCode,
+            93,
+            crate::session::SessionStatus::Idle,
+            std::sync::Arc::new(|_, _| None),
+            probe,
+        );
+        persist_named_device(&state, "mm", "测试设备");
+        let response = router(state)
+            .oneshot(req(
+                "POST",
+                "/m/api/v1/session-mode/switch",
+                Some("mam_device=mm"),
+                Some(&format!(r#"{{"sessionId":"{sid}","target":"plan"}}"#)),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(reads.load(Ordering::SeqCst), 0, "NativeOnly 在读屏前拦截");
+        assert_eq!(response.status(), 409);
+        let body: serde_json::Value = serde_json::from_str(&body_string(response).await).unwrap();
+        assert_eq!(body["reasonCode"], "OC_LEGACY_DISABLED");
+        assert!(fake.recorded_keys().is_empty(), "草稿在场不得发送按键");
+        assert!(fake.recorded().is_empty(), "草稿在场不得发送文本");
+    }
+
     // ===== D20：模式回读的**动态轮询**（宪法 §5.(c) 第 8 条 / 计划 §2.9）=====
     //
     // 本组用例把**端点侧**的回读路径（含缝接线与回执合成）钉在门禁里：内核的轮询语义
@@ -20680,11 +31933,34 @@ mod tests {
     #[tokio::test]
     async fn session_mode_switch_readback_polls_until_target_mode_appears() {
         let fake = FakeInjector::ok();
-        let stale = screen_lines(&["  ⏸ manual mode on · ? for shortuts ·←for agents"]);
-        let fresh = screen_lines(&["  ⏵⏵ accept edits on (shift+tab to cycle) · ← for agents"]);
+        let stale = screen_lines(&[
+            "────────────────────────",
+            ">",
+            "  ⏸ manual mode on · ? for shortuts ·←for agents",
+        ]);
+        let fresh = screen_lines(&[
+            "────────────────────────",
+            ">",
+            "  ⏵⏵ accept edits on (shift+tab to cycle) · ← for agents",
+        ]);
         // 屏序列：① 切档前的 before（注入前的单次快照，D20(c) 例外）读到默认档；
         // ② 投递后第一拍仍是旧档（重绘未及——观察① 的形态）；③ 第二拍拍到目标档
-        let probe = scripted_screen_probe(vec![Some(stale.clone()), Some(stale), Some(fresh)]);
+        let probe = scripted_screen_probe(if cfg!(target_os = "macos") {
+            vec![
+                Some(stale.clone()),
+                Some(stale.clone()),
+                Some(stale),
+                Some(fresh),
+            ]
+        } else {
+            vec![
+                Some(stale.clone()),
+                Some(stale.clone()),
+                Some(stale.clone()),
+                Some(stale),
+                Some(fresh),
+            ]
+        });
         let (state, sid) = mode_state_with_screen(
             fake.clone(),
             "sess_d20_readback_poll",
@@ -20701,7 +31977,9 @@ mod tests {
                 "POST",
                 "/m/api/v1/session-mode/switch",
                 Some("mam_device=mm"),
-                Some(&format!(r#"{{"sessionId":"{sid}","target":"plan"}}"#)),
+                Some(&format!(
+                    r#"{{"sessionId":"{sid}","target":"acceptEdits","expectedCurrent":"default"}}"#
+                )),
             ))
             .await
             .unwrap();
@@ -20725,10 +32003,15 @@ mod tests {
     ///
     /// 还原动作（变异②）：把 `mode_verify_receipt` 的 `Mismatch` / `Unverifiable` 两支
     /// 合并成同一句 hint → 本测试的 `assert_ne!` 与两处关键词断言先红。
+    #[cfg(not(target_os = "macos"))] // Windows 注入/回读槽序；macOS 对应能力见 macOS 专项用例
     #[tokio::test]
     async fn session_mode_switch_readback_window_end_keeps_three_states_distinct() {
         let fake = FakeInjector::ok();
-        let stale = screen_lines(&["  ⏸ manual mode on · ? for shortuts ·←for agents"]);
+        let stale = screen_lines(&[
+            "────────────────────────",
+            ">",
+            "  ⏸ manual mode on · ? for shortuts ·←for agents",
+        ]);
 
         // ① 窗内一直是旧档 → 「不符」：必须报出预期/实际两边（预期 = 环序推算的 AcceptEdits）
         let probe = scripted_screen_probe(vec![Some(stale.clone())]); // 用尽后重复 = 屏不变
@@ -20747,7 +32030,9 @@ mod tests {
                 "POST",
                 "/m/api/v1/session-mode/switch",
                 Some("mam_device=mm"),
-                Some(&format!(r#"{{"sessionId":"{sid}","target":"plan"}}"#)),
+                Some(&format!(
+                    r#"{{"sessionId":"{sid}","target":"acceptEdits","expectedCurrent":"default"}}"#
+                )),
             ))
             .await
             .unwrap();
@@ -20763,8 +32048,14 @@ mod tests {
             "窗尽时的 current = 最后一拍读到的档（不是 null）：{v}"
         );
 
-        // ② 窗内始终读不到屏 → 「未及确认」：另一句话，且 current 必须是 null
-        let probe = scripted_screen_probe(vec![None]);
+        // ② 投递后的回读窗始终读不到屏 → 「未及确认」：另一句话，且 current 必须是
+        // null。macOS 的投递前守卫需要先读到安全输入屏，故先给一拍 stale 再断开。
+        let probe = scripted_screen_probe(vec![
+            Some(stale.clone()),
+            Some(stale.clone()),
+            Some(stale.clone()),
+            None,
+        ]);
         let (state2, sid2) = mode_state_with_screen(
             fake.clone(),
             "sess_d20_unverifiable",
@@ -20780,7 +32071,9 @@ mod tests {
                 "POST",
                 "/m/api/v1/session-mode/switch",
                 Some("mam_device=mm"),
-                Some(&format!(r#"{{"sessionId":"{sid2}","target":"plan"}}"#)),
+                Some(&format!(
+                    r#"{{"sessionId":"{sid2}","target":"acceptEdits","expectedCurrent":"default"}}"#
+                )),
             ))
             .await
             .unwrap();
@@ -20813,8 +32106,16 @@ mod tests {
     #[tokio::test]
     async fn session_mode_switch_readback_stops_at_first_hit_within_window() {
         let fake = FakeInjector::ok();
-        let stale = screen_lines(&["  ⏸ manual mode on · ? for shortuts ·←for agents"]);
-        let fresh = screen_lines(&["  ⏵⏵ accept edits on (shift+tab to cycle) · ← for agents"]);
+        let stale = screen_lines(&[
+            "────────────────────────",
+            ">",
+            "  ⏸ manual mode on · ? for shortuts ·←for agents",
+        ]);
+        let fresh = screen_lines(&[
+            "────────────────────────",
+            ">",
+            "  ⏵⏵ accept edits on (shift+tab to cycle) · ← for agents",
+        ]);
         let reads = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let reads_for_probe = reads.clone();
         let pos = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
@@ -20824,7 +32125,7 @@ mod tests {
                 let i = pos.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 // 0 = before 快照（旧档）；1 = 回读首拍（仍是旧档，重绘未及）；
                 // 2 起 = 目标档（命中 → 停止轮询，不再读）
-                if i <= 1 {
+                if i <= 2 {
                     Some(stale.clone())
                 } else {
                     Some(fresh.clone())
@@ -20845,7 +32146,9 @@ mod tests {
                 "POST",
                 "/m/api/v1/session-mode/switch",
                 Some("mam_device=mm"),
-                Some(&format!(r#"{{"sessionId":"{sid}","target":"plan"}}"#)),
+                Some(&format!(
+                    r#"{{"sessionId":"{sid}","target":"acceptEdits","expectedCurrent":"default"}}"#
+                )),
             ))
             .await
             .unwrap();
@@ -20853,8 +32156,8 @@ mod tests {
         assert_eq!(v["verified"], true, "{v}");
         assert_eq!(
             reads.load(std::sync::atomic::Ordering::SeqCst),
-            3,
-            "① before 快照 + ② 回读两拍（第二拍命中即停）——窗共 15 拍，不许睡满"
+            4,
+            "before 快照、macOS 对话框守卫及回读两拍（第二拍命中即停）"
         );
     }
 
@@ -20870,6 +32173,7 @@ mod tests {
     /// = **1**（before 快照；投递未成功 → 回读段不启动）。
     ///
     /// 还原动作：把 kimi 第一段改回纯文本（不带回车）→ 本测试先红（keys 变空）。
+    #[cfg(not(target_os = "macos"))] // Windows 注入/回读槽序；macOS 对应能力见 macOS 专项用例
     #[tokio::test]
     async fn session_mode_switch_kimi_permission_bypass_is_menu_two_stage_not_blind_confirm() {
         let fake = FakeInjector::ok();
@@ -20878,8 +32182,14 @@ mod tests {
         let probe: std::sync::Arc<crate::remote::server::ScreenProbeFn> =
             std::sync::Arc::new(move |_sid: &str, _pid: u32| {
                 reads_for_probe.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                // 屏读可用，但该组没有任何东西构成回读判据
-                Some(screen_lines(&[" GLM-5.3-Flash thinking: high  C:\\proj"]))
+                // 屏读可用：安全空输入框（macOS 投递前守卫要求），但没有权限菜单
+                Some(screen_lines(&[
+                    " ╭────────────────────────────────────────────────────╮",
+                    " │ >                                                  │",
+                    " ╰────────────────────────────────────────────────────╯",
+                    " GLM-5.3-Flash thinking: high  C:\\proj",
+                    " context: 3%",
+                ]))
             });
         let (state, sid) = mode_state_with_screen(
             fake.clone(),
@@ -20915,7 +32225,7 @@ mod tests {
             .into_iter()
             .map(|(_, k, _)| k)
             .collect();
-        assert_eq!(keys, vec!["enter".to_string()], "只有命令提交回车①：{v}");
+        assert!(keys.is_empty(), "文本已含回车，不得另发确认键：{v}");
         assert_eq!(
             v["status"].as_str(),
             Some("failed"),
@@ -20930,8 +32240,663 @@ mod tests {
         );
         assert_eq!(
             reads.load(std::sync::atomic::Ordering::SeqCst),
+            if cfg!(target_os = "macos") { 2 } else { 1 },
+            "before 快照与 macOS 对话框守卫；投递未成功则回读段不启动：{v}"
+        );
+    }
+
+    // ===== Important 7：Claude/OpenCode 的基线 + 回读必须在同一投递锁内 =====
+    //
+    // 屏读缝按「调用序」出帧（lookup 前读 → 持锁重读 → 回读拍）。为避免与共享
+    // `sess_a` 的并行假红，这里的三帧全部封在用例自己的 Arc 里，会话 id 唯一。
+
+    /// 持锁重读的期望：lookup 阶段读到 AcceptEdits（过期基线），但持锁后重读到
+    /// Default → 预期档必须按 **locked re-read** 算 = AcceptEdits（环序下一档），
+    /// 而不是按过期基线算成 Plan。回读屏给出 AcceptEdits → verified=true。
+    #[tokio::test]
+    async fn session_mode_switch_claude_baseline_reread_under_lock() {
+        let accept = screen_lines(&[
+            "────────────────────────",
+            ">",
+            "  ⏵⏵ accept edits on (shift+tab to cycle) · ← for agents",
+        ]);
+        let manual = screen_lines(&[
+            "────────────────────────",
+            ">",
+            "  ⏸ manual mode on · ? for shortuts ·←for agents",
+        ]);
+        // 读序：lookup before / 对话框探测（macOS）/ 持锁重读 / 锁内回读。
+        // 前两帧都给过期基线 AcceptEdits，只有持锁重读给真实 Default。
+        let mut frames: Vec<Option<Vec<String>>> = vec![Some(accept.clone())];
+        if cfg!(target_os = "macos") {
+            frames.push(Some(accept.clone())); // 投递前的 macOS 安全输入区守卫
+        }
+        frames.push(Some(manual)); // 持锁重读（权威 before）
+        frames.push(Some(accept)); // 回读命中（预期 = AcceptEdits）
+        let probe = scripted_screen_probe(frames);
+        let fake = FakeInjector::ok();
+        let (state, sid) = mode_state_with_screen(
+            fake.clone(),
+            "sess_i7_baseline_reread",
+            crate::session::AgentType::Claude,
+            1971,
+            crate::session::SessionStatus::Idle,
+            std::sync::Arc::new(|_, _| None),
+            probe,
+        );
+        persist_named_device(&state, "mm", "测试设备");
+        let r = router(state)
+            .oneshot(req(
+                "POST",
+                "/m/api/v1/session-mode/switch",
+                Some("mam_device=mm"),
+                Some(&format!(
+                    r#"{{"sessionId":"{sid}","target":"acceptEdits","expectedCurrent":"default"}}"#
+                )),
+            ))
+            .await
+            .unwrap();
+        let body = body_string(r).await;
+        let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(
+            fake.recorded_keys(),
+            vec![(1971u32, "shift+tab".to_string())]
+        );
+        assert_eq!(v["verified"], true, "locked 重读基线应命中：{body}");
+        assert_eq!(v["current"], "acceptEdits", "expected=AcceptEdits：{body}");
+    }
+
+    /// 并发串台防护（真并发 + 变异敏感）：两个切档请求共用同一个 session id
+    /// （INFLIGHT 按裸 id 占位，生产并发的同一会话也是同 id），各自独立 state /
+    /// pid，共用一条**按 pid 分流、可被 A 的回读闸住**的屏读缝。
+    ///
+    /// A(pid=1972) 的落点 = AcceptEdits，B(pid=1973) 的落点 = Plan。A 发键后，
+    /// 屏幕帧翻到 AcceptEdits；A 的**回读首拍**在缝上打闸，等 B 注入完成才放行：
+    /// - 修复后（回读在锁内）：闸住时 A 仍持 INFLIGHT → B 抢锁失败（busy，零注入）
+    ///   → 闸超时放行 → A 只看到自己的 AcceptEdits；
+    /// - 旧实现（回读在锁外）：闸住时 A 已释放 INFLIGHT → B 注入并把 A 的屏帧也
+    ///   翻成 Plan → A 回读串台，回执 current=plan → 本测试红。
+    #[tokio::test]
+    async fn session_mode_switch_claude_readback_not_cross_talked() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::{Arc, Mutex};
+
+        let manual = screen_lines(&[
+            "────────────────────────",
+            ">",
+            "  ⏸ manual mode on · ? for shortuts ·←for agents",
+        ]);
+        let accept = screen_lines(&[
+            "────────────────────────",
+            ">",
+            "  ⏵⏵ accept edits on (shift+tab to cycle) · ← for agents",
+        ]);
+        let plan = screen_lines(&[
+            "────────────────────────",
+            ">",
+            "  ⏸ plan mode on (shift+tab to cycle) ·  for agents",
+        ]);
+        let screen: Arc<Mutex<std::collections::HashMap<u32, Vec<String>>>> =
+            Arc::new(Mutex::new(std::collections::HashMap::from([
+                (1972u32, manual.clone()),
+                (1973u32, manual.clone()),
+            ])));
+        let a_sent = Arc::new(AtomicBool::new(false));
+        let a_waiting = Arc::new(AtomicBool::new(false));
+        let b_injected = Arc::new(AtomicBool::new(false));
+        // 双向同步的核心信号：B 的取锁**确实被 A 持锁拒绝**（acquired=false），
+        // A 的回读闸等这个真实事件，而不是盲等超时。
+        let b_busy = Arc::new(AtomicBool::new(false));
+
+        let probe_screen = screen.clone();
+        let probe_a_sent = a_sent.clone();
+        let probe_a_waiting = a_waiting.clone();
+        let probe_b_busy = b_busy.clone();
+        let probe: Arc<crate::remote::server::ScreenProbeFn> = Arc::new(move |_sid, pid| {
+            if pid == 1972
+                && probe_a_sent.load(Ordering::SeqCst)
+                && !probe_b_busy.load(Ordering::SeqCst)
+            {
+                probe_a_waiting.store(true, Ordering::SeqCst);
+                let start = std::time::Instant::now();
+                while !probe_b_busy.load(Ordering::SeqCst)
+                    && start.elapsed() < std::time::Duration::from_millis(2000)
+                {
+                    std::thread::sleep(std::time::Duration::from_millis(2));
+                }
+            }
+            probe_screen.lock().unwrap().get(&pid).cloned()
+        });
+
+        struct CrossTalkInjector {
+            pid: u32,
+            a_sent: Arc<AtomicBool>,
+            b_injected: Arc<AtomicBool>,
+            screen: Arc<Mutex<std::collections::HashMap<u32, Vec<String>>>>,
+            after: Vec<String>,
+            cross_talk: bool,
+            keys: Arc<Mutex<Vec<String>>>,
+        }
+        impl CrossTalkInjector {
+            fn recorded_keys(&self) -> Vec<String> {
+                self.keys.lock().unwrap().clone()
+            }
+        }
+        impl crate::inject::engine::Injector for CrossTalkInjector {
+            fn name(&self) -> &'static str {
+                "cross-talk-fake"
+            }
+            fn locate_and_inject(&self, _pid: u32, _text: &str) -> Result<(), String> {
+                Ok(())
+            }
+            #[cfg(not(target_os = "macos"))]
+            fn locate_and_send_key_verified_read_release(
+                &self,
+                pid: u32,
+                key: &str,
+                spec: &crate::inject::families::FamilySpec,
+                _deadline: Option<std::time::Instant>,
+                verify: &dyn Fn(&[String]) -> Result<(), String>,
+                pre_write: &dyn Fn() -> Result<(), String>,
+            ) -> Result<Option<u32>, String> {
+                let frame = self
+                    .screen
+                    .lock()
+                    .unwrap()
+                    .get(&pid)
+                    .cloned()
+                    .ok_or("missing fixture")?;
+                verify(&frame)?;
+                pre_write()?;
+                self.locate_and_send_key_spec_release(pid, key, spec)
+            }
+
+            fn locate_and_send_key_inner(&self, pid: u32, key: &str) -> Result<(), String> {
+                if key != "shift+tab" {
+                    return Err(format!("unexpected key: {key}"));
+                }
+                self.keys.lock().unwrap().push(key.to_string());
+                let mut guard = self.screen.lock().unwrap();
+                guard.insert(pid, self.after.clone());
+                if self.pid == 1972 {
+                    self.a_sent.store(true, Ordering::SeqCst);
+                } else if self.cross_talk && self.a_sent.load(Ordering::SeqCst) {
+                    // B 把 A 的屏帧也翻成自己的落点（并发切档串台的实机形态）。
+                    guard.insert(1972, self.after.clone());
+                    self.b_injected.store(true, Ordering::SeqCst);
+                }
+                Ok(())
+            }
+        }
+
+        let (state_a, sid_a) = mode_state_with_screen(
+            Arc::new(CrossTalkInjector {
+                pid: 1972,
+                a_sent: a_sent.clone(),
+                b_injected: b_injected.clone(),
+                screen: screen.clone(),
+                after: accept.clone(),
+                cross_talk: false,
+                keys: Arc::new(Mutex::new(Vec::new())),
+            }),
+            "sess_i7_cross_talk_a",
+            crate::session::AgentType::Claude,
+            1972,
+            crate::session::SessionStatus::Idle,
+            Arc::new(|_, _| None),
+            probe.clone(),
+        );
+        let injector_b = Arc::new(CrossTalkInjector {
+            pid: 1973,
+            a_sent: a_sent.clone(),
+            b_injected: b_injected.clone(),
+            screen: screen.clone(),
+            after: plan.clone(),
+            cross_talk: true,
+            keys: Arc::new(Mutex::new(Vec::new())),
+        });
+        let (state_b, sid_b) = mode_state_with_screen(
+            injector_b.clone(),
+            "sess_i7_cross_talk_a",
+            crate::session::AgentType::Claude,
+            1973,
+            crate::session::SessionStatus::Idle,
+            Arc::new(|_, _| None),
+            probe,
+        );
+        assert_eq!(sid_a, sid_b, "两条请求必须命中同一 INFLIGHT 键");
+        persist_named_device(&state_a, "mm", "测试设备");
+        persist_named_device(&state_b, "mm", "测试设备");
+
+        let app_a = router(state_a.clone());
+        let app_b = router(state_b.clone());
+        let req_body = |sid: &str, pid: u32| {
+            req(
+                "POST",
+                "/m/api/v1/session-mode/switch",
+                Some("mam_device=mm"),
+                Some(&format!(
+                    r#"{{"sessionId":"{sid}","agentType":"claude","expectedPid":{pid},"target":"acceptEdits","expectedCurrent":"default"}}"#
+                )),
+            )
+        };
+        // 安装 INFLIGHT 观察器：捕获 B 的取锁是否真的被 A 拒绝（acquired=false）。
+        let observer_busy = b_busy.clone();
+        crate::inject::queue::observe_inflight_attempts(Some(
+            move |sid: String, acquired: bool| {
+                if sid == "sess_i7_cross_talk_a" && !acquired {
+                    observer_busy.store(true, Ordering::SeqCst);
+                }
+            },
+        ));
+        let task_a = tokio::spawn(async move {
+            let r = app_a.oneshot(req_body(&sid_a, 1972)).await.unwrap();
+            body_string(r).await
+        });
+        let task_b = tokio::spawn(async move {
+            let start = std::time::Instant::now();
+            while !a_waiting.load(Ordering::SeqCst)
+                && start.elapsed() < std::time::Duration::from_millis(2000)
+            {
+                tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+            }
+            assert!(
+                a_waiting.load(Ordering::SeqCst),
+                "B 必须在 A 的回读窗口内发请求，否则串台时序不成立"
+            );
+            let r = app_b.oneshot(req_body(&sid_b, 1973)).await.unwrap();
+            body_string(r).await
+        });
+        let body_a = task_a.await.unwrap();
+        let body_b = task_b.await.unwrap_or_default();
+        crate::inject::queue::observe_inflight_attempts(None::<fn(String, bool)>);
+        let v_a: serde_json::Value = serde_json::from_str(&body_a).unwrap();
+        assert_eq!(v_a["verified"], true, "A 自己的落点应命中：{body_a}");
+        assert_eq!(
+            v_a["current"], "acceptEdits",
+            "A 的回执不得串到 B 的 plan：{body_a}"
+        );
+        assert!(
+            b_busy.load(Ordering::SeqCst),
+            "B 必须确实在 A 回读期间被 INFLIGHT 拒绝（双向同步）"
+        );
+        let v_b: serde_json::Value = serde_json::from_str(&body_b).unwrap();
+        assert_eq!(v_b["status"], "failed", "B 必须 busy 让位：{body_b}");
+        assert_eq!(
+            v_b["error"]
+                .as_str()
+                .and_then(|s| s.strip_prefix("RAPI_DELIVERY_BUSY:")),
+            Some(" 投递进行中，请稍后重试"),
+            "B 必须是精确的 RAPI_DELIVERY_BUSY（不是泛化 failed）：{body_b}"
+        );
+        assert!(
+            injector_b.recorded_keys().is_empty(),
+            "B busy 必须零发键：{:?}",
+            injector_b.recorded_keys()
+        );
+        let audits_b = state_b
+            .store
+            .with(|c| crate::database::dao::write_audit::recent_conn(c, 10));
+        assert!(audits_b.is_empty(), "B busy 必须零审计：{audits_b:?}");
+    }
+
+    /// 第八轮复审 Important 1：`merge_release_fault_hint` 必须保留既有 hint 并
+    /// 追加复位故障（不改变 status；status 由调用点保持 key_sent）。
+    #[test]
+    fn merge_release_fault_hint_keeps_hint_and_appends_fault() {
+        let merged = crate::remote::api::merge_release_fault_hint(
+            serde_json::Value::Null,
+            Some(0x1234),
+            true,
+        );
+        let s = merged.as_str().expect("应为字符串 hint");
+        assert!(s.contains("INJECT_ATTACH_RELEASE_FAILED"), "{s}");
+        assert!(s.contains("0x00001234"), "{s}");
+
+        let merged = crate::remote::api::merge_release_fault_hint(
+            serde_json::json!("已有提示"),
+            Some(0x1234),
+            false,
+        );
+        let s = merged.as_str().expect("应为字符串 hint");
+        assert!(s.starts_with("已有提示；"), "既有 hint 必须保留：{s}");
+        assert!(s.contains("INJECT_ATTACH_RELEASE_FAILED"), "{s}");
+
+        // 无复位故障 → 原 hint 原样返回。
+        let hint = serde_json::json!("原样");
+        assert_eq!(
+            crate::remote::api::merge_release_fault_hint(hint.clone(), None, true),
+            hint
+        );
+    }
+
+    /// scoped review Important 3（macOS 端点夹具）：在每一处屏读（lookup 前读、
+    /// 投递前安全守卫、锁内回读）用 `record_synthetic` 登记同一个 synthetic
+    /// 目标；同绑定回读必须命中。
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn macos_mode_switch_synthetic_binding_same_target_verified() {
+        use crate::inject::macos_console::{MacTerminalHost, ScreenReadTarget, TargetIdentity};
+        const PID: u32 = 1981;
+        let target = || ScreenReadTarget {
+            identity: TargetIdentity {
+                tty: "/dev/ttys981".into(),
+                start: "Fri Dec  5 09:57:06 2026".into(),
+                foreground: true,
+            },
+            host: MacTerminalHost::TerminalApp {
+                tty: "/dev/ttys981".into(),
+            },
+        };
+        let manual = screen_lines(&[
+            "────────────────────────",
+            ">",
+            "  ⏸ manual mode on · ? for shortuts ·←for agents",
+        ]);
+        let accept = screen_lines(&[
+            "────────────────────────",
+            ">",
+            "  ⏵⏵ accept edits on (shift+tab to cycle) · ← for agents",
+        ]);
+        let reads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let probe_reads = reads.clone();
+        let probe: Arc<ScreenProbeFn> = Arc::new(move |_sid, pid| {
+            assert_eq!(pid, PID);
+            let i = probe_reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            // lookup/对话框探测在 scope 外（登记返回 false），持锁闭包内才登记；
+            // 同绑定登记必须成功，否则说明 ScopedScreenTarget 未生效。
+            let registered = ScreenReadTarget::record_synthetic(pid, target());
+            if i >= 2 {
+                assert!(registered, "持锁基线/回读必须在同一 synthetic 绑定域");
+            }
+            // 前三拍基线 Default；回读拍目标档 AcceptEdits。
+            Some(if i >= 3 {
+                accept.clone()
+            } else {
+                manual.clone()
+            })
+        });
+        // 第三轮复审 Important 3：用 IdentityTestInjector 捕获实际发键的绑定目标。
+        let injector = Arc::new(IdentityTestInjector::default());
+        let (state, sid) = mode_state_with_screen(
+            injector.clone(),
+            "sess_i7_macos_synthetic_ok",
+            crate::session::AgentType::Claude,
+            PID,
+            crate::session::SessionStatus::Idle,
+            Arc::new(|_, _| None),
+            probe,
+        );
+        persist_named_device(&state, "mm", "测试设备");
+        let r = router(state)
+            .oneshot(req(
+                "POST",
+                "/m/api/v1/session-mode/switch",
+                Some("mam_device=mm"),
+                Some(&format!(r#"{{"sessionId":"{sid}","target":"plan"}}"#)),
+            ))
+            .await
+            .unwrap();
+        let body = body_string(r).await;
+        let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(v["verified"], true, "同 synthetic 绑定回读必须命中：{body}");
+        assert_eq!(v["current"], "acceptEdits", "{body}");
+        assert!(
+            reads.load(std::sync::atomic::Ordering::SeqCst) >= 4,
+            "基线 / 守卫 / 重读 / 回读都发生在同一 synthetic 绑定域"
+        );
+        // 唯一一次发键必须携带与基线完全相同的 synthetic 目标。
+        let writes = injector.writes.lock().unwrap();
+        let keys: Vec<_> = writes
+            .iter()
+            .filter(|(_, v, _)| v == "key:shift+tab")
+            .collect();
+        assert_eq!(keys.len(), 1, "只允许一次发键：{writes:?}");
+        assert_eq!(
+            keys[0].2.as_ref(),
+            Some(&target()),
+            "发键绑定必须与基线相同：{writes:?}"
+        );
+    }
+
+    /// 第四轮复审 Important 3（端点①投递前漂移）：先让持锁读登记**原绑定**，
+    /// 随后在发键前**实际提交一个不同 synthetic 身份**（`record_synthetic`
+    /// 返回 false 并把绑定置 invalid），断言零发键、零审计。
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn macos_mode_switch_registered_binding_drift_before_delivery_zero_keys_and_audit() {
+        use crate::inject::macos_console::{MacTerminalHost, ScreenReadTarget, TargetIdentity};
+        const PID: u32 = 1982;
+        let target = |start: &'static str| ScreenReadTarget {
+            identity: TargetIdentity {
+                tty: "/dev/ttys982".into(),
+                start: start.into(),
+                foreground: true,
+            },
+            host: MacTerminalHost::TerminalApp {
+                tty: "/dev/ttys982".into(),
+            },
+        };
+        let baseline_start = "Fri Dec  5 09:57:06 2026";
+        let manual = screen_lines(&[
+            "────────────────────────",
+            ">",
+            "  ⏸ manual mode on · ? for shortuts ·←for agents",
+        ]);
+        let reads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let probe_reads = reads.clone();
+        let probe: Arc<ScreenProbeFn> = Arc::new(move |_sid, pid| {
+            let i = probe_reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if i == 2 {
+                // 持锁守卫拍（i=0 lookup、i=1 投递前对话框门在 scope 外）：
+                // 先登记原绑定，再在同一拍实际提交不同身份 → 绑定作废，发键前零投递。
+                assert!(
+                    ScreenReadTarget::record_synthetic(pid, target(baseline_start)),
+                    "原绑定必须先登记成功才能制造投递前漂移"
+                );
+                assert!(
+                    !ScreenReadTarget::record_synthetic(pid, target("Sat Dec  6 10:00:00 2026"),),
+                    "不同 synthetic 身份必须被拒绝"
+                );
+                assert!(
+                    ScreenReadTarget::current(pid).is_none(),
+                    "提交漂移后绑定必须已失效"
+                );
+            }
+            Some(manual.clone())
+        });
+        let injector = Arc::new(IdentityTestInjector::default());
+        let (state, sid) = mode_state_with_screen(
+            injector.clone(),
+            "sess_i7_macos_binding_drift_before_delivery",
+            crate::session::AgentType::Claude,
+            PID,
+            crate::session::SessionStatus::Idle,
+            Arc::new(|_, _| None),
+            probe,
+        );
+        persist_named_device(&state, "mm", "测试设备");
+        let r = router(state.clone())
+            .oneshot(req(
+                "POST",
+                "/m/api/v1/session-mode/switch",
+                Some("mam_device=mm"),
+                Some(&format!(r#"{{"sessionId":"{sid}","target":"plan"}}"#)),
+            ))
+            .await
+            .unwrap();
+        let body = body_string(r).await;
+        let writes = injector.writes.lock().unwrap();
+        assert!(writes.is_empty(), "投递前绑定已漂移必须零发键：{writes:?}");
+        drop(writes);
+        let audits = state
+            .store
+            .with(|c| crate::database::dao::write_audit::recent_conn(c, 10));
+        assert!(audits.is_empty(), "投递前绑定已漂移必须零审计：{audits:?}");
+        assert!(
+            body.contains("INJECT_TARGET_DRIFT"),
+            "应如实回报目标漂移而零投递：{body}"
+        );
+    }
+
+    /// 第四轮复审 Important 3（端点②投递后漂移）：发键成功后，在回读拍
+    /// **实际提交不同 synthetic 身份**并让该拍屏读返回 None（模拟真实链绑定
+    /// 失效后不采信该帧），断言漂移帧不成为 `current`、不触发额外投递。
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn macos_mode_switch_registered_binding_drift_after_delivery_frame_not_accepted() {
+        use crate::inject::macos_console::{MacTerminalHost, ScreenReadTarget, TargetIdentity};
+        const PID: u32 = 1983;
+        let target = |start: &'static str| ScreenReadTarget {
+            identity: TargetIdentity {
+                tty: "/dev/ttys983".into(),
+                start: start.into(),
+                foreground: true,
+            },
+            host: MacTerminalHost::TerminalApp {
+                tty: "/dev/ttys983".into(),
+            },
+        };
+        let baseline_start = "Fri Dec  5 09:57:06 2026";
+        let manual = screen_lines(&[
+            "────────────────────────",
+            ">",
+            "  ⏸ manual mode on · ? for shortuts ·←for agents",
+        ]);
+        let accept = screen_lines(&[
+            "────────────────────────",
+            ">",
+            "  ⏵⏵ accept edits on (shift+tab to cycle) · ← for agents",
+        ]);
+        let reads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let probe_reads = reads.clone();
+        let probe: Arc<ScreenProbeFn> = Arc::new(move |_sid, pid| {
+            let i = probe_reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if i >= 3 {
+                // 回读首拍：实际提交不同身份，绑定失效 → 该帧不采信。
+                assert!(
+                    !ScreenReadTarget::record_synthetic(pid, target("Sat Dec  6 10:00:00 2026"),),
+                    "回读拍提交的漂移身份必须被拒绝"
+                );
+                return None;
+            }
+            if i == 2 {
+                // 持锁守卫拍：登记原绑定（i=0 lookup / i=1 投递前门在 scope 外）。
+                assert!(
+                    ScreenReadTarget::record_synthetic(pid, target(baseline_start)),
+                    "发键前必须登记同一原绑定"
+                );
+            }
+            Some(if i == 2 {
+                accept.clone()
+            } else {
+                manual.clone()
+            })
+        });
+        let injector = Arc::new(IdentityTestInjector::default());
+        let (state, sid) = mode_state_with_screen(
+            injector.clone(),
+            "sess_i7_macos_binding_drift_after_delivery",
+            crate::session::AgentType::Claude,
+            PID,
+            crate::session::SessionStatus::Idle,
+            Arc::new(|_, _| None),
+            probe,
+        );
+        persist_named_device(&state, "mm", "测试设备");
+        let r = router(state.clone())
+            .oneshot(req(
+                "POST",
+                "/m/api/v1/session-mode/switch",
+                Some("mam_device=mm"),
+                Some(&format!(r#"{{"sessionId":"{sid}","target":"plan"}}"#)),
+            ))
+            .await
+            .unwrap();
+        let body = body_string(r).await;
+        let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(v["status"], "key_sent", "已投递事实不变：{body}");
+        assert_eq!(v["verified"], false, "漂移帧不得确认：{body}");
+        assert!(v["current"].is_null(), "漂移帧不得成为 current：{body}");
+        let writes = injector.writes.lock().unwrap();
+        assert_eq!(
+            writes.len(),
             1,
-            "before 快照 1 次；投递未成功 → 回读段不启动（旧 Text 路径的 2 次不再适用）：{v}"
+            "只有一次发键，漂移帧不触发额外投递：{writes:?}"
+        );
+        assert_eq!(
+            writes[0].2.as_ref(),
+            Some(&target(baseline_start)),
+            "唯一一次发键必须携带原绑定目标：{writes:?}"
+        );
+    }
+
+    /// scoped review 测试缺口：投递后回读 panic → 单发键、未核验回执、审计照写。
+    #[tokio::test]
+    async fn session_mode_switch_readback_panic_keeps_delivery_receipt_and_audit() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        const PID: u32 = 1983;
+        let manual = screen_lines(&[
+            "────────────────────────",
+            ">",
+            "  ⏸ manual mode on · ? for shortuts ·←for agents",
+        ]);
+        let reads = Arc::new(AtomicUsize::new(0));
+        let probe_reads = reads.clone();
+        let probe: Arc<ScreenProbeFn> = Arc::new(move |_sid, _pid| {
+            let i = probe_reads.fetch_add(1, Ordering::SeqCst);
+            if i >= 3 {
+                panic!("scripted screen read panic after delivery");
+            }
+            Some(manual.clone())
+        });
+        let fake = FakeInjector::ok();
+        let (state, sid) = mode_state_with_screen(
+            fake.clone(),
+            "sess_i7_readback_panic",
+            crate::session::AgentType::Claude,
+            PID,
+            crate::session::SessionStatus::Idle,
+            Arc::new(|_, _| None),
+            probe,
+        );
+        persist_named_device(&state, "mm", "测试设备");
+        let r = router(state.clone())
+            .oneshot(req(
+                "POST",
+                "/m/api/v1/session-mode/switch",
+                Some("mam_device=mm"),
+                Some(&format!(
+                    r#"{{"sessionId":"{sid}","target":"acceptEdits","expectedCurrent":"default"}}"#
+                )),
+            ))
+            .await
+            .unwrap();
+        let body = body_string(r).await;
+        let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(
+            v["status"], "key_sent",
+            "已投递回执不得被回读 panic 吞掉：{body}"
+        );
+        assert_eq!(v["verified"], false, "未核验如实回执：{body}");
+        assert!(
+            v["hint"]
+                .as_str()
+                .is_some_and(|s| s.contains("请人工核对终端")),
+            "未核验提示必须存在：{body}"
+        );
+        assert_eq!(
+            fake.recorded_keys(),
+            vec![(PID, "shift+tab".to_string())],
+            "只发一次键"
+        );
+        let audits = state
+            .store
+            .with(|c| crate::database::dao::write_audit::recent_conn(c, 10));
+        assert_eq!(
+            audits.len(),
+            1,
+            "已投递必须留一条审计（不被回读 panic 跳过）：{audits:?}"
         );
     }
 
@@ -20955,6 +32920,34 @@ mod tests {
         sessions: Vec<crate::session::Session>,
         archive: Vec<crate::database::SessionArchiveRow>,
     ) -> Arc<RemoteState> {
+        create_state_with_spawner(
+            hub,
+            injector,
+            screens,
+            host,
+            sessions,
+            archive,
+            std::sync::Arc::new(|_: &crate::inject::resume::SpawnSpec| Ok(())),
+        )
+    }
+
+    /// 可注入起窗缝的 state 构造（C-7 基线回归用）：其余字段与 [`create_state`]
+    /// 完全同形——「零起窗」断言需要观察真实生产管线的 spawn 调用次数。
+    fn create_state_with_spawner(
+        hub: std::sync::Arc<CreateTaskHub>,
+        injector: std::sync::Arc<dyn crate::inject::engine::Injector>,
+        screens: Vec<Vec<String>>,
+        host: serde_json::Value,
+        sessions: Vec<crate::session::Session>,
+        archive: Vec<crate::database::SessionArchiveRow>,
+        resume_spawner: std::sync::Arc<crate::inject::resume::SpawnFn>,
+    ) -> Arc<RemoteState> {
+        let mut host = host;
+        if let Some(host_object) = host.get_mut("host").and_then(|value| value.as_object_mut()) {
+            host_object
+                .entry("hostId".to_string())
+                .or_insert_with(|| serde_json::json!("test-host-stable"));
+        }
         let queue: std::sync::Arc<std::sync::Mutex<std::collections::VecDeque<Vec<String>>>> =
             std::sync::Arc::new(std::sync::Mutex::new(screens.into()));
         let q = queue.clone();
@@ -20968,22 +32961,27 @@ mod tests {
                 }
             }),
             board_snapshot_source: None,
-            fresh_session_source: Box::new(move || crate::session::SessionsResponse {
-                sessions: sessions.clone(),
-                total_count: sessions.len(),
-                waiting_count: 0,
+            fresh_session_snapshot: Box::new(move |_| {
+                crate::adapter::scan_bus::FreshSnapshot::from(crate::session::SessionsResponse {
+                    sessions: sessions.clone(),
+                    total_count: sessions.len(),
+                    waiting_count: 0,
+                })
             }),
             store: crate::remote::pairing::DeviceStore::memory(),
             injector,
-            resume_spawner: std::sync::Arc::new(|_: &crate::inject::resume::SpawnSpec| Ok(())),
+            resume_spawner,
             create_hub: hub,
             capability_table: crate::inject::capability::new_table(),
             archive_source: Box::new(move || archive.clone()),
-            archive_delete: std::sync::Arc::new(|_: Option<&str>| 0usize),
+            archive_delete: std::sync::Arc::new(
+                |_: Option<&crate::database::ArchiveDeleteTarget>| 0usize,
+            ),
             confirm_probe: std::sync::Arc::new(|_, _, _| true),
             dialog_probe: std::sync::Arc::new(|_, _| None),
             screen_probe: std::sync::Arc::new(move |_, _| q.lock().unwrap().pop_front()),
             host_source: Box::new(move || host.clone()),
+            confirm_source: Box::new(|_, _, _| Err("测试桩：未注入严格确认源".to_string())),
             message_source: Box::new(|_, _, _| Err("测试桩：未注入内容源".to_string())),
             path_source: Box::new(|_, _, _| (Vec::new(), false)),
             watcher_tx: tokio::sync::broadcast::channel(64).0,
@@ -21026,14 +33024,19 @@ mod tests {
     /// 缺省 host 载荷（enabledTools 含 claude——合法用例的工具门放行形态）
     fn create_host_default() -> serde_json::Value {
         serde_json::json!({
-            "host": { "name": "test-host", "platform": "windows", "version": "0.0.0-test" },
+            "host": { "hostId": "test-host-stable", "name": "test-host", "platform": "windows", "version": "0.0.0-test" },
             "enabledTools": ["claude"]
         })
     }
 
     /// 轮询至任务终态（测试侧协调；假缝下瞬时到达——3s 超时 = 管线卡死即断言失败）
     fn wait_terminal(hub: &CreateTaskHub, id: u64) -> CreateTaskShared {
-        for _ in 0..600 {
+        wait_terminal_within(hub, id, 600)
+    }
+
+    /// 可调等待轮数的终态等待（每轮 5ms）。端到端多段管线用例用更长窗口。
+    fn wait_terminal_within(hub: &CreateTaskHub, id: u64, rounds: u32) -> CreateTaskShared {
+        for _ in 0..rounds {
             if let Some(t) = hub.snapshot(id) {
                 if t.phase == "done" || t.phase == "failed" {
                     return t;
@@ -21041,7 +33044,7 @@ mod tests {
             }
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
-        panic!("任务 {id} 未在 3s 内到达终态");
+        panic!("任务 {id} 未在 {}s 内到达终态", rounds as f64 * 0.005);
     }
 
     /// 审计行过滤助手
@@ -21049,6 +33052,604 @@ mod tests {
         state
             .store
             .with(|c| crate::database::dao::write_audit::recent_conn(c, 100))
+    }
+
+    /// 轮询审计行至谓词满足：管线先发布内存相位、后落审计/落账，终态可见与
+    /// 审计行入库之间有极短窗口——直接读会竞态假红。
+    fn wait_audit_rows_until(
+        state: &Arc<RemoteState>,
+        pred: impl Fn(&[crate::database::dao::write_audit::AuditRow]) -> bool,
+    ) -> Vec<crate::database::dao::write_audit::AuditRow> {
+        for _ in 0..600 {
+            let rows = audit_rows_of(state);
+            if pred(&rows) {
+                return rows;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        panic!("审计行未在 3s 内满足断言条件");
+    }
+
+    /// 读取持久化的创建请求记录（C05 断言 done/failed/uncertain 落账用）。
+    fn persisted_create_request(
+        state: &Arc<RemoteState>,
+        request_id: &str,
+    ) -> Option<serde_json::Value> {
+        state
+            .store
+            .with(|conn| {
+                crate::database::dao::settings::try_get_setting_conn(
+                    conn,
+                    &format!("remote.create_request.{request_id}"),
+                )
+                .ok()
+                .flatten()
+            })
+            .and_then(|raw| serde_json::from_str(&raw).ok())
+    }
+
+    /// C05 通用屏序：claude 信任框处置（down,enter）→ idle 双读确认 → 注入首句。
+    fn create_claude_ready_screens() -> Vec<Vec<String>> {
+        vec![
+            vec![
+                "Quick safety check: Is this a project you created or one you trust?".into(),
+                "❯ No, exit".into(),
+            ],
+            vec!["Quick safety check".into()],
+            vec!["manual mode on · ? for shortcuts".into()],
+            vec!["manual mode on · ? for shortcuts".into()],
+        ]
+    }
+
+    /// R05：A 的核对确认到达实际 B 时，必须在 mkdir / spawn / 首句之前拒绝。
+    #[tokio::test]
+    async fn r05_create_rejects_confirmed_host_mismatch_before_side_effects() {
+        let state = create_state(
+            std::sync::Arc::new(CreateTaskHub::stub()),
+            std::sync::Arc::new(crate::inject::engine::RealInjector),
+            vec![],
+            serde_json::json!({
+                "host": { "hostId": "host-b-stable", "name": "same-name", "platform": "linux" },
+                "enabledTools": ["claude"]
+            }),
+            vec![],
+            vec![],
+        );
+        persist_named_device(&state, "dev-r05-create", "手机R05");
+        let target = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("target")
+            .join("r05-host-mismatch-must-not-exist");
+        let _ = std::fs::remove_dir_all(&target);
+        let response = router(state)
+            .oneshot(req(
+                "POST",
+                "/m/api/v1/session-create",
+                Some("mam_device=dev-r05-create"),
+                Some(
+                    &serde_json::json!({
+                        "tool": "claude",
+                        "projectPath": target.display().to_string(),
+                        "expectedHostId": "host-a-stable"
+                    })
+                    .to_string(),
+                ),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 409);
+        assert!(!target.exists(), "host 不匹配时 mkdir 必须为零");
+    }
+
+    /// R08：持久 requestId 才拥有原创建；重启复用数字 taskId 不得再 spawn 或误认领。
+    #[tokio::test]
+    async fn r08_create_request_id_survives_restart_without_duplicate_side_effects() {
+        let spawned = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let spawn_count = spawned.clone();
+        let hub = std::sync::Arc::new({
+            // C05：完成态必须由已证实归属触发；本用例断言重启后持久账仍认原 sid。
+            let mut hub =
+                CreateTaskHub::stub_with(Box::new(|_, _, _| vec!["sess-r08-original".to_string()]));
+            hub.launch_attribution = Box::new(|_, _, _| Some("sess-r08-original".to_string()));
+            hub
+        });
+        let host = serde_json::json!({
+            "host": { "hostId": "host-r08-stable", "name": "host", "platform": "linux" },
+            "enabledTools": ["claude"]
+        });
+        let mut state = create_state(
+            hub,
+            FakeInjector::ok(),
+            vec![
+                vec!["manual mode on · ? for shortcuts".to_string()],
+                vec!["manual mode on · ? for shortcuts".to_string()],
+            ],
+            host.clone(),
+            vec![],
+            vec![],
+        );
+        std::sync::Arc::get_mut(&mut state)
+            .expect("独占 state")
+            .resume_spawner = std::sync::Arc::new(move |_: &crate::inject::resume::SpawnSpec| {
+            spawn_count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(())
+        });
+        persist_named_device(&state, "dev-r08", "手机R08");
+        let target = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("target")
+            .join("r08-original-request");
+        let body = serde_json::json!({
+            "tool": "claude",
+            "projectPath": target.display().to_string(),
+            "firstMessage": "hello-r08",
+            "expectedHostId": "host-r08-stable",
+            "requestId": "req-r08-original"
+        })
+        .to_string();
+        let first = router(state.clone())
+            .oneshot(req(
+                "POST",
+                "/m/api/v1/session-create",
+                Some("mam_device=dev-r08"),
+                Some(&body),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(first.status(), 200);
+        let accepted: serde_json::Value = serde_json::from_str(&body_string(first).await).unwrap();
+        assert_eq!(accepted["requestId"], "req-r08-original");
+        wait_terminal(state.create_hub.as_ref(), 1);
+        assert_eq!(spawned.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+        let mut restarted = create_state(
+            std::sync::Arc::new(CreateTaskHub::stub()),
+            std::sync::Arc::new(crate::inject::engine::RealInjector),
+            vec![],
+            host,
+            vec![],
+            vec![],
+        );
+        let restart_spawn_count = spawned.clone();
+        let restarted_mut = std::sync::Arc::get_mut(&mut restarted).expect("独占 restarted");
+        restarted_mut.store = state.store.clone();
+        restarted_mut.resume_spawner =
+            std::sync::Arc::new(move |_: &crate::inject::resume::SpawnSpec| {
+                restart_spawn_count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Ok(())
+            });
+        let replay = router(restarted.clone())
+            .oneshot(req(
+                "POST",
+                "/m/api/v1/session-create",
+                Some("mam_device=dev-r08"),
+                Some(&body),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(replay.status(), 200);
+        let replayed: serde_json::Value = serde_json::from_str(&body_string(replay).await).unwrap();
+        assert_eq!(replayed["requestId"], "req-r08-original");
+        assert_eq!(replayed["taskId"], accepted["taskId"]);
+        assert_eq!(spawned.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+        // 宿主重启后复用数字 1 给另一请求；原 requestId 仍只能读原账本。
+        assert_eq!(
+            restarted.create_hub.reserve_for(
+                Some("req-r08-new-owner".into()),
+                Some("codex".into()),
+                Some("/tmp/new-owner".into())
+            ),
+            Some(1)
+        );
+        let status = router(restarted.clone())
+            .oneshot(req(
+                "GET",
+                &format!(
+                    "/m/api/v1/session-create/status?requestId=req-r08-original&expectedHostId=host-r08-stable&tool=claude&projectPath={}",
+                    query_encode_for_test(target.to_string_lossy().as_ref())
+                ),
+                Some("mam_device=dev-r08"),
+                None,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(status.status(), 200);
+        let status: serde_json::Value = serde_json::from_str(&body_string(status).await).unwrap();
+        assert_eq!(status["requestId"], "req-r08-original");
+        assert_eq!(status["sessionId"], "sess-r08-original");
+
+        let wrong_tool = router(restarted.clone())
+            .oneshot(req(
+                "GET",
+                &format!(
+                    "/m/api/v1/session-create/status?requestId=req-r08-original&expectedHostId=host-r08-stable&tool=codex&projectPath={}",
+                    query_encode_for_test(target.to_string_lossy().as_ref())
+                ),
+                Some("mam_device=dev-r08"),
+                None,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(wrong_tool.status(), 404, "同 requestId 错工具不得认领");
+        let wrong_path = router(restarted.clone())
+            .oneshot(req(
+                "GET",
+                "/m/api/v1/session-create/status?requestId=req-r08-original&expectedHostId=host-r08-stable&tool=claude&projectPath=%2Ftmp%2Fother",
+                Some("mam_device=dev-r08"),
+                None,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(wrong_path.status(), 404, "同 requestId 错目录不得认领");
+        let wrong_host = router(restarted)
+            .oneshot(req(
+                "GET",
+                &format!(
+                    "/m/api/v1/session-create/status?requestId=req-r08-original&expectedHostId=host-other&tool=claude&projectPath={}",
+                    query_encode_for_test(target.to_string_lossy().as_ref())
+                ),
+                Some("mam_device=dev-r08"),
+                None,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(wrong_host.status(), 409, "同 requestId 错主机不得认领");
+        let _ = std::fs::remove_dir_all(&target);
+    }
+
+    #[tokio::test]
+    async fn r08_concurrent_replay_reserves_and_persists_once() {
+        let hub = std::sync::Arc::new(CreateTaskHub::stub_with(Box::new(|_, _, _| {
+            vec!["sess-r08-concurrent".to_string()]
+        })));
+        let spawned = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let spawn_count = spawned.clone();
+        let mut state = create_state(
+            hub.clone(),
+            FakeInjector::ok(),
+            vec![
+                vec!["manual mode on · ? for shortcuts".to_string()],
+                vec!["manual mode on · ? for shortcuts".to_string()],
+            ],
+            serde_json::json!({
+                "host": { "hostId": "host-r08-stable", "name": "host", "platform": "linux" },
+                "enabledTools": ["claude"]
+            }),
+            vec![],
+            vec![],
+        );
+        let entered = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let entered_scan = entered.clone();
+        let release = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let release_scan = release.clone();
+        let state_mut = std::sync::Arc::get_mut(&mut state).expect("独占 state");
+        state_mut.fresh_session_snapshot = Box::new(move |_| {
+            if entered_scan.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
+                while !release_scan.load(std::sync::atomic::Ordering::SeqCst) {
+                    std::thread::sleep(std::time::Duration::from_millis(2));
+                }
+            }
+            crate::adapter::scan_bus::FreshSnapshot::from(crate::session::SessionsResponse {
+                sessions: vec![],
+                total_count: 0,
+                waiting_count: 0,
+            })
+        });
+        state_mut.resume_spawner =
+            std::sync::Arc::new(move |_: &crate::inject::resume::SpawnSpec| {
+                spawn_count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Ok(())
+            });
+        persist_named_device(&state, "dev-r08-concurrent", "手机R08");
+        let target = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("target")
+            .join("r08-concurrent-request");
+        let body = serde_json::json!({
+            "tool": "claude",
+            "projectPath": target.display().to_string(),
+            "expectedHostId": "host-r08-stable",
+            "requestId": "req-r08-concurrent"
+        })
+        .to_string();
+        let first = tokio::spawn(router(state.clone()).oneshot(req(
+            "POST",
+            "/m/api/v1/session-create",
+            Some("mam_device=dev-r08-concurrent"),
+            Some(&body),
+        )));
+        for _ in 0..100 {
+            if entered.load(std::sync::atomic::Ordering::SeqCst) == 1 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        assert_eq!(entered.load(std::sync::atomic::Ordering::SeqCst), 1);
+        let second = tokio::spawn(router(state.clone()).oneshot(req(
+            "POST",
+            "/m/api/v1/session-create",
+            Some("mam_device=dev-r08-concurrent"),
+            Some(&body),
+        )));
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        assert_eq!(
+            entered.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "第二请求不得越过原请求查账/占位临界区"
+        );
+        release.store(true, std::sync::atomic::Ordering::SeqCst);
+        let first = first.await.unwrap().unwrap();
+        let second = second.await.unwrap().unwrap();
+        assert_eq!(first.status(), 200);
+        assert_eq!(second.status(), 200);
+        let first: serde_json::Value = serde_json::from_str(&body_string(first).await).unwrap();
+        let second: serde_json::Value = serde_json::from_str(&body_string(second).await).unwrap();
+        assert_eq!(first["taskId"], second["taskId"]);
+        assert_eq!(first["requestId"], "req-r08-concurrent");
+        wait_terminal(hub.as_ref(), 1);
+        assert_eq!(spawned.load(std::sync::atomic::Ordering::SeqCst), 1);
+        let _ = std::fs::remove_dir_all(&target);
+    }
+
+    #[tokio::test]
+    async fn r08_panic_after_spawn_is_persistent_unknown_and_replay_does_not_respawn() {
+        let spawned = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mut hub = CreateTaskHub::stub();
+        hub.pid_finder = Box::new(|_, _, _| panic!("R08 forced panic after terminal spawn"));
+        let hub = std::sync::Arc::new(hub);
+        let host = serde_json::json!({
+            "host": { "hostId": "host-r08-stable", "name": "host", "platform": "linux" },
+            "enabledTools": ["claude"]
+        });
+        let mut state = create_state(
+            hub.clone(),
+            FakeInjector::ok(),
+            vec![],
+            host.clone(),
+            vec![],
+            vec![],
+        );
+        let spawn_count = spawned.clone();
+        std::sync::Arc::get_mut(&mut state)
+            .expect("独占 state")
+            .resume_spawner = std::sync::Arc::new(move |_: &crate::inject::resume::SpawnSpec| {
+            spawn_count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(())
+        });
+        persist_named_device(&state, "dev-r08-panic", "手机R08");
+        let td = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).expect("tempdir_in");
+        let dir = td.path().join("panic").to_string_lossy().to_string();
+        let body = serde_json::json!({
+            "tool": "claude",
+            "projectPath": dir,
+            "firstMessage": "panic-must-not-retry",
+            "expectedHostId": "host-r08-stable",
+            "requestId": "req-r08-panic"
+        })
+        .to_string();
+        let accepted = router(state.clone())
+            .oneshot(req(
+                "POST",
+                "/m/api/v1/session-create",
+                Some("mam_device=dev-r08-panic"),
+                Some(&body),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(accepted.status(), 200);
+        let accepted: serde_json::Value =
+            serde_json::from_str(&body_string(accepted).await).unwrap();
+
+        // 等 Tokio watcher 接收 JoinError；同步 wait_terminal 会挡住 current_thread 调度。
+        let mut task = None;
+        for _ in 0..300 {
+            if let Some(current) = hub.snapshot(1).filter(|task| task.phase == "failed") {
+                task = Some(current);
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        let task = task.expect("panic watcher 必须收口原任务");
+        assert!(task.uncertain, "已 spawn 后 panic 只能结果待核对");
+        assert!(task
+            .detail
+            .as_deref()
+            .unwrap_or_default()
+            .contains("结果待核对"));
+        assert_eq!(spawned.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+        let status_query = format!(
+            "/m/api/v1/session-create/status?requestId=req-r08-panic&expectedHostId=host-r08-stable&tool=claude&projectPath={}",
+            query_encode_for_test(&dir)
+        );
+        let status = router(state.clone())
+            .oneshot(req(
+                "GET",
+                &status_query,
+                Some("mam_device=dev-r08-panic"),
+                None,
+            ))
+            .await
+            .unwrap();
+        let status: serde_json::Value = serde_json::from_str(&body_string(status).await).unwrap();
+        assert_eq!(status["phase"], "failed");
+        assert_eq!(status["uncertain"], true, "{status}");
+
+        // **账本直读（封住假绿缺口）**：上面的 GET 投影会把**任意未结算旧行**
+        // 投影成 failed/uncertain/「结果待核对」——删掉 panic 兜底的
+        // `persist_create_request` 调用，GET 断言仍全绿。因此这里直接读原始
+        // 记录，断言兜底**确实写库**，且 detail 是 panic 专属文案
+        //（「创建管线异常中止」只由兜底分支产生，投影不会产生该文案）。
+        let raw = state
+            .store
+            .with(|conn| {
+                crate::database::dao::settings::try_get_setting_conn(
+                    conn,
+                    "remote.create_request.req-r08-panic",
+                )
+            })
+            .expect("读取持久记录不得失败")
+            .expect("panic 兜底必须已把受理记录落库（不能只有内存态）");
+        let ledger: serde_json::Value = serde_json::from_str(&raw)
+            .unwrap_or_else(|e| panic!("panic 兜底落账记录必须是合法 JSON（原始串 {raw:?}）：{e}"));
+        assert!(
+            ledger["detail"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("创建管线异常中止"),
+            "持久记录 detail 必须是 panic 兜底专属文案（投影不会产生）：{ledger}"
+        );
+        assert_eq!(
+            ledger["phase"], "failed",
+            "panic 兜底必须把持久记录推进为 failed：{ledger}"
+        );
+
+        // 同一持久库、空内存任务簿模拟重启：不得靠旧内存相位才看到 unknown。
+        let mut restarted = create_state(
+            std::sync::Arc::new(CreateTaskHub::stub()),
+            std::sync::Arc::new(crate::inject::engine::RealInjector),
+            vec![],
+            host,
+            vec![],
+            vec![],
+        );
+        let spawn_count = spawned.clone();
+        let restarted_mut = std::sync::Arc::get_mut(&mut restarted).expect("独占 restarted");
+        restarted_mut.store = state.store.clone();
+        restarted_mut.resume_spawner =
+            std::sync::Arc::new(move |_: &crate::inject::resume::SpawnSpec| {
+                spawn_count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Ok(())
+            });
+        let persisted = router(restarted.clone())
+            .oneshot(req(
+                "GET",
+                &status_query,
+                Some("mam_device=dev-r08-panic"),
+                None,
+            ))
+            .await
+            .unwrap();
+        let persisted: serde_json::Value =
+            serde_json::from_str(&body_string(persisted).await).unwrap();
+        assert_eq!(persisted["phase"], "failed");
+        assert_eq!(persisted["uncertain"], true, "{persisted}");
+        assert!(persisted["detail"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("结果待核对"));
+
+        // 客户端拿到 unknown 后不得普通重试；即便原请求因响应丢失而重放，也只能回原账。
+        let replay = router(restarted)
+            .oneshot(req(
+                "POST",
+                "/m/api/v1/session-create",
+                Some("mam_device=dev-r08-panic"),
+                Some(&body),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(replay.status(), 200);
+        let replayed: serde_json::Value = serde_json::from_str(&body_string(replay).await).unwrap();
+        assert_eq!(replayed["requestId"], accepted["requestId"]);
+        assert_eq!(replayed["taskId"], accepted["taskId"]);
+        assert_eq!(
+            spawned.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "panic 后原请求重放不得再次 spawn"
+        );
+    }
+
+    #[tokio::test]
+    async fn r08_restarted_nonterminal_request_is_unknown_not_reused_live_task() {
+        let hub = std::sync::Arc::new(CreateTaskHub::stub());
+        let state = create_state(
+            hub.clone(),
+            std::sync::Arc::new(crate::inject::engine::RealInjector),
+            vec![],
+            serde_json::json!({
+                "host": { "hostId": "host-r08-stable", "name": "host", "platform": "linux" },
+                "enabledTools": ["claude"]
+            }),
+            vec![],
+            vec![],
+        );
+        persist_named_device(&state, "dev-r08-restart", "手机R08");
+        state.store.with(|conn| {
+            crate::database::dao::settings::try_set_setting_conn(
+                conn,
+                "remote.create_request.req-r08-restart",
+                &serde_json::json!({
+                    "request_id": "req-r08-restart",
+                    "task_id": 1,
+                    "host_id": "host-r08-stable",
+                    "tool": "claude",
+                    "project_path": "/tmp/original",
+                    "first_message": "hi",
+                    "has_active_session": false,
+                    "phase": "waiting_materialize",
+                    "detail": null,
+                    "session_id": null,
+                    "spawned_pid": 4242
+                })
+                .to_string(),
+            )
+            .unwrap()
+        });
+        assert_eq!(
+            hub.reserve_for(
+                Some("req-new-owner".into()),
+                Some("claude".into()),
+                Some("/tmp/new-owner".into())
+            ),
+            Some(1)
+        );
+        hub.update(1, |task| {
+            task.phase = "done".into();
+            task.session_id = Some("sess-different-owner".into());
+        });
+        let response = router(state.clone())
+            .oneshot(req(
+                "GET",
+                "/m/api/v1/session-create/status?requestId=req-r08-restart&expectedHostId=host-r08-stable&tool=claude&projectPath=%2Ftmp%2Foriginal",
+                Some("mam_device=dev-r08-restart"),
+                None,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 200);
+        let body: serde_json::Value = serde_json::from_str(&body_string(response).await).unwrap();
+        assert_eq!(body["phase"], "failed");
+        assert_eq!(body["uncertain"], true);
+        assert_eq!(body["sessionId"], serde_json::Value::Null);
+        assert!(
+            body["detail"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("结果待核对"),
+            "重启后原任务只能如实变成结果待核对：{body}"
+        );
+        state.store.with(|conn| {
+            let raw = crate::database::dao::settings::try_get_setting_conn(
+                conn,
+                "remote.create_request.req-r08-restart",
+            )
+            .unwrap()
+            .unwrap();
+            let stored: serde_json::Value = serde_json::from_str(&raw).unwrap();
+            assert_eq!(
+                stored["phase"], "waiting_materialize",
+                "GET must not overwrite durable pipeline progress"
+            );
+        });
+        let numeric = router(state)
+            .oneshot(req(
+                "GET",
+                "/m/api/v1/session-create/status?taskId=1",
+                Some("mam_device=dev-r08-restart"),
+                None,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(numeric.status(), 404, "数字同号新任务不得被旧客户端认领");
     }
 
     /// ① 校验链：非 ASCII 路径 400（reasonCode=non_ascii_path）+ trim 契约（合法
@@ -21074,8 +33675,13 @@ mod tests {
                 "/m/api/v1/session-create",
                 Some("mam_device=dev-c6a"),
                 Some(
-                    &serde_json::json!({"tool": "claude", "projectPath": r"E:\项目\demo"})
-                        .to_string(),
+                    &serde_json::json!({
+                        "tool": "claude",
+                        "projectPath": r"E:\项目\demo",
+                        "expectedHostId": "test-host-stable",
+                        "requestId": "req-c6a-non-ascii"
+                    })
+                    .to_string(),
                 ),
             ))
             .await
@@ -21108,7 +33714,9 @@ mod tests {
                 Some(
                     &serde_json::json!({
                         "tool": "claude",
-                        "projectPath": format!("  {}  ", target.display())
+                        "projectPath": format!("  {}  ", target.display()),
+                        "expectedHostId": "test-host-stable",
+                        "requestId": "req-c6a-trim"
                     })
                     .to_string(),
                 ),
@@ -21128,21 +33736,28 @@ mod tests {
         let _ = std::fs::remove_dir_all(&target);
     }
 
-    /// ①d P1-2 canonicalize 真值复核（评审 2026-10-03）：junction 隐藏段名——
-    /// 用户路径本身无任何命中段（第一道 validate 放行），mkdir 后取真值路径命中
-    /// 系统目录表 → 400 blacklisted + reason 回显命中段。8.3 短名（C:\PROGRA~1）
-    /// 同为 canonicalize 解真值机制覆盖，junction 免管理员权限可在测试环境构造，
-    /// 故以 junction 为代表锚。仅 Windows（复核逻辑 cfg windows；mklink /J 亦然）
+    /// F4：junction 隐藏段名 + 尚不存在的子目录。实际落点必须在第一次 mkdir 前
+    /// 命中系统目录表并拒绝；不得留下子目录、任务、起窗或首句注入。8.3 短名
+    /// 与 junction 共用 canonical 解真值机制。仅 Windows（mklink /J 亦然）。
     #[cfg(windows)]
     #[tokio::test]
     async fn create_rejects_junction_into_blocked_target() {
-        let state = create_state(
-            std::sync::Arc::new(CreateTaskHub::stub()),
-            std::sync::Arc::new(crate::inject::engine::RealInjector),
+        let hub = std::sync::Arc::new(CreateTaskHub::stub());
+        let injector = FakeInjector::ok();
+        let injector_trait: std::sync::Arc<dyn crate::inject::engine::Injector> = injector.clone();
+        let spawned = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let spawn_count = spawned.clone();
+        let state = create_state_with_spawner(
+            hub.clone(),
+            injector_trait,
             vec![],
             create_host_default(),
             vec![],
             vec![],
+            std::sync::Arc::new(move |_: &crate::inject::resume::SpawnSpec| {
+                spawn_count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Ok(())
+            }),
         );
         persist_named_device(&state, "dev-p12", "手机P12");
         let app = router(state.clone());
@@ -21181,6 +33796,7 @@ mod tests {
             String::from_utf8_lossy(&mk.stderr)
         );
 
+        let requested = lnk.join("new-child-must-not-exist");
         let r = app
             .oneshot(req(
                 "POST",
@@ -21189,7 +33805,9 @@ mod tests {
                 Some(
                     &serde_json::json!({
                         "tool": "claude",
-                        "projectPath": lnk.display().to_string()
+                        "projectPath": requested.display().to_string(),
+                        "expectedHostId": "test-host-stable",
+                        "requestId": "req-p12-junction"
                     })
                     .to_string(),
                 ),
@@ -21203,6 +33821,18 @@ mod tests {
             v["reason"].as_str().is_some_and(|r| r.contains("windows")),
             "复核命中段须回显（定位详情直达消费方，修复批 I1 同口径）：{v}"
         );
+        assert!(
+            !requested.exists(),
+            "第一次 mkdir 前就必须拒绝，目录副作用为零"
+        );
+        assert!(hub.snapshot(1).is_none(), "不得登记创建任务");
+        assert_eq!(
+            spawned.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "零起窗"
+        );
+        assert!(injector.recorded().is_empty(), "零首句文本注入");
+        assert!(injector.recorded_keys().is_empty(), "零按键注入");
 
         // 清场：先删联接点（remove_dir 只摘链接不递归目标），再删整树
         let _ = std::fs::remove_dir(&lnk);
@@ -21234,7 +33864,15 @@ mod tests {
                 "POST",
                 "/m/api/v1/session-create",
                 Some("mam_device=dev-c6i1"),
-                Some(&serde_json::json!({"tool": "claude", "projectPath": bad_path}).to_string()),
+                Some(
+                    &serde_json::json!({
+                        "tool": "claude",
+                        "projectPath": bad_path,
+                        "expectedHostId": "test-host-stable",
+                        "requestId": "req-c6i1-blacklisted"
+                    })
+                    .to_string(),
+                ),
             ))
             .await
             .unwrap();
@@ -21274,7 +33912,9 @@ mod tests {
                     &serde_json::json!({
                         "tool": "claude",
                         "projectPath": td.path().join("proj").to_string_lossy(),
-                        "firstMessage": oversized
+                        "firstMessage": oversized,
+                        "expectedHostId": "test-host-stable",
+                        "requestId": "req-c6f-first-message"
                     })
                     .to_string(),
                 ),
@@ -21296,8 +33936,13 @@ mod tests {
                 "/m/api/v1/session-create",
                 Some("mam_device=dev-c6f"),
                 Some(
-                    &serde_json::json!({ "tool": "claude", "projectPath": oversized_path })
-                        .to_string(),
+                    &serde_json::json!({
+                        "tool": "claude",
+                        "projectPath": oversized_path,
+                        "expectedHostId": "test-host-stable",
+                        "requestId": "req-c6f-long-path"
+                    })
+                    .to_string(),
                 ),
             ))
             .await
@@ -21313,7 +33958,7 @@ mod tests {
     async fn create_tool_gate_requires_whitelist_enabled_and_installed() {
         // enabledTools 关（host_source 同源数据源）
         let host_off = serde_json::json!({
-            "host": { "name": "t", "platform": "windows", "version": "0" },
+            "host": { "hostId": "test-host-stable", "name": "t", "platform": "windows", "version": "0" },
             "enabledTools": []
         });
         let state = create_state(
@@ -21332,7 +33977,9 @@ mod tests {
                 "POST",
                 "/m/api/v1/session-create",
                 Some("mam_device=dev-c6b"),
-                Some(r#"{"tool":"claude","projectPath":"E:\\gate\\proj"}"#),
+                Some(
+                    r#"{"tool":"claude","projectPath":"E:\\gate\\proj","expectedHostId":"test-host-stable","requestId":"req-c6b-disabled"}"#,
+                ),
             ))
             .await
             .unwrap();
@@ -21358,7 +34005,9 @@ mod tests {
                 "POST",
                 "/m/api/v1/session-create",
                 Some("mam_device=dev-c6b2"),
-                Some(r#"{"tool":"claude","projectPath":"E:\\gate\\proj"}"#),
+                Some(
+                    r#"{"tool":"claude","projectPath":"E:\\gate\\proj","expectedHostId":"test-host-stable","requestId":"req-c6b-not-installed"}"#,
+                ),
             ))
             .await
             .unwrap();
@@ -21368,7 +34017,7 @@ mod tests {
 
         // 白名单外（workbuddy 不在 create 四家表）
         let host_wb = serde_json::json!({
-            "host": { "name": "t", "platform": "windows", "version": "0" },
+            "host": { "hostId": "test-host-stable", "name": "t", "platform": "windows", "version": "0" },
             "enabledTools": ["workbuddy"]
         });
         let state3 = create_state(
@@ -21385,13 +34034,3584 @@ mod tests {
                 "POST",
                 "/m/api/v1/session-create",
                 Some("mam_device=dev-c6b3"),
-                Some(r#"{"tool":"workbuddy","projectPath":"E:\\gate\\proj"}"#),
+                Some(
+                    r#"{"tool":"workbuddy","projectPath":"E:\\gate\\proj","expectedHostId":"test-host-stable","requestId":"req-c6b-not-whitelisted"}"#,
+                ),
             ))
             .await
             .unwrap();
         assert_eq!(r.status(), 400, "白名单外工具不入 create 域");
         let v: serde_json::Value = serde_json::from_str(&body_string(r).await).unwrap();
         assert_eq!(v["reasonCode"], "tool_unavailable", "{v}");
+    }
+
+    /// **C05 / R08**：同目录旧会话 A 即使 mtime 新鲜、首句同文，也不得被写成 `done(A)`。
+    ///
+    /// 基线（起窗前已存在的会话集合）必须把它排除，最终落「待核对」而不是 `done`。
+    #[tokio::test]
+    async fn c05_baseline_session_with_same_stamp_is_not_done() {
+        // 物化阶段需要真实存在的目标目录（管线会 cd 过去并起窗）。
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("target")
+            .join("c05-baseline");
+        std::fs::create_dir_all(&dir).unwrap();
+        let dir_json = dir.display().to_string();
+        let mut hub = CreateTaskHub::stub_with(Box::new(|_, _, _| {
+            // 发现缝每轮都返回旧会话 A（同目录、首句同文、mtime 新鲜）。
+            vec!["sid-old-a".to_string()]
+        }));
+        // 起窗前的基线里已经有 A。
+        hub.baseline_sessions = Box::new(|_, _| {
+            let mut seen = std::collections::HashSet::new();
+            seen.insert("sid-old-a".to_string());
+            Ok(seen)
+        });
+        let hub = std::sync::Arc::new(hub);
+        let state = create_state(
+            hub.clone(),
+            FakeInjector::ok(),
+            vec![
+                vec![
+                    "Quick safety check: Is this a project you created or one you trust?".into(),
+                    "❯ No, exit".into(),
+                ],
+                vec!["Quick safety check".into()],
+                vec!["manual mode on · ? for shortcuts".into()],
+                vec!["manual mode on · ? for shortcuts".into()],
+            ],
+            create_host_default(),
+            vec![],
+            vec![],
+        );
+        persist_named_device(&state, "dev-c05-base", "手机C05");
+        let app = router(state);
+        let r = app
+            .oneshot(req(
+                "POST",
+                "/m/api/v1/session-create",
+                Some("mam_device=dev-c05-base"),
+                Some(
+                    &serde_json::json!({
+                        "tool": "claude",
+                        "projectPath": dir_json,
+                        "expectedHostId": "test-host-stable",
+                        "requestId": "req-c05-base",
+                    })
+                    .to_string(),
+                ),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 200);
+        let v: serde_json::Value = serde_json::from_str(&body_string(r).await).unwrap();
+        let id = v["taskId"].as_u64().expect("taskId");
+        let t = wait_terminal(&hub, id);
+        assert_ne!(
+            t.session_id.as_deref(),
+            Some("sid-old-a"),
+            "基线内的旧会话绝不能被认成本次物化结果"
+        );
+        assert_eq!(t.phase, "failed", "无其他候选 → 待核对收口");
+        assert!(
+            t.uncertain,
+            "必须标记 uncertain（不是 done）；实际 detail={:?}",
+            t.detail
+        );
+    }
+
+    /// **C05 / R08**：同一轮出现多个命中尾戳的新候选时不得盲选，必须落待核对。
+    #[tokio::test]
+    async fn c05_ambiguous_candidates_are_not_done() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("target")
+            .join("c05-ambiguous");
+        std::fs::create_dir_all(&dir).unwrap();
+        let dir_json = dir.display().to_string();
+        let mut hub = CreateTaskHub::stub_with(Box::new(|_, _, _| {
+            vec!["sid-new-1".to_string(), "sid-new-2".to_string()]
+        }));
+        // 空基线：两个都是「新的」，因此唯一性门必须生效。
+        hub.baseline_sessions = Box::new(|_, _| Ok(std::collections::HashSet::new()));
+        let hub = std::sync::Arc::new(hub);
+        let state = create_state(
+            hub.clone(),
+            FakeInjector::ok(),
+            vec![
+                vec![
+                    "Quick safety check: Is this a project you created or one you trust?".into(),
+                    "❯ No, exit".into(),
+                ],
+                vec!["Quick safety check".into()],
+                vec!["manual mode on · ? for shortcuts".into()],
+                vec!["manual mode on · ? for shortcuts".into()],
+            ],
+            create_host_default(),
+            vec![],
+            vec![],
+        );
+        persist_named_device(&state, "dev-c05-amb", "手机C05歧义");
+        let app = router(state.clone());
+        let r = app
+            .oneshot(req(
+                "POST",
+                "/m/api/v1/session-create",
+                Some("mam_device=dev-c05-amb"),
+                Some(
+                    &serde_json::json!({
+                        "tool": "claude",
+                        "projectPath": dir_json,
+                        "expectedHostId": "test-host-stable",
+                        "requestId": "req-c05-amb",
+                    })
+                    .to_string(),
+                ),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 200);
+        let v: serde_json::Value = serde_json::from_str(&body_string(r).await).unwrap();
+        let id = v["taskId"].as_u64().expect("taskId");
+        let t = wait_terminal(&hub, id);
+        assert_eq!(t.phase, "failed", "多候选歧义必须落待核对");
+        assert!(t.session_id.is_none(), "歧义时绝不得写 session_id");
+        assert!(t.uncertain, "必须标记 uncertain");
+        assert!(
+            t.detail
+                .as_deref()
+                .is_some_and(|d| d.contains("2 个疑似会话") && d.contains("无法证明")),
+            "必须如实提示疑似数量与「无法证明归属」：{:?}",
+            t.detail
+        );
+        // 新失败码 materialize_unverified 落审计（create ok 不得出现）。
+        let rows = wait_audit_rows_until(&state, |rows| rows.iter().any(|r| r.action == "create"));
+        let create = rows
+            .iter()
+            .find(|r| r.action == "create")
+            .expect("必须落 create 审计行");
+        assert_eq!(
+            create.result, "uncertain:materialize_unverified",
+            "多候选无归属必须收口 materialize_unverified：{rows:?}"
+        );
+        assert_eq!(create.session_id, "", "未验证候选不得写 session_id");
+        assert!(
+            rows.iter()
+                .all(|r| !(r.action == "create" && r.result == "ok")),
+            "不得出现 create ok 行：{rows:?}"
+        );
+    }
+
+    /// **C05（计划 §C05 反例 1）**：`baseline_sessions` 返回 Err = 无基线证据，
+    /// 必须 fail-closed——不起窗、不注入首句、不写 done；请求落 failed+uncertain，
+    /// 审计落 `zero_write:baseline_unavailable` 且无 create ok 行。
+    #[tokio::test]
+    async fn c05_baseline_unavailable_fails_closed_before_spawn_and_inject() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("target")
+            .join("c05-baseline-unavailable");
+        std::fs::create_dir_all(&dir).unwrap();
+        let dir_json = dir.display().to_string();
+        let fake = FakeInjector::ok();
+        let spawns = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mut hub =
+            CreateTaskHub::stub_with(Box::new(|_, _, _| vec!["sid-must-not-be-used".to_string()]));
+        // 基线读取失败：无法区分「空基线」与「读取不完整」，必须保守收口。
+        hub.baseline_sessions = Box::new(|_, _| Err("baseline_probe_failed".to_string()));
+        let hub = std::sync::Arc::new(hub);
+        let mut state = create_state(
+            hub.clone(),
+            fake.clone(),
+            vec![],
+            create_host_default(),
+            vec![],
+            vec![],
+        );
+        let spawn_count = spawns.clone();
+        std::sync::Arc::get_mut(&mut state)
+            .expect("独占 state")
+            .resume_spawner = std::sync::Arc::new(move |_: &crate::inject::resume::SpawnSpec| {
+            spawn_count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(())
+        });
+        persist_named_device(&state, "dev-c05-base-err", "手机C05基线");
+        let app = router(state.clone());
+        let r = app
+            .oneshot(req(
+                "POST",
+                "/m/api/v1/session-create",
+                Some("mam_device=dev-c05-base-err"),
+                Some(
+                    &serde_json::json!({
+                        "tool": "claude",
+                        "projectPath": dir_json,
+                        "expectedHostId": "test-host-stable",
+                        "requestId": "req-c05-base-err",
+                    })
+                    .to_string(),
+                ),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 200, "受理与管线失败分离：失败在管线内收口");
+        let v: serde_json::Value = serde_json::from_str(&body_string(r).await).unwrap();
+        let id = v["taskId"].as_u64().expect("taskId");
+        let t = wait_terminal(&hub, id);
+        assert_eq!(t.phase, "failed", "基线不可得不得继续管线");
+        assert!(t.uncertain, "结果必须待核对");
+        assert!(t.session_id.is_none(), "不得写 session_id");
+        assert!(
+            t.detail
+                .as_deref()
+                .is_some_and(|d| d.contains("无法读取起窗前已有会话")),
+            "detail 必须反映基线不可读：{:?}",
+            t.detail
+        );
+        assert_eq!(
+            spawns.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "基线不可得不得起窗"
+        );
+        assert!(
+            fake.recorded().is_empty(),
+            "注入器正文零调用：{:?}",
+            fake.recorded()
+        );
+        assert!(
+            fake.recorded_keys().is_empty(),
+            "注入器按键零调用：{:?}",
+            fake.recorded_keys()
+        );
+        assert!(
+            fake.recorded_key_specs().is_empty(),
+            "注入器族键零调用：{:?}",
+            fake.recorded_key_specs()
+        );
+        // 审计：唯一一条 create 行即失败码；create ok 行不得出现。
+        let rows = wait_audit_rows_until(&state, |rows| rows.iter().any(|r| r.action == "create"));
+        let creates: Vec<_> = rows.iter().filter(|r| r.action == "create").collect();
+        assert_eq!(creates.len(), 1, "恰好一条 create 审计行：{rows:?}");
+        assert_eq!(
+            creates[0].result, "zero_write:baseline_unavailable",
+            "{rows:?}"
+        );
+        assert_eq!(creates[0].session_id, "", "失败行不得写 session_id");
+        assert!(
+            rows.iter()
+                .all(|r| !(r.action == "create" && r.result == "ok")),
+            "不得出现 create ok 行：{rows:?}"
+        );
+        // 持久记录：受理时的 opening_terminal 必须被失败终态覆盖。
+        let record = persisted_create_request(&state, "req-c05-base-err")
+            .expect("受理时已落账，失败必须更新同一记录");
+        assert_eq!(record["phase"], "failed", "{record}");
+        assert_eq!(record["uncertain"], true, "{record}");
+        assert!(record["session_id"].is_null(), "{record}");
+        assert_eq!(record["project_path"], dir_json, "{record}");
+    }
+
+    /// **C-7 Blocker 回归（生产基线入口 × 损坏 OpenCode 库）**：不使用
+    /// `baseline_sessions` 假 Err，而是让 Hub 的基线闭包调用**真实生产入口**
+    /// `snapshot_existing_session_ids_for_home`，指向隔离 home 下的损坏库。
+    ///
+    /// 断言：零起窗、零处置键、零正文、无 done；审计记 `zero_write:baseline_unavailable`，
+    /// detail 不再引导「重试」（基线不可读时重试同样不可证明）。
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn c05_production_baseline_corrupt_opencode_blocks_before_spawn() {
+        const REQUEST_ID: &str = "req-c05-real-base-opencode";
+        let home = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).expect("tempdir_in");
+        let oc_root = home.path().join(".local").join("share").join("opencode");
+        std::fs::create_dir_all(&oc_root).expect("opencode root");
+        // 可读根 + 在场但不可判读的 SQLite 库（损坏库形态）。
+        std::fs::write(oc_root.join("opencode.db"), b"not a sqlite database").expect("corrupt db");
+
+        let mut hub = CreateTaskHub::stub();
+        let baseline_home = home.path().to_path_buf();
+        hub.baseline_sessions = Box::new(move |tool, dir| {
+            crate::inject::create_discover::snapshot_existing_session_ids_for_home(
+                tool,
+                &baseline_home,
+                dir,
+            )
+        });
+        let hub = std::sync::Arc::new(hub);
+        let fake = FakeInjector::ok();
+        let spawns = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let spawn_count = spawns.clone();
+        let state = create_state_with_spawner(
+            hub.clone(),
+            fake.clone(),
+            vec![],
+            serde_json::json!({
+                "host": {
+                    "hostId": "test-host-stable",
+                    "name": "test-host",
+                    "platform": "windows",
+                    "version": "0.0.0-test"
+                },
+                "enabledTools": ["opencode"]
+            }),
+            vec![],
+            vec![],
+            std::sync::Arc::new(move |_: &crate::inject::resume::SpawnSpec| {
+                spawn_count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Ok(())
+            }),
+        );
+        persist_named_device(&state, "dev-c05-real-base", "手机C05真基线");
+        let td = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).expect("tempdir_in");
+        let dir = td.path().join("real-base-oc").to_string_lossy().to_string();
+        let r = router(state.clone())
+            .oneshot(req(
+                "POST",
+                "/m/api/v1/session-create",
+                Some("mam_device=dev-c05-real-base"),
+                Some(
+                    &serde_json::json!({
+                        "tool": "opencode",
+                        "projectPath": dir,
+                        "expectedHostId": "test-host-stable",
+                        "requestId": REQUEST_ID,
+                    })
+                    .to_string(),
+                ),
+            ))
+            .await
+            .unwrap();
+        if !cfg!(windows) {
+            assert_eq!(r.status(), 409);
+            let body: serde_json::Value = serde_json::from_str(&body_string(r).await).unwrap();
+            assert_eq!(body["reasonCode"], "OC_LEGACY_DISABLED");
+            assert_eq!(spawns.load(std::sync::atomic::Ordering::SeqCst), 0);
+            assert!(fake.recorded().is_empty() && fake.recorded_keys().is_empty());
+            assert!(fake.recorded_key_specs().is_empty());
+            assert!(persisted_create_request(&state, REQUEST_ID).is_none());
+            return;
+        }
+        assert_eq!(r.status(), 200, "受理与管线失败分离");
+        let v: serde_json::Value = serde_json::from_str(&body_string(r).await).unwrap();
+        let id = v["taskId"].as_u64().expect("taskId");
+        let t = wait_terminal(&hub, id);
+        assert_eq!(t.phase, "failed", "坏库不得继续管线：{:?}", t.detail);
+        assert!(t.uncertain, "结果未知必须待核对：{:?}", t.detail);
+        assert!(t.session_id.is_none(), "不得写 session_id / 不得跳转");
+        let detail = t.detail.clone().unwrap_or_default();
+        assert!(
+            detail.contains("无法读取起窗前已有会话"),
+            "detail 必须反映基线不可读：{detail}"
+        );
+        assert!(
+            !detail.contains("请重试"),
+            "基线不可读不得写「请重试」（重试同样不可证明）：{detail}"
+        );
+        assert_eq!(
+            spawns.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "基线不可证明时不得起窗"
+        );
+        assert!(fake.recorded().is_empty(), "零正文：{:?}", fake.recorded());
+        assert!(
+            fake.recorded_keys().is_empty(),
+            "零处置键：{:?}",
+            fake.recorded_keys()
+        );
+        assert!(
+            fake.recorded_key_specs().is_empty(),
+            "零族键：{:?}",
+            fake.recorded_key_specs()
+        );
+        let rows = wait_audit_rows_until(&state, |rows| rows.iter().any(|r| r.action == "create"));
+        let creates: Vec<_> = rows.iter().filter(|r| r.action == "create").collect();
+        assert_eq!(creates.len(), 1, "恰好一条 create 审计行：{rows:?}");
+        assert_eq!(
+            creates[0].result, "zero_write:baseline_unavailable",
+            "确定零写必须记 zero_write 前缀：{rows:?}"
+        );
+        assert!(
+            rows.iter()
+                .all(|r| !(r.action == "create" && r.result == "ok")),
+            "不得出现 create ok 行：{rows:?}"
+        );
+        use crate::database::dao::opencode_creates::{get_request_status, CreateRequestState};
+        let record = state
+            .store
+            .with(|conn| get_request_status(conn, "dev-c05-real-base", REQUEST_ID))
+            .unwrap()
+            .expect("窗口受理记录必须保留");
+        assert_eq!(record.state, CreateRequestState::Unknown);
+        assert!(record.session_id.is_none() && record.window_identity.is_none());
+    }
+
+    /// **C-7 Blocker 回归（生产基线入口 × 可读根下不可读子目录）**：隔离 home 的
+    /// claude 根可读，但工具专用的 `projects` 子路径不是可枚举目录（确定性
+    /// ENOTDIR 形态等价于权限不可读）→ 生产基线入口必须 Err，管线零起窗/零注入。
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn c05_production_baseline_unreadable_subdir_blocks_before_spawn() {
+        const REQUEST_ID: &str = "req-c05-real-base-subdir";
+        let home = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).expect("tempdir_in");
+        let claude_root = home.path().join(".claude");
+        std::fs::create_dir_all(&claude_root).expect("claude root");
+        // `projects` 应为目录，这里放普通文件 → read_dir 必然失败。
+        std::fs::write(claude_root.join("projects"), b"not a directory").expect("probe file");
+
+        let mut hub = CreateTaskHub::stub();
+        let baseline_home = home.path().to_path_buf();
+        hub.baseline_sessions = Box::new(move |tool, dir| {
+            crate::inject::create_discover::snapshot_existing_session_ids_for_home(
+                tool,
+                &baseline_home,
+                dir,
+            )
+        });
+        let hub = std::sync::Arc::new(hub);
+        let fake = FakeInjector::ok();
+        let spawns = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let spawn_count = spawns.clone();
+        let state = create_state_with_spawner(
+            hub.clone(),
+            fake.clone(),
+            vec![],
+            create_host_default(),
+            vec![],
+            vec![],
+            std::sync::Arc::new(move |_: &crate::inject::resume::SpawnSpec| {
+                spawn_count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Ok(())
+            }),
+        );
+        persist_named_device(&state, "dev-c05-real-subdir", "手机C05真子目录");
+        let td = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).expect("tempdir_in");
+        let dir = td
+            .path()
+            .join("real-base-subdir")
+            .to_string_lossy()
+            .to_string();
+        let r = router(state.clone())
+            .oneshot(req(
+                "POST",
+                "/m/api/v1/session-create",
+                Some("mam_device=dev-c05-real-subdir"),
+                Some(
+                    &serde_json::json!({
+                        "tool": "claude",
+                        "projectPath": dir,
+                        "expectedHostId": "test-host-stable",
+                        "requestId": REQUEST_ID,
+                    })
+                    .to_string(),
+                ),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 200, "受理与管线失败分离");
+        let v: serde_json::Value = serde_json::from_str(&body_string(r).await).unwrap();
+        let id = v["taskId"].as_u64().expect("taskId");
+        let t = wait_terminal(&hub, id);
+        assert_eq!(
+            t.phase, "failed",
+            "不可读子目录不得继续管线：{:?}",
+            t.detail
+        );
+        assert!(t.uncertain, "结果未知必须待核对：{:?}", t.detail);
+        assert!(t.session_id.is_none(), "不得写 session_id / 不得跳转");
+        assert_eq!(
+            spawns.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "基线不可证明时不得起窗"
+        );
+        assert!(fake.recorded().is_empty(), "零正文：{:?}", fake.recorded());
+        assert!(
+            fake.recorded_keys().is_empty(),
+            "零处置键：{:?}",
+            fake.recorded_keys()
+        );
+        let rows = wait_audit_rows_until(&state, |rows| rows.iter().any(|r| r.action == "create"));
+        let creates: Vec<_> = rows.iter().filter(|r| r.action == "create").collect();
+        assert_eq!(creates.len(), 1, "恰好一条 create 审计行：{rows:?}");
+        assert_eq!(
+            creates[0].result, "zero_write:baseline_unavailable",
+            "确定零写必须记 zero_write 前缀：{rows:?}"
+        );
+    }
+
+    /// **C-7 Major 回归（panic 兜底 × Missing = 零 UPDATE）**：管线 panic 前删除
+    /// 原请求记录；兜底回读得到 `Missing` 时**不得发起任何 UPDATE**（旧快照会覆盖
+    /// 「回读缺行后、UPDATE 前」出现的同键新行）。
+    ///
+    /// 观测点 = `persist_gate`（`persist_create_request` 真实 UPDATE 之前）：
+    /// 修复后闸不得命中。若命中（缺陷存在），立即放行并让断言给出清晰红因。
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn c05_panic_fallback_missing_record_does_not_persist() {
+        const REQUEST_ID: &str = "req-c05-panic-missing";
+        let hub = std::sync::Arc::new(CreateTaskHub::stub());
+        let mut state = create_state(
+            hub.clone(),
+            FakeInjector::ok(),
+            vec![],
+            create_host_default(),
+            vec![],
+            vec![],
+        );
+        let store = state.store.clone();
+        let delete_store = store.clone();
+        std::sync::Arc::get_mut(&mut state)
+            .expect("独占 state")
+            .resume_spawner = std::sync::Arc::new(move |_: &crate::inject::resume::SpawnSpec| {
+            // 受理记录已落库：起窗时删掉它（模拟外部清理/删后重建的窗口），随后 panic。
+            delete_store
+                .with(|conn| {
+                    conn.execute(
+                        "DELETE FROM settings WHERE key = ?1",
+                        rusqlite::params![format!("remote.create_request.{REQUEST_ID}")],
+                    )
+                })
+                .expect("测试删除原记录必须成功");
+            panic!("测试注入的管线 panic（缺行）");
+        });
+        let gate = super::api::persist_gate::install(REQUEST_ID);
+        persist_named_device(&state, "dev-c05-panic-missing", "手机C05兜底缺行");
+        let td = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).expect("tempdir_in");
+        let dir = td
+            .path()
+            .join("panic-missing")
+            .to_string_lossy()
+            .to_string();
+        let r = router(state.clone())
+            .oneshot(req(
+                "POST",
+                "/m/api/v1/session-create",
+                Some("mam_device=dev-c05-panic-missing"),
+                Some(
+                    &serde_json::json!({
+                        "tool": "claude",
+                        "projectPath": dir,
+                        "firstMessage": "panic-missing",
+                        "expectedHostId": "test-host-stable",
+                        "requestId": REQUEST_ID
+                    })
+                    .to_string(),
+                ),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 200, "受理回执不等待管线结果");
+        let blocked = gate
+            .wait_arrived(std::time::Duration::from_millis(400))
+            .is_ok();
+        if blocked {
+            gate.release();
+        }
+        let t = wait_terminal_within(&hub, 1, 1_200);
+        assert_eq!(t.phase, "failed");
+        assert!(t.uncertain, "panic 兜底必须待核对（结果未知）");
+        assert!(
+            !blocked,
+            "panic 兜底在 Missing 分支仍发起 UPDATE（persist_gate 命中）——缺行时旧快照会覆盖同键新行"
+        );
+        assert_eq!(gate.hits(), 0, "panic 兜底 Missing 分支必须零 UPDATE 尝试");
+        let raw = store
+            .with(|conn| {
+                crate::database::dao::settings::try_get_setting_conn(
+                    conn,
+                    &format!("remote.create_request.{REQUEST_ID}"),
+                )
+            })
+            .expect("读取持久记录不得失败");
+        assert_eq!(raw, None, "缺行分支不得凭空重建原记录：{raw:?}");
+        // 兜底结束后写入的同键新行（例如并发受理的新请求）不得被任何迟到写覆盖。
+        const SENTINEL: &str = "{\"sentinel\":\"panic-missing-same-key-row\"}";
+        store
+            .with(|conn| {
+                crate::database::dao::settings::try_insert_setting_conn(
+                    conn,
+                    &format!("remote.create_request.{REQUEST_ID}"),
+                    SENTINEL,
+                )
+            })
+            .expect("写入同键新行必须成功");
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        let after = store
+            .with(|conn| {
+                crate::database::dao::settings::try_get_setting_conn(
+                    conn,
+                    &format!("remote.create_request.{REQUEST_ID}"),
+                )
+            })
+            .expect("读取同键新行不得失败");
+        assert_eq!(
+            after.as_deref(),
+            Some(SENTINEL),
+            "同键新行必须原样保留（不得被迟到 UPDATE 覆盖）"
+        );
+    }
+
+    /// **C-7 Major 回归（归属落账 × Missing = 零 UPDATE）**：起窗时删除原请求
+    /// 记录；归属证据落账回读得到 `Missing` 时不得 UPDATE（同键新行原样保留）。
+    ///
+    /// 与 panic 用例同一观测点：`persist_gate` 命中 = 仍发起了 UPDATE。
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn c05_attribution_missing_record_does_not_persist() {
+        const REQUEST_ID: &str = "req-c05-attr-missing";
+        let hub = std::sync::Arc::new(CreateTaskHub::stub());
+        let mut state = create_state(
+            hub.clone(),
+            FakeInjector::ok(),
+            create_claude_ready_screens(),
+            create_host_default(),
+            vec![],
+            vec![],
+        );
+        let store = state.store.clone();
+        let delete_store = store.clone();
+        std::sync::Arc::get_mut(&mut state)
+            .expect("独占 state")
+            .resume_spawner = std::sync::Arc::new(move |_: &crate::inject::resume::SpawnSpec| {
+            delete_store
+                .with(|conn| {
+                    conn.execute(
+                        "DELETE FROM settings WHERE key = ?1",
+                        rusqlite::params![format!("remote.create_request.{REQUEST_ID}")],
+                    )
+                })
+                .expect("测试删除原记录必须成功");
+            Ok(())
+        });
+        let gate = super::api::persist_gate::install(REQUEST_ID);
+        persist_named_device(&state, "dev-c05-attr-missing", "手机C05归属缺行");
+        let td = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).expect("tempdir_in");
+        let dir = td.path().join("attr-missing").to_string_lossy().to_string();
+        let r = router(state.clone())
+            .oneshot(req(
+                "POST",
+                "/m/api/v1/session-create",
+                Some("mam_device=dev-c05-attr-missing"),
+                Some(
+                    &serde_json::json!({
+                        "tool": "claude",
+                        "projectPath": dir,
+                        "firstMessage": "attr-missing",
+                        "expectedHostId": "test-host-stable",
+                        "requestId": REQUEST_ID
+                    })
+                    .to_string(),
+                ),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 200, "受理回执不等待管线结果");
+        let blocked = gate
+            .wait_arrived(std::time::Duration::from_millis(400))
+            .is_ok();
+        if blocked {
+            // 缺陷存在：在 UPDATE 之前放进同键新行，放行后断言它不被覆盖。
+            store
+                .with(|conn| {
+                    crate::database::dao::settings::try_insert_setting_conn(
+                        conn,
+                        &format!("remote.create_request.{REQUEST_ID}"),
+                        "{\"sentinel\":\"attr-missing-same-key-row\"}",
+                    )
+                })
+                .expect("写入同键新行必须成功");
+            gate.release();
+        }
+        let t = wait_terminal_within(&hub, 1, 2_000);
+        assert_eq!(t.phase, "failed");
+        assert!(t.uncertain, "归属缺行只能待核对：{:?}", t.detail);
+        assert!(
+            !blocked,
+            "归属落账在 Missing 分支仍发起 UPDATE（persist_gate 命中）——缺行时旧快照会覆盖同键新行"
+        );
+        assert_eq!(gate.hits(), 0, "归属落账 Missing 分支必须零 UPDATE 尝试");
+        let raw = store
+            .with(|conn| {
+                crate::database::dao::settings::try_get_setting_conn(
+                    conn,
+                    &format!("remote.create_request.{REQUEST_ID}"),
+                )
+            })
+            .expect("读取持久记录不得失败");
+        assert_eq!(raw, None, "缺行分支不得凭空重建原记录：{raw:?}");
+        const SENTINEL: &str = "{\"sentinel\":\"attr-missing-late-same-key-row\"}";
+        store
+            .with(|conn| {
+                crate::database::dao::settings::try_insert_setting_conn(
+                    conn,
+                    &format!("remote.create_request.{REQUEST_ID}"),
+                    SENTINEL,
+                )
+            })
+            .expect("写入同键新行必须成功");
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        let after = store
+            .with(|conn| {
+                crate::database::dao::settings::try_get_setting_conn(
+                    conn,
+                    &format!("remote.create_request.{REQUEST_ID}"),
+                )
+            })
+            .expect("读取同键新行不得失败");
+        assert_eq!(
+            after.as_deref(),
+            Some(SENTINEL),
+            "同键新行必须原样保留（不得被迟到 UPDATE 覆盖）"
+        );
+    }
+
+    /// **C-7 Major 回归（状态 GET：持久 done 是独立判据）**：内存任务簿自称
+    /// `done`，但持久记录仍是非终态 → 不得返回可导航的成功态（旧实现用内存态
+    /// 覆盖持久字段后只看 SID/归属非空）。
+    #[tokio::test]
+    async fn c05_status_done_from_memory_only_is_pending() {
+        const REQUEST_ID: &str = "req-c05-status-mem-done";
+        let hub = std::sync::Arc::new(CreateTaskHub::stub());
+        let state = create_state(
+            hub.clone(),
+            FakeInjector::ok(),
+            vec![],
+            create_host_default(),
+            vec![],
+            vec![],
+        );
+        persist_named_device(&state, "dev-c05-status-mem", "手机C05状态内存");
+        let project_path = "/tmp/c05-status-mem-done";
+        // 持久记录：受理时的非终态（无 SID、无归属）。
+        state.store.with(|conn| {
+            crate::database::dao::settings::try_set_setting_conn(
+                conn,
+                &format!("remote.create_request.{REQUEST_ID}"),
+                &serde_json::json!({
+                    "request_id": REQUEST_ID,
+                    "task_id": 1,
+                    "host_id": "test-host-stable",
+                    "tool": "claude",
+                    "project_path": project_path,
+                    "first_message": "hi",
+                    "has_active_session": false,
+                    "phase": "opening_terminal",
+                    "detail": null,
+                    "session_id": null,
+                    "spawned_pid": null,
+                    "uncertain": false
+                })
+                .to_string(),
+            )
+            .unwrap();
+        });
+        // 内存任务簿自称 done（含 SID/归属）——旧实现会据此返回可导航 done。
+        let id = hub
+            .reserve_for(
+                Some(REQUEST_ID.to_string()),
+                Some("claude".to_string()),
+                Some(project_path.to_string()),
+            )
+            .expect("占位");
+        assert_eq!(id, 1, "测试按 task_id=1 预置持久记录");
+        hub.update(id, |t| {
+            t.phase = "done".to_string();
+            t.session_id = Some("sid-memory-only".to_string());
+            t.launch_attribution = Some("launch_marker_env".to_string());
+        });
+        let r = router(state)
+            .oneshot(req(
+                "GET",
+                &format!(
+                    "/m/api/v1/session-create/status?requestId={REQUEST_ID}&expectedHostId=test-host-stable&tool=claude&projectPath={}",
+                    query_encode_for_test(project_path)
+                ),
+                Some("mam_device=dev-c05-status-mem"),
+                None,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 200);
+        let v: serde_json::Value = serde_json::from_str(&body_string(r).await).unwrap();
+        assert_eq!(v["phase"], "failed", "内存 done 不得替代持久 done：{v}");
+        assert_eq!(v["uncertain"], true, "{v}");
+        assert!(v["sessionId"].is_null(), "待核对不得带可导航 SID：{v}");
+        assert!(
+            v["detail"]
+                .as_str()
+                .is_some_and(|d| d.contains("CREATE_DONE_UNPROVEN")),
+            "降级原因必须可判读：{v}"
+        );
+    }
+
+    /// **C-7 Major 回归（状态 GET：无归属的持久 done 降级为待核对）**。
+    #[tokio::test]
+    async fn c05_status_persisted_done_requires_attribution() {
+        const REQUEST_ID: &str = "req-c05-status-no-attr";
+        let state = create_state(
+            std::sync::Arc::new(CreateTaskHub::stub()),
+            FakeInjector::ok(),
+            vec![],
+            create_host_default(),
+            vec![],
+            vec![],
+        );
+        persist_named_device(&state, "dev-c05-status-attr", "手机C05状态归属");
+        let project_path = "/tmp/c05-status-no-attr";
+        state.store.with(|conn| {
+            crate::database::dao::settings::try_set_setting_conn(
+                conn,
+                &format!("remote.create_request.{REQUEST_ID}"),
+                &serde_json::json!({
+                    "request_id": REQUEST_ID,
+                    "task_id": 9,
+                    "host_id": "test-host-stable",
+                    "tool": "claude",
+                    "project_path": project_path,
+                    "first_message": "hi",
+                    "has_active_session": false,
+                    "phase": "done",
+                    "detail": null,
+                    "session_id": "sid-without-attr",
+                    "spawned_pid": 42,
+                    "uncertain": false
+                })
+                .to_string(),
+            )
+            .unwrap();
+        });
+        let r = router(state)
+            .oneshot(req(
+                "GET",
+                &format!(
+                    "/m/api/v1/session-create/status?requestId={REQUEST_ID}&expectedHostId=test-host-stable&tool=claude&projectPath={}",
+                    query_encode_for_test(project_path)
+                ),
+                Some("mam_device=dev-c05-status-attr"),
+                None,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 200);
+        let v: serde_json::Value = serde_json::from_str(&body_string(r).await).unwrap();
+        assert_eq!(v["phase"], "failed", "缺归属的 done 必须降级：{v}");
+        assert_eq!(v["uncertain"], true, "{v}");
+        assert!(v["sessionId"].is_null(), "{v}");
+        assert!(v["launchAttribution"].is_null(), "{v}");
+    }
+
+    /// **C-7 正例回归（状态 GET：持久 done + 可信归属 = done）**：降级判据不得
+    /// 把合法记录一并误杀（否则用户永远拿不到自动跳转）。
+    #[tokio::test]
+    async fn c05_status_persisted_done_with_attribution_is_done() {
+        const REQUEST_ID: &str = "req-c05-status-proven";
+        let state = create_state(
+            std::sync::Arc::new(CreateTaskHub::stub()),
+            FakeInjector::ok(),
+            vec![],
+            create_host_default(),
+            vec![],
+            vec![],
+        );
+        persist_named_device(&state, "dev-c05-status-proven", "手机C05状态正例");
+        let project_path = "/tmp/c05-status-proven";
+        state.store.with(|conn| {
+            crate::database::dao::settings::try_set_setting_conn(
+                conn,
+                &format!("remote.create_request.{REQUEST_ID}"),
+                &serde_json::json!({
+                    "request_id": REQUEST_ID,
+                    "task_id": 11,
+                    "host_id": "test-host-stable",
+                    "tool": "claude",
+                    "project_path": project_path,
+                    "first_message": "hi",
+                    "has_active_session": false,
+                    "phase": "done",
+                    "detail": null,
+                    "session_id": "sid-proven",
+                    "spawned_pid": 42,
+                    "uncertain": false,
+                    "launch_attribution": "launch_marker_env"
+                })
+                .to_string(),
+            )
+            .unwrap();
+        });
+        let r = router(state)
+            .oneshot(req(
+                "GET",
+                &format!(
+                    "/m/api/v1/session-create/status?requestId={REQUEST_ID}&expectedHostId=test-host-stable&tool=claude&projectPath={}",
+                    query_encode_for_test(project_path)
+                ),
+                Some("mam_device=dev-c05-status-proven"),
+                None,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 200);
+        let v: serde_json::Value = serde_json::from_str(&body_string(r).await).unwrap();
+        assert_eq!(v["phase"], "done", "{v}");
+        assert_eq!(v["sessionId"], "sid-proven", "{v}");
+        assert_eq!(v["launchAttribution"], "launch_marker_env", "{v}");
+        assert_eq!(v["uncertain"], false, "{v}");
+    }
+
+    /// **C05（计划 §C05 反例 2）**：同目录旧会话 A 即便在「非基线候选 + 首句尾戳
+    /// 命中」里，只要没有已证实归属，就只能 materialize_unverified——不写 done、
+    /// sessionId 为空（前端无导航）。
+    #[tokio::test]
+    async fn c05_unverified_candidate_is_not_done() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("target")
+            .join("c05-unverified");
+        std::fs::create_dir_all(&dir).unwrap();
+        let dir_json = dir.display().to_string();
+        let mut hub = CreateTaskHub::stub_with(Box::new(|_, _, _| vec!["sid-old-a".to_string()]));
+        // 空基线（旧会话未被基线捕获）：A 是「命中尾戳的新候选」，仍只是疑似。
+        hub.baseline_sessions = Box::new(|_, _| Ok(std::collections::HashSet::new()));
+        let hub = std::sync::Arc::new(hub);
+        let state = create_state(
+            hub.clone(),
+            FakeInjector::ok(),
+            create_claude_ready_screens(),
+            create_host_default(),
+            vec![],
+            vec![],
+        );
+        persist_named_device(&state, "dev-c05-unverified", "手机C05疑似");
+        let app = router(state.clone());
+        let r = app
+            .oneshot(req(
+                "POST",
+                "/m/api/v1/session-create",
+                Some("mam_device=dev-c05-unverified"),
+                Some(
+                    &serde_json::json!({
+                        "tool": "claude",
+                        "projectPath": dir_json,
+                        "expectedHostId": "test-host-stable",
+                        "requestId": "req-c05-unverified",
+                    })
+                    .to_string(),
+                ),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 200);
+        let v: serde_json::Value = serde_json::from_str(&body_string(r).await).unwrap();
+        let id = v["taskId"].as_u64().expect("taskId");
+        let t = wait_terminal(&hub, id);
+        assert_eq!(t.phase, "failed", "无已证实归属不得 done");
+        assert!(t.uncertain, "疑似候选必须待核对");
+        assert!(t.session_id.is_none(), "未验证候选不得写 session_id");
+        assert!(
+            t.detail
+                .as_deref()
+                .is_some_and(|d| d.contains("sid-old-a") && d.contains("无法证明")),
+            "detail 必须点出疑似 sid 与无法证明：{:?}",
+            t.detail
+        );
+        let rows = wait_audit_rows_until(&state, |rows| rows.iter().any(|r| r.action == "create"));
+        let create = rows
+            .iter()
+            .find(|r| r.action == "create")
+            .expect("必须落 create 审计行");
+        assert_eq!(
+            create.result, "uncertain:materialize_unverified",
+            "{rows:?}"
+        );
+        assert_eq!(create.session_id, "");
+        assert!(
+            rows.iter()
+                .all(|r| !(r.action == "create" && r.result == "ok")),
+            "不得出现 create ok 行：{rows:?}"
+        );
+    }
+
+    /// **C05（计划 §C05 反例 4 正例）**：`launch_attribution` 返回的 sid 命中
+    /// 候选集合时，才允许 done：内存终态、持久记录、审计行三处一致。
+    #[tokio::test]
+    async fn c05_launch_attribution_verified_candidate_is_done() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("target")
+            .join("c05-verified");
+        std::fs::create_dir_all(&dir).unwrap();
+        let dir_json = dir.display().to_string();
+        let attributed =
+            std::sync::Arc::new(std::sync::Mutex::new(Vec::<(String, String, String)>::new()));
+        let seen = attributed.clone();
+        let mut hub =
+            CreateTaskHub::stub_with(Box::new(|_, _, _| vec!["sid-verified".to_string()]));
+        hub.launch_attribution = Box::new(move |request_id, tool, target_dir| {
+            seen.lock().unwrap().push((
+                request_id.to_string(),
+                tool.to_string(),
+                target_dir.to_string(),
+            ));
+            Some("sid-verified".to_string())
+        });
+        let hub = std::sync::Arc::new(hub);
+        let state = create_state(
+            hub.clone(),
+            FakeInjector::ok(),
+            create_claude_ready_screens(),
+            create_host_default(),
+            vec![],
+            vec![],
+        );
+        persist_named_device(&state, "dev-c05-verified", "手机C05正例");
+        let app = router(state.clone());
+        let r = app
+            .oneshot(req(
+                "POST",
+                "/m/api/v1/session-create",
+                Some("mam_device=dev-c05-verified"),
+                Some(
+                    &serde_json::json!({
+                        "tool": "claude",
+                        "projectPath": dir_json,
+                        "expectedHostId": "test-host-stable",
+                        "requestId": "req-c05-verified",
+                    })
+                    .to_string(),
+                ),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 200);
+        let v: serde_json::Value = serde_json::from_str(&body_string(r).await).unwrap();
+        // C05：受理回执同时回传原提交串与宿主实际目录（本平台无 canonical 差异）。
+        assert_eq!(v["projectPath"], dir_json, "{v}");
+        assert_eq!(
+            v["hostPath"], dir_json,
+            "受理响应 hostPath 必须是实际目录：{v}"
+        );
+        let id = v["taskId"].as_u64().expect("taskId");
+        let t = wait_terminal(&hub, id);
+        assert_eq!(t.phase, "done", "已证实归属才可 done");
+        assert_eq!(t.session_id.as_deref(), Some("sid-verified"));
+        assert!(!t.uncertain, "已证实完成不是待核对");
+        let calls = attributed.lock().unwrap().clone();
+        assert!(
+            calls.iter().any(
+                |(request_id, tool, target)| request_id == "req-c05-verified"
+                    && tool == "claude"
+                    && target == &dir_json
+            ),
+            "归属缝必须收到 requestId/tool/目录：{calls:?}"
+        );
+        let record =
+            persisted_create_request(&state, "req-c05-verified").expect("完成态必须落持久记录");
+        assert_eq!(record["phase"], "done", "{record}");
+        assert_eq!(record["session_id"], "sid-verified", "{record}");
+        assert_eq!(record["spawned_pid"], 4242, "{record}");
+        assert_eq!(record["uncertain"], false, "{record}");
+        let rows = wait_audit_rows_until(&state, |rows| rows.iter().any(|r| r.action == "create"));
+        let create = rows
+            .iter()
+            .find(|r| r.action == "create")
+            .expect("必须落 create 审计行");
+        assert_eq!(create.result, "ok", "{rows:?}");
+        assert_eq!(create.session_id, "sid-verified", "{rows:?}");
+    }
+
+    /// **C05（计划 §C05 反例 5）**：归属缝返回的 sid 不在命中候选集合里（例如
+    /// 被基线排除的旧 sid）时不得 done，按 unverified 收口。
+    #[tokio::test]
+    async fn c05_attribution_outside_matched_candidates_is_unverified() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("target")
+            .join("c05-attribution-miss");
+        std::fs::create_dir_all(&dir).unwrap();
+        let dir_json = dir.display().to_string();
+        let mut hub = CreateTaskHub::stub_with(Box::new(|_, _, _| {
+            vec!["sid-old".to_string(), "sid-new".to_string()]
+        }));
+        hub.baseline_sessions = Box::new(|_, _| {
+            let mut seen = std::collections::HashSet::new();
+            seen.insert("sid-old".to_string());
+            Ok(seen)
+        });
+        // 归属返回旧 sid（已被基线排除、不在 matched）→ 完成判定必须落空。
+        hub.launch_attribution = Box::new(|_, _, _| Some("sid-old".to_string()));
+        let hub = std::sync::Arc::new(hub);
+        let state = create_state(
+            hub.clone(),
+            FakeInjector::ok(),
+            create_claude_ready_screens(),
+            create_host_default(),
+            vec![],
+            vec![],
+        );
+        persist_named_device(&state, "dev-c05-attr-miss", "手机C05归属不命中");
+        let app = router(state.clone());
+        let r = app
+            .oneshot(req(
+                "POST",
+                "/m/api/v1/session-create",
+                Some("mam_device=dev-c05-attr-miss"),
+                Some(
+                    &serde_json::json!({
+                        "tool": "claude",
+                        "projectPath": dir_json,
+                        "expectedHostId": "test-host-stable",
+                        "requestId": "req-c05-attr-miss",
+                    })
+                    .to_string(),
+                ),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 200);
+        let v: serde_json::Value = serde_json::from_str(&body_string(r).await).unwrap();
+        let id = v["taskId"].as_u64().expect("taskId");
+        let t = wait_terminal(&hub, id);
+        assert_eq!(t.phase, "failed", "归属不在命中候选不得 done");
+        assert!(t.uncertain);
+        assert!(t.session_id.is_none());
+        assert!(
+            t.detail
+                .as_deref()
+                .is_some_and(|d| d.contains("sid-new") && d.contains("无法证明")),
+            "detail 应点出真正命中的疑似 sid（sid-new）：{:?}",
+            t.detail
+        );
+        let rows = wait_audit_rows_until(&state, |rows| rows.iter().any(|r| r.action == "create"));
+        let create = rows
+            .iter()
+            .find(|r| r.action == "create")
+            .expect("必须落 create 审计行");
+        assert_eq!(
+            create.result, "uncertain:materialize_unverified",
+            "{rows:?}"
+        );
+        assert!(
+            rows.iter()
+                .all(|r| !(r.action == "create" && r.result == "ok")),
+            "不得出现 create ok 行：{rows:?}"
+        );
+    }
+
+    /// **C05（完成态落账）**：done 必须先落账成功再发布。持久化故障时任务收口
+    /// `create_persist_failed` + uncertain，内存不得 done、不得写 sessionId；
+    /// 原请求持久记录绝不出现 done。
+    #[tokio::test]
+    async fn c05_done_persist_failure_never_publishes_done() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("target")
+            .join("c05-done-persist-fail");
+        std::fs::create_dir_all(&dir).unwrap();
+        let dir_json = dir.display().to_string();
+        // 发现缝首轮阻塞：待测试装好写入故障触发器后再放行到完成路径。
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel::<()>();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let entered_tx = std::sync::Mutex::new(entered_tx);
+        let release_rx = std::sync::Mutex::new(release_rx);
+        let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let call_count = calls.clone();
+        let mut hub = CreateTaskHub::stub_with(Box::new(move |_t, _s, _d| {
+            if call_count.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
+                let _ = entered_tx.lock().unwrap().send(());
+                let _ = release_rx
+                    .lock()
+                    .unwrap()
+                    .recv_timeout(std::time::Duration::from_secs(10));
+            }
+            vec!["sid-persist-fail".to_string()]
+        }));
+        hub.launch_attribution = Box::new(|_, _, _| Some("sid-persist-fail".to_string()));
+        let hub = std::sync::Arc::new(hub);
+        let state = create_state(
+            hub.clone(),
+            FakeInjector::ok(),
+            create_claude_ready_screens(),
+            create_host_default(),
+            vec![],
+            vec![],
+        );
+        persist_named_device(&state, "dev-c05-persist", "手机C05落账");
+        let app = router(state.clone());
+        let r = app
+            .clone()
+            .oneshot(req(
+                "POST",
+                "/m/api/v1/session-create",
+                Some("mam_device=dev-c05-persist"),
+                Some(
+                    &serde_json::json!({
+                        "tool": "claude",
+                        "projectPath": dir_json,
+                        "expectedHostId": "test-host-stable",
+                        "requestId": "req-c05-persist-done",
+                    })
+                    .to_string(),
+                ),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 200, "受理时首次落账成功");
+        entered_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("管线未进入物化轮询");
+        // 只阻断 create_request 键的后续**更新**（受理初态已唯一插入）：完成态落账
+        // 必失败。C-7 起持久化改为 UPDATE-only（禁止 REPLACE 覆盖重建），触发点
+        // 相应挂在 UPDATE 上——挂在 INSERT 上会测不到管线写路径。
+        state.store.with(|conn| {
+            conn.execute_batch(
+                "CREATE TRIGGER block_create_request_done
+                 BEFORE UPDATE ON settings
+                 WHEN NEW.key LIKE 'remote.create_request.%'
+                 BEGIN SELECT RAISE(ABORT, 'create request persist blocked'); END;",
+            )
+            .unwrap();
+        });
+        // **顺序铁律探针**：先由测试线程占住 DeviceStore 连接锁，再放行发现缝。
+        // 管线此时只能停在「完成态落账」这一步——若实现先发布 done 再落账，
+        // 这里会看到 done；正确实现必须仍是 waiting_materialize（落账未成功）。
+        let (lock_held_tx, lock_held_rx) = std::sync::mpsc::channel::<()>();
+        let (unlock_tx, unlock_rx) = std::sync::mpsc::channel::<()>();
+        let holder_store = state.store.clone();
+        let holder = std::thread::spawn(move || {
+            holder_store.with(|_| {
+                let _ = lock_held_tx.send(());
+                let _ = unlock_rx.recv_timeout(std::time::Duration::from_secs(10));
+            });
+        });
+        lock_held_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("测试线程未能占住存储锁");
+        let _ = release_tx.send(());
+        // 管线在锁外的前置步骤（filter/confirm/attribution）均为同步瞬时调用。
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        let mid = hub.snapshot(1).expect("任务必须在账本中");
+        assert_ne!(
+            mid.phase, "done",
+            "落账未成功前不得先发布 done：{}",
+            mid.phase
+        );
+        assert!(
+            mid.session_id.is_none(),
+            "落账未成功前不得写 sessionId：{:?}",
+            mid.session_id
+        );
+        let _ = unlock_tx.send(());
+        holder.join().unwrap();
+        let t = wait_terminal(&hub, 1);
+        assert_eq!(t.phase, "failed", "落账失败不得发布 done");
+        assert!(t.uncertain, "落账失败只能待核对");
+        assert!(t.session_id.is_none(), "不得写 sessionId / 不得跳转");
+        assert!(
+            t.detail
+                .as_deref()
+                .is_some_and(|d| d.contains("落账失败") && d.contains("待核对")),
+            "detail 必须反映落账失败待核对：{:?}",
+            t.detail
+        );
+        let rows = wait_audit_rows_until(&state, |rows| rows.iter().any(|r| r.action == "create"));
+        let create = rows
+            .iter()
+            .find(|r| r.action == "create")
+            .expect("必须落 create 审计行");
+        assert_eq!(create.result, "uncertain:create_persist_failed", "{rows:?}");
+        assert_eq!(create.session_id, "");
+        assert!(
+            rows.iter()
+                .all(|r| !(r.action == "create" && r.result == "ok")),
+            "不得出现 create ok 行：{rows:?}"
+        );
+        // 原请求持久记录：done 落账被阻断 → 绝不出现 done/session_id。
+        let record = persisted_create_request(&state, "req-c05-persist-done")
+            .expect("受理初态必须仍在持久账中");
+        assert_ne!(record["phase"], "done", "{record}");
+        assert!(record["session_id"].is_null(), "{record}");
+        // status 投影内存终态：failed + uncertain + 无 sessionId。
+        let status = app
+            .oneshot(req(
+                "GET",
+                &format!(
+                    "/m/api/v1/session-create/status?requestId=req-c05-persist-done&expectedHostId=test-host-stable&tool=claude&projectPath={}",
+                    query_encode_for_test(&dir_json)
+                ),
+                Some("mam_device=dev-c05-persist"),
+                None,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(status.status(), 200);
+        let status: serde_json::Value = serde_json::from_str(&body_string(status).await).unwrap();
+        assert_eq!(status["phase"], "failed", "{status}");
+        assert_eq!(status["uncertain"], true, "{status}");
+        assert!(status["sessionId"].is_null(), "{status}");
+    }
+
+    /// 注入器：按键全部成功、**只有文本注入失败**——用于把管线推到
+    /// `injecting_first` 再失败（`FakeInjector::failing` 会连按键一起失败，
+    /// 走不到该阶段）。
+    struct TextRejectInjector;
+
+    impl crate::inject::engine::Injector for TextRejectInjector {
+        fn name(&self) -> &'static str {
+            "text-reject"
+        }
+        fn locate_and_inject(&self, _pid: u32, _text: &str) -> Result<(), String> {
+            Err("注入通道拒绝（文本）".to_string())
+        }
+        fn locate_and_send_key_inner(&self, _pid: u32, _key: &str) -> Result<(), String> {
+            Ok(())
+        }
+    }
+
+    struct ZeroWriteInjector;
+
+    impl crate::inject::engine::Injector for ZeroWriteInjector {
+        fn locate_and_inject(&self, _: u32, _: &str) -> Result<(), String> {
+            Err("before first write".into())
+        }
+        fn locate_and_send_key_inner(&self, _: u32, _: &str) -> Result<(), String> {
+            Ok(())
+        }
+        fn locate_and_inject_spec_with_evidence(
+            &self,
+            _: u32,
+            _: &str,
+            _: &crate::inject::families::FamilySpec,
+        ) -> Result<(), crate::inject::engine::InjectFailure> {
+            Err(crate::inject::engine::InjectFailure {
+                message: "before first write".into(),
+                fact: crate::inject::engine::InjectWriteFact::NotWritten,
+            })
+        }
+    }
+
+    /// **C05 注入阶段失败 = 待核对（不是确定未启动）**：`inject_failed` 发生在首句
+    /// 注入动作期间——正文可能已进 composer，之后终端/用户仍可能让会话落盘。
+    /// 这类失败必须 uncertain（前端只给「返回看板查看」，不给普通重试），且不得
+    /// 写 done/sessionId。
+    #[tokio::test]
+    async fn c05_may_have_written_failure_is_uncertain_not_retryable() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("target")
+            .join("c05-inject-failed");
+        std::fs::create_dir_all(&dir).unwrap();
+        let dir_json = dir.display().to_string();
+        // 注入文本通道拒绝：内核在 idle 门走到 send_text → inject_failed。
+        let no_text: std::sync::Arc<dyn crate::inject::engine::Injector> =
+            std::sync::Arc::new(TextRejectInjector);
+        let hub = std::sync::Arc::new(CreateTaskHub::stub_with(Box::new(|_, _, _| {
+            // 即使目录里出现了同首句候选，无已证实归属也不得 done。
+            vec!["sid-should-not-bind".to_string()]
+        })));
+        let state = create_state(
+            hub.clone(),
+            no_text,
+            create_claude_ready_screens(),
+            create_host_default(),
+            vec![],
+            vec![],
+        );
+        persist_named_device(&state, "dev-c05-inject-fail", "手机C05注入失败");
+        let app = router(state.clone());
+        let r = app
+            .oneshot(req(
+                "POST",
+                "/m/api/v1/session-create",
+                Some("mam_device=dev-c05-inject-fail"),
+                Some(
+                    &serde_json::json!({
+                        "tool": "claude",
+                        "projectPath": dir_json,
+                        "expectedHostId": "test-host-stable",
+                        "requestId": "req-c05-inject-fail",
+                    })
+                    .to_string(),
+                ),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 200, "受理与管线失败分离");
+        let v: serde_json::Value = serde_json::from_str(&body_string(r).await).unwrap();
+        let id = v["taskId"].as_u64().expect("taskId");
+        let t = wait_terminal(&hub, id);
+        assert_eq!(t.phase, "failed", "注入失败不得 done");
+        assert!(
+            t.uncertain,
+            "注入阶段失败可能已写入正文，必须是待核对：{:?}",
+            t.detail
+        );
+        assert!(t.session_id.is_none(), "不得写 session_id / 不得跳转");
+        let record =
+            persisted_create_request(&state, "req-c05-inject-fail").expect("原请求持久记录保留");
+        assert_eq!(record["uncertain"], true, "{record}");
+        assert_ne!(record["phase"], "done", "{record}");
+        let rows = wait_audit_rows_until(&state, |rows| rows.iter().any(|r| r.action == "create"));
+        assert!(
+            rows.iter()
+                .all(|r| !(r.action == "create" && r.result == "ok")),
+            "不得出现 create ok 行：{rows:?}"
+        );
+        // **C-7**：可能已写 → 审计记 `uncertain:`，不得冒充确定失败。
+        let create = rows
+            .iter()
+            .find(|r| r.action == "create")
+            .expect("必须落 create 审计行");
+        assert_eq!(
+            create.result, "uncertain:inject_failed",
+            "可能已写必须记 uncertain 前缀：{rows:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn c05_zero_write_failure_is_retryable() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("target")
+            .join("c05-inject-failed");
+        std::fs::create_dir_all(&dir).unwrap();
+        let dir_json = dir.display().to_string();
+        let no_text: std::sync::Arc<dyn crate::inject::engine::Injector> =
+            std::sync::Arc::new(ZeroWriteInjector);
+        let hub = std::sync::Arc::new(CreateTaskHub::stub_with(Box::new(|_, _, _| {
+            // 即使目录里出现了同首句候选，无已证实归属也不得 done。
+            vec!["sid-should-not-bind".to_string()]
+        })));
+        let state = create_state(
+            hub.clone(),
+            no_text,
+            create_claude_ready_screens(),
+            create_host_default(),
+            vec![],
+            vec![],
+        );
+        persist_named_device(&state, "dev-c05-inject-fail", "手机C05注入失败");
+        let app = router(state.clone());
+        let r = app
+            .oneshot(req(
+                "POST",
+                "/m/api/v1/session-create",
+                Some("mam_device=dev-c05-inject-fail"),
+                Some(
+                    &serde_json::json!({
+                        "tool": "claude",
+                        "projectPath": dir_json,
+                        "expectedHostId": "test-host-stable",
+                        "requestId": "req-c05-inject-fail",
+                    })
+                    .to_string(),
+                ),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 200, "受理与管线失败分离");
+        let v: serde_json::Value = serde_json::from_str(&body_string(r).await).unwrap();
+        let id = v["taskId"].as_u64().expect("taskId");
+        let t = wait_terminal(&hub, id);
+        assert_eq!(t.phase, "failed", "注入失败不得 done");
+        assert!(!t.uncertain, "确证零写入必须允许重试：{:?}", t.detail);
+        assert!(t.session_id.is_none(), "不得写 session_id / 不得跳转");
+        let record =
+            persisted_create_request(&state, "req-c05-inject-fail").expect("原请求持久记录保留");
+        assert_eq!(record["uncertain"], false, "{record}");
+        assert_ne!(record["phase"], "done", "{record}");
+        let rows = wait_audit_rows_until(&state, |rows| rows.iter().any(|r| r.action == "create"));
+        assert!(
+            rows.iter()
+                .all(|r| !(r.action == "create" && r.result == "ok")),
+            "不得出现 create ok 行：{rows:?}"
+        );
+        // **C-7**：执行层确证未写 → 审计记 `zero_write:`（可安全重试的依据）。
+        let create = rows
+            .iter()
+            .find(|r| r.action == "create")
+            .expect("必须落 create 审计行");
+        assert_eq!(
+            create.result, "zero_write:inject_failed",
+            "确证零写必须记 zero_write 前缀：{rows:?}"
+        );
+    }
+
+    /// **C05 双路径契约**：`projectPath` 永远是原提交串，`hostPath` 是宿主实际
+    /// 目录；status 同时回传两者，身份核对仍只认 `projectPath`；旧记录缺
+    /// `host_path` 时反序列化为 None（响应 hostPath=null）。
+    #[tokio::test]
+    async fn c05_create_status_reports_submitted_and_host_paths() {
+        let state = create_state(
+            std::sync::Arc::new(CreateTaskHub::stub()),
+            std::sync::Arc::new(crate::inject::engine::RealInjector),
+            vec![],
+            create_host_default(),
+            vec![],
+            vec![],
+        );
+        persist_named_device(&state, "dev-c05-dual", "手机C05双路径");
+        let submitted = "/tmp/c05-submitted-path";
+        let host_path = "/tmp/c05-host-path";
+        let legacy_submitted = "/tmp/c05-legacy-submitted";
+        state.store.with(|conn| {
+            crate::database::dao::settings::try_set_setting_conn(
+                conn,
+                "remote.create_request.req-c05-dual",
+                &serde_json::json!({
+                    "request_id": "req-c05-dual",
+                    "task_id": 7,
+                    "host_id": "test-host-stable",
+                    "tool": "claude",
+                    "project_path": submitted,
+                    "host_path": host_path,
+                    "first_message": "hi",
+                    "has_active_session": false,
+                    "phase": "failed",
+                    "detail": "历史失败",
+                    "session_id": null,
+                    "spawned_pid": null,
+                    "uncertain": true
+                })
+                .to_string(),
+            )
+            .unwrap();
+            // 旧版本记录：无 host_path 字段（serde default → None）。
+            crate::database::dao::settings::try_set_setting_conn(
+                conn,
+                "remote.create_request.req-c05-legacy",
+                &serde_json::json!({
+                    "request_id": "req-c05-legacy",
+                    "task_id": 8,
+                    "host_id": "test-host-stable",
+                    "tool": "claude",
+                    "project_path": legacy_submitted,
+                    "first_message": "hi",
+                    "has_active_session": false,
+                    "phase": "failed",
+                    "detail": "历史失败",
+                    "session_id": null,
+                    "spawned_pid": null,
+                    "uncertain": true
+                })
+                .to_string(),
+            )
+            .unwrap();
+        });
+        let app = router(state);
+        // status：两条路径同时回传（身份核对用 projectPath 原提交串）。
+        let r = app
+            .clone()
+            .oneshot(req(
+                "GET",
+                &format!(
+                    "/m/api/v1/session-create/status?requestId=req-c05-dual&expectedHostId=test-host-stable&tool=claude&projectPath={}",
+                    query_encode_for_test(submitted)
+                ),
+                Some("mam_device=dev-c05-dual"),
+                None,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 200);
+        let v: serde_json::Value = serde_json::from_str(&body_string(r).await).unwrap();
+        assert_eq!(v["projectPath"], submitted, "{v}");
+        assert_eq!(v["hostPath"], host_path, "{v}");
+        // 用 hostPath 冒充 projectPath 就不算原请求 → 404。
+        let host_as_identity = app
+            .clone()
+            .oneshot(req(
+                "GET",
+                &format!(
+                    "/m/api/v1/session-create/status?requestId=req-c05-dual&expectedHostId=test-host-stable&tool=claude&projectPath={}",
+                    query_encode_for_test(host_path)
+                ),
+                Some("mam_device=dev-c05-dual"),
+                None,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(
+            host_as_identity.status(),
+            404,
+            "身份核对必须仍用 projectPath，hostPath 不能冒充"
+        );
+        // 旧记录缺 host_path → 反序列化 None，响应 hostPath=null。
+        let legacy = app
+            .clone()
+            .oneshot(req(
+                "GET",
+                &format!(
+                    "/m/api/v1/session-create/status?requestId=req-c05-legacy&expectedHostId=test-host-stable&tool=claude&projectPath={}",
+                    query_encode_for_test(legacy_submitted)
+                ),
+                Some("mam_device=dev-c05-dual"),
+                None,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(legacy.status(), 200);
+        let legacy: serde_json::Value = serde_json::from_str(&body_string(legacy).await).unwrap();
+        assert_eq!(legacy["projectPath"], legacy_submitted, "{legacy}");
+        assert!(
+            legacy["hostPath"].is_null(),
+            "旧记录缺 host_path 必须反序列化为 None：{legacy}"
+        );
+        // 同请求重放（受理回账臂）同时回传原提交串与宿主实际路径。
+        let replay = app
+            .clone()
+            .oneshot(req(
+                "POST",
+                "/m/api/v1/session-create",
+                Some("mam_device=dev-c05-dual"),
+                Some(
+                    &serde_json::json!({
+                        "tool": "claude",
+                        "projectPath": submitted,
+                        "expectedHostId": "test-host-stable",
+                        "requestId": "req-c05-dual"
+                    })
+                    .to_string(),
+                ),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(replay.status(), 200);
+        let replay: serde_json::Value = serde_json::from_str(&body_string(replay).await).unwrap();
+        assert_eq!(replay["projectPath"], submitted, "{replay}");
+        assert_eq!(replay["hostPath"], host_path, "{replay}");
+        // 旧记录重放：回账响应 hostPath=null（缺 host_path → None）。
+        let legacy_replay = app
+            .clone()
+            .oneshot(req(
+                "POST",
+                "/m/api/v1/session-create",
+                Some("mam_device=dev-c05-dual"),
+                Some(
+                    &serde_json::json!({
+                        "tool": "claude",
+                        "projectPath": legacy_submitted,
+                        "expectedHostId": "test-host-stable",
+                        "requestId": "req-c05-legacy"
+                    })
+                    .to_string(),
+                ),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(legacy_replay.status(), 200);
+        let legacy_replay: serde_json::Value =
+            serde_json::from_str(&body_string(legacy_replay).await).unwrap();
+        assert_eq!(legacy_replay["projectPath"], legacy_submitted);
+        assert!(
+            legacy_replay["hostPath"].is_null(),
+            "旧记录受理回账 hostPath 必须为 null：{legacy_replay}"
+        );
+        // requestId 为空：当前生产在受理前即拒绝（无可观测的 hostPath 字段）。
+        // 断言确定性 400，而不是伪造一个不存在的受理响应。`req_raw` 不补
+        // requestId（req 的夹具注入会补一个生成 id，掩盖空身份分支）。
+        let no_request_id = app
+            .oneshot(req_raw(
+                "POST",
+                "/m/api/v1/session-create",
+                Some("mam_device=dev-c05-dual"),
+                Some(
+                    &serde_json::json!({
+                        "tool": "claude",
+                        "projectPath": submitted,
+                        "expectedHostId": "test-host-stable",
+                        "requestId": ""
+                    })
+                    .to_string(),
+                ),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(no_request_id.status(), 400);
+        let no_request_id: serde_json::Value =
+            serde_json::from_str(&body_string(no_request_id).await).unwrap();
+        assert_eq!(
+            no_request_id["reasonCode"], "request_identity_required",
+            "{no_request_id}"
+        );
+    }
+
+    /// **C-7 反例（必验 2）**：原请求记录损坏（坏 JSON）且库可写——同 requestId
+    /// 再 POST 绝不能起第二窗口/重发首句；状态 GET 必须 503 request_unreadable
+    /// 而不是 404 no_task（404 会引导前端重新发起）。
+    #[tokio::test]
+    async fn c05_corrupt_create_request_is_unreadable_not_missing() {
+        let hub = std::sync::Arc::new(CreateTaskHub::stub());
+        let mut state = create_state(
+            hub.clone(),
+            FakeInjector::ok(),
+            create_claude_ready_screens(),
+            create_host_default(),
+            vec![],
+            vec![],
+        );
+        let spawns = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let spawn_count = spawns.clone();
+        std::sync::Arc::get_mut(&mut state)
+            .expect("独占 state")
+            .resume_spawner = std::sync::Arc::new(move |_: &crate::inject::resume::SpawnSpec| {
+            spawn_count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(())
+        });
+        persist_named_device(&state, "dev-c05-corrupt", "手机C05损坏");
+        // 已结束记录损坏：键存在但 JSON 不可解析（同 ID 再 POST 的场景）。
+        state.store.with(|conn| {
+            crate::database::dao::settings::try_set_setting_conn(
+                conn,
+                "remote.create_request.req-c05-corrupt",
+                "{not valid json",
+            )
+            .unwrap();
+        });
+        let app = router(state.clone());
+        let body = serde_json::json!({
+            "tool": "claude",
+            "projectPath": "/tmp/c05-corrupt",
+            "expectedHostId": "test-host-stable",
+            "requestId": "req-c05-corrupt"
+        })
+        .to_string();
+        let r = app
+            .clone()
+            .oneshot(req(
+                "POST",
+                "/m/api/v1/session-create",
+                Some("mam_device=dev-c05-corrupt"),
+                Some(&body),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(
+            r.status(),
+            503,
+            "坏记录必须按不可读拒绝，不得当缺行重新创建"
+        );
+        let v: serde_json::Value = serde_json::from_str(&body_string(r).await).unwrap();
+        assert_eq!(v["error"], "request_unreadable", "{v}");
+        assert_eq!(
+            spawns.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "不可读时绝不得起窗（第二窗口）"
+        );
+        assert!(
+            hub.snapshot(1).is_none(),
+            "不可读时不得占用单飞额度/登记任务：{:?}",
+            hub.snapshot(1)
+        );
+        // 原记录保持原样（不得被覆盖重建）。
+        let raw = state.store.with(|conn| {
+            crate::database::dao::settings::try_get_setting_conn(
+                conn,
+                "remote.create_request.req-c05-corrupt",
+            )
+            .unwrap()
+        });
+        assert_eq!(raw.as_deref(), Some("{not valid json"), "原记录不得被改写");
+        // 状态 GET：503 request_unreadable，不是 404。
+        let status = app
+            .clone()
+            .oneshot(req(
+                "GET",
+                &format!(
+                    "/m/api/v1/session-create/status?requestId=req-c05-corrupt&expectedHostId=test-host-stable&tool=claude&projectPath={}",
+                    query_encode_for_test("/tmp/c05-corrupt")
+                ),
+                Some("mam_device=dev-c05-corrupt"),
+                None,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(status.status(), 503, "读失败 → 503 而非 404");
+        let status: serde_json::Value = serde_json::from_str(&body_string(status).await).unwrap();
+        assert_eq!(status["error"], "request_unreadable", "{status}");
+        assert_eq!(spawns.load(std::sync::atomic::Ordering::SeqCst), 0);
+    }
+
+    /// **C-7 反例（必验 1/3）**：已结束记录完好且库可写——同 ID 再 POST 幂等回执
+    /// 原 taskId，零起窗、零注入；不同指纹 → request_conflict 且同样零副作用。
+    #[tokio::test]
+    async fn c05_completed_record_replay_is_idempotent_without_side_effects() {
+        let hub = std::sync::Arc::new(CreateTaskHub::stub());
+        let mut state = create_state(
+            hub.clone(),
+            FakeInjector::ok(),
+            create_claude_ready_screens(),
+            create_host_default(),
+            vec![],
+            vec![],
+        );
+        let spawns = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let spawn_count = spawns.clone();
+        std::sync::Arc::get_mut(&mut state)
+            .expect("独占 state")
+            .resume_spawner = std::sync::Arc::new(move |_: &crate::inject::resume::SpawnSpec| {
+            spawn_count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(())
+        });
+        persist_named_device(&state, "dev-c05-replay", "手机C05回放");
+        state.store.with(|conn| {
+            crate::database::dao::settings::try_set_setting_conn(
+                conn,
+                "remote.create_request.req-c05-replay",
+                &serde_json::json!({
+                    "request_id": "req-c05-replay",
+                    "task_id": 41,
+                    "host_id": "test-host-stable",
+                    "tool": "claude",
+                    "project_path": "/tmp/c05-replay",
+                    "host_path": "/tmp/c05-replay",
+                    "first_message": "hi",
+                    "has_active_session": false,
+                    "phase": "done",
+                    "detail": null,
+                    "session_id": "sid-replay",
+                    "spawned_pid": 1234,
+                    "uncertain": false,
+                    "launch_attribution": "launch_marker_env"
+                })
+                .to_string(),
+            )
+            .unwrap();
+        });
+        let app = router(state.clone());
+        let body = serde_json::json!({
+            "tool": "claude",
+            "projectPath": "/tmp/c05-replay",
+            "expectedHostId": "test-host-stable",
+            "requestId": "req-c05-replay"
+        })
+        .to_string();
+        let replay = app
+            .clone()
+            .oneshot(req(
+                "POST",
+                "/m/api/v1/session-create",
+                Some("mam_device=dev-c05-replay"),
+                Some(&body),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(replay.status(), 200, "同指纹重放按原记录回执");
+        let replay: serde_json::Value = serde_json::from_str(&body_string(replay).await).unwrap();
+        assert_eq!(replay["taskId"], 41, "{replay}");
+        // 不同指纹（同 requestId）→ request_conflict，同样零副作用。
+        let conflicting = app
+            .clone()
+            .oneshot(req(
+                "POST",
+                "/m/api/v1/session-create",
+                Some("mam_device=dev-c05-replay"),
+                Some(
+                    &serde_json::json!({
+                        "tool": "claude",
+                        "projectPath": "/tmp/c05-other-path",
+                        "expectedHostId": "test-host-stable",
+                        "requestId": "req-c05-replay"
+                    })
+                    .to_string(),
+                ),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(conflicting.status(), 409);
+        let conflicting: serde_json::Value =
+            serde_json::from_str(&body_string(conflicting).await).unwrap();
+        assert_eq!(conflicting["error"], "request_conflict", "{conflicting}");
+        // 两个方向都必须先查另一套受理记录，不能靠平台或程序不可用来碰巧拒绝。
+        state.store.with(|c| {
+            assert!(
+                crate::database::dao::opencode_creates::reserve_window_and_status(
+                    c,
+                    "dev-c05-replay",
+                    "req-window-replay",
+                    &[7; 32]
+                )
+                .unwrap()
+                .window
+            )
+        });
+        for (id, tool) in [
+            ("req-c05-replay", "opencode"),
+            ("req-window-replay", "claude"),
+        ] {
+            let body=serde_json::json!({"requestId":id,"tool":tool,"expectedHostId":TEST_HOST_ID,"projectPath":"/tmp/c05-replay"}).to_string();
+            let response = app
+                .clone()
+                .oneshot(req(
+                    "POST",
+                    "/m/api/v1/session-create",
+                    Some("mam_device=dev-c05-replay"),
+                    Some(&body),
+                ))
+                .await
+                .unwrap();
+            assert_eq!(response.status(), 409);
+            let payload: serde_json::Value =
+                serde_json::from_str(&body_string(response).await).unwrap();
+            assert_eq!(payload["error"], "request_conflict", "{payload}");
+        }
+        assert!(persisted_create_request(&state, "req-window-replay").is_none());
+        assert!(!state
+            .store
+            .with(
+                |c| crate::database::dao::opencode_creates::window_intent_exists(
+                    c,
+                    "dev-c05-replay",
+                    "req-c05-replay"
+                )
+            )
+            .unwrap());
+
+        assert_eq!(
+            spawns.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "幂等回放与冲突拒绝都不许起窗"
+        );
+        // 原记录仍是最初那一份（未被覆盖重建）。
+        let record = persisted_create_request(&state, "req-c05-replay").expect("原记录仍在");
+        assert_eq!(record["session_id"], "sid-replay", "{record}");
+        assert_eq!(record["spawned_pid"], 1234, "{record}");
+    }
+
+    /// **C-7 / C-8 正例（必验 4/5）**：已证归属的创建一次、首句一次；正常完成后
+    /// 状态回执带 `launchAttribution = launch_marker_env`，`done` 可导航。
+    #[tokio::test]
+    async fn c05_verified_launch_reports_attribution_and_injects_once() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("target")
+            .join("c05-verified-attribution");
+        std::fs::create_dir_all(&dir).unwrap();
+        let dir_json = dir.display().to_string();
+        let fake = FakeInjector::ok();
+        let mut hub =
+            CreateTaskHub::stub_with(Box::new(|_, _, _| vec!["sid-attributed".to_string()]));
+        hub.launch_attribution = Box::new(|_, _, _| Some("sid-attributed".to_string()));
+        let hub = std::sync::Arc::new(hub);
+        let state = create_state(
+            hub.clone(),
+            fake.clone(),
+            create_claude_ready_screens(),
+            create_host_default(),
+            vec![],
+            vec![],
+        );
+        persist_named_device(&state, "dev-c05-attr-ok", "手机C05归属正例");
+        let app = router(state.clone());
+        let r = app
+            .oneshot(req(
+                "POST",
+                "/m/api/v1/session-create",
+                Some("mam_device=dev-c05-attr-ok"),
+                Some(
+                    &serde_json::json!({
+                        "tool": "claude",
+                        "projectPath": dir_json,
+                        "expectedHostId": "test-host-stable",
+                        "requestId": "req-c05-attr-ok"
+                    })
+                    .to_string(),
+                ),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 200);
+        let t = wait_terminal(&hub, 1);
+        assert_eq!(t.phase, "done");
+        assert_eq!(t.session_id.as_deref(), Some("sid-attributed"));
+        assert_eq!(
+            t.launch_attribution.as_deref(),
+            Some("launch_marker_env"),
+            "首键前已证归属必须如实呈现"
+        );
+        // 首句只注入一次（假注入器记录全部文本调用）。
+        let texts = fake.recorded();
+        assert_eq!(texts.len(), 1, "首句只发一次：{texts:?}");
+        // 持久记录同步带归属来源。
+        let record =
+            persisted_create_request(&state, "req-c05-attr-ok").expect("完成态必须落持久记录");
+        assert_eq!(
+            record["launch_attribution"], "launch_marker_env",
+            "{record}"
+        );
+    }
+
+    /// **归属证据落账 × 已落账终态（数据完整性）**：归属证据块写的是**非终态字段**
+    /// （launch_attribution/spawned_pid）。若此刻持久记录已是 `done`（含真实
+    /// session_id），拿受理快照直接覆写会把终态相位降级回 `opening_terminal` 并
+    /// 抹掉真实 session_id——前端会因此跳到错误会话或丢失结果。写前必须回读，
+    /// 终态（done/failed）一律跳过落账。
+    ///
+    /// 夹具：`pid_finder` 是管线中归属落账之前的同步停点——闭包内把受理记录预置
+    /// 为 done + 真实 session_id，再返回已证归属锚点。随后的第一个 pacer 步距
+    /// （dialog 屏读前）必然发生在归属证据块之后：在那里抓拍持久记录，即本块
+    /// 写点的直接产物。物化发现缝返回空表：管线以 materialize_timeout 收口，
+    /// 失败臂回读已落账终态并按 `already_done` 采纳，不改写记录。
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn c05_attribution_persist_does_not_downgrade_terminal_record() {
+        const REQUEST_ID: &str = "req-c05-attr-done";
+        // create_state 内部自建内存库：先建 state 拿到 store，再把带 store 的 hub
+        // 换进 state。DeviceStore 是 Clone 的 Owned(Arc<Mutex<Connection>>)，闭包
+        // 与测试侧共享同一连接。
+        let mut state = create_state(
+            std::sync::Arc::new(CreateTaskHub::stub()),
+            FakeInjector::ok(),
+            create_claude_ready_screens(),
+            create_host_default(),
+            vec![],
+            vec![],
+        );
+        let store = state.store.clone();
+        // 归属证据块之后的首个 pacer 步距抓拍点：armed 由 pid_finder 置位（它是
+        // 归属落账之前的同步停点），pacer 首次在置位后被调用即本块写入刚完成。
+        let armed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let observed: std::sync::Arc<std::sync::Mutex<Option<String>>> =
+            std::sync::Arc::new(std::sync::Mutex::new(None));
+        let plant_store = store.clone();
+        let plant_armed = armed.clone();
+        let pacer_store = store.clone();
+        let pacer_armed = armed.clone();
+        let pacer_observed = observed.clone();
+        let mut hub = CreateTaskHub::stub();
+        hub.launch_attribution = Box::new(|_, _, _| Some("sid-attributed".to_string()));
+        hub.pid_finder = Box::new(move |_, _, _| {
+            // 归属落账之前的停点：把受理记录推成已落账 done 终态（含真实 sid）。
+            plant_store.with(|conn| {
+                let key = format!("remote.create_request.{REQUEST_ID}");
+                let raw = crate::database::dao::settings::try_get_setting_conn(conn, &key)
+                    .expect("读取受理记录不得失败")
+                    .expect("受理记录必须先于 pid_finder 落库");
+                let mut value: serde_json::Value =
+                    serde_json::from_str(&raw).expect("受理记录必须是合法 JSON");
+                value["phase"] = serde_json::json!("done");
+                value["detail"] = serde_json::Value::Null;
+                value["session_id"] = serde_json::json!("real-sid-keep-me");
+                value["spawned_pid"] = serde_json::json!(4321);
+                value["uncertain"] = serde_json::json!(false);
+                conn.execute(
+                    "UPDATE settings SET value = ?2 WHERE key = ?1",
+                    rusqlite::params![key, serde_json::to_string(&value).unwrap()],
+                )
+                .expect("测试预置的 done 记录必须写入成功");
+            });
+            plant_armed.store(true, std::sync::atomic::Ordering::SeqCst);
+            Ok(CreatePidAnchor {
+                pid: 4242,
+                launch_attribution: Some(crate::inject::create::LAUNCH_ATTRIBUTION_MARKER_ENV),
+            })
+        });
+        hub.pacer = Box::new(move |_| {
+            // 只抓首个「归属落账之后」的瞬间，后续轮次不再覆盖。
+            if pacer_armed.swap(false, std::sync::atomic::Ordering::SeqCst) {
+                let raw = pacer_store.with(|conn| {
+                    crate::database::dao::settings::try_get_setting_conn(
+                        conn,
+                        &format!("remote.create_request.{REQUEST_ID}"),
+                    )
+                    .expect("读取持久记录不得失败")
+                    .expect("原请求记录必须存在")
+                });
+                *pacer_observed.lock().unwrap_or_else(|e| e.into_inner()) = Some(raw);
+            }
+        });
+        let hub = std::sync::Arc::new(hub);
+        std::sync::Arc::get_mut(&mut state)
+            .expect("独占 state")
+            .create_hub = hub.clone();
+        persist_named_device(&state, "dev-c05-attr-done", "手机C05归属终态保护");
+        let td = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).expect("tempdir_in");
+        let dir = td.path().join("attr-done").to_string_lossy().to_string();
+        let r = router(state.clone())
+            .oneshot(req(
+                "POST",
+                "/m/api/v1/session-create",
+                Some("mam_device=dev-c05-attr-done"),
+                Some(
+                    &serde_json::json!({
+                        "tool": "claude",
+                        "projectPath": dir,
+                        "firstMessage": "attr-done",
+                        "expectedHostId": "test-host-stable",
+                        "requestId": REQUEST_ID
+                    })
+                    .to_string(),
+                ),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 200, "受理回执不等待管线结果");
+        // 同步点：管线收口（物化发现缝为空 → materialize_timeout）。pacer 抓拍
+        // 发生在此前，收口后读取即为归属证据块写点的直接产物。
+        let t = wait_terminal_within(&hub, 1, 2_000);
+        // 核心断言：归属证据块写完那一刻，记录不得被降级为 opening_terminal。
+        let at_write = observed
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+            .expect("pacer 未在归属落账后触发——夹具失效");
+        let at_write: serde_json::Value = serde_json::from_str(&at_write)
+            .unwrap_or_else(|e| panic!("归属落账后记录必须仍是合法 JSON：{e}"));
+        assert_eq!(
+            at_write["session_id"], "real-sid-keep-me",
+            "归属证据落账抹掉了真实 session_id：{at_write}"
+        );
+        assert_eq!(
+            at_write["phase"], "done",
+            "归属证据落账把已落账终态降级了（受理快照写回 opening_terminal）：{at_write}"
+        );
+        assert_eq!(
+            t.phase, "done",
+            "内存态必须采纳已落账的 done 终态，不得发布失败"
+        );
+        assert_eq!(t.session_id.as_deref(), Some("real-sid-keep-me"));
+        // 核心断言（二）：管线收口后持久记录同样不得被改写。
+        let raw = store
+            .with(|conn| {
+                crate::database::dao::settings::try_get_setting_conn(
+                    conn,
+                    &format!("remote.create_request.{REQUEST_ID}"),
+                )
+            })
+            .expect("读取持久记录不得失败")
+            .expect("原请求记录必须存在");
+        let record: serde_json::Value = serde_json::from_str(&raw)
+            .unwrap_or_else(|e| panic!("持久记录必须是合法 JSON（原始串 {raw:?}）：{e}"));
+        assert_eq!(
+            record["phase"], "done",
+            "管线收口后终态被改写（应为 done）：{record}"
+        );
+        assert_eq!(
+            record["session_id"], "real-sid-keep-me",
+            "管线收口后真实 session_id 丢失：{record}"
+        );
+    }
+
+    /// **归属证据落账 × Unreadable（数据完整性）**：归属证据块回读原记录不可读
+    /// （`db_read_failed` 瞬时读错或 `record_corrupt` 真损坏）时，不得拿受理快照
+    /// 覆盖原记录（契约：`Unreadable` 不得覆盖原记录）。跳过落账不得阻塞管线：
+    /// 内存态仍须推进到终态并保留已证归属。
+    ///
+    /// 夹具：`pid_finder` 闭包内把记录改成不可解析串，随后返回已证归属锚点——
+    /// 归属证据块回读必得 `Unreadable`。
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn c05_attribution_persist_skips_unreadable_record() {
+        const REQUEST_ID: &str = "req-c05-attr-unreadable";
+        const CORRUPT: &str = "{corrupt-attr";
+        let mut state = create_state(
+            std::sync::Arc::new(CreateTaskHub::stub()),
+            FakeInjector::ok(),
+            create_claude_ready_screens(),
+            create_host_default(),
+            vec![],
+            vec![],
+        );
+        let store = state.store.clone();
+        let corrupt_store = store.clone();
+        let mut hub = CreateTaskHub::stub();
+        hub.launch_attribution = Box::new(|_, _, _| Some("sid-attributed".to_string()));
+        hub.pid_finder = Box::new(move |_, _, _| {
+            // 归属落账之前的停点：把受理记录改成不可解析串。
+            corrupt_store.with(|conn| {
+                conn.execute(
+                    "UPDATE settings SET value = ?2 WHERE key = ?1",
+                    rusqlite::params![format!("remote.create_request.{REQUEST_ID}"), CORRUPT],
+                )
+                .expect("测试注入的损坏写必须成功");
+            });
+            Ok(CreatePidAnchor {
+                pid: 4242,
+                launch_attribution: Some(crate::inject::create::LAUNCH_ATTRIBUTION_MARKER_ENV),
+            })
+        });
+        let hub = std::sync::Arc::new(hub);
+        std::sync::Arc::get_mut(&mut state)
+            .expect("独占 state")
+            .create_hub = hub.clone();
+        persist_named_device(&state, "dev-c05-attr-unreadable", "手机C05归属不可读");
+        let td = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).expect("tempdir_in");
+        let dir = td
+            .path()
+            .join("attr-unreadable")
+            .to_string_lossy()
+            .to_string();
+        let r = router(state.clone())
+            .oneshot(req(
+                "POST",
+                "/m/api/v1/session-create",
+                Some("mam_device=dev-c05-attr-unreadable"),
+                Some(
+                    &serde_json::json!({
+                        "tool": "claude",
+                        "projectPath": dir,
+                        "firstMessage": "attr-unreadable",
+                        "expectedHostId": "test-host-stable",
+                        "requestId": REQUEST_ID
+                    })
+                    .to_string(),
+                ),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 200, "受理回执不等待管线结果");
+        // 跳过着账不得阻塞管线：内存态仍必须推进（final failed + 已证归属）。
+        let t = wait_terminal_within(&hub, 1, 2_000);
+        assert_ne!(
+            t.phase, "opening_terminal",
+            "归属证据落账跳过不得把管线卡在 opening_terminal"
+        );
+        assert_eq!(
+            t.launch_attribution.as_deref(),
+            Some(crate::inject::create::LAUNCH_ATTRIBUTION_MARKER_ENV),
+            "已证归属必须保留在内存态"
+        );
+        // 核心断言：不可读记录逐字节保持原样（不得被受理快照覆盖）。
+        let raw = store
+            .with(|conn| {
+                crate::database::dao::settings::try_get_setting_conn(
+                    conn,
+                    &format!("remote.create_request.{REQUEST_ID}"),
+                )
+            })
+            .expect("读取持久记录不得失败");
+        assert_eq!(
+            raw.as_deref(),
+            Some(CORRUPT),
+            "归属证据落账覆盖了不可读的原请求记录——瞬时读错时记录可能完好甚至已是 \
+             done，覆盖即数据损坏；原记录必须保持原样"
+        );
+    }
+
+    /// **C-8 反例（必验 4）**：锚定成功但**归属未证明**（pid_finder 返回
+    /// `launch_attribution = None`）——零处置键、零正文、不写 done；原请求保留
+    /// 待核对，`launch_attribution` 如实为 None。
+    #[tokio::test]
+    async fn c05_unproven_attribution_sends_no_keys_or_text() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("target")
+            .join("c05-unproven-attribution");
+        std::fs::create_dir_all(&dir).unwrap();
+        let dir_json = dir.display().to_string();
+        let fake = FakeInjector::ok();
+        let mut hub = CreateTaskHub::stub_with(Box::new(|_, _, _| vec!["sid-x".to_string()]));
+        // 找到了候选 pid，但没有任何可核实的关联 → 未证明。
+        hub.pid_finder = Box::new(|_, _, _| {
+            Ok(CreatePidAnchor {
+                pid: 9999,
+                launch_attribution: None,
+            })
+        });
+        let hub = std::sync::Arc::new(hub);
+        let state = create_state(
+            hub.clone(),
+            fake.clone(),
+            create_claude_ready_screens(),
+            create_host_default(),
+            vec![],
+            vec![],
+        );
+        persist_named_device(&state, "dev-c05-attr-unproven", "手机C05未证明");
+        let app = router(state.clone());
+        let r = app
+            .oneshot(req(
+                "POST",
+                "/m/api/v1/session-create",
+                Some("mam_device=dev-c05-attr-unproven"),
+                Some(
+                    &serde_json::json!({
+                        "tool": "claude",
+                        "projectPath": dir_json,
+                        "expectedHostId": "test-host-stable",
+                        "requestId": "req-c05-attr-unproven"
+                    })
+                    .to_string(),
+                ),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 200);
+        // C-8：spawn → pid_finder → attribution fail-closed 需要比常规 3s 更长的窗口
+        // （`wait_terminal` 的 600×5ms 对这条多段管线的端到端用例偏紧）。
+        let t = wait_terminal_within(&hub, 1, 1_200);
+        assert_eq!(t.phase, "failed", "归属未证明不得 done");
+        assert!(t.uncertain, "归属未证明必须待核对");
+        assert!(t.session_id.is_none());
+        assert!(
+            t.launch_attribution.is_none(),
+            "launch_attribution 必须如实为 None：{:?}",
+            t.launch_attribution
+        );
+        assert_eq!(
+            t.spawned_pid,
+            Some(9999),
+            "已起窗/已见候选 pid 的事实要保留（供人工核对现场）"
+        );
+        assert!(
+            fake.recorded_keys().is_empty(),
+            "零处置键：{:?}",
+            fake.recorded_keys()
+        );
+        assert!(fake.recorded().is_empty(), "零正文：{:?}", fake.recorded());
+        let record =
+            persisted_create_request(&state, "req-c05-attr-unproven").expect("原请求必须保留");
+        assert_eq!(record["phase"], "failed", "{record}");
+        assert_eq!(record["uncertain"], true, "{record}");
+        assert!(record["launch_attribution"].is_null(), "{record}");
+        let rows = wait_audit_rows_until(&state, |rows| rows.iter().any(|r| r.action == "create"));
+        let create = rows
+            .iter()
+            .find(|r| r.action == "create")
+            .expect("必须落 create 审计行");
+        assert_eq!(create.result, "zero_write:attribution_unproven", "{rows:?}");
+        assert!(
+            rows.iter()
+                .all(|r| r.action != "dialog" && r.action != "send"),
+            "零处置键/零正文必须体现为无 dialog/send 审计行：{rows:?}"
+        );
+    }
+
+    /// **发布顺序回归（TDD 红→绿）**：失败终态必须**先落账、后发布内存态**——
+    /// 与成功路径同一条纪律（见 `api.rs` 完成臂注释「先持久化成功，再发布 done」）。
+    ///
+    /// 缺陷形态（已定位）：`fail_create_task` 原先先 `create_hub.update` 把内存态跳到
+    /// `failed`，再 `load + persist` 落账；两者之间有一个真实窗口（一次 DB 往返 +
+    /// 序列化）。`wait_terminal_within` 每 5ms 轮询 hub，一旦看到 `failed` 立即读库，
+    /// 恰落在窗口内 → 全量并发时必失败、单跑通过（测试放大了产品缺陷）。
+    ///
+    /// **同步点修正（评审指出旧版盲区）**：旧版用「测试持有内存库连接锁」造窗口，
+    /// 但管线最先卡在 `load_create_request` 的读锁上，而不是真正的 UPDATE 上——
+    /// 若有人只把发布挪到「回读之后、UPDATE 之前」（用户可见缺陷与原始版本完全
+    /// 相同），锁窗内根本看不到发布，旧测试仍会通过。现改用
+    /// `api::persist_gate`：闸门装在 `persist_create_request` 内、`serde_json::
+    /// to_string` 之后、`st.store.with(...)` 之前，到达即代表「回读已完成、真实
+    /// UPDATE 尚未执行」。
+    ///
+    /// 用例流程（不靠加长等待、不靠时序裕量）：
+    /// 1. 装闸（key = 本请求 id）——其它 create 用例并行调用 `persist_create_request`
+    ///    时 key 不符立即返回，零影响；
+    /// 2. POST → 200，`arrived` 到达 = 管线已停在真实 UPDATE 之前；
+    /// 3. **到达瞬间断言**：内存态不得已是 `failed`/`done`——持久写还没发生，
+    ///    正确实现绝不应当已发布终态（否则即「发布先于落账」，RED）；
+    /// 4. 放闸后收口：内存/持久双终态、`uncertain`、真实失败原因 detail；
+    /// 5. `hits == 1` + TEMP 触发器 `updates == 1`：失败终态只写一次持久记录。
+    #[tokio::test]
+    async fn c05_failure_persists_terminal_state_before_publishing_memory_phase() {
+        const REQUEST_ID: &str = "req-c05-fail-order";
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("target")
+            .join("c05-fail-order");
+        std::fs::create_dir_all(&dir).unwrap();
+        let dir_json = dir.display().to_string();
+        let fake = FakeInjector::ok();
+        let mut hub = CreateTaskHub::stub_with(Box::new(|_, _, _| vec!["sid-x".to_string()]));
+        // 锚定成功但归属未证明：必然走 fail_create_task（与 C-8 反例同一入口）。
+        hub.pid_finder = Box::new(|_, _, _| {
+            Ok(CreatePidAnchor {
+                pid: 9999,
+                launch_attribution: None,
+            })
+        });
+        let hub = std::sync::Arc::new(hub);
+        let state = create_state(
+            hub.clone(),
+            fake.clone(),
+            create_claude_ready_screens(),
+            create_host_default(),
+            vec![],
+            vec![],
+        );
+        persist_named_device(&state, "dev-c05-fail-order", "手机C05发布顺序");
+        // 只写一次的证据（一）：给本请求行挂 TEMP 统计触发器（仅存在于本测试
+        // 自建内存库）——计的是**真实 UPDATE 落库次数**（settings.value 行）。
+        state.store.with(|conn| {
+            conn.execute_batch(
+                "CREATE TEMP TABLE create_request_updates (n INTEGER NOT NULL);
+                 INSERT INTO create_request_updates (n) VALUES (0);
+                 CREATE TEMP TRIGGER count_create_request_update
+                 AFTER UPDATE OF value ON settings
+                 WHEN NEW.key = 'remote.create_request.req-c05-fail-order'
+                 BEGIN
+                     UPDATE create_request_updates SET n = n + 1;
+                 END;",
+            )
+            .unwrap();
+        });
+        // 只写一次的证据（二）：闸门命中次数（persist_create_request 进入真实
+        // UPDATE 之前的次数）。触发计数证明「落库次数」，命中计数证明「落账调用
+        // 次数」——两者都为 1 才排除「少写一次」与「补写一次」两种偏差。
+        // 装闸须在 POST 之前：管线是 detached 的，装晚了会错过停点。
+        let gate = super::api::persist_gate::install(REQUEST_ID);
+        let app = router(state.clone());
+        let r = app
+            .oneshot(req(
+                "POST",
+                "/m/api/v1/session-create",
+                Some("mam_device=dev-c05-fail-order"),
+                Some(
+                    &serde_json::json!({
+                        "tool": "claude",
+                        "projectPath": dir_json,
+                        "expectedHostId": "test-host-stable",
+                        "requestId": REQUEST_ID
+                    })
+                    .to_string(),
+                ),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 200);
+        // 管线已走到「回读完成、真实 UPDATE 尚未执行」这一刻。
+        gate.wait_arrived(std::time::Duration::from_secs(30))
+            .expect("管线未到达 persist_create_request 写前闸门（30s 超时）");
+        // **关键断言**：持久写尚未发生时，内存态不得已是终态。
+        // 若此处看到 failed/done，说明发布先于落账——进程恰好在此窗口内被杀/
+        // 重启，重启收口只能给出通用「主机重启后…」文案，真实原因随之丢失。
+        let at_gate = hub.snapshot(1).expect("任务 1 必须存在");
+        assert!(
+            at_gate.phase != "failed" && at_gate.phase != "done",
+            "发布顺序缺陷：持久写入前内存态已发布终态（phase={}）——发布先于落账；\
+             此窗口内进程被杀/重启，用户会看到假「启动中」，真实原因会退化成通用重启文案",
+            at_gate.phase
+        );
+        gate.release();
+        // 放闸后收口：内存终态与真实失败原因。
+        let t = wait_terminal_within(&hub, 1, 1_200);
+        assert_eq!(t.phase, "failed");
+        assert!(t.uncertain, "归属未证明必须待核对");
+        assert_eq!(t.spawned_pid, Some(9999));
+        assert!(t.launch_attribution.is_none());
+        assert!(fake.recorded_keys().is_empty(), "零处置键");
+        assert!(fake.recorded().is_empty(), "零正文");
+        let record = persisted_create_request(&state, REQUEST_ID).expect("原请求必须保留");
+        assert_eq!(record["phase"], "failed", "{record}");
+        assert_eq!(record["uncertain"], true, "{record}");
+        assert!(record["launch_attribution"].is_null(), "{record}");
+        assert!(
+            record["detail"]
+                .as_str()
+                .unwrap_or("")
+                .contains("CREATE_ATTRIBUTION_UNPROVEN"),
+            "持久态必须保留真实失败原因（attribution_unproven），而不是重启后的通用文案：{record}"
+        );
+        let updates: i64 = state.store.with(|conn| {
+            conn.query_row("SELECT n FROM create_request_updates", [], |row| row.get(0))
+                .unwrap()
+        });
+        assert_eq!(updates, 1, "失败终态只允许推进一次持久记录（不多写）");
+        // 落账调用次数同为 1：排除「调了两次 persist（一次落库成功一次补写）」。
+        assert_eq!(
+            gate.hits(),
+            1,
+            "persist_create_request 只允许被本请求命中一次（失败终态只写一次）"
+        );
+    }
+
+    /// **panic 兜底 × Unreadable（数据损坏级回归）**：管线 panic 后回读原请求
+    /// 记录若不可读，兜底**不得**用受理时的旧快照改写该记录。
+    ///
+    /// 为什么这是真缺陷：panic 兜底只在 `handle.await.is_err()`（管线闭包已
+    /// unwind）时进入。`done` 在该路径上**可达**——管线可能已
+    /// `persist_create_request(done)` 却还没发布内存 `done` 就 panic，此时内存
+    /// 仍非终态（不走 `reached_terminal` 早退）；若回读因 DB 瞬时错误/部分损坏
+    /// 返回 `Unreadable`，拿受理快照改写成 `failed` 落库，就把**已成功记录写成
+    /// 失败**。`CreateRequestRead` 文档的不变式明写：`Unreadable` 不得覆盖原记录。
+    ///
+    /// 夹具：spawner 闭包内先把该请求键的 JSON 破坏（内存库真实 UPDATE），再
+    /// panic。`spawn_blocking` 内的 panic 被 tokio 捕获为 `JoinError`（不杀测试
+    /// 进程），这正是本夹具能成立的前提——兜底分支因此收到「管线已 panic」。
+    ///
+    /// 断言核心：键值必须仍是测试写入的损坏串（未被任何持久写覆盖），且不能被
+    /// 解析成含 `phase: failed` 的合法 JSON；同时内存态必须收口为
+    /// `failed + uncertain`（单飞额度已释放，不永久占位）。
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn c05_panic_fallback_never_overwrites_unreadable_record() {
+        const REQUEST_ID: &str = "req-c05-panic-unreadable";
+        // 测试写入的损坏串：故意不是合法 JSON（模拟 DB 瞬时错误/部分损坏的形态）。
+        const CORRUPT: &str = "{corrupt-c05-panic-unreadable";
+        let hub = std::sync::Arc::new(CreateTaskHub::stub());
+        let mut state = create_state(
+            hub.clone(),
+            FakeInjector::ok(),
+            vec![],
+            create_host_default(),
+            vec![],
+            vec![],
+        );
+        // 先 clone 存储句柄（Owned(Arc<Mutex<Connection>>) 共享同一内存库），供
+        // spawner 闭包在 panic 前破坏持久记录。
+        let store = state.store.clone();
+        let corrupt_store = store.clone();
+        std::sync::Arc::get_mut(&mut state)
+            .expect("独占 state")
+            .resume_spawner = std::sync::Arc::new(move |_: &crate::inject::resume::SpawnSpec| {
+            // 记录已在 reserve_create_request 落库（phase=opening_terminal）；
+            // 把它改成不可解析的坏 JSON，再让管线 panic——模拟「已落账但回读
+            // 不可读」的最坏组合。
+            corrupt_store.with(|conn| {
+                conn.execute(
+                    "UPDATE settings SET value = ?2 WHERE key = ?1",
+                    rusqlite::params![format!("remote.create_request.{REQUEST_ID}"), CORRUPT],
+                )
+                .expect("测试注入的损坏写必须成功");
+            });
+            panic!("测试注入的管线 panic");
+        });
+        persist_named_device(&state, "dev-c05-panic-unreadable", "手机C05兜底不可读");
+        let td = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).expect("tempdir_in");
+        let dir = td
+            .path()
+            .join("panic-unreadable")
+            .to_string_lossy()
+            .to_string();
+        let app = router(state.clone());
+        let r = app
+            .oneshot(req(
+                "POST",
+                "/m/api/v1/session-create",
+                Some("mam_device=dev-c05-panic-unreadable"),
+                Some(
+                    &serde_json::json!({
+                        "tool": "claude",
+                        "projectPath": dir,
+                        "firstMessage": "panic-unreadable",
+                        "expectedHostId": "test-host-stable",
+                        "requestId": REQUEST_ID
+                    })
+                    .to_string(),
+                ),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 200, "受理回执不等待管线结果");
+        // 兜底收口：内存态 failed + uncertain（单飞额度释放）。
+        let t = wait_terminal_within(&hub, 1, 1_200);
+        assert_eq!(t.phase, "failed");
+        assert!(t.uncertain, "panic 兜底必须待核对（结果未知）");
+        // **核心断言**：不可读记录不得被覆盖。
+        let raw = store
+            .with(|conn| {
+                crate::database::dao::settings::try_get_setting_conn(
+                    conn,
+                    &format!("remote.create_request.{REQUEST_ID}"),
+                )
+            })
+            .expect("读取持久记录不得失败");
+        assert_eq!(
+            raw.as_deref(),
+            Some(CORRUPT),
+            "panic 兜底覆盖了不可读的原请求记录——覆盖不可读记录会把可能已落账的\
+             成功结果（done 可达）写成失败，属数据损坏级缺陷；原记录必须保持原样"
+        );
+        let parsed = serde_json::from_str::<serde_json::Value>(raw.as_deref().unwrap_or(""));
+        assert!(
+            parsed.is_err(),
+            "不可读记录不得被改写成合法 JSON（尤其含 phase=failed 的失败账）：{raw:?}"
+        );
+        assert!(
+            !raw.as_deref()
+                .unwrap_or("")
+                .contains("\"phase\":\"failed\""),
+            "覆盖不可读记录会把可能已落账的成功结果写成失败（出现 failed 终态账）：{raw:?}"
+        );
+        // 单飞额度已释放：任务簿里不得残留非终态任务。
+        let remaining_non_terminal: Vec<u64> = hub
+            .tasks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .filter(|(_, task)| task.phase != "done" && task.phase != "failed")
+            .map(|(id, _)| *id)
+            .collect();
+        assert!(
+            remaining_non_terminal.is_empty(),
+            "兜底发布后不得残留非终态任务（会永久占用单飞额度）：{remaining_non_terminal:?}"
+        );
+    }
+
+    /// **panic 兜底 × 可读记录（「该写时要写」互补回归）**：与
+    /// `c05_panic_fallback_never_overwrites_unreadable_record` 互补——那条用例
+    /// 只锁「不可读 → 不写」，本用例锁「可读 → **必须写**」。
+    ///
+    /// 缺口实证：若把 panic 兜底里的 `persist_create_request(&watch_st, &settled)`
+    /// 整段删掉，旧用例三条断言（记录保持损坏 / 内存 failed / 无非终态残留）
+    /// 仍然全绿——「panic 兜底确实会落账」这个行为无人守护。本用例就是为它
+    /// 补的守护：记录在 panic 前保持可读（phase=opening_terminal），兜底必须把
+    /// 它推进为 `failed + uncertain` 的合法 JSON，且 detail 是用户可以照着做
+    /// 的原文文案（不是重启后的通用「主机重启后…」）。
+    ///
+    /// 夹具：spawner 闭包内**不破坏记录**，直接 panic——`spawn_blocking` 把
+    /// panic 捕获为 `JoinError`（不杀测试进程），兜底分支因此收到「管线已 panic」。
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn c05_panic_fallback_persists_failed_on_readable_record() {
+        const REQUEST_ID: &str = "req-c05-panic-readable";
+        // 与 `api.rs` 兜底分支内的 DETAIL 常量同文（该常量是局部 const，测试
+        // 无法直接引用；逐字相等是行为契约的一部分——文案变了这里必须同步）。
+        const DETAIL: &str = "创建管线异常中止，结果待核对——请返回看板手动核对";
+        let hub = std::sync::Arc::new(CreateTaskHub::stub());
+        let mut state = create_state(
+            hub.clone(),
+            FakeInjector::ok(),
+            vec![],
+            create_host_default(),
+            vec![],
+            vec![],
+        );
+        // spawner 即 panic：管线在确认受理（领域记录已落库）之后、任何终态写入
+        // 之前 unwind。不破坏记录——兜底回读应得到可读的 opening_terminal。
+        std::sync::Arc::get_mut(&mut state)
+            .expect("独占 state")
+            .resume_spawner = std::sync::Arc::new(move |_: &crate::inject::resume::SpawnSpec| {
+            panic!("测试注入的管线 panic");
+        });
+        persist_named_device(&state, "dev-c05-panic-readable", "手机C05兜底可读");
+        let td = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).expect("tempdir_in");
+        let dir = td
+            .path()
+            .join("panic-readable")
+            .to_string_lossy()
+            .to_string();
+        let app = router(state.clone());
+        let r = app
+            .oneshot(req(
+                "POST",
+                "/m/api/v1/session-create",
+                Some("mam_device=dev-c05-panic-readable"),
+                Some(
+                    &serde_json::json!({
+                        "tool": "claude",
+                        "projectPath": dir,
+                        "firstMessage": "panic-readable",
+                        "expectedHostId": "test-host-stable",
+                        "requestId": REQUEST_ID
+                    })
+                    .to_string(),
+                ),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 200, "受理回执不等待管线结果");
+        // 兜底收口：内存态 failed + uncertain（单飞额度释放）。
+        let t = wait_terminal_within(&hub, 1, 1_200);
+        assert_eq!(t.phase, "failed");
+        assert!(t.uncertain, "panic 兜底必须待核对（结果未知）");
+        // 核心断言（「该写时要写」）：回读可读记录，必须已被兜底推进为失败终态。
+        // 读原始串而非 `persisted_create_request`（后者把解析失败折叠成 None，
+        // 无法区分「没写」与「写坏了」）。
+        let raw = state
+            .store
+            .with(|conn| {
+                crate::database::dao::settings::try_get_setting_conn(
+                    conn,
+                    &format!("remote.create_request.{REQUEST_ID}"),
+                )
+            })
+            .expect("读取持久记录不得失败")
+            .expect("原请求记录必须存在（受理阶段已落库）");
+        // ⑥ 落账成功而非被跳过：原始串必须是合法 JSON 且可按记录形态反序列化。
+        let parsed: serde_json::Value = serde_json::from_str(&raw).unwrap_or_else(|e| {
+            panic!("panic 兜底未落账：记录不是合法 JSON（原始串 {raw:?}）：{e}")
+        });
+        assert_eq!(
+            parsed.get("request_id").and_then(|v| v.as_str()),
+            Some(REQUEST_ID),
+            "落账记录必须是本请求：{raw}"
+        );
+        // ⑤ 持久态三字段：phase/uncertain/detail 与兜底文案。
+        assert_eq!(
+            parsed.get("phase").and_then(|v| v.as_str()),
+            Some("failed"),
+            "panic 兜底必须把可读记录推进为 failed：{raw}"
+        );
+        assert_eq!(
+            parsed.get("uncertain").and_then(|v| v.as_bool()),
+            Some(true),
+            "panic 兜底必须落 uncertain=true（结果未知，禁止普通重试）：{raw}"
+        );
+        assert_eq!(
+            parsed.get("detail").and_then(|v| v.as_str()),
+            Some(DETAIL),
+            "持久态 detail 必须是兜底原文文案（重启后用户仍能看到可执行指引）：{raw}"
+        );
+        // ⑦ 内存态与持久态一致（同一收口结论，不是两套账）。
+        assert_eq!(
+            parsed.get("phase").and_then(|v| v.as_str()),
+            Some(t.phase.as_str()),
+            "内存态与持久态 phase 必须一致：内存 {} / 持久 {raw}",
+            t.phase
+        );
+    }
+
+    /// **失败臂 × 持久记录已是 done（数据损坏级回归）**：`fail_create_task` 在落账
+    /// 前回读原记录若发现已是 `done`，不得把真实成功改写成失败。
+    ///
+    /// 为什么 `done` 在失败路径上也可见：`persist_create_request(done)` 可能返回
+    /// `Err` 而**实际已写入**——SQLite 外部 `AFTER UPDATE` 触发器的 `RAISE(FAIL)`
+    /// 语义会保留报错前已执行的修改；未来也可能出现其它写者。此时用失败态覆盖
+    /// 就是数据损坏。
+    ///
+    /// 夹具：`resume_spawner` 在起窗时（pid 锚定之前）模拟外部写者把持久记录推进
+    /// 成功终态，随后 `pid_finder` 返回归属未证明 → 管线必然调用
+    /// `fail_create_task`。期望：持久记录保持 done，内存采纳该终态，create 审计
+    /// 行仍然落库（失败尝试同样要留痕，但结果记为
+    /// `superseded_by_persisted_done attempted=<code>`，不声称终态为失败）。
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn c05_fail_arm_does_not_downgrade_persisted_done() {
+        const REQUEST_ID: &str = "req-c05-fail-done";
+        let mut hub = CreateTaskHub::stub();
+        // 锚定失败（归属未证明）：管线进入 fail_create_task。
+        hub.pid_finder =
+            Box::new(|_, _, _| Err("CREATE_ATTRIBUTION_UNPROVEN: 测试强制归属未证明".to_string()));
+        let hub = std::sync::Arc::new(hub);
+        let mut state = create_state(
+            hub.clone(),
+            FakeInjector::ok(),
+            vec![],
+            create_host_default(),
+            vec![],
+            vec![],
+        );
+        let store = state.store.clone();
+        std::sync::Arc::get_mut(&mut state)
+            .expect("独占 state")
+            .resume_spawner = std::sync::Arc::new(move |_: &crate::inject::resume::SpawnSpec| {
+            // 受理记录已在 reserve_create_request 落库；把它推进为 done 终态
+            // （保留其余字段，模拟「成功已落账但失败臂仍被触发」）。
+            let key = format!("remote.create_request.{REQUEST_ID}");
+            store.with(|conn| {
+                let raw = crate::database::dao::settings::try_get_setting_conn(conn, &key)
+                    .expect("读取受理记录不得失败")
+                    .expect("受理记录必须已落库");
+                let mut value: serde_json::Value =
+                    serde_json::from_str(&raw).expect("受理记录必须是合法 JSON");
+                value["phase"] = serde_json::json!("done");
+                value["detail"] = serde_json::Value::Null;
+                value["session_id"] = serde_json::json!("sid-external-done");
+                value["uncertain"] = serde_json::json!(false);
+                conn.execute(
+                    "UPDATE settings SET value = ?2 WHERE key = ?1",
+                    rusqlite::params![key, serde_json::to_string(&value).unwrap()],
+                )
+                .expect("测试注入的外部落账必须成功");
+            });
+            Ok(())
+        });
+        persist_named_device(&state, "dev-c05-fail-done", "手机C05失败臂终态保护");
+        let td = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).expect("tempdir_in");
+        let dir = td.path().join("fail-done").to_string_lossy().to_string();
+        let r = router(state.clone())
+            .oneshot(req(
+                "POST",
+                "/m/api/v1/session-create",
+                Some("mam_device=dev-c05-fail-done"),
+                Some(
+                    &serde_json::json!({
+                        "tool": "claude",
+                        "projectPath": dir,
+                        "firstMessage": "fail-done",
+                        "expectedHostId": "test-host-stable",
+                        "requestId": REQUEST_ID
+                    })
+                    .to_string(),
+                ),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 200, "受理回执不等待管线结果");
+        // 内存态必须采纳已落账的 done 终态，不得发布失败。
+        let t = wait_terminal_within(&hub, 1, 1_200);
+        assert_eq!(
+            t.phase, "done",
+            "持久终态已是 done：fail_create_task 不得把真实成功改写成失败"
+        );
+        assert_eq!(t.session_id.as_deref(), Some("sid-external-done"));
+        assert!(!t.uncertain, "已落账的成功终态不是待核对");
+        // 原始记录不得被失败态覆盖。
+        let raw = state
+            .store
+            .with(|conn| {
+                crate::database::dao::settings::try_get_setting_conn(
+                    conn,
+                    &format!("remote.create_request.{REQUEST_ID}"),
+                )
+            })
+            .expect("读取持久记录不得失败")
+            .expect("原请求记录必须存在");
+        let record: serde_json::Value = serde_json::from_str(&raw)
+            .unwrap_or_else(|e| panic!("持久记录必须是合法 JSON（原始串 {raw:?}）：{e}"));
+        assert_eq!(
+            record["phase"], "done",
+            "fail_create_task 覆盖了已落账的成功终态：{record}"
+        );
+        assert_eq!(
+            record["session_id"], "sid-external-done",
+            "失败覆盖会抹掉真实 session_id：{record}"
+        );
+        // 审计职责不因终态归属而消失：create 审计行仍必须落库（记录本次失败尝试）。
+        // **修复 4**：采纳成功终态时结果不得写成 `failed:<code>`（内存 done / 审计
+        // failed 的矛盾），改为 `superseded_by_persisted_done attempted=<code>`。
+        let rows = wait_audit_rows_until(&state, |rows| rows.iter().any(|r| r.action == "create"));
+        let create = rows
+            .iter()
+            .find(|r| r.action == "create")
+            .expect("必须保留 create 审计行（本函数对审计的职责）");
+        assert_eq!(
+            create.result, "superseded_by_persisted_done attempted=attribution_unproven",
+            "{rows:?}"
+        );
+    }
+
+    /// **失败臂 × Unreadable（数据完整性优先）**：回读原记录不可读时（`db_read_failed`
+    /// 瞬时读错或 `record_corrupt` 真损坏），失败臂不得拿受理快照写 `failed`
+    /// 覆盖原记录——瞬时读错时记录可能完好、甚至已是 `done`。代价：持久态可能
+    /// 停在 `opening_terminal`，重启后 GET 走通用「主机重启后…」文案（数据完整性
+    /// 优先于文案精度的可接受降级）。
+    ///
+    /// 夹具：`resume_spawner` 在起窗前把原记录破坏为不可解析串，随后 `pid_finder`
+    /// 返回归属未证明 → 管线进入 `fail_create_task`，回读必得 `Unreadable`。
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn c05_fail_arm_never_overwrites_unreadable_record() {
+        const REQUEST_ID: &str = "req-c05-fail-unreadable";
+        const CORRUPT: &str = "{corrupt-c05-fail-unreadable";
+        let mut hub = CreateTaskHub::stub();
+        hub.pid_finder =
+            Box::new(|_, _, _| Err("CREATE_ATTRIBUTION_UNPROVEN: 测试强制归属未证明".to_string()));
+        let hub = std::sync::Arc::new(hub);
+        let mut state = create_state(
+            hub.clone(),
+            FakeInjector::ok(),
+            vec![],
+            create_host_default(),
+            vec![],
+            vec![],
+        );
+        let store = state.store.clone();
+        let corrupt_store = store.clone();
+        std::sync::Arc::get_mut(&mut state)
+            .expect("独占 state")
+            .resume_spawner = std::sync::Arc::new(move |_: &crate::inject::resume::SpawnSpec| {
+            corrupt_store.with(|conn| {
+                conn.execute(
+                    "UPDATE settings SET value = ?2 WHERE key = ?1",
+                    rusqlite::params![format!("remote.create_request.{REQUEST_ID}"), CORRUPT],
+                )
+                .expect("测试注入的损坏写必须成功");
+            });
+            Ok(())
+        });
+        persist_named_device(&state, "dev-c05-fail-unreadable", "手机C05失败臂不可读");
+        let td = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).expect("tempdir_in");
+        let dir = td
+            .path()
+            .join("fail-unreadable")
+            .to_string_lossy()
+            .to_string();
+        let r = router(state.clone())
+            .oneshot(req(
+                "POST",
+                "/m/api/v1/session-create",
+                Some("mam_device=dev-c05-fail-unreadable"),
+                Some(
+                    &serde_json::json!({
+                        "tool": "claude",
+                        "projectPath": dir,
+                        "firstMessage": "fail-unreadable",
+                        "expectedHostId": "test-host-stable",
+                        "requestId": REQUEST_ID
+                    })
+                    .to_string(),
+                ),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 200, "受理回执不等待管线结果");
+        // 内存仍必须收口为 failed + uncertain（单飞额度释放），但不得写库。
+        let t = wait_terminal_within(&hub, 1, 1_200);
+        assert_eq!(t.phase, "failed");
+        assert!(t.uncertain, "归属未证明必须待核对");
+        // 核心断言：不可读记录不得被任何持久写覆盖。
+        let raw = store
+            .with(|conn| {
+                crate::database::dao::settings::try_get_setting_conn(
+                    conn,
+                    &format!("remote.create_request.{REQUEST_ID}"),
+                )
+            })
+            .expect("读取持久记录不得失败");
+        assert_eq!(
+            raw.as_deref(),
+            Some(CORRUPT),
+            "失败臂覆盖了不可读的原请求记录——瞬时读错时记录可能完好甚至已是 \
+             done，覆盖即数据损坏；原记录必须保持原样"
+        );
+        // 审计行仍必须写（失败尝试留痕）。
+        let rows = wait_audit_rows_until(&state, |rows| rows.iter().any(|r| r.action == "create"));
+        let create = rows
+            .iter()
+            .find(|r| r.action == "create")
+            .expect("必须保留 create 审计行");
+        assert_eq!(create.result, "zero_write:attribution_unproven", "{rows:?}");
+        // 单飞额度已释放：不得残留非终态任务。
+        let remaining_non_terminal: Vec<u64> = hub
+            .tasks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .filter(|(_, task)| task.phase != "done" && task.phase != "failed")
+            .map(|(id, _)| *id)
+            .collect();
+        assert!(
+            remaining_non_terminal.is_empty(),
+            "收口后不得残留非终态任务（会永久占用单飞额度）：{remaining_non_terminal:?}"
+        );
+    }
+
+    /// **完成臂 × Unreadable（不盲目宣称成功）**：完成臂回读原记录不可读时不得用
+    /// `record.clone()`（受理快照：`spawned_pid: None`、`launch_attribution: None`）
+    /// 写 `done`——那会抹掉真实 `session_id`/归属，而 `done` 决定前端能否导航，
+    /// 错误 session_id 会跳到错误会话。无法可靠落账 → 不宣称成功，按待核对收口
+    /// （与 persist 失败同一处置）。
+    ///
+    /// 夹具：物化轮询的 `confirm_probe`（完成判定前最后一次回调）把原记录破坏为
+    /// 不可解析串；此后完成臂回读必得 `Unreadable`。
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn c05_done_arm_unreadable_record_is_unknown_not_done() {
+        const REQUEST_ID: &str = "req-c05-done-unreadable";
+        const CORRUPT: &str = "{corrupt-c05-done-unreadable";
+        let mut hub = CreateTaskHub::stub_with(Box::new(|_, _, _| vec!["sid-x".to_string()]));
+        hub.launch_attribution = Box::new(|_, _, _| Some("sid-x".to_string()));
+        let hub = std::sync::Arc::new(hub);
+        let mut state = create_state(
+            hub.clone(),
+            FakeInjector::ok(),
+            create_claude_ready_screens(),
+            create_host_default(),
+            vec![],
+            vec![],
+        );
+        let store = state.store.clone();
+        let corrupt_store = store.clone();
+        let corrupted = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let corrupted_flag = corrupted.clone();
+        std::sync::Arc::get_mut(&mut state)
+            .expect("独占 state")
+            .confirm_probe = std::sync::Arc::new(move |_, _, _| {
+            // 只在首次命中时破坏记录：此时归属已落账，完成臂回读将不可读。
+            if !corrupted_flag.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                corrupt_store.with(|conn| {
+                    conn.execute(
+                        "UPDATE settings SET value = ?2 WHERE key = ?1",
+                        rusqlite::params![format!("remote.create_request.{REQUEST_ID}"), CORRUPT],
+                    )
+                    .expect("测试注入的损坏写必须成功");
+                });
+            }
+            true
+        });
+        persist_named_device(&state, "dev-c05-done-unreadable", "手机C05完成臂不可读");
+        let td = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).expect("tempdir_in");
+        let dir = td
+            .path()
+            .join("done-unreadable")
+            .to_string_lossy()
+            .to_string();
+        let r = router(state.clone())
+            .oneshot(req(
+                "POST",
+                "/m/api/v1/session-create",
+                Some("mam_device=dev-c05-done-unreadable"),
+                Some(
+                    &serde_json::json!({
+                        "tool": "claude",
+                        "projectPath": dir,
+                        "firstMessage": "done-unreadable",
+                        "expectedHostId": "test-host-stable",
+                        "requestId": REQUEST_ID
+                    })
+                    .to_string(),
+                ),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 200, "受理回执不等待管线结果");
+        let t = wait_terminal_within(&hub, 1, 2_000);
+        assert_eq!(
+            t.phase, "failed",
+            "完成臂在落账不可靠时不得宣称 done（不得发布可导航成功态）"
+        );
+        assert!(t.uncertain, "结果未知必须待核对");
+        assert!(t.session_id.is_none(), "不得发布 session_id / 不得跳转");
+        assert!(
+            t.detail
+                .as_deref()
+                .unwrap_or_default()
+                .contains("CREATE_PERSIST_FAILED"),
+            "detail 必须按待核对收口：{:?}",
+            t.detail
+        );
+        // 核心断言：不可读记录不得被改成 done（写库即覆盖真实 session_id 风险）。
+        let raw = store
+            .with(|conn| {
+                crate::database::dao::settings::try_get_setting_conn(
+                    conn,
+                    &format!("remote.create_request.{REQUEST_ID}"),
+                )
+            })
+            .expect("读取持久记录不得失败");
+        assert_eq!(
+            raw.as_deref(),
+            Some(CORRUPT),
+            "完成臂覆盖了不可读的原请求记录——受理快照会抹掉真实 session_id/归属，\
+             写 done 即可能让前端跳到错误会话；原记录必须保持原样"
+        );
+        // 审计：不得出现 create ok 行。
+        let rows = wait_audit_rows_until(&state, |rows| rows.iter().any(|r| r.action == "create"));
+        assert!(
+            rows.iter()
+                .all(|r| !(r.action == "create" && r.result == "ok")),
+            "不得出现 create ok 行：{rows:?}"
+        );
+        assert!(
+            rows.iter()
+                .any(|r| r.action == "create" && r.result == "uncertain:create_persist_failed"),
+            "必须落 create 失败审计行：{rows:?}"
+        );
+    }
+
+    /// **修复 1 回归（Blocker）：瞬时读错恢复后不得写 failed**。
+    ///
+    /// 缺陷链路：完成臂读到 `Unreadable` → 拒绝写 `done` → 转 `fail_create_task`；
+    /// 收口函数内部**再读一次**，若这次瞬时读错已恢复（读到 `opening_terminal`），
+    /// 旧实现就写 `failed` 落库——而此刻管线已持有 `verified = Some(sid)`（本次创建
+    /// 确实成功）的证据。把已知成功记成失败，用户看到失败提示后会重开新请求 →
+    /// 第二个窗口 + 重复首句。
+    ///
+    /// 夹具（确定性两次读）：`confirm_probe` 首次命中时**先备份**原记录再破坏 JSON；
+    /// `load_gate` 在完成臂那次不可读读完之后、返回调用方之前停住，测试把记录恢复
+    /// 为备份的合法串再放行——失败收口的第二次读因此读到 `Loaded(opening_terminal)`。
+    ///
+    /// 核心断言：持久记录的 phase **不是** `failed`（保持恢复后的 `opening_terminal`）；
+    /// 内存态收口为待核对（`failed + uncertain`，单飞额度释放）。
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn c05_done_arm_unreadable_recovery_does_not_write_failed() {
+        const REQUEST_ID: &str = "req-c05-done-unreadable-recovery";
+        const CORRUPT: &str = "{corrupt-c05-done-unreadable-recovery";
+        let mut hub = CreateTaskHub::stub_with(Box::new(|_, _, _| vec!["sid-x".to_string()]));
+        hub.launch_attribution = Box::new(|_, _, _| Some("sid-x".to_string()));
+        let hub = std::sync::Arc::new(hub);
+        let mut state = create_state(
+            hub.clone(),
+            FakeInjector::ok(),
+            create_claude_ready_screens(),
+            create_host_default(),
+            vec![],
+            vec![],
+        );
+        let store = state.store.clone();
+        let probe_store = store.clone();
+        // 备份的原始合法记录（受理 + 归属落账后的形态，phase=opening_terminal）。
+        let backup = std::sync::Arc::new(std::sync::Mutex::new(None::<String>));
+        let backup_in_probe = backup.clone();
+        let corrupted = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let corrupted_flag = corrupted.clone();
+        std::sync::Arc::get_mut(&mut state)
+            .expect("独占 state")
+            .confirm_probe = std::sync::Arc::new(move |_, _, _| {
+            // 只在首次命中时备份+破坏：此时归属已落账，完成臂回读将不可读。
+            if !corrupted_flag.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                probe_store.with(|conn| {
+                    let key = format!("remote.create_request.{REQUEST_ID}");
+                    let raw = crate::database::dao::settings::try_get_setting_conn(conn, &key)
+                        .expect("读取受理记录不得失败")
+                        .expect("受理记录必须已落库");
+                    *backup_in_probe.lock().unwrap_or_else(|e| e.into_inner()) = Some(raw);
+                    conn.execute(
+                        "UPDATE settings SET value = ?2 WHERE key = ?1",
+                        rusqlite::params![key, CORRUPT],
+                    )
+                    .expect("测试注入的损坏写必须成功");
+                });
+            }
+            true
+        });
+        // 闸门须在 POST 之前装：管线是 detached 的，装晚了会错过停点。
+        let load_gate = super::api::load_gate::install(REQUEST_ID);
+        persist_named_device(
+            &state,
+            "dev-c05-done-unreadable-recovery",
+            "手机C05完成臂读错恢复",
+        );
+        let td = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).expect("tempdir_in");
+        let dir = td
+            .path()
+            .join("done-unreadable-recovery")
+            .to_string_lossy()
+            .to_string();
+        let r = router(state.clone())
+            .oneshot(req(
+                "POST",
+                "/m/api/v1/session-create",
+                Some("mam_device=dev-c05-done-unreadable-recovery"),
+                Some(
+                    &serde_json::json!({
+                        "tool": "claude",
+                        "projectPath": dir,
+                        "firstMessage": "done-unreadable-recovery",
+                        "expectedHostId": "test-host-stable",
+                        "requestId": REQUEST_ID
+                    })
+                    .to_string(),
+                ),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 200, "受理回执不等待管线结果");
+        // 完成臂第一次读得 Unreadable，管线停在本闸内。
+        load_gate
+            .wait_arrived(std::time::Duration::from_secs(30))
+            .expect("完成臂未在 30s 内读到不可读记录（load_gate 未命中）");
+        // 闸内把记录恢复为备份的合法串——模拟「瞬时读错已恢复」。
+        let restored = backup
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+            .expect("confirm_probe 必须已备份原记录");
+        store.with(|conn| {
+            conn.execute(
+                "UPDATE settings SET value = ?2 WHERE key = ?1",
+                rusqlite::params![format!("remote.create_request.{REQUEST_ID}"), restored],
+            )
+            .expect("测试恢复记录必须成功");
+        });
+        load_gate.release();
+        // 内存态收口：failed + uncertain（单飞额度释放，不得卡在非终态）。
+        let t = wait_terminal_within(&hub, 1, 2_000);
+        assert_eq!(t.phase, "failed", "结果未知必须收口为待核对失败态");
+        assert!(t.uncertain, "结果未知必须待核对");
+        // **核心断言**：失败收口的第二次回读已恢复可读，仍不得写 failed。
+        let raw = store
+            .with(|conn| {
+                crate::database::dao::settings::try_get_setting_conn(
+                    conn,
+                    &format!("remote.create_request.{REQUEST_ID}"),
+                )
+            })
+            .expect("读取持久记录不得失败")
+            .expect("恢复后的原记录必须存在");
+        let parsed: serde_json::Value = serde_json::from_str(&raw)
+            .unwrap_or_else(|e| panic!("持久记录必须是合法 JSON（原始串 {raw:?}）：{e}"));
+        assert_ne!(
+            parsed["phase"], "failed",
+            "瞬时读错恢复后不得凭空写 failed——此刻管线已持有 verified 证据，写 failed \
+             等于把已知成功记成失败，用户会重开新请求造成第二个窗口 + 重复首句：{parsed}"
+        );
+        assert_eq!(
+            parsed["phase"], "opening_terminal",
+            "原记录必须保持恢复后的原值（未被失败收口改写）：{parsed}"
+        );
+        assert_eq!(
+            parsed["uncertain"], false,
+            "原记录不得被标成待核对（内存态才是本次收口结论）：{parsed}"
+        );
+    }
+
+    /// **修复 3 + 修复 4 回归（Major）**：`fail_create_task` 采纳已落账 `done` 终态时
+    /// 必须带齐归属证据。
+    ///
+    /// 缺陷：采纳分支只复制 phase/detail/session_id/uncertain，漏 `launch_attribution`
+    /// 与 `spawned_pid`。状态 GET（`api.rs` `session_create_status`）会用 hub 的这两个
+    /// 字段覆盖持久值——采纳后 hub 里是 None，一条有效 `done` 因此被判
+    /// `CREATE_DONE_UNPROVEN` 降级为待核对，用户失去跳转入口。
+    ///
+    /// 审计（修复 4）：采纳成功终态时不得再落 `failed:<code>` 行（内存 done / 审计
+    /// failed 的矛盾）；本用例同时断言落 `superseded_by_persisted_done...` 形式。
+    ///
+    /// 夹具：`resume_spawner` 在起窗时把受理记录推进为 done（带归属与 pid），
+    /// 随后 `pid_finder` 返回归属未证明 → 管线进入 `fail_create_task` 采纳路径。
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn c05_terminal_adoption_preserves_attribution() {
+        const REQUEST_ID: &str = "req-c05-adopt-attribution";
+        let mut hub = CreateTaskHub::stub();
+        // 锚定失败（归属未证明）：管线进入 fail_create_task 的 done 采纳路径。
+        hub.pid_finder =
+            Box::new(|_, _, _| Err("CREATE_ATTRIBUTION_UNPROVEN: 测试强制归属未证明".to_string()));
+        let hub = std::sync::Arc::new(hub);
+        let mut state = create_state(
+            hub.clone(),
+            FakeInjector::ok(),
+            vec![],
+            create_host_default(),
+            vec![],
+            vec![],
+        );
+        let store = state.store.clone();
+        std::sync::Arc::get_mut(&mut state)
+            .expect("独占 state")
+            .resume_spawner = std::sync::Arc::new(move |_: &crate::inject::resume::SpawnSpec| {
+            // 受理记录已在 reserve_create_request 落库；推进为带归属证据的 done。
+            let key = format!("remote.create_request.{REQUEST_ID}");
+            store.with(|conn| {
+                let raw = crate::database::dao::settings::try_get_setting_conn(conn, &key)
+                    .expect("读取受理记录不得失败")
+                    .expect("受理记录必须已落库");
+                let mut value: serde_json::Value =
+                    serde_json::from_str(&raw).expect("受理记录必须是合法 JSON");
+                value["phase"] = serde_json::json!("done");
+                value["detail"] = serde_json::Value::Null;
+                value["session_id"] = serde_json::json!("sid-adopted-done");
+                value["uncertain"] = serde_json::json!(false);
+                value["launch_attribution"] =
+                    serde_json::json!(crate::inject::create::LAUNCH_ATTRIBUTION_MARKER_ENV);
+                value["spawned_pid"] = serde_json::json!(4242);
+                conn.execute(
+                    "UPDATE settings SET value = ?2 WHERE key = ?1",
+                    rusqlite::params![key, serde_json::to_string(&value).unwrap()],
+                )
+                .expect("测试注入的外部落账必须成功");
+            });
+            Ok(())
+        });
+        persist_named_device(&state, "dev-c05-adopt-attribution", "手机C05采纳归属");
+        let td = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).expect("tempdir_in");
+        let dir = td
+            .path()
+            .join("adopt-attribution")
+            .to_string_lossy()
+            .to_string();
+        let r = router(state.clone())
+            .oneshot(req(
+                "POST",
+                "/m/api/v1/session-create",
+                Some("mam_device=dev-c05-adopt-attribution"),
+                Some(
+                    &serde_json::json!({
+                        "tool": "claude",
+                        "projectPath": dir,
+                        "firstMessage": "adopt-attribution",
+                        "expectedHostId": "test-host-stable",
+                        "requestId": REQUEST_ID
+                    })
+                    .to_string(),
+                ),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 200, "受理回执不等待管线结果");
+        let t = wait_terminal_within(&hub, 1, 1_200);
+        assert_eq!(t.phase, "done", "持久终态已是 done：必须采纳而不是发布失败");
+        assert_eq!(t.session_id.as_deref(), Some("sid-adopted-done"));
+        // **核心断言（修复 3）**：归属证据必须一并采纳，否则状态 GET 会用 None
+        // 覆盖持久值把有效 done 降级为 CREATE_DONE_UNPROVEN 待核对。
+        assert_eq!(
+            t.launch_attribution.as_deref(),
+            Some(crate::inject::create::LAUNCH_ATTRIBUTION_MARKER_ENV),
+            "采纳 done 终态时丢失了 launch_attribution：{:?}",
+            t.launch_attribution
+        );
+        assert_eq!(
+            t.spawned_pid,
+            Some(4242),
+            "采纳 done 终态时丢失了 spawned_pid：{:?}",
+            t.spawned_pid
+        );
+        assert!(!t.uncertain, "已落账的成功终态不是待核对");
+        // **修复 4**：审计是流水、终态是结论——本次失败尝试必须留痕，但不得
+        // 声称任务终态为失败（内存与持久都已是 done）。
+        let rows = wait_audit_rows_until(&state, |rows| rows.iter().any(|r| r.action == "create"));
+        assert!(
+            rows.iter().all(|r| {
+                !(r.action == "create"
+                    && (r.result.starts_with("failed:")
+                        || r.result.starts_with("uncertain:")
+                        || r.result.starts_with("zero_write:")))
+            }),
+            "采纳成功终态后不得再落失败前缀审计行（内存 done / 审计 failed|uncertain|zero_write 矛盾）：{rows:?}"
+        );
+        assert!(
+            rows.iter()
+                .any(|r| r.action == "create"
+                    && r.result.starts_with("superseded_by_persisted_done")),
+            "本次失败尝试必须留痕（superseded_by_persisted_done 形式）：{rows:?}"
+        );
+    }
+
+    /// **修复 3 第二个采纳点（panic 兜底）回归**：管线 panic 后回读到已落账的
+    /// `done` 终态时，采纳分支同样必须带齐归属证据。
+    ///
+    /// 缺陷同 `fail_create_task` 采纳分支：只复制 phase/detail/session_id/uncertain，
+    /// 漏 `launch_attribution` 与 `spawned_pid` → 状态 GET 以内存态 `None` 覆盖持久
+    /// 值，把有效 `done` 判成 `CREATE_DONE_UNPROVEN` 待核对，用户失去跳转入口。
+    ///
+    /// 夹具：`resume_spawner` 把受理记录推进为带归属证据的 done 后 panic——
+    /// `spawn_blocking` 捕获为 `JoinError`，兜底分支回读到该 done 并采纳。
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn c05_panic_fallback_adoption_preserves_attribution() {
+        const REQUEST_ID: &str = "req-c05-panic-adopt-attribution";
+        let hub = std::sync::Arc::new(CreateTaskHub::stub());
+        let mut state = create_state(
+            hub.clone(),
+            FakeInjector::ok(),
+            vec![],
+            create_host_default(),
+            vec![],
+            vec![],
+        );
+        let store = state.store.clone();
+        std::sync::Arc::get_mut(&mut state)
+            .expect("独占 state")
+            .resume_spawner = std::sync::Arc::new(move |_: &crate::inject::resume::SpawnSpec| {
+            // 受理记录已在 reserve_create_request 落库；推进为带归属证据的 done
+            // （模拟「成功已落账、内存 done 尚未发布」的 panic 时点）。
+            let key = format!("remote.create_request.{REQUEST_ID}");
+            store.with(|conn| {
+                let raw = crate::database::dao::settings::try_get_setting_conn(conn, &key)
+                    .expect("读取受理记录不得失败")
+                    .expect("受理记录必须已落库");
+                let mut value: serde_json::Value =
+                    serde_json::from_str(&raw).expect("受理记录必须是合法 JSON");
+                value["phase"] = serde_json::json!("done");
+                value["detail"] = serde_json::Value::Null;
+                value["session_id"] = serde_json::json!("sid-panic-adopted-done");
+                value["uncertain"] = serde_json::json!(false);
+                value["launch_attribution"] =
+                    serde_json::json!(crate::inject::create::LAUNCH_ATTRIBUTION_MARKER_ENV);
+                value["spawned_pid"] = serde_json::json!(4242);
+                conn.execute(
+                    "UPDATE settings SET value = ?2 WHERE key = ?1",
+                    rusqlite::params![key, serde_json::to_string(&value).unwrap()],
+                )
+                .expect("测试注入的外部落账必须成功");
+            });
+            panic!("测试注入的管线 panic");
+        });
+        persist_named_device(
+            &state,
+            "dev-c05-panic-adopt-attribution",
+            "手机C05兜底采纳归属",
+        );
+        let td = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).expect("tempdir_in");
+        let dir = td
+            .path()
+            .join("panic-adopt-attribution")
+            .to_string_lossy()
+            .to_string();
+        let r = router(state.clone())
+            .oneshot(req(
+                "POST",
+                "/m/api/v1/session-create",
+                Some("mam_device=dev-c05-panic-adopt-attribution"),
+                Some(
+                    &serde_json::json!({
+                        "tool": "claude",
+                        "projectPath": dir,
+                        "firstMessage": "panic-adopt-attribution",
+                        "expectedHostId": "test-host-stable",
+                        "requestId": REQUEST_ID
+                    })
+                    .to_string(),
+                ),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 200, "受理回执不等待管线结果");
+        let t = wait_terminal_within(&hub, 1, 1_200);
+        assert_eq!(
+            t.phase, "done",
+            "回读到已落账 done：兜底必须采纳而不是发布失败"
+        );
+        assert_eq!(t.session_id.as_deref(), Some("sid-panic-adopted-done"));
+        // **核心断言（修复 3）**：panic 兜底采纳分支也必须带齐归属证据。
+        assert_eq!(
+            t.launch_attribution.as_deref(),
+            Some(crate::inject::create::LAUNCH_ATTRIBUTION_MARKER_ENV),
+            "panic 兜底采纳 done 终态时丢失了 launch_attribution：{:?}",
+            t.launch_attribution
+        );
+        assert_eq!(
+            t.spawned_pid,
+            Some(4242),
+            "panic 兜底采纳 done 终态时丢失了 spawned_pid：{:?}",
+            t.spawned_pid
+        );
+        assert!(!t.uncertain, "已落账的成功终态不是待核对");
+    }
+
+    /// **完成臂 × Missing（补充回归）**：记录在归属落账后被人为删除（删后重建的
+    /// 窗口）时，完成臂同样不得凭空写 done。旧实现靠 `persist_create_request`
+    /// 的「原记录缺失」错误兜底，本用例锁住显式分支后行为不变：失败收口、
+    /// 不造出任何 done 记录。注：该场景修复前已是 fail-closed（persist 必然
+    /// 报缺行），故不视为本轮 RED，只作行为锁。
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn c05_done_arm_missing_record_is_unknown_not_done() {
+        const REQUEST_ID: &str = "req-c05-done-missing";
+        let mut hub = CreateTaskHub::stub_with(Box::new(|_, _, _| vec!["sid-x".to_string()]));
+        hub.launch_attribution = Box::new(|_, _, _| Some("sid-x".to_string()));
+        let hub = std::sync::Arc::new(hub);
+        let mut state = create_state(
+            hub.clone(),
+            FakeInjector::ok(),
+            create_claude_ready_screens(),
+            create_host_default(),
+            vec![],
+            vec![],
+        );
+        let store = state.store.clone();
+        let delete_store = store.clone();
+        let deleted = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let deleted_flag = deleted.clone();
+        std::sync::Arc::get_mut(&mut state)
+            .expect("独占 state")
+            .confirm_probe = std::sync::Arc::new(move |_, _, _| {
+            if !deleted_flag.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                delete_store.with(|conn| {
+                    conn.execute(
+                        "DELETE FROM settings WHERE key = ?1",
+                        rusqlite::params![format!("remote.create_request.{REQUEST_ID}")],
+                    )
+                    .expect("测试删除原记录必须成功");
+                });
+            }
+            true
+        });
+        persist_named_device(&state, "dev-c05-done-missing", "手机C05完成臂缺行");
+        // **修复 2 回归**：`persist_create_request` 是 UPDATE-only，缺行分支若仍
+        // 尝试写入，只会多一次无效 SQL + 一条误导性 error 日志；更关键的是
+        // 「回读到缺行后、UPDATE 前若有同键新行出现」会被旧快照覆盖。用
+        // `fail_persist_probe` 数失败收口是否发起写入：修复后必须为 0。
+        let probe = super::api::fail_persist_probe::install(REQUEST_ID);
+        let td = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).expect("tempdir_in");
+        let dir = td.path().join("done-missing").to_string_lossy().to_string();
+        let r = router(state.clone())
+            .oneshot(req(
+                "POST",
+                "/m/api/v1/session-create",
+                Some("mam_device=dev-c05-done-missing"),
+                Some(
+                    &serde_json::json!({
+                        "tool": "claude",
+                        "projectPath": dir,
+                        "firstMessage": "done-missing",
+                        "expectedHostId": "test-host-stable",
+                        "requestId": REQUEST_ID
+                    })
+                    .to_string(),
+                ),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 200, "受理回执不等待管线结果");
+        let t = wait_terminal_within(&hub, 1, 2_000);
+        assert_eq!(t.phase, "failed", "缺行时完成臂不得宣称 done");
+        assert!(t.uncertain, "结果未知必须待核对");
+        assert!(t.session_id.is_none(), "不得发布 session_id");
+        let raw = store
+            .with(|conn| {
+                crate::database::dao::settings::try_get_setting_conn(
+                    conn,
+                    &format!("remote.create_request.{REQUEST_ID}"),
+                )
+            })
+            .expect("读取持久记录不得失败");
+        assert_eq!(
+            raw, None,
+            "完成臂不得凭空重建原记录（persist 只更新、不插入）：{raw:?}"
+        );
+        // **修复 2 核心断言**：缺行分支不得发起任何写入尝试。
+        assert_eq!(
+            probe.hits(),
+            0,
+            "缺行分支仍尝试了持久写（persist UPDATE-only 必失败；且回读缺行→UPDATE 前 \
+             若有同键新行出现，旧快照会覆盖新行）"
+        );
+        let rows = wait_audit_rows_until(&state, |rows| rows.iter().any(|r| r.action == "create"));
+        assert!(
+            rows.iter()
+                .all(|r| !(r.action == "create" && r.result == "ok")),
+            "不得出现 create ok 行：{rows:?}"
+        );
+    }
+
+    /// **修复 2 定向回归（Allow 路径 × 缺行）**：失败收口在 `Allow` 策略下回读到
+    /// `Missing` 时不得发起持久写。
+    ///
+    /// 为什么必须单独一条：上面的完成臂缺行用例传的是 `Forbid`（修复 1），写入
+    /// 已被策略短路，`Missing` 分支自身是否尝试写无从观察。本用例走**常规失败臂**
+    /// （`Allow`）：`pid_finder` 返回归属未证明、`resume_spawner` 删除原记录 →
+    /// `fail_create_task` 回读必得 `Missing`。
+    ///
+    /// 断言：`fail_persist_probe.hits() == 0`（一次写入尝试都没有），记录仍为 None。
+    /// 修复前该计数为 1（UPDATE-only 缺行必然失败，多一次无效 SQL + 误导性日志，
+    /// 且与「同键新行刚出现」的窗口竞态会用旧快照覆盖新行）。
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn c05_fail_arm_missing_record_does_not_persist() {
+        const REQUEST_ID: &str = "req-c05-fail-missing";
+        let mut hub = CreateTaskHub::stub();
+        hub.pid_finder =
+            Box::new(|_, _, _| Err("CREATE_ATTRIBUTION_UNPROVEN: 测试强制归属未证明".to_string()));
+        let hub = std::sync::Arc::new(hub);
+        let mut state = create_state(
+            hub.clone(),
+            FakeInjector::ok(),
+            vec![],
+            create_host_default(),
+            vec![],
+            vec![],
+        );
+        let store = state.store.clone();
+        std::sync::Arc::get_mut(&mut state)
+            .expect("独占 state")
+            .resume_spawner = std::sync::Arc::new(move |_: &crate::inject::resume::SpawnSpec| {
+            // 受理记录已在 reserve_create_request 落库；起窗时删掉它——模拟
+            // 「回读到缺行」的窗口（删后重建/外部清理）。
+            store
+                .with(|conn| {
+                    conn.execute(
+                        "DELETE FROM settings WHERE key = ?1",
+                        rusqlite::params![format!("remote.create_request.{REQUEST_ID}")],
+                    )
+                })
+                .expect("测试删除原记录必须成功");
+            Ok(())
+        });
+        // 探针须在 POST 之前装：管线是 detached 的，装晚了会错过观测。
+        let probe = super::api::fail_persist_probe::install(REQUEST_ID);
+        persist_named_device(&state, "dev-c05-fail-missing", "手机C05失败臂缺行");
+        let td = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).expect("tempdir_in");
+        let dir = td.path().join("fail-missing").to_string_lossy().to_string();
+        let r = router(state.clone())
+            .oneshot(req(
+                "POST",
+                "/m/api/v1/session-create",
+                Some("mam_device=dev-c05-fail-missing"),
+                Some(
+                    &serde_json::json!({
+                        "tool": "claude",
+                        "projectPath": dir,
+                        "firstMessage": "fail-missing",
+                        "expectedHostId": "test-host-stable",
+                        "requestId": REQUEST_ID
+                    })
+                    .to_string(),
+                ),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 200, "受理回执不等待管线结果");
+        // 内存态照常收口（策略只控持久写，不控内存态与审计）。
+        let t = wait_terminal_within(&hub, 1, 1_200);
+        assert_eq!(t.phase, "failed", "缺行时失败收口仍须发布失败态");
+        assert!(t.uncertain, "归属未证明必须待核对");
+        // **核心断言（修复 2）**：缺行分支不得发起任何持久写尝试。
+        assert_eq!(
+            probe.hits(),
+            0,
+            "缺行分支仍尝试了持久写（persist UPDATE-only 必失败；且回读缺行→UPDATE 前 \
+             若有同键新行出现，旧快照会覆盖新行）"
+        );
+        let raw = state
+            .store
+            .with(|conn| {
+                crate::database::dao::settings::try_get_setting_conn(
+                    conn,
+                    &format!("remote.create_request.{REQUEST_ID}"),
+                )
+            })
+            .expect("读取持久记录不得失败");
+        assert_eq!(raw, None, "缺行分支不得凭空重建原记录：{raw:?}");
+        // 审计仍须留痕（审计是流水，不因持久写被跳过而消失）。
+        let rows = wait_audit_rows_until(&state, |rows| rows.iter().any(|r| r.action == "create"));
+        assert!(
+            rows.iter()
+                .any(|r| r.action == "create"
+                    && r.result.starts_with("zero_write:attribution_unproven")),
+            "失败尝试必须留痕：{rows:?}"
+        );
     }
 
     /// ③ 全局单飞：合法 → 200 {taskId}；任务在飞（非终态，物化轮询被停）第二个
@@ -21439,8 +37659,15 @@ mod tests {
         let td = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).expect("tempdir_in");
         let dir = td.path().join("proj").to_string_lossy().to_string();
         let dir_other = td.path().join("other").to_string_lossy().to_string();
-        let payload =
-            |p: &str| serde_json::json!({ "tool": "claude", "projectPath": p }).to_string();
+        let payload = |p: &str, request_id: &str| {
+            serde_json::json!({
+                "tool": "claude",
+                "projectPath": p,
+                "expectedHostId": "test-host-stable",
+                "requestId": request_id
+            })
+            .to_string()
+        };
 
         let r = app
             .clone()
@@ -21448,7 +37675,7 @@ mod tests {
                 "POST",
                 "/m/api/v1/session-create",
                 Some("mam_device=dev-c6c"),
-                Some(&payload(&dir)),
+                Some(&payload(&dir, "req-c6c-first")),
             ))
             .await
             .unwrap();
@@ -21472,7 +37699,7 @@ mod tests {
                 "POST",
                 "/m/api/v1/session-create",
                 Some("mam_device=dev-c6c"),
-                Some(&payload(&dir_other)),
+                Some(&payload(&dir_other, "req-c6c-second")),
             ))
             .await
             .unwrap();
@@ -21484,6 +37711,7 @@ mod tests {
         let _ = release_tx.send(());
         let t = wait_terminal(&hub, 1);
         assert_eq!(t.phase, "failed");
+        assert!(t.uncertain, "物化超时可能已写首句，只能结果待核对");
         assert!(t.detail.as_deref().unwrap_or_default().contains("物化超时"));
 
         let r3 = app
@@ -21491,7 +37719,7 @@ mod tests {
                 "POST",
                 "/m/api/v1/session-create",
                 Some("mam_device=dev-c6c"),
-                Some(&payload(&dir)),
+                Some(&payload(&dir, "req-c6c-third")),
             ))
             .await
             .unwrap();
@@ -21505,10 +37733,12 @@ mod tests {
     /// 完整；done 后可再建（与 ③ 的终态不占单飞合并断言）。
     #[tokio::test]
     async fn create_status_endpoint_unknown_404_and_done_snapshot() {
+        // C05：目录 + 首句尾戳只是线索；完成态必须由已证实归属触发——本用例
+        // 关心 status 端点快照，注入「已证实 sid = 唯一命中候选」的正例归属。
+        let mut hub = CreateTaskHub::stub_with(Box::new(|_, _, _| vec!["sid-c6-ok".to_string()]));
+        hub.launch_attribution = Box::new(|_, _, _| Some("sid-c6-ok".to_string()));
         let state = create_state(
-            std::sync::Arc::new(CreateTaskHub::stub_with(Box::new(|_, _, _| {
-                vec!["sid-c6-ok".to_string()]
-            }))),
+            std::sync::Arc::new(hub),
             FakeInjector::ok(),
             // 屏序：信任框（处置 down,enter）→ idle 双读确认 → 注入首句 → waiting_materialize
             vec![
@@ -21551,7 +37781,15 @@ mod tests {
                 "POST",
                 "/m/api/v1/session-create",
                 Some("mam_device=dev-c6d"),
-                Some(&serde_json::json!({ "tool": "claude", "projectPath": dir }).to_string()),
+                Some(
+                    &serde_json::json!({
+                        "tool": "claude",
+                        "projectPath": dir,
+                        "expectedHostId": "test-host-stable",
+                        "requestId": "req-c6d-status"
+                    })
+                    .to_string(),
+                ),
             ))
             .await
             .unwrap();
@@ -21561,8 +37799,9 @@ mod tests {
         let t = wait_terminal(&hub, 1);
         assert_eq!(t.phase, "done");
 
-        // 终态快照：sessionId = 物化回读、spawnedPid = 锚定假体 4242
-        let r = app
+        // 纯数字 taskId 不再是合法查询身份，即使当前内存中确有该任务。
+        let numeric = app
+            .clone()
             .oneshot(req(
                 "GET",
                 "/m/api/v1/session-create/status?taskId=1",
@@ -21571,23 +37810,45 @@ mod tests {
             ))
             .await
             .unwrap();
+        assert_eq!(numeric.status(), 404);
+
+        // 全绑定终态快照：requestId + host + tool + projectPath。
+        let request_id = v["requestId"].as_str().expect("受理必须返回原 requestId");
+        let r = app
+            .oneshot(req(
+                "GET",
+                &format!(
+                    "/m/api/v1/session-create/status?requestId={request_id}&expectedHostId=test-host-stable&tool=claude&projectPath={}",
+                    query_encode_for_test(&dir)
+                ),
+                Some("mam_device=dev-c6d"),
+                None,
+            ))
+            .await
+            .unwrap();
         assert_eq!(r.status(), 200);
-        let v: serde_json::Value = serde_json::from_str(&body_string(r).await).unwrap();
-        assert_eq!(v["phase"], "done", "{v}");
-        assert_eq!(v["sessionId"], "sid-c6-ok", "{v}");
-        assert_eq!(v["spawnedPid"], 4242, "pid 锚定缝假体值透出：{v}");
+        let snapshot: serde_json::Value = serde_json::from_str(&body_string(r).await).unwrap();
+        assert_eq!(snapshot["phase"], "done", "{snapshot}");
+        assert_eq!(snapshot["sessionId"], "sid-c6-ok", "{snapshot}");
+        assert_eq!(
+            snapshot["spawnedPid"], 4242,
+            "pid 锚定缝假体值透出：{snapshot}"
+        );
+        assert_eq!(snapshot["projectPath"], dir, "{snapshot}");
+        assert_eq!(snapshot["uncertain"], false, "{snapshot}");
     }
 
     /// ⑤ 审计三类行（内存库可查，设备名 = 发起设备 cookie 名）：
     /// 成功链 = dialog（场景+键序）+ send（首句原文）+ create（ok, session_id=物化者）；
-    /// 失败链 = create（failed:<code>, session_id=""），无 dialog/send 行。
+    /// 失败链 = create（`zero_write:<code>`/`uncertain:<code>`, session_id=""），无 dialog/send 行。
     #[tokio::test]
     async fn create_audit_rows_success_and_failure() {
         // ---- 成功链 ----
+        // C05：成功链必须有已证实归属（启发式唯一候选不再自动 done）。
+        let mut hub = CreateTaskHub::stub_with(Box::new(|_, _, _| vec!["sid-audit-1".to_string()]));
+        hub.launch_attribution = Box::new(|_, _, _| Some("sid-audit-1".to_string()));
         let state = create_state(
-            std::sync::Arc::new(CreateTaskHub::stub_with(Box::new(|_, _, _| {
-                vec!["sid-audit-1".to_string()]
-            }))),
+            std::sync::Arc::new(hub),
             FakeInjector::ok(),
             vec![
                 vec![
@@ -21613,7 +37874,15 @@ mod tests {
                 "POST",
                 "/m/api/v1/session-create",
                 Some("mam_device=dev-c6e"),
-                Some(&serde_json::json!({ "tool": "claude", "projectPath": dir }).to_string()),
+                Some(
+                    &serde_json::json!({
+                        "tool": "claude",
+                        "projectPath": dir,
+                        "expectedHostId": "test-host-stable",
+                        "requestId": "req-c6e-success"
+                    })
+                    .to_string(),
+                ),
             ))
             .await
             .unwrap();
@@ -21662,7 +37931,7 @@ mod tests {
             "create 行不得写首句原文：{rows:?}"
         );
 
-        // ---- 失败链（未识别屏 → failed:unrecognized_screen，现场保留）----
+        // ---- 失败链（未识别屏 → zero_write:unrecognized_screen，现场保留）----
         let state2 = create_state(
             std::sync::Arc::new(CreateTaskHub::stub()),
             FakeInjector::ok(),
@@ -21682,7 +37951,15 @@ mod tests {
                 "POST",
                 "/m/api/v1/session-create",
                 Some("mam_device=dev-c6e2"),
-                Some(&serde_json::json!({ "tool": "claude", "projectPath": dir2 }).to_string()),
+                Some(
+                    &serde_json::json!({
+                        "tool": "claude",
+                        "projectPath": dir2,
+                        "expectedHostId": "test-host-stable",
+                        "requestId": "req-c6e-failure"
+                    })
+                    .to_string(),
+                ),
             ))
             .await
             .unwrap();
@@ -21701,7 +37978,7 @@ mod tests {
         let creates2: Vec<_> = rows2.iter().filter(|r| r.action == "create").collect();
         assert_eq!(creates2.len(), 1, "{rows2:?}");
         assert_eq!(
-            creates2[0].result, "failed:unrecognized_screen",
+            creates2[0].result, "zero_write:unrecognized_screen",
             "{rows2:?}"
         );
         assert_eq!(creates2[0].session_id, "", "失败/物化前 create 行 sid 为空");
@@ -21748,6 +38025,7 @@ mod tests {
         };
         let archive = vec![
             crate::database::SessionArchiveRow {
+                form: Some(crate::session::ProcessForm::Cli),
                 session_id: "a1".into(),
                 dsh_instance_id: None,
                 agent_type: "claude".into(),
@@ -21761,6 +38039,7 @@ mod tests {
             },
             // 8 天前 → 出窗
             crate::database::SessionArchiveRow {
+                form: Some(crate::session::ProcessForm::Cli),
                 session_id: "a2".into(),
                 dsh_instance_id: None,
                 agent_type: "codex".into(),
@@ -21774,6 +38053,7 @@ mod tests {
             },
             // 非 ASCII 路径 → 过滤（v1 同规）
             crate::database::SessionArchiveRow {
+                form: Some(crate::session::ProcessForm::Cli),
                 session_id: "a3".into(),
                 dsh_instance_id: None,
                 agent_type: "claude".into(),
@@ -21787,6 +38067,7 @@ mod tests {
             },
             // 同目录另一工具（tools 并集来源）
             crate::database::SessionArchiveRow {
+                form: Some(crate::session::ProcessForm::Cli),
                 session_id: "a5".into(),
                 dsh_instance_id: None,
                 agent_type: "codex".into(),
@@ -21800,6 +38081,7 @@ mod tests {
             },
             // 次新目录（排序第二位）
             crate::database::SessionArchiveRow {
+                form: Some(crate::session::ProcessForm::Cli),
                 session_id: "a4".into(),
                 dsh_instance_id: None,
                 agent_type: "kimi".into(),
@@ -21879,6 +38161,7 @@ mod tests {
             create_host_default(),
             vec![],
             vec![crate::database::SessionArchiveRow {
+                form: Some(crate::session::ProcessForm::Cli),
                 session_id: "a9".into(),
                 dsh_instance_id: None,
                 agent_type: "claude".into(),
@@ -21959,26 +38242,31 @@ mod tests {
             }),
             board_snapshot_source: None,
             // GET/SSE 用例会就地播种；其余端点测试不触发看板，缺省显式留空。
-            fresh_session_source: Box::new(|| crate::session::SessionsResponse {
-                sessions: vec![],
-                total_count: 7,
-                waiting_count: 0,
+            fresh_session_snapshot: Box::new(move |_| {
+                crate::adapter::scan_bus::FreshSnapshot::from(crate::session::SessionsResponse {
+                    sessions: vec![],
+                    total_count: 7,
+                    waiting_count: 0,
+                })
             }),
             store: crate::remote::pairing::DeviceStore::memory(),
             injector: std::sync::Arc::new(crate::inject::engine::RealInjector),
             resume_spawner: std::sync::Arc::new(|_: &crate::inject::resume::SpawnSpec| Ok(())),
             create_hub: create_hub_stub(),
             archive_source: Box::new(Vec::new),
-            archive_delete: std::sync::Arc::new(|_: Option<&str>| 0usize),
+            archive_delete: std::sync::Arc::new(
+                |_: Option<&crate::database::ArchiveDeleteTarget>| 0usize,
+            ),
             confirm_probe: std::sync::Arc::new(|_, _, _| true),
             dialog_probe: std::sync::Arc::new(|_, _| None),
             screen_probe: std::sync::Arc::new(|_, _| None),
             host_source: Box::new(|| {
                 serde_json::json!({
-                    "host": { "name": "test-host", "platform": "macos", "version": "0.0.0-test" },
+                    "host": { "hostId": "test-host-stable", "name": "test-host", "platform": "macos", "version": "0.0.0-test" },
                     "enabledTools": ["claude"]
                 })
             }),
+            confirm_source: Box::new(|_, _, _| Err("测试桩：未注入严格确认源".to_string())),
             message_source: Box::new(|_, _, _| Err("测试桩：未注入内容源".to_string())),
             path_source: Box::new(|_, _, _| (Vec::new(), false)),
             watcher_tx: tokio::sync::broadcast::channel(64).0,
@@ -22140,26 +38428,31 @@ mod tests {
             }),
             board_snapshot_source: None,
             // GET/SSE 用例会就地播种；其余端点测试不触发看板，缺省显式留空。
-            fresh_session_source: Box::new(|| crate::session::SessionsResponse {
-                sessions: vec![],
-                total_count: 7,
-                waiting_count: 0,
+            fresh_session_snapshot: Box::new(move |_| {
+                crate::adapter::scan_bus::FreshSnapshot::from(crate::session::SessionsResponse {
+                    sessions: vec![],
+                    total_count: 7,
+                    waiting_count: 0,
+                })
             }),
             store: crate::remote::pairing::DeviceStore::memory(),
             injector: std::sync::Arc::new(crate::inject::engine::RealInjector),
             resume_spawner: std::sync::Arc::new(|_: &crate::inject::resume::SpawnSpec| Ok(())),
             create_hub: create_hub_stub(),
             archive_source: Box::new(Vec::new),
-            archive_delete: std::sync::Arc::new(|_: Option<&str>| 0usize),
+            archive_delete: std::sync::Arc::new(
+                |_: Option<&crate::database::ArchiveDeleteTarget>| 0usize,
+            ),
             confirm_probe: std::sync::Arc::new(|_, _, _| true),
             dialog_probe: std::sync::Arc::new(|_, _| None),
             screen_probe: std::sync::Arc::new(|_, _| None),
             host_source: Box::new(|| {
                 serde_json::json!({
-                    "host": { "name": "test-host", "platform": "macos", "version": "0.0.0-test" },
+                    "host": { "hostId": "test-host-stable", "name": "test-host", "platform": "macos", "version": "0.0.0-test" },
                     "enabledTools": ["claude"]
                 })
             }),
+            confirm_source: Box::new(|_, _, _| Err("测试桩：未注入严格确认源".to_string())),
             message_source: Box::new(|_, _, _| Err("测试桩：未注入内容源".to_string())),
             path_source: Box::new(|_, _, _| (Vec::new(), false)),
             watcher_tx: tokio::sync::broadcast::channel(64).0,
@@ -22214,6 +38507,7 @@ mod tests {
                             tool_name: None,
                             tool_args: None,
                             collapsed: false,
+                            event_id: None,
                             media: Vec::new(),
                             blocks: Vec::new(),
                         }],
@@ -22323,6 +38617,7 @@ mod tests {
                     let truncated = start > 0;
                     let messages = (start..end)
                         .map(|i| crate::remote::content::SessionMessage {
+                            event_id: None,
                             seq: (i - start) as i64,
                             role: "user".into(),
                             kind: "user".into(),
@@ -22357,6 +38652,7 @@ mod tests {
                     Ok(crate::remote::content::MessagesPage {
                         messages: (0..limit)
                             .map(|i| crate::remote::content::SessionMessage {
+                                event_id: None,
                                 seq: i as i64,
                                 role: "user".into(),
                                 kind: "user".into(),
@@ -22497,12 +38793,1858 @@ mod tests {
             }
         });
         // 动作路径同源（Task 4）：镜像 session_source 的数据
-        st.fresh_session_source = Box::new(move || crate::session::SessionsResponse {
-            total_count: sessions.len(),
-            waiting_count: 0,
-            sessions: sessions.clone(),
+        st.fresh_session_snapshot = Box::new(move |_| {
+            crate::adapter::scan_bus::FreshSnapshot::from(crate::session::SessionsResponse {
+                total_count: sessions.len(),
+                waiting_count: 0,
+                sessions: sessions.clone(),
+            })
         });
         state
+    }
+
+    #[cfg(target_os = "macos")]
+    fn codex_old_three_option_menu() -> Vec<String> {
+        [
+            "  Update Model Permissions",
+            "› 1. Read Only",
+            "  2. Auto",
+            "  3. Full Access",
+            "  enter select · esc back",
+            "  Previous menu closed.",
+        ]
+        .iter()
+        .map(|line| (*line).to_owned())
+        .collect()
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn codex_current_four_option_menu_supersedes_historical_three_option_menu() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        const SID: &str = "sess_codex_history_three_current_four";
+        let fake = FakeInjector::ok();
+        let mut state = codex_form_state(
+            fake.clone(),
+            crate::session::ProcessForm::Cli,
+            &[(SID, u32::MAX)],
+        );
+        let history = Arc::new(AtomicBool::new(false));
+        let probe_history = history.clone();
+        Arc::get_mut(&mut state).unwrap().screen_probe = Arc::new(move |_, _| {
+            let mut lines = if probe_history.load(Ordering::SeqCst) {
+                codex_old_three_option_menu()
+            } else {
+                Vec::new()
+            };
+            lines.extend(
+                include_str!("../../tests/fixtures/mode-perm-20261009/codex-mp-menu-open.txt")
+                    .lines()
+                    .map(str::to_owned),
+            );
+            Some(lines)
+        });
+        persist_named_device(&state, "mm", "测试设备");
+        let app = router(state);
+        let url = format!("/m/api/v1/session-mode/menu?session_id={SID}");
+        let response = app
+            .clone()
+            .oneshot(req("GET", &url, Some("mam_device=mm"), None))
+            .await
+            .unwrap();
+        let current: serde_json::Value =
+            serde_json::from_str(&body_string(response).await).unwrap();
+        let identity = current["screenIdentity"]
+            .as_str()
+            .expect("当前菜单身份")
+            .to_owned();
+        history.store(true, Ordering::SeqCst);
+        let response = app
+            .clone()
+            .oneshot(req("GET", &url, Some("mam_device=mm"), None))
+            .await
+            .unwrap();
+        let mixed: serde_json::Value = serde_json::from_str(&body_string(response).await).unwrap();
+        assert_eq!(mixed["status"], "menu", "{mixed}");
+        assert_eq!(
+            mixed["options"], current["options"],
+            "选项必须来自当前菜单：{mixed}"
+        );
+        assert_eq!(
+            mixed["screenIdentity"], identity,
+            "身份必须来自当前菜单：{mixed}"
+        );
+        assert_eq!(mixed["options"].as_array().unwrap().len(), 4, "{mixed}");
+        assert!(
+            mixed["options"][2]["label"]
+                .as_str()
+                .unwrap()
+                .contains("Approve for me"),
+            "{mixed}"
+        );
+        let request = serde_json::json!({"sessionId": SID, "action": "pick", "number": 3, "screenIdentity": identity}).to_string();
+        let response = app
+            .oneshot(req(
+                "POST",
+                "/m/api/v1/session-mode/menu",
+                Some("mam_device=mm"),
+                Some(&request),
+            ))
+            .await
+            .unwrap();
+        let body = body_string(response).await;
+        assert_eq!(
+            fake.recorded_keys(),
+            vec![(u32::MAX, "3".to_string())],
+            "当前第 3 项应发数字 3：{body}"
+        );
+        assert!(fake.recorded().is_empty());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn codex_historical_menu_with_current_composer_cannot_authorize_pick() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        const SID: &str = "sess_codex_history_menu_composer";
+        let fake = FakeInjector::ok();
+        let mut state = codex_form_state(
+            fake.clone(),
+            crate::session::ProcessForm::Cli,
+            &[(SID, u32::MAX)],
+        );
+        let departed = Arc::new(AtomicBool::new(false));
+        let probe_departed = departed.clone();
+        Arc::get_mut(&mut state).unwrap().screen_probe = Arc::new(move |_, _| {
+            let mut lines: Vec<String> =
+                include_str!("../../tests/fixtures/mode-perm-20261009/codex-mp-menu-open.txt")
+                    .lines()
+                    .map(str::to_owned)
+                    .collect();
+            if probe_departed.load(Ordering::SeqCst) {
+                lines.extend(codex_empty_composer_screen());
+            }
+            Some(lines)
+        });
+        persist_named_device(&state, "mm", "测试设备");
+        let app = router(state);
+        let url = format!("/m/api/v1/session-mode/menu?session_id={SID}");
+        let response = app
+            .clone()
+            .oneshot(req("GET", &url, Some("mam_device=mm"), None))
+            .await
+            .unwrap();
+        let menu: serde_json::Value = serde_json::from_str(&body_string(response).await).unwrap();
+        let identity = menu["screenIdentity"]
+            .as_str()
+            .expect("菜单身份")
+            .to_owned();
+        departed.store(true, Ordering::SeqCst);
+        let response = app
+            .clone()
+            .oneshot(req("GET", &url, Some("mam_device=mm"), None))
+            .await
+            .unwrap();
+        let composer: serde_json::Value =
+            serde_json::from_str(&body_string(response).await).unwrap();
+        assert!(
+            composer["screenIdentity"].is_null(),
+            "输入屏不得签发菜单身份：{composer}"
+        );
+        let request = serde_json::json!({"sessionId": SID, "action": "pick", "number": 3, "screenIdentity": identity}).to_string();
+        let response = app
+            .oneshot(req(
+                "POST",
+                "/m/api/v1/session-mode/menu",
+                Some("mam_device=mm"),
+                Some(&request),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 409);
+        assert!(fake.recorded().is_empty());
+        assert!(fake.recorded_keys().is_empty());
+        assert!(fake.recorded_key_specs().is_empty());
+    }
+
+    #[cfg(target_os = "macos")]
+    async fn codex_final_send_screen_change_case(sid: &'static str, replacement: &'static str) {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        let fake = FakeInjector::ok();
+        let mut state = codex_form_state(
+            fake.clone(),
+            crate::session::ProcessForm::Cli,
+            &[(sid, u32::MAX)],
+        );
+        let post = Arc::new(AtomicBool::new(false));
+        let reads = Arc::new(AtomicUsize::new(0));
+        let probe_post = post.clone();
+        let probe_reads = reads.clone();
+        Arc::get_mut(&mut state).unwrap().screen_probe = Arc::new(move |_, _| {
+            let n = if probe_post.load(Ordering::SeqCst) {
+                probe_reads.fetch_add(1, Ordering::SeqCst)
+            } else {
+                0
+            };
+            let screen = if n >= 3 {
+                replacement
+            } else {
+                include_str!("../../tests/fixtures/mode-perm-20261009/codex-mp-menu-open.txt")
+            };
+            Some(screen.lines().map(str::to_owned).collect())
+        });
+        persist_named_device(&state, "mm", "测试设备");
+        let app = router(state);
+        let response = app
+            .clone()
+            .oneshot(req(
+                "GET",
+                &format!("/m/api/v1/session-mode/menu?session_id={sid}"),
+                Some("mam_device=mm"),
+                None,
+            ))
+            .await
+            .unwrap();
+        let menu: serde_json::Value = serde_json::from_str(&body_string(response).await).unwrap();
+        let identity = menu["screenIdentity"]
+            .as_str()
+            .expect("菜单身份")
+            .to_owned();
+        post.store(true, Ordering::SeqCst);
+        let request = serde_json::json!({"sessionId": sid, "action": "pick", "number": 3, "screenIdentity": identity}).to_string();
+        let response = app
+            .oneshot(req(
+                "POST",
+                "/m/api/v1/session-mode/menu",
+                Some("mam_device=mm"),
+                Some(&request),
+            ))
+            .await
+            .unwrap();
+        let body = body_string(response).await;
+        assert!(
+            reads.load(Ordering::SeqCst) >= 3,
+            "必须到达确认框阶段读屏：{body}"
+        );
+        assert!(fake.recorded().is_empty(), "{body}");
+        // 菜单阶段发出的编号键在发键前已复核过当前菜单；确认框阶段的第二键
+        //（1 / enter）在任何屏面变化后都不得发出。
+        assert!(
+            !fake
+                .recorded_keys()
+                .iter()
+                .any(|(_, key)| key == "1" || key == "enter"),
+            "屏面变化后不得发确认键：{:?} {body}",
+            fake.recorded_keys()
+        );
+        assert!(
+            !fake
+                .recorded_key_specs()
+                .iter()
+                .any(|(_, key, _)| key == "1" || key == "enter"),
+            "屏面变化后不得发带族确认键：{:?} {body}",
+            fake.recorded_key_specs()
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn codex_final_send_rejects_changed_confirmation() {
+        codex_final_send_screen_change_case(
+            "sess_codex_final_changed_confirm",
+            include_str!("../../tests/fixtures/mode-perm-20261009/codex-mp-fa-confirm.txt"),
+        )
+        .await;
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn codex_final_send_rejects_changed_menu() {
+        codex_final_send_screen_change_case(
+            "sess_codex_final_changed_menu",
+            include_str!(
+                "../../tests/fixtures/mode-perm-20261009/codex-mp-menu-nonadmin-current.txt"
+            ),
+        )
+        .await;
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn codex_confirm_identity_rejects_identical_reentry_after_post_observes_composer() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        const SID: &str = "sess_codex_post_composer_identical_confirm";
+        let fake = FakeInjector::ok();
+        let mut state = codex_form_state(
+            fake.clone(),
+            crate::session::ProcessForm::Cli,
+            &[(SID, u32::MAX)],
+        );
+        let post = Arc::new(AtomicBool::new(false));
+        let reads = Arc::new(AtomicUsize::new(0));
+        let probe_post = post.clone();
+        let probe_reads = reads.clone();
+        Arc::get_mut(&mut state).unwrap().screen_probe = Arc::new(move |_, _| {
+            if probe_post.load(Ordering::SeqCst) && probe_reads.fetch_add(1, Ordering::SeqCst) == 0
+            {
+                Some(codex_empty_composer_screen())
+            } else {
+                Some(
+                    include_str!("../../tests/fixtures/mode-perm-20261009/codex-mp-fa-confirm.txt")
+                        .lines()
+                        .map(str::to_owned)
+                        .collect(),
+                )
+            }
+        });
+        persist_named_device(&state, "mm", "测试设备");
+        let app = router(state);
+        let response = app
+            .clone()
+            .oneshot(req(
+                "GET",
+                &format!("/m/api/v1/session-mode/menu?session_id={SID}"),
+                Some("mam_device=mm"),
+                None,
+            ))
+            .await
+            .unwrap();
+        let confirm: serde_json::Value =
+            serde_json::from_str(&body_string(response).await).unwrap();
+        assert_eq!(confirm["status"], "confirm", "{confirm}");
+        let identity = confirm["screenIdentity"]
+            .as_str()
+            .expect("确认 A 身份")
+            .to_owned();
+        post.store(true, Ordering::SeqCst);
+        let request = serde_json::json!({"sessionId": SID, "action": "pick", "number": 1, "screenIdentity": identity}).to_string();
+        let response = app
+            .oneshot(req(
+                "POST",
+                "/m/api/v1/session-mode/menu",
+                Some("mam_device=mm"),
+                Some(&request),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 409);
+        let body = body_string(response).await;
+        assert!(
+            reads.load(Ordering::SeqCst) >= 2,
+            "必须观察 composer 和同文确认 B：{body}"
+        );
+        assert!(fake.recorded().is_empty());
+        assert!(fake.recorded_keys().is_empty());
+        assert!(fake.recorded_key_specs().is_empty());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn codex_confirm_get_ignores_historical_numbered_cluster_and_refuses_ambiguity() {
+        const SID: &str = "sess_codex_confirm_history";
+        let fake = FakeInjector::ok();
+        let mut state =
+            codex_form_state(fake, crate::session::ProcessForm::Cli, &[(SID, u32::MAX)]);
+        let ambiguous = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let probe_ambiguous = ambiguous.clone();
+        Arc::get_mut(&mut state).unwrap().screen_probe = Arc::new(move |_, _| {
+            let mut lines = vec![
+                "  1. Yes, continue previous task".to_string(),
+                "  2. Cancel previous task".to_string(),
+                "  Earlier output ended.".to_string(),
+            ];
+            lines.extend(
+                include_str!("../../tests/fixtures/mode-perm-20261009/codex-mp-fa-confirm.txt")
+                    .lines()
+                    .map(str::to_owned),
+            );
+            if probe_ambiguous.load(std::sync::atomic::Ordering::SeqCst) {
+                lines.push("  1. Yes, continue another choice".to_string());
+                lines.push("  2. Cancel another choice".to_string());
+            }
+            Some(lines)
+        });
+        persist_named_device(&state, "mm", "测试设备");
+        let app = router(state);
+        let url = format!("/m/api/v1/session-mode/menu?session_id={SID}");
+        let response = app
+            .clone()
+            .oneshot(req("GET", &url, Some("mam_device=mm"), None))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 200);
+        let body: serde_json::Value = serde_json::from_str(&body_string(response).await).unwrap();
+        assert_eq!(body["status"], "confirm", "{body}");
+        let options = body["options"].as_array().unwrap();
+        assert_eq!(options.len(), 2, "只返回活动确认框选项：{body}");
+        assert!(
+            options[0]["label"]
+                .as_str()
+                .unwrap()
+                .contains("continue anyway"),
+            "{body}"
+        );
+        assert!(
+            options[1]["label"].as_str().unwrap().contains("Cancel"),
+            "{body}"
+        );
+        assert!(
+            body["screenIdentity"]
+                .as_str()
+                .is_some_and(|s| !s.is_empty()),
+            "{body}"
+        );
+        ambiguous.store(true, std::sync::atomic::Ordering::SeqCst);
+        let response = app
+            .oneshot(req("GET", &url, Some("mam_device=mm"), None))
+            .await
+            .unwrap();
+        let body: serde_json::Value = serde_json::from_str(&body_string(response).await).unwrap();
+        assert!(
+            body["screenIdentity"].is_null(),
+            "歧义屏不得签发身份：{body}"
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn codex_historical_confirm_with_current_composer_cannot_authorize_pick() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        const SID: &str = "sess_codex_historical_confirm_composer";
+        let fake = FakeInjector::ok();
+        let mut state = codex_form_state(
+            fake.clone(),
+            crate::session::ProcessForm::Cli,
+            &[(SID, u32::MAX)],
+        );
+        let historical = Arc::new(AtomicBool::new(false));
+        let probe_historical = historical.clone();
+        Arc::get_mut(&mut state).unwrap().screen_probe = Arc::new(move |_, _| {
+            let mut lines: Vec<String> =
+                include_str!("../../tests/fixtures/mode-perm-20261009/codex-mp-fa-confirm.txt")
+                    .lines()
+                    .map(str::to_owned)
+                    .collect();
+            if probe_historical.load(Ordering::SeqCst) {
+                lines.extend(
+                    include_str!("../../tests/fixtures/mode-perm-20261009/codex-mp-fa-done.txt")
+                        .lines()
+                        .skip(25)
+                        .map(str::to_owned),
+                );
+            }
+            Some(lines)
+        });
+        persist_named_device(&state, "mm", "测试设备");
+        let app = router(state);
+        let url = format!("/m/api/v1/session-mode/menu?session_id={SID}");
+        let response = app
+            .clone()
+            .oneshot(req("GET", &url, Some("mam_device=mm"), None))
+            .await
+            .unwrap();
+        let active: serde_json::Value = serde_json::from_str(&body_string(response).await).unwrap();
+        assert_eq!(active["status"], "confirm", "{active}");
+        let identity = active["screenIdentity"]
+            .as_str()
+            .expect("活动确认框身份")
+            .to_owned();
+
+        historical.store(true, Ordering::SeqCst);
+        let response = app
+            .clone()
+            .oneshot(req("GET", &url, Some("mam_device=mm"), None))
+            .await
+            .unwrap();
+        let body: serde_json::Value = serde_json::from_str(&body_string(response).await).unwrap();
+        assert!(
+            body["status"] != "confirm" || body["screenIdentity"].is_null(),
+            "历史确认框不得签发活动身份：{body}"
+        );
+        let request = serde_json::json!({"sessionId": SID, "action": "pick", "number": 1, "screenIdentity": identity}).to_string();
+        let response = app
+            .oneshot(req(
+                "POST",
+                "/m/api/v1/session-mode/menu",
+                Some("mam_device=mm"),
+                Some(&request),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 409);
+        assert!(fake.recorded().is_empty(), "不得注入文本");
+        assert!(fake.recorded_keys().is_empty(), "不得发送按键");
+        assert!(fake.recorded_key_specs().is_empty(), "不得发送带族按键");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn codex_menu_swallowed_pick_cannot_verify_or_remember_old_receipt() {
+        const SID: &str = "sess_codex_swallowed_pick_old_receipt";
+        let fake = FakeInjector::ok();
+        let mut state = codex_form_state(
+            fake.clone(),
+            crate::session::ProcessForm::Cli,
+            &[(SID, u32::MAX)],
+        );
+        let probe_fake = fake.clone();
+        Arc::get_mut(&mut state).unwrap().screen_probe = Arc::new(move |_, _| {
+            let old = include_str!(
+                "../../tests/fixtures/mode-perm-20261009/codex-mp-receipt-readonly.txt"
+            );
+            if probe_fake.recorded_key_specs().is_empty() && probe_fake.recorded_keys().is_empty() {
+                let mut lines: Vec<String> = old.lines().map(str::to_owned).collect();
+                lines.extend(
+                    include_str!("../../tests/fixtures/mode-perm-20261009/codex-mp-menu-open.txt")
+                        .lines()
+                        .map(str::to_owned),
+                );
+                Some(lines)
+            } else {
+                Some(old.lines().map(str::to_owned).collect())
+            }
+        });
+        persist_named_device(&state, "mm", "测试设备");
+        let app = router(state.clone());
+        let response = app
+            .clone()
+            .oneshot(req(
+                "GET",
+                &format!("/m/api/v1/session-mode/menu?session_id={SID}"),
+                Some("mam_device=mm"),
+                None,
+            ))
+            .await
+            .unwrap();
+        let menu: serde_json::Value = serde_json::from_str(&body_string(response).await).unwrap();
+        assert_eq!(menu["status"], "menu", "{menu}");
+        let identity = menu["screenIdentity"].as_str().expect("菜单身份");
+        let number = menu["options"][0]["number"].as_u64().expect("菜单编号");
+        let request = serde_json::json!({"sessionId": SID, "action": "pick", "number": number, "screenIdentity": identity}).to_string();
+        let response = app
+            .oneshot(req(
+                "POST",
+                "/m/api/v1/session-mode/menu",
+                Some("mam_device=mm"),
+                Some(&request),
+            ))
+            .await
+            .unwrap();
+        let body: serde_json::Value = serde_json::from_str(&body_string(response).await).unwrap();
+        assert!(
+            !fake.recorded_key_specs().is_empty() || !fake.recorded_keys().is_empty(),
+            "必须实际尝试发键：{body}"
+        );
+        assert_ne!(body["verified"], true, "旧回执不能证明本次选择：{body}");
+        assert!(
+            crate::remote::api::recall_permission_tier(&state.store, SID).is_none(),
+            "旧回执不得回填权限记忆：{body}"
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn codex_permission_menu_repeated_identity_sends_only_one_key_without_redraw() {
+        const SID: &str = "sess_codex_permission_menu_no_redraw";
+        let fake = FakeInjector::ok();
+        let mut state = codex_form_state(
+            fake.clone(),
+            crate::session::ProcessForm::Cli,
+            &[(SID, u32::MAX)],
+        );
+        Arc::get_mut(&mut state).unwrap().screen_probe = Arc::new(|_, _| {
+            Some(
+                include_str!("../../tests/fixtures/mode-perm-20261009/codex-mp-menu-open.txt")
+                    .lines()
+                    .map(str::to_owned)
+                    .collect(),
+            )
+        });
+        persist_named_device(&state, "mm", "测试设备");
+        let app = router(state);
+        let response = app
+            .clone()
+            .oneshot(req(
+                "GET",
+                &format!("/m/api/v1/session-mode/menu?session_id={SID}"),
+                Some("mam_device=mm"),
+                None,
+            ))
+            .await
+            .unwrap();
+        let menu: serde_json::Value = serde_json::from_str(&body_string(response).await).unwrap();
+        assert_eq!(menu["status"], "menu", "{menu}");
+        let identity = menu["screenIdentity"].as_str().expect("菜单身份");
+        let number = menu["options"][0]["number"].as_u64().expect("菜单编号");
+        let request = serde_json::json!({"sessionId": SID, "action": "pick", "number": number, "screenIdentity": identity}).to_string();
+        let first = app
+            .clone()
+            .oneshot(req(
+                "POST",
+                "/m/api/v1/session-mode/menu",
+                Some("mam_device=mm"),
+                Some(&request),
+            ))
+            .await
+            .unwrap();
+        let _ = body_string(first).await;
+        assert!(fake.recorded().is_empty(), "不得注入文本");
+        assert_eq!(
+            fake.recorded_keys().len(),
+            1,
+            "首次请求恰好发一次键：{:?}",
+            fake.recorded_keys()
+        );
+        assert_eq!(
+            fake.recorded_key_specs().len(),
+            1,
+            "首次请求恰好发一次带族键"
+        );
+
+        let second = app
+            .oneshot(req(
+                "POST",
+                "/m/api/v1/session-mode/menu",
+                Some("mam_device=mm"),
+                Some(&request),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(second.status(), 409);
+        assert!(fake.recorded().is_empty(), "不得注入文本");
+        assert_eq!(fake.recorded_keys().len(), 1, "重复请求不得再次发键");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn codex_confirm_incomplete_frame_does_not_reissue_consumed_identity() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        const SID: &str = "sess_codex_confirm_incomplete_frame";
+        let fake = FakeInjector::ok();
+        let mut state = codex_form_state(
+            fake.clone(),
+            crate::session::ProcessForm::Cli,
+            &[(SID, u32::MAX)],
+        );
+        let incomplete = Arc::new(AtomicBool::new(false));
+        let probe_incomplete = incomplete.clone();
+        Arc::get_mut(&mut state).unwrap().screen_probe = Arc::new(move |_, _| {
+            Some(
+                include_str!("../../tests/fixtures/mode-perm-20261009/codex-mp-fa-confirm.txt")
+                    .lines()
+                    .filter(|line| {
+                        !probe_incomplete.load(Ordering::SeqCst) || !line.contains("2. Cancel")
+                    })
+                    .map(str::to_owned)
+                    .collect(),
+            )
+        });
+        persist_named_device(&state, "mm", "测试设备");
+        let app = router(state);
+        let url = format!("/m/api/v1/session-mode/menu?session_id={SID}");
+        let response = app
+            .clone()
+            .oneshot(req("GET", &url, Some("mam_device=mm"), None))
+            .await
+            .unwrap();
+        let first: serde_json::Value = serde_json::from_str(&body_string(response).await).unwrap();
+        assert_eq!(first["status"], "confirm", "{first}");
+        let identity = first["screenIdentity"]
+            .as_str()
+            .expect("确认框身份")
+            .to_owned();
+        let request = serde_json::json!({"sessionId": SID, "action": "pick", "number": 1, "screenIdentity": identity}).to_string();
+        let response = app
+            .clone()
+            .oneshot(req(
+                "POST",
+                "/m/api/v1/session-mode/menu",
+                Some("mam_device=mm"),
+                Some(&request),
+            ))
+            .await
+            .unwrap();
+        let _ = body_string(response).await;
+        let sent =
+            fake.recorded().len() + fake.recorded_keys().len() + fake.recorded_key_specs().len();
+        assert!(sent > 0, "首次请求必须实际注入");
+
+        incomplete.store(true, Ordering::SeqCst);
+        let response = app
+            .clone()
+            .oneshot(req("GET", &url, Some("mam_device=mm"), None))
+            .await
+            .unwrap();
+        let partial: serde_json::Value =
+            serde_json::from_str(&body_string(response).await).unwrap();
+        assert!(
+            partial["screenIdentity"].is_null(),
+            "不完整屏不得签发身份：{partial}"
+        );
+        incomplete.store(false, Ordering::SeqCst);
+        let response = app
+            .clone()
+            .oneshot(req("GET", &url, Some("mam_device=mm"), None))
+            .await
+            .unwrap();
+        let restored: serde_json::Value =
+            serde_json::from_str(&body_string(response).await).unwrap();
+        assert!(
+            restored["screenIdentity"].is_null()
+                || restored["screenIdentity"].as_str() == Some(identity.as_str()),
+            "不完整帧不得导致重新签发：{restored}"
+        );
+        let response = app
+            .oneshot(req(
+                "POST",
+                "/m/api/v1/session-mode/menu",
+                Some("mam_device=mm"),
+                Some(&request),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 409);
+        assert_eq!(
+            fake.recorded().len() + fake.recorded_keys().len() + fake.recorded_key_specs().len(),
+            sent,
+            "恢复后不得重复注入"
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn codex_confirm_yes_repeated_identity_does_not_send_keys_again_without_redraw() {
+        const SID: &str = "sess_codex_confirm_yes_no_redraw";
+        let fake = FakeInjector::ok();
+        let mut state = codex_form_state(
+            fake.clone(),
+            crate::session::ProcessForm::Cli,
+            &[(SID, u32::MAX)],
+        );
+        Arc::get_mut(&mut state).unwrap().screen_probe = Arc::new(|_, _| {
+            Some(
+                include_str!("../../tests/fixtures/mode-perm-20261009/codex-mp-fa-confirm.txt")
+                    .lines()
+                    .map(str::to_owned)
+                    .collect(),
+            )
+        });
+        persist_named_device(&state, "mm", "测试设备");
+        let app = router(state);
+        let response = app
+            .clone()
+            .oneshot(req(
+                "GET",
+                &format!("/m/api/v1/session-mode/menu?session_id={SID}"),
+                Some("mam_device=mm"),
+                None,
+            ))
+            .await
+            .unwrap();
+        let body: serde_json::Value = serde_json::from_str(&body_string(response).await).unwrap();
+        assert_eq!(body["status"], "confirm", "{body}");
+        let identity = body["screenIdentity"].as_str().expect("确认框身份");
+        let request = serde_json::json!({"sessionId": SID, "action": "pick", "number": 1, "screenIdentity": identity}).to_string();
+        let response = app
+            .clone()
+            .oneshot(req(
+                "POST",
+                "/m/api/v1/session-mode/menu",
+                Some("mam_device=mm"),
+                Some(&request),
+            ))
+            .await
+            .unwrap();
+        let _ = body_string(response).await;
+        let before = (
+            fake.recorded().len(),
+            fake.recorded_keys().len(),
+            fake.recorded_key_specs().len(),
+        );
+        assert!(
+            before.0 + before.1 + before.2 > 0,
+            "首次选择必须实际尝试注入"
+        );
+
+        let response = app
+            .oneshot(req(
+                "POST",
+                "/m/api/v1/session-mode/menu",
+                Some("mam_device=mm"),
+                Some(&request),
+            ))
+            .await
+            .unwrap();
+        let _ = body_string(response).await;
+        let after = (
+            fake.recorded().len(),
+            fake.recorded_keys().len(),
+            fake.recorded_key_specs().len(),
+        );
+        assert_eq!(after, before, "确认屏未重绘时重复请求不得再次注入");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn codex_confirm_identity_tracks_observed_departure_and_identical_reentry() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        const SID: &str = "sess_codex_confirm_identity_reentry";
+        let fake = FakeInjector::ok();
+        let mut state =
+            codex_form_state(fake, crate::session::ProcessForm::Cli, &[(SID, u32::MAX)]);
+        let departed = Arc::new(AtomicBool::new(false));
+        let probe_departed = departed.clone();
+        Arc::get_mut(&mut state).unwrap().screen_probe = Arc::new(move |_, _| {
+            if probe_departed.load(Ordering::SeqCst) {
+                Some(codex_empty_composer_screen())
+            } else {
+                Some(
+                    include_str!("../../tests/fixtures/mode-perm-20261009/codex-mp-fa-confirm.txt")
+                        .lines()
+                        .map(str::to_owned)
+                        .collect(),
+                )
+            }
+        });
+        persist_named_device(&state, "mm", "测试设备");
+        let app = router(state);
+        let url = format!("/m/api/v1/session-mode/menu?session_id={SID}");
+        let response = app
+            .clone()
+            .oneshot(req("GET", &url, Some("mam_device=mm"), None))
+            .await
+            .unwrap();
+        let first: serde_json::Value = serde_json::from_str(&body_string(response).await).unwrap();
+        assert_eq!(first["status"], "confirm", "{first}");
+        let identity = first["screenIdentity"]
+            .as_str()
+            .expect("确认框身份")
+            .to_owned();
+
+        departed.store(true, Ordering::SeqCst);
+        let response = app
+            .clone()
+            .oneshot(req("GET", &url, Some("mam_device=mm"), None))
+            .await
+            .unwrap();
+        let composer: serde_json::Value =
+            serde_json::from_str(&body_string(response).await).unwrap();
+        assert_ne!(composer["status"], "confirm", "{composer}");
+        assert!(
+            composer["screenIdentity"].is_null(),
+            "输入屏不得签发菜单身份：{composer}"
+        );
+
+        departed.store(false, Ordering::SeqCst);
+        let response = app
+            .oneshot(req("GET", &url, Some("mam_device=mm"), None))
+            .await
+            .unwrap();
+        let reentered: serde_json::Value =
+            serde_json::from_str(&body_string(response).await).unwrap();
+        assert_eq!(reentered["status"], "confirm", "{reentered}");
+        assert!(
+            reentered["screenIdentity"]
+                .as_str()
+                .is_some_and(|value| !value.is_empty() && value != identity),
+            "观察到正常输入屏后再次进入确认框应获得新身份：{reentered}"
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn codex_confirm_cancel_reads_menu_after_key_delivery() {
+        const SID: &str = "sess_codex_confirm_cancel_fresh_screen";
+        let fake = FakeInjector::ok();
+        let mut state = codex_form_state(
+            fake.clone(),
+            crate::session::ProcessForm::Cli,
+            &[(SID, u32::MAX)],
+        );
+        let probe_fake = fake.clone();
+        let new_reads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let probe_reads = new_reads.clone();
+        Arc::get_mut(&mut state).unwrap().screen_probe = Arc::new(move |_, _| {
+            let screen = if probe_fake.recorded_keys().is_empty()
+                && probe_fake.recorded().is_empty()
+                && probe_fake.recorded_key_specs().is_empty()
+            {
+                include_str!("../../tests/fixtures/mode-perm-20261009/codex-mp-fa-confirm.txt")
+            } else {
+                probe_reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                include_str!("../../tests/fixtures/mode-perm-20261009/codex-mp-menu-open.txt")
+            };
+            Some(screen.lines().map(str::to_owned).collect())
+        });
+        persist_named_device(&state, "mm", "测试设备");
+        let app = router(state);
+        let response = app
+            .clone()
+            .oneshot(req(
+                "GET",
+                &format!("/m/api/v1/session-mode/menu?session_id={SID}"),
+                Some("mam_device=mm"),
+                None,
+            ))
+            .await
+            .unwrap();
+        let body: serde_json::Value = serde_json::from_str(&body_string(response).await).unwrap();
+        let identity = body["screenIdentity"].as_str().expect("确认框身份");
+        let request = serde_json::json!({"sessionId": SID, "action": "pick", "number": 2, "screenIdentity": identity}).to_string();
+        let response = app
+            .oneshot(req(
+                "POST",
+                "/m/api/v1/session-mode/menu",
+                Some("mam_device=mm"),
+                Some(&request),
+            ))
+            .await
+            .unwrap();
+        let status = response.status();
+        let body: serde_json::Value = serde_json::from_str(&body_string(response).await).unwrap();
+        assert_eq!(status, 200, "{body}");
+        assert!(
+            new_reads.load(std::sync::atomic::Ordering::SeqCst) > 0,
+            "发键后必须消费新屏：{body}"
+        );
+        assert_eq!(body["status"], "confirm-cancelled", "{body}");
+    }
+
+    /// **e-stage2 真机夹具（含 `Press enter to confirm or esc to go back` footer）**：
+    /// 确认页必须被识别并签发屏面身份；pick 1 只发一次数字键——无文本、无回车、
+    /// 无第二键。防回归：尾部白名单必须接受实机 footer（只认「尾部空白」会把这条
+    /// 真机屏拒成不可用）。
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn codex_full_access_real_fixture_with_footer_is_recognized_and_sends_one_key() {
+        const SID: &str = "sess_codex_full_access_fixture_footer";
+        let fake = FakeInjector::ok();
+        let mut state = codex_form_state(
+            fake.clone(),
+            crate::session::ProcessForm::Cli,
+            &[(SID, u32::MAX)],
+        );
+        Arc::get_mut(&mut state).unwrap().screen_probe = Arc::new(|_, _| {
+            Some(
+                include_str!("../../../tests/fixtures/e-stage2/codex-full-access-confirm.txt")
+                    .lines()
+                    .map(str::to_owned)
+                    .collect(),
+            )
+        });
+        persist_named_device(&state, "mm", "测试设备");
+        let app = router(state);
+        let response = app
+            .clone()
+            .oneshot(req(
+                "GET",
+                &format!("/m/api/v1/session-mode/menu?session_id={SID}"),
+                Some("mam_device=mm"),
+                None,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 200);
+        let body: serde_json::Value = serde_json::from_str(&body_string(response).await).unwrap();
+        assert_eq!(body["status"], "confirm", "真机确认页必须被识别：{body}");
+        let options = body["options"].as_array().expect("确认页必须带选项表");
+        assert_eq!(options.len(), 2, "确认页只有 Yes/Cancel 两项：{body}");
+        assert!(
+            options[0]["label"]
+                .as_str()
+                .is_some_and(|label| label.contains("continue anyway")),
+            "第 1 项必须是肯定项：{body}"
+        );
+        assert!(
+            options[1]["label"]
+                .as_str()
+                .is_some_and(|label| label.contains("Cancel")),
+            "第 2 项必须是取消项：{body}"
+        );
+        let identity = body["screenIdentity"]
+            .as_str()
+            .filter(|value| !value.is_empty())
+            .expect("真机确认页必须签发屏面身份");
+        let request = serde_json::json!({
+            "sessionId": SID,
+            "action": "pick",
+            "number": 1,
+            "screenIdentity": identity,
+        })
+        .to_string();
+        let response = app
+            .oneshot(req(
+                "POST",
+                "/m/api/v1/session-mode/menu",
+                Some("mam_device=mm"),
+                Some(&request),
+            ))
+            .await
+            .unwrap();
+        let status = response.status();
+        let body = body_string(response).await;
+        assert_eq!(status, 200, "确认页肯定项应可投递：{body}");
+        assert_eq!(
+            fake.recorded_keys(),
+            vec![(u32::MAX, "1".to_string())],
+            "只允许发一次数字 1（不得追加回车/第二键）：{body}"
+        );
+        assert_eq!(
+            fake.recorded_key_specs(),
+            vec![(
+                u32::MAX,
+                "1".to_string(),
+                crate::inject::families::TuiFamily::Crossterm
+            )],
+            "只允许一次带族数字键：{body}"
+        );
+        assert!(fake.recorded().is_empty(), "确认页不得注入文本：{body}");
+    }
+
+    /// **真机夹具尾部出现未知行**：确认页必须降级为不可操作（GET 不签身份），
+    /// pick 即使携带身份也必须在发键前拒绝——**零发键/零文本**。防回归：尾部
+    /// 白名单只允许空白或实机 footer，未知尾部不得被当作同一确认页投递。
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn codex_full_access_fixture_with_unknown_tail_sends_no_keys() {
+        const SID: &str = "sess_codex_full_access_fixture_unknown_tail";
+        let fake = FakeInjector::ok();
+        let mut state = codex_form_state(
+            fake.clone(),
+            crate::session::ProcessForm::Cli,
+            &[(SID, u32::MAX)],
+        );
+        let mut lines: Vec<String> =
+            include_str!("../../../tests/fixtures/e-stage2/codex-full-access-confirm.txt")
+                .lines()
+                .map(str::to_owned)
+                .collect();
+        lines.push("  Unexpected trailing instruction".to_string());
+        Arc::get_mut(&mut state).unwrap().screen_probe = Arc::new(move |_, _| Some(lines.clone()));
+        persist_named_device(&state, "mm", "测试设备");
+        let app = router(state);
+        let response = app
+            .clone()
+            .oneshot(req(
+                "GET",
+                &format!("/m/api/v1/session-mode/menu?session_id={SID}"),
+                Some("mam_device=mm"),
+                None,
+            ))
+            .await
+            .unwrap();
+        let status = response.status();
+        let get_body = body_string(response).await;
+        assert_eq!(status, 409, "未知尾部不得识别为确认页：{get_body}");
+        assert!(
+            get_body.contains("screen_unavailable"),
+            "未知尾部必须按屏面不可确认降级：{get_body}"
+        );
+        assert!(
+            !get_body.contains("\"screenIdentity\":\""),
+            "未知尾部不得签发屏面身份：{get_body}"
+        );
+        // 即便客户端仍持有旧身份（或伪造身份），也必须在任何发键前拒绝。
+        let request = serde_json::json!({
+            "sessionId": SID,
+            "action": "pick",
+            "number": 1,
+            "screenIdentity": "stale-screen-identity",
+        })
+        .to_string();
+        let response = app
+            .oneshot(req(
+                "POST",
+                "/m/api/v1/session-mode/menu",
+                Some("mam_device=mm"),
+                Some(&request),
+            ))
+            .await
+            .unwrap();
+        let status = response.status();
+        let post_body = body_string(response).await;
+        assert_eq!(status, 409, "未知尾部不得投递：{post_body}");
+        assert!(
+            post_body.contains("stale_screen"),
+            "未知尾部必须按屏面过期拒绝：{post_body}"
+        );
+        assert!(fake.recorded().is_empty(), "不得注入文本：{post_body}");
+        assert!(fake.recorded_keys().is_empty(), "不得发送按键：{post_body}");
+        assert!(
+            fake.recorded_key_specs().is_empty(),
+            "不得发送带族按键：{post_body}"
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn claude_plan_change_after_navigation_never_sends_enter() {
+        const SID: &str = "sess_claude_plan_changed_after_navigation";
+        let screen = vec![
+            " Claude has written up a plan and is ready to execute. Would you like to proceed?"
+                .to_string(),
+            String::new(),
+            " ❯ 1. Yes, and use auto mode".to_string(),
+            "   2. Yes, manually approve edits".to_string(),
+            "   3. Tell Claude what to change".to_string(),
+            "      shift+tab to approve with this feedback".to_string(),
+        ];
+        let (mut state, fake, _) = single_tool_scripted_state(
+            crate::session::AgentType::Claude,
+            SID,
+            2921,
+            vec![screen.clone()],
+        );
+        let probe_fake = fake.clone();
+        Arc::get_mut(&mut state).unwrap().screen_probe = Arc::new(move |_, _| {
+            let mut current = screen.clone();
+            if !probe_fake.recorded_keys().is_empty() {
+                current[2] = "   1. Yes, and use auto mode".into();
+                current[3] = " ❯ 2. Yes, manually approve edits".into();
+            }
+            Some(current)
+        });
+        let source_fake = fake.clone();
+        Arc::get_mut(&mut state).unwrap().message_source = Box::new(move |_, _, _| {
+            Ok(crate::remote::content::MessagesPage {
+                older_before: None,
+                dsh_model_summary: None,
+                messages: vec![crate::remote::content::SessionMessage {
+                    media: Vec::new(),
+                    blocks: Vec::new(),
+                    seq: 1,
+                    role: "assistant".into(),
+                    kind: "plan".into(),
+                    content: if source_fake.recorded_keys().is_empty() {
+                        "# 计划：创建 a.txt"
+                    } else {
+                        "# 计划：创建 b.txt"
+                    }
+                    .into(),
+                    ts: Some(2000),
+                    tool_name: Some("ExitPlanMode".into()),
+                    tool_args: None,
+                    collapsed: false,
+                    event_id: None,
+                }],
+                truncated: false,
+                cwd: None,
+            })
+        });
+        persist_named_device(&state, "mm", "测试设备");
+        let app = router(state);
+        let token = approval_dialog_token(&app, SID).await;
+        let request =
+            serde_json::json!({"sessionId": SID, "optionId": "dialog:2", "dialogToken": token})
+                .to_string();
+        let response = app
+            .oneshot(req(
+                "POST",
+                "/m/api/v1/session-approve",
+                Some("mam_device=mm"),
+                Some(&request),
+            ))
+            .await
+            .unwrap();
+        let body = body_string(response).await;
+        assert_eq!(
+            fake.recorded_keys(),
+            vec![(2921, "down".into())],
+            "必须保留已投递的导航键且不得确认：{body}"
+        );
+        assert!(fake.recorded().is_empty(), "不得注入文本：{body}");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[derive(Default)]
+    struct IdentityTestInjector {
+        writes: std::sync::Mutex<
+            Vec<(
+                u32,
+                String,
+                Option<crate::inject::macos_console::ScreenReadTarget>,
+            )>,
+        >,
+    }
+
+    #[cfg(target_os = "macos")]
+    impl IdentityTestInjector {
+        fn record(
+            &self,
+            pid: u32,
+            value: String,
+            target: Option<&crate::inject::macos_console::ScreenReadTarget>,
+        ) -> Result<(), String> {
+            self.writes
+                .lock()
+                .unwrap()
+                .push((pid, value, target.cloned()));
+            Ok(())
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    impl crate::inject::engine::Injector for IdentityTestInjector {
+        fn name(&self) -> &'static str {
+            "identity-test"
+        }
+        fn locate_and_inject(&self, pid: u32, text: &str) -> Result<(), String> {
+            self.record(pid, format!("text:{text}"), None)
+        }
+        fn locate_and_send_key_inner(&self, pid: u32, key: &str) -> Result<(), String> {
+            self.record(pid, format!("key:{key}"), None)
+        }
+        fn locate_and_send_key_bound_deadline(
+            &self,
+            pid: u32,
+            key: &str,
+            _spec: &crate::inject::families::FamilySpec,
+            _deadline: Option<std::time::Instant>,
+            target: Option<&crate::inject::macos_console::ScreenReadTarget>,
+        ) -> Result<(), String> {
+            // 与生产 RealInjector 同口径：绑定目标缺失/已变即零发键，返回
+            // INJECT_TARGET_DRIFT（被 key_definitely_unsent 归入「确定未发送」）。
+            if target.is_none_or(|t| {
+                crate::inject::macos_console::ScreenReadTarget::current(pid).as_ref() != Some(t)
+            }) {
+                return Err("INJECT_TARGET_DRIFT: 终端目标已变化，本次按键未发送".into());
+            }
+            self.record(pid, format!("key:{key}"), target)
+        }
+        fn locate_and_inject_bound(
+            &self,
+            pid: u32,
+            text: &str,
+            _spec: &crate::inject::families::FamilySpec,
+            target: Option<&crate::inject::macos_console::ScreenReadTarget>,
+        ) -> Result<(), String> {
+            if target.is_none_or(|t| {
+                crate::inject::macos_console::ScreenReadTarget::current(pid).as_ref() != Some(t)
+            }) {
+                return Err("INJECT_TARGET_DRIFT: 终端目标已变化，本次未发送".into());
+            }
+            self.record(pid, format!("text:{text}"), target)
+        }
+        fn locate_and_inject_draft_spec(
+            &self,
+            pid: u32,
+            text: &str,
+            _spec: &crate::inject::families::FamilySpec,
+        ) -> Result<(), String> {
+            self.record(pid, format!("draft:{text}"), None)
+        }
+        fn locate_and_send_backspaces_spec(
+            &self,
+            pid: u32,
+            count: usize,
+            _spec: &crate::inject::families::FamilySpec,
+        ) -> Result<(), String> {
+            self.record(pid, format!("backspaces:{count}"), None)
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    fn synthetic_identity_target(change: &str) -> crate::inject::macos_console::ScreenReadTarget {
+        use crate::inject::macos_console::{MacTerminalHost, ScreenReadTarget, TargetIdentity};
+        ScreenReadTarget {
+            identity: TargetIdentity {
+                tty: if change == "tty" {
+                    "/dev/ttys002"
+                } else {
+                    "/dev/ttys001"
+                }
+                .into(),
+                start: if change == "start" {
+                    "second-start"
+                } else {
+                    "first-start"
+                }
+                .into(),
+                foreground: true,
+            },
+            host: MacTerminalHost::Tmux {
+                pane_id: if change == "pane" { "%2" } else { "%1" }.into(),
+            },
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    async fn assert_target_identity_transition(
+        sid: &'static str,
+        approval: bool,
+        change: &'static str,
+    ) {
+        use crate::inject::macos_console::ScreenReadTarget;
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        let injector = Arc::new(IdentityTestInjector::default());
+        let mut state = if approval {
+            kimi_29_approval_state(sid).0
+        } else {
+            let state = codex_form_state(
+                FakeInjector::ok(),
+                crate::session::ProcessForm::Cli,
+                &[(sid, u32::MAX)],
+            );
+            persist_named_device(&state, "mm", "测试设备");
+            state
+        };
+        Arc::get_mut(&mut state).unwrap().injector = injector.clone();
+        let changed = Arc::new(AtomicBool::new(false));
+        let reads = Arc::new(AtomicUsize::new(0));
+        let scoped_reads = Arc::new(AtomicUsize::new(0));
+        let (probe_changed, probe_reads, probe_scoped_reads, probe_injector) = (
+            changed.clone(),
+            reads.clone(),
+            scoped_reads.clone(),
+            injector.clone(),
+        );
+        Arc::get_mut(&mut state).unwrap().screen_probe = Arc::new(move |actual_sid, pid| {
+            assert_eq!(actual_sid, sid);
+            probe_reads.fetch_add(1, Ordering::SeqCst);
+            let target = synthetic_identity_target(if probe_changed.load(Ordering::SeqCst) {
+                change
+            } else {
+                "same"
+            });
+            if ScreenReadTarget::record_synthetic(pid, target) {
+                probe_scoped_reads.fetch_add(1, Ordering::SeqCst);
+            }
+            if !probe_injector.writes.lock().unwrap().is_empty() {
+                if approval {
+                    return Some(screen_lines(&[
+                        " ❯ earlier message",
+                        " ● Earlier response",
+                        " ╭────────────────────────────────────────────────────╮",
+                        " │ >                                                  │",
+                        " ╰────────────────────────────────────────────────────╯",
+                        " Model thinking                         @: mention files",
+                        " context: 3%",
+                    ]));
+                }
+                return Some(
+                    include_str!(
+                        "../../tests/fixtures/mode-perm-20261009/codex-mp-receipt-readonly.txt"
+                    )
+                    .lines()
+                    .map(str::to_owned)
+                    .collect(),
+                );
+            }
+            if approval {
+                Some(kimi_29_approval_screen(1, "touch example.txt"))
+            } else {
+                Some(
+                    include_str!("../../tests/fixtures/mode-perm-20261009/codex-mp-menu-open.txt")
+                        .lines()
+                        .map(str::to_owned)
+                        .collect(),
+                )
+            }
+        });
+        let app = router(state.clone());
+        let (url, post_url) = if approval {
+            (
+                format!("/m/api/v1/session-approve-options?session_id={sid}"),
+                "/m/api/v1/session-approve",
+            )
+        } else {
+            (
+                format!("/m/api/v1/session-mode/menu?session_id={sid}"),
+                "/m/api/v1/session-mode/menu",
+            )
+        };
+        let response = app
+            .clone()
+            .oneshot(req("GET", &url, Some("mam_device=mm"), None))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 200);
+        let body: serde_json::Value = serde_json::from_str(&body_string(response).await).unwrap();
+        let token = body[if approval {
+            "dialogToken"
+        } else {
+            "screenIdentity"
+        }]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .expect("GET 必须签发令牌");
+        let request = if approval {
+            serde_json::json!({"sessionId": sid, "optionId": "dialog:1", "dialogToken": token})
+        } else {
+            let number = body["options"][0]["number"].as_u64().expect("菜单选项编号");
+            serde_json::json!({"sessionId": sid, "action": "pick", "number": number, "screenIdentity": token})
+        }.to_string();
+        let reads_after_get = reads.load(Ordering::SeqCst);
+        let scoped_after_get = scoped_reads.load(Ordering::SeqCst);
+        assert!(
+            reads_after_get > 0 && scoped_after_get > 0,
+            "GET 必须在 synthetic scope 读屏"
+        );
+        changed.store(true, Ordering::SeqCst);
+        let response = app
+            .oneshot(req("POST", post_url, Some("mam_device=mm"), Some(&request)))
+            .await
+            .unwrap();
+        let status = response.status();
+        let response_body = body_string(response).await;
+        assert!(
+            reads.load(Ordering::SeqCst) > reads_after_get,
+            "POST 必须重新读屏"
+        );
+        assert!(
+            scoped_reads.load(Ordering::SeqCst) > scoped_after_get,
+            "POST 必须在 synthetic scope 读屏"
+        );
+        let writes = injector.writes.lock().unwrap();
+        if change == "same" {
+            assert_eq!(status, 200, "一致身份应接受：{response_body}");
+            let result: serde_json::Value = serde_json::from_str(&response_body).unwrap();
+            assert_eq!(
+                result["status"],
+                if approval { "key_sent" } else { "done" },
+                "一致身份必须成功：{response_body}"
+            );
+            if !approval {
+                assert_eq!(
+                    result["verified"], true,
+                    "菜单须读到新回执：{response_body}"
+                );
+            }
+            assert_eq!(writes.len(), 1, "一致身份必须实际写入一次：{response_body}");
+            assert_eq!(
+                writes[0].2.as_ref(),
+                Some(&synthetic_identity_target("same")),
+                "写入必须携带屏读目标"
+            );
+        } else {
+            assert_eq!(status, 409, "变化目标必须拒绝旧令牌：{response_body}");
+            assert!(writes.is_empty(), "变化目标不得调用任何写入口：{writes:?}");
+            let audits = state
+                .store
+                .with(|conn| crate::database::dao::write_audit::recent_conn(conn, 10));
+            assert!(audits.is_empty(), "零写入不得产生审计：{audits:?}");
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    macro_rules! target_identity_test {
+        ($name:ident, $approval:expr, $change:expr) => {
+            #[tokio::test]
+            async fn $name() {
+                assert_target_identity_transition(stringify!($name), $approval, $change).await;
+            }
+        };
+    }
+    #[cfg(target_os = "macos")]
+    target_identity_test!(approval_changed_tty_rejects_old_token, true, "tty");
+    #[cfg(target_os = "macos")]
+    target_identity_test!(approval_changed_start_rejects_old_token, true, "start");
+    #[cfg(target_os = "macos")]
+    target_identity_test!(approval_changed_pane_rejects_old_token, true, "pane");
+    #[cfg(target_os = "macos")]
+    target_identity_test!(approval_same_target_accepts_token, true, "same");
+    #[cfg(target_os = "macos")]
+    target_identity_test!(menu_changed_tty_rejects_old_token, false, "tty");
+    #[cfg(target_os = "macos")]
+    target_identity_test!(menu_changed_start_rejects_old_token, false, "start");
+    #[cfg(target_os = "macos")]
+    target_identity_test!(menu_changed_pane_rejects_old_token, false, "pane");
+    #[cfg(target_os = "macos")]
+    target_identity_test!(menu_same_target_accepts_token, false, "same");
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn codex_menu_pick_rejects_stale_identity_after_screen_changes_inside_lock() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        const SID: &str = "sess_codex_menu_stale_identity";
+        let fake = FakeInjector::ok();
+        let mut state = codex_form_state(
+            fake.clone(),
+            crate::session::ProcessForm::Cli,
+            &[(SID, u32::MAX)],
+        );
+        let post_started = Arc::new(AtomicBool::new(false));
+        let locked_reads = Arc::new(AtomicUsize::new(0));
+        let probe_post_started = post_started.clone();
+        let probe_locked_reads = locked_reads.clone();
+        Arc::get_mut(&mut state).unwrap().screen_probe = Arc::new(move |sid, _| {
+            assert_eq!(sid, SID);
+            let locked = match crate::inject::queue::try_acquire_inflight(sid) {
+                Some(guard) => {
+                    drop(guard);
+                    false
+                }
+                None => true,
+            };
+            let screen = if probe_post_started.load(Ordering::SeqCst) && locked {
+                probe_locked_reads.fetch_add(1, Ordering::SeqCst);
+                include_str!("../../tests/fixtures/mode-perm-20261009/codex-mp-fa-confirm.txt")
+            } else {
+                include_str!("../../tests/fixtures/mode-perm-20261009/codex-mp-menu-open.txt")
+            };
+            Some(screen.lines().map(str::to_owned).collect())
+        });
+        persist_named_device(&state, "mm", "测试设备");
+        let app = router(state.clone());
+        let response = app
+            .clone()
+            .oneshot(req(
+                "GET",
+                &format!("/m/api/v1/session-mode/menu?session_id={SID}"),
+                Some("mam_device=mm"),
+                None,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 200);
+        let body: serde_json::Value = serde_json::from_str(&body_string(response).await).unwrap();
+        assert_eq!(body["status"], "menu", "{body}");
+        let identity = body
+            .get("screenIdentity")
+            .filter(|v| !v.is_null())
+            .expect("菜单读取必须返回 screenIdentity")
+            .clone();
+        post_started.store(true, Ordering::SeqCst);
+        let request = serde_json::json!({
+            "sessionId": SID, "action": "pick", "number": 1, "screenIdentity": identity
+        })
+        .to_string();
+        let response = app
+            .oneshot(req(
+                "POST",
+                "/m/api/v1/session-mode/menu",
+                Some("mam_device=mm"),
+                Some(&request),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 409);
+        let body: serde_json::Value = serde_json::from_str(&body_string(response).await).unwrap();
+        assert_eq!(body["error"], "stale_screen", "{body}");
+        assert!(
+            locked_reads.load(Ordering::SeqCst) > 0,
+            "必须持锁读到确认框"
+        );
+        assert!(fake.recorded().is_empty(), "不得注入文本");
+        assert!(fake.recorded_keys().is_empty(), "不得发送按键");
+        assert!(fake.recorded_key_specs().is_empty(), "不得发送带族按键");
+        let audits = state
+            .store
+            .with(|conn| crate::database::dao::write_audit::recent_conn(conn, 10));
+        assert!(audits.is_empty(), "过期屏面不得写审计");
+    }
+
+    #[cfg(target_os = "macos")]
+    async fn assert_codex_menu_description_change_is_stale(
+        sid: &'static str,
+        fixture: &'static str,
+        original: &'static str,
+        replacement: &'static str,
+        expected_status: &'static str,
+    ) {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        assert_eq!(fixture.matches(original).count(), 1);
+        let changed_screen = fixture.replacen(original, replacement, 1);
+        let fake = FakeInjector::ok();
+        let mut state = codex_form_state(
+            fake.clone(),
+            crate::session::ProcessForm::Cli,
+            &[(sid, u32::MAX)],
+        );
+        let post_started = Arc::new(AtomicBool::new(false));
+        let locked_reads = Arc::new(AtomicUsize::new(0));
+        let probe_post_started = post_started.clone();
+        let probe_locked_reads = locked_reads.clone();
+        Arc::get_mut(&mut state).unwrap().screen_probe = Arc::new(move |actual_sid, _| {
+            assert_eq!(actual_sid, sid);
+            let locked = match crate::inject::queue::try_acquire_inflight(sid) {
+                Some(guard) => {
+                    drop(guard);
+                    false
+                }
+                None => true,
+            };
+            let screen = if probe_post_started.load(Ordering::SeqCst) && locked {
+                probe_locked_reads.fetch_add(1, Ordering::SeqCst);
+                changed_screen.as_str()
+            } else {
+                fixture
+            };
+            Some(screen.lines().map(str::to_owned).collect())
+        });
+        persist_named_device(&state, "mm", "测试设备");
+        let app = router(state.clone());
+        let response = app
+            .clone()
+            .oneshot(req(
+                "GET",
+                &format!("/m/api/v1/session-mode/menu?session_id={sid}"),
+                Some("mam_device=mm"),
+                None,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 200);
+        let body: serde_json::Value = serde_json::from_str(&body_string(response).await).unwrap();
+        assert_eq!(body["status"], expected_status, "{body}");
+        let identity = body["screenIdentity"]
+            .as_str()
+            .filter(|identity| !identity.is_empty())
+            .expect("菜单读取必须返回非空 screenIdentity")
+            .to_owned();
+        post_started.store(true, Ordering::SeqCst);
+        let request = serde_json::json!({
+            "sessionId": sid, "action": "pick", "number": 1, "screenIdentity": identity
+        })
+        .to_string();
+        let response = app
+            .oneshot(req(
+                "POST",
+                "/m/api/v1/session-mode/menu",
+                Some("mam_device=mm"),
+                Some(&request),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 409);
+        let body: serde_json::Value = serde_json::from_str(&body_string(response).await).unwrap();
+        assert_eq!(body["error"], "stale_screen", "{body}");
+        assert!(
+            locked_reads.load(Ordering::SeqCst) > 0,
+            "必须持锁读到更改后的说明"
+        );
+        assert!(fake.recorded().is_empty(), "不得注入文本");
+        assert!(fake.recorded_keys().is_empty(), "不得发送按键");
+        assert!(fake.recorded_key_specs().is_empty(), "不得发送带族按键");
+        let audits = state
+            .store
+            .with(|conn| crate::database::dao::write_audit::recent_conn(conn, 10));
+        assert!(audits.is_empty(), "过期屏面不得写审计");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn codex_menu_pick_rejects_identity_when_permission_description_changes() {
+        assert_codex_menu_description_change_is_stale(
+            "sess_codex_permission_description_stale",
+            include_str!("../../tests/fixtures/mode-perm-20261009/codex-mp-menu-open.txt"),
+            "Read workspace files, with approval required for edits or internet access",
+            "Read workspace files, without approval required for edits or internet access",
+            "menu",
+        )
+        .await;
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn codex_menu_pick_rejects_identity_when_confirmation_risk_changes() {
+        assert_codex_menu_description_change_is_stale(
+            "sess_codex_confirmation_risk_stale",
+            include_str!("../../tests/fixtures/mode-perm-20261009/codex-mp-fa-confirm.txt"),
+            "unexpected behavior.",
+            "unexpected behavior and irreversible changes.",
+            "confirm",
+        )
+        .await;
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn codex_menu_pick_rejects_confirmation_without_screen_identity() {
+        const SID: &str = "sess_codex_confirm_without_identity";
+        let fake = FakeInjector::ok();
+        let mut state = codex_form_state(
+            fake.clone(),
+            crate::session::ProcessForm::Cli,
+            &[(SID, u32::MAX)],
+        );
+        Arc::get_mut(&mut state).unwrap().screen_probe = Arc::new(|_, _| {
+            Some(
+                include_str!("../../tests/fixtures/mode-perm-20261009/codex-mp-fa-confirm.txt")
+                    .lines()
+                    .map(str::to_owned)
+                    .collect(),
+            )
+        });
+        persist_named_device(&state, "mm", "测试设备");
+        let app = router(state.clone());
+        let response = app
+            .clone()
+            .oneshot(req(
+                "GET",
+                &format!("/m/api/v1/session-mode/menu?session_id={SID}"),
+                Some("mam_device=mm"),
+                None,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 200);
+        let body: serde_json::Value = serde_json::from_str(&body_string(response).await).unwrap();
+        assert_eq!(body["status"], "confirm", "确认屏必须被正确识别：{body}");
+        assert!(
+            body["options"].as_array().unwrap().iter().any(|option| {
+                option["number"] == 1
+                    && option["label"]
+                        .as_str()
+                        .unwrap_or("")
+                        .to_lowercase()
+                        .contains("continue")
+            }),
+            "确认框的第 1 项必须是肯定项：{body}"
+        );
+        let request =
+            serde_json::json!({"sessionId": SID, "action": "pick", "number": 1}).to_string();
+        let response = app
+            .oneshot(req(
+                "POST",
+                "/m/api/v1/session-mode/menu",
+                Some("mam_device=mm"),
+                Some(&request),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 409);
+        assert!(fake.recorded().is_empty(), "不得注入文本");
+        assert!(fake.recorded_keys().is_empty(), "不得发送按键");
+        assert!(fake.recorded_key_specs().is_empty(), "不得发送带族按键");
+        let audits = state
+            .store
+            .with(|conn| crate::database::dao::write_audit::recent_conn(conn, 10));
+        assert!(audits.is_empty(), "无身份确认不得写审计");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn codex_menu_open_rejects_when_locked_screen_read_is_unavailable() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        const SID: &str = "sess_codex_menu_locked_screen_unavailable";
+        let fake = FakeInjector::ok();
+        let mut state = codex_form_state(
+            fake.clone(),
+            crate::session::ProcessForm::Cli,
+            &[(SID, u32::MAX)],
+        );
+        let locked_reads = Arc::new(AtomicUsize::new(0));
+        let probe_locked = locked_reads.clone();
+        Arc::get_mut(&mut state).unwrap().screen_probe = Arc::new(move |sid, _| {
+            assert_eq!(sid, SID);
+            if let Some(guard) = crate::inject::queue::try_acquire_inflight(sid) {
+                drop(guard);
+                Some(vec![">".into()])
+            } else {
+                probe_locked.fetch_add(1, Ordering::SeqCst);
+                None
+            }
+        });
+        persist_named_device(&state, "mm", "测试设备");
+        let response = router(state.clone())
+            .oneshot(req(
+                "POST",
+                "/m/api/v1/session-mode/menu",
+                Some("mam_device=mm"),
+                Some(
+                    r#"{"sessionId":"sess_codex_menu_locked_screen_unavailable","action":"open"}"#,
+                ),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 409);
+        let body = body_string(response).await;
+        assert!(body.contains("screen_unavailable"), "{body}");
+        assert!(locked_reads.load(Ordering::SeqCst) > 0, "必须在持锁时读屏");
+        assert!(fake.recorded().is_empty(), "不得注入文本");
+        assert!(fake.recorded_keys().is_empty(), "不得发送按键");
+        assert!(fake.recorded_key_specs().is_empty(), "不得发送带族按键");
+        let audits = state
+            .store
+            .with(|conn| crate::database::dao::write_audit::recent_conn(conn, 10));
+        assert!(audits.is_empty(), "锁内屏读不可用不得写审计");
+    }
+
+    #[cfg(target_os = "macos")]
+    async fn assert_codex_menu_open_refuses_locked_dialog(
+        sid: &'static str,
+        locked_screen: Vec<String>,
+    ) {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let fake = FakeInjector::ok();
+        let mut state = codex_form_state(
+            fake.clone(),
+            crate::session::ProcessForm::Cli,
+            &[(sid, u32::MAX)],
+        );
+        let locked_reads = Arc::new(AtomicUsize::new(0));
+        let probe_locked = locked_reads.clone();
+        Arc::get_mut(&mut state).unwrap().screen_probe = Arc::new(move |probe_sid, _| {
+            assert_eq!(probe_sid, sid);
+            if let Some(guard) = crate::inject::queue::try_acquire_inflight(probe_sid) {
+                drop(guard);
+                Some(vec![">".into()])
+            } else {
+                probe_locked.fetch_add(1, Ordering::SeqCst);
+                Some(locked_screen.clone())
+            }
+        });
+        persist_named_device(&state, "mm", "测试设备");
+        let request_body = serde_json::json!({"sessionId": sid, "action": "open"}).to_string();
+        let response = router(state.clone())
+            .oneshot(req(
+                "POST",
+                "/m/api/v1/session-mode/menu",
+                Some("mam_device=mm"),
+                Some(&request_body),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 409);
+        let body = body_string(response).await;
+        assert!(body.contains("blocked_by_dialog"), "{body}");
+        assert!(locked_reads.load(Ordering::SeqCst) > 0, "必须在持锁时读屏");
+        assert!(fake.recorded().is_empty(), "不得注入文本");
+        assert!(
+            fake.recorded_keys().is_empty(),
+            "不得发送任何按键，包括 Esc"
+        );
+        assert!(fake.recorded_key_specs().is_empty(), "不得发送带族按键");
+        let audits = state
+            .store
+            .with(|conn| crate::database::dao::write_audit::recent_conn(conn, 10));
+        assert!(audits.is_empty(), "拒绝注入不得写审计");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn codex_menu_open_sends_no_input_when_question_appears_inside_lock() {
+        assert_codex_menu_open_refuses_locked_dialog(
+            "sess_codex_menu_locked_question",
+            crate::inject::question::live_fixtures::codex_s1_q2(),
+        )
+        .await;
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn codex_menu_open_sends_no_input_when_plan_dialog_appears_inside_lock() {
+        let screen = [
+            "  Implement this plan?",
+            "",
+            "› 1. Yes, implement this plan          Switch to Default and start coding.",
+            "  2. Yes, clear context and implement  Fresh thread. Context: 2% used.",
+            "  3. No, stay in Plan mode             Continue planning with the model.",
+            "",
+            "  Press enter to confirm or esc to go back",
+        ]
+        .iter()
+        .map(|line| line.to_string())
+        .collect();
+        assert_codex_menu_open_refuses_locked_dialog("sess_codex_menu_locked_plan_dialog", screen)
+            .await;
     }
 
     /// ① 切档入口（session-mode/switch）：codex APP 会话 → 409 `app_form_pending` +
@@ -22671,11 +40813,21 @@ mod tests {
                 .unwrap();
             assert_eq!(r.status(), 409, "{tag}");
             let body = body_string(r).await;
-            assert!(
-                body.contains("\"error\":\"app_form_pending\""),
-                "{tag}: {body}"
-            );
-            assert!(body.contains("请在 APP 内操作"), "{tag}: {body}");
+            if cfg!(target_os = "macos") {
+                // dialog:1 无令牌 → held；映射键在 APP 会话上先命中止血门（无 status
+                // 字段，但同样是零写拒绝）。
+                assert!(
+                    body.contains("\"status\":\"held\"")
+                        || body.contains("\"error\":\"app_form_pending\""),
+                    "{tag}: {body}"
+                );
+            } else {
+                assert!(
+                    body.contains("\"error\":\"app_form_pending\""),
+                    "{tag}: {body}"
+                );
+                assert!(body.contains("请在 APP 内操作"), "{tag}: {body}");
+            }
         }
         assert_eq!(
             probe_calls.load(std::sync::atomic::Ordering::SeqCst),
@@ -22706,6 +40858,35 @@ mod tests {
                 ("sess_cli_qa", 73),
             ],
         );
+        // 只给切档用例提供完整可操作屏，菜单与问答仍验证缺屏时不得盲写。
+        #[cfg(not(target_os = "macos"))]
+        let state = {
+            let mut state = state;
+            let pre = screen_lines(&[
+                "  普通输出",
+                "• Model changed to deepseek-v4.1-flash high for Default mode.",
+                "  deepseek-v4.1-flash high · ~\\proj",
+                "  ← for agents · ? for shortcuts",
+                "› Ask Codex to do anything",
+            ]);
+            let after = screen_lines(&[
+                "  普通输出",
+                "• Model changed to glm-5.3-flash max for Plan mode.",
+                "• Model changed to deepseek-v4.1-flash high for Default mode.",
+                "  deepseek-v4.1-flash high · ~\\proj                    Plan mode",
+                "  ← for agents · ? for shortcuts",
+                "› Ask Codex to do anything",
+            ]);
+            let probe = scripted_screen_probe(vec![Some(pre.clone()), Some(pre), Some(after)]);
+            Arc::get_mut(&mut state).unwrap().screen_probe = Arc::new(move |sid, pid| {
+                if sid == "sess_cli_sw" {
+                    probe(sid, pid)
+                } else {
+                    None
+                }
+            });
+            state
+        };
         state.store.with(|conn| {
             crate::database::dao::question_wait::mark(
                 conn,
@@ -22729,8 +40910,14 @@ mod tests {
             ))
             .await
             .unwrap();
-        assert_eq!(r.status(), 200, "CLI 直通（切档）：既有 CLI 面照常服务");
+        assert_eq!(
+            r.status(),
+            if cfg!(target_os = "macos") { 409 } else { 200 }
+        );
         let body = body_string(r).await;
+        if cfg!(target_os = "macos") {
+            assert!(body.contains("\"status\":\"held\""));
+        }
         assert!(
             !body.contains("app_form_pending"),
             "CLI 直通（切档）：{body}"
@@ -22746,12 +40933,14 @@ mod tests {
             ))
             .await
             .unwrap();
-        assert_eq!(
-            r.status(),
-            200,
-            "CLI 直通（菜单 open）：既有 CLI 面照常服务"
-        );
+        assert_eq!(r.status(), 409);
         let body = body_string(r).await;
+        {
+            assert!(
+                body.contains("\"status\":\"held\"") || body.contains("screen_unavailable"),
+                "{body}"
+            );
+        }
         assert!(
             !body.contains("app_form_pending"),
             "CLI 直通（菜单 open）：{body}"
@@ -22777,12 +40966,19 @@ mod tests {
         // 「路还通」（别的校验码把 CLI 也一并拦下时，上面三条照样绿：负向断言只证
         // 「不是这道门」，不证「门后还有路」）。此处钉「FakeInjector 真被投递过至少
         // 一次」＝门外的投递路径确实通着（三入口各自的完整行为仍由各自用例管辖）。
-        assert!(
-            !fake.recorded_keys().is_empty() || !fake.recorded().is_empty(),
-            "CLI 形态真投递（键序/文本至少一条落到注入器）：keys={:?} text={:?}",
-            fake.recorded_keys(),
-            fake.recorded()
-        );
+        if cfg!(target_os = "macos") {
+            assert!(
+                fake.recorded_keys().is_empty() && fake.recorded().is_empty(),
+                "两条受限写路径零投递；问答仍返回自身结果：{body}"
+            );
+        } else {
+            assert!(
+                !fake.recorded_keys().is_empty() || !fake.recorded().is_empty(),
+                "CLI 形态真投递（键序/文本至少一条落到注入器）：keys={:?} text={:?}",
+                fake.recorded_keys(),
+                fake.recorded()
+            );
+        }
     }
 
     /// 兄弟路径（session-approve）的 CLI 形态直通：codex CLI 会话**零变化**——
@@ -22792,21 +40988,46 @@ mod tests {
     #[tokio::test]
     async fn approve_cli_codex_passes_through_unchanged() {
         let fake = FakeInjector::ok();
-        let state = codex_form_state(
+        let mut state = codex_form_state(
             fake.clone(),
             crate::session::ProcessForm::Cli,
             &[("sess_cli_ap", 74)],
         );
+        if cfg!(target_os = "macos") {
+            let reads = std::sync::atomic::AtomicUsize::new(0);
+            Arc::get_mut(&mut state).unwrap().screen_probe = std::sync::Arc::new(move |_, _| {
+                if reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
+                    Some(vec![
+                        "Would you like to proceed?".into(),
+                        "❯ 1. Yes".into(),
+                        "2. No".into(),
+                        "Esc to cancel".into(),
+                    ])
+                } else {
+                    Some(vec![">".into()])
+                }
+            });
+        }
         persist_named_device(&state, "mm", "测试设备");
         let r = router(state)
             .oneshot(req(
                 "POST",
                 "/m/api/v1/session-approve",
                 Some("mam_device=mm"),
-                Some(r#"{"sessionId":"sess_cli_ap","optionId":"approve"}"#),
+                Some(if cfg!(target_os = "macos") {
+                    r#"{"sessionId":"sess_cli_ap","optionId":"dialog:1"}"#
+                } else {
+                    r#"{"sessionId":"sess_cli_ap","optionId":"approve"}"#
+                }),
             ))
             .await
             .unwrap();
+        if cfg!(target_os = "macos") {
+            assert_eq!(r.status(), 409);
+            assert!(body_string(r).await.contains("\"status\":\"held\""));
+            assert!(fake.recorded_keys().is_empty());
+            return;
+        }
         assert_eq!(r.status(), 200, "CLI 直通（审批）：既有 CLI 面照常服务");
         let body = body_string(r).await;
         assert!(
@@ -22815,8 +41036,10 @@ mod tests {
         );
         assert!(body.contains("\"status\":\"key_sent\""), "{body}");
         assert!(
-            fake.recorded_keys().iter().any(|(_, k)| k == "y"),
-            "codex 审批映射照发（approve→y）：{:?}",
+            fake.recorded_keys()
+                .iter()
+                .any(|(_, k)| k == if cfg!(target_os = "macos") { "1" } else { "y" }),
+            "codex 审批发出屏上选项或已验证映射键：{:?}",
             fake.recorded_keys()
         );
     }
@@ -22879,6 +41102,7 @@ mod tests {
         let audits = state
             .store
             .with(|c| crate::database::dao::write_audit::recent_conn(c, 10));
+        // APP 止血门对所有写入口同效：四个入口都必须在投递前拒绝并留痕。
         assert_eq!(audits.len(), 4, "四个写入口各落一行审计");
         // recent_conn 最新在前：投递序 sw(mode)→mn(mode)→qa(answer)→ap(approve)
         assert_eq!(audits[3].action, "mode", "切档审计 action 沿用既有词");
@@ -22961,9 +41185,17 @@ mod tests {
             ))
             .await
             .unwrap();
-        assert_eq!(r.status(), 200, "GET /session-mode/menu 读侧正常");
+        // 读侧不因 APP 门被拒；macOS 没有可读屏面时按结构化 409 如实申报。
+        assert_eq!(
+            r.status(),
+            409,
+            "GET /session-mode/menu 读侧不被 app_form 门拦截"
+        );
         let body = body_string(r).await;
         assert!(!body.contains("app_form_pending"), "{body}");
+        {
+            assert!(body.contains("screen_unavailable"), "{body}");
+        }
         let r = app
             .clone()
             .oneshot(req(

@@ -198,6 +198,8 @@ impl Fixture {
 
 fn dsh_session(id: &str) -> Session {
     Session {
+        turn_termination: multi_agents_manager_lib::session::TurnTermination::Unknown,
+
         id: id.to_string(),
         agent_type: AgentType::Dsh,
         project_name: "proj".into(),
@@ -341,6 +343,8 @@ async fn fixture_impl(
         });
 
     let state = Arc::new(RemoteState {
+        confirm_source: Box::new(|_, _, _| Err("测试未配置严格确认源".into())),
+
         opencode_native: std::sync::Arc::new(
             multi_agents_manager_lib::services::opencode_native::NativeHub::new(
                 multi_agents_manager_lib::remote::pairing::DeviceStore::memory(),
@@ -366,7 +370,9 @@ async fn fixture_impl(
         unread_mark_read: Arc::new(|_, _, _| ()),
         session_close: Arc::new(|_| Ok(())),
         store: DeviceStore::Owned(conn),
-        host_source: Box::new(|| serde_json::json!({ "host": { "name": "t" } })),
+        host_source: Box::new(
+            || serde_json::json!({ "host": { "name": "t", "hostId":"fixture-host" } }),
+        ),
         message_source: Box::new(|_, _, _| Err("测试桩：无内容".to_string())),
         path_source: Box::new(|_, _, _| (Vec::new(), false)),
         watcher_tx: tokio::sync::broadcast::channel(64).0,
@@ -385,20 +391,33 @@ async fn fixture_impl(
         resume_spawner: Arc::new(|_: &multi_agents_manager_lib::inject::resume::SpawnSpec| Ok(())),
         create_hub: Arc::new(multi_agents_manager_lib::remote::server::CreateTaskHub::stub()),
         archive_source: Box::new(Vec::new),
-        archive_delete: Arc::new(|_: Option<&str>| 0usize),
+        archive_delete: Arc::new(|_| 0usize),
         confirm_probe: Arc::new(|_, _, _| true),
         dialog_probe: Arc::new(|_, _| None),
         screen_probe: Arc::new(|_, _| None),
         codex_control: multi_agents_manager_lib::remote::codex_ipc::CodexControlHub::disabled_arc(),
         // P1-a 后会话定位走 fresh_session_source（main #199）——与 session_source
         // 同源（同一夹具会话表），保证 DSH 发送路径能找到会话。
-        fresh_session_source: {
-            let sessions = sessions.clone();
+        fresh_session_snapshot: {
+            let source = {
+                let sessions = sessions.clone();
+                Box::new(
+                    move || multi_agents_manager_lib::session::SessionsResponse {
+                        sessions: sessions.clone(),
+                        total_count: sessions.len(),
+                        waiting_count: 0,
+                    },
+                )
+            };
             Box::new(
-                move || multi_agents_manager_lib::session::SessionsResponse {
-                    sessions: sessions.clone(),
-                    total_count: sessions.len(),
-                    waiting_count: 0,
+                move |_| multi_agents_manager_lib::adapter::scan_bus::FreshSnapshot {
+                    data: source(),
+                    window_creations: Default::default(),
+                    version: 1,
+                    epoch: 1,
+                    degraded: false,
+                    scanned_at: std::time::Instant::now(),
+                    relay_observations: Vec::new(),
                 },
             )
         },
@@ -435,6 +454,8 @@ async fn post_send(
     action_id: Option<&str>,
 ) -> (StatusCode, Value) {
     let mut body = serde_json::Map::new();
+    body.insert("expectedHostId".into(), json!("fixture-host"));
+    body.insert("agentType".into(), json!("dsh"));
     body.insert("sessionId".into(), json!(session_id));
     body.insert("text".into(), json!(text));
     if let Some(a) = action_id {
@@ -498,7 +519,7 @@ async fn cloned_session_from_old_instance_cannot_send_on_selected_host() {
     .await;
     let req = Request::builder().method("POST").uri("/m/api/v1/session-send")
         .header("cookie", COOKIE).header("content-type", "application/json")
-        .body(Body::from(json!({"sessionId":"s-clone", "instanceId":"old-instance", "text":"hello", "actionId":"old-action"}).to_string())).unwrap();
+        .body(Body::from(json!({"expectedHostId":"fixture-host","agentType":"dsh","sessionId":"s-clone", "instanceId":"old-instance", "text":"hello", "actionId":"old-action"}).to_string())).unwrap();
     let response = f.app.clone().oneshot(req).await.unwrap();
     assert_eq!(response.status(), StatusCode::FORBIDDEN);
     assert!(f.native().calls().is_empty());
@@ -518,7 +539,7 @@ async fn instance_bound_replay_preserves_action_identity() {
     let make = || {
         Request::builder().method("POST").uri("/m/api/v1/session-send")
         .header("cookie", COOKIE).header("content-type", "application/json")
-        .body(Body::from(json!({"sessionId":"s-replay-bound", "instanceId":"local", "text":"hello", "actionId":"replay-bound"}).to_string())).unwrap()
+        .body(Body::from(json!({"expectedHostId":"fixture-host","agentType":"dsh","sessionId":"s-replay-bound", "instanceId":"local", "text":"hello", "actionId":"replay-bound"}).to_string())).unwrap()
     };
     assert_eq!(
         f.app.clone().oneshot(make()).await.unwrap().status(),
@@ -714,7 +735,7 @@ async fn offline_instance_file_list_with_evidence(bound: bool) {
     )
     .await;
     let uri = format!(
-        "/m/api/v1/session-files?agent_type=dsh&session_id=session-12345678&instanceId={}",
+        "/m/api/v1/session-files?expected_host_id=fixture-host&agent_type=dsh&session_id=session-12345678&instanceId={}",
         selected.instance_id
     );
     let req = Request::builder()
@@ -735,7 +756,7 @@ async fn offline_instance_file_list_with_evidence(bound: bool) {
     let body = response.into_body().collect().await.unwrap().to_bytes();
     assert!(String::from_utf8_lossy(&body).contains("/tmp/proj/src/a.rs"));
     let uri = format!(
-        "/m/api/v1/session-messages?agent_type=dsh&session_id=session-12345678&instanceId={}",
+        "/m/api/v1/session-messages?expected_host_id=fixture-host&agent_type=dsh&session_id=session-12345678&instanceId={}",
         selected.instance_id
     );
     let req = Request::builder()
@@ -748,10 +769,10 @@ async fn offline_instance_file_list_with_evidence(bound: bool) {
     let body = response.into_body().collect().await.unwrap().to_bytes();
     assert!(String::from_utf8_lossy(&body).contains("/tmp/proj/src/a.rs"));
     for uri in [
-        "/m/api/v1/session-files?agent_type=dsh&session_id=session-12345678&instanceId=other-instance".to_string(),
-        format!("/m/api/v1/session-files?agent_type=dsh&session_id=session-87654321&instanceId={}", selected.instance_id),
-        "/m/api/v1/session-messages?agent_type=dsh&session_id=session-12345678&instanceId=other-instance".to_string(),
-        format!("/m/api/v1/session-messages?agent_type=dsh&session_id=session-87654321&instanceId={}", selected.instance_id),
+        "/m/api/v1/session-files?expected_host_id=fixture-host&agent_type=dsh&session_id=session-12345678&instanceId=other-instance".to_string(),
+        format!("/m/api/v1/session-files?expected_host_id=fixture-host&agent_type=dsh&session_id=session-87654321&instanceId={}", selected.instance_id),
+        "/m/api/v1/session-messages?expected_host_id=fixture-host&agent_type=dsh&session_id=session-12345678&instanceId=other-instance".to_string(),
+        format!("/m/api/v1/session-messages?expected_host_id=fixture-host&agent_type=dsh&session_id=session-87654321&instanceId={}", selected.instance_id),
     ] {
         let req = Request::builder().uri(uri).header("cookie", COOKIE).body(Body::empty()).unwrap();
         assert_eq!(f.app.clone().oneshot(req).await.unwrap().status(), StatusCode::FORBIDDEN);
@@ -824,7 +845,7 @@ async fn cloned_session_messages_read_is_instance_scoped() {
     .await;
     // 多义（缺 instanceId，两卡均 DSH）→ 403
     let req = Request::builder()
-        .uri("/m/api/v1/session-messages?agent_type=dsh&session_id=session-shared")
+        .uri("/m/api/v1/session-messages?expected_host_id=fixture-host&agent_type=dsh&session_id=session-shared")
         .header("cookie", COOKIE)
         .body(Body::empty())
         .unwrap();
@@ -836,7 +857,7 @@ async fn cloned_session_messages_read_is_instance_scoped() {
     // 显式 instanceId=B → 精确定位 + 只读根解析通过
     let req = Request::builder()
         .uri(format!(
-            "/m/api/v1/session-messages?agent_type=dsh&session_id=session-shared&instanceId={}",
+            "/m/api/v1/session-messages?expected_host_id=fixture-host&agent_type=dsh&session_id=session-shared&instanceId={}",
             selected.instance_id
         ))
         .header("cookie", COOKIE)
@@ -859,6 +880,8 @@ async fn cloned_session_messages_read_is_instance_scoped() {
 
 fn inj_sess_dsh(id: &str, instance: &str, cwd: &str) -> multi_agents_manager_lib::session::Session {
     multi_agents_manager_lib::session::Session {
+        turn_termination: multi_agents_manager_lib::session::TurnTermination::Unknown,
+
         dsh_instance_id: Some(instance.into()),
         dsh_subagent: None,
         id: id.into(),
@@ -969,7 +992,7 @@ async fn offline_compat_read_works_without_saved_selection() {
     )
     .await;
     let uri = format!(
-        "/m/api/v1/session-messages?agent_type=dsh&session_id=session-compat&instanceId={}",
+        "/m/api/v1/session-messages?expected_host_id=fixture-host&agent_type=dsh&session_id=session-compat&instanceId={}",
         selected.instance_id
     );
     let req = Request::builder()
@@ -987,7 +1010,7 @@ async fn offline_compat_read_works_without_saved_selection() {
     assert!(String::from_utf8_lossy(&body).contains("/tmp/proj/src/b.rs"));
     // 异实例仍拒绝
     let req = Request::builder()
-        .uri("/m/api/v1/session-messages?agent_type=dsh&session_id=session-compat&instanceId=other-instance")
+        .uri("/m/api/v1/session-messages?expected_host_id=fixture-host&agent_type=dsh&session_id=session-compat&instanceId=other-instance")
         .header("cookie", COOKIE)
         .body(Body::empty())
         .unwrap();
@@ -1045,7 +1068,7 @@ async fn multi_registered_without_selection_refuses_readonly() {
     )
     .await;
     let uri = format!(
-        "/m/api/v1/session-messages?agent_type=dsh&session_id=session-compat&instanceId={}",
+        "/m/api/v1/session-messages?expected_host_id=fixture-host&agent_type=dsh&session_id=session-compat&instanceId={}",
         a.instance_id
     );
     let req = Request::builder()
@@ -1072,7 +1095,7 @@ async fn cloned_session_without_instance_is_ambiguous_for_upload() {
     let f = fixture_with(vec![selected, old], vec![]).await;
     let req = Request::builder()
         .method("POST")
-        .uri("/m/api/v1/session-attachment?session_id=s-clone&name=note.txt")
+        .uri("/m/api/v1/session-attachment?expected_host_id=fixture-host&agent_type=dsh&session_id=s-clone&name=note.txt")
         .header("cookie", COOKIE)
         .body(Body::from("content"))
         .unwrap();
@@ -1083,7 +1106,7 @@ async fn cloned_session_without_instance_is_ambiguous_for_upload() {
         .join(".tuvis-attachments/s-clone/note.txt")
         .exists());
     let req = Request::builder()
-        .uri("/m/api/v1/session-messages?agent_type=dsh&session_id=s-clone")
+        .uri("/m/api/v1/session-messages?expected_host_id=fixture-host&agent_type=dsh&session_id=s-clone")
         .header("cookie", COOKIE)
         .body(Body::empty())
         .unwrap();
@@ -1124,7 +1147,7 @@ async fn dsh_upload_succeeds_without_touching_git_exclude_beneath_protected_root
     );
     let request = Request::builder()
         .method("POST")
-        .uri("/m/api/v1/session-attachment?session_id=s-upload&instanceId=local&name=note.txt")
+        .uri("/m/api/v1/session-attachment?expected_host_id=fixture-host&agent_type=dsh&session_id=s-upload&instanceId=local&name=note.txt")
         .header("cookie", COOKIE)
         .body(Body::from("ordinary project note"))
         .unwrap();
@@ -1152,7 +1175,7 @@ async fn dsh_upload_for_another_instance_does_not_touch_project() {
     let f = fixture_with(vec![session], vec![]).await;
     let request = Request::builder()
         .method("POST")
-        .uri("/m/api/v1/session-attachment?session_id=s-upload&instanceId=other-instance&name=note.txt")
+        .uri("/m/api/v1/session-attachment?expected_host_id=fixture-host&agent_type=dsh&session_id=s-upload&instanceId=other-instance&name=note.txt")
         .header("cookie", COOKIE)
         .body(Body::from("ordinary project note"))
         .unwrap();
@@ -1173,7 +1196,7 @@ async fn dsh_upload_over_twenty_mib_does_not_touch_project() {
     let f = fixture_with(vec![session], vec![]).await;
     let request = Request::builder()
         .method("POST")
-        .uri("/m/api/v1/session-attachment?session_id=s-upload&instanceId=local&name=large.bin")
+        .uri("/m/api/v1/session-attachment?expected_host_id=fixture-host&agent_type=dsh&session_id=s-upload&instanceId=local&name=large.bin")
         .header("cookie", COOKIE)
         .body(Body::from(vec![0u8; 20 * 1024 * 1024 + 1]))
         .unwrap();
@@ -1233,7 +1256,7 @@ async fn attachment_reasons_distinguish_instance_host_ownership_and_child() {
         };
         let request = Request::builder()
             .method("POST")
-            .uri("/m/api/v1/session-attachment?session_id=s-error&name=a.txt")
+            .uri("/m/api/v1/session-attachment?expected_host_id=fixture-host&agent_type=dsh&session_id=s-error&name=a.txt")
             .header("cookie", COOKIE)
             .body(Body::from("data"))
             .unwrap();
@@ -1264,7 +1287,7 @@ async fn cloned_session_explicit_instance_uses_selected_cwd_and_target() {
     .await;
     let req = Request::builder()
         .method("POST")
-        .uri("/m/api/v1/session-attachment?session_id=s-clone&name=a.txt&instanceId=local")
+        .uri("/m/api/v1/session-attachment?expected_host_id=fixture-host&agent_type=dsh&session_id=s-clone&name=a.txt&instanceId=local")
         .header("cookie", COOKIE)
         .body(Body::from("data"))
         .unwrap();
@@ -1279,7 +1302,7 @@ async fn cloned_session_explicit_instance_uses_selected_cwd_and_target() {
     assert!(!a.path().join(".tuvis-attachments").exists());
     let req = Request::builder().method("POST").uri("/m/api/v1/session-send")
         .header("cookie", COOKIE).header("content-type", "application/json")
-        .body(Body::from(json!({"sessionId":"s-clone", "instanceId":"local", "text":"hello", "actionId":"selected-clone"}).to_string())).unwrap();
+        .body(Body::from(json!({"expectedHostId":"fixture-host","agentType":"dsh","sessionId":"s-clone", "instanceId":"local", "text":"hello", "actionId":"selected-clone"}).to_string())).unwrap();
     assert_eq!(
         f.app.clone().oneshot(req).await.unwrap().status(),
         StatusCode::OK
@@ -1303,7 +1326,7 @@ async fn selected_host_owns_the_send_and_attachment_cwd() {
     .await;
     let req = Request::builder()
         .method("POST")
-        .uri("/m/api/v1/session-attachment?session_id=s-dsh&name=note.txt")
+        .uri("/m/api/v1/session-attachment?expected_host_id=fixture-host&agent_type=dsh&session_id=s-dsh&name=note.txt")
         .header("cookie", COOKIE)
         .body(Body::from("content"))
         .unwrap();

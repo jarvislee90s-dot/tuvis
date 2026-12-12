@@ -9186,6 +9186,8 @@ fn records_contain(records: &[Value], id: &str) -> bool {
 /// 从账本行重建会话卡（只用于重新绑定：卡片 id + 已归一目录）。
 pub(super) fn session_card(session_id: &str, directory: &str) -> Session {
     Session {
+        turn_termination: crate::session::TurnTermination::Unknown,
+
         dsh_instance_id: None,
         dsh_subagent: None,
         id: session_id.to_string(),
@@ -11722,6 +11724,8 @@ mod tests {
 
     fn card_for(session_id: &str, project: &std::path::Path) -> Session {
         Session {
+            turn_termination: crate::session::TurnTermination::Unknown,
+
             dsh_instance_id: None,
             dsh_subagent: None,
             id: session_id.to_string(),
@@ -17412,14 +17416,34 @@ mod tests {
     fn pending_or_uncertain_legacy_write_prevents_route_claim() {
         let (device, actions) = opened();
         let queued = device.with(|c| {
-            inject_queue::enqueue_conn(c, "ses_1", "opencode", "dev-1", "iPhone", "旧消息", 1000)
+            crate::database::dao::opencode_action_arbitration::enqueue_without_id(
+                c,
+                "dev-1",
+                "ses_1",
+                "opencode",
+                "iPhone",
+                "旧消息",
+            )
+            .unwrap()
         });
         assert!(
             !actions.try_claim_route(&target(), true).unwrap(),
             "旧待发未消除时不得认领（即使调用方自称静止）"
         );
         assert!(!actions.owns_session("ses_1").unwrap());
-        device.with(|c| inject_queue::mark_sent_conn(c, queued, 1100));
+        device.with(|c| {
+            let item = inject_queue::get_conn(c, queued).unwrap();
+            let token = inject_queue::new_compat_attempt_token();
+            assert!(inject_queue::claim_compat_dispatch_conn(c, &item, &token).unwrap());
+            inject_queue::settle_compat_dispatch_conn(
+                c,
+                &item,
+                &token,
+                inject_queue::CompatSettle::Sent,
+                None,
+            )
+            .unwrap();
+        });
         assert!(
             !actions.try_claim_route(&target(), false).unwrap(),
             "调用方不能证明旧动作静止时不得认领"
@@ -17434,16 +17458,26 @@ mod tests {
         // 失败行（failed_reason 非空）不是未决：不再阻挡认领
         let (device2, actions2) = opened();
         device2.with(|c| {
-            let id = inject_queue::enqueue_conn(
+            let id = crate::database::dao::opencode_action_arbitration::enqueue_without_id(
                 c,
+                "dev-1",
                 "ses_1",
                 "opencode",
-                "dev-1",
                 "iPhone",
                 "旧消息",
-                1000,
-            );
-            inject_queue::mark_failed_conn(c, id, "device_offline");
+            )
+            .unwrap();
+            let item = inject_queue::get_conn(c, id).unwrap();
+            let token = inject_queue::new_compat_attempt_token();
+            assert!(inject_queue::claim_compat_dispatch_conn(c, &item, &token).unwrap());
+            inject_queue::settle_compat_dispatch_conn(
+                c,
+                &item,
+                &token,
+                inject_queue::CompatSettle::NotSent,
+                Some("device_offline"),
+            )
+            .unwrap();
         });
         assert!(actions2.try_claim_route(&target(), true).unwrap());
     }

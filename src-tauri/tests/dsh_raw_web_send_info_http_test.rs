@@ -407,6 +407,8 @@ impl Bench {
             .get(format!("{}/session-send-info", self.base_url))
             .query(&[
                 ("session_id", SESSION),
+                ("expected_host_id", "fixture-host"),
+                ("agent_type", "dsh"),
                 ("instanceId", self.instance_id.as_str()),
             ])
             .header("cookie", COOKIE)
@@ -421,7 +423,7 @@ impl Bench {
             .post(format!("{}/session-send", self.base_url))
             .header("cookie", COOKIE)
             .json(&json!({
-                "sessionId": SESSION, "instanceId": self.instance_id,
+                "sessionId": SESSION, "instanceId": self.instance_id,"expectedHostId":"fixture-host","agentType":"dsh",
                 "actionId": ACTION, "text": TEXT,
             }))
             .send()
@@ -464,7 +466,19 @@ impl Bench {
         name: &str,
         bytes: &[u8],
     ) -> (StatusCode, Value) {
-        let mut query = vec![("session_id", session_id), ("name", name)];
+        let mut query = vec![
+            ("session_id", session_id),
+            ("name", name),
+            ("expected_host_id", "fixture-host"),
+            (
+                "agent_type",
+                if session_id == A05_CLAUDE_SESSION {
+                    "claude"
+                } else {
+                    "dsh"
+                },
+            ),
+        ];
         query.extend(instance_id.map(|id| ("instanceId", id)));
         let response = self
             .client
@@ -610,6 +624,8 @@ async fn a05_dsh_session_still_previews_ordinary_file() {
         .get(format!("{}/file", bench.base_url))
         .query(&[
             ("session_id", SESSION),
+            ("expected_host_id", "fixture-host"),
+            ("agent_type", "dsh"),
             ("instanceId", bench.instance_id.as_str()),
             ("path", A05_FILENAME),
         ])
@@ -654,6 +670,8 @@ fn remote_state(
         .unwrap()
     });
     let session = Session {
+        turn_termination: multi_agents_manager_lib::session::TurnTermination::Unknown,
+
         id: SESSION.into(),
         agent_type: AgentType::Dsh,
         project_name: "isolated project".into(),
@@ -689,6 +707,8 @@ fn remote_state(
         waiting_count: 0,
     };
     Arc::new(RemoteState {
+        confirm_source: Box::new(|_, _, _| Err("测试未配置严格确认源".into())),
+
         opencode_native: std::sync::Arc::new(
             multi_agents_manager_lib::services::opencode_native::NativeHub::new(
                 multi_agents_manager_lib::remote::pairing::DeviceStore::memory(),
@@ -696,7 +716,19 @@ fn remote_state(
         ),
         session_source: Box::new(snapshot.clone()),
         board_snapshot_source: None,
-        fresh_session_source: Box::new(snapshot),
+        fresh_session_snapshot: {
+            Box::new(
+                move |_| multi_agents_manager_lib::adapter::scan_bus::FreshSnapshot {
+                    data: snapshot(),
+                    window_creations: Default::default(),
+                    version: 1,
+                    epoch: 1,
+                    degraded: false,
+                    scanned_at: std::time::Instant::now(),
+                    relay_observations: Vec::new(),
+                },
+            )
+        },
         pairing_counter: Box::new(Vec::new),
         board_hidden_ids: Box::new(Vec::new),
         board_hidden_hide: Arc::new(|_| 0),
@@ -704,7 +736,7 @@ fn remote_state(
         unread_mark_read: Arc::new(|_, _, _| ()),
         session_close: Arc::new(|_| panic!("不应关闭真实进程")),
         store,
-        host_source: Box::new(|| json!({})),
+        host_source: Box::new(|| json!({"host":{"hostId":"fixture-host"}})),
         message_source: Box::new(|_, _, _| Err("unused".into())),
         path_source: Box::new(|_, _, _| (vec![], false)),
         watcher_tx: tokio::sync::broadcast::channel(8).0,

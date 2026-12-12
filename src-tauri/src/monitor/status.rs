@@ -73,9 +73,22 @@ fn extract_text_content(content: &serde_json::Value) -> &str {
     }
 }
 
-/// 用户按 Escape 中断了请求
+/// Claude 原生中断记录。只接受独立文本，不把正文引用当成回合终止。
 pub fn is_interrupted_request(content: &serde_json::Value) -> bool {
-    extract_text_content(content).contains("[Request interrupted by user]")
+    let text = match content {
+        serde_json::Value::String(text) => Some(text.as_str()),
+        serde_json::Value::Array(blocks)
+            if blocks.len() == 1
+                && blocks[0].get("type").and_then(|kind| kind.as_str()) == Some("text") =>
+        {
+            blocks[0].get("text").and_then(|text| text.as_str())
+        }
+        _ => None,
+    };
+    matches!(
+        text.map(str::trim),
+        Some("[Request interrupted by user]" | "[Request interrupted by user for tool use]")
+    )
 }
 
 /// 本地斜杠命令（不触发 Claude 回复）
@@ -124,6 +137,13 @@ pub fn is_local_slash_command(content: &serde_json::Value) -> bool {
 /// `last_has_text`：assistant 行是否含 text（正文）块。thinking-only 行（只有
 /// thinking 块、无正文无工具调用）是轮中产物，不算完成信号——否则长思考期间
 /// 每落一条 thinking 行就会瞬绿一次（2026-09-19 实测 5 分钟误报 6 次）
+///
+/// **R03（2026-11-27）只读约束**：本函数的输出语义**不得**为自动接力而改。自动接
+/// 力（`inject::queue`）只在 `Idle` / `Finished` 且对话框不在场时放行后继；`Waiting`
+/// 在三处产生完全不同的现实（自然结束交回输入框 / 停在审批问答计划批准框 / 用户
+/// 主动中断或工具失败后的停摆），状态串无法区分，故一律不当自然终态（见
+/// `queue::natural_terminal_evidence`）。若要给某分支换色，那是产品语义变更，
+/// 必须走 MASTER-PLAN，不得在这里为了「让自动接力能跑」而伪造完成态。
 #[allow(clippy::too_many_arguments)] // 标志位族全参数透传（同 codex_thread_parser 先例）
 pub fn determine_status(
     last_msg_type: Option<&str>,
@@ -339,5 +359,49 @@ mod tests {
             { "type": "tool_use", "id": "t1", "name": "Bash", "input": {} }
         ]);
         assert!(!is_waiting_for_user_input(&bash));
+    }
+
+    #[test]
+    fn interrupted_marker_accepts_ordinary_and_tool_use_as_whole_text() {
+        // 2026-12-09 实机序列：普通 Esc 落 `[Request interrupted by user]`；
+        // 工具调用被拒后中断落 `[Request interrupted by user for tool use]`。
+        // 两种标记都必须整段命中（字符串形态与 text 块形态）。
+        assert!(is_interrupted_request(&serde_json::json!(
+            "[Request interrupted by user]"
+        )));
+        assert!(is_interrupted_request(&serde_json::json!(
+            "[Request interrupted by user for tool use]"
+        )));
+        assert!(is_interrupted_request(&serde_json::json!([
+            { "type": "text", "text": "[Request interrupted by user for tool use]" }
+        ])));
+        // 抄屏落盘可能带行尾空白：整段判定应容忍首尾空白
+        assert!(is_interrupted_request(&serde_json::json!(
+            "  [Request interrupted by user for tool use]\n"
+        )));
+    }
+
+    #[test]
+    fn interrupted_marker_rejects_prose_and_quoted_marker() {
+        // 标记必须是整段文本本身：正文提及、引用/转述、标记后接正文都不算中断，
+        // 否则助手复述中断文案就会把整轮误判为 Waiting。
+        for text in [
+            "发生错误 [Request interrupted by user for tool use] 请重试",
+            "用户说：[Request interrupted by user]",
+            "> [Request interrupted by user for tool use]\n后续解释",
+            "[Request interrupted by user for tool use] 然后继续",
+        ] {
+            assert!(
+                !is_interrupted_request(&serde_json::json!(text)),
+                "整段非纯标记（正文/引用）不得判中断: {text}"
+            );
+        }
+        // text 块形态同样按整段判定（引用助手原文不得命中）
+        assert!(!is_interrupted_request(&serde_json::json!([
+            {
+                "type": "text",
+                "text": "助手原文引用：\"[Request interrupted by user for tool use]\""
+            }
+        ])));
     }
 }

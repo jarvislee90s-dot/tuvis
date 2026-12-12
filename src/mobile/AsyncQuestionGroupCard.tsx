@@ -28,6 +28,7 @@ import {
 } from "./codexIpcApi";
 import { groupIdentityKey, type GroupDisplayView } from "./codexQuestionSkipApi";
 import { ApiError } from "./api";
+import { currentPairingEpoch, isPairingEpochCurrent } from "./pairing-epoch";
 import {
   commitDraftEnvelope,
   convertDraftEnvelope,
@@ -44,6 +45,7 @@ import {
 } from "./draftEnvelope";
 import InteractiveCard from "./InteractiveCard";
 import QuestionChoiceRow from "./QuestionChoiceRow";
+import QuestionNavigation, { QuestionStatus } from "./QuestionNavigation";
 
 const SUBMIT_DEADLINE_MS = 30_000;
 const VERIFY_TIMEOUT_MS = 10_000;
@@ -64,6 +66,50 @@ type VerifyResult =
   | { kind: "timeout" }
   | { kind: "failed" }
   | { kind: "view"; view: CodexActionVerifyView };
+
+/** T14：纵排整组时每题独立的长题干收纳。三行 clamp 恒开，展开入口只由实测
+ *  溢出驱动（与单题 current 分支同一判据：scrollHeight > clientHeight）。
+ *  Named exception（T14 复审）：与 current 分支的 titleRef 测量逻辑重复——栈内每题
+ *  需要独立 hooks，抽共享 hook 留待后续，本轮不做大重构。 */
+function AsyncStackQuestionTitle({ text, fontScale }: { text: string; fontScale: number }) {
+  const ref = useRef<HTMLParagraphElement | null>(null);
+  const [expanded, setExpanded] = useState(false);
+  const [overflow, setOverflow] = useState(false);
+  useLayoutEffect(() => {
+    const el = ref.current;
+    if (el === null) return;
+    const measure = () => {
+      if (expanded) return;
+      setOverflow(el.scrollHeight > el.clientHeight);
+    };
+    measure();
+    const observer = new ResizeObserver(measure);
+    observer.observe(el);
+    window.addEventListener("resize", measure);
+    return () => {
+      observer.disconnect();
+      window.removeEventListener("resize", measure);
+    };
+  }, [expanded, text, fontScale]);
+  return (
+    <div data-font-scale={fontScale}>
+      <p ref={ref} className={`text-sm font-medium ${expanded ? "" : "line-clamp-3"}`}>
+        {text}
+      </p>
+      {overflow && (
+        <button
+          type="button"
+          onClick={() => setExpanded((value) => !value)}
+          className="text-[11px] text-[var(--mut)] underline"
+        >
+          {expanded
+            ? i18n.t("mobile.codex.async.collapseTitle")
+            : i18n.t("mobile.codex.async.expandTitle")}
+        </button>
+      )}
+    </div>
+  );
+}
 
 function memberIdentity(question: CodexAsyncQuestionView): string {
   return JSON.stringify([
@@ -449,12 +495,14 @@ export default function AsyncQuestionGroupCard({
       const timeout = new Promise<"timeout">((resolve) => {
         window.setTimeout(() => resolve("timeout"), VERIFY_TIMEOUT_MS);
       });
+      const pairingEpochAtStart = currentPairingEpoch();
       const stale = () =>
         !aliveRef.current ||
         seq !== verifySeqRef.current ||
         submitEpochRef.current !== epoch ||
         actionIdRef.current !== actionId ||
-        retiredActionsRef.current.has(actionId);
+        retiredActionsRef.current.has(actionId) ||
+        !isPairingEpochCurrent(pairingEpochAtStart);
       try {
         const result = await Promise.race([
           verifyCodexAction(actionId, controller.signal),
@@ -565,8 +613,14 @@ export default function AsyncQuestionGroupCard({
     }));
     const ack = answered.filter((q) => confirmedSet.has(q.questionKey)).map((q) => q.questionKey);
     const startedAt = Date.now();
-    const stale = () => !aliveRef.current || submitEpochRef.current !== epoch;
+    const pairingEpochAtStart = currentPairingEpoch();
+    const stale = () =>
+      !aliveRef.current ||
+      submitEpochRef.current !== epoch ||
+      !isPairingEpochCurrent(pairingEpochAtStart);
     try {
+      // F05 修复轮 1：真正写请求前再核配对代际（点击后可能已换主机）
+      if (stale()) return;
       const r = await answerCodexAsyncGroup({
         sessionId,
         actionId,
@@ -676,6 +730,133 @@ export default function AsyncQuestionGroupCard({
     phase !== "submitted" &&
     phase !== "confirmed";
   const fallback = live.length === 0 && !hasAnchor && unsettled.length > 0;
+  // T14 布局模式（spec §8.2）：2–3 题的协议整组默认纵排（全部题目同屏可作答）；
+  // 更长题组沿用逐题视图并追加题号导航（题目多到不易浏览）。单题保持逐题视图。
+  const stackMode = live.length >= 2 && live.length <= 3;
+  const longMode = live.length > 3;
+  /** 纵排可见进度：已答题数 / 总题数（spec §8.2「多题显示题号或进度」）。 */
+  const liveAnsweredCount = live.filter((q) => answerFor(q).length > 0).length;
+  const note =
+    error ??
+    (phase === "unknown"
+      ? timedOut
+        ? i18n.t("mobile.codex.async.timedOut")
+        : i18n.t("mobile.codex.async.unknown")
+      : receipt?.delivery === "accepted"
+        ? i18n.t("mobile.codex.async.submitted")
+        : "");
+  const noteTone = error !== null ? "error" : phase === "unknown" ? "warning" : "muted";
+
+  /** 单题字段组合（纵排整组与逐题视图共用；栈内元素带题下标避免重复 testid）。 */
+  const renderLiveFields = (q: CodexAsyncQuestionView, stack: boolean, itemIndex?: number) => {
+    const draft = draftFor(q);
+    const key = draftKey(q);
+    const prefix = stack && itemIndex !== undefined ? `codex-async-item-${itemIndex}` : null;
+    const blockedCode = !q.actionable ? (q.disabledReasonCode ?? blockedReason) : null;
+    return (
+      <>
+        {stack ? (
+          <AsyncStackQuestionTitle text={q.title} fontScale={fontScale} />
+        ) : (
+          <div data-font-scale={fontScale}>
+            <p
+              ref={titleRef}
+              className={`text-sm font-medium ${titleExpandedFor(q) ? "" : "line-clamp-3"}`}
+            >
+              {q.title}
+            </p>
+          </div>
+        )}
+        {!stack && titleOverflow[key] === true && (
+          <button
+            type="button"
+            data-testid="codex-async-title-toggle"
+            onClick={() => setTitleExpanded((prev) => ({ ...prev, [key]: !titleExpandedFor(q) }))}
+            className="text-[11px] text-[var(--mut)] underline"
+          >
+            {titleExpandedFor(q)
+              ? i18n.t("mobile.codex.async.collapseTitle")
+              : i18n.t("mobile.codex.async.expandTitle")}
+          </button>
+        )}
+        {q.options.length > 0 && (
+          // T04（spec §3.6）：长选项组内部滚动（30dvh 上限），题号与提交操作保持可达。
+          <div
+            data-font-scale={fontScale}
+            className="flex max-h-[30dvh] flex-col gap-1 overflow-y-auto"
+          >
+            {q.options.map((option, optionIndex) => (
+              <QuestionChoiceRow
+                key={option}
+                index={optionIndex}
+                label={option}
+                marker="radio"
+                checked={draft.selected === option}
+                disabled={locked}
+                testId={prefix !== null ? `${prefix}-opt-${optionIndex}` : undefined}
+                onClick={() =>
+                  // C04：选项与自由文本是互斥的可见回答模式；点选项即清掉
+                  // 旧自由稿，避免“看着选了乙、实际发旧文本”。
+                  setDraft(q, { selected: option, text: "" })
+                }
+              />
+            ))}
+          </div>
+        )}
+        {freeOpenFor(q) ? (
+          <>
+            {/* T04（spec §3.5）：自由填写区——输入文字与选项继续互斥；同一字号作用域 */}
+            <div data-font-scale={fontScale}>
+              <label className="block text-xs text-[var(--mut)]">
+                {i18n.t("mobile.codex.async.freeLabel")}
+                <input
+                  data-testid={prefix !== null ? `${prefix}-free` : "codex-async-free"}
+                  type="text"
+                  value={draft.text}
+                  disabled={locked}
+                  maxLength={10000}
+                  onChange={(event) =>
+                    // 输入自由答案即退出选项模式；可见选中与实发内容保持一致。
+                    setDraft(q, { selected: null, text: event.target.value })
+                  }
+                  className="mt-1 w-full rounded-lg border border-[var(--cb)] px-2.5 py-1.5 text-sm text-[var(--tx)] placeholder:text-[var(--mut)] focus:ring-2 focus:ring-[var(--btnp)] focus:outline-none disabled:opacity-50"
+                />
+              </label>
+            </div>
+            <button
+              type="button"
+              data-testid={
+                prefix !== null ? `${prefix}-free-collapse` : "codex-async-free-collapse"
+              }
+              onClick={() => setFreeExplicit((prev) => ({ ...prev, [key]: false }))}
+              className="self-start text-[11px] text-[var(--mut)] underline"
+            >
+              {i18n.t("mobile.codex.async.dismiss")}
+            </button>
+          </>
+        ) : (
+          <button
+            type="button"
+            data-testid={prefix !== null ? `${prefix}-free-toggle` : "codex-async-free-toggle"}
+            onClick={() => setFreeExplicit((prev) => ({ ...prev, [key]: true }))}
+            className="self-start text-[11px] text-[var(--mut)] underline"
+          >
+            {i18n.t("mobile.codex.async.otherAnswers")}
+          </button>
+        )}
+        {blockedCode !== null && blockedCode !== PAUSE_REASON && (
+          <p
+            data-testid={
+              prefix !== null ? `${prefix}-blocked-reason` : "codex-async-blocked-reason"
+            }
+            className="text-xs text-amber-700 dark:text-amber-400"
+          >
+            {reasonText(blockedCode)}
+          </p>
+        )}
+      </>
+    );
+  };
 
   return (
     <InteractiveCard
@@ -689,7 +870,15 @@ export default function AsyncQuestionGroupCard({
       title={
         <>
           {i18n.t("mobile.codex.async.title")}
-          {live.length > 1 && (
+          {stackMode && (
+            <span className="ml-2 text-xs text-[var(--mut)]" data-testid="codex-async-progress">
+              {i18n.t("mobile.codex.async.stackProgress", {
+                answered: liveAnsweredCount,
+                total: live.length,
+              })}
+            </span>
+          )}
+          {live.length > 1 && !stackMode && (
             <span className="ml-2 text-xs text-[var(--mut)]" data-testid="codex-async-progress">
               {i18n.t("mobile.codex.async.progress", {
                 current: currentIndex + 1,
@@ -706,6 +895,93 @@ export default function AsyncQuestionGroupCard({
             total: members.length,
           })}
         </span>
+      }
+      footer={
+        <>
+          {live.length > 0 && (
+            <footer className="mt-3 flex flex-wrap items-center gap-2">
+              {longMode && (
+                <QuestionNavigation
+                  current={currentIndex}
+                  total={live.length}
+                  mode="steps"
+                  onSelect={(next) => setIndex(next)}
+                  onPrev={currentIndex > 0 ? () => setIndex(currentIndex - 1) : undefined}
+                  onNext={
+                    currentIndex < live.length - 1 ? () => setIndex(currentIndex + 1) : undefined
+                  }
+                  nextDisabled={!canGoNext}
+                  disabled={locked}
+                  prevLabel={i18n.t("mobile.codex.async.prev")}
+                  nextLabel={i18n.t("mobile.codex.async.next")}
+                  prevTestId="codex-async-prev"
+                  nextTestId="codex-async-next"
+                  stepTestIdPrefix="codex-async-step"
+                  className="w-full"
+                />
+              )}
+              {(!longMode || currentIndex === live.length - 1) && (
+                <button
+                  type="button"
+                  data-testid="codex-async-submit"
+                  disabled={!canSubmit}
+                  onClick={() => void submit()}
+                  className="w-full rounded-full bg-[var(--btnp)] px-3 py-1.5 text-sm font-medium text-[var(--btnpt)] disabled:opacity-40"
+                >
+                  {i18n.t("mobile.codex.async.submitAll", { count: live.length })}
+                </button>
+              )}
+              {phase === "submitted" && (
+                <span data-testid="codex-async-waiting" className="text-xs text-[var(--mut)]">
+                  {i18n.t("mobile.codex.async.waitingConfirm", {
+                    confirmed: confirmedCount,
+                    total: members.length,
+                  })}
+                </span>
+              )}
+              {phase === "confirmed" && (
+                <span data-testid="codex-async-done" className="text-xs text-emerald-600">
+                  {i18n.t("mobile.codex.async.groupDone")}
+                </span>
+              )}
+            </footer>
+          )}
+          {/* 原动作核对入口不依赖当前可答题面：unknown 且无 live 题时仍要能核对。 */}
+          {(phase === "unknown" || phase === "submitted") && hasAnchor && (
+            <button
+              type="button"
+              data-testid="codex-async-verify"
+              aria-busy={verifying}
+              onClick={() => void reverify()}
+              className="mt-2 rounded-lg border border-[var(--bd)] px-3 py-1.5 text-xs"
+            >
+              {i18n.t("mobile.codex.async.verify")}
+            </button>
+          )}
+          {/* T04（spec §3.4）：没有回执/错误不留占位空行——note 只在确有内容时渲染。 */}
+          {note !== "" && (
+            <QuestionStatus tone={noteTone} testId="codex-async-note" className="mt-2">
+              {note}
+            </QuestionStatus>
+          )}
+          {onArchive && (
+            <button
+              type="button"
+              data-testid="codex-async-archive"
+              onClick={onArchive}
+              className="mt-1 text-[10px] text-[var(--mut)] underline"
+            >
+              {i18n.t("mobile.codex.async.archiveGroup")}
+            </button>
+          )}
+          {/* T04：翻页/翻题说明只对多题逐题视图有意义——单题与纵排整组不显示
+              （纵排没有翻页，T14 复审 Minor 4）。 */}
+          {live.length > 1 && !stackMode && (
+            <p className="mt-2 text-[10px] text-[var(--mut)]">
+              {i18n.t("mobile.codex.async.groupHint", { total: members.length })}
+            </p>
+          )}
+        </>
       }
     >
       {hasPause && (
@@ -811,209 +1087,37 @@ export default function AsyncQuestionGroupCard({
           ))}
           <p className="text-[var(--mut)]">{i18n.t("mobile.codex.async.fallbackBoundary")}</p>
         </div>
+      ) : stackMode ? (
+        <div data-testid="codex-async-stack" className="mt-2 space-y-3">
+          <p className="text-[11px] text-[var(--mut)]">
+            {i18n.t("mobile.codex.async.stackAllVisible")}
+          </p>
+          {live.map((q, qi) => {
+            const stackKey = draftKey(q);
+            return (
+              <div
+                key={`${stackKey}-${qi}`}
+                data-testid={`codex-async-item-${qi}`}
+                className="space-y-1.5 rounded-lg border border-[var(--bd)]/60 px-2 py-1.5"
+              >
+                <p
+                  data-testid={`codex-async-item-index-${qi}`}
+                  className="text-[11px] font-medium text-[var(--mut)]"
+                >
+                  {i18n.t("mobile.codex.async.itemIndex", { index: qi + 1 })}
+                </p>
+                {renderLiveFields(q, true, qi)}
+              </div>
+            );
+          })}
+        </div>
       ) : current !== undefined ? (
         <div className="mt-2 space-y-2" data-testid="codex-async-current">
-          {/* T04（spec §3.3/§3.4，集中审查 D4 修订）：题干 100% 基准 14px（text-sm
-              相对档位单位），在字号作用域内跟随顶部字号设置；卡头与按钮不在作用域内。
-              三行收纳恒开（展开态除外），展开入口由下方实测溢出驱动。 */}
-          <div data-font-scale={fontScale}>
-            <p
-              ref={titleRef}
-              className={`text-sm font-medium ${titleExpandedFor(current) ? "" : "line-clamp-3"}`}
-            >
-              {current.title}
-            </p>
-          </div>
-          {titleOverflow[draftKey(current)] === true && (
-            <button
-              type="button"
-              data-testid="codex-async-title-toggle"
-              onClick={() =>
-                setTitleExpanded((prev) => ({
-                  ...prev,
-                  [draftKey(current)]: !titleExpandedFor(current),
-                }))
-              }
-              className="text-[11px] text-[var(--mut)] underline"
-            >
-              {titleExpandedFor(current)
-                ? i18n.t("mobile.codex.async.collapseTitle")
-                : i18n.t("mobile.codex.async.expandTitle")}
-            </button>
-          )}
-          {current.options.length > 0 && (
-            // T04（spec §3.6）：长选项组内部滚动（30dvh 上限），题号与提交操作保持可达。
-            <div
-              data-font-scale={fontScale}
-              className="flex max-h-[30dvh] flex-col gap-1 overflow-y-auto"
-            >
-              {current.options.map((option, optionIndex) => {
-                const draft = draftFor(current);
-                return (
-                  <QuestionChoiceRow
-                    key={option}
-                    index={optionIndex}
-                    label={option}
-                    checked={draft.selected === option}
-                    multiSelect={false}
-                    disabled={locked}
-                    onClick={() =>
-                      // C04：选项与自由文本是互斥的可见回答模式；点选项即清掉
-                      // 旧自由稿，避免“看着选了乙、实际发旧文本”。
-                      setDraft(current, { selected: option, text: "" })
-                    }
-                  />
-                );
-              })}
-            </div>
-          )}
-          {freeOpenFor(current) ? (
-            <>
-              {/* T04（spec §3.5）：自由填写区——输入文字与选项继续互斥；同一字号作用域 */}
-              <div data-font-scale={fontScale}>
-                <label className="block text-xs text-[var(--mut)]">
-                  {i18n.t("mobile.codex.async.freeLabel")}
-                  <input
-                    data-testid="codex-async-free"
-                    type="text"
-                    value={draftFor(current).text}
-                    disabled={locked}
-                    maxLength={10000}
-                    onChange={(event) =>
-                      // 输入自由答案即退出选项模式；可见选中与实发内容保持一致。
-                      setDraft(current, { selected: null, text: event.target.value })
-                    }
-                    className="mt-1 w-full rounded-lg border border-[var(--cb)] px-2.5 py-1.5 text-sm text-[var(--tx)] placeholder:text-[var(--mut)] focus:ring-2 focus:ring-[var(--btnp)] focus:outline-none disabled:opacity-50"
-                  />
-                </label>
-              </div>
-              <button
-                type="button"
-                data-testid="codex-async-free-collapse"
-                onClick={() => setFreeExplicit((prev) => ({ ...prev, [draftKey(current)]: false }))}
-                className="self-start text-[11px] text-[var(--mut)] underline"
-              >
-                {i18n.t("mobile.codex.async.dismiss")}
-              </button>
-            </>
-          ) : (
-            <button
-              type="button"
-              data-testid="codex-async-free-toggle"
-              onClick={() => setFreeExplicit((prev) => ({ ...prev, [draftKey(current)]: true }))}
-              className="self-start text-[11px] text-[var(--mut)] underline"
-            >
-              {i18n.t("mobile.codex.async.otherAnswers")}
-            </button>
-          )}
-          {blockedReason && !current.actionable && (
-            <p
-              data-testid="codex-async-blocked-reason"
-              className="text-xs text-amber-700 dark:text-amber-400"
-            >
-              {reasonText(blockedReason)}
-            </p>
-          )}
+          {renderLiveFields(current, false)}
         </div>
       ) : (
         <p data-testid="codex-async-no-live" className="mt-2 text-xs text-[var(--mut)]">
           {i18n.t("mobile.codex.async.noLive")}
-        </p>
-      )}
-
-      {live.length > 0 && (
-        <footer className="mt-3 flex flex-wrap items-center gap-2">
-          {live.length > 1 && currentIndex > 0 && (
-            <button
-              type="button"
-              data-testid="codex-async-prev"
-              disabled={phase === "submitting"}
-              onClick={() => setIndex(currentIndex - 1)}
-              className="rounded-full border border-[var(--bd)] px-2.5 py-1 text-xs text-[var(--mut)]"
-            >
-              {i18n.t("mobile.codex.async.prev")}
-            </button>
-          )}
-          {live.length > 1 && currentIndex < live.length - 1 ? (
-            <button
-              type="button"
-              data-testid="codex-async-next"
-              disabled={!canGoNext}
-              onClick={() => setIndex(currentIndex + 1)}
-              className="rounded-full bg-[var(--btnp)] px-3 py-1 text-xs font-medium text-[var(--btnpt)] disabled:opacity-40"
-            >
-              {i18n.t("mobile.codex.async.next")}
-            </button>
-          ) : (
-            <button
-              type="button"
-              data-testid="codex-async-submit"
-              disabled={!canSubmit}
-              onClick={() => void submit()}
-              className="w-full rounded-full bg-[var(--btnp)] px-3 py-1.5 text-sm font-medium text-[var(--btnpt)] disabled:opacity-40"
-            >
-              {i18n.t("mobile.codex.async.submitAll", { count: live.length })}
-            </button>
-          )}
-          {phase === "submitted" && (
-            <span data-testid="codex-async-waiting" className="text-xs text-[var(--mut)]">
-              {i18n.t("mobile.codex.async.waitingConfirm", {
-                confirmed: confirmedCount,
-                total: members.length,
-              })}
-            </span>
-          )}
-          {phase === "confirmed" && (
-            <span data-testid="codex-async-done" className="text-xs text-emerald-600">
-              {i18n.t("mobile.codex.async.groupDone")}
-            </span>
-          )}
-        </footer>
-      )}
-      {(phase === "unknown" || phase === "submitted") && hasAnchor && (
-        <div className="mt-2">
-          <button
-            type="button"
-            data-testid="codex-async-verify"
-            aria-busy={verifying}
-            onClick={() => void reverify()}
-            className="rounded-lg border border-[var(--bd)] px-3 py-1.5 text-xs"
-          >
-            {i18n.t("mobile.codex.async.verify")}
-          </button>
-        </div>
-      )}
-      {/* T04（spec §3.4）：没有回执/错误不留占位空行——note 只在确有内容时渲染。 */}
-      {(() => {
-        const note =
-          error ??
-          (phase === "unknown"
-            ? timedOut
-              ? i18n.t("mobile.codex.async.timedOut")
-              : i18n.t("mobile.codex.async.unknown")
-            : receipt?.delivery === "accepted"
-              ? i18n.t("mobile.codex.async.submitted")
-              : "");
-        return note ? (
-          <p data-testid="codex-async-note" className="mt-2 text-xs text-[var(--mut)]">
-            {note}
-          </p>
-        ) : null;
-      })()}
-      {onArchive && (
-        <button
-          type="button"
-          data-testid="codex-async-archive"
-          onClick={onArchive}
-          className="mt-1 text-[10px] text-[var(--mut)] underline"
-        >
-          {i18n.t("mobile.codex.async.archiveGroup")}
-        </button>
-      )}
-      {/* T04：翻页/翻题说明只对多题组有意义——单题不显示多余翻页说明（spec §3.1）。 */}
-      {live.length > 1 && (
-        <p className="mt-2 text-[10px] text-[var(--mut)]">
-          {i18n.t("mobile.codex.async.groupHint", { total: members.length })}
         </p>
       )}
     </InteractiveCard>

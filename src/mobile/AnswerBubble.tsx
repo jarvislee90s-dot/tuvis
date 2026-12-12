@@ -16,10 +16,12 @@ export default function AnswerBubble({ answers, messageId }: AnswerBubbleProps) 
     >
       {answers.map((answer, index) => (
         <div key={`${answer.questionKey}:${index}`}>
-          <div className="text-xs text-[var(--mut)]">
+          <div className="text-[length:var(--read-meta,12px)] text-[var(--mut)]">
             {answer.question || i18n.t("mobile.codex.async.question")}
           </div>
-          <div className="mt-1 whitespace-pre-wrap text-[var(--tx)]">{answer.answer}</div>
+          <div className="mt-1 text-[length:var(--read-body,14px)] whitespace-pre-wrap text-[var(--tx)]">
+            {answer.answer}
+          </div>
           {!answer.correlated && (
             <div
               data-testid={`codex-answer-uncorrelated-${messageId}`}

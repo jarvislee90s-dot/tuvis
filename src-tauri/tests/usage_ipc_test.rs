@@ -2810,10 +2810,10 @@ fn v2_grouped_commands_round_trip_four_dimensions() {
             sum_series, trend.total_tokens,
             "{group_by:?} 系列合计 = 窗口合计"
         );
-        for bucket in 0..buckets.len() {
+        for (bucket, entry) in buckets.iter().enumerate() {
             let per_bucket: i64 = trend.series.iter().map(|s| s.values[bucket]).sum();
             assert_eq!(
-                per_bucket, buckets[bucket].total_tokens,
+                per_bucket, entry.total_tokens,
                 "{group_by:?} 第 {bucket} 桶 series 之和 = 桶合计"
             );
         }

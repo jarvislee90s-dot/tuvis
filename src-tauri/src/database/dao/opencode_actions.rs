@@ -2032,7 +2032,7 @@ mod tests {
 
     /// `codex_actions` 的**逐列**形状（硬编码）：`schema::init` 的共享 `execute_batch`
     /// 一旦被误改（加列/删列/改名），本用例立刻红——这是「不修改既有 Codex 表」的门。
-    const CODEX_ACTION_COLUMNS: [&str; 30] = [
+    const CODEX_ACTION_COLUMNS: [&str; 34] = [
         "seq",
         "action_id",
         "device_id",
@@ -2061,6 +2061,10 @@ mod tests {
         "effect_package_sha256",
         "effect_rule_version",
         "signature_applied",
+        "frozen_text",
+        "frozen_signature_applied",
+        "zero_write_at",
+        "zero_write_reason",
         "stop_attempt_state",
         "stop_attempt_reason",
     ];

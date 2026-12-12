@@ -4,21 +4,24 @@ import ReactDOM from "react-dom/client";
 // 不 import 桌面全量样式 src/index.css，仅引入 tailwind 入口
 import "./mobile.css";
 import App from "./App";
-import { applyInitialTheme, applyInitialUiConfig, applyUiConfig } from "./theme";
-import { fetchUiConfig } from "./api";
+import { applyInitialTheme, applyInitialUiConfig, startRemoteSystemThemeSync } from "./theme";
+import { REMOTE_PREFERENCES_PENDING_SCOPE, setRemotePreferencesScope } from "./remote-preferences";
+import { startRemoteUiConfigSync } from "./ui-config-sync";
 import { initMobileLanguage, resolveFirstLanguage } from "./language";
 
-// P8f：应用初始主题（读 localStorage/系统偏好 → 设 documentElement 类）。
+// F05 修复轮 1：主机身份确认前使用中性 pending scope（不读 origin/A 槽位或旧镜像），
+// 主题跟随系统默认；身份确认后由 App 按 host 记录重设 .dark 与 data-skin。
+setRemotePreferencesScope(REMOTE_PREFERENCES_PENDING_SCOPE);
+// P8f：应用初始主题（pending 默认 → 设 documentElement 类）。
 // 防闪白已由 mobile.html 内联脚本在首帧前完成；此处是权威应用点，React 挂载前执行，
 // 保证首屏渲染与 html 类一致（内联脚本被 CSP 或旧 WebView 跳过时的兜底）
 applyInitialTheme();
+startRemoteSystemThemeSync();
 
-// 2026-10-05 UI 改版：外观配置三级回退（spec §6.2）——镜像先行（与防闪脚本同值，
-// React 挂载前生效），服务器值异步覆写（403/失败静默保留镜像，不阻塞首帧）
+// 外观配置三级回退：当前主机镜像先行，服务器值有序覆写；桌面已保存的新配置
+// 在页面保持打开时也会到达，网络失败保留最后可信值，不重建工作区。
 applyInitialUiConfig();
-void fetchUiConfig()
-  .then((c) => applyUiConfig(c))
-  .catch(() => {});
+startRemoteUiConfigSync();
 
 // 三终端语言自适应（C-6/C-7）：启动即按「本地手动缓存 > 浏览器归流」定启动语言
 // （同步，含 html lang 应用）；随后等首个连接决策（/host 或超时兜底）才放行首帧。

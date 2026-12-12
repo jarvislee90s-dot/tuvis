@@ -44,6 +44,8 @@ fn fixture() -> axum::Router {
         waiting_count: 0,
     };
     let state = Arc::new(RemoteState {
+        confirm_source: Box::new(|_, _, _| Err("测试未配置严格确认源".into())),
+
         dsh_control: multi_agents_manager_lib::services::dsh_control::disabled_arc(),
         dsh_auto_adapt_source: Arc::new(|| true),
         dsh_console_mount: None,
@@ -54,7 +56,19 @@ fn fixture() -> axum::Router {
         capability_table: multi_agents_manager_lib::inject::capability::new_table(),
         session_source: Box::new(sessions),
         board_snapshot_source: None,
-        fresh_session_source: Box::new(sessions),
+        fresh_session_snapshot: {
+            Box::new(
+                move |_| multi_agents_manager_lib::adapter::scan_bus::FreshSnapshot {
+                    data: sessions(),
+                    window_creations: Default::default(),
+                    version: 1,
+                    epoch: 1,
+                    degraded: false,
+                    scanned_at: std::time::Instant::now(),
+                    relay_observations: Vec::new(),
+                },
+            )
+        },
         pairing_counter: Box::new(Vec::new),
         board_hidden_ids: Box::new(Vec::new),
         board_hidden_hide: Arc::new(|_| 0),
@@ -81,7 +95,7 @@ fn fixture() -> axum::Router {
         resume_spawner: Arc::new(|_: &multi_agents_manager_lib::inject::resume::SpawnSpec| Ok(())),
         create_hub: Arc::new(CreateTaskHub::stub()),
         archive_source: Box::new(Vec::new),
-        archive_delete: Arc::new(|_: Option<&str>| 0),
+        archive_delete: Arc::new(|_| 0),
         confirm_probe: Arc::new(|_, _, _| true),
         dialog_probe: Arc::new(|_, _| None),
         screen_probe: Arc::new(|_, _| None),

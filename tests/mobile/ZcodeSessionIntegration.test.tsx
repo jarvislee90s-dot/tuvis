@@ -10,6 +10,7 @@
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import SessionDetail from "@/mobile/SessionDetail";
+import { rememberConfirmedHostId, resetConfirmedHostIdForTests } from "@/mobile/api";
 import {
   ZCODE_ACTIONS_PATH,
   ZCODE_CONNECTION_PATH,
@@ -150,6 +151,7 @@ function installFetch(options: { connectionState?: ConnectionState; injectLegacy
     // 阅读链（正文 / 文件 / 子 agent / 模式 / 书签 bootId）
     if (url.includes("/session-messages")) {
       return json({
+        hostId: "test-host",
         messages: [
           msg({ seq: 0, kind: "user", content: "合成正文甲" }),
           msg({ seq: 1, kind: "assistant", content: "合成正文乙" }),
@@ -158,7 +160,7 @@ function installFetch(options: { connectionState?: ConnectionState; injectLegacy
       });
     }
     if (url.includes("/session-files")) {
-      return json({ files: [fileEntry], truncated: false });
+      return json({ hostId: "test-host", files: [fileEntry], truncated: false });
     }
     if (url.includes("/session-subagents")) return json({ subagents: [] });
     if (url.includes("/session-mode")) {
@@ -172,7 +174,13 @@ function installFetch(options: { connectionState?: ConnectionState; injectLegacy
     }
     if (url.includes("/host")) {
       return json({
-        host: { name: "n", platform: "windows", version: "0", bootId: "boot-test" },
+        host: {
+          hostId: "test-host",
+          name: "n",
+          platform: "windows",
+          version: "0",
+          bootId: "boot-test",
+        },
         enabledTools: [],
         installedTools: [],
       });
@@ -186,7 +194,7 @@ function installFetch(options: { connectionState?: ConnectionState; injectLegacy
       if (!options.injectLegacy) throw new Error(`unexpected fetch: ${url}`);
       return json({ status: "delivered" });
     }
-    if (url.includes("/session-queue")) return json({ items: [] });
+    if (url.includes("/session-queue")) return json({ hostId: "test-host", items: [] });
     if (url.includes("/channel")) {
       return json({ via: "lan", limited: false, est_mbps_down: 0, est_mbps_up: 0 });
     }
@@ -216,11 +224,15 @@ beforeEach(() => {
   // jsdom 无 EventSource：hook 走「GET 首拍权威」路径（面板测试同款）。
   vi.stubGlobal("EventSource", undefined);
   window.localStorage.clear();
+  // 生产形态：配对主机已确认（App 由 /host 写入同一模块级身份）。独立渲染不经过
+  // /host，这里补上与生产相同的已证主机——写请求的目标证明来源。
+  rememberConfirmedHostId("test-host");
 });
 
 afterEach(() => {
   cleanup();
   vi.unstubAllGlobals();
+  resetConfirmedHostIdForTests();
 });
 
 describe("ZCode 会话集成：发送区走统一控制面板", () => {
@@ -309,7 +321,13 @@ describe("ZCode 会话集成：详情页只消费官方原生 pending（R1）", 
     // status=waiting 是旧审批红卡的挂载门：若 ZCode 仍走旧卡，这里必然发生
     // `/session-approve-options` 与 `/session-question` 取数（两卡挂载即拉取）。
     const calls = installFetch({ connectionState: "paired" });
-    render(<SessionDetail session={makeSession({ status: "waiting" })} onBack={() => {}} />);
+    render(
+      <SessionDetail
+        session={makeSession({ status: "waiting" })}
+        onBack={() => {}}
+        expectedHostId="test-host"
+      />
+    );
 
     await screen.findByTestId("zcode-control-panel");
     await act(async () => {});

@@ -164,6 +164,10 @@ pub struct QueuedAction {
     /// 签名冻结值：Some(true)=已签名，Some(false)=裸正文，None=旧行。
     pub signature_applied: Option<bool>,
     pub client_message_id: String,
+    /// D24（2026-11-26 复审裁决）：该 queued 行自身仍带未解屏障
+    /// （`compat_outstanding=1`；正常队列行恒为 false，属人工/异常中间态）。
+    /// 自动接力遇到它为 true 时**停在队首**，不再像旧 P11 那样跳过它派后继。
+    pub has_compat_barrier: bool,
 }
 
 /// 动作账本（包装 `DeviceStore`；生产 = 全局库，测试 = 内存库注入）。
@@ -187,6 +191,15 @@ pub struct ActionStore {
     /// 通用 epoch 协议不登记在途写，读可越过挂起的写）。stop 事件低频，全局
     /// 单锁足够；锁序恒为 gate → store(with) → live 内部锁，无反向获取。
     stop_facts_gate_lock: std::sync::Mutex<()>,
+    auto_relay_changes: tokio::sync::watch::Sender<u64>,
+}
+
+struct AutoRelayChangeOnDrop<'a>(&'a tokio::sync::watch::Sender<u64>);
+impl Drop for AutoRelayChangeOnDrop<'_> {
+    fn drop(&mut self) {
+        self.0
+            .send_modify(|revision| *revision = revision.wrapping_add(1));
+    }
 }
 
 /// 人工解除保守屏障的结果（2026-10-19 无出口屏障修复；HTTP 映射在 remote::codex_ipc：
@@ -256,7 +269,7 @@ fn db_err(e: rusqlite::Error) -> StoreError {
 }
 
 /// B-R2：Stop 写点统一收尾——写+同连接读回成功 → 提交两项完整事实；
-/// 失败 → 保守 Unknown（不假恢复）。value = 各写点既有布尔语义。
+/// 失败 → 保守 Unknown（不假恢复）。value = 各写点既有返回值语义。
 fn finish_stop_write<T>(
     ticket: Option<(
         std::sync::Arc<crate::services::codex_question_skip::live::QuestionSkipLive>,
@@ -296,6 +309,7 @@ impl ActionStore {
             store,
             question_skip_live: std::sync::OnceLock::new(),
             stop_facts_gate_lock: std::sync::Mutex::new(()),
+            auto_relay_changes: tokio::sync::watch::channel(0).0,
         };
         match s.recover_reserved() {
             Ok(0) => {}
@@ -485,29 +499,24 @@ impl ActionStore {
 
     /// FIFO 队首（seq 升序），供重启后调度取得全部发送输入。
     pub fn next_queued(&self, key: &ThreadKey) -> Result<Option<QueuedAction>, StoreError> {
-        self.with(|c| {
-            let Some(row) = dao::next_queued_conn(c, &key.thread_id).map_err(db_err)? else {
-                return Ok(None);
-            };
-            Ok(Some(queued_action_of(row)?))
-        })
+        self.queued_head(key, false)
     }
 
-    /// P11（2026-10-31 用户裁决）：接力用的队首——**跳过自身带屏障的行**。
-    ///
-    /// 屏障标记的是「这条动作投递结果不明，别自动重发它」。它保护的始终是那一行；
-    /// 旧实现把「有未清屏障」当成整队停摆，导致一条历史 unknown 让整个会话队列
-    /// 永久冻结（实机：空闲也不发）。这里改为只跳过带屏障的那一条，队列其余消息
-    /// 照常接力。
-    ///
-    /// 注意：终态行（unknown/accepted）本就不在 `state='queued'` 里，天然被排除；
-    /// 本变体额外覆盖「queued 状态下被人工/异常置了屏障」的形态。
-    pub fn next_queued_skip_barriered(
+    pub(crate) fn next_auto_relay_head(
         &self,
         key: &ThreadKey,
     ) -> Result<Option<QueuedAction>, StoreError> {
+        self.queued_head(key, true)
+    }
+
+    fn queued_head(
+        &self,
+        key: &ThreadKey,
+        block_reserved: bool,
+    ) -> Result<Option<QueuedAction>, StoreError> {
         self.with(|c| {
-            let Some(row) = dao::next_queued_unbarriered_conn(c, &key.thread_id).map_err(db_err)?
+            let Some(row) =
+                dao::next_queued_conn(c, &key.thread_id, block_reserved).map_err(db_err)?
             else {
                 return Ok(None);
             };
@@ -557,7 +566,9 @@ impl ActionStore {
         })
     }
 
-    /// 自然空闲/明确恢复时一次原子领取并冻结普通消息批次。
+    /// **历史兼容（D24 起新自动派发不再调用）**：旧版本自然空闲/明确恢复时一次
+    /// 原子领取并冻结普通消息批次。保留该入口只为旧版本已写下的合发批次事实、
+    /// 回执核对与回归取证；新接力每回合只走单条 [`Self::reserve`]。
     pub fn reserve_send_batch(&self, action_id: &str) -> Result<Option<String>, StoreError> {
         self.with(|c| dao::reserve_send_batch_conn(c, action_id, now_ms()).map_err(db_err))
     }
@@ -608,6 +619,18 @@ impl ActionStore {
             dao::requeue_after_busy_conn(c, action_id, wire_text, signature_applied, now_ms())
                 .map_err(db_err)
         })
+    }
+
+    /// C03：写入**持久零写证据**（writer 已证实首字节前退出）——回队事务前先落库，
+    /// 回队 UPDATE 单独失败/进程退出时重启仍可凭证据恢复原待发项（seq 不变）。
+    pub fn mark_zero_write(&self, action_id: &str, reason: &str) -> Result<bool, StoreError> {
+        self.with(|c| dao::mark_zero_write_conn(c, action_id, reason, now_ms()).map_err(db_err))
+    }
+
+    /// C03：凭持久零写证据把 reserved 恢复为 queued（原 FIFO seq 不变）。缺证据/
+    /// 缺冻结原文 → false（保守保持 reserved）。
+    pub fn restore_zero_write(&self, action_id: &str) -> Result<bool, StoreError> {
+        self.with(|c| dao::restore_zero_write_conn(c, action_id, now_ms()).map_err(db_err))
     }
 
     /// S3：迟到证据归账（reserved/unknown → 真实终态的单次 CAS；已终态 = false，
@@ -1045,6 +1068,26 @@ impl ActionStore {
         })
         .ok()
         .flatten()
+    }
+
+    /// R03 第 7 修轮：自动接力结果门的最近已派发 Turn 身份。与 compat fence
+    /// 的在册状态解耦—— Failed/Interrupted 核销屏障后仍须保留结果闸，且只取
+    /// 真正经 A 路写出的普通发送，避免历史未知屏障误冻新会话。
+    pub(crate) fn latest_turn_bound_action(
+        &self,
+        key: &ThreadKey,
+    ) -> Result<Option<String>, StoreError> {
+        self.with(|c| {
+            c.query_row(
+                "SELECT compat_turn_id FROM codex_actions \
+                 WHERE thread_id = ?1 AND kind = 'send' AND route = 'desktop_ipc' \
+                   AND compat_turn_id IS NOT NULL \
+                 ORDER BY seq DESC LIMIT 1",
+                [&key.thread_id],
+                |r| r.get::<_, Option<String>>(0),
+            )
+            .map_err(db_err)
+        })
     }
 
     /// S4 人工继续（设计 §6.2）：撤销旧动作尚未取得的首次写出权 + 解除屏障 +
@@ -1582,9 +1625,17 @@ impl ActionStore {
     }
 
     /// 该 Thread 全部在册屏障的 action_id（队列视图 `blockedActionIds`——人工解除
-    /// 端点的靶向清单，前端按钮据此逐个 force-continue）。
+    /// 端点的靶向清单，前端按钮据此逐个解除）。
     pub fn barrier_action_ids(&self, key: &ThreadKey) -> Result<Vec<String>, StoreError> {
         self.with(|c| dao::barrier_action_ids_conn(c, &key.thread_id).map_err(db_err))
+    }
+
+    /// D24（2026-11-26 复审裁决）：自动接力未决未知闸——本 Thread 是否有「普通
+    /// 发送的 unknown、无回合身份、保守屏障在册且未人工解除」的行。`true` 时
+    /// `flush_thread` 必须停在队首之前（不得跳过它派后继）；手动发送/插队与
+    /// 其它 Thread 不受影响。详见 [`dao::unresolved_unknown_without_turn_conn`]。
+    pub fn has_unresolved_unknown_without_turn(&self, key: &ThreadKey) -> Result<bool, StoreError> {
+        self.with(|c| dao::unresolved_unknown_without_turn_conn(c, &key.thread_id).map_err(db_err))
     }
 
     // ---- S2：打断后队列持久暂停 + 一次性越队授权 ----
@@ -1616,19 +1667,31 @@ impl ActionStore {
         // StopAttempt 行；persistent = 仍在册停止类屏障）再提交——不再以
         // `running: None` 冒充，杜绝初装载健康值被写点整条洗成未知。DB 失败
         // 保守 Unknown。
+        let _wake = AutoRelayChangeOnDrop(&self.auto_relay_changes);
         let _gate = self.stop_facts_gate();
         let ticket = self.begin_stop_ticket(key);
         let result = self.with(|c| {
             let tx = c.unchecked_transaction().map_err(db_err)?;
-            let inserted = dao::set_queue_pause_conn(
-                &tx,
-                &key.thread_id,
-                pause_reason,
-                pause_token,
-                pause_turn_id,
-                now_ms(),
-            )
-            .map_err(db_err)?;
+            // 同一连接锁内检查用户已核对的前序，迟到对账不得重新挂起该事实。
+            let resumed = match pause_turn_id {
+                Some(turn_id) => {
+                    Self::relay_outcome_was_resumed_conn(&tx, key, turn_id, pause_reason)?
+                }
+                None => false,
+            };
+            let inserted = if resumed {
+                false
+            } else {
+                dao::set_queue_pause_conn(
+                    &tx,
+                    &key.thread_id,
+                    pause_reason,
+                    pause_token,
+                    pause_turn_id,
+                    now_ms(),
+                )
+                .map_err(db_err)?
+            };
             let priority_inserted = match priority_token {
                 Some(token) => dao::set_queue_pause_conn(
                     &tx,
@@ -1668,6 +1731,7 @@ impl ActionStore {
         // B-R2：清除后同一连接读回两项完整事实——token 不匹配/行不在/仍有其他
         // 屏障时 persistent 按真实余量提交，不把「清除本次」误判为整线程已无
         // 停止操作。
+        let _wake = AutoRelayChangeOnDrop(&self.auto_relay_changes);
         let _gate = self.stop_facts_gate();
         let ticket = self.begin_stop_ticket(key);
         let result = self.with(|c| {
@@ -1685,7 +1749,7 @@ impl ActionStore {
     pub(crate) fn queue_pause_view(
         &self,
         key: &ThreadKey,
-    ) -> Result<Option<(String, bool)>, StoreError> {
+    ) -> Result<Option<(String, bool, Option<String>)>, StoreError> {
         self.with(|c| dao::queue_pause_view_conn(c, &key.thread_id).map_err(db_err))
     }
 
@@ -1726,26 +1790,209 @@ impl ActionStore {
         self.with(|c| {
             Ok(dao::queue_pause_conn(c, &key.thread_id)
                 .map_err(db_err)?
-                .map(|(paused_at, pause_reason)| QueuePause {
+                .map(|(paused_at, pause_reason, pause_token)| QueuePause {
                     paused_at,
                     pause_reason,
+                    pause_token,
                 }))
         })
     }
 
-    /// 用户显式「继续发送」：解除暂停（唯一出口）。返回是否确有暂停被解除。
-    /// Source/live：先 begin Stop 更新；仅真实解除才提交 persistent=Some(false)。
-    pub fn clear_queue_pause(&self, key: &ThreadKey) -> Result<bool, StoreError> {
+    pub(crate) fn subscribe_auto_relay_changes(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.auto_relay_changes.subscribe()
+    }
+
+    /// 同一连接内读取暂停与指定前序的恢复事实；读取失败交由调用方保守阻塞。
+    pub(crate) fn auto_relay_store_state(
+        &self,
+        key: &ThreadKey,
+        resumed_check: Option<(&str, &str)>,
+    ) -> Result<(bool, bool), StoreError> {
+        self.with(|c| {
+            let paused = dao::queue_pause_conn(c, &key.thread_id)
+                .map_err(db_err)?
+                .is_some();
+            let resumed = match (paused, resumed_check) {
+                (false, Some((turn, reason))) => {
+                    Self::relay_outcome_was_resumed_conn(c, key, turn, reason)?
+                }
+                _ => false,
+            };
+            Ok((paused, resumed))
+        })
+    }
+
+    /// 暂停事实与一次非阻塞首写共享顺序；数据库连接在执行回调前释放。
+    pub(crate) fn with_auto_relay_store_state<R>(
+        &self,
+        key: &ThreadKey,
+        resumed_check: Option<(&str, &str)>,
+        f: impl FnOnce((bool, bool)) -> R,
+    ) -> Result<R, StoreError> {
+        let _gate = self.stop_facts_gate();
+        let state = self.auto_relay_store_state(key, resumed_check)?;
+        Ok(f(state))
+    }
+
+    fn relay_resume_setting_key(key: &ThreadKey) -> String {
+        format!(
+            "remote.codex.relay_resume.{}:{}:{}",
+            key.host_id.len(),
+            key.host_id,
+            key.thread_id
+        )
+    }
+
+    pub(crate) fn relay_outcome_was_resumed(
+        &self,
+        key: &ThreadKey,
+        turn_id: &str,
+        reason: &str,
+    ) -> bool {
+        self.with(|c| Self::relay_outcome_was_resumed_conn(c, key, turn_id, reason))
+            .unwrap_or(false)
+    }
+
+    fn relay_outcome_was_resumed_conn(
+        conn: &Connection,
+        key: &ThreadKey,
+        turn_id: &str,
+        reason: &str,
+    ) -> Result<bool, StoreError> {
+        let value = crate::database::dao::settings::try_get_setting_conn(
+            conn,
+            &Self::relay_resume_setting_key(key),
+        )
+        .map_err(db_err)?;
+        Ok(value
+            .and_then(|value| serde_json::from_str::<(String, String)>(&value).ok())
+            .is_some_and(|(saved_turn, saved_reason)| {
+                saved_turn == turn_id && saved_reason == reason
+            }))
+    }
+
+    /// 仅限用户显式「继续发送」。自动对账与插队收尾必须用令牌定向解除。
+    pub(crate) fn clear_all_queue_pauses(
+        &self,
+        key: &ThreadKey,
+    ) -> Result<QueuePauseClear, StoreError> {
+        self.clear_queue_pause_inner(key, None, true)
+    }
+
+    /// 定向恢复只解除用户核对的那条暂停。
+    /// `pause_token=None` 仅允许无暂停时的幂等重放；仍有暂停时 fail-closed，
+    /// 旧客户端不得借缺省身份清除“当前任意暂停”。目标已消失且另有暂停时返回
+    /// [`QueuePauseClear::Stale`]，不得误清替代暂停或核销其结果事实。
+    /// Source/live：先 begin Stop 更新；所有分支同连接读回两项完整事实。
+    pub fn clear_queue_pause(
+        &self,
+        key: &ThreadKey,
+        pause_token: Option<&str>,
+    ) -> Result<QueuePauseClear, StoreError> {
+        self.clear_queue_pause_inner(key, pause_token, false)
+    }
+
+    fn clear_queue_pause_inner(
+        &self,
+        key: &ThreadKey,
+        pause_token: Option<&str>,
+        clear_all: bool,
+    ) -> Result<QueuePauseClear, StoreError> {
         // B-R2：与 clear_queue_pause_owned 同口径——清除后读回两项完整事实。
+        let _wake = AutoRelayChangeOnDrop(&self.auto_relay_changes);
         let _gate = self.stop_facts_gate();
         let ticket = self.begin_stop_ticket(key);
         let result = self.with(|c| {
-            let cleared = dao::clear_queue_pause_conn(c, &key.thread_id).map_err(db_err)?;
-            let running = dao::thread_stop_running_conn(c, &key.thread_id).map_err(db_err)?;
-            let persistent = !dao::stop_pause_rows_conn(c, &key.thread_id)
+            let tx = c.unchecked_transaction().map_err(db_err)?;
+            // 核销与删除共享快照。定向恢复缺令牌时 SQL 不匹配任何行。
+            let pauses = {
+                let mut stmt = tx
+                    .prepare(
+                        "SELECT pause_turn_id, pause_reason FROM codex_queue_pause
+                     WHERE thread_id=?1 AND (?2 OR pause_token=?3)
+                     ORDER BY paused_at, rowid",
+                    )
+                    .map_err(db_err)?;
+                let rows = stmt
+                    .query_map(
+                        rusqlite::params![&key.thread_id, clear_all, pause_token],
+                        |row| Ok((row.get::<_, Option<String>>(0)?, row.get::<_, String>(1)?)),
+                    )
+                    .map_err(db_err)?;
+                rows.collect::<rusqlite::Result<Vec<_>>>().map_err(db_err)?
+            };
+            if pauses.is_empty() {
+                let has_pause: bool = tx
+                    .query_row(
+                        "SELECT EXISTS(SELECT 1 FROM codex_queue_pause WHERE thread_id=?1)",
+                        [&key.thread_id],
+                        |row| row.get(0),
+                    )
+                    .map_err(db_err)?;
+                let outcome = match (pause_token, has_pause) {
+                    (_, false) => QueuePauseClear::NotPaused,
+                    (None, true) => QueuePauseClear::IdentityRequired,
+                    (Some(_), true) => QueuePauseClear::Stale,
+                };
+                let running = dao::thread_stop_running_conn(&tx, &key.thread_id).map_err(db_err)?;
+                let persistent = !dao::stop_pause_rows_conn(&tx, &key.thread_id)
+                    .map_err(db_err)?
+                    .is_empty();
+                tx.commit().map_err(db_err)?;
+                return Ok((outcome, running, persistent));
+            };
+            let cleared = if clear_all {
+                dao::clear_queue_pause_conn(&tx, &key.thread_id)
+            } else {
+                dao::clear_queue_pause_owned_conn(
+                    &tx,
+                    &key.thread_id,
+                    pause_token.expect("matched pause has a token"),
+                )
+            }
+            .map_err(db_err)?;
+            for (pause_turn_id, pause_reason) in pauses {
+                // 核销到这条暂停 Turn 对应动作为止的旧结果：更旧成功不能在该事实
+                // 恢复后重新成为接力依据；更大 seq 的动作与更新暂停绝不受影响。
+                if let Some(turn_id) = pause_turn_id {
+                    if cleared
+                        && matches!(
+                            pause_reason.as_str(),
+                            super::router::RELAY_BLOCKED_TURN_FAILED_REASON
+                                | super::router::RELAY_BLOCKED_TURN_INTERRUPTED_REASON
+                        )
+                    {
+                        crate::database::dao::settings::try_set_setting_conn(
+                            &tx,
+                            &Self::relay_resume_setting_key(key),
+                            &serde_json::json!([turn_id, pause_reason]).to_string(),
+                        )
+                        .map_err(db_err)?;
+                    }
+                    tx.execute(
+                        "UPDATE codex_actions SET compat_turn_id=NULL \
+                     WHERE thread_id=?1 AND kind='send' AND route='desktop_ipc' \
+                       AND compat_outstanding=0 AND seq <= COALESCE((\
+                         SELECT MAX(seq) FROM codex_actions \
+                         WHERE thread_id=?1 AND compat_turn_id=?2\
+                       ), -1)",
+                        rusqlite::params![&key.thread_id, turn_id],
+                    )
+                    .map_err(db_err)?;
+                }
+            }
+            let running = dao::thread_stop_running_conn(&tx, &key.thread_id).map_err(db_err)?;
+            let persistent = !dao::stop_pause_rows_conn(&tx, &key.thread_id)
                 .map_err(db_err)?
                 .is_empty();
-            Ok((cleared, running, persistent))
+            tx.commit().map_err(db_err)?;
+            let outcome = if cleared {
+                QueuePauseClear::Cleared
+            } else {
+                // 同一连接刚读到目标，正常不可达；仍保守按过期处理，绝不改删他行。
+                QueuePauseClear::Stale
+            };
+            Ok((outcome, running, persistent))
         });
         finish_stop_write(ticket, result)
     }
@@ -1838,6 +2085,7 @@ impl ActionStore {
         let Some(key) = self.action_thread(action_id)? else {
             return Ok(false);
         };
+        let _wake = AutoRelayChangeOnDrop(&self.auto_relay_changes);
         let _gate = self.stop_facts_gate();
         let ticket = self.begin_stop_ticket(&key);
         let result = self.with(|c| {
@@ -1861,6 +2109,7 @@ impl ActionStore {
         let Some(key) = self.action_thread(action_id)? else {
             return Ok(false);
         };
+        let _wake = AutoRelayChangeOnDrop(&self.auto_relay_changes);
         let _gate = self.stop_facts_gate();
         let ticket = self.begin_stop_ticket(&key);
         let result = self.with(|c| {
@@ -1883,6 +2132,7 @@ impl ActionStore {
         let Some(key) = self.action_thread(action_id)? else {
             return Ok(false);
         };
+        let _wake = AutoRelayChangeOnDrop(&self.auto_relay_changes);
         let _gate = self.stop_facts_gate();
         let ticket = self.begin_stop_ticket(&key);
         let result = self.with(|c| {
@@ -1940,8 +2190,9 @@ impl ActionStore {
     /// 有待发工作（queued 普通消息 / 在册屏障）的 thread 全集（hub 启动恢复与周期
     /// 对账的枚举输入，R7.1/R7.2；空集合零开销）。
     /// R9 复审 P2-2：运行期把超龄 reserved 行收敛为 unknown（等待者取消后账本
-    /// 不再永久 Reserved；与启动 recover 同语义）。返回 (action_id, thread_id)。
-    pub fn mark_stale_reserved_unknown(&self, max_age_ms: i64) -> Vec<(String, String)> {
+    /// 不再永久 Reserved；与启动 recover 同语义）。返回值区分**已提交的零写恢复
+    /// 事务**与普通 unknown 收敛——同一 Hub 的旧占位只能凭前者解除。
+    pub fn mark_stale_reserved_unknown(&self, max_age_ms: i64) -> dao::StaleReservedSweep {
         self.with(|c| {
             dao::mark_stale_reserved_unknown_conn(c, max_age_ms, now_ms())
                 .map_err(|e| StoreError::Database(e.to_string()))
@@ -2075,11 +2326,26 @@ pub struct TurnBinding {
     pub turn_id: Option<String>,
 }
 
+/// 用户恢复一条已核对暂停的原子结果。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum QueuePauseClear {
+    /// 指定的暂停事实确已解除。
+    Cleared,
+    /// 当前没有任何暂停；同目标重复请求保持幂等成功。
+    NotPaused,
+    /// 旧客户端未携带身份，但仍有暂停；拒绝猜测清除目标。
+    IdentityRequired,
+    /// 指定暂停已消失且另有暂停；拒绝清除替代事实。
+    Stale,
+}
+
 /// S2：Thread 队列暂停状态（`codex_queue_pause` 行；队列视图与打断回执消费）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct QueuePause {
     pub paused_at: i64,
     pub pause_reason: String,
+    /// 现有持久主键的一部分；老库 NULL 行没有可定向恢复的身份。
+    pub pause_token: Option<String>,
 }
 
 fn view_of(c: &Connection, row: dao::ActionRow) -> rusqlite::Result<CodexActionView> {
@@ -2130,6 +2396,7 @@ fn queued_action_of(row: dao::ActionRow) -> Result<QueuedAction, StoreError> {
         raw_text: row.queued_text.unwrap_or_default(),
         signature_applied: row.signature_applied,
         client_message_id: row.client_message_id,
+        has_compat_barrier: row.compat_outstanding,
     })
 }
 
@@ -2332,6 +2599,53 @@ mod tests {
     use super::*;
 
     const THREAD: &str = "0f1e2d3c-1111-4222-8333-444455556666";
+
+    #[test]
+    fn same_failed_turn_cannot_repause_after_explicit_resume() {
+        let store = ActionStore::new(DeviceStore::memory());
+        let key = key();
+        let reason = super::super::router::RELAY_BLOCKED_TURN_FAILED_REASON;
+        assert!(store
+            .set_queue_pause(&key, reason, "pause-1", Some("turn-a"))
+            .unwrap());
+        assert_eq!(
+            store.clear_queue_pause(&key, Some("pause-1")).unwrap(),
+            QueuePauseClear::Cleared
+        );
+        assert!(!store
+            .set_queue_pause(&key, reason, "late-pause", Some("turn-a"))
+            .unwrap());
+        assert!(store.queue_pause(&key).unwrap().is_none());
+        assert!(store
+            .set_queue_pause(&key, reason, "pause-2", Some("turn-b"))
+            .unwrap());
+    }
+
+    #[test]
+    fn explicit_resume_clears_all_but_late_reconciliation_preserves_new_priority_hold() {
+        let store = ActionStore::new(DeviceStore::memory());
+        let key = key();
+        let reason = super::super::router::RELAY_BLOCKED_TURN_FAILED_REASON;
+        assert_eq!(
+            store
+                .set_queue_pauses(&key, reason, "pause", Some("turn"), Some("priority"))
+                .unwrap(),
+            (true, true)
+        );
+        assert_eq!(
+            store.clear_all_queue_pauses(&key).unwrap(),
+            QueuePauseClear::Cleared
+        );
+        assert!(store.queue_pause(&key).unwrap().is_none());
+        assert_eq!(
+            store
+                .set_queue_pauses(&key, reason, "late", Some("turn"), Some("new-priority"))
+                .unwrap(),
+            (false, true)
+        );
+        assert!(store.queue_pause_owned(&key, "new-priority").unwrap());
+        assert!(!store.queue_pause_owned(&key, "late").unwrap());
+    }
 
     #[test]
     fn async_active_store_residual_effect_target_never_records_idle_success() {

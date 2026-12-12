@@ -111,9 +111,10 @@ function installShellFetch(): Captures {
       if (url.includes("/session-messages")) {
         const sid = sessionIdOf(url);
         if (sid) captures.messageReads.push(sid);
-        return Response.json({ messages: [], truncated: false });
+        return Response.json({ hostId: "board-test-host", messages: [], truncated: false });
       }
-      if (url.includes("/session-files")) return Response.json({ files: [], truncated: false });
+      if (url.includes("/session-files"))
+        return Response.json({ hostId: "board-test-host", files: [], truncated: false });
       if (url.includes("/session-subagents")) return Response.json({ subagents: [] });
       if (url.includes("/session-send-info"))
         return Response.json({
@@ -137,7 +138,13 @@ function installShellFetch(): Captures {
         });
       if (url.includes("/host"))
         return Response.json({
-          host: { name: "n", platform: "darwin", version: "0", bootId: "b" },
+          host: {
+            hostId: "board-test-host",
+            name: "n",
+            platform: "darwin",
+            version: "0",
+            bootId: "b",
+          },
           enabledTools: ["opencode"],
           installedTools: ["claude", "codex", "kimi", "opencode"],
         });
@@ -145,6 +152,7 @@ function installShellFetch(): Captures {
       if (url.includes("/sessions")) {
         // 看板轮询兜底（SSE 为主通道，快照经脚本化 EventSource 投递）
         return Response.json({
+          hostId: "board-test-host",
           sessions: [
             dualCardSession(SESSION_A, TITLE_A, 101),
             dualCardSession(SESSION_B, TITLE_B, 102),
@@ -171,6 +179,7 @@ function installScriptedSse(captures: Captures) {
       setTimeout(
         () =>
           this.emit("snapshot", {
+            hostId: "board-test-host",
             sessions: [
               dualCardSession(SESSION_A, TITLE_A, 101),
               dualCardSession(SESSION_B, TITLE_B, 102),

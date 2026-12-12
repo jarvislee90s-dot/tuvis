@@ -4,10 +4,11 @@
 //! schema_fingerprint | probe_epoch` 任一字段变化都产生不同 key，旧 confirmed
 //! 随之失配（T2 账本按 key 存取，T4 resolver 按 key 查询）。
 //!
-//! shipped 表是**精确匹配**的静态知识：只认已知 build `3.16.2.8769`
-//! （macos / windows，protocol 3）。`schema_fingerprint` 与 `probe_epoch` 不参与
-//! 命中——它们只决定 key 身份（账本失效），不改变 shipped 知识本身；build 升级
-//! 后不走本表（未知 build 由 T4 走接口候选）。
+//! shipped 表是**精确匹配**的静态知识：只认已知 build `3.16.2.8769`，以及
+//! 两个仅开放模式候选的 build `3.17.2.9661` / `4.1.2.11125`（均限 macos / windows，
+//! protocol 3）。`schema_fingerprint` 与 `probe_epoch` 不参与命中——它们只决定 key
+//! 身份（账本失效），不改变 shipped 知识本身；未知 build 不走本表（由 T4 保守关闭，
+//! 继续 `needs_evidence`）。
 //!
 //! 队列三项另走**命令条目**判据（R0 §3 命令表）：同一 build 的官方命令表里出现
 //! 对应命令名，才给 `InterfaceMatched`（候选档）；`queue_now` 不在候选层——「立即
@@ -17,9 +18,10 @@ use super::state::{Capability, CapabilityState};
 
 /// 已知 build 的 `app_build` 字面值（spec §6.3：当前唯一完整 shipped build）。
 const KNOWN_BUILD: &str = "3.16.2.8769";
-/// 3.17.2 新 build：只额外承认**接口形状已经实机投影**的模式能力候选；
-/// 其余能力仍走未知 build 的接口候选/账本路径，不整表冒充 shipped 确认。
-const MODE_INTERFACE_BUILD: &str = "3.17.2.9661";
+/// 只额外承认**模式能力候选**的 build 精确白名单（3.17.2 起，4.1.2 续）：
+/// 逐字匹配，禁止前缀/正则；其余能力仍走未知 build 的接口候选/账本路径，
+/// 不整表冒充 shipped 确认。白名单外的 build 一律 `needs_evidence`。
+const MODE_INTERFACE_BUILDS: &[&str] = &["3.17.2.9661", "4.1.2.11125"];
 /// 已知 build 的协议版本（spec §6.3：protocol 3）。
 const KNOWN_PROTOCOL_VERSION: u32 = 3;
 
@@ -165,10 +167,12 @@ fn is_known_build(key: &CapabilityKey) -> bool {
         && key.protocol_version == KNOWN_PROTOCOL_VERSION
 }
 
-/// 3.17.2 的模式接口候选：只对 macOS/Windows + protocol 3 生效；不进入队列命令表。
+/// 模式接口候选白名单：只对 macOS/Windows + protocol 3 精确命中白名单内 build
+/// 生效；白名单外 build（含同前缀的更高版本）不命中，继续 `needs_evidence`。
+/// 不进入队列命令表。
 fn is_mode_interface_build(key: &CapabilityKey) -> bool {
     (key.platform == "macos" || key.platform == "windows")
-        && key.app_build == MODE_INTERFACE_BUILD
+        && MODE_INTERFACE_BUILDS.contains(&key.app_build.as_str())
         && key.protocol_version == KNOWN_PROTOCOL_VERSION
 }
 
@@ -184,6 +188,32 @@ pub(crate) fn build_declares_queue_command(key: &CapabilityKey, command: &str) -
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mode_interface_builds_exact_match_includes_4_1_2_11125_and_rejects_unknown() {
+        for build in ["3.16.2.8769", "3.17.2.9661", "4.1.2.11125"] {
+            let key = CapabilityKey::new("macos", build, 3, "shape", 1);
+            assert_eq!(
+                shipped_state(&key, Capability::Mode),
+                Some(CapabilityState::InterfaceMatched),
+                "build {build}"
+            );
+        }
+        let new = CapabilityKey::new("macos", "4.1.2.11125", 3, "shape", 1);
+        assert_eq!(shipped_state(&new, Capability::Send), None);
+        for key in [
+            CapabilityKey::new("macos", "4.9.9.99999", 3, "shape", 1),
+            CapabilityKey::new("linux", "4.1.2.11125", 3, "shape", 1),
+            CapabilityKey::new("macos", "4.1.2.11125", 4, "shape", 1),
+        ] {
+            assert_eq!(shipped_state(&key, Capability::Mode), None);
+        }
+        let windows = CapabilityKey::new("windows", "4.1.2.11125", 3, "shape", 1);
+        assert_eq!(
+            shipped_state(&windows, Capability::Mode),
+            Some(CapabilityState::InterfaceMatched)
+        );
+    }
 
     /// brief Step 1 逐字用例：build 或 probe_epoch 变化即产生不同 key。
     #[test]

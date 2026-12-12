@@ -34,6 +34,7 @@ const card = (id: string): Session => ({
 });
 const snapshot = (bootId: string, version: number, ids: string[]) => ({
   bootId,
+  hostId: "board-test-host",
   version,
   sessions: ids.map(card),
   totalCount: ids.length,
@@ -46,6 +47,14 @@ const advance = (ms: number) =>
 const emit = (data: unknown) => act(() => MockEventSource.latest().emit("snapshot", data));
 const response = (data: unknown) => new Response(JSON.stringify(data), { status: 200 });
 
+const hostResponse = () =>
+  Promise.resolve(
+    Response.json({
+      host: { hostId: "board-test-host", name: "test", platform: "windows", version: "1" },
+      enabledTools: ["opencode"],
+      installedTools: ["opencode"],
+    })
+  );
 beforeEach(() => {
   vi.useFakeTimers();
   MockEventSource.reset();
@@ -62,11 +71,7 @@ describe("boot 与对账请求的交错", () => {
     const get = deferred<Response>();
     vi.stubGlobal(
       "fetch",
-      vi.fn((url: string) =>
-        url.includes("/sessions")
-          ? get.promise
-          : Promise.resolve(new Response("{}", { status: 404 }))
-      )
+      vi.fn((url: string) => (url.includes("/sessions") ? get.promise : hostResponse()))
     );
     render(<Board onPaired={vi.fn()} onUnpaired={vi.fn()} />);
     await advance(30_000);
@@ -86,11 +91,7 @@ describe("boot 与对账请求的交错", () => {
     const get = deferred<Response>();
     vi.stubGlobal(
       "fetch",
-      vi.fn((url: string) =>
-        url.includes("/sessions")
-          ? get.promise
-          : Promise.resolve(new Response("{}", { status: 404 }))
-      )
+      vi.fn((url: string) => (url.includes("/sessions") ? get.promise : hostResponse()))
     );
     render(<Board onPaired={vi.fn()} onUnpaired={vi.fn()} />);
     await advance(0);
@@ -112,7 +113,7 @@ describe("boot 与对账请求的交错", () => {
       "fetch",
       vi.fn((url: string) => {
         if (url.includes("/sessions")) return ++calls === 1 ? oldGet.promise : newGet.promise;
-        return Promise.resolve(new Response("{}", { status: 404 }));
+        return hostResponse();
       })
     );
     render(<Board onPaired={vi.fn()} onUnpaired={vi.fn()} />);

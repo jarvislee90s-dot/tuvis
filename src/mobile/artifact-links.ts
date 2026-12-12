@@ -21,7 +21,7 @@
 //   的 `lastSeq` 取 0 这一中性占位，不参与排序，也不使用负数）。
 import type { ArtifactSource, ProjectedArtifact, ProjectedMessage } from "./codexIpcApi";
 import type { SessionFileEntry } from "./api";
-import { linkifyMarkdownSegments, linkifySegments, sortedPaths } from "./message-render";
+import { linkifySegments, markdownDocumentLinks, sortedPaths } from "./message-render";
 import {
   artifactOpenPath,
   buildArtifactMessageContexts,
@@ -35,6 +35,217 @@ export interface ArtifactJumpTarget {
   fileKey: string | null;
   /** 展示/匹配用路径（未知来源也能发起查找；不预造 messageId）。 */
   path: string;
+  /** C13：点击时捕获的消息身份。给出时只在这条消息内找引用——打开「未列入
+   *  /session-files」的文档后，反向搜索不会退化成「最近一次同路径引用」。 */
+  messageId?: string | null;
+  /** C13：同一消息内同一路径的多个片段必须能各自定位（评审：原生要区分「同消息
+   *  同文件不同片段」）。给出时先在目标消息内找**该片段**的引用节点；该消息里
+   *  确实没有这个片段时才退回「同消息同文件的最后一个引用」——退化只发生在
+   *  messageId 已限定到单条消息的前提下，不跨消息猜。
+   *  未给 messageId 时片段不参与匹配（跨消息的片段无法安全消歧）。 */
+  fragment?: string | null;
+  /** C13：结构化附件节点身份（同一文件在同一消息里有多个附件节点时区分）。
+   *  只在 messageId 已限定时参与匹配。 */
+  nodeIdentity?: ArtifactNodeIdentity | null;
+}
+
+/** 行范围（`path:12-20` 一类定位）；只作为地址的一部分，不参与同目标判等。 */
+export interface ArtifactLineRange {
+  start: number;
+  end: number;
+}
+
+/**
+ * **C13：点击与反查共用的单一文件地址表示。**
+ *
+ * 一次「打开文件」的知识 = 会话身份 + 工具 + 主机（可缺，确认后补）+ 路径 +
+ * 可选片段/行范围 + 触发它的消息。点击侧（message-render）与反查侧（SessionDetail
+ * 的通用详情/定位）都只认这一个形状，不再各用各的 path/fragment/query。
+ *
+ * **T09/T13 共享格式（先对齐再接线）**：字段语义与 `formatArtifactHref` 的
+ * 查询串一一对应（session_id / agent_type / host_id / path / fragment /
+ * message_id / lines / node_kind+artifact_id+node_index）。新增「节点身份」或
+ * 「已证目标」时只扩展本接口与编解码，详情侧不要再另造地址形状。
+ *
+ * 语义边界：
+ * - `fragment` 是同一文件内的定位锚点，**不参与同目标判等**（带与不带锚点仍是
+ *   同一目标；不同锚点也是同一目标）；它参与**反查定位**（同消息内选到点中的
+ *   那一处节点，见 `ArtifactJumpTarget.fragment`）；
+ * - `messageId` 参与判等：两侧都给出且不同 → 明确不是同一目标；一侧缺省时按
+ *   已确认的一方为准（旧调用方没有消息身份，不得因此把目标判成不同）；
+ * - `hostId` 同规则（两侧都有且不同 = 换主机，明确不同目标）；
+ * - `nodeIdentity` 只描述「同一目标内的哪个引用节点」，**不参与判等**
+ *   （同一文件同一消息的不同节点仍是同一目标）；用于反查时精确到节点。
+ */
+export interface ArtifactAddress {
+  sessionId: string;
+  agentType: string;
+  /** 打开时冻结的主机身份；缺省 = 尚未确认（由调用方在请求前补当前确认值）。 */
+  hostId?: string;
+  path: string;
+  fragment?: string;
+  messageId?: string;
+  lineRange?: ArtifactLineRange;
+  /** C13：同消息同文件多节点（尤其不同片段）时区分「点的是哪一处」。 */
+  nodeIdentity?: ArtifactNodeIdentity;
+}
+
+/** C13：同一条消息内「哪个引用节点」的身份。 */
+export interface ArtifactNodeIdentity {
+  /** artifact = 结构化附件节点；body = 正文 Markdown/链接化节点。 */
+  kind: "artifact" | "body";
+  /** kind=artifact：附件节点 id（DOM `data-artifact-id`）。 */
+  artifactId?: string;
+  /** kind=body：本次消息内引用节点序号（0 起，正文节点在前、附件在后）。
+   *  只用于 DOM 选择与同片段多节点消歧，不参与目标判等。 */
+  nodeIndex?: number;
+}
+
+/** 地址里的「已证目标」部分（会话 + 工具 + 主机；主机缺省 = 尚未确认）。 */
+export interface ArtifactTargetIdentity {
+  sessionId: string;
+  agentType: string;
+  hostId?: string;
+}
+
+/** 从完整地址取目标身份（反查与预览复核共用，禁止各处再拆字段）。 */
+export function artifactTargetOf(address: ArtifactAddress): ArtifactTargetIdentity {
+  const target: ArtifactTargetIdentity = {
+    sessionId: address.sessionId,
+    agentType: address.agentType,
+  };
+  if (address.hostId !== undefined && address.hostId !== "") target.hostId = address.hostId;
+  return target;
+}
+
+/**
+ * 地址是否仍属于「当前这一帧」（会话 + 工具一致；地址带主机时还必须与当前
+ * 已证主机一致）。缺主机 = 点击时尚未确认，允许由 `/file` 的冻结复核补证——
+ * 不因为「当时没有 host」把合法地址永久判死。
+ */
+export function artifactAddressInFrame(
+  address: ArtifactAddress,
+  frame: ArtifactTargetIdentity
+): boolean {
+  if (address.sessionId !== frame.sessionId) return false;
+  if (address.agentType !== frame.agentType) return false;
+  const addressHost = address.hostId?.trim() ?? "";
+  if (addressHost === "") return true;
+  return addressHost === (frame.hostId?.trim() ?? "");
+}
+
+/** C13：从完整地址构造反查目标（点击侧与反查侧共用同一份字段映射）。
+ *  结构化条目的 `fileKey` 由调用方按当前文件表补——地址不携带文件表身份
+ *  （未列入文件表的文档本来就没有键，不预造）。 */
+export function artifactJumpTargetOf(
+  address: ArtifactAddress,
+  fileKey: string | null = null
+): ArtifactJumpTarget {
+  return {
+    fileKey,
+    path: address.path,
+    messageId: address.messageId ?? null,
+    fragment: address.fragment ?? null,
+    nodeIdentity: address.nodeIdentity ?? null,
+  };
+}
+
+/** 地址序列化协议：`tuvis-artifact://file?...`（全部字段进查询串，路径里的
+ *  `#` / `?` / `%` 不被当成分隔符截断）。 */
+const ARTIFACT_HREF_PROTOCOL = "tuvis-artifact:";
+const ARTIFACT_HREF_HOST = "file";
+
+/** 把地址编码成可存储/可往返的 href。字段顺序固定，便于日志与快照比对。 */
+export function formatArtifactHref(address: ArtifactAddress): string {
+  const params = new URLSearchParams();
+  params.set("session_id", address.sessionId);
+  params.set("agent_type", address.agentType);
+  if (address.hostId !== undefined && address.hostId !== "") params.set("host_id", address.hostId);
+  params.set("path", address.path);
+  if (address.fragment !== undefined && address.fragment !== "")
+    params.set("fragment", address.fragment);
+  if (address.messageId !== undefined && address.messageId !== "")
+    params.set("message_id", address.messageId);
+  if (address.lineRange !== undefined)
+    params.set("lines", `${address.lineRange.start}-${address.lineRange.end}`);
+  if (address.nodeIdentity !== undefined) {
+    params.set("node_kind", address.nodeIdentity.kind);
+    if (address.nodeIdentity.artifactId !== undefined && address.nodeIdentity.artifactId !== "")
+      params.set("artifact_id", address.nodeIdentity.artifactId);
+    if (address.nodeIdentity.nodeIndex !== undefined)
+      params.set("node_index", String(address.nodeIdentity.nodeIndex));
+  }
+  return `${ARTIFACT_HREF_PROTOCOL}//${ARTIFACT_HREF_HOST}?${params.toString()}`;
+}
+
+/** 解析 `formatArtifactHref` 的产物；协议/宿主/必填字段不合法 → null（不猜）。 */
+export function parseArtifactHref(href: string): ArtifactAddress | null {
+  if (typeof href !== "string" || !href.startsWith(ARTIFACT_HREF_PROTOCOL)) return null;
+  let url: URL;
+  try {
+    url = new URL(href);
+  } catch {
+    return null;
+  }
+  if (url.protocol !== ARTIFACT_HREF_PROTOCOL || url.host !== ARTIFACT_HREF_HOST) return null;
+  const sessionId = url.searchParams.get("session_id")?.trim() ?? "";
+  const agentType = url.searchParams.get("agent_type")?.trim() ?? "";
+  const path = url.searchParams.get("path") ?? "";
+  if (sessionId === "" || agentType === "" || path === "") return null;
+  const hostId = url.searchParams.get("host_id")?.trim() ?? "";
+  const fragment = url.searchParams.get("fragment") ?? "";
+  const messageId = url.searchParams.get("message_id") ?? "";
+  const lines = url.searchParams.get("lines");
+  let lineRange: ArtifactLineRange | undefined;
+  if (lines !== null && lines !== "") {
+    const match = /^(\d+)-(\d+)$/.exec(lines);
+    if (match === null) return null;
+    const start = Number(match[1]);
+    const end = Number(match[2]);
+    if (!Number.isSafeInteger(start) || !Number.isSafeInteger(end) || start <= 0 || end < start)
+      return null;
+    lineRange = { start, end };
+  }
+  const address: ArtifactAddress = { sessionId, agentType, path };
+  if (hostId !== "") address.hostId = hostId;
+  if (fragment !== "") address.fragment = fragment;
+  if (messageId !== "") address.messageId = messageId;
+  if (lineRange !== undefined) address.lineRange = lineRange;
+  // 节点身份：只接受已知 kind；未知 kind 视为外部脏数据——丢弃该字段，
+  // 不据此猜节点（其余地址字段仍然有效）。
+  const nodeKind = url.searchParams.get("node_kind");
+  if (nodeKind === "artifact" || nodeKind === "body") {
+    const artifactId = url.searchParams.get("artifact_id") ?? "";
+    const rawIndex = url.searchParams.get("node_index");
+    const nodeIdentity: ArtifactNodeIdentity = { kind: nodeKind };
+    if (artifactId !== "") nodeIdentity.artifactId = artifactId;
+    if (rawIndex !== null && rawIndex !== "") {
+      const index = Number(rawIndex);
+      if (Number.isSafeInteger(index) && index >= 0) nodeIdentity.nodeIndex = index;
+    }
+    address.nodeIdentity = nodeIdentity;
+  }
+  return address;
+}
+
+/**
+ * 两个地址是否指向同一阅读目标（fragment、行范围与节点身份不参与；会话/工具/
+ * 路径必须相同；主机与消息两侧都给出时也必须相同）。旧地址把锚点内嵌在 path 里
+ * （`path#frag`）时按对方已知 fragment 归一，避免升级前的地址被判成不同文件。
+ *
+ * 注意：`fragment`/`nodeIdentity` 是「目标内的哪一处」，不是「哪个目标」——
+ * 同一条消息里同一文件的第二个片段仍是同一目标，只影响反查定位的精确节点。
+ */
+export function sameArtifactTarget(a: ArtifactAddress, b: ArtifactAddress): boolean {
+  if (a.sessionId !== b.sessionId) return false;
+  if (a.agentType !== b.agentType) return false;
+  if (a.hostId !== undefined && b.hostId !== undefined && a.hostId !== b.hostId) return false;
+  if (a.messageId !== undefined && b.messageId !== undefined && a.messageId !== b.messageId)
+    return false;
+  if (a.path === b.path) return true;
+  if (b.fragment !== undefined && a.path === `${b.path}#${b.fragment}`) return true;
+  if (a.fragment !== undefined && b.path === `${a.path}#${a.fragment}`) return true;
+  return false;
 }
 
 /** 单页命中：定位到哪条消息的哪个节点。 */
@@ -48,6 +259,9 @@ export interface FileReferenceHit {
   path: string | null;
   /** 消息内引用节点序号（0 起；正文节点在前、附件节点在后）。 */
   nodeIndex: number;
+  /** 命中的正文链接片段（无则 null）。C13：同一消息同一路径两处不同片段时，
+   *  调用方按它把高亮落到点中的那一处（DOM 需带片段属性，见 T12/T13 接线清单）。 */
+  fragment: string | null;
 }
 
 /** 范围内的一条引用（`buildArtifactFileView` 的排序/来源依据）。 */
@@ -61,6 +275,9 @@ export interface ArtifactFileReference {
   artifactId: string | null;
   path: string | null;
   fileKey: string | null;
+  /** 正文链接片段（无则 null）。C13：同消息同文件不同片段的反查依据，
+   *  只参与「已限定到单条消息」的精确匹配，不改文件目标判等。 */
+  fragment: string | null;
 }
 
 /** 文件面板消费的合并视图条目：既有后端字段 + 引用证据。 */
@@ -136,34 +353,45 @@ interface ArtifactNode {
   openable: boolean;
 }
 
-/** 收集页内引用：canonical 旧→新；同消息内正文节点在前、附件节点在后。 */
+/** 收集页内引用：canonical 旧→新；同消息内正文节点在前、附件节点在后。
+ *
+ *  `includeUnlisted`（C13）：正文里合法但尚未列入 `/session-files` 的文档链接是否
+ *  也算引用。反向定位必须算（否则「能打开、搜不到」）；文件池建行不算（没有文件
+ *  表条目就不该凭空出现一行）。 */
 function collectReferences(
   messages: readonly ProjectedMessage[],
-  entries: readonly SessionFileEntry[]
+  entries: readonly SessionFileEntry[],
+  projectPath?: string,
+  includeUnlisted = false
 ): ArtifactFileReference[] {
   const knownPaths = sortedPaths(new Set(entries.map((e) => e.path)));
   const out: ArtifactFileReference[] = [];
   messages.forEach((message, messageIndex) => {
     let nodeIndex = 0;
     const text = message.text ?? "";
-    if (text !== "") {
-      const bodySegments =
+    const hasStructuredCommand =
+      message.kind === "commandExecution" && message.commandExecution !== undefined;
+    if (text !== "" && !hasStructuredCommand) {
+      const bodyLinks =
         message.role === "user" || message.role === "assistant"
-          ? linkifyMarkdownSegments(text, knownPaths)
-          : linkifySegments(text, knownPaths);
-      for (const segment of bodySegments) {
-        if (segment.type !== "file") continue;
-        // 正文只认既有链接器可识别的已知路径（经条目映射身份）；不抽取新路径
-        const matched = entries.find((e) => e.path === segment.value);
-        if (matched === undefined) continue;
+          ? markdownDocumentLinks(text, new Set(knownPaths), projectPath)
+          : linkifySegments(text, knownPaths)
+              .filter((segment) => segment.type === "file")
+              .map((segment) => ({ path: segment.value, fragment: null }));
+      for (const link of bodyLinks) {
+        // 只定位可识别的文件身份：已知条目用其身份键；未列出的链接保留路径
+        // （不按 basename 猜同名文件，也不冒充文件表里的另一份）。
+        const matched = entries.find((entry) => entry.path === link.path);
+        if (matched === undefined && !includeUnlisted) continue;
         out.push({
           messageId: message.id,
           messageIndex,
           nodeIndex,
           via: "body",
           artifactId: null,
-          path: segment.value,
-          fileKey: matched.fileKey ?? null,
+          path: link.path,
+          fileKey: matched?.fileKey ?? null,
+          fragment: link.fragment,
         });
         nodeIndex += 1;
       }
@@ -178,6 +406,7 @@ function collectReferences(
         artifactId: artifact.artifactId,
         path: artifact.path,
         fileKey: artifact.fileKey,
+        fragment: null,
       });
       nodeIndex += 1;
     }
@@ -185,12 +414,74 @@ function collectReferences(
   return out;
 }
 
-/** 引用是否命中目标身份：双方都有 fileKey 时以键为准，否则退化为 path 全等。 */
-function referenceMatches(reference: ArtifactFileReference, target: ArtifactJumpTarget): boolean {
+/** 引用是否命中目标身份：给了 messageId 就只认那条消息（C13 精确反查）；双方都有
+ *  fileKey 时以键为准，否则退化为 path 全等。
+ *
+ * `narrowNode`（C13）：只在 messageId 已把范围限定到**单条消息**时启用。启用时
+ * 片段与附件节点身份参与匹配——同一条消息里同一文件的两个片段是两个节点，点击
+ * 较早一处后反查必须回到那一处，而不是「同消息的最后一个同路径节点」。 */
+function referenceMatches(
+  reference: ArtifactFileReference,
+  target: ArtifactJumpTarget,
+  narrowNode: boolean
+): boolean {
+  if (target.messageId !== undefined && target.messageId !== null) {
+    if (reference.messageId !== target.messageId) return false;
+  }
+  if (narrowNode) {
+    const fragment = target.fragment ?? "";
+    if (fragment !== "" && reference.fragment !== fragment) return false;
+    const artifactId = target.nodeIdentity?.artifactId ?? "";
+    if (artifactId !== "" && reference.artifactId !== artifactId) return false;
+    // 正文节点身份：片段缺省（链接本身没有锚点）时用节点序号消歧——只对正文节点
+    // 生效（附件节点用自己的 artifactId）。序号来自同一消息源，漂移时精确匹配落空、
+    // 由上层退化为同消息同文件的最后引用（不跨消息）。
+    if (
+      target.nodeIdentity?.kind === "body" &&
+      target.nodeIdentity.nodeIndex !== undefined &&
+      reference.via === "body" &&
+      reference.nodeIndex !== target.nodeIdentity.nodeIndex
+    ) {
+      return false;
+    }
+    // 点击侧记录的是正文节点时，精确匹配只认正文节点；同一文件的附件节点由
+    // 退化轮（不启用窄化）兜底，不在这里冒充「点中的那一处」。
+    if (target.nodeIdentity?.kind === "body" && reference.via !== "body") return false;
+  }
   if (target.fileKey !== null && reference.fileKey !== null) {
     return target.fileKey === reference.fileKey;
   }
   return target.path !== "" && reference.path !== null && reference.path === target.path;
+}
+
+/** 是否有「节点级」窄化条件（片段 / 附件节点 id / 正文节点序号）。 */
+function hasNodeNarrowing(target: ArtifactJumpTarget): boolean {
+  return (
+    (target.fragment ?? "") !== "" ||
+    (target.nodeIdentity?.artifactId ?? "") !== "" ||
+    (target.nodeIdentity?.kind === "body" && target.nodeIdentity.nodeIndex !== undefined)
+  );
+}
+
+/** 在给定引用表里从新到旧找第一个命中（可选启用节点窄化）。 */
+function lastMatchingReference(
+  references: readonly ArtifactFileReference[],
+  target: ArtifactJumpTarget,
+  narrowNode: boolean
+): FileReferenceHit | null {
+  for (let i = references.length - 1; i >= 0; i -= 1) {
+    const reference = references[i];
+    if (!referenceMatches(reference, target, narrowNode)) continue;
+    return {
+      messageId: reference.messageId,
+      via: reference.via,
+      artifactId: reference.artifactId,
+      path: reference.path,
+      nodeIndex: reference.nodeIndex,
+      fragment: reference.fragment,
+    };
+  }
+  return null;
 }
 
 /**
@@ -198,25 +489,31 @@ function referenceMatches(reference: ArtifactFileReference, target: ArtifactJump
  *
  * 返回 null 表示这一页没有可识别引用；调用方据此决定是否继续读取更早页——不是
  * “该文件从未被引用”的结论（见 `useArtifactJump` 的有界状态机）。
+ *
+ * C13：`target.messageId` 给出时只在这条消息内匹配——「打开未列入文件表的文档后
+ * 反查」必须回到点击的那条消息，而不是最近一次同路径引用。正文里尚未列入
+ * `/session-files` 的文档链接同样参与匹配（否则能打开的文件永远搜不到）。
+ *
+ * C13（片段）：`target.messageId` + `target.fragment` 同时给出时，先找该片段的
+ * 精确节点；该消息内确实没有这个片段（旧载荷/链接写法漂移）才退化为同消息同
+ * 文件的最后一个引用。退化只在单条消息内发生，绝不跨消息「找一个差不多的」。
  */
 export function findLastFileReference(
   page: readonly ProjectedMessage[],
   target: ArtifactJumpTarget,
-  entries: readonly SessionFileEntry[]
+  entries: readonly SessionFileEntry[],
+  projectPath?: string
 ): FileReferenceHit | null {
-  const references = collectReferences(page, entries);
-  for (let i = references.length - 1; i >= 0; i -= 1) {
-    const reference = references[i];
-    if (!referenceMatches(reference, target)) continue;
-    return {
-      messageId: reference.messageId,
-      via: reference.via,
-      artifactId: reference.artifactId,
-      path: reference.path,
-      nodeIndex: reference.nodeIndex,
-    };
-  }
-  return null;
+  const references = collectReferences(page, entries, projectPath, true);
+  const scopedToMessage =
+    target.messageId !== undefined && target.messageId !== null && target.messageId !== "";
+  const exact = lastMatchingReference(
+    references,
+    target,
+    scopedToMessage && hasNodeNarrowing(target)
+  );
+  if (exact !== null || !scopedToMessage || !hasNodeNarrowing(target)) return exact;
+  return lastMatchingReference(references, target, false);
 }
 
 /** 按引用找到既有条目下标：键优先、缺失键退化为路径；键不同不猜同文件。 */
@@ -276,9 +573,10 @@ function artifactNodes(messages: readonly ProjectedMessage[]): Map<string, Artif
  */
 export function buildArtifactFileView(
   entries: readonly SessionFileEntry[],
-  messages: readonly ProjectedMessage[]
+  messages: readonly ProjectedMessage[],
+  projectPath?: string
 ): ArtifactFileEntry[] {
-  const references = collectReferences(messages, entries);
+  const references = collectReferences(messages, entries, projectPath);
   const nodes = artifactNodes(messages);
   // 摘要规则与卡片同源：同回合、附件之前最近一条非空用户消息；不借上一回合。
   const contexts = buildArtifactMessageContexts(messages);

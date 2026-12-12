@@ -113,6 +113,91 @@ pub(crate) struct PriorityCommand {
     pub expected_execution_id: Option<String>,
     pub held_queue: Option<super::super::types::HeldQueueChoice>,
 }
+
+/// 插队停止前在**同一份新鲜视图**上核验过的官方队列身份（仅内部传递）。
+///
+/// 只记录 `queue.known`、官方队列完整 `inputId` 顺序与已校验处置；**不含**暂停状态
+/// （`paused`/`pauseReason` 在停止前后本来就可能变化，不能当作漂移）。停止端口最终
+/// 写帧前用它复核一次 `confirm_view`，发送前再用它复核一次停止后的新视图。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct PriorityQueueExpectation {
+    pub known: bool,
+    pub item_ids: Vec<String>,
+    pub held: Option<super::super::types::HeldQueueChoice>,
+}
+
+impl PriorityQueueExpectation {
+    /// 已知非空队列必须同时具备唯一的输入身份和可判定的处置模式。
+    pub(crate) fn requires_choice(view: &super::super::types::SessionView) -> Option<bool> {
+        // R04（C01）：丢条/重复 ID 的投影不是完整有序队列 → 处置不可判定。
+        // `decision_grade()` 已同时覆盖 `known` 与唯一非空 ID，故这里先用它，
+        // 再判空集与路由模式。
+        if !view.queue.decision_grade() {
+            return None;
+        }
+        if view.queue.items.is_empty() {
+            return Some(false);
+        }
+        match view.input_routing.as_ref()?.mode.as_str() {
+            "choice" => Some(true),
+            "startNow" | "enqueue" | "guide" => Some(false),
+            _ => None,
+        }
+    }
+
+    /// 本期待值是否要求「处置决定」（捕获时带了 held choice）。
+    /// 供把期望值降维成纯数据（跨 crate 注入面）时使用。
+    pub(crate) fn required_choice(&self) -> bool {
+        self.held.is_some()
+    }
+
+    pub(crate) fn capture(
+        view: &super::super::types::SessionView,
+        held: Option<super::super::types::HeldQueueChoice>,
+    ) -> Self {
+        Self {
+            known: view.queue.known,
+            item_ids: view
+                .queue
+                .items
+                .iter()
+                .map(|item| item.input_id.clone())
+                .collect(),
+            held,
+        }
+    }
+
+    /// 新视图是否仍保持同一官方队列身份与处置资格（不比较暂停状态）。
+    pub(crate) fn matches(&self, view: &super::super::types::SessionView) -> bool {
+        // 捕获时未知、或复核时未知都不是一致事实；不能把 unknown==unknown
+        // 当成可写 CAS 通过。此判断同时覆盖停止前与停止后的最终端口复核。
+        if !self.known || !view.queue.known || view.queue.known != self.known {
+            return false;
+        }
+        // R04（C01）：复核时投影丢条/ID 重复 → 这不是「同一份完整有序队列」，
+        // 即使条目数恰好相同也不得通过（同一份残缺投影自证一致是本轮要关的洞）。
+        if !view.queue.projection_consistent() {
+            return false;
+        }
+        let same_ids = view.queue.items.len() == self.item_ids.len()
+            && view
+                .queue
+                .items
+                .iter()
+                .map(|item| item.input_id.as_str())
+                .eq(self.item_ids.iter().map(String::as_str));
+        if !same_ids {
+            return false;
+        }
+        let Some(requires_choice) = Self::requires_choice(view) else {
+            return false;
+        };
+        match &self.held {
+            Some(choice) => requires_choice && choice.expected_queue_item_ids == self.item_ids,
+            None => !requires_choice,
+        }
+    }
+}
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum QueueOperationState {
@@ -175,11 +260,46 @@ pub(crate) struct PriorityRecovery {
     pub execution_id: String,
 }
 
-#[derive(Clone)]
+/// **C02：生产入队时对宿主当前权威投影的前序分类。**
+///
+/// 入队必须与队列项、版本、前序证据在同一条 SQLite 事务里提交；分类只使用
+/// 已证实的会话/宿主身份与代际，以及宿主投影里现成的执行/回合 ID
+/// （`sourceCommandId` / `foregroundExecutionId` / 终态 `inputId`），
+/// **不得**用空闲色、PID 或“看起来没事”推断。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum PredecessorEvidence {
+    /// 可证的实际前序回合（仍在运行或已有可对位终态）。
+    Actual(ExecutionObservation),
+    /// 可证没有前序（就绪、当前代际、显式空闲且无遗留终态）；目前仅测试构造。
+    #[cfg_attr(not(test), allow(dead_code))]
+    None,
+    /// 入队时没有权威视图，在领取时以新鲜视图裁决。
+    Deferred,
+    /// 归属不可信：必须持久阻塞，等待人工核对或后续强证据。
+    Unknown { reason: String },
+}
+
+impl PredecessorEvidence {
+    /// 写入 `zcode_send_queue.predecessor_evidence` 的稳定标记。
+    /// 旧账缺列（NULL）= 未知，绝不按成功解释。
+    pub(crate) fn marker(&self) -> String {
+        match self {
+            Self::Actual(observation) => format!("actual:{}", observation.input_id),
+            Self::None => "none".to_owned(),
+            Self::Deferred => "deferred".to_owned(),
+            Self::Unknown { reason } => format!("unknown:{reason}"),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub(crate) struct ExecutionObservation {
     pub input_id: String,
     pub execution_id: Option<String>,
     pub terminal: bool,
     pub revision: u64,
     pub generation: u64,
+    /// R03 第 7 修轮：终态结果必须穿过服务/store/DB；未终态观察为 None。
+    pub result_type: Option<String>,
 }

@@ -23,7 +23,7 @@ pub const ATTACHMENT_DIR_NAME: &str = ".tuvis-attachments";
 /// 消息标记（文件面板只认消息里显式标记的路径）。暂存文件在发布临界区
 /// hard_link 后即删；拒绝/失败/取消路径同样即刻清理。
 pub const STAGING_DIR_NAME: &str = ".staging";
-/// 单附件字节上限（20MB；端点同时显式 DefaultBodyLimit 硬兜底）
+/// 单附件字节上限（20 MiB；端点同时显式 DefaultBodyLimit 硬兜底）
 pub const MAX_ATTACHMENT_BYTES: usize = 20 * 1024 * 1024;
 /// git/info/exclude 里追加的排除行（尾斜杠 = 目录整体排除）
 pub const GIT_EXCLUDE_LINE: &str = ".tuvis-attachments/";
@@ -130,13 +130,24 @@ pub fn ensure_git_exclude(cwd: &Path, line: &str) {
                 return;
             }
         }
-        let mut content = std::fs::read_to_string(&exclude).unwrap_or_default();
-        if !content.is_empty() && !content.ends_with('\n') {
-            content.push('\n');
-        }
-        content.push_str(line);
-        content.push('\n');
-        if let Err(e) = std::fs::write(&exclude, content) {
+        use fs2::FileExt;
+        use std::io::{Read, Seek, SeekFrom, Write};
+        let result = (|| -> std::io::Result<()> {
+            let mut file = std::fs::OpenOptions::new()
+                .read(true)
+                .append(true)
+                .create(true)
+                .open(&exclude)?;
+            file.try_lock_exclusive()?;
+            file.seek(SeekFrom::Start(0))?;
+            let mut content = String::new();
+            file.read_to_string(&mut content)?;
+            if !content.lines().any(|existing| existing.trim() == line) {
+                file.write_all(format!("\n{line}\n").as_bytes())?;
+            }
+            Ok(())
+        })();
+        if let Err(e) = result {
             log::warn!("附件本地排除写入失败（不影响附件本身）: {e}");
         }
     }
@@ -1314,19 +1325,20 @@ fn write_attachment_unix(
     };
     let attachment_root = directory(&root, ATTACHMENT_DIR_NAME, true)?;
     let session_dir = directory(&attachment_root, session_id, true)?;
+    // 写入未完成前只允许暂存文件存在。发布使用同一套按目录句柄核验、独占改名的管线。
+    let directories = anchored::Directories::open(cwd, session_id)?;
+    directories.verify_opened(&root, &attachment_root, &session_dir)?;
+    let mut staged = directories.stage()?;
+    staged.file.write_all(bytes)?;
     let base = sanitize_file_name(raw_name);
     for n in 0..=u32::MAX {
         let filename = target_name(&base, n);
         #[cfg(test)]
         tests::before_create();
-        match open_at(
-            &session_dir,
-            &name(&filename)?,
-            libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL,
-            0o600,
-        ) {
-            Ok(mut file) => {
-                file.write_all(bytes)?;
+        directories.verify()?;
+        match staged.publish(&filename) {
+            Ok(()) => {
+                let file = &staged.file;
                 #[cfg(test)]
                 tests::after_attachment_write();
                 let path = attachment_dir(cwd, session_id).join(&filename);
@@ -1340,7 +1352,7 @@ fn write_attachment_unix(
                 if !same(&root, cwd)?
                     || !same(&attachment_root, &cwd.join(ATTACHMENT_DIR_NAME))?
                     || !same(&session_dir, &attachment_dir(cwd, session_id))?
-                    || !same(&file, &path)?
+                    || !same(file, &path)?
                 {
                     return Err(std::io::Error::other(
                         "attachment path changed during write",
@@ -1400,7 +1412,7 @@ fn write_attachment_unix(
                 if !same(&root, cwd)?
                     || !same(&attachment_root, &cwd.join(ATTACHMENT_DIR_NAME))?
                     || !same(&session_dir, &attachment_dir(cwd, session_id))?
-                    || !same(&file, &path)?
+                    || !same(file, &path)?
                 {
                     return Err(std::io::Error::other(
                         "attachment path changed during write",
@@ -1420,6 +1432,9 @@ fn write_attachment_unix(
 // 附件分散在各项目目录（.tuvis-attachments/<会话>/），桌面端要列出/清理就必须
 // 知道「哪些项目有附件」——索引文件 ~/.tuvis/attachments-index.json 在上传时
 // 追加一条（服务端写入，客户端零路径输入），是项目发现的唯一可信来源。
+
+// 所有索引写入共用锁，避免并发读改写互相覆盖。
+static INDEX_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 /// 索引条目（~/.tuvis/attachments-index.json 数组元素）
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
@@ -1445,6 +1460,11 @@ pub fn index_path(home: &Path) -> PathBuf {
 
 /// 读索引（文件缺失/损坏 → 空数组防御）
 pub fn read_index(home: &Path) -> Vec<AttachmentIndexEntry> {
+    let _guard = INDEX_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    read_index_unlocked(home)
+}
+
+fn read_index_unlocked(home: &Path) -> Vec<AttachmentIndexEntry> {
     let raw = std::fs::read_to_string(index_path(home)).unwrap_or_default();
     serde_json::from_str(&raw).unwrap_or_default()
 }
@@ -1452,7 +1472,8 @@ pub fn read_index(home: &Path) -> Vec<AttachmentIndexEntry> {
 /// 追加索引条目（IO）：目录不存在即建；写失败仅日志（索引是管理面数据源，
 /// 丢失只影响桌面列出，不影响附件本身）
 pub fn append_index_entry(home: &Path, entry: &AttachmentIndexEntry) {
-    let mut all = read_index(home);
+    let _guard = INDEX_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut all = read_index_unlocked(home);
     all.push(entry.clone());
     let file = index_path(home);
     if let Some(parent) = file.parent() {
@@ -1470,7 +1491,8 @@ pub fn append_index_entry(home: &Path, entry: &AttachmentIndexEntry) {
 
 /// 剔除某项目的全部索引条目（清理动作后调用，与磁盘删除配套）
 pub fn prune_index_for_project(home: &Path, project: &str) {
-    let all = read_index(home);
+    let _guard = INDEX_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let all = read_index_unlocked(home);
     let kept: Vec<_> = all
         .into_iter()
         .filter(|e| !e.project.eq_ignore_ascii_case(project))

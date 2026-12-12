@@ -9,7 +9,15 @@
 //   缺失条目按 spec §4.4 映射来源且绝不谎报 modified；外链不进本地池；排序按
 //   最近引用倒序、无引用条目保持后端相对顺序；不把 IPC 顺序写成 lastSeq。
 import { describe, expect, it } from "vitest";
-import { buildArtifactFileView, findLastFileReference } from "@/mobile/artifact-links";
+import {
+  artifactAddressInFrame,
+  artifactJumpTargetOf,
+  buildArtifactFileView,
+  findLastFileReference,
+  formatArtifactHref,
+  parseArtifactHref,
+  type ArtifactAddress,
+} from "@/mobile/artifact-links";
 import { capArtifactSummary } from "@/mobile/ProjectedArtifacts";
 import type { SessionFileEntry } from "@/mobile/api";
 import type { ProjectedArtifact, ProjectedMessage } from "@/mobile/codexIpcApi";
@@ -66,6 +74,7 @@ describe("findLastFileReference：单页逆序匹配", () => {
       artifactId: null,
       path: "/tmp/proj/notes.md",
       nodeIndex: 0,
+      fragment: null,
     });
   });
 
@@ -167,6 +176,7 @@ describe("findLastFileReference：单页逆序匹配", () => {
       artifactId: "doc-1",
       path: "../proj/abs.md",
       nodeIndex: 0,
+      fragment: null,
     });
   });
 
@@ -717,5 +727,131 @@ describe("buildArtifactFileView：排序与 lastSeq", () => {
     const view = buildArtifactFileView(entries, []);
     expect(view.map((e) => e.path)).toEqual(["/p/a.md", "/p/b.md", "/p/c.md"]);
     expect(view.every((e) => e.lastReference === null)).toBe(true);
+  });
+});
+
+// ==== C13 / T09：单一地址对象的节点身份、片段精确反查与目标帧 ====
+
+describe("C13 地址对象：节点身份与片段反查", () => {
+  const address: ArtifactAddress = {
+    sessionId: "sess-1",
+    agentType: "codex",
+    hostId: "host-1",
+    path: "/repo/docs/design.md",
+    fragment: "sec-2",
+    messageId: "m-42",
+    nodeIdentity: { kind: "artifact", artifactId: "art-1" },
+  };
+
+  it("format → parse 往返保留节点身份（附件节点与正文节点序号）", () => {
+    expect(parseArtifactHref(formatArtifactHref(address))).toEqual(address);
+    const bodyAddress: ArtifactAddress = {
+      ...address,
+      nodeIdentity: { kind: "body", nodeIndex: 2 },
+    };
+    expect(parseArtifactHref(formatArtifactHref(bodyAddress))).toEqual(bodyAddress);
+  });
+
+  it("未知 node_kind 视为脏数据丢弃节点身份，其余地址字段仍有效", () => {
+    const href = formatArtifactHref(address).replace("node_kind=artifact", "node_kind=guess");
+    const parsed = parseArtifactHref(href);
+    expect(parsed?.nodeIdentity).toBeUndefined();
+    expect(parsed?.path).toBe(address.path);
+    expect(parsed?.messageId).toBe("m-42");
+  });
+
+  it("artifactJumpTargetOf：完整地址 → 反查目标（含片段与节点身份）", () => {
+    expect(artifactJumpTargetOf(address, "fk-1")).toEqual({
+      fileKey: "fk-1",
+      path: "/repo/docs/design.md",
+      messageId: "m-42",
+      fragment: "sec-2",
+      nodeIdentity: { kind: "artifact", artifactId: "art-1" },
+    });
+  });
+
+  it("同消息同文件不同片段：目标片段命中较早的节点，而不是最后一个", () => {
+    const path = "/repo/docs/design.md";
+    const entries = [entry(path)];
+    const page = [msg("m-1", { text: `[一](${path}#one) 与 [二](${path}#two)` })];
+    // 点击第一处（#one）后反查：必须回到 nodeIndex 0，不能退化成最后一个 #two
+    const first = findLastFileReference(
+      page,
+      { fileKey: `key:${path}`, path, messageId: "m-1", fragment: "one" },
+      entries
+    );
+    expect(first?.nodeIndex).toBe(0);
+    // 命中同时带出片段，调用方据此把高亮落到点中的那一处
+    expect(first?.fragment).toBe("one");
+    expect(
+      findLastFileReference(
+        page,
+        { fileKey: `key:${path}`, path, messageId: "m-1", fragment: "two" },
+        entries
+      )?.nodeIndex
+    ).toBe(1);
+  });
+
+  it("目标片段在该消息内不存在：退化为同消息同路径的最后一个引用（不跨消息）", () => {
+    const path = "/repo/docs/design.md";
+    const entries = [entry(path)];
+    const page = [
+      msg("m-1", { text: `[一](${path}#one) 与 [二](${path}#two)` }),
+      msg("m-2", { text: `[三](${path}#three)` }),
+    ];
+    const hit = findLastFileReference(
+      page,
+      { fileKey: `key:${path}`, path, messageId: "m-1", fragment: "missing" },
+      entries
+    );
+    expect(hit?.messageId).toBe("m-1");
+    expect(hit?.nodeIndex).toBe(1);
+  });
+
+  it("没有 messageId 时片段不参与匹配（跨消息不猜，仍取最近引用）", () => {
+    const path = "/repo/docs/design.md";
+    const entries = [entry(path)];
+    const page = [
+      msg("m-1", { text: `[一](${path}#one)` }),
+      msg("m-2", { text: `[二](${path}#two)` }),
+    ];
+    expect(
+      findLastFileReference(page, { fileKey: null, path, fragment: "one" }, entries)?.messageId
+    ).toBe("m-2");
+  });
+
+  it("正文节点身份（无片段）：按节点序号锁定较早的一处", () => {
+    const path = "/repo/docs/design.md";
+    const entries = [entry(path)];
+    // 同一条消息里同一路径出现两次（无锚点）：只有节点序号能区分
+    const page = [msg("m-1", { text: `${path} 与 ${path}` })];
+    expect(
+      findLastFileReference(
+        page,
+        {
+          fileKey: `key:${path}`,
+          path,
+          messageId: "m-1",
+          nodeIdentity: { kind: "body", nodeIndex: 0 },
+        },
+        entries
+      )?.nodeIndex
+    ).toBe(0);
+    // 没有节点身份时仍是旧语义（最后一个同路径引用）
+    expect(
+      findLastFileReference(page, { fileKey: `key:${path}`, path, messageId: "m-1" }, entries)
+        ?.nodeIndex
+    ).toBe(1);
+  });
+
+  it("artifactAddressInFrame：缺 host 允许由 /file 补证，已证不同 host 判不同帧", () => {
+    const frame = { sessionId: "sess-1", agentType: "codex", hostId: "host-1" };
+    expect(
+      artifactAddressInFrame({ sessionId: "sess-1", agentType: "codex", path: "/p/a" }, frame)
+    ).toBe(true);
+    expect(artifactAddressInFrame({ ...address }, frame)).toBe(true);
+    expect(artifactAddressInFrame({ ...address, hostId: "host-2" }, frame)).toBe(false);
+    expect(artifactAddressInFrame({ ...address, sessionId: "sess-2" }, frame)).toBe(false);
+    expect(artifactAddressInFrame({ ...address, agentType: "claude" }, frame)).toBe(false);
   });
 });

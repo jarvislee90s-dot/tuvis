@@ -1,16 +1,51 @@
-import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
-import { Archive, Languages, Moon, Power, Sun, Volume2, VolumeX } from "lucide-react";
+import {
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useRef,
+  useState,
+  useSyncExternalStore,
+} from "react";
+import {
+  Archive,
+  ChevronDown,
+  ChevronRight,
+  ChevronUp,
+  Folder,
+  GripVertical,
+  Languages,
+  Moon,
+  PanelLeft,
+  Pin,
+  Plus,
+  Power,
+  Settings,
+  Sun,
+  Volume2,
+  VolumeX,
+} from "lucide-react";
 import CreateSessionSheet from "./CreateSessionSheet";
 import logoLight from "./assets/logo-light.png";
 import logoDark from "./assets/logo-dark.png";
-import { closeSession, connectEvents, fetchSessions, hideSession, type HostPayload } from "./api";
-import { currentAccent, getInitialTheme, toggleTheme, type Theme } from "./theme";
+import {
+  closeSession,
+  connectEvents,
+  fetchHost,
+  fetchSessions,
+  currentConfirmedHostId,
+  hideSession,
+  rememberConfirmedHostId,
+  type HostPayload,
+} from "./api";
+import { currentAccent, currentUiConfigRevision, subscribeUiConfig, toggleTheme } from "./theme";
 import { applyConnectLanguage, fetchConnectPayload, switchMobileLanguage } from "./language";
-import { getSoundEnabled, playCompletionChime, toggleSoundEnabled } from "./sound";
+import { playCompletionChime, toggleSoundEnabled } from "./sound";
+import { currentRemotePreferences, subscribeRemotePreferences } from "./remote-preferences";
 import i18n from "@/i18n";
 import type { UiLanguage } from "@/i18n/language-prefs";
 import {
   STATUS_COLOR_KIND,
+  STATUS_DOT_COLOR,
   STATUS_LABEL_KEYS,
   TOOL_BRAND_COLORS,
   TOOL_BRAND_COLORS_DARK,
@@ -21,11 +56,34 @@ import {
   filterEnabledTools,
   formatRelativeTime,
   formatTransition,
+  sessionIdentityKey,
   sortChipsByActivity,
-  sortSessions,
   windowGeneration,
   type ToolFilter,
 } from "./board-logic";
+import {
+  projectBoardView,
+  type BoardDensity,
+  type BoardSort,
+  type BoardViewMode,
+} from "./board-view";
+import {
+  boardHostFingerprint,
+  boardPreferencesStorageKey,
+  createDefaultBoardPreferences,
+  isSessionPinned,
+  isValidHostIdentity,
+  loadBoardPreferences,
+  loadBoardPreferencesFromAuthority,
+  moveProjectGroupRelativeTo,
+  moveProjectGroupTo,
+  saveBoardPreferenceOperationWithReceipt,
+  togglePinnedSession,
+  type BoardPreferenceOperation,
+  type BoardPreferenceSaveReceipt,
+  type BoardPreferences,
+} from "./board-preferences";
+import { currentPairingEpoch, isPairingEpochCurrent } from "./pairing-epoch";
 import { ToolIcon } from "@/components/common/ToolIcon";
 import {
   directionKey,
@@ -35,6 +93,11 @@ import {
 import type { AgentType, Session, SessionsResponse, TransitionEvent } from "@/types/session";
 
 const POLL_MS = 3000;
+/** F05 修复轮 1：/host 身份载荷的有限重试（一次失败不得让整次挂载永久点不开） */
+const HOST_FETCH_ATTEMPTS = 3;
+const HOST_RETRY_DELAY_MS = 1200;
+/** 单次 /host 应用层超时：挂起请求必须计入一次重试并让位给下一次（F05 修复轮 2） */
+const HOST_FETCH_TIMEOUT_MS = 5000;
 
 /** 状态徽标淡底彩字（参考稿 01，2026-10-05 改版）：三色语义与 STATUS_COLOR_KIND
  *  同源（红=等待操作 / 黄=运行·思考·压缩 / 绿=完成·空闲），裸圆点退役 */
@@ -54,6 +117,20 @@ const CLOCK_MS = 30_000;
 const BANNER_TTL_MS = 4000;
 /** 同屏横幅上限：突发跃迁（批量会话同时变化）时不淹没会话列表 */
 const MAX_BANNERS = 3;
+
+// ==== T03 看板视图控件（三种排序 × 两种密度）====
+// 可见标签沿用规格/ demo 的短标签；分组可达名说明这一组控件在控制什么。
+const BOARD_SORTS: readonly BoardSort[] = ["time", "project", "status"];
+const BOARD_DENSITIES: readonly BoardDensity[] = ["full", "compact"];
+const SORT_LABEL_KEYS: Record<BoardSort, string> = {
+  time: "mobile.board.sortTime",
+  project: "mobile.board.sortProject",
+  status: "mobile.board.sortStatus",
+};
+const DENSITY_LABEL_KEYS: Record<BoardDensity, string> = {
+  full: "mobile.board.densityFull",
+  compact: "mobile.board.densityCompact",
+};
 
 // ==== F2a/F2b（终审发现 C / 决策 4）：提醒三件套的静默门与同方向节流 ====
 // 节流/记账口径抽在 @/lib/notification-throttle（桌面 useNotification 与本组件
@@ -112,26 +189,24 @@ function transitionIdentity(ev: TransitionEvent): string | null {
   ]);
 }
 
-function boardSessionKey(
-  session: Pick<
-    Session,
-    "agentType" | "id" | "windowIdentity" | "windowCreation" | "windowCreationKey"
-  > & {
-    pid?: number;
-  }
-): string {
-  // pid 允许缺省：watcher 跃迁事件可能不带 pid（旧事件），此时键里按 null 参与，
-  // 与「该事件无法证明进程代际」的语义一致，绝不会退化成只按 SID 匹配。
-  return session.agentType === "opencode"
-    ? JSON.stringify([
-        session.agentType,
-        session.id,
-        session.pid ?? null,
-        session.windowIdentity ?? null,
-        windowGeneration(session) ?? null,
-      ])
-    : `${session.agentType}:${session.id}`;
+/** 偏好字段名：用于记住「/host 到达前用户已经改过哪些字段」，装载时只合并这些字段 */
+type PreferenceField = "sort" | "density" | "pinned" | "projectOrder";
+
+/** F08：/host 到达前的用户动作（仅内存日志，装载时按发生顺序重放到磁盘记录上）。
+ *  置顶/移组不能用「早动作后的整字段快照」覆盖磁盘——那会吞掉磁盘里其它置顶/组序；
+ *  排序/密度是单值字段，仍走 earlyPreferenceFieldsRef 的整字段覆盖。 */
+type EarlyPreferenceOp = Extract<BoardPreferenceOperation, { kind: "pin" | "moveProject" }>;
+
+/** 项目组拖拽会话：handle/pointerId 用于松手/取消时释放指针捕获 */
+interface ProjectDragSession {
+  path: string;
+  targetPath: string | null;
+  pointerId: number | null;
+  handle: HTMLElement | null;
 }
+
+/** 看板会话/归档的稳定键：与 board-logic / board-view 共用 `${agentType}:${id}` 口径 */
+const boardSessionKey = sessionIdentityKey;
 
 function applyPendingArchives(
   snapshot: SessionsResponse,
@@ -171,19 +246,39 @@ function settleConfirmedArchives(
 // 本组件只负责**何时响**：见 handleTransition 的转绿过滤 + 5 秒同色去重，
 // 口径照抄桌面 hooks/useNotification（currColor === "green" + lastNotified）。
 
+/** T06 修复：看板自身栏宽低于该值时收为紧凑页头（ab/abc 的窄甲栏同样适用）。
+ *  以栏宽而非视口宽度判定——桌面宽窗里的甲乙/甲乙丙同样可能只有 ~330px 甲栏。 */
+export const BOARD_COMPACT_HEADER_WIDTH_PX = 480;
+
 interface BoardProps {
   /** 首次成功拉到数据时回调（一次）：探测成功信号，App 由此把 paired null→true（已配对设备免重配） */
   onPaired: () => void;
-  /** 收到 403（设备失效）时回调：App 切回配对页 */
-  onUnpaired: () => void;
+  /** 收到 403（设备失效）时回调：App 切回配对页。F05 修复轮 1：携带发起请求时
+   *  捕获的 pairingEpoch；App 只接受当前代际的回调（B 配对后 A 的迟到 403 作废）。 */
+  onUnpaired: (epoch: number) => void;
+  /** F05：/host 载荷到达后上报主机指纹（`name|platform`）。App 用它把工作区与
+   *  远程偏好切到「origin + 已核实主机身份」的 scope；未上报前不得恢复旧状态 */
+  /** C04 / R05：`null` = 身份**未确认**（宿主缺 `hostId`）。
+   *  App 必须据此作废任何已确认的旧身份，而不是把它当成一台「新主机」。 */
+  onHostIdentity?: (fingerprint: string | null) => void;
   /** 卡片点击回调（M3 Task 8）：进入会话详情；缺省时卡片不可点（既有测试/用法不受影响） */
   onOpenSession?: (session: Session) => void;
+  /** 当前会话稳定身份（agentType:id）；只驱动选中呈现，不改变打开行为。 */
+  selectedSessionKey?: string | null;
   /** 历史入口点击回调（历史会话区 spec §7.1）：进入归档历史页 */
   onOpenHistory: () => void;
   /** T1 活状态流：看板数据每拍更新（SSE 快照/跃迁、降级 3s 轮询、30s 对账）时
    *  上报当前会话列表。App 据此把进入详情时定格的 selected 快照按会话身份对齐到
    *  活会话——停留详情页期间状态自动更新（红卡/总结横幅自动切换），不另起轮询 */
   onSessionsChanged?: (sessions: Session[]) => void;
+  /** R08：原创建请求是否仍在跟踪。App 持有该生命周期，Sheet 关闭只隐藏。 */
+  createRequestActive?: boolean;
+  onCreateRequestActiveChange?: (active: boolean) => void;
+  /** C11：看板齿轮菜单 → 打开远程设置（App 持页面层）。 */
+  onOpenSettings?: (returnFocus?: HTMLElement | null) => void;
+  settingsTriggerRef?: React.RefObject<HTMLButtonElement | null>;
+  /** C11：看板齿轮菜单 → 打开既有工作区布局控件（仅看板时仍可切回其他组合）。 */
+  onOpenLayout?: () => void;
 }
 
 // 移动看板：主通道为 SSE（快照首帧 + 跃迁增量），断流 2 次降级为 3s 轮询。
@@ -195,11 +290,22 @@ export default function Board({
   onPaired,
   onUnpaired,
   onOpenSession,
+  selectedSessionKey = null,
   onOpenHistory,
   onSessionsChanged,
+  onHostIdentity,
+  createRequestActive,
+  onCreateRequestActiveChange,
+  onOpenSettings,
+  settingsTriggerRef,
+  onOpenLayout,
 }: BoardProps) {
   const [data, setData] = useState<SessionsResponse | null>(null);
   const [loadError, setLoadError] = useState(false);
+  /** **C06 / R09**：偏好**尚未保存**（存储不可用 / 配额满 / 外机槽位）。
+   *  粘性：后续某次成功**不**清除它——早前那次失败的操作已不在磁盘上，
+   *  清除提示等于「显示已保存而刷新丢失」。只在本机身份重置/重挂载时清。 */
+  const [prefsSaveError, setPrefsSaveError] = useState(false);
   // SSE 已降级（连续 2 次失败）：单向闩——置位后由轮询 effect 接管数据拉取；
   // 不做「轮询期间试回 SSE」（YAGNI，M3 不要求；服务端恢复后刷新页面即重连）
   const [degraded, setDegraded] = useState(false);
@@ -209,6 +315,53 @@ export default function Board({
   // 失败口径（与轮询不同）：拉取失败 / 403 一律静默降级为不显示——设备有效性只以
   // 会话拉取的 403 为准，品牌行只是展示层，不参与配对状态机
   const [host, setHost] = useState<HostPayload["host"] | null>(null);
+  /** F05 修复轮 1：/host 重试耗尽（或载荷非法）→ 显示可见原因与显式重试入口 */
+  const [hostFailed, setHostFailed] = useState(false);
+  /** 显式重试计数：递增触发 /host effect 重跑（有限自动重试后仍失败时可用） */
+  const [hostRetryNonce, setHostRetryNonce] = useState(0);
+  /** F05：主机身份上报回调放 ref——/host effect 只随挂载跑一次，父层若传入
+   *  非稳定引用也不得触发重复拉取。 */
+  const onHostIdentityRef = useRef(onHostIdentity);
+  useEffect(() => {
+    onHostIdentityRef.current = onHostIdentity;
+  }, [onHostIdentity]);
+  // T06 修复：看板栏宽 → 紧凑页头。ResizeObserver 量自身栏宽（不是视口）：
+  // 甲乙/甲乙丙里甲栏可能只有 300~350px；jsdom / 无布局环境回退 innerWidth。
+  const boardRootRef = useRef<HTMLDivElement>(null);
+  const [compactHeader, setCompactHeader] = useState(false);
+  /** C11：看板齿轮是设置直达键；焦点归位仍回这个按钮。 */
+  const settingsMenuTriggerRef = useRef<HTMLButtonElement>(null);
+  const applyBoardWidth = useCallback((width: number) => {
+    if (!Number.isFinite(width) || width <= 0) return;
+    setCompactHeader(width < BOARD_COMPACT_HEADER_WIDTH_PX);
+  }, []);
+  useEffect(() => {
+    const el = boardRootRef.current;
+    const read = () => {
+      const width =
+        el !== null && el.clientWidth > 0
+          ? el.clientWidth
+          : typeof window === "undefined"
+            ? 0
+            : window.innerWidth;
+      applyBoardWidth(width);
+    };
+    read();
+    const Observer = typeof ResizeObserver !== "undefined" ? ResizeObserver : null;
+    const observer =
+      Observer !== null && el !== null
+        ? new Observer((entries) => {
+            const width = entries[0]?.contentRect.width;
+            if (width !== undefined) applyBoardWidth(width);
+          })
+        : null;
+    if (el !== null) observer?.observe(el);
+    window.addEventListener("resize", read);
+    return () => {
+      observer?.disconnect();
+      window.removeEventListener("resize", read);
+    };
+  }, [applyBoardWidth]);
   // P8d 受管工具名单：与 host 同源一次拉取（enabledTools 来自后端 dao::agent_tool）。
   // null = host 未到（竞态窗口）：chips 只显示「全部」，不猜全量八工具
   const [enabledTools, setEnabledTools] = useState<Set<string> | null>(null);
@@ -216,6 +369,51 @@ export default function Board({
   // PATH 探测）。null = host 未到（与 enabledTools 同竞态口径，不猜）
   const [installedTools, setInstalledTools] = useState<Set<string> | null>(null);
   const [filter, setFilter] = useState<ToolFilter>("all");
+  // T04 看板个人偏好：排序 / 密度 / 置顶记录 / 项目手动组序收在一条版本化记录里。
+  // 初始为内存默认值（时间 + 完整卡片）；/host 载荷到达后装载当前主机的独立槽位。
+  // persistFingerprintRef = null 表示本会话暂不落盘（主机未知或存储不可用），此时
+  // 用户动作仍即时生效、刷新后丢弃；/host 到达前用户改过的字段会在装载时合并保留。
+  const [preferences, setPreferences] = useState<BoardPreferences>(() =>
+    createDefaultBoardPreferences()
+  );
+  const preferencesRef = useRef(preferences);
+  /** 已确认主机的读身份；首开存储失败时也保留，供 focus/pageshow 重试。 */
+  const preferenceFingerprintRef = useRef<string | null>(null);
+  const persistFingerprintRef = useRef<string | null>(null);
+  /** 权威视图 token：只有 `(height, clock)` 不低于当前值时才覆盖本页显示。 */
+  const viewTokenRef = useRef<{ height: number; clock: number } | null>(null);
+  /** 在途保存数：>0 时推迟 storage/focus 等刷新，归零后合并执行一次。 */
+  const pendingSaveCountRef = useRef(0);
+  const refreshDeferredRef = useRef(false);
+  /** 本页最近一次用户动作序号：只有最新动作的保存回执才允许覆盖乐观态。 */
+  const localPreferenceSeqRef = useRef(0);
+  const latestReceiptRef = useRef<{
+    seq: number;
+    fingerprint: string;
+    receipt: BoardPreferenceSaveReceipt;
+  } | null>(null);
+  /** 任一保存真实失败后，保留本页乐观态，不再用缺少该动作的权威视图覆盖。 */
+  /** 保存失败的本地动作：权威视图应用后按序重放，只保留失败动作的乐观影响。 */
+  const failedOperationsRef = useRef<{ seq: number; operation: BoardPreferenceOperation }[]>([]);
+  /** 主机代际：旧主机未完成保存的 finally 不得改动新主机的在途计数/刷新。 */
+  const saveGenerationRef = useRef(0);
+  /** 跨页刷新入口（由 effect 注入；保存归零时唤醒）。 */
+  const requestRefreshRef = useRef<() => void>(() => undefined);
+  /** /host 是否已处理完成（含异常载荷）；false 期间的用户动作记入 early 集合 */
+  const hostLoadedRef = useRef(false);
+  /** /host 到达前用户已修改的偏好字段（排序/密度装载时只覆盖这些字段，其余吃磁盘记录） */
+  const earlyPreferenceFieldsRef = useRef<Set<PreferenceField>>(new Set());
+  /** F08：/host 到达前的置顶/移组动作日志（按发生顺序；仅内存、不落盘）。
+   *  装载时以磁盘记录为底逐条重放——整字段快照会覆盖磁盘里其它置顶与组序。 */
+  const earlyOpsRef = useRef<EarlyPreferenceOp[]>([]);
+  // 项目组拖拽态（指针位置判定目标组；拖拽只改本地组序，不触碰会话数据）
+  const [projectDrag, setProjectDrag] = useState<{
+    path: string;
+    targetPath: string | null;
+  } | null>(null);
+  const projectDragRef = useRef<ProjectDragSession | null>(null);
+  // 项目组折叠：本地视图状态（不入库、不影响数据与筛选）。key = 归一化完整目录。
+  const [collapsedProjects, setCollapsedProjects] = useState<ReadonlySet<string>>(() => new Set());
   // P8e 多行折叠：chips 内容超一行时折叠为一行 + 展开/收起按钮（无溢出无按钮）。
   // chipsExpanded 跨溢出周期保留（Minor ③ 行为与注释对齐）：溢出消失时按钮隐藏但展开态
   // 不回写——内容本就放得下，保持展开无副作用；下次溢出时沿用用户上次的选择
@@ -224,12 +422,16 @@ export default function Board({
   // 相对时长的基准时钟：数据变化时刷新 + CLOCK_MS 定时走动（react-hooks/purity
   // 禁止渲染期直接调 Date.now）
   const [now, setNow] = useState(() => Date.now());
-  // P8f 日/夜双皮肤：初值取 getInitialTheme（localStorage > 系统偏好 > 默认 dark），
-  // 与 mobile.html 防闪白脚本、main.tsx applyInitialTheme 三处同源同优先级。
-  // 真实 DOM 类由 toggleTheme 直接切（非渲染派生），本 state 仅驱动按钮图标/可达名
-  const [theme, setTheme] = useState<Theme>(() => getInitialTheme());
-  // 提示音总开关（2026-09-19）：初值从 localStorage 读；只控提示音，不影响横幅/振动
-  const [soundOn, setSoundOn] = useState<boolean>(() => getSoundEnabled());
+  // P8f 日/夜双皮肤 + 提示音总开关（T07）：读同一份按主机隔离的本地偏好记录，
+  // 与远程设置页双向同值；真实 DOM 类仍由 toggleTheme 直接切（非渲染派生），
+  // 订阅快照只驱动按钮图标/可达名，因此设置页改动返回看板后立即反映。
+  const remotePreferences = useSyncExternalStore(
+    subscribeRemotePreferences,
+    currentRemotePreferences,
+    currentRemotePreferences
+  );
+  const theme = remotePreferences.theme;
+  const soundOn = remotePreferences.sound;
   // 界面语言（三终端语言自适应 M4，U6 二值）：真值源 = i18n 生效语言（启动检测 /
   // 连接时重评估 / 手动切换同一出处），languageChanged 订阅把外部变化（连接时跟随
   // 桌面）同步进按钮；点击经 switchMobileLanguage 立即生效 + 钉住手动 + 桌面按设备
@@ -248,9 +450,18 @@ export default function Board({
     setLang(next);
     void switchMobileLanguage(next);
   };
-  // 新建会话面板开关（Phase C C11）：开 = 全屏浮层 CreateSessionSheet（条件渲染，
-  // 挂载即拉目录候选，关闭即卸载停轮询——无常驻成本）
+  // 新建面板尚未受理时关闭即卸载；原请求开始跟踪后由 App 的 active 状态保留挂载，
+  // 关闭 Sheet 只隐藏，重开继续同一 requestId。
   const [createOpen, setCreateOpen] = useState(false);
+  const [localCreateActive, setLocalCreateActive] = useState(false);
+  const createActive = createRequestActive ?? localCreateActive;
+  const setCreateActive = useCallback(
+    (active: boolean) => {
+      setLocalCreateActive(active);
+      onCreateRequestActiveChange?.(active);
+    },
+    [onCreateRequestActiveChange]
+  );
   // 上次实际响铃记录：同会话 5 秒内重复翻转到绿色只响一次（防状态抖动连响）。
   // 口径照抄桌面 useNotification 的 lastNotified——消费者侧 UI 层防抖兜底，
   // 与 SessionWatcher 层的跃迁去重（铁律 4）不冲突：那层去的是「状态边沿」，
@@ -274,6 +485,13 @@ export default function Board({
   // 归档操作前启动的 REST 请求必须失效；每次接受新数据也推进 revision，拒绝较早快照压过 SSE。
   const responseGenerationRef = useRef(0);
   const dataRevisionRef = useRef(0);
+  /** C04：身份未对齐的最近一份快照/REST 载荷；/host 确认同主后消费，否则丢弃。 */
+  const pendingHostSourceRef = useRef<"rest" | "sse">("rest");
+  const pendingHostDataRef = useRef<SessionsResponse | null>(null);
+  const hostConflictRef = useRef(false);
+  const hostConflictRevisionRef = useRef(0);
+  /** C04：看到未对齐载荷时立即触发 /host 复核（不必等 30s 轮询）。 */
+  const hostRecheckRef = useRef<(() => void) | null>(null);
   const fullSnapshotVersionRef = useRef<number | null>(null);
   const streamFloorRef = useRef<number | null>(null);
   const appliedVersionRef = useRef<number | null>(null);
@@ -309,12 +527,354 @@ export default function Board({
   // 否则旧定时器会提前清掉新横幅
   const bannerTimers = useRef(new Map<string, ReturnType<typeof setTimeout>>());
 
+  const pairingInvalidatedRef = useRef(false);
+  const syncInitialEventEpochRef = useRef<() => void>(() => {});
   /** 首个成功快照/首拍：探测信号只发一次（SSE 快照与降级轮询两路共用，防语义分叉） */
   const notifyPairedOnce = useCallback(() => {
     if (aliveRef.current) return;
     aliveRef.current = true;
     onPaired(); // 首拍成功（首拍 = 探测）：通知 App 配对仍有效，只发一次
+    syncInitialEventEpochRef.current();
   }, [onPaired]);
+
+  /** 与协议一致的「可变目标」：同一目标后写者覆盖先写者。 */
+  const preferenceTarget = useCallback((operation: BoardPreferenceOperation): string => {
+    switch (operation.kind) {
+      case "view":
+        return `view:${operation.field}`;
+      case "pin":
+        return `pin:${operation.key}`;
+      case "moveProject":
+        return "projectOrder";
+    }
+  }, []);
+
+  /** 单条操作应用（用于把保存失败的本地动作重放到权威视图上）。 */
+  const applyOperationToPreferences = useCallback(
+    (current: BoardPreferences, operation: BoardPreferenceOperation): BoardPreferences => {
+      switch (operation.kind) {
+        case "view":
+          return { ...current, view: { ...current.view, [operation.field]: operation.value } };
+        case "pin": {
+          const pinned = { ...current.pinned };
+          if (operation.pinned) pinned[operation.key] = operation.at;
+          else delete pinned[operation.key];
+          return { ...current, pinned };
+        }
+        case "moveProject":
+          return {
+            ...current,
+            projectOrder: moveProjectGroupRelativeTo(
+              current.projectOrder,
+              operation.visibleProjectPaths,
+              operation.movedPath,
+              operation.targetPath,
+              operation.before
+            ),
+          };
+      }
+    },
+    []
+  );
+
+  /**
+   * 应用权威视图：token 单调。`height=0` 的盲提交回执只表示已落盘，
+   * 不携带可验证的完成前缀——保留本页乐观态，不应用低 token。
+   * 保存失败的动作不冻结后续权威同步：应用权威视图后按原顺序重放这些动作。
+   */
+  const applyAuthoritativePreferences = useCallback(
+    (
+      fingerprint: string,
+      preferences: BoardPreferences,
+      height?: number,
+      clock?: number,
+      options: { allowZeroHeight?: boolean } = {}
+    ) => {
+      if (persistFingerprintRef.current !== fingerprint || hostConflictRef.current) return;
+      let merged = preferences;
+      for (const entry of failedOperationsRef.current) {
+        merged = applyOperationToPreferences(merged, entry.operation);
+      }
+      if (height !== undefined && clock !== undefined) {
+        // height=0 仅可信只读预览可显示；非权威保存回执/低 token 不覆盖乐观态。
+        if (height <= 0 && !options.allowZeroHeight) return;
+        const current = viewTokenRef.current;
+        if (
+          current !== null &&
+          (height < current.height || (height === current.height && clock < current.clock))
+        ) {
+          return;
+        }
+        viewTokenRef.current = { height, clock };
+      }
+      // 兼容读（无 token）与权威读共用同一「保留失败动作」的显示路径。
+      preferencesRef.current = merged;
+      setPreferences(merged);
+    },
+    [applyOperationToPreferences]
+  );
+
+  /**
+   * 保存一个操作（回执入口）。
+   *
+   * - 失败（null）：只置 `prefsSaveError`，保留本页乐观态；
+   * - 成功：登记最新回执；所有在途保存归零且这是最后一次用户动作时，
+   *   才按 token 单调应用权威合并结果（避免慢回执覆盖后续乐观动作）；
+   * - 盲提交回执 height=0：保留乐观态、不推进 token（见上方注释）。
+   */
+  const trackPreferenceSave = useCallback(
+    (fingerprint: string, operation: BoardPreferenceOperation) => {
+      const generation = saveGenerationRef.current;
+      const seq = (localPreferenceSeqRef.current += 1);
+      pendingSaveCountRef.current += 1;
+      void saveBoardPreferenceOperationWithReceipt(fingerprint, operation)
+        .then((saved) => {
+          if (
+            generation !== saveGenerationRef.current ||
+            persistFingerprintRef.current !== fingerprint
+          ) {
+            return;
+          }
+          if (saved === null) {
+            failedOperationsRef.current.push({ seq, operation });
+            setPrefsSaveError(true);
+            return;
+          }
+          if (latestReceiptRef.current === null || seq > latestReceiptRef.current.seq) {
+            latestReceiptRef.current = { seq, fingerprint, receipt: saved };
+          }
+          // 更晚的成功动作覆盖同目标的更早失败乐观态。
+          const target = preferenceTarget(operation);
+          failedOperationsRef.current = failedOperationsRef.current.filter(
+            (entry) => entry.seq > seq || preferenceTarget(entry.operation) !== target
+          );
+        })
+        .catch(() => {
+          if (
+            generation === saveGenerationRef.current &&
+            persistFingerprintRef.current === fingerprint
+          ) {
+            failedOperationsRef.current.push({ seq, operation });
+            setPrefsSaveError(true);
+          }
+        })
+        .finally(() => {
+          if (generation !== saveGenerationRef.current) return;
+          pendingSaveCountRef.current = Math.max(0, pendingSaveCountRef.current - 1);
+          if (pendingSaveCountRef.current > 0) return;
+          const latest = latestReceiptRef.current;
+          if (latest !== null && latest.fingerprint === fingerprint) {
+            applyAuthoritativePreferences(
+              fingerprint,
+              latest.receipt.preferences,
+              latest.receipt.height,
+              latest.receipt.clock
+            );
+          }
+          if (refreshDeferredRef.current) {
+            refreshDeferredRef.current = false;
+            requestRefreshRef.current();
+          }
+        });
+    },
+    [applyAuthoritativePreferences, preferenceTarget]
+  );
+
+  /** 偏好唯一写点（T04）：只由用户动作调用；先更新内存态，再在主机指纹已确认时
+   *  异步提交。渲染/投影本身不调用本函数——仅渲染不产生写盘。
+   *  field 用于记录 /host 到达前的早动作：装载磁盘记录时只覆盖这些字段，
+   *  避免 host 晚到把用户刚切好的排序/密度/置顶吞掉。
+   *  earlyOps（F08）：/host 到达前的置顶/移组动作，按发生顺序入内存日志，
+   *  装载时在磁盘记录上逐条重放（整字段快照会吞掉磁盘里的其它置顶/组序）。 */
+  const commitPreferences = useCallback(
+    (
+      fields: readonly PreferenceField[],
+      updater: (prev: BoardPreferences) => BoardPreferences,
+      earlyOps?: readonly EarlyPreferenceOp[],
+      operations?: readonly BoardPreferenceOperation[]
+    ) => {
+      // 已确认主机发生冲突时，冻结期间的动作不可在复核后补写。
+      // 首次确认前仍保留早期动作，供初始主机加载时重放。
+      if (hostLoadedRef.current && hostConflictRef.current) return;
+      const next = updater(preferencesRef.current);
+      if (next === preferencesRef.current) return;
+      preferencesRef.current = next;
+      setPreferences(next);
+      if (!hostLoadedRef.current) {
+        for (const field of fields) earlyPreferenceFieldsRef.current.add(field);
+        if (earlyOps && earlyOps.length > 0) earlyOpsRef.current.push(...earlyOps);
+      }
+      const fingerprint = persistFingerprintRef.current;
+      if (fingerprint !== null && operations !== undefined) {
+        for (const operation of operations) {
+          // C06：失败提示绑定保存发起时的 host 指纹——A 的迟到失败不得画到 B。
+          trackPreferenceSave(fingerprint, operation);
+        }
+      }
+    },
+    [trackPreferenceSave]
+  );
+
+  /**
+   * **T08 跨页偏好刷新**：IDB 是权威，本页只按 token 单调应用权威视图。
+   *
+   * 事件（storage / visibilitychange / focus / pageshow）只作唤醒；在途保存
+   * （`pendingSaveCount > 0`）期间推迟刷新，归零后合并执行一次。权威读失败或
+   * `canPersist=false` 时保留上次可信视图，不用默认值覆盖。
+   */
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    let alive = true;
+    let scheduled = false;
+    const refresh = async () => {
+      for (let attempt = 0; attempt < 3; attempt += 1) {
+        if (pendingSaveCountRef.current > 0) {
+          refreshDeferredRef.current = true;
+          return;
+        }
+        const fingerprint = preferenceFingerprintRef.current;
+        if (fingerprint === null || hostConflictRef.current) return;
+        const generationAtRead = saveGenerationRef.current;
+        const seqAtRead = localPreferenceSeqRef.current;
+        const loaded =
+          (await loadBoardPreferencesFromAuthority(fingerprint)) ??
+          loadBoardPreferences(fingerprint);
+        if (
+          !alive ||
+          saveGenerationRef.current !== generationAtRead ||
+          preferenceFingerprintRef.current !== fingerprint ||
+          hostConflictRef.current
+        ) {
+          return;
+        }
+        // 读发起后用户又改了偏好/有保存在途：本次结果已过期，重读而不是覆盖乐观态。
+        if (pendingSaveCountRef.current > 0) {
+          refreshDeferredRef.current = true;
+          return;
+        }
+        if (localPreferenceSeqRef.current !== seqAtRead) continue;
+        if (!loaded.canPersist) return; // 保留上次可信视图与读身份，下个事件继续重试
+        // 首开失败只暂时关闭写门；权威读恢复后在同一已确认主机上重新启用发布。
+        persistFingerprintRef.current = fingerprint;
+        if (loaded.height !== undefined && loaded.clock !== undefined) {
+          applyAuthoritativePreferences(
+            fingerprint,
+            loaded.preferences,
+            loaded.height,
+            loaded.clock,
+            { allowZeroHeight: true }
+          );
+        } else if (viewTokenRef.current === null) {
+          // 旧 localStorage 兼容读（无 token）：与权威读共用失败动作重放路径。
+          applyAuthoritativePreferences(fingerprint, loaded.preferences);
+        }
+        return;
+      }
+      refreshDeferredRef.current = true;
+    };
+    const schedule = () => {
+      if (scheduled) {
+        refreshDeferredRef.current = true;
+        return;
+      }
+      scheduled = true;
+      setTimeout(() => {
+        scheduled = false;
+        void refresh();
+      }, 0);
+    };
+    requestRefreshRef.current = schedule;
+    const onStorage = (event: StorageEvent) => {
+      const prefix = boardPreferencesStorageKey(preferenceFingerprintRef.current ?? "__no-host__");
+      if (event.key === null || event.key.startsWith(prefix)) schedule();
+    };
+    const onVisibility = () => {
+      if (document.visibilityState !== "hidden") schedule();
+    };
+    const onFocus = () => schedule();
+    const onPageShow = () => schedule();
+    window.addEventListener("storage", onStorage);
+    window.addEventListener("focus", onFocus);
+    window.addEventListener("pageshow", onPageShow);
+    document.addEventListener("visibilitychange", onVisibility);
+    return () => {
+      alive = false;
+      requestRefreshRef.current = () => undefined;
+      window.removeEventListener("storage", onStorage);
+      window.removeEventListener("focus", onFocus);
+      window.removeEventListener("pageshow", onPageShow);
+      document.removeEventListener("visibilitychange", onVisibility);
+    };
+  }, [applyAuthoritativePreferences]);
+
+  /**
+   * C04 / R05：快照/REST 载荷的可信主机身份门（消费前与 `/host` 确认对齐）。
+   * - 载荷带非空 hostId：必须与已确认 hostId 相等才消费；不等或尚未确认 → 暂存
+   *   最近一份并立即触发 `/host` 复核，绝不先把未对齐数据画成当前主机视图。
+   * - 缺失、空值或空字符串：身份不可确认，不暂存也不消费。
+   */
+  const acceptHostPayload = useCallback(
+    (payload: SessionsResponse, source: "rest" | "sse" = "rest"): boolean => {
+      const hostId = payload.hostId;
+      // C04：进入冲突/待复核时冻结持久写入——旧确认主机的 persistFingerprint 不能
+      // 继续把用户在重确认窗口里的偏好动作写进旧槽位。动作本身仍进 early 缓冲，
+      // 待 /host 同机确认后重放；换机则丢弃（绝不把 A 的卡片动作转给 B）。
+      const freezePersistence = () => {
+        hostConflictRef.current = true;
+        persistFingerprintRef.current = null;
+      };
+      if (typeof hostId !== "string" || hostId.trim() === "") {
+        freezePersistence();
+        hostConflictRevisionRef.current += 1;
+        hostRecheckRef.current?.();
+        return false;
+      }
+      const confirmed = currentConfirmedHostId();
+      if (hostLoadedRef.current && confirmed !== "" && hostId === confirmed) return true;
+      freezePersistence();
+      hostConflictRevisionRef.current += 1;
+      const previous = pendingHostDataRef.current;
+      if (
+        previous?.hostId === hostId &&
+        previous?.bootId === payload.bootId &&
+        previous?.version !== undefined &&
+        payload.version !== undefined &&
+        previous.version > payload.version
+      )
+        return false;
+      pendingHostSourceRef.current = source;
+      pendingHostDataRef.current = payload;
+      hostRecheckRef.current?.();
+      return false;
+    },
+    []
+  );
+
+  const resetSnapshotState = useCallback(() => {
+    pendingArchivesRef.current.clear();
+    activeArchiveTokensRef.current.clear();
+    fullSnapshotVersionRef.current = null;
+    streamFloorRef.current = null;
+    appliedVersionRef.current = null;
+    pendingTransitionsRef.current.clear();
+    consumedTransitionsRef.current.clear();
+    targetVersionRef.current.clear();
+    saturatedVersionRef.current = null;
+    lastChimed.current.clear();
+    lastFlapNotified.current.clear();
+    for (const timer of bannerTimers.current.values()) clearTimeout(timer);
+    bannerTimers.current.clear();
+    setBanners([]);
+  }, []);
+  const resetSnapshotHost = useCallback(() => {
+    resetSnapshotState();
+    retiredBootsRef.current.clear();
+    snapshotBootRef.current = null;
+    remoteDataRef.current = null;
+    responseGenerationRef.current += 1;
+    inFlightRef.current?.abort();
+    inFlightRef.current = null;
+  }, [resetSnapshotState]);
 
   const commitData = useCallback(
     (
@@ -342,20 +902,7 @@ export default function Board({
           inFlightRef.current = null;
           responseGenerationRef.current += 1;
         }
-        pendingArchivesRef.current.clear();
-        activeArchiveTokensRef.current.clear();
-        fullSnapshotVersionRef.current = null;
-        streamFloorRef.current = null;
-        appliedVersionRef.current = null;
-        pendingTransitionsRef.current.clear();
-        consumedTransitionsRef.current.clear();
-        targetVersionRef.current.clear();
-        saturatedVersionRef.current = null;
-        lastChimed.current.clear();
-        lastFlapNotified.current.clear();
-        for (const timer of bannerTimers.current.values()) clearTimeout(timer);
-        bannerTimers.current.clear();
-        setBanners([]);
+        resetSnapshotState();
       }
       const version =
         Number.isSafeInteger(snapshot.version) && (snapshot.version ?? -1) >= 0
@@ -369,6 +916,7 @@ export default function Board({
       ) {
         return false;
       }
+      if (full && source === "sse") streamFloorRef.current = version;
       if (full && version !== null) {
         fullSnapshotVersionRef.current = version;
         appliedVersionRef.current = Math.max(appliedVersionRef.current ?? version, version);
@@ -395,19 +943,18 @@ export default function Board({
       if (clearError) setLoadError(false);
       return true;
     },
-    []
+    [resetSnapshotState]
   );
 
   /** SSE 首帧快照（也是断线重连后的基线校正）：全量替换看板数据 */
   const handleSnapshot = useCallback(
     (s: SessionsResponse) => {
+      // C04：身份未对齐的快照先暂存，等 /host 确认后再决定消费或丢弃。
+      if (!acceptHostPayload(s, "sse")) return;
       notifyPairedOnce();
-      if (commitData(s, true, true, false, "sse")) {
-        streamFloorRef.current =
-          Number.isSafeInteger(s.version) && (s.version ?? -1) >= 0 ? s.version! : null;
-      }
+      commitData(s, true, true, false, "sse");
     },
-    [commitData, notifyPairedOnce]
+    [acceptHostPayload, commitData, notifyPairedOnce]
   );
 
   /** 跃迁横幅入列（提醒三件套之一：横幅）。
@@ -531,6 +1078,18 @@ export default function Board({
 
   const handleTransition = useCallback(
     (ev: TransitionEvent) => {
+      // C04：跃迁同样必须来自已确认主机；未对齐的边沿丢弃并立即触发 /host 复核。
+      if (
+        typeof ev.hostId !== "string" ||
+        ev.hostId.trim() === "" ||
+        ev.hostId !== currentConfirmedHostId()
+      ) {
+        hostConflictRef.current = true;
+        hostConflictRevisionRef.current += 1;
+        hostRecheckRef.current?.();
+        return;
+      }
+      if (hostConflictRef.current) return;
       if (!Object.prototype.hasOwnProperty.call(STATUS_COLOR_KIND, ev.to)) return;
       if (ev.bootId && snapshotBootRef.current && ev.bootId !== snapshotBootRef.current) return;
       const version =
@@ -560,6 +1119,7 @@ export default function Board({
         id: ev.sessionId,
         agentType: ev.agentType,
         windowIdentity: undefined,
+        dshInstanceId: ev.dshInstanceId,
         windowCreation: ev.windowCreation,
         windowCreationKey: ev.windowCreationKey,
         pid: ev.pid,
@@ -619,6 +1179,7 @@ export default function Board({
           (session) =>
             session.agentType === ev.agentType &&
             session.id === ev.sessionId &&
+            (ev.agentType !== "dsh" || ev.dshInstanceId === session.dshInstanceId) &&
             (ev.agentType !== "opencode" ||
               (ev.pid !== undefined &&
                 session.pid === ev.pid &&
@@ -629,6 +1190,7 @@ export default function Board({
           (session) =>
             session.agentType === ev.agentType &&
             session.id === ev.sessionId &&
+            (ev.agentType !== "dsh" || ev.dshInstanceId === session.dshInstanceId) &&
             (ev.agentType !== "opencode" ||
               (windowGeneration(ev) === undefined &&
                 windowGeneration(session) === undefined &&
@@ -733,17 +1295,21 @@ export default function Board({
       )) {
         const requestGeneration = responseGenerationRef.current;
         const dataRevision = dataRevisionRef.current;
+        const epochAtRequest = currentPairingEpoch();
         const requestBoot = snapshotBootRef.current;
         void (async () => {
           try {
             const s = await fetchSessions<SessionsResponse>();
             if (
+              isPairingEpochCurrent(epochAtRequest) &&
               s &&
               requestGeneration === responseGenerationRef.current &&
               requestBoot === snapshotBootRef.current &&
               (dataRevision === dataRevisionRef.current ||
                 isNewerSnapshot(s, requestBoot, appliedVersionRef.current))
             ) {
+              // C04：未知会话补拉的全量快照同样过身份门（与首帧/tick 一致）。
+              if (!acceptHostPayload(s)) return;
               commitData(s);
             }
           } catch {
@@ -761,67 +1327,95 @@ export default function Board({
       if (identity) consumedTransitionsRef.current.set(identity, now + 35_000);
       notifyTransition(ev);
     },
-    [commitData, notifyTransition]
+    [acceptHostPayload, commitData, notifyTransition]
   );
 
   /** 卡片关闭/归档开关（体验批二，状态点左侧）：CLI=关闭终端（硬杀，进历史归档）；
    *  APP=软归档（任意状态可归档——叉不挑颜色；等同桌面端叉掉：删未读池行 +
    *  看板隐藏，不自动回归，可从历史页移回）。二次确认防误触；确认后乐观移除
    *  本地卡片（扫描/过滤 3s 内对齐；失败则卡片保留，扫描真相为准） */
-  const refreshAfterArchiveActions = useCallback(() => {
-    const requestGeneration = ++responseGenerationRef.current;
-    const dataRevision = dataRevisionRef.current;
-    const requestBoot = snapshotBootRef.current;
-    startEventsRef.current();
-    void (async () => {
-      try {
-        const snapshot = await fetchSessions<SessionsResponse>();
-        if (
-          requestGeneration !== responseGenerationRef.current ||
-          requestBoot !== snapshotBootRef.current ||
-          (dataRevision !== dataRevisionRef.current &&
-            !isNewerSnapshot(snapshot, requestBoot, appliedVersionRef.current))
-        )
-          return;
-        if (snapshot === null) {
-          onUnpaired();
-          return;
+  const refreshAfterArchiveActions = useCallback(
+    (epochAtRequest: number) => {
+      // F05 修复轮 2：后续刷新必须沿用**原归档操作开始**的 epoch；已过期不发起请求
+      if (!isPairingEpochCurrent(epochAtRequest)) return;
+      const requestGeneration = ++responseGenerationRef.current;
+      const dataRevision = dataRevisionRef.current;
+      const requestBoot = snapshotBootRef.current;
+      startEventsRef.current();
+      void (async () => {
+        try {
+          const snapshot = await fetchSessions<SessionsResponse>();
+          if (!isPairingEpochCurrent(epochAtRequest)) return; // 旧配对迟到响应
+          if (
+            requestGeneration !== responseGenerationRef.current ||
+            requestBoot !== snapshotBootRef.current ||
+            (dataRevision !== dataRevisionRef.current &&
+              !isNewerSnapshot(snapshot, requestBoot, appliedVersionRef.current))
+          ) {
+            return;
+          }
+          if (snapshot === null) {
+            pairingInvalidatedRef.current = true;
+            onUnpaired(epochAtRequest);
+            return;
+          }
+          // C04：未知会话补拉的全量快照同样过身份门。
+          if (!acceptHostPayload(snapshot)) return;
+          notifyPairedOnce();
+          commitData(snapshot, true);
+        } catch {
+          if (
+            isPairingEpochCurrent(epochAtRequest) &&
+            requestGeneration === responseGenerationRef.current &&
+            requestBoot === snapshotBootRef.current &&
+            dataRevision === dataRevisionRef.current
+          )
+            setLoadError(true);
         }
-        notifyPairedOnce();
-        commitData(snapshot, true);
-      } catch {
-        if (
-          requestGeneration === responseGenerationRef.current &&
-          requestBoot === snapshotBootRef.current &&
-          dataRevision === dataRevisionRef.current
-        )
-          setLoadError(true);
-      }
-    })();
-  }, [commitData, notifyPairedOnce, onUnpaired]);
+      })();
+    },
+    [acceptHostPayload, commitData, notifyPairedOnce, onUnpaired]
+  );
 
   const finishArchiveAction = useCallback(
-    (token: symbol) => {
+    (token: symbol, epochAtStart: number) => {
       if (!activeArchiveTokensRef.current.delete(token)) return;
-      if (activeArchiveTokensRef.current.size === 0) refreshAfterArchiveActions();
+      if (activeArchiveTokensRef.current.size === 0 && isPairingEpochCurrent(epochAtStart)) {
+        refreshAfterArchiveActions(epochAtStart);
+      }
     },
     [refreshAfterArchiveActions]
   );
 
   const handleCardClose = useCallback(
     (s: Session) => {
+      const expectedHostId = currentConfirmedHostId();
+      const epochAtStart = currentPairingEpoch();
+      if (!hostLoadedRef.current || !expectedHostId || hostConflictRef.current) return;
       if (s.windowIdentity !== undefined) return;
       const isCli = s.form === "cli";
       const msg = isCli
         ? i18n.t("mobile.board.confirmCloseCli")
         : i18n.t("mobile.board.confirmArchiveApp");
       if (!window.confirm(msg)) return;
+      if (
+        hostConflictRef.current ||
+        !isPairingEpochCurrent(epochAtStart) ||
+        currentConfirmedHostId() !== expectedHostId
+      )
+        return;
+      // 确认前冻结的配对代际用于后续请求和回执。
       if (isCli) {
         const closeBoot = snapshotBootRef.current;
         const closeGeneration = responseGenerationRef.current;
-        void closeSession(s.id, s.agentType)
+        void closeSession(s.id, {
+          expectedHostId,
+          agentType: s.agentType,
+          instanceId: s.dshInstanceId,
+        })
           .then(() => {
             if (
+              !isPairingEpochCurrent(epochAtStart) ||
               closeBoot !== snapshotBootRef.current ||
               closeGeneration !== responseGenerationRef.current
             )
@@ -865,13 +1459,19 @@ export default function Board({
 
       void (async () => {
         try {
-          await hideSession(s.id);
+          await hideSession(s.id, {
+            expectedHostId,
+            agentType: s.agentType,
+            instanceId: s.dshInstanceId,
+          });
+          if (!isPairingEpochCurrent(epochAtStart)) return;
           const pending = pendingArchivesRef.current.get(key);
           if (pending?.owner === token) {
             pending.confirmed = true;
             responseGenerationRef.current += 1;
           }
         } catch {
+          if (!isPairingEpochCurrent(epochAtStart)) return;
           const pending = pendingArchivesRef.current.get(key);
           if (pending?.owner === token) {
             pendingArchivesRef.current.delete(key);
@@ -880,7 +1480,7 @@ export default function Board({
             if (latest) commitData(latest, false, false, true);
           }
         } finally {
-          finishArchiveAction(token);
+          finishArchiveAction(token, epochAtStart);
         }
       })();
     },
@@ -897,9 +1497,11 @@ export default function Board({
     }, 15_000);
     const requestGeneration = responseGenerationRef.current;
     const dataRevision = dataRevisionRef.current;
+    const epochAtRequest = currentPairingEpoch();
     const requestBoot = snapshotBootRef.current;
     try {
       const s = await fetchSessions<SessionsResponse>(controller.signal);
+      if (!isPairingEpochCurrent(epochAtRequest)) return; // 旧配对迟到响应
       if (
         controller.signal.aborted ||
         requestGeneration !== responseGenerationRef.current ||
@@ -909,14 +1511,18 @@ export default function Board({
       )
         return;
       if (s === null) {
-        onUnpaired(); // 设备失效 → 回配对页（**唯一判废通道**：SSE 断流不触发）
+        pairingInvalidatedRef.current = true;
+        onUnpaired(epochAtRequest); // 设备失效 → 回配对页（**唯一判废通道**：SSE 断流不触发）
         return;
       }
+      // C04：REST 列表与 SSE 同门——身份未对齐先暂存，不覆盖当前主机视图。
+      if (!acceptHostPayload(s)) return;
       notifyPairedOnce();
       commitData(s, true);
     } catch {
       // 迟到错误不得覆盖更新后的有效快照。
       if (
+        isPairingEpochCurrent(epochAtRequest) &&
         requestGeneration === responseGenerationRef.current &&
         requestBoot === snapshotBootRef.current &&
         dataRevision === dataRevisionRef.current
@@ -926,7 +1532,7 @@ export default function Board({
       clearTimeout(timeout);
       if (inFlightRef.current === controller) inFlightRef.current = null;
     }
-  }, [commitData, notifyPairedOnce, onUnpaired]);
+  }, [acceptHostPayload, commitData, notifyPairedOnce, onUnpaired]);
 
   // SSE 主通道（M3 Task 6）+ 30s 低频对账（评审修复 R1）：挂载即连，卸载即断（→ 服务端
   // Receiver 归零 → watcher 停扫，Task 5 守卫闭环）。connectEvents 的回调全部是稳定引用
@@ -943,17 +1549,36 @@ export default function Board({
       if (!alive || degradedRef.current || activeArchiveTokensRef.current.size > 0) return;
       if (eventStopRef.current) return;
       const generation = ++eventGenerationRef.current;
+      let epochAtConnection = currentPairingEpoch();
+      syncInitialEventEpochRef.current = () => {
+        if (generation === eventGenerationRef.current) epochAtConnection = currentPairingEpoch();
+      };
       eventStopRef.current = connectEvents(
         (snapshot) => {
-          if (generation !== eventGenerationRef.current) return;
+          if (
+            generation !== eventGenerationRef.current ||
+            !isPairingEpochCurrent(epochAtConnection)
+          )
+            return;
           handleSnapshot(snapshot);
+          // 首拍可能触发 null→paired 的合法代际推进；连接仍属这次新配对，
+          // 后续事件跟随刚确认的代际。A→B 则会在上面的检查直接丢弃。
+          epochAtConnection = currentPairingEpoch();
         },
         (event) => {
-          if (generation !== eventGenerationRef.current) return;
+          if (
+            generation !== eventGenerationRef.current ||
+            !isPairingEpochCurrent(epochAtConnection)
+          )
+            return;
           handleTransition(event);
         },
         () => {
-          if (generation !== eventGenerationRef.current) return;
+          if (
+            generation !== eventGenerationRef.current ||
+            !isPairingEpochCurrent(epochAtConnection)
+          )
+            return;
           degradedRef.current = true;
           setDegraded(true);
         }
@@ -1009,50 +1634,521 @@ export default function Board({
     };
   }, []);
 
-  // 品牌行数据：挂载时拉一次（host 信息不变，无需轮询；失败静默，见 state 注释）。
-  // enabledTools（P8d 受管名单）与 installedTools（P1-9 安装探测）随同一载荷更新
-  // ——host 拉取失败时保持 null，chips 收敛为「全部」，与品牌行同口径静默降级。
+  // 品牌行数据：挂载时拉 /host（host 信息运行期不变）；F05 修复轮 1 增加有限
+  // 自动重试（HOST_FETCH_ATTEMPTS 次）+ 耗尽后的显式重试入口——主机身份不可确认
+  // 时 App 会保守禁止打开会话/历史，一次网络抖动不得让整次挂载永久不可用。
+  // enabledTools（P8d 受管名单）与 installedTools（P1-9 安装探测）随同一载荷更新。
   // 三终端语言自适应：同一载荷的 C-4 两字段（desktopLanguage / manualLanguage）在
   // 此做**连接时语言重评估**（手动记录 > 桌面当前 > 浏览器兜底，U2 连接时跟随）；
   // fetchConnectPayload 在请求发出时钉住代数——在途期间用户手动切换的话，迟到的
   // 响应属过期账面，重评估整体忽略（I1：不得回翻刚做的手动选择）。
-  // 拉取失败（403/网络）不调重评估——启动时的浏览器归流语言继续生效（M2 fail-open）
+  // 拉取失败（403/网络）不调重评估——启动时的浏览器归流语言继续生效（M2 fail-open）。
+  // 身份门：payload.host 必须 name/platform 非空才上报；否则按失败重试（不猜指纹）。
   useEffect(() => {
     let alive = true;
-    void fetchConnectPayload<HostPayload>()
-      .then(({ generation, payload }) => {
-        if (alive && payload !== null) {
+    let retryTimer: ReturnType<typeof setTimeout> | null = null;
+    let requestTimer: ReturnType<typeof setTimeout> | null = null;
+    let requestController: AbortController | null = null;
+    const clearRequest = () => {
+      if (requestTimer !== null) {
+        clearTimeout(requestTimer);
+        requestTimer = null;
+      }
+      requestController = null;
+    };
+    const scheduleRetry = (remaining: number) => {
+      if (!alive) return;
+      if (remaining <= 1) {
+        setHostFailed(true);
+        return;
+      }
+      retryTimer = setTimeout(() => {
+        retryTimer = null;
+        attempt(remaining - 1);
+      }, HOST_RETRY_DELAY_MS);
+    };
+    const attempt = (remaining: number) => {
+      const epochAtRequest = currentPairingEpoch();
+      const conflictRevision = hostConflictRevisionRef.current;
+      setHostFailed(false);
+      // F05 修复轮 2：每次请求都有应用层超时/取消；挂起超时同样消耗一次重试
+      const controller = new AbortController();
+      requestController = controller;
+      requestTimer = setTimeout(() => controller.abort(), HOST_FETCH_TIMEOUT_MS);
+      void fetchConnectPayload<HostPayload>(controller.signal)
+        .then(({ generation, payload }) => {
+          clearRequest();
+          if (!alive || pairingInvalidatedRef.current || !isPairingEpochCurrent(epochAtRequest))
+            return;
+          // 403（payload=null）或 host 字段缺失/空串：本次不确认身份，进入重试
+          if (payload === null || !isValidHostIdentity(payload.host)) {
+            scheduleRetry(remaining);
+            return;
+          }
+          if (
+            conflictRevision !== hostConflictRevisionRef.current &&
+            (hostLoadedRef.current ||
+              (pendingHostDataRef.current !== null &&
+                pendingHostDataRef.current.hostId !== payload.host.hostId))
+          ) {
+            attempt(remaining);
+            return;
+          }
           applyConnectLanguage(payload, generation);
-          setHost(payload.host);
           setEnabledTools(new Set(payload.enabledTools));
           // 缺字段（旧版后端）透传 null——「不猜」契约：null = 名单未知（四工具全可
           // 点），不得当空集（会误显全灰「未安装」）
           setInstalledTools(payload.installedTools ? new Set(payload.installedTools) : null);
-        }
-      })
-      .catch(() => {
-        /* 网络异常：品牌行静默不显示，chips 保持「全部」 */
-      });
+          setHost(payload.host);
+          setHostFailed(false);
+          // C04 / R05：把已确认的稳定 hostId 记到 api 层单点缓存——此后
+          // session-send / queue-jump 等确认类请求会自动带上 `expectedHostId`，
+          // 同 origin 换主机后旧页面的在途确认会被后端 fail-closed。
+          rememberConfirmedHostId(payload.host?.hostId);
+          // T04 偏好装载：只读当前主机自己的槽位（每指纹一条记录）。装载时合并
+          // /host 到达前用户的早动作——host 晚到不得吞掉刚切的排序/密度/置顶。
+          const fingerprint = boardHostFingerprint(payload.host);
+          // **C04 / R05**：指纹为空 = 身份未确认（宿主缺 `hostId`，通常是 DB 持久化
+          // 失败）。此时：只读展示照常（host 已 set），但**不写偏好、不认强身份**。
+          // 这是后端故意下发的 fail-closed 信号，前端不得用 name|platform 补位。
+          if (fingerprint === "") {
+            rememberConfirmedHostId(null);
+            onHostIdentityRef.current?.(null);
+            preferenceFingerprintRef.current = null;
+            persistFingerprintRef.current = null;
+            // C04：/host 已 200（设备已配对）但宿主身份缺失——必须让看板外壳
+            // 出现以显示 hostFailed 重试横幅；否则 App 停在 probing 转圈、PIN
+            // 表单也不可见，成为无出口死胡同。强身份仍未确认，写面继续由
+            // onHostIdentity(null) 与后端 hostId 门冻结。
+            notifyPairedOnce();
+            setHostFailed(true);
+            return;
+          }
+          // F05：主机身份到达 → App 切到「origin + 指纹」的隔离 scope；必须在
+          // 装载偏好之前上报（App 据此决定远程偏好 scope 是否允许读旧槽位）
+          onHostIdentityRef.current?.(fingerprint);
+          preferenceFingerprintRef.current = fingerprint;
+          hostConflictRef.current = false;
+          // C06：新主机确认即清旧主机的保存失败提示（失败按 host 归属）。
+          setPrefsSaveError(false);
+          // C04：身份确认后消费等待中的快照（hostId 必须与本次确认一致；否则丢弃）。
+          const pendingHostData = pendingHostDataRef.current;
+          pendingHostDataRef.current = null;
+          if (pendingHostData !== null && pendingHostData.hostId === payload.host?.hostId) {
+            commitData(pendingHostData, true, true, false, pendingHostSourceRef.current);
+            // C04：暂存快照被消费也必须推进 paired——否则首帧先于 /host 时
+            // App 会停在 probing，直到 30s 对账 tick 才翻转。
+            notifyPairedOnce();
+          }
+          // A→B 复核时旧 SSE 已被关闭；在已核对的新 host 上重新建立事件通道。
+          startEventsRef.current?.();
+          // F08：偏好只装载/重放一次——重复 /host 回执（重试成功等）不再回写磁盘记录，
+          // 避免覆盖装载后已提交（并已落盘）的新动作。
+          if (!hostLoadedRef.current) {
+            // 先用同步派生缓存/旧视图装载（保持首帧与早动作时序）；IDB 权威读在
+            // 后台完成后再按 token 单调补齐（首次派生缓存缺失时即依赖此异步读）。
+            const loaded = loadBoardPreferences(fingerprint);
+            viewTokenRef.current =
+              loaded.height !== undefined && loaded.clock !== undefined
+                ? { height: loaded.height, clock: loaded.clock }
+                : null;
+            failedOperationsRef.current = [];
+            saveGenerationRef.current += 1;
+            localPreferenceSeqRef.current = 0;
+            latestReceiptRef.current = null;
+            pendingSaveCountRef.current = 0;
+            refreshDeferredRef.current = false;
+            const early = preferencesRef.current;
+            const earlyFields = earlyPreferenceFieldsRef.current;
+            const earlyOps = earlyOpsRef.current;
+            const hadEarlyActions = earlyFields.size > 0 || earlyOps.length > 0;
+            // F08：以磁盘记录为底。排序/密度是单值字段 → 早改值直接覆盖；置顶按
+            // 目标态 set/delete、组序按动作时方位插入，逐条按发生顺序重放
+            //（整字段快照会吞掉磁盘里的其它置顶/组序）。
+            let merged: BoardPreferences = {
+              ...loaded.preferences,
+              view: {
+                sort: earlyFields.has("sort") ? early.view.sort : loaded.preferences.view.sort,
+                density: earlyFields.has("density")
+                  ? early.view.density
+                  : loaded.preferences.view.density,
+              },
+            };
+            for (const op of earlyOps) {
+              if (op.kind === "pin") {
+                const pinned = { ...merged.pinned };
+                if (op.pinned) pinned[op.key] = op.at;
+                else delete pinned[op.key];
+                merged = { ...merged, pinned };
+              } else {
+                merged = {
+                  ...merged,
+                  projectOrder: moveProjectGroupRelativeTo(
+                    merged.projectOrder,
+                    op.visibleProjectPaths,
+                    op.movedPath,
+                    op.targetPath,
+                    op.before
+                  ),
+                };
+              }
+            }
+            const earlyWrites: BoardPreferenceOperation[] = [];
+            if (earlyFields.has("sort"))
+              earlyWrites.push({ kind: "view", field: "sort", value: early.view.sort });
+            if (earlyFields.has("density"))
+              earlyWrites.push({ kind: "view", field: "density", value: early.view.density });
+            earlyWrites.push(...earlyOps);
+            hostLoadedRef.current = true;
+            earlyFields.clear();
+            earlyOpsRef.current = [];
+            persistFingerprintRef.current = loaded.canPersist ? fingerprint : null;
+            preferencesRef.current = merged;
+            setPreferences(merged);
+            // 早动作同样逐操作合并；即使另一标签页刚写过，也不得全量覆盖。
+            if (hadEarlyActions && loaded.canPersist) {
+              for (const operation of earlyWrites) {
+                // C06：早动作失败同样按保存发起时的 host 指纹归属。
+                trackPreferenceSave(fingerprint, operation);
+              }
+            }
+            if (!hadEarlyActions) {
+              const seqAtLoad = localPreferenceSeqRef.current;
+              const generationAtLoad = saveGenerationRef.current;
+              void loadBoardPreferencesFromAuthority(fingerprint).then((authority) => {
+                if (
+                  !alive ||
+                  pairingInvalidatedRef.current ||
+                  !isPairingEpochCurrent(epochAtRequest) ||
+                  saveGenerationRef.current !== generationAtLoad ||
+                  preferenceFingerprintRef.current !== fingerprint ||
+                  hostConflictRef.current ||
+                  localPreferenceSeqRef.current !== seqAtLoad ||
+                  pendingSaveCountRef.current > 0
+                ) {
+                  return;
+                }
+                if (
+                  authority?.canPersist &&
+                  authority.height !== undefined &&
+                  authority.clock !== undefined
+                ) {
+                  persistFingerprintRef.current = fingerprint;
+                  applyAuthoritativePreferences(
+                    fingerprint,
+                    authority.preferences,
+                    authority.height,
+                    authority.clock,
+                    { allowZeroHeight: true }
+                  );
+                }
+              });
+            }
+          }
+        })
+        .catch(() => {
+          clearRequest();
+          // 网络异常/超时取消：进入有限重试；耗尽后显示原因 + 显式重试入口
+          if (alive) scheduleRetry(remaining);
+        });
+    };
+    attempt(HOST_FETCH_ATTEMPTS);
     return () => {
       alive = false;
+      if (retryTimer !== null) clearTimeout(retryTimer);
+      if (requestTimer !== null) clearTimeout(requestTimer);
+      requestController?.abort();
+      requestController = null;
     };
+  }, [
+    hostRetryNonce,
+    commitData,
+    notifyPairedOnce,
+    trackPreferenceSave,
+    applyAuthoritativePreferences,
+  ]);
+
+  // R05：配对 cookie 在同一 origin 换宿主后仍可能有效。低频复核稳定 hostId；
+  // 发现 A→B 时先关闭旧核对面板，再走既有 host 装载链，让 App 推进配对代际、
+  // 清理选中/草稿/偏好。单飞 + 请求时代际门保证旧 GET 不会把新主机回写成 A。
+  useEffect(() => {
+    if (host === null) return;
+    let alive = true;
+    let inFlight = false;
+    let recheckPending = false;
+    const revalidate = async () => {
+      if (inFlight) {
+        recheckPending = true;
+        return;
+      }
+      inFlight = true;
+      const epochAtStart = currentPairingEpoch();
+      const conflictRevision = hostConflictRevisionRef.current;
+      try {
+        const payload = await fetchHost();
+        if (
+          !alive ||
+          !isPairingEpochCurrent(epochAtStart) ||
+          conflictRevision !== hostConflictRevisionRef.current
+        )
+          return;
+        if (payload === null || !isValidHostIdentity(payload.host)) return;
+        const prevId = boardHostFingerprint(host);
+        const nextId = boardHostFingerprint(payload.host);
+        // **C04 / R05 相等性铁律**：只有「双方都已确认且相同」才算同一台主机。
+        // `"" === ""` 永不判同机——两个未确认身份不能互相背书。
+        if (prevId !== "" && nextId === prevId) {
+          pendingHostDataRef.current = null;
+          hostConflictRef.current = false;
+          return;
+        }
+        // 双方都未确认（旧后端无 hostId / 宿主 DB 故障）：不是换机；保持现有数据
+        // 与 SSE，不得每 30s 清板停流（旧后端兼容面）。
+        if (prevId === "" && nextId === "") return;
+        // 同主机已确认 → 身份退化（宿主 DB 故障）：作废旧身份，不进换机重置链
+        // （`onHostIdentity(null)` 自己会清）。
+        if (prevId !== "" && nextId === "") {
+          stopEventsRef.current?.();
+          onHostIdentityRef.current?.(null);
+          rememberConfirmedHostId(null);
+          preferenceFingerprintRef.current = null;
+          persistFingerprintRef.current = null;
+          pendingHostDataRef.current = null;
+          resetSnapshotHost();
+          dataRef.current = null;
+          dataRevisionRef.current += 1;
+          setData(null);
+          setPrefsSaveError(false);
+          // C06：身份退化按「重新装载偏好」处理；否则 /host 恢复成功后
+          // hostLoadedRef 仍为 true，persistFingerprint 永不再赋值，偏好从此
+          // 不再落盘（且不会显示失败）。
+          hostLoadedRef.current = false;
+          earlyPreferenceFieldsRef.current.clear();
+          earlyOpsRef.current = [];
+          setHost(null);
+          setHostRetryNonce((nonce) => nonce + 1);
+          return;
+        }
+        // 已经拿到可信 B 载荷：立即推进 App 代际，不能等第二次 GET。
+        stopEventsRef.current?.();
+        onHostIdentityRef.current?.(nextId === "" ? null : nextId);
+        // C06：换机清空旧主机的偏好保存失败提示。
+        setPrefsSaveError(false);
+        // 只保留属于刚确认主机的暂存快照，旧主机事实不可带入。
+        if (pendingHostDataRef.current?.hostId !== payload.host?.hostId) {
+          pendingHostDataRef.current = null;
+        }
+        // C04：归档隐藏与在途归档 token 同属旧主机事实；不清会让 B 的同 id
+        // 卡片被隐藏，且 A 的在途 token 会阻止为 B 建立 SSE。
+        resetSnapshotHost();
+        dataRef.current = null;
+        dataRevisionRef.current += 1;
+        setData(null);
+        setCreateOpen(false);
+        setCreateActive(false);
+        hostLoadedRef.current = false;
+        earlyPreferenceFieldsRef.current.clear();
+        earlyOpsRef.current = [];
+        preferenceFingerprintRef.current = null;
+        persistFingerprintRef.current = null;
+        setHost(null);
+        setHostRetryNonce((nonce) => nonce + 1);
+      } catch {
+        // 既有的看板数据通道继续工作；下一轮再核对，不把网络抖动误判成换绑。
+      } finally {
+        inFlight = false;
+        if (alive && recheckPending) {
+          recheckPending = false;
+          void revalidate();
+        }
+      }
+    };
+    // C04：未对齐快照/REST 到达时立即复核身份，而不是等 30s 轮询。
+    hostRecheckRef.current = () => void revalidate();
+    const timer = setInterval(() => void revalidate(), RECONCILE_MS);
+    return () => {
+      alive = false;
+      hostRecheckRef.current = null;
+      clearInterval(timer);
+    };
+  }, [host, setCreateActive, resetSnapshotHost]);
+
+  // T03/T04 投影：工具过滤（既有）→ 排序/分组/置顶纯函数。排序/密度/置顶/组序切换
+  // 只重算这份内存视图，不改 lastActivityAt、不重建会话数组语义、不触发任何网络读取。
+  const filteredSessions = data ? filterByAgent(data.sessions, filter) : [];
+  // 投影不读 i18n：文案由 Board 按当前语言传入（语言切换触发重渲染 → 重新投影）
+  const boardView = projectBoardView(
+    filteredSessions,
+    preferences.view,
+    {
+      ungrouped: i18n.t("mobile.board.ungrouped"),
+    },
+    { pinned: preferences.pinned, projectOrder: preferences.projectOrder }
+  );
+  // 当前可见项目组（项目排序用；键盘上移/下移与拖拽都以可见邻居为目标，
+  // 保存过但被筛选隐藏的组由 moveProjectGroupTo 保留原槽位）
+  const visibleProjectPaths = boardView.sections.flatMap((section) =>
+    section.projectPath === null ? [] : [section.projectPath]
+  );
+
+  /** 排序/密度切换：两项互不影响，任一改动都即时落偏好（宿主已知时）。 */
+  const updateView = (patch: Partial<BoardViewMode>) => {
+    const operations: BoardPreferenceOperation[] = [];
+    if (patch.sort !== undefined)
+      operations.push({ kind: "view", field: "sort", value: patch.sort });
+    if (patch.density !== undefined)
+      operations.push({ kind: "view", field: "density", value: patch.density });
+    commitPreferences(
+      Object.keys(patch) as PreferenceField[],
+      (prev) => ({
+        ...prev,
+        view: { ...prev.view, ...patch },
+      }),
+      undefined,
+      operations
+    );
+  };
+
+  /** 置顶开关：置顶时刻只在用户动作时取；活动/状态跃迁不刷新它。
+   *  F08：同一时刻入 early-op 日志（记录动作后的目标态）——/host 晚到时以磁盘记录为底
+   *  按目标态 set/delete，不按磁盘状态取反。
+   *  useCallback 包裹：事件回调链中的取时动作不能让 react-hooks/purity 误判为渲染期调用。 */
+  const togglePin = useCallback(
+    (session: Session) => {
+      const at = Date.now();
+      const key = sessionIdentityKey(session);
+      const pinned = !isSessionPinned(preferencesRef.current.pinned, session);
+      const operation: EarlyPreferenceOp = { kind: "pin", key, pinned, at };
+      commitPreferences(
+        ["pinned"],
+        (prev) => ({
+          ...prev,
+          pinned: togglePinnedSession(prev.pinned, session, at),
+        }),
+        [operation],
+        [operation]
+      );
+    },
+    [commitPreferences]
+  );
+
+  /** 项目整组移动：把 moved 放到 target 的槽位；未显示组保持相对顺序。
+   *  拖拽回调（window 监听）经 ref 取最新实现，避免可见组数组每次渲染换引用
+   *  导致监听器反复重建（React Compiler 也不保留对该闭包的 memoization）。
+   *  F08：动作时的可见组顺序与目标方位（before）随 op 记录；/host 晚到后先以
+   *  磁盘组序为底补入可见缺失组，再按方位重放，不按合并后下标推断方向。 */
+  const moveProjectGroupRef = useRef<(movedPath: string, targetPath: string) => void>(() => {});
+  const moveProjectGroup = (movedPath: string, targetPath: string) => {
+    const visiblePaths = [...visibleProjectPaths];
+    const from = visiblePaths.indexOf(movedPath);
+    const to = visiblePaths.indexOf(targetPath);
+    const before = from !== -1 && to !== -1 && from !== to ? from > to : null;
+    const operation: EarlyPreferenceOp | undefined =
+      before === null
+        ? undefined
+        : {
+            kind: "moveProject",
+            movedPath,
+            targetPath,
+            before,
+            visibleProjectPaths: visiblePaths,
+          };
+    const operations = operation === undefined ? undefined : [operation];
+    commitPreferences(
+      ["projectOrder"],
+      (prev) => ({
+        ...prev,
+        projectOrder: moveProjectGroupTo(prev.projectOrder, visiblePaths, movedPath, targetPath),
+      }),
+      operations,
+      operations
+    );
+  };
+  useEffect(() => {
+    moveProjectGroupRef.current = moveProjectGroup;
+  });
+
+  /** 结束拖拽：commit=true（仅 pointerup）才提交组序；取消路径只清拖拽态。
+   *  先清 ref 再释放捕获——releasePointerCapture 可能同步触发 lostpointercapture，
+   *  此时取消回调必须已是 no-op。 */
+  const endProjectDrag = useCallback((commit: boolean) => {
+    const drag = projectDragRef.current;
+    if (!drag) return;
+    projectDragRef.current = null;
+    setProjectDrag(null);
+    if (drag.pointerId !== null && drag.handle) {
+      try {
+        drag.handle.releasePointerCapture?.(drag.pointerId);
+      } catch {
+        /* 浏览器已释放捕获：忽略 */
+      }
+    }
+    if (commit && drag.targetPath !== null) {
+      moveProjectGroupRef.current(drag.path, drag.targetPath);
+    }
   }, []);
 
-  const sessions = data ? sortSessions(filterByAgent(data.sessions, filter)) : [];
+  // 指针拖拽（鼠标 + 触屏）：拖动期间监听 window；目标组用 elementFromPoint 判定
+  // （触屏指针被隐式捕获在把手上，pointerenter 不可靠）。只有 pointerup 提交一次组序；
+  // pointercancel / lostpointercapture / window blur / 鼠标按键提前松开都只取消，
+  // 防止窗口外松手后残留的 dragRef 被后续 pointerup 误提交。
+  useEffect(() => {
+    const onMove = (event: PointerEvent) => {
+      const drag = projectDragRef.current;
+      if (!drag) return;
+      // 鼠标按键已在窗口外/窗口失焦时松开（buttons=0）→ 取消，绝不提交
+      if (event.pointerType === "mouse" && event.buttons === 0) {
+        endProjectDrag(false);
+        return;
+      }
+      if (typeof document.elementFromPoint !== "function") return;
+      const element = document.elementFromPoint(event.clientX, event.clientY);
+      const group = element?.closest?.("[data-project-path]") as HTMLElement | null;
+      const path = group?.dataset.projectPath;
+      if (!path || path === drag.path || path === drag.targetPath) return;
+      drag.targetPath = path;
+      setProjectDrag({ path: drag.path, targetPath: path });
+    };
+    const finish = () => endProjectDrag(true);
+    const cancel = () => endProjectDrag(false);
+    window.addEventListener("pointermove", onMove);
+    window.addEventListener("pointerup", finish);
+    window.addEventListener("pointercancel", cancel);
+    window.addEventListener("blur", cancel);
+    return () => {
+      window.removeEventListener("pointermove", onMove);
+      window.removeEventListener("pointerup", finish);
+      window.removeEventListener("pointercancel", cancel);
+      window.removeEventListener("blur", cancel);
+    };
+  }, [endProjectDrag]);
   // 语言按钮可达名/悬浮提示（g4）：描述「点下去切到什么」的动作（随当前语言翻转），
   // 文案出自 mobile.language.* 双语键；当前语言另有按钮内短码可见
   const langToggleLabel = i18n.t(
     lang === "zh" ? "mobile.language.toggleToEn" : "mobile.language.toggleToZh"
   );
-  // 品牌点缀方式（外观配置器，spec §5）：edge/top/tint/none；无配置 → edge
+  // 品牌点缀方式（外观配置器，spec §5）：edge/top/tint/none；无配置 → edge。
+  // 只订阅 UiConfig revision：accent-only 晚到也刷新本组件，不重建 App/工作区。
+  useSyncExternalStore(subscribeUiConfig, currentUiConfigRevision, currentUiConfigRevision);
   const accent = currentAccent();
   // chips 选中/未选中的两态类（全部钮与工具钮共用同一套口径）
   const chipCls = (on: boolean) =>
-    on
-      ? "shrink-0 rounded-full bg-[var(--btnp)] px-3 py-1 text-xs font-medium text-[var(--btnpt)]"
-      : "shrink-0 rounded-full border border-[var(--cb)] bg-[var(--cbg)] px-3 py-1 text-xs text-[var(--mut)]";
+    `inline-flex min-h-8 shrink-0 items-center rounded-full px-3 text-xs ${
+      on
+        ? "bg-[var(--btnp)] font-medium text-[var(--btnpt)]"
+        : "border border-[var(--cb)] bg-[var(--cbg)] text-[var(--mut)]"
+    }`;
   // 过滤后无卡但总量不为 0 时，提示归因于过滤条件而非"真的没会话"
-  const filteredOut = data !== null && data.totalCount > 0 && sessions.length === 0;
+  const filteredOut = data !== null && data.totalCount > 0 && filteredSessions.length === 0;
+
+  const toggleProjectCollapsed = (key: string) => {
+    setCollapsedProjects((prev) => {
+      const next = new Set(prev);
+      if (next.has(key)) next.delete(key);
+      else next.add(key);
+      return next;
+    });
+  };
 
   // P8d/P8e chips 集合（竞态收敛）：
   // - host 未到（enabledTools=null）→ 只有「全部」（不猜全量八工具）
@@ -1098,94 +2194,670 @@ export default function Board({
     return () => window.removeEventListener("resize", measure);
   }, [chipsSignature]);
 
+  // ==== T03 会话呈现：完整卡片（原四行）与紧凑一行，共用状态/未读/操作入口 ====
+  const sessionTitle = (s: Session) => s.title ?? i18n.t("mobile.board.untitled");
+  const unknownWindow = (s: Session) =>
+    s.windowIdentity !== undefined &&
+    !(
+      (s as Session & { runtimeStateKnown?: boolean }).runtimeStateKnown ?? s.lastActivityAt !== ""
+    );
+  const statusText = (s: Session) =>
+    `${i18n.t(unknownWindow(s) ? "mobile.status.windowUnknown" : STATUS_LABEL_KEYS[s.status])}${s.unread ? i18n.t("mobile.board.unreadSuffix") : ""}`;
+  // 主按钮可达名：标题 + 状态（紧凑行不显示完整状态文字，靠这里与 title 提供）
+  const openSessionLabel = (s: Session) =>
+    i18n.t("mobile.board.openSessionAria", { title: sessionTitle(s), status: statusText(s) });
+
+  // 完整卡片的状态行：文字徽标 + 未读后缀（等待与未读可同时出现）
+  const renderStatusBadge = (s: Session) => (
+    <span
+      className={`mt-2 inline-flex items-center gap-1.5 rounded-full px-2.5 py-0.5 text-[11px] font-medium ${
+        unknownWindow(s)
+          ? "bg-[var(--cb)] text-[var(--mut)]"
+          : BADGE_CLASS[STATUS_COLOR_KIND[s.status]]
+      }`}
+    >
+      <span
+        className={`h-1.5 w-1.5 rounded-full bg-current ${
+          !unknownWindow(s) && s.status === "waiting" ? "animate-pulse" : ""
+        }`}
+      />
+      {i18n.t(unknownWindow(s) ? "mobile.status.windowUnknown" : STATUS_LABEL_KEYS[s.status])}
+      {s.unread ? i18n.t("mobile.board.unreadSuffix") : ""}
+    </span>
+  );
+
+  // 置顶开关（T04）：与主按钮是兄弟节点（不嵌套 button），可达名带会话标题；
+  // aria-pressed 表达置顶态。命中区与关闭按钮同规格（32px / 触屏 44px）。
+  const renderPinAction = (s: Session) => {
+    const pinned = isSessionPinned(preferences.pinned, s);
+    const label = i18n.t(pinned ? "mobile.board.unpinAria" : "mobile.board.pinAria", {
+      title: sessionTitle(s),
+    });
+    return (
+      <button
+        type="button"
+        data-testid={`pin-${s.agentType}-${s.id}`}
+        aria-label={label}
+        aria-pressed={pinned}
+        title={label}
+        onClick={(e) => {
+          e.stopPropagation();
+          togglePin(s);
+        }}
+        className={`flex h-8 w-8 shrink-0 items-center justify-center rounded-full transition-colors [@media(pointer:coarse)]:h-11 [@media(pointer:coarse)]:w-11 ${
+          pinned
+            ? "bg-[var(--selected)] text-[var(--accent-label)]"
+            : "text-[var(--mut)] hover:opacity-70"
+        }`}
+      >
+        <Pin size={14} aria-hidden="true" className={pinned ? "fill-current" : ""} />
+      </button>
+    );
+  };
+
+  // 关闭/归档开关（体验批二）：CLI=关闭终端（硬杀进历史）；APP=软归档
+  // （任意状态可归档、不自动回归，可从历史页移回）。
+  // 与主按钮是兄弟节点（不嵌套 button）；命中区 32px 起，触屏指针 44px。
+  const renderCloseAction = (s: Session) => {
+    const label = i18n.t(
+      s.form === "cli" ? "mobile.board.closeTerminalAria" : "mobile.board.archiveAria"
+    );
+    return (
+      <button
+        type="button"
+        hidden={s.windowIdentity !== undefined}
+        data-window-identity={s.windowIdentity}
+        data-testid={`card-close-${s.id}`}
+        aria-label={label}
+        title={label}
+        onClick={(e) => {
+          e.stopPropagation();
+          handleCardClose(s);
+        }}
+        className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full text-[var(--mut)] transition-opacity hover:opacity-70 [@media(pointer:coarse)]:h-11 [@media(pointer:coarse)]:w-11"
+      >
+        {s.form === "cli" ? <Power size={14} /> : <Archive size={14} />}
+      </button>
+    );
+  };
+
+  // 完整卡片 = 原四行结构（工具行 / 会话名 / 最新消息 / 状态）。
+  // 主内容是真 button（键盘可打开），关闭/归档是绝对定位的兄弟 button。
+  const renderSessionCard = (s: Session) => {
+    const edge =
+      theme === "dark" ? TOOL_BRAND_COLORS_DARK[s.agentType] : TOOL_BRAND_COLORS[s.agentType];
+    const title = sessionTitle(s);
+    const selected = selectedSessionKey === boardSessionKey(s);
+    return (
+      <li
+        key={boardSessionKey(s)}
+        data-testid={`session-${s.agentType}-${s.id}`}
+        data-session-key={boardSessionKey(s)}
+        data-window-identity={s.windowIdentity}
+        data-selected={selected ? "true" : "false"}
+        onClick={onOpenSession ? () => onOpenSession(s) : undefined}
+        className={`board-full-card relative overflow-hidden rounded-[var(--rr)] border bg-[var(--cbg)] p-3 ${
+          accent === "edge" ? "pl-4" : ""
+        } ${onOpenSession ? "cursor-pointer" : ""}`}
+        style={{
+          borderColor: selected
+            ? "var(--accent-edge)"
+            : accent === "tint"
+              ? `color-mix(in srgb, ${edge} 28%, var(--cb))`
+              : "var(--cb)",
+          background: selected
+            ? "var(--selected)"
+            : accent === "tint"
+              ? `color-mix(in srgb, ${edge} 7%, var(--cbg))`
+              : "var(--cbg)",
+          boxShadow: "var(--sh)",
+        }}
+      >
+        {/* 品牌点缀（外观配置器四式）：左彩檐（默认）/ 顶部细线 / 淡底渲染（上两行 style）/ 无檐 */}
+        {accent === "edge" && (
+          <span
+            aria-hidden
+            className="absolute inset-y-0 left-0 w-1"
+            style={{ background: edge }}
+          />
+        )}
+        {accent === "top" && (
+          <span
+            aria-hidden
+            className="absolute inset-x-0 top-0 h-[2.5px]"
+            style={{ background: edge }}
+          />
+        )}
+        <button
+          type="button"
+          data-testid={`session-open-${s.agentType}-${s.id}`}
+          onClick={
+            onOpenSession
+              ? (e) => {
+                  e.stopPropagation();
+                  onOpenSession(s);
+                }
+              : undefined
+          }
+          disabled={!onOpenSession}
+          aria-current={selected ? "page" : undefined}
+          className={`block w-full text-left ${onOpenSession ? "cursor-pointer" : ""}`}
+        >
+          {/* 首行给右上角置顶/关闭按钮留位，触屏保留 44px 命中区。 */}
+          <span className="board-full-card-meta flex items-center gap-2 pr-[4.5rem] [@media(pointer:coarse)]:pr-[5.75rem]">
+            {/* 桌面组件但零 Tauri 依赖，移动 bundle 可直接 import（控制者裁决） */}
+            <ToolIcon
+              toolId={s.agentType}
+              size={18}
+              className="board-full-card-tool-icon shrink-0"
+            />
+            <span className="shrink-0 text-sm font-semibold">
+              {i18n.t(TOOL_LABEL_KEYS[s.agentType])}
+            </span>
+            <span className="truncate text-xs text-[var(--mut)]">{s.projectName}</span>
+            <span className="ml-auto shrink-0 font-mono text-[11px] text-[var(--mut)]">
+              {s.windowIdentity && !s.lastActivityAt
+                ? i18n.t("mobile.status.windowLabel", { pid: s.pid })
+                : formatRelativeTime(s.lastActivityAt, now)}
+            </span>
+          </span>
+          {/* 副行（P8c 定稿）：标题+最新消息预览（现有数据重新排布，无新 API） */}
+          <span
+            className="board-full-card-detail mt-1 block truncate text-sm font-semibold [@media(pointer:coarse)]:pr-[5.75rem]"
+            title={title}
+          >
+            {title}
+          </span>
+          {s.lastMessage && (
+            <span className="board-full-card-detail mt-0.5 block truncate text-xs text-[var(--mut)] [@media(pointer:coarse)]:pr-[5.75rem]">
+              {s.lastMessage}
+            </span>
+          )}
+          {renderStatusBadge(s)}
+        </button>
+        <span className="board-full-card-actions absolute top-2 right-2 flex items-center gap-0.5">
+          {renderPinAction(s)}
+          {renderCloseAction(s)}
+        </span>
+      </li>
+    );
+  };
+
+  // 紧凑一行：主按钮承载工具/会话名/行内状态/时间；关闭/归档是兄弟按钮。
+  // 项目排序时项目名在组标题（showProject=false），其余排序在副行显示项目。
+  // 行内状态只用彩点 + 未读小标（完整状态文字放进主按钮可达名与 title），
+  // 避免 320px 下状态徽标吃掉会话标题宽度。
+  const renderCompactRow = (s: Session, showProject: boolean) => {
+    const tool = i18n.t(TOOL_LABEL_KEYS[s.agentType]);
+    const meta = showProject && s.projectName ? `${tool} · ${s.projectName}` : tool;
+    const title = sessionTitle(s);
+    const openLabel = openSessionLabel(s);
+    const selected = selectedSessionKey === boardSessionKey(s);
+    return (
+      <li
+        key={boardSessionKey(s)}
+        data-testid={`session-${s.agentType}-${s.id}`}
+        data-session-key={boardSessionKey(s)}
+        data-window-identity={s.windowIdentity}
+        data-selected={selected ? "true" : "false"}
+        onClick={onOpenSession ? () => onOpenSession(s) : undefined}
+        className={`flex items-center gap-0.5 border-b border-[var(--stroke-subtle)] px-0.5 py-0.5 last:border-b-0 ${
+          onOpenSession ? "cursor-pointer" : ""
+        }`}
+        style={
+          selected
+            ? { background: "var(--selected)", boxShadow: "inset 2px 0 0 var(--accent-edge)" }
+            : undefined
+        }
+      >
+        <button
+          type="button"
+          data-testid={`session-open-${s.agentType}-${s.id}`}
+          onClick={
+            onOpenSession
+              ? (e) => {
+                  e.stopPropagation();
+                  onOpenSession(s);
+                }
+              : undefined
+          }
+          disabled={!onOpenSession}
+          aria-label={openLabel}
+          aria-current={selected ? "page" : undefined}
+          title={openLabel}
+          className={`flex min-w-0 flex-1 items-center gap-2 rounded-lg px-2 py-2 text-left ${
+            onOpenSession ? "cursor-pointer" : ""
+          }`}
+        >
+          <ToolIcon toolId={s.agentType} size={16} className="shrink-0" />
+          <span className="min-w-0 flex-1">
+            <span className="block truncate text-sm font-medium" title={title}>
+              {title}
+            </span>
+            <span className="block truncate text-[11px] text-[var(--mut)]">{meta}</span>
+          </span>
+          <span className="inline-flex shrink-0 items-center gap-1" title={statusText(s)}>
+            <span
+              className={`h-2 w-2 rounded-full ${unknownWindow(s) ? "bg-[var(--mut)]" : STATUS_DOT_COLOR[s.status]} ${
+                !unknownWindow(s) && s.status === "waiting" ? "animate-pulse" : ""
+              }`}
+            />
+            {s.unread && (
+              <span className="rounded-full border border-[var(--stroke-subtle)] px-1 text-[10px] font-medium text-[var(--mut)]">
+                {i18n.t("mobile.board.unreadBadge")}
+              </span>
+            )}
+          </span>
+          <span className="shrink-0 font-mono text-[11px] text-[var(--mut)]">
+            {s.windowIdentity && !s.lastActivityAt
+              ? i18n.t("mobile.status.windowLabel", { pid: s.pid })
+              : formatRelativeTime(s.lastActivityAt, now)}
+          </span>
+        </button>
+        {renderPinAction(s)}
+        {renderCloseAction(s)}
+      </li>
+    );
+  };
+
+  // 项目组：标题可折叠（aria-expanded + 明确的收起/展开可达名），折叠只影响本地渲染。
+  // 组标题重名时（同名不同目录）补完整路径：视觉截断、title 暴露全路径，
+  // 收起/展开可达名也带路径，读屏器与悬停都能区分两组。
+  // T04 组级操作：拖拽把手（整组移动）+ 键盘上移/下移按钮；长项目名在 toggle 内
+  // truncate，把手与移动按钮 shrink-0，320px 下不会被挤出屏。未归类组恒最后，不给移序。
+  const renderProjectGroup = (section: (typeof boardView.sections)[number]) => {
+    const collapsed = collapsedProjects.has(section.key);
+    const label = section.label ?? i18n.t("mobile.board.ungrouped");
+    const pathSuffix = section.labelCollision && section.projectPath ? section.projectPath : null;
+    const displayLabel = pathSuffix
+      ? i18n.t("mobile.board.projectWithPath", { project: label, path: pathSuffix })
+      : label;
+    const testKey = section.projectPath ?? "ungrouped";
+    const projectSections = boardView.sections.filter((item) => item.projectPath !== null);
+    const sectionIndex =
+      section.projectPath === null
+        ? -1
+        : projectSections.findIndex((item) => item.key === section.key);
+    const previousPath = sectionIndex > 0 ? projectSections[sectionIndex - 1].projectPath : null;
+    const nextPath =
+      sectionIndex >= 0 && sectionIndex < projectSections.length - 1
+        ? projectSections[sectionIndex + 1].projectPath
+        : null;
+    const isDragging = projectDrag?.path === section.projectPath;
+    const isDropTarget = projectDrag?.targetPath === section.projectPath && !isDragging;
+    const dragLabel = i18n.t("mobile.board.dragProjectAria", { project: displayLabel });
+    const moveUpLabel = i18n.t("mobile.board.moveProjectUpAria", { project: displayLabel });
+    const moveDownLabel = i18n.t("mobile.board.moveProjectDownAria", { project: displayLabel });
+    return (
+      <section
+        key={section.key}
+        data-testid={`project-group-${testKey}`}
+        data-project-path={section.projectPath ?? undefined}
+        data-dragging={isDragging ? "true" : undefined}
+        data-drop-target={isDropTarget ? "true" : undefined}
+        className={`rounded-lg ${
+          isDropTarget ? "bg-[var(--selected)] ring-1 ring-[var(--accent-edge)]" : ""
+        } ${isDragging ? "opacity-60" : ""}`}
+      >
+        <div className="flex items-center gap-0.5">
+          {section.projectPath !== null && (
+            <button
+              type="button"
+              data-testid={`project-drag-${testKey}`}
+              // 指针专用把手：不进键盘 Tab 序、不对读屏器暴露（键盘用户用右侧上移/下移按钮；
+              // 纯图标按钮无独立键盘语义，避免读屏器出现一个「点了没反应」的控件）。
+              tabIndex={-1}
+              aria-hidden="true"
+              title={dragLabel}
+              onPointerDown={(e) => {
+                if (e.pointerType === "mouse" && e.button !== 0) return;
+                const handle = e.currentTarget;
+                const path = section.projectPath as string;
+                try {
+                  handle.setPointerCapture?.(e.pointerId);
+                } catch {
+                  /* 不支持指针捕获的环境：window 监听 + blur 取消兜底 */
+                }
+                projectDragRef.current = {
+                  path,
+                  targetPath: null,
+                  pointerId: typeof e.pointerId === "number" ? e.pointerId : null,
+                  handle,
+                };
+                setProjectDrag({ path, targetPath: null });
+                e.preventDefault();
+              }}
+              onPointerCancel={() => endProjectDrag(false)}
+              onLostPointerCapture={() => endProjectDrag(false)}
+              className="flex h-7 w-7 shrink-0 cursor-grab touch-none items-center justify-center rounded-lg text-[var(--mut)] hover:bg-[var(--selected)] [@media(pointer:coarse)]:h-11 [@media(pointer:coarse)]:w-11"
+            >
+              <GripVertical size={13} aria-hidden="true" />
+            </button>
+          )}
+          <button
+            type="button"
+            data-testid={`project-group-toggle-${testKey}`}
+            aria-expanded={!collapsed}
+            aria-label={i18n.t(
+              collapsed ? "mobile.board.expandProjectAria" : "mobile.board.collapseProjectAria",
+              { project: displayLabel }
+            )}
+            onClick={() => toggleProjectCollapsed(section.key)}
+            className="flex min-w-0 flex-1 items-center gap-1.5 rounded-lg px-1.5 py-1 text-left"
+          >
+            <ChevronRight
+              size={13}
+              aria-hidden="true"
+              className={`shrink-0 text-[var(--mut)] transition-transform ${
+                collapsed ? "" : "rotate-90"
+              }`}
+            />
+            <Folder size={13} aria-hidden="true" className="shrink-0 text-[var(--mut)]" />
+            <span className="min-w-0 flex-1">
+              <span className="block truncate text-xs font-semibold text-[var(--tx)]">{label}</span>
+              {pathSuffix && (
+                <span
+                  data-testid="project-group-path"
+                  className="block truncate text-[10px] text-[var(--mut)]"
+                  title={pathSuffix}
+                >
+                  {pathSuffix}
+                </span>
+              )}
+            </span>
+            <span className="shrink-0 font-mono text-[11px] text-[var(--mut)]">
+              {section.sessions.length}
+            </span>
+          </button>
+          {section.projectPath !== null && (
+            <span className="flex shrink-0 items-center">
+              <button
+                type="button"
+                data-testid={`project-move-up-${testKey}`}
+                aria-label={moveUpLabel}
+                title={moveUpLabel}
+                disabled={previousPath === null}
+                onClick={() => {
+                  if (previousPath !== null)
+                    moveProjectGroup(section.projectPath as string, previousPath);
+                }}
+                className="flex h-7 w-7 items-center justify-center rounded-lg text-[var(--mut)] hover:bg-[var(--selected)] disabled:opacity-30 disabled:hover:bg-transparent [@media(pointer:coarse)]:h-11 [@media(pointer:coarse)]:w-11"
+              >
+                <ChevronUp size={13} aria-hidden="true" />
+              </button>
+              <button
+                type="button"
+                data-testid={`project-move-down-${testKey}`}
+                aria-label={moveDownLabel}
+                title={moveDownLabel}
+                disabled={nextPath === null}
+                onClick={() => {
+                  if (nextPath !== null) moveProjectGroup(section.projectPath as string, nextPath);
+                }}
+                className="flex h-7 w-7 items-center justify-center rounded-lg text-[var(--mut)] hover:bg-[var(--selected)] disabled:opacity-30 disabled:hover:bg-transparent [@media(pointer:coarse)]:h-11 [@media(pointer:coarse)]:w-11"
+              >
+                <ChevronDown size={13} aria-hidden="true" />
+              </button>
+            </span>
+          )}
+        </div>
+        {!collapsed &&
+          (preferences.view.density === "full" ? (
+            <ul className="mt-1.5 space-y-2.5" data-density="full">
+              {section.sessions.map(renderSessionCard)}
+            </ul>
+          ) : (
+            <ul
+              className="mt-1 overflow-hidden rounded-[var(--rr)] border border-[var(--stroke)] bg-[var(--cbg)]"
+              data-density="compact"
+            >
+              {section.sessions.map((s) => renderCompactRow(s, false))}
+            </ul>
+          ))}
+      </section>
+    );
+  };
+
+  // 置顶区（规范 §2.2）：三种排序 / 两种密度共享，位于主体之前；无匹配不渲染。
+  // 项目排序时位于项目组之外，紧凑行仍显示项目来源（showProject=true）。
+  const renderPinnedSection = () => {
+    const pinned = boardView.pinned;
+    if (!pinned) return null;
+    return (
+      <section
+        data-testid="pinned-section"
+        aria-label={i18n.t("mobile.board.pinnedSection")}
+        className="mb-2"
+      >
+        <div className="flex items-center gap-1.5 px-1.5 py-1">
+          <Pin size={13} aria-hidden="true" className="shrink-0 text-[var(--accent-label)]" />
+          <span className="text-xs font-semibold text-[var(--mut)]">
+            {i18n.t("mobile.board.pinnedSection")}
+          </span>
+        </div>
+        {preferences.view.density === "full" ? (
+          <ul className="space-y-2.5" data-density="full">
+            {pinned.sessions.map(renderSessionCard)}
+          </ul>
+        ) : (
+          <ul
+            className="overflow-hidden rounded-[var(--rr)] border border-[var(--stroke)] bg-[var(--cbg)]"
+            data-density="compact"
+          >
+            {pinned.sessions.map((s) => renderCompactRow(s, true))}
+          </ul>
+        )}
+      </section>
+    );
+  };
+
+  const renderBoardSections = () => {
+    const pinnedSection = renderPinnedSection();
+    if (preferences.view.sort === "project") {
+      return (
+        <>
+          {pinnedSection}
+          {boardView.sections.length > 0 && (
+            <div className="space-y-2" data-testid="project-groups">
+              {boardView.sections.map(renderProjectGroup)}
+            </div>
+          )}
+        </>
+      );
+    }
+    const visible = boardView.sections[0]?.sessions ?? [];
+    return (
+      <>
+        {pinnedSection}
+        {visible.length > 0 &&
+          (preferences.view.density === "full" ? (
+            <ul className="space-y-2.5" data-testid="board-list" data-density="full">
+              {visible.map(renderSessionCard)}
+            </ul>
+          ) : (
+            <ul
+              className="overflow-hidden rounded-[var(--rr)] border border-[var(--stroke)] bg-[var(--cbg)]"
+              data-testid="board-list"
+              data-density="compact"
+            >
+              {visible.map((s) => renderCompactRow(s, true))}
+            </ul>
+          ))}
+      </>
+    );
+  };
+
   return (
-    <div className="min-h-screen bg-[var(--pg)] px-4 py-4 [font-family:var(--font-ui)] text-[var(--tx)]">
-      {/* 品牌行（P8a+P8b 常驻改）：logo + Tuvis 常驻（不随 host 拉取成败进退）；
-          版本号与本机名仍依赖 host，未拉到时静默隐藏。
-          logo 双份随主题切换（亮色用浅底版、暗色用深底版，dark: 变体与全站约定一致） */}
-      <header className="flex items-center gap-2 pt-4 pb-2">
-        <img src={logoLight} alt="" className="h-7 w-7 rounded-lg dark:hidden" />
-        <img src={logoDark} alt="" className="hidden h-7 w-7 rounded-lg dark:block" />
-        <span className="text-lg font-bold">Tuvis</span>
-        {host && (
+    <div
+      ref={boardRootRef}
+      data-testid="board-root"
+      data-compact-header={compactHeader ? "true" : "false"}
+      className="surface-board min-h-screen px-4 py-4 [font-family:var(--font-ui)] text-[var(--tx)]"
+    >
+      {/* C11：手机首页唯一一排顶栏——兔维斯标识 + Tuvis + 新建/历史/音量/皮肤/
+          文字大小 + 齿轮。不再有独立品牌区或「会话看板」标题；音量/皮肤/文字在
+          容器过窄（compactHeader）时收进齿轮（远程设置页）。 */}
+      <header className="flex items-center gap-1.5 pt-3 pb-2">
+        <img src={logoLight} alt="" className="h-7 w-7 shrink-0 rounded-lg dark:hidden" />
+        <img src={logoDark} alt="" className="hidden h-7 w-7 shrink-0 rounded-lg dark:block" />
+        {/* A2 复审：极端窄宽 + 粗指针下按钮组占 5×44px；品牌标题可收缩截断，
+            确保先截标题、绝不裁按钮。文字保留（仅在空间不足时省略号）。 */}
+        <span className="min-w-0 truncate text-lg font-bold">Tuvis</span>
+        {!compactHeader && host && (
           <>
-            <span className="font-mono text-xs text-[var(--mut)]">v{host.version}</span>
-            <span className="ml-auto text-sm">{host.name}</span>
+            <span className="hidden shrink-0 font-mono text-xs text-[var(--mut)] min-[560px]:inline">
+              v{host.version}
+            </span>
+            <span className="hidden min-w-0 truncate text-sm text-[var(--mut)] min-[560px]:inline">
+              {host.name}
+            </span>
           </>
         )}
-      </header>
-      {/* 标题行右端常驻 P8f 主题切换 + 提示音开关（不随 host 拉取成败进退）：
-          图标 + 可达名描述「点下去切到什么」，aria-label 供测试与无障碍精确定位。
-          会话计数在窄屏会让位（主题/音效两个按钮优先）——计数是信息、按钮是操作 */}
-      <header className="mb-3 flex items-baseline justify-between">
-        <h1 className="text-lg font-semibold text-[var(--tx)]">{i18n.t("mobile.board.title")}</h1>
-        <span className="flex items-center gap-2">
-          <button
-            type="button"
-            data-testid="create-open"
-            onClick={() => setCreateOpen(true)}
-            className="rounded-full border border-[var(--cb)] bg-[var(--cbg)] px-2.5 py-1 text-xs text-[var(--mut)]"
-            aria-label={i18n.t("mobile.board.createAria")}
-          >
-            {i18n.t("mobile.board.create")}
-          </button>
-          <button
-            type="button"
-            onClick={onOpenHistory}
-            className="rounded-full border border-[var(--cb)] bg-[var(--cbg)] px-2.5 py-1 text-xs text-[var(--mut)]"
-            aria-label={i18n.t("mobile.board.historyAria")}
-          >
-            {i18n.t("mobile.board.history")}
-          </button>
-          <span className="hidden text-xs text-[var(--mut)] sm:inline">
+        {!compactHeader && (
+          <span className="hidden shrink-0 text-xs text-[var(--mut)] sm:inline">
             {data
               ? i18n.t("mobile.board.sessionCount", { count: data.totalCount })
               : i18n.t("mobile.board.loading")}
           </span>
+        )}
+        <span
+          className={`ml-auto flex shrink-0 items-center ${compactHeader ? "gap-1" : "gap-1.5"}`}
+        >
           <button
             type="button"
-            data-testid="sound-toggle"
-            onClick={() => setSoundOn(toggleSoundEnabled())}
-            aria-label={i18n.t(soundOn ? "mobile.board.soundOnAria" : "mobile.board.soundOffAria")}
-            aria-pressed={soundOn}
-            title={i18n.t(soundOn ? "mobile.board.soundOnTitle" : "mobile.board.soundOffTitle")}
-            className="rounded-lg border border-[var(--cb)] bg-[var(--cbg)] p-1.5 text-[var(--mut)]"
+            data-testid="create-open"
+            onClick={() => setCreateOpen(true)}
+            className="board-header-btn"
+            aria-label={i18n.t("mobile.board.createAria")}
+            title={i18n.t("mobile.board.createAria")}
           >
-            {soundOn ? <Volume2 size={14} /> : <VolumeX size={14} />}
+            <Plus size={15} aria-hidden="true" />
           </button>
           <button
             type="button"
-            data-testid="theme-toggle"
-            onClick={() => setTheme(toggleTheme())}
-            aria-label={i18n.t(
-              theme === "dark" ? "mobile.board.themeToLight" : "mobile.board.themeToDark"
-            )}
-            className="rounded-lg border border-[var(--cb)] bg-[var(--cbg)] p-1.5 text-[var(--mut)]"
+            data-testid="history-open"
+            onClick={onOpenHistory}
+            className="board-header-btn"
+            aria-label={i18n.t("mobile.board.historyAria")}
+            title={i18n.t("mobile.board.historyAria")}
           >
-            {theme === "dark" ? <Sun size={14} /> : <Moon size={14} />}
+            <Archive size={15} aria-hidden="true" />
           </button>
-          {/* 语言切换（三终端语言自适应 M4 / U4）：换肤图标旁、与同排图标按钮同构
-              （同壳类 + size 14 图标），短码展示当前语言（ZH/EN 自指豁免，见 state 注）；
-              二值切换无三态（U6）。data-testid 供测试精确定位 */}
+          {/* UI-3：分栏是独立入口（不塞进齿轮菜单）；按甲栏**实际宽度**决定是否
+              显示文字，窄栏保留图标 + 可访问名称。 */}
+          {onOpenLayout && (
+            <button
+              type="button"
+              data-testid="board-layout-open"
+              onClick={onOpenLayout}
+              aria-label={i18n.t("mobile.workspace.layoutAria")}
+              title={i18n.t("mobile.workspace.layoutAria")}
+              className="board-header-btn"
+            >
+              <PanelLeft size={15} aria-hidden="true" />
+            </button>
+          )}
+          {!compactHeader && (
+            <>
+              <button
+                type="button"
+                data-testid="sound-toggle"
+                onClick={() => {
+                  toggleSoundEnabled();
+                }}
+                aria-label={i18n.t(
+                  soundOn ? "mobile.board.soundOnAria" : "mobile.board.soundOffAria"
+                )}
+                aria-pressed={soundOn}
+                title={i18n.t(soundOn ? "mobile.board.soundOnTitle" : "mobile.board.soundOffTitle")}
+                className="board-header-btn"
+              >
+                {soundOn ? <Volume2 size={14} /> : <VolumeX size={14} />}
+              </button>
+              <button
+                type="button"
+                data-testid="theme-toggle"
+                onClick={() => {
+                  toggleTheme();
+                }}
+                aria-label={i18n.t(
+                  theme === "dark" ? "mobile.board.themeToLight" : "mobile.board.themeToDark"
+                )}
+                className="board-header-btn"
+              >
+                {theme === "dark" ? <Sun size={14} /> : <Moon size={14} />}
+              </button>
+            </>
+          )}
+          {/* 语言沿用现有入口（低频项不并入齿轮——远程设置页没有语言控件）。 */}
           <button
             type="button"
             data-testid="language-toggle"
             onClick={toggleLanguage}
             aria-label={langToggleLabel}
             title={langToggleLabel}
-            className="flex items-center gap-1 rounded-lg border border-[var(--cb)] bg-[var(--cbg)] p-1.5 text-[var(--mut)]"
+            className="board-header-btn board-header-btn--wide gap-1"
           >
             <Languages size={14} />
-            <span aria-hidden="true" className="text-[10px] leading-none font-medium">
+            <span
+              aria-hidden="true"
+              className={`text-[10px] leading-none font-medium ${compactHeader ? "hidden" : ""}`}
+            >
               {lang === "zh" ? "ZH" : "EN"}
             </span>
+          </button>
+          {/* UI-3：齿轮是**一击直达**远程设置的独立入口（不再先开二级菜单）；
+              分栏由同排的 board-layout-open 独立承担。 */}
+          <button
+            type="button"
+            ref={(element) => {
+              settingsMenuTriggerRef.current = element;
+              if (settingsTriggerRef) settingsTriggerRef.current = element;
+            }}
+            data-testid="board-settings-menu"
+            aria-label={i18n.t("mobile.remoteSettings.open")}
+            title={i18n.t("mobile.remoteSettings.open")}
+            onClick={(event) => onOpenSettings?.(event.currentTarget)}
+            className="board-header-btn"
+          >
+            <Settings size={15} aria-hidden="true" />
           </button>
         </span>
       </header>
 
+      {hostFailed && (
+        <div
+          data-testid="host-identity-failed"
+          role="status"
+          className="mb-3 flex items-center gap-2 rounded-lg bg-amber-500/10 px-3 py-2 text-xs text-amber-700 dark:text-amber-400"
+        >
+          <span className="min-w-0 flex-1">
+            {i18n.t("mobile.workspace.hostIdentityUnavailable")}
+          </span>
+          <button
+            type="button"
+            data-testid="host-identity-retry"
+            onClick={() => setHostRetryNonce((n) => n + 1)}
+            className="shrink-0 rounded-full border border-amber-500/40 bg-[var(--cbg)] px-2.5 py-1 text-[var(--tx)]"
+          >
+            {i18n.t("mobile.workspace.hostIdentityRetry")}
+          </button>
+        </div>
+      )}
+
       {loadError && (
         <p className="mb-3 rounded-lg bg-amber-500/10 px-3 py-2 text-xs text-amber-700 dark:text-amber-400">
           {i18n.t("mobile.board.loadError")}
+        </p>
+      )}
+      {/* C06：偏好未保存的内联常驻提示（不用 toast——自动消失后用户会以为已保存） */}
+      {prefsSaveError && (
+        <p
+          role="status"
+          data-testid="board-prefs-save-failed"
+          className="mb-3 rounded-lg bg-amber-500/10 px-3 py-2 text-xs text-amber-700 dark:text-amber-400"
+        >
+          {i18n.t("mobile.board.prefsSaveError")}
         </p>
       )}
 
@@ -1246,152 +2918,81 @@ export default function Board({
           <button
             type="button"
             onClick={() => setChipsExpanded((v) => !v)}
-            className="shrink-0 rounded-full border border-[var(--cb)] bg-[var(--cbg)] px-3 py-1 text-xs text-[var(--mut)]"
+            className="inline-flex min-h-8 shrink-0 items-center rounded-full border border-[var(--cb)] bg-[var(--cbg)] px-3 text-xs text-[var(--mut)]"
           >
             {chipsExpanded ? i18n.t("mobile.board.collapse") : i18n.t("mobile.board.expand")}
           </button>
         )}
       </div>
 
-      {sessions.length === 0 ? (
+      {/* T03 两个独立分段控件（工具 chips 行之下、列表之上）：排序与密度互不影响，
+          切换只改本地视图状态（T04：同时写入浏览器偏好）；当前工具过滤、会话选中与
+          滚动容器均保留。role=group + aria-label 给读屏器提供「这一组按钮在控制什么」，
+          aria-pressed 表达当前选中（T01 .ui-tab 提供选中底/边/字重与键盘焦点）。 */}
+      <div className="mb-3 flex flex-wrap items-center gap-2" data-testid="board-view-controls">
+        <div
+          role="group"
+          aria-label={i18n.t("mobile.board.sortGroupAria")}
+          className="inline-flex items-center gap-0.5 rounded-lg border border-[var(--stroke)] bg-[var(--control-fill)] p-[3px]"
+        >
+          {BOARD_SORTS.map((sort) => (
+            <button
+              key={sort}
+              type="button"
+              data-testid={`board-sort-${sort}`}
+              aria-pressed={preferences.view.sort === sort}
+              onClick={() => updateView({ sort })}
+              className="ui-tab"
+            >
+              {i18n.t(SORT_LABEL_KEYS[sort])}
+            </button>
+          ))}
+        </div>
+        <div
+          role="group"
+          aria-label={i18n.t("mobile.board.densityGroupAria")}
+          className="inline-flex items-center gap-0.5 rounded-lg border border-[var(--stroke)] bg-[var(--control-fill)] p-[3px]"
+        >
+          {BOARD_DENSITIES.map((density) => (
+            <button
+              key={density}
+              type="button"
+              data-testid={`board-density-${density}`}
+              aria-pressed={preferences.view.density === density}
+              onClick={() => updateView({ density })}
+              className="ui-tab"
+            >
+              {i18n.t(DENSITY_LABEL_KEYS[density])}
+            </button>
+          ))}
+        </div>
+      </div>
+
+      {filteredSessions.length === 0 ? (
         <p className="py-16 text-center text-sm text-[var(--mut)]">
           {filteredOut ? i18n.t("mobile.board.filteredEmpty") : i18n.t("mobile.board.empty")}
         </p>
       ) : (
-        <ul className="space-y-2.5">
-          {sessions.map((s) => {
-            const edge =
-              theme === "dark"
-                ? TOOL_BRAND_COLORS_DARK[s.agentType]
-                : TOOL_BRAND_COLORS[s.agentType];
-            // 窗口卡「回合状态是否已知」由服务端显式字段 `runtimeStateKnown`
-            // 决定（unknown/缺席 = 未知），**不按活动时间反推**——标题、摘要与
-            // 更新时间可以独立存在，状态未知不再连带把时间标签换成窗口 PID。
-            // 旧主机缺该字段时保留原判据兼容。
-            const runtimeStateKnown = (s as Session & { runtimeStateKnown?: boolean })
-              .runtimeStateKnown;
-            const windowStatusKnown =
-              s.windowIdentity === undefined ||
-              (runtimeStateKnown !== undefined ? runtimeStateKnown : s.lastActivityAt !== "");
-            const primaryTimeLabel =
-              s.windowIdentity && s.lastActivityAt === ""
-                ? i18n.t("mobile.status.windowLabel", { pid: s.pid })
-                : formatRelativeTime(s.lastActivityAt, now);
-            const windowBadgeUnknown = Boolean(s.windowIdentity) && !windowStatusKnown;
-            return (
-              <li
-                key={boardSessionKey(s)}
-                data-window-identity={s.windowIdentity}
-                onClick={onOpenSession ? () => onOpenSession(s) : undefined}
-                className={`relative overflow-hidden rounded-[var(--rr)] border bg-[var(--cbg)] p-3 ${
-                  accent === "edge" ? "pl-4" : ""
-                } ${onOpenSession ? "cursor-pointer" : ""}`}
-                style={{
-                  borderColor:
-                    accent === "tint" ? `color-mix(in srgb, ${edge} 28%, var(--cb))` : "var(--cb)",
-                  background:
-                    accent === "tint" ? `color-mix(in srgb, ${edge} 7%, var(--cbg))` : "var(--cbg)",
-                  boxShadow: "var(--sh)",
-                }}
-              >
-                {/* 品牌点缀（外观配置器四式，spec §5）：左彩檐（默认）/ 顶部细线 /
-                  淡底渲染（上两行 style）/ 无檐。识别色查台账两表（夜间黑系自动
-                  切换为提亮灰阶，见台账「夜间皮肤处理规则」） */}
-                {accent === "edge" && (
-                  <span
-                    aria-hidden
-                    className="absolute inset-y-0 left-0 w-1"
-                    style={{ background: edge }}
-                  />
-                )}
-                {accent === "top" && (
-                  <span
-                    aria-hidden
-                    className="absolute inset-x-0 top-0 h-[2.5px]"
-                    style={{ background: edge }}
-                  />
-                )}
-                {/* 主行（P8c 定稿）：工具图标+工具名+项目名 … 相对时长（mono）+ 关闭/归档开关。
-                  状态从行尾裸圆点升级为标题行下的「点+文字」淡底徽标 */}
-                <div className="flex items-center gap-2">
-                  {/* 桌面组件但零 Tauri 依赖，移动 bundle 可直接 import（控制者裁决） */}
-                  <ToolIcon toolId={s.agentType} size={18} className="shrink-0" />
-                  <span className="shrink-0 text-sm font-semibold">
-                    {i18n.t(TOOL_LABEL_KEYS[s.agentType])}
-                  </span>
-                  <span className="truncate text-xs text-[var(--mut)]">{s.projectName}</span>
-                  <span className="ml-auto shrink-0 font-mono text-[11px] text-[var(--mut)]">
-                    {primaryTimeLabel}
-                  </span>
-                  {/* 关闭/归档开关（体验批二，状态点左侧）：CLI=关闭终端（硬杀进历史）；
-                    APP=软归档（等同桌面端叉掉：任意状态可归档、不自动回归，可从
-                    历史页移回）。stopPropagation 防触发卡片点击进详情 */}
-                  <button
-                    type="button"
-                    hidden={s.windowIdentity !== undefined}
-                    key={`close-${boardSessionKey(s)}`}
-                    data-window-identity={s.windowIdentity}
-                    data-testid={`card-close-${s.id}`}
-                    aria-label={i18n.t(
-                      s.form === "cli"
-                        ? "mobile.board.closeTerminalAria"
-                        : "mobile.board.archiveAria"
-                    )}
-                    title={i18n.t(
-                      s.form === "cli"
-                        ? "mobile.board.closeTerminalAria"
-                        : "mobile.board.archiveAria"
-                    )}
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      handleCardClose(s);
-                    }}
-                    className="shrink-0 rounded-full p-1 text-[var(--mut)] transition-opacity hover:opacity-70"
-                  >
-                    {s.form === "cli" ? <Power size={13} /> : <Archive size={13} />}
-                  </button>
-                </div>
-                {/* 副行（P8c 定稿）：标题+最新消息预览（现有数据重新排布，无新 API） */}
-                <p className="mt-1 truncate text-sm font-semibold">
-                  {s.title ?? i18n.t("mobile.board.untitled")}
-                </p>
-                {s.lastMessage && (
-                  <p className="mt-0.5 truncate text-xs text-[var(--mut)]">{s.lastMessage}</p>
-                )}
-                <span
-                  className={`mt-2 inline-flex items-center gap-1.5 rounded-full px-2.5 py-0.5 text-[11px] font-medium ${
-                    windowBadgeUnknown
-                      ? "bg-[var(--cb)] text-[var(--mut)]"
-                      : BADGE_CLASS[STATUS_COLOR_KIND[s.status]]
-                  }`}
-                >
-                  <span
-                    className={`h-1.5 w-1.5 rounded-full bg-current ${
-                      s.status === "waiting" ? "animate-pulse" : ""
-                    }`}
-                  />
-                  {i18n.t(
-                    windowBadgeUnknown ? "mobile.status.windowUnknown" : STATUS_LABEL_KEYS[s.status]
-                  )}
-                  {s.unread ? i18n.t("mobile.board.unreadSuffix") : ""}
-                </span>
-              </li>
-            );
-          })}
-        </ul>
+        renderBoardSections()
       )}
 
       {/* 新建会话面板（Phase C C11）：全屏浮层。受管名单（P8d host 载荷）+ 安装探测
           名单（P1-9）与看板快照透传——done 后等新卡上板即以真实 Session 复用
           onOpenSession（App.setSelected）跳详情，不新造路由 */}
-      {createOpen && (
-        <CreateSessionSheet
-          enabledTools={enabledTools}
-          installedTools={installedTools}
-          boardSessions={data?.sessions ?? []}
-          onOpenSession={onOpenSession}
-          onClose={() => setCreateOpen(false)}
-        />
+      {(createOpen || createActive) && (
+        <div hidden={!createOpen}>
+          <CreateSessionSheet
+            visible={createOpen}
+            enabledTools={enabledTools}
+            installedTools={installedTools}
+            boardSessions={data?.sessions ?? []}
+            hostName={host?.name ?? null}
+            hostId={host?.hostId ?? null}
+            onOpenSession={onOpenSession}
+            onActivityChange={setCreateActive}
+            onClose={() => setCreateOpen(false)}
+          />
+        </div>
       )}
     </div>
   );

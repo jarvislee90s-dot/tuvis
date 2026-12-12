@@ -26,7 +26,7 @@ use multi_agents_manager_lib::remote::pairing::{
 use multi_agents_manager_lib::remote::server::{router, RemoteState};
 use multi_agents_manager_lib::services::codex_control::{
     payload_hash, ActionContext, ActionKind, ActionPayload, ActionReceipt, ActionState,
-    ActionStore, ControlRoute, Delivery, ThreadKey,
+    ActionStore, ControlRoute, Delivery, QueuePauseClear, ThreadKey,
 };
 use multi_agents_manager_lib::services::codex_desktop_ipc::adapter::{
     Connector, DesktopIpcAdapter,
@@ -39,6 +39,7 @@ use multi_agents_manager_lib::services::codex_desktop_ipc::profile::{
 use multi_agents_manager_lib::session::{
     AgentType, ProcessForm, Session, SessionStatus, SessionsResponse,
 };
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 use tokio::io::DuplexStream;
@@ -181,6 +182,7 @@ fn codex_app_session(id: &str) -> Session {
         form: ProcessForm::App,
         jump_supported: false,
         unread: false,
+        turn_termination: multi_agents_manager_lib::session::TurnTermination::Unknown,
         unread_turned_green_at_ms: None,
         dsh_instance_id: None,
         dsh_subagent: None,
@@ -246,6 +248,7 @@ fn question_message_page(
                     .into(),
             ),
             collapsed: false,
+            event_id: None,
             media: Vec::new(),
             blocks: Vec::new(),
         }],
@@ -506,13 +509,23 @@ fn fixture_on(
         board_snapshot_source: None,
         // 动作路径同源（Task 4）：镜像 session_source 的数据，保证动作端点测试
         // 切到新鲜源后仍能定位会话
-        fresh_session_source: {
+        fresh_session_snapshot: {
             let sessions = sessions.clone();
-            Box::new(move || SessionsResponse {
-                sessions: sessions.clone(),
-                total_count: sessions.len(),
-                waiting_count: 0,
-            })
+            Box::new(
+                move |_| multi_agents_manager_lib::adapter::scan_bus::FreshSnapshot {
+                    data: SessionsResponse {
+                        sessions: sessions.clone(),
+                        total_count: sessions.len(),
+                        waiting_count: 0,
+                    },
+                    epoch: 1,
+                    degraded: false,
+                    scanned_at: std::time::Instant::now(),
+                    relay_observations: Vec::new(),
+                    window_creations: Default::default(),
+                    version: 1,
+                },
+            )
         },
         pairing_counter: Box::new(Vec::new),
         board_hidden_ids: Box::new(Vec::new),
@@ -521,7 +534,12 @@ fn fixture_on(
         unread_mark_read: Arc::new(|_, _, _| ()),
         session_close: Arc::new(|_| Ok(())),
         store,
-        host_source: Box::new(|| serde_json::json!({ "host": { "name": "t" } })),
+        // C04 起确认类写端点（session-send 等）在任何副作用前核对
+        // `expectedHostId`，缺字段即 409 host_changed；夹具必须下发稳定 hostId。
+        host_source: Box::new(
+            || serde_json::json!({ "host": { "name": "t", "hostId": TEST_HOST_ID } }),
+        ),
+        confirm_source: Box::new(|_, _, _| Err("测试桩：未注入严格确认源".to_string())),
         message_source: Box::new(move |agent: &str, sid: &str, _limit: usize| {
             if agent == "codex" && has_question_page {
                 Ok(question_message_page(sid))
@@ -546,7 +564,9 @@ fn fixture_on(
         resume_spawner: Arc::new(|_: &multi_agents_manager_lib::inject::resume::SpawnSpec| Ok(())),
         create_hub: Arc::new(multi_agents_manager_lib::remote::server::CreateTaskHub::stub()),
         archive_source: Box::new(Vec::new),
-        archive_delete: Arc::new(|_: Option<&str>| 0usize),
+        archive_delete: Arc::new(
+            |_: Option<&multi_agents_manager_lib::database::ArchiveDeleteTarget>| 0usize,
+        ),
         confirm_probe: Arc::new(|_, _, _| true),
         dialog_probe: Arc::new(|_, _| None),
         screen_probe: Arc::new(|_, _| None),
@@ -583,6 +603,28 @@ impl Fixture {
             host_id: "local".into(),
             thread_id: THREAD.into(),
         }
+    }
+
+    fn pause_token(&self) -> Option<String> {
+        self.hub_store()
+            .queue_pause(&self.thread_key())
+            .expect("query pause identity")
+            .and_then(|pause| pause.pause_token)
+    }
+
+    fn queue_resume_body(&self) -> String {
+        serde_json::json!({
+            "sessionId": THREAD,
+            "pauseToken": self.pause_token(),
+        })
+        .to_string()
+    }
+
+    fn clear_current_pause(&self) -> QueuePauseClear {
+        let pause_token = self.pause_token();
+        self.hub_store()
+            .clear_queue_pause(&self.thread_key(), pause_token.as_deref())
+            .expect("clear pause")
     }
 
     fn codex_audits(&self) -> Vec<multi_agents_manager_lib::database::dao::write_audit::AuditRow> {
@@ -627,6 +669,70 @@ fn req(
     cookie: Option<&str>,
     body: Option<String>,
 ) -> axum::http::Request<axum::body::Body> {
+    let uri = with_fixture_thread_identity(uri);
+    let mut b = axum::http::Request::builder()
+        .method(method)
+        .uri(uri.as_str());
+    if body.is_some() {
+        b = b.header("content-type", "application/json");
+    }
+    if let Some(c) = cookie {
+        b = b.header("cookie", c);
+    }
+    let body = body
+        .map(|raw| with_fixture_expected_host_id(uri.as_str(), raw))
+        .unwrap_or_default();
+    b.body(axum::body::Body::from(body)).unwrap()
+}
+
+/// **C04 / C-1**：Codex 三读端点（GET /codex/thread、/thread/messages、
+/// /thread/events）在解析 thread 之前核对宿主与工具身份；缺 `agent_type` /
+/// `expected_host_id` 一律可识别错误。本夹具把 GET 请求补成**生产页面形态**
+/// （`agent_type=codex` + 夹具 hostId），使既有投影/分页/SSE 用例继续验证读取
+/// 语义。缺身份与错工具的反例见 `c04_tool_scoped_targets` 与专文用例。
+fn with_fixture_thread_identity(uri: &str) -> String {
+    let Some((path, query)) = uri.split_once('?') else {
+        return uri.to_string();
+    };
+    if !matches!(
+        path,
+        "/m/api/v1/codex/thread"
+            | "/m/api/v1/codex/thread/messages"
+            | "/m/api/v1/codex/thread/events"
+    ) {
+        return uri.to_string();
+    }
+    let mut params: Vec<(String, String)> = query
+        .split('&')
+        .filter(|pair| !pair.is_empty())
+        .map(|pair| {
+            let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
+            (k.to_string(), v.to_string())
+        })
+        .collect();
+    if !params.iter().any(|(k, _)| k == "agent_type") {
+        params.push(("agent_type".to_string(), "codex".to_string()));
+    }
+    if !params.iter().any(|(k, _)| k == "expected_host_id") {
+        params.push(("expected_host_id".to_string(), TEST_HOST_ID.to_string()));
+    }
+    let joined = params
+        .into_iter()
+        .map(|(k, v)| format!("{k}={v}"))
+        .collect::<Vec<_>>()
+        .join("&");
+    format!("{path}?{joined}")
+}
+
+/// 裸请求构造（**不**补线程身份）：C04 / C-1 三读端点 fail-closed 负例专用——
+/// 必须让请求真的缺 `agent_type` / `expected_host_id`，不能用 [`req`] 的夹具注入
+/// 掩盖。
+fn req_raw(
+    method: &str,
+    uri: &str,
+    cookie: Option<&str>,
+    body: Option<String>,
+) -> axum::http::Request<axum::body::Body> {
     let mut b = axum::http::Request::builder().method(method).uri(uri);
     if body.is_some() {
         b = b.header("content-type", "application/json");
@@ -638,8 +744,39 @@ fn req(
         .unwrap()
 }
 
+/// C04：受保护写端点（本文件的 `/session-send`）在**任何副作用之前**核对
+/// `expectedHostId`——缺字段/空串/不匹配一律 409 host_changed。所有 POST 必经
+/// [`req`]，这里统一为缺字段的 JSON 对象补齐夹具主机 id（`send_body_for` 与
+/// 手工构造的请求体同享）；显式写入的值（含空串/错误 id）原样保留，不覆盖。
+/// 非 JSON / 非对象体（提取器或 handler 先行拒绝的参数校验用例）保持原样。
+fn with_fixture_expected_host_id(uri: &str, body: String) -> String {
+    let path = uri.split('?').next().unwrap_or(uri);
+    if !path.ends_with("/session-send") {
+        return body;
+    }
+    let Ok(mut value) = serde_json::from_str::<serde_json::Value>(&body) else {
+        return body;
+    };
+    let Some(object) = value.as_object_mut() else {
+        return body;
+    };
+    object
+        .entry("expectedHostId".to_string())
+        .or_insert_with(|| serde_json::json!(TEST_HOST_ID));
+    // C04 / C-6：同 id 跨工具会话隔离后 `agentType` 必填（缺 = 400 tool_required）。
+    // 夹具会话在此文件内只有 codex 与 claude 两种；显式提供的值原样保留。
+    object
+        .entry("agentType".to_string())
+        .or_insert_with(|| serde_json::json!("codex"));
+    value.to_string()
+}
+
 const COOKIE: &str = "mam_device=dev-1";
 const THREAD: &str = "0f1e2d3c-1111-4222-8333-444455556666";
+/// C04 夹具主机的稳定 hostId（与 `fixture_on` 的 `host_source` 同源）。
+/// 受保护写端点（含 `/session-send`）缺 `expectedHostId` 即 fail-closed 409，
+/// 故测试请求默认补齐该字段；显式提供（含空串/错误 id）绝不覆盖。
+const TEST_HOST_ID: &str = "test-host-stable";
 
 async fn body_string(b: axum::http::Response<axum::body::Body>) -> String {
     use http_body_util::BodyExt;
@@ -652,8 +789,13 @@ fn send_body(text: &str, action_id: Option<&str>, queue_only: bool) -> String {
 }
 
 /// 同 [`send_body`]，session_id 可指定（跨 thread 用例用）。
+/// C04：`expectedHostId` 必须与夹具主机 host_source 同源（缺字段 = 409 host_changed）。
 fn send_body_for(text: &str, action_id: Option<&str>, queue_only: bool, session: &str) -> String {
-    let mut v = serde_json::json!({ "sessionId": session, "text": text });
+    let mut v = serde_json::json!({
+        "sessionId": session,
+        "text": text,
+        "expectedHostId": TEST_HOST_ID,
+    });
     if let Some(a) = action_id {
         v["actionId"] = serde_json::json!(a);
     }
@@ -899,6 +1041,100 @@ async fn sse_snapshot_carries_boot_instance_version() {
         serde_json::json!(boot),
         "SSE 与 GET 的 instanceId 必须同源（hub 世系）"
     );
+}
+
+// ============================================================
+// C04 / C-1：Codex 三读端点的宿主 + 工具身份门（生产入口反例）
+// ============================================================
+//
+// 评审缺陷：三读端点在**宿主解析之前**按 `session_id` 取第一个会话——同地址换宿主
+// 且两端有同 id 会话时，B 的正文可能进入 A 页面。修复后所有读路径先过
+// `thread_identity_gate`：缺宿主 → 409 host_changed；缺工具 → 400 tool_required；
+// 工具不符 → 409 tool_mismatch。三条都在**建流/投影/分页之前**拒绝。
+
+/// 三读端点共同的反例矩阵（`req_raw` = 不补夹具身份，确保请求真的缺字段）。
+#[tokio::test]
+async fn thread_reads_reject_missing_or_foreign_identity_before_reading() {
+    let f = fixture_ipc(vec![codex_app_session(THREAD)]);
+    let app = f.app.clone();
+    let thread_uri = format!("/m/api/v1/codex/thread?session_id={THREAD}");
+    let messages_uri =
+        format!("/m/api/v1/codex/thread/messages?session_id={THREAD}&history_token=stub");
+    let events_uri = format!("/m/api/v1/codex/thread/events?session_id={THREAD}");
+
+    // ① 缺宿主（有工具、无 expected_host_id）→ 409 host_changed。
+    for uri in [&thread_uri, &messages_uri, &events_uri] {
+        let v = f
+            .app
+            .clone()
+            .oneshot(req_raw(
+                "GET",
+                &format!("{uri}&agent_type=codex"),
+                Some(COOKIE),
+                None,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(v.status(), 409, "缺宿主必须 409：{uri}");
+        let body: serde_json::Value = serde_json::from_str(&body_string(v).await).unwrap();
+        assert_eq!(body["error"], "host_changed", "{uri}");
+    }
+
+    // ② 缺工具（有宿主、无 agent_type）→ 400 tool_required。
+    for uri in [&thread_uri, &messages_uri, &events_uri] {
+        let v = app
+            .clone()
+            .oneshot(req_raw(
+                "GET",
+                &format!("{uri}&expected_host_id={TEST_HOST_ID}"),
+                Some(COOKIE),
+                None,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(v.status(), 400, "缺工具必须 400：{uri}");
+        let body: serde_json::Value = serde_json::from_str(&body_string(v).await).unwrap();
+        assert_eq!(body["error"], "tool_required", "{uri}");
+    }
+
+    // ③ 工具不符（宿主对、工具是另一家）→ 409 tool_mismatch。
+    for uri in [&thread_uri, &messages_uri, &events_uri] {
+        let v = app
+            .clone()
+            .oneshot(req_raw(
+                "GET",
+                &format!("{uri}&expected_host_id={TEST_HOST_ID}&agent_type=claude"),
+                Some(COOKIE),
+                None,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(v.status(), 409, "工具不符必须 409：{uri}");
+        let body: serde_json::Value = serde_json::from_str(&body_string(v).await).unwrap();
+        assert_eq!(body["error"], "tool_mismatch", "{uri}");
+    }
+}
+
+/// 正确身份：三读端点仍按原语义服务（防止「一律拒绝」的假修复）。
+#[tokio::test]
+async fn thread_reads_accept_matching_identity() {
+    let mut f = fixture_ipc(vec![codex_app_session(THREAD)]);
+    let peer = f.peer.take().unwrap();
+    let r = f
+        .app
+        .clone()
+        .oneshot(req(
+            "GET",
+            &format!(
+                "/m/api/v1/codex/thread?session_id={THREAD}&expected_host_id={TEST_HOST_ID}&agent_type=codex"
+            ),
+            Some(COOKIE),
+            None,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 200, "正确身份必须放行");
+    drop(peer);
 }
 
 /// thread 不可解析（非 UUID 且无 rollout）→ 404。
@@ -3029,6 +3265,8 @@ async fn claude_session_send_ignores_action_id_key() {
             Some(
                 serde_json::json!({
                     "sessionId": "claude-s-1", "text": "普通消息", "actionId": "not-for-cli",
+                    // C04 / C-6：跨工具会话隔离后目标工具必填（缺 = 400 tool_required）。
+                    "agentType": "claude",
                 })
                 .to_string(),
             ),
@@ -3734,7 +3972,7 @@ async fn production_chain_send_busy_queue_then_idle_relay() {
                             "turn-chain-1": { "id": "turn-chain-1", "type": "turn", "status": "completed", "items": ["u9"] },
                             "t9": { "id": "t9", "type": "turn", "status": "completed", "items": ["u9"] },
                             "u9": { "id": "u9", "type": "user_message", "text": "全链第一条 [mobile iPhone]", "ts": 9 }
-                        }), serde_json::json!([{ "entries": ["turn-chain-1", "t9"] }]))
+                        }), serde_json::json!([{ "entries": ["t9", "turn-chain-1"] }]))
                 }
             }
         }
@@ -4343,12 +4581,21 @@ async fn p2_native_unknown_without_evidence_stays_frozen() {
         store.has_compat_fence(&f.thread_key()).unwrap(),
         "证据不足必须保持屏障（该条仍是未知、不被自动重发）"
     );
-    // P11（2026-10-31 用户裁决：「不能卡我其他流程」）：屏障只保护它自己那一行。
-    // 队列里那条内容完全不同的「排队消息」必须能正常接力——旧断言要求「零接力帧」
-    // 正是实机上「空闲也不发、队列永久停摆」的来源。
-    assert!(
-        count_start_turn_frames(&mut peer).await > 0,
-        "屏障不得冻结队列里其它消息的接力"
+    // D24（2026-11-26 复审裁决）：unknown 无回合身份且屏障未解除 → 本线程**自动
+    // 接力**必须停住（不得跳过它派后继）。P6/P11 的 liveness 保留给手动动作
+    //（`p2_unknown_residue_allows_explicit_prioritize`）与其它 Thread。
+    assert_eq!(
+        count_start_turn_frames(&mut peer).await,
+        0,
+        "未决 unknown 未解除前不得自动接力队列里的其它消息"
+    );
+    assert_eq!(
+        store
+            .next_queued(&f.thread_key())
+            .unwrap()
+            .map(|q| q.ctx.action_id),
+        Some("act-p2-q2".to_string()),
+        "排队消息保持 queued，等用户核对/解除"
     );
     f.state.codex_control.stop();
 }
@@ -4438,7 +4685,7 @@ async fn p2_unknown_residue_allows_explicit_prioritize() {
 // P3（2026-10-30 用户裁决）：停止类暂停的终态自动解除与队列自然接力
 // ============================================================
 
-/// P3 正例：打断受理（暂停行绑定目标回合）→ 该回合以终态在场（interrupted +
+/// P3 正例：打断受理（暂停行绑定目标回合）→ 该回合成功完成（completed +
 /// runtime idle）→ settle 自动清除停止类暂停行并按 FIFO 自然接力（无需 resume）。
 #[tokio::test]
 async fn p3_stop_pause_auto_releases_on_turn_terminal_and_relays_fifo() {
@@ -4510,7 +4757,7 @@ async fn p3_stop_pause_auto_releases_on_turn_terminal_and_relays_fifo() {
     assert_eq!(queue["queuePaused"], true, "{queue}");
     assert_eq!(queue["stopPauseAutoResumes"], true, "{queue}");
 
-    // ③ 被停回合终态到场（interrupted + runtime idle）→ settle 自动解除 + FIFO 接力
+    // ③ 被停回合成功完成（completed + runtime idle）→ settle 自动解除 + FIFO 接力
     peer.send(&serde_json::json!({
         "type": "broadcast", "method": "thread-stream-state-changed", "version": 11,
         "sourceClientId": "owner-1",
@@ -4523,7 +4770,7 @@ async fn p3_stop_pause_auto_releases_on_turn_terminal_and_relays_fifo() {
                     "threadRuntimeStatus": { "type": "idle" },
                     "turnHistory": codex_fixture::canonical_turn_history(
                         serde_json::json!({
-                            "t-live": { "id": "t-live", "type": "turn", "status": "interrupted", "items": ["u-live"] },
+                            "t-live": { "id": "t-live", "type": "turn", "status": "completed", "items": ["u-live"] },
                             "u-live": { "id": "u-live", "type": "user_message", "text": "seed", "ts": 1 }
                         }),
                         serde_json::json!([{ "entries": ["t-live"] }])
@@ -4714,7 +4961,7 @@ async fn p3_auto_release_only_stop_class_pauses() {
                     "threadRuntimeStatus": { "type": "idle" },
                     "turnHistory": codex_fixture::canonical_turn_history(
                         serde_json::json!({
-                            "t-live": { "id": "t-live", "type": "turn", "status": "interrupted", "items": ["u-live"] },
+                            "t-live": { "id": "t-live", "type": "turn", "status": "completed", "items": ["u-live"] },
                             "u-live": { "id": "u-live", "type": "user_message", "text": "seed", "ts": 1 }
                         }),
                         serde_json::json!([{ "entries": ["t-live"] }])
@@ -8630,13 +8877,9 @@ async fn send_info_reports_native_pending_and_queue_paused() {
     // 【Gate D Minor-2 钉子（S6 修正轮 2 补）】显式 resume（恢复队列端点的落点）
     // → 回到「未暂停」形态：send-info 不带 queuePaused 字段（serde 缺省 =
     // false 的区分面——暂停中的 true 与恢复后的缺位不得混淆）
-    assert!(
-        f.state
-            .codex_control
-            .router
-            .store()
-            .clear_queue_pause(&f.thread_key())
-            .unwrap(),
+    assert_eq!(
+        f.clear_current_pause(),
+        QueuePauseClear::Cleared,
         "resume 清除在册暂停行"
     );
     let r = f
@@ -8875,7 +9118,7 @@ async fn interrupt_accepted_pauses_queue_resume_and_bypass_flow() {
             "POST",
             "/m/api/v1/codex/queue/resume",
             Some(COOKIE),
-            Some(serde_json::json!({ "sessionId": THREAD }).to_string()),
+            Some(f.queue_resume_body()),
         ))
         .await
         .unwrap();
@@ -8954,6 +9197,141 @@ async fn interrupt_accepted_pauses_queue_resume_and_bypass_flow() {
         "resume 后旧队列队首按 FIFO 接力"
     );
     drop(sse);
+}
+
+/// 最终独立 review：页面核对的 P1 被另一标签先清，新 Turn 随后建立 P2 时，
+/// 迟到的 P1 resume 必须 409，且不得清 P2、写恢复审计、notify_settled 或放出队列。
+#[tokio::test]
+async fn queue_resume_late_pause_identity_never_settles_replacement_pause() {
+    let mut f = fixture_ipc_interrupt(vec![codex_app_session(THREAD)]);
+    let mut peer = f.peer.take().unwrap();
+    let (sse, _) = sse_hold_ensure(&f, &mut peer, THREAD, vec![], "active").await;
+    let r = f
+        .app
+        .clone()
+        .oneshot(req(
+            "POST",
+            "/m/api/v1/session-send",
+            Some(COOKIE),
+            Some(send_body(
+                "迟到恢复仍应排队",
+                Some("act-late-resume"),
+                false,
+            )),
+        ))
+        .await
+        .unwrap();
+    let v: serde_json::Value = serde_json::from_str(&body_string(r).await).unwrap();
+    assert_eq!(v["status"], "codex_queued", "{v}");
+
+    f.hub_store()
+        .set_queue_pause(
+            &f.thread_key(),
+            "interrupt_pending",
+            "pause-p1",
+            Some("turn-p1"),
+        )
+        .unwrap();
+    // idle 下若错误 settle 就具备真实出站条件；P1 本身仍应收住队列。
+    push_snapshot(&mut peer, THREAD, 11, "idle", vec![]).await;
+    wait_snapshot_applied(&f, 11, true).await;
+    let r = f
+        .app
+        .clone()
+        .oneshot(req(
+            "GET",
+            &format!("/m/api/v1/codex/queue?session_id={THREAD}"),
+            Some(COOKIE),
+            None,
+        ))
+        .await
+        .unwrap();
+    let qv: serde_json::Value = serde_json::from_str(&body_string(r).await).unwrap();
+    let p1 = qv["queuePauseToken"].as_str().unwrap().to_string();
+    assert!(qv["stopPauseAutoResumes"].is_boolean(), "{qv}");
+    assert_eq!(p1, "pause-p1", "生产队列视图必须下发用户核对的身份: {qv}");
+
+    assert!(f
+        .hub_store()
+        .clear_queue_pause_owned(&f.thread_key(), &p1)
+        .unwrap());
+    f.hub_store()
+        .set_queue_pause(
+            &f.thread_key(),
+            "interrupt_pending",
+            "pause-p2",
+            Some("turn-p2"),
+        )
+        .unwrap();
+    let _ = drain_frames(&mut peer).await;
+
+    let r = f
+        .app
+        .clone()
+        .oneshot(req(
+            "POST",
+            "/m/api/v1/codex/queue/resume",
+            Some(COOKIE),
+            Some(serde_json::json!({ "sessionId": THREAD, "pauseToken": p1 }).to_string()),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 409);
+    let v: serde_json::Value = serde_json::from_str(&body_string(r).await).unwrap();
+    assert_eq!(v["error"], "queue_pause_changed", "{v}");
+    assert_eq!(f.pause_token().as_deref(), Some("pause-p2"));
+
+    let frames = drain_frames(&mut peer).await;
+    assert!(
+        frames
+            .iter()
+            .all(|frame| frame["method"] != "thread-follower-start-turn"),
+        "409 不得触发 settle/接力出站: {frames:?}"
+    );
+    assert_eq!(f.pause_token().as_deref(), Some("pause-p2"));
+    assert_eq!(
+        f.hub_store()
+            .get_for_device("act-late-resume", "dev-1")
+            .unwrap()
+            .unwrap()
+            .state,
+        ActionState::Queued
+    );
+    assert!(
+        f.codex_audits()
+            .iter()
+            .all(|audit| audit.action != "codex_queue_resume"),
+        "失败恢复不得写成功审计"
+    );
+    drop(sse);
+}
+
+#[tokio::test]
+async fn explicit_queue_resume_without_token_clears_all_pauses() {
+    let f = fixture_ipc(vec![codex_app_session(THREAD)]);
+    for token in ["pause-a", "pause-b"] {
+        assert!(f
+            .hub_store()
+            .set_queue_pause(&f.thread_key(), "priority_hold", token, None)
+            .unwrap());
+    }
+    let r = f
+        .app
+        .clone()
+        .oneshot(req(
+            "POST",
+            "/m/api/v1/codex/queue/resume",
+            Some(COOKIE),
+            Some(serde_json::json!({ "sessionId": THREAD }).to_string()),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 200);
+    assert!(f
+        .hub_store()
+        .queue_pause(&f.thread_key())
+        .unwrap()
+        .is_none());
 }
 
 /// C05（队列展示收纳复审 Q01）端到端验收：真实后端建立暂停的 Q1/Q2 后，composer
@@ -9732,6 +10110,27 @@ async fn idle_takeover_writer_frame_pending_after_router_settlement_keeps_serial
         move |store| Arc::new(CodexControlHub::with_adapter(store, adapter, true)),
         Some(ScriptedPeer::from_stream(server)),
     );
+    // 夹具解耦（N03 首写截止引入后的语义修正）：`wrap_up_ms` 同时是两个上界——
+    // ① RPC 等待/收尾结算上界（`wrap.within(send_fut)`；连接层再取
+    // min(rpc_timeout, wrap)）；② 随帧下发的 `FrameCmd.first_write_deadline`
+    // （writer 在**首字节前**到点即强零投递，封 NotSent `front_budget_exhausted`）。
+    // 旧夹具把两者钉成同一个 2s 值，随后故意先等结算再放行写门：由于两者是**同一
+    // 绝对时刻**，结算发生的瞬间 writer 也把帧按 `front_budget_exhausted` 零写弃掉
+    // ——用例想观察的「Router 已结算但 FrameCmd 仍在写」窗口在新语义下**根本不存在**
+    // （不是被测行为坏了，是窗口被同一个时钟关掉了；「首字节前到点强零投递」是
+    // N03 设计内行为）。
+    //
+    // 先按「rpc_timeout=1s + wrap=10s」拆分实测过，仍不成立：RPC 1s 超时后进入
+    // S3 迟到回执轮询（`late_waitable`），结算被拖到 wrap 到期；而帧的首写截止
+    // 仍是 wrap 同一时刻（实测结算 10003ms → 首写截止早已过 → 零字节）。真正的
+    // 解耦点是「帧首写截止」本身，故改用适配器夹具缝
+    // `set_suppress_frame_first_write_deadline_for_tests(true)`：本次派发不携带
+    // `first_write_deadline`，RPC 等待由 `wrap.within`（2s）结束、writer 侧帧
+    // 仍停在被控 poll_write——窗口恢复存在。生产该缝恒 false（零行为变化）。
+    f.state
+        .codex_control
+        .adapter
+        .set_suppress_frame_first_write_deadline_for_tests(true);
     let mut peer = f.peer.take().unwrap();
     let (sse, _) = sse_hold_ensure(&f, &mut peer, THREAD, vec![], "idle").await;
     let claim_gate = Arc::new(tokio::sync::Notify::new());
@@ -10742,7 +11141,7 @@ async fn idle_takeover_fixture(paused: bool, empty_fence: bool) -> (Fixture, Scr
             .set_queue_pause(&f.thread_key(), "interrupt_accepted", "take-pause", None)
             .unwrap();
     } else {
-        f.hub_store().clear_queue_pause(&f.thread_key()).unwrap();
+        assert_eq!(f.clear_current_pause(), QueuePauseClear::NotPaused);
     }
     if empty_fence {
         orphan_clear_fixture_fence(&f);
@@ -11916,7 +12315,7 @@ async fn takeover_lifecycle_late_receipt_consumed_after_successor_owns_turn() {
 #[tokio::test]
 async fn takeover_lifecycle_second_takeover_succeeds_without_process_restart() {
     let (f, mut peer, client_id) = idle_takeover_fixture(true, false).await;
-    assert!(f.hub_store().clear_queue_pause(&f.thread_key()).unwrap());
+    assert_eq!(f.clear_current_pause(), QueuePauseClear::Cleared);
     assert!(f
         .hub_store()
         .set_queue_pause(&f.thread_key(), "user_hold", "take-pause", None)
@@ -14614,10 +15013,32 @@ async fn f4_revoke_after_upper_check_must_block_first_write_at_writer() {
     // 放行守卫：判定读取撤销 → 拒绝首写
     f.state.codex_control.adapter.set_write_guard_gate(None);
     gate.notify_waiters();
-    let _out = tokio::time::timeout(Duration::from_secs(15), flush_task)
+    let out = tokio::time::timeout(Duration::from_secs(15), flush_task)
         .await
         .expect("flush in time")
         .expect("flush ok");
+    // 收尾回执必须**保持撤销类 Unknown 语义**：若 `seal_dispatch_outcome` 把适配器
+    // 否决封口改写为 `Delivery::NotSent`，settle 会走「明确零投递」臂 `store.finish`
+    // （reserved→rejected）——行已被人工继续事务定格 unknown，finish 的 CAS 必败 →
+    // PersistFailed → 回执变成 `finish_persist_failed`。下方账本断言只查终态行
+    // （已被人工继续事务写定），抓不到这条回退；本断言直接钉 flush 返回的回执，
+    // 使修复 2 的「保持 UnknownDelivery + 原 reason」可被变异证伪。
+    match out.as_ref() {
+        Some(multi_agents_manager_lib::services::codex_control::RouterOutcome::Completed(r)) => {
+            assert_eq!(
+                r.delivery,
+                multi_agents_manager_lib::services::codex_control::Delivery::UnknownDelivery,
+                "flush 回执必须是 Unknown（不得退化为 NotSent/落账失败）：{r:?}"
+            );
+            let code = r.reason_code.as_deref();
+            assert!(
+                code == Some("manual_resume_revoked")
+                    || code == Some("manual_resume_during_dispatch"),
+                "flush 回执必须保持撤销语义（实际 {code:?}）：{r:?}"
+            );
+        }
+        other => panic!("flush 必须返回 Terminal 回执（实际 {other:?}）"),
+    }
     let frames = count_start_turn_frames(&mut peer).await;
     assert_eq!(
         frames, 0,
@@ -14642,10 +15063,8 @@ async fn f4_revoke_after_upper_check_must_block_first_write_at_writer() {
     drop(sse);
 }
 
-/// F4 红轮②：兼容许可在 ensure 前捕获——排队期间关闭自动适配，写出边界不重读
-/// 活门 → 兼容连接（caps.send=true）把尚未写出的普通消息发出。定序：
-/// 未知 build fixture（兼容档已连接）→ 新消息入队（busy 冻结）→ 关闭开关 →
-/// settle 放行 → 断言零帧。红轮：compat 值在 send_text 入口取过、写出时用旧值。
+/// F4②：先建立空闲兼容连接，让直发从已知空闲的快照开始。
+/// 等直发到达写守卫后再关闭自动适配，验证已取得的兼容许可不能绕过活门。
 #[tokio::test]
 async fn f4_auto_adapt_off_must_reread_live_gate_at_write_boundary() {
     let mut f = fixture_unknown_build(vec![codex_app_session(THREAD)]);
@@ -14659,8 +15078,15 @@ async fn f4_auto_adapt_off_must_reread_live_gate_at_write_boundary() {
         })));
     let mut peer = f.peer.take().unwrap();
 
-    // 直发（缺省开、未连接）：HTTP 静态门放行（Unverified+auto=true）→ 直发
-    // 路径 ensure 建连挂在 initialize 帧上。
+    let (_sse, _) = tokio::time::timeout(
+        Duration::from_secs(15),
+        sse_hold_ensure(&f, &mut peer, THREAD, vec![], "idle"),
+    )
+    .await
+    .expect("空闲兼容连接建连超时");
+    let adapter = &f.state.codex_control.adapter;
+    let gate = Arc::new(tokio::sync::Notify::new());
+    adapter.set_write_guard_gate(Some(gate.clone()));
     let app = f.app.clone();
     let send_task = tokio::spawn(async move {
         app.oneshot(req(
@@ -14672,11 +15098,13 @@ async fn f4_auto_adapt_off_must_reread_live_gate_at_write_boundary() {
         .await
         .unwrap()
     });
-    let init = recv_within(&mut peer, 15).await;
-    assert_eq!(init["method"], "initialize");
-
-    // —— 在途窗口：关闭自动适配——此后兼容档连接即使装上（caps.send=true），
-    // 也不得再写出普通消息（旧实现：能力检查被兼容档 caps.send 绕过 → 帧照发）——
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while !adapter.write_guard_gate_reached() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("直发未到达写边界守卫");
     f.state.store.with(|c| {
         c.execute(
             "INSERT OR REPLACE INTO settings (key, value) VALUES ('remote.codex_auto_adapt', 'false')",
@@ -14685,41 +15113,8 @@ async fn f4_auto_adapt_off_must_reread_live_gate_at_write_boundary() {
         .unwrap();
     });
 
-    // 放行握手（兼容档装上）→ send_text 继续 → 写出边界守卫重读活门 → 拒绝。
-    peer.send(&serde_json::json!({
-        "type": "response", "requestId": init["requestId"],
-        "resultType": "success", "method": "initialize",
-        "handledByClientId": "owner-1", "result": { "clientId": "owner-1" }
-    }))
-    .await;
-    let disc = recv_within(&mut peer, 10).await;
-    assert_eq!(disc["method"], "thread-owner-discovery");
-    peer.send(&discovery_response(
-        disc["requestId"].as_str().unwrap(),
-        "owner-1",
-    ))
-    .await;
-    let follow = recv_within(&mut peer, 10).await;
-    assert_eq!(follow["method"], "thread-stream-following-changed");
-    peer.send(&serde_json::json!({
-        "type": "broadcast", "method": "thread-stream-state-changed", "version": 11,
-        "sourceClientId": "owner-1",
-        "params": {
-            "conversationId": THREAD, "hostId": "local",
-            "change": {
-                "type": "snapshot", "revision": 7,
-                "conversationState": {
-                    "turns": [], "requests": [],
-                    "threadRuntimeStatus": { "type": "idle" },
-                    "turnHistory": codex_fixture::canonical_turn_history(serde_json::json!({
-                            "t1": { "id": "t1", "type": "turn", "status": "completed", "items": ["u1"] },
-                            "u1": { "id": "u1", "type": "user_message", "text": "seed", "ts": 1 }
-                        }), serde_json::json!([{ "entries": ["t1"] }]))
-                }
-            }
-        }
-    }))
-    .await;
+    adapter.set_write_guard_gate(None);
+    gate.notify_one();
     let body_str = match tokio::time::timeout(Duration::from_secs(15), send_task).await {
         Ok(v) => body_string(v.unwrap()).await,
         Err(_) => {
@@ -14744,6 +15139,9 @@ async fn f4_auto_adapt_off_must_reread_live_gate_at_write_boundary() {
 /// → 写出边界不得按未撤销放行（保守拒绝、零帧）。定序与 F4① 同款：flush 任务
 /// 先启动（上层检查点已过、帧尚未写）→ 注入读必败 → 放行 → 断言零首帧。
 /// 红轮：unwrap_or(false) 把读失败当未撤销 → 帧照发。
+/// C03 裁决：自动路径读失败属确证零写，转 NotSent 回队；但回队事务同样要写
+/// `codex_write_revoke`（清 claimed_at）→ 表缺失时整单回滚，动作保持 Reserved、
+/// flush 有界收尾返回 None（无法结算时保留阻塞，后继不得越队）。
 #[tokio::test]
 async fn f4_revoke_read_failure_must_not_pass_write_boundary() {
     let mut f = fixture_ipc(vec![codex_app_session(THREAD)]);
@@ -14779,26 +15177,36 @@ async fn f4_revoke_read_failure_must_not_pass_write_boundary() {
         let _ = hub.adapter.ensure_thread(&key).await;
         hub.router.flush_thread(&key).await
     });
-    tokio::time::sleep(Duration::from_millis(300)).await;
-    let _ = tokio::time::timeout(Duration::from_millis(100), flush_task).await;
+    let flushed = tokio::time::timeout(Duration::from_secs(15), flush_task)
+        .await
+        .expect("flush in time")
+        .expect("flush task join");
+    // 回队事务依赖 codex_write_revoke → 表缺失时回队失败（RequeueFailed → DbBlocked），
+    // flush 必须在有界收尾处返回 None，不得继续派后继。
+    assert!(
+        flushed.is_none(),
+        "回队事务失败时必须保留阻塞（flush 有界收尾返回 None）"
+    );
     let frames = count_start_turn_frames(&mut peer).await;
     assert_eq!(
         frames, 0,
         "F4③：撤销读取失败不得放行首帧（frames={frames}）"
     );
-    // Gate C 留意项 a：回执直断言——动作定格 Unknown 且 reasonCode = 独立定格码
-    // write_guard_read_failed（区别于 manual_resume_revoked——DB 读故障 ≠ 人工继续）
-    let view = wait_action_state(
-        &f,
-        "act-f4-rf",
-        ActionState::Unknown,
-        Duration::from_secs(5),
-    )
-    .await;
+    // 回队整单回滚 → 动作保持 Reserved、无终态回执（写前读失败的事实只留审计）。
+    let view = f
+        .hub_store()
+        .get_for_device("act-f4-rf", "dev-1")
+        .unwrap()
+        .expect("动作行仍在账本");
     assert_eq!(
-        view.receipt.as_ref().and_then(|r| r.reason_code.as_deref()),
-        Some("write_guard_read_failed"),
-        "读失败定格码必须独立（write_guard_read_failed）"
+        view.state,
+        ActionState::Reserved,
+        "无法结算时必须保持 Reserved（实际={:?}）",
+        view.state
+    );
+    assert!(
+        view.receipt.is_none(),
+        "保留阻塞的动作不得携带终态回执：{view:?}"
     );
     drop(sse);
 }
@@ -15822,19 +16230,16 @@ async fn r2_close_during_queue_blocked_at_write_right() {
         .await;
     gate.notify_waiters();
 
-    // 队首动作明确零投递终态（NotSent capability_unverified）
-    let view = wait_action_state(
-        &f,
-        "act-r2c",
-        ActionState::Rejected,
-        Duration::from_secs(10),
-    )
-    .await;
-    assert_eq!(
-        view.receipt.as_ref().and_then(|r| r.reason_code.as_deref()),
-        Some("capability_unverified"),
-        "{view:?}"
-    );
+    // 自动接力在写前被拒（capability_unverified）后保留原 actionId 回队，不结算
+    // Rejected；reserved → queued 的跃迁证明 writer 已完成本次拒发收尾。
+    wait_action_state(&f, "act-r2c", ActionState::Queued, Duration::from_secs(10)).await;
+    let queued = f
+        .hub_store()
+        .next_queued(&f.thread_key())
+        .unwrap()
+        .expect("自动 NotSent 必须保留原队首");
+    assert_eq!(queued.ctx.action_id, "act-r2c");
+    assert_eq!(queued.raw_text, "R2 排队期间关闭");
     assert_eq!(
         count_start_turn_frames(&mut peer).await,
         0,
@@ -15930,6 +16335,12 @@ async fn t1_revoke_committed_after_final_check_allow_must_not_first_write() {
     )
     .await;
     assert_eq!(r.status(), 200, "人工继续成功（撤销已持久，撤销胜出）");
+    let finalized = f
+        .hub_store()
+        .get_for_device_unisolated("act-t1-old")
+        .expect("人工继续后动作行存在")
+        .receipt
+        .expect("人工继续事务必须写入回执");
 
     // 放行 writer：claim CAS 读到撤销 → 零首帧（红轮 40s 窗口：变异下 RPC 15s
     // 超时收尾后 flush 才返回，随后 frames 断言以「首帧写出」红）
@@ -15939,10 +16350,19 @@ async fn t1_revoke_committed_after_final_check_allow_must_not_first_write() {
         .set_write_right_gate_for_tests(None)
         .await;
     gate.notify_waiters();
-    let _flushed = tokio::time::timeout(Duration::from_secs(40), flush_task)
+    let flushed = tokio::time::timeout(Duration::from_secs(40), flush_task)
         .await
         .expect("flush in time")
         .expect("flush ok");
+    let Some(multi_agents_manager_lib::services::codex_control::RouterOutcome::Completed(receipt)) =
+        flushed
+    else {
+        panic!("flush 必须返回完成回执: {flushed:?}");
+    };
+    assert_eq!(
+        receipt, finalized,
+        "flush 必须返回人工继续事务写入账本的回执"
+    );
     let frames = count_start_turn_frames(&mut peer).await;
     assert_eq!(
         frames, 0,
@@ -16073,9 +16493,9 @@ async fn t1_claim_won_manual_resume_creates_no_successor() {
     drop(sse);
 }
 
-/// R-T1 反例保留：claim 写入失败（DB 故障）→ 保守拒绝首写（独立定格码
-/// `write_guard_read_failed`，与 Gate C #4 同纪律——宁可不写，不可在未知撤销
-/// 状态下首写）。
+/// R-T1 反例保留：claim 写入失败（DB 故障）→ 保守拒绝首写。
+/// C03 裁决：自动路径的 `UnknownDelivery + write_guard_read_failed` 属确证零写，
+/// 转 NotSent 回队（Queued、无回执、零帧）——不再定格 Unknown。
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn t1_claim_read_failure_blocks_first_write() {
     let mut f = fixture_ipc(vec![codex_app_session(THREAD)]);
@@ -16113,18 +16533,36 @@ async fn t1_claim_read_failure_blocks_first_write() {
     })
     .await
     .expect("flush in time");
-    assert!(flushed.is_some(), "flush 有界收尾");
+    // C03 裁决：自动接力的写前 DB 读故障（UnknownDelivery + write_guard_read_failed）
+    // 属于**确证零写** → 转 NotSent 回原队首（不消耗正文、不终态定格）。
+    // 有界收尾即返回 None；动作必须保持 Queued 且无终态回执。
+    assert!(
+        flushed.is_none(),
+        "零写回队后 flush 应停住（有界收尾返回 None）"
+    );
     assert_eq!(
         count_start_turn_frames(&mut peer).await,
         0,
         "T1：claim 写失败 → 零首帧（保守拒）"
     );
-    let view = wait_action_state(&f, "act-t1f", ActionState::Unknown, Duration::from_secs(5)).await;
+    let view = f
+        .hub_store()
+        .get_for_device("act-t1f", "dev-1")
+        .unwrap()
+        .expect("动作行仍在账本");
     assert_eq!(
-        view.receipt.as_ref().and_then(|r| r.reason_code.as_deref()),
-        Some("write_guard_read_failed"),
-        "{view:?}"
+        view.state,
+        ActionState::Queued,
+        "读失败转 NotSent 后必须回队（实际={:?}）",
+        view.state
     );
+    assert!(view.receipt.is_none(), "回队动作不得携带终态回执：{view:?}");
+    let head = f
+        .hub_store()
+        .next_queued(&f.thread_key())
+        .unwrap()
+        .expect("队列仍有队首");
+    assert_eq!(head.ctx.action_id, "act-t1f", "回队项必须仍是队首");
     drop(sse);
 }
 
@@ -16586,7 +17024,7 @@ async fn t2_resume_between_pre_and_acceptance_keeps_user_priority() {
             "POST",
             "/m/api/v1/codex/queue/resume",
             Some(COOKIE),
-            Some(serde_json::json!({ "sessionId": THREAD }).to_string()),
+            Some(f.queue_resume_body()),
         ))
         .await
         .unwrap();
@@ -16837,7 +17275,7 @@ async fn t4_pause_state_reaches_sse_without_desktop_frames() {
             "POST",
             "/m/api/v1/codex/queue/resume",
             Some(COOKIE),
-            Some(serde_json::json!({ "sessionId": THREAD }).to_string()),
+            Some(f.queue_resume_body()),
         ))
         .await
         .unwrap();
@@ -16992,7 +17430,7 @@ async fn v1_paused_settle_quiesces_and_resume_still_reaches() {
             "POST",
             "/m/api/v1/codex/queue/resume",
             Some(COOKIE),
-            Some(serde_json::json!({ "sessionId": THREAD }).to_string()),
+            Some(f.queue_resume_body()),
         ))
         .await
         .unwrap();
@@ -19246,7 +19684,7 @@ async fn q1_resume_via_endpoint(f: &Fixture) -> serde_json::Value {
             "POST",
             "/m/api/v1/codex/queue/resume",
             Some(COOKIE),
-            Some(serde_json::json!({ "sessionId": THREAD }).to_string()),
+            Some(f.queue_resume_body()),
         ))
         .await
         .unwrap();
@@ -19307,6 +19745,8 @@ async fn sse_pause_inflight_reserve_cannot_swallow_next_real_pause_notification(
     //    缝内 resume 经独立 OS 线程 + 测试 runtime block_on 驱动（W1 同款）。——
     let app = f.app.clone();
     let test_handle = tokio::runtime::Handle::current();
+    let resume_store = f.hub_store();
+    let resume_key = f.thread_key();
     let fire = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let fire2 = fire.clone();
     f.state
@@ -19319,6 +19759,15 @@ async fn sse_pause_inflight_reserve_cannot_swallow_next_real_pause_notification(
             }
             let app2 = app.clone();
             let h = test_handle.clone();
+            let pause_token = resume_store
+                .queue_pause(&resume_key)
+                .expect("query in-flight pause identity")
+                .and_then(|pause| pause.pause_token);
+            let body = serde_json::json!({
+                "sessionId": THREAD,
+                "pauseToken": pause_token.as_deref(),
+            })
+            .to_string();
             let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
             std::thread::spawn(move || {
                 h.block_on(async move {
@@ -19330,7 +19779,7 @@ async fn sse_pause_inflight_reserve_cannot_swallow_next_real_pause_notification(
                             "POST",
                             "/m/api/v1/codex/queue/resume",
                             Some(COOKIE),
-                            Some(serde_json::json!({ "sessionId": THREAD }).to_string()),
+                            Some(body),
                         ))
                         .await
                         .unwrap();
@@ -26620,17 +27069,49 @@ async fn t06_resume_during_exact_stop_revokes_selected_dispatch() {
         .unwrap();
     let payload: serde_json::Value = serde_json::from_str(&body_string(response).await).unwrap();
     assert_eq!(payload["result"], "not_sent", "{payload}");
-    assert!(f
-        .hub_store()
-        .queue_pause(&f.thread_key())
-        .unwrap()
-        .is_none());
+    // 前一次恢复撤销的是在途插队资格，之后才出现的中断终态仍须由用户核对。
+    let store = f.hub_store();
+    let key = f.thread_key();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if let Some(pause) = store.queue_pause(&key).unwrap() {
+                assert_eq!(pause.pause_reason, "relay_blocked_turn_interrupted");
+                assert!(pause.pause_token.is_some());
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("中断终态必须冻结自动接力");
+    assert_eq!(
+        store
+            .get_for_device("resume-first", "dev-1")
+            .unwrap()
+            .unwrap()
+            .state,
+        ActionState::Queued
+    );
+    assert_eq!(
+        store
+            .get_for_device("resume-selected", "dev-1")
+            .unwrap()
+            .unwrap()
+            .state,
+        ActionState::Queued
+    );
+    assert_eq!(q1_resume_via_endpoint(&f).await["paused"], false);
     let start = recv_within(&mut peer, 5).await;
     assert_eq!(start["method"], "thread-follower-start-turn", "{start}");
-    let text = start_turn_text(&start);
-    assert!(
-        text.find("先入队消息").unwrap() < text.find("选中后入队消息").unwrap(),
-        "{start}"
+    // D24 每轮只发一条，选中项仍在原队列中，不能与队首拼成一帧。
+    assert_eq!(start_turn_text(&start), "先入队消息", "{start}");
+    assert_eq!(
+        f.hub_store()
+            .get_for_device("resume-selected", "dev-1")
+            .unwrap()
+            .unwrap()
+            .state,
+        ActionState::Queued
     );
     f.state.codex_control.adapter.shutdown().await;
 }
@@ -26735,10 +27216,15 @@ async fn t06_idle_priority_writer_deadline_leaves_queue_held_for_resume() {
     assert_eq!(response.status(), 200);
     let start = recv_within(&mut peer, 5).await;
     assert_eq!(start["method"], "thread-follower-start-turn", "{start}");
-    let text = start_turn_text(&start);
-    assert!(
-        text.find("先入队消息").unwrap() < text.find("选中后入队消息").unwrap(),
-        "{start}"
+    // D24 每轮只发一条，选中项仍在原队列中，不能与队首拼成一帧。
+    assert_eq!(start_turn_text(&start), "先入队消息", "{start}");
+    assert_eq!(
+        f.hub_store()
+            .get_for_device("deadline-selected", "dev-1")
+            .unwrap()
+            .unwrap()
+            .state,
+        ActionState::Queued
     );
     f.state.codex_control.adapter.shutdown().await;
 }
@@ -29719,36 +30205,50 @@ async fn stop_reconnect_and_late_worker_preserve_other_consumers() {
     .expect("disconnect must invalidate observation after release generation");
     let a = adapter.clone();
     let k = key.clone();
-    let follow = tokio::spawn(async move {
+    let mut follow = tokio::spawn(async move {
         a.acquire_following(&k, FollowPurpose::TokenizerEstimate)
             .await
     });
     handshake(&mut peer2, "owner-1").await;
-    loop {
-        let request = tokio::time::timeout(Duration::from_secs(3), peer2.recv())
-            .await
-            .expect("reconnect discovery");
-        match request["method"].as_str() {
-            Some("thread-owner-discovery") => {
-                peer2
-                    .send(&discovery_response(
-                        request["requestId"].as_str().unwrap(),
-                        "owner-1",
-                    ))
-                    .await
+    let idle_snapshot = |revision: u64| {
+        snapshot_frame(
+            &key.thread_id,
+            "owner-1",
+            revision,
+            "idle",
+            serde_json::json!({
+                "t1": { "id": "t1", "type": "turn", "status": "completed", "items": ["u1"] },
+                "u1": { "id": "u1", "type": "user_message", "text": "seed", "ts": 1 }
+            }),
+            serde_json::json!(["t1"]),
+        )
+    };
+    let mut revision = 7;
+    // 自动恢复 Remote following 与显式 Estimate acquire 可并发各走一次 discovery/
+    // following。等待 acquire 时持续驱动 fake Desktop，并对每个新 follow 发递增快照。
+    let first_result = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            tokio::select! {
+                result = &mut follow => break result.unwrap(),
+                request = peer2.recv() => match request["method"].as_str() {
+                    Some("thread-owner-discovery") => {
+                        peer2.send(&discovery_response(
+                            request["requestId"].as_str().unwrap(),
+                            "owner-1",
+                        )).await;
+                    }
+                    Some("thread-stream-following-changed") => {
+                        assert_eq!(request["params"]["following"], true);
+                        peer2.send(&idle_snapshot(revision)).await;
+                        revision += 1;
+                    }
+                    method => panic!("unexpected reconnect request {method:?}"),
+                }
             }
-            Some("thread-stream-following-changed") => {
-                assert_eq!(request["params"]["following"], true);
-                break;
-            }
-            method => panic!("unexpected reconnect request {method:?}"),
         }
-    }
-    peer2.send(&serde_json::json!({"type":"broadcast","method":"thread-stream-state-changed","version":11,"sourceClientId":"owner-1","params":{"conversationId":key.thread_id,"hostId":"local","change":{"type":"snapshot","revision":7,"conversationState":{"turns":[],"requests":[],"threadRuntimeStatus":{"type":"idle"},"turnHistory":codex_fixture::canonical_turn_history(serde_json::json!({"t1":{"id":"t1","type":"turn","status":"completed","items":["u1"]},"u1":{"id":"u1","type":"user_message","text":"seed","ts":1}}),serde_json::json!([{"entries":["t1"]}]))}}}})).await;
-    let first_result = tokio::time::timeout(Duration::from_secs(3), follow)
-        .await
-        .expect("reconnected following")
-        .unwrap();
+    })
+    .await
+    .expect("reconnected following");
     let lease2 = match first_result {
         Ok(lease) => lease,
         Err(multi_agents_manager_lib::services::codex_desktop_ipc::types::ProtocolError::StaleContext(_)) => {
@@ -29765,7 +30265,8 @@ async fn stop_reconnect_and_late_worker_preserve_other_consumers() {
                                 assert_eq!(request["params"]["following"],true);
                                 // 补发新代际快照（revision 递增）：follow_thread 必须收到
                                 // snapshot 才能完成 follow，否则 acquire_following 等待至超时。
-                                peer2.send(&serde_json::json!({"type":"broadcast","method":"thread-stream-state-changed","version":11,"sourceClientId":"owner-1","params":{"conversationId":key.thread_id,"hostId":"local","change":{"type":"snapshot","revision":8,"conversationState":{"turns":[],"requests":[],"threadRuntimeStatus":{"type":"idle"},"turnHistory":codex_fixture::canonical_turn_history(serde_json::json!({"t1":{"id":"t1","type":"turn","status":"completed","items":["u1"]},"u1":{"id":"u1","type":"user_message","text":"seed","ts":1}}),serde_json::json!([{"entries":["t1"]}]))}}}})).await;
+                                peer2.send(&idle_snapshot(revision)).await;
+                                revision += 1;
                             }
                             method => panic!("unexpected retry request {method:?}"),
                         }
@@ -33217,4 +33718,4780 @@ async fn b05_batch_leader_single_frame_members_read_accepted() {
     }
     // 合批后无其他帧（单帧合同）。
     assert!(!peer_has_traffic(&mut peer).await, "合批后无其他帧");
+}
+
+// ============================================================
+// Follow-up §12.1：真实镜像 + 真实 start_turn 出站计数
+// ============================================================
+
+fn followup_seed_settled_prior(f: &Fixture, action_id: &str, turn_id: &str) {
+    let store = f.hub_store();
+    let ctx = ActionContext {
+        action_id: action_id.into(),
+        device_id: "dev-1".into(),
+        device_name: "iPhone".into(),
+        kind: ActionKind::Send,
+        key: f.thread_key(),
+    };
+    store
+        .register(&ctx, ActionKind::Send, None, None, "prior", Some("旧消息"))
+        .unwrap();
+    assert!(store.reserve(action_id, ControlRoute::DesktopIpc).unwrap());
+    store
+        .finish_with_turn_barrier(
+            &ActionReceipt {
+                action_id: action_id.into(),
+                delivery: Delivery::Accepted,
+                route: ControlRoute::DesktopIpc,
+                turn_id: Some(turn_id.into()),
+                envelope_id: Some(format!("{action_id}-env")),
+                reason_code: None,
+            },
+            Some(turn_id),
+        )
+        .unwrap();
+    // 已核销前序：保留 turnId 结果账，但不再持屏障（生产完成核销后的合法形态）。
+    f.conn
+        .lock()
+        .unwrap()
+        .execute(
+            "UPDATE codex_actions SET compat_outstanding=0 WHERE action_id=?1",
+            [action_id],
+        )
+        .unwrap();
+    let next = ActionContext {
+        action_id: format!("{action_id}-next"),
+        ..ctx
+    };
+    store
+        .register(
+            &next,
+            ActionKind::Send,
+            None,
+            None,
+            "next",
+            Some("下一消息"),
+        )
+        .unwrap();
+}
+
+async fn followup_ensure_two_turns(f: &Fixture, peer: &mut ScriptedPeer, latest_status: &str) {
+    let task = {
+        let adapter = f.state.codex_control.adapter.clone();
+        let key = f.thread_key();
+        tokio::spawn(async move { adapter.ensure_thread(&key).await })
+    };
+    handshake(peer, "owner-1").await;
+    let discovery = peer.recv().await;
+    peer.send(&discovery_response(
+        discovery["requestId"].as_str().unwrap(),
+        "owner-1",
+    ))
+    .await;
+    let following = peer.recv().await;
+    assert_eq!(following["method"], "thread-stream-following-changed");
+    peer.send(&snapshot_frame(
+        THREAD,
+        "owner-1",
+        7,
+        "idle",
+        serde_json::json!({
+            "older-turn": {"id":"older-turn","type":"turn","status":"completed","items":["older-user"]},
+            "older-user": {"id":"older-user","type":"user_message","text":"旧消息"},
+            "actual-turn": {"id":"actual-turn","type":"turn","status":latest_status,"items":["actual-user"]},
+            "actual-user": {"id":"actual-user","type":"user_message","text":"实际前序"}
+        }),
+        serde_json::json!(["older-turn", "actual-turn"]),
+    )).await;
+    tokio::time::timeout(Duration::from_secs(10), task)
+        .await
+        .expect("ensure in time")
+        .expect("join")
+        .expect("projection");
+}
+
+#[tokio::test]
+async fn followup_real_mirror_newer_unknown_blocks_start_turn_and_keeps_queue() {
+    let mut f = fixture_ipc(vec![codex_app_session(THREAD)]);
+    followup_seed_settled_prior(&f, "followup-real-prior", "older-turn");
+    let mut peer = f.peer.take().unwrap();
+    followup_ensure_two_turns(&f, &mut peer, "futureUnknown").await;
+
+    let outcome = tokio::time::timeout(
+        Duration::from_secs(5),
+        f.state.codex_control.router.flush_thread(&f.thread_key()),
+    )
+    .await
+    .expect("flush bounded");
+    assert!(
+        outcome.is_none(),
+        "实际最新未知不得拿 older-turn 的成功放行"
+    );
+    let start_turns = count_start_turn_frames(&mut peer).await;
+    assert_eq!(start_turns, 0, "真实 start_turn=0");
+    let store = f.hub_store();
+    let queue_head = store
+        .next_queued(&f.thread_key())
+        .unwrap()
+        .unwrap()
+        .ctx
+        .action_id;
+    assert_eq!(queue_head, "followup-real-prior-next");
+    let action_state = store
+        .get_for_device("followup-real-prior-next", "dev-1")
+        .unwrap()
+        .unwrap()
+        .state;
+    assert_eq!(action_state, ActionState::Queued);
+    eprintln!("FOLLOWUP_LEDGER negative start_turn={start_turns} queue_head={queue_head} state={action_state:?}");
+    f.state.codex_control.stop();
+}
+
+#[tokio::test]
+async fn followup_real_mirror_latest_completed_relays_exactly_one_start_turn() {
+    assert_latest_completed_relays("actual-turn").await;
+}
+
+#[tokio::test]
+async fn followup_real_mirror_new_host_success_relays_after_older_settled_tuvis_turn() {
+    assert_latest_completed_relays("older-turn").await;
+}
+
+async fn assert_latest_completed_relays(settled_tuvis_turn: &str) {
+    let mut f = fixture_ipc(vec![codex_app_session(THREAD)]);
+    followup_seed_settled_prior(&f, "followup-real-success", settled_tuvis_turn);
+    let mut peer = f.peer.take().unwrap();
+    followup_ensure_two_turns(&f, &mut peer, "completed").await;
+
+    let task = {
+        let router = f.state.codex_control.router.clone();
+        let key = f.thread_key();
+        tokio::spawn(async move { router.flush_thread(&key).await })
+    };
+    let frame = tokio::time::timeout(Duration::from_secs(5), peer.recv())
+        .await
+        .expect("成功前序只派队首一项");
+    assert_eq!(frame["method"], "thread-follower-start-turn");
+    confirm_client_message_identity_for(
+        &mut peer,
+        THREAD,
+        &frame,
+        "next-turn",
+        "下一消息",
+        8,
+        "owner-1",
+    )
+    .await;
+    peer.send(&serde_json::json!({
+        "type":"response","requestId":frame["requestId"],
+        "resultType":"success","method":"thread-follower-start-turn",
+        "handledByClientId":"owner-1",
+        "result":{"turn":{"id":"next-turn","status":"inProgress"}}
+    }))
+    .await;
+    let outcome = tokio::time::timeout(Duration::from_secs(10), task)
+        .await
+        .expect("flush in time")
+        .expect("join");
+    assert!(outcome.is_some());
+    let additional_start_turns = count_start_turn_frames(&mut peer).await;
+    assert_eq!(additional_start_turns, 0, "成功前序只产生一个 start_turn");
+    let action_state = f
+        .hub_store()
+        .get_for_device("followup-real-success-next", "dev-1")
+        .unwrap()
+        .unwrap()
+        .state;
+    assert_eq!(action_state, ActionState::Accepted);
+    eprintln!("FOLLOWUP_LEDGER positive start_turn=1 additional_start_turn={additional_start_turns} action=followup-real-success-next state={action_state:?}");
+    f.state.codex_control.stop();
+}
+
+// ============================================================
+// 宿主本地首轮失败、无 Tuvis 前序
+//
+// 现状：router::auto_relay_block_reason 的 last_terminal_turn_id 只从 Tuvis
+// 自身账本（turn_limit / stop_pause / compat_turn_id）取前序；宿主直接发起的
+// 首轮在镜像里已 failed，但 Tuvis 没有任何前序行 → 结果门直接 None，flush
+// 会走进 start_turn 写帧（静态路径 src-tauri/src/remote/codex_ipc.rs:2300）。
+//
+// 期望：线性线程的实际最新回合（含宿主本地回合）失败/中断/未知时，后继自动
+// 接力必须保留队首、零 start_turn。显式 send/retry/takeover 不受此门限制。
+// 本用例只用本地假 Desktop（ScriptedPeer + 共享内存库），不触真实宿主/账本。
+// ============================================================
+#[tokio::test]
+async fn host_local_failed_first_turn_without_tuvis_prior_blocks_relay_zero_write() {
+    let mut f = fixture_ipc(vec![codex_app_session(THREAD)]);
+    let key = f.thread_key();
+
+    // 1) Tuvis 侧先持有一条待发（无任何前序动作）：宿主本地首轮与本条无关。
+    let ctx = ActionContext {
+        action_id: "host-first-next".into(),
+        device_id: "dev-1".into(),
+        device_name: "iPhone".into(),
+        kind: ActionKind::Send,
+        key: key.clone(),
+    };
+    let outcome = f
+        .state
+        .codex_control
+        .router
+        .send(ctx, "下一消息".into(), true, false)
+        .await;
+    assert!(
+        matches!(
+            outcome,
+            multi_agents_manager_lib::services::codex_control::RouterOutcome::Queued { .. }
+        ),
+        "前置：显式只入队应返回 Queued，实际 {outcome:?}"
+    );
+    let prior_bound: i64 = f
+        .conn
+        .lock()
+        .unwrap()
+        .query_row(
+            "SELECT COUNT(*) FROM codex_actions WHERE thread_id=?1 AND compat_turn_id IS NOT NULL",
+            [THREAD],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(prior_bound, 0, "前置：Tuvis 账本没有任何回合前序");
+
+    // 2) 宿主镜像：唯一最新回合由宿主本地发起且 failed（runtime 已回 idle）。
+    let mut peer = f.peer.take().unwrap();
+    let ensure = {
+        let adapter = f.state.codex_control.adapter.clone();
+        let key = key.clone();
+        tokio::spawn(async move { adapter.ensure_thread(&key).await })
+    };
+    handshake(&mut peer, "owner-1").await;
+    let discovery = peer.recv().await;
+    assert_eq!(discovery["method"], "thread-owner-discovery");
+    peer.send(&discovery_response(
+        discovery["requestId"].as_str().unwrap(),
+        "owner-1",
+    ))
+    .await;
+    let following = peer.recv().await;
+    assert_eq!(following["method"], "thread-stream-following-changed");
+    peer.send(&snapshot_frame(
+        THREAD,
+        "owner-1",
+        7,
+        "idle",
+        serde_json::json!({
+            "host-failed-turn": {
+                "id": "host-failed-turn", "type": "turn", "status": "failed",
+                "items": ["host-first-user"]
+            },
+            "host-first-user": {
+                "id": "host-first-user", "type": "user_message",
+                "text": "宿主本地发起的第一条", "ts": 1
+            }
+        }),
+        serde_json::json!(["host-failed-turn"]),
+    ))
+    .await;
+    tokio::time::timeout(Duration::from_secs(10), ensure)
+        .await
+        .expect("ensure in time")
+        .expect("join")
+        .expect("projection");
+
+    // 3) 自动接力：实际最新（宿主本地）回合 failed → 必须停在队首、零写出。
+    let router = f.state.codex_control.router.clone();
+    let key_for_flush = key.clone();
+    let flush = tokio::spawn(async move { router.flush_thread(&key_for_flush).await });
+
+    // 竞速：正确实现立即返回 None；错误实现会写出 start_turn（随后 flush 挂在
+    // 等回执）。两个分支都在有界时间内收敛，不用固定 sleep。
+    enum Race {
+        WroteStartTurn,
+        Flushed(Option<multi_agents_manager_lib::services::codex_control::RouterOutcome>),
+        Hung,
+    }
+    let mut flush = flush;
+    let race = tokio::select! {
+        frame = peer.recv() => {
+            assert_eq!(frame["method"], "thread-follower-start-turn", "非 start-turn 帧: {frame}");
+            Race::WroteStartTurn
+        }
+        joined = &mut flush => Race::Flushed(joined.expect("flush join")),
+        _ = tokio::time::sleep(Duration::from_secs(3)) => Race::Hung,
+    };
+    assert!(
+        !matches!(race, Race::WroteStartTurn),
+        "宿主本地首轮 failed 且无 Tuvis 前序：自动接力必须零 start_turn 写出"
+    );
+    match race {
+        Race::Flushed(outcome) => assert!(
+            outcome.is_none(),
+            "结果门冻结时 flush 必须返回 None（队首保留），实际 {outcome:?}"
+        ),
+        Race::Hung => {
+            flush.abort();
+            panic!("结果门冻结且零写出时 flush 应有界返回 None");
+        }
+        Race::WroteStartTurn => unreachable!("上一断言已失败"),
+    }
+    let head = f
+        .hub_store()
+        .next_queued(&key)
+        .unwrap()
+        .expect("队首必须保留")
+        .ctx
+        .action_id;
+    assert_eq!(head, "host-first-next", "队首与 FIFO 顺序不变");
+    assert_eq!(b6_x0_count_start_turn_frames(&mut peer).await, 0);
+
+    assert_eq!(
+        f.hub_store()
+            .get_for_device("host-first-next", "dev-1")
+            .unwrap()
+            .unwrap()
+            .state,
+        ActionState::Queued,
+        "待发项保持 Queued（不因零写恢复被拒/撤回）"
+    );
+
+    // 用户核对了这条暂停后明确继续，同一条失败事实不能重新挂起。
+    let pause = f
+        .hub_store()
+        .queue_pause(&key)
+        .unwrap()
+        .expect("前序失败暂停");
+    assert!(matches!(
+        f.hub_store()
+            .clear_queue_pause(&key, pause.pause_token.as_deref())
+            .unwrap(),
+        multi_agents_manager_lib::services::codex_control::queue::QueuePauseClear::Cleared
+    ));
+    let router = f.state.codex_control.router.clone();
+    let key_for_flush = key.clone();
+    let resumed = tokio::spawn(async move { router.flush_thread(&key_for_flush).await });
+    let frame = tokio::time::timeout(Duration::from_secs(3), peer.recv())
+        .await
+        .expect("显式恢复应允许同一前序继续派送");
+    assert_eq!(frame["method"], "thread-follower-start-turn");
+    resumed.abort();
+    f.state.codex_control.stop();
+}
+
+// ============================================================
+// C03 收口 · 写前等待期间出现合法审批状态变化 → 零帧留队（防御正确性反例）
+//
+// 场景：B/C 两条普通消息在忙态入队；转闲后自动接力走到真实 writer，
+// 在受控写右门前停住（生产写边界守卫 / claim 回调保持原样，只读内存库）。
+// 此时桌面发布一条**合法的** commandExecution 审批请求（idle + pending），
+// 属于「等写时收到审批」。放行 writer 后：
+//   - B 不得产生任何 start-turn 帧（零写）；
+//   - B 必须仍在队首且保持 Queued，C 不越队。
+// 本用例只走 ScriptedPeer + 内存账本，不连真实 Desktop、不触宿主文件。
+// ============================================================
+
+/// 兜底放行受控 writer 门：即使中途断言失败也不让 writer 悬挂。
+struct C03WriterGateCleanup(Arc<tokio::sync::Notify>);
+
+impl Drop for C03WriterGateCleanup {
+    fn drop(&mut self) {
+        self.0.notify_waiters();
+    }
+}
+
+#[tokio::test]
+async fn c03_approval_arrives_while_queued_send_waits_at_writer_zero_write_keeps_head() {
+    let mut f = fixture_ipc(vec![codex_app_session(THREAD)]);
+    let mut peer = f.peer.take().unwrap();
+    // ① 带 SSE 订阅的 idle 初态（镜像稳定，握手/发现/跟随已消费）
+    let (_sse, _) = sse_hold_ensure(&f, &mut peer, THREAD, vec![], "idle").await;
+
+    // ② 忙态下 B、C 只入队（queueOnly 保证不直发）
+    push_snapshot(&mut peer, THREAD, 8, "active", vec![]).await;
+    wait_snapshot_applied(&f, 8, true).await;
+    for (id, text) in [
+        ("c03-wait-head-b", "排队首项 B"),
+        ("c03-wait-tail-c", "排队次项 C"),
+    ] {
+        let r = f
+            .app
+            .clone()
+            .oneshot(req(
+                "POST",
+                "/m/api/v1/session-send",
+                Some(COOKIE),
+                Some(send_body(text, Some(id), true)),
+            ))
+            .await
+            .unwrap();
+        let v: serde_json::Value = serde_json::from_str(&body_string(r).await).unwrap();
+        assert_eq!(v["status"], "codex_queued", "忙态只入队: {v}");
+    }
+
+    // ③ 回 idle（无 pending）——让同步发送门放行，接力可走到写入口
+    push_snapshot(&mut peer, THREAD, 9, "idle", vec![]).await;
+    wait_snapshot_applied(&f, 9, true).await;
+
+    // ④ 受控 writer：Frame 停在写右判定前（生产 claim/guard 回调与隔离账本不变）
+    let gate = Arc::new(tokio::sync::Notify::new());
+    f.state
+        .codex_control
+        .adapter
+        .set_write_right_gate_for_tests(Some(gate.clone()))
+        .await;
+    let _cleanup = C03WriterGateCleanup(gate.clone());
+    let hub = f.state.codex_control.clone();
+    let key = f.thread_key();
+    let flush = tokio::spawn(async move { hub.router.flush_thread(&key).await });
+
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while !f
+            .state
+            .codex_control
+            .adapter
+            .write_right_gate_reached_for_tests()
+            .await
+        {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("接力必须走到受控写右门前");
+
+    // ⑤ 等写期间出现合法审批状态变化：idle + 新 commandExecution 审批请求
+    push_snapshot(
+        &mut peer,
+        THREAD,
+        10,
+        "idle",
+        vec![serde_json::json!({
+            "id": 31,
+            "method": "item/commandExecution/requestApproval",
+            "params": { "command": "pnpm build", "cwd": "/w", "reason": "r" }
+        })],
+    )
+    .await;
+    wait_snapshot_applied(&f, 10, false).await;
+    assert!(
+        f.state
+            .codex_control
+            .adapter
+            .send_gate_snapshot(&f.thread_key())
+            .2,
+        "原生存量审批必须已进入当前镜像"
+    );
+
+    // ⑥ 放行 writer，收集实际写帧（有界）：若错误写出则应答让其收尾
+    f.state
+        .codex_control
+        .adapter
+        .set_write_right_gate_for_tests(None)
+        .await;
+    gate.notify_waiters();
+    let mut starts = 0usize;
+    // 有界排空：超时即视为“本轮无更多写帧”（while let 等价于原 loop+break）。
+    while let Ok(frame) = tokio::time::timeout(Duration::from_millis(600), peer.recv()).await {
+        if frame["method"] == "thread-follower-start-turn" {
+            starts += 1;
+            peer.send(&serde_json::json!({
+                "type": "response", "requestId": frame["requestId"],
+                "resultType": "success", "method": "thread-follower-start-turn",
+                "handledByClientId": "owner-1",
+                "result": { "turn": { "id": "c03-wait-turn", "status": "inProgress" } }
+            }))
+            .await;
+        }
+    }
+    let _ = tokio::time::timeout(Duration::from_secs(10), flush).await;
+
+    // ⑦ 判据：零写 + B 仍在队首且 Queued + C 不越队
+    assert_eq!(
+        starts, 0,
+        "等写期间出现审批必须零 start-turn 帧（实际={starts}）"
+    );
+    let b = f
+        .hub_store()
+        .get_for_device("c03-wait-head-b", "dev-1")
+        .unwrap()
+        .expect("B 动作行仍在账本");
+    assert_eq!(
+        b.state,
+        ActionState::Queued,
+        "零写的 B 必须原动作留队（实际={:?}）",
+        b.state
+    );
+    let head = f
+        .hub_store()
+        .next_queued(&f.thread_key())
+        .unwrap()
+        .expect("队列仍有队首");
+    assert_eq!(
+        head.ctx.action_id, "c03-wait-head-b",
+        "队首必须是原 B，C 不越队"
+    );
+    let c = f
+        .hub_store()
+        .get_for_device("c03-wait-tail-c", "dev-1")
+        .unwrap()
+        .expect("C 动作行仍在账本");
+    assert_eq!(c.state, ActionState::Queued, "C 保持排队，不越队派发");
+    f.state.codex_control.stop();
+}
+
+// ============================================================
+// C03 收口 · 隔离 SQLite 故障反例（生产 claim / 回队链，触发器注错）
+// ============================================================
+
+/// 有界排空对端帧：统计 start-turn；对错误写出的帧作答让其收尾（避免悬挂）。
+async fn c03_drain_start_turns(peer: &mut ScriptedPeer, idle_ms: u64) -> usize {
+    let mut starts = 0usize;
+    loop {
+        match tokio::time::timeout(Duration::from_millis(idle_ms), peer.recv()).await {
+            Ok(frame) => {
+                if frame["method"] == "thread-follower-start-turn" {
+                    starts += 1;
+                    peer.send(&serde_json::json!({
+                        "type": "response", "requestId": frame["requestId"],
+                        "resultType": "success", "method": "thread-follower-start-turn",
+                        "handledByClientId": "owner-1",
+                        "result": { "turn": { "id": format!("c03-fault-turn-{starts}"), "status": "inProgress" } }
+                    }))
+                    .await;
+                }
+            }
+            Err(_) => return starts,
+        }
+    }
+}
+
+/// 忙态下把 B/C 以 queueOnly 入队（不直发，队序 B→C）。
+async fn c03_queue_two(f: &Fixture, head: &str, tail: &str) {
+    for (id, text) in [(head, "故障队首 B"), (tail, "故障队次 C")] {
+        let r = f
+            .app
+            .clone()
+            .oneshot(req(
+                "POST",
+                "/m/api/v1/session-send",
+                Some(COOKIE),
+                Some(send_body(text, Some(id), true)),
+            ))
+            .await
+            .unwrap();
+        let v: serde_json::Value = serde_json::from_str(&body_string(r).await).unwrap();
+        assert_eq!(v["status"], "codex_queued", "只入队: {v}");
+    }
+}
+
+#[derive(Default)]
+struct PendingWriteState {
+    armed: bool,
+    blocked: bool,
+    released: bool,
+    bytes: usize,
+    waker: Option<std::task::Waker>,
+}
+
+#[derive(Default)]
+struct PendingWriteControl {
+    state: StdMutex<PendingWriteState>,
+    entered: tokio::sync::Notify,
+}
+
+impl PendingWriteControl {
+    fn arm(&self) {
+        self.state.lock().unwrap().armed = true;
+    }
+
+    fn release(&self) {
+        let mut state = self.state.lock().unwrap();
+        state.released = true;
+        if let Some(waker) = state.waker.take() {
+            waker.wake();
+        }
+    }
+}
+
+struct PendingWriteIo {
+    inner: multi_agents_manager_lib::services::codex_desktop_ipc::transport::BoxIo,
+    control: Arc<PendingWriteControl>,
+}
+
+impl tokio::io::AsyncRead for PendingWriteIo {
+    fn poll_read(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut *self.inner).poll_read(cx, buf)
+    }
+}
+
+impl tokio::io::AsyncWrite for PendingWriteIo {
+    fn poll_write(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        let is_start = buf
+            .windows(b"thread-follower-start-turn".len())
+            .any(|part| part == b"thread-follower-start-turn");
+        {
+            let mut state = self.control.state.lock().unwrap();
+            if state.armed && is_start && !state.released {
+                state.waker = Some(cx.waker().clone());
+                if !state.blocked {
+                    state.blocked = true;
+                    self.control.entered.notify_one();
+                }
+                return std::task::Poll::Pending;
+            }
+        }
+        let result = std::pin::Pin::new(&mut *self.inner).poll_write(cx, buf);
+        if let std::task::Poll::Ready(Ok(n)) = &result {
+            let mut state = self.control.state.lock().unwrap();
+            if state.armed && is_start {
+                state.bytes += n;
+            }
+        }
+        result
+    }
+
+    fn poll_flush(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut *self.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut *self.inner).poll_shutdown(cx)
+    }
+}
+
+async fn pending_write_real_queue_case(revoke_lease: bool) {
+    let (io, peer) = ScriptedPeer::new();
+    let control = Arc::new(PendingWriteControl::default());
+    let wrapped = Box::new(PendingWriteIo {
+        inner: io,
+        control: control.clone(),
+    });
+    let adapter = Arc::new(DesktopIpcAdapter::new(
+        Arc::new(StaticConnector::new(wrapped)),
+        caps_open_profile(),
+    ));
+    let mut f = fixture_with(
+        vec![codex_app_session(THREAD)],
+        move |store| Arc::new(CodexControlHub::with_adapter(store, adapter, true)),
+        Some(peer),
+    );
+    let mut peer = f.peer.take().unwrap();
+    let (_sse, _) = sse_hold_ensure(&f, &mut peer, THREAD, vec![], "idle").await;
+    push_snapshot(&mut peer, THREAD, 8, "active", vec![]).await;
+    wait_snapshot_applied(&f, 8, true).await;
+    c03_queue_two(&f, "pending-pause-head", "pending-pause-tail").await;
+    push_snapshot(&mut peer, THREAD, 9, "idle", vec![]).await;
+    wait_snapshot_applied(&f, 9, true).await;
+
+    control.arm();
+    let hub = f.state.codex_control.clone();
+    let key = f.thread_key();
+    let flush = tokio::spawn(async move { hub.router.flush_thread(&key).await });
+    tokio::time::timeout(Duration::from_secs(10), control.entered.notified())
+        .await
+        .expect("队首帧必须进入真实 poll_write Pending");
+    assert_eq!(control.state.lock().unwrap().bytes, 0);
+    if revoke_lease {
+        let adapter = &f.state.codex_control.adapter;
+        assert!(
+            adapter
+                .auto_relay_gate_snapshot(&f.thread_key(), Some("t1"))
+                .mirror_lease
+                .is_some(),
+            "撤销前必须有目标租约"
+        );
+        adapter.unfollow(&f.thread_key()).await;
+        assert!(
+            adapter
+                .auto_relay_gate_snapshot(&f.thread_key(), Some("t1"))
+                .mirror_lease
+                .is_none(),
+            "目标租约必须已撤销"
+        );
+    } else {
+        f.hub_store()
+            .set_queue_pause(&f.thread_key(), "user_hold", "pending-pause-token", None)
+            .expect("暂停账本提交");
+        assert_eq!(f.pause_token().as_deref(), Some("pending-pause-token"));
+    }
+    control.release();
+
+    // 当前缺陷会写出帧；答复它，确保真实派发链可以完成并检查账本。
+    let mut flush = std::pin::pin!(flush);
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            tokio::select! {
+                frame = peer.recv() => {
+                    if frame["method"] == "thread-follower-start-turn" {
+                        peer.send(&serde_json::json!({
+                            "type": "response", "requestId": frame["requestId"],
+                            "resultType": "success", "method": "thread-follower-start-turn",
+                            "handledByClientId": "owner-1",
+                            "result": { "turn": { "id": "pending-pause-turn", "status": "inProgress" } }
+                        })).await;
+                    }
+                }
+                result = &mut flush => { result.unwrap(); break; }
+            }
+        }
+    }).await.expect("派发未完成");
+    let bytes = control.state.lock().unwrap().bytes;
+    let head = f.hub_store().next_queued(&f.thread_key()).unwrap();
+    let b = f
+        .hub_store()
+        .get_for_device("pending-pause-head", "dev-1")
+        .unwrap()
+        .unwrap();
+    let c = f
+        .hub_store()
+        .get_for_device("pending-pause-tail", "dev-1")
+        .unwrap()
+        .unwrap();
+    f.state.codex_control.stop();
+    assert_eq!(bytes, 0, "真实暂停或租约撤销后不得写出任何字节");
+    assert_eq!(b.state, ActionState::Queued, "原队首必须回队: {b:?}");
+    assert!(b.receipt.is_none(), "原动作不得产生终态回执: {b:?}");
+    assert_eq!(head.unwrap().ctx.action_id, "pending-pause-head");
+    assert_eq!(c.state, ActionState::Queued);
+}
+
+// ============================================================
+#[tokio::test]
+async fn pending_write_real_pause_must_send_zero_and_preserve_queue_head() {
+    pending_write_real_queue_case(false).await;
+}
+
+#[tokio::test]
+async fn pending_write_real_lease_revocation_must_send_zero_and_preserve_queue_head() {
+    pending_write_real_queue_case(true).await;
+}
+
+// C03 收口 · 等写期间出现「已完成的新回合」→ 冻结前序失配 → 零写留队
+//
+// 场景：B/C 忙态入队 → 转 idle 后自动接力走到真实 writer 的受控写右门前
+// 停住（生产 claim/写边界回调与隔离账本不变）。扣住期间桌面推送一条
+// **已完成的新回合**（canonical tail 由 t1 变为 t2），放行 writer 后：
+//   - 不得写出任何 start-turn 帧；
+//   - B 回到 Queued（无回执）且仍是队首，C 不越队。
+//
+// 判定顺序说明：写边界先跑 router 冻结前序复核（`latest_turn_outcome` 对
+// 「tail 已变」保守返回 Unknown），再进入 adapter 的 `auto_relay_gate_snapshot`；
+// 本用例覆盖的是同一条自动接力拒发链。adapter 内 `predecessor_is_tail=false`
+// 分支只用于闭合 check→snapshot 之间的跨线程竞态（两者同步顺序执行、无测试
+// 缝），无法确定性单独命中。
+// ============================================================
+
+#[tokio::test]
+async fn c03_new_completed_turn_during_write_right_gate_zero_write_keeps_head() {
+    let mut f = fixture_ipc(vec![codex_app_session(THREAD)]);
+    let mut peer = f.peer.take().unwrap();
+    // ① 带 SSE 订阅的 idle 初态：镜像 relay tail = t1（canonical history）
+    let (_sse, _) = sse_hold_ensure(&f, &mut peer, THREAD, vec![], "idle").await;
+
+    // ② 忙态入队 B、C（queueOnly 不直发）
+    push_snapshot(&mut peer, THREAD, 8, "active", vec![]).await;
+    wait_snapshot_applied(&f, 8, true).await;
+    c03_queue_two(&f, "c03-tail-head-b", "c03-tail-tail-c").await;
+
+    // ③ 回 idle → 接力可走到写入口（派发时冻结前序 = t1）
+    push_snapshot(&mut peer, THREAD, 9, "idle", vec![]).await;
+    wait_snapshot_applied(&f, 9, true).await;
+
+    // ④ 受控 writer：停在写右判定之后、替身 claim 之前
+    let gate = Arc::new(tokio::sync::Notify::new());
+    f.state
+        .codex_control
+        .adapter
+        .set_write_right_gate_for_tests(Some(gate.clone()))
+        .await;
+    let _cleanup = C03WriterGateCleanup(gate.clone());
+    let hub = f.state.codex_control.clone();
+    let key = f.thread_key();
+    let flush = tokio::spawn(async move { hub.router.flush_thread(&key).await });
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while !f
+            .state
+            .codex_control
+            .adapter
+            .write_right_gate_reached_for_tests()
+            .await
+        {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("接力必须走到受控写右门前");
+
+    // ⑤ 扣住期间：推送一条「已完成的新回合」快照——canonical tail 由 t1 变为 t2
+    peer.send(&serde_json::json!({
+        "type": "broadcast", "method": "thread-stream-state-changed", "version": 11,
+        "sourceClientId": "owner-1",
+        "params": {
+            "conversationId": THREAD, "hostId": "local",
+            "change": {
+                "type": "snapshot", "revision": 10,
+                "conversationState": {
+                    "turns": [], "requests": [],
+                    "threadRuntimeStatus": { "type": "idle" },
+                    "turnHistory": codex_fixture::canonical_turn_history(
+                        serde_json::json!({
+                            "t1": { "id": "t1", "type": "turn", "status": "completed", "items": ["u1"] },
+                            "u1": { "id": "u1", "type": "user_message", "text": "seed", "ts": 1 },
+                            "t2": { "id": "t2", "type": "turn", "status": "completed", "items": ["u2"] },
+                            "u2": { "id": "u2", "type": "user_message", "text": "新回合", "ts": 2 }
+                        }),
+                        serde_json::json!([{ "entries": ["t1", "t2"] }])
+                    )
+                }
+            }
+        }
+    }))
+    .await;
+    wait_snapshot_applied(&f, 10, true).await;
+
+    // ⑥ 放行 writer：写边界复核必须拒绝（零帧）
+    f.state
+        .codex_control
+        .adapter
+        .set_write_right_gate_for_tests(None)
+        .await;
+    gate.notify_waiters();
+    let starts = c03_drain_start_turns(&mut peer, 600).await;
+    let _ = tokio::time::timeout(Duration::from_secs(10), flush).await;
+    assert_eq!(
+        starts, 0,
+        "冻结前序被新回合替代必须零 start-turn 帧（实际={starts}）"
+    );
+
+    // ⑦ B 保持 Queued（无回执）且仍是队首；C 不越队
+    let b = f
+        .hub_store()
+        .get_for_device("c03-tail-head-b", "dev-1")
+        .unwrap()
+        .expect("B 动作行仍在账本");
+    assert_eq!(
+        b.state,
+        ActionState::Queued,
+        "零写的 B 必须回队（实际={:?}）",
+        b.state
+    );
+    assert!(b.receipt.is_none(), "回队 B 不得携带终态回执：{b:?}");
+    let head = f
+        .hub_store()
+        .next_queued(&f.thread_key())
+        .unwrap()
+        .expect("队列仍有队首");
+    assert_eq!(
+        head.ctx.action_id, "c03-tail-head-b",
+        "队首必须是原 B，C 不越队"
+    );
+    let c = f
+        .hub_store()
+        .get_for_device("c03-tail-tail-c", "dev-1")
+        .unwrap()
+        .expect("C 动作行仍在账本");
+    assert_eq!(c.state, ActionState::Queued, "C 保持排队，不越队派发");
+    f.state.codex_control.stop();
+}
+
+/// 首次写权 claim 的 SQLite 写入失败（触发器注错，非测试缝替换闭包）：
+/// 零帧；B 以可信「写出未知」保留并阻塞 C；再 flush 不得越过 B 派 C。
+#[tokio::test]
+async fn c03_claim_sql_error_zero_frame_keeps_b_and_blocks_c() {
+    let mut f = fixture_ipc(vec![codex_app_session(THREAD)]);
+    let mut peer = f.peer.take().unwrap();
+    let (_sse, _) = sse_hold_ensure(&f, &mut peer, THREAD, vec![], "idle").await;
+
+    // 隔离故障：只让 B 的首次写权 INSERT 失败；C 不受影响（若被误派则立即暴露）。
+    f.conn
+        .lock()
+        .unwrap()
+        .execute_batch(
+            "CREATE TRIGGER c03_claim_fail BEFORE INSERT ON codex_write_revoke \
+             WHEN NEW.action_id = 'c03-claim-b' \
+             BEGIN SELECT RAISE(ABORT, 'c03-injected-claim-sql-error'); END;",
+        )
+        .expect("注入 claim SQL 失败触发器");
+
+    c03_queue_two(&f, "c03-claim-b", "c03-claim-c").await;
+
+    let hub = f.state.codex_control.clone();
+    let key = f.thread_key();
+    let flush = tokio::spawn(async move { hub.router.flush_thread(&key).await });
+    let _ = tokio::time::timeout(Duration::from_secs(15), flush).await;
+
+    assert_eq!(
+        c03_drain_start_turns(&mut peer, 600).await,
+        0,
+        "claim SQL 失败必须零 start-turn 帧"
+    );
+
+    let b = f
+        .hub_store()
+        .get_for_device("c03-claim-b", "dev-1")
+        .unwrap()
+        .expect("B 动作行仍在账本");
+    assert_eq!(
+        b.state,
+        ActionState::Queued,
+        "claim 写失败时确证零帧，B 必须留队（实际={:?}）",
+        b.state
+    );
+    assert_eq!(
+        f.hub_store()
+            .get_for_device("c03-claim-c", "dev-1")
+            .unwrap()
+            .unwrap()
+            .state,
+        ActionState::Queued,
+        "C 不得越队"
+    );
+
+    // 首写权故障仍在时，下一次自然 flush 也不得越过 B。
+    let hub = f.state.codex_control.clone();
+    let key = f.thread_key();
+    let _ = tokio::time::timeout(Duration::from_secs(10), async move {
+        hub.router.flush_thread(&key).await
+    })
+    .await;
+    assert_eq!(
+        c03_drain_start_turns(&mut peer, 600).await,
+        0,
+        "B 首写权故障未解除期间再 flush 不得越过它派 C"
+    );
+    assert_eq!(
+        f.hub_store()
+            .get_for_device("c03-claim-b", "dev-1")
+            .unwrap()
+            .unwrap()
+            .state,
+        ActionState::Queued,
+        "再次拒绝首写后 B 仍留队"
+    );
+    f.state.codex_control.stop();
+}
+
+/// 回队事务（reserved→queued）SQLite 失败：B 停留在 Reserved；
+/// 下一次 flush 必须停住，不得跳过 B 派 C。
+#[tokio::test]
+async fn c03_requeue_sql_error_leaves_b_reserved_next_flush_must_not_dispatch_c() {
+    let mut f = fixture_ipc(vec![codex_app_session(THREAD)]);
+    let mut peer = f.peer.take().unwrap();
+    let (_sse, _) = sse_hold_ensure(&f, &mut peer, THREAD, vec![], "idle").await;
+
+    // 忙态入队 → 转 idle（无 pending），让接力走到真实写入口。
+    push_snapshot(&mut peer, THREAD, 8, "active", vec![]).await;
+    wait_snapshot_applied(&f, 8, true).await;
+    c03_queue_two(&f, "c03-rollback-b", "c03-rollback-c").await;
+    push_snapshot(&mut peer, THREAD, 9, "idle", vec![]).await;
+    wait_snapshot_applied(&f, 9, true).await;
+
+    // 隔离故障①：B 的回队 UPDATE 失败（整事务回滚 → B 保持 Reserved）。
+    f.conn
+        .lock()
+        .unwrap()
+        .execute_batch(
+            "CREATE TRIGGER c03_requeue_fail BEFORE UPDATE ON codex_actions \
+             WHEN OLD.action_id = 'c03-rollback-b' AND OLD.state = 'reserved' \
+                  AND NEW.state = 'queued' \
+             BEGIN SELECT RAISE(ABORT, 'c03-injected-requeue-sql-error'); END;",
+        )
+        .expect("注入回队 SQL 失败触发器");
+
+    // 受控 writer：停在写右判定前，窗口内注入合法审批（等写时状态变化）。
+    let gate = Arc::new(tokio::sync::Notify::new());
+    f.state
+        .codex_control
+        .adapter
+        .set_write_right_gate_for_tests(Some(gate.clone()))
+        .await;
+    let _cleanup = C03WriterGateCleanup(gate.clone());
+    let hub = f.state.codex_control.clone();
+    let key = f.thread_key();
+    let first_flush = tokio::spawn(async move { hub.router.flush_thread(&key).await });
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while !f
+            .state
+            .codex_control
+            .adapter
+            .write_right_gate_reached_for_tests()
+            .await
+        {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("接力必须到达受控写右门前");
+
+    push_snapshot(
+        &mut peer,
+        THREAD,
+        10,
+        "idle",
+        vec![serde_json::json!({
+            "id": 41,
+            "method": "item/commandExecution/requestApproval",
+            "params": { "command": "pnpm build", "cwd": "/w", "reason": "r" }
+        })],
+    )
+    .await;
+    wait_snapshot_applied(&f, 10, false).await;
+
+    f.state
+        .codex_control
+        .adapter
+        .set_write_right_gate_for_tests(None)
+        .await;
+    gate.notify_waiters();
+    assert_eq!(
+        c03_drain_start_turns(&mut peer, 600).await,
+        0,
+        "审批在写前到达必须零帧"
+    );
+    let _ = tokio::time::timeout(Duration::from_secs(15), first_flush).await;
+
+    let b = f
+        .hub_store()
+        .get_for_device("c03-rollback-b", "dev-1")
+        .unwrap()
+        .expect("B 动作行仍在账本");
+    assert_eq!(
+        b.state,
+        ActionState::Reserved,
+        "回队事务失败后 B 必须仍 Reserved（实际={:?}）",
+        b.state
+    );
+    assert_eq!(
+        f.hub_store()
+            .get_for_device("c03-rollback-c", "dev-1")
+            .unwrap()
+            .unwrap()
+            .state,
+        ActionState::Queued,
+        "C 保持排队"
+    );
+
+    // 清 pending，让同步发送门放行：此时唯一拦阻应是「B 卡在 Reserved」。
+    push_snapshot(&mut peer, THREAD, 11, "idle", vec![]).await;
+    wait_snapshot_applied(&f, 11, true).await;
+    let hub = f.state.codex_control.clone();
+    let key = f.thread_key();
+    let _ = tokio::time::timeout(Duration::from_secs(10), async move {
+        hub.router.flush_thread(&key).await
+    })
+    .await;
+    assert_eq!(
+        c03_drain_start_turns(&mut peer, 600).await,
+        0,
+        "B 卡在 Reserved 时下一次 flush 不得跳过它派 C"
+    );
+    f.state.codex_control.stop();
+}
+
+// ============================================================
+// C03 收口 · 持久队首 / 陈旧写出权（仅测试代码，隔离内存账本）
+// ============================================================
+
+/// claim 已取得后的受控停点兜底：断言失败也释放，避免 writer 悬挂。
+struct C03ClaimGateCleanup(Arc<tokio::sync::Notify>);
+
+impl Drop for C03ClaimGateCleanup {
+    fn drop(&mut self) {
+        self.0.notify_waiters();
+    }
+}
+
+/// B 持久为 Reserved 队首（writer 已接手、owner 消失），启动恢复再失败时：
+/// 重建 owner 后不得跳过 B 派 C；B 必须仍在账本中作为队首保留。
+#[tokio::test]
+async fn c03_reserved_head_survives_owner_recreation_when_startup_recovery_fails() {
+    let conn = shared_conn();
+    seed_device(&conn, "dev-1", "iPhone");
+
+    // 阶段一：旧 owner 上 B/C 入队，随后 B 被 writer 领走（reserved），owner 消失。
+    {
+        let (adapter, _peer1) = make_adapter_peer();
+        let f1 = fixture_on(
+            conn.clone(),
+            vec![codex_app_session(THREAD)],
+            move |store| Arc::new(CodexControlHub::with_adapter(store, adapter, true)),
+            Some(_peer1),
+        );
+        c03_queue_two(&f1, "c03-restart-b", "c03-restart-c").await;
+        assert!(
+            f1.hub_store()
+                .reserve("c03-restart-b", ControlRoute::DesktopIpc)
+                .unwrap(),
+            "B 被 writer 领走为 reserved"
+        );
+    } // f1（含内存 owner/book）整体丢弃，只有持久账本留存
+
+    // 启动恢复对 B 失败：把 reserved→unknown 的恢复 UPDATE 全部 ABORT。
+    conn.lock()
+        .unwrap()
+        .execute_batch(
+            "CREATE TRIGGER c03_recovery_fail BEFORE UPDATE ON codex_actions \
+             WHEN OLD.action_id = 'c03-restart-b' AND NEW.state = 'unknown' \
+             BEGIN SELECT RAISE(ABORT, 'c03-injected-startup-recovery-error'); END;",
+        )
+        .expect("注入启动恢复失败触发器");
+
+    // 阶段二：全新 adapter / router / owner，重建在同一持久库上（恢复失败被吞）。
+    let (adapter2, peer2) = make_adapter_peer();
+    let mut f2 = fixture_on(
+        conn.clone(),
+        vec![codex_app_session(THREAD)],
+        move |store| Arc::new(CodexControlHub::with_adapter(store, adapter2, true)),
+        Some(peer2),
+    );
+    let mut peer2 = f2.peer.take().unwrap();
+    let (_sse, _) = sse_hold_ensure(&f2, &mut peer2, THREAD, vec![], "idle").await;
+
+    let b = f2
+        .hub_store()
+        .get_for_device("c03-restart-b", "dev-1")
+        .unwrap()
+        .expect("B 持久行仍在");
+    assert_eq!(
+        b.state,
+        ActionState::Reserved,
+        "恢复失败时 B 必须持久保持 reserved（实际={:?}）",
+        b.state
+    );
+    assert_eq!(
+        f2.hub_store()
+            .get_for_device("c03-restart-c", "dev-1")
+            .unwrap()
+            .unwrap()
+            .state,
+        ActionState::Queued,
+        "C 保持排队"
+    );
+
+    let hub = f2.state.codex_control.clone();
+    let key = f2.thread_key();
+    let _ = tokio::time::timeout(Duration::from_secs(10), async move {
+        hub.router.flush_thread(&key).await
+    })
+    .await;
+    assert_eq!(
+        c03_drain_start_turns(&mut peer2, 600).await,
+        0,
+        "B 是持久队首且恢复失败时，新 owner 不得越过它派 C"
+    );
+    f2.state.codex_control.stop();
+}
+
+/// C03（I3 反例 1，必验）：B 超时后 writer 证实零写（等待态变化触发 writer
+/// 首写前封存 NotSent）→ 让**回队 UPDATE 单独失败** → 丢弃进程内状态并重启：
+/// 凭持久零写证据 + 冻结原文，B 的原文与原 FIFO 位置可恢复，C 全程不越队。
+///
+/// 与既有 `c03_requeue_sql_error_leaves_b_reserved_next_flush_must_not_dispatch_c`
+/// 的区别：那条只验证「回队失败后保持阻塞」，本用例验证**重启后仍能恢复待发**
+/// ——回队失败不得让原载荷永久失去自动恢复能力。
+#[tokio::test]
+async fn c03_requeue_update_failure_then_restart_restores_original_head() {
+    let conn = shared_conn();
+    seed_device(&conn, "dev-1", "iPhone");
+
+    // 阶段一：真实装配下 B/C 入队，受控 writer 在首写 Pending 时被暂停唤醒，
+    // 零写裁决落边界；同时回队 UPDATE 被触发器拒绝（回队事务整体回滚）。
+    {
+        let (io, peer) = ScriptedPeer::new();
+        let control = Arc::new(c03_head_control());
+        let adapter = Arc::new(DesktopIpcAdapter::new(
+            Arc::new(StaticConnector::new(Box::new(C03NeverWakeIo {
+                inner: io,
+                control: control.clone(),
+                target: "故障队首 B".to_owned(),
+            }))),
+            caps_open_profile(),
+        ));
+        let mut f = fixture_on(
+            conn.clone(),
+            vec![codex_app_session(THREAD)],
+            {
+                let adapter = adapter.clone();
+                move |store| Arc::new(CodexControlHub::with_adapter(store, adapter, true))
+            },
+            Some(peer),
+        );
+        let mut peer_handle = f.peer.take().unwrap();
+        let (_sse, _) = sse_hold_ensure(&f, &mut peer_handle, THREAD, vec![], "idle").await;
+        push_snapshot(&mut peer_handle, THREAD, 8, "active", vec![]).await;
+        wait_snapshot_applied(&f, 8, true).await;
+        c03_queue_two(&f, "c03-reqfail-b", "c03-reqfail-c").await;
+        push_snapshot(&mut peer_handle, THREAD, 9, "idle", vec![]).await;
+        wait_snapshot_applied(&f, 9, true).await;
+
+        // 隔离故障：B 的 reserved→queued 回队 UPDATE 单独失败（整事务回滚）。
+        conn.lock()
+            .unwrap()
+            .execute_batch(
+                "CREATE TRIGGER c03_reqfail_restart BEFORE UPDATE ON codex_actions \
+                 WHEN OLD.action_id = 'c03-reqfail-b' AND OLD.state = 'reserved' \
+                      AND NEW.state = 'queued' \
+                 BEGIN SELECT RAISE(ABORT, 'c03-injected-requeue-failure'); END;",
+            )
+            .expect("注入回队失败触发器");
+
+        control.armed.store(true, Ordering::SeqCst);
+        let hub = f.state.codex_control.clone();
+        let key = f.thread_key();
+        let flush = tokio::spawn(async move { hub.router.flush_thread(&key).await });
+        // B 的首写进入永久 Pending（零字节），随即暂停事件唤醒 writer → 零写封存。
+        tokio::time::timeout(Duration::from_secs(10), control.entered.notified())
+            .await
+            .expect("B 的首写必须停在 Pending");
+        assert_eq!(control.bytes.load(Ordering::SeqCst), 0, "前置：零字节");
+        f.hub_store()
+            .set_queue_pause(&f.thread_key(), "user_hold", "c03-reqfail-pause", None)
+            .expect("暂停提交");
+        let _ = tokio::time::timeout(Duration::from_secs(10), flush)
+            .await
+            .expect("零写裁决后 flush 必须有界收尾");
+        assert_eq!(control.bytes.load(Ordering::SeqCst), 0, "B 全程零字节写出");
+
+        let b = f
+            .hub_store()
+            .get_for_device("c03-reqfail-b", "dev-1")
+            .unwrap()
+            .expect("B 行仍在账本");
+        assert_eq!(
+            b.state,
+            ActionState::Reserved,
+            "回队 UPDATE 失败 → B 必须仍 reserved（实际={:?}）",
+            b.state
+        );
+        assert!(b.receipt.is_none(), "回队失败不得伪造终态回执");
+        // 回队前已持久化零写证据（这是重启后能恢复的唯一依据）。
+        let (zero_at, frozen): (Option<i64>, Option<String>) = conn
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT zero_write_at, frozen_text FROM codex_actions WHERE action_id='c03-reqfail-b'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert!(zero_at.is_some(), "零写证据必须先于回队持久化");
+        assert_eq!(
+            frozen.as_deref(),
+            Some("故障队首 B"),
+            "冻结原文在册（缺省不签名：wire 即原文）"
+        );
+        // 阶段一收尾：丢弃全部内存（hub/adapter/连接/队列节拍）。
+        f.state.codex_control.stop();
+    }
+
+    // 阶段二：同一持久库重建（进程重启语义）——恢复必须凭**持久证据**把 B 放回
+    // 原队首（原文 + 原 seq），C 保持排队；全程零 IPC 帧。
+    conn.lock()
+        .unwrap()
+        .execute_batch("DROP TRIGGER IF EXISTS c03_reqfail_restart;")
+        .unwrap();
+    let (adapter2, peer2) = make_adapter_peer();
+    let f2 = fixture_on(
+        conn.clone(),
+        vec![codex_app_session(THREAD)],
+        move |store| Arc::new(CodexControlHub::with_adapter(store, adapter2, true)),
+        Some(peer2),
+    );
+    let b = f2
+        .hub_store()
+        .get_for_device("c03-reqfail-b", "dev-1")
+        .unwrap()
+        .expect("B 持久行仍在");
+    assert_eq!(
+        b.state,
+        ActionState::Queued,
+        "重启后 B 必须凭持久零写证据恢复待发（实际={:?}）",
+        b.state
+    );
+    let view = f2
+        .hub_store()
+        .get_for_device("c03-reqfail-b", "dev-1")
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        view.text_preview.as_deref(),
+        Some("故障队首 B"),
+        "恢复项必须携带原冻结原文（不得用任何现存草稿替代）"
+    );
+    let head = f2
+        .hub_store()
+        .next_queued(&f2.thread_key())
+        .unwrap()
+        .expect("队列有队首");
+    assert_eq!(head.ctx.action_id, "c03-reqfail-b", "B 回到原 FIFO 队首");
+    assert_eq!(head.raw_text, "故障队首 B", "原 wire 文本恢复");
+    assert_eq!(
+        f2.hub_store()
+            .get_for_device("c03-reqfail-c", "dev-1")
+            .unwrap()
+            .unwrap()
+            .state,
+        ActionState::Queued,
+        "C 全程不越队"
+    );
+    f2.state.codex_control.stop();
+}
+
+/// C03（I3 反例 2，必验）：写前可能部分写（首字节已写出后失败）→ 动作定格
+/// Unknown + 保守屏障；重启恢复**不得**自动重发，C 也不得越队。
+#[tokio::test]
+async fn c03_partial_write_keeps_unknown_barrier_and_never_resends() {
+    let conn = shared_conn();
+    seed_device(&conn, "dev-1", "iPhone");
+
+    {
+        let (io, peer) = ScriptedPeer::new();
+        let control = Arc::new(c03_head_control());
+        let adapter = Arc::new(DesktopIpcAdapter::new(
+            Arc::new(StaticConnector::new(Box::new(C03OneByteThenNeverIo {
+                inner: io,
+                control: control.clone(),
+                target: "故障队首 B".to_owned(),
+            }))),
+            caps_open_profile(),
+        ));
+        let mut f = fixture_on(
+            conn.clone(),
+            vec![codex_app_session(THREAD)],
+            {
+                let adapter = adapter.clone();
+                move |store| Arc::new(CodexControlHub::with_adapter(store, adapter, true))
+            },
+            Some(peer),
+        );
+        let mut peer_handle = f.peer.take().unwrap();
+        let (_sse, _) = sse_hold_ensure(&f, &mut peer_handle, THREAD, vec![], "idle").await;
+        push_snapshot(&mut peer_handle, THREAD, 8, "active", vec![]).await;
+        wait_snapshot_applied(&f, 8, true).await;
+        c03_queue_two(&f, "c03-partial-b", "c03-partial-c").await;
+        push_snapshot(&mut peer_handle, THREAD, 9, "idle", vec![]).await;
+        wait_snapshot_applied(&f, 9, true).await;
+
+        control.armed.store(true, Ordering::SeqCst);
+        let hub = f.state.codex_control.clone();
+        let key = f.thread_key();
+        let flush = tokio::spawn(async move { hub.router.flush_thread(&key).await });
+        // 首字节真实写出，余帧永久 Pending → 帧完成超时后连接终止。
+        tokio::time::timeout(Duration::from_secs(15), control.entered.notified())
+            .await
+            .expect("余帧必须进入 Pending");
+        assert_eq!(
+            control.bytes.load(Ordering::SeqCst),
+            1,
+            "必须真实写出首字节（可能部分写）"
+        );
+        tokio::time::timeout(Duration::from_secs(15), control.dropped.notified())
+            .await
+            .expect("连接必须有界终止");
+        let _ = tokio::time::timeout(Duration::from_secs(10), flush).await;
+
+        let b = f
+            .hub_store()
+            .get_for_device("c03-partial-b", "dev-1")
+            .unwrap()
+            .expect("B 行仍在账本");
+        assert_eq!(
+            b.state,
+            ActionState::Unknown,
+            "部分写后不得改判零写/回队（实际={:?}）",
+            b.state
+        );
+        assert_eq!(
+            b.receipt.as_ref().map(|r| r.delivery),
+            Some(Delivery::UnknownDelivery)
+        );
+        let zero_at: Option<i64> = conn
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT zero_write_at FROM codex_actions WHERE action_id='c03-partial-b'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(
+            zero_at.is_none(),
+            "部分写不得写入零写证据（否则重启后被非法自动恢复）"
+        );
+        f.state.codex_control.stop();
+    }
+
+    // 重启：Unknown + 屏障保留，B 不得重新进入待发队列。
+    let (adapter2, peer2) = make_adapter_peer();
+    let f2 = fixture_on(
+        conn.clone(),
+        vec![codex_app_session(THREAD)],
+        move |store| Arc::new(CodexControlHub::with_adapter(store, adapter2, true)),
+        Some(peer2),
+    );
+    let b = f2
+        .hub_store()
+        .get_for_device("c03-partial-b", "dev-1")
+        .unwrap()
+        .expect("B 持久行仍在");
+    assert_eq!(
+        b.state,
+        ActionState::Unknown,
+        "重启后部分写动作必须保持 Unknown（不得自动重发）"
+    );
+    let head_after_restart = f2
+        .hub_store()
+        .next_queued(&f2.thread_key())
+        .unwrap()
+        .expect("C 仍待发");
+    assert_eq!(
+        head_after_restart.ctx.action_id, "c03-partial-c",
+        "Unknown 的 B 不得回到待发队列（队首只能是 C）"
+    );
+    let hub = f2.state.codex_control.clone();
+    let key = f2.thread_key();
+    let _ = tokio::time::timeout(Duration::from_secs(10), async move {
+        hub.router.flush_thread(&key).await
+    })
+    .await;
+    assert_eq!(
+        f2.hub_store()
+            .get_for_device("c03-partial-c", "dev-1")
+            .unwrap()
+            .unwrap()
+            .state,
+        ActionState::Queued,
+        "未决 unknown 在册时 C 不得自动接力"
+    );
+    f2.state.codex_control.stop();
+}
+
+/// C03（I3 反例 4，必验）：数据库恢复时**原进程仍在**——先持久化零写与回队
+/// （同一进程内 flush 返回），随后重启：B 只恢复一次、只派发一次，C 等到 B 的
+/// 回合被消费后才可能前进。
+#[tokio::test]
+async fn c03_live_zero_write_requeue_then_restart_restores_b_once() {
+    let conn = shared_conn();
+    seed_device(&conn, "dev-1", "iPhone");
+
+    // 阶段一：真实零写回队（写前审批到达 → 首写封存 NotSent → 回队成功）。
+    {
+        let (adapter, peer1) = make_adapter_peer();
+        let mut f = fixture_on(
+            conn.clone(),
+            vec![codex_app_session(THREAD)],
+            move |store| Arc::new(CodexControlHub::with_adapter(store, adapter, true)),
+            Some(peer1),
+        );
+        let mut peer = f.peer.take().unwrap();
+        let (_sse, _) = sse_hold_ensure(&f, &mut peer, THREAD, vec![], "idle").await;
+        push_snapshot(&mut peer, THREAD, 8, "active", vec![]).await;
+        wait_snapshot_applied(&f, 8, true).await;
+        c03_queue_two(&f, "c03-live-b", "c03-live-c").await;
+        push_snapshot(&mut peer, THREAD, 9, "idle", vec![]).await;
+        wait_snapshot_applied(&f, 9, true).await;
+
+        let gate = Arc::new(tokio::sync::Notify::new());
+        f.state
+            .codex_control
+            .adapter
+            .set_write_right_gate_for_tests(Some(gate.clone()))
+            .await;
+        let _cleanup = C03WriterGateCleanup(gate.clone());
+        let hub = f.state.codex_control.clone();
+        let key = f.thread_key();
+        let flush = tokio::spawn(async move { hub.router.flush_thread(&key).await });
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while !f
+                .state
+                .codex_control
+                .adapter
+                .write_right_gate_reached_for_tests()
+                .await
+            {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("接力必须到达受控写右门前");
+        // 写前审批到达 → writer 首字节前封存零写；回队成功。
+        push_snapshot(
+            &mut peer,
+            THREAD,
+            10,
+            "idle",
+            vec![serde_json::json!({
+                "id": 41,
+                "method": "item/commandExecution/requestApproval",
+                "params": { "command": "pnpm build", "cwd": "/w", "reason": "r" }
+            })],
+        )
+        .await;
+        wait_snapshot_applied(&f, 10, false).await;
+        f.state
+            .codex_control
+            .adapter
+            .set_write_right_gate_for_tests(None)
+            .await;
+        gate.notify_waiters();
+        assert_eq!(
+            c03_drain_start_turns(&mut peer, 600).await,
+            0,
+            "零写回队全程不得写出 start-turn"
+        );
+        let _ = tokio::time::timeout(Duration::from_secs(15), flush).await;
+        let b = f
+            .hub_store()
+            .get_for_device("c03-live-b", "dev-1")
+            .unwrap()
+            .unwrap();
+        assert_eq!(b.state, ActionState::Queued, "B 回队待发");
+        let (zero_at, frozen): (Option<i64>, Option<String>) = conn
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT zero_write_at, frozen_text FROM codex_actions WHERE action_id='c03-live-b'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert!(
+            zero_at.is_none() && frozen.is_none(),
+            "回队成功即释放：不得残留零写证据或冻结副本（zero={zero_at:?} frozen={frozen:?}）"
+        );
+        f.state.codex_control.stop();
+    }
+
+    // 阶段二：重启后 B 仍是**唯一的**待发队首，原文未变；C 仍在排队。
+    let (adapter2, peer2) = make_adapter_peer();
+    let f2 = fixture_on(
+        conn.clone(),
+        vec![codex_app_session(THREAD)],
+        move |store| Arc::new(CodexControlHub::with_adapter(store, adapter2, true)),
+        Some(peer2),
+    );
+    let head = f2
+        .hub_store()
+        .next_queued(&f2.thread_key())
+        .unwrap()
+        .expect("B 仍是队首");
+    assert_eq!(head.ctx.action_id, "c03-live-b");
+    assert_eq!(head.raw_text, "故障队首 B");
+    assert_eq!(
+        f2.hub_store()
+            .get_for_device("c03-live-c", "dev-1")
+            .unwrap()
+            .unwrap()
+            .state,
+        ActionState::Queued
+    );
+    let queued = f2
+        .hub_store()
+        .list_queued(&f2.thread_key(), "dev-1")
+        .unwrap();
+    assert_eq!(queued.len(), 2, "只恢复一次：恰好 B、C 两行待发");
+    f2.state.codex_control.stop();
+}
+
+// ============================================================
+// C03（T04 返修）：同一 Hub 恢复闭环 / 构帧前零写封存 / 文件库重启生产调度
+// ============================================================
+
+/// 文件库（隔离 tempdir）：关闭后重新 open 即「进程重启」语义（SQLite 全量重开）。
+fn c03_file_conn(dir: &std::path::Path) -> SharedConn {
+    let path = dir.join("c03-t04.db");
+    let conn = rusqlite::Connection::open(&path).expect("open file db");
+    multi_agents_manager_lib::database::schema::init(&conn).unwrap();
+    multi_agents_manager_lib::database::migration::migrate(&conn).expect("migrate file db");
+    Arc::new(StdMutex::new(conn))
+}
+
+/// 读取动作行的持久载荷事实（seq/正文/签名/客户端消息 id/连接标记），用于
+/// 「恢复后原载荷不变」的逐项比对。
+fn c03_action_row_facts(
+    conn: &SharedConn,
+    action_id: &str,
+) -> (i64, Option<String>, Option<i64>, String, String) {
+    let c = conn.lock().unwrap();
+    c.query_row(
+        "SELECT seq, queued_text, signature_applied, client_message_id, payload_hash \
+         FROM codex_actions WHERE action_id = ?1",
+        [action_id],
+        |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, Option<String>>(1)?,
+                r.get::<_, Option<i64>>(2)?,
+                r.get::<_, String>(3)?,
+                r.get::<_, String>(4)?,
+            ))
+        },
+    )
+    .expect("动作行必须存在")
+}
+
+/// 有界等待一帧真正的 start-turn（跳过其它 RPC 帧；不自动作答）。
+async fn c03_wait_start_turn(
+    peer: &mut ScriptedPeer,
+    budget: Duration,
+    what: &str,
+) -> serde_json::Value {
+    let deadline = tokio::time::Instant::now() + budget;
+    loop {
+        match tokio::time::timeout_at(deadline, peer.recv()).await {
+            Ok(frame) => {
+                if frame["method"] == "thread-follower-start-turn" {
+                    return frame;
+                }
+            }
+            Err(_) => panic!("{what}：限定时间内未出现 start-turn"),
+        }
+    }
+}
+
+/// C03（T04 Blocker 收口）：**同一 Hub** 的生产调度器在 B 的回队 UPDATE 单独失败
+/// 后（零写证据已持久化、行仍 reserved、旧 TurnOwner 在册）：
+/// * 故障期（含恢复事务失败）零出站、B 保持 reserved；
+/// * 解除故障（**不重建 Hub、不手工 restore**）后，生产 tick 凭「已提交的零写
+///   恢复事务」解除恢复前的旧占位，按原 seq/正文/签名/客户端消息 id 只重发 B
+///   一次；
+/// * C 必须等 B 的实际回合结束（B 受理后屏障在册），不得越队。
+#[tokio::test(flavor = "current_thread")]
+async fn c03_same_hub_zero_write_restore_releases_old_owner_and_resends_b_once() {
+    let (io, peer) = ScriptedPeer::new();
+    let control = Arc::new(c03_head_control());
+    let adapter = Arc::new(DesktopIpcAdapter::new(
+        Arc::new(StaticConnector::new(Box::new(C03NeverWakeIo {
+            inner: io,
+            control: control.clone(),
+            target: "故障队首 B".to_owned(),
+        }))),
+        caps_open_profile(),
+    ));
+    let mut f = fixture_with(
+        vec![codex_app_session(THREAD)],
+        {
+            let adapter = adapter.clone();
+            move |store| Arc::new(CodexControlHub::with_adapter(store, adapter, true))
+        },
+        Some(peer),
+    );
+    let mut peer = f.peer.take().unwrap();
+    let (_sse, _) = sse_hold_ensure(&f, &mut peer, THREAD, vec![], "idle").await;
+    push_snapshot(&mut peer, THREAD, 8, "active", vec![]).await;
+    wait_snapshot_applied(&f, 8, true).await;
+    c03_queue_two(&f, "c03-samehub-b", "c03-samehub-c").await;
+    push_snapshot(&mut peer, THREAD, 9, "idle", vec![]).await;
+    wait_snapshot_applied(&f, 9, true).await;
+
+    // 原动作持久事实（恢复后逐项不变）。
+    let original_facts = c03_action_row_facts(&f.conn, "c03-samehub-b");
+    assert_eq!(
+        f.hub_store()
+            .next_queued(&f.thread_key())
+            .unwrap()
+            .expect("B 在队")
+            .ctx
+            .action_id,
+        "c03-samehub-b",
+        "B 必须是原 FIFO 队首"
+    );
+    let original_cmid = f
+        .hub_store()
+        .action_thread_and_cmid("c03-samehub-b")
+        .expect("B 的 clientMessageId 在册")
+        .1;
+
+    // 隔离故障①：B 的 reserved→queued 回队 UPDATE 单独失败（整事务回滚）。
+    f.conn
+        .lock()
+        .unwrap()
+        .execute_batch(
+            "CREATE TRIGGER c03_samehub_requeue_fail BEFORE UPDATE ON codex_actions \
+             WHEN OLD.action_id = 'c03-samehub-b' AND OLD.state = 'reserved' \
+                  AND NEW.state = 'queued' \
+             BEGIN SELECT RAISE(ABORT, 'c03-samehub-requeue'); END;",
+        )
+        .expect("注入回队失败触发器");
+
+    // 生产调度器（同一 Hub）：首 tick 即恢复/接力；writer 在 B 的首写前 Pending。
+    f.state
+        .codex_control
+        .set_reconcile_period_ms(Duration::from_millis(50).as_millis() as u64);
+    control.armed.store(true, Ordering::SeqCst);
+    f.state.codex_control.start(f.state.clone());
+    tokio::time::timeout(Duration::from_secs(10), control.entered.notified())
+        .await
+        .expect("生产调度器必须把 B 推进到真实首写前");
+    assert_eq!(control.bytes.load(Ordering::SeqCst), 0, "前置：零字节");
+    // 写前状态变化（暂停）唤醒 writer → 首字节前封存 NotSent（零写）。
+    f.hub_store()
+        .set_queue_pause(&f.thread_key(), "user_hold", "c03-samehub-pause", None)
+        .expect("暂停提交");
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let b = f
+                .hub_store()
+                .get_for_device("c03-samehub-b", "dev-1")
+                .unwrap()
+                .unwrap();
+            if b.state == ActionState::Reserved
+                && f.conn
+                    .lock()
+                    .unwrap()
+                    .query_row(
+                        "SELECT zero_write_at FROM codex_actions WHERE action_id='c03-samehub-b'",
+                        [],
+                        |r| r.get::<_, Option<i64>>(0),
+                    )
+                    .unwrap()
+                    .is_some()
+            {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("回队失败后 B 必须保持 reserved 且零写证据持久在册");
+    assert_eq!(
+        f.hub_store()
+            .get_for_device("c03-samehub-c", "dev-1")
+            .unwrap()
+            .unwrap()
+            .state,
+        ActionState::Queued,
+        "C 保持排队"
+    );
+
+    // 让 B 变「超龄」（生产阈值 150s）：故障仍在时，恢复事务每轮失败 → 保持
+    // reserved；此期间必须零出站（不得越过 B 派 C，也不得凭空重发 B）。
+    let aged = chrono::Utc::now().timestamp_millis() - 200_000;
+    f.conn
+        .lock()
+        .unwrap()
+        .execute(
+            "UPDATE codex_actions SET updated_at = ?1 WHERE action_id = 'c03-samehub-b'",
+            [aged],
+        )
+        .expect("把 B 置为超龄");
+    tokio::time::sleep(Duration::from_millis(350)).await;
+    assert_eq!(
+        f.hub_store()
+            .get_for_device("c03-samehub-b", "dev-1")
+            .unwrap()
+            .unwrap()
+            .state,
+        ActionState::Reserved,
+        "恢复事务失败期间 B 必须保持 reserved（不得转 unknown）"
+    );
+    assert_eq!(
+        c03_drain_start_turns(&mut peer, 300).await,
+        0,
+        "故障期（含恢复事务失败）必须零 start-turn 出站"
+    );
+
+    // 解除故障：**不重建 Hub、不手工 restore**——生产 tick 自己完成恢复 + 解除
+    // 旧占位 + 重发 B。放行 writer，让恢复后的 B 真实写出。
+    f.conn
+        .lock()
+        .unwrap()
+        .execute_batch("DROP TRIGGER IF EXISTS c03_samehub_requeue_fail;")
+        .expect("解除回队故障");
+    f.hub_store()
+        .clear_queue_pause(&f.thread_key(), Some("c03-samehub-pause"))
+        .expect("解除暂停");
+    control.allow_write.store(true, Ordering::SeqCst);
+
+    let frame = c03_wait_start_turn(&mut peer, Duration::from_secs(10), "恢复后 B 重发").await;
+    assert_eq!(
+        frame["params"]["turnStart"]["request"]["input"][0]["text"], "故障队首 B",
+        "恢复后必须使用原冻结正文（不得用任何现行草稿替代）"
+    );
+    assert_eq!(
+        frame["params"]["turnStart"]["request"]["clientUserMessageId"],
+        serde_json::json!(original_cmid),
+        "恢复后原 clientMessageId 不变（同一动作身份）"
+    );
+    // 原载荷逐项不变：seq / 签名事实 / payload hash / clientMessageId。
+    // （queued_text 在派发时按既有语义清零，正文一致性由上方的 frame 文本断言承担。）
+    let restored = c03_action_row_facts(&f.conn, "c03-samehub-b");
+    assert_eq!(restored.0, original_facts.0, "原 FIFO seq 不变");
+    assert_eq!(
+        restored.2, original_facts.2,
+        "signature_applied 冻结事实不变"
+    );
+    assert_eq!(restored.4, original_facts.4, "payload_hash 不变");
+    assert_eq!(restored.3, original_facts.3, "clientMessageId 不变");
+    assert!(
+        control.bytes.load(Ordering::SeqCst) > 0,
+        "恢复后 B 必须真实写出"
+    );
+
+    // 让 B 受理（正式 userMessage 身份 + 成功回执）→ 持久 Turn 屏障在册。
+    let turn_id = "c03-samehub-turn";
+    confirm_client_message_identity(&mut peer, &frame, turn_id, "故障队首 B", 20, "owner-1").await;
+    peer.send(&serde_json::json!({
+        "type": "response", "requestId": frame["requestId"],
+        "resultType": "success", "method": "thread-follower-start-turn",
+        "handledByClientId": "owner-1",
+        "result": { "turn": { "id": turn_id, "status": "inProgress" } }
+    }))
+    .await;
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let b = f
+                .hub_store()
+                .get_for_device("c03-samehub-b", "dev-1")
+                .unwrap()
+                .unwrap();
+            if b.state == ActionState::Accepted {
+                return b;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("B 必须受理");
+    // B 的回合未终态：C 不得越队（生产 tick 持续在跑）。
+    assert_eq!(
+        c03_drain_start_turns(&mut peer, 600).await,
+        0,
+        "B 的回合未结束前 C 不得越队出站"
+    );
+    assert_eq!(
+        f.hub_store()
+            .get_for_device("c03-samehub-c", "dev-1")
+            .unwrap()
+            .unwrap()
+            .state,
+        ActionState::Queued,
+        "C 保持排队等 B 的实际回合结束"
+    );
+    f.state.codex_control.stop();
+}
+
+/// C03（构帧前零写封存正例）：外层 wrap 在**帧构造之前**到期（请求 future 被
+/// 丢弃在构帧前守卫门上）时，边界必须留下明确零写（原因 `pre_frame_zero_write`），
+/// 回队失败时持久零写证据可查，且实际写出 0 字节。
+#[tokio::test(flavor = "current_thread")]
+async fn c03_pre_frame_guard_seals_zero_write_when_wrap_expires_before_frame() {
+    let mut f = fixture_ipc(vec![codex_app_session(THREAD)]);
+    let mut peer = f.peer.take().unwrap();
+    let (_sse, _) = sse_hold_ensure(&f, &mut peer, THREAD, vec![], "idle").await;
+    push_snapshot(&mut peer, THREAD, 8, "active", vec![]).await;
+    wait_snapshot_applied(&f, 8, true).await;
+    c03_queue_two(&f, "c03-preframe-b", "c03-preframe-c").await;
+    push_snapshot(&mut peer, THREAD, 9, "idle", vec![]).await;
+    wait_snapshot_applied(&f, 9, true).await;
+
+    // 回队 UPDATE 单独失败：只保留「零写证据」这个可观察事实（恢复依据）。
+    f.conn
+        .lock()
+        .unwrap()
+        .execute_batch(
+            "CREATE TRIGGER c03_preframe_requeue_fail BEFORE UPDATE ON codex_actions \
+             WHEN OLD.action_id = 'c03-preframe-b' AND OLD.state = 'reserved' \
+                  AND NEW.state = 'queued' \
+             BEGIN SELECT RAISE(ABORT, 'c03-preframe-requeue'); END;",
+        )
+        .expect("注入回队失败触发器");
+
+    f.state.codex_control.router.set_wrap_up_ms(1000);
+    let gate = Arc::new(tokio::sync::Notify::new());
+    f.state
+        .codex_control
+        .adapter
+        .set_write_guard_gate(Some(gate.clone()));
+    let _cleanup = C03WriterGateCleanup(gate.clone());
+    let hub = f.state.codex_control.clone();
+    let key = f.thread_key();
+    let flush = tokio::spawn(async move { hub.router.flush_thread(&key).await });
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while !f.state.codex_control.adapter.write_guard_gate_reached() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("请求必须停在构帧前守卫门（帧尚未构造）");
+    // 不放行门：等 wrap 到期丢弃请求 future——只有构帧前守卫能留下零写裁决。
+    let result = tokio::time::timeout(Duration::from_secs(5), flush)
+        .await
+        .expect("wrap 到期后 flush 必须有界收尾");
+    assert!(
+        result.unwrap().is_none(),
+        "回队失败且行仍 reserved：flush 必须停住（不得报告终态/越队）"
+    );
+    let b = f
+        .hub_store()
+        .get_for_device("c03-preframe-b", "dev-1")
+        .unwrap()
+        .expect("B 行仍在账本");
+    assert_eq!(
+        b.state,
+        ActionState::Reserved,
+        "回队失败：B 保持 reserved（不得落 unknown）: {b:?}"
+    );
+    let (zero_at, zero_reason, frozen): (Option<i64>, Option<String>, Option<String>) = f
+        .conn
+        .lock()
+        .unwrap()
+        .query_row(
+            "SELECT zero_write_at, zero_write_reason, frozen_text \
+             FROM codex_actions WHERE action_id='c03-preframe-b'",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .unwrap();
+    assert!(zero_at.is_some(), "构帧前零写必须持久化为恢复证据");
+    assert_eq!(
+        zero_reason.as_deref(),
+        Some("pre_frame_zero_write"),
+        "封存原因必须是构帧前零写（不是 wrapup_elapsed/unknown）"
+    );
+    assert_eq!(frozen.as_deref(), Some("故障队首 B"), "冻结原文仍在");
+    assert_eq!(
+        c03_drain_start_turns(&mut peer, 500).await,
+        0,
+        "构帧前到期必须 0 字节、0 start-turn 出站"
+    );
+    f.state.codex_control.stop();
+}
+
+/// C03（构帧前零写封存反例）：首字节**已写出**后 wrap 到期——构帧前守卫必须已
+/// 交棒，不得把「可能已写」改判零写：动作保持 Unknown + 保守屏障，零写证据为空。
+#[tokio::test(flavor = "current_thread")]
+async fn c03_first_byte_written_before_wrap_stays_unknown() {
+    let (io, peer) = ScriptedPeer::new();
+    let control = Arc::new(c03_head_control());
+    let adapter = Arc::new(DesktopIpcAdapter::new(
+        Arc::new(StaticConnector::new(Box::new(C03OneByteThenNeverIo {
+            inner: io,
+            control: control.clone(),
+            target: "故障队首 B".to_owned(),
+        }))),
+        caps_open_profile(),
+    ));
+    let mut f = fixture_with(
+        vec![codex_app_session(THREAD)],
+        {
+            let adapter = adapter.clone();
+            move |store| Arc::new(CodexControlHub::with_adapter(store, adapter, true))
+        },
+        Some(peer),
+    );
+    let mut peer = f.peer.take().unwrap();
+    let (_sse, _) = sse_hold_ensure(&f, &mut peer, THREAD, vec![], "idle").await;
+    push_snapshot(&mut peer, THREAD, 8, "active", vec![]).await;
+    wait_snapshot_applied(&f, 8, true).await;
+    c03_queue_two(&f, "c03-b1wrap-b", "c03-b1wrap-c").await;
+    push_snapshot(&mut peer, THREAD, 9, "idle", vec![]).await;
+    wait_snapshot_applied(&f, 9, true).await;
+
+    // 夹具解耦：让首字节后的帧在 wrap 到期后仍停在被控 poll_write（否则 N03 的
+    // 首写截止会与结算同时到点，把「可能已写」变成首字节前零投递）。
+    f.state
+        .codex_control
+        .adapter
+        .set_suppress_frame_first_write_deadline_for_tests(true);
+    f.state.codex_control.router.set_wrap_up_ms(1000);
+    control.armed.store(true, Ordering::SeqCst);
+    let hub = f.state.codex_control.clone();
+    let key = f.thread_key();
+    let flush = tokio::spawn(async move { hub.router.flush_thread(&key).await });
+    tokio::time::timeout(Duration::from_secs(10), control.entered.notified())
+        .await
+        .expect("余帧必须进入永久 Pending");
+    assert_eq!(
+        control.bytes.load(Ordering::SeqCst),
+        1,
+        "必须真实写出首字节"
+    );
+    let result = tokio::time::timeout(Duration::from_secs(5), flush).await;
+    assert!(
+        result
+            .expect("wrap 到期后 flush 必须有界收尾")
+            .expect("flush 任务 join")
+            .is_some(),
+        "首字节已写：派发必须以 Unknown 终态落账（不得回队）"
+    );
+    let b = f
+        .hub_store()
+        .get_for_device("c03-b1wrap-b", "dev-1")
+        .unwrap()
+        .expect("B 行仍在账本");
+    assert_eq!(
+        b.state,
+        ActionState::Unknown,
+        "首字节已写不得改判零写/回队（实际={:?}）",
+        b.state
+    );
+    assert_eq!(
+        b.receipt.as_ref().map(|r| r.delivery),
+        Some(Delivery::UnknownDelivery)
+    );
+    let zero_at: Option<i64> = f
+        .conn
+        .lock()
+        .unwrap()
+        .query_row(
+            "SELECT zero_write_at FROM codex_actions WHERE action_id='c03-b1wrap-b'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert!(
+        zero_at.is_none(),
+        "首字节已写不得写入零写证据（否则会被非法自动恢复）"
+    );
+    assert_eq!(
+        control.bytes.load(Ordering::SeqCst),
+        1,
+        "写出字节数保持首字节，后续不得继续写"
+    );
+    f.state.codex_control.stop();
+}
+
+/// C03（重启正例・生产出站观察）：隔离**文件库**关闭/重开后重新启动生产调度。
+/// 阶段一为唤醒 writer 写入的 `user_hold` 暂停按 S2 跨重启保留，阶段二显式
+/// 「继续发送」后再由生产调度接力；B 凭持久零写证据恢复为原队首，逐帧按原载荷
+/// 只出站一次；C 不越队。
+#[tokio::test(flavor = "current_thread")]
+async fn c03_restart_file_db_zero_write_recovery_dispatches_b_once() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    // 阶段一在这个块内完成并返回 B 的**恢复前**持久事实（块结束即关闭文件库）。
+    let original_facts = {
+        let conn = c03_file_conn(dir.path());
+        seed_device(&conn, "dev-1", "iPhone");
+        let (io, peer) = ScriptedPeer::new();
+        let control = Arc::new(c03_head_control());
+        let adapter = Arc::new(DesktopIpcAdapter::new(
+            Arc::new(StaticConnector::new(Box::new(C03NeverWakeIo {
+                inner: io,
+                control: control.clone(),
+                target: "故障队首 B".to_owned(),
+            }))),
+            caps_open_profile(),
+        ));
+        let facts;
+        {
+            let mut f = fixture_on(
+                conn.clone(),
+                vec![codex_app_session(THREAD)],
+                {
+                    let adapter = adapter.clone();
+                    move |store| Arc::new(CodexControlHub::with_adapter(store, adapter, true))
+                },
+                Some(peer),
+            );
+            let mut peer = f.peer.take().unwrap();
+            let (_sse, _) = sse_hold_ensure(&f, &mut peer, THREAD, vec![], "idle").await;
+            push_snapshot(&mut peer, THREAD, 8, "active", vec![]).await;
+            wait_snapshot_applied(&f, 8, true).await;
+            c03_queue_two(&f, "c03-file-b", "c03-file-c").await;
+            push_snapshot(&mut peer, THREAD, 9, "idle", vec![]).await;
+            wait_snapshot_applied(&f, 9, true).await;
+            facts = c03_action_row_facts(&conn, "c03-file-b");
+            conn.lock()
+                .unwrap()
+                .execute_batch(
+                    "CREATE TRIGGER c03_file_requeue_fail BEFORE UPDATE ON codex_actions \
+                     WHEN OLD.action_id = 'c03-file-b' AND OLD.state = 'reserved' \
+                          AND NEW.state = 'queued' \
+                     BEGIN SELECT RAISE(ABORT, 'c03-file-requeue'); END;",
+                )
+                .expect("注入回队失败触发器");
+            control.armed.store(true, Ordering::SeqCst);
+            let hub = f.state.codex_control.clone();
+            let key = f.thread_key();
+            let flush = tokio::spawn(async move { hub.router.flush_thread(&key).await });
+            tokio::time::timeout(Duration::from_secs(10), control.entered.notified())
+                .await
+                .expect("B 的首写必须停在 Pending");
+            assert_eq!(control.bytes.load(Ordering::SeqCst), 0);
+            f.hub_store()
+                .set_queue_pause(&f.thread_key(), "user_hold", "c03-file-pause", None)
+                .expect("暂停提交");
+            let _ = tokio::time::timeout(Duration::from_secs(10), flush)
+                .await
+                .expect("零写裁决后 flush 必须有界收尾");
+            assert_eq!(control.bytes.load(Ordering::SeqCst), 0);
+            let b = f
+                .hub_store()
+                .get_for_device("c03-file-b", "dev-1")
+                .unwrap()
+                .expect("B 行仍在账本");
+            assert_eq!(
+                b.state,
+                ActionState::Reserved,
+                "回队失败：B 保持 reserved（实际={:?}）",
+                b.state
+            );
+            let zero_at: Option<i64> = conn
+                .lock()
+                .unwrap()
+                .query_row(
+                    "SELECT zero_write_at FROM codex_actions WHERE action_id='c03-file-b'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert!(zero_at.is_some(), "持久零写证据在册（重启恢复依据）");
+            f.state.codex_control.stop();
+        }
+        // 解除故障并关闭文件库（全部内存态/连接随 f 丢弃）。
+        conn.lock()
+            .unwrap()
+            .execute_batch("DROP TRIGGER IF EXISTS c03_file_requeue_fail;")
+            .expect("解除回队故障");
+        drop(conn);
+        facts
+    };
+    tokio::time::sleep(Duration::from_millis(100)).await;
+
+    // 重开库 + 全新 adapter/peer + 生产调度：B 只出站一次，C 不越队。
+    let conn2 = c03_file_conn(dir.path());
+    let (io2, peer2) = ScriptedPeer::new();
+    let control2 = Arc::new(c03_head_control());
+    let adapter2 = Arc::new(DesktopIpcAdapter::new(
+        Arc::new(StaticConnector::new(Box::new(C03NeverWakeIo {
+            inner: io2,
+            control: control2.clone(),
+            target: "故障队首 B".to_owned(),
+        }))),
+        caps_open_profile(),
+    ));
+    let mut f2 = fixture_on(
+        conn2.clone(),
+        vec![codex_app_session(THREAD)],
+        {
+            let adapter2 = adapter2.clone();
+            move |store| Arc::new(CodexControlHub::with_adapter(store, adapter2, true))
+        },
+        Some(peer2),
+    );
+    let mut peer2 = f2.peer.take().unwrap();
+    // 启动恢复（ActionStore::new）已凭零写证据把 B 放回 queued。
+    {
+        let b = f2
+            .hub_store()
+            .get_for_device("c03-file-b", "dev-1")
+            .unwrap()
+            .expect("B 持久行仍在");
+        assert_eq!(b.state, ActionState::Queued, "重启后 B 恢复待发");
+    }
+    // 阶段一为唤醒 writer 留下的 `user_hold` 暂停行按 S2 **跨重启保留**（暂停
+    // 不自动解除）——它是测试手段而非用户意图，必须先显式模拟用户「继续发送」，
+    // 否则自动接力按设计冻结，测到的是暂停语义而不是恢复/出站。
+    assert!(
+        f2.pause_token().is_some(),
+        "阶段一的暂停行必须跨重启保留（S2：暂停不自动解除）"
+    );
+    assert_eq!(
+        f2.clear_current_pause(),
+        QueuePauseClear::Cleared,
+        "显式继续发送必须解除原暂停行"
+    );
+    let (_sse, _) = sse_hold_ensure(&f2, &mut peer2, THREAD, vec![], "idle").await;
+    control2.allow_write.store(true, Ordering::SeqCst);
+    f2.state
+        .codex_control
+        .set_reconcile_period_ms(Duration::from_millis(50).as_millis() as u64);
+    f2.state.codex_control.start(f2.state.clone());
+    let frame = c03_wait_start_turn(&mut peer2, Duration::from_secs(10), "重启后 B").await;
+    assert_eq!(
+        frame["params"]["turnStart"]["request"]["input"][0]["text"], "故障队首 B",
+        "恢复后 B 原载荷逐字不变"
+    );
+    let (seq, _, sig, cmid, hash) = c03_action_row_facts(&conn2, "c03-file-b");
+    let (want_seq, _, want_sig, want_cmid, want_hash) = original_facts;
+    assert_eq!(seq, want_seq, "原 FIFO seq 不变");
+    assert_eq!(sig, want_sig, "签名冻结事实不变");
+    assert_eq!(cmid, want_cmid, "clientMessageId 不变");
+    assert_eq!(hash, want_hash, "payload_hash 不变");
+    assert_eq!(
+        frame["params"]["turnStart"]["request"]["clientUserMessageId"],
+        serde_json::json!(want_cmid)
+    );
+    // 恰好一帧：再等一个空闲窗口，不得重复出站；C 不越队。
+    assert_eq!(
+        c03_drain_start_turns(&mut peer2, 800).await,
+        0,
+        "B 只出站一次：不得重发，C 也不得越队"
+    );
+    assert_eq!(
+        f2.hub_store()
+            .get_for_device("c03-file-c", "dev-1")
+            .unwrap()
+            .unwrap()
+            .state,
+        ActionState::Queued,
+        "C 保持排队"
+    );
+    f2.state.codex_control.stop();
+}
+
+/// C03（重启反例・生产出站观察）：旧进程退出时 B 仍为 **Reserved 且无持久零写
+/// 证据**——新启动必须保持 Unknown + 冻结载荷 + 保守屏障，生产调度实际零出站
+///（B 不自动重发，C 不越队）。
+#[tokio::test(flavor = "current_thread")]
+async fn c03_restart_file_db_reserved_without_evidence_stays_unknown_and_zero_outbound() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    {
+        let conn = c03_file_conn(dir.path());
+        seed_device(&conn, "dev-1", "iPhone");
+        let (adapter, peer) = make_adapter_peer();
+        {
+            let mut f = fixture_on(
+                conn.clone(),
+                vec![codex_app_session(THREAD)],
+                move |store| Arc::new(CodexControlHub::with_adapter(store, adapter, true)),
+                Some(peer),
+            );
+            let mut peer = f.peer.take().unwrap();
+            let (_sse, _) = sse_hold_ensure(&f, &mut peer, THREAD, vec![], "idle").await;
+            push_snapshot(&mut peer, THREAD, 8, "active", vec![]).await;
+            wait_snapshot_applied(&f, 8, true).await;
+            c03_queue_two(&f, "c03-file-neg-b", "c03-file-neg-c").await;
+            push_snapshot(&mut peer, THREAD, 9, "idle", vec![]).await;
+            wait_snapshot_applied(&f, 9, true).await;
+            assert!(
+                f.hub_store()
+                    .reserve("c03-file-neg-b", ControlRoute::DesktopIpc)
+                    .unwrap(),
+                "B 被 writer 领走为 reserved"
+            );
+            let zero_at: Option<i64> = conn
+                .lock()
+                .unwrap()
+                .query_row(
+                    "SELECT zero_write_at FROM codex_actions WHERE action_id='c03-file-neg-b'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert!(zero_at.is_none(), "旧进程退出时无持久零写证据");
+            f.state.codex_control.stop();
+        }
+        drop(conn);
+    }
+    tokio::time::sleep(Duration::from_millis(100)).await;
+
+    let conn2 = c03_file_conn(dir.path());
+    let (io2, peer2) = ScriptedPeer::new();
+    let control2 = Arc::new(c03_head_control());
+    control2.allow_write.store(true, Ordering::SeqCst);
+    let adapter2 = Arc::new(DesktopIpcAdapter::new(
+        Arc::new(StaticConnector::new(Box::new(C03NeverWakeIo {
+            inner: io2,
+            control: control2.clone(),
+            target: "故障队首 B".to_owned(),
+        }))),
+        caps_open_profile(),
+    ));
+    let mut f2 = fixture_on(
+        conn2.clone(),
+        vec![codex_app_session(THREAD)],
+        {
+            let adapter2 = adapter2.clone();
+            move |store| Arc::new(CodexControlHub::with_adapter(store, adapter2, true))
+        },
+        Some(peer2),
+    );
+    let mut peer2 = f2.peer.take().unwrap();
+    let b = f2
+        .hub_store()
+        .get_for_device("c03-file-neg-b", "dev-1")
+        .unwrap()
+        .expect("B 持久行仍在");
+    assert_eq!(
+        b.state,
+        ActionState::Unknown,
+        "无零写证据的 reserved 重启后必须 Unknown（实际={:?}）",
+        b.state
+    );
+    let (frozen, barrier, zero_at): (Option<String>, Option<i64>, Option<i64>) = conn2
+        .lock()
+        .unwrap()
+        .query_row(
+            "SELECT frozen_text, compat_outstanding, zero_write_at \
+             FROM codex_actions WHERE action_id='c03-file-neg-b'",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .unwrap();
+    assert_eq!(
+        frozen.as_deref(),
+        Some("故障队首 B"),
+        "冻结载荷保留供人工核对"
+    );
+    assert_eq!(barrier, Some(1), "未知结果必须保留保守屏障");
+    assert!(zero_at.is_none(), "不得凭空补零写证据");
+    let (_sse, _) = sse_hold_ensure(&f2, &mut peer2, THREAD, vec![], "idle").await;
+    f2.state
+        .codex_control
+        .set_reconcile_period_ms(Duration::from_millis(50).as_millis() as u64);
+    f2.state.codex_control.start(f2.state.clone());
+    // 生产调度在跑：B/C 实际零 start-turn 出站。
+    assert_eq!(
+        c03_drain_start_turns(&mut peer2, 1000).await,
+        0,
+        "未决 unknown 屏障在册时 B/C 都必须零出站"
+    );
+    assert_eq!(control2.bytes.load(Ordering::SeqCst), 0, "0 字节写出");
+    assert_eq!(
+        f2.hub_store()
+            .get_for_device("c03-file-neg-c", "dev-1")
+            .unwrap()
+            .unwrap()
+            .state,
+        ActionState::Queued,
+        "C 保持排队"
+    );
+    f2.state.codex_control.stop();
+}
+
+/// C03 受控首写桩：目标动作的首写永久 Pending（零字节），测试可经
+/// `entered/allow` 观察并放行；其他帧直通底层。
+fn c03_head_control() -> C03HeadControl {
+    C03HeadControl {
+        armed: AtomicBool::new(false),
+        first_done: AtomicBool::new(false),
+        bytes: AtomicUsize::new(0),
+        allow_write: AtomicBool::new(false),
+        blocked_waker: StdMutex::new(None),
+        entered: tokio::sync::Notify::new(),
+        dropped: tokio::sync::Notify::new(),
+    }
+}
+
+struct C03HeadControl {
+    armed: AtomicBool,
+    first_done: AtomicBool,
+    bytes: AtomicUsize,
+    allow_write: AtomicBool,
+    blocked_waker: StdMutex<Option<std::task::Waker>>,
+    entered: tokio::sync::Notify,
+    dropped: tokio::sync::Notify,
+}
+
+struct C03NeverWakeIo {
+    inner: multi_agents_manager_lib::services::codex_desktop_ipc::transport::BoxIo,
+    control: Arc<C03HeadControl>,
+    target: String,
+}
+
+impl Drop for C03NeverWakeIo {
+    fn drop(&mut self) {
+        self.control.dropped.notify_one();
+    }
+}
+
+impl tokio::io::AsyncRead for C03NeverWakeIo {
+    fn poll_read(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut *self.inner).poll_read(cx, buf)
+    }
+}
+
+impl tokio::io::AsyncWrite for C03NeverWakeIo {
+    fn poll_write(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        let target = self.control.armed.load(Ordering::SeqCst)
+            && (self.control.first_done.load(Ordering::SeqCst)
+                || buf
+                    .windows(self.target.len())
+                    .any(|w| w == self.target.as_bytes()));
+        if !target {
+            return std::pin::Pin::new(&mut *self.inner).poll_write(cx, buf);
+        }
+        if self.control.allow_write.load(Ordering::SeqCst) {
+            let result = std::pin::Pin::new(&mut *self.inner).poll_write(cx, buf);
+            if let std::task::Poll::Ready(Ok(n)) = result {
+                self.control.bytes.fetch_add(n, Ordering::SeqCst);
+            }
+            return result;
+        }
+        *self
+            .control
+            .blocked_waker
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(cx.waker().clone());
+        self.control.entered.notify_one();
+        std::task::Poll::Pending
+    }
+
+    fn poll_flush(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut *self.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut *self.inner).poll_shutdown(cx)
+    }
+}
+
+/// 首字节后永久 Pending（部分写），用于「可能已写 → Unknown」反例。
+struct C03OneByteThenNeverIo {
+    inner: multi_agents_manager_lib::services::codex_desktop_ipc::transport::BoxIo,
+    control: Arc<C03HeadControl>,
+    target: String,
+}
+
+impl Drop for C03OneByteThenNeverIo {
+    fn drop(&mut self) {
+        self.control.dropped.notify_one();
+    }
+}
+
+impl tokio::io::AsyncRead for C03OneByteThenNeverIo {
+    fn poll_read(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut *self.inner).poll_read(cx, buf)
+    }
+}
+
+impl tokio::io::AsyncWrite for C03OneByteThenNeverIo {
+    fn poll_write(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        let target = self.control.armed.load(Ordering::SeqCst)
+            && (self.control.first_done.load(Ordering::SeqCst)
+                || buf
+                    .windows(self.target.len())
+                    .any(|w| w == self.target.as_bytes()));
+        if !target {
+            return std::pin::Pin::new(&mut *self.inner).poll_write(cx, buf);
+        }
+        if !self.control.first_done.load(Ordering::SeqCst) {
+            let result = std::pin::Pin::new(&mut *self.inner).poll_write(cx, &buf[..1]);
+            if let std::task::Poll::Ready(Ok(n)) = result {
+                if n > 0 {
+                    self.control.bytes.fetch_add(n, Ordering::SeqCst);
+                    self.control.first_done.store(true, Ordering::SeqCst);
+                }
+            }
+            return result;
+        }
+        *self
+            .control
+            .blocked_waker
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(cx.waker().clone());
+        self.control.entered.notify_one();
+        std::task::Poll::Pending
+    }
+
+    fn poll_flush(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut *self.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut *self.inner).poll_shutdown(cx)
+    }
+}
+
+async fn c03_writer_mirror_change_preserves_queue(
+    history: serde_json::Value,
+    expected_outcome: multi_agents_manager_lib::services::codex_desktop_ipc::mirror::TurnOutcome,
+    label: &str,
+) {
+    let mut f = fixture_ipc(vec![codex_app_session(THREAD)]);
+    let mut peer = f.peer.take().unwrap();
+    let (_sse, _) = sse_hold_ensure(&f, &mut peer, THREAD, vec![], "idle").await;
+    push_snapshot(&mut peer, THREAD, 8, "active", vec![]).await;
+    wait_snapshot_applied(&f, 8, true).await;
+    c03_queue_two(&f, "c03-mirror-b", "c03-mirror-c").await;
+    peer.send(&serde_json::json!({
+        "type":"broadcast", "method":"thread-stream-state-changed", "version":11,
+        "sourceClientId":"owner-1", "params": { "conversationId":THREAD, "hostId":"local",
+            "change": { "type":"snapshot", "revision":9, "conversationState": {
+                "turns":[], "requests":[], "threadRuntimeStatus":{"type":"idle"},
+                "turnHistory":codex_fixture::canonical_turn_history(
+                    serde_json::json!({"t1":{"id":"t1","type":"turn","status":"completed","items":["u1"]},"u1":{"id":"u1","type":"user_message","text":"seed","ts":1}}),
+                    serde_json::json!([{"entries":["t1"]}]),
+                )
+            }}
+        }
+    })).await;
+    wait_snapshot_applied(&f, 9, true).await;
+    use multi_agents_manager_lib::services::codex_desktop_ipc::mirror::TurnOutcome;
+    assert_eq!(
+        f.state
+            .codex_control
+            .adapter
+            .latest_turn_outcome(&f.thread_key(), "t1"),
+        TurnOutcome::Completed
+    );
+
+    let gate = Arc::new(tokio::sync::Notify::new());
+    f.state
+        .codex_control
+        .adapter
+        .set_write_right_gate_for_tests(Some(gate.clone()))
+        .await;
+    let _cleanup = C03WriterGateCleanup(gate.clone());
+    let hub = f.state.codex_control.clone();
+    let key = f.thread_key();
+    let flush = tokio::spawn(async move { hub.router.flush_thread(&key).await });
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while !f
+            .state
+            .codex_control
+            .adapter
+            .write_right_gate_reached_for_tests()
+            .await
+        {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("必须到达真实 writer 写前门");
+
+    peer.send(&serde_json::json!({
+        "type":"broadcast", "method":"thread-stream-state-changed", "version":11,
+        "sourceClientId":"owner-1", "params": { "conversationId":THREAD, "hostId":"local",
+            "change": { "type":"snapshot", "revision":10, "conversationState": {
+                "turns":[], "requests":[], "threadRuntimeStatus":{"type":"idle"},
+                "turnHistory":history
+            }}
+        }
+    }))
+    .await;
+    wait_snapshot_applied(&f, 10, true).await;
+    assert_eq!(
+        f.state
+            .codex_control
+            .adapter
+            .latest_turn_outcome(&f.thread_key(), "t1"),
+        expected_outcome,
+        "{label}：写前必须观察到更新后的前序结果"
+    );
+    f.state
+        .codex_control
+        .adapter
+        .set_write_right_gate_for_tests(None)
+        .await;
+    gate.notify_waiters();
+    let starts = c03_drain_start_turns(&mut peer, 600).await;
+    tokio::time::timeout(Duration::from_secs(10), flush)
+        .await
+        .expect("flush 完成")
+        .expect("flush 任务成功");
+    assert_eq!(starts, 0, "{label}：必须零 start-turn 帧");
+    let store = f.hub_store();
+    let b = store
+        .get_for_device("c03-mirror-b", "dev-1")
+        .unwrap()
+        .unwrap();
+    assert_eq!(b.state, ActionState::Queued, "{label}：B 必须留队");
+    assert!(b.receipt.is_none(), "{label}：B 不应产生终态回执");
+    assert_eq!(
+        store
+            .next_queued(&f.thread_key())
+            .unwrap()
+            .unwrap()
+            .ctx
+            .action_id,
+        "c03-mirror-b"
+    );
+    assert_eq!(
+        store
+            .get_for_device("c03-mirror-c", "dev-1")
+            .unwrap()
+            .unwrap()
+            .state,
+        ActionState::Queued
+    );
+    f.state.codex_control.stop();
+}
+
+#[tokio::test]
+async fn c03_same_predecessor_id_changes_to_failed_at_writer_keeps_queue() {
+    c03_writer_mirror_change_preserves_queue(
+        codex_fixture::canonical_turn_history(
+            serde_json::json!({"t1":{"id":"t1","type":"turn","status":"failed","items":["u1"]},"u1":{"id":"u1","type":"user_message","text":"seed","ts":1}}),
+            serde_json::json!([{"entries":["t1"]}]),
+        ),
+        multi_agents_manager_lib::services::codex_desktop_ipc::mirror::TurnOutcome::Failed,
+        "同一前序结果漂移",
+    ).await;
+}
+
+#[tokio::test]
+async fn c03_unreadable_predecessor_history_at_writer_keeps_queue() {
+    c03_writer_mirror_change_preserves_queue(
+        serde_json::json!(null),
+        multi_agents_manager_lib::services::codex_desktop_ipc::mirror::TurnOutcome::Unknown,
+        "镜像历史不可读",
+    )
+    .await;
+}
+
+async fn c03_snapshot_during_db_wait_case(change: &str) {
+    use multi_agents_manager_lib::services::codex_desktop_ipc::mirror::TurnOutcome;
+    let mut f = fixture_ipc(vec![codex_app_session(THREAD)]);
+    let mut peer = f.peer.take().unwrap();
+    let (_sse, _) = sse_hold_ensure(&f, &mut peer, THREAD, vec![], "idle").await;
+    c03_queue_two(&f, "c03-db-window-b", "c03-db-window-c").await;
+
+    // claim 已完成后再持有真实共享连接锁，避免阻塞前置账本操作。
+    let claimed = Arc::new(tokio::sync::Notify::new());
+    let release_claim = Arc::new(tokio::sync::Notify::new());
+    f.state
+        .codex_control
+        .adapter
+        .set_claim_granted_gate_for_tests(Some((
+            "c03-db-window-b".into(),
+            claimed.clone(),
+            release_claim.clone(),
+        )))
+        .await;
+    let _cleanup = C03ClaimGateCleanup(release_claim.clone());
+    let snapshot_taken = Arc::new(tokio::sync::Notify::new());
+    let observed = snapshot_taken.clone();
+    f.state
+        .codex_control
+        .router
+        .set_auto_relay_snapshot_gate(Some(Arc::new(move |action| {
+            if action == "c03-db-window-b" {
+                observed.notify_one();
+            }
+        })));
+    let hub = f.state.codex_control.clone();
+    let key = f.thread_key();
+    let flush = tokio::spawn(async move { hub.router.flush_thread(&key).await });
+    tokio::time::timeout(Duration::from_secs(10), claimed.notified())
+        .await
+        .expect("必须取得真实 claim");
+    // 状态帧在镜像应用前先读同一账本；先让它通过该读取并停在应用前，
+    // 才能在真实 writer 等账本时完成镜像应用。
+    let (frame_entered_tx, mut frame_entered_rx) = tokio::sync::mpsc::unbounded_channel();
+    let (frame_release_tx, frame_release_rx) = std::sync::mpsc::channel::<()>();
+    let frame_release_rx = Arc::new(StdMutex::new(frame_release_rx));
+    if change != "unchanged" {
+        f.state
+            .codex_control
+            .adapter
+            .set_caps_observe_gate(Some(Arc::new(move |path| {
+                if path == "state_changed" {
+                    let _ = frame_entered_tx.send(());
+                    let _ = frame_release_rx
+                        .lock()
+                        .unwrap()
+                        .recv_timeout(Duration::from_secs(15));
+                }
+            })));
+        let status = if change == "failed" {
+            "failed"
+        } else {
+            "completed"
+        };
+        let runtime = if change == "active" { "active" } else { "idle" };
+        let text = if change == "non_eligibility" {
+            "updated seed"
+        } else {
+            "seed"
+        };
+        peer.send(&serde_json::json!({
+            "type":"broadcast", "method":"thread-stream-state-changed", "version":11,
+            "sourceClientId":"owner-1", "params":{"conversationId":THREAD,"hostId":"local",
+                "change":{"type":"snapshot","revision":8,"conversationState":{
+                    "turns":[],"requests":[],"threadRuntimeStatus":{"type":runtime},
+                    "turnHistory":codex_fixture::canonical_turn_history(
+                        serde_json::json!({"t1":{"id":"t1","type":"turn","status":status,"items":["u1"]},"u1":{"id":"u1","type":"user_message","text":text,"ts":1}}),
+                        serde_json::json!([{"entries":["t1"]}])
+                    )
+                }}
+            }
+        })).await;
+        tokio::time::timeout(Duration::from_secs(5), frame_entered_rx.recv())
+            .await
+            .expect("状态帧须到达应用前停点")
+            .expect("状态帧停点仍存活");
+    }
+    let (locked_tx, locked_rx) = tokio::sync::oneshot::channel();
+    let (unlock_tx, unlock_rx) = std::sync::mpsc::channel::<()>();
+    let conn = f.conn.clone();
+    let lock_thread = std::thread::spawn(move || {
+        let _guard = conn.lock().unwrap();
+        let _ = locked_tx.send(());
+        let _ = unlock_rx.recv_timeout(Duration::from_secs(15));
+    });
+    tokio::time::timeout(Duration::from_secs(5), locked_rx)
+        .await
+        .expect("取得数据库锁超时")
+        .expect("锁线程退出");
+    f.state
+        .codex_control
+        .adapter
+        .set_claim_granted_gate_for_tests(None)
+        .await;
+    release_claim.notify_one();
+    tokio::time::timeout(Duration::from_secs(10), snapshot_taken.notified())
+        .await
+        .expect("必须在持锁期间取得首次镜像快照");
+
+    if change != "unchanged" {
+        let before = f
+            .state
+            .codex_control
+            .adapter
+            .auto_relay_gate_snapshot(&f.thread_key(), Some("t1"));
+        frame_release_tx.send(()).expect("状态帧仍在停点");
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let snapshot = f
+                    .state
+                    .codex_control
+                    .adapter
+                    .auto_relay_gate_snapshot(&f.thread_key(), Some("t1"));
+                if snapshot.known
+                    && ((change == "active" && snapshot.busy)
+                        || (change == "failed"
+                            && snapshot.predecessor_outcome == TurnOutcome::Failed)
+                        || (change == "non_eligibility" && snapshot.mirror_revision == Some(8)))
+                {
+                    if change == "non_eligibility" {
+                        assert!(
+                            before.known
+                                && !before.busy
+                                && !before.pending
+                                && before.predecessor_is_tail
+                        );
+                        assert_eq!(before.latest_tail.as_deref(), Some("t1"));
+                        assert_eq!(before.predecessor_outcome, TurnOutcome::Completed);
+                        assert_eq!(before.mirror_revision, Some(7));
+                        assert!(before.mirror_lease.is_some());
+                        assert_eq!(snapshot.known, before.known);
+                        assert_eq!(snapshot.busy, before.busy);
+                        assert_eq!(snapshot.pending, before.pending);
+                        assert_eq!(snapshot.latest_tail, before.latest_tail);
+                        assert_eq!(snapshot.predecessor_is_tail, before.predecessor_is_tail);
+                        assert_eq!(snapshot.predecessor_outcome, before.predecessor_outcome);
+                        assert_eq!(snapshot.mirror_lease, before.mirror_lease);
+                    }
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("变更后的镜像应在数据库锁释放前应用");
+        f.state.codex_control.adapter.set_caps_observe_gate(None);
+    }
+    unlock_tx.send(()).expect("数据库锁线程仍存活");
+    lock_thread.join().expect("数据库锁线程成功退出");
+    f.state
+        .codex_control
+        .router
+        .set_auto_relay_snapshot_gate(None);
+    let starts = c03_drain_start_turns(&mut peer, 600).await;
+    tokio::time::timeout(Duration::from_secs(10), flush)
+        .await
+        .expect("flush 完成")
+        .expect("flush 任务成功");
+    let store = f.hub_store();
+    if change == "unchanged" {
+        assert_eq!(starts, 1, "镜像未变时队首应发送一次");
+    } else {
+        assert_eq!(starts, 0, "{change}：账本等待期间镜像变化必须零帧");
+        let b = store
+            .get_for_device("c03-db-window-b", "dev-1")
+            .unwrap()
+            .unwrap();
+        assert_eq!(b.state, ActionState::Queued);
+        assert!(b.receipt.is_none());
+        assert_eq!(
+            store
+                .next_queued(&f.thread_key())
+                .unwrap()
+                .unwrap()
+                .ctx
+                .action_id,
+            "c03-db-window-b"
+        );
+    }
+    assert_eq!(
+        store
+            .get_for_device("c03-db-window-c", "dev-1")
+            .unwrap()
+            .unwrap()
+            .state,
+        ActionState::Queued
+    );
+    f.state.codex_control.stop();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn c03_db_wait_active_mirror_change_zero_frame() {
+    c03_snapshot_during_db_wait_case("active").await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn c03_db_wait_failed_predecessor_change_zero_frame() {
+    c03_snapshot_during_db_wait_case("failed").await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn c03_db_wait_non_eligibility_revision_change_zero_frame() {
+    c03_snapshot_during_db_wait_case("non_eligibility").await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn c03_db_wait_unchanged_mirror_allows_send() {
+    c03_snapshot_during_db_wait_case("unchanged").await;
+}
+
+#[tokio::test]
+async fn c03_unknown_runtime_with_historical_failure_is_not_inputtable() {
+    use multi_agents_manager_lib::services::codex_desktop_ipc::mirror::TurnOutcome;
+    let mut f = fixture_ipc(vec![codex_app_session(THREAD)]);
+    let mut peer = f.peer.take().unwrap();
+    let (_sse, _) = sse_hold_ensure(&f, &mut peer, THREAD, vec![], "idle").await;
+    for (revision, runtime, label) in [
+        (
+            8,
+            Some(serde_json::json!({"type":"notLoaded"})),
+            "notLoaded",
+        ),
+        (9, None, "缺失运行态"),
+        (10, Some(serde_json::json!({"type":"idle"})), "idle 对照"),
+    ] {
+        let mut state = serde_json::json!({
+            "turns":[], "requests":[],
+            "turnHistory":codex_fixture::canonical_turn_history(
+                serde_json::json!({"t0":{"id":"t0","type":"turn","status":"failed","items":["u0"]},"u0":{"id":"u0","type":"user_message","text":"old","ts":0},"t1":{"id":"t1","type":"turn","status":"completed","items":["u1"]},"u1":{"id":"u1","type":"user_message","text":"seed","ts":1}}),
+                serde_json::json!([{"entries":["t0","t1"]}])
+            )
+        });
+        if let Some(runtime) = runtime {
+            state["threadRuntimeStatus"] = runtime;
+        }
+        peer.send(&serde_json::json!({
+            "type":"broadcast", "method":"thread-stream-state-changed", "version":11,
+            "sourceClientId":"owner-1", "params":{"conversationId":THREAD,"hostId":"local",
+                "change":{"type":"snapshot","revision":revision,"conversationState":state}}
+        }))
+        .await;
+        wait_snapshot_applied(&f, revision, true).await;
+        let snapshot = f
+            .state
+            .codex_control
+            .adapter
+            .auto_relay_gate_snapshot(&f.thread_key(), Some("t1"));
+        assert!(snapshot.known && snapshot.predecessor_is_tail, "{label}");
+        assert_eq!(
+            snapshot.predecessor_outcome,
+            TurnOutcome::Completed,
+            "{label}"
+        );
+        assert_eq!(snapshot.busy, revision != 10, "{label}：仅明确 idle 可输入");
+    }
+    f.state.codex_control.stop();
+}
+
+#[tokio::test]
+async fn c03_malformed_requests_are_not_treated_as_empty() {
+    let mut f = fixture_ipc(vec![codex_app_session(THREAD)]);
+    let mut peer = f.peer.take().unwrap();
+    let (_sse, _) = sse_hold_ensure(&f, &mut peer, THREAD, vec![], "idle").await;
+    for (revision, requests, label) in [
+        (8, None, "缺失 requests"),
+        (9, Some(serde_json::json!({})), "非数组 requests"),
+        (
+            10,
+            Some(
+                serde_json::json!([{ "method":"item/commandExecution/requestApproval", "params":{} }]),
+            ),
+            "缺 ID 的请求",
+        ),
+        (11, Some(serde_json::json!([null])), "不可解析请求项"),
+        (12, Some(serde_json::json!([])), "合法空数组"),
+    ] {
+        let mut state = serde_json::json!({
+            "turns":[], "threadRuntimeStatus":{"type":"idle"},
+            "turnHistory":codex_fixture::canonical_turn_history(
+                serde_json::json!({"t1":{"id":"t1","type":"turn","status":"completed","items":["u1"]},"u1":{"id":"u1","type":"user_message","text":"seed","ts":1}}),
+                serde_json::json!([{"entries":["t1"]}])
+            )
+        });
+        if let Some(requests) = requests {
+            state["requests"] = requests;
+        }
+        peer.send(&serde_json::json!({
+            "type":"broadcast", "method":"thread-stream-state-changed", "version":11,
+            "sourceClientId":"owner-1", "params":{"conversationId":THREAD,"hostId":"local",
+                "change":{"type":"snapshot","revision":revision,"conversationState":state}}
+        }))
+        .await;
+        wait_snapshot_applied(&f, revision, true).await;
+        let snapshot = f
+            .state
+            .codex_control
+            .adapter
+            .auto_relay_gate_snapshot(&f.thread_key(), Some("t1"));
+        assert!(snapshot.known, "{label}：历史应可读");
+        assert_eq!(
+            snapshot.pending,
+            revision != 12,
+            "{label}：异常 requests 必须保守标记待处理"
+        );
+    }
+    f.state.codex_control.stop();
+}
+
+#[tokio::test]
+async fn c03_system_error_after_claim_blocks_completed_predecessor_without_writing() {
+    use multi_agents_manager_lib::services::codex_desktop_ipc::mirror::TurnOutcome;
+    let mut f = fixture_ipc(vec![codex_app_session(THREAD)]);
+    let mut peer = f.peer.take().unwrap();
+    let (_sse, _) = sse_hold_ensure(&f, &mut peer, THREAD, vec![], "idle").await;
+    c03_queue_two(&f, "c03-system-error-b", "c03-system-error-c").await;
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    f.state
+        .codex_control
+        .adapter
+        .set_claim_granted_gate_for_tests(Some((
+            "c03-system-error-b".into(),
+            entered.clone(),
+            release.clone(),
+        )))
+        .await;
+    let _cleanup = C03ClaimGateCleanup(release.clone());
+    let hub = f.state.codex_control.clone();
+    let key = f.thread_key();
+    let flush = tokio::spawn(async move { hub.router.flush_thread(&key).await });
+    tokio::time::timeout(Duration::from_secs(10), entered.notified())
+        .await
+        .expect("必须到达 claim 后停点");
+    push_snapshot(&mut peer, THREAD, 8, "systemError", vec![]).await;
+    wait_snapshot_applied(&f, 8, true).await;
+    let snapshot = f
+        .state
+        .codex_control
+        .adapter
+        .auto_relay_gate_snapshot(&f.thread_key(), Some("t1"));
+    assert!(snapshot.known && snapshot.predecessor_is_tail);
+    assert_eq!(snapshot.predecessor_outcome, TurnOutcome::Completed);
+    assert!(snapshot.busy, "systemError 不可输入");
+    f.state
+        .codex_control
+        .adapter
+        .set_claim_granted_gate_for_tests(None)
+        .await;
+    release.notify_one();
+    assert_eq!(
+        c03_drain_start_turns(&mut peer, 600).await,
+        0,
+        "systemError 必须零写"
+    );
+    tokio::time::timeout(Duration::from_secs(10), flush)
+        .await
+        .expect("flush 完成")
+        .expect("flush 任务成功");
+    let store = f.hub_store();
+    let b = store
+        .get_for_device("c03-system-error-b", "dev-1")
+        .unwrap()
+        .unwrap();
+    assert_eq!(b.state, ActionState::Queued);
+    assert!(b.receipt.is_none());
+    assert_eq!(
+        store
+            .next_queued(&f.thread_key())
+            .unwrap()
+            .unwrap()
+            .ctx
+            .action_id,
+        "c03-system-error-b"
+    );
+    assert_eq!(
+        store
+            .get_for_device("c03-system-error-c", "dev-1")
+            .unwrap()
+            .unwrap()
+            .state,
+        ActionState::Queued
+    );
+    f.state.codex_control.stop();
+}
+
+#[tokio::test]
+async fn c03_historical_failed_turn_with_idle_completed_tail_allows_send() {
+    use multi_agents_manager_lib::services::codex_desktop_ipc::mirror::TurnOutcome;
+    let mut f = fixture_ipc(vec![codex_app_session(THREAD)]);
+    let mut peer = f.peer.take().unwrap();
+    let (_sse, _) = sse_hold_ensure(&f, &mut peer, THREAD, vec![], "idle").await;
+    peer.send(&serde_json::json!({
+        "type":"broadcast", "method":"thread-stream-state-changed", "version":11,
+        "sourceClientId":"owner-1", "params":{"conversationId":THREAD,"hostId":"local",
+            "change":{"type":"snapshot","revision":8,"conversationState":{
+                "turns":[],"requests":[],"threadRuntimeStatus":{"type":"idle"},
+                "turnHistory":codex_fixture::canonical_turn_history(
+                    serde_json::json!({"t0":{"id":"t0","type":"turn","status":"failed","items":["u0"]},"u0":{"id":"u0","type":"user_message","text":"old","ts":0},"t1":{"id":"t1","type":"turn","status":"completed","items":["u1"]},"u1":{"id":"u1","type":"user_message","text":"seed","ts":1}}),
+                    serde_json::json!([{"entries":["t0","t1"]}])
+                )
+            }}
+        }
+    })).await;
+    wait_snapshot_applied(&f, 8, true).await;
+    let snapshot = f
+        .state
+        .codex_control
+        .adapter
+        .auto_relay_gate_snapshot(&f.thread_key(), Some("t1"));
+    assert!(snapshot.known && snapshot.predecessor_is_tail && !snapshot.busy && !snapshot.pending);
+    assert_eq!(snapshot.predecessor_outcome, TurnOutcome::Completed);
+    c03_queue_two(&f, "c03-history-idle-b", "c03-history-idle-c").await;
+    let hub = f.state.codex_control.clone();
+    let key = f.thread_key();
+    let flush = tokio::spawn(async move { hub.router.flush_thread(&key).await });
+    assert_eq!(
+        c03_drain_start_turns(&mut peer, 600).await,
+        1,
+        "历史失败不得阻止当前空闲且完成的队首发送"
+    );
+    tokio::time::timeout(Duration::from_secs(10), flush)
+        .await
+        .expect("flush 完成")
+        .expect("flush 任务成功");
+    assert_eq!(
+        f.hub_store()
+            .get_for_device("c03-history-idle-c", "dev-1")
+            .unwrap()
+            .unwrap()
+            .state,
+        ActionState::Queued
+    );
+    f.state.codex_control.stop();
+}
+
+#[tokio::test]
+async fn c03_failed_after_live_check_before_final_snapshot_keeps_queue_and_recovers() {
+    use multi_agents_manager_lib::services::codex_desktop_ipc::mirror::TurnOutcome;
+
+    let mut f = fixture_ipc(vec![codex_app_session(THREAD)]);
+    let mut peer = f.peer.take().unwrap();
+    let (_sse, _) = sse_hold_ensure(&f, &mut peer, THREAD, vec![], "idle").await;
+    push_snapshot(&mut peer, THREAD, 8, "active", vec![]).await;
+    wait_snapshot_applied(&f, 8, true).await;
+    c03_queue_two(&f, "c03-final-race-b", "c03-final-race-c").await;
+    push_snapshot(&mut peer, THREAD, 9, "idle", vec![]).await;
+    wait_snapshot_applied(&f, 9, true).await;
+    assert_eq!(
+        f.state
+            .codex_control
+            .adapter
+            .latest_turn_outcome(&f.thread_key(), "t1"),
+        TurnOutcome::Completed
+    );
+
+    // 到达 claim 后停点证明前置 live check 已放行，最终镜像快照尚未执行。
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    f.state
+        .codex_control
+        .adapter
+        .set_claim_granted_gate_for_tests(Some((
+            "c03-final-race-b".into(),
+            entered.clone(),
+            release.clone(),
+        )))
+        .await;
+    let _cleanup = C03ClaimGateCleanup(release.clone());
+    let hub = f.state.codex_control.clone();
+    let key = f.thread_key();
+    let flush = tokio::spawn(async move { hub.router.flush_thread(&key).await });
+    tokio::time::timeout(Duration::from_secs(10), entered.notified())
+        .await
+        .expect("必须到达真实 claim 后停点");
+
+    peer.send(&serde_json::json!({
+        "type":"broadcast", "method":"thread-stream-state-changed", "version":11,
+        "sourceClientId":"owner-1", "params":{"conversationId":THREAD,"hostId":"local",
+            "change":{"type":"snapshot","revision":10,"conversationState":{
+                "turns":[],"requests":[],"threadRuntimeStatus":{"type":"idle"},
+                "turnHistory":codex_fixture::canonical_turn_history(
+                    serde_json::json!({"t1":{"id":"t1","type":"turn","status":"failed","items":["u1"]},"u1":{"id":"u1","type":"user_message","text":"seed","ts":1}}),
+                    serde_json::json!([{"entries":["t1"]}])
+                )
+            }}
+        }
+    })).await;
+    wait_snapshot_applied(&f, 10, true).await;
+    let snapshot = f
+        .state
+        .codex_control
+        .adapter
+        .auto_relay_gate_snapshot(&f.thread_key(), Some("t1"));
+    assert!(snapshot.known && snapshot.predecessor_is_tail && !snapshot.busy && !snapshot.pending);
+    assert_eq!(snapshot.predecessor_outcome, TurnOutcome::Failed);
+    f.state
+        .codex_control
+        .adapter
+        .set_claim_granted_gate_for_tests(None)
+        .await;
+    release.notify_one();
+    assert_eq!(
+        c03_drain_start_turns(&mut peer, 600).await,
+        0,
+        "最终快照必须拒绝失败的同一前序"
+    );
+    tokio::time::timeout(Duration::from_secs(10), flush)
+        .await
+        .expect("flush 完成")
+        .expect("flush 任务成功");
+    let store = f.hub_store();
+    let b = store
+        .get_for_device("c03-final-race-b", "dev-1")
+        .unwrap()
+        .unwrap();
+    assert_eq!(b.state, ActionState::Queued);
+    assert!(b.receipt.is_none());
+    assert_eq!(
+        store
+            .next_queued(&f.thread_key())
+            .unwrap()
+            .unwrap()
+            .ctx
+            .action_id,
+        "c03-final-race-b"
+    );
+    assert_eq!(
+        store
+            .get_for_device("c03-final-race-c", "dev-1")
+            .unwrap()
+            .unwrap()
+            .state,
+        ActionState::Queued
+    );
+
+    // 恢复可接力的 completed 镜像；若失败结果已持久暂停，则显式恢复队列。
+    push_snapshot(&mut peer, THREAD, 11, "idle", vec![]).await;
+    wait_snapshot_applied(&f, 11, true).await;
+    if store.queue_pause(&f.thread_key()).unwrap().is_some() {
+        let response = f
+            .app
+            .clone()
+            .oneshot(req(
+                "POST",
+                "/m/api/v1/codex/queue/resume",
+                Some(COOKIE),
+                Some(f.queue_resume_body()),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 200);
+    }
+    let hub = f.state.codex_control.clone();
+    let key = f.thread_key();
+    let retry = tokio::spawn(async move { hub.router.flush_thread(&key).await });
+    assert_eq!(
+        c03_drain_start_turns(&mut peer, 600).await,
+        1,
+        "恢复后只派发队首 B"
+    );
+    tokio::time::timeout(Duration::from_secs(10), retry)
+        .await
+        .expect("恢复 flush 完成")
+        .expect("恢复 flush 任务成功");
+    assert_eq!(
+        store
+            .get_for_device("c03-final-race-c", "dev-1")
+            .unwrap()
+            .unwrap()
+            .state,
+        ActionState::Queued
+    );
+    f.state.codex_control.stop();
+}
+
+#[tokio::test]
+async fn c03_snapshot_observes_same_predecessor_change_from_completed_to_failed() {
+    use multi_agents_manager_lib::services::codex_desktop_ipc::mirror::TurnOutcome;
+
+    let mut f = fixture_ipc(vec![codex_app_session(THREAD)]);
+    let mut peer = f.peer.take().unwrap();
+    let (_sse, _) = sse_hold_ensure(&f, &mut peer, THREAD, vec![], "idle").await;
+    let adapter = &f.state.codex_control.adapter;
+    let before = adapter.auto_relay_gate_snapshot(&f.thread_key(), Some("t1"));
+    assert!(before.known && before.predecessor_is_tail);
+    assert_eq!(before.predecessor_outcome, TurnOutcome::Completed);
+
+    peer.send(&serde_json::json!({
+        "type":"broadcast", "method":"thread-stream-state-changed", "version":11,
+        "sourceClientId":"owner-1", "params":{"conversationId":THREAD,"hostId":"local",
+            "change":{"type":"snapshot","revision":8,"conversationState":{
+                "turns":[],"requests":[],"threadRuntimeStatus":{"type":"idle"},
+                "turnHistory":codex_fixture::canonical_turn_history(
+                    serde_json::json!({"t1":{"id":"t1","type":"turn","status":"failed","items":["u1"]},"u1":{"id":"u1","type":"user_message","text":"seed","ts":1}}),
+                    serde_json::json!([{"entries":["t1"]}])
+                )
+            }}
+        }
+    })).await;
+    wait_snapshot_applied(&f, 8, true).await;
+    let after = adapter.auto_relay_gate_snapshot(&f.thread_key(), Some("t1"));
+    assert!(after.known && after.predecessor_is_tail);
+    assert_eq!(after.latest_tail.as_deref(), Some("t1"));
+    assert!(!after.busy && !after.pending);
+    assert_eq!(after.predecessor_outcome, TurnOutcome::Failed);
+    f.state.codex_control.stop();
+}
+
+#[tokio::test]
+async fn c03_snapshot_reports_unknown_for_nonmatching_predecessor() {
+    use multi_agents_manager_lib::services::codex_desktop_ipc::mirror::TurnOutcome;
+
+    let mut f = fixture_ipc(vec![codex_app_session(THREAD)]);
+    let mut peer = f.peer.take().unwrap();
+    let (_sse, _) = sse_hold_ensure(&f, &mut peer, THREAD, vec![], "idle").await;
+    let snapshot = f
+        .state
+        .codex_control
+        .adapter
+        .auto_relay_gate_snapshot(&f.thread_key(), Some("missing"));
+    assert!(snapshot.known);
+    assert_eq!(snapshot.latest_tail.as_deref(), Some("t1"));
+    assert!(!snapshot.predecessor_is_tail);
+    assert_eq!(snapshot.predecessor_outcome, TurnOutcome::Unknown);
+    f.state.codex_control.stop();
+}
+
+#[tokio::test]
+async fn c03_unknown_history_is_not_a_known_empty_relay_tail() {
+    let mut f = fixture_ipc(vec![codex_app_session(THREAD)]);
+    let mut peer = f.peer.take().unwrap();
+    let (_sse, _) = sse_hold_ensure(&f, &mut peer, THREAD, vec![], "idle").await;
+    peer.send(&serde_json::json!({
+        "type":"broadcast", "method":"thread-stream-state-changed", "version":11,
+        "sourceClientId":"owner-1", "params":{"conversationId":THREAD,"hostId":"local",
+            "change":{"type":"snapshot","revision":8,"conversationState":{
+                "turns":[],"requests":[],"threadRuntimeStatus":{"type":"idle"},
+                "turnHistory":codex_fixture::canonical_turn_history(serde_json::json!({}), serde_json::json!([]))
+            }}
+        }
+    })).await;
+    wait_snapshot_applied(&f, 8, true).await;
+    let empty = f
+        .state
+        .codex_control
+        .adapter
+        .auto_relay_gate_snapshot(&f.thread_key(), None);
+    assert!(empty.known, "完整空历史必须可识别");
+    assert!(empty.latest_tail.is_none(), "完整空历史没有前序回合");
+    assert!(!empty.busy, "idle 快照不可判忙");
+    assert!(!empty.pending, "空请求列表不可判有未决交互");
+    assert_eq!(
+        empty.predecessor_outcome,
+        multi_agents_manager_lib::services::codex_desktop_ipc::mirror::TurnOutcome::Unknown
+    );
+    let missing = f
+        .state
+        .codex_control
+        .adapter
+        .auto_relay_gate_snapshot(&f.thread_key(), Some("t1"));
+    assert!(missing.known && !missing.predecessor_is_tail);
+    assert_eq!(
+        missing.predecessor_outcome,
+        multi_agents_manager_lib::services::codex_desktop_ipc::mirror::TurnOutcome::Unknown
+    );
+
+    peer.send(&serde_json::json!({
+        "type":"broadcast", "method":"thread-stream-state-changed", "version":11,
+        "sourceClientId":"owner-1", "params":{"conversationId":THREAD,"hostId":"local",
+            "change":{"type":"snapshot","revision":9,"conversationState":{
+                "turns":[],"requests":[],"threadRuntimeStatus":{"type":"idle"},"turnHistory":null
+            }}
+        }
+    }))
+    .await;
+    wait_snapshot_applied(&f, 9, true).await;
+    let snapshot = f
+        .state
+        .codex_control
+        .adapter
+        .auto_relay_gate_snapshot(&f.thread_key(), None);
+    assert!(!snapshot.known, "未知历史不得解释为已确认的空历史");
+    assert_eq!(
+        snapshot.predecessor_outcome,
+        multi_agents_manager_lib::services::codex_desktop_ipc::mirror::TurnOutcome::Unknown
+    );
+    f.state.codex_control.stop();
+}
+
+#[tokio::test]
+async fn c03_empty_history_does_not_prove_natural_completion() {
+    let mut f = fixture_ipc(vec![codex_app_session(THREAD)]);
+    let mut peer = f.peer.take().unwrap();
+    let (_sse, _) = sse_hold_ensure(&f, &mut peer, THREAD, vec![], "idle").await;
+    push_snapshot(&mut peer, THREAD, 8, "active", vec![]).await;
+    wait_snapshot_applied(&f, 8, true).await;
+    c03_queue_two(&f, "c03-empty-b", "c03-empty-c").await;
+    peer.send(&serde_json::json!({"type":"broadcast", "method":"thread-stream-state-changed", "version":11,
+        "sourceClientId":"owner-1", "params":{"conversationId":THREAD,"hostId":"local",
+            "change":{"type":"snapshot","revision":9,"conversationState":{
+                "turns":[],"requests":[],"threadRuntimeStatus":{"type":"idle"},
+                "turnHistory":codex_fixture::canonical_turn_history(serde_json::json!({}), serde_json::json!([]))
+            }}}})).await;
+    wait_snapshot_applied(&f, 9, true).await;
+    let hub = f.state.codex_control.clone();
+    let key = f.thread_key();
+    let flush = tokio::spawn(async move { hub.router.flush_thread(&key).await });
+    let starts = c03_drain_start_turns(&mut peer, 600).await;
+    let _ = tokio::time::timeout(Duration::from_secs(10), flush).await;
+    assert_eq!(starts, 0, "空历史不证明前序自然完成");
+    assert_eq!(
+        f.hub_store()
+            .next_queued(&f.thread_key())
+            .unwrap()
+            .unwrap()
+            .ctx
+            .action_id,
+        "c03-empty-b"
+    );
+    f.state.codex_control.stop();
+}
+
+#[tokio::test]
+async fn c03_resumed_interrupted_turn_does_not_pause_again_on_replayed_snapshot() {
+    let mut f = fixture_ipc(vec![codex_app_session(THREAD)]);
+    let mut peer = f.peer.take().unwrap();
+    let (_sse, _) = sse_hold_ensure(&f, &mut peer, THREAD, vec![], "idle").await;
+    let store = f.hub_store();
+    store
+        .set_queue_pause(
+            &f.thread_key(),
+            "relay_blocked_turn_interrupted",
+            "c03-resume-token",
+            Some("t1"),
+        )
+        .unwrap();
+    let response = f
+        .app
+        .clone()
+        .oneshot(req(
+            "POST",
+            "/m/api/v1/codex/queue/resume",
+            Some(COOKIE),
+            Some(f.queue_resume_body()),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 200);
+    assert!(store.queue_pause(&f.thread_key()).unwrap().is_none());
+
+    let history = codex_fixture::canonical_turn_history(
+        serde_json::json!({"t1":{"id":"t1","type":"turn","status":"interrupted","items":["u1"]},"u1":{"id":"u1","type":"user_message","text":"seed","ts":1}}),
+        serde_json::json!([{"entries":["t1"]}]),
+    );
+    c03_queue_two(&f, "c03-resume-b", "c03-resume-c").await;
+    peer.send(&serde_json::json!({"type":"broadcast","method":"thread-stream-state-changed","version":11,"sourceClientId":"owner-1","params":{"conversationId":THREAD,"hostId":"local","change":{"type":"snapshot","revision":8,"conversationState":{"turns":[],"requests":[],"threadRuntimeStatus":{"type":"idle"},"turnHistory":history}}}})).await;
+    wait_snapshot_applied(&f, 8, true).await;
+    let hub = f.state.codex_control.clone();
+    let key = f.thread_key();
+    let flush = tokio::spawn(async move { hub.router.flush_thread(&key).await });
+    let starts = c03_drain_start_turns(&mut peer, 600).await;
+    tokio::time::timeout(Duration::from_secs(10), flush)
+        .await
+        .expect("flush 完成")
+        .expect("flush 任务成功");
+    assert!(
+        store.queue_pause(&f.thread_key()).unwrap().is_none(),
+        "恢复后的同一中断结果不得重新暂停"
+    );
+    assert_eq!(starts, 1, "恢复后只派发 B 一次");
+    assert_eq!(
+        store
+            .get_for_device("c03-resume-c", "dev-1")
+            .unwrap()
+            .unwrap()
+            .state,
+        ActionState::Queued,
+        "C 必须等待 B 的回合"
+    );
+    f.state.codex_control.stop();
+}
+
+/// 确证零写（审批在 claim 之后到达）回队后，陈旧首次写出权必须清除：
+/// claimed_at 仍非空会让人工继续撤销在途 CAS 永久失效，且下一条派发被误判在途。
+#[tokio::test]
+async fn c03_zero_write_requeue_clears_stale_write_claim() {
+    let mut f = fixture_ipc(vec![codex_app_session(THREAD)]);
+    let mut peer = f.peer.take().unwrap();
+    let (_sse, _) = sse_hold_ensure(&f, &mut peer, THREAD, vec![], "idle").await;
+    c03_queue_two(&f, "c03-claim-clear-b", "c03-claim-clear-c").await;
+
+    // 真实 writer 取得首写权后停在受控停点（生产 claim 回调已写 codex_write_revoke）。
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    f.state
+        .codex_control
+        .adapter
+        .set_claim_granted_gate_for_tests(Some((
+            "c03-claim-clear-b".into(),
+            entered.clone(),
+            release.clone(),
+        )))
+        .await;
+    let _cleanup = C03ClaimGateCleanup(release.clone());
+    let hub = f.state.codex_control.clone();
+    let key = f.thread_key();
+    let flush = tokio::spawn(async move { hub.router.flush_thread(&key).await });
+    tokio::time::timeout(Duration::from_secs(10), entered.notified())
+        .await
+        .expect("必须以真实 writer 到达 claim 已取得停点");
+
+    let claimed_before: Option<i64> = f
+        .conn
+        .lock()
+        .unwrap()
+        .query_row(
+            "SELECT claimed_at FROM codex_write_revoke WHERE action_id='c03-claim-clear-b'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert!(
+        claimed_before.is_some(),
+        "前置：writer 已取得首次写出权（生产 claim 回调已落账）"
+    );
+
+    // 合法审批状态变化在 claim 之后到达：写边界复核拒绝，零帧。
+    push_snapshot(
+        &mut peer,
+        THREAD,
+        12,
+        "idle",
+        vec![serde_json::json!({
+            "id": 51,
+            "method": "item/commandExecution/requestApproval",
+            "params": { "command": "pnpm build", "cwd": "/w", "reason": "r" }
+        })],
+    )
+    .await;
+    wait_snapshot_applied(&f, 12, false).await;
+    f.state
+        .codex_control
+        .adapter
+        .set_claim_granted_gate_for_tests(None)
+        .await;
+    release.notify_waiters();
+    assert_eq!(
+        c03_drain_start_turns(&mut peer, 600).await,
+        0,
+        "claim 后到达的审批必须零帧"
+    );
+    let _ = tokio::time::timeout(Duration::from_secs(15), flush).await;
+
+    assert_eq!(
+        f.hub_store()
+            .get_for_device("c03-claim-clear-b", "dev-1")
+            .unwrap()
+            .unwrap()
+            .state,
+        ActionState::Queued,
+        "确证零写的 B 必须回队"
+    );
+    let claimed_after: Option<i64> = f
+        .conn
+        .lock()
+        .unwrap()
+        .query_row(
+            "SELECT claimed_at FROM codex_write_revoke WHERE action_id='c03-claim-clear-b'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert!(
+        claimed_after.is_none(),
+        "确证零写回队后陈旧 claim 必须清除（claimed_at={claimed_after:?}）"
+    );
+    f.state.codex_control.stop();
+}
+
+// ============================================================
+// C03 收口 · 暂停/撤销 × 真实首字节写出竞争（隔离内存账本 + 假 writer）
+//
+// 三个窗口逐层收紧：
+// ① claim 已取得、真实 poll_write 尚未发生 → 暂停：零字节 + B 原动作留队首，
+//    C 不越队；
+// ② 最终异步复核已放行、claim 尚未取得 → 撤销先提交：零字节 + B 定格 unknown，
+//    C 保留在队（撤销语义不得改判 NotSent/回队）；
+// ③ 首字节已经真实写出 → 暂停：本次尝试越过保守边界，必须 UnknownDelivery，
+//    不得被后续修复改判为零写。
+// 全部只走 in-memory SQLite + ScriptedPeer/受控 writer，不连真实 Desktop、
+// 不触宿主文件。
+// ============================================================
+
+/// C03-①：writer 已取得首次写出权（最终资格复核通过）、真实首字节尚未写出，
+/// 此时用户暂停队列。暂停必须在首字节前拦下：零 start-turn 字节，B 保持原
+/// 动作与队首，C 不越队；陈旧 claim 不得让队列卡死。
+#[tokio::test]
+async fn c03_pause_after_claim_before_first_byte_zero_write_keeps_head() {
+    let mut f = fixture_ipc(vec![codex_app_session(THREAD)]);
+    let mut peer = f.peer.take().unwrap();
+    let (_sse, _) = sse_hold_ensure(&f, &mut peer, THREAD, vec![], "idle").await;
+
+    push_snapshot(&mut peer, THREAD, 8, "active", vec![]).await;
+    wait_snapshot_applied(&f, 8, true).await;
+    c03_queue_two(&f, "c03-claim-pause-b", "c03-claim-pause-c").await;
+    push_snapshot(&mut peer, THREAD, 9, "idle", vec![]).await;
+    wait_snapshot_applied(&f, 9, true).await;
+
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    f.state
+        .codex_control
+        .adapter
+        .set_claim_granted_gate_for_tests(Some((
+            "c03-claim-pause-b".into(),
+            entered.clone(),
+            release.clone(),
+        )))
+        .await;
+    let _cleanup = C03ClaimGateCleanup(release.clone());
+    let hub = f.state.codex_control.clone();
+    let key = f.thread_key();
+    let flush = tokio::spawn(async move { hub.router.flush_thread(&key).await });
+    tokio::time::timeout(Duration::from_secs(10), entered.notified())
+        .await
+        .expect("writer 必须取得首次写出权并停在真实 poll_write 之前");
+
+    // 最终资格（claim）已通过；此刻首字节尚未写出。暂停提交后放行 writer。
+    f.hub_store()
+        .set_queue_pause(&f.thread_key(), "user_hold", "c03-claim-pause-token", None)
+        .expect("暂停账本提交");
+    assert_eq!(
+        f.pause_token().as_deref(),
+        Some("c03-claim-pause-token"),
+        "前置：暂停必须已在账本"
+    );
+    f.state
+        .codex_control
+        .adapter
+        .set_claim_granted_gate_for_tests(None)
+        .await;
+    release.notify_one();
+
+    let starts = c03_drain_start_turns(&mut peer, 600).await;
+    let _ = tokio::time::timeout(Duration::from_secs(10), flush).await;
+    assert_eq!(
+        starts, 0,
+        "claim 后、首字节前暂停必须零 start-turn 帧（实际={starts}）"
+    );
+
+    let b = f
+        .hub_store()
+        .get_for_device("c03-claim-pause-b", "dev-1")
+        .unwrap()
+        .expect("B 动作行仍在账本");
+    assert_eq!(
+        b.state,
+        ActionState::Queued,
+        "零写的 B 必须回队（实际={:?}）",
+        b.state
+    );
+    assert!(b.receipt.is_none(), "回队 B 不得携带终态回执：{b:?}");
+    let head = f
+        .hub_store()
+        .next_queued(&f.thread_key())
+        .unwrap()
+        .expect("队列仍有队首");
+    assert_eq!(
+        head.ctx.action_id, "c03-claim-pause-b",
+        "队首必须是原 B，C 不越队"
+    );
+    assert_eq!(
+        f.hub_store()
+            .get_for_device("c03-claim-pause-c", "dev-1")
+            .unwrap()
+            .unwrap()
+            .state,
+        ActionState::Queued,
+        "C 保持排队，不越队派发"
+    );
+    f.state.codex_control.stop();
+}
+
+/// C03-②：最终异步复核已放行、claim 尚未取得时，人工继续/撤销先提交。
+/// 撤销与 claim 竞争同一持久行：撤销先胜 → 零首字节；B 以 NotSent 结算，
+/// C 保留在队且不越队。
+#[tokio::test]
+async fn c03_revoke_after_final_recheck_before_first_byte_zero_write_keeps_queue() {
+    let mut f = fixture_ipc(vec![codex_app_session(THREAD)]);
+    let mut peer = f.peer.take().unwrap();
+    let (_sse, _) = sse_hold_ensure(&f, &mut peer, THREAD, vec![], "idle").await;
+
+    push_snapshot(&mut peer, THREAD, 8, "active", vec![]).await;
+    wait_snapshot_applied(&f, 8, true).await;
+    c03_queue_two(&f, "c03-final-revoke-b", "c03-final-revoke-c").await;
+    push_snapshot(&mut peer, THREAD, 9, "idle", vec![]).await;
+    wait_snapshot_applied(&f, 9, true).await;
+
+    let gate = Arc::new(tokio::sync::Notify::new());
+    f.state
+        .codex_control
+        .adapter
+        .set_final_claim_gate_for_tests(Some(gate.clone()))
+        .await;
+    let _cleanup = C03ClaimGateCleanup(gate.clone());
+    let hub = f.state.codex_control.clone();
+    let key = f.thread_key();
+    let flush = tokio::spawn(async move { hub.router.flush_thread(&key).await });
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while !f
+            .state
+            .codex_control
+            .adapter
+            .final_claim_gate_reached()
+            .await
+        {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("writer 必须停在最终资格复核后、claim/首字节前");
+
+    // 撤销先提交（与人工继续事务同表同列：revoked_at 非空即撤销态）。
+    f.conn
+        .lock()
+        .unwrap()
+        .execute(
+            "INSERT INTO codex_write_revoke (action_id, revoked_at, reason) \
+             VALUES (?1, ?2, ?3)",
+            rusqlite::params![
+                "c03-final-revoke-b",
+                chrono::Utc::now().timestamp_millis(),
+                "c03-test-revoke"
+            ],
+        )
+        .expect("撤销标记提交");
+    f.state
+        .codex_control
+        .adapter
+        .set_final_claim_gate_for_tests(None)
+        .await;
+    gate.notify_waiters();
+
+    let starts = c03_drain_start_turns(&mut peer, 600).await;
+    let _ = tokio::time::timeout(Duration::from_secs(10), flush).await;
+    assert_eq!(
+        starts, 0,
+        "最终复核后撤销先胜必须零 start-turn 帧（实际={starts}）"
+    );
+
+    let b = f
+        .hub_store()
+        .get_for_device("c03-final-revoke-b", "dev-1")
+        .unwrap()
+        .expect("B 动作行仍在账本");
+    assert_eq!(
+        b.state,
+        ActionState::Rejected,
+        "撤销胜出的零写 B 必须结算（实际={:?}）",
+        b.state
+    );
+    let receipt = b.receipt.as_ref().expect("撤销收尾必须落回执");
+    assert_eq!(
+        receipt.delivery,
+        Delivery::NotSent,
+        "已证实未写的撤销必须如实标记：{receipt:?}"
+    );
+    assert_eq!(
+        receipt.reason_code.as_deref(),
+        Some("manual_resume_revoked"),
+        "撤销先胜的定格码必须保持既有语义：{receipt:?}"
+    );
+    assert_eq!(
+        f.hub_store()
+            .get_for_device("c03-final-revoke-c", "dev-1")
+            .unwrap()
+            .unwrap()
+            .state,
+        ActionState::Queued,
+        "C 必须保留在队，不因 B 的撤销收尾丢失"
+    );
+    let head = f
+        .hub_store()
+        .next_queued(&f.thread_key())
+        .unwrap()
+        .expect("队列仍有队首");
+    assert_eq!(
+        head.ctx.action_id, "c03-final-revoke-c",
+        "B 零写结算后队首是 C，队列未丢失"
+    );
+    f.state.codex_control.stop();
+}
+
+#[derive(Default)]
+struct OneByteWriteState {
+    armed: bool,
+    wrote_first: bool,
+    released: bool,
+    bytes: usize,
+    rest_waker: Option<std::task::Waker>,
+}
+
+#[derive(Default)]
+struct OneByteWriteControl {
+    state: StdMutex<OneByteWriteState>,
+    first_byte: tokio::sync::Notify,
+    rest_entered: tokio::sync::Notify,
+}
+
+impl OneByteWriteControl {
+    fn arm(&self) {
+        self.state.lock().unwrap().armed = true;
+    }
+
+    fn release_rest(&self) {
+        let mut state = self.state.lock().unwrap();
+        state.released = true;
+        if let Some(waker) = state.rest_waker.take() {
+            waker.wake();
+        }
+    }
+}
+
+struct OneByteThenFailIo {
+    inner: multi_agents_manager_lib::services::codex_desktop_ipc::transport::BoxIo,
+    control: Arc<OneByteWriteControl>,
+}
+
+impl tokio::io::AsyncRead for OneByteThenFailIo {
+    fn poll_read(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut *self.inner).poll_read(cx, buf)
+    }
+}
+
+impl tokio::io::AsyncWrite for OneByteThenFailIo {
+    fn poll_write(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        let is_start = buf
+            .windows(b"thread-follower-start-turn".len())
+            .any(|part| part == b"thread-follower-start-turn");
+        {
+            let mut state = self.control.state.lock().unwrap();
+            if state.armed && is_start {
+                if !state.wrote_first {
+                    let first_len = buf.len().min(1);
+                    if first_len == 0 {
+                        return std::task::Poll::Ready(Ok(0));
+                    }
+                    drop(state);
+                    let result =
+                        std::pin::Pin::new(&mut *self.inner).poll_write(cx, &buf[..first_len]);
+                    if let std::task::Poll::Ready(Ok(n)) = &result {
+                        let mut state = self.control.state.lock().unwrap();
+                        state.bytes += *n;
+                        state.wrote_first = true;
+                        drop(state);
+                        self.control.first_byte.notify_one();
+                    }
+                    return result;
+                }
+                if !state.released {
+                    state.rest_waker = Some(cx.waker().clone());
+                    drop(state);
+                    self.control.rest_entered.notify_one();
+                    return std::task::Poll::Pending;
+                }
+                return std::task::Poll::Ready(Err(std::io::Error::other(
+                    "test write failure after first byte",
+                )));
+            }
+        }
+        std::pin::Pin::new(&mut *self.inner).poll_write(cx, buf)
+    }
+
+    fn poll_flush(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut *self.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut *self.inner).poll_shutdown(cx)
+    }
+}
+
+/// C03-③：真实首字节已经写出后提交暂停。本次尝试已越过保守投递边界，必须
+/// 按未知投递收尾（动作 unknown、回执 UnknownDelivery）——**不得**为了让
+/// 暂停/撤销测试变绿而把这里改成零写/回队。C 保留在队，且不得出现第二个
+/// start-turn 尝试。
+#[tokio::test]
+async fn c03_one_byte_written_then_pause_stays_unknown_not_zero_write() {
+    let (io, peer) = ScriptedPeer::new();
+    let control = Arc::new(OneByteWriteControl::default());
+    let adapter = Arc::new(DesktopIpcAdapter::new(
+        Arc::new(StaticConnector::new(Box::new(OneByteThenFailIo {
+            inner: io,
+            control: control.clone(),
+        }))),
+        caps_open_profile(),
+    ));
+    let mut f = fixture_with(
+        vec![codex_app_session(THREAD)],
+        move |store| Arc::new(CodexControlHub::with_adapter(store, adapter, true)),
+        Some(peer),
+    );
+    let mut peer = f.peer.take().unwrap();
+    let (_sse, _) = sse_hold_ensure(&f, &mut peer, THREAD, vec![], "idle").await;
+
+    push_snapshot(&mut peer, THREAD, 8, "active", vec![]).await;
+    wait_snapshot_applied(&f, 8, true).await;
+    c03_queue_two(&f, "c03-one-byte-b", "c03-one-byte-c").await;
+    push_snapshot(&mut peer, THREAD, 9, "idle", vec![]).await;
+    wait_snapshot_applied(&f, 9, true).await;
+
+    control.arm();
+    let hub = f.state.codex_control.clone();
+    let key = f.thread_key();
+    let flush = tokio::spawn(async move { hub.router.flush_thread(&key).await });
+    tokio::time::timeout(Duration::from_secs(10), control.first_byte.notified())
+        .await
+        .expect("首字节必须真实写出到 socket");
+    tokio::time::timeout(Duration::from_secs(10), control.rest_entered.notified())
+        .await
+        .expect("余段写入必须停在首字节之后");
+    assert_eq!(
+        control.state.lock().unwrap().bytes,
+        1,
+        "前置：只允许先写出一个字节"
+    );
+
+    // 首字节后暂停：已越过保守边界，暂停不得把本次尝试改判为零写。
+    f.hub_store()
+        .set_queue_pause(
+            &f.thread_key(),
+            "user_hold",
+            "c03-one-byte-pause-token",
+            None,
+        )
+        .expect("暂停账本提交");
+    assert_eq!(
+        f.pause_token().as_deref(),
+        Some("c03-one-byte-pause-token"),
+        "前置：暂停必须在首字节后、余段写出前落账"
+    );
+    control.release_rest();
+    let _ = tokio::time::timeout(Duration::from_secs(10), flush).await;
+
+    assert_eq!(
+        control.state.lock().unwrap().bytes,
+        1,
+        "首字节后不得回退为零写或重发"
+    );
+    let b = f
+        .hub_store()
+        .get_for_device("c03-one-byte-b", "dev-1")
+        .unwrap()
+        .expect("B 动作行仍在账本");
+    assert_eq!(
+        b.state,
+        ActionState::Unknown,
+        "已写一个字节的动作必须定格 unknown，不能回队（实际={:?}）",
+        b.state
+    );
+    let receipt = b.receipt.as_ref().expect("未知投递必须落回执");
+    assert_eq!(
+        receipt.delivery,
+        Delivery::UnknownDelivery,
+        "已写一个字节必须是未知投递，不能改成零写 NotSent：{receipt:?}"
+    );
+    assert_eq!(
+        receipt.reason_code.as_deref(),
+        Some("write_failed"),
+        "写失败的未知投递原因必须如实保留：{receipt:?}"
+    );
+    assert_eq!(
+        f.hub_store()
+            .get_for_device("c03-one-byte-c", "dev-1")
+            .unwrap()
+            .unwrap()
+            .state,
+        ActionState::Queued,
+        "C 必须保留在队，不随 B 的未知投递丢失"
+    );
+    assert_eq!(
+        f.hub_store()
+            .next_queued(&f.thread_key())
+            .unwrap()
+            .expect("队列仍有队首")
+            .ctx
+            .action_id,
+        "c03-one-byte-c",
+        "B 定格 unknown 后 C 成为队首，不得有第二个 B 尝试"
+    );
+    f.state.codex_control.stop();
+}
+
+// ============================================================
+#[path = "support/c03_no_wake.rs"]
+mod c03_no_wake;
+
+// C03 收口 · 最终资格读取完成之后、真实 poll_write 之前的精确竞态
+//
+// 与既有三条窗口的分工：
+// ① `c03_pause_after_claim_*` 停在 claim 后、**最终资格复核前**；
+// ② `pending_write_real_*` 让 poll_write 返回 Pending，靠唤醒后的再次复核；
+// ③ `c03_one_byte_written_*` 在首字节写出之后才暂停。
+// 本组用例只停在一个**没有 await 的同步区间**：`first_poll` 的
+// `interaction_recheck()`（自动接力 final_gate：同一镜像快照 + 账本暂停/恢复 +
+// keepalive）已经返回 None，writer 尚未调用真实 `io.poll_write`。
+//
+// 控制方式（仅测试）：包装真实 duplex IO，只在**队首 B 的 start-turn 帧**首次
+// 进入 poll_write 时用 std Mutex/Condvar 同步阻塞 writer 工作线程；测试线程在
+// 这个跨线程停点提交真实暂停/owner 撤销，再释放包装器让真实 poll_write 写出。
+// 不返回 Pending、不人工唤醒 writer、不走 claim 定序门；进入包装器 poll_write
+// 即证明最终资格读取已完成（否则 writer 会带 reason 零投递收尾而不会到这里）。
+//
+// 当前基线（2026-12-01，未改生产）：①② 两条 Full 用例稳定 RED——窗口内提交
+// 暂停/owner 撤销后仍写出 436 字节并产生 1 个 start-turn 帧；这正是本组用例要
+// 记录的精确 TOCTOU。③–⑥ 为 GREEN 防护：零字节首写与首字节后失败必须按
+// UnknownDelivery 收尾，不得误判 NotSent/回队。
+// ============================================================
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum C03WindowIntervention {
+    Pause,
+    OwnerRevoke,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum C03WindowWriteMode {
+    /// 交给真实 duplex 完整写出（验证暂停/撤销是否在窗口内被观察到）。
+    Full,
+    /// 底层首写返回 `Ok(0)`（零字节首写）。
+    ZeroByteFirst,
+    /// 底层首写只写 1 字节，余段返回错误（首写后失败）。
+    OneByteThenFail,
+}
+
+struct C03WindowState {
+    armed: bool,
+    marker: Vec<u8>,
+    entered: bool,
+    released: bool,
+    bytes_written: usize,
+    /// OneByteThenFail：首写已写 1 字节后，后续余段写出必须视为同一帧。
+    target_poll_writes: usize,
+}
+
+struct C03WindowControl {
+    state: StdMutex<C03WindowState>,
+    entered: tokio::sync::Notify,
+    release: std::sync::Condvar,
+}
+
+impl Default for C03WindowControl {
+    fn default() -> Self {
+        Self {
+            state: StdMutex::new(C03WindowState {
+                armed: false,
+                marker: Vec::new(),
+                entered: false,
+                released: false,
+                bytes_written: 0,
+                target_poll_writes: 0,
+            }),
+            entered: tokio::sync::Notify::new(),
+            release: std::sync::Condvar::new(),
+        }
+    }
+}
+
+impl C03WindowControl {
+    fn arm(&self, marker: &str) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.armed = true;
+        state.marker = marker.as_bytes().to_vec();
+        state.entered = false;
+        state.released = false;
+        state.bytes_written = 0;
+        state.target_poll_writes = 0;
+    }
+
+    fn bytes_written(&self) -> usize {
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .bytes_written
+    }
+
+    fn release_writer(&self) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.released = true;
+        self.release.notify_all();
+    }
+
+    /// 同步阻塞测试停点；测试任务必须独立放行，不能等待竞争方完成后才放行。
+    fn wait_released(&self) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        while !state.released {
+            let (guard, timeout) = self
+                .release
+                .wait_timeout(state, Duration::from_secs(15))
+                .unwrap_or_else(|e| e.into_inner());
+            state = guard;
+            if timeout.timed_out() {
+                return;
+            }
+        }
+    }
+}
+
+struct C03WindowIo {
+    inner: multi_agents_manager_lib::services::codex_desktop_ipc::transport::BoxIo,
+    control: Arc<C03WindowControl>,
+    mode: C03WindowWriteMode,
+}
+
+impl C03WindowIo {
+    fn is_target(&self, buf: &[u8]) -> bool {
+        let state = self.control.state.lock().unwrap_or_else(|e| e.into_inner());
+        if !state.armed {
+            return false;
+        }
+        if !state.marker.is_empty()
+            && buf
+                .windows(state.marker.len())
+                .any(|part| part == state.marker.as_slice())
+        {
+            return true;
+        }
+        // 首写只写出 1 字节后，余段 buf 不再包含完整 marker；沿用同一帧判据。
+        state.target_poll_writes == 1 && self.mode == C03WindowWriteMode::OneByteThenFail
+    }
+
+    fn record(&self, poll: &std::task::Poll<std::io::Result<usize>>) {
+        if let std::task::Poll::Ready(Ok(n)) = poll {
+            self.control
+                .state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .bytes_written += *n;
+        }
+    }
+}
+
+impl tokio::io::AsyncRead for C03WindowIo {
+    fn poll_read(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut *self.inner).poll_read(cx, buf)
+    }
+}
+
+impl tokio::io::AsyncWrite for C03WindowIo {
+    fn poll_write(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        let target = self.is_target(buf);
+        if target {
+            let first = {
+                let mut state = self.control.state.lock().unwrap_or_else(|e| e.into_inner());
+                if state.entered {
+                    false
+                } else {
+                    state.entered = true;
+                    true
+                }
+            };
+            if first {
+                self.control.entered.notify_one();
+                self.control.wait_released();
+                match self.mode {
+                    C03WindowWriteMode::Full => {}
+                    C03WindowWriteMode::ZeroByteFirst => {
+                        return std::task::Poll::Ready(Ok(0));
+                    }
+                    C03WindowWriteMode::OneByteThenFail => {
+                        let n = buf.len().min(1);
+                        let poll = std::pin::Pin::new(&mut *self.inner).poll_write(cx, &buf[..n]);
+                        self.record(&poll);
+                        self.control
+                            .state
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .target_poll_writes = 1;
+                        return poll;
+                    }
+                }
+            } else if self.mode == C03WindowWriteMode::OneByteThenFail {
+                return std::task::Poll::Ready(Err(std::io::Error::other(
+                    "c03 test write failure after first byte",
+                )));
+            }
+        }
+        let poll = std::pin::Pin::new(&mut *self.inner).poll_write(cx, buf);
+        if target {
+            self.record(&poll);
+        }
+        poll
+    }
+
+    fn poll_flush(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut *self.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut *self.inner).poll_shutdown(cx)
+    }
+}
+
+/// 有界收帧（容忍连接因写失败关闭）：零字节/首字节后失败会让 writer 退出，
+/// 对端随后读到 EOF；此时「没有更多 start-turn」是合法结果，不能让测试骨架
+/// 以 `peer EOF` panic 掩盖真正的投递语义断言。
+async fn c03_drain_start_turns_or_eof(peer: &mut ScriptedPeer, idle_ms: u64) -> usize {
+    let mut starts = 0usize;
+    loop {
+        match tokio::time::timeout(Duration::from_millis(idle_ms), peer.recv_or_eof()).await {
+            Ok(Some(frame)) => {
+                if frame["method"] == "thread-follower-start-turn" {
+                    starts += 1;
+                    peer.send(&serde_json::json!({
+                        "type": "response", "requestId": frame["requestId"],
+                        "resultType": "success", "method": "thread-follower-start-turn",
+                        "handledByClientId": "owner-1",
+                        "result": { "turn": { "id": format!("c03-window-turn-{starts}"), "status": "inProgress" } }
+                    }))
+                    .await;
+                }
+            }
+            Ok(None) | Err(_) => return starts,
+        }
+    }
+}
+
+struct C03WindowOutcome {
+    final_snapshot_seen: bool,
+    bytes_at_intervention: usize,
+    bytes_written: usize,
+    start_turns: usize,
+    b_state: ActionState,
+    b_receipt: Option<ActionReceipt>,
+    head_action: Option<String>,
+    c_state: ActionState,
+    pause_token: Option<String>,
+    lease_revoked: bool,
+}
+
+#[cfg(debug_assertions)]
+async fn c03_final_eligibility_window_run(
+    intervention: C03WindowIntervention,
+    mode: C03WindowWriteMode,
+    change_wins: bool,
+    head_id: &str,
+    tail_id: &str,
+) -> C03WindowOutcome {
+    let control = Arc::new(C03WindowControl::default());
+    let (io, peer) = ScriptedPeer::new();
+    let adapter = Arc::new(DesktopIpcAdapter::new(
+        Arc::new(StaticConnector::new(Box::new(C03WindowIo {
+            inner: io,
+            control: control.clone(),
+            mode,
+        }))),
+        caps_open_profile(),
+    ));
+    let mut f = fixture_with(
+        vec![codex_app_session(THREAD)],
+        move |store| Arc::new(CodexControlHub::with_adapter(store, adapter, true)),
+        Some(peer),
+    );
+    let mut peer = f.peer.take().unwrap();
+    let (_sse, _) = sse_hold_ensure(&f, &mut peer, THREAD, vec![], "idle").await;
+
+    push_snapshot(&mut peer, THREAD, 8, "active", vec![]).await;
+    wait_snapshot_applied(&f, 8, true).await;
+    c03_queue_two(&f, head_id, tail_id).await;
+    push_snapshot(&mut peer, THREAD, 9, "idle", vec![]).await;
+    wait_snapshot_applied(&f, 9, true).await;
+
+    // 队首 B 的 clientUserMessageId 是 start-turn 帧里可精确命中的同一性标记。
+    let queued_head = f
+        .hub_store()
+        .next_queued(&f.thread_key())
+        .unwrap()
+        .expect("队列仍有队首");
+    assert_eq!(queued_head.ctx.action_id, head_id, "队首必须是 B");
+    control.arm(&queued_head.client_message_id);
+
+    // 记录自动接力写边界的 final snapshot 已读（生产路径确实走到该窗口）。
+    let final_snapshot_seen = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    {
+        let flag = final_snapshot_seen.clone();
+        let expected_action = head_id.to_string();
+        f.state
+            .codex_control
+            .router
+            .set_auto_relay_snapshot_gate(Some(Arc::new(move |action_id: &str| {
+                if action_id == expected_action {
+                    flag.store(true, std::sync::atomic::Ordering::SeqCst);
+                }
+            })));
+    }
+
+    // Full 测试需要一个锁外停点：进入最终同步段前暂停 writer，让变更先完成。
+    // 该测试缝尚待生产侧提供，回调必须在取得任何最终同步锁之前调用。
+    let before_sync = Arc::new(C03WindowControl::default());
+    if change_wins {
+        let gate = before_sync.clone();
+        let expected_action = head_id.to_owned();
+        f.state
+            .codex_control
+            .router
+            .set_auto_relay_before_final_sync_gate(Some(Arc::new(move |action_id: &str| {
+                if action_id == expected_action {
+                    gate.entered.notify_one();
+                    gate.wait_released();
+                }
+            })));
+    }
+    let hub = f.state.codex_control.clone();
+    let key = f.thread_key();
+    let flush = tokio::spawn(async move { hub.router.flush_thread(&key).await });
+
+    if change_wins {
+        tokio::time::timeout(Duration::from_secs(10), before_sync.entered.notified())
+            .await
+            .expect("writer 必须先到达最终同步段外的停点");
+        let lease_revoked = match intervention {
+            C03WindowIntervention::Pause => {
+                f.hub_store()
+                    .set_queue_pause(&f.thread_key(), "user_hold", "c03-window-pause-token", None)
+                    .expect("真实暂停落账");
+                false
+            }
+            C03WindowIntervention::OwnerRevoke => {
+                f.state
+                    .codex_control
+                    .adapter
+                    .unfollow(&f.thread_key())
+                    .await;
+                assert!(f
+                    .state
+                    .codex_control
+                    .adapter
+                    .auto_relay_gate_snapshot(&f.thread_key(), Some("t1"))
+                    .mirror_lease
+                    .is_none());
+                true
+            }
+        };
+        let bytes_at_intervention = control.bytes_written();
+        before_sync.release_writer();
+        // 即使错误实现进入 poll_write，也由测试独立放行以便观察实际字节数。
+        control.release_writer();
+        let start_turns = c03_drain_start_turns_or_eof(&mut peer, 800).await;
+        tokio::time::timeout(Duration::from_secs(15), flush)
+            .await
+            .expect("flush 必须结束")
+            .unwrap();
+        let b = f
+            .hub_store()
+            .get_for_device(head_id, "dev-1")
+            .unwrap()
+            .unwrap();
+        let c = f
+            .hub_store()
+            .get_for_device(tail_id, "dev-1")
+            .unwrap()
+            .unwrap();
+        let outcome = C03WindowOutcome {
+            final_snapshot_seen: final_snapshot_seen.load(std::sync::atomic::Ordering::SeqCst),
+            bytes_at_intervention,
+            bytes_written: control.bytes_written(),
+            start_turns,
+            b_state: b.state,
+            b_receipt: b.receipt,
+            head_action: f
+                .hub_store()
+                .next_queued(&f.thread_key())
+                .unwrap()
+                .map(|head| head.ctx.action_id),
+            c_state: c.state,
+            pause_token: f.pause_token(),
+            lease_revoked,
+        };
+        f.state.codex_control.stop();
+        return outcome;
+    }
+
+    tokio::time::timeout(Duration::from_secs(10), control.entered.notified())
+        .await
+        .expect("writer 必须到达最终资格读取后、真实 poll_write 前的受控窗口");
+    let bytes_at_intervention = control.bytes_written();
+    assert_eq!(
+        bytes_at_intervention, 0,
+        "停点必须在真实首字节之前（实际已写 {bytes_at_intervention} 字节）"
+    );
+
+    // writer 已在受控 poll 中；在独立任务启动真实变更。先记录是否提前完成，
+    // 再无条件放行 writer，最后才断言，避免正确互斥时互相等待而死锁。
+    let store = f.hub_store();
+    let adapter = f.state.codex_control.adapter.clone();
+    let key = f.thread_key();
+    let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+    let mut change = tokio::spawn(async move {
+        match intervention {
+            C03WindowIntervention::Pause => {
+                tokio::task::spawn_blocking(move || {
+                    let _ = started_tx.send(());
+                    store
+                        .set_queue_pause(&key, "user_hold", "c03-window-pause-token", None)
+                        .expect("暂停账本提交");
+                })
+                .await
+                .unwrap();
+            }
+            C03WindowIntervention::OwnerRevoke => {
+                let _ = started_tx.send(());
+                adapter.unfollow(&key).await;
+            }
+        }
+    });
+    started_rx.await.expect("变更任务必须启动");
+    let completed_while_poll_held = tokio::time::timeout(Duration::from_millis(300), &mut change)
+        .await
+        .is_ok();
+    control.release_writer();
+    if !completed_while_poll_held {
+        tokio::time::timeout(Duration::from_secs(15), change)
+            .await
+            .expect("writer 放行后变更必须完成")
+            .unwrap();
+    }
+    assert!(
+        !completed_while_poll_held,
+        "writer 的 poll 尚未退出，暂停/撤销不得完成"
+    );
+    let lease_revoked = intervention == C03WindowIntervention::OwnerRevoke
+        && f.state
+            .codex_control
+            .adapter
+            .auto_relay_gate_snapshot(&f.thread_key(), Some("t1"))
+            .mirror_lease
+            .is_none();
+    let start_turns = c03_drain_start_turns_or_eof(&mut peer, 800).await;
+    let _ = tokio::time::timeout(Duration::from_secs(15), flush).await;
+
+    let bytes_written = control.bytes_written();
+    let b = f
+        .hub_store()
+        .get_for_device(head_id, "dev-1")
+        .unwrap()
+        .expect("B 动作行仍在账本");
+    let c = f
+        .hub_store()
+        .get_for_device(tail_id, "dev-1")
+        .unwrap()
+        .expect("C 动作行仍在账本");
+    let head_action = f
+        .hub_store()
+        .next_queued(&f.thread_key())
+        .unwrap()
+        .map(|head| head.ctx.action_id);
+    let pause_token = f.pause_token();
+    let outcome = C03WindowOutcome {
+        final_snapshot_seen: final_snapshot_seen.load(std::sync::atomic::Ordering::SeqCst),
+        bytes_at_intervention,
+        bytes_written,
+        start_turns,
+        b_state: b.state,
+        b_receipt: b.receipt,
+        head_action,
+        c_state: c.state,
+        pause_token,
+        lease_revoked,
+    };
+    f.state.codex_control.stop();
+    outcome
+}
+
+/// 变更先胜：writer 停在最终同步段外，暂停落账后才放行；B 留队首，C 不越队。
+#[cfg(debug_assertions)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn c03_pause_after_final_eligibility_before_real_poll_write_must_zero_bytes_keep_head() {
+    let run = c03_final_eligibility_window_run(
+        C03WindowIntervention::Pause,
+        C03WindowWriteMode::Full,
+        true,
+        "c03-window-pause-b",
+        "c03-window-pause-c",
+    )
+    .await;
+    assert_eq!(
+        run.bytes_at_intervention, 0,
+        "前置：停点必须在真实首字节之前"
+    );
+    assert_eq!(
+        run.bytes_written,
+        0,
+        "竞态复现：最终资格读取后、真实 poll_write 前提交暂停仍写出 {} 字节；\
+         B={:?} receipt={:?} 队首={:?} C={:?} start_turns={}",
+        run.bytes_written,
+        run.b_state,
+        run.b_receipt,
+        run.head_action,
+        run.c_state,
+        run.start_turns
+    );
+    assert_eq!(
+        run.b_state,
+        ActionState::Queued,
+        "零字节的 B 必须原动作留队（receipt={:?}）",
+        run.b_receipt
+    );
+    assert!(
+        run.b_receipt.is_none(),
+        "回队 B 不得携带终态回执：{:?}",
+        run.b_receipt
+    );
+    assert_eq!(
+        run.head_action.as_deref(),
+        Some("c03-window-pause-b"),
+        "队首必须是原 B，C 不越队"
+    );
+    assert_eq!(run.c_state, ActionState::Queued, "C 保持排队，不越队派发");
+    assert_eq!(
+        run.pause_token.as_deref(),
+        Some("c03-window-pause-token"),
+        "前置：暂停必须仍已落账"
+    );
+}
+
+/// 变更先胜：锁外停点完成真实 unfollow 后，writer 才进入最终同步段。
+#[cfg(debug_assertions)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn c03_owner_revoke_after_final_eligibility_before_real_poll_write_must_zero_bytes_keep_head()
+{
+    let run = c03_final_eligibility_window_run(
+        C03WindowIntervention::OwnerRevoke,
+        C03WindowWriteMode::Full,
+        true,
+        "c03-window-revoke-b",
+        "c03-window-revoke-c",
+    )
+    .await;
+    assert!(run.lease_revoked, "前置：owner 租约必须已真实撤销");
+    assert_eq!(
+        run.bytes_at_intervention, 0,
+        "前置：停点必须在真实首字节之前"
+    );
+    assert_eq!(
+        run.bytes_written,
+        0,
+        "竞态复现：最终资格读取后、真实 poll_write 前撤销 owner 仍写出 {} 字节；\
+         B={:?} receipt={:?} 队首={:?} C={:?} start_turns={}",
+        run.bytes_written,
+        run.b_state,
+        run.b_receipt,
+        run.head_action,
+        run.c_state,
+        run.start_turns
+    );
+    assert_eq!(
+        run.b_state,
+        ActionState::Queued,
+        "零字节的 B 必须原动作留队（receipt={:?}）",
+        run.b_receipt
+    );
+    assert!(
+        run.b_receipt.is_none(),
+        "回队 B 不得携带终态回执：{:?}",
+        run.b_receipt
+    );
+    assert_eq!(
+        run.head_action.as_deref(),
+        Some("c03-window-revoke-b"),
+        "队首必须是原 B，C 不越队"
+    );
+    assert_eq!(run.c_state, ActionState::Queued, "C 保持排队，不越队派发");
+}
+
+#[cfg(debug_assertions)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn c03_final_eligibility_writer_poll_blocks_pause_until_exit() {
+    let run = c03_final_eligibility_window_run(
+        C03WindowIntervention::Pause,
+        C03WindowWriteMode::Full,
+        false,
+        "c03-writer-pause-b",
+        "c03-writer-pause-c",
+    )
+    .await;
+    assert!(run.final_snapshot_seen);
+    assert!(run.bytes_written > 0, "writer 获胜后应实际写出");
+    assert_eq!(run.pause_token.as_deref(), Some("c03-window-pause-token"));
+}
+
+#[cfg(debug_assertions)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn c03_final_eligibility_writer_poll_blocks_unfollow_until_exit() {
+    let run = c03_final_eligibility_window_run(
+        C03WindowIntervention::OwnerRevoke,
+        C03WindowWriteMode::Full,
+        false,
+        "c03-writer-revoke-b",
+        "c03-writer-revoke-c",
+    )
+    .await;
+    assert!(run.final_snapshot_seen);
+    assert!(run.bytes_written > 0, "writer 获胜后应实际写出");
+    assert!(run.lease_revoked);
+}
+
+/// C03 新窗口 ③（GREEN 防护）：同一窗口内底层首写返回 `Ok(0)`。零字节首写
+/// 不是成功写出、也不是可证的零投递；必须按 `UnknownDelivery/write_failed`
+/// 保守收尾，不得误判 NotSent/回队，也不得让 C 越过仍在结算的 B。
+#[cfg(debug_assertions)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn c03_zero_byte_first_write_after_final_eligibility_is_unknown_for_pause() {
+    let run = c03_final_eligibility_window_run(
+        C03WindowIntervention::Pause,
+        C03WindowWriteMode::ZeroByteFirst,
+        false,
+        "c03-window-zero-pause-b",
+        "c03-window-zero-pause-c",
+    )
+    .await;
+    assert!(run.final_snapshot_seen, "前置：final snapshot 必须已读取");
+    assert_eq!(
+        run.bytes_at_intervention, 0,
+        "前置：停点必须在真实首字节之前"
+    );
+    assert_eq!(run.bytes_written, 0, "底层 Ok(0) 不得计入实际写出字节");
+    assert_eq!(run.start_turns, 0, "零字节首写不得产生完整 start-turn 帧");
+    let receipt = run
+        .b_receipt
+        .as_ref()
+        .expect("零字节首写也必须落回执，不能虚称零投递");
+    assert_eq!(
+        receipt.delivery,
+        Delivery::UnknownDelivery,
+        "零字节首写必须保守 UnknownDelivery，不得误判 NotSent/回队：{receipt:?}"
+    );
+    assert_eq!(
+        receipt.reason_code.as_deref(),
+        Some("write_failed"),
+        "零字节首写的定格码必须如实保留：{receipt:?}"
+    );
+    assert_eq!(
+        run.b_state,
+        ActionState::Unknown,
+        "零字节首写的 B 必须定格 unknown（实际={:?}）",
+        run.b_state
+    );
+    assert_eq!(
+        run.head_action.as_deref(),
+        Some("c03-window-zero-pause-c"),
+        "B 结算后 C 才是下一队首，B 不得被伪装成仍可重发"
+    );
+    assert_eq!(
+        run.c_state,
+        ActionState::Queued,
+        "C 不得在 B 结算前越队写出"
+    );
+}
+
+/// C03 新窗口 ④（GREEN 防护）：同一窗口内 owner 撤销 + 零字节首写。
+#[cfg(debug_assertions)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn c03_zero_byte_first_write_after_final_eligibility_is_unknown_for_owner_revoke() {
+    let run = c03_final_eligibility_window_run(
+        C03WindowIntervention::OwnerRevoke,
+        C03WindowWriteMode::ZeroByteFirst,
+        false,
+        "c03-window-zero-revoke-b",
+        "c03-window-zero-revoke-c",
+    )
+    .await;
+    assert!(run.final_snapshot_seen, "前置：final snapshot 必须已读取");
+    assert!(run.lease_revoked, "前置：owner 租约必须已真实撤销");
+    assert_eq!(
+        run.bytes_at_intervention, 0,
+        "前置：停点必须在真实首字节之前"
+    );
+    assert_eq!(run.bytes_written, 0, "底层 Ok(0) 不得计入实际写出字节");
+    assert_eq!(run.start_turns, 0, "零字节首写不得产生完整 start-turn 帧");
+    let receipt = run
+        .b_receipt
+        .as_ref()
+        .expect("零字节首写也必须落回执，不能虚称零投递");
+    assert_eq!(
+        receipt.delivery,
+        Delivery::UnknownDelivery,
+        "零字节首写必须保守 UnknownDelivery，不得被 validity 撤销误判 NotSent/回队：{receipt:?}"
+    );
+    assert_eq!(
+        receipt.reason_code.as_deref(),
+        Some("write_failed"),
+        "零字节首写的定格码必须如实保留：{receipt:?}"
+    );
+    assert_eq!(
+        run.b_state,
+        ActionState::Unknown,
+        "零字节首写的 B 必须定格 unknown（实际={:?}）",
+        run.b_state
+    );
+    assert_eq!(
+        run.head_action.as_deref(),
+        Some("c03-window-zero-revoke-c"),
+        "B 结算后 C 才是下一队首，B 不得被伪装成仍可重发"
+    );
+    assert_eq!(
+        run.c_state,
+        ActionState::Queued,
+        "C 不得在 B 结算前越队写出"
+    );
+}
+
+/// C03 新窗口 ⑤（GREEN 防护）：同一窗口内业务暂停 + 首字节已真实写出、
+/// 余段失败。本次尝试已越过保守边界：必须 `UnknownDelivery/write_failed`，
+/// 不得因窗口内的暂停被改判为零写 NotSent 或回队。
+#[cfg(debug_assertions)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn c03_first_byte_then_failure_after_final_eligibility_is_unknown_for_pause() {
+    let run = c03_final_eligibility_window_run(
+        C03WindowIntervention::Pause,
+        C03WindowWriteMode::OneByteThenFail,
+        false,
+        "c03-window-byte-pause-b",
+        "c03-window-byte-pause-c",
+    )
+    .await;
+    assert!(run.final_snapshot_seen, "前置：final snapshot 必须已读取");
+    assert_eq!(
+        run.bytes_at_intervention, 0,
+        "前置：停点必须在真实首字节之前"
+    );
+    assert_eq!(run.bytes_written, 1, "前置：首字节必须已真实写出");
+    let receipt = run.b_receipt.as_ref().expect("首字节写出后必须落回执");
+    assert_eq!(
+        receipt.delivery,
+        Delivery::UnknownDelivery,
+        "首字节已写出后必须 UnknownDelivery，不得误判零投递：{receipt:?}"
+    );
+    assert_eq!(
+        receipt.reason_code.as_deref(),
+        Some("write_failed"),
+        "首字节后失败的定格码必须如实保留：{receipt:?}"
+    );
+    assert_eq!(
+        run.b_state,
+        ActionState::Unknown,
+        "已写首字节的 B 不得回队（实际={:?}）",
+        run.b_state
+    );
+    assert_eq!(
+        run.head_action.as_deref(),
+        Some("c03-window-byte-pause-c"),
+        "B 定格 unknown 后 C 成为队首，不得有第二个 B 尝试"
+    );
+    assert_eq!(run.c_state, ActionState::Queued, "C 保持排队，不越队");
+}
+
+/// C03 新窗口 ⑥（GREEN 防护）：同一窗口内 owner 撤销 + 首字节已真实写出、
+/// 余段失败。validity 撤销不得覆盖已写出的首字节语义。
+#[cfg(debug_assertions)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn c03_first_byte_then_failure_after_final_eligibility_is_unknown_for_owner_revoke() {
+    let run = c03_final_eligibility_window_run(
+        C03WindowIntervention::OwnerRevoke,
+        C03WindowWriteMode::OneByteThenFail,
+        false,
+        "c03-window-byte-revoke-b",
+        "c03-window-byte-revoke-c",
+    )
+    .await;
+    assert!(run.final_snapshot_seen, "前置：final snapshot 必须已读取");
+    assert!(run.lease_revoked, "前置：owner 租约必须已真实撤销");
+    assert_eq!(
+        run.bytes_at_intervention, 0,
+        "前置：停点必须在真实首字节之前"
+    );
+    assert_eq!(run.bytes_written, 1, "前置：首字节必须已真实写出");
+    let receipt = run.b_receipt.as_ref().expect("首字节写出后必须落回执");
+    assert_eq!(
+        receipt.delivery,
+        Delivery::UnknownDelivery,
+        "首字节已写出后必须 UnknownDelivery，不得被 owner 撤销误判零投递：{receipt:?}"
+    );
+    assert_eq!(
+        receipt.reason_code.as_deref(),
+        Some("write_failed"),
+        "首字节后失败的定格码必须如实保留：{receipt:?}"
+    );
+    assert_eq!(
+        run.b_state,
+        ActionState::Unknown,
+        "已写首字节的 B 不得回队（实际={:?}）",
+        run.b_state
+    );
+    assert_eq!(
+        run.head_action.as_deref(),
+        Some("c03-window-byte-revoke-c"),
+        "B 定格 unknown 后 C 成为队首，不得有第二个 B 尝试"
+    );
+    assert_eq!(run.c_state, ActionState::Queued, "C 保持排队，不越队");
 }

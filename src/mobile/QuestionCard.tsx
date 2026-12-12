@@ -60,21 +60,33 @@
 //   （没有任何题目文本可显示，不是逻辑错，是数据未就绪）；
 // - 卡片会在下一次**状态跃迁**驱动的重拉时出现（同属上一条「非跃迁变化不自动重拉」
 //   的限制族）。**不为它加占位卡或轮询**（超 T1 范围；重拉触发机制归丁T2 收口面）。
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import i18n from "@/i18n";
 import { formatInvokeError } from "@/lib/invokeError";
 import InteractiveCard, { toneTokens } from "./InteractiveCard";
 import QuestionChoiceRow from "./QuestionChoiceRow";
+import QuestionNavigation, { QuestionProgress, QuestionStatus } from "./QuestionNavigation";
 import {
   ApiError,
+  currentConfirmedHostId,
   fetchSessionQuestion,
   questionAnswerErrorCopy,
   sessionQuestionAnswer,
+  sessionQuestionSubmitBatch,
+  type QuestionBatchResult,
   type QuestionAnswerAction,
   type QuestionAnswerStage,
   type QuestionInfoView,
   type QuestionView,
 } from "./api";
+import {
+  acquireSubmissionLock,
+  clearDeliveryHoldDefinitelyUnsent,
+  isDeliveryHeld,
+  isDeliveryHeldExcluding,
+  markDeliveryHoldBeforeSend,
+} from "./questionDeliveryHold";
+import { currentPairingEpoch, isPairingEpochCurrent } from "./pairing-epoch";
 
 /** 阶段名 → 用户可读文案的 i18n 键（**进行中态与中止回执共用**，两处不会漂移）。
  *  取值与后端 `remote::api::QUESTION_STAGE_*` 逐字对应（见 api.ts 的
@@ -292,18 +304,702 @@ function questionFingerprint(info: QuestionInfoView): string {
 }
 
 interface QuestionCardProps {
+  expectedHostId?: string;
   /** 会话：只消费 id（请求键）与 status（重拉触发键，丁T1 复评 F-1）。
    *  结构化类型——完整 Session 可直接传入，测试可只给这两字段 */
-  session: { id: string; status?: string };
+  session: { id: string; status?: string; agentType?: string; tool_id?: string };
   /**
    * 字号档位（T04，spec §3.3）：题干/选项文字在 `[data-font-scale]` 作用域内跟随
    * 档位（与异步题卡同口径）；动作按钮与卡头不在作用域内，不整体缩放点击面积。
    * 默认 1（主题原值）。
    */
   fontScale?: number;
+  /** C12：当前是否存在可作答的题（供外层「等待回答」入口/限高 Sheet 判断）。 */
+  onAvailabilityChange?: (available: boolean) => void;
 }
 
-export default function QuestionCard({ session, fontScale = 1 }: QuestionCardProps) {
+/** 【1B fix4 · 任务 3】只摘取宿主事实字段（供复查结果合并进既有 `info`）。 */
+function pickHostFacts(v: QuestionInfoView): Partial<QuestionInfoView> {
+  return {
+    submissionPending: v.submissionPending,
+    claimability: v.claimability,
+  };
+}
+
+function BatchQuestionCard({
+  expectedHostId,
+  info,
+  tool,
+  sessionId,
+  fontScale,
+  stale,
+  hostRecheckPending = false,
+  onRecheckAfterDefiniteUnsent,
+}: {
+  expectedHostId: string;
+  info: QuestionInfoView;
+  tool?: string;
+  sessionId: string;
+  fontScale: number;
+  stale: boolean;
+  /** 【任务 3】复查在途/失败：期间不得回退旧快照放行。 */
+  hostRecheckPending?: boolean;
+  /** 【任务 3】整卷确证零写后请求父层做一次带代际的只读复查（结果经 fresh 回传）。 */
+  onRecheckAfterDefiniteUnsent?: (
+    anchor: string,
+    onResult: (fresh: QuestionInfoView | null) => void,
+    isActiveCard?: () => boolean
+  ) => void;
+}) {
+  const [index, setIndex] = useState(0);
+  const [selected, setSelected] = useState<Record<number, number>>({});
+  const [checked, setChecked] = useState<Record<number, number[]>>({});
+  const [texts, setTexts] = useState<Record<number, string>>({});
+  const [busy, setBusy] = useState(false);
+  const busyRef = useRef(false);
+  const [result, setResult] = useState<QuestionBatchResult | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const [confirmed, setConfirmed] = useState(false);
+  const [unavailable, setUnavailable] = useState(false);
+  // 【1B fix2】本卡最近一次 POST 的 attempt 归属：可能已写的本地 hold 归谁。
+  // 用于把「本次写入」与「上一笔待核对」从同一个持久 hold 池里区分开。
+  const [ownAttemptId, setOwnAttemptId] = useState<string | null>(null);
+  // 【1B fix4 · 任务 2/3】**统一的宿主状态**（普通 GET 与回执后复查共用一份）：
+  // 由 `useEffect` 在 `info` 换代（配对/会话/锚/请求代际）时更新——不再让某一次
+  // 复查永久盖住后续 GET，也不在复查未决时回退到旧干净快照。
+  // - claimability：宿主权威「当前锚能否再认领」（claimable/blocked/anchor_settled/unknown）
+  // - pending：宿主阻断视角（submissionPending）
+  const hostState = useMemo(
+    () => ({
+      claimability: (info.claimability ?? "unknown") as
+        "claimable" | "blocked" | "anchor_settled" | "unknown" | string,
+      pending: Boolean(info.submissionPending),
+    }),
+    [info.claimability, info.submissionPending]
+  );
+  // 【1B fix4 · 任务 2】**本次 attempt 的投递事实**（按 attempt 保存）：
+  // 新 attempt 一开始即把上一条事实清空——第一次零写的「可重试资格」不得跨
+  // attempt 复用；第二次丢回执时出现的是「未知」，不能回落到第一次的零写。
+  // 【1B fix4 · 任务 3】**当前活跃卡片的实时身份**：等锁期间可能换锚/换卷/重新配对，
+  // 发 POST 前必须按**最新渲染**核对，而不是比较闭包里的两个旧变量。
+  // **卡片身份令牌**（1B fix5/6 · 任务 2）：令牌对象放在 ref 里，**每次 effect setup
+  // 新建**、cleanup 只作废**该次自己的**令牌。StrictMode 的 setup→cleanup→setup
+  // 因此不会把仍在挂载的卡误标成已卸载。
+  // - `activeTokenRef`：当前有效令牌（提交开始时捕获它）；
+  // - `revokedTokens`：已被 cleanup 作废的令牌集合（弱引用语义用对象身份比较）。
+  const activeTokenRef = useRef<object>({});
+  const revokedTokensRef = useRef<Set<object>>(new Set());
+  const liveIdentityRef = useRef({
+    sessionId,
+    anchor: info.questionnaireAnchor ?? "",
+    batchSupported: info.batchSupported === true,
+    screenProbeAvailable: info.screenProbeAvailable === true,
+    stale: stale,
+    // 【任务 2 缺口补齐】宿主阻断与复查未决的**实时**值（提交后 effect 同步）。
+    hostPending: Boolean(info.submissionPending),
+    hostClaimability: (info.claimability ?? "unknown") as string,
+    recheckPending: false,
+  });
+  useEffect(() => {
+    // 每次 setup 建立新令牌（StrictMode 二次 setup 也会换新，旧令牌已作废）。
+    const token = {};
+    activeTokenRef.current = token;
+    return () => {
+      // 只作废本次 setup 的令牌；后续 setup 会换新令牌，卡仍被视为活跃。
+      revokedTokensRef.current.add(token);
+    };
+  }, []);
+  // 在提交后（effect）刷新快照，不在渲染期写 ref。
+  const liveAnchor = info.questionnaireAnchor ?? "";
+  const liveBatchSupported = info.batchSupported === true;
+  const liveScreenProbeAvailable = info.screenProbeAvailable === true;
+  const liveHostPending = Boolean(info.submissionPending);
+  const liveHostClaimability = (info.claimability ?? "unknown") as string;
+  // 复查未决是**父层**状态，经 prop 传入；镜像进 live ref 供锁后实时核验
+  // （读 prop 的闭包值会过期，读 ref 才是当前值）。
+  useEffect(() => {
+    liveIdentityRef.current.recheckPending = hostRecheckPending;
+  }, [hostRecheckPending]);
+  useEffect(() => {
+    const live = liveIdentityRef.current;
+    live.sessionId = sessionId;
+    live.anchor = liveAnchor;
+    live.batchSupported = liveBatchSupported;
+    live.screenProbeAvailable = liveScreenProbeAvailable;
+    live.stale = stale;
+    live.hostPending = liveHostPending;
+    live.hostClaimability = liveHostClaimability;
+  }, [
+    sessionId,
+    liveAnchor,
+    liveBatchSupported,
+    liveScreenProbeAvailable,
+    stale,
+    liveHostPending,
+    liveHostClaimability,
+  ]);
+  const [attemptFact, setAttemptFact] = useState<{
+    attemptId: string;
+    status: QuestionBatchResult["status"] | "unknown";
+    deliveryStatus: QuestionBatchResult["deliveryStatus"];
+    reasonCode: string | null;
+  } | null>(null);
+  const questions = info.questions;
+  const readonly = info.screenProbeAvailable === false || unavailable;
+  // 【第十二轮 C2】持久化防重放：按 session+问卷实例（anchor）记录，跨卸载/刷新存在；
+  // 只有新鲜屏读证据（下方 applyScreenSync 路径）能解除，不能靠本地 result/重开清掉。
+  const holdAnchor = info.questionnaireAnchor ?? info.questionId ?? "";
+  // 【1B fix2】**「本次有没有写」与「同一会话是否还有旧提交待核对」必须分开显示**：
+  // - thisDeliveryPossibly：**本次** POST 的回执明确 possibly（或回执未达但本地
+  //   已为本次登记 hold）——这是「本次可能已写入」的唯一来源；
+  // - legacyHold：**本次 attempt 之外**的持久 hold（另一笔 / 刷新前遗留）或宿主
+  //   GET 上报的 `submissionPending`——这是「上一笔仍待核对」；
+  // 旧实现把两者并成一个 possiblyDelivered，于是「本次零写 + 旧提交阻断」时会同时
+  // 显示「可能已写入」和可重试语义，自相矛盾。
+  const legacyHold = isDeliveryHeldExcluding(sessionId, holdAnchor, ownAttemptId);
+  // **宿主仍阻断**（任一来源）：旧 GET 的 pending、本次回执的 submission_pending、
+  // 或权威可认领事实**明确**为 blocked/anchor_settled。
+  // 注意：`claimability` 缺省（旧后端）或 `unknown` 只在**重试准入**上保守拒绝，
+  // **首投**不据此拦截——POST 的原子认领仍是最后一关。
+  const hostBlockedByReceipt = result?.reasonCode === "submission_pending";
+  const hostExplicitlyBlocked =
+    hostState.claimability === "blocked" || hostState.claimability === "anchor_settled";
+  const legacyHostPending = hostState.pending || hostBlockedByReceipt || hostExplicitlyBlocked;
+  // **本次事实只从本次 attempt 的存根读**：未结案（unknown / 丢失回执）不得回落到
+  // 上一条零写结论。
+  const thisDeliveryPossibly = attemptFact?.deliveryStatus === "possibly_delivered";
+  const thisUnknown = attemptFact?.status === "unknown";
+  // 任何可能已写/未知/仍被阻断的事实都禁止在本卡内重放原草稿。
+  const possiblyDelivered = thisDeliveryPossibly || thisUnknown || legacyHold || legacyHostPending;
+  const definitelyUnsent = attemptFact?.deliveryStatus === "definitely_unsent";
+  // 显式重试只允许：**本次 attempt** 确证整次零写 + 本地无他人 hold + 宿主权威
+  // 事实明确 claimable + 身份未变 + 本次不是未知。按钮、文案、submit() 共用。
+  const identityIntact = Boolean(info.questionnaireAnchor?.trim()) && info.batchSupported === true;
+  // **可重试的宿主条件**：权威事实必须是 claimable（明确可认领）。
+  // `unknown` / 缺省（旧后端）**不算**可认领——这是任务 2 的核心要求：
+  // 「GET 看起来干净」不构成可认领证据。`rejected` 之类的明确零写回执仍可重试，
+  // 因为其 `claimability` 由同一 GET 提供（见测试夹具）。
+  const hostClaimable = hostState.claimability === "claimable";
+  // 【1B fix6 · 任务 3】**唯一准入结果**：按钮 disabled、实际 POST 守卫、
+  // 「可安全重试」文案三处都读这一个值，不再各写一套条件。
+  // 当前不可写（stale / 屏读不可用 / 批量不可用）时不得重试。
+  const retryEligible =
+    !hostRecheckPending &&
+    definitelyUnsent &&
+    !thisUnknown &&
+    !legacyHold &&
+    hostClaimable &&
+    !hostBlockedByReceipt &&
+    !thisDeliveryPossibly &&
+    identityIntact &&
+    !stale &&
+    info.screenProbeAvailable === true;
+  const needsConfirmation = result?.status === "stopped" || error !== null;
+  // 首次提交 vs 失败后重试：只有后者受「整次确认零写 + 身份未变 + 无旧阻断」
+  // 的显式重试准入约束（首投不得被 retryEligible 拦下）。
+  const firstSubmit = result === null && error === null;
+  const retryBlocked = !firstSubmit && !retryEligible;
+  const filled = questions.filter(
+    (q, i) =>
+      (q.multiSelect ? (checked[i]?.length ?? 0) > 0 : selected[i] !== undefined) ||
+      (texts[i]?.trim().length ?? 0) > 0
+  ).length;
+  const complete = filled === questions.length;
+  const submitted = result?.status === "submitted";
+  // 【1B fix5 · 任务 3b】**整份可见回执绑定当前 attempt**：
+  // `result` 是上一次落地的回执；一旦开始新的 attempt（attemptFact.status === "unknown"
+  // 且尚无新回执），旧停止文案不得继续显示「可安全重试」之类的结论。
+  const receiptIsCurrentAttempt =
+    attemptFact === null || result === null ? true : attemptFact.status !== "unknown";
+  const visibleResult = receiptIsCurrentAttempt ? result : null;
+  const confirmPage = index >= questions.length;
+  const q = questions[Math.min(index, questions.length - 1)];
+
+  async function submit() {
+    if (
+      busyRef.current ||
+      readonly ||
+      stale ||
+      submitted ||
+      !complete ||
+      (needsConfirmation && !confirmed) ||
+      // 【1B fix2】**显式重试的准入**（不是「任意非 possibly」都能重试）：
+      // 首投不受约束；失败后的再次提交必须整次确认零写（本次回执
+      // definitely_unsent）+ 当前问卷身份未变 + 宿主/本地没有旧阻断；
+      // 未知、部分写入、旧记录待核对一律保留草稿禁用。
+      retryBlocked ||
+      // 兜底（与 retryEligible 同向）：任何可能已写事实都禁止重放原草稿。
+      possiblyDelivered
+    )
+      return;
+    busyRef.current = true;
+    setBusy(true);
+    setError(null);
+    setConfirmed(false);
+    const epoch = currentPairingEpoch();
+    // 【1B fix6 · 任务 2】**提交开始就捕获令牌**（不等锁返回才取）：
+    // StrictMode 的 setup→cleanup→setup 会换代令牌，旧 attempt 只认自己捕获的那枚。
+    const submissionToken = activeTokenRef.current;
+    // 外层持有释放函数（finally 用）；try 内重新赋值 → 必须 let。
+    // eslint-disable-next-line prefer-const
+    let releaseLock: (() => void) | null = null;
+    try {
+      const anchor = info.questionnaireAnchor;
+      if (info.batchSupported !== true || info.screenProbeAvailable !== true || !anchor?.trim())
+        return;
+      // 【第十五轮 C1】POST **之前**持久登记「可能已写」：
+      // - 参数缺失（registered=false）→ 不发 POST；
+      // - **持久化失败（durable=false）→ 同样不发 POST**：纯内存锁跨刷新即丢，
+      //   无法在重开后继续防止重放，属「存储未知」→ fail-closed。
+      // 【T7 P1】跨标签原子排他：先抢 session+anchor 命名的 Web Lock；抢不到
+      // （另有标签在途/浏览器不支持）→ 不发。锁覆盖「登记 hold → POST → 结算」。
+      // 【LAN/跨标签 P1】**先重读持久 hold**：本卡片渲染时读到的状态可能早于
+      // 另一标签写入的 possibly hold。获锁后（或无 Web Locks 的降级路径）
+      // 仍存在 hold / 读不明 → 零 POST，绝不覆盖。
+      if (isDeliveryHeld(sessionId, anchor)) {
+        setError(i18n.t("mobile.question.batchReConfirmTerminal"));
+        return;
+      }
+      // 排他：优先 Web Locks；局域网 HTTP 非安全上下文没有 navigator.locks →
+      // 退化为「持久 attempt 认领 + 宿主会话 inflight」双闸：登记后回读校验
+      // 所有权（后写者胜、先写者放弃零 POST），宿主 inflight 再保证单请求在途。
+      releaseLock = await acquireSubmissionLock(sessionId, anchor);
+      if (!releaseLock) {
+        // **Web Locks 存在但忙/异常 → 零 POST**（不得当作「无 API」放行；
+        // 只有 API 缺失的 LAN 路径才返回 no-op）。
+        setError(i18n.t("mobile.question.batchHoldRegisterFailed"));
+        return;
+      }
+      // 持锁后再读一次（A 可能在本标签渲染后写入 hold 并释放锁）。
+      if (isDeliveryHeld(sessionId, anchor)) {
+        releaseLock?.();
+        setError(i18n.t("mobile.question.batchReConfirmTerminal"));
+        return;
+      }
+      // 【1B fix6 · 任务 2】**获锁后按当前活跃卡核验完整准入**（不只是配对/会话/锚）：
+      // 令牌仍有效（未被 cleanup 作废）+ 配对纪元 + 会话 + 锚 + 可写 + `stale`
+      // + 宿主阻断 + 复查未决。A 等锁期间离开详情页/切 B/变 stale 都不得登记 hold
+      // 或发 POST。
+      //
+      // 注意：判据直接读 `liveIdentityRef`（提交后 effect 同步的最新渲染），
+      // **不**调用闭包里捕获旧 props 的准入函数。
+      const admissionStillValid = () => {
+        const cur = liveIdentityRef.current;
+        const token = submissionToken;
+        if (revokedTokensRef.current.has(token)) return false; // 本卡已卸载
+        if (activeTokenRef.current !== token) return false; // 已被更新的 setup 取代
+        return (
+          isPairingEpochCurrent(epoch) &&
+          cur.sessionId === sessionId &&
+          cur.anchor === anchor &&
+          cur.batchSupported &&
+          cur.screenProbeAvailable &&
+          !cur.stale &&
+          // 宿主阻断：pending 或权威事实明确不可认领（blocked / anchor_settled）
+          !cur.hostPending &&
+          cur.hostClaimability !== "blocked" &&
+          cur.hostClaimability !== "anchor_settled" &&
+          // 复查未决：在途/失败期间不得登记 hold 或发 POST
+          !cur.recheckPending
+        );
+      };
+      if (!admissionStillValid()) {
+        releaseLock?.();
+        setError(i18n.t("mobile.question.batchAnchorMismatch"));
+        return;
+      }
+      // 登记 hold 之前再守一次同一准入（避免两读之间被换/卸载/变 stale）。
+      if (!admissionStillValid()) {
+        releaseLock?.();
+        setError(i18n.t("mobile.question.batchAnchorMismatch"));
+        return;
+      }
+      const hold = markDeliveryHoldBeforeSend(sessionId, anchor);
+      if (!hold.registered || !hold.durable) {
+        releaseLock?.();
+        setError(i18n.t("mobile.question.batchHoldRegisterFailed"));
+        return;
+      }
+      // 【1B fix2】记下本次 attempt 归属：本次 `possibly` 与「旧提交待核对」据此分开。
+      setOwnAttemptId(hold.attemptId);
+      // 【1B fix4 · 任务 2】**新 attempt 开始即撤销上一次的零写重试资格**：
+      // 先把本次记为 `unknown`（回执未到前没有任何可重试依据）。
+      setAttemptFact({
+        attemptId: hold.attemptId,
+        status: "unknown",
+        deliveryStatus: null,
+        reasonCode: null,
+      });
+      const response = await sessionQuestionSubmitBatch(
+        {
+          sessionId,
+          questionId: info.questionId ?? anchor,
+          questionnaireAnchor: anchor,
+          attemptId: hold.attemptId,
+          answers: questions.map((question, i) => ({
+            questionIndex: i,
+            selectedIndex: question.multiSelect ? null : (selected[i] ?? null),
+            selectedIndices: question.multiSelect
+              ? [...(checked[i] ?? [])].sort((a, b) => a - b)
+              : [],
+            freeText: texts[i] || null,
+          })),
+        },
+        { expectedHostId, agentType: tool ?? "" }
+      );
+      if (!isPairingEpochCurrent(epoch)) return;
+      // 【第十二轮 C2】按 session+问卷实例持久化投递事实：possibly_delivered 落 hold
+      // （跨卸载/刷新保持）；确定未写则清除。
+      // 【第十三轮 C2】只有「确定未写」或「已核验提交成功」才结算清除；
+      // possibly_delivered / 未标注（含网络异常前中断）保持 POST 前的 hold。
+      // 【第十七轮 C1】**deliveryStatus 是唯一权威**：只有服务端明确给出
+      // definite 零写（`definitely_unsent`）或已核验提交成功（`submitted`）才清除
+      // hold。**不得**用 reason 白名单猜测（如 `clear_pending`——它可能发生在
+      // 前一题已写之后；此时清除会让「第一题已写 → 第二题 Clear → 重挂」重放）。
+      // `possibly_delivered` 永不被任何 reason 覆盖。
+      // 【T7 P1】结算必须核对**本次 attempt 归属**：只有本标签页登记的 hold
+      // 才可由本次回执删除；B 标签旧快照/他人 attempt 的回执不得清 A 的锁。
+      const authoritativeUnsent = response.deliveryStatus === "definitely_unsent";
+      // 【P1】submission_pending（宿主另有未结算 attempt，含重启遗留）不是本次
+      // 的结算凭据：保留本次 hold（若已写入），不得清他人/跨重启记录。
+      const notOurSettlement = response.reasonCode === "submission_pending";
+      if (!notOurSettlement && (authoritativeUnsent || response.status === "submitted")) {
+        clearDeliveryHoldDefinitelyUnsent(sessionId, anchor, hold.attemptId);
+      }
+      // 【1B fix4 · 任务 2】把**本次**回执按 attempt 保存（不覆盖历史，不跨 attempt）。
+      setAttemptFact({
+        attemptId: hold.attemptId,
+        status: response.status,
+        deliveryStatus: response.deliveryStatus ?? null,
+        reasonCode: response.reasonCode ?? null,
+      });
+      setResult(response);
+      // 【任务 3】整次确证零写 → 发起一次带代际的只读复查（宿主权威事实）。
+      // **不自动发送**；复查结果经父层统一状态落地，不在这里另开状态。
+      if (authoritativeUnsent && response.status !== "submitted") {
+        onRecheckAfterDefiniteUnsent?.(
+          anchor,
+          () => {
+            // 父层的统一宿主状态已经更新；这里无需本地覆盖。
+          },
+          () =>
+            !revokedTokensRef.current.has(submissionToken) &&
+            activeTokenRef.current === submissionToken
+        );
+      }
+      if (response.status === "submitted") {
+        setSelected({});
+        setChecked({});
+        setTexts({});
+      } else if (response.status === "unavailable") setUnavailable(true);
+    } catch (e) {
+      // 网络中断/客户端超时等服务端未结算情形：**保守保留 hold**（不假称已结算）。
+      // 【1B fix4 · 任务 2】本次 attempt 记为 `unknown`：回执丢失后**不得**回落到
+      // 上一次零写的「可重试」，也不得显示「确定未写」。
+      if (isPairingEpochCurrent(epoch)) {
+        setAttemptFact((prev) =>
+          prev ? { ...prev, status: "unknown", deliveryStatus: null, reasonCode: null } : prev
+        );
+        setError(e instanceof ApiError ? questionAnswerErrorCopy(e) : String(e));
+      }
+    } finally {
+      if (releaseLock) releaseLock();
+      busyRef.current = false;
+      setBusy(false);
+    }
+  }
+
+  const reasons: Record<string, string> = {
+    anchor_mismatch: i18n.t("mobile.question.batchAnchorMismatch"),
+    screen_probe_unavailable: i18n.t("mobile.question.batchNoScreen"),
+    fresh_scan_unavailable: i18n.t("mobile.question.batchFreshScanUnavailable"),
+    clear_pending: i18n.t("mobile.question.batchClearPending"),
+    generation_unproven: i18n.t("mobile.question.batchGenerationUnproven"),
+    clear_gate_unavailable: i18n.t("mobile.question.batchClearGateUnavailable"),
+    verify_timeout: i18n.t("mobile.question.batchVerifyTimeout"),
+    toggle_unverified: i18n.t("mobile.question.batchToggleUnverified"),
+    // T7 步进引入的更精确切勾漂移原因码（other 位漂移/身份漂移）：同样按
+    // 「未翻转或未核验」提示人工核对，绝不静默；不重放由 deliveryStatus 防重门承担。
+    toggle_other_bits_drift: i18n.t("mobile.question.batchToggleUnverified"),
+    kimi_manual_confirm_required: i18n.t("mobile.question.batchManualConfirm"),
+    terminal_input_required: i18n.t("mobile.question.terminalInputRequired"),
+    opencode_free_text_unverified: i18n.t("mobile.question.batchOpenCodeFreeText"),
+    free_text_platform_unverified: i18n.t("mobile.question.batchFreeTextPlatform"),
+    draft_unsupported: i18n.t("mobile.question.batchFreeTextPlatform"),
+    text_present_unexpected: i18n.t("mobile.question.batchTextPresentUnexpected"),
+    unsupported_tool: i18n.t("mobile.question.answerInTerminal"),
+    question_mismatch: i18n.t("mobile.question.batchQuestionMismatch"),
+    selection_unverified: i18n.t("mobile.question.batchSelectionUnverified"),
+    screen_unavailable: i18n.t("mobile.question.batchScreenUnknown"),
+    // 【第十轮 I2】投递阶段结构化区分：可能已写 / 确定未写
+    possibly_delivered: i18n.t("mobile.question.batchPossiblyDelivered"),
+    definitely_unsent: i18n.t("mobile.question.batchDefinitelyUnsent"),
+  };
+  return (
+    <InteractiveCard
+      tone="question"
+      testId="question-card"
+      mode="batch"
+      pulsing={false}
+      title={i18n.t("mobile.question.waiting")}
+    >
+      <QuestionProgress
+        current={Math.min(index + 1, questions.length)}
+        total={questions.length}
+        testId="question-step-progress"
+        className="mt-1"
+      />
+      <p className="mt-1 text-xs text-[var(--mut)]">
+        {i18n.t("mobile.question.batchFilled", { filled, total: questions.length })}
+      </p>
+      {readonly && (
+        <QuestionStatus tone="warning">{i18n.t("mobile.question.batchNoScreen")}</QuestionStatus>
+      )}
+      {stale && (
+        <QuestionStatus tone="warning">
+          {i18n.t("mobile.question.batchRefreshUnavailable")}
+        </QuestionStatus>
+      )}
+      {submitted && (
+        <QuestionStatus tone="success" testId="question-sent">
+          {i18n.t("mobile.question.batchSubmitted")}
+        </QuestionStatus>
+      )}
+      {visibleResult?.status === "stopped" && (
+        <QuestionStatus tone="warning" testId="question-batch-stopped">
+          {i18n.t("mobile.question.batchStopped", {
+            index: (visibleResult.stoppedAtIndex ?? visibleResult.completedCount) + 1,
+            completed: visibleResult.completedCount,
+            total: visibleResult.totalCount,
+          })}{" "}
+          {reasons[visibleResult.reasonCode ?? ""] ?? i18n.t("mobile.question.batchReasonUnknown")}{" "}
+          {i18n.t("mobile.question.batchTerminalState")}{" "}
+          {visibleResult.screen
+            ? [
+                visibleResult.screen.heading,
+                visibleResult.screen.checked
+                  ?.map((v) => (v === true ? "✓" : v === false ? "○" : "?"))
+                  .join(" "),
+                visibleResult.screen.freeText,
+              ]
+                .filter(Boolean)
+                .join(" · ")
+            : i18n.t("mobile.question.batchScreenUnknown")}
+        </QuestionStatus>
+      )}
+      {visibleResult?.status === "rejected" && (
+        <QuestionStatus tone="error">
+          {i18n.t("mobile.question.batchRejected")}{" "}
+          {reasons[visibleResult.reasonCode ?? ""] ?? i18n.t("mobile.question.batchReasonUnknown")}
+        </QuestionStatus>
+      )}
+      {error && (
+        <QuestionStatus tone="error">
+          {i18n.t("mobile.question.batchUnknownResult")} {error}
+        </QuestionStatus>
+      )}
+      {busy && (
+        <QuestionStatus tone="waiting">{i18n.t("mobile.question.batchSubmitting")}</QuestionStatus>
+      )}
+      {!confirmPage && !submitted && (
+        <div data-font-scale={fontScale}>
+          <p data-testid="question-multi-current" className="mt-1 text-xs">
+            {q.header} {q.question}
+          </p>
+          <div className="mt-1.5 space-y-1">
+            {q.options.map((option, i) => (
+              <QuestionChoiceRow
+                key={i}
+                index={i}
+                label={option.label}
+                description={option.description}
+                checked={
+                  q.multiSelect ? (checked[index]?.includes(i) ?? false) : selected[index] === i
+                }
+                multiSelect={q.multiSelect}
+                marker={q.multiSelect ? "checkbox" : "radio"}
+                disabled={busy || readonly}
+                testId={`question-multi-option-${i}`}
+                onClick={() => {
+                  if (q.multiSelect)
+                    setChecked((prev) => ({
+                      ...prev,
+                      [index]: prev[index]?.includes(i)
+                        ? prev[index].filter((value) => value !== i)
+                        : [...(prev[index] ?? []), i],
+                    }));
+                  else {
+                    setSelected((prev) => ({ ...prev, [index]: i }));
+                    setTexts((prev) => ({ ...prev, [index]: "" }));
+                  }
+                }}
+              />
+            ))}
+          </div>
+          {(() => {
+            // Claude 的整卷手填与单题 /answer 独立。旧后端和其它工具维持原题型门。
+            const isClaude = tool === "claude";
+            const batchOnlyText =
+              isClaude && info.freeText === false && info.batchFreeTextSupported === true;
+            const wouldRenderInput =
+              batchOnlyText ||
+              (info.freeText === true &&
+                (!q.multiSelect || info.navBoth === true || info.multiFreeText === true));
+            if (info.batchFreeTextSupported === false && (wouldRenderInput || isClaude)) {
+              return (
+                <p
+                  data-testid="question-multi-freetext-terminal-hint"
+                  className="mt-2 text-xs text-amber-700 dark:text-amber-400"
+                >
+                  {i18n.t("mobile.question.batchFreeTextTerminalOnly")}
+                </p>
+              );
+            }
+            if (!wouldRenderInput) return null;
+            return (
+              <label className="mt-2 block text-xs">
+                {i18n.t("mobile.question.freeInputLabel")}
+                <input
+                  data-testid="question-multi-freetext-input"
+                  value={texts[index] ?? ""}
+                  maxLength={MAX_FREE_TEXT_CHARS}
+                  disabled={busy || readonly}
+                  onChange={(event) => {
+                    const value = event.target.value;
+                    setTexts((prev) => ({ ...prev, [index]: value }));
+                    if (!q.multiSelect && value !== "")
+                      setSelected((prev) => {
+                        const next = { ...prev };
+                        delete next[index];
+                        return next;
+                      });
+                  }}
+                  className="mt-1 w-full rounded-lg border border-[var(--cb)] bg-[var(--cbg)] px-2 py-1.5"
+                />
+              </label>
+            );
+          })()}
+        </div>
+      )}
+      {confirmPage && !submitted && (
+        <div className="mt-2 text-xs" data-testid="question-confirm-answers">
+          {questions.map((question, i) => (
+            <p key={i}>
+              {i + 1}. {question.question} —{" "}
+              {[
+                ...(checked[i] ?? []).map((n) => question.options[n]?.label),
+                selected[i] !== undefined ? question.options[selected[i]]?.label : "",
+                texts[i],
+              ]
+                .filter(Boolean)
+                .join(", ") || i18n.t("mobile.question.unanswered")}
+            </p>
+          ))}
+        </div>
+      )}
+      {!submitted && (
+        <div className="mt-2 flex gap-2">
+          {index > 0 && (
+            <button
+              type="button"
+              data-testid="question-nav-prev"
+              disabled={busy}
+              onClick={() => setIndex(index - 1)}
+              className="rounded-full bg-[var(--btnp)]/10 px-3 py-2 text-xs disabled:opacity-40"
+            >
+              {i18n.t("mobile.question.prev")}
+            </button>
+          )}
+          {!confirmPage && (
+            <button
+              type="button"
+              data-testid="question-multi-advance"
+              disabled={busy}
+              onClick={() => setIndex(index + 1)}
+              className="rounded-full bg-[var(--btnp)]/10 px-3 py-2 text-xs disabled:opacity-40"
+            >
+              {i18n.t("mobile.question.next")}
+            </button>
+          )}
+        </div>
+      )}
+      {confirmPage && !submitted && thisDeliveryPossibly && (
+        <QuestionStatus tone="warning" testId="question-possibly-delivered">
+          {i18n.t("mobile.question.batchPossiblyDelivered")}{" "}
+          {i18n.t("mobile.question.batchReConfirmTerminal")}
+        </QuestionStatus>
+      )}
+      {confirmPage && !submitted && !hostClaimable && !hostBlockedByReceipt && (
+        <QuestionStatus tone="warning" testId="question-claim-unverified">
+          {i18n.t("mobile.question.batchHostClaimUnverified")}
+        </QuestionStatus>
+      )}
+      {confirmPage && !submitted && hostBlockedByReceipt && (
+        <QuestionStatus tone="warning" testId="question-host-claim-pending">
+          {i18n.t("mobile.question.batchHostClaimPending")}
+        </QuestionStatus>
+      )}
+      {confirmPage && !submitted && legacyHold && (
+        <QuestionStatus tone="warning" testId="question-legacy-hold">
+          {i18n.t("mobile.question.batchLegacyHoldPending")}
+        </QuestionStatus>
+      )}
+      {confirmPage && !submitted && legacyHostPending && (
+        <QuestionStatus tone="warning" testId="question-legacy-host-pending">
+          {i18n.t("mobile.question.batchLegacyHoldPending")}
+        </QuestionStatus>
+      )}
+      {/* 【1B fix6 · 任务 3】「可安全重试」与按钮/POST 守卫共用 `retryEligible`：
+          复查未决、查询失败、当前不可写或本次投递未知时一律不显示。 */}
+      {confirmPage && !submitted && retryEligible && (
+        <QuestionStatus tone="warning" testId="question-definitely-unsent">
+          {i18n.t("mobile.question.batchDefinitelyUnsent")}
+        </QuestionStatus>
+      )}
+      {confirmPage && !submitted && (
+        <div className="mt-2">
+          {needsConfirmation && (
+            <label className="block text-xs">
+              <input
+                type="checkbox"
+                checked={confirmed}
+                onChange={(event) => setConfirmed(event.target.checked)}
+                disabled={busy}
+              />{" "}
+              {i18n.t("mobile.question.batchConfirmRetry")}
+            </label>
+          )}
+          <button
+            type="button"
+            data-testid="question-confirm-submit"
+            disabled={
+              busy ||
+              readonly ||
+              stale ||
+              !complete ||
+              (needsConfirmation && !confirmed) ||
+              retryBlocked ||
+              possiblyDelivered
+            }
+            onClick={submit}
+            className="mt-1 w-full rounded-full bg-[var(--btnp)] px-3 py-2 text-xs text-[var(--btnpt)] disabled:opacity-40"
+          >
+            {i18n.t("mobile.question.submitAnswers")}
+          </button>
+        </div>
+      )}
+    </InteractiveCard>
+  );
+}
+
+export default function QuestionCard({
+  session,
+  expectedHostId,
+  fontScale = 1,
+  onAvailabilityChange,
+}: QuestionCardProps) {
+  const [mountedHost] = useState(currentConfirmedHostId);
+  const hostId = expectedHostId ?? mountedHost;
   // 可用性：ready=false（加载中 / 拉取失败）→ 不渲染
   const [info, setInfo] = useState<QuestionInfoView | null>(null);
   const [ready, setReady] = useState(false);
@@ -353,6 +1049,10 @@ export default function QuestionCard({ session, fontScale = 1 }: QuestionCardPro
   }, [freeText]);
   /** 上次 GET 屏读的题号（0 起；null = 尚无屏读）——换题检测用 */
   const lastScreenIdxRef = useRef<number | null>(null);
+  /** **按题留存未发送草稿**（C09）：codex 的屏读只有题号没有输入通道——换题时
+   *  既不能把旧题草稿显示给新题，也不能把旧题草稿丢掉。切走时存入、切回时恢复；
+   *  只有确证提交成功（成功回执分支）或该题内容换代（指纹变化）才清。 */
+  const codexDraftsRef = useRef<Record<number, string>>({});
   // E4-E6 多题交互：当前作答到第几题（0 起；answer 成功且非末题时 +1）
   const [mqIndex, setMqIndex] = useState(0);
   // codex 面板快照的未答数（2026-10-09 设计 §3.1）——0/null 不显示
@@ -371,6 +1071,11 @@ export default function QuestionCard({ session, fontScale = 1 }: QuestionCardPro
   const [confirmSummary, setConfirmSummary] = useState<Record<string, string>>({});
   const applyScreenSync = useCallback((v: QuestionInfoView) => {
     if (!v.available || !v.screen) return;
+    // 【第十二轮 C2】新鲜屏读证据出现 → 解除该会话+问卷实例的「可能已写」hold。
+    // 仅此路径可解除（用户勾选/重开页面/本地 result 均不可）。
+    // 【第十四轮 C2】**不在客户端自动解锁**：fresh/previousSendSettled 都是客户端
+    // 自证，不是宿主「同实例 + 上次提交已结算」证据（当前协议未提供该凭据）。
+    // hold 只能由宿主明确零写回执/已核验提交成功结算（下方 submit 结果分支）。
     // codex 题号对位（2026-10-09 设计 §3.1）：questionIdx 直读对位——不依赖
     // 题干文本匹配（codex 题干区可能带状态栏杂讯）。unanswered 驱动进度提示。
     // 不调 writeSnapshotState：codex 快照形状不同（无 checked/freeText）——
@@ -380,20 +1085,27 @@ export default function QuestionCard({ session, fontScale = 1 }: QuestionCardPro
       const qi = Math.min(v.screen.questionIdx, v.questions.length - 1);
       setMqIndex(qi);
       setUnansweredHint(v.screen.unanswered ?? null);
-      // **换题即清输入**（2026-10-10 21:23 教训）：屏读题号与上次不同 = 终端已翻题
-      // ——输入框里旧题残留文字会与新题 note 状态矛盾（用户实测撞形），清掉
-      let clearedInput = false;
+      // **换题不擦答案**（C09）：屏读题号与上次不同 = 终端已翻题。旧实现直接清空
+      // 输入框，会把用户**尚未提交**的自由作答一起吞掉（切去核对选项再回来草稿
+      // 没了）。这里按题留存草稿：切走时保存旧题，切回时恢复新题已有草稿。
+      // 只有确证该题已提交（handleAnswer 成功分支删除对应草稿）或该题内容换代
+      // （指纹变化清空整表）才真正丢弃——不在「无快照」或「异题」时擦答案。
       if (lastScreenIdxRef.current !== null && lastScreenIdxRef.current !== v.screen.questionIdx) {
-        setFreeText("");
-        freeTextRef.current = "";
-        clearedInput = true;
+        const prevIdx = lastScreenIdxRef.current;
+        const prevDraft = freeTextRef.current;
+        if (prevDraft === "") delete codexDraftsRef.current[prevIdx];
+        else codexDraftsRef.current[prevIdx] = prevDraft;
+        const restored = codexDraftsRef.current[v.screen.questionIdx] ?? "";
+        setFreeText(restored);
+        freeTextRef.current = restored;
       }
       lastScreenIdxRef.current = v.screen.questionIdx;
       // **终端 note 文字同步进输入框**（2026-10-10 用户指令：「对话框里应该同步
-      // 把字给同步出来」）——note 有字 ∧ 输入框还没打字（含刚换题清空）→ 回填
-      // （用户可见、可改后覆盖写入）；用户已打字不覆盖（本地优先，避免顶掉输入）
+      // 把字给同步出来」）——note 有字 ∧ 输入框还没打字（含刚切到无草稿的题）→
+      // 回填（用户可见、可改后覆盖写入）；用户已打字/本机草稿非空不覆盖（本地优先，
+      // 避免顶掉输入）
       const nt = v.screen.noteText;
-      if (nt != null && nt !== "" && (clearedInput || freeTextRef.current.trim() === "")) {
+      if (nt != null && nt !== "" && freeTextRef.current.trim() === "") {
         setFreeText(nt);
       }
       return;
@@ -433,84 +1145,261 @@ export default function QuestionCard({ session, fontScale = 1 }: QuestionCardPro
    *  无跃迁 → GET 轮询不读屏 → 确认卡摘要不更新——回执 review_reached 时自增
    *  触发上面的载荷重拉 effect（等效补一个跃迁），Review summary 随载荷回来。 */
   const [reloadTick, setReloadTick] = useState(0);
+  const batchSessionRef = useRef<string | null>(null);
+  const batchIdentityRef = useRef<{
+    sessionId: string;
+    anchor: string;
+    fingerprint: string;
+  } | null>(null);
+  const [confirmedAvailability, setConfirmedAvailability] = useState<{
+    sessionId: string;
+    available: boolean;
+  } | null>(null);
+  const [batchStale, setBatchStale] = useState(false);
+  const updateConfirmedAvailability = useCallback(
+    (value: QuestionInfoView) => {
+      setConfirmedAvailability({
+        sessionId: session.id,
+        available: value.available && value.questions.length > 0,
+      });
+    },
+    [session.id]
+  );
+  const requestGeneration = useRef(0);
+  const lastAcceptedQuestion = useRef<{ sessionId: string; value: QuestionInfoView } | null>(null);
+  const handleQuestionReadFailure = useCallback(() => {
+    if (batchSessionRef.current === session.id) {
+      setConfirmedAvailability({ sessionId: session.id, available: false });
+      setBatchStale(true);
+      return;
+    }
+    const previous = lastAcceptedQuestion.current;
+    if (previous?.sessionId === session.id) {
+      setInfo(previous.value);
+      updateConfirmedAvailability(previous.value);
+      setReady(true);
+    } else {
+      setConfirmedAvailability({ sessionId: session.id, available: false });
+      setReady(false);
+    }
+  }, [session.id, updateConfirmedAvailability]);
+  const acceptQuestion = useCallback(
+    (v: QuestionInfoView, epochAtFetch: number) => {
+      updateConfirmedAvailability(v);
+      const identity = batchIdentityRef.current;
+      const anchor = v.questionnaireAnchor?.trim() ?? "";
+      const sameSession =
+        batchSessionRef.current === session.id && identity?.sessionId === session.id;
+      const fingerprint = v.available && v.questions.length > 0 ? questionFingerprint(v) : "";
+      // 只有有效的新锚点才能取代旧卷；不可信载荷不碰草稿或在途子卡。
+      if (
+        sameSession &&
+        (!v.available ||
+          !fingerprint ||
+          !anchor ||
+          v.batchSupported !== true ||
+          (anchor === identity.anchor && fingerprint !== identity.fingerprint) ||
+          (anchor === identity.anchor && v.screenProbeAvailable !== true))
+      ) {
+        setBatchStale(true);
+        if (v.screenProbeAvailable === false) {
+          setInfo((previous) =>
+            previous ? { ...previous, screenProbeAvailable: false } : previous
+          );
+        }
+        return;
+      }
+      setBatchStale(false);
+      // **问题内容变化才重置终态/勾选态**（F2-1，2026-09-21 复评）：
+      // 同一会话内可连续多次提问（实测 rollout-2026-09-21T13-44-08：单会话连续
+      // 8 次 request_user_input，两两之间无 task_complete），而 key 是
+      // `question-${session.id}` → **不重挂** → `sent=true` 会残留到下一题，
+      // 用户看到一张写着「已发送按键」且无按钮的**伪终态**卡。
+      // 为什么不用「无条件清」：投递成功（key_sent）到状态回落之间有短暂窗口，
+      // 期间 `sent` 必须保留以**防连投**（同一次问答内重复按键会二次投递终端）。
+      // 故判据取「内容变了才是新问题」——指纹 = 题目结构摘要（题干 + 选项标签
+      // + 多选标记），对同一问题的重复拉取稳定不变。
+      //
+      // 边界：**不可用载荷不参与判据**（`available=false` → 指纹视为空串）——
+      // 「拉不到题」与「换了题」是两回事：opencode 的 pending 拍 input 未就绪
+      // （F2-3）就会短暂 available=false，若让它算「内容变化」，会把刚投递的
+      // sent 清掉 → 按钮复活 → 防连投语义被削弱。
+      const fp = v.available && v.questions.length > 0 ? questionFingerprint(v) : "";
+      // 只在「两次都是可用载荷且内容不同」时重置（空串一律不触发重置）
+      if (
+        lastFingerprint.current !== null &&
+        lastFingerprint.current !== "" &&
+        fp !== "" &&
+        lastFingerprint.current !== fp
+      ) {
+        setSent(false);
+        setChecked(new Set());
+        // 新问题的输入框清空（旧答案不该跟着新题走）；按题草稿表同批作废
+        // （题集换代后旧题号不再有意义——C09）
+        setFreeText("");
+        codexDraftsRef.current = {};
+        lastScreenIdxRef.current = null;
+        setMqSelected({});
+        setMqFreeText({});
+        setVerified(null);
+        setAbortedStage(null);
+        setMqIndex(0);
+        setMqChecked({});
+      }
+      if (fp !== "") lastFingerprint.current = fp;
+      // 【1B fix5 · 任务 3b】普通 GET 落地即视为一次有效宿主事实更新：解除复查未决，
+      // 使「GET 已返回当前锚 claimable」能真正放开按钮（不再只由原复查清理）。
+      setHostRecheckPending(false);
+      const tool = session.agentType ?? session.tool_id ?? v.toolId ?? v.tool_id;
+      batchSessionRef.current =
+        v.available &&
+        v.questions.length > 1 &&
+        v.answerable !== false &&
+        v.batchSupported === true &&
+        v.screenProbeAvailable === true &&
+        !!v.questionnaireAnchor?.trim() &&
+        (tool === "opencode" || tool === "claude" || tool === "kimi")
+          ? session.id
+          : v.screenProbeAvailable === false && batchSessionRef.current === session.id
+            ? session.id
+            : null;
+      if (batchSessionRef.current === session.id && anchor) {
+        batchIdentityRef.current = { sessionId: session.id, anchor, fingerprint: fp };
+      }
+      lastAcceptedQuestion.current = { sessionId: session.id, value: v };
+      setInfo(v);
+      // **屏读快照同步**（2026-10-03 卡面状态权威源）：GET 带回终端当前态——
+      // 停在题屏 → 对位到载荷题并纠偏 mqIndex/勾选/输入框（兔维斯 重启、终端手动
+      // 作答等漂移场景的统一解法）；停在 Review → 直接进确认卡。
+      // **2026-10-07 归一到 applyScreenSync**：此前这里是旧内联逻辑，review 分支
+      // 只切确认卡不落 summary → 刷新后摘要丢失、四题全显「未作答」（后端已解析
+      // 回传，前端没收货）；归一后 Review 摘要经同一条入口落 confirmSummary。
+      if (v.available && v.screen && interactionEpoch.current === epochAtFetch) {
+        applyScreenSync(v);
+      }
+      setReady(true);
+    },
+    [session.id, session.agentType, session.tool_id, applyScreenSync, updateConfirmedAvailability]
+  );
   useEffect(() => {
     let alive = true;
-    setReady(false);
-    // 重拉时清掉上一轮的错误文案（陈旧「没有待回答的问题」会误导新一轮）
+    const generation = ++requestGeneration.current;
+    if (batchSessionRef.current !== session.id) setReady(false);
     setError(null);
     const epochAtFetch = interactionEpoch.current;
     fetchSessionQuestion(session.id)
       .then((v) => {
-        if (!alive) return;
-        // **问题内容变化才重置终态/勾选态**（F2-1，2026-09-21 复评）：
-        // 同一会话内可连续多次提问（实测 rollout-2026-09-21T13-44-08：单会话连续
-        // 8 次 request_user_input，两两之间无 task_complete），而 key 是
-        // `question-${session.id}` → **不重挂** → `sent=true` 会残留到下一题，
-        // 用户看到一张写着「已发送按键」且无按钮的**伪终态**卡。
-        // 为什么不用「无条件清」：投递成功（key_sent）到状态回落之间有短暂窗口，
-        // 期间 `sent` 必须保留以**防连投**（同一次问答内重复按键会二次投递终端）。
-        // 故判据取「内容变了才是新问题」——指纹 = 题目结构摘要（题干 + 选项标签
-        // + 多选标记），对同一问题的重复拉取稳定不变。
-        //
-        // 边界：**不可用载荷不参与判据**（`available=false` → 指纹视为空串）——
-        // 「拉不到题」与「换了题」是两回事：opencode 的 pending 拍 input 未就绪
-        // （F2-3）就会短暂 available=false，若让它算「内容变化」，会把刚投递的
-        // sent 清掉 → 按钮复活 → 防连投语义被削弱。
-        const fp = v.available && v.questions.length > 0 ? questionFingerprint(v) : "";
-        // 只在「两次都是可用载荷且内容不同」时重置（空串一律不触发重置）
-        if (
-          lastFingerprint.current !== null &&
-          lastFingerprint.current !== "" &&
-          fp !== "" &&
-          lastFingerprint.current !== fp
-        ) {
-          setSent(false);
-          setChecked(new Set());
-          // 新问题的输入框清空（旧答案不该跟着新题走）
-          setFreeText("");
-          setMqSelected({});
-          setMqFreeText({});
-          setVerified(null);
-          setAbortedStage(null);
-          setMqIndex(0);
-          setMqChecked({});
-        }
-        if (fp !== "") lastFingerprint.current = fp;
-        setInfo(v);
-        // **屏读快照同步**（2026-10-03 卡面状态权威源）：GET 带回终端当前态——
-        // 停在题屏 → 对位到载荷题并纠偏 mqIndex/勾选/输入框（兔维斯 重启、终端手动
-        // 作答等漂移场景的统一解法）；停在 Review → 直接进确认卡。
-        // **2026-10-07 归一到 applyScreenSync**：此前这里是旧内联逻辑，review 分支
-        // 只切确认卡不落 summary → 刷新后摘要丢失、四题全显「未作答」（后端已解析
-        // 回传，前端没收货）；归一后 Review 摘要经同一条入口落 confirmSummary。
-        if (v.available && v.screen && interactionEpoch.current === epochAtFetch) {
-          applyScreenSync(v);
-        }
-        setReady(true);
+        if (alive && generation === requestGeneration.current) acceptQuestion(v, epochAtFetch);
       })
       .catch(() => {
-        if (alive) setReady(false);
+        if (alive && generation === requestGeneration.current) {
+          handleQuestionReadFailure();
+        }
       });
     return () => {
       alive = false;
     };
-  }, [session.id, status, reloadTick, applyScreenSync]);
+  }, [session.id, status, reloadTick, acceptQuestion, handleQuestionReadFailure]);
 
   /** 动作后重拉 GET 并应用屏读同步（2026-10-10「每次操作后都读一次屏」）：freeText
    *  提交/清空、advance 翻页、freeText 中止四条路径共用——noteText/题号随新屏回来，
    *  卡面与输入框跟随终端真值。epoch 防旧回执覆盖新交互（评审 I4 同源）。 */
   const repullAndSync = useCallback(
     (epoch: number) => {
+      const generation = ++requestGeneration.current;
       void fetchSessionQuestion(session.id)
         .then((v2) => {
-          if (interactionEpoch.current !== epoch) return;
-          setInfo(v2);
-          applyScreenSync(v2);
+          if (generation !== requestGeneration.current || interactionEpoch.current !== epoch)
+            return;
+          acceptQuestion(v2, epoch);
         })
-        .catch(() => {});
+        .catch(() => {
+          if (generation === requestGeneration.current && interactionEpoch.current === epoch) {
+            handleQuestionReadFailure();
+          }
+        });
     },
-    [session.id, applyScreenSync]
+    [session.id, acceptQuestion, handleQuestionReadFailure]
   );
+
+  /**
+   * 【1B fix3 · 任务 3】整卷**确证零写**后的带代际只读复查。
+   *
+   * 为什么需要：本次 POST 在途时发出的 GET 可能看到的正是本次认领的
+   * `submissionPending`；之后宿主确认本次整次零写、自己的 hold 已结算，卡片却仍被
+   * 旧 pending 锁住。这里只做**一次只读复查**，并施加三重护栏：
+   * - `requestGeneration` 代际：晚到的旧 GET 不得覆盖本次复查结果；
+   * - 会话 / 问卷锚身份：切锚或换会话的响应一律丢弃；
+   * - **不自动发送**：复查只更新卡面可见的宿主阻断状态，重试仍须用户显式点击。
+   */
+  // 【1B fix4 · 任务 3】**复查未决**标记：复查在途/失败期间不得回退到旧的干净快照
+  // 而放行；只有复查落地（成功且同锚）才解除。
+  const [hostRecheckPending, setHostRecheckPending] = useState(false);
+  // 说明：此回调只在事件处理器（提交回执）内同步调用，不参与渲染期记忆化；
+  // 用普通箭头函数避免 React Compiler 的 memoization 依赖争议。
+  const recheckAfterDefiniteUnsent = (
+    anchor: string,
+    onResult: (fresh: QuestionInfoView | null) => void,
+    /** 【1B fix6 · 任务 2】调用归属：在**递增代际之前**判断这张卡是否仍是活跃卡。 */
+    isActiveCard?: () => boolean
+  ) => {
+    // 旧卡的迟到回执不得抢占新卡的 GET 代际（否则 B 的在途 GET 会被判失效）。
+    if (isActiveCard && !isActiveCard()) {
+      onResult(null);
+      return;
+    }
+    const generation = ++requestGeneration.current;
+    setHostRecheckPending(true);
+    void fetchSessionQuestion(session.id)
+      .then((v2) => {
+        if (generation !== requestGeneration.current) return; // 被更晚的请求取代
+        const sameSession = v2.available && v2.questions.length > 0;
+        const anchorNow = v2.questionnaireAnchor?.trim() ?? "";
+        if (
+          !sameSession ||
+          anchorNow !== anchor ||
+          v2.batchSupported !== true ||
+          v2.screenProbeAvailable !== true
+        ) {
+          // 【1B fix6 · 任务 3】身份/可写性任一不成立：**不能只合并宿主字段**而保留
+          // 旧的可写状态。保留未决标记（不放行），并把不可写如实落到卡上。
+          if (sameSession && anchorNow === anchor) {
+            setInfo((prev) =>
+              prev
+                ? {
+                    ...prev,
+                    ...pickHostFacts(v2),
+                    screenProbeAvailable: v2.screenProbeAvailable,
+                    batchSupported: v2.batchSupported,
+                  }
+                : v2
+            );
+          }
+          onResult(null);
+          return;
+        }
+        // **统一宿主状态**：复查结果与普通 GET 走同一份来源（含完整可写状态），
+        // 后续同锚 GET 可继续更新它；先发晚到的旧响应被代际挡在门外。
+        setInfo((prev) =>
+          prev
+            ? {
+                ...prev,
+                ...pickHostFacts(v2),
+                screenProbeAvailable: v2.screenProbeAvailable,
+                batchSupported: v2.batchSupported,
+                questionnaireAnchor: v2.questionnaireAnchor,
+              }
+            : v2
+        );
+        setHostRecheckPending(false);
+        onResult(v2);
+      })
+      .catch(() => {
+        // 复查失败：**保持未决**（`hostRecheckPending` 维持 true，不放行），
+        // 也不清既有阻断——按钮/文案共用 `retryEligible`，故不会误报可重试。
+        onResult(null);
+      });
+  };
 
   const handleAnswer = useCallback(
     async (
@@ -526,6 +1415,8 @@ export default function QuestionCard({ session, fontScale = 1 }: QuestionCardPro
     ) => {
       if (busy || sent) return;
       setBusy(true);
+      const pairingEpochAtStart = currentPairingEpoch();
+      const stalePairing = () => !isPairingEpochCurrent(pairingEpochAtStart);
       const epoch = interactionEpoch.current; // 本动作纪元（中止重拉的新旧判定）
       setError(null);
       setAbortedStage(null);
@@ -541,6 +1432,7 @@ export default function QuestionCard({ session, fontScale = 1 }: QuestionCardPro
               : "submit-row"
       );
       try {
+        if (stalePairing()) return;
         const res = await sessionQuestionAnswer(
           session.id,
           action,
@@ -548,8 +1440,13 @@ export default function QuestionCard({ session, fontScale = 1 }: QuestionCardPro
           text,
           questionIndex,
           direction,
-          overwrite
+          overwrite,
+          {
+            expectedHostId: hostId,
+            agentType: session.agentType ?? session.tool_id ?? info?.toolId ?? info?.tool_id ?? "",
+          }
         );
+        if (stalePairing()) return;
         if ((res as { review?: boolean }).review === true) {
           // **动作后直达 Review**（select 末题推进 / toggle 末次勾完自动汇总）——
           // 直接切确认卡（终端真值），不等刷新
@@ -639,20 +1536,40 @@ export default function QuestionCard({ session, fontScale = 1 }: QuestionCardPro
                     ? 0
                     : mqIndex + 1;
               setMqIndex(dest);
+              // **按题留存未发送草稿**（C09，与 codex 题号分支同一纪律）：切题时把
+              // 离开题目的输入存表、恢复目标题自己的草稿——既不把旧题文字显示给新题
+              // （污染），也不把用户尚未提交的内容丢掉（旧实现无条件清空即此缺陷）。
+              const leaving =
+                info === null ? mqIndex : Math.min(mqIndex, info.questions.length - 1);
+              const draftLeaving = freeTextRef.current;
+              if (draftLeaving === "") delete codexDraftsRef.current[leaving];
+              else codexDraftsRef.current[leaving] = draftLeaving;
+              const restoredDraft = codexDraftsRef.current[dest] ?? "";
+              setFreeText(restoredDraft);
+              freeTextRef.current = restoredDraft;
               // 评审 I2：快照**归属校验**——heading 必须唯一对位到 dest，且勾选数
               // 与载荷选项数一致；校验不过 → 跳过应用（本地状态不被部分/异屏读损坏）
-              // **输入格快照驱动**（2026-10-07）：快照归属命中（含单选页 heading-only
-              // 形态）→ free_text 覆盖输入格；缺失 → 清空（不沿用上一题的本地残留）
-              setFreeText(res.screen?.freeText ?? "");
-              setMqFreeText((prev) => {
-                const n = { ...prev };
-                if (res.screen?.freeText) {
-                  n[dest] = res.screen.freeText;
-                } else {
-                  delete n[dest];
-                }
-                return n;
-              });
+              // **快照可信才动输入格**（C09）：无快照、或快照归属不到目标题时不擦
+              // 用户已键入的内容；只有「同题、明确给出空值」才清。屏读三态：
+              //   - freeText 有值 → 覆盖（终端真值）；
+              //   - freeText 明确为 null（字段在场）→ 该题终端无内容，清空；
+              //   - freeText 缺失（undefined）→ 读不到/异题，不清。
+              const destHeadingTrusted =
+                res.screen?.heading !== undefined &&
+                info !== null &&
+                findQuestionByHeading(info.questions, res.screen.heading) === dest;
+              if (destHeadingTrusted && res.screen && res.screen.freeText !== undefined) {
+                setFreeText(res.screen.freeText ?? "");
+                setMqFreeText((prev) => {
+                  const n = { ...prev };
+                  if (res.screen?.freeText) {
+                    n[dest] = res.screen.freeText;
+                  } else {
+                    delete n[dest];
+                  }
+                  return n;
+                });
+              }
               const snapCheckedLen = (res.screen?.checked ?? []).length;
               const headingOnly = res.screen?.heading != null && snapCheckedLen === 0;
               // **unanswered 随回执更新**（评审 F6）：快照带未答计数（codex 面板
@@ -766,6 +1683,8 @@ export default function QuestionCard({ session, fontScale = 1 }: QuestionCardPro
                 delete n[questionIndex];
                 return n;
               });
+              // 确证提交成功 → 该题草稿作废（C09：只有确证才清）
+              delete codexDraftsRef.current[questionIndex];
               setFreeText("");
               setEditingFreeText(false);
               setFtUnverified(false);
@@ -778,6 +1697,7 @@ export default function QuestionCard({ session, fontScale = 1 }: QuestionCardPro
                 delete n[questionIndex];
                 return n;
               });
+              delete codexDraftsRef.current[questionIndex];
               setFreeText("");
               setEditingFreeText(false);
               setFtUnverified(false);
@@ -796,6 +1716,7 @@ export default function QuestionCard({ session, fontScale = 1 }: QuestionCardPro
                 delete n[questionIndex];
                 return n;
               });
+              delete codexDraftsRef.current[questionIndex];
               setFreeText("");
               setEditingFreeText(false);
               setFtUnverified(false);
@@ -803,6 +1724,8 @@ export default function QuestionCard({ session, fontScale = 1 }: QuestionCardPro
               setMqIndex(questionIndex + 1);
             } else if (res.text !== null && res.text !== undefined) {
               setMqFreeText((prev) => ({ ...prev, [questionIndex]: res.text as string }));
+              // 已写入终端 note（再次编辑走覆盖写入）→ 本机草稿使命结束
+              delete codexDraftsRef.current[questionIndex];
               setFreeText("");
               setEditingFreeText(false);
               setFtUnverified(false);
@@ -830,6 +1753,10 @@ export default function QuestionCard({ session, fontScale = 1 }: QuestionCardPro
             const wasClear = action === "freeText" && overwrite === true && (text ?? "") === "";
             if (wasClear) {
               setFreeText("");
+              // 确证清空成功 → 当前题草稿作废（C09）；非 codex 时表恒空，无副作用
+              if (lastScreenIdxRef.current !== null) {
+                delete codexDraftsRef.current[lastScreenIdxRef.current];
+              }
               repullAndSync(epoch);
             } else {
               // select（单题）/ submit / 覆盖写入：终态
@@ -837,18 +1764,17 @@ export default function QuestionCard({ session, fontScale = 1 }: QuestionCardPro
               // 阶段机动作带回 verified（三态）；单键动作无该字段 → 保持 null
               setVerified(typeof res.verified === "boolean" ? res.verified : null);
               // 自由作答成功后清空输入框（已投递；留着会让用户以为没发出去）
-              if (action === "freeText") setFreeText("");
+              if (action === "freeText") {
+                setFreeText("");
+                if (lastScreenIdxRef.current !== null) {
+                  delete codexDraftsRef.current[lastScreenIdxRef.current];
+                }
+              }
               // **动作后重拉 GET**（2026-10-10 用户指令：「页面上有过操作的按键
               // 之后都做一次读屏」）——freeText 提交后 notes 行/摘要态变化，重拉
               // 把终端 noteText 顶到卡面（abort 路径既有同款重拉，评审 I6）
               if (action === "freeText") {
-                void fetchSessionQuestion(session.id)
-                  .then((v2) => {
-                    if (interactionEpoch.current !== epoch) return;
-                    setInfo(v2);
-                    applyScreenSync(v2);
-                  })
-                  .catch(() => {});
+                repullAndSync(epoch);
               }
             }
           }
@@ -864,7 +1790,14 @@ export default function QuestionCard({ session, fontScale = 1 }: QuestionCardPro
             typeof res.error === "string" &&
             (res.error.includes("备注文本") || res.error.includes("备注态意外关闭"));
           if (!silentReconcile) {
-            setError(formatInvokeError(res.error, i18n.t));
+            // **畸形失败回执兜底**（T14 复审 Minor 11）：`status:"failed"` 却缺
+            // `error` 字段时不能把 `undefined` 直接渲染进卡面；给本地化通用失败文案。
+            // 正常回执仍走 `formatInvokeError`（既有码→文案单点）。
+            setError(
+              typeof res.error === "string" && res.error.trim() !== ""
+                ? formatInvokeError(res.error, i18n.t)
+                : i18n.t("mobile.question.answerFailedGeneric")
+            );
           }
           if (res.aborted === true && res.stage) {
             if (!silentReconcile) {
@@ -897,13 +1830,120 @@ export default function QuestionCard({ session, fontScale = 1 }: QuestionCardPro
         setInProgress(null);
       }
     },
-    [busy, sent, session.id, info, mqIndex, applyScreenSync, repullAndSync]
+    [
+      busy,
+      sent,
+      session.id,
+      session.agentType,
+      session.tool_id,
+      hostId,
+      info,
+      mqIndex,
+      repullAndSync,
+    ]
   );
 
   // 加载中 / 拉取失败 / info 未落地 / 不可用：不渲染（卡自隐）
+  // C12：向工作区报告「当前是否有可作答题」——外层据此显示「等待回答」入口与
+  // 限高 Sheet 开关；无快照/无题时不显示入口（不凭外观伪造待办）。
+  const questionAvailable =
+    ready && confirmedAvailability?.sessionId === session.id && confirmedAvailability.available;
+  useEffect(() => {
+    onAvailabilityChange?.(questionAvailable);
+  }, [onAvailabilityChange, questionAvailable]);
+
   if (!ready || info === null || !info.available) return null;
   const questions = info.questions;
   if (questions.length === 0) return null;
+
+  const tool = session.agentType ?? session.tool_id ?? info.toolId ?? info.tool_id;
+  const batchTool = tool === "opencode" || tool === "claude" || tool === "kimi";
+  const multiQuestion = questions.length > 1;
+  // B4 终审：这三家**多题**整卷草稿只有在服务端给出可靠 anchor 时可用；无 anchor
+  // 一律只读/终端作答，禁止回落逐题即时 POST（screenProbeAvailable=true 也不例外）。
+  const batchAnchor =
+    info.batchSupported === true &&
+    info.screenProbeAvailable === true &&
+    !!info.questionnaireAnchor?.trim();
+  const retainedBatch =
+    batchStale && info.batchSupported === true && !!info.questionnaireAnchor?.trim();
+  if (multiQuestion && batchTool && !batchAnchor && !retainedBatch) {
+    return (
+      <InteractiveCard
+        tone="question"
+        testId="question-card"
+        mode="readonly"
+        pulsing={false}
+        title={i18n.t("mobile.question.countWaiting", { count: questions.length })}
+      >
+        <ol className="mt-1.5 space-y-1">
+          {questions.map((q, i) => (
+            <li key={`question-batch-unavailable-${i}`} className="text-xs text-[var(--tx)]">
+              {q.header && (
+                <span className="mr-1 rounded bg-[var(--btnp)]/10 px-1 py-0.5 text-[10px] font-medium text-[var(--tx)]">
+                  {q.header}
+                </span>
+              )}
+              {q.question}
+            </li>
+          ))}
+        </ol>
+        <QuestionStatus tone="history" testId="question-readonly-hint" className="mt-1.5">
+          {i18n.t("mobile.question.answerInTerminal")}
+        </QuestionStatus>
+        {tool === "claude" && (
+          <div className="mt-1 flex items-center gap-2 text-xs">
+            <span>
+              {i18n.t(
+                info.screenProbeAvailable === false
+                  ? "mobile.question.batchClearGateUnavailable"
+                  : "mobile.question.batchGenerationUnproven"
+              )}
+            </span>
+            <button type="button" className="ui-button" onClick={() => setReloadTick((t) => t + 1)}>
+              {i18n.t("common.retry")}
+            </button>
+          </div>
+        )}
+      </InteractiveCard>
+    );
+  }
+  if (multiQuestion && (batchAnchor || retainedBatch) && info.answerable !== false && batchTool) {
+    return (
+      <BatchQuestionCard
+        expectedHostId={hostId}
+        key={`${session.id}:${info.questionnaireAnchor ?? questionFingerprint(info)}`}
+        info={info}
+        tool={tool}
+        sessionId={session.id}
+        fontScale={fontScale}
+        stale={batchStale}
+        hostRecheckPending={hostRecheckPending}
+        onRecheckAfterDefiniteUnsent={recheckAfterDefiniteUnsent}
+      />
+    );
+  }
+  // 单题 + 屏读不可用：维持既有只读批量卡（禁止无核验逐题即时 POST）。
+  if (
+    !multiQuestion &&
+    batchTool &&
+    info.screenProbeAvailable === false &&
+    info.answerable !== false
+  ) {
+    return (
+      <BatchQuestionCard
+        expectedHostId={hostId}
+        key={`${session.id}:${info.questionnaireAnchor ?? questionFingerprint(info)}`}
+        info={info}
+        tool={tool}
+        sessionId={session.id}
+        fontScale={fontScale}
+        stale={batchStale}
+        hostRecheckPending={hostRecheckPending}
+        onRecheckAfterDefiniteUnsent={recheckAfterDefiniteUnsent}
+      />
+    );
+  }
 
   // T3：该工具的问答键序未实测（answerable 明确 false，如 codex——实机 0 样本，
   // 键位仅源码级）→ 只读卡 + 引导终端作答（「未验不出键」；渲染选项供阅读，
@@ -945,9 +1985,9 @@ export default function QuestionCard({ session, fontScale = 1 }: QuestionCardPro
             ))}
           </ol>
         </div>
-        <p data-testid="question-tool-readonly-hint" className="mt-1.5 text-xs text-[var(--tx)]">
+        <QuestionStatus tone="history" testId="question-tool-readonly-hint" className="mt-1.5">
           {i18n.t("mobile.question.toolReadonlyHint")}
-        </p>
+        </QuestionStatus>
       </InteractiveCard>
     );
   }
@@ -1120,9 +2160,9 @@ export default function QuestionCard({ session, fontScale = 1 }: QuestionCardPro
               </li>
             ))}
           </ol>
-          <p data-testid="question-readonly-hint" className="mt-1.5 text-xs text-[var(--tx)]">
+          <QuestionStatus tone="history" testId="question-readonly-hint" className="mt-1.5">
             {i18n.t("mobile.question.answerInTerminal")}
-          </p>
+          </QuestionStatus>
         </InteractiveCard>
       );
     }
@@ -1131,35 +2171,75 @@ export default function QuestionCard({ session, fontScale = 1 }: QuestionCardPro
 
     const multiFooter = (
       <>
+        {busy && inProgress !== null && (
+          <QuestionStatus
+            tone="waiting"
+            testId="question-progress"
+            dataAttributes={{ stage: inProgress }}
+            className="mt-1.5 font-medium"
+          >
+            {questionStageProgress(inProgress)}
+          </QuestionStatus>
+        )}
         {error !== null && (
-          <p data-testid="question-error" className="mt-1 text-xs text-rose-600 dark:text-rose-400">
+          <QuestionStatus tone="error" testId="question-error">
             {error}
-          </p>
+          </QuestionStatus>
         )}
         {abortedStage !== null && (
-          <p
-            data-testid="question-aborted"
-            className="mt-1 text-xs text-amber-700 dark:text-amber-400"
-          >
+          <QuestionStatus tone="warning" testId="question-aborted">
             {i18n.t("mobile.question.stuckAtStage", {
               stage:
                 abortedStage in QUESTION_STAGE_LABEL_KEYS
                   ? questionStageLabel(abortedStage)
                   : abortedStage,
             })}
-          </p>
+          </QuestionStatus>
         )}
         {sent && (
-          <p
-            data-testid="question-sent"
-            className="mt-1.5 text-xs font-medium text-emerald-600 dark:text-emerald-400"
-          >
+          <QuestionStatus tone="success" testId="question-sent">
             {i18n.t("mobile.question.keySent")}
-          </p>
+          </QuestionStatus>
         )}
       </>
     );
     if (mqIndex >= questions.length) {
+      const confirmFooter = (
+        <>
+          {multiFooter}
+          {!sent && (
+            <div className="mt-2 space-y-1.5">
+              <button
+                type="button"
+                data-testid="question-confirm-submit"
+                disabled={busy}
+                onClick={() => handleAnswer("submit")}
+                className="w-full rounded-full bg-[var(--btnp)] px-3 py-1.5 text-xs font-medium text-[var(--btnpt)] hover:bg-[var(--btnp)] disabled:opacity-40"
+              >
+                {i18n.t("mobile.question.submitAnswers")}
+              </button>
+              <button
+                type="button"
+                data-testid="question-confirm-back"
+                disabled={busy}
+                onClick={() => handleAnswer("advance", undefined, undefined, undefined, "prev")}
+                className="w-full rounded-full bg-[var(--btnp)]/10 px-3 py-1.5 text-xs text-[var(--tx)] hover:bg-[var(--btnp)]/20 disabled:opacity-40"
+              >
+                {i18n.t("mobile.question.backToPrev")}
+              </button>
+              <button
+                type="button"
+                data-testid="question-confirm-cancel"
+                disabled={busy}
+                onClick={() => handleAnswer("cancel")}
+                className="w-full rounded-full bg-[var(--cb)] px-3 py-1.5 text-xs text-[var(--mut)] hover:bg-[var(--cb)] disabled:opacity-40"
+              >
+                {i18n.t("mobile.question.cancelInterrupt")}
+              </button>
+            </div>
+          )}
+        </>
+      );
       return (
         <InteractiveCard
           tone="question"
@@ -1167,8 +2247,14 @@ export default function QuestionCard({ session, fontScale = 1 }: QuestionCardPro
           mode="multi-confirm"
           pulsing={false}
           title={i18n.t("mobile.question.countConfirm", { count: questions.length })}
-          footer={multiFooter}
+          footer={confirmFooter}
         >
+          <QuestionProgress
+            current={questions.length}
+            total={questions.length}
+            testId="question-step-progress"
+            className="mt-1"
+          />
           <p data-testid="question-confirm-hint" className="mt-1 text-xs text-[var(--tx)]">
             {i18n.t("mobile.question.confirmHint")}
           </p>
@@ -1225,37 +2311,6 @@ export default function QuestionCard({ session, fontScale = 1 }: QuestionCardPro
               {i18n.t("mobile.question.reviewAuthoritative")}
             </p>
           </div>
-          {!sent && (
-            <div className="mt-2 space-y-1.5">
-              <button
-                type="button"
-                data-testid="question-confirm-submit"
-                disabled={busy}
-                onClick={() => handleAnswer("submit")}
-                className="w-full rounded-full bg-[var(--btnp)] px-3 py-1.5 text-xs font-medium text-[var(--btnpt)] hover:bg-[var(--btnp)] disabled:opacity-40"
-              >
-                {i18n.t("mobile.question.submitAnswers")}
-              </button>
-              <button
-                type="button"
-                data-testid="question-confirm-back"
-                disabled={busy}
-                onClick={() => handleAnswer("advance", undefined, undefined, undefined, "prev")}
-                className="w-full rounded-full bg-[var(--btnp)]/10 px-3 py-1.5 text-xs text-[var(--tx)] hover:bg-[var(--btnp)]/20 disabled:opacity-40"
-              >
-                {i18n.t("mobile.question.backToPrev")}
-              </button>
-              <button
-                type="button"
-                data-testid="question-confirm-cancel"
-                disabled={busy}
-                onClick={() => handleAnswer("cancel")}
-                className="w-full rounded-full bg-[var(--cb)] px-3 py-1.5 text-xs text-[var(--mut)] hover:bg-[var(--cb)] disabled:opacity-40"
-              >
-                {i18n.t("mobile.question.cancelInterrupt")}
-              </button>
-            </div>
-          )}
         </InteractiveCard>
       );
     }
@@ -1266,6 +2321,41 @@ export default function QuestionCard({ session, fontScale = 1 }: QuestionCardPro
     // toggle 双 enter 语义编排定案）；kimi/codex 多选形态未取证，两旗皆缺 → 不渲染。
     const multiFreeTextEnabled =
       info.freeText === true && (info.navBoth === true || info.multiFreeText === true);
+    // T14：题目导航进统一底部位。终端只能按宿主契约顺序 advance——**不提供直接
+    // 跳题按钮**（mode 默认 host）；advance 能力位缺失时保留终端引导、不假装能发。
+    const multiCurrentFooter = (
+      <>
+        {multiFooter}
+        {!sent && info.advance === true && (
+          <QuestionNavigation
+            current={mqIndex}
+            total={questions.length}
+            showPrev={mqIndex > 0}
+            onPrev={
+              mqIndex > 0
+                ? () => handleAnswer("advance", undefined, undefined, undefined, "prev")
+                : undefined
+            }
+            onNext={() => handleAnswer("advance", undefined, undefined, undefined, "next")}
+            disabled={busy}
+            prevLabel={i18n.t("mobile.question.prev")}
+            nextLabel={i18n.t("mobile.question.next")}
+            nextSuffix={
+              mqIndex < questions.length - 1 ? "" : i18n.t("mobile.question.nextConfirmSuffix")
+            }
+            prevTestId="question-nav-prev"
+            nextTestId="question-multi-advance"
+          />
+        )}
+        {!sent && info.advance !== true && (
+          <QuestionStatus tone="muted" testId="question-multi-advance-unavailable" className="mt-2">
+            {q.multiSelect
+              ? i18n.t("mobile.question.advanceUnavailableMulti")
+              : i18n.t("mobile.question.advanceUnavailable")}
+          </QuestionStatus>
+        )}
+      </>
+    );
     return (
       <InteractiveCard
         tone="question"
@@ -1273,8 +2363,14 @@ export default function QuestionCard({ session, fontScale = 1 }: QuestionCardPro
         mode="multi"
         pulsing={false}
         title={i18n.t("mobile.question.countAt", { count: questions.length, index: mqIndex + 1 })}
-        footer={multiFooter}
+        footer={multiCurrentFooter}
       >
+        <QuestionProgress
+          current={mqIndex + 1}
+          total={questions.length}
+          testId="question-step-progress"
+          className="mt-1"
+        />
         {/* T04（spec §3.3）：题干文字跟随字号档位（与异步题卡同口径） */}
         <div data-font-scale={fontScale}>
           <p data-testid="question-multi-current" className="mt-1 text-xs text-[var(--tx)]">
@@ -1314,83 +2410,26 @@ export default function QuestionCard({ session, fontScale = 1 }: QuestionCardPro
             const selectedHere = !q.multiSelect && mqSelected[mqIndex] === i;
             const activeHere = checkedHere || selectedHere;
             return (
-              <button
+              <QuestionChoiceRow
                 key={`mq-${mqIndex}-${i}`}
-                type="button"
-                data-testid={`question-multi-option-${i}`}
-                data-checked={activeHere ? "true" : undefined}
+                index={i}
+                label={o.label}
+                description={o.description}
+                checked={activeHere}
+                multiSelect={q.multiSelect}
+                marker={q.multiSelect ? "checkbox" : "radio"}
                 disabled={busy || sent}
+                testId={`question-multi-option-${i}`}
                 onClick={() =>
                   handleAnswer(q.multiSelect ? "toggle" : "select", i, undefined, mqIndex)
                 }
-                className={`w-full rounded-lg px-2 py-1.5 text-left text-xs hover:bg-[var(--btnp)]/20 disabled:opacity-40 dark:hover:bg-[var(--btnp)] ${
-                  activeHere
-                    ? "bg-[var(--btnp)]/25 text-[var(--tx)]"
-                    : "bg-[var(--btnp)]/10 text-[var(--tx)]"
-                }`}
-              >
-                <span className="mr-1.5 rounded bg-[var(--btnp)] px-1 py-0.5 font-mono text-[10px] font-semibold text-[var(--btnpt)]">
-                  {i + 1}
-                </span>
-                {q.multiSelect && (
-                  <span className="mr-1 font-mono text-[10px]">{checkedHere ? "[✓]" : "[ ]"}</span>
-                )}
-                {o.label}
-                {!q.multiSelect && selectedHere && (
-                  <span className="ml-1 font-mono text-[10px] text-emerald-600 dark:text-emerald-400">
-                    ✓
-                  </span>
-                )}
-                {o.description !== "" && (
-                  <span className="ml-1 text-[10px] text-[var(--mut)]">{o.description}</span>
-                )}
-              </button>
+              />
             );
           })}
         </div>
-        {/* **◀/→ 切题导航**（2026-10-02 ←/→ 双向；2026-10-05 opencode 接入）：
-            prev/next 都发方向语义——claude=←/→ 方向键；opencode=tab 前向循环
-            （next=tab×1；prev=tab×(总页数-1) 前向循环等效回退，全部已验证键）。
-            第 1 题隐藏上一题、确认页隐藏下一题。`advance` 旗标未下发的工具
-            （kimi/codex 切页键未验）不渲染按钮、改渲染终端引导——不假装能发。 */}
-        {!sent && info.advance === true && (
-          <div className="mt-2 flex gap-1.5">
-            {mqIndex > 0 && (
-              <button
-                type="button"
-                data-testid="question-nav-prev"
-                disabled={busy}
-                onClick={() => handleAnswer("advance", undefined, undefined, undefined, "prev")}
-                className="flex-1 rounded-full bg-[var(--btnp)]/10 px-3 py-1.5 text-xs text-[var(--tx)] hover:bg-[var(--btnp)]/20 disabled:opacity-40"
-              >
-                {i18n.t("mobile.question.prev")}
-              </button>
-            )}
-            <button
-              type="button"
-              data-testid="question-multi-advance"
-              disabled={busy}
-              onClick={() => handleAnswer("advance", undefined, undefined, undefined, "next")}
-              className="flex-1 rounded-full bg-[var(--btnp)] px-3 py-1.5 text-xs font-medium text-[var(--btnpt)] hover:bg-[var(--btnp)] disabled:opacity-40"
-            >
-              {i18n.t("mobile.question.next")}
-              {mqIndex < questions.length - 1 ? "" : i18n.t("mobile.question.nextConfirmSuffix")}
-            </button>
-          </div>
-        )}
         {/* **多选自由作答**（2026-10-02）：内联编辑编排——打字 → 屏读核验勾选保持 →
             零后续键（回车会取消勾选）。发送后卡面记录文本，切题时终端自然保存。 */}
         {multiFreeTextEnabled && !sent && renderMultiFreeText(mqIndex)}
-        {!sent && info.advance !== true && (
-          <p
-            data-testid="question-multi-advance-unavailable"
-            className="mt-2 text-xs text-[var(--mut)]"
-          >
-            {q.multiSelect
-              ? i18n.t("mobile.question.advanceUnavailableMulti")
-              : i18n.t("mobile.question.advanceUnavailable")}
-          </p>
-        )}
       </InteractiveCard>
     );
   }
@@ -1415,6 +2454,79 @@ export default function QuestionCard({ session, fontScale = 1 }: QuestionCardPro
     info.freeText === true &&
     q.multiSelect &&
     (info.navBoth === true || info.multiFreeText === true);
+  // T14：进行中 / 失败 / 中止 / 已发送与确认动作统一放进底部位——反馈不再散落在
+  // 题干与选项之间；自由输入仍紧随选项（spec §8.5）。
+  const singleFooter = (
+    <>
+      {busy && inProgress !== null && (
+        <QuestionStatus
+          tone="waiting"
+          testId="question-progress"
+          dataAttributes={{ stage: inProgress }}
+          className="mt-1.5 font-medium"
+        >
+          <span className="mr-1 inline-block h-1.5 w-1.5 animate-pulse rounded-full bg-[var(--btnp)] align-middle" />
+          {questionStageProgress(inProgress)}
+        </QuestionStatus>
+      )}
+      {error !== null && (
+        <QuestionStatus tone="error" testId="question-error">
+          {/* 中止（阶段机）时把「卡在哪一段」放在原因之前——用户第一眼要知道停在哪 */}
+          {abortedStage !== null && (
+            <span data-testid="question-aborted-stage" className="font-medium">
+              {i18n.t("mobile.question.abortedAt", { stage: questionStageLabel(abortedStage) })}
+            </span>
+          )}
+          {error}
+        </QuestionStatus>
+      )}
+      {abortedStage !== null && (
+        <QuestionStatus tone="warning" testId="question-aborted-hint">
+          {i18n.t("mobile.question.abortedHint")}
+        </QuestionStatus>
+      )}
+      {sent && (
+        <>
+          <QuestionStatus tone="success" testId="question-sent" className="font-medium">
+            {/* 阶段机动作走完整条闭环 → 追加「已走完提交闭环」；单键动作与走完整条的
+                都保留「已发送按键」这句主文案（既有用例与用户习惯都认它）。 */}
+            {i18n.t("mobile.question.keySent")}
+            {verified !== null && i18n.t("mobile.question.closureDone")}
+          </QuestionStatus>
+          {/* **终态回执核验**的三态（丁T5）：true 不额外提示；false/未核验要如实说 */}
+          {verified === false && (
+            <QuestionStatus tone="warning" testId="question-verified-unseen">
+              {i18n.t("mobile.question.verifiedUnseen")}
+            </QuestionStatus>
+          )}
+        </>
+      )}
+      {!sent && (
+        <div className="mt-2 space-y-1.5">
+          {q.multiSelect && (
+            <button
+              type="button"
+              data-testid="question-submit"
+              disabled={busy || checked.size === 0}
+              onClick={() => handleAnswer("submit")}
+              className="w-full rounded-full bg-[var(--btnp)] px-3 py-1.5 text-sm font-medium text-[var(--btnpt)] disabled:opacity-40"
+            >
+              {i18n.t("mobile.question.submitChecked")}
+            </button>
+          )}
+          <button
+            type="button"
+            data-testid="question-cancel"
+            disabled={busy}
+            onClick={() => handleAnswer("cancel")}
+            className="w-full rounded-full bg-[var(--cb)] px-3 py-1.5 text-sm text-[var(--mut)] disabled:opacity-40"
+          >
+            {i18n.t("mobile.question.cancelInterrupt")}
+          </button>
+        </div>
+      )}
+    </>
+  );
 
   return (
     <InteractiveCard
@@ -1432,63 +2544,15 @@ export default function QuestionCard({ session, fontScale = 1 }: QuestionCardPro
           </span>
         ) : null
       }
+      footer={singleFooter}
     >
+      {/* T14：单题（1/1）不渲染无信息量的进度条（复审 Minor 8）。 */}
       {/* T04（spec §3.3）：题干文字跟随字号档位（与异步题卡同口径） */}
       <div data-font-scale={fontScale}>
         <p data-testid="question-text" className="mt-1 text-sm text-[var(--tx)]">
           {q.question}
         </p>
       </div>
-      {/* **进行中态**（丁T5 §2.3）——替代「已发送按键」：提交/自由作答的整条闭环是
-          一次同步请求，期间显示「正在做什么」（段名文案），请求返回后本块消失。 */}
-      {busy && inProgress !== null && (
-        <p
-          data-testid="question-progress"
-          data-stage={inProgress}
-          className="mt-1.5 text-xs font-medium text-[var(--tx)]"
-        >
-          <span className="mr-1 inline-block h-1.5 w-1.5 animate-pulse rounded-full bg-[var(--btnp)] align-middle" />
-          {questionStageProgress(inProgress)}
-        </p>
-      )}
-      {error !== null && (
-        <p data-testid="question-error" className="mt-1 text-xs text-rose-600 dark:text-rose-400">
-          {/* 中止（阶段机）时把「卡在哪一段」放在原因之前——用户第一眼要知道停在哪 */}
-          {abortedStage !== null && (
-            <span data-testid="question-aborted-stage" className="font-medium">
-              {i18n.t("mobile.question.abortedAt", { stage: questionStageLabel(abortedStage) })}
-            </span>
-          )}
-          {error}
-        </p>
-      )}
-      {abortedStage !== null && (
-        <p
-          data-testid="question-aborted-hint"
-          className="mt-1 text-xs text-amber-700 dark:text-amber-400"
-        >
-          {i18n.t("mobile.question.abortedHint")}
-        </p>
-      )}
-      {sent && (
-        <div className="mt-1.5 text-xs font-medium text-emerald-600 dark:text-emerald-400">
-          <p data-testid="question-sent">
-            {/* 阶段机动作走完整条闭环 → 追加「已走完提交闭环」；单键动作与走完整条的
-                都保留「已发送按键」这句主文案（既有用例与用户习惯都认它）。 */}
-            {i18n.t("mobile.question.keySent")}
-            {verified !== null && i18n.t("mobile.question.closureDone")}
-          </p>
-          {/* **终态回执核验**的三态（丁T5）：true 不额外提示；false/未核验要如实说 */}
-          {verified === false && (
-            <p
-              data-testid="question-verified-unseen"
-              className="mt-1 text-amber-700 dark:text-amber-400"
-            >
-              {i18n.t("mobile.question.verifiedUnseen")}
-            </p>
-          )}
-        </div>
-      )}
       {!sent && (
         <>
           {/* T04（spec §3.3）：选项文字跟随字号档位；按钮 padding 保持 px 不缩放点击面积 */}
@@ -1501,32 +2565,13 @@ export default function QuestionCard({ session, fontScale = 1 }: QuestionCardPro
                 description={o.description}
                 checked={q.multiSelect && checked.has(i)}
                 multiSelect={q.multiSelect}
+                marker={q.multiSelect ? "checkbox" : "radio"}
                 disabled={busy}
                 testId={`question-option-${i}`}
                 onClick={() => handleAnswer(q.multiSelect ? "toggle" : "select", i)}
               />
             ))}
           </div>
-          {q.multiSelect && (
-            <button
-              type="button"
-              data-testid="question-submit"
-              disabled={busy || checked.size === 0}
-              onClick={() => handleAnswer("submit")}
-              className="mt-2 w-full rounded-full bg-[var(--btnp)] px-3 py-1.5 text-sm font-medium text-[var(--btnpt)] disabled:opacity-40"
-            >
-              {i18n.t("mobile.question.submitChecked")}
-            </button>
-          )}
-          <button
-            type="button"
-            data-testid="question-cancel"
-            disabled={busy}
-            onClick={() => handleAnswer("cancel")}
-            className="mt-1.5 w-full rounded-full bg-[var(--cb)] px-3 py-1.5 text-sm text-[var(--mut)] disabled:opacity-40"
-          >
-            {i18n.t("mobile.question.cancelInterrupt")}
-          </button>
           {/* ===== 丁T5 §2.4：卡内自由作答输入框（入口 1；仅单题卡，本分支恒单题）===== */}
           {info.screen?.noteText != null && info.screen.noteText !== "" && (
             // **终端 notes 行屏读回显**（2026-10-10 用户指令：note 位置但凡有输入，
@@ -1623,14 +2668,14 @@ export default function QuestionCard({ session, fontScale = 1 }: QuestionCardPro
           ) : multiFreeTextEnabled ? (
             renderMultiFreeText(0)
           ) : (
-            <p data-testid="question-freeform-hint" className="mt-1.5 text-xs text-[var(--mut)]">
+            <QuestionStatus tone="muted" testId="question-freeform-hint" className="mt-1.5">
               {/* 降级文案**说清是哪种限制**（两种成因用户动作相同——都去终端——但原因
                   不同，写清楚能少一次困惑）：① 多选题 → 「多选卡」限制（复评 F6-3，
                   题目形态维度）；② 工具未定案 → 「该工具尚未实测」（§2.8，工具维度）。 */}
               {q.multiSelect
                 ? i18n.t("mobile.question.freeformUnavailableMulti")
                 : i18n.t("mobile.question.freeformUnavailableTool")}
-            </p>
+            </QuestionStatus>
           )}
         </>
       )}

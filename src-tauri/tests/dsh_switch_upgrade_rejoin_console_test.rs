@@ -339,6 +339,7 @@ fn one_dsh_session(instance: &str) -> app::session::SessionsResponse {
     use app::session::{AgentType, ProcessForm, Session, SessionStatus};
     app::session::SessionsResponse {
         sessions: vec![Session {
+            turn_termination: multi_agents_manager_lib::session::TurnTermination::Unknown,
             id: "sess-upgrade".into(),
             agent_type: AgentType::Dsh,
             project_name: "upgrade-rejoin".into(),
@@ -393,6 +394,8 @@ fn remote_state_for(
     let authority_for_source = authority.to_owned();
     let epoch_for_source = epoch.to_owned();
     let state = Arc::new(RemoteState {
+        confirm_source: Box::new(|_, _, _| Err("测试未配置严格确认源".into())),
+
         board_snapshot_source: None,
         opencode_native: std::sync::Arc::new(
             multi_agents_manager_lib::services::opencode_native::NativeHub::new(
@@ -400,7 +403,20 @@ fn remote_state_for(
             ),
         ),
         session_source: Box::new(move || one_dsh_session(&instance_for_source)),
-        fresh_session_source: Box::new(move || one_dsh_session(&instance_for_fresh)),
+        fresh_session_snapshot: {
+            let source = move || one_dsh_session(&instance_for_fresh);
+            Box::new(
+                move |_| multi_agents_manager_lib::adapter::scan_bus::FreshSnapshot {
+                    data: source(),
+                    window_creations: Default::default(),
+                    version: 1,
+                    epoch: 1,
+                    degraded: false,
+                    scanned_at: std::time::Instant::now(),
+                    relay_observations: Vec::new(),
+                },
+            )
+        },
         pairing_counter: Box::new(Vec::new),
         board_hidden_ids: Box::new(Vec::new),
         board_hidden_hide: Arc::new(|_| panic!("不允许隐藏会话")),

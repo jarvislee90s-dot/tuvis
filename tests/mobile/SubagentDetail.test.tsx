@@ -157,7 +157,8 @@ describe("SubagentDetail（实时预览对话框）", () => {
       expect(screen.queryByTestId("subagent-load-more")).toBeNull();
     });
 
-    it("扩窗达到 1000 上限后，即使仍有更早记录也不显示入口", { timeout: 15_000 }, async () => {
+    // 千条 DOM 分批重绘，沿用下方同规模分页用例的并发运行预算。
+    it("扩窗达到 1000 上限后，即使仍有更早记录也不显示入口", { timeout: 60_000 }, async () => {
       const messages = Array.from({ length: 1001 }, (_, seq) =>
         msg({ seq, kind: "assistant", content: `执行记录 ${seq}` })
       );
@@ -251,7 +252,8 @@ describe("SubagentDetail（实时预览对话框）", () => {
     expect(screen.getByTestId("subagent-msg-2").textContent).toContain("调用 Bash");
     expect(screen.getByTestId("subagent-msg-2").textContent).not.toContain('"command"');
     fireEvent.click(screen.getByTestId("subagent-msg-2-toggle"));
-    expect(screen.getByTestId("subagent-msg-2").textContent).toContain('"command":"ls"');
+    // C14：合法 JSON 两空格缩进（原文只用于「复制原文」）
+    expect(screen.getByTestId("subagent-msg-2").textContent).toContain('"command": "ls"');
     expect(screen.getByTestId("subagent-msg-3").textContent).toContain("已完成");
   });
 
@@ -432,72 +434,77 @@ describe("SubagentDetail（实时预览对话框）", () => {
         const items = within(screen.getByTestId("subagent-messages")).getAllByRole("listitem");
         expect(items).toHaveLength(1001);
         for (let i = 0; i < TOTAL; i += 1) {
-          expect(screen.getByTestId(`subagent-msg-${i}`).textContent).toContain(`记录 ${i}`);
+          expect(items[i].dataset.testid).toBe(`subagent-msg-${i}`);
+          expect(items[i].textContent).toContain(`记录 ${i}`);
         }
         // 游标逐请求透传：首页不带 before，此后沿响应游标推进
         expect(requestedBefores()).toEqual([null, "801", "601", "401", "201", "1"]);
       }
     );
 
-    it("running 子代理轮询只刷尾窗：已加载的更早页不丢、滚出尾窗的条目被吸收", async () => {
-      vi.useFakeTimers();
-      installCursorBackend();
-      render(
-        <SubagentDetail
-          session={dshSession}
-          subagentId="big"
-          subagentName="Big Worker"
-          running={true}
-          openFile={() => {}}
-        />
-      );
-      // findBy* 不推进 fake timers：act 冲刷初始加载，再同步断言（套件头注释同款）
-      await act(async () => {});
-      expect(screen.getByTestId("subagent-msg-199")).toBeTruthy();
-      // 加载一页更早（601..800），此时渲染 400 条
-      await act(async () => {
-        fireEvent.click(screen.getByTestId("subagent-load-more"));
-      });
-      expect(screen.getByText("记录 601")).toBeTruthy();
-      expect(within(screen.getByTestId("subagent-messages")).getAllByRole("listitem")).toHaveLength(
-        400
-      );
-      // 模拟子代理继续输出：语料追加 100 条（绝对 1001..1100）——尾窗锚从 801
-      // 前移到 901，旧的 801..900 从尾窗滚出，必须被吸收而不是凭空消失
-      fetchMock = vi.fn(async (input: RequestInfo | URL) => {
-        const url = new URL(String(input), "http://localhost");
-        if (url.pathname.endsWith("/session-files")) {
-          return new Response(JSON.stringify({ files: [], truncated: false }), { status: 200 });
-        }
-        const limit = Number(url.searchParams.get("limit"));
-        const rawBefore = url.searchParams.get("before");
-        const total = TOTAL + 100;
-        const skip = rawBefore === null ? 0 : Number(rawBefore);
-        const end = skip === 0 ? total : Math.min(skip, total);
-        const start = Math.max(0, end - limit);
-        const page = Array.from({ length: end - start }, (_, i) =>
-          msg({ seq: i, kind: "assistant", content: `记录 ${start + i}` })
+    it(
+      "running 子代理轮询只刷尾窗：已加载的更早页不丢、滚出尾窗的条目被吸收",
+      { timeout: 60_000 },
+      async () => {
+        vi.useFakeTimers();
+        installCursorBackend();
+        render(
+          <SubagentDetail
+            session={dshSession}
+            subagentId="big"
+            subagentName="Big Worker"
+            running={true}
+            openFile={() => {}}
+          />
         );
-        const body: Record<string, unknown> = {
-          messages: page,
-          truncated: start > 0,
-          supported: true,
-        };
-        if (start > 0) body.olderBefore = start;
-        return new Response(JSON.stringify(body), { status: 200 });
-      });
-      vi.stubGlobal("fetch", fetchMock);
-      // 推进一个轮询拍（SUBAGENT_DETAIL_REFRESH_MS = 5s）→ 尾窗刷新 + 吸收
-      await act(async () => {
-        await vi.advanceTimersByTimeAsync(5_000);
-      });
-      // 视图仍完整：601..1100 全部在板（滚出段 801..900 被吸收进更早页）
-      expect(within(screen.getByTestId("subagent-messages")).getAllByRole("listitem")).toHaveLength(
-        500
-      );
-      expect(screen.queryByText("记录 601")).toBeTruthy();
-      expect(screen.queryByText("记录 900")).toBeTruthy();
-      expect(screen.getByTestId("subagent-load-more")).toBeTruthy();
-    });
+        // findBy* 不推进 fake timers：act 冲刷初始加载，再同步断言（套件头注释同款）
+        await act(async () => {});
+        expect(screen.getByTestId("subagent-msg-199")).toBeTruthy();
+        // 加载一页更早（601..800），此时渲染 400 条
+        await act(async () => {
+          fireEvent.click(screen.getByTestId("subagent-load-more"));
+        });
+        expect(screen.getByText("记录 601")).toBeTruthy();
+        expect(
+          within(screen.getByTestId("subagent-messages")).getAllByRole("listitem")
+        ).toHaveLength(400);
+        // 模拟子代理继续输出：语料追加 100 条（绝对 1001..1100）——尾窗锚从 801
+        // 前移到 901，旧的 801..900 从尾窗滚出，必须被吸收而不是凭空消失
+        fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+          const url = new URL(String(input), "http://localhost");
+          if (url.pathname.endsWith("/session-files")) {
+            return new Response(JSON.stringify({ files: [], truncated: false }), { status: 200 });
+          }
+          const limit = Number(url.searchParams.get("limit"));
+          const rawBefore = url.searchParams.get("before");
+          const total = TOTAL + 100;
+          const skip = rawBefore === null ? 0 : Number(rawBefore);
+          const end = skip === 0 ? total : Math.min(skip, total);
+          const start = Math.max(0, end - limit);
+          const page = Array.from({ length: end - start }, (_, i) =>
+            msg({ seq: i, kind: "assistant", content: `记录 ${start + i}` })
+          );
+          const body: Record<string, unknown> = {
+            messages: page,
+            truncated: start > 0,
+            supported: true,
+          };
+          if (start > 0) body.olderBefore = start;
+          return new Response(JSON.stringify(body), { status: 200 });
+        });
+        vi.stubGlobal("fetch", fetchMock);
+        // 推进一个轮询拍（SUBAGENT_DETAIL_REFRESH_MS = 5s）→ 尾窗刷新 + 吸收
+        await act(async () => {
+          await vi.advanceTimersByTimeAsync(5_000);
+        });
+        // 视图仍完整：601..1100 全部在板（滚出段 801..900 被吸收进更早页）
+        expect(
+          within(screen.getByTestId("subagent-messages")).getAllByRole("listitem")
+        ).toHaveLength(500);
+        expect(screen.queryByText("记录 601")).toBeTruthy();
+        expect(screen.queryByText("记录 900")).toBeTruthy();
+        expect(screen.getByTestId("subagent-load-more")).toBeTruthy();
+      }
+    );
   });
 });

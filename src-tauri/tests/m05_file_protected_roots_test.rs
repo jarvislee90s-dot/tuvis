@@ -55,6 +55,8 @@ impl Fixture {
             std::fs::create_dir_all(dir).unwrap();
         }
         let session = Session {
+            turn_termination: multi_agents_manager_lib::session::TurnTermination::Unknown,
+
             id: "m05-session".into(),
             agent_type: AgentType::Claude,
             project_name: "project".into(),
@@ -102,6 +104,8 @@ impl Fixture {
             }
         };
         let state = Arc::new(RemoteState {
+            confirm_source: Box::new(|_, _, _| Err("测试未配置严格确认源".into())),
+
             board_snapshot_source: None,
             opencode_native: std::sync::Arc::new(
                 multi_agents_manager_lib::services::opencode_native::NativeHub::new(
@@ -113,7 +117,19 @@ impl Fixture {
             subagent_message_source: Default::default(),
             capability_table: multi_agents_manager_lib::inject::capability::new_table(),
             session_source: Box::new(snapshot.clone()),
-            fresh_session_source: Box::new(snapshot),
+            fresh_session_snapshot: {
+                Box::new(
+                    move |_| multi_agents_manager_lib::adapter::scan_bus::FreshSnapshot {
+                        data: snapshot(),
+                        window_creations: Default::default(),
+                        version: 1,
+                        epoch: 1,
+                        degraded: false,
+                        scanned_at: std::time::Instant::now(),
+                        relay_observations: Vec::new(),
+                    },
+                )
+            },
             pairing_counter: Box::new(Vec::new),
             board_hidden_ids: Box::new(Vec::new),
             board_hidden_hide: Arc::new(|_| 0),
@@ -121,7 +137,7 @@ impl Fixture {
             unread_mark_read: Arc::new(|_, _, _| ()),
             session_close: Arc::new(|_| Ok(())),
             store,
-            host_source: Box::new(|| serde_json::Value::Null),
+            host_source: Box::new(|| serde_json::json!({"host":{"hostId":"fixture-host"}})),
             message_source: Box::new(|_, _, _| Err("未注入内容源".into())),
             path_source: Box::new(|_, _, _| (Vec::new(), false)),
             watcher_tx: tokio::sync::broadcast::channel(64).0,
@@ -145,7 +161,7 @@ impl Fixture {
             }),
             create_hub: Arc::new(CreateTaskHub::stub()),
             archive_source: Box::new(Vec::new),
-            archive_delete: Arc::new(|_: Option<&str>| 0),
+            archive_delete: Arc::new(|_| 0),
             confirm_probe: Arc::new(|_, _, _| true),
             dialog_probe: Arc::new(|_, _| None),
             screen_probe: Arc::new(|_, _| None),
@@ -202,7 +218,7 @@ impl Fixture {
             .map(|b| format!("%{b:02X}"))
             .collect();
         let mut builder = Request::builder().uri(format!(
-            "/m/api/v1/file?session_id={session}&path={encoded}"
+            "/m/api/v1/file?expected_host_id=fixture-host&agent_type=claude&session_id={session}&path={encoded}"
         ));
         if let Some(cookie) = cookie {
             builder = builder.header("cookie", cookie);
@@ -282,14 +298,17 @@ async fn file_requires_paired_device_and_existing_session_with_injected_roots() 
     assert!(body.is_empty(), "gate 拒绝应为空体：{body}");
     let (status, body) = f.get(&path, "missing-session", Some(COOKIE)).await;
     assert_eq!(status, StatusCode::NOT_FOUND, "缺失会话：{body}");
-    assert!(body.is_empty(), "缺失会话应为空体：{body}");
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&body).unwrap(),
+        serde_json::json!({"error": "live_session_required"})
+    );
 }
 
 #[tokio::test]
 async fn file_rejects_text_over_the_preview_size_limit() {
     let f = Fixture::new();
     let path = f.home.join("Downloads/large.txt");
-    f.write(&path, &"x".repeat(500 * 1024 + 1));
+    f.write(&path, &"x".repeat(20 * 1024 * 1024 + 1));
     let (status, body) = f.get(&path, "m05-session", Some(COOKIE)).await;
     assert_ne!(status, StatusCode::OK, "超限文本不应返回正文：{body}");
     assert!(!body.contains(&"x".repeat(1024)));

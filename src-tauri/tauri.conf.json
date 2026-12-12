@@ -7,7 +7,7 @@
   "build": {
     "beforeDevCommand": "pnpm dev",
     "devUrl": "http://localhost:1420",
-    "beforeBuildCommand": "pnpm build && pnpm build:mobile",
+    "beforeBuildCommand": "pnpm build && pnpm build:mobile && node scripts/prepare-hook-helper.mjs",
     "frontendDist": "../dist"
   },
   "plugins": {

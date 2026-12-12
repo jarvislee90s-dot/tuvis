@@ -131,6 +131,25 @@ struct SessionRow {
     time_updated: i64,
 }
 
+/// **测试可见性缝（R03-3 / Major 2）**：真实 SQLite 夹具 → Session 的解析产物，
+/// 供跨模块端到端用例（`inject::queue`）使用。生产路径不受影响。
+#[cfg(test)]
+pub(crate) fn get_opencode_sessions_with_db_for_test(
+    db_path: &Path,
+    processes: &[AgentProcess],
+    opened_session_id: &str,
+) -> Vec<Session> {
+    // 单窗口夹具显式提供已打开的会话，不从目录或更新时间推断。
+    let [process] = processes else {
+        panic!("单窗口测试需要且仅需要一个进程")
+    };
+    let observation = ResolvedObservation::Opened {
+        session_id: opened_session_id.to_owned(),
+        directory: None,
+    };
+    get_opencode_sessions_with_db(db_path, processes, &[(process.pid, observation)])
+}
+
 /// 获取 OpenCode 会话（生产入口：DB 固定在 ~/.local/share/opencode/opencode.db）。
 /// 扫描预算豁免说明（monitor::session_scan）：SQLite 查询即按会话 ID 点查、零进程已
 /// 空判早退（L1），无"全量历史重扫"问题，故不接 L2/L3。
@@ -367,6 +386,33 @@ fn build_session_from_row_with_evidence(
                 tail,
             )
         });
+    // R03-2/R03-3：回合结束证据（只填宿主已有事实，不改颜色）
+    // - abort 错误名（1.x MessageAbortedError / 2.x aborted）→ Aborted；
+    // - 其余 provider/未知 error → Failed（该类回合状态本就是 Waiting，仍零自动出站）；
+    // - **只有明确成功尾部**（`TailSignal::TurnDone`：2.x idle outcome=succeeded /
+    //   1.x step-finish(stop) / 2.x text+finish=stop）且末条是 assistant → `Completed`；
+    // - `TailSignal::Fallback`（无可判信号，含 assistant 纯文本尾 + 缺 finish）
+    //   **不再**推导 `Completed` → `Unknown`：那只是启发式绿，不是完成声明。
+    // - 其余（运行中 / 待决问答 / TurnFailed 残余面 / user 尾停车）→ Unknown。
+    let turn_termination = match last_error.as_ref() {
+        Some(e) if is_abort_error(&e.name) => crate::session::TurnTermination::Aborted,
+        Some(_) => crate::session::TurnTermination::Failed,
+        None => {
+            if tail == TailSignal::TurnFailed {
+                // 2.x idle 非成功收尾（宿主报告的失败收尾）
+                crate::session::TurnTermination::Failed
+            } else if tail == TailSignal::TurnDone
+                && status == SessionStatus::Idle
+                && last_role.as_deref() == Some("assistant")
+            {
+                // 明确成功尾部（宿主报告 turn 已收尾）
+                crate::session::TurnTermination::Completed
+            } else {
+                // Fallback / Running / WaitingForUser / user 尾：无完成声明
+                crate::session::TurnTermination::Unknown
+            }
+        }
+    };
     let last_activity_at = ms_to_iso(time_updated);
 
     // 同源证据门：严模式下只有被证明同窗同服务的标题/摘要才上卡；默认库标题、
@@ -435,6 +481,7 @@ fn build_session_from_row_with_evidence(
         form: process.form,
         jump_supported: jump_supported_for(process.form),
         unread: false, // 扫描出的活跃卡默认非未读；未读卡由 adapter 层合并
+        turn_termination,
         unread_turned_green_at_ms: None,
         dsh_instance_id: None,
         dsh_subagent: None,
@@ -899,6 +946,11 @@ fn input_has_questions_shape(state: &serde_json::Value) -> bool {
 /// 照常成立。受影响的是**卡片**：端点拿不到 questions → `available=false` → 卡自隐
 /// 一拍，等下一次状态跃迁重拉补上（前端已知限制见 `src/mobile/QuestionCard.tsx`
 /// 文件头「已知限制之二」）。
+/// 供内容层原生待答核验复用（单一判据源，避免两处漂移）。
+pub(crate) fn pending_question_part_pub(part: &serde_json::Value) -> bool {
+    pending_question_part(part)
+}
+
 fn pending_question_part(part: &serde_json::Value) -> bool {
     if part.get("type").and_then(|t| t.as_str()) != Some("tool") {
         return false;
@@ -1861,6 +1913,164 @@ mod v2_tests {
         // 端到端：该会话状态 Idle（idle 尾 finish 语义）且卡片文本是 user 尾
         assert_eq!(s.status, SessionStatus::Idle);
         assert_eq!(s.last_message.as_deref(), Some("刚输入的问题"));
+    }
+
+    // ===== R03-2（2026-11-27）：回合结束证据 =====
+    //
+    // 纪律（brief 改动 2）：只填**已有事实**——abort 错误名 → Aborted；provider
+    // error / TurnFailed → Failed；assistant 回复完（TurnDone / 纯文本尾）→
+    // Completed；其余 Unknown。既不新增探测，也不以时间猜。
+
+    /// opencode：`aborted` 错误 → `Aborted`；`idle outcome=succeeded` 收尾 →
+    /// `Completed`（两者都是 Idle 绿，颜色语义零变化）。
+    #[test]
+    fn turn_termination_opencode_aborted_vs_completed() {
+        use crate::session::TurnTermination;
+        let tmp = tempfile::tempdir().unwrap();
+        let db = tmp.path().join("opencode.db");
+        v2_db(&db);
+        {
+            let conn = Connection::open(&db).unwrap();
+            // 会话 A：2.x aborted（`data.error.type = aborted`）
+            ins_session(&conn, "ses_abort", "E:/proj/abort", "会话 Abort", 5000);
+            ins_msg(
+                &conn,
+                "ma1",
+                "ses_abort",
+                "assistant",
+                1,
+                4100,
+                r#"{"time":{"created":4100},"content":[],"error":{"type":"aborted","message":"Aborted"}}"#,
+            );
+            // 会话 B：正常完成（idle + outcome=succeeded）
+            ins_session(&conn, "ses_done", "E:/proj/done", "会话 Done", 5000);
+            ins_msg(
+                &conn,
+                "mb1",
+                "ses_done",
+                "assistant",
+                1,
+                4100,
+                &assistant_data(r#"[{"type":"text","text":"完成了"}]"#, Some("stop")),
+            );
+            ins_msg(
+                &conn,
+                "mb2",
+                "ses_done",
+                "idle",
+                2,
+                4200,
+                r#"{"outcome":"succeeded"}"#,
+            );
+        }
+        let procs = vec![
+            fake_process(7201, "E:/proj/abort"),
+            fake_process(7202, "E:/proj/done"),
+        ];
+        let sessions = get_opencode_sessions_with_db(
+            &db,
+            &procs,
+            &[opened(7201, "ses_abort"), opened(7202, "ses_done")],
+        );
+        let by_id = |id: &str| {
+            sessions.iter().find(|s| s.id == id).unwrap_or_else(|| {
+                panic!(
+                    "缺会话 {id}（实际 {:?}）",
+                    sessions.iter().map(|s| &s.id).collect::<Vec<_>>()
+                )
+            })
+        };
+        let aborted = by_id("ses_abort");
+        assert_eq!(
+            aborted.status,
+            crate::session::SessionStatus::Idle,
+            "前提：aborted 仍判 Idle（颜色语义不改）"
+        );
+        assert_eq!(
+            aborted.turn_termination,
+            TurnTermination::Aborted,
+            "aborted 错误名是宿主明确报告的用户主动中止"
+        );
+
+        let done = by_id("ses_done");
+        assert_eq!(done.status, crate::session::SessionStatus::Idle);
+        assert_eq!(
+            done.turn_termination,
+            TurnTermination::Completed,
+            "idle outcome=succeeded / assistant 回复完毕 = 已完成回合"
+        );
+    }
+
+    /// **R03-3（Blocker 2）**：`Fallback`（无可判尾部信号，如 assistant 纯文本尾 +
+    /// 缺 `finish`）只产出启发式绿，**不是完成声明** → `Unknown`（自动接力停用）。
+    ///
+    /// 对照组：同一 `Fallback` 形态下**有** `finish=stop` 的 assistant 文本尾
+    /// → `TailSignal::TurnDone` → `Completed`（判据是「明确成功尾部」而不是颜色）。
+    #[test]
+    fn turn_termination_opencode_fallback_tail_is_unknown() {
+        use crate::session::TurnTermination;
+        let tmp = tempfile::tempdir().unwrap();
+        let db = tmp.path().join("opencode.db");
+        v2_db(&db);
+        {
+            let conn = Connection::open(&db).unwrap();
+            // 会话 A：assistant 尾**无 content 元素** → tail_signal_v2 = Fallback
+            //（无任何可判尾部信号；状态由启发式判绿，证据只能是 Unknown）
+            ins_session(&conn, "ses_fb", "E:/proj/fb", "会话 Fallback", 5000);
+            ins_msg(
+                &conn,
+                "mfa1",
+                "ses_fb",
+                "assistant",
+                1,
+                4100,
+                &assistant_data("[]", None),
+            );
+            // 会话 B：assistant 文本尾 finish=stop → TurnDone
+            ins_session(&conn, "ses_stop", "E:/proj/stop", "会话 Stop", 5000);
+            ins_msg(
+                &conn,
+                "mfb1",
+                "ses_stop",
+                "assistant",
+                1,
+                4100,
+                &assistant_data(r#"[{"type":"text","text":"完成了"}]"#, Some("stop")),
+            );
+        }
+        let procs = vec![
+            fake_process(7211, "E:/proj/fb"),
+            fake_process(7212, "E:/proj/stop"),
+        ];
+        let sessions = get_opencode_sessions_with_db(
+            &db,
+            &procs,
+            &[opened(7211, "ses_fb"), opened(7212, "ses_stop")],
+        );
+        let by_id = |id: &str| {
+            sessions
+                .iter()
+                .find(|s| s.id == id)
+                .unwrap_or_else(|| panic!("缺会话 {id}"))
+        };
+        let fb = by_id("ses_fb");
+        assert_eq!(
+            fb.status,
+            crate::session::SessionStatus::Idle,
+            "前提：Fallback + assistant 尾仍是 Idle（颜色语义不改）"
+        );
+        assert_eq!(
+            fb.turn_termination,
+            TurnTermination::Unknown,
+            "Fallback 只是启发式绿，不是完成声明 → Unknown"
+        );
+        let stop = by_id("ses_stop");
+        assert_eq!(stop.status, crate::session::SessionStatus::Idle);
+        assert_eq!(
+            stop.turn_termination,
+            TurnTermination::Completed,
+            "对照组：明确成功尾部（finish=stop）才是 Completed"
+        );
     }
 
     /// v2 端到端：会话列表出卡 + 状态为 Idle（真实链路，替代旧 `no such table` 全断）

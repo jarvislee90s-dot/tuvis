@@ -775,7 +775,9 @@ fn restart_freezes_pending_but_not_sent_and_is_idempotent() {
             .id,
         next
     );
-    assert_eq!(queue::next_pending_conn(&c, "session").unwrap().id, id);
+    // 冻结行仍在待核对账本首位，实际派发只能选择其后的兼容行。
+    assert_eq!(queue::pending_for_session_conn(&c, "session")[0].id, id);
+    assert_eq!(queue::next_pending_conn(&c, "session").unwrap().id, next);
     assert_eq!(
         arb::legacy_replay_state(&c, "device", "session", "action")
             .unwrap()
@@ -3154,8 +3156,11 @@ fn migration_persists_holds_for_mislabelled_ordinary_rows_across_side_table_loss
         assert_eq!(hold(bad), persisted_hold);
         assert!(!q::is_dispatchable_conn(&conn, bad).unwrap());
         assert!(!q::retract_conn(&conn, "session", bad));
-        q::mark_sent_conn(&conn, bad, 10);
-        q::mark_failed_conn(&conn, bad, "failure");
+        // 隔离行没有通用派发令牌，任何非所有者都不得绕过 hold 结算。
+        let foreign_token = q::new_compat_attempt_token();
+        assert!(q::mark_sent_conn(&conn, bad, 10, &foreign_token).is_err());
+        assert!(q::mark_failed_conn(&conn, bad, "failure", &foreign_token).is_err());
+        assert!(q::mark_failed_unowned_conn(&conn, bad, "failure").is_err());
         assert!(q::is_pending_conn(&conn, bad).unwrap());
         for id in healthy {
             assert_eq!(

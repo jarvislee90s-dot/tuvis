@@ -499,6 +499,9 @@ fn project_one(
         file_summary,
         permission_summary,
         questions,
+        turn_id: None,
+        item_id: None,
+        turn_status: None,
     })
 }
 

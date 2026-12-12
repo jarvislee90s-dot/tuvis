@@ -1,3 +1,4 @@
+import { rememberConfirmedHostId, resetConfirmedHostIdForTests } from "@/mobile/api";
 // H05 聊天页提示与可操作状态收口（RED→GREEN）：
 // - echo 写门（H03）的 `OC_GATE_*` 受控码必须得到**专属**本地化文案：不上屏机器串、
 //   不与既有 `OC_INSTANCE_*` 归属文案混用（不同门码可映射不同原因短语）；
@@ -35,6 +36,7 @@ beforeAll(async () => {
 afterAll(() => unpin());
 
 beforeEach(() => {
+  rememberConfirmedHostId("fixture-host");
   sessionStorage.clear();
   resetActionAnchorMemoryForTests();
   resetQueueControlMemoryForTests();
@@ -43,6 +45,7 @@ beforeEach(() => {
 
 afterEach(() => {
   cleanup();
+  resetConfirmedHostIdForTests();
   vi.unstubAllGlobals();
   sessionStorage.clear();
   resetActionAnchorMemoryForTests();
@@ -436,11 +439,12 @@ describe("上传口过门 = 提前失败：门拒绝原因如实呈现", () => {
     vi.stubGlobal("XMLHttpRequest", GateRefusedXHR as unknown as typeof XMLHttpRequest);
     render(<OpenCodeNativePanel sessionId={sessionId} />);
     await screen.findByTestId("native-input");
+    await waitFor(() => expect(screen.getByTestId("native-file-input")).toBeEnabled());
     fireEvent.change(screen.getByTestId("native-file-input"), {
       target: { files: [new File(["x"], "gate.txt")] },
     });
     const chip = await screen.findByTestId("native-attachment");
-    expect(chip).toHaveAttribute("data-status", "failed");
+    await waitFor(() => expect(chip).toHaveAttribute("data-status", "failed"));
     const error = screen.getByTestId("native-attachment-error");
     expect(error.textContent).toContain(t("mobile.openCodeNative.errors.gateNoAck"));
     // 上传被阻 = 提前失败：整次发送保持阻断，机器串不上屏，门原因只出现一次
@@ -518,8 +522,9 @@ describe("双宽度：竖屏与横屏下关键结构一致（阻断单处、输�
       vi.fn(async (input: RequestInfo | URL) => {
         const url = String(input);
         if (url.includes("/session-messages"))
-          return Response.json({ messages: [], truncated: false });
-        if (url.includes("/session-files")) return Response.json({ files: [], truncated: false });
+          return Response.json({ hostId: "fixture-host", messages: [], truncated: false });
+        if (url.includes("/session-files"))
+          return Response.json({ hostId: "fixture-host", files: [], truncated: false });
         if (url.includes("/session-subagents")) return Response.json({ subagents: [] });
         if (url.includes("/session-send-info"))
           return Response.json({
@@ -545,7 +550,13 @@ describe("双宽度：竖屏与横屏下关键结构一致（阻断单处、输�
         if (url.includes("/channel")) return Response.json({ via: "lan", limited: false });
         if (url.includes("/host"))
           return Response.json({
-            host: { name: "n", platform: "darwin", version: "0", bootId: "b" },
+            host: {
+              hostId: "fixture-host",
+              name: "n",
+              platform: "darwin",
+              version: "0",
+              bootId: "b",
+            },
           });
         return Response.json({});
       })
@@ -591,7 +602,7 @@ describe("双宽度：竖屏与横屏下关键结构一致（阻断单处、输�
   async function assertInvariants() {
     const input = await screen.findByTestId("native-input");
     // 阻断单处：绑定门恰一块，发送阻断行不再重复同一事实
-    const gates = screen.getAllByTestId("native-binding-gate");
+    const gates = await screen.findAllByTestId("native-binding-gate");
     expect(gates).toHaveLength(1);
     expect(screen.queryByTestId("native-send-blocked")).toBeNull();
     // 输入可用
@@ -605,14 +616,18 @@ describe("双宽度：竖屏与横屏下关键结构一致（阻断单处、输�
 
   it("竖屏（jsdom 缺省 = 窄屏）", async () => {
     installShellFetch();
-    render(<SessionDetail session={shellSession()} onBack={() => {}} />);
+    render(
+      <SessionDetail expectedHostId="fixture-host" session={shellSession()} onBack={() => {}} />
+    );
     await assertInvariants();
   });
 
   it("横屏（宽 > 高 × 1.2）", async () => {
     stubLandscapeMatchMedia();
     installShellFetch();
-    render(<SessionDetail session={shellSession()} onBack={() => {}} />);
+    render(
+      <SessionDetail expectedHostId="fixture-host" session={shellSession()} onBack={() => {}} />
+    );
     await assertInvariants();
   });
 });

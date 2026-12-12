@@ -22,6 +22,7 @@ import { FileText, ImageOff, Link2 } from "lucide-react";
 import i18n from "@/i18n";
 import type { ArtifactSource, ProjectedArtifact, ProjectedMessage } from "./codexIpcApi";
 import type { ArtifactImagesController } from "./useArtifactImages";
+import type { ArtifactAddress, ArtifactTargetIdentity } from "./artifact-links";
 
 /** 每回合最多展示的图片卡数（spec §三.3 钉值）。 */
 export const MAX_TURN_IMAGE_CARDS = 12;
@@ -433,6 +434,8 @@ export interface ProjectedArtifactsProps {
   context?: ArtifactMessageContext;
   /** 既有预览入口（与正文链接同一个 openFile）。 */
   openFile: (path: string) => void;
+  artifactIdentity?: ArtifactTargetIdentity;
+  onArtifactReference?: (address: ArtifactAddress) => void;
   /** 会话级图片资源控制器（懒加载 / 共享 / 释放）。 */
   images: ArtifactImagesController;
   /** 文件池入口（chip 超限时的「打开文件面板」）。 */
@@ -443,6 +446,8 @@ export default function ProjectedArtifacts({
   message,
   context,
   openFile,
+  artifactIdentity,
+  onArtifactReference,
   images,
   onOpenFilePanel,
 }: ProjectedArtifactsProps) {
@@ -490,6 +495,17 @@ export default function ProjectedArtifacts({
   };
 
   for (const artifact of artifacts) {
+    const openArtifact = (path: string) => {
+      if (artifactIdentity && onArtifactReference) {
+        onArtifactReference({
+          ...artifactIdentity,
+          path,
+          messageId: message.id,
+          nodeIdentity: { kind: "artifact", artifactId: artifact.artifactId },
+        });
+      }
+      openFile(path);
+    };
     if (artifact.kind === "image") {
       const path = artifactOpenPath(artifact);
       if (path === null) {
@@ -522,7 +538,7 @@ export default function ProjectedArtifacts({
           index={artifact.imageIndexInTurn ?? shownImages}
           summary={summary}
           images={images}
-          openFile={openFile}
+          openFile={openArtifact}
         />
       );
       continue;
@@ -552,7 +568,7 @@ export default function ProjectedArtifacts({
           key={artifact.artifactId}
           artifact={artifact}
           path={path}
-          openFile={openFile}
+          openFile={openArtifact}
         />
       );
       continue;

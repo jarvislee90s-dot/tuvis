@@ -167,7 +167,37 @@ pub fn init(conn: &Connection) -> Result<(), rusqlite::Error> {
             ts            INTEGER NOT NULL,
             summary       TEXT,
             payload       TEXT,
+            instance_id   TEXT,
+            -- T9 fix round 2：问卷**代际起点**（创建当前 instance_id 的事件 ts），
+            -- 与「最近一次 Mark 时间」ts 分开。迟到 Clear 跨过代际边界但较新行
+            -- 因 ts > clear.ts 被保留时，必须在同事务轮换 instance_id，否则旧
+            -- anchor 仍可匹配同内容新卷。NULL = 老库未知代际，保守按「早于任意
+            -- Clear」处理（见 DAO 有界 Clear 分支）。
+            generation_ts INTEGER,
             PRIMARY KEY (tool_id, session_id)
+        );
+        -- T9（Clear/Mark 单事务事件序）：无行 Clear 的持久水位表。**按 session_id
+        -- 分键**——Clear 事件可能与 (tool, session) 行尚未配对（或本来就没有行），
+        -- 水位必须独立于标记行存在，跨扫描/跨重启仍生效。缺行（NULL）= 从未 Clear，
+        -- **绝不能读成水位 0**（否则 0 会吞掉事件 ts >= 0 的正常 Mark——采集域教训）。
+        -- 【P1 跨标签/跨刷新投递所有权】宿主侧**原子 attempt 认领**：
+        -- 每 (session_id, anchor) 至多一条未结算记录；认领 = INSERT ... WHERE NOT
+        -- EXISTS(未结算行) 的单条 CAS。它替代不可靠的 localStorage 覆盖语义：
+        -- B 无法覆盖 A 的记录，只有持有同一 attempt_id 的请求能结算。
+        -- state: 'inflight'（已认领未结算）/ 'settled'（终态，允许新 attempt）。
+        -- **进程重启后 inflight 行仍在** → GET 报 submissionPending，刷新不得重放；
+        -- 需人工在终端核对后由宿主明确终态（或用户重新加载后按明确零写回执）收敛。
+        CREATE TABLE IF NOT EXISTS question_submit_attempts (
+            session_id  TEXT NOT NULL,
+            anchor      TEXT NOT NULL,
+            attempt_id  TEXT NOT NULL,
+            state       TEXT NOT NULL,
+            ts          INTEGER NOT NULL,
+            PRIMARY KEY (session_id, anchor)
+        );
+        CREATE TABLE IF NOT EXISTS question_wait_clear_watermarks (
+            session_id    TEXT PRIMARY KEY,
+            ts            INTEGER NOT NULL
         );
         CREATE TABLE IF NOT EXISTS inject_queue (
             id            INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -191,9 +221,73 @@ pub fn init(conn: &Connection) -> Result<(), rusqlite::Error> {
             -- opencode_action_arbitration 的正整数 legacy_queue_id 精确关联物化。
             -- 普通 CLI 热路径只读本列，不查任何 OpenCode 旁表；hold 行拒绝普通
             -- 派发/结算/撤回，但不改工具、正文、身份或既有终态。
-            dispatch_hold TEXT
+            dispatch_hold TEXT,
+            held_reason   TEXT,
+            -- R01（2026-11-26 第二轮 review 修复）：持久化派发状态。
+            -- dispatch_reserved_at 非 NULL = 该行已被某次派发**占位**（正文写入前落库，
+            -- 不可被自动路径重领）；recovery_reason 非 NULL = 正文可能已写入但落账失败 /
+            -- 结果待人工核对（如 sent_persist_failed）。两者都排除在 pending 之外，
+            -- 但行仍须可见（/session-queue 返回 reserved/unknown 状态），并阻塞同会话
+            -- 后继（不得跳过它派下一条）。NULL = 未占位、无待核对（老行/正常行）。
+            --
+            -- dispatch_token = **占位所有权标识**（每次认领生成新的随机串，与
+            -- dispatch_reserved_at 同一条 UPDATE 写入）。结算（Held/Failed/Deferred/
+            -- recovery）必须带同一 token 做条件更新：CAS 输家（没占到）不得清掉
+            -- 赢家的占位——否则赢家已写入的正文会在重启后回到 pending 被重发。
+            dispatch_reserved_at INTEGER,
+            dispatch_token        TEXT,
+            recovery_reason       TEXT
         );
         CREATE INDEX IF NOT EXISTS idx_inject_queue_session ON inject_queue(session_id, id);
+        -- R02（2026-11-26 第二轮 review 修复）：**跨进程接力屏障**（每会话至多一行）。
+        -- 语义 = 「本会话已派发 item_id 这一条，下一个自动接力必须等它开启的回合自然
+        -- 结束」。进程重启后从本表恢复内存闸门——没有它，重启会把「B 已派出但还没观察
+        -- 到 B 的回合起跑」忘掉，在同一个可输入快照上把 C 提前派出去。
+        --
+        -- phase：
+        --   awaiting_turn_start = 派发已落账，但尚未观察到该条开启的回合起跑
+        --                         （任何自动唤醒路径都不得派后继）；
+        --   awaiting_terminal   = 已观察到该条回合起跑（派发提交之后启动的扫描派生的
+        --                         运行事件），等它的自然终态（当前口径 = 可输入态 +
+        --                         无编号选项对话框；Waiting 的收紧属 R03）才放行下一条。
+        -- dispatch_scan_epoch = 最近一次派发提交时的 scan_bus 扫描纪元边界（F01 语义：
+        --   running/terminal 事件必须严格晚于它，才算「该条派发之后」的证据）。
+        -- agent_type = 被保护条目的工具标识（事件归属校验：同 session_id 但不同工具
+        --   的会话（id 只在工具内唯一）的事件不得推进本屏障）。
+        -- boot_id = 写入该行的**进程代际**（`inject::queue::process_boot_id`）。进程代际
+        --   不同 → 新进程的任意一次扫描都算「提交之后」（扫描纪元在后代进程里从低值
+        --   重新计数，跨代比较纪元无意义）；同代才严格比较 epoch。
+        -- committed = 0 = **占位预写**（claim 时写入，正文尚未提交；重启后必须阻止后继
+        --   且不得被事件推进）；1 = 正文已提交（可被事件推进到 awaiting_terminal）。
+        -- updated_at = 最后一次写入的墙钟毫秒（只作运维观察，不参与任何判定）。
+        CREATE TABLE IF NOT EXISTS inject_relay_barriers (
+            session_id          TEXT PRIMARY KEY,
+            item_id             INTEGER NOT NULL,
+            phase               TEXT NOT NULL CHECK(phase IN ('awaiting_turn_start','awaiting_terminal')),
+            dispatch_scan_epoch INTEGER NOT NULL,
+            agent_type          TEXT NOT NULL,
+            boot_id             TEXT NOT NULL,
+            committed           INTEGER NOT NULL DEFAULT 0,
+            -- target_pid = 本次派发目标的进程 pid（R03-3 / Major 1）。
+            -- 为什么需要：会话行（id）可能被宿主改绑/重连到新进程；屏障若只按
+            -- session_id 匹配，旧进程回合的起跑/终态会被当成新进程回合的证据，
+            -- 从而提前放行后继。0 = 不可核验（老行 / 事件路径拿不到快照 pid）→
+            -- 一律不推进、不放行（保守）。
+            target_pid          INTEGER NOT NULL DEFAULT 0,
+            -- pending_turn_epoch = 「正文提交之前」就已观测到的回合起跑证据（扫描纪元）。
+            -- 为什么需要：显式/自动派发的正文写入可能耗时（Esc + 等停 + 注入），
+            -- 期间新扫描已经看到该条回合起跑。若只记录「提交之后」的事件，这条证据就
+            -- 丢了，屏障会停在 awaiting_turn_start → 后继永久卡死。提交时用它决定
+            -- 初始 phase 并立即清空（见 `commit_barrier_conn`）。
+            pending_turn_epoch   INTEGER,
+            updated_at          INTEGER NOT NULL,
+            -- R02 follow-up：真实 turn / dispatch / channel 才是归属键；PID/epoch 仅辅助。
+            previous_turn_id    TEXT,
+            target_turn_id      TEXT,
+            pending_turn_id     TEXT,
+            source_channel      TEXT NOT NULL DEFAULT '',
+            dispatch_action_id  TEXT NOT NULL DEFAULT ''
+        );
         -- ===== OpenCode 跨通道持久仲裁（native / legacy） =====
         -- 专属表/索引不在主 schema 批里建：既有同名对象形状未验证前不得做 DDL。
         -- 仅当对象不存在时由本函数末尾引导创建；形状校验与索引/触发器由 migrate
@@ -243,6 +337,17 @@ pub fn init(conn: &Connection) -> Result<(), rusqlite::Error> {
             -- 签名开关的登记时冻结值（1 = 正文已带 `[mobile 花名]` 签名）。
             -- NULL = 本列上线前登记的旧行：按升级前语义（恒带签名）派发。
             signature_applied       INTEGER,
+            -- C03（2026-12-03）：reserve 时把 queued_text/签名事实**原值拷贝**到冻结列
+            -- （queued_text 仍在派发时清零，保持既有视图语义）。reserve 之后若「零写
+            -- 回队」持久事务失败/进程退出，原文与签名事实仍可从本列恢复；仅成功的
+            -- 持久事务（回队成 queued）才清空。旧行 NULL = 升级前 reserve、无冻结副本。
+            frozen_text             TEXT,
+            frozen_signature_applied INTEGER,
+            -- C03：零写证据（writer 已证实首字节前退出）。非 NULL = 本次派发确证零写、
+            -- 原载荷须回队；重启恢复只认这份**持久证据**才自动恢复待发。仅在回队成功
+            -- 或转 unknown 的终态收尾时清除；缺冻结原文时保守转 unknown（屏障保留）。
+            zero_write_at           INTEGER,
+            zero_write_reason       TEXT,
             -- C02（R05 残留收口）：优先处理「停止尝试」的持久占有状态机。占有在
             -- **首次可能写出 interrupt 之前** CAS 落库（claim），覆盖「writer 已接收/
             -- 写出帧后 handler 被取消/服务退出」的事后记录盲窗——同 actionId 重放读到
@@ -322,6 +427,8 @@ pub fn init(conn: &Connection) -> Result<(), rusqlite::Error> {
             dispatch_action_id TEXT,
             dispatch_target TEXT,
             receipt TEXT,
+            result_type TEXT,
+            predecessor_evidence TEXT,
             draft TEXT,
             state TEXT NOT NULL DEFAULT 'queued',
             item_version INTEGER NOT NULL DEFAULT 1
@@ -330,7 +437,12 @@ pub fn init(conn: &Connection) -> Result<(), rusqlite::Error> {
             session_id TEXT PRIMARY KEY,
             version INTEGER NOT NULL DEFAULT 0,
             auto_drain INTEGER NOT NULL DEFAULT 1,
-            pause_reason TEXT
+            pause_reason TEXT,
+            -- ZCode 专用接力的实际宿主前序：仅 input/execution/revision/generation
+            -- 关联事实，不含正文。NULL = 未观测到前序；缺事实不得猜成成功。
+            previous_turn_active TEXT,
+            previous_turn_terminal TEXT,
+            previous_turn_reviewed TEXT
         );
         CREATE TABLE IF NOT EXISTS zcode_queue_operations (
             request_id TEXT PRIMARY KEY,
@@ -533,6 +645,7 @@ pub fn init(conn: &Connection) -> Result<(), rusqlite::Error> {
             first_seen   TEXT NOT NULL,
             last_seen    TEXT NOT NULL,
             updated_at   TEXT NOT NULL,
+            process_form TEXT,
             PRIMARY KEY (session_id, instance_key, agent_type)
         );
         CREATE TABLE IF NOT EXISTS session_board_hidden (

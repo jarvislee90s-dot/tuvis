@@ -625,6 +625,8 @@ fn claim_legacy_for_queue_in_tx(tx: &Connection, queue_id: i64) -> rusqlite::Res
             "SELECT identity_source, action_id, device_id, session_id FROM main.inject_queue \
              WHERE id=?1 AND agent_type COLLATE BINARY='opencode' \
                AND sent_at IS NULL AND failed_reason IS NULL AND frozen_reason IS NULL \
+               AND held_reason IS NULL AND dispatch_reserved_at IS NULL \
+               AND dispatch_token IS NULL AND recovery_reason IS NULL \
                AND dispatch_hold IS NULL",
             [queue_id],
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
@@ -1340,6 +1342,27 @@ mod tests {
     }
 
     /// 派发 claim 只有第一次成功；重启后未确认状态不得再次认领。
+    #[test]
+    fn managed_claim_refuses_local_queue_holds_and_reservations() {
+        for field in [
+            "held_reason",
+            "dispatch_reserved_at",
+            "dispatch_token",
+            "recovery_reason",
+        ] {
+            let conn = mem();
+            let enqueue = legacy("hello");
+            reserve(&conn, "d", "s", "a", Channel::Legacy, None, Some(&enqueue)).unwrap();
+            seed_target(&conn, "d", "s", "a");
+            conn.execute(&format!("UPDATE inject_queue SET {field} = 1"), [])
+                .unwrap();
+            assert!(!claim_legacy(&conn, "d", "s", "a").unwrap(), "{field}");
+            conn.execute(&format!("UPDATE inject_queue SET {field} = NULL"), [])
+                .unwrap();
+            assert!(claim_legacy(&conn, "d", "s", "a").unwrap(), "{field}");
+        }
+    }
+
     #[test]
     fn claim_once_and_restart_degrades_to_unconfirmed() {
         let conn = mem();

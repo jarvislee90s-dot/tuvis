@@ -13,12 +13,13 @@ use axum::{
 };
 use futures::stream::StreamExt as _;
 use serde::Deserialize;
+use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
 use std::convert::Infallible;
 use std::sync::Arc;
 use tokio_stream::wrappers::BroadcastStream;
 
-use super::server::{CleanupStream, RemoteState};
+use super::server::{CleanupStream, FreshSessionMode, RemoteState};
 use crate::services::opencode_native::policy;
 #[cfg(windows)]
 use crate::services::opencode_native::projection::WindowsBoundDisplayMetadata;
@@ -544,6 +545,7 @@ pub async fn sessions(State(st): State<Arc<RemoteState>>) -> impl IntoResponse {
         // 同步重活）；打标在 Value 层做，Session 结构体与其构造点零改动
         let ambiguous = pairing_ambiguous_set(&st);
         let mut value = tag_pairing_ambiguous(resp, &ambiguous);
+        attach_host_id(&st, &mut value);
         value["version"] = serde_json::json!(snapshot.version);
         value["bootId"] = serde_json::json!(super::boot_id());
         #[cfg(windows)]
@@ -591,12 +593,14 @@ fn empty_sessions_value() -> serde_json::Value {
 }
 
 /// SSE 首帧构造**单点**（handler 与测试共用，故虽名 `_for_test` 并非测试专用）：
-/// 快照 → Value 并附加 `version`（扫描总线发布版本）。**客户端据此做快照对账/纠偏**——
+/// 快照 → Value 并附加 `version`（扫描总线发布版本）与 `hostId`（C04：可信主机
+/// 身份，供客户端在消费前与 `/host` 确认对齐）。**客户端据此做快照对账/纠偏**——
 /// 重连后拿 version 与本地已知版本比对，识别「首帧是否比本地记忆更新」。
 /// 序列化理论不可达失败（C 风格字段无 map 键/浮点 NaN）→ 空快照 Value 兜底。
 pub(crate) fn snapshot_frame_for_test(
     resp: crate::session::SessionsResponse,
     version: u64,
+    host_id: Option<&str>,
 ) -> serde_json::Value {
     let mut v = serde_json::to_value(resp).unwrap_or_else(|e| {
         log::warn!("SSE 快照序列化失败，降级为空快照: {e}");
@@ -604,8 +608,31 @@ pub(crate) fn snapshot_frame_for_test(
     });
     if let Some(obj) = v.as_object_mut() {
         obj.insert("version".into(), serde_json::json!(version));
+        obj.insert(
+            "hostId".into(),
+            host_id.map_or(serde_json::Value::Null, |id| serde_json::json!(id)),
+        );
     }
     v
+}
+
+/// C04：从 `/host` 同一注入缝的载荷中提取稳定 hostId（缺失/空 → Null）。
+/// 必须在阻塞线程池内调用（生产 host_source 会读设置库）。
+pub(crate) fn host_id_from_payload(payload: &serde_json::Value) -> serde_json::Value {
+    payload
+        .get("host")
+        .and_then(|host| host.get("hostId"))
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+        .map_or(serde_json::Value::Null, |id| serde_json::json!(id))
+}
+
+/// C04：把可信 hostId 附到会话载荷（REST 与 SSE 同口径）。
+pub(crate) fn attach_host_id(st: &Arc<RemoteState>, value: &mut serde_json::Value) {
+    if let Some(obj) = value.as_object_mut() {
+        obj.insert("hostId".into(), host_id_from_payload(&(st.host_source)()));
+    }
 }
 
 /// C7 配对键归一（与桌面跳转门 require_evidence 同判据）：工具小写；项目先走
@@ -815,6 +842,7 @@ fn windows_observed_card(
         jump_supported: false,
         unread: false,
         unread_turned_green_at_ms: None,
+        turn_termination: Default::default(),
         dsh_instance_id: None,
         dsh_subagent: None,
     })
@@ -1090,7 +1118,9 @@ pub async fn events_with_owner(
             let (value, _window_creations) = (snapshot.data, snapshot.window_creations);
             #[cfg(not(windows))]
             let value = apply_board_hidden(&st_snap, value);
-            let mut frame = snapshot_frame_for_test(value, snapshot.version);
+
+            let host_id=host_id_from_payload(&(st_snap.host_source)());
+            let mut frame=snapshot_frame_for_test(value,snapshot.version,host_id.as_str());
             frame["bootId"] = serde_json::json!(super::boot_id());
             #[cfg(windows)]
             let frame = {
@@ -1116,7 +1146,7 @@ pub async fn events_with_owner(
                 #[cfg(not(windows))]
                 { (snapshot_frame_for_test(crate::session::SessionsResponse {
                     sessions: Vec::new(), total_count: 0, waiting_count: 0,
-                }, 0).to_string(), false) }
+                }, 0,None).to_string(), false) }
             }
         },
         _ = &mut close_rx => {
@@ -1131,6 +1161,7 @@ pub async fn events_with_owner(
                         waiting_count: 0,
                     },
                     0,
+                    None,
                 )
                 .to_string(),
                 true,
@@ -1138,15 +1169,22 @@ pub async fn events_with_owner(
         }
     };
     // 水位来自将要发送的同一帧；过滤订阅后、首帧前已被快照覆盖的边沿。
-    let snapshot_version = serde_json::from_str::<serde_json::Value>(&snapshot_json)
-        .ok()
+    let snapshot_frame = serde_json::from_str::<serde_json::Value>(&snapshot_json).ok();
+    let snapshot_version = snapshot_frame
+        .as_ref()
         .and_then(|value| value.get("version").and_then(serde_json::Value::as_u64));
+
+    let host_id = snapshot_frame
+        .as_ref()
+        .and_then(|frame| frame.get("hostId").cloned())
+        .unwrap_or_default();
     let initial = futures::stream::once(async move {
         Ok(sse::Event::default().event("snapshot").data(snapshot_json))
     });
     #[cfg(windows)]
     let st_events = st.clone();
     let transitions = BroadcastStream::new(rx).filter_map(move |msg| {
+        let host_id = host_id.clone();
         #[cfg(windows)]
         let st_events = st_events.clone();
         async move {
@@ -1187,6 +1225,7 @@ pub async fn events_with_owner(
                 }
             }
             let encoded = serde_json::to_value(&e).and_then(|mut value| {
+                value["hostId"] = host_id;
                 if e.snapshot_version.is_some() {
                     value["bootId"] = serde_json::json!(super::boot_id());
                 }
@@ -1674,30 +1713,77 @@ pub async fn official_control(
         .into_response())
 }
 
-/// GET /m/api/v1/ui-config（2026-10-05 UI 改版，spec §6.2）：远程端外观配置下发。
-/// 载荷 `{daySkin, nightSkin, font, radius, accent}`（camelCase，与 TS `UiConfig`
-/// 逐字段对应）。KV 未配置 / JSON 解析失败 / 非对象 → 回落默认值（纸感对 + 标准
-/// 字体 + 12px 圆角 + 左彩檐）——外观是增强能力，任何失败都不阻塞看板、不给 4xx。
-/// no-store 同 host 口径：桌面保存后刷新 PWA 必须立刻拿到新值
-pub async fn ui_config(State(st): State<Arc<RemoteState>>) -> impl IntoResponse {
-    let cfg = (st.ui_config_source)()
+fn legacy_ui_config_snapshot(st: &RemoteState) -> super::appearance::RemoteAppearance {
+    (st.ui_config_source)()
         .as_deref()
-        .and_then(|s| serde_json::from_str::<serde_json::Value>(s).ok())
-        .filter(|v| v.is_object())
-        .unwrap_or_else(ui_config_defaults);
-    ([(axum::http::header::CACHE_CONTROL, "no-store")], Json(cfg)).into_response()
+        .and_then(|raw| serde_json::from_str::<serde_json::Value>(raw).ok())
+        .map_or_else(super::appearance::RemoteAppearance::default, |value| {
+            super::appearance::from_legacy(&value)
+        })
 }
 
-/// 外观配置默认值（单一来源）：白天/夜间各纸感、标准字体、12px 圆角、左彩檐。
-/// 与前端 mobile.css `:root`/`.dark` 默认值及参考稿 04 的 SKINS 初始选择一致
-fn ui_config_defaults() -> serde_json::Value {
-    serde_json::json!({
-        "daySkin": "lpaper",
-        "nightSkin": "npaper",
-        "font": "std",
-        "radius": 12,
-        "accent": "edge",
-    })
+/// GET /m/api/v1/ui-config：读取主机最后保存的完整远程外观快照。
+/// 旧桌面五字段配置仅作未保存过网页快照时的初值；响应附 `/host` 同源 hostId。
+pub async fn ui_config(State(st): State<Arc<RemoteState>>) -> impl IntoResponse {
+    let saved = st.store.with(super::appearance::read_saved);
+    let snapshot = saved.unwrap_or_else(|| legacy_ui_config_snapshot(&st));
+    let host_id = host_id_from_payload(&(st.host_source)());
+    let mut body =
+        serde_json::to_value(snapshot.without_identity()).unwrap_or_else(|_| serde_json::json!({}));
+    if let Some(fields) = body.as_object_mut() {
+        fields.insert("hostId".to_owned(), host_id);
+    }
+    (
+        [(axum::http::header::CACHE_CONTROL, "no-store")],
+        Json(body),
+    )
+        .into_response()
+}
+
+/// PUT /m/api/v1/ui-config：S5 外观写入口。
+/// 路由整体处于配对 gate 内；此外必须提交点击时已确认的 expectedHostId，
+/// 防止同址换机后旧页把草稿写入新主机。baseKnown=false 时只合并 editedFields；
+/// 无来源字段的旧请求及 baseKnown=true 均保留完整快照替换语义。
+pub async fn save_ui_config(
+    State(st): State<Arc<RemoteState>>,
+    Json(request): Json<super::appearance::RemoteAppearanceSaveRequest>,
+) -> Result<Response, StatusCode> {
+    let expected = request.expected_host_id().trim();
+    if expected.is_empty() {
+        return Err(StatusCode::CONFLICT);
+    }
+    let host_id = host_id_from_payload(&(st.host_source)());
+    if host_id.as_str() != Some(expected) {
+        return Err(StatusCode::CONFLICT);
+    }
+    let requested = request.snapshot();
+    requested.validate().map_err(|_| StatusCode::BAD_REQUEST)?;
+    // ui_config_source 可能读取另一数据库入口，必须在 DeviceStore 锁外求值。
+    let initial = request
+        .has_unknown_base()
+        .then(|| legacy_ui_config_snapshot(&st));
+    let saved = st
+        .store
+        .with(|conn| {
+            let snapshot = match initial {
+                Some(initial) => {
+                    let current = super::appearance::read_saved(conn).unwrap_or(initial);
+                    request.merge_edited_fields(&current)
+                }
+                None => requested,
+            };
+            super::appearance::save_atomic(conn, &snapshot)
+        })
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let mut body = serde_json::to_value(saved).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    if let Some(fields) = body.as_object_mut() {
+        fields.insert("hostId".to_owned(), host_id);
+    }
+    Ok((
+        [(axum::http::header::CACHE_CONTROL, "no-store")],
+        Json(body),
+    )
+        .into_response())
 }
 
 /// 受限通道的实测速率（§C5，Mbps）：2026-10-06 手机蜂窝 → Funnel → 本机实测——
@@ -1755,11 +1841,32 @@ pub async fn channel_info(
 ///   窗，**不调用** `st.path_source`（同 SID 双窗绝不跨库/跨窗串数据）。
 ///   `windowIdentity` 一旦出现（含空串/空白）就必须同时满足 `agent_type=opencode`
 ///   且 trim 后非空，否则 400；参数完全未携带时既有行为不变。
+pub async fn guarded_session_files(
+    State(st): State<Arc<RemoteState>>,
+    headers: axum::http::HeaderMap,
+    Query(params): Query<HashMap<String, String>>,
+) -> Result<Response, StatusCode> {
+    let expected = params
+        .get("expected_host_id")
+        .map(String::as_str)
+        .unwrap_or("");
+    if expected.is_empty() || host_id_from_payload(&(st.host_source)()).as_str() != Some(expected) {
+        return Err(StatusCode::CONFLICT);
+    }
+    session_files(State(st), headers, Query(params)).await
+}
+
 pub async fn session_files(
     State(st): State<Arc<RemoteState>>,
     headers: axum::http::HeaderMap,
     Query(params): Query<HashMap<String, String>>,
 ) -> Result<Response, StatusCode> {
+    let host_id = host_id_from_payload(&(st.host_source)());
+    if let Some(expected) = params.get("expected_host_id") {
+        if expected.is_empty() || host_id.as_str() != Some(expected.as_str()) {
+            return Err(StatusCode::CONFLICT);
+        }
+    }
     let Some(agent) = params
         .get("agent_type")
         .map(|s| s.trim().to_string())
@@ -1803,8 +1910,14 @@ pub async fn session_files(
     let instance_id = params.get("instanceId").cloned();
     let st = st.clone();
     let (files, truncated, media) = tokio::task::spawn_blocking(move || {
-        let session = find_request_session(&st, &sid, instance_id.as_deref())
-            .map_err(|_| StatusCode::FORBIDDEN)?;
+        let session = find_request_session_in_snapshot(
+            st.fresh_session_source().sessions,
+            &sid,
+            instance_id.as_deref(),
+            false,
+            Some(&agent),
+        )
+        .map_err(|_| StatusCode::FORBIDDEN)?;
         let (mut files, truncated, media) = if agent == "dsh" {
             let id = instance_id
                 .as_deref()
@@ -1846,6 +1959,7 @@ pub async fn session_files(
         StatusCode::INTERNAL_SERVER_ERROR
     })??;
     let mut body = serde_json::json!({ "files": files, "truncated": truncated });
+    body["hostId"] = host_id;
     if !media.is_empty() {
         body["media"] = serde_json::json!(media);
     }
@@ -1912,7 +2026,7 @@ async fn windows_opencode_session_files(
     })?;
     Ok((
         [(axum::http::header::CACHE_CONTROL, "no-store")],
-        Json(serde_json::json!({ "files": files, "truncated": truncated })),
+        Json(serde_json::json!({ "files": files, "truncated": truncated,"hostId":host_id_from_payload(&(st.host_source)()) })),
     )
         .into_response())
 }
@@ -2099,7 +2213,7 @@ enum FileReadOutcome {
 }
 
 /// GET /m/api/v1/file?session_id=&path=（M3 Task 8；M5 P2-a 全盘语义）
-/// 安全文件只读读取（read_file_safe：任意路径可读、只读、双阈值 500KB/5MB，
+/// 安全文件只读读取（read_file_safe：任意路径可读、只读、统一 20 MiB 上限，
 /// 实际读取同样有界——2026-11-12 note §三（宪法 D22）取消目录级准入，
 /// 信任边界回到已授权总闸门；`SENSITIVE_DIRS` 仅创建域消费）。
 /// - 缺参 / 空白 → 400；session_id 不在会话快照 → 404；
@@ -2114,7 +2228,7 @@ enum FileReadOutcome {
 ///   `session_source` 猜 cwd。参数出现但 trim 后为空 → 400（同样不回退默认
 ///   路径）。安全边界按宪法 D22：**无目录级/敏感黑名单二次准入**；身份边界由
 ///   已授权连接总闸门 + 读取前后 `device_valid_checked` + 逐窗已验 `directory`
-///   承担，读取侧由普通文件检查、只读语义、双阈值与响应头沙箱（图片 CSP +
+///   承担，读取侧由普通文件检查、只读语义、20 MiB 上限与响应头沙箱（图片 CSP +
 ///   nosniff）兜底。
 pub async fn read_file(
     State(st): State<Arc<RemoteState>>,
@@ -2127,21 +2241,62 @@ pub async fn read_file(
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
     else {
-        return Err(StatusCode::BAD_REQUEST);
+        // C13 / I7：缺参必须是可识别的 400（reasonCode），前端才能区分是哪一参。
+        return Ok(bad_request_reason("missing_session_id"));
     };
     let Some(path) = params
         .get("path")
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
     else {
-        return Err(StatusCode::BAD_REQUEST);
+        return Ok(bad_request_reason("missing_path"));
     };
+    // C13（复审 major）：文件读取必须绑定点击时冻结的**主机身份 + 完整会话身份**，
+    // 缺字段不授予旧客户端兼容例外；主机不符在文件 I/O 之前拒绝。
+    let Some(expected_host_id) = params
+        .get("expected_host_id")
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+    else {
+        return Ok(bad_request_reason("missing_expected_host_id"));
+    };
+    let Some(agent_type) = params
+        .get("agent_type")
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+    else {
+        return Ok(bad_request_reason("missing_agent_type"));
+    };
+    // C13 / I7 / T09 Major 1：身份失败三分，不共用 host_changed：
+    // ① 客户端缺 expected_host_id → 上面 400 missing_expected_host_id（可重新确认补上）；
+    // ② 服务器自己拿不出 hostId → 503 host_unverified（**不是**换主机：不能据此让
+    //    预览永久失效；服务器稍后能验证身份时重试即可恢复）；
+    // ③ 双方都有身份但不一致 → 409 host_changed（已证换主机，旧目标零重读）。
+    let current_host = host_id_from_payload(&(st.host_source)());
+    let Some(current_host_id) = current_host.as_str() else {
+        log::warn!("file: 服务器主机身份暂不可验证（expected={expected_host_id}）");
+        return Ok(json_no_store(
+            StatusCode::SERVICE_UNAVAILABLE,
+            serde_json::json!({ "error": "host_unverified", "reasonCode": "host_unverified" }),
+        ));
+    };
+    if current_host_id != expected_host_id.as_str() {
+        log::warn!("file: 主机身份不符（expected={expected_host_id} current={current_host_id}）");
+        // C13 / I7：主机不符必须是**可识别**的 409，不能是空体 403 ——
+        // 前端按 409 `host_changed` 显示「重新确认主机」入口；403 只会落到
+        // 「无法预览」且无恢复路径（评审 I7 的根因）。与 session_attachment /
+        // guarded_session_messages 的同族契约一致。
+        return Ok(json_no_store(
+            StatusCode::CONFLICT,
+            serde_json::json!({ "error": "host_changed", "reasonCode": "host_changed" }),
+        ));
+    }
     // 逐窗（P3-4b）：「参数出现」即声明窗口身份——空白一律 400，不进入全局
     // `session_source` 猜 cwd。非空时走已核验逐窗分支（窗口失效/归属不符由该
     // 分支受控 404/409，不回退默认路径）。参数完全缺席保持旧行为。
     if let Some(raw_identity) = params.get("windowIdentity") {
         let identity = raw_identity.trim();
-        if identity.is_empty() {
+        if agent_type != "opencode" || identity.is_empty() {
             return Err(StatusCode::BAD_REQUEST);
         }
         #[cfg(windows)]
@@ -2168,6 +2323,9 @@ pub async fn read_file(
         // R05 复审残留：**非 DSH 工具忽略实例参数**——其他工具无实例语义，
         // 跨工具同 ID 时不得因携带实例参数而错误命中非 DSH 卡。
         let matches = |s: &crate::session::Session| {
+            if s.agent_type.tool_id() != agent_type {
+                return false;
+            }
             if s.agent_type.tool_id() != "dsh" {
                 return instance.is_none() && s.id == sid;
             }
@@ -2215,7 +2373,7 @@ pub async fn read_file(
 /// 下解析；读取前后各复核设备（撤销即拒），窗口/归属问题受控 404/409，绝不回退
 /// 全局 `session_source` 猜 cwd。安全边界同 D22：无目录级/敏感黑名单二次准入，
 /// 身份由已授权连接总闸门 + 读取前后 `device_valid_checked` + 已验 `directory`
-/// 承担，读取侧仍走普通文件检查、只读语义、双阈值与响应头沙箱。
+/// 承担，读取侧仍走普通文件检查、只读语义、20 MiB 上限与响应头沙箱。
 #[cfg(windows)]
 async fn windows_read_scoped_file(
     st: Arc<RemoteState>,
@@ -2315,7 +2473,10 @@ fn file_read_response(outcome: FileReadOutcome) -> Result<Response, StatusCode> 
             )
                 .into_response())
         }
-        FileReadOutcome::NoSession => Err(StatusCode::NOT_FOUND),
+        FileReadOutcome::NoSession => Ok(json_no_store(
+            StatusCode::NOT_FOUND,
+            serde_json::json!({"error":"live_session_required"}),
+        )),
         FileReadOutcome::Rejected(reason) => {
             // 原因细分（M5 P2-a 用户裁决「把看不了的原因写在报错的地方」）：
             // 403 + snake_case 原因码，仅已过闸设备可见；日志保留中文明细
@@ -2516,6 +2677,25 @@ pub(crate) fn read_session_messages_core(
 ///   其余工具维持「更大 limit 重拉」，更早内容仍由前端扩窗；
 /// - 文件/SQLite IO 是重活，`spawn_blocking` 包读取（sessions handler 同一先例），
 ///   不堵 tokio worker。
+pub async fn guarded_session_messages(
+    State(st): State<Arc<RemoteState>>,
+    Query(params): Query<HashMap<String, String>>,
+) -> Result<Response, StatusCode> {
+    let expected = params
+        .get("expected_host_id")
+        .map(String::as_str)
+        .unwrap_or("");
+    if expected.is_empty()
+        || expected
+            != host_id_from_payload(&(st.host_source)())
+                .as_str()
+                .unwrap_or("")
+    {
+        return Err(StatusCode::CONFLICT);
+    }
+    session_messages(State(st), Query(params)).await
+}
+
 pub async fn session_messages(
     State(st): State<Arc<RemoteState>>,
     Query(params): Query<HashMap<String, String>>,
@@ -2534,6 +2714,12 @@ pub async fn session_messages(
     else {
         return Err(StatusCode::BAD_REQUEST);
     };
+    let host_id = host_id_from_payload(&(st.host_source)());
+    if let Some(expected) = params.get("expected_host_id") {
+        if expected.is_empty() || host_id.as_str() != Some(expected.as_str()) {
+            return Err(StatusCode::CONFLICT);
+        }
+    }
     let limit = params
         .get("limit")
         .and_then(|s| s.parse().ok())
@@ -2593,6 +2779,7 @@ pub async fn session_messages(
                 &sid,
                 limit,
                 before,
+                false,
             )
             .map_err(|_| StatusCode::NOT_FOUND)
         } else {
@@ -2614,6 +2801,7 @@ pub async fn session_messages(
             // 手写 json! 恒含键会把 None 序列化成 null，按键存在性判断续页支持
             // 的消费端拿到错误信号——非 DSH 面与最旧页必须键缺席）。
             let mut payload = serde_json::json!({
+                "hostId":host_id,
                 "messages": pg.messages,
                 "truncated": pg.truncated,
             });
@@ -2649,6 +2837,71 @@ pub async fn session_messages(
 /// 单条发送正文上限（chars 计）：移动端输入框软上限的服务端兜底
 pub const MAX_SEND_CHARS: usize = 10_000;
 
+/// 终端控制请求与原生面板分开解码。旧包缺身份字段时由守卫给出可识别的错误。
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TerminalWrite<T> {
+    #[serde(default)]
+    expected_host_id: String,
+    #[serde(default)]
+    agent_type: String,
+    #[serde(flatten)]
+    payload: T,
+}
+
+/// 写之前只允许唯一的 (tool, sid) 目标。返回本次核验过的会话，避免随后按裸 SID 换目标。
+async fn terminal_write_target(
+    st: &Arc<RemoteState>,
+    sid: &str,
+    expected_host: &str,
+    agent: &str,
+) -> Result<crate::session::Session, Box<Response>> {
+    if let Some(response) = confirmed_host_guard(st, expected_host) {
+        return Err(Box::new(response));
+    }
+    let tool = agent.trim().to_lowercase();
+    if tool.is_empty() {
+        return Err(Box::new(tool_required_response()));
+    }
+    if sid.trim().is_empty() {
+        return Err(Box::new(bad_request()));
+    }
+    let source = st.clone();
+    let id = sid.trim().to_owned();
+    let scoped = tokio::task::spawn_blocking(move || {
+        let snapshot = (source.fresh_session_snapshot)(FreshSessionMode::Cached);
+        if snapshot.degraded {
+            return None;
+        }
+        Some(find_session_by_tool_sync(
+            snapshot.data.sessions,
+            &id,
+            &[tool],
+        ))
+    })
+    .await
+    .ok()
+    .flatten();
+    let session = match scoped {
+        Some(ToolScopedSession::Found(session)) => *session,
+        Some(ToolScopedSession::Missing) => {
+            return Err(Box::new(json_no_store(
+                StatusCode::NOT_FOUND,
+                serde_json::json!({"error":"no_session"}),
+            )))
+        }
+        Some(_) => return Err(Box::new(tool_mismatch_response())),
+        None => return Err(Box::new(target_changed_response())),
+    };
+    if session.agent_type == crate::session::AgentType::OpenCode {
+        return Err(Box::new(legacy_disabled_response()));
+    }
+    if session.pid == 0 && !codex_app_form(&session) {
+        return Err(Box::new(target_changed_response()));
+    }
+    Ok(session)
+}
+
 /// POST /m/api/v1/session-send 请求体（camelCase；字段全 default——缺参不触发
 /// axum 提取器 422，由 handler 统一按契约给 400 bad_request）
 /// 旧通道在本请求中的仲裁结论。
@@ -2669,8 +2922,7 @@ pub struct SessionSendReq {
     pub session_id: String,
     #[serde(default)]
     pub instance_id: Option<String>,
-    /// 可选工具限定：同 SID 多工具时由客户端传实际工具；缺省时只在同 SID 唯一
-    /// 工具下兼容，多工具返回歧义（不静默选首个/OpenCode）。
+    /// 主路由必须携带工具。缺字段交由 handler 返回 tool_required。
     #[serde(default)]
     pub agent_type: Option<String>,
     #[serde(default)]
@@ -2693,16 +2945,29 @@ pub struct SessionSendReq {
     /// 不能穿透 pending。缺省/false = 无授权（暂停且有旧队列内容时拒绝入队）。
     #[serde(default)]
     pub bypass_paused_queue: Option<bool>,
+    #[serde(default)]
+    pub expected_host_id: String,
 }
 
 /// POST /session-queue/jump 与 /retract 请求体（camelCase；item_id 走 Option——
-/// 缺参/非法由 handler 统一 400，不让 serde 提取器抢答）
+/// 缺参/非法由 handler 统一 400，不让 serde 提取器抢答）。
+/// `interruptConfirmed`：F03 repair③——运行中插队必须由前端在打断确认框点确认后
+/// 传 true；缺省 false。后端只在 `is_running` 的 claude Esc 前置路径要求 true，
+/// 否则零按键返回 `unavailable{reason:"interrupt_not_confirmed"}`。
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct QueueItemReq {
     #[serde(default)]
     pub session_id: String,
     pub item_id: Option<i64>,
+    #[serde(default)]
+    pub interrupt_confirmed: bool,
+    /// **C04 / R05**：见 [`SessionSendReq::expected_host_id`]。
+    #[serde(default)]
+    pub expected_host_id: String,
+    /// **C04 / C-6**：见 [`SessionSendReq::agent_type`]——点名操作同样必须带工具身份。
+    #[serde(default)]
+    pub agent_type: String,
 }
 
 /// 状态码 + JSON 载荷的统一 no-store 响应（本文件各端点带状态码的 Json 回执共用
@@ -2800,7 +3065,7 @@ pub(crate) fn find_session_sync(
     st: &Arc<RemoteState>,
     session_id: &str,
 ) -> Option<crate::session::Session> {
-    (st.fresh_session_source)()
+    st.fresh_session_source()
         .sessions
         .into_iter()
         .find(|s| s.id == session_id)
@@ -2831,7 +3096,7 @@ fn find_request_session(
     session_id: &str,
     instance_id: Option<&str>,
 ) -> Result<Option<crate::session::Session>, ()> {
-    let sessions = (st.fresh_session_source)().sessions;
+    let sessions = st.fresh_session_source().sessions;
     find_request_session_in_snapshot(sessions, session_id, instance_id, false, None)
 }
 
@@ -2860,6 +3125,9 @@ fn find_request_session_in_snapshot(
             Ok(first)
         };
     }
+    if sessions.len() > 1 && agent_filter.is_some() {
+        return Err(());
+    }
     if sessions.len() > 1
         && sessions
             .iter()
@@ -2881,6 +3149,7 @@ fn find_request_session_in_snapshot(
 /// session-send / send-info 专用查找：可选工具限定 + 裸 SID 多工具歧义拒绝。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SessionSendLookupError {
+    ToolMismatch,
     Ambiguous,
     Failed,
 }
@@ -2892,7 +3161,16 @@ fn find_request_session_for_send(
     agent_type: Option<&str>,
 ) -> Result<Option<crate::session::Session>, SessionSendLookupError> {
     // 只取一次快照：歧义判断与实际选中使用同一份不可变会话列表。
-    let sessions = (st.fresh_session_source)().sessions;
+    let sessions = st.fresh_session_source().sessions;
+    if let Some(tool) = agent_type {
+        if sessions.iter().any(|s| s.id == session_id)
+            && !sessions
+                .iter()
+                .any(|s| s.id == session_id && s.agent_type.tool_id() == tool)
+        {
+            return Err(SessionSendLookupError::ToolMismatch);
+        }
+    }
     // instanceId 是更强的目标限定：显式实例存在时先按实例定位，不因同 SID 还有
     // 其它工具而误挡有效 DSH 实例；只有裸 SID（无实例、无工具）才做多工具歧义拒绝。
     if agent_type.is_none() && instance_id.is_none() {
@@ -2906,6 +3184,109 @@ fn find_request_session_for_send(
     }
     find_request_session_in_snapshot(sessions, session_id, instance_id, true, agent_type)
         .map_err(|_| SessionSendLookupError::Failed)
+}
+/// **C04 / C-6**：会话身份（tool + session_id）解析结论。
+///
+/// 会话 id 只在工具内唯一（与 watcher / inject queue 的复合键口径一致），因此任何
+/// 「按 id 取第一个」的会话选取在跨工具同 id 时都会读到别的工具的会话。本枚举把
+/// 三种事实分开报，调用方据此给出可识别错误，而不是回退到按 id 撞第一个：
+/// - `Found`：快照中恰有一条 `(id, tool)` 匹配——唯一可信目标；
+/// - `Missing`：快照中没有该 id——目标不存在，既不能写也不能读；
+/// - `ToolMismatch`：该 id 存在但属于别的工具——身份不符，绝不改投；
+/// - `ToolMissing`：请求未带工具身份（旧客户端）——无从核验，必须 fail-closed。
+#[derive(Debug)]
+pub(crate) enum ToolScopedSession {
+    /// 装箱：`Session` 约 256 字节，其余变体无载荷——不装箱会被 clippy 判
+    /// `large_enum_variant`（本枚举只在错误/定位路径产生，一次分配可接受）。
+    Found(Box<crate::session::Session>),
+    Missing,
+    ToolMismatch,
+    ToolMissing,
+}
+
+/// **C04 / C-6**：按 `(session_id, agent_type)` 复合键在快照中定位会话。
+///
+/// 与 [`find_session_sync`] 的差别只有一点：**工具必填且参与匹配**。同 id 不同工具的
+/// 两条会话不再撞第一个——只有工具也相同的那条才算命中；工具不同即 `ToolMismatch`
+/// （单独成态，让调用方能给可识别原因），id 完全不在快照才 `Missing`。
+pub(crate) fn find_session_by_tool_sync(
+    sessions: impl IntoIterator<Item = crate::session::Session>,
+    session_id: &str,
+    tools: &[String],
+) -> ToolScopedSession {
+    if tools.is_empty() {
+        return ToolScopedSession::ToolMissing;
+    }
+    let mut found = None;
+    let mut id_exists = false;
+    for session in sessions {
+        if session.id != session_id {
+            continue;
+        }
+        id_exists = true;
+        if !tools
+            .iter()
+            .any(|tool| session.agent_type.tool_id() == tool)
+        {
+            continue;
+        }
+        if found.is_some() {
+            // 同 (id, tool) 双行理论上不可达（扫描层按复合键去重）；真出现时不猜，
+            // 按「无法证明唯一」处理，宁可缺失也不写。
+            return ToolScopedSession::Missing;
+        }
+        found = Some(Box::new(session));
+    }
+    match (found, id_exists) {
+        (Some(session), _) => ToolScopedSession::Found(session),
+        (None, true) => ToolScopedSession::ToolMismatch,
+        (None, false) => ToolScopedSession::Missing,
+    }
+}
+
+/// **C04 / C-6**：请求里的工具身份归一（trim + 小写；空 = 未提供）。
+pub(crate) fn normalize_tool_param(raw: Option<&String>) -> Vec<String> {
+    raw.map(|value| value.trim().to_lowercase())
+        .filter(|value| !value.is_empty())
+        .map(|value| vec![value])
+        .unwrap_or_default()
+}
+
+/// **C04 / C-6**：`tool_mismatch` 回执（目标 id 存在但属于别的工具，或工具身份
+/// 无法核验）。带可识别原因码，绝不静默退化为按 id 选取。
+pub(crate) fn tool_mismatch_response() -> Response {
+    json_no_store(
+        StatusCode::CONFLICT,
+        serde_json::json!({
+            "error": "tool_mismatch",
+            "reasonCode": "tool_mismatch",
+        }),
+    )
+}
+
+/// **C04 / C-6**：工具身份缺失回执（旧客户端未带 `agent_type`）——fail-closed。
+pub(crate) fn tool_required_response() -> Response {
+    json_no_store(
+        StatusCode::BAD_REQUEST,
+        serde_json::json!({
+            "error": "tool_required",
+            "reasonCode": "tool_required",
+        }),
+    )
+}
+
+/// **C08 / T06**：目标实例已被替换（同 SID 但 pid 不再是冻结的实例）——零写。
+///
+/// `pid` 是终端来源已有的实例证据：进程被 resume/重启后，旧页面发起的终端配置
+/// 写入不得落到新进程上（它可能已恢复成另一套模式/权限）。
+pub(crate) fn target_changed_response() -> Response {
+    json_no_store(
+        StatusCode::CONFLICT,
+        serde_json::json!({
+            "error": "target_changed",
+            "reasonCode": "target_changed",
+        }),
+    )
 }
 
 /// 附件上传拒绝码：扫描快照的项目目录与 ZCode 桥的精确绑定工作区不一致。
@@ -2971,7 +3352,8 @@ async fn legacy_policy_permit(
     let source = st.clone();
     let id = sid.to_string();
     let session = tokio::task::spawn_blocking(move || {
-        let mut matches = (source.fresh_session_source)()
+        let mut matches = source
+            .fresh_session_source()
             .sessions
             .into_iter()
             .filter(|session| session.id == id);
@@ -3302,7 +3684,7 @@ async fn replay_dsh_send_at_entry(
         ActionReceipt, ActionState, DeviceContext, SendPayload,
     };
     let action_id = req.action_id.as_deref().filter(|id| !id.is_empty())?;
-    if !st.dsh_control.is_wired() {
+    if req.agent_type.as_deref() != Some("dsh") || !st.dsh_control.is_wired() {
         return None;
     }
     let dsh_target = req.instance_id.is_some()
@@ -3364,30 +3746,13 @@ async fn replay_dsh_send_at_entry(
 /// `spawn_blocking` 任务本身异常（panic/取消）时内核没有结论。两者不能折叠成同一个
 /// `Failed(..)` + `item_id=None` 形状：`item_id=None` 同时是「in-flight 守卫让位 →
 /// Deferred」的合法形状，折叠后任务异常会被误当成一次本轮真实投递的失败结论。
-/// 保留独立变体后，任务异常只写独立审计、回执状态一律交给 B 的持久行
-/// （PendingReady → queued / PendingUnknown → unknown / Missing → unknown）——
+/// 任务异常只写独立审计，回执一律为 unknown，保留 itemId 供核对。
 /// 闭包可能已在异常前写入终端，failed 会诱导用户重发（双发）。
 enum DirectSendAttempt {
     /// 投递内核返回了明确报告（含让位 Deferred——此时 `item_id=None` 是合法形状）。
-    Reported(crate::inject::queue::FlushReport),
+    Reported(crate::inject::queue::DispatchResult),
     /// 阻塞任务异常（`JoinError`）：没有可归因到任何队列行的投递结论。
     TaskFailed(String),
-}
-
-/// `session-queue/jump` 阻塞投递任务的结束形态（复审 Major 4，仿 `DirectSendAttempt`）。
-///
-/// jump 闭包持有 in-flight 守卫并执行点名投递；`JoinError` 时任务**可能已在
-/// panic/取消前完成注入**（或断连后仍被后台跑完）。因此任务异常既不能折叠成
-/// `Deferred`（持久行 `PendingReady` 会回 `queued`，诱导客户端重试 = 双发），
-/// 也不能折叠成 `Failed`（已注入却报失败同样诱导重发）。必须显式分流：任务异常
-/// 一律回 `unknown`，投递结论只认闭包正常返回的报告 + 持久行状态。
-/// `JoinError` 的 panic 文本只进服务端日志（诊断用），**不**随变体携带——远程
-/// 回执只给固定错误码与核对提示，不向客户端暴露内部 panic 原文。
-enum DirectJumpAttempt {
-    /// 投递内核返回了明确报告（含守卫让位/已被消费的 Deferred）。
-    Reported(crate::inject::queue::FlushReport),
-    /// 阻塞任务异常（`JoinError`）：本次投递是否发生未知，不可按可重试失败处理。
-    TaskFailed,
 }
 
 /// POST /m/api/v1/session-send（W4 直发/入队分派）：
@@ -3434,6 +3799,17 @@ pub async fn session_send(
     {
         return bad_request();
     }
+
+    if let Some(response) = confirmed_host_guard(&st, &req.expected_host_id) {
+        return response;
+    }
+    let Some(request_tool) = normalize_tool_param(req.agent_type.as_ref()).pop() else {
+        return tool_required_response();
+    };
+    if req.instance_id.is_some() && request_tool != "dsh" {
+        return tool_mismatch_response();
+    }
+    req.agent_type = Some(request_tool);
     let Some((device_id, device_name)) = device_identity(&st, &headers) else {
         return forbidden_defense();
     };
@@ -3489,6 +3865,7 @@ pub async fn session_send(
     };
     let session = match session {
         Ok(Some(session)) => session,
+        Err(SessionSendLookupError::ToolMismatch) => return tool_mismatch_response(),
         missing => {
             if let Some(response) =
                 replay_dsh_send_at_entry(&st, &req, &sid, &device_id, &device_name, true).await
@@ -3873,7 +4250,8 @@ pub async fn session_send(
                 now,
             )
         };
-        let pos = crate::database::dao::inject_queue::pending_position_conn(c, &sid, id)?;
+        let pos = crate::database::dao::inject_queue::visible_for_session_tool_conn(c, &sid, &tool)
+            .len() as i64;
         Ok((id, pos, false, LegacyArbitration::Proceed))
     });
     let (item_id, position, route_changed, arbitration) = match enqueued {
@@ -4042,248 +4420,40 @@ pub async fn session_send(
         let flush_st = st.clone();
         let flush_sid = sid.clone();
         let flush_tool = tool.clone();
-        let report = match policy::spawn_blocking(_policy_permit.clone(), move || {
-            // 凭据随阻塞闭包持有到整个生命周期结束（含可能已提交的投递）。
+
+        let attempt = match policy::spawn_blocking(_policy_permit.clone(), move || {
             let _exit = dispatch_exit;
             // 守卫必须是闭包第一条语句：宿主与投递同栈，handler future 因断连被 drop
             // 也不会提前释放——detached 旧投递全程占位，新触发取不到名额即让位
             let Some(_guard) = crate::inject::queue::try_acquire_inflight(&flush_sid) else {
                 // flush 循环 / detached 旧投递正在投递该会话：本条保持入队（进行中的
-                // 那次已覆盖该会话队首，下一跃迁接力本条）——不谎报 delivered
-                return crate::inject::queue::FlushReport {
+                // 那次已覆盖该会话队首，下一跃迁接力本条），Deferred → 下方 queued 映射
+                // ——不谎报 delivered
+                return crate::inject::queue::DispatchResult {
                     outcome: crate::inject::queue::FlushOutcome::Deferred,
-                    item_id: None,
+                    attempted_item_id: None,
+                    release_warning: None,
+                    written_stage: None,
                 };
             };
-            crate::inject::queue::flush_one_reporting_production_for_tool(
+            crate::inject::queue::flush_one_detailed_scoped(
                 &flush_st,
                 &flush_sid,
-                &flush_tool,
                 false,
+                &flush_tool,
             )
         })
         .await
         {
-            Ok(report) => DirectSendAttempt::Reported(report),
-            Err(e) => {
-                log::error!("session-send 直发任务异常: {e}");
-                DirectSendAttempt::TaskFailed("RAPI_INTERNAL_TASK: 内部任务异常".to_string())
+            Ok(dispatch) => DirectSendAttempt::Reported(dispatch),
+            Err(error) => {
+                log::error!("session-send 直发任务异常: {error}");
+                DirectSendAttempt::TaskFailed("RAPI_INTERNAL_TASK: 内部任务异常".into())
             }
         };
-        // Task 7a 评审 I-B（复审 Major 4 修订）：阻塞任务本身异常时没有任何「本次
-        // 实际处理了哪一行」的结论（`item_id=None` 不能区分「守卫让位」与「任务崩
-        // 了」）。分类：
-        // 1) 守卫让位 / Deferred / Suspended（`Reported` 且 `item_id=None`）→ 走
-        //    下方「B 仍 PendingReady → queued」的持久状态兜底；
-        // 2) 任务异常（`TaskFailed`）→ **不得直接回 failed**：阻塞闭包可能在
-        //    panic/取消前已把正文写进终端（或已提交后丢回执），failed 会诱导用户
-        //    重发 = 双发。非 OpenCode 只额外写一条独立审计
-        //    （result=failed:RAPI_INTERNAL_TASK，说明「内部任务异常」这一事实），
-        //    回执状态与 OpenCode 一样由 B 的持久行决定（PendingReady → queued /
-        //    PendingUnknown → unknown / Missing → unknown / Sent → submitted）；
-        //    不变量：只按持久行决定回执，不把任务异常当可重试失败，也不把任何 A
-        //    的 FlushOutcome 归给 B（占位报告 `item_id=None` 不会被下方「本次处理
-        //    的就是 B」分支消费）；
-        // 3) 本次实际处理的就是 B（`Reported` 且 `item_id=Some(item_id)`）→ 走下方
-        //    既有 outcome 映射。
-        let report = match report {
-            DirectSendAttempt::Reported(report) => report,
+        let dispatch = match attempt {
+            DirectSendAttempt::Reported(dispatch) => dispatch,
             DirectSendAttempt::TaskFailed(error) => {
-                if tool != "opencode" {
-                    // 独立审计只陈述任务自身异常，不是 B 的投递结论。
-                    endpoint_audit(
-                        &st,
-                        &device_id,
-                        &device_name,
-                        &tool,
-                        &sid,
-                        &content,
-                        audit_action_for(&req.text, "send"),
-                        &format!("failed:{error}"),
-                    );
-                }
-                crate::inject::queue::FlushReport {
-                    outcome: crate::inject::queue::FlushOutcome::Failed(error),
-                    item_id: None,
-                }
-            }
-        };
-        // Task 7a：B 的回执**只依据 B 自己的持久状态**。本次 flush 可能实际发送
-        // 的是队首 A（B 触发 A），也可能 B 已被并发投递/撤回；绝不能把 A 的
-        // FlushOutcome 套到 B 上，更不能据此写 B 的成功审计。
-        let (b_state, b_position) = match st.store.with(|conn| {
-            crate::database::dao::inject_queue::queue_item_view_conn(conn, &sid, item_id)
-        }) {
-            Ok(view) => view,
-            Err(e) => {
-                log::warn!("session-send 读取队列项 {item_id} 状态失败: {e}");
-                return json_no_store(
-                    StatusCode::OK,
-                    serde_json::json!({
-                        "status": "unknown",
-                        "itemId": item_id,
-                        "error": format!("QUEUE_DELIVERY_UNKNOWN: 队列项状态读取失败：{e}"),
-                    }),
-                );
-            }
-        };
-        // 本次确实选中了 B，但 B 仍显示 ready——结算/状态不一致，不得回 queued。
-        if report.item_id == Some(item_id)
-            && b_state == crate::database::dao::inject_queue::QueueItemState::PendingReady
-            && matches!(
-                &report.outcome,
-                crate::inject::queue::FlushOutcome::Sent
-                    | crate::inject::queue::FlushOutcome::Submitted
-                    | crate::inject::queue::FlushOutcome::Failed(_)
-                    | crate::inject::queue::FlushOutcome::NotDelivered(_)
-            )
-        {
-            return json_no_store(
-                StatusCode::OK,
-                serde_json::json!({
-                    "status": "unknown",
-                    "itemId": item_id,
-                    "error": "QUEUE_DELIVERY_UNKNOWN: 派发已尝试但队列项未落结算",
-                }),
-            );
-        }
-        // 非 OpenCode：本次 flush 实际处理的就是 B 时，恢复 HEAD 的 outcome 回执
-        // 语义（Sent→delivered / Submitted→submitted / Failed→failed /
-        // Deferred→queued）。持久行只有 sent_at 一个成功终态，无法区分
-        // Sent/Submitted，不能拿来替代本次确认结论。
-        if report.item_id == Some(item_id) && tool != "opencode" {
-            return match &report.outcome {
-                crate::inject::queue::FlushOutcome::Sent => {
-                    endpoint_audit(
-                        &st,
-                        &device_id,
-                        &device_name,
-                        &tool,
-                        &sid,
-                        &content,
-                        audit_action_for(&req.text, "send"),
-                        "ok",
-                    );
-                    json_no_store(
-                        StatusCode::OK,
-                        serde_json::json!({
-                            "status": "delivered",
-                            "itemId": item_id,
-                            "pairingHint": pairing_hint,
-                        }),
-                    )
-                }
-                crate::inject::queue::FlushOutcome::Submitted => {
-                    endpoint_audit(
-                        &st,
-                        &device_id,
-                        &device_name,
-                        &tool,
-                        &sid,
-                        &content,
-                        audit_action_for(&req.text, "send"),
-                        "unconfirmed",
-                    );
-                    json_no_store(
-                        StatusCode::OK,
-                        serde_json::json!({ "status": "submitted", "itemId": item_id }),
-                    )
-                }
-                crate::inject::queue::FlushOutcome::Failed(e) => {
-                    endpoint_audit(
-                        &st,
-                        &device_id,
-                        &device_name,
-                        &tool,
-                        &sid,
-                        &content,
-                        audit_action_for(&req.text, "send"),
-                        &format!("failed:{e}"),
-                    );
-                    json_no_store(
-                        StatusCode::OK,
-                        serde_json::json!({
-                            "status": "failed",
-                            "itemId": item_id,
-                            "error": e,
-                        }),
-                    )
-                }
-                crate::inject::queue::FlushOutcome::NotDelivered(reason) => {
-                    endpoint_audit(
-                        &st,
-                        &device_id,
-                        &device_name,
-                        &tool,
-                        &sid,
-                        &content,
-                        audit_action_for(&req.text, "send"),
-                        &format!("aborted:{reason}"),
-                    );
-                    json_no_store(
-                        StatusCode::OK,
-                        serde_json::json!({
-                            "status": "failed",
-                            "itemId": item_id,
-                            "error": format!(
-                                "QUEUE_NOT_DELIVERED: 未投递：{reason}，请人工确认"
-                            ),
-                        }),
-                    )
-                }
-                crate::inject::queue::FlushOutcome::Deferred
-                | crate::inject::queue::FlushOutcome::Suspended => {
-                    endpoint_audit(
-                        &st,
-                        &device_id,
-                        &device_name,
-                        &tool,
-                        &sid,
-                        &content,
-                        audit_action_for(&req.text, "queue"),
-                        "ok",
-                    );
-                    json_no_store(
-                        StatusCode::OK,
-                        serde_json::json!({
-                            "status": "queued",
-                            "itemId": item_id,
-                            "position": b_position,
-                        }),
-                    )
-                }
-            };
-        }
-        return match b_state {
-            crate::database::dao::inject_queue::QueueItemState::Missing => json_no_store(
-                StatusCode::OK,
-                serde_json::json!({
-                    "status": "unknown",
-                    "itemId": item_id,
-                    "error": "QUEUE_DELIVERY_UNKNOWN: 队列项已不在持久队列，无法确认结果",
-                }),
-            ),
-            crate::database::dao::inject_queue::QueueItemState::PendingReady => json_no_store(
-                StatusCode::OK,
-                serde_json::json!({
-                    "status": "queued",
-                    "itemId": item_id,
-                    "position": b_position,
-                }),
-            ),
-            crate::database::dao::inject_queue::QueueItemState::PendingUnknown => {
-                // A 的错误串只允许在 report 实际处理的就是 B 时引用；A 的失败
-                // 不得冒充 B 的原因。
-                let error = if report.item_id == Some(item_id) {
-                    match &report.outcome {
-                        crate::inject::queue::FlushOutcome::Failed(e) => e.clone(),
-                        _ => format!(
-                            "QUEUE_DELIVERY_UNKNOWN: 队列项 {item_id} 已认领/冻结但尚未结算"
-                        ),
-                    }
-                } else {
-                    format!("QUEUE_DELIVERY_UNKNOWN: 队列项 {item_id} 已认领/冻结但尚未结算")
-                };
                 endpoint_audit(
                     &st,
                     &device_id,
@@ -4292,37 +4462,56 @@ pub async fn session_send(
                     &sid,
                     &content,
                     audit_action_for(&req.text, "send"),
-                    "unconfirmed",
+                    "unknown",
                 );
-                json_no_store(
+                return json_no_store(
                     StatusCode::OK,
-                    serde_json::json!({
-                        "status": "unknown",
-                        "itemId": item_id,
-                        "error": error,
-                    }),
-                )
+                    serde_json::json!({"status":"unknown","itemId":item_id,"error":error}),
+                );
             }
-            crate::database::dao::inject_queue::QueueItemState::Sent => {
-                // 非 OpenCode 的 sent_at 不区分 Sent/Submitted；本次请求没有实际
-                // 处理 B（B 由并发路径结算）时只能给中性 submitted，不能冒充本请求
-                // 已确认送达。
-                if tool != "opencode" {
-                    endpoint_audit(
-                        &st,
-                        &device_id,
-                        &device_name,
-                        &tool,
-                        &sid,
-                        &content,
-                        audit_action_for(&req.text, "send"),
-                        "unconfirmed",
-                    );
-                    return json_no_store(
-                        StatusCode::OK,
-                        serde_json::json!({ "status": "submitted", "itemId": item_id }),
-                    );
-                }
+        };
+        let report: crate::inject::queue::FlushReport = dispatch.clone().into();
+        let owns_result = report.item_id == Some(item_id);
+        let outcome = report.outcome;
+        // 已写入但控制台复位失败的独立警告（不影响 status 终态）。
+        let release_warning = dispatch.release_warning;
+        // P1-4 五态精确映射（D7/T3 增 Submitted）：Sent/Submitted/Failed/
+        // Deferred/Suspended → delivered/submitted/failed/queued/queued；守卫忙
+        // 让位归 Deferred，与黄态/挂起同臂——单臂收敛（原 handler 帧守卫的
+        // Some/None 双臂已删，审计 queue|ok 口径不变）
+        // **R01 修复轮 5（Important 2）**：三个「对本次条目」的终态臂（Sent /
+        // Submitted / 通用 Failed）都必须受 `owns_result` 约束。若本次 flush 实际
+        // 尝试的是更早的队首 B，那么：
+        // - 把 B 的 delivered 回给 C = 谎报 C 已送达（C 其实还在排队）；
+        // - 把 B 的 failed 回给 C = 诱导用户重发 C（而 C 从未被尝试）；
+        // - 两种都会写以 **C 的内容** 为载体的 send 成功/失败审计，污染溯源。
+        // 正确语义：C 只是正常入队 → 回 queued + 如实说明，且**不写 send 审计**
+        // （action=queue 与既有「运行中留队」同口径）。
+        let queued_receipt = |st: &Arc<RemoteState>, sid: &str, item_id: i64| {
+            let pos = st.store.with(|c| {
+                crate::database::dao::inject_queue::visible_for_session_tool_conn(c, sid, &tool)
+                    .iter()
+                    .position(|i| i.id == item_id)
+                    .map_or(0, |p| p as i64 + 1)
+            });
+            json_no_store(
+                StatusCode::OK,
+                serde_json::json!({
+                    "status": "queued",
+                    "itemId": item_id,
+                    "position": pos,
+                }),
+            )
+        };
+        return match outcome {
+            crate::inject::queue::FlushOutcome::Sent if !owns_result => {
+                log::info!(
+                    "session-send：本次尝试的是更早的队首（item={:?}），新条目 {item_id} 正常排队（该次已送达）",
+                    dispatch.attempted_item_id
+                );
+                queued_receipt(&st, &sid, item_id)
+            }
+            crate::inject::queue::FlushOutcome::Sent => {
                 endpoint_audit(
                     &st,
                     &device_id,
@@ -4333,16 +4522,38 @@ pub async fn session_send(
                     audit_action_for(&req.text, "send"),
                     "ok",
                 );
+                // C7：成功回执附配对提示（恒在场 true/false；未命中 = false = 无提示）。
+                // 只挂 delivered 臂——queued/submitted/failed 均非「成功投递」回执，
+                // 字段形态保持不变（自裁决登记）。
                 json_no_store(
                     StatusCode::OK,
                     serde_json::json!({
                         "status": "delivered",
-                        "itemId": item_id,
                         "pairingHint": pairing_hint,
+                        // 第八轮复审 Important 1：已确认送达 + 控制台复位失败 → 仍是
+                        // delivered（排障警告独立字段，不改变终态、不诱导重发）。
+                        "releaseWarning": release_warning.map(|code| {
+                            format!("INJECT_ATTACH_RELEASE_FAILED: 已送达但终端控制台复位失败（0x{code:08X}），附加态不确定——请人工核对终端")
+                        }),
                     }),
                 )
             }
-            crate::database::dao::inject_queue::QueueItemState::Submitted => {
+            // D7/T3 中性回执（验收问题 #5）：注入 Ok + 戳未中 + 屏读无滞留草稿 =
+            // 消息已被 TUI 收进内部队列（已投递未确认）——不冒充 delivered（未确认
+            // 落盘）也不冒充 failed（防重警示会诱导重试 = 双发）；行已 mark_sent
+            // 消费退出 pending（settle 落账 result=unconfirmed），队列无残留
+            crate::inject::queue::FlushOutcome::Submitted { .. } if !owns_result => {
+                log::info!(
+                    "session-send：本次尝试的是更早的队首（item={:?}），新条目 {item_id} 正常排队（该次已投递未确认）",
+                    dispatch.attempted_item_id
+                );
+                queued_receipt(&st, &sid, item_id)
+            }
+            crate::inject::queue::FlushOutcome::Submitted {
+                confirm_floor_ts,
+                confirm_body,
+                confirm_signature_enabled,
+            } => {
                 endpoint_audit(
                     &st,
                     &device_id,
@@ -4355,10 +4566,124 @@ pub async fn session_send(
                 );
                 json_no_store(
                     StatusCode::OK,
-                    serde_json::json!({ "status": "submitted", "itemId": item_id }),
+                    serde_json::json!({
+                        "status": "submitted",
+                        "confirmFloorTs": confirm_floor_ts,
+                        "confirmBody": confirm_body,
+                        "confirmSignatureEnabled": confirm_signature_enabled,
+                        // 已写入 + 复位失败：中性 submitted 不变，故障独立警告
+                        "releaseWarning": release_warning.map(|code| {
+                            format!("INJECT_ATTACH_RELEASE_FAILED: 已写入但终端控制台复位失败（0x{code:08X}），附加态不确定——请人工核对终端")
+                        }),
+                    }),
                 )
             }
-            crate::database::dao::inject_queue::QueueItemState::Failed(reason) => {
+            // **R01 修复轮 6（Important 2）：正文已写出但 sent_at 落账失败也必须带
+            // itemId 回执。**
+            //
+            // 形态：`persist_sent_state` 的 `QUEUE_SENT_PERSIST_FAIL`（mark_sent 失败，
+            // recovery 已尽力持久化）经 `flush_one_full` 的 settle 错误上抛成
+            // `Failed(e)`（修复轮 5 的 Important 4 统一了这条上抛路径）。若落到通用
+            // failed 臂，回执只有 error 文案、**没有 itemId**：前端走「可重试」路径、
+            // 不轮询，而这条消息的正文其实**已经写进终端**——用户既看不到那一行，
+            // 也拿不到「可能已发送，勿重发」的警示。
+            //
+            // 故这里回 `unavailable{itemId,position,reason:"sent_persist_failed"}`：
+            // 前端 `localStateForUnavailable` 把它映射成 `unknown` 并持续轮询，
+            // `/session-queue` 的 recovery 投影也会如实给出同一原因码。
+            crate::inject::queue::FlushOutcome::Failed(e)
+                if owns_result && e.contains(crate::inject::queue::ERR_QUEUE_SENT_PERSIST_FAIL) =>
+            {
+                let pos = st.store.with(|c| {
+                    crate::database::dao::inject_queue::visible_for_session_tool_conn(
+                        c, &sid, &tool,
+                    )
+                    .iter()
+                    .position(|i| i.id == item_id)
+                    .map_or(0, |p| p as i64 + 1)
+                });
+                json_no_store(
+                    StatusCode::OK,
+                    serde_json::json!({
+                        "status": "unavailable",
+                        "itemId": item_id,
+                        "position": pos,
+                        "reason": crate::inject::queue::HELD_REASON_SENT_PERSIST_FAILED,
+                    }),
+                )
+            }
+            // **R01 修复轮 4（Important 1）：保留写入失败也必须带 itemId 回执。**
+            //
+            // 形态：`Held` 落库失败（含 reserve+held 双写失败）被 settle 改判为
+            // `Failed(QUEUE_HELD_PERSIST_FAIL…)`。这类失败**不是**「行已退出队列、
+            // 可原样重发」——按 round 3 的处置，行仍留在库里可见（`failed` 不写），
+            // 只由进程内 forced-held 阻止自动重领。
+            //
+            // 若按普通 failed 回执（只有 error 文案、无 itemId），前端会走「可重试」
+            // 路径且不知道该拉哪一条；列表本来为空时用户就永远看不到那条可撤回/编辑
+            // 的行。故这里回 unavailable + itemId + 稳定原因码，让前端走与
+            // reserve_persist_failed 完全相同的处置（不 upsert pending、显示原因、
+            // 主动重拉 + 轮询）。
+            //
+            // **R01 修复轮 5（Important 4）**：`QUEUE_FAILED_PERSIST_FAIL`（失败状态
+            // 也写不进库）同属这一类——行既没变 failed、也没变 sent，仍是 reserved/
+            // pending，且不会轮询。若只回 failed{error}（无 itemId），前端既不知道
+            // 拉哪一条也不会轮询，行就永远不出现。同样回 unavailable + itemId。
+            crate::inject::queue::FlushOutcome::Failed(e)
+                if owns_result && e.contains(crate::inject::queue::ERR_QUEUE_HELD_PERSIST_FAIL) =>
+            {
+                let pos = st.store.with(|c| {
+                    crate::database::dao::inject_queue::visible_for_session_tool_conn(
+                        c, &sid, &tool,
+                    )
+                    .iter()
+                    .position(|i| i.id == item_id)
+                    .map_or(0, |p| p as i64 + 1)
+                });
+                json_no_store(
+                    StatusCode::OK,
+                    serde_json::json!({
+                        "status": "unavailable",
+                        "itemId": item_id,
+                        "position": pos,
+                        "reason": crate::inject::queue::HELD_REASON_HELD_PERSIST_FAILED,
+                    }),
+                )
+            }
+            crate::inject::queue::FlushOutcome::Failed(e)
+                if owns_result
+                    && e.contains(crate::inject::queue::ERR_QUEUE_FAILED_PERSIST_FAIL) =>
+            {
+                let pos = st.store.with(|c| {
+                    crate::database::dao::inject_queue::visible_for_session_tool_conn(
+                        c, &sid, &tool,
+                    )
+                    .iter()
+                    .position(|i| i.id == item_id)
+                    .map_or(0, |p| p as i64 + 1)
+                });
+                json_no_store(
+                    StatusCode::OK,
+                    serde_json::json!({
+                        "status": "unavailable",
+                        "itemId": item_id,
+                        "position": pos,
+                        "reason": crate::inject::queue::REASON_FAILED_PERSIST_FAILED,
+                    }),
+                )
+            }
+            // 通用失败但不是本次条目（队首是更早的 B）：C 仍正常排队。
+            // **不得**把 B 的失败套给 C（那会诱导用户重发一条从未被尝试的消息），
+            // 也不得以 C 的内容写 send failed 审计。
+            crate::inject::queue::FlushOutcome::Failed(e) if !owns_result => {
+                log::info!(
+                    "session-send：本次尝试的是更早的队首（item={:?}），新条目 {item_id} 正常排队；该次失败原因={e}",
+                    dispatch.attempted_item_id
+                );
+                queued_receipt(&st, &sid, item_id)
+            }
+            // 注入/确认失败（行已 mark_failed，队列无残留——回执可重试，W1/W4）
+            crate::inject::queue::FlushOutcome::Failed(e) => {
                 endpoint_audit(
                     &st,
                     &device_id,
@@ -4367,14 +4692,128 @@ pub async fn session_send(
                     &sid,
                     &content,
                     audit_action_for(&req.text, "send"),
-                    &format!("failed:{reason}"),
+                    &format!("failed:{e}"),
                 );
                 json_no_store(
                     StatusCode::OK,
+                    serde_json::json!({ "status": "failed", "error": e }),
+                )
+            }
+            // **R02 修复轮次 1：正文已写入但接力屏障提交失败** → 必须回带 itemId 的
+            // `unavailable{barrier_persist_failed}`（前端映射 unknown 并持续轮询）。
+            // 落到通用 failed 臂会让前端提示「可重试」并停止轮询，而正文其实已经在
+            // 终端里；行也仍然保留占位（重启后阻塞后继）。
+            crate::inject::queue::FlushOutcome::HeldReserved(reason) if owns_result => {
+                let pos = st.store.with(|c| {
+                    crate::database::dao::inject_queue::visible_for_session_tool_conn(
+                        c, &sid, &tool,
+                    )
+                    .iter()
+                    .position(|i| i.id == item_id)
+                    .map_or(0, |p| p as i64 + 1)
+                });
+                json_no_store(
+                    StatusCode::OK,
                     serde_json::json!({
-                        "status": "failed",
+                        "status": "unavailable",
                         "itemId": item_id,
-                        "error": reason,
+                        "position": pos,
+                        "reason": reason,
+                    }),
+                )
+            }
+            // 不是本次条目（队首是更早的 B）：新条目 C 正常排队
+            crate::inject::queue::FlushOutcome::HeldReserved(reason) => {
+                log::info!(
+                    "session-send：本次尝试的是更早的队首（item={:?}），新条目 {item_id} 正常排队；队首屏障提交失败={reason}",
+                    dispatch.attempted_item_id
+                );
+                queued_receipt(&st, &sid, item_id)
+            }
+            // **R01 修复轮 1（Important 2）：Held 不再并入 queued**。
+            // Held 的语义是「本次未发送、行已被服务端保留」——把正文确定没写进去
+            // （reserve_persist_failed / 各种 stop 证据不足）回成 queued，前端会乐观
+            // 造一条 pending 行，显示「待发送」并可被自动/手动重试，与后端实际状态
+            // （held）不符，也掩盖了写入失败。回 `unavailable` + 稳定原因码，前端按
+            // 码映射状态、不置 pending、不提示普通重试。
+            //
+            // **R01 修复轮 2（Important 2）**：只有本次确实尝试了刚入队的这一条，
+            // 才允许回 unavailable。若队首是更早的 B（本次实际尝试 B），C 自己只是
+            // 正常排队——必须回 queued，否则前端会把 C 标成「不可用/待人工处理」。
+            crate::inject::queue::FlushOutcome::Held(reason) if owns_result => {
+                let pos = st.store.with(|c| {
+                    crate::database::dao::inject_queue::visible_for_session_tool_conn(
+                        c, &sid, &tool,
+                    )
+                    .iter()
+                    .position(|i| i.id == item_id)
+                    .map_or(0, |p| p as i64 + 1)
+                });
+                json_no_store(
+                    StatusCode::OK,
+                    serde_json::json!({
+                        "status": "unavailable",
+                        "itemId": item_id,
+                        "position": pos,
+                        "reason": reason,
+                    }),
+                )
+            }
+            // Held 但**不是**本次入队的条目被保留（队首是 B）：C 仍在队尾正常排队。
+            // 这条必须走 queued 臂（不写 send 审计，与 Deferred 同口径）。
+            crate::inject::queue::FlushOutcome::Held(reason) => {
+                log::info!(
+                    "session-send：本次尝试的是更早的队首（item={:?}），新条目 {item_id} 正常排队；队首保留原因={reason}",
+                    dispatch.attempted_item_id
+                );
+                let pos = st.store.with(|c| {
+                    crate::database::dao::inject_queue::visible_for_session_tool_conn(
+                        c, &sid, &tool,
+                    )
+                    .iter()
+                    .position(|i| i.id == item_id)
+                    .map_or(0, |p| p as i64 + 1)
+                });
+                json_no_store(
+                    StatusCode::OK,
+                    serde_json::json!({
+                        "status": "queued",
+                        "itemId": item_id,
+                        "position": pos,
+                    }),
+                )
+            }
+            // Deferred/Suspended（含守卫忙让位 / R01 CAS 输家）：行保持「未消费」语义
+            // 等会话回来/下个跃迁，回 queued + 实时位次。
+            crate::inject::queue::FlushOutcome::Deferred
+            | crate::inject::queue::FlushOutcome::Suspended => {
+                endpoint_audit(
+                    &st,
+                    &device_id,
+                    &device_name,
+                    &tool,
+                    &sid,
+                    &content,
+                    audit_action_for(&req.text, "queue"),
+                    "ok",
+                );
+                // position = 该条目在 pending 队列中的位次（第 1 位 = 1，评审 Minor 5
+                // ——len() 会把队首误报为 1 条以后）；并发消费致条目已不在 pending →
+                // 0（**前端 Task 8 须容忍 0**：语义为「已不在队列，由投递循环接力」）
+                let pos = st.store.with(|c| {
+                    crate::database::dao::inject_queue::visible_for_session_tool_conn(
+                        c, &sid, &tool,
+                    )
+                    .iter()
+                    .position(|i| i.id == item_id)
+                    .map_or(0, |p| p as i64 + 1)
+                });
+                json_no_store(
+                    StatusCode::OK,
+                    serde_json::json!({
+                        "status": "queued",
+                        "itemId": item_id,
+                        "position": pos,
                     }),
                 )
             }
@@ -4896,6 +5335,7 @@ pub async fn session_send_info(
     .await
     {
         Ok(Ok(v)) => v,
+        Ok(Err(SessionSendLookupError::ToolMismatch)) => return tool_mismatch_response(),
         Ok(Err(SessionSendLookupError::Ambiguous | SessionSendLookupError::Failed)) => {
             return json_no_store(
                 StatusCode::FORBIDDEN,
@@ -5306,6 +5746,62 @@ pub async fn session_send_info(
 /// GET /m/api/v1/session-queue?session_id=（W4 排队视图）：该会话全部待发消息
 /// FIFO（position = 1 起的队位；content 已是入队时 compose 完成的最终注入文本）。
 /// 轻量 SQLite 查询（pending_for_session），无需 spawn_blocking（host handler 同口径）。
+///
+/// **行状态四态（`state` 字段）**：
+/// - `pending`：可自动派发；
+/// - `held`：F03 硬门保留（正文未写入，用户可显式重试/撤回/编辑）；
+/// - `reserved`：R01 派发占位中（正文写入前的持久占位；自动路径不得领取，普通
+///   jump 让位——它意味着另一次派发正在进行，或上次派发在落账前崩溃）；
+/// - `unknown`：R01 恢复态（正文可能已写入但状态落账失败，如
+///   `recovery_reason=sent_persist_failed`）。**必须人工核对终端**，普通 jump 仍被
+///   挡住，只允许撤回/编辑后新建。
+///
+/// 四个状态都带 `reason` 供前端映射文案；`reserved` 由后端合成原因码
+/// `dispatch_reserved`（DB 只存时间戳，没有 reason 列——不加列表示"原因"是因为
+/// 语义唯一，不猜）。
+pub async fn guarded_session_queue(
+    State(st): State<Arc<RemoteState>>,
+    Query(params): Query<HashMap<String, String>>,
+) -> Response {
+    let expected = params
+        .get("expected_host_id")
+        .map(String::as_str)
+        .unwrap_or("");
+    if expected.is_empty() || host_id_from_payload(&(st.host_source)()).as_str() != Some(expected) {
+        return StatusCode::CONFLICT.into_response();
+    }
+    let sid = params.get("session_id").map(String::as_str).unwrap_or("");
+    let agent = params.get("agent_type").map(String::as_str).unwrap_or("");
+    if agent.trim().is_empty() {
+        return tool_required_response();
+    }
+    if sid.trim().is_empty() {
+        return bad_request();
+    }
+    // **C04 / C-6**：工具必须参与匹配——同 id 不同工具的会话不得共享队列。
+    match find_session_by_tool_sync(
+        (st.session_source)().sessions,
+        sid,
+        &[agent.trim().to_lowercase()],
+    ) {
+        ToolScopedSession::Found(_) => {}
+        _ => {
+            // 挂起或已离线会话仍可按持久行身份查看和撤回，不能放宽到同 SID 的其他工具。
+            if st.store.with(|c| {
+                crate::database::dao::inject_queue::visible_for_session_tool_conn(
+                    c,
+                    sid,
+                    &agent.trim().to_lowercase(),
+                )
+                .is_empty()
+            }) {
+                return StatusCode::NOT_FOUND.into_response();
+            }
+        }
+    }
+    session_queue(State(st), Query(params)).await
+}
+
 pub async fn session_queue(
     State(st): State<Arc<RemoteState>>,
     Query(params): Query<HashMap<String, String>>,
@@ -5317,73 +5813,165 @@ pub async fn session_queue(
     else {
         return bad_request();
     };
-    let items = st
-        .store
-        .with(|c| crate::database::dao::inject_queue::pending_for_session_conn(c, &sid));
-    let mut positions: HashMap<String, i64> = HashMap::new();
+    // **C04 / C-6**：队列是会话级共享但**行带工具**——跨工具同 id 时按裸 session_id
+    // 查询会混列（另一工具的待发行出现在本页、位次把别人的行也算进来）。列表必须
+    // 按 (session_id, agent_type) 取；旧客户端不带 agent_type → fail-closed，不回退
+    // 到混列视图。
+    let tools = normalize_tool_param(params.get("agent_type"));
+    if tools.is_empty() {
+        return tool_required_response();
+    }
+    let tool = tools[0].clone();
+    if tool == "opencode" {
+        return json_no_store(
+            StatusCode::OK,
+            serde_json::json!({"items":[],"hostId":host_id_from_payload(&(st.host_source)())}),
+        );
+    }
+    let items = st.store.with(|c| {
+        crate::database::dao::inject_queue::visible_for_session_tool_conn(c, &sid, &tool)
+    });
     let views: Vec<serde_json::Value> = items
         .iter()
-        .filter(|item| item.agent_type != "opencode")
-        .map(|it| {
-            // D8 待发队列按已验证原窗划分的授权/可见性由架构师另行裁决；本切片
-            // 不放开裸 SID GET 的授权面，保持既有投影字段不变。
-            // 位置按实际持久行工具分别计数（同 SID 不同工具各自 FIFO）。
-            let position = positions.entry(it.agent_type.clone()).or_insert(0);
-            *position += 1;
-            serde_json::json!({
+        .enumerate()
+        .map(|(i, it)| {
+            // F03 repair round 3/4/5：held 行持久可见，带 state + reason。
+            // **sent_persist_failed 优先于任何 DB 旧 held_reason**——显式重试写入正文
+            // 成功但 mark_sent 失败时，DB 仍留着旧的 stop_unconfirmed 等值；若不覆盖，
+            // 前端会误显示旧原因并允许再次发送。其余情况 DB held_reason 优先，落库
+            // 失败时用进程内强制 held 集的 reason（held_persist_failed）。
+            //
+            // R01：recovery 列（磁盘）优先级最高——它是跨重启的「可能已发送」证据；
+            // 进程内 forced-held 只在 recovery 也写不进去时存在（等价语义，兜底显示）。
+            let forced_reason = crate::inject::queue::forced_held_reason(&st, it.id);
+            let recovery = it.recovery_reason.clone();
+            let forced_is_sent_failed = forced_reason.as_deref()
+                == Some(crate::inject::queue::HELD_REASON_SENT_PERSIST_FAILED);
+            // **优先级（R01 修复轮 1，Important 3）：unknown > reserved > held > pending**。
+            // 为什么 reserved 必须压过 held：一次显式重试会先认领占位（reserved 非空），
+            // 而该行往往还带着上一轮的 held_reason（如 stop_unconfirmed）。若 held 优先，
+            // 前端会显示「可显式重试的保留行」并允许再点一次立即发送 —— 但此时正文
+            // 可能正在写入（占位持有者是本次派发或另一次派发），再点就是双投。
+            // recovery 最高：正文可能已写入，任何「可以再发」的暗示都必须是错的。
+            let (state, reason) = if let Some(reason) = recovery {
+                ("unknown", Some(reason))
+            } else if forced_is_sent_failed {
+                (
+                    "unknown",
+                    Some(crate::inject::queue::HELD_REASON_SENT_PERSIST_FAILED.to_string()),
+                )
+            } else if it.dispatch_reserved_at.is_some() {
+                (
+                    "reserved",
+                    Some(crate::inject::queue::RESERVED_REASON_DISPATCH_RESERVED.to_string()),
+                )
+            } else if let Some(reason) = it.held_reason.clone().or(forced_reason) {
+                ("held", Some(reason))
+            } else {
+                ("pending", None)
+            };
+            let mut v = serde_json::json!({
                 "id": it.id,
                 "content": it.content,
                 "enqueuedAt": it.enqueued_at,
-                "position": *position,
-            })
+                "position": i + 1,
+                "state": state,
+            });
+            if let Some(reason) = reason {
+                v["reason"] = serde_json::Value::String(reason);
+            }
+            v
         })
         .collect();
-    json_no_store(StatusCode::OK, serde_json::json!({ "items": views }))
+    json_no_store(
+        StatusCode::OK,
+        serde_json::json!({ "items": views, "hostId": host_id_from_payload(&(st.host_source)()) }),
+    )
 }
 
-/// POST /m/api/v1/session-queue/jump（裁决 12 插队）：按 itemId 点名该会话 pending 中
-/// 的条目（可非队首）即刻投递（黄态照发）——flush_given 内核，settle 落账审计 action=jump。
-/// - 缺参 → 400；无此 pending 项 → 404 not_found；
-/// - 五态精确映射（P1-4 + D7/T3）：Sent → 200 delivered；Failed(e) → 200 failed{error}
-///   （注入失败行已退出 pending）；Submitted → 200 submitted（防御性臂：Submitted
-///   仅直发分诊产出，插队以占用排空定论，本臂实际不可达）；Deferred | Suspended →
-///   200 queued + itemId/position
-///   （行保持 pending 等会话回来/下个跃迁，语义即排队——jump 点名场景 Deferred 的黄态
-///   臂实际不可达〔jump 跳过黄态复核〕，守卫忙让位与会话消失〔Suspended〕亦按 queued）；
+/// 点名插队与撤回都不能穿透旧路冻结、托管身份或独立 hold。
+fn queue_item_guard(
+    st: &RemoteState,
+    item: &crate::database::dao::inject_queue::QueueRow,
+) -> Option<Response> {
+    let hold = match st
+        .store
+        .with(|c| crate::database::dao::inject_queue::dispatch_hold_conn(c, item.id))
+    {
+        Ok(value) => value,
+        Err(error) => {
+            log::error!("队列冻结状态读取失败（item={}）：{error}", item.id);
+            return Some(json_no_store(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                serde_json::json!({"error":"internal"}),
+            ));
+        }
+    };
+    if hold.is_some()
+        || item.frozen_reason.is_some()
+        || item.identity_source == "managed"
+        || item.action_id.is_some()
+    {
+        return Some(json_no_store(
+            StatusCode::CONFLICT,
+            serde_json::json!({"error":"OC_ACTION_CONFLICT","reasonCode":"OC_ACTION_UNKNOWN","reason":"the queued action requires verification"}),
+        ));
+    }
+    (item.agent_type == "opencode").then(legacy_disabled_response)
+}
+
+/// POST /m/api/v1/session-queue/jump（裁决 12 插队）：按 itemId 点名该会话**仍在
+/// 队列**中的条目（可见 = pending 或 held；可非队首）即刻投递——flush_given 内核，
+/// settle 落账审计 action=jump。
+/// - 缺参 → 400；无此可见项 → 404 not_found；
+/// - **F03 显式重试**：held 保持到 mark_sent 认领；`sent_persist_failed`（正文
+///   可能已发送但落账失败）普通 jump 直接 200 unavailable 且零正文，只允许
+///   编辑/撤回或人工核对后新建；
+/// - **R01 reserved 行**：`dispatch_reserved_at` 非空 = 另一次派发正在进行或上次
+///   派发在落账前崩溃。普通 jump 让位：**不占位、不写正文**，回 `unavailable` +
+///   `dispatch_reserved`（用户可撤回/编辑；自动路径本来就不看它）。注意这不是
+///   「可以再发一次」——那正是重复注入的来源；
+/// - **interruptConfirmed**（F03 repair③）：运行中 claude Esc 前置路径必须为 true，
+///   否则 200 unavailable{reason:"interrupt_not_confirmed"} 且零按键；
+/// - 五态精确映射（P1-4 + D7/T3 + F03）：Sent → 200 delivered；Failed(e) → 200
+///   failed{error}；Submitted → 200 submitted（防御臂）；Held(reason) → 200
+///   unavailable{itemId,position,reason}（正文未注入、行 held）；Deferred | Suspended
+///   → 200 queued + itemId/position（行保持 held/pending 等会话回来/下个跃迁）；
 /// - in-flight 守卫忙 → 200 queued{itemId,position}（**回执契约变化，F1 裁决**：旧忙时
-///   回 failed「该会话投递进行中」逼客户端重试，现改 queued——条目保持 pending 语义即
-///   排队，让位给进行中的那次投递。前端兼容性论证：移动端 handleJump 对非 delivered
-///   回执一律走 reconcileQueued 对账，条目仍在队即恢复排队视图（= queued 直认），不存在
-///   对 jump 忙 failed 文案的交互依赖，前端 Task 8 已兼容）。守卫取在 spawn_blocking
-///   闭包内（fff9c29 flush 循环事件臂同款，F1 断连双投修复）；
-/// - 阻塞任务异常（`JoinError`）→ 200 unknown + itemId + `QUEUE_DELIVERY_UNKNOWN`
-///   （复审 Major 4：闭包可能已注入，不得回 queued 诱导重试，也不得回 failed
-///   诱导重发；只读核对，不自动重投。panic 详情只记服务端日志，回执不携带
-///   内部 panic 原文）。
+///   回 failed「该会话投递进行中」逼客户端重试，现改 queued——条目保持队列语义，
+///   让位给进行中的那次投递）。守卫取在 spawn_blocking 闭包内（fff9c29 flush 循环
+///   事件臂同款，F1 断连双投修复）。
 pub async fn session_queue_jump(
     State(st): State<Arc<RemoteState>>,
     headers: axum::http::HeaderMap,
     listener_owner: Option<axum::Extension<super::server::ListenerOwner>>,
     Json(req): Json<QueueItemReq>,
 ) -> Response {
-    let dispatch_generation = super::server::listener_owner_of(listener_owner);
     let sid = req.session_id.trim().to_string();
-
     if sid.is_empty() || req.item_id.is_none_or(|id| id <= 0) {
         return bad_request();
     }
+    // **C04 / R05**：同上——缺字段/空串同样 fail-closed（不默认授予旧客户端例外）。
+    if let Some(response) = confirmed_host_guard(&st, &req.expected_host_id) {
+        return response;
+    }
+    // **C04 / C-6**：点名投递同样必须带工具身份——否则同 id 不同工具的队列行可被
+    // 点中，正文会写进另一个工具的会话。缺 = 400 `tool_required`。
+    let tools = normalize_tool_param(Some(&req.agent_type));
+    if tools.is_empty() {
+        return tool_required_response();
+    }
+    let tool = tools[0].clone();
     let item_id = req.item_id.unwrap_or(0);
     if device_identity(&st, &headers).is_none() {
         return forbidden_defense();
     }
-    // 任务 8 旧路径防双投屏障：取同会话旧写 read permit 并持到投递与落账结束
-    // （jump 是旧写入口之一——插队投递同样不得越过原生归属）。
-    // 许可不可失败（M-1）：锁等待不是错误，没有需要兜底的 500 死臂。
-    // 前查归属（借 retract 语义）+ 取整行（点名投递需要 item 字段），无 pending 项 → 404
+    // 前查归属（借 retract 语义）+ 取整行（点名投递需要 item 字段），无可见项 → 404。
+    // F03 repair⑤：visible 含 held——用户显式重试都要能点到保留行（随后清 held）。
+    // **C04 / C-6**：单行归属按 (session_id, agent_type, item_id) 复合键核验——行属于
+    // 别的工具时按 not_found 处理，绝不把它的正文投进本工具会话。
     let target = st.store.with(|c| {
-        crate::database::dao::inject_queue::pending_for_session_conn(c, &sid)
-            .into_iter()
-            .find(|i| i.id == item_id)
+        crate::database::dao::inject_queue::visible_item_scoped_conn(c, &sid, &tool, item_id)
     });
     let Some(item) = target else {
         return json_no_store(
@@ -5391,259 +5979,226 @@ pub async fn session_queue_jump(
             serde_json::json!({ "error": "not_found" }),
         );
     };
-    // 2026-12-03：点名操作按**实际持久行工具 + SID** 取策略，不再先按裸 SID
-    // 选中其它工具（同 SID 的 OpenCode 策略不得挡住本 Claude/Codex 条目）。
-    let Some(item_agent) = crate::database::agent_type_from_tool_id(&item.agent_type) else {
-        return bad_request();
-    };
-    let _policy_permit = match policy::acquire_legacy(&st.store, item_agent) {
-        Ok(permit) => permit,
-        Err(_) => return legacy_disabled_response(),
-    };
-    // Task 7a 评审 I-A：原生路由读许可不能留在 handler 栈上——请求取消后 handler
-    // future 被 drop 会先释放读许可，而 detached 的阻塞投递仍在写终端，归属写者
-    // （select_native_route）会误判旧写已结束。许可移入下方投递闭包，持到投递与
-    // 结算结束（闭包尾部才 drop）；jump 内核不自行取读许可，这里是本条投递唯一的
-    // 读屏障，不得放宽归属判定。
-    let native_permit = if item.agent_type == "opencode" {
-        let permit = st.opencode_native.try_legacy_permit(&sid).await;
-        match native_owned(&st, &sid) {
-            Ok(true) => return super::opencode_native::route_changed_response(),
-            Ok(false) => Some(permit),
-            Err(e) => {
-                log::error!("session-queue/jump 原生归属读取失败（会话 {sid}）: {e}");
-                return json_no_store(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    serde_json::json!({"error":"internal"}),
-                );
-            }
-        }
-    } else {
-        None
-    };
-    let Some(dispatch_exit) = crate::inject::queue::DispatchExitGuard::enter(dispatch_generation)
-    else {
-        // 停服已关门：本条保持 pending，回执 queued（position 由客户端对账刷新）。
+
+    if let Some(response) = queue_item_guard(&st, &item) {
+        return response;
+    }
+    let Some(exit) = crate::inject::queue::DispatchExitGuard::enter(
+        super::server::listener_owner_of(listener_owner),
+    ) else {
         return json_no_store(
             StatusCode::OK,
-            serde_json::json!({
-                "status": "queued",
-                "itemId": item_id,
-                "position": 0,
-            }),
+            serde_json::json!({"status":"queued","itemId":item_id}),
         );
     };
+    let interrupt_confirmed = req.interrupt_confirmed;
     let flush_st = st.clone();
     let flush_sid = sid.clone();
-    let target_is_opencode = item.agent_type == "opencode";
-    let report = match policy::spawn_blocking(_policy_permit.clone(), move || {
-        // 退出凭据覆盖整个阻塞投递生命周期，包括可能已提交但丢回执的工作。
-        let _exit = dispatch_exit;
-        // 原生路由读许可同样覆盖整个阻塞投递生命周期（评审 I-A）：handler 被取消
-        // 时不会提前释放，归属写者必须等本条投递 + 结算真正结束（与 _exit/_guard
-        // 同栈持有，闭包返回时才 drop）。
-        let _native_permit = native_permit;
+    let outcome = match tokio::task::spawn_blocking(move || {
+        let _exit = exit;
         // 守卫必须是闭包第一条语句（fff9c29 flush 循环事件臂同款，F1 断连双投修复）：
         // 宿主与投递同栈，handler 断连（弱网/隧道掐断慢投递）不再提前释放守卫——
         // detached 旧投递全程占位，新触发取不到名额即让位
         let Some(_guard) = crate::inject::queue::try_acquire_inflight(&flush_sid) else {
             // 该会话已有投递进行中（与直发/flush 循环共用守卫）——让位：条目保持
-            // pending 语义即排队，回执 queued（**裁决变化**：旧忙时回 failed「投递
-            // 进行中」提示重试；移动端 handleJump 对非 delivered 走 reconcileQueued
-            // 对账，queued 直认恢复排队视图，无 failed 交互依赖——前端 Task 8 已兼容）
-            return crate::inject::queue::FlushReport {
+            // held/pending 语义即排队，回执 queued（**裁决变化**：旧忙时回 failed
+            // 「投递进行中」提示重试；移动端 handleJump 对非 delivered 走
+            // reconcileQueued 对账，queued 直认恢复排队视图，无 failed 交互依赖）
+            return crate::inject::queue::DispatchResult {
                 outcome: crate::inject::queue::FlushOutcome::Deferred,
-                item_id: None,
+                attempted_item_id: None,
+                release_warning: None,
+                written_stage: None,
             };
         };
-        // 守卫下再校验 pending 归属（守卫入闭包的伴随义务）：上方前查已不在守卫下，
+        // 守卫下再校验可见归属（守卫入闭包的伴随义务）：上方前查已不在守卫下，
         // 间隙内 flush 循环可能已投递本条并释放守卫——不复查会对已 sent 条目再注入
-        // （双投）。复查+投递已抽为 flush_given_if_pending 可测内核（收尾批 P2，
-        // 单测 jump_deliver_under_guard）：复查 SQL 短临界区、注入在锁外；已被消费
-        // → Deferred（queued/position=0，语义「已不在队列，由投递循环接力」，
-        // 前端 Task 8 须容忍 0）
-        crate::inject::queue::flush_given_if_pending_reporting(&flush_st, &item, true)
+        // （双投）。复查+清 held+投递已抽为 flush_given_if_visible_confirmed 可测内核：
+        // 复查 SQL 短临界区、注入在锁外；已被消费 → Deferred（queued/position=0，
+        // 语义「已不在队列，由投递循环接力」，前端须容忍 0）
+        crate::inject::queue::flush_given_if_visible_confirmed_detailed(
+            &flush_st,
+            &item,
+            true,
+            interrupt_confirmed,
+        )
     })
     .await
     {
-        Ok(report) => DirectJumpAttempt::Reported(report),
+        Ok(v) => v,
         Err(e) => {
-            // 完整 JoinError 详情只进服务端日志（含 panic 原文），供诊断；远程回执
-            // 不得携带该文本（见下方 TaskFailed 分支的固定错误码）。
-            log::error!("session-queue/jump 任务异常（投递结果未知，回执 unknown）: {e}");
-            DirectJumpAttempt::TaskFailed
-        }
-    };
-    // 复审 Major 4：任务异常必须**显式分流**，不得折叠成占位报告落进持久状态机
-    // ——闭包可能已在 panic/取消前完成注入（或断连后仍跑完），此时持久行
-    // `PendingReady` 不代表「未投递」：回 queued 会诱导客户端重试 = 双发，回
-    // failed 同样诱导重发。一律回 unknown + itemId（结果未知，只读核对，不自动
-    // 重投）。不变量：只按持久行/闭包正常返回的报告决定回执，不把任务异常当可
-    // 重试失败，也不把任何一次投递结论冒充本条的结果。
-    let report = match report {
-        DirectJumpAttempt::Reported(report) => report,
-        DirectJumpAttempt::TaskFailed => {
+            log::error!("session-queue/jump 任务异常: {e}");
+
             return json_no_store(
                 StatusCode::OK,
-                serde_json::json!({
-                    "status": "unknown",
-                    "itemId": item_id,
-                    "error": "QUEUE_DELIVERY_UNKNOWN: 投递任务异常，结果未知，请按原条目核对",
-                }),
+                serde_json::json!({"status":"unknown","itemId":item_id,"error":"RAPI_INTERNAL_TASK: 内部任务异常"}),
             );
         }
     };
-    // Task 7a：点名条目回执只依据其自身持久状态与本次实际 queue_id；DB 读取
-    // 失败回 unknown（含 itemId），不得当成 queued。
-    let (state, state_position) = match st
-        .store
-        .with(|c| crate::database::dao::inject_queue::queue_item_view_conn(c, &sid, item_id))
-    {
-        Ok(view) => view,
-        Err(e) => {
-            log::warn!("session-queue/jump 读取队列项 {item_id} 状态失败: {e}");
-            return json_no_store(
+    let release_warning = outcome.release_warning;
+    let written_stage = outcome.written_stage;
+    match outcome.outcome {
+        crate::inject::queue::FlushOutcome::Sent => {
+            json_no_store(
                 StatusCode::OK,
                 serde_json::json!({
-                    "status": "unknown",
-                    "itemId": item_id,
-                    "error": format!("QUEUE_DELIVERY_UNKNOWN: 队列项状态读取失败：{e}"),
+                    "status": "delivered",
+                    // 独立警告：已送达 + 复位失败，终态仍 delivered（不可重发提示）
+                    "releaseWarning": release_warning.map(|code| {
+                        format!("INJECT_ATTACH_RELEASE_FAILED: 已送达但终端控制台复位失败（0x{code:08X}），附加态不确定——请人工核对终端")
+                    }),
                 }),
-            );
+            )
         }
-    };
-    if report.item_id == Some(item_id)
-        && state == crate::database::dao::inject_queue::QueueItemState::PendingReady
-        && matches!(
-            &report.outcome,
-            crate::inject::queue::FlushOutcome::Sent
-                | crate::inject::queue::FlushOutcome::Submitted
-                | crate::inject::queue::FlushOutcome::Failed(_)
-                | crate::inject::queue::FlushOutcome::NotDelivered(_)
-        )
-    {
-        return json_no_store(
+        // D7/T3：Submitted 仅直发确认分诊产出（插队以占用排空定论，本臂实际不可达，
+        // 为穷尽性保留）——防御性回中性 submitted，不冒充 delivered 也不冒充 failed
+        crate::inject::queue::FlushOutcome::Submitted {
+            confirm_floor_ts,
+            confirm_body,
+            confirm_signature_enabled,
+        } => json_no_store(
             StatusCode::OK,
             serde_json::json!({
-                "status": "unknown",
-                "itemId": item_id,
-                "error": "QUEUE_DELIVERY_UNKNOWN: 派发已尝试但队列项未落结算",
+                "status": "submitted",
+                "confirmFloorTs": confirm_floor_ts,
+                "confirmBody": confirm_body,
+                "confirmSignatureEnabled": confirm_signature_enabled,
+                // kimi 运行中插队确实走此臂：已写入但未确认，复位故障独立透出
+                "writtenStage": written_stage.map(|s| s.wire()),
+                "releaseWarning": release_warning.map(|code| {
+                    format!("INJECT_ATTACH_RELEASE_FAILED: 已写入但尚未确认送达，且终端控制台复位失败（0x{code:08X}）——请人工核对终端（请勿重复发送）")
+                }),
             }),
-        );
-    }
-    // 非 OpenCode：点名投递实际处理的就是本条时，恢复 HEAD 的 outcome 回执
-    // （Sent→delivered / Submitted→submitted / 中止/失败→failed / 让位→queued）。
-    if report.item_id == Some(item_id) && !target_is_opencode {
-        return match &report.outcome {
-            crate::inject::queue::FlushOutcome::Sent => json_no_store(
-                StatusCode::OK,
-                serde_json::json!({ "status": "delivered", "itemId": item_id }),
-            ),
-            crate::inject::queue::FlushOutcome::Submitted => json_no_store(
-                StatusCode::OK,
-                serde_json::json!({ "status": "submitted", "itemId": item_id }),
-            ),
-            crate::inject::queue::FlushOutcome::NotDelivered(reason) => json_no_store(
-                StatusCode::OK,
-                serde_json::json!({
-                    "status": "failed",
-                    "itemId": item_id,
-                    "error": format!("QUEUE_NOT_DELIVERED: 未投递：{reason}，请人工确认"),
-                }),
-            ),
-            crate::inject::queue::FlushOutcome::Failed(e) => json_no_store(
+        ),
+        // **F03 硬门：未证实原回合已停止 → 200 unavailable**（非消费、非失败）：
+        // 运行中无 steer / 无停止判据 / 未确认打断 / Esc 失败 / 等停超时 / 停后
+        // 快照不健康 / 目标变化 —— 正文**未注入**，settle 已把行置 held。回执必须
+        // 让前端区分「不可用/未执行」与「失败可重试」：`unavailable` + 稳定原因码 +
+        // 实时位次，前端保留队列行、显示原因、不自动重试（旧 delivered/queued/
+        // submitted/failed 保持兼容）
+        crate::inject::queue::FlushOutcome::Held(reason) => {
+            let pos = st.store.with(|c| {
+                crate::database::dao::inject_queue::visible_for_session_tool_conn(c, &sid, &tool)
+                    .iter()
+                    .position(|i| i.id == item_id)
+                    .map_or(0, |p| p as i64 + 1)
+            });
+            json_no_store(
                 StatusCode::OK,
                 serde_json::json!({
-                    "status": "failed",
+                    "status": "unavailable",
                     "itemId": item_id,
-                    "error": e,
+                    "position": pos,
+                    "reason": reason,
                 }),
-            ),
-            crate::inject::queue::FlushOutcome::Deferred
-            | crate::inject::queue::FlushOutcome::Suspended => json_no_store(
+            )
+        }
+        // **R02 修复轮次 1：正文已写入但接力屏障提交失败** → `unavailable`
+        // `{barrier_persist_failed}`（前端映射 unknown、持续轮询；行保留占位，
+        // 重启后仍阻塞后继）。
+        crate::inject::queue::FlushOutcome::HeldReserved(reason) => {
+            let pos = st.store.with(|c| {
+                crate::database::dao::inject_queue::visible_for_session_tool_conn(c, &sid, &tool)
+                    .iter()
+                    .position(|i| i.id == item_id)
+                    .map_or(0, |p| p as i64 + 1)
+            });
+            json_no_store(
+                StatusCode::OK,
+                serde_json::json!({
+                    "status": "unavailable",
+                    "itemId": item_id,
+                    "position": pos,
+                    "reason": reason,
+                }),
+            )
+        }
+        // **R02：落账类失败的三个稳定码必须回带 itemId 的 unavailable**（与
+        // `/session-send` 同口径）。
+        //
+        // 缺陷形态：`settle` 的写失败经 `flush_given_with` 上抛成 `Failed(e)`，
+        // 端点原样落到通用 failed 臂（无 itemId、前端提示可重试且不轮询）。三种
+        // 形态各自语义：
+        // - `QUEUE_SENT_PERSIST_FAIL`：正文**已经写进终端**，sent_at 落账失败
+        //   （recovery 已尽力持久化）——用户必须看到那一行，且拿到「可能已发送，
+        //   勿重发」的警示；
+        // - `QUEUE_HELD_PERSIST_FAIL`：保留状态写不进库，行仍可见（只由进程内
+        //   forced-held 阻止自动重领）——用户需要撤回/编辑入口；
+        // - `QUEUE_FAILED_PERSIST_FAIL`：连失败状态都写不进库，行仍是 reserved/
+        //   pending——用户同样需要撤回/编辑入口。
+        // 三者都回 `unavailable{itemId,position,reason}`（reason 码见常量），前端
+        // 按码映射状态并持续轮询。
+        crate::inject::queue::FlushOutcome::Failed(e)
+            if e.contains(crate::inject::queue::ERR_QUEUE_SENT_PERSIST_FAIL)
+                || e.contains(crate::inject::queue::ERR_QUEUE_HELD_PERSIST_FAIL)
+                || e.contains(crate::inject::queue::ERR_QUEUE_FAILED_PERSIST_FAIL) =>
+        {
+            let reason = if e.contains(crate::inject::queue::ERR_QUEUE_SENT_PERSIST_FAIL) {
+                crate::inject::queue::HELD_REASON_SENT_PERSIST_FAILED
+            } else if e.contains(crate::inject::queue::ERR_QUEUE_HELD_PERSIST_FAIL) {
+                crate::inject::queue::HELD_REASON_HELD_PERSIST_FAILED
+            } else {
+                crate::inject::queue::REASON_FAILED_PERSIST_FAILED
+            };
+            let pos = st.store.with(|c| {
+                crate::database::dao::inject_queue::visible_for_session_tool_conn(c, &sid, &tool)
+                    .iter()
+                    .position(|i| i.id == item_id)
+                    .map_or(0, |p| p as i64 + 1)
+            });
+            json_no_store(
+                StatusCode::OK,
+                serde_json::json!({
+                    "status": "unavailable",
+                    "itemId": item_id,
+                    "position": pos,
+                    "reason": reason,
+                }),
+            )
+        }
+        // 第十轮复审 Important 3：失败也带结构化阶段与独立警告（错误文案可能
+        // 被 i18n 整句本地化，阶段事实必须独立于文案）。
+        crate::inject::queue::FlushOutcome::Failed(e) => {
+            let mut body = serde_json::json!({
+                "status": "failed",
+                "error": e,
+                "writtenStage": written_stage.map(|s| s.wire()),
+            });
+            if let Some(code) = release_warning {
+                body["releaseWarning"] = serde_json::json!(format!(
+                    "INJECT_ATTACH_RELEASE_FAILED: 终端控制台复位失败（0x{code:08X}），附加态不确定——请人工核对终端"
+                ));
+            }
+            json_no_store(StatusCode::OK, body)
+        }
+        // Deferred/Suspended（含守卫忙让位/已被他方消费）：行保持 pending 或已退出，
+        // 语义即排队——回查 pending 取该条目实时位次回执
+        crate::inject::queue::FlushOutcome::Deferred
+        | crate::inject::queue::FlushOutcome::Suspended => {
+            // position = 条目位次（第 1 位 = 1，评审 Minor 5）；并发消费致条目已不在
+            // pending → 0（**前端 Task 8 须容忍 0**：语义为「已不在队列，由投递循环接力」）
+            let pos = st.store.with(|c| {
+                crate::database::dao::inject_queue::visible_for_session_tool_conn(c, &sid, &tool)
+                    .iter()
+                    .position(|i| i.id == item_id)
+                    .map_or(0, |p| p as i64 + 1)
+            });
+            json_no_store(
                 StatusCode::OK,
                 serde_json::json!({
                     "status": "queued",
                     "itemId": item_id,
-                    "position": state_position,
+                    "position": pos,
                 }),
-            ),
-        };
-    }
-    match state {
-        crate::database::dao::inject_queue::QueueItemState::Missing => json_no_store(
-            StatusCode::OK,
-            serde_json::json!({
-                "status": "unknown",
-                "itemId": item_id,
-                "error": "QUEUE_DELIVERY_UNKNOWN: 队列项已不在持久队列，无法确认结果",
-            }),
-        ),
-        crate::database::dao::inject_queue::QueueItemState::PendingReady => json_no_store(
-            StatusCode::OK,
-            serde_json::json!({
-                "status": "queued",
-                "itemId": item_id,
-                "position": state_position,
-            }),
-        ),
-        crate::database::dao::inject_queue::QueueItemState::PendingUnknown => {
-            // 只有 report 实际处理的就是本条目时才引用其错误串。
-            let error = if report.item_id == Some(item_id) {
-                match &report.outcome {
-                    crate::inject::queue::FlushOutcome::Failed(e) => e.clone(),
-                    _ => format!("QUEUE_DELIVERY_UNKNOWN: 队列项 {item_id} 已认领/冻结但尚未结算"),
-                }
-            } else {
-                format!("QUEUE_DELIVERY_UNKNOWN: 队列项 {item_id} 已认领/冻结但尚未结算")
-            };
-            json_no_store(
-                StatusCode::OK,
-                serde_json::json!({ "status": "unknown", "itemId": item_id, "error": error }),
             )
         }
-        crate::database::dao::inject_queue::QueueItemState::Sent => json_no_store(
-            StatusCode::OK,
-            serde_json::json!({ "status": "delivered", "itemId": item_id }),
-        ),
-        crate::database::dao::inject_queue::QueueItemState::Submitted => json_no_store(
-            StatusCode::OK,
-            serde_json::json!({ "status": "submitted", "itemId": item_id }),
-        ),
-        crate::database::dao::inject_queue::QueueItemState::Failed(reason) => json_no_store(
-            StatusCode::OK,
-            serde_json::json!({
-                "status": "failed",
-                "itemId": item_id,
-                "error": reason,
-            }),
-        ),
     }
 }
 
-/// 旧队列撤回 closure 的受控结果：把「不可普通撤回（可能已出手）」与真实 DB
-/// 错误分开。不能只按 `rusqlite::Error::InvalidQuery` 归类——仲裁 DAO 内部
-/// （登记不唯一、结算不一致、UPDATE 未命中唯一行等）同样用该变体表示数据库
-/// 形态异常，那些必须继续按内部错误上报，不能冒充受控未知。
-enum LegacyRetractFailure {
-    /// 已派发/重启冻结/无唯一可撤回登记：只能按原 action ID 只读核对。
-    RequiresVerification,
-    /// 真实数据库错误（含 FK、SQL 形态错误、事务提交失败）。
-    Db(rusqlite::Error),
-}
-
-impl From<rusqlite::Error> for LegacyRetractFailure {
-    fn from(error: rusqlite::Error) -> Self {
-        Self::Db(error)
-    }
-}
-
-/// POST /m/api/v1/session-queue/retract（W4 撤回）：前查该会话 pending 中的目标条目
-/// （取审计字段）→ DAO retract_conn（内部再按 (session_id, id) 二次校验，防竞态误删）
-/// → 审计 action=retract → 200 {ok:true}；无此 pending 项 → 404 not_found。
-/// **原生归属豁免（任务 8 / 评审 I-3）**：本端点是「切换前遗留旧项」的唯一出口，
-/// 归 Native 的会话同样**允许**撤回（只删本机行，不碰终端/不入队/不 flush），
-/// 与 send/jump 的 409 OC_ROUTE_CHANGED 刻意不对称；见 handler 内的注释。
+/// POST /m/api/v1/session-queue/retract（W4 撤回）：前查该会话**仍在队列**中的
+/// 目标条目（visible 含 held——保留行必须可撤回/编辑）→ DAO retract_conn（内部再按
+/// (session_id, id) 二次校验，防竞态误删）→ 审计 action=retract → 200 {ok:true}；
+/// 无此可见项 → 404 not_found。
 /// P2-6：撤回与投递共守卫（照 jump 先例，device_identity 校验后、pending 前查之前取
 /// in-flight 名额）——撤回正删的行可能正是投递内核已取走待落账的队首，共守卫使两者
 /// 串行化，杜绝「撤回成功回执但消息仍被注入」的竞态；忙时短回执（200 failed 提示重试）。
@@ -5659,19 +6214,21 @@ pub async fn session_queue_retract(
     if sid.is_empty() || req.item_id.is_none_or(|id| id <= 0) {
         return bad_request();
     }
+    // **C04 / R05**：撤回同样是会被旧页面带过换机点的写动作；缺字段/不匹配
+    // 一律 fail-closed（零副作用），不让 A 的旧行号删掉 B 的队列项。
+    if let Some(response) = confirmed_host_guard(&st, &req.expected_host_id) {
+        return response;
+    }
+    // **C04 / C-6**：撤回必须带工具身份——同 id 不同工具的行号不得互删。
+    let tools = normalize_tool_param(Some(&req.agent_type));
+    if tools.is_empty() {
+        return tool_required_response();
+    }
+    let tool = tools[0].clone();
     let item_id = req.item_id.unwrap_or(0);
     let Some((device_id, device_name)) = device_identity(&st, &headers) else {
         return forbidden_defense();
     };
-    // 任务 8 旧路径防双投屏障：撤回也是旧写入口——取 read permit 持到删除与审计结束。
-    // 许可不可失败（M-1）：锁等待不是错误，没有需要兜底的 500 死臂。
-    // ===== 任务 8 / 评审 I-3：**撤回对原生归属会话仍然放行** =====
-    //
-    // 与 session-send / session-queue/jump 的 409 OC_ROUTE_CHANGED **刻意不对称**：
-    // 撤回只删本机 `inject_queue` 行（不碰终端、不入队、不 flush、不触发任何投递），
-    // 是「切换前遗留旧项」唯一的用户出口——若一并挡住，遗留行既投不出去也删不掉，
-    // 用户没有退路。防双投由投递侧承担：jump 与 flush 内核各自在同一 DB 临界区复查
-    // 归属，归 Native 的行永远不会被送去终端。
     let failed_body = |e: String| {
         json_no_store(
             StatusCode::OK,
@@ -5682,11 +6239,11 @@ pub async fn session_queue_retract(
     let Some(_guard) = crate::inject::queue::try_acquire_inflight(&sid) else {
         return failed_body("RAPI_DELIVERY_BUSY: 投递进行中，请稍后重试".to_string());
     };
-    // 前查：拿条目供审计（agent_type / 已 compose 的 content），同时完成归属校验
+    // 前查：拿条目供审计（agent_type / 已 compose 的 content），同时完成归属校验。
+    // **C04 / C-6**：归属按 (session_id, agent_type, item_id) 复合键——行属于别的
+    // 工具时与「不存在」同口径（404），绝不删别人的队列项。
     let target = st.store.with(|c| {
-        crate::database::dao::inject_queue::pending_for_session_conn(c, &sid)
-            .into_iter()
-            .find(|i| i.id == item_id)
+        crate::database::dao::inject_queue::visible_item_scoped_conn(c, &sid, &tool, item_id)
     });
     let Some(item) = target else {
         return json_no_store(
@@ -5694,120 +6251,48 @@ pub async fn session_queue_retract(
             serde_json::json!({ "error": "not_found" }),
         );
     };
-    // 2026-12-03：独立 hold 行不得普通撤回——只读本行即可判定，无旁表依赖。
-    // 回可归因冲突而不是静默 not_found。
-    match st
-        .store
-        .with(|c| crate::database::dao::inject_queue::dispatch_hold_conn(c, item_id))
-    {
-        Ok(Some(reason)) => {
-            return json_no_store(
-                StatusCode::CONFLICT,
-                serde_json::json!({
-                    "error": "OC_ACTION_CONFLICT",
-                    "reasonCode": "OC_ACTION_UNKNOWN",
-                    "reason": format!("the queued action is held for verification: {reason}"),
-                }),
-            );
-        }
-        Ok(None) => {}
-        Err(e) => {
-            log::error!("session-queue/retract 读取 queued hold 失败（{item_id}）: {e}");
-            return json_no_store(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                serde_json::json!({ "error": "internal" }),
-            );
-        }
+    if let Some(response) = queue_item_guard(&st, &item) {
+        return response;
     }
-    let _native_permit = if item.agent_type == "opencode" {
-        Some(st.opencode_native.try_legacy_permit(&sid).await)
-    } else {
-        None
-    };
-    // 历史 OpenCode 待发项可能已写出，不能经旧普通撤回直接删掉。
-    if item.agent_type == "opencode" {
-        return legacy_disabled_response();
-    }
-    // Task 7a：任何已冻结/未知（含 compat_dispatching token）的行都可能已出手，
-    // 不得当普通待发行撤回；只能走只读核对/显式处置。
-    // 受控未知统一形状（冻结行与 closure 内的「不可普通撤回」共用）。
-    let controlled_unknown = || {
-        json_no_store(
-            StatusCode::CONFLICT,
-            serde_json::json!({
-                "error": "OC_ACTION_CONFLICT", "reasonCode": "OC_ACTION_UNKNOWN",
-                "reason": "the queued action requires verification"
-            }),
-        )
-    };
-    if item.frozen_reason.is_some() {
-        return controlled_unknown();
-    }
-    // Task 7a：已进入派发或重启冻结的旧动作不得当普通待发行撤回——它可能已经
-    // 写出，用户只能按原 action ID 只读核对。只有 reserved（从未派发）或没有仲裁
-    // 登记的兼容行允许撤回。
-    let removed: Result<bool, LegacyRetractFailure> = st.store.with(|c| {
-        use crate::database::dao::opencode_action_arbitration::{self as arbitration, LegacyState};
-        if item.agent_type != "opencode" {
-            return crate::database::dao::inject_queue::retract_checked_conn(c, &sid, item_id)
-                .map_err(LegacyRetractFailure::Db);
-        }
-        if crate::database::legacy_recovery_failed() || item.frozen_reason.is_some() {
-            return Err(LegacyRetractFailure::RequiresVerification);
-        }
-        match arbitration::legacy_state_for_queue(c, item_id)? {
-            Some(LegacyState::Queued) => arbitration::cancel_legacy_reserved_for_queue(
-                c,
-                &item.device_id,
-                &sid,
-                item.action_id.as_deref().unwrap_or(""),
-                item_id,
-            )
-            .map_err(LegacyRetractFailure::Db),
-            None if item.identity_source == "no_id" => {
-                crate::database::dao::inject_queue::retract_checked_conn(c, &sid, item_id)
-                    .map_err(LegacyRetractFailure::Db)
-            }
-            _ => Err(LegacyRetractFailure::RequiresVerification),
-        }
+    // **R02（修复轮次 1）：撤回 = 删队列行 + 删屏障，同一事务**。被屏障保护的行被
+    // 用户撤回后屏障失去对象（那条回合永远不会起跑），分成两次写会留下「行没了但
+    // 屏障还在」的崩溃窗口 = 该会话自动接力永久停滞。只删 item_id 匹配的屏障行。
+    let removed = st.store.with(|c| {
+        crate::database::dao::inject_relay_barrier::retract_with_barrier_conn(c, &sid, item_id)
     });
     let removed = match removed {
-        Ok(value) => value,
-        Err(LegacyRetractFailure::Db(error))
-            if crate::database::dao::inject_queue::is_foreign_key_constraint(&error) =>
-        {
-            // 普通行被真实伴表 FK 指向：不是“不存在”，也不是可普通撤回的异常关联。
-            // 保留真实 FK，不做未见证据的 hold/删对象，只回可归因冲突。
-            log::warn!("旧队列撤回被 OpenCode 伴表 FK 限制: {error}");
+        Err(ref error) if crate::database::dao::inject_queue::is_foreign_key_constraint(error) => {
             return json_no_store(
                 StatusCode::CONFLICT,
-                serde_json::json!({
-                    "error": "OC_ACTION_CONFLICT",
-                    "reasonCode": "OC_ACTION_UNKNOWN",
-                    "reason": "the queued action is referenced by an OpenCode target; verification required",
-                }),
+                serde_json::json!({"error":"OC_ACTION_CONFLICT","reasonCode":"OC_ACTION_UNKNOWN"}),
             );
         }
-        Err(LegacyRetractFailure::RequiresVerification) => {
-            // 已派发/重启冻结/无唯一可撤回登记：不改任何行，按受控未知回 409。
-            log::warn!("旧队列撤回拒绝：queued action {item_id} 不可普通撤回（需只读核对）");
-            return controlled_unknown();
-        }
-        Err(LegacyRetractFailure::Db(error)) => {
-            log::warn!("旧队列撤回数据库错误: {error}");
-            return json_no_store(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                serde_json::json!({ "error": "internal" }),
-            );
+        Ok(removed) => removed,
+        Err(e) => {
+            log::error!("R02 撤回：删除队列行与屏障的事务失败（会话 {sid} item={item_id}）：{e}");
+            // 事务已回滚：行仍在，按存储故障回 failed（可重试）
+            return failed_body(format!("RAPI_RETRACT_FAIL: 撤回写入失败：{e}"));
         }
     };
     if !removed {
+        if let Some(current) = st.store.with(|c| {
+            crate::database::dao::inject_queue::visible_item_scoped_conn(c, &sid, &tool, item_id)
+        }) {
+            if let Some(response) = queue_item_guard(&st, &current) {
+                return response;
+            }
+        }
         // 前查后竞态被他人删走：按 404 语义（DAO 二次校验未命中）
         return json_no_store(
             StatusCode::NOT_FOUND,
             serde_json::json!({ "error": "not_found" }),
         );
     }
+    // F03 repair round 3：显式撤回/编辑可清进程内强制 held（双写失败兜底）
+    crate::inject::queue::clear_forced_held_item(&st, item_id);
+    // R02 修复轮次 4：内存闸门已删除（DB 屏障是唯一权威）。撤回在同一事务里删掉了
+    // 行与屏障，下一次自动 claim 读到的就是「无屏障行」→ 直接允许（首条终态例外），
+    // 不需要任何进程内清理动作。
     endpoint_audit(
         &st,
         &device_id,
@@ -5902,7 +6387,13 @@ pub async fn session_attachment(
     for (key, _) in query_url.query_pairs() {
         if matches!(
             key.as_ref(),
-            "interaction_route" | "session_id" | "name" | "instanceId" | "windowIdentity"
+            "agent_type"
+                | "expected_host_id"
+                | "interaction_route"
+                | "session_id"
+                | "name"
+                | "instanceId"
+                | "windowIdentity"
         ) && !seen.insert(key.into_owned())
         {
             return bad_request();
@@ -5920,6 +6411,19 @@ pub async fn session_attachment(
     else {
         return bad_request();
     };
+    // ①.5 **C04 / C-1**：上传也是确认类写请求——主机门必须先于任何落盘。
+    let expected_host_id = params
+        .get("expected_host_id")
+        .map(String::as_str)
+        .unwrap_or("");
+    if let Some(response) = confirmed_host_guard(&st, expected_host_id) {
+        return response;
+    }
+    // ①.6 **C04 / C-1**：目标工具必填（同 id 不同工具的目录解析不得混用）。
+    let tools = normalize_tool_param(params.get("agent_type"));
+    if tools.is_empty() {
+        return tool_required_response();
+    }
     // 对象引用是授权，客户端路径不是。逐窗对象签发只在「原生路由 + 非空
     // windowIdentity」同时成立时启用（见下方 body 限长与 native_window_attachment）；
     // legacy / 无 windowIdentity 的请求保持旧路径（20 MiB、返回 path、零会话写）。
@@ -5931,6 +6435,13 @@ pub async fn session_attachment(
         .get("windowIdentity")
         .map(|value| value.trim().to_owned())
         .filter(|value| !value.is_empty());
+
+    let expected_tool = tools[0].clone();
+    if (requested_route == "opencode_native" && expected_tool != "opencode")
+        || (params.contains_key("instanceId") && expected_tool != "dsh")
+    {
+        return tool_mismatch_response();
+    }
     let binding = headers
         .get("x-opencode-expected-binding")
         .and_then(|value| value.to_str().ok())
@@ -6046,11 +6557,17 @@ pub async fn session_attachment(
         let probe_sid = sid.clone();
         let probe_instance = params.get("instanceId").cloned();
         let session = match tokio::task::spawn_blocking(move || {
-            find_request_session(&probe_st, &probe_sid, probe_instance.as_deref())
+            find_request_session_for_send(
+                &probe_st,
+                &probe_sid,
+                probe_instance.as_deref(),
+                Some(&expected_tool),
+            )
         })
         .await
         {
             Ok(Ok(Some(s))) => s,
+            Ok(Err(SessionSendLookupError::ToolMismatch)) => return tool_mismatch_response(),
             Ok(Ok(None)) if !params.contains_key("instanceId") => {
                 return json_no_store(
                     StatusCode::NOT_FOUND,
@@ -7336,6 +7853,8 @@ struct ApproveScanHit {
     /// T5：本次选项是否来自**对话框屏读**（true → options 的 id 形如 `dialog:<n>`，
     /// 提交时注入数字键 n；false → 映射表二元项，走既有 approve/reject 键）
     dialog: bool,
+    /// 屏面身份用于将点击绑定到 GET 时展示的审批上下文。
+    dialog_token: Option<String>,
     /// T8：审批点关联的计划内容（None = 无计划消息在场 → 前端只渲染选项）
     plan_body: Option<ApprovePlanBody>,
     /// R1-3：**降级警示**——命中审批但未读到对话框选项（终端可能正显示多选对话框，
@@ -7403,6 +7922,11 @@ fn plan_dialog_family(tool: &str) -> bool {
 /// 回归（F3-3），不改其形态。
 fn approve_plan_family(tool: &str) -> bool {
     matches!(tool, "claude" | "codex")
+}
+
+#[cfg(target_os = "macos")]
+fn approval_plan_binding_family(tool: &str) -> bool {
+    matches!(tool, "claude" | "codex" | "kimi")
 }
 
 /// 丁T2：**计划待确认预期态**判定（纯函数，从消息尾部派生，**无新存储**）。
@@ -7537,10 +8061,291 @@ fn plan_pending_accepts_option_id(plan_pending: bool, option_id: &str) -> bool {
 /// DialogProbeFn`] 的缝理由）。
 ///
 /// 屏读只对**已命中审批等待**的会话调用（调用点已判 hit），故不会对空闲会话白读一屏。
+#[cfg(any(test, target_os = "macos"))]
+fn macos_approval_title(line: &str) -> bool {
+    let text = line.to_lowercase();
+    [
+        "claude has written up a plan",
+        "would you like to proceed",
+        "do you want to proceed",
+        "do you want to create",
+        "would you like to run the following",
+        "would you like to make the following",
+        "ready to build with this plan",
+        "implement this plan?",
+    ]
+    .iter()
+    .any(|anchor| text.contains(anchor))
+}
+
+#[cfg(any(test, target_os = "macos"))]
+fn macos_approval_confirmation(line: &str) -> bool {
+    let text = line.to_lowercase();
+    text.contains("enter to confirm")
+        || text.contains("esc to cancel")
+        || text.contains("enter to select")
+        || text.contains("shift+tab to approve with this feedback")
+}
+
+#[cfg(any(test, target_os = "macos"))]
+fn macos_input_prompt(line: &str) -> bool {
+    let line = line.trim();
+    matches!(line, ">" | "❯" | "›") || line.starts_with("› Ask Codex")
+}
+
+#[cfg(any(test, target_os = "macos"))]
+fn macos_has_active_approval(lines: &[String]) -> bool {
+    if macos_kimi_empty_composer(lines) {
+        let footer = lines
+            .iter()
+            .rposition(|line| line.to_lowercase().contains("thinking"));
+        let last_approval = lines.iter().rposition(|line| {
+            macos_approval_confirmation(line)
+                || (line.contains('↵') && line.to_lowercase().contains("confirm"))
+        });
+        if footer.is_some_and(|footer| last_approval.is_none_or(|last| last < footer)) {
+            return false;
+        }
+    }
+    let after_prompt = lines
+        .iter()
+        .rposition(|line| macos_input_prompt(line))
+        .map_or(0, |i| i + 1);
+    let tail = &lines[after_prompt..];
+    macos_approval_dialog_options(lines).is_some()
+        || tail.iter().any(|line| macos_approval_confirmation(line))
+        || tail
+            .iter()
+            .rposition(|line| macos_approval_title(line))
+            .is_some_and(|title| {
+                crate::inject::dialog::parse_dialog_options(&tail[title + 1..]).is_some()
+            })
+}
+
+#[cfg(any(test, target_os = "macos"))]
+fn macos_approval_dialog_options(
+    lines: &[String],
+) -> Option<Vec<crate::inject::dialog::DialogOption>> {
+    let after_prompt = lines
+        .iter()
+        .rposition(|line| macos_input_prompt(line))
+        .map_or(0, |i| i + 1);
+    let active = &lines[after_prompt..];
+    // Kimi 2.9：命令说明位于选项前，菜单以横线和确认提示限定活动区。
+    if let Some(confirmation) = active.iter().rposition(|line| {
+        let text = line.to_lowercase();
+        text.contains('↵') && text.contains("confirm") && text.contains("select")
+    }) {
+        let divider = |line: &String| {
+            let text = line.trim();
+            text.chars().filter(|c| *c == '─').count() >= 4
+                && text.chars().all(|c| matches!(c, '─' | ' '))
+        };
+        let top = active[..confirmation].iter().rposition(divider)?;
+        let bottom = active[confirmation + 1..].iter().position(divider)? + confirmation + 1;
+        if active[bottom + 1..].iter().any(|line| {
+            let text = line.trim().to_lowercase();
+            !text.is_empty() && !text.starts_with("context:") && !text.contains("thinking")
+        }) {
+            return None;
+        }
+        let menu = &active[top + 1..confirmation];
+        if !menu
+            .iter()
+            .any(|line| line.to_lowercase().contains("run this command?"))
+        {
+            return None;
+        }
+        let first = menu
+            .iter()
+            .position(|line| crate::inject::dialog::parse_option_line(line).is_some())?;
+        let last = menu
+            .iter()
+            .rposition(|line| crate::inject::dialog::parse_option_line(line).is_some())?;
+        let options = crate::inject::dialog::parse_dialog_options(&menu[first..=last])?;
+        return (options.iter().filter(|option| option.highlighted).count() == 1)
+            .then_some(options);
+    }
+    let confirmation = active
+        .iter()
+        .rposition(|line| macos_approval_confirmation(line))?;
+    let title = active[..confirmation]
+        .iter()
+        .rposition(|line| macos_approval_title(line))?;
+    // 屏面底部的活动框才具备写资格；其后仅容许空白及工具自己的操作提示。
+    if active[confirmation + 1..].iter().any(|line| {
+        let text = line.trim().to_lowercase();
+        !text.is_empty()
+            && !text.starts_with("ctrl+g")
+            && !text.starts_with("context:")
+            && !text.chars().all(|c| matches!(c, '─' | '╌' | ' '))
+    }) {
+        return None;
+    }
+    let block = &active[title + 1..confirmation];
+    let first_option = block
+        .iter()
+        .position(|line| crate::inject::dialog::parse_option_line(line).is_some())?;
+    let boundary_only = |line: &String| {
+        let text = line.trim();
+        text.is_empty() || text.chars().all(|c| matches!(c, '-' | '─' | '╌' | ' '))
+    };
+    if !block[..first_option].iter().all(boundary_only) {
+        return None;
+    }
+    let ordinary_claude = active[title]
+        .trim()
+        .eq_ignore_ascii_case("Do you want to proceed?");
+    if ordinary_claude
+        && !crate::inject::dialog::parse_option_line(&block[first_option])
+            .is_some_and(|(number, label, _)| number == 1 && label.trim() == "Yes")
+    {
+        return None;
+    }
+    let mut rows: Vec<String> = Vec::new();
+    let mut continuation_column = None;
+    let mut count = 0;
+    let option_lines = &block[first_option..];
+    for (index, line) in option_lines.iter().enumerate() {
+        if let Some((number, label, _)) = crate::inject::dialog::parse_option_line(line) {
+            count += 1;
+            if number as usize != count || count > crate::inject::dialog::MAX_DIALOG_OPTIONS {
+                return None;
+            }
+            let label_start = line.trim_end().len() - label.trim_start().len();
+            continuation_column = (ordinary_claude
+                && number == 2
+                && label.trim().starts_with("Yes, and always allow access to ")
+                && label.trim().ends_with(" from this"))
+            .then(|| line[..label_start].chars().count());
+            rows.push(line.clone());
+        } else if boundary_only(line) {
+            continuation_column = None;
+            rows.push(String::new());
+        } else {
+            let column = continuation_column.take()?;
+            let indent = line.chars().take_while(|c| *c == ' ').count();
+            let next_number = option_lines
+                .get(index + 1)
+                .and_then(|next| crate::inject::dialog::parse_option_line(next))
+                .map(|(number, _, _)| number);
+            if indent != column || line.trim() != "project" || next_number != Some(count as u32 + 1)
+            {
+                return None;
+            }
+            let previous = rows.last_mut()?;
+            previous.push(' ');
+            previous.push_str(line.trim());
+        }
+    }
+    let options = crate::inject::dialog::parse_dialog_options(&rows)?;
+    (options.len() == count
+        && options.iter().filter(|option| option.highlighted).count() == 1
+        && (!ordinary_claude
+            || options
+                .last()
+                .is_some_and(|option| option.label.trim() == "No")))
+    .then_some(options)
+}
+
+#[cfg(any(test, target_os = "macos"))]
+fn macos_kimi_empty_composer(lines: &[String]) -> bool {
+    let Some(footer) = lines
+        .iter()
+        .rposition(|line| line.to_lowercase().contains("thinking"))
+    else {
+        return false;
+    };
+    if lines[footer + 1..].iter().any(|line| {
+        let text = line.trim().to_lowercase();
+        !text.is_empty() && !text.starts_with("context:")
+    }) {
+        return false;
+    }
+    let Some(bottom) = lines[..footer]
+        .iter()
+        .rposition(|line| !line.trim().is_empty())
+    else {
+        return false;
+    };
+    let edge = lines[bottom].trim();
+    if !(edge.starts_with('╰') && edge.ends_with('╯') && edge.contains('─')) {
+        return false;
+    }
+    let Some(top) = lines[..bottom].iter().rposition(|line| {
+        let edge = line.trim();
+        edge.starts_with('╭') && edge.ends_with('╮') && edge.contains('─')
+    }) else {
+        return false;
+    };
+    let interior = &lines[top + 1..bottom];
+    interior.len() == 1
+        && interior[0]
+            .trim()
+            .strip_prefix('│')
+            .and_then(|line| line.strip_suffix('│'))
+            .is_some_and(|line| line.trim() == ">")
+}
+
+#[cfg(target_os = "macos")]
+pub(super) fn macos_mode_screen_safe(tool: &str, lines: &[String]) -> bool {
+    let input_proven = if tool == "kimi" {
+        macos_kimi_empty_composer(lines)
+    } else if tool == "codex" {
+        crate::inject::mode::codex_composer_present(lines)
+            && crate::inject::mode::composer_residue(lines).is_none()
+            && !crate::inject::mode::residual_overlay_present(lines)
+    } else if tool == "opencode" {
+        let footer = lines.iter().rposition(|line| !line.trim().is_empty());
+        footer.is_some_and(|footer| {
+            let bottom = lines[..footer]
+                .iter()
+                .rposition(|line| !line.trim().is_empty());
+            bottom.is_some_and(|bottom| {
+                let edge = lines[bottom].trim();
+                if !(edge.starts_with('╰') && edge.ends_with('╯') && edge.contains('─')) {
+                    return false;
+                }
+                let top = lines[..bottom].iter().rposition(|line| {
+                    let edge = line.trim();
+                    edge.starts_with('╭') && edge.ends_with('╮') && edge.contains('─')
+                });
+                top.is_some_and(|top| {
+                    let interior = &lines[top + 1..bottom];
+                    !interior.is_empty()
+                        && interior.iter().all(|line| {
+                            line.trim()
+                                .strip_prefix('│')
+                                .and_then(|line| line.strip_suffix('│'))
+                                .is_some_and(|line| line.trim().is_empty())
+                        })
+                })
+            })
+        })
+        // **档位识别与输入区证据分离**（P1）：这里只要求输入区结构；当前档是否
+        // 可识别由调用方决定（step 组仅 opencode/kimi 允许未知相对动作，多一次
+        // 有界回读且不推算目标）。claude 环含完全信任 → 未知时仍拒绝。
+    } else {
+        lines
+            .iter()
+            .any(|line| matches!(line.trim(), ">" | "❯" | "›"))
+    };
+    input_proven
+        && !macos_has_active_approval(lines)
+        && !crate::inject::mode::screen_has_active_question(tool, lines)
+        && crate::inject::mode::locate_menu_items(lines, crate::inject::mode::menu_labels(tool))
+            .is_none()
+}
+
+#[cfg(not(target_os = "macos"))]
 fn read_dialog_options(
     st: &Arc<RemoteState>,
     session: &crate::session::Session,
 ) -> Option<Vec<crate::inject::dialog::DialogOption>> {
+    #[cfg(target_os = "macos")]
+    let opts = (st.screen_probe)(session.id.as_str(), session.pid)
+        .and_then(|lines| macos_approval_dialog_options(&lines));
+    #[cfg(not(target_os = "macos"))]
     let opts = (st.dialog_probe)(session.id.as_str(), session.pid);
     if opts.is_none() {
         log::debug!("T5 屏读无对话框选项（pid={}）→ 降级二元卡", session.pid);
@@ -7557,6 +8362,7 @@ fn read_dialog_options(
 /// **仅 claude 数字路径消费**（渲染等待对数字档是正确性前提）；导航档不需要（不依赖
 /// 渲染时序），且端点对已知失败形态不该白等一窗——故不替换 [`read_dialog_options`]
 /// 的其他调用点。
+#[cfg(not(target_os = "macos"))]
 fn read_dialog_options_render_wait(
     st: &Arc<RemoteState>,
     session: &crate::session::Session,
@@ -7570,6 +8376,7 @@ fn read_dialog_options_render_wait(
 /// 渲染等待的**可注入内核**（评审修复抽出：`rounds` 参数化——门禁内小窗可测，
 /// 不用真等 1.5s）。`probe` 返回首个 `Some` 即命中（D20(a) 命中即停）；窗尽仍
 /// `None` → `None`（调用方照旧降级/拒绝——**不注入**，数字档的「未渲染不注入」面）。
+#[cfg(any(test, not(target_os = "macos")))]
 fn read_dialog_options_render_wait_with(
     mut probe: impl FnMut() -> Option<Vec<crate::inject::dialog::DialogOption>>,
     rounds: u32,
@@ -7596,13 +8403,10 @@ fn read_dialog_options_render_wait_with(
 /// 严格档 reason。
 /// 复合键说明（Task 5 教训）：本端点无 agent_type 入参，快照里按 id 找**第一个**匹配；
 /// id 跨工具撞名时取第一个匹配——契约如此。
-fn approve_options_scan(
-    st: &Arc<RemoteState>,
-    session_id: &str,
-    _session: Option<crate::session::Session>,
-) -> Option<ApproveScanHit> {
+fn approve_options_scan(st: &Arc<RemoteState>, session_id: &str) -> Option<ApproveScanHit> {
     // 动作路径：问答载荷组装前先取新鲜快照（按钮按下即写终端）
-    let session = (st.fresh_session_source)()
+    let session = st
+        .fresh_session_source()
         .sessions
         .into_iter()
         .find(|s| s.id == session_id)?;
@@ -7610,6 +8414,7 @@ fn approve_options_scan(
     // T4 红卡接铃铛：Waiting 门改「Waiting ∨ 等待标记」（issue #74 根因①——审批
     // 等待期文件推导判 processing，标记是钩子事件落的一等信号；经 store.with 传
     // 连接，测试内存库零接触真实 ~/.tuvis，生产 Global 与状态链写侧同库）
+
     let marked = st
         .store
         .with(|conn| crate::database::dao::approval_wait::has(conn, &tool, session_id));
@@ -7762,6 +8567,7 @@ fn approve_options_scan(
             tool,
             reason: Some(crate::inject::approve::PROBE_PENDING_REASON.to_string()),
             dialog: false,
+            dialog_token: None,
             plan_body: None,
             // 严格档是「未取证不出键」，与「降级警示」不同轴——此处不给降级文案
             degraded_hint: None,
@@ -7811,11 +8617,46 @@ fn approve_options_scan(
     // ② 屏读成功但解析不出连续编号簇（<2 项或 >9 项）→ 同上回落；
     // ③ 解析成功且选项数 ≥ 2 → 下发对话框选项（**覆盖**映射表二元项——真实选项
     //    文本比「允许/拒绝」二元更准，这正是本任务的修复目标）。
-    let dialog_options = if hit {
-        read_dialog_options(st, &session)
+    #[cfg(target_os = "macos")]
+    let (dialog_options, dialog_identity) = if hit {
+        let lines = (st.screen_probe)(&session.id, session.pid);
+        if tool == "claude"
+            && !plan_pending
+            && !claude_plan_pending
+            && lines
+                .as_deref()
+                .is_some_and(macos_claude_approval_dismissed)
+            && (!st.injector.requires_bound_target()
+                || crate::inject::macos_console::ScreenReadTarget::current(session.pid).is_some())
+        {
+            // 直接从同一张已绑定的空输入帧撤销旧令牌，不依赖稍后的第二次读屏。
+            // Hook 标记保留：它没有可区分同秒两次审批的实例标识。
+            observe_menu_identity(
+                &st.capability_table,
+                &format!("approval:{session_id}"),
+                None,
+            );
+            return None;
+        }
+        lines
+            .and_then(|lines| {
+                let options = macos_approval_dialog_options(&lines)?;
+                let identity = macos_approval_identity(&lines)?;
+                Some((Some(options), Some(identity)))
+            })
+            .unwrap_or((None, None))
     } else {
-        None
+        (None, None)
     };
+    #[cfg(not(target_os = "macos"))]
+    let (dialog_options, dialog_identity) = (
+        if hit {
+            read_dialog_options(st, &session)
+        } else {
+            None
+        },
+        None::<Vec<String>>,
+    );
     // ===== 丁T2：kimi 的「无键位可发」防线（R1-1 安全裁决）=====
     //
     // kimi 的映射表 options 恒空（见 DEFAULT_MAPPINGS_JSON 注释：R1-1 实机证伪数字
@@ -7843,6 +8684,7 @@ fn approve_options_scan(
             tool,
             reason: Some(KIMI_NO_DIALOG_REASON.to_string()),
             dialog: false,
+            dialog_token: None,
             plan_body: None,
             degraded_hint: None,
             // 无预期态的降级路径（上面条件已排除 plan_pending）
@@ -7895,7 +8737,7 @@ fn approve_options_scan(
             true,
         ),
         None => (
-            if hit && !plan_pending_without_keys {
+            if hit && !plan_pending_without_keys && !cfg!(target_os = "macos") {
                 mapping
                     .options
                     .iter()
@@ -7926,11 +8768,73 @@ fn approve_options_scan(
     //
     // 丁T2 复评 F3-3：`approve_plan_family` 同时是**读页条件**的一半（见上方
     // `needs_plan_body`）——claude 因此重新拿到页（T8 聚合回归修复）。
-    let plan_body = if hit && approve_plan_family(&tool) {
-        tail_page.as_ref().and_then(|p| plan_from_page(&p.messages))
+    #[cfg(target_os = "macos")]
+    let screen_plan = dialog_identity
+        .as_ref()
+        .is_some_and(|identity| approval_identity_is_plan(identity));
+    #[cfg(not(target_os = "macos"))]
+    let screen_plan = false;
+    // 屏读命中计划框 ⇒ 计划审批；**没有读到任何对话框**时，消息尾部的计划预期态
+    // 仍应下发正文（前端「计划待确认」形态需要正文）；读到非计划对话框时不得
+    // 把消息尾的历史计划挂到该审批上。
+    #[cfg(target_os = "macos")]
+    let active_plan = feedback_number.is_some()
+        || screen_plan
+        || (dialog_identity.is_none() && plan_pending_effective);
+    #[cfg(not(target_os = "macos"))]
+    let active_plan = feedback_number.is_some() || plan_pending_effective || screen_plan;
+    let plan_body = if hit && approve_plan_family(&tool) && active_plan {
+        tail_page.as_ref().and_then(|p| {
+            plan_pending_tail_index(&p.messages).and_then(|_| plan_from_page(&p.messages))
+        })
     } else {
         None
     };
+    #[cfg(target_os = "macos")]
+    let binding_plan = if active_plan && approval_plan_binding_family(&tool) {
+        tail_page.as_ref().and_then(|page| {
+            let home = (st.home_source)();
+            resolve_plan_binding(
+                &tool,
+                &session.project_path,
+                home.as_deref(),
+                &session.id,
+                dialog_identity.as_deref()?,
+                &page.messages,
+            )
+        })
+    } else {
+        None
+    };
+    #[cfg(target_os = "macos")]
+    let dialog_token = dialog_identity.as_ref().and_then(|identity| {
+        if active_plan && approval_plan_binding_family(&tool) && binding_plan.is_none() {
+            return None;
+        }
+        approval_identity_token(
+            &session.id,
+            session.pid,
+            identity,
+            binding_plan.as_ref(),
+            st.injector.requires_bound_target(),
+        )
+    });
+    #[cfg(not(target_os = "macos"))]
+    let dialog_token: Option<String> = {
+        let _ = dialog_identity;
+        None
+    };
+    // 同源展示：计划文件可绑定并签发时，卡片正文取绑定内的磁盘快照（同一次读），
+    // 不用消息生成时的旧正文；未绑定（含无法对齐）时保留消息侧降级展示，但无令牌。
+    #[cfg(target_os = "macos")]
+    let plan_body = binding_plan
+        .as_ref()
+        .filter(|binding| binding.file_path.is_some())
+        .map(|binding| ApprovePlanBody {
+            content: binding.body.content.clone(),
+            is_file: binding.body.is_file,
+        })
+        .or(plan_body);
     Some(ApproveScanHit {
         available: hit,
         options,
@@ -7938,6 +8842,7 @@ fn approve_options_scan(
         tool,
         reason: None,
         dialog,
+        dialog_token,
         plan_body,
         degraded_hint: if degraded {
             Some(DEGRADED_DIALOG_HINT.to_string())
@@ -7951,6 +8856,7 @@ fn approve_options_scan(
 }
 
 /// 审批点 plan 聚合载荷（批次丙 T8）
+#[derive(Debug, Clone)]
 struct ApprovePlanBody {
     /// 计划 markdown 全文（claude/codex：消息流 kind="plan" 消息）
     /// 或计划文件路径（kimi：T7 的 kind="plan-file" 卡）
@@ -7984,23 +8890,219 @@ struct ApprovePlanBody {
 /// **为什么用「紧邻」而不是「窗口内任意正文」**：避免把**更早**的正文卡（上一版计划）
 /// 与**最新**的文件卡（这一版计划）错配成一对——紧邻性是 `kimi_plan_cards` 的确定性
 /// 产物，只有同一事件的两半才满足。
-fn plan_from_page(msgs: &[crate::remote::content::SessionMessage]) -> Option<ApprovePlanBody> {
-    // 从尾部向前找最近一条计划类消息
-    let last = msgs
+/// **唯一最新的待决计划事件**（P1：展示、文件绑定、令牌三者共用）。
+///
+/// 事件身份**只认同一 `event_id`**；两个计划类消息都缺 id 时**不**因相邻或同
+/// `ts` 归为同一事件（无法证明同源）——此时事件就是该消息自身，保守处理。
+#[derive(Debug, Clone)]
+struct PlanEvent {
+    /// 事件身份：`event_id`，无 id 时退回 `ts:<ts>`（仅作令牌区分，不作同源证）。
+    #[cfg(target_os = "macos")]
+    event_key: String,
+    /// 展示正文（事件内 `kind="plan"` 优先，否则锚自身）。
+    body: ApprovePlanBody,
+    /// 同事件的计划文件卡路径（仅当文件卡与锚同 `event_id`，或锚自身即文件卡）。
+    #[cfg(target_os = "macos")]
+    file_path: Option<String>,
+}
+
+/// 从尾部确定**最新待决事件**，再在该事件内选正文与文件卡。
+fn latest_plan_event(msgs: &[crate::remote::content::SessionMessage]) -> Option<PlanEvent> {
+    let anchor_idx = msgs
         .iter()
         .rposition(|m| matches!(m.kind.as_str(), "plan" | "plan-file"))?;
-    // 同一事件「正文优先」：最新是文件卡 ∧ 紧邻前一条是正文卡 → 取正文
-    if msgs[last].kind == "plan-file" && last > 0 && msgs[last - 1].kind == "plan" {
-        return Some(ApprovePlanBody {
-            content: msgs[last - 1].content.clone(),
-            is_file: false,
-        });
+    if msgs[anchor_idx + 1..]
+        .iter()
+        .any(|m| m.event_id.as_deref() == Some("kimi:tool_result:unverified-plan-session"))
+    {
+        return None;
     }
-    let m = &msgs[last];
-    Some(ApprovePlanBody {
-        content: m.content.clone(),
-        is_file: m.kind == "plan-file",
+    let anchor = &msgs[anchor_idx];
+    let anchor_id = anchor.event_id.as_deref();
+    let same_event = |m: &crate::remote::content::SessionMessage| -> bool {
+        match (m.event_id.as_deref(), anchor_id) {
+            // 只有**同一非空 event_id** 才是同一事件。
+            (Some(a), Some(b)) => a == b,
+            // 缺 id：不因相邻/同 ts 归并——只承认消息自身。
+            _ => std::ptr::eq(m, anchor),
+        }
+    };
+    let body_src = msgs
+        .iter()
+        .rfind(|m| m.kind == "plan" && same_event(m))
+        .unwrap_or(anchor);
+    let body = ApprovePlanBody {
+        content: body_src.content.clone(),
+        is_file: body_src.kind == "plan-file",
+    };
+    // 文件卡：锚自身即文件卡，或紧随其后的同事件文件卡（kimi 固定顺序 body→file）。
+    #[cfg(target_os = "macos")]
+    let file_path = if anchor.kind == "plan-file" {
+        Some(anchor.content.clone())
+    } else {
+        msgs.get(anchor_idx + 1)
+            .filter(|m| m.kind == "plan-file" && same_event(m))
+            .map(|m| m.content.clone())
+            .or_else(|| {
+                // 同事件内更靠后的文件卡也可（事件内唯一）。
+                msgs.iter()
+                    .skip(anchor_idx + 1)
+                    .rfind(|m| m.kind == "plan-file" && same_event(m))
+                    .map(|m| m.content.clone())
+            })
+    };
+    // 事件身份兜底：缺 id/ts 时用序号（仅作令牌区分；同源判定仍只认 event_id）。
+    #[cfg(target_os = "macos")]
+    let event_key = anchor
+        .event_id
+        .clone()
+        .or_else(|| anchor.ts.map(|ts| format!("ts:{ts}")))
+        .unwrap_or_else(|| format!("seq:{}", anchor.seq));
+    Some(PlanEvent {
+        #[cfg(target_os = "macos")]
+        event_key,
+        body,
+        #[cfg(target_os = "macos")]
+        file_path,
     })
+}
+
+/// 展示用正文（与绑定共用同一事件选择，P1）。
+fn plan_from_page(msgs: &[crate::remote::content::SessionMessage]) -> Option<ApprovePlanBody> {
+    latest_plan_event(msgs).map(|event| event.body)
+}
+
+/// 计划审批绑定：屏面显式引用的计划文件（`ctrl+g` 行）为盘上文件的唯一权威，
+/// 消息侧路径必须与屏面规范化后严格一致；无屏面引用时绑定消息侧最近计划文件
+/// 与原生事件身份。任一环无法证明 → `None`（只读展示，不签发写令牌）。
+#[cfg(target_os = "macos")]
+struct PlanApprovalBinding {
+    body: ApprovePlanBody,
+    file_path: Option<String>,
+    file_hash: Option<[u8; 32]>,
+    /// 原生事件身份（tool-call id / request id / 时间戳兜底）——同文不同事件必须
+    /// 得到不同令牌。
+    event_key: String,
+}
+
+/// 屏面 `ctrl+g ... · <path>` 行 → 计划路径。`Ok(None)` = 屏面无该行；
+/// `Err(())` = 多行/无分隔符/空路径/截断省略号 → 歧义，调用方保守只读。
+#[cfg(target_os = "macos")]
+fn screen_ctrl_g_path(identity: &[String]) -> Result<Option<String>, ()> {
+    let mut found: Option<String> = None;
+    for line in identity {
+        let text = line.trim();
+        let Some(rest) = text.strip_prefix("ctrl+g") else {
+            continue;
+        };
+        if found.is_some() {
+            return Err(());
+        }
+        let path = rest
+            .split(['·', '•'])
+            .nth(1)
+            .map(str::trim)
+            .unwrap_or_default();
+        if path.is_empty() || path.contains('…') || path.contains("...") {
+            return Err(());
+        }
+        found = Some(path.to_string());
+    }
+    Ok(found)
+}
+
+#[cfg(target_os = "macos")]
+fn resolve_plan_binding(
+    tool: &str,
+    cwd: &str,
+    home: Option<&str>,
+    session_id: &str,
+    identity: &[String],
+    msgs: &[crate::remote::content::SessionMessage],
+) -> Option<PlanApprovalBinding> {
+    // **展示、文件、令牌共用唯一最新事件**（P1）：不得各自 rposition 后错配。
+    let event = latest_plan_event(msgs)?;
+    let body = event.body.clone();
+    let event_key = event.event_key.clone();
+    // 文件卡取自**同一事件选择结果**（与展示/令牌同源，P1）。
+    let message_file = event.file_path.clone();
+    // 同源绑定：文件路径一旦可解析绑定，展示正文与摘要必须来自同一次受限读，
+    // 否则「消息生成时的正文」与「绑定时的磁盘摘要」可分别来自 A/B 两版文件。
+    // 任一环无法对齐 ⇒ None（只读，不签发）。
+    match screen_ctrl_g_path(identity) {
+        Err(()) => None,
+        Ok(Some(screen_path)) => {
+            let screen_resolved = crate::remote::files::resolve_plan_file_path(
+                tool,
+                cwd,
+                &screen_path,
+                home,
+                Some(session_id),
+            )
+            .ok()?;
+            // 屏面明确指向一个文件：消息侧必须拿出同一路径，不能只凭屏面文案放行。
+            let message_path = message_file.as_deref()?;
+            let message_resolved = crate::remote::files::resolve_plan_file_path(
+                tool,
+                cwd,
+                message_path,
+                home,
+                Some(session_id),
+            )
+            .ok()?;
+            if screen_resolved != message_resolved {
+                return None;
+            }
+            let (content, hash) = crate::remote::files::read_and_hash_plan_file_bounded(
+                tool,
+                cwd,
+                &screen_path,
+                home,
+                Some(session_id),
+            )
+            .ok()?;
+            Some(PlanApprovalBinding {
+                body: ApprovePlanBody {
+                    content,
+                    is_file: false,
+                },
+                file_path: Some(screen_path),
+                file_hash: Some(hash),
+                event_key,
+            })
+        }
+        Ok(None) => {
+            let bound_path = message_file.or_else(|| body.is_file.then(|| body.content.clone()));
+            match bound_path {
+                Some(path) => {
+                    let (content, hash) = crate::remote::files::read_and_hash_plan_file_bounded(
+                        tool,
+                        cwd,
+                        &path,
+                        home,
+                        Some(session_id),
+                    )
+                    .ok()?;
+                    Some(PlanApprovalBinding {
+                        body: ApprovePlanBody {
+                            content,
+                            is_file: false,
+                        },
+                        file_path: Some(path),
+                        file_hash: Some(hash),
+                        event_key,
+                    })
+                }
+                // 无文件路径可绑定：正文不来自磁盘，维持只读展示，摘要/路径均 None。
+                None => Some(PlanApprovalBinding {
+                    body,
+                    file_path: None,
+                    file_hash: None,
+                    event_key,
+                }),
+            }
+        }
+    }
 }
 
 /// GET /m/api/v1/session-approve-options?session_id=（M8 审批选项卡数据源）：
@@ -8024,14 +9126,49 @@ pub async fn session_approve_options(
         Ok(permit) => permit,
         Err(response) => return response,
     };
-
     let probe_st = st.clone();
-    let scan = match policy::spawn_blocking(_policy_permit.clone(), move || {
-        approve_options_scan(&probe_st, &sid, _policy_session)
+    let scan = match tokio::task::spawn_blocking(move || {
+        let Some(_guard) = crate::inject::queue::try_acquire_inflight(&sid) else {
+            return Err("busy");
+        };
+        #[cfg(target_os = "macos")]
+        let _target_scope = crate::inject::macos_console::ScopedScreenTarget::begin();
+        #[cfg_attr(not(target_os = "macos"), allow(unused_mut))]
+        let mut hit = approve_options_scan(&probe_st, &sid);
+        #[cfg(target_os = "macos")]
+        {
+            let identity_key = format!("approval:{sid}");
+            if let Some(raw) = hit.as_ref().and_then(|value| value.dialog_token.as_deref()) {
+                let token = observe_menu_identity(
+                    &probe_st.capability_table,
+                    &identity_key,
+                    Some(("approval", raw)),
+                );
+                if let Some(value) = hit.as_mut() {
+                    value.dialog_token = token;
+                }
+            } else if hit.is_none() {
+                // 本次无可用审批卡，不用第二帧把刚失效的代际重新登记。
+                observe_menu_identity(&probe_st.capability_table, &identity_key, None);
+            } else if let Some(session) = probe_st
+                .fresh_session_source()
+                .sessions
+                .into_iter()
+                .find(|session| session.id == sid)
+            {
+                if let Some(lines) = (probe_st.screen_probe)(&sid, session.pid) {
+                    observe_approval_screen(&probe_st, &session, &lines);
+                }
+            }
+        }
+        Ok(hit)
     })
     .await
     {
-        Ok(v) => v,
+        Ok(Ok(v)) => v,
+        Ok(Err(_)) => {
+            return json_no_store(StatusCode::CONFLICT, serde_json::json!({"error": "busy"}))
+        }
         Err(e) => {
             log::error!("session-approve-options 会话扫描任务异常: {e}");
             return json_no_store(
@@ -8047,6 +9184,7 @@ pub async fn session_approve_options(
         tool,
         reason,
         dialog,
+        dialog_token,
         plan_body,
         degraded_hint,
         plan_pending,
@@ -8060,6 +9198,7 @@ pub async fn session_approve_options(
             Some(hit.tool),
             hit.reason,
             hit.dialog,
+            hit.dialog_token,
             hit.plan_body,
             hit.degraded_hint,
             hit.plan_pending,
@@ -8077,6 +9216,7 @@ pub async fn session_approve_options(
             false,
             None,
             None,
+            None,
             false,
             false,
             None,
@@ -8088,7 +9228,7 @@ pub async fn session_approve_options(
             let probe_tool = t.to_string();
             match tokio::time::timeout(
                 std::time::Duration::from_secs(5),
-                policy::spawn_blocking(_policy_permit.clone(), move || {
+                tokio::task::spawn_blocking(move || {
                     crate::inject::approve::cached_cli_version(&probe_tool)
                 }),
             )
@@ -8117,9 +9257,10 @@ pub async fn session_approve_options(
         StatusCode::OK,
         serde_json::json!({
             "available": available,
+            "writeSupported": !cfg!(target_os = "macos") || (dialog && dialog_token.is_some()),
             "options": options
                 .iter()
-                .map(|(id, label)| serde_json::json!({ "id": id, "label": label }))
+                .map(|(id, label)| serde_json::json!({ "id": id, "label": label, "selectable": !cfg!(target_os = "macos") || (dialog && dialog_token.is_some()) }))
                 .collect::<Vec<_>>(),
             "verifiedWith": verified_with,
             "currentVersion": current_version,
@@ -8130,6 +9271,7 @@ pub async fn session_approve_options(
             // T5：选项来自对话框屏读（true → 前端渲染「对话框选项」风格 + 编号徽标；
             // id 形如 dialog:<n>，点按注入数字键 n）
             "dialog": dialog,
+            "dialogToken": dialog_token,
             // T8：审批点 plan 聚合（计划确认类审批卡主体聚合 plan 内容——happy 的
             // ExitPlanMode View 以 plan markdown 为卡片主体，用户不必再去消息流翻）
             // null = 无计划消息在场（前端只渲染选项，降级不阻塞审批）
@@ -8151,6 +9293,12 @@ pub async fn session_approve_options(
             // 反馈选项的屏上编号（如 "dialog:3"；null = 非计划批准框）——前端把该
             // 选项渲染为反馈入口，点击走 /session-plan-feedback 的 start 动作
             "feedbackOption": feedback_number.map(|n| serde_json::json!(format!("dialog:{n}"))),
+            // **计划反馈能力位**（Important 9）：反馈入口点击后要先发反馈键（选 3）
+            // 再走 /session-plan-feedback 打字——macOS 上该端点恒 `terminal_input_required`
+            // 拒绝（见 [`session_plan_feedback`]）。故独立下发能力位：非计划框恒
+            // false；计划框在非 macOS 为 true、macOS 为 false。前端据此**点击前**
+            // 直接提示终端操作，绝不先发反馈键退出审批框再报不可用。
+            "planFeedbackSupported": plan_dialog && !cfg!(target_os = "macos"),
         }),
     )
 }
@@ -8213,6 +9361,8 @@ pub struct SessionApproveReq {
     pub session_id: String,
     #[serde(default)]
     pub option_id: String,
+    #[serde(default)]
+    pub dialog_token: Option<String>,
 }
 
 /// POST /m/api/v1/session-approve（M8 红卡一键应答）：
@@ -8268,13 +9418,334 @@ pub struct SessionApproveReq {
 ///   channel=injector.name()，content=optionId（协议标识，stable 于展示文案定制）；
 ///   **止血门拒绝另落一行**：result=`refused:app_form_pending`（action 走同一函数、
 ///   content 仍为 optionId——与成功行同形，「开发中」状态对账本可查）。
+#[cfg(target_os = "macos")]
+fn approval_identity_is_plan(identity: &[String]) -> bool {
+    identity.iter().any(|line| {
+        let line = line.to_lowercase();
+        [
+            "claude has written up a plan",
+            "ready to build with this plan",
+            "implement this plan?",
+        ]
+        .iter()
+        .any(|anchor| line.contains(anchor))
+    })
+}
+
+#[cfg(target_os = "macos")]
+fn hash_screen_target(hasher: &mut Sha256, pid: u32) -> bool {
+    use crate::inject::macos_console::{MacTerminalHost, ScreenReadTarget};
+    if let Some(target) = ScreenReadTarget::current(pid) {
+        hasher.update([1]);
+        hasher.update(target.identity.tty.as_bytes());
+        hasher.update([0]);
+        hasher.update(target.identity.start.as_bytes());
+        match target.host {
+            MacTerminalHost::Tmux { pane_id } => {
+                hasher.update(b"tmux");
+                hasher.update(pane_id.as_bytes());
+            }
+            MacTerminalHost::ITerm2 { .. } => hasher.update(b"iterm"),
+            MacTerminalHost::TerminalApp { .. } => hasher.update(b"terminal"),
+        }
+        true
+    } else {
+        hasher.update([0]);
+        false
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn approval_identity_token(
+    session_id: &str,
+    pid: u32,
+    identity: &[String],
+    plan: Option<&PlanApprovalBinding>,
+    require_target: bool,
+) -> Option<String> {
+    let mut hasher = Sha256::new();
+    hasher.update(b"tuvis-approval-v3\0");
+    hasher.update(session_id.as_bytes());
+    hasher.update(pid.to_be_bytes());
+    if !hash_screen_target(&mut hasher, pid) && require_target {
+        return None;
+    }
+    for line in identity {
+        hasher.update((line.len() as u64).to_be_bytes());
+        hasher.update(line.as_bytes());
+    }
+    if let Some(plan) = plan {
+        // 原生事件身份：同文不同事件不得复用令牌。
+        hasher.update([1]);
+        hasher.update((plan.event_key.len() as u64).to_be_bytes());
+        hasher.update(plan.event_key.as_bytes());
+        hasher.update([u8::from(plan.body.is_file)]);
+        hasher.update((plan.body.content.len() as u64).to_be_bytes());
+        hasher.update(plan.body.content.as_bytes());
+        if let Some(hash) = plan.file_hash {
+            hasher.update([1]);
+            hasher.update(hash);
+        } else {
+            hasher.update([0]);
+        }
+        if let Some(path) = plan.file_path.as_deref() {
+            hasher.update((path.len() as u64).to_be_bytes());
+            hasher.update(path.as_bytes());
+        }
+    } else {
+        hasher.update([0]);
+    }
+    Some(
+        hasher
+            .finalize()
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect(),
+    )
+}
+
+#[cfg(target_os = "macos")]
+fn macos_approval_identity(lines: &[String]) -> Option<Vec<String>> {
+    let end = lines.iter().rposition(|line| {
+        macos_approval_confirmation(line)
+            || (line.contains('↵') && line.to_lowercase().contains("confirm"))
+    })?;
+    let title = lines[..end].iter().rposition(|line| {
+        macos_approval_title(line) || line.to_lowercase().contains("run this command?")
+    })?;
+    let start = lines[..title]
+        .iter()
+        .rposition(|line| {
+            let text = line.trim();
+            text.chars().filter(|c| matches!(c, '─' | '╌')).count() >= 4
+                && text.chars().all(|c| matches!(c, '─' | '╌' | ' '))
+        })
+        .map_or(title.saturating_sub(12), |line| line + 1);
+    let mut identity: Vec<String> = lines[start..=end]
+        .iter()
+        .map(|line| {
+            if let Some((number, label, _)) = crate::inject::dialog::parse_option_line(line) {
+                format!("{number}:{label}")
+            } else {
+                line.trim().to_string()
+            }
+        })
+        .collect();
+    // Claude 普通审批的「Tab to amend」只随当前焦点出现或消失，不代表换框。
+    // 只归一这一对已取证的提示；命令、编号、选项标签和其它底栏仍参与身份比较。
+    if lines[title]
+        .trim()
+        .eq_ignore_ascii_case("Do you want to proceed?")
+    {
+        if let Some(footer) = identity.last_mut() {
+            if footer.eq_ignore_ascii_case("Esc to cancel · Tab to amend") {
+                *footer = "Esc to cancel".to_string();
+            }
+        }
+    }
+    identity.extend(lines[end + 1..].iter().filter_map(|line| {
+        let text = line.trim();
+        text.to_lowercase()
+            .starts_with("ctrl+g")
+            .then(|| text.to_string())
+    }));
+    Some(identity)
+}
+
+#[cfg(target_os = "macos")]
+fn observe_approval_screen(st: &RemoteState, session: &crate::session::Session, lines: &[String]) {
+    let key = format!("approval:{}", session.id);
+    let tool = session.agent_type.tool_id();
+    if let Some((options, identity)) =
+        macos_approval_dialog_options(lines).zip(macos_approval_identity(lines))
+    {
+        let is_plan = crate::inject::dialog::plan_feedback_option_number(&options).is_some()
+            || approval_identity_is_plan(&identity);
+        let home = (st.home_source)();
+        let plan = if is_plan && approval_plan_binding_family(tool) {
+            let Some(page) = (st.message_source)(tool, &session.id, QUESTION_SCAN_TAIL_LIMIT).ok()
+            else {
+                observe_menu_identity(&st.capability_table, &key, None);
+                return;
+            };
+            if plan_pending_tail_index(&page.messages).is_none() {
+                observe_menu_identity(&st.capability_table, &key, None);
+                return;
+            }
+            let Some(binding) = resolve_plan_binding(
+                tool,
+                &session.project_path,
+                home.as_deref(),
+                &session.id,
+                &identity,
+                &page.messages,
+            ) else {
+                observe_menu_identity(&st.capability_table, &key, None);
+                return;
+            };
+            Some(binding)
+        } else {
+            None
+        };
+        if let Some(digest) = approval_identity_token(
+            &session.id,
+            session.pid,
+            &identity,
+            plan.as_ref(),
+            st.injector.requires_bound_target(),
+        ) {
+            observe_menu_identity(&st.capability_table, &key, Some(("approval", &digest)));
+        } else {
+            observe_menu_identity(&st.capability_table, &key, None);
+        }
+    } else if macos_mode_screen_safe(tool, lines) {
+        observe_menu_identity(&st.capability_table, &key, None);
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn dispatch_macos_approval(
+    expected: &[crate::inject::dialog::DialogOption],
+    expected_identity: &[String],
+    target: u32,
+    mut read: impl FnMut() -> Option<Vec<String>>,
+    mut send: impl FnMut(&str) -> Result<(), String>,
+    mut validate_context: impl FnMut() -> bool,
+) -> Result<(), String> {
+    let same_dialog = |options: &[crate::inject::dialog::DialogOption]| {
+        options.len() == expected.len()
+            && options
+                .iter()
+                .zip(expected)
+                .all(|(a, b)| a.number == b.number && a.label == b.label)
+    };
+    let snapshot = |lines: Vec<String>| {
+        (macos_approval_identity(&lines).as_deref() == Some(expected_identity))
+            .then(|| macos_approval_dialog_options(&lines))
+            .flatten()
+    };
+    let mut options = read()
+        .and_then(snapshot)
+        .ok_or("approval_held:screen_unavailable")?;
+    if !same_dialog(&options) {
+        return Err("approval_held:dialog_changed".into());
+    }
+    let mut index = options
+        .iter()
+        .position(|o| o.highlighted)
+        .ok_or("approval_held:focus_unavailable")?;
+    let target_index = options
+        .iter()
+        .position(|o| o.number == target)
+        .ok_or("approval_held:dialog_changed")?;
+    while index != target_index {
+        let next = if index < target_index {
+            index + 1
+        } else {
+            index - 1
+        };
+        send(if next > index { "down" } else { "up" })?;
+        let mut advanced = false;
+        let rounds =
+            crate::inject::timing::poll_rounds(crate::inject::timing::DIGIT_VERIFY_POLL_TOTAL_MS)
+                .max(1);
+        for round in 0..rounds {
+            let live = read()
+                .and_then(snapshot)
+                .ok_or("RAPI_APPROVAL_UNAVAILABLE: 审批屏读不可用，请在终端核对")?;
+            if !same_dialog(&live) {
+                return Err("RAPI_APPROVAL_CHANGED: 审批对话框已变化，请在终端核对".into());
+            }
+            let focus = live
+                .iter()
+                .position(|o| o.highlighted)
+                .ok_or("RAPI_APPROVAL_FOCUS: 审批选项焦点未确认，请在终端核对")?;
+            if focus == next {
+                options = live;
+                advanced = true;
+                break;
+            }
+            if focus != index {
+                return Err("RAPI_APPROVAL_FOCUS: 审批选项焦点未确认，请在终端核对".into());
+            }
+            if round + 1 < rounds {
+                std::thread::sleep(std::time::Duration::from_millis(
+                    crate::inject::timing::POLL_STEP_MS,
+                ));
+            }
+        }
+        if !advanced {
+            return Err("RAPI_APPROVAL_FOCUS: 审批选项焦点未确认，请在终端核对".into());
+        }
+        index = next;
+    }
+    let _ = options;
+    if !validate_context() {
+        return Err("RAPI_APPROVAL_CHANGED: 审批对话框已变化，请在终端核对".into());
+    }
+    let final_options = read()
+        .and_then(snapshot)
+        .ok_or("RAPI_APPROVAL_UNAVAILABLE: 审批屏读不可用，请在终端核对")?;
+    if !same_dialog(&final_options)
+        || final_options
+            .iter()
+            .filter(|option| option.highlighted)
+            .count()
+            != 1
+        || !final_options
+            .iter()
+            .any(|option| option.highlighted && option.number == target)
+    {
+        return Err("RAPI_APPROVAL_FOCUS: 审批选项焦点未确认，请在终端核对".into());
+    }
+    if !validate_context() {
+        return Err("RAPI_APPROVAL_CHANGED: 审批对话框已变化，请在终端核对".into());
+    }
+    let last_options = read()
+        .and_then(snapshot)
+        .ok_or("RAPI_APPROVAL_UNAVAILABLE: 审批屏读不可用，请人工核对")?;
+    if !same_dialog(&last_options)
+        || last_options
+            .iter()
+            .filter(|option| option.highlighted)
+            .count()
+            != 1
+        || !last_options
+            .iter()
+            .any(|option| option.highlighted && option.number == target)
+    {
+        return Err("RAPI_APPROVAL_FOCUS: 审批选项焦点未确认，请在终端核对".into());
+    }
+    send("enter")?;
+    verify_macos_approval_after_write(
+        &mut read,
+        || {
+            std::thread::sleep(std::time::Duration::from_millis(
+                crate::inject::timing::POLL_STEP_MS,
+            ))
+        },
+        crate::inject::timing::poll_rounds(crate::inject::timing::DIGIT_VERIFY_POLL_TOTAL_MS),
+    )
+}
+
 pub async fn session_approve(
     State(st): State<Arc<RemoteState>>,
     headers: axum::http::HeaderMap,
-    Json(req): Json<SessionApproveReq>,
+    Json(write): Json<TerminalWrite<SessionApproveReq>>,
 ) -> Response {
+    let req = write.payload;
+    let session = match terminal_write_target(
+        &st,
+        &req.session_id,
+        &write.expected_host_id,
+        &write.agent_type,
+    )
+    .await
+    {
+        Ok(target) => target,
+        Err(response) => return *response,
+    };
     let sid = req.session_id.trim().to_string();
-
     let option_id = req.option_id.trim().to_string();
     if sid.is_empty() || option_id.is_empty() {
         return bad_request();
@@ -8282,37 +9753,37 @@ pub async fn session_approve(
     let Some((device_id, device_name)) = device_identity(&st, &headers) else {
         return forbidden_defense();
     };
-    let (_policy_permit, _policy_session) = match legacy_policy_permit(&st, &sid).await {
-        Ok(permit) => permit,
-        Err(response) => return response,
-    };
-    // 任务 8 旧路径防双投屏障：审批也是旧写入口（终端键序）——取同会话 read permit
-    // 持到注入与落账结束；归属复查在会话查找的**同一 spawn_blocking 临界区**内
-    // （先于任何屏读与键位组装）。
-    // 许可不可失败（M-1）：锁等待不是错误，没有需要兜底的 500 死臂。
-    let _native_permit = st.opencode_native.try_legacy_permit(&sid).await;
+    if cfg!(target_os = "macos")
+        && option_id.starts_with("dialog:")
+        && req
+            .dialog_token
+            .as_deref()
+            .is_none_or(|token| token.trim().is_empty())
+    {
+        return json_no_store(
+            StatusCode::CONFLICT,
+            serde_json::json!({ "status": "held", "error": "dialog_context_required" }),
+        );
+    }
+    if cfg!(target_os = "macos") && !option_id.starts_with("dialog:") {
+        // 旧映射键请求：APP 会话先走止血门（同样零写并留痕），其余按缺令牌拒绝。
+        let app_form = codex_app_form(&session);
+        if app_form {
+            audit_app_form_pending(&st, &device_id, &device_name, &sid, &option_id, "approve");
+            return app_form_pending_response();
+        }
+        return json_no_store(
+            StatusCode::CONFLICT,
+            serde_json::json!({ "status": "held", "error": "dialog_required" }),
+        );
+    }
     // 会话查找 + Waiting 复核 + 映射/选项解析（一个 spawn_blocking：扫描与 KV 读取
     // 均为同步阻塞；session_source 与 store.with 顺序执行不嵌套——生产 session_source
     // 内部自取全局 DB 锁，嵌套即自锁死锁，M4 纪律）
     let probe_st = st.clone();
     let probe_sid = sid.clone();
     let probe_opt = option_id.clone();
-    let lookup = match policy::spawn_blocking(_policy_permit.clone(), move || {
-        // 只能使用已通过旧交互准入的新鲜快照；不能再扫到另一个目标。
-        let Some(session) = _policy_session else {
-            return Err("no_session");
-        };
-        // ===== 任务 8：原生归属屏障（同临界区复查，先于一切屏读/键位）=====
-        // 已归 Native 的会话：键位永不交付给旧 FIFO（409 OC_ROUTE_CHANGED）。
-        // M-2：归属读失败按内部错误上行（不得当成「未归原生」放行）。
-        match native_owned(&probe_st, &probe_sid) {
-            Ok(true) => return Err(super::opencode_native::ROUTE_CHANGED_ERR),
-            Ok(false) => {}
-            Err(e) => {
-                log::error!("session-approve 原生归属读取失败（会话 {probe_sid}）: {e}");
-                return Err("internal");
-            }
-        }
+    let lookup = match tokio::task::spawn_blocking(move || {
         // ===== Task 15 止血门（I2 复评，2026-10-12 P0）：**同根因的兄弟写路径** =====
         //
         // 根因与三写入口（session-mode/switch・session-mode/menu・
@@ -8402,12 +9873,28 @@ pub async fn session_approve(
                 approve_dialog_keys(&tool),
                 ApproveDialogKeys::DigitFirstWithVerify
             );
-            let opts = if digit_first {
-                read_dialog_options_render_wait(&probe_st, &session)
-            } else {
-                read_dialog_options(&probe_st, &session)
-            }
-            .ok_or("no_mapping")?;
+            #[cfg(target_os = "macos")]
+            let (opts, identity) = {
+                let _guard =
+                    crate::inject::queue::try_acquire_inflight(&session.id).ok_or("busy")?;
+                let _target_scope = crate::inject::macos_console::ScopedScreenTarget::begin();
+                let lines = (probe_st.screen_probe)(&session.id, session.pid)
+                    .ok_or("screen_unavailable")?;
+                observe_approval_screen(&probe_st, &session, &lines);
+                let opts = macos_approval_dialog_options(&lines).ok_or("dialog_changed")?;
+                let identity = macos_approval_identity(&lines).ok_or("dialog_changed")?;
+                (opts, identity)
+            };
+            #[cfg(not(target_os = "macos"))]
+            let (opts, identity) = (
+                if digit_first {
+                    read_dialog_options_render_wait(&probe_st, &session)
+                } else {
+                    read_dialog_options(&probe_st, &session)
+                }
+                .ok_or("no_mapping")?,
+                Vec::<String>::new(),
+            );
             if !opts.iter().any(|o| o.number == n) {
                 return Err("no_mapping");
             }
@@ -8443,6 +9930,8 @@ pub async fn session_approve(
                     };
                     let verify_plan = if digit_first {
                         ApproveVerifyPlan::DigitFirst(n)
+                    } else if cfg!(target_os = "macos") {
+                        ApproveVerifyPlan::NavFirst(n)
                     } else {
                         ApproveVerifyPlan::None
                     };
@@ -8460,6 +9949,7 @@ pub async fn session_approve(
                 },
                 keys,
                 verify_plan,
+                Some((opts, identity)),
             ));
         }
         let Some(option) =
@@ -8485,6 +9975,9 @@ pub async fn session_approve(
         // 判据走纯函数 [`plan_pending_accepts_option_id`]（**判据即行为**，不是并行声明
         // ——端点两种拒绝都收敛成 `no_mapping`，从状态码无法区分，故把不变式抽出来
         // 让单测直接钉住）。`dialog:<n>` 在上方分支已 return，走到这里只可能是映射 id。
+        if cfg!(target_os = "macos") {
+            return Err("no_mapping");
+        }
         if !plan_pending_accepts_option_id(plan_pending, &probe_opt) {
             log::debug!(
                 "审批端点：计划预期态下不接受映射键位（{probe_opt}）→ no_mapping（N1 契约对齐）"
@@ -8492,7 +9985,7 @@ pub async fn session_approve(
             return Err("no_mapping");
         }
         let keys = vec![option.key.clone()];
-        Ok((session, tool, option, keys, ApproveVerifyPlan::None))
+        Ok((session, tool, option, keys, ApproveVerifyPlan::None, None))
     })
     .await
     {
@@ -8505,7 +9998,7 @@ pub async fn session_approve(
             );
         }
     };
-    let (session, tool, option, keys, verify_plan) = match lookup {
+    let (session, tool, option, keys, verify_plan, pre_lock_options) = match lookup {
         Ok(v) => v,
         Err(code) => {
             // codex APP 止血门（I2）：409 + 审计（其余校验失败码维持下方「零注入零
@@ -8524,19 +10017,10 @@ pub async fn session_approve(
                 );
                 return app_form_pending_response();
             }
-            // 任务 8：原生归属屏障拒绝——统一 409 OC_ROUTE_CHANGED 回执（零注入零审计，
-            // 与其余校验失败同口径）
-            if code == super::opencode_native::ROUTE_CHANGED_ERR {
-                return super::opencode_native::route_changed_response();
-            }
-            // M-2：归属读失败（fail-closed）——按内部错误回执，绝不按「未归原生」继续
-            if code == "internal" {
-                return json_no_store(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    serde_json::json!({ "error": "internal" }),
-                );
-            }
-            let status = if code == "not_waiting" {
+            let status = if matches!(
+                code,
+                "not_waiting" | "busy" | "screen_unavailable" | "dialog_changed"
+            ) {
                 StatusCode::CONFLICT
             } else {
                 StatusCode::NOT_FOUND
@@ -8552,15 +10036,202 @@ pub async fn session_approve(
     let injector = st.injector.clone();
     let pid = session.pid;
     let approve_sid = sid.clone();
+    #[cfg(target_os = "macos")]
+    let expected_dialog_token = req.dialog_token.clone();
+    #[cfg(target_os = "macos")]
+    let approval_tool = tool.clone();
+    #[cfg(target_os = "macos")]
+    let approval_cwd = session.project_path.clone();
+    #[cfg(target_os = "macos")]
+    let approval_session = session.clone();
+    #[cfg(target_os = "macos")]
+    let approve_probe_st = st.clone();
+    #[cfg(target_os = "macos")]
+    let audit_context = (
+        device_id.clone(),
+        device_name.clone(),
+        option_id.clone(),
+        approve_audit_action(&option.id),
+    );
     // 投递后验证计划（E2① 数字档 / 2026-10-04 计划框导航档；来源=lookup 的 dialog
     // 分支，非对话框路径恒 None）——变量已在上方解携带出
     // 守卫与投递同生命周期于 spawn_blocking 闭包内（fff9c29 flush 循环事件臂同款，F1
     // 断连双投修复）：handler 断连（弱网/隧道掐断慢投递）不再提前释放守卫——detached
     // 投递全程占位，新触发取不到名额即让位。忙 → None 哨兵：让位不投递亦不落审计
     // （无投递发生不写审计——retract/jump 忙让位同口径）
-    let attempt = policy::spawn_blocking(_policy_permit.clone(), move || {
+    let attempt = tokio::task::spawn_blocking(move || {
         // `?` = 守卫忙（try_acquire_inflight 得 None）→ 闭包哨兵返回 None：让位不投递
         let _guard = crate::inject::queue::try_acquire_inflight(&approve_sid)?;
+        #[cfg(target_os = "macos")]
+        if let Some((expected, identity)) = pre_lock_options.as_ref() {
+            let _target_scope = crate::inject::macos_console::ScopedScreenTarget::begin();
+            let plan_dialog = crate::inject::dialog::plan_feedback_option_number(expected).is_some()
+                || approval_identity_is_plan(identity);
+            let identity_key = format!("approval:{approve_sid}");
+            let approval_home = (approve_probe_st.home_source)();
+            let Some(current) = (approve_probe_st.screen_probe)(&approve_sid, pid) else {
+                return Some(Err("approval_held:dialog_unavailable".into()));
+            };
+            let current_identity = macos_approval_identity(&current);
+            let Some(current_options) = macos_approval_dialog_options(&current) else {
+                observe_approval_screen(&approve_probe_st, &approval_session, &current);
+                return Some(Err("approval_held:dialog_changed".into()));
+            };
+            if current_identity.as_deref() != Some(identity.as_slice()) {
+                observe_approval_screen(&approve_probe_st, &approval_session, &current);
+                return Some(Err("approval_held:dialog_changed".into()));
+            }
+            let page = if approval_plan_binding_family(&approval_tool) {
+                (approve_probe_st.message_source)(&approval_tool, &approve_sid, QUESTION_SCAN_TAIL_LIMIT).ok()
+            } else { None };
+            if plan_dialog && approval_plan_binding_family(&approval_tool)
+                && page.as_ref().is_none_or(|page| plan_pending_tail_index(&page.messages).is_none())
+            { return Some(Err("approval_held:dialog_unavailable".into())); }
+            let plan_expected = plan_dialog;
+            let plan = if plan_expected {
+                page.as_ref().and_then(|page| {
+                    resolve_plan_binding(
+                        &approval_tool,
+                        &approval_cwd,
+                        approval_home.as_deref(),
+                        &approve_sid,
+                        identity,
+                        &page.messages,
+                    )
+                })
+            } else {
+                None
+            };
+            let Some(raw_identity) = approval_identity_token(&approve_sid, pid, identity, plan.as_ref(), injector.requires_bound_target()) else {
+                return Some(Err("approval_held:dialog_changed".into()));
+            };
+            let token = signed_screen_identity(&approve_probe_st.capability_table, &identity_key, "approval", &raw_identity);
+            if expected_dialog_token.as_deref() != token.as_deref() || token.is_none() {
+                return Some(Err("approval_held:dialog_changed".into()));
+            }
+            let target = match verify_plan {
+                ApproveVerifyPlan::DigitFirst(n) | ApproveVerifyPlan::NavFirst(n) => n,
+                ApproveVerifyPlan::None => return Some(Err("approval_held:dialog_unavailable".into())),
+            };
+            // **Important 9 服务端收口（macOS）**：所选编号若是计划批准框的
+            // FEEDBACK_OPTION（「Tell Claude what to change」），后续反馈通道
+            // /session-plan-feedback 在 macOS 恒 `terminal_input_required` ——
+            // 若放行，这里会先发方向键/回车把审批框**退出**，再在下一步报「不可用」。
+            // 故在**任何键之前**按锁内实时屏面拒绝（判据与 GET 的 feedbackOption
+            // 同源：`plan_feedback_option_number`）。普通批准/拒绝选项不受影响。
+            if crate::inject::dialog::plan_feedback_option_number(&current_options)
+                .is_some_and(|feedback| feedback == target)
+            {
+                log::info!(
+                    "session-approve：macOS 拒绝计划反馈选项（dialog:{target}）——反馈通道未交付，零键中止"
+                );
+                // `approval_held:` 前缀 → 409 {status:"held", error:"terminal_input_required"}
+                // （与 /session-plan-feedback 的 macOS 拒绝形状一致）；零投递不落审计。
+                return Some(Err("approval_held:terminal_input_required".into()));
+            }
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+            let target_number = target;
+            let sent_keys = std::cell::RefCell::new(Vec::<String>::new());
+            let uncertain_delivery = std::cell::Cell::new(false);
+            let outcome = dispatch_macos_approval(
+                expected,
+                identity,
+                target,
+                || {
+                    if std::time::Instant::now() >= deadline { return None; }
+                    let lines = (approve_probe_st.screen_probe)(&approve_sid, pid)?;
+                    if macos_approval_dialog_options(&lines).is_some()
+                        && macos_approval_identity(&lines).as_deref() != Some(identity.as_slice())
+                    {
+                        observe_approval_screen(&approve_probe_st, &approval_session, &lines);
+                    } else if macos_mode_screen_safe(&approval_tool, &lines) {
+                        observe_menu_identity(&approve_probe_st.capability_table, &identity_key, None);
+                    }
+                    Some(lines)
+                },
+                |key| {
+                    let target = crate::inject::macos_console::ScreenReadTarget::current(pid);
+                    let verify = |lines: &[String]| -> Result<(), String> {
+                        if key == "enter" && plan_expected {
+                            let page = (approve_probe_st.message_source)(&approval_tool, &approve_sid, QUESTION_SCAN_TAIL_LIMIT)
+                                .map_err(|_| "RAPI_APPROVAL_CHANGED: 计划不可核验，请在终端核对")?;
+                            if plan_pending_tail_index(&page.messages).is_none() {
+                                return Err("RAPI_APPROVAL_CHANGED: 计划已变化，请在终端核对".into());
+                            }
+                            let binding = resolve_plan_binding(&approval_tool, &approval_cwd, approval_home.as_deref(), &approve_sid, identity, &page.messages);
+                            if approval_identity_token(&approve_sid, pid, identity, binding.as_ref(), injector.requires_bound_target()).as_deref() != Some(raw_identity.as_str()) {
+                                return Err("RAPI_APPROVAL_CHANGED: 计划已变化，请在终端核对".into());
+                            }
+                        }
+                        // 计划读取可能阻塞；完成后在同一 GUI 锁内重读最终屏，
+                        // 最后核对高亮后直接返回写入路径。
+                        let final_screen = if key == "enter" && plan_expected {
+                            Some((approve_probe_st.screen_probe)(&approve_sid, pid)
+                                .ok_or("RAPI_APPROVAL_UNAVAILABLE: 审批屏读不可用，请人工核对")?)
+                        } else { None };
+                        let final_lines = final_screen.as_deref().unwrap_or(lines);
+                        let options = macos_approval_dialog_options(final_lines)
+                            .ok_or("RAPI_APPROVAL_UNAVAILABLE: 审批屏读不可用，请人工核对")?;
+                        if macos_approval_identity(final_lines).as_deref() != Some(identity.as_slice())
+                            || options.len() != expected.len()
+                            || !options.iter().zip(expected).all(|(a, b)| a.number == b.number && a.label == b.label)
+                            || (key == "enter" && (options.iter().filter(|o| o.highlighted).count() != 1
+                                || !options.iter().any(|o| o.highlighted && o.number == target_number)))
+                        {
+                            return Err("RAPI_APPROVAL_CHANGED: 审批对话框已变化，请在终端核对".into());
+                        }
+                        Ok(())
+                    };
+                    let checked_verify = |lines: &[String]| verify(lines).map_err(|error| format!("INJECT_SCREEN_ABORT: 锁内审批核验失败，未发送按键：{error}"));
+                    let result = injector.locate_and_send_key_bound_deadline_checked(pid, key, &spec, Some(deadline), target.as_ref(), Some(&checked_verify), &|| Ok(()));
+                    if result.as_ref().err().is_some_and(|error| !key_definitely_unsent(error)) {
+                        uncertain_delivery.set(true);
+                    }
+                    if !result.as_ref().err().is_some_and(|error| key_definitely_unsent(error)) {
+                        let mut entries = approve_probe_st.capability_table.menu_screens.lock().unwrap_or_else(|e| e.into_inner());
+                        if let Some(entry) = entries.get_mut(&identity_key) { entry.consumed = true; }
+                    }
+                    result?;
+                    sent_keys.borrow_mut().push(key.to_string());
+                    Ok(())
+                },
+                || {
+                    if std::time::Instant::now() >= deadline { return false; }
+                    let page = if approval_plan_binding_family(&approval_tool) {
+                        (approve_probe_st.message_source)(&approval_tool, &approve_sid, QUESTION_SCAN_TAIL_LIMIT).ok()
+                    } else { None };
+                    if plan_expected && approval_plan_binding_family(&approval_tool) && page.as_ref().is_none_or(|page| plan_pending_tail_index(&page.messages).is_none()) { return false; }
+                    let current_plan = if plan_expected {
+                        page.as_ref().and_then(|page| {
+                            resolve_plan_binding(
+                                &approval_tool,
+                                &approval_cwd,
+                                approval_home.as_deref(),
+                                &approve_sid,
+                                identity,
+                                &page.messages,
+                            )
+                        })
+                    } else {
+                        None
+                    };
+                    approval_identity_token(&approve_sid, pid, identity, current_plan.as_ref(), injector.requires_bound_target()).as_deref() == Some(raw_identity.as_str())
+                },
+            );
+            let sent = sent_keys.into_inner();
+            let touched = !sent.is_empty() || uncertain_delivery.get();
+            let outcome = outcome.map_err(|error| {
+                if sent.is_empty() { error } else { format!("{error} (sent keys: {})", sent.join(",")) }
+            });
+            if touched {
+                let result = match &outcome { Ok(()) => "ok".to_string(), Err(error) => format!("failed:{error}") };
+                endpoint_audit(&approve_probe_st, &audit_context.0, &audit_context.1, &approval_tool,
+                    &approve_sid, &audit_context.2, audit_context.3, &result);
+            }
+            return Some(outcome);
+        }
+        #[cfg(not(target_os = "macos"))]
+        let _ = pre_lock_options;
         // 逐键投递（导航确认是多键序列：↓×k + Enter）；首错即停
         // （半途失败不可盲目重试全序列——已发键已生效，前端按 failed 提示核对终端）
         let mut result = Ok(());
@@ -8572,6 +10243,14 @@ pub async fn session_approve(
             // 导航键之间有间隔，给 TUI 重绘时间（实测 ↓ 后立即 Enter 偶有竞态）
             std::thread::sleep(std::time::Duration::from_millis(
                 crate::inject::families::SUBMIT_DELAY_MS,
+            ));
+        }
+        #[cfg(target_os = "macos")]
+        if result.is_ok() && !matches!(verify_plan, ApproveVerifyPlan::None) {
+            return Some(verify_macos_approval_after_write(
+                || (approve_probe_st.screen_probe)(&approve_sid, pid),
+                || std::thread::sleep(std::time::Duration::from_millis(crate::inject::timing::POLL_STEP_MS)),
+                crate::inject::timing::poll_rounds(crate::inject::timing::DIGIT_VERIFY_POLL_TOTAL_MS),
             ));
         }
         // ===== 投递后屏读验证（E2① 数字档 / 2026-10-04 计划框导航档；仅首段投递
@@ -8689,12 +10368,22 @@ pub async fn session_approve(
             Err("RAPI_INTERNAL_TASK: 内部任务异常".to_string())
         }
     };
+    if let Err(error) = &sent {
+        if let Some(reason) = error.strip_prefix("approval_held:") {
+            return json_no_store(
+                StatusCode::CONFLICT,
+                serde_json::json!({ "status": "held", "error": reason }),
+            );
+        }
+    }
     // 审计 action 词表（W5 词表 send|queue|flush|jump|retract|approve|reject|fail|key|open；
     // open = Task 11 一键 resume（session-open 端点），Task 7 的预留标注已兑现）：
     // 判据单点见 [`approve_audit_action`]——成功臂与止血门拒绝臂共用（防两臂漂移）。
+    #[cfg(not(target_os = "macos"))]
     let action = approve_audit_action(&option.id);
     match sent {
         Ok(()) => {
+            #[cfg(not(target_os = "macos"))]
             endpoint_audit(
                 &st,
                 &device_id,
@@ -8708,6 +10397,7 @@ pub async fn session_approve(
             json_no_store(StatusCode::OK, serde_json::json!({ "status": "key_sent" }))
         }
         Err(e) => {
+            #[cfg(not(target_os = "macos"))]
             endpoint_audit(
                 &st,
                 &device_id,
@@ -8882,10 +10572,21 @@ pub(crate) enum PlanFeedbackOp {
 pub async fn session_plan_feedback(
     State(st): State<Arc<RemoteState>>,
     headers: axum::http::HeaderMap,
-    Json(req): Json<SessionPlanFeedbackReq>,
+    Json(write): Json<TerminalWrite<SessionPlanFeedbackReq>>,
 ) -> Response {
+    let req = write.payload;
+    let session = match terminal_write_target(
+        &st,
+        &req.session_id,
+        &write.expected_host_id,
+        &write.agent_type,
+    )
+    .await
+    {
+        Ok(target) => target,
+        Err(response) => return *response,
+    };
     let sid = req.session_id.trim().to_string();
-
     let action = req.action.trim().to_string();
     if sid.is_empty() || action.is_empty() {
         return bad_request();
@@ -8893,10 +10594,12 @@ pub async fn session_plan_feedback(
     let Some((device_id, device_name)) = device_identity(&st, &headers) else {
         return forbidden_defense();
     };
-    let (_policy_permit, _policy_session) = match legacy_policy_permit(&st, &sid).await {
-        Ok(permit) => permit,
-        Err(response) => return response,
-    };
+    if cfg!(target_os = "macos") {
+        return json_no_store(
+            StatusCode::CONFLICT,
+            serde_json::json!({ "status": "held", "error": "terminal_input_required" }),
+        );
+    }
     // 动作解析（端点层判参，内核吃枚举）
     let op = match action.as_str() {
         "clear" => PlanFeedbackOp::Clear,
@@ -8909,36 +10612,13 @@ pub async fn session_plan_feedback(
     if matches!(&op, PlanFeedbackOp::Type { text, submit: false } if text.trim().is_empty()) {
         return bad_request(); // 覆盖写入空文本无意义（前端已禁用，防御）
     }
-    // 使用准入时固定的目标，不在组装旧操作时重新扫描。
-    let lookup = match policy::spawn_blocking(_policy_permit.clone(), move || {
-        let Some(session) = _policy_session else {
-            return Err("no_session");
-        };
-        let tool = session.agent_type.tool_id().to_string();
-        if tool != "claude" {
-            return Err("no_mapping");
-        }
-        Ok(session)
-    })
-    .await
-    {
-        Ok(v) => v,
-        Err(e) => {
-            log::error!("session-plan-feedback 会话扫描任务异常: {e}");
-            return json_no_store(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                serde_json::json!({ "error": "internal" }),
-            );
-        }
-    };
-    let session = match lookup {
-        Ok(v) => v,
-        Err(code) => {
-            let status = StatusCode::NOT_FOUND;
-            return json_no_store(status, serde_json::json!({ "error": code }));
-        }
-    };
     let tool = session.agent_type.tool_id().to_string();
+    if tool != "claude" {
+        return json_no_store(
+            StatusCode::NOT_FOUND,
+            serde_json::json!({"error":"no_mapping"}),
+        );
+    }
     let spec = crate::inject::families::family_for(&tool)
         .unwrap_or(crate::inject::families::FALLBACK_SPEC);
     let injector = st.injector.clone();
@@ -8948,21 +10628,18 @@ pub async fn session_plan_feedback(
     let op_for_audit = op.clone();
     let closure_st = st.clone();
     let closure_tool = tool.clone();
-    let attempt = policy::spawn_blocking(
-        _policy_permit.clone(),
-        move || -> Option<Result<(), String>> {
-            // 守卫忙 → None 哨兵：让位不投递（同 session-approve）
-            let _guard = crate::inject::queue::try_acquire_inflight(&fb_sid)?;
-            let mut terminal = PlanFeedbackClosures {
-                pid,
-                spec: &spec,
-                injector: &*injector,
-                screen_probe: &closure_st.screen_probe,
-                tool: &closure_tool,
-            };
-            Some(run_plan_feedback_stages(&op, &mut terminal))
-        },
-    )
+    let attempt = tokio::task::spawn_blocking(move || -> Option<Result<(), String>> {
+        // 守卫忙 → None 哨兵：让位不投递（同 session-approve）
+        let _guard = crate::inject::queue::try_acquire_inflight(&fb_sid)?;
+        let mut terminal = PlanFeedbackClosures {
+            pid,
+            spec: &spec,
+            injector: &*injector,
+            screen_probe: &closure_st.screen_probe,
+            tool: &closure_tool,
+        };
+        Some(run_plan_feedback_stages(&op, &mut terminal))
+    })
     .await;
     let sent = match attempt {
         Ok(Some(v)) => v,
@@ -9059,6 +10736,7 @@ impl PlanFeedbackTerminal for PlanFeedbackClosures<'_> {
 #[derive(serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ArchivedSessionDto {
+    pub form: Option<crate::session::ProcessForm>,
     pub session_id: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub instance_id: Option<String>,
@@ -9093,38 +10771,48 @@ pub async fn sessions_archived(
         let live_ids: HashSet<_> = live
             .sessions
             .iter()
-            .map(|s| (s.id.as_str(), s.dsh_instance_id.as_deref()))
+            .map(|s| {
+                (
+                    s.id.as_str(),
+                    s.dsh_instance_id.as_deref(),
+                    s.agent_type.tool_id(),
+                )
+            })
             .collect();
-        let mut items: Vec<(chrono::DateTime<chrono::Utc>, ArchivedSessionDto)> = (st2
-            .archive_source)(
-        )
-        .into_iter()
-        .filter_map(|row| {
-            if live_ids.contains(&(row.session_id.as_str(), row.dsh_instance_id.as_deref())) {
-                return None;
-            }
-            let seen = chrono::DateTime::parse_from_rfc3339(&row.last_seen)
-                .ok()?
-                .with_timezone(&chrono::Utc);
-            if seen < cutoff {
-                return None;
-            }
-            Some((
-                seen,
-                ArchivedSessionDto {
-                    session_id: row.session_id,
-                    instance_id: row.dsh_instance_id,
-                    agent_type: row.agent_type,
-                    project_path: row.project_path,
-                    project_name: row.project_name,
-                    title: row.title,
-                    last_status: row.last_status,
-                    last_seen_at: row.last_seen,
-                    hidden_alive: false,
-                },
-            ))
-        })
-        .collect();
+        let mut items: Vec<(chrono::DateTime<chrono::Utc>, ArchivedSessionDto)> =
+            (st2.archive_source)()
+                .into_iter()
+                .filter_map(|row| {
+                    if live_ids.contains(&(
+                        row.session_id.as_str(),
+                        row.dsh_instance_id.as_deref(),
+                        row.agent_type.as_str(),
+                    )) {
+                        return None;
+                    }
+                    let seen = chrono::DateTime::parse_from_rfc3339(&row.last_seen)
+                        .ok()?
+                        .with_timezone(&chrono::Utc);
+                    if seen < cutoff {
+                        return None;
+                    }
+                    Some((
+                        seen,
+                        ArchivedSessionDto {
+                            form: row.form,
+                            session_id: row.session_id,
+                            instance_id: row.dsh_instance_id,
+                            agent_type: row.agent_type,
+                            project_path: row.project_path,
+                            project_name: row.project_name,
+                            title: row.title,
+                            last_status: row.last_status,
+                            last_seen_at: row.last_seen,
+                            hidden_alive: false,
+                        },
+                    ))
+                })
+                .collect();
         // 软归档活会话合成条目（体验批二）：看板隐藏集合 ∩ 活快照——会话还活着，
         // 历史页把它列出来（hiddenAlive 标记，详情页动作=移回看板），不列则手机上
         // 找不到任何入口找回它。畸形 last_activity_at 按当前时间兜底（排序占位）
@@ -9140,6 +10828,7 @@ pub async fn sessions_archived(
             items.push((
                 seen,
                 ArchivedSessionDto {
+                    form: Some(s.form),
                     session_id: s.id.clone(),
                     instance_id: s.dsh_instance_id.clone(),
                     agent_type: s.agent_type.tool_id().to_string(),
@@ -9176,7 +10865,7 @@ pub async fn sessions_archived(
     match resp {
         Ok((archived, projects)) => json_no_store(
             StatusCode::OK,
-            serde_json::json!({ "archived": archived, "projects": projects }),
+            serde_json::json!({ "archived": archived, "projects": projects,"hostId":host_id_from_payload(&(st.host_source)()) }),
         ),
         Err(e) => {
             log::error!("sessions-archived 任务异常: {e}");
@@ -9188,16 +10877,59 @@ pub async fn sessions_archived(
     }
 }
 
-/// DELETE /m/api/v1/sessions-archived?session_id=…[&agent_type=…] 或 ?all=1：手动管理
+/// DELETE /m/api/v1/sessions-archived?session_id=… 或 ?all=1：手动管理
 /// （spec 裁决 8：只增不删+手动）。归档管理不写 write_audit（W5 词表为注入动作域）。
-/// P3-1e：主键含 agent_type 后，`session_id` 单条删除必须可带 `agent_type` 做工具
-/// 消歧（同 SID 同空实例键的多工具归档行共存时，裸 id 删除会一次抹掉各工具的行）。
-/// P3 收官 Task 7b：裸 SID 删除改为**单事务** DAO（统计与删除同事务、按完整主键
-/// 删除；SQLite 错误映射受控 500，绝不折成 `deleted: 0`）。
+///
+/// **I6（2026-12-02）**：单条删除必须复现「用户看到且仍匹配」的身份——
+/// `agent_type` 必填（缺 → 400 `identity_required`，删除缝零调用），`project_path`
+/// 可选参与条件。`agent_type` 可被 `register_sessions_conn` 的 UPDATE 原地改变，
+/// 只按 `session_id` 删除会在「用户确认后、删除前」被另一工具的行替换时误删新行。
+/// 批量清空（`all=1`）同样要求 `agent_type`：否则一次确认会跨工具清空。
+///
+/// **I6 复审（2026-12-03）**：查询参数用**保序键值对**解析，不直接收 `HashMap`
+/// —— `?all=1&agent_type=codex&agent_type=all` 这类**重复键**在 `HashMap` 里会被
+/// 后值覆盖，从而把"具体工具批量"静默升级成"清空全部工具"（实测会删掉两条记录）。
+/// 安全相关字段出现重复即判歧义，返回 400 `ambiguous_scope` 且删除缝零调用。
+///
+/// **T01（2026-12-04）**：单条删除还必须带 `expected_last_seen`（值 = 用户确认的
+/// 归档行 `lastSeenAt` 原文），与 `session_id + agent_type + project_path` 一起进
+/// **同一条 DELETE 条件**（`delete_archive_conn`）——同工具同目录被原地改写后只按
+/// 身份删除会误删用户没看到过的新版本。缺版本 / 空白 → 400 `version_required`，
+/// 删除缝零调用（fail closed）。批量清空不适用该参数：`all=1` 同时携带即
+/// `conflicting_scope`（一次确认不得绑定到某个具体行版本，也不得静默忽略一个
+/// 破坏性请求里多出来的条件——与既有 all/session_id、all/project_path 同风格）。
 pub async fn sessions_archived_delete(
     State(st): State<Arc<RemoteState>>,
-    Query(params): Query<HashMap<String, String>>,
+    Query(pairs): Query<Vec<(String, String)>>,
 ) -> Response {
+    const SCOPE_KEYS: [&str; 7] = [
+        "agent_type",
+        "all",
+        "session_id",
+        "project_path",
+        "expected_last_seen",
+        "expectedHostId",
+        "instance_id",
+    ];
+    let mut params: HashMap<String, String> = HashMap::with_capacity(pairs.len());
+    for (key, value) in pairs {
+        if params.insert(key.clone(), value).is_some() && SCOPE_KEYS.contains(&key.as_str()) {
+            return json_no_store(
+                StatusCode::BAD_REQUEST,
+                serde_json::json!({
+                    "error": "ambiguous_scope",
+                    "reasonCode": "ambiguous_scope",
+                }),
+            );
+        }
+    }
+    let expected_host_id = params
+        .get("expectedHostId")
+        .map(String::as_str)
+        .unwrap_or("");
+    if let Some(response) = confirmed_host_guard(&st, expected_host_id) {
+        return response;
+    }
     let all = params.get("all").is_some_and(|v| v == "1");
     let sid = params
         .get("session_id")
@@ -9206,76 +10938,73 @@ pub async fn sessions_archived_delete(
     if !all && sid.is_none() {
         return bad_request();
     }
-    // 工具消歧参数：显式出现即校验——空串/未注册工具 → 400，绝不当作「未携带」
-    // 而扩大删除面（?all=1 同拒绝，防非法值退化成清空全部）
-    let agent_type = match params.get("agent_type") {
-        None => None,
-        Some(raw) => {
-            let tool = raw.trim();
-            if tool.is_empty() || !crate::adapter::TOOL_IDS.contains(&tool) {
-                return bad_request();
-            }
-            Some(tool)
-        }
-    };
-    // all=1 与显式工具参数同时出现 → 400：拒绝静默混用，不得静默忽略工具参数
-    // （否则调用方以为只删某工具，实际清空全部）。
-    if all && agent_type.is_some() {
+    // I6：工具身份必填（单删与批量清空同一门）。
+    let tools = normalize_tool_param(params.get("agent_type"));
+    if tools.is_empty() {
+        return json_no_store(
+            StatusCode::BAD_REQUEST,
+            serde_json::json!({
+                "error": "identity_required",
+                "reasonCode": "identity_required",
+            }),
+        );
+    }
+    let project_path = params
+        .get("project_path")
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    // T01：版本原文**不做 trim**（用户确认的 lastSeenAt 必须逐字节匹配库里
+    // last_seen）；只在判空时看 trim——空白串按缺失处理，不能拿空版本去匹配。
+    let expected_last_seen = params
+        .get("expected_last_seen")
+        .filter(|s| !s.trim().is_empty())
+        .cloned();
+    if all
+        && (params.contains_key("instance_id")
+            || params.contains_key("session_id")
+            || params.contains_key("project_path")
+            || params.contains_key("expected_last_seen"))
+    {
+        return json_no_store(
+            StatusCode::BAD_REQUEST,
+            serde_json::json!({
+                "error": "conflicting_scope", "reasonCode": "conflicting_scope"
+            }),
+        );
+    }
+    // T01：单删必须带版本（fail closed，删除缝零调用）。
+    if !all && expected_last_seen.is_none() {
+        return json_no_store(
+            StatusCode::BAD_REQUEST,
+            serde_json::json!({
+                "error": "version_required",
+                "reasonCode": "version_required",
+            }),
+        );
+    }
+    let instance_key = params.get("instance_id").map(|v| v.trim().to_owned());
+    if instance_key
+        .as_ref()
+        .is_some_and(|v| v.is_empty() || tools[0] != "dsh")
+    {
         return bad_request();
     }
-    let target: Option<String> = if all { None } else { sid };
-    let deleted = match (target.as_deref(), params.get("instanceId")) {
-        (Some(sid), Some(instance)) if !instance.is_empty() => st.store.with(|conn| {
-            crate::database::dao::archive::delete_instance_archive_conn(conn, sid, instance)
-        }),
-        (_, Some(_)) => return bad_request(),
-        (Some(sid), None) => match agent_type {
-            // 工具级删除：只删该工具的空实例键归档行，返回删除数
-            Some(tool) => st.store.with(|conn| {
-                crate::database::dao::archive::delete_archive_conn(conn, Some(sid), Some(tool))
-            }),
-            // 裸 SID 删除（Task 7b）：统计 + 删除在同一 `BEGIN IMMEDIATE` 事务内
-            // 完成——0 行 → deleted 0；1 行 → 按完整主键（session_id +
-            // instance_key + agent_type）删除；>1 行 → 同 SID 跨工具共存，409
-            // 要求携带 agent_type 消歧且一行未删。任何 SQLite 错误向上传播，
-            // 映射受控 500（口径同 sessions-archived GET 的 `{"error":"internal"}`），
-            // 绝不折成 `deleted: 0`。
-            None => {
-                let outcome = st.store.with(|conn| {
-                    crate::database::dao::archive::delete_archived_by_bare_session_id_conn(
-                        conn, sid,
-                    )
-                });
-                match outcome {
-                    Ok(crate::database::dao::archive::DeleteArchivedByBareSessionOutcome::Deleted(
-                        n,
-                    )) => n,
-                    Ok(
-                        crate::database::dao::archive::DeleteArchivedByBareSessionOutcome::Ambiguous(
-                            _,
-                        ),
-                    ) => {
-                        return json_no_store(
-                            StatusCode::CONFLICT,
-                            serde_json::json!({
-                                "error": "session_ambiguous",
-                                "reasonCode": "AGENT_TYPE_REQUIRED",
-                                "reason": "multiple archived tools share this session_id; specify agent_type",
-                            }),
-                        );
-                    }
-                    Err(error) => {
-                        log::error!("sessions-archived 裸 SID 删除事务失败: {error}");
-                        return json_no_store(
-                            StatusCode::INTERNAL_SERVER_ERROR,
-                            serde_json::json!({ "error": "internal" }),
-                        );
-                    }
-                }
-            }
-        },
-        (None, None) => (st.archive_delete)(None),
+    let target = if all && tools[0] == "all" {
+        None
+    } else {
+        Some(crate::database::ArchiveDeleteTarget {
+            session_id: if all {
+                String::new()
+            } else {
+                sid.unwrap_or_default()
+            },
+            agent_type: tools[0].clone(),
+            instance_key,
+            project_path: if all { None } else { project_path },
+            expected_last_seen: if all { None } else { expected_last_seen },
+        })
     };
+    let deleted = (st.archive_delete)(target.as_ref());
     json_no_store(
         StatusCode::OK,
         serde_json::json!({ "ok": true, "deleted": deleted }),
@@ -9290,7 +11019,13 @@ pub async fn sessions_archived_delete(
 pub struct SessionActionReq {
     #[serde(default)]
     pub session_id: String,
-    pub agent_type: Option<String>,
+    #[serde(default)]
+    pub expected_host_id: String,
+
+    #[serde(default)]
+    pub agent_type: String,
+    #[serde(default)]
+    pub instance_id: Option<String>,
 }
 
 /// POST /session-close {sessionId}：CLI 会话硬杀（桌面 kill_session 同内核）。
@@ -9310,31 +11045,36 @@ pub async fn session_close(
     let Some((device_id, device_name)) = device_identity(&st, &headers) else {
         return forbidden_defense();
     };
-    let st2 = st.clone();
-    let expected_tool = req.agent_type;
+    if let Some(response) = confirmed_host_guard(&st, &req.expected_host_id) {
+        return response;
+    }
+
+    if req.agent_type.trim().is_empty() {
+        return tool_required_response();
+    }
     let close_guard = st.opencode_native.legacy_lock(&sid).write_owned().await;
+    let st2 = st.clone();
     let sid2 = sid.clone(); // 移动副本进闭包，原值保留给审计（session-open 同一写法）
                             // Err 携带 (工具串, 原因)：工具串供审计（活快照命中才有，no_session 为空串）
     let outcome: Result<(String, ()), (String, String)> = tokio::task::spawn_blocking(move || {
-        // 动作路径（远程杀进程前定位 pid）：取新鲜快照，绝不按旧 pid 杀进程
         let _close_guard = close_guard;
-        let snapshot = (st2.fresh_session_source)();
-        let mut matching = snapshot.sessions.iter().filter(|s| {
-            s.id == sid2
-                && expected_tool
-                    .as_deref()
-                    .is_none_or(|tool| s.agent_type.tool_id() == tool)
+        let snapshot =
+            (st2.fresh_session_snapshot)(crate::remote::server::FreshSessionMode::Cached);
+        if snapshot.degraded {
+            return Err((String::new(), "not_ready".into()));
+        }
+        let mut matches = snapshot.data.sessions.into_iter().filter(|session| {
+            session.id == sid2 && session.agent_type.tool_id() == req.agent_type.trim()
         });
-        let Some(s) = matching.next() else {
-            return Err((String::new(), "no_session".to_string()));
+        let Some(s) = matches.next() else {
+            return Err((String::new(), "no_session".into()));
         };
         let tool = s.agent_type.tool_id().to_string();
-        // 裸 ID 不能为 Windows 多窗口操作选定目标。macOS 的按 PID 终止也不能原子核验进程代际。
-        if (cfg!(windows) || cfg!(target_os = "macos"))
-            && (s.agent_type == crate::session::AgentType::OpenCode
-                || matching.any(|other| other.agent_type == crate::session::AgentType::OpenCode))
-        {
-            return Err(("opencode".into(), "OC_CLOSE_TARGET_UNVERIFIED".into()));
+        if (cfg!(windows) || cfg!(target_os = "macos")) && tool == "opencode" {
+            return Err((tool, "OC_CLOSE_TARGET_UNVERIFIED".into()));
+        }
+        if matches.next().is_some() {
+            return Err((String::new(), "target_ambiguous".into()));
         }
         if matches!(s.form, crate::session::ProcessForm::App) {
             return Err((tool, "form_not_supported".to_string()));
@@ -9377,19 +11117,15 @@ pub async fn session_close(
                 StatusCode::NOT_FOUND,
                 serde_json::json!({ "error": "no_session" }),
             ),
-            "OC_CLOSE_TARGET_UNVERIFIED" => {
-                audit(&tool, "failed");
-                json_no_store(
-                    StatusCode::CONFLICT,
-                    serde_json::json!({"error": "OC_CLOSE_TARGET_UNVERIFIED"}),
-                )
-            }
             "form_not_supported" => {
                 audit(&tool, "failed");
                 json_no_store(
                     StatusCode::BAD_REQUEST,
                     serde_json::json!({ "error": "form_not_supported" }),
                 )
+            }
+            "OC_CLOSE_TARGET_UNVERIFIED" | "target_ambiguous" | "not_ready" => {
+                json_no_store(StatusCode::CONFLICT, serde_json::json!({ "error": reason }))
             }
             other => {
                 audit(&tool, "failed");
@@ -9413,59 +11149,24 @@ pub async fn session_hide(
     headers: axum::http::HeaderMap,
     Json(req): Json<SessionActionReq>,
 ) -> Response {
-    let sid = req.session_id.trim().to_string();
-    if sid.is_empty() {
-        return bad_request();
-    }
-    let Some(_) = device_identity(&st, &headers) else {
-        return forbidden_defense();
-    };
-    let st2 = st.clone();
-    let outcome: Result<(), (String, String)> = tokio::task::spawn_blocking(move || {
-        // 动作路径（软归档前确认 APP 会话在场）：取新鲜快照
-        let Some(s) = (st2.fresh_session_source)()
-            .sessions
-            .into_iter()
-            .find(|s| s.id == sid)
-        else {
-            return Err((String::new(), "no_session".to_string()));
-        };
-        if !matches!(s.form, crate::session::ProcessForm::App) {
-            return Err((String::new(), "form_not_supported".to_string()));
-        }
-        let tool = s.agent_type.tool_id().to_string();
-        // 与桌面端「叉」同源：删未读池行 + 已读 tombstone——未读是 24h 持久标记，
-        // 不消费它会被看板过滤外的任何「未读即活动」逻辑反复拉回
-        (st2.unread_mark_read)(&tool, &s.id, s.dsh_instance_id.as_deref());
-        (st2.board_hidden_hide)(&s.id);
-        // F5：写入完成后立即排 Action 重算，手机后续 REST/SSE 对账可读到隐藏状态。
-        crate::adapter::scan_bus::request_scan(crate::adapter::scan_bus::ScanReason::Action);
-        Ok(())
-    })
-    .await
-    .unwrap_or_else(|e| {
-        log::error!("session-hide 任务异常: {e}");
-        Err((String::new(), "internal".to_string()))
-    });
-    match outcome {
-        Ok(()) => json_no_store(StatusCode::OK, serde_json::json!({ "ok": true })),
-        Err((_, reason)) => {
-            let status = match reason.as_str() {
-                "no_session" => StatusCode::NOT_FOUND,
-                "form_not_supported" => StatusCode::BAD_REQUEST,
-                _ => StatusCode::INTERNAL_SERVER_ERROR,
-            };
-            json_no_store(status, serde_json::json!({ "error": reason }))
-        }
-    }
+    set_session_hidden(st, headers, req, true).await
 }
 
-/// POST /session-unhide {sessionId}：解除软归档（移回看板）。幂等：不在隐藏集
-/// 也返回 200（removed=0）；若会话已死，其归档行照常在历史页可见（语义无损）。
+/// 移回看板只接受仍然存活的同一张 App 卡。已移回的卡再次操作返回 removed=0。
 pub async fn session_unhide(
     State(st): State<Arc<RemoteState>>,
     headers: axum::http::HeaderMap,
     Json(req): Json<SessionActionReq>,
+) -> Response {
+    set_session_hidden(st, headers, req, false).await
+}
+
+/// 隐藏表只保存 SID，必须先排除整个快照里的同名卡，再比对工具与实例。
+async fn set_session_hidden(
+    st: Arc<RemoteState>,
+    headers: axum::http::HeaderMap,
+    req: SessionActionReq,
+    hide: bool,
 ) -> Response {
     let sid = req.session_id.trim().to_string();
     if sid.is_empty() {
@@ -9474,21 +11175,80 @@ pub async fn session_unhide(
     let Some(_) = device_identity(&st, &headers) else {
         return forbidden_defense();
     };
-    let st2 = st.clone();
-    let removed = tokio::task::spawn_blocking(move || {
-        let removed = (st2.board_hidden_unhide)(&sid);
-        if removed > 0 {
-            // 只在实际解除隐藏时重算；幂等 removed=0 不制造扫描。
+    if let Some(response) = confirmed_host_guard(&st, &req.expected_host_id) {
+        return response;
+    }
+    let tool = req.agent_type.trim().to_lowercase();
+    if tool.is_empty() {
+        return tool_required_response();
+    }
+    let instance = req.instance_id.as_deref().map(str::trim);
+    if (tool == "dsh" && instance.is_none_or(str::is_empty))
+        || (tool != "dsh" && instance.is_some())
+    {
+        return target_changed_response();
+    }
+    let result = tokio::task::spawn_blocking(move || {
+        let snapshot = (st.fresh_session_snapshot)(FreshSessionMode::Cached);
+        if snapshot.degraded {
+            return Err("not_ready");
+        }
+        let mut matches = snapshot
+            .data
+            .sessions
+            .into_iter()
+            .filter(|session| session.id == sid);
+        let session = matches.next().ok_or("no_session")?;
+        if matches.next().is_some() {
+            return Err("target_ambiguous");
+        }
+        if session.agent_type.tool_id() != tool {
+            return Err("tool_mismatch");
+        }
+        if session.dsh_instance_id.as_deref() != req.instance_id.as_deref().map(str::trim) {
+            return Err("target_changed");
+        }
+        if session.form != crate::session::ProcessForm::App {
+            return Err("form_not_supported");
+        }
+        let removed = if hide {
+            (st.unread_mark_read)(&tool, &sid, session.dsh_instance_id.as_deref());
+            (st.board_hidden_hide)(&sid);
+            None
+        } else {
+            Some((st.board_hidden_unhide)(&sid))
+        };
+        if removed != Some(0) {
             crate::adapter::scan_bus::request_scan(crate::adapter::scan_bus::ScanReason::Action);
         }
-        removed
+        Ok(removed)
     })
-    .await
-    .unwrap_or(0);
-    json_no_store(
-        StatusCode::OK,
-        serde_json::json!({ "ok": true, "removed": removed }),
-    )
+    .await;
+    match result {
+        Ok(Ok(None)) => json_no_store(StatusCode::OK, serde_json::json!({"ok":true})),
+        Ok(Ok(Some(removed))) => json_no_store(
+            StatusCode::OK,
+            serde_json::json!({"ok":true,"removed":removed}),
+        ),
+        Ok(Err(reason)) => {
+            let status = match reason {
+                "no_session" => StatusCode::NOT_FOUND,
+                "form_not_supported" => StatusCode::BAD_REQUEST,
+                _ => StatusCode::CONFLICT,
+            };
+            json_no_store(
+                status,
+                serde_json::json!({"error":reason,"reasonCode":reason}),
+            )
+        }
+        Err(error) => {
+            log::error!("隐藏状态更新任务异常: {error}");
+            json_no_store(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                serde_json::json!({"error":"internal"}),
+            )
+        }
+    }
 }
 
 // ==== 批次乙 T8：问答端点（session-question / session-question/answer）====
@@ -9531,7 +11291,7 @@ pub async fn session_unhide(
 
 /// 通道 B 的消息尾部扫描窗口（条）：问答 tool-call 是回合尾部事件，40 条足够覆盖
 /// 回答前的往返且远小于 read_recent_lines 的 512KB 预算
-const QUESTION_SCAN_TAIL_LIMIT: usize = 40;
+pub(crate) const QUESTION_SCAN_TAIL_LIMIT: usize = 40;
 
 /// 该工具的问答键序是否未验（只读档，批次丙 T3）：未验工具的任何应答动作都拒绝，
 /// 端点据此回 409 `tool_readonly`（前端渲染只读卡 + 引导终端作答），与参数错误
@@ -9547,6 +11307,175 @@ struct QuestionScanHit {
     questions: Vec<crate::inject::question::Question>,
     /// "mark" = 通道 A（hook 标记载荷）；"scan" = 通道 B（会话消息兜底）
     source: &'static str,
+    /// **原生待答实例身份**：Claude 标记的 `instance_id`；OpenCode/Kimi 的待决
+    /// tool part 原生 id（`event_id`）。None = 没有可靠实例证据（批量只读）。
+    instance: Option<String>,
+    /// 通道 B：本次严格原生读取是否正向核验出「当前待答实例且与之匹配」。
+    /// GET/POST 只有它为 true 才签发/接受可写锚；读失败/终态/unknown → false。
+    native_ok: bool,
+}
+
+/// 问答扫描结果（B4 终审：区分「问答不在场」与「强制新鲜扫描降级」——后者在
+/// 批量提交端点必须按 unavailable 零发键处理，不得当成普通无题拒绝）。
+#[allow(clippy::large_enum_variant)]
+enum QuestionScanOutcome {
+    NativeOnly,
+    Hit(crate::session::Session, QuestionScanHit),
+    NotPresent,
+    /// 强制新鲜扫描超时/降级（`degraded=true`）：快照不可作为发键依据。
+    Degraded,
+}
+
+#[cfg(target_os = "macos")]
+fn claude_recovery_watermark_allows(st: &RemoteState, sid: &str, timestamp_ms: i64) -> bool {
+    st.store
+        .with(|conn| crate::database::dao::question_wait::clear_watermark_ts_of(conn, sid))
+        .is_ok_and(|watermark| watermark.is_none_or(|ts| timestamp_ms.div_euclid(1000) > ts))
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn claude_recovered_instance_matches(
+    st: &RemoteState,
+    sid: &str,
+    pid: u32,
+    instance: &str,
+    questions: &[crate::inject::question::Question],
+) -> bool {
+    let Some(native_id) = instance.strip_prefix("claude:tool_use:") else {
+        return false;
+    };
+    crate::remote::content::claude_live_pending(sid, pid).is_some_and(|pending| {
+        pending.id == native_id
+            && pending.questions == questions
+            && claude_recovery_watermark_allows(st, sid, pending.timestamp_ms)
+    })
+}
+
+/// **原生成功终态收口**（受锁后的可信宿主阶段；GET 与 POST 共用）。
+///
+/// 只用**同会话原生转写**里「同 `tool_use.id` 且其后有精确成功 `tool_result`」的
+/// AskUserQuestion 调用重算原生锚，与旧认领行**全等**（tool/sid/原生 id/题面哈希
+/// 四项同一入口）才把该行推进为 `native_closed`。不移动旧锚、不新增答案副本、不把
+/// 收口冒充 `verified` 或网页送达；Mark UUID 无法反推 → 一律不匹配（保持阻断）。
+///
+/// 调用方责任：必须已持有该会话的 `try_acquire_inflight`（与发键同一把锁），GET
+/// 取不到锁时跳过（不结算）。返回 `Ok(true)` = 本次确有行被收口。
+#[cfg(target_os = "macos")]
+pub(super) fn claude_native_closed_settle(st: &RemoteState, sid: &str) -> Result<bool, String> {
+    use crate::database::dao::question_attempt;
+    let blocking = st
+        .store
+        .with(|conn| question_attempt::session_blocking_attempts(conn, sid))?;
+    if blocking.is_empty() {
+        return Ok(false);
+    }
+    let calls = crate::remote::content::claude_closed_question_calls(sid);
+    if calls.is_empty() {
+        return Ok(false);
+    }
+    let mut settled = false;
+    for (anchor, attempt_id) in blocking {
+        let Some(call) = calls.iter().find(|call| {
+            questionnaire_anchor(
+                &call.questions,
+                "claude",
+                sid,
+                &format!("claude:tool_use:{}", call.id),
+            )
+            .is_some_and(|native| native == anchor)
+        }) else {
+            continue;
+        };
+        // 二次确认：行仍是同一 attempt 的阻断态才收口（CAS 由 DAO 保证）。
+        let current = st
+            .store
+            .with(|conn| question_attempt::attempt_row(conn, sid, &anchor))?;
+        if !matches!(
+            current,
+            Some((ref owner, state)) if *owner == attempt_id && state.blocks_new_attempt()
+        ) {
+            continue;
+        }
+        let updated = st.store.with(|conn| {
+            question_attempt::settle_attempt_native_closed(
+                conn,
+                sid,
+                &anchor,
+                &attempt_id,
+                now_millis(),
+            )
+        })?;
+        if updated {
+            log::info!(
+                "问答旧认领已按原生成功终态收口: session={sid} native={} (tool_use.id 精确配对)",
+                call.id
+            );
+            settled = true;
+        }
+    }
+    Ok(settled)
+}
+
+#[cfg(target_os = "macos")]
+fn recover_claude_batch_question(st: &RemoteState, sid: &str, pid: u32) -> Option<QuestionScanHit> {
+    use crate::inject::{macos_console, question};
+    let events = crate::monitor::hook_listener::default_events_dir();
+    if !st.injector.requires_bound_target()
+        || crate::monitor::hooks::has_pending_clear_for(&events, sid)
+    {
+        return None;
+    }
+    let pending = crate::remote::content::claude_live_pending(sid, pid)?;
+    if pending.questions.len() < 2
+        || !claude_recovery_watermark_allows(st, sid, pending.timestamp_ms)
+    {
+        return None;
+    }
+    let _scope = macos_console::ScopedScreenTarget::begin();
+    let lines = (st.screen_probe)(sid, pid)?;
+    macos_console::ScreenReadTarget::current(pid)?;
+
+    let mut matched = pending
+        .questions
+        .iter()
+        .enumerate()
+        .filter(|(index, item)| {
+            question::heading_matches("claude", &lines, &pending.questions, *index, &item.question)
+                && question::dialect_option_view("claude", &lines, item).is_some_and(|view| {
+                    view.options
+                        .iter()
+                        .all(|(_, _, checked)| checked.is_some() == item.multi_select)
+                })
+        });
+
+    let (index, _) = matched.next()?;
+    // 现有阶段机要求从首题开始，不能在后续题或 Review 签发可提交锚点。
+    if index != 0
+        || matched.next().is_some()
+        || crate::monitor::hooks::has_pending_clear_for(&events, sid)
+    {
+        return None;
+    }
+    let instance = format!("claude:tool_use:{}", pending.id);
+    if !claude_recovered_instance_matches(st, sid, pid, &instance, &pending.questions)
+        || !crate::monitor::hooks::record_quiet_question_recovery(
+            crate::monitor::hooks::GenerationProof {
+                tool: "claude".into(),
+                session_id: sid.to_owned(),
+                source: "scan".into(),
+                instance_id: instance.clone(),
+            },
+            &pending.retired,
+        )
+    {
+        return None;
+    }
+    Some(QuestionScanHit {
+        questions: pending.questions,
+        source: "scan",
+        instance: Some(instance),
+        native_ok: true,
+    })
 }
 
 /// 问答扫描内核（同步，spawn_blocking 内调用；返回 None = 问答不在场，不给存在性
@@ -9554,16 +11483,41 @@ struct QuestionScanHit {
 fn question_scan_sync(
     st: &Arc<RemoteState>,
     session_id: &str,
-    session: Option<crate::session::Session>,
-) -> Option<(crate::session::Session, QuestionScanHit)> {
-    let session = session?;
+    mode: FreshSessionMode,
+    expected_tool: Option<&str>,
+) -> QuestionScanOutcome {
+    let snapshot = (st.fresh_session_snapshot)(mode);
+    // B4 终审：降级快照（补扫超时/上次超时产物）不得作为「问答在场」或「发键依据」。
+    if snapshot.degraded {
+        return QuestionScanOutcome::Degraded;
+    }
+    let mut matching = snapshot
+        .data
+        .sessions
+        .into_iter()
+        .filter(|s| s.id == session_id);
+    let Some(session) = matching.next() else {
+        return QuestionScanOutcome::NotPresent;
+    };
+    if matching.next().is_some() {
+        return QuestionScanOutcome::NotPresent;
+    }
+    // 在读取问卷、恢复原生实例或写入标记之前验证实际所属工具。
+    if expected_tool.is_some_and(|tool| tool != session.agent_type.tool_id())
+        || (session.pid == 0 && !codex_app_form(&session))
+    {
+        return QuestionScanOutcome::NotPresent;
+    }
+    if session.agent_type == crate::session::AgentType::OpenCode {
+        return QuestionScanOutcome::NativeOnly;
+    }
     let tool = session.agent_type.tool_id().to_string();
     // 硬约束①：审批等待标记在场 → 问答卡不可用（审批会话的键位面只有审批端点承载）
     let approval_marked = st
         .store
         .with(|conn| crate::database::dao::approval_wait::has(conn, &tool, session_id));
     if approval_marked {
-        return None;
+        return QuestionScanOutcome::NotPresent;
     }
     // ===== 丁T2 扩面：kimi 的审批/问答互斥（无标记分支）=====
     //
@@ -9588,32 +11542,40 @@ fn question_scan_sync(
                 log::debug!(
                     "问答端点：kimi 尾部存在计划待确认预期态（严判据）→ 问答卡不可用（审批优先）"
                 );
-                return None;
+                return QuestionScanOutcome::NotPresent;
             }
         }
     }
     // 通道 A（主）：hook 问题标记——载荷优先取标记 payload（30s TTL 事件文件已被
     // 覆盖写，payload 是标记写入时刻的定格，读它免竞态）
-    if st
+    let marked = st
         .store
-        .with(|conn| crate::database::dao::question_wait::has(conn, &tool, session_id))
+        .with(|conn| {
+            crate::database::dao::question_wait::instance_payload_of(conn, &tool, session_id)
+        })
+        .and_then(|(instance, payload)| {
+            Some(QuestionScanHit {
+                questions: crate::inject::question::parse_questions(&payload)?,
+                source: "mark",
+                instance: Some(instance),
+                native_ok: true,
+            })
+        });
+    #[cfg(target_os = "macos")]
+    if tool == "claude"
+        && !marked
+            .as_ref()
+            .and_then(|hit| hit.instance.as_deref())
+            .is_some_and(|id| {
+                crate::monitor::hooks::generation_proof_matches(&tool, session_id, "mark", id)
+            })
     {
-        let payload = st
-            .store
-            .with(|conn| crate::database::dao::question_wait::payload_of(conn, &tool, session_id));
-        if let Some(qs) = payload
-            .as_deref()
-            .and_then(crate::inject::question::parse_questions)
-        {
-            return Some((
-                session,
-                QuestionScanHit {
-                    questions: qs,
-                    source: "mark",
-                },
-            ));
+        if let Some(hit) = recover_claude_batch_question(st, session_id, session.pid) {
+            return QuestionScanOutcome::Hit(session, hit);
         }
-        // 标记在场但 payload 缺失/不可解析（helper 旧版 / 64KB 截断丢弃）→ 落通道 B
+    }
+    if let Some(hit) = marked {
+        return QuestionScanOutcome::Hit(session, hit);
     }
     // 通道 B（兜底）：会话消息尾部找最后一条**问答形态** tool-call，且其后无结果。
     //
@@ -9636,21 +11598,58 @@ fn question_scan_sync(
     // 丁T1 复评 F-2：判定抽为 [`pending_question_tail_index`]（审批端点**复用同一
     // 判据**做硬约束①的「无标记通道工具」分支——见
     // [`tool_lacks_question_mark_channel`]；claude 有标记通道，不叠加本判据）
-    let page = (st.message_source)(&tool, session_id, QUESTION_SCAN_TAIL_LIMIT).ok()?;
-    let last = pending_question_tail_index(&page.messages)?;
+    let page = match (st.message_source)(&tool, session_id, QUESTION_SCAN_TAIL_LIMIT) {
+        Ok(page) => page,
+        Err(_) => return QuestionScanOutcome::NotPresent,
+    };
+    let Some(last) = pending_question_tail_index(&page.messages) else {
+        return QuestionScanOutcome::NotPresent;
+    };
     // 形态判据（工具名只作日志线索——codex/openclaw 等改名不影响接住）
     log::debug!(
         "问答通道 B 形态命中: tool={:?}（工具名不参与判据）",
         page.messages[last].tool_name
     );
-    let qs = crate::inject::question::parse_questions(page.messages[last].tool_args.as_deref()?)?;
-    Some((
+    let Some(qs) = page.messages[last]
+        .tool_args
+        .as_deref()
+        .and_then(crate::inject::question::parse_questions)
+    else {
+        return QuestionScanOutcome::NotPresent;
+    };
+    // 会话尾部事件的**原生身份**：Claude tool_use.id / OpenCode part id /
+    // Kimi toolCallId（content 映射层附着）。缺失 = 无实例证据，不下发 anchor。
+    let instance = page.messages[last].event_id.clone();
+    // round 6：通道 B 仅在原始记录正向核验出当前待答实例时登记绑定证明；
+    // 读路径**绝不**解除 ClearBlocked（record_generation_proof_bound 拒绝覆盖阻断态）。
+    let native_id = crate::remote::content::native_pending_question_evidence(
+        tool.as_str(),
+        session_id,
+        QUESTION_SCAN_TAIL_LIMIT,
+    );
+    if let (Some(ref id), Some(ref verified)) = (&instance, &native_id) {
+        if id == verified {
+            crate::monitor::hooks::record_generation_proof_bound(
+                crate::monitor::hooks::GenerationProof {
+                    tool: tool.clone(),
+                    session_id: session_id.to_string(),
+                    source: "scan".to_string(),
+                    instance_id: id.clone(),
+                },
+            );
+        }
+    }
+    QuestionScanOutcome::Hit(
         session,
         QuestionScanHit {
             questions: qs,
             source: "scan",
+            instance: instance.clone(),
+            native_ok: instance
+                .as_deref()
+                .is_some_and(|instance| native_id.as_deref() == Some(instance)),
         },
-    ))
+    )
 }
 
 /// 会话消息尾部「**待决问答**」判定（丁T1 复评 F-2 抽出的可复用纯函数）：
@@ -9734,6 +11733,462 @@ fn tool_lacks_question_mark_channel(tool: &str) -> bool {
     tool != "claude"
 }
 
+pub async fn session_question_submit_batch(
+    State(st): State<Arc<RemoteState>>,
+    headers: axum::http::HeaderMap,
+    Json(write): Json<TerminalWrite<crate::inject::question::BatchSubmitRequest>>,
+) -> Response {
+    let req = write.payload;
+    // 目标工具在原有扫描中复核，避免额外缓存读取改变强制扫描的时序。
+    if let Some(response) = confirmed_host_guard(&st, &write.expected_host_id) {
+        return response;
+    }
+    let tool = write.agent_type.trim().to_lowercase();
+    if tool.is_empty() {
+        return tool_required_response();
+    }
+    if tool == "opencode" {
+        return legacy_disabled_response();
+    }
+    session_question_submit_batch_checked(
+        st,
+        headers,
+        req,
+        crate::monitor::hook_listener::default_events_dir(),
+        Some(tool),
+    )
+    .await
+}
+
+#[cfg(test)]
+pub(super) async fn session_question_submit_batch_in(
+    st: Arc<RemoteState>,
+    headers: axum::http::HeaderMap,
+    req: crate::inject::question::BatchSubmitRequest,
+    events_dir: std::path::PathBuf,
+) -> Response {
+    session_question_submit_batch_checked(st, headers, req, events_dir, None).await
+}
+
+async fn session_question_submit_batch_checked(
+    st: Arc<RemoteState>,
+    headers: axum::http::HeaderMap,
+    req: crate::inject::question::BatchSubmitRequest,
+    events_dir: std::path::PathBuf,
+    admitted: Option<String>,
+) -> Response {
+    if req.session_id.trim().is_empty() || req.answers.is_empty() {
+        return bad_request();
+    }
+    let Some((device_id, device_name)) = device_identity(&st, &headers) else {
+        return forbidden_defense();
+    };
+    let worker = st.clone();
+    let sid = req.session_id.trim().to_string();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(180);
+    let total = req.answers.len();
+    let progress = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let worker_progress = progress.clone();
+    // 【第十二轮 C2】**每请求**投递账本：随请求创建，共享给执行器与超时分支；
+    // 跨会话不污染。超时分支用其 fact 判定是否有未决/已发生写。
+    let write_ledger = std::sync::Arc::new(crate::inject::question::BatchWriteLedger::default());
+    // 【第十四轮 C1 + T7 P1】**worker 在途**与**实际写入未决**必须区分：
+    // - 这里只标记「工作线程尚未结算」（work_inflight），供超时分支判断「排队的
+    //   worker 还在跑」；
+    // - 实际写入事实由执行器在真正写调用前 mark_inflight、写前零写回落
+    //   DefinitelyUnsent、写后 unknown 升 PossiblyWritten。
+    // 若在这里直接 mark_inflight，则「首次屏读暂不可用即停」的确定零写会被
+    // 永久报成 possibly_delivered 并锁住问卷。
+    write_ledger.mark_work_inflight();
+    // 【1A fix】服务端生成的短 trace id（进程内序号 + 时间低位）：同一 id 贯穿
+    // claim busy/early return/worker 终局/HTTP timeout 的阶段日志；不输出客户端
+    // 未约束的 attempt_id，也不输出 sid。
+    static BATCH_TRACE_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let trace_seq = BATCH_TRACE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let trace_id = format!(
+        "tr-{:x}-{:x}",
+        now_millis().rem_euclid(0x1_0000_0000),
+        trace_seq
+    );
+    let trace_id_for_timeout = trace_id.clone();
+    let ledger_for_task = write_ledger.clone();
+    let task = tokio::task::spawn_blocking(move || {
+        use crate::inject::question::{BatchSubmitResponse, BatchSubmitStatus};
+        #[cfg(target_os = "macos")]
+        let _target_scope = crate::inject::macos_console::ScopedScreenTarget::begin();
+        let rejected = |status, reason: &str| {
+            // 【T7 P1】所有写前拒绝/停住出口统一结算 worker（零写），HTTP 超时
+            // 分支据此不再把这些可恢复路径报成 possibly_delivered。
+            ledger_for_task.mark_work_settled();
+            // 【1A fix】early return 同样落服务端 trace + 脱敏阶段快照
+            log::debug!(
+                "batch-submit stages trace={trace_id} rejected reason={reason} stages={:?}",
+                ledger_for_task.stage_snapshot()
+            );
+            BatchSubmitResponse {
+                status,
+                completed_count: 0,
+                total_count: req.answers.len(),
+                stopped_at_index: None,
+                reason_code: Some(reason.to_string()),
+                // 【第十轮 I2】拒绝在写动作之前 → 确定未写。
+                delivery_status: Some(
+                    crate::inject::question::BatchDeliveryStatus::DefinitelyUnsent,
+                ),
+                screen: None,
+            }
+        };
+        let Some(_guard) = crate::inject::queue::try_acquire_inflight(&sid) else {
+            return rejected(BatchSubmitStatus::Stopped, "delivery_busy");
+        };
+        // B4 终审：强制新鲜扫描（Forced 模式）——批量提交前的扫描必须由本次请求
+        // 之后启动，禁用 ≤2s 缓存快照；降级快照直接按 unavailable 零发键处理。
+        let (session, hit) = match question_scan_sync(
+            &worker,
+            &sid,
+            FreshSessionMode::Forced,
+            admitted.as_deref(),
+        ) {
+            QuestionScanOutcome::Hit(session, hit) => (session, hit),
+            QuestionScanOutcome::Degraded => {
+                return rejected(BatchSubmitStatus::Unavailable, "fresh_scan_unavailable")
+            }
+            QuestionScanOutcome::NativeOnly | QuestionScanOutcome::NotPresent => {
+                return rejected(BatchSubmitStatus::Rejected, "anchor_unverifiable")
+            }
+        };
+
+        let tool = session.agent_type.tool_id();
+        // **原生成功终态收口**（与 GET 同一可信宿主阶段、同一把会话 in-flight 锁）：
+        // 旧认领行的问卷在 Claude 原生转写里已有精确成功 tool_result → `native_closed`
+        // 解除会话阻断；同锚仍不可再认领，因此这里只是让**新卷**可正常认领。
+        #[cfg(target_os = "macos")]
+        if tool == "claude" {
+            match claude_native_closed_settle(&worker, &sid) {
+                Ok(_) => {}
+                Err(error) => {
+                    log::warn!("原生终态收口读取失败（保持阻断，不再尝试）: {error}");
+                }
+            }
+        }
+        if !matches!(tool, "claude" | "opencode" | "kimi") {
+            return rejected(BatchSubmitStatus::Rejected, "unsupported_tool");
+        }
+        // 实例身份来自本次强制新鲜扫描（通道 A 的标记 instance / 通道 B 的原生事件 id）。
+        let Some(instance) = hit.instance.clone() else {
+            return rejected(BatchSubmitStatus::Rejected, "anchor_unverifiable");
+        };
+        // round 5 Critical 1：代际证明必须绑定到本次现算的 (tool, session, source, instance)。
+        // 旧 hook 幂等重放不会建立新代际，拿不到匹配证明 → generation_unproven。
+        if !hit.native_ok
+            || !crate::monitor::hooks::generation_proof_matches(tool, &sid, hit.source, &instance)
+        {
+            return rejected(BatchSubmitStatus::Rejected, "generation_unproven");
+        }
+        let Some(anchor) = questionnaire_anchor(&hit.questions, tool, &sid, &instance) else {
+            return rejected(BatchSubmitStatus::Rejected, "anchor_unverifiable");
+        };
+        // 客户端提交的锚点必须与锁内现算一致（防过期/换实例后旧锚点重放）。
+        if req.questionnaire_anchor.trim() != anchor || req.question_id.trim() != anchor {
+            return rejected(BatchSubmitStatus::Rejected, "anchor_mismatch");
+        }
+        // 选项 A：macOS 无回车自由文本未交付；OpenCode 批量自由文本也后置。二者
+        // 必须在任何文本/按键之前停住并明确指向终端。
+        let free_text_requested = req.answers.iter().any(|answer| {
+            answer.free_text.as_deref().is_some_and(|text| {
+                // macOS 在任何按键前拒绝正文。不能先 trim，换行仍可能进入草稿阶段。
+                if cfg!(target_os = "macos") {
+                    !text.is_empty()
+                } else {
+                    !text.trim().is_empty()
+                }
+            })
+        });
+        let batch_draft_available = if !free_text_requested {
+            true
+        } else {
+            #[cfg(target_os = "macos")]
+            {
+                crate::inject::question::macos_claude_batch_draft_supported(
+                    &worker,
+                    tool,
+                    &sid,
+                    session.pid,
+                )
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                tool != "opencode"
+            }
+        };
+        if !batch_draft_available {
+            // 「停住」而非「拒绝整卷」：这是能力面未交付，用户在终端补文本后仍可
+            // 重新提交，故按 stopped 回执并指明原因。
+            return rejected(BatchSubmitStatus::Stopped, "terminal_input_required");
+        }
+        // 【P1 宿主原子 attempt 认领】锚点已与锁内现算一致；此处按 (session, anchor)
+        // 原子认领投递权。并发/在途/重启未结算 → 直接拒绝（B 不得覆盖 A、也不得
+        // 用 busy 回执清 A 的记录——认领与结算都是 attempt_id 条件更新）。
+        let attempt_id = if req.attempt_id.trim().is_empty() {
+            format!("srv-{}-{}", std::process::id(), now_millis())
+        } else {
+            req.attempt_id.trim().to_string()
+        };
+        let claim = worker.store.with(|conn| {
+            // DAO 同时检查会话级未决记录，因此 Hook 到达引起的换锚也不能重投。
+            crate::database::dao::question_attempt::claim_attempt(
+                conn,
+                &sid,
+                &anchor,
+                &attempt_id,
+                now_millis(),
+            )
+        });
+        match claim {
+            Ok(crate::database::dao::question_attempt::AttemptClaim::Claimed) => {
+                // 【1A】认领成功即记 ClaimBind 阶段（仅枚举；供同请求定位）
+                ledger_for_task.record_stage(
+                    crate::inject::delivery_facts::DeliveryStage::ClaimBind,
+                    crate::inject::delivery_facts::StageOutcome::Ok,
+                );
+            }
+            Ok(crate::database::dao::question_attempt::AttemptClaim::Busy { .. }) => {
+                ledger_for_task.record_stage(
+                    crate::inject::delivery_facts::DeliveryStage::ClaimBind,
+                    crate::inject::delivery_facts::StageOutcome::ZeroWrite,
+                );
+                // 他人 attempt 在途/未结算（含进程重启遗留）：零 POST，且**不得**
+                // 触碰对方的认领记录（不再按回执清 hold）。
+                return rejected(BatchSubmitStatus::Stopped, "submission_pending");
+            }
+            Err(error) => {
+                // 认领状态读不明 → 保守拒绝（不放行）。
+                log::warn!("问答投递认领不可用，保守拒绝: {error}");
+                return rejected(BatchSubmitStatus::Stopped, "clear_gate_unavailable");
+            }
+        }
+        let settle_ledger = ledger_for_task.clone();
+        let response = crate::inject::question::execute_batch_submit(
+            &worker,
+            tool,
+            session.pid,
+            &req,
+            &anchor,
+            &hit.questions,
+            (&instance, deadline, &worker_progress, ledger_for_task),
+            &events_dir,
+            hit.source,
+        );
+        // 【P1】宿主 attempt 结算（三态）：只有**本次** attempt 能推进自己的认领。
+        // - submitted / 明确零写 → verified / definite_unsent（解除阻断）；
+        // - 其余（possibly / 超时 / 未分类）→ possibly（**继续阻断**所有新
+        //   attempt：跨设备、旧客户端、重启都不能靠刷新重放）。
+        use crate::database::dao::question_attempt::AttemptState;
+        let settle_state = match response.status {
+            BatchSubmitStatus::Submitted => AttemptState::Verified,
+            _ => match response.delivery_status {
+                Some(crate::inject::question::BatchDeliveryStatus::DefinitelyUnsent) => {
+                    AttemptState::DefiniteUnsent
+                }
+                // PossiblyDelivered / Verified（写入全部完成但停止）→ 仍需人工核对，
+                // 不得当作可安全重试；Verified 且 status=Submitted 已在上分支。
+                _ => AttemptState::Possibly,
+            },
+        };
+        let settle = worker.store.with(|conn| {
+            crate::database::dao::question_attempt::settle_attempt(
+                conn,
+                &sid,
+                &anchor,
+                &attempt_id,
+                settle_state,
+                now_millis(),
+            )
+        });
+        // **CAS 结果必须显式处理**（P1）：`Ok(false)` = 该行已不再是本 attempt 的
+        // inflight（被并发收敛）。此时回执若仍宣称 definite_unsent/submitted，
+        // 客户端会清 hold 并重试（submitted 还会清草稿）——必须读回权威状态，
+        // 且**状态与账本一致**：非宿主确证终态时，status 也降为 stopped。
+        let mut response = response;
+        let settle_result_for_flag = match &settle {
+            Ok(true) => Ok(true),
+            Ok(false) => Ok(false),
+            Err(_) => Err(()),
+        };
+        match settle {
+            Ok(true) => {}
+            Ok(false) => {
+                let authoritative = worker.store.with(|conn| {
+                    crate::database::dao::question_attempt::attempt_state_by_id(
+                        conn,
+                        &sid,
+                        &anchor,
+                        &attempt_id,
+                    )
+                });
+                let authoritative = match authoritative {
+                    Ok(Some(state)) => Some(state),
+                    Ok(None) => None,
+                    Err(error) => {
+                        log::warn!("问答投递认领状态读回失败: {error}");
+                        None
+                    }
+                };
+                log::warn!(
+                    "问答投递认领结算 CAS 未命中（状态已被并发收敛），回执按权威状态保守修正: {:?}",
+                    authoritative
+                );
+                use crate::database::dao::question_attempt::AttemptState as St;
+                // 只有宿主确证「该 attempt 已 definite_unsent」才允许回
+                // definitely_unsent；其余（verified/possibly/unknown）一律按
+                // 可能已投递处理（客户端保持 hold，重放被宿主账本继续拦）。
+                match authoritative {
+                    Some(St::DefiniteUnsent) => {}
+                    Some(St::Verified) => {
+                        // 宿主确证已提交：保留 submitted（客户端清 hold 正确）。
+                    }
+                    _ => {
+                        // 未知/possibly/inflight：状态与投递事实都必须降级，
+                        // 不得让前端据 submitted/definitely_unsent 清 hold。
+                        response.delivery_status =
+                            Some(crate::inject::question::BatchDeliveryStatus::PossiblyDelivered);
+                        if response.status == BatchSubmitStatus::Submitted {
+                            response.status = BatchSubmitStatus::Stopped;
+                            response.reason_code = Some("delivery_uncertain".to_string());
+                        }
+                    }
+                }
+            }
+            Err(error) => {
+                log::warn!("问答投递认领结算失败（保持未结算，后续保守）: {error}");
+                response.delivery_status =
+                    Some(crate::inject::question::BatchDeliveryStatus::PossiblyDelivered);
+                if response.status == BatchSubmitStatus::Submitted {
+                    response.status = BatchSubmitStatus::Stopped;
+                    response.reason_code = Some("delivery_uncertain".to_string());
+                }
+            }
+        }
+        // **仅当宿主账本已成功结算**才标记 worker 已结算（P1）：否则超时分支会凭
+        // 内存账本报零写/possibly，与持久事实不一致。失败路径保持「在途」，
+        // 超时分支据此保守报 possibly（不会清 hold）。
+        let settled_ok = matches!(settle_result_for_flag, Ok(true));
+        if settled_ok {
+            settle_ledger.mark_work_settled();
+        } else {
+            log::warn!("问答投递认领未在宿主账本结算，worker 标记保持在途（超时分支保守）");
+        }
+        if matches!(
+            response.status,
+            BatchSubmitStatus::Submitted | BatchSubmitStatus::Stopped
+        ) {
+            endpoint_audit(
+                &worker,
+                &device_id,
+                &device_name,
+                tool,
+                &sid,
+                "batch-submit",
+                "answer",
+                "attempted",
+            );
+        }
+        // 【1A fix】终局阶段快照（脱敏：仅服务端 trace + 枚举/计数）：供 1B 用同一
+        // trace id 在日志中定位本次请求的 ClaimBind→FinalScript→Review 链。
+        log::debug!(
+            "batch-submit stages trace={trace_id} status={:?} delivery={:?} stages={:?}",
+            response.status,
+            response.delivery_status,
+            settle_ledger.stage_snapshot()
+        );
+        response
+    });
+    match tokio::time::timeout_at(tokio::time::Instant::from_std(deadline), task).await {
+        Ok(Ok(response)) => json_no_store(
+            StatusCode::OK,
+            serde_json::to_value(response).unwrap_or_default(),
+        ),
+        Ok(Err(_)) => json_no_store(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            serde_json::json!({"error":"internal"}),
+        ),
+        Err(_) => {
+            let completed = progress
+                .load(std::sync::atomic::Ordering::Relaxed)
+                .min(total);
+            // 【第十二轮 C2 + T7 P1】超时期间判据 = **实际写入事实**：
+            // - 已有真实写/部分写（Written/PossiblyWritten）→ possibly_delivered；
+            // - worker 仍在途且尚未出现零写回落（fact=InFlight）→ 可能写到一半，
+            //   同样 possibly_delivered；
+            // - worker 仍在途但 fact 已回落 DefinitelyUnsent（写前明确零写停住，
+            //   只是 HTTP 超时抢在结算前）→ 不得报 possibly；
+            // - worker 已结算且零写 → definitely_unsent（可安全重试）。
+            let wrote = match write_ledger.fact() {
+                crate::inject::question::BatchWriteFact::Written
+                | crate::inject::question::BatchWriteFact::PossiblyWritten => true,
+                crate::inject::question::BatchWriteFact::InFlight => true,
+                crate::inject::question::BatchWriteFact::DefinitelyUnsent => {
+                    // 线程仍在途但尚未发生写：保守按「可能」处理（写入可能在任何
+                    // 时刻开始）；只有已结算的零写才敢报 definitely_unsent。
+                    write_ledger.work_inflight()
+                }
+            };
+            let (reason, delivery) = if wrote {
+                ("possibly_delivered", "possibly_delivered")
+            } else {
+                ("deadline_exceeded", "definitely_unsent")
+            };
+            // 【1A】超时终局同样输出脱敏阶段快照（worker 可能仍在途；快照为当下值）
+            log::debug!(
+                "batch-submit stages trace={trace_id_for_timeout} timeout fact={:?} stages={:?}",
+                write_ledger.fact(),
+                write_ledger.stage_snapshot()
+            );
+            json_no_store(
+                StatusCode::OK,
+                serde_json::json!({
+                    "status":"stopped", "completedCount": completed, "totalCount": total,
+                    "stoppedAtIndex": Some(completed.min(total - 1)),
+                    "reasonCode": reason, "deliveryStatus": delivery, "screen": null
+                }),
+            )
+        }
+    }
+}
+
+/// 测试缝：暴露生产同一锚点算法，供重启旧锚回归构造真实锚。
+#[cfg(test)]
+pub(crate) fn questionnaire_anchor_for_test(
+    questions: &[crate::inject::question::Question],
+    tool: &str,
+    sid: &str,
+    instance: &str,
+) -> String {
+    questionnaire_anchor(questions, tool, sid, instance).unwrap_or_default()
+}
+
+fn questionnaire_anchor(
+    questions: &[crate::inject::question::Question],
+    tool: &str,
+    sid: &str,
+    instance: &str,
+) -> Option<String> {
+    if questions.is_empty() {
+        return None;
+    }
+    let value: Vec<_> = questions.iter().map(|q| serde_json::json!({
+        "header": q.header, "question": q.question, "multiSelect": q.multi_select,
+        "options": q.options.iter().map(|o| serde_json::json!({"label": o.label, "description": o.description})).collect::<Vec<_>>()
+    })).collect();
+    let bytes = serde_json::to_vec(&(tool, sid, instance, value)).ok()?;
+    Some(
+        Sha256::digest(bytes)
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect(),
+    )
+}
+
 /// GET /m/api/v1/session-question?session_id=（T8 问答卡数据源）：扫描在
 /// spawn_blocking（会话扫描/消息读取均为同步阻塞调用）。不可用（无会话/审批标记
 /// 隔离/双通道均未命中）→ available=false + questions 空（前端卡自隐，approve 同构）
@@ -9748,14 +12203,10 @@ pub async fn session_question(
     else {
         return bad_request();
     };
-    let (_policy_permit, _policy_session) = match legacy_policy_permit(&st, &sid).await {
-        Ok(permit) => permit,
-        Err(response) => return response,
-    };
-
     let probe_st = st.clone();
-    let scan = match policy::spawn_blocking(_policy_permit.clone(), move || {
-        question_scan_sync(&probe_st, &sid, _policy_session)
+    let scan_sid = sid.clone();
+    let scan = match tokio::task::spawn_blocking(move || {
+        question_scan_sync(&probe_st, &scan_sid, FreshSessionMode::Cached, None)
     })
     .await
     {
@@ -9768,14 +12219,117 @@ pub async fn session_question(
             );
         }
     };
-    let (questions, source, tool_id, session_pid) = match scan {
-        Some((session, hit)) => (
+    let (questions, source, tool_id, session_pid, instance, native_ok) = match scan {
+        QuestionScanOutcome::NativeOnly => return legacy_disabled_response(),
+        QuestionScanOutcome::Hit(session, hit) => (
             hit.questions,
             hit.source,
             session.agent_type.tool_id().to_string(),
             Some(session.pid),
+            hit.instance,
+            hit.native_ok,
         ),
-        None => (Vec::new(), "", String::new(), None),
+        QuestionScanOutcome::NotPresent | QuestionScanOutcome::Degraded => {
+            (Vec::new(), "", String::new(), None, None, false)
+        }
+    };
+    // **锚点统一**：`(tool, sid, 原生实例, questions_hash)`——GET 与批量 POST 共用
+    // 同一入口；没有原生实例（旧存储/无法取证）→ 不下发 anchor，前端只读。
+    // round 4 Critical 1：重启后旧 DB 行本身**不是**当前代际证明——若本进程尚未
+    // 用新鲜事件提交过该会话的问卷代际，则不签发可写锚点（前端渲染只读卡）；
+    // 扫描线程成功落库当前代际后由 record_generation_proof 解锁。
+    let generation_proven = native_ok
+        && instance.as_deref().is_some_and(|instance| {
+            crate::monitor::hooks::generation_proof_matches(&tool_id, &sid, source, instance)
+        });
+    let anchor = if generation_proven {
+        instance
+            .as_deref()
+            .and_then(|instance| questionnaire_anchor(&questions, &tool_id, &sid, instance))
+    } else {
+        None
+    };
+    let batch_supported =
+        matches!(tool_id.as_str(), "claude" | "opencode" | "kimi") && anchor.is_some();
+    // **原生成功终态收口（GET 可信宿主阶段）**：与批量 POST 同一把会话 in-flight
+    // 锁——拿不到锁（有投递进行中）就跳过，不结算、不发键。
+    //
+    // 结案依据是**已确认的 Claude 会话身份**（快照里唯一、tool=claude），而不是
+    // 「本次有新卷命中」：没有新卷时旧认领行同样必须能收口，否则原生成功结果会
+    // 先滑出有界尾窗、之后再无证据（GET 只在挂载/跃迁/刷新时触发，恢复时机 =
+    // 下一次 GET；不轮询、不改公共 pending 字符串）。
+    #[cfg(target_os = "macos")]
+    {
+        let settle_st = st.clone();
+        let settle_sid = sid.clone();
+        let settle_tool = tool_id.clone();
+        let _ = tokio::task::spawn_blocking(move || {
+            let is_claude_session = if settle_tool.is_empty() {
+                // 无新卷：只按快照做**身份确认**（唯一会话且 tool_id=claude），
+                // 不读取任何其它会话的原生证据。
+                let snapshot = (settle_st.fresh_session_snapshot)(
+                    crate::remote::server::FreshSessionMode::Cached,
+                );
+                if snapshot.degraded {
+                    return;
+                }
+                let mut matching = snapshot
+                    .data
+                    .sessions
+                    .into_iter()
+                    .filter(|session| session.id == settle_sid);
+                let Some(session) = matching.next() else {
+                    return;
+                };
+                if matching.next().is_some() || session.agent_type.tool_id() != "claude" {
+                    return;
+                }
+                true
+            } else {
+                settle_tool == "claude"
+            };
+            if !is_claude_session {
+                return;
+            }
+            let Some(_guard) = crate::inject::queue::try_acquire_inflight(&settle_sid) else {
+                return;
+            };
+            if let Err(error) = claude_native_closed_settle(&settle_st, &settle_sid) {
+                log::warn!("问答原生终态收口读取失败（保持阻断）: {error}");
+            }
+        })
+        .await;
+    }
+    // 只读查询：当前问卷实例是否存在阻断性的投递认领（inflight/possibly）。
+    // 读失败 → 保守按 "unknown" 上报（前端同样锁定，不当作空闲）。
+    // 判据与公共契约**原样不变**：收口只发生在上面持锁的可信阶段，此处照实报告。
+    // **同一数据库快照**（1B fix5 · 任务 3a）：`submissionPending` 与 `claimability`
+    // 必须来自**同一次** `store.with` 调用——分两次查数据库可能在同一 GET 里拼出
+    // 互相矛盾的组合（如 pending=null 但 claimable=false，或反之）。
+    let (submit_pending_state, claimability): (Option<String>, Option<&'static str>) = match anchor
+        .as_deref()
+    {
+        None => (None, None),
+        Some(anchor_str) => {
+            use crate::database::dao::question_attempt;
+            let (pending_state, claimability) = st.store.with(|conn| {
+                let pending = if tool_id == "claude" {
+                    question_attempt::session_blocking_attempt(conn, &sid)
+                        .map(|pending| pending.map(|(_, owner)| owner))
+                } else {
+                    question_attempt::blocking_attempt(conn, &sid, anchor_str)
+                };
+                let claimability = question_attempt::attempt_claimability(conn, &sid, anchor_str);
+                (pending, claimability)
+            });
+            let pending_state = match pending_state {
+                Ok(Some(_)) => Some("pending".to_string()),
+                Ok(None) => None,
+                // 读错：如实申报不确定（前端按锁定处理）。
+                Err(_) => Some("unknown".to_string()),
+            };
+            (pending_state, Some(claimability.as_str()))
+        }
     };
     // T3：工具键序档（前端据此决定渲染可作答按钮还是只读卡）——
     // `answerable=false` 时前端渲染只读卡 + 引导终端作答（zcode/dsh 等未实测工具；
@@ -9787,7 +12341,18 @@ pub async fn session_question(
     // （§2.8 降级：序列未定案的工具**不假装能发**）。
     // 独立于 `answerable` 的理由：**点选**与**自由作答**是不同的能力面，
     // 不能用一个布尔表示。
-    let free_text_supported = crate::inject::question::free_text_supported(&tool_id);
+    let free_text_supported =
+        crate::inject::question::free_text_supported(&tool_id) && !cfg!(target_os = "macos");
+    // **批量自由文本能力位**（Minor 1）：批量提交的 freeText 字段在 macOS 与
+    // OpenCode 上恒被端点前截（见 `session_question_submit_batch` 的
+    // `terminal_input_required` 分支）——前端批量卡据此**填写前**直接提示终端
+    // 作答，不渲染必然被拒的输入框。批量族 = claude/opencode/kimi（见上方
+    // `batch_supported`），故此处按「族内 ∧ 非 opencode ∧ 非 macOS」判定。
+    // 单题 `freeText` 旗标语义不变。
+    #[cfg(not(target_os = "macos"))]
+    let batch_free_text_supported = matches!(tool_id.as_str(), "claude" | "kimi");
+    #[cfg(target_os = "macos")]
+    let batch_draft_available = Arc::new(std::sync::atomic::AtomicBool::new(false));
     // **批次戊 E4-E6 + 2026-09-24**：多题交互能力（kimi K-5 / codex Tab 备注 /
     // opencode tab 切页 / claude Next+回车切题——用户实机取证 2.1.278）。
     let multi_question = matches!(tool_id.as_str(), "kimi" | "codex" | "opencode" | "claude");
@@ -9817,6 +12382,7 @@ pub async fn session_question(
     // 解析）必有；kimi 2026-10-05 屏读标准补齐批 4 加入；codex 加入（2026-10-09，
     // 0.160.0 活体取证——题号头 + footer 锚配对解析，题号直读对位）。屏读失败/
     // 非题屏 → null（前端维持本地状态）。
+    let probe_available = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let screen_snapshot = match session_pid {
         Some(pid) if !questions.is_empty() => {
             let snapshot_supported =
@@ -9826,8 +12392,20 @@ pub async fn session_question(
             } else {
                 let st2 = st.clone();
                 let tool2 = tool_id.clone();
-                policy::spawn_blocking(_policy_permit.clone(), move || {
+                let probe_available = probe_available.clone();
+                #[cfg(target_os = "macos")]
+                let draft_supported = batch_draft_available.clone();
+                tokio::task::spawn_blocking(move || {
+                    #[cfg(target_os = "macos")]
+                    let _scope = crate::inject::macos_console::ScopedScreenTarget::begin();
                     (st2.screen_probe)(&tool2, pid).and_then(|lines| {
+                        probe_available.store(true, std::sync::atomic::Ordering::Relaxed);
+                        #[cfg(target_os = "macos")]
+                        if tool2 == "claude" && crate::inject::macos_console::ScreenReadTarget::current(pid)
+                            .is_some_and(|target| st2.injector.supports_bound_question_draft(&target))
+                        {
+                            draft_supported.store(true, std::sync::atomic::Ordering::Relaxed);
+                        }
                         // opencode 方言解析（题页锚 `enter toggle`；Confirm 页 → review）
                         if tool2 == "opencode" {
                             // **闸门 2「证据自带失败」**（2026-10-06）：单选页同步断链
@@ -9857,20 +12435,12 @@ pub async fn session_question(
                                     }
                                 ),
                                 None => {
-                                    let head = lines
-                                        .iter()
-                                        .find(|l| !l.trim().is_empty())
-                                        .map(|l| l.chars().take(40).collect::<String>())
-                                        .unwrap_or_default();
-                                    let tail = lines
-                                        .iter()
-                                        .rev()
-                                        .find(|l| !l.trim().is_empty())
-                                        .map(|l| l.chars().take(40).collect::<String>())
-                                        .unwrap_or_default();
+                                    // 屏幕原文（含用户终端全部可见内容）不得进日志：
+                                    // 只报行数/非空行数 + 内容哈希（不可逆摘要）。
+                                    let (non_empty, hash) = screen_fingerprint(&lines);
                                     log::info!(
-                                        "[question-screen] GET pid={pid} rows={} → 解析失败\
-                                         （多选锚/单选结构判据均未命中）head={head:?} tail={tail:?}",
+                                        "[question-screen] GET pid={pid} rows={} nonEmpty={non_empty} \
+                                         screen_sha256={hash} → 解析失败（多选锚/单选结构判据均未命中）",
                                         lines.len()
                                     );
                                 }
@@ -9975,6 +12545,9 @@ pub async fn session_question(
         }
         _ => None,
     };
+    #[cfg(target_os = "macos")]
+    let batch_free_text_supported =
+        batch_draft_available.load(std::sync::atomic::Ordering::Relaxed);
     json_no_store(
         StatusCode::OK,
         serde_json::json!({
@@ -9999,6 +12572,15 @@ pub async fn session_question(
             // 有编号 → 全链通；多选 Other 无编号 → 第 1 段如实中止引导终端，
             // 「未验不出手」由阶段机本身把守而非旗标一刀切）
             "multiFreeText": matches!(tool_id.as_str(), "claude" | "opencode" | "kimi"),
+            // 批量自由作答取实际宿主能力，与单题 `freeText` 旗标独立。
+            "batchFreeTextSupported": batch_free_text_supported,
+            // **投递认领状态**（P1：跨设备/旧客户端/重启都能看到同一阻断）：
+            // - "inflight"/"possibly" → 前端保持锁定，只提示终端核对；
+            // - null = 空闲或已确证终态。**不是解锁凭据**：GET 只读，不结算。
+            "submissionPending": submit_pending_state,
+            // **可认领权威事实**："claimable" / "blocked" / "anchor_settled" / "unknown"。
+            // 与宿主认领契约同源；null = 无锚（只读卡）。
+            "claimability": claimability,
             // **覆盖写入/清空能力位**（2026-10-05 深夜）：这两个按钮的键序语义须逐
             // 工具实机取证才可出手——opencode 已取证（enter 探针走位 + 退格清空闭环，
             // 本机自建会话活体验证）→ false（前端不渲染覆盖写入/清空按钮——「未取证
@@ -10022,6 +12604,10 @@ pub async fn session_question(
             // **屏读快照**（2026-10-03 卡面状态权威源）：题屏 {heading,checked,freeText}
             // 或确认屏 {review:true}；null = 屏读不可用/非题屏（前端维持本地状态）
             "screen": screen_snapshot,
+            "screenProbeAvailable": probe_available.load(std::sync::atomic::Ordering::Relaxed),
+            "batchSupported": batch_supported,
+            "questionId": anchor,
+            "questionnaireAnchor": anchor,
             "questions": questions
                 .iter()
                 .map(|q| serde_json::json!({
@@ -10156,10 +12742,55 @@ use crate::services::codex_control::NATIVE_PENDING_REASON;
 pub async fn session_question_answer(
     State(st): State<Arc<RemoteState>>,
     headers: axum::http::HeaderMap,
-    Json(req): Json<SessionQuestionAnswerReq>,
+    Json(write): Json<TerminalWrite<SessionQuestionAnswerReq>>,
+) -> Response {
+    let req = write.payload;
+    // 目标工具在原有扫描中复核，避免额外缓存读取改变强制扫描的时序。
+    if let Some(response) = confirmed_host_guard(&st, &write.expected_host_id) {
+        return response;
+    }
+    let tool = write.agent_type.trim().to_lowercase();
+    if tool.is_empty() {
+        return tool_required_response();
+    }
+    if tool == "opencode" {
+        return legacy_disabled_response();
+    }
+    session_question_answer_checked(
+        st,
+        headers,
+        req,
+        crate::monitor::hook_listener::default_events_dir(),
+        Some(tool),
+    )
+    .await
+}
+
+/// 问答应答的**请求级 events 目录注入入口**（与 `session_question_submit_batch_in`
+/// 同款纪律）：首检、逐键写前闸与 Clear 判据全部消费本参数。
+///
+/// 测试用它把「生产磁盘判据」重定向到用例自己的 tempdir——**不设置任何进程级
+/// 全局状态**，并行用例之间零串扰（此前 `ScopedEventsDir` 的进程级 override 会在
+/// 并行测试间互相踩踏，且其 `cfg(test)` 代码随 helper bin 的测试编译单元编译时
+/// 暴露为 dead_code）。生产路由恒传 `default_events_dir()`。
+#[cfg(test)]
+pub(super) async fn session_question_answer_in(
+    st: Arc<RemoteState>,
+    headers: axum::http::HeaderMap,
+    req: SessionQuestionAnswerReq,
+    events_dir: std::path::PathBuf,
+) -> Response {
+    session_question_answer_checked(st, headers, req, events_dir, None).await
+}
+
+async fn session_question_answer_checked(
+    st: Arc<RemoteState>,
+    headers: axum::http::HeaderMap,
+    req: SessionQuestionAnswerReq,
+    events_dir: std::path::PathBuf,
+    admitted: Option<String>,
 ) -> Response {
     let sid = req.session_id.trim().to_string();
-
     let action = match crate::inject::question::AnswerAction::parse(req.action.trim()) {
         Some(a) => a,
         None => return bad_request(),
@@ -10214,37 +12845,31 @@ pub async fn session_question_answer(
     let Some((device_id, device_name)) = device_identity(&st, &headers) else {
         return forbidden_defense();
     };
-    let (_policy_permit, _policy_session) = match legacy_policy_permit(&st, &sid).await {
-        Ok(permit) => permit,
-        Err(response) => return response,
-    };
-    // 任务 8 旧路径防双投屏障：问答也是旧写入口（终端键序）——取同会话 read permit
-    // 持到注入与落账结束；归属复查在会话查找的**同一 spawn_blocking 临界区**内
-    // （先于任何屏读与键序构造）。
-    // 许可不可失败（M-1）：锁等待不是错误，没有需要兜底的 500 死臂。
-    let _native_permit = st.opencode_native.try_legacy_permit(&sid).await;
+    if cfg!(target_os = "macos") && action == crate::inject::question::AnswerAction::FreeText {
+        return json_no_store(
+            StatusCode::CONFLICT,
+            serde_json::json!({ "status": "held", "error": "terminal_input_required" }),
+        );
+    }
     // 会话查找 + 双通道复核 + 序列构造（一个 spawn_blocking；锁纪律同 approve）
     // 止血门拒绝臂的审计摘要要 `req.index`（Copy），而 `req` 整体被 move 进闭包——
     // 闭包前备份一份
     let answer_index = req.index;
     let probe_st = st.clone();
     let probe_sid = sid.clone();
-    let lookup = match policy::spawn_blocking(_policy_permit.clone(), move || {
-        let Some((session, hit)) = question_scan_sync(&probe_st, &probe_sid, _policy_session)
-        else {
-            return Err("no_question");
+    let lookup = match tokio::task::spawn_blocking(move || {
+        let (session, hit) = match question_scan_sync(
+            &probe_st,
+            &probe_sid,
+            FreshSessionMode::Cached,
+            admitted.as_deref(),
+        ) {
+            QuestionScanOutcome::Hit(session, hit) => (session, hit),
+            QuestionScanOutcome::NativeOnly
+            | QuestionScanOutcome::NotPresent
+            | QuestionScanOutcome::Degraded => return Err("no_question"),
         };
-        // ===== 任务 8：原生归属屏障（同临界区复查，先于一切屏读/键序）=====
-        // 已归 Native 的会话：问答键序永不交付给旧 FIFO（409 OC_ROUTE_CHANGED）。
-        // M-2：归属读失败按内部错误上行（不得当成「未归原生」放行）。
-        match native_owned(&probe_st, &probe_sid) {
-            Ok(true) => return Err(super::opencode_native::ROUTE_CHANGED_ERR),
-            Ok(false) => {}
-            Err(e) => {
-                log::error!("session-question/answer 原生归属读取失败（会话 {probe_sid}）: {e}");
-                return Err("internal");
-            }
-        }
+
         // codex APP 止血门（Task 3）：问答在场 ∧ codex APP 形态 → 零键序零屏读拒绝
         //（门在键序构造与阶段机之前）。错误码经 Err 串上行，审计 + 409 回执在
         // lookup 的拒绝分支。
@@ -10258,6 +12883,11 @@ pub async fn session_question_answer(
         // 2.1.278）的多题形态定案 → **交互放行**；其余工具维持只读（本分支是直调
         // API 的兜底防线）
         let multi_question = hit.questions.len() > 1;
+        // 迁移后的三家多题形态一律走整卷批量；旧逐题端点不携带问卷实例身份，
+        // **无条件**拒绝（与批量门是否可用解耦），永久防旁路。Codex 与单题路径保留。
+        if multi_question && matches!(tool_id, "claude" | "opencode" | "kimi") {
+            return Err("tool_readonly");
+        }
         if multi_question && !matches!(tool_id, "kimi" | "codex" | "opencode" | "claude") {
             return Err("multi_questions");
         }
@@ -10287,6 +12917,8 @@ pub async fn session_question_answer(
         // 载荷 question 全集（保存后 sheet 落点校验的基准）
         let payload_questions: Vec<String> =
             hit.questions.iter().map(|q| q.question.clone()).collect();
+        // 锁内完整有序题面比对基准（题干/多选题形态/选项顺序）。
+        let locked_questions_for_check = hit.questions.clone();
         let pages = hit.questions.len() + 1; // 题目数 + Submit 页（opencode prev 用）
         let q = hit.questions.into_iter().nth(q_idx).unwrap_or_else(|| {
             // unreachable（上面已判界内），防御性占位——序列构造会因选项越界拒绝
@@ -10378,6 +13010,8 @@ pub async fn session_question_answer(
             payload_questions,
             expected_idx,
             q_idx,
+            hit.instance,
+            locked_questions_for_check,
         ))
     })
     .await
@@ -10401,6 +13035,8 @@ pub async fn session_question_answer(
         payload_questions,
         expected_idx,
         q_idx,
+        hit_instance,
+        locked_questions_for_check,
     ) = match lookup {
         Ok(v) => v,
         Err(code) => {
@@ -10411,17 +13047,6 @@ pub async fn session_question_answer(
                 let audit_label = action.audit_label(answer_index);
                 audit_app_form_pending(&st, &device_id, &device_name, &sid, &audit_label, "answer");
                 return app_form_pending_response();
-            }
-            // 任务 8：原生归属屏障拒绝——统一 409 OC_ROUTE_CHANGED 回执（零注入零审计）
-            if code == super::opencode_native::ROUTE_CHANGED_ERR {
-                return super::opencode_native::route_changed_response();
-            }
-            // M-2：归属读失败（fail-closed）——内部错误，绝不按「未归原生」继续
-            if code == "internal" {
-                return json_no_store(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    serde_json::json!({ "error": "internal" }),
-                );
             }
             // 校验失败零注入零审计（approve guards 同口径）：
             // - no_question（409）：会话不在快照 / 审批标记隔离 / 双通道均未命中
@@ -10471,14 +13096,213 @@ pub async fn session_question_answer(
     // 让位，不投递亦不落审计（无投递发生，approve/retract/jump 忙让位同口径）
     // 闭包外回执 JSON 也要用（StageDone 的 text 字段）——闭包 move 前克隆一份
     let free_text_for_json = free_text.clone();
-    let attempt = policy::spawn_blocking(_policy_permit.clone(), move || {
+    // 【T12 Important 3】锁外扫描只给"初步实例标识"；迁移三家（claude/opencode/kimi）
+    // 在**拿到 inflight 之后、分派之前**必须 Forced 复扫同一实例、同目标、且当前
+    // 仍是真单题——否则旧动作可能写到两步之间换成的新卷（cancel 也是 Esc 写）。
+    // Codex 与稳定单题保留原路径（零新增扫描）。
+    let rescan_sid = answer_sid.clone();
+    let rescan_tool = tool_for_dispatch.clone();
+    let rescan_state = probe_st2.clone();
+    let lock_scan_needed = matches!(rescan_tool.as_str(), "claude" | "opencode" | "kimi");
+    let expected_question_for_check = expected_question.clone();
+    // 锁内比对的完整有序题面（初检扫描的题目结构克隆）。
+    let expected_questions = locked_questions_for_check.clone();
+    let attempt = tokio::task::spawn_blocking(move || {
         let _guard = crate::inject::queue::try_acquire_inflight(&answer_sid)?;
-        Some(dispatch_question_action(
+        // 锁内复扫得到的实例身份（非迁移三家时 None → 闸门不启用）。
+        let mut gate_identity: Option<(String, String, String)> = None;
+        if lock_scan_needed {
+            let (locked_session, locked_hit) = match question_scan_sync(
+                &rescan_state,
+                &rescan_sid,
+                FreshSessionMode::Forced,
+                Some(&rescan_tool),
+            ) {
+                QuestionScanOutcome::Hit(session, hit) => (session, hit),
+                // 复扫失败/不在场 → 首键前拒绝（含 cancel：不得向未知卷写 Esc）。
+                QuestionScanOutcome::NativeOnly
+                | QuestionScanOutcome::NotPresent
+                | QuestionScanOutcome::Degraded => {
+                    return Some(QuestionDispatch::AnyRefused(
+                        "question_mismatch".to_string(),
+                    ));
+                }
+            };
+            if locked_session.pid != pid
+                || locked_session.agent_type.tool_id() != rescan_tool.as_str()
+            {
+                return Some(QuestionDispatch::AnyRefused("target_changed".to_string()));
+            }
+            // 当前必须仍是**同一内容、同一实例、真单题**（迁移三家多题一律走批量）。
+            //
+            // **不得 None == None 放行**（T12 P1）：锁内必须拿到**非空实例 id**
+            // 且 `native_ok`（严格原生读取正向核验为当前待答）；初检实例 id 必须
+            // 非空且与锁内一致。缺实例/终态/读错 → 零键拒绝。
+            let locked_instance = locked_hit.instance.as_deref().unwrap_or("").trim();
+            let first_instance = hit_instance.as_deref().unwrap_or("").trim();
+            // 完整**有序**题面一致：题数 + 逐题题干 + 逐题 multi_select + 当前题
+            // 选项**按屏上顺序**的标签序列（同题改选项/改顺序/改勾选形态都必须
+            // 识别为换卷；排序后比较会漏掉顺序变更）。
+            let same_payload =
+                locked_hit.questions.len() == expected_questions.len()
+                    && locked_hit
+                        .questions
+                        .iter()
+                        .zip(expected_questions.iter())
+                        .all(|(got, want)| {
+                            // 完整有序 Question：题干 + header + 多选题形态 + 选项
+                            // （label 与 description，按屏上顺序）。
+                            got.question == want.question
+                                && got.header == want.header
+                                && got.multi_select == want.multi_select
+                                && got.options.len() == want.options.len()
+                                && got.options.iter().zip(want.options.iter()).all(|(a, b)| {
+                                    a.label == b.label && a.description == b.description
+                                })
+                        });
+            // **所有迁移三家**都要求：实例 id 非空、前后一致、且当前话语义正向
+            // 证明仍待答——绝不 None == None 放行（终态/读错/纯文本结束必须零键）。
+            // - opencode/kimi（wire 消息尾）：`native_ok` = 严格原生读取正向核验；
+            // - claude（question_wait_marks）：除 mark 行外还要求**当前代际证明**
+            //   （generation_proof_matches 命中同一 tool/session/mark/instance）——
+            //   仅有陈旧 mark 行、终态后未清的场景不得放行。
+            let strict_wire = matches!(rescan_tool.as_str(), "opencode" | "kimi");
+            let current_pending_proof = if strict_wire {
+                locked_hit.native_ok
+            } else {
+                crate::monitor::hooks::generation_proof_matches(
+                    rescan_tool.as_str(),
+                    &rescan_sid,
+                    locked_hit.source,
+                    locked_instance,
+                )
+            };
+            let instance_ok = !locked_instance.is_empty()
+                && !first_instance.is_empty()
+                && locked_instance == first_instance
+                && current_pending_proof;
+            // **旧单题路径不得绕过批量投递账本**（P1）：同一 (session, anchor) 若
+            // 存在阻断态认领（inflight/possibly），旧 /answer 一律零键——否则
+            // 批量部分写留下的 possibly 可被旧客户端重放。只读查询，无锁反序。
+            // 本次投递的实例身份（供最终闸门身份匹配；取自本次锁内复扫）。
+            gate_identity = Some((
+                rescan_tool.clone(),
+                locked_hit.source.to_string(),
+                locked_hit.instance.clone().unwrap_or_default(),
+            ));
+            // **会话级**账本闸（P1）：旧 /answer 无锚点语义，任一锚上的
+            // inflight/possibly 都必须阻止——按会话查，换锚也不得绕开。
+            let attempt_gate = worker_attempt_session_block(&rescan_state, &rescan_sid);
+            match attempt_gate {
+                Ok(false) => {}
+                Ok(true) => {
+                    return Some(QuestionDispatch::AnyRefused(
+                        "submission_pending".to_string(),
+                    ));
+                }
+                Err(_) => {
+                    // 账本读不明 → 保守拒绝（不放行）。
+                    return Some(QuestionDispatch::AnyRefused(
+                        "clear_gate_unavailable".to_string(),
+                    ));
+                }
+            }
+            // **首键前待处理 Clear 检查**（与批量发送同一判据）：spool/内存证据
+            // 存在即零键（含 cancel 的 Esc）。只读目录，不取 DB，不破坏锁序。
+            // 目录来自请求级注入参数（生产 = default_events_dir；测试 = 用例 tempdir）。
+            if crate::monitor::hooks::has_pending_clear_for(&events_dir, &rescan_sid) {
+                return Some(QuestionDispatch::AnyRefused("clear_pending".to_string()));
+            }
+            if !instance_ok || !same_payload || locked_hit.questions.len() != 1 {
+                return Some(QuestionDispatch::AnyRefused(
+                    "question_mismatch".to_string(),
+                ));
+            }
+            // 当前题在锁内是否仍是我们构造序列时的那一题（题干相同）。
+            if locked_hit.questions[q_idx_for_dispatch].question != expected_question_for_check {
+                return Some(QuestionDispatch::AnyRefused(
+                    "question_mismatch".to_string(),
+                ));
+            }
+        }
+        // **代际守卫持续到写入**（仅迁移三家）：必须**完整身份匹配**
+        // (tool, session, source, instance)——只 writable 会让旧实例的证明锁住
+        // 新实例；持有到 dispatch 返回，扫描线程期间无法切换闸门。
+        let gate_guard = if let Some((tool_id, source_id, instance_id)) = gate_identity.as_ref() {
+            match crate::monitor::hooks::clear_gate_read(&answer_sid) {
+                Some(guard)
+                    if guard.writable()
+                        && guard.proof().is_some_and(|p| {
+                            p.tool == *tool_id
+                                && p.session_id == answer_sid
+                                && p.source == *source_id
+                                && p.instance_id == *instance_id
+                        }) =>
+                {
+                    Some(guard)
+                }
+                Some(guard) if !guard.writable() => {
+                    return Some(QuestionDispatch::AnyRefused("clear_pending".to_string()));
+                }
+                Some(_) => {
+                    return Some(QuestionDispatch::AnyRefused("anchor_mismatch".to_string()));
+                }
+                None => {
+                    return Some(QuestionDispatch::AnyRefused(
+                        "clear_gate_unavailable".to_string(),
+                    ));
+                }
+            }
+        } else {
+            None
+        };
+        // **写前原生实例/目标复核**（P1，wire 工具）：闸门证明可能缓存于等待
+        // 平台锁之前；此刻终端可能已进入另一实例。写入前重读一次严格原生证据，
+        // 与本次投递实例不一致即零键。
+        if matches!(tool_for_dispatch.as_str(), "opencode" | "kimi") {
+            let native_now = crate::remote::content::native_pending_question_evidence(
+                &tool_for_dispatch,
+                &answer_sid,
+                QUESTION_SCAN_TAIL_LIMIT,
+            );
+            let expected_instance = gate_identity
+                .as_ref()
+                .map(|(_, _, instance)| instance.as_str())
+                .unwrap_or("");
+            if !expected_instance.is_empty() && native_now.as_deref() != Some(expected_instance) {
+                return Some(QuestionDispatch::AnyRefused("anchor_mismatch".to_string()));
+            }
+        }
+        // 逐键写前闸：代为注入器，使代际/Clear 守卫覆盖到每一条真实写入。
+        // 目录同源 = 请求级注入参数（首检与写边界读同一份，判别面不分裂）。
+        let gated = ClearGatedInjector {
+            inner: injector.as_ref(),
+            events_dir: events_dir.clone(),
+            session_id: answer_sid.clone(),
+            native_identity: gate_identity.clone(),
+        };
+        // **macOS 绑定作用域**（P1）：ScreenReadTarget 的 pin 状态只存在于
+        // ScopedScreenTarget 内；若只调 current(pid) 而不先 begin，pin 恒为
+        // None → 所有发键被 INJECT_TARGET_DRIFT 拒绝。这里在**同一线程、发键
+        // 之前**开作用域，当前频道流上的 read/send 全部共用这一绑定；焦点后
+        // 由底层复核目标（不在此处重复）。
+        #[cfg(target_os = "macos")]
+        let _answer_target_scope = injector
+            .requires_bound_target()
+            .then(crate::inject::macos_console::ScopedScreenTarget::begin);
+        #[cfg(target_os = "macos")]
+        if injector.requires_bound_target() {
+            let _ = (probe_st2.screen_probe)(&answer_sid, pid);
+            if crate::inject::macos_console::ScreenReadTarget::current(pid).is_none() {
+                return Some(QuestionDispatch::AnyRefused("target_changed".to_string()));
+            }
+        }
+        let dispatched = dispatch_question_action(
             &probe_st2,
             &tool_for_dispatch,
             pid,
             &spec,
-            injector.as_ref(),
+            &gated,
             &sequence,
             free_text.as_deref(),
             &stage_plan,
@@ -10486,7 +13310,9 @@ pub async fn session_question_answer(
             expected_idx_for_dispatch,
             payload_questions_for_dispatch,
             q_idx_for_dispatch,
-        ))
+        );
+        drop(gate_guard);
+        Some(dispatched)
     })
     .await;
     let outcome = match attempt {
@@ -10810,6 +13636,13 @@ pub async fn session_question_answer(
             StatusCode::OK,
             serde_json::json!({ "status": "failed", "error": error }),
         ),
+        QuestionDispatch::AnyRefused(code) => {
+            // 锁内复扫在**首键之前**拒绝：零写、零审计（无投递），409 明确原因。
+            json_no_store(
+                StatusCode::CONFLICT,
+                serde_json::json!({ "status": "failed", "error": code }),
+            )
+        }
     }
 }
 
@@ -11086,6 +13919,83 @@ enum QuestionDispatch {
     Failed(String),
     /// 内部任务异常（spawn_blocking panic 等）
     Internal(String),
+    /// 【T12】锁内复扫拒绝：首键前发现问卷实例/题数/目标已变。回 409 + 原因码，
+    /// 不落「answered」审计（无投递发生）。
+    AnyRefused(String),
+}
+
+#[cfg(any(test, target_os = "macos"))]
+pub(crate) fn macos_claude_approval_dismissed(lines: &[String]) -> bool {
+    let visible: Vec<_> = lines[lines.len().saturating_sub(6)..]
+        .iter()
+        .map(|line| line.trim())
+        .filter(|line| !line.is_empty())
+        .collect();
+    let divider = |text: &str| {
+        text.chars().filter(|c| *c == '─').count() >= 4
+            && text.chars().all(|c| matches!(c, '─' | ' '))
+    };
+    let has_composer = match visible.as_slice() {
+        [.., top, prompt, bottom, _footer] if divider(bottom) => {
+            divider(top) && matches!(*prompt, "❯" | ">")
+        }
+        [.., top, prompt, _footer] => divider(top) && matches!(*prompt, "❯" | ">"),
+        _ => false,
+    };
+    has_composer
+        && crate::inject::confirm::turn_stopped_in_lines(lines)
+        && !lines.iter().any(|line| {
+            line.to_ascii_lowercase()
+                .contains("press up to edit queued messages")
+        })
+        && crate::inject::mode::parse_mode_from_screen("claude", lines).is_some()
+        && !macos_has_active_approval(lines)
+        && !crate::inject::mode::screen_has_active_question("claude", lines)
+}
+
+#[cfg(any(test, target_os = "macos"))]
+fn verify_macos_approval_after_write(
+    mut read: impl FnMut() -> Option<Vec<String>>,
+    mut settle: impl FnMut(),
+    rounds: u32,
+) -> Result<(), String> {
+    for _ in 0..rounds.max(1) {
+        settle();
+        match read() {
+            None => return Err("INJECT_MANUAL_CHECK: 审批屏读不可用，请人工核对终端".into()),
+            Some(lines) if lines.iter().all(|line| line.trim().is_empty()) => {
+                return Err("INJECT_MANUAL_CHECK: 审批屏读为空，请人工核对终端".into())
+            }
+            Some(lines) => {
+                if macos_claude_approval_dismissed(&lines) {
+                    return Ok(());
+                }
+                let has_marker = lines.iter().any(|line| {
+                    macos_approval_title(line)
+                        || macos_approval_confirmation(line)
+                        || crate::inject::dialog::parse_option_line(line)
+                            .is_some_and(|(_, _, selected)| selected)
+                });
+                let prompt = lines.iter().rposition(|line| macos_input_prompt(line));
+                let settled_input = prompt.is_some_and(|i| {
+                    lines.len().saturating_sub(i) <= 6
+                        && lines[i + 1..].iter().all(|line| {
+                            let text = line.trim().to_lowercase();
+                            text.is_empty()
+                                || text.starts_with("context:")
+                                || text.starts_with("? for shortcuts")
+                                || text.starts_with("ctrl+")
+                                || text.chars().all(|c| matches!(c, '─' | '╌' | ' '))
+                        })
+                });
+                if !has_marker && (settled_input || macos_kimi_empty_composer(&lines)) {
+                    return Ok(());
+                }
+                // 残帧与不识别的非空屏都不是离框证据；不得回退发键。
+            }
+        }
+    }
+    Err("INJECT_MANUAL_CHECK: 审批对话框仍在，请人工核对终端".into())
 }
 
 /// E2① 数字直选「**屏读验证 + 导航回退**」的结论（审计/断言用）。
@@ -11342,6 +14252,155 @@ fn free_text_terminal<'a>(
                 crate::inject::families::SUBMIT_DELAY_MS,
             ))
         },
+    }
+}
+
+/// **逐键写前闸**（P1：代际守卫必须覆盖到真实写入边界，而非锁外一次检查）。
+///
+/// 包住 dispatch 阶段的 `Injector`：**每次**按键/文本写入调用之前复查该会话是否
+/// 仍有待处理 Clear（spool 目录 + 进程内待确认证据，纯文件/内存读，**不取会话锁、
+/// 不取 DB**，因此不会与既有锁序构成反序）。命中即返回零写错误，由既有
+/// `batch_send_reason` 归为 clear_pending。
+struct ClearGatedInjector<'a> {
+    inner: &'a dyn crate::inject::engine::Injector,
+    events_dir: std::path::PathBuf,
+    session_id: String,
+    /// wire 工具的 (tool, source, instance)：写前在平台锁内重读原生证据对位。
+    native_identity: Option<(String, String, String)>,
+}
+
+impl ClearGatedInjector<'_> {
+    fn gate(&self) -> Result<(), String> {
+        if crate::monitor::hooks::has_pending_clear_for(&self.events_dir, &self.session_id) {
+            return Err("clear_pending".into());
+        }
+        // **写前原生实例复核**（P1）：闸门证明可能缓存于等平台锁之前；写入前
+        // （平台锁内 checked 回调里）重读严格原生证据，与本次投递实例不一致即零键。
+        // 只读原生文件/sqlite，不取 DB 或会话锁 → 不反转锁序。
+        if let Some((tool_id, _source, instance_id)) = self.native_identity.as_ref() {
+            if !instance_id.is_empty()
+                && matches!(tool_id.as_str(), "opencode" | "kimi")
+                && crate::remote::content::native_pending_question_evidence(
+                    tool_id,
+                    &self.session_id,
+                    QUESTION_SCAN_TAIL_LIMIT,
+                )
+                .as_deref()
+                    != Some(instance_id.as_str())
+            {
+                // **结构化零写**（P1）：写前原生实例漂移发生在任何写入之前，
+                // 必须让批量账本回落 DefinitelyUnsent（可安全重读重试），
+                // 不能报裸 anchor_mismatch 被误算 possibly 而永久阻断会话。
+                return Err(
+                    "INJECT_SCREEN_ABORT: 写前原生实例已变化（anchor_mismatch）——未发任何键".into(),
+                );
+            }
+        }
+        if crate::monitor::hooks::has_pending_clear_for(&self.events_dir, &self.session_id) {
+            return Err("clear_pending".into());
+        }
+        Ok(())
+    }
+}
+
+impl crate::inject::engine::Injector for ClearGatedInjector<'_> {
+    fn name(&self) -> &'static str {
+        self.inner.name()
+    }
+    fn locate_and_inject(&self, pid: u32, text: &str) -> Result<(), String> {
+        self.gate()?;
+        self.inner.locate_and_inject(pid, text)
+    }
+    fn locate_and_send_key_inner(&self, pid: u32, key: &str) -> Result<(), String> {
+        self.gate()?;
+        self.inner.locate_and_send_key_inner(pid, key)
+    }
+    fn supports_draft_injection(&self) -> bool {
+        self.inner.supports_draft_injection()
+    }
+    #[cfg(target_os = "macos")]
+    fn requires_bound_target(&self) -> bool {
+        self.inner.requires_bound_target()
+    }
+    fn locate_and_send_key_spec(
+        &self,
+        pid: u32,
+        key: &str,
+        spec: &crate::inject::families::FamilySpec,
+    ) -> Result<(), String> {
+        // 快速失败（锁外），随后把同一闸门作为 **pre_write** 下传：Windows 实现
+        // 会在控制台锁 + attach 之后、实际写入之前再执行一次，消除「排队等锁期间
+        // Clear 已发布」的窗口。其余平台退化为锁外闸门（已有行为）。
+        self.gate()?;
+        // **必须带截止**（P1）：macOS 的 checked 发键只有在有截止时才把闸门放进
+        // GUI 锁内；无截止会保守拒绝（会把 Codex 单题/取消整体打死）。
+        let deadline = std::time::Instant::now()
+            + std::time::Duration::from_millis(
+                crate::inject::families::inject_budget_ms(spec, key.chars().count()) + 5_000,
+            );
+        self.inner.locate_and_send_key_spec_deadline_checked(
+            pid,
+            key,
+            spec,
+            Some(deadline),
+            &|| self.gate(),
+        )
+    }
+    fn locate_and_send_key_spec_deadline(
+        &self,
+        pid: u32,
+        key: &str,
+        spec: &crate::inject::families::FamilySpec,
+        deadline: Option<std::time::Instant>,
+    ) -> Result<(), String> {
+        self.gate()?;
+        self.inner
+            .locate_and_send_key_spec_deadline(pid, key, spec, deadline)
+    }
+    fn locate_and_inject_spec(
+        &self,
+        pid: u32,
+        text: &str,
+        spec: &crate::inject::families::FamilySpec,
+    ) -> Result<(), String> {
+        // 文本（含隐式提交回车）同样下传写前闸；平台无 checked 能力 → 保守拒绝
+        // （不得静默降级为无闸写入）。
+        self.gate()?;
+        self.inner
+            .locate_and_inject_spec_checked(pid, text, spec, &|| self.gate())
+    }
+    fn locate_and_inject_draft_spec(
+        &self,
+        pid: u32,
+        text: &str,
+        spec: &crate::inject::families::FamilySpec,
+    ) -> Result<(), String> {
+        self.gate()?;
+        self.inner.locate_and_inject_draft_spec(pid, text, spec)
+    }
+    fn locate_and_inject_draft_spec_deadline(
+        &self,
+        pid: u32,
+        text: &str,
+        spec: &crate::inject::families::FamilySpec,
+        deadline: Option<std::time::Instant>,
+    ) -> Result<(), String> {
+        // macOS 无「无回车草稿」通道（draft 注入恒报错），因此本闸门在 macOS
+        // 不会被用于实际写入；Windows 走 checked 覆写（控制台锁内 pre_write）。
+        self.gate()?;
+        self.inner
+            .locate_and_inject_draft_spec_deadline_checked(pid, text, spec, deadline, &|| {
+                self.gate()
+            })
+    }
+    fn locate_and_send_backspaces_spec(
+        &self,
+        pid: u32,
+        count: usize,
+        spec: &crate::inject::families::FamilySpec,
+    ) -> Result<(), String> {
+        self.gate()?;
+        self.inner.locate_and_send_backspaces_spec(pid, count, spec)
     }
 }
 
@@ -12594,24 +15653,37 @@ where
     }
 }
 
-/// **屏面摘要**（回执 `error` 字段用；证据自带失败——闸门 2）：取最后若干非空行
-/// 拼接截断，让用户在手机上直接看到「兔维斯 眼里的屏」，无需来回截图。
-fn screen_digest(lines: &[String]) -> String {
-    let tail: Vec<&str> = lines
-        .iter()
-        .map(|l| l.trim())
-        .filter(|l| !l.is_empty())
-        .rev()
-        .take(6)
-        .collect::<Vec<_>>()
-        .into_iter()
-        .rev()
-        .collect();
-    let mut s = tail.join(" ⏎ ");
-    if s.chars().count() > 240 {
-        s = s.chars().take(240).collect::<String>() + "…";
+/// **屏面指纹**（日志/回执共用，无原文）：返回 `(非空行数, sha256 前 16 hex)`。
+/// 屏幕原文（尤其 macOS 屏读经 `contents of` 拿到的是整个终端标签页的可见文本，
+/// 可能含用户命令与输出）**不得**进入日志或配对端回执；只允许行数/长度/哈希这类
+/// 不可逆摘要。哈希对 `trim_end` 后的逐行内容加换行做 SHA-256，稳定可对比。
+fn screen_fingerprint(lines: &[String]) -> (usize, String) {
+    let mut hasher = Sha256::new();
+    let mut non_empty = 0usize;
+    for line in lines {
+        let trimmed = line.trim_end();
+        if !trimmed.trim().is_empty() {
+            non_empty += 1;
+        }
+        hasher.update(trimmed.as_bytes());
+        hasher.update(b"\n");
     }
-    s
+    let hash: String = hasher
+        .finalize()
+        .iter()
+        .take(8)
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    (non_empty, hash)
+}
+
+/// **屏面摘要**（回执 `error` 字段用；证据自带失败——闸门 2）：只报**行数 +
+/// 内容哈希**，绝不携带屏幕原文——回执会经配对端（手机）展示，原文只允许留在
+/// 本机终端。结构化屏面快照（成功回执的 `screen` 字段，挂载/交互后纠偏契约）
+/// 是另一条契约，不受本函数影响。
+fn screen_digest(lines: &[String]) -> String {
+    let (non_empty, hash) = screen_fingerprint(lines);
+    format!("rows={} nonEmpty={non_empty} sha256={hash}", lines.len())
 }
 
 /// **Review 屏轮询**：窗内等到**该屏形态可行动**（`inject::question::probe_review_screen`
@@ -12677,6 +15749,31 @@ where
 // 零真开窗。T3 信任归一：spawn 前 cwd 经 home_source 缝做 ~/.claude.json 只读
 // 归一（命中已信任条款复用其精确 casing；测试注入 tempdir/None 零接触真实主目录）。
 
+/// 已核对目标主机门：生产 host_info 恒有稳定 hostId；旧测试/旧宿主无 ID 时保留兼容。
+/// 一旦实际宿主提供 ID，缺失或不匹配的确认目标都在任何副作用前 fail-closed。
+pub(crate) fn confirmed_host_guard(st: &Arc<RemoteState>, expected: &str) -> Option<Response> {
+    let payload = (st.host_source)();
+    let actual = payload
+        .get("host")
+        .and_then(|host| host.get("hostId"))
+        .and_then(|value| value.as_str())
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_string);
+    // 双方都必须有已核对身份：旧客户端缺失、宿主持久化失败或换绑全部 fail-closed。
+    if !expected.trim().is_empty() && actual.as_deref() == Some(expected.trim()) {
+        return None;
+    }
+    Some(json_no_store(
+        StatusCode::CONFLICT,
+        serde_json::json!({
+            "error": "host_changed",
+            "reasonCode": "host_changed",
+            "expectedHostId": expected.trim(),
+        }),
+    ))
+}
+
 /// POST /m/api/v1/session-open 请求体（camelCase；缺参不触发 axum 提取器 422，
 /// 由 handler 统一按契约给 400 bad_request）。F4：`abandon` = 显式放弃在途的
 /// 待确认恢复（pending 核销路径之二——观察确认或用户显式放弃才流转）。
@@ -12685,6 +15782,8 @@ where
 pub struct SessionOpenReq {
     #[serde(default)]
     pub session_id: String,
+    #[serde(default)]
+    pub expected_host_id: String,
     #[serde(default)]
     pub agent_type: Option<String>,
     #[serde(default)]
@@ -12817,7 +15916,28 @@ pub async fn session_open(
     let Some((device_id, device_name)) = device_identity(&st, &headers) else {
         return forbidden_defense();
     };
+
+    if let Some(response) = confirmed_host_guard(&st, &req.expected_host_id) {
+        return response;
+    }
+    if req
+        .agent_type
+        .as_deref()
+        .is_none_or(|s| s.trim().is_empty())
+    {
+        return tool_required_response();
+    }
+    if req
+        .agent_type
+        .as_deref()
+        .is_some_and(|tool| crate::inject::resume::resume_command(tool, &sid).is_none())
+    {
+        return bad_request_reason("form_not_supported");
+    }
     let restore_attempt = req.restore_attempt_id;
+    if (restore_attempt.is_some() || req.abandon) && req.agent_type.as_deref() != Some("opencode") {
+        return tool_mismatch_response();
+    }
     if restore_attempt.as_ref().is_some_and(|id| {
         id.len() != 32
             || !id
@@ -12886,7 +16006,8 @@ pub async fn session_open(
                     .as_deref()
                     .is_none_or(|requested| requested == tool)
             };
-            let mut live: Vec<_> = (probe_st.fresh_session_source)()
+            let mut live: Vec<_> = probe_st
+                .fresh_session_source()
                 .sessions
                 .into_iter()
                 .filter(|s| s.id == probe_sid && matches_tool(s.agent_type.tool_id()))
@@ -12916,6 +16037,9 @@ pub async fn session_open(
                     let Some(row) = archived.pop() else {
                         return Err("no_session".to_string());
                     };
+                    if row.form != Some(crate::session::ProcessForm::Cli) {
+                        return Err("form_not_supported".into());
+                    }
                     let Some(agent_type) =
                         crate::database::agent_type_from_tool_id(&row.agent_type)
                     else {
@@ -12943,11 +16067,16 @@ pub async fn session_open(
                         jump_supported: false,
                         unread: false,
                         unread_turned_green_at_ms: None,
+                        turn_termination: Default::default(),
                         dsh_instance_id: None,
                         dsh_subagent: None,
                     }
                 }
             };
+
+            if matches!(session.form, crate::session::ProcessForm::App) {
+                return Err("form_not_supported".into());
+            }
             let tool = session.agent_type.tool_id().to_string();
             if session.agent_type == crate::session::AgentType::OpenCode {
                 match probe_st.store.with(|conn| {
@@ -13140,6 +16269,7 @@ pub async fn session_open(
         Err(code) => {
             // 目标歧义及 OpenCode 创建账本拒绝均不出手、不写审计。
             let status = match code.as_str() {
+                "form_not_supported" => StatusCode::BAD_REQUEST,
                 "ambiguous_session" | "OC_RESTORE_PENDING" | "OC_STORE_FAILED" => {
                     StatusCode::CONFLICT
                 }
@@ -13372,28 +16502,96 @@ struct ModeScanHit {
     session: crate::session::Session,
 }
 
+/// 终端配置端点（GET /session-mode、POST /session-mode/switch）目标定位失败码。
+///
+/// **C08 / T01**：新客户端在请求里冻结 `(hostId, agentType, sessionId, pid)`；
+/// 身份一旦出现就必须按它定位目标——同 id 不同工具、同地址换主机、同 SID 但已是
+/// 另一个进程实例，全部拒绝且零写；旧客户端（不带任何身份键）保持既有按 id 查找
+/// 的兼容口径（迁移边界，见 [`select_mode_session`]）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ModeTargetError {
+    /// 快照里没有该会话（或同 (id, tool) 出现双行，无法证明唯一）。
+    NoSession,
+    /// 该 id 存在但属于别的工具。
+    ToolMismatch,
+    /// 请求带了身份但没有工具字段（无法核验）。
+    ToolRequired,
+    /// 实例证据（pid）与当前目标不一致：原进程已被替换。
+    TargetChanged,
+}
+
+impl ModeTargetError {
+    /// 上行错误码（与响应 `error` 字段逐字一致）。
+    pub(crate) fn code(self) -> &'static str {
+        match self {
+            ModeTargetError::NoSession => "no_session",
+            ModeTargetError::ToolMismatch => "tool_mismatch",
+            ModeTargetError::ToolRequired => "tool_required",
+            ModeTargetError::TargetChanged => "target_changed",
+        }
+    }
+}
+
+/// 按冻结身份选取终端配置的目标会话（C08 / T01 共用）。
+///
+/// - `tools` 非空：必须 `(session_id, agent_type)` 唯一命中（跨工具同 id 不撞第一个）；
+/// - `expected_pid` 给出：来源已有的实例证据必须与当前扫描到的 pid 相同；
+/// - `tools` 为空 = 旧客户端兼容路径：维持既有「按 id 取第一个」。
+pub(crate) fn select_mode_session(
+    sessions: impl IntoIterator<Item = crate::session::Session>,
+    session_id: &str,
+    tools: &[String],
+    expected_pid: Option<u32>,
+) -> Result<crate::session::Session, ModeTargetError> {
+    let session = if tools.is_empty() {
+        sessions
+            .into_iter()
+            .find(|s| s.id == session_id)
+            .ok_or(ModeTargetError::NoSession)?
+    } else {
+        match find_session_by_tool_sync(sessions, session_id, tools) {
+            ToolScopedSession::Found(session) => *session,
+            ToolScopedSession::ToolMismatch => return Err(ModeTargetError::ToolMismatch),
+            ToolScopedSession::ToolMissing => return Err(ModeTargetError::ToolRequired),
+            ToolScopedSession::Missing => return Err(ModeTargetError::NoSession),
+        }
+    };
+    if let Some(pid) = expected_pid {
+        // 0 = 无实例证据，不得被当成「与 pid=0 的会话相同」而放行。
+        if pid == 0 || session.pid != pid {
+            return Err(ModeTargetError::TargetChanged);
+        }
+    }
+    Ok(session)
+}
+
 /// 模式扫描（同步，spawn_blocking 内调用）：会话查找 → 结构表 → 屏读（一次）解析
 /// 当前模式档。非 Windows / 屏读失败 / 形态认不出 → current=None（降级）。
 ///
 /// **屏读只做一次**（阻塞 FFI 的代价不可重复付）：四家的**模式组**共用这一份行集；
 /// 权限组（codex 回执行 / kimi 底栏）不走这份快照——GET 组装处经
 /// [`read_axis_from_screen`] 单独读（权限组 current 见 `session_mode` 组载荷段）。
+///
+/// `tools`/`expected_pid` = 冻结目标身份；空/None 为旧客户端兼容路径。
 fn mode_scan_sync(
     st: &Arc<RemoteState>,
     session_id: &str,
-    _session: Option<crate::session::Session>,
-) -> Option<ModeScanHit> {
+    tools: &[String],
+    expected_pid: Option<u32>,
+) -> Result<ModeScanHit, ModeTargetError> {
     // 动作路径（模式/审批控制前定位会话）：取新鲜快照
-    let session = (st.fresh_session_source)()
-        .sessions
-        .into_iter()
-        .find(|s| s.id == session_id)?;
+    let session = select_mode_session(
+        st.fresh_session_source().sessions,
+        session_id,
+        tools,
+        expected_pid,
+    )?;
     let tool = session.agent_type.tool_id().to_string();
     let structure = crate::inject::mode::mode_structure(&tool);
     let kind = crate::inject::mode::switch_kind(&tool);
     let readback = crate::inject::mode::mode_readback_supported(&tool);
     let current = read_mode_from_screen(st, &session, &tool, readback);
-    Some(ModeScanHit {
+    Ok(ModeScanHit {
         tool,
         current,
         readback,
@@ -13579,15 +16777,43 @@ pub async fn session_mode(
     else {
         return bad_request();
     };
+    // **C08 / T01**：终端配置读取也按冻结身份定位目标——会话 id 只在工具内唯一，
+    // 同地址还能换主机。三个身份键任一出现即视为新客户端并 fail-closed 校验；
+    // 一个都不带 = 旧客户端/旧夹具，保持既有兼容口径（迁移边界）。
+    let identity_requested = params.contains_key("expected_host_id")
+        || params.contains_key("agent_type")
+        || params.contains_key("expected_pid");
+    let mut tools: Vec<String> = Vec::new();
+    let mut expected_pid: Option<u32> = None;
+    if identity_requested {
+        let expected_host = params
+            .get("expected_host_id")
+            .map(String::as_str)
+            .unwrap_or("");
+        if let Some(response) = confirmed_host_guard(&st, expected_host) {
+            return response;
+        }
+        tools = normalize_tool_param(params.get("agent_type"));
+        if tools.is_empty() {
+            return tool_required_response();
+        }
+        // 身份键出现 → 实例证据必填且 >0（null/空/缺键都不能证明原进程）。
+        expected_pid = match params.get("expected_pid").map(|raw| raw.trim()) {
+            Some(raw) => match raw.parse::<u32>() {
+                Ok(pid) if pid > 0 => Some(pid),
+                _ => return target_changed_response(),
+            },
+            None => return target_changed_response(),
+        };
+    }
     let (_policy_permit, _policy_session) = match legacy_policy_permit(&st, &sid).await {
         Ok(permit) => permit,
         Err(response) => return response,
     };
-
     let scan_sid = sid.clone();
     let probe_st = st.clone();
-    let scan = match policy::spawn_blocking(_policy_permit.clone(), move || {
-        mode_scan_sync(&probe_st, &scan_sid, _policy_session)
+    let scan = match tokio::task::spawn_blocking(move || {
+        mode_scan_sync(&probe_st, &scan_sid, &tools, expected_pid)
     })
     .await
     {
@@ -13600,11 +16826,17 @@ pub async fn session_mode(
             );
         }
     };
-    let Some(hit) = scan else {
-        return json_no_store(
-            StatusCode::NOT_FOUND,
-            serde_json::json!({ "error": "no_session" }),
-        );
+    let hit = match scan {
+        Ok(hit) => hit,
+        Err(ModeTargetError::NoSession) => {
+            return json_no_store(
+                StatusCode::NOT_FOUND,
+                serde_json::json!({ "error": "no_session" }),
+            );
+        }
+        Err(ModeTargetError::ToolMismatch) => return tool_mismatch_response(),
+        Err(ModeTargetError::ToolRequired) => return tool_required_response(),
+        Err(ModeTargetError::TargetChanged) => return target_changed_response(),
     };
     let kind = match hit.kind {
         crate::inject::mode::ModeSwitchKind::ShiftTabCycle => "shiftTab",
@@ -13617,6 +16849,34 @@ pub async fn session_mode(
     // 屏读 None（滚出/形态漂移/无锚）回落「上次切换」记忆，屏读与记忆都无 = null
     let hit_session = hit.session.clone();
     let hit_tool = hit.tool.clone();
+    #[cfg(target_os = "macos")]
+    let (write_supported, text_supported) = {
+        let probe = st.clone();
+        let session = hit_session.clone();
+        let tool = hit_tool.clone();
+        tokio::task::spawn_blocking(move || {
+            let _target_scope = crate::inject::macos_console::ScopedScreenTarget::begin();
+            let safe = !codex_app_form(&session)
+                && (probe.screen_probe)(&session.id, session.pid)
+                    .is_some_and(|lines| macos_mode_screen_safe(&tool, &lines));
+            let target = crate::inject::macos_console::ScreenReadTarget::current(session.pid);
+            let evidence_available = target.is_some() || !probe.injector.requires_bound_target();
+            let text_supported = target.is_none_or(|target| {
+                !matches!(
+                    target.host,
+                    crate::inject::macos_console::MacTerminalHost::TerminalApp { .. }
+                )
+            });
+            (
+                safe && evidence_available,
+                text_supported && evidence_available,
+            )
+        })
+        .await
+        .unwrap_or((false, false))
+    };
+    #[cfg(not(target_os = "macos"))]
+    let (write_supported, text_supported) = (true, true);
     let groups: Vec<serde_json::Value> = hit
         .structure
         .groups()
@@ -13656,12 +16916,22 @@ pub async fn session_mode(
                 // 终审 P1-2：current 的来源——"screen"= 屏读 / "memory"= 上次切换
                 // 记忆回落 / "null"= 未知（前端据此决定是否标注「（上次切换）」）
                 "currentSource": current_source,
-                "tiers": g.tiers.iter().map(|t| serde_json::json!({
-                    "mode": t.mode.wire(),
-                    "label": t.label,
-                    "selectable": t.selectable,
-                    "reason": t.reason,
-                })).collect::<Vec<_>>(),
+                "tiers": g.tiers.iter().map(|t| {
+                    let plan = crate::inject::mode::mode_switch_plan(&hit_tool, g.id, t.mode);
+                    let terminal_only = !text_supported && matches!(&plan, Ok(crate::inject::mode::ModeSwitchPlan::Text(_) | crate::inject::mode::ModeSwitchPlan::Menu { .. }));
+                    serde_json::json!({
+                        "mode": t.mode.wire(),
+                        "label": t.label,
+                        "selectable": t.selectable && write_supported && !terminal_only && !(cfg!(target_os = "macos") && !matches!(hit_tool.as_str(), "kimi" | "codex") && matches!(plan, Ok(crate::inject::mode::ModeSwitchPlan::Menu { .. }))),
+                        "reason": if terminal_only {
+                            Some("terminal_input_required")
+                        } else if !write_supported {
+                            Some("screen_unavailable")
+                        } else {
+                            t.reason
+                        },
+                    })
+                }).collect::<Vec<_>>(),
                 // 裁7：退役旧档**如实展示**（前端不渲染为可点按钮）
                 "legacy": g.legacy.iter().map(|l| serde_json::json!({
                     "label": l.label,
@@ -13684,7 +16954,7 @@ pub async fn session_mode(
         let ms = st.clone();
         let p_sid = sid.clone();
         let p_tool = hit.tool.clone();
-        policy::spawn_blocking(_policy_permit.clone(), move || {
+        tokio::task::spawn_blocking(move || {
             (ms.message_source)(&p_tool, &p_sid, QUESTION_SCAN_TAIL_LIMIT)
                 .map(|p| pending_question_tail_index(&p.messages).is_some())
                 .unwrap_or(false)
@@ -13702,6 +16972,7 @@ pub async fn session_mode(
             "currentLabel": top_current.map(|m| m.label()),
             "readback": mode_group.map(|g| g.readback).unwrap_or(hit.readback),
             "switchKind": kind,
+            "writeSupported": write_supported,
             "questionPending": question_pending,
             // 丁T4 增量：结构 + 两组（旧前端忽略未知字段，零破坏）
             "structure": hit.structure.wire(),
@@ -13714,6 +16985,24 @@ pub async fn session_mode(
 /// 「终端有待决对话框，请先处理」）。前端 ModeBar 直显 `reason`（与 no_mechanism
 /// 的 `error` 码分诊并列——码供程序分支，文案供用户阅读）。
 const DIALOG_BLOCKS_CONTROL_REASON: &str = "终端有待决对话框，请先处理";
+
+/// **C08 / T01**：真正的三态反序列化——`Option<Option<T>>` 的 serde 派生会把
+/// JSON `null` 折叠成外层 `None`（与缺键相同），必须自定义：
+/// - 缺键 → `#[serde(default)]` 给出外层 `None`（旧客户端兼容）；
+/// - `null` → 本函数收到 `Option<T>=None`，包成 `Some(None)`（键在场但无值）；
+/// - 有效值 → `Some(Some(value))`。
+fn deserialize_present_option<'de, D, T>(deserializer: D) -> Result<Option<Option<T>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: serde::Deserialize<'de>,
+{
+    <Option<T> as serde::Deserialize>::deserialize(deserializer).map(Some)
+}
+
+/// 身份键是否**在场**（缺键 = 旧客户端；null/空/有效都算在场，必须 fail-closed）。
+fn mode_identity_present(req: &SessionModeReq) -> bool {
+    req.expected_host_id.is_some() || req.agent_type.is_some() || req.expected_pid.is_some()
+}
 
 /// POST /m/api/v1/session-mode 请求体（camelCase；字段全 default 防 422）。
 ///
@@ -13731,6 +17020,21 @@ pub struct SessionModeReq {
     /// 目标组（wire 词：mode/permission；缺省 = 按 target 推断）
     #[serde(default)]
     pub group: Option<String>,
+    /// **C08 / T01**：冻结的已确认主机身份。缺键 = 旧客户端；`null`/空串 = 键在场
+    /// 但无法核验（必须 fail-closed），**绝不与缺键合并**。
+    #[serde(default, deserialize_with = "deserialize_present_option")]
+    pub expected_host_id: Option<Option<String>>,
+    /// **C08 / T01**：冻结的会话工具身份（三态同上：缺键 vs null/空 vs 有效）。
+    #[serde(default, deserialize_with = "deserialize_present_option")]
+    pub agent_type: Option<Option<String>>,
+    /// **C08 / T01**：来源已有的实例证据（扫描快照 pid）。三态同上；身份键出现时
+    /// 必填且必须 >0 并与当前目标的 pid 相同，否则 409 `target_changed`。
+    #[serde(default, deserialize_with = "deserialize_present_option")]
+    pub expected_pid: Option<Option<u32>>,
+    #[serde(default)]
+    pub expected_current: Option<String>,
+    #[serde(default)]
+    pub confirm_widen: bool,
 }
 
 /// 两段式注入的**菜单轮询预算**（毫秒）——第一段 `/permissions` 回车后，轮询等菜单画出，
@@ -13877,6 +17181,319 @@ pub struct SessionModeMenuReq {
     /// `pick` 用：用户点选的**屏上编号**（1..=9）
     #[serde(default)]
     pub number: Option<u32>,
+    #[serde(default)]
+    pub screen_identity: Option<String>,
+}
+
+// 调用方持有同一会话的 inflight 锁；不可把读屏放进表锁。
+fn observe_menu_identity(
+    table: &crate::inject::capability::Table,
+    sid: &str,
+    snapshot: Option<(&str, &str)>,
+) -> Option<String> {
+    let mut entries = table.menu_screens.lock().unwrap_or_else(|e| e.into_inner());
+    let entry = entries.entry(sid.to_string()).or_default();
+    let Some((stage, digest)) = snapshot else {
+        entry.observed = None;
+        entry.consumed = false;
+        return None;
+    };
+    if entry.consumed
+        && entry
+            .observed
+            .as_ref()
+            .is_some_and(|(old_stage, old_digest)| {
+                old_stage == stage && (stage != "approval" || old_digest == digest)
+            })
+    {
+        return None;
+    }
+    if entry
+        .observed
+        .as_ref()
+        .is_none_or(|(old_stage, old_digest)| old_stage != stage || old_digest != digest)
+    {
+        entry.generation = table
+            .menu_generation
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            .saturating_add(1);
+        entry.observed = Some((stage.to_string(), digest.to_string()));
+        entry.consumed = false;
+    }
+    if entry.consumed {
+        None
+    } else {
+        Some(format!(
+            "{}:{digest}:g{}",
+            table.instance_nonce, entry.generation
+        ))
+    }
+}
+
+/// 旧 /answer 路径的账本查询：该**会话**是否有任一锚的阻断态认领。
+/// `Err` = 读不明（调用方保守拒绝）；`Ok(true)` = 阻断。
+fn worker_attempt_session_block(st: &Arc<RemoteState>, session_id: &str) -> Result<bool, String> {
+    st.store.with(|conn| {
+        crate::database::dao::question_attempt::session_blocking_attempt(conn, session_id)
+            .map(|row| row.is_some())
+    })
+}
+
+/// 当前毫秒时间戳（attempt 认领/结算的单调时间戳来源，避免多引入依赖）。
+fn now_millis() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}
+
+fn key_definitely_unsent(error: &str) -> bool {
+    [
+        "INJECT_GUI_BUSY",
+        "INJECT_SCREEN_ABORT",
+        "INJECT_FOCUS_UNVERIFIED",
+        "INJECT_TTY_LOCATE_FAIL",
+        "INJECT_SEND_NOT_STARTED",
+        "INJECT_TARGET_DRIFT",
+        "INJECT_TERMINAL_INPUT_REQUIRED",
+    ]
+    .iter()
+    .any(|code| error.starts_with(code))
+        || error == "Tab not found"
+}
+
+fn claude_step_confirmed(
+    lines: &[String],
+    group: crate::inject::mode::ModeGroupId,
+    expected: Option<crate::inject::mode::MamMode>,
+    target: crate::inject::mode::MamMode,
+    identity_bound: bool,
+    confirmed: bool,
+) -> bool {
+    let current = crate::inject::mode::parse_axis_from_screen("claude", group, lines);
+    identity_bound
+        && current.is_some()
+        && current == expected
+        && current.and_then(|v| crate::inject::mode::cycle_next("claude", v)) == Some(target)
+        && (target != crate::inject::mode::MamMode::Bypass || confirmed)
+}
+
+fn mode_step_final_screen_safe(
+    tool: &str,
+    group: crate::inject::mode::ModeGroupId,
+    lines: &[String],
+) -> bool {
+    crate::inject::mode::screen_has_input_context(tool, lines)
+        && (tool != "claude"
+            || crate::inject::mode::parse_axis_from_screen(tool, group, lines).is_some())
+}
+
+#[cfg(any(not(target_os = "macos"), test))]
+fn record_verified_mode_write(
+    result: Result<Option<u32>, String>,
+    release: &std::cell::Cell<Option<u32>>,
+    stage: &std::cell::Cell<Option<crate::inject::queue::WriteStage>>,
+    any_write: &std::cell::Cell<bool>,
+    touched: &std::cell::Cell<bool>,
+) -> Result<(), String> {
+    let warning = result?;
+    release.set(warning);
+    stage.set(Some(crate::inject::queue::WriteStage::FinalKey));
+    any_write.set(true);
+    touched.set(true);
+    Ok(())
+}
+
+/// **T9 P1-1**：`*_release` 路径失败错误是否自带「可能已写入」的结构化事实。
+///
+/// Windows 写后采样/排空失败、drain 超时等会让底层返回
+/// `INJECT_POSSIBLY_DELIVERED:...` / `INJECT_PARTIAL_WRITE:...`。这类错误
+/// **不得**因为没有 `Ok(release)` 的 `any_write` 更新而被报成
+/// `definitely_unsent`（前端会解除防重门禁）；也不得据此冒记已完成阶段。
+fn release_error_may_have_written(error: &str) -> bool {
+    error.contains("INJECT_POSSIBLY_DELIVERED") || error.contains("INJECT_PARTIAL_WRITE")
+}
+
+fn signed_screen_identity(
+    table: &crate::inject::capability::Table,
+    key: &str,
+    stage: &str,
+    digest: &str,
+) -> Option<String> {
+    let entries = table.menu_screens.lock().unwrap_or_else(|e| e.into_inner());
+    let entry = entries.get(key)?;
+    if entry.consumed
+        || !entry
+            .observed
+            .as_ref()
+            .is_some_and(|(old_stage, old_digest)| old_stage == stage && old_digest == digest)
+    {
+        return None;
+    }
+    Some(format!(
+        "{}:{digest}:g{}",
+        table.instance_nonce, entry.generation
+    ))
+}
+
+fn observe_menu_screen(
+    table: &crate::inject::capability::Table,
+    sid: &str,
+    pid: u32,
+    lines: &[String],
+) -> Option<String> {
+    if let Some((stage, _, digest)) = codex_menu_screen_snapshot(sid, pid, lines) {
+        return observe_menu_identity(table, sid, Some((&stage, &digest)));
+    }
+    let lowered = lines
+        .iter()
+        .map(|line| line.to_lowercase())
+        .collect::<Vec<_>>();
+    let current_composer = if let Some(title) = lowered.iter().rposition(|line| {
+        line.contains("enable full access?") || line.contains("update model permissions")
+    }) {
+        lines[title + 1..]
+            .iter()
+            .rposition(|line| crate::inject::dialog::parse_option_line(line).is_some())
+            .is_some_and(|last| {
+                crate::inject::mode::codex_composer_present(&lines[title + last + 2..])
+            })
+    } else {
+        crate::inject::mode::codex_composer_present(lines)
+    };
+    if current_composer
+        && !crate::inject::mode::screen_has_active_question("codex", lines)
+        && !crate::inject::mode::codex_approval_box_present(&lowered)
+    {
+        observe_menu_identity(table, sid, None);
+    }
+    None
+}
+
+fn codex_menu_screen_snapshot(
+    sid: &str,
+    pid: u32,
+    lines: &[String],
+) -> Option<(String, Vec<crate::inject::dialog::DialogOption>, String)> {
+    let lowered: Vec<String> = lines.iter().map(|line| line.to_lowercase()).collect();
+    let menu_title = lowered
+        .iter()
+        .rposition(|line| line.contains("update model permissions"));
+    let confirm_title = lowered
+        .iter()
+        .rposition(|line| line.contains("enable full access?"));
+    let active = match (menu_title, confirm_title) {
+        (Some(menu), Some(confirm)) if menu > confirm => {
+            crate::inject::mode::CodexOverlay::PermissionMenu
+        }
+        (_, Some(_)) => crate::inject::mode::CodexOverlay::FullAccessConfirm,
+        (Some(_), None) => crate::inject::mode::CodexOverlay::PermissionMenu,
+        (None, None) => return None,
+    };
+    let (stage, options) = match active {
+        crate::inject::mode::CodexOverlay::PermissionMenu => {
+            let title = lowered
+                .iter()
+                .rposition(|line| line.contains("update model permissions"))?;
+            let last_option = lines[title + 1..]
+                .iter()
+                .rposition(|line| crate::inject::dialog::parse_option_line(line).is_some())?
+                + title
+                + 1;
+            if crate::inject::mode::codex_composer_present(&lines[last_option + 1..]) {
+                return None;
+            }
+            let footer = crate::inject::anchor_ledger::detect(
+                &lowered[title..],
+                "codex",
+                crate::inject::anchor_ledger::scenario::PERMISSION_MENU,
+                crate::inject::anchor_ledger::slot::FOOTER,
+            )?
+            .line_index
+                + title;
+            if lines[footer + 1..]
+                .iter()
+                .any(|line| !line.trim().is_empty())
+            {
+                return None;
+            }
+            (
+                "menu",
+                crate::inject::mode::codex_menu_options(&lines[title..], &lowered[title..])?,
+            )
+        }
+        crate::inject::mode::CodexOverlay::FullAccessConfirm => {
+            let title = lowered
+                .iter()
+                .rposition(|line| line.contains("enable full access?"))?;
+            let last_option = lines[title + 1..]
+                .iter()
+                .rposition(|line| crate::inject::dialog::parse_option_line(line).is_some())?
+                + title
+                + 1;
+            if crate::inject::mode::codex_composer_present(&lines[last_option + 1..]) {
+                return None;
+            }
+            let mut clusters =
+                crate::inject::dialog::parse_dialog_clusters(&lines[title + 1..]).into_iter();
+            let cluster = clusters.next()?;
+            if clusters.next().is_some()
+                || cluster.len() < 2
+                || !cluster.iter().any(|option| {
+                    option.number == 1
+                        && option
+                            .label
+                            .to_lowercase()
+                            .contains(crate::inject::mode::FULL_ACCESS_AFFIRMATIVE_KEYWORD)
+                })
+                || !cluster.iter().any(|option| {
+                    option.number == 2 && option.label.to_lowercase().contains("cancel")
+                })
+                || lines[last_option + 1..].iter().any(|line| {
+                    let text = line.trim();
+                    !text.is_empty()
+                        && !text.eq_ignore_ascii_case("Press enter to confirm or esc to go back")
+                })
+            {
+                return None;
+            }
+            ("confirm", cluster)
+        }
+    };
+    if options.is_empty() {
+        return None;
+    }
+    let mut hash = Sha256::new();
+    hash.update(b"tuvis-codex-menu-v1\0");
+    hash.update(sid.as_bytes());
+    hash.update(pid.to_be_bytes());
+    #[cfg(target_os = "macos")]
+    hash_screen_target(&mut hash, pid);
+    hash.update(stage.as_bytes());
+    let anchor = if stage == "confirm" {
+        "enable full access?"
+    } else {
+        "update model permissions"
+    };
+    let title = lowered.iter().rposition(|line| line.contains(anchor))?;
+    for line in &lines[title..] {
+        let (without_cursor, _) = crate::inject::dialog::strip_cursor_marker(line);
+        let normalized = without_cursor
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        if normalized.is_empty() {
+            continue;
+        }
+        hash.update((normalized.len() as u64).to_be_bytes());
+        hash.update(normalized.as_bytes());
+    }
+    let digest: String = hash
+        .finalize()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    Some((stage.to_string(), options, digest))
 }
 
 /// picker 端点的错误码（与 `session_mode_switch` 分诊口径一致）
@@ -13917,10 +17534,21 @@ fn mode_menu_err(status: StatusCode, code: &str, reason: Option<&str>) -> Respon
 pub async fn session_mode_menu(
     State(st): State<Arc<RemoteState>>,
     headers: axum::http::HeaderMap,
-    Json(req): Json<SessionModeMenuReq>,
+    Json(write): Json<TerminalWrite<SessionModeMenuReq>>,
 ) -> Response {
+    let req = write.payload;
+    let session = match terminal_write_target(
+        &st,
+        &req.session_id,
+        &write.expected_host_id,
+        &write.agent_type,
+    )
+    .await
+    {
+        Ok(target) => target,
+        Err(response) => return *response,
+    };
     let sid = req.session_id.trim().to_string();
-
     if sid.is_empty() {
         return bad_request();
     }
@@ -13930,13 +17558,6 @@ pub async fn session_mode_menu(
     }
     let Some((device_id, device_name)) = device_identity(&st, &headers) else {
         return forbidden_defense();
-    };
-    let (_policy_permit, _policy_session) = match legacy_policy_permit(&st, &sid).await {
-        Ok(permit) => permit,
-        Err(response) => return response,
-    };
-    let Some(session) = _policy_session else {
-        return mode_menu_err(StatusCode::NOT_FOUND, "no_session", None);
     };
     let tool = session.agent_type.tool_id().to_string();
     // ===== codex APP 止血门（Task 3）=====
@@ -13974,19 +17595,29 @@ pub async fn session_mode_menu(
     let pid = session.pid;
     let guard_st = st.clone();
     let guard_sid = sid.clone();
-    let guard = policy::spawn_blocking(_policy_permit.clone(), move || {
+    let guard = tokio::task::spawn_blocking(move || {
+        let _guard = crate::inject::queue::try_acquire_inflight(&guard_sid)?;
+        #[cfg(target_os = "macos")]
+        let _target_scope = crate::inject::macos_console::ScopedScreenTarget::begin();
         let dialog = (guard_st.dialog_probe)(guard_sid.as_str(), pid);
         let screen = (guard_st.screen_probe)(guard_sid.as_str(), pid);
-        (dialog, screen)
+        if let Some(lines) = &screen {
+            observe_menu_screen(&guard_st.capability_table, &guard_sid, pid, lines);
+        }
+        Some((dialog, screen))
     })
     .await;
     let (dialog_options, screen_lines) = match guard {
-        Ok(v) => v,
+        Ok(Some(v)) => v,
+        Ok(None) => return mode_menu_err(StatusCode::CONFLICT, "busy", None),
         Err(e) => {
             log::error!("session-mode/menu 守卫探测任务异常: {e}");
             (None, None)
         }
     };
+    if cfg!(target_os = "macos") && screen_lines.is_none() {
+        return mode_menu_err(StatusCode::CONFLICT, "screen_unavailable", None);
+    }
     // codex 自身 overlay 在场 → 从「对话框在场」判据豁免（见函数文档）
     let own_overlay = screen_lines
         .as_ref()
@@ -14016,23 +17647,58 @@ pub async fn session_mode_menu(
     if action == "open" {
         // ===== open：清场 → 开菜单 → 读回选项表 =====
         let do_sid = sid.clone();
+        let menu_guard_st = st.clone();
+        let open_audit = (
+            device_id.clone(),
+            device_name.clone(),
+            tool.clone(),
+            menu_audit_content("open", None),
+        );
         // 闭包返回 `Result<Result<Vec<..>, String>, String>`：外 Err = 忙让位（哨兵），
         // 内 Err = 真失败（与 `menu_stages` 的两层语义同源）
-        let r = policy::spawn_blocking(
-            _policy_permit.clone(),
-            move || -> Result<Result<Vec<crate::inject::dialog::DialogOption>, String>, String> {
+        let r = tokio::task::spawn_blocking(
+            move || -> Result<Result<(Vec<crate::inject::dialog::DialogOption>, String), String>, String> {
                 let Some(_guard) = crate::inject::queue::try_acquire_inflight(&do_sid) else {
                     return Ok(Err(String::new())); // 忙让位：空文案，外层据此给 busy 回执
                 };
+                #[cfg(target_os = "macos")]
+                let _target_scope = crate::inject::macos_console::ScopedScreenTarget::begin();
+                let touched = std::cell::Cell::new(false);
+                let run_guard = || -> Result<Result<(Vec<crate::inject::dialog::DialogOption>, String), String>, String> {
+                #[cfg(target_os = "macos")]
+                match (menu_guard_st.screen_probe)(&do_sid, pid) {
+                    None => return Err("screen_unavailable".into()),
+                    Some(lines)
+                        if macos_has_active_approval(&lines)
+                            || crate::inject::mode::screen_has_active_question("codex", &lines) =>
+                    {
+                        return Err("blocked_by_dialog".into());
+                    }
+                    Some(lines) => { observe_menu_screen(&menu_guard_st.capability_table, &do_sid, pid, &lines); }
+                }
                 let key_delay = || {
                     std::thread::sleep(std::time::Duration::from_millis(
                         crate::inject::families::SUBMIT_DELAY_MS,
                     ))
                 };
                 let mut terminal = crate::inject::mode::Closures {
-                    read: || read_screen_lines(pid),
+                    read: || {
+                        #[cfg(target_os = "macos")]
+                        {
+                            (menu_guard_st.screen_probe)(&do_sid, pid)
+                        }
+                        #[cfg(not(target_os = "macos"))]
+                        {
+                            let _ = &menu_guard_st;
+                            read_screen_lines(pid)
+                        }
+                    },
                     send: |key: &str| {
+                        #[cfg(target_os = "macos")]
+                        let r = injector.locate_and_send_key_bound_deadline(pid, key, &spec, None, crate::inject::macos_console::ScreenReadTarget::current(pid).as_ref());
+                        #[cfg(not(target_os = "macos"))]
                         let r = injector.locate_and_send_key_spec(pid, key, &spec);
+                        if !r.as_ref().err().is_some_and(|error| key_definitely_unsent(error)) { touched.set(true); }
                         if r.is_ok() {
                             key_delay();
                         }
@@ -14042,16 +17708,47 @@ pub async fn session_mode_menu(
                 };
                 let out = crate::inject::mode::run_codex_menu_open(
                     || {
-                        injector
-                            .locate_and_inject_spec(pid, "/permissions", &spec)
-                            .and_then(|()| {
-                                std::thread::sleep(std::time::Duration::from_millis(
-                                    crate::inject::families::SUBMIT_DELAY_MS,
-                                ));
-                                injector.locate_and_send_key_spec(pid, "tab", &spec)
-                            })
+                        #[cfg(target_os = "macos")]
+                        {
+                            // macOS：文本 + 自带提交（不改；锁序测试依赖「一次开菜单」）
+                            let result = injector.locate_and_inject_bound(pid, "/permissions", &spec, crate::inject::macos_console::ScreenReadTarget::current(pid).as_ref());
+                            if !result.as_ref().err().is_some_and(|error| key_definitely_unsent(error)) { touched.set(true); }
+                            result
+                        }
+                        #[cfg(not(target_os = "macos"))]
+                        {
+                            // Critical 3 / D20：写草稿（无尾回车）→ 等屏面判据（草稿/
+                            // 补全回显在场、菜单尚未画出）→ 发一次 Tab。提交键 Tab 由
+                            // 3787fa7d 用户实测定案，不得回归为 Enter；固定 sleep 后
+                            // 盲发已删除。
+                            let rounds = crate::inject::timing::poll_rounds(
+                                crate::inject::timing::CODEX_MENU_OPEN_POLL_TOTAL_MS,
+                            );
+                            let mut write = || {
+                                let result = injector.locate_and_inject_draft_spec(pid, "/permissions", &spec);
+                                if !result.as_ref().err().is_some_and(|error| key_definitely_unsent(error)) { touched.set(true); }
+                                result
+                            };
+                            let mut ready = || (menu_guard_st.screen_probe)(&do_sid, pid);
+                            let mut send = |key: &str| {
+                                let result = injector.locate_and_send_key_spec(pid, key, &spec);
+                                if !result.as_ref().err().is_some_and(|error| key_definitely_unsent(error)) { touched.set(true); }
+                                result
+                            };
+                            draft_then_gated_submit(
+                                &mut write, &mut ready, rounds, "tab", &mut send,
+                                || std::thread::sleep(std::time::Duration::from_millis(
+                                    crate::inject::timing::POLL_STEP_MS,
+                                )),
+                            )
+                        }
                     },
-                    || poll_menu_options(pid),
+                    || {
+                        #[cfg(target_os = "macos")]
+                        { poll_menu_options_with(|| (menu_guard_st.screen_probe)(&do_sid, pid)) }
+                        #[cfg(not(target_os = "macos"))]
+                        { poll_menu_options(pid) }
+                    },
                     || {
                         std::thread::sleep(std::time::Duration::from_millis(
                             crate::inject::timing::MODE_STEP_MIN_GAP_MS,
@@ -14059,12 +17756,42 @@ pub async fn session_mode_menu(
                     },
                     &mut terminal,
                 );
-                Ok(out)
+                Ok(out.and_then(|opts| {
+                    let lines = (menu_guard_st.screen_probe)(&do_sid, pid)
+                        .ok_or("INJECT_MANUAL_CHECK: 权限菜单已操作但屏读不可用，请在终端核对")?;
+                    let (stage, current, identity) = codex_menu_screen_snapshot(&do_sid, pid, &lines)
+                        .ok_or("INJECT_MANUAL_CHECK: 权限菜单已操作但界面无法确认，请在终端核对")?;
+                    if stage != "menu" || current.iter().map(|item| (item.number, &item.label)).ne(opts.iter().map(|item| (item.number, &item.label))) {
+                        return Err("INJECT_MANUAL_CHECK: 权限菜单已操作后发生变化，请在终端核对".into());
+                    }
+                    let identity = observe_menu_identity(&menu_guard_st.capability_table, &do_sid, Some((&stage, &identity)))
+                        .ok_or("INJECT_MANUAL_CHECK: 菜单身份不可用，请核对终端")?;
+                    Ok((opts, identity))
+                }))
+                };
+                let outcome = run_guard();
+                if touched.get() {
+                    let result = match &outcome { Ok(Ok(_)) => "ok".to_string(), Ok(Err(error)) | Err(error) => format!("failed:{error}") };
+                    endpoint_audit(&menu_guard_st, &open_audit.0, &open_audit.1, &open_audit.2, &do_sid, &open_audit.3, "mode", &result);
+                }
+                outcome
             },
         )
         .await;
+        if matches!(&r, Ok(Err(error)) if error == "blocked_by_dialog") {
+            return mode_menu_err(
+                StatusCode::CONFLICT,
+                "blocked_by_dialog",
+                Some(DIALOG_BLOCKS_CONTROL_REASON),
+            );
+        }
+        if matches!(&r, Ok(Err(error)) if error == "screen_unavailable")
+            || matches!(&r, Ok(Ok(Err(error))) if error.starts_with("INJECT_NO_SCREEN:"))
+        {
+            return mode_menu_err(StatusCode::CONFLICT, "screen_unavailable", None);
+        }
         let (result_str, response) = match r {
-            Ok(Ok(Ok(opts))) => {
+            Ok(Ok(Ok((opts, identity)))) => {
                 let items: Vec<serde_json::Value> = opts
                     .iter()
                     .map(|o| {
@@ -14082,6 +17809,7 @@ pub async fn session_mode_menu(
                         serde_json::json!({
                             "status": "menu",
                             "options": items,
+                            "screenIdentity": identity,
                             "dialogChecked": dialog_checked,
                         }),
                     ),
@@ -14119,17 +17847,7 @@ pub async fn session_mode_menu(
                 )
             }
         };
-        endpoint_audit(
-            &st,
-            &device_id,
-            &device_name,
-            &tool,
-            &sid,
-            // M-a：摘要与止血门拒绝臂共用同一格式化（`open` 形态）
-            &menu_audit_content("open", None),
-            "mode",
-            &result_str,
-        );
+        let _ = result_str;
         return response;
     }
     // ===== pick：硬前置（overlay 在屏）→ 发数字键 → 确认框 / 回执 =====
@@ -14137,12 +17855,61 @@ pub async fn session_mode_menu(
         return bad_request();
     };
     let pick_sid = sid.clone();
-    let pick_tool = tool.clone();
-    let r = policy::spawn_blocking(
-        _policy_permit.clone(),
-        move || -> Result<PickOutcome, String> {
-            let Some(_guard) = crate::inject::queue::try_acquire_inflight(&pick_sid) else {
-                return Err("RAPI_DELIVERY_BUSY: 投递进行中，请稍后重试".to_string());
+    let pick_st = st.clone();
+    let expected_screen_identity = req.screen_identity.clone();
+    let pick_audit = (
+        device_id.clone(),
+        device_name.clone(),
+        tool.clone(),
+        menu_audit_content("pick", Some(number)),
+    );
+    let r = tokio::task::spawn_blocking(move || -> Result<PickOutcome, String> {
+        let Some(_guard) = crate::inject::queue::try_acquire_inflight(&pick_sid) else {
+            return Err("RAPI_DELIVERY_BUSY: 投递进行中，请稍后重试".to_string());
+        };
+        #[cfg(target_os = "macos")]
+        let _target_scope = crate::inject::macos_console::ScopedScreenTarget::begin();
+        let touched = std::cell::Cell::new(false);
+        let outcome = (|| -> Result<PickOutcome, String> {
+            let screen = (pick_st.screen_probe)(&pick_sid, pid).ok_or("menu_screen_unavailable")?;
+            let Some((stage, options, digest)) =
+                codex_menu_screen_snapshot(&pick_sid, pid, &screen)
+            else {
+                observe_menu_screen(&pick_st.capability_table, &pick_sid, pid, &screen);
+                return Err("menu_stale_screen".into());
+            };
+            let Some(identity) =
+                signed_screen_identity(&pick_st.capability_table, &pick_sid, &stage, &digest)
+            else {
+                observe_menu_screen(&pick_st.capability_table, &pick_sid, pid, &screen);
+                return Err("menu_stale_screen".into());
+            };
+            if expected_screen_identity
+                .as_deref()
+                .is_none_or(str::is_empty)
+                || expected_screen_identity.as_deref() != Some(identity.as_str())
+                || !options.iter().any(|option| option.number == number)
+            {
+                return Err("menu_stale_screen".into());
+            }
+            let expected_mode = if stage == "confirm" {
+                (number == 1).then_some(crate::inject::mode::MamMode::Bypass)
+            } else {
+                options
+                    .iter()
+                    .find(|option| option.number == number)
+                    .and_then(|option| {
+                        crate::inject::mode::MamMode::ALL.into_iter().find(|mode| {
+                            crate::inject::mode::menu_target_label("codex", *mode).is_some_and(
+                                |label| {
+                                    option
+                                        .label
+                                        .to_lowercase()
+                                        .starts_with(&label.to_lowercase())
+                                },
+                            )
+                        })
+                    })
             };
             let key_delay = || {
                 std::thread::sleep(std::time::Duration::from_millis(
@@ -14152,13 +17919,65 @@ pub async fn session_mode_menu(
             // **T4-F4 基线**（spec §3.2 pick 前读闸「记基线」）：发键前的屏 capture——
             // Done 路的核验判据升级为内容集差分（`event_line_is_new`）：回执行必须
             // **新于基线**才算本次成功的证据（旧行留存/重复选择不作证据——R1c）。
-            let baseline = crate::inject::mode::capture_mode_switch_baseline(
-                &read_screen_lines(pid).unwrap_or_default(),
-            );
+            let baseline =
+                std::cell::RefCell::new(crate::inject::mode::capture_mode_switch_baseline(&screen));
             let mut terminal = crate::inject::mode::Closures {
-                read: || read_screen_lines(pid),
+                read: || {
+                    let lines = (pick_st.screen_probe)(&pick_sid, pid)?;
+                    observe_menu_screen(&pick_st.capability_table, &pick_sid, pid, &lines);
+                    Some(lines)
+                },
                 send: |key: &str| {
+                    let current = (pick_st.screen_probe)(&pick_sid, pid)
+                        .ok_or("INJECT_NO_SCREEN: 发键前读不到终端屏面")?;
+                    let fresh = codex_menu_screen_snapshot(&pick_sid, pid, &current);
+                    if !fresh
+                        .as_ref()
+                        .is_some_and(|(fresh_stage, fresh_options, fresh_digest)| {
+                            fresh_stage == &stage
+                                && fresh_digest == &digest
+                                && fresh_options
+                                    .iter()
+                                    .any(|option| option.number.to_string() == key)
+                        })
+                    {
+                        observe_menu_screen(&pick_st.capability_table, &pick_sid, pid, &current);
+                        return Err("INJECT_MANUAL_CHECK: 菜单屏面已变化，请重新读取".into());
+                    }
+                    baseline.borrow_mut().event_lines.extend(
+                        crate::inject::mode::capture_mode_switch_baseline(&current).event_lines,
+                    );
+                    #[cfg(target_os = "macos")]
+                    let r = injector.locate_and_send_key_bound_deadline(
+                        pid,
+                        key,
+                        &spec,
+                        None,
+                        crate::inject::macos_console::ScreenReadTarget::current(pid).as_ref(),
+                    );
+                    #[cfg(not(target_os = "macos"))]
                     let r = injector.locate_and_send_key_spec(pid, key, &spec);
+                    if !r
+                        .as_ref()
+                        .err()
+                        .is_some_and(|error| key_definitely_unsent(error))
+                    {
+                        touched.set(true);
+                    }
+                    if !r
+                        .as_ref()
+                        .err()
+                        .is_some_and(|error| key_definitely_unsent(error))
+                    {
+                        let mut entries = pick_st
+                            .capability_table
+                            .menu_screens
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner());
+                        if let Some(entry) = entries.get_mut(&pick_sid) {
+                            entry.consumed = true;
+                        }
+                    }
                     if r.is_ok() {
                         key_delay();
                     }
@@ -14166,10 +17985,30 @@ pub async fn session_mode_menu(
                 },
                 settle: key_delay,
             };
+            let mut initial_screen = Some(screen);
             let pick = crate::inject::mode::run_codex_menu_pick(
                 number,
-                || read_screen_lines(pid),
-                || poll_confirm_cluster(pid),
+                || {
+                    let lines = initial_screen
+                        .take()
+                        .or_else(|| (pick_st.screen_probe)(&pick_sid, pid))?;
+                    observe_menu_screen(&pick_st.capability_table, &pick_sid, pid, &lines);
+                    Some(lines)
+                },
+                || {
+                    #[cfg(target_os = "macos")]
+                    {
+                        poll_confirm_cluster_with(|| {
+                            let lines = (pick_st.screen_probe)(&pick_sid, pid)?;
+                            observe_menu_screen(&pick_st.capability_table, &pick_sid, pid, &lines);
+                            Some(lines)
+                        })
+                    }
+                    #[cfg(not(target_os = "macos"))]
+                    {
+                        poll_confirm_cluster(pid)
+                    }
+                },
                 || {
                     std::thread::sleep(std::time::Duration::from_millis(
                         crate::inject::timing::MODE_STEP_MIN_GAP_MS,
@@ -14184,7 +18023,23 @@ pub async fn session_mode_menu(
                         return Ok(PickOutcome::ConfirmUnreadable);
                     }
                     let opts: Vec<crate::inject::dialog::DialogOption> = cluster;
-                    Ok(PickOutcome::Confirm(opts))
+                    let identity = (pick_st.screen_probe)(&pick_sid, pid)
+                        .and_then(|lines| codex_menu_screen_snapshot(&pick_sid, pid, &lines))
+                        .filter(|(stage, options, _)| {
+                            stage == "confirm"
+                                && options
+                                    .iter()
+                                    .map(|item| (item.number, &item.label))
+                                    .eq(opts.iter().map(|item| (item.number, &item.label)))
+                        })
+                        .and_then(|(stage, _, digest)| {
+                            observe_menu_identity(
+                                &pick_st.capability_table,
+                                &pick_sid,
+                                Some((&stage, &digest)),
+                            )
+                        });
+                    Ok(PickOutcome::Confirm(opts, identity))
                 }
                 crate::inject::mode::MenuPick::Done {
                     screen,
@@ -14208,7 +18063,16 @@ pub async fn session_mode_menu(
                             );
                             let (new_receipt, after) = crate::inject::mode::poll_screen_until(
                                 rounds,
-                                || read_screen_lines(pid),
+                                || {
+                                    let lines = (pick_st.screen_probe)(&pick_sid, pid)?;
+                                    observe_menu_screen(
+                                        &pick_st.capability_table,
+                                        &pick_sid,
+                                        pid,
+                                        &lines,
+                                    );
+                                    Some(lines)
+                                },
                                 || {
                                     std::thread::sleep(std::time::Duration::from_millis(
                                         POLL_STEP_MS,
@@ -14216,13 +18080,18 @@ pub async fn session_mode_menu(
                                 },
                                 |ls| {
                                     crate::inject::mode::latest_new_permission_receipt(
-                                        ls, &baseline,
+                                        ls,
+                                        &baseline.borrow(),
                                     )
+                                    .filter(|line| {
+                                        crate::inject::mode::parse_codex_permission_event_line(line)
+                                            == expected_mode
+                                    })
                                 },
                             );
+                            observe_menu_screen(&pick_st.capability_table, &pick_sid, pid, &after);
                             return Ok(PickOutcome::Done {
                                 receipt: new_receipt,
-                                screen_tail: after.iter().rev().take(6).cloned().collect(),
                             });
                         }
                         // Cancel（number == 2）：确认框消失后屏上是什么——同款有界轮询：
@@ -14234,41 +18103,47 @@ pub async fn session_mode_menu(
                         );
                         enum CancelPoll {
                             Cancelled,
-                            NewReceipt(String),
+                            NewReceipt,
                         }
                         let (poll, after) = crate::inject::mode::poll_screen_until(
                             rounds,
-                            || read_screen_lines(pid),
+                            || {
+                                let lines = (pick_st.screen_probe)(&pick_sid, pid)?;
+                                observe_menu_screen(
+                                    &pick_st.capability_table,
+                                    &pick_sid,
+                                    pid,
+                                    &lines,
+                                );
+                                Some(lines)
+                            },
                             || std::thread::sleep(std::time::Duration::from_millis(POLL_STEP_MS)),
                             |ls| {
-                                if let Some(seen) =
-                                    crate::inject::mode::latest_new_permission_receipt(
-                                        ls, &baseline,
-                                    )
+                                if crate::inject::mode::latest_new_permission_receipt(
+                                    ls,
+                                    &baseline.borrow(),
+                                )
+                                .is_some()
                                 {
-                                    return Some(CancelPoll::NewReceipt(seen));
+                                    return Some(CancelPoll::NewReceipt);
                                 }
-                                let low: Vec<String> =
-                                    ls.iter().map(|l| l.to_lowercase()).collect();
-                                if crate::inject::mode::codex_overlay_kind(&low)
-                                    == Some(crate::inject::mode::CodexOverlay::PermissionMenu)
+                                if codex_menu_screen_snapshot(&pick_sid, pid, ls)
+                                    .is_some_and(|(stage, _, _)| stage == "menu")
                                 {
                                     return Some(CancelPoll::Cancelled);
                                 }
                                 None
                             },
                         );
+                        observe_menu_screen(&pick_st.capability_table, &pick_sid, pid, &after);
                         match poll {
                             // 预期形态：确认框消失、菜单回到屏上、无新回执行 → 已取消
                             Some(CancelPoll::Cancelled) => {
                                 return Ok(PickOutcome::ConfirmCancelled)
                             }
                             // 异常：Cancel 却打了新回执行——如实上交，不装「已取消」
-                            Some(CancelPoll::NewReceipt(seen)) => {
-                                return Ok(PickOutcome::Done {
-                                    receipt: Some(seen),
-                                    screen_tail: after.iter().rev().take(6).cloned().collect(),
-                                });
+                            Some(CancelPoll::NewReceipt) => {
+                                return Ok(PickOutcome::ConfirmCancelledUncertain);
                             }
                             // 窗尽：键被吞或状态不明——如实交回用户
                             // （Confirm 空表 → 前端提示重新读取）
@@ -14278,24 +18153,43 @@ pub async fn session_mode_menu(
                     // 菜单阶段 Done：回执核验 = **新于基线**的回执行（内容集差分；
                     // 目标档未知——用户点的是屏上编号——故按「锚在屏」取最新，但旧行
                     // 不作本次证据）
-                    let seen =
-                        crate::inject::mode::latest_new_permission_receipt(&screen, &baseline)
-                            .or_else(|| {
-                                // 差分判据全空时退回「锚在屏」（双代词形兼容通道：0.154 旧锚
-                                // `permissions updated to` 不进事件行解析、0.160.0 新词形
-                                // 行若因基线差分竞态漏判也在此兜回——见
-                                // `mode::permission_receipt_seen`）
-                                crate::inject::mode::permission_receipt_seen(&pick_tool, &screen)
-                            });
-                    Ok(PickOutcome::Done {
-                        receipt: seen,
-                        screen_tail: screen.iter().rev().take(6).cloned().collect::<Vec<_>>(),
-                    })
+                    let seen = crate::inject::mode::latest_new_permission_receipt(
+                        &screen,
+                        &baseline.borrow(),
+                    )
+                    .filter(|line| {
+                        crate::inject::mode::parse_codex_permission_event_line(line)
+                            == expected_mode
+                    });
+                    Ok(PickOutcome::Done { receipt: seen })
                 }
             }
-        },
-    )
+        })();
+        if touched.get() {
+            let result = match &outcome {
+                Ok(_) => "ok".to_string(),
+                Err(error) => format!("failed:{error}"),
+            };
+            endpoint_audit(
+                &pick_st,
+                &pick_audit.0,
+                &pick_audit.1,
+                &pick_audit.2,
+                &pick_sid,
+                &pick_audit.3,
+                "mode",
+                &result,
+            );
+        }
+        outcome
+    })
     .await;
+    if matches!(&r, Ok(Err(error)) if error == "menu_stale_screen") {
+        return mode_menu_err(StatusCode::CONFLICT, "stale_screen", None);
+    }
+    if matches!(&r, Ok(Err(error)) if error == "menu_screen_unavailable") {
+        return mode_menu_err(StatusCode::CONFLICT, "screen_unavailable", None);
+    }
     let (result_str, response) = match r {
         Ok(Ok(o)) => {
             // 权限档记忆回填（终审 P0-1）：Done = 权限切换成功的另一条主链——菜单
@@ -14303,11 +18197,19 @@ pub async fn session_mode_menu(
             // 携带「屏上最新回执行 + 底部 6 行窗」。屏面反查可解析档即写「上次切换」
             // （[`remember_permission_tier_from_screen`]：0.154 旧锚行不进解析不写、
             // 不猜档）；Confirm / confirm-cancelled / 不确定态走不到本臂（零写入）。
-            if let PickOutcome::Done { screen_tail, .. } = &o {
-                remember_permission_tier_from_screen(&st.store, &sid, screen_tail);
+            if let PickOutcome::Done {
+                receipt: Some(receipt),
+                ..
+            } = &o
+            {
+                remember_permission_tier_from_screen(
+                    &st.store,
+                    &sid,
+                    std::slice::from_ref(receipt),
+                );
             }
             let body = match &o {
-                PickOutcome::Confirm(opts) => {
+                PickOutcome::Confirm(opts, identity) => {
                     let items: Vec<serde_json::Value> = opts
                         .iter()
                         .map(|x| {
@@ -14321,6 +18223,7 @@ pub async fn session_mode_menu(
                     serde_json::json!({
                         "status": "confirm",
                         "options": items,
+                        "screenIdentity": identity,
                         "dialogChecked": dialog_checked,
                     })
                 }
@@ -14369,24 +18272,14 @@ pub async fn session_mode_menu(
             )
         }
     };
-    endpoint_audit(
-        &st,
-        &device_id,
-        &device_name,
-        &tool,
-        &sid,
-        // M-a：摘要与止血门拒绝臂共用同一格式化（`pick` + 编号形态）
-        &menu_audit_content("pick", Some(number)),
-        "mode",
-        &result_str,
-    );
+    let _ = result_str;
     response
 }
 
 /// pick 的走向（端点内部类型）
 enum PickOutcome {
     /// 屏上出现 Full Access 二次确认框——选项表交用户点
-    Confirm(Vec<crate::inject::dialog::DialogOption>),
+    Confirm(Vec<crate::inject::dialog::DialogOption>, Option<String>),
     /// 确认框在屏但选项读不到
     ConfirmUnreadable,
     /// 确认框阶段发 2（Cancel）→ 确认框消失、菜单回到屏上、无新回执行 = 已取消
@@ -14396,13 +18289,99 @@ enum PickOutcome {
     /// ——不装「已取消」，按 confirm 空表交回用户重新读取
     ConfirmCancelledUncertain,
     /// 无确认框：`receipt` = 屏上读到的成功回执行原文（None = 未读到）。
-    /// T4-F4 起判据 = **新于基线**的事件行（内容集差分）优先，旧锚兼容通道兜底。
-    /// `screen_tail` = Done 时屏面底部 6 行（终审 P0-1 起被记忆回填消费——
-    /// [`remember_permission_tier_from_screen`] 自底向上反查最新可解析回执行）。
-    Done {
-        receipt: Option<String>,
-        screen_tail: Vec<String>,
-    },
+    /// 仅匹配目标档且新于动作前基线的事件行可作为回执。
+    Done { receipt: Option<String> },
+}
+
+/// composer 行文本（footer 之上最近的光标标记行）——与
+/// [`crate::inject::mode::codex_composer_text`] 的行定位同源，但**不做 overlay bail**：
+/// 本判据要在「菜单已画出、composer 位置仍残留 `/permissions`」的屏上也拿到 composer
+/// 文本，才能由 `codex_menu_options(...).is_none()` 这道防线真正拦住第二次提交。
+/// 对话流中部（footer 之上更远）的历史回显 `› /permissions` 不会被选中。
+#[cfg(any(test, not(target_os = "macos")))]
+fn composer_line_text(lines: &[String]) -> Option<String> {
+    let footer = lines.iter().rposition(|line| {
+        line.contains(" · ") && crate::inject::dialog::parse_option_line(line).is_none()
+    })?;
+    for line in lines[..footer].iter().rev() {
+        if crate::inject::dialog::parse_option_line(line).is_some() {
+            continue; // 菜单高亮行 `› 2. …` 不是 composer
+        }
+        let (rest, marked) = crate::inject::dialog::strip_cursor_marker(line);
+        if marked {
+            return Some(rest.trim().to_string());
+        }
+    }
+    None
+}
+
+/// 【Critical 3 / D20】把「写草稿 → 等屏面判据 → 发一次提交键」做成单一缝：
+/// `write_draft` 只写正文（无尾回车）；`submit_ready(&lines)` 是屏面判据，
+/// 返回 true 时**恰好**发一次 `submit_key`（codex `/permissions` = Tab，
+/// 2026-10-10 3787fa7d 用户实测「enter→tab」定案，不得反向回归）。
+/// 屏面判据始终不满足 → **零提交键**、如实 Err，绝不固定延时盲发。
+///
+/// 轮询复用现有 `CODEX_MENU_OPEN_POLL_TOTAL_MS` / `POLL_STEP_MS` 窗（与菜单
+/// 选项轮询同量级，命中即停）。`settle` 由调用方装配（生产 = 空操作——轮询
+/// 步长本身就是等待；测试 = 空操作）。
+#[cfg(any(test, not(target_os = "macos")))]
+fn draft_then_gated_submit<D, P, S, K>(
+    write_draft: &mut D,
+    submit_ready: &mut P,
+    rounds: u32,
+    submit_key: &str,
+    send_key: &mut S,
+    mut settle: K,
+) -> Result<(), String>
+where
+    D: FnMut() -> Result<(), String>,
+    P: FnMut() -> Option<Vec<String>>,
+    S: FnMut(&str) -> Result<(), String>,
+    K: FnMut(),
+{
+    write_draft()?;
+    for _ in 0..rounds.max(1) {
+        if submit_ready().is_some_and(|lines| {
+            let lowered: Vec<String> = lines.iter().map(|l| l.to_lowercase()).collect();
+            // 判据 = **composer 行**（footer 之上最近的光标标记行）出现 `/permissions`
+            // 草稿/补全回显，且权限菜单尚未画出（已画出即上一轮已提交，绝不发第二次）。
+            // 只认 composer 行是关键：`read_screen_window` 返回整个可见窗，对话流中部的
+            // 历史回显 `› /permissions`（mode.rs::composer_residue 登记的形态）绝不能
+            // 让空 composer 误判成「草稿已写出」——否则会把 Tab 盲发到空输入行（D20）。
+            composer_line_text(&lines)
+                .is_some_and(|text| text.to_lowercase().contains("/permissions"))
+                && crate::inject::mode::codex_menu_options(&lines, &lowered).is_none()
+                && !crate::inject::mode::codex_approval_box_present(&lowered)
+        }) {
+            return send_key(submit_key);
+        }
+        settle();
+    }
+    Err(
+        "INJECT_SCREEN_UNREADY: 终端未出现命令草稿/补全回显——未发提交键，请人工核对终端"
+            .to_string(),
+    )
+}
+
+#[cfg(target_os = "macos")]
+fn poll_menu_options_with(
+    mut read: impl FnMut() -> Option<Vec<String>>,
+) -> Result<Option<Vec<crate::inject::dialog::DialogOption>>, String> {
+    let rounds =
+        crate::inject::timing::poll_rounds(crate::inject::timing::CODEX_MENU_OPEN_POLL_TOTAL_MS)
+            .max(1);
+    for i in 0..rounds {
+        if let Some(lines) = read() {
+            let lowered: Vec<String> = lines.iter().map(|line| line.to_lowercase()).collect();
+            if let Some(options) = crate::inject::mode::codex_menu_options(&lines, &lowered) {
+                return Ok(Some(options));
+            }
+        }
+        if i + 1 < rounds {
+            std::thread::sleep(std::time::Duration::from_millis(POLL_STEP_MS));
+        }
+    }
+    Ok(None)
 }
 
 /// codex 菜单选项的生产轮询（picker 的 `open` 用）：窗内读回选项表。
@@ -14428,8 +18407,8 @@ fn poll_menu_options(pid: u32) -> Result<Option<Vec<crate::inject::dialog::Dialo
     Ok(None)
 }
 
-/// 非 Windows：无屏读 → 恒 None（如实降级，与其它屏读路径同口径）。
-#[cfg(not(windows))]
+/// 其余平台无屏读。
+#[cfg(not(any(windows, target_os = "macos")))]
 fn poll_menu_options(
     _pid: u32,
 ) -> Result<Option<Vec<crate::inject::dialog::DialogOption>>, String> {
@@ -14458,7 +18437,6 @@ pub async fn session_mode_menu_read(
     else {
         return bad_request();
     };
-
     if device_identity(&st, &headers).is_none() {
         return forbidden_defense();
     }
@@ -14466,7 +18444,15 @@ pub async fn session_mode_menu_read(
         Ok(permit) => permit,
         Err(response) => return response,
     };
-    let found = policy::spawn_blocking(_policy_permit.clone(), move || _policy_session).await;
+    let probe_st = st.clone();
+    let probe_sid = sid.clone();
+    let found = tokio::task::spawn_blocking(move || {
+        (probe_st.session_source)()
+            .sessions
+            .into_iter()
+            .find(|s| s.id == probe_sid)
+    })
+    .await;
     let session = match found {
         Ok(Some(s)) => s,
         Ok(None) => return mode_menu_err(StatusCode::NOT_FOUND, "no_session", None),
@@ -14485,60 +18471,64 @@ pub async fn session_mode_menu_read(
     let pid = session.pid;
     let read_sid = sid.clone();
     let read_st = st.clone();
-    let r = policy::spawn_blocking(
-        _policy_permit.clone(),
-        move || -> (String, Vec<serde_json::Value>) {
-            let Some(lines) = (read_st.screen_probe)(read_sid.as_str(), pid) else {
-                return ("none".to_string(), Vec::new());
+    let r = tokio::task::spawn_blocking(
+        move || -> (String, Vec<serde_json::Value>, Option<String>) {
+            let Some(_guard) = crate::inject::queue::try_acquire_inflight(&read_sid) else {
+                return ("busy".to_string(), Vec::new(), None);
             };
-            let lowered: Vec<String> = lines.iter().map(|l| l.to_lowercase()).collect();
-            match crate::inject::mode::codex_overlay_kind(&lowered) {
-                Some(crate::inject::mode::CodexOverlay::PermissionMenu) => {
-                    let items = crate::inject::mode::codex_menu_options(&lines, &lowered)
-                        .unwrap_or_default()
-                        .iter()
-                        .map(|o| {
-                            serde_json::json!({
-                                "number": o.number,
-                                "label": o.label,
-                                "highlighted": o.highlighted,
-                            })
+            #[cfg(target_os = "macos")]
+            let _target_scope = crate::inject::macos_console::ScopedScreenTarget::begin();
+            let Some(lines) = (read_st.screen_probe)(read_sid.as_str(), pid) else {
+                return ("screen_unavailable".to_string(), Vec::new(), None);
+            };
+            #[cfg(target_os = "macos")]
+            if read_st.injector.requires_bound_target()
+                && crate::inject::macos_console::ScreenReadTarget::current(pid).is_none()
+            {
+                return ("screen_unavailable".to_string(), Vec::new(), None);
+            }
+            let snapshot = codex_menu_screen_snapshot(&read_sid, pid, &lines);
+            let identity = observe_menu_screen(&read_st.capability_table, &read_sid, pid, &lines);
+            if let Some((stage, options, _)) = snapshot {
+                let items = options
+                    .iter()
+                    .map(|option| {
+                        serde_json::json!({
+                            "number": option.number,
+                            "label": option.label,
+                            "highlighted": option.highlighted,
                         })
-                        .collect();
-                    ("menu".to_string(), items)
-                }
-                Some(crate::inject::mode::CodexOverlay::FullAccessConfirm) => {
-                    // 确认框：用簇解析（与 poll_confirm_cluster 同源）
-                    let items = crate::inject::dialog::parse_dialog_clusters(&lines)
-                        .into_iter()
-                        .find(|c| {
-                            c.iter().any(|o| {
-                                o.label
-                                    .to_lowercase()
-                                    .contains(crate::inject::mode::FULL_ACCESS_AFFIRMATIVE_KEYWORD)
-                            })
-                        })
-                        .unwrap_or_default()
-                        .iter()
-                        .map(|o| {
-                            serde_json::json!({
-                                "number": o.number,
-                                "label": o.label,
-                                "highlighted": o.highlighted,
-                            })
-                        })
-                        .collect();
-                    ("confirm".to_string(), items)
-                }
-                None => ("none".to_string(), Vec::new()),
+                    })
+                    .collect();
+                (stage, items, identity)
+            } else {
+                let lowered = lines
+                    .iter()
+                    .map(|line| line.to_lowercase())
+                    .collect::<Vec<_>>();
+                let uncertain = crate::inject::mode::codex_overlay_kind(&lowered).is_some()
+                    && !crate::inject::mode::codex_composer_present(&lines);
+                (
+                    if uncertain {
+                        "screen_unavailable"
+                    } else {
+                        "none"
+                    }
+                    .to_string(),
+                    Vec::new(),
+                    None,
+                )
             }
         },
     )
     .await;
     match r {
-        Ok((status, items)) => json_no_store(
+        Ok((status, _, _)) if status == "busy" || status == "screen_unavailable" => {
+            mode_menu_err(StatusCode::CONFLICT, &status, None)
+        }
+        Ok((status, items, identity)) => json_no_store(
             StatusCode::OK,
-            serde_json::json!({ "status": status, "options": items }),
+            serde_json::json!({ "status": status, "options": items, "screenIdentity": identity }),
         ),
         Err(e) => {
             log::error!("session-mode/menu 读取任务异常: {e}");
@@ -14553,7 +18543,6 @@ pub async fn session_mode_switch(
     Json(req): Json<SessionModeReq>,
 ) -> Response {
     let sid = req.session_id.trim().to_string();
-
     let target = req.target.trim().to_string();
     // 裁7：退役档在此**不可解析**（MamMode::parse 无对应 wire 词）→ 400
     let Some(mode) = crate::inject::mode::MamMode::parse(&target) else {
@@ -14569,82 +18558,100 @@ pub async fn session_mode_switch(
     if sid.is_empty() {
         return bad_request();
     }
+    // 模式切换还须核验终端 PID，不能降级为按裸会话 ID 查找。
+    let identity_requested = mode_identity_present(&req);
+    let expected_host = req
+        .expected_host_id
+        .as_ref()
+        .and_then(|v| v.as_deref())
+        .unwrap_or_default();
+    if let Some(response) = confirmed_host_guard(&st, expected_host) {
+        return response;
+    }
+    let tools = normalize_tool_param(req.agent_type.as_ref().and_then(|value| value.as_ref()));
+    if tools.is_empty() {
+        return tool_required_response();
+    }
+    if tools[0] == "opencode" {
+        return legacy_disabled_response();
+    }
+    let expected_pid = match req.expected_pid.as_ref().and_then(|value| *value) {
+        Some(pid) if pid > 0 => Some(pid),
+        _ => return target_changed_response(),
+    };
     let Some((device_id, device_name)) = device_identity(&st, &headers) else {
         return forbidden_defense();
     };
-    let (_policy_permit, _policy_session) = match legacy_policy_permit(&st, &sid).await {
-        Ok(permit) => permit,
-        Err(response) => return response,
-    };
-    // 任务 8 旧路径防双投屏障：切档也是旧写入口（终端键序）——取同会话 read permit
-    // 持到注入与落账结束；归属复查在会话查找的**同一 spawn_blocking 临界区**内
-    // （先于组推断与任何屏读）。
-    let _native_permit = st.opencode_native.try_legacy_permit(&sid).await;
-    // 会话查找 + 组推断 + 序列构造（一个 spawn_blocking；锁纪律同 approve）
+    // 会话查找 + 组推断 + 序列构造（一个 spawn_blocking；锁纪律同 approve）；
+    // 动作路径（写终端换模式）：取新鲜快照
     let probe_st = st.clone();
     let probe_sid = sid.clone();
-    let lookup =
-        match policy::spawn_blocking(_policy_permit.clone(), move || -> Result<_, String> {
-            let session = _policy_session.ok_or_else(|| "no_session".to_string())?;
-            // ===== 任务 8：原生归属屏障（同临界区复查，先于组推断/屏读/注入）=====
-            // 已归 Native 的会话：切档键序永不交付给旧 FIFO（409 OC_ROUTE_CHANGED）。
-            // M-2：归属读失败按内部错误上行（不得当成「未归原生」放行）。
-            match native_owned(&probe_st, &probe_sid) {
-                Ok(true) => return Err(super::opencode_native::ROUTE_CHANGED_ERR.to_string()),
-                Ok(false) => {}
-                Err(e) => {
-                    log::error!("session-mode/switch 原生归属读取失败（会话 {probe_sid}）: {e}");
-                    return Err("internal".to_string());
-                }
+    let probe_tools = tools.clone();
+    let probe_pid = expected_pid;
+    let lookup = match tokio::task::spawn_blocking(move || -> Result<_, String> {
+        let session = select_mode_session(
+            probe_st.fresh_session_source().sessions,
+            &probe_sid,
+            &probe_tools,
+            probe_pid,
+        )
+        .map_err(|err| err.code().to_string())?;
+        let tool = session.agent_type.tool_id().to_string();
+        // codex APP 止血门（Task 3）：门位 = 会话定位后、组推断与**任何屏读/注入之前**
+        //（下方的 read_mode_from_screen 对 APP 会话就是 AttachConsole 0x80070006 的
+        // 错误通道）。错误码经 Err 串上行，审计 + 409 回执在 lookup 的拒绝分支。
+        if codex_app_form(&session) {
+            return Err(APP_FORM_PENDING_CODE.to_string());
+        }
+        // 组推断（旧客户端不带 group 的兼容口径；显式 group 必须存在于结构）
+        let group = crate::inject::mode::resolve_group(&tool, requested_group, mode)
+            .map_err(|_| "no_mechanism".to_string())?;
+        // 该组里这一档是否可选（不可选 = 如实拒绝，附组内给出的原因）
+        let spec = crate::inject::mode::mode_structure(&tool)
+            .group(group)
+            .ok_or_else(|| "no_mechanism".to_string())?;
+        if let Some(tier) = spec.tiers.iter().find(|t| t.mode == mode) {
+            if !tier.selectable {
+                log::debug!("切档不可选（{tool}/{}）：{mode:?}", group.wire());
+                return Err("no_mechanism".to_string());
             }
-            let tool = session.agent_type.tool_id().to_string();
-            // codex APP 止血门（Task 3）：门位 = 会话定位后、组推断与**任何屏读/注入之前**
-            //（下方的 read_mode_from_screen 对 APP 会话就是 AttachConsole 0x80070006 的
-            // 错误通道）。错误码经 Err 串上行，审计 + 409 回执在 lookup 的拒绝分支。
-            if codex_app_form(&session) {
-                return Err(APP_FORM_PENDING_CODE.to_string());
-            }
-            // 组推断（旧客户端不带 group 的兼容口径；显式 group 必须存在于结构）
-            let group = crate::inject::mode::resolve_group(&tool, requested_group, mode)
-                .map_err(|_| "no_mechanism".to_string())?;
-            // 该组里这一档是否可选（不可选 = 如实拒绝，附组内给出的原因）
-            let spec = crate::inject::mode::mode_structure(&tool)
-                .group(group)
-                .ok_or_else(|| "no_mechanism".to_string())?;
-            if let Some(tier) = spec.tiers.iter().find(|t| t.mode == mode) {
-                if !tier.selectable {
-                    log::debug!("切档不可选（{tool}/{}）：{mode:?}", group.wire());
-                    return Err("no_mechanism".to_string());
-                }
-            }
-            let plan = crate::inject::mode::mode_switch_plan(&tool, group, mode).map_err(|r| {
-                log::debug!("切档不可用（{tool}/{}）：{r:?}", group.wire());
-                "no_mechanism".to_string()
-            })?;
-            // 组内目标档的**屏显标签**（回执与按钮标签同源）
-            let label = spec
-                .tiers
-                .iter()
-                .find(|t| t.mode == mode)
-                .map(|t| t.label)
-                .unwrap_or_else(|| mode.label());
-            let readback = crate::inject::mode::mode_readback_supported(&tool);
-            // 切档前的当前档（步进组的预期档要按环序算）——屏读一次
-            let before = read_mode_from_screen(&probe_st, &session, &tool, readback);
-            Ok((session, tool, group, plan, readback, label, before))
-        })
-        .await
+        }
+        let plan = crate::inject::mode::mode_switch_plan(&tool, group, mode).map_err(|r| {
+            log::debug!("切档不可用（{tool}/{}）：{r:?}", group.wire());
+            "no_mechanism".to_string()
+        })?;
+        if cfg!(target_os = "macos")
+            && !matches!(tool.as_str(), "kimi" | "codex")
+            && matches!(plan, crate::inject::mode::ModeSwitchPlan::Menu { .. })
         {
-            Ok(v) => v,
-            Err(e) => {
-                log::error!("session-mode 会话扫描任务异常: {e}");
-                return json_no_store(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    serde_json::json!({ "error": "internal" }),
-                );
-            }
-        };
-    let (session, tool, group, plan, readback, label, before) = match lookup {
+            return Err("no_mechanism".to_string());
+        }
+        // 组内目标档的**屏显标签**（回执与按钮标签同源）
+        let label = spec
+            .tiers
+            .iter()
+            .find(|t| t.mode == mode)
+            .map(|t| t.label)
+            .unwrap_or_else(|| mode.label());
+        let readback = crate::inject::mode::mode_readback_supported(&tool);
+        // 切档前的当前档（步进组的预期档要按环序算）——屏读一次
+        let before = read_mode_from_screen(&probe_st, &session, &tool, readback);
+        Ok((session, tool, group, plan, readback, label, before))
+    })
+    .await
+    {
+        Ok(v) => v,
+        Err(e) => {
+            log::error!("session-mode 会话扫描任务异常: {e}");
+            return json_no_store(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                serde_json::json!({ "error": "internal" }),
+            );
+        }
+    };
+    // `before` = lookup 阶段的**过期基线**，仅保留供查找期语义说明；切档的预期档
+    // 一律用持锁重读（Important 7），故此值在动作路径不再被消费。
+    let (session, tool, group, plan, readback, label, _before) = match lookup {
         Ok(v) => v,
         Err(code) => {
             // codex APP 止血门（Task 3）：409 + 审计（其余校验失败码维持零审计口径
@@ -14669,16 +18676,17 @@ pub async fn session_mode_switch(
                 audit_app_form_pending(&st, &device_id, &device_name, &sid, &audit_content, "mode");
                 return app_form_pending_response();
             }
-            // 任务 8：原生归属屏障拒绝——统一 409 OC_ROUTE_CHANGED 回执（零注入零审计）
-            if code == super::opencode_native::ROUTE_CHANGED_ERR {
-                return super::opencode_native::route_changed_response();
+            // **C08 / T01**：目标身份不符一律可识别拒绝且零写。tool_required /
+            // tool_mismatch / target_changed 使用与 C04 同族的响应形状；no_session
+            // 维持 404。拒绝发生在任何屏读/注入/审计之前。
+            if code == "tool_required" {
+                return tool_required_response();
             }
-            // M-2：归属读失败（fail-closed）——内部错误，绝不按「未归原生」继续
-            if code == "internal" {
-                return json_no_store(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    serde_json::json!({ "error": "internal" }),
-                );
+            if code == "tool_mismatch" {
+                return tool_mismatch_response();
+            }
+            if code == "target_changed" {
+                return target_changed_response();
             }
             let status = if code == "no_session" {
                 StatusCode::NOT_FOUND
@@ -14702,30 +18710,91 @@ pub async fn session_mode_switch(
     // 待决时 kimi 的切档注入（恒含回车）会被问答框解释为「选中高亮项」污染待决态
     // （戊探D ×2）→ **含回车整条硬拒绝**（spec §4）。codex 的问答弹窗是编号对话框，
     // 落在对话框在场格，无需第二判据。判定表：busy 一律放行（裁17）。
+    // 运行中门与屏读无关：先判，避免「无屏读」把明确的忙拒绝伪装成屏不可用。
+    let is_running = crate::inject::queue::is_running(&session.status);
+    if crate::inject::mode::mode_switch_block(&tool, group, mode, is_running, false, false)
+        == Some(crate::inject::mode::SwitchBlock::CodexPlanBusy)
+    {
+        return json_no_store(
+            StatusCode::OK,
+            serde_json::json!({
+                "status": "failed",
+                "error": "RAPI_MODE_BUSY: codex 运行中不接受模式切换（shift+tab），请等回合结束后重试",
+            }),
+        );
+    }
     let probe_st = st.clone();
     let probe_pid = session.pid;
     let probe_sid_for_log = sid.clone();
-    let dialog_options = match policy::spawn_blocking(_policy_permit.clone(), move || {
-        (probe_st.dialog_probe)(probe_sid_for_log.as_str(), probe_pid)
-    })
-    .await
-    {
-        Ok(v) => v,
-        Err(e) => {
-            // 探针任务本身 panic（join 失败）：按「无法判定」处理（放行 + 未检测标注），
-            // 不把基础设施异常转成对用户的拒绝
-            log::error!("session-mode 对话框在场探测任务异常: {e}");
-            None
-        }
-    };
-    let dialog_checked = dialog_options.is_some();
-    let dialog_blocked = crate::inject::dialog::blocks_control_injection(dialog_options.as_deref());
+    #[cfg(target_os = "macos")]
+    let probe_tool = tool.clone();
+    let (dialog_options, screen_interaction, screen_unavailable) =
+        match tokio::task::spawn_blocking(move || {
+            #[cfg(target_os = "macos")]
+            {
+                match (probe_st.screen_probe)(probe_sid_for_log.as_str(), probe_pid) {
+                    Some(lines) => {
+                        // Kimi 权限菜单同样是「活动交互面板」：即使不进审批选项
+                        // 解析器，也必须按对话框在场阻断控制类注入。
+                        let kimi_menu =
+                            probe_tool == "kimi" && macos_kimi_permission_window(&lines).is_some();
+                        let options = macos_approval_dialog_options(&lines)
+                            .or_else(|| kimi_menu.then(Vec::new));
+                        (
+                            options,
+                            kimi_menu || !macos_mode_screen_safe(&probe_tool, &lines),
+                            false,
+                        )
+                    }
+                    None => (None, false, true),
+                }
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                (
+                    (probe_st.dialog_probe)(probe_sid_for_log.as_str(), probe_pid),
+                    false,
+                    false,
+                )
+            }
+        })
+        .await
+        {
+            Ok(v) => v,
+            Err(e) => {
+                // 探针任务本身 panic（join 失败）：按「无法判定」处理（放行 + 未检测标注），
+                // 不把基础设施异常转成对用户的拒绝
+                log::error!("session-mode 对话框在场探测任务异常: {e}");
+                (None, false, true)
+            }
+        };
+    if cfg!(target_os = "macos") && screen_unavailable {
+        return json_no_store(
+            StatusCode::CONFLICT,
+            serde_json::json!({ "status": "held", "error": "screen_unavailable" }),
+        );
+    }
+    // 屏读有内容但无法证明安全输入区（且没有可解析的编号对话框）：同样拒绝盲发，
+    // 但与「待决对话框」区分开——编号正文不是对话框，原因是输入区不可证。
+    if cfg!(target_os = "macos") && screen_interaction && dialog_options.is_none() {
+        return json_no_store(
+            StatusCode::CONFLICT,
+            serde_json::json!({
+                "status": "held",
+                "error": "screen_unavailable",
+                "reason": "INJECT_SCREEN_UNVERIFIED: 无法确认终端安全输入区（屏读未见空输入框），已拒绝盲发——请到终端操作",
+            }),
+        );
+    }
+    let dialog_checked = dialog_options.is_some() || screen_interaction;
+    let dialog_blocked = screen_interaction
+        || crate::inject::dialog::blocks_control_injection(dialog_options.as_deref());
     // kimi × 问答待决（消息尾部形态；只对 kimi 读页——判定表只消费 kimi 格）
     let question_pending = if tool == "kimi" {
         let ms = st.clone();
         let p_sid = sid.clone();
         let p_tool = tool.clone();
-        match policy::spawn_blocking(_policy_permit.clone(), move || {
+        match tokio::task::spawn_blocking(move || {
             (ms.message_source)(&p_tool, &p_sid, QUESTION_SCAN_TAIL_LIMIT)
                 .map(|p| pending_question_tail_index(&p.messages).is_some())
                 .unwrap_or(false)
@@ -14783,7 +18852,7 @@ pub async fn session_mode_switch(
                 StatusCode::OK,
                 serde_json::json!({
                     "status": "failed",
-                    "error": "codex 运行中不接受模式切换（shift+tab），请等回合结束后重试",
+                    "error": "RAPI_MODE_BUSY: codex 运行中不接受模式切换（shift+tab），请等回合结束后重试",
                 }),
             );
         }
@@ -14797,19 +18866,284 @@ pub async fn session_mode_switch(
     // 注入闭包内的工具名副本（闭包 move 走了 tool，审计与回读还要用原值）
     let tool_for_inject = tool.clone();
     let group_for_inject = group;
+    // Important 7：注入闭包内要重读基线并跑有界回读——带上工具/组/目标/会话副本
+    let mode_for_inject = mode;
+    let confirmed_step_from = req
+        .expected_current
+        .as_deref()
+        .and_then(crate::inject::mode::MamMode::parse);
+    let confirmed_step_widen = req.confirm_widen;
+    let readback_for_inject = readback;
+    let plan_label = label.to_string();
     // codex toggle 臂的屏读缝要的 sid 副本（闭包 move 走 sid 前再克隆一份；st 是
     // Arc 每处各自 clone）
     let switch_sid_for_screen = sid.clone();
     // 屏读缝专用的 st 副本（spawn_blocking 是 move 闭包——闭包内再 clone 外层 st
     // 会把外层 st 一起 move 走，审计/回读段还要用它，故在闭包外备好）
     let screen_st = st.clone();
+    #[cfg(target_os = "macos")]
+    let switch_audit = (
+        device_id.clone(),
+        device_name.clone(),
+        tool.clone(),
+        mode_audit_content(group, label),
+    );
+    // **C08 / T01 首副作用边界复核**：注入闭包内（已持 INFLIGHT）重新按冻结身份
+    // 解析目标——探测与注入之间进程被 resume/替换或宿主换绑时，**零投递**。
+    // 拒绝用独立前缀上报：外层据此返回 4xx 拒绝（与投递失败 200 failed 分开），
+    // 不落审计、不进入任何注入。
+    const MODE_TARGET_REJECT: &str = "mode_target_reject:";
+    let inject_identity = identity_requested;
+    let inject_tools = tools.clone();
+    let inject_pid = expected_pid;
+    let inject_expected_host = req
+        .expected_host_id
+        .as_ref()
+        .and_then(|value| value.as_deref())
+        .unwrap_or("")
+        .to_string();
     // ===== 注入：三路（Key / Text / Menu 两段式/三段式）=====
     //
     // 忙让位（None 哨兵）表达为外层 Option 的 `?`：None = 忙（不投递亦不落审计），
     // Some(inner) = 真投递（inner 是投递结果）
-    let attempt = policy::spawn_blocking(_policy_permit.clone(), move || {
+    let attempt = tokio::task::spawn_blocking(move || {
         let _guard = crate::inject::queue::try_acquire_inflight(&switch_sid)?;
-        Some(match plan {
+        #[cfg(target_os = "macos")]
+        let _target_scope = crate::inject::macos_console::ScopedScreenTarget::begin();
+        if inject_identity {
+            if confirmed_host_guard(&screen_st, &inject_expected_host).is_some() {
+                return Some((
+                    Err(format!("{MODE_TARGET_REJECT}host_changed")),
+                    None,
+                    None,
+                    None,
+                    false,
+                    false,
+                ));
+            }
+            // **同一份新鲜快照**同时用于身份/实例与健康度判定（探测后、注入前）。
+            let snapshot = screen_st.fresh_session_source();
+            let current = match select_mode_session(
+                snapshot.sessions,
+                &switch_sid,
+                &inject_tools,
+                inject_pid,
+            ) {
+                Ok(session) => session,
+                Err(err) => {
+                    return Some((
+                        Err(format!("{MODE_TARGET_REJECT}{}", err.code())),
+                        None,
+                        None,
+                        None,
+                        false,
+                        false,
+                    ));
+                }
+            };
+            if current.pid != pid || current.agent_type.tool_id() != tool_for_inject.as_str() {
+                return Some((
+                    Err(format!("{MODE_TARGET_REJECT}target_changed")),
+                    None,
+                    None,
+                    None,
+                    false,
+                    false,
+                ));
+            }
+            if codex_app_form(&current) {
+                return Some((
+                    Err(format!("{MODE_TARGET_REJECT}{APP_FORM_PENDING_CODE}")),
+                    None,
+                    None,
+                    None,
+                    false,
+                    false,
+                ));
+            }
+        }
+        #[cfg(target_os = "macos")]
+        let initial_mode_screen = match (screen_st.screen_probe)(&switch_sid_for_screen, pid) {
+            None => {
+                return Some((
+                    Err(format!("{MODE_TARGET_REJECT}screen_unavailable")),
+                    None,
+                    None,
+                    None,
+                    false,
+                    false,
+                ));
+            }
+            Some(lines) if !macos_mode_screen_safe(&tool_for_inject, &lines) => {
+                return Some((
+                    Err(format!("{MODE_TARGET_REJECT}blocked_by_dialog")),
+                    None,
+                    None,
+                    None,
+                    false,
+                    false,
+                ));
+            }
+            Some(lines) => lines,
+        };
+        // **Important 7 + review Important 1**：lookup 阶段的 `before` 是锁外快照，
+        // 取锁到投递之间可能已被并发切档改写。只有**步进组**（claude/opencode）的
+        // 预期档依赖切前当前档，才在持锁后重读基线；直达组（codex/kimi）的预期
+        // 档 = 目标档，多读一帧会打乱既有屏序（Codex 差分前读 / Kimi 菜单失败
+        // 用例的探针次数），故一律不读。macOS 已读过的 initial_mode_screen 复用。
+        let needs_locked_baseline =
+            crate::inject::mode::is_step_group(&tool_for_inject, group_for_inject);
+        #[cfg(target_os = "macos")]
+        let locked_before = if needs_locked_baseline {
+            crate::inject::mode::parse_axis_from_screen(
+                &tool_for_inject,
+                group_for_inject,
+                &initial_mode_screen,
+            )
+        } else {
+            None
+        };
+        #[cfg(not(target_os = "macos"))]
+        let locked_before = if needs_locked_baseline {
+            read_screen_for_readback(
+                &screen_st,
+                switch_sid_for_screen.as_str(),
+                pid,
+                readback_for_inject,
+            )
+            .and_then(|lines| {
+                crate::inject::mode::parse_axis_from_screen(
+                    &tool_for_inject,
+                    group_for_inject,
+                    &lines,
+                )
+            })
+        } else {
+            None
+        };
+        // **T5 P1 口径（评审确认）**：区分「输入上下文是否安全发键」与「当前档是否
+        // 可识别」。上下文可靠时，一次相对步进是允许的；当前档未知**不阻止**发送，
+        // 而是让回读降级为 Unverifiable（expected=None → 只读一拍、不谎报成功）。
+        // 因此这里只要求**输入区证据**（同帧活动输入区），不要求档位识别。
+        #[cfg(not(target_os = "macos"))]
+        if needs_locked_baseline {
+            let input_proven = read_screen_for_readback(
+                &screen_st,
+                switch_sid_for_screen.as_str(),
+                pid,
+                readback_for_inject,
+            )
+            .is_some_and(|lines| {
+                crate::inject::mode::screen_has_input_context(&tool_for_inject, &lines)
+            });
+            if !input_proven {
+                return Some((
+                    Err(format!("{MODE_TARGET_REJECT}input_not_proven")),
+                    None,
+                    None,
+                    None,
+                    false,
+                    false,
+                ));
+            }
+        }
+        // **macOS 未知档口径**（P1，与前端同一政策）：opencode/kimi 的模式轴允许
+        // 「已证安全的相对动作 + 有界回读」（expected=None → Unverifiable，不推算
+        // 目标、不重复按键）；claude 的环含完全信任档 → 未知时拒绝。
+        #[cfg(target_os = "macos")]
+        if needs_locked_baseline && locked_before.is_none() && tool_for_inject.as_str() == "claude"
+        {
+            return Some((
+                Err(format!("{MODE_TARGET_REJECT}current_unknown")),
+                None,
+                None,
+                None,
+                false,
+                false,
+            ));
+        }
+        let touched = std::cell::Cell::new(false);
+        // **锁内帧**（P1）：verified_read 的 verify 回调把**平台锁内的最终屏**
+        // 存下来，既决定写资格（回调返回值），也作为模式基线——锁外预读帧不得
+        // 充当基线（等锁期间终端可能已切档/换屏）。
+        #[allow(clippy::redundant_clone)]
+        let locked_frame: std::cell::RefCell<Option<Vec<String>>> = std::cell::RefCell::new(None);
+        let _ = &locked_frame; // macOS 不消费锁内帧（底层已用绑定目标复核）
+                               // 角色标记是线程局部状态：进入本请求先清掉任何残留（上一次编排异常时
+                               // 可能未消费），保证本次首个写入的 selected/final_key 判定只反映本次动作。
+        let _ = crate::inject::mode::take_final_confirm_role();
+        // 第八轮复审 Important 1：非 macOS 的写入/复位分离——写入已成功而复位
+        // 失败时，不得压成普通投递失败（会丢失 key_sent 与回读、审计语义）。
+        // 复位故障单独收集，最终以 key_sent + release 提示如实回报。
+        let release_fault = std::cell::Cell::new(None::<u32>);
+        // 最后已写阶段（由各步真实写入推进，不靠 touched 推断零写）
+        let written_stage = std::cell::Cell::new(None::<crate::inject::queue::WriteStage>);
+        // **独立写入事实**（P1 复审）：任何实际写入都置位——包括不推进阶段的
+        // 清理 Esc 或编排未映射动作。deliveryFact 据此判「可能已写」，绝不因
+        // stage 未推进而谎报 definitely_unsent。
+        let any_write = std::cell::Cell::new(false);
+        let send_key = |key: &str| {
+            #[cfg(target_os = "macos")]
+            let result = injector.locate_and_send_key_bound_deadline(
+                pid,
+                key,
+                &spec,
+                None,
+                crate::inject::macos_console::ScreenReadTarget::current(pid).as_ref(),
+            );
+            #[cfg(not(target_os = "macos"))]
+            let result = match injector.locate_and_send_key_spec_release(pid, key, &spec) {
+                Ok(release) => {
+                    if let Some(code) = release {
+                        release_fault.set(Some(code));
+                    }
+                    written_stage.set(Some(crate::inject::queue::WriteStage::FinalKey));
+                    any_write.set(true);
+                    Ok(())
+                }
+                Err(error) => Err(error),
+            };
+            if !result
+                .as_ref()
+                .err()
+                .is_some_and(|error| key_definitely_unsent(error))
+            {
+                touched.set(true);
+            }
+            result
+        };
+        let send_text = |text: &str| {
+            #[cfg(target_os = "macos")]
+            let result = injector.locate_and_inject_bound(
+                pid,
+                text,
+                &spec,
+                crate::inject::macos_console::ScreenReadTarget::current(pid).as_ref(),
+            );
+            #[cfg(not(target_os = "macos"))]
+            let result = match injector.locate_and_inject_spec_release(pid, text, &spec) {
+                Ok(release) => {
+                    if let Some(code) = release {
+                        release_fault.set(Some(code));
+                    }
+                    // 文本注入内嵌提交回车 → 命令已提交（Text 路 = FinalKey；
+                    // kimi 开菜单调用点随后覆盖为 MenuOpen）
+                    written_stage.set(Some(crate::inject::queue::WriteStage::FinalKey));
+                    any_write.set(true);
+                    Ok(())
+                }
+                Err(error) => Err(error),
+            };
+            if !result
+                .as_ref()
+                .err()
+                .is_some_and(|error| key_definitely_unsent(error))
+            {
+                touched.set(true);
+            }
+            result
+        };
+        let result = match plan {
             crate::inject::mode::ModeSwitchPlan::Key(key) => {
                 // **T4-F3 族隔离分派**（spec §3.1；claude/opencode 走 else 逐字保留）：
                 // codex 模式组 Key 路 = shift+tab toggle，目标档不参与按键构造但决定
@@ -14827,7 +19161,14 @@ pub async fn session_mode_switch(
                     // （闭包内用 move 副本，不动外层 `st`/`sid`——回读段还要用。）
                     let toggle_st = screen_st.clone();
                     let toggle_sid = switch_sid_for_screen.clone();
-                    let read_screen = move || (toggle_st.screen_probe)(toggle_sid.as_str(), pid);
+                    let read_screen = move || {
+                        let lines = (toggle_st.screen_probe)(toggle_sid.as_str(), pid)?;
+                        #[cfg(target_os = "macos")]
+                        if !macos_mode_screen_safe("codex", &lines) {
+                            return None;
+                        }
+                        Some(lines)
+                    };
                     let poll_st = screen_st.clone();
                     let poll_sid = switch_sid_for_screen.clone();
                     let key_delay = || {
@@ -14840,7 +19181,7 @@ pub async fn session_mode_switch(
                         send: |key: &str| {
                             // 生产 2 记录形态零改动（M-2）：发键仍走
                             // `locate_and_send_key_spec`，成功后 SUBMIT_DELAY_MS
-                            let r = injector.locate_and_send_key_spec(pid, key, &spec);
+                            let r = send_key(key);
                             if r.is_ok() {
                                 key_delay();
                             }
@@ -14862,24 +19203,111 @@ pub async fn session_mode_switch(
                         &mut terminal,
                     )
                     .map(InjectAttempt::CodexModeToggle)
-                } else {
-                    injector
-                        .locate_and_send_key_spec(pid, key, &spec)
+                } else if needs_locked_baseline {
+                    // **同锁内输入区复核**（P1）：步进组的 shift+tab/tab 必须经过
+                    // Windows 的「同一控制台锁 + 同一 attach 内读屏→验证→发键」原语，
+                    // 锁外预读不足以覆盖「等锁期间终端结构改变」。验证不过 → 零键。
+                    #[cfg(not(target_os = "macos"))]
+                    {
+                        let tool_id = tool_for_inject.clone();
+                        let verify = |lines: &[String]| -> Result<(), String> {
+                            *locked_frame.borrow_mut() = Some(lines.to_vec());
+                            if tool_id == "claude"
+                                && !claude_step_confirmed(
+                                    lines,
+                                    group_for_inject,
+                                    confirmed_step_from,
+                                    mode_for_inject,
+                                    identity_requested,
+                                    confirmed_step_widen,
+                                )
+                            {
+                                return Err(
+                                    "INJECT_SCREEN_ABORT: 模式已变化或未确认，请重新核对终端"
+                                        .into(),
+                                );
+                            }
+                            if mode_step_final_screen_safe(&tool_id, group_for_inject, lines) {
+                                Ok(())
+                            } else {
+                                // 复用既有 INJECT_SCREEN_ABORT 语义（写前零写哨兵）。
+                                Err("INJECT_SCREEN_ABORT: 锁内屏缺少完整输入区结构——未发任何键"
+                                    .into())
+                            }
+                        };
+                        record_verified_mode_write(
+                            injector.locate_and_send_key_verified_read_release(
+                                pid,
+                                key,
+                                &spec,
+                                None,
+                                &verify,
+                                &|| Ok(()),
+                            ),
+                            &release_fault,
+                            &written_stage,
+                            &any_write,
+                            &touched,
+                        )
                         .map(|()| InjectAttempt::Plain)
+                    }
+                    #[cfg(target_os = "macos")]
+                    {
+                        let verify = |lines: &[String]| -> Result<(), String> {
+                            if tool_for_inject == "claude"
+                                && !claude_step_confirmed(
+                                    lines,
+                                    group_for_inject,
+                                    confirmed_step_from,
+                                    mode_for_inject,
+                                    identity_requested,
+                                    confirmed_step_widen,
+                                )
+                            {
+                                return Err(
+                                    "INJECT_SCREEN_ABORT: 模式已变化或未确认，请重新核对终端"
+                                        .into(),
+                                );
+                            }
+                            if macos_mode_screen_safe(&tool_for_inject, lines)
+                                && mode_step_final_screen_safe(
+                                    &tool_for_inject,
+                                    group_for_inject,
+                                    lines,
+                                )
+                            {
+                                *locked_frame.borrow_mut() = Some(lines.to_vec());
+                                Ok(())
+                            } else {
+                                Err("INJECT_SCREEN_ABORT: 锁内屏缺少安全输入区——未发任何键".into())
+                            }
+                        };
+                        let target = crate::inject::macos_console::ScreenReadTarget::current(pid);
+                        let result = injector.locate_and_send_key_bound_deadline_checked(
+                            pid,
+                            key,
+                            &spec,
+                            None,
+                            target.as_ref(),
+                            Some(&verify),
+                            &|| Ok(()),
+                        );
+                        if result.is_ok() {
+                            touched.set(true);
+                        }
+                        result.map(|()| InjectAttempt::Plain)
+                    }
+                } else {
+                    send_key(key).map(|()| InjectAttempt::Plain)
                 }
             }
             crate::inject::mode::ModeSwitchPlan::Text(cmd) => {
                 // 斜杠命令按**纯文本注入 + 提交回车**（不走 [mobile] 前缀——那是用户
-                // 消息的语义；斜杠命令是控制指令，加前缀会让命令失效）
-                injector
-                    .locate_and_inject_spec(pid, cmd, &spec)
-                    .and_then(|()| {
-                        std::thread::sleep(std::time::Duration::from_millis(
-                            crate::inject::families::SUBMIT_DELAY_MS,
-                        ));
-                        injector.locate_and_send_key_spec(pid, "enter", &spec)
-                    })
-                    .map(|()| InjectAttempt::Plain)
+                // 消息的语义；斜杠命令是控制指令，加前缀会让命令失效）。
+                // Critical 3：send_text 走 inject_text_spec，已内嵌唯一一次提交 Enter；
+                // 非 macOS 分支原「sleep + 补发 enter」是双回车，已删除。macOS 臂本来就
+                // 早退 Ok（结构上无第二 Enter），保持不动。
+                send_text(cmd).map(|()| InjectAttempt::Plain)
             }
             crate::inject::mode::ModeSwitchPlan::Menu { open, target } => {
                 if tool_for_inject == "codex" {
@@ -14887,15 +19315,34 @@ pub async fn session_mode_switch(
                     // 段 1 开菜单都在 [`run_codex_permission_stages`] 内（open_menu
                     // 闭包注入本命令）。此处**不得**再预注入一遍（同命令两次投递 =
                     // 菜单被 esc/回车错序搅乱——正是本批要消灭的事故形态）。
-                    menu_stages(
-                        &tool_for_inject,
-                        group_for_inject,
-                        target,
-                        open,
-                        pid,
-                        &spec,
-                        &injector,
-                    )
+                    #[cfg(target_os = "macos")]
+                    {
+                        macos_codex_menu_stages(
+                            &screen_st,
+                            &switch_sid_for_screen,
+                            pid,
+                            target,
+                            open,
+                            &spec,
+                            &*injector,
+                            &touched,
+                        )
+                    }
+                    #[cfg(not(target_os = "macos"))]
+                    {
+                        menu_stages(
+                            &tool_for_inject,
+                            group_for_inject,
+                            target,
+                            open,
+                            pid,
+                            &spec,
+                            &injector,
+                            &release_fault,
+                            &written_stage,
+                            &any_write,
+                        )
+                    }
                 } else {
                     // kimi（2026-10-06 探针会话 2.1.1 定案）：第一段 = **文本 + 提交
                     // 回车①**——2.1.1 实测：键入斜杠文本只出现**行内自动补全**（完整
@@ -14904,32 +19351,215 @@ pub async fn session_mode_switch(
                     // 确认生效。曾短暂改为「纯文本不回车」（5744e45）——探针证实纯
                     // 文本态菜单永不出现、轮询必然扑空，已回退。菜单轮询窗 3s（见
                     // timing::MENU_POLL_TOTAL_MS 的实测依据）。
-                    match injector
-                        .locate_and_inject_spec(pid, open, &spec)
-                        .and_then(|()| {
-                            std::thread::sleep(std::time::Duration::from_millis(
-                                crate::inject::families::SUBMIT_DELAY_MS,
-                            ));
-                            injector.locate_and_send_key_spec(pid, "enter", &spec)
-                        }) {
-                        Ok(()) => menu_stages(
-                            &tool_for_inject,
-                            group_for_inject,
-                            target,
-                            open,
-                            pid,
-                            &spec,
-                            &injector,
-                        ),
+                    // Critical 3：send_text 的 inject_text_spec 已内嵌回车①（开菜单的
+                    // 唯一提交）；原非 macOS 补发 enter = 回车②提前误触，已删除。
+                    // 回车②仍由闭环导航（menu_stages / macos_kimi_menu_stages）在
+                    // 屏读确认高亮落在目标档后发出，语义不变。
+                    match send_text(open) {
+                        Ok(()) => {
+                            // kimi：开菜单命令已提交（回车①）→ MenuOpen（尚未选档）
+                            #[cfg(not(target_os = "macos"))]
+                            written_stage.set(Some(crate::inject::queue::WriteStage::MenuOpen));
+                            #[cfg(target_os = "macos")]
+                            {
+                                macos_kimi_menu_stages(
+                                    &screen_st,
+                                    &switch_sid_for_screen,
+                                    pid,
+                                    group_for_inject,
+                                    target,
+                                    &spec,
+                                    &*injector,
+                                    &touched,
+                                    &initial_mode_screen,
+                                )
+                            }
+                            #[cfg(not(target_os = "macos"))]
+                            {
+                                menu_stages(
+                                    &tool_for_inject,
+                                    group_for_inject,
+                                    target,
+                                    open,
+                                    pid,
+                                    &spec,
+                                    &injector,
+                                    &release_fault,
+                                    &written_stage,
+                                    &any_write,
+                                )
+                            }
+                        }
                         Err(e) => Err(e),
                     }
                 }
             }
-        })
+        };
+        #[cfg(target_os = "macos")]
+        let result = if touched.get() {
+            result.map_err(|error| {
+                if error.starts_with("INJECT_FOCUS_DRIFT_UNCERTAIN") {
+                    error
+                } else {
+                    format!("INJECT_FOCUS_DRIFT_UNCERTAIN: 操作可能已送达，请先核对终端：{error}")
+                }
+            })
+        } else {
+            result
+        };
+        // **锁内帧决定的模式基线**（P1）：verify 已保存平台锁内最终屏；若该帧
+        // 可识别档位，以它为回读预期基准（锁外预读只作没有锁内帧时的兜底）。
+        let locked_before = {
+            #[cfg(not(target_os = "macos"))]
+            {
+                match locked_frame.borrow().as_deref() {
+                    Some(lines) => crate::inject::mode::parse_axis_from_screen(
+                        &tool_for_inject,
+                        group_for_inject,
+                        lines,
+                    ),
+                    None => locked_before,
+                }
+            }
+            #[cfg(target_os = "macos")]
+            {
+                match locked_frame.borrow().as_deref() {
+                    Some(lines) => crate::inject::mode::parse_axis_from_screen(
+                        &tool_for_inject,
+                        group_for_inject,
+                        lines,
+                    ),
+                    None => locked_before,
+                }
+            }
+        };
+        // **Important 7**：回读必须在此处（_guard + ScopedScreenTarget 尚未 drop）
+        // 完成——延迟到外层 result 处理段会让同会话的并发切档插进来进行串台。
+        // codex toggle 臂已由内核闭环，不再二次回读。
+        // Review Minor：回读异常不得吞掉「已投递」的事实——用 catch_unwind 把
+        // 回读包起来：panic 时仍返回 key_sent + 未核验提示，且下方审计照写。
+        let locked = result.as_ref().ok().and_then(|attempt| match attempt {
+            InjectAttempt::CodexModeToggle(_) => None,
+            attempt => {
+                let readback = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    let expected = crate::inject::mode::expected_mode_after(
+                        &tool_for_inject,
+                        group_for_inject,
+                        mode_for_inject,
+                        locked_before,
+                    );
+                    let rounds = crate::inject::timing::poll_rounds(
+                        crate::inject::timing::MODE_READBACK_POLL_TOTAL_MS,
+                    );
+                    // **Review Important 3**：同一个绝对截止时间同时约束拍间等待和
+                    // 底层读屏（macOS 把 remaining 传给屏读链的每条命令），而不是只
+                    // 把总窗换算成轮数。到点后不再起新拍、不再发键。
+                    let deadline = std::time::Instant::now()
+                        + std::time::Duration::from_millis(
+                            crate::inject::timing::MODE_READBACK_POLL_TOTAL_MS,
+                        );
+                    // scoped review Important 2：两端共用**同一个**原始 Instant。
+                    // 不再每拍用 now()+remaining 重建（那会延长总窗）。RAII 作用域
+                    // 让生产 screen_probe 取到同一个值；测试脚本探针不受影响。
+                    #[cfg(target_os = "macos")]
+                    let _deadline_scope =
+                        crate::inject::macos_console::ScopedReadbackDeadline::begin(deadline);
+                    #[cfg(windows)]
+                    let _deadline_scope =
+                        crate::inject::windows_console::ScopedReadbackDeadline::begin(deadline);
+                    let (outcome, timed_out) = crate::inject::mode::poll_mode_readback_until(
+                        tool_for_inject.as_str(),
+                        group_for_inject,
+                        expected,
+                        rounds,
+                        deadline,
+                        |_remaining| {
+                            read_screen_for_readback(
+                                &screen_st,
+                                switch_sid_for_screen.as_str(),
+                                pid,
+                                readback_for_inject,
+                            )
+                        },
+                        #[cfg(test)]
+                        |delay| injector.settle_mode_readback_for_test(delay),
+                        #[cfg(not(test))]
+                        std::thread::sleep,
+                    );
+                    let observed = outcome.observed;
+                    let (mut verified, mut hint) = mode_verify_receipt_with_timeout(
+                        outcome.verdict,
+                        timed_out,
+                        group_for_inject,
+                        &plan_label,
+                        plan.is_two_stage(),
+                    );
+                    if let InjectAttempt::Menu { receipt_seen } = attempt {
+                        let seen = if tool_for_inject == "kimi"
+                            && observed.is_some()
+                            && expected.is_some()
+                            && observed != expected
+                        {
+                            Some(false)
+                        } else {
+                            *receipt_seen
+                        };
+                        (verified, hint) = receipt_and_verdict(seen, verified, hint, &plan_label);
+                    }
+                    Some(ModeToggleWait::VerifiedReadback(LockedReadback {
+                        observed,
+                        verified,
+                        hint,
+                    }))
+                }))
+                .unwrap_or_else(|_| {
+                    log::error!("session-mode 锁内回读异常：投递已完成，按未核验如实回执");
+                    Some(ModeToggleWait::VerifiedReadback(LockedReadback {
+                        observed: None,
+                        verified: false,
+                        hint: serde_json::json!("切档已投递，但本次屏读回读异常——请人工核对终端"),
+                    }))
+                });
+                readback
+            }
+        });
+        #[cfg(target_os = "macos")]
+        if touched.get() {
+            let audit_result = match &result {
+                Ok(_) => "ok".to_string(),
+                Err(error) => format!("failed:{error}"),
+            };
+            endpoint_audit(
+                &screen_st,
+                &switch_audit.0,
+                &switch_audit.1,
+                &switch_audit.2,
+                &switch_sid,
+                &switch_audit.3,
+                "mode",
+                &audit_result,
+            );
+        }
+        Some((
+            result,
+            locked,
+            release_fault.get(),
+            written_stage.get(),
+            touched.get(),
+            any_write.get(),
+        ))
     })
     .await;
-    let result = match attempt {
-        Ok(Some(Ok(attempt))) => Ok(ModeToggleWait::from(attempt)),
+    // 第八轮复审 Important 1：切档已投递但复位失败 → 仍按 key_sent 回执（保留
+    // 回读与审计事实），追加复位故障提示；绝不压成 failed（否则前端显示未发送）。
+    let (result, release_fault, written_stage, wrote, any_write) = match attempt {
+        Ok(Some((Ok(attempt), locked, release, stage, wrote, any))) => (
+            Ok(locked.unwrap_or_else(|| ModeToggleWait::from(attempt))),
+            release,
+            stage,
+            wrote,
+            any,
+        ),
         // 忙让位（None 哨兵）：不落审计（无投递发生）
         Ok(None) => {
             return json_no_store(
@@ -14940,7 +19570,7 @@ pub async fn session_mode_switch(
                 }),
             );
         }
-        Ok(Some(Err(e))) => Err(e),
+        Ok(Some((Err(e), _, release, stage, wrote, any))) => (Err(e), release, stage, wrote, any),
         Err(e) => {
             log::error!("session-mode 投递任务异常: {e}");
             return json_no_store(
@@ -14949,15 +19579,44 @@ pub async fn session_mode_switch(
             );
         }
     };
+    // **首副作用边界的零写拒绝**：与「投递失败」分开——4xx 可识别拒绝，零审计、
+    // 零注入；投递失败仍走下方 200 failed + 审计。
+    if let Err(code) = &result {
+        if let Some(reject) = code.strip_prefix(MODE_TARGET_REJECT) {
+            return match reject {
+                "host_changed" => json_no_store(
+                    StatusCode::CONFLICT,
+                    serde_json::json!({
+                        "error": "host_changed",
+                        "reasonCode": "host_changed",
+                    }),
+                ),
+                "tool_mismatch" => tool_mismatch_response(),
+                "target_changed" => target_changed_response(),
+                "tool_required" => tool_required_response(),
+                "no_session" => json_no_store(
+                    StatusCode::NOT_FOUND,
+                    serde_json::json!({ "error": "no_session" }),
+                ),
+                "app_form_pending" => app_form_pending_response(),
+                _ => json_no_store(
+                    StatusCode::CONFLICT,
+                    serde_json::json!({ "error": reject, "reasonCode": reject }),
+                ),
+            };
+        }
+    }
     // 组+档进审计摘要（二维工具的组是语义的一部分：只记「切换至默认」无法区分
     // 是模式组的默认还是权限组的默认）。2026-10-10 用户指令：零投递闸移除——
     // toggle 臂恒真发键，审计摘要不再有 zero-key 标注态。**判据单点**
     // [`mode_audit_content`]——成功行与止血门拒绝行共用（账本正是拿它对账）。
+    #[cfg(not(target_os = "macos"))]
     let audit_content = mode_audit_content(group, label);
-    let (result_str, status_line) = match &result {
+    let (_result_str, status_line) = match &result {
         Ok(_) => ("ok".to_string(), "key_sent"),
         Err(e) => (format!("failed:{e}"), "failed"),
     };
+    #[cfg(not(target_os = "macos"))]
     endpoint_audit(
         &st,
         &device_id,
@@ -14966,18 +19625,57 @@ pub async fn session_mode_switch(
         &sid,
         &audit_content,
         "mode",
-        &result_str,
+        &_result_str,
     );
     match result {
-        Err(e) => json_no_store(
-            StatusCode::OK,
-            serde_json::json!({
-                "status": status_line,
-                "error": e,
-                // 丁T3：失败态也如实携带守卫信息（前端可区分「拒于对话框」与「投递失败」）
-                "dialogChecked": dialog_checked,
-            }),
-        ),
+        Err(e) => {
+            // 第九轮复审 Important 2：菜单/多步路径**先写过再失败**时，错误回执必须
+            // 携带已写阶段与独立复位警告——否则前端只看到「failed」，丢失
+            // 「草稿已写 / 菜单已开 / 变更已提交」事实。
+            let stage = written_stage.map(|s| s.wire());
+            // 已写事实 = 显式写入记录 或 旧 touched 标记（两者任一）
+            let wrote = wrote || written_stage.is_some();
+            // **deliveryFact 是权威三态**（P1 复审）：writtenStage/releaseWarning 全 null
+            // 不等于确定零写——macOS 的 INJECT_FOCUS_DRIFT_UNCERTAIN 就是「可能已送达
+            // 但无阶段记录」。前端只对 definitely_unsent 放行重试。
+            // 可能已送达 = 已有写入 或 平台明确报告「操作可能已送达」
+            // （macOS INJECT_FOCUS_DRIFT_UNCERTAIN 支路无阶段记录但可能已发）。
+            // **任何实际写入**（含不推进阶段的清理 Esc）与已捕获的复位故障都算
+            // 可能已送达；平台明确报告「可能已送达」同理。
+            let possibly = wrote
+                || any_write
+                || release_fault.is_some()
+                || e.starts_with("INJECT_FOCUS_DRIFT_UNCERTAIN")
+                // **T9 P1-1**：错误本身携带结构化写事实（写后失败/部分写）时，
+                // 即使调用点未更新 any_write，也必须报 possibly_delivered。
+                || release_error_may_have_written(&e);
+            let delivery_fact = if possibly {
+                "possibly_delivered"
+            } else {
+                "definitely_unsent"
+            };
+            json_no_store(
+                StatusCode::OK,
+                serde_json::json!({
+                    "status": status_line,
+                    "error": e,
+                    // 丁T3：失败态也如实携带守卫信息（前端可区分「拒于对话框」与「投递失败」）
+                    "dialogChecked": dialog_checked,
+                    // 已发生写入的阶段标记（null = 零写入）
+                    "writtenStage": stage,
+                    // 独立复位警告（null = 无复位故障）。**判定与已写事实同源**：
+                    // 仅清理 Esc 也要如实带出警告（any_write），不能因为阶段未推进
+                    // 就吞掉已捕获的复位故障。
+                    "releaseWarning": release_fault.and_then(|code| {
+                        (wrote || any_write).then(|| {
+                            format!("INJECT_ATTACH_RELEASE_FAILED: 已写入但终端控制台复位失败（0x{code:08X}），附加态不确定——请人工核对终端")
+                        })
+                    }),
+                    // 权威投递事实三态：definitely_unsent / possibly_delivered / verified
+                    "deliveryFact": delivery_fact,
+                }),
+            )
+        }
         Ok(result_ok) => {
             // **T4-F3 codex 模式组臂**：核验已在投递闭包内闭环完成
             // （`ModeToggleWait::CodexModeToggle`），**跳过 `poll_mode_readback` 二次
@@ -14985,94 +19683,40 @@ pub async fn session_mode_switch(
             // 组装（hint 文案按 spec §3.1 三态：命中/不符/未生效——2026-10-10 用户
             // 指令后「已在目标档」态不复存在，点切换必然发键）；
             // `observed` 字段 = 末拍屏读档，前端据此前读/后读不一致时自理卡面）。
-            // 其余臂（`Pending`）照旧走下方回读。
+            // 两条 toggle 臂（codex / claude-opencode）都在投递闭包内闭环，外层
+            // **不再二次回读**（Important 7：再轮一次窗既拖时延又与同会话的并发
+            // 切档串台）。Pending 臂保留作 `From<InjectAttempt>` 的兜底形态，
+            // 生产路径已被 `VerifiedReadback` 覆盖。
             let codex_toggle = match result_ok {
                 ModeToggleWait::CodexModeToggle(out) => Some(out),
-                ModeToggleWait::Pending(attempt) => {
-                    let verify_st = st.clone();
-                    let verify_sid = sid.clone();
-                    let verify_tool = tool.clone();
-                    let verify_pid = session.pid;
-                    let expected =
-                        crate::inject::mode::expected_mode_after(&tool, group, mode, before);
-                    // 窗（D20(b) 的有界）：步长 × 拍数全部取自单一事实源 `inject::timing`。
-                    // **「该组有没有判据」不由本处判**：无回读源时 `expected_mode_after`
-                    // 给 None，内核据此只读一拍（判据单点在 `poll_mode_readback`）
-                    let rounds = crate::inject::timing::poll_rounds(
-                        crate::inject::timing::MODE_READBACK_POLL_TOTAL_MS,
-                    );
-                    let settle_ms = crate::inject::timing::POLL_STEP_MS;
-                    let outcome = match policy::spawn_blocking(_policy_permit.clone(), move || {
-                        crate::inject::mode::poll_mode_readback(
-                            verify_tool.as_str(),
-                            group,
-                            expected,
-                            rounds,
-                            || {
-                                read_screen_for_readback(
-                                    &verify_st,
-                                    verify_sid.as_str(),
-                                    verify_pid,
-                                    readback,
-                                )
-                            },
-                            || {
-                                std::thread::sleep(std::time::Duration::from_millis(settle_ms));
-                            },
-                        )
-                    })
-                    .await
-                    {
-                        Ok(v) => v,
-                        Err(e) => {
-                            log::error!("session-mode 回读任务异常: {e}");
-                            crate::inject::mode::ModeReadbackOutcome {
-                                verdict: crate::inject::mode::ModeVerify::Unverifiable,
-                                observed: None,
-                                reads: 0,
-                            }
-                        }
-                    };
-                    let observed = outcome.observed;
-                    let verdict = outcome.verdict;
-                    // T4 复评 I2：两段式（Menu）的「无法判定」要多带一句「屏读推算、
-                    // 未回读确认」——判据在 mode::ModeSwitchPlan::is_two_stage（内核单点）
-                    let mode_shot_from_screen = plan.is_two_stage();
-                    let (verified, hint) =
-                        mode_verify_receipt(verdict, group, label, mode_shot_from_screen);
-                    // 菜单路的**额外证据**：工具自证（成功回执行）——见
-                    // [`receipt_and_verdict`] 文档
-                    let (verified, hint) = match attempt {
-                        InjectAttempt::Plain => (verified, hint),
-                        InjectAttempt::Menu { receipt_seen } => {
-                            receipt_and_verdict(receipt_seen, verified, hint, label)
-                        }
-                        InjectAttempt::CodexModeToggle(_) => unreachable!(
-                            "CodexModeToggle 已在 match result 分流，Pending 不可能携带"
-                        ),
-                    };
-                    // 权限档记忆（终审 P0-1 回归修复）：本臂提前 return，旧公共尾的
-                    // 「verified × 权限组 → 写记忆」必须在此补回——kimi 权限切换
-                    // verified 后 GET 才有「上次切换」可回放（既有功能），codex 三级
-                    // 回落的中层（记忆）也由它供血。判定表收在
-                    // [`remember_permission_tier_if_verified`]（Mode 组零写入）。
+                ModeToggleWait::VerifiedReadback(readback) => {
+                    let LockedReadback {
+                        observed,
+                        verified,
+                        hint,
+                    } = readback;
+                    // 权限档记忆（终审 P0-1 回归修复）：verified × 权限组 → 写记忆
+                    //（Mode 组零写入，判定表单点在 helper）。
                     remember_permission_tier_if_verified(verified, group, &st.store, &sid, mode);
+                    // 切档已投递但控制台复位失败：仍报 key_sent（保留已投递事实与
+                    // 回读结果），hint 追加复位故障提示，绝不压成 failed。
+                    let hint = merge_release_fault_hint(hint, release_fault, verified);
                     return json_no_store(
                         StatusCode::OK,
                         serde_json::json!({
                             "status": status_line,
                             "verified": verified,
                             "hint": hint,
-                            // 屏读到的当前档（前端可直接用它刷新显示，省一次 GET）
+                            "releaseWarning": release_fault.map(|code| format!("INJECT_ATTACH_RELEASE_FAILED: 终端控制台复位失败（0x{code:08X}）")),
                             "current": observed.map(|m| m.wire()),
                             "currentLabel": observed.map(|m| m.label()),
-                            // T4-F3：codex toggle 专属字段——其余臂恒 null
+                            // claude/opencode 路无 codex toggle 专属字段
                             "observed": serde_json::Value::Null,
-                            // 丁T3：本次是否真的做过对话框在场检测
                             "dialogChecked": dialog_checked,
                         }),
                     );
                 }
+                ModeToggleWait::Pending(_) => None,
             };
             // ===== codex toggle 臂回执（outcome 已闭环）=====
             let out = codex_toggle.expect("codex_toggle 分支已保证 Some");
@@ -15082,12 +19726,14 @@ pub async fn session_mode_switch(
             // Permission 组）。曾在此留有一段 `out.verified && group == Permission`
             // 守卫的记忆写入：守卫恒 false = 死码（终审 P0-1 识别后删除）；权限组
             // 的记忆写入唯一落点 = Pending 臂早退段（上方）。
+            let toggle_hint = merge_release_fault_hint(toggle_hint, release_fault, out.verified);
             json_no_store(
                 StatusCode::OK,
                 serde_json::json!({
                     "status": status_line,
                     "verified": out.verified,
                     "hint": toggle_hint,
+                    "releaseWarning": release_fault.map(|code| format!("INJECT_ATTACH_RELEASE_FAILED: 终端控制台复位失败（0x{code:08X}）")),
                     // 屏读到的当前档（前端可直接用它刷新显示，省一次 GET）
                     "current": out.observed.map(|m| m.wire()),
                     "currentLabel": out.observed.map(|m| m.label()),
@@ -15195,14 +19841,32 @@ enum InjectAttempt {
     CodexModeToggle(crate::inject::mode::ModeToggleOutcome),
 }
 
-/// 注入结果 → 回执段判定的中间形态（T4-F3）：codex toggle 臂**核验已在投递闭包内
-/// 闭环**（基线差分轮询随键完成），回执段必须跳过 `poll_mode_readback` 二次回读
-/// （再轮一次窗既拖时延又与内核结论可能相左）——用本枚举把「已闭环」显式带到
-/// 回执段。其余路（`Pending`）照旧走回读。
+/// Claude/OpenCode（步进组）**在同一 INFLIGHT 锁内**完成基线重读与有界回读的
+/// 核验产物（Important 7）：外层的 `before` 是 lookup 阶段的快照，可能已过期，
+/// 故核验预期必须由**持锁重读**算出；回读的末拍屏读档就是回执的 observed。
+/// 回执字段沿用既有形状（status/hint/current/observed/dialogChecked），不新增 wire 字段。
+struct LockedReadback {
+    /// 末拍屏读判出的档（回执 `current` / `observed` 同源）
+    observed: Option<crate::inject::mode::MamMode>,
+    /// 回执 `verified`（已合并菜单路的「工具自证」证据）
+    verified: bool,
+    /// 回执 `hint`（命中为 null；不符/未核实行文来自 `mode_verify_receipt`）
+    hint: serde_json::Value,
+}
+
+/// 注入结果 → 回执段判定的中间形态（T4-F3 + Important 7）：两条 toggle 臂
+/// （codex 基线差分 / claude-opencode 锁内回读）**核验都已在投递闭包内闭环**，
+/// 回执段跳过二次 `poll_mode_readback`（再轮一次窗既拖时延又可能串台）——
+/// 本枚举把「已闭环」显式带到回执段。
 enum ModeToggleWait {
-    /// 已闭环：outcome 自带 verified/hint 依据/observed
+    /// codex 已闭环：outcome 自带 verified/hint 依据/observed
     CodexModeToggle(crate::inject::mode::ModeToggleOutcome),
-    /// 其余路：回执段照旧跑 `poll_mode_readback`
+    /// claude/opencode 已闭环（Important 7）：基线重读 + 预期 + 回读都在同一把
+    /// INFLIGHT 锁内完成，回执段只消费本结构
+    VerifiedReadback(LockedReadback),
+    /// `From<InjectAttempt>` 的兜底形态（生产路径全部已闭环，不会落到这里；
+    /// 保留使转换穷尽而不丢注入尝试的形态）。
+    #[allow(dead_code)]
     Pending(InjectAttempt),
 }
 
@@ -15243,6 +19907,343 @@ impl From<InjectAttempt> for ModeToggleWait {
 /// 菜单轮询窗内读不到屏/读不到档位表；目标档标签多行（混入正文）；闭环导航的每一条
 /// 保守面（kimi，见该函数文档）；确认框形态异常（肯定项不唯一/多个簇）；键投递本身失败。
 /// 返回的 Err 文案即端点的失败回执。
+#[cfg(target_os = "macos")]
+#[allow(clippy::too_many_arguments)]
+fn macos_codex_menu_stages(
+    st: &RemoteState,
+    sid: &str,
+    pid: u32,
+    target: crate::inject::mode::MamMode,
+    open: &str,
+    spec: &crate::inject::families::FamilySpec,
+    injector: &dyn crate::inject::engine::Injector,
+    touched: &std::cell::Cell<bool>,
+) -> Result<InjectAttempt, String> {
+    use crate::inject::mode::{self, PollStep};
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    let before = (st.screen_probe)(sid, pid).ok_or("INJECT_NO_SCREEN: 读不到终端屏面")?;
+    let baseline = std::cell::RefCell::new(mode::capture_mode_switch_baseline(&before));
+    let record_baseline = std::cell::Cell::new(true);
+    let read = || {
+        if std::time::Instant::now() >= deadline {
+            return None;
+        }
+        let lines = (st.screen_probe)(sid, pid)?;
+        if record_baseline.get() {
+            baseline
+                .borrow_mut()
+                .event_lines
+                .extend(mode::capture_mode_switch_baseline(&lines).event_lines);
+        }
+        Some(lines)
+    };
+    let sent_menu_choice = std::cell::Cell::new(false);
+    let mut terminal = mode::Closures {
+        read,
+        send: |key: &str| {
+            // 角色标记必须消费（macOS 侧阶段由前端按 writtenStage 判定）；
+            // 未消费会残留到同线程下一个请求，污染其 selected/final_key 判定。
+            let _ = mode::take_final_confirm_role();
+            let current = read().ok_or("INJECT_NO_SCREEN: 发键前读不到终端屏面")?;
+            let Some((stage, options, _)) = codex_menu_screen_snapshot(sid, pid, &current) else {
+                return Err("INJECT_MANUAL_CHECK: 权限菜单已变化，请核对终端".into());
+            };
+            let expected_stage = if sent_menu_choice.get() {
+                "confirm"
+            } else {
+                "menu"
+            };
+            if stage != expected_stage
+                || !options
+                    .iter()
+                    .any(|option| option.number.to_string() == key)
+                || (stage == "menu"
+                    && !matches!(mode::codex_permission_digit_probe(&current, target), PollStep::Ready(ref digit) if digit == key))
+                || (stage == "confirm"
+                    && !options.iter().any(|option| {
+                        option.number.to_string() == key
+                            && option
+                                .label
+                                .to_lowercase()
+                                .contains(mode::FULL_ACCESS_AFFIRMATIVE_KEYWORD)
+                    }))
+                || !matches!(stage.as_str(), "menu" | "confirm")
+            {
+                return Err("INJECT_MANUAL_CHECK: 权限选项已变化，请核对终端".into());
+            }
+            baseline
+                .borrow_mut()
+                .event_lines
+                .extend(mode::capture_mode_switch_baseline(&current).event_lines);
+            let result = injector.locate_and_send_key_bound_deadline(
+                pid,
+                key,
+                spec,
+                Some(deadline),
+                crate::inject::macos_console::ScreenReadTarget::current(pid).as_ref(),
+            );
+            if !result
+                .as_ref()
+                .err()
+                .is_some_and(|error| key_definitely_unsent(error))
+            {
+                touched.set(true);
+            }
+            result?;
+            sent_menu_choice.set(true);
+            Ok(())
+        },
+        settle: || std::thread::sleep(std::time::Duration::from_millis(POLL_STEP_MS)),
+    };
+    let outcome = mode::run_codex_permission_stages_with_policy(
+        target,
+        || {
+            let result = injector.locate_and_inject_bound(
+                pid,
+                open,
+                spec,
+                crate::inject::macos_console::ScreenReadTarget::current(pid).as_ref(),
+            );
+            if !result
+                .as_ref()
+                .err()
+                .is_some_and(|error| key_definitely_unsent(error))
+            {
+                touched.set(true);
+            }
+            result
+        },
+        || {
+            let rounds = crate::inject::timing::poll_rounds(MENU_POLL_TOTAL_MS).max(1);
+            for index in 0..rounds {
+                if let Some(lines) = read() {
+                    match mode::codex_permission_digit_probe(&lines, target) {
+                        PollStep::Ready(digit) => return Ok(digit),
+                        PollStep::Fatal(why) => return Err(why),
+                        PollStep::NotYet(_) => {}
+                    }
+                }
+                if index + 1 < rounds && std::time::Instant::now() < deadline {
+                    std::thread::sleep(std::time::Duration::from_millis(POLL_STEP_MS));
+                }
+            }
+            Err("INJECT_MENU_TABLE_MISSING: 权限菜单未出现，请核对终端".into())
+        },
+        || poll_confirm_cluster_with(read),
+        || {
+            record_baseline.set(false);
+            let label = mode::menu_target_label("codex", target).unwrap_or("");
+            Ok(crate::inject::timing::bounded_poll(
+                crate::inject::timing::poll_rounds(RECEIPT_POLL_TOTAL_MS),
+                || {
+                    read().filter(|lines| {
+                        mode::latest_new_permission_receipt(lines, &baseline.borrow()).is_some_and(
+                            |line| mode::permission_receipt_verified("codex", &[line], label),
+                        )
+                    })
+                },
+                || std::thread::sleep(std::time::Duration::from_millis(POLL_STEP_MS)),
+            ))
+        },
+        || {},
+        &mut terminal,
+        false,
+        true,
+    )?;
+    Ok(InjectAttempt::Menu {
+        receipt_seen: outcome.receipt_seen,
+    })
+}
+
+#[cfg(target_os = "macos")]
+fn macos_kimi_permission_window(lines: &[String]) -> Option<usize> {
+    let title = lines
+        .iter()
+        .rposition(|line| line.to_lowercase().contains("select permission mode"))?;
+    let divider = |line: &String| {
+        let text = line.trim();
+        text.chars().filter(|c| *c == '─').count() >= 4
+            && text.chars().all(|c| matches!(c, '─' | ' '))
+    };
+    let bottom = lines[title + 1..].iter().position(divider)? + title + 1;
+    let window = &lines[title..=bottom];
+    if !window.iter().any(|line| {
+        let lower = line.to_lowercase();
+        lower.contains("navigate") && lower.contains("enter select") && lower.contains("esc cancel")
+    }) {
+        return None;
+    }
+    let options =
+        crate::inject::mode::locate_menu_items(window, crate::inject::mode::menu_labels("kimi"))?;
+    if !crate::inject::mode::menu_items_coherent(&options, "kimi")
+        || options.iter().filter(|option| option.highlighted).count() != 1
+    {
+        return None;
+    }
+    let tail = lines[bottom + 1..]
+        .iter()
+        .map(|line| line.trim())
+        .filter(|line| !line.is_empty())
+        .collect::<Vec<_>>();
+    if !tail.is_empty()
+        && (tail.len() > 2
+            || !tail[0].split_whitespace().any(|word| {
+                word.eq_ignore_ascii_case("thinking")
+                    || word.to_lowercase().starts_with("thinking:")
+            })
+            || (tail.len() == 2 && !tail[1].to_lowercase().starts_with("context:")))
+    {
+        return None;
+    }
+    Some(title)
+}
+
+#[cfg(target_os = "macos")]
+#[allow(clippy::too_many_arguments)]
+fn macos_kimi_menu_stages(
+    st: &RemoteState,
+    sid: &str,
+    pid: u32,
+    group: crate::inject::mode::ModeGroupId,
+    target: crate::inject::mode::MamMode,
+    spec: &crate::inject::families::FamilySpec,
+    injector: &dyn crate::inject::engine::Injector,
+    touched: &std::cell::Cell<bool>,
+    before: &[String],
+) -> Result<InjectAttempt, String> {
+    use crate::inject::mode::PollStep;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    let baseline = std::cell::RefCell::new(
+        before
+            .iter()
+            .map(|line| line.trim().to_lowercase())
+            .collect::<std::collections::HashSet<_>>(),
+    );
+    let recording = std::cell::Cell::new(true);
+    let entered_menu = std::cell::Cell::new(false);
+    let blocked = std::cell::Cell::new(false);
+    let read = || {
+        if blocked.get() || std::time::Instant::now() >= deadline {
+            return None;
+        }
+        let lines = (st.screen_probe)(sid, pid)?;
+        if recording.get() {
+            baseline
+                .borrow_mut()
+                .extend(lines.iter().map(|line| line.trim().to_lowercase()));
+            if macos_has_active_approval(&lines)
+                || crate::inject::mode::screen_has_active_question("kimi", &lines)
+            {
+                blocked.set(true);
+                return None;
+            }
+            if let Some(title) = macos_kimi_permission_window(&lines) {
+                entered_menu.set(true);
+                return Some(lines[title..].to_vec());
+            }
+            if entered_menu.get() {
+                blocked.set(true);
+                return None;
+            }
+            if lines
+                .iter()
+                .any(|line| line.to_lowercase().contains("select permission mode"))
+            {
+                return Some(Vec::new());
+            }
+        }
+        Some(lines)
+    };
+    let mut terminal = crate::inject::mode::Closures {
+        read,
+        send: |key: &str| {
+            let result = injector.locate_and_send_key_bound_deadline(
+                pid,
+                key,
+                spec,
+                Some(deadline),
+                crate::inject::macos_console::ScreenReadTarget::current(pid).as_ref(),
+            );
+            if !result
+                .as_ref()
+                .err()
+                .is_some_and(|error| key_definitely_unsent(error))
+            {
+                touched.set(true);
+            }
+            if key == "enter" && result.is_ok() {
+                recording.set(false);
+            }
+            result
+        },
+        settle: || std::thread::sleep(std::time::Duration::from_millis(POLL_STEP_MS)),
+    };
+    let result = crate::inject::mode::run_menu_stages(
+        "kimi",
+        group,
+        target,
+        |plan, optional| {
+            let total = if optional {
+                CONFIRM_POLL_TOTAL_MS
+            } else {
+                MENU_POLL_TOTAL_MS
+            };
+            let rounds = crate::inject::timing::poll_rounds(total).max(1);
+            for index in 0..rounds {
+                if blocked.get() {
+                    return Err("RAPI_APPROVAL_CHANGED: 终端已进入其他交互，请在终端核对".into());
+                }
+                if let Some(lines) = read() {
+                    match plan.probe(&lines) {
+                        PollStep::Ready(_) => return Ok(Some(lines)),
+                        PollStep::Fatal(why) => {
+                            return Err(format!("RAPI_POLL_FATAL: {why}；轮询已中止，请核对终端"))
+                        }
+                        PollStep::NotYet(_) => {}
+                    }
+                }
+                if index + 1 < rounds {
+                    std::thread::sleep(std::time::Duration::from_millis(POLL_STEP_MS));
+                }
+            }
+            if optional {
+                Ok(None)
+            } else {
+                Err("RAPI_SCREEN_FATAL_RETRY: 权限菜单未确认，请在终端核对".into())
+            }
+        },
+        || {
+            let label = crate::inject::mode::menu_target_label("kimi", target).unwrap_or("");
+            Ok(crate::inject::timing::bounded_poll(
+                crate::inject::timing::poll_rounds(RECEIPT_POLL_TOTAL_MS),
+                || {
+                    read().filter(|lines| {
+                        if lines
+                            .iter()
+                            .any(|line| line.to_lowercase().contains("select permission mode"))
+                        {
+                            return false;
+                        }
+                        lines.iter().any(|line| {
+                            let normalized = line.trim().to_lowercase();
+                            !baseline.borrow().contains(&normalized)
+                                && normalized
+                                    .strip_prefix("permission mode:")
+                                    .is_some_and(|value| value.trim().eq_ignore_ascii_case(label))
+                        })
+                    })
+                },
+                || std::thread::sleep(std::time::Duration::from_millis(POLL_STEP_MS)),
+            ))
+        },
+        &mut terminal,
+    )?;
+    Ok(InjectAttempt::Menu {
+        receipt_seen: result.receipt_seen,
+    })
+}
+
+#[cfg(not(target_os = "macos"))]
 #[allow(clippy::too_many_arguments)]
 fn menu_stages(
     tool: &str,
@@ -15252,12 +20253,26 @@ fn menu_stages(
     pid: u32,
     spec: &crate::inject::families::FamilySpec,
     injector: &std::sync::Arc<dyn crate::inject::engine::Injector>,
+    release_fault: &std::cell::Cell<Option<u32>>,
+    written_stage: &std::cell::Cell<Option<crate::inject::queue::WriteStage>>,
+    any_write: &std::cell::Cell<bool>,
 ) -> Result<InjectAttempt, String> {
     #[cfg(not(windows))]
     {
         // 非 Windows 无屏读 → 菜单路径无法定位（数字直达与闭环导航都必须屏读）。
         // **如实回执**：不盲发（猜错会选到别的档——与导航的保守面同源）。
-        let _ = (tool, group, target, open_cmd, pid, spec, injector);
+        let _ = (
+            tool,
+            group,
+            target,
+            open_cmd,
+            pid,
+            spec,
+            injector,
+            release_fault,
+            written_stage,
+            any_write,
+        );
         Err(
             "RAPI_NO_SCREENREAD: 本平台无屏读，权限菜单无法定位（命令已发送，请在终端选择档位）"
                 .to_string(),
@@ -15277,26 +20292,119 @@ fn menu_stages(
             let mut terminal = crate::inject::mode::Closures {
                 read: || read_screen_lines(pid),
                 send: |key: &str| {
-                    let r = injector.locate_and_send_key_spec(pid, key, spec);
-                    if r.is_ok() {
-                        key_delay();
+                    // **角色标记必须先消费**（无论本次写入成败）：失败后标记若残留，
+                    // 同线程下一个请求的普通写入会被误标 final_key。maybe-final =
+                    // Full Access 初选数字（二次确认可被关闭 → 该数字可能已是提交）。
+                    let final_role = crate::inject::mode::take_final_confirm_role();
+                    let maybe_final_role = crate::inject::mode::take_maybe_final_role();
+                    // 写入成功但复位失败 → 记为独立警告；按键本身算成功（已写入），
+                    // 后续步骤继续（否则会把「已发键」误报成零写）。
+                    // **结构化写入事实**（P1 复审）：失败时由平台层给出 NotWritten /
+                    // MayHaveWritten，不按错误码白名单猜（探测复位失败发生在写键前 =
+                    // NotWritten，不得升级为 final_uncertain 导致永锁）。
+                    match injector.locate_and_send_key_spec_release_fact(pid, key, spec) {
+                        Ok(release) => {
+                            if let Some(code) = release {
+                                release_fault.set(Some(code));
+                            }
+                            // **任何实际写入都置位**（P1 复审）：清理 Esc 虽不推进
+                            // 提交阶段，但已产生终端副作用——失败回执不得据此谎报零写。
+                            any_write.set(true);
+                            // **按编排角色记阶段**（P1 复审，判据单点
+                            // [`crate::inject::mode::menu_key_write_stage`]）：Full Access
+                            // 初选数字与最终确认数字同为数字键，不能按键名推断——编排在
+                            // 发出最终肯定项前 `mark_final_confirm()`，这里消费该标记。
+                            let next =
+                                crate::inject::mode::menu_key_write_stage(key, final_role, false);
+                            // 二次清场的 Cleanup 不得覆盖已记录的更后阶段（不降级）。
+                            if !(next == crate::inject::queue::WriteStage::Cleanup
+                                && written_stage.get().is_some())
+                            {
+                                written_stage.set(Some(next));
+                            }
+                            key_delay();
+                            Ok(())
+                        }
+                        Err(failure) => {
+                            // **P1 复审（最终确认键的底层部分写）**：Windows 写键可能
+                            // 在输入事件已写入后、随后查询输入缓冲失败时返回 `Err`。
+                            // 编排角色已标记本次是最终确认（final_role）或 Full Access
+                            // 初选（maybe_final_role——二次确认警告可能被关闭，该数字
+                            // 本身即可能是提交），所以既不能当作零写，也不能沿用
+                            // `selected`/`uncommitted` 让旧档解锁。是否已写**只信平台
+                            // 结构化事实**：NotWritten（含探测复位失败）= 明确零写，
+                            // 保持可重试；MayHaveWritten = 部分写 → final_uncertain。
+                            if let Some(stage) = crate::inject::mode::failed_key_write_stage(
+                                final_role,
+                                maybe_final_role,
+                                failure.fact,
+                            ) {
+                                any_write.set(true);
+                                // 已有更确定的 final_key 证据不被降级覆盖
+                                if written_stage.get()
+                                    != Some(crate::inject::queue::WriteStage::FinalKey)
+                                {
+                                    written_stage.set(Some(stage));
+                                }
+                            }
+                            Err(failure.message)
+                        }
                     }
-                    r
                 },
                 settle: key_delay,
             };
             let outcome = crate::inject::mode::run_codex_permission_stages(
                 target,
-                // 段 1：开菜单（机制表下发的 open 命令 + 回车）——残留防护在编排段 0
+                // 段 1：开菜单（机制表下发的 open 命令）——残留防护在编排段 0。
+                // Critical 3 / D20：写草稿（无尾回车）→ 等屏面判据（草稿/补全回显
+                // 在场）→ 发一次 Tab（3787fa7d 用户实测定案）。固定 sleep 后盲发
+                // Tab 已删除；屏面未达判据则零投递、如实失败。
                 || {
-                    injector
-                        .locate_and_inject_spec(pid, open_cmd, spec)
-                        .and_then(|()| {
+                    let rounds = crate::inject::timing::poll_rounds(
+                        crate::inject::timing::CODEX_MENU_OPEN_POLL_TOTAL_MS,
+                    );
+                    let mut write = || {
+                        match injector.locate_and_inject_draft_spec_release(pid, open_cmd, spec) {
+                            Ok(release) => {
+                                if let Some(code) = release {
+                                    release_fault.set(Some(code));
+                                }
+                                // 真实写成功才推进阶段（不用 touched 推断）；
+                                // 独立写入事实同样置位（任何终端副作用都算）。
+                                written_stage.set(Some(crate::inject::queue::WriteStage::Draft));
+                                any_write.set(true);
+                                Ok(())
+                            }
+                            Err(e) => Err(e),
+                        }
+                    };
+                    let mut ready = || read_screen_lines(pid);
+                    let mut send = |key: &str| {
+                        match injector.locate_and_send_key_spec_release(pid, key, spec) {
+                            Ok(release) => {
+                                if let Some(code) = release {
+                                    release_fault.set(Some(code));
+                                }
+                                // 此闸门只发开菜单的 Tab → 菜单已打开（尚未选档）
+                                written_stage.set(Some(crate::inject::queue::WriteStage::MenuOpen));
+                                any_write.set(true);
+                                Ok(())
+                            }
+                            Err(e) => Err(e),
+                        }
+                    };
+                    draft_then_gated_submit(
+                        &mut write,
+                        &mut ready,
+                        rounds,
+                        "tab",
+                        &mut send,
+                        || {
                             std::thread::sleep(std::time::Duration::from_millis(
-                                crate::inject::families::SUBMIT_DELAY_MS,
-                            ));
-                            injector.locate_and_send_key_spec(pid, "tab", spec)
-                        })
+                                crate::inject::timing::POLL_STEP_MS,
+                            ))
+                        },
+                    )
                 },
                 || poll_menu_digit(pid, target),
                 || poll_confirm_cluster(pid),
@@ -15359,11 +20467,50 @@ fn menu_stages(
             // 周期成立（higher-ranked）——缺标注即 `implementation of FnMut is not general
             // enough` 编译错。
             send: |key: &str| {
-                let r = injector.locate_and_send_key_spec(pid, key, spec);
-                if r.is_ok() {
-                    key_delay();
+                // 角色标记先消费（失败也不得残留到同线程下一个请求）。
+                let final_role = crate::inject::mode::take_final_confirm_role();
+                let maybe_final_role = crate::inject::mode::take_maybe_final_role();
+                match injector.locate_and_send_key_spec_release_fact(pid, key, spec) {
+                    Ok(release) => {
+                        if let Some(code) = release {
+                            release_fault.set(Some(code));
+                        }
+                        // 任何实际写入都置位（含不推进提交阶段的 Esc 清理）。
+                        any_write.set(true);
+                        // 编排角色优先（全套编排共用的最终确认标记）：kimi 的最终确认是
+                        // enter，esc 为关闭菜单——两者都不能仅按键名在本层推断。
+                        // 判据单点 [`crate::inject::mode::menu_key_write_stage`]；
+                        // kimi_navigation=true 使方向/空格归「导航未提交」。
+                        let next = crate::inject::mode::menu_key_write_stage(key, final_role, true);
+                        // 关闭菜单的 Cleanup 不得覆盖已记录的更后阶段（不降级）。
+                        if !(next == crate::inject::queue::WriteStage::Cleanup
+                            && written_stage.get().is_some())
+                        {
+                            written_stage.set(Some(next));
+                        }
+                        key_delay();
+                        Ok(())
+                    }
+                    Err(failure) => {
+                        // 与 codex 臂同款（P1 复审）：kimi 的 `enter` 最终确认键也可能
+                        // 在事件已写入后因缓冲查询失败而 Err；角色标记已知又是最终确认。
+                        // 是否已写只信平台结构化事实：NotWritten = 明确零写（可重试）；
+                        // MayHaveWritten = 保留可能写事实 + FinalUncertain（提交未知核对）。
+                        if let Some(stage) = crate::inject::mode::failed_key_write_stage(
+                            final_role,
+                            maybe_final_role,
+                            failure.fact,
+                        ) {
+                            any_write.set(true);
+                            if written_stage.get()
+                                != Some(crate::inject::queue::WriteStage::FinalKey)
+                            {
+                                written_stage.set(Some(stage));
+                            }
+                        }
+                        Err(failure.message)
+                    }
                 }
-                r
             },
             settle,
         };
@@ -15431,6 +20578,35 @@ fn poll_menu_digit(pid: u32, target: crate::inject::mode::MamMode) -> Result<Str
     ))
 }
 
+#[cfg(target_os = "macos")]
+fn poll_confirm_cluster_with(
+    mut read: impl FnMut() -> Option<Vec<String>>,
+) -> Result<Option<Vec<crate::inject::dialog::DialogOption>>, String> {
+    use crate::inject::mode::PollStep;
+    let rounds = crate::inject::timing::poll_rounds(CONFIRM_POLL_TOTAL_MS).max(1);
+    for i in 0..rounds {
+        if let Some(lines) = read() {
+            match crate::inject::mode::confirm_box_probe(
+                &lines,
+                "codex",
+                crate::inject::mode::FULL_ACCESS_AFFIRMATIVE_KEYWORD,
+            ) {
+                PollStep::Ready((cluster, _)) => return Ok(Some(cluster)),
+                PollStep::Fatal(why) => {
+                    return Err(format!(
+                        "INJECT_MANUAL_CHECK: {why}；请人工核对终端（Full Access 可能未生效）"
+                    ))
+                }
+                PollStep::NotYet(_) => {}
+            }
+        }
+        if i + 1 < rounds {
+            std::thread::sleep(std::time::Duration::from_millis(POLL_STEP_MS));
+        }
+    }
+    Ok(None)
+}
+
 /// codex Full Access 二阶段确认框的**生产轮询**：产出确认框**簇**（供编排取肯定项
 /// 的屏上编号直达——与 [`poll_menu_stage`] 的 `optional=true` 同窗同「缺席不当作
 /// 失败」语义，但返回簇而不是屏幕行）。
@@ -15477,7 +20653,7 @@ fn poll_confirm_cluster(
 /// [`poll_confirm_cluster`] 的非 Windows 桩：屏读实现仅 Windows——macOS 等平台
 /// 走不到这里（codex 菜单拾取端点在非 Windows 拒绝注入），编译期兜底防 cfg 断链，
 /// Err 文案如实（不装作读到空屏）。
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "macos")))]
 fn poll_confirm_cluster(
     _pid: u32,
 ) -> Result<Option<Vec<crate::inject::dialog::DialogOption>>, String> {
@@ -15492,8 +20668,8 @@ fn read_screen_lines(pid: u32) -> Option<Vec<String>> {
     crate::inject::windows_console::read_screen_window(pid).ok()
 }
 
-/// [`read_screen_lines`] 的非 Windows 桩（见上）。
-#[cfg(not(windows))]
+/// [`read_screen_lines`] 的其余平台桩。
+#[cfg(not(any(windows, target_os = "macos")))]
 fn read_screen_lines(_pid: u32) -> Option<Vec<String>> {
     None
 }
@@ -15657,6 +20833,50 @@ fn read_screen_for_readback(
 ///
 /// **与 [`receipt_and_verdict`] 的关系**：本函数只说「档位回读」这一路的结论；菜单路径
 /// 还有**工具自证**（成功回执行）这一路更强的证据，两路在 [`receipt_and_verdict`] 合并。
+/// 墙钟截止耗尽时的**保守回执**：沿用 `mode_verify_receipt` 的三态文案，但把
+/// 「不符」降级为「未及确认」（超窗时最后一次读数可能来自旧的帧，不足以断言
+/// 「切错档」），保留末拍 observed 供前端刷新。无新增 wire 字段。
+/// 切档回执的复位故障合并（第八轮复审 Important 1）：status 保持 key_sent，
+/// 仅在 hint 上追加「已投递但复位失败」的如实提示；已有 hint 时以「；」拼接。
+pub(crate) fn merge_release_fault_hint(
+    hint: serde_json::Value,
+    release_fault: Option<u32>,
+    _verified: bool,
+) -> serde_json::Value {
+    let Some(code) = release_fault else {
+        return hint;
+    };
+    let fault = format!(
+        "INJECT_ATTACH_RELEASE_FAILED: 已投递但终端控制台复位失败（0x{code:08X}），附加态不确定——请人工核对终端"
+    );
+    match hint {
+        serde_json::Value::Null => serde_json::json!(fault),
+        serde_json::Value::String(existing) if existing.is_empty() => serde_json::json!(fault),
+        serde_json::Value::String(existing) => serde_json::json!(format!("{existing}；{fault}")),
+        other => serde_json::json!(format!("{other}；{fault}")),
+    }
+}
+
+fn mode_verify_receipt_with_timeout(
+    verdict: crate::inject::mode::ModeVerify,
+    timed_out: bool,
+    group: crate::inject::mode::ModeGroupId,
+    label: &str,
+    mode_shot_from_screen: bool,
+) -> (bool, serde_json::Value) {
+    if timed_out && !matches!(verdict, crate::inject::mode::ModeVerify::Confirmed) {
+        let (verified, _hint) = mode_verify_receipt(
+            crate::inject::mode::ModeVerify::Unverifiable,
+            group,
+            label,
+            mode_shot_from_screen,
+        );
+        (verified, _hint)
+    } else {
+        mode_verify_receipt(verdict, group, label, mode_shot_from_screen)
+    }
+}
+
 fn mode_verify_receipt(
     verdict: crate::inject::mode::ModeVerify,
     group: crate::inject::mode::ModeGroupId,
@@ -15705,6 +20925,10 @@ fn mode_verify_receipt(
 // 404 引导重试。审计三类行：create（任务终态）/ dialog（弹窗处置留痕）/ send（首句）。
 // ============================================================
 
+/// 同一原请求的查账 → 单飞占位 → 持久化必须原子完成；全局创建本就单飞，
+/// 此临界区也防止响应丢失后的并发重放各自启动管线。
+static CREATE_REQUEST_RESERVE_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 /// POST /m/api/v1/session-create 请求体（camelCase；缺参不触发提取器 422）
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -15718,15 +20942,433 @@ pub struct SessionCreateReq {
     #[serde(default)]
     pub first_message: Option<String>,
     #[serde(default)]
-    pub request_id: Option<String>,
+    pub expected_host_id: String,
+    #[serde(default)]
+    pub request_id: String,
+}
+
+/// R08 持久原请求账本：数字 taskId 仅是进程内游标，requestId + 原请求指纹才是身份。
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+struct CreateRequestRecord {
+    request_id: String,
+    task_id: u64,
+    host_id: String,
+    tool: String,
+    /// 原提交目录（原样；请求身份核对用）。
+    project_path: String,
+    /// **C05**：宿主规范化后的实际目录（mkdir/canonicalize 后用于起窗的同一串）。
+    /// 旧记录缺省 None——不得用原提交串冒充宿主实际路径。
+    #[serde(default)]
+    host_path: Option<String>,
+    first_message: String,
+    has_active_session: bool,
+    phase: String,
+    detail: Option<String>,
+    session_id: Option<String>,
+    spawned_pid: Option<u32>,
+    #[serde(default)]
+    uncertain: bool,
+    /// **C-8**：本次启动归属的**已证实来源**（当前唯一取值 `launch_marker_env`：
+    /// 目标进程环境复核到本次 launch 唯一标记）。`None` = 归属未证明——状态回执
+    /// 必须如实呈现，不得当作完成或自动跳转依据。旧记录缺省 None。
+    #[serde(default)]
+    launch_attribution: Option<String>,
+}
+
+fn create_request_key(request_id: &str) -> String {
+    format!("remote.create_request.{request_id}")
+}
+
+/// **C-7**：原请求记录的读取结果三态。
+///
+/// 旧实现用 best-effort `get_setting_conn` + `serde_json::from_str(...).ok()`，把
+/// 「查库错误」「坏 JSON」「缺行」折叠成同一个 `None`——创建路径据此把读失败当作
+/// 首次提交，重新 mkdir / 起窗 / 预留原 ID / 重发首句。三态让调用方必须显式区分：
+/// `Unreadable` 不得触发任何副作用，也不得覆盖原记录。
+enum CreateRequestRead {
+    /// 键不存在：真正的首次提交，允许新建。
+    Missing,
+    /// 键存在但读取或解析失败：结果未知，禁止重放副作用。
+    Unreadable(String),
+    /// 读取并反序列化成功（Box 收窄枚举变体尺寸——大 enum variant 是 clippy lint）。
+    Loaded(Box<CreateRequestRecord>),
+}
+
+fn load_create_request(st: &Arc<RemoteState>, request_id: &str) -> CreateRequestRead {
+    let key = create_request_key(request_id);
+    let read = match st
+        .store
+        .with(|conn| crate::database::dao::settings::try_get_setting_conn(conn, &key))
+    {
+        Err(error) => CreateRequestRead::Unreadable(format!("db_read_failed: {error}")),
+        Ok(None) => CreateRequestRead::Missing,
+        Ok(Some(raw)) => match serde_json::from_str::<CreateRequestRecord>(&raw) {
+            Ok(record) => CreateRequestRead::Loaded(Box::new(record)),
+            Err(error) => CreateRequestRead::Unreadable(format!("record_corrupt: {error}")),
+        },
+    };
+    // 测试闸门（修复 1 回归）：读到 `Unreadable` 后、返回调用方之前停住，让用例
+    // 有机会恢复记录，从而确定性地造出「第一次读不可读、第二次读已恢复」的
+    // 瞬时读错恢复序列。`#[cfg(test)]` 保证非测试构建完全不存在。
+    #[cfg(test)]
+    load_gate::fire_if_unreadable(request_id, &read);
+    read
+}
+
+/// **C-7**：首次写入原请求记录的结果。
+///
+/// 原记录一旦落库就代表「该请求已受理、可能已起窗/发首句」——因此首次写入必须
+/// 唯一（`ON CONFLICT DO NOTHING`），冲突时回读原记录而不是覆盖重建。
+enum CreateRequestReserve {
+    /// 首次写入成功：外部副作用（mkdir/起窗）尚未发生，可继续管线。
+    Inserted,
+    /// 键已存在：回读原记录（Loaded 或 Unreadable，后者不得覆盖）。
+    Existing(Box<CreateRequestRead>),
+}
+
+/// **C-7**：唯一插入原请求记录；冲突时在同一事务内回读原记录。
+///
+/// 写入本身失败（锁/磁盘）→ `Err`，调用方回 `create_persist_failed` 且不得起窗；
+/// 冲突回读失败 → `Existing(Unreadable)`，调用方回 `request_unreadable` 且保持原记录。
+fn reserve_create_request(
+    st: &Arc<RemoteState>,
+    record: &CreateRequestRecord,
+) -> Result<CreateRequestReserve, String> {
+    let raw = serde_json::to_string(record).map_err(|e| e.to_string())?;
+    let key = create_request_key(&record.request_id);
+    st.store.with(|conn| {
+        let tx = conn
+            .unchecked_transaction()
+            .map_err(|e| format!("REMOTE_CREATE_REQUEST_PERSIST_FAIL: 事务开启失败: {e}"))?;
+        let inserted = crate::database::dao::settings::try_insert_setting_conn(&tx, &key, &raw)
+            .map_err(|e| format!("REMOTE_CREATE_REQUEST_PERSIST_FAIL: INSERT 失败: {e}"))?;
+        let outcome = if inserted {
+            CreateRequestReserve::Inserted
+        } else {
+            // 冲突（并发实例/外部写入）：回读原记录，绝不 REPLACE 覆盖。
+            let read = match crate::database::dao::settings::try_get_setting_conn(&tx, &key) {
+                Ok(Some(raw)) => match serde_json::from_str::<CreateRequestRecord>(&raw) {
+                    Ok(record) => CreateRequestRead::Loaded(Box::new(record)),
+                    Err(error) => CreateRequestRead::Unreadable(format!("record_corrupt: {error}")),
+                },
+                Ok(None) => CreateRequestRead::Unreadable(
+                    "conflict_row_missing_inside_transaction".to_string(),
+                ),
+                Err(error) => CreateRequestRead::Unreadable(format!("db_read_failed: {error}")),
+            };
+            CreateRequestReserve::Existing(Box::new(read))
+        };
+        tx.commit()
+            .map_err(|e| format!("REMOTE_CREATE_REQUEST_PERSIST_FAIL: 事务提交失败: {e}"))?;
+        Ok(outcome)
+    })
+}
+
+/// **仅测试构建**：create 域确定性停点闸门（两个槽位共享同一套到达/放行语义）。
+///
+/// 槽位一 [`persist_gate`]（既有）：`persist_create_request` 的「真实 UPDATE 之前」。
+/// 发布顺序回归需要一个确定停点：`load_create_request` 已完成、真正的
+/// `try_update_setting_conn` **尚未执行**。用真实 DB 连接锁造不出这个停点——
+/// 管线会先卡在 `load_create_request` 的读锁上，写前的发布窗口在锁窗内根本
+/// 不可见（既有用例的盲区：把发布挪到「回读之后、UPDATE 之前」这种部分回归
+/// 无法被捕获）。
+///
+/// 槽位二 [`load_gate`]（修复 1 回归新增）：`load_create_request` 读到 `Unreadable`
+/// 之后、返回调用方之前。用例在该停点内把记录改回可读，即可确定性构造
+/// 「完成臂第一次读不可读 → 失败收口第二次读已恢复」的瞬时读错序列。
+///
+/// 契约（两槽同款）：
+/// - **key 匹配**：只有被观察的那条请求阻塞；其它 create 测试并行调用时 key 不符
+///   立即返回（不阻塞、不计数）。两槽彼此独立，互不覆盖。
+/// - **不持槽锁跨阻塞**：`fire` 先 clone 出 `Arc<Gate>` 并释放槽锁，再阻塞。
+/// - **超时兜底**：30s 未放行即放行继续，由用例后续断言失败，绝不永久悬挂。
+/// - **Drop 清理**：`install` 返回的句柄 Drop 时 `clear()`（按 Arc 身份判定），
+///   panic 的用例不污染后续用例。
+#[cfg(test)]
+mod gate_impl {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{mpsc, Arc, Mutex};
+
+    pub(super) struct Gate {
+        /// 被观察的请求 id（唯一阻塞条件）
+        pub(super) key: String,
+        /// 到达报信：阻塞前一次性通知测试「已到停点」
+        pub(super) arrived: mpsc::Sender<()>,
+        /// 测试放行通道（单消费者：同 key 的并发命中串行等待）
+        pub(super) release: Mutex<mpsc::Receiver<()>>,
+        /// 命中次数 = 该请求到达本槽停点的次数
+        pub(super) hits: Arc<AtomicUsize>,
+    }
+
+    /// 每个槽位自己的全局闸实例表（`OnceLock` 惰性建，槽间互不影响）。
+    pub(super) type Slot = Mutex<Option<Arc<Gate>>>;
+
+    /// 测试侧句柄：读到达信号 / 放行 / 读命中次数；Drop 自动卸闸。
+    pub(crate) struct GateGuard {
+        /// 本句柄安装的闸实例（Drop/`clear()` 只卸**自己**那一个）。
+        gate: Arc<Gate>,
+        arrived: mpsc::Receiver<()>,
+        release: mpsc::Sender<()>,
+        hits: Arc<AtomicUsize>,
+        /// 本闸所属槽位（卸闸只动这一个槽）
+        slot: &'static Slot,
+    }
+
+    impl GateGuard {
+        pub(crate) fn wait_arrived(
+            &self,
+            timeout: std::time::Duration,
+        ) -> Result<(), mpsc::RecvTimeoutError> {
+            self.arrived.recv_timeout(timeout)
+        }
+
+        pub(crate) fn release(&self) {
+            let _ = self.release.send(());
+        }
+
+        pub(crate) fn hits(&self) -> usize {
+            self.hits.load(Ordering::SeqCst)
+        }
+
+        /// 卸闸：**仅当槽内 Arc 与自身持有的实例是同一个**才置 None。
+        ///
+        /// 防御性加固：若将来出现第二个并行安装点，先装 guard 的 Drop 不得清掉
+        /// 后装的那个闸——否则后装的用例会静默失去停点。用 `Arc::ptr_eq` 做身份
+        /// 判定，无需额外 id 字段。
+        pub(crate) fn clear(&self) {
+            let mut slot = self.slot.lock().unwrap_or_else(|e| e.into_inner());
+            if slot
+                .as_ref()
+                .is_some_and(|installed| Arc::ptr_eq(installed, &self.gate))
+            {
+                *slot = None;
+            }
+        }
+    }
+
+    impl Drop for GateGuard {
+        fn drop(&mut self) {
+            self.clear();
+        }
+    }
+
+    /// 装闸并返回测试句柄（同一槽位同一时刻只支持一个闸；后装覆盖前装）。
+    pub(super) fn install(slot: &'static Slot, key: impl Into<String>) -> GateGuard {
+        let (arrived_tx, arrived_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let gate = Arc::new(Gate {
+            key: key.into(),
+            arrived: arrived_tx,
+            release: Mutex::new(release_rx),
+            hits: hits.clone(),
+        });
+        *slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(gate.clone());
+        GateGuard {
+            gate,
+            arrived: arrived_rx,
+            release: release_tx,
+            hits,
+            slot,
+        }
+    }
+
+    /// 命中 `request_id` 才阻塞在本槽；未命中立即返回（并行测试零影响）。
+    pub(super) fn fire(slot: &'static Slot, request_id: &str) {
+        // 先 clone Arc 再释放槽锁：绝不持槽锁跨阻塞（否则并行用例互相卡死）。
+        let gate = slot.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let Some(gate) = gate else {
+            return;
+        };
+        if gate.key != request_id {
+            return;
+        }
+        gate.hits.fetch_add(1, Ordering::SeqCst);
+        let _ = gate.arrived.send(());
+        // 30s 超时兜底即放行：由用例后续断言失败，绝不永久悬挂。
+        let release = gate.release.lock().unwrap_or_else(|e| e.into_inner());
+        let _ = release.recv_timeout(std::time::Duration::from_secs(30));
+    }
+}
+
+/// `persist_create_request` 停点（见 [`gate_impl`] 模块文档的槽位一）。
+#[cfg(test)]
+pub(crate) mod persist_gate {
+    use std::sync::OnceLock;
+
+    pub(crate) use super::gate_impl::GateGuard;
+
+    static SLOT: OnceLock<super::gate_impl::Slot> = OnceLock::new();
+
+    fn slot() -> &'static super::gate_impl::Slot {
+        SLOT.get_or_init(|| std::sync::Mutex::new(None))
+    }
+
+    /// 装闸并返回测试句柄（同一槽位同一时刻只支持一个闸；后装覆盖前装）。
+    pub(crate) fn install(key: impl Into<String>) -> GateGuard {
+        super::gate_impl::install(slot(), key)
+    }
+
+    /// 命中 `request_id` 才阻塞在本闸；未命中立即返回（并行测试零影响）。
+    pub(crate) fn fire(request_id: &str) {
+        super::gate_impl::fire(slot(), request_id)
+    }
+}
+
+/// `load_create_request` 读到 `Unreadable` 之后的停点（见 [`gate_impl`] 模块文档
+/// 的槽位二）。只对不可读结果触发——可读/缺行的读路径零开销、不设停点。
+#[cfg(test)]
+pub(crate) mod load_gate {
+    use std::sync::OnceLock;
+
+    pub(crate) use super::gate_impl::GateGuard;
+
+    static SLOT: OnceLock<super::gate_impl::Slot> = OnceLock::new();
+
+    fn slot() -> &'static super::gate_impl::Slot {
+        SLOT.get_or_init(|| std::sync::Mutex::new(None))
+    }
+
+    /// 装闸并返回测试句柄（同一槽位同一时刻只支持一个闸；后装覆盖前装）。
+    pub(crate) fn install(key: impl Into<String>) -> GateGuard {
+        super::gate_impl::install(slot(), key)
+    }
+
+    /// 读到 `Unreadable` 且命中被观察的 requestId 才阻塞；其余结果直接返回。
+    /// 只由父模块 [`super::load_create_request`] 调用——`pub(super)` 避免把私有
+    /// 三态类型暴露到 crate 级（private_interfaces 警告）。
+    pub(super) fn fire_if_unreadable(request_id: &str, read: &super::CreateRequestRead) {
+        if matches!(read, super::CreateRequestRead::Unreadable(_)) {
+            super::gate_impl::fire(slot(), request_id);
+        }
+    }
+}
+
+/// **仅测试构建**：失败收口「持久写尝试」计数器（修复 2 回归专用）。
+///
+/// 为什么不能用 [`persist_gate`]：闸门按 requestId 命中**所有** `persist_create_request`
+/// 调用（归属证据合并落账也会命中），无法单独观察失败收口那一次。而 UPDATE-only
+/// 写缺行不产生行变动，TEMP 触发器也计不到。故用非阻塞计数探针，只在失败收口
+/// 真正发起写入前自增——修复 2 之后缺行分支必须为 0 次尝试。
+#[cfg(test)]
+pub(crate) mod fail_persist_probe {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex, OnceLock};
+
+    struct Probe {
+        key: String,
+        hits: Arc<AtomicUsize>,
+    }
+
+    static SLOT: OnceLock<Mutex<Option<Arc<Probe>>>> = OnceLock::new();
+
+    fn slot() -> &'static Mutex<Option<Arc<Probe>>> {
+        SLOT.get_or_init(|| Mutex::new(None))
+    }
+
+    /// 测试侧句柄：读尝试次数；Drop 自动卸探针（按 Arc 身份判定，不误清他人）。
+    pub(crate) struct ProbeGuard {
+        probe: Arc<Probe>,
+        hits: Arc<AtomicUsize>,
+    }
+
+    impl ProbeGuard {
+        pub(crate) fn hits(&self) -> usize {
+            self.hits.load(Ordering::SeqCst)
+        }
+    }
+
+    impl Drop for ProbeGuard {
+        fn drop(&mut self) {
+            let mut slot = slot().lock().unwrap_or_else(|e| e.into_inner());
+            if slot
+                .as_ref()
+                .is_some_and(|installed| Arc::ptr_eq(installed, &self.probe))
+            {
+                *slot = None;
+            }
+        }
+    }
+
+    /// 装探针并返回测试句柄（同一时刻只支持一个探针；后装覆盖前装）。
+    pub(crate) fn install(key: impl Into<String>) -> ProbeGuard {
+        let hits = Arc::new(AtomicUsize::new(0));
+        let probe = Arc::new(Probe {
+            key: key.into(),
+            hits: hits.clone(),
+        });
+        *slot().lock().unwrap_or_else(|e| e.into_inner()) = Some(probe.clone());
+        ProbeGuard { probe, hits }
+    }
+
+    /// 失败收口发起持久写之前调用；命中被观察的 requestId 才计数（非阻塞）。
+    pub(crate) fn fire(request_id: &str) {
+        let probe = slot().lock().unwrap_or_else(|e| e.into_inner()).clone();
+        if let Some(probe) = probe {
+            if probe.key == request_id {
+                probe.hits.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+    }
+}
+
+/// **C-7**：推进已存在的原请求记录（相位/终态）。只更新，不插入——记录缺失时
+/// 报告失败而不是凭空造一条「已完成/已失败」的账。首次落库必须走
+/// [`reserve_create_request`]。
+fn persist_create_request(
+    st: &Arc<RemoteState>,
+    record: &CreateRequestRecord,
+) -> Result<(), String> {
+    let raw = serde_json::to_string(record).map_err(|e| e.to_string())?;
+    let key = create_request_key(&record.request_id);
+    // 测试闸门：停在「回读/序列化完成、真实 UPDATE 尚未执行」这一刻。
+    // `#[cfg(test)]` 保证非测试构建完全不存在（生产语义零改动）。
+    #[cfg(test)]
+    persist_gate::fire(&record.request_id);
+    st.store
+        .with(|conn| crate::database::dao::settings::try_update_setting_conn(conn, &key, &raw))
+        .map_err(|e| format!("REMOTE_CREATE_REQUEST_PERSIST_FAIL: 持久新建请求失败: {e}"))?
+        .then_some(())
+        .ok_or_else(|| {
+            format!(
+                "REMOTE_CREATE_REQUEST_PERSIST_FAIL: 原请求记录缺失（{}），拒绝凭空重建",
+                record.request_id
+            )
+        })
 }
 
 /// 默认探针首句（spec §2：空回车不物化）
 const CREATE_DEFAULT_FIRST_MESSAGE: &str = "hi";
 
-// 按设备和请求分片，拒绝的请求也受串行保护，但不会向全局锁表永久插入新键。
-static CREATE_WINDOW_REQUEST_LOCKS: [tokio::sync::Mutex<()>; 256] =
-    [const { tokio::sync::Mutex::const_new(()) }; 256];
+/// **C-7**：受理回账响应——原请求身份核对通过则回原 taskId（不重放任何副作用），
+/// 身份不符按 `request_conflict` 拒绝。
+fn create_request_replay_response(
+    request_id: &str,
+    req: &SessionCreateReq,
+    text: &str,
+    existing: CreateRequestRecord,
+) -> Response {
+    let same_request = existing.host_id == req.expected_host_id.trim()
+        && existing.tool == req.tool.trim().to_lowercase()
+        && existing.project_path == req.project_path.trim()
+        && existing.first_message == text;
+    if !same_request {
+        return json_no_store(
+            StatusCode::CONFLICT,
+            serde_json::json!({ "error": "request_conflict", "requestId": request_id }),
+        );
+    }
+    json_no_store(
+        StatusCode::OK,
+        serde_json::json!({
+            "taskId": existing.task_id,
+            "requestId": existing.request_id,
+            "projectPath": existing.project_path,
+            "hostPath": existing.host_path,
+            "hasActiveSession": existing.has_active_session,
+        }),
+    )
+}
 
 /// 400 bad_request + reasonCode（校验链机器可判失败码：tool_unavailable / 路径码 /
 /// mkdir_failed）
@@ -15767,18 +21409,38 @@ fn has_active_session_for(st: &Arc<RemoteState>, tool: &str, dir: &str) -> bool 
     if want.is_empty() {
         return false;
     }
-    (st.fresh_session_source)().sessions.iter().any(|s| {
+    st.fresh_session_source().sessions.iter().any(|s| {
         s.agent_type.tool_id() == tool
             && crate::monitor::cwd::normalize_cwd_for_match(&s.project_path) == want
     })
 }
 
+/// P1-2：mkdir 后 canonicalize 真值复核（仅 Windows，调用点见 session_create ③）。
+/// `\\?\` 前缀剥离（Windows canonicalize 的 NT 路径形态）后交完整校验链——剥离
+/// 后以 `\\` 开头 = 网络卷真身（映射盘/subst），validate 的 not_local_volume 拦。
+/// canonicalize 自身失败 → 拒绝（fail-closed）：安全复核的存在前提是能取到真值，
+/// 取不到（mkdir 刚成功却读不到真值 = 异常态）时放行等于跳过整道复核。
+/// 返回**校验通过的 canonical 串**（评审二轮 P2-2）：调用方以同一串贯穿后续
+/// spawn current_dir / find_tui_pid 匹配 / 审计——校验 canonical 而 spawn 原始
+/// 串存在 TOCTOU 残余，且 8.3/junction 形态原始串会让 cwd 匹配假阴性（假超时）。
+#[cfg(windows)]
+fn revalidate_canonical_dir(dir: &str) -> Result<String, crate::inject::create_path::PathReject> {
+    let canon = std::fs::canonicalize(dir).map_err(|e| crate::inject::create_path::PathReject {
+        code: "mkdir_failed",
+        message: format!("路径真值解析失败（{dir}）：{e}"),
+    })?;
+    let canon = canon
+        .to_string_lossy()
+        .trim_start_matches(r"\\?\")
+        .to_string();
+    crate::inject::create_path::validate(&canon, std::env::consts::OS)?;
+    Ok(canon)
+}
+
 /// POST /m/api/v1/session-create：新建会话任务（spec §3）。
 /// - 校验链（同步 400 带 reasonCode）：工具门（白名单 ∧ enabledTools ∧ 安装探测）
-///   → `create_path::validate`（trim 契约：判定与建目录与起窗 cwd 全用同一串，
-///   评审 I1）→ Windows `create_path::prepare_native_create_directory`（静态全段
-///   预验 + 真实祖先句柄锚定 + 逐段相对创建；失败码沿 PathReject）/ 非 Windows
-///   `create_dir_all`（mkdir_failed）；
+///   → `create_path::validate`（trim 契约：判定与 create_dir_all 与起窗 cwd 全用
+///   同一 trim 后串，评审 I1）→ `create_dir_all`（mkdir_failed）；
 /// - 首句超 [`MAX_SEND_CHARS`] → 400（与常规发送同一入参封顶标尺，C6 自裁登记）；
 ///   路径超长同标尺 → 400 reasonCode="path_too_long"（评审修复⑥，移动端可辨）；
 /// - 全局单飞：存在任一非终态任务 → 409 {error:"conflict"}（终态任务不占额度）；
@@ -15791,6 +21453,1434 @@ pub async fn session_create(
     Json(req): Json<SessionCreateReq>,
 ) -> Response {
     // ① 设备身份（防御 403 + 花名；管线全程持有——不依赖手机持续在线）
+    let Some((device_id, device_name)) = device_identity(&st, &headers) else {
+        return forbidden_defense();
+    };
+    let _reserve_guard = CREATE_REQUEST_RESERVE_LOCK.lock().await;
+    if let Some(response) = confirmed_host_guard(&st, &req.expected_host_id) {
+        return response;
+    }
+    if req.request_id.trim().is_empty() {
+        return bad_request_reason("request_identity_required");
+    }
+
+    let text = req
+        .first_message
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .unwrap_or(CREATE_DEFAULT_FIRST_MESSAGE)
+        .to_string();
+    let request_id = req.request_id.trim().to_string();
+    // 已受理原请求先回账：不得因响应丢失或宿主重启再 mkdir / spawn / 注入首句。
+    // **C-7**：读库错误 / 坏 JSON 绝不能被当成「缺行」——那会让同一 requestId
+    // 再次走完整创建管线（第二窗口 + 重发首句）。Unreadable 一律 503 + 可识别
+    // reasonCode，原记录保持原样；只有 Missing 才允许首次插入。
+    if !request_id.is_empty() {
+        match load_create_request(&st, &request_id) {
+            CreateRequestRead::Unreadable(reason) => {
+                log::error!(
+                    "session-create 原请求记录不可读（{request_id}）：{reason}——拒绝重放副作用"
+                );
+                return json_no_store(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    serde_json::json!({
+                        "error": "request_unreadable",
+                        "reasonCode": "request_unreadable",
+                        "requestId": request_id,
+                    }),
+                );
+            }
+            CreateRequestRead::Loaded(existing) => {
+                // 已在受理回账路径命中：按原记录回执，绝不推进任何副作用。
+                return create_request_replay_response(&request_id, &req, &text, *existing);
+            }
+            CreateRequestRead::Missing => {}
+        }
+    }
+    // 两条创建通道共用同一把受理锁，换工具重放必须在目录和起窗副作用之前拒绝。
+    if req.tool.trim().eq_ignore_ascii_case("opencode") {
+        return create_opencode_window(st, headers, req).await;
+    }
+    match st.store.with(|conn| {
+        crate::database::dao::opencode_creates::window_intent_exists(conn, &device_id, &request_id)
+    }) {
+        Ok(false) => {}
+        Ok(true) => {
+            return json_no_store(
+                StatusCode::CONFLICT,
+                serde_json::json!({"error":"request_conflict","requestId":request_id}),
+            )
+        }
+        Err(error) => {
+            log::error!("创建前读取窗口请求失败: {error}");
+            return json_no_store(
+                StatusCode::SERVICE_UNAVAILABLE,
+                serde_json::json!({"error":"request_unreadable","requestId":request_id}),
+            );
+        }
+    }
+    // ② 工具门（三道：白名单 ∧ enabledTools ∧ 安装探测）
+    let tool = req.tool.trim().to_lowercase();
+    let hub = st.create_hub.clone();
+    if !crate::inject::create::CREATE_TOOLS.contains(&tool.as_str()) || !tool_enabled(&st, &tool) {
+        return bad_request_reason("tool_unavailable");
+    }
+    // ②b 程序定位（共用 locator，请求时**冻结**绝对入口，随 CreateRun 一路带到
+    // 最终起窗）：**唯一选择结果**。顺序保证显式指认错误先于布尔探测暴露——
+    // CLI_OVERRIDE_INVALID 必须原样回传（否则会被 tool_unavailable 抢先吃掉、
+    // 用户看不到「手选路径无效」）；resolver 未命中 = tool_unavailable（执行器
+    // 不再按裸名二次搜索）。不做任何手机侧路径输入。
+    let launch_entry = match (hub.program_resolver)(&tool) {
+        Ok(program) => {
+            // `program_resolver` 刚给出的冻结结论即唯一权威：生产不再调用
+            // `tool_probe` 二次解析同一 resolver 去否决它。仅测试夹具
+            //（`enforce_tool_probe_after_resolve`）保留既有 third-gate 语义。
+            if hub.enforce_tool_probe_after_resolve && !(hub.tool_probe)(&tool) {
+                return bad_request_reason("tool_unavailable");
+            }
+            program.launch_entry.to_string_lossy().into_owned()
+        }
+        Err(error) if error.code == crate::linker::program_locator::CLI_OVERRIDE_INVALID => {
+            // 错误脱敏：手机端只收结构化机器码 + 通用提示，不回传 error.message
+            // （其中含本机绝对路径）；细节仅进服务端日志。
+            log::warn!("session-create 程序指认非法（{}）: {}", tool, error.message);
+            return bad_request_reason_detail(
+                "cli_override_invalid",
+                "CLI_OVERRIDE_INVALID: 主机上为本次工具配置的程序路径无效，请在桌面设置中重新选择",
+            );
+        }
+        Err(error) => {
+            log::warn!("session-create 程序定位失败（{}）: {}", tool, error.message);
+            return bad_request_reason("tool_unavailable");
+        }
+    };
+    let dir = req.project_path.trim().to_string();
+    if dir.chars().count() > MAX_SEND_CHARS {
+        // 评审修复⑥：超长路径回 reasonCode（移动端分診可辨），与首句封顶同标尺
+        return bad_request_reason("path_too_long");
+    }
+    // 首句入参封顶（C6 评审 I1）：与 /session-send 同标尺（10k），防无界注入文本
+    if let Some(m) = &req.first_message {
+        if m.trim().chars().count() > MAX_SEND_CHARS {
+            return bad_request();
+        }
+    }
+    if let Err(rej) = crate::inject::create_path::validate(&dir, std::env::consts::OS) {
+        // 修复批 I1：定位详情双通道（响应体 reason + 服务端日志），排障主张成立
+        log::warn!("session-create 路径拒绝（{dir}）: {}", rej.message);
+        return bad_request_reason_detail(rej.code, &rej.message);
+    }
+    // F4：Windows 以父目录句柄逐段创建，不使用「字符串预检 + create_dir_all」。
+    // 创建链中的重解析点、实际落点不合格或回滚不完整都拒绝后续起窗/注入。
+    #[cfg(windows)]
+    let (verified_target, dir) = match crate::inject::create_path::create_actual_target_guard(&dir)
+    {
+        Ok(guard) => {
+            let path = guard.path().to_owned();
+            (Some(guard), path)
+        }
+        Err(rej) => {
+            log::warn!(
+                "session-create 创建前实际落点拒绝（{dir}）: {}",
+                rej.message
+            );
+            return bad_request_reason_detail(rej.code, &rej.message);
+        }
+    };
+    #[cfg(not(windows))]
+    if let Err(e) = std::fs::create_dir_all(&dir) {
+        log::warn!("session-create mkdir 失败（{dir}）: {e}");
+        return bad_request_reason("mkdir_failed");
+    }
+    // P1-2 安全复核（评审 2026-10-03）：文本段黑名单挡不住文件系统层变形——
+    // 8.3 短名（C:\PROGRA~1）、尾点段、junction/符号链接都能以「无害段名」通过
+    // validate，真实落点却在系统/凭据目录。mkdir 后 canonicalize 取**真值路径**
+    // 再过一遍完整校验链（黑名单 + 本地卷 + ASCII：junction 目标任一不达标同拒），
+    // 并以**同一 canonical 串**贯穿后续全链（评审二轮 P2-2：spawn current_dir /
+    // find_tui_pid 匹配 / 审计不得回用原始变形串——校验与使用的 TOCTOU 残余 +
+    // 8.3/junction 原始串的 cwd 匹配假阴性一并消除）。仅 Windows：变形向量
+    // （8.3/junction）是 Windows 形态；非 Windows 跳过还避开 macOS /tmp→/private
+    // 符号链接把合法临时目录误判进 CREATE_SYSTEM_DIRS_MAC。
+    #[cfg(windows)]
+    let dir = match revalidate_canonical_dir(&dir) {
+        Ok(canon) => canon,
+        Err(rej) => {
+            log::warn!(
+                "session-create canonicalize 复核拒绝（{dir}）: {}",
+                rej.message
+            );
+            return bad_request_reason_detail(rej.code, &rej.message);
+        }
+    };
+    // ④ 黄字信号（探测性扫描不占单飞判定——先取数，后原子占位）
+    let probe_st = st.clone();
+    let probe_dir = dir.clone();
+    let probe_tool = tool.clone();
+    let has_active = tokio::task::spawn_blocking(move || {
+        has_active_session_for(&probe_st, &probe_tool, &probe_dir)
+    })
+    .await
+    .unwrap_or_else(|e| {
+        log::error!("session-create 活跃信号扫描任务异常: {e}");
+        false
+    });
+    // ⑤ 全局单飞（占位与检查同锁原子）：在飞 → 409
+    let Some(task_id) = hub.reserve_for(
+        if request_id.is_empty() {
+            None
+        } else {
+            Some(request_id.clone())
+        },
+        Some(tool.clone()),
+        Some(req.project_path.trim().to_string()),
+    ) else {
+        return json_no_store(
+            StatusCode::CONFLICT,
+            serde_json::json!({ "error": "conflict" }),
+        );
+    };
+    // ⑥ 组装首句前先把原请求持久化；落账失败不得起窗或发送首句。
+    // **C-7**：首次写入必须**唯一**（ON CONFLICT DO NOTHING）。若并发/外部先写了
+    // 同键记录，回读原记录而不是覆盖重建——身份一致则幂等回执，否则 request_conflict。
+    let request_record = if request_id.is_empty() {
+        None
+    } else {
+        let record = CreateRequestRecord {
+            request_id: request_id.clone(),
+            task_id,
+            host_id: req.expected_host_id.trim().to_string(),
+            tool: tool.clone(),
+            project_path: req.project_path.trim().to_string(),
+            // 起窗使用过的实际目录（Windows 为 canonical 串；其它平台等于原串）。
+            host_path: Some(dir.clone()),
+            first_message: text.clone(),
+            has_active_session: has_active,
+            phase: "opening_terminal".to_string(),
+            detail: None,
+            session_id: None,
+            spawned_pid: None,
+            uncertain: false,
+            launch_attribution: None,
+        };
+        match reserve_create_request(&st, &record) {
+            Ok(CreateRequestReserve::Inserted) => Some(record),
+            Ok(CreateRequestReserve::Existing(existing)) => match *existing {
+                CreateRequestRead::Loaded(existing) => {
+                    // 抢占前已被同键写入：本任务从未起窗/注入，作废占位后按原记录回执。
+                    hub.update(task_id, |task| {
+                        task.phase = "failed".to_string();
+                        task.detail =
+                            Some("同一原请求已被并发受理；本次未起窗、未发送首句".to_string());
+                        task.uncertain = true;
+                    });
+                    return create_request_replay_response(&request_id, &req, &text, *existing);
+                }
+                CreateRequestRead::Unreadable(reason) => {
+                    hub.update(task_id, |task| {
+                        task.phase = "failed".to_string();
+                        task.detail = Some(format!(
+                            "REMOTE_CREATE_REQUEST_PERSIST_FAIL: 原请求记录不可读：{reason}"
+                        ));
+                        task.uncertain = true;
+                    });
+                    log::error!(
+                        "session-create 唯一插入冲突且原记录不可读（{request_id}）：{reason}——拒绝覆盖"
+                    );
+                    return json_no_store(
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        serde_json::json!({
+                            "error": "request_unreadable",
+                            "reasonCode": "request_unreadable",
+                            "requestId": request_id,
+                        }),
+                    );
+                }
+                CreateRequestRead::Missing => {
+                    // 事务内回读不可能得到 Missing（刚判定冲突）；防御臂按不可读处理。
+                    hub.update(task_id, |task| {
+                        task.phase = "failed".to_string();
+                        task.detail = Some("原请求记录冲突但回读缺失".to_string());
+                        task.uncertain = true;
+                    });
+                    return json_no_store(
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        serde_json::json!({
+                            "error": "request_unreadable",
+                            "reasonCode": "request_unreadable",
+                            "requestId": request_id,
+                        }),
+                    );
+                }
+            },
+            Err(error) => {
+                hub.update(task_id, |task| {
+                    task.phase = "failed".to_string();
+                    task.detail = Some(error.clone());
+                });
+                return json_no_store(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    serde_json::json!({ "error": "create_persist_failed", "reason": error }),
+                );
+            }
+        }
+    };
+    let accepted_request_id = request_record
+        .as_ref()
+        .map(|record| record.request_id.clone());
+    let accepted_project_path = request_record
+        .as_ref()
+        .map(|record| record.project_path.clone());
+    // C05：受理回执同时回传宿主规范化实际目录（旧请求/旧客户端无该字段 → null）。
+    let accepted_host_path = request_record
+        .as_ref()
+        .and_then(|record| record.host_path.clone());
+    let signature_on = st
+        .store
+        .with(crate::inject::normalize::message_signature_enabled_conn);
+    let composed =
+        crate::inject::normalize::compose_injection_flagged(&device_name, &text, signature_on);
+    let watch_request = request_record.clone();
+    let run = CreateRun {
+        task_id,
+        tool,
+        dir,
+        composed,
+        device_id,
+        device_name,
+        launch_entry,
+        request: request_record,
+        launch_attribution: None,
+        #[cfg(windows)]
+        verified_target,
+    };
+    // 管线 detached 跑 + panic 兜底（C6 评审 M4）：spawn_blocking panic 会留下
+    // 非终态任务 → 单飞额度被永久占用（后续 create 恒 409）。监视 JoinHandle，
+    // panic（JoinError）时把任务置 failed——正常路径已自置终态，此处只兜异常中止。
+    let pipeline_st = st.clone();
+    let handle = tokio::task::spawn_blocking(move || run_create_pipeline(pipeline_st, run));
+    let watch_st = st.clone();
+    tokio::spawn(async move {
+        if handle.await.is_err() {
+            const DETAIL: &str = "创建管线异常中止，结果待核对——请返回看板手动核对";
+            // **发布顺序纪律（与失败臂同一条）**：先落账、后发布内存终态。
+            // 反序留下的窗口里进程若被杀/重启，重启收口只能给出通用
+            // 「主机重启后…」文案，真实原因（管线 panic）随之丢失。
+            //
+            // 为什么这里「先写库、后发布」不存在并发写者：`handle.await.is_err()`
+            // 只在 `spawn_blocking` 闭包**已经 panic 并 unwind 之后**才成立——该
+            // 任务的唯一生产者此刻已从 hub 上退出，此后不可能再有任何
+            // `create_hub.update`；本块是唯一收口方。
+            //
+            // 先看内存态：已是终态（正常路径自置）→ 直接返回，保持原 `interrupted
+            // == false` 的效果。
+            let reached_terminal = watch_st
+                .create_hub
+                .snapshot(task_id)
+                .map(|snapshot| snapshot.phase == "done" || snapshot.phase == "failed")
+                .unwrap_or(false);
+            if reached_terminal {
+                return;
+            }
+            if let Some(mut settled) = watch_request {
+                // **C-7/C-8**：panic 兜底不得用受理时的初始快照覆盖已落账的
+                // 事实——管线可能已写入已证归属/pid，甚至已落账成功终态
+                // （panic 发生在发布 done 之后）。先回读原记录：
+                // - 持久终态 done/failed → 采纳该终态（含 detail/session_id/
+                //   uncertain）到内存态后返回，**不得**用 failed 覆盖它
+                //   （把成功记录写成失败比原缺陷更糟）；
+                // - Missing → **明确零 UPDATE**：persist 是 UPDATE-only，缺行必然
+                //   失败；「回读到缺行后、UPDATE 前出现同键新行」的窗口还会让旧
+                //   快照覆盖新行。只收口内存态与日志，不写库；
+                // - Unreadable → **禁止写库**（见分支内注释），只发布内存失败态。
+                let mut persist_settled = true;
+                match load_create_request(&watch_st, &settled.request_id) {
+                    CreateRequestRead::Loaded(existing) => {
+                        if existing.phase == "done" || existing.phase == "failed" {
+                            let existing = *existing;
+                            watch_st.create_hub.update(task_id, |t| {
+                                t.phase = existing.phase.clone();
+                                t.detail = existing.detail.clone();
+                                t.session_id = existing.session_id.clone();
+                                // **修复 3**：归属证据（launch_attribution/
+                                // spawned_pid）必须一并采纳——状态 GET 会以内存态
+                                // 覆盖持久值，漏掉它们会让有效 `done` 被判
+                                // `CREATE_DONE_UNPROVEN` 降级为待核对，用户失去
+                                // 跳转入口。
+                                t.launch_attribution = existing.launch_attribution.clone();
+                                t.spawned_pid = existing.spawned_pid;
+                                t.uncertain = existing.uncertain;
+                            });
+                            return;
+                        }
+                        settled = *existing;
+                    }
+                    CreateRequestRead::Missing => {
+                        // **C-7（2026-12-04 返修）**：缺行 = 无可更新之账。显式
+                        // 零 UPDATE（不凭空重建、不覆盖同键新行），只发布内存态。
+                        log::error!(
+                            "新建请求异常中止且原记录缺失（{}）：不凭空重建/覆盖",
+                            settled.request_id
+                        );
+                        persist_settled = false;
+                    }
+                    // **为什么 panic 路径上 Unreadable 不可写：done 可达。**
+                    // 本分支只在 `handle.await.is_err()`（管线闭包已 panic）后
+                    // 进入，而管线可能已完成 `persist_create_request(done)` 却
+                    // 还没执行 `create_hub.update(done)` 就 panic——此时内存仍
+                    // 非终态（不走上面的 reached_terminal 早退），回读若因 DB
+                    // 瞬时错误/部分损坏返回 Unreadable，拿受理时的
+                    // opening_terminal 快照改写成 failed 落库，就会把**已成功
+                    // 的记录写成失败**。`CreateRequestRead` 的不变式也明写：
+                    // Unreadable 结果未知，不得覆盖原记录。因此这里只记日志、
+                    // 跳过落账；内存失败态仍由块末尾发布（释放单飞额度）。
+                    CreateRequestRead::Unreadable(reason) => {
+                        log::error!(
+                            "新建请求异常中止但原记录不可读（{}）：{reason}——结果未知，拒绝覆盖原记录",
+                            settled.request_id
+                        );
+                        persist_settled = false;
+                    }
+                }
+                settled.phase = "failed".to_string();
+                settled.detail = Some(DETAIL.to_string());
+                settled.uncertain = true;
+                // 落账失败只记日志、不 return：内存失败态仍必须发布，
+                // 否则单飞额度被永久占用（后续 create 恒 409）。
+                // Unreadable 时整段跳过（persist_settled = false）：覆盖不可读
+                // 记录可能抹掉已落账的 done。
+                if persist_settled {
+                    if let Err(error) = persist_create_request(&watch_st, &settled) {
+                        log::error!(
+                            "新建请求异常中止落账失败（{}）：{error}",
+                            settled.request_id
+                        );
+                    }
+                }
+            }
+            // 最后才发布内存终态；保留原守卫（正常路径可能已在回读期间置终态）。
+            watch_st.create_hub.update(task_id, |t| {
+                if t.phase != "done" && t.phase != "failed" {
+                    t.phase = "failed".to_string();
+                    t.detail = Some(DETAIL.to_string());
+                    t.uncertain = true;
+                }
+            });
+        }
+    });
+    // ⑦ 立即回执（任务在飞；黄字信号随行）
+    json_no_store(
+        StatusCode::OK,
+        serde_json::json!({
+            "taskId": task_id,
+            "requestId": accepted_request_id,
+            "projectPath": accepted_project_path,
+            "hostPath": accepted_host_path,
+            "hasActiveSession": has_active,
+        }),
+    )
+}
+
+/// 管线一次运行的封闭上下文（spawn_blocking 全程持有；设备身份来自 POST 闸门
+/// 上下文，管线内审计/组装均取自此——spec §4.5）
+struct CreateRun {
+    task_id: u64,
+    launch_entry: String,
+    tool: String,
+    /// trim 后目标目录（validate / create_dir_all / 起窗 cwd 同一串）
+    dir: String,
+    /// 实际注入的首句（compose 产物，带移动端签名）
+    composed: String,
+    device_id: String,
+    device_name: String,
+    request: Option<CreateRequestRecord>,
+    /// **C-8**：首键前已证实的启动归属来源。进入处置/注入阶段后恒为 `Some`
+    /// （未证明的路径已在锚定后立即 fail-closed）；`done` 判定再复核一次，防止
+    /// 将来有人把门挪走。
+    launch_attribution: Option<String>,
+    /// Windows 起窗前持续持有的已验证目录句柄守卫（阻止异步窗口期被删除/重命名替换）。
+    #[cfg(windows)]
+    verified_target: Option<crate::inject::create_path::VerifiedTargetDir>,
+}
+
+/// create 审计行的 content 摘要（目标目录+tool；**不写首句原文**——首句走 send 行）
+fn create_audit_summary(run: &CreateRun) -> String {
+    format!("create {} @ {}", run.tool, run.dir)
+}
+
+/// **修复 1**：失败收口的持久账本写策略。
+///
+/// 完成臂在回读到 `Unreadable` / `Missing` 后已持有 `verified = Some(sid)`
+/// （本次创建**确实成功**的证据），却因无法可靠落账而转入失败收口。收口函数会
+/// 再回读一次——若这次瞬时读错已恢复（读到 `Loaded(opening_terminal)`），按
+/// 默认策略就会写 `failed`：**把已知成功记成失败**，用户看到失败提示后很可能
+/// 重开新请求 → 第二个窗口 + 重复首句。因此完成臂的这两条分支必须显式传
+/// `Forbid`，把「此刻禁止写持久账本」的结论传递到收口函数内部。
+#[derive(Clone, Copy)]
+enum CreatePersistPolicy {
+    /// 允许按回读三态推进失败终态（常规失败路径的现状）。
+    Allow,
+    /// 禁止写持久账本（无论回读结果如何）。只记录跳过原因，内存态与审计照常。
+    Forbid { reason: &'static str },
+}
+
+/// **C-7**：失败收口的**写入证据**（审计与用户文案共用同一判据）。
+///
+/// 「确定零写」与「可能已写」是两条不同的账：
+/// - `ProvenZeroWrite`：本次失败发生在任何键/正文送达目标终端之前（起窗失败、
+///   基线不可读、归属未证明……）→ 审计记 `zero_write:<code>`；
+/// - `PossiblyWritten`：首句可能已经写出（物化未证实/落账失败/未识别屏且执行层
+///   无法排除已写）→ 审计记 `uncertain:<code>`。
+///
+/// 旧实现把两者统一写成 `failed:<code>`，用户与复盘无法区分「重试安全」和
+/// 「可能已产生第二个会话」。
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CreateWriteProof {
+    /// 已确定没有任何按键或首句写出。
+    ProvenZeroWrite,
+    /// 可能已写出（或无法证明未写出）——只能按未知处理。
+    PossiblyWritten,
+}
+
+fn create_failure_detail(detail: String, window_kept: bool, evidence: Option<&str>) -> String {
+    let detail = if window_kept {
+        format!("{detail}（终端窗口保留供查看现场）")
+    } else {
+        detail
+    };
+    let detail = match evidence {
+        Some(p) => format!("{detail}（现场快照：{p}）"),
+        None => detail,
+    };
+    detail
+}
+
+fn materialize_timeout_detail(tool: &str) -> String {
+    format!(
+        "首句已注入但 {} 物化超时（{}s 预算）——请检查终端现场",
+        tool,
+        crate::inject::create::MATERIALIZE_MAX_ROUNDS
+            * crate::inject::create::SCREEN_POLL_STEP_MS as usize
+            / 1000
+    )
+}
+
+/// 任务置 failed（detail = 中文现场；`window_kept` = 终端窗口在场，追加
+/// 「保留供查看现场」减压指引——失败不自动清场）并落 create 审计行。
+/// `evidence`（§4.4 补实现）：unrecognized_screen 失败的证据快照路径——追加到
+/// detail（用户可见排障入口）与审计 result（`zero_write:`/`uncertain:<code>`
+/// 的 evidence 后缀，spec「审计行附路径」的落点）
+/// `persist`（修复 1）：本收口是否允许写持久账本——完成臂已持有 `verified` 证据
+/// 时传 `Forbid`，见 [`CreatePersistPolicy`]。
+/// `write_proof`（C-7）：本次失败能否证明「零写」——决定审计前缀，见
+/// [`CreateWriteProof`]。
+///
+/// `allow(clippy::too_many_arguments)`：9 个形参全是「本次失败现场」的一次性字段，
+/// 收成结构体只会把 10 处调用点各撑成 6-8 行且无一处复用该结构（先例：DAO 层
+/// `write_audit::record_conn` 同口径）。
+#[allow(clippy::too_many_arguments)]
+fn fail_create_task(
+    st: &Arc<RemoteState>,
+    run: &CreateRun,
+    code: &str,
+    detail: String,
+    window_kept: bool,
+    evidence: Option<&str>,
+    uncertain: bool,
+    persist: CreatePersistPolicy,
+    write_proof: CreateWriteProof,
+) {
+    let detail = create_failure_detail(detail, window_kept, evidence);
+    // **发布顺序纪律（与完成臂同一条）**：先落账终态，再发布内存终态。
+    // 反序会留下真实窗口——HB 快照已 seen failed、持久行仍是 opening_terminal；
+    // 进程恰在此窗口内被杀/重启，重启收口会把假「启动中」转成通用「主机重启后…」，
+    // 真实失败原因（如 attribution_unproven）随之丢失。
+    // 落账失败仍必须发布内存失败态（否则单飞额度被永久占用）——错误只记日志。
+    // 回读结果是否为「已落账成功终态」——用于采纳终态（内存不发布失败）与审计
+    // 结果改写（修复 4）。
+    let mut adopted_persisted_done = false;
+    if let Some(record) = &run.request {
+        // **C-7/C-8**：失败态只推进终态字段；若原记录已含已证归属/pid（锚定后
+        // 的失败路径），必须保留，不得用 `run.request` 的旧快照覆盖回去。
+        //
+        // **先回读原记录，按三态决定是否允许写失败态**（终审三条）：
+        // - `Loaded(done)`：真实成功已落账——例如前一次 `persist_create_request(done)`
+        //   虽返回 `Err` 但实际已写入（SQLite `AFTER UPDATE` 触发器的 `RAISE(FAIL)`
+        //   语义会保留报错前已执行的修改），或未来出现其它写者。此时**不得改写**，
+        //   把该终态采纳到内存后只落审计；把成功篡改成失败比原缺陷更糟。
+        // - `Loaded(其它)`：按失败终态推进（失败路径可重入）。
+        // - `Missing`（修复 2）：无记录可写——persist 是 UPDATE-only，缺行必然
+        //   返回 Err（无效 SQL + 误导性 error 日志）。更关键的是「回读到缺行后、
+        //   UPDATE 前若有同键新行出现」的窗口：旧快照会覆盖新行。不写即消除该窗口。
+        // - `Unreadable(reason)`：**不得覆盖原记录**。来源有二：`db_read_failed`
+        //   是**瞬时**读库错误，`record_corrupt` 才是真损坏；瞬时读错时记录可能
+        //   完好、甚至已是 `done`，此时拿受理快照写 `failed` 就是数据损坏。
+        //   `CreateRequestRead` 契约明写「Unreadable 不得覆盖原记录」，故与 panic
+        //   兜底同一处置：只记日志、跳过落账。**代价**：持久态可能停在
+        //   `opening_terminal`，重启后 GET 走通用「主机重启后…」文案，丢失具体
+        //   失败原因——这是数据完整性优先于文案精度的可接受降级。
+        let mut persist_settled = matches!(persist, CreatePersistPolicy::Allow);
+        // 回读结果已是已落账成功终态：不改写、不发布失败（采纳到内存）。
+        let mut already_done = false;
+        let mut settled = match load_create_request(st, &record.request_id) {
+            CreateRequestRead::Loaded(existing) => {
+                already_done = existing.phase == "done";
+                *existing
+            }
+            CreateRequestRead::Missing => {
+                // **修复 2**：缺行不尝试写（persist UPDATE-only 必失败；且写入
+                // 会与「同键新行刚出现」的窗口竞态，用旧快照覆盖新行）。
+                log::error!(
+                    "新建请求失败态未落账——原记录缺失（{}）：不凭空重建/覆盖",
+                    record.request_id
+                );
+                persist_settled = false;
+                record.clone()
+            }
+            CreateRequestRead::Unreadable(reason) => {
+                log::error!(
+                    "新建请求失败态未落账——原记录不可读（{}）：{reason}；结果未知，拒绝覆盖原记录",
+                    record.request_id
+                );
+                persist_settled = false;
+                record.clone()
+            }
+        };
+        if let CreatePersistPolicy::Forbid { reason } = persist {
+            // **修复 1 核心**：完成臂已持有 `verified` 证据（本次创建确实成功），
+            // 此刻即使回读恢复为可读的 `opening_terminal`，也**不得**凭空写
+            // `failed`——那等于把已知成功记成失败，用户会重开新请求造成第二个
+            // 窗口 + 重复首句。禁止写入时无论回读结果如何都不落库。
+            log::error!(
+                "新建请求失败态跳过落账（{}）：{reason}——不写持久账本，仅收口内存态与审计",
+                record.request_id
+            );
+            persist_settled = false;
+        }
+        if !already_done {
+            settled.phase = "failed".to_string();
+            settled.detail = Some(detail.clone());
+            settled.uncertain = uncertain;
+            if persist_settled {
+                // 测试探针：失败收口真正发起持久写（修复 2 回归观测点）。
+                #[cfg(test)]
+                fail_persist_probe::fire(&record.request_id);
+                if let Err(error) = persist_create_request(st, &settled) {
+                    log::error!("新建请求失败态落账失败（{}）：{error}", record.request_id);
+                }
+            }
+        } else {
+            adopted_persisted_done = true;
+        }
+        st.create_hub.update(run.task_id, |t| {
+            if already_done {
+                // 与 panic 兜底同名分支同款：采纳已落账终态（保留其 detail/
+                // session_id/归属证据），不发布失败。
+                // **修复 3**：`launch_attribution` 与 `spawned_pid` 必须一并采纳——
+                // 状态 GET 会以内存态覆盖持久值，漏掉它们会让一条有效 `done` 因
+                // 归属缺失被判 `CREATE_DONE_UNPROVEN` 降级为待核对。
+                t.phase = settled.phase.clone();
+                t.detail = settled.detail.clone();
+                t.session_id = settled.session_id.clone();
+                t.launch_attribution = settled.launch_attribution.clone();
+                t.spawned_pid = settled.spawned_pid;
+                t.uncertain = settled.uncertain;
+            } else {
+                t.phase = "failed".to_string();
+                t.detail = Some(detail.clone());
+                t.uncertain = uncertain;
+            }
+        });
+    } else {
+        st.create_hub.update(run.task_id, |t| {
+            t.phase = "failed".to_string();
+            t.detail = Some(detail.clone());
+            t.uncertain = uncertain;
+        });
+    }
+    let result = if adopted_persisted_done {
+        // **修复 4**：审计是操作流水、终态是结论——本次失败尝试仍留痕，但不得
+        // 声称任务终态为失败（内存与持久都已是 done）。用
+        // `superseded_by_persisted_done` 记录「本尝试已被已落账的成功终态取代」。
+        let mut superseded = format!("superseded_by_persisted_done attempted={code}");
+        if let Some(p) = evidence {
+            superseded.push_str(&format!(" evidence={p}"));
+        }
+        superseded
+    } else {
+        // **C-7**：审计前缀按写入证据分轨（不再统一 `failed:<code>`）。
+        let prefix = match write_proof {
+            CreateWriteProof::ProvenZeroWrite => "zero_write",
+            CreateWriteProof::PossiblyWritten => "uncertain",
+        };
+        match evidence {
+            Some(p) => format!("{prefix}:{code} evidence={p}"),
+            None => format!("{prefix}:{code}"),
+        }
+    };
+    endpoint_audit(
+        st,
+        &run.device_id,
+        &run.device_name,
+        &run.tool,
+        "",
+        &create_audit_summary(run),
+        "create",
+        &result,
+    );
+}
+
+/// §4.4 证据落档（2026-10-03 用户裁决补实现）：`unrecognized_screen` 失败时把
+/// **末次屏读快照**（文本逐行——spec 原文「截图」，落档形态取文本快照：管线
+/// 内已有逐行屏读，文本可 grep 可 diff，PNG 需另起 PrintWindow 通道，排障价值
+/// 不抵增量）写入 `<base>/create-<taskId>-<时间戳>.txt`，返回完整路径。base =
+/// None（测试缝禁用）或建目录/写文件失败 → None：证据落档是尽力而为的辅助
+/// 通道，失败不阻塞失败回执主流程。
+fn write_create_evidence(
+    base: Option<&std::path::Path>,
+    task_id: u64,
+    tool: &str,
+    dir: &str,
+    screen: &[String],
+) -> Option<String> {
+    let base = base?;
+    std::fs::create_dir_all(base).ok()?;
+    let ts = chrono::Local::now().format("%Y%m%d-%H%M%S");
+    let path = base.join(format!("create-{task_id}-{ts}.txt"));
+    let mut body = format!(
+        "兔维斯新建会话未识别屏现场快照\n任务 {task_id} · 工具 {tool} · 目录 {dir}\n\
+         采集 {ts}（末次屏读逐行原文）\n----\n"
+    );
+    for line in screen {
+        body.push_str(line);
+        body.push('\n');
+    }
+    std::fs::write(&path, body).ok()?;
+    Some(path.to_string_lossy().to_string())
+}
+
+/// 新建会话管线（C6，spec §4 第 3–5 步；detached spawn_blocking 全程）：
+/// 1. opening_terminal：起窗（resume_spawner 缝）→ **立即** pid 锚定（不得插入耗时
+///    步骤——C5 not_before 松量 +1s 的硬约束）；
+/// 2. dialog_handling：`run_pipeline` 缝装配（屏读步距 / 键间隔 / 物化轮询步距的
+///    真实睡眠全部经 create_hub.pacer 缝——内核与管线逻辑零真实睡眠）；
+/// 3. waiting_materialize：物化轮询（[`MATERIALIZE_MAX_ROUNDS`] 轮 × 2s 步距预算）
+///    → discover 缝逐候选 → confirm_probe 戳命中 → done；
+/// 4. 超时 → failed（materialize_timeout）。失败一律不自动清场。
+fn run_create_pipeline(st: Arc<RemoteState>, mut run: CreateRun) {
+    let hub = st.create_hub.clone();
+    let task_id = run.task_id;
+    // since 在管线起点采样（信任处置即建 rollout 的工具——codex——其落盘早于首句
+    // 注入；since 晚于落盘会整轮 miss。confirm 戳是最终判据，since 取宽不假阳）
+    let since = std::time::SystemTime::now();
+    // **C05 / R08**：起窗前把「该目录下已存在的会话」拍成基线。
+    //
+    // 只靠「目录 + mtime>since + 首句尾戳」无法排除同目录的旧会话 A：A 若仍在运行、
+    // 继续写日志，它的 mtime 会晚于 since，首句又恰好同文（默认首句就是 "hi"），
+    // 就会被误认成本次物化结果 → 写错 `done(A)`。
+    //
+    // 失败语义：读不出来 = 无基线证据 → 记 `None`，后面**不进入 done 判定**，
+    // 按待核对收口（计划要求「证据不齐保持待核对」）。
+    let baseline: std::collections::HashSet<String> = match (hub.baseline_sessions)(
+        &run.tool, &run.dir,
+    ) {
+        Ok(ids) => ids,
+        Err(reason) => {
+            log::warn!(
+                "create: 起窗前会话基线不可得（{} @ {}）：{reason}",
+                run.tool,
+                run.dir
+            );
+            // C05：基线不可得 = 无法区分「完整空基线」与「读取失败/不完整」。
+            // 此时不得起窗、更不得写 done（否则同目录旧会话可能被误认成本次
+            // 物化结果）；原请求保留为待核对。
+            fail_create_task(
+                    &st,
+                    &run,
+                    "baseline_unavailable",
+                    "CREATE_BASELINE_UNAVAILABLE: 无法读取起窗前已有会话（数据缺失或不可读），未启动终端、未发送任何按键或首句，结果待核对——请返回看板手动核对".to_string(),
+                    false,
+                    None,
+                    true,
+                    CreatePersistPolicy::Allow,
+                    CreateWriteProof::ProvenZeroWrite,
+                );
+            return;
+        }
+    };
+    // ---- 1. opening_terminal ----
+    #[cfg(windows)]
+    if let Some(ref verified) = run.verified_target {
+        if let Err(rej) = verified.verify_before_launch(&run.dir) {
+            fail_create_task(
+                &st,
+                &run,
+                rej.code,
+                rej.message,
+                false,
+                None,
+                false,
+                CreatePersistPolicy::Allow,
+                CreateWriteProof::ProvenZeroWrite,
+            );
+            return;
+        }
+    }
+    hub.update(task_id, |t| t.phase = "opening_terminal".to_string());
+    // **C-8 首键前归属**：每次 launch 生成唯一标记，随 spawn 环境进入目标进程
+    // 继承链（S2 实测的同一条 env 通道）；锚定阶段只在目标进程环境复核到同一
+    // 标记时才认定 pid——目录/最新 PID/同名/同首句都不作为证明。标记只进环境，
+    // 不进首句正文（保持首句原文，未加任何令牌）。
+    let launch_marker = format!("{:032x}", rand::random::<u128>());
+    let spec = crate::inject::resume::build_create_spawn_spec_pinned_with_marker(
+        crate::inject::resume::windows_terminal_path().as_deref(),
+        &run.dir,
+        &run.tool,
+        Some(&run.launch_entry),
+        Some(&launch_marker),
+    );
+    if let Err(e) = (st.resume_spawner)(&spec) {
+        fail_create_task(
+            &st,
+            &run,
+            "spawn_failed",
+            format!("终端启动失败：{e}"),
+            false,
+            None,
+            false,
+            CreatePersistPolicy::Allow,
+            CreateWriteProof::ProvenZeroWrite,
+        );
+        return;
+    }
+    let anchor = match (hub.pid_finder)(&run.tool, std::path::Path::new(&run.dir), &launch_marker) {
+        Ok(anchor) => {
+            // Windows 目录句柄守卫持续持有至目标进程被 launch_marker 锚定后再释放，
+            // 覆盖 Windows Terminal 异步把 `-d` 派发给既有实例的窗期。
+            #[cfg(windows)]
+            drop(run.verified_target.take());
+            anchor
+        }
+        Err(e) => {
+            // 归属未证明 ≠ 起窗失败：窗口可能已在，但不注入任何键/正文。
+            // 保留已起窗事实 + 原请求 + 待核对；不退回最新 PID 猜测。
+            let code = if e.starts_with(crate::inject::create::ATTRIBUTION_UNPROVEN_CODE) {
+                "attribution_unproven"
+            } else {
+                "tui_not_found"
+            };
+            fail_create_task(
+                &st,
+                &run,
+                code,
+                e,
+                true,
+                None,
+                true,
+                CreatePersistPolicy::Allow,
+                CreateWriteProof::ProvenZeroWrite,
+            );
+            return;
+        }
+    };
+    let pid = anchor.pid;
+    hub.update(task_id, |t| t.spawned_pid = Some(pid));
+    // **C-8 关键门**：锚定成功但**没有可核实的关联来源** = 未证明归属。此时目标
+    // 窗口可能是外部进程，绝不能发第一枚处置键或首句——保留已起窗事实、原请求
+    // 与待核对状态，如实呈现 `launch_attribution = None`。
+    let Some(attribution) = anchor.launch_attribution else {
+        const UNPROVEN: &str = "CREATE_ATTRIBUTION_UNPROVEN: 找到了候选终端进程，但无法证明它由本次启动创建（缺少可核实的启动标记）——未发送任何按键或首句，请人工核对终端现场后在看板处理";
+        hub.update(task_id, |t| {
+            t.launch_attribution = None;
+        });
+        fail_create_task(
+            &st,
+            &run,
+            "attribution_unproven",
+            UNPROVEN.to_string(),
+            true,
+            None,
+            true,
+            CreatePersistPolicy::Allow,
+            CreateWriteProof::ProvenZeroWrite,
+        );
+        return;
+    };
+    hub.update(task_id, |t| {
+        t.launch_attribution = Some(attribution.to_string());
+    });
+    run.launch_attribution = Some(attribution.to_string());
+    // 归属证明与已起窗事实同步落到原请求账（失败不阻塞——内存态与审计仍有事实，
+    // 状态 GET 会以内存态为准；此处只为重启后仍能看到已证来源）。
+    if let Some(record) = &mut run.request {
+        record.launch_attribution = Some(attribution.to_string());
+        record.spawned_pid = Some(pid);
+        // 写前回读守卫：只在「记录仍是非终态、且可读」时合并写入。
+        // 理由：本块写的是非终态字段（launch_attribution/spawned_pid），
+        // 若记录此刻已是 done/failed，本写入会把终态相位改写回 opening_terminal
+        // 并抹掉 session_id；若 Unreadable（瞬时读错），覆盖原记录同样可能
+        // 抹掉已落账的真实结果。契约：Unreadable 不得覆盖原记录。
+        // 不写库不影响管线继续：内存 run.launch_attribution 与 hub 已持有
+        // 已证事实，状态 GET 以内存态为准；这里只为重启后仍能看到已证来源。
+        let writable = match load_create_request(&st, &record.request_id) {
+            CreateRequestRead::Loaded(existing) => {
+                if existing.phase == "done" || existing.phase == "failed" {
+                    log::warn!(
+                        "归属证据跳过落账（{}）：原记录已是终态 {}，不覆盖",
+                        record.request_id,
+                        existing.phase
+                    );
+                    false
+                } else {
+                    // 合并到最新记录上再写（保留其它字段的最新值）
+                    let mut merged = *existing;
+                    merged.launch_attribution = record.launch_attribution.clone();
+                    merged.spawned_pid = record.spawned_pid;
+                    *record = merged;
+                    true
+                }
+            }
+            // **C-7（2026-12-04 返修）**：缺行时**明确零 UPDATE**。`persist_create_request`
+            // 是 UPDATE-only，缺行必然失败；更关键的是「回读到缺行后、UPDATE 前若
+            // 出现同键新行」的窗口——旧快照会覆盖那条新行。不写即消除该窗口。
+            CreateRequestRead::Missing => {
+                log::warn!(
+                    "归属证据跳过落账（{}）：原记录已缺失，不凭空重建/覆盖",
+                    record.request_id
+                );
+                false
+            }
+            CreateRequestRead::Unreadable(reason) => {
+                log::warn!(
+                    "归属证据跳过落账（{}）：原记录不可读（{reason}），拒绝覆盖",
+                    record.request_id
+                );
+                false
+            }
+        };
+        if writable {
+            if let Err(error) = persist_create_request(&st, record) {
+                log::warn!("新建请求归属证据落账失败（{}）：{error}", record.request_id);
+            }
+        }
+    }
+    // ---- 2. dialog_handling（run_pipeline 缝装配）----
+    hub.update(task_id, |t| t.phase = "dialog_handling".to_string());
+    // 族规格：None → FALLBACK_SPEC + 登记一条 log（families 单点，勿自造规格）
+    let fam = crate::inject::families::family_for(&run.tool).unwrap_or_else(|| {
+        log::warn!(
+            "create: 工具 {} 无族规格，按 FALLBACK_SPEC 快消费者口径注入（登记）",
+            run.tool
+        );
+        crate::inject::families::FALLBACK_SPEC
+    });
+    let st_screen = st.clone();
+    // 末次屏读快照（§4.4 证据落档）：screen 缝每次回读顺手留存——unrecognized
+    // 失败时这就是「现场」；Arc<Mutex> 穿 move 闭包
+    let last_screen = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let screen_sink = last_screen.clone();
+    let screen = move |_p: u32| -> Option<Vec<String>> {
+        // 步距睡眠在真缝闭包内（SCREEN_POLL_STEP_MS 消费契约；处置→idle 沉降由本
+        // 步距近似覆盖——探测口径内，C6 报告登记）
+        (st_screen.create_hub.pacer)(crate::inject::create::SCREEN_POLL_STEP_MS);
+        let s = (st_screen.screen_probe)("", pid);
+        if let Some(lines) = &s {
+            *screen_sink.lock().unwrap_or_else(|e| e.into_inner()) = lines.clone();
+        }
+        s
+    };
+    let st_key = st.clone();
+    let send_key = move |_p: u32, k: &str| -> Result<(), String> {
+        (st_key.create_hub.pacer)(crate::inject::create::KEY_GAP_MS);
+        st_key.injector.locate_and_send_key_spec(pid, k, &fam)
+    };
+    let st_text = st.clone();
+    let hub_text = hub.clone();
+    let write_fact = std::sync::Arc::new(std::sync::Mutex::new(
+        crate::inject::engine::InjectWriteFact::NotWritten,
+    ));
+    let write_evidence = write_fact.clone();
+    let send_text = move |_p: u32, text: &str| -> Result<(), String> {
+        // injecting_first 是真实可观察相变——在闭包内置 phase
+        hub_text.update(task_id, |t| t.phase = "injecting_first".to_string());
+        st_text
+            .injector
+            .locate_and_inject_spec_with_evidence(pid, text, &fam)
+            .map_err(|failure| {
+                *write_evidence.lock().unwrap_or_else(|e| e.into_inner()) = failure.fact;
+                failure.message
+            })
+    };
+    let deps = crate::inject::create::CreateDeps {
+        screen: &screen,
+        send_key: &send_key,
+        send_text: &send_text,
+    };
+    let params = crate::inject::create::Params {
+        tool: run.tool.clone(),
+        dir: std::path::PathBuf::from(&run.dir),
+        first_message: String::new(),
+        // codex hooks 审查框核验式信任（C8 用户在场裁决）：读本机 ~/.codex/hooks.json
+        // 全条目我方核验（monitor::hooks 同判据）——混杂/失败 false → 管线 esc 跳过
+        hooks_trust_ok: dirs::home_dir()
+            .map(|h| crate::monitor::hooks::codex_hooks_all_ours(&h))
+            .unwrap_or(false),
+        composed: run.composed.clone(),
+    };
+    let outcome = crate::inject::create::run_pipeline(&deps, &params);
+    // dialog 行（场景+键序摘要，如 `create_trust: down,enter`——计划权威示例形态；
+    // 物化前 session_id=""）
+    for (scenario, keys) in &outcome.dialog_log {
+        let summary = if keys.is_empty() {
+            scenario.clone()
+        } else {
+            format!("{scenario}: {}", keys.join(","))
+        };
+        endpoint_audit(
+            &st,
+            &run.device_id,
+            &run.device_name,
+            &run.tool,
+            "",
+            &summary,
+            "dialog",
+            "ok",
+        );
+    }
+    match outcome.status {
+        crate::inject::create::CreateStatus::WaitingMaterialize => {
+            // send 行：首句（与常规投递同词表 content=composed 原文；物化前 sid=""）
+            endpoint_audit(
+                &st,
+                &run.device_id,
+                &run.device_name,
+                &run.tool,
+                "",
+                &run.composed,
+                "send",
+                "ok",
+            );
+        }
+        crate::inject::create::CreateStatus::Failed {
+            phase: _,
+            code,
+            message,
+        } => {
+            // §4.4 证据落档（用户裁决补实现）：未识别屏失败留末屏快照（其他失败码
+            // 无屏读现场或已有结构化原因码，不落档）
+            let evidence = if code == "unrecognized_screen" {
+                let screen = last_screen
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clone();
+                write_create_evidence(
+                    (hub.evidence_dir)().as_deref(),
+                    task_id,
+                    &run.tool,
+                    &run.dir,
+                    &screen,
+                )
+            } else {
+                None
+            };
+            // 是否允许重试只取决于执行层是否可能写入正文；审计前缀同一判据。
+            let write_fact = *write_fact.lock().unwrap_or_else(|e| e.into_inner());
+            let uncertain = matches!(
+                write_fact,
+                crate::inject::engine::InjectWriteFact::MayHaveWritten
+            );
+            let write_proof = if uncertain {
+                CreateWriteProof::PossiblyWritten
+            } else {
+                CreateWriteProof::ProvenZeroWrite
+            };
+            fail_create_task(
+                &st,
+                &run,
+                &code,
+                message,
+                true,
+                evidence.as_deref(),
+                uncertain,
+                CreatePersistPolicy::Allow,
+                write_proof,
+            );
+            return;
+        }
+        // 内核只产出 WaitingMaterialize / Failed 两态（create.rs 模块文档）；防御臂
+        // 按「未知现场」失败收口，不静默吞（同落末屏快照）
+        _ => {
+            let screen = last_screen
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone();
+            let evidence = write_create_evidence(
+                (hub.evidence_dir)().as_deref(),
+                task_id,
+                &run.tool,
+                &run.dir,
+                &screen,
+            );
+            fail_create_task(
+                &st,
+                &run,
+                "unrecognized_screen",
+                "状态机返回了非预期的终态".to_string(),
+                true,
+                evidence.as_deref(),
+                true,
+                CreatePersistPolicy::Allow,
+                CreateWriteProof::PossiblyWritten,
+            );
+            return;
+        }
+    }
+    // ---- 3. waiting_materialize（物化轮询；候选 confirm 戳终判）----
+    hub.update(task_id, |t| t.phase = "waiting_materialize".to_string());
+    let stamp = crate::inject::confirm::stamp_of(&run.composed).to_string();
+    for _ in 0..crate::inject::create::MATERIALIZE_MAX_ROUNDS {
+        (hub.pacer)(crate::inject::create::SCREEN_POLL_STEP_MS);
+        let candidates = (hub.discoverer)(&run.tool, since, &run.dir);
+        // C05：先排除基线内（起窗前就已存在）的会话，再要求尾戳命中。
+        let matched: Vec<String> = candidates
+            .into_iter()
+            .filter(|sid| !baseline.contains(sid))
+            .filter(|sid| (st.confirm_probe)(&run.tool, sid, &stamp))
+            .collect();
+        // **C05/C-8 归属铁律（双重门）**：
+        // ① 首键前：本次 launch → 目标进程的关联必须已证（`run.launch_attribution`
+        //    Some；未证明的路径早已 fail-closed，这里是纵深防御）；
+        // ② 首写后：物化出的会话 sid 是**另一项证据**——必须命中新的、带本人首句
+        //    尾戳的候选，且 `launch_attribution` 缝给出的 sid 与之一致。
+        // 目录 + 尾戳 + 唯一性仍然只是线索，任何一门不成立都不得写 `done`。
+        let request_id = run
+            .request
+            .as_ref()
+            .map(|record| record.request_id.as_str())
+            .unwrap_or("");
+        let pre_write_attributed = run.launch_attribution.is_some();
+        let verified = pre_write_attributed
+            .then(|| (hub.launch_attribution)(request_id, &run.tool, &run.dir))
+            .flatten()
+            .filter(|sid| matched.iter().any(|candidate| candidate == sid));
+        // 已证实归属才进入完成路径。
+        if let Some(sid) = verified {
+            {
+                // C05：**先持久化成功，再发布 done**。落账失败不得先跳转/自称完成——
+                // 内存态转待核对，原请求保留（重启后由状态查询收口为待核对）。
+                if let Some(record) = &run.request {
+                    // 回读最新记录再推进（保留已落账的 launch_attribution/pid）。
+                    //
+                    // **回读不成功时不得盲写 done（终审结论）**：`record` 是**受理
+                    // 时**的快照（`spawned_pid` 可能为 None、`session_id` 必缺）。
+                    // - `Unreadable`：来源有二——`db_read_failed` 是**瞬时**读库
+                    //   错误（真实记录可能完好，甚至已含正确 session_id/归属），
+                    //   `record_corrupt` 才是真损坏。用旧快照写 `done` 会**抹掉真实
+                    //   session_id**——而 done 决定前端能否导航，session_id 错了会
+                    //   跳到错误会话，比停在待核对更糟。
+                    // - `Missing`：记录被删后又重建的窗口，同样不该凭空写 done。
+                    // 无法可靠落账 → 不宣称成功：按待核对收口（与下面 persist 失败
+                    // 分支完全同一处置，语义统一）。
+                    let mut settled = match load_create_request(&st, &record.request_id) {
+                        CreateRequestRead::Loaded(existing) => *existing,
+                        CreateRequestRead::Missing => {
+                            log::error!(
+                                "新建请求完成态未落账——原记录缺失（{}）：拒绝凭空重建 done",
+                                record.request_id
+                            );
+                            // **修复 1**：此刻管线已持有 `verified = Some(sid)`——本次
+                            // 创建确实成功。失败收口不得再回读后写 failed（缺行可能
+                            // 只是瞬时窗口/并发删除），故显式禁止持久写。
+                            fail_create_task(
+                                &st,
+                                &run,
+                                "create_persist_failed",
+                                "CREATE_PERSIST_FAILED: 新建结果落账失败，结果待核对——请返回看板手动核对".to_string(),
+                                true,
+                                None,
+                                true,
+                                CreatePersistPolicy::Forbid {
+                                    reason: "完成臂已持有 verified 证据且原记录缺失",
+                                },
+                                CreateWriteProof::PossiblyWritten,
+                            );
+                            return;
+                        }
+                        CreateRequestRead::Unreadable(reason) => {
+                            log::error!(
+                                "新建请求完成态未落账——原记录不可读（{}）：{reason}；结果未知，拒绝覆盖原记录",
+                                record.request_id
+                            );
+                            // **修复 1（Blocker）**：本次回读不可读，但失败收口内部会
+                            // **再读一次**——若瞬时读错已恢复（读到 `opening_terminal`），
+                            // 默认策略就会写 `failed`，把我们手上的 `verified` 证据
+                            // （真实成功）记成失败。必须显式禁止持久写。
+                            fail_create_task(
+                                &st,
+                                &run,
+                                "create_persist_failed",
+                                "CREATE_PERSIST_FAILED: 新建结果落账失败，结果待核对——请返回看板手动核对".to_string(),
+                                true,
+                                None,
+                                true,
+                                CreatePersistPolicy::Forbid {
+                                    reason: "完成臂已持有 verified 证据，回读不可读仅为瞬时错误",
+                                },
+                                CreateWriteProof::PossiblyWritten,
+                            );
+                            return;
+                        }
+                    };
+                    settled.phase = "done".to_string();
+                    settled.session_id = Some(sid.clone());
+                    settled.spawned_pid = Some(pid);
+                    if let Err(error) = persist_create_request(&st, &settled) {
+                        log::error!("新建请求完成态落账失败（{}）：{error}", record.request_id);
+                        fail_create_task(
+                            &st,
+                            &run,
+                            "create_persist_failed",
+                            "CREATE_PERSIST_FAILED: 新建结果落账失败，结果待核对——请返回看板手动核对".to_string(),
+                            true,
+                            None,
+                            true,
+                            CreatePersistPolicy::Allow,
+                            CreateWriteProof::PossiblyWritten,
+                        );
+                        return;
+                    }
+                }
+                hub.update(task_id, |t| {
+                    t.phase = "done".to_string();
+                    t.session_id = Some(sid.clone());
+                });
+                // codex hooks 信任提示（Done 附带）：T5 信号健康度同源 KV 一行判定
+                //（hooks_registered_{tool}；经 DeviceStore 连接读——测试内存库同语义，
+                // 零真实 ~/.tuvis 接触），不新建机制
+                if run.tool == "codex" {
+                    let registered = st.store.with(|c| {
+                        crate::database::dao::settings::get_setting_conn(
+                            c,
+                            "hooks_registered_codex",
+                        )
+                    });
+                    if registered.as_deref() != Some("true") {
+                        hub.update(task_id, |t| {
+                            t.detail = Some(
+                                "codex 需在 TUI 内 /hooks 审阅并信任 兔维斯 钩子一次，事件才会触发（trust 后 hash 落用户层 config）"
+                                    .to_string(),
+                            );
+                        });
+                    }
+                }
+                endpoint_audit(
+                    &st,
+                    &run.device_id,
+                    &run.device_name,
+                    &run.tool,
+                    &sid,
+                    &create_audit_summary(&run),
+                    "create",
+                    "ok",
+                );
+                return;
+            }
+        }
+        // 有疑似候选但无法证明归属：绝不写 done、绝不自动跳转；原请求保留待核对。
+        if !matched.is_empty() {
+            // 候选 sid 同时进日志与用户文案：用户需要按 sid 在看板里手动核对
+            // （歧义/未命中归属都不得静默）。
+            log::warn!(
+                "create: 物化候选无法证明归属（{} 个）：{:?}",
+                matched.len(),
+                matched
+            );
+            fail_create_task(
+                &st,
+                &run,
+                "materialize_unverified",
+                format!(
+                    "CREATE_MATERIALIZE_UNVERIFIED:{}: 发现 {} 个疑似会话，但无法证明由本次启动创建——请返回看板手动核对（疑似：{}）",
+                    matched.len(),
+                    matched.len(),
+                    matched.join("，")
+                ),
+                true,
+                None,
+                true,
+                CreatePersistPolicy::Allow,
+                CreateWriteProof::PossiblyWritten,
+            );
+            return;
+        }
+    }
+    // ---- 4. 物化超时 ----
+    fail_create_task(
+        &st,
+        &run,
+        "materialize_timeout",
+        materialize_timeout_detail(&run.tool),
+        true,
+        None,
+        true,
+        CreatePersistPolicy::Allow,
+        CreateWriteProof::PossiblyWritten,
+    );
+}
+
+/// GET /m/api/v1/session-create/status?taskId=：任务快照（内存态读口）。
+/// 未知 taskId → 404（兔维斯 重启丢任务亦此形态——引导移动端重新发起）。
+pub async fn session_create_status(
+    State(st): State<Arc<RemoteState>>,
+    headers: axum::http::HeaderMap,
+    Query(params): Query<HashMap<String, String>>,
+) -> Response {
+    if params.contains_key("taskId")
+        && params
+            .get("taskId")
+            .and_then(|id| id.parse().ok())
+            .and_then(|id| st.create_hub.snapshot(id))
+            .is_some_and(|t| t.window_request.is_some())
+    {
+        return opencode_window_status(State(st), headers, Query(params)).await;
+    }
+    if let Some(request_id) = params
+        .get("requestId")
+        .map(|value| value.trim())
+        .filter(|value| !value.is_empty())
+    {
+        let expected_host_id = params
+            .get("expectedHostId")
+            .map(String::as_str)
+            .unwrap_or("");
+        if let Some(response) = confirmed_host_guard(&st, expected_host_id) {
+            return response;
+        }
+        let requested_tool = params.get("tool").map(|value| value.trim()).unwrap_or("");
+        // **C-7**：读库错误/坏 JSON ≠ 任务不存在。旧实现折叠成 None 后回 404——
+        // 前端据此引导重新发起（可能二次起窗/重发首句）。Unreadable 回 503 +
+        // request_unreadable，只有真正缺行才 404。
+        let mut record = match load_create_request(&st, request_id) {
+            CreateRequestRead::Loaded(record) => *record,
+            CreateRequestRead::Missing => {
+                return json_no_store(
+                    StatusCode::NOT_FOUND,
+                    serde_json::json!({ "error": "no_task", "requestId": request_id }),
+                );
+            }
+            CreateRequestRead::Unreadable(reason) => {
+                log::error!("session-create/status 原请求记录不可读（{request_id}）：{reason}");
+                return json_no_store(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    serde_json::json!({
+                        "error": "request_unreadable",
+                        "reasonCode": "request_unreadable",
+                        "requestId": request_id,
+                    }),
+                );
+            }
+        };
+        let requested_path = params
+            .get("projectPath")
+            .map(|value| value.trim())
+            .unwrap_or("");
+        // requestId 不是单独的上板身份：主机、工具、目录都必须与原提交一致。
+        if record.host_id != expected_host_id.trim()
+            || record.tool != requested_tool
+            || record.project_path != requested_path
+        {
+            return json_no_store(
+                StatusCode::NOT_FOUND,
+                serde_json::json!({ "error": "no_task", "requestId": request_id }),
+            );
+        }
+        // **C-7 / C-8（2026-12-04 返修）**：`done` 是**两条独立证据同时成立**才算：
+        // ① 持久记录本身是 `done`（管线先落账、后发布内存态——内存 done 不能替
+        //    持久账作证；旧实现把内存态覆盖到已加载记录后只看 SID/归属非空，等于
+        //    用「谁更新，谁就是 done」）；
+        // ② 已物化 SID 与本次启动归属都非空（C-8 归属铁律）。
+        // 任一门不成立 → 一律降级为待核对：不返回可导航的成功态，用户只能回看板
+        // 手动核对，不会自动跳转。
+        let persisted_phase = record.phase.clone();
+        let volatile_owner = st.create_hub.snapshot(record.task_id).filter(|task| {
+            task.request_id.as_deref() == Some(record.request_id.as_str())
+                && task.tool.as_deref() == Some(record.tool.as_str())
+                && task.project_path.as_deref() == Some(record.project_path.as_str())
+        });
+        if let Some(task) = volatile_owner {
+            // 只有 requestId + tool 同时匹配的数字任务才可提供实时相位。
+            record.phase = task.phase;
+            record.detail = task.detail;
+            record.session_id = task.session_id;
+            record.spawned_pid = task.spawned_pid;
+            record.uncertain = task.uncertain;
+            // C-8：内存态是实时权威（持久记录可能停在更早相位）；None 表示归属未证明。
+            record.launch_attribution = task.launch_attribution;
+        } else if record.phase != "done" && record.phase != "failed" {
+            // 重启后原管线已不存在；同号新任务不是原请求。既不能永久显示启动中，
+            // 也不能冒领新会话，原请求只能转为结果待核对并等待人工确认。
+            record.phase = "failed".to_string();
+            record.detail = Some(
+                "主机重启后原创建结果待核对；未重新启动或发送首句，请返回看板手动核对".to_string(),
+            );
+            record.session_id = None;
+            record.uncertain = true;
+        }
+        // `done` 只在「持久 done + 可信 SID + 可信归属」时成立；其余 done 一律降级
+        // 为待核对，不返回可导航的成功态。
+        if record.phase == "done" {
+            let proven_sid = record
+                .session_id
+                .as_deref()
+                .is_some_and(|sid| !sid.trim().is_empty());
+            let proven_attribution = record
+                .launch_attribution
+                .as_deref()
+                .is_some_and(|source| !source.trim().is_empty());
+            if persisted_phase != "done" || !proven_sid || !proven_attribution {
+                record.phase = "failed".to_string();
+                record.detail = Some(
+                    "CREATE_DONE_UNPROVEN: 创建结果缺少持久完成账或可核实的归属证据，按待核对处理——请返回看板手动核对"
+                        .to_string(),
+                );
+                record.session_id = None;
+                record.uncertain = true;
+            }
+        }
+        // 查询只投影实时状态，进度和终态由创建管线落账。迟到的 GET 不回写旧快照。
+        return json_no_store(
+            StatusCode::OK,
+            serde_json::json!({
+                "requestId": record.request_id,
+                "taskId": record.task_id,
+                "tool": record.tool,
+                "projectPath": record.project_path,
+                "hostPath": record.host_path,
+                "phase": record.phase,
+                "detail": record.detail,
+                "sessionId": record.session_id,
+                "spawnedPid": record.spawned_pid,
+                "uncertain": record.uncertain,
+                "launchAttribution": record.launch_attribution,
+            }),
+        );
+    }
+    // 数字 taskId 可在宿主重启后复用，不能单独作为查询或上板身份。
+    // 新客户端必须使用上面的 requestId + host + tool + projectPath 全绑定查询。
+    json_no_store(
+        StatusCode::NOT_FOUND,
+        serde_json::json!({ "error": "no_task", "reasonCode": "request_identity_required" }),
+    )
+}
+// 按设备和请求分片，拒绝的请求也受串行保护，但不会向全局锁表永久插入新键。
+static CREATE_WINDOW_REQUEST_LOCKS: [tokio::sync::Mutex<()>; 256] =
+    [const { tokio::sync::Mutex::const_new(()) }; 256];
+
+async fn create_opencode_window(
+    st: Arc<RemoteState>,
+    headers: axum::http::HeaderMap,
+    req: SessionCreateReq,
+) -> Response {
     let Some((device_id, device_name)) = device_identity(&st, &headers) else {
         return forbidden_defense();
     };
@@ -15812,7 +22902,7 @@ pub async fn session_create(
         .map(str::to_owned);
 
     let window_request_id = if window_only {
-        let Some(request_id) = req.request_id.as_deref().filter(|id| {
+        let Some(request_id) = Some(req.request_id.as_str()).filter(|id| {
             (1..=128).contains(&id.len())
                 && id
                     .bytes()
@@ -15909,7 +22999,7 @@ pub async fn session_create(
     if !crate::inject::create::CREATE_TOOLS.contains(&tool.as_str()) || !tool_enabled(&st, &tool) {
         return reject_before_launch(Some("tool_unavailable"), None);
     }
-    // ②b 程序定位（共用 locator，请求时**冻结**绝对入口，随 CreateRun 一路带到
+    // ②b 程序定位（共用 locator，请求时**冻结**绝对入口，随 OpenCodeWindowRun 一路带到
     // 最终起窗）：**唯一选择结果**。顺序保证显式指认错误先于布尔探测暴露——
     // CLI_OVERRIDE_INVALID 必须原样回传（否则会被 tool_unavailable 抢先吃掉、
     // 用户看不到「手选路径无效」）；resolver 未命中 = tool_unavailable（执行器
@@ -15957,7 +23047,7 @@ pub async fn session_create(
     // Windows：先对全段做静态检查（真实父 / 实际本地卷 / 控制字等），再以已核验
     // 父目录句柄为锚逐段相对创建；不跟随重解析点，也不把「先建后验」带回来。
     // 返回的 path 是规范真值串（无 `\\?\` 前缀），同一串贯穿起窗 cwd / locator /
-    // 审计；身份随 CreateRun 到起窗边界复核。
+    // 审计；身份随 OpenCodeWindowRun 到起窗边界复核。
     #[cfg(windows)]
     let project_directory = match crate::inject::create_path::prepare_native_create_directory(&dir)
     {
@@ -16066,7 +23156,7 @@ pub async fn session_create(
             .with(crate::inject::normalize::message_signature_enabled_conn);
         crate::inject::normalize::compose_injection_flagged(&device_name, &text, signature)
     };
-    let run = CreateRun {
+    let run = OpenCodeWindowRun {
         task_id,
         tool,
         dir,
@@ -16085,7 +23175,7 @@ pub async fn session_create(
     // panic（JoinError）时把任务置 failed——正常路径已自置终态，此处只兜异常中止。
     let pipeline_st = st.clone();
     let handle = tokio::task::spawn_blocking(move || {
-        run_create_pipeline(pipeline_st, run);
+        window_run_create_pipeline(pipeline_st, run);
     });
     let watch_st = st.clone();
     tokio::spawn(async move {
@@ -16107,7 +23197,7 @@ pub async fn session_create(
 
 /// 管线一次运行的封闭上下文（spawn_blocking 全程持有；设备身份来自 POST 闸门
 /// 上下文，管线内审计/组装均取自此——spec §4.5）
-struct CreateRun {
+struct OpenCodeWindowRun {
     task_id: u64,
     tool: String,
     /// 规范目标目录（Windows = prepare_native_create_directory 真值串；其它平台
@@ -16160,7 +23250,7 @@ const LAUNCH_LOCATE_STEP_MS: u64 = 1_200;
 
 fn anchor_new_tui(
     st: &Arc<RemoteState>,
-    run: &CreateRun,
+    run: &OpenCodeWindowRun,
 ) -> Result<AnchoredTui, (String, String, bool)> {
     // 起窗边界复核（Windows）：目录冻结身份必须仍等于当前真实落点——创建与起窗
     // 之间目录被替换/改名/改指向时零起窗拒绝。直起与通用 Windows 起窗共用本点。
@@ -16264,31 +23354,16 @@ fn anchor_new_tui(
         };
         return Err(("tui_not_found".to_string(), detail, false));
     }
-    // 其它工具：既有 C6 路径逐字保留。
-    let spec = crate::inject::resume::build_create_spawn_spec_pinned(
-        crate::inject::resume::windows_terminal_path().as_deref(),
-        &run.dir,
-        &run.tool,
-        Some(run.launch_entry.as_str()),
-    );
-    if let Err(e) = (st.resume_spawner)(&spec) {
-        return Err((
-            "spawn_failed".to_string(),
-            format!("终端启动失败：{e}"),
-            false,
-        ));
-    }
-    match (hub.pid_finder)(&run.tool, std::path::Path::new(&run.dir)) {
-        Ok(pid) => {
-            hub.update(run.task_id, |t| t.spawned_pid = Some(pid));
-            Ok(AnchoredTui { pid, tracked: None })
-        }
-        Err(e) => Err(("tui_not_found".to_string(), e, true)),
-    }
+
+    Err((
+        "launch_failed".into(),
+        "CREATE_TUI_NOT_FOUND: 未能确认窗口归属".into(),
+        false,
+    ))
 }
 
 /// create 审计行的 content 摘要（目标目录+tool；**不写首句原文**——首句走 send 行）
-fn create_audit_summary(run: &CreateRun) -> String {
+fn window_create_audit_summary(run: &OpenCodeWindowRun) -> String {
     format!("create {} @ {}", run.tool, run.dir)
 }
 
@@ -16297,9 +23372,9 @@ fn create_audit_summary(run: &CreateRun) -> String {
 /// `evidence`（§4.4 补实现）：unrecognized_screen 失败的证据快照路径——追加到
 /// detail（用户可见排障入口）与审计 result（`failed:<code> evidence=<path>`，
 /// spec「审计行附路径」的落点）
-fn fail_create_task(
+fn window_fail_create_task(
     st: &Arc<RemoteState>,
-    run: &CreateRun,
+    run: &OpenCodeWindowRun,
     code: &str,
     detail: String,
     window_kept: bool,
@@ -16334,22 +23409,16 @@ fn fail_create_task(
     } else {
         false
     };
-    let detail = if window_kept {
-        format!("{detail}（终端窗口保留供查看现场）")
-    } else {
-        detail
-    };
-    let detail = match evidence {
-        Some(p) => format!("{detail}（现场快照：{p}）"),
-        None => detail,
-    };
+    let detail = create_failure_detail(detail, window_kept, evidence);
     st.create_hub.update(run.task_id, |t| {
         t.phase = "failed".to_string();
         t.detail = Some(detail);
         t.retryable_before_launch = retryable_before_launch;
+        t.uncertain = !retryable_before_launch;
     });
     let result = match evidence {
         Some(p) => format!("failed:{code} evidence={p}"),
+        None if code == "baseline_unavailable" => format!("zero_write:{code}"),
         None => format!("failed:{code}"),
     };
     endpoint_audit(
@@ -16358,39 +23427,10 @@ fn fail_create_task(
         &run.device_name,
         &run.tool,
         "",
-        &create_audit_summary(run),
+        &window_create_audit_summary(run),
         "create",
         &result,
     );
-}
-
-/// §4.4 证据落档（2026-10-03 用户裁决补实现）：`unrecognized_screen` 失败时把
-/// **末次屏读快照**（文本逐行——spec 原文「截图」，落档形态取文本快照：管线
-/// 内已有逐行屏读，文本可 grep 可 diff，PNG 需另起 PrintWindow 通道，排障价值
-/// 不抵增量）写入 `<base>/create-<taskId>-<时间戳>.txt`，返回完整路径。base =
-/// None（测试缝禁用）或建目录/写文件失败 → None：证据落档是尽力而为的辅助
-/// 通道，失败不阻塞失败回执主流程。
-fn write_create_evidence(
-    base: Option<&std::path::Path>,
-    task_id: u64,
-    tool: &str,
-    dir: &str,
-    screen: &[String],
-) -> Option<String> {
-    let base = base?;
-    std::fs::create_dir_all(base).ok()?;
-    let ts = chrono::Local::now().format("%Y%m%d-%H%M%S");
-    let path = base.join(format!("create-{task_id}-{ts}.txt"));
-    let mut body = format!(
-        "兔维斯新建会话未识别屏现场快照\n任务 {task_id} · 工具 {tool} · 目录 {dir}\n\
-         采集 {ts}（末次屏读逐行原文）\n----\n"
-    );
-    for line in screen {
-        body.push_str(line);
-        body.push('\n');
-    }
-    std::fs::write(&path, body).ok()?;
-    Some(path.to_string_lossy().to_string())
 }
 
 /// 新建会话管线（C6，spec §4 第 3–5 步；detached spawn_blocking 全程）：
@@ -16401,18 +23441,27 @@ fn write_create_evidence(
 /// 3. waiting_materialize：物化轮询（[`MATERIALIZE_MAX_ROUNDS`] 轮 × 2s 步距预算）
 ///    → discover 缝逐候选 → confirm_probe 戳命中 → done；
 /// 4. 超时 → failed（materialize_timeout）。失败一律不自动清场。
-fn run_create_pipeline(st: Arc<RemoteState>, run: CreateRun) {
+fn window_run_create_pipeline(st: Arc<RemoteState>, run: OpenCodeWindowRun) {
     let hub = st.create_hub.clone();
     let task_id = run.task_id;
     // since 在管线起点采样（信任处置即建 rollout 的工具——codex——其落盘早于首句
     // 注入；since 晚于落盘会整轮 miss。confirm 戳是最终判据，since 取宽不假阳）
+    // 即使有受控窗口证据，也不能把起窗前已存在的会话认成本次新建。
+    let baseline = match (hub.baseline_sessions)(&run.tool, &run.dir) {
+        Ok(ids) => ids,
+        Err(error) => {
+            log::warn!("创建 OpenCode 窗口前读取会话基线失败：{error}");
+            window_fail_create_task(&st,&run,"baseline_unavailable","CREATE_BASELINE_UNAVAILABLE: 无法读取起窗前已有会话，未启动终端，未发送按键或首句，请在主机核对".into(),false,None);
+            return;
+        }
+    };
     let since = std::time::SystemTime::now();
     // 起窗前冻结唯一已登记的托管服务；未知时不启动窗口。
     let managed = if uses_tracked_launch(&run.tool) {
         match (hub.prepare_managed)(&st.opencode_native, std::path::Path::new(&run.dir)) {
             Ok(pin) => Some(pin),
             Err(_error) => {
-                fail_create_task(
+                window_fail_create_task(
                     &st,
                     &run,
                     "managed_unavailable",
@@ -16437,7 +23486,7 @@ fn run_create_pipeline(st: Arc<RemoteState>, run: CreateRun) {
             Some(Ok(true))
         )
     {
-        fail_create_task(
+        window_fail_create_task(
             &st,
             &run,
             "managed_unavailable",
@@ -16452,7 +23501,7 @@ fn run_create_pipeline(st: Arc<RemoteState>, run: CreateRun) {
     let anchor = match anchor_new_tui(&st, &run) {
         Ok(anchor) => anchor,
         Err((code, detail, window_kept)) => {
-            fail_create_task(&st, &run, &code, detail, window_kept, None);
+            window_fail_create_task(&st, &run, &code, detail, window_kept, None);
             return;
         }
     };
@@ -16466,7 +23515,7 @@ fn run_create_pipeline(st: Arc<RemoteState>, run: CreateRun) {
             false
         });
         if !observer_ready {
-            fail_create_task(&st, &run, "observer_unavailable", "CREATE_OBSERVER_UNAVAILABLE: 终端已打开，但新窗观察器未确认首页。首句未发送，请在桌面核对观察器与终端。".to_string(), true, None);
+            window_fail_create_task(&st, &run, "observer_unavailable", "CREATE_OBSERVER_UNAVAILABLE: 终端已打开，但新窗观察器未确认首页。首句未发送，请在桌面核对观察器与终端。".to_string(), true, None);
             return;
         }
     }
@@ -16674,7 +23723,7 @@ fn run_create_pipeline(st: Arc<RemoteState>, run: CreateRun) {
             } else {
                 None
             };
-            fail_create_task(&st, &run, &code, message, true, evidence.as_deref());
+            window_fail_create_task(&st, &run, &code, message, true, evidence.as_deref());
             return;
         }
         // 内核只产出 WaitingMaterialize / Failed 两态（create.rs 模块文档）；防御臂
@@ -16691,7 +23740,7 @@ fn run_create_pipeline(st: Arc<RemoteState>, run: CreateRun) {
                 &run.dir,
                 &screen,
             );
-            fail_create_task(
+            window_fail_create_task(
                 &st,
                 &run,
                 "unrecognized_screen",
@@ -16727,6 +23776,9 @@ fn run_create_pipeline(st: Arc<RemoteState>, run: CreateRun) {
         // 本候选经完整核验后才记下投影实际使用的窗身份（图2 持久 confirmed 原样采用）。
         let mut verified_identity: Option<String>;
         for sid in candidates {
+            if baseline.contains(&sid) {
+                continue;
+            }
             verified_identity = None;
             if let Some((root, target)) = &tracked_identity {
                 if !boundary_proven {
@@ -16869,7 +23921,7 @@ fn run_create_pipeline(st: Arc<RemoteState>, run: CreateRun) {
                     &run.device_name,
                     &run.tool,
                     &sid,
-                    &create_audit_summary(&run),
+                    &window_create_audit_summary(&run),
                     "create",
                     "failed:OC_STORE_FAILED",
                 );
@@ -16905,7 +23957,7 @@ fn run_create_pipeline(st: Arc<RemoteState>, run: CreateRun) {
                     &run.device_name,
                     &run.tool,
                     &sid,
-                    &create_audit_summary(&run),
+                    &window_create_audit_summary(&run),
                     "create",
                     "ok",
                 );
@@ -16924,20 +23976,14 @@ fn run_create_pipeline(st: Arc<RemoteState>, run: CreateRun) {
                 / 1000
         )
     } else {
-        format!(
-            "首句已注入但 {} 物化超时（{}s 预算）——请检查终端现场",
-            run.tool,
-            crate::inject::create::MATERIALIZE_MAX_ROUNDS
-                * crate::inject::create::SCREEN_POLL_STEP_MS as usize
-                / 1000
-        )
+        materialize_timeout_detail(&run.tool)
     };
-    fail_create_task(&st, &run, "materialize_timeout", timeout_detail, true, None);
+    window_fail_create_task(&st, &run, "materialize_timeout", timeout_detail, true, None);
 }
 
 /// GET /m/api/v1/session-create/status?taskId=：任务快照（内存态读口）。
 /// 未知 taskId → 404（兔维斯 重启丢任务亦此形态——引导移动端重新发起）。
-pub async fn session_create_status(
+pub async fn opencode_window_status(
     State(st): State<Arc<RemoteState>>,
     headers: axum::http::HeaderMap,
     Query(params): Query<HashMap<String, String>>,
@@ -17250,6 +24296,464 @@ mod tests {
         assert_eq!(output["sessions"][0]["windowCreation"], old_creation);
     }
     /// 三轮 C：项目目录同一性——尾斜杠归一、macOS symlink（/tmp ↔ /private/tmp）、
+    /// GATEWAY_TIMEOUT（「读取超时，点重试」）；其余（归属不可证明等）→ 403，
+    /// 不把门拒绝伪装成超时、也不把超时伪装成归属拒绝。
+    #[test]
+    fn readonly_root_error_maps_timeout_to_504_and_rest_to_403() {
+        use crate::services::dsh_control::error::{codes, DshError};
+        let timeout = DshError::new(codes::READ_TIMEOUT, "budget exceeded");
+        assert_eq!(
+            readonly_root_error_status(&timeout),
+            StatusCode::GATEWAY_TIMEOUT
+        );
+        let unproven = DshError::new(codes::SESSION_OWNERSHIP_UNPROVEN, "identity unproven");
+        assert_eq!(readonly_root_error_status(&unproven), StatusCode::FORBIDDEN);
+    }
+
+    #[test]
+    fn claude_plan_to_bypass_requires_confirmation_and_unchanged_final_frame() {
+        use crate::inject::mode::{MamMode, ModeGroupId};
+        let plan = vec![
+            "────────────────────────".into(),
+            ">".into(),
+            "⏸ plan mode on (shift+tab to cycle) · ← for agents".into(),
+        ];
+        let changed = vec![
+            "────────────────────────".into(),
+            ">".into(),
+            "⏸ manual mode on · ? for shortuts ·←for agents".into(),
+        ];
+        assert!(!super::claude_step_confirmed(
+            &plan,
+            ModeGroupId::Mode,
+            Some(MamMode::Plan),
+            MamMode::Bypass,
+            true,
+            false
+        ));
+        assert!(!super::claude_step_confirmed(
+            &changed,
+            ModeGroupId::Mode,
+            Some(MamMode::Plan),
+            MamMode::Bypass,
+            true,
+            true
+        ));
+        assert!(super::claude_step_confirmed(
+            &plan,
+            ModeGroupId::Mode,
+            Some(MamMode::Plan),
+            MamMode::Bypass,
+            true,
+            true
+        ));
+    }
+
+    #[test]
+    fn claude_step_final_frame_requires_known_mode() {
+        use crate::inject::mode::ModeGroupId;
+        let unknown = vec![">".to_string(), "unrecognized footer".to_string()];
+        assert!(crate::inject::mode::screen_has_input_context(
+            "claude", &unknown
+        ));
+        assert!(!super::mode_step_final_screen_safe(
+            "claude",
+            ModeGroupId::Mode,
+            &unknown
+        ));
+        let known = vec![
+            "────────────────────────".to_string(),
+            ">".to_string(),
+            "  ⏸ manual mode on · ? for shortuts ·←for agents".to_string(),
+        ];
+        assert!(super::mode_step_final_screen_safe(
+            "claude",
+            ModeGroupId::Mode,
+            &known
+        ));
+    }
+
+    #[test]
+    fn verified_mode_write_distinguishes_prewrite_release_error_from_written_warning() {
+        use std::cell::Cell;
+        let release = Cell::new(None);
+        let stage = Cell::new(None);
+        let any = Cell::new(false);
+        let touched = Cell::new(false);
+        let error = "INJECT_ATTACH_RELEASE_FAILED: 写前探测释放失败（0x00001234）";
+        assert_eq!(
+            super::record_verified_mode_write(Err(error.into()), &release, &stage, &any, &touched),
+            Err(error.into())
+        );
+        assert_eq!(release.get(), None);
+        assert!(stage.get().is_none() && !any.get() && !touched.get());
+        assert!(!super::release_error_may_have_written(error));
+        assert!(super::record_verified_mode_write(
+            Ok(Some(0x1234)),
+            &release,
+            &stage,
+            &any,
+            &touched
+        )
+        .is_ok());
+        assert_eq!(release.get(), Some(0x1234));
+        assert!(stage.get().is_some() && any.get() && touched.get());
+    }
+
+    /// **T9 P1-1 回归**：`*_release` 路径的错误文本自带「可能已写」事实时，
+    /// 错误回执必须报 possibly_delivered，绝不因调用点未更新 any_write 而降级
+    /// definitely_unsent（前端会据此解除防重门禁）。
+    #[test]
+    fn release_error_write_fact_is_not_downgraded_to_definitely_unsent() {
+        for error in [
+            "INJECT_POSSIBLY_DELIVERED:WriteConsoleInput 失败（0x00000001）",
+            "INJECT_PARTIAL_WRITE:写入事实未知，可能已发出部分按键",
+        ] {
+            assert!(
+                super::release_error_may_have_written(error),
+                "写后失败必须携带可能已写事实：{error}"
+            );
+        }
+        for error in [
+            "INJECT_ZERO_WRITE:clear_pending",
+            "INJECT_DEADLINE_EXPIRED: 实际写入前截止已到——零写入",
+            "INJECT_TARGET_DRIFT: 终端目标已变化",
+        ] {
+            assert!(
+                !super::release_error_may_have_written(error),
+                "确定零写/未开始不得被升级：{error}"
+            );
+        }
+    }
+
+    /// 【Critical 3 · D20】`draft_then_gated_submit` 的屏面闸门：
+    /// ① 屏面始终未到草稿/补全判据 → 零提交键、如实 Err；
+    /// ② **composer 行**（footer 之上最近光标标记行）出现草稿 → 恰好一次 Tab
+    ///    （3787fa7d 用户实测定案，不得反向为 Enter）；
+    /// ③ 只有对话流中部的**历史回显** `› /permissions`、composer 为空 → 零 Tab
+    ///    （Important 1：`read_screen_window` 返回整窗，不能拿任意行当草稿证据）；
+    /// ④ 菜单已画出（含 composer 位置的 `/permissions`）→ 零 Tab（防重复提交）。
+    /// 平台无关（不碰真控制台/真屏读），macOS 门禁也真跑。
+    #[test]
+    fn draft_then_gated_submit_never_sends_blind_and_submits_once() {
+        let footer = "  glm-5.3-flash · ~\\proj";
+        // 草稿在 composer 行（footer 之上最近的光标标记行）。
+        let draft = vec!["› /permissions".to_string(), footer.to_string()];
+        let idle = vec!["› Ask Codex to do anything".to_string(), footer.to_string()];
+        // 历史回显在对话流中部；composer（footer 之上最近标记行）是空占位。
+        let history_echo_only = vec![
+            "› /permissions".to_string(),
+            "  some earlier conversation output".to_string(),
+            "› Ask Codex to do anything".to_string(),
+            footer.to_string(),
+        ];
+        // 完整权限菜单已画出（title + 四档 + footer 锚），且上方残留 `/permissions`
+        // 回显——即便 composer 判据被误命中，菜单 guard 也必须拦住第二次提交。
+        let menu_drawn = vec![
+            "› /permissions".to_string(),
+            "  Update Model Permissions".to_string(),
+            "  1. Read Only                   Codex can read files".to_string(),
+            "› 2. Ask for approval (current)  Codex can read and edit files".to_string(),
+            "  3. Approve for me              Only ask for unsafe actions".to_string(),
+            "  4. Full Access                 Codex can edit outside workspace".to_string(),
+            "  enter select · esc back".to_string(),
+        ];
+        for (screens, expect_tab, expect_ok) in [
+            (vec![idle.clone(), idle.clone()], 0, false),
+            (vec![idle.clone(), draft.clone(), draft.clone()], 1, true),
+            (
+                vec![history_echo_only.clone(), history_echo_only.clone()],
+                0,
+                false,
+            ),
+            (vec![menu_drawn.clone(), menu_drawn.clone()], 0, false),
+        ] {
+            let mut idx = 0usize;
+            let mut writes = 0usize;
+            let mut sent: Vec<String> = Vec::new();
+            let mut ready = || {
+                let s = screens[idx.min(screens.len() - 1)].clone();
+                idx += 1;
+                Some(s)
+            };
+            let mut send = |key: &str| {
+                sent.push(key.to_string());
+                Ok(())
+            };
+            let result = super::draft_then_gated_submit(
+                &mut || {
+                    writes += 1;
+                    Ok(())
+                },
+                &mut ready,
+                2,
+                "tab",
+                &mut send,
+                || {},
+            );
+            assert_eq!(writes, 1, "草稿只写一次");
+            assert_eq!(
+                result.is_ok(),
+                expect_ok,
+                "判据到达与否如实回执：{result:?}"
+            );
+            assert_eq!(
+                sent,
+                if expect_tab == 1 {
+                    vec!["tab".to_string()]
+                } else {
+                    vec![]
+                },
+                "屏面未达 → 零盲发；达到 → 恰一次 Tab（D20 / 3787fa7d）"
+            );
+        }
+    }
+
+    #[test]
+    fn macos_approval_requires_dialog_evidence_and_verifies_screen() {
+        let body = vec!["1. first".into(), "2. second".into()];
+        assert!(super::macos_approval_dialog_options(&body).is_none());
+        let dialog = vec![
+            "Would you like to proceed?".into(),
+            "❯ 1. Yes".into(),
+            "  2. No".into(),
+            "Esc to cancel".into(),
+        ];
+        assert!(super::macos_approval_dialog_options(&dialog).is_some());
+        assert!(!super::macos_has_active_approval(&body));
+        assert!(super::macos_has_active_approval(&dialog[..3]));
+        assert!(super::verify_macos_approval_after_write(|| None, || {}, 1).is_err());
+        for partial in [
+            vec![],
+            vec!["❯ 1. Yes".into()],
+            vec!["Esc to cancel".into()],
+            vec!["unrelated fragment".into()],
+            vec![">".into(), "unrelated fragment".into()],
+        ] {
+            assert!(
+                super::verify_macos_approval_after_write(|| Some(partial.clone()), || {}, 1)
+                    .is_err()
+            );
+        }
+        let mut historical = dialog.clone();
+        historical.push(">".into());
+        historical.extend(["1. ordinary".into(), "2. list".into()]);
+        assert!(super::macos_approval_dialog_options(&historical).is_none());
+        let mut newer = dialog.clone();
+        newer.push(">".into());
+        newer.extend([
+            "Would you like to proceed?".into(),
+            "❯ 1. New yes".into(),
+            "2. New no".into(),
+            "Esc to cancel".into(),
+        ]);
+        let active = super::macos_approval_dialog_options(&newer).expect("当前框应可读");
+        assert_eq!(active[0].label, "New yes");
+        let mut separated = dialog.clone();
+        separated.extend([
+            "ordinary prose after the old dialog".into(),
+            "Esc to cancel".into(),
+        ]);
+        assert!(super::macos_approval_dialog_options(&separated).is_none());
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../tests/fixtures/e-stage2/claude-approve-dialog-e1.txt");
+        let captured: Vec<String> = std::fs::read_to_string(path)
+            .unwrap()
+            .lines()
+            .filter(|line| !line.starts_with("# "))
+            .map(str::to_string)
+            .collect();
+        assert_eq!(
+            super::macos_approval_dialog_options(&captured).map(|options| options.len()),
+            Some(3)
+        );
+        assert!(
+            super::verify_macos_approval_after_write(|| Some(vec![">".into()]), || {}, 1).is_ok()
+        );
+        assert!(
+            super::verify_macos_approval_after_write(|| Some(dialog.clone()), || {}, 1).is_err()
+        );
+    }
+
+    #[test]
+    fn macos_claude_approval_verifies_idle_composer_after_historical_dialog() {
+        let screen = [
+            "Would you like to proceed?",
+            "❯ 1. Yes",
+            "  2. No",
+            "Esc to cancel",
+            "Completed the requested command.",
+            "────────────────────────────────────────",
+            "❯",
+            "────────────────────────────────────────",
+            "⏸ manual mode on · ? for shortcuts",
+        ]
+        .into_iter()
+        .map(str::to_string)
+        .collect::<Vec<_>>();
+        assert!(
+            super::verify_macos_approval_after_write(|| Some(screen.clone()), || {}, 1).is_ok()
+        );
+    }
+
+    #[test]
+    fn macos_claude_approval_rejects_busy_composer_from_real_capture() {
+        let lines: Vec<String> =
+            include_str!("../../../tests/fixtures/e-stage2/claude-post-esc-echo.txt")
+                .lines()
+                .map(str::to_owned)
+                .collect();
+        assert!(!super::macos_claude_approval_dismissed(&lines));
+    }
+
+    #[test]
+    fn macos_claude_approval_keeps_active_partial_and_unknown_screens_held() {
+        for lines in [
+            vec![
+                "Would you like to proceed?",
+                "❯ 1. Yes",
+                "  2. No",
+                "Esc to cancel",
+            ],
+            vec!["Would you like to proceed?", "❯ 1. Yes"],
+            vec![
+                "────────────────────────────────────────",
+                "❯",
+                "unknown status",
+            ],
+        ] {
+            let screen = lines.into_iter().map(str::to_string).collect::<Vec<_>>();
+            assert!(
+                super::verify_macos_approval_after_write(|| Some(screen.clone()), || {}, 1)
+                    .is_err()
+            );
+        }
+    }
+
+    fn claude_wrapped_bash_approval_screen() -> Vec<String> {
+        [
+            " Do you want to proceed?",
+            " ❯ 1. Yes",
+            "   2. Yes, and always allow access to [project-path] from this",
+            "      project",
+            "   3. Yes, and switch to auto mode · auto mode handles these prompts for you",
+            "   4. No",
+            "",
+            " Esc to cancel · Tab to amend",
+        ]
+        .iter()
+        .map(|line| (*line).to_string())
+        .collect()
+    }
+
+    #[test]
+    fn macos_claude_bash_wrapped_approval_preserves_all_options_and_focus() {
+        let options = super::macos_approval_dialog_options(&claude_wrapped_bash_approval_screen())
+            .expect("完整审批框应可读");
+        assert_eq!(
+            options
+                .iter()
+                .map(|option| option.number)
+                .collect::<Vec<_>>(),
+            vec![1, 2, 3, 4]
+        );
+        assert_eq!(
+            options[1].label,
+            "Yes, and always allow access to [project-path] from this project"
+        );
+        assert_eq!(options[3].label, "No");
+        assert_eq!(
+            options
+                .iter()
+                .filter(|option| option.highlighted)
+                .map(|option| option.number)
+                .collect::<Vec<_>>(),
+            vec![1]
+        );
+    }
+
+    #[test]
+    fn macos_claude_bash_approval_with_missing_number_is_not_writable() {
+        let mut screen = claude_wrapped_bash_approval_screen();
+        screen.remove(4);
+        assert!(super::macos_approval_dialog_options(&screen).is_none());
+    }
+
+    #[test]
+    fn macos_claude_bash_approval_with_unrelated_line_is_not_writable() {
+        let mut screen = claude_wrapped_bash_approval_screen();
+        screen.insert(4, "unrelated content".into());
+        assert!(super::macos_approval_dialog_options(&screen).is_none());
+    }
+
+    #[test]
+    fn macos_claude_bash_approval_requires_final_no() {
+        let mut screen = claude_wrapped_bash_approval_screen();
+        screen.remove(5);
+        assert!(super::macos_approval_dialog_options(&screen).is_none());
+    }
+
+    #[test]
+    fn macos_claude_bash_short_approval_accepts_explicit_no() {
+        for labels in [vec!["Yes", "No"], vec!["Yes", "Yes, always allow", "No"]] {
+            let mut screen = vec!["Do you want to proceed?".to_string()];
+            screen.extend(labels.iter().enumerate().map(|(i, label)| {
+                format!("{}{}. {}", if i == 0 { "❯ " } else { "  " }, i + 1, label)
+            }));
+            screen.push("Esc to cancel".into());
+            let options = super::macos_approval_dialog_options(&screen).expect("完整审批框应可读");
+            assert_eq!(options.len(), labels.len());
+            assert_eq!(options.last().unwrap().label, "No");
+        }
+    }
+
+    #[test]
+    fn macos_claude_bash_approval_rejects_aligned_unknown_content() {
+        for index in [4, 6] {
+            let mut screen = claude_wrapped_bash_approval_screen();
+            screen.insert(index, "      unrelated content".into());
+            assert!(super::macos_approval_dialog_options(&screen).is_none());
+        }
+    }
+
+    #[test]
+    fn macos_claude_bash_approval_rejects_unknown_first_label() {
+        let screen = [
+            "Do you want to proceed?",
+            "❯ 1. Yes (incomplete)",
+            "  2. Yes, and always allow access",
+            "Esc to cancel · Tab to amend",
+        ]
+        .map(str::to_string);
+        assert!(super::macos_approval_dialog_options(&screen).is_none());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn claude_ordinary_approval_identity_survives_focus_only_amend_hint() {
+        let initial = claude_wrapped_bash_approval_screen();
+        let mut focused_second = initial.clone();
+        focused_second[1] = "   1. Yes".into();
+        focused_second[2] = " ❯ 2. Yes, and always allow access to [project-path] from this".into();
+        focused_second[7] = " Esc to cancel".into();
+        assert_eq!(
+            super::macos_approval_identity(&initial),
+            super::macos_approval_identity(&focused_second)
+        );
+        let mut options_changed = focused_second.clone();
+        options_changed[5] = "   4. No, use a different request".into();
+        assert_ne!(
+            super::macos_approval_identity(&initial),
+            super::macos_approval_identity(&options_changed)
+        );
+        focused_second[7] = " Esc to cancel · Another action".into();
+        assert_ne!(
+            super::macos_approval_identity(&initial),
+            super::macos_approval_identity(&focused_second)
+        );
+    }
+
+    /// 三轮 C：项目目录同一性——尾斜杠归一、macOS symlink（/tmp ↔ /private/tmp）、
     /// 真实不同目录（canonicalize 后仍不等）。
     #[test]
     fn same_project_dir_normalizes_and_resolves_symlinks() {
@@ -17318,23 +24822,150 @@ mod tests {
     use super::*;
     use crate::remote::content::SessionMessage;
 
-    /// 发现②预算回归锁：只读根解析错误 → HTTP 状态映射**单点**
-    /// [`readonly_root_error_status`]——DSH_READ_TIMEOUT（预算内未完成）→ 504
-    /// GATEWAY_TIMEOUT（「读取超时，点重试」）；其余（归属不可证明等）→ 403，
-    /// 不把门拒绝伪装成超时、也不把超时伪装成归属拒绝。
+    /// C08 / T06 夹具：最小可反序列化会话（只填本组用例关心的身份字段）。
+    fn mode_target_session(id: &str, agent_type: &str, pid: u32) -> crate::session::Session {
+        serde_json::from_value(serde_json::json!({
+            "id": id,
+            "agentType": agent_type,
+            "projectName": "p",
+            "projectPath": "/p",
+            "title": null,
+            "gitBranch": null,
+            "githubUrl": null,
+            "status": "waiting",
+            "lastMessage": null,
+            "lastMessageRole": null,
+            "lastMessageSubagentReport": false,
+            "flapFromSubagentActivity": false,
+            "lastActivityAt": "2026-12-04T00:00:00Z",
+            "pid": pid,
+            "cpuUsage": 0.0,
+            "activeSubagentCount": 0,
+            "form": "cli",
+            "jumpSupported": false,
+            "unread": false
+        }))
+        .expect("mode target session fixture")
+    }
+
+    /// **C08 / T06 回归锁**：终端配置按冻结 `(session_id, agent_type, pid)` 定位目标——
+    /// 同 SID 跨工具不撞第一个；pid 不再相同 = 原实例已被替换；三键全缺才走旧口径。
     #[test]
-    fn readonly_root_error_maps_timeout_to_504_and_rest_to_403() {
-        use crate::services::dsh_control::error::{codes, DshError};
-        let timeout = DshError::new(codes::READ_TIMEOUT, "budget exceeded");
+    fn mode_target_identity_selects_scoped_session_only() {
+        let sessions = vec![
+            mode_target_session("sess-same", "claude", 111),
+            mode_target_session("sess-same", "codex", 222),
+        ];
+        // 工具参与匹配：要求 codex 时命中 codex 那条。
+        let codex = select_mode_session(
+            sessions.clone(),
+            "sess-same",
+            &["codex".to_string()],
+            Some(222),
+        )
+        .expect("codex 目标应命中");
+        assert_eq!(codex.agent_type, crate::session::AgentType::Codex);
+        assert_eq!(codex.pid, 222);
+        // 同 SID 但请求的是第三家工具 → ToolMismatch（零写，绝不改投）。
         assert_eq!(
-            readonly_root_error_status(&timeout),
-            StatusCode::GATEWAY_TIMEOUT
+            select_mode_session(
+                sessions.clone(),
+                "sess-same",
+                &["opencode".to_string()],
+                None
+            )
+            .expect_err("跨工具同 id 必须拒绝"),
+            ModeTargetError::ToolMismatch
         );
-        let unproven = DshError::new(codes::SESSION_OWNERSHIP_UNPROVEN, "identity unproven");
-        assert_eq!(readonly_root_error_status(&unproven), StatusCode::FORBIDDEN);
+        // 同工具但 pid 已是另一个进程实例 → TargetChanged。
+        assert_eq!(
+            select_mode_session(
+                sessions.clone(),
+                "sess-same",
+                &["codex".to_string()],
+                Some(111)
+            )
+            .expect_err("pid 不符必须拒绝"),
+            ModeTargetError::TargetChanged
+        );
+        // 旧客户端（不带工具/pid）保持既有按 id 取第一个的兼容口径。
+        let legacy =
+            select_mode_session(sessions.clone(), "sess-same", &[], None).expect("旧口径应命中");
+        assert_eq!(legacy.agent_type, crate::session::AgentType::Claude);
+        // 完全不存在的 id → NoSession。
+        assert_eq!(
+            select_mode_session(sessions, "sess-missing", &[], None).expect_err("缺失会话必须拒绝"),
+            ModeTargetError::NoSession
+        );
+    }
+
+    /// **C08 / T06 回归锁**：POST /session-mode 的身份三态必须真正区分
+    /// 缺键 / 显式 null / 有效值——缺键走旧客户端兼容，null 与部分键必须 fail-closed。
+    #[test]
+    fn session_mode_req_identity_distinguishes_missing_null_and_partial() {
+        // ① 缺键：旧客户端 → 三键全 None，identity 不成立（兼容裸 SID 路径）。
+        let missing: SessionModeReq = serde_json::from_value(serde_json::json!({
+            "sessionId": "s1",
+            "target": "plan"
+        }))
+        .expect("缺键请求可解析");
+        assert!(missing.expected_host_id.is_none());
+        assert!(missing.agent_type.is_none());
+        assert!(missing.expected_pid.is_none());
+        assert!(!mode_identity_present(&missing), "缺键 = 旧客户端兼容路径");
+
+        // ② 显式 null：键在场但无值 → Some(None)，必须 fail-closed（不得并入缺键）。
+        let nulls: SessionModeReq = serde_json::from_value(serde_json::json!({
+            "sessionId": "s1",
+            "target": "plan",
+            "expectedHostId": null,
+            "agentType": null,
+            "expectedPid": null
+        }))
+        .expect("null 请求可解析");
+        assert!(matches!(nulls.expected_host_id, Some(None)));
+        assert!(matches!(nulls.agent_type, Some(None)));
+        assert!(matches!(nulls.expected_pid, Some(None)));
+        assert!(mode_identity_present(&nulls), "null 是「在场但不可核验」");
+
+        // ③ 部分键（host 有效、工具/pid 缺）：仍视为新客户端，工具/实例必须拒绝。
+        let partial: SessionModeReq = serde_json::from_value(serde_json::json!({
+            "sessionId": "s1",
+            "target": "plan",
+            "expectedHostId": "host-A"
+        }))
+        .expect("部分键请求可解析");
+        assert!(matches!(
+            partial.expected_host_id.as_ref(),
+            Some(Some(value)) if value == "host-A"
+        ));
+        assert!(partial.agent_type.is_none());
+        assert!(partial.expected_pid.is_none());
+        assert!(mode_identity_present(&partial));
+
+        // ④ 完整有效值：三键均在场且有值。
+        let valid: SessionModeReq = serde_json::from_value(serde_json::json!({
+            "sessionId": "s1",
+            "target": "plan",
+            "expectedHostId": "host-A",
+            "agentType": "codex",
+            "expectedPid": 4242
+        }))
+        .expect("完整身份请求可解析");
+        assert!(matches!(
+            valid.expected_host_id.as_ref(),
+            Some(Some(value)) if value == "host-A"
+        ));
+        assert!(matches!(
+            valid.agent_type.as_ref(),
+            Some(Some(value)) if value == "codex"
+        ));
+        assert!(matches!(valid.expected_pid, Some(Some(4242))));
+        assert!(mode_identity_present(&valid));
     }
 
     /// Task 6 回归锁：SSE 首帧快照帧必须携带 `version`（客户端据此做快照对账/纠偏）。
+    /// C04：同帧必须携带可信 `hostId`（消费前与 /host 确认对齐）；缺失如实为 null。
     /// 帧构造单点 = [`snapshot_frame_for_test`]（handler 与测试共用），本用例钉住字段在场。
     #[tokio::test]
     async fn sse_snapshot_frame_carries_version() {
@@ -17345,8 +24976,27 @@ mod tests {
                 waiting_count: 0,
             },
             42,
+            Some("host-test"),
         );
         assert_eq!(v.get("version").and_then(|x| x.as_u64()), Some(42));
+        assert_eq!(
+            v.get("hostId").and_then(|x| x.as_str()),
+            Some("host-test"),
+            "SSE 快照必须带 /host 同源的 hostId"
+        );
+        let none = super::snapshot_frame_for_test(
+            crate::session::SessionsResponse {
+                sessions: vec![],
+                total_count: 0,
+                waiting_count: 0,
+            },
+            0,
+            None,
+        );
+        assert!(
+            none.get("hostId").is_some_and(serde_json::Value::is_null),
+            "身份未知必须显式为 null，不能省略字段"
+        );
     }
 
     /// M4 回归锁：审计摘要文案**单点** [`mode_audit_content`]——成功臂与止血门拒绝臂
@@ -17978,6 +25628,7 @@ mod tests {
             tool_name: None,
             tool_args: None,
             collapsed: false,
+            event_id: None,
             media: Vec::new(),
             blocks: Vec::new(),
         }
@@ -18288,15 +25939,36 @@ mod tests {
             .collect()
     }
 
+    #[test]
+    fn plan_unverified_kimi_request_blocks_previous_file_but_not_later_plan() {
+        let mut messages = plan_pair(&["plan-file", "tool-result"]);
+        messages[1].event_id = Some("kimi:tool_result:unverified-plan-session".into());
+        assert!(super::latest_plan_event(&messages).is_none());
+        messages.extend(plan_pair(&["plan"]));
+        assert!(super::latest_plan_event(&messages).is_some());
+    }
+
     /// 丁T2：kimi 的一条 `interaction.request(plan_review)` 同产正文卡与文件卡
     /// （`content::kimi_plan_cards` 固定顺序：正文在前、文件卡在后）——聚合必须取
     /// **正文**（markdown 比路径更完整），不得因文件卡更靠后而降级成路径提示。
     #[test]
     fn plan_from_page_prefers_body_adjacent_to_file_card() {
-        // kimi 形态：tool-result(...plan-file) → [plan, plan-file]（同事件两半）
-        let b = plan_from_page(&plan_pair(&["user", "plan", "plan-file"])).unwrap();
+        // **同事件**两半（event_id 相同）→ 正文优先（markdown 比路径完整）。
+        let mut pair = plan_pair(&["user", "plan", "plan-file"]);
+        for m in pair.iter_mut() {
+            if matches!(m.kind.as_str(), "plan" | "plan-file") {
+                m.event_id = Some("evt-plan-1".into());
+            }
+        }
+        let b = plan_from_page(&pair).unwrap();
         assert_eq!(b.content, "# markdown 正文");
-        assert!(!b.is_file, "同事件的正文优先（不降级为路径）");
+        assert!(!b.is_file, "同一事件的正文优先（不降级为路径）");
+
+        // **无事件身份**的相邻 plan + plan-file：不构成同事件证明（P1）→ 取最新
+        // 一条（文件卡，给路径）。正文与文件是否同源交由绑定层按 event_id 校验。
+        let b = plan_from_page(&plan_pair(&["user", "plan", "plan-file"])).unwrap();
+        assert_eq!(b.content, "C:/u/plans/p.md");
+        assert!(b.is_file, "无事件 ID 时不得凭相邻把旧正文配给新文件卡");
 
         // 只有文件卡（kimi 的 T7 引用形态 / display.plan 缺失）→ 仍给路径
         let b = plan_from_page(&plan_pair(&["user", "plan-file"])).unwrap();
@@ -18586,11 +26258,11 @@ mod tests {
                 QUESTION_STAGE_ADVANCE,
             ),
             (
-                "切题前屏读正常但无可行动形态（无推进行、非题屏、非 Review）——已中止，未发任何键；请人工核对终端。屏面摘要：题屏 ⏎ 摘要",
+                "切题前屏读正常但无可行动形态（无推进行、非题屏、非 Review）——已中止，未发任何键；请人工核对终端。屏面摘要：rows=2 nonEmpty=2 sha256=0123456789abcdef",
                 QUESTION_STAGE_ADVANCE,
             ),
             (
-                "屏读正常但解析不出问答选项块（屏面形态与已知题屏不符）——已中止，未发任何键；请人工核对终端。屏面摘要：题屏 ⏎ 摘要",
+                "屏读正常但解析不出问答选项块（屏面形态与已知题屏不符）——已中止，未发任何键；请人工核对终端。屏面摘要：rows=2 nonEmpty=2 sha256=0123456789abcdef",
                 QUESTION_STAGE_TOGGLE,
             ),
             (
@@ -18681,6 +26353,48 @@ mod tests {
                 "中止文案段名反推：{msg:?} 应归 {want} 段"
             );
         }
+    }
+
+    /// **屏面摘要无原文回归锁**（Task 9 复审 Important 3）：失败回执经配对端展示，
+    /// 屏幕原文（macOS `contents of` 是整个标签页可见文本，含用户命令/输出）绝不
+    /// 得外发。摘要只允许行数/非空行数/哈希；同一屏稳定同摘要，改一个字即变。
+    #[test]
+    fn screen_digest_carries_no_raw_screen_text() {
+        let lines = vec![
+            "secret command output".to_string(),
+            String::new(),
+            "second user line".to_string(),
+        ];
+        let digest = screen_digest(&lines);
+        assert!(
+            digest.starts_with("rows=3 nonEmpty=2 sha256="),
+            "摘要形态 = rows/nonEmpty/sha256：{digest}"
+        );
+        assert!(!digest.contains("secret"), "不得外发屏幕原文：{digest}");
+        assert!(!digest.contains("second"), "不得外发屏幕原文：{digest}");
+        assert_eq!(digest, screen_digest(&lines), "同一屏摘要必须稳定");
+        // 抗「常量哈希」：**行数相同、总长度相同、仅一字不同**也必须变摘要
+        // （若实现返回固定串或只按长度/行数摘要，这里会失败）。
+        let same_shape = vec![
+            "secret command outpuX".to_string(),
+            String::new(),
+            "second user line".to_string(),
+        ];
+        assert_eq!(same_shape.len(), lines.len());
+        assert_eq!(
+            same_shape.iter().map(|l| l.len()).sum::<usize>(),
+            lines.iter().map(|l| l.len()).sum::<usize>()
+        );
+        assert_ne!(
+            digest,
+            screen_digest(&same_shape),
+            "相同行数/同长度只换一字也必须改变摘要"
+        );
+        // 指纹本身同样只返回行数与哈希，不返回任何原文片段。
+        let (non_empty, hash) = screen_fingerprint(&lines);
+        assert_eq!(non_empty, 2);
+        assert_eq!(hash.len(), 16);
+        assert!(hash.chars().all(|c| c.is_ascii_hexdigit()));
     }
 }
 
@@ -19277,6 +26991,109 @@ mod plan_feedback_tests {
     }
 }
 
+/// POST /m/api/v1/session-question/submit-batch/resolve —— **宿主只读结算查询**
+/// （P1：崩溃遗留/部分写后的安全恢复路径）。
+///
+/// **不修改任何状态**：没有可信证据能证明「原 attempt 的按键已从终端输入队列消费」，
+/// 换卷 / NotPresent / 读错 / 原生读取恢复都不构成该证据，因此本端点**不释放**
+/// inflight/possibly。它只按**原 attempt** 返回宿主记录的权威状态，供客户端与用户
+/// 判断下一步：
+///
+/// - `definite_unsent`（宿主确证零写）→ 调用方可安全重试（新认领自然被允许）；
+/// - `verified` → 原实例已提交，终结（同锚不再认领）；
+/// - `inflight` / `possibly` → **保持阻断**，提示到终端人工核对后再重新扫描；
+/// - 无记录 → `no_attempt`。
+///
+/// 释放只可能来自两条宿主证据：① 投递回执本身（worker 结算 CAS 成功）；
+/// ② 宿主明确确证零写（`definite_unsent`）。客户端声明、GET、换卷推断一律无效。
+pub async fn session_question_submit_batch_resolve(
+    State(st): State<Arc<RemoteState>>,
+    headers: axum::http::HeaderMap,
+    Json(req): Json<serde_json::Value>,
+) -> Response {
+    let Some((_device_id, _device_name)) = device_identity(&st, &headers) else {
+        return forbidden_defense();
+    };
+    let sid = req
+        .get("sessionId")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    if let Err(response) = terminal_write_target(
+        &st,
+        &sid,
+        req.get("expectedHostId")
+            .and_then(|v| v.as_str())
+            .unwrap_or_default(),
+        req.get("agentType")
+            .and_then(|v| v.as_str())
+            .unwrap_or_default(),
+    )
+    .await
+    {
+        return *response;
+    }
+    let anchor = req
+        .get("questionnaireAnchor")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    let attempt_id = req
+        .get("attemptId")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    if sid.is_empty() || anchor.is_empty() || attempt_id.is_empty() {
+        return bad_request();
+    }
+    use crate::database::dao::question_attempt::AttemptState;
+    match st.store.with(|conn| {
+        crate::database::dao::question_attempt::attempt_state_by_id(
+            conn,
+            &sid,
+            &anchor,
+            &attempt_id,
+        )
+    }) {
+        Ok(Some(state)) => {
+            let wire = match state {
+                AttemptState::DefiniteUnsent => "definite_unsent",
+                AttemptState::Verified => "verified",
+                AttemptState::Inflight => "inflight",
+                AttemptState::Possibly => "possibly",
+                // 原生成功终态收口：只证明同会话同原生 tool_use.id 的调用已完成，
+                // 不证明网页答案送达、不等于 verified；同锚仍不可复投。
+                AttemptState::NativeClosed => "native_closed",
+            };
+            let blocked = state.blocks_new_attempt();
+            json_no_store(
+                StatusCode::OK,
+                serde_json::json!({
+                    "status": if blocked { "blocked" } else { "settled" },
+                    "attemptState": wire,
+                    // 阻断时的如实提示：只能到终端核对，宿主不提供自动解锁。
+                    "detail": if blocked {
+                        Some("QUESTION_ATTEMPT_EVIDENCE_REQUIRED: 宿主无可靠证据证明原按键未生效；请到终端核对后再重新加载")
+                    } else {
+                        None
+                    },
+                }),
+            )
+        }
+        Ok(None) => json_no_store(
+            StatusCode::CONFLICT,
+            serde_json::json!({ "status": "blocked", "error": "no_attempt" }),
+        ),
+        Err(error) => json_no_store(
+            StatusCode::CONFLICT,
+            serde_json::json!({ "status": "blocked", "error": error }),
+        ),
+    }
+}
+
 /// GET /m/api/v1/dsh-console-entry?session_id=&instanceId=
 ///
 /// 为**已配对设备**签发一次性控制台入口（同源 `/console/<capability>/` 路径）。
@@ -19504,6 +27321,7 @@ mod windows_board_tests {
             jump_supported: false,
             unread: false,
             unread_turned_green_at_ms: None,
+            turn_termination: Default::default(),
             dsh_instance_id: None,
             dsh_subagent: None,
         }
@@ -19645,10 +27463,13 @@ mod windows_board_tests {
                 waiting_count: 0,
             }),
             board_snapshot_source: None,
-            fresh_session_source: Box::new(|| crate::session::SessionsResponse {
-                sessions: Vec::new(),
-                total_count: 0,
-                waiting_count: 0,
+            fresh_session_snapshot: Box::new(|_| {
+                crate::session::SessionsResponse {
+                    sessions: Vec::new(),
+                    total_count: 0,
+                    waiting_count: 0,
+                }
+                .into()
             }),
             pairing_counter: Box::new(Vec::new),
             board_hidden_ids: Box::new(Vec::new),
@@ -19659,6 +27480,7 @@ mod windows_board_tests {
             store: crate::remote::pairing::DeviceStore::memory(),
             host_source: Box::new(|| serde_json::json!({})),
             message_source: Box::new(|_, _, _| Err("unused".into())),
+            confirm_source: Box::new(|_, _, _| Err("unused".into())),
             path_source: Box::new(|_, _, _| (Vec::new(), false)),
             watcher_tx: tokio::sync::broadcast::channel(64).0,
             sse_registry: std::sync::Arc::new(SseRegistry::default()),
@@ -20099,10 +27921,13 @@ mod windows_board_tests {
                 waiting_count: 0,
             }),
             board_snapshot_source: Some(Box::new(move || seeded.clone())),
-            fresh_session_source: Box::new(|| crate::session::SessionsResponse {
-                sessions: Vec::new(),
-                total_count: 0,
-                waiting_count: 0,
+            fresh_session_snapshot: Box::new(|_| {
+                crate::session::SessionsResponse {
+                    sessions: Vec::new(),
+                    total_count: 0,
+                    waiting_count: 0,
+                }
+                .into()
             }),
             pairing_counter: Box::new(Vec::new),
             // 叉掉的就是这张卡：扫描行按 SID 隐藏，原生窗口卡仍须在场。
@@ -20114,6 +27939,7 @@ mod windows_board_tests {
             store: crate::remote::pairing::DeviceStore::memory(),
             host_source: Box::new(|| serde_json::json!({})),
             message_source: Box::new(|_, _, _| Err("unused".into())),
+            confirm_source: Box::new(|_, _, _| Err("unused".into())),
             path_source: Box::new(|_, _, _| (Vec::new(), false)),
             watcher_tx: tokio::sync::broadcast::channel(64).0,
             sse_registry: std::sync::Arc::new(SseRegistry::default()),
@@ -20322,7 +28148,7 @@ mod windows_board_tests {
                     version: FIXTURE_VERSION,
                 }
             })),
-            fresh_session_source: Box::new(scan),
+            fresh_session_snapshot: Box::new(move |_| scan().into()),
             pairing_counter: Box::new(Vec::new),
             board_hidden_ids: Box::new(Vec::new),
             board_hidden_hide: std::sync::Arc::new(|_| 0),
@@ -20332,6 +28158,7 @@ mod windows_board_tests {
             store: crate::remote::pairing::DeviceStore::memory(),
             host_source: Box::new(|| serde_json::json!({})),
             message_source: Box::new(|_, _, _| Err("unused".into())),
+            confirm_source: Box::new(|_, _, _| Err("unused".into())),
             path_source: Box::new(|_, _, _| (Vec::new(), false)),
             watcher_tx: tokio::sync::broadcast::channel(64).0,
             sse_registry: std::sync::Arc::new(SseRegistry::default()),
@@ -20522,6 +28349,8 @@ mod windows_board_tests {
             flap_from_subagent_activity: false,
             dsh_instance_id: None,
             pid: Some(new_pid),
+            source_pid: new_pid,
+            scan_epoch: 0,
             window_creation: Some(new_creation),
             snapshot_version: None,
             ts: 1,
@@ -20545,6 +28374,8 @@ mod windows_board_tests {
             flap_from_subagent_activity: false,
             dsh_instance_id: None,
             pid: Some(pid),
+            source_pid: pid,
+            scan_epoch: 0,
             window_creation: Some(creation),
             snapshot_version: None,
             ts: 1,
@@ -20641,6 +28472,8 @@ mod windows_board_tests {
             flap_from_subagent_activity: false,
             dsh_instance_id: None,
             pid: Some(pid),
+            source_pid: pid,
+            scan_epoch: 0,
             window_creation: Some(creation + 1),
             snapshot_version: None,
             ts: 2,
@@ -21023,10 +28856,13 @@ mod windows_board_tests {
                     .clone();
                 snapshot
             })),
-            fresh_session_source: Box::new(|| crate::session::SessionsResponse {
-                sessions: Vec::new(),
-                total_count: 0,
-                waiting_count: 0,
+            fresh_session_snapshot: Box::new(|_| {
+                crate::session::SessionsResponse {
+                    sessions: Vec::new(),
+                    total_count: 0,
+                    waiting_count: 0,
+                }
+                .into()
             }),
             pairing_counter: Box::new(Vec::new),
             board_hidden_ids: Box::new(Vec::new),
@@ -21037,6 +28873,7 @@ mod windows_board_tests {
             store: crate::remote::pairing::DeviceStore::memory(),
             host_source: Box::new(|| serde_json::json!({})),
             message_source: Box::new(|_, _, _| Err("unused".into())),
+            confirm_source: Box::new(|_, _, _| Err("unused".into())),
             path_source: Box::new(|_, _, _| (Vec::new(), false)),
             watcher_tx: tokio::sync::broadcast::channel(64).0,
             sse_registry: std::sync::Arc::new(SseRegistry::default()),
@@ -21163,10 +29000,13 @@ mod windows_board_tests {
                 waiting_count: 0,
             }),
             board_snapshot_source: Some(Box::new(move || source_for_state.lock().unwrap().clone())),
-            fresh_session_source: Box::new(|| crate::session::SessionsResponse {
-                sessions: Vec::new(),
-                total_count: 0,
-                waiting_count: 0,
+            fresh_session_snapshot: Box::new(|_| {
+                crate::session::SessionsResponse {
+                    sessions: Vec::new(),
+                    total_count: 0,
+                    waiting_count: 0,
+                }
+                .into()
             }),
             pairing_counter: Box::new(Vec::new),
             board_hidden_ids: Box::new(Vec::new),
@@ -21177,6 +29017,7 @@ mod windows_board_tests {
             store: crate::remote::pairing::DeviceStore::memory(),
             host_source: Box::new(|| serde_json::json!({})),
             message_source: Box::new(|_, _, _| Err("unused".into())),
+            confirm_source: Box::new(|_, _, _| Err("unused".into())),
             path_source: Box::new(|_, _, _| (Vec::new(), false)),
             watcher_tx: tokio::sync::broadcast::channel(64).0,
             sse_registry: std::sync::Arc::new(SseRegistry::default()),
@@ -21257,6 +29098,8 @@ mod windows_board_tests {
                     dsh_instance_id: None,
                     window_creation: creation,
                     pid: Some(900_001),
+                    source_pid: 900_001,
+                    scan_epoch: 0,
                     snapshot_version: None,
                     ts: 1,
                 };

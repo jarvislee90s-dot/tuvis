@@ -9,6 +9,9 @@
 //! 失败码词表（wire 值，端点层直出）：empty / non_ascii_path / not_local_volume /
 //! bad_windows_form / not_absolute / blacklisted。
 
+use std::ffi::OsString;
+use std::path::{Path, PathBuf};
+
 /// 路径拒绝原因：`code` 为 wire 失败码（移动端按码出文案），`message` 为诊断备注。
 #[derive(Debug)]
 pub struct PathReject {
@@ -82,6 +85,151 @@ pub fn validate(path: &str, platform: &str) -> Result<(), PathReject> {
     Ok(())
 }
 
+/// Windows 会把目录名尾部的点和空白折叠掉；安全判定与待创建名称必须先采用同一语义。
+fn normalize_windows_component(component: &str) -> &str {
+    component.trim_end_matches(['.', ' '])
+}
+
+fn normalize_missing_component(name: OsString, platform: &str) -> std::io::Result<OsString> {
+    if platform != "windows" {
+        return Ok(name);
+    }
+    let text = name.to_string_lossy();
+    let normalized = normalize_windows_component(&text);
+    if normalized.is_empty() || normalized == "." || normalized == ".." {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("CREATE_PATH_UNVERIFIABLE: 待创建名只有尾部点/空白或相对段：{text}"),
+        ));
+    }
+    Ok(OsString::from(normalized))
+}
+
+#[derive(Debug)]
+struct ActualTargetPlan {
+    anchor: PathBuf,
+    /// 逆序保存，创建时从尾部向前消费。
+    missing: Vec<OsString>,
+}
+
+impl ActualTargetPlan {
+    fn path(&self) -> PathBuf {
+        let mut path = self.anchor.clone();
+        for name in self.missing.iter().rev() {
+            path.push(name);
+        }
+        path
+    }
+}
+
+/// 在任何创建副作用之前解析实际落点：最深的现存祖先必须能 canonicalize 为目录，
+/// 尚不存在的尾段先按 Win32 尾部点/空白语义归一，且只能是普通名称。
+fn plan_actual_target(path: &Path, platform: &str) -> std::io::Result<ActualTargetPlan> {
+    let mut ancestor = path;
+    let mut missing: Vec<OsString> = Vec::new();
+    loop {
+        match std::fs::symlink_metadata(ancestor) {
+            Ok(_) => {
+                let anchor = ancestor.canonicalize()?;
+                if !anchor.is_dir() {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::NotADirectory,
+                        format!(
+                            "CREATE_PATH_UNVERIFIABLE: 创建目标的现存祖先不是目录：{}",
+                            ancestor.display()
+                        ),
+                    ));
+                }
+                return Ok(ActualTargetPlan { anchor, missing });
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                // `file_name` 只接受普通尾段；`..`、裸根和前缀不能作为待创建名称。
+                let name = ancestor.file_name().ok_or_else(|| {
+                    std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        format!(
+                            "CREATE_PATH_UNVERIFIABLE: 待创建路径含无法验证的尾段：{}",
+                            ancestor.display()
+                        ),
+                    )
+                })?;
+                missing.push(normalize_missing_component(name.to_os_string(), platform)?);
+                ancestor = ancestor.parent().ok_or_else(|| {
+                    std::io::Error::new(
+                        std::io::ErrorKind::NotFound,
+                        format!(
+                            "CREATE_PATH_UNVERIFIABLE: 找不到可验证的现存祖先：{}",
+                            path.display()
+                        ),
+                    )
+                })?;
+            }
+            Err(error) => return Err(error),
+        }
+    }
+}
+
+/// 创建前完整校验并返回后续 mkdir / 起窗共用的实际路径；本函数自身绝不创建目录。
+/// Windows 的 canonical verbatim 前缀在校验后剥离，与既有起窗 cwd 口径一致。
+pub fn validate_actual_target(path: &str, platform: &str) -> Result<String, PathReject> {
+    validate(path, platform)?;
+    let plan =
+        plan_actual_target(Path::new(path.trim()), platform).map_err(|error| PathReject {
+            code: "mkdir_failed",
+            message: format!(
+                "CREATE_PATH_UNVERIFIABLE: 创建前无法验证实际落点（{}）：{error}",
+                path.trim()
+            ),
+        })?;
+    let resolved = plan.path();
+    let resolved = resolved.to_string_lossy();
+    let resolved = if platform == "windows" {
+        resolved.trim_start_matches(r"\\?\").to_owned()
+    } else {
+        resolved.into_owned()
+    };
+    validate(&resolved, platform)?;
+    Ok(resolved)
+}
+
+/// 起窗前继续持有同一个目录的防替换租约，身份与路径必须同时匹配。
+#[cfg(windows)]
+pub struct VerifiedTargetDir {
+    directory: CreateDirectory,
+    _lease: DirectoryLease,
+}
+
+#[cfg(windows)]
+impl VerifiedTargetDir {
+    pub fn path(&self) -> &str {
+        &self.directory.path
+    }
+    pub fn verify_before_launch(&self, expected_dir: &str) -> Result<(), PathReject> {
+        if !win::same_path(Path::new(self.path()), Path::new(expected_dir))
+            || !self.directory.still_current()
+        {
+            return Err(unresolved());
+        }
+        Ok(())
+    }
+}
+
+#[cfg(windows)]
+pub fn create_actual_target_guard(path: &str) -> Result<VerifiedTargetDir, PathReject> {
+    let path = validate_actual_target(path, "windows")?;
+    let directory = prepare_native_create_directory(&path)?;
+    let lease = directory.acquire_lease().ok_or_else(unresolved)?;
+    Ok(VerifiedTargetDir {
+        directory,
+        _lease: lease,
+    })
+}
+
+#[cfg(windows)]
+pub fn create_actual_target(path: &str) -> Result<String, PathReject> {
+    Ok(create_actual_target_guard(path)?.path().to_owned())
+}
+
 /// Windows 目录的物理身份（卷序列号 + NTFS 文件 id，同一句柄读出）。
 /// 0/0 这类不可证明身份一律视为不可用，绝不据此放行。
 #[cfg(windows)]
@@ -150,8 +298,7 @@ pub(crate) fn validate_existing(path: &str) -> Result<CreateDirectory, PathRejec
     let (canonical, identity) = {
         // 同一真实落点先开目录句柄：真值路径、卷根与物理身份都从**已打开的
         // 真实对象**读出，而不是信请求文本或 canonicalize 的文本形态。
-        let handle =
-            win::open_plain_directory(&canonical, win::ACCESS_READ).map_err(|_| unresolved())?;
+        let handle = win::open_for_validation(&canonical).map_err(|_| unresolved())?;
         let final_path = win::final_path(&handle).map_err(|_| unresolved())?;
         // canonicalize 与句柄真值分别可能带/不带 `\\?\`，比较前统一归一。
         if !win::same_path(&canonical, &final_path) {
@@ -311,7 +458,7 @@ pub(crate) fn prepare_native_create_directory(path: &str) -> Result<CreateDirect
         let plan = win::plan_missing_path(requested)?;
         // 已有祖先必须以目录句柄锚定，真值路径与物理身份都从同一句柄读出；
         // 之后所有新段都以该句柄为 RootDirectory 相对创建，绝不按裸路径 mkdir。
-        let mut parent = win::open_plain_directory(&plan.anchored, win::ACCESS_TRAVERSE)
+        let parent = win::open_plain_directory(&plan.anchored, win::ACCESS_TRAVERSE)
             .map_err(|_| unresolved())?;
         let anchored_final = win::final_path(&parent).map_err(|_| unresolved())?;
         if !win::same_path(&plan.anchored, &anchored_final) {
@@ -336,27 +483,33 @@ pub(crate) fn prepare_native_create_directory(path: &str) -> Result<CreateDirect
         })?;
         // 逐段相对创建；每段的新句柄必须与「已锚定真实祖先 + 本段」完整落点
         // 一致（大小写/前缀归一后比较），否则拒绝。绝不按裸路径 mkdir。
+        let mut rollback = win::CreateGuard::default();
         let mut expected = anchored_final.clone();
         for segment in &plan.missing {
             let wide = win::component(segment)?;
-            let child = win::create_child_directory(&parent, &wide).map_err(|_| unresolved())?;
+            let base = rollback.created.last().unwrap_or(&parent);
+            let child = win::create_child_directory(base, &wide)?;
+            rollback.created.push(child);
+            let child = rollback.created.last().ok_or_else(unresolved)?;
+            win::check_directory(child)?;
+            win::require_local_volume(child)?;
             expected.push(segment);
             // 以子句柄的真值路径核对完整落点；不符即拒绝（绝不猜落点）。
-            let created_final = win::final_path(&child).map_err(|_| unresolved())?;
+            let created_final = win::final_path(child).map_err(|_| unresolved())?;
             if !win::same_path(&expected, &created_final) {
                 return Err(unresolved());
             }
             // 身份从同一子句柄读出（0/0 不可证明即拒）；句柄保持到流程结束。
-            win::identity(&child).map_err(|_| unresolved())?;
-            parent = child;
+            win::identity(child)?;
         }
         // 末段目录已创建并锚定：以完整路径走一次 validate_existing，拿到与句柄
         // 身份一致的冻结记录；任何不一致都拒绝。
         let result = validate_existing(path)?;
-        let opened = win::identity(&parent).map_err(|_| unresolved())?;
+        let opened = win::identity(rollback.created.last().ok_or_else(unresolved)?)?;
         if result.identity != Some(opened) {
             return Err(unresolved());
         }
+        rollback.created.clear();
         Ok(result)
     }
     #[cfg(all(not(target_os = "macos"), not(windows)))]
@@ -376,7 +529,7 @@ fn unresolved() -> PathReject {
 /// - **已有目录**：`validate_existing` 以真实落点（canonical）为准，并从同一
 ///   目录句柄取 `(卷序列号, 文件 id)` 作冻结身份；
 /// - **缺失目录**：先静态预验完整拟建各段，锚定最近的真实已有祖先目录句柄，
-///   再以该句柄为 `RootDirectory` 用 `NtCreateFile(FILE_OPEN_IF)` 逐段创建，
+///   再以该句柄为 `RootDirectory` 用 `NtCreateFile(FILE_CREATE)` 逐段创建，
 ///   每段创建后立刻从**新句柄**复核真值路径、目录属性与重解析位；
 /// - **本地卷**：不以「存在盘符」签收——`GetFinalPathNameByHandleW` 真值前缀
 ///   必须为 DOS 盘符形态；映射网络盘/UNC/subst 等会得到 `\\?\UNC\…` 或其它
@@ -394,17 +547,19 @@ mod win {
     use windows::core::{PCWSTR, PWSTR};
     use windows::Wdk::Foundation::OBJECT_ATTRIBUTES;
     use windows::Wdk::Storage::FileSystem::{
-        NtCreateFile, FILE_DIRECTORY_FILE, FILE_OPEN_IF, FILE_OPEN_REPARSE_POINT,
+        NtCreateFile, FILE_CREATE, FILE_DIRECTORY_FILE, FILE_OPEN_REPARSE_POINT,
         FILE_SYNCHRONOUS_IO_NONALERT,
     };
     use windows::Win32::Foundation::{HANDLE, OBJ_CASE_INSENSITIVE, UNICODE_STRING};
     use windows::Win32::Storage::FileSystem::{
-        CreateFileW, GetDriveTypeW, GetFileInformationByHandle, GetFinalPathNameByHandleW,
-        GetLogicalDrives, GetVolumeNameForVolumeMountPointW, BY_HANDLE_FILE_INFORMATION,
-        FILE_ACCESS_RIGHTS, FILE_ADD_SUBDIRECTORY, FILE_ATTRIBUTE_DIRECTORY,
-        FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAGS_AND_ATTRIBUTES, FILE_FLAG_BACKUP_SEMANTICS,
-        FILE_FLAG_OPEN_REPARSE_POINT, FILE_NAME_NORMALIZED, FILE_READ_ATTRIBUTES, FILE_SHARE_READ,
-        FILE_SHARE_WRITE, FILE_TRAVERSE, OPEN_EXISTING, SYNCHRONIZE, VOLUME_NAME_GUID,
+        CreateFileW, FileDispositionInfo, GetDriveTypeW, GetFileInformationByHandle,
+        GetFinalPathNameByHandleW, GetLogicalDrives, GetVolumeNameForVolumeMountPointW,
+        SetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION, DELETE, FILE_ACCESS_RIGHTS,
+        FILE_ADD_SUBDIRECTORY, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT,
+        FILE_DISPOSITION_INFO, FILE_FLAGS_AND_ATTRIBUTES, FILE_FLAG_BACKUP_SEMANTICS,
+        FILE_FLAG_OPEN_REPARSE_POINT, FILE_NAME_NORMALIZED, FILE_READ_ATTRIBUTES,
+        FILE_SHARE_DELETE, FILE_SHARE_MODE, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_TRAVERSE,
+        OPEN_EXISTING, SYNCHRONIZE, VOLUME_NAME_GUID,
     };
     use windows::Win32::System::IO::IO_STATUS_BLOCK;
 
@@ -485,12 +640,29 @@ mod win {
         path: &Path,
         access: u32,
     ) -> Result<std::fs::File, PathReject> {
+        open_with_share(path, access, FILE_SHARE_READ | FILE_SHARE_WRITE)
+    }
+
+    // 新建目录的回滚句柄持有 DELETE，复核时须允许该既有权限；起窗租约仍拒绝删除共享。
+    pub(super) fn open_for_validation(path: &Path) -> Result<std::fs::File, PathReject> {
+        open_with_share(
+            path,
+            ACCESS_READ,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+        )
+    }
+
+    fn open_with_share(
+        path: &Path,
+        access: u32,
+        share: FILE_SHARE_MODE,
+    ) -> Result<std::fs::File, PathReject> {
         let wide = wide(path)?;
         let handle = unsafe {
             CreateFileW(
                 windows::core::PCWSTR(wide.as_ptr()),
                 access,
-                FILE_SHARE_READ | FILE_SHARE_WRITE,
+                share,
                 None,
                 OPEN_EXISTING,
                 FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
@@ -751,7 +923,7 @@ mod win {
     }
 
     /// 以已锚定的父目录句柄为 `RootDirectory` 相对创建一个子目录
-    /// （`FILE_OPEN_IF`：已存在竞态下二取其一，随后立刻由调用方复核身份）。
+    /// （`FILE_CREATE`：已存在竞态下二取其一，随后立刻由调用方复核身份）。
     pub(super) fn create_child_directory(
         parent: &std::fs::File,
         name_wide: &[u16],
@@ -777,13 +949,13 @@ mod win {
         let result = unsafe {
             NtCreateFile(
                 &mut handle,
-                FILE_ACCESS_RIGHTS(ACCESS_TRAVERSE),
+                FILE_ACCESS_RIGHTS(ACCESS_TRAVERSE | DELETE.0),
                 &attrs,
                 &mut status,
                 None,
                 FILE_FLAGS_AND_ATTRIBUTES(0),
                 FILE_SHARE_READ | FILE_SHARE_WRITE,
-                FILE_OPEN_IF,
+                FILE_CREATE,
                 FILE_DIRECTORY_FILE | FILE_OPEN_REPARSE_POINT | FILE_SYNCHRONOUS_IO_NONALERT,
                 None,
                 0,
@@ -793,11 +965,39 @@ mod win {
             return Err(unresolved());
         }
         let file = unsafe { std::fs::File::from_raw_handle(handle.0) };
-        let attrs = attributes(&file)?;
+        Ok(file)
+    }
+
+    pub(super) fn check_directory(file: &std::fs::File) -> Result<(), PathReject> {
+        let attrs = attributes(file)?;
         if attrs & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0 || attrs & FILE_ATTRIBUTE_DIRECTORY.0 == 0 {
             return Err(unresolved());
         }
-        Ok(file)
+        Ok(())
+    }
+
+    // FILE_CREATE 只取得本次新建的对象。遇并发同名创建直接失败，绝不回滚他人的目录。
+    #[derive(Default)]
+    pub(super) struct CreateGuard {
+        pub(super) created: Vec<std::fs::File>,
+    }
+    impl Drop for CreateGuard {
+        fn drop(&mut self) {
+            while let Some(file) = self.created.pop() {
+                let info = FILE_DISPOSITION_INFO { DeleteFile: true };
+                // SAFETY: 目录句柄仍归本守卫所有，结构体在同步调用期间有效。
+                if let Err(error) = unsafe {
+                    SetFileInformationByHandle(
+                        HANDLE(file.as_raw_handle()),
+                        FileDispositionInfo,
+                        std::ptr::from_ref(&info).cast(),
+                        size_of::<FILE_DISPOSITION_INFO>() as u32,
+                    )
+                } {
+                    log::error!("目录创建回滚失败: {error}");
+                }
+            }
+        }
     }
 }
 
@@ -812,7 +1012,15 @@ struct BlacklistHit {
 /// 专属系统目录表（按平台语义）。归一 = 小写折叠 + `/`→`\`，段匹配与平台无关。
 /// 命中 → Some((命中段, 所属表))；未命中 → None。
 fn hits_blacklist(p: &str, platform: &str) -> Option<BlacklistHit> {
-    let seg_norm = p.to_ascii_lowercase().replace('/', "\\");
+    let seg_norm = if platform == "windows" {
+        p.split(['\\', '/'])
+            .map(normalize_windows_component)
+            .collect::<Vec<_>>()
+            .join("\\")
+            .to_ascii_lowercase()
+    } else {
+        p.to_ascii_lowercase().replace('/', "\\")
+    };
     for d in crate::remote::files::SENSITIVE_DIRS {
         let d = d.to_ascii_lowercase().replace('/', "\\");
         if seg_contains(&seg_norm, &d) {
@@ -948,6 +1156,38 @@ mod tests {
         assert!(validate("/Users/u/work/proj", "macos").is_ok());
     }
     #[test]
+    fn windows_trailing_dot_and_space_aliases_cannot_bypass_blacklist() {
+        for path in [
+            r"D:\work\Windows.\child",
+            r"D:\work\Windows \child",
+            r"D:\work\Windows. \child",
+            r"D:\work\.ssh.\child",
+            r"D:\work\.ssh \child",
+            r"D:\work\.ssh. \child",
+        ] {
+            assert_eq!(
+                validate(path, "windows").err().map(|error| error.code),
+                Some("blacklisted"),
+                "Win32 尾部点/空白别名必须按真实目录名拒绝：{path}"
+            );
+        }
+    }
+
+    #[test]
+    fn missing_windows_components_use_win32_trailing_semantics() {
+        assert_eq!(
+            normalize_missing_component(OsString::from("project. "), "windows").unwrap(),
+            OsString::from("project")
+        );
+        assert_eq!(
+            normalize_missing_component(OsString::from("project. "), "macos").unwrap(),
+            OsString::from("project. ")
+        );
+        assert!(normalize_missing_component(OsString::from("..."), "windows").is_err());
+        assert!(normalize_missing_component(OsString::from("   "), "windows").is_err());
+    }
+
+    #[test]
     fn segment_boundary_and_case_fold_locks() {
         // 敏感目录作为路径**末段**（ends_with 半支）与 mac 前缀**精确相等**支（评审 M1）
         assert_eq!(
@@ -999,5 +1239,68 @@ mod tests {
             "mac 前缀命中回显：{}",
             mac.message
         );
+    }
+
+    fn sandbox() -> tempfile::TempDir {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("target");
+        std::fs::create_dir_all(&root).unwrap();
+        tempfile::tempdir_in(root).unwrap()
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn actual_target_preflight_is_side_effect_free_and_preserves_compliant_path() {
+        let tmp = sandbox();
+        let target = tmp.path().join("new-project").join("nested");
+        let target_text = target.to_string_lossy().into_owned();
+        let resolved = validate_actual_target(&target_text, "macos").unwrap();
+        assert!(!target.exists(), "先验解析本身不得创建目录");
+        assert!(Path::new(&resolved).ends_with("new-project/nested"));
+        std::fs::create_dir_all(&resolved).unwrap();
+        assert!(target.is_dir(), "合规路径通过先验后仍可正常创建");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn actual_target_preflight_rejects_symlinked_blocked_target_before_creation() {
+        use std::os::unix::fs::symlink;
+        let tmp = sandbox();
+        let blocked = tmp.path().join(".ssh");
+        std::fs::create_dir(&blocked).unwrap();
+        let link = tmp.path().join("harmless-looking-link");
+        symlink(&blocked, &link).unwrap();
+        let child = link.join("must-not-be-created");
+        let error = validate_actual_target(&child.to_string_lossy(), "macos").unwrap_err();
+        assert_eq!(error.code, "blacklisted");
+        assert!(
+            !child.exists(),
+            "不合格实际落点必须在任何创建副作用之前拒绝"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn actual_target_preflight_rejects_parent_components_in_missing_tail() {
+        let tmp = sandbox();
+        let target = tmp.path().join("missing").join("..").join("escaped");
+        let error = validate_actual_target(&target.to_string_lossy(), "macos").unwrap_err();
+        assert_eq!(error.code, "mkdir_failed");
+        assert!(!tmp.path().join("escaped").exists());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_anchored_create_preserves_compliant_path_and_normalizes_components() {
+        let tmp = sandbox();
+        let target = tmp.path().join("safe-project. ").join("nested.");
+        let resolved = create_actual_target(&target.to_string_lossy()).unwrap();
+        assert!(Path::new(&resolved).ends_with("safe-project/nested"));
+        assert!(tmp.path().join("safe-project").join("nested").is_dir());
+
+        for blocked in [".ssh.", "Windows."] {
+            let child = tmp.path().join(blocked).join("must-not-exist");
+            assert!(create_actual_target(&child.to_string_lossy()).is_err());
+            assert!(!child.exists());
+        }
     }
 }

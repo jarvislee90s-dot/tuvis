@@ -22,7 +22,7 @@ use std::collections::HashMap;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::AsyncReadExt;
 use tokio::sync::{broadcast, mpsc, oneshot, watch, Mutex};
 use tokio::time::Duration;
 
@@ -32,6 +32,8 @@ pub const INIT_TIMEOUT: Duration = Duration::from_secs(3);
 /// S3：实际等待取 `min(缺省 RPC 超时, 请求携带的预算截止)`——RPC 纳入统一预算，
 /// 子步骤只用剩余预算（设计 §5.1）。
 pub const RPC_TIMEOUT: Duration = Duration::from_secs(15);
+/// 首字节已写后，余帧不得无限占住连接；超时关闭连接并保留未知投递。
+const FRAME_FINISH_TIMEOUT: Duration = Duration::from_secs(5);
 /// outbound 有界队列总字节预算。
 pub const OUTBOUND_BYTES: usize = 1024 * 1024;
 /// 每连接在飞 RPC 上限。
@@ -181,11 +183,35 @@ struct FrameCmd {
     /// N03：**首次写出硬截止**——writer 授予写权与 write_all 前都要检查；到点即
     /// 强零投递（不再保留“未发帧的永久首写资格”）。
     first_write_deadline: Option<tokio::time::Instant>,
-    scoped_first_write: bool,
+    /// 首字节后按后台预算收尾，显式插队的前台截止只限制首写资格。
+    frame_deadline: Option<tokio::time::Instant>,
     /// Task7：调度准入伴随（crate 内 request_with_admission 注入；`None` = 无
     /// 优先伴随，writer 预 claim 准入点直通）。经私有载体（FrameWriteContext）
     /// 而非 public `RpcRequest` 字段传递。
     admission: Option<std::sync::Arc<crate::services::codex_desktop_ipc::types::AttemptAdmission>>,
+    auto_relay_first_poll: Option<crate::services::codex_desktop_ipc::adapter::AutoRelayFirstPoll>,
+    /// 自动接力独立首写证据：writer 的首次 poll 结果直接落在这张边界上，
+    /// 与 RPC waiter 的存活无关。
+    relay_write_boundary:
+        Option<std::sync::Arc<crate::services::codex_desktop_ipc::types::RelayWriteBoundary>>,
+    /// I2：writer 是否已就本帧给出**明确零写裁决**（`seal_not_sent`）。置位后
+    /// `Drop` 不得再用保守的 `mark_possibly_written` 抹掉零写证据；未置位时
+    /// （writer 中途取消/异常等）仍按保守语义视为可能已写出。
+    write_sealed: bool,
+}
+
+// 帧退出时始终通知路由；缺少明确零写裁决时只能保守视为可能写出。
+// I2：writer 在首字节之前早退的分支会先封存 `NotSent` 并置 `write_sealed`，
+// 此时 Drop 不得把零写证据升级成「可能已写」。
+impl Drop for FrameCmd {
+    fn drop(&mut self) {
+        if self.write_sealed {
+            return;
+        }
+        if let Some(boundary) = self.relay_write_boundary.as_ref() {
+            boundary.mark_possibly_written();
+        }
+    }
 }
 
 impl std::fmt::Debug for RpcRequest {
@@ -210,12 +236,27 @@ impl FrameCmd {
             interaction_recheck: None,
             async_write_recheck: None,
             first_write_deadline: None,
-            scoped_first_write: false,
+            frame_deadline: None,
             admission: None,
+            auto_relay_first_poll: None,
+            relay_write_boundary: None,
+            write_sealed: false,
         }
     }
     fn is_shutdown(&self) -> bool {
         self.frame.is_empty() && self.envelope_id.is_empty()
+    }
+    /// I2：writer 在**首字节之前**已证明零写时的统一封存——落明零写裁决到
+    /// 首写边界，并置位本帧的封存标志，使随后的 `Drop` 不再用保守的
+    /// `mark_possibly_written` 抹掉这条证据。
+    ///
+    /// 仅用于「本帧从未调用过 poll_write」的分支；一旦经过首写尝试点，必须
+    /// 走 [`RelayWriteBoundary::mark_possibly_written`] 的保守语义。
+    fn seal_not_sent(&mut self, reason: &str) {
+        if let Some(boundary) = self.relay_write_boundary.as_ref() {
+            boundary.seal_not_sent(reason);
+        }
+        self.write_sealed = true;
     }
 }
 
@@ -267,6 +308,10 @@ struct ConnectionShared {
     profile: super::profile::ProtocolProfile,
     events: broadcast::Sender<ConnectionEvent>,
     pending: Mutex<HashMap<String, PendingRpc>>,
+    /// 粘性关闭信号：reader EOF / 强制 shutdown 都置位；writer 在任何等待点
+    /// （含首写 Pending）都必须据此收口，不能只依赖 FIFO 队列里的 shutdown 帧。
+    close_requested: watch::Sender<bool>,
+    close_rx: watch::Receiver<bool>,
     budget: Budget,
     closed: AtomicBool,
     /// initialize 成功后的我方 clientId（状态查询口；广播事件可能被晚订阅者错过）
@@ -402,8 +447,11 @@ impl ConnectionHandle {
                 interaction_recheck: None,
                 async_write_recheck: None,
                 first_write_deadline: None,
-                scoped_first_write: false,
+                frame_deadline: None,
                 admission: None,
+                auto_relay_first_poll: None,
+                relay_write_boundary: None,
+                write_sealed: false,
             };
             match this.main_tx.try_send(cmd) {
                 Ok(()) => Ok(()),
@@ -425,7 +473,7 @@ impl ConnectionHandle {
         req: RpcRequest,
     ) -> Pin<Box<dyn std::future::Future<Output = RpcOutcome> + Send + '_>> {
         let this = self.clone();
-        Box::pin(async move { this.request_inner(req, None, None).await })
+        Box::pin(async move { this.request_inner(req, None, None, None, None).await })
     }
 
     /// Task7：携带调度准入伴随的 crate 内请求入口（public `RpcRequest` 字段与
@@ -433,13 +481,27 @@ impl ConnectionHandle {
     pub(crate) fn request_with_admission(
         &self,
         req: RpcRequest,
-        admission: std::sync::Arc<crate::services::codex_desktop_ipc::types::AttemptAdmission>,
+        admission: Option<
+            std::sync::Arc<crate::services::codex_desktop_ipc::types::AttemptAdmission>,
+        >,
+        auto_relay_first_poll: Option<
+            crate::services::codex_desktop_ipc::adapter::AutoRelayFirstPoll,
+        >,
+        relay_write_boundary: Option<
+            std::sync::Arc<crate::services::codex_desktop_ipc::types::RelayWriteBoundary>,
+        >,
         first_write_deadline: Option<tokio::time::Instant>,
     ) -> Pin<Box<dyn std::future::Future<Output = RpcOutcome> + Send + '_>> {
         let this = self.clone();
         Box::pin(async move {
-            this.request_inner(req, Some(admission), first_write_deadline)
-                .await
+            this.request_inner(
+                req,
+                admission,
+                auto_relay_first_poll,
+                relay_write_boundary,
+                first_write_deadline,
+            )
+            .await
         })
     }
 
@@ -515,9 +577,22 @@ impl ConnectionHandle {
         admission: Option<
             std::sync::Arc<crate::services::codex_desktop_ipc::types::AttemptAdmission>,
         >,
+        auto_relay_first_poll: Option<
+            crate::services::codex_desktop_ipc::adapter::AutoRelayFirstPoll,
+        >,
+        relay_write_boundary: Option<
+            std::sync::Arc<crate::services::codex_desktop_ipc::types::RelayWriteBoundary>,
+        >,
         first_write_deadline: Option<tokio::time::Instant>,
     ) -> RpcOutcome {
         let envelope_id = super::types::new_uuid();
+        // C03：构帧前零写守卫——本帧尚未进入 writer 队列前，请求 future 被外层
+        // wrap 丢弃/取消也必须在首写边界留下「零字节可证」的裁决；一旦帧入队
+        // （下方 try_send 成功）立即交棒给 FrameCmd/writer。
+        let mut pre_frame_guard = super::types::PreFrameZeroWriteGuard::new(
+            relay_write_boundary.clone(),
+            super::types::PRE_FRAME_ZERO_WRITE_REASON,
+        );
         // 等握手成功（initialized）或连接死亡；握手超时由 handshake 任务执行
         let mut init = self.shared.init.clone();
         let deadline = tokio::time::Instant::now() + self.shared.tuning.init_timeout;
@@ -526,6 +601,7 @@ impl ConnectionHandle {
                 break;
             }
             if self.shared.closed.load(Ordering::SeqCst) {
+                seal_pre_frame(relay_write_boundary.as_ref(), "disconnected");
                 return RpcOutcome::not_sent(envelope_id, "disconnected");
             }
             // 缺陷1：changed() 用 deadline 包裹——握手失败路径从不向 init 发值
@@ -533,31 +609,39 @@ impl ConnectionHandle {
             // 自持 handle 形成泄漏；超时按握手挂起保守零投递。
             match tokio::time::timeout_at(deadline, init.changed()).await {
                 Err(_elapsed) => {
+                    seal_pre_frame(relay_write_boundary.as_ref(), "initialize_pending");
                     return RpcOutcome::not_sent(envelope_id, "initialize_pending");
                 }
                 // init sender 已被收尾取走：连接已死
-                Ok(Err(_)) => return RpcOutcome::not_sent(envelope_id, "disconnected"),
+                Ok(Err(_)) => {
+                    seal_pre_frame(relay_write_boundary.as_ref(), "disconnected");
+                    return RpcOutcome::not_sent(envelope_id, "disconnected");
+                }
                 Ok(Ok(())) => {}
             }
         }
         // 排队前复核：owner 换代 / 失活 / 已关闭 → 零投递
         if let Some(lease) = &req.target {
             if lease.epoch != self.shared.epoch {
+                seal_pre_frame(relay_write_boundary.as_ref(), "stale_epoch");
                 return RpcOutcome::not_sent(envelope_id, "stale_epoch");
             }
         }
         if let Some(mut v) = req.validity.clone() {
             if !*v.borrow_and_update() {
+                seal_pre_frame(relay_write_boundary.as_ref(), "owner_invalid");
                 return RpcOutcome::not_sent(envelope_id, "owner_invalid");
             }
         }
         if self.shared.closed.load(Ordering::SeqCst) {
+            seal_pre_frame(relay_write_boundary.as_ref(), "disconnected");
             return RpcOutcome::not_sent(envelope_id, "disconnected");
         }
         // 在飞上限
         {
             let pending = self.shared.pending.lock().await;
             if pending.len() >= PENDING_RPC {
+                seal_pre_frame(relay_write_boundary.as_ref(), "pending_capacity");
                 return RpcOutcome::not_sent(envelope_id, "pending_capacity");
             }
         }
@@ -571,10 +655,14 @@ impl ConnectionHandle {
             req.timeout_ms,
         ) {
             Ok(f) => f,
-            Err(e) => return RpcOutcome::not_sent(envelope_id, e.code()),
+            Err(e) => {
+                seal_pre_frame(relay_write_boundary.as_ref(), e.code());
+                return RpcOutcome::not_sent(envelope_id, e.code());
+            }
         };
         // 字节预算（预留后失败路径必须退回）
         if !self.shared.budget.try_reserve(frame.len()) {
+            seal_pre_frame(relay_write_boundary.as_ref(), "outbound_capacity");
             return RpcOutcome::not_sent(envelope_id, "outbound_capacity");
         }
         // S3 迟到槽位写前预留（mutation 专用，设计 §5.3「超出容量应在投递前明确
@@ -597,6 +685,7 @@ impl ConnectionHandle {
                     req.wire_text.clone(),
                 ) {
                     self.shared.budget.release(frame.len());
+                    seal_pre_frame(relay_write_boundary.as_ref(), "late_slot_capacity");
                     return RpcOutcome::not_sent(envelope_id, "late_slot_capacity");
                 }
                 true
@@ -615,6 +704,7 @@ impl ConnectionHandle {
                 if slot_reserved {
                     self.shared.late.release(&envelope_id);
                 }
+                seal_pre_frame(relay_write_boundary.as_ref(), "pending_capacity");
                 return RpcOutcome::not_sent(envelope_id, "pending_capacity");
             }
             pending.insert(
@@ -635,22 +725,34 @@ impl ConnectionHandle {
             interaction_recheck: req.interaction_recheck.clone(),
             async_write_recheck: req.async_write_recheck.clone(),
             first_write_deadline: first_write_deadline.or(req.deadline),
-            scoped_first_write: first_write_deadline.is_some(),
+            frame_deadline: req.deadline,
             admission,
+            auto_relay_first_poll,
+            relay_write_boundary,
+            write_sealed: false,
         };
         if let Err(e) = self.main_tx.try_send(cmd) {
+            // I2：帧未进入 writer 队列，零写可证——在丢弃被拒帧之前先封存
+            // NotSent（否则其 Drop 会把边界保守升级成 PossibleWritten）。
+            let reason = match &e {
+                mpsc::error::TrySendError::Full(_) => "outbound_capacity",
+                mpsc::error::TrySendError::Closed(_) => "disconnected",
+            };
+            let mut rejected = match e {
+                mpsc::error::TrySendError::Full(c) | mpsc::error::TrySendError::Closed(c) => c,
+            };
+            rejected.seal_not_sent(reason);
             self.shared.pending.lock().await.remove(&envelope_id);
             // 帧未进入 writer 队列，writer 不会替我们退预算——这里退回
             self.shared.budget.release(frame_len);
             if slot_reserved {
                 self.shared.late.release(&envelope_id);
             }
-            let reason = match e {
-                mpsc::error::TrySendError::Full(_) => "outbound_capacity",
-                mpsc::error::TrySendError::Closed(_) => "disconnected",
-            };
             return RpcOutcome::not_sent(envelope_id, reason);
         }
+        // C03：帧已进入 writer 队列——构帧前守卫在此交棒（此后写否由 writer 的
+        // 首写裁决 / FrameCmd Drop 负责，守卫不得再声称零写）。
+        pre_frame_guard.disarm();
         // S3：等待上界 = min(缺省 RPC 超时, 预算截止)——RPC 纳入统一预算（子步骤
         // 只用剩余预算）。超时/等待者放弃**不删除迟到关联**（旧路径 = 超时即删
         // pending、迟到响应被静默丢弃——已按纪律以槽位正反例替换，见 late.rs 注释）：
@@ -709,10 +811,25 @@ impl ConnectionHandle {
     pub fn shutdown(&self) -> Pin<Box<dyn std::future::Future<Output = ()> + Send + '_>> {
         let main = self.main_tx.clone();
         let disc = self.disc_tx.clone();
+        let close = self.shared.close_requested.clone();
         Box::pin(async move {
+            // 粘性信号先置位：writer 即使在首写等待点也必须能退出；随后才投递
+            // FIFO shutdown（正常排空语义仍由 shutdown_after_queued 负责）。
+            let _ = close.send(true);
             let _ = disc.send(FrameCmd::shutdown()).await;
             let _ = main.send(FrameCmd::shutdown()).await;
         })
+    }
+}
+
+/// C03：构帧前明确零写的显式封存（first-decision-wins；`PreFrameZeroWriteGuard`
+/// 的通用原因只在 future 被外层丢弃时兜底，不覆盖这里的精确原因）。
+fn seal_pre_frame(
+    boundary: Option<&Arc<crate::services::codex_desktop_ipc::types::RelayWriteBoundary>>,
+    reason: &str,
+) {
+    if let Some(boundary) = boundary {
+        boundary.seal_not_sent(reason);
     }
 }
 
@@ -793,11 +910,14 @@ pub fn spawn_with_tuning(
     let (disc_tx, disc_rx) = mpsc::channel::<FrameCmd>(8);
     let (init_tx, init_rx) = watch::channel(None::<String>);
     let (teardown_tx, teardown_rx) = watch::channel(false);
+    let (close_requested, close_rx) = watch::channel(false);
     let shared = Arc::new(ConnectionShared {
         epoch,
         profile,
         events,
         pending: Mutex::new(HashMap::new()),
+        close_requested,
+        close_rx,
         budget: Budget::default(),
         closed: AtomicBool::new(false),
         client_id: std::sync::Mutex::new(None),
@@ -842,36 +962,23 @@ pub fn spawn_with_tuning(
     handle
 }
 
+/// 粘性关闭等待：关闭请求一旦置位立即就绪（不会因 watch 版本已消费而错过）。
+async fn wait_close(shared: &ConnectionShared) {
+    let mut rx = shared.close_rx.clone();
+    if *rx.borrow() {
+        return;
+    }
+    while !*rx.borrow_and_update() {
+        if rx.changed().await.is_err() {
+            return;
+        }
+    }
+}
+
 /// writer：biased select——discovery 旁路优先。普通帧写前依次：validity 复核 →
 /// 写右最终判定（只读）→ 测试缝 → **claim 取得首次写出权**（复审 R-T1 原子线性
 /// 化点）；
 /// 一旦越过 claim 开始尝试写帧即越过保守投递边界（此后一切非明确回执 = Unknown）。
-async fn write_scoped_frame<W: tokio::io::AsyncWrite + Unpin>(
-    io: &mut W,
-    frame: &[u8],
-    recheck: Option<&crate::services::codex_desktop_ipc::types::InteractionRecheck>,
-    deadline: tokio::time::Instant,
-) -> Result<std::io::Result<()>, String> {
-    use std::task::Poll;
-    let first_write = std::future::poll_fn(|cx| {
-        if let Some(reason) = recheck.and_then(|check| check()) {
-            return Poll::Ready(Err(reason));
-        }
-        if tokio::time::Instant::now() >= deadline {
-            return Poll::Ready(Err("front_budget_exhausted".into()));
-        }
-        std::pin::Pin::new(&mut *io).poll_write(cx, frame).map(Ok)
-    });
-    let written = tokio::time::timeout_at(deadline, first_write)
-        .await
-        .map_err(|_| "front_budget_exhausted".to_string())??;
-    Ok(match written {
-        Ok(0) => Err(std::io::ErrorKind::WriteZero.into()),
-        Ok(written) => io.write_all(&frame[written..]).await,
-        Err(error) => Err(error),
-    })
-}
-
 async fn writer_task<W: tokio::io::AsyncWrite + Unpin + Send>(
     mut io: W,
     shared: Arc<ConnectionShared>,
@@ -881,10 +988,11 @@ async fn writer_task<W: tokio::io::AsyncWrite + Unpin + Send>(
     loop {
         let cmd = tokio::select! {
             biased;
+            _ = wait_close(&shared) => None,
             c = disc_rx.recv() => c,
             c = main_rx.recv() => c,
         };
-        let Some(cmd) = cmd else { break };
+        let Some(mut cmd) = cmd else { break };
         if cmd.is_shutdown() {
             break;
         }
@@ -894,6 +1002,9 @@ async fn writer_task<W: tokio::io::AsyncWrite + Unpin + Send>(
             .first_write_deadline
             .is_some_and(|deadline| tokio::time::Instant::now() >= deadline)
         {
+            // I2：尚未调用过 poll_write，零写可证——封存 NotSent，Drop 不得
+            // 再按保守语义升级成 PossibleWritten。
+            cmd.seal_not_sent("front_budget_exhausted");
             shared.budget.release(cmd.frame.len());
             shared.late.release(&cmd.envelope_id);
             complete_pending(
@@ -905,8 +1016,10 @@ async fn writer_task<W: tokio::io::AsyncWrite + Unpin + Send>(
             continue;
         }
         // 写前活性复核：排队期间 owner 失活 → 零投递（跨过此检查即越过边界）
-        if let Some(mut v) = cmd.validity {
+        if let Some(mut v) = cmd.validity.clone() {
             if !*v.borrow_and_update() {
+                // I2：零写可证——封存 NotSent（Drop 不得升级）。
+                cmd.seal_not_sent("owner_invalid");
                 shared.budget.release(cmd.frame.len());
                 complete_pending(
                     &shared,
@@ -931,21 +1044,26 @@ async fn writer_task<W: tokio::io::AsyncWrite + Unpin + Send>(
                 match verdict {
                     crate::services::codex_control::WriteGuardVerdict::Allow => {}
                     crate::services::codex_control::WriteGuardVerdict::RejectRevoked => {
+                        let reason = crate::services::codex_control::MANUAL_RESUME_REVOKED_REASON;
+                        // I2：零写可证——统一经 FrameCmd 封存（含 write_sealed）。
+                        cmd.seal_not_sent(reason);
+                        let result = if cmd.relay_write_boundary.is_some() {
+                            RpcOutcome::not_sent(cmd.envelope_id.clone(), reason)
+                        } else {
+                            RpcOutcome::unknown(cmd.envelope_id.clone(), reason)
+                        };
                         shared.budget.release(cmd.frame.len());
                         shared.late.release(&cmd.envelope_id);
-                        complete_pending(
-                            &shared,
-                            &cmd.envelope_id,
-                            RpcOutcome::unknown(
-                                cmd.envelope_id.clone(),
-                                crate::services::codex_control::MANUAL_RESUME_REVOKED_REASON,
-                            ),
-                        )
-                        .await;
+                        complete_pending(&shared, &cmd.envelope_id, result).await;
                         continue;
                     }
                     crate::services::codex_control::WriteGuardVerdict::RejectGuardReadFailed => {
                         // Gate E #5：读失败独立定格码（≠ 人工继续语义；行为仍保守拒）
+                        // I2：首字节之前拒绝——零写可证，封存 NotSent（回执仍按
+                        // 原语义记 unknown，边界证据独立保存）。
+                        cmd.seal_not_sent(
+                            crate::services::codex_control::WRITE_GUARD_READ_FAILED_REASON,
+                        );
                         shared.budget.release(cmd.frame.len());
                         shared.late.release(&cmd.envelope_id);
                         complete_pending(
@@ -960,6 +1078,8 @@ async fn writer_task<W: tokio::io::AsyncWrite + Unpin + Send>(
                         continue;
                     }
                     crate::services::codex_control::WriteGuardVerdict::RejectCompatRetracted => {
+                        // I2：首字节之前拒绝——零写可证，封存 NotSent。
+                        cmd.seal_not_sent("capability_unverified");
                         shared.budget.release(cmd.frame.len());
                         shared.late.release(&cmd.envelope_id);
                         complete_pending(
@@ -993,6 +1113,8 @@ async fn writer_task<W: tokio::io::AsyncWrite + Unpin + Send>(
             .first_write_deadline
             .is_some_and(|deadline| tokio::time::Instant::now() >= deadline)
         {
+            // I2：尚未 poll_write，零写可证——封存 NotSent。
+            cmd.seal_not_sent("front_budget_exhausted");
             shared.budget.release(cmd.frame.len());
             shared.late.release(&cmd.envelope_id);
             complete_pending(
@@ -1008,6 +1130,8 @@ async fn writer_task<W: tokio::io::AsyncWrite + Unpin + Send>(
         // 竞争窗口共用同一 writer 序列化点。
         if let Some(recheck) = cmd.async_write_recheck.clone() {
             if let Some(reason) = recheck().await {
+                // I2：尚未 poll_write，零写可证——封存 NotSent。
+                cmd.seal_not_sent(&reason);
                 shared.budget.release(cmd.frame.len());
                 shared.late.release(&cmd.envelope_id);
                 complete_pending(
@@ -1035,18 +1159,19 @@ async fn writer_task<W: tokio::io::AsyncWrite + Unpin + Send>(
         // known-zero 臂回队不丢消息）；已准入（Admitted/Claimed）不重查——此后新
         // 登记的意图等待已准入 writer，不能倒追回撤。原 native/remote generation/
         // 预算分支不跳过、不重排。
-        if let Some(admission) = cmd.admission.as_ref() {
-            if let Some(reason) = admission.try_admit() {
-                shared.budget.release(cmd.frame.len());
-                shared.late.release(&cmd.envelope_id);
-                complete_pending(
-                    &shared,
-                    &cmd.envelope_id,
-                    RpcOutcome::not_sent(cmd.envelope_id.clone(), &reason),
-                )
-                .await;
-                continue;
-            }
+        let admission_reject = cmd.admission.as_ref().and_then(|a| a.try_admit());
+        if let Some(reason) = admission_reject {
+            // I2：尚未 poll_write，零写可证——封存 NotSent。
+            cmd.seal_not_sent(&reason);
+            shared.budget.release(cmd.frame.len());
+            shared.late.release(&cmd.envelope_id);
+            complete_pending(
+                &shared,
+                &cmd.envelope_id,
+                RpcOutcome::not_sent(cmd.envelope_id.clone(), &reason),
+            )
+            .await;
+            continue;
         }
         // 复审 R-T1：**取得首次写出权**（原子线性化点）——单条持久 CAS 与人工
         // 继续/撤销事务竞争同一两态行：撤销先到 → 零首次写出；claim 先到 → 撤销
@@ -1087,22 +1212,24 @@ async fn writer_task<W: tokio::io::AsyncWrite + Unpin + Send>(
                         }
                     }
                     crate::services::codex_control::WriteRightClaimOutcome::LostToRevoke => {
+                        let reason = crate::services::codex_control::MANUAL_RESUME_REVOKED_REASON;
+                        // I2：零写可证——统一经 FrameCmd 封存。
+                        cmd.seal_not_sent(reason);
+                        let result = if cmd.relay_write_boundary.is_some() {
+                            RpcOutcome::not_sent(cmd.envelope_id.clone(), reason)
+                        } else {
+                            RpcOutcome::unknown(cmd.envelope_id.clone(), reason)
+                        };
                         shared.budget.release(cmd.frame.len());
                         shared.late.release(&cmd.envelope_id);
-                        complete_pending(
-                            &shared,
-                            &cmd.envelope_id,
-                            RpcOutcome::unknown(
-                                cmd.envelope_id.clone(),
-                                crate::services::codex_control::MANUAL_RESUME_REVOKED_REASON,
-                            ),
-                        )
-                        .await;
+                        complete_pending(&shared, &cmd.envelope_id, result).await;
                         continue;
                     }
                     crate::services::codex_control::WriteRightClaimOutcome::CompatRetracted => {
                         // 兼容活门在「最终判定 Allow → claim」窗口被收回（与 claim
                         // 同锁重读）→ 零投递（与写右判定同码同语义）
+                        // I2：零写可证——封存 NotSent。
+                        cmd.seal_not_sent("capability_unverified");
                         shared.budget.release(cmd.frame.len());
                         shared.late.release(&cmd.envelope_id);
                         complete_pending(
@@ -1122,6 +1249,8 @@ async fn writer_task<W: tokio::io::AsyncWrite + Unpin + Send>(
                             "写前资格复核拒绝（零投递 reason={reason}）action={:?}",
                             cmd.action_id
                         );
+                        // I2：零写可证——封存 NotSent。
+                        cmd.seal_not_sent(&reason);
                         shared.budget.release(cmd.frame.len());
                         shared.late.release(&cmd.envelope_id);
                         complete_pending(
@@ -1133,17 +1262,16 @@ async fn writer_task<W: tokio::io::AsyncWrite + Unpin + Send>(
                         continue;
                     }
                     crate::services::codex_control::WriteRightClaimOutcome::ReadFailed => {
-                        // 读/写失败 ≠ 撤销发生——独立定格码（与 Gate C #4 同纪律；
-                        // 行为仍保守拒：宁可不写，不可在未知撤销状态下首写）
+                        // 账本故障发生在首写之前，封存零写证据并保留真实故障原因。
+                        let reason = crate::services::codex_control::WRITE_GUARD_READ_FAILED_REASON;
+                        // I2：统一经 FrameCmd 封存（含 write_sealed）。
+                        cmd.seal_not_sent(reason);
                         shared.budget.release(cmd.frame.len());
                         shared.late.release(&cmd.envelope_id);
                         complete_pending(
                             &shared,
                             &cmd.envelope_id,
-                            RpcOutcome::unknown(
-                                cmd.envelope_id.clone(),
-                                crate::services::codex_control::WRITE_GUARD_READ_FAILED_REASON,
-                            ),
+                            RpcOutcome::not_sent(cmd.envelope_id.clone(), reason),
                         )
                         .await;
                         continue;
@@ -1151,29 +1279,31 @@ async fn writer_task<W: tokio::io::AsyncWrite + Unpin + Send>(
                 }
             }
         }
-        // H02：无账本动作的写边界复核（与 claim 同序：claim 段之后、write_all 之前）。
-        if let Some(recheck) = cmd.interaction_recheck.as_ref() {
-            if let Some(reason) = recheck() {
-                log::info!(
-                    "写边界资格复核拒绝（零投递 reason={reason}）action={:?}",
-                    cmd.action_id
-                );
-                shared.budget.release(cmd.frame.len());
-                shared.late.release(&cmd.envelope_id);
-                complete_pending(
-                    &shared,
-                    &cmd.envelope_id,
-                    RpcOutcome::not_sent(cmd.envelope_id.clone(), &reason),
-                )
-                .await;
-                continue;
-            }
+        // 账本与业务复核期间 owner 可能换代；旧租约失活后不得再写帧。
+        if cmd
+            .validity
+            .as_ref()
+            .is_some_and(|v| !*v.borrow() || v.has_changed().is_err())
+        {
+            // I2：尚未 poll_write，零写可证——封存 NotSent。
+            cmd.seal_not_sent("owner_invalid");
+            shared.budget.release(cmd.frame.len());
+            shared.late.release(&cmd.envelope_id);
+            complete_pending(
+                &shared,
+                &cmd.envelope_id,
+                RpcOutcome::not_sent(cmd.envelope_id.clone(), "owner_invalid"),
+            )
+            .await;
+            continue;
         }
         // N03：写出前再核一次（claim 前取锁/复核可能已经跨过截止）。
         if cmd
             .first_write_deadline
             .is_some_and(|deadline| tokio::time::Instant::now() >= deadline)
         {
+            // I2：尚未 poll_write，零写可证——封存 NotSent。
+            cmd.seal_not_sent("front_budget_exhausted");
             shared.budget.release(cmd.frame.len());
             shared.late.release(&cmd.envelope_id);
             complete_pending(
@@ -1184,33 +1314,172 @@ async fn writer_task<W: tokio::io::AsyncWrite + Unpin + Send>(
             .await;
             continue;
         }
-        // 显式插队的帧在 transport 返回 Pending 时仍未写入。独立计时保证没有
-        // transport 唤醒时也能按绝对截止退出。
-        let written = if cmd.scoped_first_write {
-            let deadline = cmd.first_write_deadline.expect("scoped write has deadline");
-            match write_scoped_frame(
-                &mut io,
-                &cmd.frame,
-                cmd.interaction_recheck.as_ref(),
-                deadline,
-            )
-            .await
-            {
-                Ok(written) => written,
-                Err(reason) => {
-                    shared.budget.release(cmd.frame.len());
-                    shared.late.release(&cmd.envelope_id);
-                    complete_pending(
-                        &shared,
-                        &cmd.envelope_id,
-                        RpcOutcome::not_sent(cmd.envelope_id.clone(), &reason),
-                    )
-                    .await;
-                    continue;
+        // 首次 poll_write 若因背压返回 Pending，尚未写出任何字节；唤醒后必须
+        // 重新核对资格与租约，不能沿用等待之前的判断。首字节后按未知投递收尾。
+        let mut relay_changes = cmd
+            .auto_relay_first_poll
+            .as_ref()
+            .and_then(|gate| gate.subscribe_changes());
+        let wait_first = async {
+            loop {
+                // 必须先标记已观察版本，再检查事实；检查与挂起之间的变化不能被吞掉。
+                if let Some((pause, mirror, generation)) = relay_changes.as_mut() {
+                    pause.borrow_and_update();
+                    mirror.borrow_and_update();
+                    generation.borrow_and_update();
+                }
+                let first_poll = std::future::poll_fn(|cx| {
+                    if let Some(boundary) = cmd.relay_write_boundary.as_ref() {
+                        if boundary.is_cancelled() {
+                            return std::task::Poll::Ready(Err("relay_cancelled".to_string()));
+                        }
+                    }
+                    if let Some(recheck) = cmd.interaction_recheck.as_ref() {
+                        if let Some(reason) = recheck() {
+                            return std::task::Poll::Ready(Err(reason));
+                        }
+                    }
+                    if cmd
+                        .validity
+                        .as_ref()
+                        .is_some_and(|v| !*v.borrow() || v.has_changed().is_err())
+                    {
+                        return std::task::Poll::Ready(Err("owner_invalid".to_string()));
+                    }
+                    if cmd
+                        .first_write_deadline
+                        .is_some_and(|deadline| tokio::time::Instant::now() >= deadline)
+                    {
+                        return std::task::Poll::Ready(Err("front_budget_exhausted".to_string()));
+                    }
+                    if let Some(gate) = cmd.auto_relay_first_poll.as_ref() {
+                        gate.poll(cmd.validity.as_ref(), cmd.first_write_deadline, || {
+                            std::pin::Pin::new(&mut io).poll_write(cx, &cmd.frame)
+                        })
+                    } else {
+                        std::pin::Pin::new(&mut io)
+                            .poll_write(cx, &cmd.frame)
+                            .map(Ok)
+                    }
+                });
+                let validity_wait = async {
+                    match cmd.validity.clone() {
+                        Some(mut validity) => loop {
+                            if !*validity.borrow_and_update() || validity.changed().await.is_err() {
+                                break;
+                            }
+                        },
+                        None => std::future::pending::<()>().await,
+                    }
+                };
+                let change_wait = async {
+                    match relay_changes.as_mut() {
+                        Some((pause, mirror, generation)) => tokio::select! {
+                            changed = pause.changed() => changed.is_ok(),
+                            changed = mirror.changed() => changed.is_ok(),
+                            changed = generation.changed() => changed.is_ok(),
+                        },
+                        None => std::future::pending::<bool>().await,
+                    }
+                };
+                // 粘性关闭（reader EOF / 强制 shutdown）必须能唤醒首写等待点；
+                // 不能只依赖 FIFO 队列里的 shutdown 帧——writer 可能正停在这里。
+                let close_wait = wait_close(&shared);
+                let cancel_wait = async {
+                    match cmd.relay_write_boundary.as_ref() {
+                        Some(boundary) => boundary.cancelled_notified().await,
+                        None => std::future::pending::<()>().await,
+                    }
+                };
+                tokio::select! {
+                    _ = async {
+                        match cmd.first_write_deadline {
+                            Some(deadline) => tokio::time::sleep_until(deadline).await,
+                            None => std::future::pending::<()>().await,
+                        }
+                    } => break Err("front_budget_exhausted".to_string()),
+                    result = first_poll => break result,
+                    _ = validity_wait => break Err("owner_invalid".to_string()),
+                    changed = change_wait => if !changed { break Err("owner_invalid".to_string()); },
+                    _ = close_wait => break Err("disconnected".to_string()),
+                    _ = cancel_wait => break Err("relay_cancelled".to_string()),
                 }
             }
-        } else {
-            io.write_all(&cmd.frame).await
+        };
+        let first = match wait_first.await {
+            Ok(result) => result,
+            Err(reason) => {
+                // I2：首字节之前放弃（取消/资格/租约/截止/断链）——零写可证，
+                // 统一经 FrameCmd 封存，Drop 不得再升级成 PossibleWritten。
+                cmd.seal_not_sent(&reason);
+                shared.budget.release(cmd.frame.len());
+                shared.late.release(&cmd.envelope_id);
+                complete_pending(
+                    &shared,
+                    &cmd.envelope_id,
+                    RpcOutcome::not_sent(cmd.envelope_id.clone(), &reason),
+                )
+                .await;
+                continue;
+            }
+        };
+        let written = match first {
+            Ok(n) if n > 0 => {
+                if let Some(boundary) = cmd.relay_write_boundary.as_ref() {
+                    boundary.mark_possibly_written();
+                }
+                let finish_deadline = tokio::time::Instant::now() + FRAME_FINISH_TIMEOUT;
+                let finish_deadline = cmd
+                    .frame_deadline
+                    .map_or(finish_deadline, |deadline| deadline.min(finish_deadline));
+                let mut offset = n;
+                let finish = std::future::poll_fn(|cx| {
+                    while offset < cmd.frame.len() {
+                        if tokio::time::Instant::now() >= finish_deadline {
+                            return std::task::Poll::Ready(Err(std::io::Error::new(
+                                std::io::ErrorKind::TimedOut,
+                                "frame write timed out",
+                            )));
+                        }
+                        match std::pin::Pin::new(&mut io).poll_write(cx, &cmd.frame[offset..]) {
+                            std::task::Poll::Ready(Ok(0)) => {
+                                return std::task::Poll::Ready(Err(std::io::Error::new(
+                                    std::io::ErrorKind::WriteZero,
+                                    "zero-byte write",
+                                )))
+                            }
+                            std::task::Poll::Ready(Ok(written)) => offset += written,
+                            std::task::Poll::Ready(Err(error)) => {
+                                return std::task::Poll::Ready(Err(error))
+                            }
+                            std::task::Poll::Pending => return std::task::Poll::Pending,
+                        }
+                    }
+                    std::task::Poll::Ready(Ok(()))
+                });
+                match tokio::time::timeout_at(finish_deadline, finish).await {
+                    Ok(result) => result,
+                    Err(_) => Err(std::io::Error::new(
+                        std::io::ErrorKind::TimedOut,
+                        "frame write timed out",
+                    )),
+                }
+            }
+            Ok(_) => {
+                if let Some(boundary) = cmd.relay_write_boundary.as_ref() {
+                    boundary.mark_possibly_written();
+                }
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::WriteZero,
+                    "zero-byte write",
+                ))
+            }
+            Err(error) => {
+                if let Some(boundary) = cmd.relay_write_boundary.as_ref() {
+                    boundary.mark_possibly_written();
+                }
+                Err(error)
+            }
         };
         shared.budget.release(cmd.frame.len());
         if written.is_err() {
@@ -1227,11 +1496,14 @@ async fn writer_task<W: tokio::io::AsyncWrite + Unpin + Send>(
         // 写出成功 ≠ Accepted；等 reader 关联回执
     }
     // writer 退出：排空普通队列中**未尝试**的帧 → NotSent（保守零投递）
-    while let Ok(cmd) = main_rx.try_recv() {
+    while let Ok(mut cmd) = main_rx.try_recv() {
         if cmd.is_shutdown() {
             continue;
         }
+        // I2：队列里未尝试的帧零写可证——封存 NotSent（Drop 不得升级）。
+        cmd.seal_not_sent("disconnected");
         shared.budget.release(cmd.frame.len());
+        shared.late.release(&cmd.envelope_id);
         complete_pending(
             &shared,
             &cmd.envelope_id,
@@ -1318,7 +1590,10 @@ async fn reader_task<R: tokio::io::AsyncRead + Unpin + Send>(
             }
         }
     }
-    // reader 断开：唤醒 writer 收尾（writer 排空未尝试帧并广播 Disconnected）
+    // reader 断开：唤醒 writer 收尾（writer 排空未尝试帧并广播 Disconnected）。
+    // 粘性关闭信号先置位：writer 可能正停在无自唤醒的首写等待点，FIFO shutdown
+    // 帧到不了它；关闭信号必须能直接打断该等待。
+    let _ = shared.close_requested.send(true);
     let _ = disc_tx.send(FrameCmd::shutdown()).await;
 }
 
@@ -1362,8 +1637,11 @@ async fn handle_frame(
                     interaction_recheck: None,
                     async_write_recheck: None,
                     first_write_deadline: None,
-                    scoped_first_write: false,
+                    frame_deadline: None,
                     admission: None,
+                    auto_relay_first_poll: None,
+                    relay_write_boundary: None,
+                    write_sealed: false,
                 });
             }
         }
@@ -1488,8 +1766,11 @@ async fn initialize_handshake(handle: ConnectionHandle, shared: Arc<ConnectionSh
             interaction_recheck: None,
             async_write_recheck: None,
             first_write_deadline: None,
-            scoped_first_write: false,
+            frame_deadline: None,
             admission: None,
+            auto_relay_first_poll: None,
+            relay_write_boundary: None,
+            write_sealed: false,
         })
         .is_err()
     {
@@ -1551,6 +1832,7 @@ mod tests {
         let (events, _) = broadcast::channel(16);
         let (init_tx, init_rx) = watch::channel(None::<String>);
         let (teardown_tx, teardown_rx) = watch::channel(false);
+        let (close_requested, close_rx) = watch::channel(false);
         let profile =
             crate::services::codex_desktop_ipc::profile::profile_for("macos", "26.1013.31256")
                 .expect("测试 profile 必须命中");
@@ -1559,6 +1841,8 @@ mod tests {
             profile,
             events,
             pending: Mutex::new(HashMap::new()),
+            close_requested,
+            close_rx,
             budget: Budget::default(),
             closed: AtomicBool::new(false),
             client_id: std::sync::Mutex::new(None),
@@ -1580,6 +1864,632 @@ mod tests {
         let (main_tx, main_rx) = mpsc::channel::<FrameCmd>(64);
         drop(main_rx);
         (shared, main_tx)
+    }
+
+    struct NeverReadyWriter(Arc<tokio::sync::Notify>);
+
+    impl tokio::io::AsyncWrite for NeverReadyWriter {
+        fn poll_write(
+            self: std::pin::Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+            _: &[u8],
+        ) -> std::task::Poll<std::io::Result<usize>> {
+            self.0.notify_one();
+            std::task::Poll::Pending
+        }
+        fn poll_flush(
+            self: std::pin::Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+        fn poll_shutdown(
+            self: std::pin::Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+    }
+
+    async fn never_ready_case(expire: bool) {
+        let (shared, _) = test_shared();
+        let (main_tx, main_rx) = mpsc::channel(4);
+        let (_disc_tx, disc_rx) = mpsc::channel(4);
+        let (lease_tx, lease_rx) = watch::channel(true);
+        let (tx, rx) = oneshot::channel();
+        shared.pending.lock().await.insert(
+            "never-ready".into(),
+            PendingRpc {
+                method: "test".into(),
+                tx,
+            },
+        );
+        let frame = b"never-ready-frame".to_vec();
+        assert!(shared.budget.try_reserve(frame.len()));
+        main_tx
+            .send(FrameCmd {
+                envelope_id: "never-ready".into(),
+                frame,
+                validity: Some(lease_rx),
+                action_id: None,
+                compat_licensed: false,
+                interaction_recheck: None,
+                async_write_recheck: None,
+                frame_deadline: None,
+                first_write_deadline: expire
+                    .then(|| tokio::time::Instant::now() + std::time::Duration::from_millis(250)),
+                admission: None,
+                auto_relay_first_poll: None,
+                relay_write_boundary: None,
+                write_sealed: false,
+            })
+            .await
+            .unwrap();
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let task = tokio::spawn(writer_task(
+            NeverReadyWriter(entered.clone()),
+            shared,
+            main_rx,
+            disc_rx,
+        ));
+        tokio::time::timeout(std::time::Duration::from_secs(2), entered.notified())
+            .await
+            .expect("未进入 Pending");
+        if !expire {
+            lease_tx.send_replace(false);
+        }
+        let result = tokio::time::timeout(std::time::Duration::from_secs(2), rx).await;
+        if result.is_err() {
+            task.abort();
+        }
+        let outcome = result
+            .expect("底层不唤醒时截止或租约失效必须唤醒 writer")
+            .unwrap();
+        assert_eq!(outcome.delivery, Delivery::NotSent);
+        assert_eq!(outcome.envelope_id, "never-ready");
+        assert_eq!(
+            outcome.reason_code.as_deref(),
+            Some(if expire {
+                "front_budget_exhausted"
+            } else {
+                "owner_invalid"
+            })
+        );
+        let _ = main_tx.send(FrameCmd::shutdown()).await;
+        tokio::time::timeout(std::time::Duration::from_secs(2), task)
+            .await
+            .unwrap()
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn c03_claim_read_failure_seals_not_sent_before_poll() {
+        use crate::services::codex_control::{
+            WriteRightClaimOutcome, WRITE_GUARD_READ_FAILED_REASON,
+        };
+        use crate::services::codex_desktop_ipc::types::{RelaySealOutcome, RelayWriteBoundary};
+        let (shared, _) = test_shared();
+        *shared.write_right_claim.lock().unwrap() =
+            Some(Arc::new(|_, _| WriteRightClaimOutcome::ReadFailed));
+        let (main_tx, main_rx) = mpsc::channel(4);
+        let (_disc_tx, disc_rx) = mpsc::channel(4);
+        let (tx, rx) = oneshot::channel();
+        shared.pending.lock().await.insert(
+            "claim-failed".into(),
+            PendingRpc {
+                method: "test".into(),
+                tx,
+            },
+        );
+        let boundary = RelayWriteBoundary::new();
+        let frame = b"start-turn".to_vec();
+        assert!(shared.budget.try_reserve(frame.len()));
+        main_tx
+            .send(FrameCmd {
+                envelope_id: "claim-failed".into(),
+                frame,
+                validity: None,
+                action_id: Some("action".into()),
+                compat_licensed: false,
+                interaction_recheck: None,
+                async_write_recheck: None,
+                first_write_deadline: None,
+                frame_deadline: None,
+                admission: None,
+                auto_relay_first_poll: None,
+                relay_write_boundary: Some(boundary.clone()),
+                write_sealed: false,
+            })
+            .await
+            .unwrap();
+        let polled = Arc::new(tokio::sync::Notify::new());
+        let task = tokio::spawn(writer_task(
+            NeverReadyWriter(polled.clone()),
+            shared,
+            main_rx,
+            disc_rx,
+        ));
+        let outcome = tokio::time::timeout(std::time::Duration::from_secs(2), rx)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(outcome.delivery, Delivery::NotSent);
+        assert_eq!(
+            outcome.reason_code.as_deref(),
+            Some(WRITE_GUARD_READ_FAILED_REASON)
+        );
+        assert_eq!(boundary.outcome(), RelaySealOutcome::NotSent);
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(30), polled.notified())
+                .await
+                .is_err()
+        );
+        main_tx.send(FrameCmd::shutdown()).await.unwrap();
+        task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn c03_disconnect_drains_queued_frame_with_not_sent_boundary() {
+        use crate::services::codex_desktop_ipc::types::{RelaySealOutcome, RelayWriteBoundary};
+        let (shared, _) = test_shared();
+        let (main_tx, main_rx) = mpsc::channel(4);
+        let (_disc_tx, disc_rx) = mpsc::channel(4);
+        let (tx, rx) = oneshot::channel();
+        shared.pending.lock().await.insert(
+            "disconnect".into(),
+            PendingRpc {
+                method: "test".into(),
+                tx,
+            },
+        );
+        let boundary = RelayWriteBoundary::new();
+        let frame = b"start-turn".to_vec();
+        assert!(shared.budget.try_reserve(frame.len()));
+        main_tx
+            .send(FrameCmd {
+                envelope_id: "disconnect".into(),
+                frame,
+                validity: None,
+                action_id: Some("action".into()),
+                compat_licensed: false,
+                interaction_recheck: None,
+                async_write_recheck: None,
+                first_write_deadline: None,
+                frame_deadline: None,
+                admission: None,
+                auto_relay_first_poll: None,
+                relay_write_boundary: Some(boundary.clone()),
+                write_sealed: false,
+            })
+            .await
+            .unwrap();
+        shared.close_requested.send_replace(true);
+        writer_task(tokio::io::sink(), shared, main_rx, disc_rx).await;
+        let outcome = rx.await.unwrap();
+        assert_eq!(outcome.delivery, Delivery::NotSent);
+        assert_eq!(outcome.reason_code.as_deref(), Some("disconnected"));
+        assert_eq!(boundary.outcome(), RelaySealOutcome::NotSent);
+        assert_eq!(boundary.not_sent_reason().as_deref(), Some("disconnected"));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn partial_frame_finishes_after_priority_front_deadline() {
+        use tokio::io::AsyncReadExt;
+        let (shared, _) = test_shared();
+        let (main_tx, main_rx) = mpsc::channel(4);
+        let (_disc_tx, disc_rx) = mpsc::channel(4);
+        // 一字节缓冲确保首写后还有余帧，读端暂停时无法继续写完。
+        let (writer, mut reader) = tokio::io::duplex(1);
+        let now = tokio::time::Instant::now();
+        let mut cmd = FrameCmd::shutdown();
+        cmd.envelope_id = "partial-priority".into();
+        cmd.frame = b"abc".to_vec();
+        cmd.first_write_deadline = Some(now + Duration::from_millis(100));
+        cmd.frame_deadline = Some(now + Duration::from_secs(2));
+        assert!(shared.budget.try_reserve(cmd.frame.len()));
+        main_tx.send(cmd).await.unwrap();
+        let task = tokio::spawn(writer_task(writer, shared, main_rx, disc_rx));
+        let mut bytes = [0; 3];
+        reader.read_exact(&mut bytes[..1]).await.unwrap();
+        tokio::time::advance(Duration::from_millis(200)).await;
+        reader.read_exact(&mut bytes[1..]).await.unwrap();
+        assert_eq!(&bytes, b"abc");
+        main_tx.send(FrameCmd::shutdown()).await.unwrap();
+        task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn never_ready_writer_deadline_expires_without_io_wakeup() {
+        never_ready_case(true).await;
+    }
+    /// I2 回归（评审 I2）：writer 在**首字节之前**早退（例：首次写出截止到期）
+    /// 时，必须先封存 `NotSent`；随后 `FrameCmd::drop` 不得再用保守的
+    /// `mark_possibly_written` 把零写证据抹成「可能已写」。这正是 router
+    /// `seal_dispatch_outcome` 决定「零写回队」还是「永久 Unknown」的唯一依据
+    /// ——证据被 Drop 覆盖会直接导致可安全回队的动作被判未知。
+    #[tokio::test]
+    async fn early_exit_seals_not_sent_and_drop_keeps_it() {
+        use crate::services::codex_desktop_ipc::types::{RelaySealOutcome, RelayWriteBoundary};
+        let (shared, _) = test_shared();
+        let (main_tx, main_rx) = mpsc::channel(4);
+        let (_disc_tx, disc_rx) = mpsc::channel(4);
+        let (tx, rx) = oneshot::channel();
+        shared.pending.lock().await.insert(
+            "expired-early".into(),
+            PendingRpc {
+                method: "start-turn".into(),
+                tx,
+            },
+        );
+        let boundary = RelayWriteBoundary::new();
+        let frame = b"start-turn-frame".to_vec();
+        assert!(shared.budget.try_reserve(frame.len()));
+        // 截止已过期：writer 应在任何 poll_write 之前就走零写早退。
+        main_tx
+            .send(FrameCmd {
+                envelope_id: "expired-early".into(),
+                frame,
+                validity: None,
+                action_id: Some("action".into()),
+                compat_licensed: false,
+                interaction_recheck: None,
+                async_write_recheck: None,
+                first_write_deadline: Some(tokio::time::Instant::now()),
+                frame_deadline: None,
+                admission: None,
+                auto_relay_first_poll: None,
+                relay_write_boundary: Some(boundary.clone()),
+                write_sealed: false,
+            })
+            .await
+            .unwrap();
+        // 让 writer 处理该帧（frame 在 writer 栈上 drop 之后才结束）——直接以
+        // shutdown 收尾整个 writer，确保 FrameCmd 已完成 Drop。
+        let task = tokio::spawn(writer_task(
+            NeverReadyWriter(Arc::new(tokio::sync::Notify::new())),
+            shared,
+            main_rx,
+            disc_rx,
+        ));
+        let outcome = tokio::time::timeout(Duration::from_secs(2), rx)
+            .await
+            .expect("早退必须完成 pending")
+            .unwrap();
+        assert_eq!(outcome.delivery, Delivery::NotSent);
+        assert_eq!(
+            outcome.reason_code.as_deref(),
+            Some("front_budget_exhausted")
+        );
+        assert_eq!(boundary.outcome(), RelaySealOutcome::NotSent);
+        assert_eq!(
+            boundary.not_sent_reason().as_deref(),
+            Some("front_budget_exhausted")
+        );
+        main_tx.send(FrameCmd::shutdown()).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(2), task)
+            .await
+            .unwrap()
+            .unwrap();
+        // writer 已退出、FrameCmd 早已 drop——零写证据必须仍在。
+        assert_eq!(
+            boundary.outcome(),
+            RelaySealOutcome::NotSent,
+            "早退封存后 Drop 不得把零写证据升级成 PossibleWritten"
+        );
+    }
+
+    #[tokio::test]
+    async fn never_ready_writer_lease_revocation_wakes_without_io_wakeup() {
+        never_ready_case(false).await;
+    }
+
+    struct BackpressuredWriter {
+        first: bool,
+        fail_after_byte: bool,
+        on_pending: Box<dyn FnOnce() + Send>,
+        bytes: Arc<std::sync::Mutex<Vec<u8>>>,
+        written: Arc<tokio::sync::Notify>,
+    }
+
+    impl tokio::io::AsyncWrite for BackpressuredWriter {
+        fn poll_write(
+            mut self: std::pin::Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+            buf: &[u8],
+        ) -> std::task::Poll<std::io::Result<usize>> {
+            if self.first {
+                self.first = false;
+                (std::mem::replace(&mut self.on_pending, Box::new(|| {})))();
+                cx.waker().wake_by_ref();
+                return std::task::Poll::Pending;
+            }
+            let mut bytes = self.bytes.lock().unwrap();
+            if self.fail_after_byte && !bytes.is_empty() {
+                return std::task::Poll::Ready(Err(std::io::Error::other("test write failure")));
+            }
+            let n = if self.fail_after_byte { 1 } else { buf.len() };
+            bytes.extend_from_slice(&buf[..n]);
+            self.written.notify_one();
+            std::task::Poll::Ready(Ok(n))
+        }
+
+        fn poll_flush(
+            self: std::pin::Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(
+            self: std::pin::Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+    }
+
+    async fn backpressure_case(
+        change: &'static str,
+        fail_after_byte: bool,
+    ) -> (RpcOutcome, Vec<u8>) {
+        let (shared, _) = test_shared();
+        let (main_tx, main_rx) = mpsc::channel(4);
+        let (_disc_tx, disc_rx) = mpsc::channel(4);
+        let (lease_tx, lease_rx) = watch::channel(true);
+        let lease_control = lease_tx.clone();
+        let paused = Arc::new(AtomicBool::new(false));
+        let check_paused = paused.clone();
+        let interaction_recheck = Arc::new(move || {
+            check_paused
+                .load(Ordering::SeqCst)
+                .then(|| "queue_paused".to_string())
+        });
+        let bytes = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let written = Arc::new(tokio::sync::Notify::new());
+        let writer = BackpressuredWriter {
+            first: true,
+            fail_after_byte,
+            on_pending: Box::new(move || match change {
+                "pause" => paused.store(true, Ordering::SeqCst),
+                "lease" => {
+                    lease_control.send_replace(false);
+                }
+                _ => {}
+            }),
+            bytes: bytes.clone(),
+            written: written.clone(),
+        };
+        let (tx, rx) = oneshot::channel();
+        shared.pending.lock().await.insert(
+            "original-envelope".into(),
+            PendingRpc {
+                method: "test".into(),
+                tx,
+            },
+        );
+        let frame = b"original-frame".to_vec();
+        assert!(shared.budget.try_reserve(frame.len()));
+        main_tx
+            .send(FrameCmd {
+                envelope_id: "original-envelope".into(),
+                frame,
+                validity: Some(lease_rx),
+                action_id: None,
+                compat_licensed: false,
+                interaction_recheck: Some(interaction_recheck),
+                async_write_recheck: None,
+                first_write_deadline: None,
+                frame_deadline: None,
+                admission: None,
+                auto_relay_first_poll: None,
+                relay_write_boundary: None,
+                write_sealed: false,
+            })
+            .await
+            .unwrap();
+        let task = tokio::spawn(writer_task(writer, shared.clone(), main_rx, disc_rx));
+        if change == "none" && !fail_after_byte {
+            tokio::time::timeout(std::time::Duration::from_secs(2), written.notified())
+                .await
+                .expect("writer 未恢复");
+            handle_response(
+                &shared,
+                "original-envelope".into(),
+                json!({"resultType":"success"}),
+            )
+            .await;
+        } else if !fail_after_byte {
+            // 若缺陷让帧写出，关闭 writer 以取得明确结果而非无限等待回执。
+            tokio::time::timeout(std::time::Duration::from_secs(2), async {
+                tokio::select! {
+                    _ = written.notified() => { main_tx.send(FrameCmd::shutdown()).await.unwrap(); }
+                    _ = async { while shared.pending.lock().await.contains_key("original-envelope") { tokio::task::yield_now().await; } } => {}
+                }
+            }).await.expect("writer 未完成");
+        }
+        let outcome = tokio::time::timeout(std::time::Duration::from_secs(2), rx)
+            .await
+            .expect("writer 未完成")
+            .unwrap();
+        if !task.is_finished() {
+            let _ = main_tx.send(FrameCmd::shutdown()).await;
+        }
+        tokio::time::timeout(std::time::Duration::from_secs(2), task)
+            .await
+            .unwrap()
+            .unwrap();
+        let captured = bytes.lock().unwrap().clone();
+        (outcome, captured)
+    }
+
+    #[tokio::test]
+    async fn backpressure_then_pause_sends_no_bytes() {
+        let (outcome, bytes) = backpressure_case("pause", false).await;
+        assert!(bytes.is_empty(), "暂停提交后仍写出 {bytes:?}");
+        assert_eq!(outcome.delivery, Delivery::NotSent);
+        assert_eq!(outcome.envelope_id, "original-envelope");
+    }
+
+    #[tokio::test]
+    async fn backpressure_then_lease_revocation_sends_no_bytes() {
+        let (outcome, bytes) = backpressure_case("lease", false).await;
+        assert!(bytes.is_empty(), "旧租约撤销后仍写出 {bytes:?}");
+        assert_eq!(outcome.delivery, Delivery::NotSent);
+        assert_eq!(outcome.envelope_id, "original-envelope");
+    }
+
+    #[tokio::test]
+    async fn backpressure_without_pause_writes_original_frame() {
+        let (outcome, bytes) = backpressure_case("none", false).await;
+        assert_eq!(bytes, b"original-frame");
+        assert_eq!(outcome.delivery, Delivery::Accepted);
+        assert_eq!(outcome.envelope_id, "original-envelope");
+    }
+
+    #[tokio::test]
+    async fn backpressure_failure_after_first_byte_is_unknown() {
+        let (outcome, bytes) = backpressure_case("none", true).await;
+        assert_eq!(bytes, b"o");
+        assert_eq!(outcome.delivery, Delivery::UnknownDelivery);
+        assert_eq!(outcome.envelope_id, "original-envelope");
+    }
+
+    /// C03 首字节竞争回归（writer 层）：首字节已经真实写出后，即使暂停复核
+    /// 随后生效，本次尝试也已越过保守投递边界——必须仍按 `UnknownDelivery`
+    /// 收尾，**不得**改判为零写 `NotSent`/回队。防的是「在部分写之后重跑资格
+    /// 复核并返回 NotSent」这类错误修复：仅未写出任何字节时才允许零写。
+    struct OneByteThenErrorWriter {
+        wrote_first: bool,
+        bytes: Arc<std::sync::Mutex<Vec<u8>>>,
+        first_byte: Arc<tokio::sync::Notify>,
+        rest_entered: Arc<tokio::sync::Notify>,
+        rest_waker: Arc<std::sync::Mutex<Option<std::task::Waker>>>,
+        released: Arc<AtomicBool>,
+    }
+
+    impl tokio::io::AsyncWrite for OneByteThenErrorWriter {
+        fn poll_write(
+            mut self: std::pin::Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+            buf: &[u8],
+        ) -> std::task::Poll<std::io::Result<usize>> {
+            if !self.wrote_first {
+                let n = buf.len().min(1);
+                assert!(n > 0, "测试帧不得为空");
+                self.bytes.lock().unwrap().extend_from_slice(&buf[..n]);
+                self.wrote_first = true;
+                self.first_byte.notify_one();
+                return std::task::Poll::Ready(Ok(n));
+            }
+            if !self.released.load(Ordering::SeqCst) {
+                *self.rest_waker.lock().unwrap() = Some(cx.waker().clone());
+                self.rest_entered.notify_one();
+                return std::task::Poll::Pending;
+            }
+            std::task::Poll::Ready(Err(std::io::Error::other(
+                "test write failure after first byte",
+            )))
+        }
+
+        fn poll_flush(
+            self: std::pin::Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(
+            self: std::pin::Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+    }
+
+    #[tokio::test]
+    async fn pause_after_first_byte_stays_unknown_not_zero_write() {
+        let (shared, _) = test_shared();
+        let (main_tx, main_rx) = mpsc::channel(4);
+        let (_disc_tx, disc_rx) = mpsc::channel(4);
+        let paused = Arc::new(AtomicBool::new(false));
+        let check_paused = paused.clone();
+        let interaction_recheck = Arc::new(move || {
+            check_paused
+                .load(Ordering::SeqCst)
+                .then(|| "queue_paused".to_string())
+        });
+        let bytes = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let first_byte = Arc::new(tokio::sync::Notify::new());
+        let rest_entered = Arc::new(tokio::sync::Notify::new());
+        let rest_waker = Arc::new(std::sync::Mutex::new(None));
+        let released = Arc::new(AtomicBool::new(false));
+        let (tx, rx) = oneshot::channel();
+        shared.pending.lock().await.insert(
+            "one-byte".into(),
+            PendingRpc {
+                method: "test".into(),
+                tx,
+            },
+        );
+        let frame = b"one-byte-frame".to_vec();
+        assert!(shared.budget.try_reserve(frame.len()));
+        main_tx
+            .send(FrameCmd {
+                envelope_id: "one-byte".into(),
+                frame,
+                validity: None,
+                action_id: None,
+                compat_licensed: false,
+                interaction_recheck: Some(interaction_recheck),
+                async_write_recheck: None,
+                first_write_deadline: None,
+                frame_deadline: None,
+                admission: None,
+                auto_relay_first_poll: None,
+                relay_write_boundary: None,
+                write_sealed: false,
+            })
+            .await
+            .unwrap();
+        let writer = OneByteThenErrorWriter {
+            wrote_first: false,
+            bytes: bytes.clone(),
+            first_byte: first_byte.clone(),
+            rest_entered: rest_entered.clone(),
+            rest_waker: rest_waker.clone(),
+            released: released.clone(),
+        };
+        let task = tokio::spawn(writer_task(writer, shared.clone(), main_rx, disc_rx));
+        tokio::time::timeout(Duration::from_secs(2), first_byte.notified())
+            .await
+            .expect("首字节必须已写出");
+        tokio::time::timeout(Duration::from_secs(2), rest_entered.notified())
+            .await
+            .expect("余段写入必须停在首字节之后");
+        assert_eq!(bytes.lock().unwrap().as_slice(), b"o");
+
+        // 首字节已越过保守边界：此刻暂停生效也不能把结果改判为零写。
+        paused.store(true, Ordering::SeqCst);
+        released.store(true, Ordering::SeqCst);
+        if let Some(waker) = rest_waker.lock().unwrap().take() {
+            waker.wake();
+        }
+        let outcome = tokio::time::timeout(Duration::from_secs(2), rx)
+            .await
+            .expect("writer 必须完成")
+            .unwrap();
+        assert_eq!(outcome.delivery, Delivery::UnknownDelivery);
+        assert_eq!(outcome.reason_code.as_deref(), Some("write_failed"));
+        assert_eq!(outcome.envelope_id, "one-byte");
+        assert_eq!(
+            bytes.lock().unwrap().as_slice(),
+            b"o",
+            "首字节已写出后不得改判为零写"
+        );
+        tokio::time::timeout(Duration::from_secs(2), task)
+            .await
+            .unwrap()
+            .unwrap();
     }
 
     /// 缺陷3回归：broadcast 入队失败（Closed）必须退回预留字节——原实现直接

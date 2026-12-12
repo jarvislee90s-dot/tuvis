@@ -127,7 +127,7 @@ function dualWindowSessions(): SessionsResponse {
   // 除 opaque windowIdentity、FILETIME 代际与展示标题外，其余身份字段刻意为同形：本用例要证明
   // 前端按 windowIdentity 区分两窗，而不是靠 pid/title 等其它字段偶然命中。
   const sessions = [windowSession(WINDOW_A, 101, TITLE_A), windowSession(WINDOW_B, 101, TITLE_B)];
-  return { sessions, totalCount: sessions.length, waitingCount: 0 };
+  return { hostId: "fixture-host", sessions, totalCount: sessions.length, waitingCount: 0 };
 }
 
 /** 原生只读投影载荷：正文、工具结果、审批、题卡、题组结果全部按窗口身份分化。 */
@@ -278,7 +278,7 @@ function singleWindowSessions(
   title: string
 ): SessionsResponse {
   const sessions = [windowSession(windowIdentity, pid, title)];
-  return { sessions, totalCount: sessions.length, waitingCount: 0 };
+  return { hostId: "fixture-host", sessions, totalCount: sessions.length, waitingCount: 0 };
 }
 
 /**
@@ -310,7 +310,7 @@ function staleScanSessions(): SessionsResponse {
       flapFromSubagentActivity: false,
     },
   ];
-  return { sessions, totalCount: sessions.length, waitingCount: 0 };
+  return { hostId: "fixture-host", sessions, totalCount: sessions.length, waitingCount: 0 };
 }
 
 function urlParam(raw: string, name: string): string | null {
@@ -361,8 +361,9 @@ function installShellFetch(
     vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = String(input);
       if (url.includes("/session-messages"))
-        return Response.json({ messages: [], truncated: false });
-      if (url.includes("/session-files")) return Response.json({ files: [], truncated: false });
+        return Response.json({ hostId: "fixture-host", messages: [], truncated: false });
+      if (url.includes("/session-files"))
+        return Response.json({ hostId: "fixture-host", files: [], truncated: false });
       if (url.includes("/session-subagents")) return Response.json({ subagents: [] });
       if (url.includes("/session-send-info"))
         return Response.json({
@@ -400,7 +401,13 @@ function installShellFetch(
         });
       if (url.includes("/host"))
         return Response.json({
-          host: { name: "fixture-host", platform, version: "0", bootId: "b" },
+          host: {
+            hostId: "fixture-host",
+            name: "fixture-host",
+            platform,
+            version: "0",
+            bootId: "b",
+          },
           enabledTools: ["opencode"],
           installedTools: ["opencode"],
         });
@@ -646,19 +653,34 @@ describe("同 OpenCode id 双窗的前端身份隔离", () => {
       windowIdentity: undefined,
       windowCreationKey: "10000000000000001",
     };
-    let currentSessions: SessionsResponse = { sessions: [bare], totalCount: 1, waitingCount: 0 };
+    let currentSessions: SessionsResponse = {
+      hostId: "fixture-host",
+      sessions: [bare],
+      totalCount: 1,
+      waitingCount: 0,
+    };
     installShellFetch("windows", () => currentSessions);
     installScriptedSse(currentSessions);
     render(<App />);
     await openWindow("旧代际裸卡");
 
     const updated = { ...bare, title: "旧代际更新" };
-    currentSessions = { sessions: [updated], totalCount: 1, waitingCount: 0 };
+    currentSessions = {
+      hostId: "fixture-host",
+      sessions: [updated],
+      totalCount: 1,
+      waitingCount: 0,
+    };
     act(() => boardEvents().emit("snapshot", currentSessions));
     await waitFor(() => expect(detailHeader()).toHaveTextContent("旧代际更新"));
 
     const replacement = { ...bare, title: "新代际裸卡", windowCreationKey: "10000000000000002" };
-    currentSessions = { sessions: [replacement], totalCount: 1, waitingCount: 0 };
+    currentSessions = {
+      hostId: "fixture-host",
+      sessions: [replacement],
+      totalCount: 1,
+      waitingCount: 0,
+    };
     const fetchMock = vi.mocked(fetch);
     fetchMock.mockClear();
     act(() => boardEvents().emit("snapshot", currentSessions));
@@ -684,13 +706,19 @@ describe("同 OpenCode id 双窗的前端身份隔离", () => {
       windowIdentity: undefined,
       windowCreation: undefined,
     };
-    let currentSessions: SessionsResponse = { sessions: [bare], totalCount: 1, waitingCount: 0 };
+    let currentSessions: SessionsResponse = {
+      hostId: "fixture-host",
+      sessions: [bare],
+      totalCount: 1,
+      waitingCount: 0,
+    };
     installShellFetch("windows", () => currentSessions);
     installScriptedSse(currentSessions);
     render(<App />);
     await openWindow("旧版裸卡");
 
     currentSessions = {
+      hostId: "fixture-host",
       sessions: [{ ...bare, title: "旧版裸卡更新" }],
       totalCount: 1,
       waitingCount: 0,
@@ -732,6 +760,7 @@ describe("同 OpenCode id 双窗的前端身份隔离", () => {
     const reused = windowSession(replacementIdentity, 101, "PID 复用新窗");
     reused.windowCreation = 999_999_999;
     currentSessions = {
+      hostId: "fixture-host",
       sessions: [reused],
       totalCount: 1,
       waitingCount: 0,
