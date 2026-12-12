@@ -1356,6 +1356,8 @@ describe("R08 cancel 语义", () => {
     );
     fireEvent.click(screen.getByTestId("codex-pending-reject"));
     await waitFor(() => expect(respondBodies().length).toBe(1));
+    await screen.findByText(i18n.t("mobile.codex.pending.notSent"));
+    expect(screen.getByTestId("codex-pending-cancel-turn")).toBeEnabled();
     fireEvent.click(screen.getByTestId("codex-pending-cancel-turn"));
     await waitFor(() => expect(respondBodies().length).toBe(2));
     const words = respondBodies().map((body) => body.action);
