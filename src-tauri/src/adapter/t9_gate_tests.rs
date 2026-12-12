@@ -943,7 +943,7 @@ fn conflict_marker_write_failure_blocks_outside_db_guard_and_keeps_evidence() {
 // ==================== T9 round 7 生产编排回归 ====================
 
 /// **完整生产扫描单文件消费**：同一 spool 快照 → 事务提交 → 删除唯一文件 →
-/// 目录清空；下一轮不再产生副本、不再阻写。
+/// 本会话文件清空；下一轮不再产生副本、不再阻写。
 #[test]
 fn production_scan_consumes_single_spool_then_next_round_is_not_blocked() {
     let temp = fresh_env();
@@ -954,12 +954,18 @@ fn production_scan_consumes_single_spool_then_next_round_is_not_blocked() {
     let group_count = crate::monitor::hooks::read_clear_spool_groups(temp.path()).len();
     assert_eq!(group_count, 1, "前置：目录中恰好一个 spool 文件");
 
+    // 重试注册表由并行用例共享，其他会话的待重试事件也可能写入此目录。
+    let no_session_files = || {
+        crate::monitor::hooks::read_clear_spool_groups(temp.path())
+            .iter()
+            .all(|group| group.session_id != sid)
+    };
     // 第 1 轮：完整生产编排（无 Mark、无原生事件，仅 spool）
     let first = apply_scan_question_events_with_conn(&conn, temp.path(), &[], &[]);
     assert!(first.ok);
     assert!(
-        crate::monitor::hooks::read_clear_spool_groups(temp.path()).is_empty(),
-        "提交成功后目录必须清空（不得留副本）"
+        no_session_files(),
+        "提交成功后本会话文件必须清空（不得留副本）"
     );
     assert!(
         !crate::monitor::hooks::has_pending_clear_for(temp.path(), sid),
@@ -969,10 +975,7 @@ fn production_scan_consumes_single_spool_then_next_round_is_not_blocked() {
     // 第 2 轮：无新事件 → 不得再产生 spool 副本，闸门保持非阻写
     let second = apply_scan_question_events_with_conn(&conn, temp.path(), &[], &[]);
     assert!(second.ok);
-    assert!(
-        crate::monitor::hooks::read_clear_spool_groups(temp.path()).is_empty(),
-        "无新事件不得复制 spool"
-    );
+    assert!(no_session_files(), "无新事件不得复制 spool");
     assert!(!crate::monitor::hooks::has_pending_clear_for(
         temp.path(),
         sid
