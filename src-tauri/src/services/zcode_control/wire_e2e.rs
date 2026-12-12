@@ -3874,18 +3874,33 @@ mod tests {
         let key = TargetKey {
             session_id: SYNTHETIC_TASK_ID.into(),
         };
-        // 首次写资格提交点冻结 writer（生产恒 None）：领取之后、接纳之前。
-        let gate = Arc::new(WriterGate::new());
-        gate.close();
-        chain.bridge_manager.set_write_qualification_hook(Some({
-            let gate = gate.clone();
-            Arc::new(move || gate.wait_until_released())
-        }));
-        queue.start();
+        // 先完成 B/C 入队，再启动 worker。否则 B 的 writer 持桥锁等放行时，
+        // C 的入队也在等同一会话锁，测试永远走不到失效请求。
         enqueue_b_c(&queue).await;
-        wait_until(|| z03_request_state(&chain.store, "queue-B").as_deref() == Some("dispatching"))
-            .await;
-        wait_until(|| gate.entered() > 0).await;
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let release_rx = std::sync::Mutex::new(Some(release_rx));
+        chain
+            .bridge_manager
+            .set_write_qualification_hook(Some(Arc::new(move || {
+                // 不在桥锁内无限阻塞。测试提前退出时发送端析构同样能唤醒 writer。
+                let rx = release_rx
+                    .lock()
+                    .unwrap()
+                    .take()
+                    .expect("首次接纳钩子只调用一次");
+                if entered_tx.send(()).is_ok() {
+                    let _ = rx.recv_timeout(Duration::from_secs(10));
+                }
+            })));
+        queue.start();
+        entered_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("writer 未进入首次接纳点");
+        assert_eq!(
+            z03_request_state(&chain.store, "queue-B").as_deref(),
+            Some("dispatching")
+        );
         assert_eq!(
             c2_action_frames(&chain.ws, SEND_TEXT_TYPE),
             0,
@@ -3894,7 +3909,7 @@ mod tests {
 
         // 窗口内失效请求先行（真实 invalidate 的第一步：原子代次 +1）。
         chain.bridge_manager.request_invalidation_for_test();
-        gate.release();
+        release_tx.send(()).expect("writer 不得在失效前超时离开");
 
         // 确证零写：原行回 queued、正文保留、暂停如实、宿主零帧。
         wait_until(|| z03_request_state(&chain.store, "queue-B").as_deref() == Some("queued"))
