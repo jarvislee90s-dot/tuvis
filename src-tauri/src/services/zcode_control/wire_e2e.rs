@@ -9746,8 +9746,24 @@ mod tests {
         } else {
             ws.inject_data(serde_json::json!({"c01_controller":case}));
         }
-        wait_until(|| pending.load(Ordering::SeqCst) > 0).await;
+        // removed/duplicate 向两个 controller 订阅各广播一帧。写闸会阻塞同一个
+        // socket actor；只等首帧就关闸时，第二帧可能尚未收取，另一份视图仍保留旧行。
+        // 应用泵已暂停，先等两帧均进入待应用队列，才允许 writer 进入最终复核。
+        let expected_pending = if matches!(case, "removed" | "duplicate") {
+            2
+        } else {
+            1
+        };
+        wait_until(|| pending.load(Ordering::SeqCst) >= expected_pending).await;
         gate.close();
+        // 即使等待失败或断言提前退出，也不能让连接线程永久阻塞。
+        struct ReleaseWriter(Arc<WriterGate>);
+        impl Drop for ReleaseWriter {
+            fn drop(&mut self) {
+                self.0.release();
+            }
+        }
+        let release_writer = ReleaseWriter(gate.clone());
         let entered = gate.entered();
         let call = {
             let bridge = bridge.clone();
@@ -9791,7 +9807,7 @@ mod tests {
         if case.starts_with("split-") {
             assert_eq!(rows_after, rows_before, "首片必须已应用且尚未重组索引");
         }
-        gate.release();
+        drop(release_writer);
         let (submitted, result) = tokio::time::timeout(Duration::from_secs(5), call)
             .await
             .unwrap()

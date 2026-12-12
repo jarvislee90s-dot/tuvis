@@ -2081,6 +2081,8 @@ impl Drop for CloseGuard {
 #[cfg(test)]
 #[derive(Default)]
 struct KickedIntentProbe {
+    /// blocking 任务已取得放行端；notify_one 在测试开始等待前也会保留通知。
+    entered: Notify,
     /// 非空时：延迟写先等这里放行（测试取走后由 `recv` 挂住）。
     release: Mutex<Option<std::sync::mpsc::Receiver<()>>>,
     /// 非空时：延迟写落库/跳过之后向这里回报完成。
@@ -2092,7 +2094,10 @@ impl KickedIntentProbe {
     fn wait(&self) {
         let release = self.release.lock().unwrap().take();
         if let Some(release) = release {
-            let _ = release.recv();
+            self.entered.notify_one();
+            release
+                .recv_timeout(std::time::Duration::from_secs(10))
+                .expect("测试必须在用户意图写入后显式放行 KICKED 任务");
         }
     }
 
@@ -3652,12 +3657,6 @@ impl ZcodeHub {
     #[cfg(test)]
     fn config_waiting_before_reset(&self) -> bool {
         self.config_pre_reset_gate.lock().unwrap().is_none()
-    }
-
-    /// 测试观察口：KICKED 延迟写是否已到闸前（取走放行端 = 已进入 blocking 任务）。
-    #[cfg(test)]
-    fn kicked_write_at_gate(&self) -> bool {
-        self.kicked_intent_probe.release.lock().unwrap().is_none()
     }
 
     pub(crate) fn auto_connect_paused(&self) -> bool {
@@ -11344,9 +11343,14 @@ mod tests {
             .send(RelayEvent::State(relay_view(ConnectionState::Conflict, 7)))
             .await
             .unwrap();
-        wait_until(|| hub.connection().state == ConnectionState::Conflict).await;
-        // 等延迟写真正到闸前（此后它的落库顺序完全由测试决定）。
-        wait_until(|| hub.kicked_write_at_gate()).await;
+        // 等真正的 blocking 任务到闸，不能用异步线程让步次数推断 OS 调度进度。
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            hub.kicked_intent_probe.entered.notified(),
+        )
+        .await
+        .expect("KICKED 延迟写任务必须到达落库闸");
+        assert_eq!(hub.connection().state, ConnectionState::Conflict);
         let captured = hub.auto_intent_generation();
         assert!(captured > 0, "KICKED 事件到达必须预占意图代际");
 

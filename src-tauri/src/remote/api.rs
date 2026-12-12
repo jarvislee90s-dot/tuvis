@@ -19481,6 +19481,9 @@ pub async fn session_mode_switch(
                                 readback_for_inject,
                             )
                         },
+                        #[cfg(test)]
+                        |delay| injector.settle_mode_readback_for_test(delay),
+                        #[cfg(not(test))]
                         std::thread::sleep,
                     );
                     let observed = outcome.observed;

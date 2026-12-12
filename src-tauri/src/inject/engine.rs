@@ -1152,6 +1152,12 @@ pub trait Injector: Send + Sync {
     fn requires_bound_target(&self) -> bool {
         false
     }
+    /// 测试时允许脚本屏按读取次数推进，真实等待和绝对截止仍由生产轮询内核管理。
+    #[cfg(test)]
+    fn settle_mode_readback_for_test(&self, delay: std::time::Duration) {
+        std::thread::sleep(delay);
+    }
+
     /// **测试面缝**（B2.3 复审）：注入器已写入该 pid 的正文序（尝试序）。
     /// queue 测试的 `message_source` 假体用它模拟「会话文件随注入增长」——
     /// 使基线确认链在内存夹具里可驱动；生产实现不覆写（恒空，零行为）。

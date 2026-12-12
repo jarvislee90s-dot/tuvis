@@ -8053,6 +8053,11 @@ mod tests {
         fn name(&self) -> &'static str {
             "fake"
         }
+        // 脚本屏按读次推进。不要让系统调度延迟把「读到不同档」变成「超时未读到」。
+        fn settle_mode_readback_for_test(&self, _delay: std::time::Duration) {
+            std::thread::yield_now();
+        }
+
         fn supports_draft_injection(&self) -> bool {
             // 测试假体模拟具备无回车草稿通道的平台（Windows ConPTY 语义），
             // 使批量自由文本状态机在门禁内可驱动。
@@ -8109,6 +8114,29 @@ mod tests {
                 None => Ok(()),
             }
         }
+        // 仅测试注入器提供可复核的锁内输入屏，真实宿主仍需实现同锁读验写。
+        #[cfg(not(target_os = "macos"))]
+        fn locate_and_send_key_verified_read_release(
+            &self,
+            pid: u32,
+            key: &str,
+            spec: &crate::inject::families::FamilySpec,
+            deadline: Option<std::time::Instant>,
+            verify: &dyn Fn(&[String]) -> Result<(), String>,
+            pre_write: &dyn Fn() -> Result<(), String>,
+        ) -> Result<Option<u32>, String> {
+            if deadline.is_some_and(|d| std::time::Instant::now() >= d) {
+                return Err("INJECT_DEADLINE_EXPIRED".into());
+            }
+            verify(&screen_lines(&[
+                "────────────────────────",
+                ">",
+                "  ⏸ manual mode on · ? for shortcuts",
+            ]))?;
+            pre_write()?;
+            self.locate_and_send_key_spec_release(pid, key, spec)
+        }
+
         fn locate_and_send_key_spec_release(
             &self,
             pid: u32,
@@ -13270,6 +13298,12 @@ mod tests {
             ))
             .await
             .unwrap();
+        if !cfg!(any(target_os = "macos", windows)) {
+            assert_eq!(r.status(), 403);
+            assert!(body_string(r).await.contains("not_injectable"));
+            assert!(inj.recorded().is_empty());
+            return;
+        }
         assert_eq!(r.status(), 200);
         let body = body_string(r).await;
         let v: serde_json::Value = serde_json::from_str(&body).unwrap();
@@ -18163,16 +18197,30 @@ mod tests {
             .iter()
             .map(|s| s.replace("[ ] Banana", "[✓] Banana"))
             .collect::<Vec<_>>();
-        let (state, fake, _) = stage_rig(vec![checked, unchecked, banana, banana_checked], false);
-        mark_question(&state, "claude", "sess_w", Q_MULTI_PAYLOAD);
+        let (state, fake, _) = single_tool_scripted_state(
+            crate::session::AgentType::Claude,
+            "claude-batch-remove-extra",
+            33,
+            vec![checked, unchecked, banana, banana_checked],
+        );
+        mark_question(
+            &state,
+            "claude",
+            "claude-batch-remove-extra",
+            Q_MULTI_PAYLOAD,
+        );
         let (instance, _) = state
             .store
             .with(|c| {
-                crate::database::dao::question_wait::instance_payload_of(c, "claude", "sess_w")
+                crate::database::dao::question_wait::instance_payload_of(
+                    c,
+                    "claude",
+                    "claude-batch-remove-extra",
+                )
             })
             .unwrap();
         let questions = crate::inject::question::parse_questions(Q_MULTI_PAYLOAD).unwrap();
-        let request: crate::inject::question::BatchSubmitRequest = serde_json::from_value(serde_json::json!({"sessionId":"sess_w", "questionId":"test", "questionnaireAnchor":"test", "answers":[{"questionIndex":0,"selectedIndices":[1]}]})).unwrap();
+        let request: crate::inject::question::BatchSubmitRequest = serde_json::from_value(serde_json::json!({"sessionId":"claude-batch-remove-extra", "questionId":"test", "questionnaireAnchor":"test", "answers":[{"questionIndex":0,"selectedIndices":[1]}]})).unwrap();
         let result = crate::inject::question::execute_batch_submit(
             &state,
             "claude",
@@ -19339,14 +19387,24 @@ mod tests {
     #[tokio::test]
     async fn session_question_batch_scripted_toggle_stops_without_replay() {
         let page = screen_fixtures::multi_option_focus();
-        let (state, fake, _) = stage_rig(vec![page.clone(), page], false);
-        mark_question(&state, "claude", "sess_v", Q_MULTI_PAYLOAD);
+        let (state, fake, _) = single_tool_scripted_state(
+            crate::session::AgentType::Claude,
+            "claude-batch-toggle-stop",
+            32,
+            vec![page.clone(), page],
+        );
+        mark_question(
+            &state,
+            "claude",
+            "claude-batch-toggle-stop",
+            Q_MULTI_PAYLOAD,
+        );
         let app = router(state);
         let get = app
             .clone()
             .oneshot(req(
                 "GET",
-                "/m/api/v1/session-question?session_id=sess_v",
+                "/m/api/v1/session-question?session_id=claude-batch-toggle-stop",
                 Some("mam_device=mm"),
                 None,
             ))
@@ -19355,7 +19413,7 @@ mod tests {
         let value: serde_json::Value = serde_json::from_str(&body_string(get).await).unwrap();
         assert_eq!(value["screenProbeAvailable"], true);
         let anchor = value["questionnaireAnchor"].as_str().unwrap();
-        let body = serde_json::json!({"sessionId":"sess_v", "questionId":anchor, "questionnaireAnchor":anchor,
+        let body = serde_json::json!({"sessionId":"claude-batch-toggle-stop", "questionId":anchor, "questionnaireAnchor":anchor,
             "answers":[{"questionIndex":0,"selectedIndices":[0]}]}).to_string();
         let response = app
             .oneshot(req(
@@ -19397,14 +19455,31 @@ mod tests {
             .iter()
             .map(|s| s.replace("Other:", "Other: custom answer"))
             .collect::<Vec<_>>();
-        let (state, fake, _) = stage_rig(vec![initial, editor, written], false);
-        mark_question(&state, "kimi", "sess_au", payload);
+        let (mut state, fake, _) = single_tool_scripted_state(
+            crate::session::AgentType::Kimi,
+            "kimi-batch-free-text",
+            56,
+            vec![initial, editor, written],
+        );
+        mark_question(&state, "kimi", "kimi-batch-free-text", payload);
+        let (instance, _) = state
+            .store
+            .with(|conn| {
+                crate::database::dao::question_wait::instance_payload_of(
+                    conn,
+                    "kimi",
+                    "kimi-batch-free-text",
+                )
+            })
+            .unwrap();
+        let _native =
+            attach_native_question_event(&mut state, "kimi-batch-free-text", payload, &instance);
         let app = router(state);
         let get = app
             .clone()
             .oneshot(req(
                 "GET",
-                "/m/api/v1/session-question?session_id=sess_au",
+                "/m/api/v1/session-question?session_id=kimi-batch-free-text",
                 Some("mam_device=mm"),
                 None,
             ))
@@ -19412,7 +19487,7 @@ mod tests {
             .unwrap();
         let value: serde_json::Value = serde_json::from_str(&body_string(get).await).unwrap();
         let anchor = value["questionnaireAnchor"].as_str().unwrap();
-        let body = serde_json::json!({"sessionId":"sess_au", "questionId":anchor, "questionnaireAnchor":anchor,
+        let body = serde_json::json!({"sessionId":"kimi-batch-free-text", "questionId":anchor, "questionnaireAnchor":anchor,
             "answers":[{"questionIndex":0,"freeText":"custom answer"},{"questionIndex":1,"selectedIndex":0}]}).to_string();
         let response = app
             .oneshot(req(
@@ -19820,6 +19895,44 @@ mod tests {
             pre_write()?;
             self.locate_and_inject_spec(pid, text, spec)
         }
+        // 脚本只在写入成功后推进。非 macOS 的批量路径必须重新读当前帧，
+        // 通过真实阶段机校验和写前闸，再由假注入器记账，不调用平台控制台。
+        #[cfg(not(target_os = "macos"))]
+        fn locate_and_send_key_verified_read(
+            &self,
+            pid: u32,
+            key: &str,
+            spec: &crate::inject::families::FamilySpec,
+            deadline: Option<std::time::Instant>,
+            verify: &dyn Fn(&[String]) -> Result<(), String>,
+            pre_write: &dyn Fn() -> Result<(), String>,
+        ) -> Result<(), String> {
+            let frame = self
+                .script
+                .current()
+                .ok_or("INJECT_SCREEN_ABORT: screen_unavailable")?;
+            verify(&frame)?;
+            self.locate_and_send_key_spec_deadline_checked(pid, key, spec, deadline, pre_write)
+        }
+
+        #[cfg(not(target_os = "macos"))]
+        fn locate_and_inject_text_draft_verified_read(
+            &self,
+            pid: u32,
+            text: &str,
+            spec: &crate::inject::families::FamilySpec,
+            deadline: Option<std::time::Instant>,
+            verify: &dyn Fn(&[String]) -> Result<(), String>,
+            pre_write: &dyn Fn() -> Result<(), String>,
+        ) -> Result<(), String> {
+            let frame = self
+                .script
+                .current()
+                .ok_or("INJECT_SCREEN_ABORT: screen_unavailable")?;
+            verify(&frame)?;
+            self.locate_and_inject_draft_spec_deadline_checked(pid, text, spec, deadline, pre_write)
+        }
+
         fn locate_and_send_key_spec_deadline_checked(
             &self,
             pid: u32,
@@ -20770,13 +20883,25 @@ mod tests {
     #[cfg(not(target_os = "macos"))] // Windows 无回车文本通道；macOS 见下方拒绝用例
     #[tokio::test]
     async fn question_free_text_still_refused_on_kimi_multi_select() {
-        let (state, inner, _s) = single_tool_scripted_state(
+        let (mut state, inner, _s) = single_tool_scripted_state(
             crate::session::AgentType::Kimi,
             "sess_t5mftk",
             95u32,
             vec![screen_fixtures::free_row()],
         );
         mark_question(&state, "kimi", "sess_t5mftk", Q_MULTI_PAYLOAD);
+        let (instance, _) = state
+            .store
+            .with(|conn| {
+                crate::database::dao::question_wait::instance_payload_of(
+                    conn,
+                    "kimi",
+                    "sess_t5mftk",
+                )
+            })
+            .unwrap();
+        let _native =
+            attach_native_question_event(&mut state, "sess_t5mftk", Q_MULTI_PAYLOAD, &instance);
         let app = router(state.clone());
         let r = app
             .oneshot(req(
@@ -28795,38 +28920,16 @@ mod tests {
             ))
             .await
             .unwrap();
-        #[cfg(target_os = "macos")]
-        {
-            // macOS 必须先读到安全输入区才允许投递；探针不可用 = 拒绝盲发。
-            assert_eq!(r.status(), 409, "无安全输入屏 → 零投递");
-            let body = body_string(r).await;
-            assert!(body.contains("screen_unavailable"), "{body}");
-            assert!(
-                fake.recorded().is_empty() && fake.recorded_keys().is_empty(),
-                "不得盲发：{body}"
-            );
-        }
-        #[cfg(not(target_os = "macos"))]
-        {
-            assert_eq!(r.status(), 200, "无对话框 → 照常投递");
-            let body = body_string(r).await;
-            assert!(body.contains("\"status\":\"key_sent\""), "{body}");
-            // 丁T3：如实标注「本次是否真的检测过」——None ≠ 在场，回执不得暗示已检查
-            assert!(
-                body.contains("\"dialogChecked\":false"),
-                "探针不可用时须如实标注未检测：{body}"
-            );
-            assert_eq!(
-                fake.recorded_keys(),
-                vec![(72u32, "shift+tab".to_string())],
-                "shift+tab 键照常投递"
-            );
-            let audits = state
-                .store
-                .with(|c| crate::database::dao::write_audit::recent_conn(c, 10));
-            assert_eq!(audits[0].action, "mode", "正常路径审计不变");
-            assert_eq!(audits[0].result, "ok");
-        }
+        assert_eq!(r.status(), 409, "无输入区证据必须拒绝");
+        let body = body_string(r).await;
+        assert!(
+            body.contains("screen_unavailable") || body.contains("input_not_proven"),
+            "{body}"
+        );
+        assert!(
+            fake.recorded().is_empty() && fake.recorded_keys().is_empty(),
+            "不得盲发：{body}"
+        );
     }
 
     /// **在场检测成功 → 回执标注 dialogChecked:true**（与上一用例的 false 成对锁：
@@ -28844,7 +28947,7 @@ mod tests {
             Some(vec![
                 "────────────────".into(),
                 ">".into(),
-                "⏸ default mode on · ? for shortcuts".into(),
+                "⏸ manual mode on · ? for shortcuts".into(),
             ])
         });
         let (state, sid) = mode_state_with_screen(
@@ -28863,7 +28966,9 @@ mod tests {
                 "POST",
                 "/m/api/v1/session-mode/switch",
                 Some("mam_device=mm"),
-                Some(&format!(r#"{{"sessionId":"{sid}","target":"plan"}}"#)),
+                Some(&format!(
+                    r#"{{"sessionId":"{sid}","target":"acceptEdits","expectedCurrent":"default"}}"#
+                )),
             ))
             .await
             .unwrap();
@@ -31028,7 +31133,9 @@ mod tests {
                 "POST",
                 "/m/api/v1/session-mode/switch",
                 Some("mam_device=mm"),
-                Some(&format!(r#"{{"sessionId":"{sid}","target":"plan"}}"#)),
+                Some(&format!(
+                    r#"{{"sessionId":"{sid}","target":"acceptEdits","expectedCurrent":"default"}}"#
+                )),
             ))
             .await
             .unwrap();
@@ -31306,6 +31413,11 @@ mod tests {
             .await
             .unwrap();
         let body = body_string(r).await;
+        if !cfg!(any(target_os = "macos", windows)) {
+            assert!(body.contains("RAPI_NO_SCREENREAD"), "{body}");
+            assert!(fake.recorded().is_empty() && fake.recorded_keys().is_empty());
+            return;
+        }
         // 开命令以草稿写出（无内嵌 Enter），判据未到 → 零 Tab、零 Enter。
         assert_eq!(fake.recorded().len(), 1, "开命令只写一次草稿：{body}");
         assert!(
@@ -31841,7 +31953,13 @@ mod tests {
                 Some(fresh),
             ]
         } else {
-            vec![Some(stale.clone()), Some(stale), Some(fresh)]
+            vec![
+                Some(stale.clone()),
+                Some(stale.clone()),
+                Some(stale.clone()),
+                Some(stale),
+                Some(fresh),
+            ]
         });
         let (state, sid) = mode_state_with_screen(
             fake.clone(),
@@ -31859,7 +31977,9 @@ mod tests {
                 "POST",
                 "/m/api/v1/session-mode/switch",
                 Some("mam_device=mm"),
-                Some(&format!(r#"{{"sessionId":"{sid}","target":"plan"}}"#)),
+                Some(&format!(
+                    r#"{{"sessionId":"{sid}","target":"acceptEdits","expectedCurrent":"default"}}"#
+                )),
             ))
             .await
             .unwrap();
@@ -31910,7 +32030,9 @@ mod tests {
                 "POST",
                 "/m/api/v1/session-mode/switch",
                 Some("mam_device=mm"),
-                Some(&format!(r#"{{"sessionId":"{sid}","target":"plan"}}"#)),
+                Some(&format!(
+                    r#"{{"sessionId":"{sid}","target":"acceptEdits","expectedCurrent":"default"}}"#
+                )),
             ))
             .await
             .unwrap();
@@ -31928,7 +32050,12 @@ mod tests {
 
         // ② 投递后的回读窗始终读不到屏 → 「未及确认」：另一句话，且 current 必须是
         // null。macOS 的投递前守卫需要先读到安全输入屏，故先给一拍 stale 再断开。
-        let probe = scripted_screen_probe(vec![Some(stale.clone()), None]);
+        let probe = scripted_screen_probe(vec![
+            Some(stale.clone()),
+            Some(stale.clone()),
+            Some(stale.clone()),
+            None,
+        ]);
         let (state2, sid2) = mode_state_with_screen(
             fake.clone(),
             "sess_d20_unverifiable",
@@ -31944,7 +32071,9 @@ mod tests {
                 "POST",
                 "/m/api/v1/session-mode/switch",
                 Some("mam_device=mm"),
-                Some(&format!(r#"{{"sessionId":"{sid2}","target":"plan"}}"#)),
+                Some(&format!(
+                    r#"{{"sessionId":"{sid2}","target":"acceptEdits","expectedCurrent":"default"}}"#
+                )),
             ))
             .await
             .unwrap();
@@ -31996,7 +32125,7 @@ mod tests {
                 let i = pos.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 // 0 = before 快照（旧档）；1 = 回读首拍（仍是旧档，重绘未及）；
                 // 2 起 = 目标档（命中 → 停止轮询，不再读）
-                if i <= if cfg!(target_os = "macos") { 2 } else { 1 } {
+                if i <= 2 {
                     Some(stale.clone())
                 } else {
                     Some(fresh.clone())
@@ -32017,7 +32146,9 @@ mod tests {
                 "POST",
                 "/m/api/v1/session-mode/switch",
                 Some("mam_device=mm"),
-                Some(&format!(r#"{{"sessionId":"{sid}","target":"plan"}}"#)),
+                Some(&format!(
+                    r#"{{"sessionId":"{sid}","target":"acceptEdits","expectedCurrent":"default"}}"#
+                )),
             ))
             .await
             .unwrap();
@@ -32025,7 +32156,7 @@ mod tests {
         assert_eq!(v["verified"], true, "{v}");
         assert_eq!(
             reads.load(std::sync::atomic::Ordering::SeqCst),
-            if cfg!(target_os = "macos") { 4 } else { 3 },
+            4,
             "before 快照、macOS 对话框守卫及回读两拍（第二拍命中即停）"
         );
     }
@@ -32094,7 +32225,7 @@ mod tests {
             .into_iter()
             .map(|(_, k, _)| k)
             .collect();
-        assert_eq!(keys, vec!["enter".to_string()], "只有命令提交回车①：{v}");
+        assert!(keys.is_empty(), "文本已含回车，不得另发确认键：{v}");
         assert_eq!(
             v["status"].as_str(),
             Some("failed"),
@@ -32159,7 +32290,9 @@ mod tests {
                 "POST",
                 "/m/api/v1/session-mode/switch",
                 Some("mam_device=mm"),
-                Some(&format!(r#"{{"sessionId":"{sid}","target":"plan"}}"#)),
+                Some(&format!(
+                    r#"{{"sessionId":"{sid}","target":"acceptEdits","expectedCurrent":"default"}}"#
+                )),
             ))
             .await
             .unwrap();
@@ -32256,6 +32389,28 @@ mod tests {
             fn locate_and_inject(&self, _pid: u32, _text: &str) -> Result<(), String> {
                 Ok(())
             }
+            #[cfg(not(target_os = "macos"))]
+            fn locate_and_send_key_verified_read_release(
+                &self,
+                pid: u32,
+                key: &str,
+                spec: &crate::inject::families::FamilySpec,
+                _deadline: Option<std::time::Instant>,
+                verify: &dyn Fn(&[String]) -> Result<(), String>,
+                pre_write: &dyn Fn() -> Result<(), String>,
+            ) -> Result<Option<u32>, String> {
+                let frame = self
+                    .screen
+                    .lock()
+                    .unwrap()
+                    .get(&pid)
+                    .cloned()
+                    .ok_or("missing fixture")?;
+                verify(&frame)?;
+                pre_write()?;
+                self.locate_and_send_key_spec_release(pid, key, spec)
+            }
+
             fn locate_and_send_key_inner(&self, pid: u32, key: &str) -> Result<(), String> {
                 if key != "shift+tab" {
                     return Err(format!("unexpected key: {key}"));
@@ -32321,7 +32476,7 @@ mod tests {
                 "/m/api/v1/session-mode/switch",
                 Some("mam_device=mm"),
                 Some(&format!(
-                    r#"{{"sessionId":"{sid}","agentType":"claude","expectedPid":{pid},"target":"plan"}}"#
+                    r#"{{"sessionId":"{sid}","agentType":"claude","expectedPid":{pid},"target":"acceptEdits","expectedCurrent":"default"}}"#
                 )),
             )
         };
@@ -32690,7 +32845,7 @@ mod tests {
         let probe_reads = reads.clone();
         let probe: Arc<ScreenProbeFn> = Arc::new(move |_sid, _pid| {
             let i = probe_reads.fetch_add(1, Ordering::SeqCst);
-            if i >= if cfg!(target_os = "macos") { 3 } else { 2 } {
+            if i >= 3 {
                 panic!("scripted screen read panic after delivery");
             }
             Some(manual.clone())
@@ -32711,7 +32866,9 @@ mod tests {
                 "POST",
                 "/m/api/v1/session-mode/switch",
                 Some("mam_device=mm"),
-                Some(&format!(r#"{{"sessionId":"{sid}","target":"plan"}}"#)),
+                Some(&format!(
+                    r#"{{"sessionId":"{sid}","target":"acceptEdits","expectedCurrent":"default"}}"#
+                )),
             ))
             .await
             .unwrap();
@@ -40701,6 +40858,35 @@ mod tests {
                 ("sess_cli_qa", 73),
             ],
         );
+        // 只给切档用例提供完整可操作屏，菜单与问答仍验证缺屏时不得盲写。
+        #[cfg(not(target_os = "macos"))]
+        let state = {
+            let mut state = state;
+            let pre = screen_lines(&[
+                "  普通输出",
+                "• Model changed to deepseek-v4.1-flash high for Default mode.",
+                "  deepseek-v4.1-flash high · ~\\proj",
+                "  ← for agents · ? for shortcuts",
+                "› Ask Codex to do anything",
+            ]);
+            let after = screen_lines(&[
+                "  普通输出",
+                "• Model changed to glm-5.3-flash max for Plan mode.",
+                "• Model changed to deepseek-v4.1-flash high for Default mode.",
+                "  deepseek-v4.1-flash high · ~\\proj                    Plan mode",
+                "  ← for agents · ? for shortcuts",
+                "› Ask Codex to do anything",
+            ]);
+            let probe = scripted_screen_probe(vec![Some(pre.clone()), Some(pre), Some(after)]);
+            Arc::get_mut(&mut state).unwrap().screen_probe = Arc::new(move |sid, pid| {
+                if sid == "sess_cli_sw" {
+                    probe(sid, pid)
+                } else {
+                    None
+                }
+            });
+            state
+        };
         state.store.with(|conn| {
             crate::database::dao::question_wait::mark(
                 conn,
@@ -40747,12 +40933,9 @@ mod tests {
             ))
             .await
             .unwrap();
-        assert_eq!(
-            r.status(),
-            if cfg!(target_os = "macos") { 409 } else { 200 }
-        );
+        assert_eq!(r.status(), 409);
         let body = body_string(r).await;
-        if cfg!(target_os = "macos") {
+        {
             assert!(
                 body.contains("\"status\":\"held\"") || body.contains("screen_unavailable"),
                 "{body}"
@@ -41005,12 +41188,12 @@ mod tests {
         // 读侧不因 APP 门被拒；macOS 没有可读屏面时按结构化 409 如实申报。
         assert_eq!(
             r.status(),
-            if cfg!(target_os = "macos") { 409 } else { 200 },
+            409,
             "GET /session-mode/menu 读侧不被 app_form 门拦截"
         );
         let body = body_string(r).await;
         assert!(!body.contains("app_form_pending"), "{body}");
-        if cfg!(target_os = "macos") {
+        {
             assert!(body.contains("screen_unavailable"), "{body}");
         }
         let r = app
