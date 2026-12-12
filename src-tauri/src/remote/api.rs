@@ -2855,16 +2855,16 @@ async fn terminal_write_target(
     sid: &str,
     expected_host: &str,
     agent: &str,
-) -> Result<crate::session::Session, Response> {
+) -> Result<crate::session::Session, Box<Response>> {
     if let Some(response) = confirmed_host_guard(st, expected_host) {
-        return Err(response);
+        return Err(Box::new(response));
     }
     let tool = agent.trim().to_lowercase();
     if tool.is_empty() {
-        return Err(tool_required_response());
+        return Err(Box::new(tool_required_response()));
     }
     if sid.trim().is_empty() {
-        return Err(bad_request());
+        return Err(Box::new(bad_request()));
     }
     let source = st.clone();
     let id = sid.trim().to_owned();
@@ -2885,19 +2885,19 @@ async fn terminal_write_target(
     let session = match scoped {
         Some(ToolScopedSession::Found(session)) => *session,
         Some(ToolScopedSession::Missing) => {
-            return Err(json_no_store(
+            return Err(Box::new(json_no_store(
                 StatusCode::NOT_FOUND,
                 serde_json::json!({"error":"no_session"}),
-            ))
+            )))
         }
-        Some(_) => return Err(tool_mismatch_response()),
-        None => return Err(target_changed_response()),
+        Some(_) => return Err(Box::new(tool_mismatch_response())),
+        None => return Err(Box::new(target_changed_response())),
     };
     if session.agent_type == crate::session::AgentType::OpenCode {
-        return Err(legacy_disabled_response());
+        return Err(Box::new(legacy_disabled_response()));
     }
     if session.pid == 0 && !codex_app_form(&session) {
-        return Err(target_changed_response());
+        return Err(Box::new(target_changed_response()));
     }
     Ok(session)
 }
@@ -9743,7 +9743,7 @@ pub async fn session_approve(
     .await
     {
         Ok(target) => target,
-        Err(response) => return response,
+        Err(response) => return *response,
     };
     let sid = req.session_id.trim().to_string();
     let option_id = req.option_id.trim().to_string();
@@ -10584,7 +10584,7 @@ pub async fn session_plan_feedback(
     .await
     {
         Ok(target) => target,
-        Err(response) => return response,
+        Err(response) => return *response,
     };
     let sid = req.session_id.trim().to_string();
     let action = req.action.trim().to_string();
@@ -17546,7 +17546,7 @@ pub async fn session_mode_menu(
     .await
     {
         Ok(target) => target,
-        Err(response) => return response,
+        Err(response) => return *response,
     };
     let sid = req.session_id.trim().to_string();
     if sid.is_empty() {
@@ -27029,7 +27029,7 @@ pub async fn session_question_submit_batch_resolve(
     )
     .await
     {
-        return response;
+        return *response;
     }
     let anchor = req
         .get("questionnaireAnchor")
