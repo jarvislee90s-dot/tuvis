@@ -60,6 +60,38 @@ function ExecutionDecision({ live, item }: { live: LiveSnapshot; item: DshLiveAp
   );
 }
 
+function matchExecution(row: RecordedApproval, rows: RecordedApproval[], live: LiveSnapshot) {
+  if (!row.callId || row.tool !== "bash") return null;
+  if (rows.filter((other) => other.callId === row.callId).length !== 1) return null;
+  const matches = live.items.filter((item) => item && item.callId === row.callId);
+  if (matches.length !== 1) return null;
+  const [item] = matches;
+  if (typeof item.eventId !== "string" || !item.eventId.trim() || item.toolName !== row.tool)
+    return null;
+
+  const scope = row.sandboxPermission;
+  if (scope !== "danger-full-access" && scope !== "workspace-write") return null;
+  if (
+    item.sandboxPermission !== scope ||
+    item.fullAccess !== row.fullAccess ||
+    row.fullAccess !== (scope === "danger-full-access")
+  )
+    return null;
+
+  try {
+    const args = JSON.parse(row.args ?? "");
+    if (
+      typeof args?.command !== "string" ||
+      !args.command.trim() ||
+      args.sandbox_permissions !== scope
+    )
+      return null;
+    return item;
+  } catch {
+    return null;
+  }
+}
+
 // 只有转写和实时请求逐项唯一对应、且命令可见时才呈现写入口。无绑定时保留控制台。
 export default function DshApprovalCard({
   rows,
@@ -78,34 +110,8 @@ export default function DshApprovalCard({
       actions={consoleAction}
     >
       {rows.map((row, index) => {
-        const matches = live?.items.filter((item) => item && item.callId === row.callId);
-        const item = matches?.length === 1 ? matches[0] : null;
         const scope = row.sandboxPermission ?? (row.fullAccess ? "danger-full-access" : null);
-        let valid = false;
-        try {
-          const args = JSON.parse(row.args ?? "");
-          valid =
-            typeof args?.command === "string" &&
-            args.command.trim() !== "" &&
-            args.sandbox_permissions === scope;
-        } catch {
-          /* 参数不可核实时保留只读。 */
-        }
-        const writable =
-          live &&
-          item &&
-          typeof item.eventId === "string" &&
-          item.eventId.trim() &&
-          row.callId &&
-          rows.filter((x) => x.callId === row.callId).length === 1 &&
-          row.tool === "bash" &&
-          item.toolName === row.tool &&
-          (scope === "danger-full-access" || scope === "workspace-write") &&
-          row.sandboxPermission === scope &&
-          item.sandboxPermission === row.sandboxPermission &&
-          item.fullAccess === row.fullAccess &&
-          row.fullAccess === (scope === "danger-full-access") &&
-          valid;
+        const item = live && matchExecution(row, rows, live);
         return (
           <div key={row.callId ?? index} className="mt-2 break-words">
             <strong>
@@ -113,7 +119,7 @@ export default function DshApprovalCard({
               {scope && " · " + scope}
             </strong>
             {row.args && <PagedDetail text={row.args} />}
-            {writable && live && item ? (
+            {live && item ? (
               <ExecutionDecision
                 key={JSON.stringify([live.instanceId, live.sessionId, item.eventId])}
                 live={live}

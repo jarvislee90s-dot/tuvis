@@ -652,16 +652,52 @@ export async function getZcodeSession(sessionId: string): Promise<SessionView> {
 export const ZCODE_OPTION_APPLY_WRITABLE = false;
 export const ZCODE_OPTION_APPLY_BLOCK_REASON = "host_unverifiable";
 
-/**
- * 提交一次统一控制动作（POST `/m/api/v1/zcode/actions`）。
- *
- * 手动停止走持久操作入口，其他动作请求体**只有** `{actionId, action}`：设备身份/workspace/能力/供应商字段由服务端
- * 配对门与本机 DB 填充，多一个键都会被 400 `invalid_action` 拒绝。回执 `state`
- * 区分 accepted/confirmed/noop/unknown（200 恒定），`accepted` ≠ 已生效。
- *
- * **C08**：`selection`/`mode` 的 Apply 写能力未交付（见
- * [`ZCODE_OPTION_APPLY_WRITABLE`]）；调用方必须先检查该契约，不得提交这两类动作。
- */
+type StopAction = Extract<ControlAction, { kind: "stop" }>;
+
+function stopReceipt(
+  actionId: string,
+  action: StopAction,
+  operation: QueueOperationView
+): ActionReceipt {
+  // requestId 标识手机操作，内层 actionId 由宿主另行生成。受理或超时不能当作停止。
+  const fallback: ActionReceipt = {
+    actionId,
+    sessionId: action.sessionId,
+    generation: action.generation,
+    state: "unknown",
+    reasonCode: "write_unknown",
+  };
+  if (operation?.requestId !== actionId) return fallback;
+  const receipt = operation.receipt;
+  if (
+    operation.state === "failed" &&
+    receipt === null &&
+    operation.stopFailure?.phase === "before_write"
+  ) {
+    return { ...fallback, state: "send_failed", reasonCode: operation.stopFailure.code };
+  }
+  if (
+    !receipt ||
+    receipt.sessionId !== action.sessionId ||
+    receipt.generation !== action.generation ||
+    typeof receipt.actionId !== "string" ||
+    !receipt.actionId.trim() ||
+    (receipt.reasonCode !== null && typeof receipt.reasonCode !== "string")
+  )
+    return fallback;
+  if (
+    operation.state === "completed" &&
+    receipt.state === "confirmed" &&
+    receipt.reasonCode === null &&
+    !operation.stopFailure
+  )
+    return receipt;
+  if (operation.state === "failed" && ["rejected", "noop", "send_failed"].includes(receipt.state))
+    return receipt;
+  return fallback;
+}
+
+/** 停止使用可核对的队列操作，其余动作只提交 actionId 和 action。 */
 export async function postZcodeAction(
   actionId: string,
   action: ControlAction
@@ -673,42 +709,7 @@ export async function postZcodeAction(
       sessionId: action.sessionId,
       expectedExecutionId: action.expectedForegroundExecutionId,
     });
-    // requestId 标识手机操作，内层 actionId 由宿主另行生成。受理或超时不能当作停止。
-    const fallback: ActionReceipt = {
-      actionId,
-      sessionId: action.sessionId,
-      generation: action.generation,
-      state: "unknown",
-      reasonCode: "write_unknown",
-    };
-    if (operation?.requestId !== actionId) return fallback;
-    const r = operation.receipt;
-    if (
-      operation.state === "failed" &&
-      r === null &&
-      operation.stopFailure?.phase === "before_write"
-    ) {
-      return { ...fallback, state: "send_failed", reasonCode: operation.stopFailure.code };
-    }
-    if (
-      !r ||
-      r.sessionId !== action.sessionId ||
-      r.generation !== action.generation ||
-      typeof r.actionId !== "string" ||
-      !r.actionId.trim() ||
-      (r.reasonCode !== null && typeof r.reasonCode !== "string")
-    )
-      return fallback;
-    if (
-      operation.state === "completed" &&
-      r.state === "confirmed" &&
-      r.reasonCode === null &&
-      !operation.stopFailure
-    )
-      return r;
-    if (operation.state === "failed" && ["rejected", "noop", "send_failed"].includes(r.state))
-      return r;
-    return fallback;
+    return stopReceipt(actionId, action, operation);
   }
   return await request<ActionReceipt>(ZCODE_ACTIONS_PATH, {
     method: "POST",
