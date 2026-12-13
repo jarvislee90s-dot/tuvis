@@ -26,9 +26,7 @@
 | 手机 · 新建会话             | 🧪          | 🧪              | ✅ macOS 原生 / Windows 受控直起 | 🧪        | ❌        | ❌     | ❌   | ❌       |
 | Token 用量                  | ✅          | ✅              | ✅                               | ✅        | ✅        | ✅     | ✅   | ❌       |
 
-> 💡 「手机 · 发消息与远程操控」把各工具的发送/远控能力**合并成一行**：接入方式不同，但不再按工具单列。Claude Code / Codex CLI / Kimi Code 走终端注入（试验性），Codex APP 走 Desktop IPC（按操作契约逐项开放），OpenCode 走官方原生通道（macOS 全量；Windows 为已登记 v2.4.3 托管服务的逐操作准入，显式 `--server` 只读），ZCode 走官方桥接，dsh 走原生通道。OpenClaw / WorkBuddy 属黑盒形态、没有外部写通道，因此「看得见、发不进」（OpenClaw 手机端不支持远程查看，只在桌面看板可见）——这是各工具开放程度的真实差异，不是故障。完整矩阵以 README 的能力矩阵为准。
-
-> 💡 表中 🧪 表示试验性能力：手机注入（发消息 / 新建会话）目前只对 Claude Code、Codex CLI、OpenCode、Kimi Code 四家开放。OpenClaw / WorkBuddy 属黑盒形态、没有外部写通道，因此「看得见、发不进」（OpenClaw 手机端不支持远程查看，只在桌面看板可见）——这是各工具开放程度的真实差异，不是故障；Token 用量一栏 OpenClaw 暂不支持采集。
+> 发送、创建、恢复、停止和审批分别按平台、启动方式及当前实例核验。WorkBuddy 仅可阅读会话，OpenClaw 仅可在看板监控。详见[手机看板与远程操控](./08-mobile-remote.md)。
 
 想先亲手体验一下交互？打开[交互演示](/demo)，无需安装即可感受看板与手机端的操作流程。
 

@@ -18,7 +18,7 @@ Eight: Claude Code, Codex CLI, OpenCode, OpenClaw, Kimi Code, WorkBuddy, ZCode, 
 
 ### Why do some tools have fewer features (e.g. no message sending)?
 
-Each tool exposes both a different surface and a different access method: Claude Code / Codex CLI / Kimi Code use terminal injection (experimental), the Codex APP uses Desktop IPC, OpenCode uses the official native channel (complete on macOS, per-registration on Windows), ZCode uses the official bridge, and dsh uses native controls; black-box builds like OpenClaw / WorkBuddy have no external write channel and can only be monitored. Tuvis merges these differences into one capability row and reports them honestly rather than splitting tools into separate rows — see the [Chapter 1](./01-overview.md) matrix.
+Sending, creating, resuming, stopping and approving are checked separately for the platform, launch method and connected instance. WorkBuddy sessions are read-only. OpenClaw offers board monitoring only. See [Mobile remote control](./08-mobile-remote.md).
 
 ### Where do updates come from?
 

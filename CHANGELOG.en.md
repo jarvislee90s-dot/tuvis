@@ -13,6 +13,33 @@ English · [中文](CHANGELOG.md)
 _Only versions translated so far are listed here; the full history lives in the
 [Chinese changelog](CHANGELOG.md)._
 
+## [0.7.0] - 2026-12-14
+
+### Added
+
+- **One remote workspace.** Choose from six layouts for the board, conversation and details. Navigate one pane at a time on narrow screens or resize panes on wide screens. Return to your reading position and draft. Sort by time, project or status, choose full or compact cards independently, pin sessions and reorder projects.
+- **A shared composer and session settings.** Native links, receipts and errors appear above the input. Attachments, session options and the main action sit below it. Open the summary to inspect the model, reasoning effort, mode and permissions available for the tool. During a supported turn, clear the draft to stop or type a message to queue it.
+- **Consistent question and approval cards.** Browse up to six options per page without losing selections. Long commands and plans are paginated. Where supported, complete a questionnaire locally and submit it as a group. The client checks the original request and shows only approval decisions offered by the host.
+- **Reading and navigation.** Collapse tool calls and results, or group activity when turn ownership is known. Copy a whole message or one code block and jump back from a file preview. Create sessions or preview history from the board, then resume, unhide or delete archived records where supported.
+- **Separate remote appearance.** Preview themes, light and dark modes, brand accents, text size and interface scale on the web. Desktop preferences remain independent. Improved contrast for dialog titles and labels in dark mode.
+
+### Fixed
+
+- **Queues and attachments.** Pending items offer Send now, Edit and Withdraw where available. Interruptions require confirmation. Automatic handoff requires a verified natural end to the previous turn. Fixed cross-tab draft conflicts, late receipts clearing newer drafts and image uploads getting stuck at 100%.
+- **Claude Code and Kimi Code.** Improved macOS terminal targeting, image and text delivery and Return handling. Fixed an iTerm2 script compilation error. Claude recognizes plan, command and file approval choices and improves questionnaire submission and turn interruption. Kimi can display the model and reasoning effort read from the bound terminal footer.
+- **Codex and OpenCode.** Distinguished plain-text questions in Codex CLI from native approvals and asynchronous questions in the desktop app. Fixed queue pause and withdrawal ownership. OpenCode now shares the mode entry and combined Send/Stop button and can hold messages locally while dispatch is paused.
+- **ZCode and DSH.** Fixed rejected drafts after a page refresh and turn interruption in ZCode. Added collaboration mode detection for macOS build 4.2.0.11320. DSH separates ordinary questions from execution approvals and offers Allow once or Reject for eligible Bash escalation requests.
+
+### Upgrade notes
+
+- **Refresh remote pages after upgrading.** Edit the remote theme on the web. File previews have a 20 MiB limit. Tool-specific upload limits still apply.
+- **Check uncertain outcomes before retrying.** A host, project or session change may require a fresh read. Stopping a turn may pause local dispatch. Review pending items before resuming. Change unverified Kimi modes and permissions in Terminal.app directly.
+- **DSH approval scope.** Bash requests for `workspace-write` and `danger-full-access` require the verified macOS 0.2.2-rc.5 package, automatic adaptation and a live request matching the recorded command. Use the official console for plans, session-wide control and other unverified requests.
+
+### Engineering
+
+- Updated queue migrations and startup checks, strengthened pairing, target verification and duplicate prevention, and added packaging checks for the Claude Hook helper on macOS, interactive component samples and cross-client regression tests.
+
 ## [0.6.9] - 2026-12-10
 
 ### Added
