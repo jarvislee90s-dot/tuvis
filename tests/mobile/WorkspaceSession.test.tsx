@@ -578,8 +578,8 @@ describe("T05 预览目标校验边界", () => {
     expect(screen.getByTestId("file-panel")).toBeTruthy();
     expect(screen.getByTestId("file-row-0-open")).toBeTruthy();
     expect(screen.getByTestId("preview-shell").getAttribute("data-open")).toBe("none");
-    // 失效目标不残留在工作区（已写回为 none）
-    expect(store.get(workspaceId).preview?.open).toEqual({ kind: "none" });
+    // 界面先更新，工作区由后续 effect 写回。
+    await waitFor(() => expect(store.get(workspaceId).preview?.open).toEqual({ kind: "none" }));
 
     // 原因可手动关闭
     fireEvent.click(screen.getByTestId("preview-stale-dismiss"));
