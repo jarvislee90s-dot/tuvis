@@ -173,6 +173,28 @@ impl<'a> HistoryView<'a> {
         seen_target.then_some(gap_after)
     }
 
+    /// 派发需要确认 canonical 序列不存在被展示层跳过的引用。
+    pub(crate) fn relay_tail(&self) -> Option<Option<&'a str>> {
+        let history = self.history()?;
+        let entities = history.get("entitiesByKey")?.as_object()?;
+        let islands = history.get("islands")?.as_array()?;
+        let mut seen = HashSet::new();
+        let mut last = None;
+        for island in islands {
+            for entry in island.get("entries")?.as_array()? {
+                let key = entry.get("value")?.as_str()?;
+                let id = entities.get(key)?.get("turnId")?.as_str()?;
+                if id.is_empty() {
+                    return None;
+                }
+                if seen.insert(key) {
+                    last = Some(id);
+                }
+            }
+        }
+        (last.is_some() || (entities.is_empty() && self.turn_list_complete())).then_some(last)
+    }
+
     /// canonical 顺序遍历被引用的 turn 实体。引用失效 / 实体缺失 / 非对象 /
     /// 无 `turnId` 字段 → 跳过（不猜）。
     pub fn turns(&self) -> Vec<TurnRef<'a>> {
@@ -345,6 +367,16 @@ mod tests {
 
     fn state_with(value: Value) -> Value {
         value
+    }
+
+    #[test]
+    fn c03_empty_reference_chain_with_entities_is_unprovable() {
+        let state = json!({"turnHistory":{"history":{
+            "isComplete": true,
+            "entitiesByKey": {"orphan": {"turnId": "turn-a", "status": "completed"}},
+            "islands": []
+        }}});
+        assert_eq!(HistoryView::new(&state).relay_tail(), None);
     }
 
     #[test]

@@ -73,6 +73,8 @@ pub struct PendingBook {
     pendings: BTreeMap<String, PendingView>,
     /// 宿主最近一次整体替换里**存在**的 interactionId（与本地消费/在途无关）。
     host_pending_ids: BTreeSet<String>,
+    /// 宿主最近一次原始 pending 数组明确为空；未观察或无法解析的条目均不放行。
+    host_pending_empty: bool,
     /// 本地已授权提交、尚未收口的 interactionId（重复提交闸）。
     inflight: BTreeSet<String>,
     consumed: BTreeSet<String>,
@@ -92,6 +94,7 @@ impl PendingBook {
             generation,
             pendings: BTreeMap::new(),
             host_pending_ids: BTreeSet::new(),
+            host_pending_empty: false,
             inflight: BTreeSet::new(),
             consumed: BTreeSet::new(),
             control: None,
@@ -134,6 +137,11 @@ impl PendingBook {
     /// 「这张卡此刻是否仍在本册」，绝不把「在册」当成「可提交」。
     pub fn pending(&self, interaction_id: &str) -> Option<&PendingView> {
         self.pendings.get(interaction_id)
+    }
+
+    /// 仅宿主原始数组确证为空时允许普通输入。
+    pub fn host_pending_is_empty(&self) -> bool {
+        self.host_pending_empty
     }
 
     /// 宿主 pending 集合的观察代数（每次整体替换 +1；T4.1 用它确认终态）。
@@ -231,6 +239,7 @@ impl PendingBook {
 
     /// 整体替换 pending 集合（已消费 id 不复活；坏卡跳过计数）。
     fn replace_pendings(&mut self, cards: &[Value]) {
+        self.host_pending_empty = cards.is_empty();
         self.pendings.clear();
         self.host_pending_ids.clear();
         self.host_pending_revision = self.host_pending_revision.saturating_add(1);
@@ -1113,6 +1122,7 @@ mod tests {
             workspace_key: "/tmp/synthetic-workspace".to_owned(),
             generation: 2,
             bridge_generation: Some(2),
+            binding_lease: None,
         };
         let error = book
             .authorize(&stale_target, "perm-call_synthetic_2003")
@@ -1292,6 +1302,7 @@ mod tests {
             workspace_key: "/tmp/synthetic-workspace".to_owned(),
             generation,
             bridge_generation: None,
+            binding_lease: None,
         }
     }
 

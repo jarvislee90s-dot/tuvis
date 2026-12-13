@@ -558,6 +558,8 @@ fn seed_device(conn: &SharedConn, id: &str, name: &str) {
 
 fn opencode_session(id: &str, dir: &Path) -> Session {
     Session {
+        turn_termination: multi_agents_manager_lib::session::TurnTermination::Unknown,
+
         dsh_instance_id: None,
         dsh_subagent: None,
         id: id.to_string(),
@@ -597,6 +599,7 @@ fn question_page() -> multi_agents_manager_lib::remote::content::MessagesPage {
         older_before: None,
         dsh_model_summary: None,
         messages: vec![SessionMessage {
+event_id: None,
             blocks: Vec::new(),
             media: Vec::new(),
             seq: 0,
@@ -756,6 +759,8 @@ impl Fixture {
         let index_home = temp.path().join("index-home");
         std::fs::create_dir_all(&index_home).unwrap();
         let state = Arc::new(RemoteState {
+            confirm_source: Box::new(|_, _, _| Err("测试未配置严格确认源".into())),
+
             board_snapshot_source: None,
             dsh_control: multi_agents_manager_lib::services::dsh_control::disabled_arc(),
             dsh_auto_adapt_source: Arc::new(|| true),
@@ -787,28 +792,41 @@ impl Fixture {
             // 原生路由的会话解析走 fresh_session_source 缝：与 session_source 同源，
             // 且共享同一「首次可信快照缺失」控制（hide_scan 先到先消费）——缺快照
             // 语义必须对两条解析缝同时成立。
-            fresh_session_source: Box::new(move || {
-                gate_for_fresh.wait_if_armed();
-                SessionsResponse {
-                    sessions: if hidden_fresh.load(Ordering::SeqCst) {
-                        sessions_for_fresh
-                            .iter()
-                            .filter(|s| s.id != "ses-1")
-                            .cloned()
-                            .collect()
-                    } else if hide_for_fresh.swap(false, Ordering::SeqCst) {
-                        vec![]
-                    } else {
-                        scan_for_fresh
-                            .lock()
-                            .unwrap()
-                            .clone()
-                            .unwrap_or_else(|| sessions_for_fresh.clone())
+            fresh_session_snapshot: {
+                let source = move || {
+                    gate_for_fresh.wait_if_armed();
+                    SessionsResponse {
+                        sessions: if hidden_fresh.load(Ordering::SeqCst) {
+                            sessions_for_fresh
+                                .iter()
+                                .filter(|s| s.id != "ses-1")
+                                .cloned()
+                                .collect()
+                        } else if hide_for_fresh.swap(false, Ordering::SeqCst) {
+                            vec![]
+                        } else {
+                            scan_for_fresh
+                                .lock()
+                                .unwrap()
+                                .clone()
+                                .unwrap_or_else(|| sessions_for_fresh.clone())
+                        },
+                        total_count: sessions_for_fresh.len(),
+                        waiting_count: 0,
+                    }
+                };
+                Box::new(
+                    move |_| multi_agents_manager_lib::adapter::scan_bus::FreshSnapshot {
+                        data: source(),
+                        window_creations: Default::default(),
+                        version: 1,
+                        epoch: 1,
+                        degraded: false,
+                        scanned_at: std::time::Instant::now(),
+                        relay_observations: Vec::new(),
                     },
-                    total_count: sessions_for_fresh.len(),
-                    waiting_count: 0,
-                }
-            }),
+                )
+            },
             pairing_counter: Box::new(Vec::new),
             board_hidden_ids: Box::new(Vec::new),
             board_hidden_hide: Arc::new(|_| 0usize),
@@ -816,7 +834,9 @@ impl Fixture {
             unread_mark_read: Arc::new(|_, _, _| ()),
             session_close: Arc::new(|_| Ok(())),
             store,
-            host_source: Box::new(|| serde_json::json!({ "host": { "name": "t" } })),
+            host_source: Box::new(
+                || serde_json::json!({ "host": { "name": "t", "hostId":"fixture-host" } }),
+            ),
             message_source: Box::new(|_, _, _| Ok(question_page())),
             path_source: Box::new(|_, _, _| (Vec::new(), false)),
             watcher_tx: tokio::sync::broadcast::channel(64).0,
@@ -837,7 +857,7 @@ impl Fixture {
             }),
             create_hub: Arc::new(multi_agents_manager_lib::remote::server::CreateTaskHub::stub()),
             archive_source: Box::new(Vec::new),
-            archive_delete: Arc::new(|_: Option<&str>| 0usize),
+            archive_delete: Arc::new(|_| 0usize),
             confirm_probe: Arc::new(|_, _, _| true),
             dialog_probe: Arc::new(|_, _| None),
             screen_probe: Arc::new(move |_, _| {
@@ -1083,7 +1103,7 @@ async fn body_of(resp: axum::http::Response<axum::body::Body>) -> String {
     .expect("utf8")
 }
 
-async fn upload(f: &Fixture, token: Option<&str>) -> (u16, String) {
+async fn upload(f: &Fixture, tool: &str, token: Option<&str>) -> (u16, String) {
     let route = if token.is_some() {
         "&interaction_route=opencode_native"
     } else {
@@ -1092,7 +1112,7 @@ async fn upload(f: &Fixture, token: Option<&str>) -> (u16, String) {
     let mut request = axum::http::Request::builder()
         .method("POST")
         .uri(format!(
-            "/m/api/v1/session-attachment?session_id=ses-1&name=sample.txt{route}"
+            "/m/api/v1/session-attachment?expected_host_id=fixture-host&agent_type={tool}&session_id=ses-1&name=sample.txt{route}"
         ))
         .header("cookie", COOKIE);
     if let Some(token) = token {
@@ -1159,7 +1179,7 @@ async fn native_upload_after_scan_change(hidden: bool) {
     } else {
         vec![opencode_session("ses-1", &other)]
     });
-    let (status, body) = upload(&f, Some(&token)).await;
+    let (status, body) = upload(&f, "opencode", Some(&token)).await;
     assert_uploaded_to_a(&f, &other, status, &body, "opencode");
     assert_eq!(
         std::fs::read(other.join(".git/info/exclude")).unwrap(),
@@ -1185,7 +1205,7 @@ async fn native_upload_preserves_trailing_space_in_original_directory() {
     assert_eq!(status, 200, "先选中可信注入的 A: {view}");
     assert_eq!(view["route"], "opencode_native");
     let token = view["bindingToken"].as_str().unwrap();
-    let (status, body) = upload(&f, Some(token)).await;
+    let (status, body) = upload(&f, "opencode", Some(token)).await;
     assert_uploaded_to_a(&f, &other, status, &body, "opencode");
 }
 
@@ -1217,7 +1237,7 @@ async fn shared_upload_adds_missing_git_exclude(agent: AgentType, tool: &str) {
         _ => AgentType::Codex,
     };
     *f.scan_override.lock().unwrap() = Some(vec![session]);
-    let (status, body) = upload(&f, None).await;
+    let (status, body) = upload(&f, tool, None).await;
     assert_eq!(status, 200, "{tool} 共享上传应成功: {body}");
     assert_eq!(
         std::fs::read(project.join(".tuvis-attachments/ses-1/sample.txt")).unwrap(),

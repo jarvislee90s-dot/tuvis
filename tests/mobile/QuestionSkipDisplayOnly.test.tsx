@@ -8,6 +8,7 @@ import {
   questionSkipScopeKey,
 } from "@/mobile/questionSkipOperations";
 import { MockEventSource } from "./eventSourceMock";
+import { installConfirmedTarget, resetConfirmedTarget } from "./support/confirmedTarget";
 import { questionSkipDetailFixture, questionSkipViews, response } from "./questionSkipFixtures";
 
 const { group, active, skipped } = questionSkipViews("display-only-thread", "generation", 1);
@@ -33,11 +34,14 @@ const acknowledge = () => {
 
 beforeEach(() => {
   MockEventSource.reset();
+  // C04 / C-1：Codex 线程读面需完整目标身份（主机 + 工具）。
+  installConfirmedTarget();
   vi.stubGlobal("EventSource", MockEventSource as unknown as typeof EventSource);
 });
 afterEach(() => {
   cleanup();
   vi.unstubAllGlobals();
+  resetConfirmedTarget();
   sessionStorage.clear();
   localStorage.clear();
 });

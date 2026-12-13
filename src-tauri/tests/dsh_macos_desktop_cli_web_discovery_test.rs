@@ -2379,7 +2379,20 @@ mod management_regressions {
                 .write(true)
                 .open(path)
                 .unwrap();
-            file.try_lock_exclusive().expect("启动失败必须释放物理锁");
+            // 并发启动子进程时，exec 前可能短暂继承锁描述符。
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(1);
+            loop {
+                match file.try_lock_exclusive() {
+                    Ok(()) => break,
+                    Err(e)
+                        if e.kind() == std::io::ErrorKind::WouldBlock
+                            && std::time::Instant::now() < deadline =>
+                    {
+                        std::thread::sleep(std::time::Duration::from_millis(10));
+                    }
+                    Err(e) => panic!("启动失败必须释放物理锁: {e}"),
+                }
+            }
             FileExt::unlock(&file).unwrap();
         }
     }

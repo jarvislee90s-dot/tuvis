@@ -2,6 +2,7 @@
 // 范围与红线见 docs/engineering/plans/2026-09-17-m5-access-pin-and-file-pool.md
 
 pub mod api;
+pub mod appearance;
 #[cfg(test)]
 pub mod attachment_fixtures;
 pub mod attachments;
@@ -42,6 +43,8 @@ pub const KEY_PORT: &str = "remote.port";
 pub const KEY_PUBLIC_ACK: &str = "remote.public_ack";
 /// 本机展示名（P8b）：设置里可覆盖 sysinfo 探测值；空串视为未设置
 pub const KEY_HOST_NAME: &str = "remote.host_name";
+/// 持久安装级主机身份（与显示名、origin、配对凭据、进程 bootId 均不同）。
+const KEY_HOST_ID: &str = "remote.host_id";
 /// 默认端口（避开 3080=dsh / 1420=vite / 18789=zcode）
 pub const DEFAULT_PORT: u16 = 9420;
 /// **M5 A5 起废弃**：通道选择被三通道独立开关取代（KEY_CHAN_LAN/QUICK/NAMED）；
@@ -1177,19 +1180,34 @@ static STATE: Lazy<std::sync::Arc<server::RemoteState>> = Lazy::new(|| {
         // 看板与 SSE 首帧同源：行、冻结创建身份和版本从同一份 Arc 取出。
         board_snapshot_source: Some(Box::new(crate::adapter::scan_bus::current_board_snapshot)),
         // 动作路径专用：保证快照新鲜——龄超 2s 补扫并等待（上限 3s）；超时按现有
-        // 快照降级继续并告警（F3 degraded 标记：本任务只落日志，API 契约留待后续）
-        fresh_session_source: Box::new(|| {
-            let snap = crate::adapter::scan_bus::ensure_fresh(
-                std::time::Duration::from_secs(2),
-                std::time::Duration::from_secs(3),
-            );
+        // 快照降级继续并告警（F3 degraded 标记：本任务只落日志，API 契约留待后续）。
+        //
+        // **R03 修复轮 3（Blocker 1）**：本闭包一次调用同时交出 data/epoch/degraded/
+        // scanned_at（`FreshSnapshot`）。自动接力的降级门从**这一份**判，不再去读
+        // `scan_bus::snapshot()` 的第二份快照——超时降级时那份多半是健康的，门会
+        // 形同虚设。
+        fresh_session_snapshot: Box::new(|mode| {
+            let snap = match mode {
+                server::FreshSessionMode::Cached => crate::adapter::scan_bus::ensure_fresh(
+                    std::time::Duration::from_secs(2),
+                    std::time::Duration::from_secs(3),
+                ),
+                server::FreshSessionMode::Forced => crate::adapter::scan_bus::ensure_fresh_after(
+                    crate::adapter::scan_bus::scan_epoch(),
+                    std::time::Duration::from_secs(3),
+                ),
+            };
             if snap.scanned_at.elapsed() > std::time::Duration::from_secs(2) {
                 log::warn!(
-                    "remote: 动作路径快照补扫超时（龄 {:?}），按 degraded 继续",
-                    snap.scanned_at.elapsed()
+                    "remote: 动作路径快照补扫超时（龄 {:?}，degraded={}），按降级继续",
+                    snap.scanned_at.elapsed(),
+                    snap.degraded
                 );
             }
-            snap.data.clone()
+            // F01（review 修复轮次 4）：派发闸门边界不再取本次决策快照版本，改为
+            // 正文注入写入成功后读 `scan_bus::scan_epoch()`（见 queue 的
+            // `note_dispatch_committed`）——注入完成前启动的扫描不得成为证据。
+            crate::adapter::scan_bus::FreshSnapshot::from_snapshot(&snap)
         }),
         // C7 配对不确定信号缝（spec §5）：运行进程 (工具, 项目) 表 = sysinfo 全量
         // 快照 + 桌面跳转门同款收集函数（同一实现单点，桌面门零改动）。非 Windows
@@ -1283,7 +1301,14 @@ static STATE: Lazy<std::sync::Arc<server::RemoteState>> = Lazy::new(|| {
         screen_probe: std::sync::Arc::new(|sid: &str, pid: u32| -> Option<Vec<String>> {
             #[cfg(windows)]
             {
-                match crate::inject::windows_console::read_screen_window(pid) {
+                // scoped review Important 2：模式回读作用域里取同一个绝对截止，
+                // 锁等待 / attach / 逐行读取 / 接受帧前检查都用它（不重新计算）。
+                let deadline = crate::inject::windows_console::readback_deadline();
+                let read = match deadline {
+                    Some(d) => crate::inject::windows_console::read_screen_window_until(pid, d),
+                    None => crate::inject::windows_console::read_screen_window(pid),
+                };
+                match read {
                     Ok(lines) => Some(lines),
                     Err(e) => {
                         log::debug!("问答阶段机屏读失败（sid={sid} pid={pid}: {e}）→ 无法核验");
@@ -1291,9 +1316,22 @@ static STATE: Lazy<std::sync::Arc<server::RemoteState>> = Lazy::new(|| {
                     }
                 }
             }
-            #[cfg(not(windows))]
+            // B3.1：macOS 只读屏读（Terminal.app / iTerm2 / tmux，按 tty 精确分发）。
+            // 失败/无权限/超时恒 None → 阶段机如实中止并引到终端（严格降级红线：
+            // 绝不把失败伪装成「无滞留 / Default 档 / 已切档」）。
+            #[cfg(target_os = "macos")]
             {
-                // 非 Windows 无屏读 API → 恒 None（阶段机各段会如实中止并引到终端）
+                let lines = crate::inject::macos_console::read_screen_lines_for_pid(pid);
+                if lines.is_none() {
+                    log::debug!(
+                        "问答阶段机屏读失败（macOS sid={sid} pid={pid}）→ 无法核验（权限/宿主/tty/超时）"
+                    );
+                }
+                lines
+            }
+            #[cfg(not(any(windows, target_os = "macos")))]
+            {
+                // 无屏读 API → 恒 None（阶段机各段会如实中止并引到终端）
                 let _ = (sid, pid);
                 None
             }
@@ -1305,6 +1343,8 @@ static STATE: Lazy<std::sync::Arc<server::RemoteState>> = Lazy::new(|| {
         host_source: Box::new(host_info),
         // M3 Task 7：会话内容同源直调（八工具统一出口 content::read_session_messages，
         // 注入缝供端点测试；生产签名 fn(&str,&str,usize) 与 trait 对象形态一致）
+        // B2.3 复审：确认链单独走**严格读源**（读失败返回 Err，不吞成空页）
+        confirm_source: Box::new(content::read_session_messages_strict),
         message_source: Box::new(content::read_session_messages),
         // M3 Task 8：文件路径源同源直调（files::extract_file_paths 内部复用 content
         // 层读取，注入缝供端点测试）
@@ -4691,6 +4731,7 @@ pub fn remote_status() -> serde_json::Value {
         || crate::database::dao::settings::get_setting(KEY_HOST_NAME),
         crate::database::dao::agent_tool::enabled_tool_ids,
         installed_create_tools,
+        stable_host_id(),
         boot_id(),
     );
     // 原 status 键并入同一返回值（消费方：设置页 RemoteSection + 移动端 /host 直调）
@@ -4950,16 +4991,34 @@ fn boot_id() -> &'static str {
     &BOOT_ID
 }
 
+/// 安装级主机身份：读取与首次写入由 settings DAO 在同一 DB 锁内完成。
+/// 持久化失败时不下发随机 ID，避免重启后身份漂移；依赖该 ID 的写门会 fail-closed。
+static HOST_ID: Lazy<Result<String, String>> = Lazy::new(|| {
+    crate::database::dao::settings::get_or_create_persistent_id(KEY_HOST_ID, random_hex_16)
+});
+
+fn stable_host_id() -> Option<&'static str> {
+    match &*HOST_ID {
+        Ok(id) => Some(id.as_str()),
+        Err(error) => {
+            log::error!("主机稳定身份不可用：{error}");
+            None
+        }
+    }
+}
+
 fn host_payload(
     saved_name: impl FnOnce() -> Option<String>,
     enabled_tools: impl FnOnce() -> Vec<String>,
     installed_tools: impl FnOnce() -> Vec<String>,
+    host_id: Option<&str>,
     boot_id: &str,
 ) -> serde_json::Value {
     let name = display_host_name(saved_name(), sysinfo::System::host_name);
     serde_json::json!({
         // P8a+P8b：品牌版本号 + 本机名称（双机双子域辨识）
         "host": {
+            "hostId": host_id,
             "name": name,
             "platform": platform_id(),
             "version": env!("CARGO_PKG_VERSION"),
@@ -4982,6 +5041,7 @@ fn host_info() -> serde_json::Value {
         || crate::database::dao::settings::get_setting(KEY_HOST_NAME),
         crate::database::dao::agent_tool::enabled_tool_ids,
         installed_create_tools,
+        stable_host_id(),
         boot_id(),
     )
 }
@@ -8992,9 +9052,11 @@ mod host_tests {
             || Some("JARVIS-Win".to_string()),
             || vec!["claude".to_string(), "codex".to_string()],
             || vec!["claude".to_string()],
+            Some("host-test-stable"),
             "boot-test-1",
         );
         let host = st.get("host").expect("remote_status 应含 host 字段");
+        assert_eq!(host.get("hostId").unwrap(), "host-test-stable");
         assert!(host.get("name").is_some());
         assert!(host.get("version").is_some());
         assert!(

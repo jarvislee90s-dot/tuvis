@@ -39,10 +39,11 @@ beforeEach(async () => {
     vi.fn(async (input: RequestInfo | URL) => {
       const { pathname } = new URL(String(input), "http://localhost");
       switch (pathname) {
-        case "/m/api/v1/session-messages":
-          return json({ messages: [], truncated: false });
-        case "/m/api/v1/session-files":
+        case "/m/api/v1/session-messages/guarded":
+          return json({ hostId: "fixture-host", messages: [], truncated: false });
+        case "/m/api/v1/session-files/guarded":
           return json({
+            hostId: "fixture-host",
             files: [
               {
                 path: "/tmp/h08-project/notes.md",
@@ -91,7 +92,7 @@ afterEach(() => {
 });
 
 async function openSubagentList() {
-  render(<SessionDetail session={session} onBack={() => {}} />);
+  render(<SessionDetail expectedHostId="fixture-host" session={session} onBack={() => {}} />);
   fireEvent.click(await screen.findByTestId("file-panel-button"));
   await screen.findByTestId("file-row-0-open");
   fireEvent.click(await screen.findByTestId("sheet-tab-subagents"));

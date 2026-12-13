@@ -2,7 +2,7 @@ use super::super::types::{TargetKey, ZResult};
 use super::{
     host::QueueHostPort,
     store::SqlLocalQueueStore,
-    types::{EnqueueCommand, EnqueueReceipt},
+    types::{EnqueueCommand, EnqueueReceipt, PredecessorEvidence, PriorityQueueExpectation},
 };
 use std::sync::{
     atomic::{AtomicBool, Ordering},
@@ -40,6 +40,55 @@ fn preflight_failure(error: super::super::types::ZcodeError) -> FlushFailure {
         FlushFailure::Preflight(error)
     } else {
         FlushFailure::Other(error)
+    }
+}
+/// F06：插队停止/发送前对官方队列处置做**同一份新鲜视图**上的裁决。
+///
+/// 判据与发送路径的 `command::resolve_held_queue` 同口径：
+/// - `inputRouting.mode="choice"` 且官方队列非空 → 必须显式携带 `held_queue`；
+/// - 携带 `held_queue` → `expectedQueueItemIds` 必须与官方完整 ID 列表及顺序逐项相等；
+/// - 当前不是 choice+非空却携带 `held_queue` → 同样拒绝（不回放陈旧处置）。
+///
+/// 所有拒绝统一复用既有冻结码 `invalid_action`（手机刷新后重新选择），绝不悄悄清空
+/// 官方队列或由本服务自行补处置。返回值只含经本次 CAS 验证的副本，供发送端口原样携带。
+fn validated_held_queue(
+    held: Option<&super::super::types::HeldQueueChoice>,
+    view: &super::super::types::SessionView,
+) -> ZResult<Option<super::super::types::HeldQueueChoice>> {
+    use super::super::types::codes;
+    // R04：未知队列不是已知空队列。即使当前不要求 heldQueue，也必须在任何
+    // stop/send 认领前拒绝；后续停止/发送端口仍用同一期待值复核 known 漂移。
+    if !view.queue.known {
+        return Err(super::super::types::ZcodeError::of(codes::NOT_READY));
+    }
+    // R04（C01）：**丢条的投影不是完整有序队列**。缺 `queueItemId`/`text` 的官方
+    // 条目会被 `parse_queue` 跳过——若只查 `known`，残缺的 `items` 会被
+    // `PriorityQueueExpectation::capture` 当成身份、并在 `matches` 里用同一份残缺
+    // 投影自证一致。这里要求投影不残损（`projection_consistent`：`known` 且
+    // 无丢条、ID 唯一），否则一律按未就绪拒绝（零 stop / 零 send / 本地项保持待发）。
+    if !view.queue.projection_consistent() {
+        return Err(super::super::types::ZcodeError::of(codes::NOT_READY));
+    }
+    let requires_choice = PriorityQueueExpectation::requires_choice(view)
+        .ok_or_else(|| super::super::types::ZcodeError::of(codes::NOT_READY))?;
+    match (held, requires_choice) {
+        (None, true) | (Some(_), false) => {
+            Err(super::super::types::ZcodeError::of(codes::INVALID_ACTION))
+        }
+        (None, false) => Ok(None),
+        (Some(choice), true) => {
+            let matches = choice.expected_queue_item_ids.len() == view.queue.items.len()
+                && choice
+                    .expected_queue_item_ids
+                    .iter()
+                    .map(String::as_str)
+                    .eq(view.queue.items.iter().map(|item| item.input_id.as_str()));
+            if matches {
+                Ok(Some(choice.clone()))
+            } else {
+                Err(super::super::types::ZcodeError::of(codes::INVALID_ACTION))
+            }
+        }
     }
 }
 #[cfg(test)]
@@ -391,6 +440,26 @@ impl ZcodeQueueService {
             {
                 return Err(ZcodeError::of(codes::NOT_READY));
             }
+            // D24：只有宿主矩阵已确认可发送/可终止的路径才给可操作入口。
+            // 插队最终要么直接发所选项，要么「先终止当前回合再发所选项」；两者
+            // 都必须在**动作前**过能力闸，避免走到 stop 端口才被拒成死路。
+            let capability_error = |flag: &super::super::types::CapabilityFlag| ZcodeError {
+                code: flag
+                    .reason_code
+                    .clone()
+                    .unwrap_or_else(|| codes::NEEDS_EVIDENCE.to_owned()),
+            };
+            if !bound.view.capabilities.send.enabled {
+                return Err(capability_error(&bound.view.capabilities.send));
+            }
+            let idle = bound
+                .view
+                .control
+                .as_ref()
+                .is_some_and(|control| control.active_works.is_empty());
+            if !idle && !bound.view.capabilities.interrupt.enabled {
+                return Err(capability_error(&bound.view.capabilities.interrupt));
+            }
             Ok(bound)
         }
         .await;
@@ -470,33 +539,69 @@ impl ZcodeQueueService {
             )?;
             return Err(ZcodeError::of(codes::QUEUE_REVIEW_REQUIRED));
         }
-        if works.is_empty() && self.store.has_delivery_barrier(&key)? {
-            self.store.finish_priority_safe(
-                actor,
-                &cmd.request_id,
-                PriorityEnd::BeforeStop,
-                now(),
-            )?;
-            return Ok(self.store.operation(actor, &cmd.request_id)?.unwrap());
-        }
-        if !works.is_empty() {
-            let expected = match (&cmd.expected_execution_id, cmd.confirm_stop) {
+        // F06：停止/发送前的官方队列处置核对必须与本次新鲜视图同源。手机看到的
+        // 「choice + 队列项列表」若已变化/缺失/重排，绝不停止、绝不发送；处置缺失，
+        // 或在非 choice+非空场景携带陈旧处置，同样拒绝。收口预留后队列项保持原样。
+        let held_queue = match validated_held_queue(cmd.held_queue.as_ref(), &bound.view) {
+            Ok(held) => held,
+            Err(error) => {
+                self.store.finish_priority_safe(
+                    actor,
+                    &cmd.request_id,
+                    PriorityEnd::BeforeStopFailure {
+                        code: error.code.clone(),
+                    },
+                    now(),
+                )?;
+                return Err(error);
+            }
+        };
+        // 记录动作前官方队列身份（known + 有序 ID + 处置）：既用于停止端口的最终
+        // 写帧前复核，也用于停止成功后的发送前复核；暂停状态不参与比较。
+        let expected_queue = PriorityQueueExpectation::capture(&bound.view, held_queue.clone());
+        // F02：确认停止与空闲直发必须分开校验。请求一旦携带绑定回合的停止确认证据
+        // （confirm_stop 或 expected_execution_id），就必须在**本次新鲜视图**里找到
+        // 同一个唯一 primaryTurn；否则不发 stop、不发 send，释放/收口预留后如实报错。
+        // 只有 confirm_stop=false 且 expected_execution_id=None 才允许空闲直发。
+        let stop_requested = cmd.confirm_stop || cmd.expected_execution_id.is_some();
+        if stop_requested {
+            // 与手动停止路径（`authorize_stop` / `running_primary_turn`）同口径：
+            // 只允许把**唯一 primaryTurn** 当作插队的终止目标；子工作/其他 kind
+            // 即使 id 匹配也不得标记 stop_claimed（绝不猜停别的执行）。
+            // 错误码按「目标已变化 / 目标不唯一」如实区分，均为既有冻结码。
+            let target_error = match (&cmd.expected_execution_id, cmd.confirm_stop) {
                 (Some(id), true)
                     if works.len() == 1
+                        && works[0].kind == "primaryTurn"
                         && works[0].foreground_execution_id.as_ref() == Some(id) =>
                 {
-                    id
+                    None
                 }
-                _ => {
-                    self.store.finish_priority_safe(
-                        actor,
-                        &cmd.request_id,
-                        PriorityEnd::BeforeStop,
-                        now(),
-                    )?;
-                    return Err(ZcodeError::of(codes::INVALID_ACTION));
+                (Some(_), true) if works.is_empty() => Some(codes::STOP_TARGET_CHANGED),
+                (Some(_), true) if works.len() == 1 && works[0].kind == "primaryTurn" => {
+                    // 打开弹框时绑定的执行已结束、当前唯一回合已换成另一个执行。
+                    Some(codes::STOP_TARGET_CHANGED)
                 }
+                (Some(_), true) => Some(codes::TARGET_AMBIGUOUS),
+                // 缺 expected id（confirm_stop 与 expected 必须成对）或 confirm_stop=false
+                // 却携带 expected：请求本身不自洽，按既有 invalid_action 拒绝。
+                _ => Some(codes::INVALID_ACTION),
             };
+            if let Some(code) = target_error {
+                self.store.finish_priority_safe(
+                    actor,
+                    &cmd.request_id,
+                    PriorityEnd::BeforeStopFailure {
+                        code: code.to_owned(),
+                    },
+                    now(),
+                )?;
+                return Err(ZcodeError::of(code));
+            }
+            let expected = cmd
+                .expected_execution_id
+                .as_ref()
+                .expect("stop confirmation always carries expected_execution_id");
             if tokio::time::Instant::now() >= deadline {
                 self.store.finish_priority_safe(
                     actor,
@@ -570,7 +675,18 @@ impl ZcodeQueueService {
                 )?;
                 return Ok(self.store.operation(actor, &cmd.request_id)?.unwrap());
             }
-            let receipt = match self.host.stop(&ctx, &bound.target, expected).await {
+            let receipt = match self
+                .host
+                .stop_priority(
+                    &ctx,
+                    &bound.target,
+                    expected,
+                    &expected_queue,
+                    // C01d：预算一路带到写帧边界；detached worker 超时后不得再写。
+                    deadline,
+                )
+                .await
+            {
                 Ok(r) => r,
                 Err(super::super::command::PreparedDispatchError::BeforeWrite(error)) => {
                     self.store.finish_priority_safe(
@@ -619,6 +735,30 @@ impl ZcodeQueueService {
                     .mark_priority_unknown(actor, &cmd.request_id, now())?;
                 return Ok(self.store.operation(actor, &cmd.request_id)?.unwrap());
             }
+            self.store
+                .clear_previous_turn_priority_stop(&key, expected)?;
+        } else {
+            // 空闲直发的**唯一**入口：confirm_stop=false 且 expected_execution_id=None。
+            // 有活动工作 → 与既有口径一致按 invalid_action 拒绝；无活动工作但存在
+            // 未核对派发屏障 → 不发送，收口为失败（既有 noop 语义）。
+            if !works.is_empty() {
+                self.store.finish_priority_safe(
+                    actor,
+                    &cmd.request_id,
+                    PriorityEnd::BeforeStop,
+                    now(),
+                )?;
+                return Err(ZcodeError::of(codes::INVALID_ACTION));
+            }
+            if self.store.has_delivery_barrier(&key)? {
+                self.store.finish_priority_safe(
+                    actor,
+                    &cmd.request_id,
+                    PriorityEnd::BeforeStop,
+                    now(),
+                )?;
+                return Ok(self.store.operation(actor, &cmd.request_id)?.unwrap());
+            }
         }
         let after = self
             .host
@@ -632,13 +772,19 @@ impl ZcodeQueueService {
             (Ok(v), Ok(t)) => {
                 let valid = v.target == bound.target
                     && t == bound.target
+                    && v.view.generation == bound.target.generation
                     && v.view.ready
                     && v.view.pending.is_empty()
                     && v.view.capabilities.send.enabled
                     && v.view
                         .control
                         .as_ref()
-                        .is_some_and(|c| c.active_works.is_empty());
+                        .is_some_and(|c| c.active_works.is_empty())
+                    // F06：停止成功后、发送前必须用同一目标的新鲜视图再核对队列
+                    // 身份（known + 有序 ID）与处置资格；即使两次都不要求 held_queue，
+                    // 只要队列条目序列变化也不得发送（下方收口为 unknown 或既有非
+                    // 完成态，绝不冒充 completed）。暂停状态不参与比较。
+                    && expected_queue.matches(&v.view);
                 if valid {
                     self.observe_bound(&key, &v)?;
                 }
@@ -709,13 +855,30 @@ impl ZcodeQueueService {
             Ok(false) => Some("attachment_missing".to_owned()),
             Err(error) => Some(error.code),
         };
-        let receipt = if attachment_error.is_some()
-            || tokio::time::Instant::now() >= deadline
+        let send_blocked_by_gate = tokio::time::Instant::now() >= deadline
             || self.stopped.load(Ordering::SeqCst)
             || self.gate.shutting_down()
             || !self.gate.remote_enabled()
-            || !self.gate.device_valid(&actor.device_id)
-        {
+            || !self.gate.device_valid(&actor.device_id);
+        // 停已确认后，任何「未尝试发送」的终态（附件失效、超时、网关关闭）都不能
+        // 按普通 SendFailed 清掉优先请求屏障：回合已经停了，发送意图必须留人工核对。
+        if stop_requested {
+            if let Some(code) = attachment_error
+                .clone()
+                .or_else(|| send_blocked_by_gate.then(|| codes::NOT_READY.to_owned()))
+            {
+                self.store.mark_priority_send_unwritten_unknown(
+                    &claim,
+                    Some(super::types::StopFailure {
+                        phase: "before_write".into(),
+                        code,
+                    }),
+                    now(),
+                )?;
+                return Ok(self.store.operation(actor, &cmd.request_id)?.unwrap());
+            }
+        }
+        let receipt = if attachment_error.is_some() || send_blocked_by_gate {
             ActionReceipt {
                 action_id: claim.ctx.action_id.clone(),
                 session_id: claim.target.session_id.clone(),
@@ -727,15 +890,38 @@ impl ZcodeQueueService {
         } else {
             match self
                 .host
-                .send_prepared(
+                .send_prepared_priority(
                     &claim.ctx,
                     &claim.target,
                     &claim.prepared,
-                    cmd.held_queue.as_ref(),
+                    held_queue.as_ref(),
+                    &expected_queue,
+                    // 是否真的停过与守发送写帧边界的预算。
+                    (stop_requested, deadline),
                 )
                 .await
             {
                 Ok(r) => r,
+                // F06 轮 2：命令层在 reserve/发送信封前复核队列身份并拒绝（确证
+                // 零帧）。**只要本次事务真的停过**，任何写前拒绝（队列身份变化、
+                // 回合/交互漂移导致的 not_ready 等）都按「已停止、消息未发」落
+                // unknown（需人工核对），本地项原子放回 queued；绝不冒充
+                // failed/completed，也不能让普通失败路径清掉 priority_request 屏障。
+                // 空闲直发没有停止动作，仍走既有 SendFailed/failed 收口（那条
+                // unknown 没有 stop_reviewed 闭环，不能制造无出口的 barrier）。
+                Err(super::super::command::PreparedDispatchError::BeforeWrite(error))
+                    if stop_requested =>
+                {
+                    self.store.mark_priority_send_unwritten_unknown(
+                        &claim,
+                        Some(super::types::StopFailure {
+                            phase: "before_write".into(),
+                            code: error.code,
+                        }),
+                        now(),
+                    )?;
+                    return Ok(self.store.operation(actor, &cmd.request_id)?.unwrap());
+                }
                 Err(error) => {
                     let (state, reason) = match error {
                         super::super::command::PreparedDispatchError::BeforeWrite(e) => {
@@ -1072,13 +1258,84 @@ impl ZcodeQueueService {
         };
         let lock = self.host.session_lock(&key);
         let _guard = lock.lock().await;
-        let result = self
-            .store
-            .enqueue(&cmd, chrono::Utc::now().timestamp_millis());
+        let snapshot = self.enqueue_snapshot_for(&key).await;
+        let predecessor = Self::predecessor_evidence(snapshot.as_ref());
+        let result = self.store.enqueue_with_predecessor(
+            &cmd,
+            chrono::Utc::now().timestamp_millis(),
+            &predecessor,
+        );
         if result.is_ok() {
             self.notify(&key);
         }
         result
+    }
+
+    /// **D24 入队快照的唯一来源**：先用宿主已发布的当前视图；没有可用视图时
+    /// 尝试一次新鲜读取（读失败 = 无可信快照）。
+    ///
+    /// 不能「读不到就当空闲」：入队与队列项/版本/前序证据同事务提交，分类错一次
+    /// 就会把无证消息写成可自动出站。新鲜读取也覆盖「手机直接入队、宿主侧尚未
+    /// 被本进程跟踪」的正常路径。
+    async fn enqueue_snapshot_for(
+        &self,
+        key: &TargetKey,
+    ) -> Option<super::super::types::SessionView> {
+        if let Some(view) = self.host.enqueue_snapshot(key) {
+            if view.session_id == key.session_id && view.ready && view.revision.is_some() {
+                return Some(view);
+            }
+        }
+        match self.host.read(key, std::time::Duration::from_secs(2)).await {
+            Ok(bound)
+                if bound.target.session_id == key.session_id
+                    && bound.view.session_id == key.session_id
+                    && bound.view.ready
+                    && bound.view.revision.is_some() =>
+            {
+                Some(bound.view)
+            }
+            _ => None,
+        }
+    }
+
+    /// 入队时的前序分类（`PredecessorEvidence` 的三类 + 不可归因细分）。
+    ///
+    /// - **已证无前序**（`None`）：就绪、当前代际、宿主显式宣告空闲、无未决交互；
+    /// - **已绑定原前序**（`Actual`）：活动工作恰一条且带 `sourceCommandId`；
+    /// - **未知**（`Unknown`）：无可信快照 / 有未决交互 / 活动工作多于一条或缺少
+    ///   归因键。未知必须持久阻塞，等原回合的自然成功或人工核对。
+    fn predecessor_evidence(
+        view: Option<&super::super::types::SessionView>,
+    ) -> PredecessorEvidence {
+        let Some(view) = view else {
+            return PredecessorEvidence::Unknown {
+                reason: "no_trusted_snapshot".into(),
+            };
+        };
+        match &view.control {
+            Some(control) if control.active_works.len() == 1 => {
+                let observations = Self::session_observations(view);
+                match observations
+                    .iter()
+                    .find(|observation| !observation.terminal)
+                {
+                    Some(observation) => PredecessorEvidence::Actual(observation.clone()),
+                    None => PredecessorEvidence::Unknown {
+                        reason: "unattributed_active".into(),
+                    },
+                }
+            }
+            Some(control) if control.active_works.is_empty() && view.pending.is_empty() => {
+                PredecessorEvidence::None
+            }
+            Some(control) if control.active_works.is_empty() => PredecessorEvidence::Unknown {
+                reason: "pending_interaction".into(),
+            },
+            _ => PredecessorEvidence::Unknown {
+                reason: "unattributed_session".into(),
+            },
+        }
     }
     fn session_observations(
         view: &super::super::types::SessionView,
@@ -1097,6 +1354,7 @@ impl ZcodeQueueService {
                         terminal: false,
                         revision,
                         generation: view.generation,
+                        result_type: None,
                     });
                 }
             }
@@ -1109,6 +1367,7 @@ impl ZcodeQueueService {
                     terminal: true,
                     revision,
                     generation: view.generation,
+                    result_type: Some(terminal.result_type.clone()),
                 });
             }
         }
@@ -1234,6 +1493,33 @@ impl ZcodeQueueService {
     }
     pub(crate) fn on_session(&self, view: &super::super::types::SessionView) {
         let observations = Self::session_observations(view);
+        let key = TargetKey {
+            session_id: view.session_id.clone(),
+        };
+        // 活动前序必须在通知 worker 前落库：若进程在回合运行中重启，下一份
+        // 空闲快照不能把“丢失的终态”误判为成功。这里只存最小关联事实。
+        for observation in &observations {
+            if let Err(error) = self.store.observe_previous_turn(&key, observation) {
+                log::warn!("zcode previous-turn observation failed: {}", error.code);
+            }
+        }
+        // 宿主本地回合没有 accepted 行可供 observe_bound 对位；idle 帧必须在
+        // 通知入口就结算“活动前序消失但无终态”，否则重启后的首次 flush 会放行。
+        if view.ready
+            && view
+                .control
+                .as_ref()
+                .is_some_and(|control| control.active_works.is_empty())
+        {
+            if let Some(revision) = view.revision {
+                if let Err(error) =
+                    self.store
+                        .settle_previous_turn_missing(&key, view.generation, revision, true)
+                {
+                    log::warn!("zcode previous-turn idle settlement failed: {}", error.code);
+                }
+            }
+        }
         if !observations.is_empty() {
             let mut pending = self.observations.lock().unwrap_or_else(|e| e.into_inner());
             if pending.len() < 256 || pending.contains_key(&view.session_id) {
@@ -1275,18 +1561,6 @@ impl ZcodeQueueService {
         let Some(revision) = bound.view.revision else {
             return Ok(());
         };
-        if !self.store.matches_execution_target(key, &bound.target)? {
-            self.store.mark_changed_execution_target(
-                key,
-                &bound.target,
-                chrono::Utc::now().timestamp_millis(),
-            )?;
-            self.observations
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .remove(&key.session_id);
-            return Ok(());
-        }
         let mut observations = {
             let mut pending = self.observations.lock().unwrap_or_else(|e| e.into_inner());
             let items = pending.entry(key.session_id.clone()).or_default();
@@ -1308,6 +1582,37 @@ impl ZcodeQueueService {
             eligible
         };
         observations.extend(Self::session_observations(&bound.view));
+        // 先按时间顺序消费 active/terminal，再做本地 accepted 屏障对位；BTreeMap
+        // 每个 input 只留最新事实，若先压缩会丢掉“先前确有该宿主回合”的证据。
+        for observation in &observations {
+            self.store.observe_previous_turn(key, observation)?;
+        }
+        // 宿主本地回合没有 accepted 行可供目标匹配；必须先消费它的终态和
+        // idle 缺失，再做本地 accepted 的目标复核，不能在这里提前放行。
+        if self.store.settle_previous_turn_missing(
+            key,
+            bound.target.generation,
+            revision,
+            bound
+                .view
+                .control
+                .as_ref()
+                .is_some_and(|control| control.active_works.is_empty()),
+        )? {
+            self.wake.notify_one();
+        }
+        if !self.store.matches_execution_target(key, &bound.target)? {
+            self.store.mark_changed_execution_target(
+                key,
+                &bound.target,
+                chrono::Utc::now().timestamp_millis(),
+            )?;
+            self.observations
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&key.session_id);
+            return Ok(());
+        }
         let mut latest =
             std::collections::BTreeMap::<String, super::types::ExecutionObservation>::new();
         for observation in observations {
@@ -1366,10 +1671,34 @@ impl ZcodeQueueService {
                 super::super::types::ZcodeError::of(super::super::types::codes::NOT_READY),
             ));
         }
-        if v.session_id != key.session_id
-            || v.generation != bound.target.generation
-            || !v.ready
-            || !v.capabilities.send.enabled
+        if v.session_id != key.session_id || v.generation != bound.target.generation || !v.ready {
+            return Ok(());
+        }
+        // C02：宿主 A 在**首次入队时已在运行**——必须在任何早退之前把前序观察
+        // 持久化。否则 flush 在下面的空闲/队列前置直接返回，等 A 结束后到来的
+        // 任意 success 都会被误当成放行 B 的证据（旧结果/宿主本地新回合替 A）。
+        //
+        // C-3：idle 不是可归因终态。这里**不再**因 `active_works` 为空就释放
+        // 未归因前序；只有当新鲜视图携带**可归因自然成功**终态（同一代际、
+        // `terminal.revision == view.revision`、`result_type = success`）时，
+        // 才交由 `release_unattributed_on_attributable_success` 放开闸门，
+        // 且必须发生在 `observe_bound` 之前——`observe_previous_turn` 的 success
+        // 分支会先清空 `previous_turn_active`，之后再按可见前序判定就无法归因。
+        if v.ready {
+            if let Some(terminal) = v.execution_terminal.as_ref().filter(|terminal| {
+                v.revision == Some(terminal.revision)
+                    && super::store::is_natural_success(Some(terminal.result_type.as_str()))
+            }) {
+                self.store.release_unattributed_on_attributable_success(
+                    key,
+                    &terminal.input_id,
+                    v.generation,
+                    terminal.revision,
+                )?;
+            }
+        }
+        self.observe_bound(key, &bound)?;
+        if !v.capabilities.send.enabled
             || !v.pending.is_empty()
             || v.control
                 .as_ref()
@@ -1511,7 +1840,9 @@ mod tests {
         command::PreparedSend,
         local_queue::{
             host::BoundQueueSession,
-            types::{QueueActor, QueueDraft},
+            types::{
+                ItemCommand, LocalQueueView, QueueActor, QueueDraft, QueueItemState, StopFailure,
+            },
         },
         types::*,
     };
@@ -1579,6 +1910,9 @@ mod tests {
                 }
                 let mut capabilities = CapabilityView::default();
                 capabilities.send.enabled = true;
+                // D24：插队的降级路径 = 先终止当前回合再发所选项；fake 代表
+                // 「宿主已确认可终止」的形态，具体能力门由 D23TurnHost 覆写测试。
+                capabilities.interrupt.enabled = true;
                 let works = if *self.busy.lock().unwrap() {
                     vec![ActiveWork {
                         source_command_id: None,
@@ -1603,6 +1937,7 @@ mod tests {
                         workspace_key: self.identity.clone().unwrap_or_else(|| path.into()),
                         generation: 1,
                         bridge_generation: None,
+                        binding_lease: Some("fake-stable-bridge".into()),
                     },
                     view: SessionView {
                         session_id: key.session_id.clone(),
@@ -1620,6 +1955,7 @@ mod tests {
                         selection: None,
                         capabilities,
                         queue: QueueView {
+                            unparsed_items: 0,
                             known: true,
                             paused: Some(false),
                             ..Default::default()
@@ -1866,8 +2202,9 @@ mod tests {
             send_failure: Mutex::new(None),
         });
         let gate = Arc::new(ToggleGate(AtomicBool::new(false)));
+        let store = SqlLocalQueueStore::new(DeviceStore::memory());
         let svc = Arc::new(ZcodeQueueService::new(
-            SqlLocalQueueStore::new(DeviceStore::memory()),
+            store.clone(),
             fake.clone(),
             gate.clone(),
         ));
@@ -1894,7 +2231,44 @@ mod tests {
         assert_eq!(fake.refresh_calls.load(Ordering::SeqCst), 0);
         gate.0.store(true, Ordering::SeqCst);
         svc.on_connected().await;
-        tokio::time::timeout(Duration::from_secs(1), async {
+        assert_eq!(fake.activate_calls.load(Ordering::SeqCst), 2);
+        // D24：连接激活只恢复订阅，不是前序终态证据。无证入队必须保持待发。
+        let view = store
+            .view(
+                &QueueActor {
+                    device_id: "d".into(),
+                    device_name: "phone".into(),
+                },
+                &TargetKey {
+                    session_id: "session".into(),
+                },
+            )
+            .unwrap();
+        assert!(!view.auto_drain);
+        assert_eq!(
+            queued_evidence(&store, "session"),
+            vec!["unknown:no_trusted_snapshot".to_owned()],
+            "激活不得把无证入队提升为可派"
+        );
+        assert!(
+            fake.sent.lock().unwrap().is_empty(),
+            "激活本身不得写出任何消息"
+        );
+        // 显式人工核对后才由生产 worker 派发。
+        svc.resume(
+            &QueueActor {
+                device_id: "d".into(),
+                device_name: "phone".into(),
+            },
+            &TargetKey {
+                session_id: "session".into(),
+            },
+            "z03-activation-review",
+            view.version,
+        )
+        .await
+        .unwrap();
+        tokio::time::timeout(Duration::from_secs(2), async {
             loop {
                 if !fake.sent.lock().unwrap().is_empty() {
                     break;
@@ -1903,8 +2277,7 @@ mod tests {
             }
         })
         .await
-        .expect("paired activation must permit dispatch");
-        assert_eq!(fake.activate_calls.load(Ordering::SeqCst), 2);
+        .expect("人工核对后生产 worker 必须派发");
         assert_eq!(*fake.sent.lock().unwrap(), vec!["B"]);
         svc.shutdown();
     }
@@ -2388,8 +2761,8 @@ mod tests {
                 identity: None,
                 blocked_session: AtomicBool::new(false),
                 read_calls: std::sync::atomic::AtomicUsize::new(0),
-                read_failures: std::sync::atomic::AtomicUsize::new(usize::from(!fail_refresh)),
-                refresh_failures: std::sync::atomic::AtomicUsize::new(usize::from(fail_refresh)),
+                read_failures: std::sync::atomic::AtomicUsize::new(0),
+                refresh_failures: std::sync::atomic::AtomicUsize::new(0),
                 send_failure: Mutex::new(None),
             });
             let svc = Arc::new(ZcodeQueueService::new(
@@ -2415,6 +2788,10 @@ mod tests {
             })
             .await
             .unwrap();
+            fake.read_failures
+                .store(usize::from(!fail_refresh), Ordering::SeqCst);
+            fake.refresh_failures
+                .store(usize::from(fail_refresh), Ordering::SeqCst);
             svc.wake.notified().await;
             svc.start();
             tokio::time::timeout(Duration::from_secs(2), async {
@@ -2484,6 +2861,7 @@ mod tests {
                             workspace_key: "/synthetic".into(),
                             generation: 1,
                             bridge_generation: Some(applied),
+                            binding_lease: None,
                         },
                         view: SessionView {
                             session_id: key.session_id.clone(),
@@ -2495,6 +2873,7 @@ mod tests {
                             selection: None,
                             capabilities,
                             queue: QueueView {
+                                unparsed_items: 0,
                                 known: true,
                                 paused: Some(false),
                                 ..Default::default()
@@ -2655,13 +3034,18 @@ mod tests {
         assert!(svc.activation_lock.try_lock().is_err());
         fake.b_release.notify_one();
         tokio::time::timeout(Duration::from_secs(2), async {
-            while fake.sent.lock().unwrap().is_empty() {
+            while fake.a_activations.load(Ordering::SeqCst) < 3
+                || fake.a_bound.load(Ordering::SeqCst) != 2
+            {
                 tokio::task::yield_now().await;
             }
         })
         .await
         .expect("completion must revalidate A after invalidate without another paired event");
-        assert_eq!(*fake.sent.lock().unwrap(), vec!["a"]);
+        assert!(
+            fake.sent.lock().unwrap().is_empty(),
+            "入队时无可信快照，重新绑定不得自动发送"
+        );
         assert_eq!(fake.a_activations.load(Ordering::SeqCst), 3);
         assert_eq!(fake.max_active.load(Ordering::SeqCst), 1);
         svc.shutdown();
@@ -2732,6 +3116,7 @@ mod tests {
                             workspace_key: "/synthetic".into(),
                             generation: epoch,
                             bridge_generation: Some(epoch),
+                            binding_lease: None,
                         },
                         view: SessionView {
                             session_id: key.session_id.clone(),
@@ -2743,6 +3128,7 @@ mod tests {
                             selection: None,
                             capabilities,
                             queue: QueueView {
+                                unparsed_items: 0,
                                 known: true,
                                 paused: Some(false),
                                 ..Default::default()
@@ -2898,13 +3284,18 @@ mod tests {
         );
         fake.release.notify_one();
         tokio::time::timeout(Duration::from_secs(2), async {
-            while fake.sent.lock().unwrap().is_empty() {
+            while fake.a_activations.load(Ordering::SeqCst) < 2
+                || fake.a_bound.load(Ordering::SeqCst) != 2
+            {
                 tokio::task::yield_now().await;
             }
         })
         .await
         .expect("A must reactivate after reconnect without another event");
-        assert_eq!(*fake.sent.lock().unwrap(), vec!["a"]);
+        assert!(
+            fake.sent.lock().unwrap().is_empty(),
+            "无证入队不得因重连自动发送"
+        );
         assert_eq!(fake.a_activations.load(Ordering::SeqCst), 2);
         assert_eq!(fake.max_active.load(Ordering::SeqCst), 1);
         tokio::time::timeout(Duration::from_secs(2), async {
@@ -3257,7 +3648,8 @@ mod tests {
                     execution_id: None,
                     terminal: true,
                     revision: 100,
-                    generation: 1
+                    generation: 1,
+                    result_type: Some("success".into()),
                 }
             )
             .unwrap());
@@ -4635,8 +5027,10 @@ mod tests {
             request_id: "p".into(),
             item_id: item.item_id,
             expected_version: item.item_version,
-            confirm_stop: true,
-            expected_execution_id: Some("A".into()),
+            // F02：空闲直发只允许 confirm_stop=false 且 expected=None 的请求；
+            // 本用例验证的是「发送认领后截止」而非停止确认。
+            confirm_stop: false,
+            expected_execution_id: None,
             held_queue: None,
         };
         let result = svc
@@ -5405,6 +5799,1451 @@ mod tests {
         assert!(!view.auto_drain);
         assert_eq!(view.items[0].item_id, items[0].item_id);
     }
+
+    // ==== F02：确认绑定的回合在服务端新鲜视图中已失效时，不得改为空闲直发 ====
+    // 缺陷：`prioritize_inner` 只在 `activeWorks` 非空时核对 `expected_execution_id`；
+    // 客户端带 A 的确认、服务端首读已空闲时，旧实现会跳过 stop 直接发送所选项。
+    // 下面用可控回合形状 host 记录 stop/send 调用，锁死「确认停止失效 = 0/0 且队列项
+    // 保留」，同时保留正常路径「A 在场 → stop 1 + send 1」。
+
+    /// 可控回合形状 host：`works` 代表**当次新鲜视图**里的 activeWorks；stop/send
+    /// 只记录调用（含 stop 的执行 ID），不写真实端口——被拒绝时断言 0 次。
+    struct TurnShapeHost {
+        inner: Arc<Fake>,
+        works: Mutex<Vec<ActiveWork>>,
+        /// F06：当次新鲜视图里的官方队列形状（inputRouting 与 items）。
+        queue: Mutex<(Option<InputRoutingView>, Vec<QueueItemView>)>,
+        queue_known: AtomicBool,
+        /// F06：stop 端口返回前替换官方队列（模拟停止后队列变化）。
+        after_stop_queue: Mutex<Option<(Option<InputRoutingView>, Vec<QueueItemView>)>>,
+        after_stop_known: Mutex<Option<bool>>,
+        stop_executions: Mutex<Vec<String>>,
+        send_calls: std::sync::atomic::AtomicUsize,
+        sent_held: Mutex<Vec<Option<HeldQueueChoice>>>,
+        /// F06 轮 2：服务层交给插队 send 端口的队列期待值（断言 plumbing）。
+        send_expectations: Mutex<Vec<PriorityQueueExpectation>>,
+        /// F06 轮 2：模拟命令层在最终写前发现队列漂移并 BeforeWrite 拒绝。
+        send_before_write_mismatch: std::sync::atomic::AtomicBool,
+        /// **C01**：模拟命令层写前拒绝时携带的冻结码（`Some` 优先于
+        /// `send_before_write_mismatch`；用于覆盖 not_ready 等非 invalid_action 的
+        /// 写前拒绝）。
+        send_before_write_error: Mutex<Option<&'static str>>,
+        /// **C01**：把当次视图标记为「有 N 条官方条目未解析」（丢条投影）。
+        /// `0` = 完整投影；`> 0` 时插队路径必须在任何 stop/send 之前拒绝。
+        unparsed: std::sync::atomic::AtomicUsize,
+    }
+
+    impl QueueHostPort for TurnShapeHost {
+        fn session_lock(&self, key: &TargetKey) -> Arc<tokio::sync::Mutex<()>> {
+            self.inner.session_lock(key)
+        }
+        fn read<'a>(
+            &'a self,
+            key: &'a TargetKey,
+            timeout: Duration,
+        ) -> BoxFuture<'a, ZResult<BoundQueueSession>> {
+            Box::pin(async move {
+                let mut bound = self.inner.read(key, timeout).await?;
+                bound.view.control = Some(ControlView {
+                    active_works: self.works.lock().unwrap().clone(),
+                });
+                let (routing, items) = self.queue.lock().unwrap().clone();
+                bound.view.input_routing = routing;
+                bound.view.queue.items = items;
+                bound.view.queue.known = self.queue_known.load(Ordering::SeqCst);
+                bound.view.queue.unparsed_items = self.unparsed.load(Ordering::SeqCst);
+                Ok(bound)
+            })
+        }
+        fn refresh_target<'a>(
+            &'a self,
+            key: &'a TargetKey,
+            timeout: Duration,
+        ) -> BoxFuture<'a, ZResult<BoundTarget>> {
+            self.inner.refresh_target(key, timeout)
+        }
+        fn send_prepared<'a>(
+            &'a self,
+            ctx: &'a ActionContext,
+            target: &'a BoundTarget,
+            _body: &'a PreparedSend,
+            held: Option<&'a HeldQueueChoice>,
+        ) -> BoxFuture<'a, super::super::super::command::PreparedResult<ActionReceipt>> {
+            Box::pin(async move {
+                self.send_calls.fetch_add(1, Ordering::SeqCst);
+                self.sent_held.lock().unwrap().push(held.cloned());
+                Ok(ActionReceipt {
+                    action_id: ctx.action_id.clone(),
+                    session_id: target.session_id.clone(),
+                    generation: target.generation,
+                    state: ActionState::Accepted,
+                    reason_code: None,
+                    send_admission: Some(SendAdmission {
+                        delivery: SendDelivery::StartNow,
+                        input_id: "B-input".into(),
+                    }),
+                })
+            })
+        }
+        fn send_prepared_priority<'a>(
+            &'a self,
+            ctx: &'a ActionContext,
+            target: &'a BoundTarget,
+            body: &'a PreparedSend,
+            held: Option<&'a HeldQueueChoice>,
+            expected_queue: &'a PriorityQueueExpectation,
+            _send_state: (bool, tokio::time::Instant),
+        ) -> BoxFuture<'a, super::super::super::command::PreparedResult<ActionReceipt>> {
+            Box::pin(async move {
+                self.send_expectations
+                    .lock()
+                    .unwrap()
+                    .push(expected_queue.clone());
+                if let Some(code) = *self.send_before_write_error.lock().unwrap() {
+                    return Err(
+                        super::super::super::command::PreparedDispatchError::BeforeWrite(
+                            ZcodeError::of(code),
+                        ),
+                    );
+                }
+                if self.send_before_write_mismatch.load(Ordering::SeqCst) {
+                    return Err(
+                        super::super::super::command::PreparedDispatchError::BeforeWrite(
+                            ZcodeError::of(codes::INVALID_ACTION),
+                        ),
+                    );
+                }
+                self.send_prepared(ctx, target, body, held).await
+            })
+        }
+        fn stop<'a>(
+            &'a self,
+            ctx: &'a ActionContext,
+            target: &'a BoundTarget,
+            execution: &'a str,
+        ) -> BoxFuture<'a, super::super::super::command::PreparedResult<ActionReceipt>> {
+            Box::pin(async move {
+                self.stop_executions
+                    .lock()
+                    .unwrap()
+                    .push(execution.to_owned());
+                // 停止后宿主进入空闲：后续新鲜读取用于校验「可发送」。
+                *self.works.lock().unwrap() = vec![];
+                if let Some((routing, items)) = self.after_stop_queue.lock().unwrap().take() {
+                    *self.queue.lock().unwrap() = (routing, items);
+                }
+                if let Some(known) = self.after_stop_known.lock().unwrap().take() {
+                    self.queue_known.store(known, Ordering::SeqCst);
+                }
+                Ok(ActionReceipt {
+                    action_id: ctx.action_id.clone(),
+                    session_id: target.session_id.clone(),
+                    generation: target.generation,
+                    state: ActionState::Confirmed,
+                    reason_code: None,
+                    send_admission: None,
+                })
+            })
+        }
+        fn receipt<'a>(
+            &'a self,
+            action: &'a str,
+            device: &'a str,
+        ) -> BoxFuture<'a, ZResult<Option<ActionReceipt>>> {
+            self.inner.receipt(action, device)
+        }
+    }
+
+    fn turn_shape_setup(
+        works: Vec<ActiveWork>,
+    ) -> (
+        Arc<ZcodeQueueService>,
+        Arc<TurnShapeHost>,
+        SqlLocalQueueStore,
+    ) {
+        let fake = Arc::new(Fake {
+            sent: Mutex::new(vec![]),
+            busy: Mutex::new(false),
+            lock: Arc::new(tokio::sync::Mutex::new(())),
+            receipts: Mutex::new(std::collections::BTreeMap::new()),
+            terminal_after_send: AtomicBool::new(false),
+            delivery: SendDelivery::StartNow,
+            changed_path_after_send: AtomicBool::new(false),
+            revision: std::sync::atomic::AtomicU64::new(1),
+            bound: AtomicBool::new(true),
+            refresh_calls: std::sync::atomic::AtomicUsize::new(0),
+            activate_calls: std::sync::atomic::AtomicUsize::new(0),
+            activate_failures: std::sync::atomic::AtomicUsize::new(0),
+            identity: None,
+            blocked_session: AtomicBool::new(false),
+            read_calls: std::sync::atomic::AtomicUsize::new(0),
+            read_failures: std::sync::atomic::AtomicUsize::new(0),
+            refresh_failures: std::sync::atomic::AtomicUsize::new(0),
+            send_failure: Mutex::new(None),
+        });
+        let store = SqlLocalQueueStore::new(DeviceStore::memory());
+        let host = Arc::new(TurnShapeHost {
+            inner: fake,
+            works: Mutex::new(works),
+            queue: Mutex::new((None, vec![])),
+            queue_known: AtomicBool::new(true),
+            after_stop_queue: Mutex::new(None),
+            after_stop_known: Mutex::new(None),
+            stop_executions: Mutex::new(vec![]),
+            send_calls: std::sync::atomic::AtomicUsize::new(0),
+            sent_held: Mutex::new(vec![]),
+            send_expectations: Mutex::new(vec![]),
+            send_before_write_mismatch: std::sync::atomic::AtomicBool::new(false),
+            send_before_write_error: Mutex::new(None),
+            unparsed: std::sync::atomic::AtomicUsize::new(0),
+        });
+        let svc = Arc::new(ZcodeQueueService::new(
+            store.clone(),
+            host.clone(),
+            Arc::new(Gate),
+        ));
+        (svc, host, store)
+    }
+
+    async fn enqueue_priority_item(
+        svc: &Arc<ZcodeQueueService>,
+        actor: &QueueActor,
+        request_id: &str,
+        text: &str,
+    ) -> EnqueueReceipt {
+        svc.enqueue(EnqueueCommand {
+            request_id: request_id.into(),
+            actor: actor.clone(),
+            session_id: "session".into(),
+            workspace_path: "/synthetic".into(),
+            workspace_identity: None,
+            draft: QueueDraft {
+                text: text.into(),
+                attachments: vec![],
+            },
+            prepared: PreparedSend::from_stored(text.into()).unwrap(),
+            edited_from: None,
+        })
+        .await
+        .unwrap()
+    }
+
+    fn confirm_stop_cmd(
+        receipt: &EnqueueReceipt,
+        expected: Option<&str>,
+    ) -> super::super::types::PriorityCommand {
+        super::super::types::PriorityCommand {
+            request_id: "priority".into(),
+            item_id: receipt.item_id.clone(),
+            expected_version: receipt.item_version,
+            confirm_stop: true,
+            expected_execution_id: expected.map(str::to_owned),
+            held_queue: None,
+        }
+    }
+
+    fn assert_zero_ports_and_item_queued(
+        host: &TurnShapeHost,
+        store: &SqlLocalQueueStore,
+        actor: &QueueActor,
+        item_id: &str,
+    ) {
+        assert!(
+            host.stop_executions.lock().unwrap().is_empty(),
+            "不得调用 stop 端口: {:?}",
+            host.stop_executions.lock().unwrap()
+        );
+        assert_eq!(
+            host.send_calls.load(Ordering::SeqCst),
+            0,
+            "不得调用 send 端口"
+        );
+        let view = store
+            .view(
+                actor,
+                &TargetKey {
+                    session_id: "session".into(),
+                },
+            )
+            .unwrap();
+        assert!(
+            view.items
+                .iter()
+                .any(|item| item.item_id == item_id && item.state == QueueItemState::Queued),
+            "队列项必须保持待发: {:?}",
+            view.items
+                .iter()
+                .map(|item| (&item.item_id, &item.state))
+                .collect::<Vec<_>>()
+        );
+    }
+
+    async fn prioritize_err(
+        svc: &Arc<ZcodeQueueService>,
+        actor: &QueueActor,
+        cmd: super::super::types::PriorityCommand,
+    ) -> crate::services::zcode_control::ZcodeError {
+        match svc.prioritize(actor, cmd).await {
+            Ok(_) => panic!("目标已变化的确认停止必须被拒绝（零 stop/send）"),
+            Err(error) => error,
+        }
+    }
+
+    #[tokio::test]
+    async fn f02_confirmed_stop_never_sends_when_fresh_view_is_idle() {
+        // 客户端仍看到 A 并带 A 的确认，但服务端首读已空闲（A 刚结束）。
+        let (svc, host, store) = turn_shape_setup(vec![]);
+        let actor = QueueActor {
+            device_id: "d".into(),
+            device_name: "phone".into(),
+        };
+        let item = enqueue_priority_item(&svc, &actor, "B", "B").await;
+        let error = prioritize_err(&svc, &actor, confirm_stop_cmd(&item, Some("A"))).await;
+        assert_eq!(error.code, codes::STOP_TARGET_CHANGED);
+        assert_zero_ports_and_item_queued(&host, &store, &actor, &item.item_id);
+    }
+
+    #[tokio::test]
+    async fn f02_confirmed_stop_never_sends_when_target_turn_is_now_b() {
+        let (svc, host, store) = turn_shape_setup(vec![ActiveWork {
+            source_command_id: None,
+            kind: "primaryTurn".into(),
+            foreground_execution_id: Some("B".into()),
+        }]);
+        let actor = QueueActor {
+            device_id: "d".into(),
+            device_name: "phone".into(),
+        };
+        let item = enqueue_priority_item(&svc, &actor, "B", "B").await;
+        let error = prioritize_err(&svc, &actor, confirm_stop_cmd(&item, Some("A"))).await;
+        assert_eq!(error.code, codes::STOP_TARGET_CHANGED);
+        assert_zero_ports_and_item_queued(&host, &store, &actor, &item.item_id);
+    }
+
+    #[tokio::test]
+    async fn f02_confirmed_stop_never_sends_when_multiple_primary_turns_remain() {
+        let (svc, host, store) = turn_shape_setup(vec![
+            ActiveWork {
+                source_command_id: None,
+                kind: "primaryTurn".into(),
+                foreground_execution_id: Some("A".into()),
+            },
+            ActiveWork {
+                source_command_id: None,
+                kind: "primaryTurn".into(),
+                foreground_execution_id: Some("B".into()),
+            },
+        ]);
+        let actor = QueueActor {
+            device_id: "d".into(),
+            device_name: "phone".into(),
+        };
+        let item = enqueue_priority_item(&svc, &actor, "B", "B").await;
+        let error = prioritize_err(&svc, &actor, confirm_stop_cmd(&item, Some("A"))).await;
+        assert_eq!(error.code, codes::TARGET_AMBIGUOUS);
+        assert_zero_ports_and_item_queued(&host, &store, &actor, &item.item_id);
+    }
+
+    #[tokio::test]
+    async fn f02_confirmed_stop_never_sends_when_bound_turn_has_other_work() {
+        // A 仍在，但同时出现非 primaryTurn 工作：无法唯一确定要终止的回合。
+        let (svc, host, store) = turn_shape_setup(vec![
+            ActiveWork {
+                source_command_id: None,
+                kind: "primaryTurn".into(),
+                foreground_execution_id: Some("A".into()),
+            },
+            ActiveWork {
+                source_command_id: None,
+                kind: "subAgent".into(),
+                foreground_execution_id: Some("S1".into()),
+            },
+        ]);
+        let actor = QueueActor {
+            device_id: "d".into(),
+            device_name: "phone".into(),
+        };
+        let item = enqueue_priority_item(&svc, &actor, "B", "B").await;
+        let error = prioritize_err(&svc, &actor, confirm_stop_cmd(&item, Some("A"))).await;
+        assert_eq!(error.code, codes::TARGET_AMBIGUOUS);
+        assert_zero_ports_and_item_queued(&host, &store, &actor, &item.item_id);
+    }
+
+    #[tokio::test]
+    async fn f02_confirmed_stop_still_stops_once_and_sends_once_when_turn_is_bound() {
+        let (svc, host, store) = turn_shape_setup(vec![ActiveWork {
+            source_command_id: None,
+            kind: "primaryTurn".into(),
+            foreground_execution_id: Some("A".into()),
+        }]);
+        let actor = QueueActor {
+            device_id: "d".into(),
+            device_name: "phone".into(),
+        };
+        let item = enqueue_priority_item(&svc, &actor, "B", "B").await;
+        let operation = svc
+            .prioritize(&actor, confirm_stop_cmd(&item, Some("A")))
+            .await
+            .unwrap();
+        assert_eq!(
+            operation.state,
+            super::super::types::QueueOperationState::Completed
+        );
+        assert_eq!(*host.stop_executions.lock().unwrap(), vec!["A".to_owned()]);
+        assert_eq!(host.send_calls.load(Ordering::SeqCst), 1);
+        let view = store
+            .view(
+                &actor,
+                &TargetKey {
+                    session_id: "session".into(),
+                },
+            )
+            .unwrap();
+        assert!(
+            view.items.is_empty(),
+            "正常路径的所选项已发送，不再留在待发视图: {:?}",
+            view.items
+                .iter()
+                .map(|item| (&item.item_id, &item.state))
+                .collect::<Vec<_>>()
+        );
+    }
+
+    /// F06：官方队列项（测试只关心身份/顺序与可写状态）。
+    fn official_queue_items(ids: &[&str]) -> Vec<QueueItemView> {
+        ids.iter()
+            .enumerate()
+            .map(|(index, id)| QueueItemView {
+                input_id: (*id).to_owned(),
+                text: format!("queued {id}"),
+                position: Some(index as u32),
+                kind: Some("sendText".into()),
+                dispatch_state: Some("queued".into()),
+                has_attachments: false,
+            })
+            .collect()
+    }
+
+    fn choice_routing() -> Option<InputRoutingView> {
+        Some(InputRoutingView {
+            mode: "choice".into(),
+            reason_code: None,
+        })
+    }
+
+    fn start_now_routing() -> Option<crate::services::zcode_control::types::InputRoutingView> {
+        Some(crate::services::zcode_control::types::InputRoutingView {
+            mode: "startNow".into(),
+            reason_code: None,
+        })
+    }
+
+    fn held_queue_choice(disposition: HeldQueueDisposition, ids: &[&str]) -> HeldQueueChoice {
+        HeldQueueChoice {
+            disposition,
+            expected_queue_item_ids: ids.iter().map(|id| (*id).to_owned()).collect(),
+        }
+    }
+
+    fn stop_cmd_with_held(
+        receipt: &EnqueueReceipt,
+        expected: Option<&str>,
+        held: Option<HeldQueueChoice>,
+    ) -> super::super::types::PriorityCommand {
+        let mut cmd = confirm_stop_cmd(receipt, expected);
+        cmd.held_queue = held;
+        cmd
+    }
+
+    fn queued_item_state(
+        store: &SqlLocalQueueStore,
+        actor: &QueueActor,
+        item_id: &str,
+    ) -> Option<QueueItemState> {
+        store
+            .view(
+                actor,
+                &TargetKey {
+                    session_id: "session".into(),
+                },
+            )
+            .unwrap()
+            .items
+            .into_iter()
+            .find(|item| item.item_id == item_id)
+            .map(|item| item.state)
+    }
+
+    #[tokio::test]
+    async fn f06_priority_missing_held_queue_never_stops_or_sends() {
+        // 官方 choice + 非空队列，但请求没带处置：不得停止/发送，队列项保持待发。
+        let (svc, host, store) = turn_shape_setup(vec![ActiveWork {
+            source_command_id: None,
+            kind: "primaryTurn".into(),
+            foreground_execution_id: Some("A".into()),
+        }]);
+        *host.queue.lock().unwrap() = (choice_routing(), official_queue_items(&["q1", "q2"]));
+        let actor = QueueActor {
+            device_id: "d".into(),
+            device_name: "phone".into(),
+        };
+        let item = enqueue_priority_item(&svc, &actor, "B", "B").await;
+        let error = prioritize_err(&svc, &actor, confirm_stop_cmd(&item, Some("A"))).await;
+        assert_eq!(error.code, codes::INVALID_ACTION);
+        assert_zero_ports_and_item_queued(&host, &store, &actor, &item.item_id);
+    }
+
+    #[tokio::test]
+    async fn f06_priority_changed_held_queue_ids_never_stop_or_send() {
+        // 手机记录的官方队列项已变化（q2 → q3）：CAS 不匹配即拒绝，零 stop/send。
+        let (svc, host, store) = turn_shape_setup(vec![ActiveWork {
+            source_command_id: None,
+            kind: "primaryTurn".into(),
+            foreground_execution_id: Some("A".into()),
+        }]);
+        *host.queue.lock().unwrap() = (choice_routing(), official_queue_items(&["q1", "q2"]));
+        let actor = QueueActor {
+            device_id: "d".into(),
+            device_name: "phone".into(),
+        };
+        let item = enqueue_priority_item(&svc, &actor, "B", "B").await;
+        let error = prioritize_err(
+            &svc,
+            &actor,
+            stop_cmd_with_held(
+                &item,
+                Some("A"),
+                Some(held_queue_choice(
+                    HeldQueueDisposition::KeepQueueAndSend,
+                    &["q1", "q3"],
+                )),
+            ),
+        )
+        .await;
+        assert_eq!(error.code, codes::INVALID_ACTION);
+        assert_zero_ports_and_item_queued(&host, &store, &actor, &item.item_id);
+    }
+
+    #[tokio::test]
+    async fn f06_priority_reordered_held_queue_ids_never_stop_or_send() {
+        // 条目集合相同但顺序变化：顺序也是 CAS 的一部分，必须拒绝。
+        let (svc, host, store) = turn_shape_setup(vec![ActiveWork {
+            source_command_id: None,
+            kind: "primaryTurn".into(),
+            foreground_execution_id: Some("A".into()),
+        }]);
+        *host.queue.lock().unwrap() = (choice_routing(), official_queue_items(&["q1", "q2"]));
+        let actor = QueueActor {
+            device_id: "d".into(),
+            device_name: "phone".into(),
+        };
+        let item = enqueue_priority_item(&svc, &actor, "B", "B").await;
+        let error = prioritize_err(
+            &svc,
+            &actor,
+            stop_cmd_with_held(
+                &item,
+                Some("A"),
+                Some(held_queue_choice(
+                    HeldQueueDisposition::KeepQueueAndSend,
+                    &["q2", "q1"],
+                )),
+            ),
+        )
+        .await;
+        assert_eq!(error.code, codes::INVALID_ACTION);
+        assert_zero_ports_and_item_queued(&host, &store, &actor, &item.item_id);
+    }
+
+    #[tokio::test]
+    async fn f06_priority_rejects_held_queue_when_official_queue_is_not_choice() {
+        // 当前不是 choice+非空却携带处置：不回放陈旧处置，零 stop/send。
+        let (svc, host, store) = turn_shape_setup(vec![ActiveWork {
+            source_command_id: None,
+            kind: "primaryTurn".into(),
+            foreground_execution_id: Some("A".into()),
+        }]);
+        *host.queue.lock().unwrap() = (
+            Some(InputRoutingView {
+                mode: "startNow".into(),
+                reason_code: None,
+            }),
+            official_queue_items(&["q1"]),
+        );
+        let actor = QueueActor {
+            device_id: "d".into(),
+            device_name: "phone".into(),
+        };
+        let item = enqueue_priority_item(&svc, &actor, "B", "B").await;
+        let error = prioritize_err(
+            &svc,
+            &actor,
+            stop_cmd_with_held(
+                &item,
+                Some("A"),
+                Some(held_queue_choice(
+                    HeldQueueDisposition::KeepQueueAndSend,
+                    &["q1"],
+                )),
+            ),
+        )
+        .await;
+        assert_eq!(error.code, codes::INVALID_ACTION);
+        assert_zero_ports_and_item_queued(&host, &store, &actor, &item.item_id);
+    }
+
+    #[tokio::test]
+    async fn d23_jump_r04_missing_input_routing_with_non_empty_official_queue_never_stops_or_sends()
+    {
+        // R04：官方队列非空但 `inputRouting` 缺失 = 处置要求未知（不是「无需处置」）。
+        // 无法证明 choice/keep/clear 语义时必须在任何 stop/send 前拒绝；官方队列
+        // 不是空队列，不得据此先停当前回合再发所选项。
+        let (svc, host, store) = turn_shape_setup(vec![ActiveWork {
+            source_command_id: None,
+            kind: "primaryTurn".into(),
+            foreground_execution_id: Some("A".into()),
+        }]);
+        *host.queue.lock().unwrap() = (None, official_queue_items(&["q1", "q2"]));
+        let actor = QueueActor {
+            device_id: "d".into(),
+            device_name: "phone".into(),
+        };
+        let b = enqueue_priority_item(&svc, &actor, "B", "B").await;
+        let c = enqueue_priority_item(&svc, &actor, "C", "C").await;
+        let d = enqueue_priority_item(&svc, &actor, "D", "D").await;
+        let result = svc
+            .prioritize(&actor, confirm_stop_cmd(&c, Some("A")))
+            .await;
+        assert!(
+            host.stop_executions.lock().unwrap().is_empty(),
+            "路由未知时不得先停止当前回合，实际 stop: {:?}",
+            host.stop_executions.lock().unwrap()
+        );
+        assert_eq!(
+            host.send_calls.load(Ordering::SeqCst),
+            0,
+            "路由未知时不得发送所选项"
+        );
+        let error = match result {
+            Ok(_) => panic!("缺 inputRouting 且官方队列非空必须在任何 stop/send 前拒绝"),
+            Err(error) => error,
+        };
+        // R04 只约束「不得先停/发送」「剩余项原顺序」。拒绝码沿用既有冻结码即可：
+        // 本服务当前按 invalid_action（手机刷新后重新选择）拒绝，未知队列仍是
+        // not_ready；两者都是显式拒绝，绝不等于放行。
+        assert!(
+            error.is(codes::NOT_READY) || error.is(codes::INVALID_ACTION),
+            "缺 inputRouting 必须显式拒绝，实际: {error:?}"
+        );
+        assert_eq!(
+            queued_item_state(&store, &actor, &c.item_id),
+            Some(QueueItemState::Queued),
+            "被拒绝的所选项必须保持待发"
+        );
+        let view = store
+            .view(
+                &actor,
+                &TargetKey {
+                    session_id: "session".into(),
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            queued_previews(&view),
+            vec!["B", "C", "D"],
+            "拒绝后 B/C/D 必须完整保持原顺序"
+        );
+        let positions: Vec<u32> = view
+            .items
+            .iter()
+            .filter(|item| item.state == QueueItemState::Queued)
+            .map(|item| item.position)
+            .collect();
+        assert_eq!(positions, vec![1, 2, 3], "队位不得被改序");
+        let _ = (b, d);
+    }
+
+    #[tokio::test]
+    async fn d23_jump_r04_duplicate_official_input_ids_never_stop_or_send() {
+        // R04：官方队列返回重复 `inputId` 时身份不完整（同一 ID 不能唯一标定两项）。
+        // 路由已给出（auto）且不要求 heldQueue，但重复 ID 仍不得被当成可核对队列；
+        // 必须在任何 stop/send 前拒绝，并保持本地 B/C/D 原顺序。
+        let (svc, host, store) = turn_shape_setup(vec![ActiveWork {
+            source_command_id: None,
+            kind: "primaryTurn".into(),
+            foreground_execution_id: Some("A".into()),
+        }]);
+        *host.queue.lock().unwrap() = (
+            Some(InputRoutingView {
+                mode: "startNow".into(),
+                reason_code: None,
+            }),
+            official_queue_items(&["q-same", "q-same"]),
+        );
+        let actor = QueueActor {
+            device_id: "d".into(),
+            device_name: "phone".into(),
+        };
+        let b = enqueue_priority_item(&svc, &actor, "B", "B").await;
+        let c = enqueue_priority_item(&svc, &actor, "C", "C").await;
+        let d = enqueue_priority_item(&svc, &actor, "D", "D").await;
+        let result = svc
+            .prioritize(&actor, confirm_stop_cmd(&c, Some("A")))
+            .await;
+        assert!(
+            host.stop_executions.lock().unwrap().is_empty(),
+            "官方输入 ID 重复时不得先停止当前回合，实际 stop: {:?}",
+            host.stop_executions.lock().unwrap()
+        );
+        assert_eq!(
+            host.send_calls.load(Ordering::SeqCst),
+            0,
+            "官方输入 ID 重复时不得发送所选项"
+        );
+        let error = match result {
+            Ok(_) => panic!("重复官方输入 ID 必须在任何 stop/send 前拒绝"),
+            Err(error) => error,
+        };
+        // 重复 ID 让队列身份不完整，本服务按 invalid_action 拒绝（未知队列仍为
+        // not_ready）；两者都是显式拒绝，绝不等于放行。
+        assert!(
+            error.is(codes::NOT_READY) || error.is(codes::INVALID_ACTION),
+            "重复官方输入 ID 必须显式拒绝，实际: {error:?}"
+        );
+        assert_eq!(
+            queued_item_state(&store, &actor, &c.item_id),
+            Some(QueueItemState::Queued),
+            "被拒绝的所选项必须保持待发"
+        );
+        let view = store
+            .view(
+                &actor,
+                &TargetKey {
+                    session_id: "session".into(),
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            queued_previews(&view),
+            vec!["B", "C", "D"],
+            "拒绝后 B/C/D 必须完整保持原顺序"
+        );
+        let positions: Vec<u32> = view
+            .items
+            .iter()
+            .filter(|item| item.state == QueueItemState::Queued)
+            .map(|item| item.position)
+            .collect();
+        assert_eq!(positions, vec![1, 2, 3], "队位不得被改序");
+        let _ = (b, d);
+    }
+
+    #[tokio::test]
+    async fn d23_jump_unknown_queue_twice_never_stops_or_sends() {
+        let (svc, host, store) = turn_shape_setup(vec![ActiveWork {
+            source_command_id: None,
+            kind: "primaryTurn".into(),
+            foreground_execution_id: Some("A".into()),
+        }]);
+        host.queue_known.store(false, Ordering::SeqCst);
+        let actor = QueueActor {
+            device_id: "d".into(),
+            device_name: "phone".into(),
+        };
+        enqueue_priority_item(&svc, &actor, "B", "B").await;
+        let selected = enqueue_priority_item(&svc, &actor, "C", "C").await;
+        enqueue_priority_item(&svc, &actor, "D", "D").await;
+        let reads_before_priority = host.inner.read_calls.load(Ordering::SeqCst);
+        let result = svc
+            .prioritize(&actor, confirm_stop_cmd(&selected, Some("A")))
+            .await;
+        assert!(
+            result.is_err(),
+            "连续两次 known=false 不得被当成已知空队列: stop={} send={}",
+            host.stop_executions.lock().unwrap().len(),
+            host.send_calls.load(Ordering::SeqCst)
+        );
+        assert_eq!(result.err().unwrap().code, codes::NOT_READY);
+        assert_eq!(
+            host.inner.read_calls.load(Ordering::SeqCst) - reads_before_priority,
+            2
+        );
+        assert!(host.stop_executions.lock().unwrap().is_empty());
+        assert_eq!(host.send_calls.load(Ordering::SeqCst), 0);
+        let view = store
+            .view(
+                &actor,
+                &TargetKey {
+                    session_id: "session".into(),
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            view.items
+                .iter()
+                .map(|item| item.text_preview.as_str())
+                .collect::<Vec<_>>(),
+            vec!["B", "C", "D"]
+        );
+    }
+
+    #[tokio::test]
+    async fn d23_jump_known_to_unknown_after_stop_never_sends() {
+        let (svc, host, store) = turn_shape_setup(vec![ActiveWork {
+            source_command_id: None,
+            kind: "primaryTurn".into(),
+            foreground_execution_id: Some("A".into()),
+        }]);
+        *host.after_stop_known.lock().unwrap() = Some(false);
+        let actor = QueueActor {
+            device_id: "d".into(),
+            device_name: "phone".into(),
+        };
+        enqueue_priority_item(&svc, &actor, "B", "B").await;
+        let selected = enqueue_priority_item(&svc, &actor, "C", "C").await;
+        enqueue_priority_item(&svc, &actor, "D", "D").await;
+        let operation = svc
+            .prioritize(&actor, confirm_stop_cmd(&selected, Some("A")))
+            .await
+            .unwrap();
+        assert_eq!(
+            operation.state,
+            super::super::types::QueueOperationState::Unknown
+        );
+        assert_eq!(*host.stop_executions.lock().unwrap(), vec!["A"]);
+        assert_eq!(host.send_calls.load(Ordering::SeqCst), 0);
+        let view = store
+            .view(
+                &actor,
+                &TargetKey {
+                    session_id: "session".into(),
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            view.items
+                .iter()
+                .map(|item| item.text_preview.as_str())
+                .collect::<Vec<_>>(),
+            vec!["B", "C", "D"]
+        );
+    }
+
+    #[tokio::test]
+    async fn f06_priority_never_sends_when_queue_changes_after_confirmed_stop() {
+        // 停止成功后、发送前的复核发现官方队列条目已换：只 stop 一次，零 send，
+        // 操作如实落 unknown（要求人工核对），本地项不得被标成功。
+        let (svc, host, store) = turn_shape_setup(vec![ActiveWork {
+            source_command_id: None,
+            kind: "primaryTurn".into(),
+            foreground_execution_id: Some("A".into()),
+        }]);
+        *host.queue.lock().unwrap() = (choice_routing(), official_queue_items(&["q1"]));
+        *host.after_stop_queue.lock().unwrap() =
+            Some((choice_routing(), official_queue_items(&["q2"])));
+        let actor = QueueActor {
+            device_id: "d".into(),
+            device_name: "phone".into(),
+        };
+        let item = enqueue_priority_item(&svc, &actor, "B", "B").await;
+        let operation = svc
+            .prioritize(
+                &actor,
+                stop_cmd_with_held(
+                    &item,
+                    Some("A"),
+                    Some(held_queue_choice(
+                        HeldQueueDisposition::KeepQueueAndSend,
+                        &["q1"],
+                    )),
+                ),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            operation.state,
+            super::super::types::QueueOperationState::Unknown
+        );
+        assert_eq!(*host.stop_executions.lock().unwrap(), vec!["A".to_owned()]);
+        assert_eq!(
+            host.send_calls.load(Ordering::SeqCst),
+            0,
+            "停止后队列已变，不得发送"
+        );
+        assert_eq!(
+            queued_item_state(&store, &actor, &item.item_id),
+            Some(QueueItemState::Queued),
+            "未发送的本地项必须保持待发（人工核对后由用户处置）"
+        );
+        assert!(host.sent_held.lock().unwrap().is_empty(), "send 端口零调用");
+    }
+
+    /// **C01 / R04-A3**：首次新鲜视图的队列投影**丢条**（官方 `items` 里有条目
+    /// 解析不出来）时，插队必须在任何 stop/send 之前拒绝。
+    ///
+    /// 反例（修复前）：`validated_held_queue` 只查 `queue.known`，而
+    /// `PriorityQueueExpectation::capture` 会把**残缺**的 ID 列表当作期望身份；
+    /// 于是一个「官方队列比手机看到的多一条」的现场会被当成完整队列放行，
+    /// 先停当前回合、再发出所选消息。
+    #[tokio::test]
+    async fn c01_incomplete_official_queue_never_stops_or_sends() {
+        let (svc, host, store) = turn_shape_setup(vec![ActiveWork {
+            source_command_id: None,
+            kind: "primaryTurn".into(),
+            foreground_execution_id: Some("A".into()),
+        }]);
+        // 展示面看到一条，但官方还有一条解析不出来（丢条投影）。
+        //
+        // 关键：这里用 `start_now` 路由且**不要求** held_queue —— 旧守卫
+        // （`validated_held_queue` 只查 known、`requires_choice` 只看 choice+非空）
+        // 在这种形态下会全部通过，唯一会拒绝的就是本轮新增的「投影完整」事实。
+        // 用 `choice` 且不带处置会让旧代码也报 INVALID_ACTION，测试就会假绿。
+        *host.queue.lock().unwrap() = (start_now_routing(), official_queue_items(&["q1"]));
+        host.unparsed.store(1, Ordering::SeqCst);
+        let actor = QueueActor {
+            device_id: "d".into(),
+            device_name: "phone".into(),
+        };
+        let b = enqueue_priority_item(&svc, &actor, "B", "B").await;
+        let c = enqueue_priority_item(&svc, &actor, "C", "C").await;
+        let d = enqueue_priority_item(&svc, &actor, "D", "D").await;
+
+        let result = svc
+            .prioritize(&actor, confirm_stop_cmd(&c, Some("A")))
+            .await;
+        assert!(
+            host.stop_executions.lock().unwrap().is_empty(),
+            "丢条投影下不得先停止当前回合，实际 stop: {:?}",
+            host.stop_executions.lock().unwrap()
+        );
+        assert_eq!(
+            host.send_calls.load(Ordering::SeqCst),
+            0,
+            "丢条投影下不得发送所选项"
+        );
+        let error = match result {
+            Ok(_) => panic!("丢条投影必须在任何 stop/send 之前拒绝"),
+            Err(error) => error,
+        };
+        assert!(
+            error.is(codes::NOT_READY) || error.is(codes::INVALID_ACTION),
+            "丢条投影必须显式拒绝，实际: {error:?}"
+        );
+        assert_eq!(
+            queued_item_state(&store, &actor, &c.item_id),
+            Some(QueueItemState::Queued),
+            "被拒绝的所选项必须保持待发"
+        );
+        let view = store
+            .view(
+                &actor,
+                &TargetKey {
+                    session_id: "session".into(),
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            queued_previews(&view),
+            vec!["B", "C", "D"],
+            "拒绝后 B/C/D 必须完整保持原顺序"
+        );
+        let _ = (b, d);
+    }
+
+    /// **C01 正例**：投影完整时插队仍然「最多停一次、只发所选一条」（防过度收紧）。
+    #[tokio::test]
+    async fn c01_complete_official_queue_priority_stops_once_and_sends_selected() {
+        let (svc, host, store) = turn_shape_setup(vec![ActiveWork {
+            source_command_id: None,
+            kind: "primaryTurn".into(),
+            foreground_execution_id: Some("A".into()),
+        }]);
+        *host.queue.lock().unwrap() = (start_now_routing(), official_queue_items(&[]));
+        let actor = QueueActor {
+            device_id: "d".into(),
+            device_name: "phone".into(),
+        };
+        enqueue_priority_item(&svc, &actor, "B", "B").await;
+        let c = enqueue_priority_item(&svc, &actor, "C", "C").await;
+        enqueue_priority_item(&svc, &actor, "D", "D").await;
+
+        let operation = svc
+            .prioritize(&actor, confirm_stop_cmd(&c, Some("A")))
+            .await
+            .unwrap();
+        assert_eq!(
+            operation.state,
+            super::super::types::QueueOperationState::Completed
+        );
+        assert_eq!(
+            *host.stop_executions.lock().unwrap(),
+            vec!["A".to_owned()],
+            "恰好停止一次当前回合"
+        );
+        assert_eq!(
+            host.send_calls.load(Ordering::SeqCst),
+            1,
+            "只发送所选的那一条"
+        );
+        let view = store
+            .view(
+                &actor,
+                &TargetKey {
+                    session_id: "session".into(),
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            view.items
+                .iter()
+                .filter(|item| item.state == QueueItemState::Queued)
+                .map(|item| item.text_preview.as_str())
+                .collect::<Vec<_>>(),
+            vec!["B", "D"],
+            "其余项保持原顺序"
+        );
+    }
+
+    #[tokio::test]
+    async fn f06r1_priority_stop_detects_queue_drift_without_held_queue() {
+        // review 轮 1 Major 1：非 choice 队列（两次都不要求 held_queue）也必须比较
+        // 停止前后的 known + 有序 ID；[q1]→[q2] → send 0、unknown、本地项仍 queued。
+        let (svc, host, store) = turn_shape_setup(vec![ActiveWork {
+            source_command_id: None,
+            kind: "primaryTurn".into(),
+            foreground_execution_id: Some("A".into()),
+        }]);
+        *host.queue.lock().unwrap() = (start_now_routing(), official_queue_items(&["q1"]));
+        *host.after_stop_queue.lock().unwrap() =
+            Some((start_now_routing(), official_queue_items(&["q2"])));
+        let actor = QueueActor {
+            device_id: "d".into(),
+            device_name: "phone".into(),
+        };
+        let item = enqueue_priority_item(&svc, &actor, "B", "B").await;
+        let operation = svc
+            .prioritize(&actor, confirm_stop_cmd(&item, Some("A")))
+            .await
+            .unwrap();
+        assert_eq!(
+            operation.state,
+            super::super::types::QueueOperationState::Unknown
+        );
+        assert_eq!(*host.stop_executions.lock().unwrap(), vec!["A".to_owned()]);
+        assert_eq!(
+            host.send_calls.load(Ordering::SeqCst),
+            0,
+            "非 choice 队列条目变化同样不得发送"
+        );
+        assert_eq!(
+            queued_item_state(&store, &actor, &item.item_id),
+            Some(QueueItemState::Queued),
+            "未发送的本地项必须保持待发"
+        );
+        assert!(host.sent_held.lock().unwrap().is_empty(), "send 端口零调用");
+    }
+
+    #[tokio::test]
+    async fn f06r2_priority_send_before_write_queue_drift_is_unknown_not_sent() {
+        // review 轮 2：服务层复核通过后、命令层最终写前发现队列已变（q1→q2）。
+        // 注入的插队 send 端口模拟命令层 BeforeWrite(invalid_action)：send 0 帧、
+        // operation unknown、本地项仍 queued；服务层确实把动作前期待值传了下来。
+        let (svc, host, store) = turn_shape_setup(vec![ActiveWork {
+            source_command_id: None,
+            kind: "primaryTurn".into(),
+            foreground_execution_id: Some("A".into()),
+        }]);
+        *host.queue.lock().unwrap() = (start_now_routing(), official_queue_items(&["q1"]));
+        host.send_before_write_mismatch
+            .store(true, Ordering::SeqCst);
+        let actor = QueueActor {
+            device_id: "d".into(),
+            device_name: "phone".into(),
+        };
+        let item = enqueue_priority_item(&svc, &actor, "B", "B").await;
+        let operation = svc
+            .prioritize(&actor, confirm_stop_cmd(&item, Some("A")))
+            .await
+            .unwrap();
+        assert_eq!(
+            operation.state,
+            super::super::types::QueueOperationState::Unknown
+        );
+        assert_eq!(*host.stop_executions.lock().unwrap(), vec!["A".to_owned()]);
+        assert_eq!(
+            host.send_calls.load(Ordering::SeqCst),
+            0,
+            "命令层写前拒绝必须零 send 帧"
+        );
+        assert_eq!(
+            queued_item_state(&store, &actor, &item.item_id),
+            Some(QueueItemState::Queued),
+            "未发送的本地项必须保持待发"
+        );
+        assert_eq!(
+            host.send_expectations.lock().unwrap().clone(),
+            vec![PriorityQueueExpectation {
+                known: true,
+                item_ids: vec!["q1".to_owned()],
+                held: None,
+            }],
+            "服务层必须把动作前核验过的官方队列身份交给插队 send 端口"
+        );
+    }
+
+    #[tokio::test]
+    async fn c01_priority_stop_confirmed_before_write_not_ready_is_unknown_queued() {
+        // C01：停已确认后，命令层任何写前拒绝（不再只认 invalid_action）都必须按
+        // 「回合已停、消息未发」落 unknown：本地项回 queued（版本推进、不冒充失败/完成），
+        // priority_request 屏障与暂停保留，供人工核对；且零 send 帧。
+        let (svc, host, store) = turn_shape_setup(vec![ActiveWork {
+            source_command_id: None,
+            kind: "primaryTurn".into(),
+            foreground_execution_id: Some("A".into()),
+        }]);
+        *host.queue.lock().unwrap() = (start_now_routing(), official_queue_items(&["q1"]));
+        *host.send_before_write_error.lock().unwrap() = Some(codes::NOT_READY);
+        let actor = QueueActor {
+            device_id: "d".into(),
+            device_name: "phone".into(),
+        };
+        let item = enqueue_priority_item(&svc, &actor, "B", "B").await;
+        let operation = svc
+            .prioritize(&actor, confirm_stop_cmd(&item, Some("A")))
+            .await
+            .unwrap();
+        assert_eq!(
+            operation.state,
+            super::super::types::QueueOperationState::Unknown,
+            "停已确认 + 写前 not_ready 必须落 unknown，不得是 failed/completed"
+        );
+        assert_eq!(*host.stop_executions.lock().unwrap(), vec!["A".to_owned()]);
+        assert_eq!(
+            host.send_calls.load(Ordering::SeqCst),
+            0,
+            "命令层写前拒绝必须零 send 帧"
+        );
+        let key = TargetKey {
+            session_id: "session".into(),
+        };
+        let view = store.view(&actor, &key).unwrap();
+        assert_eq!(
+            view.pause_reason.as_deref(),
+            Some("unknown"),
+            "unknown 必须暂停自动派发"
+        );
+        let kept = view
+            .items
+            .iter()
+            .find(|entry| entry.item_id == item.item_id)
+            .expect("未发送的本地项必须仍在队列里");
+        assert_eq!(
+            kept.state,
+            QueueItemState::Queued,
+            "写前拒绝不得把本地项标成失败/完成"
+        );
+        assert_eq!(
+            kept.item_version,
+            item.item_version + 2,
+            "claim 与回队各推进一次版本，不得回退/重置"
+        );
+        assert!(
+            store.has_review_barrier(&key).unwrap(),
+            "priority_request 屏障必须保留（unknown + stop_claimed + queued）"
+        );
+        let stored = store.operation(&actor, "priority").unwrap().unwrap();
+        assert_eq!(
+            stored.state,
+            super::super::types::QueueOperationState::Unknown
+        );
+        let failure = stored
+            .stop_failure
+            .expect("unknown 必须携带停止失败事实供人工核对");
+        assert_eq!(failure.phase, "before_write");
+        assert_eq!(failure.code, codes::NOT_READY);
+    }
+
+    #[tokio::test]
+    async fn c01_stop_confirmed_attachment_loss_after_claim_is_unknown_queued() {
+        // C01：停已确认、claim 之后附件失效（在 send 端口之前发现）。旧实现按普通
+        // SendFailed 收口并清掉 priority_request 屏障；现在必须落 unknown、本地项回
+        // queued、屏障保留（回合已经停了，发送意图只能人工核对）。
+        let tmp = tempfile::tempdir().unwrap();
+        let workspace = tmp.path().to_string_lossy().into_owned();
+        let dir = crate::remote::attachments::attachment_dir(tmp.path(), "session");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("c01-attachment.txt");
+        std::fs::write(&path, b"synthetic").unwrap();
+        let (_svc, host, store) = turn_shape_setup(vec![ActiveWork {
+            source_command_id: None,
+            kind: "primaryTurn".into(),
+            foreground_execution_id: Some("A".into()),
+        }]);
+        let key = TargetKey {
+            session_id: "session".into(),
+        };
+        let host = Arc::new(TempTurnShapeHost {
+            inner: host,
+            path: workspace.clone(),
+        });
+        let svc = Arc::new(ZcodeQueueService::new(
+            store.clone(),
+            host.clone(),
+            Arc::new(Gate),
+        ));
+        *host.inner.queue.lock().unwrap() = (start_now_routing(), official_queue_items(&["q1"]));
+        let actor = QueueActor {
+            device_id: "d".into(),
+            device_name: "phone".into(),
+        };
+        let item = svc
+            .enqueue(EnqueueCommand {
+                request_id: "c01-attachment-item".into(),
+                actor: actor.clone(),
+                session_id: key.session_id.clone(),
+                workspace_path: workspace,
+                workspace_identity: None,
+                draft: QueueDraft {
+                    text: "B".into(),
+                    attachments: vec![super::super::types::QueuedAttachment {
+                        name: "c01-attachment.txt".into(),
+                        path: path.to_string_lossy().into_owned(),
+                        is_image: false,
+                    }],
+                },
+                prepared: PreparedSend::from_stored("B".into()).unwrap(),
+                edited_from: None,
+            })
+            .await
+            .unwrap();
+        // claim 之后、发送端口之前删掉附件：stop 已确认，send 从未尝试。
+        *svc.before_priority_port.lock().unwrap() = Some(Arc::new(move |stage| {
+            if stage == "send" {
+                std::fs::remove_file(&path).unwrap();
+            }
+        }));
+        let operation = svc
+            .prioritize(&actor, confirm_stop_cmd(&item, Some("A")))
+            .await
+            .unwrap();
+        assert_eq!(
+            operation.state,
+            super::super::types::QueueOperationState::Unknown,
+            "停已确认 + claim 后附件失效必须落 unknown，不得按普通 SendFailed 收口"
+        );
+        assert_eq!(
+            *host.inner.stop_executions.lock().unwrap(),
+            vec!["A".to_owned()]
+        );
+        assert_eq!(
+            host.inner.send_calls.load(Ordering::SeqCst),
+            0,
+            "附件已失效：零 send 帧"
+        );
+        let view = store.view(&actor, &key).unwrap();
+        assert_eq!(view.pause_reason.as_deref(), Some("unknown"));
+        let kept = view
+            .items
+            .iter()
+            .find(|entry| entry.item_id == item.item_id)
+            .expect("未发送的本地项必须仍在队列里");
+        assert_eq!(kept.state, QueueItemState::Queued);
+        assert_eq!(kept.item_version, item.item_version + 2);
+        assert!(
+            store.has_review_barrier(&key).unwrap(),
+            "priority_request 屏障必须保留，不得被 SendFailed 清掉"
+        );
+        let stored = store.operation(&actor, "priority").unwrap().unwrap();
+        assert_eq!(
+            stored.state,
+            super::super::types::QueueOperationState::Unknown
+        );
+        let failure = stored
+            .stop_failure
+            .expect("unknown 必须携带停止失败事实供人工核对");
+        assert_eq!(failure.phase, "before_write");
+        assert_eq!(failure.code, codes::ATTACHMENT_MISSING);
+    }
+
+    /// 只改写工作区路径的 `TurnShapeHost` 包装：附件校验按真实临时工作区进行，
+    /// 其余控制面/队列/端口行为全部沿用既有 turn-shape 夹具。
+    struct TempTurnShapeHost {
+        inner: Arc<TurnShapeHost>,
+        path: String,
+    }
+
+    impl QueueHostPort for TempTurnShapeHost {
+        fn session_lock(&self, key: &TargetKey) -> Arc<tokio::sync::Mutex<()>> {
+            self.inner.session_lock(key)
+        }
+        fn read<'a>(
+            &'a self,
+            key: &'a TargetKey,
+            timeout: Duration,
+        ) -> BoxFuture<'a, ZResult<BoundQueueSession>> {
+            let inner = self.inner.clone();
+            let path = self.path.clone();
+            Box::pin(async move {
+                let mut bound = inner.read(key, timeout).await?;
+                bound.target.workspace_path = path.clone();
+                bound.target.workspace_key = path;
+                Ok(bound)
+            })
+        }
+        fn refresh_target<'a>(
+            &'a self,
+            key: &'a TargetKey,
+            timeout: Duration,
+        ) -> BoxFuture<'a, ZResult<BoundTarget>> {
+            let inner = self.inner.clone();
+            let path = self.path.clone();
+            Box::pin(async move {
+                let mut target = inner.refresh_target(key, timeout).await?;
+                target.workspace_path = path.clone();
+                target.workspace_key = path;
+                Ok(target)
+            })
+        }
+        fn send_prepared<'a>(
+            &'a self,
+            ctx: &'a ActionContext,
+            target: &'a BoundTarget,
+            body: &'a PreparedSend,
+            held: Option<&'a HeldQueueChoice>,
+        ) -> BoxFuture<'a, super::super::super::command::PreparedResult<ActionReceipt>> {
+            self.inner.send_prepared(ctx, target, body, held)
+        }
+        fn send_prepared_priority<'a>(
+            &'a self,
+            ctx: &'a ActionContext,
+            target: &'a BoundTarget,
+            body: &'a PreparedSend,
+            held: Option<&'a HeldQueueChoice>,
+            expected_queue: &'a PriorityQueueExpectation,
+            send_state: (bool, tokio::time::Instant),
+        ) -> BoxFuture<'a, super::super::super::command::PreparedResult<ActionReceipt>> {
+            self.inner
+                .send_prepared_priority(ctx, target, body, held, expected_queue, send_state)
+        }
+        fn stop<'a>(
+            &'a self,
+            ctx: &'a ActionContext,
+            target: &'a BoundTarget,
+            execution: &'a str,
+        ) -> BoxFuture<'a, super::super::super::command::PreparedResult<ActionReceipt>> {
+            self.inner.stop(ctx, target, execution)
+        }
+        fn receipt<'a>(
+            &'a self,
+            action: &'a str,
+            device: &'a str,
+        ) -> BoxFuture<'a, ZResult<Option<ActionReceipt>>> {
+            self.inner.receipt(action, device)
+        }
+    }
+
+    #[tokio::test]
+    async fn f06r3_priority_send_drift_after_device_rename_is_unknown_and_reviewable() {
+        // review 轮 3：条目入队后设备改名（device_id 稳定不变）。命令层写前失配的
+        // 收口必须按稳定身份匹配，不能因条目行仍留旧设备名而查不到行、把本地项
+        // 永久卡在 dispatching。核对闭环必须可达（unknown + stop_claimed + queued）。
+        let (svc, host, store) = turn_shape_setup(vec![ActiveWork {
+            source_command_id: None,
+            kind: "primaryTurn".into(),
+            foreground_execution_id: Some("A".into()),
+        }]);
+        *host.queue.lock().unwrap() = (start_now_routing(), official_queue_items(&["q1"]));
+        host.send_before_write_mismatch
+            .store(true, Ordering::SeqCst);
+        let original = QueueActor {
+            device_id: "d".into(),
+            device_name: "phone-old".into(),
+        };
+        let renamed = QueueActor {
+            device_id: "d".into(),
+            device_name: "phone-new".into(),
+        };
+        // 条目按旧名入队；插队请求来自改名后的同一设备（同一 device_id）。
+        let item = enqueue_priority_item(&svc, &original, "B", "B").await;
+        let operation = svc
+            .prioritize(&renamed, confirm_stop_cmd(&item, Some("A")))
+            .await
+            .unwrap();
+        assert_eq!(
+            operation.state,
+            super::super::types::QueueOperationState::Unknown
+        );
+        assert_eq!(*host.stop_executions.lock().unwrap(), vec!["A".to_owned()]);
+        assert_eq!(
+            host.send_calls.load(Ordering::SeqCst),
+            0,
+            "命令层写前拒绝必须零 send 帧"
+        );
+        assert_eq!(
+            queued_item_state(&store, &renamed, &item.item_id),
+            Some(QueueItemState::Queued),
+            "改名不得让条目卡在 dispatching"
+        );
+        let key = TargetKey {
+            session_id: "session".into(),
+        };
+        assert!(
+            store.has_review_barrier(&key).unwrap(),
+            "unknown 必须形成人工核对 barrier"
+        );
+        store
+            .acknowledge_priority_unknown(
+                &renamed,
+                "priority",
+                chrono::Utc::now().timestamp_millis(),
+            )
+            .unwrap();
+        assert!(
+            !store.has_review_barrier(&key).unwrap(),
+            "人工核对后 barrier 必须解除"
+        );
+        assert_eq!(
+            queued_item_state(&store, &renamed, &item.item_id),
+            Some(QueueItemState::Queued)
+        );
+    }
+
+    #[tokio::test]
+    async fn f06_priority_stops_once_and_sends_with_validated_held_queue() {
+        // 正常路径：处置与官方队列逐项一致 → stop 1 + send 1，端口收到正确处置。
+        let (svc, host, store) = turn_shape_setup(vec![ActiveWork {
+            source_command_id: None,
+            kind: "primaryTurn".into(),
+            foreground_execution_id: Some("A".into()),
+        }]);
+        let held = held_queue_choice(HeldQueueDisposition::ClearQueueAndSend, &["q1", "q2"]);
+        *host.queue.lock().unwrap() = (choice_routing(), official_queue_items(&["q1", "q2"]));
+        let actor = QueueActor {
+            device_id: "d".into(),
+            device_name: "phone".into(),
+        };
+        let item = enqueue_priority_item(&svc, &actor, "B", "B").await;
+        let operation = svc
+            .prioritize(
+                &actor,
+                stop_cmd_with_held(&item, Some("A"), Some(held.clone())),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            operation.state,
+            super::super::types::QueueOperationState::Completed
+        );
+        assert_eq!(*host.stop_executions.lock().unwrap(), vec!["A".to_owned()]);
+        assert_eq!(host.send_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            host.sent_held.lock().unwrap().clone(),
+            vec![Some(held)],
+            "发送端口必须收到经新鲜视图 CAS 验证的官方队列处置"
+        );
+        assert_eq!(queued_item_state(&store, &actor, &item.item_id), None);
+    }
+
     #[tokio::test]
     async fn cancelled_manual_stop_finishes_without_repeating_frame() {
         let fake = Arc::new(Fake {
@@ -7705,21 +9544,19 @@ mod tests {
             refresh_failures: std::sync::atomic::AtomicUsize::new(0),
             send_failure: Mutex::new(None),
         });
-        let svc = ZcodeQueueService::new(
-            SqlLocalQueueStore::new(DeviceStore::memory()),
-            fake.clone(),
-            Arc::new(Gate),
-        );
+        let store = SqlLocalQueueStore::new(DeviceStore::memory());
+        let svc = ZcodeQueueService::new(store.clone(), fake.clone(), Arc::new(Gate));
         let key = TargetKey {
             session_id: "session".into(),
+        };
+        let actor = QueueActor {
+            device_id: "d".into(),
+            device_name: "phone".into(),
         };
         for text in ["B", "C"] {
             svc.enqueue(EnqueueCommand {
                 request_id: text.into(),
-                actor: QueueActor {
-                    device_id: "d".into(),
-                    device_name: "phone".into(),
-                },
+                actor: actor.clone(),
                 session_id: "session".into(),
                 workspace_path: "/synthetic".into(),
                 workspace_identity: None,
@@ -7733,17 +9570,34 @@ mod tests {
             .await
             .unwrap();
         }
+        // C-3：忙碌且无 `sourceCommandId` → 不可归因前序，必须持久阻塞。
+        assert_eq!(
+            queued_evidence(&store, &key.session_id),
+            vec!["unknown:unattributed_active".to_owned(); 2]
+        );
         svc.flush_one(&key).await.unwrap();
         assert!(fake.sent.lock().unwrap().is_empty());
         assert_eq!(fake.refresh_calls.load(Ordering::SeqCst), 0);
         *fake.busy.lock().unwrap() = false;
-        svc.flush_one(&key).await.unwrap();
-        svc.flush_one(&key).await.unwrap();
-        assert_eq!(*fake.sent.lock().unwrap(), vec!["B"]);
+        for _ in 0..3 {
+            svc.flush_one(&key).await.unwrap();
+        }
+        // D24：宿主只是 idle 不是终态证据——未知前序不得因空闲自动放行。
+        assert!(
+            fake.sent.lock().unwrap().is_empty(),
+            "idle 不得解除未归因前序"
+        );
         assert!(
             fake.refresh_calls.load(Ordering::SeqCst) > 0,
-            "idle dispatch must refresh target"
+            "idle 时仍会刷新目标（但领取必须被前序证据拒绝）"
         );
+        // 显式人工核对后队首才派发。
+        let reviewed = store.view(&actor, &key).unwrap();
+        svc.resume(&actor, &key, "z03-review-unknown", reviewed.version)
+            .await
+            .unwrap();
+        svc.flush_one(&key).await.unwrap();
+        assert_eq!(*fake.sent.lock().unwrap(), vec!["B"]);
         let mut view = fake.read(&key, Duration::ZERO).await.unwrap().view;
         view.revision = Some(2);
         view.control
@@ -7794,5 +9648,2005 @@ mod tests {
         svc.on_session(&view);
         svc.flush_one(&key).await.unwrap();
         assert_eq!(*fake.sent.lock().unwrap(), vec!["B", "C"]);
+    }
+
+    /// **z03 / C-3**：无可信快照的入队在**同进程**与**重开 SQLite**两条路径上
+    /// 都不得自动出站；证据必须是 `unknown:no_trusted_snapshot`，暂停如实保留。
+    #[tokio::test]
+    async fn z03_enqueue_without_trusted_snapshot_never_dispatches_across_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("z03-no-snapshot.sqlite");
+        let open = || {
+            let conn = rusqlite::Connection::open(&path).unwrap();
+            crate::database::schema::init(&conn).unwrap();
+            crate::database::migration::migrate(&conn).unwrap();
+            SqlLocalQueueStore::new(DeviceStore::Owned(Arc::new(Mutex::new(conn))))
+        };
+        let fake = d23_fake();
+        // 未绑定：入队既没有已发布视图，也读不到新鲜视图。
+        fake.bound.store(false, Ordering::SeqCst);
+        let host = D23TurnHost::new(fake.clone());
+        let key = TargetKey {
+            session_id: "z03-no-snapshot".into(),
+        };
+        let actor = QueueActor {
+            device_id: "d".into(),
+            device_name: "phone".into(),
+        };
+        let store = open();
+        {
+            let svc = ZcodeQueueService::new(store.clone(), host.clone(), Arc::new(Gate));
+            enqueue_text(&svc, &key, "B").await;
+        }
+        assert_eq!(
+            queued_evidence(&store, &key.session_id),
+            vec!["unknown:no_trusted_snapshot".to_owned()],
+            "无可信快照必须持久为未知，不得与已证空闲共用标记"
+        );
+        let view = store.view(&actor, &key).unwrap();
+        assert!(!view.auto_drain);
+        assert_eq!(view.pause_reason.as_deref(), Some("previous_turn_unknown"));
+
+        // 同进程：宿主变可用、显式空闲后仍不得自动出站（纯 idle 不是终态证据）。
+        fake.bound.store(true, Ordering::SeqCst);
+        host.set_turn(vec![], 1);
+        let svc = ZcodeQueueService::new(store.clone(), host.clone(), Arc::new(Gate));
+        for _ in 0..3 {
+            svc.flush_one(&key).await.unwrap();
+        }
+        assert!(
+            fake.sent.lock().unwrap().is_empty(),
+            "无证入队即使宿主空闲也不得出站"
+        );
+
+        // 重启（同一 DB 重开 + 新 service + recover）：证据与暂停原样，零出站。
+        let reopened = open();
+        let restarted = ZcodeQueueService::new(reopened.clone(), host, Arc::new(Gate));
+        restarted.recover().await.unwrap();
+        for _ in 0..3 {
+            restarted.flush_one(&key).await.unwrap();
+        }
+        assert!(
+            fake.sent.lock().unwrap().is_empty(),
+            "重启后无证入队仍零出站"
+        );
+        assert_eq!(
+            queued_evidence(&reopened, &key.session_id),
+            vec!["unknown:no_trusted_snapshot".to_owned()],
+            "重启不得改写持久证据"
+        );
+        let view = reopened.view(&actor, &key).unwrap();
+        assert!(!view.auto_drain);
+        assert_eq!(view.pause_reason.as_deref(), Some("previous_turn_unknown"));
+    }
+
+    /// **z03**：已证空闲入队写 `none` 且只派队首一条；第二条等队首回合结束。
+    #[tokio::test]
+    async fn z03_proven_idle_enqueue_dispatches_one_fifo_head() {
+        let fake = d23_fake();
+        let host = D23TurnHost::new(fake.clone());
+        let store = SqlLocalQueueStore::new(DeviceStore::memory());
+        let svc = ZcodeQueueService::new(store.clone(), host.clone(), Arc::new(Gate));
+        let key = TargetKey {
+            session_id: "z03-proven-idle".into(),
+        };
+        enqueue_text(&svc, &key, "B").await;
+        enqueue_text(&svc, &key, "C").await;
+        assert_eq!(
+            queued_evidence(&store, &key.session_id),
+            vec!["none".to_owned(); 2],
+            "已证空闲入队必须持久为可放行的 none"
+        );
+        svc.flush_one(&key).await.unwrap();
+        assert_eq!(*fake.sent.lock().unwrap(), vec!["B"], "只派队首一条");
+        for _ in 0..2 {
+            svc.flush_one(&key).await.unwrap();
+        }
+        assert_eq!(
+            *fake.sent.lock().unwrap(),
+            vec!["B"],
+            "队首回合未结束，C 不得超车"
+        );
+    }
+
+    // ==== D24（T13-Z）：A→B→C 顺序向量、插队边界与迟到回执 ====
+    // 本组用例只经服务层公开路径驱动（`flush_one`/`prioritize`/`recover`），
+    // 断言的是**实际出站正文序列**与账本状态，不把「行消失」当成功证据。
+    // 宿主能力/回合终态由 `D23TurnHost` 脚本化：真实 ZCode 宿主的可确认自然终态
+    // 仍属未验证项（报告如实标注），此处只锁 Tuvis 侧判据。
+
+    fn d23_fake() -> Arc<Fake> {
+        Arc::new(Fake {
+            sent: Mutex::new(vec![]),
+            busy: Mutex::new(false),
+            lock: Arc::new(tokio::sync::Mutex::new(())),
+            receipts: Mutex::new(std::collections::BTreeMap::new()),
+            terminal_after_send: AtomicBool::new(false),
+            delivery: SendDelivery::StartNow,
+            changed_path_after_send: AtomicBool::new(false),
+            revision: std::sync::atomic::AtomicU64::new(1),
+            bound: AtomicBool::new(true),
+            refresh_calls: std::sync::atomic::AtomicUsize::new(0),
+            activate_calls: std::sync::atomic::AtomicUsize::new(0),
+            activate_failures: std::sync::atomic::AtomicUsize::new(0),
+            identity: None,
+            blocked_session: AtomicBool::new(false),
+            read_calls: std::sync::atomic::AtomicUsize::new(0),
+            read_failures: std::sync::atomic::AtomicUsize::new(0),
+            refresh_failures: std::sync::atomic::AtomicUsize::new(0),
+            send_failure: Mutex::new(None),
+        })
+    }
+
+    fn turn_work(source_input: &str, execution: &str) -> ActiveWork {
+        ActiveWork {
+            source_command_id: Some(source_input.into()),
+            kind: "primaryTurn".into(),
+            foreground_execution_id: Some(execution.into()),
+        }
+    }
+
+    async fn enqueue_text(svc: &ZcodeQueueService, key: &TargetKey, text: &str) -> EnqueueReceipt {
+        svc.enqueue(EnqueueCommand {
+            request_id: text.into(),
+            actor: QueueActor {
+                device_id: "d".into(),
+                device_name: "phone".into(),
+            },
+            session_id: key.session_id.clone(),
+            workspace_path: "/synthetic".into(),
+            workspace_identity: None,
+            draft: QueueDraft {
+                text: text.into(),
+                attachments: vec![],
+            },
+            prepared: PreparedSend::from_stored(text.into()).unwrap(),
+            edited_from: None,
+        })
+        .await
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn c02_enqueue_running_predecessor_survives_reopen_without_worker() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("queue.sqlite");
+        let open = || {
+            let conn = rusqlite::Connection::open(&path).unwrap();
+            crate::database::schema::init(&conn).unwrap();
+            crate::database::migration::migrate(&conn).unwrap();
+            SqlLocalQueueStore::new(DeviceStore::Owned(Arc::new(Mutex::new(conn))))
+        };
+        let fake = d23_fake();
+        let host = D23TurnHost::new(fake.clone());
+        let key = TargetKey {
+            session_id: "c02-session".into(),
+        };
+        let actor = QueueActor {
+            device_id: "d".into(),
+            device_name: "phone".into(),
+        };
+        host.set_turn(vec![turn_work("A-input", "A-execution")], 1);
+        {
+            let svc = ZcodeQueueService::new(open(), host.clone(), Arc::new(Gate));
+            enqueue_text(&svc, &key, "B").await;
+        }
+        host.set_turn(vec![], 2);
+        let store = open();
+        let restarted = ZcodeQueueService::new(store.clone(), host, Arc::new(Gate));
+        restarted.recover().await.unwrap();
+        let view = store.view(&actor, &key).unwrap();
+        assert_eq!(queued_previews(&view), vec!["B"]);
+        assert!(!view.auto_drain, "缺失前序终态必须持久阻塞");
+        assert!(view.pause_reason.is_some());
+        restarted.flush_one(&key).await.unwrap();
+        assert!(fake.sent.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn c02_b2_failed_and_cancelled_stay_blocked() {
+        for result in ["failed", "cancelled"] {
+            let fake = d23_fake();
+            let host = D23TurnHost::new(fake.clone());
+            let store = SqlLocalQueueStore::new(DeviceStore::memory());
+            let key = TargetKey {
+                session_id: format!("c02-{result}"),
+            };
+            let actor = QueueActor {
+                device_id: "d".into(),
+                device_name: "phone".into(),
+            };
+            host.set_turn(vec![turn_work("A-input", "A-execution")], 1);
+            let svc = ZcodeQueueService::new(store.clone(), host.clone(), Arc::new(Gate));
+            enqueue_text(&svc, &key, "B").await;
+            host.set_terminal_result("A-input", 2, result);
+            svc.flush_one(&key).await.unwrap();
+            assert!(!store.view(&actor, &key).unwrap().auto_drain);
+            assert!(fake.sent.lock().unwrap().is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn c02_b3_unrelated_success_stays_blocked() {
+        let fake = d23_fake();
+        let host = D23TurnHost::new(fake.clone());
+        let store = SqlLocalQueueStore::new(DeviceStore::memory());
+        let key = TargetKey {
+            session_id: "c02-unrelated".into(),
+        };
+        host.set_turn(vec![turn_work("A-input", "A-execution")], 1);
+        let svc = ZcodeQueueService::new(store, host.clone(), Arc::new(Gate));
+        enqueue_text(&svc, &key, "B").await;
+        host.set_terminal_result("other-input", 2, "success");
+        svc.flush_one(&key).await.unwrap();
+        assert!(fake.sent.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn c02_b4_legacy_missing_evidence_is_unknown() {
+        let host = D23TurnHost::new(d23_fake());
+        let store = SqlLocalQueueStore::new(DeviceStore::memory());
+        let key = TargetKey {
+            session_id: "c02-legacy".into(),
+        };
+        let actor = QueueActor {
+            device_id: "d".into(),
+            device_name: "phone".into(),
+        };
+        let svc = ZcodeQueueService::new(store.clone(), host, Arc::new(Gate));
+        enqueue_text(&svc, &key, "B").await;
+        store.with_test_conn(|conn| {
+            conn.execute("UPDATE zcode_send_queue SET predecessor_evidence=NULL", [])
+                .unwrap();
+        });
+        svc.recover().await.unwrap();
+        let view = store.view(&actor, &key).unwrap();
+        assert!(!view.auto_drain);
+        assert_eq!(view.pause_reason.as_deref(), Some("previous_turn_unknown"));
+    }
+
+    #[tokio::test]
+    async fn c02_b4_legacy_direct_claim_is_blocked() {
+        let fake = d23_fake();
+        let host = D23TurnHost::new(fake.clone());
+        let store = SqlLocalQueueStore::new(DeviceStore::memory());
+        let key = TargetKey {
+            session_id: "c02-legacy-direct".into(),
+        };
+        let actor = QueueActor {
+            device_id: "d".into(),
+            device_name: "phone".into(),
+        };
+        let svc = ZcodeQueueService::new(store.clone(), host, Arc::new(Gate));
+        enqueue_text(&svc, &key, "B").await;
+        store.with_test_conn(|conn| {
+            conn.execute("UPDATE zcode_send_queue SET predecessor_evidence=NULL", [])
+                .unwrap();
+        });
+        svc.flush_one(&key).await.unwrap();
+        assert!(fake.sent.lock().unwrap().is_empty());
+        let view = store.view(&actor, &key).unwrap();
+        assert!(!view.auto_drain);
+        assert_eq!(view.pause_reason.as_deref(), Some("previous_turn_unknown"));
+    }
+
+    #[tokio::test]
+    async fn c02_b5_matching_success_dispatches_once() {
+        let fake = d23_fake();
+        let host = D23TurnHost::new(fake.clone());
+        let store = SqlLocalQueueStore::new(DeviceStore::memory());
+        let key = TargetKey {
+            session_id: "c02-success".into(),
+        };
+        host.set_turn(vec![turn_work("A-input", "A-execution")], 1);
+        let svc = ZcodeQueueService::new(store, host.clone(), Arc::new(Gate));
+        enqueue_text(&svc, &key, "B").await;
+        host.set_terminal_result("A-input", 2, "success");
+        svc.flush_one(&key).await.unwrap();
+        svc.flush_one(&key).await.unwrap();
+        assert_eq!(*fake.sent.lock().unwrap(), vec!["B"]);
+    }
+
+    #[tokio::test]
+    async fn c02_b6_database_error_rolls_back_enqueue() {
+        let host = D23TurnHost::new(d23_fake());
+        let store = SqlLocalQueueStore::new(DeviceStore::memory());
+        let key = TargetKey {
+            session_id: "c02-rollback".into(),
+        };
+        host.set_turn(vec![turn_work("A-input", "A-execution")], 1);
+        store.with_test_conn(|conn| conn.execute_batch("CREATE TRIGGER c02_fail BEFORE UPDATE OF predecessor_evidence ON zcode_send_queue BEGIN SELECT RAISE(ABORT, 'failure'); END;").unwrap());
+        let svc = ZcodeQueueService::new(store.clone(), host, Arc::new(Gate));
+        let result = svc
+            .enqueue(EnqueueCommand {
+                request_id: "B".into(),
+                actor: QueueActor {
+                    device_id: "d".into(),
+                    device_name: "phone".into(),
+                },
+                session_id: key.session_id.clone(),
+                workspace_path: "/synthetic".into(),
+                workspace_identity: None,
+                draft: QueueDraft {
+                    text: "B".into(),
+                    attachments: vec![],
+                },
+                prepared: PreparedSend::from_stored("B".into()).unwrap(),
+                edited_from: None,
+            })
+            .await;
+        assert!(result.is_err());
+        store.with_test_conn(|conn| {
+            let count: i64 = conn.query_row("SELECT (SELECT count(*) FROM zcode_send_queue) + (SELECT count(*) FROM zcode_queue_state)", [], |r| r.get(0)).unwrap();
+            assert_eq!(count, 0);
+        });
+    }
+
+    fn queued_previews(view: &LocalQueueView) -> Vec<String> {
+        view.items
+            .iter()
+            .filter(|item| item.state == QueueItemState::Queued)
+            .map(|item| item.text_preview.clone())
+            .collect()
+    }
+
+    /// 队列项持久前序证据（按 seq 顺序；只读生产列，不经过任何 service 状态）。
+    fn queued_evidence(store: &SqlLocalQueueStore, session_id: &str) -> Vec<String> {
+        store.with_test_conn(|conn| {
+            let mut stmt = conn
+                .prepare("SELECT coalesce(predecessor_evidence,'<null>') FROM zcode_send_queue WHERE session_id=?1 AND state='queued' ORDER BY seq")
+                .unwrap();
+            let rows = stmt
+                .query_map([session_id], |row| row.get::<_, String>(0))
+                .unwrap()
+                .collect::<Result<Vec<_>, _>>()
+                .unwrap();
+            rows
+        })
+    }
+
+    /// D24 测试宿主：在 `Fake` 的数据面上脚本化 control / 回合终态 / 能力，并把
+    /// 发送回执的 inputId 按正文命名（A2 → A2-input、B → B-input、C → C-input），
+    /// 用于精确断言「终态只对位到它自己那条发送」。
+    struct D23TurnHost {
+        inner: Arc<Fake>,
+        revision: std::sync::atomic::AtomicU64,
+        active: Mutex<Vec<ActiveWork>>,
+        terminal: Mutex<Option<ExecutionTerminal>>,
+        interrupt_enabled: AtomicBool,
+        send_enabled: AtomicBool,
+        send_attempts: std::sync::atomic::AtomicUsize,
+        stops: Mutex<Vec<String>>,
+    }
+
+    impl D23TurnHost {
+        fn new(inner: Arc<Fake>) -> Arc<Self> {
+            Arc::new(Self {
+                inner,
+                revision: std::sync::atomic::AtomicU64::new(1),
+                active: Mutex::new(vec![]),
+                terminal: Mutex::new(None),
+                interrupt_enabled: AtomicBool::new(true),
+                send_enabled: AtomicBool::new(true),
+                send_attempts: std::sync::atomic::AtomicUsize::new(0),
+                stops: Mutex::new(vec![]),
+            })
+        }
+        fn set_turn(&self, active: Vec<ActiveWork>, revision: u64) {
+            *self.active.lock().unwrap() = active;
+            *self.terminal.lock().unwrap() = None;
+            self.revision.store(revision, Ordering::SeqCst);
+        }
+        fn set_terminal(&self, input_id: &str, revision: u64) {
+            *self.active.lock().unwrap() = vec![];
+            *self.terminal.lock().unwrap() = Some(ExecutionTerminal {
+                input_id: input_id.into(),
+                result_type: "success".into(),
+                revision,
+            });
+            self.revision.store(revision, Ordering::SeqCst);
+        }
+        fn set_terminal_result(&self, input_id: &str, revision: u64, result_type: &str) {
+            *self.active.lock().unwrap() = vec![];
+            *self.terminal.lock().unwrap() = Some(ExecutionTerminal {
+                input_id: input_id.into(),
+                result_type: result_type.into(),
+                revision,
+            });
+            self.revision.store(revision, Ordering::SeqCst);
+        }
+    }
+
+    impl QueueHostPort for D23TurnHost {
+        fn session_lock(&self, key: &TargetKey) -> Arc<tokio::sync::Mutex<()>> {
+            self.inner.session_lock(key)
+        }
+        fn enqueue_snapshot(&self, key: &TargetKey) -> Option<SessionView> {
+            if !self.inner.bound.load(Ordering::SeqCst) {
+                return None;
+            }
+            Some(SessionView {
+                session_id: key.session_id.clone(),
+                generation: 1,
+                revision: Some(self.revision.load(Ordering::SeqCst)),
+                ready: true,
+                pending: vec![],
+                control: Some(ControlView {
+                    active_works: self.active.lock().unwrap().clone(),
+                }),
+                selection: None,
+                capabilities: CapabilityView::default(),
+                queue: QueueView::default(),
+                execution_terminal: self.terminal.lock().unwrap().clone(),
+                input_routing: None,
+            })
+        }
+        fn read<'a>(
+            &'a self,
+            key: &'a TargetKey,
+            timeout: Duration,
+        ) -> BoxFuture<'a, ZResult<BoundQueueSession>> {
+            Box::pin(async move {
+                let mut bound = self.inner.read(key, timeout).await?;
+                bound.view.revision = Some(self.revision.load(Ordering::SeqCst));
+                bound.view.control = Some(ControlView {
+                    active_works: self.active.lock().unwrap().clone(),
+                });
+                bound.view.execution_terminal = self.terminal.lock().unwrap().clone();
+                bound.view.capabilities.send.enabled = self.send_enabled.load(Ordering::SeqCst);
+                bound.view.capabilities.interrupt.enabled =
+                    self.interrupt_enabled.load(Ordering::SeqCst);
+                Ok(bound)
+            })
+        }
+        fn refresh_target<'a>(
+            &'a self,
+            key: &'a TargetKey,
+            timeout: Duration,
+        ) -> BoxFuture<'a, ZResult<BoundTarget>> {
+            self.inner.refresh_target(key, timeout)
+        }
+        fn send_prepared<'a>(
+            &'a self,
+            ctx: &'a ActionContext,
+            target: &'a BoundTarget,
+            body: &'a PreparedSend,
+            held: Option<&'a HeldQueueChoice>,
+        ) -> BoxFuture<'a, super::super::super::command::PreparedResult<ActionReceipt>> {
+            self.send_attempts.fetch_add(1, Ordering::SeqCst);
+            let input_id = format!("{}-input", body.wire_text());
+            Box::pin(async move {
+                let mut receipt = self.inner.send_prepared(ctx, target, body, held).await?;
+                if let Some(admission) = receipt.send_admission.as_mut() {
+                    admission.input_id = input_id;
+                }
+                Ok(receipt)
+            })
+        }
+        fn stop<'a>(
+            &'a self,
+            ctx: &'a ActionContext,
+            target: &'a BoundTarget,
+            execution: &'a str,
+        ) -> BoxFuture<'a, super::super::super::command::PreparedResult<ActionReceipt>> {
+            Box::pin(async move {
+                self.stops.lock().unwrap().push(execution.to_owned());
+                let receipt = self.inner.stop(ctx, target, execution).await?;
+                // 停止确认即当前回合结束：control 清空、revision 前进。
+                *self.active.lock().unwrap() = vec![];
+                self.revision.fetch_add(1, Ordering::SeqCst);
+                Ok(receipt)
+            })
+        }
+        fn receipt<'a>(
+            &'a self,
+            action: &'a str,
+            device: &'a str,
+        ) -> BoxFuture<'a, ZResult<Option<ActionReceipt>>> {
+            self.inner.receipt(action, device)
+        }
+    }
+
+    async fn r03r7_zcode_terminal_relay(result_type: &str, session_id: &str, pause_reason: &str) {
+        let fake = d23_fake();
+        let host = D23TurnHost::new(fake.clone());
+        let store = SqlLocalQueueStore::new(DeviceStore::memory());
+        let svc = Arc::new(ZcodeQueueService::new(
+            store.clone(),
+            host.clone(),
+            Arc::new(Gate),
+        ));
+        let actor = QueueActor {
+            device_id: "d".into(),
+            device_name: "r03r7-phone".into(),
+        };
+        let key = TargetKey {
+            session_id: session_id.into(),
+        };
+        enqueue_text(&svc, &key, "A").await;
+        svc.flush_one(&key).await.unwrap();
+        assert_eq!(*fake.sent.lock().unwrap(), vec!["A"]);
+        enqueue_text(&svc, &key, "B").await;
+        enqueue_text(&svc, &key, "C").await;
+        *host.active.lock().unwrap() = vec![turn_work("A-input", "A")];
+        host.revision.store(2, Ordering::SeqCst);
+        host.set_terminal_result("A-input", 3, result_type);
+        svc.flush_one(&key).await.unwrap();
+        let view = store.view(&actor, &key).unwrap();
+        assert_eq!(queued_previews(&view), vec!["B", "C"]);
+        assert_eq!(view.pause_reason.as_deref(), Some(pause_reason));
+        assert!(!view.auto_drain);
+        assert_eq!(
+            *fake.sent.lock().unwrap(),
+            vec!["A"],
+            "{result_type} 不得自动派 B/C"
+        );
+        let terminal_result: Option<String> = store.with_test_conn(|conn| {
+            conn.query_row(
+                "SELECT result_type FROM zcode_send_queue WHERE session_id=?1 AND state='accepted' ORDER BY seq LIMIT 1",
+                [&key.session_id], |row| row.get::<_, Option<String>>(0),
+            ).unwrap()
+        });
+        assert_eq!(terminal_result.as_deref(), Some(result_type));
+        svc.resume(&actor, &key, "r03r7-explicit-resume", view.version)
+            .await
+            .unwrap();
+        svc.flush_one(&key).await.unwrap();
+        assert_eq!(*fake.sent.lock().unwrap(), vec!["A", "B"]);
+    }
+
+    #[tokio::test]
+    async fn r03r7_zcode_cancelled_terminal_keeps_relay_paused() {
+        r03r7_zcode_terminal_relay(
+            "cancelled",
+            "r03r7-zcode-cancelled-session",
+            "previous_turn_cancelled",
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn r03r7_zcode_failed_terminal_keeps_relay_paused() {
+        r03r7_zcode_terminal_relay(
+            "failed",
+            "r03r7-zcode-failed-session",
+            "previous_turn_failed",
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn r03r7_zcode_success_terminal_releases_relay() {
+        let fake = d23_fake();
+        let host = D23TurnHost::new(fake.clone());
+        let store = SqlLocalQueueStore::new(DeviceStore::memory());
+        let svc = Arc::new(ZcodeQueueService::new(
+            store.clone(),
+            host.clone(),
+            Arc::new(Gate),
+        ));
+        let actor = QueueActor {
+            device_id: "d".into(),
+            device_name: "r03r7-phone".into(),
+        };
+        let key = TargetKey {
+            session_id: "r03r7-zcode-success-session".into(),
+        };
+        enqueue_text(&svc, &key, "A").await;
+        svc.flush_one(&key).await.unwrap();
+        enqueue_text(&svc, &key, "B").await;
+        host.set_turn(vec![turn_work("A-input", "A")], 2);
+        host.set_terminal_result("A-input", 3, "success");
+        svc.flush_one(&key).await.unwrap();
+        assert_eq!(*fake.sent.lock().unwrap(), vec!["A", "B"]);
+        let view = store.view(&actor, &key).unwrap();
+        assert!(view.auto_drain);
+        assert_eq!(view.pause_reason, None);
+        assert!(view.items.is_empty());
+        let result: Option<String> =
+            store.with_test_conn(|conn| {
+                conn.query_row(
+                "SELECT result_type FROM zcode_send_queue WHERE session_id=?1 AND state='accepted'",
+                [&key.session_id], |row| row.get::<_, Option<String>>(0),
+            ).unwrap()
+            });
+        assert_eq!(result.as_deref(), Some("success"));
+    }
+
+    #[tokio::test]
+    async fn r03r7_zcode_result_type_survives_restart() {
+        let fake = d23_fake();
+        let host = D23TurnHost::new(fake.clone());
+        let store = SqlLocalQueueStore::new(DeviceStore::memory());
+        let svc = ZcodeQueueService::new(store.clone(), host.clone(), Arc::new(Gate));
+        let actor = QueueActor {
+            device_id: "d".into(),
+            device_name: "r03r7-phone".into(),
+        };
+        let key = TargetKey {
+            session_id: "r03r7-zcode-restart-session".into(),
+        };
+        enqueue_text(&svc, &key, "A").await;
+        svc.flush_one(&key).await.unwrap();
+        enqueue_text(&svc, &key, "B").await;
+        host.set_turn(vec![turn_work("A-input", "A")], 2);
+        host.set_terminal_result("A-input", 3, "cancelled");
+        svc.flush_one(&key).await.unwrap();
+        let before = store.view(&actor, &key).unwrap();
+        assert!(!before.auto_drain);
+        assert_eq!(
+            before.pause_reason.as_deref(),
+            Some("previous_turn_cancelled")
+        );
+
+        let restarted = ZcodeQueueService::new(store.clone(), host.clone(), Arc::new(Gate));
+        restarted.recover().await.unwrap();
+        let after = store.view(&actor, &key).unwrap();
+        assert!(!after.auto_drain, "重启后仍须暂停，不得退化为统一 terminal");
+        assert_eq!(
+            after.pause_reason.as_deref(),
+            Some("previous_turn_cancelled")
+        );
+        assert_eq!(queued_previews(&after), vec!["B"]);
+        let persisted: Option<String> =
+            store.with_test_conn(|conn| {
+                conn.query_row(
+                "SELECT result_type FROM zcode_send_queue WHERE session_id=?1 AND state='accepted'",
+                [&key.session_id], |row| row.get::<_, Option<String>>(0),
+            ).unwrap()
+            });
+        assert_eq!(persisted.as_deref(), Some("cancelled"));
+        for _ in 0..2 {
+            restarted.flush_one(&key).await.unwrap();
+        }
+        assert_eq!(*fake.sent.lock().unwrap(), vec!["A"]);
+    }
+
+    #[tokio::test]
+    async fn r03r7_zcode_legacy_terminal_unknown_zero_send_after_two_restarts() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("r03r7-legacy.sqlite");
+        let session = "r03r7-zcode-legacy-unknown";
+        let key = TargetKey {
+            session_id: session.into(),
+        };
+        let actor = QueueActor {
+            device_id: "d".into(),
+            device_name: "r03r7-phone".into(),
+        };
+        {
+            let conn = rusqlite::Connection::open(&path).unwrap();
+            crate::database::schema::init(&conn).unwrap();
+            for column in [
+                "result_type",
+                "previous_turn_active",
+                "previous_turn_terminal",
+                "previous_turn_reviewed",
+            ] {
+                let exists: i64 = conn
+                    .query_row(
+                        "SELECT count(*) FROM pragma_table_info('zcode_send_queue') WHERE name=?1 UNION ALL SELECT count(*) FROM pragma_table_info('zcode_queue_state') WHERE name=?1",
+                        [column],
+                        |row| row.get(0),
+                    )
+                    .unwrap();
+                let table = if column == "result_type" {
+                    "zcode_send_queue"
+                } else {
+                    "zcode_queue_state"
+                };
+                let present: i64 = conn
+                    .query_row(
+                        &format!("SELECT count(*) FROM pragma_table_info('{table}') WHERE name=?1"),
+                        [column],
+                        |row| row.get(0),
+                    )
+                    .unwrap();
+                assert!(exists == 0 || present != 0);
+                if present != 0 {
+                    conn.execute(&format!("ALTER TABLE {table} DROP COLUMN {column}"), [])
+                        .unwrap();
+                }
+            }
+            let target = BoundTarget {
+                session_id: session.into(),
+                workspace_path: "/synthetic".into(),
+                workspace_identity: None,
+                workspace_key: "/synthetic".into(),
+                generation: 1,
+                bridge_generation: None,
+                binding_lease: None,
+            };
+            let dispatch_target =
+                serde_json::to_string(&(target, None::<u64>)).expect("legacy target");
+            let receipt = serde_json::json!({
+                "actionId": "legacy-action",
+                "sessionId": session,
+                "generation": 1,
+                "state": "accepted",
+                "sendAdmission": {"delivery": "startNow", "inputId": "legacy-host-input"},
+                "_queueTerminal": true
+            })
+            .to_string();
+            conn.execute(
+                "INSERT INTO zcode_send_queue(request_id,item_id,payload_hash,device_id,session_id,device_name,workspace_path,prepared,receipt_queue_version,receipt_position,created_at,state,item_version,dispatch_action_id,dispatch_target,receipt) VALUES ('legacy-request','legacy-item','hash','d',?1,'phone','/synthetic','',1,1,1,'accepted',2,'legacy-action',?2,?3)",
+                rusqlite::params![session, dispatch_target, receipt],
+            )
+            .unwrap();
+        }
+        let open = || {
+            let conn = rusqlite::Connection::open(&path).unwrap();
+            crate::database::schema::init(&conn).unwrap();
+            crate::database::migration::migrate(&conn).unwrap();
+            let db = DeviceStore::Owned(std::sync::Arc::new(std::sync::Mutex::new(conn)));
+            let store = SqlLocalQueueStore::new(db.clone());
+            (store, db)
+        };
+        let fake = d23_fake();
+        let host = D23TurnHost::new(fake.clone());
+        let (store, db) = open();
+        let svc = Arc::new(ZcodeQueueService::new(
+            store.clone(),
+            host.clone(),
+            Arc::new(Gate),
+        ));
+        enqueue_text(&svc, &key, "B").await;
+        enqueue_text(&svc, &key, "C").await;
+        svc.recover().await.unwrap();
+        svc.flush_one(&key).await.unwrap();
+        let first_outbound = fake.sent.lock().unwrap().clone();
+        let first_view = store.view(&actor, &key).unwrap();
+        drop(svc);
+        drop(store);
+        drop(db);
+
+        let (reopened, reopened_db) = open();
+        let restarted = Arc::new(ZcodeQueueService::new(
+            reopened.clone(),
+            host.clone(),
+            Arc::new(Gate),
+        ));
+        restarted.recover().await.unwrap();
+        restarted.flush_one(&key).await.unwrap();
+        let second_outbound = fake.sent.lock().unwrap().clone();
+        let second_view = reopened.view(&actor, &key).unwrap();
+        assert_eq!(
+            vec![first_outbound, second_outbound],
+            vec![Vec::<String>::new(), Vec::<String>::new()],
+            "旧 _queueTerminal=true 缺 result_type 必须在两次重启后仍零出站"
+        );
+        assert_eq!(host.send_attempts.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            first_view.pause_reason.as_deref(),
+            Some("previous_turn_unknown")
+        );
+        assert!(!first_view.auto_drain);
+        assert_eq!(second_view.pause_reason, first_view.pause_reason);
+        assert_eq!(second_view.version, first_view.version, "恢复必须幂等");
+        assert!(!second_view.auto_drain);
+        assert_eq!(queued_previews(&second_view), vec!["B", "C"]);
+        let (result_type, terminal, columns): (Option<String>, i64, i64) = reopened
+            .with_test_conn(|conn| {
+                let result = conn.query_row(
+                    "SELECT result_type,coalesce(json_extract(receipt,'$._queueTerminal'),0) FROM zcode_send_queue WHERE item_id='legacy-item'",
+                    [],
+                    |row| Ok((row.get::<_, Option<String>>(0)?, row.get::<_, i64>(1)?)),
+                ).unwrap();
+                let columns = conn.query_row(
+                    "SELECT (SELECT count(*) FROM pragma_table_info('zcode_send_queue') WHERE name='result_type') + (SELECT count(*) FROM pragma_table_info('zcode_queue_state') WHERE name IN ('previous_turn_active','previous_turn_terminal','previous_turn_reviewed'))",
+                    [],
+                    |row| row.get::<_, i64>(0),
+                ).unwrap();
+                (result.0, result.1, columns)
+            });
+        assert_eq!(result_type, None, "缺事实不得补造 success");
+        assert_eq!(terminal, 1);
+        assert_eq!(columns, 4, "迁移必须恰好补齐结果、前序与核对关联列");
+        drop(restarted);
+        drop(reopened);
+        drop(reopened_db);
+    }
+
+    async fn r03r7_zcode_host_local_non_success(result_type: Option<&str>, pause_reason: &str) {
+        let fake = d23_fake();
+        let host = D23TurnHost::new(fake.clone());
+        let store = SqlLocalQueueStore::new(DeviceStore::memory());
+        let svc = Arc::new(ZcodeQueueService::new(
+            store.clone(),
+            host.clone(),
+            Arc::new(Gate),
+        ));
+        let actor = QueueActor {
+            device_id: "d".into(),
+            device_name: "r03r7-phone".into(),
+        };
+        let key = TargetKey {
+            session_id: format!("r03r7-host-local-{}", result_type.unwrap_or("unknown")),
+        };
+        enqueue_text(&svc, &key, "B").await;
+        let selected = enqueue_text(&svc, &key, "C").await;
+        host.set_turn(vec![turn_work("host-A-input", "host-A-execution")], 2);
+        let active = host.read(&key, Duration::ZERO).await.unwrap().view;
+        svc.on_session(&active);
+        match result_type {
+            Some(result) => host.set_terminal_result("host-A-input", 3, result),
+            None => host.set_turn(vec![], 3),
+        }
+        let settled = host.read(&key, Duration::ZERO).await.unwrap().view;
+        svc.on_session(&settled);
+        for _ in 0..2 {
+            svc.flush_one(&key).await.unwrap();
+        }
+        let before = store.view(&actor, &key).unwrap();
+        assert_eq!(
+            *fake.sent.lock().unwrap(),
+            Vec::<String>::new(),
+            "宿主本地 A 非本地队列写入，非成功/未知不得派 B/C"
+        );
+        assert_eq!(host.send_attempts.load(Ordering::SeqCst), 0);
+        assert!(!before.auto_drain);
+        assert_eq!(before.pause_reason.as_deref(), Some(pause_reason));
+        assert_eq!(queued_previews(&before), vec!["B", "C"]);
+        assert!(store.blocks_legacy_send(&key).unwrap());
+
+        let restarted = Arc::new(ZcodeQueueService::new(
+            store.clone(),
+            host.clone(),
+            Arc::new(Gate),
+        ));
+        restarted.recover().await.unwrap();
+        restarted.flush_one(&key).await.unwrap();
+        let after = store.view(&actor, &key).unwrap();
+        assert_eq!(after.pause_reason, before.pause_reason);
+        assert!(!after.auto_drain);
+        assert_eq!(queued_previews(&after), vec!["B", "C"]);
+        assert!(fake.sent.lock().unwrap().is_empty());
+        let (active_fact, terminal_fact): (Option<String>, Option<String>) = store
+            .with_test_conn(|conn| {
+                conn.query_row(
+                    "SELECT previous_turn_active,previous_turn_terminal FROM zcode_queue_state WHERE session_id=?1",
+                    [&key.session_id],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .unwrap()
+            });
+        let binding = terminal_fact.or(active_fact);
+        assert!(
+            binding
+                .as_deref()
+                .is_some_and(|fact| fact.contains("host-A-input")),
+            "必须留下宿主本地实际前序关联，而非靠远程 UI 猜测"
+        );
+
+        if result_type == Some("failed") {
+            let error = restarted
+                .prioritize(
+                    &actor,
+                    super::super::types::PriorityCommand {
+                        request_id: "host-local-failed-priority".into(),
+                        item_id: selected.item_id,
+                        expected_version: selected.item_version,
+                        confirm_stop: false,
+                        expected_execution_id: None,
+                        held_queue: None,
+                    },
+                )
+                .await
+                .err()
+                .unwrap();
+            assert_eq!(error.code, codes::QUEUE_REVIEW_REQUIRED);
+            assert!(host.stops.lock().unwrap().is_empty());
+            assert!(fake.sent.lock().unwrap().is_empty());
+            assert_eq!(
+                queued_previews(&store.view(&actor, &key).unwrap()),
+                vec!["B", "C"]
+            );
+        }
+        if result_type == Some("cancelled") {
+            restarted
+                .resume(&actor, &key, "host-local-explicit-resume", after.version)
+                .await
+                .unwrap();
+            restarted.flush_one(&key).await.unwrap();
+            assert_eq!(*fake.sent.lock().unwrap(), vec!["B"]);
+            assert_eq!(host.send_attempts.load(Ordering::SeqCst), 1);
+            assert_eq!(
+                queued_previews(&store.view(&actor, &key).unwrap()),
+                vec!["C"]
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn r03r7_zcode_host_local_failed_never_relays_or_jumps() {
+        r03r7_zcode_host_local_non_success(Some("failed"), "previous_turn_failed").await;
+    }
+
+    #[tokio::test]
+    async fn r03r7_zcode_host_local_cancelled_needs_explicit_resume() {
+        r03r7_zcode_host_local_non_success(Some("cancelled"), "previous_turn_cancelled").await;
+    }
+
+    #[tokio::test]
+    async fn r03r7_zcode_host_local_unknown_never_relays() {
+        r03r7_zcode_host_local_non_success(None, "previous_turn_unknown").await;
+    }
+
+    #[tokio::test]
+    async fn r03r7_zcode_host_local_success_dispatches_only_one() {
+        let fake = d23_fake();
+        let host = D23TurnHost::new(fake.clone());
+        let store = SqlLocalQueueStore::new(DeviceStore::memory());
+        let svc = Arc::new(ZcodeQueueService::new(
+            store.clone(),
+            host.clone(),
+            Arc::new(Gate),
+        ));
+        let actor = QueueActor {
+            device_id: "d".into(),
+            device_name: "r03r7-phone".into(),
+        };
+        let key = TargetKey {
+            session_id: "r03r7-host-local-success".into(),
+        };
+        enqueue_text(&svc, &key, "B").await;
+        enqueue_text(&svc, &key, "C").await;
+        host.set_turn(vec![turn_work("host-A-input", "host-A-execution")], 2);
+        svc.on_session(&host.read(&key, Duration::ZERO).await.unwrap().view);
+        host.set_terminal_result("host-A-input", 3, "success");
+        svc.on_session(&host.read(&key, Duration::ZERO).await.unwrap().view);
+        for _ in 0..3 {
+            svc.flush_one(&key).await.unwrap();
+        }
+        assert_eq!(*fake.sent.lock().unwrap(), vec!["B"]);
+        assert_eq!(host.send_attempts.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            queued_previews(&store.view(&actor, &key).unwrap()),
+            vec!["C"]
+        );
+        let terminal_fact: Option<String> = store.with_test_conn(|conn| {
+            conn.query_row(
+                "SELECT previous_turn_terminal FROM zcode_queue_state WHERE session_id=?1",
+                [&key.session_id],
+                |row| row.get(0),
+            )
+            .unwrap()
+        });
+        assert!(terminal_fact
+            .as_deref()
+            .is_some_and(|fact| fact.contains("host-A-input")));
+
+        let restarted = Arc::new(ZcodeQueueService::new(
+            store.clone(),
+            host.clone(),
+            Arc::new(Gate),
+        ));
+        restarted.recover().await.unwrap();
+        restarted.flush_one(&key).await.unwrap();
+        assert_eq!(*fake.sent.lock().unwrap(), vec!["B"]);
+        assert_eq!(host.send_attempts.load(Ordering::SeqCst), 1);
+        let after = store.view(&actor, &key).unwrap();
+        assert_eq!(after.pause_reason.as_deref(), Some("unconfirmed"));
+        assert_eq!(queued_previews(&after), vec!["C"]);
+    }
+
+    // ==== C02：首次入队时已在运行的宿主回合必须成为 B 的前序（T13-Z）====
+    //
+    // 缺陷形状：宿主 A 先运行，之后才把首条 B 入队。旧实现里 flush 在「非空闲」
+    // 早退之前不观察宿主，previous_turn_active 始终为空——重启后首帧 idle 无 A
+    // 终态时无法识别「A 丢终态」，任何迟到 success（旧结果/宿主本地新回合）都能
+    // 放行 B。本用例按真实时序驱动，不先入队再补跑 A 活动帧。
+    #[tokio::test]
+    async fn c02_first_enqueue_binds_running_host_a_across_restart() {
+        let fake = d23_fake();
+        let host = D23TurnHost::new(fake.clone());
+        let store = SqlLocalQueueStore::new(DeviceStore::memory());
+        let actor = QueueActor {
+            device_id: "d".into(),
+            device_name: "c02-phone".into(),
+        };
+        let key = TargetKey {
+            session_id: "c02-host-running".into(),
+        };
+
+        // 1. 宿主 A 在首次入队前已经运行：ready、r1、primaryTurn(A-input/A-exec)、
+        //    官方队列为空且 known、autoDrain 默认开启。
+        host.set_turn(vec![turn_work("A-input", "A-exec")], 1);
+
+        // 2. 首条 B（普通 send）入队，另排尾项 C 便于验证只发队首一条。
+        let svc = ZcodeQueueService::new(store.clone(), host.clone(), Arc::new(Gate));
+        enqueue_text(&svc, &key, "B").await;
+        enqueue_text(&svc, &key, "C").await;
+        svc.flush_one(&key).await.unwrap();
+
+        // 早退也必须先持久化 A 的运行前序，并暂停自动接力。
+        let after_enqueue = store.view(&actor, &key).unwrap();
+        assert_eq!(queued_previews(&after_enqueue), vec!["B", "C"]);
+        assert!(!after_enqueue.auto_drain);
+        assert_eq!(
+            after_enqueue.pause_reason.as_deref(),
+            Some("previous_turn_running"),
+            "首次入队观测到运行中的宿主 A 必须暂停接力"
+        );
+        let (active_raw, terminal_raw): (Option<String>, Option<String>) =
+            store.with_test_conn(|conn| {
+                conn.query_row(
+                    "SELECT previous_turn_active,previous_turn_terminal FROM zcode_queue_state WHERE session_id=?1",
+                    [&key.session_id],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .unwrap()
+            });
+        let active: super::super::types::ExecutionObservation =
+            serde_json::from_str(&active_raw.expect("首次入队必须持久化宿主前序"))
+                .expect("前序观察必须是合法 JSON");
+        assert_eq!(active.input_id, "A-input");
+        assert_eq!(active.execution_id.as_deref(), Some("A-exec"));
+        assert_eq!(active.revision, 1);
+        assert!(!active.terminal);
+        assert_eq!(terminal_raw, None, "A 未结束时不得伪造终态事实");
+        assert!(fake.sent.lock().unwrap().is_empty(), "A 运行中不得派发 B/C");
+        assert_eq!(host.send_attempts.load(Ordering::SeqCst), 0);
+
+        // 3. 用同一 DB 重建服务（模拟重启）：首帧 A 不在场、无终态、revision 前进。
+        host.set_turn(vec![], 2);
+        let restarted = ZcodeQueueService::new(store.clone(), host.clone(), Arc::new(Gate));
+        restarted.recover().await.unwrap();
+
+        // 4. 首帧 idle 但无 A 的终态：必须收口 previous_turn_unknown，零自动出站。
+        restarted.flush_one(&key).await.unwrap();
+        let after_restart = store.view(&actor, &key).unwrap();
+        assert_eq!(queued_previews(&after_restart), vec!["B", "C"]);
+        assert!(!after_restart.auto_drain);
+        assert_eq!(
+            after_restart.pause_reason.as_deref(),
+            Some("previous_turn_unknown"),
+            "A 消失且无终态必须按未知收口，不能当成成功放行"
+        );
+        assert!(
+            fake.sent.lock().unwrap().is_empty(),
+            "未知前序必须零自动出站"
+        );
+        assert_eq!(host.send_attempts.load(Ordering::SeqCst), 0);
+
+        // 5. 同一 A 的 success 终态到达（r3，idle）：只派队首 B 一次，尾项 C 等待
+        //    B 自己的回合，不被连带派发。
+        host.set_terminal_result("A-input", 3, "success");
+        restarted.flush_one(&key).await.unwrap();
+        assert_eq!(
+            *fake.sent.lock().unwrap(),
+            vec!["B"],
+            "确证同一 A 成功后必须恰好派发队首 B"
+        );
+        assert_eq!(host.send_attempts.load(Ordering::SeqCst), 1);
+        let after_success = store.view(&actor, &key).unwrap();
+        assert_eq!(queued_previews(&after_success), vec!["C"]);
+        let b_state: String = store.with_test_conn(|conn| {
+            conn.query_row(
+                "SELECT state FROM zcode_send_queue WHERE session_id=?1 AND request_id='B' ORDER BY seq LIMIT 1",
+                [&key.session_id],
+                |row| row.get(0),
+            )
+            .unwrap()
+        });
+        assert_eq!(b_state, "accepted", "B 必须落成 accepted 命令账");
+        restarted.flush_one(&key).await.unwrap();
+        assert_eq!(
+            *fake.sent.lock().unwrap(),
+            vec!["B"],
+            "B 自己的回合未结束前不得连带派发 C"
+        );
+        assert_eq!(host.send_attempts.load(Ordering::SeqCst), 1);
+    }
+
+    fn r03r7_review_setup(
+        session: &str,
+    ) -> (
+        Arc<ZcodeQueueService>,
+        Arc<D23TurnHost>,
+        SqlLocalQueueStore,
+        QueueActor,
+        TargetKey,
+        Arc<Fake>,
+    ) {
+        let fake = d23_fake();
+        let host = D23TurnHost::new(fake.clone());
+        let store = SqlLocalQueueStore::new(DeviceStore::memory());
+        let svc = Arc::new(ZcodeQueueService::new(
+            store.clone(),
+            host.clone(),
+            Arc::new(Gate),
+        ));
+        let actor = QueueActor {
+            device_id: "d".into(),
+            device_name: "r03r7-review".into(),
+        };
+        let key = TargetKey {
+            session_id: session.into(),
+        };
+        (svc, host, store, actor, key, fake)
+    }
+
+    #[tokio::test]
+    async fn r03r7_zcode_review_read_failure_without_event_never_relays() {
+        let (svc, host, store, actor, key, fake) = r03r7_review_setup("r03r7-review-read");
+        enqueue_text(&svc, &key, "B").await;
+        enqueue_text(&svc, &key, "C").await;
+        host.set_terminal_result("host-read-A", 3, "failed");
+        svc.flush_one(&key).await.unwrap();
+        assert_eq!(*fake.sent.lock().unwrap(), Vec::<String>::new());
+        let view = store.view(&actor, &key).unwrap();
+        assert_eq!(view.pause_reason.as_deref(), Some("previous_turn_failed"));
+        assert_eq!(queued_previews(&view), vec!["B", "C"]);
+    }
+
+    #[tokio::test]
+    async fn r03r7_zcode_review_new_success_does_not_clear_old_unknown() {
+        let (svc, host, store, actor, key, fake) = r03r7_review_setup("r03r7-review-unknown");
+        enqueue_text(&svc, &key, "B").await;
+        enqueue_text(&svc, &key, "C").await;
+        host.set_turn(vec![turn_work("host-X", "exec-X")], 2);
+        svc.on_session(&host.read(&key, Duration::ZERO).await.unwrap().view);
+        host.set_turn(vec![], 3);
+        svc.on_session(&host.read(&key, Duration::ZERO).await.unwrap().view);
+        let restarted = Arc::new(ZcodeQueueService::new(
+            store.clone(),
+            host.clone(),
+            Arc::new(Gate),
+        ));
+        restarted.recover().await.unwrap();
+        host.set_turn(vec![turn_work("host-Y", "exec-Y")], 4);
+        restarted.on_session(&host.read(&key, Duration::ZERO).await.unwrap().view);
+        host.set_terminal_result("host-Y", 5, "success");
+        restarted.on_session(&host.read(&key, Duration::ZERO).await.unwrap().view);
+        restarted.flush_one(&key).await.unwrap();
+        assert_eq!(*fake.sent.lock().unwrap(), Vec::<String>::new());
+        let view = store.view(&actor, &key).unwrap();
+        assert_eq!(view.pause_reason.as_deref(), Some("previous_turn_unknown"));
+        assert_eq!(queued_previews(&view), vec!["B", "C"]);
+    }
+
+    #[tokio::test]
+    async fn r03r7_zcode_review_priority_cannot_replace_failed_pause() {
+        let (svc, host, store, actor, key, fake) = r03r7_review_setup("r03r7-review-priority");
+        enqueue_text(&svc, &key, "B").await;
+        let selected = enqueue_text(&svc, &key, "C").await;
+        host.set_turn(vec![turn_work("host-A", "exec-A")], 2);
+        svc.on_session(&host.read(&key, Duration::ZERO).await.unwrap().view);
+        host.set_terminal_result("host-A", 3, "failed");
+        svc.on_session(&host.read(&key, Duration::ZERO).await.unwrap().view);
+        store.pause(&key, "manual", "manual-pause").unwrap();
+        host.set_turn(vec![], 4);
+        svc.on_session(&host.read(&key, Duration::ZERO).await.unwrap().view);
+        let result = svc
+            .prioritize(
+                &actor,
+                super::super::types::PriorityCommand {
+                    request_id: "review-failed-priority".into(),
+                    item_id: selected.item_id,
+                    expected_version: selected.item_version,
+                    confirm_stop: false,
+                    expected_execution_id: None,
+                    held_queue: None,
+                },
+            )
+            .await;
+        assert!(result.is_err(), "普通暂停不得覆盖 failed 前序并放行插队");
+        assert_eq!(result.err().unwrap().code, codes::QUEUE_REVIEW_REQUIRED);
+        assert!(host.stops.lock().unwrap().is_empty());
+        assert!(fake.sent.lock().unwrap().is_empty());
+        assert_eq!(
+            queued_previews(&store.view(&actor, &key).unwrap()),
+            vec!["B", "C"]
+        );
+    }
+
+    #[tokio::test]
+    async fn r03r7_zcode_review_resume_preserves_unrelated_active() {
+        let (svc, host, store, actor, key, fake) = r03r7_review_setup("r03r7-review-resume");
+        enqueue_text(&svc, &key, "B").await;
+        enqueue_text(&svc, &key, "C").await;
+        host.set_turn(vec![turn_work("host-X", "exec-X")], 2);
+        svc.on_session(&host.read(&key, Duration::ZERO).await.unwrap().view);
+        host.set_turn(vec![turn_work("host-Y", "exec-Y")], 3);
+        svc.on_session(&host.read(&key, Duration::ZERO).await.unwrap().view);
+        host.set_terminal_result("host-X", 4, "failed");
+        svc.on_session(&host.read(&key, Duration::ZERO).await.unwrap().view);
+        let failed = store.view(&actor, &key).unwrap();
+        svc.resume(&actor, &key, "review-X-resume", failed.version)
+            .await
+            .unwrap();
+        host.set_turn(vec![], 5);
+        svc.on_session(&host.read(&key, Duration::ZERO).await.unwrap().view);
+        svc.flush_one(&key).await.unwrap();
+        assert_eq!(*fake.sent.lock().unwrap(), Vec::<String>::new());
+        let view = store.view(&actor, &key).unwrap();
+        assert_eq!(view.pause_reason.as_deref(), Some("previous_turn_unknown"));
+        assert_eq!(queued_previews(&view), vec!["B", "C"]);
+    }
+
+    #[tokio::test]
+    async fn r03r7_zcode_review_conflicting_terminal_uses_safer_result() {
+        let (svc, host, store, actor, key, fake) = r03r7_review_setup("r03r7-review-conflict");
+        enqueue_text(&svc, &key, "B").await;
+        enqueue_text(&svc, &key, "C").await;
+        host.set_turn(vec![turn_work("host-A", "exec-A")], 2);
+        svc.on_session(&host.read(&key, Duration::ZERO).await.unwrap().view);
+        host.set_terminal_result("host-A", 3, "success");
+        svc.on_session(&host.read(&key, Duration::ZERO).await.unwrap().view);
+        host.set_terminal_result("host-A", 3, "failed");
+        svc.on_session(&host.read(&key, Duration::ZERO).await.unwrap().view);
+        svc.flush_one(&key).await.unwrap();
+        assert_eq!(*fake.sent.lock().unwrap(), Vec::<String>::new());
+        let view = store.view(&actor, &key).unwrap();
+        assert_eq!(view.pause_reason.as_deref(), Some("previous_turn_failed"));
+        assert_eq!(queued_previews(&view), vec!["B", "C"]);
+    }
+
+    #[tokio::test]
+    async fn r03r7_zcode_review_accepted_failure_blocks_priority_after_pause() {
+        let (svc, host, store, actor, key, fake) = r03r7_review_setup("r03r7-review-accepted");
+        enqueue_text(&svc, &key, "A").await;
+        svc.flush_one(&key).await.unwrap();
+        enqueue_text(&svc, &key, "B").await;
+        let selected = enqueue_text(&svc, &key, "C").await;
+        host.set_turn(vec![turn_work("A-input", "exec-A")], 2);
+        host.set_terminal_result("A-input", 3, "failed");
+        svc.flush_one(&key).await.unwrap();
+        store
+            .pause(&key, "manual", "accepted-manual-pause")
+            .unwrap();
+        host.set_turn(vec![], 4);
+        svc.on_session(&host.read(&key, Duration::ZERO).await.unwrap().view);
+        let result = svc
+            .prioritize(
+                &actor,
+                super::super::types::PriorityCommand {
+                    request_id: "accepted-failed-priority".into(),
+                    item_id: selected.item_id,
+                    expected_version: selected.item_version,
+                    confirm_stop: false,
+                    expected_execution_id: None,
+                    held_queue: None,
+                },
+            )
+            .await;
+        assert!(result.is_err(), "accepted failed 未 resume 不得插队");
+        assert_eq!(result.err().unwrap().code, codes::QUEUE_REVIEW_REQUIRED);
+        assert_eq!(*fake.sent.lock().unwrap(), vec!["A"]);
+        assert!(host.stops.lock().unwrap().is_empty());
+        assert_eq!(
+            queued_previews(&store.view(&actor, &key).unwrap()),
+            vec!["B", "C"]
+        );
+    }
+
+    #[tokio::test]
+    async fn r03r7_zcode_review_legacy_reviewed_is_not_repaused() {
+        let (svc, host, store, actor, key, fake) =
+            r03r7_review_setup("r03r7-review-legacy-reviewed");
+        enqueue_text(&svc, &key, "B").await;
+        enqueue_text(&svc, &key, "C").await;
+        let target = host.read(&key, Duration::ZERO).await.unwrap().target;
+        let dispatch_target = serde_json::to_string(&(target, None::<u64>)).unwrap();
+        let receipt = serde_json::json!({
+            "actionId": "legacy-reviewed-action",
+            "sessionId": key.session_id,
+            "generation": 1,
+            "state": "accepted",
+            "sendAdmission": {"delivery": "startNow", "inputId": "legacy-reviewed-input"},
+            "_queueTerminal": true,
+            "_queueResultReviewed": 1
+        })
+        .to_string();
+        store.with_test_conn(|conn| {
+            conn.execute(
+                "INSERT INTO zcode_send_queue(request_id,item_id,payload_hash,device_id,session_id,device_name,workspace_path,prepared,receipt_queue_version,receipt_position,created_at,state,item_version,dispatch_action_id,dispatch_target,receipt,result_type) VALUES ('legacy-reviewed-request','legacy-reviewed-item','hash','d',?1,'phone','/synthetic','',1,1,1,'accepted',2,'legacy-reviewed-action',?2,?3,NULL)",
+                rusqlite::params![key.session_id, dispatch_target, receipt],
+            )
+            .unwrap();
+        });
+        host.set_terminal_result("legacy-reviewed-input", 3, "unknown");
+        svc.on_session(&host.read(&key, Duration::ZERO).await.unwrap().view);
+        svc.flush_one(&key).await.unwrap();
+        assert_eq!(*fake.sent.lock().unwrap(), vec!["B"]);
+        assert_eq!(host.send_attempts.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            queued_previews(&store.view(&actor, &key).unwrap()),
+            vec!["C"]
+        );
+    }
+
+    #[tokio::test]
+    async fn r03r7_zcode_review_terminal_during_manual_pause_advances_version() {
+        let (svc, host, store, actor, key, fake) = r03r7_review_setup("r03r7-review-version");
+        enqueue_text(&svc, &key, "B").await;
+        enqueue_text(&svc, &key, "C").await;
+        host.set_turn(vec![turn_work("host-A", "exec-A")], 2);
+        svc.on_session(&host.read(&key, Duration::ZERO).await.unwrap().view);
+        store.pause(&key, "manual", "version-manual-pause").unwrap();
+        let paused = store.view(&actor, &key).unwrap();
+        host.set_terminal_result("host-A", 3, "failed");
+        svc.on_session(&host.read(&key, Duration::ZERO).await.unwrap().view);
+        let failed = store.view(&actor, &key).unwrap();
+        assert!(
+            failed.version > paused.version,
+            "新失败必须推进知情 CAS 版本"
+        );
+        let result = svc
+            .resume(&actor, &key, "stale-manual-resume", paused.version)
+            .await;
+        assert!(result.is_err(), "不得用终态前的 queueVersion 核对新失败");
+        assert!(fake.sent.lock().unwrap().is_empty());
+        assert_eq!(
+            queued_previews(&store.view(&actor, &key).unwrap()),
+            vec!["B", "C"]
+        );
+    }
+
+    /// 共同顺序向量：A 运行中入队 B、C；A 的可确认自然终态只放 B；重复终态/
+    /// 轮询/重复消息不放 C；B 新回合的自然终态才放 C 一次。
+    #[tokio::test]
+    async fn d23_a_natural_terminal_dispatches_only_b_then_b_turn_terminal_dispatches_c() {
+        let fake = d23_fake();
+        let host = D23TurnHost::new(fake.clone());
+        let store = SqlLocalQueueStore::new(DeviceStore::memory());
+        let svc = Arc::new(ZcodeQueueService::new(
+            store.clone(),
+            host.clone(),
+            Arc::new(Gate),
+        ));
+        let actor = QueueActor {
+            device_id: "d".into(),
+            device_name: "phone".into(),
+        };
+        let key = TargetKey {
+            session_id: "session".into(),
+        };
+        // A 由本地队列发出并被宿主受理（A2-input），随后进入运行。
+        enqueue_text(&svc, &key, "A2").await;
+        svc.flush_one(&key).await.unwrap();
+        assert_eq!(*fake.sent.lock().unwrap(), vec!["A2"]);
+        host.set_turn(vec![turn_work("A2-input", "A")], 2);
+
+        enqueue_text(&svc, &key, "B").await;
+        enqueue_text(&svc, &key, "C").await;
+        for _ in 0..3 {
+            svc.flush_one(&key).await.unwrap();
+        }
+        assert_eq!(
+            *fake.sent.lock().unwrap(),
+            vec!["A2"],
+            "A 运行中不得出站 B/C"
+        );
+
+        // A 的可确认自然终态（唯一对位 A2-input）只放 B。
+        host.set_terminal("A2-input", 3);
+        svc.flush_one(&key).await.unwrap();
+        assert_eq!(*fake.sent.lock().unwrap(), vec!["A2", "B"]);
+        assert_eq!(
+            queued_previews(&store.view(&actor, &key).unwrap()),
+            vec!["C"],
+            "第一条派发后 C 必须仍在待发"
+        );
+
+        // 重复 A 终态（同 revision）、更高 revision 的重复消息与轮询都不得放 C。
+        for _ in 0..3 {
+            svc.flush_one(&key).await.unwrap();
+        }
+        host.set_terminal("A2-input", 4);
+        for _ in 0..3 {
+            svc.flush_one(&key).await.unwrap();
+        }
+        let observed = host.read(&key, Duration::ZERO).await.unwrap().view;
+        svc.on_session(&observed);
+        svc.flush_one(&key).await.unwrap();
+        assert_eq!(
+            *fake.sent.lock().unwrap(),
+            vec!["A2", "B"],
+            "重复/迟到的 A 终态不得放 C"
+        );
+        assert_eq!(
+            queued_previews(&store.view(&actor, &key).unwrap()),
+            vec!["C"]
+        );
+
+        // B 开启的新回合自然终态 -> 才放 C 一次。
+        host.set_terminal("B-input", 5);
+        svc.flush_one(&key).await.unwrap();
+        assert_eq!(*fake.sent.lock().unwrap(), vec!["A2", "B", "C"]);
+        // C 之后的重复 B 终态/轮询不得再出站。
+        host.set_terminal("B-input", 6);
+        for _ in 0..3 {
+            svc.flush_one(&key).await.unwrap();
+        }
+        assert_eq!(*fake.sent.lock().unwrap(), vec!["A2", "B", "C"]);
+        assert_eq!(
+            host.send_attempts.load(Ordering::SeqCst),
+            3,
+            "每次自然终态至多一条出站"
+        );
+    }
+
+    /// 重启后：B 已受理但无终态 → 只保留 C 待发并要求人工核对；重启后迟到的
+    /// B 回合终态也不得自动接力 C。
+    #[tokio::test]
+    async fn d23_restart_never_batches_c_and_late_terminal_stays_queued() {
+        let fake = d23_fake();
+        let host = D23TurnHost::new(fake.clone());
+        let store = SqlLocalQueueStore::new(DeviceStore::memory());
+        let svc = Arc::new(ZcodeQueueService::new(
+            store.clone(),
+            host.clone(),
+            Arc::new(Gate),
+        ));
+        let actor = QueueActor {
+            device_id: "d".into(),
+            device_name: "phone".into(),
+        };
+        let key = TargetKey {
+            session_id: "session".into(),
+        };
+        enqueue_text(&svc, &key, "A2").await;
+        svc.flush_one(&key).await.unwrap();
+        host.set_turn(vec![turn_work("A2-input", "A")], 2);
+        enqueue_text(&svc, &key, "B").await;
+        enqueue_text(&svc, &key, "C").await;
+        host.set_terminal("A2-input", 3);
+        svc.flush_one(&key).await.unwrap();
+        assert_eq!(*fake.sent.lock().unwrap(), vec!["A2", "B"]);
+
+        // 进程重启：同一账本上重建服务并恢复。
+        let restarted = Arc::new(ZcodeQueueService::new(
+            store.clone(),
+            host.clone(),
+            Arc::new(Gate),
+        ));
+        restarted.recover().await.unwrap();
+        let view = store.view(&actor, &key).unwrap();
+        assert!(!view.auto_drain, "重启后必须暂停等待人工核对");
+        assert_eq!(view.pause_reason.as_deref(), Some("unconfirmed"));
+        assert_eq!(queued_previews(&view), vec!["C"]);
+        for _ in 0..3 {
+            restarted.flush_one(&key).await.unwrap();
+        }
+        assert_eq!(*fake.sent.lock().unwrap(), vec!["A2", "B"]);
+
+        // 重启后迟到的 B 回合终态只作为证据，不自动解除核对/接力 C。
+        host.set_terminal("B-input", 5);
+        let observed = host.read(&key, Duration::ZERO).await.unwrap().view;
+        restarted.on_session(&observed);
+        for _ in 0..3 {
+            restarted.flush_one(&key).await.unwrap();
+        }
+        assert_eq!(*fake.sent.lock().unwrap(), vec!["A2", "B"]);
+        assert_eq!(
+            queued_previews(&store.view(&actor, &key).unwrap()),
+            vec!["C"]
+        );
+    }
+
+    /// 发送结果未知：条目保留、不自动重试；迟到回执只收敛对应 action，不重发、
+    /// 不放 C；人工核对 + 显式继续后才派 C 一次。
+    #[tokio::test]
+    async fn d23_late_host_receipt_is_attributed_to_b_without_duplicate_or_c() {
+        let fake = d23_fake();
+        *fake.send_failure.lock().unwrap() = Some((true, "disconnect"));
+        let host = D23TurnHost::new(fake.clone());
+        let db = DeviceStore::memory();
+        let store = SqlLocalQueueStore::new(db.clone());
+        let svc = Arc::new(ZcodeQueueService::new(
+            store.clone(),
+            host.clone(),
+            Arc::new(Gate),
+        ));
+        let actor = QueueActor {
+            device_id: "d".into(),
+            device_name: "phone".into(),
+        };
+        let key = TargetKey {
+            session_id: "session".into(),
+        };
+        enqueue_text(&svc, &key, "B").await;
+        enqueue_text(&svc, &key, "C").await;
+        svc.flush_one(&key).await.unwrap();
+        assert_eq!(
+            host.send_attempts.load(Ordering::SeqCst),
+            1,
+            "未知是一条已写出的发送，不是可重试的失败"
+        );
+        assert_eq!(*fake.sent.lock().unwrap(), vec!["B"]);
+        let view = store.view(&actor, &key).unwrap();
+        assert_eq!(
+            view.items
+                .iter()
+                .find(|item| item.text_preview == "B")
+                .unwrap()
+                .state,
+            QueueItemState::Unknown
+        );
+        assert!(!view.auto_drain);
+        for _ in 0..3 {
+            svc.flush_one(&key).await.unwrap();
+        }
+        assert_eq!(
+            host.send_attempts.load(Ordering::SeqCst),
+            1,
+            "unknown 不得借下一次轮询自动重试"
+        );
+
+        // 迟到回执：同一 dispatch_action_id 的 Accepted(startNow, B-input)。
+        let action_id: String = db.with(|c| {
+            c.query_row(
+                "SELECT dispatch_action_id FROM zcode_send_queue WHERE request_id='B'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap()
+        });
+        fake.receipts.lock().unwrap().insert(
+            action_id.clone(),
+            ActionReceipt {
+                action_id: action_id.clone(),
+                session_id: key.session_id.clone(),
+                generation: 1,
+                state: ActionState::Accepted,
+                reason_code: None,
+                send_admission: Some(SendAdmission {
+                    delivery: SendDelivery::StartNow,
+                    input_id: "B-input".into(),
+                }),
+            },
+        );
+        let restarted = Arc::new(ZcodeQueueService::new(
+            store.clone(),
+            host.clone(),
+            Arc::new(Gate),
+        ));
+        restarted.recover().await.unwrap();
+        let after = store.view(&actor, &key).unwrap();
+        assert!(!after.auto_drain);
+        assert_eq!(queued_previews(&after), vec!["C"]);
+        for _ in 0..3 {
+            restarted.flush_one(&key).await.unwrap();
+        }
+        assert_eq!(
+            *fake.sent.lock().unwrap(),
+            vec!["B"],
+            "迟到回执不得造成重发，也不得放 C"
+        );
+
+        // 人工核对 + 显式继续：才派 C 一次。
+        restarted
+            .acknowledge_unconfirmed(&actor, &key, &action_id, "review")
+            .await
+            .unwrap();
+        let reviewed = store.view(&actor, &key).unwrap();
+        restarted
+            .resume(&actor, &key, "resume", reviewed.version)
+            .await
+            .unwrap();
+        restarted.flush_one(&key).await.unwrap();
+        assert_eq!(*fake.sent.lock().unwrap(), vec!["B", "C"]);
+        assert_eq!(host.send_attempts.load(Ordering::SeqCst), 2);
+    }
+
+    /// 发送前失败：条目留在队首、暂停自动派发，重复轮询零重试。
+    #[tokio::test]
+    async fn d23_failed_send_keeps_item_and_never_auto_retries() {
+        let fake = d23_fake();
+        *fake.send_failure.lock().unwrap() = Some((false, "send_failed"));
+        let host = D23TurnHost::new(fake.clone());
+        let store = SqlLocalQueueStore::new(DeviceStore::memory());
+        let svc = Arc::new(ZcodeQueueService::new(
+            store.clone(),
+            host.clone(),
+            Arc::new(Gate),
+        ));
+        let actor = QueueActor {
+            device_id: "d".into(),
+            device_name: "phone".into(),
+        };
+        let key = TargetKey {
+            session_id: "session".into(),
+        };
+        enqueue_text(&svc, &key, "B").await;
+        enqueue_text(&svc, &key, "C").await;
+        svc.flush_one(&key).await.unwrap();
+        assert_eq!(host.send_attempts.load(Ordering::SeqCst), 1);
+        assert!(fake.sent.lock().unwrap().is_empty());
+        let view = store.view(&actor, &key).unwrap();
+        assert!(!view.auto_drain);
+        assert_eq!(view.pause_reason.as_deref(), Some("send_failed"));
+        assert_eq!(queued_previews(&view), vec!["B", "C"]);
+        for _ in 0..3 {
+            svc.flush_one(&key).await.unwrap();
+        }
+        assert_eq!(
+            host.send_attempts.load(Ordering::SeqCst),
+            1,
+            "失败不得自动重试"
+        );
+        assert_eq!(
+            queued_previews(&store.view(&actor, &key).unwrap()),
+            vec!["B", "C"]
+        );
+    }
+
+    /// 队列项未待发（dispatching / accepted）不可撤回或编辑，且不产生任何出站。
+    #[tokio::test]
+    async fn d23_non_pending_item_cannot_be_retracted_or_edited() {
+        let fake = d23_fake();
+        let host = D23TurnHost::new(fake.clone());
+        let db = DeviceStore::memory();
+        let store = SqlLocalQueueStore::new(db.clone());
+        let svc = Arc::new(ZcodeQueueService::new(
+            store.clone(),
+            host.clone(),
+            Arc::new(Gate),
+        ));
+        let actor = QueueActor {
+            device_id: "d".into(),
+            device_name: "phone".into(),
+        };
+        let key = TargetKey {
+            session_id: "session".into(),
+        };
+        enqueue_text(&svc, &key, "B").await;
+        enqueue_text(&svc, &key, "C").await;
+        let target = host.read(&key, Duration::ZERO).await.unwrap().target;
+        let claim = store
+            .claim_next(&key, &target, chrono::Utc::now().timestamp_millis())
+            .unwrap()
+            .unwrap();
+        let b = store
+            .view(&actor, &key)
+            .unwrap()
+            .items
+            .into_iter()
+            .find(|item| item.text_preview == "B")
+            .unwrap();
+        assert_eq!(b.state, QueueItemState::Dispatching);
+        let retract = ItemCommand {
+            request_id: "retract-b".into(),
+            item_id: b.item_id.clone(),
+            expected_version: b.item_version,
+        };
+        assert_eq!(
+            store.retract(&actor, &retract).err().unwrap().code,
+            codes::INVALID_ACTION
+        );
+        let edit = ItemCommand {
+            request_id: "edit-b".into(),
+            item_id: b.item_id.clone(),
+            expected_version: b.item_version,
+        };
+        assert_eq!(
+            store.edit(&actor, &edit, 2).err().unwrap().code,
+            codes::INVALID_ACTION
+        );
+        let now = chrono::Utc::now().timestamp_millis();
+        store
+            .settle_dispatch(
+                &claim,
+                &ActionReceipt {
+                    action_id: claim.ctx.action_id.clone(),
+                    session_id: key.session_id.clone(),
+                    generation: claim.target.generation,
+                    state: ActionState::Accepted,
+                    reason_code: None,
+                    send_admission: Some(SendAdmission {
+                        delivery: SendDelivery::StartNow,
+                        input_id: "B-input".into(),
+                    }),
+                },
+                now,
+            )
+            .unwrap();
+        let version: u64 = db.with(|c| {
+            c.query_row(
+                "SELECT item_version FROM zcode_send_queue WHERE item_id=?1",
+                [&b.item_id],
+                |r| r.get::<_, i64>(0),
+            )
+            .unwrap() as u64
+        });
+        let retract = ItemCommand {
+            request_id: "retract-accepted".into(),
+            item_id: b.item_id.clone(),
+            expected_version: version,
+        };
+        assert_eq!(
+            store.retract(&actor, &retract).err().unwrap().code,
+            codes::INVALID_ACTION
+        );
+        let edit = ItemCommand {
+            request_id: "edit-accepted".into(),
+            item_id: b.item_id.clone(),
+            expected_version: version,
+        };
+        assert_eq!(
+            store.edit(&actor, &edit, now).err().unwrap().code,
+            codes::INVALID_ACTION
+        );
+        // 已受理的 B 仍在途：自动派发不得越过它去发 C。
+        svc.flush_one(&key).await.unwrap();
+        assert!(fake.sent.lock().unwrap().is_empty());
+        assert_eq!(
+            queued_previews(&store.view(&actor, &key).unwrap()),
+            vec!["C"]
+        );
+    }
+
+    /// 插队只发送所选条目；其余条目保持原顺序，派发后队列暂停等待人工继续。
+    #[tokio::test]
+    async fn d23_jump_sends_only_selected_and_preserves_remaining_order() {
+        let fake = d23_fake();
+        *fake.busy.lock().unwrap() = true;
+        let host = D23TurnHost::new(fake.clone());
+        host.set_turn(vec![turn_work("A2-input", "A")], 1);
+        let store = SqlLocalQueueStore::new(DeviceStore::memory());
+        let svc = Arc::new(ZcodeQueueService::new(
+            store.clone(),
+            host.clone(),
+            Arc::new(Gate),
+        ));
+        let actor = QueueActor {
+            device_id: "d".into(),
+            device_name: "phone".into(),
+        };
+        let key = TargetKey {
+            session_id: "session".into(),
+        };
+        enqueue_text(&svc, &key, "B").await;
+        let c = enqueue_text(&svc, &key, "C").await;
+        enqueue_text(&svc, &key, "D").await;
+        let result = svc
+            .prioritize(
+                &actor,
+                super::super::types::PriorityCommand {
+                    request_id: "jump-c".into(),
+                    item_id: c.item_id,
+                    expected_version: c.item_version,
+                    confirm_stop: true,
+                    expected_execution_id: Some("A".into()),
+                    held_queue: None,
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            result.state,
+            super::super::types::QueueOperationState::Completed
+        );
+        assert_eq!(*host.stops.lock().unwrap(), vec!["A"]);
+        assert_eq!(*fake.sent.lock().unwrap(), vec!["C"], "插队只发出所选一条");
+        let view = store.view(&actor, &key).unwrap();
+        assert!(!view.auto_drain);
+        assert_eq!(queued_previews(&view), vec!["B", "D"]);
+        let positions: Vec<u32> = view
+            .items
+            .iter()
+            .filter(|item| item.state == QueueItemState::Queued)
+            .map(|item| item.position)
+            .collect();
+        assert_eq!(positions, vec![1, 2], "未选条目保持原顺序");
+    }
+
+    /// `activeWorks` 多个候选：不得猜停任意一个；零 stop / 零 send，条目保留。
+    #[tokio::test]
+    async fn d23_jump_with_multiple_active_works_never_stops() {
+        let fake = d23_fake();
+        *fake.busy.lock().unwrap() = true;
+        let host = D23TurnHost::new(fake.clone());
+        host.set_turn(
+            vec![turn_work("E1-input", "E1"), turn_work("E2-input", "E2")],
+            1,
+        );
+        let store = SqlLocalQueueStore::new(DeviceStore::memory());
+        let svc = Arc::new(ZcodeQueueService::new(
+            store.clone(),
+            host.clone(),
+            Arc::new(Gate),
+        ));
+        let actor = QueueActor {
+            device_id: "d".into(),
+            device_name: "phone".into(),
+        };
+        let key = TargetKey {
+            session_id: "session".into(),
+        };
+        enqueue_text(&svc, &key, "B").await;
+        let c = enqueue_text(&svc, &key, "C").await;
+        let error = svc
+            .prioritize(
+                &actor,
+                super::super::types::PriorityCommand {
+                    request_id: "jump-ambiguous".into(),
+                    item_id: c.item_id,
+                    expected_version: c.item_version,
+                    confirm_stop: true,
+                    expected_execution_id: Some("E1".into()),
+                    held_queue: None,
+                },
+            )
+            .await
+            .err()
+            .unwrap();
+        assert_eq!(error.code, codes::TARGET_AMBIGUOUS);
+        assert!(host.stops.lock().unwrap().is_empty(), "多候选时必须零 stop");
+        assert!(fake.sent.lock().unwrap().is_empty(), "多候选时必须零 send");
+        let view = store.view(&actor, &key).unwrap();
+        assert!(!view.auto_drain);
+        assert_eq!(queued_previews(&view), vec!["B", "C"]);
+    }
+
+    /// 单个活动工作但不是 primaryTurn：即使执行 id 匹配也不得标记 stop_claimed /
+    /// 调用 stop（与手动停止路径同口径），条目保留。
+    #[tokio::test]
+    async fn d23_jump_never_stops_non_primary_work() {
+        let fake = d23_fake();
+        *fake.busy.lock().unwrap() = true;
+        let host = D23TurnHost::new(fake.clone());
+        host.set_turn(
+            vec![ActiveWork {
+                source_command_id: Some("sub-input".into()),
+                kind: "subAgent".into(),
+                foreground_execution_id: Some("A".into()),
+            }],
+            1,
+        );
+        let db = DeviceStore::memory();
+        let store = SqlLocalQueueStore::new(db.clone());
+        let svc = Arc::new(ZcodeQueueService::new(
+            store.clone(),
+            host.clone(),
+            Arc::new(Gate),
+        ));
+        let actor = QueueActor {
+            device_id: "d".into(),
+            device_name: "phone".into(),
+        };
+        let key = TargetKey {
+            session_id: "session".into(),
+        };
+        enqueue_text(&svc, &key, "B").await;
+        let c = enqueue_text(&svc, &key, "C").await;
+        let error = svc
+            .prioritize(
+                &actor,
+                super::super::types::PriorityCommand {
+                    request_id: "jump-sub-agent".into(),
+                    item_id: c.item_id,
+                    expected_version: c.item_version,
+                    confirm_stop: true,
+                    expected_execution_id: Some("A".into()),
+                    held_queue: None,
+                },
+            )
+            .await
+            .err()
+            .unwrap();
+        assert_eq!(error.code, codes::TARGET_AMBIGUOUS);
+        assert!(
+            host.stops.lock().unwrap().is_empty(),
+            "非 primaryTurn 不得发起 stop"
+        );
+        assert!(fake.sent.lock().unwrap().is_empty());
+        let stop_claimed: i64 = db.with(|c| {
+            c.query_row(
+                "SELECT stop_claimed FROM zcode_queue_operations WHERE request_id='jump-sub-agent'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap()
+        });
+        assert_eq!(stop_claimed, 0, "非 primaryTurn 不得标记 stop_claimed");
+        let view = store.view(&actor, &key).unwrap();
+        assert!(!view.auto_drain);
+        assert_eq!(queued_previews(&view), vec!["B", "C"]);
+    }
+
+    #[tokio::test]
+    async fn d23_jump_requires_confirmed_interrupt_capability_before_stop() {
+        let fake = d23_fake();
+        *fake.busy.lock().unwrap() = true;
+        let host = D23TurnHost::new(fake.clone());
+        host.set_turn(vec![turn_work("A2-input", "A")], 1);
+        host.interrupt_enabled.store(false, Ordering::SeqCst);
+        let store = SqlLocalQueueStore::new(DeviceStore::memory());
+        let svc = Arc::new(ZcodeQueueService::new(
+            store.clone(),
+            host.clone(),
+            Arc::new(Gate),
+        ));
+        let actor = QueueActor {
+            device_id: "d".into(),
+            device_name: "phone".into(),
+        };
+        let key = TargetKey {
+            session_id: "session".into(),
+        };
+        enqueue_text(&svc, &key, "B").await;
+        let c = enqueue_text(&svc, &key, "C").await;
+        let error = svc
+            .prioritize(
+                &actor,
+                super::super::types::PriorityCommand {
+                    request_id: "jump-no-interrupt".into(),
+                    item_id: c.item_id,
+                    expected_version: c.item_version,
+                    confirm_stop: true,
+                    expected_execution_id: Some("A".into()),
+                    held_queue: None,
+                },
+            )
+            .await
+            .err()
+            .unwrap();
+        assert_eq!(error.code, codes::NEEDS_EVIDENCE);
+        assert!(host.stops.lock().unwrap().is_empty(), "无终止能力时零 stop");
+        assert!(fake.sent.lock().unwrap().is_empty(), "无终止能力时零 send");
+        let view = store.view(&actor, &key).unwrap();
+        assert!(!view.auto_drain);
+        assert_eq!(queued_previews(&view), vec!["B", "C"]);
+        let operation = store
+            .operation(&actor, "jump-no-interrupt")
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            operation.state,
+            super::super::types::QueueOperationState::Failed
+        );
+        assert_eq!(
+            operation.stop_failure,
+            Some(StopFailure {
+                phase: "before_write".into(),
+                code: codes::NEEDS_EVIDENCE.into(),
+            })
+        );
+    }
+
+    /// 空闲插队也要先确认发送能力：send 未开闸时零 claim / 零出站。
+    #[tokio::test]
+    async fn d23_jump_requires_send_capability_before_claim() {
+        let fake = d23_fake();
+        let host = D23TurnHost::new(fake.clone());
+        host.send_enabled.store(false, Ordering::SeqCst);
+        let store = SqlLocalQueueStore::new(DeviceStore::memory());
+        let svc = Arc::new(ZcodeQueueService::new(
+            store.clone(),
+            host.clone(),
+            Arc::new(Gate),
+        ));
+        let actor = QueueActor {
+            device_id: "d".into(),
+            device_name: "phone".into(),
+        };
+        let key = TargetKey {
+            session_id: "session".into(),
+        };
+        let b = enqueue_text(&svc, &key, "B").await;
+        let error = svc
+            .prioritize(
+                &actor,
+                super::super::types::PriorityCommand {
+                    request_id: "jump-no-send".into(),
+                    item_id: b.item_id,
+                    expected_version: b.item_version,
+                    confirm_stop: false,
+                    expected_execution_id: None,
+                    held_queue: None,
+                },
+            )
+            .await
+            .err()
+            .unwrap();
+        assert_eq!(error.code, codes::NEEDS_EVIDENCE);
+        assert_eq!(host.send_attempts.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            queued_previews(&store.view(&actor, &key).unwrap()),
+            vec!["B"]
+        );
     }
 }

@@ -2,12 +2,12 @@
   "$schema": "https://schema.tauri.app/config/2",
   "productName": "Tuvis",
   "mainBinaryName": "tuvis",
-  "version": "0.6.9",
+  "version": "0.7.0",
   "identifier": "com.jarvis.tuvis",
   "build": {
     "beforeDevCommand": "pnpm dev",
     "devUrl": "http://localhost:1420",
-    "beforeBuildCommand": "pnpm build && pnpm build:mobile",
+    "beforeBuildCommand": "pnpm build && pnpm build:mobile && node scripts/prepare-hook-helper.mjs",
     "frontendDist": "../dist"
   },
   "plugins": {

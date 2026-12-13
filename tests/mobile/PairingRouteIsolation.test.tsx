@@ -1,3 +1,4 @@
+import { currentPairingEpoch } from "@/mobile/pairing-epoch";
 import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import App from "@/mobile/App";
@@ -6,18 +7,27 @@ import ArchiveBoard from "@/mobile/ArchiveBoard";
 vi.mock("@/mobile/Board", () => ({
   default: ({
     onPaired,
+    onHostIdentity,
     onUnpaired,
     onOpenSession,
     onOpenHistory,
   }: {
     onPaired: () => void;
-    onUnpaired: () => void;
+    onHostIdentity: (hostId: string) => void;
+    onUnpaired: (epoch: number) => void;
     onOpenSession: (session: { id: string; agentType: string }) => void;
     onOpenHistory: () => void;
   }) => (
     <div>
-      <button onClick={onPaired}>paired</button>
-      <button onClick={onUnpaired}>unpaired</button>
+      <button
+        onClick={() => {
+          onPaired();
+          onHostIdentity("host-route");
+        }}
+      >
+        paired
+      </button>
+      <button onClick={() => onUnpaired(currentPairingEpoch())}>unpaired</button>
       <button onClick={() => onOpenSession({ id: "old", agentType: "claude" })}>open detail</button>
       <button onClick={onOpenHistory}>open history</button>
     </div>
@@ -32,7 +42,11 @@ vi.mock("@/mobile/SessionDetail", () => ({ default: () => <div>old detail</div> 
 // ArchiveBoard 通过局部 mock 仅供 App 路由测试；卸载回执测试另用真实组件。
 vi.mock("@/mobile/ArchiveBoard", async (importOriginal) => {
   const actual = await importOriginal<typeof import("@/mobile/ArchiveBoard")>();
-  return { ...actual, default: vi.fn(actual.default) };
+  return {
+    ...actual,
+    ArchiveWorkspace: () => <div>old history</div>,
+    default: vi.fn(actual.default),
+  };
 });
 
 afterEach(() => {
@@ -43,7 +57,6 @@ afterEach(() => {
 
 describe("配对生命周期", () => {
   it.each(["detail", "history"])("重新配对后旧 %s 路由不重挂", (route) => {
-    vi.mocked(ArchiveBoard).mockImplementation(() => <div>old history</div>);
     render(<App />);
     fireEvent.click(screen.getByText("paired"));
     fireEvent.click(screen.getByText(route === "detail" ? "open detail" : "open history"));

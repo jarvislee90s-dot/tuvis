@@ -182,13 +182,14 @@ it("已暂停时不再有独立暂停框/恢复按钮（暂停只在发送键区
 it("暂停快照到达时只在发送键上体现暂停，不建暂停框也不写控制请求", async () => {
   const { posts } = openComposer({ pausedSnapshot: true, diagnostics: true });
   await screen.findByTestId("native-input");
-  // 暂停只体现在发送键本身（禁用 + 简短文案），没有独立说明块
+  // 暂停说明紧邻输入框，主按钮只显示短标签。
   const send = await waitFor(() => {
     const button = screen.getByTestId("native-send");
     expect(button).toHaveAttribute("data-paused", "true");
     return button;
   });
-  expect(send).toHaveTextContent(t("composer.pausedShort"));
+  expect(send).toHaveTextContent(t("composer.holdDraft"));
+  expect(screen.getByText(t("composer.pausedShort"))).toBeInTheDocument();
   expect(send).toBeDisabled();
   expect(screen.queryByTestId("native-paused-note")).toBeNull();
   expect(screen.queryByTestId("native-pause-entry")).toBeNull();

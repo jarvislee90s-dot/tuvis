@@ -1034,6 +1034,8 @@ impl PeerConnection {
             rx,
             control: self.core.control.clone(),
             closed: Arc::clone(&self.core.closed),
+            event_shutdown: (endpoint == super::question_events::EVENTS_ENDPOINT)
+                .then(|| self.core.close_tx.clone()),
         })
     }
 
@@ -1141,6 +1143,8 @@ pub struct StreamHandle {
     rx: mpsc::Receiver<Result<MirroredEvent, DshError>>,
     control: mpsc::Sender<ControlFrame>,
     closed: Arc<AtomicBool>,
+    /// 仅 $events 持有原连接的关闭信号。绝不按实例重新取连接，以免误关新代际。
+    event_shutdown: Option<tokio::sync::watch::Sender<bool>>,
 }
 
 impl std::fmt::Debug for StreamHandle {
@@ -1165,11 +1169,17 @@ impl StreamHandle {
 
 impl Drop for StreamHandle {
     fn drop(&mut self) {
-        // 连接还活着才值得发 cancel（已死时 try_send 到死通道无害地失败）。
-        if !self.closed.load(Ordering::SeqCst) {
-            let _ = self
-                .control
-                .try_send(ControlFrame::Text(codec::encode_cancel(&self.stream_id)));
+        if self.closed.load(Ordering::SeqCst) {
+            return;
+        }
+        let cancel = ControlFrame::Text(codec::encode_cancel(&self.stream_id));
+        if self.control.try_send(cancel).is_ok() {
+            return;
+        }
+        // 队列满或 writer 已退出时只关闭原事件连接，避免宿主继续等待已离开的订阅者。
+        if let Some(shutdown) = &self.event_shutdown {
+            self.closed.store(true, Ordering::SeqCst);
+            let _ = shutdown.send(true);
         }
     }
 }
@@ -1187,6 +1197,35 @@ mod tests {
     use axum::routing::get;
     use axum::Router;
     use std::collections::HashMap;
+
+    #[test]
+    fn approval_event_stream_cancel_only_closes_its_own_connection_on_backpressure() {
+        for (is_event, full) in [(true, true), (true, false), (false, true)] {
+            let (control, mut queue) = mpsc::channel(1);
+            if full {
+                control.try_send(ControlFrame::Text(vec![])).ok().unwrap();
+            }
+            let (shutdown, observed) = tokio::sync::watch::channel(false);
+            let (other, other_observed) = tokio::sync::watch::channel(false);
+            let closed = Arc::new(AtomicBool::new(false));
+            let (_, rx) = mpsc::channel(1);
+            drop(StreamHandle {
+                stream_id: "original".into(),
+                rx,
+                control,
+                closed: Arc::clone(&closed),
+                event_shutdown: is_event.then_some(shutdown),
+            });
+            assert_eq!(closed.load(Ordering::SeqCst), is_event && full);
+            assert_eq!(*observed.borrow(), is_event && full);
+            assert!(!*other_observed.borrow());
+            drop(other);
+            if !full {
+                let ControlFrame::Text(bytes) = queue.try_recv().unwrap();
+                assert_eq!(bytes, codec::encode_cancel("original"));
+            }
+        }
+    }
 
     /// 本地 /connect 假路由（unit 测试专用；127.0.0.1 临时端口）。
     async fn spawn_connect_stub(script: &'static str) -> String {

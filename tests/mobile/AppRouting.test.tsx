@@ -47,7 +47,7 @@ function sessionFixture(overrides: Partial<Session> = {}): Session {
 }
 
 function okSessions(sessions: Session[]): SessionsResponse {
-  return { sessions, totalCount: sessions.length, waitingCount: 0 };
+  return { hostId: "board-test-host", sessions, totalCount: sessions.length, waitingCount: 0 };
 }
 
 /** 脚本化 EventSource：连接建立后自动送达快照 */
@@ -70,7 +70,12 @@ function installFetch() {
       if (url.includes("/m/api/v1/host")) {
         return new Response(
           JSON.stringify({
-            host: { name: "JARVIS-Mac", platform: "macos", version: "0.4.1" },
+            host: {
+              hostId: "board-test-host",
+              name: "JARVIS-Mac",
+              platform: "macos",
+              version: "0.4.1",
+            },
             enabledTools: ["claude"],
             installedTools: ["claude", "codex", "kimi", "opencode"],
           }),
@@ -80,6 +85,7 @@ function installFetch() {
       if (url.includes("/session-messages")) {
         return new Response(
           JSON.stringify({
+            hostId: "board-test-host",
             messages: [
               {
                 seq: 0,
@@ -105,6 +111,7 @@ function installFetch() {
       if (url.includes("/sessions-archived")) {
         return new Response(
           JSON.stringify({
+            hostId: "board-test-host",
             archived: [
               {
                 sessionId: "dead-1",
@@ -166,7 +173,9 @@ describe("App 路由：看板卡片 ↔ 会话详情", () => {
           .mocked(fetch)
           .mock.calls.some(
             ([url]) =>
-              String(url).includes("session-messages?") && String(url).includes("instanceId=A")
+              String(url).includes("session-messages/guarded?") &&
+              String(url).includes("expected_host_id=board-test-host") &&
+              String(url).includes("instanceId=A")
           )
       ).toBe(true)
     );
@@ -191,7 +200,9 @@ describe("App 路由：看板卡片 ↔ 会话详情", () => {
     expect(await screen.findByTestId("detail-back")).toBeTruthy();
     expect(await screen.findByText("详情页首条")).toBeTruthy();
     // Board DOM 仍在（hidden 切换，数据与滚动位置由常驻挂载保持）
-    expect(screen.getByText("会话看板")).toBeTruthy();
+    // C11：看板单一顶栏已无「会话看板」标题；以 board-root 与卡片文本作为常驻证据
+    expect(screen.getByTestId("board-root")).toBeTruthy();
+    expect(screen.getByText("demo-proj")).toBeTruthy();
 
     // 返回 → 看板恢复，详情卸载
     fireEvent.click(screen.getByTestId("detail-back"));

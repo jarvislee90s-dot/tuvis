@@ -1,7 +1,18 @@
 import { cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+import { installConfirmedTarget, resetConfirmedTarget } from "./support/confirmedTarget";
+beforeEach(() => installConfirmedTarget());
+afterEach(() => resetConfirmedTarget());
+
 import ModeBar from "@/mobile/ModeBar";
 import type { MamMode, SessionModeView } from "@/mobile/api";
+import {
+  TERMINAL_MODE_OPERATION_CHANNEL,
+  resetSessionOptionOperationsForTests,
+  sessionOptionNeedsRecheck,
+  sessionOptionTargetKey,
+} from "@/mobile/session-option-operations";
+import i18n from "@/i18n";
 
 // 文案走 mobile.* 双语键后按 zh 断言（Board.test 同款：显式引入并固定中文）。
 // 只 changeLanguage 不够：jsdom 默认 en-US 会在语言重评估时翻回 en——浏览器
@@ -35,6 +46,10 @@ interface Routes {
   modeNetworkFail?: boolean;
   switchBody?: Record<string, unknown>;
   switchStatus?: number;
+  /** 模式 POST 在请求离机后断网（fetch 拒答：按键是否已送达未知） */
+  switchNetworkFail?: boolean;
+  /** 模式 POST 回 2xx 但响应体不可解析（同样无法判定是否已送达） */
+  switchUnparseable?: boolean;
 }
 
 let routes: Routes;
@@ -52,6 +67,12 @@ function installFetch() {
   fetchMock = vi.fn(async (input: RequestInfo | URL) => {
     const url = String(input);
     if (url.includes("/session-mode/switch")) {
+      // 投递不确定夹具：请求已离机后才断网/回包损坏——客户端无法判定按键是否
+      // 已注入，区别于 409 的「确定零投递」。
+      if (routes.switchNetworkFail) throw new TypeError("network down");
+      if (routes.switchUnparseable) {
+        return new Response("<html>bad gateway</html>", { status: 200 });
+      }
       if (routes.switchStatus) {
         return new Response(JSON.stringify(routes.switchBody ?? { error: "internal" }), {
           status: routes.switchStatus,
@@ -184,9 +205,29 @@ async function flushAsync() {
 }
 
 describe("ModeBar：模式显示与切档（批次丙 T6）", () => {
+  it("旧快照触发只读拒绝时展示后端原因", async () => {
+    installFetch();
+    routes.mode = opencodeSingleAxis();
+    routes.switchStatus = 409;
+    routes.switchBody = { error: "macos_interaction_read_only", reason: "请在终端人工核对" };
+    render(<ModeBar session={{ agentType: "codex", pid: 4242, id: "sess-old" }} />);
+    fireEvent.click(await screen.findByTestId("mode-switch-next-mode"));
+    expect((await screen.findByTestId("mode-error")).textContent).toContain("请在终端人工核对");
+  });
+  it("只读模式保留当前档但不发切档请求", async () => {
+    installFetch();
+    routes.mode = { ...opencodeSingleAxis(), writeSupported: false } as SessionModeView;
+    render(<ModeBar session={{ agentType: "codex", pid: 4242, id: "sess-readonly" }} />);
+    expect((await screen.findByTestId("mode-readonly-hint")).textContent).toBeTruthy();
+    expect(screen.getByTestId("mode-current-mode").textContent).toContain("默认");
+    expect(screen.queryByTestId("mode-switch-next-mode")).toBeNull();
+    expect(
+      fetchMock.mock.calls.filter((c: unknown[]) => String(c[0]).includes("/switch"))
+    ).toHaveLength(0);
+  });
   it("显示当前档（opencode 屏读回显成功）：档名可见 + 切换模式按钮", async () => {
     installFetch();
-    render(<ModeBar session={{ id: "s1" }} />);
+    render(<ModeBar session={{ agentType: "codex", pid: 4242, id: "s1" }} />);
     expect(await screen.findByTestId("mode-bar")).toBeTruthy();
     expect(screen.getByTestId("mode-bar").getAttribute("data-mode")).toBe("plan");
     expect(screen.getByTestId("mode-current-mode").textContent).toBe("计划");
@@ -205,7 +246,7 @@ describe("ModeBar：模式显示与切档（批次丙 T6）", () => {
       readback: false,
       switchKind: "shiftTab",
     };
-    render(<ModeBar session={{ id: "s2" }} />);
+    render(<ModeBar session={{ agentType: "codex", pid: 4242, id: "s2" }} />);
     expect(await screen.findByTestId("mode-bar")).toBeTruthy();
     expect(screen.getByTestId("mode-bar").getAttribute("data-mode")).toBe("unknown");
     expect(screen.getByTestId("mode-current-mode").textContent).toBe("模式未知");
@@ -217,19 +258,14 @@ describe("ModeBar：模式显示与切档（批次丙 T6）", () => {
 
   it("切档 verified=false：回执为人工核对提示，不声称已切到目标档", async () => {
     installFetch();
-    routes.mode = {
-      tool: "claude",
-      current: null,
-      currentLabel: null,
-      readback: false,
-      switchKind: "shiftTab",
-    };
+    // 已知当前档（step 相对动作需要权威基线；无基线不发键，见下方专门用例）
+    routes.mode = opencodeSingleAxis();
     routes.switchBody = {
       status: "key_sent",
       verified: false,
       hint: "该工具的模式回显未实测，请人工核对终端当前模式",
     };
-    render(<ModeBar session={{ id: "s3" }} />);
+    render(<ModeBar session={{ agentType: "codex", pid: 4242, id: "s3" }} />);
     fireEvent.click(await screen.findByTestId("mode-switch-next-mode"));
     const receipt = await screen.findByTestId("mode-receipt");
     expect(receipt.textContent).toContain("人工核对");
@@ -240,10 +276,15 @@ describe("ModeBar：模式显示与切档（批次丙 T6）", () => {
     );
     const body = JSON.parse(String((call![1] as RequestInit).body));
     expect(body.sessionId).toBe("s3");
+    expect(body).toMatchObject({
+      agentType: "codex",
+      expectedPid: 4242,
+      expectedHostId: "test-confirmed-host",
+    });
     expect(body.target).toBe("default");
   });
 
-  it("unsupported 工具：不渲染（无实测切换机制）", async () => {
+  it("unsupported 工具：只给「宿主不支持」说明 + 手动核对入口，不渲染切换按钮（Task 13 覆盖原「整块不渲染」）", async () => {
     installFetch();
     routes.mode = {
       tool: "zcode",
@@ -252,16 +293,19 @@ describe("ModeBar：模式显示与切档（批次丙 T6）", () => {
       readback: false,
       switchKind: "unsupported",
     };
-    const { container } = render(<ModeBar session={{ id: "s5" }} />);
-    await flushAsync();
-    expect(container.firstChild).toBeNull();
-    expect(screen.queryByTestId("mode-bar")).toBeNull();
+    render(<ModeBar session={{ agentType: "codex", pid: 4242, id: "s5" }} />);
+    // 终态不支持仍保留恢复入口（换工具/主机/后端升级后重读即可拿到结构表）。
+    expect(await screen.findByTestId("mode-unsupported-hint")).toBeTruthy();
+    expect(screen.getByTestId("session-options-recheck")).toBeTruthy();
+    // 无任何切换按钮或档位 chip（该工具没有实测机制）。
+    expect(screen.queryByTestId("mode-switch-next-mode")).toBeNull();
+    expect(screen.queryByTestId("mode-switch-mode-default")).toBeNull();
   });
 
   it("拉取失败：静默自隐（不渲染、不报错）", async () => {
     installFetch();
     routes.modeNetworkFail = true;
-    const { container } = render(<ModeBar session={{ id: "s6" }} />);
+    const { container } = render(<ModeBar session={{ agentType: "codex", pid: 4242, id: "s6" }} />);
     await flushAsync();
     expect(container.firstChild).toBeNull();
   });
@@ -271,7 +315,7 @@ describe("ModeBar：模式显示与切档（批次丙 T6）", () => {
     routes.mode = codexTwoAxis();
     routes.switchStatus = 409;
     routes.switchBody = { error: "no_mechanism" };
-    render(<ModeBar session={{ id: "s7" }} />);
+    render(<ModeBar session={{ agentType: "codex", pid: 4242, id: "s7" }} />);
     // 二版 chips：current=plan → 点另一档「操作」chip 发切换
     fireEvent.click(await screen.findByTestId("mode-switch-mode-default"));
     expect((await screen.findByTestId("mode-error")).textContent).toContain("未实测");
@@ -282,19 +326,14 @@ describe("ModeBar：模式显示与切档（批次丙 T6）", () => {
 describe("乙T3 对话框在场拒绝对接（blocked_by_dialog）", () => {
   it("409 blocked_by_dialog：显示后端 reason 原文「终端有待决对话框，请先处理」", async () => {
     installFetch();
-    routes.mode = {
-      tool: "claude",
-      current: null,
-      currentLabel: null,
-      readback: false,
-      switchKind: "shiftTab",
-    };
+    // 已知当前档：本用例只验 409 语义映射（无基线拒发由专门用例覆盖）
+    routes.mode = opencodeSingleAxis();
     routes.switchStatus = 409;
     routes.switchBody = {
       error: "blocked_by_dialog",
       reason: "终端有待决对话框，请先处理",
     };
-    render(<ModeBar session={{ id: "s8" }} />);
+    render(<ModeBar session={{ agentType: "codex", pid: 4242, id: "s8" }} />);
     fireEvent.click(await screen.findByTestId("mode-switch-next-mode"));
     const err = await screen.findByTestId("mode-error");
     expect(err.textContent).toBe("终端有待决对话框，请先处理");
@@ -304,16 +343,10 @@ describe("乙T3 对话框在场拒绝对接（blocked_by_dialog）", () => {
 
   it("blocked_by_dialog 无 reason 字段（旧后端/异体）→ 前端兜底同义文案，不显示空串", async () => {
     installFetch();
-    routes.mode = {
-      tool: "claude",
-      current: null,
-      currentLabel: null,
-      readback: false,
-      switchKind: "shiftTab",
-    };
+    routes.mode = opencodeSingleAxis();
     routes.switchStatus = 409;
     routes.switchBody = { error: "blocked_by_dialog" };
-    render(<ModeBar session={{ id: "s9" }} />);
+    render(<ModeBar session={{ agentType: "codex", pid: 4242, id: "s9" }} />);
     fireEvent.click(await screen.findByTestId("mode-switch-next-mode"));
     expect((await screen.findByTestId("mode-error")).textContent).toBe(
       "终端有待决对话框，请先处理"
@@ -326,7 +359,7 @@ describe("丁T4 模式二维与回读（§2.6 规格表）", () => {
   it("二维家（codex）：渲染模式组 + 权限组两组；模式组当前档 chip data-current，权限组 current=null（屏上无回执行）→ 人工核对", async () => {
     installFetch();
     routes.mode = codexTwoAxis();
-    render(<ModeBar session={{ id: "t1" }} />);
+    render(<ModeBar session={{ agentType: "codex", pid: 4242, id: "t1" }} />);
     expect(await screen.findByTestId("mode-bar")).toBeTruthy();
     // 结构标记（前端渲染分支的判据）
     expect(screen.getByTestId("mode-bar").getAttribute("data-structure")).toBe("twoAxis");
@@ -347,7 +380,7 @@ describe("丁T4 模式二维与回读（§2.6 规格表）", () => {
   it("二维家：权限组 = 四档 chips 常驻直选；「切换权限」picker 入口已删（2026-10-10 二版）", async () => {
     installFetch();
     routes.mode = codexTwoAxis();
-    render(<ModeBar session={{ id: "t2" }} />);
+    render(<ModeBar session={{ agentType: "codex", pid: 4242, id: "t2" }} />);
     await screen.findByTestId("mode-bar");
     // 四档 chips 常驻（来自 tiers 里 selectable 档）
     expect(screen.getByTestId("mode-switch-permission-readOnly")).toBeTruthy();
@@ -362,7 +395,7 @@ describe("丁T4 模式二维与回读（§2.6 规格表）", () => {
   it("裁7 + 二版：codex 退役旧档（untrusted/on-failure）**不渲染**——既无可点按钮也无「已退役」说明行（legacy 数据仍下发）", async () => {
     installFetch();
     routes.mode = codexTwoAxis(); // mock 的 legacy 数组仍带 untrusted/on-failure 两条
-    render(<ModeBar session={{ id: "t3" }} />);
+    render(<ModeBar session={{ agentType: "codex", pid: 4242, id: "t3" }} />);
     await screen.findByTestId("mode-bar");
     // 没有任何元素的 testid 含 untrusted / on-failure
     const ids = Array.from(document.querySelectorAll("[data-testid]")).map((el) =>
@@ -376,7 +409,7 @@ describe("丁T4 模式二维与回读（§2.6 规格表）", () => {
   it("2026-10-10 二版：codex 模式组 = 两档 chips 即按钮（[计划][操作]），三段 [◀▶] 形态已删", async () => {
     installFetch();
     routes.mode = codexTwoAxis();
-    render(<ModeBar session={{ id: "t4" }} />);
+    render(<ModeBar session={{ agentType: "codex", pid: 4242, id: "t4" }} />);
     await screen.findByTestId("mode-bar");
     // 两颗 chip 按钮（标签来自后端 tiers 的屏显标签）
     expect(screen.getByTestId("mode-switch-mode-plan").textContent).toBe("计划");
@@ -392,7 +425,7 @@ describe("丁T4 模式二维与回读（§2.6 规格表）", () => {
   it("二版：模式组当前档 chip 高亮且禁用（data-current=true + disabled），另一档 enabled", async () => {
     installFetch();
     routes.mode = codexTwoAxis(); // mode 组 current = plan
-    render(<ModeBar session={{ id: "t4-hl" }} />);
+    render(<ModeBar session={{ agentType: "codex", pid: 4242, id: "t4-hl" }} />);
     await screen.findByTestId("mode-bar");
     const plan = screen.getByTestId("mode-switch-mode-plan") as HTMLButtonElement;
     const op = screen.getByTestId("mode-switch-mode-default") as HTMLButtonElement;
@@ -411,7 +444,7 @@ describe("丁T4 模式二维与回读（§2.6 规格表）", () => {
   it("裁6 + 单轴：opencode 两档渲染「默认」/「计划」+ 切换钮 + 当前档回显", async () => {
     installFetch();
     routes.mode = opencodeSingleAxis();
-    render(<ModeBar session={{ id: "t5" }} />);
+    render(<ModeBar session={{ agentType: "codex", pid: 4242, id: "t5" }} />);
     await screen.findByTestId("mode-bar");
     expect(screen.getByTestId("mode-bar").getAttribute("data-structure")).toBe("singleAxis");
     // 当前档回显：默认（**不是** Build——裁6 术语对齐）
@@ -425,7 +458,7 @@ describe("丁T4 模式二维与回读（§2.6 规格表）", () => {
   it("单轴家只有一组 → 不渲染组标题（避免噪音）；二维家渲染", async () => {
     installFetch();
     routes.mode = opencodeSingleAxis();
-    const { unmount } = render(<ModeBar session={{ id: "t6" }} />);
+    const { unmount } = render(<ModeBar session={{ agentType: "codex", pid: 4242, id: "t6" }} />);
     await screen.findByTestId("mode-bar");
     expect(screen.getByTestId("mode-group-mode").textContent).not.toContain("模式模式");
     unmount();
@@ -435,7 +468,7 @@ describe("丁T4 模式二维与回读（§2.6 规格表）", () => {
     installFetch();
     routes.mode = opencodePlan(); // 旧形态
     routes.switchBody = { status: "key_sent", verified: false, hint: "请人工核对" };
-    render(<ModeBar session={{ id: "t7" }} />);
+    render(<ModeBar session={{ agentType: "codex", pid: 4242, id: "t7" }} />);
     await screen.findByTestId("mode-bar");
     expect(screen.getByTestId("mode-bar").getAttribute("data-structure")).toBe("legacy");
     expect(screen.getByTestId("mode-current-mode").textContent).toBe("计划");
@@ -459,7 +492,7 @@ describe("丁T4 模式二维与回读（§2.6 规格表）", () => {
       current: "plan",
       currentLabel: "计划",
     };
-    render(<ModeBar session={{ id: "t8" }} />);
+    render(<ModeBar session={{ agentType: "codex", pid: 4242, id: "t8" }} />);
     fireEvent.click(await screen.findByTestId("mode-switch-next-mode"));
     expect((await screen.findByTestId("mode-receipt")).textContent).toBe("已切换");
     // 重拉了一次 GET（切换后确认新档）
@@ -477,7 +510,7 @@ describe("丁T4 模式二维与回读（§2.6 规格表）", () => {
       verified: false,
       hint: "回读到的档与预期不符（预期「计划」、实际「默认」）——请人工核对终端",
     };
-    render(<ModeBar session={{ id: "t9" }} />);
+    render(<ModeBar session={{ agentType: "codex", pid: 4242, id: "t9" }} />);
     fireEvent.click(await screen.findByTestId("mode-switch-next-mode"));
     const receipt = await screen.findByTestId("mode-receipt");
     expect(receipt.textContent).toContain("预期「计划」");
@@ -492,7 +525,7 @@ describe("丁T4 模式二维与回读（§2.6 规格表）", () => {
       status: "failed",
       error: "codex 运行中不接受模式切换（shift+tab），请等回合结束后重试",
     };
-    render(<ModeBar session={{ id: "t10" }} />);
+    render(<ModeBar session={{ agentType: "codex", pid: 4242, id: "t10" }} />);
     // 二版 chips：current=plan → 点另一档「操作」chip 发切换
     fireEvent.click(await screen.findByTestId("mode-switch-mode-default"));
     const err = await screen.findByTestId("mode-error");
@@ -510,7 +543,7 @@ describe("ModeBar：E3④ 当前档高亮与待决置灰", () => {
       permissionCurrent: "readOnly",
       permissionCurrentSource: "memory",
     });
-    render(<ModeBar session={{ id: "s-e3-hl" }} />);
+    render(<ModeBar session={{ agentType: "codex", pid: 4242, id: "s-e3-hl" }} />);
     await screen.findByTestId("mode-switch-permission-readOnly");
     // 模式组：当前档（plan）chip 高亮，另一档不高亮（chips 即指示器，二版）
     expect(screen.getByTestId("mode-switch-mode-plan").getAttribute("data-current")).toBe("true");
@@ -532,7 +565,7 @@ describe("ModeBar：E3④ 当前档高亮与待决置灰", () => {
   it("E3④ 问答待决：questionPending=true → 按钮全部禁用 + 原因文案 + data-question-pending", async () => {
     installFetch();
     routes.mode = { ...codexTwoAxis(), questionPending: true };
-    render(<ModeBar session={{ id: "s-e3-pending" }} />);
+    render(<ModeBar session={{ agentType: "codex", pid: 4242, id: "s-e3-pending" }} />);
     await screen.findByTestId("mode-question-pending-hint");
     expect(screen.getByTestId("mode-bar").getAttribute("data-question-pending")).toBe("true");
     // 模式组：另一档「操作」（平时可点）也禁用；权限组 chips 全禁用
@@ -547,7 +580,7 @@ describe("ModeBar：E3④ 当前档高亮与待决置灰", () => {
   it("非待决（questionPending 缺省/ false）不置灰不显文案", async () => {
     installFetch();
     routes.mode = codexTwoAxis();
-    render(<ModeBar session={{ id: "s-e3-normal" }} />);
+    render(<ModeBar session={{ agentType: "codex", pid: 4242, id: "s-e3-normal" }} />);
     // 用**非当前档** chip 验不置灰（当前档 plan 的禁用来自 isCurrent，与此判据无关）
     await screen.findByTestId("mode-switch-mode-default");
     expect(screen.queryByTestId("mode-question-pending-hint")).toBeNull();
@@ -563,7 +596,7 @@ describe("ModeBar：codex toggle chips 与完全信任二次确认（2026-09-23 
     installFetch();
     routes.mode = codexTwoAxis(); // mode 组 current = plan → 「操作」chip 是可点档
     routes.switchBody = { status: "key_sent", verified: true, hint: null };
-    render(<ModeBar session={{ id: "mc-t1" }} />);
+    render(<ModeBar session={{ agentType: "codex", pid: 4242, id: "mc-t1" }} />);
     fireEvent.click(await screen.findByTestId("mode-switch-mode-default"));
     await flushAsync();
     const calls = fetchMock.mock.calls.filter((c: unknown[]) =>
@@ -581,7 +614,7 @@ describe("ModeBar：codex toggle chips 与完全信任二次确认（2026-09-23 
     // mode 组 current = 操作（default）→ 「计划」chip 是可点档
     routes.mode = codexTwoAxis({ modeCurrent: "default" });
     routes.switchBody = { status: "key_sent", verified: true, hint: null };
-    render(<ModeBar session={{ id: "mc-t2" }} />);
+    render(<ModeBar session={{ agentType: "codex", pid: 4242, id: "mc-t2" }} />);
     const op = await screen.findByTestId("mode-switch-mode-default");
     const plan = screen.getByTestId("mode-switch-mode-plan");
     expect(op.getAttribute("data-current")).toBe("true");
@@ -594,6 +627,53 @@ describe("ModeBar：codex toggle chips 与完全信任二次确认（2026-09-23 
     );
     const body = JSON.parse(String((call![1] as RequestInit).body));
     expect(body.target).toBe("plan");
+  });
+
+  it("P1：step 当前档未知（无权威基线）→ 不发键、不留锁，给出终端人工路径", async () => {
+    installFetch();
+    routes.mode = {
+      tool: "opencode",
+      current: null,
+      currentLabel: null,
+      readback: true,
+      switchKind: "shiftTab",
+      structure: "singleAxis",
+      groups: [
+        {
+          id: "mode",
+          label: "模式",
+          step: true,
+          readback: true,
+          current: null,
+          currentLabel: null,
+          currentSource: "null",
+          tiers: [],
+          legacy: [],
+        },
+      ],
+    };
+    render(<ModeBar session={{ agentType: "codex", pid: 4242, id: "mode-unknown-step" }} />);
+    const button = await screen.findByTestId("mode-switch-next-mode");
+    fireEvent.click(button);
+    // 无基线不发键：POST 从未发出，也不登记任何核对锁（不会形成无解死锁）。
+    await flushAsync();
+    expect(
+      fetchMock.mock.calls.filter((call: unknown[]) =>
+        String(call[0]).includes("/session-mode/switch")
+      )
+    ).toHaveLength(0);
+    expect(sessionOptionNeedsRecheck("mode-unknown-step", TERMINAL_MODE_OPERATION_CHANNEL)).toBe(
+      false
+    );
+    // 明确终端人工路径。
+    const err = await screen.findByTestId("mode-error");
+    expect(err.textContent).toBe(i18n.t("mobile.mode.unknownCurrentNoBaseline"));
+    // 按钮恢复可用：屏读恢复（用户终端确认）后可正常再操作。
+    await vi.waitFor(() =>
+      expect((screen.getByTestId("mode-switch-next-mode") as HTMLButtonElement).disabled).toBe(
+        false
+      )
+    );
   });
 
   it("当前档未知（纵深防御）：两档 chip 都可点、都不高亮，点击照发（target 仅作核验预期兜底）", async () => {
@@ -624,7 +704,7 @@ describe("ModeBar：codex toggle chips 与完全信任二次确认（2026-09-23 
       ],
     };
     routes.switchBody = { status: "key_sent", verified: true, hint: "已切换（屏读核验命中）" };
-    render(<ModeBar session={{ id: "mc-t2b" }} />);
+    render(<ModeBar session={{ agentType: "codex", pid: 4242, id: "mc-t2b" }} />);
     const plan = await screen.findByTestId("mode-switch-mode-plan");
     const op = screen.getByTestId("mode-switch-mode-default");
     // 用户裁决：屏读必有解，未知态实际不存在——这里只作纵深防御：两档都可点，
@@ -651,7 +731,9 @@ describe("ModeBar：codex toggle chips 与完全信任二次确认（2026-09-23 
       permissionCurrent: "readOnly",
       permissionCurrentSource: "memory",
     });
-    const { unmount } = render(<ModeBar session={{ id: "mc-t6" }} />);
+    const { unmount } = render(
+      <ModeBar session={{ agentType: "codex", pid: 4242, id: "mc-t6" }} />
+    );
     await screen.findByTestId("mode-switch-permission-readOnly");
     expect(screen.getByTestId("mode-current-source-permission").textContent).toBe("（上次切换）");
     expect(screen.queryByTestId("mode-unknown-hint-permission")).toBeNull();
@@ -668,7 +750,7 @@ describe("ModeBar：codex toggle chips 与完全信任二次确认（2026-09-23 
       permissionCurrent: "readOnly",
       permissionCurrentSource: "screen",
     });
-    render(<ModeBar session={{ id: "mc-t6-screen" }} />);
+    render(<ModeBar session={{ agentType: "codex", pid: 4242, id: "mc-t6-screen" }} />);
     await screen.findByTestId("mode-switch-permission-readOnly");
     expect(screen.queryByTestId("mode-current-source-permission")).toBeNull();
   });
@@ -677,7 +759,7 @@ describe("ModeBar：codex toggle chips 与完全信任二次确认（2026-09-23 
     installFetch();
     routes.mode = codexTwoAxis();
     routes.switchBody = { status: "key_sent", verified: true, hint: "已切换（屏读核验命中）" };
-    render(<ModeBar session={{ id: "mc-chips" }} />);
+    render(<ModeBar session={{ agentType: "codex", pid: 4242, id: "mc-chips" }} />);
     fireEvent.click(await screen.findByTestId("mode-switch-permission-readOnly"));
     await flushAsync();
     const call = fetchMock.mock.calls.find((c: unknown[]) =>
@@ -702,7 +784,7 @@ describe("ModeBar：codex toggle chips 与完全信任二次确认（2026-09-23 
     installFetch();
     routes.mode = codexTwoAxis();
     routes.switchBody = { status: "key_sent", verified: true, hint: null };
-    render(<ModeBar session={{ id: "mc-chips-bypass" }} />);
+    render(<ModeBar session={{ agentType: "codex", pid: 4242, id: "mc-chips-bypass" }} />);
     fireEvent.click(await screen.findByTestId("mode-switch-permission-bypass"));
     await flushAsync();
     // 未确认前零请求，确认条先出
@@ -727,7 +809,7 @@ describe("ModeBar：codex toggle chips 与完全信任二次确认（2026-09-23 
       permissionCurrentSource: "screen",
     });
     routes.switchBody = { status: "key_sent", verified: true, hint: null };
-    render(<ModeBar session={{ id: "mc-chips-current" }} />);
+    render(<ModeBar session={{ agentType: "codex", pid: 4242, id: "mc-chips-current" }} />);
     const chip = await screen.findByTestId("mode-switch-permission-readOnly");
     // 权限组 chip 只有 disabled={busy}（无 isCurrent 禁用）——生效档也 enabled；
     // toggle 组才是「当前档禁用」。防止将来被无声统一成同款。
@@ -751,7 +833,7 @@ describe("ModeBar：codex toggle chips 与完全信任二次确认（2026-09-23 
       permissionCurrentSource: "screen",
     });
     routes.switchBody = { status: "key_sent", verified: true, hint: null };
-    render(<ModeBar session={{ id: "mc-chips-bypass-current" }} />);
+    render(<ModeBar session={{ agentType: "codex", pid: 4242, id: "mc-chips-bypass-current" }} />);
     const chip = await screen.findByTestId("mode-switch-permission-bypass");
     expect(chip.getAttribute("data-current")).toBe("true");
     expect((chip as HTMLButtonElement).disabled).toBe(false);
@@ -781,7 +863,7 @@ describe("ModeBar：T5 codex 回执消费（observed）", () => {
       current: "default",
       currentLabel: "操作",
     };
-    render(<ModeBar session={{ id: "t5-obs" }} />);
+    render(<ModeBar session={{ agentType: "codex", pid: 4242, id: "t5-obs" }} />);
     // 二版 chips：current=plan → 点另一档「操作」chip 发切换
     fireEvent.click(await screen.findByTestId("mode-switch-mode-default"));
     const receipt = await screen.findByTestId("mode-receipt");
@@ -806,7 +888,7 @@ describe("Task 15 止血门：app_form_pending 分诊", () => {
     routes.mode = codexTwoAxis();
     routes.switchStatus = 409;
     routes.switchBody = { error: "app_form_pending", reason: REASON };
-    render(<ModeBar session={{ id: "app-sw-1" }} />);
+    render(<ModeBar session={{ agentType: "codex", pid: 4242, id: "app-sw-1" }} />);
     // 二版 chips：current=plan → 点另一档「操作」chip 发切换
     fireEvent.click(await screen.findByTestId("mode-switch-mode-default"));
     const err = await screen.findByTestId("mode-error");
@@ -819,10 +901,580 @@ describe("Task 15 止血门：app_form_pending 分诊", () => {
     routes.mode = codexTwoAxis();
     routes.switchStatus = 409;
     routes.switchBody = { error: "app_form_pending" };
-    render(<ModeBar session={{ id: "app-sw-2" }} />);
+    render(<ModeBar session={{ agentType: "codex", pid: 4242, id: "app-sw-2" }} />);
     fireEvent.click(await screen.findByTestId("mode-switch-mode-default"));
     const err = await screen.findByTestId("mode-error");
     expect(err.textContent).toBe(REASON);
     expect(err.textContent).not.toContain("409");
+  });
+});
+
+// F09 修复轮 4：旧条回执必须能上报给会话级容器（旧条被工具带接管卸载后仍可见）。
+describe("F09 修复轮 4：切档回执上报", () => {
+  it("切档在途/失败通过 onBusyChange / onReceiptChange 上报", async () => {
+    routes.mode = codexTwoAxis();
+    routes.switchStatus = 409;
+    routes.switchBody = { error: "blocked_by_dialog", reason: "终端有待决对话框" };
+    installFetch();
+    const busy: boolean[] = [];
+    const receipts: Array<{ kind: "ok" | "error"; text: string } | null> = [];
+    render(
+      <ModeBar
+        session={{ agentType: "codex", pid: 4242, id: "rb1" }}
+        onBusyChange={(value) => busy.push(value)}
+        onReceiptChange={(receipt) => receipts.push(receipt)}
+      />
+    );
+
+    fireEvent.click(await screen.findByTestId("mode-switch-mode-default"));
+    // Response.json() 与外部 store 通知的完成拍不固定；等待真实 owner 释放及回执，
+    // 不用固定微任务次数把迟到的 finally 误判为共享写门未释放。
+    await vi.waitFor(() => {
+      expect(busy).toEqual([true, false]);
+      expect(receipts.at(-1)).toEqual({
+        kind: "error",
+        text: "终端有待决对话框",
+        operationId: expect.any(Number),
+      });
+    });
+  });
+});
+
+// terminal_input_required：该档只能靠人工在终端输入文本，后端下发
+// selectable:false + reason=terminal_input_required。契约：不给它渲染可点按钮，
+// 但必须在同屏给出**现有的** mobile.question.terminalInputRequired 明确提示
+// （中英文同一键）；同屏其余安全单键档位照常可点、照常只看一次切档请求。
+describe("ModeBar：terminal_input_required 档位提示", () => {
+  afterEach(async () => {
+    await i18n.changeLanguage("zh");
+  });
+
+  /** 单轴直达档：default 单键可达；plan 需人工终端输入（selectable:false）。 */
+  function claudeTerminalOnlyTier(): SessionModeView {
+    return {
+      tool: "claude",
+      current: "default",
+      currentLabel: "默认",
+      readback: true,
+      switchKind: "slashCommand",
+      structure: "singleAxis",
+      groups: [
+        {
+          id: "mode",
+          label: "模式",
+          step: false,
+          readback: true,
+          layout: "tiers",
+          current: "default",
+          currentLabel: "默认",
+          currentSource: "screen",
+          tiers: [
+            { mode: "default", label: "默认", selectable: true },
+            {
+              mode: "plan",
+              label: "计划",
+              selectable: false,
+              reason: "terminal_input_required",
+            },
+          ],
+          legacy: [],
+        },
+      ],
+    };
+  }
+
+  it("中文页面：不可选档显示现有 terminalInputRequired 提示且不渲染按钮，安全单键档仍可切换", async () => {
+    installFetch();
+    routes.mode = claudeTerminalOnlyTier();
+    render(<ModeBar session={{ agentType: "codex", pid: 4242, id: "tier-terminal-zh" }} />);
+    await screen.findByTestId("mode-bar");
+
+    const blocked = screen.getByTestId("mode-tier-disabled-mode-plan");
+    expect(blocked).toHaveTextContent("计划（不可用）");
+    expect(blocked.getAttribute("title")).toBe("请到终端手动输入，当前操作未发送。");
+    expect(screen.queryByTestId("mode-switch-mode-plan")).toBeNull();
+    expect(
+      fetchMock.mock.calls.filter((call: unknown[]) => String(call[0]).includes("/switch"))
+    ).toHaveLength(0);
+
+    // 同屏安全单键档位不受影响：按钮仍可用，点击恰好发一次该档切档。
+    const safe = screen.getByTestId("mode-switch-mode-default") as HTMLButtonElement;
+    expect(safe.disabled).toBe(false);
+    fireEvent.click(safe);
+    await vi.waitFor(() =>
+      expect(
+        fetchMock.mock.calls.filter((call: unknown[]) =>
+          String(call[0]).includes("/session-mode/switch")
+        )
+      ).toHaveLength(1)
+    );
+    const call = fetchMock.mock.calls.find((c: unknown[]) =>
+      String(c[0]).includes("/session-mode/switch")
+    );
+    const body = JSON.parse(String((call![1] as RequestInit).body));
+    expect(body).toMatchObject({
+      sessionId: "tier-terminal-zh",
+      group: "mode",
+      target: "default",
+    });
+  });
+
+  it("英文页面：同一载荷显示英文 terminalInputRequired 提示，安全单键档仍可点", async () => {
+    await i18n.changeLanguage("en");
+    installFetch();
+    routes.mode = claudeTerminalOnlyTier();
+    render(<ModeBar session={{ agentType: "codex", pid: 4242, id: "tier-terminal-en" }} />);
+    await screen.findByTestId("mode-bar");
+
+    const blocked = screen.getByTestId("mode-tier-disabled-mode-plan");
+    expect(blocked).toHaveTextContent("计划 (unavailable)");
+    expect(blocked.getAttribute("title")).toBe(
+      "Please enter this manually in the terminal. Nothing was sent."
+    );
+    expect(screen.queryByTestId("mode-switch-mode-plan")).toBeNull();
+    expect((screen.getByTestId("mode-switch-mode-default") as HTMLButtonElement).disabled).toBe(
+      false
+    );
+  });
+
+  /** 真实 Codex 二维形态：mode 组 = toggle（安全 shift+tab 两档）；permission 组 =
+   *  picker 四档全部 `selectable:false + reason=terminal_input_required`（只能人工
+   *  在终端输入，不能单键直达）。 */
+  function codexPermissionAllTerminalOnly(): SessionModeView {
+    return {
+      tool: "codex",
+      current: "plan",
+      currentLabel: "计划",
+      readback: true,
+      switchKind: "slashCommand",
+      structure: "twoAxis",
+      groups: [
+        {
+          id: "mode",
+          label: "模式",
+          step: false,
+          readback: true,
+          layout: "toggle",
+          current: "plan",
+          currentLabel: "计划",
+          currentSource: "screen",
+          tiers: [
+            { mode: "default", label: "操作", selectable: true },
+            { mode: "plan", label: "计划", selectable: true },
+          ],
+          legacy: [],
+        },
+        {
+          id: "permission",
+          label: "权限",
+          step: false,
+          readback: true,
+          layout: "picker",
+          current: "default",
+          currentLabel: "默认",
+          currentSource: "screen",
+          tiers: [
+            {
+              mode: "readOnly",
+              label: "只读",
+              selectable: false,
+              reason: "terminal_input_required",
+            },
+            {
+              mode: "default",
+              label: "默认",
+              selectable: false,
+              reason: "terminal_input_required",
+            },
+            {
+              mode: "acceptEdits",
+              label: "自动审批",
+              selectable: false,
+              reason: "terminal_input_required",
+            },
+            {
+              mode: "bypass",
+              label: "完全信任",
+              selectable: false,
+              reason: "terminal_input_required",
+            },
+          ],
+          legacy: [],
+        },
+      ],
+    };
+  }
+
+  it("真实 Codex picker：四档均 terminal_input_required → 中文可见提示，模式组安全 shift+tab 仍可点", async () => {
+    installFetch();
+    routes.mode = codexPermissionAllTerminalOnly();
+    render(<ModeBar session={{ agentType: "codex", pid: 4242, id: "codex-picker-terminal-zh" }} />);
+    await screen.findByTestId("mode-bar");
+
+    // picker 四档全部不可单键直达：给出可见的人工终端提示，且不渲染任何可点 chip。
+    expect(screen.getByTestId("mode-terminal-input-required-permission")).toHaveTextContent(
+      "请到终端手动输入，当前操作未发送。"
+    );
+    for (const mode of ["readOnly", "default", "acceptEdits", "bypass"]) {
+      expect(screen.queryByTestId(`mode-switch-permission-${mode}`)).toBeNull();
+    }
+
+    // 同屏模式组的安全 shift+tab 档位不受影响：点另一档恰好发一次模式切档。
+    const safe = screen.getByTestId("mode-switch-mode-default") as HTMLButtonElement;
+    expect(safe.disabled).toBe(false);
+    fireEvent.click(safe);
+    await vi.waitFor(() =>
+      expect(
+        fetchMock.mock.calls.filter((call: unknown[]) =>
+          String(call[0]).includes("/session-mode/switch")
+        )
+      ).toHaveLength(1)
+    );
+    const call = fetchMock.mock.calls.find((c: unknown[]) =>
+      String(c[0]).includes("/session-mode/switch")
+    );
+    expect(JSON.parse(String((call![1] as RequestInit).body))).toMatchObject({
+      sessionId: "codex-picker-terminal-zh",
+      group: "mode",
+      target: "default",
+    });
+  });
+
+  it("真实 Codex picker：四档均 terminal_input_required → 英文可见提示，模式组安全 shift+tab 仍可点", async () => {
+    await i18n.changeLanguage("en");
+    installFetch();
+    routes.mode = codexPermissionAllTerminalOnly();
+    render(<ModeBar session={{ agentType: "codex", pid: 4242, id: "codex-picker-terminal-en" }} />);
+    await screen.findByTestId("mode-bar");
+
+    expect(screen.getByTestId("mode-terminal-input-required-permission")).toHaveTextContent(
+      "Please enter this manually in the terminal. Nothing was sent."
+    );
+    for (const mode of ["readOnly", "default", "acceptEdits", "bypass"]) {
+      expect(screen.queryByTestId(`mode-switch-permission-${mode}`)).toBeNull();
+    }
+
+    const safe = screen.getByTestId("mode-switch-mode-default") as HTMLButtonElement;
+    expect(safe.disabled).toBe(false);
+    fireEvent.click(safe);
+    await vi.waitFor(() =>
+      expect(
+        fetchMock.mock.calls.filter((call: unknown[]) =>
+          String(call[0]).includes("/session-mode/switch")
+        )
+      ).toHaveLength(1)
+    );
+    const call = fetchMock.mock.calls.find((c: unknown[]) =>
+      String(c[0]).includes("/session-mode/switch")
+    );
+    expect(JSON.parse(String((call![1] as RequestInit).body))).toMatchObject({
+      sessionId: "codex-picker-terminal-en",
+      group: "mode",
+      target: "default",
+    });
+  });
+});
+
+// failed 回执的投递确定度（旧 ModeBar 入口）：status=failed 不等于零写。
+// - INJECT_FOCUS_DRIFT_UNCERTAIN = 按键可能已送达 → 必须登记现有待核对锁，
+//   未核对前第二次点击不得再发任何写请求；
+// - 明确未发送错误（INJECT_SEND_NOT_STARTED 等）恰好相反：不登记锁、可立即重试，
+//   也不得显示成「结果未知/可能已送达」。
+describe("ModeBar：failed 回执的投递确定度", () => {
+  beforeEach(() => {
+    resetSessionOptionOperationsForTests();
+  });
+
+  function switchCalls() {
+    return fetchMock.mock.calls.filter((call: unknown[]) =>
+      String(call[0]).includes("/session-mode/switch")
+    );
+  }
+
+  it("INJECT_FOCUS_DRIFT_UNCERTAIN（可能已送达）→ 登记待核对锁，第二次点击零发送", async () => {
+    installFetch();
+    routes.mode = codexTwoAxis();
+    routes.switchBody = {
+      status: "failed",
+      error: "INJECT_FOCUS_DRIFT_UNCERTAIN: 按键可能已送达，请先核对终端",
+    };
+    render(<ModeBar session={{ agentType: "codex", pid: 4242, id: "mode-focus-drift" }} />);
+    await screen.findByTestId("mode-bar");
+
+    fireEvent.click(screen.getByTestId("mode-switch-mode-default"));
+    expect(await screen.findByTestId("mode-error")).toHaveTextContent(
+      "按键可能已送达，请先核对终端再操作"
+    );
+
+    // 可能已送达 = 登记现有待核对锁，并给出核对入口。
+    await vi.waitFor(() =>
+      expect(
+        sessionOptionNeedsRecheck(
+          "mode-focus-drift",
+          TERMINAL_MODE_OPERATION_CHANNEL,
+          sessionOptionTargetKey({ agentType: "codex", pid: 4242 })
+        )
+      ).toBe(true)
+    );
+    expect(screen.getByTestId("session-options-recheck")).toBeTruthy();
+    expect(switchCalls()).toHaveLength(1);
+
+    // 未核对前第二入口不得再写：同一按钮再点一次，请求数保持 1。
+    const again = screen.getByTestId("mode-switch-mode-default") as HTMLButtonElement;
+    await vi.waitFor(() => expect(again.disabled).toBe(true));
+    fireEvent.click(again);
+    await vi.waitFor(() => expect(screen.getByTestId("mode-error")).toBeTruthy());
+    expect(switchCalls()).toHaveLength(1);
+  });
+
+  it("INJECT_SEND_NOT_STARTED（明确未发送）→ 不登记待核对锁，可立即重试", async () => {
+    installFetch();
+    routes.mode = codexTwoAxis();
+    routes.switchBody = {
+      status: "failed",
+      error: "INJECT_SEND_NOT_STARTED: 终端按键进程未启动，本次未发送",
+    };
+    render(<ModeBar session={{ agentType: "codex", pid: 4242, id: "mode-send-not-started" }} />);
+    await screen.findByTestId("mode-bar");
+
+    fireEvent.click(screen.getByTestId("mode-switch-mode-default"));
+    expect(await screen.findByTestId("mode-error")).toHaveTextContent(
+      "终端按键进程未启动，本次未发送"
+    );
+
+    // 明确零写：不得登记待核对锁，也不得显示核对入口（不把未发送当已投递）。
+    expect(
+      sessionOptionNeedsRecheck(
+        "mode-send-not-started",
+        TERMINAL_MODE_OPERATION_CHANNEL,
+        sessionOptionTargetKey({ agentType: "codex", pid: 4242 })
+      )
+    ).toBe(false);
+    expect(screen.queryByTestId("session-options-recheck")).toBeNull();
+    expect(switchCalls()).toHaveLength(1);
+
+    // 明确未发送 = 可立即重试：第二次点击再发一次。
+    const again = screen.getByTestId("mode-switch-mode-default") as HTMLButtonElement;
+    await vi.waitFor(() => expect(again.disabled).toBe(false));
+    fireEvent.click(again);
+    await vi.waitFor(() => expect(switchCalls()).toHaveLength(2));
+  });
+});
+
+// 独立审查回归：模式 POST 的「无回执」不止 200 failed——网络层断开、5xx、
+// 2xx 但响应体不可解析都发生在请求可能已离机之后，按键是否已注入无法判定。
+// 契约与 INJECT_FOCUS_DRIFT_UNCERTAIN 同口径：登记待核对锁、给出核对入口；
+// 核对前第二个入口零投递（不得再发一次 switch）。
+describe("ModeBar：模式 POST 无回执的投递不确定", () => {
+  beforeEach(() => {
+    resetSessionOptionOperationsForTests();
+  });
+
+  const targetKey = sessionOptionTargetKey({ agentType: "codex", pid: 4242 });
+
+  function switchCalls() {
+    return fetchMock.mock.calls.filter((call: unknown[]) =>
+      String(call[0]).includes("/session-mode/switch")
+    );
+  }
+
+  const lostReceipts: Array<[string, () => void]> = [
+    [
+      "网络层断开",
+      () => {
+        routes.switchNetworkFail = true;
+      },
+    ],
+    [
+      "HTTP 5xx",
+      () => {
+        routes.switchStatus = 500;
+      },
+    ],
+    [
+      "2xx 响应体不可解析",
+      () => {
+        routes.switchUnparseable = true;
+      },
+    ],
+  ];
+
+  it.each(lostReceipts)(
+    "%s → 登记待核对并提供核对入口，第二次点击零投递",
+    async (_label, arrange) => {
+      installFetch();
+      routes.mode = codexTwoAxis();
+      arrange();
+      render(<ModeBar session={{ agentType: "codex", pid: 4242, id: "mode-post-lost" }} />);
+      await screen.findByTestId("mode-bar");
+
+      fireEvent.click(screen.getByTestId("mode-switch-mode-default"));
+      // 回执丢失 ≠ 已切换：错误可见，且必须给出核对入口。
+      expect(await screen.findByTestId("mode-error")).toBeTruthy();
+      await vi.waitFor(() =>
+        expect(
+          sessionOptionNeedsRecheck("mode-post-lost", TERMINAL_MODE_OPERATION_CHANNEL, targetKey)
+        ).toBe(true)
+      );
+      expect(screen.getByTestId("session-options-recheck")).toBeTruthy();
+      expect(switchCalls()).toHaveLength(1);
+
+      // 未核对前第二个入口不得再写：同一档位再点一次，请求数保持 1。
+      const again = screen.getByTestId("mode-switch-mode-default") as HTMLButtonElement;
+      await vi.waitFor(() => expect(again.disabled).toBe(true));
+      fireEvent.click(again);
+      await flushAsync();
+      expect(switchCalls()).toHaveLength(1);
+    }
+  );
+
+  it("相对 step：屏读看到实际档已改变时，核对可解锁（default 只是占位不是目标）", async () => {
+    installFetch();
+    routes.mode = opencodeSingleAxis();
+    routes.switchBody = {
+      status: "failed",
+      error: "INJECT_FOCUS_DRIFT_UNCERTAIN: 按键可能已送达，请先核对终端",
+    };
+    render(<ModeBar session={{ agentType: "codex", pid: 4242, id: "mode-step-relative" }} />);
+    fireEvent.click(await screen.findByTestId("mode-switch-next-mode"));
+    expect(await screen.findByTestId("mode-error")).toBeTruthy();
+    await vi.waitFor(() =>
+      expect(
+        sessionOptionNeedsRecheck("mode-step-relative", TERMINAL_MODE_OPERATION_CHANNEL, targetKey)
+      ).toBe(true)
+    );
+    expect(screen.getByTestId("session-options-recheck")).toBeTruthy();
+
+    // step 的落点由屏读决定：屏读显示已经切到计划档 = 本次相对动作已发生。
+    const planView = opencodeSingleAxis();
+    planView.current = "plan";
+    planView.currentLabel = "计划";
+    planView.groups![0].current = "plan";
+    planView.groups![0].currentLabel = "计划";
+    routes.mode = planView;
+
+    fireEvent.click(screen.getByTestId("session-options-recheck"));
+    await vi.waitFor(() =>
+      expect(
+        sessionOptionNeedsRecheck("mode-step-relative", TERMINAL_MODE_OPERATION_CHANNEL, targetKey)
+      ).toBe(false)
+    );
+    expect(screen.queryByTestId("session-options-recheck")).toBeNull();
+    expect(screen.getByTestId("mode-current-mode")).toHaveTextContent("计划");
+    expect(switchCalls()).toHaveLength(1);
+  });
+
+  it("明确 409 screen_unavailable 是零投递：不登记待核对锁，可立即重试", async () => {
+    installFetch();
+    routes.mode = codexTwoAxis();
+    routes.switchStatus = 409;
+    routes.switchBody = { error: "screen_unavailable" };
+    render(<ModeBar session={{ agentType: "codex", pid: 4242, id: "mode-screen-unavailable" }} />);
+    await screen.findByTestId("mode-bar");
+
+    fireEvent.click(screen.getByTestId("mode-switch-mode-default"));
+    expect(await screen.findByTestId("mode-error")).toBeTruthy();
+    // 后端在屏读阶段就拒绝、未进入任何注入 → 不是「可能已送达」。
+    expect(
+      sessionOptionNeedsRecheck(
+        "mode-screen-unavailable",
+        TERMINAL_MODE_OPERATION_CHANNEL,
+        targetKey
+      )
+    ).toBe(false);
+    expect(screen.queryByTestId("session-options-recheck")).toBeNull();
+    expect(switchCalls()).toHaveLength(1);
+
+    // 不锁死：明确零投递允许立即重试，第二次点击照常发一次 switch。
+    const again = screen.getByTestId("mode-switch-mode-default") as HTMLButtonElement;
+    await vi.waitFor(() => expect(again.disabled).toBe(false));
+    fireEvent.click(again);
+    await vi.waitFor(() => expect(switchCalls()).toHaveLength(2));
+  });
+});
+
+// ==== Task 13（Important 8）：缺证 vs 宿主不支持的文案区分 + 手动重读入口 ====
+// 「暂时读不到证据」= switchKind 有机制但 current 为 null（屏读未命中）→ 必须保留
+// 手动重读入口；「宿主不支持」= switchKind=unsupported 的终态，文案必须与前者不同。
+describe("ModeBar：缺证态与不支持态的区分（Task 13）", () => {
+  /** 有切换机制但屏读未命中（top-level current=null，组单轴 current 也 null） */
+  function missingEvidenceView(): SessionModeView {
+    return {
+      tool: "claude",
+      current: null,
+      currentLabel: null,
+      readback: true,
+      switchKind: "shiftTab",
+      structure: "singleAxis",
+      groups: [
+        {
+          id: "mode",
+          label: "模式",
+          step: true,
+          readback: true,
+          current: null,
+          currentLabel: null,
+          currentSource: "null",
+          tiers: [],
+          legacy: [],
+        },
+      ],
+    };
+  }
+
+  /** 宿主不支持的终态（未实测工具：无结构表、无屏读） */
+  function unsupportedView(): SessionModeView {
+    return {
+      tool: "workbuddy",
+      current: null,
+      currentLabel: null,
+      readback: false,
+      switchKind: "unsupported",
+      structure: "none",
+      groups: [],
+    };
+  }
+
+  it("暂时读不到证据（current=null、needsRecheck=false）：重读按钮在场且可点，点击触发 GET 重拉", async () => {
+    installFetch();
+    routes.mode = missingEvidenceView();
+    render(<ModeBar session={{ agentType: "codex", pid: 4242, id: "mode-evidence-missing" }} />);
+    const recheck = await screen.findByTestId("session-options-recheck");
+    expect(screen.getByTestId("mode-evidence-missing-hint").textContent).toContain(
+      "读不到终端屏读证据"
+    );
+    expect((recheck as HTMLButtonElement).disabled).toBe(false);
+
+    // 点重读 → 多一次 GET /session-mode（同一端点，无新通道）
+    const getsBefore = fetchMock.mock.calls.filter((c: unknown[]) =>
+      String(c[0]).includes("/session-mode?")
+    ).length;
+    fireEvent.click(recheck);
+    await vi.waitFor(() =>
+      expect(
+        fetchMock.mock.calls.filter((c: unknown[]) => String(c[0]).includes("/session-mode?"))
+          .length
+      ).toBeGreaterThan(getsBefore)
+    );
+  });
+
+  it("宿主不支持（switchKind=unsupported）：文案与可恢复缺证态不同，且重读入口仍可拉一次 GET", async () => {
+    installFetch();
+    routes.mode = unsupportedView();
+    render(<ModeBar session={{ agentType: "codex", pid: 4242, id: "mode-unsupported" }} />);
+    const recheck = await screen.findByTestId("session-options-recheck");
+    expect(screen.getByTestId("mode-unsupported-hint").textContent).toContain("不支持");
+    expect(screen.queryByTestId("mode-evidence-missing-hint")).toBeNull();
+
+    const getsBefore = fetchMock.mock.calls.filter((c: unknown[]) =>
+      String(c[0]).includes("/session-mode?")
+    ).length;
+    fireEvent.click(recheck);
+    await vi.waitFor(() =>
+      expect(
+        fetchMock.mock.calls.filter((c: unknown[]) => String(c[0]).includes("/session-mode?"))
+          .length
+      ).toBeGreaterThan(getsBefore)
+    );
   });
 });

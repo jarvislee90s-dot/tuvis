@@ -46,8 +46,7 @@
 //! * **不回执 = 永久挂起**：`receiveRemoteEventResult` 只有在收到本 client 的结果时
 //!   才 `removeRemoteEventDelivery`；只要有 delivery 未移除，事件就留在
 //!   `pendingRemoteEvents` 里，提问端一直等。因此**每个收到的 waterfall 都必须回执**：
-//!   问答事件回 `result`/`rejected`，其余事件回 `next`（等价于「从未订阅」，安全，
-//!   也不会误吞审批）。
+//!   普通问答与获准的执行审批分别处理；未获准事件及失去活跃查看者的审批回 `next`。
 //! * **重订阅会补投未决事件**：`openRemoteEvents` 会把 `pendingRemoteEvents` 里尚未
 //!   投递给本 client 的条目补发。所以断线重订不需要本地补扫——本模块在断开时清空
 //!   待答表，新代际由宿主重新投递、重新入表（旧代际的 eventId 一律拒绝作答）。
@@ -123,6 +122,10 @@ use super::model::{NativeResponse, NativeResult, Target};
 use super::questions::{self, DshQuestion, DshQuestionAnswerItem};
 use super::transport;
 
+#[path = "live_approvals.rs"]
+mod approvals;
+pub use approvals::{ApprovalDecisionRequest, LiveApproval, SandboxPermission};
+
 /// 事件流端点（网关 `REMOTE_EVENT_STREAM_ENDPOINT`）。
 pub const EVENTS_ENDPOINT: &str = "$events";
 /// 事件回执端点（网关 `$events/result`；mux 上是 `$events`，一元上是 `$events/result`）。
@@ -177,6 +180,7 @@ pub struct LiveQuestionSnapshot {
     pub live: bool,
     /// 该会话的待答项（含 in-flight / unknown-delivery 条目）。
     pub pending: Vec<LiveQuestionRequest>,
+    pub approvals: Vec<LiveApproval>,
 }
 
 /// 解析后的 `waterfall` 帧。
@@ -415,6 +419,8 @@ struct PendingEntry {
 
 #[derive(Debug, Default)]
 struct InstanceLiveState {
+    approvals: approvals::ApprovalState,
+    restart_stream: Arc<tokio::sync::Notify>,
     authorization_epoch: u64,
     suspended: bool,
     /// 事件流代际（每次开流 +1；换代即作废旧表）。
@@ -485,10 +491,16 @@ impl LiveQuestionStore {
             if state.authorization_epoch != epoch || state.suspended {
                 return None;
             }
+            // 随机起点避免进程重启后复用旧页面代际。保留 JS 安全整数余量。
+            if state.epoch_token == 0 {
+                state.generation = rand::random::<u64>() & ((1 << 48) - 1);
+            }
             state.generation = state.generation.wrapping_add(1);
             state.epoch_token = state.epoch_token.wrapping_add(1);
             state.client_id = Some(client_id.to_string());
+            state.restart_stream = Arc::new(tokio::sync::Notify::new());
             state.pending.clear();
+            state.approvals.clear_stream();
             Some(state.generation)
         })
     }
@@ -513,6 +525,7 @@ impl LiveQuestionStore {
             state.generation = state.generation.wrapping_add(1);
             state.client_id = None;
             state.pending.clear();
+            state.approvals.clear_stream();
             log::info!(
                 "dsh live questions: $events stream generation {generation} ended; pending table cleared"
             );
@@ -526,6 +539,7 @@ impl LiveQuestionStore {
         state.epoch_token = state.epoch_token.wrapping_add(1);
         state.client_id = None;
         state.pending.clear();
+        state.approvals.revoke();
         state.settled.clear();
         state.suspended = suspended;
     }
@@ -574,6 +588,7 @@ impl LiveQuestionStore {
         self.read_state(instance_id, |state| LiveQuestionSnapshot {
             generation: state.generation,
             live: state.client_id.is_some(),
+            approvals: state.approvals.pending_for(session_id),
             pending: state
                 .pending
                 .iter()
@@ -603,6 +618,9 @@ impl LiveQuestionStore {
             return self.with_state(instance_id, |state| {
                 if state.generation != generation {
                     return IngestOutcome::Ignored;
+                }
+                if state.approvals.cancel(&event_id) {
+                    return IngestOutcome::Cancelled { event_id };
                 }
                 let position = state
                     .pending
@@ -636,6 +654,9 @@ impl LiveQuestionStore {
                 event: "<missing>".to_string(),
             };
         };
+        if event == "approval/request" {
+            return self.ingest_approval(instance_id, generation, &frame);
+        }
         if event != QUESTION_EVENT {
             return IngestOutcome::ForwardToNext {
                 event_id: frame.event_id,
@@ -1598,7 +1619,46 @@ async fn run_authorized_stream(
     else {
         return Ok(());
     };
-    while let Some(value) = stream.next().await {
+    // 每代独立信号，notify_one 保留尚未开始等待读取时收到的换流请求。
+    let Some(restart) = service
+        .store
+        .read_state(instance_id, |state| {
+            (state.generation == generation).then(|| Arc::clone(&state.restart_stream))
+        })
+        .flatten()
+    else {
+        return Ok(());
+    };
+    let mut expiry = tokio::time::interval(Duration::from_secs(2));
+    loop {
+        // 保留同一个 next future，过期检查不能打断底层读取。
+        let next = stream.next();
+        tokio::pin!(next);
+        let value = loop {
+            tokio::select! {
+                _ = restart.notified() => {
+                    // 返回时释放 StreamHandle，向宿主发送原订阅的 cancel；常驻驱动退避重订。
+                    service.store.end_stream(instance_id, generation);
+                    return Err(DshError::new(codes::STREAM_ERROR, "unconfirmed approval receipt"));
+                }
+                value = &mut next => break value,
+                _ = expiry.tick() => {
+                    let expired = service.store.with_state(instance_id, |state| {
+                        if state.generation != generation { return Vec::new(); }
+                        state.approvals.take_expired()
+                    });
+                    for event_id in expired {
+                        if let ReceiptDisposition::Unconfirmed(detail) = post_automatic_receipt(
+                            &wiring, instance_id, &client_id, event_id, next_outcome()
+                        ).await {
+                            service.store.end_stream(instance_id, generation);
+                            return Err(DshError::new(codes::STREAM_ERROR, detail));
+                        }
+                    }
+                }
+            }
+        };
+        let Some(value) = value else { break };
         let receipt = emit_receipt_for_ingest(
             &service.store,
             &wiring,
@@ -1664,6 +1724,16 @@ async fn emit_receipt_for_ingest(
             (event_id, rejected_outcome(&detail))
         }
     };
+    post_automatic_receipt(wiring, instance_id, client_id, event_id, outcome).await
+}
+
+async fn post_automatic_receipt(
+    wiring: &LiveWiring,
+    instance_id: &str,
+    client_id: &str,
+    event_id: String,
+    outcome: serde_json::Value,
+) -> ReceiptDisposition {
     let mut last_detail = String::new();
     for attempt in 0..=AUTO_RECEIPT_RETRIES {
         let args = build_result_args(client_id, &event_id, outcome.clone());

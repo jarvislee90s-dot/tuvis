@@ -2078,8 +2078,9 @@ describe("RemoteSection Codex 自动适配（S5 换装）", () => {
     installAdaptInvoke({ adapt: { evidenced: { state: true, send: false, schema: false } } });
     render(<RemoteSection />);
     fireEvent.click(screen.getByTestId("tool-config-header-codex"));
-    await waitFor(() => expect(screen.getByTestId("codex-adapt-state")).toBeTruthy());
-    expect(screen.getByTestId("codex-adapt-state").getAttribute("data-state")).toBe("adapted");
+    await waitFor(() =>
+      expect(screen.getByTestId("codex-adapt-state").getAttribute("data-state")).toBe("adapted")
+    );
     cleanup();
 
     // 检查中 = 探测在飞
@@ -2091,8 +2092,9 @@ describe("RemoteSection Codex 自动适配（S5 换装）", () => {
     });
     render(<RemoteSection />);
     fireEvent.click(screen.getByTestId("tool-config-header-codex"));
-    await waitFor(() => expect(screen.getByTestId("codex-adapt-state")).toBeTruthy());
-    expect(screen.getByTestId("codex-adapt-state").getAttribute("data-state")).toBe("probing");
+    await waitFor(() =>
+      expect(screen.getByTestId("codex-adapt-state").getAttribute("data-state")).toBe("probing")
+    );
     cleanup();
 
     // 连接异常 = 暂不可尝试 ∧ 非关闭态
@@ -2104,8 +2106,9 @@ describe("RemoteSection Codex 自动适配（S5 换装）", () => {
     });
     render(<RemoteSection />);
     fireEvent.click(screen.getByTestId("tool-config-header-codex"));
-    await waitFor(() => expect(screen.getByTestId("codex-adapt-state")).toBeTruthy());
-    expect(screen.getByTestId("codex-adapt-state").getAttribute("data-state")).toBe("error");
+    await waitFor(() =>
+      expect(screen.getByTestId("codex-adapt-state").getAttribute("data-state")).toBe("error")
+    );
     cleanup();
 
     // 已关闭 = 显式关（DTO explicit=false）
@@ -2116,8 +2119,9 @@ describe("RemoteSection Codex 自动适配（S5 换装）", () => {
     });
     render(<RemoteSection />);
     fireEvent.click(screen.getByTestId("tool-config-header-codex"));
-    await waitFor(() => expect(screen.getByTestId("codex-adapt-state")).toBeTruthy());
-    expect(screen.getByTestId("codex-adapt-state").getAttribute("data-state")).toBe("off");
+    await waitFor(() =>
+      expect(screen.getByTestId("codex-adapt-state").getAttribute("data-state")).toBe("off")
+    );
   });
 
   it("未知状态不显示 raw i18n 键：codex_adapt_status 失败 → 通用「状态暂不可用」文案", async () => {

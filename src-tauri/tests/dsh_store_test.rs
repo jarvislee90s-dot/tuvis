@@ -1301,6 +1301,8 @@ mod dsh_action_endpoint_tests {
             waiting_count: 0,
         };
         router(Arc::new(RemoteState {
+            confirm_source: Box::new(|_, _, _| Err("测试未配置严格确认源".into())),
+
             opencode_native: std::sync::Arc::new(
                 multi_agents_manager_lib::services::opencode_native::NativeHub::new(
                     multi_agents_manager_lib::remote::pairing::DeviceStore::memory(),
@@ -1312,7 +1314,19 @@ mod dsh_action_endpoint_tests {
             capability_table: capability::new_table(),
             session_source: Box::new(no_sessions),
             board_snapshot_source: None,
-            fresh_session_source: Box::new(no_sessions),
+            fresh_session_snapshot: {
+                Box::new(
+                    move |_| multi_agents_manager_lib::adapter::scan_bus::FreshSnapshot {
+                        data: no_sessions(),
+                        window_creations: Default::default(),
+                        version: 1,
+                        epoch: 1,
+                        degraded: false,
+                        scanned_at: std::time::Instant::now(),
+                        relay_observations: Vec::new(),
+                    },
+                )
+            },
             pairing_counter: Box::new(Vec::new),
             board_hidden_ids: Box::new(Vec::new),
             board_hidden_hide: Arc::new(|_| 0),

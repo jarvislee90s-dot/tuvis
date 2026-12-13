@@ -1422,6 +1422,8 @@ mod live_tests {
         let _ = pid;
         let _ = project;
         let session = crate::session::Session {
+            turn_termination: crate::session::TurnTermination::Unknown,
+
             dsh_instance_id: None,
             dsh_subagent: None,
             id: session_id.clone(),

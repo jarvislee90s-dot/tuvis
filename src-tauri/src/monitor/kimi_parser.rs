@@ -10,7 +10,12 @@
 // 会话定位：以 session_index.jsonl 的 workDir 与进程 cwd 归一化匹配（workDirKey 的
 // slug+sha256 不可逆算，索引是唯一稳定映射）；每个进程取 mtime 最新的会话（一进程一卡）。
 //
-// 状态判定：扫 wire.jsonl 尾部取最新一条有效信号（见 entry_status），
+// 状态判定：扫 wire.jsonl 尾部取最新一条有效信号（见 entry_status，只出颜色）。
+// **R03-6（2026-11-27，情形 B）**：回合结束证据对 Kimi **恒为 `Unknown`**——真实
+// wire 的四类回合边界条目（turn.prompt / turn.steer / turn.cancel / turn.ended）
+// 无法稳定提供 `turnId`（普查：turn.prompt 194/207 缺失、turn.steer 15/15 缺失、
+// turn.cancel 14/14 缺失），没有回合身份就只能靠行序猜归属 → 复审 B1–B4 四个反例
+// 证明必错。故删除全部行序归属逻辑，Kimi 自动接力整体停用（显式 send/jump 不受影响）。
 // 兜底按文件 60s 内是否有改动（与既有工具 file_recently_modified 同语义）。
 
 use super::cwd::normalize_cwd_for_match;
@@ -153,6 +158,10 @@ struct KimiWireEntry {
     message: Option<KimiMessage>,
     /// context.append_loop_event：{type, part, finishReason, ...}（结构随事件变化，用 Value 挖取）
     event: Option<serde_json::Value>,
+    // **R03-6（情形 B）删除 `reason` 字段**：`turn.ended.reason` 唯一消费者是回合
+    // 结束证据（分段归属），该机制已整体停用。serde 默认忽略未知字段，因此真实
+    // wire 上的 `reason`（含 R03-4 处理过的数字/对象等漂移形态）照旧不会导致整行
+    // 解码失败——颜色语义不受影响。
 }
 
 #[derive(Deserialize)]
@@ -312,6 +321,12 @@ pub(crate) fn resolve_session_dir(root: &KimiDataRoot, session_dir: &str) -> Pat
 /// wire.jsonl 内容摘要（L2 缓存产物）：状态/消息/角色/时间戳全部由文件内容决定
 struct KimiWireDigest {
     status: Option<SessionStatus>,
+    /// **R03-6（情形 B）：Kimi 的回合结束证据恒为 `Unknown`。**
+    ///
+    /// 字段保留（而不是删掉）是为了让「本工具停用自动接力」在数据结构上显式可见：
+    /// 会话模型里的 `turn_termination` 必须被赋一个值，而 Kimi 唯一诚实的值是
+    /// 「无证据」。判据依据见文件头注释与 `task-3-report-r6.md` 第一/二节。
+    turn_termination: crate::session::TurnTermination,
     last_message: Option<String>,
     last_role: Option<String>,
     last_ts: Option<i64>,
@@ -390,6 +405,9 @@ fn parse_kimi_session(entry: &IndexedSession, process: &AgentProcess) -> Option<
         git_branch: None,
         github_url: get_github_url(&entry.work_dir),
         status,
+        // R03-2：证据与状态同源（`d.status` 为 None 时状态走时间兜底，证据保持
+        // `Unknown`——时间兜底不能证明回合结束）
+        turn_termination: d.turn_termination,
         last_message: d.last_message.clone(),
         last_message_role: d.last_role.clone(),
         last_message_subagent_report,
@@ -431,12 +449,23 @@ fn read_kimi_wire_digest(wire: &Path) -> KimiWireDigest {
             }
         }
         if status.is_none() {
-            status = entry_status(&wire_entry);
+            if let Some(st) = entry_status(&wire_entry) {
+                status = Some(st);
+            }
         }
         if status.is_some() && last_message.is_some() && last_ts.is_some() {
             break;
         }
     }
+
+    // **R03-6（情形 B）：Kimi 的回合结束证据恒为 `Unknown`**——不再扫描、不再按
+    // 行序做任何归属推断。理由（真实 wire 普查，见报告第一节）：
+    // `turn.prompt` 207 条里 194 条没有 `turnId`、`turn.steer` 15/15 无、`turn.cancel`
+    // 14/14 无；没有回合身份就只能靠行序猜。R03-4/R03-5 在这条路线上先后产生
+    // 「猜太紧（11/14 停用）」与「猜不准（B1–B4 四个反例）」两类缺陷，说明它不是
+    // 可修补的实现细节而是路线错误。故整体停用：Kimi 不再有任何可放行的终态证据，
+    // 自动接力永不启动；颜色（[`entry_status`]）与显式 send/jump 完全不受影响。
+    let turn_termination = crate::session::TurnTermination::Unknown;
 
     let last_message = last_message.map(|m| {
         if m.chars().count() > 100 {
@@ -448,68 +477,77 @@ fn read_kimi_wire_digest(wire: &Path) -> KimiWireDigest {
 
     KimiWireDigest {
         status,
+        turn_termination,
         last_message,
         last_role,
         last_ts,
     }
 }
 
-/// 条目的状态信号：None 表示该条目不构成状态信号，继续向前扫
+/// 条目的「状态」信号（R03-4：**只出颜色，不出完成证据**）。
+///
+/// 颜色纪律（与历史行为逐条一致）：`turn.ended` 映射 Idle（答完等输入）、
+/// `turn.cancel` 映射 Waiting、assistant 纯文本映射 Idle……颜色语义由本函数独占。
+///
+/// **R03-6（情形 B）**：函数体**零改动**（颜色语义不变）；本函数不再与任何
+/// 「完成证据扫描」并列——Kimi 的 `turn_termination` 恒为 `Unknown`，颜色是这条
+/// 工具唯一对外的事实。assistant 纯文本回复只是中间产物，不产生完成证据。
 fn entry_status(e: &KimiWireEntry) -> Option<SessionStatus> {
     use SessionStatus::*;
-    match e.etype.as_deref()? {
+    let signal = match e.etype.as_deref()? {
         // 压缩进行中（未见 complete/cancel 即停在 begin）
-        "full_compaction.begin" => Some(Compacting),
+        "full_compaction.begin" => Compacting,
         // 压缩已完成/取消：压缩点本身不是状态信号，继续前扫
         "full_compaction.complete"
         | "full_compaction.cancel"
         | "context.apply_compaction"
-        | "micro_compaction.apply" => None,
+        | "micro_compaction.apply" => return None,
         "context.append_loop_event" => {
             let event = e.event.as_ref()?;
             match event.get("type")?.as_str()? {
                 // 工具执行中 / LLM 步进中 → 处理中
-                "tool.call" | "step.begin" => Some(Processing),
-                "content.part" => {
-                    match event.pointer("/part/type").and_then(|t| t.as_str()) {
-                        Some("think") => Some(Thinking),
-                        Some("text") => Some(Processing), // 回复流式输出中
-                        _ => None,
-                    }
-                }
+                "tool.call" | "step.begin" => Processing,
+                "content.part" => match event.pointer("/part/type").and_then(|t| t.as_str()) {
+                    Some("think") => Thinking,
+                    Some("text") => Processing, // 回复流式输出中
+                    _ => return None,
+                },
                 "step.end" => {
                     // finishReason=tool_use：本步以工具调用结束，后续还有步骤 → Processing
                     // end_turn：轮次边界，继续前扫找轮次级信号
-                    (event.get("finishReason").and_then(|r| r.as_str()) == Some("tool_use"))
-                        .then_some(Processing)
+                    if event.get("finishReason").and_then(|r| r.as_str()) == Some("tool_use") {
+                        Processing
+                    } else {
+                        return None;
+                    }
                 }
                 // 工具刚返回、等下一步决策：非终态信号，继续前扫
-                "tool.result" => None,
-                _ => None,
+                "tool.result" => return None,
+                _ => return None,
             }
         }
         // 用户刚提交输入，Agent 开始工作
-        "turn.prompt" | "turn.steer" => Some(Thinking),
-        // 用户打断，回到输入态
-        "turn.cancel" => Some(Waiting),
+        "turn.prompt" | "turn.steer" => Thinking,
+        // 用户打断，回到输入态（取消事实归 turn.ended 的 reason 承载）
+        "turn.cancel" => Waiting,
         // 一轮结束：与 Claude 解析器对齐（assistant 纯文本完成 → Idle），
         // 不再映射 Waiting——旧映射导致每轮正常回答结束都亮红灯（实测反馈问题 4）。
         // 真实 v0.39.x 轮尾序列为 … → content.part → step.end(end_turn) → turn.ended →
         // token_counting.turn_recorded；turn.ended(reason=completed) 即「答完待输入」。
         // usage.record 不映射：它先于流式输出出现，映射会让轮次进行中瞬态误标
         // （闪一下）；只产生 usage.record 的旧版本轮尾将保持 Processing，属已知旧版限制。
-        "turn.ended" => Some(Idle),
+        "turn.ended" => Idle,
         // 真正的「等待用户批准/回答提问」信号（实机 wire.jsonl 取证）：
         // kind=approval（工具审批）/ kind=question（向用户提问）→ 红灯
-        "interaction.request" => Some(Waiting),
+        "interaction.request" => Waiting,
         // 用户已处理（批准/回答/拒绝）：恢复执行
-        "interaction.resolved" => Some(Processing),
+        "interaction.resolved" => Processing,
         // LLM 请求在飞
-        "llm.request" => Some(Processing),
+        "llm.request" => Processing,
         // 权限放行后继续执行
-        "permission.record_approval_result" => Some(Processing),
+        "permission.record_approval_result" => Processing,
         // 目标模式轮次进行中
-        "goal.create" | "goal.update" => Some(Processing),
+        "goal.create" | "goal.update" => Processing,
         "context.append_message" => {
             let msg = e.message.as_ref()?;
             match msg.role.as_deref() {
@@ -527,23 +565,28 @@ fn entry_status(e: &KimiWireEntry) -> Option<SessionStatus> {
                         .and_then(|c| c.iter().find_map(|p| p.text.as_deref()))
                         .is_some_and(|t| t.trim_start().starts_with("<system-reminder>"));
                     if is_reminder {
-                        None
+                        return None;
                     } else {
-                        Some(Thinking)
+                        Thinking
                     }
                 }
                 Some("assistant") => {
                     if msg.tool_calls.as_ref().is_some_and(|t| !t.is_empty()) {
-                        Some(Processing) // 带工具调用的 assistant 消息 → 工具将执行
+                        Processing // 带工具调用的 assistant 消息 → 工具将执行
                     } else {
-                        Some(Idle) // 纯文本回复完成，等待输入（与 turn.ended 同语义）
+                        // **R03-3（Blocker 2）：assistant 纯文本尾不再晋升 `Completed`。**
+                        // 文本只是中间产物（同一回合内可多次出现），无法证明「同轮成功
+                        // 收尾」；完成声明只由 `turn.ended(reason=completed)` 承载。
+                        // 颜色仍是 Idle（监控面不变），证据为 `Unknown`（自动接力停用）。
+                        Idle
                     }
                 }
-                _ => None,
+                _ => return None,
             }
         }
-        _ => None,
-    }
+        _ => return None,
+    };
+    Some(signal)
 }
 
 /// 提取条目中的可展示文本（用于 last_message 预览），返回 (文本, 角色)
@@ -913,8 +956,13 @@ mod tests {
 
     #[test]
     fn errored_turn_end_means_idle() {
-        // step.end(finishReason=error) 后随 turn.ended(completed)：异常轮次结束也是
-        // 「答完等输入」——红灯只留给 interaction.request（审批/提问挂起）
+        // step.end(finishReason=error) 后随 turn.ended（无 reason）：异常轮次结束也是
+        // 「答完等输入」——红灯只留给 interaction.request（审批/提问挂起）。
+        // **R03-3（Blocker 2）**：颜色断言不变（Idle），但完成证据绝不是 `Completed`。
+        // **R03-5（分段归属）**：段内最近一步是 error，而宿主没有给 `completed` 声明
+        // → 无法归因 → `Unknown`（R03-4 曾判 `Failed`；本轮按任务书判据表收敛到
+        // Unknown——`Failed` 只保留在「宿主 completed ∧ 段内 error 步」这种自相矛盾
+        // 的可归因形态）。两者都不放行自动接力，差异只在日志原因码。
         let tmp = tempfile::tempdir().unwrap();
         let home = tmp.path().join("kimi-home");
         fs::create_dir_all(&home).unwrap();
@@ -932,6 +980,80 @@ mod tests {
         let sessions = run_with_home(&home, || get_kimi_sessions(&[fake_process(1, &work_dir)]));
         assert_eq!(sessions.len(), 1);
         assert_eq!(sessions[0].status, SessionStatus::Idle);
+        assert_eq!(
+            sessions[0].turn_termination,
+            crate::session::TurnTermination::Unknown,
+            "段内 error 步 + 无 completed 声明 → 无法归因（绝不 Completed）"
+        );
+    }
+
+    /// **R03-6（情形 B，原 `turn_termination_kimi_error_turn_end_is_failed_not_completed`）**：
+    /// 段内 error 步 + 宿主 `completed` 声明两档都只能是 `Unknown`——行序归属机制已
+    /// 整体删除，Kimi 没有任何可放行的终态证据。颜色两档都仍是 Idle（语义不变）。
+    #[test]
+    fn r03r6_kimi_error_step_turn_end_is_unknown() {
+        use crate::session::TurnTermination;
+        let run_case = |tag: &str, errored: bool| {
+            let tmp = tempfile::tempdir().unwrap();
+            let home = tmp.path().join(format!("kimi-home-r03r6-failed-{tag}"));
+            fs::create_dir_all(&home).unwrap();
+            let mut lines = vec![
+                r#"{"type":"turn.prompt","input":[{"type":"text","text":"hi"}],"time":1782300900000}"#,
+                r#"{"type":"context.append_loop_event","event":{"type":"step.begin"},"time":1782300901000}"#,
+            ];
+            if errored {
+                lines.push(
+                    r#"{"type":"context.append_loop_event","event":{"type":"step.end","finishReason":"error"},"time":1782300902000}"#,
+                );
+            } else {
+                lines.push(
+                    r#"{"type":"context.append_loop_event","event":{"type":"step.end","finishReason":"end_turn"},"time":1782300902000}"#,
+                );
+            }
+            lines.push(r#"{"type":"turn.ended","reason":"completed","time":1782300903000}"#);
+            let (_, work_dir) = fixture_session(&home, "/work/demo", &lines);
+            let sessions = run_with_home(&home, || {
+                get_kimi_sessions(&[fake_process(7111, &work_dir)])
+            });
+            assert_eq!(sessions.len(), 1);
+            (sessions[0].status.clone(), sessions[0].turn_termination)
+        };
+
+        let (status_err, termination_err) = run_case("err", true);
+        assert_eq!(
+            status_err,
+            SessionStatus::Idle,
+            "前提：颜色语义不变（错误收尾也是 Idle）"
+        );
+        assert_eq!(
+            termination_err,
+            TurnTermination::Unknown,
+            "情形 B：段内 error 步 + completed 声明 → 无回合身份 → Unknown（不判 Failed/Completed）"
+        );
+
+        let (status_ok, termination_ok) = run_case("ok", false);
+        assert_eq!(status_ok, SessionStatus::Idle);
+        assert_eq!(
+            termination_ok,
+            TurnTermination::Unknown,
+            "情形 B：干净步尾 + completed 声明同样 Unknown（Kimi 整体停用自动接力）"
+        );
+    }
+
+    /// **R03-3（Blocker 2）**：kimi 错误收尾的会话零自动出站（端到端到队列判据的
+    /// 纯函数面：`Failed` 不属于 `NaturalComplete`）。
+    ///
+    /// 队列集成用例见 `inject::queue::tests::r03r3_*`（真实 wire 夹具 → 队列场景）。
+    #[test]
+    fn kimi_error_turn_end_is_not_completed_for_relay() {
+        use crate::inject::queue::{natural_terminal_evidence, NaturalTerminal};
+        use crate::session::TurnTermination;
+        // 颜色是 Idle（监控结论），证据是 Failed（宿主错误收尾）→ 判据必须拒绝接力
+        assert_eq!(
+            natural_terminal_evidence(&SessionStatus::Idle, Some(false), TurnTermination::Failed),
+            NaturalTerminal::Undeterminable,
+            "Failed 收尾不得被自动接力当成自然终态"
+        );
     }
 
     #[test]
@@ -1464,5 +1586,578 @@ mod tests {
             !out[1].last_message_subagent_report,
             "无子 wire（仅 main）→ false"
         );
+    }
+
+    // ===== R03-2（2026-11-27）→ R03-6（情形 B）：回合结束证据 =====
+    //
+    // **R03-6 起 Kimi 的证据恒为 `Unknown`**：四类回合边界条目无法稳定提供 `turnId`
+    // （普查见报告第一节），行序归属整体删除。下面三段全部只锁**颜色语义不变**，
+    // 证据一律断言 `Unknown`——本组用例的存在意义从「证明证据正确」变成
+    // 「证明停用后颜色逐条不变」。
+
+    /// **R03-6（情形 B）**：`turn.ended` 的三种 reason（completed / cancelled / 缺失）
+    /// 与 assistant 纯文本尾，证据**全部** `Unknown`；颜色逐条与基线一致
+    /// （completed→Idle、cancelled→Idle、纯文本→Idle）。
+    #[test]
+    fn r03r6_kimi_all_terminations_unknown_colors_unchanged() {
+        use crate::session::TurnTermination;
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("kimi-home");
+        fs::create_dir_all(&home).unwrap();
+        let (_, work_dir) = fixture_session(
+            &home,
+            "/work/demo",
+            &[
+                r#"{"type":"turn.prompt","input":[{"type":"text","text":"hi"}],"time":1782300900000}"#,
+                r#"{"type":"context.append_loop_event","event":{"type":"content.part","part":{"type":"text","text":"done!"}},"time":1782300905000}"#,
+                r#"{"type":"turn.ended","turnId":1,"reason":"completed","time":1782300906000}"#,
+            ],
+        );
+        let sessions = run_with_home(&home, || {
+            get_kimi_sessions(&[fake_process(7101, &work_dir)])
+        });
+        assert_eq!(sessions.len(), 1);
+        assert_eq!(
+            sessions[0].status,
+            SessionStatus::Idle,
+            "颜色基线：turn.ended(reason=completed) → Idle（语义不变）"
+        );
+        assert_eq!(
+            sessions[0].turn_termination,
+            TurnTermination::Unknown,
+            "情形 B：即使宿主明确报告 completed，Kimi 也无回合身份 → Unknown（自动接力停用）"
+        );
+
+        // 取消：颜色仍是 Idle，证据同样 Unknown（不判 Aborted）
+        let home2 = tmp.path().join("kimi-home-2");
+        fs::create_dir_all(&home2).unwrap();
+        let (_, work_dir2) = fixture_session(
+            &home2,
+            "/work/demo",
+            &[
+                r#"{"type":"turn.prompt","input":[{"type":"text","text":"hi"}],"time":1782300900000}"#,
+                r#"{"type":"turn.cancel","time":1782300901000}"#,
+                r#"{"type":"turn.ended","turnId":2,"reason":"cancelled","durationMs":100,"time":1782300901500}"#,
+            ],
+        );
+        let cancelled = run_with_home(&home2, || {
+            get_kimi_sessions(&[fake_process(7102, &work_dir2)])
+        });
+        assert_eq!(cancelled.len(), 1);
+        assert_eq!(
+            cancelled[0].status,
+            SessionStatus::Idle,
+            "颜色基线：取消也是 Idle（监控颜色语义不得改动）"
+        );
+        assert_eq!(
+            cancelled[0].turn_termination,
+            TurnTermination::Unknown,
+            "情形 B：cancelled 也不再映射 Aborted（整条证据面停用）"
+        );
+
+        // assistant 纯文本尾（无 turn.ended）→ Idle，证据 Unknown（R03-3 起即如此）
+        let home3 = tmp.path().join("kimi-home-3");
+        fs::create_dir_all(&home3).unwrap();
+        let (_, work_dir3) = fixture_session(
+            &home3,
+            "/work/demo",
+            &[
+                r#"{"type":"turn.prompt","input":[{"type":"text","text":"hi"}],"time":1782300900000}"#,
+                r#"{"type":"context.append_message","message":{"role":"assistant","content":[{"type":"text","text":"好了"}]},"time":1782300905000}"#,
+            ],
+        );
+        let text_tail = run_with_home(&home3, || {
+            get_kimi_sessions(&[fake_process(7103, &work_dir3)])
+        });
+        assert_eq!(text_tail.len(), 1);
+        assert_eq!(
+            text_tail[0].status,
+            SessionStatus::Idle,
+            "颜色基线：assistant 纯文本尾判 Idle（语义不变）"
+        );
+        assert_eq!(
+            text_tail[0].turn_termination,
+            TurnTermination::Unknown,
+            "assistant 纯文本只是中间产物，从未是完成证据"
+        );
+    }
+
+    /// **R03-6（情形 B，原 `turn_termination_kimi_error_turn_end_is_unknown`）**：
+    /// 段内 `step.end(error)` + `turn.ended`（无 reason / 显式 completed）两档证据都是
+    /// `Unknown`，颜色都是 Idle。`Failed` 这一档随分段归属机制一并删除。
+    #[test]
+    fn r03r6_kimi_error_turn_end_variants_are_all_unknown() {
+        use crate::session::TurnTermination;
+        let run_case = |tag: &str, ended_line: &str| {
+            let tmp = tempfile::tempdir().unwrap();
+            let home = tmp.path().join(format!("kimi-home-err-{tag}"));
+            fs::create_dir_all(&home).unwrap();
+            let (_, work_dir) = fixture_session(
+                &home,
+                "/work/demo",
+                &[
+                    r#"{"type":"turn.prompt","input":[{"type":"text","text":"hi"}],"time":1782300900000}"#,
+                    r#"{"type":"context.append_loop_event","event":{"type":"step.end","finishReason":"error"},"time":1782300902000}"#,
+                    ended_line,
+                ],
+            );
+            let sessions = run_with_home(&home, || {
+                get_kimi_sessions(&[fake_process(7104, &work_dir)])
+            });
+            assert_eq!(sessions.len(), 1);
+            (sessions[0].status.clone(), sessions[0].turn_termination)
+        };
+
+        let (status_no_reason, termination_no_reason) =
+            run_case("noreason", r#"{"type":"turn.ended","time":1782300903000}"#);
+        assert_eq!(
+            status_no_reason,
+            SessionStatus::Idle,
+            "前提：无 reason 的 turn.ended 仍映射 Idle（颜色语义不变）"
+        );
+        assert_eq!(
+            termination_no_reason,
+            TurnTermination::Unknown,
+            "情形 B：段内 error 步 ∧ 无 completed 声明 → Unknown"
+        );
+
+        // 显式 reason=completed 同样 Unknown（不再有「可归因的 Failed」这一档）
+        let (status_completed, termination_completed) = run_case(
+            "completed",
+            r#"{"type":"turn.ended","reason":"completed","time":1782300903000}"#,
+        );
+        assert_eq!(status_completed, SessionStatus::Idle);
+        assert_eq!(
+            termination_completed,
+            TurnTermination::Unknown,
+            "情形 B：宿主 completed ∧ 段内 error → 同样 Unknown（无回合身份可归因）"
+        );
+    }
+
+    // ===== R03-4/R03-5 遗留用例 → R03-6（情形 B）：全部改为「证据恒 Unknown」锁 =====
+    //
+    // 纪律变更（本轮）：**不再重建回合、也不再按行序归属**。真机普查证明四类边界
+    // 条目无法稳定提供 `turnId`（报告第一节），所以这里保留全部历史反例/正例样本的
+    // **输入形态**，但断言统一改成 `Unknown`——这些用例现在的价值是：
+    // 1. 钉住「任何行序启发式复活都会当场红」（样本都是历史缺陷形态）；
+    // 2. 钉住颜色语义在这些形态上逐条不变（与 `r03r6_kimi_colors_unchanged` 互补）。
+
+    /// 解析夹具辅助：写入 wire 并把 `turn_termination` 取出来
+    fn termination_of(tag: &str, lines: &[&str], pid: u32) -> crate::session::TurnTermination {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join(format!("kimi-home-r03r6-legacy-{tag}"));
+        fs::create_dir_all(&home).unwrap();
+        let (_, work_dir) = fixture_session(&home, "/work/demo", lines);
+        let sessions = run_with_home(&home, || get_kimi_sessions(&[fake_process(pid, &work_dir)]));
+        assert_eq!(sessions.len(), 1, "夹具必须解析出一张卡（{tag}）");
+        sessions[0].turn_termination
+    }
+
+    /// **R03-6（情形 B）**：真实 wire 轮尾形态（夹 `agent.message.appended` /
+    /// `agent.turn.ended`）**不再**判 `Completed`——分段归属已整体删除。
+    ///
+    /// R03-5 曾用这条样本恢复 11/14；本轮停用的正是这条路径（无回合身份 → 不可证）。
+    #[test]
+    fn r03r6_kimi_real_tail_bookkeeping_is_unknown() {
+        use crate::session::TurnTermination;
+        let got = termination_of(
+            "real-tail",
+            &[
+                r#"{"type":"turn.prompt","agentId":"main","turnId":3,"input":[{"type":"text","text":"hi"}],"time":1782300900000}"#,
+                r#"{"type":"context.append_loop_event","event":{"type":"step.begin"},"time":1782300901000}"#,
+                r#"{"type":"llm.request","time":1782300901100}"#,
+                r#"{"type":"usage.record","time":1782300901200}"#,
+                r#"{"type":"context.append_loop_event","event":{"type":"content.part","part":{"type":"text","text":"done"}},"time":1782300901300}"#,
+                r#"{"type":"context.append_loop_event","event":{"type":"step.end","finishReason":"end_turn"},"time":1782300901400}"#,
+                r#"{"type":"agent.message.appended","message":{"message":{"role":"assistant","content":[{"type":"text","text":"done"}],"toolCalls":[]}},"time":1782300901500}"#,
+                r#"{"type":"agent.turn.ended","turnId":3,"outcome":"done","time":1782300901600}"#,
+                r#"{"type":"turn.ended","agentId":"main","turnId":3,"reason":"completed","durationMs":1600,"time":1782300901700}"#,
+                r#"{"type":"token_counting.turn_recorded","time":1782300901800}"#,
+            ],
+            7301,
+        );
+        assert_eq!(
+            got,
+            TurnTermination::Unknown,
+            "情形 B：真实轮尾同样 Unknown（turn.prompt 缺 turnId，回合身份不可证）"
+        );
+    }
+
+    /// **R03-6（情形 B）**：新轮 `turn.prompt` / `turn.steer` / `turn.cancel` 出现在旧轮
+    /// `turn.ended` 之后，证据一律 `Unknown`（旧 `Completed` 不再被借用，也不再给
+    /// `turn.cancel` 判 `Aborted`）。
+    #[test]
+    fn r03r6_kimi_new_turn_boundaries_are_unknown() {
+        use crate::session::TurnTermination;
+        // 旧轮 completed → 新轮 turn.prompt（新轮未结束）
+        let got = termination_of(
+            "newprompt",
+            &[
+                r#"{"type":"turn.prompt","input":[{"type":"text","text":"first"}],"time":1782300900000}"#,
+                r#"{"type":"context.append_loop_event","event":{"type":"step.end","finishReason":"end_turn"},"time":1782300901000}"#,
+                r#"{"type":"turn.ended","reason":"completed","time":1782300902000}"#,
+                r#"{"type":"turn.prompt","input":[{"type":"text","text":"second"}],"time":1782300903000}"#,
+                r#"{"type":"context.append_loop_event","event":{"type":"step.begin"},"time":1782300903100}"#,
+            ],
+            7311,
+        );
+        assert_eq!(
+            got,
+            TurnTermination::Unknown,
+            "情形 B：新轮已开始（旧 Completed 不得借用）——与停用前的结论一致"
+        );
+
+        // 旧轮 completed → 新轮 turn.steer
+        let got_b = termination_of(
+            "newsteer",
+            &[
+                r#"{"type":"turn.prompt","input":[{"type":"text","text":"first"}],"time":1782300900000}"#,
+                r#"{"type":"turn.ended","reason":"completed","time":1782300902000}"#,
+                r#"{"type":"turn.steer","input":[{"type":"text","text":"more"}],"time":1782300903000}"#,
+            ],
+            7312,
+        );
+        assert_eq!(
+            got_b,
+            TurnTermination::Unknown,
+            "情形 B：turn.steer 之后同样 Unknown"
+        );
+
+        // 旧轮 completed → 新轮 prompt → cancel（停用前判 Aborted；现统一 Unknown）
+        let got_c = termination_of(
+            "newcancel",
+            &[
+                r#"{"type":"turn.prompt","input":[{"type":"text","text":"first"}],"time":1782300900000}"#,
+                r#"{"type":"turn.ended","reason":"completed","time":1782300902000}"#,
+                r#"{"type":"turn.prompt","input":[{"type":"text","text":"second"}],"time":1782300903000}"#,
+                r#"{"type":"turn.cancel","time":1782300904000}"#,
+            ],
+            7313,
+        );
+        assert_eq!(
+            got_c,
+            TurnTermination::Unknown,
+            "情形 B：turn.cancel 不再映射 Aborted（整条证据面停用，零放行不受影响）"
+        );
+    }
+
+    /// **R03-6（情形 B）**：段内含 `step.end` 文本但整行解码失败、以及损坏行不含
+    /// `step.end` 文本的对照，两档都是 `Unknown`（不存在「可采信完成」的对照档了）。
+    #[test]
+    fn r03r6_kimi_undecodable_step_end_variants_are_unknown() {
+        use crate::session::TurnTermination;
+        // 段内唯一的步尾线索是坏行（含 error 事实）但整行 JSON 损坏
+        let got = termination_of(
+            "badstep",
+            &[
+                r#"{"type":"turn.prompt","input":[{"type":"text","text":"hi"}],"time":1782300900000}"#,
+                r#"{"type":"context.append_loop_event","event":{"type":"step.begin"},"time":1782300900500}"#,
+                r#"{"type":"context.append_loop_event","event":{"type":"step.end","finishReason":"error"},"time":1782300901000,"#,
+                r#"{"type":"turn.ended","reason":"completed","time":1782300903000}"#,
+            ],
+            7321,
+        );
+        assert_eq!(got, TurnTermination::Unknown, "情形 B：坏步尾行 → Unknown");
+
+        // 对照：坏行不含 step.end 文本（停用前曾判 Completed，现同样 Unknown）
+        let got_b = termination_of(
+            "badbookkeeping",
+            &[
+                r#"{"type":"turn.prompt","input":[{"type":"text","text":"hi"}],"time":1782300900000}"#,
+                r#"{"type":"context.append_loop_event","event":{"type":"step.end","finishReason":"end_turn"},"time":1782300901000}"#,
+                r#"{"type":"usage.record","time":1782300902000,"broken":"#,
+                r#"{"type":"turn.ended","reason":"completed","time":1782300903000}"#,
+            ],
+            7322,
+        );
+        assert_eq!(
+            got_b,
+            TurnTermination::Unknown,
+            "情形 B：无关坏行 + 干净步尾 + completed 声明 → 仍是 Unknown"
+        );
+    }
+
+    /// **R03-6（情形 B）**：段内 `step.end(error)` 与 `turn.ended(completed)` 之间插
+    /// 系统提醒（停用前判 `Failed`）、以及上一轮 error 步不污染本轮（停用前判
+    /// `Completed`）——现在两档都是 `Unknown`。
+    #[test]
+    fn r03r6_kimi_interleaved_and_cross_turn_variants_are_unknown() {
+        use crate::session::TurnTermination;
+        // 段内 error 步 + 系统提醒 + completed 声明
+        let got = termination_of(
+            "interleaved",
+            &[
+                r#"{"type":"turn.prompt","input":[{"type":"text","text":"hi"}],"time":1782300900000}"#,
+                r#"{"type":"context.append_loop_event","event":{"type":"step.end","finishReason":"error"},"time":1782300902000}"#,
+                r#"{"type":"context.append_message","message":{"role":"user","content":[{"type":"text","text":"<system-reminder> prev turn interrupted </system-reminder>"}]},"time":1782300902500}"#,
+                r#"{"type":"turn.ended","reason":"completed","time":1782300903000}"#,
+            ],
+            7201,
+        );
+        assert_eq!(
+            got,
+            TurnTermination::Unknown,
+            "情形 B：段内 error 步 → Unknown"
+        );
+
+        // 上一轮 error 收尾 + 本轮干净 completed（停用前判 Completed）
+        let got_b = termination_of(
+            "prevround",
+            &[
+                r#"{"type":"turn.prompt","input":[{"type":"text","text":"first"}],"time":1782300900000}"#,
+                r#"{"type":"context.append_loop_event","event":{"type":"step.end","finishReason":"error"},"time":1782300901000}"#,
+                r#"{"type":"turn.ended","reason":"error","time":1782300902000}"#,
+                r#"{"type":"turn.prompt","input":[{"type":"text","text":"second"}],"time":1782300903000}"#,
+                r#"{"type":"context.append_loop_event","event":{"type":"content.part","part":{"type":"text","text":"好了"}},"time":1782300904000}"#,
+                r#"{"type":"turn.ended","reason":"completed","time":1782300905000}"#,
+            ],
+            7202,
+        );
+        assert_eq!(
+            got_b,
+            TurnTermination::Unknown,
+            "情形 B：本轮干净 completed 同样 Unknown（无回合身份可归因）"
+        );
+    }
+
+    /// **R03-6（情形 B）**：`reason` 非字符串（数字/对象）→ 整行**仍不得被丢弃**
+    /// （颜色继续由该条 `turn.ended` 决定为 Idle），证据 `Unknown`。
+    ///
+    /// R03-6 删除了 `reason` 字段：serde 忽略未知字段，所以数字/对象形态照样整行
+    /// 解码成功——本用例正是这条「删除字段不改变颜色」的回归锁。
+    #[test]
+    fn r03r6_kimi_non_string_reason_line_still_decodes() {
+        use crate::session::TurnTermination;
+        // 数字形态 reason
+        let got = termination_of(
+            "reasonnum",
+            &[
+                r#"{"type":"turn.prompt","input":[{"type":"text","text":"hi"}],"time":1782300900000}"#,
+                r#"{"type":"turn.ended","reason":42,"time":1782300903000}"#,
+            ],
+            7203,
+        );
+        assert_eq!(
+            got,
+            TurnTermination::Unknown,
+            "情形 B：非字符串 reason → Unknown"
+        );
+
+        // 行未被丢弃的证明：状态仍由该条 turn.ended 决定为 Idle
+        // （若整行被丢，倒扫会命中 turn.prompt → Thinking）
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("kimi-home-r03r6-reasonobj");
+        fs::create_dir_all(&home).unwrap();
+        let (_, work_dir) = fixture_session(
+            &home,
+            "/work/demo",
+            &[
+                r#"{"type":"turn.prompt","input":[{"type":"text","text":"hi"}],"time":1782300900000}"#,
+                r#"{"type":"turn.ended","reason":{"kind":"completed"},"time":1782300903000}"#,
+            ],
+        );
+        let sessions = run_with_home(&home, || {
+            get_kimi_sessions(&[fake_process(7204, &work_dir)])
+        });
+        assert_eq!(sessions.len(), 1);
+        assert_eq!(
+            sessions[0].status,
+            SessionStatus::Idle,
+            "删掉 reason 字段后，非字符串 reason 的行仍必须整行解码（颜色 → Idle）"
+        );
+        assert_eq!(
+            sessions[0].turn_termination,
+            TurnTermination::Unknown,
+            "对象形态 reason 同样 Unknown"
+        );
+    }
+
+    /// **R03-6（情形 B）**：段内 error 步 + completed 声明 → `Unknown`，且
+    /// `Unknown` 在自动接力判据下是 `Undeterminable`（零放行）。
+    #[test]
+    fn r03r6_kimi_interleaved_completed_is_not_natural_complete() {
+        use crate::inject::queue::{natural_terminal_evidence, NaturalTerminal};
+        use crate::session::TurnTermination;
+        let got = termination_of(
+            "interleaved-natural",
+            &[
+                r#"{"type":"turn.prompt","input":[{"type":"text","text":"hi"}],"time":1782300900000}"#,
+                r#"{"type":"context.append_loop_event","event":{"type":"step.end","finishReason":"error"},"time":1782300902000}"#,
+                r#"{"type":"context.append_message","message":{"role":"user","content":[{"type":"text","text":"<system-reminder> x </system-reminder>"}]},"time":1782300902500}"#,
+                r#"{"type":"turn.ended","reason":"completed","time":1782300903000}"#,
+            ],
+            7205,
+        );
+        assert_eq!(
+            got,
+            TurnTermination::Unknown,
+            "情形 B：段内 error 步 + completed → Unknown"
+        );
+        assert_eq!(
+            natural_terminal_evidence(&SessionStatus::Idle, Some(false), got),
+            NaturalTerminal::Undeterminable,
+            "Unknown 不得被自动接力当成自然终态"
+        );
+    }
+
+    // ===== R03-6（情形 B）：Kimi 自动接力整体停用 =====
+    //
+    // 决定依据 = 真实 wire 只读普查（原始计数见 task-3-report-r6.md 第一节）：
+    // 四类回合边界条目的 `turnId` 可用性**不满足**情形 A 的前提——
+    //   turn.prompt 207 条中 194 条缺失 turnId（只有 13 条带数字）；
+    //   turn.steer 15/15 缺失；turn.cancel 14/14 缺失；
+    //   只有 turn.ended 17/17 带数字 turnId。
+    // 没有回合身份就只能靠**行序**猜归属，R03-5 的 B1–B4 四个反例证明这条路线在
+    // 「猜不准 / 猜太紧 / 截断后猜错」之间打转。按任务书规则（任一缺失即情形 B）：
+    // 删除全部行序归属逻辑，`turn_termination` 对 Kimi **恒为 `Unknown`**。
+    // 颜色语义（`entry_status`）与显式 send/jump 都不受影响。
+
+    /// R03-6 反例样本集：`(标签, wire 行)` B1–B4（B3 两个变体）。
+    ///
+    /// 这些是复审在内存复算验证过的四个反例；`r03r6_kimi_blockers_matrix`
+    /// 与 `r03r6_kimi_colors_unchanged` 共用同一份样本，保证「只改终止证据、
+    /// 不改颜色」在**同一输入**上被钉死。
+    fn r03r6_samples() -> Vec<(&'static str, Vec<String>)> {
+        let lines = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        // B1：旧轮 ended(completed) → **无法解码的**新 turn.prompt → 合法 assistant 纯文本
+        let b1 = lines(&[
+            r#"{"type":"turn.prompt","input":[{"type":"text","text":"first"}],"time":1782300900000}"#,
+            r#"{"type":"context.append_loop_event","event":{"type":"step.end","finishReason":"end_turn"},"time":1782300901000}"#,
+            r#"{"type":"turn.ended","reason":"completed","time":1782300902000}"#,
+            // 整行损坏，但原始文本含 turn.prompt：新回合已开始的唯一线索不可读
+            r#"{"type":"turn.prompt","input":[{"type":"text","text":"second"}],"time":1782300903000"#,
+            r#"{"type":"context.append_message","message":{"role":"assistant","content":[{"type":"text","text":"好的"}]},"time":1782300904000}"#,
+        ]);
+        // B2：prompt → 损坏的 step.end(error) → **可读的** step.end(tool_use) → ended(completed)
+        let b2 = lines(&[
+            r#"{"type":"turn.prompt","input":[{"type":"text","text":"hi"}],"time":1782300900000}"#,
+            r#"{"type":"context.append_loop_event","event":{"type":"step.end","finishReason":"error"},"time":1782300901000"#,
+            r#"{"type":"context.append_loop_event","event":{"type":"step.end","finishReason":"tool_use"},"time":1782300902000}"#,
+            r#"{"type":"turn.ended","reason":"completed","time":1782300903000}"#,
+        ]);
+        // B3a：prompt(7) → error 步 → steer(7) → ended(7, completed)
+        let b3_steer = lines(&[
+            r#"{"type":"turn.prompt","agentId":"main","turnId":7,"input":[{"type":"text","text":"hi"}],"time":1782300900000}"#,
+            r#"{"type":"context.append_loop_event","event":{"type":"step.end","finishReason":"error"},"time":1782300901000}"#,
+            r#"{"type":"turn.steer","agentId":"main","input":[{"type":"text","text":"more"}],"time":1782300902000}"#,
+            r#"{"type":"turn.ended","agentId":"main","turnId":7,"reason":"completed","time":1782300903000}"#,
+        ]);
+        // B3b：prompt(7) → error 步 → 同轮第二条 prompt(7) → ended(7, completed)
+        let b3_prompt = lines(&[
+            r#"{"type":"turn.prompt","agentId":"main","turnId":7,"input":[{"type":"text","text":"hi"}],"time":1782300900000}"#,
+            r#"{"type":"context.append_loop_event","event":{"type":"step.end","finishReason":"error"},"time":1782300901000}"#,
+            r#"{"type":"turn.prompt","agentId":"main","turnId":7,"input":[{"type":"text","text":"again"}],"time":1782300902000}"#,
+            r#"{"type":"turn.ended","agentId":"main","turnId":7,"reason":"completed","time":1782300903000}"#,
+        ]);
+        // B4：prompt → error 步 → 499 条记账 → ended(completed)；尾 500 行窗把错误步挤出
+        let mut b4 = vec![
+            r#"{"type":"turn.prompt","input":[{"type":"text","text":"hi"}],"time":1782300900000}"#.to_string(),
+            r#"{"type":"context.append_loop_event","event":{"type":"step.end","finishReason":"error"},"time":1782300901000}"#.to_string(),
+        ];
+        for i in 0..499i64 {
+            b4.push(format!(
+                r#"{{"type":"usage.record","seq":{i},"time":{}}}"#,
+                1782300902000i64 + i
+            ));
+        }
+        b4.push(r#"{"type":"turn.ended","reason":"completed","time":1782300910000}"#.to_string());
+        assert_eq!(
+            b4.len(),
+            502,
+            "B4 前置：502 行 → 尾窗 500 行必须截掉前 2 行"
+        );
+        vec![
+            ("B1", b1),
+            ("B2", b2),
+            ("B3-steer", b3_steer),
+            ("B3-prompt", b3_prompt),
+            ("B4", b4),
+        ]
+    }
+
+    /// R03-6 夹具：把 wire 行写进临时数据根，走**真实生产解析路径**取 (颜色, 证据)。
+    fn r03r6_card(
+        tag: &str,
+        wire: &str,
+        pid: u32,
+    ) -> (SessionStatus, crate::session::TurnTermination) {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join(format!("kimi-home-r03r6-{tag}"));
+        let session_dir = home
+            .join("sessions")
+            .join("wd_demo_r03r6")
+            .join("session_66666666-6666-6666-6666-666666666666");
+        fs::create_dir_all(session_dir.join("agents").join("main")).unwrap();
+        fs::write(
+            session_dir.join("state.json"),
+            r#"{"title":"R03R6","createdAt":1754000000000,"updatedAt":1754000060000}"#,
+        )
+        .unwrap();
+        fs::write(
+            session_dir.join("agents").join("main").join("wire.jsonl"),
+            wire,
+        )
+        .unwrap();
+        fs::write(
+            home.join("session_index.jsonl"),
+            format!(
+                "{}\n",
+                index_line(
+                    "66666666-6666-6666-6666-666666666666",
+                    &session_dir,
+                    "/work/demo"
+                )
+            ),
+        )
+        .unwrap();
+        let out = run_with_home(&home, || {
+            get_kimi_sessions(&[fake_process(pid, "/work/demo")])
+        });
+        assert_eq!(out.len(), 1, "夹具必须解析出一张卡（{tag}）");
+        (out[0].status.clone(), out[0].turn_termination)
+    }
+
+    /// **R03-6 必做测试 ①：B1–B4 反例矩阵 → 一律 `Unknown`。**
+    ///
+    /// 情形 B 下本断言恒真，但它锁住的是**纪律**：任何「凭行序补回合身份」的实现
+    /// 复活（哪怕只给某一个反例放行）都会当场红。行序归属的三种失败模式分别由
+    /// B1（坏边界被跳过）、B2（命中可读步就提前返回）、B3（steer/同轮 prompt 被
+    /// 当切段点）、B4（尾窗截断后信号丢失）覆盖。
+    #[test]
+    fn r03r6_kimi_blockers_matrix() {
+        use crate::session::TurnTermination;
+        for (tag, wire) in r03r6_samples() {
+            let (_status, termination) = r03r6_card(tag, &wire.join("\n"), 7600);
+            assert_eq!(
+                termination,
+                TurnTermination::Unknown,
+                "{tag}: Kimi 无可靠回合身份（turnId 缺失）→ 证据恒 Unknown，绝不 Completed/Failed/Aborted"
+            );
+        }
+    }
+
+    /// **R03-6 必做测试 ③：B1–B4 四组样本的颜色与基线一致（固定期望值）。**
+    ///
+    /// 基线值取 R03-6 之前的 `entry_status`（本轮 `git diff` 证明函数体零改动）：
+    /// B1 尾是 assistant 纯文本 → `Idle`；B2–B4 尾是 `turn.ended` → `Idle`。
+    /// 本用例只证明「删掉的是终止证据，颜色语义逐条不变」；若有人为了停用接力而
+    /// 顺手把颜色改红/改黄，这里立刻红。
+    #[test]
+    fn r03r6_kimi_colors_unchanged() {
+        let expected = [
+            ("B1", SessionStatus::Idle),
+            ("B2", SessionStatus::Idle),
+            ("B3-steer", SessionStatus::Idle),
+            ("B3-prompt", SessionStatus::Idle),
+            ("B4", SessionStatus::Idle),
+        ];
+        for ((tag, wire), (exp_tag, exp_status)) in r03r6_samples().into_iter().zip(expected) {
+            assert_eq!(tag, exp_tag, "样本顺序必须与固定期望表一致");
+            let (status, _termination) = r03r6_card(tag, &wire.join("\n"), 7601);
+            assert_eq!(
+                status, exp_status,
+                "{tag}: 颜色必须与基线一致（只改终止证据，不改颜色语义）"
+            );
+        }
     }
 }

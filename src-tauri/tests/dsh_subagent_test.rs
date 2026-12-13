@@ -400,6 +400,8 @@ pub mod source_contracts {
         let detail_home = home.path().to_path_buf();
         let display_home = home.path().to_string_lossy().to_string();
         Arc::new(RemoteState {
+            confirm_source: Box::new(|_, _, _| Err("测试未配置严格确认源".into())),
+
             opencode_native: std::sync::Arc::new(
                 multi_agents_manager_lib::services::opencode_native::NativeHub::new(
                     multi_agents_manager_lib::remote::pairing::DeviceStore::memory(),
@@ -407,7 +409,19 @@ pub mod source_contracts {
             ),
             session_source: Box::new(empty_sessions),
             board_snapshot_source: None,
-            fresh_session_source: Box::new(empty_sessions),
+            fresh_session_snapshot: {
+                Box::new(
+                    move |_| multi_agents_manager_lib::adapter::scan_bus::FreshSnapshot {
+                        data: empty_sessions(),
+                        window_creations: Default::default(),
+                        version: 1,
+                        epoch: 1,
+                        degraded: false,
+                        scanned_at: std::time::Instant::now(),
+                        relay_observations: Vec::new(),
+                    },
+                )
+            },
             pairing_counter: Box::new(Vec::new),
             board_hidden_ids: Box::new(Vec::new),
             board_hidden_hide: Arc::new(|_| panic!("不得隐藏会话")),

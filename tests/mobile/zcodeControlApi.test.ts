@@ -152,7 +152,7 @@ const goldenSession: SessionView = {
       createdAt: 1730000000000,
       summary: "合成卡片",
       toolName: "AskUserQuestion",
-      schemaInteraction: "ask_user_question",
+      schemaInteraction: "AskUserQuestion",
       sensitive: false,
       autoResolution: true,
       autoResolutionState: "snoozed",
@@ -359,4 +359,40 @@ describe("zcodeControlApi：官方动作发送面", () => {
       "http://localhost/m/api/v1/zcode/events?sessionId=sess_%2Bslash%2F1"
     );
   });
+});
+
+it.each([
+  ["错误请求", { requestId: "other" }],
+  ["错误会话", { receipt: { sessionId: "other" } }],
+  ["错误代际", { receipt: { generation: 8 } }],
+  ["仅受理", { receipt: { state: "accepted" } }],
+  ["仍在途", { state: "in_flight" }],
+  ["丢回执", { state: "unknown", receipt: null }],
+] as const)("停止操作%s不应报已停止或重投", async (_, change) => {
+  const receipt = {
+    actionId: "host-id",
+    sessionId: SID,
+    generation: 7,
+    state: "confirmed",
+    reasonCode: null,
+  };
+  installFetch(() =>
+    json({
+      requestId: "req",
+      state: "completed",
+      receipt,
+      ...change,
+      ...("receipt" in change && change.receipt
+        ? { receipt: { ...receipt, ...change.receipt } }
+        : {}),
+    })
+  );
+  const result = await postZcodeAction("req", {
+    kind: "stop",
+    sessionId: SID,
+    generation: 7,
+    expectedForegroundExecutionId: "E1",
+  });
+  expect(result.state).toBe("unknown");
+  expect(calledUrls()).toEqual(["/m/api/v1/zcode/local-queue/stop"]);
 });

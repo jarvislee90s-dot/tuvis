@@ -25,6 +25,7 @@ import {
   type ConnectionState,
   type ConnectionView,
   type ControlAction,
+  type LocalQueueView,
   type SessionView,
 } from "@/lib/api/zcodeControl";
 import { MockEventSource } from "./eventSourceMock";
@@ -375,13 +376,14 @@ describe("ZCode 生产流：同代 SSE 新卡无需刷新即可作答（R1）", 
       summary: "synthetic: live question",
       toolName: "AskUserQuestion",
       schemaInteraction: null,
+      answerable: true,
       sensitive: false,
       autoResolution: false,
       autoResolutionState: null,
       questions: [
         {
           header: "Color",
-          question: "Which color?",
+          questionText: "Which color?",
           multiSelect: false,
           freeTextAllowed: false,
           options: [{ value: "Red", label: "Red", description: null, preview: null }],
@@ -565,5 +567,88 @@ describe("ZCode 生产流：SSE lag 先纠偏 GET 再放写", () => {
     expect(postBodies()).toHaveLength(0);
     expect(legacySendCalls()).toBe(0);
     view.unmount();
+  });
+});
+
+describe("ZCode 生产流：本地队列只呈现，浏览器绝不自动派发", () => {
+  // T13-Z / D24：逐回合接力属于 Rust `local_queue` 的职责（后端用例断言实际出站
+  // 正文）。浏览器只消费服务端的本地队列投影；服务端派发后队列帧变化也不得让
+  // 浏览器补发任何 POST，更不得自行点“插队/撤回”。
+  it("server_queue_progress_via_sse_never_triggers_a_browser_write", async () => {
+    vi.stubGlobal("EventSource", MockEventSource);
+    const item = (id: string, position: number, preview: string) => ({
+      itemId: id,
+      itemVersion: 1,
+      state: "queued" as const,
+      position,
+      textPreview: preview,
+      hasAttachments: false,
+    });
+    const local = (version: number, items: LocalQueueView["items"]): LocalQueueView => ({
+      sessionId: SID,
+      version,
+      autoDrain: true,
+      pauseReason: null,
+      items,
+      recoverableEdits: [],
+    });
+    installFetch((url, init) => {
+      if (url === ZCODE_CONNECTION_PATH) return json(connection());
+      if (url.startsWith(`${ZCODE_SESSION_PATH}?`)) {
+        return json(
+          sessionView({
+            control: { activeWorks: [{ kind: "primaryTurn", foregroundExecutionId: "E1" }] },
+          })
+        );
+      }
+      if (url.includes("/official-control")) return json({ configState: "missing", url: null });
+      if (url.startsWith(`${ZCODE_LOCAL_QUEUE_PATH}?`)) {
+        return json(local(2, [item("local-b", 1, "B 正文"), item("local-c", 2, "C 正文")]));
+      }
+      if (init?.method === "POST") {
+        throw new Error(`browser must not write during queue progress: ${url}`);
+      }
+      throw new Error(`unexpected fetch: ${url}`);
+    });
+
+    render(<ZcodeControlPanel sessionId={SID} />);
+    await waitFor(() => expect(screen.getAllByTestId("zcode-local-item")).toHaveLength(2));
+    expect(postBodies()).toHaveLength(0);
+    // 只数本地队列的**写**请求（recovery 等只读 GET 不算自动派发）。
+    const localWrites = () =>
+      fetchMock.mock.calls.filter(
+        ([input, init]) =>
+          String(input).startsWith(`${ZCODE_LOCAL_QUEUE_PATH}/`) &&
+          (init as RequestInit | undefined)?.method === "POST"
+      ).length;
+    expect(localWrites()).toBe(0);
+
+    // 服务端观察 A 自然终态后只派 B：投影里 B 离开队列，C 仍在待发。
+    await act(async () => {
+      MockEventSource.latest().emit("local_queue", local(3, [item("local-c", 1, "C 正文")]));
+      await Promise.resolve();
+    });
+    await waitFor(() => expect(screen.getAllByTestId("zcode-local-item")).toHaveLength(1));
+    expect(screen.getByTestId("zcode-local-item").getAttribute("data-item-id")).toBe("local-c");
+    expect(postBodies()).toHaveLength(0);
+
+    // 重复/迟到的队列帧与 C 尚未开启回合的空闲状态：仍零写。
+    await act(async () => {
+      MockEventSource.latest().emit("local_queue", local(3, [item("local-c", 1, "C 正文")]));
+      MockEventSource.latest().emit("local_queue", local(4, [item("local-c", 1, "C 正文")]));
+      await Promise.resolve();
+    });
+    expect(postBodies()).toHaveLength(0);
+    expect(localWrites()).toBe(0);
+
+    // C 的新回合自然终态后服务端派发 C（投影清空）：浏览器只更新呈现。
+    await act(async () => {
+      MockEventSource.latest().emit("local_queue", local(5, []));
+      await Promise.resolve();
+    });
+    await waitFor(() => expect(screen.queryByTestId("zcode-local-item")).toBeNull());
+    expect(postBodies()).toHaveLength(0);
+    expect(legacySendCalls()).toBe(0);
+    expect(localWrites()).toBe(0);
   });
 });

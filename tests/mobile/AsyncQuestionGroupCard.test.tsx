@@ -682,10 +682,10 @@ describe("T04 紧凑题卡", () => {
   it("t04_short_title_has_no_expand_toggle_and_options_area_scrollable", () => {
     render(<AsyncQuestionGroupCard sessionId={testSessionId} questions={[question(0)]} />);
     expect(screen.queryByTestId("codex-async-title-toggle")).toBeNull();
-    // 长选项组内部滚动（spec §3.6）
+    // 长选项组由会话外层滚动
     const wrapper = screen.getByTestId("codex-async-current");
     const optionsBox = wrapper.querySelector(".overflow-y-auto");
-    expect(optionsBox).not.toBeNull();
+    expect(optionsBox).toBeNull();
   });
 
   it("t04_single_question_hides_pagination_and_turn_hint", () => {

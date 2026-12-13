@@ -117,12 +117,14 @@ export function initMobileLanguage(
  * 原样带回——applyConnectLanguage 据此判定响应是否先于最近一次手动切换（过期账面，I1）。
  * 拒绝（网络失败）原样上抛，由调用方按各自既有口径兜底（闸 fail-open / Board 静默）。
  */
-export function fetchConnectPayload<T extends LanguageHostFields>(): Promise<{
+export function fetchConnectPayload<T extends LanguageHostFields>(
+  signal?: AbortSignal
+): Promise<{
   generation: number;
   payload: T | null;
 }> {
   const generation = connectGeneration;
-  return fetchHost<T>().then((payload) => ({ generation, payload }));
+  return fetchHost<T>(signal).then((payload) => ({ generation, payload }));
 }
 
 /**

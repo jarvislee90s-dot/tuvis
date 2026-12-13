@@ -102,8 +102,10 @@ function fakeHost(events: Array<Record<string, unknown>>): TestHost {
 /** 等事件流读完，再冲刷并等到实际写盘回调完成。 */
 async function observe(
   home: string,
+  events: Array<Record<string, unknown>>,
   host: TestHost,
-  depsOverride?: Record<string, unknown>
+  depsOverride?: Record<string, unknown>,
+  expectedDiagnostic?: string
 ): Promise<Array<Record<string, unknown>>> {
   const { appendFile } = await vi.importActual<typeof fs>("node:fs");
   const writes: Array<Promise<NodeJS.ErrnoException | null>> = [];
@@ -132,10 +134,18 @@ async function observe(
       if (error) throw error;
     }
     const text = fs.readFileSync(factsPath(home), "utf8");
-    return text
+    const rows = text
       .split("\n")
       .filter((l) => l.trim().length > 0)
       .map((l) => JSON.parse(l) as Record<string, unknown>);
+    if (expectedDiagnostic) expect(rows.some((row) => row.type === expectedDiagnostic)).toBe(true);
+    else
+      expect(factRows(rows)).toHaveLength(
+        new Set(
+          events.filter((event) => event.type !== "session.usage.updated").map((event) => event.id)
+        ).size
+      );
+    return rows;
   } finally {
     append.mockReset();
   }
@@ -173,7 +183,7 @@ describe("OpenCode 观察插件（Task 6）", () => {
         tokens: { input: 10, output: 300, reasoning: 0, cache: { read: 0, write: 0 } },
       }),
     ];
-    const rows = factRows(await observe(home, fakeHost(events)));
+    const rows = factRows(await observe(home, events, fakeHost(events)));
 
     const types = rows.map((r) => r.type);
     expect(types).toEqual(expect.arrayContaining(["start", "delta", "end"]));
@@ -212,7 +222,7 @@ describe("OpenCode 观察插件（Task 6）", () => {
         delta: "x",
       }),
     ];
-    const rows = factRows(await observe(home, fakeHost(events)));
+    const rows = factRows(await observe(home, events, fakeHost(events)));
     // 空 delta 行如实记录（hasNonEmptyDelta=false）
     const emptyRow = rows.find((r) => r.eventKey === "d-empty")!;
     expect(emptyRow.hasNonEmptyDelta).toBe(false);
@@ -231,7 +241,7 @@ describe("OpenCode 观察插件（Task 6）", () => {
         delta: "x",
       });
     const events = [deltaOf("e1"), deltaOf("e2"), deltaOf("e1")]; // e1 重复投递
-    const rows = await observe(home, fakeHost(events));
+    const rows = await observe(home, events, fakeHost(events));
     const observed = rows.filter((r) => r.type === "delta");
     expect(observed.map((e) => e.eventKey)).toEqual(["e1", "e2"]);
   });
@@ -245,12 +255,18 @@ describe("OpenCode 观察插件（Task 6）", () => {
         },
       },
     };
-    const rows1 = await observe(makeTempHome(), throwing);
+    const rows1 = await observe(makeTempHome(), [], throwing, undefined, "diag:subscribe-throw");
     expect(rows1.some((r) => String(r.type).startsWith("diag:"))).toBe(true);
 
     // 返回值既不可迭代也不是回调 → 诊断行（不猜接口、不静默吞）
     const unsupported = { event: { subscribe: async () => 42 } };
-    const rows2 = await observe(makeTempHome(), unsupported);
+    const rows2 = await observe(
+      makeTempHome(),
+      [],
+      unsupported,
+      undefined,
+      "diag:stream-unsupported"
+    );
     expect(rows2.some((r) => r.type === "diag:stream-unsupported")).toBe(true);
   });
 
@@ -275,7 +291,7 @@ describe("OpenCode 观察插件（Task 6）", () => {
       step("b2", "s2", "m2", 130, "y"),
       step("a3", "s1", "m1", 140, "z"),
     ];
-    const rows = factRows(await observe(home, fakeHost(events)));
+    const rows = factRows(await observe(home, events, fakeHost(events)));
     expect(rows).toHaveLength(5);
     // 每行键与自身事件一致（交错不串）
     for (const r of rows) {
@@ -323,7 +339,7 @@ describe("OpenCode 观察插件（Task 6）", () => {
         tokens: { input: 20, output: 250, reasoning: 0, cache: { read: 0, write: 0 } },
       }),
     ];
-    const rows = factRows(await observe(home, fakeHost(events)));
+    const rows = factRows(await observe(home, events, fakeHost(events)));
     const endRows = rows.filter((r) => r.type === "end");
     // 两步各自成行，tokens 是各自事件自带的数值（插件从不安加）
     expect(endRows.map((r) => r.tokens)).toEqual([100, 150]);
@@ -341,7 +357,7 @@ describe("OpenCode 观察插件（Task 6）", () => {
         delta: secret,
       }),
     ];
-    const rows = factRows(await observe(home, fakeHost(events)));
+    const rows = factRows(await observe(home, events, fakeHost(events)));
     expect(rows[0]!.deltaChars).toBe(secret.length);
     expect(rows[0]!.hasNonEmptyDelta).toBe(true);
     const raw = fs.readFileSync(factsPath(home), "utf8");
@@ -368,7 +384,7 @@ describe("OpenCode 观察插件（Task 6）", () => {
         error: { name: "MessageAbortedError", data: { message: "interrupted" } },
       }),
     ];
-    const rows = factRows(await observe(home, fakeHost(events)));
+    const rows = factRows(await observe(home, events, fakeHost(events)));
     const retry = rows.find((r) => r.type === "retry")!;
     expect(retry.attempt).toBe(2);
     // 中止 = 用户取消形态 → type=cancelled（outcome 面留给 Rust 读取器映射）
@@ -391,7 +407,7 @@ describe("OpenCode 观察插件（Task 6）", () => {
       }),
     ];
     const rows = factRows(
-      await observe(home, fakeHost(events), {
+      await observe(home, events, fakeHost(events), {
         hash: undefined,
       })
     );

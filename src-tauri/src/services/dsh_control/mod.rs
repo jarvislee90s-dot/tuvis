@@ -1096,6 +1096,8 @@ impl DshControlHub {
             implemented: BTreeSet::from([
                 model::Operation::Send,
                 model::Operation::CancelCurrent,
+                model::Operation::ApproveOnce,
+                model::Operation::Reject,
                 model::Operation::ModelSelect,
                 model::Operation::ReasoningSelect,
                 model::Operation::CommandExecute,
@@ -1113,6 +1115,20 @@ impl DshControlHub {
             drifted: BTreeSet::new(),
             auth_invalid: false,
         };
+        // 实装包审批竞答、撤单和重连已单独在 macOS 0.2.2-rc.5 取证。
+        // 使用契约读取器校验的整包内容指纹，不用安装描述符或版本字符串代签。
+        if matches!(
+            operation,
+            model::Operation::ApproveOnce | model::Operation::Reject
+        ) && (host.platform != "macos"
+            || context.current_package_sha256
+                != "6f019878f523428f452957dbaad601c6468051df4093eda8af751ec65226f88e")
+        {
+            return Err(DshError::new(
+                codes::CAPABILITY_DENIED,
+                "unverified approval runtime",
+            ));
+        }
         Ok(capability::evaluate(&context)
             .get(operation)
             .cloned()
@@ -2341,13 +2357,24 @@ impl DshControlHub {
     /// **原子读（P2-1）**：`live` 与 `pending` 取自**同一次**状态快照，避免响应里
     /// 混出「旧代待答 + 新代 live」。
     pub async fn live_questions(
-        &self,
+        self: &Arc<Self>,
         instance_id: &str,
         session_id: &str,
+        include_approvals: bool,
     ) -> Result<question_events::LiveQuestionSnapshot, DshError> {
         let acceptance = production::capture_send_acceptance(instance_id, None);
         self.check_switch_gate(instance_id)?;
         self.resolve_owned_session(instance_id, session_id)?;
+        let admitted = if include_approvals {
+            self.approval_target(instance_id, session_id).await.ok()
+        } else {
+            None
+        };
+        if let Some(target) = admitted.as_ref() {
+            production::with_send_acceptance(instance_id, &acceptance, || {
+                self.live_questions.admit_approvals(target)
+            })?;
+        }
         let subscribed = production::with_send_acceptance(instance_id, &acceptance, || {
             self.live_questions.ensure_subscribed(instance_id)
         })?;
@@ -2357,7 +2384,110 @@ impl DshControlHub {
                 error.code
             );
         }
-        Ok(self.live_questions.snapshot(instance_id, session_id))
+        let mut snapshot = self.live_questions.snapshot(instance_id, session_id);
+        if admitted.is_none() {
+            snapshot.approvals.clear();
+        }
+        Ok(snapshot)
+    }
+
+    // 只在隔离验证通过的宿主上代收审批，普通问答不为执行授权背书。
+    async fn approval_target(
+        self: &Arc<Self>,
+        instance: &str,
+        session: &str,
+    ) -> Result<model::Target, DshError> {
+        if !self.write_gate_open() || !cfg!(target_os = "macos") {
+            return Err(DshError::new(
+                codes::CAPABILITY_DENIED,
+                "approval runtime not verified",
+            ));
+        }
+        let hub = Arc::clone(self);
+        let instance = instance.to_owned();
+        let session = session.to_owned();
+        tokio::task::spawn_blocking(move || {
+            hub.check_switch_gate(&instance)?;
+            let target = hub.resolve_owned_session(&instance, &session)?;
+            let host = hub
+                .host_probe
+                .as_ref()
+                .ok_or_else(|| Self::unsupported("approval"))?()?;
+            if host.host_id != target.host_id || host.epoch != target.epoch {
+                return Err(DshError::new(
+                    codes::INSTANCE_SWITCHED,
+                    "approval host changed",
+                ));
+            }
+            let auto_adapt = production::dsh_auto_adapt_enabled();
+            for op in [model::Operation::ApproveOnce, model::Operation::Reject] {
+                if !hub.evaluate_operation_gate(&host, auto_adapt, op)?.allowed {
+                    return Err(DshError::new(
+                        codes::CAPABILITY_DENIED,
+                        "approval contract unavailable",
+                    ));
+                }
+            }
+            Ok(target)
+        })
+        .await
+        .map_err(|_| DshError::new(codes::STATE_IO, "approval probe failed"))?
+    }
+
+    pub async fn decide_live_approval(
+        self: &Arc<Self>,
+        request: question_events::ApprovalDecisionRequest,
+        device: (crate::remote::pairing::DeviceStore, String),
+    ) -> Result<(), DshError> {
+        let acceptance = production::capture_send_acceptance(&request.instance_id, None);
+        let target = self
+            .approval_target(&request.instance_id, &request.session_id)
+            .await?;
+        let hub = Arc::clone(self);
+        let call = request.call_id.clone();
+        let permission = self.live_questions.pending_permission(&request)?;
+        let check: actions::PreSubmitGate = Arc::new(move |checked| {
+            let hub = Arc::clone(&hub);
+            let call = call.clone();
+            Box::pin(async move {
+                // 此时已拿到 PeerChannel.slot；只走实例登记、契约和授权门，
+                // 不调用 ready/subscribe 等会再次获取 slot 的接口。
+                if hub
+                    .approval_target(&checked.host_id, &checked.session_id)
+                    .await?
+                    != checked
+                {
+                    return Err(DshError::new(
+                        codes::INSTANCE_SWITCHED,
+                        "approval target changed before write",
+                    ));
+                }
+                tokio::task::spawn_blocking(move || {
+                    let root = hub.resolve_readonly_root(&checked.host_id, &checked.session_id)?;
+                    if !hub.write_gate_open()
+                        || !production::dsh_auto_adapt_enabled()
+                        || !crate::remote::content::dsh_approval_pending(
+                            &root,
+                            &checked.session_id,
+                            &call,
+                            "bash",
+                            permission,
+                        )
+                    {
+                        return Err(DshError::new(
+                            codes::ACTION_STATE_CONFLICT,
+                            "approval no longer pending",
+                        ));
+                    }
+                    hub.check_switch_gate(&checked.host_id)
+                })
+                .await
+                .map_err(|_| DshError::new(codes::STATE_IO, "approval recheck failed"))?
+            })
+        });
+        self.live_questions
+            .decide_approval(target, request, acceptance, check, device)
+            .await
     }
 
     /// 回执一条**实时**待答（用户已在手机端作答）。

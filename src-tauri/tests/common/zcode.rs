@@ -429,6 +429,7 @@ impl HubBackend for FakeOfficial {
                 // 桥投影代际（Hub 会在公开面覆写成控制代际）。
                 generation: 1,
                 bridge_generation: None,
+                binding_lease: None,
             })
         })
     }

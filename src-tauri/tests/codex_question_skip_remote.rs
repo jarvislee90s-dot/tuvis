@@ -99,8 +99,15 @@ fn cache_control(resp: &axum::http::Response<axum::body::Body>) -> Option<&str> 
         .and_then(|v| v.to_str().ok())
 }
 
+/// C04/C-1：`GET /codex/thread` 前置 `thread_identity_gate`——宿主身份
+/// （`expected_host_id` ↔ `host.hostId`）与工具身份（`agent_type`）都必须可核对；
+/// 否则请求在 gate 处被 409/400 拒，IPC 连接不建立，后续 `recv()` 永久阻塞。
+const TEST_HOST_ID: &str = "qsr-test-host";
+
 fn thread_uri() -> String {
-    format!("/m/api/v1/codex/thread?session_id={THREAD}")
+    format!(
+        "/m/api/v1/codex/thread?session_id={THREAD}&agent_type=codex&expected_host_id={TEST_HOST_ID}"
+    )
 }
 
 fn skip_uri() -> String {
@@ -281,6 +288,7 @@ fn codex_app_session() -> Session {
         form: ProcessForm::App,
         jump_supported: false,
         unread: false,
+        turn_termination: multi_agents_manager_lib::session::TurnTermination::Unknown,
         unread_turned_green_at_ms: None,
         dsh_instance_id: None,
         dsh_subagent: None,
@@ -336,14 +344,22 @@ fn fixture() -> Fixture {
             })
         },
         board_snapshot_source: None,
-        fresh_session_source: {
+        fresh_session_snapshot: {
             let sessions = sessions.clone();
-            Box::new(move || {
+            Box::new(move |_| {
                 let list = sessions.lock().unwrap_or_else(|e| e.into_inner()).clone();
-                SessionsResponse {
-                    total_count: list.len(),
-                    sessions: list,
-                    waiting_count: 0,
+                multi_agents_manager_lib::adapter::scan_bus::FreshSnapshot {
+                    data: SessionsResponse {
+                        total_count: list.len(),
+                        sessions: list,
+                        waiting_count: 0,
+                    },
+                    epoch: 1,
+                    degraded: false,
+                    scanned_at: std::time::Instant::now(),
+                    relay_observations: Vec::new(),
+                    window_creations: Default::default(),
+                    version: 1,
                 }
             })
         },
@@ -354,7 +370,10 @@ fn fixture() -> Fixture {
         unread_mark_read: Arc::new(|_, _, _| ()),
         session_close: Arc::new(|_| Ok(())),
         store: DeviceStore::Owned(conn.clone()),
-        host_source: Box::new(|| serde_json::json!({ "host": { "name": "t" } })),
+        host_source: Box::new(
+            || serde_json::json!({ "host": { "name": "t", "hostId": TEST_HOST_ID } }),
+        ),
+        confirm_source: Box::new(|_, _, _| Err("测试桩：未注入严格确认源".to_string())),
         message_source: Box::new(|_, _, _| Err("测试桩：无内容".to_string())),
         path_source: Box::new(|_, _, _| (Vec::new(), false)),
         watcher_tx: tokio::sync::broadcast::channel(64).0,
@@ -378,7 +397,9 @@ fn fixture() -> Fixture {
         resume_spawner: Arc::new(|_: &multi_agents_manager_lib::inject::resume::SpawnSpec| Ok(())),
         create_hub: Arc::new(CreateTaskHub::stub()),
         archive_source: Box::new(Vec::new),
-        archive_delete: Arc::new(|_: Option<&str>| 0usize),
+        archive_delete: Arc::new(
+            |_: Option<&multi_agents_manager_lib::database::ArchiveDeleteTarget>| 0usize,
+        ),
         confirm_probe: Arc::new(|_, _, _| true),
         dialog_probe: Arc::new(|_, _| None),
         screen_probe: Arc::new(|_, _| None),

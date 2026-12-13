@@ -529,6 +529,7 @@ fn scan_sessions_with_path_cache_at(
                             form: ProcessForm::App,
                             jump_supported: crate::session::jump_supported_for(ProcessForm::App),
                             unread: false,
+                            turn_termination: crate::session::TurnTermination::Unknown,
                             unread_turned_green_at_ms: None,
                             // 卡片实例归属（I4①）：归属钩子给出的已核验实例 ID；
                             // 未装配/多义/未核验 → None（不猜）。
@@ -553,6 +554,18 @@ fn scan_sessions_with_path_cache_at(
             };
             let silence_ms = now_ms - digest.log_mtime_ms;
             let outcome = status::derive_facts(&digest.facts, lock, Some(silence_ms));
+            // R03-2：回合结束证据来自既有 `end_kind`（`turn/end.reason.kind` 是宿主
+            // 写下的事实）：`completed|max-tokens → Completed`、`aborted → Aborted`、
+            // `error|interrupted → Failed`；其余/无 → Unknown。注意 `open_turn` 时
+            // `end_kind` 为 None（回合未闭合），自然落 Unknown。
+            let turn_termination = match outcome.end_kind.as_deref() {
+                Some("completed") | Some("max-tokens") => {
+                    crate::session::TurnTermination::Completed
+                }
+                Some("aborted") => crate::session::TurnTermination::Aborted,
+                Some("error") | Some("interrupted") => crate::session::TurnTermination::Failed,
+                _ => crate::session::TurnTermination::Unknown,
+            };
 
             let (role, text) = digest.preview.clone();
             let title = cache
@@ -583,6 +596,7 @@ fn scan_sessions_with_path_cache_at(
                     git_branch: None,
                     github_url: None,
                     status: outcome.status,
+                    turn_termination,
                     last_message: text,
                     last_message_role: role,
                     last_message_subagent_report: false,
@@ -1744,6 +1758,7 @@ mod integration_tests {
             form: ProcessForm::App,
             jump_supported: true,
             unread: false,
+            turn_termination: crate::session::TurnTermination::Unknown,
             unread_turned_green_at_ms: None,
             dsh_instance_id: None,
             dsh_subagent: None,
@@ -1786,6 +1801,82 @@ mod integration_tests {
             "追加 error 帧后应重扫"
         );
     }
+
+    // ===== R03-2（2026-11-27）：回合结束证据 =====
+    //
+    // dsh 的 `turn/end.reason.kind` 是宿主写下的事实，直接映射：
+    // `completed|max-tokens → Completed`、`aborted → Aborted`、
+    // `error|interrupted → Failed`；无 turn/end → `Unknown`。
+
+    /// `aborted` vs `completed`：同为出卡会话，证据必须分开。
+    #[test]
+    fn turn_termination_dsh_aborted_vs_completed() {
+        use crate::session::TurnTermination;
+
+        let run_case = |tag: &str, events: &str| {
+            let home = make_home(events);
+            let host = fake_host();
+            let cards = scan_sessions(home.path(), &host, &test_scan(), None);
+            assert_eq!(cards.len(), 1, "{tag}：应出卡");
+            (cards[0].status.clone(), cards[0].turn_termination)
+        };
+
+        let (completed_status, completed) = run_case(
+            "completed",
+            "{\"type\":\"turn/start\",\"seq\":4,\"data\":{}}\n\
+             {\"type\":\"turn/end\",\"seq\":6,\"data\":{\"reason\":{\"kind\":\"completed\"}}}\n",
+        );
+        assert_eq!(
+            completed_status,
+            SessionStatus::Finished,
+            "前提：completed 收尾仍判 Finished（颜色语义不改）"
+        );
+        assert_eq!(
+            completed,
+            TurnTermination::Completed,
+            "end_kind=completed 是宿主报告的回合完成"
+        );
+
+        let (aborted_status, aborted) = run_case(
+            "aborted",
+            "{\"type\":\"turn/start\",\"seq\":4,\"data\":{}}\n\
+             {\"type\":\"turn/end\",\"seq\":6,\"data\":{\"reason\":{\"kind\":\"aborted\"}}}\n",
+        );
+        assert_eq!(
+            aborted_status,
+            SessionStatus::Idle,
+            "前提：aborted 仍判 Idle（用户取消不点红，颜色语义不改）"
+        );
+        assert_eq!(
+            aborted,
+            TurnTermination::Aborted,
+            "end_kind=aborted 不得冒充 Completed"
+        );
+
+        let (_, failed) = run_case(
+            "error",
+            "{\"type\":\"turn/start\",\"seq\":4,\"data\":{}}\n\
+             {\"type\":\"turn/end\",\"seq\":6,\"data\":{\"reason\":{\"kind\":\"error\"}}}\n",
+        );
+        assert_eq!(
+            failed,
+            TurnTermination::Failed,
+            "end_kind=error 是宿主报告的回合失败"
+        );
+
+        // 无 turn/end（仅 turn/start 且 lock=Unknown 静默未超阈 → Processing）：
+        // 无结束事实 → Unknown
+        let (_, no_end) = run_case(
+            "no-end",
+            "{\"type\":\"turn/start\",\"seq\":4,\"data\":{}}\n",
+        );
+        assert_eq!(
+            no_end,
+            TurnTermination::Unknown,
+            "无 turn/end → 无结束证据（Unknown）"
+        );
+    }
+
     /// P1-3：`roots` 为空且**多个**宿主进程在场时，不得用 `processes.first()`
     /// 给默认 home 贴任何 PID。
     ///

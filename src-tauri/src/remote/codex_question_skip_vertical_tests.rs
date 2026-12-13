@@ -80,6 +80,8 @@ use super::CodexControlHub;
 const DEVICE: &str = "device-m6";
 const THREAD: &str = "0f1e2d3c-1111-4222-8333-444455556666";
 const COOKIE: &str = "mam_device=device-m6";
+/// C04/C-1：`GET /codex/thread` 的身份门需要可核对的宿主 id（与 `host_source` 一致）。
+const TEST_HOST_ID: &str = "m6-test-host";
 /// macOS 已验证 build：`permissions=true`（热重启在途占位用例的 respond 需要）；同时
 /// 命中 `build_is_known` 门（来源围栏的 build 门）。
 const MACOS_BUILD: &str = "26.1013.31256";
@@ -399,7 +401,13 @@ impl ScriptedPeer {
         let mut decoder = FrameDecoder::new();
         let mut buf = vec![0u8; 16 * 1024];
         loop {
-            let n = self.io.read(&mut buf).await.expect("peer read");
+            // 诊断加固：脚本化对端若无帧可读，`read` 会永久挂起——用例会一直占着
+            // 测试线程而不产出任何失败信号（实测两个 b2_hot_restart 用例因此挂死）。
+            // 加超时后，协议顺序不匹配会变成**明确失败**而不是静默挂起。
+            let n = tokio::time::timeout(Duration::from_secs(10), self.io.read(&mut buf))
+                .await
+                .expect("ScriptedPeer::recv 超时：对端未在 10s 内发来脚本期望的帧")
+                .expect("peer read");
             assert!(n > 0, "peer EOF");
             let mut frames = decoder.push(&buf[..n]).expect("decode");
             if frames.is_empty() {
@@ -501,6 +509,7 @@ fn codex_session(id: &str) -> Session {
         form: ProcessForm::App,
         jump_supported: false,
         unread: false,
+        turn_termination: crate::session::TurnTermination::Unknown,
         unread_turned_green_at_ms: None,
         dsh_instance_id: None,
         dsh_subagent: None,
@@ -540,7 +549,9 @@ fn remote_state_with_holder(
         capability_table: crate::inject::capability::new_table(),
         session_source: Box::new(move || read(&sessions_for_source)),
         board_snapshot_source: None,
-        fresh_session_source: Box::new(move || read(&sessions_for_fresh)),
+        fresh_session_snapshot: Box::new(move |_| {
+            crate::adapter::scan_bus::FreshSnapshot::from(read(&sessions_for_fresh))
+        }),
         pairing_counter: Box::new(Vec::new),
         board_hidden_ids: Box::new(Vec::new),
         board_hidden_hide: Arc::new(|_| 0usize),
@@ -548,7 +559,11 @@ fn remote_state_with_holder(
         unread_mark_read: Arc::new(|_, _, _| ()),
         session_close: Arc::new(|_| Ok(())),
         store: DeviceStore::Owned(conn.clone()),
-        host_source: Box::new(|| json!({ "host": { "name": "t" } })),
+        // C04/C-1 起 `GET /codex/thread` 前置 `thread_identity_gate`：必须能核对宿主
+        // 身份（`expected_host_id` ↔ `host.hostId`）与工具身份（`agent_type`）。
+        // 夹具提供稳定的 hostId，用例请求侧带上匹配的 expected_host_id + agent_type。
+        host_source: Box::new(|| json!({ "host": { "name": "t", "hostId": TEST_HOST_ID } })),
+        confirm_source: Box::new(|_, _, _| Err("test stub: no confirm source".to_string())),
         message_source: Box::new(|_, _, _| Err("test stub: no content".to_string())),
         path_source: Box::new(|_, _, _| (Vec::new(), false)),
         watcher_tx: tokio::sync::broadcast::channel(64).0,
@@ -568,7 +583,7 @@ fn remote_state_with_holder(
         resume_spawner: Arc::new(|_: &crate::inject::resume::SpawnSpec| Ok(())),
         create_hub: Arc::new(CreateTaskHub::stub()),
         archive_source: Box::new(Vec::new),
-        archive_delete: Arc::new(|_: Option<&str>| 0usize),
+        archive_delete: Arc::new(|_: Option<&crate::database::ArchiveDeleteTarget>| 0usize),
         confirm_probe: Arc::new(|_, _, _| true),
         dialog_probe: Arc::new(|_, _| None),
         screen_probe: Arc::new(|_, _| None),
@@ -1432,7 +1447,9 @@ async fn b2_hot_restart_preserves_inflight_adapter_claims() {
     );
 
     // ④ 热重启的 live 段（= start() 前三步）：shutdown → 新 generation → resume。
-    f.hub.stop();
+    // 这里只重启 live 层。hub.stop() 会异步释放 following，使新世代的
+    // source 票在签发与提交之间失效，干扰本用例对 Adapter 占位的独立核验。
+    f.live.shutdown();
     f.live
         .start_new_generation()
         .expect("hot restart opens a new live generation");
@@ -1500,7 +1517,9 @@ async fn b2_hot_restart_without_inflight_installs_known_empty_adapter_layer() {
     // 走与兄弟用例相同的重启路径（start() 的 live 三步 + 真初装载）。
     set_healthy_facts(&f.live);
     let _ = publish_source(&f.live);
-    f.hub.stop();
+    // 这里只重启 live 层。hub.stop() 会异步释放 following，使新世代的
+    // source 票在签发与提交之间失效，干扰本用例对 Adapter 占位的独立核验。
+    f.live.shutdown();
     f.live
         .start_new_generation()
         .expect("hot restart opens a new live generation");
@@ -1527,7 +1546,11 @@ async fn drive_ensure_permissions(
     let task = tokio::spawn(async move {
         app.oneshot(req(
             "GET",
-            &format!("/m/api/v1/codex/thread?session_id={THREAD}"),
+            // C04/C-1：身份门（宿主 + 工具）在解析 thread 之前核对，缺任一项直接 409/400，
+            // 连接不会建立——对端的 initialize 也就永不出现（曾因此把两个 b2 用例挂死）。
+            &format!(
+                "/m/api/v1/codex/thread?session_id={THREAD}&agent_type=codex&expected_host_id={TEST_HOST_ID}"
+            ),
             Some(COOKIE),
             None,
         ))
@@ -3049,11 +3072,12 @@ async fn br2c_claimed_with_reason_unknown_survives_pause_clear() {
         .hub
         .router
         .store()
-        .clear_queue_pause(&key())
+        .clear_queue_pause(&key(), None)
         .expect("clear_queue_pause");
-    assert!(
-        !cleared,
-        "前提：无暂停行时 clear 返回 false（清屏动作本身不动 running）"
+    assert_eq!(
+        cleared,
+        crate::services::codex_control::QueuePauseClear::NotPaused,
+        "前提：无暂停行时 clear 返回 NotPaused（清屏动作本身不动 running）"
     );
     assert!(
         !guard_is_clear(&f.live, &f.hub.router, &source.frozen, DEVICE).await,

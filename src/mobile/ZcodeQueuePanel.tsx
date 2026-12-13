@@ -311,7 +311,7 @@ export default function ZcodeQueuePanel({
                 {/* 视觉一行：序号 → 前 20 个字素预览 → 引导 → 修改 → 撤回。 */}
                 <div
                   data-testid={`zcode-queue-row-${item.inputId}`}
-                  className="flex min-w-0 items-center gap-1"
+                  className="composer-queue-row flex min-w-0 items-center gap-1"
                 >
                   <button
                     type="button"

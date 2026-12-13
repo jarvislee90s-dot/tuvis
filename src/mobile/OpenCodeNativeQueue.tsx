@@ -39,8 +39,7 @@ interface Props {
    *  只动兔维斯尚未派发的本地项，零原生写）；既有动作的只读核对保持开放。 */
   readFailed?: boolean;
   onBindingRefusal?: (code: string) => void;
-  /** 暂停状态汇报（2026-11-22 用户口径）：暂停不再有独立说明框/按钮，只在发送键上
-   *  体现（简短文案 + 图标态）。本组件是 outbox 快照的唯一读取方，因此把权威
+  /** 暂停说明和暂存按钮由输入区统一展示。本组件是 outbox 快照的唯一读取方，因此把权威
    *  `paused` 值上报给面板；未暂停/读不到时恒报 false（不猜）。 */
   onPausedChange?: (paused: boolean) => void;
   /** 「重新编辑」：面板执行防覆盖确认/回填/聚焦（本组件不直接改父状态）。
@@ -225,7 +224,7 @@ function removeControlAnchor(sessionId: string, id: string, windowIdentity?: str
 }
 
 /** 所有者分列。未知动作只核对。本地暂停态经 `onPausedChange` 上报给面板
- *  （2026-11-22 用户口径：暂停只在发送键上体现，队列区不再有说明框/恢复按钮）。 */
+ *  （暂停由输入区呈现，队列区不重复提示）。 */
 // 仅控制按钮可见性，不关闭原生 steer / prioritize 接口。
 export const SHOW_OPENCODE_STEER_CONTROLS = false;
 
@@ -495,7 +494,7 @@ export default function OpenCodeNativeQueue({
   );
   // `loadError` 只在**本组件自己**能给出解释时才值得建框：`readFailed` 表示会话级读取
   // 失败已由面板统一解释，此时再建一个空外框只会多出一块没有内容的区域（复审 I-2）。
-  // 暂停本身不再要求建框（它已在发送键上体现）：已暂停但无任何条目/未决/错误时整块不渲染。
+  // 暂停本身不再要求建框（它已在输入区体现）：已暂停但无任何条目/未决/错误时整块不渲染。
   const needsAttention =
     localAttention.length > 0 ||
     nativeAttention.length > 0 ||
@@ -551,7 +550,7 @@ export default function OpenCodeNativeQueue({
           </button>
         </p>
       )}
-      {/* 暂停不再有独立说明框/恢复按钮（2026-11-22 用户口径）：它只在发送键上体现；
+      {/* 暂停状态在输入区显示；
           暂停期间需要用户处理的本地待发项仍按下方列表呈现（可撤回）。 */}
       {/* 连接原因由会话级提示统一解释；队列仅显示本地控制的结果。 */}
       {showError && <p role="status">{noticeKey ? i18n.t(noticeKey) : t("readFailed")}</p>}
@@ -593,12 +592,12 @@ export default function OpenCodeNativeQueue({
           <div
             key={item.actionId}
             data-testid={`outbox-local-${item.actionId}`}
-            className="rounded bg-[var(--cb)] p-2"
+            className="composer-queue-row rounded bg-[var(--cb)] p-2"
           >
-            <div className="flex flex-nowrap items-center gap-1.5 text-xs">
+            <div className="flex flex-wrap items-center gap-1.5 text-xs">
               <span
                 data-testid={`outbox-position-${item.actionId}`}
-                className="shrink-0 text-amber-700 dark:text-amber-300"
+                className="shrink-0 text-[var(--status-warn)]"
               >
                 {t("position", { n: index + 1 })}
               </span>
@@ -720,7 +719,7 @@ export default function OpenCodeNativeQueue({
               )}
             </div>
             {item.reasonCode && item.state === "queued" && (
-              <p className="mt-0.5 text-amber-700 dark:text-amber-300">
+              <p className="mt-0.5 text-[var(--status-warn)]">
                 {t(
                   item.reasonCode === "OC_BINDING_STALE"
                     ? "needsRebind"
@@ -739,7 +738,7 @@ export default function OpenCodeNativeQueue({
         <div
           key={item.actionId}
           data-testid={`outbox-native-${item.actionId}`}
-          className="rounded bg-[var(--cb)] p-2"
+          className="composer-queue-row rounded bg-[var(--cb)] p-2"
         >
           <p className="break-words">{item.textSummary}</p>
           <p className="text-[var(--mut)]">{t(`states.${item.state}`)}</p>

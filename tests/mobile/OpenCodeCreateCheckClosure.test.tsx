@@ -43,6 +43,12 @@ let fetchMock: ReturnType<typeof vi.fn>;
 function installFetch() {
   fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
     const url = String(input);
+    if (url === "/m/api/v1/host")
+      return Response.json({
+        host: { hostId: "test-host", name: "test", platform: "windows", version: "1" },
+        enabledTools: ["opencode"],
+        installedTools: ["opencode"],
+      });
     if (url === "/m/api/v1/opencode/policy") {
       return (
         routes.openCodePolicy?.() ??
@@ -83,7 +89,7 @@ async function advance(ms: number) {
 
 function createPosts() {
   return fetchMock.mock.calls.filter(
-    ([url, init]) => init?.method === "POST" && String(url) === "/m/api/v1/session-create"
+    ([url, init]) => init?.method === "POST" && String(url) === "/m/api/v1/session-create/guarded"
   );
 }
 
@@ -101,6 +107,7 @@ function pendingMap(): Record<string, string> {
 async function submitLostReceipt(firstMessage?: string) {
   render(
     <CreateSessionSheet
+      hostId="test-host"
       enabledTools={new Set(["opencode"])}
       installedTools={new Set(["opencode"])}
       boardSessions={[]}
@@ -119,6 +126,7 @@ async function submitLostReceipt(firstMessage?: string) {
     });
   }
   fireEvent.click(screen.getByTestId("create-submit"));
+  fireEvent.click(screen.getByTestId("create-confirm"));
   await advance(0);
 }
 
@@ -221,6 +229,7 @@ describe("Windows OpenCode 新建核对结案", () => {
       spawnedPid: null,
     };
     fireEvent.click(screen.getByTestId("create-submit"));
+    fireEvent.click(screen.getByTestId("create-confirm"));
     await advance(0);
 
     expect(createPosts()).toHaveLength(2);
@@ -262,6 +271,7 @@ describe("Windows OpenCode 新建核对结案", () => {
       spawnedPid: null,
     };
     fireEvent.click(screen.getByTestId("create-submit"));
+    fireEvent.click(screen.getByTestId("create-confirm"));
     await advance(0);
 
     expect(createPosts()).toHaveLength(2);
@@ -398,6 +408,7 @@ describe("Windows OpenCode 新建核对结案", () => {
       spawnedPid: null,
     };
     fireEvent.click(screen.getByTestId("create-submit"));
+    fireEvent.click(screen.getByTestId("create-confirm"));
     await advance(0);
 
     expect(createPosts()).toHaveLength(2);
@@ -424,6 +435,7 @@ describe("Windows OpenCode 新建核对结案", () => {
     installFetch();
     render(
       <CreateSessionSheet
+        hostId="test-host"
         enabledTools={new Set(["claude", "codex", "kimi", "opencode"])}
         installedTools={new Set(["claude", "codex", "kimi", "opencode"])}
         boardSessions={[]}
@@ -443,18 +455,20 @@ describe("Windows OpenCode 新建核对结案", () => {
     expect(screen.getByTestId("create-tool-claude")).toBeEnabled();
 
     fireEvent.click(screen.getByTestId("create-submit"));
+    fireEvent.click(screen.getByTestId("create-confirm"));
     await advance(0);
     expect(createPosts()).toHaveLength(1);
     expect(createBody(0).projectPath).toBe(DIRECTORY);
 
-    // POST 真正在途：目标选择被锁（目录、候选、工具），用户不可能把请求目标
-    // 改到别的目录/工具后让回执作废。
-    expect(screen.getByTestId("create-manual-input")).toBeDisabled();
-    expect(screen.getByTestId("create-project-1")).toBeDisabled();
-    expect(screen.getByTestId("create-tool-claude")).toBeDisabled();
-    fireEvent.click(screen.getByTestId("create-project-1"));
-    fireEvent.click(screen.getByTestId("create-tool-claude"));
-    expect((screen.getByTestId("create-manual-input") as HTMLInputElement).value).toBe(DIRECTORY);
+    // 核对页冻结目标，提交期间编辑入口禁用，工具和目录控件均不可达。
+    expect(screen.getByTestId("create-review-back")).toBeDisabled();
+    expect(screen.getByTestId("create-confirm")).toBeDisabled();
+    expect(screen.queryByTestId("create-manual-input")).toBeNull();
+    expect(screen.queryByTestId("create-project-1")).toBeNull();
+    expect(screen.queryByTestId("create-tool-claude")).toBeNull();
+    fireEvent.click(screen.getByTestId("create-review-back"));
+    fireEvent.click(screen.getByTestId("create-confirm"));
+    expect(screen.getByTestId("create-review-path")).toHaveTextContent(DIRECTORY);
     expect(createPosts()).toHaveLength(1);
 
     // 回执落地：进入进度视图——taskId 未被在途期的目标操作作废。
@@ -484,6 +498,7 @@ describe("Windows OpenCode 新建核对结案", () => {
 
     // 同目录再次提交：不得 POST，只能进入只读核对。
     fireEvent.click(screen.getByTestId("create-submit"));
+    expect(screen.queryByTestId("create-confirm")).toBeNull();
     await advance(0);
     expect(createPosts()).toHaveLength(1);
     expect(screen.getByTestId("create-verify")).toBeInTheDocument();

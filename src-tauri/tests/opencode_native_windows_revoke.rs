@@ -405,6 +405,8 @@ impl Fixture {
         let hub = NativeHub::with_sources(store.clone(), discovery, process_fact, None, None);
 
         let state = Arc::new(RemoteState {
+            confirm_source: Box::new(|_, _, _| Err("测试未配置严格确认源".into())),
+
             dsh_control: multi_agents_manager_lib::services::dsh_control::disabled_arc(),
             dsh_auto_adapt_source: Arc::new(|| true),
             dsh_console_mount: None,
@@ -415,10 +417,23 @@ impl Fixture {
             capability_table: multi_agents_manager_lib::inject::capability::new_table(),
             session_source: Box::new(move || ordinary_response.clone()),
             board_snapshot_source: None,
-            fresh_session_source: Box::new(move || {
-                fresh_hold.enter();
-                fresh_response.clone()
-            }),
+            fresh_session_snapshot: {
+                let source = move || {
+                    fresh_hold.enter();
+                    fresh_response.clone()
+                };
+                Box::new(
+                    move |_| multi_agents_manager_lib::adapter::scan_bus::FreshSnapshot {
+                        data: source(),
+                        window_creations: Default::default(),
+                        version: 1,
+                        epoch: 1,
+                        degraded: false,
+                        scanned_at: std::time::Instant::now(),
+                        relay_observations: Vec::new(),
+                    },
+                )
+            },
             pairing_counter: Box::new(Vec::new),
             board_hidden_ids: Box::new(Vec::new),
             board_hidden_hide: Arc::new(|_| 0usize),
@@ -449,7 +464,7 @@ impl Fixture {
             }),
             create_hub: Arc::new(CreateTaskHub::stub()),
             archive_source: Box::new(Vec::new),
-            archive_delete: Arc::new(|_: Option<&str>| 0usize),
+            archive_delete: Arc::new(|_| 0usize),
             confirm_probe: Arc::new(|_, _, _| true),
             dialog_probe: Arc::new(|_, _| None),
             screen_probe: Arc::new(|_, _| None),
@@ -489,6 +504,8 @@ fn persist_fixture_device(store: &DeviceStore, id: &str, name: &str) {
 
 fn session_with_pid(id: &str, dir: &Path, pid: u32) -> Session {
     Session {
+        turn_termination: multi_agents_manager_lib::session::TurnTermination::Unknown,
+
         dsh_instance_id: None,
         dsh_subagent: None,
         id: id.to_string(),

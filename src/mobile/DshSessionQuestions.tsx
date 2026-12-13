@@ -9,6 +9,7 @@ import {
   fetchDshLiveQuestions,
   fetchDshQuestions,
   type DshLiveQuestion,
+  type DshLiveApproval,
   type DshQuestionAnswerItem,
   type DshQuestionSnapshot,
 } from "./api";
@@ -22,6 +23,12 @@ export function useDshSessionQuestions(
 ) {
   const { t } = useAppTranslation();
   const transcriptWaiting = transcriptQuestionSeq !== null;
+  const [approvalSnapshot, setApprovalSnapshot] = useState<{
+    instanceId: string;
+    sessionId: string;
+    generation: number;
+    items: DshLiveApproval[];
+  } | null>(null);
   const [liveReady, setLiveReady] = useState(false);
   const [livePending, setLivePending] = useState<DshLiveQuestion[]>([]);
   const [continued, setContinued] = useState<DshQuestionSnapshot | null>(null);
@@ -46,8 +53,16 @@ export function useDshSessionQuestions(
     const controller = new AbortController();
     const { signal } = controller;
     void fetchDshLiveQuestions(instanceId, sessionId, signal)
-      .then(({ live, pending, generation }) => {
+      .then(({ live, pending, generation, approvals }) => {
         if (signal.aborted) return;
+        setApprovalSnapshot(
+          live &&
+            typeof generation === "number" &&
+            Number.isSafeInteger(generation) &&
+            approvals?.length
+            ? { instanceId, sessionId, generation, items: approvals }
+            : null
+        );
         // ready 帧早于未决事件重放。跨代空表且当前转写仍待答时，保留旧卡并禁用提交。
         const replayPending =
           live &&
@@ -68,7 +83,10 @@ export function useDshSessionQuestions(
         }
       })
       .catch(() => {
-        if (!signal.aborted) setLiveReady(false);
+        if (!signal.aborted) {
+          setLiveReady(false);
+          setApprovalSnapshot(null);
+        }
       });
     void fetchDshQuestions(instanceId, sessionId, signal)
       .then((snapshot) => {
@@ -217,5 +235,12 @@ export function useDshSessionQuestions(
       </>
     );
   }
-  return { renderQuestions, groupKey: group ? draftKey : null };
+  return {
+    approvals:
+      approvalSnapshot?.instanceId === instanceId && approvalSnapshot?.sessionId === sessionId
+        ? approvalSnapshot
+        : null,
+    renderQuestions,
+    groupKey: group ? draftKey : null,
+  };
 }

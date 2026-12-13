@@ -93,7 +93,7 @@ impl Fixture {
         fs::write(restricted.join("note.txt"), RESTRICTED).unwrap();
         fs::write(project.join("native.png"), IMAGE_DECOY).unwrap();
         let oversized = fs::File::create(project.join("oversized.txt")).unwrap();
-        oversized.set_len(500 * 1024 + 1).unwrap();
+        oversized.set_len(20 * 1024 * 1024 + 1).unwrap();
         drop(oversized);
 
         let home = root.join("dsh-home");
@@ -165,6 +165,8 @@ impl Fixture {
         };
         let archive_store = store.clone();
         let state = Arc::new(RemoteState {
+            confirm_source: Box::new(|_, _, _| Err("测试未配置严格确认源".into())),
+
             opencode_native: std::sync::Arc::new(
                 multi_agents_manager_lib::services::opencode_native::NativeHub::new(
                     multi_agents_manager_lib::remote::pairing::DeviceStore::memory(),
@@ -172,7 +174,19 @@ impl Fixture {
             ),
             session_source: Box::new(snapshot.clone()),
             board_snapshot_source: None,
-            fresh_session_source: Box::new(snapshot),
+            fresh_session_snapshot: {
+                Box::new(
+                    move |_| multi_agents_manager_lib::adapter::scan_bus::FreshSnapshot {
+                        data: snapshot(),
+                        window_creations: Default::default(),
+                        version: 1,
+                        epoch: 1,
+                        degraded: false,
+                        scanned_at: std::time::Instant::now(),
+                        relay_observations: Vec::new(),
+                    },
+                )
+            },
             pairing_counter: Box::new(Vec::new),
             board_hidden_ids: Box::new(Vec::new),
             board_hidden_hide: Arc::new(|_| 0),
@@ -180,7 +194,7 @@ impl Fixture {
             unread_mark_read: Arc::new(|_, _, _| ()),
             session_close: Arc::new(|_| panic!("read-only fixture")),
             store: store.clone(),
-            host_source: Box::new(|| Value::Null),
+            host_source: Box::new(|| serde_json::json!({"host":{"hostId":"fixture-host"}})),
             message_source: Box::new(|_, _, _| Err("use the registered DSH transcript".into())),
             path_source: Box::new(|_, _, _| (Vec::new(), false)),
             watcher_tx: tokio::sync::broadcast::channel(4).0,
@@ -271,7 +285,7 @@ impl Fixture {
 
     async fn reference(&self, sid: &str, name: &str) -> String {
         let response = self.get(
-            &format!("/m/api/v1/session-messages?agent_type=dsh&session_id={sid}&instanceId={}&history=1", self.instance),
+            &format!("/m/api/v1/session-messages?expected_host_id=fixture-host&agent_type=dsh&session_id={sid}&instanceId={}&history=1", self.instance),
             Some(COOKIE),
         ).await;
         assert_eq!(
@@ -296,7 +310,7 @@ impl Fixture {
     async fn preview(&self, path: &str) -> Reply {
         self.get(
             &format!(
-                "/m/api/v1/file?session_id={SESSION}&instanceId={}&path={path}",
+                "/m/api/v1/file?expected_host_id=fixture-host&agent_type=dsh&session_id={SESSION}&instanceId={}&path={path}",
                 self.instance
             ),
             Some(COOKIE),
@@ -350,6 +364,8 @@ fn media_uri(instance: &str, sid: &str, reference: &str) -> String {
 
 fn session(sid: &str, instance: &str, project: &Path) -> Session {
     Session {
+        turn_termination: multi_agents_manager_lib::session::TurnTermination::Unknown,
+
         id: sid.into(),
         agent_type: AgentType::Dsh,
         project_name: "media project".into(),

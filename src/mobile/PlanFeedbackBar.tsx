@@ -14,19 +14,24 @@
 import { useCallback, useState } from "react";
 import { formatInvokeError } from "@/lib/invokeError";
 import i18n from "@/i18n";
-import { ApiError, sessionPlanFeedback } from "./api";
+import { ApiError, currentConfirmedHostId, sessionPlanFeedback } from "./api";
+import { currentPairingEpoch, isPairingEpochCurrent } from "./pairing-epoch";
 
 const MAX_FEEDBACK_CHARS = 2000;
 const SENT_DISMISS_MS = 1600;
 
 export default function PlanFeedbackBar({
   sessionId,
+  expectedHostId,
   onDismiss,
 }: {
   sessionId: string;
+  expectedHostId?: string;
   /** 发送成功（自隐倒计时）或用户点收起 → 通知父级卸载本条 */
   onDismiss?: () => void;
 }) {
+  const [mountedHost] = useState(currentConfirmedHostId);
+  const hostId = expectedHostId ?? mountedHost;
   const [text, setText] = useState("");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -39,7 +44,9 @@ export default function PlanFeedbackBar({
     if (e instanceof ApiError) {
       const code = typeof e.data?.error === "string" ? e.data.error : null;
       // 错误码 → 文案走 i18n 键（M5 双语；其余 message 经 formatInvokeError 既有体系）
-      if (code === "not_waiting") setError(i18n.t("mobile.plan.notWaiting"));
+      if (code === "terminal_input_required")
+        setError(i18n.t("mobile.question.terminalInputRequired"));
+      else if (code === "not_waiting") setError(i18n.t("mobile.plan.notWaiting"));
       else if (code === "no_session") setError(i18n.t("mobile.plan.sessionEnded"));
       else setError(formatInvokeError(e.message, i18n.t));
     } else {
@@ -52,8 +59,14 @@ export default function PlanFeedbackBar({
       if (busy) return;
       setBusy(true);
       setError(null);
+      const pairingEpochAtStart = currentPairingEpoch();
       try {
-        const res = await sessionPlanFeedback(sessionId, action, opts);
+        if (!isPairingEpochCurrent(pairingEpochAtStart)) return;
+        const res = await sessionPlanFeedback(sessionId, action, opts, {
+          expectedHostId: hostId,
+          agentType: "claude",
+        });
+        if (!isPairingEpochCurrent(pairingEpochAtStart)) return;
         if (res.status === "failed") {
           setError(formatInvokeError(res.error, i18n.t));
           return;
@@ -77,7 +90,7 @@ export default function PlanFeedbackBar({
         setBusy(false);
       }
     },
-    [busy, sessionId, onDismiss, fail]
+    [busy, sessionId, hostId, onDismiss, fail]
   );
 
   const canSend = !busy && !sentDone && (text.trim() !== "" || staged);

@@ -55,6 +55,7 @@ fn one_dsh_session() -> app::session::SessionsResponse {
     use app::session::{Session, SessionStatus};
     app::session::SessionsResponse {
         sessions: vec![Session {
+            turn_termination: multi_agents_manager_lib::session::TurnTermination::Unknown,
             id: "sess-1".into(),
             agent_type: app::session::AgentType::Dsh,
             project_name: "h09".into(),
@@ -113,6 +114,8 @@ fn memory_state_with_mount(
 ) -> Arc<RemoteState> {
     let store = DeviceStore::memory();
     Arc::new(RemoteState {
+        confirm_source: Box::new(|_, _, _| Err("测试未配置严格确认源".into())),
+
         opencode_native: std::sync::Arc::new(
             multi_agents_manager_lib::services::opencode_native::NativeHub::new(
                 multi_agents_manager_lib::remote::pairing::DeviceStore::memory(),
@@ -120,7 +123,19 @@ fn memory_state_with_mount(
         ),
         session_source: Box::new(source),
         board_snapshot_source: None,
-        fresh_session_source: Box::new(source),
+        fresh_session_snapshot: {
+            Box::new(
+                move |_| multi_agents_manager_lib::adapter::scan_bus::FreshSnapshot {
+                    data: source(),
+                    window_creations: Default::default(),
+                    version: 1,
+                    epoch: 1,
+                    degraded: false,
+                    scanned_at: std::time::Instant::now(),
+                    relay_observations: Vec::new(),
+                },
+            )
+        },
         pairing_counter: Box::new(Vec::new),
         board_hidden_ids: Box::new(Vec::new),
         board_hidden_hide: Arc::new(|_| panic!("不允许隐藏会话")),

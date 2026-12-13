@@ -1,3 +1,4 @@
+import { rememberConfirmedHostId, resetConfirmedHostIdForTests } from "@/mobile/api";
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import OpenCodeNativePanel from "@/mobile/OpenCodeNativePanel";
@@ -35,6 +36,7 @@ class FakeXHR {
 }
 
 beforeEach(() => {
+  rememberConfirmedHostId("fixture-host");
   sessionStorage.clear();
   resetActionAnchorMemoryForTests();
   MockEventSource.reset();
@@ -90,6 +92,7 @@ beforeEach(() => {
 
 afterEach(() => {
   cleanup();
+  resetConfirmedHostIdForTests();
   vi.restoreAllMocks();
   sessionStorage.clear();
   resetActionAnchorMemoryForTests();
@@ -97,6 +100,7 @@ afterEach(() => {
 });
 
 async function addFile(name: string) {
+  await waitFor(() => expect(screen.getByTestId("native-file-input")).toBeEnabled());
   const index = FakeXHR.requests.length;
   fireEvent.change(screen.getByTestId("native-file-input"), {
     target: { files: [new File(["x"], name)] },

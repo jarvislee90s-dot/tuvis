@@ -377,6 +377,34 @@ impl ActionStore {
         })
     }
 
+    /// **C07 只读原 ID 核对**：按完整原身份精确查询直发账本。
+    ///
+    /// 纯读（零写行、零审计、零派发）：只有 device/session/generation/kind 全部
+    /// 与登记一致才返回回执；任一不一致都视为「本作用域未登记」（`None`），
+    /// 不披露别的设备/会话的同 ID 行。`reserved` 由 `receipt()` 映射为保守
+    /// `unknown`（本行已预留但尚无终态）。
+    pub fn original_receipt_for(
+        &self,
+        action_id: &str,
+        device_id: &str,
+        session_id: &str,
+        generation: u64,
+        kind: &str,
+    ) -> ZResult<Option<ActionReceipt>> {
+        if action_id.trim().is_empty() || session_id.trim().is_empty() || kind.is_empty() {
+            return Err(ZcodeError::of(codes::INVALID_ACTION));
+        }
+        self.store.with(|conn| {
+            Ok(get_row(conn, action_id).map_err(db_err)?.and_then(|row| {
+                (row.device_id == device_id
+                    && row.session_id == session_id
+                    && row.generation == generation
+                    && row.kind == kind)
+                    .then(|| row.receipt())
+            }))
+        })
+    }
+
     /// 只读幂等命中（**不写行、不写审计**）：在授权/映射等本地校验之前调用。
     ///
     /// 语义与 [`Self::reserve_with_kind`] 的命中分支一致：同 actionId 同身份同载荷
@@ -631,6 +659,7 @@ mod tests {
             workspace_key: "/tmp/ws".to_string(),
             generation: GEN,
             bridge_generation: None,
+            binding_lease: None,
         }
     }
 

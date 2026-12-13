@@ -143,7 +143,7 @@ use std::time::{Duration, Instant, SystemTime};
 
 use multi_agents_manager_lib::inject::confirm::{stamp_hit_in_page, stamp_of};
 use multi_agents_manager_lib::inject::create::{
-    find_tui_pid, run_pipeline, CreateDeps, CreateStatus, Params, KEY_GAP_MS,
+    find_tui_pid_attributed, run_pipeline, CreateDeps, CreateStatus, Params, KEY_GAP_MS,
     MATERIALIZE_MAX_ROUNDS, SCREEN_POLL_STEP_MS,
 };
 use multi_agents_manager_lib::inject::create_discover::{create_store_root, discover_new_session};
@@ -152,8 +152,13 @@ use multi_agents_manager_lib::inject::e2e_support::read_screen_lines;
 use multi_agents_manager_lib::inject::engine::{Injector, RealInjector};
 use multi_agents_manager_lib::inject::families::family_for;
 use multi_agents_manager_lib::inject::normalize::compose_injection;
-use multi_agents_manager_lib::inject::resume::{build_create_spawn_spec, spawn_terminal};
+use multi_agents_manager_lib::inject::resume::{
+    build_create_spawn_spec_with_marker, spawn_terminal,
+};
 use multi_agents_manager_lib::remote::content::{read_session_messages, MessagesPage};
+use multi_agents_manager_lib::remote::pairing::{persist_device, DeviceStore, NewDevice};
+use multi_agents_manager_lib::remote::pin::PinRateLimiter;
+use multi_agents_manager_lib::remote::server::{router, CreateTaskHub, RemoteState, SseRegistry};
 
 /// 确认轮询取数上限：与生产 `confirm::PROBE_MESSAGE_LIMIT`(20) 同口径
 /// （该常量为 pub(crate)，集成测试侧以字面量对齐，注释锚定单一来源；m9r_e2e 同款）。
@@ -442,7 +447,11 @@ fn run_create_leg(ev: &Ev, tool: &'static str) -> Result<LegSummary, String> {
     let since = SystemTime::now();
 
     // c. 生产 spawner 真起窗（DISABLE_AUTOUPDATER=1 环境红线随 spec）
-    let spec = build_create_spawn_spec(wt.as_deref(), &dir_str, tool);
+    //    C-8：与生产同形——launch 唯一标记随 env 进入目标进程，锚定阶段只在
+    //    目标进程环境复核到同一标记时才认领归属（首键/首句之前）。
+    let launch_marker = format!("{:032x}", rand::random::<u128>());
+    let spec =
+        build_create_spawn_spec_with_marker(wt.as_deref(), &dir_str, tool, Some(&launch_marker));
     if let Err(e) = spawn_terminal(&spec) {
         return Err(fail_leg(
             ev,
@@ -453,9 +462,22 @@ fn run_create_leg(ev: &Ev, tool: &'static str) -> Result<LegSummary, String> {
     }
     ev.log(tool, "spawn_terminal Ok（终端已出手）");
 
-    // d. 真 pid 锚定（30s；起窗后立即调用——C5 not_before 调用方契约）
-    let pid = find_tui_pid(tool, Path::new(&dir_str), Duration::from_secs(30))
-        .map_err(|e| fail_leg(ev, tool, None, &format!("find_tui_pid 失败：{e}")))?;
+    // d. 真 pid 锚定（30s；起窗后立即调用——C5 not_before 调用方契约）+
+    //    C-8 归属复核（目标进程环境必须带本次 launch 标记）
+    let pid = find_tui_pid_attributed(
+        tool,
+        Path::new(&dir_str),
+        Duration::from_secs(30),
+        &launch_marker,
+    )
+    .map_err(|e| {
+        fail_leg(
+            ev,
+            tool,
+            None,
+            &format!("find_tui_pid_attributed 失败：{e}"),
+        )
+    })?;
     proc.pid = Some(pid);
     ev.log(tool, &format!("TUI pid={pid}"));
 
@@ -758,16 +780,27 @@ fn e2e_create_single_claude_smoke() {
 
 // ============================================================
 // Test 3 —— C9 HTTP 端到端总测试（移动端等效路径；只写不跑）
+//
+// **T07 返修（2026-12-04）**：拆成两条轨——
+// - `e2e_create_http_safe_degradation`：生产装配（`CreateTaskHub::production()`，
+//   SID 归属恒 None）的**安全降级**验收：可到「待核对」，绝不 done/不自动导航/
+//   不重投；只验当前可交付口径；
+// - `e2e_create_http_controlled_attribution_positive`：**受控归属正例**（测试在
+//   Hub 上注入 SID 归属，模拟将来可验证的归属来源），验成功链。不得把它当生产
+//   归属证据——生产自动完成仍记「未交付」。
 // ============================================================
 
 /// C9 设备花名（ASCII；配对 cookie 直指内存库设备行——与 C8 的 C8E2E 同规不同值）。
 const C9_DEVICE_NAME: &str = "C9E2E";
+/// R08 原请求身份：hostId 与 host_source 稳定值一致；requestId 贯穿创建与状态查询。
+const C9_HOST_ID: &str = "c9-e2e-host-stable";
+const C9_REQUEST_ID: &str = "c9-e2e-create-request";
 /// C9 第二条消息正文（计划权威示例 `第二条消息 [mobile C9E2E]` 的**正文半边**——
 /// 签名由服务端 compose 单点追加，发送端一律裸正文，与移动端等效）。
 const C9_SECOND_MESSAGE: &str = "第二条消息";
 /// 任务态/会话态轮询步距（计划权威：2s）。
 const C9_POLL_STEP_MS: u64 = 2_000;
-/// 任务态轮询窗（计划权威：至多 60s 至 done）。
+/// 任务态轮询窗（计划权威：至多 60s 至终态）。
 const C9_STATUS_TIMEOUT: Duration = Duration::from_secs(60);
 /// 会话回可输入态轮询窗（第二条消息**直发**前置；理由见测试内注释）。
 const C9_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
@@ -854,30 +887,26 @@ fn c9_input_ready(card: &serde_json::Value) -> bool {
     )
 }
 
-/// 端到端总测试（移动端等效路径）：临时目录 → POST /m/api/v1/session-create（带设备
-/// cookie）→ 轮询 /session-create/status 至 done{sessionId} → GET /sessions 含新会话卡
-/// （pairingAmbiguous=false）→ POST /session-send 第二条消息 delivered → 审计行可查
-/// （create + dialog + send×2）→ taskkill 清场。
-///
-/// 装配与 C8 内核直调链的差异：全链**只走 HTTP**（与移动端同一条路由/门禁/队列/
-/// 审计面），create 域用生产缝束（真 pid 锚定/真物化发现/真步距/真安装探测），
-/// session_source 用真扫描（`scan_bus::scan_now_blocking`，每次重扫；新会话真实上板）。
-#[tokio::test]
-#[ignore = "实机显式跑：cargo test --test create_e2e -- --ignored --nocapture --test-threads=1"]
-async fn e2e_create_http_full_chain() {
-    use multi_agents_manager_lib::remote::pairing::{persist_device, DeviceStore, NewDevice};
-    use multi_agents_manager_lib::remote::pin::PinRateLimiter;
-    use multi_agents_manager_lib::remote::server::{
-        router, CreateTaskHub, RemoteState, SseRegistry,
-    };
+/// C9 HTTP 全链共用装配（两条轨同源）：temp 基座 + 真缝 `RemoteState` + 内存库
+/// 配对设备 + 真 HTTP 服务器 + 设备 cookie 客户端。
+struct C9Harness {
+    state: std::sync::Arc<RemoteState>,
+    client: reqwest::Client,
+    port: u16,
+    dir: String,
+    proc: LegProc,
+    server: tokio::task::JoinHandle<()>,
+    status_url: reqwest::Url,
+}
 
-    let ev = Ev::new();
-    ev.log(
-        "c9-http",
-        "=== e2e_create_http_full_chain 开始（移动端等效 HTTP 全链）===",
-    );
-    let t0 = Instant::now();
-
+/// 装配 harness。`attribution_sink` 由状态回执侧的 confirm 缝写入命中的候选
+/// sid——受控归属正例用它给 Hub 的 `launch_attribution` 缝提供「已证实 sid」，
+/// 安全降级轨不消费它（生产闭包恒 None）。
+async fn c9_http_harness(
+    ev: &Ev,
+    hub: CreateTaskHub,
+    attribution_sink: std::sync::Arc<std::sync::Mutex<Option<String>>>,
+) -> C9Harness {
     // a. temp 基座（E:\tmp-c9-e2e——信任树外，C8 实机定案；validate 自检保留；
     //    TempDir 清理行为 forget 丢弃——目录保留为失败现场 + 证据）
     let target = Path::new(r"E:\tmp-c9-e2e");
@@ -895,26 +924,14 @@ async fn e2e_create_http_full_chain() {
 
     // 清场守卫：构造即生效（panic 路径 Drop 兜底）；spawnedPid 到位后补 pid 双保险
     let marker = norm_path(&dir_str);
-    let mut proc = LegProc {
+    let proc = LegProc {
         pid: None,
         marker: marker.clone(),
         killed: false,
     };
 
-    // ① RemoteState 装配（m9r_e2e::e2e_http_full_chain 模板 + create 域真缝）：
-    //    - create_hub = production（真 pid_finder 30s / 真 discoverer / 真 pacer /
-    //      真 tool_probe）；
-    //    - session_source = 真扫描（scan_bus::scan_now_blocking——每次调用都重扫，
-    //      新建会话真实上板——本用例的「上板」断言即建立在此；旧
-    //      adapter::get_all_sessions 已改为读共享快照的兼容入口，不适合本用例）；
-    //    - pairing_counter = mod.rs 生产形态（Windows 真 sysinfo 收集，测试侧最小
-    //      复制 c9_running_projects）；
-    //    - injector / resume_spawner / screen_probe / confirm_probe / dialog_probe =
-    //      生产同源（真注入 / 真起窗 / 真屏读 / 真确认 / 真对话框探针）；
-    //    - store = DeviceStore::memory（零接触真实 tuvis.db 写路径；审计/设备行全在
-    //      内存库）；
-    //    - host_source 必须给 enabledTools（session-create 工具门第二道），故非 m9r
-    //      的 Null 桩；其余缝照 m9r 最小假体（本链不触归档/看板隐藏/未读/硬杀）。
+    // ① RemoteState 装配（m9r_e2e::e2e_http_full_chain 模板 + create 域真缝）
+    let sink = attribution_sink.clone();
     let state = Arc::new(RemoteState {
         capability_table: multi_agents_manager_lib::inject::capability::new_table(),
         session_source: Box::new(|| {
@@ -923,11 +940,10 @@ async fn e2e_create_http_full_chain() {
                 .clone()
         }),
         board_snapshot_source: None,
-        // 动作路径同源（Task 4）：镜像 session_source（同一真实聚合口）
-        fresh_session_source: Box::new(|| {
-            multi_agents_manager_lib::adapter::scan_bus::scan_now_blocking()
-                .data
-                .clone()
+        fresh_session_snapshot: Box::new(|_| {
+            multi_agents_manager_lib::adapter::scan_bus::FreshSnapshot::from_snapshot(
+                &multi_agents_manager_lib::adapter::scan_bus::scan_now_blocking(),
+            )
         }),
         pairing_counter: Box::new(c9_running_projects),
         ui_config_source: Box::new(|| None),
@@ -936,15 +952,31 @@ async fn e2e_create_http_full_chain() {
         store: DeviceStore::memory(),
         injector: Arc::new(RealInjector),
         resume_spawner: Arc::new(multi_agents_manager_lib::inject::resume::spawn_terminal),
-        create_hub: Arc::new(CreateTaskHub::production()),
+        create_hub: Arc::new(hub),
         archive_source: Box::new(Vec::new),
-        archive_delete: Arc::new(|_: Option<&str>| 0usize),
-        confirm_probe: Arc::new(|tool: &str, s: &str, stamp: &str| -> bool {
-            read_session_messages(tool, s, PROBE_LIMIT)
+        archive_delete: Arc::new(
+            |_: Option<&multi_agents_manager_lib::database::ArchiveDeleteTarget>| 0usize,
+        ),
+        confirm_probe: Arc::new(move |tool: &str, s: &str, stamp: &str| -> bool {
+            let hit = read_session_messages(tool, s, PROBE_LIMIT)
                 .map(|pg| stamp_hit_in_page(&pg, stamp))
-                .unwrap_or(false)
+                .unwrap_or(false);
+            if hit {
+                if let Ok(mut slot) = sink.lock() {
+                    if slot.is_none() {
+                        *slot = Some(s.to_string());
+                    }
+                }
+            }
+            hit
         }),
-        host_source: Box::new(|| serde_json::json!({ "enabledTools": ["claude"] })),
+        host_source: Box::new(|| {
+            serde_json::json!({
+                "host": { "hostId": C9_HOST_ID, "name": "c9-e2e-host" },
+                "enabledTools": ["claude"]
+            })
+        }),
+        confirm_source: Box::new(|_, _, _| Err("测试桩：未注入严格确认源".to_string())),
         message_source: Box::new(read_session_messages),
         path_source: Box::new(|_, _, _| (Vec::new(), false)),
         watcher_tx: tokio::sync::broadcast::channel(64).0,
@@ -959,7 +991,6 @@ async fn e2e_create_http_full_chain() {
         global_pin_limiter: std::sync::Mutex::new(PinRateLimiter::global()),
         pin_source: Box::new(|| Some("1234".to_string())),
         now_source: Box::new(|| chrono::Utc::now().timestamp_millis()),
-        // 配对限速通道来源缝（#119 取代 tunnel_hosts_source；空表 = fail-closed）
         rate_bucket_channels_source: Box::new(Vec::new),
         via_hosts_source: Box::new(|| None),
         home_source: Box::new(|| None),
@@ -1029,15 +1060,236 @@ async fn e2e_create_http_full_chain() {
         .build()
         .expect("reqwest client 构建失败");
 
-    // b. POST /session-create（工具=claude，全新 temp 目录，缺省首句 = 默认探针 hi）
+    let mut status_url = reqwest::Url::parse(&format!(
+        "http://127.0.0.1:{port}/m/api/v1/session-create/status"
+    ))
+    .expect("session-create/status URL 构建失败");
+    status_url
+        .query_pairs_mut()
+        .append_pair("requestId", C9_REQUEST_ID)
+        .append_pair("expectedHostId", C9_HOST_ID)
+        .append_pair("tool", "claude")
+        .append_pair("projectPath", &dir_str);
+
+    C9Harness {
+        state,
+        client,
+        port,
+        dir: dir_str,
+        proc,
+        server,
+        status_url,
+    }
+}
+
+/// POST /session-create（工具=claude，缺省首句 = 默认探针 hi），返回 (status, body)。
+async fn c9_post_create(
+    client: &reqwest::Client,
+    port: u16,
+    dir_str: &str,
+    request_id: &str,
+) -> (reqwest::StatusCode, serde_json::Value) {
     let resp = client
         .post(format!("http://127.0.0.1:{port}/m/api/v1/session-create"))
-        .json(&serde_json::json!({ "tool": "claude", "projectPath": dir_str }))
+        .json(&serde_json::json!({
+            "tool": "claude",
+            "projectPath": dir_str,
+            "expectedHostId": C9_HOST_ID,
+            "requestId": request_id,
+        }))
         .send()
         .await
         .expect("session-create 请求失败");
     let status = resp.status();
     let payload: serde_json::Value = resp.json().await.unwrap_or(serde_json::Value::Null);
+    (status, payload)
+}
+
+/// 轮询任务态至终态（done|failed；2s 步距、至多 60s），顺带回填清场 pid。
+async fn c9_wait_terminal(
+    client: &reqwest::Client,
+    status_url: &reqwest::Url,
+    ev: &Ev,
+    proc: &mut LegProc,
+) -> serde_json::Value {
+    let deadline = Instant::now() + C9_STATUS_TIMEOUT;
+    let mut last_phase = String::new();
+    loop {
+        let resp = client
+            .get(status_url.clone())
+            .send()
+            .await
+            .expect("session-create/status 请求失败");
+        let status = resp.status();
+        let v: serde_json::Value = resp.json().await.unwrap_or(serde_json::Value::Null);
+        assert_eq!(status, 200, "status 应 200：{v}");
+        if let Some(pid) = v.get("spawnedPid").and_then(|p| p.as_u64()) {
+            if proc.pid != Some(pid as u32) {
+                proc.pid = Some(pid as u32);
+                ev.log("c9-http", &format!("spawnedPid={pid}（清场兜底已挂）"));
+            }
+        }
+        let phase = v
+            .get("phase")
+            .and_then(|p| p.as_str())
+            .unwrap_or("")
+            .to_string();
+        if phase != last_phase {
+            ev.log(
+                "c9-http",
+                &format!(
+                    "phase={phase} detail={:?} sessionId={:?} uncertain={:?}",
+                    v.get("detail"),
+                    v.get("sessionId"),
+                    v.get("uncertain")
+                ),
+            );
+            last_phase = phase.clone();
+        }
+        if phase == "done" || phase == "failed" {
+            return v;
+        }
+        if Instant::now() >= deadline {
+            panic!(
+                "任务未在 {}s 内到终态（末相 {phase}）：{v}",
+                C9_STATUS_TIMEOUT.as_secs()
+            );
+        }
+        tokio::time::sleep(Duration::from_millis(C9_POLL_STEP_MS)).await;
+    }
+}
+
+/// **生产安全降级轨（当前可验收口径）**：生产 Hub（SID 归属恒 None）下，创建
+/// 不得自动完成——终态只能是「待核对」（`failed + uncertain`，无 sessionId），
+/// 且同 requestId 重投只回原 taskId、零新副作用（不产生第二个窗口/首句）。
+///
+/// 这说明的是**安全降级**，不是总纲能力已撤；自动完成仍记「未交付」。
+#[tokio::test]
+#[ignore = "实机显式跑：cargo test --test create_e2e -- --ignored --nocapture --test-threads=1"]
+async fn e2e_create_http_safe_degradation() {
+    let ev = Ev::new();
+    ev.log(
+        "c9-http",
+        "=== e2e_create_http_safe_degradation 开始（生产装配：待核对、不重投、不自动导航）===",
+    );
+    let sink = std::sync::Arc::new(std::sync::Mutex::new(None));
+    // **生产装配原样**：launch_attribution 恒 None（无生产 SID 归属来源）。
+    let hub = CreateTaskHub::production();
+    let mut h = c9_http_harness(&ev, hub, sink).await;
+
+    let (status, payload) = c9_post_create(&h.client, h.port, &h.dir, C9_REQUEST_ID).await;
+    ev.log(
+        "c9-http",
+        &format!("session-create 响应：{status} {payload}"),
+    );
+    assert_eq!(status, 200, "session-create 应 200：{payload}");
+    let task_id = payload
+        .get("taskId")
+        .and_then(|v| v.as_u64())
+        .expect("回执缺 taskId");
+
+    let v = c9_wait_terminal(&h.client, &h.status_url, &ev, &mut h.proc).await;
+    let phase = v.get("phase").and_then(|p| p.as_str()).unwrap_or("");
+    assert_ne!(
+        phase, "done",
+        "生产 SID 归属未交付：不得自动完成（不得返回可导航 done）：{v}"
+    );
+    assert_eq!(phase, "failed", "安全降级的终态应是失败/待核对：{v}");
+    assert_eq!(
+        v.get("uncertain").and_then(|u| u.as_bool()),
+        Some(true),
+        "待核对必须 uncertain=true：{v}"
+    );
+    assert!(
+        v.get("sessionId").map(|s| s.is_null()).unwrap_or(true),
+        "待核对不得回 sessionId（前端无导航依据）：{v}"
+    );
+    assert!(
+        v.get("launchAttribution")
+            .map(|a| a.is_null())
+            .unwrap_or(true),
+        "生产归属恒 None 必须如实回 null：{v}"
+    );
+    let detail = v.get("detail").and_then(|d| d.as_str()).unwrap_or("");
+    assert!(!detail.is_empty(), "待核对必须带可读现场：{v}");
+
+    // 同 requestId 重投：只回原 taskId（身份回账），不得开第二个任务/发第二遍首句。
+    let (status2, payload2) = c9_post_create(&h.client, h.port, &h.dir, C9_REQUEST_ID).await;
+    ev.log(
+        "c9-http",
+        &format!("session-create 重投响应：{status2} {payload2}"),
+    );
+    assert_eq!(status2, 200, "原请求重投应回执而非新建：{payload2}");
+    assert_eq!(
+        payload2.get("taskId").and_then(|v| v.as_u64()),
+        Some(task_id),
+        "同 requestId 必须回原 taskId（不得生成新任务）：{payload2}"
+    );
+    let after: serde_json::Value = h
+        .client
+        .get(h.status_url.clone())
+        .send()
+        .await
+        .expect("status 重查失败")
+        .json()
+        .await
+        .unwrap_or(serde_json::Value::Null);
+    assert_eq!(
+        after.get("phase").and_then(|p| p.as_str()),
+        Some(phase),
+        "重投不得推进/重置原任务状态：{after}"
+    );
+    assert!(
+        after.get("sessionId").map(|s| s.is_null()).unwrap_or(true),
+        "重投后仍不得出现 sessionId：{after}"
+    );
+    // 审计：首条失败的 create 行恰 1 条（重投不落第二行）。
+    let audits = h
+        .state
+        .store
+        .with(|c| multi_agents_manager_lib::database::dao::write_audit::recent_conn(c, 50));
+    let creates: Vec<_> = audits.iter().filter(|a| a.action == "create").collect();
+    assert_eq!(
+        creates.len(),
+        1,
+        "重投不得产生第二次创建审计/副作用：{audits:?}"
+    );
+    assert_ne!(
+        creates[0].result, "ok",
+        "安全降级轨不得出现 create ok：{audits:?}"
+    );
+    ev.log(
+        "c9-http",
+        &format!(
+            "安全降级收口：phase={phase} result={} detail={detail:?}",
+            creates[0].result
+        ),
+    );
+    h.proc.kill();
+    h.server.abort();
+}
+
+/// **受控归属正例轨**：测试在 Hub 上注入「已证实 sid」（来自 confirm 命中的候选），
+/// 覆盖成功链（done → 上板 → 第二条消息 → 审计）。**不是生产归属证据**——生产
+/// `launch_attribution` 仍恒 None，自动完成未交付。
+#[tokio::test]
+#[ignore = "实机显式跑：cargo test --test create_e2e -- --ignored --nocapture --test-threads=1"]
+async fn e2e_create_http_controlled_attribution_positive() {
+    let ev = Ev::new();
+    ev.log(
+        "c9-http",
+        "=== e2e_create_http_controlled_attribution_positive 开始（受控归属正例）===",
+    );
+    let t0 = Instant::now();
+    let sink = std::sync::Arc::new(std::sync::Mutex::new(None));
+    let mut hub = CreateTaskHub::production();
+    // 受控注入：SID 归属来自 confirm 命中的候选（测试夹具，非生产证明）。
+    let hub_sink = sink.clone();
+    hub.launch_attribution =
+        Box::new(move |_, _, _| hub_sink.lock().unwrap_or_else(|e| e.into_inner()).clone());
+    let mut h = c9_http_harness(&ev, hub, sink).await;
+
+    let (status, payload) = c9_post_create(&h.client, h.port, &h.dir, C9_REQUEST_ID).await;
     ev.log(
         "c9-http",
         &format!("session-create 响应：{status} {payload}"),
@@ -1048,81 +1300,45 @@ async fn e2e_create_http_full_chain() {
         .and_then(|v| v.as_u64())
         .expect("回执缺 taskId");
     assert_eq!(
+        payload.get("requestId").and_then(|v| v.as_str()),
+        Some(C9_REQUEST_ID),
+        "受理回执必须保留原 requestId：{payload}"
+    );
+    assert_eq!(
         payload.get("hasActiveSession").and_then(|v| v.as_bool()),
         Some(false),
         "全新 temp 目录不应有同项目活跃会话信号：{payload}"
     );
 
-    // c. 轮询任务态至 done{sessionId}（2s 步距、至多 60s；相变 + spawnedPid 打台账）
-    let mut spawned_pid: Option<u32> = None;
-    let mut last_phase = String::new();
-    let sid = {
-        let deadline = Instant::now() + C9_STATUS_TIMEOUT;
-        loop {
-            let resp = client
-                .get(format!(
-                    "http://127.0.0.1:{port}/m/api/v1/session-create/status?taskId={task_id}"
-                ))
-                .send()
-                .await
-                .expect("session-create/status 请求失败");
-            let status = resp.status();
-            let v: serde_json::Value = resp.json().await.unwrap_or(serde_json::Value::Null);
-            assert_eq!(status, 200, "status 应 200：{v}");
-            let phase = v
-                .get("phase")
-                .and_then(|p| p.as_str())
-                .unwrap_or("")
-                .to_string();
-            if let Some(pid) = v.get("spawnedPid").and_then(|p| p.as_u64()) {
-                if spawned_pid != Some(pid as u32) {
-                    spawned_pid = Some(pid as u32);
-                    proc.pid = spawned_pid; // 清场 pid 兜底随回执挂上
-                    ev.log("c9-http", &format!("spawnedPid={pid}（清场兜底已挂）"));
-                }
-            }
-            if phase != last_phase {
-                ev.log(
-                    "c9-http",
-                    &format!(
-                        "phase={phase} detail={:?} sessionId={:?}",
-                        v.get("detail"),
-                        v.get("sessionId")
-                    ),
-                );
-                last_phase = phase.clone();
-            }
-            if phase == "done" {
-                let sid = v
-                    .get("sessionId")
-                    .and_then(|s| s.as_str())
-                    .unwrap_or("")
-                    .to_string();
-                assert!(!sid.is_empty(), "done 回执必须带 sessionId：{v}");
-                break sid;
-            }
-            assert_ne!(phase, "failed", "创建管线失败：{v}");
-            if Instant::now() >= deadline {
-                panic!(
-                    "任务 {task_id} 未在 {}s 内 done（末相 {phase}）：{v}",
-                    C9_STATUS_TIMEOUT.as_secs()
-                );
-            }
-            tokio::time::sleep(Duration::from_millis(C9_POLL_STEP_MS)).await;
-        }
-    };
-    ev.log(
-        "c9-http",
-        &format!("任务 {task_id} done：sessionId={sid} spawnedPid={spawned_pid:?}"),
+    let v = c9_wait_terminal(&h.client, &h.status_url, &ev, &mut h.proc).await;
+    assert_eq!(
+        v.get("phase").and_then(|p| p.as_str()),
+        Some("done"),
+        "受控归属正例应完成：{v}"
     );
+    let sid = v
+        .get("sessionId")
+        .and_then(|s| s.as_str())
+        .unwrap_or("")
+        .to_string();
+    assert!(!sid.is_empty(), "done 回执必须带 sessionId：{v}");
+    assert_eq!(
+        v.get("launchAttribution").and_then(|a| a.as_str()),
+        Some("launch_marker_env"),
+        "done 必须带已证实归属来源：{v}"
+    );
+    assert_eq!(
+        v.get("uncertain").and_then(|u| u.as_bool()),
+        Some(false),
+        "{v}"
+    );
+    ev.log("c9-http", &format!("任务 {task_id} done：sessionId={sid}"));
 
-    // d. GET /sessions（真聚合口快照）→ 新会话卡在场 + pairingAmbiguous=false。
-    //    快照是全机真实会话——按 sessionId 精确匹配，禁模糊命中；单飞护栏可能
-    //    返回材料化前的旧快照 → 有界重试（移动端同样 3s 轮询，等效）。
+    // GET /sessions（真聚合口快照）→ 新会话卡在场 + pairingAmbiguous=false。
     let card = {
         let deadline = Instant::now() + Duration::from_secs(30);
         loop {
-            let snap = c9_sessions(&client, port)
+            let snap = c9_sessions(&h.client, h.port)
                 .await
                 .expect("GET /sessions 失败");
             if let Some(card) = c9_card(&snap, &sid) {
@@ -1154,15 +1370,12 @@ async fn e2e_create_http_full_chain() {
         "唯一 temp 项目的新会话不应打配对歧义标（C7 打标域）：{card}"
     );
 
-    // d2. 等会话回可输入态（第二条消息**直发**的前置）：session-send 对运行中/
-    //     思考中会话按队列语义回 queued——物化 done 只保证首句已落盘，模型回合
-    //     尚在进行（末条 user → thinking）；移动端等效动作 = 等红/绿卡再发。
-    //     轮询 /sessions 至 waiting|idle|finished，2s 步距、至多 60s；相变打台账。
+    // 等会话回可输入态（第二条消息**直发**的前置）。
     {
         let deadline = Instant::now() + C9_IDLE_TIMEOUT;
         let mut last = String::new();
         loop {
-            let snap = c9_sessions(&client, port)
+            let snap = c9_sessions(&h.client, h.port)
                 .await
                 .expect("GET /sessions 失败（等空闲）");
             let card = c9_card(&snap, &sid).expect("会话卡在等空闲期间消失");
@@ -1195,11 +1408,16 @@ async fn e2e_create_http_full_chain() {
         }
     }
 
-    // e. POST /session-send 第二条消息（裸正文——签名由服务端 compose 单点追加；
-    //    期望 composed = `第二条消息 [mobile C9E2E]`）
-    let resp = client
-        .post(format!("http://127.0.0.1:{port}/m/api/v1/session-send"))
-        .json(&serde_json::json!({ "sessionId": sid, "text": C9_SECOND_MESSAGE }))
+    // POST /session-send 第二条消息（裸正文——签名由服务端 compose 单点追加）。
+    let resp = h
+        .client
+        .post(format!("http://127.0.0.1:{}/m/api/v1/session-send", h.port))
+        .json(&serde_json::json!({
+            "sessionId": sid,
+            "text": C9_SECOND_MESSAGE,
+            "expectedHostId": C9_HOST_ID,
+            "agentType": "claude"
+        }))
         .send()
         .await
         .expect("session-send 请求失败");
@@ -1226,13 +1444,9 @@ async fn e2e_create_http_full_chain() {
         "delivered 回执应含 pairingHint 布尔（恒在场，C7）：{payload}"
     );
 
-    // f. 审计断言（内存库读 API；行序最新在前）。计划 C9 权威：create 恰 1 行
-    //    （ok + session_id=sid + device_name 一致）、dialog ≥1 行（claude 信任框
-    //    create_trust: down,enter）、send 恰 2 行（create 首句 composed + 第二条，
-    //    device_name 一致）。flush 机制行随直发 settle 落账——计划括号「直发
-    //    delivered 无 flush 行」与实现不符（m9r 已断言其存在），本用例**只登记
-    //    不断言**（见 .report-c9.md）。
-    let audits = state
+    // 审计断言（内存库读 API；行序最新在前）。
+    let audits = h
+        .state
         .store
         .with(|c| multi_agents_manager_lib::database::dao::write_audit::recent_conn(c, 50));
     for a in &audits {
@@ -1314,11 +1528,9 @@ async fn e2e_create_http_full_chain() {
         ),
     );
 
-    // g. 回合落地等待（REPLY_WAIT_MS=15s，用户裁决同款）：第二条消息的模型回复也要
-    //    有机会落地再取证清场。等待后复读 /sessions 看状态跃迁 + 会话页 assistant
-    //    条数（均信息性，不断言——模型可用性是环境态，与 create 链断言无关）。
+    // 回合落地等待（REPLY_WAIT_MS=15s，用户裁决同款）：信息性台账。
     tokio::time::sleep(Duration::from_millis(REPLY_WAIT_MS)).await;
-    if let Ok(snap) = c9_sessions(&client, port).await {
+    if let Ok(snap) = c9_sessions(&h.client, h.port).await {
         if let Some(card) = c9_card(&snap, &sid) {
             ev.log(
                 "c9-http",
@@ -1341,14 +1553,14 @@ async fn e2e_create_http_full_chain() {
         );
     }
 
-    // i. 证据：最终屏读尾 40 行（spawnedPid 在场时；best-effort）
-    if let Some(pid) = spawned_pid {
+    // 证据：最终屏读尾 40 行（spawnedPid 在场时；best-effort）
+    if let Some(pid) = h.proc.pid {
         ev.log_screen_tail("c9-http", pid);
     }
-    // h. 清场：taskkill 树（cwd 标记扫描 + spawnedPid 兜底，LegProc 同款）；temp
-    //    目录保留（std::mem::forget 已丢弃 TempDir 清理行为）
-    proc.kill();
-    server.abort();
+    // 清场：taskkill 树（cwd 标记扫描 + spawnedPid 兜底，LegProc 同款）；temp
+    // 目录保留（std::mem::forget 已丢弃 TempDir 清理行为）
+    h.proc.kill();
+    h.server.abort();
 
     let elapsed = t0.elapsed().as_millis();
     ev.log(

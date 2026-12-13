@@ -70,17 +70,27 @@ use super::artifacts::{
     bounded_id, bounded_summary_source, has_input_artifacts, project_input_artifacts,
     project_item_artifacts, TurnArtifacts,
 };
-use super::history_view::{HistoryView, ViewHealth};
+use super::history_view::{HistoryView, TurnRef, ViewHealth};
 use super::owners::OwnerLeaseProof;
 use super::pending::{DecisionPolicy as PendingDecisionPolicy, PendingProjector};
 use super::types::{
     CapabilitySet, ContentState, ControlAvailability, MessagesPage, MessagesPageStatus, OwnerLease,
-    ProbeStatus, ProjectedMessage, ProtocolError, ThreadKey, ThreadProjection,
+    PendingRequestId, PendingView, ProbeStatus, ProjectedCommandExecution, ProjectedMessage,
+    ProtocolError, ThreadKey, ThreadProjection,
 };
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
+
+/// 单个 Turn 的终止结果。终态用于核销屏障；只有 Completed 允许自动接力。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TurnOutcome {
+    Completed,
+    Failed,
+    Interrupted,
+    Unknown,
+}
 
 /// 单 Thread 镜像字节预算。
 pub const MIRROR_BUDGET: usize = 16 * 1024 * 1024;
@@ -1700,13 +1710,27 @@ impl ThreadMirror {
     /// 置 `interrupted`（打包产物中 `t.status = "interrupted"` 实证）。它**是**终态
     /// ——回合已结束，不会再有后续输出。不认它的话：远程打断 → 回合变 interrupted →
     /// 终态门不认 → 屏障永久在册 → 队列永远暂停（比打断前更糟：用户以为已解围）。
-    /// 认它之后链路闭环：打断 → 终态证据 → 屏障释放 → 队列接力下一条。
+    /// 认它之后链路闭环：打断 → 终态证据 → 屏障释放（避免永久挂起）；是否允许
+    /// 自动接力由 [`Self::turn_outcome`] 单独裁决，Interrupted 不放行后继。
     pub fn turn_is_terminal(&self, turn_id: &str) -> bool {
         !self.stale
             && matches!(
                 self.turn_status(turn_id).as_deref(),
                 Some("completed") | Some("failed") | Some("interrupted")
             )
+    }
+
+    /// 终止结果与自动接力资格分离：Failed/Interrupted 虽已终止，仍不得自动派后继。
+    pub fn turn_outcome(&self, turn_id: &str) -> TurnOutcome {
+        if self.stale {
+            return TurnOutcome::Unknown;
+        }
+        match self.turn_status(turn_id).as_deref() {
+            Some("completed") => TurnOutcome::Completed,
+            Some("failed") => TurnOutcome::Failed,
+            Some("interrupted") => TurnOutcome::Interrupted,
+            _ => TurnOutcome::Unknown,
+        }
     }
 
     /// P1 弱证据：指定 Turn 内正文 hash 等于给定值的 userMessage 条数（0/1/多）。
@@ -2099,7 +2123,7 @@ impl ThreadMirror {
             .unwrap_or_else(
                 crate::services::codex_desktop_ipc::capability::EffectiveOperations::unknown,
             );
-        let pending = self.pending.project_with_operations(
+        let mut pending = self.pending.project_with_operations(
             &requests,
             &caps,
             policy,
@@ -2107,6 +2131,7 @@ impl ThreadMirror {
             &self.key.thread_id,
             state,
         );
+        attach_pending_attribution(&mut pending, &requests, state);
         let runtime_status = runtime_status(state);
         let async_operation =
             super::async_question::AsyncAnswerRoute::from_runtime(&runtime_status)
@@ -2708,6 +2733,9 @@ fn fingerprint_message(hash: &mut Fnv64, message: &ProjectedMessage) {
     hash.push_str(&message.kind);
     hash.push_str(&message.text);
     serde_json::to_writer(&mut *hash, &message.artifacts).expect("附件只含 JSON 可序列化字段");
+    if let Some(execution) = &message.command_execution {
+        serde_json::to_writer(&mut *hash, execution).expect("执行项只含 JSON 可序列化字段");
+    }
     // 正式答复规范化后 text 可能为空：答案/问题/关联状态改变同样改变用户可见内容，
     // 必须进入内容指纹（否则同 id 的 A→B 改写不会使旧分页 token 失效）。
     if message.interaction_answer.is_some() || !message.interaction_answers.is_empty() {
@@ -2905,9 +2933,249 @@ fn is_renderable_user_item(item: &Value) -> bool {
                 .is_some_and(|blocks| has_input_artifacts(blocks)))
 }
 
+/// 每个 canonical Turn 的**无歧义**原始状态（T15 兼容投影的唯一状态来源）。
+///
+/// 与 [`HistoryView::turn_status`] 同口径：同一 turnId 的多个被引用实体状态必须
+/// 完全一致才登记；任一副本缺 `status` 或状态冲突 → 不登记（消费方得到 None，
+/// 绝不任选一个猜成终态）。O(n) 一次扫描，避免逐消息回查历史。
+fn unambiguous_turn_statuses<'a>(turns: &[TurnRef<'a>]) -> HashMap<&'a str, &'a str> {
+    let mut statuses: HashMap<&'a str, Option<&'a str>> = HashMap::new();
+    let mut ambiguous: HashSet<&'a str> = HashSet::new();
+    for turn in turns {
+        if ambiguous.contains(turn.turn_id) {
+            continue;
+        }
+        match statuses.get(turn.turn_id) {
+            None => {
+                statuses.insert(turn.turn_id, turn.status);
+            }
+            Some(previous) if *previous == turn.status => {}
+            Some(_) => {
+                ambiguous.insert(turn.turn_id);
+            }
+        }
+    }
+    statuses
+        .into_iter()
+        .filter_map(|(turn_id, status)| {
+            if ambiguous.contains(turn_id) {
+                None
+            } else {
+                status.map(|status| (turn_id, status))
+            }
+        })
+        .collect()
+}
+
+const EXECUTION_COMMAND_BYTES: usize = 16 * 1024;
+const EXECUTION_CWD_BYTES: usize = 4 * 1024;
+const EXECUTION_OUTPUT_BYTES: usize = 32 * 1024;
+
+#[derive(Default)]
+struct SafeExecutionText {
+    value: Option<String>,
+    redacted: bool,
+    truncated: bool,
+}
+
+fn find_ascii_case_insensitive(haystack: &str, needle: &str, from: usize) -> Option<usize> {
+    let bytes = haystack.as_bytes();
+    let needle = needle.as_bytes();
+    if from > bytes.len() || needle.is_empty() || bytes.len() - from < needle.len() {
+        return None;
+    }
+    bytes[from..]
+        .windows(needle.len())
+        .position(|window| window.eq_ignore_ascii_case(needle))
+        .map(|position| from + position)
+}
+
+/// 有界文本中的常见敏感赋值脱敏。只替换值，不记录原文；匹配索引始终来自原字节串。
+fn redact_sensitive_assignments(text: &str) -> (String, bool) {
+    const KEYS: [&str; 8] = [
+        "authorization",
+        "api_key",
+        "apikey",
+        "token",
+        "password",
+        "passwd",
+        "secret",
+        "credential",
+    ];
+    let mut output = String::with_capacity(text.len());
+    let mut cursor = 0usize;
+    let mut search_from = 0usize;
+    let mut redacted = false;
+    loop {
+        let candidate = KEYS
+            .iter()
+            .filter_map(|key| {
+                find_ascii_case_insensitive(text, key, search_from).map(|at| (at, *key))
+            })
+            .min_by_key(|(at, _)| *at);
+        let Some((at, key)) = candidate else {
+            break;
+        };
+        let after_key = at + key.len();
+        if at > 0 {
+            let previous = text.as_bytes()[at - 1];
+            if previous.is_ascii_alphanumeric() || matches!(previous, b'_' | b'-') {
+                search_from = after_key;
+                continue;
+            }
+        }
+        let mut value_start = after_key;
+        while matches!(text.as_bytes().get(value_start), Some(b' ' | b'\t')) {
+            value_start += 1;
+        }
+        if !matches!(text.as_bytes().get(value_start), Some(b'=' | b':')) {
+            search_from = after_key;
+            continue;
+        }
+        value_start += 1;
+        while matches!(text.as_bytes().get(value_start), Some(b' ' | b'\t')) {
+            value_start += 1;
+        }
+        let mut value_end = value_start;
+        while value_end < text.len() {
+            let byte = text.as_bytes()[value_end];
+            let authorization_tail = key == "authorization" && !matches!(byte, b'\n' | b'\r');
+            let ordinary_tail = !matches!(
+                byte,
+                b'\n' | b'\r' | b'\t' | b' ' | b',' | b';' | b'\'' | b'"'
+            );
+            if !(authorization_tail || (key != "authorization" && ordinary_tail)) {
+                break;
+            }
+            value_end += 1;
+        }
+        if value_end == value_start {
+            search_from = after_key;
+            continue;
+        }
+        output.push_str(&text[cursor..value_start]);
+        output.push_str("<redacted>");
+        cursor = value_end;
+        search_from = value_end;
+        redacted = true;
+    }
+    if !redacted {
+        return (text.to_owned(), false);
+    }
+    output.push_str(&text[cursor..]);
+    (output, true)
+}
+
+fn safe_execution_text(raw: Option<&str>, cap: usize) -> SafeExecutionText {
+    let Some(raw) = raw else {
+        return SafeExecutionText::default();
+    };
+    let truncated = raw.len() > cap;
+    let bounded = if truncated {
+        truncate_text_head(raw, cap)
+    } else {
+        raw.to_owned()
+    };
+    let (value, redacted) = redact_sensitive_assignments(&bounded);
+    SafeExecutionText {
+        value: Some(value),
+        redacted,
+        truncated,
+    }
+}
+
+/// `commandExecution` 的展示正文与结构只计算一次；text 供旧 renderer 兜底，
+/// 结构供 UI-A 操作卡/外层投影消费，二者均来自同一份脱敏、有界值。
+fn project_command_execution(item: &Value) -> (ProjectedCommandExecution, String) {
+    let command = safe_execution_text(
+        item.get("command").and_then(Value::as_str),
+        EXECUTION_COMMAND_BYTES,
+    );
+    let cwd = safe_execution_text(item.get("cwd").and_then(Value::as_str), EXECUTION_CWD_BYTES);
+    let output = safe_execution_text(
+        item.get("aggregatedOutput").and_then(Value::as_str),
+        EXECUTION_OUTPUT_BYTES,
+    );
+    let status = item.get("status").and_then(Value::as_str).map(bounded_id);
+    let exit_code = item.get("exitCode").and_then(Value::as_i64);
+    let mut lines = Vec::new();
+    if let Some(command) = command.value.as_deref() {
+        lines.push(format!("$ {command}"));
+    }
+    if let Some(cwd) = cwd.value.as_deref() {
+        lines.push(format!("[cwd: {cwd}]"));
+    }
+    match (status.as_deref(), exit_code) {
+        (Some(status), Some(code)) => lines.push(format!("[status: {status}; exitCode: {code}]")),
+        (Some(status), None) => lines.push(format!("[status: {status}]")),
+        (None, Some(code)) => lines.push(format!("[exitCode: {code}]")),
+        (None, None) => {}
+    }
+    if let Some(output) = output.value.as_deref() {
+        lines.push(output.to_owned());
+    }
+    let redacted = command.redacted || cwd.redacted || output.redacted;
+    let truncated = command.truncated || cwd.truncated || output.truncated;
+    (
+        ProjectedCommandExecution {
+            command: command.value,
+            cwd: cwd.value,
+            output: output.value,
+            status,
+            exit_code,
+            redacted,
+            truncated,
+        },
+        lines.join("\n"),
+    )
+}
+
+fn pending_request_key(request: &Value) -> Option<String> {
+    serde_json::from_value::<PendingRequestId>(request.get("id")?.clone())
+        .ok()
+        .map(|id| id.to_key())
+}
+
+/// PendingProjector 不持有 canonical Turn 视图；在这里按 requestKey 回填请求参数
+/// 自带的稳定 turnId/itemId，并从同一 HistoryView 读取无歧义状态。缺失即 None。
+fn attach_pending_attribution(pending: &mut [PendingView], requests: &[Value], state: &Value) {
+    let history = HistoryView::new(state);
+    for view in pending {
+        let Some(request) = requests.iter().find(|request| {
+            pending_request_key(request).as_deref() == Some(view.request_key.as_str())
+        }) else {
+            continue;
+        };
+        let Some(params) = request.get("params") else {
+            continue;
+        };
+        let raw_turn_id = params
+            .get("turnId")
+            .and_then(Value::as_str)
+            .filter(|id| !id.trim().is_empty());
+        view.turn_status = raw_turn_id
+            .and_then(|turn_id| history.turn_status(turn_id))
+            .map(bounded_id);
+        view.turn_id = raw_turn_id.map(bounded_id);
+        view.item_id = params
+            .get("itemId")
+            .and_then(Value::as_str)
+            .filter(|id| !id.trim().is_empty())
+            .map(bounded_id);
+    }
+}
+
 fn project_full_messages(state: &Value) -> Vec<ProjectedMessage> {
     let view = HistoryView::new(state);
     let turns = view.turns();
+    // T15：回合状态在整条 canonical 序列上只判一次（键迁移副本冲突 → 不猜）。
+    // 与 `kind` / `turn_id` 同一有界纪律：超长 status 不是业务语义，投影前换成稳定
+    // 摘要（≤ 16 KiB 的常规值原样保留）——否则单条畸形状态会被复制到每条消息，
+    // 直接击穿尾窗/历史页预算。
+    let turn_statuses: HashMap<&str, String> = unambiguous_turn_statuses(&turns)
+        .into_iter()
+        .map(|(turn_id, status)| (turn_id, bounded_id(status)))
+        .collect();
     let cwd = state.get("cwd").and_then(Value::as_str);
     // 先确认正式用户项：键迁移双引用窗口里旧副本的开场后备不得先于新副本输出。
     let has_formal_user: HashSet<&str> = turns
@@ -2944,6 +3212,8 @@ fn project_full_messages(state: &Value) -> Vec<ProjectedMessage> {
                         text: text.clone(),
                         ts: None,
                         turn_id: Some(bounded_id(turn.turn_id)),
+                        turn_status: turn_statuses.get(turn.turn_id).cloned(),
+                        command_execution: None,
                         artifacts: batch.artifacts,
                         omitted_artifact_count: batch.omitted,
                         turn_image_count: 0,
@@ -2985,6 +3255,12 @@ fn project_full_messages(state: &Value) -> Vec<ProjectedMessage> {
             if !seen_ids.insert(id.clone()) {
                 continue;
             }
+            let (command_execution, execution_text) = if kind == "commandExecution" {
+                let (execution, text) = project_command_execution(item);
+                (Some(execution), text)
+            } else {
+                (None, String::new())
+            };
             let (role, text) = match kind {
                 "userMessage" => {
                     let text = user_message_text(item).unwrap_or_default();
@@ -3016,6 +3292,18 @@ fn project_full_messages(state: &Value) -> Vec<ProjectedMessage> {
                 // 推理过程不上墙（复审裁决：允许按产品语义过滤 reasoning）
                 "reasoning" | "" => continue,
                 "error" => ("system", error_item_summary(item)),
+                "commandExecution" => ("system", execution_text),
+                "steeringUserMessage" => {
+                    let text = obj
+                        .get("input")
+                        .and_then(Value::as_array)
+                        .map(|blocks| input_text(blocks.as_slice()))
+                        .unwrap_or_default();
+                    if text.is_empty() {
+                        continue;
+                    }
+                    ("user", text)
+                }
                 // 结构化附件载体：正文为空，内容在 `artifacts` 上（Task 3）。
                 "imageGeneration" | "fileChange" | "imageView" => ("system", String::new()),
                 other => (
@@ -3030,8 +3318,8 @@ fn project_full_messages(state: &Value) -> Vec<ProjectedMessage> {
                 user_summaries.get(turn.turn_id).map(String::as_str),
                 context,
             );
-            if text.is_empty() && batch.artifacts.is_empty() {
-                continue; // 既无正文也无附件（如空 changes）：不留空气泡
+            if text.is_empty() && batch.artifacts.is_empty() && command_execution.is_none() {
+                continue; // 既无正文也无附件/结构（如空 changes）：不留空气泡
             }
             all.push(ProjectedMessage {
                 id,
@@ -3040,6 +3328,8 @@ fn project_full_messages(state: &Value) -> Vec<ProjectedMessage> {
                 text,
                 ts: obj.get("ts").and_then(Value::as_i64),
                 turn_id: Some(bounded_id(turn.turn_id)),
+                turn_status: turn_statuses.get(turn.turn_id).cloned(),
+                command_execution,
                 artifacts: batch.artifacts,
                 omitted_artifact_count: batch.omitted,
                 turn_image_count: 0,
@@ -6603,6 +6893,106 @@ mod tests {
         assert_eq!(p.messages[499].id, "i599");
     }
 
+    /// T15 修复轮：`turnStatus` 是逐消息复制的字段，必须先按 `bounded_id` 有界化
+    /// 再进入尾窗/历史页预算。16 MiB 畸形状态必须变成稳定摘要，不能把 1 MiB 尾窗
+    /// 或 1 MiB 历史页撑爆；常规短状态（completed）原样保留。
+    #[test]
+    fn oversized_turn_status_is_bounded_before_tail_and_page_budgets() {
+        fn state_with_status(status: &str, message_count: usize) -> Value {
+            let items: Vec<Value> = (0..message_count)
+                .map(|i| {
+                    serde_json::json!({
+                        "type": "userMessage", "id": format!("m{i}"),
+                        "content": [{ "type": "text", "text": format!("text-{i}") }]
+                    })
+                })
+                .collect();
+            serde_json::json!({
+                "turns": [], "requests": [],
+                "turnHistory": { "kind": "canonical", "history": {
+                    "isComplete": true,
+                    "entitiesByKey": {
+                        "turn:short": { "turnId": "short", "status": "completed", "items": [
+                            { "type": "userMessage", "id": "short-1",
+                              "content": [{ "type": "text", "text": "ok" }] }
+                        ]},
+                        "turn:huge": { "turnId": "huge", "status": status, "items": items }
+                    },
+                    "islands": [{ "entries": [
+                        { "key": "turn:short", "value": "turn:short" },
+                        { "key": "turn:huge", "value": "turn:huge" }
+                    ]}]
+                }}
+            })
+        }
+
+        // 1) 纯投影 + 尾窗：16 MiB 状态（mirror 预算本身会拒收该 raw，但投影器必须
+        //    在任何入口先有界化，不能把该值复制进消息）。
+        let huge = "x".repeat(16 * 1024 * 1024);
+        let all = project_full_messages(&state_with_status(&huge, MESSAGES_PAGE_LIMIT + 10));
+        assert_eq!(all.len(), MESSAGES_PAGE_LIMIT + 11);
+        let short = all
+            .iter()
+            .find(|m| m.id == "short-1")
+            .expect("short message");
+        assert_eq!(
+            short.turn_status.as_deref(),
+            Some("completed"),
+            "常规短状态原样保留"
+        );
+        let huge_statuses: Vec<&str> = all
+            .iter()
+            .filter(|m| m.turn_id.as_deref() == Some("huge"))
+            .filter_map(|m| m.turn_status.as_deref())
+            .collect();
+        assert_eq!(huge_statuses.len(), MESSAGES_PAGE_LIMIT + 10);
+        assert!(huge_statuses.iter().all(|s| s.starts_with("sha256:")));
+        assert!(huge_statuses
+            .iter()
+            .all(|s| s.len() == "sha256:".len() + 64));
+        assert!(huge_statuses.iter().all(|s| !s.contains("xxxx")));
+
+        let (tail, truncated) = bound_messages(all.clone());
+        assert!(!truncated, "有界状态不应造成尾窗丢消息");
+        let tail_bytes = serde_json::to_vec(&tail).expect("tail json").len();
+        assert!(
+            tail_bytes <= PROJECTION_TAIL_BYTES,
+            "尾窗字节 {tail_bytes} 必须落在 {PROJECTION_TAIL_BYTES} 内"
+        );
+
+        // 2) 实际历史页路径：1 MiB 畸形状态（低于 mirror 单线程预算，可进入
+        //    messages_page），页预算仍由有界状态守住。
+        let page_status = "y".repeat(1024 * 1024);
+        let mut m = ThreadMirror::new(key());
+        m.apply(
+            &lease(),
+            &serde_json::json!({
+                "type": "snapshot", "revision": 1,
+                "conversationState": state_with_status(&page_status, MESSAGES_PAGE_LIMIT + 10)
+            }),
+        )
+        .expect("snapshot");
+        let p = m.project(caps());
+        let bounded = |s: &str| s == "completed" || s.len() == "sha256:".len() + 64;
+        assert!(p
+            .messages
+            .iter()
+            .all(|msg| msg.turn_status.as_deref().is_some_and(bounded)));
+        let cursor = p.messages.last().expect("last message").id.clone();
+        let page = m.messages_page(Some(cursor.as_str()), &p.history_token, MESSAGES_PAGE_LIMIT);
+        assert_eq!(page.status, MessagesPageStatus::Ready);
+        assert_eq!(page.messages.len(), MESSAGES_PAGE_LIMIT);
+        let page_bytes = serde_json::to_vec(&page.messages).expect("page json").len();
+        assert!(
+            page_bytes <= MESSAGES_PAGE_BYTES,
+            "历史页字节 {page_bytes} 必须落在 {MESSAGES_PAGE_BYTES} 内"
+        );
+        assert!(page
+            .messages
+            .iter()
+            .all(|msg| msg.turn_status.as_deref().is_some_and(bounded)));
+    }
+
     #[test]
     fn oversized_newest_message_is_head_truncated_not_dropped() {
         // 单条正文自身超 1 MiB（agentMessage 贴大日志/大代码块真实可达）：投影
@@ -7200,6 +7590,49 @@ mod tests {
         let second = m.project(caps());
         assert_eq!(second.messages.len(), first.messages.len(), "reload 不追加");
         assert_eq!(second.messages, first.messages, "id 与顺序稳定");
+    }
+
+    /// T15 实机金样：`canonical-before-load.sanitized.json`（macOS 26.1013.40934
+    /// 只读探针脱敏样本）的 3 个 Turn 均为 `status:"completed"`——投影必须把该
+    /// 原始状态随消息下发，且重放 snapshot（load-complete-history 后）不丢/不改。
+    #[test]
+    fn observed_golden_turn_status_is_projected_and_survives_reload() {
+        let mut m = ThreadMirror::new(key());
+        m.apply(
+            &lease(),
+            &observed_change("canonical-before-load.sanitized.json"),
+        )
+        .unwrap();
+        let first = m.project(caps());
+        let turn_ids: HashSet<&str> = first
+            .messages
+            .iter()
+            .filter_map(|message| message.turn_id.as_deref())
+            .collect();
+        assert_eq!(
+            turn_ids.len(),
+            3,
+            "金样含 3 个 canonical Turn：{turn_ids:?}"
+        );
+        assert!(
+            first
+                .messages
+                .iter()
+                .all(|message| message.turn_status.as_deref() == Some("completed")),
+            "金样全部 Turn 为 completed：{:?}",
+            first
+                .messages
+                .iter()
+                .map(|message| (message.turn_id.as_deref(), message.turn_status.as_deref()))
+                .collect::<Vec<_>>()
+        );
+        m.apply(
+            &lease(),
+            &observed_change("canonical-after-load.sanitized.json"),
+        )
+        .unwrap();
+        let second = m.project(caps());
+        assert_eq!(second.messages, first.messages, "状态随身份稳定，不重复");
     }
 
     #[test]
@@ -8812,6 +9245,8 @@ mod h09_review_fingerprint_tests {
             text: String::new(),
             ts: None,
             turn_id: Some("t1".into()),
+            turn_status: None,
+            command_execution: None,
             artifacts: Vec::new(),
             turn_image_count: 0,
             omitted_artifact_count: 0,

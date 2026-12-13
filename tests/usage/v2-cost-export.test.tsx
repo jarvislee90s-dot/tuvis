@@ -171,7 +171,8 @@ describe("费用 CSV 导出（Task 18）", () => {
 
     fireEvent.click(screen.getByTestId("usage-export-cost-csv"));
     const toast = await screen.findByTestId("usage-export-toast");
-    expect(toast).toHaveTextContent("导出失败：disk full");
+    // 先出现「导出中…」再异步落失败态：等文案稳定后再断言，避免与首帧竞态。
+    await waitFor(() => expect(toast).toHaveTextContent("导出失败：disk full"));
     expect(toast).not.toHaveTextContent("已保存");
     expect(callsOf("reveal_dir")).toHaveLength(0);
     expect(screen.queryByTestId("usage-export-open-dir")).toBeNull();

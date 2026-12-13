@@ -9,8 +9,7 @@
 //   路径候选），去重保序。对八工具统一生效；各工具真实 toolArgs 形态由
 //   extract_chain_* 系列 fixture 测试锁定。
 // - `read_file_safe`：文件预览的安全读取内核——canonicalize（含 macOS firmlink
-//   前缀折叠）后按敏感目录黑名单拒凭据，只读、双阈值大小上限（图片扩展名 5MB /
-//   其余 500KB，按 Global Constraints 的 mime 分支）、按扩展名给 MIME。
+//   前缀折叠）后按敏感目录黑名单拒凭据，只读、统一 20 MiB 内容上限、按扩展名给 MIME。
 //   注意：2026-09-18 起**全盘放开**——不再限定会话 cwd（越界拒绝已退役），
 //   路径级防线只剩主目录内的敏感黑名单。
 //
@@ -29,17 +28,353 @@ use std::path::{Path, PathBuf};
 
 use super::content::SessionMessage;
 
+/// Kimi 计划审批的允许根 = **当前绑定会话自己**的 `agents/main/plans/`（严格小于
+/// 整个 `.kimi-code` 数据根）。sessionId → sessionDir 复用 content 层同款索引解析与
+/// 越界口径（只允许落在 `sessions/` 之下）；任一步失败 → `None` ⇒ 只读不签发。
+#[cfg(target_os = "macos")]
+/// Kimi **sessions 数据根**（与 `kimi_session_plans_root` 同一推导链）。
+/// 用于「任何落在 sessions 数据区内的路径都只能属于本会话」这条强制边界：
+/// 项目目录恰好包含 sessions 根时，project OR 分支不得放行别的会话 plans。
+fn kimi_sessions_data_root(home: Option<&str>) -> Option<PathBuf> {
+    use crate::monitor::kimi_parser::{
+        parse_session_index, resolve_data_root, resolve_session_dir,
+    };
+    let home = Path::new(home?);
+    let (_, kimi_env) = super::content::read_env_homes();
+    let root = resolve_data_root(kimi_env.as_deref(), home)?;
+    // 触发一次索引解析，确保 root 结构可用（与 plans 根推导同源判据）。
+    let _ = parse_session_index(&root);
+    let _ = resolve_session_dir;
+    Some(if let Ok(rest) = root.sessions.strip_prefix("/var") {
+        Path::new("/private/var").join(rest)
+    } else if let Ok(rest) = root.sessions.strip_prefix("/tmp") {
+        Path::new("/private/tmp").join(rest)
+    } else {
+        root.sessions.clone()
+    })
+}
+
+#[cfg(target_os = "macos")]
+fn kimi_session_plans_root(home: Option<&str>, session_id: &str) -> Option<PathBuf> {
+    use crate::monitor::kimi_parser::{
+        parse_session_index, resolve_data_root, resolve_session_dir,
+    };
+    let home = Path::new(home?);
+    // env 单一归口：与 content::read_session_messages 的 Kimi 数据根判定同源，
+    // 禁止在本处复制 std::env::var 逻辑（测试路径零真实数据目录接触）。
+    let (_, kimi_env) = super::content::read_env_homes();
+    let root = resolve_data_root(kimi_env.as_deref(), home)?;
+    let entry = parse_session_index(&root)
+        .into_iter()
+        .find(|entry| entry.session_id == session_id)?;
+    let session_dir = resolve_session_dir(&root, &entry.session_dir);
+    if !session_dir.starts_with(&root.sessions) {
+        return None;
+    }
+    let plans = session_dir.join("agents").join("main").join("plans");
+    Some(if let Ok(rest) = plans.strip_prefix("/var") {
+        Path::new("/private/var").join(rest)
+    } else if let Ok(rest) = plans.strip_prefix("/tmp") {
+        Path::new("/private/tmp").join(rest)
+    } else {
+        plans
+    })
+}
+
+/// 计划审批只绑定受信目录中的普通文件，逐级拒绝符号链接。
+/// 计划文件路径的**词法规范化与允许域校验**（哈希与屏面/消息路径对齐共用同一口径）。
+/// `session_id`：Kimi 会话级计划根推导所需；其他工具忽略。
+#[cfg(target_os = "macos")]
+pub(crate) fn resolve_plan_file_path(
+    tool: &str,
+    cwd: &str,
+    path: &str,
+    home: Option<&str>,
+    session_id: Option<&str>,
+) -> Result<PathBuf, String> {
+    use std::path::Component;
+    fn clean(path: &Path) -> bool {
+        path.components().all(|part| match part {
+            Component::RootDir | Component::CurDir => true,
+            Component::Normal(name) => {
+                let name = name.to_string_lossy().to_ascii_lowercase();
+                name != ".tuvis" && !name.starts_with("tuvis.db")
+            }
+            _ => false,
+        })
+    }
+    fn collapse_system_alias(path: &Path) -> PathBuf {
+        if let Ok(rest) = path.strip_prefix("/var") {
+            Path::new("/private/var").join(rest)
+        } else if let Ok(rest) = path.strip_prefix("/tmp") {
+            Path::new("/private/tmp").join(rest)
+        } else {
+            path.to_path_buf()
+        }
+    }
+    let raw = Path::new(path);
+    let project = collapse_system_alias(Path::new(cwd));
+    if path.is_empty()
+        || path.ends_with('/')
+        || path.ends_with("/.")
+        || !project.is_absolute()
+        || !clean(&project)
+        || !clean(raw)
+    {
+        return Err("invalid plan path".into());
+    }
+    let expanded = if let Ok(relative) = raw.strip_prefix("~") {
+        Path::new(home.ok_or("home unavailable")?).join(relative)
+    } else if raw.is_absolute() {
+        raw.to_path_buf()
+    } else {
+        project.join(raw)
+    };
+    let expanded = collapse_system_alias(&expanded);
+    if !expanded.is_absolute() || !clean(&expanded) {
+        return Err("invalid plan path".into());
+    }
+    let tool_root = home.and_then(|home| match tool {
+        "claude" => Some(collapse_system_alias(
+            &Path::new(home).join(".claude/plans"),
+        )),
+        "codex" => Some(collapse_system_alias(&Path::new(home).join(".codex/plans"))),
+        // 只放行当前会话自己的 plans 目录；无会话上下文/未建索引 ⇒ 不放行。
+        "kimi" => session_id.and_then(|sid| kimi_session_plans_root(Some(home), sid)),
+        _ => None,
+    });
+    // **Kimi sessions 数据区强制边界**（P1，实际目录身份 + 无跟链逐级验证）：
+    // 数据根可能经 symlink 指向项目内（KIMI_CODE_HOME 为项目内真实数据根的链接），
+    // 此时候选 B 的真实路径不 starts_with 字面 sessions_root，仅靠字面比较会被
+    // cwd 分支放行。因此：
+    // 1) 用**实际目录身份**（canonical）判断候选是否处于数据区；
+    // 2) 处于数据区 → 候选必须字面位于本会话 plans 之下，且**逐级 nofollow**
+    //    （任一级 symlink 即拒绝；firmlink 不是 symlink 不受影响）；
+    // 3) 数据根/本会话 plans 根不可求或不可证明 → 一律拒绝。
+    if tool == "kimi" {
+        fn no_symlink_chain(root: &Path, candidate: &Path) -> bool {
+            let Ok(rel) = candidate.strip_prefix(root) else {
+                return false;
+            };
+            if rel
+                .components()
+                .any(|c| matches!(c, std::path::Component::ParentDir))
+            {
+                return false;
+            }
+            let mut cur = root.to_path_buf();
+            for part in rel.components() {
+                cur.push(part);
+                match std::fs::symlink_metadata(&cur) {
+                    Ok(meta) => {
+                        if meta.file_type().is_symlink() {
+                            return false;
+                        }
+                    }
+                    Err(_) => return cur == candidate,
+                }
+            }
+            true
+        }
+        let Some(sessions_root) = kimi_sessions_data_root(home) else {
+            return Err("plan outside allowed roots".into());
+        };
+        let Some(own_root) = tool_root.as_ref() else {
+            return Err("plan outside allowed roots".into());
+        };
+        // 实际目录身份（失败 → 无法证明 → 拒绝）。
+        let (Ok(canon_sessions), Ok(canon_expanded)) = (
+            std::fs::canonicalize(&sessions_root),
+            std::fs::canonicalize(&expanded),
+        ) else {
+            return Err("plan outside allowed roots".into());
+        };
+        // **APFS firmlink 别名**（P1）：`/System/Volumes/Data/Users/...` 与
+        // `/Users/...` 指向同一目录，但 canonical 字符串不同——纯字符串前缀会把
+        // 「实际在数据区内」的候选判成区外，从而落到 project 分支被放行。用
+        // **祖先目录的 (dev, inode) 链**判数据区：候选的某个祖先与数据根是同一
+        // inode 即视为在数据区内。任何一步无法 stat → 无法证明 → 拒绝。
+        #[cfg(unix)]
+        let inode_inside = {
+            use std::os::unix::fs::MetadataExt;
+            let identity = |p: &Path| -> Option<(u64, u64)> {
+                std::fs::metadata(p).ok().map(|m| (m.dev(), m.ino()))
+            };
+            let Some(root_id) = identity(&sessions_root) else {
+                return Err("plan outside allowed roots".into());
+            };
+            let mut cur = expanded.parent();
+            let mut matched = false;
+            let mut proven_outside = false;
+            while let Some(dir) = cur {
+                match identity(dir) {
+                    Some(id) if id == root_id => {
+                        matched = true;
+                        break;
+                    }
+                    Some(_) => {}
+                    None => {
+                        // 祖先不可取证 = 无法证明不在数据区 → 拒绝。
+                        proven_outside = false;
+                        break;
+                    }
+                }
+                proven_outside = dir.parent().is_none();
+                cur = dir.parent();
+            }
+            if !matched && !proven_outside {
+                return Err("plan outside allowed roots".into());
+            }
+            matched
+        };
+        #[cfg(not(unix))]
+        let inode_inside = false;
+        if canon_expanded.starts_with(&canon_sessions) || inode_inside {
+            // 在数据区内：必须字面属本会话 plans 且全链无 symlink。
+            if !expanded.starts_with(own_root) || !no_symlink_chain(own_root, &expanded) {
+                return Err("plan outside allowed roots".into());
+            }
+        } else if expanded.starts_with(own_root) {
+            // 不在数据区但声明属本会话 plans（plans 根可能是个 symlink 目录）：
+            // 逐级 nofollow 验证，任何 symlink 级都不放行。
+            if !no_symlink_chain(own_root, &expanded) {
+                return Err("plan outside allowed roots".into());
+            }
+        }
+    }
+    if !expanded.starts_with(&project)
+        && !tool_root
+            .as_ref()
+            .is_some_and(|root| clean(root) && expanded.starts_with(root))
+    {
+        return Err("plan outside allowed roots".into());
+    }
+    if !expanded
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| matches!(ext.to_ascii_lowercase().as_str(), "md" | "markdown" | "txt"))
+    {
+        return Err("invalid plan extension".into());
+    }
+    Ok(expanded)
+}
+
+/// 计划文件的**单次受限读**：产出同一份字节的 UTF-8 正文与 SHA-256 摘要，供
+/// 「展示正文」与「令牌绑定」共用——禁止两次读之间磁盘改写造成「A 正文 + B 哈希」
+/// 混合对（Critical 2）。安全链保持 openat 逐级 O_NOFOLLOW、末段 O_NONBLOCK、
+/// nlink==1、读前后 len/mtime/ctime 复核、2 MiB 上限不变；UTF-8 不合法 ⇒ Err（只读）。
+#[cfg(target_os = "macos")]
+pub(crate) fn read_and_hash_plan_file_bounded(
+    tool: &str,
+    cwd: &str,
+    path: &str,
+    home: Option<&str>,
+    session_id: Option<&str>,
+) -> Result<(String, [u8; 32]), String> {
+    use sha2::{Digest, Sha256};
+    use std::io::Read;
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::MetadataExt;
+    use std::path::Component;
+
+    const LIMIT: u64 = 2 * 1024 * 1024;
+    let expanded = resolve_plan_file_path(tool, cwd, path, home, session_id)?;
+    let root = std::ffi::CString::new("/").map_err(|_| "invalid root")?;
+    // SAFETY: CString 以 NUL 结尾；成功的描述符立即交由 OwnedFd 管理。
+    let fd = unsafe {
+        libc::open(
+            root.as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+        )
+    };
+    if fd < 0 {
+        return Err("cannot open root".into());
+    }
+    let mut current = unsafe { OwnedFd::from_raw_fd(fd) };
+    let parts = expanded
+        .components()
+        .filter_map(|part| match part {
+            Component::Normal(name) => Some(name),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    if parts.is_empty() {
+        return Err("empty plan path".into());
+    }
+    for (index, part) in parts.iter().enumerate() {
+        let name = std::ffi::CString::new(part.as_bytes()).map_err(|_| "invalid path")?;
+        let flags = libc::O_RDONLY
+            | libc::O_CLOEXEC
+            | libc::O_NOFOLLOW
+            | if index + 1 == parts.len() {
+                libc::O_NONBLOCK
+            } else {
+                libc::O_DIRECTORY
+            };
+        // SAFETY: 当前目录描述符有效，name 在调用期间有效；新描述符被 OwnedFd 接管。
+        let fd = unsafe { libc::openat(current.as_raw_fd(), name.as_ptr(), flags) };
+        if fd < 0 {
+            return Err("cannot safely open plan".into());
+        }
+        current = unsafe { OwnedFd::from_raw_fd(fd) };
+    }
+    let file = std::fs::File::from(current);
+    let metadata = file.metadata().map_err(|_| "cannot inspect plan")?;
+    if !metadata.is_file() || metadata.nlink() != 1 || metadata.len() > LIMIT {
+        return Err("invalid plan file".into());
+    }
+    let mut reader = (&file).take(LIMIT + 1);
+    let mut hasher = Sha256::new();
+    let mut bytes = Vec::new();
+    let mut total = 0u64;
+    let mut buffer = [0u8; 8192];
+    loop {
+        let n = reader.read(&mut buffer).map_err(|_| "cannot read plan")?;
+        if n == 0 {
+            break;
+        }
+        total += n as u64;
+        if total > LIMIT {
+            return Err("plan too large".into());
+        }
+        hasher.update(&buffer[..n]);
+        bytes.extend_from_slice(&buffer[..n]);
+    }
+    let after = file.metadata().map_err(|_| "cannot inspect plan")?;
+    if metadata.len() != after.len()
+        || metadata.mtime() != after.mtime()
+        || metadata.mtime_nsec() != after.mtime_nsec()
+        || metadata.ctime() != after.ctime()
+        || metadata.ctime_nsec() != after.ctime_nsec()
+        || after.nlink() != 1
+    {
+        return Err("plan changed during read".into());
+    }
+    let content = String::from_utf8(bytes).map_err(|_| "invalid plan utf8")?;
+    Ok((content, hasher.finalize().into()))
+}
+
+/// 仅摘要的薄壳（files.rs 单元用例沿用既有调用口径）。
+#[cfg(all(target_os = "macos", test))]
+pub(crate) fn hash_plan_file_bounded(
+    tool: &str,
+    cwd: &str,
+    path: &str,
+    home: Option<&str>,
+) -> Result<[u8; 32], String> {
+    read_and_hash_plan_file_bounded(tool, cwd, path, home, None).map(|(_, hash)| hash)
+}
+
 /// 文件路径源函数形态（RemoteState 注入缝的类型别名，生产 = extract_file_paths）
 pub type PathSourceFn = dyn Fn(&str, &str, usize) -> (Vec<FileEntry>, bool) + Send + Sync;
 
+/// 可预览文本与图片共用的单文件内容上限：20 MiB。
+const MAX_PREVIEW_BYTES: u64 = 20 * 1024 * 1024;
 /// 受保护数据根来源；读取失败不能退化为空集合。
 pub type ProtectedFileRoots =
     std::sync::Arc<dyn Fn() -> Result<Vec<PathBuf>, String> + Send + Sync>;
 
-/// 文本类文件大小上限：500KB（Global Constraints）
-const MAX_TEXT_BYTES: u64 = 500 * 1024;
-/// 图片类文件大小上限：5MB（Global Constraints，mime 分支）
-const MAX_IMAGE_BYTES: u64 = 5 * 1024 * 1024;
 /// 递归收集的参数键集合（小写精确匹配）。基础四键 `file_path`/`path`/`filename`/
 /// `abs_path` 为控制者裁决；Task 9 按各工具真实 toolArgs 形态探测补两键（证据见
 /// task-9-report.md）：`filePath` 驼峰——OpenCode 官方工具 schema（edit/write/read，
@@ -65,7 +400,7 @@ const MAX_PATH_LEN: usize = 4096;
 const ARTIFACT_EXT_ALLOWLIST: &[&str] = &[
     "md", "markdown", "txt", "log", "json", "csv", "tsv", "yaml", "yml", "toml", "xml", "html",
     "htm", "rs", "ts", "tsx", "js", "mjs", "cjs", "jsx", "py", "go", "java", "c", "h", "cpp", "cc",
-    "hpp", "css", "sh", "png", "jpg", "jpeg", "gif", "webp", "bmp", "svg", "ico",
+    "hpp", "css", "sh", "png", "jpg", "jpeg", "gif", "webp", "bmp", "svg", "ico", "tif", "tiff",
 ];
 
 /// 产物候选的扩展名白名单判定（纯函数）：末段扩展名（大小写不敏感）命中即放行。
@@ -171,7 +506,8 @@ pub enum FileRejectReason {
     NotFound,
     /// 非常规文件（目录等）
     NotFile,
-    /// 操作系统拒绝访问
+    /// OS 权限不足（T09 Minor：不得与「不存在」共用 NotFound——两者对用户是不同
+    /// 事实：缺文件是路径问题，权限是账户/ACL 问题；混报会让用户去错方向排查）
     PermissionDenied,
     /// 其它读取失败
     Io,
@@ -192,20 +528,37 @@ impl FileRejectReason {
     pub fn message(&self) -> String {
         match self {
             FileRejectReason::Sensitive => "路径命中敏感目录黑名单，不可预览".into(),
-            FileRejectReason::TooLarge => format!(
-                "文件超过预览上限（文本 {}KB / 图片 {}MB）",
-                MAX_TEXT_BYTES / 1024,
-                MAX_IMAGE_BYTES / 1024 / 1024
-            ),
-            FileRejectReason::NotFound => "文件不存在或路径为空".into(),
+            FileRejectReason::TooLarge => "文件超过预览上限（每个文件 20 MiB）".into(),
+            FileRejectReason::NotFound => "文件不存在或路径不可解析".into(),
             FileRejectReason::NotFile => "目标不是常规文件".into(),
-            FileRejectReason::PermissionDenied => "操作系统拒绝读取文件".into(),
+            FileRejectReason::PermissionDenied => "无权限读取该文件（系统权限不足）".into(),
             FileRejectReason::Io => "文件读取失败".into(),
         }
     }
 }
 
-/// 读取普通文件，保留句柄核验与大小上限。相对路径按会话项目目录解析。
+/// 路径/文件系统错误 → 对外拒绝原因（T09 Minor）：按错误类型保留「缺文件 /
+/// 权限不足 / 读取失败」三类事实，不再把所有 canonicalize/metadata 错误都映射成
+/// NotFound。只改分类，不新增路径准入政策（D22 的全盘只读语义不变）。
+fn fs_error_reason(error: &std::io::Error) -> FileRejectReason {
+    match error.kind() {
+        std::io::ErrorKind::NotFound => FileRejectReason::NotFound,
+        std::io::ErrorKind::PermissionDenied => FileRejectReason::PermissionDenied,
+        _ => FileRejectReason::Io,
+    }
+}
+
+/// 安全读取文件（全盘语义）：任意路径可读，仅两道约束——① 只读；② 统一 20 MiB
+/// 内容上限。目录级准入（主目录内敏感黑名单 + 产物子路径豁免 + 基准缺失
+/// fail-closed 凭据段）已按 2026-11-12 note §三（宪法 D22）**整体取消**：信任
+/// 边界统一回到已授权总闸门（PIN + 设备 cookie），读取以 OS 实际权限为准，
+/// 不再伪报目录策略拒绝；`SENSITIVE_DIRS` 仍由 `inject/create_path.rs` 的
+/// 创建域判定引用（读侧引用已解除，原表值保留）。
+/// 返回 (字节, mime)；拒绝一律 Err(FileRejectReason)（file 端点统一 403 并把
+/// reason 序列化进响应体）。`path` 支持绝对路径与相对路径（相对者按会话 cwd
+/// 解析——部分工具 toolArgs 记录项目内相对路径）。
+///
+/// `home` 参数保留仅为调用方签名稳定（预览链已不再消费）。
 pub fn read_file_safe(
     session_cwd: &str,
     path: &str,
@@ -278,11 +631,11 @@ pub fn read_file_safe_with_roots(
     let file = {
         // Windows 对目录 `File::open` 返回拒绝访问；先按元数据分类，目录必须是
         // not_file 而不是与「不存在」混淆。
-        let meta = std::fs::metadata(&canon).map_err(|_| FileRejectReason::NotFound)?;
+        let meta = std::fs::metadata(&canon).map_err(|e| fs_error_reason(&e))?;
         if !meta.is_file() {
             return Err(FileRejectReason::NotFile);
         }
-        std::fs::File::open(&canon).map_err(|_| FileRejectReason::NotFound)?
+        std::fs::File::open(&canon).map_err(|e| fs_error_reason(&e))?
     };
     let meta = file.metadata().map_err(|_| FileRejectReason::Io)?;
     if !meta.is_file() {
@@ -290,13 +643,8 @@ pub fn read_file_safe_with_roots(
     }
     let ext = canon.extension().and_then(|e| e.to_str()).unwrap_or("");
     let mime = mime_from_ext(ext);
-    // 双阈值（进度台账 #11 裁决）：图片扩展名 5MB / 其余 500KB
-    let max = if mime.starts_with("image/") {
-        MAX_IMAGE_BYTES
-    } else {
-        MAX_TEXT_BYTES
-    };
-    if meta.len() > max {
+    // 文本与既有图片格式共用同一内容上限；格式只决定响应 MIME，不分容量档。
+    if meta.len() > MAX_PREVIEW_BYTES {
         return Err(FileRejectReason::TooLarge);
     }
     #[cfg(all(unix, feature = "dsh-test-probes"))]
@@ -310,16 +658,17 @@ pub fn read_file_safe_with_roots(
     #[cfg(test)]
     if let Some(mutator) = STAT_READ_MUTATOR.with(|cell| cell.borrow().clone()) {
         mutator(&canon);
-        let grown = canon.metadata().map_err(|_| FileRejectReason::NotFound)?;
+        // 变更后重新 stat：仅当仍是常规文件才继续（增长形态）。
+        let grown = canon.metadata().map_err(|e| fs_error_reason(&e))?;
         if !grown.is_file() {
             return Err(FileRejectReason::NotFile);
         }
     }
     let mut bytes = Vec::new();
-    file.take(max + 1)
+    file.take(MAX_PREVIEW_BYTES + 1)
         .read_to_end(&mut bytes)
-        .map_err(|_| FileRejectReason::Io)?;
-    if bytes.len() as u64 > max {
+        .map_err(|e| fs_error_reason(&e))?;
+    if bytes.len() as u64 > MAX_PREVIEW_BYTES {
         return Err(FileRejectReason::TooLarge);
     }
     Ok((bytes, mime))
@@ -360,8 +709,7 @@ fn snapshot_file_components(
     for component in path.components() {
         if let std::path::Component::Normal(name) = component {
             prefix.push(name);
-            let meta =
-                std::fs::symlink_metadata(&prefix).map_err(|_| FileRejectReason::NotFound)?;
+            let meta = std::fs::symlink_metadata(&prefix).map_err(|e| fs_error_reason(&e))?;
             if meta.file_type().is_symlink() {
                 return Err(FileRejectReason::Sensitive);
             }
@@ -411,7 +759,11 @@ fn open_verified_components(
         // SAFETY: name is NUL-terminated, directory remains open and a successful fd is owned below.
         let fd = unsafe { libc::openat(directory.as_raw_fd(), name.as_ptr(), flags) };
         if fd < 0 {
-            return Err(FileRejectReason::Sensitive);
+            let error = std::io::Error::last_os_error();
+            return Err(match error.raw_os_error() {
+                Some(libc::ELOOP | libc::ENOTDIR) => FileRejectReason::Sensitive,
+                _ => fs_error_reason(&error),
+            });
         }
         let opened = unsafe { std::fs::File::from_raw_fd(fd) };
         let meta = opened.metadata().map_err(|_| FileRejectReason::Io)?;
@@ -505,6 +857,7 @@ fn mime_from_ext(ext: &str) -> String {
         "bmp" => "image/bmp",
         "svg" => "image/svg+xml",
         "ico" => "image/x-icon",
+        "tif" | "tiff" => "image/tiff",
         _ => "text/plain",
     }
     .to_string()
@@ -567,6 +920,7 @@ pub(super) fn dsh_file_views(
         session_id,
         limit,
         0,
+        false,
     ) else {
         return (Vec::new(), false, Vec::new());
     };
@@ -630,6 +984,7 @@ pub(crate) fn extract_file_paths_with_env(
         session_id,
         limit,
         0,
+        false,
     ) {
         Ok(pg) => {
             let mut merger = EntryMerger::new(cfg!(windows));
@@ -1288,6 +1643,7 @@ mod tests {
             tool_name: Some("Write".into()),
             tool_args: Some(args.into()),
             collapsed: true,
+            event_id: None,
             media: Vec::new(),
             blocks: Vec::new(),
         }
@@ -1303,9 +1659,241 @@ mod tests {
             tool_name: None,
             tool_args: None,
             collapsed: kind == "thinking",
+            event_id: None,
             media: Vec::new(),
             blocks: Vec::new(),
         }
+    }
+
+    #[cfg(target_os = "macos")]
+    fn plan_hash_fixture() -> (tempfile::TempDir, PathBuf, PathBuf) {
+        let tmp = tempfile::tempdir().unwrap();
+        let cwd = tmp.path().join("project");
+        let plans = tmp.path().join(".claude/plans");
+        std::fs::create_dir_all(&cwd).unwrap();
+        std::fs::create_dir_all(&plans).unwrap();
+        (tmp, cwd, plans)
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn plan_hash_changes_when_same_path_content_changes() {
+        let (tmp, cwd, plans) = plan_hash_fixture();
+        let path = plans.join("plan.md");
+        std::fs::write(&path, "first").unwrap();
+        let first = hash_plan_file_bounded(
+            "claude",
+            cwd.to_str().unwrap(),
+            path.to_str().unwrap(),
+            Some(tmp.path().to_str().unwrap()),
+        )
+        .unwrap();
+        std::fs::write(&path, "other").unwrap();
+        let second = hash_plan_file_bounded(
+            "claude",
+            cwd.to_str().unwrap(),
+            path.to_str().unwrap(),
+            Some(tmp.path().to_str().unwrap()),
+        )
+        .unwrap();
+        assert_ne!(first, second);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn plan_hash_rejects_parent_components_even_when_they_resolve_inside_domain() {
+        let (tmp, cwd, plans) = plan_hash_fixture();
+        std::fs::create_dir(plans.join("nested")).unwrap();
+        std::fs::write(plans.join("plan.md"), "plan").unwrap();
+        let path = plans.join("nested/../plan.md");
+        assert!(hash_plan_file_bounded(
+            "claude",
+            cwd.to_str().unwrap(),
+            path.to_str().unwrap(),
+            Some(tmp.path().to_str().unwrap())
+        )
+        .is_err());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn plan_hash_rejects_tuvis_path_inside_allowed_domain() {
+        let (tmp, cwd, plans) = plan_hash_fixture();
+        let path = plans.join(".tuvis/plan.md");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, "plan").unwrap();
+        assert!(hash_plan_file_bounded(
+            "claude",
+            cwd.to_str().unwrap(),
+            path.to_str().unwrap(),
+            Some(tmp.path().to_str().unwrap())
+        )
+        .is_err());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn plan_hash_rejects_outside_domain_file() {
+        let (tmp, cwd, _) = plan_hash_fixture();
+        let path = tmp.path().join("other/plan.md");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, "plan").unwrap();
+        assert!(hash_plan_file_bounded(
+            "claude",
+            cwd.to_str().unwrap(),
+            path.to_str().unwrap(),
+            Some(tmp.path().to_str().unwrap())
+        )
+        .is_err());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn plan_hash_rejects_final_symlink() {
+        let (tmp, cwd, plans) = plan_hash_fixture();
+        let target = plans.join("target.md");
+        std::fs::write(&target, "plan").unwrap();
+        let link = plans.join("link.md");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        assert!(hash_plan_file_bounded(
+            "claude",
+            cwd.to_str().unwrap(),
+            link.to_str().unwrap(),
+            Some(tmp.path().to_str().unwrap())
+        )
+        .is_err());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn plan_hash_rejects_intermediate_symlink() {
+        let (tmp, cwd, plans) = plan_hash_fixture();
+        let target = plans.join("real");
+        std::fs::create_dir(&target).unwrap();
+        std::fs::write(target.join("plan.md"), "plan").unwrap();
+        let link = plans.join("link");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        assert!(hash_plan_file_bounded(
+            "claude",
+            cwd.to_str().unwrap(),
+            link.join("plan.md").to_str().unwrap(),
+            Some(tmp.path().to_str().unwrap())
+        )
+        .is_err());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn plan_hash_rejects_hard_link() {
+        let (tmp, cwd, plans) = plan_hash_fixture();
+        let target = plans.join("target.md");
+        let link = plans.join("link.md");
+        std::fs::write(&target, "plan").unwrap();
+        std::fs::hard_link(&target, &link).unwrap();
+        assert!(hash_plan_file_bounded(
+            "claude",
+            cwd.to_str().unwrap(),
+            link.to_str().unwrap(),
+            Some(tmp.path().to_str().unwrap())
+        )
+        .is_err());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn plan_hash_rejects_directory() {
+        let (tmp, cwd, plans) = plan_hash_fixture();
+        let path = plans.join("dir.md");
+        std::fs::create_dir(&path).unwrap();
+        assert!(hash_plan_file_bounded(
+            "claude",
+            cwd.to_str().unwrap(),
+            path.to_str().unwrap(),
+            Some(tmp.path().to_str().unwrap())
+        )
+        .is_err());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn plan_hash_accepts_exactly_two_mib() {
+        let (tmp, cwd, plans) = plan_hash_fixture();
+        let path = plans.join("limit.md");
+        std::fs::File::create(&path)
+            .unwrap()
+            .set_len(2 * 1024 * 1024)
+            .unwrap();
+        assert!(hash_plan_file_bounded(
+            "claude",
+            cwd.to_str().unwrap(),
+            path.to_str().unwrap(),
+            Some(tmp.path().to_str().unwrap())
+        )
+        .is_ok());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn plan_hash_rejects_two_mib_plus_one_byte() {
+        let (tmp, cwd, plans) = plan_hash_fixture();
+        let path = plans.join("over-limit.md");
+        std::fs::File::create(&path)
+            .unwrap()
+            .set_len(2 * 1024 * 1024 + 1)
+            .unwrap();
+        assert!(hash_plan_file_bounded(
+            "claude",
+            cwd.to_str().unwrap(),
+            path.to_str().unwrap(),
+            Some(tmp.path().to_str().unwrap())
+        )
+        .is_err());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn plan_hash_rejects_oversized_file() {
+        let (tmp, cwd, plans) = plan_hash_fixture();
+        let path = plans.join("large.md");
+        // 稀疏文件避免分配大块内存；具体上限尚未提供。
+        std::fs::File::create(&path)
+            .unwrap()
+            .set_len(1024 * 1024 * 1024)
+            .unwrap();
+        assert!(hash_plan_file_bounded(
+            "claude",
+            cwd.to_str().unwrap(),
+            path.to_str().unwrap(),
+            Some(tmp.path().to_str().unwrap())
+        )
+        .is_err());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn plan_hash_rejects_fifo_without_blocking() {
+        use std::os::unix::ffi::OsStrExt;
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        let (tmp, cwd, plans) = plan_hash_fixture();
+        let fifo = plans.join("fifo.md");
+        let name = std::ffi::CString::new(fifo.as_os_str().as_bytes()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let rejected = hash_plan_file_bounded(
+                "claude",
+                cwd.to_str().unwrap(),
+                fifo.to_str().unwrap(),
+                Some(tmp.path().to_str().unwrap()),
+            )
+            .is_err();
+            let _ = tx.send(rejected);
+        });
+        assert!(rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("FIFO 摘要调用发生阻塞"));
     }
 
     // ==== read_file_safe ====
@@ -1452,34 +2040,164 @@ mod tests {
         );
     }
 
-    /// 双阈值（进度台账 #11）：文本 500KB 上限、图片 5MB 上限——
-    /// 各造阈值两侧样本，图片在「文本会拒」的体量下必须放行
+    /// T09 Minor：OS 错误按类型映射——权限不足不得冒充「不存在」。
     #[test]
-    fn read_file_safe_enforces_dual_size_thresholds() {
+    fn fs_error_reason_keeps_not_found_permission_and_io_distinct() {
+        use std::io::{Error, ErrorKind};
+        assert_eq!(
+            fs_error_reason(&Error::from(ErrorKind::NotFound)),
+            FileRejectReason::NotFound
+        );
+        assert_eq!(
+            fs_error_reason(&Error::from(ErrorKind::PermissionDenied)),
+            FileRejectReason::PermissionDenied
+        );
+        assert_eq!(
+            fs_error_reason(&Error::from(ErrorKind::Other)),
+            FileRejectReason::Io
+        );
+        // 对外原因码：permission_denied 与 not_found 可区分（前端据此给不同文案）
+        assert_eq!(
+            serde_json::to_string(&FileRejectReason::PermissionDenied).unwrap(),
+            "\"permission_denied\""
+        );
+    }
+
+    /// T09 Minor 真机分支：目录不可遍历时 canonicalize 报权限不足，而不是「不存在」。
+    /// root 会绕过权限位（此时 result 为 Ok），故仅在环境确实拒绝时断言原因码。
+    #[cfg(unix)]
+    #[test]
+    fn read_file_safe_reports_permission_denied_for_inaccessible_directory() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("locked");
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::write(dir.join("secret.txt"), "x").unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let result = read_file_safe(tmp.path().to_str().unwrap(), "locked/secret.txt", None);
+        // 恢复权限（tempdir Drop 需要遍历/删除）
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        if let Err(reason) = result {
+            assert_eq!(reason, FileRejectReason::PermissionDenied);
+        }
+    }
+
+    /// 文本、常见图片与 TIFF 共用 20 MiB：limit−1 / limit 可完整读取，limit+1 拒绝。
+    #[test]
+    fn read_file_safe_enforces_unified_20_mib_limit() {
         let tmp = tempfile::tempdir().unwrap();
         let cwd = tmp.path().to_str().unwrap();
-        // 文本：500KB 恰好放行、+1 字节拒绝
-        let txt = tmp.path().join("big.txt");
-        std::fs::write(&txt, vec![b'a'; 500 * 1024]).unwrap();
-        assert!(
-            read_file_safe(cwd, txt.to_str().unwrap(), Some(cwd)).is_ok(),
-            "恰 500KB 放行"
+        for (name, expected_mime) in [
+            ("big.txt", "text/plain"),
+            ("pic.png", "image/png"),
+            ("scan.tiff", "image/tiff"),
+            ("scan.tif", "image/tiff"),
+        ] {
+            let path = tmp.path().join(name);
+            for size in [MAX_PREVIEW_BYTES - 1, MAX_PREVIEW_BYTES] {
+                std::fs::write(&path, vec![b'a'; size as usize]).unwrap();
+                let (bytes, mime) = read_file_safe(cwd, path.to_str().unwrap(), Some(cwd)).unwrap();
+                assert_eq!(
+                    bytes.len(),
+                    size as usize,
+                    "{name} 的 {size} 字节必须完整可读"
+                );
+                assert_eq!(mime, expected_mime, "{name} 的 MIME 不得漂移");
+            }
+            std::fs::write(&path, vec![b'a'; MAX_PREVIEW_BYTES as usize + 1]).unwrap();
+            assert_eq!(
+                read_file_safe(cwd, path.to_str().unwrap(), Some(cwd)).unwrap_err(),
+                FileRejectReason::TooLarge,
+                "{name} 超过上限一字节必须拒绝"
+            );
+        }
+    }
+
+    /// A5.2（F7）增长场景：小文件创建 → 复制引用 → 追加至超限 → read_file_safe
+    /// → TooLarge 且无字节返回（无空成功）。有界读取（File::take(max+1)）下
+    /// stat 后增长在读侧被截断探测（超过 max+1 即 TooLarge，无需外部时序缝）。
+    #[test]
+    fn read_file_safe_rejects_growth_beyond_cap_after_stat() {
+        // A5.2（终审 Minor）：经 stat→read 定序缝的真实「读取时增长」覆盖——
+        // 调用前文件恰在上限内（stat 可见通过），缝内在读取前追加超限，
+        // 断言有界读取在读侧截断探测为 TooLarge 且无字节返回。
+        let tmp = tempfile::tempdir().unwrap();
+        let cwd = tmp.path().to_str().unwrap();
+        let txt = tmp.path().join("grow.txt");
+        std::fs::write(&txt, vec![b'a'; MAX_PREVIEW_BYTES as usize]).unwrap();
+        {
+            let grown = txt.clone();
+            let _guard = install_stat_read_mutator(Some(std::rc::Rc::new(move |_| {
+                let bigger: Vec<u8> = vec![b'a'; MAX_PREVIEW_BYTES as usize + 1];
+                let _ = std::fs::write(&grown, bigger);
+            })));
+            match read_file_safe(cwd, txt.to_str().unwrap(), Some(cwd)) {
+                Err(FileRejectReason::TooLarge) => {}
+                Err(other) => panic!("stat 后增长超限必须 TooLarge，实际 {other:?}"),
+                Ok((bytes, _)) => panic!(
+                    "stat 后增长超限必须拒绝且无字节返回，实际返回 {} 字节",
+                    bytes.len()
+                ),
+            }
+        }
+        // 图片也走同一 20 MiB 上限（缝内追加）。
+        let png = tmp.path().join("grow.png");
+        std::fs::write(&png, vec![0u8; MAX_PREVIEW_BYTES as usize]).unwrap();
+        {
+            let grown = png.clone();
+            let _guard = install_stat_read_mutator(Some(std::rc::Rc::new(move |_| {
+                let bigger: Vec<u8> = vec![0u8; MAX_PREVIEW_BYTES as usize + 1];
+                let _ = std::fs::write(&grown, bigger);
+            })));
+            match read_file_safe(cwd, png.to_str().unwrap(), Some(cwd)) {
+                Err(FileRejectReason::TooLarge) => {}
+                Err(other) => panic!("图片 stat 后增长超限必须 TooLarge，实际 {other:?}"),
+                Ok((bytes, _)) => panic!(
+                    "图片 stat 后增长超限必须拒绝且无字节返回，实际返回 {} 字节",
+                    bytes.len()
+                ),
+            }
+        }
+    }
+
+    /// A5.2（F7）：实际读取硬上限合同。
+    /// 合同点 = stat 后增长超限明确拒绝（读后 bytes.len() > max → TooLarge）；
+    /// 可观察面 = 当前实现 stat 与 `fs::read` 为相邻 syscall 且无注入缝（外部
+    /// 时序不可控），故本用例钉住可达面（恰上限完整可读 / stat 可见超限明确
+    /// 拒绝 TooLarge / 非空文件无空成功）；stat 后增长的注入形态留待实现侧
+    /// 补缝（读后上限校验）后以同形样本转 RED→GREEN。
+    /// 既有回归面（不重写断言，仅名称核对）：`read_file_safe_enforces_unified_20_mib_limit`
+    /// （统一上限三点样本）、`read_file_safe_allows_outside_project_and_home`
+    /// （原限制目录隔离已取消、普通文件可读）；认证/响应头（CSP/nosniff/
+    /// no-store）/HTML iframe 沙箱/D21 创建路径保护由 codex_ipc_remote 集成面
+    /// 既有用例覆盖（file 端点统一 403 + reason 序列化）。
+    #[test]
+    fn read_file_safe_f7_hard_cap_contract() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cwd = tmp.path().to_str().unwrap();
+        // 恰上限：可读且读取字节数 == stat 尺寸（实际读取有限）。
+        let txt = tmp.path().join("exact.txt");
+        std::fs::write(&txt, vec![b'a'; MAX_PREVIEW_BYTES as usize]).unwrap();
+        let (bytes, _) = read_file_safe(cwd, txt.to_str().unwrap(), Some(cwd)).unwrap();
+        assert_eq!(bytes.len(), MAX_PREVIEW_BYTES as usize, "恰上限完整可读");
+        assert!(!bytes.is_empty(), "非空文件无空成功");
+        // 上限 + 1（stat 可见）：明确 TooLarge（非 Io/NotFound 误报）。
+        std::fs::write(&txt, vec![b'a'; MAX_PREVIEW_BYTES as usize + 1]).unwrap();
+        assert_eq!(
+            read_file_safe(cwd, txt.to_str().unwrap(), Some(cwd)).unwrap_err(),
+            FileRejectReason::TooLarge,
+            "stat 可见超限明确拒绝（TooLarge）"
         );
-        std::fs::write(&txt, vec![b'a'; 500 * 1024 + 1]).unwrap();
-        assert!(
-            read_file_safe(cwd, txt.to_str().unwrap(), Some(cwd)).is_err(),
-            "超 500KB 拒"
-        );
-        // 图片：600KB（超文本上限、低于图片上限）必须放行；>5MB 拒
-        let png = tmp.path().join("pic.png");
-        std::fs::write(&png, vec![0u8; 600 * 1024]).unwrap();
+        // 图片同样为 20 MiB 恰上限 / +1。
+        let png = tmp.path().join("exact.png");
+        std::fs::write(&png, vec![0u8; MAX_PREVIEW_BYTES as usize]).unwrap();
         let (bytes, mime) = read_file_safe(cwd, png.to_str().unwrap(), Some(cwd)).unwrap();
+        assert_eq!(bytes.len(), MAX_PREVIEW_BYTES as usize);
         assert_eq!(mime, "image/png");
-        assert_eq!(bytes.len(), 600 * 1024);
-        std::fs::write(&png, vec![0u8; 5 * 1024 * 1024 + 1]).unwrap();
-        assert!(
-            read_file_safe(cwd, png.to_str().unwrap(), Some(cwd)).is_err(),
-            "超 5MB 拒"
+        std::fs::write(&png, vec![0u8; MAX_PREVIEW_BYTES as usize + 1]).unwrap();
+        assert_eq!(
+            read_file_safe(cwd, png.to_str().unwrap(), Some(cwd)).unwrap_err(),
+            FileRejectReason::TooLarge
         );
     }
 
@@ -1746,6 +2464,8 @@ mod tests {
         assert_eq!(mime_from_ext("unknownxyz"), "text/plain");
         // 大写扩展名（IMG.PNG 实测形态）不误判为文本
         assert_eq!(mime_from_ext("PNG"), "image/png");
+        assert_eq!(mime_from_ext("tif"), "image/tiff");
+        assert_eq!(mime_from_ext("TIFF"), "image/tiff");
     }
 
     /// 产物扩展名白名单（纯函数）：可预览类放行、二进制交换格式与无扩展名拒绝、
@@ -1901,6 +2621,7 @@ mod tests {
             tool_name: Some("ExitPlanMode".into()),
             tool_args: None,
             collapsed: false,
+            event_id: None,
             media: Vec::new(),
             blocks: Vec::new(),
         };
@@ -3580,8 +4301,8 @@ mod tests {
             );
         }
         for (relative, limit) in [
-            ("other-volume/.dsh/oversize.txt", 500 * 1024),
-            ("other-volume/.dsh/oversize.png", 5 * 1024 * 1024),
+            ("other-volume/.dsh/oversize.txt", MAX_PREVIEW_BYTES),
+            ("other-volume/.dsh/oversize.png", MAX_PREVIEW_BYTES),
         ] {
             let path = tmp.path().join(relative);
             std::fs::File::create(&path)

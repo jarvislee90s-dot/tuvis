@@ -30,7 +30,7 @@ function setBrowserLanguage(tags: string[]) {
 }
 
 function okSessions(totalCount = 0): SessionsResponse {
-  return { sessions: [], totalCount, waitingCount: 0 };
+  return { hostId: "language-host", sessions: [], totalCount, waitingCount: 0 };
 }
 
 /** 安装脚本化 EventSource：连接建立即送达首帧快照（模拟服务端首帧，Board.test 同款）。 */
@@ -59,7 +59,13 @@ function stubStatefulFetch(desktopLanguage: unknown) {
       if (url === "/m/api/v1/host") {
         return new Response(
           JSON.stringify({
-            host: { name: "M", platform: "macos", version: "0.0.0", bootId: "b" },
+            host: {
+              hostId: "language-host",
+              name: "M",
+              platform: "macos",
+              version: "0.0.0",
+              bootId: "b",
+            },
             enabledTools: [],
             installedTools: [],
             desktopLanguage,
@@ -212,7 +218,13 @@ describe("Board 连接时语言重评估（C-4 消费接线）", () => {
       releaseHost = resolve;
     });
     const staleLedgerView = {
-      host: { name: "M", platform: "macos", version: "0.0.0", bootId: "b" },
+      host: {
+        hostId: "language-host",
+        name: "M",
+        platform: "macos",
+        version: "0.0.0",
+        bootId: "b",
+      },
       enabledTools: [],
       installedTools: [],
       desktopLanguage: "zh",

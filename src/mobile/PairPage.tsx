@@ -9,6 +9,7 @@ interface PairPageProps {
    *  表单，区分「探测中」与「未配对」（实测走隧道探测有一二十秒延迟，探测期
    *  出密码页像「时滞掉线」）；探测完成（true/false）后按状态正常渲染 */
   probing?: boolean;
+  titleRef?: React.RefObject<HTMLHeadingElement | null>;
 }
 
 type PairStatus = "idle" | "pairing" | "ok";
@@ -18,7 +19,7 @@ type PairStatus = "idle" | "pairing" | "ok";
 // 错误文案按 /pair/pin 响应分診（401 invalid_pin+remaining / 429 retryAfter /
 // pin_not_set / cap_full / 网络异常），逐字口径见 describePairError。
 // 文案走 mobile.pair.* 双语键（三终端语言自适应 M5）；P8f 双态配色与 Board.tsx 同口径。
-export default function PairPage({ onPaired, probing = false }: PairPageProps) {
+export default function PairPage({ onPaired, probing = false, titleRef }: PairPageProps) {
   const [pin, setPin] = useState("");
   const [status, setStatus] = useState<PairStatus>("idle");
   const [msg, setMsg] = useState(""); // 错误/提示行
@@ -71,7 +72,9 @@ export default function PairPage({ onPaired, probing = false }: PairPageProps) {
   return (
     <div className="flex min-h-screen flex-col items-center justify-center bg-[var(--pg)] px-6 text-[var(--tx)]">
       <div className="w-full max-w-xs">
-        <h1 className="text-xl font-semibold text-[var(--tx)]">{i18n.t("mobile.pair.title")}</h1>
+        <h1 ref={titleRef} tabIndex={-1} className="text-xl font-semibold text-[var(--tx)]">
+          {i18n.t("mobile.pair.title")}
+        </h1>
         {/* M5 P3-b：探测期（paired===null）渲染连接指示器而非密码表单——区分
             「探测中」与「未配对」，隧道场景探测可达一二十秒；副标题随态切换 */}
         {probing ? (
