@@ -101,6 +101,7 @@ export default function DshApprovalCard({
           row.tool === "bash" &&
           item.toolName === row.tool &&
           (scope === "danger-full-access" || scope === "workspace-write") &&
+          row.sandboxPermission === scope &&
           item.sandboxPermission === row.sandboxPermission &&
           item.fullAccess === row.fullAccess &&
           row.fullAccess === (scope === "danger-full-access") &&
