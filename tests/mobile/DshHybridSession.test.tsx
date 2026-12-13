@@ -59,6 +59,7 @@ const draft = "先保留草稿，读完子任务再发送\n第二行也要保留
 let selectedSession: Session;
 let approvalPending = false;
 let liveCall: string | null = null;
+let omitScope = false;
 let decisionBody: unknown;
 let lostReply = false;
 const decidePath = "/m/api/v1/dsh/approvals/decide";
@@ -85,6 +86,7 @@ beforeEach(() => {
   selectedSession = parent;
   approvalPending = false;
   liveCall = null;
+  omitScope = false;
   lostReply = false;
   decisionBody = null;
   strictPaths = new Set();
@@ -154,7 +156,7 @@ beforeEach(() => {
                         kind: "dshApproval",
                         fullAccess: true,
                         callId: "call-1",
-                        sandboxPermission: "danger-full-access",
+                        sandboxPermission: omitScope ? undefined : "danger-full-access",
                       },
                     ],
                   },
@@ -206,7 +208,7 @@ beforeEach(() => {
                   eventId: "event-1",
                   toolName: "bash",
                   fullAccess: true,
-                  sandboxPermission: "danger-full-access",
+                  sandboxPermission: omitScope ? undefined : "danger-full-access",
                   receivedAtMs: 10,
                 },
               ]
@@ -279,6 +281,16 @@ it.each([
   });
   expect(callsTo(decidePath)).toHaveLength(1);
   expect(within(card).queryByRole("button", { name: "允许一次" })).toBeNull();
+});
+
+it("实时请求和转写都缺少明确的权限范围时，不凭 fullAccess 推断可批准", async () => {
+  approvalPending = true;
+  liveCall = "call-1";
+  omitScope = true;
+  await openParent({ ...parent, status: "waiting" });
+  const card = await screen.findByTestId("dsh-approval-card");
+  expect(within(card).getAllByRole("button")).toEqual([screen.getByTestId("dsh-pending-console")]);
+  expect(callsTo(decidePath)).toHaveLength(0);
 });
 
 it("同工具不同调用不生成审批写入口", async () => {
