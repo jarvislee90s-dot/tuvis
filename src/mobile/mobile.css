@@ -1943,16 +1943,56 @@ html[data-ui-scale="125"] {
   }
 }
 
-/* 展开时只让当前问答占用限高层。闭合布局与卡片挂载点保持不变。 */
-.question-sheet-content,
-.question-sheet-content [data-question-sheet-branch]:not([hidden]),
-.question-sheet-content [data-question-sheet-card] {
-  display: flex;
-  flex-direction: column;
-  flex: 1 1 auto;
-  min-height: 0;
+/* 门户挂在 body 下，不能依赖应用根节点继承的文字颜色。 */
+.session-options-overlay,
+.session-options-sheet,
+.session-options-head,
+.session-options-field-label {
+  color: var(--tx);
 }
 
+.conversation-stack {
+  display: flex;
+  flex: 1 1 0%;
+  flex-direction: column;
+  min-height: 0;
+  min-width: 0;
+  overflow-y: auto;
+}
+.conversation-stack > .conversation-history {
+  min-height: min(14dvh, 96px);
+}
+.interaction-card {
+  min-width: 0;
+  color: var(--tx);
+  overflow-wrap: anywhere;
+}
+.interaction-card .approval-choice {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  min-height: 44px;
+  padding: 7px 10px;
+  border: 1px solid var(--stroke);
+  border-radius: 9px;
+  color: var(--tx);
+  background: var(--input-surface);
+  text-align: start;
+  font-size: 14px;
+  white-space: normal;
+}
+.interaction-card .approval-choice:enabled:hover {
+  background: var(--control-fill);
+  border-color: var(--control-edge);
+}
+.interaction-card .approval-choice:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 1px;
+}
+.question-sheet-content {
+  flex: none;
+}
 .question-sheet-content > :not([data-question-sheet-branch], [data-question-sheet-card]),
 .question-sheet-content
   [data-question-sheet-branch]
@@ -1960,12 +2000,127 @@ html[data-ui-scale="125"] {
   display: none;
 }
 
-.question-sheet-content [data-question-sheet-body] {
-  min-height: 0;
-  overflow-y: auto;
-  overscroll-behavior: contain;
+/* 各通道共用输入面和动作行。未知能力不占位，长值在图标之间自然换行。 */
+textarea.composer-text {
+  display: block;
+  width: 100%;
+  min-height: 62px;
+  padding: 9px 12px;
+  border: 1px solid var(--control-edge);
+  border-radius: 12px;
+  background: var(--input-surface);
 }
-
-.question-sheet-content [data-question-sheet-actions] {
+textarea.composer-text:focus-visible,
+.composer-summary:focus-visible,
+.composer-entry:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 2px;
+}
+.composer-toolrow,
+.composer-context {
+  display: flex;
+  min-width: 0;
+  align-items: center;
+  gap: 8px;
+}
+.composer-context {
+  flex-wrap: wrap;
+}
+.composer-toolrow {
+  margin-top: 8px;
+}
+.composer-toolrow .composer-primary {
   flex: none;
+  margin-inline-start: auto;
+}
+.composer-summary {
+  display: flex;
+  flex: 1 1 auto;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+  max-width: 100%;
+  min-height: 35px;
+  padding: 6px 9px;
+  border: 1px solid var(--stroke);
+  border-radius: 10px;
+  background: var(--control-fill);
+  color: var(--tx);
+  text-align: start;
+  font-size: 12px;
+  line-height: 1.45;
+  white-space: normal;
+  flex-wrap: nowrap;
+}
+.composer-summary > span {
+  flex: 1;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.composer-summary > svg {
+  flex: none;
+  color: var(--accent-label);
+}
+.composer-entry {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 5px 10px;
+  border-radius: 999px;
+  border: 1px solid var(--stroke);
+  background: var(--control-fill);
+  color: var(--accent-label);
+  font-size: 12px;
+}
+.composer-summary:hover,
+.composer-entry:hover {
+  border-color: var(--control-edge);
+}
+.composer-mode-dialog[open] {
+  display: flex;
+  flex-direction: column;
+}
+.composer-mode-dialog {
+  width: min(100%, 520px);
+  max-height: min(88dvh, 680px);
+  background: var(--surface-overlay);
+  border: 1px solid var(--control-edge);
+  border-radius: 16px;
+  box-shadow: var(--sh);
+}
+.composer-queue-row {
+  min-width: 0;
+  flex-wrap: wrap;
+  gap: 6px;
+  padding: 6px 8px;
+  border-radius: 10px;
+  border-inline-start: 3px solid var(--accent-edge);
+  overflow-wrap: anywhere;
+}
+.composer-queue-row button {
+  border: 1px solid var(--stroke);
+  border-radius: 8px;
+  padding: 3px 7px;
+  background: var(--surface-conversation);
+  color: var(--tx);
+  font-size: 12px;
+}
+.composer-queue-row button:enabled:hover {
+  border-color: var(--control-edge);
+  color: var(--accent-label);
+}
+@media (max-width: 520px) {
+  dialog.composer-mode-dialog {
+    margin-bottom: 0;
+    border-radius: 16px 16px 0 0;
+  }
+}
+@media (pointer: coarse) {
+  .composer-toolrow .ui-button,
+  .composer-summary,
+  .composer-entry,
+  .composer-queue-row button {
+    min-height: 44px;
+    min-width: 44px;
+  }
 }

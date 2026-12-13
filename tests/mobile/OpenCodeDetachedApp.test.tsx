@@ -21,6 +21,13 @@ interface BoardControls {
   onOpenHistory: () => void;
 }
 interface DetailProps {
+  workspaceKey: string;
+  onWindowHeaderChange: (value: {
+    key: string;
+    project: string;
+    unknown: boolean;
+    status: string;
+  }) => void;
   session: TestSession;
   windowDetached: boolean;
   onWindowIdentityChanged: (identity: string) => void;
@@ -120,6 +127,40 @@ afterEach(() => {
   controls.mounts = 0;
   controls.archiveChanged = null;
   vi.unstubAllGlobals();
+});
+
+it("同 SID 换窗时顶栏只采用目标窗口的目录、PID 和未知状态", () => {
+  render(<App />);
+  act(() => {
+    controls.board.onPaired();
+    controls.board.onHostIdentity("fixture-host");
+  });
+  const row = {
+    id: "same",
+    agentType: "opencode",
+    windowIdentity: "a",
+    pid: 81,
+    lastActivityAt: "",
+  };
+  act(() => controls.board.onOpenSession(row));
+  expect(
+    screen.getByText(i18n.t("mobile.status.windowLabel", { pid: 81 }), { exact: false })
+  ).toBeTruthy();
+  expect(screen.getByTestId("workspace-status-dot").className).toContain("--mut");
+  act(() =>
+    controls.detail.onWindowHeaderChange({
+      key: controls.detail.workspaceKey,
+      project: "project-A",
+      unknown: false,
+      status: "idle",
+    })
+  );
+  expect(screen.getByText("project-A")).toBeTruthy();
+  act(() => controls.board.onOpenSession({ ...row, windowIdentity: "b", pid: 82 }));
+  expect(screen.queryByText("project-A")).toBeNull();
+  expect(
+    screen.getByText(i18n.t("mobile.status.windowLabel", { pid: 82 }), { exact: false })
+  ).toBeTruthy();
 });
 
 describe("App 扫描行 → 原生行升级", () => {

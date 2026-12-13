@@ -56,7 +56,10 @@ pub(crate) fn claude_native_binding_for_mark(
 #[cfg(target_os = "macos")]
 pub(crate) fn claude_closed_question_calls(
     sid: &str,
-) -> Vec<claude_pending::ClaudeClosedQuestionCall> {
+) -> (
+    Vec<claude_pending::ClaudeClosedQuestionCall>,
+    Option<claude_pending::Replacement>,
+) {
     claude_pending::closed_calls_for_session(sid)
 }
 
@@ -666,6 +669,8 @@ fn native_opencode_pending_evidence(sid: &str, limit: usize) -> Option<String> {
     opencode_native_pending_from_rows(&rows)
 }
 
+use crate::services::dsh_control::question_events::SandboxPermission;
+
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SessionMessage {
@@ -723,8 +728,18 @@ pub enum MediaKind {
     rename_all_fields = "camelCase"
 )]
 pub enum SessionMessageBlock {
-    Text { text: String },
-    Media { ref_id: String },
+    Text {
+        text: String,
+    },
+    Media {
+        ref_id: String,
+    },
+    /// 只读提示。只传已识别的权限范围，不透传原始审批理由或审批标识。
+    DshApproval {
+        call_id: String,
+        sandbox_permission: Option<SandboxPermission>,
+        full_access: bool,
+    },
 }
 
 /// 计划标签（批次丙 T4）：codex 的「计划」是**含 `<proposed_plan>…</proposed_plan>`
@@ -1792,6 +1807,146 @@ pub(crate) fn dsh_open_turn(root: &Path, session_id: &str) -> Result<Option<Stri
     })
 }
 
+/// 写入前核对正式日志。日志不产生动作，只能否决已由同一 Peer 收到的实时请求。
+pub(crate) fn dsh_approval_pending(
+    root: &Path,
+    session_id: &str,
+    call: &str,
+    tool: &str,
+    permission: SandboxPermission,
+) -> bool {
+    use crate::monitor::dsh::log;
+    visit_dsh_generations(root, session_id, true, |dir, version, _| {
+        let read = log::read_best_generation(dir)?;
+        if read.torn_frames != 0
+            || read.version != version
+            || log::parse_header(&read.text)?.id != session_id
+        {
+            return Some(false);
+        }
+        let events = log::parse_events(&read.text);
+        if events.len()
+            != read
+                .text
+                .lines()
+                .filter(|line| !line.trim().is_empty())
+                .count()
+        {
+            return Some(false);
+        }
+        Some(dsh_matches_pending_approval(
+            &events, call, tool, permission,
+        ))
+    })
+    .unwrap_or(false)
+}
+
+/// 以本回合唯一的正式 tool/call 为准，不能将只供展示的去重结果当成写入依据。
+fn dsh_matches_pending_approval(
+    events: &[crate::monitor::dsh::log::DshEvent],
+    call: &str,
+    tool: &str,
+    permission: SandboxPermission,
+) -> bool {
+    use serde_json::Value;
+    let Some(start) = events
+        .iter()
+        .rposition(|e| matches!(e.kind.as_str(), "turn/start" | "turn/end"))
+    else {
+        return false;
+    };
+    if events[start].kind != "turn/start" || call.trim().is_empty() {
+        return false;
+    }
+    let mut official = None;
+    let mut embedded = None;
+    let mut pending = std::collections::HashMap::new();
+    let mut decided = std::collections::HashSet::new();
+    let arguments = |block: &Value| -> Option<Value> {
+        if block.get("name")?.as_str()? != tool {
+            return None;
+        }
+        let args = match block.get("arguments")? {
+            Value::String(text) => serde_json::from_str::<Value>(text).ok()?,
+            args => args.clone(),
+        };
+        if args.get("command")?.as_str()?.trim().is_empty() {
+            return None;
+        }
+        let scope = match permission {
+            SandboxPermission::DangerFullAccess => "danger-full-access",
+            SandboxPermission::WorkspaceWrite => "workspace-write",
+        };
+        (args.get("sandbox_permissions")?.as_str()? == scope).then_some(args)
+    };
+    for event in &events[start + 1..] {
+        let data = &event.data;
+        let same_call = data.get("callId").and_then(Value::as_str) == Some(call);
+        match event.kind.as_str() {
+            "tool/call" if same_call => {
+                let Some(args) = arguments(data) else {
+                    return false;
+                };
+                if official.replace(args).is_some() {
+                    return false;
+                }
+            }
+            "assistant/message" => {
+                for block in data
+                    .pointer("/message/content")
+                    .and_then(Value::as_array)
+                    .into_iter()
+                    .flatten()
+                {
+                    if block["type"] != "tool-call" || block["id"] != call {
+                        continue;
+                    }
+                    let Some(args) = arguments(block) else {
+                        return false;
+                    };
+                    if embedded.as_ref().is_some_and(|old| old != &args) {
+                        return false;
+                    }
+                    embedded = Some(args);
+                }
+            }
+            "approval/asked" if same_call => {
+                let Some(id) = data
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .filter(|v| !v.trim().is_empty())
+                else {
+                    return false;
+                };
+                if official.is_none() || decided.contains(id) || pending.insert(id, data).is_some()
+                {
+                    return false;
+                }
+            }
+            "approval/decided" => {
+                let Some(id) = data.get("id").and_then(Value::as_str) else {
+                    return false;
+                };
+                pending.remove(id);
+                decided.insert(id);
+            }
+            "tool/result" if same_call => return false,
+            _ => {}
+        }
+    }
+    if official.is_none() || (embedded.is_some() && embedded != official) || pending.len() != 1 {
+        return false;
+    }
+    pending.values().any(|data| {
+        data["toolName"] == tool
+            && data
+                .get("reason")
+                .and_then(Value::as_str)
+                .and_then(SandboxPermission::from_reason)
+                == Some(permission)
+    })
+}
+
 fn visit_dsh_generations<T>(
     root: &Path,
     session_id: &str,
@@ -2107,9 +2262,37 @@ fn map_dsh_events(events: &[crate::monitor::dsh::log::DshEvent]) -> Vec<SessionM
     let mut seen_calls: std::collections::HashSet<String> = std::collections::HashSet::new();
     let mut present_calls = std::collections::HashMap::new();
     let mut seen_delivery = std::collections::HashSet::new();
+    let mut current_calls: std::collections::HashMap<&str, (usize, Option<&str>)> =
+        std::collections::HashMap::new();
+    let mut pending = std::collections::HashMap::new();
+    let mut active = false;
     for e in events {
         let ts = e.time;
         match e.kind.as_str() {
+            "turn/start" | "turn/end" => {
+                active = e.kind == "turn/start";
+                current_calls.clear();
+                pending.clear();
+            }
+            "approval/asked" if active => {
+                let field = |key: &str| e.data.get(key)?.as_str().filter(|v| !v.is_empty());
+                let (Some(id), Some(call), Some(tool)) =
+                    (field("id"), field("callId"), field("toolName"))
+                else {
+                    continue;
+                };
+                if let Some(&(row, Some(name))) = current_calls.get(call) {
+                    if name == tool {
+                        let permission = field("reason").and_then(SandboxPermission::from_reason);
+                        pending.insert(id, (row, call, permission));
+                    }
+                }
+            }
+            "approval/decided" => {
+                if let Some(id) = e.data.get("id").and_then(|v| v.as_str()) {
+                    pending.remove(id);
+                }
+            }
             "user/message" => {
                 if e.data.pointer("/source/kind").and_then(|v| v.as_str()) != Some("user") {
                     continue; // agent-instructions / plugin / skill-catalog 注入，过滤（M0 F8）
@@ -2157,6 +2340,7 @@ fn map_dsh_events(events: &[crate::monitor::dsh::log::DshEvent]) -> Vec<SessionM
                                 if !seen_calls.insert(id.to_string()) {
                                     continue;
                                 }
+                                current_calls.insert(id, (out.len(), name));
                                 if name == Some("present") {
                                     present_calls.insert(id, out.len());
                                 }
@@ -2193,6 +2377,7 @@ fn map_dsh_events(events: &[crate::monitor::dsh::log::DshEvent]) -> Vec<SessionM
                     if !seen_calls.insert(id.to_string()) {
                         continue;
                     }
+                    current_calls.insert(id, (out.len(), name));
                     if name == Some("present") {
                         present_calls.insert(id, out.len());
                     }
@@ -2255,12 +2440,92 @@ fn map_dsh_events(events: &[crate::monitor::dsh::log::DshEvent]) -> Vec<SessionM
             _ => {}
         }
     }
+    for (row, call, sandbox_permission) in pending.into_values() {
+        out[row].blocks.push(SessionMessageBlock::DshApproval {
+            call_id: call.to_owned(),
+            full_access: sandbox_permission == Some(SandboxPermission::DangerFullAccess),
+            sandbox_permission,
+        });
+    }
     out
 }
 
 // ============================================================
 // Claude：~/.claude/projects/<mangled-cwd>/<session-uuid>.jsonl
 // ============================================================
+
+#[cfg(target_os = "macos")]
+#[derive(Debug, PartialEq)]
+pub(crate) enum ClaudeTurn {
+    Active(String),
+    Ended,
+}
+
+/// 只接受当前主会话最近一条真实用户输入的 UUID。工具结果不另起回合，
+/// 尾窗越界、记录不完整或宿主已经结算时均不允许发送 ESC。
+#[cfg(target_os = "macos")]
+pub(crate) fn claude_turn(home: &Path, sid: &str) -> Option<ClaudeTurn> {
+    if sid.is_empty()
+        || !sid
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+    {
+        return None;
+    }
+    let path = find_jsonl_in_projects(home, ".claude", sid).ok()?;
+    let (lines, _) = read_jsonl_lines(&path, 512, 2 * 1024 * 1024, true).ok()?;
+    for line in lines.iter().rev() {
+        let v: serde_json::Value = serde_json::from_str(line).ok()?;
+        if v["isSidechain"] == true {
+            continue;
+        }
+        if (v["type"] == "system" && v["subtype"] == "turn_duration")
+            || (v["type"] == "assistant" && v["message"]["stop_reason"] == "end_turn")
+            || (v["type"] == "user"
+                && crate::monitor::status::is_interrupted_request(&v["message"]["content"]))
+        {
+            return (v["sessionId"] == sid).then_some(ClaudeTurn::Ended);
+        }
+        if v["type"] != "user" || v["isMeta"] == true {
+            continue;
+        }
+        let body = &v["message"]["content"];
+        if body.as_array().is_some_and(|parts| {
+            !parts.is_empty() && parts.iter().all(|p| p["type"] == "tool_result")
+        }) {
+            continue;
+        }
+        if v["sessionId"] != sid
+            || !(body.is_string()
+                || body
+                    .as_array()
+                    .is_some_and(|parts| parts.iter().any(|p| p["type"] == "text")))
+        {
+            return None;
+        }
+        return v["uuid"]
+            .as_str()
+            .filter(|id| !id.trim().is_empty())
+            .map(|id| ClaudeTurn::Active(id.to_owned()));
+    }
+    None
+}
+
+#[cfg(all(test, target_os = "macos"))]
+#[test]
+fn claude_stop_does_not_treat_interrupt_as_new_prompt() {
+    let home = tempfile::tempdir().unwrap();
+    let dir = home.path().join(".claude/projects/test");
+    std::fs::create_dir_all(&dir).unwrap();
+    for content in [
+        "[Request interrupted by user]",
+        "[Request interrupted by user for tool use]",
+    ] {
+        let row = serde_json::json!({"sessionId":"sid","uuid":"interrupt","type":"user","message":{"content":content}});
+        std::fs::write(dir.join("sid.jsonl"), format!("{row}\n")).unwrap();
+        assert_eq!(claude_turn(home.path(), "sid"), Some(ClaudeTurn::Ended));
+    }
+}
 
 fn read_claude_messages_with(
     home: &Path,
@@ -2278,7 +2543,7 @@ fn read_claude_messages_with(
 /// Claude JSONL 行 → 统一条目（纯函数）。行协议：type user/assistant +
 /// message.content（字符串或块数组：text/thinking/tool_use/tool_result）。
 /// isMeta 行是系统注入，跳过；summary/system/file-history-snapshot 等记账行跳过
-fn map_claude_lines(lines: &[String]) -> Vec<SessionMessage> {
+pub(super) fn map_claude_lines(lines: &[String]) -> Vec<SessionMessage> {
     let mut out = Vec::new();
     for line in lines {
         let Ok(v) = serde_json::from_str::<serde_json::Value>(line) else {
@@ -2364,15 +2629,36 @@ fn map_claude_lines(lines: &[String]) -> Vec<SessionMessage> {
                                 .and_then(|x| x.as_str())
                                 .or_else(|| v.get("uuid").and_then(|x| x.as_str()))
                                 .map(|id| format!("claude:tool_use:{id}"));
-                            out.push(
-                                SessionMessage::tool_call(
-                                    tool_summary(name),
-                                    ts,
-                                    name.map(String::from),
-                                    args,
-                                )
-                                .with_event_id(event_id),
-                            );
+                            let card = SessionMessage::tool_call(
+                                tool_summary(name),
+                                ts,
+                                name.map(String::from),
+                                args,
+                            )
+                            .with_event_id(event_id.clone());
+                            // ExitPlanMode 的正文和路径来自同一工具调用。审批只认该事件，
+                            // 不能用更早 Write 的文件卡替代当前计划。
+                            let path = b
+                                .pointer("/input/planFilePath")
+                                .and_then(|v| v.as_str())
+                                .filter(|path| {
+                                    !path.trim().is_empty()
+                                        && name == Some("ExitPlanMode")
+                                        && card.kind == "plan"
+                                        && event_id.is_some()
+                                });
+                            out.push(card);
+                            if let Some(path) = path {
+                                out.push(
+                                    SessionMessage::plan_card(
+                                        "plan-file",
+                                        path.to_owned(),
+                                        ts,
+                                        None,
+                                    )
+                                    .with_event_id(event_id),
+                                );
+                            }
                         }
                         _ => {}
                     }
@@ -5097,6 +5383,32 @@ mod tests {
         std::fs::read_to_string(&p).unwrap_or_else(|e| panic!("读取夹具失败 {p:?}: {e}"))
     }
 
+    #[test]
+    fn dsh_pending_approval_requires_matching_open_call() {
+        let text = dsh_fixture("sample9-v4-approval-pending.sanitized.jsonl");
+        let project = |text: &str| {
+            map_dsh_events(&crate::monitor::dsh::log::parse_events(text))
+                .into_iter()
+                .flat_map(|m| m.blocks)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            project(&text),
+            vec![SessionMessageBlock::DshApproval {
+                call_id: "mock-call-1".into(),
+                sandbox_permission: Some(SandboxPermission::DangerFullAccess),
+                full_access: true
+            }]
+        );
+        assert!(project(&text.replace("approval/asked", "other")).is_empty());
+        assert!(project(&text.replace(r#"toolName": "bash"#, r#"toolName": "other"#)).is_empty());
+        for event in ["approval/decided", "turn/end", "turn/start"] {
+            let close = serde_json::json!({"type":event,"seq":12,"time":1789312075100_i64,
+                "data":{"id":"6513241d-2d17-4104-a25f-ee115140f8e6"}});
+            assert!(project(&format!("{text}\n{close}\n")).is_empty());
+        }
+    }
+
     /// 黄金样本 sample5 映射：真人输入保留、注入（agent-instructions / plugin /
     /// skill-catalog）过滤；同一调用（内嵌块 id 与 tool/call callId 同 id）去重后
     /// 恰好一条 tool-call（fix round 1 Important 2）
@@ -5241,6 +5553,50 @@ mod tests {
         let sess = dsh_root.join("sessions").join("--proj--").join("paged-dir");
         std::fs::create_dir_all(&sess).unwrap();
         std::fs::write(sess.join("session.v3.jsonl.zstd"), &frame).unwrap();
+    }
+
+    #[test]
+    fn dsh_pending_approval_checks_current_generation_and_exact_scope() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let text = dsh_fixture("sample9-v4-approval-pending.sanitized.jsonl");
+        let events = text.split_once('\n').unwrap().1;
+        write_dsh_session_text(root, "session-approval", events);
+        let check =
+            |call, scope| dsh_approval_pending(root, "session-approval", call, "bash", scope);
+        assert!(
+            !check("mock-call-1", SandboxPermission::DangerFullAccess),
+            "脱敏参数不能写入"
+        );
+        let make_args = |command: &str, scope: &str| {
+            serde_json::to_string(
+                &serde_json::json!({"command":command,"sandbox_permissions":scope}).to_string(),
+            )
+            .unwrap()
+        };
+        let marker = r#""<redacted text: 141 chars>""#;
+        let args = make_args("echo approved", "danger-full-access");
+        let events = events.replace(marker, &args);
+        let other = serde_json::json!({"type":"approval/asked","seq":12,
+            "data":{"id":"other","toolName":"bash","callId":"mock-call-1","reason":"escalate sandbox to danger-full-access: other"}});
+        for bad in [
+            events.replace(&args, &make_args("   ", "danger-full-access")),
+            events.replace(&args, &make_args("echo approved", "workspace-write")),
+            events.replacen(&args, &make_args("echo different", "danger-full-access"), 1),
+            events.replace("tool/call", "other/call"),
+            format!("{events}\n{other}\n"),
+        ] {
+            write_dsh_session_text(root, "session-approval", &bad);
+            assert!(!check("mock-call-1", SandboxPermission::DangerFullAccess));
+        }
+        write_dsh_session_text(root, "session-approval", &events);
+        assert!(check("mock-call-1", SandboxPermission::DangerFullAccess));
+        assert!(!check("other-call", SandboxPermission::DangerFullAccess));
+        assert!(!check("mock-call-1", SandboxPermission::WorkspaceWrite));
+        let decided = serde_json::json!({"type":"approval/decided","seq":12,
+            "data":{"id":"6513241d-2d17-4104-a25f-ee115140f8e6","outcome":"rejected"}});
+        write_dsh_session_text(root, "session-approval", &format!("{events}\n{decided}\n"));
+        assert!(!check("mock-call-1", SandboxPermission::DangerFullAccess));
     }
 
     #[test]

@@ -17,6 +17,7 @@
 // - **结果只以原生为准**：`confirmed`/`settled`/409 都只说「以原生投影为准」，
 //   不判断是哪一端先完成的；未确认只给只读核对，**没有重发入口**；
 // - 动作/表单/会话/代际串味一律不互改状态（`epochRef` 闸）。
+import QuestionOptions from "./QuestionOptions";
 import { useCallback, useLayoutEffect, useMemo, useRef, useState, type ReactElement } from "react";
 import i18n from "@/i18n";
 import InteractiveCard, { toneTokens } from "./InteractiveCard";
@@ -407,10 +408,7 @@ export default function OpenCodeQuestionGroupCard({
         }
         dataAttributes={{ "form-id": form.id, readonly: "true" }}
       >
-        <p
-          data-testid="opencode-q-unsupported"
-          className="mt-1 text-xs text-amber-700 dark:text-amber-300"
-        >
+        <p data-testid="opencode-q-unsupported" className="mt-1 text-xs text-[var(--status-warn)]">
           {i18n.t("mobile.openCodeNative.questions.unsupported", {
             fields: unsupportedList(form),
           })}
@@ -507,8 +505,8 @@ export default function OpenCodeQuestionGroupCard({
 
       {/* 选项漂移：旧答案待核对（可见、不可提交）；下方每题另有逐字段标记 */}
       {staleKeys.length > 0 && (
-        <div className="mt-1 rounded-lg bg-amber-500/10 px-2 py-1">
-          <p data-testid="opencode-q-stale" className="text-amber-700 dark:text-amber-300">
+        <div className="mt-1 rounded-lg bg-[var(--status-warn)]/10 px-2 py-1">
+          <p data-testid="opencode-q-stale" className="text-[var(--status-warn)]">
             {i18n.t("mobile.openCodeNative.questions.needsReview")}
           </p>
           <button
@@ -548,7 +546,7 @@ export default function OpenCodeQuestionGroupCard({
 
       {/* 逐字段漂移标记（M-3）：告诉用户**哪一题**变了，而不是只有一条整组黄条 */}
       {staleSet.has(field.key) && (
-        <p data-testid="opencode-q-stale-field" className="text-amber-700 dark:text-amber-300">
+        <p data-testid="opencode-q-stale-field" className="text-[var(--status-warn)]">
           {i18n.t("mobile.openCodeNative.questions.staleField")}
         </p>
       )}
@@ -594,14 +592,14 @@ export default function OpenCodeQuestionGroupCard({
 
       {/* 缺必答：当场列出（不产生请求） */}
       {missing.length > 0 && (
-        <p data-testid="opencode-q-missing" className="mt-1 text-amber-700 dark:text-amber-300">
+        <p data-testid="opencode-q-missing" className="mt-1 text-[var(--status-warn)]">
           {i18n.t("mobile.openCodeNative.questions.missingRequired", {
             titles: missing.map((item) => item.title).join("、"),
           })}
         </p>
       )}
       {!check.ok && check.refusal.code !== "missing_required" && (
-        <p data-testid="opencode-q-blocked" className="mt-1 text-rose-600 dark:text-rose-400">
+        <p data-testid="opencode-q-blocked" className="mt-1 text-[var(--status-danger)]">
           {refusalCopy(check.refusal)}
         </p>
       )}
@@ -737,25 +735,27 @@ function FieldEditor({
       {/* 选项行沿用既有蓝色问答卡的选项组件（编号徽标 + 粗标题 + 描述 + 自动换行）；
           data-* 钩子挂在包裹层上，保持不变。再点已选项 = 清除（编码为 Skip，不是空串）。 */}
       <div className="flex flex-col gap-1">
-        {kind.options.map((option, index) => {
-          const on = draft.kind === "text" && draft.value === option.value;
-          return (
-            <QuestionChoiceRow
-              key={option.value}
-              index={index}
-              label={option.label}
-              description={option.description ?? undefined}
-              checked={on}
-              testId="opencode-q-option"
-              dataAttributes={{
-                "data-key": field.key,
-                "data-value": option.value,
-                "data-selected": on ? "true" : "false",
-              }}
-              onClick={() => onChange(on ? SKIP : { kind: "text", value: option.value })}
-            />
-          );
-        })}
+        <QuestionOptions key={field.key} options={kind.options}>
+          {(option, index) => {
+            const on = draft.kind === "text" && draft.value === option.value;
+            return (
+              <QuestionChoiceRow
+                key={option.value}
+                index={index}
+                label={option.label}
+                description={option.description ?? undefined}
+                checked={on}
+                testId="opencode-q-option"
+                dataAttributes={{
+                  "data-key": field.key,
+                  "data-value": option.value,
+                  "data-selected": on ? "true" : "false",
+                }}
+                onClick={() => onChange(on ? SKIP : { kind: "text", value: option.value })}
+              />
+            );
+          }}
+        </QuestionOptions>
       </div>
       {showInput && (
         <textarea
@@ -824,30 +824,36 @@ function MultiFieldEditor({
   };
   return (
     <div className="mt-1 flex flex-col gap-1">
-      {kind.options.map((option, index) => {
-        const on = editor.rows.some((row) => !row.custom && row.value === option.value);
-        return (
-          <QuestionChoiceRow
-            key={option.value}
-            index={index}
-            label={option.label}
-            description={option.description ?? undefined}
-            checked={on}
-            multiSelect
-            testId="opencode-q-option"
-            dataAttributes={{
-              "data-key": fieldKey,
-              "data-value": option.value,
-              "data-selected": on ? "true" : "false",
-            }}
-            onClick={() => {
-              if (on) update(editor.rows.filter((row) => row.custom || row.value !== option.value));
-              else
-                update([...editor.rows, { id: editor.nextId, value: option.value, custom: false }]);
-            }}
-          />
-        );
-      })}
+      <QuestionOptions key={fieldKey} options={kind.options}>
+        {(option, index) => {
+          const on = editor.rows.some((row) => !row.custom && row.value === option.value);
+          return (
+            <QuestionChoiceRow
+              key={option.value}
+              index={index}
+              label={option.label}
+              description={option.description ?? undefined}
+              checked={on}
+              multiSelect
+              testId="opencode-q-option"
+              dataAttributes={{
+                "data-key": fieldKey,
+                "data-value": option.value,
+                "data-selected": on ? "true" : "false",
+              }}
+              onClick={() => {
+                if (on)
+                  update(editor.rows.filter((row) => row.custom || row.value !== option.value));
+                else
+                  update([
+                    ...editor.rows,
+                    { id: editor.nextId, value: option.value, custom: false },
+                  ]);
+              }}
+            />
+          );
+        }}
+      </QuestionOptions>
       {(kind.custom || kind.options.length === 0) &&
         editor.rows
           .filter((row) => row.custom)

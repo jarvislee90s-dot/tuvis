@@ -421,6 +421,22 @@ describe("SessionOptions：字段投影与可用性", () => {
     expect(permission.availability).toBe("unavailable");
   });
 
+  it("Kimi 底栏仅展示本会话模型与思考强度，不能切换", () => {
+    const kimiSettings = { model: "Muse Ember 1.1 Free", thinking: "high" };
+    for (const writeSupported of [true, false]) {
+      const options = projectTerminalModeOptions({
+        ...kimiTwoAxis(),
+        kimiSettings,
+        writeSupported,
+      });
+      expect(options.slice(2)).toMatchObject([
+        { key: "kimi.model", current: kimiSettings.model, availability: "readOnly", choices: [] },
+        { key: "kimi.thinking", current: "high", availability: "readOnly", choices: [] },
+      ]);
+    }
+    expect(projectTerminalModeOptions({ ...codexView(), kimiSettings })).toHaveLength(2);
+  });
+
   it("Kimi 权限字段使用工具自己的标签，不被通用档名覆盖", () => {
     const options = projectTerminalModeOptions(kimiTwoAxis());
     expect(options.map((item) => item.key)).toEqual(["mode", "permission"]);
@@ -2105,6 +2121,8 @@ describe("SessionOptions：320px 输入区", () => {
     const summary = await screen.findByTestId("session-options-summary");
     expect(summary).toHaveTextContent("计划");
     // 当前权限 = 完全信任 → 摘要另带放宽提示
+    expect(summary.textContent?.match(/完全信任/g)).toHaveLength(1);
+    expect(summary.getAttribute("aria-label")?.match(/完全信任/g)).toHaveLength(1);
     expect(within(summary).getByTestId("session-options-widened")).toHaveTextContent("完全信任");
 
     const toolbar = screen.getByTestId("composer-toolbar");
@@ -2667,6 +2685,13 @@ describe("SessionOptions：terminal_input_required 档位提示", () => {
       ],
     };
   }
+
+  it("Kimi 仅能在终端操作时说明限制，不显示发送失败回执", () => {
+    const view = { ...terminalOnlyView(), tool: "kimi" };
+    const mode = projectTerminalModeOptions(view).find((option) => option.key === "mode");
+    expect(mode?.availability).toBe("readOnly");
+    expect(mode?.reason).toContain("请在 Kimi 中修改");
+  });
 
   it("投影：terminal_input_required 档不进入可选目标，整组降级为只读并带人工终端提示", () => {
     const options = projectTerminalModeOptions(terminalOnlyView());

@@ -102,6 +102,7 @@ import { Plus } from "lucide-react";
 import {
   ApiError,
   currentConfirmedHostId,
+  currentHostPlatform,
   rememberedAgentTypeFor,
   dshReasonCopy,
   fetchApproveOptions,
@@ -192,6 +193,7 @@ export interface ComposerDraftRequest {
   text: string;
 }
 
+import { useClaudeStop } from "./useClaudeStop";
 import type { DshTurnControl } from "./useDshTurnControl";
 
 interface MessageComposerProps {
@@ -253,6 +255,7 @@ interface MessageComposerProps {
     id: string;
     /** T08：会话选项 Sheet 的工具/会话归属展示（缺省按 /session-mode 的 tool 回退） */
     agentType?: string;
+    pid?: number;
     dshInstanceId?: string;
     windowIdentity?: string;
     /** 进程形态（CLI / APP）：只用于「Claude 终端来源」的主位分流——App 形态
@@ -281,6 +284,7 @@ interface MessageComposerProps {
   onRefreshMessages?: () => void;
   /** T08：是否在输入区工具带挂载「会话选项」槽（生产入口由 SessionDetail 开启；
    *  缺省 false 保持旧嵌入方零新增请求/零布局变化）。 */
+  sessionOptionsSlot?: React.ReactNode;
   showSessionOptions?: boolean;
   /** F09：会话选项工具带可用性透传（仅在 showSessionOptions 挂载工具带时有效）。
    *  SessionDetail 据此决定工具带不可用/无选项时是否回退旧 ModeBar。 */
@@ -714,6 +718,14 @@ function jumpUnavailableCopy(reason: string): string {
       return i18n.t("mobile.composer.jumpUnavailableSteerUnverified");
     case "interrupt_not_confirmed":
       return i18n.t("mobile.composer.jumpUnavailableInterruptNotConfirmed");
+    case "turn_snapshot_unavailable":
+      return i18n.t("mobile.composer.turnSnapshotUnavailable");
+    case "terminal_input_unverified":
+      return i18n.t("mobile.composer.terminalInputUnverified");
+    case "terminal_accessibility_required":
+      return i18n.t("mobile.composer.terminalAccessibilityRequired");
+    case "terminal_write_unavailable":
+      return i18n.t("mobile.composer.terminalWriteUnavailable");
     case "stop_unverifiable":
     // 历史原因码（round 0 可能落库的 held 行）：同义文案，避免旧行显示通用兜底
     // falls through
@@ -895,6 +907,7 @@ export default function MessageComposer({
   onPendingSendChange,
   workspaceSendBinding,
   onDraftPresenceChange,
+  sessionOptionsSlot,
   showSessionOptions = false,
   onSessionOptionsAvailabilityChange,
   onSessionOptionsNoticeChange,
@@ -2446,8 +2459,15 @@ export default function MessageComposer({
       const submittedAttachmentIds = attachments
         .filter((a) => a.status === "ready" && a.path)
         .map((a) => a.id);
-      const markup = attachmentMarkup(attachments);
-      const fullText = markup ? `${text}\n${markup}` : text;
+      // 附件分隔符不属于用户正文，不要让终端归一把它变成字面反斜线 n。
+      const separator =
+        session.agentType === "claude" &&
+        session.form === "cli" &&
+        currentHostPlatform(frozenHostId) === "macos"
+          ? " "
+          : "\n";
+      const markup = attachmentMarkup(attachments, separator);
+      const fullText = markup ? [text, markup].filter(Boolean).join(separator) : text;
       // Q2/F04：草稿版本在**提交时点**冻结（与 fullText 同刻定格）——textarea 在发送
       // 等待期间仍可编辑，回执/计时器落地时再采样当前版本会把等待期编辑出的新稿版本
       // 记到本次动作头上，后继人工继续的版本门随之误判「草稿未变」清掉未提交的新稿。
@@ -3261,6 +3281,7 @@ export default function MessageComposer({
       sendInfo,
       session.id,
       session.agentType,
+      session.form,
       expectedHostId,
       queueOnlyNext,
       probeCardPresence,
@@ -4132,6 +4153,22 @@ export default function MessageComposer({
   // 上传、草稿、恢复锚与只读核对；本组件不再渲染任何旧发送/队列控件。
   /** 本渲染所属的目标代际：原生面板的回调可能在目标切换的过渡帧里迟到触发；
    *  调用时以权威 ref 比对，旧面板事件不得改写新目标的退回事实/路由信号/快照。 */
+  const hasDraft = text.trim().length > 0 || attachments.length > 0;
+  const claudeTerminal = session.agentType === "claude" && session.form !== "app";
+  const claudeTerminalRunning = claudeTerminal && sessionRunning;
+  const claudeStop = useClaudeStop(
+    session.id,
+    expectedHostId,
+    claudeTerminalRunning &&
+      session.form === "cli" &&
+      !turnControl &&
+      infoReady &&
+      sendInfo &&
+      !nativeRoute
+      ? session.pid
+      : undefined,
+    !hasDraft
+  );
   const renderTargetGeneration = targetGenerationRef.current;
   if (nativeRoute) {
     return (
@@ -4290,25 +4327,23 @@ export default function MessageComposer({
   //   的终止能力尚未按 D24 逐来源核验（T13-T 负责取证），故保留旧降级：主位回落
   //   禁用的发送，并在就近短状态（`composer-stop-unavailable`）说明原因。T13-T
   //   核验通过后应移除该降级，直接使用共享真值表的「禁用的终止主位」。
-  // - **Claude 终端来源（CLI/TUI，2026-12-09）**：此类会话没有 turnControl（仅
-  //   Codex APP 持有），但其回合运行态由会话状态投影给出（processing/thinking/
-  //   compacting）。投影运行 + 空稿时按共享真值表第三行呈现**禁用的终止主位**
-  //   （Stop 图标/标签、`composer-stop`、disabled），并在就近短状态说明「远程停止
-  //   未支持」；**零键盘、零网络**（onStop 不会被执行，也不新造停止端点）。有草稿
-  //   时主位仍是发送/入队，非运行仍是既有发送。停止能力实测通过前不伪造可执行
-  //   终止（D24「做不到时如实呈现」）。form="app" 不经此分支（本组件无停止面，
-  //   行为与既有版本一致——停止控制器只由 Codex App 的宿主传入）。
+  // Claude CLI 空稿时仅凭当前进程的有效预检令牌启用停止。
   const turnRunning = turnControl?.turnRunning === true;
   const stopReady = turnControl?.canStop === true && turnRunning;
-  const hasDraft = text.trim().length > 0 || attachments.length > 0;
-  const claudeTerminal = session.agentType === "claude" && session.form !== "app";
-  const claudeTerminalRunning = claudeTerminal && sessionRunning;
+  // 运行中只允许复核空闲后投递的通道，不向用户承诺可以打断。
+  const recheckOnly =
+    sessionRunning &&
+    session.form === "cli" &&
+    !turnControl &&
+    (session.agentType === "kimi" ||
+      session.agentType === "codex" ||
+      (claudeTerminal && currentHostPlatform(expectedHostId) === "macos"));
   const derivedPrimary = derivePrimaryAction({
     running: turnRunning || claudeTerminalRunning,
     hasDraft,
     canSend,
     // stopping 期间主位仍是终止语义，但按钮禁用（禁止双发破坏性指令）
-    canStop: stopReady && turnControl?.stopping !== true,
+    canStop: (stopReady && turnControl?.stopping !== true) || claudeStop.phase === "ready",
   });
   const primaryAction: PrimaryActionResult =
     turnRunning && !stopReady && !hasDraft
@@ -4319,8 +4354,8 @@ export default function MessageComposer({
    *  普通函数而非 useCallback：组件在 send-info 就绪前有提前返回，此处理必须在
    *  返回之后（hook 数量恒定纪律）；它只读 prop，无需引用稳定。 */
   const handleStopTurn = () => {
-    if (!turnControl) return;
-    void turnControl.stop();
+    if (turnControl) void turnControl.stop();
+    else void claudeStop.stop();
   };
   const fallbackNoticeText = fallenBack ? fallbackNotice(routeFallback) : null;
 
@@ -4823,15 +4858,30 @@ export default function MessageComposer({
           ),
         }
       : null,
-    (turnControl?.turnRunning && !turnControl.canStop) || (claudeTerminalRunning && !hasDraft)
+    (turnControl?.turnRunning && !turnControl.canStop) ||
+    (claudeTerminalRunning &&
+      !hasDraft &&
+      (claudeStop.phase === "checking" || claudeStop.phase === "unavailable"))
       ? {
           dedupeKey: "stop-unavailable",
           tone: "blocked" as const,
           content: (
             <p data-testid="composer-stop-unavailable" className="text-[11px] text-[var(--mut)]">
-              {i18n.t("mobile.composer.stopUnavailable")}
+              {claudeStop.hasTarget &&
+              (claudeStop.phase === "checking" || claudeStop.phase === "unavailable")
+                ? i18n.t(`mobile.composer.claudeStop.${claudeStop.phase}`)
+                : i18n.t("mobile.composer.stopUnavailable")}
             </p>
           ),
+        }
+      : null,
+    claudeStop.phase === "failed" ||
+    claudeStop.phase === "unconfirmed" ||
+    claudeStop.phase === "stopped"
+      ? {
+          dedupeKey: "claude-stop-result",
+          tone: claudeStop.phase === "stopped" ? ("info" as const) : ("unknown" as const),
+          content: <p role="status">{i18n.t(`mobile.composer.claudeStop.${claudeStop.phase}`)}</p>,
         }
       : null,
     turnControl?.result?.kind === "uncertain"
@@ -4941,7 +4991,7 @@ export default function MessageComposer({
             data-testid="native-route-reenter-button"
             disabled={reentry === "pending"}
             onClick={() => void reenterNative()}
-            className="rounded-md border border-[var(--cb)] px-2 py-1 text-xs font-medium text-[var(--fg)] disabled:opacity-50"
+            className="rounded-md border border-[var(--cb)] px-2 py-1 text-xs font-medium text-[var(--tx)] disabled:opacity-50"
           >
             {reentry === "pending"
               ? i18n.t("mobile.openCodeNative.route.reentering")
@@ -4974,7 +5024,10 @@ export default function MessageComposer({
       )}
       {dshTurnControl?.phase === "failed" && (
         <p role="status" className="text-xs text-[var(--mut)]">
-          {i18n.t("mobile.composer.stopUnavailable")}
+          {claudeStop.hasTarget &&
+          (claudeStop.phase === "checking" || claudeStop.phase === "unavailable")
+            ? i18n.t(`mobile.composer.claudeStop.${claudeStop.phase}`)
+            : i18n.t("mobile.composer.stopUnavailable")}
         </p>
       )}
       {attachmentUnavailableCopy && (
@@ -5052,7 +5105,7 @@ export default function MessageComposer({
                   key={item.id}
                   data-testid={`queue-row-${item.id}`}
                   data-state={state}
-                  className={`flex flex-wrap items-center gap-1.5 rounded-lg px-2 py-1 ${
+                  className={`composer-queue-row flex flex-wrap items-center gap-1.5 rounded-lg px-2 py-1 ${
                     terminal
                       ? "bg-rose-500/10 ring-1 ring-rose-500/30 dark:bg-rose-400/10"
                       : reserved
@@ -5131,6 +5184,7 @@ export default function MessageComposer({
                     <button
                       type="button"
                       data-testid="queue-jump"
+                      title={recheckOnly ? i18n.t("mobile.composer.sendIfIdle") : undefined}
                       data-sent-persist-failed={sentPersistFailed ? "true" : undefined}
                       data-reserved={reserved ? "true" : undefined}
                       disabled={jumpDisabled}
@@ -5138,7 +5192,7 @@ export default function MessageComposer({
                         if (jumpDisabled) return;
                         // F03：运行中插队会打断当前回合——先确认（取消 = 零请求）；
                         // 非运行态无回合可打断，保持既有直达路径
-                        if (sessionRunning) {
+                        if (sessionRunning && !recheckOnly) {
                           jumpConfirmEpochRef.current = currentPairingEpoch();
                           setJumpConfirmItem(item);
                         } else void handleJump(item);
@@ -5304,7 +5358,9 @@ export default function MessageComposer({
                     }`}
                   >
                     {uploading
-                      ? i18n.t("mobile.composer.uploadUploading", { name: a.name })
+                      ? a.total && a.loaded === a.total
+                        ? i18n.t("mobile.composer.uploadAwaitingReceipt", { name: a.name })
+                        : i18n.t("mobile.composer.uploadUploading", { name: a.name })
                       : a.status === "failed"
                         ? i18n.t("mobile.composer.uploadFailed", {
                             name: a.name,
@@ -5414,9 +5470,12 @@ export default function MessageComposer({
                   ? i18n.t(APPROVE_PRESENT_RECEIPT)
                   : i18n.t("mobile.composer.placeholder")
         }
-        className="min-h-0 w-full resize-none rounded-lg border border-[var(--cb)] px-3 py-2 text-sm text-[var(--tx)] placeholder:text-[var(--mut)] focus:ring-2 focus:ring-[var(--btnp)] focus:outline-none disabled:opacity-50"
+        className="composer-text min-h-0 w-full resize-none rounded-lg border border-[var(--cb)] px-3 py-2 text-sm text-[var(--tx)] placeholder:text-[var(--mut)] focus:ring-2 focus:ring-[var(--btnp)] focus:outline-none disabled:opacity-50"
       />
-      <div data-testid="composer-toolbar" className="composer-toolbar mt-1 flex items-center gap-2">
+      <div
+        data-testid="composer-toolbar"
+        className="composer-toolbar composer-toolrow mt-1 flex items-center gap-2"
+      >
         {/* 附件入口（C11）：开关默认开启；关闭或当前会话不支持（不可注入 / 无项目
             目录）时不渲染 +。原「?」知情披露已移到首页齿轮的远程设置常显。 */}
         {attachmentsEnabled && injectable && !noCwd && (
@@ -5451,15 +5510,16 @@ export default function MessageComposer({
             </button>
           </span>
         )}
-        {showSessionOptions && (
-          <TerminalSessionOptions
-            session={session}
-            disabled={disableTerminalProbes}
-            onAvailabilityChange={onSessionOptionsAvailabilityChange}
-            onNoticeChange={onSessionOptionsNoticeChange}
-            refreshSignal={sessionOptionsSyncSignal}
-          />
-        )}
+        {sessionOptionsSlot ??
+          (showSessionOptions && (
+            <TerminalSessionOptions
+              session={session}
+              disabled={disableTerminalProbes}
+              onAvailabilityChange={onSessionOptionsAvailabilityChange}
+              onNoticeChange={onSessionOptionsNoticeChange}
+              refreshSignal={sessionOptionsSyncSignal}
+            />
+          ))}
         <span className="ml-auto flex shrink-0 items-center gap-2">
           {/* T11：唯一主位（发送／终止共用）——图标、标签、可访问名称与回调由
               ComposerPrimaryAction 按 kind 同步；保留既有 testid 供既有自动化/
@@ -5471,7 +5531,9 @@ export default function MessageComposer({
             onStop={dshRunning ? () => void dshTurnControl.stop() : handleStopTurn}
             sendBusy={sending}
             stopBusy={
-              dshRunning ? dshTurnControl.phase === "stopping" : turnControl?.stopping === true
+              dshRunning
+                ? dshTurnControl.phase === "stopping"
+                : turnControl?.stopping === true || claudeStop.phase === "stopping"
             }
             testId={
               dshRunning

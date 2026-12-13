@@ -57,6 +57,11 @@ const TRANSCRIPT = "/m/api/v1/session-subagent-messages";
 const FILES = "/m/api/v1/session-files/guarded";
 const draft = "先保留草稿，读完子任务再发送\n第二行也要保留";
 let selectedSession: Session;
+let approvalPending = false;
+let liveCall: string | null = null;
+let decisionBody: unknown;
+let lostReply = false;
+const decidePath = "/m/api/v1/dsh/approvals/decide";
 let strictPaths: Set<string>;
 let requests: Array<{ url: URL; method: string }>;
 let unexpectedRequests: string[];
@@ -78,6 +83,10 @@ afterAll(() => unpinZh());
 
 beforeEach(() => {
   selectedSession = parent;
+  approvalPending = false;
+  liveCall = null;
+  lostReply = false;
+  decisionBody = null;
   strictPaths = new Set();
   requests = [];
   unexpectedRequests = [];
@@ -92,6 +101,11 @@ beforeEach(() => {
     requests.push({ url, method });
     if (url.pathname === REDEEM && method === "POST") {
       return json({ url: consoleUrl });
+    }
+    if (method === "POST" && url.pathname === decidePath && liveCall) {
+      decisionBody = JSON.parse(String(init?.body));
+      if (lostReply) throw new Error("lost");
+      return json({ receiptOnly: true, receiptAccepted: true });
     }
     if (method !== "GET") {
       unexpectedRequests.push(`${method} ${url.pathname}`);
@@ -123,7 +137,30 @@ beforeEach(() => {
       case "/m/api/v1/session-messages/guarded":
         return json({
           hostId: "fixture-host",
-          messages: [{ ...childMessage, seq: 0, content: "H11 parent transcript" }],
+          messages: [
+            { ...childMessage, seq: 0, content: "H11 parent transcript" },
+            ...(approvalPending
+              ? [
+                  {
+                    ...childMessage,
+                    kind: "tool-call",
+                    toolName: "bash",
+                    toolArgs: JSON.stringify({
+                      command: "echo fixture",
+                      sandbox_permissions: "danger-full-access",
+                    }),
+                    blocks: [
+                      {
+                        kind: "dshApproval",
+                        fullAccess: true,
+                        callId: "call-1",
+                        sandboxPermission: "danger-full-access",
+                      },
+                    ],
+                  },
+                ]
+              : []),
+          ],
           truncated: false,
         });
       case FILES:
@@ -158,7 +195,23 @@ beforeEach(() => {
       case "/m/api/v1/dsh/current-turn":
         return json({ turn: null });
       case "/m/api/v1/dsh/questions/live":
-        return json({ live: true, generation: 1, pending: [] });
+        return json({
+          live: true,
+          generation: 1,
+          pending: [],
+          approvals: liveCall
+            ? [
+                {
+                  callId: liveCall,
+                  eventId: "event-1",
+                  toolName: "bash",
+                  fullAccess: true,
+                  sandboxPermission: "danger-full-access",
+                  receivedAtMs: 10,
+                },
+              ]
+            : [],
+        });
       case "/m/api/v1/channel":
         return json({ via: "lan", limited: false, est_mbps_down: 0, est_mbps_up: 0 });
       default:
@@ -198,6 +251,63 @@ async function waitForRequest(path: string, after = 0) {
   await waitFor(() => expect(callsTo(path).length).toBeGreaterThan(after));
   return callsTo(path)[after].url.searchParams;
 }
+
+it.each([
+  ["允许一次", "allowed-once"],
+  ["拒绝", "rejected"],
+])("执行审批 %s 只发一次，不把受理当作已生效", async (label, decision) => {
+  approvalPending = true;
+  liveCall = "call-1";
+  lostReply = decision === "rejected";
+  await openParent({ ...parent, status: lostReply ? "waiting" : "processing" });
+  const card = await screen.findByTestId("dsh-approval-card");
+  expect(card).toHaveTextContent("echo fixture");
+  expect((await waitForRequest("/m/api/v1/dsh/questions/live")).get("includeApprovals")).toBe("1");
+  const button = await within(card).findByRole("button", { name: label });
+  fireEvent.click(button);
+  fireEvent.click(button);
+  expect(await within(card).findByRole("status")).toHaveTextContent(
+    lostReply ? "未能确认审批结果" : "决定已提交"
+  );
+  expect(decisionBody).toEqual({
+    instanceId: parent.dshInstanceId,
+    sessionId: parent.id,
+    generation: 1,
+    callId: "call-1",
+    eventId: "event-1",
+    decision,
+  });
+  expect(callsTo(decidePath)).toHaveLength(1);
+  expect(within(card).queryByRole("button", { name: "允许一次" })).toBeNull();
+});
+
+it("同工具不同调用不生成审批写入口", async () => {
+  approvalPending = true;
+  liveCall = "other";
+  await openParent({ ...parent, status: "waiting" });
+  const card = await screen.findByTestId("dsh-approval-card");
+  expect(within(card).getAllByRole("button")).toHaveLength(1);
+  expect(callsTo(decidePath)).toHaveLength(0);
+});
+
+it("只读审批块显示正式权限范围，宿主离开等待态后立即撤卡", async () => {
+  approvalPending = true;
+  await openParent({ ...parent, status: "waiting" });
+  const card = await screen.findByTestId("dsh-approval-card");
+  expect(card).toHaveTextContent("bash · danger-full-access");
+  expect(within(card).getAllByRole("button")).toHaveLength(1);
+  expect(callsTo(ENTRY)).toHaveLength(0);
+  approvalPending = false;
+  act(() => MockEventSource.latest().emit("snapshot", snapshot([parent])));
+  await waitFor(() => expect(screen.queryByTestId("dsh-approval-card")).toBeNull());
+});
+
+it("DSH 等待态没有普通问答时提供官方控制台入口，不自动签发委托", async () => {
+  await openParent({ ...parent, status: "waiting" });
+  expect(await screen.findByTestId("dsh-pending-console")).toBeTruthy();
+  expect(callsTo(ENTRY)).toHaveLength(0);
+  expect(callsTo(REDEEM)).toHaveLength(0);
+});
 
 describe("H11：DSH chip 复用手机详情流（不依赖 H09）", () => {
   it("dsh_child_chip_uses_existing_detail_flow：直达只读详情，返回现有子任务清单", async () => {

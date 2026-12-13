@@ -65,8 +65,8 @@ export default function QuestionDock({
         }
         className={
           open
-            ? "fixed inset-x-0 bottom-0 z-[70] flex max-h-[60dvh] flex-col gap-2 overflow-hidden rounded-t-2xl border-t border-[var(--stroke)] bg-[var(--pg)] px-3 pt-2 pb-3 shadow-[0_-9px_26px_var(--glass-shade)]"
-            : "flex max-h-[35dvh] shrink-0 flex-col gap-2 overflow-y-auto"
+            ? "fixed inset-x-0 bottom-0 z-[70] flex max-h-[95dvh] flex-col gap-2 overflow-y-auto rounded-t-2xl border-t border-[var(--stroke)] bg-[var(--pg)] px-3 pt-2 pb-3 shadow-[0_-9px_26px_var(--glass-shade)]"
+            : "flex shrink-0 flex-col gap-2"
         }
       >
         {open && (
@@ -75,7 +75,7 @@ export default function QuestionDock({
             type="button"
             data-testid={`${controlPrefix}-close`}
             onClick={() => setOpenedKey(null)}
-            className={`shrink-0 ${controlClass}`}
+            className={`sticky top-0 z-10 shrink-0 ${controlClass}`}
           >
             {t("mobile.detail.questionSheetClose")}
           </button>

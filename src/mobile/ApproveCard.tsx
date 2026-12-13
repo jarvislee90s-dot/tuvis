@@ -23,6 +23,7 @@ import i18n from "@/i18n";
 import { formatInvokeError } from "@/lib/invokeError";
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
+import PagedDetail from "./PagedDetail";
 import InteractiveCard, { toneTokens, type InteractiveCardTone } from "./InteractiveCard";
 import {
   ApiError,
@@ -53,16 +54,9 @@ interface ApproveCardProps {
  *  不下发 reason（reason 是 available=false 的严格档通道），故此处由前端给同义提示。 */
 const PLAN_CHECK_MISS_HINT = "mobile.approve.checkMissHint";
 
-/** 裁12 折叠阈值：计划正文超过该字符数**默认折叠**（长内容不得把 composer 顶出
- *  首屏——卡体总高度上限由 max-h 封顶、长文再默认折叠，点开查看全文） */
+/** 长计划保留全文展开入口，展开后由外层会话统一滚动。 */
 const PLAN_COLLAPSE_CHARS = 600;
 
-/** 审批卡的计划正文块（T8 聚合；两个渲染分支共用——裁12 布局契约单点）：
- *  - **总高度上限**：容器恒 max-h 封顶（折叠 max-h-24 / 展开 max-h-64 内滚）——
- *    任何内容量都不把 composer 顶出首屏；
- *  - **长内容默认折叠**：content 超过 [`PLAN_COLLAPSE_CHARS`] 字符默认折叠
- *    （max-h-24 + overflow-hidden + 渐隐提示），点「展开全文」切换到 max-h-64
- *    内滚视图；短内容直接完整渲染（无按钮）。 */
 function PlanBody({ plan }: { plan: { content: string; isFile: boolean } }) {
   // 展开/收起默认折叠（长文）；短文 expanded 恒 true 且不渲染按钮
   const [expanded, setExpanded] = useState(false);
@@ -75,7 +69,7 @@ function PlanBody({ plan }: { plan: { content: string; isFile: boolean } }) {
         data-plan-file={plan.isFile ? "true" : "false"}
         data-collapsed={collapsed ? "true" : "false"}
         className={`mt-2 rounded-lg border border-[var(--btnp)] bg-[var(--cbg)]/60 p-2 text-xs text-[var(--tx)] ${
-          collapsed ? "max-h-24 overflow-hidden" : "max-h-64 overflow-y-auto"
+          collapsed ? "max-h-24 overflow-hidden" : "break-words"
         }`}
       >
         <p className="mb-1 text-[11px] font-medium tracking-wide text-[var(--tx)]/80 uppercase">
@@ -87,7 +81,9 @@ function PlanBody({ plan }: { plan: { content: string; isFile: boolean } }) {
           </p>
         ) : (
           <div className="approval-plan-markdown prose-sm max-w-none">
-            <ReactMarkdown remarkPlugins={[remarkGfm]}>{plan.content}</ReactMarkdown>
+            <PagedDetail text={plan.content}>
+              <ReactMarkdown remarkPlugins={[remarkGfm]}>{plan.content}</ReactMarkdown>
+            </PagedDetail>
           </div>
         )}
       </div>
@@ -151,25 +147,32 @@ export default function ApproveCard({
   // 即读到选项、degraded 解除按钮亮起；假审批（多选面板等）永远读不到、按钮恒禁用。
   // 手动「检查终端对话框」按钮同样保留。sent 后不再轮询（终态）。
   const handleCheckRef = useRef<(() => void) | null>(null);
-  // 挂载拉取一次选项可用性；拉取失败 → 静默保持隐藏。
-  // ready 只表示「载荷已落地」（available/reason 的分诊移到渲染侧——严格档
-  // available=false + reason 也要渲染提示条，不能拿 available 当 ready）
+  // 计划正文可能先于 Waiting 到达。进入等待时重读，避免沿用前一拍的空结果。
+  // 问答卡同时读屏可能短暂占用会话，只重试只读 GET，绝不重放审批动作。
+  const claudeWaiting = session.agentType === "claude" && session.status === "waiting";
   useEffect(() => {
     let alive = true;
+    let timer: number | undefined;
     setReady(false);
-    fetchApproveOptions(session.id)
-      .then((v) => {
+    const load = async (attempt: number) => {
+      try {
+        const value = await fetchApproveOptions(session.id);
         if (!alive) return;
-        setOptions(v);
+        setOptions(value);
         setReady(true);
-      })
-      .catch(() => {
-        if (alive) setReady(false);
-      });
+      } catch (e) {
+        if (!alive) return;
+        if (claudeWaiting && e instanceof ApiError && e.status === 409 && attempt < 3) {
+          timer = window.setTimeout(() => void load(attempt + 1), 300 * (attempt + 1));
+        }
+      }
+    };
+    void load(0);
     return () => {
       alive = false;
+      window.clearTimeout(timer);
     };
-  }, [session.id]);
+  }, [session.id, claudeWaiting]);
 
   /** 「检查终端对话框」（丁T2）：重拉一次选项端点——后端在计划预期态下**现场屏读**，
    *  命中即回 N 选项（id=`dialog:<n>`），未命中回零选项 + planPending=true。
@@ -495,7 +498,8 @@ export default function ApproveCard({
               二元分支的键位不外泄给 UI（载荷只有 id/label——契约锚点），且各家键位
               不同（claude 允许='1' / codex 允许='y' / 拒绝=esc），编造序号或硬编码
               键名都会谎报「将按什么」——评审 I2：不渲染徽标是唯一不撒谎的形态 */}
-          {options.options.map((o, i) => {
+          {options.options.map((o) => {
+            const number = options.dialog ? /^dialog:([1-9])$/.exec(o.id)?.[1] : undefined;
             // 2026-10-04 计划批准卡：反馈选项（feedbackOption 命中行）→ 渲染为
             // 「告诉 Claude 要改什么」入口——点击 start 进反馈编辑态（换渲染
             // PlanFeedbackBar），**不**直发按键。其余选项照常代按。
@@ -509,7 +513,10 @@ export default function ApproveCard({
                   data-testid="approve-feedback-terminal-hint"
                   className="rounded-lg border border-amber-500/40 bg-amber-500/5 px-2.5 py-1.5 text-xs text-amber-700 dark:border-amber-400/40 dark:bg-amber-400/5 dark:text-amber-400"
                 >
-                  <span className="font-medium">{o.label}</span>
+                  <span className="font-medium">
+                    {number && `${number}. `}
+                    {o.label}
+                  </span>
                   <p className="mt-0.5">{i18n.t("mobile.approve.feedbackTerminalOnly")}</p>
                 </div>
               );
@@ -528,13 +535,13 @@ export default function ApproveCard({
                   o.selectable === false
                 }
                 onClick={() => (isFeedback ? handleFeedbackStart() : handleAnswer(o.id))}
-                className={`flex w-full items-start gap-2 rounded-lg px-2.5 py-1.5 text-left text-sm disabled:opacity-40 ${tone.action}`}
+                className={`approval-choice flex w-full items-start gap-2 rounded-lg px-2.5 py-1.5 text-left text-sm disabled:opacity-40 ${tone.action}`}
               >
-                {options.dialog && (
+                {number && (
                   <span
                     className={`mt-0.5 inline-flex h-4 w-4 shrink-0 items-center justify-center rounded text-[10px] font-semibold ${tone.badge} ${tone.title}`}
                   >
-                    {i + 1}
+                    {number}
                   </span>
                 )}
                 <span className="min-w-0 flex-1 break-words">{o.label}</span>

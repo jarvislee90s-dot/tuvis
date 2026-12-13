@@ -60,6 +60,7 @@ import SubagentList from "./SubagentList";
 import QuestionCard from "./QuestionCard";
 import DshSessionSettings from "./DshSessionSettings";
 import { useDshTurnControl } from "./useDshTurnControl";
+import DshApprovalCard from "./DshApprovalCard";
 import { useDshSessionQuestions } from "./DshSessionQuestions";
 // Codex Desktop IPC：原生投影接管内容源与交互卡（Codex APP 会话）
 import CodexQueuePanel from "./CodexQueuePanel";
@@ -193,7 +194,15 @@ export interface SessionDetailPresentation {
   detail: boolean;
 }
 
+export interface WindowHeader {
+  key: string;
+  project: string;
+  unknown: boolean;
+  status: Session["status"];
+}
+
 interface SessionDetailBaseProps {
+  onWindowHeaderChange?: (header: WindowHeader | null) => void;
   /** 完整会话对象（Task 8 裁决：详情页需要 status 判定自动折叠、projectName 页头、
    *  agentType；比传 id+agentType 再反查简单） */
   session: Session;
@@ -438,7 +447,7 @@ function MessageScrollArea({
   children: ReactNode;
 }) {
   return (
-    <div className="relative min-h-0 min-w-0 flex-1">
+    <div className="conversation-history relative min-h-0 min-w-0 flex-1">
       <div
         ref={areaRef}
         data-testid="message-area"
@@ -617,6 +626,7 @@ function SessionDetailContent({
   onClearSubmittedAttachments,
   onPendingSendChange,
   presentation,
+  onWindowHeaderChange,
   onRequestDetail,
   onRequestConversation,
   onHideDetail,
@@ -981,6 +991,24 @@ function SessionDetailContent({
       : sessionRuntimeStateKnown !== undefined
         ? !sessionRuntimeStateKnown
         : session.lastActivityAt === "");
+  // 只向当前工作区上报逐窗展示信息，不用原生投影改写看板真值。
+  useEffect(() => {
+    if (!windowScoped || !workspaceKeyProp || !onWindowHeaderChange) return;
+    onWindowHeaderChange({
+      key: workspaceKeyProp,
+      project: headerProjectName,
+      unknown: windowStatusUnknown,
+      status: headerStatus,
+    });
+    return () => onWindowHeaderChange(null);
+  }, [
+    windowScoped,
+    workspaceKeyProp,
+    onWindowHeaderChange,
+    headerProjectName,
+    windowStatusUnknown,
+    headerStatus,
+  ]);
   const nativeConversation =
     windowScoped ||
     (nativeRoute &&
@@ -1958,9 +1986,17 @@ function SessionDetailContent({
     };
   }, [session.agentType, session.id, limit, windowScoped, expectedHostId]);
 
+  // 宿主等待决定时看板也可能仍为运行中，按当前状态重新取证。
+  const dshWaitingScope =
+    session.agentType === "dsh" && session.dshInstanceId && !isSummary
+      ? JSON.stringify([expectedHostId, session.dshInstanceId, session.id, session.status])
+      : null;
+  const [approvalScope, setApprovalScope] = useState<string | null>(null);
+
   // 消息流拉取：挂载 / limit 变化 / 手动刷新时重拉（整页替换；M3 不做增量追加
   // 与滚动位置保持——「加载更多」按钮替代无限滚动的裁决即含此简化）
   useEffect(() => {
+    if (!dshWaitingScope) setApprovalScope(null);
     if (session.agentType === "opencode") {
       if (lastNativeHistoryTick.current !== refreshTick) nativeHistoryReload.current?.();
       lastNativeHistoryTick.current = refreshTick;
@@ -1979,8 +2015,10 @@ function SessionDetailContent({
         setMessages(pg.messages);
         setTruncated(pg.truncated);
         setDshModelSummary(pg.dshModelSummary ?? null);
+        setApprovalScope(dshWaitingScope);
       })
       .catch((e: unknown) => {
+        if (alive && isPairingEpochCurrent(pairingEpoch)) setApprovalScope(null);
         if (
           alive &&
           isPairingEpochCurrent(pairingEpoch) &&
@@ -1994,7 +2032,15 @@ function SessionDetailContent({
     return () => {
       alive = false;
     };
-  }, [session.agentType, session.id, limit, refreshTick, session.dshInstanceId, expectedHostId]);
+  }, [
+    session.agentType,
+    session.id,
+    limit,
+    refreshTick,
+    session.dshInstanceId,
+    expectedHostId,
+    dshWaitingScope,
+  ]);
 
   // F6：页面可见期间每 10s 静默轮询刷新会话内容。复用 refreshTick 信号走上方既有
   // 重拉链路（拉取 / alive 清理 / 错误态单点），手动刷新与看板 SSE 均零改动。
@@ -3093,19 +3139,58 @@ function SessionDetailContent({
     !isSummary &&
     lastDshInput?.kind === "tool-call" &&
     lastDshInput.toolName === "ask_user_question";
-  const { renderQuestions: renderDshQuestions, groupKey: dshQuestionKey } = useDshSessionQuestions(
+  const {
+    renderQuestions: renderDshQuestions,
+    groupKey: dshQuestionKey,
+    approvals: liveApprovals,
+  } = useDshSessionQuestions(
     dshQuestionInstance,
     session.id,
     refreshTick,
     dshTranscriptWaiting ? (lastDshInput?.seq ?? null) : null
   );
+  const dshConsoleAction = (
+    <button
+      type="button"
+      data-testid="dsh-pending-console"
+      className="composer-entry shrink-0 disabled:opacity-50"
+      disabled={consoleOpening}
+      onClick={() => void openConsole()}
+    >
+      <ExternalLink aria-hidden="true" size={12} />
+      {i18n.t("mobile.console.open")}
+    </button>
+  );
+  // waiting 也可能是中断或错误。只认宿主未决审批块，不从工具参数推断权限。
+  const dshApprovals =
+    dshWaitingScope && approvalScope === dshWaitingScope && !error
+      ? messages?.flatMap((message) =>
+          message.kind === "tool-call"
+            ? (message.blocks ?? []).flatMap((block) =>
+                block.kind === "dshApproval"
+                  ? [{ tool: message.toolName, args: message.toolArgs, ...block }]
+                  : []
+              )
+            : []
+        )
+      : undefined;
+  const dshApprovalCard = !!dshApprovals?.length && (
+    <DshApprovalCard rows={dshApprovals} live={liveApprovals} consoleAction={dshConsoleAction} />
+  );
   const dshQuestionCard =
     dshQuestionInstance &&
     renderDshQuestions(
-      dshTranscriptWaiting && (
-        <p className="px-3 text-xs text-[var(--mut)]">
-          {i18n.t("mobile.dshQuestions.consoleFallback")}
-        </p>
+      !dshApprovalCard && (dshTranscriptWaiting || session.status === "waiting") && (
+        <div className="flex items-center gap-2 px-3 py-2 text-xs text-[var(--mut)]">
+          <span>
+            {i18n.t(
+              dshTranscriptWaiting
+                ? "mobile.dshQuestions.consoleFallback"
+                : "mobile.dshQuestions.waitingConsole"
+            )}
+          </span>
+          {dshConsoleAction}
+        </div>
       ),
       !isSummary
     );
@@ -3867,21 +3952,11 @@ function SessionDetailContent({
           data-testid="open-dsh-console"
           disabled={consoleOpening}
           onClick={() => void openConsole()}
-          className="inline-flex shrink-0 items-center gap-1.5 rounded-full border border-blue-500/70 bg-blue-50 px-2.5 py-1 text-xs font-medium text-blue-700 transition-colors hover:bg-blue-100 focus-visible:ring-2 focus-visible:ring-blue-500 focus-visible:outline-none disabled:opacity-50 dark:border-blue-400/60 dark:bg-blue-400/10 dark:text-blue-300 dark:hover:bg-blue-400/20"
+          className="composer-entry shrink-0 disabled:opacity-50"
         >
           <ExternalLink aria-hidden="true" size={12} />
           {i18n.t("mobile.console.open")}
         </button>
-      )}
-      {dshQuestionInstance && (
-        <DshSessionSettings
-          key={JSON.stringify([dshQuestionInstance, session.id])}
-          instanceId={dshQuestionInstance}
-          sessionId={session.id}
-          refreshTick={refreshTick}
-          running={dshTurnControl.running}
-          history={dshModelSummary}
-        />
       )}
       {session.agentType === "dsh" && consoleError !== null && (
         <span data-testid="dsh-console-error" className="text-xs text-rose-600">
@@ -3965,6 +4040,19 @@ function SessionDetailContent({
         refreshSendInfoSignal={sendInfoTick}
         disableTerminalProbes={appForm}
         turnControl={appForm ? codexTurnControl : undefined}
+        sessionOptionsSlot={
+          dshQuestionInstance && (
+            <DshSessionSettings
+              key={JSON.stringify([dshQuestionInstance, session.id])}
+              instanceId={dshQuestionInstance}
+              sessionId={session.id}
+              refreshTick={refreshTick}
+              running={dshTurnControl.running}
+              history={dshModelSummary}
+              sessionLabel={session.title ?? session.projectName}
+            />
+          )
+        }
         showSessionOptions={!couldBeNative && !dshQuestionInstance}
         onInteractionRoute={handleInteractionRoute}
         conversationTarget={conversationTarget}
@@ -4321,6 +4409,7 @@ function SessionDetailContent({
                           {renderLinkifiedText(block.text)}
                         </div>
                       );
+                    if (block.kind !== "media") return null;
                     const item = mediaByRef.get(block.refId);
                     return item ? renderMedia(item) : null;
                   })}
@@ -4585,7 +4674,7 @@ function SessionDetailContent({
   // 外壳模式下对话子树**始终挂载**（hidden 只切可见性）——布局切换不重建
   // MessageScrollArea，T05 的滚动位置与草稿 DOM 不被分支交换吞掉。
   const conversationContent = (
-    <div data-testid="codex-dock-cards" className="contents">
+    <div data-testid="codex-dock-cards" className="conversation-stack">
       {bookmarkBar}
       {/* Task 7 定位状态条（搜索/命中/未命中/失败；失败可重试、可返回原预览） */}
       {jumpBanner}
@@ -4601,8 +4690,13 @@ function SessionDetailContent({
         ref={messageAreaRef}
       >
         {messageArea}
-        {dshQuestionCard}
       </MessageScrollArea>
+      {dshQuestionInstance && (
+        <div className="shrink-0 px-3" data-font-scale={fontScale}>
+          {dshQuestionCard}
+          {dshApprovalCard}
+        </div>
+      )}
       {cardDock}
       {/* F09 修复轮 3：状态行是 composer 上方独立常驻行，**不在 card-dock 的滚动
           容器内**（360 实测问答卡会把状态行挤出 max-h 35dvh 可视区并裁切提示）。 */}

@@ -506,6 +506,89 @@ describe("CreateSessionSheet OpenCode 原生创建", () => {
     expect(onOpenSession).not.toHaveBeenCalled();
   });
 
+  it.each([null, "  "])("OpenCode 未确认主机 %s 时不能进入无效核对页", async (hostId) => {
+    routes.openCodePolicy = windowsLegacyPolicy();
+    installFetch();
+    render(
+      <CreateSessionSheet
+        hostId={hostId}
+        enabledTools={new Set(["opencode"])}
+        installedTools={new Set(["opencode"])}
+        boardSessions={[]}
+        onClose={vi.fn()}
+      />
+    );
+    await advance(0);
+    fireEvent.click(screen.getByTestId("create-tool-opencode"));
+    fireEvent.click(screen.getByTestId("create-manual-toggle"));
+    fireEvent.change(screen.getByTestId("create-manual-input"), {
+      target: { value: nativeDirectory },
+    });
+    expect(screen.getByTestId("create-submit")).toBeDisabled();
+    expect(screen.getByTestId("create-host-pending")).toBeVisible();
+    fireEvent.click(screen.getByTestId("create-submit"));
+    expect(screen.queryByTestId("create-confirm")).toBeNull();
+  });
+
+  it("Windows OpenCode 后台完成保留提示，重开后不抢导航", async () => {
+    routes.openCodePolicy = windowsLegacyPolicy();
+    routes.requestStatus = (url) =>
+      Response.json({
+        requestId: new URL(url, "http://localhost").searchParams.get("requestId"),
+        status: "confirmed",
+        sessionId: nativeSessionId,
+        windowIdentity: "window-exact",
+      });
+    routes.status = {
+      phase: "waiting_materialize",
+      detail: null,
+      sessionId: null,
+      spawnedPid: 4242,
+    };
+    installFetch();
+    const props = {
+      enabledTools: new Set(["opencode"]),
+      installedTools: new Set(["opencode"]),
+      boardSessions: [
+        boardSession({
+          id: nativeSessionId,
+          agentType: "opencode",
+          windowIdentity: "window-exact",
+        }),
+      ],
+      onOpenSession: vi.fn(),
+      onClose: vi.fn(),
+      onActivityChange: vi.fn(),
+    };
+    const view = render(<CreateSessionSheet {...props} />);
+    await advance(0);
+    fireEvent.click(screen.getByTestId("create-tool-opencode"));
+    fireEvent.click(screen.getByTestId("create-manual-toggle"));
+    fireEvent.change(screen.getByTestId("create-manual-input"), {
+      target: { value: nativeDirectory },
+    });
+    confirmReviewedCreate();
+    await advance(0);
+    view.rerender(<CreateSessionSheet {...props} visible={false} />);
+    routes.status = {
+      phase: "done",
+      detail: "请在主机核对",
+      sessionId: nativeSessionId,
+      spawnedPid: 4242,
+    };
+    await advance(2000);
+    expect(props.onClose).not.toHaveBeenCalled();
+    expect(props.onActivityChange).toHaveBeenLastCalledWith(true);
+    view.rerender(<CreateSessionSheet {...props} />);
+    await advance(0);
+    expect(screen.getByTestId("create-detail")).toHaveTextContent("请在主机核对");
+    expect(props.onOpenSession).not.toHaveBeenCalled();
+    expect(props.onClose).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByTestId("create-check-board"));
+    expect(props.onClose).toHaveBeenCalledTimes(1);
+    expect(props.onActivityChange).toHaveBeenLastCalledWith(false);
+  });
+
   it("Windows OpenCode 共享创建：等真实 SID 和精确窗口上板后才跳转", async () => {
     routes.openCodePolicy = windowsLegacyPolicy();
     routes.requestStatus = (url) =>
@@ -1807,6 +1890,29 @@ describe("CreateSessionSheet 提交错误分診", () => {
     installFetch();
     await submitWithManualPath();
     expect(screen.getByTestId("create-error").textContent).toBe("v1 路径限纯 ASCII");
+  });
+
+  it("起窗前目录复核失败时提示零启动零发送", async () => {
+    routes.status = {
+      phase: "failed",
+      detail: "CREATE_DIRECTORY_CHANGED: 目录已改变",
+      sessionId: null,
+      spawnedPid: null,
+    };
+    installFetch();
+    await submitWithManualPath();
+    expect(screen.getByTestId("create-detail")).toHaveTextContent("未启动终端，也未发送首句");
+  });
+
+  it("目录无法核验时显示本地化提示", async () => {
+    routes.createStatus = 400;
+    routes.createBody = {
+      reasonCode: "directory_unresolved",
+      reason: "The canonical project directory is unavailable",
+    };
+    installFetch();
+    await submitWithManualPath();
+    expect(screen.getByTestId("create-error")).toHaveTextContent("无法核验项目目录");
   });
 
   it("400 + reasonCode=path_too_long → 码表映射「路径超长」（评审 P1-7：端点三码全集补齐）", async () => {

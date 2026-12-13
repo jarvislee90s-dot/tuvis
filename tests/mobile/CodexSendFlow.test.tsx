@@ -843,6 +843,7 @@ describe("CodexSendFlow：队列暂停展示收敛（C04）", () => {
       blockedReasonCode: null,
       queuePaused: true,
       queuePauseReason: "interrupt_uncertain",
+      queuePauseToken: "pause-p1",
     };
     render(<CodexQueuePanel sessionId="sess-1" />);
     // 空队列不是「陈旧暂停」：stopPauseAutoResumes 缺省 = 无自动恢复路径，
@@ -852,7 +853,10 @@ describe("CodexSendFlow：队列暂停展示收敛（C04）", () => {
     expect(screen.getByTestId("codex-queue-summary").getAttribute("data-paused")).toBe("true");
     fireEvent.click(resume);
     await waitFor(() => expect(queueResumeBodies).toHaveLength(1));
-    expect(JSON.parse(queueResumeBodies[0])).toEqual({ sessionId: "sess-1" });
+    expect(JSON.parse(queueResumeBodies[0])).toEqual({
+      sessionId: "sess-1",
+      pauseToken: "pause-p1",
+    });
   });
 
   it("queue_panel_paused：队列视图 queuePaused=true → 默认显示暂停说明与唯一恢复队列入口（同一解除出口）", async () => {
@@ -871,11 +875,13 @@ describe("CodexSendFlow：队列暂停展示收敛（C04）", () => {
     fireEvent.click(screen.getByTestId("codex-queue-resume"));
     await flushAsync();
     expect(queueResumeBodies).toHaveLength(1);
-    // 用户显式继续发送会解除整个线程的暂停，有令牌也不降级成单条恢复。
-    expect(JSON.parse(queueResumeBodies[0])).toEqual({ sessionId: "sess-1" });
+    expect(JSON.parse(queueResumeBodies[0])).toEqual({
+      sessionId: "sess-1",
+      pauseToken: "pause-p1",
+    });
   });
 
-  it("queue_panel_without_token_only_resumes_on_explicit_click", async () => {
+  it("queue_panel_without_token_cannot_resume", async () => {
     installFetch();
     routes.queueView = {
       actions: [
@@ -889,10 +895,10 @@ describe("CodexSendFlow：队列暂停展示收敛（C04）", () => {
     await waitFor(() => expect(screen.getByTestId("codex-queue-panel")).toBeTruthy());
     const resume = screen.getByTestId("codex-queue-resume");
     expect(queueResumeBodies).toHaveLength(0);
-    expect(resume).toBeEnabled();
+    expect(resume).toBeDisabled();
     fireEvent.click(resume);
-    await waitFor(() => expect(queueResumeBodies).toHaveLength(1));
-    expect(JSON.parse(queueResumeBodies[0])).toEqual({ sessionId: "sess-1" });
+    await flushAsync();
+    expect(queueResumeBodies).toHaveLength(0);
   });
 });
 

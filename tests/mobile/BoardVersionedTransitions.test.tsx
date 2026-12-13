@@ -538,6 +538,24 @@ describe("版本跃迁与新代际待确认", () => {
     }
   });
 
+  it("配对代次未变时，较新的 SSE 快照不能吞掉在途 GET 的 403", async () => {
+    const get = deferred<Response>();
+    vi.mocked(fetch).mockImplementation((url) =>
+      String(url).includes("/sessions") ? get.promise : hostResponse()
+    );
+    const onUnpaired = vi.fn();
+    render(<Board onPaired={vi.fn()} onUnpaired={onUnpaired} />);
+    await advance(0);
+    emit("snapshot", { ...snapshot(10, [card("a")]), bootId: "boot-a" });
+    await advance(30_000);
+    emit("snapshot", { ...snapshot(11, [card("b")]), bootId: "boot-a" });
+    await act(async () => {
+      get.resolve(new Response("", { status: 403 }));
+    });
+    await advance(0);
+    expect(onUnpaired).toHaveBeenCalledTimes(1);
+  });
+
   it.each(["403", "失败"])("卸载后旧 GET 的%s不影响重挂用户或触发对账", async (result) => {
     let rejectGet!: (reason: Error) => void;
     let resolveGet!: (value: Response) => void;

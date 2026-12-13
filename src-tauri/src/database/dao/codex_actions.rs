@@ -43,7 +43,8 @@ const COLS: &str = "seq, action_id, device_id, device_name, thread_id, kind, req
 /// 只允许开回合路径建立顺序屏障；未知新词也不能按旧 idle 放行。
 const TURN_FENCE_ELIGIBLE: &str = "(kind <> 'async_question' OR async_answer_route IS NULL \
      OR async_answer_route = 'idle_start')";
-// =====================================================// 枚举 ⇄ 存储串（serde snake_case 同形；手工映射保证坏值显式报错不静默）
+// =====================================================
+// 枚举 ⇄ 存储串（serde snake_case 同形；手工映射保证坏值显式报错不静默）
 // =====================================================
 pub(crate) fn state_to_str(s: ActionState) -> &'static str {
     match s {
@@ -94,7 +95,8 @@ fn delivery_to_state(d: Delivery) -> ActionState {
     }
 }
 
-// =====================================================// 行结构与 PR #117 兼容 fence
+// =====================================================
+// 行结构与 PR #117 兼容 fence
 // =====================================================
 /// 账本整行（内部读取类型；不发给浏览器——对外只出 [`CodexActionView`]）
 #[derive(Debug, Clone, PartialEq)]
@@ -223,7 +225,8 @@ pub(crate) fn get_row(conn: &Connection, action_id: &str) -> rusqlite::Result<Op
     conn.query_row(&sql, [action_id], row_action).optional()
 }
 
-// =====================================================// 登记 / 查询
+// =====================================================
+// 登记 / 查询
 // =====================================================
 /// 登记新动作（UNIQUE(action_id) 冲突由调用方 [`get_row`] 复查做幂等/冲突判定）
 #[cfg(test)]
@@ -618,7 +621,8 @@ fn recover_one_conn(conn: &Connection, action_id: &str, now_ms: i64) -> rusqlite
     Ok(n)
 }
 
-// =====================================================// 派发状态机（CAS）
+// =====================================================
+// 派发状态机（CAS）
 // =====================================================
 /// CAS queued→reserved，**与审计起始行同事务**（reserve 被审计表拒绝时整体回滚，
 /// 动作保持 queued——DB 失败零投递）。queued_text 照旧在派发时清零（队列视图
@@ -804,7 +808,8 @@ pub(crate) fn requeue_after_busy_conn(
     Ok(true)
 }
 
-// =====================================================// S2：打断后队列持久暂停 + 一次性越队授权（设计 §4.2/§4.3）
+// =====================================================
+// S2：打断后队列持久暂停 + 一次性越队授权（设计 §4.2/§4.3）
 // =====================================================
 /// 置 Thread 队列暂停（打断端点 `interrupt_pending` 前置档调用）。复审 R-T2 起
 /// **按 token 多行共存**：每次打断落自己的行（复合主键 thread_id+pause_token，
@@ -894,16 +899,6 @@ pub(crate) fn queue_pause_view_conn(
         |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
     )
     .optional()
-}
-
-/// 用户显式「继续发送」：删该 Thread **全部**暂停行（解除唯一出口，无视归属
-/// ——用户裁决优先）。返回是否确有暂停被解除。
-pub(crate) fn clear_queue_pause_conn(conn: &Connection, thread_id: &str) -> rusqlite::Result<bool> {
-    let n = conn.execute(
-        "DELETE FROM codex_queue_pause WHERE thread_id = ?1",
-        params![thread_id],
-    )?;
-    Ok(n > 0)
 }
 
 /// 终审 R3 + 复审 R-T2：撤回本次打断建立的暂停——**只清本次 token 拥有的行**
@@ -1489,8 +1484,10 @@ pub(crate) fn finish_with_turn_barrier_conn(
     Ok(())
 }
 
-// =====================================================// Task2（2026-11-11 队列占位与强制插队 TDD）：屏障核销 / 强制插队接管
-// =====================================================// 两入口均为**单事务**（unchecked_transaction + 全 SQL 在闭包内，不嵌套锁不跨
+// =====================================================
+// Task2（2026-11-11 队列占位与强制插队 TDD）：屏障核销 / 强制插队接管
+// =====================================================
+// 两入口均为**单事务**（unchecked_transaction + 全 SQL 在闭包内，不嵌套锁不跨
 // await）：任何一步失败整事务回滚（含 SQLite 注入故障——rusqlite 错误原样传播，
 // 不 map 掩盖）。核销事实不含正文/题干/答案/原始帧；真实终态证明与设备权限由
 // 上层负责（DAO 不 RPC 不查 book，不从这里发送任何 Frame）。
@@ -1938,7 +1935,8 @@ pub(crate) fn retract_conn(
     Ok(true)
 }
 
-// =====================================================// PR #117 兼容 fence
+// =====================================================
+// PR #117 兼容 fence
 // =====================================================
 /// 置 fence（bridge 在 compat 发送前调用：持久 reserved + fence）。
 /// `barrier_force_released_at IS NULL` 守卫（2026-10-19）：人工解除过的行不回置
@@ -2262,7 +2260,8 @@ pub(crate) fn clear_compat_fence_conn(
     Ok(true)
 }
 
-// =====================================================// 人工解除屏障（2026-10-19 无出口屏障修复，PR #165 复审 Important）
+// =====================================================
+// 人工解除屏障（2026-10-19 无出口屏障修复，PR #165 复审 Important）
 // =====================================================
 /// [`force_release_barrier_conn`] 的结果（内部类型；HTTP 映射在 remote::codex_ipc）。
 #[derive(Debug)]
@@ -2377,7 +2376,8 @@ pub(crate) fn barrier_action_ids_conn(
     rows.collect()
 }
 
-// =====================================================// S4：人工继续（撤销写出权 + 解除屏障 + 唯一后继，单事务）与补绑
+// =====================================================
+// S4：人工继续（撤销写出权 + 解除屏障 + 唯一后继，单事务）与补绑
 // =====================================================
 /// 复审 round 4（V2）：收尾落 Unknown 时**演进 claim**（清 `claimed_at`，行保留）。
 ///
@@ -2677,7 +2677,8 @@ pub(crate) fn rebind_turn_conn(
     Ok(n > 0)
 }
 
-// =====================================================// 终态行保留清理（PR #165 复审 Important：表只增无清理）
+// =====================================================
+// 终态行保留清理（PR #165 复审 Important：表只增无清理）
 // =====================================================
 /// 墓碑化候选行选取（与 idx_codex_actions_terminal_retention partial index 同源，
 /// EXPLAIN 回归测试用同一文本）：仅「无屏障在册的终态行」，按 updated_at 范围 SEEK
@@ -2716,7 +2717,8 @@ pub(crate) fn tombstone_expired_terminal_conn(
     conn.execute(&sql, params![cutoff, batch_limit, now_ms])
 }
 
-// =====================================================// 审计词表映射（reserve 起始行 / handoff 降级行；终态行由 Task 8 bridge 落）
+// =====================================================
+// 审计词表映射（reserve 起始行 / handoff 降级行；终态行由 Task 8 bridge 落）
 // =====================================================
 fn audit_action_of(kind: &str) -> &'static str {
     match kind {
@@ -5429,7 +5431,8 @@ mod tests {
         );
     }
 
-    // =====================================================    // PR #165 复审三项修复
+    // =====================================================
+    // PR #165 复审三项修复
     // =====================================================
     /// 指定 thread 的 send 行登记（多 thread 夹具用；`insert` 固定本文件 THREAD）。
     fn insert_on(c: &Connection, thread: &str, action_id: &str, text: Option<&str>, now: i64) {

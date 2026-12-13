@@ -2308,6 +2308,94 @@ describe("QuestionCard：B4 整卷草稿与屏读降级", () => {
     await flushAsync();
   });
 
+  it("强制扫描临时不可用且确认零写，同卷复查成功后允许手动重试", async () => {
+    const fetchMock = installBatchFetch(batchInfo("claude"), {
+      status: "unavailable",
+      completedCount: 0,
+      totalCount: 2,
+      stoppedAtIndex: null,
+      reasonCode: "fresh_scan_unavailable",
+      deliveryStatus: "definitely_unsent",
+      screen: null,
+    });
+    await fillAndConfirm("claude", { id: "scan-recover", agentType: "claude" });
+    fireEvent.click(screen.getByTestId("question-confirm-submit"));
+    await flushAsync();
+    await flushAsync();
+    expect(screen.getByTestId("question-confirm-submit")).toBeEnabled();
+    expect(screen.getByTestId("question-confirm-answers")).toHaveTextContent("a1");
+    expect(screen.getByTestId("question-card")).not.toHaveTextContent("不支持屏读");
+    expect(fetchMock.mock.calls.filter(([, init]) => init?.method === "POST")).toHaveLength(1);
+  });
+
+  it("重新核对只读取宿主状态，同卷保留确认页和答案，新卷单独填写", async () => {
+    const info = { ...batchInfo("claude"), claimability: "blocked" };
+    const fetchMock = installBatchFetch(info);
+    await fillAndConfirm("claude", { id: "manual-refresh", agentType: "claude" });
+    const answers = screen.getByTestId("question-confirm-answers").textContent;
+    expect(screen.getByTestId("question-legacy-host-pending")).toBeTruthy();
+    expect(screen.queryByTestId("question-claim-unverified")).toBeNull();
+    for (const state of ["unknown", "anchor_settled"]) {
+      info.claimability = state;
+      fireEvent.click(screen.getByRole("button", { name: "重新核对" }));
+      await flushAsync();
+      const submit = screen.getByTestId("question-confirm-submit");
+      expect(submit).toBeDisabled();
+      fireEvent.click(submit);
+      expect(screen.getByTestId("question-confirm-answers").textContent).toBe(answers);
+      expect(screen.queryByTestId("question-legacy-host-pending")).toBeNull();
+      expect(
+        screen.getByTestId(
+          state === "unknown" ? "question-claim-unverified" : "question-anchor-settled"
+        )
+      ).toBeTruthy();
+    }
+    info.questionnaireAnchor = "new-anchor";
+    info.claimability = "claimable";
+    fireEvent.click(screen.getByTestId("question-recheck"));
+    await flushAsync();
+    expect(screen.queryByTestId("question-confirm-answers")).toBeNull();
+    expect(screen.getByTestId("question-multi-current").textContent).toContain("First?");
+    expect(fetchMock.mock.calls.map(([, init]) => init?.method ?? "GET")).toEqual([
+      "GET",
+      "GET",
+      "GET",
+      "GET",
+    ]);
+  });
+
+  it("重新核对失败仍保留草稿，恢复后由用户手动提交", async () => {
+    const info = { ...batchInfo("claude"), claimability: "blocked" };
+    const fetchMock = installBatchFetch(info);
+    await fillAndConfirm("claude", { id: "manual-recovery", agentType: "claude" });
+    const answers = screen.getByTestId("question-confirm-answers").textContent;
+    fetchMock.mockRejectedValueOnce(new Error("offline"));
+    fireEvent.click(screen.getByTestId("question-recheck"));
+    await flushAsync();
+    const submit = screen.getByTestId("question-confirm-submit") as HTMLButtonElement;
+    expect(submit.disabled).toBe(true);
+    info.claimability = "claimable";
+    fireEvent.click(screen.getByTestId("question-recheck"));
+    await flushAsync();
+    expect(screen.getByTestId("question-confirm-answers").textContent).toBe(answers);
+    expect(submit.disabled).toBe(false);
+    expect(fetchMock.mock.calls.every(([, init]) => init?.method !== "POST")).toBe(true);
+  });
+
+  it("重新核对得到可提交状态也不解除本地未决记录", async () => {
+    const session = { id: "manual-hold", agentType: "claude" };
+    markDeliveryHoldBeforeSend(session.id, "q-anchor", "previous");
+    const fetchMock = installBatchFetch(batchInfo("claude"));
+    await fillAndConfirm("claude", session);
+    fireEvent.click(screen.getByTestId("question-recheck"));
+    await flushAsync();
+    expect(screen.getByTestId("question-legacy-hold")).toBeTruthy();
+    expect((screen.getByTestId("question-confirm-submit") as HTMLButtonElement).disabled).toBe(
+      true
+    );
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+  });
+
   it("宿主 GET 上报 submissionPending 时同样只提示旧提交待核对，且提交禁用", async () => {
     const info = { ...batchInfo("claude"), submissionPending: "pending" };
     const fetchMock = installBatchFetch(info);

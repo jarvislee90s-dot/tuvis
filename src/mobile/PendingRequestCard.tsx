@@ -21,6 +21,7 @@
 // isSecret 的问题用 password 输入（不回显）；提交成功后立即清草稿——投影刷新
 // 换卡之前秘密也不残留在 DOM。
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
+import PagedDetail from "./PagedDetail";
 import InteractiveCard, { toneTokens } from "./InteractiveCard";
 import QuestionNavigation, { QuestionProgress, QuestionStatus } from "./QuestionNavigation";
 import i18n from "@/i18n";
@@ -760,7 +761,7 @@ export default function PendingRequestCard({
                   onClick={() => {
                     void respond("approve");
                   }}
-                  className="rounded-full bg-emerald-500/15 px-3 py-0.5 text-xs text-emerald-800 disabled:opacity-40 dark:bg-emerald-400/15 dark:text-emerald-300"
+                  className="approval-choice rounded-full bg-emerald-500/15 px-3 py-0.5 text-xs text-emerald-800 disabled:opacity-40 dark:bg-emerald-400/15 dark:text-emerald-300"
                 >
                   {i18n.t("mobile.codex.pending.approve")}
                 </button>
@@ -773,7 +774,7 @@ export default function PendingRequestCard({
                   onClick={() => {
                     void respond("reject");
                   }}
-                  className="rounded-full bg-rose-500/15 px-3 py-0.5 text-xs text-rose-800 disabled:opacity-40 dark:bg-rose-400/15 dark:text-rose-300"
+                  className="approval-choice rounded-full bg-rose-500/15 px-3 py-0.5 text-xs text-rose-800 disabled:opacity-40 dark:bg-rose-400/15 dark:text-rose-300"
                 >
                   {i18n.t("mobile.codex.pending.reject")}
                 </button>
@@ -790,7 +791,7 @@ export default function PendingRequestCard({
                     // interrupt 语义）；发 reject 只会拒绝请求、回合继续。
                     void respond("cancel");
                   }}
-                  className="rounded-full bg-rose-500/15 px-3 py-0.5 text-xs text-rose-800 disabled:opacity-40 dark:bg-rose-400/15 dark:text-rose-300"
+                  className="approval-choice rounded-full bg-rose-500/15 px-3 py-0.5 text-xs text-rose-800 disabled:opacity-40 dark:bg-rose-400/15 dark:text-rose-300"
                 >
                   {i18n.t("mobile.codex.pending.cancelTurn")}
                 </button>
@@ -861,15 +862,19 @@ export default function PendingRequestCard({
     >
       {/* 主体：命令 / 权限摘要 / 逐题作答 */}
       {request.command && (
-        <pre
+        <div
           data-testid="codex-pending-command"
-          className="mt-1 max-h-40 overflow-auto rounded bg-[var(--cb)]/40 px-2 py-1 text-xs break-all whitespace-pre-wrap"
+          className="mt-1 min-w-0 rounded bg-[var(--cb)]/40 px-2 py-1 text-xs break-all whitespace-pre-wrap"
         >
           {/* cwd 前缀独立节点：命令正文必须是独立 text node（getByText 精确匹配
               与用户点选复制都以命令原文为单位） */}
           {request.cwd && <span className="text-[var(--mut)]">{request.cwd}$ </span>}
-          <span data-testid="codex-pending-command-text">{request.command}</span>
-        </pre>
+          <PagedDetail text={request.command}>
+            <pre className="break-all whitespace-pre-wrap" data-testid="codex-pending-command-text">
+              {request.command}
+            </pre>
+          </PagedDetail>
+        </div>
       )}
       {request.permissionSummary && (
         <p data-testid="codex-pending-permission" className="mt-1 text-xs break-words">

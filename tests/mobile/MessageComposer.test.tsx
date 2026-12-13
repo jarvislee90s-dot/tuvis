@@ -60,6 +60,7 @@ function queueItem(overrides: Partial<QueueItemView> = {}): QueueItemView {
 }
 
 interface Routes {
+  stopStatus?: "stopped" | "unconfirmed" | "rejected";
   info?: SendInfo;
   infoStatus?: number;
   /** 丁T3 接入②：审批卡在场探针（/session-approve-options）载荷；缺省 available=false
@@ -202,6 +203,13 @@ function installFetch() {
   });
   fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
     const url = String(input);
+    if (url === "/m/api/v1/session-stop/preview")
+      return Response.json({ stopToken: routes.stopStatus ? "valid" : null });
+    if (url === "/m/api/v1/session-stop")
+      return Response.json(
+        { status: routes.stopStatus },
+        { status: routes.stopStatus === "rejected" ? 409 : 200 }
+      );
     const dshAction = /^\/m\/api\/v1\/dsh\/action\/([^/]+)$/.exec(
       new URL(url, window.location.href).pathname
     );
@@ -743,6 +751,29 @@ describe("MessageComposer：发送与回执（W4）", () => {
     });
   });
 
+  it.each(["kimi", "codex"])("%s CLI 忙态只核对空闲，不宣称可打断", async (agentType) => {
+    installFetch();
+    routes.info = sendInfo();
+    routes.queue = [queueItem({ id: 7, position: 1 })];
+    routes.jump = {
+      status: "unavailable",
+      itemId: 7,
+      position: 1,
+      reason: "turn_snapshot_unavailable",
+    };
+    render(
+      <MessageComposer session={{ id: "sess-1", agentType, form: "cli", status: "processing" }} />
+    );
+    const btn = await screen.findByTestId("queue-jump");
+    expect(btn).toHaveTextContent("立即发送");
+    expect(btn).toHaveAttribute("title", "空闲时立即发送");
+    fireEvent.click(btn);
+    await waitFor(() => expect(jumpCalls()).toHaveLength(1));
+    expect(screen.queryByTestId("queue-jump-confirm")).toBeNull();
+    expect(JSON.parse(String(jumpCalls()[0][1].body)).interruptConfirmed).toBe(false);
+    expect(await screen.findByTestId("queue-held-reason-7")).toHaveTextContent("最新回合状态");
+  });
+
   it("非运行态立即发送：不显示打断确认，直接一次请求", async () => {
     installFetch();
     routes.info = sendInfo();
@@ -792,6 +823,24 @@ describe("MessageComposer：发送与回执（W4）", () => {
     expect(queueListCalls()).toBe(listCallsBefore);
     // 没有 failed 可重试回执（不诱导重试）
     expect(screen.queryByTestId("send-receipt-failed")).toBeNull();
+  });
+
+  it.each([
+    ["terminal_accessibility_required", "辅助功能权限"],
+    ["terminal_write_unavailable", "终端焦点"],
+  ])("空闲时保留消息不冒充运行回合 %s", async (reason, label) => {
+    installFetch();
+    routes.info = sendInfo();
+    routes.queue = [queueItem({ id: 7, position: 1, state: "held", reason })];
+    render(
+      <MessageComposer
+        session={{ id: "sess-1", agentType: "claude", form: "cli", status: "idle" }}
+      />
+    );
+    expect(await screen.findByTestId("queue-held-reason-7")).toHaveTextContent(label);
+    expect(screen.queryByTestId("composer-stop")).toBeNull();
+    expect(screen.getByTestId("composer-send")).toBeDisabled();
+    expect(screen.getByTestId("queue-jump")).toBeEnabled();
   });
 
   it("held 行：显示保留状态与原因，保留三钮；显式立即发送只发一次并按 false 请求", async () => {
@@ -3193,6 +3242,37 @@ describe("移动端附件上传（2026-09-20）", () => {
     expect(body.text).toContain('<image path="/project/.tuvis-attachments/sess-1/note.png">');
   });
 
+  it("macOS Claude 图片使用空格分隔，正文的换行不改写", async () => {
+    const { fetchHost } = await import("@/mobile/api");
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () =>
+        Response.json({ host: { hostId: DEFAULT_TEST_HOST_ID, platform: "macos" } })
+      )
+    );
+    await fetchHost();
+    installFetch();
+    routes.info = sendInfo();
+    routes.attach = { path: "/project/.tuvis-attachments/sess-1/photo.jpg", size: 2 };
+    render(
+      <MessageComposer
+        session={{ id: "sess-1", agentType: "claude", form: "cli" }}
+        expectedHostId={DEFAULT_TEST_HOST_ID}
+      />
+    );
+    const input = await screen.findByTestId("composer-input");
+    fireEvent.change(input, { target: { value: "第一行\n看图" } });
+    fireEvent.change(screen.getByTestId("attach-file-input"), {
+      target: { files: [pngFile("photo.jpg")] },
+    });
+    await screen.findByText("photo.jpg");
+    fireEvent.click(screen.getByTestId("composer-send"));
+    await waitFor(() => expect(sendCalls()).toHaveLength(1));
+    expect(JSON.parse(String(sendCalls()[0][1].body)).text).toBe(
+      '第一行\n看图 <image path="/project/.tuvis-attachments/sess-1/photo.jpg">'
+    );
+  });
+
   it("选文件上传：chip 状态机 uploading→ready；发送文本含 <image path> 标记行", async () => {
     await sendIntoQueuedWithAttachment();
     const sendCall = sendCalls()[0];
@@ -3341,6 +3421,36 @@ describe("移动端附件上传（2026-09-20）", () => {
     await waitFor(() => screen.queryByTestId("attach-chips") === null);
     fireEvent.click(screen.getByTestId("composer-send"));
     await screen.findByTestId("send-receipt-delivered");
+  });
+
+  it("字节传完须等回执，超时解除禁发且迟到成功不恢复附件", async () => {
+    installFetch();
+    routes.info = sendInfo();
+    routes.attachHang = true;
+    routes.attachProgress = [888, 888];
+    render(<MessageComposer session={{ id: "sess-1" }} />);
+    const input = await screen.findByTestId("composer-input");
+    fireEvent.change(input, { target: { value: "只发正文" } });
+    vi.useFakeTimers();
+    try {
+      fireEvent.change(screen.getByTestId("attach-file-input"), {
+        target: { files: [pngFile("hang.png")] },
+      });
+      expect(screen.getByText("等待电脑确认：hang.png")).toBeTruthy();
+      const send = screen.getByTestId("composer-send") as HTMLButtonElement;
+      expect(send.disabled).toBe(true);
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(60_000);
+      });
+      expect(screen.getByText(/上传超时/)).toBeTruthy();
+      expect(send.disabled).toBe(false);
+      await act(async () => {
+        pendingAttachXhr!.respond(200, JSON.stringify({ path: "E:/late", size: 888 }));
+      });
+      expect(screen.getByText(/上传超时/)).toBeTruthy();
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("上传进度落 chip（§C5）：已传字节 + 百分比（有 total 才有）+ 预估剩余", async () => {
@@ -5099,10 +5209,96 @@ describe("C11 MessageComposer 附件入口偏好", () => {
 });
 
 // ==== 2026-12-09：Claude 终端来源（CLI）投影运行 + 空稿的主位 ====
-// 证据：Claude CLI 没有 turnControl（仅 Codex APP 持有），历史代码把「运行 + 空稿
-// + 不可停止」降级成禁用发送；本轮要求显式呈现**禁用的终止主位**与就近原因，
-// 且零键盘、零网络（不新造停止端点）。App 形态不经此分支（Codex 夹具不变）。
 describe("Claude 终端来源 运行+空稿 主动作", () => {
+  it.each([
+    ["stopped", "已停止当前回合。"],
+    ["unconfirmed", "无法确认是否已停止，请在终端核对。"],
+    ["rejected", "停止请求被拒绝，请核对当前会话。"],
+  ] as const)("Claude CLI 预检后单次停止 %s", async (status, copy) => {
+    installFetch();
+    routes.info = sendInfo();
+    routes.stopStatus = status;
+    const session = {
+      id: "sess-1",
+      agentType: "claude",
+      form: "cli",
+      status: "processing",
+      pid: 123,
+    } as const;
+    render(<MessageComposer expectedHostId={DEFAULT_TEST_HOST_ID} session={session} />);
+    const stop = await screen.findByTestId("composer-stop");
+    await waitFor(() => expect(stop).toBeEnabled());
+    fireEvent.click(stop);
+    fireEvent.click(stop);
+    expect(await screen.findByText(copy)).toBeTruthy();
+    const writes = fetchMock.mock.calls.filter(([url]) => url === "/m/api/v1/session-stop");
+    expect(writes).toHaveLength(1);
+    expect(JSON.parse(writes[0][1].body)).toEqual({
+      expectedHostId: DEFAULT_TEST_HOST_ID,
+      agentType: "claude",
+      sessionId: "sess-1",
+      pid: 123,
+      stopToken: "valid",
+    });
+    expect(stop).toBeDisabled();
+  });
+  it("Claude 首拍未就绪时在短回合内补查，不代按停止", async () => {
+    installFetch();
+    routes.info = sendInfo();
+    const session = {
+      id: "sess-1",
+      agentType: "claude",
+      form: "cli",
+      status: "thinking",
+      pid: 123,
+    } as const;
+    render(<MessageComposer expectedHostId={DEFAULT_TEST_HOST_ID} session={session} />);
+    const stop = await screen.findByTestId("composer-stop");
+    await waitFor(() =>
+      expect(fetchMock.mock.calls.some(([url]) => url === "/m/api/v1/session-stop/preview")).toBe(
+        true
+      )
+    );
+    expect(stop).toBeDisabled();
+    routes.stopStatus = "stopped";
+    await waitFor(() => expect(stop).toBeEnabled(), { timeout: 2500 });
+    expect(fetchMock.mock.calls.filter(([url]) => url === "/m/api/v1/session-stop")).toHaveLength(
+      0
+    );
+  });
+
+  it("Claude CLI 更换 PID 后旧令牌失效，有稿时不再预检", async () => {
+    installFetch();
+    routes.info = sendInfo();
+    routes.stopStatus = "stopped";
+    const session = {
+      id: "sess-1",
+      agentType: "claude",
+      form: "cli",
+      status: "processing",
+      pid: 123,
+    } as const;
+    const { rerender } = render(
+      <MessageComposer expectedHostId={DEFAULT_TEST_HOST_ID} session={session} />
+    );
+    const stop = await screen.findByTestId("composer-stop");
+    await waitFor(() => expect(stop).toBeEnabled());
+    routes.stopStatus = undefined;
+    rerender(
+      <MessageComposer expectedHostId={DEFAULT_TEST_HOST_ID} session={{ ...session, pid: 124 }} />
+    );
+    expect(screen.getByTestId("composer-stop")).toBeDisabled();
+    fireEvent.change(screen.getByTestId("composer-input"), { target: { value: "草稿" } });
+    rerender(
+      <MessageComposer expectedHostId={DEFAULT_TEST_HOST_ID} session={{ ...session, pid: 125 }} />
+    );
+    expect(screen.getByTestId("composer-send")).toBeTruthy();
+    expect(
+      fetchMock.mock.calls
+        .filter(([url]) => url === "/m/api/v1/session-stop/preview")
+        .map(([, init]) => JSON.parse(init.body).pid)
+    ).toEqual([123, 124]);
+  });
   it("claude_cli_running_empty_shows_disabled_stop_and_hint：主位=禁用的停止（图标/标签/可访问名），就近显示不可停止原因，零停止与零发送", async () => {
     installFetch();
     routes.info = sendInfo();

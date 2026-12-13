@@ -9744,6 +9744,58 @@ pub(crate) fn execute_batch_submit(
             screen: None,
         };
     }
+    // 【1B fix6 · 任务 1 扩展】**mark 来源的写前原生绑定**：Hook 通道的实例是
+    // DAO 随机 UUID，没有原生 id。这里在**写前**用同会话主转写做一次可独立验证的
+    // 绑定（唯一未闭合调用 + 题面逐题全等），成功后改用与 scan 同形态的
+    // `claude:tool_use:<id>` 参与门禁与严格回执匹配。
+    //
+    // 取不到绑定 → 保持旧的 mark 只读语义（不武装探针，也不放宽任何条件）。
+    #[cfg(target_os = "macos")]
+    let mark_native_binding: Option<String> = (tool == "claude" && source == "mark")
+        .then(|| {
+            crate::remote::content::claude_native_binding_for_mark(
+                request.session_id.trim(),
+                questions,
+            )
+        })
+        .flatten();
+    // 写前逐次核验原生调用。保留 Hook 代际守卫，两者都不能被相同题面替代。
+    #[cfg(target_os = "macos")]
+    let check_claude_binding = || -> Result<(), String> {
+        if tool != "claude" {
+            return Ok(());
+        }
+        let sid = request.session_id.trim();
+        if source == "scan" {
+            return crate::remote::content::claude_live_pending(sid, pid)
+                .filter(|pending| {
+                    instance_id.strip_prefix("claude:tool_use:") == Some(pending.id.as_str())
+                        && pending.questions == questions
+                })
+                .map(|_| ())
+                .ok_or_else(|| "INJECT_SCREEN_ABORT: anchor_mismatch".to_owned());
+        }
+        if source != "mark" || questions.len() < 2 {
+            return Ok(());
+        }
+        let current = crate::remote::content::claude_native_binding_for_mark(sid, questions);
+        if current.is_none()
+            && mark_native_binding.is_none()
+            && !state.injector.requires_bound_target()
+        {
+            return Ok(());
+        }
+        if current == mark_native_binding
+            && current
+                .as_deref()
+                .and_then(|id| crate::remote::api::questionnaire_anchor(questions, tool, sid, id))
+                .as_deref()
+                == Some(anchor)
+        {
+            return Ok(());
+        }
+        Err("INJECT_SCREEN_ABORT: anchor_mismatch".into())
+    };
     let spec =
         crate::inject::families::family_for(tool).unwrap_or(crate::inject::families::FALLBACK_SPEC);
     let last_screen = std::cell::RefCell::new(None::<Vec<String>>);
@@ -9948,6 +10000,8 @@ pub(crate) fn execute_batch_submit(
                 // 保证 Clear 判定反映的是写边界前的最近状态。失败均用结构化
                 // INJECT_SCREEN_ABORT 表达「实际写入前零写」（已写事实由 ledger 单调）。
                 let pre_write_text = || -> Result<(), String> {
+                    #[cfg(target_os = "macos")]
+                    check_claude_binding()?;
                     if matches!(tool, "opencode" | "kimi")
                         && crate::remote::content::native_pending_question_evidence(
                             tool,
@@ -10046,27 +10100,14 @@ pub(crate) fn execute_batch_submit(
                 // round 13：写前检查下传到底层（Windows 控制台锁/attach/核验之后、
                 // macOS GUI 锁 + 焦点就绪 + 目标核验之后，首次写入之前）。
                 let pre_write = || -> Result<(), String> {
+                    #[cfg(target_os = "macos")]
+                    check_claude_binding()?;
                     // **平台锁内原生实例复核**（P1）：wire 工具（opencode/kimi）必须在
                     // 真正写入前再读一次严格原生证据，与本次投递实例对位——A→同题面 B
                     // 的换卷不得误发。只读原生文件/sqlite，不取 DB/会话锁（锁序不变）。
                     // 读取可能阻塞 → 放在 Clear 复查**之前**，让最后一次 Clear 判定
                     // 紧贴写边界。失败用 INJECT_SCREEN_ABORT 结构化零写（裸
                     // anchor_mismatch 会被 settle 误算 possibly 并阻断整会话）。
-                    #[cfg(target_os = "macos")]
-                    if tool == "claude"
-                        && source == "scan"
-                        && !crate::remote::content::claude_live_pending(
-                            request.session_id.trim(),
-                            pid,
-                        )
-                        .is_some_and(|pending| {
-                            instance_id.strip_prefix("claude:tool_use:")
-                                == Some(pending.id.as_str())
-                                && pending.questions == questions
-                        })
-                    {
-                        return Err("INJECT_SCREEN_ABORT: anchor_mismatch".into());
-                    }
                     if matches!(tool, "opencode" | "kimi")
                         && crate::remote::content::native_pending_question_evidence(
                             tool,
@@ -10219,21 +10260,6 @@ pub(crate) fn execute_batch_submit(
             );
         },
     };
-    // 【1B fix6 · 任务 1 扩展】**mark 来源的写前原生绑定**：Hook 通道的实例是
-    // DAO 随机 UUID，没有原生 id。这里在**写前**用同会话主转写做一次可独立验证的
-    // 绑定（唯一未闭合调用 + 题面逐题全等），成功后改用与 scan 同形态的
-    // `claude:tool_use:<id>` 参与门禁与严格回执匹配。
-    //
-    // 取不到绑定 → 保持旧的 mark 只读语义（不武装探针，也不放宽任何条件）。
-    #[cfg(target_os = "macos")]
-    let mark_native_binding: Option<String> = (tool == "claude" && source == "mark")
-        .then(|| {
-            crate::remote::content::claude_native_binding_for_mark(
-                request.session_id.trim(),
-                questions,
-            )
-        })
-        .flatten();
     // 【1B】后置原生回执探针武装条件（fix6 起含 mark 绑定成功的情形）：
     // 写前必须已证明该 native identity 待答——scan 用 `claude_recovered_instance_matches`，
     // mark 用上面的绑定结果（两者都产出 `claude:tool_use:` 形态）。

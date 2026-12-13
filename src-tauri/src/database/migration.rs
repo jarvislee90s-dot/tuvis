@@ -3396,8 +3396,7 @@ pub fn migrate(conn: &Connection) -> Result<(), String> {
     // S1（2026-10-23 设计 §3.2）：成功证据与最近失败观测分离——补两列成功证据列。
     // 幂等可重入；**不改任何旧行的既有列值**（「老数据」由读侧 has_evidence 按
     // state∈probed|verified 兼容识别，写侧失败观测落账时按旧值提升，见 DAO）。
-    // 终审 R3：codex_queue_pause 补归属 token 列（旧行 NULL = 无归属，仅 resume
-    // /显式清除可删；新写入恒带 token——撤回只清本次拥有的行）。
+    // 先补暂停归属列，旧行在下方复合主键重建完成后逐行补令牌。
     if !column_exists(conn, "codex_queue_pause", "pause_token") {
         conn.execute(
             "ALTER TABLE codex_queue_pause ADD COLUMN pause_token TEXT",
@@ -3601,6 +3600,22 @@ pub fn migrate(conn: &Connection) -> Result<(), String> {
             })?;
         }
     }
+    // 在多行表重建后补列。旧暂停只补稳定身份，不从时间或行序猜测组合关系。
+    for column in ["priority_action_id", "linked_pause_token"] {
+        if !column_exists(conn, "codex_queue_pause", column) {
+            conn.execute(
+                &format!("ALTER TABLE codex_queue_pause ADD COLUMN {column} TEXT"),
+                [],
+            )
+            .map_err(|e| format!("迁移 Codex 暂停归属失败: {e}"))?;
+        }
+    }
+    conn.execute(
+        "UPDATE codex_queue_pause SET pause_token='legacy:' || lower(hex(randomblob(16)))
+         WHERE pause_token IS NULL OR trim(pause_token)=''",
+        [],
+    )
+    .map_err(|e| format!("补齐 Codex 暂停身份失败: {e}"))?;
     // 终审 F1 + Gate C 裁决（方向 b）+ 复审 R1（一次性化）：清除 bug 时代的假
     // 成功证据——**只跑一次**，持久完成标记与清理**同一事务原子执行**。
     // 背景：S1 的 INSERT 臂曾无条件把 now/stage 写进证据列——首次 failed/inconclusive
@@ -5495,6 +5510,28 @@ mod tests {
 #[cfg(test)]
 mod batch_migration_tests {
     use super::*;
+
+    #[test]
+    fn legacy_queue_pause_gets_stable_identity_without_inferred_links() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE codex_queue_pause (
+            thread_id TEXT PRIMARY KEY, paused_at INTEGER NOT NULL, pause_reason TEXT NOT NULL
+        );
+        INSERT INTO codex_queue_pause VALUES ('t', 1, 'interrupt_pending');",
+        )
+        .unwrap();
+        let token = || {
+            conn.query_row(
+            "SELECT pause_token FROM codex_queue_pause WHERE thread_id='t' AND linked_pause_token IS NULL",
+            [], |row| row.get::<_, String>(0)).unwrap()
+        };
+        migrate(&conn).unwrap();
+        let first = token();
+        assert!(first.starts_with("legacy:"));
+        migrate(&conn).unwrap();
+        assert_eq!(token(), first);
+    }
 
     /// 2026-10-31 实机：早期建出的 `codex_send_batch_members` 只有 3 列，
     /// 而查询按 `member_id, wire_text, signature_applied` 取值 →

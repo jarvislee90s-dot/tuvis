@@ -1882,6 +1882,23 @@ describe("Board 卡片关闭/归档开关", () => {
     expect(screen.getByTestId("card-close-c2")).toBeTruthy(); // 卡片保留
   });
 
+  it("未知会话补拉遇到 403 也应判废当前配对", async () => {
+    installSse(sessionsWith([]));
+    const onUnpaired = vi.fn();
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (url: string) =>
+        url === "/m/api/v1/host" ? okHost(["claude"]) : new Response("", { status: 403 })
+      )
+    );
+    render(<Board onPaired={vi.fn()} onUnpaired={onUnpaired} />);
+    await advance(0);
+    expect(onUnpaired).not.toHaveBeenCalled();
+    emitFrame("transition", transitionEvent({ sessionId: "unknown-1" }));
+    await advance(0);
+    expect(onUnpaired).toHaveBeenCalledTimes(1);
+  });
+
   it("未知会话的跃迁触发静默重拉（软归档自动回归到达路径）", async () => {
     installSse(sessionsWith([]));
     let sessionsCalls = 0;

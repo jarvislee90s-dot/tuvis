@@ -129,6 +129,46 @@ async function flushAsync() {
 }
 
 describe("ApproveCard：红卡审批选项卡（M8 Task 12）", () => {
+  it("Claude 计划先到、随后等待审批且读屏短暂忙时恢复按钮，不自动发送", async () => {
+    installFetch();
+    routes.options = approveOptions({ available: false, options: [] });
+    const session = { agentType: "claude", id: "plan79" };
+    const view = render(<ApproveCard session={{ ...session, status: "processing" }} />);
+    await flushAsync();
+    routes.optionsStatus = 409;
+    view.rerender(<ApproveCard session={{ ...session, status: "waiting" }} />);
+    await flushAsync();
+    routes.optionsStatus = undefined;
+    routes.options = approveOptions({
+      dialog: true,
+      planDialog: true,
+      dialogToken: "test",
+      writeSupported: true,
+      options: [
+        { id: "dialog:1", label: "Yes, and use auto mode" },
+        { id: "dialog:2", label: "Yes, manually approve edits" },
+      ],
+    });
+    expect(await screen.findByTestId("approve-option-dialog:2")).toBeEnabled();
+    expect(approveCalls()).toHaveLength(0);
+  });
+
+  it("按终端编号和现场文字显示，不按数组下标编造编号", async () => {
+    installFetch();
+    routes.options = approveOptions({
+      dialog: true,
+      dialogToken: "dynamic",
+      options: [
+        { id: "dialog:2", label: "由终端提供的临时授权范围" },
+        { id: "dialog:1", label: "仅这一次" },
+      ],
+    });
+    render(<ApproveCard session={{ agentType: "claude", id: "dynamic" }} />);
+    const option = await screen.findByTestId("approve-option-dialog:2");
+    expect(option.textContent).toBe("2由终端提供的临时授权范围");
+    expect(approveCalls()).toHaveLength(0);
+  });
+
   it("旧快照触发只读拒绝时展示后端原因", async () => {
     installFetch();
     routes.approveStatus = 409;
@@ -865,7 +905,7 @@ describe("ApproveCard：裁12 计划正文折叠", () => {
     expect(toggle.textContent).toBe("展开全文");
   });
 
-  it("点开切换：展开后 data-collapsed=false + max-h-64 内滚 + 按钮变「收起计划」", async () => {
+  it("点开切换：展开后 data-collapsed=false + 完整显示 + 按钮变「收起计划」", async () => {
     installFetch();
     routes.options = approveOptions({ plan: { content: longPlan, isFile: false } });
     render(<ApproveCard session={{ agentType: "claude", id: "sess-e2-open" }} />);
@@ -875,7 +915,7 @@ describe("ApproveCard：裁12 计划正文折叠", () => {
     });
     const body = screen.getByTestId("approve-plan");
     expect(body.getAttribute("data-collapsed")).toBe("false");
-    expect(body.className).toContain("max-h-64");
+    expect(body.className).not.toMatch(/max-h-|overflow-y-auto/);
     expect(screen.getByTestId("approve-plan-toggle").textContent).toBe("收起计划");
   });
 

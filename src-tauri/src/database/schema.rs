@@ -515,7 +515,7 @@ pub fn init(conn: &Connection) -> Result<(), rusqlite::Error> {
         -- ===== S2：打断后队列持久暂停（设计 §4.2/§4.3）=====
         -- 复审 R-T2 起**按 token 多行共存**：每次打断（interrupt_pending 前置档）
         -- 落**自己的行**，受理/不确定保留、Rejected/NotSent 只撤自己的行、显式
-        -- resume 清全部；「暂停中 = EXISTS 任意行」——并发/交错打断不再因「只有
+        -- resume 只清所见令牌及配套优先保护；「暂停中 = EXISTS 任意行」——并发/交错打断不再因「只有
         -- 第一个 token 拥有行」而丢失后受理打断的保护。读取取**最早行**（首次
         -- 暂停时间与原因保留，审计起点不漂移）。
         CREATE TABLE IF NOT EXISTS codex_queue_pause (
@@ -524,14 +524,16 @@ pub fn init(conn: &Connection) -> Result<(), rusqlite::Error> {
             pause_reason TEXT NOT NULL,
             -- 终审 R3：暂停归属 token（打断尝试标识）。撤回只清**本次 token 拥有**
             -- 的行——重复打断失败/并发交错不得清除他人（上次受理）建立的暂停。
-            -- 老库经 migrate 幂等补列 + 重建（旧行 NULL = 无归属，仅 resume/显式
-            -- 清除可删；SQLite 复合主键允许 NULL 与 token 行共存）。
+            -- 老库经 migrate 给 NULL 行补独立令牌，不猜测它与其他暂停的关联。
             pause_token  TEXT,
             -- P3（2026-10-30 用户裁决）：停止类暂停等待的目标回合（打断/取消端点
             -- 的 expectedTurnId 安全阀）。settle 路径按该 Turn 的**终态证据**自动
             -- 清除停止类暂停行（「停止在途/结果未知」只是派发闸，不是永久冻结）；
             -- NULL = 未绑定（旧行/取不到阀值）→ 保守保留，仅显式 resume 可清。
             pause_turn_id TEXT,
+            -- 优先保护按动作复用，暂停令牌每次重新建立时换代。仅同事务新建的两行关联。
+            priority_action_id TEXT,
+            linked_pause_token TEXT,
             PRIMARY KEY (thread_id, pause_token)
         );
         -- ===== S2：一次性越队授权（设计 §4.2「不能全局绕过」）=====

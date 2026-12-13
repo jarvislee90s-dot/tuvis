@@ -123,7 +123,7 @@ export default function ZcodeLocalQueuePanel({
                 data-testid="zcode-local-item"
                 data-item-id={item.itemId}
                 data-item-version={item.itemVersion}
-                className="flex flex-wrap items-center gap-x-2 gap-y-1 py-1"
+                className="composer-queue-row flex flex-wrap items-center gap-x-2 gap-y-1 py-1"
               >
                 <span className="shrink-0 text-[11px] text-[var(--mut)]">
                   {i18n.t("mobile.zcodeControl.localQueuePosition", { position: item.position })}

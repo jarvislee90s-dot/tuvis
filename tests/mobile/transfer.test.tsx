@@ -488,6 +488,35 @@ describe("带宽受限提示 + 满速升级指引（§C5，装饰不进安全判
 });
 
 describe("上行进度：uploadAttachment 换 XHR（§C5）", () => {
+  it("慢速上传持续有进展可超过一分钟，收到回执后清除超时", async () => {
+    vi.useFakeTimers();
+    const abort = vi.fn();
+    class SlowXHR {
+      upload = { onprogress: null as null | ((e: ProgressEvent) => void) };
+      onload: (() => void) | null = null;
+      status = 200;
+      responseText = JSON.stringify({ path: "/saved", size: 10 });
+      open() {}
+      setRequestHeader() {}
+      abort = abort;
+      send() {
+        setTimeout(() => {
+          this.upload.onprogress?.(new ProgressEvent("progress", { loaded: 5, total: 10 }));
+        }, 45_000);
+        setTimeout(() => this.onload?.(), 90_000);
+      }
+    }
+    vi.stubGlobal("XMLHttpRequest", SlowXHR);
+    try {
+      const result = uploadAttachment("s1", new File(["1234567890"], "slow.bin"), { identity });
+      await vi.advanceTimersByTimeAsync(150_000);
+      await expect(result).resolves.toMatchObject({ path: "/saved" });
+      expect(abort).not.toHaveBeenCalled();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("上传进度回调必须在 send() 之前注册（否则收不到事件）", async () => {
     const order: string[] = [];
     class FakeXHR {

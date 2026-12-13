@@ -161,7 +161,7 @@ export default function InteractiveCard({
           .filter(([, value]) => value !== undefined)
           .map(([key, value]) => [`data-${key}`, value])
       )}
-      className={`${animateEntry ? "card-slide-enter" : ""} shrink-0 px-3 py-2 ${t.box}`}
+      className={`interaction-card ${animateEntry ? "card-slide-enter" : ""} shrink-0 px-3 py-2 ${t.box}`}
     >
       {question ? (
         <>

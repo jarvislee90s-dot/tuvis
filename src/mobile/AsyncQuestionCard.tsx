@@ -15,6 +15,7 @@
  * 输入（R14）：选项与自由文本**同时**提供（有选项也能自由作答）；阻断时仍可编辑
  * 草稿，只是不能提交。
  */
+import QuestionOptions from "./QuestionOptions";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import i18n from "@/i18n";
 import {
@@ -287,23 +288,25 @@ export default function AsyncQuestionCard({
       </header>
       {hasOptions && (
         <div className="mb-2 flex flex-wrap gap-2" role="group" aria-label={question.title}>
-          {question.options.map((option) => (
-            <button
-              key={option}
-              type="button"
-              aria-pressed={selected === option && typed.length === 0}
-              disabled={!canEdit}
-              onClick={() => setSelected(option)}
-              className={
-                "rounded-lg border px-3 py-1.5 " +
-                (selected === option && typed.length === 0
-                  ? "border-[var(--ac)] bg-[var(--ac)] text-white"
-                  : "border-[var(--bd)]")
-              }
-            >
-              {option}
-            </button>
-          ))}
+          <QuestionOptions key={question.questionKey} options={question.options}>
+            {(option) => (
+              <button
+                key={option}
+                type="button"
+                aria-pressed={selected === option && typed.length === 0}
+                disabled={!canEdit}
+                onClick={() => setSelected(option)}
+                className={
+                  "rounded-lg border px-3 py-1.5 " +
+                  (selected === option && typed.length === 0
+                    ? "border-[var(--ac)] bg-[var(--ac)] text-white"
+                    : "border-[var(--bd)]")
+                }
+              >
+                {option}
+              </button>
+            )}
+          </QuestionOptions>
         </div>
       )}
       {/* R14：自由作答始终可编辑（有选项时同样可用），便于运行中先写好草稿。 */}

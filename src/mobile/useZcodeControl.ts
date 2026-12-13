@@ -1092,7 +1092,10 @@ export default function useZcodeControl(
       // C08：一次提交（写前现读 + POST）共用一个总时限。挂起的传输不得让写 owner
       // 永不释放：预算耗尽按「结果未知」抛错（unknown ≠ 未发送，绝不自动重发），
       // 调用方据此进入重新核对。
-      const submitDeadlineAt = options?.deadlineAt ?? Date.now() + ZCODE_SUBMIT_TIMEOUT_MS;
+      // 手动停止包含服务端最长 60 秒的目标核验与终态等待。
+      const submitDeadlineAt =
+        options?.deadlineAt ??
+        Date.now() + (action.kind === "stop" ? 65_000 : ZCODE_SUBMIT_TIMEOUT_MS);
       const bounded = <T>(promise: Promise<T>): Promise<T> =>
         withinSubmitDeadline(promise, Math.max(0, submitDeadlineAt - Date.now()));
       // 一次提交 = 一个 actionId：请求体与回执同一个；重试是新提交 → 新 ID。

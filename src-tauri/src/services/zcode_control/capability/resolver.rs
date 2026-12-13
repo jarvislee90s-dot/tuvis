@@ -804,6 +804,62 @@ mod tests {
         }
     }
     #[test]
+    fn resolver_mode_macos_420_requires_protocol_shape_and_clean_ledger() {
+        let evidence = ZcodeInterfaceEvidence {
+            method_mode_switch: true,
+            has_mode_config: true,
+            ..Default::default()
+        };
+        let key = CapabilityKey::new("macos", "4.2.0.11320", 3, "shape", 1);
+        let resolve = |k: &CapabilityKey, e: &ZcodeInterfaceEvidence| {
+            resolve_capabilities(k, e, &MemoryLedger::default()).mode
+        };
+        let mode = resolve(&key, &evidence);
+        assert!(mode.enabled);
+        assert_eq!(mode.reason_code, None);
+        assert_eq!(shipped_state(&key, Capability::Send), None);
+        for (os, build, protocol) in [
+            ("windows", "4.2.0.11320", 3),
+            ("macos", "4.2.0.11321", 3),
+            ("macos", "4.2.0.11320", 4),
+        ] {
+            assert!(
+                !resolve(
+                    &CapabilityKey::new(os, build, protocol, "shape", 1),
+                    &evidence
+                )
+                .enabled
+            );
+        }
+        let degraded = MemoryLedger::with_degraded(key.clone(), Capability::Mode, "action_failed");
+        assert!(
+            !resolve_capabilities(&key, &evidence, &degraded)
+                .mode
+                .enabled
+        );
+        assert!(
+            !resolve(
+                &key,
+                &ZcodeInterfaceEvidence {
+                    method_mode_switch: true,
+                    ..Default::default()
+                }
+            )
+            .enabled
+        );
+        assert!(
+            !resolve(
+                &key,
+                &ZcodeInterfaceEvidence {
+                    has_mode_config: true,
+                    ..Default::default()
+                }
+            )
+            .enabled
+        );
+    }
+
+    #[test]
     fn resolver_mode_4_1_2_11125_enters_candidate_and_unknown_stays_closed() {
         let key = CapabilityKey::new("macos", "4.1.2.11125", 3, "shape", 1);
         let unknown = CapabilityKey::new("macos", "4.9.9.99999", 3, "shape", 1);

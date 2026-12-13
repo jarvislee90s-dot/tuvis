@@ -1654,14 +1654,64 @@ impl ActionStore {
             .map(|(inserted, _)| inserted)
     }
 
+    /// 同一动作的在册保护可复用，已解除后再申请必须换代，防止旧恢复请求误删。
+    fn priority_hold_conn(
+        conn: &Connection,
+        key: &ThreadKey,
+        action_id: &str,
+        linked_pause: Option<&str>,
+    ) -> Result<PriorityHold, StoreError> {
+        let existing = conn
+            .query_row(
+                "SELECT pause_token FROM codex_queue_pause WHERE thread_id=?1
+             AND pause_reason='priority_hold' AND (priority_action_id=?2 OR
+             (priority_action_id IS NULL AND pause_token='priority:' || ?2))",
+                rusqlite::params![key.thread_id, action_id],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(db_err)?;
+        if let Some(token) = existing {
+            return Ok(PriorityHold {
+                token,
+                inserted: false,
+            });
+        }
+        let token = crate::services::codex_desktop_ipc::types::new_uuid();
+        conn.execute(
+            "INSERT INTO codex_queue_pause
+             (thread_id, paused_at, pause_reason, pause_token, priority_action_id, linked_pause_token)
+             VALUES (?1, ?2, 'priority_hold', ?3, ?4, ?5)",
+            rusqlite::params![key.thread_id, now_ms(), token, action_id, linked_pause],
+        ).map_err(db_err)?;
+        Ok(PriorityHold {
+            token,
+            inserted: true,
+        })
+    }
+
+    pub(crate) fn priority_hold(
+        &self,
+        key: &ThreadKey,
+        action_id: &str,
+    ) -> Result<PriorityHold, StoreError> {
+        let _wake = AutoRelayChangeOnDrop(&self.auto_relay_changes);
+        self.with(|c| {
+            let tx = c.unchecked_transaction().map_err(db_err)?;
+            let hold = Self::priority_hold_conn(&tx, key, action_id, None)?;
+            tx.commit().map_err(db_err)?;
+            Ok(hold)
+        })
+    }
+
     pub(crate) fn set_queue_pauses(
         &self,
         key: &ThreadKey,
         pause_reason: &str,
         pause_token: &str,
         pause_turn_id: Option<&str>,
-        priority_token: Option<&str>,
-    ) -> Result<(bool, bool), StoreError> {
+        priority_action: Option<&str>,
+    ) -> Result<(bool, Option<PriorityHold>), StoreError> {
         // Source/live（合同 §6 + B-R2）：stop 准备先 begin Stop 更新（失效先行），
         // 写屏障后在**同一连接**内权威读回两项完整事实（running = 真实 claimed
         // StopAttempt 行；persistent = 仍在册停止类屏障）再提交——不再以
@@ -1692,24 +1742,17 @@ impl ActionStore {
                 )
                 .map_err(db_err)?
             };
-            let priority_inserted = match priority_token {
-                Some(token) => dao::set_queue_pause_conn(
-                    &tx,
-                    &key.thread_id,
-                    "priority_hold",
-                    token,
-                    None,
-                    now_ms(),
-                )
-                .map_err(db_err)?,
-                None => false,
-            };
+            let priority = priority_action
+                .map(|action| {
+                    Self::priority_hold_conn(&tx, key, action, inserted.then_some(pause_token))
+                })
+                .transpose()?;
             let running = dao::thread_stop_running_conn(&tx, &key.thread_id).map_err(db_err)?;
             let persistent = !dao::stop_pause_rows_conn(&tx, &key.thread_id)
                 .map_err(db_err)?
                 .is_empty();
             tx.commit().map_err(db_err)?;
-            Ok(((inserted, priority_inserted), running, persistent))
+            Ok(((inserted, priority), running, persistent))
         });
         finish_stop_write(ticket, result)
     }
@@ -1763,8 +1806,8 @@ impl ActionStore {
                 "DELETE FROM codex_queue_pause AS p WHERE (?1 IS NULL OR p.thread_id=?1)
                  AND p.pause_reason='priority_hold' AND EXISTS(
                      SELECT 1 FROM codex_actions a WHERE a.thread_id=p.thread_id AND a.state='accepted'
-                       AND a.action_id=substr(p.pause_token, length('priority:')+1)
-                       AND p.pause_token='priority:' || a.action_id
+                       AND (p.priority_action_id=a.action_id OR
+                            (p.priority_action_id IS NULL AND p.pause_token='priority:' || a.action_id))
                  )",
                 [key.map(|key| key.thread_id.as_str())],
             ).map(|count| count != 0).map_err(db_err)
@@ -1871,15 +1914,7 @@ impl ActionStore {
             }))
     }
 
-    /// 仅限用户显式「继续发送」。自动对账与插队收尾必须用令牌定向解除。
-    pub(crate) fn clear_all_queue_pauses(
-        &self,
-        key: &ThreadKey,
-    ) -> Result<QueuePauseClear, StoreError> {
-        self.clear_queue_pause_inner(key, None, true)
-    }
-
-    /// 定向恢复只解除用户核对的那条暂停。
+    /// 定向恢复只解除用户核对的暂停及其同事务新建的优先保护。
     /// `pause_token=None` 仅允许无暂停时的幂等重放；仍有暂停时 fail-closed，
     /// 旧客户端不得借缺省身份清除“当前任意暂停”。目标已消失且另有暂停时返回
     /// [`QueuePauseClear::Stale`]，不得误清替代暂停或核销其结果事实。
@@ -1889,15 +1924,6 @@ impl ActionStore {
         key: &ThreadKey,
         pause_token: Option<&str>,
     ) -> Result<QueuePauseClear, StoreError> {
-        self.clear_queue_pause_inner(key, pause_token, false)
-    }
-
-    fn clear_queue_pause_inner(
-        &self,
-        key: &ThreadKey,
-        pause_token: Option<&str>,
-        clear_all: bool,
-    ) -> Result<QueuePauseClear, StoreError> {
         // B-R2：与 clear_queue_pause_owned 同口径——清除后读回两项完整事实。
         let _wake = AutoRelayChangeOnDrop(&self.auto_relay_changes);
         let _gate = self.stop_facts_gate();
@@ -1905,23 +1931,13 @@ impl ActionStore {
         let result = self.with(|c| {
             let tx = c.unchecked_transaction().map_err(db_err)?;
             // 核销与删除共享快照。定向恢复缺令牌时 SQL 不匹配任何行。
-            let pauses = {
-                let mut stmt = tx
-                    .prepare(
-                        "SELECT pause_turn_id, pause_reason FROM codex_queue_pause
-                     WHERE thread_id=?1 AND (?2 OR pause_token=?3)
-                     ORDER BY paused_at, rowid",
-                    )
-                    .map_err(db_err)?;
-                let rows = stmt
-                    .query_map(
-                        rusqlite::params![&key.thread_id, clear_all, pause_token],
-                        |row| Ok((row.get::<_, Option<String>>(0)?, row.get::<_, String>(1)?)),
-                    )
-                    .map_err(db_err)?;
-                rows.collect::<rusqlite::Result<Vec<_>>>().map_err(db_err)?
-            };
-            if pauses.is_empty() {
+            let target = tx.query_row(
+                "SELECT pause_turn_id, pause_reason FROM codex_queue_pause
+                 WHERE thread_id=?1 AND pause_token=?2",
+                rusqlite::params![key.thread_id, pause_token],
+                |row| Ok((row.get::<_, Option<String>>(0)?, row.get::<_, String>(1)?)),
+            ).optional().map_err(db_err)?;
+            let Some((pause_turn_id, pause_reason)) = target else {
                 let has_pause: bool = tx
                     .query_row(
                         "SELECT EXISTS(SELECT 1 FROM codex_queue_pause WHERE thread_id=?1)",
@@ -1941,22 +1957,19 @@ impl ActionStore {
                 tx.commit().map_err(db_err)?;
                 return Ok((outcome, running, persistent));
             };
-            let cleared = if clear_all {
-                dao::clear_queue_pause_conn(&tx, &key.thread_id)
-            } else {
-                dao::clear_queue_pause_owned_conn(
-                    &tx,
-                    &key.thread_id,
-                    pause_token.expect("matched pause has a token"),
-                )
-            }
-            .map_err(db_err)?;
-            for (pause_turn_id, pause_reason) in pauses {
+            let cleared = dao::clear_queue_pause_owned_conn(
+                &tx, &key.thread_id, pause_token.expect("matched pause has a token"),
+            ).map_err(db_err)?;
+            if cleared {
+                tx.execute(
+                    "DELETE FROM codex_queue_pause WHERE thread_id=?1 AND pause_reason='priority_hold'
+                     AND linked_pause_token=?2",
+                    rusqlite::params![key.thread_id, pause_token],
+                ).map_err(db_err)?;
                 // 核销到这条暂停 Turn 对应动作为止的旧结果：更旧成功不能在该事实
                 // 恢复后重新成为接力依据；更大 seq 的动作与更新暂停绝不受影响。
                 if let Some(turn_id) = pause_turn_id {
-                    if cleared
-                        && matches!(
+                    if matches!(
                             pause_reason.as_str(),
                             super::router::RELAY_BLOCKED_TURN_FAILED_REASON
                                 | super::router::RELAY_BLOCKED_TURN_INTERRUPTED_REASON
@@ -2339,6 +2352,11 @@ pub enum QueuePauseClear {
     Stale,
 }
 
+pub(crate) struct PriorityHold {
+    pub token: String,
+    pub inserted: bool,
+}
+
 /// S2：Thread 队列暂停状态（`codex_queue_pause` 行；队列视图与打断回执消费）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct QueuePause {
@@ -2622,28 +2640,76 @@ mod tests {
     }
 
     #[test]
-    fn explicit_resume_clears_all_but_late_reconciliation_preserves_new_priority_hold() {
+    fn resume_clears_only_paired_hold_and_rejects_previous_generation() {
+        let store = ActionStore::new(DeviceStore::memory());
+        let key = key();
+        let (_, hold) = store
+            .set_queue_pauses(
+                &key,
+                "interrupt_pending",
+                "stop",
+                Some("turn"),
+                Some("action"),
+            )
+            .unwrap();
+        let hold = hold.unwrap();
+        let independent = store.priority_hold(&key, "other").unwrap();
+        assert_eq!(
+            store.priority_hold(&key, "action").unwrap().token,
+            hold.token
+        );
+        assert_eq!(
+            store.clear_queue_pause(&key, Some("stop")).unwrap(),
+            QueuePauseClear::Cleared
+        );
+        assert!(!store.queue_pause_owned(&key, &hold.token).unwrap());
+        assert!(store.queue_pause_owned(&key, &independent.token).unwrap());
+        let next = store.priority_hold(&key, "action").unwrap();
+        assert_ne!(next.token, hold.token);
+        assert_eq!(
+            store.clear_queue_pause(&key, Some(&hold.token)).unwrap(),
+            QueuePauseClear::Stale
+        );
+        assert!(store.queue_pause_owned(&key, &next.token).unwrap());
+    }
+
+    #[test]
+    fn retry_reuses_preexisting_legacy_hold_without_claiming_it_for_a_new_stop() {
+        let store = ActionStore::new(DeviceStore::memory());
+        let key = key();
+        store
+            .set_queue_pause(&key, "priority_hold", "priority:action", None)
+            .unwrap();
+        let (_, hold) = store
+            .set_queue_pauses(
+                &key,
+                "interrupt_pending",
+                "stop",
+                Some("turn"),
+                Some("action"),
+            )
+            .unwrap();
+        let hold = hold.unwrap();
+        assert!(!hold.inserted);
+        assert_eq!(hold.token, "priority:action");
+        store.clear_queue_pause(&key, Some("stop")).unwrap();
+        assert!(store.queue_pause_owned(&key, &hold.token).unwrap());
+    }
+
+    #[test]
+    fn late_reconciliation_preserves_new_priority_hold() {
         let store = ActionStore::new(DeviceStore::memory());
         let key = key();
         let reason = super::super::router::RELAY_BLOCKED_TURN_FAILED_REASON;
-        assert_eq!(
-            store
-                .set_queue_pauses(&key, reason, "pause", Some("turn"), Some("priority"))
-                .unwrap(),
-            (true, true)
-        );
-        assert_eq!(
-            store.clear_all_queue_pauses(&key).unwrap(),
-            QueuePauseClear::Cleared
-        );
-        assert!(store.queue_pause(&key).unwrap().is_none());
-        assert_eq!(
-            store
-                .set_queue_pauses(&key, reason, "late", Some("turn"), Some("new-priority"))
-                .unwrap(),
-            (false, true)
-        );
-        assert!(store.queue_pause_owned(&key, "new-priority").unwrap());
+        store
+            .set_queue_pause(&key, reason, "pause", Some("turn"))
+            .unwrap();
+        store.clear_queue_pause(&key, Some("pause")).unwrap();
+        let (inserted, hold) = store
+            .set_queue_pauses(&key, reason, "late", Some("turn"), Some("action"))
+            .unwrap();
+        assert!(!inserted);
+        assert!(store.queue_pause_owned(&key, &hold.unwrap().token).unwrap());
         assert!(!store.queue_pause_owned(&key, "late").unwrap());
     }
 

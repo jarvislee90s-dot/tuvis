@@ -655,7 +655,7 @@ export const ZCODE_OPTION_APPLY_BLOCK_REASON = "host_unverifiable";
 /**
  * 提交一次统一控制动作（POST `/m/api/v1/zcode/actions`）。
  *
- * 请求体**只有** `{actionId, action}`：设备身份/workspace/能力/供应商字段由服务端
+ * 手动停止走持久操作入口，其他动作请求体**只有** `{actionId, action}`：设备身份/workspace/能力/供应商字段由服务端
  * 配对门与本机 DB 填充，多一个键都会被 400 `invalid_action` 拒绝。回执 `state`
  * 区分 accepted/confirmed/noop/unknown（200 恒定），`accepted` ≠ 已生效。
  *
@@ -666,6 +666,50 @@ export async function postZcodeAction(
   actionId: string,
   action: ControlAction
 ): Promise<ActionReceipt> {
+  if (action.kind === "stop") {
+    // /actions 明确拒绝旧 stop 信封。队列服务即使没有待发项也负责停止，并暂停自动派发。
+    const operation = await stopZcodeCurrent({
+      requestId: actionId,
+      sessionId: action.sessionId,
+      expectedExecutionId: action.expectedForegroundExecutionId,
+    });
+    // requestId 标识手机操作，内层 actionId 由宿主另行生成。受理或超时不能当作停止。
+    const fallback: ActionReceipt = {
+      actionId,
+      sessionId: action.sessionId,
+      generation: action.generation,
+      state: "unknown",
+      reasonCode: "write_unknown",
+    };
+    if (operation?.requestId !== actionId) return fallback;
+    const r = operation.receipt;
+    if (
+      operation.state === "failed" &&
+      r === null &&
+      operation.stopFailure?.phase === "before_write"
+    ) {
+      return { ...fallback, state: "send_failed", reasonCode: operation.stopFailure.code };
+    }
+    if (
+      !r ||
+      r.sessionId !== action.sessionId ||
+      r.generation !== action.generation ||
+      typeof r.actionId !== "string" ||
+      !r.actionId.trim() ||
+      (r.reasonCode !== null && typeof r.reasonCode !== "string")
+    )
+      return fallback;
+    if (
+      operation.state === "completed" &&
+      r.state === "confirmed" &&
+      r.reasonCode === null &&
+      !operation.stopFailure
+    )
+      return r;
+    if (operation.state === "failed" && ["rejected", "noop", "send_failed"].includes(r.state))
+      return r;
+    return fallback;
+  }
   return await request<ActionReceipt>(ZCODE_ACTIONS_PATH, {
     method: "POST",
     headers: { "content-type": "application/json" },

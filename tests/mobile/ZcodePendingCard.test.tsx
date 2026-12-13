@@ -819,7 +819,7 @@ describe("ZCode 待处理卡：审批只放行一次性选项并展示命令正�
     fireEvent.click(toggle);
     const body = screen.getByTestId("zcode-pending-detail");
     expect(body.textContent).toBe("rm -rf /tmp/scratch");
-    expect(body.tagName).toBe("PRE");
+    expect(body.querySelector("pre")).toHaveTextContent("rm -rf /tmp/scratch");
     expect(toggle.getAttribute("aria-expanded")).toBe("true");
 
     // 折叠回去：正文消失；展开/折叠不产生任何提交

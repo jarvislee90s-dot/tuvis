@@ -172,7 +172,7 @@ it("retrieve_with_only_uploading_attachment_must_confirm_and_cancel_makes_no_edi
   );
 
   fireEvent.click(
-    within(screen.getByTestId("zcode-local-item")).getByRole("button", { name: "编辑" })
+    within(screen.getByTestId("zcode-local-item")).getByRole("button", { name: "修改" })
   );
   // 给可能的异步 POST 一拍：正确实现此时必须零 edit。
   await act(async () => {

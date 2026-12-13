@@ -615,12 +615,12 @@ export interface PersistentSendSlot {
   verify: PersistentSendVerify | null;
   /** 阶段：in_flight（认领中/正在发）/ unknown（等只读核对）/ settled（已结算墓碑）。 */
   phase: "in_flight" | "unknown" | "settled";
-  /** 认领者标识（store 级随机 id）：仅诊断，不再用于越过未决。 */
+  /** 认领者标识（store 级随机 id）：结算后用于区分同页版本与跨页旧稿，不能越过未决。 */
   claimant: string;
   /** 认领时间（仅用于陈旧展示，不作身份）。 */
   claimedAt: number;
   /** 认领者页面（store 实例）创建时刻。只用于区分「结算后新建的页面」与
-   *  「结算时已经开着的旧视图」——前者允许同版本的新认领，后者只读。 */
+   *  「结算时已经开着的旧视图」——前者允许重新输入后的新认领，后者只读。 */
   pageStartedAt: number;
   /** 结算时刻（仅 `settled` 墓碑有意义；0 = 未结算/旧记录）。 */
   settledAt: number;
@@ -1282,15 +1282,15 @@ type SlotClaimDecision =
  * 3. 已结算墓碑（settled）：
  *    - 目标不一致：墓碑只挡「已证目标」被「未证目标」覆盖；其余目标不同 = 不是
  *      本次动作的水位 → 可写；
- *    - 同目标：本视图草稿版本更旧 → `stale_view`；更新 → 可写（用户显式改稿）；
- *      同版本 → 只有**结算之后才创建的页面**（pageStartedAt > settledAt）才可能
- *      是重新输入，其余（结算时已开着的慢页）一律 `stale_view`。
+ *    - 同目标：草稿版本只在本页递增。结算后新建的页面从零开始，不能与旧页比大小。
+ *      已打开的其它页面即使版本更大，也要有结算后的改稿证据。
  *
  * 注意：`pairingEpoch` 只是页面内计数，**不再**参与任何跨越未决的判定。
  */
 function decidePersistentClaim(
   record: PersistentSendSlot,
-  current: PersistentSendSlot | null
+  current: PersistentSendSlot | null,
+  draftEditedAt: number
 ): SlotClaimDecision {
   if (current === null) return { kind: "write", record };
   if (current.phase !== "settled")
@@ -1300,9 +1300,20 @@ function decidePersistentClaim(
       return { kind: "keep", result: { kind: "stale_view", record: current } };
     return { kind: "write", record };
   }
-  if (record.draftVersion > current.draftVersion) return { kind: "write", record };
-  if (record.draftVersion < current.draftVersion)
+  if (record.draftVersion > current.draftVersion) {
+    if (
+      record.claimant !== current.claimant &&
+      record.pageStartedAt < current.settledAt &&
+      draftEditedAt <= current.settledAt
+    )
+      return { kind: "keep", result: { kind: "stale_view", record: current } };
+    return { kind: "write", record };
+  }
+  if (record.draftVersion < current.draftVersion) {
+    if (current.settledAt > 0 && record.pageStartedAt > current.settledAt)
+      return { kind: "write", record };
     return { kind: "keep", result: { kind: "stale_view", record: current } };
+  }
   // 页面创建时刻与结算时刻可能落在同一毫秒（同一 tick 内 new store + settle）：
   // 用 >= 让「结算后新建的页面」在最坏情况下也能新认领；结算前就存在的慢页
   // 其 pageStartedAt 严格早于 settledAt，仍被挡。
@@ -1508,7 +1519,7 @@ async function settlePersistentSlot(
         const request = store.put({
           ...current,
           phase: "settled",
-          claimant: "",
+          // 保留原 claimant：同页清稿也会推进版本，切回原项目时可继续发送剩余附件。
           claimedAt: Date.now(),
           settledAt: Date.now(),
         });
@@ -1817,6 +1828,7 @@ export function bindWorkspaceSend(store: WorkspaceStore, key: string): Workspace
 /** 创建一个独立的工作区 store。App 只建一个实例并在 Board/Detail 切换间持有。 */
 export function createWorkspaceStore(): WorkspaceStore {
   const states = new Map<string, WorkspaceState>();
+  const draftEditedAt = new Map<string, number>();
   const terminalScopes = new Map<
     string,
     { target: string; epoch: number; receipts: TerminalReceipts }
@@ -1835,10 +1847,10 @@ export function createWorkspaceStore(): WorkspaceStore {
   /** C07：key → (attachmentId → attempt) 活上传租约，跨组件挂载存活。 */
   const attachmentUploads = new Map<string, Map<string, string>>();
   /** C-5：本 store（= 本标签）的认领者标识。生产里每标签只有一个 App store。
-   *  只用于诊断与草稿归属（`ownsDraftOf`），不再用于越过未决槽。 */
+   *  用于草稿归属及结算后的同页版本判断，不能越过未决槽。 */
   const tabClaimant = newTabClaimant();
   /** 页面（store 实例）创建时刻：生产里 store 生命周期 = 页面生命周期。
-   *  只用于「结算之后才创建的页面」判定（同版本新认领），不是身份。 */
+   *  只用于「结算之后才创建的页面」判定（重新输入后新认领），不是身份。 */
   const pageStartedAt = Date.now();
 
   const get = (key: string): WorkspaceState => {
@@ -1876,6 +1888,7 @@ export function createWorkspaceStore(): WorkspaceStore {
     const current = get(key);
     const next = typeof value === "function" ? value(current.draft) : value;
     if (next === current.draft) return;
+    draftEditedAt.set(key, Date.now());
     states.set(key, { ...current, draft: next, draftVersion: current.draftVersion + 1 });
     notify(key);
   };
@@ -2513,6 +2526,9 @@ export function createWorkspaceStore(): WorkspaceStore {
       // 旧代际的残影：不进持久槽，也不允许 POST（上层会按未拿到写权处理）。
       return { kind: "rejected", error: "storage_failed" };
     }
+    // 在首个 await 前冻结，不能用认领期间的新编辑替旧稿取得写权。
+    const editedAt =
+      get(key).draftVersion === pending.draftVersion ? (draftEditedAt.get(key) ?? 0) : 0;
     const database = await slotDatabase();
     if (!database.ok) {
       lastSlotError = database.error;
@@ -2532,7 +2548,7 @@ export function createWorkspaceStore(): WorkspaceStore {
     // **跨页面原子认领**：孤儿资格 + 槽 get→decide→put 全在这一个覆盖
     // slots+orphans 的 readwrite 事务里（任一读失败 → 拒绝，不按空槽放行）。
     const result = await runSlotClaimTransaction(database.db, key, canWrite, (current) =>
-      decidePersistentClaim(claimRecord, current)
+      decidePersistentClaim(claimRecord, current, editedAt)
     );
     if (result.kind === "pending_original") {
       // 命中未决：提示缓存可能已丢失，必须从权威记录恢复只读身份（下方核对入口
@@ -2664,6 +2680,7 @@ export function createWorkspaceStore(): WorkspaceStore {
     attachmentUploads.delete(key);
     untrackedScopes.delete(key);
     states.delete(key);
+    draftEditedAt.delete(key);
     notify(key);
   };
 

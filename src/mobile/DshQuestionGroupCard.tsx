@@ -9,6 +9,8 @@
 // - 切题只改草稿，**零宿主写入**；只有「提交全部」发一次整组动作；
 // - 每题保存：所选项（`selected[]`）、自由文本（`custom`）、显式跳过（空 selected
 //   且无 custom）。这三态互斥关系由后端 `validate_answer_batch` 再校验一次。
+import QuestionOptions from "./QuestionOptions";
+import InteractiveCard from "./InteractiveCard";
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { Pencil } from "lucide-react";
 import { Button } from "@/components/ui/button";
@@ -189,11 +191,12 @@ export default function DshQuestionGroupCard({
   }
 
   return (
-    <section
-      data-testid="dsh-question-group"
-      data-call-id={group.callId}
-      data-state={group.state}
-      className="mx-1 mt-1 shrink-0 rounded-xl border border-[var(--cb)] bg-[var(--cd)] px-2.5 py-2"
+    <InteractiveCard
+      testId="dsh-question-group"
+      tone="question"
+      title={live ? t("mobile.question.waiting") : ""}
+      pulsing={live}
+      dataAttributes={{ "call-id": group.callId, state: group.state }}
     >
       <div key={current?.id} className="space-y-1.5 p-0.5">
         <header className="flex items-center justify-between gap-2">
@@ -204,17 +207,17 @@ export default function DshQuestionGroupCard({
             })}
           </span>
           {current?.header && (
-            <span className="truncate text-xs font-medium" data-testid="dsh-question-header">
+            <span
+              className="min-w-0 text-xs font-medium break-words"
+              data-testid="dsh-question-header"
+            >
               {current.header}
             </span>
           )}
         </header>
 
         {settledReason !== null && (
-          <p
-            data-testid="dsh-question-settled"
-            className="text-xs text-amber-600 dark:text-amber-400"
-          >
+          <p data-testid="dsh-question-settled" className="text-xs text-[var(--status-warn)]">
             {settledReason}
           </p>
         )}
@@ -232,20 +235,22 @@ export default function DshQuestionGroupCard({
 
             {hasOptions && (
               <div className="space-y-1">
-                {(current.options ?? []).map((option, optionIndex) => (
-                  <QuestionChoiceRow
-                    key={option.label}
-                    index={optionIndex}
-                    label={option.label}
-                    description={option.description}
-                    inlineDescription
-                    checked={currentDraft.selected.includes(option.label)}
-                    multiSelect={multi}
-                    disabled={locked}
-                    testId={`dsh-question-option-${optionIndex}`}
-                    onClick={() => toggleOption(option.label)}
-                  />
-                ))}
+                <QuestionOptions key={current.id} options={current.options ?? []}>
+                  {(option, optionIndex) => (
+                    <QuestionChoiceRow
+                      key={option.label}
+                      index={optionIndex}
+                      label={option.label}
+                      description={option.description}
+                      inlineDescription
+                      checked={currentDraft.selected.includes(option.label)}
+                      multiSelect={multi}
+                      disabled={locked}
+                      testId={`dsh-question-option-${optionIndex}`}
+                      onClick={() => toggleOption(option.label)}
+                    />
+                  )}
+                </QuestionOptions>
               </div>
             )}
 
@@ -348,6 +353,6 @@ export default function DshQuestionGroupCard({
           </Button>
         </div>
       </footer>
-    </section>
+    </InteractiveCard>
   );
 }

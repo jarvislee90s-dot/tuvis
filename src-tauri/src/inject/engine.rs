@@ -4,8 +4,8 @@
 //! - **tmux**：文本一律 `-l` 字面量发送（`send-keys -t <target> -l -- <text>`），
 //!   杜绝以 `:` 开头的文本被 tmux 当作键名/命令前缀解析；回车单独一步
 //!   `send-keys -t <target> Enter`（键名形态，与文本构成两连发）。
-//! - **iTerm2**：`write text` 两步走——先 `write s text "<escaped>" newline NO`
-//!   （纯文本、不带换行），再 `write s text ""`（补回车）。
+//! - **iTerm2**：`write text` 两步走——先 `tell s to write text "<escaped>" without newline`
+//!   （纯文本、不带换行），再 `tell s to write text ""`（补回车）。
 //! - **Terminal.app**：`do script "<escaped>" in t`（命中标签页本体，
 //!   do script 自带回车；注意反斜杠/双引号转义，见 [`applescript_escape`]）。
 //!
@@ -404,7 +404,7 @@ fn app_running_guard(process: &str) -> String {
 }
 
 /// 构造 iTerm2 写入脚本：遍历窗口/tab/session 定位 TTY，两步写入
-/// （文本 `newline NO` + 空文本补回车）。`text` 为原文，内部完成转义。
+/// （文本 `without newline` + 空文本补回车）。`text` 为原文，内部完成转义。
 /// tty 匹配为**全路径相等**（P2-3：`tty of s is "/dev/{suffix}"`，参数仍收
 /// 后缀、脚本内补 `/dev/` 前缀——contains 有 ttys005 撞 ttys0050 的前缀撞号）。
 pub fn iterm_write_script(tty_suffix: &str, text: &str) -> String {
@@ -415,8 +415,8 @@ pub fn iterm_write_script(tty_suffix: &str, text: &str) -> String {
                 repeat with t in tabs of w
                     repeat with s in sessions of t
                         if tty of s is "/dev/{suffix}" then
-                            write s text "{text}" newline NO
-                            write s text ""
+                            tell s to write text "{text}" without newline
+                            tell s to write text ""
                             return "found"
                         end if
                     end repeat
@@ -440,7 +440,7 @@ fn iterm_text_only_script(tty_suffix: &str, text: &str) -> String {
                 repeat with t in tabs of w
                     repeat with s in sessions of t
                         if tty of s is "/dev/{suffix}" then
-                            write s text "{text}" newline NO
+                            tell s to write text "{text}" without newline
                             return "found"
                         end if
                     end repeat
@@ -535,7 +535,7 @@ pub fn terminal_do_script(tty_suffix: &str, text: &str) -> String {
     )
 }
 
-/// 写前环境守卫的 awk 程序（`terminal_do_script_if_idle` 内嵌，单行）。
+/// 写前环境守卫的 awk 程序（`terminal_claude_guard_script` 内嵌，单行）。
 ///
 /// 字段形态与 [`crate::inject::macos_console`] 的 `target_identity_collect` 一致：
 /// 首列 TTY，尾部固定三列 `pgid tpgid stat`，第 2 列到 `NF-3` 是**本地化**的
@@ -560,13 +560,14 @@ const FOREGROUND_GUARD_AWK: &str = concat!(
     "END { if (ok && !bad && count == 1) print \"bound\" }"
 );
 
-/// 用完整的输入区尾部作为快照，在同一 Terminal 脚本内比对后立即发送。
+/// 草稿前和唯一一次提交前都核对原标签、前台进程及完整输入区。
 #[cfg(target_os = "macos")]
-fn terminal_do_script_if_idle(
+fn terminal_claude_guard_script(
     pid: u32,
     tty_suffix: &str,
     start: &str,
-    text: &str,
+    host_pid: i32,
+    submit: bool,
     tail: &[&str],
 ) -> String {
     let shell_quote = |value: &str| format!("'{}'", value.replace('\'', "'\"'\"'"));
@@ -590,22 +591,45 @@ fn terminal_do_script_if_idle(
             repeat with w in windows
                 set hits to (tabs of w whose tty is "/dev/{suffix}")
                 if (count of hits) is 1 then
+                    if (my verifyForeground()) is not "bound" then return "focus mismatch"
                     set screenText to get contents of (first tab of w whose tty is "/dev/{suffix}")
                     set observedLines to paragraphs of (screenText as text)
                     set pos to count of observedLines
                     repeat with j from (count of expectedLines) to 1 by -1
-                        ignoring white space
-                            repeat while pos > 0
-                                if item pos of observedLines is not "" then exit repeat
-                                set pos to pos - 1
-                            end repeat
-                            if pos is 0 then return "focus mismatch"
-                            if item pos of observedLines is not item j of expectedLines then return "focus mismatch"
-                        end ignoring
+                        if j is (count of expectedLines) then
+                            ignoring white space
+                                repeat while pos > 0
+                                    if item pos of observedLines is not "" then exit repeat
+                                    set pos to pos - 1
+                                end repeat
+                            end ignoring
+                        end if
+                        if pos is 0 then return "focus mismatch"
+                        set actualRow to item pos of observedLines
+                        set expectedRow to item j of expectedLines
+                        considering case, diacriticals, punctuation and white space
+                            if actualRow does not start with expectedRow then return "focus mismatch"
+                            if (length of actualRow) > (length of expectedRow) then
+                                set extraText to text ((length of expectedRow) + 1) thru -1 of actualRow
+                                ignoring white space
+                                    if extraText is not "" then return "focus mismatch"
+                                end ignoring
+                            end if
+                        end considering
                         set pos to pos - 1
                     end repeat
-                    if (my verifyForeground()) is not "bound" then return "focus mismatch"
-                    do script "{text}" in (first tab of w whose tty is "/dev/{suffix}")
+                    if tty of selected tab of front window is not "/dev/{suffix}" then return "focus mismatch tty"
+                    tell application "System Events"
+                        if (unix id of process "Terminal") is not {host_pid} or not (frontmost of process "Terminal") then return "focus mismatch app"
+                    end tell
+                    if tty of selected tab of front window is not "/dev/{suffix}" then return "focus mismatch tty"
+                    considering case, diacriticals, punctuation and white space
+                        if (contents of selected tab of front window as text) is not (screenText as text) then return "focus mismatch"
+                    end considering
+                    tell application "System Events"
+                        if frontmost of process "Terminal" is false then return "focus mismatch app"
+                        {action}
+                    end tell
                     return "found"
                 end if
             end repeat
@@ -614,7 +638,7 @@ fn terminal_do_script_if_idle(
     "#,
         guard = app_running_guard("Terminal"),
         suffix = tty_suffix,
-        text = applescript_escape(text),
+        action = if submit { "keystroke return" } else { "" },
         foreground_check = applescript_escape(&foreground_check),
     )
 }
@@ -664,7 +688,64 @@ fn mac_gui_fallback(
     }
 }
 
-/// 只向已绑定、证实可输入的 Terminal.app 标签页发送正文。
+/// 只核对输入框内的完整草稿。Terminal.app 折行会去掉行尾空格，
+/// 只在实际折行处容许一个被折掉的空格，不匹配历史消息或仅匹配文件名。
+#[cfg(target_os = "macos")]
+fn claude_draft_tail<'a>(lines: &'a [String], text: &str) -> Option<Vec<&'a str>> {
+    let footer = lines.len().checked_sub(1)?;
+    let edge = lines.get(footer.checked_sub(1)?)?.trim();
+    let bottom = if edge.chars().filter(|c| *c == '─').count() >= 4
+        && edge.chars().all(|c| matches!(c, '─' | ' '))
+    {
+        footer - 1
+    } else {
+        footer
+    };
+    let start = lines[..bottom]
+        .iter()
+        .rposition(|row| row.starts_with('❯') || row.starts_with('>'))?;
+    let top = start.checked_sub(1)?;
+    let mut frame = vec![lines[top].clone(), "❯".into()];
+    frame.extend_from_slice(&lines[bottom..]);
+    if !crate::remote::api::macos_claude_approval_dismissed(&frame)
+        || !super::confirm::turn_stopped_in_lines(lines)
+        || text.is_empty()
+    {
+        return None;
+    }
+    let mut remaining = text;
+    for (i, row) in lines[start..bottom].iter().enumerate() {
+        let body = if i == 0 {
+            row.strip_prefix(['❯', '>'])?
+                .strip_prefix([' ', '\u{a0}'])?
+        } else {
+            row.strip_prefix("  ")?
+        };
+        if body.is_empty() {
+            return None;
+        }
+        remaining = remaining.strip_prefix(body).or_else(|| {
+            if i == 0 {
+                return None;
+            }
+            // 仅允许附件标记的结构分隔空格被折行吞掉。路径、正文内部绝不猜。
+            let consumed = &text[..text.len() - remaining.len()];
+            let between = (consumed.ends_with("<image") || consumed.ends_with("<file"))
+                && body.starts_with("path=\"");
+            let before = body.starts_with("<image ")
+                || body.starts_with("<file ")
+                || matches!(body, "<image" | "<file");
+            if !between && !before {
+                return None;
+            }
+            remaining.strip_prefix(' ')?.strip_prefix(body)
+        })?;
+    }
+    remaining
+        .is_empty()
+        .then(|| lines[top..].iter().map(String::as_str).collect())
+}
+
 #[cfg(target_os = "macos")]
 pub(crate) fn send_after_claude_approval(
     pid: u32,
@@ -672,49 +753,79 @@ pub(crate) fn send_after_claude_approval(
     target: &crate::inject::macos_console::ScreenReadTarget,
 ) -> Result<(), InjectFailure> {
     use crate::inject::macos_console::{MacTerminalHost, ScreenReadTarget};
-    let unsent = |message: &str| InjectFailure {
-        message: message.into(),
+    use crate::window::applescript::execute_key_applescript_with_deadline as run;
+    use std::time::{Duration, Instant};
+    let unsent = |message: String| InjectFailure {
+        message,
         fact: InjectWriteFact::NotWritten,
+    };
+    let uncertain = |message: String| InjectFailure {
+        message,
+        fact: InjectWriteFact::MayHaveWritten,
     };
     let MacTerminalHost::TerminalApp { .. } = &target.host else {
         return Err(unsent(
-            "INJECT_TERMINAL_INPUT_REQUIRED: 请在终端手动输入，本次未发送",
+            "INJECT_TERMINAL_INPUT_REQUIRED: 请在终端手动输入".into(),
         ));
     };
-    let _guard = gui_key_lock(None).map_err(|e| unsent(&e))?;
-    let lines = crate::inject::macos_console::read_screen_lines_for_pid(pid)
-        .filter(|lines| crate::remote::api::macos_claude_approval_dismissed(lines))
-        .ok_or_else(|| unsent("INJECT_SCREEN_ABORT: 无法确认审批已退出，本次未发送"))?;
-    if ScreenReadTarget::current(pid).as_ref() != Some(target) {
-        return Err(unsent("INJECT_TARGET_DRIFT: 终端目标已变化，本次未发送"));
+    let deadline = Instant::now() + Duration::from_secs(12);
+    let _guard = gui_key_lock(Some(deadline)).map_err(unsent)?;
+    let suffix = target.identity.tty.trim_start_matches("/dev/");
+    let bound = || ScreenReadTarget::current(pid).as_ref() == Some(target);
+    if !bound() {
+        return Err(unsent("INJECT_TARGET_DRIFT: 目标终端已变化".into()));
     }
-    let mut tail: Vec<_> = lines
+    if !super::macos_draft::can_post() {
+        return Err(unsent(
+            "INJECT_ACCESSIBILITY_REQUIRED: 无法发送辅助功能事件".into(),
+        ));
+    }
+    let host = super::macos_console::run_status_until(
+        "/usr/bin/pgrep",
+        &["-a".into(), "-x".into(), "Terminal".into()],
+        deadline,
+    )
+    .map_err(unsent)?;
+    let host_pid = host
+        .stdout
+        .trim()
+        .parse::<i32>()
+        .ok()
+        .filter(|p| host.success && *p > 0)
+        .ok_or_else(|| unsent("INJECT_TARGET_DRIFT: Terminal 进程不唯一".into()))?;
+    run(&terminal_focus_ready_script(suffix), deadline).map_err(unsent)?;
+    let read = || super::macos_console::read_screen_lines_for_pid_until(pid, deadline);
+    let lines = read()
+        .filter(|lines| crate::remote::api::macos_claude_approval_dismissed(lines) && bound())
+        .ok_or_else(|| unsent("INJECT_SCREEN_ABORT: 未确认空输入框".into()))?;
+    let start = lines
         .iter()
-        .rev()
-        .map(|line| line.trim())
-        .filter(|line| !line.is_empty())
-        .take(4)
-        .collect();
-    let has_bottom_divider = tail.get(1).is_some_and(|line| {
-        line.chars().filter(|&ch| ch == '─').count() >= 4
-            && line.chars().all(|ch| matches!(ch, '─' | ' '))
-    });
-    if !has_bottom_divider {
-        tail.truncate(3);
+        .rposition(|row| matches!(row.trim(), "❯" | ">"))
+        .and_then(|i| i.checked_sub(1))
+        .ok_or_else(|| unsent("INJECT_SCREEN_ABORT: 未找到输入框".into()))?;
+    let tail = lines[start..]
+        .iter()
+        .map(String::as_str)
+        .collect::<Vec<_>>();
+    let script = |submit, rows: &[&str]| {
+        terminal_claude_guard_script(pid, suffix, &target.identity.start, host_pid, submit, rows)
+    };
+    run(&script(false, &tail), deadline).map_err(unsent)?;
+    // 写一次无回车正文。此后任何不确定都不能重发、回退 do script 或补按键。
+    super::macos_draft::post_draft(host_pid, text).map_err(unsent)?;
+    let until = (Instant::now() + Duration::from_secs(4)).min(deadline);
+    while Instant::now() < until {
+        std::thread::sleep(Duration::from_millis(100));
+        let Some(screen) = read() else { break };
+        if !bound() {
+            break;
+        }
+        if let Some(rows) = claude_draft_tail(&screen, text) {
+            return run(&script(true, &rows), deadline).map_err(uncertain);
+        }
     }
-    tail.reverse();
-    let suffix = target
-        .identity
-        .tty
-        .rsplit('/')
-        .next()
-        .unwrap_or(&target.identity.tty);
-    mac_script_write(&terminal_do_script_if_idle(
-        pid,
-        suffix,
-        &target.identity.start,
-        text,
-        &tail,
+    Err(uncertain(
+        "INJECT_SCREEN_ABORT: 未核实完整草稿，未按回车，请核对终端".into(),
     ))
 }
 
@@ -1748,7 +1859,7 @@ impl Injector for RealInjector {
                 if tty of selected tab of front window is not "/dev/{suffix}" then return "focus mismatch tty"
             end tell
             tell application "System Events"
-                if not (exists process "Terminal" whose unix id is {host_pid} and frontmost is true) then return "focus mismatch app"
+                if (unix id of process "Terminal") is not {host_pid} or not (frontmost of process "Terminal") then return "focus mismatch app"
             end tell
             return "found"
         "#
@@ -2355,9 +2466,27 @@ impl Injector for RealInjector {
             fact: InjectWriteFact::NotWritten,
         })
     }
+    fn locate_and_inject_spec_release_fact(
+        &self,
+        pid: u32,
+        text: &str,
+        spec: &crate::inject::families::FamilySpec,
+    ) -> Result<Option<u32>, InjectFailure> {
+        self.locate_and_inject_spec_with_evidence(pid, text, spec)
+            .map(|()| None)
+    }
     fn locate_and_send_key_inner(&self, _pid: u32, _key: &str) -> Result<(), String> {
         Err("INJECT_PLATFORM_UNSUPPORTED: 平台不支持".into())
     }
+}
+
+#[cfg(all(test, not(any(target_os = "macos", windows))))]
+#[test]
+fn unsupported_platform_release_proves_zero_write() {
+    let failure = RealInjector
+        .locate_and_inject_spec_release_fact(0, "test", &crate::inject::families::FALLBACK_SPEC)
+        .unwrap_err();
+    assert_eq!(failure.fact, InjectWriteFact::NotWritten);
 }
 
 #[cfg(target_os = "macos")]
@@ -3855,8 +3984,34 @@ esac
         let s = iterm_write_script("ttys005", r#"say "hi""#);
         assert!(s.contains(r#"tty of s is "/dev/ttys005""#));
         // 先文本后回车两步（可校验）
-        assert!(s.contains(r#"write s text "say \"hi\"" newline NO"#));
-        assert!(s.contains(r#"write s text """#)); // 补回车
+        assert!(s.contains(r#"tell s to write text "say \"hi\"" without newline"#));
+        assert!(s.contains(r#"tell s to write text """#)); // 补回车
+    }
+
+    // AppleScript 会先编译整个脚本，再执行运行态守卫。只编译，绝不向宿主发送。
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn mac_text_scripts_compile_with_installed_dictionaries() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut scripts = vec![terminal_do_script("ttys005", "test")];
+        if std::path::Path::new("/Applications/iTerm.app").is_dir() {
+            scripts.push(iterm_write_script("ttys005", "test"));
+            scripts.push(iterm_text_only_script("ttys005", "test"));
+        }
+        for (index, script) in scripts.iter().enumerate() {
+            let result = std::process::Command::new("/usr/bin/osacompile")
+                .arg("-o")
+                .arg(dir.path().join(format!("{index}.scpt")))
+                .arg("-e")
+                .arg(script)
+                .output()
+                .unwrap();
+            assert!(
+                result.status.success(),
+                "{}",
+                String::from_utf8_lossy(&result.stderr)
+            );
+        }
     }
 
     #[test]
@@ -3926,21 +4081,64 @@ esac
 
     #[cfg(target_os = "macos")]
     #[test]
-    fn terminal_manual_send_rechecks_idle_frame_before_do_script() {
-        let script = terminal_do_script_if_idle(
+    fn claude_draft_requires_complete_wrapped_attachment_in_current_input() {
+        let text = r#"看图 <image path="/tmp/example/0117_D.JPG">"#;
+        let lines = [
+            "──── example ─",
+            "❯\u{a0}看图 <image",
+            r#"  path="/tmp/exam"#,
+            r#"  ple/0117_D.JPG">"#,
+            "────",
+            "⏸ plan mode on (shift+tab to cycle)",
+        ]
+        .map(str::to_owned);
+        assert!(claude_draft_tail(&lines, text).is_some());
+        for bad in [
+            text.replace("0117", "0118"),
+            text.replace("看图", ""),
+            text.replace("example", "elsewhere"),
+            text.replace("example", "exam ple"),
+        ] {
+            assert!(claude_draft_tail(&lines, &bad).is_none());
+        }
+        let single = ["────", "❯ hi", "⏸ manual mode on · ? for shortcuts"].map(str::to_owned);
+        assert!(claude_draft_tail(&single, "hi").is_some());
+        assert!(claude_draft_tail(&single, "hi!").is_none());
+        let mut extra = lines.to_vec();
+        extra.insert(4, "  ".into());
+        assert!(claude_draft_tail(&extra, text).is_none());
+        let mut history = lines.to_vec();
+        history
+            .extend(["────", "❯", "────", "⏸ manual mode on · ? for shortcuts"].map(str::to_owned));
+        assert!(claude_draft_tail(&history, text).is_none());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn terminal_manual_send_rechecks_frame_before_single_enter() {
+        let script = terminal_claude_guard_script(
             123,
             "ttys001",
             "Wed Dec 9 08:01:02 2026",
-            "hi",
-            &["────", "❯", "────", "⏸ manual mode on"],
+            77,
+            true,
+            &["────", "❯ hi", "────", "⏸ manual mode on"],
         );
         let bound = script.find("/dev/ttys001").unwrap();
         let compare = script
-            .find("item pos of observedLines is not item j of expectedLines")
+            .find("actualRow does not start with expectedRow")
             .unwrap();
-        let write = script.find("do script \"hi\"").unwrap();
+        assert!(!script.contains("do script"));
+        assert_eq!(script.matches("keystroke return").count(), 1);
+        assert!(script.contains(r#"(unix id of process "Terminal") is not 77"#));
+        assert!(!script.contains(r#"process "Terminal" whose"#));
+        assert!(
+            !terminal_claude_guard_script(123, "ttys001", "start", 77, false, &["❯"])
+                .contains("keystroke")
+        );
+        let write = script.find("keystroke return").unwrap();
         let foreground = script.find("my verifyForeground()").unwrap();
-        assert!(bound < compare && compare < foreground && foreground < write);
+        assert!(bound < foreground && foreground < compare && compare < write);
         assert!(script.contains("/bin/ps -p 123"));
         assert!(script.contains("Wed Dec 9 08:01:02 2026"));
         assert!(script[compare..write].contains("return \"focus mismatch\""));
@@ -3958,7 +4156,7 @@ esac
     /// 用于构造零字节输入、多行污染、上游非零退出等 `printf` 表达不了的情形。
     #[cfg(target_os = "macos")]
     fn run_production_foreground_guard_raw(bound_start: &str, ps_producer: &str) -> String {
-        let script = terminal_do_script_if_idle(123, "ttys001", bound_start, "hi", &["❯"]);
+        let script = terminal_claude_guard_script(123, "ttys001", bound_start, 77, false, &["❯"]);
         // AppleScript 字符串字面量里的 `\"` / `\\` 在编译后还原为 `"` / `\`；
         // 这里做同样的还原，保证执行的就是运行时那条 shell 管道。
         let shell_line = script

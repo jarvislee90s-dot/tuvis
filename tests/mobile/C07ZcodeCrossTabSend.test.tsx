@@ -245,6 +245,50 @@ describe("C07 cross-tab send slot: two tabs share one persistent atomic claim (C
     );
   });
 
+  it("结算后刷新，重新输入较短的草稿也能显式直发", async () => {
+    const writes = installServer(false, "accepted");
+    const first = newTab();
+    await ready(first);
+    act(() => {
+      first.store.setDraft(KEY, "longer draft");
+      first.store.setDraft(KEY, "longer draft again");
+    });
+    fireEvent.click(first.button());
+    await waitFor(() => expect(writes).toHaveLength(1));
+    await waitFor(() => expect(first.store.get(KEY).pendingSend).toBeNull());
+    await flush();
+    first.view.unmount();
+
+    const reopened = newTab();
+    await ready(reopened);
+    expect(writes).toHaveLength(1);
+    fireEvent.click(reopened.button());
+    await waitFor(() => expect(writes).toHaveLength(2));
+    expect(writes[1].body.actionId).not.toBe(writes[0].body.actionId);
+  });
+
+  it("旧标签即使版本较高，结算前的草稿也不能越过新页面的墓碑", async () => {
+    const writes = installServer(false, "accepted");
+    const stale = newTab();
+    const current = newTab();
+    await Promise.all([ready(stale), ready(current)]);
+    act(() => {
+      stale.store.setDraft(KEY, "older unsent draft");
+    });
+    fireEvent.click(current.button());
+    await waitFor(() => expect(writes).toHaveLength(1));
+    await flush();
+    fireEvent.click(stale.button());
+    await flush();
+    expect(writes).toHaveLength(1);
+    expect(stale.store.get(KEY).draft).toBe("older unsent draft");
+    act(() => {
+      stale.store.setDraft(KEY, "edited after settlement");
+    });
+    fireEvent.click(stale.button());
+    await waitFor(() => expect(writes).toHaveLength(2));
+  });
+
   it("旧标签草稿版本过期后不得新发", async () => {
     const writes = installServer(false, "accepted");
     const stale = newTab();

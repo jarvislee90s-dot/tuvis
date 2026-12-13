@@ -1431,13 +1431,13 @@ export async function manualResumeCodexAction(
 }
 
 /**
- * 用户显式继续发送时省略令牌，清除整线程暂停。定向恢复须携带令牌。`pauseToken` 来自同一份
+ * 恢复须携带令牌。`pauseToken` 来自同一份
  * 队列视图；目标被其他暂停替代时服务端 409，不得改清新暂停。无暂停的重复请求仍
  * 幂等返回 200 `{ok, paused:false}`。
  */
 export async function resumeCodexQueue(
   sessionId: string,
-  pauseToken?: string
+  pauseToken: string
 ): Promise<{ ok: boolean; paused: boolean }> {
   let r: Response;
   try {

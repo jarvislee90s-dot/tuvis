@@ -853,12 +853,11 @@ describe("OpenCodeNativePanel：原生路由的发送/核对/队列", () => {
       expect(screen.getByTestId("native-send")).toBeEnabled();
     });
 
-    it("运行中发送与停止并存：发送键仍可提交排队，且没有常驻插队按钮", async () => {
+    it("运行中有草稿仅显示发送：发送键仍可提交排队，且没有常驻插队按钮", async () => {
       const input = await renderWithView(runningView());
       fireEvent.change(input, { target: { value: "运行中也能排队" } });
-      // 2026-11-23：停止键不再占用发送键位置——运行中发送必须可达（上游按 queue 排队）。
       expect(screen.queryByTestId("native-send-steer")).toBeNull();
-      expect(screen.getByTestId("native-stop")).toBeTruthy();
+      expect(screen.queryByTestId("native-stop")).toBeNull();
       expect(screen.getByTestId("native-send")).toBeTruthy();
       expect(screen.getByTestId("native-send")).not.toBeDisabled();
     });
@@ -2172,8 +2171,7 @@ describe("N4：拆开原生已受理和发送结果未知", () => {
   it("运行中发送键仍在（可排队），没有常驻插队按钮；未点击时零写", async () => {
     const input = await renderNative({ runtimeState: "running" });
     fireEvent.change(input, { target: { value: "运行中的草稿" } });
-    // 2026-11-23：运行中发送键必须可达（提交走 queue 排队）；停止键在旁并存。
-    expect(screen.getByTestId("native-stop")).toBeTruthy();
+    expect(screen.queryByTestId("native-stop")).toBeNull();
     expect(screen.getByTestId("native-send")).toBeTruthy();
     expect(screen.getByTestId("native-send")).not.toBeDisabled();
     expect(screen.queryByTestId("native-send-steer")).toBeNull();
@@ -6075,15 +6073,14 @@ describe("停止或恢复派发前绑定失效", () => {
     routes.actionStatus = 409;
     routes.actionBody = staleBinding;
     render(<OpenCodeNativePanel sessionId="sess-1" />);
-    fireEvent.change(await screen.findByTestId("native-input"), {
-      target: { value: "尚未提交的草稿" },
-    });
+    const draft = button === "native-stop" ? "  " : "尚未提交的草稿";
+    fireEvent.change(await screen.findByTestId("native-input"), { target: { value: draft } });
     const control = await screen.findByTestId(button);
     expect(control).toBeEnabled();
     fireEvent.click(control);
 
     await screen.findByText(staleCopy(), { exact: false });
-    expect(screen.getByTestId("native-input")).toHaveValue("尚未提交的草稿");
+    expect(screen.getByTestId("native-input")).toHaveValue(draft);
     // 暂停态只在发送键上体现（不再有独立恢复按钮/说明框）
     await waitFor(() =>
       expect(screen.getByTestId("native-send")).toHaveAttribute("data-paused", "true")
@@ -6522,6 +6519,33 @@ describe("模式切换（后续回合 agent）", () => {
     };
     render(<OpenCodeNativePanel sessionId="sess-1" />);
     expect(await screen.findByTestId("native-model")).toHaveTextContent(modelName ?? "model-id");
+    const input = screen.getByTestId("native-input");
+    fireEvent.change(input, { target: { value: "保留草稿" } });
+    const summary = screen.getByTestId("native-mode-current").closest("button")!;
+    const row = summary.closest(".composer-toolrow")!;
+    expect(row).toContainElement(screen.getByTestId("native-attach"));
+    expect(row).toContainElement(screen.getByTestId("native-send"));
+    expect(row).not.toContainElement(input);
+    expect(summary).toHaveAccessibleName(
+      expect.stringContaining("Build · provider · " + (modelName ?? "model-id"))
+    );
+    const select = screen.getByTestId("native-mode-select");
+    const dialog = select.closest("dialog")!;
+    // jsdom 尚未实现原生 dialog 的打开和关闭方法。
+    dialog.showModal = () => {
+      dialog.open = true;
+    };
+    dialog.close = () => {
+      dialog.open = false;
+      dialog.dispatchEvent(new Event("close"));
+    };
+    expect(dialog.open).toBe(false);
+    fireEvent.click(summary);
+    expect(dialog.open).toBe(true);
+    fireEvent.click(within(dialog).getByText(i18n.t("settings.close")));
+    expect(dialog.open).toBe(false);
+    expect(screen.getByTestId("native-mode-select")).toBe(select);
+    expect(input).toHaveValue("保留草稿");
     expect(actionBodies).toHaveLength(0);
   });
 
@@ -6922,7 +6946,7 @@ describe("P1 固定服务绑定门", () => {
       expect(screen.getByTestId("native-send")).toHaveAttribute("data-paused", "true")
     );
     expect(screen.getByTestId("native-send")).toHaveTextContent(
-      i18n.t("mobile.openCodeNative.composer.pausedShort")
+      i18n.t("mobile.openCodeNative.composer.holdDraft")
     );
     expect(actionBodies).toHaveLength(0);
   });
@@ -7020,11 +7044,9 @@ describe("P1 固定服务绑定门", () => {
     });
     fireEvent.click(screen.getByTestId("native-bind-refresh"));
     await waitFor(() => expect(screen.queryByTestId("native-binding-gate")).toBeNull());
-    // 2026-11-23：运行中发送键与停止键并存——发送可达（排队提交），停止可用。
-    expect(screen.getByTestId("native-stop")).toBeTruthy();
+    expect(screen.queryByTestId("native-stop")).toBeNull();
     expect(screen.getByTestId("native-send")).toBeTruthy();
     expect(screen.getByTestId("native-send")).not.toBeDisabled();
-    expect(screen.getByTestId("native-stop")).not.toBeDisabled();
     fireEvent.change(screen.getByTestId("native-mode-select"), { target: { value: "plan" } });
     expect(screen.getByTestId("native-mode-switch")).not.toBeDisabled();
   });
@@ -7087,8 +7109,8 @@ describe("P1 固定服务绑定门", () => {
     });
     fireEvent.click(screen.getByTestId("native-binding-recheck"));
     await waitFor(() => expect(screen.queryByTestId("native-binding-gate")).toBeNull());
-    // 恢复后运行中同一位置是停止键（会话级停止也可用），不再有第二个发送键
-    expect(screen.getByTestId("native-stop")).toBeTruthy();
+    expect(screen.getByTestId("native-send")).toBeEnabled();
+    fireEvent.change(screen.getByTestId("native-input"), { target: { value: "" } });
     expect(screen.getByTestId("native-stop")).not.toBeDisabled();
   });
 });
@@ -7144,7 +7166,7 @@ describe("I2 服务读取失败：旧视图不再被当作当前可写视图", (
     });
     expect(screen.getAllByTestId("opencode-q-option").length).toBeGreaterThan(0);
 
-    expect(screen.getByTestId("native-stop")).toBeEnabled();
+    expect(screen.queryByTestId("native-stop")).toBeNull();
 
     // 受控读取失败（服务链断裂：refresh 阶段返回错误，hook 保留旧视图 + error）
     routes.viewStatus = 503;
@@ -8869,11 +8891,15 @@ describe("输入区单键与附件问号（用户口径）", () => {
     render(<OpenCodeNativePanel sessionId="sess-1" />);
     const input = await screen.findByTestId("native-input");
     await waitFor(() => expect(viewCalls).toBeGreaterThan(0));
+    expect(await screen.findByTestId("native-stop")).toBeEnabled();
+    expect(screen.queryByTestId("native-send")).toBeNull();
     fireEvent.change(input, { target: { value: "运行中也只有一个键" } });
+    expect(screen.queryByTestId("native-stop")).toBeNull();
+    expect(screen.getByTestId("native-send")).toBeEnabled();
+    fireEvent.change(input, { target: { value: "  " } });
 
     expect(await screen.findByTestId("native-stop")).toBeTruthy();
-    // 2026-11-23：运行中发送键仍在（可继续排队提交），停止键在它右侧并存。
-    expect(screen.getByTestId("native-send")).toBeTruthy();
+    expect(screen.queryByTestId("native-send")).toBeNull();
     // 常驻插队按钮已删除（插队改由队列行触发）
     expect(screen.queryByTestId("native-send-steer")).toBeNull();
   });
@@ -8918,7 +8944,7 @@ describe("输入区单键与附件问号（用户口径）", () => {
     await waitFor(() => expect(actionBodies).toHaveLength(1));
     const inflight = JSON.parse(actionBodies[0]) as { actionId: string };
 
-    // 投递在途中：停止键出现（发送键仍在，但暂停/在途闸会挡住重复提交）
+    expect(screen.queryByTestId("native-send")).toBeNull();
     const stop = await screen.findByTestId("native-stop");
     fireEvent.click(stop);
 

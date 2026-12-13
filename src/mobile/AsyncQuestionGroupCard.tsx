@@ -15,6 +15,7 @@
  *   `[data-font-scale]` 作用域内跟随字号档位（100% 基准 14px），按钮与卡头保持
  *   固定操作尺寸。
  */
+import QuestionOptions from "./QuestionOptions";
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import i18n from "@/i18n";
 import {
@@ -780,27 +781,25 @@ export default function AsyncQuestionGroupCard({
           </button>
         )}
         {q.options.length > 0 && (
-          // T04（spec §3.6）：长选项组内部滚动（30dvh 上限），题号与提交操作保持可达。
-          <div
-            data-font-scale={fontScale}
-            className="flex max-h-[30dvh] flex-col gap-1 overflow-y-auto"
-          >
-            {q.options.map((option, optionIndex) => (
-              <QuestionChoiceRow
-                key={option}
-                index={optionIndex}
-                label={option}
-                marker="radio"
-                checked={draft.selected === option}
-                disabled={locked}
-                testId={prefix !== null ? `${prefix}-opt-${optionIndex}` : undefined}
-                onClick={() =>
-                  // C04：选项与自由文本是互斥的可见回答模式；点选项即清掉
-                  // 旧自由稿，避免“看着选了乙、实际发旧文本”。
-                  setDraft(q, { selected: option, text: "" })
-                }
-              />
-            ))}
+          <div data-font-scale={fontScale} className="flex flex-col gap-1">
+            <QuestionOptions key={q.questionKey} options={q.options}>
+              {(option, optionIndex) => (
+                <QuestionChoiceRow
+                  key={option}
+                  index={optionIndex}
+                  label={option}
+                  marker="radio"
+                  checked={draft.selected === option}
+                  disabled={locked}
+                  testId={prefix !== null ? `${prefix}-opt-${optionIndex}` : undefined}
+                  onClick={() =>
+                    // C04：选项与自由文本是互斥的可见回答模式；点选项即清掉
+                    // 旧自由稿，避免“看着选了乙、实际发旧文本”。
+                    setDraft(q, { selected: option, text: "" })
+                  }
+                />
+              )}
+            </QuestionOptions>
           </div>
         )}
         {freeOpenFor(q) ? (

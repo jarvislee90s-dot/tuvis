@@ -448,7 +448,7 @@ fn inject_via_strict<T>(
     pid: u32,
     expected_creation_filetime: u64,
     write: impl FnOnce(HANDLE) -> Result<T, String>,
-) -> Result<T, String> {
+) -> Result<(T, Result<(), u32>), String> {
     let (mut guard, _process) = attach_strict(pid, expected_creation_filetime)?;
     // SAFETY: FFI 调用；句柄生命周期收敛于本函数（下方无条件 CloseHandle）
     let handle = unsafe { open_conin() }?;
@@ -457,12 +457,15 @@ fn inject_via_strict<T>(
     unsafe {
         let _ = CloseHandle(handle);
     }
-    if let Err(code) = guard.release() {
-        return Err(format!(
-            "{ERR_POSSIBLY_DELIVERED}INJECT_FREE_CONSOLE_FAILED: 0x{code:08X}"
-        ));
-    }
-    result
+    finish_strict_write(result, &mut guard)
+}
+
+fn finish_strict_write<T>(
+    result: Result<T, String>,
+    guard: &mut AttachGuard<'_>,
+) -> Result<(T, Result<(), u32>), String> {
+    let release = guard.release();
+    result.map(|value| (value, release))
 }
 
 /// **严格 PID 屏读骨架**（2026-12-09 复审修正）：与 [`inject_via_strict`] 同一
@@ -1821,6 +1824,8 @@ pub fn inject_text_spec_strict(
         let submit_at_ms = submit_at_ms.get();
         Ok(submit_at_ms)
     })
+    // release 已记录故障并标记附加态不确定。保留回车写入时间，继续只读核对落盘。
+    .map(|(submit_at_ms, _release)| submit_at_ms)
 }
 
 /// 严格 PID 单键注入：键域/黑名单/族形态与 [`inject_key_spec`] 同源，附加失败
@@ -1844,7 +1849,9 @@ pub fn inject_key_spec_strict(
     inject_via_strict(pid, expected_creation_filetime, move |handle| {
         paced_write(handle, &records, false, deadline)?;
         Ok(())
-    })
+    })?
+    .1
+    .map_err(|code| format!("{ERR_POSSIBLY_DELIVERED}INJECT_FREE_CONSOLE_FAILED: 0x{code:08X}"))
 }
 
 /// 批量退格（2026-10-04 计划反馈通道）：`count` 个 VK_BACK 成对事件按小步进批量
@@ -2869,6 +2876,19 @@ mod tests {
         let pid = resolve_target_until_with(&io, 100, None, &|| Vec::<u32>::new()).unwrap();
         assert_eq!(pid, 100);
         assert!(!io.is_uncertain(), "恢复成功后必须清除标记");
+    }
+
+    #[test]
+    fn strict_write_keeps_submit_time_when_release_fails() {
+        let io = TestIo::new(Instant::now());
+        io.fail_free_at(1);
+        let mut guard = AttachGuard::new(&io);
+        assert_eq!(
+            finish_strict_write(Ok(42_i64), &mut guard),
+            Ok((42, Err(0x1234)))
+        );
+        assert!(io.is_uncertain());
+        assert_eq!(io.release_failures(), 1);
     }
 
     /// 第七轮复审 Important 1：最终 AttachGuard 的显式复位失败必须可观测

@@ -30,6 +30,7 @@
 //   其余只读面同上（零选项/零提交/零 snooze/零 resolve）。C2 原生批准仍 BLOCKED。
 // - `detailTruncated=true`：正文不是全貌，卡片就地说明并**撤掉「允许一次」**（拒绝与
 //   官方页面保留）。截断真值由服务端投影给出，前端不按字符串长度猜。
+import QuestionOptions from "./QuestionOptions";
 import { useEffect, useRef, useState } from "react";
 import i18n from "@/i18n";
 import {
@@ -42,6 +43,7 @@ import {
   type QuestionView,
   type ZcodeErrorCode,
 } from "@/lib/api/zcodeControl";
+import PagedDetail from "./PagedDetail";
 import InteractiveCard from "./InteractiveCard";
 import QuestionChoiceRow from "./QuestionChoiceRow";
 import QuestionNavigation, { QuestionProgress } from "./QuestionNavigation";
@@ -581,14 +583,14 @@ function ZcodePendingCard({
             )}
           </div>
           {detailOpen && pending.detail !== null && (
-            <pre
+            <div
               id={detailId}
               data-testid="zcode-plan-detail"
               aria-label={i18n.t("mobile.zcodeControl.pendingDetailAria")}
-              className="mt-2 max-h-48 overflow-auto rounded-lg border border-[var(--cb)] px-2 py-1 text-xs break-all whitespace-pre-wrap text-[var(--tx)]"
+              className="mt-2 min-w-0 rounded-lg border border-[var(--cb)] px-2 py-1 text-xs break-all whitespace-pre-wrap text-[var(--tx)]"
             >
-              {pending.detail}
-            </pre>
+              <PagedDetail text={pending.detail} />
+            </div>
           )}
           {planApprovalBlockedReason !== null && (
             <p
@@ -800,14 +802,14 @@ function ZcodePendingCard({
               )}
             </button>
             {detailOpen && (
-              <pre
+              <div
                 id={detailId}
                 data-testid="zcode-pending-detail"
                 aria-label={i18n.t("mobile.zcodeControl.pendingDetailAria")}
-                className="mt-1 max-h-48 overflow-auto rounded-lg border border-[var(--cb)] px-2 py-1 text-xs break-all whitespace-pre-wrap text-[var(--tx)]"
+                className="mt-1 min-w-0 rounded-lg border border-[var(--cb)] px-2 py-1 text-xs break-all whitespace-pre-wrap text-[var(--tx)]"
               >
-                {pending.detail}
-              </pre>
+                <PagedDetail text={pending.detail} />
+              </div>
             )}
           </div>
         )}
@@ -835,7 +837,7 @@ function ZcodePendingCard({
                     optionId: option.optionId,
                   });
                 }}
-                className="w-full rounded-lg border border-[var(--cb)] px-3 py-1 text-left text-sm text-[var(--tx)] disabled:opacity-40"
+                className="approval-choice w-full rounded-lg border border-[var(--cb)] px-3 py-1 text-left text-sm text-[var(--tx)] disabled:opacity-40"
               >
                 {option.label}
               </button>
@@ -891,54 +893,61 @@ function ZcodePendingCard({
                 data-layout="vertical"
                 className="mt-1 flex flex-col gap-1"
               >
-                {question.options.map((option, index) => {
-                  const flag = flagFor(question);
-                  const selected = picked[question.questionText]?.includes(option.value) === true;
-                  return (
-                    <QuestionChoiceRow
-                      key={option.value}
-                      index={index}
-                      label={option.label}
-                      description={option.description ?? undefined}
-                      checked={selected}
-                      multiSelect={question.multiSelect}
-                      marker={question.multiSelect ? "checkbox" : "radio"}
-                      dataValue={option.value}
-                      testId={`zcode-pending-option-${index}`}
-                      disabled={answerDisabled || !flag.enabled}
-                      onClick={() => {
-                        if (blocked !== null || submitting || settledRef.current || !flag.enabled) {
-                          return;
-                        }
-                        setPicked((prev) => {
-                          const values = prev[question.questionText] ?? [];
-                          // 多选 = toggle（增删，保留点击顺序）；单选 = 替换为本次点击项。
-                          const next = question.multiSelect
-                            ? values.includes(option.value)
-                              ? values.filter((value) => value !== option.value)
-                              : [...values, option.value]
-                            : [option.value];
-                          return { ...prev, [question.questionText]: next };
-                        });
-                        // 互斥：选项生效即清同题自由作答（敏感内存值一并删），
-                        // 否则提交会同时带 selectedValues 与 freeText（宿主要求二选一）。
-                        setFreeAnswers((prev) => {
-                          if (!(question.questionText in prev)) return prev;
-                          const next = { ...prev };
-                          delete next[question.questionText];
-                          return next;
-                        });
-                        setKeptFree((prev) => {
-                          if (!(question.questionText in prev)) return prev;
-                          const next = { ...prev };
-                          delete next[question.questionText];
-                          return next;
-                        });
-                        snoozeOnce();
-                      }}
-                    />
-                  );
-                })}
+                <QuestionOptions key={current} options={question.options}>
+                  {(option, index) => {
+                    const flag = flagFor(question);
+                    const selected = picked[question.questionText]?.includes(option.value) === true;
+                    return (
+                      <QuestionChoiceRow
+                        key={option.value}
+                        index={index}
+                        label={option.label}
+                        description={option.description ?? undefined}
+                        checked={selected}
+                        multiSelect={question.multiSelect}
+                        marker={question.multiSelect ? "checkbox" : "radio"}
+                        dataValue={option.value}
+                        testId={`zcode-pending-option-${index}`}
+                        disabled={answerDisabled || !flag.enabled}
+                        onClick={() => {
+                          if (
+                            blocked !== null ||
+                            submitting ||
+                            settledRef.current ||
+                            !flag.enabled
+                          ) {
+                            return;
+                          }
+                          setPicked((prev) => {
+                            const values = prev[question.questionText] ?? [];
+                            // 多选 = toggle（增删，保留点击顺序）；单选 = 替换为本次点击项。
+                            const next = question.multiSelect
+                              ? values.includes(option.value)
+                                ? values.filter((value) => value !== option.value)
+                                : [...values, option.value]
+                              : [option.value];
+                            return { ...prev, [question.questionText]: next };
+                          });
+                          // 互斥：选项生效即清同题自由作答（敏感内存值一并删），
+                          // 否则提交会同时带 selectedValues 与 freeText（宿主要求二选一）。
+                          setFreeAnswers((prev) => {
+                            if (!(question.questionText in prev)) return prev;
+                            const next = { ...prev };
+                            delete next[question.questionText];
+                            return next;
+                          });
+                          setKeptFree((prev) => {
+                            if (!(question.questionText in prev)) return prev;
+                            const next = { ...prev };
+                            delete next[question.questionText];
+                            return next;
+                          });
+                          snoozeOnce();
+                        }}
+                      />
+                    );
+                  }}
+                </QuestionOptions>
               </div>
             )}
             {question.freeTextAllowed && (

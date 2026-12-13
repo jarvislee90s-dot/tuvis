@@ -154,7 +154,7 @@ export default function QueuedMessageActions({
               data-item-id={item.id}
               data-state={item.state}
             >
-              <div className="queue-row">
+              <div className="queue-row composer-queue-row">
                 <span className="queue-index" aria-hidden="true">
                   {position}
                 </span>
@@ -181,18 +181,6 @@ export default function QueuedMessageActions({
                     </button>
                     <button
                       type="button"
-                      data-testid={`queue-retract-${item.id}`}
-                      aria-label={i18n.t("mobile.composer.queue.retractAria", {
-                        preview: item.preview,
-                      })}
-                      disabled={actionsDisabled}
-                      onClick={() => onRetract?.(item)}
-                      className="ui-button queue-action"
-                    >
-                      {i18n.t("mobile.composer.queue.retract")}
-                    </button>
-                    <button
-                      type="button"
                       data-testid={`queue-edit-${item.id}`}
                       aria-label={i18n.t("mobile.composer.queue.editAria", {
                         preview: item.preview,
@@ -202,6 +190,18 @@ export default function QueuedMessageActions({
                       className="ui-button queue-action"
                     >
                       {i18n.t("mobile.composer.queue.edit")}
+                    </button>
+                    <button
+                      type="button"
+                      data-testid={`queue-retract-${item.id}`}
+                      aria-label={i18n.t("mobile.composer.queue.retractAria", {
+                        preview: item.preview,
+                      })}
+                      disabled={actionsDisabled}
+                      onClick={() => onRetract?.(item)}
+                      className="ui-button queue-action"
+                    >
+                      {i18n.t("mobile.composer.queue.retract")}
                     </button>
                   </div>
                 ) : (

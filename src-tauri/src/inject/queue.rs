@@ -137,6 +137,37 @@ pub fn is_running(status: &SessionStatus) -> bool {
     )
 }
 
+/// 只覆盖通用终端发送。原生面板、无头执行和自动接力各自保留原准入。
+pub(crate) fn manual_cli_target(session: &crate::session::Session) -> bool {
+    session.pid != 0
+        && session.form == crate::session::ProcessForm::Cli
+        && matches!(session.agent_type.tool_id(), "claude" | "kimi" | "codex")
+}
+
+/// 当前台缓存仍显示忙碌时强制补扫一次。只采信同工具、同会话、同 PID 和目录的唯一目标。
+fn refresh_busy_cli(
+    st: &crate::remote::server::RemoteState,
+    prior: &crate::session::Session,
+) -> Option<crate::adapter::scan_bus::FreshSnapshot> {
+    let fresh = st.forced_session_snapshot();
+    let mut rows = fresh
+        .data
+        .sessions
+        .iter()
+        .filter(|s| s.id == prior.id && s.agent_type == prior.agent_type);
+    let current = rows.next()?;
+    if fresh.degraded
+        || rows.next().is_some()
+        || !manual_cli_target(current)
+        || current.pid != prior.pid
+        || current.project_path != prior.project_path
+        || current.status == SessionStatus::Waiting
+    {
+        return None;
+    }
+    Some(fresh)
+}
+
 /// 可输入三态（红·等待 / 绿·完成空闲）：flush 逐条消费队首。
 ///
 /// **R03 注意**：本函数只回答「状态是否允许接管输入行」（显式动作/端点回执用），
@@ -984,6 +1015,7 @@ impl Drop for DispatchCommitGuard<'_> {
 fn event_is_after_dispatch(
     st: &crate::remote::server::RemoteState,
     session_id: &str,
+    agent_type: &str,
     event_scan_epoch: u64,
 ) -> bool {
     let barrier = match read_barrier(st, session_id) {
@@ -996,6 +1028,9 @@ fn event_is_after_dispatch(
     let Some(barrier) = barrier else {
         return true;
     };
+    if barrier.agent_type != agent_type {
+        return false;
+    }
     // **修复轮次 5（Minor）：有屏障（含异代）时 epoch 0 一律 false**——0 = 无纪元
     // 证据，不能当「晚于边界」。
     if event_scan_epoch == 0 {
@@ -1402,6 +1437,9 @@ pub const HELD_REASON_ESC_WRITE_FAILED: &str = "esc_write_failed";
 pub const HELD_REASON_STOP_UNCONFIRMED: &str = "stop_unconfirmed";
 /// `Held` 原因码：无停止判据/无屏读能力（opencode 或非 Windows）——**零按键**
 pub const HELD_REASON_STOP_UNVERIFIABLE: &str = "stop_unverifiable";
+pub const HELD_REASON_SNAPSHOT_UNAVAILABLE: &str = "turn_snapshot_unavailable";
+#[cfg(target_os = "macos")]
+const HELD_REASON_INPUT_UNVERIFIED: &str = "terminal_input_unverified";
 /// `Held` 原因码：等停期间目标身份变化（pid/工具/会话）
 pub const HELD_REASON_TARGET_CHANGED: &str = "target_changed";
 /// `Held` 原因码：运行中 claude 插队未经前端确认打断——**零按键**
@@ -1600,15 +1638,37 @@ pub(crate) fn try_flush_with(
     (o, t)
 }
 
+/// 同目录的 Claude CLI 可能仅由目录和文件顺序配对，不能据此确定按键目标。
+#[cfg(target_os = "macos")]
+pub(crate) fn claude_target_unambiguous(
+    sessions: &[crate::session::Session],
+    target: &crate::session::Session,
+) -> bool {
+    let cwd = crate::monitor::cwd::normalize_cwd_for_match(&target.project_path);
+    !cwd.is_empty()
+        && !sessions.iter().any(|s| {
+            s.agent_type == crate::session::AgentType::Claude
+                && s.pid != 0
+                && (s.pid != target.pid || s.id != target.id)
+                && s.form == crate::session::ProcessForm::Cli
+                && (s.pid == target.pid
+                    || s.id == target.id
+                    || crate::monitor::cwd::normalize_cwd_for_match(&s.project_path) == cwd)
+        })
+}
+
 /// 普通 Claude 正文和恢复路径同样需要绑定宿主，不能先编译任意终端脚本。
 #[cfg(target_os = "macos")]
 fn macos_ordinary_claude_needs_target(
     tool: &str,
     auto_relay: bool,
-    jump: bool,
+    status: &SessionStatus,
     requires_bound_target: bool,
 ) -> bool {
-    tool == "claude" && !auto_relay && !jump && requires_bound_target
+    tool == "claude"
+        && (!auto_relay || matches!(status, SessionStatus::Idle | SessionStatus::Finished))
+        && !is_running(status)
+        && requires_bound_target
 }
 
 /// 显式插队在「已识别 `Aborted` 的非运行 Claude」上必须复用 Terminal.app 守卫
@@ -1669,7 +1729,7 @@ pub(crate) fn try_flush_with_warning(
                 item.session_id
             );
             return (
-                FlushOutcome::Held(HELD_REASON_STOP_UNVERIFIABLE.to_string()),
+                FlushOutcome::Held(HELD_REASON_SNAPSHOT_UNAVAILABLE.to_string()),
                 None,
                 None,
                 None,
@@ -1680,7 +1740,26 @@ pub(crate) fn try_flush_with_warning(
         // **R03 修复轮 3（Blocker 1）：自动路径必须在写任何东西之前判健康度，
         // 且必须与后面判定自然终态**用同一份**快照。** 显式 send/jump 是用户意图，
         // 不受降级门约束（此处仅取数据）。
-        let snap = (st.fresh_session_snapshot)(crate::remote::server::FreshSessionMode::Cached);
+        let mut snap = (st.fresh_session_snapshot)(crate::remote::server::FreshSessionMode::Cached);
+        if !auto_relay {
+            if let Some(prior) = snap.data.sessions.iter().find(|s| {
+                s.id == item.session_id
+                    && s.agent_type.tool_id() == item.agent_type
+                    && manual_cli_target(s)
+            }) {
+                if snap.degraded || is_running(&prior.status) {
+                    let Some(fresh) = refresh_busy_cli(st, prior) else {
+                        return (
+                            FlushOutcome::Held(HELD_REASON_SNAPSHOT_UNAVAILABLE.into()),
+                            None,
+                            None,
+                            None,
+                        );
+                    };
+                    snap = fresh;
+                }
+            }
+        }
         if auto_relay && snap.degraded {
             // 任何认领/写入之前（零认领零写入）：降级产物不能证明「回合已结束」。
             log::warn!(
@@ -1695,15 +1774,44 @@ pub(crate) fn try_flush_with_warning(
     };
     let Some(session) = sessions
         .sessions
-        .into_iter()
+        .iter()
         .find(|s| s.id == item.session_id && s.agent_type.tool_id() == item.agent_type)
+        .cloned()
     else {
         return (FlushOutcome::Suspended, None, None, None);
     };
     // **R03-3（Major 1）**：本次派发目标 pid（= 决策所用快照里的 pid）。屏障的
     // 占位/提交与后续「事件推进 / 放行」都以它为准；pid 变化即视为不可核验。
     let snapshot_pid = session.pid;
-    if is_running(&session.status) {
+    // 显式发送和立即发送都可能遇到状态投影滞后。仅允许已结束的原回合
+    // 在同一绑定下通过两次严格空输入框校验；不更改监控状态或自动派发资格。
+    #[cfg(target_os = "macos")]
+    let manual_claude =
+        !auto_relay && item.agent_type == "claude" && st.injector.requires_bound_target();
+    #[cfg(target_os = "macos")]
+    let _manual_scope = manual_claude.then(crate::inject::macos_console::ScopedScreenTarget::begin);
+    #[cfg(target_os = "macos")]
+    let ended = || {
+        (st.home_source)().is_some_and(|home| {
+            crate::remote::content::claude_turn(std::path::Path::new(&home), &session.id)
+                == Some(crate::remote::content::ClaudeTurn::Ended)
+        })
+    };
+    #[cfg(target_os = "macos")]
+    let idle_verified = manual_claude
+        && is_running(&session.status)
+        && !relay_degraded
+        && session.form == crate::session::ProcessForm::Cli
+        && claude_target_unambiguous(&sessions.sessions, &session)
+        && ended()
+        && (st.screen_probe)(&session.id, session.pid)
+            .as_deref()
+            .is_some_and(crate::remote::api::macos_claude_approval_dismissed)
+        && crate::inject::macos_console::ScreenReadTarget::current(session.pid).is_some();
+    #[cfg(not(target_os = "macos"))]
+    let idle_verified = false;
+    let running = is_running(&session.status) && !idle_verified;
+    if running {
         // D24：运行中不是自然终态，常规路径不投递（等 agent 交回输入框）。
         // F01（修复轮次 2/3）：快照/扫表**不再推进闸门**——自动接力只由事件消费
         // 路径的运行事件（扫描快照版本）推进；此处只做投递态判定，不记证据。
@@ -1852,7 +1960,7 @@ pub(crate) fn try_flush_with_warning(
     // Esc 前置门：仅「运行中 + jump + 工具需要 Esc 前置」的两家（claude/opencode）；
     // codex 的 Esc 在投递尾部（DraftTabThenEsc），kimi/未知无 Esc（QueueOnly）
     let esc_first = jump
-        && is_running(&session.status)
+        && running
         && crate::inject::mode::supports_interrupt(&item.agent_type)
         && matches!(
             seq,
@@ -1915,7 +2023,7 @@ pub(crate) fn try_flush_with_warning(
     // 通道没有屏读守卫——插队落进残留对话框/半行 composer 会污染终端。该组合
     // 复用同一 Terminal.app 守卫写入口（空 composer + 无活动对话框 + 原目标），
     // 因此也纳入 `approval_recovery` 的**写路径选择**（语义不同，判据同源）。
-    // 其它健康 Idle/Waiting 的显式插队仍走各自既有通道。
+    // 健康空闲时，显式插队与普通发送共用绑定宿主复核。
     #[cfg(target_os = "macos")]
     let guarded_aborted_jump = guarded_aborted_claude_jump(
         jump,
@@ -1924,34 +2032,34 @@ pub(crate) fn try_flush_with_warning(
         &session.status,
         session.turn_termination,
     );
-    // 守卫写成功也只证明「在已核对的空 composer 上提交了正文」，没有送达确认链
-    // （macOS `await_jump_receipt` 是无证据桩）。回执必须落中性 Submitted，
-    // 不得冒充 Confirmed/Sent。
     #[cfg(target_os = "macos")]
-    let guarded_jump_unconfirmed = guarded_aborted_jump;
-    #[cfg(not(target_os = "macos"))]
-    let guarded_jump_unconfirmed = false;
+    let bind_claude_text = macos_ordinary_claude_needs_target(
+        &item.agent_type,
+        auto_relay,
+        &session.status,
+        st.injector.requires_bound_target(),
+    );
     #[cfg(target_os = "macos")]
     let approval_recovery = !auto_relay
         && item.agent_type == "claude"
         && (guarded_aborted_jump
-            || (!jump
+            || ((!jump || bind_claude_text)
                 && (session.status == crate::session::SessionStatus::Waiting
                     || st.store.with(|conn| {
                         crate::database::dao::approval_wait::has(conn, "claude", &session.id)
                     }))));
     #[cfg(target_os = "macos")]
-    let bind_claude_text = macos_ordinary_claude_needs_target(
-        &item.agent_type,
-        auto_relay,
-        jump,
-        st.injector.requires_bound_target(),
-    );
+    let bound_claude_send = approval_recovery || bind_claude_text || idle_verified;
+    // 守卫写成功也只证明「在已核对的空 composer 上提交了正文」，没有送达确认链
+    // （macOS `await_jump_receipt` 是无证据桩）。回执必须落中性 Submitted，
+    // 不得冒充 Confirmed/Sent。
     #[cfg(target_os = "macos")]
-    let bound_claude_send = approval_recovery || bind_claude_text;
+    let guarded_jump_unconfirmed = jump && bound_claude_send;
+    #[cfg(not(target_os = "macos"))]
+    let guarded_jump_unconfirmed = false;
     #[cfg(target_os = "macos")]
-    let _approval_scope =
-        bound_claude_send.then(crate::inject::macos_console::ScopedScreenTarget::begin);
+    let _approval_scope = (bound_claude_send && !manual_claude)
+        .then(crate::inject::macos_console::ScopedScreenTarget::begin);
     #[cfg(target_os = "macos")]
     let approval_target = if bound_claude_send {
         let ready = (st.screen_probe)(&session.id, session.pid)
@@ -1959,6 +2067,7 @@ pub(crate) fn try_flush_with_warning(
             .is_some_and(crate::remote::api::macos_claude_approval_dismissed);
         let target = crate::inject::macos_console::ScreenReadTarget::current(session.pid);
         if !ready
+            || (idle_verified && !ended())
             || target.is_none()
             || (approval_recovery
                 && !matches!(
@@ -1967,7 +2076,7 @@ pub(crate) fn try_flush_with_warning(
                 ))
         {
             return (
-                FlushOutcome::Held(HELD_REASON_STOP_UNVERIFIABLE.to_string()),
+                FlushOutcome::Held(HELD_REASON_INPUT_UNVERIFIED.to_string()),
                 None,
                 None,
                 None,
@@ -2297,8 +2406,17 @@ pub(crate) fn try_flush_with_warning(
             Err(failure) => {
                 #[cfg(target_os = "macos")]
                 if bound_claude_send && failure.fact == super::engine::InjectWriteFact::NotWritten {
+                    // 此处已通过回合检查。焦点、权限等写前失败不应提示“回合未停”。
+                    let reason = if failure
+                        .message
+                        .starts_with("INJECT_ACCESSIBILITY_REQUIRED:")
+                    {
+                        "terminal_accessibility_required"
+                    } else {
+                        "terminal_write_unavailable"
+                    };
                     return (
-                        FlushOutcome::Held(HELD_REASON_STOP_UNVERIFIABLE.to_string()),
+                        FlushOutcome::Held(reason.to_string()),
                         Some(dispatch_token.clone()),
                         None,
                         None,
@@ -2338,7 +2456,7 @@ pub(crate) fn try_flush_with_warning(
                         confirm_signature_enabled: confirm_signature_enabled(st),
                     }
                 } else if guarded_jump_unconfirmed {
-                    // 守卫 Aborted 插队：写入只发生在「屏读确认的空 composer + 无
+                    // 守卫插队：写入只发生在「屏读确认的空 composer + 无
                     // 活动对话框 + 原目标」上；macOS 没有送达确认链（
                     // `await_jump_receipt` 在非 Windows 是无证据桩），不得据此
                     // 冒充 Confirmed。落中性「已投递未确认」。
@@ -4084,16 +4202,15 @@ pub(crate) fn flush_given_detailed(
         return dispatch_opencode(st, item, jump, None);
     }
     if !st.store.with(|conn| {
-        inject_queue::get_conn(conn, item.id).is_some_and(|row| {
-            row.session_id == item.session_id
-                && row.agent_type == item.agent_type
-                && row.device_id == item.device_id
-                && row.content == item.content
-                && row.sent_at.is_none()
-                && row.failed_reason.is_none()
-                && row.frozen_reason.is_none()
-                && matches!(inject_queue::dispatch_hold_conn(conn, item.id), Ok(None))
-        })
+        inject_queue::non_opencode_visible_for_dispatch_conn(conn, item.id)
+            .ok()
+            .flatten()
+            .is_some_and(|row| {
+                row.session_id == item.session_id
+                    && row.agent_type == item.agent_type
+                    && row.device_id == item.device_id
+                    && row.content == item.content
+            })
     }) {
         return DispatchResult {
             outcome: FlushOutcome::Deferred,
@@ -4579,7 +4696,7 @@ fn collect_event_batch(
     let mut batch: Vec<(String, String, u64)> = Vec::new();
     let mut consider = |ev: TransitionEvent| {
         if is_running_str(&ev.to) {
-            let after = event_is_after_dispatch(st, &ev.session_id, ev.scan_epoch);
+            let after = event_is_after_dispatch(st, &ev.session_id, &ev.agent_type, ev.scan_epoch);
             if ev.scan_epoch == 0 || !after {
                 return;
             }
@@ -4606,7 +4723,7 @@ fn collect_event_batch(
             return;
         }
         // F01：旧可输入事件（纪元 ≤ 派发提交边界）不是新回合的自然终态，不得入批
-        if !event_is_after_dispatch(st, &ev.session_id, ev.scan_epoch) {
+        if !event_is_after_dispatch(st, &ev.session_id, &ev.agent_type, ev.scan_epoch) {
             log::debug!(
                 "D24 自动接力：忽略派发提交前启动的扫描产生的可输入事件（会话 {}，scan_epoch={}）",
                 ev.session_id,
@@ -5653,7 +5770,7 @@ mod tests {
                 observation.origin_action_id = None;
             }
             let belongs_to_current_dispatch =
-                event_is_after_dispatch(st, &event.session_id, event.scan_epoch);
+                event_is_after_dispatch(st, &event.session_id, &event.agent_type, event.scan_epoch);
             let dispatch_origin = belongs_to_current_dispatch
                 .then(|| {
                     read_barrier(st, &event.session_id)
@@ -6025,6 +6142,48 @@ mod tests {
     }
 
     #[test]
+    fn manual_cli_busy_refresh_preserves_target_and_rejects_uncertain_snapshots() {
+        for tool in [AgentType::Claude, AgentType::Kimi, AgentType::Codex] {
+            let mut prior = sess("busy-refresh", SessionStatus::Processing, 4211);
+            prior.agent_type = tool;
+            let mut st = state_with(vec![prior.clone()], FakeInjector::ok());
+            for (status, drift, degraded, duplicate, accepted) in [
+                (SessionStatus::Idle, false, false, false, true),
+                (SessionStatus::Waiting, false, false, false, false),
+                (SessionStatus::Idle, true, false, false, false),
+                (SessionStatus::Idle, false, true, false, false),
+                (SessionStatus::Idle, false, false, true, false),
+            ] {
+                let mut row = prior.clone();
+                row.status = status;
+                if drift {
+                    row.pid += 1;
+                }
+                st.fresh_session_snapshot = Box::new(move |mode| {
+                    assert!(matches!(
+                        mode,
+                        crate::remote::server::FreshSessionMode::Forced
+                    ));
+                    let mut rows = vec![row.clone()];
+                    if duplicate {
+                        rows.push(row.clone());
+                    }
+                    let mut snap = crate::adapter::scan_bus::FreshSnapshot::from(
+                        crate::session::SessionsResponse {
+                            total_count: rows.len(),
+                            sessions: rows,
+                            waiting_count: 0,
+                        },
+                    );
+                    snap.degraded = degraded;
+                    snap
+                });
+                assert_eq!(refresh_busy_cli(&st, &prior).is_some(), accepted);
+            }
+        }
+    }
+
+    #[test]
     fn running_session_regular_path_holds_queue_head() {
         let fake = FakeInjector::ok();
         let st = state_with(
@@ -6124,7 +6283,7 @@ mod tests {
         let (outcome, token) = try_flush_token(&st, &item, false);
         assert_eq!(
             outcome,
-            FlushOutcome::Held(HELD_REASON_STOP_UNVERIFIABLE.into())
+            FlushOutcome::Held(HELD_REASON_INPUT_UNVERIFIED.into())
         );
         assert!(token.is_none());
         assert!(fake.ops().is_empty());
@@ -7743,18 +7902,128 @@ mod tests {
     #[cfg(target_os = "macos")]
     #[test]
     fn macos_ordinary_claude_text_requires_bound_target_without_stale_approval() {
-        assert!(macos_ordinary_claude_needs_target(
-            "claude", false, false, true
-        ));
-        assert!(!macos_ordinary_claude_needs_target(
-            "claude", true, false, true
-        ));
-        assert!(!macos_ordinary_claude_needs_target(
-            "claude", false, true, true
-        ));
-        assert!(!macos_ordinary_claude_needs_target(
-            "codex", false, false, true
-        ));
+        // 两个显式入口共用此判据，jump 不再绕开绑定复核。
+        for status in [
+            SessionStatus::Idle,
+            SessionStatus::Finished,
+            SessionStatus::Waiting,
+        ] {
+            assert!(macos_ordinary_claude_needs_target(
+                "claude", false, &status, true
+            ));
+            assert_eq!(
+                macos_ordinary_claude_needs_target("claude", true, &status, true),
+                matches!(status, SessionStatus::Idle | SessionStatus::Finished)
+            );
+            assert!(!macos_ordinary_claude_needs_target(
+                "claude", false, &status, false
+            ));
+            assert!(!macos_ordinary_claude_needs_target(
+                "codex", false, &status, true
+            ));
+        }
+        for status in [
+            SessionStatus::Processing,
+            SessionStatus::Thinking,
+            SessionStatus::Compacting,
+        ] {
+            assert!(!macos_ordinary_claude_needs_target(
+                "claude", false, &status, true
+            ));
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn claude_stop_rejects_same_directory_ambiguous_process() {
+        let a = sess_completed("cli-a", SessionStatus::Processing, 123);
+        let mut b = a.clone();
+        b.id = "cli-b".into();
+        b.pid = 124;
+        assert!(claude_target_unambiguous(std::slice::from_ref(&a), &a));
+        assert!(!claude_target_unambiguous(&[a.clone(), b], &a));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_idle_claude_send_and_jump_hold_without_bound_target() {
+        struct BoundOnly;
+        impl Injector for BoundOnly {
+            fn requires_bound_target(&self) -> bool {
+                true
+            }
+            fn locate_and_inject(&self, _: u32, _: &str) -> Result<(), String> {
+                panic!("空闲 Claude 不得绕过目标绑定")
+            }
+            fn locate_and_send_key_inner(&self, _: u32, _: &str) -> Result<(), String> {
+                panic!("空闲 Claude 不得发送按键")
+            }
+        }
+        // 扫描仍黄、日志已结束：必须进入原目标复核，第二拍失去证据即零写保留。
+        for jump in [false, true] {
+            use crate::inject::macos_console::{MacTerminalHost, ScreenReadTarget, TargetIdentity};
+            let tmp = tempfile::tempdir().unwrap();
+            let dir = tmp.path().join(".claude/projects/test");
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(
+                dir.join("lagging.jsonl"),
+                r#"{"sessionId":"lagging","type":"system","subtype":"turn_duration"}
+"#,
+            )
+            .unwrap();
+            let mut st = state_with(
+                vec![sess("lagging", SessionStatus::Processing, 4268)],
+                std::sync::Arc::new(BoundOnly),
+            );
+            let home = tmp.path().to_str().unwrap().to_owned();
+            st.home_source = Box::new(move || Some(home.clone()));
+            let reads = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let counter = reads.clone();
+            st.screen_probe = std::sync::Arc::new(move |_, pid| {
+                if counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst) > 0 {
+                    return None;
+                }
+                let tty = "/dev/ttys099".to_string();
+                assert!(ScreenReadTarget::record_synthetic(
+                    pid,
+                    ScreenReadTarget {
+                        identity: TargetIdentity {
+                            tty: tty.clone(),
+                            start: "fixture".into(),
+                            foreground: true
+                        },
+                        host: MacTerminalHost::TerminalApp { tty }
+                    }
+                ));
+                Some(
+                    include_str!("../../../tests/fixtures/claude-idle-macos-named.txt")
+                        .lines()
+                        .map(str::to_string)
+                        .collect(),
+                )
+            });
+            let id = st.store.with(|c| enq(c, "lagging", "不可投递"));
+            let item = st.store.with(|c| inject_queue::get_conn(c, id)).unwrap();
+            assert_eq!(
+                try_flush(&st, &item, jump),
+                FlushOutcome::Held(HELD_REASON_INPUT_UNVERIFIED.to_string())
+            );
+            assert_eq!(reads.load(std::sync::atomic::Ordering::SeqCst), 2);
+        }
+        for jump in [false, true] {
+            let mut st = state_with(
+                vec![sess_completed("idle-bound", SessionStatus::Idle, 4268)],
+                std::sync::Arc::new(BoundOnly),
+            );
+            st.screen_probe = std::sync::Arc::new(|_, _| None);
+            let id = st.store.with(|c| enq(c, "idle-bound", "未绑定不得发送"));
+            let item = st.store.with(|c| inject_queue::get_conn(c, id)).unwrap();
+            assert_eq!(
+                try_flush(&st, &item, jump),
+                FlushOutcome::Held(HELD_REASON_INPUT_UNVERIFIED.to_string()),
+                "jump={jump}"
+            );
+        }
     }
 
     #[test]
@@ -7774,7 +8043,7 @@ mod tests {
                 "{status:?} + Aborted 必须进入守卫写路径"
             );
         }
-        // 健康 Idle（无 Aborted 证据）不得改变既有直发通道
+        // 健康 Idle（无 Aborted 证据）无需限定为 Terminal.app 恢复路径
         for termination in [
             TurnTermination::Completed,
             TurnTermination::Unknown,
@@ -8289,13 +8558,13 @@ mod tests {
         set_entry_snapshot_meta_for_test(Some((40, false)));
         assert_eq!(
             flush_one(&st, "s-entryold", true),
-            FlushOutcome::Held(HELD_REASON_STOP_UNVERIFIABLE.to_string())
+            FlushOutcome::Held(HELD_REASON_SNAPSHOT_UNAVAILABLE.to_string())
         );
         assert!(inj.ops().is_empty(), "零按键（实际 {:?}）", inj.ops());
         assert!(inj.recorded().is_empty(), "零正文");
         assert_eq!(
             held_reason_of(&st, "s-entryold", "旧入口快照不得直发").as_deref(),
-            Some(HELD_REASON_STOP_UNVERIFIABLE)
+            Some(HELD_REASON_SNAPSHOT_UNAVAILABLE)
         );
     }
 
@@ -8314,13 +8583,13 @@ mod tests {
         set_entry_snapshot_meta_for_test(Some((51, true)));
         assert_eq!(
             flush_one(&st, "s-entrydeg", true),
-            FlushOutcome::Held(HELD_REASON_STOP_UNVERIFIABLE.to_string())
+            FlushOutcome::Held(HELD_REASON_SNAPSHOT_UNAVAILABLE.to_string())
         );
         assert!(inj.ops().is_empty());
         assert!(inj.recorded().is_empty());
         assert_eq!(
             held_reason_of(&st, "s-entrydeg", "降级入口快照不得直发").as_deref(),
-            Some(HELD_REASON_STOP_UNVERIFIABLE)
+            Some(HELD_REASON_SNAPSHOT_UNAVAILABLE)
         );
     }
 
@@ -10140,7 +10409,7 @@ mod tests {
         assert_eq!(
             fake.recorded(),
             vec![(82u32, "B 首条".to_string())],
-            "同一自然终态的重复唤醒不得派发后继 C（D23 逐回合派发）"
+            "同一自然终态的重复唤醒不得派发后继 C（D24 逐回合派发）"
         );
     }
 
@@ -13558,7 +13827,8 @@ mod tests {
         assert_eq!(before_event.previous_turn_id, None);
         assert_eq!(before_event.target_turn_id, None);
         assert_eq!(before_event.dispatch_scan_epoch, 10);
-        assert!(event_is_after_dispatch(&st, "s-r4held", 11));
+        assert!(!event_is_after_dispatch(&st, "s-r4held", "codex", 11));
+        assert!(event_is_after_dispatch(&st, "s-r4held", "claude", 11));
         let observation =
             crate::adapter::scan_bus::relay_observation_for_test("s-r4held", "claude")
                 .expect("B 的同源观察");
@@ -13871,11 +14141,11 @@ mod tests {
             })
             .unwrap();
         assert!(
-            !event_is_after_dispatch(&st, "s-r5zero", 0),
+            !event_is_after_dispatch(&st, "s-r5zero", "claude", 0),
             "异代屏障下 epoch 0 也必须拒绝（0 = 无纪元证据）"
         );
         assert!(
-            event_is_after_dispatch(&st, "s-r5zero", 1),
+            event_is_after_dispatch(&st, "s-r5zero", "claude", 1),
             "异代下非零纪元仍可放行（任意扫描都晚于旧进程）"
         );
     }

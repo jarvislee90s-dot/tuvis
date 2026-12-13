@@ -108,13 +108,21 @@ const CREATE_REJECT_LABEL_KEYS: Record<string, string> = {
   bad_windows_form: "mobile.create.rejectBadWindowsForm",
   blacklisted: "mobile.create.rejectBlacklisted",
   mkdir_failed: "mobile.create.rejectMkdirFailed",
+  directory_unresolved: "mobile.create.rejectDirectoryUnresolved",
   path_too_long: "mobile.create.rejectPathTooLong",
 };
 
-/** reasonCode → 分诊文案（渲染/提交期现取）：码不在表内 → null（调用侧通用兜底） */
-function createRejectLabel(reasonCode: string): string | null {
+function createFailureLabel(reasonCode: string, reason?: string | null): string {
+  // 目录不可解析时后端只有固定的英文描述，黑名单等现场信息仍优先保留。
+  if (reasonCode !== "directory_unresolved" && reason != null) return reason;
   const key = CREATE_REJECT_LABEL_KEYS[reasonCode];
-  return key !== undefined ? i18n.t(key) : null;
+  return key ? i18n.t(key) : i18n.t("mobile.create.rejectFallback", { code: reasonCode });
+}
+
+function createProgressDetail(phase: string, detail: string | null) {
+  return phase === "failed" && detail?.startsWith("CREATE_DIRECTORY_CHANGED:")
+    ? i18n.t("mobile.create.directoryChangedBeforeLaunch")
+    : detail;
 }
 
 /** 黄字（表单/核对共用文案，≥1 语义）的 i18n 键：选中/创建的工具在该目录已有
@@ -429,11 +437,18 @@ export default function CreateSessionSheet({
   const platformUnsupportedText = platformUnsupported
     ? i18n.t("mobile.create.platformUnsupported", { platform: hostPlatform })
     : null;
+  const hostPending = tool === "opencode" && !hostId?.trim();
   const canSubmit =
-    tool !== null && !toolBlocked && !platformUnsupported && !!effectivePath && !submitting;
+    !hostPending &&
+    tool !== null &&
+    !toolBlocked &&
+    !platformUnsupported &&
+    !!effectivePath &&
+    !submitting;
   // 核对页的启动闸：host 名单晚到导致已选工具失效（或平台不支持）时，确认按钮
   // 必须立刻禁用并说明原因
   const reviewToolUnavailable =
+    hostPending ||
     tool === null ||
     toolBlocked ||
     platformUnsupported ||
@@ -518,6 +533,7 @@ export default function CreateSessionSheet({
       setFormError(platformUnsupportedText ?? i18n.t("mobile.create.rejectToolUnavailable"));
       return;
     }
+    if (hostPending) return;
     if (tool === null || toolBlocked) {
       setFormError(i18n.t("mobile.create.rejectToolUnavailable"));
       return;
@@ -538,6 +554,7 @@ export default function CreateSessionSheet({
     setStep("review");
   }, [
     submitting,
+    hostPending,
     tool,
     toolBlocked,
     effectivePath,
@@ -627,9 +644,7 @@ export default function CreateSessionSheet({
           // 修复批 I1：定位信息直达用户，缺省再按码表/兜底（评审建议形态）
           setFormError(
             r.reasonCode
-              ? (r.reason ??
-                  createRejectLabel(r.reasonCode) ??
-                  i18n.t("mobile.create.rejectFallback", { code: r.reasonCode }))
+              ? createFailureLabel(r.reasonCode, r.reason)
               : i18n.t("mobile.create.rejectGeneric")
           );
         }
@@ -734,7 +749,7 @@ export default function CreateSessionSheet({
           if (r.taskId !== undefined) setTaskId(r.taskId);
           else setTaskId((current) => current ?? 0);
           setPhase(r.phase);
-          setDetail(r.detail);
+          setDetail(createProgressDetail(r.phase, r.detail));
           setSessionId(r.sessionId);
           // C-8：归属证据必须被消费——null 表示未证明，自动导航另有一道门。
           setLaunchAttribution(r.launchAttribution ?? null);
@@ -998,7 +1013,9 @@ export default function CreateSessionSheet({
     step === "review" && tool === "opencode" && !!reviewHostId && reviewHostId === hostId;
   // 填写时也挂载核对器，切换目录按目标卸载旧 GET，不重挂输入框。
   const showOpenCodeFlow =
-    !!hostId && (openCodeReview || (step === "form" && (tool === "opencode" || nativeRecovery)));
+    !!hostId &&
+    !!hostId.trim() &&
+    (openCodeReview || (step === "form" && (tool === "opencode" || nativeRecovery)));
   return (
     <div
       data-testid="create-sheet"
@@ -1035,6 +1052,7 @@ export default function CreateSessionSheet({
         {showOpenCodeFlow && (
           <OpenCodeCreateFlow
             key={JSON.stringify([hostId, reviewPath])}
+            visible={visible}
             reviewing={openCodeReview}
             onLockedChange={setOpenCodeLocked}
             onNativeRecoveryChange={setNativeRecovery}
@@ -1199,6 +1217,15 @@ export default function CreateSessionSheet({
                       </p>
                     )}
 
+                    {hostPending && (
+                      <p
+                        role="status"
+                        data-testid="create-host-pending"
+                        className="mb-3 text-xs text-[var(--status-warn)]"
+                      >
+                        {i18n.t("mobile.workspace.hostIdentityPending")}
+                      </p>
+                    )}
                     {/* 工具四选：受管名单之外置灰标「未启用」（host.enabledTools，Board P8d
                     同源）；安装探测之外置灰标「未安装」（host.installedTools，P1-9）——
                     两名单分列，文案可辨（服务端 400 tool_unavailable 兜底统一覆盖） */}
@@ -1720,6 +1747,7 @@ function readStoredOpenCodeRequest(): string | null {
 
 // 原生回执和 Windows 持久核对沿用相同核对页，只有用户明确提交才创建。
 function OpenCodeCreateFlow({
+  visible,
   reviewing,
   onLockedChange,
   onNativeRecoveryChange,
@@ -1737,6 +1765,7 @@ function OpenCodeCreateFlow({
   outgoingFirstMessage,
   formYellow,
 }: {
+  visible: boolean;
   reviewing: boolean;
   onLockedChange: (locked: boolean) => void;
   onNativeRecoveryChange: (active: boolean) => void;
@@ -1815,6 +1844,10 @@ function OpenCodeCreateFlow({
   const startedAtRef = useRef<number | null>(null);
   // 跳转一次性闩：防 boardSessions 每拍更新期间重复触发 onOpenSession
   const navigatedRef = useRef(false);
+  const [dismissedWhileTracking, setDismissedWhileTracking] = useState(false);
+  useEffect(() => {
+    if (!visible && (submitting || taskId !== null)) setDismissedWhileTracking(true);
+  }, [visible, submitting, taskId]);
   // 图2 done 导航的权威绑定：只有持久 GET（或后端回显）的 SID + 精确 windowIdentity
   // 才允许匹配看板卡；缺一时不得用裸 SID 选兄弟窗（issue 3）。
   const [doneBinding, setDoneBinding] = useState<{
@@ -1951,6 +1984,7 @@ function OpenCodeCreateFlow({
     }
     operationGen.current += 1;
     const gen = operationGen.current;
+    setDismissedWhileTracking(false);
     setSubmitting(true);
     setFormError(null);
     setNotice(null);
@@ -2104,9 +2138,7 @@ function OpenCodeCreateFlow({
           // 修复批 I1：定位信息直达用户，缺省再按码表/兜底（评审建议形态）
           setFormError(
             r.reasonCode
-              ? (r.reason ??
-                  createRejectLabel(r.reasonCode) ??
-                  i18n.t("mobile.create.rejectFallback", { code: r.reasonCode }))
+              ? createFailureLabel(r.reasonCode, r.reason)
               : i18n.t("mobile.create.rejectGeneric")
           );
         }
@@ -2459,7 +2491,7 @@ function OpenCodeCreateFlow({
           await fallbackToPersistentStatus(pendingCtx, gen, () => alive);
         } else {
           setPhase(r.phase);
-          setDetail(r.detail);
+          setDetail(createProgressDetail(r.phase, r.detail));
           setSessionId(r.sessionId);
           // 旧服务端共享创建在纯起窗路径上以 done 且无真实 SID 收口（windowRequested
           // 只是过程标记）。真实 SID 才是成功：无 SID 的 done 按「不可核对」失败处置，
@@ -2550,7 +2582,14 @@ function OpenCodeCreateFlow({
   // 导航（onOpenSession = App.setSelected），不新造路由、不伪造字段。快照未到时
   // 等 Board 的 SSE/轮询把 boardSessions 推新（本组件零额外轮询），至多 WAIT_BOARD_MS
   useEffect(() => {
-    if (phase !== "done" || sessionId === null || navigatedRef.current) return;
+    if (
+      !visible ||
+      dismissedWhileTracking ||
+      phase !== "done" ||
+      sessionId === null ||
+      navigatedRef.current
+    )
+      return;
     let hit: Session | undefined;
     if (boundOpenCodeRequest.current !== null) {
       // 图2：Windows OpenCode 只按持久核对的 SID + 精确 windowIdentity 匹配，
@@ -2573,6 +2612,8 @@ function OpenCodeCreateFlow({
     onOpenSession?.(hit);
     onClose();
   }, [
+    visible,
+    dismissedWhileTracking,
     phase,
     sessionId,
     doneBinding,
@@ -3099,8 +3140,21 @@ function OpenCodeCreateFlow({
               {detail}
             </p>
           )}
-          {sessionId === null ? (
-            <p className="text-sm text-[var(--mut)]">{i18n.t("mobile.create.createdGoBoard")}</p>
+          {sessionId === null || dismissedWhileTracking ? (
+            <>
+              <p className="text-sm text-[var(--mut)]">{i18n.t("mobile.create.createdGoBoard")}</p>
+              <button
+                type="button"
+                data-testid="create-check-board"
+                className="mt-3 text-sm underline"
+                onClick={() => {
+                  onActivityChange?.(false);
+                  onClose();
+                }}
+              >
+                {i18n.t("mobile.create.checkBoard")}
+              </button>
+            </>
           ) : waitHint ? (
             <>
               <p

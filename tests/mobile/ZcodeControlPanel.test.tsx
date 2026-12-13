@@ -275,6 +275,28 @@ function calledUrls(): string[] {
   return fetchMock.mock.calls.map(([input]) => String(input));
 }
 
+const STOP_PATH = `${ZCODE_LOCAL_QUEUE_PATH}/stop`;
+function postedStops() {
+  return fetchMock.mock.calls
+    .filter(([url, init]) => url === STOP_PATH && init?.method === "POST")
+    .map(
+      ([, init]) =>
+        JSON.parse(String(init.body)) as {
+          requestId: string;
+          sessionId: string;
+          expectedExecutionId: string;
+        }
+    );
+}
+function stopResponse(init: RequestInit, confirmed = true) {
+  const { requestId } = JSON.parse(String(init.body));
+  return json({
+    requestId,
+    state: confirmed ? "completed" : "unknown",
+    receipt: receipt("host-stop-id", confirmed ? "confirmed" : "accepted"),
+  });
+}
+
 /** 官方动作 POST（唯一允许的写入口）。 */
 function postedActions(): { actionId: string; action: ControlAction }[] {
   return fetchMock.mock.calls
@@ -1049,18 +1071,21 @@ describe("ZCode 控制面板：无可选审批项时就地说明原因", () => {
 
 describe("ZCode 控制面板：打断只针对唯一的既有前台执行", () => {
   it("interrupt_only_targets_user_selected_primary_execution", async () => {
+    let stopped = false;
     installFetch((url, init) => {
       if (url === ZCODE_CONNECTION_PATH) return json(connection());
       if (url.startsWith(`${ZCODE_SESSION_PATH}?`)) {
         return json(
           sessionView({
-            control: { activeWorks: [{ kind: "primaryTurn", foregroundExecutionId: "E1" }] },
+            control: {
+              activeWorks: stopped ? [] : [{ kind: "primaryTurn", foregroundExecutionId: "E1" }],
+            },
           })
         );
       }
-      if (url === ZCODE_ACTIONS_PATH && init?.method === "POST") {
-        const body = JSON.parse(String(init.body)) as { actionId: string };
-        return json(receipt(body.actionId, "accepted"));
+      if (url === STOP_PATH && init?.method === "POST") {
+        stopped = true;
+        return stopResponse(init);
       }
       throw new Error(`unexpected fetch: ${url}`);
     });
@@ -1078,14 +1103,22 @@ describe("ZCode 控制面板：打断只针对唯一的既有前台执行", () =
 
     fireEvent.click(primary);
 
-    await waitFor(() => expect(postedActions()).toHaveLength(1));
+    await waitFor(() => expect(postedStops()).toHaveLength(1));
     // 打断目标 = 新鲜 control 里唯一 primaryTurn 的执行 id（不是最新执行、不是猜）
-    expect(postedActions()[0].action).toEqual({
-      kind: "stop",
+    expect(postedStops()[0]).toEqual({
+      requestId: expect.any(String),
       sessionId: SID,
-      generation: GEN,
-      expectedForegroundExecutionId: "E1",
+      expectedExecutionId: "E1",
     });
+    expect(postedActions()).toHaveLength(0);
+    await waitFor(() =>
+      expect(screen.getByTestId("zcode-action-status")).toHaveAttribute(
+        "data-action-state",
+        "confirmed"
+      )
+    );
+    await waitFor(() => expect(primary).toHaveAttribute("data-primary-mode", "send"));
+    expect(screen.getByTestId("zcode-action-status")).toHaveTextContent("已停止该回合");
     // 打断绝不夹带 sendText：不发任何 send 动作，也不回退旧发送链
     expect(postedActions().filter(({ action }) => action.kind === "send")).toHaveLength(0);
     expect(legacySendCalls()).toBe(0);
@@ -1110,6 +1143,7 @@ describe("ZCode 控制面板：主按钮在发送与打断之间切换（R5/U3�
     installFetch((url, init) => {
       if (url === ZCODE_CONNECTION_PATH) return json(connection());
       if (url.startsWith(`${ZCODE_SESSION_PATH}?`)) return json(view);
+      if (url === STOP_PATH && init?.method === "POST") return stopResponse(init);
       if (url === ZCODE_ACTIONS_PATH && init?.method === "POST") {
         const body = JSON.parse(String(init.body)) as { actionId: string; action: ControlAction };
         const custom = onPost?.(body);
@@ -1145,14 +1179,20 @@ describe("ZCode 控制面板：主按钮在发送与打断之间切换（R5/U3�
 
     fireEvent.click(primary);
 
-    await waitFor(() => expect(postedActions()).toHaveLength(1));
+    await waitFor(() => expect(postedStops()).toHaveLength(1));
     // 复用原 stop 守卫：expectedForegroundExecutionId = 唯一 primaryTurn 的执行 id
-    expect(postedActions()[0].action).toEqual({
-      kind: "stop",
+    expect(postedStops()[0]).toEqual({
+      requestId: expect.any(String),
       sessionId: SID,
-      generation: GEN,
-      expectedForegroundExecutionId: "E1",
+      expectedExecutionId: "E1",
     });
+    expect(postedActions()).toHaveLength(0);
+    await waitFor(() =>
+      expect(screen.getByTestId("zcode-action-status")).toHaveAttribute(
+        "data-action-state",
+        "confirmed"
+      )
+    );
     expect(postedActions().filter(({ action }) => action.kind === "send")).toHaveLength(0);
   });
 
@@ -1263,8 +1303,8 @@ describe("ZCode 控制面板：主按钮在发送与打断之间切换（R5/U3�
     expect(document.querySelectorAll("[data-primary-action]")).toHaveLength(1);
     expect(primary.dataset.primaryMode).toBe("stop");
     expect(primary.dataset.primaryIcon).toBe("stop");
-    expect(primary.getAttribute("aria-label")).toBe("打断");
-    expect(primary.textContent).toBe("打断");
+    expect(primary.getAttribute("aria-label")).toBe("停止");
+    expect(primary.textContent).toBe("停止");
 
     const draft = screen.getByTestId("zcode-draft") as HTMLTextAreaElement;
     fireEvent.change(draft, { target: { value: "共享主位切回发送" } });
@@ -1278,7 +1318,7 @@ describe("ZCode 控制面板：主按钮在发送与打断之间切换（R5/U3�
     fireEvent.change(draft, { target: { value: "" } });
     await waitFor(() => expect(primary.getAttribute("data-primary-action")).toBe("stop"));
     expect(primary.dataset.primaryIcon).toBe("stop");
-    expect(primary.textContent).toBe("打断");
+    expect(primary.textContent).toBe("停止");
   });
 
   it("运行中但无唯一守卫（多目标）→ 主按钮禁用并带可见原因", async () => {
@@ -1358,9 +1398,8 @@ describe("ZCode 控制面板：主按钮在发送与打断之间切换（R5/U3�
     installFetch((url, init) => {
       if (url === ZCODE_CONNECTION_PATH) return json(connection());
       if (url.startsWith(`${ZCODE_SESSION_PATH}?`)) return json(runningSession());
-      if (url === ZCODE_ACTIONS_PATH && init?.method === "POST") {
-        const body = JSON.parse(String(init.body)) as { actionId: string };
-        return gate.promise.then(() => json(receipt(body.actionId, "accepted")));
+      if (url === STOP_PATH && init?.method === "POST") {
+        return gate.promise.then(() => stopResponse(init, true));
       }
       throw new Error(`unexpected fetch: ${url}`);
     });
@@ -1378,10 +1417,10 @@ describe("ZCode 控制面板：主按钮在发送与打断之间切换（R5/U3�
     fireEvent.click(primary);
     fireEvent.click(primary);
     await act(async () => {});
-    expect(postedActions()).toHaveLength(1);
+    expect(postedStops()).toHaveLength(1);
 
     await act(async () => {
-      gate.resolve(json(receipt(postedActions()[0].actionId, "accepted")));
+      gate.resolve(json(receipt(postedStops()[0].requestId, "accepted")));
       await Promise.resolve();
     });
   });
@@ -1563,9 +1602,8 @@ describe("ZCode 控制面板：主按钮在发送与打断之间切换（R5/U3�
     installFetch((url, init) => {
       if (url === ZCODE_CONNECTION_PATH) return json(connection());
       if (url.startsWith(`${ZCODE_SESSION_PATH}?`)) return json(runningSession());
-      if (url === ZCODE_ACTIONS_PATH && init?.method === "POST") {
-        const body = JSON.parse(String(init.body)) as { actionId: string };
-        return gate.promise.then(() => json(receipt(body.actionId, "unknown", "unknown")));
+      if (url === STOP_PATH && init?.method === "POST") {
+        return gate.promise.then(() => stopResponse(init, false));
       }
       throw new Error(`unexpected fetch: ${url}`);
     });
@@ -1576,14 +1614,14 @@ describe("ZCode 控制面板：主按钮在发送与打断之间切换（R5/U3�
     await waitFor(() => expect(primary.getAttribute("data-primary-action")).toBe("stop"));
 
     fireEvent.click(primary);
-    await waitFor(() => expect(postedActions()).toHaveLength(1));
-    expect(postedActions()[0].action.kind).toBe("stop");
+    await waitFor(() => expect(postedStops()).toHaveLength(1));
+    expect(postedActions()).toHaveLength(0);
 
     // 在途期间用户继续输入（此刻按钮禁用，输入不受影响）
     fireEvent.change(draft, { target: { value: "在途期间写的字" } });
 
     await act(async () => {
-      gate.resolve(json(receipt(postedActions()[0].actionId, "unknown", "unknown")));
+      gate.resolve(json(receipt(postedStops()[0].requestId, "unknown", "unknown")));
       await Promise.resolve();
     });
 
@@ -1591,7 +1629,7 @@ describe("ZCode 控制面板：主按钮在发送与打断之间切换（R5/U3�
     await act(async () => {
       await Promise.resolve();
     });
-    expect(postedActions()).toHaveLength(1);
+    expect(postedStops()).toHaveLength(1);
     expect(postedActions().filter(({ action }) => action.kind === "send")).toHaveLength(0);
     // 不假清草稿：unknown 回执不清用户输入
     expect(draft.value).toBe("在途期间写的字");

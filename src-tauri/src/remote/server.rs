@@ -1830,6 +1830,7 @@ fn api_router(
         // T-live：实时问答 waterfall——待答查询与 `$events/result` 回执。
         // 与上面两条投影（continued 补答）路径互斥，别混用（见 question_events 模块文档）
         .route("/dsh/questions/live", get(api::dsh_live_questions))
+        .route("/dsh/approvals/decide", post(api::dsh_decide_approval))
         .route(
             "/dsh/questions/live/answer",
             post(api::dsh_live_question_answer),
@@ -1962,6 +1963,8 @@ fn api_router(
         )
         // M7 Task 6：注入三端点（PIN 门禁内层 gate 结构性覆盖——新端点不需要各自
         // 鉴权代码；session-send 直发/入队 + send-info 可用性 + queue 视图/插队/撤回）
+        .route("/session-stop/preview", post(api::claude_stop::preview))
+        .route("/session-stop", post(api::claude_stop::stop))
         .route("/session-send", post(api::session_send))
         .route("/session-send/guarded", post(api::session_send))
         .route("/session-send-info", get(api::session_send_info))
@@ -2094,16 +2097,11 @@ fn api_router(
         // （POST）+ 纯屏读重同步（GET，零注入）
         .route("/session-mode/menu", post(api::session_mode_menu))
         .route("/session-mode/menu", get(api::session_mode_menu_read))
-        // 2026-09-20：移动端附件上传（落盘会话工作目录 .tuvis-attachments/<会话>/，
-        // 路径随消息内联标记注入；PIN 门禁内层 gate 结构性覆盖；20MB 显式上限——
-        // handler 内仍以限长读取返回结构化 413，路由层同步设置上限。
+        // 原始 Body 由 handler 按窗口对象或普通附件限长读取，并返回结构化 413。
         .route(
             "/session-attachment",
             post(api::session_attachment)
-                .layer::<_, std::convert::Infallible>(axum::Extension(roots))
-                .layer(axum::extract::DefaultBodyLimit::max(
-                    crate::remote::attachments::MAX_ATTACHMENT_BYTES,
-                )),
+                .layer::<_, std::convert::Infallible>(axum::Extension(roots)),
         )
         // M6R–M9R Task 11：一键 resume 端点（R5，PIN 门禁内层 gate 结构性覆盖，
         // 新端点不需要各自鉴权代码；spawn 缝注入使测试零真开窗）
@@ -14541,6 +14539,56 @@ mod tests {
 
     #[cfg(target_os = "macos")]
     #[tokio::test]
+    async fn claude_plan_terminal_79col_binds_exit_plan_event_to_screen_file() {
+        let tmp = tempfile::tempdir().unwrap();
+        let project = tmp.path().join("project");
+        let plans = tmp.path().join(".claude/plans");
+        std::fs::create_dir_all(&plans).unwrap();
+        std::fs::create_dir(&project).unwrap();
+        let plan = plans.join("example.md");
+        std::fs::write(&plan, "current plan").unwrap();
+        let sid = "claude_plan_79";
+        let (mut state, _) = plan_file_approval_state(sid, &project, tmp.path(), &plan);
+        let st = Arc::get_mut(&mut state).unwrap();
+        st.screen_probe = Arc::new(|_, _| {
+            Some(
+                include_str!("../../../tests/fixtures/claude-plan-macos-79col.txt")
+                    .lines()
+                    .map(str::to_owned)
+                    .collect(),
+            )
+        });
+        let wire = serde_json::json!({"type":"assistant","message":{"role":"assistant","content":[{"type":"tool_use","id":"e1","name":"ExitPlanMode","input":{"plan":"current plan","planFilePath":plan}}]}}).to_string();
+        st.message_source = Box::new(move |_, _, _| {
+            Ok(crate::remote::content::MessagesPage {
+                messages: crate::remote::content::map_claude_lines(std::slice::from_ref(&wire)),
+                older_before: None,
+                dsh_model_summary: None,
+                truncated: false,
+                cwd: None,
+            })
+        });
+        let response = router(state)
+            .oneshot(req(
+                "GET",
+                &format!("/m/api/v1/session-approve-options?session_id={sid}"),
+                Some("mam_device=mm"),
+                None,
+            ))
+            .await
+            .unwrap();
+        let v: serde_json::Value = serde_json::from_str(&body_string(response).await).unwrap();
+        assert_eq!(v["writeSupported"], true, "{v}");
+        assert_eq!(v["options"][1]["id"], "dialog:2");
+        assert_eq!(v["feedbackOption"], "dialog:3");
+        assert_eq!(v["plan"]["content"], "current plan");
+        assert!(v["dialogToken"]
+            .as_str()
+            .is_some_and(|token| !token.is_empty()));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
     async fn regression_plan_get_displays_and_signs_the_same_fresh_file_contents() {
         let temp = tempfile::tempdir().unwrap();
         let project = temp.path().join("project");
@@ -14871,6 +14919,122 @@ mod tests {
             .store
             .with(|conn| crate::database::dao::approval_wait::has(conn, "claude", sid)));
         assert!(fake.recorded().is_empty() && fake.recorded_keys().is_empty());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn claude_stop_requires_same_turn_and_sends_only_one_escape() {
+        use crate::inject::macos_console::{MacTerminalHost, ScreenReadTarget, TargetIdentity};
+        let sid = "stop-cli";
+        let pid = 4821;
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join(".claude/projects/test");
+        std::fs::create_dir_all(&dir).unwrap();
+        let set_turn = |uuid: &str| {
+            std::fs::write(dir.join("stop-cli.jsonl"),serde_json::json!({
+            "sessionId":sid,"type":"user","uuid":uuid,"message":{"role":"user","content":"hello"}
+        }).to_string()+"\n").unwrap()
+        };
+        set_turn("turn-a");
+        let (mut state, _, _) =
+            single_tool_scripted_state(crate::session::AgentType::Claude, sid, pid, vec![vec![]]);
+        let st = Arc::get_mut(&mut state).unwrap();
+        let session = inj_sess(
+            sid,
+            crate::session::AgentType::Claude,
+            pid,
+            crate::session::SessionStatus::Processing,
+        );
+        st.fresh_session_snapshot = Box::new(move |_| {
+            crate::adapter::scan_bus::FreshSnapshot::from(crate::session::SessionsResponse {
+                sessions: vec![session.clone()],
+                total_count: 1,
+                waiting_count: 0,
+            })
+        });
+        let home = tmp.path().to_str().unwrap().to_owned();
+        st.home_source = Box::new(move || Some(home.clone()));
+        let fake = FakeInjector::ok();
+        st.injector = fake.clone();
+        let probe = fake.clone();
+        st.screen_probe = Arc::new(move |_, pid| {
+            let tty = "/dev/ttys099".to_string();
+            assert!(ScreenReadTarget::record_synthetic(
+                pid,
+                ScreenReadTarget {
+                    identity: TargetIdentity {
+                        tty: tty.clone(),
+                        start: "fixture".into(),
+                        foreground: true
+                    },
+                    host: MacTerminalHost::TerminalApp { tty }
+                }
+            ));
+            let raw = if probe.recorded_keys().is_empty() {
+                include_str!("../../../tests/fixtures/e-stage2/claude-post-esc-echo.txt")
+            } else {
+                include_str!("../../../tests/fixtures/claude-idle-macos-named.txt")
+            };
+            Some(
+                raw.lines()
+                    .filter(|l| !l.trim().is_empty())
+                    .rev()
+                    .take(4)
+                    .map(str::to_string)
+                    .collect::<Vec<_>>()
+                    .into_iter()
+                    .rev()
+                    .collect(),
+            )
+        });
+        persist_named_device(&state, "mm", "测试设备");
+        let app = router(state);
+        let post_stop = |preview: bool, token: serde_json::Value, pid: u32| {
+            let app = app.clone();
+            async move {
+                let body = serde_json::json!({"sessionId":sid,"agentType":"claude","pid":pid,"expectedHostId":TEST_HOST_ID,"stopToken":token});
+                let path = if preview {
+                    "/m/api/v1/session-stop/preview"
+                } else {
+                    "/m/api/v1/session-stop"
+                };
+                let r = app
+                    .oneshot(req(
+                        "POST",
+                        path,
+                        Some("mam_device=mm"),
+                        Some(&body.to_string()),
+                    ))
+                    .await
+                    .unwrap();
+                let status = r.status();
+                let text = body_string(r).await;
+                (
+                    status,
+                    serde_json::from_str::<serde_json::Value>(&text).unwrap(),
+                )
+            }
+        };
+        let preview = post_stop(true, serde_json::Value::Null, pid).await.1;
+        let previous = preview["stopToken"].clone();
+        assert!(previous.is_string());
+        std::fs::write(dir.join("stop-cli.jsonl"),serde_json::json!({"sessionId":sid,"type":"user","uuid":"interrupted","message":{"content":"[Request interrupted by user]"}}).to_string()+"\n").unwrap();
+        assert!(post_stop(true, serde_json::Value::Null, pid).await.1["stopToken"].is_null());
+        set_turn("turn-a");
+        let preview = post_stop(true, serde_json::Value::Null, pid).await.1;
+        let token = preview["stopToken"].clone();
+        assert!(token.is_string(), "{preview}");
+        assert_eq!(post_stop(false, serde_json::Value::Null, pid).await.0, 409);
+        assert_eq!(post_stop(false, token.clone(), pid + 1).await.0, 409);
+        set_turn("turn-b");
+        assert_eq!(post_stop(false, token, pid).await.0, 409);
+        assert!(fake.recorded_keys().is_empty());
+        let fresh = post_stop(true, serde_json::Value::Null, pid).await.1["stopToken"].clone();
+        let result = post_stop(false, fresh.clone(), pid).await;
+        assert_eq!(result.1["status"], "stopped", "{result:?}");
+        assert_eq!(post_stop(false, fresh, pid).await.0, 409);
+        assert_eq!(fake.recorded_keys(), vec![(pid, "esc".to_string())]);
+        assert!(fake.recorded().is_empty());
     }
 
     #[cfg(target_os = "macos")]
@@ -17452,6 +17616,203 @@ mod tests {
             fake.recorded_keys().is_empty() && fake.recorded().is_empty(),
             "查询端点不得触发任何注入"
         );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn claude_mark_batch_recheck_closes_only_confirmed_native_call() {
+        use crate::database::dao::question_attempt::{self, AttemptClaim, AttemptState};
+        let sid = "8b78b2fa-6adb-4ef8-a426-9e4c0541c812";
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join(".claude/projects/example");
+        std::fs::create_dir_all(&root).unwrap();
+        let path = root.join(format!("{sid}.jsonl"));
+        let _home = crate::remote::content::with_native_home(tmp.path().to_owned());
+        let call = |id: &str| {
+            serde_json::json!({
+                "sessionId":sid,"type":"assistant","timestamp":"2026-12-13T05:00:00Z",
+                "message":{"role":"assistant","content":[{"type":"tool_use","name":"AskUserQuestion","id":id,
+                "input":serde_json::from_str::<serde_json::Value>(Q_TWO_QUESTIONS_PAYLOAD).unwrap()}]}
+            })
+        };
+        let result = |error: bool| {
+            serde_json::json!({"sessionId":sid,"type":"user",
+                "message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"first","content":"answered","is_error":error}]}
+            })
+        };
+        let first = call("first");
+        let second = call("second");
+        std::fs::write(&path, format!("{first}\n")).unwrap();
+        let fake = FakeInjector::ok();
+        let mut state = question_state(fake.clone());
+        Arc::get_mut(&mut state).unwrap().fresh_session_snapshot = Box::new(move |_| {
+            let session = inj_sess(
+                sid,
+                crate::session::AgentType::Claude,
+                392,
+                crate::session::SessionStatus::Waiting,
+            );
+            crate::adapter::scan_bus::FreshSnapshot::from(crate::session::SessionsResponse {
+                sessions: vec![session],
+                total_count: 1,
+                waiting_count: 1,
+            })
+        });
+        persist_named_device(&state, "mm", "测试设备");
+        mark_question(&state, "claude", sid, Q_TWO_QUESTIONS_PAYLOAD);
+        let app = router(state.clone());
+        let get = || {
+            let app = app.clone();
+            async move {
+                let r = app
+                    .oneshot(req(
+                        "GET",
+                        &format!("/m/api/v1/session-question?session_id={sid}"),
+                        Some("mam_device=mm"),
+                        None,
+                    ))
+                    .await
+                    .unwrap();
+                assert_eq!(r.status(), 200);
+                serde_json::from_str::<serde_json::Value>(&body_string(r).await).unwrap()
+            }
+        };
+        let a = get().await;
+        assert_eq!(a["source"], "mark");
+        let old = a["questionnaireAnchor"].as_str().unwrap();
+        let questions = crate::inject::question::parse_questions(Q_TWO_QUESTIONS_PAYLOAD).unwrap();
+        assert_eq!(
+            old,
+            crate::remote::api::questionnaire_anchor_for_test(
+                &questions,
+                "claude",
+                sid,
+                "claude:tool_use:first"
+            )
+        );
+        state.store.with(|c| {
+            assert!(matches!(
+                question_attempt::claim_attempt(c, sid, old, "attempt-a", 1).unwrap(),
+                AttemptClaim::Claimed
+            ));
+            assert!(question_attempt::settle_attempt(
+                c,
+                sid,
+                old,
+                "attempt-a",
+                AttemptState::Possibly,
+                2
+            )
+            .unwrap());
+        });
+        assert_eq!(get().await["claimability"], "blocked");
+        // 同题面新卷，旧调用只有错误回执时不得放行。
+        std::fs::write(&path, format!("{first}\n{}\n{second}\n", result(true))).unwrap();
+        let blocked = get().await;
+        assert_eq!(blocked["claimability"], "blocked");
+        assert_ne!(blocked["questionnaireAnchor"], old);
+        // 精确成功后只放行第二卷，第一次不得重投。
+        std::fs::write(&path, format!("{first}\n{}\n{second}\n", result(false))).unwrap();
+        let ready = get().await;
+        assert_eq!(ready["claimability"], "claimable", "{ready}");
+        assert_eq!(ready["questionnaireAnchor"], blocked["questionnaireAnchor"]);
+        assert!(ready["submissionPending"].is_null());
+        state.store.with(|c| {
+            assert_eq!(
+                question_attempt::attempt_state(c, sid, old)
+                    .unwrap()
+                    .unwrap()
+                    .1,
+                AttemptState::NativeClosed
+            );
+            assert!(matches!(
+                question_attempt::claim_attempt(c, sid, old, "duplicate", 3).unwrap(),
+                AttemptClaim::Busy { .. }
+            ));
+        });
+        let body=serde_json::json!({"sessionId":sid,"expectedHostId":TEST_HOST_ID,"agentType":"claude",
+            "questionId":old,"questionnaireAnchor":old,"answers":[{"questionIndex":0,"selectedIndex":0},{"questionIndex":1,"selectedIndex":1}]}).to_string();
+        let response = app
+            .clone()
+            .oneshot(req(
+                "POST",
+                "/m/api/v1/session-question/submit-batch",
+                Some("mam_device=mm"),
+                Some(&body),
+            ))
+            .await
+            .unwrap();
+        let stale: serde_json::Value = serde_json::from_str(&body_string(response).await).unwrap();
+        assert_eq!(stale["reasonCode"], "anchor_mismatch", "{stale}");
+        assert_eq!(stale["deliveryStatus"], "definitely_unsent");
+        // 模拟旧版 Hook 随机锚。错误结果、来源不符都不得解除；精确中断后
+        // 新卷可独立提交，但旧结果不标成功，迟到的旧请求也不能重放。
+        let legacy = "legacy-hook-anchor";
+        state.store.with(|c| {
+            assert!(matches!(
+                question_attempt::claim_attempt(c, sid, legacy, "old", 10).unwrap(),
+                AttemptClaim::Claimed
+            ));
+            question_attempt::settle_attempt(c, sid, legacy, "old", AttemptState::Possibly, 11)
+                .unwrap();
+        });
+        let mut interrupted = second.clone();
+        interrupted["uuid"] = "assistant-source".into();
+        let mut replacement = call("third");
+        replacement["timestamp"] = "2026-12-13T08:06:23Z".into();
+        let message="[Tool call interrupted: the session ended before this call's result was recorded, so its outcome is unknown. Check whether it took effect before relying on it or running it again.]";
+        let record = |source: &str| {
+            let end = serde_json::json!({"sessionId":sid,"type":"user","timestamp":"2026-12-13T08:04:42Z",
+                "toolDenialKind":"interrupted","sourceToolAssistantUUID":source,"toolUseResult":message,
+                "message":{"role":"user","content":[{"type":"tool_result","is_error":true,"tool_use_id":"second","content":message}]}});
+            format!(
+                "{first}\n{}\n{interrupted}\n{end}\n{replacement}\n",
+                result(false)
+            )
+        };
+        std::fs::write(&path, record("wrong-source")).unwrap();
+        assert_eq!(get().await["claimability"], "blocked");
+        std::fs::write(&path, record("assistant-source")).unwrap();
+        let renewed = get().await;
+        assert_eq!(renewed["claimability"], "claimable", "{renewed}");
+        let active = renewed["questionnaireAnchor"].as_str().unwrap();
+        state.store.with(|c| {
+            assert_eq!(
+                question_attempt::attempt_state(c, sid, legacy)
+                    .unwrap()
+                    .unwrap()
+                    .1,
+                AttemptState::Superseded
+            );
+            assert!(matches!(
+                question_attempt::claim_attempt(c, sid, legacy, "replay", 20).unwrap(),
+                AttemptClaim::Busy { .. }
+            ));
+            // 旧卷结算时间晚于宿主中断，原生身份精确匹配仍能隔离。
+            let previous = ready["questionnaireAnchor"].as_str().unwrap();
+            assert!(matches!(
+                question_attempt::claim_attempt(c, sid, previous, "delayed", 12).unwrap(),
+                AttemptClaim::Claimed
+            ));
+            question_attempt::settle_attempt(
+                c,
+                sid,
+                previous,
+                "delayed",
+                AttemptState::Possibly,
+                i64::MAX,
+            )
+            .unwrap();
+        });
+        assert_eq!(get().await["claimability"], "claimable");
+        state.store.with(|c| {
+            assert!(matches!(
+                question_attempt::claim_attempt(c, sid, active, "current", 21).unwrap(),
+                AttemptClaim::Claimed
+            ));
+        });
+        assert_eq!(get().await["claimability"], "blocked", "不能解除当前卷");
+        assert!(fake.recorded_keys().is_empty() && fake.recorded().is_empty());
     }
 
     #[tokio::test]
@@ -26992,6 +27353,24 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn attachment_rejects_blank_window_identity_before_body_read() {
+        let proj = attach_tempdir();
+        let state = attach_state(proj.path().to_path_buf(), false);
+        persist_named_device(&state, "mm", "测试设备");
+        let app = router(state);
+        for value in ["", "%20%20"] {
+            let uri = format!("/m/api/v1/session-attachment?session_id=sess_att&name=a.txt&agent_type=opencode&interaction_route=opencode_native&windowIdentity={value}");
+            let response = app
+                .clone()
+                .oneshot(attach_req(&uri, Some("mam_device=mm"), Body::from("x")))
+                .await
+                .unwrap();
+            assert_eq!(response.status(), 400);
+            assert!(!proj.join(".tuvis-attachments").exists());
+        }
+    }
+
+    #[tokio::test]
     async fn attachment_upload_lands_in_project_dir_and_excludes_from_git() {
         let proj = attach_tempdir();
         // 单一 state 实例：设备注册与 router 必须同源（DeviceStore::memory 每个实例独立，
@@ -35919,6 +36298,21 @@ mod tests {
                 .window
             )
         });
+        for (id, tool) in [("req-c05-replay", "  "), ("req-window-replay", "invalid")] {
+            let body = serde_json::json!({"requestId":id,"tool":tool,"expectedHostId":TEST_HOST_ID,"projectPath":"/tmp/c05-replay"}).to_string();
+            let response = app
+                .clone()
+                .oneshot(req(
+                    "POST",
+                    "/m/api/v1/session-create",
+                    Some("mam_device=dev-c05-replay"),
+                    Some(&body),
+                ))
+                .await
+                .unwrap();
+            assert_eq!(response.status(), 400);
+            assert!(body_string(response).await.contains("tool_unavailable"));
+        }
         for (id, tool) in [
             ("req-c05-replay", "opencode"),
             ("req-window-replay", "claude"),

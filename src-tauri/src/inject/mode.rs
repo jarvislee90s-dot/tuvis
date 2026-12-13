@@ -969,6 +969,22 @@ pub(crate) fn screen_has_active_question(tool: &str, lines: &[String]) -> bool {
     }
 }
 
+/// Terminal.app 具名横线，审批菜单和空输入框共用同一边界判据。
+pub(crate) fn claude_named_divider(line: &str) -> bool {
+    let text = line.trim();
+    let border = text.trim_start_matches('─');
+    text.starts_with("────")
+        && border
+            .strip_prefix(' ')
+            .and_then(|rest| rest.strip_suffix(" ─"))
+            .is_some_and(|name| {
+                !name.is_empty()
+                    && name
+                        .chars()
+                        .all(|c| c.is_alphanumeric() || matches!(c, '-' | '_' | '.'))
+            })
+}
+
 /// claude 底栏（自底向上；四档词表 = 实测环序的四条原文）
 fn parse_claude_footer(lines: &[String]) -> Option<MamMode> {
     let footer = &lines[lines.len().saturating_sub(6)..];
@@ -988,7 +1004,12 @@ fn parse_claude_footer(lines: &[String]) -> Option<MamMode> {
     // 不从正文、历史快捷键提示或弹框回推当前档位。
     let line = match &visible[index + 2..] {
         [line] => *line,
-        [separator, line] if divider(visible[index]) && divider(separator) => *line,
+        [separator, line]
+            if (divider(visible[index]) || claude_named_divider(visible[index]))
+                && divider(separator) =>
+        {
+            *line
+        }
         _ => return None,
     };
     let lower = line.to_lowercase();
@@ -1232,6 +1253,30 @@ fn kimi_footer_line(lines: &[String]) -> Option<&String> {
     });
     (has_prompt && has_thinking && footer.contains("  ") && footer.split_whitespace().count() >= 3)
         .then_some(footer)
+}
+
+/// 只投影当前输入区底栏，去掉权限、计划、供应商与工作目录，不从历史输出补值。
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn kimi_settings(lines: &[String]) -> Option<(&str, &str)> {
+    let footer = kimi_footer_line(lines)?.trim();
+    let (prefix, tail) = footer.rsplit_once(" thinking:")?;
+    let thinking = tail.split_whitespace().next()?;
+    if !thinking
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || c == '-')
+    {
+        return None;
+    }
+    let mut model = prefix.trim();
+    for label in ["Ask When Needed ", "Never Ask ", "Always Ask "] {
+        if let Some(rest) = model.strip_prefix(label) {
+            model = rest.trim_start();
+            break;
+        }
+    }
+    model = model.strip_prefix("plan  ").unwrap_or(model).trim_start();
+    let model = model.split(" · ").next()?.trim();
+    (!model.is_empty()).then_some((model, thinking))
 }
 
 /// kimi 底栏 → **模式轴**（分词含独立词 `plan` → Plan，否则 Default 缺席推断）。
@@ -4955,6 +5000,24 @@ mod tests {
                 "{name}"
             );
         }
+    }
+
+    #[test]
+    fn kimi_settings_only_from_current_footer() {
+        let footer = "Muse Ember 1.1 Free · OpenCode Go thinking: high  ~/Documents/test";
+        for prefix in ["", "Never Ask  plan  ", "Ask When Needed  "] {
+            let bar = format!("{prefix}{footer}");
+            assert_eq!(
+                kimi_settings(&lines(&["╰────╯", &bar, "Context: 10%"])),
+                Some(("Muse Ember 1.1 Free", "high"))
+            );
+        }
+        assert_eq!(kimi_settings(&lines(&[footer])), None);
+        assert_eq!(kimi_settings(&lines(&[">", footer, "output"])), None);
+        assert_eq!(
+            kimi_settings(&lines(&[">", "Model thinking:  ~/work"])),
+            None
+        );
     }
 
     #[test]

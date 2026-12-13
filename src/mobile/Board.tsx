@@ -511,9 +511,11 @@ export default function Board({
   const stopEventsRef = useRef<() => void>(() => {});
   const degradedRef = useRef(false);
   const pendingArchivesRef = useRef(new Map<string, PendingArchive>());
+  const boardLifetimeRef = useRef(0);
   const activeArchiveTokensRef = useRef(new Set<symbol>());
   useEffect(
     () => () => {
+      boardLifetimeRef.current += 1;
       responseGenerationRef.current += 1;
       eventGenerationRef.current += 1;
       inFlightRef.current?.abort();
@@ -528,6 +530,15 @@ export default function Board({
   const bannerTimers = useRef(new Map<string, ReturnType<typeof setTimeout>>());
 
   const pairingInvalidatedRef = useRef(false);
+  // 403 判定配对失效，不参与快照版本比较。只接受本次挂载和当前配对的响应。
+  const invalidatePairing = useCallback(
+    (epoch: number) => {
+      if (pairingInvalidatedRef.current || !isPairingEpochCurrent(epoch)) return;
+      pairingInvalidatedRef.current = true;
+      onUnpaired(epoch);
+    },
+    [onUnpaired]
+  );
   const syncInitialEventEpochRef = useRef<() => void>(() => {});
   /** 首个成功快照/首拍：探测信号只发一次（SSE 快照与降级轮询两路共用，防语义分叉） */
   const notifyPairedOnce = useCallback(() => {
@@ -1293,6 +1304,7 @@ export default function Board({
       if (!(
         dataRef.current?.sessions.some((x) => boardSessionKey(x) === resolvedEventKey) ?? false
       )) {
+        const lifetime = boardLifetimeRef.current;
         const requestGeneration = responseGenerationRef.current;
         const dataRevision = dataRevisionRef.current;
         const epochAtRequest = currentPairingEpoch();
@@ -1300,9 +1312,10 @@ export default function Board({
         void (async () => {
           try {
             const s = await fetchSessions<SessionsResponse>();
+            if (lifetime !== boardLifetimeRef.current || !isPairingEpochCurrent(epochAtRequest))
+              return;
+            if (s === null) return invalidatePairing(epochAtRequest);
             if (
-              isPairingEpochCurrent(epochAtRequest) &&
-              s &&
               requestGeneration === responseGenerationRef.current &&
               requestBoot === snapshotBootRef.current &&
               (dataRevision === dataRevisionRef.current ||
@@ -1327,7 +1340,7 @@ export default function Board({
       if (identity) consumedTransitionsRef.current.set(identity, now + 35_000);
       notifyTransition(ev);
     },
-    [acceptHostPayload, commitData, notifyTransition]
+    [acceptHostPayload, commitData, notifyTransition, invalidatePairing]
   );
 
   /** 卡片关闭/归档开关（体验批二，状态点左侧）：CLI=关闭终端（硬杀，进历史归档）；
@@ -1338,6 +1351,7 @@ export default function Board({
     (epochAtRequest: number) => {
       // F05 修复轮 2：后续刷新必须沿用**原归档操作开始**的 epoch；已过期不发起请求
       if (!isPairingEpochCurrent(epochAtRequest)) return;
+      const lifetime = boardLifetimeRef.current;
       const requestGeneration = ++responseGenerationRef.current;
       const dataRevision = dataRevisionRef.current;
       const requestBoot = snapshotBootRef.current;
@@ -1346,17 +1360,14 @@ export default function Board({
         try {
           const snapshot = await fetchSessions<SessionsResponse>();
           if (!isPairingEpochCurrent(epochAtRequest)) return; // 旧配对迟到响应
+          if (lifetime !== boardLifetimeRef.current) return;
+          if (snapshot === null) return invalidatePairing(epochAtRequest);
           if (
             requestGeneration !== responseGenerationRef.current ||
             requestBoot !== snapshotBootRef.current ||
             (dataRevision !== dataRevisionRef.current &&
               !isNewerSnapshot(snapshot, requestBoot, appliedVersionRef.current))
           ) {
-            return;
-          }
-          if (snapshot === null) {
-            pairingInvalidatedRef.current = true;
-            onUnpaired(epochAtRequest);
             return;
           }
           // C04：未知会话补拉的全量快照同样过身份门。
@@ -1374,7 +1385,7 @@ export default function Board({
         }
       })();
     },
-    [acceptHostPayload, commitData, notifyPairedOnce, onUnpaired]
+    [acceptHostPayload, commitData, notifyPairedOnce, invalidatePairing]
   );
 
   const finishArchiveAction = useCallback(
@@ -1502,19 +1513,15 @@ export default function Board({
     try {
       const s = await fetchSessions<SessionsResponse>(controller.signal);
       if (!isPairingEpochCurrent(epochAtRequest)) return; // 旧配对迟到响应
+      if (controller.signal.aborted) return;
+      if (s === null) return invalidatePairing(epochAtRequest);
       if (
-        controller.signal.aborted ||
         requestGeneration !== responseGenerationRef.current ||
         (requestBoot !== snapshotBootRef.current && requestBoot !== null) ||
         (dataRevision !== dataRevisionRef.current &&
           !isNewerSnapshot(s, requestBoot, appliedVersionRef.current))
       )
         return;
-      if (s === null) {
-        pairingInvalidatedRef.current = true;
-        onUnpaired(epochAtRequest); // 设备失效 → 回配对页（**唯一判废通道**：SSE 断流不触发）
-        return;
-      }
       // C04：REST 列表与 SSE 同门——身份未对齐先暂存，不覆盖当前主机视图。
       if (!acceptHostPayload(s)) return;
       notifyPairedOnce();
@@ -1532,7 +1539,7 @@ export default function Board({
       clearTimeout(timeout);
       if (inFlightRef.current === controller) inFlightRef.current = null;
     }
-  }, [acceptHostPayload, commitData, notifyPairedOnce, onUnpaired]);
+  }, [acceptHostPayload, commitData, notifyPairedOnce, invalidatePairing]);
 
   // SSE 主通道（M3 Task 6）+ 30s 低频对账（评审修复 R1）：挂载即连，卸载即断（→ 服务端
   // Receiver 归零 → watcher 停扫，Task 5 守卫闭环）。connectEvents 的回调全部是稳定引用

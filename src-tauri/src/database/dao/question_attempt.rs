@@ -13,7 +13,7 @@
 //! | `native_closed` | **原生成功终态收口**：同会话同原生 `tool_use.id` 的精确成功
 //!   `tool_result` 已在原始转写里配对（见 `settle_attempt_native_closed`） | 否（同锚仍不可再提，新卷/新锚可认领） |
 //!
-//! 只有 **`verified` / `definite_unsent` / `native_closed`** 允许新 attempt 认领；
+//! `superseded` 表示宿主中断后已换卷，旧结果未知，禁止原卷重发。与 `native_closed` 一样只放行新卷。
 //! `inflight` 与 `possibly` 都持久阻断——包括进程重启、其他设备、旧客户端（它们都经
 //! 同一宿主）。**不设 TTL**：时间流逝不是证据。`native_closed` 不是 `verified`：
 //! 它只证明**原生问卷调用已完成**，不代表网页答案送达成功，也不写任何答案副本；
@@ -44,6 +44,8 @@ pub enum AttemptState {
     /// 原生成功终态收口（同会话同原生 tool_use.id 的精确成功 tool_result 已配对）。
     /// **不等于 `verified`**：只证明原生问卷调用完成，不证明网页答案送达。
     NativeClosed,
+    /// 宿主中断后已换卷，旧投递结果仍未知，不可重投。
+    Superseded,
 }
 
 impl AttemptState {
@@ -54,6 +56,7 @@ impl AttemptState {
             AttemptState::Verified => "verified",
             AttemptState::DefiniteUnsent => "definite_unsent",
             AttemptState::NativeClosed => "native_closed",
+            AttemptState::Superseded => "superseded",
         }
     }
 
@@ -64,6 +67,7 @@ impl AttemptState {
             "verified" => Some(AttemptState::Verified),
             "definite_unsent" => Some(AttemptState::DefiniteUnsent),
             "native_closed" => Some(AttemptState::NativeClosed),
+            "superseded" => Some(AttemptState::Superseded),
             // 旧版本写下的 'settled' 无法证明是零写还是已写 → 保守按 possibly。
             "settled" => Some(AttemptState::Possibly),
             _ => None,
@@ -74,6 +78,26 @@ impl AttemptState {
     pub fn blocks_new_attempt(self) -> bool {
         matches!(self, AttemptState::Inflight | AttemptState::Possibly)
     }
+}
+
+/// 已在会话互斥锁内证明整个旧问卷序列均已结束。时间只用于排除边界之后的提交，
+/// 不用于推断具体答案或成功。保留原时间和 owner，同锚永久不可重新认领。
+#[cfg(target_os = "macos")]
+pub(crate) fn retire_interrupted_attempt(
+    conn: &Connection,
+    sid: &str,
+    anchor: &str,
+    owner: &str,
+    legacy_cutoff: Option<i64>,
+) -> Result<bool, String> {
+    conn.execute(
+        "UPDATE question_submit_attempts SET state='superseded'
+        WHERE session_id=?1 AND anchor=?2 AND attempt_id=?3 AND (?4 IS NULL OR (ts>0 AND ts<?4))
+        AND state IN ('possibly','inflight','settled')",
+        params![sid, anchor, owner, legacy_cutoff],
+    )
+    .map(|n| n == 1)
+    .map_err(|e| format!("问卷换代核对失败: {e}"))
 }
 
 /// **原生成功终态收口**：把**旧认领行**（按 `(session, anchor, attempt_id)` 精确
@@ -240,9 +264,10 @@ pub fn attempt_claimability(
     }
     // 2) 本锚终态：verified / native_closed 不得再认领（claim_attempt 也不会覆盖）。
     match attempt_state(conn, session_id, anchor) {
-        Ok(Some((_, AttemptState::Verified))) | Ok(Some((_, AttemptState::NativeClosed))) => {
-            AttemptClaimability::AnchorSettled
-        }
+        Ok(Some((
+            _,
+            AttemptState::Verified | AttemptState::NativeClosed | AttemptState::Superseded,
+        ))) => AttemptClaimability::AnchorSettled,
         Ok(Some((_, AttemptState::DefiniteUnsent))) | Ok(None) => AttemptClaimability::Claimable,
         // 理论上已被 1) 覆盖；仍保守按阻断处理。
         Ok(Some((_, AttemptState::Inflight))) | Ok(Some((_, AttemptState::Possibly))) => {

@@ -102,7 +102,7 @@ async function prioritize(operation: QueueOperationView, running = true) {
   );
   render(<ZcodeControlPanel sessionId={SID} />);
   const item = await screen.findByTestId("zcode-local-item");
-  const button = within(item).getByRole("button", { name: "插队" });
+  const button = within(item).getByRole("button", { name: "立即发送" });
   await waitFor(() => expect(button).toBeEnabled());
   fireEvent.click(button);
   if (running) fireEvent.click(screen.getByTestId("zcode-priority-confirm"));

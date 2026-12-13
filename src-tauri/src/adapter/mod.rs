@@ -6481,18 +6481,26 @@ fn mark_active_unread_cards(
     active: &mut [Session],
     pool: &[crate::database::dao::unread::UnreadSessionRecord],
 ) {
-    let turned_green: HashMap<(String, String), i64> = pool
+    // 与 build_unread_cards 同一实例边界，避免同 SID 互相覆盖通知时间。
+    let turned_green: HashMap<_, _> = pool
         .iter()
         .map(|r| {
             (
-                (r.tool_id.clone(), r.session_id.clone()),
+                (
+                    r.tool_id.as_str(),
+                    r.session_id.as_str(),
+                    r.dsh_instance_id.as_deref().unwrap_or_default(),
+                ),
                 r.turned_green_at_ms,
             )
         })
         .collect();
     for s in active.iter_mut() {
-        let Some(green_at) = turned_green.get(&(s.agent_type.tool_id().to_string(), s.id.clone()))
-        else {
+        let Some(green_at) = turned_green.get(&(
+            s.agent_type.tool_id(),
+            s.id.as_str(),
+            s.dsh_instance_id.as_deref().unwrap_or_default(),
+        )) else {
             continue;
         };
         if is_db_only_completed_workbuddy(s) {
@@ -7665,6 +7673,20 @@ mod unread_card_tests {
         let mut active = vec![card];
         retain_read_completed_cards(&mut active, &|_| Some(read_at));
         assert_eq!(active.len(), 1, "有真实心跳 pid 的卡不按 DB-only 规则剔除");
+    }
+
+    #[test]
+    fn unread_timestamp_is_scoped_to_dsh_instance() {
+        let mut card = active_card(AgentType::Dsh, "shared");
+        card.unread = true;
+        card.dsh_instance_id = Some("A".into());
+        let mut a = record("dsh", "shared");
+        a.dsh_instance_id = Some("A".into());
+        let mut b = record("dsh", "shared");
+        b.dsh_instance_id = Some("B".into());
+        b.turned_green_at_ms = 2000;
+        mark_active_unread_cards(std::slice::from_mut(&mut card), &[a, b]);
+        assert_eq!(card.unread_turned_green_at_ms, Some(1000));
     }
 
     /// P1：WorkBuddy DB-only completed 卡（pid=0）池里有未读行时，必须标 unread；

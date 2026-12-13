@@ -1670,7 +1670,9 @@ describe("DSH 实时待答", () => {
     const submissions = mockQuestions(() => json({ live: true, pending: [question] }));
     render(<SessionDetail session={session} onBack={vi.fn()} />);
     const card = await screen.findByTestId("dsh-question-group");
-    expect(screen.getByTestId("message-area")).toContainElement(card);
+    expect(screen.getByTestId("message-area")).not.toContainElement(card);
+    expect(screen.getByTestId("codex-dock-cards")).toContainElement(card);
+    expect(card).toHaveAttribute("data-tone", "question");
     fireEvent.click(within(card).getByTestId("dsh-question-option-0"));
     fireEvent.click(within(card).getByTestId("dsh-question-submit"));
     await waitFor(() =>
@@ -1900,34 +1902,34 @@ describe("N06 只读模型摘要", () => {
 
   it("last_used_summary_is_labelled_as_previous_use", async () => {
     mountDsh({ modelSummary: { model, reasoningEffort: "low", source: "last_used" } });
-    await screen.findByText(`上次使用 · ${model}`);
-    const summary = screen.getByTestId("dsh-model");
+    await screen.findByText(new RegExp(`上次使用 · ${model}`));
+    const summary = screen.getByTestId("dsh-session-settings");
     expect(summary.textContent).toContain("上次使用");
     expect(summary.textContent).toContain(model);
-    expect(screen.getByTestId("dsh-effort")).toHaveTextContent("上次思考强度 · low");
+    expect(summary).toHaveTextContent("上次思考强度 · low");
     expect(summary.textContent).not.toContain("当前");
   });
 
   it("missing_effort_is_omitted", async () => {
     mountDsh({ modelSummary: { model, source: "last_used" } });
-    const summary = await screen.findByText(`上次使用 · ${model}`);
+    const summary = await screen.findByText(new RegExp(`上次使用 · ${model}`));
     expect(summary.textContent).toBe(`上次使用 · ${model}`);
   });
 
   it("absent_summary_renders_nothing", async () => {
     mountDsh();
     await screen.findByTestId("msg-3");
-    expect(screen.queryByTestId("dsh-model")?.textContent).not.toContain("上次使用");
+    expect(screen.queryByTestId("dsh-session-settings")).toBeNull();
   });
 
   it("summary_does_not_leak_across_instances", async () => {
     mountDsh({ modelSummary: { model, source: "last_used" } });
-    await screen.findByText(`上次使用 · ${model}`);
+    await screen.findByText(new RegExp(`上次使用 · ${model}`));
     cleanup();
 
     mountDsh({ dshInstanceId: "dsh-instance-n06-other" });
     await screen.findByTestId("msg-3");
-    expect(screen.queryByTestId("dsh-model")?.textContent).not.toContain("上次使用");
+    expect(screen.queryByTestId("dsh-session-settings")).toBeNull();
   });
 });
 
@@ -1993,6 +1995,12 @@ describe("DSH 官方会话设置", () => {
   it("shows the verified next settings and sends full access only after acknowledgement", async () => {
     const requests = mock();
     render(<SessionDetail session={session} onBack={vi.fn()} />);
+    const trigger = await screen.findByTestId("dsh-session-settings");
+    await waitFor(() => expect(trigger).toHaveTextContent("工作区内修改"));
+    expect(trigger).toHaveClass("composer-summary");
+    expect(screen.queryByTestId("dsh-permission")).toBeNull();
+    fireEvent.click(trigger);
+    expect(requests).toHaveLength(0);
     const permission = await screen.findByText("权限 · 工作区内修改");
     expect(screen.getByTestId("dsh-model")).toHaveTextContent("模型 · New model");
     expect(screen.getByTestId("dsh-effort")).toHaveTextContent("思考强度 · high");
@@ -2012,9 +2020,26 @@ describe("DSH 官方会话设置", () => {
     });
   });
 
+  it("cancels the draft without writing and returns focus to the summary", async () => {
+    const requests = mock();
+    render(<SessionDetail session={session} onBack={vi.fn()} />);
+    const trigger = await screen.findByTestId("dsh-session-settings");
+    fireEvent.click(trigger);
+    fireEvent.click(screen.getByTestId("dsh-permission"));
+    fireEvent.change(screen.getByTestId("dsh-setting-choice"), {
+      target: { value: "danger-full-access" },
+    });
+    fireEvent.click(within(screen.getByRole("dialog")).getByText("取消"));
+    await waitFor(() => expect(trigger).toHaveFocus());
+    expect(requests).toHaveLength(0);
+    fireEvent.click(trigger);
+    expect(screen.queryByTestId("dsh-setting-choice")).toBeNull();
+  });
+
   it("limits effort to the current model and discloses the default side effect", async () => {
     const requests = mock();
     render(<SessionDetail session={session} onBack={vi.fn()} />);
+    fireEvent.click(await screen.findByTestId("dsh-session-settings"));
     fireEvent.click(await screen.findByText("思考强度 · high"));
     const choice = screen.getByTestId("dsh-setting-choice");
     expect(within(choice).getAllByRole("option")).toHaveLength(3);

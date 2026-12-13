@@ -5612,7 +5612,7 @@ pub async fn queue_force_continue(
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct QueueResumeReq {
     pub session_id: String,
-    /// 提供令牌时仅恢复已核对的暂停。显式「继续发送」不带令牌，解除整线程暂停。
+    /// 仅恢复已核对的暂停。缺少令牌时只允许无暂停的幂等重放。
     #[serde(default)]
     pub pause_token: Option<String>,
 }
@@ -5665,10 +5665,7 @@ pub async fn queue_resume(
         return not_found();
     };
     let store = st.codex_control.router.store();
-    let result = match pause_token.as_deref() {
-        Some(token) => store.clear_queue_pause(&key, Some(token)),
-        None => store.clear_all_queue_pauses(&key),
-    };
+    let result = store.clear_queue_pause(&key, pause_token.as_deref());
     match result {
         Ok(QueuePauseClear::Cleared) => {
             // 审计 ctx 的 kind 仅落 ActionContext 形参（resume 不写动作账本，
@@ -5847,7 +5844,7 @@ async fn stop_current_turn(
     device_name: &str,
     requested_turn_id: Option<String>,
     front: crate::services::codex_desktop_ipc::budget::Deadline,
-    priority_pause: Option<&str>,
+    priority_action: Option<&str>,
 ) -> Result<StopTurnOutcome, Response> {
     // expectedTurnId：调用方给了就用；否则取在册原生屏障绑定的 turnId（安全阀）。
     // 复审 P1-1：两路都取不到 → 409 拒发；DB 读失败 → 500。**不得**降级为 None
@@ -5934,7 +5931,7 @@ async fn stop_current_turn(
     // **写失败 → 不发出打断指令**（保护建立不了就不开工），如实回 5xx。
     // 同一事务保护 Stop 与选中派发，Resume 同时解除两者。
     let pause_token = crate::services::codex_desktop_ipc::types::new_uuid();
-    let (pause_pre_inserted, priority_pause_inserted) = match st
+    let (pause_pre_inserted, priority_hold) = match st
         .codex_control
         .router
         .store()
@@ -5943,7 +5940,7 @@ async fn stop_current_turn(
             "interrupt_pending",
             &pause_token,
             expected_turn_id.as_deref(),
-            priority_pause,
+            priority_action,
         ) {
         Ok(result) => result,
         Err(e) => {
@@ -5959,7 +5956,7 @@ async fn stop_current_turn(
     };
     // 复审 R-T4：暂停状态变化有自己的可靠传播——前置**新落行**即重发布该线程
     // 投影（local_seq 决胜穿透），手机端不依赖 Desktop 状态帧做必然触发器。
-    if pause_pre_inserted || priority_pause_inserted {
+    if pause_pre_inserted || priority_hold.as_ref().is_some_and(|hold| hold.inserted) {
         st.codex_control
             .adapter
             .republish_thread_projection(key)
@@ -5981,8 +5978,8 @@ async fn stop_current_turn(
     let queue_pause_set = match outcome.delivery {
         Delivery::NotSent | Delivery::Rejected => {
             let store = st.codex_control.router.store();
-            if let Some(token) = priority_pause.filter(|_| priority_pause_inserted) {
-                if let Err(e) = store.clear_queue_pause_owned(key, token) {
+            if let Some(hold) = priority_hold.as_ref().filter(|hold| hold.inserted) {
+                if let Err(e) = store.clear_queue_pause_owned(key, &hold.token) {
                     log::error!("codex/queue/prioritize 未停止时解除选中派发暂停失败: {e}");
                 }
             }
@@ -6033,6 +6030,7 @@ async fn stop_current_turn(
             // Task6：仅本次确实插入的行才携带可清 token（fresh UUID 幂等重放 /
             // 他人行在场时 inserted=false → None，无可清、不可误清他人保护）。
             pause_release: pause_pre_inserted.then_some(pause_token),
+            priority_token: priority_hold.map(|hold| hold.token),
         },
         Delivery::UnknownDelivery => StopTurnOutcome::Unknown {
             reason: outcome
@@ -6071,6 +6069,7 @@ enum StopTurnOutcome {
         expected_turn_id: String,
         queue_pause_set: bool,
         pause_release: Option<String>,
+        priority_token: Option<String>,
     },
     /// 帧已交 writer、结果未知（打断可能已生效）——不得诱导重按、不得继续派发。
     Unknown {
@@ -6214,6 +6213,7 @@ pub async fn interrupt_turn(
             // 消费；独立 interrupt 端点公开行为不变——暂停保留到回合终态，自动
             // 解除仍走 settle 路径（auto_release_stop_pauses）。
             pause_release: _,
+            priority_token: _,
         }) => {
             // 触发结算。调度循环确认目标回合终态后解除该回合的停止暂停，再按序接力。
             st.codex_control.notify_settled(&key);
@@ -6725,7 +6725,7 @@ pub async fn queue_prioritize(
     // Task6：本次停止自建前置暂停行的归属（Accepted 且确为本次插入才有值）；
     // 端点在确认目标回合精确终态后持线程锁按归属清除（见 prioritize_queued 之前）。
     let mut stop_pause_release: Option<String> = None;
-    let pause_token = format!("priority:{action_id}");
+    let pause_token;
     let mut stopped_turn = None;
     let stop_generation = hub.adapter.remote_generation();
     // 新鲜门分类（同一前台预算）：决定「直接越队」还是「先停止当前回合」。
@@ -6788,9 +6788,13 @@ pub async fn queue_prioritize(
         // 未解屏障由 `prioritize_queued` 的 `barrier_outstanding` 判定、原生 pending
         // 由上面的 NativePending 臂挡、停止结果未知由 stop_attempt 状态机挡——
         // 这些门一律不动。
-        SendGate::Clear => match store.set_queue_pause(&key, "priority_hold", &pause_token, None) {
-            Ok(true) => hub.adapter.republish_thread_projection(&key).await,
-            Ok(false) => {}
+        SendGate::Clear => match store.priority_hold(&key, &action_id) {
+            Ok(hold) => {
+                pause_token = hold.token;
+                if hold.inserted {
+                    hub.adapter.republish_thread_projection(&key).await;
+                }
+            }
             Err(e) => {
                 log::error!("codex/queue/prioritize 无法保护选中动作的派发: {e}");
                 return prioritize_not_sent_response(&action_id, "store_error", true);
@@ -6868,7 +6872,7 @@ pub async fn queue_prioritize(
                 &device_name,
                 Some(expected_turn_id),
                 front,
-                Some(&pause_token),
+                Some(&action_id),
             )
             .await
             {
@@ -6965,8 +6969,13 @@ pub async fn queue_prioritize(
                     interrupted_turn_id,
                     expected_turn_id,
                     pause_release,
+                    priority_token,
                     ..
                 }) => {
+                    let Some(token) = priority_token else {
+                        return prioritize_not_sent_response(&action_id, "store_error", true);
+                    };
+                    pause_token = token;
                     // Task6：记下本次停止自建暂停行的归属 token，确认目标回合
                     // 精确终态之后在下方持锁交接处清除。
                     stop_pause_release = pause_release;

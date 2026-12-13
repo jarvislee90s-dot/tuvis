@@ -502,15 +502,21 @@ fn is_rollout_path(path: &Path) -> bool {
         .unwrap_or(false)
 }
 
-/// opencode 副本临时目录名（pid + 纳秒唯一；进程退出残留由系统临时目录回收）。
+/// opencode 副本临时目录名（pid + 纳秒 + 进程内序号；进程退出残留由系统临时目录回收）。
 fn oc_copy_dir_name() -> String {
+    oc_copy_dir_name_at(SystemTime::now())
+}
+
+fn oc_copy_dir_name_at(now: SystemTime) -> String {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(0);
     format!(
-        "{OC_COPY_PREFIX}{}-{}",
+        "{OC_COPY_PREFIX}{}-{}-{}",
         std::process::id(),
-        SystemTime::now()
-            .duration_since(SystemTime::UNIX_EPOCH)
+        now.duration_since(SystemTime::UNIX_EPOCH)
             .map(|d| d.as_nanos())
-            .unwrap_or(0)
+            .unwrap_or(0),
+        NEXT.fetch_add(1, Ordering::Relaxed)
     )
 }
 
@@ -975,6 +981,12 @@ fn query_opencode_copy(copy_db: &Path, since: SystemTime, dir: &str) -> Vec<Stri
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn opencode_copy_names_are_unique_within_one_clock_tick() {
+        let now = SystemTime::UNIX_EPOCH;
+        assert_ne!(oc_copy_dir_name_at(now), oc_copy_dir_name_at(now));
+    }
 
     /// since 采样与文件落盘之间留出文件系统时间戳分辨率余量（FAT/NTFS 100ns–2s；
     /// 本机 tempdir 分辨率足够，5ms 实测量级安全）

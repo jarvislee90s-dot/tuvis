@@ -789,7 +789,12 @@ describe("SessionDetail × Codex IPC：R-T4 投影 queuePaused 驱动 send-info 
 
   it("T4-2b manual resume：空队列手动暂停 → 点击恢复入口打 POST /codex/queue/resume → 重拉后面板消失", async () => {
     installFetch();
-    queueResponse = { actions: [], blockedReasonCode: null, queuePaused: true };
+    queueResponse = {
+      actions: [],
+      blockedReasonCode: null,
+      queuePaused: true,
+      queuePauseToken: "pause-1",
+    };
     sendInfoResponse = {
       injectable: true,
       channels: ["headless_codex_queue"],
@@ -1245,7 +1250,7 @@ describe("未知题目的停靠口径（2026-10-28 裁决）", () => {
 // - 多个有效组只展开一张卡，其余收进唯一 codex-other-groups 入口；
 //   已答组不计数；展开列表可切任意组；
 // - 切组／收起／展开全程零提交 POST；隐藏组保持挂载（草稿与在途不丢）；
-// - 停靠区上限 35dvh；字号档位经 SessionDetail 状态到达题卡内容。
+// - 停靠区不截断内容；字号档位经 SessionDetail 状态到达题卡内容。
 // ============================================================
 describe("T04 唯一其他组入口", () => {
   beforeEach(() => installFetch());
@@ -1280,8 +1285,8 @@ describe("T04 唯一其他组入口", () => {
     // 唯一入口 + 另有 6 组
     expect(screen.getAllByTestId("codex-other-groups")).toHaveLength(1);
     expect(screen.getByTestId("codex-other-groups")).toHaveTextContent("6");
-    // 停靠区上限 35dvh（spec §3.6：常态最多 35dvh）
-    expect(screen.getByTestId("card-dock").className).toContain("max-h-[35dvh]");
+    // 卡片完整展开，滚动由外层会话负责
+    expect(screen.getByTestId("card-dock").className).not.toMatch(/max-h-|overflow-y-auto/);
     // 一组整体已答 → 不计数（6 → 5）
     const withAnswered = questions.map((q, i) =>
       i === 6 ? { ...q, state: "answered", actionable: false } : q

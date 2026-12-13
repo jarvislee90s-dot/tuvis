@@ -79,6 +79,7 @@ export interface ComposerPrimaryActionProps {
   onStop: () => void;
   /** 发送在途（仅切换文案/禁用，不改变主位类型）。 */
   sendBusy?: boolean;
+  paused?: boolean;
   /** 终止在途（仅切换文案/禁用，不改变主位类型）。 */
   stopBusy?: boolean;
   /** 数据锚点：保留各来源既有 testid（composer-send/composer-stop/zcode-send）。 */
@@ -101,6 +102,7 @@ export default function ComposerPrimaryAction({
   onSend,
   onStop,
   sendBusy = false,
+  paused = false,
   stopBusy = false,
   testId = "composer-primary",
   sendLabel,
@@ -133,6 +135,7 @@ export default function ComposerPrimaryAction({
     <button
       type="button"
       data-testid={testId}
+      data-paused={!isStop && paused ? "true" : undefined}
       data-primary-action={action.enabled ? action.kind : "disabled"}
       data-primary-mode={action.kind}
       data-primary-icon={action.kind}

@@ -381,7 +381,15 @@ export interface DshMediaReference {
   unavailable?: boolean;
 }
 
-type DshMessageBlock = { kind: "text"; text: string } | { kind: "media"; refId: string };
+type DshMessageBlock =
+  | { kind: "text"; text: string }
+  | { kind: "media"; refId: string }
+  | {
+      kind: "dshApproval";
+      callId?: string;
+      sandboxPermission?: string | null;
+      fullAccess: boolean;
+    };
 
 export interface SessionMessage {
   seq: number;
@@ -1797,13 +1805,26 @@ export async function uploadAttachment(
       xhr.setRequestHeader("x-opencode-expected-binding", context.bindingToken);
     const onAbort = () => xhr.abort(); // 既有取消语义：上传中移除 chip = 中断上传
     signal?.addEventListener("abort", onAbort, { once: true });
-    // 终态收尾：摘掉 abort 监听（removeEventListener 幂等；resolve/reject 对已
-    // 结算 promise 是 no-op，晚到的 onload/onabort 无需额外旗标）
-    const finish = () => signal?.removeEventListener("abort", onAbort);
-    // 上传进度（§C5）：先于 send() 注册——顺序错收不到事件
+    // 只限制无进展时间，慢速上传可以持续续期。字节传完不代表电脑已落盘。
+    let timer: ReturnType<typeof setTimeout>;
+    const finish = () => {
+      clearTimeout(timer);
+      signal?.removeEventListener("abort", onAbort);
+    };
+    const armTimeout = () => {
+      clearTimeout(timer);
+      timer = setTimeout(() => {
+        finish();
+        // abort 可同步触发 onabort，先保留超时原因。电脑可能已落盘，不自动重传。
+        reject(new ApiError(null, i18n.t("mobile.composer.uploadTimeout")));
+        xhr.abort();
+      }, 60_000);
+    };
     xhr.upload.onprogress = (e) => {
+      armTimeout();
       onProgress?.(e.loaded, e.total);
     };
+    xhr.upload.onload = armTimeout;
     xhr.onload = () => {
       finish();
       if (xhr.status === 413) return reject(attachmentTooLargeError());
@@ -1849,7 +1870,13 @@ export async function uploadAttachment(
         )
       );
     };
-    xhr.send(file); // File 直传——XHR 原生跟踪 Blob 的上传字节
+    armTimeout();
+    try {
+      xhr.send(file);
+    } catch (error) {
+      finish();
+      reject(error);
+    }
   });
 }
 
@@ -2823,6 +2850,7 @@ export interface ModeGroupView {
  *  丁T4 增量（**全部可选**，与旧后端前向兼容）：`structure`/`groups` 缺失时前端回落
  *  到「单轴渲染 + 顶层 current」。 */
 export interface SessionModeView {
+  kimiSettings?: { model: string; thinking: string } | null;
   tool: string;
   current: MamMode | null;
   currentLabel: string | null;
@@ -4014,7 +4042,35 @@ export interface DshLiveQuestion {
   questions: DshQuestion[];
 }
 
+export interface DshLiveApproval {
+  sandboxPermission: "workspace-write" | "danger-full-access";
+  eventId: string;
+  callId: string;
+  toolName: string;
+  fullAccess: boolean;
+  receivedAtMs: number;
+}
+
+export async function decideDshApproval(input: {
+  instanceId: string;
+  sessionId: string;
+  generation: number;
+  eventId: string;
+  callId: string;
+  decision: "allowed-once" | "rejected";
+}): Promise<void> {
+  const r = await fetch("/m/api/v1/dsh/approvals/decide", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(input),
+    redirect: "error",
+  });
+  if (!r.ok || (await r.json())?.receiptAccepted !== true)
+    throw new ApiError(r.status, "DSH approval unconfirmed");
+}
+
 export interface DshLiveQuestionSnapshot {
+  approvals?: DshLiveApproval[];
   generation?: number;
   live: boolean;
   pending: DshLiveQuestion[];
@@ -4026,13 +4082,19 @@ export async function fetchDshLiveQuestions(
   signal: AbortSignal
 ): Promise<DshLiveQuestionSnapshot> {
   const q = new URLSearchParams({ instanceId, sessionId });
+  if (document.visibilityState !== "hidden") q.set("includeApprovals", "1");
   const r = await fetch(`/m/api/v1/dsh/questions/live?${q}`, { signal });
   if (!r.ok) throw new ApiError(r.status, `dsh/questions/live ${r.status}`);
   const snapshot: Partial<DshLiveQuestionSnapshot> = await r.json();
   if (typeof snapshot.live !== "boolean" || !Array.isArray(snapshot.pending)) {
     throw new ApiError(null, "Invalid DSH live question snapshot");
   }
-  return { live: snapshot.live, pending: snapshot.pending, generation: snapshot.generation };
+  return {
+    live: snapshot.live,
+    pending: snapshot.pending,
+    generation: snapshot.generation,
+    approvals: Array.isArray(snapshot.approvals) ? snapshot.approvals : [],
+  };
 }
 
 export async function answerDshLiveQuestion(input: {

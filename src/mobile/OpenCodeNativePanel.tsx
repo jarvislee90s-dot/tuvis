@@ -58,8 +58,9 @@ import {
   type ReactNode,
 } from "react";
 import { createPortal } from "react-dom";
-import { ChevronDown, ChevronRight, CircleHelp, Plus } from "lucide-react";
+import { ChevronDown, ChevronRight, CircleHelp, Plus, SlidersHorizontal } from "lucide-react";
 import i18n from "@/i18n";
+import ComposerPrimaryAction from "./ComposerPrimaryAction";
 import { collapsedLabel, isProcessKind, type NativeProcessFold } from "./message-fold";
 import { queuePreview } from "./queuePreview";
 import {
@@ -654,7 +655,7 @@ export default function OpenCodeNativePanel({
   );
   const [sending, setSending] = useState(false);
   /** 本地派发暂停态（权威源 = outbox 快照，由 OpenCodeNativeQueue 上报）。
-   *  2026-11-22 用户口径：暂停不再有独立框，只在发送键上体现（禁用 + 简短文案）。 */
+   *  暂停期间可暂存本地消息。 */
   const [outboxPaused, setOutboxPaused] = useState(false);
   const [stopping, setStopping] = useState(false);
   type StopReceipt =
@@ -1426,6 +1427,11 @@ export default function OpenCodeNativePanel({
   const writeGateOpen = bindingBound && !readFailed && !bindingRefused;
   /** 模式读取只依据独立读取能力，缺省按不可用处理，不能借用模式写能力。 */
   const agentViewApplicable = view?.readCapabilities?.readAgents === true;
+  const modeDialog = useRef<HTMLDialogElement>(null);
+  const [modeOpen, setModeOpen] = useState(false);
+  useEffect(() => {
+    if (!modeDialog.current) setModeOpen(false);
+  }, [agentView, agentViewApplicable]);
   const agentReadAllowedRef = useRef(agentViewApplicable);
   useLayoutEffect(() => {
     agentReadAllowedRef.current = agentViewApplicable;
@@ -1628,6 +1634,7 @@ export default function OpenCodeNativePanel({
     writeGateOpen &&
     sendAllowed &&
     !sending &&
+    !stopping &&
     !uploading &&
     !uploadFailed &&
     !unresolved &&
@@ -1788,7 +1795,7 @@ export default function OpenCodeNativePanel({
    *  可过期的投递闭包，UI 上的动作与载荷逐字一致；插队没有「选择」，只有「点击」。 */
   const handleSend = useCallback(
     async (delivery: DeliveryKind) => {
-      if (!canSend || view === null || sendingRef.current) return;
+      if (!canSend || view === null || sendingRef.current || stoppingRef.current) return;
       sendingRef.current = true;
       const frozenText = draft;
       // 点击即冻结本次提交引用（objectId 优先、path 回退）：发送在途新加的附件不属于本次意图。
@@ -3238,11 +3245,9 @@ export default function OpenCodeNativePanel({
     view.runtimeState === "running" &&
     view.capabilities.stop_session?.allowed === true &&
     writeGateOpen;
-  /** 输入区停止键的**在场**判据（2026-11-22 用户口径：就地替换发送键）：
-   *  - 投递在途（`sending`）恒在场（终止本次投递不需要任何会话级能力）；
-   *  - 否则要求 `stopAvailable`（running + 停止能力 + 写门）。
-   *  两者皆否 → 不渲染停止键（于是「无运行无投递时点击无行为」是结构性保证）。 */
-  const stopInlineVisible = sending || stopAvailable;
+  // 运行中有草稿仍可排队。上传中或失败的附件也占草稿位，避免误触停止。
+  const hasDraft = draft.trim() !== "" || attachments.length > 0;
+  const stopInlineVisible = sending || stopping || (stopAvailable && !hasDraft);
 
   const stopCurrent = async () => {
     if (
@@ -3702,6 +3707,87 @@ export default function OpenCodeNativePanel({
     }
   }
 
+  const currentMode =
+    agentViewApplicable && agentView && agentView.options.length > 0
+      ? (agentView.options.find((option) => option.id === agentView.current)?.name ??
+        agentView.current ??
+        "?")
+      : null;
+  const modelSummary = agentView?.model
+    ? [agentView.model.providerID, agentView.modelName ?? agentView.model.id]
+        .filter(Boolean)
+        .join(" · ")
+    : "";
+  const modeLabel = i18n.t("mobile.openCodeNative.mode.modeCurrent", { agent: currentMode });
+  const modeSummary = [modeLabel, modelSummary].filter(Boolean).join(" · ");
+  const modeReceipts = (
+    <>
+      {agentError && (
+        <span
+          role="status"
+          data-testid="native-mode-error"
+          className="shrink-0 text-[var(--status-danger)]"
+        >
+          {i18n.t("mobile.openCodeNative.mode.modeError")}
+        </span>
+      )}
+      {/* P3-1d 受控未知：已发出但待下一回合确认（result_unproven）或应答无法
+                证实已生效（readback_failed）——中性呈现，不冒充「已切换」/「失败」。 */}
+      {agentPendingProof !== null && (
+        <span
+          role="status"
+          data-testid="native-mode-unconfirmed"
+          data-reason={agentPendingProof}
+          className="shrink-0 text-[var(--mut)]"
+        >
+          {i18n.t(
+            agentPendingProof === "result_unproven"
+              ? "mobile.openCodeNative.mode.switchUnconfirmed"
+              : "mobile.openCodeNative.mode.switchReadbackPending"
+          )}
+        </span>
+      )}
+      {agentReadStale && (
+        <span
+          role="status"
+          data-testid="native-mode-read-stale"
+          className="shrink-0 text-[var(--mut)]"
+        >
+          {i18n.t("mobile.openCodeNative.mode.readStale")}
+          <button type="button" className={SMALL_BUTTON} onClick={retryAgentRead}>
+            {i18n.t("mobile.openCodeNative.retry")}
+          </button>
+        </span>
+      )}
+      {/* 模式切换**在途**：就地一句「切换中，通常几秒内完成」，不写「未确认」、
+                不催核对（2026-11-22 现场：1–2 秒的正常等待被显示成不能处理）。 */}
+      {actionAnchors.some((item) => item.kind === "set_agent" && isInFlightRow(item)) && (
+        <span
+          role="status"
+          data-testid="native-mode-inflight"
+          className="shrink-0 text-[var(--mut)]"
+        >
+          {i18n.t("mobile.openCodeNative.unresolvedActions.inFlight", {
+            kind: i18n.t("mobile.openCodeNative.unresolvedActions.setAgent"),
+          })}
+        </span>
+      )}
+      {agentNotice !== null && (
+        <span
+          role="status"
+          data-testid={
+            agentNotice === i18n.t("mobile.openCodeNative.receipt.actionStorageUnavailable")
+              ? "native-mode-error"
+              : "native-mode-busy"
+          }
+          className="shrink-0 text-[var(--mut)]"
+        >
+          {agentNotice}
+        </span>
+      )}
+    </>
+  );
+
   return (
     <div
       data-testid="opencode-native-panel"
@@ -3949,7 +4035,7 @@ export default function OpenCodeNativePanel({
       )}
 
       {/* 会话级停止**不再单独成按钮**：用户口径是「只有一个键」——运行中由输入区的
-          发送键就地变成停止键（`native-stop-inline`）。这里只保留停止动作的回执，
+          发送键就地变成停止键（`native-stop`）。这里只保留停止动作的回执，
           避免同屏出现两个「停止」控件。 */}
       {stopReceipt !== null && (
         <div className="mb-2 flex flex-wrap items-center gap-2">
@@ -3977,148 +4063,95 @@ export default function OpenCodeNativePanel({
           </div>
         )}
       {agentViewApplicable && agentView !== null && agentView.options.length > 0 && (
-        /* 模式控制收成一行（R3-slim）：当前模式 + 目标下拉 + 切换按钮 + 只读模型名。
-             成功切换后不再挂常驻回执——当前模式本身就是回执；失败就地给原因。
-             模型读不到可靠字段时整段省略（不显示全局默认值或上一回合模型）。
-             窄屏：文字与模型名可截断，按钮 shrink-0 不被挤掉。 */
-        <div
-          data-testid="native-mode"
-          className="mb-2 flex flex-nowrap items-center gap-2 overflow-hidden text-xs"
-        >
-          <span
-            data-testid="native-mode-current"
-            className="min-w-0 shrink truncate text-[var(--mut)]"
+        <div data-testid="native-mode" className="text-xs">
+          <dialog
+            ref={modeDialog}
+            aria-label={i18n.t("mobile.sessionOptions.title")}
+            className="composer-mode-dialog m-auto overflow-hidden p-0 text-[var(--tx)] backdrop:bg-black/40"
+            onClose={() => setModeOpen(false)}
           >
-            {i18n.t("mobile.openCodeNative.mode.modeCurrent", {
-              agent:
-                agentView.options.find((option) => option.id === agentView.current)?.name ??
-                agentView.current ??
-                "?",
-            })}
-          </span>
-          <select
-            data-testid="native-mode-select"
-            aria-label={i18n.t("mobile.openCodeNative.mode.modeTitle")}
-            value={agentChoice}
-            disabled={
-              !owned ||
-              view?.capabilities.set_agent?.allowed !== true ||
-              !writeGateOpen ||
-              agentSwitching ||
-              sending ||
-              stopping
-            }
-            onChange={(event) => setAgentChoice(event.target.value)}
-            className="min-w-0 shrink rounded border border-[var(--bd)] bg-[var(--cd)] px-1 py-0.5"
-          >
-            {agentView.options.map((option) => (
-              <option key={option.id} value={option.id}>
-                {option.name}
-              </option>
-            ))}
-          </select>
-          <button
-            type="button"
-            data-testid="native-mode-switch"
-            className={`${SMALL_BUTTON} shrink-0`}
-            disabled={
-              !owned ||
-              view?.capabilities.set_agent?.allowed !== true ||
-              !writeGateOpen ||
-              agentSwitching ||
-              agentReadStale ||
-              agentView.current === null ||
-              (view !== null &&
-                hasUnresolvedAction(
-                  sessionId,
-                  "set_agent",
-                  sessionId,
-                  view.bindingToken,
-                  windowIdentity
-                )) ||
-              sending ||
-              stopping ||
-              !agentView.options.some((option) => option.id === agentChoice) ||
-              agentChoice === agentView.current
-            }
-            onClick={() => void switchAgent()}
-          >
-            {i18n.t("mobile.openCodeNative.mode.modeSwitch")}
-          </button>
-          {agentView.model !== undefined && agentView.model !== null && (
-            <span
-              data-testid="native-model"
-              data-provider={agentView.model.providerID}
-              data-model={agentView.model.id}
-              title={i18n.t("mobile.openCodeNative.mode.modelReadOnly")}
-              className="min-w-0 shrink truncate text-[var(--mut)]"
-            >
-              {agentView.modelName ?? agentView.model.id}
-            </span>
-          )}
-          {agentError && (
-            <span
-              role="status"
-              data-testid="native-mode-error"
-              className="shrink-0 text-rose-600 dark:text-rose-400"
-            >
-              {i18n.t("mobile.openCodeNative.mode.modeError")}
-            </span>
-          )}
-          {/* P3-1d 受控未知：已发出但待下一回合确认（result_unproven）或应答无法
-                证实已生效（readback_failed）——中性呈现，不冒充「已切换」/「失败」。 */}
-          {agentPendingProof !== null && (
-            <span
-              role="status"
-              data-testid="native-mode-unconfirmed"
-              data-reason={agentPendingProof}
-              className="shrink-0 text-[var(--mut)]"
-            >
-              {i18n.t(
-                agentPendingProof === "result_unproven"
-                  ? "mobile.openCodeNative.mode.switchUnconfirmed"
-                  : "mobile.openCodeNative.mode.switchReadbackPending"
-              )}
-            </span>
-          )}
-          {agentReadStale && (
-            <span
-              role="status"
-              data-testid="native-mode-read-stale"
-              className="shrink-0 text-[var(--mut)]"
-            >
-              {i18n.t("mobile.openCodeNative.mode.readStale")}
-              <button type="button" className={SMALL_BUTTON} onClick={retryAgentRead}>
-                {i18n.t("mobile.openCodeNative.retry")}
-              </button>
-            </span>
-          )}
-          {/* 模式切换**在途**：就地一句「切换中，通常几秒内完成」，不写「未确认」、
-                不催核对（2026-11-22 现场：1–2 秒的正常等待被显示成不能处理）。 */}
-          {actionAnchors.some((item) => item.kind === "set_agent" && isInFlightRow(item)) && (
-            <span
-              role="status"
-              data-testid="native-mode-inflight"
-              className="shrink-0 text-[var(--mut)]"
-            >
-              {i18n.t("mobile.openCodeNative.unresolvedActions.inFlight", {
-                kind: i18n.t("mobile.openCodeNative.unresolvedActions.setAgent"),
-              })}
-            </span>
-          )}
-          {agentNotice !== null && (
-            <span
-              role="status"
-              data-testid={
-                agentNotice === i18n.t("mobile.openCodeNative.receipt.actionStorageUnavailable")
-                  ? "native-mode-error"
-                  : "native-mode-busy"
-              }
-              className="shrink-0 text-[var(--mut)]"
-            >
-              {agentNotice}
-            </span>
-          )}
+            <div className="flex min-h-0 flex-col">
+              <header className="session-options-head">
+                <strong>{i18n.t("mobile.sessionOptions.title")} · OpenCode</strong>
+              </header>
+              <div className="session-options-identity break-all">{sessionId}</div>
+              <div className="session-options-fields">
+                <span className="break-all">{currentMode}</span>
+                <select
+                  data-testid="native-mode-select"
+                  aria-label={i18n.t("mobile.openCodeNative.mode.modeTitle")}
+                  value={agentChoice}
+                  disabled={
+                    !owned ||
+                    view?.capabilities.set_agent?.allowed !== true ||
+                    !writeGateOpen ||
+                    agentSwitching ||
+                    sending ||
+                    stopping
+                  }
+                  onChange={(event) => setAgentChoice(event.target.value)}
+                  className="min-w-0 shrink rounded border border-[var(--bd)] bg-[var(--cd)] px-1 py-0.5"
+                >
+                  {agentView.options.map((option) => (
+                    <option key={option.id} value={option.id}>
+                      {option.name}
+                    </option>
+                  ))}
+                </select>
+                {agentView.model !== undefined && agentView.model !== null && (
+                  <span
+                    data-testid="native-model"
+                    data-provider={agentView.model.providerID}
+                    data-model={agentView.model.id}
+                    title={i18n.t("mobile.openCodeNative.mode.modelReadOnly")}
+                    className="min-w-0 break-all text-[var(--mut)]"
+                  >
+                    {agentView.model.providerID} · {agentView.modelName ?? agentView.model.id} ·{" "}
+                    {i18n.t("mobile.openCodeNative.mode.modelReadOnly")}
+                  </span>
+                )}
+                {modeOpen && modeReceipts}
+              </div>
+              <footer className="session-options-foot">
+                <button
+                  type="button"
+                  className="session-options-quiet"
+                  onClick={() => modeDialog.current?.close()}
+                >
+                  {i18n.t("settings.close")}
+                </button>
+                <button
+                  type="button"
+                  data-testid="native-mode-switch"
+                  className="session-options-primary"
+                  disabled={
+                    !owned ||
+                    view?.capabilities.set_agent?.allowed !== true ||
+                    !writeGateOpen ||
+                    agentSwitching ||
+                    agentReadStale ||
+                    agentView.current === null ||
+                    (view !== null &&
+                      hasUnresolvedAction(
+                        sessionId,
+                        "set_agent",
+                        sessionId,
+                        view.bindingToken,
+                        windowIdentity
+                      )) ||
+                    sending ||
+                    stopping ||
+                    !agentView.options.some((option) => option.id === agentChoice) ||
+                    agentChoice === agentView.current
+                  }
+                  onClick={() => void switchAgent()}
+                >
+                  {i18n.t("mobile.openCodeNative.mode.modeSwitch")}
+                </button>
+              </footer>
+            </div>
+          </dialog>
+          {!modeOpen && modeReceipts}
         </div>
       )}
 
@@ -4198,8 +4231,7 @@ export default function OpenCodeNativePanel({
         </p>
       )}
 
-      {/* 2026-11-22 用户口径：暂停不再有独立说明框/独立入口——它只在发送键上体现
-          （禁用 + 简短文案），由 OpenCodeNativeQueue 的 onPausedChange 上报权威值。
+      {/* 暂停状态由 OpenCodeNativeQueue 的 onPausedChange 上报，在输入区展示。
           队列区块本身只在「需要处理」时出现（待发/未决/读取失败）。 */}
       {view?.readCapabilities?.readOutbox === true && (
         <OpenCodeNativeQueue
@@ -4895,7 +4927,7 @@ export default function OpenCodeNativePanel({
         <p
           data-testid="native-upload-failed-gating"
           role="note"
-          className="mb-1 text-xs text-rose-600 dark:text-rose-400"
+          className="mb-1 text-xs text-[var(--status-danger)]"
         >
           {i18n.t("mobile.openCodeNative.composer.uploadFailedGating")}
         </p>
@@ -4920,37 +4952,54 @@ export default function OpenCodeNativePanel({
           {i18n.t("mobile.openCodeNative.composer.lockedByUnresolved")}
         </p>
       )}
-      {/* 附件说明不再常驻一行（2026-11-22 用户口径）：改为「+」旁小问号按需展开。
-          原生通道确有额外上限（5 MiB / 合计 20 MiB / 最多 10 个），作为同一条提示内
-          的补充句，不另起常驻元素。 */}
-      <div className="flex items-end gap-2">
-        {/* 与旧输入区（Claude Code / Codex 等）**完全一致的附件区**：
-            加号在上、小问号在正下方（`flex-col items-center`），图标规格也一致
-            （`Plus size={20}` / `CircleHelp size={10}`，同一个 muted 圆形 hover 样式）。
-            不并排、不用文字「+」、不另起尺寸。 */}
-        <span className="flex shrink-0 flex-col items-center gap-0.5">
-          <button
-            type="button"
-            data-testid="native-attach"
-            aria-label={i18n.t("mobile.openCodeNative.composer.attach")}
-            aria-expanded={attachHintOpen}
-            disabled={!attachmentEntryAllowed}
-            onClick={() => fileInputRef.current?.click()}
-            className="shrink-0 rounded-full p-1 text-[var(--mut)] hover:bg-[var(--cb)] disabled:opacity-40 dark:hover:bg-[var(--btnp)]"
-          >
-            <Plus size={20} />
-          </button>
-          <button
-            type="button"
-            data-testid="native-attach-help"
-            aria-label={i18n.t("mobile.composer.attachHelpAria")}
-            aria-expanded={attachHintOpen}
-            onClick={() => setAttachHintOpen((open) => !open)}
-            className="shrink-0 rounded-full p-0.5 text-[10px] leading-none text-[var(--mut)] hover:bg-[var(--cb)] dark:hover:bg-[var(--btnp)]"
-          >
-            <CircleHelp size={10} />
-          </button>
-        </span>
+      <button
+        type="button"
+        data-testid="native-attach-help"
+        aria-label={i18n.t("mobile.composer.attachHelpAria")}
+        aria-expanded={attachHintOpen}
+        onClick={() => setAttachHintOpen((open) => !open)}
+        className="shrink-0 rounded-full p-0.5 text-[10px] leading-none text-[var(--mut)] hover:bg-[var(--cb)] dark:hover:bg-[var(--btnp)]"
+      >
+        <CircleHelp size={16} />
+      </button>
+      {attachHintOpen && (
+        <p
+          data-testid="native-attach-hint"
+          className="mt-1 rounded-lg bg-[var(--cbg)] px-2 py-1.5 text-[11px] leading-4 text-[var(--mut)]"
+        >
+          {i18n.t("mobile.openCodeNative.composer.attachHintNative")}
+        </p>
+      )}
+      {outboxPaused && (
+        <p role="status" className="mb-1 text-xs text-[var(--mut)]">
+          {i18n.t("mobile.openCodeNative.composer.pausedShort")}
+        </p>
+      )}
+      <textarea
+        ref={nativeInputRef}
+        data-testid="native-input"
+        value={draft}
+        onChange={(e) => {
+          draftRevision.current += 1;
+          setDraft(e.target.value);
+        }}
+        rows={2}
+        maxLength={10000}
+        placeholder={i18n.t("mobile.openCodeNative.composer.placeholder")}
+        className="composer-text block max-h-40 min-h-9 w-full resize-none rounded-2xl bg-[var(--cb)] px-3 py-1.5 text-sm text-[var(--tx)] outline-none"
+      />
+      <div className="composer-toolrow">
+        <button
+          type="button"
+          data-testid="native-attach"
+          aria-label={i18n.t("mobile.openCodeNative.composer.attach")}
+          aria-expanded={attachHintOpen}
+          disabled={!attachmentEntryAllowed}
+          onClick={() => fileInputRef.current?.click()}
+          className="ui-button composer-attachment-button"
+        >
+          <Plus size={20} />
+        </button>
         <input
           ref={fileInputRef}
           data-testid="native-file-input"
@@ -4964,74 +5013,51 @@ export default function OpenCodeNativePanel({
             if (files.length > 0) addFiles(files);
           }}
         />
-        <textarea
-          ref={nativeInputRef}
-          data-testid="native-input"
-          value={draft}
-          onChange={(e) => {
-            draftRevision.current += 1;
-            setDraft(e.target.value);
-          }}
-          rows={2}
-          maxLength={10000}
-          placeholder={i18n.t("mobile.openCodeNative.composer.placeholder")}
-          className="max-h-40 min-h-9 flex-1 resize-none rounded-2xl bg-[var(--cb)] px-3 py-1.5 text-sm text-[var(--tx)] outline-none"
-        />
-        {/* 2026-11-22 用户口径（只有一个发送键）：
-            - 空闲（未运行、未投递）：发送键；
-            - 运行中或投递在途：**同一位置**就地变停止键（外圈圆 + 内部方块）；
-            - 两者都不在：停止键根本不渲染（结构性无行为，零请求）。
-            插队不再有常驻按钮（改由队列行触发）。 */}
-        {/* 2026-11-23 用户现场修正：运行中**停止键不占用发送键的位置**。
-            之前用 XOR 让停止键替换发送键，导致「运行中想再发一条排队」完全没有入口
-            （文字在框里却按不到发送）。现在两键并存：
-            - 发送键**始终**在场（运行中也允许提交 → 上游 `delivery:"queue"` 排队）；
-            - 停止键只在「运行中或投递在途」时出现在其右侧，无运行无投递时不渲染
-              （结构性零行为）。 */}
-        <button
-          type="button"
-          data-testid="native-send"
-          data-paused={outboxPaused ? "true" : undefined}
-          // 暂停**不**禁用发送键：暂停应只影响「派发」，消息仍能存进本地队列（后端支持）。
-          // 禁用会迫使暂停期间连草稿都留不住，与「暂停 = 先留在兔维斯」的语义相反。
-          disabled={!canSend}
-          title={outboxPaused ? i18n.t("mobile.openCodeNative.composer.pausedShort") : undefined}
-          aria-label={
-            outboxPaused ? i18n.t("mobile.openCodeNative.composer.pausedShort") : undefined
-          }
-          className="rounded-full bg-[var(--btnp)]/20 px-3 py-1.5 text-sm text-[var(--tx)] disabled:opacity-40"
-          onClick={() => void handleSend("queue")}
-        >
-          {outboxPaused
-            ? i18n.t("mobile.openCodeNative.composer.pausedShort")
-            : i18n.t("mobile.openCodeNative.composer.send")}
-        </button>
-        {stopInlineVisible && (
+        {currentMode !== null && (
           <button
             type="button"
-            // 沿用既有 `native-stop` testid，让所有既有停止断言/能力门继续指向这个真实控件。
-            data-testid="native-stop"
-            data-inline="true"
-            aria-label={i18n.t("mobile.openCodeNative.composer.stopInline")}
-            title={i18n.t("mobile.openCodeNative.composer.stopInline")}
-            onClick={() => void handleInlineStop()}
-            className="flex h-9 w-9 shrink-0 items-center justify-center rounded-full bg-[var(--btnp)]/20 text-[var(--tx)]"
+            className="composer-summary"
+            aria-haspopup="dialog"
+            aria-label={i18n.t("mobile.sessionOptions.summaryAria", { summary: modeSummary })}
+            onClick={() => {
+              modeDialog.current?.showModal();
+              setModeOpen(true);
+            }}
           >
-            <span className="flex h-6 w-6 items-center justify-center rounded-full border-2 border-current">
-              <span className="block h-2.5 w-2.5 rounded-[1px] bg-current" />
+            <SlidersHorizontal size={15} aria-hidden="true" />
+            <span>
+              <span data-testid="native-mode-current">{modeLabel}</span>
+              {modelSummary && ` · ${modelSummary}`}
             </span>
+            <ChevronDown size={15} aria-hidden="true" />
           </button>
         )}
+        <ComposerPrimaryAction
+          key={stopInlineVisible ? "stop" : "send"}
+          testId={stopInlineVisible ? "native-stop" : "native-send"}
+          action={
+            stopInlineVisible
+              ? { kind: "stop", enabled: !stopping }
+              : { kind: "send", enabled: canSend }
+          }
+          stopBusy={stopping}
+          paused={outboxPaused}
+          sendLabel={i18n.t(
+            outboxPaused
+              ? "mobile.openCodeNative.composer.holdDraft"
+              : "mobile.openCodeNative.composer.send"
+          )}
+          reasonText={
+            stopInlineVisible
+              ? i18n.t("mobile.openCodeNative.composer.stopInline")
+              : outboxPaused
+                ? i18n.t("mobile.openCodeNative.composer.pausedShort")
+                : null
+          }
+          onSend={() => void handleSend("queue")}
+          onStop={handleInlineStop}
+        />
       </div>
-      {/* 暂停只体现在发送键本身上（禁用 + 简短文案），不建任何独立说明框/恢复按钮。 */}
-      {attachHintOpen && (
-        <p
-          data-testid="native-attach-hint"
-          className="mt-1 rounded-lg bg-[var(--cbg)] px-2 py-1.5 text-[11px] leading-4 text-[var(--mut)]"
-        >
-          {i18n.t("mobile.openCodeNative.composer.attachHintNative")}
-        </p>
-      )}
       {attachmentPreview !== null && (
         <NativeAttachmentPreview
           frozenHostId={frozenHostId}
@@ -5048,7 +5074,7 @@ export default function OpenCodeNativePanel({
 
 const RECEIPT_NEUTRAL = "mb-2 rounded-lg bg-[var(--cb)] px-3 py-2 text-xs text-[var(--tx)]";
 const RECEIPT_ERR =
-  "mb-2 rounded-lg bg-rose-500/10 px-3 py-2 text-xs text-rose-600 dark:text-rose-400";
+  "mb-2 rounded-lg bg-[var(--status-danger)]/10 px-3 py-2 text-xs text-[var(--status-danger)]";
 const SMALL_BUTTON =
   "rounded-full bg-[var(--cb)] px-2 py-0.5 text-xs text-[var(--tx)] disabled:opacity-40";
 
@@ -5337,7 +5363,7 @@ function PendingPermissionRow({
                 data-decision={word}
                 disabled={deciding !== null}
                 onClick={() => onDecide(word)}
-                className={`rounded-lg px-3 py-1.5 text-sm font-medium disabled:opacity-40 ${tone.action}`}
+                className={`approval-choice rounded-lg px-3 py-1.5 text-sm font-medium disabled:opacity-40 ${tone.action}`}
               >
                 {deciding === word
                   ? i18n.t("mobile.openCodeNative.pending.deciding")
@@ -5514,9 +5540,9 @@ function InboxRow({
       data-testid="native-inbox-item"
       data-id={item.id}
       data-delivery={item.delivery}
-      className="rounded-lg bg-[var(--cb)] px-2 py-1 text-xs"
+      className="composer-queue-row rounded-lg bg-[var(--cb)] px-2 py-1 text-xs"
     >
-      <div className="flex flex-nowrap items-center gap-1.5">
+      <div className="flex flex-wrap items-center gap-1.5">
         <span
           data-testid={`inbox-position-${item.id}`}
           className="shrink-0 text-[var(--status-warn)]"

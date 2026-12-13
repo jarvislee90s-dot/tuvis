@@ -48,10 +48,10 @@ export const newAttachmentId = (): string =>
 
 /**
  * 正文引用约定（唯一实现）：就绪附件按类型拼 `<image path>` / `<file path>`，
- * 换行连接；空列表 → 空串。发送侧负责把 markup 拼进正文（`text\nmarkup`）。
+ * 默认换行连接；macOS Claude CLI 使用单行空格分隔。空列表返回空串。
  */
-export const attachmentMarkup = (attachments: PendingAttachment[]): string =>
+export const attachmentMarkup = (attachments: PendingAttachment[], separator = "\n"): string =>
   attachments
     .filter((a) => a.status === "ready" && a.path)
     .map((a) => (a.isImage ? `<image path="${a.path}">` : `<file path="${a.path}">`))
-    .join("\n");
+    .join(separator);

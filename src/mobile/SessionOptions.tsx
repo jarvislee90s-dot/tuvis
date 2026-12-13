@@ -271,6 +271,31 @@ export function projectTerminalModeOptions(
   } = {}
 ): SessionOption[] {
   if (view === null || view.switchKind === "unsupported" || view.structure === "none") return [];
+  const options = projectTerminalGroups(view, context);
+  if (view.tool === "kimi" && view.kimiSettings) {
+    const { model, thinking } = view.kimiSettings;
+    for (const [key, label, current] of [
+      ["kimi.model", i18n.t("mobile.zcodeControl.modelAria"), model],
+      ["kimi.thinking", i18n.t("mobile.zcodeControl.thoughtAria"), thinking],
+    ] as const) {
+      options.push({
+        key,
+        label,
+        current,
+        availability: "readOnly",
+        source: "screen",
+        choices: [],
+        control: "select",
+      });
+    }
+  }
+  return options;
+}
+
+function projectTerminalGroups(
+  view: SessionModeView,
+  context: NonNullable<Parameters<typeof projectTerminalModeOptions>[1]>
+): SessionOption[] {
   const groups = modeGroups(view);
   if (view.writeSupported === false) {
     return groups.map((group) => ({
@@ -305,7 +330,11 @@ export function projectTerminalModeOptions(
     const terminalInputReason = group.tiers.some(
       (tier) => tier.reason === "terminal_input_required"
     )
-      ? i18n.t("mobile.question.terminalInputRequired")
+      ? i18n.t(
+          view.tool === "kimi"
+            ? "mobile.sessionOptions.kimiTerminalOnly"
+            : "mobile.question.terminalInputRequired"
+        )
       : undefined;
     const source = group.currentSource;
     /** 真实写入语义：step = 下一档单步；toggle = 两态翻转；其余按目标档直达。 */
@@ -850,6 +879,7 @@ function summarizeOptions(options: readonly SessionOption[]): SummaryView {
     "mode",
     "permission",
   ];
+  const widenedOption = options.find((option) => isWidenedCurrent(option));
   const ariaParts: string[] = [];
   const textParts: string[] = [];
   const used = new Set<string>();
@@ -858,20 +888,18 @@ function summarizeOptions(options: readonly SessionOption[]): SummaryView {
     if (option.current === null) return;
     used.add(option.key);
     ariaParts.push(`${option.label} ${option.current}`);
+    if (option === widenedOption) return;
     textParts.push(labelCurrent ? `${option.label} ${option.current}` : option.current);
   };
   for (const key of preferredKeys) add(byKey.get(key), false);
   for (const option of options) add(option, true);
-  const widenedOption = options.find((option) => isWidenedCurrent(option));
   const widened =
     widenedOption === undefined || widenedOption.current === null
       ? null
       : `${widenedOption.label}: ${widenedOption.current}`;
-  const ariaSummary = [ariaParts.join(", "), widened === null ? "" : widened]
-    .filter(Boolean)
-    .join(", ");
+  const ariaSummary = ariaParts.join(", ");
   return {
-    text: textParts.join(" · ") || i18n.t("mobile.sessionOptions.summaryFallback"),
+    text: textParts.join(" · ") || (widened ? "" : i18n.t("mobile.sessionOptions.summaryFallback")),
     aria: i18n.t("mobile.sessionOptions.summaryAria", {
       summary: ariaSummary || i18n.t("mobile.sessionOptions.summaryFallback"),
     }),
@@ -1727,15 +1755,18 @@ export default function SessionOptionsSlot({
         aria-label={summary.aria}
         title={summary.aria}
         onClick={(event) => openSheet(null, event.currentTarget)}
-        className="session-options-summary"
+        className="session-options-summary composer-summary"
       >
         <SlidersHorizontal size={14} aria-hidden="true" />
-        <span className="session-options-summary-text">{summary.text}</span>
-        {summary.widened !== null && (
-          <span data-testid="session-options-widened" className="session-options-widened">
-            {summary.widened}
-          </span>
-        )}
+        <span className="session-options-summary-text">
+          {summary.text}
+          {summary.text && summary.widened && " "}
+          {summary.widened !== null && (
+            <span data-testid="session-options-widened" className="session-options-widened">
+              {summary.widened}
+            </span>
+          )}
+        </span>
         <ChevronDown size={12} aria-hidden="true" />
       </button>
       {open && typeof document !== "undefined" ? createPortal(sheet, document.body) : null}

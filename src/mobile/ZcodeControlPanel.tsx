@@ -18,7 +18,7 @@ import {
   type ClipboardEvent as ReactClipboardEvent,
 } from "react";
 import { flushSync } from "react-dom";
-import { Plus } from "lucide-react";
+import { ExternalLink, Plus } from "lucide-react";
 import QuestionDock from "./QuestionDock";
 import i18n from "@/i18n";
 import { currentRemotePreferences, subscribeRemotePreferences } from "./remote-preferences";
@@ -456,7 +456,7 @@ export default function ZcodeControlPanel({
   const heldQueueSequenceRef = useRef(0);
   const [heldQueueChanged, setHeldQueueChanged] = useState(false);
   const heldQueueKeepRef = useRef<HTMLButtonElement | null>(null);
-  const [receipt, setReceipt] = useState<ActionReceipt | null>(null);
+  const [receipt, setReceipt] = useState<(ActionReceipt & { stoppedTarget?: string }) | null>(null);
   /** Apply 逐字段状态由 SessionOptions Sheet 自持，不在输入区另建展示状态。 */
   /** **C08**：共享未决存储的订阅（remount/新入口都能看到同一把锁）。 */
   useSyncExternalStore(
@@ -1121,7 +1121,13 @@ export default function ZcodeControlPanel({
           actionId: options?.actionId,
           deadlineAt: options?.deadlineAt,
         });
-        if (options?.owner === undefined) setReceipt(next);
+        if (options?.owner === undefined) {
+          setReceipt(
+            action.kind === "stop"
+              ? { ...next, stoppedTarget: action.expectedForegroundExecutionId }
+              : next
+          );
+        }
         return next;
       } finally {
         inFlightRef.current = false;
@@ -1130,21 +1136,16 @@ export default function ZcodeControlPanel({
     [submit, session, hostSource, sessionId, operationChannel]
   );
 
-  /** 一次动作一个在途槽：同帧重入直接丢弃，回执只认第一次提交。 */
-  const runOnce = (action: ControlAction) => {
-    if (inFlightRef.current) return;
-    void runAction(action).catch(() => {
-      // 传输层失败：hook 已置冻结原因码；草稿保留，绝不自动重发。
-    });
-  };
-
   // ==== R5/U3：发送／打断共用主按钮 ====
   // 打断目标：只认新鲜 control 里唯一的 primaryTurn（多目标拒绝，禁止随取第一个）；
   // 只发 stop，绝不夹带 sendText。
   const stopTargets = (session?.control?.activeWorks ?? []).filter(
     (work) => work.kind === "primaryTurn" && work.foregroundExecutionId !== null
   );
-  const stopTarget = stopTargets.length === 1 ? stopTargets[0].foregroundExecutionId : null;
+  const stopTarget =
+    stopTargets.length === 1 && stopTargets[0].foregroundExecutionId?.trim()
+      ? stopTargets[0].foregroundExecutionId
+      : null;
   /** 官方新鲜 control 判定「运行中」（不看看板颜色、不猜本地忙态）。 */
   const running = stopTargets.length > 0;
   /**
@@ -1238,6 +1239,9 @@ export default function ZcodeControlPanel({
     session !== null &&
     session.capabilities.interrupt.enabled &&
     stopTarget !== null &&
+    activeWorkCount === 1 &&
+    !(receipt?.state === "confirmed" && receipt.stoppedTarget === stopTarget) &&
+    !queueRecovery?.manualStopRequestId &&
     !attachmentBlocked &&
     !staleGeneration;
   /** 在途（任一动作 POST 未回，**含队列动作**）→ 主按钮禁用：零第二个动作。 */
@@ -1274,7 +1278,7 @@ export default function ZcodeControlPanel({
           : stopIntent
             ? session !== null && !session.capabilities.interrupt.enabled
               ? (session.capabilities.interrupt.reasonCode ?? "unknown")
-              : stopTarget === null
+              : stopTarget === null || activeWorkCount !== 1
                 ? "target_ambiguous"
                 : null
             : session !== null && !session.capabilities.send.enabled
@@ -1955,12 +1959,24 @@ export default function ZcodeControlPanel({
   const handleInterrupt = () => {
     if (primaryAction !== "stop") return;
     if (session === null || stopTarget === null || inFlightRef.current) return;
-    runOnce({
+    const epoch = currentPairingEpoch();
+    void runAction({
       kind: "stop",
       sessionId,
       generation: session.generation,
       expectedForegroundExecutionId: stopTarget,
-    });
+    })
+      .then((result) => {
+        if (!isPairingEpochCurrent(epoch) || sessionRef.current?.sessionId !== sessionId) return;
+        if (result.state === "confirmed" || result.state === "unknown") void refresh();
+      })
+      .catch(() => {
+        // 失败原因由 hook 展示。绝不回退到普通发送或重投停止。
+      })
+      .finally(() => {
+        if (isPairingEpochCurrent(epoch) && sessionRef.current?.sessionId === sessionId)
+          void refreshLocalQueue();
+      });
   };
 
   /**
@@ -3175,30 +3191,22 @@ export default function ZcodeControlPanel({
 
   /** 输入区只显示发送回执；配置 Apply/待核对状态留在唯一 SessionOptions Sheet。 */
   const statusState = receipt?.state ?? null;
+  const statusText =
+    statusState === null
+      ? ""
+      : i18n.t(
+          receipt?.stoppedTarget && statusState === "confirmed"
+            ? "mobile.zcodeControl.stopConfirmed"
+            : (STATUS_KEYS[statusState] ?? "mobile.zcodeControl.statusUnknown")
+        );
 
   /** UI-3：输入区上方共享状态区。官方入口只在真实存在时占位；整批回执/待核对
    *  与既有一致——未知优先，同文本跨来源只呈现一次。 */
   const zcodeStatusEntries: (InputStatusEntry | null)[] = [
-    officialUrl !== null
-      ? {
-          dedupeKey: "zcode:official",
-          tone: "info" as const,
-          content: (
-            <button
-              type="button"
-              data-testid="zcode-open-official"
-              onClick={openOfficial}
-              className="rounded-full border border-[var(--cb)] px-2 py-1 text-xs text-[var(--mut)]"
-            >
-              {i18n.t("mobile.composer.zcodeOpenOfficial")}
-            </button>
-          ),
-        }
-      : null,
     statusState !== null
       ? {
           dedupeKey: `zcode:action:${statusState}`,
-          dedupeText: i18n.t(STATUS_KEYS[statusState] ?? "mobile.zcodeControl.statusUnknown"),
+          dedupeText: statusText,
           tone: statusState === "unknown" ? ("unknown" as const) : ("receipt" as const),
           content: (
             <p
@@ -3206,7 +3214,7 @@ export default function ZcodeControlPanel({
               data-action-state={statusState}
               className="text-xs text-[var(--mut)]"
             >
-              {i18n.t(STATUS_KEYS[statusState] ?? "mobile.zcodeControl.statusUnknown")}
+              {statusText}
             </p>
           ),
         }
@@ -3269,7 +3277,20 @@ export default function ZcodeControlPanel({
           )}
         </div>
       )}
-      <InputStatusArea entries={zcodeStatusEntries} testId="zcode-input-status" />
+      <div className="composer-context">
+        {officialUrl !== null && (
+          <button
+            type="button"
+            data-testid="zcode-open-official"
+            onClick={openOfficial}
+            className="composer-entry"
+          >
+            <ExternalLink size={13} aria-hidden="true" />
+            {i18n.t("mobile.composer.zcodeOpenOfficial")}
+          </button>
+        )}
+        <InputStatusArea entries={zcodeStatusEntries} testId="zcode-input-status" />
+      </div>
       <QuestionDock
         pendingKey={questionSheetKey}
         testId="zcode-question-dock"
@@ -3708,16 +3729,6 @@ export default function ZcodeControlPanel({
           className="mb-2 w-full resize-none rounded-lg border border-[var(--cb)] px-2 py-1 text-xs text-[var(--tx)]"
         />
       )}
-      {/* ==== 单行紧凑工具栏（R4/U2）====
-          「打开官方页面」+ 模型 + 思考强度 三者同一容器、同一行；行为与协议
-          零变化（openOfficial 只开已保存链接，模型/档位仍发同形状 selection）。
-          布局裁决（计划 §1）：
-          - 360px/100% 字号：保持一行（模型 select 可伸缩，长模型名省略显示，
-            但全名保留在 title 与 option 原文里，键盘/读屏仍可取全名）；
-          - 320px/125% 等极窄场景：允许折到第二行（容器可换行 + 模型 select
-            有最小可用宽度），绝不横向溢出、绝不隐藏必要动作；
-          - 「打开官方页面」与档位 select 不收缩（shrink-0）：动作不被裁掉。
-          禁用原因另起一行放在工具栏下方：长句不参与行内排版。 */}
       {attachments.length > 0 && (
         <div className="flex flex-wrap gap-2">
           {attachments.map((a) => (
@@ -3820,6 +3831,28 @@ export default function ZcodeControlPanel({
             {i18n.t("mobile.zcodeControl.recheckOriginal")}
           </button>
         )}
+      {/* 主按钮旁的说明（删除独立打断行后，原因不再消失）：
+          - `zcode-send-reason`：冻结码原因（为什么不发/不打断）；
+          - `zcode-primary-stop-hint`：打断位说明（运行中 → 此按钮将打断当前回合）。 */}
+      {primaryReason !== null && (
+        <p
+          data-testid="zcode-send-reason"
+          data-reason-code={primaryReason}
+          className="mt-1 text-xs text-[var(--mut)]"
+        >
+          {zcodeReasonText(primaryReason)}
+        </p>
+      )}
+      {primaryAction === "stop" && (
+        <p data-testid="zcode-primary-stop-hint" className="mt-1 text-xs text-[var(--mut)]">
+          {i18n.t("mobile.zcodeControl.primaryStopHint")}
+        </p>
+      )}
+      {heldQueueChanged && (
+        <p data-testid="zcode-held-queue-stale" className="mt-2 text-xs text-[var(--mut)]">
+          {i18n.t("mobile.zcodeControl.heldQueueChanged")}
+        </p>
+      )}
       <textarea
         ref={draftInputRef}
         data-testid="zcode-draft"
@@ -3840,11 +3873,11 @@ export default function ZcodeControlPanel({
           if (canAddAttachment) addZcodeFiles(files);
         }}
         placeholder={i18n.t("mobile.zcodeControl.draftPlaceholder")}
-        className="min-h-0 w-full resize-none rounded-lg border border-[var(--cb)] px-3 py-2 text-sm text-[var(--tx)] placeholder:text-[var(--mut)] focus:ring-2 focus:ring-[var(--btnp)] focus:outline-none"
+        className="composer-text min-h-0 w-full resize-none rounded-lg border border-[var(--cb)] px-3 py-2 text-sm text-[var(--tx)] placeholder:text-[var(--mut)] focus:ring-2 focus:ring-[var(--btnp)] focus:outline-none"
       />
       <div
         data-testid="zcode-composer-toolbar"
-        className="composer-toolbar mt-1 flex items-center gap-2"
+        className="composer-toolbar composer-toolrow mt-1 flex items-center gap-2"
       >
         {/* C11：附件入口与 MessageComposer 同规则——偏好开启才渲染；原「?」说明
             已移到首页齿轮的远程设置常显，这里不再挂第二份。 */}
@@ -3980,33 +4013,9 @@ export default function ZcodeControlPanel({
             testId="zcode-send"
             sendLabel={i18n.t("mobile.zcodeControl.send")}
             sendingLabel={i18n.t("mobile.zcodeControl.sending")}
-            stopLabel={i18n.t("mobile.zcodeControl.interrupt")}
-            stoppingLabel={i18n.t("mobile.zcodeControl.interrupt")}
           />
         </span>
       </div>
-      {/* 主按钮旁的说明（删除独立打断行后，原因不再消失）：
-          - `zcode-send-reason`：冻结码原因（为什么不发/不打断）；
-          - `zcode-primary-stop-hint`：打断位说明（运行中 → 此按钮将打断当前回合）。 */}
-      {primaryReason !== null && (
-        <p
-          data-testid="zcode-send-reason"
-          data-reason-code={primaryReason}
-          className="mt-1 text-xs text-[var(--mut)]"
-        >
-          {zcodeReasonText(primaryReason)}
-        </p>
-      )}
-      {primaryAction === "stop" && (
-        <p data-testid="zcode-primary-stop-hint" className="mt-1 text-xs text-[var(--mut)]">
-          {i18n.t("mobile.zcodeControl.primaryStopHint")}
-        </p>
-      )}
-      {heldQueueChanged && (
-        <p data-testid="zcode-held-queue-stale" className="mt-2 text-xs text-[var(--mut)]">
-          {i18n.t("mobile.zcodeControl.heldQueueChanged")}
-        </p>
-      )}
       {heldQueuePrompt && (
         <div
           role="dialog"

@@ -23,7 +23,7 @@ import Board from "./Board";
 import { sessionIdentityKey, windowGeneration } from "./board-logic";
 import PairPage from "./PairPage";
 import RemoteSettings from "./RemoteSettings";
-import SessionDetail, { type SessionDetailPresentation } from "./SessionDetail";
+import SessionDetail, { type SessionDetailPresentation, type WindowHeader } from "./SessionDetail";
 import {
   EMPTY_WORKSPACE_STATE,
   bindWorkspaceSend,
@@ -280,6 +280,20 @@ export default function App() {
   const [workspaceStore, setWorkspaceStore] = useState(createWorkspaceStore);
   const workspaceScope = `${workspaceOrigin}|${hostIdentity ?? "unconfirmed"}`;
   const activeWorkspaceKey = selected === null ? null : workspaceKey(workspaceScope, selected);
+  const [windowHeader, setWindowHeader] = useState<WindowHeader | null>(null);
+  const header = windowHeader?.key === activeWorkspaceKey ? windowHeader : null;
+  const windowScoped = selected?.windowIdentity !== undefined;
+  const headerProject =
+    header?.project ||
+    selected?.projectName ||
+    (windowScoped ? i18n.t("mobile.status.windowLabel", { pid: selected?.pid }) : "");
+  const windowUnknown =
+    header?.unknown ??
+    (windowScoped &&
+      !(
+        (selected as Session & { runtimeStateKnown?: boolean }).runtimeStateKnown ??
+        selected?.lastActivityAt !== ""
+      ));
   const subscribeWorkspace = useCallback(
     (onChange: () => void) => {
       if (activeWorkspaceKey === null) return () => {};
@@ -1034,9 +1048,9 @@ export default function App() {
               )}
               {hasSelection && selected !== null ? (
                 <span className="min-w-0 flex-1 truncate text-sm font-semibold text-[var(--tx)]">
-                  {selected.title
-                    ? `${selected.projectName} · ${selected.title}`
-                    : selected.projectName}
+                  {headerProject}
+                  {windowUnknown ? ` · ${i18n.t("mobile.status.windowUnknown")}` : ""}
+                  {selected.title ? ` · ${selected.title}` : ""}
                 </span>
               ) : (
                 <span className="min-w-0 flex-1" />
@@ -1048,9 +1062,11 @@ export default function App() {
                   className={`${
                     compactBar ? "hidden" : "inline-block"
                   } h-2 w-2 shrink-0 rounded-full ${
-                    selected.status === "waiting"
-                      ? "animate-pulse bg-[var(--status-waiting)]"
-                      : "bg-[var(--status-good)]"
+                    windowUnknown
+                      ? "bg-[var(--mut)]"
+                      : (header?.status ?? selected.status) === "waiting"
+                        ? "animate-pulse bg-[var(--status-waiting)]"
+                        : "bg-[var(--status-good)]"
                   }`}
                 />
               )}
@@ -1304,6 +1320,7 @@ export default function App() {
                   // C07：冻结 App 已确认的稳定 hostId 供原 ID 只读核对。
                   expectedHostId={hostIdentity ?? undefined}
                   presentation={presentation}
+                  onWindowHeaderChange={setWindowHeader}
                   onRequestDetail={requestDetail}
                   onRequestConversation={showConversation}
                   onConversationAttentionChange={setConversationAttention}

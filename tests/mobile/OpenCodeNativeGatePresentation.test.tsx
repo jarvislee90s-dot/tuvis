@@ -254,6 +254,9 @@ describe("视图层写能力带门码：本地化呈现 + 只读能力不受影�
     const input = screen.getByTestId("native-input");
     fireEvent.change(input, { target: { value: "仍可输入" } });
     expect(input).toHaveValue("仍可输入");
+    expect(screen.getByTestId("native-send")).toBeDisabled();
+    expect(screen.queryByTestId("native-stop")).toBeNull();
+    fireEvent.change(input, { target: { value: "" } });
     expect(screen.getByTestId("native-stop")).not.toBeDisabled();
   });
 

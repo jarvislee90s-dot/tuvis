@@ -61,8 +61,8 @@ describe("ZcodeLocalQueuePanel", () => {
     expect(within(rows[0]).getByText("第 1 条")).toBeVisible();
     expect(within(rows[0]).getByText("第一条")).toBeVisible();
     // 共享队列词汇（T11）：插队 / 撤回 / 编辑。
-    expect(within(rows[0]).getByRole("button", { name: "插队" })).toBeEnabled();
-    expect(within(rows[0]).getByRole("button", { name: "编辑" })).toBeEnabled();
+    expect(within(rows[0]).getByRole("button", { name: "立即发送" })).toBeEnabled();
+    expect(within(rows[0]).getByRole("button", { name: "修改" })).toBeEnabled();
     expect(within(rows[0]).getByRole("button", { name: "撤回" })).toBeEnabled();
     expect(within(rows[1]).getByText("第 2 条")).toBeVisible();
   });
@@ -83,9 +83,9 @@ describe("ZcodeLocalQueuePanel", () => {
     expect(panel.getAttribute("data-jump-path")).toBe("unsupported");
     expect(screen.getByTestId("zcode-local-queue-jump-blocked")).toBeVisible();
     const row = screen.getAllByTestId("zcode-local-item")[0];
-    expect(within(row).getByRole("button", { name: "插队" })).toBeDisabled();
+    expect(within(row).getByRole("button", { name: "立即发送" })).toBeDisabled();
     // 撤回/编辑不依赖 jump，仍可用。
-    expect(within(row).getByRole("button", { name: "编辑" })).toBeEnabled();
+    expect(within(row).getByRole("button", { name: "修改" })).toBeEnabled();
     expect(within(row).getByRole("button", { name: "撤回" })).toBeEnabled();
   });
 
@@ -146,8 +146,8 @@ describe("ZcodeLocalQueuePanel", () => {
     );
     expect(screen.getByTestId("zcode-local-item")).toBeVisible();
     expect(screen.getByTestId("zcode-local-item-state").getAttribute("data-state")).toBe("unknown");
-    expect(screen.getByRole("button", { name: "插队" })).toBeDisabled();
-    expect(screen.getByRole("button", { name: "编辑" })).toBeDisabled();
+    expect(screen.getByRole("button", { name: "立即发送" })).toBeDisabled();
+    expect(screen.getByRole("button", { name: "修改" })).toBeDisabled();
     expect(screen.getByRole("button", { name: "撤回" })).toBeDisabled();
   });
 
@@ -213,11 +213,11 @@ describe("ZcodeLocalQueuePanel", () => {
     const blocked = screen.getByTestId("zcode-local-queue-jump-blocked");
     expect(blocked).toHaveTextContent(reason);
     const rows = screen.getAllByTestId("zcode-local-item");
-    const steer = within(rows[0]).getByRole("button", { name: "插队" });
+    const steer = within(rows[0]).getByRole("button", { name: "立即发送" });
     expect(steer).toBeDisabled();
     expect(steer.getAttribute("title")).toBe(reason);
     // 撤回/编辑不受插队能力门影响（它们不终止任何回合）。
-    expect(within(rows[0]).getByRole("button", { name: "编辑" })).toBeEnabled();
+    expect(within(rows[0]).getByRole("button", { name: "修改" })).toBeEnabled();
     expect(within(rows[0]).getByRole("button", { name: "撤回" })).toBeEnabled();
   });
 
@@ -235,12 +235,12 @@ describe("ZcodeLocalQueuePanel", () => {
     );
     expect(screen.getByTestId("zcode-local-queue-review-required")).toBeVisible();
     const row = screen.getAllByTestId("zcode-local-item")[0];
-    const steer = within(row).getByRole("button", { name: "插队" });
+    const steer = within(row).getByRole("button", { name: "立即发送" });
     expect(steer).toBeDisabled();
     expect(steer.getAttribute("title")).toBe(
       i18n.t("mobile.zcodeControl.localQueueReviewRequired")
     );
-    expect(within(row).getByRole("button", { name: "编辑" })).toBeEnabled();
+    expect(within(row).getByRole("button", { name: "修改" })).toBeEnabled();
     expect(within(row).getByRole("button", { name: "撤回" })).toBeEnabled();
   });
 

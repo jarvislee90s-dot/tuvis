@@ -618,12 +618,13 @@ export default function CodexQueuePanel({
   // S5：恢复用户在这份视图中核对的暂停（唯一解除出口）。token 在点击时冻结；
   // 旧后端/老库 NULL 行没有身份时不得退化为清除“当前任意暂停”。成功/失败都重拉。
   const resumeQueue = useCallback(async () => {
-    if (operationBusy) return;
+    const pauseToken = view?.queuePauseToken;
+    if (operationBusy || !pauseToken) return;
     stopQueueObservation();
     setResumeBusy(true);
     setNote(null);
     try {
-      await resumeCodexQueue(sessionId);
+      await resumeCodexQueue(sessionId, pauseToken);
     } catch (e) {
       const message = e instanceof ApiError ? apiErrorReason(e) : String(e);
       setNote(i18n.t("mobile.codex.queue.resumeFailed", { message }));
@@ -633,7 +634,14 @@ export default function CodexQueuePanel({
       // F8：暂停解除 → 同页 composer 的 send-info（queuePaused）已过期，通知重拉
       onQueueStateChanged?.();
     }
-  }, [operationBusy, sessionId, load, onQueueStateChanged, stopQueueObservation]);
+  }, [
+    operationBusy,
+    sessionId,
+    view?.queuePauseToken,
+    load,
+    onQueueStateChanged,
+    stopQueueObservation,
+  ]);
 
   const observeQueue = useCallback(
     (isCurrent: () => boolean) => {
@@ -944,7 +952,7 @@ export default function CodexQueuePanel({
                   <button
                     type="button"
                     data-testid="codex-queue-resume"
-                    disabled={operationBusy}
+                    disabled={operationBusy || !view.queuePauseToken}
                     onClick={() => {
                       void resumeQueue();
                     }}
@@ -1007,7 +1015,7 @@ export default function CodexQueuePanel({
               <li
                 key={a.actionId}
                 data-testid={`codex-queue-row-${a.actionId}`}
-                className="flex flex-nowrap items-center gap-1.5 rounded-lg bg-[var(--btnp)]/5 px-2 py-1 text-xs"
+                className="composer-queue-row flex flex-nowrap items-center gap-1.5 rounded-lg bg-[var(--btnp)]/5 px-2 py-1 text-xs"
               >
                 <span
                   data-testid={`codex-queue-position-${a.actionId}`}

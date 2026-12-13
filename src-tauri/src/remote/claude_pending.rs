@@ -512,26 +512,114 @@ fn find_session_transcript(home: &std::path::Path, sid: &str) -> Option<std::pat
     transcript
 }
 
-/// 生产严格读：同会话主转写里的**已闭合** AskUserQuestion 调用（成功 tool_result
-/// 精确配对）。有界尾读 + 无跟链；截断只丢更早前缀，不影响「调用与其后的结果同窗」
-/// 这一正向证据；解析/身份/读失败一律空集（保守：没有证据就不收口）。
+/// 重开后的分界证据。仅用于隔离旧卷，不参与答案成功验证。
 #[cfg(target_os = "macos")]
-pub(super) fn closed_calls_for_session(sid: &str) -> Vec<ClaudeClosedQuestionCall> {
-    use crate::monitor::jsonl::read_recent_lines_with_budget_under as read_under;
+pub(crate) struct Replacement {
+    pub current: ClaudePendingQuestion,
+    pub interrupted_at: i64,
+    pub interrupted: Vec<(String, Vec<Question>)>,
+}
 
-    if !is_session_uuid(sid) {
-        return Vec::new();
+/// 完整主转写中，旧卷必须全部有配对的成功结果或宿主明确的会话中断。
+/// 当前卷必须在中断之后新建。普通错误、截断、同编号重用都不能解除阻断。
+#[cfg(target_os = "macos")]
+fn replacement_from_lines(
+    lines: &[String],
+    sid: &str,
+    closed: &[ClaudeClosedQuestionCall],
+) -> Option<Replacement> {
+    let current = claude_native_pending_from_lines(lines, sid)?;
+    let mut retired = current.retired.clone();
+    for call in closed {
+        retired.remove(&call.id);
     }
-    let Some(home) = super::native_home() else {
-        return Vec::new();
+    let mut calls = std::collections::HashMap::new();
+    let mut seen = std::collections::HashSet::new();
+    let mut interrupted_at = None;
+    let mut interrupted = Vec::new();
+    let mut new_call_seen = false;
+    for line in lines.iter().filter(|line| !line.trim().is_empty()) {
+        let row: Value = serde_json::from_str(line).ok()?;
+        if row["isSidechain"] == true {
+            continue;
+        }
+        let Some(blocks) = row.pointer("/message/content").and_then(Value::as_array) else {
+            continue;
+        };
+        for block in blocks {
+            if block["type"] == "tool_use" && block["name"] == "AskUserQuestion" {
+                let id = block["id"].as_str()?;
+                if id.trim() != id || new_call_seen {
+                    return None;
+                }
+                if id == current.id {
+                    new_call_seen = true;
+                    if !retired.is_empty() {
+                        return None;
+                    }
+                }
+                if retired.contains(id) {
+                    let source = row["uuid"].as_str()?;
+                    let questions = parse_questions(&block["input"].to_string())?;
+                    calls.insert(id.to_owned(), (source.to_owned(), questions));
+                }
+            }
+            if block["type"] != "tool_result" {
+                continue;
+            }
+            let id = block["tool_use_id"].as_str()?;
+            if !seen.insert(id.to_owned()) && calls.contains_key(id) {
+                return None;
+            }
+            if !retired.contains(id) {
+                continue;
+            }
+            let (source, questions) = calls.remove(id)?;
+            if source.is_empty() || row["type"]!="user" || blocks.len()!=1
+                || row["toolDenialKind"]!="interrupted" || row["sourceToolAssistantUUID"]!=source
+                || block["is_error"]!=true || block["content"]!=row["toolUseResult"]
+                || !block["content"].as_str()?.starts_with("[Tool call interrupted: the session ended before this call's result was recorded,") {
+                return None;
+            }
+            let at = super::iso_to_ms(row["timestamp"].as_str()?)?;
+            if at >= current.timestamp_ms {
+                return None;
+            }
+            interrupted.push((id.to_owned(), questions));
+            interrupted_at = Some(at);
+            retired.remove(id);
+        }
+    }
+    Some(Replacement {
+        current,
+        interrupted_at: interrupted_at?,
+        interrupted,
+    })
+}
+
+#[cfg(target_os = "macos")]
+pub(super) fn closed_calls_for_session(
+    sid: &str,
+) -> (Vec<ClaudeClosedQuestionCall>, Option<Replacement>) {
+    use crate::monitor::jsonl::read_recent_lines_with_budget_under as read_under;
+    let load = || {
+        if !is_session_uuid(sid) {
+            return None;
+        }
+        let home = super::native_home()?;
+        let path = find_session_transcript(&home, sid)?;
+        read_under(&home, &path, 4096, 4 * 1024 * 1024).ok()
     };
-    let Some(path) = find_session_transcript(&home, sid) else {
-        return Vec::new();
+    let Some((lines, truncated)) = load() else {
+        return (Vec::new(), None);
     };
-    let Ok((lines, _)) = read_under(&home, &path, 4096, 4 * 1024 * 1024) else {
-        return Vec::new();
+    let closed = claude_closed_calls_from_lines(&lines, sid);
+    let replacement = if truncated {
+        None
+    } else {
+        replacement_from_lines(&lines, sid, &closed)
     };
-    claude_closed_calls_from_lines(&lines, sid)
+    (closed, replacement)
 }
 
 /// **mark 来源的写前原生绑定**（1B fix6 · 任务 1 扩展，2026-12-11 实机驱动）。

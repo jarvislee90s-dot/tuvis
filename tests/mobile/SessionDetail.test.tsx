@@ -2581,7 +2581,7 @@ describe("SessionDetail：问答卡挂载（批次乙 T8 / 丁T1 放宽）", () 
     expect(screen.queryByText("拒绝")).toBeNull();
   });
 
-  it("C12b: keeps one pending label and pins actions outside the scrolling question body", async () => {
+  it("C12b: keeps one pending label and keeps the full question and actions inside one outer sheet", async () => {
     installFetch();
     routes.questionInfo = questionInfo;
     render(<SessionDetail session={makeSession({ status: "waiting" })} onBack={() => {}} />);
@@ -2589,7 +2589,7 @@ describe("SessionDetail：问答卡挂载（批次乙 T8 / 丁T1 放宽）", () 
     expect(screen.getAllByText("等待回答", { exact: true })).toHaveLength(1);
     fireEvent.click(await screen.findByTestId("question-sheet-toggle"));
     const dock = screen.getByRole("dialog", { name: "待处理问答" });
-    expect(dock).toHaveClass("max-h-[60dvh]", "overflow-hidden");
+    expect(dock).toHaveClass("max-h-[95dvh]", "overflow-y-auto");
     const body = card.querySelector("[data-question-sheet-body]");
     const actions = card.querySelector("[data-question-sheet-actions]");
     expect(body).toContainElement(screen.getByTestId("question-option-0"));

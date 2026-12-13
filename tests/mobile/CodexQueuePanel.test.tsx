@@ -311,7 +311,7 @@ describe("CodexQueuePanel（Task 9）", () => {
     expect(screen.getByTestId("codex-queue-row-a3")).toBeTruthy();
   });
 
-  it("renders_fifo_positions：挂载拉取显示待发与实际 FIFO 位置；无插队按钮", async () => {
+  it("renders_fifo_positions：挂载拉取显示待发与实际 FIFO 位置；显示逐项立即发送按钮", async () => {
     installFetch();
     routes.queue = [
       queueView([action({ actionId: "a1", position: 1 }), action({ actionId: "a2", position: 2 })]),
@@ -323,9 +323,9 @@ describe("CodexQueuePanel（Task 9）", () => {
     // 撤回按钮在 queued 行上
     expect(screen.getByTestId("codex-queue-retract-a1")).toBeTruthy();
     expect(screen.getByTestId("codex-queue-retract-a2")).toBeTruthy();
-    // **不提供插队**：立即发送/插队语义的按钮一律不存在
-    expect(screen.queryByText("立即发送")).toBeNull();
-    expect(screen.getAllByText("插队")).toHaveLength(2);
+    // 每项只有一个立即发送入口
+    expect(screen.queryByText("插队")).toBeNull();
+    expect(screen.getAllByText("立即发送")).toHaveLength(2);
     expect(screen.queryByTestId("codex-queue-jump")).toBeNull();
   });
 
@@ -2195,7 +2195,7 @@ describe("CodexQueuePanel stop pause", () => {
   const paused = queueView([action()], null, [], true, true);
   const automaticPause = { ...paused, stopPauseAutoResumes: true };
 
-  it("显式继续发送全清暂停，定向恢复仅携带指定令牌", async () => {
+  it("继续发送携带当前视图核对的暂停令牌", async () => {
     installFetch();
     routes.queue = [{ ...paused, queuePauseToken: "pause-1" }, queueView([])];
     await renderLoadedPanel(<CodexQueuePanel sessionId="s1" />);
@@ -2205,7 +2205,10 @@ describe("CodexQueuePanel stop pause", () => {
     const bodies = fetchMock.mock.calls
       .filter(([url]) => String(url).endsWith("/codex/queue/resume"))
       .map(([, init]) => JSON.parse(String((init as RequestInit).body)));
-    expect(bodies).toEqual([{ sessionId: "s1" }, { sessionId: "s1", pauseToken: "pause-2" }]);
+    expect(bodies).toEqual([
+      { sessionId: "s1", pauseToken: "pause-1" },
+      { sessionId: "s1", pauseToken: "pause-2" },
+    ]);
   });
 
   it("describes an automatically released stop pause as temporary", async () => {

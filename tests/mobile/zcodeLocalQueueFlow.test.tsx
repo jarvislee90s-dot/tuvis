@@ -217,7 +217,7 @@ it("local_queue_prioritize_and_retract_only_use_local_api", async () => {
   render(<ZcodeControlPanel sessionId={SID} />);
   await waitFor(() => expect(screen.getByTestId("zcode-local-item")).toBeVisible());
   const row = screen.getByTestId("zcode-local-item");
-  fireEvent.click(within(row).getByRole("button", { name: "插队" }));
+  fireEvent.click(within(row).getByRole("button", { name: "立即发送" }));
   expect(screen.getByTestId("zcode-priority-dialog")).toBeVisible();
   fireEvent.click(screen.getByTestId("zcode-priority-confirm"));
   await waitFor(() =>
@@ -250,7 +250,7 @@ it("edit_preflight_cancel_keeps_queue_item_and_creates_no_snapshot", async () =>
   const row = screen.getByTestId("zcode-local-item");
   const draft = screen.getByTestId("zcode-draft") as HTMLTextAreaElement;
   fireEvent.change(draft, { target: { value: "续写内容" } });
-  fireEvent.click(within(row).getByRole("button", { name: "编辑" }));
+  fireEvent.click(within(row).getByRole("button", { name: "修改" }));
   await waitFor(() => expect(screen.getByTestId("zcode-edit-preflight-dialog")).toBeVisible());
   expect(draft).toHaveValue("续写内容");
   expect(calls.filter((call) => call.url === `${ZCODE_LOCAL_QUEUE_PATH}/edit`)).toHaveLength(0);
@@ -302,7 +302,7 @@ it("request_time_conflict_cancel_does_not_delete_recovery_snapshot", async () =>
   render(<ZcodeControlPanel sessionId={SID} />);
   await waitFor(() => expect(screen.getByTestId("zcode-local-item")).toBeVisible());
   fireEvent.click(
-    within(screen.getByTestId("zcode-local-item")).getByRole("button", { name: "编辑" })
+    within(screen.getByTestId("zcode-local-item")).getByRole("button", { name: "修改" })
   );
   await waitFor(() => expect(calls).toContain(`${ZCODE_LOCAL_QUEUE_PATH}/edit`));
   fireEvent.change(screen.getByTestId("zcode-draft"), { target: { value: "等待时续写" } });
@@ -526,7 +526,7 @@ it("replace_during_edit_waits_for_a_stable_draft_and_reasks", async () => {
   await waitFor(() => expect(screen.getByTestId("zcode-local-item")).toBeVisible());
   fireEvent.change(screen.getByTestId("zcode-draft"), { target: { value: "已有草稿" } });
   fireEvent.click(
-    within(screen.getByTestId("zcode-local-item")).getByRole("button", { name: "编辑" })
+    within(screen.getByTestId("zcode-local-item")).getByRole("button", { name: "修改" })
   );
   await waitFor(() => expect(screen.getByTestId("zcode-edit-preflight-dialog")).toBeVisible());
   fireEvent.click(screen.getByTestId("zcode-edit-preflight-replace"));
@@ -599,7 +599,7 @@ it("restart_unconfirmed_requires_review_and_confirm_continues_once", async () =>
   expect(review).toHaveAttribute("data-reason-code", "queue_review_required");
   expect(review.textContent ?? "").toMatch(/核对/);
   const row = screen.getByTestId("zcode-local-item");
-  expect(within(row).getByRole("button", { name: "插队" })).toBeDisabled();
+  expect(within(row).getByRole("button", { name: "立即发送" })).toBeDisabled();
 
   // 确认并继续：只 ack 一次 + resume 一次（用核对后的最新队列版本）。
   fireEvent.click(screen.getByTestId("zcode-recovery-unconfirmed"));
@@ -753,7 +753,7 @@ it("jump_body_names_only_the_selected_item_and_uses_the_local_endpoint", async (
   render(<ZcodeControlPanel sessionId={SID} />);
   await waitFor(() => expect(screen.getAllByTestId("zcode-local-item")).toHaveLength(2));
   const rows = screen.getAllByTestId("zcode-local-item");
-  fireEvent.click(within(rows[1]).getByRole("button", { name: "插队" }));
+  fireEvent.click(within(rows[1]).getByRole("button", { name: "立即发送" }));
   expect(screen.getByTestId("zcode-priority-dialog")).toBeVisible();
   fireEvent.click(screen.getByTestId("zcode-priority-confirm"));
   await waitFor(() =>
@@ -795,7 +795,7 @@ it("jump_with_multiple_running_turns_is_disabled_with_zero_post", async () => {
     i18n.t("mobile.zcodeControl.localQueueJumpTargetAmbiguous")
   );
   const steer = within(screen.getByTestId("zcode-local-item")).getByRole("button", {
-    name: "插队",
+    name: "立即发送",
   });
   expect(steer).toBeDisabled();
   fireEvent.click(steer);
@@ -820,7 +820,7 @@ it("jump_is_disabled_when_host_interrupt_capability_is_not_confirmed", async () 
     i18n.t("mobile.zcodeControl.localQueueJumpInterruptUnavailable")
   );
   const steer = within(screen.getByTestId("zcode-local-item")).getByRole("button", {
-    name: "插队",
+    name: "立即发送",
   });
   expect(steer).toBeDisabled();
   fireEvent.click(steer);
@@ -846,7 +846,7 @@ it("idle_jump_is_disabled_when_host_send_capability_is_not_confirmed", async () 
     i18n.t("mobile.zcodeControl.localQueueJumpSendUnavailable")
   );
   const steer = within(screen.getByTestId("zcode-local-item")).getByRole("button", {
-    name: "插队",
+    name: "立即发送",
   });
   expect(steer).toBeDisabled();
   fireEvent.click(steer);
@@ -873,7 +873,7 @@ it("jump_is_disabled_when_running_but_host_send_capability_is_not_confirmed", as
     i18n.t("mobile.zcodeControl.localQueueJumpSendUnavailable")
   );
   const steer = within(screen.getByTestId("zcode-local-item")).getByRole("button", {
-    name: "插队",
+    name: "立即发送",
   });
   expect(steer).toBeDisabled();
   fireEvent.click(steer);
@@ -897,7 +897,7 @@ it("jump_is_disabled_when_control_is_not_loaded", async () => {
     i18n.t("mobile.zcodeControl.localQueueJumpControlUnavailable")
   );
   const steer = within(screen.getByTestId("zcode-local-item")).getByRole("button", {
-    name: "插队",
+    name: "立即发送",
   });
   expect(steer).toBeDisabled();
   fireEvent.click(steer);
@@ -937,7 +937,7 @@ it("jump_is_disabled_while_a_pending_question_or_approval_exists", async () => {
     i18n.t("mobile.zcodeControl.localQueueJumpPending")
   );
   const steer = within(screen.getByTestId("zcode-local-item")).getByRole("button", {
-    name: "插队",
+    name: "立即发送",
   });
   expect(steer).toBeDisabled();
   fireEvent.click(steer);
@@ -974,7 +974,7 @@ it("late_prioritize_receipt_stays_with_the_clicked_item_and_never_repeats", asyn
   render(<ZcodeControlPanel sessionId={SID} />);
   await waitFor(() => expect(screen.getAllByTestId("zcode-local-item")).toHaveLength(2));
   const rows = screen.getAllByTestId("zcode-local-item");
-  fireEvent.click(within(rows[1]).getByRole("button", { name: "插队" }));
+  fireEvent.click(within(rows[1]).getByRole("button", { name: "立即发送" }));
   fireEvent.click(screen.getByTestId("zcode-priority-confirm"));
   await waitFor(() =>
     expect(
@@ -982,7 +982,7 @@ it("late_prioritize_receipt_stays_with_the_clicked_item_and_never_repeats", asyn
     ).toHaveLength(1)
   );
   // 在途单写槽：另一条的插队入口禁用，点击不得产生第二个 POST。
-  const otherSteer = within(rows[0]).getByRole("button", { name: "插队" });
+  const otherSteer = within(rows[0]).getByRole("button", { name: "立即发送" });
   expect(otherSteer).toBeDisabled();
   fireEvent.click(otherSteer);
   await act(async () => {});
@@ -1039,7 +1039,7 @@ function installSwitchableSessionQueueServer(sessionNow: () => SessionView) {
 async function openPriorityDialog(): Promise<HTMLElement> {
   await waitFor(() => expect(screen.getByTestId("zcode-local-item")).toBeVisible());
   fireEvent.click(
-    within(screen.getByTestId("zcode-local-item")).getByRole("button", { name: "插队" })
+    within(screen.getByTestId("zcode-local-item")).getByRole("button", { name: "立即发送" })
   );
   return screen.getByTestId("zcode-priority-dialog");
 }
@@ -1211,7 +1211,7 @@ it("local_and_host_queues_render_and_act_separately", async () => {
   expect(within(hostPanel).getByText("宿主队列")).toBeVisible();
   expect(within(hostPanel).queryByText("本地待发")).toBeNull();
   // 本地插队只走本地端点，不借官方 /actions；宿主队列的撤回入口不出现第二条同项操作。
-  fireEvent.click(within(localPanel).getByRole("button", { name: "插队" }));
+  fireEvent.click(within(localPanel).getByRole("button", { name: "立即发送" }));
   fireEvent.click(screen.getByTestId("zcode-priority-confirm"));
   await waitFor(() =>
     expect(

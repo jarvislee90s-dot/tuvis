@@ -5,8 +5,8 @@
 //! 随之失配（T2 账本按 key 存取，T4 resolver 按 key 查询）。
 //!
 //! shipped 表是**精确匹配**的静态知识：只认已知 build `3.16.2.8769`，以及
-//! 两个仅开放模式候选的 build `3.17.2.9661` / `4.1.2.11125`（均限 macos / windows，
-//! protocol 3）。`schema_fingerprint` 与 `probe_epoch` 不参与命中——它们只决定 key
+//! 仅开放模式候选的 build `3.17.2.9661` / `4.1.2.11125`（均限 macos / windows，
+//! protocol 3），以及仅 macOS 的 4.2.0.11320（protocol 3）。`schema_fingerprint` 与 `probe_epoch` 不参与命中——它们只决定 key
 //! 身份（账本失效），不改变 shipped 知识本身；未知 build 不走本表（由 T4 保守关闭，
 //! 继续 `needs_evidence`）。
 //!
@@ -171,9 +171,11 @@ fn is_known_build(key: &CapabilityKey) -> bool {
 /// 生效；白名单外 build（含同前缀的更高版本）不命中，继续 `needs_evidence`。
 /// 不进入队列命令表。
 fn is_mode_interface_build(key: &CapabilityKey) -> bool {
-    (key.platform == "macos" || key.platform == "windows")
-        && MODE_INTERFACE_BUILDS.contains(&key.app_build.as_str())
-        && key.protocol_version == KNOWN_PROTOCOL_VERSION
+    // 4.2.0.11320 仅核对过 macOS 发行包。接口候选仍需实时形状与首次动作回读。
+    key.protocol_version == KNOWN_PROTOCOL_VERSION
+        && ((matches!(key.platform.as_str(), "macos" | "windows")
+            && MODE_INTERFACE_BUILDS.contains(&key.app_build.as_str()))
+            || (key.platform == "macos" && key.app_build == "4.2.0.11320"))
 }
 
 /// 已知 build 是否宣告了给定官方队列命令（R0 §3 命令表）。

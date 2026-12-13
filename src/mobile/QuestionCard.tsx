@@ -60,6 +60,7 @@
 //   （没有任何题目文本可显示，不是逻辑错，是数据未就绪）；
 // - 卡片会在下一次**状态跃迁**驱动的重拉时出现（同属上一条「非跃迁变化不自动重拉」
 //   的限制族）。**不为它加占位卡或轮询**（超 T1 范围；重拉触发机制归丁T2 收口面）。
+import QuestionOptions from "./QuestionOptions";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import i18n from "@/i18n";
 import { formatInvokeError } from "@/lib/invokeError";
@@ -333,6 +334,8 @@ function BatchQuestionCard({
   sessionId,
   fontScale,
   stale,
+  refreshing = false,
+  onRefresh,
   hostRecheckPending = false,
   onRecheckAfterDefiniteUnsent,
 }: {
@@ -342,7 +345,9 @@ function BatchQuestionCard({
   sessionId: string;
   fontScale: number;
   stale: boolean;
-  /** 【任务 3】复查在途/失败：期间不得回退旧快照放行。 */
+  refreshing?: boolean;
+  onRefresh?: () => void;
+  /** 复查在途/失败时不得使用旧快照放行。 */
   hostRecheckPending?: boolean;
   /** 【任务 3】整卷确证零写后请求父层做一次带代际的只读复查（结果经 fresh 回传）。 */
   onRecheckAfterDefiniteUnsent?: (
@@ -389,6 +394,7 @@ function BatchQuestionCard({
   // - `revokedTokens`：已被 cleanup 作废的令牌集合（弱引用语义用对象身份比较）。
   const activeTokenRef = useRef<object>({});
   const revokedTokensRef = useRef<Set<object>>(new Set());
+  const claimUnknown = info.claimability === "unknown" || info.submissionPending === "unknown";
   const liveIdentityRef = useRef({
     sessionId,
     anchor: info.questionnaireAnchor ?? "",
@@ -396,7 +402,7 @@ function BatchQuestionCard({
     screenProbeAvailable: info.screenProbeAvailable === true,
     stale: stale,
     // 【任务 2 缺口补齐】宿主阻断与复查未决的**实时**值（提交后 effect 同步）。
-    hostPending: Boolean(info.submissionPending),
+    hostPending: claimUnknown || Boolean(info.submissionPending),
     hostClaimability: (info.claimability ?? "unknown") as string,
     recheckPending: false,
   });
@@ -413,7 +419,7 @@ function BatchQuestionCard({
   const liveAnchor = info.questionnaireAnchor ?? "";
   const liveBatchSupported = info.batchSupported === true;
   const liveScreenProbeAvailable = info.screenProbeAvailable === true;
-  const liveHostPending = Boolean(info.submissionPending);
+  const liveHostPending = claimUnknown || Boolean(info.submissionPending);
   const liveHostClaimability = (info.claimability ?? "unknown") as string;
   // 复查未决是**父层**状态，经 prop 传入；镜像进 live ref 供锁后实时核验
   // （读 prop 的闭包值会过期，读 ref 才是当前值）。
@@ -445,7 +451,6 @@ function BatchQuestionCard({
     reasonCode: string | null;
   } | null>(null);
   const questions = info.questions;
-  const readonly = info.screenProbeAvailable === false || unavailable;
   // 【第十二轮 C2】持久化防重放：按 session+问卷实例（anchor）记录，跨卸载/刷新存在；
   // 只有新鲜屏读证据（下方 applyScreenSync 路径）能解除，不能靠本地 result/重开清掉。
   const holdAnchor = info.questionnaireAnchor ?? info.questionId ?? "";
@@ -459,11 +464,11 @@ function BatchQuestionCard({
   const legacyHold = isDeliveryHeldExcluding(sessionId, holdAnchor, ownAttemptId);
   // **宿主仍阻断**（任一来源）：旧 GET 的 pending、本次回执的 submission_pending、
   // 或权威可认领事实**明确**为 blocked/anchor_settled。
-  // 注意：`claimability` 缺省（旧后端）或 `unknown` 只在**重试准入**上保守拒绝，
-  // **首投**不据此拦截——POST 的原子认领仍是最后一关。
+  // 明确未知时首投也要等待重新核对；旧后端未提供该字段时保留首投兼容。
   const hostBlockedByReceipt = result?.reasonCode === "submission_pending";
   const hostExplicitlyBlocked =
     hostState.claimability === "blocked" || hostState.claimability === "anchor_settled";
+  const settled = hostState.claimability === "anchor_settled";
   const legacyHostPending = hostState.pending || hostBlockedByReceipt || hostExplicitlyBlocked;
   // **本次事实只从本次 attempt 的存根读**：未结案（unknown / 丢失回执）不得回落到
   // 上一条零写结论。
@@ -489,16 +494,18 @@ function BatchQuestionCard({
     !thisUnknown &&
     !legacyHold &&
     hostClaimable &&
-    !hostBlockedByReceipt &&
+    !legacyHostPending &&
     !thisDeliveryPossibly &&
     identityIntact &&
     !stale &&
     info.screenProbeAvailable === true;
+  // 临时探测失败只在同卷复核确认可写、上次确定零写后解除。
+  const readonly = info.screenProbeAvailable === false || (unavailable && !retryEligible);
   const needsConfirmation = result?.status === "stopped" || error !== null;
   // 首次提交 vs 失败后重试：只有后者受「整次确认零写 + 身份未变 + 无旧阻断」
   // 的显式重试准入约束（首投不得被 retryEligible 拦下）。
   const firstSubmit = result === null && error === null;
-  const retryBlocked = !firstSubmit && !retryEligible;
+  const retryBlocked = claimUnknown || (!firstSubmit && !retryEligible);
   const filled = questions.filter(
     (q, i) =>
       (q.multiSelect ? (checked[i]?.length ?? 0) > 0 : selected[i] !== undefined) ||
@@ -518,6 +525,7 @@ function BatchQuestionCard({
   async function submit() {
     if (
       busyRef.current ||
+      refreshing ||
       readonly ||
       stale ||
       submitted ||
@@ -807,34 +815,36 @@ function BatchQuestionCard({
             {q.header} {q.question}
           </p>
           <div className="mt-1.5 space-y-1">
-            {q.options.map((option, i) => (
-              <QuestionChoiceRow
-                key={i}
-                index={i}
-                label={option.label}
-                description={option.description}
-                checked={
-                  q.multiSelect ? (checked[index]?.includes(i) ?? false) : selected[index] === i
-                }
-                multiSelect={q.multiSelect}
-                marker={q.multiSelect ? "checkbox" : "radio"}
-                disabled={busy || readonly}
-                testId={`question-multi-option-${i}`}
-                onClick={() => {
-                  if (q.multiSelect)
-                    setChecked((prev) => ({
-                      ...prev,
-                      [index]: prev[index]?.includes(i)
-                        ? prev[index].filter((value) => value !== i)
-                        : [...(prev[index] ?? []), i],
-                    }));
-                  else {
-                    setSelected((prev) => ({ ...prev, [index]: i }));
-                    setTexts((prev) => ({ ...prev, [index]: "" }));
+            <QuestionOptions key={index} options={q.options}>
+              {(option, i) => (
+                <QuestionChoiceRow
+                  key={i}
+                  index={i}
+                  label={option.label}
+                  description={option.description}
+                  checked={
+                    q.multiSelect ? (checked[index]?.includes(i) ?? false) : selected[index] === i
                   }
-                }}
-              />
-            ))}
+                  multiSelect={q.multiSelect}
+                  marker={q.multiSelect ? "checkbox" : "radio"}
+                  disabled={busy || readonly}
+                  testId={`question-multi-option-${i}`}
+                  onClick={() => {
+                    if (q.multiSelect)
+                      setChecked((prev) => ({
+                        ...prev,
+                        [index]: prev[index]?.includes(i)
+                          ? prev[index].filter((value) => value !== i)
+                          : [...(prev[index] ?? []), i],
+                      }));
+                    else {
+                      setSelected((prev) => ({ ...prev, [index]: i }));
+                      setTexts((prev) => ({ ...prev, [index]: "" }));
+                    }
+                  }}
+                />
+              )}
+            </QuestionOptions>
           </div>
           {(() => {
             // Claude 的整卷手填与单题 /answer 独立。旧后端和其它工具维持原题型门。
@@ -929,26 +939,50 @@ function BatchQuestionCard({
           {i18n.t("mobile.question.batchReConfirmTerminal")}
         </QuestionStatus>
       )}
-      {confirmPage && !submitted && !hostClaimable && !hostBlockedByReceipt && (
-        <QuestionStatus tone="warning" testId="question-claim-unverified">
-          {i18n.t("mobile.question.batchHostClaimUnverified")}
-        </QuestionStatus>
-      )}
-      {confirmPage && !submitted && hostBlockedByReceipt && (
-        <QuestionStatus tone="warning" testId="question-host-claim-pending">
-          {i18n.t("mobile.question.batchHostClaimPending")}
-        </QuestionStatus>
-      )}
-      {confirmPage && !submitted && legacyHold && (
-        <QuestionStatus tone="warning" testId="question-legacy-hold">
-          {i18n.t("mobile.question.batchLegacyHoldPending")}
-        </QuestionStatus>
-      )}
-      {confirmPage && !submitted && legacyHostPending && (
-        <QuestionStatus tone="warning" testId="question-legacy-host-pending">
-          {i18n.t("mobile.question.batchLegacyHoldPending")}
-        </QuestionStatus>
-      )}
+      {confirmPage &&
+        !submitted &&
+        !stale &&
+        (settled ? (
+          <QuestionStatus tone="warning" testId="question-anchor-settled">
+            {i18n.t("mobile.question.batchAnchorSettled")}
+          </QuestionStatus>
+        ) : hostBlockedByReceipt ? (
+          <QuestionStatus tone="warning" testId="question-host-claim-pending">
+            {i18n.t("mobile.question.batchHostClaimPending")}
+          </QuestionStatus>
+        ) : legacyHold || (legacyHostPending && !claimUnknown) ? (
+          <QuestionStatus
+            tone="warning"
+            testId={legacyHold ? "question-legacy-hold" : "question-legacy-host-pending"}
+          >
+            {i18n.t("mobile.question.batchLegacyHoldPending")}
+          </QuestionStatus>
+        ) : claimUnknown || !hostClaimable ? (
+          <QuestionStatus tone="warning" testId="question-claim-unverified">
+            {i18n.t("mobile.question.batchHostClaimUnverified")}
+          </QuestionStatus>
+        ) : null)}
+      {confirmPage &&
+        !submitted &&
+        onRefresh &&
+        (refreshing ||
+          stale ||
+          readonly ||
+          hostRecheckPending ||
+          possiblyDelivered ||
+          !hostClaimable) && (
+          <button
+            type="button"
+            className="ui-button"
+            data-testid="question-recheck"
+            disabled={busy || refreshing}
+            onClick={onRefresh}
+          >
+            {i18n.t(
+              refreshing ? "mobile.question.batchRechecking" : "mobile.question.batchRecheck"
+            )}
+          </button>
+        )}
       {/* 【1B fix6 · 任务 3】「可安全重试」与按钮/POST 守卫共用 `retryEligible`：
           复查未决、查询失败、当前不可写或本次投递未知时一律不显示。 */}
       {confirmPage && !submitted && retryEligible && (
@@ -974,6 +1008,7 @@ function BatchQuestionCard({
             data-testid="question-confirm-submit"
             disabled={
               busy ||
+              refreshing ||
               readonly ||
               stale ||
               !complete ||
@@ -1144,6 +1179,7 @@ export default function QuestionCard({
   /** **主动重拉触发器**（2026-10-07）：kimi freeText 保存直达 Review 后会话状态
    *  无跃迁 → GET 轮询不读屏 → 确认卡摘要不更新——回执 review_reached 时自增
    *  触发上面的载荷重拉 effect（等效补一个跃迁），Review summary 随载荷回来。 */
+  const [refreshing, setRefreshing] = useState(false);
   const [reloadTick, setReloadTick] = useState(0);
   const batchSessionRef = useRef<string | null>(null);
   const batchIdentityRef = useRef<{
@@ -1295,6 +1331,9 @@ export default function QuestionCard({
         if (alive && generation === requestGeneration.current) {
           handleQuestionReadFailure();
         }
+      })
+      .finally(() => {
+        if (alive) setRefreshing(false);
       });
     return () => {
       alive = false;
@@ -1917,6 +1956,12 @@ export default function QuestionCard({
         tool={tool}
         sessionId={session.id}
         fontScale={fontScale}
+        refreshing={refreshing}
+        onRefresh={() => {
+          setRefreshing(true);
+          setHostRecheckPending(true);
+          setReloadTick((t) => t + 1);
+        }}
         stale={batchStale}
         hostRecheckPending={hostRecheckPending}
         onRecheckAfterDefiniteUnsent={recheckAfterDefiniteUnsent}
@@ -1972,17 +2017,21 @@ export default function QuestionCard({
             {q0.question}
           </p>
           <ol className="mt-1.5 space-y-0.5">
-            {q0.options.map((o, i) => (
-              <li
-                key={`question-ro-opt-${i}`}
-                data-testid={`question-readonly-option-${i}`}
-                className="text-xs text-[var(--tx)]"
-              >
-                <span className="mr-1 font-mono text-[var(--mut)]">{i + 1}.</span>
-                {o.label}
-                {o.description && <span className="ml-1 text-[var(--mut)]">— {o.description}</span>}
-              </li>
-            ))}
+            <QuestionOptions key={info.questionId ?? q0.question} options={q0.options} ordered>
+              {(o, i) => (
+                <li
+                  key={`question-ro-opt-${i}`}
+                  data-testid={`question-readonly-option-${i}`}
+                  className="text-xs text-[var(--tx)]"
+                >
+                  <span className="mr-1 font-mono text-[var(--mut)]">{i + 1}.</span>
+                  {o.label}
+                  {o.description && (
+                    <span className="ml-1 text-[var(--mut)]">— {o.description}</span>
+                  )}
+                </li>
+              )}
+            </QuestionOptions>
           </ol>
         </div>
         <QuestionStatus tone="history" testId="question-tool-readonly-hint" className="mt-1.5">
@@ -2402,30 +2451,32 @@ export default function QuestionCard({
         )}
         {/* T04（spec §3.3）：选项文字跟随字号档位；按钮 padding 保持 px 不缩放点击面积 */}
         <div data-font-scale={fontScale} className="mt-1.5 space-y-1">
-          {q.options.map((o, i) => {
-            // 多选题的勾选高亮：按题记忆（mqChecked），仅在 toggle 成功回执后变化；
-            // **单选题的选中标记**（2026-10-06 活体定案）：终端 ✓ 经快照 checked
-            // 通道回写 mqSelected（writeSnapshotState），此处渲染 ✓+高亮
-            const checkedHere = q.multiSelect && (mqChecked[mqIndex]?.has(i) ?? false);
-            const selectedHere = !q.multiSelect && mqSelected[mqIndex] === i;
-            const activeHere = checkedHere || selectedHere;
-            return (
-              <QuestionChoiceRow
-                key={`mq-${mqIndex}-${i}`}
-                index={i}
-                label={o.label}
-                description={o.description}
-                checked={activeHere}
-                multiSelect={q.multiSelect}
-                marker={q.multiSelect ? "checkbox" : "radio"}
-                disabled={busy || sent}
-                testId={`question-multi-option-${i}`}
-                onClick={() =>
-                  handleAnswer(q.multiSelect ? "toggle" : "select", i, undefined, mqIndex)
-                }
-              />
-            );
-          })}
+          <QuestionOptions key={mqIndex} options={q.options}>
+            {(o, i) => {
+              // 多选题的勾选高亮：按题记忆（mqChecked），仅在 toggle 成功回执后变化；
+              // **单选题的选中标记**（2026-10-06 活体定案）：终端 ✓ 经快照 checked
+              // 通道回写 mqSelected（writeSnapshotState），此处渲染 ✓+高亮
+              const checkedHere = q.multiSelect && (mqChecked[mqIndex]?.has(i) ?? false);
+              const selectedHere = !q.multiSelect && mqSelected[mqIndex] === i;
+              const activeHere = checkedHere || selectedHere;
+              return (
+                <QuestionChoiceRow
+                  key={`mq-${mqIndex}-${i}`}
+                  index={i}
+                  label={o.label}
+                  description={o.description}
+                  checked={activeHere}
+                  multiSelect={q.multiSelect}
+                  marker={q.multiSelect ? "checkbox" : "radio"}
+                  disabled={busy || sent}
+                  testId={`question-multi-option-${i}`}
+                  onClick={() =>
+                    handleAnswer(q.multiSelect ? "toggle" : "select", i, undefined, mqIndex)
+                  }
+                />
+              );
+            }}
+          </QuestionOptions>
         </div>
         {/* **多选自由作答**（2026-10-02）：内联编辑编排——打字 → 屏读核验勾选保持 →
             零后续键（回车会取消勾选）。发送后卡面记录文本，切题时终端自然保存。 */}
@@ -2557,20 +2608,22 @@ export default function QuestionCard({
         <>
           {/* T04（spec §3.3）：选项文字跟随字号档位；按钮 padding 保持 px 不缩放点击面积 */}
           <div data-font-scale={fontScale} className="mt-2 space-y-1.5">
-            {q.options.map((o, i) => (
-              <QuestionChoiceRow
-                key={`question-option-${i}`}
-                index={i}
-                label={o.label}
-                description={o.description}
-                checked={q.multiSelect && checked.has(i)}
-                multiSelect={q.multiSelect}
-                marker={q.multiSelect ? "checkbox" : "radio"}
-                disabled={busy}
-                testId={`question-option-${i}`}
-                onClick={() => handleAnswer(q.multiSelect ? "toggle" : "select", i)}
-              />
-            ))}
+            <QuestionOptions key={info.questionId ?? q.question} options={q.options}>
+              {(o, i) => (
+                <QuestionChoiceRow
+                  key={`question-option-${i}`}
+                  index={i}
+                  label={o.label}
+                  description={o.description}
+                  checked={q.multiSelect && checked.has(i)}
+                  multiSelect={q.multiSelect}
+                  marker={q.multiSelect ? "checkbox" : "radio"}
+                  disabled={busy}
+                  testId={`question-option-${i}`}
+                  onClick={() => handleAnswer(q.multiSelect ? "toggle" : "select", i)}
+                />
+              )}
+            </QuestionOptions>
           </div>
           {/* ===== 丁T5 §2.4：卡内自由作答输入框（入口 1；仅单题卡，本分支恒单题）===== */}
           {info.screen?.noteText != null && info.screen.noteText !== "" && (

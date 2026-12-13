@@ -9307,7 +9307,7 @@ async fn queue_resume_late_pause_identity_never_settles_replacement_pause() {
 }
 
 #[tokio::test]
-async fn explicit_queue_resume_without_token_clears_all_pauses() {
+async fn explicit_queue_resume_without_token_preserves_all_pauses() {
     let f = fixture_ipc(vec![codex_app_session(THREAD)]);
     for token in ["pause-a", "pause-b"] {
         assert!(f
@@ -9326,12 +9326,14 @@ async fn explicit_queue_resume_without_token_clears_all_pauses() {
         ))
         .await
         .unwrap();
-    assert_eq!(r.status(), 200);
-    assert!(f
-        .hub_store()
-        .queue_pause(&f.thread_key())
-        .unwrap()
-        .is_none());
+    assert_eq!(r.status(), 409);
+    let body: serde_json::Value = serde_json::from_str(&body_string(r).await).unwrap();
+    assert_eq!(body["error"], "queue_pause_identity_required");
+    assert_eq!(f.pause_token().as_deref(), Some("pause-a"));
+    f.hub_store()
+        .clear_queue_pause(&f.thread_key(), Some("pause-a"))
+        .unwrap();
+    assert_eq!(f.pause_token().as_deref(), Some("pause-b"));
 }
 
 /// C05（队列展示收纳复审 Q01）端到端验收：真实后端建立暂停的 Q1/Q2 后，composer
@@ -16991,7 +16993,7 @@ async fn t2_both_interrupts_rejected_pause_lifted() {
 }
 
 /// R-T2 矩阵 · resume 交错（Accepted **前**插一拍）：B 前置行已落、用户显式
-/// resume（清全部行）晚于该落行 = 知情恢复（Gate C #5 用户裁决优先）→ B 受理
+/// resume（核对 B 的令牌）晚于该落行 = 知情恢复（Gate C #5 用户裁决优先）→ B 受理
 /// 回执如实 `queuePaused=false`、队列不自动暂停（多行语义下优先序不变）。
 ///（Accepted **后** resume 的清行 + FIFO 接力由既有
 /// `interrupt_accepted_pauses_queue_resume_and_bypass_flow` 继续钉住。）
@@ -17016,7 +17018,7 @@ async fn t2_resume_between_pre_and_acceptance_keeps_user_priority() {
     let frame = recv_within(&mut peer, 10).await;
     assert_eq!(frame["method"], "thread-follower-interrupt-turn");
 
-    // B 的前置行已落（帧已到达）；用户显式 resume（知情恢复，清全部行）
+    // B 的前置行已落（帧已到达）；用户显式 resume（知情恢复，清 B 的前置行）
     let r = f
         .app
         .clone()
@@ -17057,7 +17059,7 @@ async fn t2_resume_between_pre_and_acceptance_keeps_user_priority() {
         )
         .unwrap()
     };
-    assert_eq!(paused, 0, "resume 清全部行（含 B 的前置行）");
+    assert_eq!(paused, 0, "resume 清 B 的前置行");
     drop(sse);
 }
 
@@ -27056,7 +27058,7 @@ async fn t06_resume_during_exact_stop_revokes_selected_dispatch() {
             "POST",
             "/m/api/v1/codex/queue/resume",
             Some(COOKIE),
-            Some(serde_json::json!({"sessionId": THREAD}).to_string()),
+            Some(f.queue_resume_body()),
         ))
         .await
         .unwrap();
@@ -27209,7 +27211,7 @@ async fn t06_idle_priority_writer_deadline_leaves_queue_held_for_resume() {
             "POST",
             "/m/api/v1/codex/queue/resume",
             Some(COOKIE),
-            Some(serde_json::json!({"sessionId": THREAD}).to_string()),
+            Some(f.queue_resume_body()),
         ))
         .await
         .unwrap();

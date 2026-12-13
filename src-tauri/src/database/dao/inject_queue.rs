@@ -468,6 +468,17 @@ pub fn is_pending_conn(conn: &Connection, id: i64) -> rusqlite::Result<bool> {
         .map(|value| value != 0)
 }
 
+/// 显式重试允许 held，仍须核验当前行归属与终态。
+pub(crate) fn non_opencode_visible_for_dispatch_conn(
+    conn: &Connection,
+    id: i64,
+) -> rusqlite::Result<Option<QueueRow>> {
+    let sql = format!(
+        "SELECT {COLS} FROM main.inject_queue WHERE id = ?1 AND {VISIBLE_PREDICATE} AND {NON_OPENCODE_PENDING_PREDICATE}"
+    );
+    conn.query_row(&sql, [id], row_to_queue).optional()
+}
+
 pub fn is_dispatchable_conn(conn: &Connection, id: i64) -> rusqlite::Result<bool> {
     // ① 非 OpenCode：独立 SQL，不引用任何 OpenCode 旁表。旁表缺失/损坏不得把这
     //    一类判死。
@@ -759,7 +770,7 @@ pub(crate) fn frozen_opencode_pending_metadata(
     device_id: &str,
 ) -> rusqlite::Result<Vec<(i64, i64)>> {
     let sql = format!(
-        "SELECT id, enqueued_at FROM main.inject_queue WHERE session_id COLLATE BINARY = ?1 AND device_id COLLATE BINARY = ?2 AND agent_type COLLATE BINARY = 'opencode' AND {PENDING_PREDICATE} ORDER BY id ASC"
+        "SELECT id, enqueued_at FROM main.inject_queue WHERE session_id COLLATE BINARY = ?1 AND device_id COLLATE BINARY = ?2 AND agent_type COLLATE BINARY = 'opencode' AND {VISIBLE_PREDICATE} ORDER BY id ASC"
     );
     let mut statement = conn.prepare(&sql)?;
     let rows = statement.query_map(params![session_id, device_id], |row| {
@@ -884,8 +895,11 @@ pub fn mark_held_conn(
         // 所有权（夹具 / 认领前路径），此时若行被别人占着，写 held_reason 就是越权。
         None => {
             let affected = conn.execute(
-                "UPDATE inject_queue SET held_reason = ?2, dispatch_reserved_at = NULL, \
-                 dispatch_token = NULL WHERE id = ?1 AND dispatch_reserved_at IS NULL",
+                &format!(
+                    "UPDATE main.inject_queue SET held_reason = ?2, dispatch_token = NULL
+                    WHERE id = ?1 AND dispatch_reserved_at IS NULL AND recovery_reason IS NULL
+                    AND {VISIBLE_PREDICATE} AND {NON_OPENCODE_PENDING_PREDICATE}"
+                ),
                 params![id, reason],
             )?;
             if affected == 0 {
@@ -1005,7 +1019,11 @@ pub fn mark_recovery_conn(
             params![id, reason, token],
         )?,
         None => conn.execute(
-            "UPDATE inject_queue SET recovery_reason = ?2 WHERE id = ?1",
+            // 历史占位也可能已写入正文，允许追加核对标记，保留占位及 token。
+            &format!(
+                "UPDATE main.inject_queue SET recovery_reason = ?2 WHERE id = ?1
+                AND {VISIBLE_PREDICATE} AND {NON_OPENCODE_PENDING_PREDICATE}"
+            ),
             params![id, reason],
         )?,
     };
@@ -1084,8 +1102,10 @@ pub fn mark_failed_conn(
 /// failed 会隐藏掉那条需要人工核对的行。
 pub fn mark_failed_unowned_conn(conn: &Connection, id: i64, reason: &str) -> rusqlite::Result<()> {
     let affected = conn.execute(
-        &format!("UPDATE main.inject_queue SET failed_reason = ?2 WHERE id = ?1 AND dispatch_reserved_at IS NULL \
-         AND sent_at IS NULL AND {NON_OPENCODE_PENDING_PREDICATE}"),
+        &format!(
+            "UPDATE main.inject_queue SET failed_reason = ?2 WHERE id = ?1
+         AND {PENDING_PREDICATE} AND {NON_OPENCODE_PENDING_PREDICATE}"
+        ),
         params![id, reason],
     )?;
     if affected == 0 {
@@ -1359,15 +1379,15 @@ pub fn count_pending_sessions_conn(conn: &Connection) -> i64 {
     })
 }
 
-/// 某会话未决行数（native 路由切换屏障用）。**口径同源**：谓词仍是
-/// [`PENDING_PREDICATE`]。与上面几个消费方不同，这里**把错误交还调用方**：查询失败
+/// 某会话未决行数（native 路由切换屏障用）。保留、占位、待核对均阻塞切换，使用
+/// [`VISIBLE_PREDICATE`]。与上面几个消费方不同，这里**把错误交还调用方**：查询失败
 /// 不能被当成「没有未决」（空 pending 是「无阻塞」的证据，不是失败的默认值）。
 pub(crate) fn count_opencode_pending_for_session_conn(
     conn: &Connection,
     session_id: &str,
 ) -> rusqlite::Result<i64> {
     let sql = format!(
-        "SELECT COUNT(*) FROM main.inject_queue WHERE session_id COLLATE BINARY = ?1 AND agent_type COLLATE BINARY = 'opencode' AND {PENDING_PREDICATE}"
+        "SELECT COUNT(*) FROM main.inject_queue WHERE session_id COLLATE BINARY = ?1 AND agent_type COLLATE BINARY = 'opencode' AND {VISIBLE_PREDICATE}"
     );
     conn.query_row(&sql, [session_id], |r| r.get(0))
 }
@@ -1406,6 +1426,65 @@ mod tests {
     }
 
     #[test]
+    fn unowned_writes_and_explicit_preflight_reject_other_tracks_and_terminal_rows() {
+        let c = mem();
+        for guard in [
+            "sent_at=3",
+            "failed_reason='failed'",
+            "identity_source='managed'",
+            "agent_type='opencode'",
+            "action_id='foreign'",
+            "compat_delivery='not_sent'",
+            "frozen_reason='legacy_unknown'",
+            "dispatch_hold='legacy_arbitration_ref'",
+        ] {
+            let id = enqueue_conn(&c, "s", "claude", "d", "p", "msg", 1);
+            c.execute(
+                &format!("UPDATE inject_queue SET {guard} WHERE id=?1"),
+                [id],
+            )
+            .unwrap();
+            let before = get_conn(&c, id).unwrap();
+            assert!(
+                non_opencode_visible_for_dispatch_conn(&c, id)
+                    .unwrap()
+                    .is_none(),
+                "{guard}"
+            );
+            assert!(
+                mark_failed_unowned_conn(&c, id, "failed").is_err(),
+                "{guard}"
+            );
+            assert!(mark_held_conn(&c, id, "held", None).is_err(), "{guard}");
+            assert!(
+                !mark_recovery_conn(&c, id, "unknown", None).unwrap(),
+                "{guard}"
+            );
+            assert_eq!(get_conn(&c, id).unwrap(), before, "{guard}");
+        }
+    }
+
+    #[test]
+    fn unowned_failure_cannot_hide_unresolved_delivery() {
+        let c = mem();
+        for guard in [
+            "recovery_reason='unknown'",
+            "held_reason='held'",
+            "dispatch_reserved_at=2",
+        ] {
+            let id = enqueue_conn(&c, "s", "claude", "d", "p", "msg", 1);
+            c.execute(
+                &format!("UPDATE inject_queue SET {guard} WHERE id=?1"),
+                [id],
+            )
+            .unwrap();
+            let before = get_conn(&c, id).unwrap();
+            assert!(mark_failed_unowned_conn(&c, id, "failed").is_err());
+            assert_eq!(get_conn(&c, id).unwrap(), before);
+        }
+    }
+
+    #[test]
     fn dispatch_claims_respect_other_track_and_fifo() {
         use crate::database::dao::opencode_action_arbitration::enqueue_without_id;
         let c = mem();
@@ -1425,7 +1504,13 @@ mod tests {
                 next_pending_for_tool_conn(&c, "s", "claude").unwrap().id,
                 next
             );
-            mark_held_conn(&c, id, "held", None).unwrap();
+            assert!(mark_held_conn(&c, id, "held", None).is_err());
+            assert!(!mark_recovery_conn(&c, id, "unknown", None).unwrap());
+            c.execute(
+                "UPDATE inject_queue SET held_reason='held' WHERE id=?1",
+                [id],
+            )
+            .unwrap();
             assert!(claim_dispatch_reserved_from_held_conn(&c, id, "held", 3)
                 .unwrap()
                 .is_none());
@@ -1446,6 +1531,11 @@ mod tests {
             .unwrap();
             assert!(next_pending_for_tool_conn(&c, "s", "claude").is_none());
             assert!(next_pending_for_tool_conn(&c, "s", "opencode").is_none());
+            assert_eq!(count_opencode_pending_for_session_conn(&c, "s").unwrap(), 1);
+            assert_eq!(
+                frozen_opencode_pending_metadata(&c, "s", "d").unwrap(),
+                vec![(oc, row.enqueued_at)]
+            );
             assert!(!claim_compat_dispatch_conn(&c, &row, &new_compat_attempt_token()).unwrap());
             c.execute("UPDATE inject_queue SET held_reason=NULL,dispatch_reserved_at=NULL,recovery_reason=NULL",[]).unwrap();
         }
