@@ -1169,19 +1169,17 @@ impl StreamHandle {
 
 impl Drop for StreamHandle {
     fn drop(&mut self) {
-        // 连接还活着才值得发 cancel（已死时 try_send 到死通道无害地失败）。
-        if !self.closed.load(Ordering::SeqCst) {
-            if self
-                .control
-                .try_send(ControlFrame::Text(codec::encode_cancel(&self.stream_id)))
-                .is_err()
-            {
-                if let Some(shutdown) = &self.event_shutdown {
-                    // 队列满或 writer 已退出时无法确认 cancel 入队，走独立关闭信号。
-                    self.closed.store(true, Ordering::SeqCst);
-                    let _ = shutdown.send(true);
-                }
-            }
+        if self.closed.load(Ordering::SeqCst) {
+            return;
+        }
+        let cancel = ControlFrame::Text(codec::encode_cancel(&self.stream_id));
+        if self.control.try_send(cancel).is_ok() {
+            return;
+        }
+        // 队列满或 writer 已退出时只关闭原事件连接，避免宿主继续等待已离开的订阅者。
+        if let Some(shutdown) = &self.event_shutdown {
+            self.closed.store(true, Ordering::SeqCst);
+            let _ = shutdown.send(true);
         }
     }
 }
