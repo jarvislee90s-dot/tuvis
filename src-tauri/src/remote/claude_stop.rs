@@ -192,7 +192,7 @@ fn run(
     let verify = |lines: &[String]| {
         busy(lines)
             .then_some(())
-            .ok_or_else(|| "INJECT_SCREEN_ABORT: 回合已变化".to_string())
+            .ok_or_else(|| "INJECT_SCREEN_ABORT: 终端已不再显示运行中的回合".to_string())
     };
     let claim = || {
         if prompt().as_ref() != Some(&turn)

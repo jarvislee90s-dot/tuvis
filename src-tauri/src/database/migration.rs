@@ -3607,7 +3607,7 @@ pub fn migrate(conn: &Connection) -> Result<(), String> {
                 &format!("ALTER TABLE codex_queue_pause ADD COLUMN {column} TEXT"),
                 [],
             )
-            .map_err(|e| format!("迁移 Codex 暂停归属失败: {e}"))?;
+            .map_err(|e| format!("MIGRATE_QUEUE_PAUSE_TOKEN_FAIL: 迁移 Codex 暂停归属失败: {e}"))?;
         }
     }
     conn.execute(
@@ -3615,7 +3615,7 @@ pub fn migrate(conn: &Connection) -> Result<(), String> {
          WHERE pause_token IS NULL OR trim(pause_token)=''",
         [],
     )
-    .map_err(|e| format!("补齐 Codex 暂停身份失败: {e}"))?;
+    .map_err(|e| format!("MIGRATE_QUEUE_PAUSE_TOKEN_FAIL: 补齐 Codex 暂停身份失败: {e}"))?;
     // 终审 F1 + Gate C 裁决（方向 b）+ 复审 R1（一次性化）：清除 bug 时代的假
     // 成功证据——**只跑一次**，持久完成标记与清理**同一事务原子执行**。
     // 背景：S1 的 INSERT 臂曾无条件把 now/stage 写进证据列——首次 failed/inconclusive

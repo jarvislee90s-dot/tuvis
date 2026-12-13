@@ -97,7 +97,7 @@ pub(crate) fn retire_interrupted_attempt(
         params![sid, anchor, owner, legacy_cutoff],
     )
     .map(|n| n == 1)
-    .map_err(|e| format!("问卷换代核对失败: {e}"))
+    .map_err(|e| format!("QUESTION_ATTEMPT_SETTLE_FAIL: 问卷换代核对失败: {e}"))
 }
 
 /// **原生成功终态收口**：把**旧认领行**（按 `(session, anchor, attempt_id)` 精确

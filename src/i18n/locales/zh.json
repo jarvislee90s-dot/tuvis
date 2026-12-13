@@ -2409,6 +2409,7 @@
     "focusUnknownTool": "未知工具，无法兜底激活",
     "focusToolWindowMissing": "未找到该工具的可聚焦窗口",
     "injectDeliveryFail": "键投递失败——详见日志（步骤名在原始错误串）",
+    "injectAccessibilityRequired": "无法向终端发送按键，请检查 macOS 辅助功能权限。",
     "injectScreenAbort": "屏读形态异常，已中止未发键——请人工核对终端",
     "injectZeroWrite": "确定未写入任何键——请重新读屏核对后重试（不补发）",
     "injectPartialWrite": "写入事实未知，可能已发出部分按键——已停住，请人工核对（不补发）",
