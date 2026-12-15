@@ -1,0 +1,261 @@
+{
+  "schema": "tuvis.t5.browser-result.v2",
+  "contractVersion": 2,
+  "description": "Windows UIA T6 browser evidence v2. A single versioned contract consumed by write-t3-replay-evidence.ps1, run-windows-uia-candidate.ps1 and test-windows-uia-browser-evidence.py. Older v1 reports (tuvis.t5.browser-result.v1, four positive booleans named sse_snapshot/emit_delivered/sse_transition/poll_sessions_after_disconnect) are not signable. Since 2026-12-09 the same-Playwright-Page request log, filter-layer arrival flags and A-card continuity checkpoints are mandatory and cross-checked; fields are never validated in isolation.",
+  "topLevelKeys": [
+    "schema",
+    "contractVersion",
+    "timestamp",
+    "pageMarker",
+    "buildId",
+    "sourceAggregate",
+    "manifestSha256",
+    "hostExe",
+    "testHostSha256",
+    "servedAssets",
+    "servedAssetsSha256",
+    "scenarios",
+    "disconnect"
+  ],
+  "scenarioKeys": [
+    "scenario",
+    "status",
+    "url",
+    "buildId",
+    "sourceAggregate",
+    "manifestSha256",
+    "hostExe",
+    "testHostSha256",
+    "servedAssets",
+    "servedAssetsSha256",
+    "domAssertions",
+    "portRelease",
+    "driver"
+  ],
+  "scenarioDomAssertionKeys": [
+    "name",
+    "ok"
+  ],
+  "portReleaseKeys": [
+    "port",
+    "listeningAfterStop",
+    "conclusion"
+  ],
+  "disconnectKeys": [
+    "status",
+    "eventsPath",
+    "pageMarker",
+    "buildId",
+    "sourceAggregate",
+    "manifestSha256",
+    "testHostSha256",
+    "servedAssets",
+    "servedAssetsSha256",
+    "cardKeys",
+    "portRelease",
+    "pageRequestLog",
+    "filterLayer",
+    "assertions"
+  ],
+  "cardKeysKeys": [
+    "A",
+    "B"
+  ],
+  "pageRequestEntryKeys": [
+    "seq",
+    "method",
+    "path",
+    "status",
+    "origin"
+  ],
+  "filterLayerKeys": [
+    "wrongFormAccepted",
+    "outOfScopeAccepted",
+    "sentinelDeliveredA",
+    "sentinelDeliveredB"
+  ],
+  "checkpointKeys": [
+    "name",
+    "visible",
+    "unique",
+    "sameCardInstance"
+  ],
+  "checkpointNames": [
+    "beforeDisconnect",
+    "afterSseFailure1",
+    "afterSseFailure2",
+    "afterFirstRestGet",
+    "afterRestUpdate"
+  ],
+  "assertionNames": [
+    "sse_snapshot_from_browser",
+    "sse_a_transition_renders_same_card",
+    "sse_wrong_form_zero_frames",
+    "sse_out_of_scope_zero_frames",
+    "browser_auto_polls_after_disconnect",
+    "original_a_card_survives_fallback"
+  ],
+  "assertionFields": {
+    "sse_snapshot_from_browser": [
+      "name",
+      "ok",
+      "pageMarker",
+      "eventsPath",
+      "pageEventSeq",
+      "frameOrder",
+      "aCardKey",
+      "bCardKey",
+      "aCardCount",
+      "snapshotSessionIds"
+    ],
+    "sse_a_transition_renders_same_card": [
+      "name",
+      "ok",
+      "emitStatus",
+      "emitDelivered",
+      "frameOrder",
+      "transitionSessionId",
+      "aCardKey",
+      "aStateChanged"
+    ],
+    "sse_wrong_form_zero_frames": [
+      "name",
+      "ok",
+      "marker",
+      "injectionOrder",
+      "sameAKey",
+      "wrongForm",
+      "filterLayerAccepted",
+      "markerFrameCount",
+      "sentinelOrder",
+      "sentinelSessionId",
+      "sentinelVisible"
+    ],
+    "sse_out_of_scope_zero_frames": [
+      "name",
+      "ok",
+      "marker",
+      "injectionOrder",
+      "outOfScopeKey",
+      "filterLayerAccepted",
+      "markerFrameCount",
+      "cCardCount",
+      "sentinelOrder",
+      "sentinelSessionId",
+      "sentinelVisible"
+    ],
+    "browser_auto_polls_after_disconnect": [
+      "name",
+      "ok",
+      "probeInitiator",
+      "eventsPath",
+      "disconnectedAtMs",
+      "failures",
+      "gets",
+      "reconcileIntervalMs"
+    ],
+    "original_a_card_survives_fallback": [
+      "name",
+      "ok",
+      "aCardKey",
+      "cardInstanceToken",
+      "checkpoints",
+      "restUpdateMarker",
+      "restUpdateResponseMarker",
+      "restUpdateResponseSeq"
+    ]
+  },
+  "failureKeys": [
+    "index",
+    "afterDisconnectMs",
+    "kind",
+    "pageEventSeq"
+  ],
+  "getKeys": [
+    "id",
+    "path",
+    "status",
+    "afterDisconnectMs",
+    "returnedA",
+    "pageRequestSeq"
+  ],
+  "fixedValues": {
+    "eventsPath": "/m/api/v1/events",
+    "sessionsPath": "/m/api/v1/sessions",
+    "probeInitiator": "page",
+    "reconcileIntervalMs": 30000,
+    "wrongForm": "cli",
+    "requestOrigin": "page",
+    "snapshotFrameOrder": [
+      "snapshot"
+    ],
+    "transitionFrameOrder": [
+      "transition"
+    ]
+  },
+  "relations": {
+    "assertionOrder": "exactly the six names above, each exactly once, in the listed order",
+    "noAliases": "unknown/renamed fields, duplicate names, string booleans and old four-boolean v1 disconnect blocks are rejected",
+    "fingerprints": "disconnect.buildId/sourceAggregate/manifestSha256/testHostSha256/servedAssetsSha256 must equal top-level and the live manifest/test host; mixing old and new fingerprints is rejected",
+    "pageRequestLog": "disconnect.pageRequestLog is the ordered request/response log of the SAME Playwright Page (origin=page), seq contiguous from 1; it must contain exactly one GET /m/api/v1/events with status 200 (the observed SSE stream); failures[0].pageEventSeq must equal that 200 stream seq (the product-level first onerror is the cut of the initial stream, whose timing comes from page-recorded EventSource error events), failures[1].pageEventSeq must be the FIRST non-200 /events request after it with status 503; both are strictly increasing; every gets[].pageRequestSeq must be unique, strictly increasing, greater than the second failure seq, and reference a sessions-200 page entry; the first sessions GET seq must be greater than the events seq",
+    "zeroFrames": "wrong-form and out-of-scope markers must have filterLayerAccepted true (the frame reached the test broadcast/filter layer, not an early 400 rejection), markerFrameCount == 0, cCardCount == 0, and a later valid B sentinel must be visible; disconnect.filterLayer flags must agree with the per-assertion filterLayerAccepted fields",
+    "autoPolling": "exactly two page-recorded SSE failures (times strictly increasing, from the page EventSource onerror hook, first <= 10000ms and second-first < 30000ms so the 30s reconcile cannot explain the window); at least two distinct page-originated GET /m/api/v1/sessions 200 records after the second failure with unique increasing pageRequestSeq and page-observed response bodies (returnedA and the REST update marker both read from the page response, never stitched from proxy counters); degrade must also be reflected by the page REST polling",
+    "originalCard": "cardInstanceToken is non-empty and identical across all five checkpoints; every checkpoint records REAL visibility (element visible and non-zero box, not merely non-empty text), uniqueness and the same DOM instance; restUpdateResponseMarker is non-empty and equals restUpdateMarker and both come from a page-observed sessions response body; restUpdateResponseSeq is one of those page GET seqs",
+    "scenarioDrivers": "each scenario.driver must have the exact per-scenario step names, every step ok true, and evidence counts matching the scenario: w4 requires prepare/mobile-post/verify-refusal/one clear/second clear refused with w4States and clearCount; w1 requires a desktop_uia route, fill>=1, submit>=1, navigate==0; w2 requires navigate>=1, fill>=1, submit>=1; ledgerStates must be non-empty for every scenario"
+  },
+  "canonicalServedAssetsDigest": {
+    "algorithm": "sha256",
+    "input": "for each asset name sorted ordinal ascending: lowercase sha256 + two ASCII spaces + asset name; join with LF; no trailing newline; UTF-8",
+    "hex": "lowercase 64 hex"
+  },
+  "sensitiveKeyNames": [
+    "cookie",
+    "cookies",
+    "set-cookie",
+    "pin",
+    "ticket",
+    "tickets",
+    "originalticket",
+    "devicecookie",
+    "authorization"
+  ],
+  "sensitiveKeyMatching": "property names are compared case-insensitively after lowercasing; any such key anywhere in the report is rejected",
+  "scenarioDriverKeys": [
+    "scenario",
+    "steps"
+  ],
+  "scenarioDriverStepKeys": [
+    "name",
+    "ok",
+    "evidence"
+  ],
+  "scenarioDriverStepNames": {
+    "w4": [
+      "w4_prepare",
+      "w4_mobile_post",
+      "w4_verify_refusal",
+      "w4_clear_once",
+      "w4_clear_second_refused"
+    ],
+    "w1": [
+      "send_route",
+      "send_fill_once",
+      "send_submit_once",
+      "send_navigate_zero"
+    ],
+    "w2": [
+      "send_route",
+      "send_navigate_once",
+      "send_fill_once",
+      "send_submit_once"
+    ]
+  },
+  "scenarioDriverEvidenceKeys": [
+    "navigateCount",
+    "fillCount",
+    "submitCount",
+    "clearCount",
+    "ledgerStates",
+    "w4States"
+  ]
+}
