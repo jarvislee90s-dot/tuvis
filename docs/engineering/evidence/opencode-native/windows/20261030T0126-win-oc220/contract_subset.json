@@ -1,0 +1,2243 @@
+{
+  "source": "GET /openapi.json from isolated OpenCode 2.2.0 service",
+  "openapi": "3.1.0",
+  "info": {
+    "title": "opencode HttpApi",
+    "version": "0.0.1",
+    "description": "Experimental HttpApi surface for selected instance routes."
+  },
+  "schemaSha256": "b1f2a83ae35e8d00dd9dd366bda0b3785459e465432f8c887570ac3acb87aaf9",
+  "security": [],
+  "securitySchemes": {},
+  "operations": [
+    {
+      "path": "/api/info",
+      "method": "get",
+      "operationId": "server.info",
+      "summary": "Get server info",
+      "tags": [
+        "server"
+      ],
+      "parameters": [],
+      "responses": {
+        "200": {
+          "description": "ServerInfo",
+          "schema": "ServerInfo"
+        },
+        "400": {
+          "description": "InvalidRequestError",
+          "schema": "InvalidRequestErrorEncoded"
+        },
+        "401": {
+          "description": "UnauthorizedError",
+          "schema": "UnauthorizedErrorEncoded"
+        }
+      }
+    },
+    {
+      "path": "/api/location",
+      "method": "get",
+      "operationId": "location.get",
+      "summary": "Get location",
+      "tags": [
+        "location"
+      ],
+      "parameters": [
+        {
+          "name": "location",
+          "in": "query",
+          "required": false,
+          "schema": {}
+        }
+      ],
+      "responses": {
+        "200": {
+          "description": "Location.PublicInfo",
+          "schema": "Location.PublicInfo"
+        },
+        "400": {
+          "description": "InvalidRequestError",
+          "schema": "InvalidRequestErrorEncoded"
+        },
+        "401": {
+          "description": "UnauthorizedError",
+          "schema": "UnauthorizedErrorEncoded"
+        },
+        "404": {
+          "description": "LocationNotFoundError",
+          "schema": "LocationNotFoundErrorEncoded"
+        }
+      }
+    },
+    {
+      "path": "/api/session",
+      "method": "get",
+      "operationId": "session.list",
+      "summary": "List sessions",
+      "tags": [
+        "session"
+      ],
+      "parameters": [
+        {
+          "name": "limit",
+          "in": "query",
+          "required": false,
+          "schema": {}
+        },
+        {
+          "name": "order",
+          "in": "query",
+          "required": false,
+          "schema": {}
+        },
+        {
+          "name": "search",
+          "in": "query",
+          "required": false,
+          "schema": {}
+        },
+        {
+          "name": "parentID",
+          "in": "query",
+          "required": false,
+          "schema": {}
+        },
+        {
+          "name": "archived",
+          "in": "query",
+          "required": false,
+          "schema": {}
+        },
+        {
+          "name": "directory",
+          "in": "query",
+          "required": false,
+          "schema": {}
+        },
+        {
+          "name": "project",
+          "in": "query",
+          "required": false,
+          "schema": {}
+        },
+        {
+          "name": "subpath",
+          "in": "query",
+          "required": false,
+          "schema": {}
+        },
+        {
+          "name": "cursor",
+          "in": "query",
+          "required": false,
+          "schema": {}
+        }
+      ],
+      "responses": {
+        "200": {
+          "description": "SessionsResponse",
+          "schema": "SessionsResponse"
+        },
+        "400": {
+          "description": "InvalidCursorError | InvalidRequestError",
+          "schema": {
+            "anyOf": [
+              "InvalidCursorErrorEncoded",
+              "InvalidRequestErrorEncoded"
+            ]
+          }
+        },
+        "401": {
+          "description": "UnauthorizedError",
+          "schema": "UnauthorizedErrorEncoded"
+        }
+      }
+    },
+    {
+      "path": "/api/session",
+      "method": "post",
+      "operationId": "session.create",
+      "summary": "Create session",
+      "tags": [
+        "session"
+      ],
+      "parameters": [],
+      "requestBody": {
+        "required": true,
+        "content": {
+          "application/json": {
+            "schemaType": "object",
+            "properties": {
+              "id": {
+                "anyOf": [
+                  "Session.ID",
+                  "null"
+                ]
+              },
+              "parentID": {
+                "anyOf": [
+                  "Session.ID",
+                  "null"
+                ]
+              },
+              "title": {
+                "anyOf": [
+                  "string",
+                  "null"
+                ]
+              },
+              "agent": {
+                "anyOf": [
+                  "Agent.ID",
+                  "null"
+                ]
+              },
+              "model": {
+                "anyOf": [
+                  "Model.Ref",
+                  "null"
+                ]
+              },
+              "location": {
+                "anyOf": [
+                  "Location.PublicRef",
+                  "null"
+                ]
+              },
+              "metadata": {
+                "anyOf": [
+                  "Session.Metadata",
+                  "null"
+                ]
+              },
+              "permissions": {
+                "anyOf": [
+                  "Permission.Ruleset",
+                  "null"
+                ]
+              }
+            }
+          }
+        }
+      },
+      "responses": {
+        "200": {
+          "description": "Success",
+          "schema": "object",
+          "properties": {
+            "data": "Session.Info"
+          }
+        },
+        "400": {
+          "description": "InvalidRequestError",
+          "schema": "InvalidRequestErrorEncoded"
+        },
+        "401": {
+          "description": "UnauthorizedError",
+          "schema": "UnauthorizedErrorEncoded"
+        },
+        "404": {
+          "description": "SessionNotFoundError",
+          "schema": "SessionNotFoundErrorEncoded"
+        }
+      }
+    },
+    {
+      "path": "/api/session/active",
+      "method": "get",
+      "operationId": "session.active",
+      "summary": "List active sessions",
+      "tags": [
+        "session"
+      ],
+      "parameters": [],
+      "responses": {
+        "200": {
+          "description": "Success",
+          "schema": "object",
+          "properties": {
+            "data": "object"
+          }
+        },
+        "400": {
+          "description": "InvalidRequestError",
+          "schema": "InvalidRequestErrorEncoded"
+        },
+        "401": {
+          "description": "UnauthorizedError",
+          "schema": "UnauthorizedErrorEncoded"
+        }
+      }
+    },
+    {
+      "path": "/api/session/{sessionID}",
+      "method": "get",
+      "operationId": "session.get",
+      "summary": "Get session",
+      "tags": [
+        "session"
+      ],
+      "parameters": [
+        {
+          "name": "sessionID",
+          "in": "path",
+          "required": true,
+          "schema": {
+            "ref": "Session.ID"
+          }
+        }
+      ],
+      "responses": {
+        "200": {
+          "description": "Success",
+          "schema": "object",
+          "properties": {
+            "data": "Session.Info"
+          }
+        },
+        "400": {
+          "description": "InvalidRequestError",
+          "schema": "InvalidRequestErrorEncoded"
+        },
+        "401": {
+          "description": "UnauthorizedError",
+          "schema": "UnauthorizedErrorEncoded"
+        },
+        "404": {
+          "description": "SessionNotFoundError",
+          "schema": "SessionNotFoundErrorEncoded"
+        }
+      }
+    },
+    {
+      "path": "/api/session/{sessionID}/view",
+      "method": "post",
+      "operationId": "session.view",
+      "summary": "View session",
+      "tags": [
+        "session"
+      ],
+      "parameters": [
+        {
+          "name": "sessionID",
+          "in": "path",
+          "required": true,
+          "schema": {
+            "ref": "Session.ID"
+          }
+        }
+      ],
+      "requestBody": {
+        "required": true,
+        "content": {
+          "application/json": {
+            "schemaType": "object",
+            "required": [
+              "idle"
+            ],
+            "properties": {
+              "idle": "number"
+            }
+          }
+        }
+      },
+      "responses": {
+        "204": {
+          "description": "<No Content>"
+        },
+        "400": {
+          "description": "InvalidRequestError",
+          "schema": "InvalidRequestErrorEncoded"
+        },
+        "401": {
+          "description": "UnauthorizedError",
+          "schema": "UnauthorizedErrorEncoded"
+        },
+        "404": {
+          "description": "SessionNotFoundError",
+          "schema": "SessionNotFoundErrorEncoded"
+        }
+      }
+    },
+    {
+      "path": "/api/session/{sessionID}/message",
+      "method": "get",
+      "operationId": "session.message.list",
+      "summary": "Get session messages",
+      "tags": [
+        "session"
+      ],
+      "parameters": [
+        {
+          "name": "sessionID",
+          "in": "path",
+          "required": true,
+          "schema": {
+            "ref": "Session.ID"
+          }
+        },
+        {
+          "name": "limit",
+          "in": "query",
+          "required": false,
+          "schema": {}
+        },
+        {
+          "name": "order",
+          "in": "query",
+          "required": false,
+          "schema": {}
+        },
+        {
+          "name": "cursor",
+          "in": "query",
+          "required": false,
+          "schema": {}
+        },
+        {
+          "name": "type",
+          "in": "query",
+          "required": false,
+          "schema": {}
+        }
+      ],
+      "responses": {
+        "200": {
+          "description": "SessionMessagesResponse",
+          "schema": "SessionMessagesResponse"
+        },
+        "400": {
+          "description": "InvalidCursorError | InvalidRequestError",
+          "schema": {
+            "anyOf": [
+              "InvalidCursorErrorEncoded",
+              "InvalidRequestErrorEncoded"
+            ]
+          }
+        },
+        "401": {
+          "description": "UnauthorizedError",
+          "schema": "UnauthorizedErrorEncoded"
+        },
+        "404": {
+          "description": "SessionNotFoundError",
+          "schema": "SessionNotFoundErrorEncoded"
+        },
+        "500": {
+          "description": "UnknownError",
+          "schema": "UnknownErrorEncoded"
+        }
+      }
+    },
+    {
+      "path": "/api/session/{sessionID}/prompt",
+      "method": "post",
+      "operationId": "session.prompt",
+      "summary": "Send message",
+      "tags": [
+        "session"
+      ],
+      "parameters": [
+        {
+          "name": "sessionID",
+          "in": "path",
+          "required": true,
+          "schema": {
+            "ref": "Session.ID"
+          }
+        }
+      ],
+      "requestBody": {
+        "required": true,
+        "content": {
+          "application/json": {
+            "schemaType": "object",
+            "required": [
+              "text"
+            ],
+            "properties": {
+              "id": {
+                "anyOf": [
+                  "Session.Message.ID",
+                  "null"
+                ]
+              },
+              "text": "string",
+              "files": "array",
+              "agents": "array",
+              "skills": "array",
+              "metadata": "object",
+              "delivery": {
+                "anyOf": [
+                  "Session.Inbox.Delivery",
+                  "null"
+                ]
+              },
+              "resume": {
+                "anyOf": [
+                  "boolean",
+                  "null"
+                ]
+              }
+            }
+          }
+        }
+      },
+      "responses": {
+        "200": {
+          "description": "Success",
+          "schema": "object",
+          "properties": {
+            "data": "Session.Inbox.User"
+          }
+        },
+        "400": {
+          "description": "InvalidRequestError",
+          "schema": "InvalidRequestErrorEncoded"
+        },
+        "401": {
+          "description": "UnauthorizedError",
+          "schema": "UnauthorizedErrorEncoded"
+        },
+        "404": {
+          "description": "SessionNotFoundError | LocationNotFoundError",
+          "schema": {
+            "anyOf": [
+              "SessionNotFoundErrorEncoded",
+              "LocationNotFoundErrorEncoded"
+            ]
+          }
+        },
+        "409": {
+          "description": "ConflictError",
+          "schema": "ConflictErrorEncoded"
+        }
+      }
+    },
+    {
+      "path": "/api/session/{sessionID}/inbox",
+      "method": "get",
+      "operationId": "session.inbox.list",
+      "summary": "List session inbox",
+      "tags": [
+        "session"
+      ],
+      "parameters": [
+        {
+          "name": "sessionID",
+          "in": "path",
+          "required": true,
+          "schema": {
+            "ref": "Session.ID"
+          }
+        }
+      ],
+      "responses": {
+        "200": {
+          "description": "Success",
+          "schema": "object",
+          "properties": {
+            "data": "array"
+          }
+        },
+        "400": {
+          "description": "InvalidRequestError",
+          "schema": "InvalidRequestErrorEncoded"
+        },
+        "401": {
+          "description": "UnauthorizedError",
+          "schema": "UnauthorizedErrorEncoded"
+        },
+        "404": {
+          "description": "SessionNotFoundError",
+          "schema": "SessionNotFoundErrorEncoded"
+        }
+      }
+    },
+    {
+      "path": "/api/session/{sessionID}/inbox/{inboxID}",
+      "method": "delete",
+      "operationId": "session.inbox.cancel",
+      "summary": "Cancel inbox input",
+      "tags": [
+        "session"
+      ],
+      "parameters": [
+        {
+          "name": "sessionID",
+          "in": "path",
+          "required": true,
+          "schema": {
+            "ref": "Session.ID"
+          }
+        },
+        {
+          "name": "inboxID",
+          "in": "path",
+          "required": true,
+          "schema": {
+            "ref": "Session.Message.ID"
+          }
+        }
+      ],
+      "responses": {
+        "204": {
+          "description": "<No Content>"
+        },
+        "400": {
+          "description": "InvalidRequestError",
+          "schema": "InvalidRequestErrorEncoded"
+        },
+        "401": {
+          "description": "UnauthorizedError",
+          "schema": "UnauthorizedErrorEncoded"
+        },
+        "404": {
+          "description": "SessionNotFoundError",
+          "schema": "SessionNotFoundErrorEncoded"
+        }
+      }
+    },
+    {
+      "path": "/api/session/{sessionID}/inbox/{inboxID}",
+      "method": "patch",
+      "operationId": "session.inbox.update",
+      "summary": "Update inbox item",
+      "tags": [
+        "session"
+      ],
+      "parameters": [
+        {
+          "name": "sessionID",
+          "in": "path",
+          "required": true,
+          "schema": {
+            "ref": "Session.ID"
+          }
+        },
+        {
+          "name": "inboxID",
+          "in": "path",
+          "required": true,
+          "schema": {
+            "ref": "Session.Message.ID"
+          }
+        }
+      ],
+      "requestBody": {
+        "required": true,
+        "content": {
+          "application/json": {
+            "schemaType": "object",
+            "required": [
+              "delivery"
+            ],
+            "properties": {
+              "delivery": "Session.Inbox.Delivery"
+            }
+          }
+        }
+      },
+      "responses": {
+        "204": {
+          "description": "<No Content>"
+        },
+        "400": {
+          "description": "InvalidRequestError",
+          "schema": "InvalidRequestErrorEncoded"
+        },
+        "401": {
+          "description": "UnauthorizedError",
+          "schema": "UnauthorizedErrorEncoded"
+        },
+        "404": {
+          "description": "SessionNotFoundError",
+          "schema": "SessionNotFoundErrorEncoded"
+        },
+        "409": {
+          "description": "ConflictError",
+          "schema": "ConflictErrorEncoded"
+        }
+      }
+    },
+    {
+      "path": "/api/session/{sessionID}/permission",
+      "method": "get",
+      "operationId": "session.permission.list",
+      "summary": "List session permission requests",
+      "tags": [
+        "permission"
+      ],
+      "parameters": [
+        {
+          "name": "sessionID",
+          "in": "path",
+          "required": true,
+          "schema": {
+            "ref": "Session.ID"
+          }
+        }
+      ],
+      "responses": {
+        "200": {
+          "description": "Success",
+          "schema": "object",
+          "properties": {
+            "data": "array"
+          }
+        },
+        "400": {
+          "description": "InvalidRequestError",
+          "schema": "InvalidRequestErrorEncoded"
+        },
+        "401": {
+          "description": "UnauthorizedError",
+          "schema": "UnauthorizedErrorEncoded"
+        },
+        "404": {
+          "description": "SessionNotFoundError | LocationNotFoundError",
+          "schema": {
+            "anyOf": [
+              "SessionNotFoundErrorEncoded",
+              "LocationNotFoundErrorEncoded"
+            ]
+          }
+        }
+      }
+    },
+    {
+      "path": "/api/session/{sessionID}/permission",
+      "method": "post",
+      "operationId": "session.permission.create",
+      "summary": "Create permission request",
+      "tags": [
+        "permission"
+      ],
+      "parameters": [
+        {
+          "name": "sessionID",
+          "in": "path",
+          "required": true,
+          "schema": {
+            "ref": "Session.ID"
+          }
+        }
+      ],
+      "requestBody": {
+        "required": true,
+        "content": {
+          "application/json": {
+            "schemaType": "object",
+            "required": [
+              "action",
+              "resources"
+            ],
+            "properties": {
+              "id": {
+                "anyOf": [
+                  "Permission.ID",
+                  "null"
+                ]
+              },
+              "action": "string",
+              "resources": "array",
+              "save": "array",
+              "metadata": "object",
+              "source": "Permission.Source",
+              "agent": {
+                "anyOf": [
+                  "Agent.ID",
+                  "null"
+                ]
+              }
+            }
+          }
+        }
+      },
+      "responses": {
+        "200": {
+          "description": "Success",
+          "schema": "object",
+          "properties": {
+            "data": "object"
+          }
+        },
+        "400": {
+          "description": "InvalidRequestError",
+          "schema": "InvalidRequestErrorEncoded"
+        },
+        "401": {
+          "description": "UnauthorizedError",
+          "schema": "UnauthorizedErrorEncoded"
+        },
+        "404": {
+          "description": "SessionNotFoundError | LocationNotFoundError",
+          "schema": {
+            "anyOf": [
+              "SessionNotFoundErrorEncoded",
+              "LocationNotFoundErrorEncoded"
+            ]
+          }
+        }
+      }
+    },
+    {
+      "path": "/api/session/{sessionID}/permission/{requestID}",
+      "method": "get",
+      "operationId": "session.permission.get",
+      "summary": "Get permission request",
+      "tags": [
+        "permission"
+      ],
+      "parameters": [
+        {
+          "name": "sessionID",
+          "in": "path",
+          "required": true,
+          "schema": {
+            "ref": "Session.ID"
+          }
+        },
+        {
+          "name": "requestID",
+          "in": "path",
+          "required": true,
+          "schema": {
+            "ref": "Permission.ID"
+          }
+        }
+      ],
+      "responses": {
+        "200": {
+          "description": "Success",
+          "schema": "object",
+          "properties": {
+            "data": "Permission.Request"
+          }
+        },
+        "400": {
+          "description": "InvalidRequestError",
+          "schema": "InvalidRequestErrorEncoded"
+        },
+        "401": {
+          "description": "UnauthorizedError",
+          "schema": "UnauthorizedErrorEncoded"
+        },
+        "404": {
+          "description": "SessionNotFoundError | PermissionNotFoundError | LocationNotFoundError",
+          "schema": {
+            "anyOf": [
+              "SessionNotFoundErrorEncoded",
+              "PermissionNotFoundErrorEncoded",
+              "LocationNotFoundErrorEncoded"
+            ]
+          }
+        }
+      }
+    },
+    {
+      "path": "/api/session/{sessionID}/permission/{requestID}/reply",
+      "method": "post",
+      "operationId": "session.permission.reply",
+      "summary": "Reply to pending permission request",
+      "tags": [
+        "permission"
+      ],
+      "parameters": [
+        {
+          "name": "sessionID",
+          "in": "path",
+          "required": true,
+          "schema": {
+            "ref": "Session.ID"
+          }
+        },
+        {
+          "name": "requestID",
+          "in": "path",
+          "required": true,
+          "schema": {
+            "ref": "Permission.ID"
+          }
+        }
+      ],
+      "requestBody": {
+        "required": true,
+        "content": {
+          "application/json": {
+            "schemaType": "object",
+            "required": [
+              "decision"
+            ],
+            "properties": {
+              "decision": "Permission.Reply",
+              "message": {
+                "anyOf": [
+                  "string",
+                  "null"
+                ]
+              }
+            }
+          }
+        }
+      },
+      "responses": {
+        "204": {
+          "description": "<No Content>"
+        },
+        "400": {
+          "description": "InvalidRequestError",
+          "schema": "InvalidRequestErrorEncoded"
+        },
+        "401": {
+          "description": "UnauthorizedError",
+          "schema": "UnauthorizedErrorEncoded"
+        },
+        "404": {
+          "description": "SessionNotFoundError | PermissionNotFoundError | LocationNotFoundError",
+          "schema": {
+            "anyOf": [
+              "SessionNotFoundErrorEncoded",
+              "PermissionNotFoundErrorEncoded",
+              "LocationNotFoundErrorEncoded"
+            ]
+          }
+        }
+      }
+    },
+    {
+      "path": "/api/permission/request",
+      "method": "get",
+      "operationId": "permission.request.list",
+      "summary": "List pending permission requests",
+      "tags": [
+        "permission"
+      ],
+      "parameters": [
+        {
+          "name": "location",
+          "in": "query",
+          "required": false,
+          "schema": {}
+        }
+      ],
+      "responses": {
+        "200": {
+          "description": "Success",
+          "schema": "object",
+          "properties": {
+            "location": "Location.PublicRef",
+            "data": "array"
+          }
+        },
+        "400": {
+          "description": "InvalidRequestError",
+          "schema": "InvalidRequestErrorEncoded"
+        },
+        "401": {
+          "description": "UnauthorizedError",
+          "schema": "UnauthorizedErrorEncoded"
+        },
+        "404": {
+          "description": "LocationNotFoundError",
+          "schema": "LocationNotFoundErrorEncoded"
+        }
+      }
+    },
+    {
+      "path": "/api/session/{sessionID}/form",
+      "method": "get",
+      "operationId": "session.form.list",
+      "summary": "List session forms",
+      "tags": [
+        "session"
+      ],
+      "parameters": [
+        {
+          "name": "sessionID",
+          "in": "path",
+          "required": true,
+          "schema": {
+            "type": "string"
+          }
+        }
+      ],
+      "responses": {
+        "200": {
+          "description": "Success",
+          "schema": "object",
+          "properties": {
+            "data": "array"
+          }
+        },
+        "400": {
+          "description": "InvalidRequestError",
+          "schema": "InvalidRequestErrorEncoded"
+        },
+        "401": {
+          "description": "UnauthorizedError",
+          "schema": "UnauthorizedErrorEncoded"
+        },
+        "404": {
+          "description": "SessionNotFoundError | LocationNotFoundError",
+          "schema": {
+            "anyOf": [
+              "SessionNotFoundErrorEncoded",
+              "LocationNotFoundErrorEncoded"
+            ]
+          }
+        }
+      }
+    },
+    {
+      "path": "/api/session/{sessionID}/form",
+      "method": "post",
+      "operationId": "session.form.create",
+      "summary": "Create session form",
+      "tags": [
+        "session"
+      ],
+      "parameters": [
+        {
+          "name": "sessionID",
+          "in": "path",
+          "required": true,
+          "schema": {
+            "type": "string"
+          }
+        }
+      ],
+      "requestBody": {
+        "required": true,
+        "content": {
+          "application/json": {
+            "schemaRef": "Form.CreatePayload"
+          }
+        }
+      },
+      "responses": {
+        "200": {
+          "description": "Success",
+          "schema": "object",
+          "properties": {
+            "data": "Form.Info"
+          }
+        },
+        "400": {
+          "description": "InvalidRequestError",
+          "schema": "InvalidRequestErrorEncoded"
+        },
+        "401": {
+          "description": "UnauthorizedError",
+          "schema": "UnauthorizedErrorEncoded"
+        },
+        "404": {
+          "description": "SessionNotFoundError | LocationNotFoundError",
+          "schema": {
+            "anyOf": [
+              "SessionNotFoundErrorEncoded",
+              "LocationNotFoundErrorEncoded"
+            ]
+          }
+        },
+        "409": {
+          "description": "ConflictError",
+          "schema": "ConflictErrorEncoded"
+        }
+      }
+    },
+    {
+      "path": "/api/session/{sessionID}/form/{formID}",
+      "method": "get",
+      "operationId": "session.form.get",
+      "summary": "Get session form",
+      "tags": [
+        "session"
+      ],
+      "parameters": [
+        {
+          "name": "sessionID",
+          "in": "path",
+          "required": true,
+          "schema": {
+            "type": "string"
+          }
+        },
+        {
+          "name": "formID",
+          "in": "path",
+          "required": true,
+          "schema": {
+            "ref": "Form.ID"
+          }
+        }
+      ],
+      "responses": {
+        "200": {
+          "description": "Success",
+          "schema": "object",
+          "properties": {
+            "data": "Form.Detail"
+          }
+        },
+        "400": {
+          "description": "InvalidRequestError",
+          "schema": "InvalidRequestErrorEncoded"
+        },
+        "401": {
+          "description": "UnauthorizedError",
+          "schema": "UnauthorizedErrorEncoded"
+        },
+        "404": {
+          "description": "SessionNotFoundError | FormNotFoundError | LocationNotFoundError",
+          "schema": {
+            "anyOf": [
+              "SessionNotFoundErrorEncoded",
+              "FormNotFoundErrorEncoded",
+              "LocationNotFoundErrorEncoded"
+            ]
+          }
+        }
+      }
+    },
+    {
+      "path": "/api/session/{sessionID}/form/{formID}",
+      "method": "delete",
+      "operationId": "session.form.cancel",
+      "summary": "Cancel form",
+      "tags": [
+        "session"
+      ],
+      "parameters": [
+        {
+          "name": "sessionID",
+          "in": "path",
+          "required": true,
+          "schema": {
+            "type": "string"
+          }
+        },
+        {
+          "name": "formID",
+          "in": "path",
+          "required": true,
+          "schema": {
+            "ref": "Form.ID"
+          }
+        },
+        {
+          "name": "message",
+          "in": "query",
+          "required": false,
+          "schema": {}
+        }
+      ],
+      "responses": {
+        "204": {
+          "description": "<No Content>"
+        },
+        "400": {
+          "description": "InvalidRequestError",
+          "schema": "InvalidRequestErrorEncoded"
+        },
+        "401": {
+          "description": "UnauthorizedError",
+          "schema": "UnauthorizedErrorEncoded"
+        },
+        "404": {
+          "description": "SessionNotFoundError | FormNotFoundError | LocationNotFoundError",
+          "schema": {
+            "anyOf": [
+              "SessionNotFoundErrorEncoded",
+              "FormNotFoundErrorEncoded",
+              "LocationNotFoundErrorEncoded"
+            ]
+          }
+        },
+        "409": {
+          "description": "FormAlreadySettledError",
+          "schema": "FormAlreadySettledErrorEncoded"
+        }
+      }
+    },
+    {
+      "path": "/api/session/{sessionID}/form/{formID}/reply",
+      "method": "post",
+      "operationId": "session.form.reply",
+      "summary": "Reply to form",
+      "tags": [
+        "session"
+      ],
+      "parameters": [
+        {
+          "name": "sessionID",
+          "in": "path",
+          "required": true,
+          "schema": {
+            "type": "string"
+          }
+        },
+        {
+          "name": "formID",
+          "in": "path",
+          "required": true,
+          "schema": {
+            "ref": "Form.ID"
+          }
+        }
+      ],
+      "requestBody": {
+        "required": true,
+        "content": {
+          "application/json": {
+            "schemaRef": "Form.Reply"
+          }
+        }
+      },
+      "responses": {
+        "204": {
+          "description": "<No Content>"
+        },
+        "400": {
+          "description": "FormInvalidAnswerError | InvalidRequestError",
+          "schema": {
+            "anyOf": [
+              "FormInvalidAnswerErrorEncoded",
+              "InvalidRequestErrorEncoded"
+            ]
+          }
+        },
+        "401": {
+          "description": "UnauthorizedError",
+          "schema": "UnauthorizedErrorEncoded"
+        },
+        "404": {
+          "description": "SessionNotFoundError | FormNotFoundError | LocationNotFoundError",
+          "schema": {
+            "anyOf": [
+              "SessionNotFoundErrorEncoded",
+              "FormNotFoundErrorEncoded",
+              "LocationNotFoundErrorEncoded"
+            ]
+          }
+        },
+        "409": {
+          "description": "FormAlreadySettledError",
+          "schema": "FormAlreadySettledErrorEncoded"
+        }
+      }
+    },
+    {
+      "path": "/api/form",
+      "method": "get",
+      "operationId": "form.list",
+      "summary": "List pending forms",
+      "tags": [
+        "form"
+      ],
+      "parameters": [
+        {
+          "name": "location",
+          "in": "query",
+          "required": false,
+          "schema": {}
+        }
+      ],
+      "responses": {
+        "200": {
+          "description": "Success",
+          "schema": "object",
+          "properties": {
+            "location": "Location.PublicRef",
+            "data": "array"
+          }
+        },
+        "400": {
+          "description": "InvalidRequestError",
+          "schema": "InvalidRequestErrorEncoded"
+        },
+        "401": {
+          "description": "UnauthorizedError",
+          "schema": "UnauthorizedErrorEncoded"
+        },
+        "404": {
+          "description": "LocationNotFoundError",
+          "schema": "LocationNotFoundErrorEncoded"
+        }
+      }
+    },
+    {
+      "path": "/api/event",
+      "method": "get",
+      "operationId": "event.subscribe",
+      "summary": "Subscribe to events",
+      "tags": [
+        "event"
+      ],
+      "parameters": [
+        {
+          "name": "types",
+          "in": "query",
+          "required": false,
+          "schema": {}
+        }
+      ],
+      "responses": {
+        "200": {
+          "description": "Success"
+        },
+        "400": {
+          "description": "InvalidRequestError",
+          "schema": "InvalidRequestErrorEncoded"
+        },
+        "401": {
+          "description": "UnauthorizedError",
+          "schema": "UnauthorizedErrorEncoded"
+        }
+      }
+    }
+  ],
+  "schemas": {
+    "ServerInfo": {
+      "type": "object",
+      "required": [
+        "version",
+        "pid",
+        "urls",
+        "paths"
+      ],
+      "properties": {
+        "version": {
+          "type": "string"
+        },
+        "pid": {
+          "type": "integer"
+        },
+        "hostname": {},
+        "urls": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "paths": {
+          "type": "object"
+        },
+        "capabilities": {}
+      }
+    },
+    "InvalidRequestErrorEncoded": {
+      "type": "object",
+      "required": [
+        "_tag",
+        "message"
+      ],
+      "properties": {
+        "_tag": {
+          "type": "string",
+          "enum": [
+            "InvalidRequestError"
+          ]
+        },
+        "message": {
+          "type": "string"
+        },
+        "kind": {},
+        "field": {}
+      }
+    },
+    "UnauthorizedErrorEncoded": {
+      "type": "object",
+      "required": [
+        "_tag",
+        "message"
+      ],
+      "properties": {
+        "_tag": {
+          "type": "string",
+          "enum": [
+            "UnauthorizedError"
+          ]
+        },
+        "message": {
+          "type": "string"
+        }
+      }
+    },
+    "Location.PublicInfo": {
+      "type": "object",
+      "required": [
+        "directory",
+        "project"
+      ],
+      "properties": {
+        "directory": {
+          "ref": "AbsolutePath"
+        },
+        "project": {
+          "type": "object"
+        }
+      }
+    },
+    "LocationNotFoundErrorEncoded": {
+      "type": "object",
+      "required": [
+        "_tag",
+        "location",
+        "message"
+      ],
+      "properties": {
+        "_tag": {
+          "type": "string",
+          "enum": [
+            "LocationNotFoundError"
+          ]
+        },
+        "location": {
+          "ref": "Location.PublicRef"
+        },
+        "message": {
+          "type": "string"
+        }
+      }
+    },
+    "Session.ID": {
+      "type": "string"
+    },
+    "AbsolutePath": {
+      "type": "string"
+    },
+    "Project.ID": {
+      "type": "string"
+    },
+    "RelativePath": {
+      "type": "string"
+    },
+    "SessionsCursor": {
+      "type": "string",
+      "description": "Opaque pagination cursor returned as cursor.previous or cursor.next in the previous response."
+    },
+    "SessionsResponse": {
+      "type": "object",
+      "required": [
+        "data",
+        "cursor"
+      ],
+      "properties": {
+        "data": {
+          "type": "array",
+          "items": {
+            "ref": "Session.Info"
+          }
+        },
+        "cursor": {
+          "type": "object"
+        }
+      }
+    },
+    "InvalidCursorErrorEncoded": {
+      "type": "object",
+      "required": [
+        "_tag",
+        "message"
+      ],
+      "properties": {
+        "_tag": {
+          "type": "string",
+          "enum": [
+            "InvalidCursorError"
+          ]
+        },
+        "message": {
+          "type": "string"
+        }
+      }
+    },
+    "Session.Info": {
+      "type": "object",
+      "required": [
+        "id",
+        "projectID",
+        "cost",
+        "tokens",
+        "time",
+        "location"
+      ],
+      "properties": {
+        "id": {
+          "ref": "Session.ID"
+        },
+        "parentID": {
+          "ref": "Session.ID"
+        },
+        "fork": {
+          "type": "object"
+        },
+        "projectID": {
+          "ref": "Project.ID"
+        },
+        "agent": {
+          "ref": "Agent.ID"
+        },
+        "model": {
+          "ref": "Model.Ref"
+        },
+        "cost": {
+          "ref": "Money.USD"
+        },
+        "tokens": {
+          "ref": "TokenUsage.Info"
+        },
+        "outcome": {
+          "type": "string",
+          "enum": [
+            "succeeded",
+            "failed",
+            "interrupted"
+          ]
+        },
+        "time": {
+          "type": "object"
+        },
+        "title": {
+          "type": "string"
+        },
+        "subpath": {
+          "ref": "RelativePath"
+        },
+        "metadata": {
+          "ref": "Session.Metadata"
+        },
+        "permissions": {
+          "ref": "Permission.Ruleset"
+        },
+        "revert": {
+          "ref": "Session.Revert"
+        },
+        "location": {
+          "ref": "Location.PublicRef"
+        }
+      }
+    },
+    "SessionNotFoundErrorEncoded": {
+      "type": "object",
+      "required": [
+        "_tag",
+        "sessionID",
+        "message"
+      ],
+      "properties": {
+        "_tag": {
+          "type": "string",
+          "enum": [
+            "SessionNotFoundError"
+          ]
+        },
+        "sessionID": {
+          "type": "string"
+        },
+        "message": {
+          "type": "string"
+        }
+      }
+    },
+    "Agent.ID": {
+      "type": "string"
+    },
+    "Model.Ref": {
+      "type": "object",
+      "required": [
+        "id",
+        "providerID"
+      ],
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "providerID": {
+          "ref": "Provider.ID"
+        },
+        "variant": {
+          "type": "string"
+        }
+      }
+    },
+    "Location.PublicRef": {
+      "type": "object",
+      "required": [
+        "directory"
+      ],
+      "properties": {
+        "directory": {
+          "ref": "AbsolutePath"
+        }
+      }
+    },
+    "Session.Metadata": {
+      "type": "object"
+    },
+    "Permission.Ruleset": {
+      "type": "array"
+    },
+    "SessionActive": {
+      "type": "object",
+      "required": [
+        "type"
+      ],
+      "properties": {
+        "type": {
+          "type": "string",
+          "enum": [
+            "running"
+          ]
+        }
+      }
+    },
+    "SessionMessagesResponse": {
+      "type": "object",
+      "required": [
+        "data",
+        "cursor"
+      ],
+      "properties": {
+        "data": {
+          "type": "array",
+          "items": {
+            "ref": "Session.Message.Info"
+          }
+        },
+        "cursor": {
+          "type": "object"
+        }
+      }
+    },
+    "UnknownErrorEncoded": {
+      "type": "object",
+      "required": [
+        "_tag",
+        "message"
+      ],
+      "properties": {
+        "_tag": {
+          "type": "string",
+          "enum": [
+            "UnknownError"
+          ]
+        },
+        "message": {
+          "type": "string"
+        },
+        "ref": {}
+      }
+    },
+    "Session.Inbox.User": {
+      "type": "object",
+      "required": [
+        "id",
+        "sessionID",
+        "time",
+        "type",
+        "payload",
+        "delivery"
+      ],
+      "properties": {
+        "id": {
+          "ref": "Session.Message.ID"
+        },
+        "sessionID": {
+          "ref": "Session.ID"
+        },
+        "time": {
+          "type": "object"
+        },
+        "type": {
+          "type": "string",
+          "enum": [
+            "user"
+          ]
+        },
+        "payload": {
+          "ref": "Session.Inbox.UserPayload"
+        },
+        "delivery": {
+          "ref": "Session.Inbox.Delivery"
+        }
+      }
+    },
+    "ConflictErrorEncoded": {
+      "type": "object",
+      "required": [
+        "_tag",
+        "message"
+      ],
+      "properties": {
+        "_tag": {
+          "type": "string",
+          "enum": [
+            "ConflictError"
+          ]
+        },
+        "message": {
+          "type": "string"
+        },
+        "resource": {}
+      }
+    },
+    "Session.Message.ID": {
+      "type": "string"
+    },
+    "PromptInput.FileAttachment": {
+      "type": "object",
+      "required": [
+        "uri"
+      ],
+      "properties": {
+        "uri": {
+          "type": "string"
+        },
+        "name": {
+          "type": "string"
+        },
+        "description": {
+          "type": "string"
+        },
+        "mention": {
+          "ref": "Prompt.Mention"
+        }
+      }
+    },
+    "Prompt.AgentAttachment": {
+      "type": "object",
+      "required": [
+        "name"
+      ],
+      "properties": {
+        "name": {
+          "type": "string"
+        },
+        "mention": {
+          "ref": "Prompt.Mention"
+        }
+      }
+    },
+    "PromptInput.SkillAttachment": {
+      "type": "object",
+      "required": [
+        "id"
+      ],
+      "properties": {
+        "id": {
+          "ref": "Skill.ID"
+        },
+        "mention": {
+          "ref": "Prompt.Mention"
+        }
+      }
+    },
+    "Session.Inbox.Delivery": {
+      "type": "string",
+      "enum": [
+        "steer",
+        "queue"
+      ]
+    },
+    "Session.Inbox.Info": {
+      "variants": [
+        "Session.Inbox.User",
+        "Session.Inbox.Synthetic",
+        "Session.Inbox.Compaction",
+        "Session.Inbox.Move"
+      ]
+    },
+    "Permission.Request": {
+      "type": "object",
+      "required": [
+        "id",
+        "sessionID",
+        "action",
+        "resources"
+      ],
+      "properties": {
+        "id": {
+          "ref": "Permission.ID"
+        },
+        "sessionID": {
+          "ref": "Session.ID"
+        },
+        "action": {
+          "type": "string"
+        },
+        "resources": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "save": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "metadata": {
+          "type": "object"
+        },
+        "source": {
+          "ref": "Permission.Source"
+        },
+        "message": {
+          "type": "string"
+        }
+      }
+    },
+    "Permission.ID": {
+      "type": "string"
+    },
+    "Permission.Effect": {
+      "type": "string",
+      "enum": [
+        "allow",
+        "deny",
+        "ask"
+      ]
+    },
+    "Permission.Source": {
+      "variants": [
+        "object"
+      ]
+    },
+    "PermissionNotFoundErrorEncoded": {
+      "type": "object",
+      "required": [
+        "_tag",
+        "requestID",
+        "message"
+      ],
+      "properties": {
+        "_tag": {
+          "type": "string",
+          "enum": [
+            "PermissionNotFoundError"
+          ]
+        },
+        "requestID": {
+          "type": "string"
+        },
+        "message": {
+          "type": "string"
+        }
+      }
+    },
+    "Permission.Reply": {
+      "type": "string",
+      "enum": [
+        "once",
+        "always",
+        "reject"
+      ]
+    },
+    "Form.Info": {
+      "type": "object",
+      "required": [
+        "id",
+        "sessionID",
+        "title",
+        "fields"
+      ],
+      "properties": {
+        "id": {
+          "ref": "Form.ID"
+        },
+        "sessionID": {
+          "type": "string"
+        },
+        "title": {
+          "type": "string"
+        },
+        "metadata": {
+          "ref": "Form.Metadata"
+        },
+        "fields": {
+          "ref": "Form.Fields"
+        }
+      }
+    },
+    "Form.CreatePayload": {
+      "type": "object",
+      "required": [
+        "title",
+        "fields"
+      ],
+      "properties": {
+        "id": {},
+        "title": {
+          "type": "string"
+        },
+        "metadata": {
+          "ref": "Form.Metadata"
+        },
+        "fields": {
+          "ref": "Form.Fields"
+        }
+      }
+    },
+    "Form.ID": {
+      "type": "string"
+    },
+    "Form.Detail": {
+      "type": "object",
+      "required": [
+        "id",
+        "sessionID",
+        "title",
+        "fields",
+        "state"
+      ],
+      "properties": {
+        "id": {
+          "ref": "Form.ID"
+        },
+        "sessionID": {
+          "type": "string"
+        },
+        "title": {
+          "type": "string"
+        },
+        "metadata": {
+          "ref": "Form.Metadata"
+        },
+        "fields": {
+          "ref": "Form.Fields"
+        },
+        "state": {
+          "ref": "Form.State"
+        }
+      }
+    },
+    "FormNotFoundErrorEncoded": {
+      "type": "object",
+      "required": [
+        "_tag",
+        "id",
+        "message"
+      ],
+      "properties": {
+        "_tag": {
+          "type": "string",
+          "enum": [
+            "FormNotFoundError"
+          ]
+        },
+        "id": {
+          "type": "string"
+        },
+        "message": {
+          "type": "string"
+        }
+      }
+    },
+    "FormAlreadySettledErrorEncoded": {
+      "type": "object",
+      "required": [
+        "_tag",
+        "id",
+        "message"
+      ],
+      "properties": {
+        "_tag": {
+          "type": "string",
+          "enum": [
+            "FormAlreadySettledError"
+          ]
+        },
+        "id": {
+          "type": "string"
+        },
+        "message": {
+          "type": "string"
+        }
+      }
+    },
+    "FormInvalidAnswerErrorEncoded": {
+      "type": "object",
+      "required": [
+        "_tag",
+        "id",
+        "message"
+      ],
+      "properties": {
+        "_tag": {
+          "type": "string",
+          "enum": [
+            "FormInvalidAnswerError"
+          ]
+        },
+        "id": {
+          "type": "string"
+        },
+        "message": {
+          "type": "string"
+        }
+      }
+    },
+    "Form.Reply": {
+      "type": "object",
+      "required": [
+        "answer"
+      ],
+      "properties": {
+        "answer": {
+          "ref": "Form.Answer"
+        }
+      }
+    },
+    "V2EventEncoded": {
+      "type": "string"
+    },
+    "Session.ForkBoundary": {
+      "variants": [
+        "object",
+        "object"
+      ]
+    },
+    "Money.USD": {
+      "type": "number"
+    },
+    "TokenUsage.Info": {
+      "type": "object",
+      "required": [
+        "input",
+        "output",
+        "reasoning",
+        "cache"
+      ],
+      "properties": {
+        "input": {
+          "type": "number"
+        },
+        "output": {
+          "type": "number"
+        },
+        "reasoning": {
+          "type": "number"
+        },
+        "cache": {
+          "type": "object"
+        }
+      }
+    },
+    "Session.Revert": {
+      "type": "object",
+      "required": [
+        "messageID"
+      ],
+      "properties": {
+        "messageID": {
+          "ref": "Session.Message.ID"
+        },
+        "partID": {
+          "type": "string"
+        },
+        "snapshot": {
+          "ref": "Snapshot.ID"
+        },
+        "files": {
+          "type": "array",
+          "items": {
+            "ref": "FileDiff.Info"
+          }
+        }
+      }
+    },
+    "Provider.ID": {
+      "type": "string"
+    },
+    "Session.Message.Info": {
+      "variants": [
+        "Session.Message.AgentSelected",
+        "Session.Message.ModelSelected",
+        "Session.Message.LocationSwitched",
+        "Session.Message.User",
+        "Session.Message.Synthetic",
+        "Session.Message.System",
+        "Session.Message.Skill",
+        "Session.Message.Shell",
+        "Session.Message.Assistant",
+        "Session.Message.Compaction",
+        "Session.Message.Idle"
+      ]
+    },
+    "Session.Inbox.UserPayload": {
+      "type": "object",
+      "required": [
+        "text"
+      ],
+      "properties": {
+        "text": {
+          "type": "string"
+        },
+        "files": {
+          "type": "array",
+          "items": {
+            "ref": "Prompt.FileAttachment"
+          }
+        },
+        "agents": {
+          "type": "array",
+          "items": {
+            "ref": "Prompt.AgentAttachment"
+          }
+        },
+        "skills": {
+          "type": "array",
+          "items": {
+            "ref": "Prompt.SkillAttachment"
+          }
+        },
+        "metadata": {
+          "type": "object"
+        }
+      }
+    },
+    "Prompt.Mention": {
+      "type": "object",
+      "required": [
+        "start",
+        "end",
+        "text"
+      ],
+      "properties": {
+        "start": {
+          "type": "number"
+        },
+        "end": {
+          "type": "number"
+        },
+        "text": {
+          "type": "string"
+        }
+      }
+    },
+    "Skill.ID": {
+      "type": "string"
+    },
+    "Form.Metadata": {
+      "type": "object"
+    },
+    "Form.Fields": {
+      "type": "array"
+    },
+    "Form.State": {
+      "variants": [
+        "object",
+        "object",
+        "object"
+      ]
+    },
+    "Form.Answer": {
+      "type": "object"
+    },
+    "Snapshot.ID": {
+      "type": "string"
+    },
+    "FileDiff.Info": {
+      "type": "object",
+      "required": [
+        "file",
+        "patch",
+        "additions",
+        "deletions",
+        "status"
+      ],
+      "properties": {
+        "file": {
+          "type": "string"
+        },
+        "patch": {
+          "type": "string"
+        },
+        "additions": {
+          "type": "integer"
+        },
+        "deletions": {
+          "type": "integer"
+        },
+        "status": {
+          "type": "string",
+          "enum": [
+            "added",
+            "deleted",
+            "modified"
+          ]
+        },
+        "more": {
+          "type": "boolean",
+          "enum": [
+            true
+          ]
+        }
+      }
+    },
+    "Prompt.FileAttachment": {
+      "type": "object",
+      "required": [
+        "data",
+        "mime",
+        "source"
+      ],
+      "properties": {
+        "data": {
+          "ref": "Prompt.Base64"
+        },
+        "mime": {
+          "type": "string"
+        },
+        "source": {
+          "ref": "Prompt.FileSource"
+        },
+        "name": {
+          "type": "string"
+        },
+        "description": {
+          "type": "string"
+        },
+        "mention": {
+          "ref": "Prompt.Mention"
+        }
+      }
+    },
+    "Prompt.SkillAttachment": {
+      "type": "object",
+      "required": [
+        "id",
+        "name"
+      ],
+      "properties": {
+        "id": {
+          "ref": "Skill.ID"
+        },
+        "name": {
+          "ref": "Skill.Name"
+        },
+        "text": {
+          "type": "string"
+        },
+        "mention": {
+          "ref": "Prompt.Mention"
+        }
+      }
+    },
+    "Prompt.Base64": {
+      "type": "string"
+    },
+    "Prompt.FileSource": {
+      "variants": [
+        "object",
+        "object"
+      ]
+    },
+    "Skill.Name": {
+      "type": "string"
+    }
+  }
+}

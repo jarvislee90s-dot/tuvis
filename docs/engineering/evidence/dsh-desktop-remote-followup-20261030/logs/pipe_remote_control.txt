@@ -1,0 +1,23 @@
+{
+    "pipeName":  "tuvis_pipe_open_37924",
+    "lanIp":  "<LAN_IP>",
+    "control":  "Allow Everyone FullControl",
+    "results":  [
+                    {
+                        "target":  ".",
+                        "result":  "connected",
+                        "exception":  null
+                    },
+                    {
+                        "target":  "127.0.0.1",
+                        "result":  "failed",
+                        "exception":  "System.Management.Automation.MethodInvocationException: 使用“1”个参数调用“Connect”时发生异常:“The semaphore timeout period has expired.\r\n”"
+                    },
+                    {
+                        "target":  "<LAN_IP>",
+                        "result":  "failed",
+                        "exception":  "System.Management.Automation.MethodInvocationException: 使用“1”个参数调用“Connect”时发生异常:“The semaphore timeout period has expired.\r\n”"
+                    }
+                ]
+}
+

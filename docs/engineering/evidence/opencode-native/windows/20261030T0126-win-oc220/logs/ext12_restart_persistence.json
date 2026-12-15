@@ -1,0 +1,101 @@
+{
+  "runId": "R5-RESTART-1793339194631",
+  "startedAt": "2026-10-30T05:46:34.631Z",
+  "testPort": 28935,
+  "before": {
+    "registration": {
+      "id": "c422e98f-d4a7-4c0f-b6b2-e6c94d1bea6e",
+      "pid": 23752,
+      "url": "http://127.0.0.1:28935",
+      "version": "2.2.2",
+      "passwordLength": 43,
+      "passwordHash12": "874705c6fb9b"
+    },
+    "info": {
+      "version": "2.2.2",
+      "pid": 23752,
+      "hostname": "<HOST>",
+      "urls": [
+        "http://127.0.0.1:28935"
+      ],
+      "paths": {
+        "tmp": "E:\\LLMproject\\oc-probe-r5-20261030T0543\\tmp\\opencode"
+      },
+      "capabilities": {
+        "persistentPty": true
+      }
+    },
+    "savedProjectA": {
+      "data": []
+    },
+    "orphanPendingAtDirA": {
+      "location": {
+        "directory": "E:\\LLMproject\\oc-probe-r5-20261030T0543\\project"
+      },
+      "data": []
+    },
+    "savedNoProject": {
+      "data": []
+    }
+  },
+  "beforeStateFileMtime": "2026-10-30T05:46:23.525Z",
+  "killGuard": {
+    "listenerPid": 23752,
+    "matchesRegistration": true,
+    "commandLineHasServeService": true
+  },
+  "kill": "�ɹ�: ����ֹ PID Ϊ 23752 �Ľ��̡�",
+  "after": {
+    "registration": {
+      "id": "1de42464-b655-4b3d-9018-607e47a86bdf",
+      "pid": 43896,
+      "url": "http://127.0.0.1:28935",
+      "version": "2.2.2",
+      "passwordLength": 43,
+      "passwordHash12": "874705c6fb9b"
+    },
+    "identityChanged": {
+      "id": true,
+      "pid": true,
+      "port": true
+    },
+    "info": {
+      "version": "2.2.2",
+      "pid": 43896,
+      "hostname": "<HOST>",
+      "urls": [
+        "http://127.0.0.1:28935"
+      ],
+      "paths": {
+        "tmp": "E:\\LLMproject\\oc-probe-r5-20261030T0543\\tmp\\opencode"
+      },
+      "capabilities": {
+        "persistentPty": true
+      }
+    },
+    "savedProjectA": {
+      "data": []
+    },
+    "orphanPendingAtDirA": {
+      "location": {
+        "directory": "E:\\LLMproject\\oc-probe-r5-20261030T0543\\project"
+      },
+      "data": []
+    },
+    "savedNoProject": {
+      "data": []
+    },
+    "oldPasswordProbeStatus": 200
+  },
+  "verdict": {
+    "alwaysRuleSurvived": false,
+    "orphanPendingSurvived": false,
+    "passwordHashChanged": false,
+    "oldPasswordStillWorksOnNewGeneration": null
+  },
+  "cleanup": [],
+  "savedAfterCleanup": {
+    "data": []
+  },
+  "endedAt": "2026-10-30T05:46:44.890Z"
+}

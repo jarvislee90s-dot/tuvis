@@ -1,0 +1,101 @@
+DSH_HOME=E:\LLMproject\dsh-followup-20261030\影子 Home 空格
+===== dsh --version =====
+CMD: "D:\Program Files\Deepseek-Harness\resources\runtime\cli\bin\dsh.cmd" --version
+0.2.1-rc.3
+
+EXIT: 0
+
+===== dsh --help =====
+CMD: "D:\Program Files\Deepseek-Harness\resources\runtime\cli\bin\dsh.cmd" --help
+Usage: dsh [--profile] <name> [options] [app-args...]
+       dsh plugin --profile <name> <pnpm-args...>
+
+dsh: boot a DeepSeek Harness profile — an ordered stack of plugin-bundle patch
+layers under your own overrides.
+
+Arguments:
+  args                           arguments for the booted profile's app (see:
+                                 dsh --profile <name> --help)
+
+Options:
+  -V, --version                  output the version number
+  --profile <name>               the profile under $DSH_HOME/profiles to boot
+  --from-default-profile <name>  replace a custom profile with a fresh copy of a
+                                 shipped profile template
+  --patch <path>                 extra patch-list overlay applied after the
+                                 profile layer (repeatable)
+  --dump-config                  print the composed profile tree and exit
+  --dump-config-schema           print JSON Schema for profile entries and
+                                 patches without mounting
+  --dump-default-config          print the profile tree without its user layer
+                                 or --patch overlays and exit
+
+Examples:
+  dsh web                                   boot the web profile (same as: dsh --profile web)
+  dsh rescue --from-default-profile web
+                                            recreate rescue from the shipped web template, then boot it
+  dsh headless "run the tests"              answer one task, print the result, and exit
+  dsh tui --patch ./extra.yml               boot a custom profile with one extra overlay
+  dsh tui --resume <session>                arguments after the launcher flags reach the app
+  dsh web --help                            the web app's own flags and help
+  dsh plugin --profile tui add <package>    install a plugin into the tui profile
+
+
+EXIT: 0
+
+===== dsh plugin --help =====
+CMD: "D:\Program Files\Deepseek-Harness\resources\runtime\cli\bin\dsh.cmd" plugin --help
+Usage: dsh plugin [options] [args...]
+
+manage a profile's plugins by forwarding the remaining arguments to pnpm in the
+profile directory
+
+Arguments:
+  args              pnpm arguments, forwarded verbatim (add <pkg>, remove <pkg>,
+                    why <pkg>, ...)
+
+Options:
+  --profile <name>  the profile whose plugins to manage (initialized on first
+                    use)
+  -h, --help        show this help
+
+EXIT: 0
+
+===== dsh plugin add --help =====
+CMD: "D:\Program Files\Deepseek-Harness\resources\runtime\cli\bin\dsh.cmd" plugin add --help
+dsh.cmd : error: required option '--profile <name>' not specified
+所在位置 C:\Temp\dsh-win-followup-20261030\probes\cli_help.ps1:13 字符: 12
++     $out = & $cli @CliArgs 2>&1 | Out-String
++            ~~~~~~~~~~~~~~~~~~~~
+    + CategoryInfo          : NotSpecified: (error: required...' not specified:String) [], RemoteException
+    + FullyQualifiedErrorId : NativeCommandError
+ 
+
+EXIT: 1
+
+===== dsh plugin list --help =====
+CMD: "D:\Program Files\Deepseek-Harness\resources\runtime\cli\bin\dsh.cmd" plugin list --help
+dsh.cmd : error: required option '--profile <name>' not specified
+所在位置 C:\Temp\dsh-win-followup-20261030\probes\cli_help.ps1:13 字符: 12
++     $out = & $cli @CliArgs 2>&1 | Out-String
++            ~~~~~~~~~~~~~~~~~~~~
+    + CategoryInfo          : NotSpecified: (error: required...' not specified:String) [], RemoteException
+    + FullyQualifiedErrorId : NativeCommandError
+ 
+
+EXIT: 1
+
+===== dsh plugin remove --help =====
+CMD: "D:\Program Files\Deepseek-Harness\resources\runtime\cli\bin\dsh.cmd" plugin remove --help
+dsh.cmd : error: required option '--profile <name>' not specified
+所在位置 C:\Temp\dsh-win-followup-20261030\probes\cli_help.ps1:13 字符: 12
++     $out = & $cli @CliArgs 2>&1 | Out-String
++            ~~~~~~~~~~~~~~~~~~~~
+    + CategoryInfo          : NotSpecified: (error: required...' not specified:String) [], RemoteException
+    + FullyQualifiedErrorId : NativeCommandError
+ 
+
+EXIT: 1
+
+=== SHADOW HOME TREE ===
+

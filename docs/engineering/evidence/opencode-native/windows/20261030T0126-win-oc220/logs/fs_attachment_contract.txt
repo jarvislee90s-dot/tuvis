@@ -1,0 +1,519 @@
+=== /api/fs/read/* ===
+{
+  "get": {
+    "tags": [
+      "filesystem"
+    ],
+    "operationId": "fs.read",
+    "parameters": [
+      {
+        "name": "location",
+        "in": "query",
+        "schema": {
+          "anyOf": [
+            {
+              "type": "object",
+              "properties": {
+                "directory": {
+                  "anyOf": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                }
+              },
+              "additionalProperties": false
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "required": false,
+        "style": "deepObject",
+        "explode": true
+      }
+    ],
+    "security": [],
+    "responses": {
+      "200": {
+        "description": "Success",
+        "content": {
+          "application/octet-stream": {
+            "schema": {
+              "type": "string",
+              "format": "binary"
+            }
+          }
+        }
+      },
+      "400": {
+        "description": "InvalidRequestError",
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/InvalidRequestErrorEncoded"
+            }
+          }
+        }
+      },
+      "401": {
+        "description": "UnauthorizedError",
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/UnauthorizedErrorEncoded"
+            }
+          }
+        }
+      },
+      "404": {
+        "description": "FileNotFoundError | LocationNotFoundError",
+        "content": {
+          "application/json": {
+            "schema": {
+              "anyOf": [
+                {
+                  "$ref": "#/components/schemas/FileNotFoundErrorEncoded"
+                },
+                {
+                  "$ref": "#/components/schemas/LocationNotFoundErrorEncoded"
+                }
+              ]
+            }
+          }
+        }
+      }
+    },
+    "description": "Stream one file relative to the requested location with ETag, Last-Modified, and single-range HTTP Range support (206 Partial Content, 416 Range Not Satisfiable, and 304 Not Modified; multi-range and malformed Range headers fall back to 200).",
+    "summary": "Read file"
+  }
+}
+=== /api/fs/list ===
+{
+  "get": {
+    "tags": [
+      "filesystem"
+    ],
+    "operationId": "fs.list",
+    "parameters": [
+      {
+        "name": "location",
+        "in": "query",
+        "schema": {
+          "anyOf": [
+            {
+              "type": "object",
+              "properties": {
+                "directory": {
+                  "anyOf": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                }
+              },
+              "additionalProperties": false
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "required": false,
+        "style": "deepObject",
+        "explode": true
+      },
+      {
+        "name": "path",
+        "in": "query",
+        "schema": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "An absolute path or a path relative to the requested location. Defaults to the location directory."
+        },
+        "required": false
+      }
+    ],
+    "security": [],
+    "responses": {
+      "200": {
+        "description": "Success",
+        "content": {
+          "application/json": {
+            "schema": {
+              "type": "object",
+              "properties": {
+                "location": {
+                  "$ref": "#/components/schemas/Location.PublicRef"
+                },
+                "data": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/FileSystem.Entry"
+                  }
+                }
+              },
+              "required": [
+                "location",
+                "data"
+              ],
+              "additionalProperties": false
+            }
+          }
+        }
+      },
+      "400": {
+        "description": "InvalidRequestError",
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/InvalidRequestErrorEncoded"
+            }
+          }
+        }
+      },
+      "401": {
+        "description": "UnauthorizedError",
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/UnauthorizedErrorEncoded"
+            }
+          }
+        }
+      },
+      "404": {
+        "description": "FileNotFoundError | LocationNotFoundError",
+        "content": {
+          "application/json": {
+            "schema": {
+              "anyOf": [
+                {
+                  "$ref": "#/components/schemas/FileNotFoundErrorEncoded"
+                },
+                {
+                  "$ref": "#/components/schemas/LocationNotFoundErrorEncoded"
+                }
+              ]
+            }
+          }
+        }
+      }
+    },
+    "description": "List direct children using an absolute path or a path relative to the requested location, including parents and siblings outside its directory. Entry paths remain relative to the requested location; listing does not switch locations.",
+    "summary": "List directory"
+  }
+}
+=== Prompt.FileAttachment ===
+{
+  "type": "object",
+  "properties": {
+    "data": {
+      "$ref": "#/components/schemas/Prompt.Base64"
+    },
+    "mime": {
+      "type": "string"
+    },
+    "source": {
+      "$ref": "#/components/schemas/Prompt.FileSource"
+    },
+    "name": {
+      "type": "string"
+    },
+    "description": {
+      "type": "string"
+    },
+    "mention": {
+      "$ref": "#/components/schemas/Prompt.Mention"
+    }
+  },
+  "required": [
+    "data",
+    "mime",
+    "source"
+  ],
+  "additionalProperties": false
+}
+=== Session.Message.Shell ===
+{
+  "type": "object",
+  "properties": {
+    "id": {
+      "$ref": "#/components/schemas/Session.Message.ID"
+    },
+    "metadata": {
+      "type": "object"
+    },
+    "time": {
+      "type": "object",
+      "properties": {
+        "created": {
+          "type": "number"
+        },
+        "completed": {
+          "type": "number"
+        }
+      },
+      "required": [
+        "created"
+      ],
+      "additionalProperties": false
+    },
+    "type": {
+      "type": "string",
+      "enum": [
+        "shell"
+      ]
+    },
+    "shellID": {
+      "$ref": "#/components/schemas/Shell.ID"
+    },
+    "command": {
+      "type": "string"
+    },
+    "status": {
+      "type": "string",
+      "enum": [
+        "running",
+        "exited",
+        "timeout",
+        "killed"
+      ]
+    },
+    "exit": {
+      "anyOf": [
+        {
+          "type": "number"
+        },
+        {
+          "type": "string",
+          "enum": [
+            "Infinity",
+            "-Infinity",
+            "NaN"
+          ]
+        }
+      ]
+    },
+    "output": {
+      "type": "object",
+      "properties": {
+        "output": {
+          "type": "string"
+        },
+        "cursor": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "size": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "truncated": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "output",
+        "cursor",
+        "size",
+        "truncated"
+      ],
+      "additionalProperties": false
+    }
+  },
+  "required": [
+    "id",
+    "time",
+    "type",
+    "shellID",
+    "command",
+    "status"
+  ],
+  "additionalProperties": false
+}
+=== Session.Message.User ===
+{
+  "type": "object",
+  "properties": {
+    "id": {
+      "$ref": "#/components/schemas/Session.Message.ID"
+    },
+    "metadata": {
+      "type": "object"
+    },
+    "time": {
+      "type": "object",
+      "properties": {
+        "created": {
+          "type": "number"
+        }
+      },
+      "required": [
+        "created"
+      ],
+      "additionalProperties": false
+    },
+    "text": {
+      "type": "string"
+    },
+    "files": {
+      "type": "array",
+      "items": {
+        "$ref": "#/components/schemas/Prompt.FileAttachment"
+      }
+    },
+    "agents": {
+      "type": "array",
+      "items": {
+        "$ref": "#/components/schemas/Prompt.AgentAttachment"
+      }
+    },
+    "skills": {
+      "type": "array",
+      "items": {
+        "$ref": "#/components/schemas/Prompt.SkillAttachment"
+      }
+    },
+    "type": {
+      "type": "string",
+      "enum": [
+        "user"
+      ]
+    }
+  },
+  "required": [
+    "id",
+    "time",
+    "text",
+    "type"
+  ],
+  "additionalProperties": false
+}
+=== Session.Message.Assistant ===
+{
+  "type": "object",
+  "properties": {
+    "id": {
+      "$ref": "#/components/schemas/Session.Message.ID"
+    },
+    "metadata": {
+      "type": "object"
+    },
+    "time": {
+      "type": "object",
+      "properties": {
+        "created": {
+          "type": "number"
+        },
+        "streamed": {
+          "type": "number"
+        },
+        "completed": {
+          "type": "number"
+        }
+      },
+      "required": [
+        "created"
+      ],
+      "additionalProperties": false
+    },
+    "type": {
+      "type": "string",
+      "enum": [
+        "assistant"
+      ]
+    },
+    "agent": {
+      "$ref": "#/components/schemas/Agent.ID"
+    },
+    "model": {
+      "$ref": "#/components/schemas/Model.Ref"
+    },
+    "content": {
+      "type": "array",
+      "items": {
+        "anyOf": [
+          {
+            "$ref": "#/components/schemas/Session.Message.Assistant.Text"
+          },
+          {
+            "$ref": "#/components/schemas/Session.Message.Assistant.Reasoning"
+          },
+          {
+            "$ref": "#/components/schemas/Session.Message.Assistant.Tool"
+          }
+        ]
+      }
+    },
+    "snapshot": {
+      "type": "object",
+      "properties": {
+        "start": {
+          "$ref": "#/components/schemas/Snapshot.ID"
+        },
+        "end": {
+          "$ref": "#/components/schemas/Snapshot.ID"
+        },
+        "files": {
+          "type": "array",
+          "items": {
+            "$ref": "#/components/schemas/RelativePath"
+          }
+        }
+      },
+      "additionalProperties": false
+    },
+    "finish": {
+      "type": "string",
+      "enum": [
+        "stop",
+        "length",
+        "tool-calls",
+        "content-filter",
+        "error",
+        "unknown"
+      ]
+    },
+    "rawFinish": {
+      "type": "string"
+    },
+    "native": {
+      "$ref": "#/components/schemas/Session.Message.Native_3"
+    },
+    "cost": {
+      "$ref": "#/components/schemas/Money.USD"
+    },
+    "tokens": {
+      "$ref": "#/components/schemas/TokenUsage.Info"
+    },
+    "error": {
+      "$ref": "#/components/schemas/Session.StructuredError"
+    },
+    "retry": {
+      "$ref": "#/components/schemas/Session.Message.Assistant.Retry"
+    }
+  },
+  "required": [
+    "id",
+    "time",
+    "type",
+    "agent",
+    "model",
+    "content"
+  ],
+  "additionalProperties": false
+}

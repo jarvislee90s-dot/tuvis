@@ -1,0 +1,128 @@
+
+
+PID     : 30820
+PPID    : 42064
+Name    : bash.exe
+Created : 2026-10-30 08:45:57
+Exe     : D:\Program Files\Git\bin\..\usr\bin\bash.exe
+CmdLine : "D:\Program Files\Git\bin\..\usr\bin\bash.exe" -c "{ source '/c/Users/<USER>/.qoder-cn/shell-snapshots/snapsho
+          t-bash-1793320266175-f251g0.sh' 2>/dev/null || true; } && export PATH=\"${__QODER_BASH_PATH_PREFIX:+$__QODER_
+          BASH_PATH_PREFIX:}$PATH\" && { shopt -u extglob 2>/dev/null || true; } && eval 'powershell.exe -NoProfile -Ex
+          ecutionPolicy Bypass -Command \"& '\"'\"'C:\Temp\dsh-win-followup-20261030\probes\host_identity.ps1'\"'\"' *>
+          &1 | Out-String | Out-File -LiteralPath '\"'\"'C:\Temp\dsh-win-followup-20261030\logs\host_identity.txt'\"'\"
+          ' -Encoding utf8\" 2>&1; echo \"exit=$?\"; wc -c /c/Temp/dsh-win-followup-20261030/logs/host_identity.txt' < 
+          /dev/null && pwd -P >| /c/Users/<USER>/AppData/Local/Temp/qoder-3dc7-cwd"
+
+PID     : 41144
+PPID    : 43748
+Name    : powershell.exe
+Created : 2026-10-30 08:45:57
+Exe     : C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe
+CmdLine : C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe -NoProfile -ExecutionPolicy Bypass -Command "& 'C:\
+          Temp\dsh-win-followup-20261030\probes\host_identity.ps1' *>&1 | Out-String | Out-File -LiteralPath 'C:\Temp\d
+          sh-win-followup-20261030\logs\host_identity.txt' -Encoding utf8"
+
+PID     : 42064
+PPID    : 49032
+Name    : bash.exe
+Created : 2026-10-30 08:45:57
+Exe     : D:\Program Files\Git\bin\bash.exe
+CmdLine : "D:\Program Files\Git\bin\bash.exe" -c "{ source '/c/Users/<USER>/.qoder-cn/shell-snapshots/snapshot-bash-1793
+          320266175-f251g0.sh' 2>/dev/null || true; } && export PATH=\"${__QODER_BASH_PATH_PREFIX:+$__QODER_BASH_PATH_P
+          REFIX:}$PATH\" && { shopt -u extglob 2>/dev/null || true; } && eval 'powershell.exe -NoProfile -ExecutionPoli
+          cy Bypass -Command \"& '\"'\"'C:\Temp\dsh-win-followup-20261030\probes\host_identity.ps1'\"'\"' *>&1 | Out-St
+          ring | Out-File -LiteralPath '\"'\"'C:\Temp\dsh-win-followup-20261030\logs\host_identity.txt'\"'\"' -Encoding
+           utf8\" 2>&1; echo \"exit=$?\"; wc -c /c/Temp/dsh-win-followup-20261030/logs/host_identity.txt' < /dev/null &
+          & pwd -P >| /c/Users/<USER>/AppData/Local/Temp/qoder-3dc7-cwd"
+
+PID     : 43748
+PPID    : 30820
+Name    : bash.exe
+Created : 2026-10-30 08:45:57
+Exe     : D:\Program Files\Git\bin\..\usr\bin\bash.exe
+CmdLine : "D:\Program Files\Git\bin\..\usr\bin\bash.exe" -c "{ source '/c/Users/<USER>/.qoder-cn/shell-snapshots/snapsho
+          t-bash-1793320266175-f251g0.sh' 2>/dev/null || true; } && export PATH=\"${__QODER_BASH_PATH_PREFIX:+$__QODER_
+          BASH_PATH_PREFIX:}$PATH\" && { shopt -u extglob 2>/dev/null || true; } && eval 'powershell.exe -NoProfile -Ex
+          ecutionPolicy Bypass -Command \"& '\"'\"'C:\Temp\dsh-win-followup-20261030\probes\host_identity.ps1'\"'\"' *>
+          &1 | Out-String | Out-File -LiteralPath '\"'\"'C:\Temp\dsh-win-followup-20261030\logs\host_identity.txt'\"'\"
+          ' -Encoding utf8\" 2>&1; echo \"exit=$?\"; wc -c /c/Temp/dsh-win-followup-20261030/logs/host_identity.txt' < 
+          /dev/null && pwd -P >| /c/Users/<USER>/AppData/Local/Temp/qoder-3dc7-cwd"
+
+
+
+=== LISTENERS (all loopback) ===
+
+LocalAddress LocalPort OwningProcess  State
+------------ --------- -------------  -----
+::                 135          1728 Listen
+0.0.0.0            135          1728 Listen
+::                 445             4 Listen
+0.0.0.0           5040         12920 Listen
+::                5357             4 Listen
+127.0.0.1         8588         41284 Listen
+127.0.0.1         8590         41284 Listen
+127.0.0.1        10000         48032 Listen
+127.0.0.1        20241         18944 Listen
+127.0.0.1        27382         47768 Listen
+127.0.0.1        28317          5500 Listen
+127.0.0.1        28894          1348 Listen
+127.0.0.1        38656         44876 Listen
+127.0.0.1        41002         28252 Listen
+::1              41002         28252 Listen
+::               49664          1436 Listen
+0.0.0.0          49664          1436 Listen
+0.0.0.0          49665          1272 Listen
+::               49665          1272 Listen
+0.0.0.0          49666          2296 Listen
+::               49666          2296 Listen
+0.0.0.0          49667          3448 Listen
+::               49667          3448 Listen
+::               49668          4508 Listen
+0.0.0.0          49668          4508 Listen
+::1              49671          6336 Listen
+127.0.0.1        49714          5444 Listen
+127.0.0.1        49715          5444 Listen
+::               49741          1420 Listen
+0.0.0.0          49741          1420 Listen
+127.0.0.1        54630         16648 Listen
+127.0.0.1        54631         16648 Listen
+127.0.0.1        54677         28252 Listen
+127.0.0.1        56630         16648 Listen
+127.0.0.1        57630         28252 Listen
+127.0.0.1        58630          5452 Listen
+127.0.0.1        59022         40148 Listen
+
+
+=== OWNER OF EACH LISTENER (DSH only) ===
+=== INSTALL DIR / VERSION ===
+
+
+Exe             : C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe
+FileVersion     : 10.0.26100.8972 (WinBuild.160101.0800)
+ProductVersion  : 10.0.26100.8972
+CompanyName     : Microsoft Corporation
+FileDescription : Windows PowerShell
+
+
+
+
+
+Exe             : D:\Program Files\Git\bin\..\usr\bin\bash.exe
+FileVersion     : 
+ProductVersion  : 
+CompanyName     : 
+FileDescription : 
+
+
+
+
+
+Exe             : D:\Program Files\Git\bin\bash.exe
+FileVersion     : 2.56.0.windows.2
+ProductVersion  : 2.56.0.windows.2
+CompanyName     : The Git Development Community
+FileDescription : Git for Windows
+
+
+
+

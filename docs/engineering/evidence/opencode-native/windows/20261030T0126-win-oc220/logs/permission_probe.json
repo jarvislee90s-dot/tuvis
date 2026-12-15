@@ -1,0 +1,97 @@
+{
+  "sanitizedAt": "2026-10-30T01:31:58.951Z",
+  "sessA": "ses_e75919178ffe5NrL0eutd9cPYo",
+  "sessB": "ses_e75919169ffeUJppyING6weKOJ",
+  "steps": [
+    {
+      "step": "permission.evaluate",
+      "name": "read-a",
+      "status": 200,
+      "effect": "allow",
+      "id": "per_18a6f6672001aaxHPT73OqpoHb",
+      "body": "{\"data\":{\"id\":\"per_18a6f6672001aaxHPT73OqpoHb\",\"effect\":\"allow\"}}"
+    },
+    {
+      "step": "permission.evaluate",
+      "name": "edit-a",
+      "status": 200,
+      "effect": "allow",
+      "id": "per_18a6f667a001Fgjj7Xdzl41lT8",
+      "body": "{\"data\":{\"id\":\"per_18a6f667a001Fgjj7Xdzl41lT8\",\"effect\":\"allow\"}}"
+    },
+    {
+      "step": "permission.evaluate",
+      "name": "write-a",
+      "status": 200,
+      "effect": "allow",
+      "id": "per_18a6f667d0015Q5pYvDNUVeXM6",
+      "body": "{\"data\":{\"id\":\"per_18a6f667d0015Q5pYvDNUVeXM6\",\"effect\":\"allow\"}}"
+    },
+    {
+      "step": "permission.evaluate",
+      "name": "bash-a",
+      "status": 200,
+      "effect": "allow",
+      "id": "per_18a6f6681001byvlRfTUf3DuEW",
+      "body": "{\"data\":{\"id\":\"per_18a6f6681001byvlRfTUf3DuEW\",\"effect\":\"allow\"}}"
+    },
+    {
+      "step": "permission.evaluate",
+      "name": "external-dir-a",
+      "status": 200,
+      "effect": "allow",
+      "id": "per_18a6f6685001ybR3lLXeKIadnU",
+      "body": "{\"data\":{\"id\":\"per_18a6f6685001ybR3lLXeKIadnU\",\"effect\":\"allow\"}}"
+    },
+    {
+      "step": "permission.evaluate",
+      "name": "edit-b",
+      "status": 200,
+      "effect": "allow",
+      "id": "per_18a6f6689001JTbC0VRiHJjd18",
+      "body": "{\"data\":{\"id\":\"per_18a6f6689001JTbC0VRiHJjd18\",\"effect\":\"allow\"}}"
+    },
+    {
+      "step": "permission.list.after-evaluate",
+      "label": "A",
+      "status": 200,
+      "body": "{\"data\":[]}"
+    },
+    {
+      "step": "permission.list.after-evaluate",
+      "label": "B",
+      "status": 200,
+      "body": "{\"data\":[]}"
+    },
+    {
+      "step": "location.permission.list.after-evaluate",
+      "label": "A",
+      "status": 200,
+      "body": "{\"location\":{\"directory\":\"E:\\\\LLMproject\\\\oc-probe-20261030T0126\\\\测试 项目\\\\proj-a\"},\"data\":[]}"
+    },
+    {
+      "step": "location.permission.list.after-evaluate",
+      "label": "B",
+      "status": 200,
+      "body": "{\"location\":{\"directory\":\"E:\\\\LLMproject\\\\oc-probe-20261030T0126\\\\测试 项目\\\\proj-b\"},\"data\":[]}"
+    },
+    {
+      "step": "global.permission.list.after-evaluate",
+      "status": 200,
+      "body": "{\"location\":{\"directory\":\"C:\\\\Users\\\\%USER%\"},\"data\":[]}"
+    },
+    {
+      "step": "permission.list.final",
+      "label": "A",
+      "status": 200,
+      "body": "{\"data\":[]}"
+    },
+    {
+      "step": "permission.list.final",
+      "label": "B",
+      "status": 200,
+      "body": "{\"data\":[]}"
+    }
+  ],
+  "pendingFound": []
+}

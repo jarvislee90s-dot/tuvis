@@ -1,0 +1,64 @@
+{    "startedUtc":  "2026-10-30T05:19:28.2023631Z",
+    "servePid":  21832,
+    "port":  28934,
+    "passwordLength":  36,
+    "listenOnPort":  true,
+    "listenOwningPid":  21832,
+    "probes":  [
+                   {
+                       "label":  "with-env-password",
+                       "status":  200,
+                       "body":  "{\"version\":\"2.2.2\",\"pid\":21832,\"hostname\":\"<HOST>\",\"urls\":[\"http://127.0.0.1:28934\"],\"paths\":{\"tmp\":\"E:\\\\LLMproject\\\\oc-probe-ext-20261030T0449\\\\tmp\\\\opencode\"},\"capabilities\":{\"persistentPty\":true}}"
+                   },
+                   {
+                       "label":  "no-auth",
+                       "status":  401,
+                       "body":  "?????????: (401) ?????"
+                   },
+                   {
+                       "label":  "wrong-password",
+                       "status":  401,
+                       "body":  "?????????: (401) ?????"
+                   },
+                   {
+                       "label":  "openapi-no-auth",
+                       "status":  401,
+                       "body":  "?????????: (401) ?????"
+                   }
+               ],
+    "managedServiceProbe":  {
+                                "label":  "managed-service-still-ok",
+                                "status":  200,
+                                "body":  "{\"version\":\"2.2.2\",\"pid\":23244,\"hostname\":\"<HOST>\",\"urls\":[\"http://127.0.0.1:28933\"],\"paths\":{\"tmp\":\"E:\\\\LLMproject\\\\oc-probe-ext-20261030T0449\\\\tmp\\\\opencode\"},\"capabilities\":{\"persistentPty\":true}}"
+                            },
+    "stateFileChanged":  false,
+    "configFileChanged":  false,
+    "processes":  [
+                      {
+                          "pid":  15476,
+                          "ppid":  19904,
+                          "cmd":  "\"C:\\Users\\bunny\\AppData\\Roaming\\npm\\node_modules\\@opencode\\cli\\bin\\opencode.exe\""
+                      },
+                      {
+                          "pid":  41996,
+                          "ppid":  15476,
+                          "cmd":  "C:\\Users\\bunny\\AppData\\Roaming\\npm\\node_modules\\@opencode\\cli\\bin\\opencode.exe serve --service"
+                      },
+                      {
+                          "pid":  23244,
+                          "ppid":  15496,
+                          "cmd":  "C:\\Users\\bunny\\AppData\\Roaming\\npm\\node_modules\\@opencode\\cli\\bin\\opencode.exe serve --service"
+                      },
+                      {
+                          "pid":  39316,
+                          "ppid":  28568,
+                          "cmd":  "\"C:\\Users\\bunny\\AppData\\Roaming\\npm\\\\node_modules\\@opencode\\cli\\bin\\opencode.exe\" --server http://127.0.0.1:28933"
+                      },
+                      {
+                          "pid":  21832,
+                          "ppid":  47684,
+                          "cmd":  "\"C:\\Users\\bunny\\AppData\\Roaming\\npm\\node_modules\\@opencode\\cli\\bin\\opencode.exe\" serve --port 28934 --hostname 127.0.0.1 "
+                      }
+                  ],
+    "portReleasedAfterKill":  true
+}

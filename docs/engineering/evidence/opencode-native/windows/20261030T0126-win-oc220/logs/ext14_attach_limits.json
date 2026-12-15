@@ -1,0 +1,116 @@
+{
+  "runId": "R5-ATTACH-1793339422883",
+  "startedAt": "2026-10-30T05:50:22.883Z",
+  "steps": [
+    {
+      "name": "size-8MiB",
+      "fileBytes": 8388608,
+      "status": 200,
+      "ms": 591,
+      "responseBytes": 11185175,
+      "inline": [
+        {
+          "mime": "text/plain",
+          "dataLength": 11184812,
+          "source": "uri"
+        }
+      ],
+      "error": null
+    },
+    {
+      "name": "size-16MiB",
+      "fileBytes": 16777216,
+      "status": 200,
+      "ms": 2195,
+      "responseBytes": 22369990,
+      "inline": [
+        {
+          "mime": "text/plain",
+          "dataLength": 22369624,
+          "source": "uri"
+        }
+      ],
+      "error": null
+    },
+    {
+      "name": "size-24MiB",
+      "fileBytes": 25165824,
+      "status": 400,
+      "ms": 10,
+      "responseBytes": 176,
+      "inline": null,
+      "error": "InvalidRequestError:Attachment exceeds the 20971520 byte limit: file:///E:/LLMproject/oc-probe-r5-20261030T0543/project/r5-size-24mib.txt"
+    },
+    {
+      "name": "size-48MiB",
+      "fileBytes": 50331648,
+      "status": 400,
+      "ms": 8,
+      "responseBytes": 176,
+      "inline": null,
+      "error": "InvalidRequestError:Attachment exceeds the 20971520 byte limit: file:///E:/LLMproject/oc-probe-r5-20261030T0543/project/r5-size-48mib.txt"
+    },
+    {
+      "name": "data-uri-8MiB",
+      "requestBytes": 11184812,
+      "status": 200,
+      "ms": 741,
+      "inline": [
+        {
+          "mime": "text/plain",
+          "dataLength": 11184812,
+          "source": "inline"
+        }
+      ],
+      "error": null
+    },
+    {
+      "name": "data-uri-24MiB",
+      "requestBytes": 33554432,
+      "status": 400,
+      "ms": 3013,
+      "inline": null,
+      "error": "InvalidRequestError:Attachment exceeds the 20971520 byte limit: inline attachment"
+    },
+    {
+      "name": "acl-denied-file",
+      "icacls": "�Ѵ������ļ�: E:\\LLMproject\\oc-probe-r5-20261030T0543\\project\\r5-acl-denied.txt �ѳɹ����� 1 ���ļ�; ���� 0 ���ļ�ʱʧ��",
+      "powershellCanRead": "DENIED: UnauthorizedAccessException",
+      "promptStatus": 400,
+      "promptError": "InvalidRequestError:Unable to read attachment: file:///E:/LLMproject/oc-probe-r5-20261030T0543/project/r5-acl-denied.txt",
+      "note": "the service runs as the same user; a Deny ACE on the file should block it too"
+    },
+    {
+      "name": "acl-restored",
+      "icacls": "�Ѵ������ļ�: E:\\LLMproject\\oc-probe-r5-20261030T0543\\project\\r5-acl-denied.txt �ѳɹ����� 1 ���ļ�; ���� 0 ���ļ�ʱʧ��",
+      "readableNow": "DENIED"
+    },
+    {
+      "name": "patch-delete-after-delivery",
+      "queuedId": "msg_18b5c1957001voIEx59zmRVTDL",
+      "inboxBefore": [
+        {
+          "id": "msg_18b5c1957001voIEx59zmRVTDL",
+          "delivery": "queue"
+        }
+      ],
+      "deliveredAfterMs": 1869,
+      "inMessageList": 200,
+      "messageText": "QUEUED-THEN-DELIVERED",
+      "patchStatus": 409,
+      "patchError": "ConflictError:Pending input cannot change to steer: msg_18b5c1957001voIEx59zmRVTDL",
+      "deleteStatus": 204,
+      "deleteError": null
+    },
+    {
+      "name": "acl-reset-followup",
+      "note": "上一行的 /remove:d 只删掉 Deny ACE，但 /inheritance:r 已移除继承的 Allow ACE，文件变成无任何权限；补 /reset 恢复继承",
+      "icaclsReset": "done",
+      "readableAfterReset": "see console",
+      "productImplication": "ACL 拒绝读取与文件不存在返回同一个 400 Unable to read attachment，兔维斯无法区分两种原因；另外对测试文件改 ACL 必须用 /reset 而不是 /remove:d 才能复原"
+    }
+  ],
+  "session": "ses_e74a4074cffetX9a0ccfE1wqIm",
+  "endedAt": "2026-10-30T05:50:32.844Z",
+  "aclRestoredAt": "2026-10-30T13:5x (icacls /reset)"
+}

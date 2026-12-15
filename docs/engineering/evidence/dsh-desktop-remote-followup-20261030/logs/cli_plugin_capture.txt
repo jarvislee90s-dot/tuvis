@@ -1,0 +1,103 @@
+DSH_HOME=E:\LLMproject\dsh-followup-20261030\影子 Home 空格
+PROFILE=E:\LLMproject\dsh-followup-20261030\影子 Home 空格\profiles\tuvisprobe
+PLUGIN=E:\LLMproject\dsh-followup-20261030\测试 插件\dsh-tuvis-probe-bundle
+SNAPSHOT cap_00_before
+COPIED C:\Temp\dsh-win-followup-20261030\evidence\profile_before
+===== ADD bundle plugin =====
+CMD: "D:\Program Files\Deepseek-Harness\resources\runtime\cli\bin\dsh.cmd" plugin --profile tuvisprobe add --offline E:\LLMproject\dsh-followup-20261030\测试 插件\dsh-tuvis-probe-bundle
+[WARN] The store at %USERPROFILE%\AppData\Local\pnpm\store\v11 is not used because packages cannot be hard linked from it into this project. Using the store at E:\.pnpm-store\v11 instead. Set storeDir to choose the store.
+✓ Lockfile passes supply-chain policies (verified 37s ago)
+Already up to date
+
+dependencies:
++ dsh-tuvis-probe-bundle link:E:/LLMproject/dsh-followup-20261030/测试 插件/dsh-tuvis-probe-bundle
+
+Done in 362ms using pnpm v11.28.5
+
+EXIT: 0
+
+SNAPSHOT cap_01_after_add
+COPIED C:\Temp\dsh-win-followup-20261030\evidence\profile_after_add
+===== PACKAGE.JSON AFTER ADD =====
+{
+  "name": "dsh-profile-tuvisprobe",
+  "private": true,
+  "dsh": {
+    "profile": {
+      "bundles": [
+        "@deepseek-ai/dsh-base",
+        "dsh-tuvis-probe-bundle"
+      ]
+    }
+  },
+  "dependencies": {
+    "dsh-tuvis-probe-bundle": "link:E:/LLMproject/dsh-followup-20261030/娴嬭瘯 鎻掍欢/dsh-tuvis-probe-bundle"
+  }
+}
+
+===== CORDIS.PATCH.YML AFTER ADD (head) =====
+# Your patch layer for this dsh profile, applied after every bundle layer:
+# a top-level YAML array of loader patch entries (id-targeted config
+# overrides, disables, and insert lists; `!!js` expressions allowed).
+[]
+===== NODE_MODULES TOP =====
+
+Mode   Name                          LinkType Target                                                            
+----   ----                          -------- ------                                                            
+d----- .pnpm                                  {}                                                                
+d----l dsh-tuvis-probe-bundle        Junction {E:\LLMproject\dsh-followup-20261030\测试 插件\dsh-tuvis-probe-bundle}
+-a---- .modules.yaml                          {}                                                                
+-a---- .pnpm-workspace-state-v1.json          {}                                                                
+
+
+===== DUMP-CONFIG AFTER ADD =====
+# == dsh-tuvis-probe-bundle
+
+- id: tuvis-probe-bundle
+
+  name: dsh-tuvis-probe-bundle
+
+DUMP_EXIT: 0
+
+===== REMOVE bundle plugin =====
+CMD: "D:\Program Files\Deepseek-Harness\resources\runtime\cli\bin\dsh.cmd" plugin --profile tuvisprobe remove dsh-tuvis-probe-bundle
+[WARN] The store at %USERPROFILE%\AppData\Local\pnpm\store\v11 is not used because packages cannot be hard linked from it into this project. Using the store at E:\.pnpm-store\v11 instead. Set storeDir to choose the store.
+✓ Lockfile passes supply-chain policies (verified 1s ago)
+Already up to date
+
+dependencies:
+- dsh-tuvis-probe-bundle link:E:/LLMproject/dsh-followup-20261030/测试 插件/dsh-tuvis-probe-bundle
+
+Done in 342ms using pnpm v11.28.5
+
+EXIT: 0
+
+SNAPSHOT cap_02_after_remove
+COPIED C:\Temp\dsh-win-followup-20261030\evidence\profile_after_remove
+===== PACKAGE.JSON AFTER REMOVE =====
+{
+  "name": "dsh-profile-tuvisprobe",
+  "private": true,
+  "dsh": {
+    "profile": {
+      "bundles": [
+        "@deepseek-ai/dsh-base"
+      ]
+    }
+  }
+}
+
+===== NODE_MODULES TOP AFTER REMOVE =====
+
+Mode   Name                          LinkType Target                                                            
+----   ----                          -------- ------                                                            
+d----- .pnpm                                  {}                                                                
+d----l dsh-tuvis-probe-bundle        Junction {E:\LLMproject\dsh-followup-20261030\测试 插件\dsh-tuvis-probe-bundle}
+-a---- .modules.yaml                          {}                                                                
+-a---- .pnpm-workspace-state-v1.json          {}                                                                
+
+
+===== DUMP-CONFIG AFTER REMOVE =====
+DUMP_EXIT: 0
+
+

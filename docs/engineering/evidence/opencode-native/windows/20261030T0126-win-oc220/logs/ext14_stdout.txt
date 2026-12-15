@@ -1,0 +1,9 @@
+size-8MiB: status=200/- err=
+size-16MiB: status=200/- err=
+size-24MiB: status=400/- err=InvalidRequestError:Attachment exceeds the 20971520 byte limit: file:/
+size-48MiB: status=400/- err=InvalidRequestError:Attachment exceeds the 20971520 byte limit: file:/
+data-uri-8MiB: status=200/- err=
+data-uri-24MiB: status=400/- err=InvalidRequestError:Attachment exceeds the 20971520 byte limit: inline
+acl-denied-file: status=400/- err=InvalidRequestError:Unable to read attachment: file:///E:/LLMproject/o
+acl-restored: status=undefined/- err=
+patch-delete-after-delivery: status=409/204 err=ConflictError:Pending input cannot change to steer: msg_18b5c1957001vo

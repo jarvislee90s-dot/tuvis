@@ -1,0 +1,2388 @@
+{
+  "runId": "20261030T0126-win-oc220",
+  "generatedAt": "2026-10-30T01:40:00Z",
+  "scope": "OpenCode Windows 原生消息交互前置探测（含第二/三/四轮补测与扩展项）。只探测与取证，不实施 Windows 产品代码，不修改 Mac 设计/计划；不构成 Windows 全链验收，不构成 G1 或双平台产品验收通过。（2026-10-31 收口：整理五轮 + 就地修正 + 导出最小脱敏证据包 + 两项补充实验；不评价任何兔维斯代码。）",
+  "context": {
+    "repo": {
+      "path": "E:/LLMproject/Github/tuvis-worktree3",
+      "branch": "main",
+      "head": "db29c77ef838cffd8ef9666b7bd28efc5412e5e6",
+      "remoteConfigured": false
+    },
+    "presentDocs": [
+      "AGENTS.md",
+      "docs/MASTER-PLAN.md",
+      ".agents/skills/win-console-inject-probe/SKILL.md",
+      "four supplied Mac docs (design/plan/report/evidence)"
+    ],
+    "issue188": "not fetched; no remote configured and network fetch not attempted",
+    "suppliedDocs": [
+      "C:/Users/%USER%/Downloads/补充文档/2026-10-29-CLI整组答题与双端一致性顶层设计.md",
+      "C:/Users/%USER%/Downloads/补充文档/2026-10-29-OpenCode原生消息交互专项设计.md",
+      "C:/Users/%USER%/Downloads/补充文档/2026-10-29-OpenCode-macOS原生交互首批实施计划.md",
+      "C:/Users/%USER%/Downloads/补充文档/2026-10-29-OpenCode-macOS原生交互探测.md"
+    ],
+    "missingMachineFragments": [
+      "Mac results.json",
+      "Mac schema fragments (referenced by the Mac report but not supplied)"
+    ],
+    "note": "Four Mac docs supplied on 2026-10-30 and read; machine-readable Mac results/schema fragments still missing. Report corrected in sections 2.2, 2.3, 5.1, 5.5, 7, 8, 9."
+  },
+  "environment": {
+    "os": "Windows 10.0.26200.9711 (Build 26200)",
+    "architecture": "AMD64",
+    "powershell": "5.1.26100.9711 Desktop",
+    "terminalHost": "conhost + cmd.exe /k opencode for the test TUI; agent shell Git Bash with TERM=xterm-256color; WT_SESSION empty",
+    "node": "v26.8.1",
+    "pnpm": "11.13.0",
+    "opencodeInitial": {
+      "version": "2.2.0",
+      "installSource": "npm global @opencode/cli@2.2.0 (opencode-ai@1.18.34 also installed)",
+      "shim": "%USERPROFILE%/AppData/Roaming/npm/opencode.cmd",
+      "realExecutable": "%USERPROFILE%/AppData/Roaming/npm/node_modules/@opencode/cli/bin/opencode.exe",
+      "bytes": 253303688,
+      "mtime": "2026-10-29T11:11:42+08:00"
+    },
+    "opencodeAfterAutoUpdate": {
+      "version": "2.2.2",
+      "bytes": 254943112,
+      "mtime": "2026-10-30T09:36:24+08:00",
+      "note": "Self-update occurred during the W3 restart window; not an intentional upgrade. CLI and service both report 2.2.2 afterwards."
+    },
+    "defaultPaths": {
+      "home": "%USERPROFILE%",
+      "data": "%USERPROFILE%/.local/share/opencode",
+      "cache": "%USERPROFILE%/.cache/opencode",
+      "config": "%USERPROFILE%/.config/opencode",
+      "state": "%USERPROFILE%/.local/state/opencode",
+      "tmp": "%TEMP%/opencode",
+      "db": "%USERPROFILE%/.local/share/opencode/opencode.db"
+    }
+  },
+  "isolation": {
+    "OPENCODE_TEST_HOME": {
+      "supported": true,
+      "effect": "changes only the reported home path; data/cache/config/state/tmp/db remain under the real user profile/temp",
+      "sufficientForIsolation": false
+    },
+    "XDG": {
+      "supported": true,
+      "vars": [
+        "XDG_CONFIG_HOME",
+        "XDG_DATA_HOME",
+        "XDG_STATE_HOME",
+        "XDG_CACHE_HOME"
+      ],
+      "effect": "relocates config/data/state/cache/bin/log/repos/db under the test root",
+      "proof": "opencode debug paths under full env; all paths under E:/LLMproject/oc-probe-20261030T0126"
+    },
+    "TEMP_TMP": {
+      "supported": true,
+      "effect": "tmp resolves under the test root when TEMP/TMP are set"
+    },
+    "residualLeakage": [
+      "HOME remains the real user home; the test server watched %USERPROFILE%/.claude/skills and %USERPROFILE%/.agents/skills (read-only).",
+      "The executable and auto-updater are shared; XDG does not isolate the binary or the updater."
+    ]
+  },
+  "service": {
+    "topology": "TUI CLI process spawns a child `opencode serve --service`; the TUI process supervises and auto-restarts the service.",
+    "initialPids": {
+      "cmd": 13544,
+      "tui": 9836,
+      "service": 23396
+    },
+    "defaultPort": 28894,
+    "defaultPortConflict": {
+      "observed": "starting an isolated instance without a port override attempted 127.0.0.1:28894 and failed with `Managed service port 28894 on 127.0.0.1 is already in use by another process`",
+      "conclusion": "default port is fixed, not dynamic"
+    },
+    "configuredTestPort": 28931,
+    "configFile": {
+      "path": "xdg-config/opencode/service.json",
+      "fields": [
+        "port",
+        "password"
+      ],
+      "note": "port+password; persistent password. Mac report also uses config/opencode/service.json for service set port; Mac config password presence not stated."
+    },
+    "stateFile": {
+      "path": "xdg-state/opencode/service.json",
+      "fields": [
+        "id",
+        "version",
+        "url",
+        "pid",
+        "password"
+      ],
+      "note": "runtime registration; Mac report says state service.json is 0600; Windows DACL is not protected (see acl)."
+    },
+    "infoEndpoint": {
+      "path": "/api/info",
+      "status": 200,
+      "fields": [
+        "version",
+        "pid",
+        "hostname",
+        "urls",
+        "paths.tmp",
+        "capabilities.persistentPty"
+      ],
+      "noStartTime": true,
+      "apiInfoPidPath": "/api/info.pid -> 404; Mac report also uses GET /api/info pid, so this is not a platform difference."
+    },
+    "auth": {
+      "scheme": "HTTP Basic",
+      "username": "opencode",
+      "noAuth": "401, WWW-Authenticate: Basic realm=\"Secure Area\", body {\"_tag\":\"UnauthorizedError\",\"message\":\"Authentication required\"}",
+      "wrongPassword": "401 same shape",
+      "wrongUserCorrectPassword": "401 same shape",
+      "bearerCorrectPassword": "401 same shape",
+      "correct": "200 /api/info"
+    },
+    "acl": {
+      "testStateAndConfig": "owner current user, DACL not protected; inherited Authenticated Users:Modify from the E: test root; any authenticated local user could read/modify the test service.json",
+      "defaultStateFile": "owner current user, DACL not protected; two non-current-user/non-current-group local-or-domain SIDs have ReadAndExecute; otherPrincipalCanRead=true",
+      "defaultDataDir": "same two other SIDs ReadAndExecute",
+      "defaultConfigDir": "current user/SYSTEM/<USER>istrators only",
+      "note": "OpenCode does not set a protected owner-only DACL; exposure is inherited from the containing profile/test directory. SIDs/account names were not printed."
+    }
+  },
+  "locationAndPathSemantics": {
+    "deepObjectParameter": "GET /api/location, /api/form, /api/permission/request, /api/fs/* use query style deepObject: location[directory]=<value>; a plain location=<value> is 400.",
+    "noParameterDefault": "C:/Users/<user> (HOME), not the TUI launch directory",
+    "variants": {
+      "exactBackslash": {
+        "sessionListCount": 1,
+        "locationProjectID": "892fab529810f2d046a240ce188e20e25c37fc3d",
+        "status": 200
+      },
+      "forwardSlash": {
+        "sessionListCount": 1,
+        "projectID": "892fab529810f2d046a240ce188e20e25c37fc3d",
+        "status": 200,
+        "note": "normalized to backslash"
+      },
+      "trailingBackslash": {
+        "sessionListCount": 0,
+        "status": 200,
+        "note": "not normalized by session.list"
+      },
+      "lowercaseDrive": {
+        "sessionListCount": 0,
+        "projectID": "ee3e7ddc73d08cbc3d6bd624baed5737bf3529b9",
+        "status": 200,
+        "note": "same physical directory produced a different projectID"
+      },
+      "fileUri": {
+        "sessionList": 500,
+        "fsRead": 404,
+        "locationResolvedAsLiteral": "file:\\E:\\...",
+        "projectCanonical": "C:\\Users\\<user>\\file:\\E:\\..."
+      }
+    },
+    "sessionScoping": "API operations are session-ID scoped; two sessions in the same directory had independent forms; POST /api/session/{B2}/view {idle:0} returned 204 and did not change A2's form.",
+    "foregroundPointer": "GET /api/session/active returned {\"data\":{}} throughout; no desktop foreground pointer was observed."
+  },
+  "sessionsAndMessages": {
+    "persistAcrossServiceRestart": true,
+    "sessionCountBeforeAfter": {
+      "before": 6,
+      "after": 6
+    },
+    "messagePersistence": "Session D messages (user + assistant + tool call) were still readable after restart.",
+    "messagePagination": "/api/session/{id}/message supports limit/order/cursor/type and returns {data,cursor:{previous,next}}."
+  },
+  "forms": {
+    "operations": {
+      "create": "POST /api/session/{id}/form -> 200 {data: Form.Info}",
+      "listSession": "GET /api/session/{id}/form -> 200 {data:[...]}",
+      "listLocation": "GET /api/form?location[directory]=<dir> -> 200 {location,data}",
+      "listGlobal": "GET /api/form -> 200 {location:{directory:HOME},data:[]} (misses project pendings)",
+      "get": "GET /api/session/{id}/form/{formID} -> 200 {data: Form.Detail}",
+      "reply": "POST .../reply {answer:{...}} -> 204; state answered with answer",
+      "cancel": "DELETE .../form/{formID}?message=... -> 204; state cancelled with message",
+      "repeatReply": "409 FormAlreadySettledError"
+    },
+    "persistence": {
+      "pending": "lost on service restart (404, list empty)",
+      "answered": "lost on service restart (404, list empty)",
+      "cancelled": "lost on service restart (404, list empty)",
+      "conclusion": "forms are runtime/in-memory, not durable across service generations"
+    },
+    "sampleCounts": {
+      "createAndReply": 3,
+      "createAndCancel": 2,
+      "sameDirIndependent": 2
+    }
+  },
+  "permissions": {
+    "evaluateEndpoint": "POST /api/session/{id}/permission is `Evaluate and, when approval is required, create a permission request`.",
+    "emptyRuleset": "read/edit/write/bash/external_directory all returned effect=allow; no pending request was created.",
+    "askRule": "PATCH /api/session/{id} {permissions:[{action:\"edit\",resource:\"*\",effect:\"ask\"}]} then create edit -> effect=ask; pending request visible in session and location lists.",
+    "reply": {
+      "once": "204; pending list empty; GET request 404",
+      "reject": "204; pending list empty",
+      "repeat": "404 PermissionNotFoundError"
+    },
+    "persistence": "pending permission lost on service restart (404, list empty).",
+    "realToolTriggered": "not observed: a real model shell tool call succeeded without creating a pending permission; session.shell also did not create one even with a bash:ask rule. The action names used by tool execution are not confirmed."
+  },
+  "inboxQueue": {
+    "steer": "POST /api/session/{id}/prompt {text,delivery:\"steer\"} -> 200; inbox item delivered",
+    "queue": "POST ... {delivery:\"queue\"} -> 200 {data: Session.Inbox.User}; inbox list shows the item",
+    "cancel": "DELETE /api/session/{id}/inbox/{inboxID} -> 204; inbox empty; the queued text does not appear in message list",
+    "repeatCancel": "DELETE same id -> 204 (idempotent)",
+    "conclusion": "native queue and unconsumed cancel work on Windows 2.2.x"
+  },
+  "events": {
+    "endpoint": "GET /api/event",
+    "status": 200,
+    "contentType": "text/event-stream",
+    "heartbeat": ": heartbeat",
+    "capturedEvents": 53,
+    "eventTypes": [
+      "server.connected",
+      "session.created",
+      "session.inbox.enqueued",
+      "session.inbox.delivered",
+      "session.inbox.cancelled",
+      "session.execution.started",
+      "session.execution.succeeded",
+      "session.execution.failed",
+      "session.step.started",
+      "session.step.ended",
+      "session.step.failed",
+      "session.tool.input.started",
+      "session.tool.input.ended",
+      "session.tool.called",
+      "session.tool.progress",
+      "session.tool.success",
+      "session.reasoning.started",
+      "session.reasoning.delta",
+      "session.reasoning.ended",
+      "session.thinking... (subset)",
+      "form.created",
+      "form.replied",
+      "form.cancelled",
+      "shell.created",
+      "session.shell.started",
+      "session.shell.ended",
+      "shell.exited",
+      "session.usage.updated",
+      "project.updated"
+    ],
+    "locationCoverage": "events included location E:/LLMproject/oc-probe-20261030T0126/测试 项目/proj-a, not only HOME",
+    "sseAcrossRestart": "not tested (no long-lived SSE connection was kept across the restart); old-connection mixing remains C"
+  },
+  "fs": {
+    "readEndpoint": "GET /api/fs/read/*",
+    "relative": "200 with marker content",
+    "absoluteBackslash": "200",
+    "absoluteForwardSlash": "200",
+    "absoluteLowercaseDrive": "200",
+    "fileUri": "404 FileNotFoundError",
+    "noLocationRelative": "404 FileNotFoundError (defaults HOME)",
+    "listEndpoint": "GET /api/fs/list supports location and path"
+  },
+  "shell": {
+    "implementation": "/usr/bin/bash (Git Bash)",
+    "pwd": "/e/LLMproject/oc-probe-20261030T0126/测试 项目/proj-a",
+    "cat": "exit 0, returned marker + second line",
+    "type": "exit 1, `/usr/bin/bash: line 1: type: probe-file.txt: not found`",
+    "conclusion": "Windows native shell tool is Git Bash, not cmd/PowerShell; command semantics/paths differ from macOS."
+  },
+  "realModelTurn": {
+    "model": "opencode/big-pickle (free, public apiKey)",
+    "samples": 2,
+    "first": "accepted 200; assistant reasoning + shell tool call `cat probe-file.txt`; tool content `WIN-FS-MARKER-...` + second line; exit 0; finish tool-calls",
+    "followup": "next step failed provider.free-limit HTTP 429; retryAfterMs ≈ 81,627,000 (~22.7h)",
+    "second": "queue session BLOCKER prompt also failed provider.free-limit 429",
+    "conclusion": "tool-call path and file read succeeded; complete assistant text answer not achieved. Do not claim full Q&A closure."
+  },
+  "restart": {
+    "performed": 1,
+    "reasonNotRepeated": "the shared binary auto-updated and the user's original service generation changed; repeating service control would risk the user's service again.",
+    "before": {
+      "serviceIDPrefix": "9ec36abf",
+      "version": "2.2.0",
+      "pid": 23396,
+      "port": 28931,
+      "passwordHash": "8b38d83fc4289d61",
+      "configPasswordHash": "8b38d83fc4289d61"
+    },
+    "after": {
+      "serviceIDPrefix": "6eeb0d84",
+      "version": "2.2.2",
+      "pid": 46852,
+      "port": 28931,
+      "passwordHash": "8b38d83fc4289d61",
+      "configPasswordHash": "8b38d83fc4289d61"
+    },
+    "changes": {
+      "port": false,
+      "serviceID": true,
+      "pid": true,
+      "password": false,
+      "version": true
+    },
+    "oldPasswordAfterRestart": "200 (old credential still valid)",
+    "wrongPasswordAfterRestart": "401",
+    "tuiSurvived": true,
+    "serviceAutoRestartedByTui": true,
+    "pendingFormsAndPermissions": "lost",
+    "completedForms": "also lost",
+    "sessionsAndMessages": "persisted"
+  },
+  "autoUpdateIncident": {
+    "timeline": [
+      "2026-10-30T09:36:24+08:00 binary replaced: 2.2.0 253303688 -> 2.2.2 254943112",
+      "2026-10-30T09:36:37+08:00 isolated service restarted as PID 46852 (child of TUI 9836, port 28931)",
+      "2026-10-30T09:36:48+08:00 user's original service/TUI generation replaced: PID 1348 (started 2026-10-29 11:13) -> TUI 17648 / service 31812, port 28894, version 2.2.2"
+    ],
+    "intent": "Only the isolated service was targeted with `opencode service stop`; no intentional upgrade and no intentional user-service stop.",
+    "fact": "The user's original service generation did change and now runs 2.2.2; port 28894 is listening. The exact causal chain (auto-updater vs service stop) is not proven.",
+    "impact": "XDG isolation does not isolate the shared executable/updater; auto-update can change all generations. Report to main Agent before further Windows service-control probes.",
+    "recommendation": "Pin the version and disable auto-update for probes; validate OPENCODE_DISABLE_AUTOUPDATE (string present in the binary) in a dedicated environment before relying on it."
+  },
+  "openapi": {
+    "openapi": "3.1.0",
+    "title": "opencode HttpApi",
+    "apiVersion": "0.0.1",
+    "v220": {
+      "paths": 130,
+      "operations": 156,
+      "sha256": "b1f2a83ae35e8d00dd9dd366bda0b3785459e465432f8c887570ac3acb87aaf9"
+    },
+    "v222": {
+      "paths": 134,
+      "operations": 162,
+      "sha256": "36123de659d9cc9419f36dce2ba23ac8224aeeb0cf8941861a774177fb90612f"
+    },
+    "diff": {
+      "added": 18,
+      "removed": 12,
+      "note": "persistent-pty and schedule routes added; operationId renames for persistent-pty/log",
+      "targetOperationsUnchangedExceptEvent": true,
+      "eventChanged": "event type enum expanded; path/auth/SSE behavior measured unchanged"
+    },
+    "macV2022": {
+      "paths": 116,
+      "schemaSha256Prefix": "540fdf56",
+      "note": "from supplied Mac report; raw Mac results/schema fragments not supplied"
+    }
+  },
+  "blockers": {
+    "codeBlockers": [],
+    "environmentBlockers": [
+      "free model limit HTTP 429 (retryAfter ≈ 22.7h) prevented a complete assistant answer",
+      "no user model/provider credentials were used; no --standalone/--server credential probe",
+      "shared auto-updater and user-service restart limited restart sampling to one"
+    ],
+    "deliveryBlockers": [
+      "required Mac design/plan/evidence docs are absent locally"
+    ]
+  },
+  "untested": [
+    "complete real Q&A turn with final assistant text (blocked by free-limit 429)",
+    "real model-triggered permission request and once/reject (shell tool call succeeded without a pending request)",
+    "permission rule semantics beyond edit:ask (only edit ask was used)",
+    "SSE connection behavior across a service restart / old-generation event mixing",
+    "--standalone external credentials and --server modes",
+    "simultaneous answering by two clients, fault injection, full mobile tunnel, post-implementation regression",
+    "screen-read/visual TUI verification (no screen evidence was used; no screen-read conclusion is claimed)",
+    "cross-version OpenAPI comparison to macOS 2.0.22 (Mac schema/evidence missing locally)",
+    "round4 后剩余项见 conclusion.C 与报告 §8.3"
+  ],
+  "conclusion": {
+    "A_reuseMacWithPlatformWork": [
+      "HTTP Basic auth with user opencode",
+      "runtime service registration/service.json and /api/info",
+      "session-ID-scoped reads, messages, prompt, inbox queue/cancel",
+      "form create/list/get/reply/cancel and terminal state",
+      "permission evaluate/list/get/reply once/reject",
+      "SSE event stream with heartbeats and non-HOME locations",
+      "fs.read for relative/absolute paths",
+      "Mac report M2/M3/M4/M6/M7 core paths align with Windows at the path/field level; Windows confirmed the same Basic/auth/service/session/message/inbox/form/permission/event surfaces.",
+      "Form required/when/hidden/empty-string/unknown-key/type/mixed rules match Mac task-0 on Windows 2.2.2 (string fields).",
+      "Caller-supplied msg_ id strong association: steer response == message id, queue response == inbox id, same text gets different ids.",
+      "SSE reconnect does not replay completed form events; cursor-only pagination returns 5 unique messages; cursor+order is 400.",
+      "Two TUIs in the same directory share the same service generation (id/pid/port unchanged).",
+      "Prompt attachments use runtime files[].uri (file:// accepted; bare path 400); this matches Mac task-0 despite the OpenAPI data/mime/source shape.",
+      "Windows standalone writes no service.json, starts a private serve --stdio --port 0, and returns 401 without auth.",
+      "OpenCode Go real turn: complete assistant answer + shell tool execution; real shell:ask once executes and reject aborts the tool, both reply 204."
+    ],
+    "B_mustChangeCommonDesignOrContract": [
+      "Always pass an explicit, canonical location; no-parameter pending queries default HOME and can silently miss project state.",
+      "Do not rely on case-insensitive path identity: lowercase drive letters produced a different projectID; trailing backslash did not match; file URIs are not supported.",
+      "Do not assume password rotation on Windows 2.2.x restart: service id/PID change but the persisted config password remains valid.",
+      "Do not assume pending (or even answered/cancelled) forms survive a service restart; they are runtime state. Sessions/messages do persist.",
+      "Windows service default port is fixed at 28894; port configuration lives in the isolated config service.json.",
+      "The shell tool is Git Bash; command/path semantics must be platform-branched.",
+      "XDG isolation does not isolate the shared binary/updater; auto-update can restart the user's service. Probes must pin the version and disable auto-update.",
+      "POST /api/session location is platform/version-specific: Mac 2.0.22 report says no location; Windows 2.2.x accepts location:{directory}. Do not force the Mac workaround onto Windows, and do not infer Mac support.",
+      "Form validation rules from Mac task 0 (required:true -> 400/pending; optional -> 204; hidden not exempt; when active/inactive; empty string required -> 400; unknown key/type -> 400) must be re-verified on Windows before reusing validate_answers.",
+      "Prompt attachment files[].uri (Mac requires file://) is a different path from /api/fs/read/*; Windows fs.read file URI 404 must not be generalized to attachments.",
+      "Client-supplied msg_ id strong association and two-TUI/session mapping are Mac-verified but Windows-unverified; do not treat 200 or two API sessions as Confirmed/two TUIs.",
+      "Windows 2.2.2 fixed-version restart (3 samples) changes id/PID but keeps the same password hash; service generation must be keyed by id/PID, not password change.",
+      "Metadata is preserved in Windows message records but Mac task-0 says it is absent after delivery; Confirmed must use the native message id, never metadata.",
+      "OpenAPI Prompt.FileAttachment (data/mime/source) is rejected by the runtime; the runtime accepts files[].uri. Clients/generators must follow the runtime shape, not the OpenAPI schema.",
+      "Form validation can reuse Mac task-0 rules on Windows for required/when/hidden/empty/unknown/type (string), but other field types remain untested.",
+      "Permission rule action must be the real tool name: Windows shell tool action is `shell`, not `bash`; a wrong action name silently bypasses approval. Use resources/save shapes as observed.",
+      "always 保存的是 save[] 模式串且作用域为整个 project：真实请求 cat <file> 配 save:[\"cat *\"] 被 always 后，任意 cat * 直接 allow。UI 若放 always 必须展示模式串与影响范围；once/reject 不写持久规则；saved 可 PATCH/DELETE 完整回滚。",
+      "“已定案”的错误码两端不同：form 是 409 FormAlreadySettledError，审批二次 reply 是 404 PermissionNotFoundError（与“请求不存在/会话已删”同码）→ 必须按端点分支并回读归因。",
+      "interrupted 布尔不是证据（空闲时也返回 true）；interrupt?resume=true 未观察到与不带 resume 的差异 → 运行控制以 idle.outcome + 消息记录为准。",
+      "idle.outcome 至少三值：succeeded / interrupted / **failed**（配 session.execution.failed.error.type）→ 投影需补失败分支。",
+      "游标分页只认标量 cursor=<token> 且不能同时传 order；cursor[previous|next] deepObject 被静默忽略并返回默认页；非法锚点也返回 200；只能以空页判停；limit 上限 200；types 过滤不生效。",
+      "附件有 file:// 与 data: 两条通道（data:image/png 可用），且 file:// 不校验是否为文件——目录会被当文本内联；内联 base64 会击穿固定读预算。",
+      "agent 规则集就是权限档实体；会话规则覆盖 agent 规则、更具体 resource 覆盖 *；**未被覆盖的 action（含未知/拼错名）默认 allow** → 权限档不能建模成单值标量。",
+      "when 只能引用更早字段（前向/自引用创建即 400）→ 适用集可顺序确定性求值；多条件 AND、大小写敏感、neq 在 gate 缺省时 fail-closed；default 不回填；external 用布尔 true 作答；options:[]+required 是不可定案表单（需要只读降级）。",
+      "agent/model 写入不校验值（非法值 204 且真的写入，回合以 failed 收场）→ “可写”与“值有效”必须分成两个能力位，候选值需按 GET /api/agent、GET /api/model 白名单过滤。",
+      "事件缺口检测只对 session.* 有效（durable.seq 只挂在这些事件上且跨连接连续）；form/permission 事件无 seq；部分事件没有 location → 归属按 data.sessionID。",
+      "自动发现只适用于默认后台 service：手动 serve 与 --standalone 都不写登记文件，--server 只是客户端不改登记；2.2.2 上 /openapi.json 也需认证 → “支持边界”文案需按形态申报。",
+      "Windows 会返回 HTTP 500 且 body 为空（非 JSON）；传输层必须处理“无 JSON 错误体”，不能假设错误永远是 {_tag,message}。",
+      "`always` 规则跨服务重启仍然生效（存在 `opencode.db`），撤销只能靠 `DELETE /api/permission/saved/{id}`；`once/reject` 不写入。产品若显示“已永久允许”必须读 saved 列表而不是内存状态。",
+      "删除会话**不会**清掉它的 pending 审批：孤儿项在全局 `/api/permission/request` 里继续存在、无法回复（404 SessionNotFoundError），只有服务重启才消失；且从不落盘。→ 全局 pending 必须按已绑定 sessionID 过滤，不能把条数直显为“待处理数量”。",
+      "`GET /api/permission/saved` 不带 `projectID` 时返回空数组（即使别的项目有规则）→ 与 form/permission/model/agent 同样是 HOME 缺省，不聚合。",
+      "事件流是全实例的：`/api/event?location[directory]=` **不收窄**，必须客户端按 `data.sessionID` 归属；`types=<单值>` 真实生效但不支持多值（重复传/逗号都 400）；建流时有一段配置扫描噪声事件（`*.updated`）。",
+      "三端并发：form 恰好一个 204 其余 409、答案不混；审批恰好一个 204 其余 404，**输掉的 `always` 不会留下持久规则**。响应码不能告诉你谁赢 → 一律回读。",
+      "定案后连 DELETE（取消）都返回 409，不只是 reply。",
+      "附件上限精确为 **20,971,520 B（20 MiB）**，`file://` 与 `data:` 两条通道都受同一上限；prompt 响应会把内联 base64 整个回传（16 MiB → 22.4 MB 响应并常驻消息记录）→ 固定 4 MiB 读预算会被 >3 MiB 的附件直接击穿，必须改为按附件体积计价。",
+      "ACL 拒绝读取与文件不存在返回同一句 400 `Unable to read attachment` → 手机端无法区分“没找到”和“没权限”，文案要合并。",
+      "已投递的 inbox 项：`PATCH` 返回 409 ConflictError，但 `DELETE` 返回 **204 且什么都不发生**（消息仍在）→ 撤回必须回读 inbox + message 双证。",
+      "打断与队列的真实关系（n=3 一致）：回合被 `interrupt` 终止后 **queue 项不会被自动消费**，也不会自己开新回合；而**自然结束的回合会自动投递 queue 项**（实测 1.87s）。→ 手机文案不能说“停止后队列会继续跑”，也不能说“打断会清空队列”。",
+      "`interrupt?resume=true` 与不带 resume 无可观察差异（n=3，12s 观察窗内无续跑）→ 不要向用户承诺“暂停/恢复”；`background` 也只是前后台切换。",
+      "`idle.outcome:\"interrupted\"` 是打断的稳定终态标记（n=3 一致），比响应体 `interrupted` 布尔更可靠（后者在空闲时也返回 true）。",
+      "附件 MIME 由服务端内容嗅探、不按扩展名（.zip → application/octet-stream，UTF-16 文本 → octet-stream）；只有图像会被解码校验（损坏图像 400，非图像不校验）；非图像二进制 base64 逐字无损。→ 兔维斯不能按扩展名信任附件，需按嗅探 mime 二次判定；`octet-stream` 发给只吃 text/image 的模型属产品决定。",
+      "真实 agent 的原生 question 表单在 Windows 2.2.2 上是 `string(+options)` + `multiselect(+options)` 且不带 `required`（与 Mac 2.0.22 样本同型）→ “必答集”不能假设模型会标 required，完整性必须由兔维斯前端强制。",
+      "**M5「精确打断」在 OpenCode 原生接口上不可达成（n=3 决定性）**：`interrupt` 只接受 `sessionID`（+`resume`），没有回合/消息标识；queue 项与前一条 turn 在**同一条执行链**里被消费（两轮之间没有 idle 边界），所以不存在可安全插入的空档。实测“等 turn 1 答完再打断”→ **turn 2 被杀、无产出**，其 user 消息永久留在记录里（后跟空 `assistant[error]` + `idle:\"interrupted\"`）。→ 打断必须定义并文案化为**会话级停止**。",
+      "queue 与打断的真实关系（n=3）：回合被 interrupt 终止后 queue 项不自动消费、不自动开新回合；自然结束的回合会自动消费 queue 项（1.87s）。`interrupt?resume=true` 与不带 resume 无可观察差异 → 不能承诺“暂停/恢复”。"
+    ],
+    "C_unverified": [
+      "M5 old/new turn race (only idle false and immediate-after-prompt true observed)",
+      "M9 permission-mode mapping (agent switch verified)",
+      "Tuvis card <-> native session end-to-end and real desktop-switch scenario",
+      "other form field types, attachment binary/size/permission, Mac machine schema field diff",
+      "screen-read/visual target selection",
+      "兔维斯卡片 ↔ 原生 session id 端到端对账与桌面切走真实端到端（只有代码层与协议层证据）。",
+      "真实手机/隧道链路分段耗时（本轮全部 127.0.0.1 直连）。",
+      "macOS 2.0.22 与 Windows 2.2.x 的逐字段契约等价性：本轮多处差异（134 vs 116 路径、idle failed 终态、when 前向引用拒绝、synthetic 语义、move 端点）疑为版本差异而非平台差异，需 Mac 机器 results.json/schema 片段才能定案。",
+      "兔维斯卡片 ↔ 原生会话的端到端对账（需要真正运行产品；会写真实 ~/.tuvis 账本，须先用 TUVIS_HOME 影子目录，属另行批准的范围）。",
+      "真实手机 / 隧道链路分段耗时（本机 loopback 不代表远程体验）。",
+      "`always` 规则的 glob 语法边界（`**`、`?`、大小写敏感性）与跨 project 的覆盖顺序。",
+      "20 MiB 附件上限是否可通过 `opencode.json` / `PATCH /api/experimental/config` 配置（本轮未改配置）。",
+      "`application/octet-stream` 类附件在各模型（Go 套餐内多模型）上的实际可接受性——协议层能送，不等于模型能吃。",
+      "queue 项在多端（桌面 + 手机）同时被消费/撤回的竞态；本轮只测同实例单会话。",
+      "`opencode.db` 内 saved 规则在**版本升级**后的兼容性（本轮只测同版本重启）。"
+    ]
+  },
+  "cleanup": {
+    "status": "completed (two rounds)",
+    "isolatedTree": "cmd 13544 -> TUI 9836 -> service 46852 killed by taskkill /PID 13544 /T /F",
+    "testRootRemoved": true,
+    "listener28931After": "absent",
+    "userListener28894After": "present (PIDs 17648/31812)",
+    "envLeakage": "none",
+    "piiSanitization": "password 0, username 52, hostname 10 occurrences replaced; no remaining user/host grep",
+    "trackedChanges": false,
+    "evidenceFiles": 73,
+    "details": "cleanup/cleanup.json; cleanup/cleanup.txt",
+    "round2": {
+      "status": "completed",
+      "roots": [
+        "E:/LLMproject/oc-probe-20261030T1045",
+        "E:/LLMproject/oc-probe-20261030T1045-sa"
+      ],
+      "removed": true,
+      "testTrees": [
+        "cmd 44168 -> TUI 41392 -> service 20236",
+        "cmd 33228 -> TUI 7364"
+      ],
+      "listenersAfter": "none on 28894/28932/19071",
+      "processesAfter": "no opencode.exe",
+      "userServiceNote": "User service 31812 (28894) also exited during the cleanup window; cleanup only targeted test cmd trees, not 31812; cause not proven; user should reopen OpenCode.",
+      "details": "cleanup/cleanup2.json"
+    },
+    "round3": {
+      "status": "partial",
+      "root": "E:/LLMproject/oc-probe-go-20261030",
+      "removed": false,
+      "reason": "EPERM/EBUSY: running user OpenCode service holds the empty proj directory; do not stop user service",
+      "sessionsDeleted": true,
+      "userService": "TUI 15476 / service 41996 / 28894 running",
+      "details": "cleanup/cleanup3.json",
+      "residualContent": "empty proj directory only; test file deleted; safe to delete after closing/restarting the user TUI"
+    },
+    "round4": {
+      "isolatedRoot": {
+        "path": "E:/LLMproject/oc-probe-ext-20261030T0449",
+        "removed": true
+      },
+      "goRoot": {
+        "path": "E:/LLMproject/oc-probe-go-20261030",
+        "removed": true
+      },
+      "realTurnRoot": {
+        "path": "E:/LLMproject/oc-probe-ext7-20261030",
+        "removed": false,
+        "remaining": [],
+        "reason": "EBUSY：运行中的用户服务仍持有该 location 句柄；目录已清空，关闭/重启 TUI 后可删"
+      },
+      "processes": {
+        "killedTrees": [
+          43956,
+          28568
+        ],
+        "orphanServiceKilledSeparately": 23244,
+        "manualServeKilled": 21832,
+        "userProcessesTouched": []
+      },
+      "userStateFile": {
+        "url": "http://127.0.0.1:28894",
+        "pid": 41996,
+        "version": "2.2.2",
+        "passwordLength": 43,
+        "mtime": "2026-10-30T03:32:50.706Z",
+        "unchangedByRound4": true
+      },
+      "userListener": "28894 → 41996 仍监听；Get-Process opencode = 15476/41996",
+      "sessionsCreatedOnUserService": 6,
+      "sessionsDeleted": 6,
+      "savedRulesCreated": 1,
+      "savedRulesDeleted": 1,
+      "savedListAfterCleanup": [],
+      "testFilesRemoved": [
+        "E:/LLMproject/oc-probe-ext7-20261030/go-probe-always.txt"
+      ],
+      "records": [
+        "cleanup/cleanup4.json",
+        "cleanup/cleanup4_process.json",
+        "cleanup/cleanup4b_process.json"
+      ]
+    },
+    "round4Sanitization": {
+      "summary": "logs/sanitize_round4.json",
+      "filesScanned": 161,
+      "passwordOccurrences": 0,
+      "userOccurrencesReplaced": 47,
+      "hostOccurrencesReplaced": 2,
+      "postFixRescan": {
+        "filesScanned": 161,
+        "password": 0,
+        "user": 0,
+        "host": 0
+      },
+      "encodingFix": "PowerShell Tee-Object 的 11 个 UTF-16LE 工件统一为 UTF-8；normalizer 首版误吞首字符，已由 repair_round4.cjs 在“能解析成功”前提下补回起始括号",
+      "finalVerification": {
+        "tool": "probes/verify_round4.cjs",
+        "jsonFilesParsed": 56,
+        "jsonParseFailures": 0,
+        "residualUser": 0,
+        "residualHost": 0,
+        "residualPasswordFields": 0
+      }
+    },
+    "round5": {
+      "isolatedRoot": "E:/LLMproject/oc-probe-r5-20261030T0543",
+      "realTurnRoot": "E:/LLMproject/oc-probe-r5-real-20261030",
+      "killedProcesses": "only this round isolated serve PIDs (verified serve --service + owning 28935); TUI supervisor restarted them by design",
+      "aclChange": "applied Deny ACE on our own test file inside the isolated root, then icacls /reset — verified READABLE-AGAIN and DACL back to inherited",
+      "sessionsCreatedOnUserService": 13,
+      "userRegistrationTouched": false
+    }
+  },
+  "macDocsComparison": {
+    "baseline": {
+      "mac": "OpenCode 2.0.22 / macOS 27.0.1 arm64 / 116 paths / schema 540fdf56…",
+      "windows": "2.2.0 -> 2.2.2 / Windows 26200 / 130->134 paths / sha256 b1f2a83a… -> 36123de6…"
+    },
+    "correctedClaims": [
+      "service.json: Mac also has state runtime registration + config used by service set port; not a Mac-only-state vs Windows-two-files difference. The real difference is ACL (Mac 0600 vs Windows unprotected DACL).",
+      "/api/info.pid: Mac report also uses GET /api/info pid; the 404 path is a shorthand/misread, not a contract difference.",
+      "file URI: Mac task-0 requires prompt files[].uri to be file:// absolute; Windows fs.read/location reject file://. These are different endpoints; Windows prompt attachments remain untested.",
+      "form atomicity: Mac original report “q0-only -> 204” was for fields without required:true; Mac task-0 corrected: required:true missing -> 400 and pending, optional missing -> 204. Windows form rules untested.",
+      "POST /api/session: Mac 2.0.22 report says no location; Windows 2.2.x accepts location:{directory} and was used to create sessions in proj-a/proj-b."
+    ],
+    "macFactsUsed": [
+      "default service + state service.json + Basic opencode",
+      "password rotates on Mac 2.0.22 restart (new pid/id/password, same port)",
+      "no foreground session pointer; active only running; viewed has no identity",
+      "global form/permission without location defaults HOME",
+      "required:true/when/hidden/optional/empty-string/unknown-key/type rules from Mac task 0",
+      "client-supplied msg_ id gives response/inbox/message equality; metadata only in inbox",
+      "SSE reconnect does not replay completed turns; cursor backfill works",
+      "two TUIs in one directory share one service generation; card id == session_v2.id",
+      "prompt files[].uri must be file:// absolute",
+      "M5 interrupt and M9 agent/permission writes verified on Mac"
+    ],
+    "windowsOpenGapsP0": [
+      "form required/when/hidden/empty/unknown/type/mixed, no partial effect",
+      "client-supplied msg_ id three-way equality and metadata placement",
+      "two TUI same dir sharing one service + card id mapping + desktop switch",
+      "fixed-version 2.2.2 restart/password rotation (service control risk; separate VM/account)",
+      "real tool-triggered permission once/reject and complete assistant answer"
+    ],
+    "windowsOpenGapsP1": [
+      "prompt files[].uri file:// vs bare path vs controlled landing",
+      "SSE reconnect/no replay/cursor backfill/Last-Event-ID",
+      "M5 interrupt old/new turn race; M9 agent switch and permission-mode mapping",
+      "standalone/server credential and registration; permission always/saved; queue busy/steer residue",
+      "Mac machine results/schema vs Windows 2.2.2 OpenAPI field-level diff"
+    ]
+  },
+  "revisedAt": "2026-10-31T04:05:58.870Z",
+  "revisionReason": "第四轮扩展项（用户：“剩余扩展项也测一下”）：表单字段类型全矩阵、always/saved 生命周期与覆盖面、synthetic/inbox PATCH/move/view、附件边界（含 data: 通道与目录内联）、游标分页协议、SSE 类型与 durable seq、M5 真实打断与 M9 agent 权限映射、--server 与手动 serve",
+  "round2": {
+    "completedAt": "2026-10-30T10:55:00+08:00",
+    "environment": {
+      "root": "E:/LLMproject/oc-probe-20261030T1045",
+      "project": "E:/LLMproject/oc-probe-20261030T1045/测试 项目/proj-a",
+      "port": 28932,
+      "version": "2.2.2",
+      "autoUpdateDisabled": true,
+      "updateLog": "update check skipped reason=disabled version=2.2.2",
+      "firstTuiPid": 41392,
+      "secondTuiPid": 7364,
+      "servicePids": [
+        18500,
+        13320,
+        49012,
+        20236
+      ]
+    },
+    "formMatrix": {
+      "status": "matches Mac task-0 (string fields)",
+      "cases": [
+        {
+          "case": "required-missing",
+          "reply": 400,
+          "state": "pending",
+          "thenValid": 204
+        },
+        {
+          "case": "optional-missing",
+          "reply": 204,
+          "state": "answered",
+          "answer": {}
+        },
+        {
+          "case": "required-plus-optional",
+          "reply": 204,
+          "answer": {
+            "q0": "x"
+          }
+        },
+        {
+          "case": "hidden-required-missing",
+          "reply": 400,
+          "state": "pending",
+          "thenValid": 204
+        },
+        {
+          "case": "when-inactive-omit",
+          "reply": 204,
+          "answer": {
+            "q0": "no"
+          }
+        },
+        {
+          "case": "when-active-missing",
+          "reply": 400,
+          "state": "pending",
+          "thenValid": 204
+        },
+        {
+          "case": "when-inactive-submit",
+          "reply": 400,
+          "error": "Form field is not active: q1"
+        },
+        {
+          "case": "empty-required",
+          "reply": 400,
+          "error": "Missing required form field: q0"
+        },
+        {
+          "case": "unknown-key",
+          "reply": 400,
+          "error": "Unknown form field: qx"
+        },
+        {
+          "case": "wrong-type",
+          "reply": 400,
+          "error": "Expected string for form field: q0"
+        },
+        {
+          "case": "mixed-no-partial",
+          "reply": 400,
+          "state": "pending",
+          "thenValid": 204,
+          "answer": {
+            "q0": "x",
+            "q1": "y"
+          }
+        }
+      ],
+      "evidence": "logs/p0_full.json"
+    },
+    "messageId": {
+      "status": "verified",
+      "steerResponseEqualsMessage": true,
+      "queueResponseEqualsInbox": true,
+      "sameTextDifferentIds": true,
+      "metadataInMessageRecord": true,
+      "macMetadataAbsent": true,
+      "evidence": "logs/p0_follow.json"
+    },
+    "pagination": {
+      "status": "verified",
+      "messages": 5,
+      "unique": 5,
+      "cursorOnly": true,
+      "cursorPlusOrder": 400,
+      "error": "Cursor cannot be combined with order",
+      "evidence": "logs/pagination_fixed.json"
+    },
+    "attachments": {
+      "status": "runtime accepts {uri}; OpenAPI shape rejected",
+      "fileUri": 200,
+      "fileUriRawSpaces": 200,
+      "bareWindowsPath": 400,
+      "forwardSlashPath": 400,
+      "dataMimeSource": 400,
+      "errorBare": "Unsupported attachment URI",
+      "errorSchema": "Missing key at files[0].uri",
+      "evidence": "logs/p0_follow.json"
+    },
+    "sse": {
+      "status": "verified",
+      "reconnectReplayedFormCreated": false,
+      "liveControlFormCreated": true,
+      "evidence": "logs/p0_follow.json"
+    },
+    "twoTui": {
+      "status": "same service generation",
+      "secondTuiPid": 7364,
+      "serviceId": "47708d0c",
+      "servicePid": 20236,
+      "port": 28932,
+      "cardIdCodeMapping": "session_v2.id -> Session.id (src-tauri/src/monitor/opencode_parser.rs:281,410)",
+      "endToEndCardTest": false,
+      "evidence": "logs/p0_follow.json"
+    },
+    "restartSamples": {
+      "count": 3,
+      "result": "id/PID change, port same, password hash unchanged, old password 200 (sample 1), TUI auto-restarts",
+      "samples": [
+        {
+          "id": "5611ab04->4e65f166",
+          "pid": "18500->13320",
+          "passHash": "fa8546860c14c215",
+          "oldPassword": 200
+        },
+        {
+          "id": "4e65f166->5cd1b85f",
+          "pid": "13320->49012",
+          "passHash": "fa8546860c14c215"
+        },
+        {
+          "id": "5cd1b85f->47708d0c",
+          "pid": "49012->20236",
+          "passHash": "fa8546860c14c215"
+        }
+      ],
+      "evidence": "logs/restart_samples.json"
+    },
+    "standalone": {
+      "status": "verified",
+      "tuiPid": 32380,
+      "privateServePid": 7264,
+      "command": "serve --stdio --port 0",
+      "port": 19071,
+      "serviceJson": false,
+      "noAuth": 401,
+      "evidence": "logs/standalone_sa1.json"
+    },
+    "m9m5": {
+      "agentList": 200,
+      "agentSwitch": 204,
+      "interruptIdle": {
+        "interrupted": false
+      },
+      "interruptAfterPrompt": {
+        "interrupted": true
+      },
+      "note": "not a full old/new turn race",
+      "evidence": "logs/p0_full.json"
+    },
+    "realToolAttempt": {
+      "status": "blocked",
+      "models": [
+        "big-pickle",
+        "deepseek-v4.1-flash-free"
+      ],
+      "error": "provider.free-limit 429",
+      "retryAfterMs": 77221000,
+      "permissionPending": false,
+      "evidence": "logs/real_tool_attempt.json"
+    },
+    "syntheticNote": "session.synthetic 200 returns inbox item but GET /message is empty; synthetic is inbox-only until consumed"
+  },
+  "goReal": {
+    "completedAt": "2026-10-30T11:36:00+08:00",
+    "service": {
+      "tuiPid": 15476,
+      "servicePid": 41996,
+      "port": 28894,
+      "version": "2.2.2"
+    },
+    "project": "E:/LLMproject/oc-probe-go-20261030/proj",
+    "model": {
+      "id": "deepseek-v4.1-flash",
+      "providerID": "opencode-go",
+      "variant": "max"
+    },
+    "completeTurn": {
+      "sessionID": "ses_e751e7fd2fferFT39HkP0GCE7n",
+      "promptStatus": 200,
+      "tool": "shell",
+      "command": "cat probe-file.txt",
+      "toolExit": 0,
+      "toolOutput": "GO-PROBE-MARKER-…\r\nsecond line",
+      "finalText": "GO-PROBE-MARKER-…\nsecond line",
+      "outcome": "succeeded",
+      "tokens": {
+        "input": 12642,
+        "output": 56
+      },
+      "permissionPending": false,
+      "note": "rule action was bash; shell tool did not match and executed without approval"
+    },
+    "realOnce": {
+      "sessionID": "ses_e75170d3dffeVA4xrg9UjLAHl5",
+      "pending": {
+        "action": "shell",
+        "resources": [
+          "cat probe-file.txt"
+        ],
+        "save": [
+          "cat *"
+        ]
+      },
+      "replyStatus": 204,
+      "toolExit": 0,
+      "toolOutput": "GO-PROBE-MARKER-…\r\nsecond line",
+      "finalText": "GO-PROBE-MARKER-…\nsecond line",
+      "outcome": "succeeded",
+      "tokens": {
+        "input": 10790,
+        "output": 59
+      }
+    },
+    "realReject": {
+      "sessionID": "ses_e7516f552ffekWU3Ocw8yqKGx3",
+      "pending": {
+        "action": "shell",
+        "resources": [
+          "cat probe-file.txt"
+        ],
+        "save": [
+          "cat *"
+        ]
+      },
+      "replyStatus": 204,
+      "toolError": "aborted: The user declined this tool call",
+      "assistantFinish": "error",
+      "assistantError": "Step interrupted",
+      "markerOutput": false
+    },
+    "cost": "0 (OpenCode Go subscription)",
+    "actionName": "shell (not bash; bash:ask did not gate the shell tool)",
+    "sessionsDeleted": true,
+    "evidence": [
+      "logs/go_real_tool.json",
+      "logs/go_real_permission.json"
+    ]
+  },
+  "round4": {
+    "completedAt": "2026-10-30T13:26:00+08:00",
+    "trigger": "用户要求“剩余扩展项也测一下”",
+    "channels": {
+      "noModel": {
+        "root": "E:/LLMproject/oc-probe-ext-20261030T0449",
+        "port": 28933,
+        "servicePid": 23244,
+        "version": "2.2.2",
+        "autoupdateDisabled": true,
+        "isolationVerifiedBy": "opencode debug paths（data/config/state/cache/tmp/db 全在测试根内；home 仍是真实用户目录）",
+        "keyEnabler": "POST /api/session/{id}/permission 在会话规则命中 ask 时直接创建 pending（2ms），因此审批/权限规则/saved 生命周期不需要模型回合"
+      },
+      "realTurn": {
+        "service": {
+          "tuiPid": 15476,
+          "servicePid": 41996,
+          "port": 28894,
+          "version": "2.2.2"
+        },
+        "project": "E:/LLMproject/oc-probe-ext7-20261030",
+        "model": {
+          "id": "deepseek-v4.1-flash",
+          "providerID": "opencode-go",
+          "variant": "max"
+        },
+        "sessionsCreated": 6,
+        "sessionsDeleted": 6,
+        "sampleSize": 1,
+        "sampleSizeNote": "真实回合类结论每条只取 1 个样本（成本高，用户已授权付费套餐）；形态已证实，稳定性未证，不作为验收依据"
+      }
+    },
+    "forms": {
+      "evidence": [
+        "logs/ext1_forms.json",
+        "logs/ext1b_forms.json"
+      ],
+      "cases": 62,
+      "partialEffect": "所有违规一律 400 FormInvalidAnswerError 且 state 保持 pending（无部分生效）；修正后整组重交 204",
+      "enforced": {
+        "string": [
+          "format:email",
+          "format:uri",
+          "format:date",
+          "minLength",
+          "maxLength",
+          "pattern",
+          "options+custom:false"
+        ],
+        "number": [
+          "type 必须是数字",
+          "minimum",
+          "maximum"
+        ],
+        "integer": [
+          "必须为整数"
+        ],
+        "boolean": [
+          "必须为布尔",
+          "required 缺答"
+        ],
+        "multiselect": [
+          "必须是字符串数组",
+          "minItems",
+          "maxItems",
+          "options 成员",
+          "custom:true 才允许自由文本"
+        ],
+        "all": [
+          "required:true 缺字段",
+          "未知 key",
+          "答案值 null（schema 层）"
+        ]
+      },
+      "errorMessages": [
+        "Expected email|URI|date for form field: q0",
+        "Form field is too short|too long: q0",
+        "Form field does not match pattern: q0",
+        "Invalid option for form field: q0",
+        "Expected number|integer|boolean|string array for form field: q0",
+        "Form field is too small|too large: q0",
+        "Too many selections for form field: q0",
+        "Missing required form field: q0",
+        "Form field is not active: q9",
+        "External form field must be acknowledged: q0"
+      ],
+      "notEnforced": {
+        "format:date-time": "2026-01-01 直接 204（date-time 不校验）",
+        "externalUrl": "url 内容不校验（\"not a url\" 也能创建）",
+        "default": "default 只是显示值，省略作答时 state.answer 不回填（{}）；default:false 也不满足 required:true",
+        "replyEnvelopeExtraFields": "answer 之外的多余字段被忽略（204）"
+      },
+      "schemaVsRuntime": [
+        "Form.Value 允许字符串 \"Infinity\"/\"-Infinity\"/\"NaN\"，但运行期对 number 字段提交 \"Infinity\" → 400 Expected number",
+        "external 字段的作答值形态（布尔 true）没有出现在 OpenAPI 里"
+      ],
+      "when": {
+        "mustReferenceEarlierField": "引用后续字段或自身 → 创建 400 \"Form field condition must reference an earlier field: q1 -> q2\" → 适用集可按字段顺序确定性求值",
+        "multipleConditions": "AND（一条不成立即不适用）",
+        "caseSensitive": true,
+        "typeAware": "number 7 / boolean true 都能命中",
+        "neqWithAbsentGate": "fail-closed：gate 缺省时 neq 判不成立，此时提交依赖字段 → 400 \"Form field is not active\"",
+        "hiddenDoesNotExemptRequired": true
+      },
+      "unanswerableShapes": [
+        "options:[] + required:true：任何值 400 Invalid option，[] 又 400 Missing required → 表单永远无法定案（需要只读降级分支）",
+        "空串 key 可创建可作答（{\"\":\"v\"}）→ 不能假设 key 非空"
+      ],
+      "other": {
+        "duplicateKeys": "创建 400 \"Duplicate form field key: q0\"",
+        "wrongEnvelope": "把 answer 写成 answers → 400 InvalidRequestError \"Missing key at [\\\"answer\\\"]\" kind=Payload",
+        "deleteAfterSettled": "已定案后 DELETE → 409 FormAlreadySettledError（取消只在 pending 期间有效）",
+        "thirtyRequiredFields": "204，全部入库",
+        "longAnswer": "20000 字符 204",
+        "unicodeAndNewlines": "\"中文\\n第二行\\r\\n🎉\" 原样入库（Windows 未归一 CRLF）",
+        "externalField": "可作答：{\"q0\":true} → 204；字符串/数组/对象 → 400；与必答题同组时 {q1:\"x\",q0:true} → 204",
+        "globalScope": "GET /api/form 不带 location → 0 条；带 location[directory] → 28 条；会话级 → 3 条（HOME 缺省在 2.2.2 复现）"
+      }
+    },
+    "permissions": {
+      "evidence": [
+        "logs/ext2_permission.json",
+        "logs/ext2b_permission.json",
+        "logs/ext7_real_turn.json"
+      ],
+      "pendingWithoutModel": "POST /api/session/{id}/permission {action,resources,save} 在会话规则命中 ask 时 → 200 {id,effect:\"ask\"} 并出现在 GET .../permission；once/always/reject 与 saved 全部可无模型取证",
+      "alwaysLifecycle": {
+        "reply": "always → 204，pending 清空",
+        "savedList": "GET /api/permission/saved?projectID=<id> → {id:\"psv_*\",projectID,action:\"shell\",resource:<save 模式>,time:{created,updated}}",
+        "autoAllowAfter": "之后同命令 → effect:\"allow\" 且**不产生 pending**",
+        "patch": "PATCH /api/permission/saved/{id} → 200，resource 改变、time.updated 变化、id 保持",
+        "delete": "DELETE /api/permission/saved/{id} → 204；之后回到 effect:\"ask\" → **always 可完整回滚**",
+        "persistence": "once 与 reject 都不写持久规则；saved 规则不在任何 *permission* 文件中，位于 opencode.db"
+      },
+      "criticalSafety": {
+        "savedRecordIsSavePattern": "保存的是 save[] 的模式串，不是 resources[0]",
+        "realTurnProof": "真实 shell 请求 resources:[\"cat go-probe-always.txt\"] 但 save:[\"cat *\"] → always 后 saved resource = \"cat *\"，随后 cat OTHER.txt（不相干命令）→ effect:\"allow\"",
+        "globMatching": "save:[\"cat GLOB-B *\"] 命中 \"cat GLOB-B hello.txt\"（allow），而不匹配的 \"cat EXACT-A.txt\" 仍 ask",
+        "scope": "project 级（psv_*.projectID），不是会话级",
+        "uiConsequence": "手机展示“总是允许”时必须显示 save 模式本身并说明覆盖范围；这为“首批只放 once/reject”提供硬证据"
+      },
+      "rulesetEvaluation": {
+        "sessionOverridesAgent": "会话 shell:*:ask 始终胜过 agent 的 *:allow",
+        "mostSpecificResourceWins": "agent 内 cat ok.txt:allow 覆盖 shell:*:ask → allow；其他资源仍 ask",
+        "uncoveredActionDefaultsAllow": "只有 shell:*:ask 时 edit/read/webfetch/task **以及未知 action 名**都返回 allow → 设一条规则不等于收紧",
+        "agentIsThePermissionMode": "GET /api/agent 每个 agent 自带 permissions（build 7 条含 read:*.env=ask 与 browser:deny、plan 9 条使 edit=deny、explore 18 条、subagent general 禁 question/subagent）",
+        "buildVsPlanRealEffect": "切 build↔plan 后 edit:a/file.ts 在 allow↔deny 之间翻转（会话规则未变）"
+      },
+      "errorShapes": {
+        "secondReplySameRequest": "404 PermissionNotFoundError（**不是 409**；与“请求不存在/会话已删”同码）",
+        "invalidDecision": "400 InvalidRequestError \"Expected Permission.Reply at [\\\"decision\\\"]\"",
+        "missingDecision": "400 \"Missing key at [\\\"decision\\\"]\"",
+        "extraFields": "忽略（204）",
+        "unknownSession": "404 SessionNotFoundError",
+        "unknownMessage": "404 MessageNotFoundError（GET .../message/{messageID} 可用）",
+        "globalScope": "GET /api/permission/request 不带 location → 0；带 location[directory] → 1",
+        "openApiFieldNames": "command 端点字段是 name（不是 command）；compact 需要显式 {} body"
+      },
+      "unresolved": "删除带 pending 的会话后该 pending 是否从全局列表消失：本轮全局同窗返回 2 条但那 2 条属于另一仍存在的会话，**两可，需专门对照**"
+    },
+    "syntheticInboxAndControl": {
+      "evidence": [
+        "logs/ext3_synthetic_inbox.json",
+        "logs/ext7_real_turn.json"
+      ],
+      "synthetic": {
+        "idleBehaviour": "200 返回完整消息记录（type:\"synthetic\"，delivery 缺省 \"steer\"）**并触发一个真实回合**（随后出现 assistant/idle）→ 不是零成本注释",
+        "idempotent": "自带 id 逐字回显；同 id 再提交不同文本 → 200 返回原始记录、不覆盖、不报错（消费后仍如此）",
+        "emptyText": "text:\"\" → 200；缺 text → 400；未知会话 → 404",
+        "resumeTrue": "触发执行：session.active 变 running；该回合消费 inbox 中所有 steer 项、只留 queue 项"
+      },
+      "inbox": {
+        "patchDelivery": "PATCH .../inbox/{id} {delivery} → 204 且 delivery 真实翻转（queue↔steer）",
+        "patchInvalid": "400 \"Expected Session.Inbox.Delivery\"",
+        "patchUnknownId": "409 ConflictError \"Pending input cannot change to queue: msg_*\"",
+        "deleteUnknownId": "204（与 PATCH 的 409 不一致）",
+        "variants": "Session.Inbox.Info 有 user/synthetic/compaction/move 四种"
+      },
+      "control": {
+        "interruptWhileIdle": "200 {\"interrupted\":true} ← **空闲也返回 true**，不能当证据",
+        "interruptResumeWhileIdle": "200 {\"interrupted\":false}",
+        "backgroundWhileIdle": "204 空操作",
+        "moveSession": "POST .../move {directory} → 204 且 location 真实改变；目录不存在 → 400 \"Directory does not exist\"",
+        "viewSession": "POST .../view {idle:0} → 204 但 time.viewed 变成 0、无客户端身份 → 仍无法判定桌面前台会话",
+        "terminalRead": "GET /api/experimental/session/{id}/terminal/read → 200 {\"data\":null}；.../terminal → {\"data\":[]} → 只读它自己控制的 pty，读不到用户 TUI 屏幕",
+        "command": "POST .../command 需要 name 字段 → 400 \"Missing key at [\\\"name\\\"]\"",
+        "compact": "空 body → 400 \"Expected object\"",
+        "experimentalLog": "200 但 86 字节非 JSON 负载，内容不可用"
+      },
+      "realTurnInterrupt": {
+        "sampleSize": 1,
+        "runningTool": "打断 sleep 20 的 shell 工具：200 {interrupted:true}/14ms；session.active 立刻空；assistant finish:\"error\" + idle outcome:\"interrupted\"；inbox 空",
+        "queueAcrossInterrupt": "queue 项被打断后 12s 仍在 inbox，**不会自动开新回合**；消息列表只有第一条 user → 打断不清队列也不续跑队列",
+        "resumeParam": "interrupt?resume=true 与不带 resume 终态完全相同（未见续跑）→ resume 语义仍未证",
+        "endRace": "短回合后每 ~150ms 连续 4 次打断：第 1 次（86ms）true，其后 3 次 false；终态 idle:\"interrupted\"、无 ALPHA 回答；下一次发送正常 → 本次观察未误杀下一回合"
+      }
+    },
+    "attachments": {
+      "evidence": [
+        "logs/ext4_attach_events.json",
+        "logs/ext6_cursor_sse.json"
+      ],
+      "correctionsToEarlierRounds": [
+        "data:<mime>;base64,… **可直接上送**（text/plain 与 image/png 都 200，source:{type:\"inline\"}）→ 手机端附件不必先落到桌面文件系统（修正第一轮“只有服务端读 uri”）",
+        "合法 PNG 走 file:// 200（第一轮的失败是我的夹具不是合法 PNG，错误为 400 \"Image could not be decoded\"）",
+        "**file:// 指向目录 → 200**，服务端把目录清单当文本读入并内联（解码可见文件名列表）→ 客户端必须 stat 校验 isFile，否则等于把目录结构交给模型"
+      ],
+      "uriForms": {
+        "accepted": [
+          "file:///E:/…",
+          "file://E:/…",
+          "file://localhost/E:/…",
+          "percent 编码与未编码的中文+空格文件名",
+          "data:text/plain;base64,…",
+          "data:image/png;base64,…"
+        ],
+        "rejected": [
+          "裸 Windows 路径与正斜杠裸路径（400 Unsupported attachment URI）",
+          "https://（400 Unsupported attachment URI）",
+          "UNC file:///%5C%5C…（400 Invalid file URI）",
+          "不存在的文件（400 Unable to read attachment）"
+        ]
+      },
+      "sizeAndShape": {
+        "fourMiB": "200，213ms，全量 base64 内联",
+        "twelveMiB": "200，503ms，全量 base64 内联（**未见大小上限**）",
+        "emptyFilesArray": "200",
+        "filesWithoutText": "400 \"Missing key at [\\\"text\\\"]\" → 纯附件消息发不出去",
+        "emptyOrWhitespaceText": "200 → 服务端不要求非空正文（兔维斯自身校验仍必要）",
+        "consequence": "内联 base64 常驻消息记录，单条读取体积随附件增大 → 需计入读预算（Mac 计划的 4MiB 响应上限会被大附件击穿）"
+      }
+    },
+    "pagination": {
+      "evidence": [
+        "logs/ext6a_cursor.json",
+        "logs/ext6b_paging.json",
+        "logs/ext8c_scalar_cursor.json",
+        "logs/ext8d_big_history.json",
+        "logs/ext8b_paging_log.json"
+      ],
+      "tokenShape": "cursor 是对象 {previous,next}，每个值是 base64(JSON {id:<锚点消息 id>, order:\"asc|desc\", direction:\"previous|next\"})",
+      "workingProtocol": "标量 `?limit=N&cursor=<token>`，**不带 order**，以 data.length===0 判停（空页仍返回 token，不能靠 token 消失判停）",
+      "proof": [
+        "20 条历史 / limit=3 → 7 页覆盖 20/20",
+        "260 条历史 / limit=200 → 两页覆盖 260/260；limit=5 → 52 页 260/260",
+        "翻页途中并发写入 → 261/261，不丢不重"
+      ],
+      "traps": [
+        "cursor[previous]= / cursor[next]= 的 deepObject 形态被**静默忽略**：每页返回同一默认页且不报错（本轮前两次走查即被此误导）",
+        "cursor 与 order 同时给 → 400 InvalidCursorError \"Cursor cannot be combined with order\"（与 Mac 2.0.22 一致）",
+        "锚点不存在（msg_nonexistent_000）→ 200 返回最近一页，不报错 → 非法游标不可依赖服务端校验",
+        "limit>200 → 400 \"Expected a value less than or equal to 200\"；0/-1 → 400；1.5 → 400 \"Expected an integer\"",
+        "order 只有小写 asc/desc；ASC/bogus → 400",
+        "types=user 等类型过滤参数被接受但**完全不过滤**（返回全部类型）"
+      ]
+    },
+    "events": {
+      "evidence": [
+        "logs/ext6_cursor_sse.json",
+        "logs/ext10_events.json"
+      ],
+      "wireFormat": "type 在 JSON 负载内（无 event: 行）；心跳是注释行 \": heartbeat\"（≈10s）；无 retry: 指令",
+      "observedTypes": [
+        "server.connected",
+        "form.created",
+        "form.replied",
+        "permission.asked",
+        "permission.replied",
+        "session.inbox.enqueued",
+        "session.inbox.delivered",
+        "session.execution.started",
+        "session.execution.interrupted",
+        "session.execution.failed",
+        "session.step.started",
+        "session.step.failed",
+        "session.renamed",
+        "session.agent.selected",
+        "session.instructions.updated"
+      ],
+      "permissionEvents": {
+        "exists": true,
+        "askedPayload": "{id,sessionID,action,resources,save} —— **没有 source/messageID**，工具关联仍需回读 pending",
+        "repliedPayload": "{sessionID,requestID,reply}"
+      },
+      "durable": {
+        "onlyOnSessionEvents": "durable{aggregateID,seq,version} 只挂在 session.* 事件；form.*/permission.*/server.connected 为 null",
+        "monotonic": "每会话从 seq=1 单调递增（观察到 1→14），且跨连接连续",
+        "use": "可对 session.* 做缺口检测；form/permission 必须回读或轮询兜底"
+      },
+      "lastEventId": "带真实历史 id 重连 → 只收到重连之后的事件，历史不重放（与 Mac 一致）",
+      "locationOnEvents": "session.execution.* / session.renamed / session.agent.selected **没有 location 字段** → 归属必须按 data.sessionID 键",
+      "params": "types=<单值> 可建流（过滤未证）；types 重复传 → 400；location[directory]= 可建流（作用域未证）",
+      "failureReasons": "session.execution.failed{error:{type:\"provider.free-limit\",…}} → 失败原因可直接从事件取"
+    },
+    "startupForms": {
+      "evidence": [
+        "logs/ext8_server.json",
+        "logs/ext9_serve_mode.json"
+      ],
+      "dashServer": "opencode --server http://127.0.0.1:<port>：不 fork serve --service、**不修改 state/config 的 service.json**（stateChanged:false，id/pid 不变），只是客户端",
+      "manualServe": "opencode serve --port 28934 --hostname 127.0.0.1：监听正常；用 OPENCODE_SERVER_PASSWORD 环境变量作 Basic 密码 → /api/info 200；无认证 401；错密码 401；**/openapi.json 也需认证（401）**；**完全不写任何登记文件**；只杀自己启动的 PID，端口释放，托管服务不受影响",
+      "standalone": "（第二轮）私有 serve --stdio --port 0 随机端口，不写 service.json，无认证 401",
+      "conclusion": "自动发现（service.json + Basic）只对**默认后台 service**成立；serve/--standalone 需要用户手交 URL+密码，属另外的范围决定"
+    },
+    "miscNewFacts": {
+      "apiInfo": "2.2.2 的 /api/info 增加 hostname（已脱敏 <HOST>）与 capabilities:{persistentPty:true}、paths.tmp；代际核对应使用 pid/version/urls；hostname 不应下发手机",
+      "openapiPaths": "2.2.2 共 134 条（Mac 2.0.22 报告为 116 条）",
+      "configEndpoints": "GET /api/config 只返回配置**目录**列表（不是设置值）；GET /api/config/shell 只列 powershell/cmd（acceptable:true），**不含 bash**，而 shell 工具实际用 /usr/bin/bash → 不能用该端点推断工具用哪个 shell",
+      "agents": "build/general/explore/compaction/title/summary/plan；compaction/title/summary 是 primary 但 hidden:true，仍可被 API 切换；general/explore 是 subagent 也可切换",
+      "unvalidatedWrites": "POST .../agent 与 POST .../model 对不存在的值返回 **204** 并真的写入；随后 prompt 200 但回合 idle outcome:\"failed\"、记录里留着 model-switched 的非法值；fork 同样不校验并继承非法模型",
+      "newTerminalOutcome": "idle.outcome 观测到 succeeded / interrupted / **failed** 三值",
+      "patchSession": "PATCH 可改 title（读回一致）与 permissions（deny 真的阻止工具，create 返回 effect:\"deny\"）；PATCH time.archived 204 后会话**仍在列表**中",
+      "projectIdentity": "GET /api/project 返回 {id, canonical, time:{created,updated,active}, sandboxes}；canonical 才是身份依据",
+      "locationPathVariants": "POST /api/session 的相对路径与小写盘符 → **HTTP 500 且空 body（非 JSON）**；尾 \\ 与正斜杠在 create 和 location[directory] 查询都归一；小写盘符下 /api/session 命中 4 条而 /api/form、/api/model → 404（同一非法路径在不同端点结果不同）",
+      "directoryFilterOnSession": "GET /api/session?directory=<path> 可用（与 location[directory] 并存）",
+      "authMatrix": "无认证/Bearer/错密码/错用户名 → 401 UnauthorizedError + WWW-Authenticate: Basic realm=\"Secure Area\"；/openapi.json 与 /api/info 也需认证"
+    },
+    "methodNote": "本轮最大方法学收益：pending 审批可由 session.permission.create 直接构造，使 always/saved/规则评估/错误形态都能在**不消耗模型回合**的条件下复现，样本量可以给足；真实回合只用于必须由工具触发的形态（save 模式覆盖面、打断、queue 跨回合）。"
+  },
+  "round5": {
+    "completedAt": "2026-10-30T06:02:56.150Z",
+    "trigger": "用户：还有什么需要补测的吗 请直接做完",
+    "isolatedInstance": {
+      "root": "E:/LLMproject/oc-probe-r5-20261030T0543",
+      "port": 28935,
+      "autoupdateDisabled": true,
+      "isolationVerifiedBy": "opencode debug paths"
+    },
+    "evidence": [
+      "logs/ext11_gaps.json",
+      "logs/ext12_restart_persistence.json",
+      "logs/ext13_persistence.json",
+      "logs/ext14_attach_limits.json",
+      "logs/ext15_real_samples.json"
+    ],
+    "alwaysPersistenceAcrossRestart": {
+      "controlledFlow": "新会话 → native create pending → reply always → 校验 saved → 制造孤儿 pending（另一会话的 pending + DELETE 该会话）→ 只杀本轮隔离 service PID（校验 serve --service 且持有 28935）→ TUI 监督自动拉起新代际 → 复查",
+      "newGeneration": {
+        "id": "73272d5a-0f3d-4cad-b7d8-db330cf99997",
+        "pid": 27924,
+        "url": "http://127.0.0.1:28935",
+        "version": "2.2.2",
+        "passwordHash12": "874705c6fb9b"
+      },
+      "portUnchanged": true,
+      "passwordHashUnchanged": true,
+      "oldPasswordStillWorks": 200,
+      "ruleSurvived": true,
+      "ruleStorageFiles": {
+        "before": [
+          "xdg-data\\opencode\\opencode.db-wal"
+        ],
+        "after": [
+          "xdg-data\\opencode\\opencode.db",
+          "xdg-data\\opencode\\opencode.db-wal"
+        ]
+      },
+      "stillAutoAllowsAfterRestart": {
+        "data": {
+          "id": "per_18b5a23a4001oR0LIIdpZ85Tl6",
+          "effect": "allow"
+        }
+      },
+      "orphanPendingSurvivedRestart": 0,
+      "orphanEverOnDisk": false,
+      "cleanup": {
+        "ruleDeleted": [
+          {
+            "id": "psv_18b59f833002dJXe5g1k1t9JpH",
+            "delete": 204
+          }
+        ],
+        "savedFinal": {
+          "data": []
+        },
+        "sessionsDeleted": [
+          {
+            "id": "ses_e74a607fdffeXguxeVsm5TQ7YE",
+            "status": 204
+          },
+          {
+            "id": "ses_e74a607edffelcb9Wl3TJTJEkI",
+            "status": 404
+          }
+        ],
+        "pendingGlobalFinal": {
+          "location": {
+            "directory": "E:\\LLMproject\\oc-probe-r5-20261030T0543\\project"
+          },
+          "data": []
+        }
+      }
+    },
+    "orphanPendingOnSessionDelete": {
+      "globalBaselineAtDirA": 0,
+      "afterCreateGlobal": 1,
+      "sessionDeletedStatus": 204,
+      "globalAfterDelete": 1,
+      "sessionReadAfterDelete": 404,
+      "replyAfterDelete": {
+        "status": 404,
+        "body": {
+          "_tag": "SessionNotFoundError",
+          "sessionID": "ses_e74a98866ffeC5Wvq76I32tijP",
+          "message": "Session not found: ses_e74a98866ffeC5Wvq76I32tijP"
+        }
+      },
+      "verdict": "session delete does NOT clear its pending; the orphan is unrepliable (404 SessionNotFoundError) and only a service restart clears it"
+    },
+    "savedScopeWithoutProjectId": {
+      "noProject": {
+        "status": 200,
+        "rules": []
+      },
+      "projectA": {
+        "status": 200,
+        "rules": [
+          {
+            "id": "psv_18b567973001d8FEySm2mmplWG",
+            "projectID": "32180754",
+            "resource": "cat r5-saved-A.txt"
+          }
+        ]
+      },
+      "projectB": {
+        "status": 200,
+        "rules": [
+          {
+            "id": "psv_18b5679b5002Le2qZGPdYOrBA7",
+            "projectID": "17a31d90",
+            "resource": "cat r5-saved-B.txt"
+          }
+        ]
+      },
+      "unknownProject": 200,
+      "verdict": "GET /api/permission/saved without projectID returns [] even when two projects each hold a rule → not aggregated, defaults to HOME (same trap as form/permission/model/agent)"
+    },
+    "eventStreamScope": {
+      "typesFilterHonoured": [
+        "server.connected",
+        "form.created"
+      ],
+      "unfilteredObserved": [
+        "server.connected",
+        "integration.updated",
+        "provider.updated",
+        "model.updated",
+        "agent.updated",
+        "command.updated",
+        "skill.updated",
+        "websearch.updated",
+        "reference.updated",
+        "plugin.updated",
+        "integration.updated",
+        "provider.updated",
+        "model.updated",
+        "agent.updated",
+        "command.updated",
+        "skill.updated",
+        "websearch.updated",
+        "reference.updated",
+        "plugin.updated",
+        "form.created",
+        "permission.asked",
+        "session.inbox.enqueued",
+        "session.execution.started",
+        "session.instructions.updated",
+        "session.inbox.delivered",
+        "form.cancelled",
+        "permission.replied",
+        "session.step.started",
+        "session.step.failed",
+        "session.execution.failed"
+      ],
+      "typesRepeated": "400 (from round 4)",
+      "locationScoping": "location-scope-IGNORED (received events for the other directory)",
+      "locationObserved": [
+        {
+          "type": "server.connected",
+          "sessionID": null,
+          "location": null
+        },
+        {
+          "type": "form.created",
+          "sessionID": null,
+          "location": "project"
+        },
+        {
+          "type": "form.created",
+          "sessionID": null,
+          "location": "projectB"
+        },
+        {
+          "type": "form.cancelled",
+          "sessionID": "ses_e74a9885af",
+          "location": "projectB"
+        }
+      ],
+      "startupNoiseTypes": [
+        "server.connected",
+        "integration.updated",
+        "provider.updated",
+        "model.updated",
+        "agent.updated",
+        "command.updated",
+        "skill.updated",
+        "websearch.updated",
+        "reference.updated",
+        "plugin.updated",
+        "session.instructions.updated"
+      ],
+      "newTypesThisRound": [
+        "form.cancelled",
+        "integration.updated",
+        "provider.updated",
+        "model.updated",
+        "agent.updated",
+        "command.updated",
+        "skill.updated",
+        "websearch.updated",
+        "reference.updated",
+        "plugin.updated"
+      ],
+      "verdict": "types=<single> genuinely filters; location[directory]= does NOT scope; the stream is instance-wide, so attribution must be client-side by data.sessionID"
+    },
+    "concurrency": {
+      "threeWayFormReply": {
+        "statuses": [
+          204,
+          409,
+          409
+        ],
+        "errors": [
+          null,
+          "FormAlreadySettledError",
+          "FormAlreadySettledError"
+        ],
+        "ms": [
+          5,
+          8,
+          9
+        ],
+        "finalState": {
+          "status": "answered",
+          "answer": {
+            "q0": "CLIENT-1"
+          }
+        },
+        "exactlyOneAccepted": 1
+      },
+      "threeWayPermissionReply": {
+        "requestId": "per_18b569f800010OLQos1dCdxYcl",
+        "statuses": [
+          204,
+          404,
+          404
+        ],
+        "errors": [
+          null,
+          "PermissionNotFoundError:Permission request not found: per_18b569f800010OLQos1dCdxYcl",
+          "PermissionNotFoundError:Permission request not found: per_18b569f800010OLQos1dCdxYcl"
+        ],
+        "ms": [
+          3,
+          5,
+          6
+        ],
+        "pendingAfter": 0,
+        "savedRulesAfter": [
+          "cat r5-saved-A.txt"
+        ],
+        "note": "which decision won is only knowable from effects: pending cleared + whether an always rule appeared"
+      },
+      "cancelVersusReply": {
+        "reply": {
+          "status": 204
+        },
+        "cancel": {
+          "status": 409,
+          "error": "FormAlreadySettledError"
+        },
+        "finalState": {
+          "status": "answered",
+          "answer": {
+            "q0": "REPLY-WINS?"
+          }
+        }
+      },
+      "verdicts": [
+        "form: exactly one 204, the rest 409 FormAlreadySettledError, final answer = winner, no mixing (extends the Mac two-client result to three)",
+        "permission: exactly one 204, the rest 404 PermissionNotFoundError; the losing `always` did NOT write a saved rule",
+        "status codes alone never reveal who won — read back pending/saved/state",
+        "after settle, even DELETE (cancel) is rejected with 409"
+      ]
+    },
+    "attachmentLimits": {
+      "exactLimitBytes": 20971520,
+      "ladder": [
+        {
+          "name": "size-8MiB",
+          "status": 200,
+          "ms": 591,
+          "error": null
+        },
+        {
+          "name": "size-16MiB",
+          "status": 200,
+          "ms": 2195,
+          "error": null
+        },
+        {
+          "name": "size-24MiB",
+          "status": 400,
+          "ms": 10,
+          "error": "InvalidRequestError:Attachment exceeds the 20971520 byte limit: file:///E:/LLMproject/oc-probe-r5-20261030T0543/project/r5-size-24mib.txt"
+        },
+        {
+          "name": "size-48MiB",
+          "status": 400,
+          "ms": 8,
+          "error": "InvalidRequestError:Attachment exceeds the 20971520 byte limit: file:///E:/LLMproject/oc-probe-r5-20261030T0543/project/r5-size-48mib.txt"
+        }
+      ],
+      "dataUri": [
+        {
+          "name": "data-uri-8MiB",
+          "status": 200,
+          "error": null
+        },
+        {
+          "name": "data-uri-24MiB",
+          "status": 400,
+          "error": "InvalidRequestError:Attachment exceeds the 20971520 byte limit: inline attachment"
+        }
+      ],
+      "responseWeight16MiB": 22369990,
+      "aclDenied": {
+        "promptStatus": 400,
+        "error": "InvalidRequestError:Unable to read attachment: file:///E:/LLMproject/oc-probe-r5-20261030T0543/project/r5-acl-denied.txt",
+        "powershellConfirmedDenied": "DENIED: UnauthorizedAccessException"
+      },
+      "aclRestore": {
+        "note": "icacls /remove:d is NOT enough after /inheritance:r (leaves the file with no ACE at all); icacls /reset restores inheritance",
+        "restoredReadable": "see follow-up entry",
+        "followUp": {
+          "name": "acl-reset-followup",
+          "note": "上一行的 /remove:d 只删掉 Deny ACE，但 /inheritance:r 已移除继承的 Allow ACE，文件变成无任何权限；补 /reset 恢复继承",
+          "icaclsReset": "done",
+          "readableAfterReset": "see console",
+          "productImplication": "ACL 拒绝读取与文件不存在返回同一个 400 Unable to read attachment，兔维斯无法区分两种原因；另外对测试文件改 ACL 必须用 /reset 而不是 /remove:d 才能复原"
+        }
+      },
+      "deliveredInboxItem": {
+        "queuedId": "msg_18b5c1957001voIEx59zmRVTDL",
+        "deliveredAfterMs": 1869,
+        "messageReadable": 200,
+        "patchStatus": 409,
+        "patchError": "ConflictError:Pending input cannot change to steer: msg_18b5c1957001voIEx59zmRVTDL",
+        "deleteStatus": 204
+      },
+      "verdicts": [
+        "hard limit 20,971,520 bytes for BOTH file:// and data: channels (corrects round 4 “no ceiling observed”)",
+        "the prompt response echoes the full inline base64 (~1.33x raw), and it stays in the message record → read budgets must account for it; a 4 MiB response cap breaks on any >3 MiB attachment",
+        "ACL-denied read and missing file return the identical 400 Unable to read attachment",
+        "PATCH on a delivered inbox item is 409 ConflictError while DELETE is a silent 204 no-op → 204 is never evidence of retraction"
+      ]
+    },
+    "realTurnSamples": {
+      "rounds": 3,
+      "note": "n raised from 1 to 3 for interrupt / resume / queue-across-interrupt / handover-race",
+      "summary": [
+        {
+          "round": 1,
+          "A_interruptRunningTool": {
+            "status": 200,
+            "body": {
+              "interrupted": true
+            },
+            "activeRightAfter": false,
+            "activeLater": false,
+            "outcomes": [
+              "interrupted"
+            ],
+            "inboxAfter": []
+          },
+          "B_interruptResume": {
+            "status": 200,
+            "body": {
+              "interrupted": true
+            },
+            "activeRightAfter": false,
+            "activeAfter12s": false,
+            "outcomes": [
+              "interrupted"
+            ],
+            "inboxAfter": [],
+            "outcomesAfterFollowUp": [
+              "interrupted"
+            ]
+          },
+          "C_queueAcrossInterrupt": {
+            "interruptBody": {
+              "interrupted": true
+            },
+            "inboxRightAfter": [
+              {
+                "id": "msg_18b5cd0c90016kAaD9pw04SnHb",
+                "delivery": "queue"
+              }
+            ],
+            "inboxAfter15s": [
+              {
+                "id": "msg_18b5cd0c90016kAaD9pw04SnHb",
+                "delivery": "queue"
+              }
+            ],
+            "activeAfter15s": false,
+            "userTexts": [
+              "Use the shell tool to run exactly: sleep 12 ; cat "
+            ]
+          },
+          "D_handoverRace": {
+            "totalFires": 30,
+            "lastFires": [
+              {
+                "at": 19095,
+                "interrupted": false,
+                "wasActive": false
+              },
+              {
+                "at": 19886,
+                "interrupted": false,
+                "wasActive": false
+              },
+              {
+                "at": 20676,
+                "interrupted": false,
+                "wasActive": false
+              },
+              {
+                "at": 21470,
+                "interrupted": false,
+                "wasActive": false
+              },
+              {
+                "at": 22262,
+                "interrupted": false,
+                "wasActive": false
+              },
+              {
+                "at": 23060,
+                "interrupted": false,
+                "wasActive": false
+              }
+            ],
+            "finalOutcomes": [
+              "interrupted"
+            ],
+            "t2Delivered": false
+          },
+          "E_nativeQuestionForm": {
+            "formsSeen": 1,
+            "fieldTypes": [
+              [
+                "string",
+                "multiselect"
+              ]
+            ]
+          }
+        },
+        {
+          "round": 2,
+          "A_interruptRunningTool": {
+            "status": 200,
+            "body": {
+              "interrupted": true
+            },
+            "activeRightAfter": false,
+            "activeLater": false,
+            "outcomes": [
+              "interrupted"
+            ],
+            "inboxAfter": []
+          },
+          "B_interruptResume": {
+            "status": 200,
+            "body": {
+              "interrupted": true
+            },
+            "activeRightAfter": false,
+            "activeAfter12s": false,
+            "outcomes": [
+              "interrupted"
+            ],
+            "inboxAfter": [],
+            "outcomesAfterFollowUp": [
+              "interrupted"
+            ]
+          },
+          "C_queueAcrossInterrupt": {
+            "interruptBody": {
+              "interrupted": true
+            },
+            "inboxRightAfter": [
+              {
+                "id": "msg_18b5e347e001x2TQt3bmu99k7y",
+                "delivery": "queue"
+              }
+            ],
+            "inboxAfter15s": [
+              {
+                "id": "msg_18b5e347e001x2TQt3bmu99k7y",
+                "delivery": "queue"
+              }
+            ],
+            "activeAfter15s": false,
+            "userTexts": [
+              "Use the shell tool to run exactly: sleep 12 ; cat "
+            ]
+          },
+          "D_handoverRace": {
+            "totalFires": 30,
+            "lastFires": [
+              {
+                "at": 19138,
+                "interrupted": false,
+                "wasActive": false
+              },
+              {
+                "at": 19932,
+                "interrupted": false,
+                "wasActive": false
+              },
+              {
+                "at": 20725,
+                "interrupted": false,
+                "wasActive": false
+              },
+              {
+                "at": 21517,
+                "interrupted": false,
+                "wasActive": false
+              },
+              {
+                "at": 22312,
+                "interrupted": false,
+                "wasActive": false
+              },
+              {
+                "at": 23100,
+                "interrupted": false,
+                "wasActive": false
+              }
+            ],
+            "finalOutcomes": [
+              "interrupted"
+            ],
+            "t2Delivered": false
+          },
+          "E_nativeQuestionForm": null
+        },
+        {
+          "round": 3,
+          "A_interruptRunningTool": {
+            "status": 200,
+            "body": {
+              "interrupted": true
+            },
+            "activeRightAfter": false,
+            "activeLater": false,
+            "outcomes": [
+              "interrupted"
+            ],
+            "inboxAfter": []
+          },
+          "B_interruptResume": {
+            "status": 200,
+            "body": {
+              "interrupted": true
+            },
+            "activeRightAfter": false,
+            "activeAfter12s": false,
+            "outcomes": [
+              "interrupted"
+            ],
+            "inboxAfter": [],
+            "outcomesAfterFollowUp": [
+              "interrupted",
+              "succeeded"
+            ]
+          },
+          "C_queueAcrossInterrupt": {
+            "interruptBody": {
+              "interrupted": true
+            },
+            "inboxRightAfter": [
+              {
+                "id": "msg_18b5f7891001imeWHxoh363tu9",
+                "delivery": "queue"
+              }
+            ],
+            "inboxAfter15s": [
+              {
+                "id": "msg_18b5f7891001imeWHxoh363tu9",
+                "delivery": "queue"
+              }
+            ],
+            "activeAfter15s": false,
+            "userTexts": [
+              "Use the shell tool to run exactly: sleep 12 ; cat "
+            ]
+          },
+          "D_handoverRace": {
+            "totalFires": 30,
+            "lastFires": [
+              {
+                "at": 19035,
+                "interrupted": false,
+                "wasActive": false
+              },
+              {
+                "at": 19827,
+                "interrupted": false,
+                "wasActive": false
+              },
+              {
+                "at": 20618,
+                "interrupted": false,
+                "wasActive": false
+              },
+              {
+                "at": 21409,
+                "interrupted": false,
+                "wasActive": false
+              },
+              {
+                "at": 22200,
+                "interrupted": false,
+                "wasActive": false
+              },
+              {
+                "at": 22996,
+                "interrupted": false,
+                "wasActive": false
+              }
+            ],
+            "finalOutcomes": [
+              "interrupted"
+            ],
+            "t2Delivered": false
+          },
+          "E_nativeQuestionForm": null
+        }
+      ],
+      "cleanup": {
+        "remainingDeleted": 50,
+        "cmdFileRemoval": "removed"
+      }
+    },
+    "attachmentTypesAndMime": {
+      "exactRoundTrips": [
+        "empty-zip",
+        "minimal-pdf",
+        "minimal-gif",
+        "utf16-text",
+        "crlf-text",
+        "raw-binary-4k",
+        "empty-file",
+        "no-extension"
+      ],
+      "failures": [
+        {
+          "name": "minimal-jpg",
+          "error": "InvalidRequestError:Image could not be decoded: file:///E:/LLMproject/oc-probe-r5-20261030T0543/project/attach-types/t.jpg",
+          "in": 70
+        }
+      ],
+      "mimeByCase": {
+        "empty-zip": "application/octet-stream",
+        "minimal-pdf": "application/pdf",
+        "minimal-gif": "image/gif",
+        "utf16-text": "application/octet-stream",
+        "crlf-text": "text/plain",
+        "raw-binary-4k": "application/octet-stream",
+        "empty-file": "text/plain",
+        "no-extension": "application/octet-stream"
+      },
+      "verdicts": [
+        "non-image binaries round-trip byte-exactly via base64 (zip/pdf/gif/utf16/raw/no-extension/empty all exact)",
+        "MIME is content-sniffed, NOT extension-based: .zip -> application/octet-stream, UTF-16 text -> application/octet-stream",
+        "only image types are decode-validated: a truncated JPG returns 400 Image could not be decoded instead of being accepted"
+      ]
+    },
+    "handoverRace": {
+      "rounds": 3,
+      "summary": [
+        {
+          "round": 1,
+          "turn1IdleAtMs": 27558,
+          "turn2AutoStartedAtMs": null,
+          "timeline": [
+            {
+              "event": "no turn2 auto-start within 6s of turn1 idle",
+              "atMs": 33626
+            }
+          ],
+          "interruptBody": null,
+          "activeRightAfter": null,
+          "finalOutcomes": [
+            "succeeded"
+          ],
+          "assistantRecords": [
+            {
+              "finish": "stop",
+              "text": "ONE"
+            },
+            {
+              "finish": "tool-calls",
+              "text": ""
+            },
+            {
+              "finish": "stop",
+              "text": "It printed:\n\n```\nHANDOVER-OUTPUT-LINE\n```\n\nOne line of text,"
+            }
+          ],
+          "inboxFinal": {
+            "data": []
+          }
+        },
+        {
+          "round": 2,
+          "turn1IdleAtMs": 24155,
+          "turn2AutoStartedAtMs": null,
+          "timeline": [
+            {
+              "event": "no turn2 auto-start within 6s of turn1 idle",
+              "atMs": 30293
+            }
+          ],
+          "interruptBody": null,
+          "activeRightAfter": null,
+          "finalOutcomes": [
+            "succeeded"
+          ],
+          "assistantRecords": [
+            {
+              "finish": "stop",
+              "text": "ONE"
+            },
+            {
+              "finish": "tool-calls",
+              "text": ""
+            },
+            {
+              "finish": "stop",
+              "text": "The command ran (with the 15-second pause) and then printed:"
+            }
+          ],
+          "inboxFinal": {
+            "data": []
+          }
+        },
+        {
+          "round": 3,
+          "turn1IdleAtMs": 30639,
+          "turn2AutoStartedAtMs": null,
+          "timeline": [
+            {
+              "event": "no turn2 auto-start within 6s of turn1 idle",
+              "atMs": 36674
+            }
+          ],
+          "interruptBody": null,
+          "activeRightAfter": null,
+          "finalOutcomes": [
+            "succeeded"
+          ],
+          "assistantRecords": [
+            {
+              "finish": "stop",
+              "text": "ONE"
+            },
+            {
+              "finish": "tool-calls",
+              "text": ""
+            },
+            {
+              "finish": "stop",
+              "text": "It printed:\n\n```\nHANDOVER-OUTPUT-LINE\n```"
+            }
+          ],
+          "inboxFinal": {
+            "data": []
+          }
+        }
+      ],
+      "cleanup": {
+        "leftoverDeleted": 50
+      }
+    },
+    "handoverModel": {
+      "finding": "a queued item is consumed inside the SAME execution as the turn before it: the session record holds only ONE idle for two prompts, and session.active never falls back to false between them",
+      "evidence": "logs/ext17_handover_race.json (3/3 rounds identical; turn2AutoStart never observed because there is no boundary)",
+      "consequence": "there is no \"old turn ended, new turn not yet started\" window to interrupt safely"
+    },
+    "lateInterruptKillsNewerTurn": {
+      "rounds": 3,
+      "method": "wait until turn 1 assistant answer text exists (so the queued turn 2 is already running its sleep 20), confirm GET .../message/{queuedId} == 200, then fire interrupt",
+      "perRound": [
+        {
+          "round": 1,
+          "turn1AnsweredAtMs": 4260,
+          "queuedTurnAlreadyInMessages": 200,
+          "activeBeforeInterrupt": true,
+          "interruptBody": {
+            "interrupted": true
+          },
+          "interruptAtMs": 6285,
+          "turn2ProducedAnswer": false,
+          "idleOutcomes": [
+            "interrupted"
+          ],
+          "sequence": [
+            "user",
+            "assistant[stop]",
+            "user(queued-turn)",
+            "assistant[error]",
+            "idle:interrupted"
+          ]
+        },
+        {
+          "round": 2,
+          "turn1AnsweredAtMs": 2580,
+          "queuedTurnAlreadyInMessages": 200,
+          "activeBeforeInterrupt": true,
+          "interruptBody": {
+            "interrupted": true
+          },
+          "interruptAtMs": 4589,
+          "turn2ProducedAnswer": false,
+          "idleOutcomes": [
+            "interrupted"
+          ],
+          "sequence": [
+            "user",
+            "assistant[stop]",
+            "user(queued-turn)",
+            "assistant[error]",
+            "idle:interrupted"
+          ]
+        },
+        {
+          "round": 3,
+          "turn1AnsweredAtMs": 2754,
+          "queuedTurnAlreadyInMessages": 200,
+          "activeBeforeInterrupt": true,
+          "interruptBody": {
+            "interrupted": true
+          },
+          "interruptAtMs": 4805,
+          "turn2ProducedAnswer": false,
+          "idleOutcomes": [
+            "interrupted"
+          ],
+          "sequence": [
+            "user",
+            "assistant[stop]",
+            "user(queued-turn)",
+            "assistant[error]",
+            "idle:interrupted"
+          ]
+        }
+      ],
+      "verdict": "CONFIRMED (3/3): an interrupt intended for turn 1 kills turn 2 instead; turn 2 leaves no answer, its user message stays permanently in the record followed by an empty assistant[error] and idle:\"interrupted\"",
+      "why": "POST /api/session/{id}/interrupt accepts only sessionID (+resume query) - there is no turn/message identifier, so it always acts on whatever the session is running now",
+      "productRequirement": [
+        "label interrupt as \"stop the current execution (possibly the message that was just queued)\"",
+        "re-read which user message is currently executing before sending interrupt",
+        "after an interrupt, honestly show queued-but-unanswered turns instead of implying they were never sent"
+      ],
+      "cleanup": {
+        "leftoverDeleted": 5,
+        "testFileRemoved": "removed"
+      }
+    }
+  },
+  "round6": {
+    "completedAt": "2026-10-31T04:05:58.870Z",
+    "purpose": "证据收口轮：只做原材料不足的两项补证；零真实模型消耗；不重跑已证实实验",
+    "environment": {
+      "isolatedRoot": "E:/LLMproject/oc-probe-r6-20261031T0356",
+      "port": 28936,
+      "autoupdateDisabled": true,
+      "isolationProvenBy": "opencode debug paths (data/config/state/cache/tmp/db 全在测试根内；home 仍是真实用户目录)",
+      "versionVerified": "2.2.2 —— 2026-10-31 GET /api/info（用户服务 pid 2188，只读）与隔离实例 registration 一致",
+      "userServiceTouched": false,
+      "userAclOrUpdaterPolicyChanged": false,
+      "upgradeOrDowngrade": false
+    },
+    "multiFileAttachmentBudget": {
+      "evidence": "logs/ext19_multi_attach.json",
+      "samples": "5 组（2x8MiB、10x2MiB、mixed over-limit、same file twice、50 small files）",
+      "cases": [
+        {
+          "case": "two-8MiB",
+          "files": 2,
+          "rawTotalBytes": 16777216,
+          "status": 200,
+          "promptResponseBytes": 22370121,
+          "messageCreated": true,
+          "error": null
+        },
+        {
+          "case": "ten-2MiB",
+          "files": 10,
+          "rawTotalBytes": 20971520,
+          "status": 200,
+          "promptResponseBytes": 27963729,
+          "messageCreated": true,
+          "error": null
+        },
+        {
+          "case": "mixed-oversize",
+          "files": 3,
+          "rawTotalBytes": 34603008,
+          "status": 400,
+          "promptResponseBytes": 171,
+          "messageCreated": false,
+          "error": "InvalidRequestError:Attachment exceeds the 20971520 byte limit: file:///E:/LLMproject/oc-p"
+        },
+        {
+          "case": "same-file-twice",
+          "files": 2,
+          "rawTotalBytes": 2097152,
+          "status": 200,
+          "promptResponseBytes": 2796712,
+          "messageCreated": true,
+          "error": null
+        },
+        {
+          "case": "many-small-50",
+          "files": 50,
+          "rawTotalBytes": 51200,
+          "status": 200,
+          "promptResponseBytes": 76134,
+          "messageCreated": true,
+          "error": null
+        }
+      ],
+      "readBackPageBytes": {
+        "messages": 2,
+        "pageBytes": 22370421
+      },
+      "findings": [
+        "per-file limit 20,971,520 B; 10 x 2 MiB (20 MiB total) and 2 x 8 MiB both accepted -> NO per-request aggregate ceiling",
+        "one over-limit file in a mixed request -> whole request 400 and NO message created (no partial effect)",
+        "the same file attached twice is NOT de-duplicated (two copies of base64 stored)",
+        "50 attachments accepted (no count ceiling observed)",
+        "a page read after a 16 MiB attachment costs ~22.4 MB"
+      ]
+    },
+    "replyShapeDualForm": {
+      "evidence": "logs/ext20_reply_shape.json",
+      "samples": "3 条读路径（POST 响应 / GET 列表 / GET 单条）+ 1 个空白正文用例",
+      "cases": [
+        {
+          "where": "POST prompt response",
+          "status": 200,
+          "envelopeKeys": [
+            "data"
+          ],
+          "shape": {
+            "topKeys": [
+              "id",
+              "sessionID",
+              "time",
+              "type",
+              "payload",
+              "delivery"
+            ],
+            "type": "user",
+            "hasTopText": false,
+            "topTextLen": null,
+            "hasTopFiles": false,
+            "hasPayload": true,
+            "payloadKeys": [
+              "text",
+              "files"
+            ],
+            "payloadTextLen": 15,
+            "payloadFiles": [
+              {
+                "keys": [
+                  "data",
+                  "mime",
+                  "source",
+                  "name"
+                ],
+                "mime": "text/plain",
+                "dataLen": 1398104,
+                "sourceType": "uri",
+                "uriLen": 67
+              },
+              {
+                "keys": [
+                  "data",
+                  "mime",
+                  "source",
+                  "name"
+                ],
+                "mime": "text/plain",
+                "dataLen": 2732,
+                "sourceType": "uri",
+                "uriLen": 67
+              }
+            ]
+          },
+          "responseBytes": 1401348
+        },
+        {
+          "where": "GET message list",
+          "status": 200,
+          "responseBytes": 1402618,
+          "count": 3,
+          "types": [
+            "user",
+            "compaction",
+            "idle"
+          ],
+          "userMessageShape": {
+            "topKeys": [
+              "id",
+              "time",
+              "text",
+              "files",
+              "type"
+            ],
+            "type": "user",
+            "hasTopText": true,
+            "topTextLen": 15,
+            "hasTopFiles": true,
+            "topFiles": [
+              {
+                "keys": [
+                  "data",
+                  "mime",
+                  "source",
+                  "name"
+                ],
+                "mime": "text/plain",
+                "dataLen": 1398104,
+                "sourceType": "uri",
+                "uriLen": 67
+              },
+              {
+                "keys": [
+                  "data",
+                  "mime",
+                  "source",
+                  "name"
+                ],
+                "mime": "text/plain",
+                "dataLen": 2732,
+                "sourceType": "uri",
+                "uriLen": 67
+              }
+            ],
+            "hasPayload": false,
+            "payloadKeys": null,
+            "payloadTextLen": null
+          }
+        },
+        {
+          "where": "GET single message",
+          "status": 200,
+          "responseBytes": 1401272,
+          "shape": {
+            "topKeys": [
+              "id",
+              "time",
+              "text",
+              "files",
+              "type"
+            ],
+            "type": "user",
+            "hasTopText": true,
+            "topTextLen": 15,
+            "hasTopFiles": true,
+            "topFiles": [
+              {
+                "keys": [
+                  "data",
+                  "mime",
+                  "source",
+                  "name"
+                ],
+                "mime": "text/plain",
+                "dataLen": 1398104,
+                "sourceType": "uri",
+                "uriLen": 67
+              },
+              {
+                "keys": [
+                  "data",
+                  "mime",
+                  "source",
+                  "name"
+                ],
+                "mime": "text/plain",
+                "dataLen": 2732,
+                "sourceType": "uri",
+                "uriLen": 67
+              }
+            ],
+            "hasPayload": false,
+            "payloadKeys": null,
+            "payloadTextLen": null
+          }
+        },
+        {
+          "where": "whitespace text + one file",
+          "status": 200,
+          "shape": {
+            "topKeys": [
+              "id",
+              "sessionID",
+              "time",
+              "type",
+              "payload",
+              "delivery"
+            ],
+            "type": "user",
+            "hasTopText": false,
+            "topTextLen": null,
+            "hasTopFiles": false,
+            "hasPayload": true,
+            "payloadKeys": [
+              "text",
+              "files"
+            ],
+            "payloadTextLen": 1,
+            "payloadFiles": [
+              {
+                "keys": [
+                  "data",
+                  "mime",
+                  "source",
+                  "name"
+                ],
+                "mime": "text/plain",
+                "dataLen": 2732,
+                "sourceType": "uri",
+                "uriLen": 67
+              }
+            ]
+          },
+          "responseBytes": 3077
+        }
+      ],
+      "finding": "POST prompt response uses payload{text,files}; GET message list and GET message/{id} return TOP-LEVEL {text,files} with NO payload. A projection reading only payload.files reports 0 attachments while transferring 1.4 MB.",
+      "designImpact": "设计 §4 M2 的“兼容顶层 text 与 payload.text”必须扩展到 files/agents 与整条消息对象"
+    },
+    "closeoutDeliverables": {
+      "report": "windows-closeout-20261031.md（结论索引 + 三态清单 + 版本/平台归因 + 就地修正对照）",
+      "bundle": "bundle/ + bundle/00-MANIFEST.json（10 条目 + 33 脚本，含 sha256 与脱敏证明）",
+      "inPlaceSupersessionNotes": "probes/annotate_stale.cjs 在主报告 19 处旧表述后追加【已被第 N 轮取代】标注，原始记录不删"
+    },
+    "retractedRecommendations": [
+      "收回“Windows 产品应显式收紧 service.json DACL”的措辞：只保留事实（默认继承允许其他 SID 读取），是否收紧由用户裁决（联合审阅 §3-8）。",
+      "收回“共同契约必须把打断改成会话级停止”的措辞：只登记“interrupt 无回合标识、迟到打断会杀新回合”的事实；M5 维持首批不开放，语义变更由用户决定（联合审阅 §3-6）。"
+    ],
+    "cleanup": {
+      "round6RootRemoved": true,
+      "testPortReleased": true,
+      "userPidStillListening": "28894 -> 2188",
+      "probeRootsRemaining": "NONE",
+      "records": [
+        "cleanup/cleanup6_process.json",
+        "cleanup/cleanup5.json"
+      ]
+    }
+  }
+}

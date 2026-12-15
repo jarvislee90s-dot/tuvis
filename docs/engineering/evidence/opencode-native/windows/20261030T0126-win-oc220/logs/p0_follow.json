@@ -1,0 +1,284 @@
+{
+  "startedAt": "2026-10-30T02:40:21.427Z",
+  "root": "E:/LLMproject/oc-probe-20261030T1045",
+  "sections": {
+    "messageRecheck": [
+      {
+        "name": "messages",
+        "status": 200,
+        "ids": [
+          "msg_18aa91cfb001T7GCvwEjuGOccx",
+          "msg_18aa91b57001O5byhVElQpoPGo",
+          "msg_p0_P0-1793327699055_same_b",
+          "msg_p0_P0-1793327699055_same_a",
+          "msg_18aa91b4a001BC5z8CL6csjBHT",
+          "msg_18aa91565001lOq4WSy0zWNyar",
+          "msg_p0_P0-1793327699055_steer"
+        ],
+        "data": [
+          {
+            "id": "msg_18aa91cfb001T7GCvwEjuGOccx",
+            "time": {
+              "created": 1793327701243
+            },
+            "type": "idle",
+            "outcome": "failed",
+            "error": {
+              "type": "provider.free-limit",
+              "message": "Free usage limit reached. Connect a provider or subscribe to OpenCode Go to keep going, or switch models.",
+              "status": 429,
+              "response": {
+                "body": "{\"type\":\"error\",\"error\":{\"type\":\"FreeUsageLimitError\",\"message\":\"Free usage limit reached. Free models work in OpenCode (https://opencode.ai); subscribe to OpenCode Go to keep going: https://opencode.ai/go\"}}"
+              },
+              "retryAfterMs": 78048000
+            }
+          },
+          {
+            "id": "msg_18aa91b57001O5byhVElQpoPGo",
+            "time": {
+              "created": 1793327700826,
+              "completed": 1793327701240
+            },
+            "type": "assistant",
+            "agent": "build",
+            "model": {
+              "id": "big-pickle",
+              "providerID": "opencode",
+              "variant": "default"
+            },
+            "content": [],
+            "finish": "error",
+            "error": {
+              "type": "provider.free-limit",
+              "message": "Free usage limit reached. Connect a provider or subscribe to OpenCode Go to keep going, or switch models.",
+              "status": 429,
+              "response": {
+                "body": "{\"type\":\"error\",\"error\":{\"type\":\"FreeUsageLimitError\",\"message\":\"Free usage limit reached. Free models work in OpenCode (https://opencode.ai); subscribe to OpenCode Go to keep going: https://opencode.ai/go\"}}"
+              },
+              "retryAfterMs": 78048000
+            }
+          },
+          {
+            "id": "msg_p0_P0-1793327699055_same_b",
+            "time": {
+              "created": 1793327700819
+            },
+            "text": "P0-SAME-TEXT-P0-1793327699055",
+            "type": "user"
+          },
+          {
+            "id": "msg_p0_P0-1793327699055_same_a",
+            "time": {
+              "created": 1793327700818
+            },
+            "text": "P0-SAME-TEXT-P0-1793327699055",
+            "type": "user"
+          },
+          {
+            "id": "msg_18aa91b4a001BC5z8CL6csjBHT",
+            "time": {
+              "created": 1793327700810
+            },
+            "type": "idle",
+            "outcome": "failed",
+            "error": {
+              "type": "provider.free-limit",
+              "message": "Free usage limit reached. Connect a provider or subscribe to OpenCode Go to keep going, or switch models.",
+              "status": 429,
+              "response": {
+                "body": "{\"type\":\"error\",\"error\":{\"type\":\"FreeUsageLimitError\",\"message\":\"Free usage limit reached. Free models work in OpenCode (https://opencode.ai); subscribe to OpenCode Go to keep going: https://opencode.ai/go\"}}"
+              },
+              "retryAfterMs": 78048000
+            }
+          },
+          {
+            "id": "msg_18aa91565001lOq4WSy0zWNyar",
+            "time": {
+              "created": 1793327699310,
+              "completed": 1793327700807
+            },
+            "type": "assistant",
+            "agent": "build",
+            "model": {
+              "id": "big-pickle",
+              "providerID": "opencode",
+              "variant": "default"
+            },
+            "content": [],
+            "finish": "error",
+            "error": {
+              "type": "provider.free-limit",
+              "message": "Free usage limit reached. Connect a provider or subscribe to OpenCode Go to keep going, or switch models.",
+              "status": 429,
+              "response": {
+                "body": "{\"type\":\"error\",\"error\":{\"type\":\"FreeUsageLimitError\",\"message\":\"Free usage limit reached. Free models work in OpenCode (https://opencode.ai); subscribe to OpenCode Go to keep going: https://opencode.ai/go\"}}"
+              },
+              "retryAfterMs": 78048000
+            }
+          },
+          {
+            "id": "msg_p0_P0-1793327699055_steer",
+            "metadata": {
+              "probe": "p0",
+              "kind": "steer"
+            },
+            "time": {
+              "created": 1793327699288
+            },
+            "text": "P0-STEER-P0-1793327699055",
+            "type": "user"
+          }
+        ]
+      },
+      {
+        "name": "inbox",
+        "status": 200,
+        "ids": [],
+        "data": []
+      },
+      {
+        "name": "targets",
+        "targetA": "msg_p0_P0-1793327699055_same_a",
+        "targetB": "msg_p0_P0-1793327699055_same_b",
+        "inMessages": [
+          "msg_p0_P0-1793327699055_same_a",
+          "msg_p0_P0-1793327699055_same_b"
+        ],
+        "inInbox": []
+      }
+    ],
+    "pagination2": [
+      {
+        "name": "shell.0",
+        "status": 204
+      },
+      {
+        "name": "shell.1",
+        "status": 204
+      },
+      {
+        "name": "shell.2",
+        "status": 204
+      },
+      {
+        "name": "shell.3",
+        "status": 204
+      },
+      {
+        "name": "shell.4",
+        "status": 204
+      },
+      {
+        "name": "page1",
+        "status": 200,
+        "ids": [
+          "msg_18aae05b9001lPXySCzdZhoZji",
+          "msg_18aae05f0001l0LavhrWXCYf5m"
+        ],
+        "cursor": {
+          "previous": "eyJpZCI6Im1zZ18xOGFhZTA1YjkwMDFsUFh5U0N6ZFpob1pqaSIsIm9yZGVyIjoiYXNjIiwiZGlyZWN0aW9uIjoicHJldmlvdXMifQ",
+          "next": "eyJpZCI6Im1zZ18xOGFhZTA1ZjAwMDFsMExhdmhyV1hDWWY1bSIsIm9yZGVyIjoiYXNjIiwiZGlyZWN0aW9uIjoibmV4dCJ9"
+        },
+        "body": "{\"data\":[{\"id\":\"msg_18aae05b9001lPXySCzdZhoZji\",\"metadata\":{\"background\":true},\"time\":{\"created\":1793328022969,\"completed\":1793328023010},\"type\":\"shell\",\"shellID\":\"sh_18aae05ae001WQWZ8helv7p0yo\",\"command\":\"echo P0-PAGE-0\",\"status\":\"exited\",\"exit\":0,\"output\":{\"output\":\"P0-PAGE-0\\n\",\"cursor\":10,\"size\":10,\"truncated\":false}},{\"id\":\"msg_18aae05f0001l0LavhrWXCYf5m\",\"metadata\":{\"background\":true},\"time\":{\"created\":1793328023024,\"completed\":1793328023069},\"type\":\"shell\",\"shellID\":\"sh_18aae05eb001bAOVJF3jxw83Ma\",\"command\":\"echo P0-PAGE-1\",\"status\":\"exited\",\"exit\":0,\"output\":{\"output\":\"P0-PAGE-1\\n\",\"cursor\":10,\"size\":10,\"truncated\":false}}],\"cursor\":{\"previous\":\"eyJpZCI6Im1zZ18xOGFhZTA1YjkwMDFsUFh5U0N6ZFpob1pqaSIsIm9yZGVyIjoiYXNjIiwiZGlyZWN0aW9uIjoicHJldmlvdXMifQ\",\"next\":\"eyJpZCI6Im1zZ18xOGFhZTA1ZjAwMDFsMExhdmhyV1hDWWY1bSIsIm9yZGVyIjoiYXNjIiwiZGlyZWN0aW9uIjoibmV4dCJ9\"}}"
+      },
+      {
+        "name": "page2",
+        "status": 400
+      },
+      {
+        "name": "summary",
+        "firstCount": 2,
+        "restCount": 0,
+        "total": 2,
+        "unique": 2
+      },
+      {
+        "name": "cursor+order",
+        "status": 400,
+        "body": "{\"_tag\":\"InvalidCursorError\",\"message\":\"Cursor cannot be combined with order\"}"
+      }
+    ],
+    "attachments2": [
+      {
+        "name": "session.create",
+        "status": 200,
+        "id": "ses_e7551f54effe678jeK3bJXkuQw"
+      },
+      {
+        "name": "file-uri",
+        "status": 200,
+        "body": "{\"data\":{\"id\":\"msg_18aae0ab7001k0wUQZgYNfnJ1l\",\"sessionID\":\"ses_e7551f54effe678jeK3bJXkuQw\",\"time\":{\"created\":1793328024248},\"type\":\"user\",\"payload\":{\"text\":\"P0-ATTACH2-file-uri\",\"files\":[{\"data\":\"UDAtMTc5MzMyNzY5OTA1NSBhdHRhY2htZW50IGxpbmUK\",\"mime\":\"text/plain\",\"source\":{\"type\":\"uri\",\"uri\":\"file:///E:/LLMproject/oc-probe-20261030T1045/%E6%B5%8B%E8%AF%95%20%E9%A1%B9%E7%9B%AE/proj-a/probe-attach.txt\"},\"name\":\"probe-attach.txt\"}]},\"delivery\":\"queue\"}}"
+      },
+      {
+        "name": "file-uri.cancel",
+        "status": 204
+      },
+      {
+        "name": "bare-windows-path",
+        "status": 400,
+        "body": "{\"_tag\":\"InvalidRequestError\",\"message\":\"Unsupported attachment URI: E:\\\\LLMproject\\\\oc-probe-20261030T1045\\\\测试 项目\\\\proj-a\\\\probe-attach.txt\",\"field\":\"files\"}"
+      },
+      {
+        "name": "forward-slash-path",
+        "status": 400,
+        "body": "{\"_tag\":\"InvalidRequestError\",\"message\":\"Unsupported attachment URI: E:/LLMproject/oc-probe-20261030T1045/测试 项目/proj-a/probe-attach.txt\",\"field\":\"files\"}"
+      },
+      {
+        "name": "file-uri-raw-spaces",
+        "status": 200,
+        "body": "{\"data\":{\"id\":\"msg_18aae0adc0015PRb3ae36CoiQj\",\"sessionID\":\"ses_e7551f54effe678jeK3bJXkuQw\",\"time\":{\"created\":1793328024286},\"type\":\"user\",\"payload\":{\"text\":\"P0-ATTACH2-file-uri-raw-spaces\",\"files\":[{\"data\":\"UDAtMTc5MzMyNzY5OTA1NSBhdHRhY2htZW50IGxpbmUK\",\"mime\":\"text/plain\",\"source\":{\"type\":\"uri\",\"uri\":\"file:///E:/LLMproject/oc-probe-20261030T1045/%E6%B5%8B%E8%AF%95 %E9%A1%B9%E7%9B%AE/proj-a/probe-attach.txt\"},\"name\":\"probe-attach.txt\"}]},\"delivery\":\"queue\"}}"
+      },
+      {
+        "name": "file-uri-raw-spaces.cancel",
+        "status": 204
+      }
+    ],
+    "sse": [
+      {
+        "name": "initial",
+        "status": 200,
+        "types": [
+          "server.connected",
+          "session.step.started",
+          "session.step.failed",
+          "session.execution.failed",
+          "session.step.started",
+          "session.step.failed",
+          "session.execution.failed"
+        ]
+      },
+      {
+        "name": "form-created-while-disconnected",
+        "status": 200,
+        "id": "frm_18aa921bc001gHC7MM34hC1lCK"
+      },
+      {
+        "name": "reconnect",
+        "status": 200,
+        "types": [
+          "server.connected"
+        ],
+        "replayedFormCreated": false
+      },
+      {
+        "name": "live-control",
+        "status": 200,
+        "types": [
+          "server.connected",
+          "form.created"
+        ],
+        "sawLiveForm": true,
+        "formID": "frm_18aa92b8f001BZFjfAoJ6EDJtS"
+      },
+      {
+        "name": "cancel.frm_18aa921bc001gHC7MM34hC1lCK",
+        "status": 204
+      },
+      {
+        "name": "cancel.frm_18aa92b8f001BZFjfAoJ6EDJtS",
+        "status": 204
+      }
+    ]
+  },
+  "finishedAt": "2026-10-30T02:40:24.290Z"
+}

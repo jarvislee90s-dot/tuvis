@@ -1,0 +1,71 @@
+{
+  "sanitizedAt": "2026-10-30T01:29:49.604Z",
+  "probes": [
+    {
+      "path": "/openapi.json",
+      "status": 200,
+      "contentType": "application/json",
+      "summary": {
+        "jsonKeys": [
+          "openapi",
+          "info",
+          "paths",
+          "components",
+          "security",
+          "tags"
+        ],
+        "openapi": "3.1.0",
+        "info": {
+          "title": "opencode HttpApi",
+          "version": "0.0.1",
+          "description": "Experimental HttpApi surface for selected instance routes."
+        },
+        "pathCount": 130
+      },
+      "saved": "openapi.json"
+    },
+    {
+      "path": "/doc",
+      "status": 200,
+      "contentType": "text/html",
+      "summary": {
+        "bodyPrefix": "<!doctype html>\n<html lang=\"en\" style=\"background-color: var(--v2-background-bg-deep, #fafafa)\">\n  <head>\n    <meta charset=\"utf-8\" />\n    <meta\n      name=\"viewport\"\n      content=\"width=device-width"
+      }
+    },
+    {
+      "path": "/api/openapi.json",
+      "status": 404
+    },
+    {
+      "path": "/api/doc",
+      "status": 404
+    },
+    {
+      "path": "/api",
+      "status": 404
+    },
+    {
+      "path": "/api/info.pid",
+      "status": 404
+    },
+    {
+      "path": "/api/info/pid",
+      "status": 404
+    },
+    {
+      "path": "/api/session",
+      "status": 200,
+      "contentType": "application/json",
+      "summary": {
+        "jsonKeys": [
+          "data",
+          "cursor"
+        ]
+      }
+    },
+    {
+      "path": "/api/sessions",
+      "status": 404
+    }
+  ]
+}

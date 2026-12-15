@@ -1,0 +1,169 @@
+{
+  "runId": "R5-LATE-INTERRUPT-1793339979745",
+  "startedAt": "2026-10-30T05:59:39.745Z",
+  "samples": [
+    {
+      "round": 1,
+      "sessionID": "ses_e749b8814ffeEi0VuWu88fBsch",
+      "queuedId": "msg_18b64782f001olYT3s5NjIRjrf",
+      "turn1AnsweredAtMs": 4260,
+      "queuedAlreadyInMessages": 200,
+      "activeBeforeInterrupt": true,
+      "interrupt": {
+        "atMs": 6285,
+        "status": 200,
+        "body": {
+          "interrupted": true
+        },
+        "activeRightAfter": false
+      },
+      "activeLater": false,
+      "records": [
+        {
+          "type": "user",
+          "text": "Reply with exactly the word ONE an",
+          "isQueuedTurn": false
+        },
+        {
+          "type": "assistant",
+          "finish": "stop",
+          "text": "ONE",
+          "tools": []
+        },
+        {
+          "type": "user",
+          "text": "Use the shell tool to run exactly:",
+          "isQueuedTurn": true
+        },
+        {
+          "type": "assistant",
+          "finish": "error",
+          "text": "",
+          "tools": []
+        },
+        {
+          "type": "idle",
+          "outcome": "interrupted"
+        }
+      ],
+      "inboxFinal": {
+        "data": []
+      },
+      "idleCount": 1,
+      "turn2ProducedAnswer": false
+    },
+    {
+      "round": 2,
+      "sessionID": "ses_e749b57eeffeM1KMxQmms846vk",
+      "queuedId": "msg_18b64a840001wsRYeI4R1KeBl2",
+      "turn1AnsweredAtMs": 2580,
+      "queuedAlreadyInMessages": 200,
+      "activeBeforeInterrupt": true,
+      "interrupt": {
+        "atMs": 4589,
+        "status": 200,
+        "body": {
+          "interrupted": true
+        },
+        "activeRightAfter": false
+      },
+      "activeLater": false,
+      "records": [
+        {
+          "type": "user",
+          "text": "Reply with exactly the word ONE an",
+          "isQueuedTurn": false
+        },
+        {
+          "type": "assistant",
+          "finish": "stop",
+          "text": "ONE",
+          "tools": []
+        },
+        {
+          "type": "user",
+          "text": "Use the shell tool to run exactly:",
+          "isQueuedTurn": true
+        },
+        {
+          "type": "assistant",
+          "finish": "error",
+          "text": "",
+          "tools": []
+        },
+        {
+          "type": "idle",
+          "outcome": "interrupted"
+        }
+      ],
+      "inboxFinal": {
+        "data": []
+      },
+      "idleCount": 1,
+      "turn2ProducedAnswer": false
+    },
+    {
+      "round": 3,
+      "sessionID": "ses_e749b2e57ffeTdeIQYlH0QgNLF",
+      "queuedId": "msg_18b64d1f7001VQE8fNcuv5IzVb",
+      "turn1AnsweredAtMs": 2754,
+      "queuedAlreadyInMessages": 200,
+      "activeBeforeInterrupt": true,
+      "interrupt": {
+        "atMs": 4805,
+        "status": 200,
+        "body": {
+          "interrupted": true
+        },
+        "activeRightAfter": false
+      },
+      "activeLater": false,
+      "records": [
+        {
+          "type": "user",
+          "text": "Reply with exactly the word ONE an",
+          "isQueuedTurn": false
+        },
+        {
+          "type": "assistant",
+          "finish": "stop",
+          "text": "ONE",
+          "tools": []
+        },
+        {
+          "type": "user",
+          "text": "Use the shell tool to run exactly:",
+          "isQueuedTurn": true
+        },
+        {
+          "type": "assistant",
+          "finish": "error",
+          "text": "",
+          "tools": []
+        },
+        {
+          "type": "idle",
+          "outcome": "interrupted"
+        }
+      ],
+      "inboxFinal": {
+        "data": []
+      },
+      "idleCount": 1,
+      "turn2ProducedAnswer": false
+    }
+  ],
+  "created": [
+    "ses_e749b8814ffeEi0VuWu88fBsch",
+    "ses_e749b57eeffeM1KMxQmms846vk",
+    "ses_e749b2e57ffeTdeIQYlH0QgNLF"
+  ],
+  "leftover": [
+    "ses_0c9c98857ffeS2nJYe43DuzIVd",
+    "ses_0c9c44282ffeOL3tlvgspUnh5k",
+    "ses_0c9c6f0c3ffeGzya6m6evxvGqS",
+    "ses_0c9e9eebcffeuBWCUy142WIIH3",
+    "ses_0c9ea94c3ffe0raFALJKl0oQCj"
+  ],
+  "endedAt": "2026-10-30T06:00:13.679Z"
+}

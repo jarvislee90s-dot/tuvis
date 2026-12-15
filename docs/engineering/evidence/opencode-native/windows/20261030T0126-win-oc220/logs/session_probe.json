@@ -1,0 +1,303 @@
+{
+  "runId": "WIN-20261030013055",
+  "sanitizedAt": "2026-10-30T01:30:55.454Z",
+  "projA": "E:\\LLMproject\\oc-probe-20261030T0126\\测试 项目\\proj-a",
+  "projB": "E:\\LLMproject\\oc-probe-20261030T0126\\测试 项目\\proj-b",
+  "steps": [
+    {
+      "step": "location",
+      "variant": "no-param",
+      "requestPath": "/api/location",
+      "status": 200,
+      "body": "{\"directory\":\"C:\\\\Users\\\\%USER%\",\"project\":{\"id\":\"98b2b2b676c2d66f3a1056ece045ef123ad0c8b6\",\"directory\":\"C:\\\\Users\\\\%USER%\",\"canonical\":\"C:\\\\Users\\\\%USER%\"}}"
+    },
+    {
+      "step": "location",
+      "variant": "exact-backslash",
+      "requestPath": "/api/location?location=E%3A%5CLLMproject%5Coc-probe-20261030T0126%5C%E6%B5%8B%E8%AF%95+%E9%A1%B9%E7%9B%AE%5Cproj-a",
+      "status": 400,
+      "body": "{\"_tag\":\"InvalidRequestError\",\"message\":\"Expected object | undefined\\n  at [\\\"location\\\"]\",\"kind\":\"Query\"}"
+    },
+    {
+      "step": "location",
+      "variant": "lowercase-drive",
+      "requestPath": "/api/location?location=e%3A%5CLLMproject%5Coc-probe-20261030T0126%5C%E6%B5%8B%E8%AF%95+%E9%A1%B9%E7%9B%AE%5Cproj-a",
+      "status": 400,
+      "body": "{\"_tag\":\"InvalidRequestError\",\"message\":\"Expected object | undefined\\n  at [\\\"location\\\"]\",\"kind\":\"Query\"}"
+    },
+    {
+      "step": "location",
+      "variant": "forward-slash",
+      "requestPath": "/api/location?location=E%3A%2FLLMproject%2Foc-probe-20261030T0126%2F%E6%B5%8B%E8%AF%95+%E9%A1%B9%E7%9B%AE%2Fproj-a",
+      "status": 400,
+      "body": "{\"_tag\":\"InvalidRequestError\",\"message\":\"Expected object | undefined\\n  at [\\\"location\\\"]\",\"kind\":\"Query\"}"
+    },
+    {
+      "step": "location",
+      "variant": "trailing-backslash",
+      "requestPath": "/api/location?location=E%3A%5CLLMproject%5Coc-probe-20261030T0126%5C%E6%B5%8B%E8%AF%95+%E9%A1%B9%E7%9B%AE%5Cproj-a%5C",
+      "status": 400,
+      "body": "{\"_tag\":\"InvalidRequestError\",\"message\":\"Expected object | undefined\\n  at [\\\"location\\\"]\",\"kind\":\"Query\"}"
+    },
+    {
+      "step": "location",
+      "variant": "file-uri",
+      "requestPath": "/api/location?location=file%3A%2F%2F%2FE%3A%2FLLMproject%2Foc-probe-20261030T0126%2F%E6%B5%8B%E8%AF%95%2520%E9%A1%B9%E7%9B%AE%2Fproj-a",
+      "status": 400,
+      "body": "{\"_tag\":\"InvalidRequestError\",\"message\":\"Expected object | undefined\\n  at [\\\"location\\\"]\",\"kind\":\"Query\"}"
+    },
+    {
+      "step": "location",
+      "variant": "home",
+      "requestPath": "/api/location?location=C%3A%5CUsers%5C%USER%",
+      "status": 400,
+      "body": "{\"_tag\":\"InvalidRequestError\",\"message\":\"Expected object | undefined\\n  at [\\\"location\\\"]\",\"kind\":\"Query\"}"
+    },
+    {
+      "step": "location",
+      "variant": "proj-b",
+      "requestPath": "/api/location?location=E%3A%5CLLMproject%5Coc-probe-20261030T0126%5C%E6%B5%8B%E8%AF%95+%E9%A1%B9%E7%9B%AE%5Cproj-b",
+      "status": 400,
+      "body": "{\"_tag\":\"InvalidRequestError\",\"message\":\"Expected object | undefined\\n  at [\\\"location\\\"]\",\"kind\":\"Query\"}"
+    },
+    {
+      "step": "session.list",
+      "variant": "no-param",
+      "requestPath": "/api/session",
+      "status": 200,
+      "count": 0,
+      "cursor": {
+        "previous": null,
+        "next": null
+      },
+      "body": "{\"data\":[],\"cursor\":{\"previous\":null,\"next\":null}}"
+    },
+    {
+      "step": "session.list",
+      "variant": "exact-backslash",
+      "requestPath": "/api/session?directory=E%3A%5CLLMproject%5Coc-probe-20261030T0126%5C%E6%B5%8B%E8%AF%95+%E9%A1%B9%E7%9B%AE%5Cproj-a",
+      "status": 200,
+      "count": 0,
+      "cursor": {
+        "previous": null,
+        "next": null
+      },
+      "body": "{\"data\":[],\"cursor\":{\"previous\":null,\"next\":null}}"
+    },
+    {
+      "step": "session.list",
+      "variant": "lowercase-drive",
+      "requestPath": "/api/session?directory=e%3A%5CLLMproject%5Coc-probe-20261030T0126%5C%E6%B5%8B%E8%AF%95+%E9%A1%B9%E7%9B%AE%5Cproj-a",
+      "status": 200,
+      "count": 0,
+      "cursor": {
+        "previous": null,
+        "next": null
+      },
+      "body": "{\"data\":[],\"cursor\":{\"previous\":null,\"next\":null}}"
+    },
+    {
+      "step": "session.list",
+      "variant": "forward-slash",
+      "requestPath": "/api/session?directory=E%3A%2FLLMproject%2Foc-probe-20261030T0126%2F%E6%B5%8B%E8%AF%95+%E9%A1%B9%E7%9B%AE%2Fproj-a",
+      "status": 200,
+      "count": 0,
+      "cursor": {
+        "previous": null,
+        "next": null
+      },
+      "body": "{\"data\":[],\"cursor\":{\"previous\":null,\"next\":null}}"
+    },
+    {
+      "step": "session.list",
+      "variant": "trailing-backslash",
+      "requestPath": "/api/session?directory=E%3A%5CLLMproject%5Coc-probe-20261030T0126%5C%E6%B5%8B%E8%AF%95+%E9%A1%B9%E7%9B%AE%5Cproj-a%5C",
+      "status": 200,
+      "count": 0,
+      "cursor": {
+        "previous": null,
+        "next": null
+      },
+      "body": "{\"data\":[],\"cursor\":{\"previous\":null,\"next\":null}}"
+    },
+    {
+      "step": "session.list",
+      "variant": "file-uri",
+      "requestPath": "/api/session?directory=file%3A%2F%2F%2FE%3A%2FLLMproject%2Foc-probe-20261030T0126%2F%E6%B5%8B%E8%AF%95%2520%E9%A1%B9%E7%9B%AE%2Fproj-a",
+      "status": 500,
+      "body": ""
+    },
+    {
+      "step": "session.list",
+      "variant": "home",
+      "requestPath": "/api/session?directory=C%3A%5CUsers%5C%USER%",
+      "status": 200,
+      "count": 0,
+      "cursor": {
+        "previous": null,
+        "next": null
+      },
+      "body": "{\"data\":[],\"cursor\":{\"previous\":null,\"next\":null}}"
+    },
+    {
+      "step": "session.list",
+      "variant": "proj-b",
+      "requestPath": "/api/session?directory=E%3A%5CLLMproject%5Coc-probe-20261030T0126%5C%E6%B5%8B%E8%AF%95+%E9%A1%B9%E7%9B%AE%5Cproj-b",
+      "status": 200,
+      "count": 0,
+      "cursor": {
+        "previous": null,
+        "next": null
+      },
+      "body": "{\"data\":[],\"cursor\":{\"previous\":null,\"next\":null}}"
+    },
+    {
+      "step": "session.create",
+      "label": "A",
+      "requestBody": {
+        "title": "WIN-20261030013055-session-A",
+        "location": {
+          "directory": "<LOCATION>"
+        }
+      },
+      "status": 200,
+      "id": "ses_e75919178ffe5NrL0eutd9cPYo",
+      "body": "{\"data\":{\"id\":\"ses_e75919178ffe5NrL0eutd9cPYo\",\"projectID\":\"892fab529810f2d046a240ce188e20e25c37fc3d\",\"cost\":0,\"tokens\":{\"input\":0,\"output\":0,\"reasoning\":0,\"cache\":{\"read\":0,\"write\":0}},\"time\":{\"created\":1793323855500,\"updated\":1793323855500},\"title\":\"WIN-20261030013055-session-A\",\"location\":{\"directory\":\"E:\\\\LLMproject\\\\oc-probe-20261030T0126\\\\测试 项目\\\\proj-a\"}}}"
+    },
+    {
+      "step": "session.create",
+      "label": "B",
+      "requestBody": {
+        "title": "WIN-20261030013055-session-B",
+        "location": {
+          "directory": "<LOCATION>"
+        }
+      },
+      "status": 200,
+      "id": "ses_e75919169ffeUJppyING6weKOJ",
+      "body": "{\"data\":{\"id\":\"ses_e75919169ffeUJppyING6weKOJ\",\"projectID\":\"7d0afe1d6460b8234ca8483fd4ff83e79bca15ed\",\"cost\":0,\"tokens\":{\"input\":0,\"output\":0,\"reasoning\":0,\"cache\":{\"read\":0,\"write\":0}},\"time\":{\"created\":1793323855513,\"updated\":1793323855513},\"title\":\"WIN-20261030013055-session-B\",\"location\":{\"directory\":\"E:\\\\LLMproject\\\\oc-probe-20261030T0126\\\\测试 项目\\\\proj-b\"}}}"
+    },
+    {
+      "step": "session.get",
+      "label": "A",
+      "status": 200,
+      "body": "{\"data\":{\"id\":\"ses_e75919178ffe5NrL0eutd9cPYo\",\"projectID\":\"892fab529810f2d046a240ce188e20e25c37fc3d\",\"cost\":0,\"tokens\":{\"input\":0,\"output\":0,\"reasoning\":0,\"cache\":{\"read\":0,\"write\":0}},\"time\":{\"created\":1793323855500,\"updated\":1793323855500},\"title\":\"WIN-20261030013055-session-A\",\"location\":{\"directory\":\"E:\\\\LLMproject\\\\oc-probe-20261030T0126\\\\测试 项目\\\\proj-a\"}}}"
+    },
+    {
+      "step": "session.message.list",
+      "label": "A",
+      "status": 200,
+      "body": "{\"data\":[],\"cursor\":{\"previous\":null,\"next\":null}}"
+    },
+    {
+      "step": "session.inbox.list",
+      "label": "A",
+      "status": 200,
+      "body": "{\"data\":[]}"
+    },
+    {
+      "step": "session.form.list",
+      "label": "A",
+      "status": 200,
+      "body": "{\"data\":[]}"
+    },
+    {
+      "step": "session.permission.list",
+      "label": "A",
+      "status": 200,
+      "body": "{\"data\":[]}"
+    },
+    {
+      "step": "session.get",
+      "label": "B",
+      "status": 200,
+      "body": "{\"data\":{\"id\":\"ses_e75919169ffeUJppyING6weKOJ\",\"projectID\":\"7d0afe1d6460b8234ca8483fd4ff83e79bca15ed\",\"cost\":0,\"tokens\":{\"input\":0,\"output\":0,\"reasoning\":0,\"cache\":{\"read\":0,\"write\":0}},\"time\":{\"created\":1793323855513,\"updated\":1793323855513},\"title\":\"WIN-20261030013055-session-B\",\"location\":{\"directory\":\"E:\\\\LLMproject\\\\oc-probe-20261030T0126\\\\测试 项目\\\\proj-b\"}}}"
+    },
+    {
+      "step": "session.message.list",
+      "label": "B",
+      "status": 200,
+      "body": "{\"data\":[],\"cursor\":{\"previous\":null,\"next\":null}}"
+    },
+    {
+      "step": "session.inbox.list",
+      "label": "B",
+      "status": 200,
+      "body": "{\"data\":[]}"
+    },
+    {
+      "step": "session.form.list",
+      "label": "B",
+      "status": 200,
+      "body": "{\"data\":[]}"
+    },
+    {
+      "step": "session.permission.list",
+      "label": "B",
+      "status": 200,
+      "body": "{\"data\":[]}"
+    },
+    {
+      "step": "session.list.after-create",
+      "variant": "exact-backslash",
+      "status": 200,
+      "count": 1,
+      "body": "{\"data\":[{\"id\":\"ses_e75919178ffe5NrL0eutd9cPYo\",\"projectID\":\"892fab529810f2d046a240ce188e20e25c37fc3d\",\"cost\":0,\"tokens\":{\"input\":0,\"output\":0,\"reasoning\":0,\"cache\":{\"read\":0,\"write\":0}},\"time\":{\"created\":1793323855500,\"updated\":1793323855500},\"title\":\"WIN-20261030013055-session-A\",\"location\":{\"directory\":\"E:\\\\LLMproject\\\\oc-probe-20261030T0126\\\\测试 项目\\\\proj-a\"}}],\"cursor\":{\"previous\":\"eyJkaXJlY3RvcnkiOiJFOlxcTExNcHJvamVjdFxcb2MtcHJvYmUtMjAyNjEwMzBUMDEyNlxc5rWL6K-VIOmhueebrlxccHJvai1hIiwiYW5jaG9yIjp7ImlkIjoic2VzX2U3NTkxOTE3OGZmZTVOckwwZXV0ZDljUFlvIiwidGltZSI6MTc5MzMyMzg1NTUwMCwiZGlyZWN0aW9uIjoicHJldmlvdXMifX0\",\"next\":\"eyJkaXJlY3RvcnkiOiJFOlxcTExNcHJvamVjdFxcb2MtcHJvYmUtMjAyNjEwMzBUMDEyNlxc5rWL6K-VIOmhueebrlxccHJvai1hIiwiYW5jaG9yIjp7ImlkIjoic2VzX2U3NTkxOTE3OGZmZTVOckwwZXV0ZDljUFlvIiwidGltZSI6MTc5MzMyMzg1NTUwMCwiZGlyZWN0aW9uIjoibmV4dCJ9fQ\"}}"
+    },
+    {
+      "step": "session.list.after-create",
+      "variant": "lowercase-drive",
+      "status": 200,
+      "count": 0,
+      "body": "{\"data\":[],\"cursor\":{\"previous\":null,\"next\":null}}"
+    },
+    {
+      "step": "session.list.after-create",
+      "variant": "forward-slash",
+      "status": 200,
+      "count": 1,
+      "body": "{\"data\":[{\"id\":\"ses_e75919178ffe5NrL0eutd9cPYo\",\"projectID\":\"892fab529810f2d046a240ce188e20e25c37fc3d\",\"cost\":0,\"tokens\":{\"input\":0,\"output\":0,\"reasoning\":0,\"cache\":{\"read\":0,\"write\":0}},\"time\":{\"created\":1793323855500,\"updated\":1793323855500},\"title\":\"WIN-20261030013055-session-A\",\"location\":{\"directory\":\"E:\\\\LLMproject\\\\oc-probe-20261030T0126\\\\测试 项目\\\\proj-a\"}}],\"cursor\":{\"previous\":\"eyJkaXJlY3RvcnkiOiJFOi9MTE1wcm9qZWN0L29jLXByb2JlLTIwMjYxMDMwVDAxMjYv5rWL6K-VIOmhueebri9wcm9qLWEiLCJhbmNob3IiOnsiaWQiOiJzZXNfZTc1OTE5MTc4ZmZlNU5yTDBldXRkOWNQWW8iLCJ0aW1lIjoxNzkzMzIzODU1NTAwLCJkaXJlY3Rpb24iOiJwcmV2aW91cyJ9fQ\",\"next\":\"eyJkaXJlY3RvcnkiOiJFOi9MTE1wcm9qZWN0L29jLXByb2JlLTIwMjYxMDMwVDAxMjYv5rWL6K-VIOmhueebri9wcm9qLWEiLCJhbmNob3IiOnsiaWQiOiJzZXNfZTc1OTE5MTc4ZmZlNU5yTDBldXRkOWNQWW8iLCJ0aW1lIjoxNzkzMzIzODU1NTAwLCJkaXJlY3Rpb24iOiJuZXh0In19\"}}"
+    },
+    {
+      "step": "session.list.after-create",
+      "variant": "trailing-backslash",
+      "status": 200,
+      "count": 0,
+      "body": "{\"data\":[],\"cursor\":{\"previous\":null,\"next\":null}}"
+    },
+    {
+      "step": "session.list.after-create",
+      "variant": "file-uri",
+      "status": 500,
+      "body": ""
+    },
+    {
+      "step": "session.list.after-create",
+      "variant": "home",
+      "status": 200,
+      "count": 0,
+      "body": "{\"data\":[],\"cursor\":{\"previous\":null,\"next\":null}}"
+    },
+    {
+      "step": "session.list.after-create",
+      "variant": "proj-b",
+      "status": 200,
+      "count": 1,
+      "body": "{\"data\":[{\"id\":\"ses_e75919169ffeUJppyING6weKOJ\",\"projectID\":\"7d0afe1d6460b8234ca8483fd4ff83e79bca15ed\",\"cost\":0,\"tokens\":{\"input\":0,\"output\":0,\"reasoning\":0,\"cache\":{\"read\":0,\"write\":0}},\"time\":{\"created\":1793323855513,\"updated\":1793323855513},\"title\":\"WIN-20261030013055-session-B\",\"location\":{\"directory\":\"E:\\\\LLMproject\\\\oc-probe-20261030T0126\\\\测试 项目\\\\proj-b\"}}],\"cursor\":{\"previous\":\"eyJkaXJlY3RvcnkiOiJFOlxcTExNcHJvamVjdFxcb2MtcHJvYmUtMjAyNjEwMzBUMDEyNlxc5rWL6K-VIOmhueebrlxccHJvai1iIiwiYW5jaG9yIjp7ImlkIjoic2VzX2U3NTkxOTE2OWZmZVVKcHB5SU5HNndlS09KIiwidGltZSI6MTc5MzMyMzg1NTUxMywiZGlyZWN0aW9uIjoicHJldmlvdXMifX0\",\"next\":\"eyJkaXJlY3RvcnkiOiJFOlxcTExNcHJvamVjdFxcb2MtcHJvYmUtMjAyNjEwMzBUMDEyNlxc5rWL6K-VIOmhueebrlxccHJvai1iIiwiYW5jaG9yIjp7ImlkIjoic2VzX2U3NTkxOTE2OWZmZVVKcHB5SU5HNndlS09KIiwidGltZSI6MTc5MzMyMzg1NTUxMywiZGlyZWN0aW9uIjoibmV4dCJ9fQ\"}}"
+    }
+  ],
+  "created": [
+    {
+      "label": "A",
+      "id": "ses_e75919178ffe5NrL0eutd9cPYo",
+      "status": 200,
+      "dir": "E:\\LLMproject\\oc-probe-20261030T0126\\测试 项目\\proj-a"
+    },
+    {
+      "label": "B",
+      "id": "ses_e75919169ffeUJppyING6weKOJ",
+      "status": 200,
+      "dir": "E:\\LLMproject\\oc-probe-20261030T0126\\测试 项目\\proj-b"
+    }
+  ]
+}

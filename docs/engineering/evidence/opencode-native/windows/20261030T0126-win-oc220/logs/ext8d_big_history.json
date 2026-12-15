@@ -1,0 +1,82 @@
+{
+  "runId": "EXT8D-1793337374499",
+  "startedAt": "2026-10-30T05:16:14.499Z",
+  "session": "ses_e74c348d6ffe2dZq3eiEpq894M",
+  "messagesExpected": 260,
+  "scalarWalk": {
+    "pages": [
+      {
+        "page": 0,
+        "isCursorRequest": false,
+        "count": 200,
+        "first": "msg_18b3cb7370016X1wMcxKNSehcX",
+        "last": "msg_18b3cbb81001gZe8dp1UDGl7eA",
+        "token": "yes",
+        "bytes": 26425
+      },
+      {
+        "page": 1,
+        "isCursorRequest": true,
+        "count": 60,
+        "first": "msg_18b3cbb86001n57QbSt7jVoGdb",
+        "last": "msg_18b3cbc9d001aWHTuEJdeuVY12",
+        "token": "yes",
+        "bytes": 8103
+      },
+      {
+        "page": 2,
+        "isCursorRequest": true,
+        "count": 0,
+        "token": "yes",
+        "bytes": 50
+      },
+      {
+        "note": "stop: no next token"
+      }
+    ],
+    "unique": 260,
+    "coverageRatio": "260/260"
+  },
+  "smallWalk": {
+    "steps": 6,
+    "unique": 260,
+    "coverageRatio": "260/260",
+    "sample": [
+      {
+        "page": 0,
+        "count": 5,
+        "first": "msg_18b3cb7370016X1wMcxKNSehcX"
+      },
+      {
+        "page": 1,
+        "count": 5,
+        "first": "msg_18b3cb75c001hiymZ2Y5kpkkna"
+      },
+      {
+        "page": 2,
+        "count": 5,
+        "first": "msg_18b3cb78c001EEGWtcEgGJ8DT8"
+      },
+      {
+        "page": 51,
+        "count": 5,
+        "first": "msg_18b3cbc8c001Sd8uqMhuiYwwiG"
+      },
+      {
+        "page": 52,
+        "count": 0
+      },
+      {
+        "page": 52,
+        "note": "stop",
+        "count": 0
+      }
+    ]
+  },
+  "writeDuringWalk": {
+    "pages": 54,
+    "unique": 261,
+    "expectedAfterWrite": 261
+  },
+  "endedAt": "2026-10-30T05:16:16.133Z"
+}

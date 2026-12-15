@@ -1,0 +1,94 @@
+{
+  "sample": 1,
+  "kill": {
+    "status": 0
+  },
+  "startedNewTui": false,
+  "before": {
+    "idPrefix": "5611ab04",
+    "pid": 18500,
+    "port": "28932",
+    "version": "2.2.2",
+    "passwordHash": "fa8546860c14c215",
+    "proc": "{\r\n    \"ProcessId\":  18500,\r\n    \"ParentProcessId\":  41392,\r\n    \"Name\":  \"opencode.exe\",\r\n    \"CreationDate\":  \"\\/Date(1793327563440)\\/\",\r\n    \"CommandLine\":  \"C:\\\\Users\\\\%USER%\\\\AppData\\\\Roaming\\\\npm\\\\node_modules\\\\@opencode\\\\cli\\\\bin\\\\opencode.exe serve --service\"\r\n}"
+  },
+  "after": {
+    "idPrefix": "4e65f166",
+    "pid": 13320,
+    "port": "28932",
+    "version": "2.2.2",
+    "passwordHash": "fa8546860c14c215",
+    "proc": "{\r\n    \"ProcessId\":  13320,\r\n    \"ParentProcessId\":  41392,\r\n    \"Name\":  \"opencode.exe\",\r\n    \"CreationDate\":  \"\\/Date(1793328394691)\\/\",\r\n    \"CommandLine\":  \"C:\\\\Users\\\\%USER%\\\\AppData\\\\Roaming\\\\npm\\\\node_modules\\\\@opencode\\\\cli\\\\bin\\\\opencode.exe serve --service\"\r\n}"
+  },
+  "changes": {
+    "id": true,
+    "pid": true,
+    "port": false,
+    "password": false
+  },
+  "oldPasswordStatus": 200,
+  "newPasswordStatus": 200
+}
+{
+  "sample": 2,
+  "kill": {
+    "status": 0
+  },
+  "startedNewTui": false,
+  "before": {
+    "idPrefix": "4e65f166",
+    "pid": 13320,
+    "port": "28932",
+    "version": "2.2.2",
+    "passwordHash": "fa8546860c14c215",
+    "proc": "{\r\n    \"ProcessId\":  13320,\r\n    \"ParentProcessId\":  41392,\r\n    \"Name\":  \"opencode.exe\",\r\n    \"CreationDate\":  \"\\/Date(1793328394691)\\/\",\r\n    \"CommandLine\":  \"C:\\\\Users\\\\%USER%\\\\AppData\\\\Roaming\\\\npm\\\\node_modules\\\\@opencode\\\\cli\\\\bin\\\\opencode.exe serve --service\"\r\n}"
+  },
+  "after": {
+    "idPrefix": "5cd1b85f",
+    "pid": 49012,
+    "port": "28932",
+    "version": "2.2.2",
+    "passwordHash": "fa8546860c14c215",
+    "proc": "{\r\n    \"ProcessId\":  49012,\r\n    \"ParentProcessId\":  41392,\r\n    \"Name\":  \"opencode.exe\",\r\n    \"CreationDate\":  \"\\/Date(1793328403950)\\/\",\r\n    \"CommandLine\":  \"C:\\\\Users\\\\%USER%\\\\AppData\\\\Roaming\\\\npm\\\\node_modules\\\\@opencode\\\\cli\\\\bin\\\\opencode.exe serve --service\"\r\n}"
+  },
+  "changes": {
+    "id": true,
+    "pid": true,
+    "port": false,
+    "password": false
+  },
+  "newPasswordStatus": 200
+}
+{
+  "sample": 3,
+  "kill": {
+    "status": 0
+  },
+  "startedNewTui": false,
+  "before": {
+    "idPrefix": "5cd1b85f",
+    "pid": 49012,
+    "port": "28932",
+    "version": "2.2.2",
+    "passwordHash": "fa8546860c14c215",
+    "proc": "{\r\n    \"ProcessId\":  49012,\r\n    \"ParentProcessId\":  41392,\r\n    \"Name\":  \"opencode.exe\",\r\n    \"CreationDate\":  \"\\/Date(1793328403950)\\/\",\r\n    \"CommandLine\":  \"C:\\\\Users\\\\%USER%\\\\AppData\\\\Roaming\\\\npm\\\\node_modules\\\\@opencode\\\\cli\\\\bin\\\\opencode.exe serve --service\"\r\n}"
+  },
+  "after": {
+    "idPrefix": "47708d0c",
+    "pid": 20236,
+    "port": "28932",
+    "version": "2.2.2",
+    "passwordHash": "fa8546860c14c215",
+    "proc": "{\r\n    \"ProcessId\":  20236,\r\n    \"ParentProcessId\":  41392,\r\n    \"Name\":  \"opencode.exe\",\r\n    \"CreationDate\":  \"\\/Date(1793328413269)\\/\",\r\n    \"CommandLine\":  \"C:\\\\Users\\\\%USER%\\\\AppData\\\\Roaming\\\\npm\\\\node_modules\\\\@opencode\\\\cli\\\\bin\\\\opencode.exe serve --service\"\r\n}"
+  },
+  "changes": {
+    "id": true,
+    "pid": true,
+    "port": false,
+    "password": false
+  },
+  "newPasswordStatus": 200
+}
+DONE E:/LLMproject/Github/tuvis-worktree3/docs/engineering/evidence/opencode-native/windows/20261030T0126-win-oc220/logs/restart_samples.json
+(node:50156) [DEP0190] DeprecationWarning: Passing args to a child process with shell option true can lead to security vulnerabilities, as the arguments are not escaped, only concatenated.
+(Use `node --trace-deprecation ...` to show where the warning was created)

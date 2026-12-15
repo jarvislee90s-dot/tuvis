@@ -1,0 +1,157 @@
+TOTAL 156
+/api/info | get | server.info | Get server info | server
+/api/pair | post | server.pair | Create pairing code | server
+/auth/connect/{code} | get | server.connect | Redeem pairing code | server
+/api/location | get | location.get | Get location | location
+/api/location/reload | post | location.reload | Reload configuration | location
+/api/agent | get | agent.list | List agents | agent
+/api/agent/{agentID} | get | agent.get | Get agent | agent
+/api/plugin | get | plugin.list | List plugins | plugin
+/api/plugin/gui | get | plugin.gui | Read plugin GUI bundle | plugin
+/api/plugin/check | post | plugin.check | Check plugin updates | plugin
+/api/plugin/update | post | plugin.update | Update plugins | plugin
+/api/session | get | session.list | List sessions | session
+/api/session | post | session.create | Create session | session
+/api/experimental/session/stats | get | experimental.session.stats | Get session statistics | session
+/api/experimental/session/import | post | experimental.session.import | Import session | session
+/api/experimental/session/{sessionID}/export | get | experimental.session.export | Export session | session
+/api/session/active | get | session.active | List active sessions | session
+/api/session/{sessionID} | get | session.get | Get session | session
+/api/session/{sessionID} | delete | session.remove | Delete session | session
+/api/session/{sessionID} | patch | session.update | Update session | session
+/api/session/{sessionID}/fork | post | session.fork | Fork session | session
+/api/session/{sessionID}/agent | post | session.switchAgent | Switch session agent | session
+/api/session/{sessionID}/model | post | session.switchModel | Switch session model | session
+/api/session/{sessionID}/move | post | session.move | Move session | session
+/api/session/{sessionID}/prompt | post | session.prompt | Send message | session
+/api/session/{sessionID}/command | post | session.command | Run command | session
+/api/experimental/session/{sessionID}/skill | post | experimental.session.skill | Activate skill | session
+/api/session/{sessionID}/synthetic | post | session.synthetic | Add synthetic message | session
+/api/session/{sessionID}/shell | post | session.shell | Run shell command | session
+/api/session/{sessionID}/compact | post | session.compact | Compact session | session
+/api/experimental/session/{sessionID}/wait | post | experimental.session.wait | Wait for session | session
+/api/session/{sessionID}/revert/stage | post | session.revert.stage | Stage session revert | session
+/api/session/{sessionID}/revert | delete | session.revert.clear | Clear staged revert | session
+/api/session/{sessionID}/revert/commit | post | session.revert.commit | Commit staged revert | session
+/api/session/{sessionID}/context | get | session.context | Get session context | session
+/api/session/{sessionID}/diff | get | session.diff | Diff session turns | session
+/api/session/{sessionID}/inbox | get | session.inbox.list | List session inbox | session
+/api/session/{sessionID}/inbox/{inboxID} | delete | session.inbox.cancel | Cancel inbox input | session
+/api/session/{sessionID}/inbox/{inboxID} | patch | session.inbox.update | Update inbox item | session
+/api/experimental/session/{sessionID}/instructions/entries | get | experimental.session.instructions.entry.list | List instruction entries | session
+/api/experimental/session/{sessionID}/instructions/entries/{key} | put | experimental.session.instructions.entry.put | Put instruction entry | session
+/api/experimental/session/{sessionID}/instructions/entries/{key} | delete | experimental.session.instructions.entry.remove | Remove instruction entry | session
+/api/session/{sessionID}/generate | post | session.generate | Generate text from session context | session
+/api/experimental/session/{sessionID}/log | get | session.log | Read the session log | session
+/api/session/{sessionID}/interrupt | post | session.interrupt | Interrupt session execution | session
+/api/session/{sessionID}/background | post | session.background | Background blocking session tools | session
+/api/session/{sessionID}/message/{messageID} | get | session.message.get | Get session message | session
+/api/session/{sessionID}/form | get | session.form.list | List session forms | session
+/api/session/{sessionID}/form | post | session.form.create | Create session form | session
+/api/session/{sessionID}/form/{formID} | get | session.form.get | Get session form | session
+/api/session/{sessionID}/form/{formID} | delete | session.form.cancel | Cancel form | session
+/api/session/{sessionID}/form/{formID}/reply | post | session.form.reply | Reply to form | session
+/api/session/{sessionID}/environment | put | session.environment | Set session environment | session
+/api/session/{sessionID}/view | post | session.view | View session | session
+/api/session/{sessionID}/message | get | session.message.list | Get session messages | session
+/api/model | get | model.list | List models | model
+/api/model/default | get | model.default | Get default model | model
+/api/experimental/generate/text | post | experimental.generate.text | Generate text | generate
+/api/experimental/generate | post | experimental.generate.textLegacy | Generate text (deprecated path) | generate
+/api/experimental/generate/image | post | experimental.generate.image | Generate images | generate
+/api/experimental/generate/decisions | post | experimental.generate.decisions | Generate decisions | generate
+/api/experimental/voice/models | get | experimental.voice.models | List voice models | voice
+/api/experimental/voice/session | post | experimental.voice.session | Create voice session | voice
+/api/provider | get | provider.list | List providers | provider
+/api/provider/{providerID} | get | provider.get | Get provider | provider
+/api/integration | get | integration.list | List integrations | integration
+/api/integration/{integrationID} | get | integration.get | Get integration | integration
+/api/experimental/integration/wellknown | post | experimental.integration.wellknown.add | Add wellknown integration | integration
+/api/integration/{integrationID}/connect/key | post | integration.connect.key | Connect with key | integration
+/api/integration/{integrationID}/connect/external | post | integration.connect.external | Connect with external credentials | integration
+/api/integration/{integrationID}/connect/oauth | post | integration.oauth.connect | Begin OAuth connection | integration
+/api/integration/{integrationID}/connect/oauth/{attemptID} | get | integration.oauth.status | Get OAuth attempt status | integration
+/api/integration/{integrationID}/connect/oauth/{attemptID} | delete | integration.oauth.cancel | Cancel OAuth connection | integration
+/api/integration/{integrationID}/connect/oauth/{attemptID}/complete | post | integration.oauth.complete | Complete OAuth connection | integration
+/api/integration/{integrationID}/connect/command | post | integration.command.connect | Begin command connection | integration
+/api/integration/{integrationID}/connect/command/{attemptID} | get | integration.command.status | Get command attempt status | integration
+/api/integration/{integrationID}/connect/command/{attemptID} | delete | integration.command.cancel | Cancel command connection | integration
+/api/mcp | get | mcp.list | List MCP servers | mcp
+/api/experimental/mcp/{server} | put | experimental.mcp.add | Add MCP server | mcp
+/api/experimental/mcp/{server} | delete | experimental.mcp.remove | Remove MCP server | mcp
+/api/experimental/mcp/{server}/connect | post | experimental.mcp.connect | Connect MCP server | mcp
+/api/experimental/mcp/{server}/disconnect | post | experimental.mcp.disconnect | Disconnect MCP server | mcp
+/api/mcp/resource | get | mcp.resource.catalog | List MCP resources | mcp
+/api/experimental/client-mcp/token | post | experimental.mcp.client.token | Create client MCP WebSocket token | mcp
+/api/experimental/client-mcp | get | experimental.mcp.client | Attach client MCP server | mcp
+/api/credential | get | credential.list | List credentials | credential
+/api/credential | post | credential.create | Create credential | credential
+/api/credential/{credentialID} | patch | credential.update | Update credential | credential
+/api/credential/{credentialID} | delete | credential.remove | Remove credential | credential
+/api/credential/{credentialID}/activate | post | credential.activate | Activate credential | credential
+/api/project | get | project.list | List projects | project
+/api/project/{projectID} | patch | project.update | Update project | project
+/api/form | get | form.list | List pending forms | form
+/api/permission/request | get | permission.request.list | List pending permission requests | permission
+/api/permission/saved | get | permission.saved.list | List saved permissions | permission
+/api/permission/saved/{id} | patch | permission.saved.update | Update saved permission | permission
+/api/permission/saved/{id} | delete | permission.saved.remove | Remove saved permission | permission
+/api/session/{sessionID}/permission | post | session.permission.create | Create permission request | permission
+/api/session/{sessionID}/permission | get | session.permission.list | List session permission requests | permission
+/api/session/{sessionID}/permission/{requestID} | get | session.permission.get | Get permission request | permission
+/api/session/{sessionID}/permission/{requestID}/reply | post | session.permission.reply | Reply to pending permission request | permission
+/api/fs/read/* | get | fs.read | Read file | filesystem
+/api/fs/list | get | fs.list | List directory | filesystem
+/api/fs/find | get | fs.find | Find files | filesystem
+/api/experimental/fs/write | post | experimental.fs.write | Write file | filesystem
+/api/experimental/fs/watch | post | experimental.fs.watch | Watch file | filesystem
+/api/experimental/fs/watch | delete | experimental.fs.unwatch | Unwatch file | filesystem
+/api/command | get | command.list | List commands | command
+/api/skill | get | skill.list | List skills | skill
+/api/rpc/{rpcID}/{method} | post | rpc.call | Call a plugin RPC | rpc
+/api/event | get | event.subscribe | Subscribe to events | event
+/api/pty | get | pty.list | List PTY sessions | pty
+/api/pty | post | pty.create | Create PTY session | pty
+/api/pty/{ptyID} | get | pty.get | Get PTY session | pty
+/api/pty/{ptyID} | put | pty.update | Update PTY session | pty
+/api/pty/{ptyID} | delete | pty.remove | Remove PTY session | pty
+/api/pty/{ptyID}/connect-token | post | pty.connect.token | Create PTY WebSocket token | pty
+/api/pty/{ptyID}/connect | get | pty.connect | Connect to PTY session | pty
+/api/experimental/session/{sessionID}/terminal/read | get | server.experimental.persistentPty.read | Read the session's most recently controlled terminal | persistentPty
+/api/experimental/session/{sessionID}/terminal | get | server.experimental.persistentPty.list |  | persistentPty
+/api/experimental/session/{sessionID}/terminal | post | server.experimental.persistentPty.create |  | persistentPty
+/api/experimental/persistent-pty/shutdown | post | server.experimental.persistentPty.shutdown |  | persistentPty
+/api/experimental/persistent-pty/handoff | post | server.experimental.persistentPty.handoff |  | persistentPty
+/api/experimental/persistent-pty/{ptyID} | get | server.experimental.persistentPty.get |  | persistentPty
+/api/experimental/persistent-pty/{ptyID} | put | server.experimental.persistentPty.update |  | persistentPty
+/api/experimental/persistent-pty/{ptyID} | delete | server.experimental.persistentPty.remove |  | persistentPty
+/api/experimental/persistent-pty/{ptyID}/snapshot | get | server.experimental.persistentPty.snapshot |  | persistentPty
+/api/experimental/persistent-pty/{ptyID}/connect-token | post | server.experimental.persistentPty.connectToken |  | persistentPty
+/api/experimental/persistent-pty/{ptyID}/connect | get | persistentPty.connect | Connect to a persistent PTY | persistentPty
+/api/experimental/media/{hash} | get | experimental.media.get | Read media blob | experimental
+/api/shell | get | shell.list | List running shell commands | shell
+/api/shell | post | shell.create | Run shell command | shell
+/api/shell/{id} | get | shell.get | Get shell command | shell
+/api/shell/{id} | delete | shell.remove | Remove shell command | shell
+/api/shell/{id}/output | get | shell.output | Read shell output | shell
+/api/reference | get | reference.list | List references | reference
+/api/worktree | get | worktree.list | List worktrees | worktree
+/api/worktree | post | worktree.create | Create worktree | worktree
+/api/worktree | delete | worktree.remove | Remove worktree | worktree
+/api/worktree/refresh | post | worktree.refresh | Refresh worktrees | worktree
+/api/vcs/init | post | vcs.init | Initialize VCS repository | vcs
+/api/vcs | get | vcs.get | VCS info | vcs
+/api/vcs/base | get | vcs.base | VCS review base | vcs
+/api/vcs/status | get | vcs.status | VCS status | vcs
+/api/vcs/branch | get | vcs.branch.list | VCS branches | vcs
+/api/vcs/diff | get | vcs.diff | VCS diff | vcs
+/api/debug/heap-dump | post | debug.heapDump | Write a heap snapshot | debug
+/api/debug/location | get | debug.location.list | List loaded locations | debug
+/api/debug/location | delete | debug.location.evict | Evict a loaded location | debug
+/api/experimental/migration/v1 | get | experimental.migration.v1.status | Get V1 migration status | migration
+/api/websearch/provider | get | websearch.providers | List web search providers | websearch
+/api/websearch | post | websearch.query | Search the web | websearch
+/api/experimental/usage/limits | get | experimental.usage.limits | Get usage limits | usage
+/api/config | get | config.get | Get configuration | config
+/api/config/shell | get | config.shells | List available shells | config
+/api/experimental/config | patch | experimental.config.update | Update global configuration | config

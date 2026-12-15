@@ -1,0 +1,137 @@
+PIPE=tuvis_pipe_probe_2312
+NODE=D:\Program Files\nodejs\node.exe
+NONCE=<NONCE>
+=== READY ===
+{
+    "pipeName":  "tuvis_pipe_probe_2312",
+    "serverPid":  39056,
+    "userSid":  "<USER_SID>",
+    "rules":  [
+                  {
+                      "Identity":  "S-1-5-2",
+                      "Type":  "Deny",
+                      "Rights":  "FullControl",
+                      "Inherited":  false
+                  },
+                  {
+                      "Identity":  "S-1-5-18",
+                      "Type":  "Allow",
+                      "Rights":  "FullControl",
+                      "Inherited":  false
+                  },
+                  {
+                      "Identity":  "S-1-5-32-544",
+                      "Type":  "Allow",
+                      "Rights":  "FullControl",
+                      "Inherited":  false
+                  },
+                  {
+                      "Identity":  "<USER_SID>",
+                      "Type":  "Allow",
+                      "Rights":  "FullControl",
+                      "Inherited":  false
+                  }
+              ],
+    "createdUtc":  "2026-10-30T00:53:39.1817430Z"
+}
+
+=== NODE CLIENT ===
+{
+  "nodePid": 48348,
+  "pipePath": "\\\\.\\pipe\\tuvis_pipe_probe_2312",
+  "results": {
+    "hello": {
+      "ack": {
+        "type": "hello-ack",
+        "serverPid": 39056,
+        "kernelPid": 48348,
+        "pidMatch": true,
+        "nonce": "<NONCE>",
+        "startUtc": "2026-10-30T00:53:39.4250734Z",
+        "exe": "D:\\Program Files\\nodejs\\node.exe"
+      },
+      "echo": {
+        "type": "echo-ack",
+        "payload": "ping-<NONCE>"
+      }
+    },
+    "idle": {
+      "ack": {
+        "type": "idle-ack",
+        "serverPid": 39056,
+        "kernelPid": 48348
+      },
+      "result": {
+        "type": "cancel-result",
+        "cancelled": false
+      }
+    },
+    "waitClose": {
+      "ack": {
+        "type": "close-ack",
+        "serverPid": 39056
+      },
+      "ended": true,
+      "error": null,
+      "destroyed": true
+    }
+  }
+}
+
+NODE_EXIT: 0
+=== WAIT SERVER ===
+server finished: True state=Completed
+
+=== SERVER RESULT ===
+[
+    {
+        "index":  0,
+        "connected":  true,
+        "helloRaw":  "{\"type\":\"hello\",\"pid\":48348,\"nonce\":\"<NONCE>\",\"exe\":\"D:\\\\Program Files\\\\nodejs\\\\node.exe\",\"argv\":[\"D:\\\\Program Files\\\\nodejs\\\\node.exe\",\"C:\\\\Temp\\\\dsh-win-followup-20261030\\\\probes\\\\pipe_client.js\",\"tuvis_pipe_probe_2312\",\"<NONCE>\"],\"cwd\":\"E:\\\\LLMproject\\\\Github\\\\tuvis-worktree3\"}",
+        "type":  "hello",
+        "helloPid":  48348,
+        "kernelPid":  48348,
+        "pidMatch":  true,
+        "identity":  {
+                         "pid":  48348,
+                         "executablePath":  "D:\\Program Files\\nodejs\\node.exe",
+                         "commandLine":  "\"D:\\Program Files\\nodejs\\node.exe\" C:\\Temp\\dsh-win-followup-20261030\\probes\\pipe_client.js tuvis_pipe_probe_2312 <NONCE>",
+                         "wmiCreationDate":  "2026-10-30T08:53:39.4250730+08:00",
+                         "processTimesStartUtc":  "2026-10-30T00:53:39.4250734Z",
+                         "alive":  true
+                     },
+        "nonce":  "<NONCE>",
+        "nonceMatch":  true,
+        "echoRaw":  "{\"type\":\"echo\",\"payload\":\"ping-<NONCE>\"}",
+        "isConnectedBeforeEof":  true,
+        "eofLine":  null,
+        "eofObserved":  true,
+        "isConnectedAfterEof":  true,
+        "disconnected":  true
+    },
+    {
+        "index":  1,
+        "connected":  true,
+        "helloRaw":  "{\"type\":\"idle\",\"pid\":48348,\"nonce\":\"<NONCE>\"}",
+        "type":  "idle",
+        "helloPid":  48348,
+        "kernelPid":  48348,
+        "pidMatch":  true,
+        "identity":  {
+                         "pid":  48348,
+                         "executablePath":  "D:\\Program Files\\nodejs\\node.exe",
+                         "commandLine":  "\"D:\\Program Files\\nodejs\\node.exe\" C:\\Temp\\dsh-win-followup-20261030\\probes\\pipe_client.js tuvis_pipe_probe_2312 <NONCE>",
+                         "wmiCreationDate":  "2026-10-30T08:53:39.4250730+08:00",
+                         "processTimesStartUtc":  "2026-10-30T00:53:39.4250734Z",
+                         "alive":  true
+                     },
+        "nonce":  "<NONCE>",
+        "nonceMatch":  true,
+        "cancelElapsedMs":  3035,
+        "cancelObserved":  false,
+        "cancelNote":  "ReadAsync still pending after 3000ms",
+        "disconnected":  true
+    }
+]
+
+

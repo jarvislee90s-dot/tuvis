@@ -1,0 +1,76 @@
+=== E:\LLMproject\oc-probe-20261030T0126\xdg-state\opencode\service.json
+owner=<LOCAL_OR_DOMAIN_PRINCIPAL> group=<LOCAL_OR_DOMAIN_PRINCIPAL> daclProtected=False
+  Allow BUILTIN\<USER>istrators FullControl inherited=True inh=None
+  Allow NT AUTHORITY\SYSTEM FullControl inherited=True inh=None
+  Allow NT AUTHORITY\Authenticated Users Modify, Synchronize inherited=True inh=None
+  Allow BUILTIN\Users ReadAndExecute, Synchronize inherited=True inh=None
+=== E:\LLMproject\oc-probe-20261030T0126\xdg-config\opencode\service.json
+owner=<LOCAL_OR_DOMAIN_PRINCIPAL> group=<LOCAL_OR_DOMAIN_PRINCIPAL> daclProtected=False
+  Allow BUILTIN\<USER>istrators FullControl inherited=True inh=None
+  Allow NT AUTHORITY\SYSTEM FullControl inherited=True inh=None
+  Allow NT AUTHORITY\Authenticated Users Modify, Synchronize inherited=True inh=None
+  Allow BUILTIN\Users ReadAndExecute, Synchronize inherited=True inh=None
+=== E:\LLMproject\oc-probe-20261030T0126\xdg-state\opencode
+owner=<LOCAL_OR_DOMAIN_PRINCIPAL> group=<LOCAL_OR_DOMAIN_PRINCIPAL> daclProtected=False
+  Allow BUILTIN\<USER>istrators FullControl inherited=True inh=None
+  Allow BUILTIN\<USER>istrators 268435456 inherited=True inh=ContainerInherit, ObjectInherit
+  Allow NT AUTHORITY\SYSTEM FullControl inherited=True inh=None
+  Allow NT AUTHORITY\SYSTEM 268435456 inherited=True inh=ContainerInherit, ObjectInherit
+  Allow NT AUTHORITY\Authenticated Users Modify, Synchronize inherited=True inh=None
+  Allow NT AUTHORITY\Authenticated Users -536805376 inherited=True inh=ContainerInherit, ObjectInherit
+  Allow BUILTIN\Users ReadAndExecute, Synchronize inherited=True inh=None
+  Allow BUILTIN\Users -1610612736 inherited=True inh=ContainerInherit, ObjectInherit
+=== E:\LLMproject\oc-probe-20261030T0126\xdg-config\opencode
+owner=<LOCAL_OR_DOMAIN_PRINCIPAL> group=<LOCAL_OR_DOMAIN_PRINCIPAL> daclProtected=False
+  Allow BUILTIN\<USER>istrators FullControl inherited=True inh=None
+  Allow BUILTIN\<USER>istrators 268435456 inherited=True inh=ContainerInherit, ObjectInherit
+  Allow NT AUTHORITY\SYSTEM FullControl inherited=True inh=None
+  Allow NT AUTHORITY\SYSTEM 268435456 inherited=True inh=ContainerInherit, ObjectInherit
+  Allow NT AUTHORITY\Authenticated Users Modify, Synchronize inherited=True inh=None
+  Allow NT AUTHORITY\Authenticated Users -536805376 inherited=True inh=ContainerInherit, ObjectInherit
+  Allow BUILTIN\Users ReadAndExecute, Synchronize inherited=True inh=None
+  Allow BUILTIN\Users -1610612736 inherited=True inh=ContainerInherit, ObjectInherit
+=== E:\LLMproject\oc-probe-20261030T0126
+owner=<LOCAL_OR_DOMAIN_PRINCIPAL> group=<LOCAL_OR_DOMAIN_PRINCIPAL> daclProtected=False
+  Allow BUILTIN\<USER>istrators FullControl inherited=True inh=None
+  Allow BUILTIN\<USER>istrators 268435456 inherited=True inh=ContainerInherit, ObjectInherit
+  Allow NT AUTHORITY\SYSTEM FullControl inherited=True inh=None
+  Allow NT AUTHORITY\SYSTEM 268435456 inherited=True inh=ContainerInherit, ObjectInherit
+  Allow NT AUTHORITY\Authenticated Users Modify, Synchronize inherited=True inh=None
+  Allow NT AUTHORITY\Authenticated Users -536805376 inherited=True inh=ContainerInherit, ObjectInherit
+  Allow BUILTIN\Users ReadAndExecute, Synchronize inherited=True inh=None
+  Allow BUILTIN\Users -1610612736 inherited=True inh=ContainerInherit, ObjectInherit
+=== C:\Users\%USER%\.local\state\opencode
+owner=<LOCAL_OR_DOMAIN_PRINCIPAL> group=<LOCAL_OR_DOMAIN_PRINCIPAL> daclProtected=False
+  Allow <LOCAL_OR_DOMAIN_PRINCIPAL> ReadAndExecute, Synchronize inherited=True inh=ContainerInherit, ObjectInherit
+  Allow <SID> ReadAndExecute, Synchronize inherited=True inh=ContainerInherit, ObjectInherit
+  Allow NT AUTHORITY\SYSTEM FullControl inherited=True inh=ContainerInherit, ObjectInherit
+  Allow BUILTIN\<USER>istrators FullControl inherited=True inh=ContainerInherit, ObjectInherit
+  Allow <LOCAL_OR_DOMAIN_PRINCIPAL> FullControl inherited=True inh=ContainerInherit, ObjectInherit
+=== C:\Users\%USER%\.local\state\opencode\service.json
+owner=<LOCAL_OR_DOMAIN_PRINCIPAL> group=<LOCAL_OR_DOMAIN_PRINCIPAL> daclProtected=False
+  Allow <LOCAL_OR_DOMAIN_PRINCIPAL> ReadAndExecute, Synchronize inherited=True inh=None
+  Allow <SID> ReadAndExecute, Synchronize inherited=True inh=None
+  Allow NT AUTHORITY\SYSTEM FullControl inherited=True inh=None
+  Allow BUILTIN\<USER>istrators FullControl inherited=True inh=None
+  Allow <LOCAL_OR_DOMAIN_PRINCIPAL> FullControl inherited=True inh=None
+=== C:\Users\%USER%\.config\opencode
+owner=<LOCAL_OR_DOMAIN_PRINCIPAL> group=<LOCAL_OR_DOMAIN_PRINCIPAL> daclProtected=False
+  Allow NT AUTHORITY\SYSTEM FullControl inherited=True inh=ContainerInherit, ObjectInherit
+  Allow BUILTIN\<USER>istrators FullControl inherited=True inh=ContainerInherit, ObjectInherit
+  Allow <LOCAL_OR_DOMAIN_PRINCIPAL> FullControl inherited=True inh=ContainerInherit, ObjectInherit
+=== C:\Users\%USER%\.local\share\opencode
+owner=<LOCAL_OR_DOMAIN_PRINCIPAL> group=<LOCAL_OR_DOMAIN_PRINCIPAL> daclProtected=False
+  Allow <LOCAL_OR_DOMAIN_PRINCIPAL> ReadAndExecute, Synchronize inherited=True inh=ContainerInherit, ObjectInherit
+  Allow <SID> ReadAndExecute, Synchronize inherited=True inh=ContainerInherit, ObjectInherit
+  Allow NT AUTHORITY\SYSTEM FullControl inherited=True inh=ContainerInherit, ObjectInherit
+  Allow BUILTIN\<USER>istrators FullControl inherited=True inh=ContainerInherit, ObjectInherit
+  Allow <LOCAL_OR_DOMAIN_PRINCIPAL> FullControl inherited=True inh=ContainerInherit, ObjectInherit
+=== C:\Users\%USER%
+owner=NT AUTHORITY\SYSTEM group=NT AUTHORITY\SYSTEM daclProtected=True
+  Allow Everyone ReadAndExecute, Synchronize inherited=False inh=None
+  Allow NT AUTHORITY\SYSTEM FullControl inherited=False inh=ContainerInherit, ObjectInherit
+  Allow BUILTIN\<USER>istrators FullControl inherited=False inh=ContainerInherit, ObjectInherit
+  Allow <LOCAL_OR_DOMAIN_PRINCIPAL> FullControl inherited=False inh=ContainerInherit, ObjectInherit
+  Allow <SID> ReadAndExecute, Synchronize inherited=False inh=None
+  Allow <LOCAL_OR_DOMAIN_PRINCIPAL> ExecuteFile, Synchronize inherited=False inh=None

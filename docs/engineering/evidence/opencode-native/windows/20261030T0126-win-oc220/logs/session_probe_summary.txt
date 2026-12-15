@@ -1,0 +1,38 @@
+runId=WIN-20261030013055
+session A: ses_e75919178ffe5NrL0eutd9cPYo (200) dir=E:\LLMproject\oc-probe-20261030T0126\测试 项目\proj-a
+session B: ses_e75919169ffeUJppyING6weKOJ (200) dir=E:\LLMproject\oc-probe-20261030T0126\测试 项目\proj-b
+location no-param status=200 count= id=
+location exact-backslash status=400 count= id=
+location lowercase-drive status=400 count= id=
+location forward-slash status=400 count= id=
+location trailing-backslash status=400 count= id=
+location file-uri status=400 count= id=
+location home status=400 count= id=
+location proj-b status=400 count= id=
+session.list no-param status=200 count=0 id=
+session.list exact-backslash status=200 count=0 id=
+session.list lowercase-drive status=200 count=0 id=
+session.list forward-slash status=200 count=0 id=
+session.list trailing-backslash status=200 count=0 id=
+session.list file-uri status=500 count= id=
+session.list home status=200 count=0 id=
+session.list proj-b status=200 count=0 id=
+session.create A status=200 count= id=ses_e75919178ffe5NrL0eutd9cPYo
+session.create B status=200 count= id=ses_e75919169ffeUJppyING6weKOJ
+session.get A status=200 count= id=
+session.message.list A status=200 count= id=
+session.inbox.list A status=200 count= id=
+session.form.list A status=200 count= id=
+session.permission.list A status=200 count= id=
+session.get B status=200 count= id=
+session.message.list B status=200 count= id=
+session.inbox.list B status=200 count= id=
+session.form.list B status=200 count= id=
+session.permission.list B status=200 count= id=
+session.list.after-create exact-backslash status=200 count=1 id=
+session.list.after-create lowercase-drive status=200 count=0 id=
+session.list.after-create forward-slash status=200 count=1 id=
+session.list.after-create trailing-backslash status=200 count=0 id=
+session.list.after-create file-uri status=500 count= id=
+session.list.after-create home status=200 count=0 id=
+session.list.after-create proj-b status=200 count=1 id=

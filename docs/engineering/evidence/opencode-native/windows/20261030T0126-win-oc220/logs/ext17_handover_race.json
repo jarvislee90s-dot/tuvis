@@ -1,0 +1,223 @@
+{
+  "runId": "R5-HANDOVER-1793339802141",
+  "startedAt": "2026-10-30T05:56:42.141Z",
+  "samples": [
+    {
+      "round": 1,
+      "sessionID": "ses_e749e3dd9ffeJc1EH9MxIDN65V",
+      "queuedId": "msg_18b61c260001n7pSv084FBZYRX",
+      "turn1IdleAtMs": 27558,
+      "turn2StartedAtMs": null,
+      "digest": [
+        {
+          "type": "user",
+          "text": "Reply with exactly the word ONE and noth"
+        },
+        {
+          "type": "assistant",
+          "finish": "stop",
+          "text": "ONE",
+          "tools": []
+        },
+        {
+          "type": "user",
+          "text": "Use the shell tool to run exactly: sleep"
+        },
+        {
+          "type": "assistant",
+          "finish": "tool-calls",
+          "text": "",
+          "tools": [
+            {
+              "status": "completed",
+              "err": null
+            }
+          ]
+        },
+        {
+          "type": "assistant",
+          "finish": "stop",
+          "text": "It printed:\n\n```\nHANDOVER-OUTPUT-LINE\n```\n\nOne line of text,",
+          "tools": []
+        },
+        {
+          "type": "idle",
+          "outcome": "succeeded"
+        }
+      ],
+      "inboxNow": {
+        "data": []
+      },
+      "timeline": [
+        {
+          "event": "no turn2 auto-start within 6s of turn1 idle",
+          "atMs": 33626
+        }
+      ]
+    },
+    {
+      "round": 2,
+      "sessionID": "ses_e749dba33ffe5WJtK7jA6Y0Yd1",
+      "queuedId": "msg_18b624610001pOTQ5PG9KkxmJM",
+      "turn1IdleAtMs": 24155,
+      "turn2StartedAtMs": null,
+      "digest": [
+        {
+          "type": "user",
+          "text": "Reply with exactly the word ONE and noth"
+        },
+        {
+          "type": "assistant",
+          "finish": "stop",
+          "text": "ONE",
+          "tools": []
+        },
+        {
+          "type": "user",
+          "text": "Use the shell tool to run exactly: sleep"
+        },
+        {
+          "type": "assistant",
+          "finish": "tool-calls",
+          "text": "",
+          "tools": [
+            {
+              "status": "completed",
+              "err": null
+            }
+          ]
+        },
+        {
+          "type": "assistant",
+          "finish": "stop",
+          "text": "The command ran (with the 15-second pause) and then printed:",
+          "tools": []
+        },
+        {
+          "type": "idle",
+          "outcome": "succeeded"
+        }
+      ],
+      "inboxNow": {
+        "data": []
+      },
+      "timeline": [
+        {
+          "event": "no turn2 auto-start within 6s of turn1 idle",
+          "atMs": 30293
+        }
+      ]
+    },
+    {
+      "round": 3,
+      "sessionID": "ses_e749d438affeaoapZXHH9mSUA2",
+      "queuedId": "msg_18b62bc88001H2RhTToSI1ni3Y",
+      "turn1IdleAtMs": 30639,
+      "turn2StartedAtMs": null,
+      "digest": [
+        {
+          "type": "user",
+          "text": "Reply with exactly the word ONE and noth"
+        },
+        {
+          "type": "assistant",
+          "finish": "stop",
+          "text": "ONE",
+          "tools": []
+        },
+        {
+          "type": "user",
+          "text": "Use the shell tool to run exactly: sleep"
+        },
+        {
+          "type": "assistant",
+          "finish": "tool-calls",
+          "text": "",
+          "tools": [
+            {
+              "status": "completed",
+              "err": null
+            }
+          ]
+        },
+        {
+          "type": "assistant",
+          "finish": "stop",
+          "text": "It printed:\n\n```\nHANDOVER-OUTPUT-LINE\n```",
+          "tools": []
+        },
+        {
+          "type": "idle",
+          "outcome": "succeeded"
+        }
+      ],
+      "inboxNow": {
+        "data": []
+      },
+      "timeline": [
+        {
+          "event": "no turn2 auto-start within 6s of turn1 idle",
+          "atMs": 36674
+        }
+      ]
+    }
+  ],
+  "created": [
+    "ses_e749e3dd9ffeJc1EH9MxIDN65V",
+    "ses_e749dba33ffe5WJtK7jA6Y0Yd1",
+    "ses_e749d438affeaoapZXHH9mSUA2"
+  ],
+  "leftover": [
+    "ses_f481f9d6fffeTwngSN037BI5wl",
+    "ses_f482d06f8ffe7d5iJX1s5R41lJ",
+    "ses_f482e3098ffe9Tg1mx80d9gi5j",
+    "ses_f484eb982ffex2wgBDfnw2Lw4V",
+    "ses_f484fe143ffehpzoqGK0U9G3fk",
+    "ses_f48537f19ffeNxu5pTw7ZIN55K",
+    "ses_f485602b1ffeDSxSht2ejZ10mG",
+    "ses_f4858e803ffeCtai9HftHlC40d",
+    "ses_f4abf151bffe2ZSJT4Q70aKjLX",
+    "ses_f4aca6d66ffenROOsjfl2KghK6",
+    "ses_f5668d6eeffeIILOdFRgfb4LPw",
+    "ses_f6c913718ffeZIEabZJ3RlP7kp",
+    "ses_f6c95fc86ffectHemx3g6jhB85",
+    "ses_f7f7c225effe4UpNZ28aesTEsF",
+    "ses_f7c317872ffe8s8HSyhPZ6wMGl",
+    "ses_f7f7b7f96ffe7CAG1bYecHGXW3",
+    "ses_f9e4d92c2ffet5Oz6NkpKPT0Od",
+    "ses_fc322e542ffeyAfkm4x6I6IYZ8",
+    "ses_fc3228cb9ffeOzWvOo1RvPJVuC",
+    "ses_fc7b528e7ffeHUOjkoxHMgfLF9",
+    "ses_fc7b5567fffeU6HLci6EGyngcN",
+    "ses_fc7e4a62fffe52CuKeUnHWgXU6",
+    "ses_fc8a4734dffe8ZZJNjum9nsDgr",
+    "ses_fc9540490ffelnhbl0oSj8ro3c",
+    "ses_fcc535eedffedDq2CUP5geoK5p",
+    "ses_fccf67c37ffemO7d5rQdvC73LO",
+    "ses_fcd132ad3ffe04eWI2zQfcmogx",
+    "ses_fcd2be0cbffetG5LP1Ac7uV0V9",
+    "ses_fcd7a4a74ffeVYC6ocF23cmvtx",
+    "ses_fcd85b3c1ffe2xQZEr8832mR0g",
+    "ses_fcd8b59faffex9w7VO33a5ZAch",
+    "ses_fcdbf5ea7ffefmpiBMe5LodKlR",
+    "ses_fce56c6c5ffe8pdW8ayDJKYQ3m",
+    "ses_0b5104da5ffebXF07VYlnBfMu6",
+    "ses_0b9c4f918ffeWnhEe2ByBr9oyS",
+    "ses_0b9c9484effePH7K38VByt2UHR",
+    "ses_0c478616bffeiMBX7ewdAcA6hG",
+    "ses_0c91e869fffeF4NS3lZWZXuKXr",
+    "ses_0c91c9d7effeSwd7ED8fC7npLw",
+    "ses_0c91fe5f7fferItZp7I4UqGZm8",
+    "ses_0c921c511ffe31o7sS1csd2Kfp",
+    "ses_0c9238ac2ffeFeJvkeEZGIuWF4",
+    "ses_0c924c544ffeVeubO8gCJIEZpV",
+    "ses_0c926bdd6ffea1773VsI1JLFkK",
+    "ses_0c9359ac0ffejuu0WIVe8NoyHC",
+    "ses_0c9375041ffepyr9L9So3Sevse",
+    "ses_0c939d3a2ffeMAxSbwhEOC9sW0",
+    "ses_0c9568b75ffewHYT5Pw2kdV0G1",
+    "ses_0c97a07e5ffe22zZniPU302fLw",
+    "ses_0c97d6c93ffe0LZ2kCTHHMNNN4"
+  ],
+  "endedAt": "2026-10-30T05:58:23.538Z"
+}

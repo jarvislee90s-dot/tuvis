@@ -1,0 +1,29 @@
+JUNCTION: E:\LLMproject\dsh-followup-20261030\中文 安装 路径 -> D:\Program Files\Deepseek-Harness
+CLI: E:\LLMproject\dsh-followup-20261030\中文 安装 路径\resources\runtime\cli\bin\dsh.cmd
+CLI exists: True
+=== version through Chinese junction ===
+0.2.1-rc.3
+
+EXIT: 0
+=== plugin list through Chinese junction (new profile) ===
+dsh.cmd : dsh: initialized profile junctionprobe at E:\LLMproject\dsh-followup-20261030\影子 Home 空格\profiles\junctionpro
+be
+所在位置 C:\Temp\dsh-win-followup-20261030\probes\junction_test.ps1:20 字符: 1
++ & $cli plugin --profile junctionprobe list 2>&1 | Out-String | Write- ...
++ ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+    + CategoryInfo          : NotSpecified: (dsh: initialize...s\junctionprobe:String) [], RemoteException
+    + FullyQualifiedErrorId : NativeCommandError
+ 
+
+EXIT: 0
+=== profile dirs ===
+
+Mode   LastWriteTime      Name         
+----   -------------      ----         
+d----- 2026/10/30 8:52:13 desktop      
+d----- 2026/10/30 8:50:44 freshprobe   
+d----- 2026/10/30 8:55:53 junctionprobe
+d----- 2026/10/30 8:51:21 tuvisprobe   
+
+
+

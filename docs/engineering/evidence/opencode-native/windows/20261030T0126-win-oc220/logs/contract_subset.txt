@@ -1,0 +1,124 @@
+schemaSha256=b1f2a83ae35e8d00dd9dd366bda0b3785459e465432f8c887570ac3acb87aaf9
+operations=24
+schemas=65
+
+## GET /api/info  [server.info]
+  responses {"200":{"description":"ServerInfo","schema":"ServerInfo"},"400":{"description":"InvalidRequestError","schema":"InvalidRequestErrorEncoded"},"401":{"description":"UnauthorizedError","schema":"UnauthorizedErrorEncoded"}}
+
+## GET /api/location  [location.get]
+  param query:location {}
+  responses {"200":{"description":"Location.PublicInfo","schema":"Location.PublicInfo"},"400":{"description":"InvalidRequestError","schema":"InvalidRequestErrorEncoded"},"401":{"description":"UnauthorizedError","schema":"UnauthorizedErrorEncoded"},"404":{"description":"LocationNotFoundError","schema":"LocationNotFoundErrorEncoded"}}
+
+## GET /api/session  [session.list]
+  param query:limit {}
+  param query:order {}
+  param query:search {}
+  param query:parentID {}
+  param query:archived {}
+  param query:directory {}
+  param query:project {}
+  param query:subpath {}
+  param query:cursor {}
+  responses {"200":{"description":"SessionsResponse","schema":"SessionsResponse"},"400":{"description":"InvalidCursorError | InvalidRequestError","schema":{"anyOf":["InvalidCursorErrorEncoded","InvalidRequestErrorEncoded"]}},"401":{"description":"UnauthorizedError","schema":"UnauthorizedErrorEncoded"}}
+
+## POST /api/session  [session.create]
+  body {"required":true,"content":{"application/json":{"schemaType":"object","properties":{"id":{"anyOf":["Session.ID","null"]},"parentID":{"anyOf":["Session.ID","null"]},"title":{"anyOf":["string","null"]},"agent":{"anyOf":["Agent.ID","null"]},"model":{"anyOf":["Model.Ref","null"]},"location":{"anyOf":["Location.PublicRef","null"]},"metadata":{"anyOf":["Session.Metadata","null"]},"permissions":{"anyOf":["Permission.Ruleset","null"]}}}}}
+  responses {"200":{"description":"Success","schema":"object","properties":{"data":"Session.Info"}},"400":{"description":"InvalidRequestError","schema":"InvalidRequestErrorEncoded"},"401":{"description":"UnauthorizedError","schema":"UnauthorizedErrorEncoded"},"404":{"description":"SessionNotFoundError","schema":"SessionNotFoundErrorEncoded"}}
+
+## GET /api/session/active  [session.active]
+  responses {"200":{"description":"Success","schema":"object","properties":{"data":"object"}},"400":{"description":"InvalidRequestError","schema":"InvalidRequestErrorEncoded"},"401":{"description":"UnauthorizedError","schema":"UnauthorizedErrorEncoded"}}
+
+## GET /api/session/{sessionID}  [session.get]
+  param path:sessionID required {"ref":"Session.ID"}
+  responses {"200":{"description":"Success","schema":"object","properties":{"data":"Session.Info"}},"400":{"description":"InvalidRequestError","schema":"InvalidRequestErrorEncoded"},"401":{"description":"UnauthorizedError","schema":"UnauthorizedErrorEncoded"},"404":{"description":"SessionNotFoundError","schema":"SessionNotFoundErrorEncoded"}}
+
+## POST /api/session/{sessionID}/view  [session.view]
+  param path:sessionID required {"ref":"Session.ID"}
+  body {"required":true,"content":{"application/json":{"schemaType":"object","required":["idle"],"properties":{"idle":"number"}}}}
+  responses {"204":{"description":"<No Content>"},"400":{"description":"InvalidRequestError","schema":"InvalidRequestErrorEncoded"},"401":{"description":"UnauthorizedError","schema":"UnauthorizedErrorEncoded"},"404":{"description":"SessionNotFoundError","schema":"SessionNotFoundErrorEncoded"}}
+
+## GET /api/session/{sessionID}/message  [session.message.list]
+  param path:sessionID required {"ref":"Session.ID"}
+  param query:limit {}
+  param query:order {}
+  param query:cursor {}
+  param query:type {}
+  responses {"200":{"description":"SessionMessagesResponse","schema":"SessionMessagesResponse"},"400":{"description":"InvalidCursorError | InvalidRequestError","schema":{"anyOf":["InvalidCursorErrorEncoded","InvalidRequestErrorEncoded"]}},"401":{"description":"UnauthorizedError","schema":"UnauthorizedErrorEncoded"},"404":{"description":"SessionNotFoundError","schema":"SessionNotFoundErrorEncoded"},"500":{"description":"UnknownError","schema":"UnknownErrorEncoded"}}
+
+## POST /api/session/{sessionID}/prompt  [session.prompt]
+  param path:sessionID required {"ref":"Session.ID"}
+  body {"required":true,"content":{"application/json":{"schemaType":"object","required":["text"],"properties":{"id":{"anyOf":["Session.Message.ID","null"]},"text":"string","files":"array","agents":"array","skills":"array","metadata":"object","delivery":{"anyOf":["Session.Inbox.Delivery","null"]},"resume":{"anyOf":["boolean","null"]}}}}}
+  responses {"200":{"description":"Success","schema":"object","properties":{"data":"Session.Inbox.User"}},"400":{"description":"InvalidRequestError","schema":"InvalidRequestErrorEncoded"},"401":{"description":"UnauthorizedError","schema":"UnauthorizedErrorEncoded"},"404":{"description":"SessionNotFoundError | LocationNotFoundError","schema":{"anyOf":["SessionNotFoundErrorEncoded","LocationNotFoundErrorEncoded"]}},"409":{"description":"ConflictError","schema":"ConflictErrorEncoded"}}
+
+## GET /api/session/{sessionID}/inbox  [session.inbox.list]
+  param path:sessionID required {"ref":"Session.ID"}
+  responses {"200":{"description":"Success","schema":"object","properties":{"data":"array"}},"400":{"description":"InvalidRequestError","schema":"InvalidRequestErrorEncoded"},"401":{"description":"UnauthorizedError","schema":"UnauthorizedErrorEncoded"},"404":{"description":"SessionNotFoundError","schema":"SessionNotFoundErrorEncoded"}}
+
+## DELETE /api/session/{sessionID}/inbox/{inboxID}  [session.inbox.cancel]
+  param path:sessionID required {"ref":"Session.ID"}
+  param path:inboxID required {"ref":"Session.Message.ID"}
+  responses {"204":{"description":"<No Content>"},"400":{"description":"InvalidRequestError","schema":"InvalidRequestErrorEncoded"},"401":{"description":"UnauthorizedError","schema":"UnauthorizedErrorEncoded"},"404":{"description":"SessionNotFoundError","schema":"SessionNotFoundErrorEncoded"}}
+
+## PATCH /api/session/{sessionID}/inbox/{inboxID}  [session.inbox.update]
+  param path:sessionID required {"ref":"Session.ID"}
+  param path:inboxID required {"ref":"Session.Message.ID"}
+  body {"required":true,"content":{"application/json":{"schemaType":"object","required":["delivery"],"properties":{"delivery":"Session.Inbox.Delivery"}}}}
+  responses {"204":{"description":"<No Content>"},"400":{"description":"InvalidRequestError","schema":"InvalidRequestErrorEncoded"},"401":{"description":"UnauthorizedError","schema":"UnauthorizedErrorEncoded"},"404":{"description":"SessionNotFoundError","schema":"SessionNotFoundErrorEncoded"},"409":{"description":"ConflictError","schema":"ConflictErrorEncoded"}}
+
+## GET /api/session/{sessionID}/permission  [session.permission.list]
+  param path:sessionID required {"ref":"Session.ID"}
+  responses {"200":{"description":"Success","schema":"object","properties":{"data":"array"}},"400":{"description":"InvalidRequestError","schema":"InvalidRequestErrorEncoded"},"401":{"description":"UnauthorizedError","schema":"UnauthorizedErrorEncoded"},"404":{"description":"SessionNotFoundError | LocationNotFoundError","schema":{"anyOf":["SessionNotFoundErrorEncoded","LocationNotFoundErrorEncoded"]}}}
+
+## POST /api/session/{sessionID}/permission  [session.permission.create]
+  param path:sessionID required {"ref":"Session.ID"}
+  body {"required":true,"content":{"application/json":{"schemaType":"object","required":["action","resources"],"properties":{"id":{"anyOf":["Permission.ID","null"]},"action":"string","resources":"array","save":"array","metadata":"object","source":"Permission.Source","agent":{"anyOf":["Agent.ID","null"]}}}}}
+  responses {"200":{"description":"Success","schema":"object","properties":{"data":"object"}},"400":{"description":"InvalidRequestError","schema":"InvalidRequestErrorEncoded"},"401":{"description":"UnauthorizedError","schema":"UnauthorizedErrorEncoded"},"404":{"description":"SessionNotFoundError | LocationNotFoundError","schema":{"anyOf":["SessionNotFoundErrorEncoded","LocationNotFoundErrorEncoded"]}}}
+
+## GET /api/session/{sessionID}/permission/{requestID}  [session.permission.get]
+  param path:sessionID required {"ref":"Session.ID"}
+  param path:requestID required {"ref":"Permission.ID"}
+  responses {"200":{"description":"Success","schema":"object","properties":{"data":"Permission.Request"}},"400":{"description":"InvalidRequestError","schema":"InvalidRequestErrorEncoded"},"401":{"description":"UnauthorizedError","schema":"UnauthorizedErrorEncoded"},"404":{"description":"SessionNotFoundError | PermissionNotFoundError | LocationNotFoundError","schema":{"anyOf":["SessionNotFoundErrorEncoded","PermissionNotFoundErrorEncoded","LocationNotFoundErrorEncoded"]}}}
+
+## POST /api/session/{sessionID}/permission/{requestID}/reply  [session.permission.reply]
+  param path:sessionID required {"ref":"Session.ID"}
+  param path:requestID required {"ref":"Permission.ID"}
+  body {"required":true,"content":{"application/json":{"schemaType":"object","required":["decision"],"properties":{"decision":"Permission.Reply","message":{"anyOf":["string","null"]}}}}}
+  responses {"204":{"description":"<No Content>"},"400":{"description":"InvalidRequestError","schema":"InvalidRequestErrorEncoded"},"401":{"description":"UnauthorizedError","schema":"UnauthorizedErrorEncoded"},"404":{"description":"SessionNotFoundError | PermissionNotFoundError | LocationNotFoundError","schema":{"anyOf":["SessionNotFoundErrorEncoded","PermissionNotFoundErrorEncoded","LocationNotFoundErrorEncoded"]}}}
+
+## GET /api/permission/request  [permission.request.list]
+  param query:location {}
+  responses {"200":{"description":"Success","schema":"object","properties":{"location":"Location.PublicRef","data":"array"}},"400":{"description":"InvalidRequestError","schema":"InvalidRequestErrorEncoded"},"401":{"description":"UnauthorizedError","schema":"UnauthorizedErrorEncoded"},"404":{"description":"LocationNotFoundError","schema":"LocationNotFoundErrorEncoded"}}
+
+## GET /api/session/{sessionID}/form  [session.form.list]
+  param path:sessionID required {"type":"string"}
+  responses {"200":{"description":"Success","schema":"object","properties":{"data":"array"}},"400":{"description":"InvalidRequestError","schema":"InvalidRequestErrorEncoded"},"401":{"description":"UnauthorizedError","schema":"UnauthorizedErrorEncoded"},"404":{"description":"SessionNotFoundError | LocationNotFoundError","schema":{"anyOf":["SessionNotFoundErrorEncoded","LocationNotFoundErrorEncoded"]}}}
+
+## POST /api/session/{sessionID}/form  [session.form.create]
+  param path:sessionID required {"type":"string"}
+  body {"required":true,"content":{"application/json":{"schemaRef":"Form.CreatePayload"}}}
+  responses {"200":{"description":"Success","schema":"object","properties":{"data":"Form.Info"}},"400":{"description":"InvalidRequestError","schema":"InvalidRequestErrorEncoded"},"401":{"description":"UnauthorizedError","schema":"UnauthorizedErrorEncoded"},"404":{"description":"SessionNotFoundError | LocationNotFoundError","schema":{"anyOf":["SessionNotFoundErrorEncoded","LocationNotFoundErrorEncoded"]}},"409":{"description":"ConflictError","schema":"ConflictErrorEncoded"}}
+
+## GET /api/session/{sessionID}/form/{formID}  [session.form.get]
+  param path:sessionID required {"type":"string"}
+  param path:formID required {"ref":"Form.ID"}
+  responses {"200":{"description":"Success","schema":"object","properties":{"data":"Form.Detail"}},"400":{"description":"InvalidRequestError","schema":"InvalidRequestErrorEncoded"},"401":{"description":"UnauthorizedError","schema":"UnauthorizedErrorEncoded"},"404":{"description":"SessionNotFoundError | FormNotFoundError | LocationNotFoundError","schema":{"anyOf":["SessionNotFoundErrorEncoded","FormNotFoundErrorEncoded","LocationNotFoundErrorEncoded"]}}}
+
+## DELETE /api/session/{sessionID}/form/{formID}  [session.form.cancel]
+  param path:sessionID required {"type":"string"}
+  param path:formID required {"ref":"Form.ID"}
+  param query:message {}
+  responses {"204":{"description":"<No Content>"},"400":{"description":"InvalidRequestError","schema":"InvalidRequestErrorEncoded"},"401":{"description":"UnauthorizedError","schema":"UnauthorizedErrorEncoded"},"404":{"description":"SessionNotFoundError | FormNotFoundError | LocationNotFoundError","schema":{"anyOf":["SessionNotFoundErrorEncoded","FormNotFoundErrorEncoded","LocationNotFoundErrorEncoded"]}},"409":{"description":"FormAlreadySettledError","schema":"FormAlreadySettledErrorEncoded"}}
+
+## POST /api/session/{sessionID}/form/{formID}/reply  [session.form.reply]
+  param path:sessionID required {"type":"string"}
+  param path:formID required {"ref":"Form.ID"}
+  body {"required":true,"content":{"application/json":{"schemaRef":"Form.Reply"}}}
+  responses {"204":{"description":"<No Content>"},"400":{"description":"FormInvalidAnswerError | InvalidRequestError","schema":{"anyOf":["FormInvalidAnswerErrorEncoded","InvalidRequestErrorEncoded"]}},"401":{"description":"UnauthorizedError","schema":"UnauthorizedErrorEncoded"},"404":{"description":"SessionNotFoundError | FormNotFoundError | LocationNotFoundError","schema":{"anyOf":["SessionNotFoundErrorEncoded","FormNotFoundErrorEncoded","LocationNotFoundErrorEncoded"]}},"409":{"description":"FormAlreadySettledError","schema":"FormAlreadySettledErrorEncoded"}}
+
+## GET /api/form  [form.list]
+  param query:location {}
+  responses {"200":{"description":"Success","schema":"object","properties":{"location":"Location.PublicRef","data":"array"}},"400":{"description":"InvalidRequestError","schema":"InvalidRequestErrorEncoded"},"401":{"description":"UnauthorizedError","schema":"UnauthorizedErrorEncoded"},"404":{"description":"LocationNotFoundError","schema":"LocationNotFoundErrorEncoded"}}
+
+## GET /api/event  [event.subscribe]
+  param query:types {}
+  responses {"200":{"description":"Success"},"400":{"description":"InvalidRequestError","schema":"InvalidRequestErrorEncoded"},"401":{"description":"UnauthorizedError","schema":"UnauthorizedErrorEncoded"}}

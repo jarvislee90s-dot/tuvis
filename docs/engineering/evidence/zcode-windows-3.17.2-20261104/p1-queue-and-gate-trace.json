@@ -1,0 +1,250 @@
+[
+ {
+  "tag": "long_turn_send",
+  "t": 1793770962521,
+  "http": 200,
+  "receipt": {
+   "actionId": "82b787b4-8cce-4597-94be-a1b78cdd6e12",
+   "sessionId": "sess_c955a862-d86c-42dc-b7be-8696fce5b9fa",
+   "generation": 0,
+   "state": "accepted",
+   "reasonCode": null,
+   "sendAdmission": {
+    "delivery": "startNow",
+    "inputId": "51bda6bb-22d7-4d4c-8cf3-81af6b711cc8"
+   }
+  }
+ },
+ {
+  "tag": "queued_send",
+  "t": 1793770965506,
+  "index": 1,
+  "http": 200,
+  "receipt": {
+   "actionId": "63860a5a-99c5-4ea4-abbf-9f4ea1d70944",
+   "sessionId": "sess_c955a862-d86c-42dc-b7be-8696fce5b9fa",
+   "generation": 0,
+   "state": "accepted",
+   "reasonCode": null,
+   "sendAdmission": {
+    "delivery": "queue",
+    "inputId": "22053de2-03da-45bf-9e13-de4a08d850ff"
+   }
+  }
+ },
+ {
+  "tag": "queued_send",
+  "t": 1793770966528,
+  "index": 2,
+  "http": 200,
+  "receipt": {
+   "actionId": "57c65eea-a448-4394-9986-ad641886171d",
+   "sessionId": "sess_c955a862-d86c-42dc-b7be-8696fce5b9fa",
+   "generation": 0,
+   "state": "accepted",
+   "reasonCode": null,
+   "sendAdmission": {
+    "delivery": "queue",
+    "inputId": "d7bd6101-f41e-4ce5-8ec4-b80783526f38"
+   }
+  }
+ },
+ {
+  "tag": "queued_send",
+  "t": 1793770967462,
+  "index": 3,
+  "http": 200,
+  "receipt": {
+   "actionId": "f438fffc-6eef-4e95-8868-75ba593e3fe2",
+   "sessionId": "sess_c955a862-d86c-42dc-b7be-8696fce5b9fa",
+   "generation": 0,
+   "state": "accepted",
+   "reasonCode": null,
+   "sendAdmission": {
+    "delivery": "queue",
+    "inputId": "774428bb-686c-435d-97e6-db461326dab5"
+   }
+  }
+ },
+ {
+  "tag": "queue_after_enqueue",
+  "t": 1793770968317,
+  "view": {
+   "known": true,
+   "paused": false,
+   "pauseReason": null,
+   "count": 3,
+   "items": [
+    {
+     "inputId": "queue_22053de2-03da-45bf-9e13-de4a08d850ff",
+     "position": 0,
+     "kind": "sendText",
+     "dispatchState": "queued",
+     "hasAttachments": false
+    },
+    {
+     "inputId": "queue_d7bd6101-f41e-4ce5-8ec4-b80783526f38",
+     "position": 1,
+     "kind": "sendText",
+     "dispatchState": "queued",
+     "hasAttachments": false
+    },
+    {
+     "inputId": "queue_774428bb-686c-435d-97e6-db461326dab5",
+     "position": 2,
+     "kind": "sendText",
+     "dispatchState": "queued",
+     "hasAttachments": false
+    }
+   ],
+   "availability": {
+    "known": true,
+    "queueEditAllowed": true,
+    "sendQueuedNowAllowed": true
+   },
+   "inputRouting": "enqueue",
+   "revision": 51
+  }
+ },
+ {
+  "tag": "gate_probe",
+  "t": 1793770968338,
+  "kind": "queueDelete",
+  "http": 409,
+  "receipt": "{\"error\":\"needs_evidence\"}"
+ },
+ {
+  "tag": "gate_probe",
+  "t": 1793770968773,
+  "kind": "queueReorder",
+  "http": 409,
+  "receipt": "{\"error\":\"needs_evidence\"}"
+ },
+ {
+  "tag": "gate_probe",
+  "t": 1793770969185,
+  "kind": "queueNow",
+  "http": 409,
+  "receipt": "{\"error\":\"needs_evidence\"}"
+ },
+ {
+  "tag": "gate_probe",
+  "t": 1793770969617,
+  "kind": "queueResume",
+  "http": 409,
+  "receipt": "{\"error\":\"needs_evidence\"}"
+ },
+ {
+  "tag": "gate_probe",
+  "t": 1793770970029,
+  "kind": "mode",
+  "http": 409,
+  "receipt": "{\"error\":\"needs_evidence\"}"
+ },
+ {
+  "tag": "before_stop",
+  "t": 1793770970442,
+  "works": [
+   {
+    "sourceCommandId": "51bda6bb-22d7-4d4c-8cf3-81af6b711cc8",
+    "kind": "primaryTurn",
+    "foregroundExecutionId": "runtime_command_13"
+   }
+  ],
+  "queue": {
+   "known": true,
+   "paused": false,
+   "pauseReason": null,
+   "count": 3,
+   "items": [
+    {
+     "inputId": "queue_22053de2-03da-45bf-9e13-de4a08d850ff",
+     "position": 0,
+     "kind": "sendText",
+     "dispatchState": "queued",
+     "hasAttachments": false
+    },
+    {
+     "inputId": "queue_d7bd6101-f41e-4ce5-8ec4-b80783526f38",
+     "position": 1,
+     "kind": "sendText",
+     "dispatchState": "queued",
+     "hasAttachments": false
+    },
+    {
+     "inputId": "queue_774428bb-686c-435d-97e6-db461326dab5",
+     "position": 2,
+     "kind": "sendText",
+     "dispatchState": "queued",
+     "hasAttachments": false
+    }
+   ],
+   "availability": {
+    "known": true,
+    "queueEditAllowed": true,
+    "sendQueuedNowAllowed": true
+   },
+   "inputRouting": "enqueue",
+   "revision": 51
+  },
+  "execId": "runtime_command_13"
+ },
+ {
+  "tag": "stop",
+  "t": 1793770971410,
+  "http": 200,
+  "receipt": {
+   "requestId": "e7189aec-8878-4c1f-813c-9ee7458000ab",
+   "state": "completed",
+   "receipt": {
+    "actionId": "b44d1071-27e3-432c-9d4c-26b66df3ee04",
+    "sessionId": "sess_c955a862-d86c-42dc-b7be-8696fce5b9fa",
+    "generation": 0,
+    "state": "confirmed",
+    "reasonCode": null
+   }
+  }
+ },
+ {
+  "tag": "after_stop_poll",
+  "t": 1793770972464,
+  "i": 0,
+  "works": 0,
+  "queue": {
+   "known": true,
+   "paused": true,
+   "pauseReason": "stopped",
+   "count": 3,
+   "items": [
+    {
+     "inputId": "queue_22053de2-03da-45bf-9e13-de4a08d850ff",
+     "position": 0,
+     "kind": "sendText",
+     "dispatchState": "queued",
+     "hasAttachments": false
+    },
+    {
+     "inputId": "queue_d7bd6101-f41e-4ce5-8ec4-b80783526f38",
+     "position": 1,
+     "kind": "sendText",
+     "dispatchState": "queued",
+     "hasAttachments": false
+    },
+    {
+     "inputId": "queue_774428bb-686c-435d-97e6-db461326dab5",
+     "position": 2,
+     "kind": "sendText",
+     "dispatchState": "queued",
+     "hasAttachments": false
+    }
+   ],
+   "availability": {
+    "known": true,
+    "queueEditAllowed": true,
+    "sendQueuedNowAllowed": false
+   },
+   "inputRouting": "choice",
+   "revision": 53
+  }
+ }
+]

@@ -1,0 +1,13 @@
+{
+  "ranAt": "2026-10-30T06:04:19.165Z",
+  "filesScanned": 189,
+  "filesChanged": 1,
+  "passwordOccurrences": {
+    "<REDACTED_USER_PASSWORD>": 0
+  },
+  "userOccurrences": 0,
+  "hostOccurrences": 2,
+  "note": "counts are occurrences replaced; the summary itself contains no secret values; the isolated round-5 root was already deleted so only the user-service credential and name/host terms were matchable",
+  "round": "round5 (extension + gap fillers)",
+  "encodingFollowUp": "UTF-16 artefacts from this round (cleanup5_process.json, ext15/ext17/ext18 stdout) normalised next"
+}

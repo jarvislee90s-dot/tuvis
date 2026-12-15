@@ -1,0 +1,1584 @@
+{
+  "runId": "EXT-MISC-1793336534985",
+  "startedAt": "2026-10-30T05:02:14.985Z",
+  "steps": {
+    "info": {
+      "status": 200,
+      "ms": 6,
+      "json": {
+        "version": "2.2.2",
+        "pid": 23244,
+        "hostname": "<HOST>",
+        "urls": [
+          "http://127.0.0.1:28933"
+        ],
+        "paths": {
+          "tmp": "E:\\LLMproject\\oc-probe-ext-20261030T0449\\tmp\\opencode"
+        },
+        "capabilities": {
+          "persistentPty": true
+        }
+      },
+      "text": "{\"version\":\"2.2.2\",\"pid\":23244,\"hostname\":\"<HOST>\",\"urls\":[\"http://127.0.0.1:28933\"],\"paths\":{\"tmp\":\"E:\\\\LLMproject\\\\oc-probe-ext-20261030T0449\\\\tmp\\\\opencode\"},\"capabilities\":{\"persistentPty\":true}}",
+      "wwwAuth": null,
+      "ct": "application/json"
+    },
+    "config": {
+      "status": 200,
+      "ms": 1,
+      "json": [
+        {
+          "type": "directory",
+          "path": "E:\\LLMproject\\oc-probe-ext-20261030T0449\\xdg-config\\opencode"
+        }
+      ],
+      "text": "[{\"type\":\"directory\",\"path\":\"E:\\\\LLMproject\\\\oc-probe-ext-20261030T0449\\\\xdg-config\\\\opencode\"}]",
+      "wwwAuth": null,
+      "ct": "application/json"
+    },
+    "configShell": {
+      "status": 200,
+      "ms": 21,
+      "json": [
+        {
+          "path": "C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.EXE",
+          "name": "powershell",
+          "acceptable": true
+        },
+        {
+          "path": "C:\\WINDOWS\\system32\\cmd.exe",
+          "name": "cmd",
+          "acceptable": true
+        }
+      ],
+      "text": "[{\"path\":\"C:\\\\Windows\\\\System32\\\\WindowsPowerShell\\\\v1.0\\\\powershell.EXE\",\"name\":\"powershell\",\"acceptable\":true},{\"path\":\"C:\\\\WINDOWS\\\\system32\\\\cmd.exe\",\"name\":\"cmd\",\"acceptable\":true}]",
+      "wwwAuth": null,
+      "ct": "application/json"
+    },
+    "providers": {
+      "status": 200,
+      "ms": 2,
+      "json": {
+        "location": {
+          "directory": "C:\\Users\\bunny"
+        },
+        "data": [
+          {
+            "id": "opencode",
+            "integrationID": "opencode",
+            "name": "OpenCode",
+            "activation": "enabled",
+            "package": "@opencode/ai/providers/openai-compatible",
+            "settings": {
+              "apiKey": "public",
+              "baseURL": "https://opencode.ai/inference/openai/v1"
+            }
+          }
+        ]
+      },
+      "text": "{\"location\":{\"directory\":\"C:\\\\Users\\\\bunny\"},\"data\":[{\"id\":\"opencode\",\"integrationID\":\"opencode\",\"name\":\"OpenCode\",\"activation\":\"enabled\",\"package\":\"@opencode/ai/providers/openai-compatible\",\"settings\":{\"apiKey\":\"public\",\"baseURL\":\"https://opencode.ai/inference/openai/v1\"}}]}",
+      "wwwAuth": null,
+      "ct": "application/json"
+    },
+    "models": {
+      "status": 200,
+      "ms": 2,
+      "json": {
+        "location": {
+          "directory": "E:\\LLMproject\\oc-probe-ext-20261030T0449\\project"
+        },
+        "data": [
+          {
+            "id": "big-pickle",
+            "modelID": "big-pickle",
+            "providerID": "opencode",
+            "type": "chat",
+            "family": "big-pickle",
+            "name": "Big Pickle",
+            "compatibility": {
+              "reasoningField": "reasoning_content"
+            },
+            "package": "@opencode/ai/providers/openai-compatible",
+            "settings": {
+              "apiKey": "public",
+              "baseURL": "https://opencode.ai/inference/openai/v1",
+              "provider": "opencode"
+            },
+            "capabilities": {
+              "tools": true,
+              "input": [
+                "text"
+              ],
+              "output": [
+                "text"
+              ],
+              "temperature": true
+            },
+            "variants": [],
+            "time": {
+              "released": 1760659200000
+            },
+            "cost": [
+              {
+                "input": 0,
+                "output": 0,
+                "cache": {
+                  "read": 0,
+                  "write": 0
+                }
+              }
+            ],
+            "status": "active",
+            "enabled": true,
+            "limit": {
+              "context": 200000,
+              "input": 160000,
+              "output": 32000
+            }
+          },
+          {
+            "id": "deepseek-v4.1-flash-free",
+            "modelID": "deepseek-v4.1-flash-free",
+            "providerID": "opencode",
+            "type": "chat",
+            "family": "deepseek-flash",
+            "name": "DeepSeek V4.1 Flash Free",
+            "compatibility": {
+              "reasoningField": "reasoning_content"
+            },
+            "package": "@opencode/ai/providers/openai-compatible",
+            "settings": {
+              "apiKey": "public",
+              "baseURL": "https://opencode.ai/inference/openai/v1",
+              "provider": "opencode"
+            },
+            "capabilities": {
+              "tools": true,
+              "input": [
+                "text",
+                "image"
+              ],
+              "output": [
+                "text"
+              ],
+              "temperature": true
+            },
+            "variants": [
+              {
+                "id": "low",
+                "settings": {
+                  "reasoningEffort": "low"
+                }
+              },
+              {
+                "id": "high",
+                "settings": {
+                  "reasoningEffort": "high"
+                }
+              },
+              {
+                "id": "max",
+                "settings": {
+                  "reasoningEffort": "max"
+                }
+              }
+            ],
+            "time": {
+              "released": 1788998400000
+            },
+            "cost": [
+              {
+                "input": 0,
+                "output": 0,
+                "cache": {
+                  "read": 0,
+                  "write": 0
+                }
+              }
+            ],
+            "status": "active",
+            "enabled": true,
+            "limit": {
+              "context": 200000,
+              "output": 32000
+            }
+          },
+          {
+            "id": "glm-5.3-flash-free",
+            "modelID": "glm-5.3-flash-free",
+            "providerID": "opencode",
+            "type": "chat",
+            "family": "glm-flash",
+            "name": "GLM-5.3-Flash Free",
+            "compatibility": {
+              "reasoningField": "reasoning_content"
+            },
+            "package": "@opencode/ai/providers/openai-compatible",
+            "settings": {
+              "apiKey": "public",
+              "baseURL": "https://opencode.ai/inference/openai/v1",
+              "provider": "opencode"
+            },
+            "capabilities": {
+              "tools": true,
+              "input": [
+                "text",
+                "image",
+                "video"
+              ],
+              "output": [
+                "text"
+              ],
+              "temperature": true
+            },
+            "variants": [
+              {
+                "id": "low",
+                "settings": {
+                  "reasoningEffort": "low"
+                }
+              },
+              {
+                "id": "high",
+                "settings": {
+                  "reasoningEffort": "high"
+                }
+              },
+              {
+                "id": "max",
+                "settings": {
+                  "reasoningEffort": "max"
+                }
+              }
+            ],
+            "time": {
+              "released": 1787702400000
+            },
+            "cost": [
+              {
+                "input": 0,
+                "output": 0,
+                "cache": {
+                  "read": 0,
+                  "write": 0
+                }
+              }
+            ],
+            "status": "active",
+            "enabled": true,
+            "limit": {
+              "context": 200000,
+              "output": 32000
+            }
+          },
+          {
+            "id": "flint-40b-free",
+            "modelID": "flint-40b-free",
+            "providerID": "opencode",
+            "type": "chat",
+            "family": "flint",
+            "name": "Flint 40B Free",
+            "compatibility": {
+              "reasoningField": "reasoning_content"
+            },
+            "package": "@opencode/ai/providers/openai-compatible",
+            "settings": {
+              "apiKey": "public",
+              "baseURL": "https://opencode.ai/inference/openai/v1",
+              "provider": "opencode"
+            },
+            "capabilities": {
+              "tools": true,
+              "input": [
+                "text"
+              ],
+              "output": [
+                "text"
+              ],
+              "temperature": true
+            },
+            "variants": [
+              {
+                "id": "low",
+                "settings": {
+                  "reasoningEffort": "low"
+                }
+              },
+              {
+                "id": "medium",
+                "settings": {
+                  "reasoningEffort": "medium"
+                }
+              },
+              {
+                "id": "high",
+                "settings": {
+                  "reasoningEffort": "high"
+                }
+              },
+              {
+                "id": "xhigh",
+                "settings": {
+                  "reasoningEffort": "xhigh"
+                }
+              },
+              {
+                "id": "max",
+                "settings": {
+                  "reasoningEffort": "max"
+                }
+              }
+            ],
+            "time": {
+              "released": 1792540800000
+            },
+            "cost": [
+              {
+                "input": 0,
+                "output": 0,
+                "cache": {
+                  "read": 0,
+                  "write": 0
+                }
+              }
+            ],
+            "status": "active",
+            "enabled": true,
+            "limit": {
+              "context": 262144,
+              "output": 65536
+            }
+          },
+          {
+            "id": "nemotron-3.5-super-vl-free",
+            "modelID": "nemotron-3.5-super-vl-free",
+            "providerID": "opencode",
+            "type": "chat",
+            "family": "nemotron",
+            "name": "Nemotron 3.5 Super VL Free",
+            "compatibility": {
+              "reasoningField": "reasoning_content"
+            },
+            "package": "@opencode/ai/providers/openai-compatible",
+            "settings": {
+              "apiKey": "public",
+              "baseURL": "https://opencode.ai/inference/openai/v1",
+              "provider": "opencode"
+            },
+            "capabilities": {
+              "tools": true,
+              "input": [
+                "text",
+                "image"
+              ],
+              "output": [
+                "text"
+              ],
+              "temperature": true
+            },
+            "variants": [
+              {
+                "id": "none",
+                "settings": {
+                  "reasoningEffort": "none"
+                }
+              },
+              {
+                "id": "minimal",
+                "settings": {
+                  "reasoningEffort": "minimal"
+                }
+              },
+              {
+                "id": "low",
+                "settings": {
+                  "reasoningEffort": "low"
+                }
+              },
+              {
+                "id": "medium",
+                "settings": {
+                  "reasoningEffort": "medium"
+                }
+              },
+              {
+                "id": "high",
+                "settings": {
+                  "reasoningEffort": "high"
+                }
+              },
+              {
+                "id": "xhigh",
+                "settings": {
+                  "reasoningEffort": "xhigh"
+                }
+              }
+            ],
+            "time": {
+              "released": 1792022400000
+            },
+            "cost": [
+              {
+                "input": 0,
+                "output": 0,
+                "cache": {
+                  "read": 0,
+                  "write": 0
+                }
+              }
+            ],
+            "status": "active",
+            "enabled": true,
+            "limit": {
+              "context": 1048576,
+              "input": 1048576,
+              "output": 131072
+            }
+          },
+          {
+            "id": "beam-free",
+            "modelID": "beam-free",
+            "providerID": "opencode",
+            "type": "chat",
+            "family": "beam",
+            "name": "Beam Free",
+            "compatibility": {
+              "reasoningField": "reasoning_content"
+            },
+            "package": "@opencode/ai/providers/openai-compatible",
+            "settings": {
+              "apiKey": "public",
+              "baseURL": "https://opencode.ai/inference/openai/v1",
+              "provider": "opencode"
+            },
+            "capabilities": {
+              "tools": true,
+              "input": [
+                "text"
+              ],
+              "output": [
+                "text"
+              ],
+              "temperature": true
+            },
+            "variants": [
+              {
+                "id": "low",
+                "settings": {
+                  "reasoningEffort": "low"
+                }
+              },
+              {
+                "id": "medium",
+                "settings": {
+                  "reasoningEffort": "medium"
+                }
+              },
+              {
+                "id": "high",
+                "settings": {
+                  "reasoningEffort": "high"
+                }
+              },
+              {
+                "id": "xhigh",
+                "settings": {
+                  "reasoningEffort": "xhigh"
+                }
+              },
+              {
+                "id": "max",
+                "settings": {
+                  "reasoningEffort": "max"
+                }
+              }
+            ],
+            "time": {
+              "released": 1791158400000
+            },
+            "cost": [
+              {
+                "input": 0,
+                "output": 0,
+                "cache": {
+                  "read": 0,
+                  "write": 0
+                }
+              }
+            ],
+            "status": "active",
+            "enabled": true,
+            "limit": {
+              "context": 1048576,
+              "output": 131072
+            }
+          },
+          {
+            "id": "mimo-v2.6-flash-free",
+            "modelID": "mimo-v2.6-flash-free",
+            "providerID": "opencode",
+            "type": "chat",
+            "family": "mimo",
+            "name": "MiMo-V2.6-Flash Free",
+            "compatibility": {
+              "reasoningField": "reasoning_content"
+            },
+            "package": "@opencode/ai/providers/openai-compatible",
+            "settings": {
+              "apiKey": "public",
+              "baseURL": "https://opencode.ai/inference/openai/v1",
+              "provider": "opencode"
+            },
+            "capabilities": {
+              "tools": true,
+              "input": [
+                "text",
+                "image",
+                "audio",
+                "video"
+              ],
+              "output": [
+                "text"
+              ],
+              "temperature": true
+            },
+            "variants": [],
+            "time": {
+              "released": 1790035200000
+            },
+            "cost": [
+              {
+                "input": 0,
+                "output": 0,
+                "cache": {
+                  "read": 0,
+                  "write": 0
+                }
+              }
+            ],
+            "status": "active",
+            "enabled": true,
+            "limit": {
+              "context": 200000,
+              "output": 32000
+            }
+          },
+          {
+            "id": "nemotron-3.5-lightning-free",
+            "modelID": "nemotron-3.5-lightning-free",
+            "providerID": "opencode",
+            "type": "chat",
+            "family": "nemotron",
+            "name": "Nemotron 3.5 Lightning Free",
+            "compatibility": {
+              "reasoningField": "reasoning_content"
+            },
+            "package": "@opencode/ai/providers/openai-compatible",
+            "settings": {
+              "apiKey": "public",
+              "baseURL": "https://opencode.ai/inference/openai/v1",
+              "provider": "opencode"
+            },
+            "capabilities": {
+              "tools": true,
+              "input": [
+                "text"
+              ],
+              "output": [
+                "text"
+              ],
+              "temperature": true
+            },
+            "variants": [],
+            "time": {
+              "released": 1786406400000
+            },
+            "cost": [
+              {
+                "input": 0,
+                "output": 0,
+                "cache": {
+                  "read": 0,
+                  "write": 0
+                }
+              }
+            ],
+            "status": "active",
+            "enabled": true,
+            "limit": {
+              "context": 262144,
+              "output": 262144
+            }
+          }
+        ]
+      },
+      "text": "{\"location\":{\"directory\":\"E:\\\\LLMproject\\\\oc-probe-ext-20261030T0449\\\\project\"},\"data\":[{\"id\":\"big-pickle\",\"modelID\":\"big-pickle\",\"providerID\":\"opencode\",\"type\":\"chat\",\"family\":\"big-pickle\",\"name\":\"Big Pickle\",\"compatibility\":{\"reasoningField\":\"reasoning_content\"},\"package\":\"@opencode/ai/providers/openai-compatible\",\"settings\":{\"apiKey\":\"public\",\"baseURL\":\"https://opencode.ai/inference/openai/v1\",\"provider\":\"opencode\"},\"capabilities\":{\"tools\":true,\"input\":[\"text\"],\"output\":[\"text\"],\"temperature\":true},\"variants\":[],\"time\":{\"released\":1760659200000},\"cost\":[{\"input\":0,\"output\":0,\"cache\":{\"read\":0,\"write\":0}}],\"status\":\"active\",\"enabled\":true,\"limit\":{\"context\":200000,\"input\":160000,\"output\":32000}},{\"id\":\"deepseek-v4.1-flash-free\",\"modelID\":\"deepseek-v4.1-flash-free\",\"providerID\":\"opencode\",\"type\":\"chat\",\"family\":\"deepseek-flash\",\"name\":\"DeepSeek V4.1 Flash Free\",\"compatibility\":{\"reasoningField\":\"reasoning_content\"},\"package\":\"@opencode/ai/providers/openai-compatible\",\"settings\":{\"apiKey\":\"public\",\"baseURL\":\"https://opencode.ai/inference/openai/v1\",\"provider\":\"opencode\"},\"capabilities\":{\"tools\":true,\"input\":[\"text\",\"image\"],\"output\":[\"text\"],\"temperature\":true},\"variants\":[{\"id\":\"l",
+      "wwwAuth": null,
+      "ct": "application/json"
+    },
+    "modelsDefault": {
+      "status": 200,
+      "ms": 1,
+      "json": {
+        "location": {
+          "directory": "E:\\LLMproject\\oc-probe-ext-20261030T0449\\project"
+        },
+        "data": {
+          "id": "big-pickle",
+          "modelID": "big-pickle",
+          "providerID": "opencode",
+          "type": "chat",
+          "family": "big-pickle",
+          "name": "Big Pickle",
+          "compatibility": {
+            "reasoningField": "reasoning_content"
+          },
+          "package": "@opencode/ai/providers/openai-compatible",
+          "settings": {
+            "apiKey": "public",
+            "baseURL": "https://opencode.ai/inference/openai/v1",
+            "provider": "opencode"
+          },
+          "capabilities": {
+            "tools": true,
+            "input": [
+              "text"
+            ],
+            "output": [
+              "text"
+            ],
+            "temperature": true
+          },
+          "variants": [],
+          "time": {
+            "released": 1760659200000
+          },
+          "cost": [
+            {
+              "input": 0,
+              "output": 0,
+              "cache": {
+                "read": 0,
+                "write": 0
+              }
+            }
+          ],
+          "status": "active",
+          "enabled": true,
+          "limit": {
+            "context": 200000,
+            "input": 160000,
+            "output": 32000
+          }
+        }
+      },
+      "text": "{\"location\":{\"directory\":\"E:\\\\LLMproject\\\\oc-probe-ext-20261030T0449\\\\project\"},\"data\":{\"id\":\"big-pickle\",\"modelID\":\"big-pickle\",\"providerID\":\"opencode\",\"type\":\"chat\",\"family\":\"big-pickle\",\"name\":\"Big Pickle\",\"compatibility\":{\"reasoningField\":\"reasoning_content\"},\"package\":\"@opencode/ai/providers/openai-compatible\",\"settings\":{\"apiKey\":\"public\",\"baseURL\":\"https://opencode.ai/inference/openai/v1\",\"provider\":\"opencode\"},\"capabilities\":{\"tools\":true,\"input\":[\"text\"],\"output\":[\"text\"],\"temperature\":true},\"variants\":[],\"time\":{\"released\":1760659200000},\"cost\":[{\"input\":0,\"output\":0,\"cache\":{\"read\":0,\"write\":0}}],\"status\":\"active\",\"enabled\":true,\"limit\":{\"context\":200000,\"input\":160000,\"output\":32000}}}",
+      "wwwAuth": null,
+      "ct": "application/json"
+    },
+    "agents": {
+      "status": 200,
+      "ms": 1,
+      "json": {
+        "location": {
+          "directory": "C:\\Users\\bunny"
+        },
+        "data": [
+          {
+            "id": "build",
+            "name": "Build",
+            "request": {
+              "settings": {},
+              "headers": {},
+              "body": {}
+            },
+            "description": "The default agent. Executes tools based on configured permissions.",
+            "mode": "primary",
+            "hidden": false,
+            "permissions": [
+              {
+                "action": "*",
+                "resource": "*",
+                "effect": "allow"
+              },
+              {
+                "action": "read",
+                "resource": "*.env",
+                "effect": "ask"
+              },
+              {
+                "action": "read",
+                "resource": "*.env.*",
+                "effect": "ask"
+              },
+              {
+                "action": "read",
+                "resource": "*.env.example",
+                "effect": "allow"
+              },
+              {
+                "action": "question",
+                "resource": "*",
+                "effect": "allow"
+              },
+              {
+                "action": "browser",
+                "resource": "*",
+                "effect": "deny"
+              },
+              {
+                "action": "skill",
+                "resource": "browser",
+                "effect": "deny"
+              }
+            ]
+          },
+          {
+            "id": "general",
+            "name": "General",
+            "request": {
+              "settings": {},
+              "headers": {},
+              "body": {}
+            },
+            "description": "General-purpose agent for researching complex questions and executing multi-step tasks. Use this agent to execute multiple units of work in parallel.",
+            "mode": "subagent",
+            "hidden": false,
+            "permissions": [
+              {
+                "action": "*",
+                "resource": "*",
+                "effect": "allow"
+              },
+              {
+                "action": "read",
+                "resource": "*.env",
+                "effect": "ask"
+              },
+              {
+                "action": "read",
+                "resource": "*.env.*",
+                "effect": "ask"
+              },
+              {
+                "action": "read",
+                "resource": "*.env.example",
+                "effect": "allow"
+              },
+              {
+                "action": "question",
+                "resource": "*",
+                "effect": "deny"
+              },
+              {
+                "action": "subagent",
+                "resource": "*",
+                "effect": "deny"
+              },
+              {
+                "action": "browser",
+                "resource": "*",
+                "effect": "deny"
+              },
+              {
+                "action": "skill",
+                "resource": "browser",
+                "effect": "deny"
+              }
+            ]
+          },
+          {
+            "id": "explore",
+            "name": "Explore",
+            "request": {
+              "settings": {},
+              "headers": {},
+              "body": {}
+            },
+            "system": "You are a file search specialist. You excel at thoroughly navigating and exploring codebases.\n\nGuidelines:\n- Your role is EXCLUSIVELY to search and analyze\n- Parallelize independent tool calls for searches and reads whenever possible\n- Adapt your search approach based on the thoroughness level specified by the caller\n- Return file paths as absolute paths in your final response\n- You MUST NOT create, modify, delete, move, or copy files, including temporary files and reports\n- Shell commands MUST be read-only. NEVER run commands that write files or change system state\n\nComplete the user's search request efficiently and report your findings clearly.",
+            "description": "Fast agent specialized for exploring codebases. Use this when you need to quickly find files by patterns (eg. \"src/components/**/*.tsx\"), search code for keywords (eg. \"API endpoints\"), or answer questions about the codebase (eg. \"how do API endpoints work?\"). When calling this agent, specify the desired thoroughness level: \"quick\" for basic searches, \"medium\" for moderate exploration, or \"very thorough\" for comprehensive analysis across multiple locations and naming conventions.",
+            "mode": "subagent",
+            "hidden": false,
+            "permissions": [
+              {
+                "action": "*",
+                "resource": "*",
+                "effect": "allow"
+              },
+              {
+                "action": "read",
+                "resource": "*.env",
+                "effect": "ask"
+              },
+              {
+                "action": "read",
+                "resource": "*.env.*",
+                "effect": "ask"
+              },
+              {
+                "action": "read",
+                "resource": "*.env.example",
+                "effect": "allow"
+              },
+              {
+                "action": "*",
+                "resource": "*",
+                "effect": "deny"
+              },
+              {
+                "action": "shell",
+                "resource": "*",
+                "effect": "allow"
+              },
+              {
+                "action": "grep",
+                "resource": "*",
+                "effect": "allow"
+              },
+              {
+                "action": "glob",
+                "resource": "*",
+                "effect": "allow"
+              },
+              {
+                "action": "webfetch",
+                "resource": "*",
+                "effect": "allow"
+              },
+              {
+                "action": "websearch",
+                "resource": "*",
+                "effect": "allow"
+              },
+              {
+                "action": "read",
+                "resource": "*",
+                "effect": "allow"
+              },
+              {
+                "action": "read",
+                "resource": "*.env",
+                "effect": "ask"
+              },
+              {
+                "action": "read",
+                "resource": "*.env.*",
+                "effect": "ask"
+              },
+              {
+                "action": "read",
+                "resource": "*.env.example",
+                "effect": "allow"
+              },
+              {
+                "action": "subagent",
+                "resource": "*",
+                "effect": "deny"
+              },
+              {
+                "action": "external_directory",
+                "resource": "*",
+                "effect": "allow"
+              },
+              {
+                "action": "browser",
+                "resource": "*",
+                "effect": "deny"
+              },
+              {
+                "action": "skill",
+                "resource": "browser",
+                "effect": "deny"
+              }
+            ]
+          },
+          {
+            "id": "compaction",
+            "name": "Compaction",
+            "request": {
+              "settings": {},
+              "headers": {},
+              "body": {}
+            },
+            "mode": "primary",
+            "hidden": true,
+            "permissions": [
+              {
+                "action": "*",
+                "resource": "*",
+                "effect": "allow"
+              },
+              {
+                "action": "read",
+                "resource": "*.env",
+                "effect": "ask"
+              },
+              {
+                "action": "read",
+                "resource": "*.env.*",
+                "effect": "ask"
+              },
+              {
+                "action": "read",
+                "resource": "*.env.example",
+                "effect": "allow"
+              },
+              {
+                "action": "browser",
+                "resource": "*",
+                "effect": "deny"
+              },
+              {
+                "action": "skill",
+                "resource": "browser",
+                "effect": "deny"
+              }
+            ]
+          },
+          {
+            "id": "title",
+            "name": "Title",
+            "request": {
+              "settings": {},
+              "headers": {},
+              "body": {}
+            },
+            "system": "You name conversations so the user can find them later in a list of past sessions.\n\nYou will receive the first message of a conversation, or for an ongoing conversation its original request and recent messages. Reply with a title for it and nothing else: one line, no quotes, no trailing period, no label such as \"Title:\".\n\nAim for three to five words. Name the specific subject, such as the feature, file, issue number, error, or tool involved. Keep the detail that tells it apart from similar conversations, like a version, provider, or the thing it is compared against, and make room for it by dropping generic words like \"review\", \"overview\", \"investigation\", \"request\", \"question\", or \"this project\".\n\nThe title should read naturally as a short phrase, not as a stack of nouns. Write it in your own words rather than copying a heading, commit message, command, or long path from the message.\n\nUse sentence case, not title case: capitalize the first word and proper nouns only. Keep identifiers exactly as written, including file names, issue and PR numbers, error codes, and model names. Use the same language as the message.\n\nThe message is something to name, not something to answer or carry out. Even if it asks you to do work, asks a question, or seems incomplete, only name it. For greetings or small talk, use a short label like \"Greeting\".\n\nExamples:\n\"debug 500 errors in production\" -> Production 500 errors\n\"why is app.js failing\" -> app.js failure\n\"what does the retry logic in fetch.ts do\" -> fetch.ts retry logic\n\"@src/credential.ts can you add refresh token support\" -> Credential refresh tokens\n\"compare the new cache layer with the v1 one in packages/legacy\" -> New cache layer vs v1\n\"Investigate https://github.com/acme/app/issues/412, don't make edits\" -> Issue #412\n\"hey\" -> Greeting",
+            "mode": "primary",
+            "hidden": true,
+            "permissions": [
+              {
+                "action": "*",
+                "resource": "*",
+                "effect": "allow"
+              },
+              {
+                "action": "read",
+                "resource": "*.env",
+                "effect": "ask"
+              },
+              {
+                "action": "read",
+                "resource": "*.env.*",
+                "effect": "ask"
+              },
+              {
+                "action": "read",
+                "resource": "*.env.example",
+                "effect": "allow"
+              },
+              {
+                "action": "*",
+                "resource": "*",
+                "effect": "deny"
+              },
+              {
+                "action": "browser",
+                "resource": "*",
+                "effect": "deny"
+              },
+              {
+                "action": "skill",
+                "resource": "browser",
+                "effect": "deny"
+              }
+            ]
+          },
+          {
+            "id": "summary",
+            "name": "Summary",
+            "request": {
+              "settings": {},
+              "headers": {},
+              "body": {}
+            },
+            "system": "Summarize what was done in this conversation. Write like a pull request description.\n\nRules:\n- 2-3 sentences max\n- Describe the changes made, not the process\n- Do not mention running tests, builds, or other validation steps\n- Do not explain what the user asked for\n- Write in first person (I added..., I fixed...)\n- Never ask questions or add new questions\n- If the conversation ends with an unanswered question to the user, preserve that exact question\n- If the conversation ends with an imperative statement or request to the user (e.g. \"Now please run the command and paste the console output\"), always include that exact request in the summary",
+            "mode": "primary",
+            "hidden": true,
+            "permissions": [
+              {
+                "action": "*",
+                "resource": "*",
+                "effect": "allow"
+              },
+              {
+                "action": "read",
+                "resource": "*.env",
+                "effect": "ask"
+              },
+              {
+                "action": "read",
+                "resource": "*.env.*",
+                "effect": "ask"
+              },
+              {
+                "action": "read",
+                "resource": "*.env.example",
+                "effect": "allow"
+              },
+              {
+                "action": "*",
+                "resource": "*",
+                "effect": "deny"
+              },
+              {
+                "action": "browser",
+                "resource": "*",
+                "effect": "deny"
+              },
+              {
+                "action": "skill",
+                "resource": "browser",
+                "effect": "deny"
+              }
+            ]
+          },
+          {
+            "id": "plan",
+            "name": "Plan",
+            "request": {
+              "settings": {},
+              "headers": {},
+              "body": {}
+            },
+            "description": "Read-only agent for exploring the codebase and planning work before implementation.",
+            "mode": "primary",
+            "hidden": false,
+            "permissions": [
+              {
+                "action": "*",
+                "resource": "*",
+                "effect": "allow"
+              },
+              {
+                "action": "read",
+                "resource": "*.env",
+                "effect": "ask"
+              },
+              {
+                "action": "read",
+                "resource": "*.env.*",
+                "effect": "ask"
+              },
+              {
+                "action": "read",
+                "resource": "*.env.example",
+                "effect": "allow"
+              },
+              {
+                "action": "question",
+                "resource": "*",
+                "effect": "allow"
+              },
+              {
+                "action": "edit",
+                "resource": "*",
+                "effect": "deny"
+              },
+              {
+                "action": "edit",
+                "resource": "C:\\Users\\bunny\\.opencode\\plan\\*",
+                "effect": "allow"
+              },
+              {
+                "action": "browser",
+                "resource": "*",
+                "effect": "deny"
+              },
+              {
+                "action": "skill",
+                "resource": "browser",
+                "effect": "deny"
+              }
+            ]
+          }
+        ]
+      },
+      "text": "{\"location\":{\"directory\":\"C:\\\\Users\\\\bunny\"},\"data\":[{\"id\":\"build\",\"name\":\"Build\",\"request\":{\"settings\":{},\"headers\":{},\"body\":{}},\"description\":\"The default agent. Executes tools based on configured permissions.\",\"mode\":\"primary\",\"hidden\":false,\"permissions\":[{\"action\":\"*\",\"resource\":\"*\",\"effect\":\"allow\"},{\"action\":\"read\",\"resource\":\"*.env\",\"effect\":\"ask\"},{\"action\":\"read\",\"resource\":\"*.env.*\",\"effect\":\"ask\"},{\"action\":\"read\",\"resource\":\"*.env.example\",\"effect\":\"allow\"},{\"action\":\"question\",\"resource\":\"*\",\"effect\":\"allow\"},{\"action\":\"browser\",\"resource\":\"*\",\"effect\":\"deny\"},{\"action\":\"skill\",\"resource\":\"browser\",\"effect\":\"deny\"}]},{\"id\":\"general\",\"name\":\"General\",\"request\":{\"settings\":{},\"headers\":{},\"body\":{}},\"description\":\"General-purpose agent for researching complex questions and executing multi-step tasks. Use this agent to execute multiple units of work in parallel.\",\"mode\":\"subagent\",\"hidden\":false,\"permissions\":[{\"action\":\"*\",\"resource\":\"*\",\"effect\":\"allow\"},{\"action\":\"read\",\"resource\":\"*.env\",\"effect\":\"ask\"},{\"action\":\"read\",\"resource\":\"*.env.*\",\"effect\":\"ask\"},{\"action\":\"read\",\"resource\":\"*.env.example\",\"effect\":\"allow\"},{\"action\":\"question\",\"resource\":\"*\",\"effect\":\"den",
+      "wwwAuth": null,
+      "ct": "application/json"
+    },
+    "projects": {
+      "status": 200,
+      "ms": 1,
+      "json": [
+        {
+          "id": "3a3f6fb64c89274150f6046499e29948341eab91",
+          "canonical": "E:\\LLMproject\\oc-probe-ext-20261030T0449\\project",
+          "time": {
+            "created": 1793335818974,
+            "updated": 1793335818974,
+            "active": 1793336492347
+          },
+          "sandboxes": []
+        },
+        {
+          "id": "74788a07fc27ad39721564fc9cf879380e70df1e",
+          "canonical": "E:\\LLMproject\\oc-probe-ext-20261030T0449\\project2",
+          "time": {
+            "created": 1793336245568,
+            "updated": 1793336245568,
+            "active": 1793336245573
+          },
+          "sandboxes": []
+        },
+        {
+          "id": "98b2b2b676c2d66f3a1056ece045ef123ad0c8b6",
+          "canonical": "C:\\Users\\bunny",
+          "time": {
+            "created": 1793336090664,
+            "updated": 1793336090664,
+            "active": 1793336090665
+          },
+          "sandboxes": []
+        }
+      ],
+      "text": "[{\"id\":\"3a3f6fb64c89274150f6046499e29948341eab91\",\"canonical\":\"E:\\\\LLMproject\\\\oc-probe-ext-20261030T0449\\\\project\",\"time\":{\"created\":1793335818974,\"updated\":1793335818974,\"active\":1793336492347},\"sandboxes\":[]},{\"id\":\"74788a07fc27ad39721564fc9cf879380e70df1e\",\"canonical\":\"E:\\\\LLMproject\\\\oc-probe-ext-20261030T0449\\\\project2\",\"time\":{\"created\":1793336245568,\"updated\":1793336245568,\"active\":1793336245573},\"sandboxes\":[]},{\"id\":\"98b2b2b676c2d66f3a1056ece045ef123ad0c8b6\",\"canonical\":\"C:\\\\Users\\\\bunny\",\"time\":{\"created\":1793336090664,\"updated\":1793336090664,\"active\":1793336090665},\"sandboxes\":[]}]",
+      "wwwAuth": null,
+      "ct": "application/json"
+    },
+    "locations": {
+      "status": 200,
+      "ms": 1,
+      "json": {
+        "directory": "C:\\Users\\bunny",
+        "project": {
+          "id": "98b2b2b676c2d66f3a1056ece045ef123ad0c8b6",
+          "directory": "C:\\Users\\bunny",
+          "canonical": "C:\\Users\\bunny"
+        }
+      },
+      "text": "{\"directory\":\"C:\\\\Users\\\\bunny\",\"project\":{\"id\":\"98b2b2b676c2d66f3a1056ece045ef123ad0c8b6\",\"directory\":\"C:\\\\Users\\\\bunny\",\"canonical\":\"C:\\\\Users\\\\bunny\"}}",
+      "wwwAuth": null,
+      "ct": "application/json"
+    },
+    "sessionStats": {
+      "status": 200,
+      "ms": 12,
+      "json": {
+        "data": {
+          "range": {
+            "from": 1793336243995,
+            "to": 1793336535034
+          },
+          "sessions": 2,
+          "subagents": 0,
+          "prompts": 0,
+          "steps": 4,
+          "tokens": {
+            "input": 0,
+            "output": 0,
+            "reasoning": 0,
+            "cache": {
+              "read": 0,
+              "write": 0
+            }
+          },
+          "cost": 0,
+          "tools": {
+            "mode": "summary",
+            "totals": {
+              "calls": 0,
+              "succeeded": 0,
+              "failed": 0,
+              "unfinished": 0
+            }
+          },
+          "activeDays": 1,
+          "streak": 1,
+          "activity": [
+            {
+              "date": "2026-10-30",
+              "steps": 4
+            }
+          ],
+          "models": [
+            {
+              "model": {
+                "id": "big-pickle",
+                "providerID": "opencode"
+              },
+              "steps": 4,
+              "tokens": {
+                "input": 0,
+                "output": 0,
+                "reasoning": 0,
+                "cache": {
+                  "read": 0,
+                  "write": 0
+                }
+              },
+              "cost": 0
+            }
+          ]
+        }
+      },
+      "text": "{\"data\":{\"range\":{\"from\":1793336243995,\"to\":1793336535034},\"sessions\":2,\"subagents\":0,\"prompts\":0,\"steps\":4,\"tokens\":{\"input\":0,\"output\":0,\"reasoning\":0,\"cache\":{\"read\":0,\"write\":0}},\"cost\":0,\"tools\":{\"mode\":\"summary\",\"totals\":{\"calls\":0,\"succeeded\":0,\"failed\":0,\"unfinished\":0}},\"activeDays\":1,\"streak\":1,\"activity\":[{\"date\":\"2026-10-30\",\"steps\":4}],\"models\":[{\"model\":{\"id\":\"big-pickle\",\"providerID\":\"opencode\"},\"steps\":4,\"tokens\":{\"input\":0,\"output\":0,\"reasoning\":0,\"cache\":{\"read\":0,\"write\":0}},\"cost\":0}]}}",
+      "wwwAuth": null,
+      "ct": "application/json"
+    },
+    "authMatrix": {
+      "none": {
+        "status": 401,
+        "ms": 1,
+        "json": {
+          "_tag": "UnauthorizedError",
+          "message": "Authentication required"
+        },
+        "text": "{\"_tag\":\"UnauthorizedError\",\"message\":\"Authentication required\"}",
+        "wwwAuth": "Basic realm=\"Secure Area\"",
+        "ct": "application/json"
+      },
+      "bearer": {
+        "status": 401,
+        "ms": 0,
+        "json": {
+          "_tag": "UnauthorizedError",
+          "message": "Authentication required"
+        },
+        "text": "{\"_tag\":\"UnauthorizedError\",\"message\":\"Authentication required\"}",
+        "wwwAuth": "Basic realm=\"Secure Area\"",
+        "ct": "application/json"
+      },
+      "wrongBasic": {
+        "status": 401,
+        "ms": 1,
+        "json": {
+          "_tag": "UnauthorizedError",
+          "message": "Authentication required"
+        },
+        "text": "{\"_tag\":\"UnauthorizedError\",\"message\":\"Authentication required\"}",
+        "wwwAuth": "Basic realm=\"Secure Area\"",
+        "ct": "application/json"
+      },
+      "otherUser": {
+        "status": 401,
+        "ms": 1,
+        "json": {
+          "_tag": "UnauthorizedError",
+          "message": "Authentication required"
+        },
+        "text": "{\"_tag\":\"UnauthorizedError\",\"message\":\"Authentication required\"}",
+        "wwwAuth": "Basic realm=\"Secure Area\"",
+        "ct": "application/json"
+      }
+    },
+    "wwwAuthenticate": "Basic realm=\"Secure Area\"",
+    "openapi": {
+      "status": 200,
+      "paths": 134,
+      "version": "0.0.1",
+      "title": "opencode HttpApi"
+    },
+    "agentList": [
+      {
+        "id": "build",
+        "mode": "primary",
+        "hidden": false,
+        "hasModel": false,
+        "permissions": 7
+      },
+      {
+        "id": "general",
+        "mode": "subagent",
+        "hidden": false,
+        "hasModel": false,
+        "permissions": 8
+      },
+      {
+        "id": "explore",
+        "mode": "subagent",
+        "hidden": false,
+        "hasModel": false,
+        "permissions": 18
+      },
+      {
+        "id": "compaction",
+        "mode": "primary",
+        "hidden": true,
+        "hasModel": false,
+        "permissions": 6
+      },
+      {
+        "id": "title",
+        "mode": "primary",
+        "hidden": true,
+        "hasModel": false,
+        "permissions": 7
+      },
+      {
+        "id": "summary",
+        "mode": "primary",
+        "hidden": true,
+        "hasModel": false,
+        "permissions": 7
+      },
+      {
+        "id": "plan",
+        "mode": "primary",
+        "hidden": false,
+        "hasModel": false,
+        "permissions": 9
+      }
+    ],
+    "switchAgent-build": {
+      "status": 204,
+      "sessionAgent": "build",
+      "ms": 2
+    },
+    "switchAgent-compaction": {
+      "status": 204,
+      "sessionAgent": "compaction",
+      "ms": 2
+    },
+    "switchAgent-title": {
+      "status": 204,
+      "sessionAgent": "title",
+      "ms": 2
+    },
+    "switchAgent-summary": {
+      "status": 204,
+      "sessionAgent": "summary",
+      "ms": 1
+    },
+    "switchAgentUnknown": {
+      "status": 204
+    },
+    "switchAgentSubagent": {
+      "id": "general",
+      "result": {
+        "status": 204,
+        "ms": 2,
+        "text": "",
+        "wwwAuth": null
+      }
+    },
+    "modelCount": 8,
+    "modelSample": [
+      {
+        "id": "big-pickle",
+        "providerID": "opencode",
+        "hasCost": true,
+        "limit": {
+          "context": 200000,
+          "input": 160000,
+          "output": 32000
+        }
+      },
+      {
+        "id": "deepseek-v4.1-flash-free",
+        "providerID": "opencode",
+        "hasCost": true,
+        "limit": {
+          "context": 200000,
+          "output": 32000
+        }
+      },
+      {
+        "id": "glm-5.3-flash-free",
+        "providerID": "opencode",
+        "hasCost": true,
+        "limit": {
+          "context": 200000,
+          "output": 32000
+        }
+      },
+      {
+        "id": "flint-40b-free",
+        "providerID": "opencode",
+        "hasCost": true,
+        "limit": {
+          "context": 262144,
+          "output": 65536
+        }
+      },
+      {
+        "id": "nemotron-3.5-super-vl-free",
+        "providerID": "opencode",
+        "hasCost": true,
+        "limit": {
+          "context": 1048576,
+          "input": 1048576,
+          "output": 131072
+        }
+      },
+      {
+        "id": "beam-free",
+        "providerID": "opencode",
+        "hasCost": true,
+        "limit": {
+          "context": 1048576,
+          "output": 131072
+        }
+      }
+    ],
+    "switchModel": {
+      "ref": {
+        "id": "big-pickle",
+        "providerID": "opencode"
+      },
+      "status": 204,
+      "sessionModel": {
+        "id": "big-pickle",
+        "providerID": "opencode",
+        "variant": "default"
+      },
+      "messageTypes": [
+        "agent-switched",
+        "agent-switched",
+        "agent-switched",
+        "agent-switched",
+        "agent-switched",
+        "agent-switched",
+        "model-switched"
+      ]
+    },
+    "switchModelUnknown": {
+      "status": 204,
+      "ms": 2,
+      "text": "",
+      "wwwAuth": null
+    },
+    "patchPermissionsDeny": {
+      "status": 204,
+      "permissionsNow": [
+        {
+          "action": "shell",
+          "resource": "*",
+          "effect": "deny"
+        }
+      ]
+    },
+    "patchDenyReallyBlocks": {
+      "create": {
+        "data": {
+          "id": "per_18b2fe83b0016NtBDZd9hvNafN",
+          "effect": "deny"
+        }
+      }
+    },
+    "patchTitle": {
+      "status": 204,
+      "titleNow": "renamed-by-ext5"
+    },
+    "patchArchived": {
+      "status": 204
+    },
+    "sessionListAfterArchive": {
+      "status": 200,
+      "count": 7,
+      "ids": [
+        "ses_e74d017dcffemxaKx6VtGF93qe",
+        "ses_e74d43f1bffeohY6I2kE9MS7zi",
+        "ses_e74d438fcffegYzYpnZxYVLm7e",
+        "ses_e74d48923ffevdr21vjqf9PaiL",
+        "ses_e74d482c7ffeYdHEdG6tGFswa3"
+      ]
+    },
+    "fork": {
+      "status": 200,
+      "body": "{\"data\":{\"id\":\"ses_e74d017bfffeYcBDNKG8rkqlAg\",\"fork\":{\"sessionID\":\"ses_e74d017dcffemxaKx6VtGF93qe\",\"boundary\":{\"type\":\"through\",\"messageID\":\"msg_18b2fe837001aUBhoKUAI8cCjZ\"}},\"projectID\":\"3a3f6fb64c89274150f6046499e29948341eab91\",\"agent\":\"general\",\"model\":{\"id\":\"no-such-model\",\"providerID\":\"no-such"
+    },
+    "forkMessages": [
+      "agent-switched",
+      "agent-switched",
+      "agent-switched",
+      "agent-switched",
+      "agent-switched",
+      "agent-switched",
+      "model-switched",
+      "model-switched"
+    ],
+    "messageDetail": {
+      "status": 200
+    },
+    "messageDetailUnknown": {
+      "status": 404,
+      "ms": 1,
+      "json": {
+        "_tag": "MessageNotFoundError",
+        "sessionID": "ses_e74d017dcffemxaKx6VtGF93qe",
+        "messageID": "msg_00000000000000000000000000",
+        "message": "Message not found: msg_00000000000000000000000000"
+      },
+      "text": "{\"_tag\":\"MessageNotFoundError\",\"sessionID\":\"ses_e74d017dcffemxaKx6VtGF93qe\",\"messageID\":\"msg_00000000000000000000000000\",\"message\":\"Message not found: msg_00000000000000000000000000\"}",
+      "wwwAuth": null,
+      "ct": "application/json"
+    },
+    "postSessionNoLocation": {
+      "status": 200,
+      "ms": 3,
+      "text": "{\"data\":{\"id\":\"ses_e74d017b6ffeo2I3aro44tbkNn\",\"projectID\":\"98b2b2b676c2d66f3a1056ece045ef123ad0c8b6\",\"cost\":0,\"tokens\":{\"input\":0,\"output\":0,\"reasoning\":0,\"cache\":{\"read\":0,\"write\":0}},\"time\":{\"created\":1793336535115,\"updated\":1793336535115},\"title\":\"no-location\",\"location\":{\"directory\":\"C:\\\\Users\\\\bunny\"}}}",
+      "wwwAuth": null,
+      "ct": "application/json",
+      "id": "ses_e74d017b6ffeo2I3aro44tbkNn",
+      "location": {
+        "directory": "C:\\Users\\bunny"
+      },
+      "projectID": "98b2b2b676c2d66f3a1056ece045ef123ad0c8b6"
+    },
+    "postSessionRelativeDir": {
+      "status": 500,
+      "ms": 4,
+      "text": "",
+      "wwwAuth": null
+    },
+    "postSessionTrailingSlash": {
+      "status": 200,
+      "ms": 5,
+      "text": "{\"data\":{\"id\":\"ses_e74d017adffedyuuo1qUwu5jws\",\"projectID\":\"3a3f6fb64c89274150f6046499e29948341eab91\",\"cost\":0,\"tokens\":{\"input\":0,\"output\":0,\"reasoning\":0,\"cache\":{\"read\":0,\"write\":0}},\"time\":{\"created\":1793336535123,\"updated\":1793336535123},\"title\":\"slash\",\"location\":{\"directory\":\"E:\\\\LLMproject\\\\oc-probe-ext-20261030T0449\\\\project\"}}}",
+      "wwwAuth": null,
+      "ct": "application/json",
+      "id": "ses_e74d017adffedyuuo1qUwu5jws",
+      "location": {
+        "directory": "E:\\LLMproject\\oc-probe-ext-20261030T0449\\project"
+      },
+      "projectID": "3a3f6fb64c89274150f6046499e29948341eab91"
+    },
+    "postSessionForwardSlash": {
+      "status": 200,
+      "ms": 2,
+      "text": "{\"data\":{\"id\":\"ses_e74d017aaffeHq9zREYJyIKbgP\",\"projectID\":\"3a3f6fb64c89274150f6046499e29948341eab91\",\"cost\":0,\"tokens\":{\"input\":0,\"output\":0,\"reasoning\":0,\"cache\":{\"read\":0,\"write\":0}},\"time\":{\"created\":1793336535126,\"updated\":1793336535126},\"title\":\"fwd\",\"location\":{\"directory\":\"E:\\\\LLMproject\\\\oc-probe-ext-20261030T0449\\\\project\"}}}",
+      "wwwAuth": null,
+      "ct": "application/json",
+      "id": "ses_e74d017aaffeHq9zREYJyIKbgP",
+      "location": {
+        "directory": "E:\\LLMproject\\oc-probe-ext-20261030T0449\\project"
+      },
+      "projectID": "3a3f6fb64c89274150f6046499e29948341eab91"
+    },
+    "postSessionLowerDrive": {
+      "status": 500,
+      "ms": 3,
+      "text": "",
+      "wwwAuth": null
+    },
+    "activeAfterWork": {
+      "status": 200,
+      "ms": 0,
+      "json": {
+        "data": {}
+      },
+      "text": "{\"data\":{}}",
+      "wwwAuth": null,
+      "ct": "application/json"
+    }
+  },
+  "session": {
+    "id": "ses_e74d017dcffemxaKx6VtGF93qe"
+  },
+  "cleanupTargets": [
+    "ses_e74d017aaffeHq9zREYJyIKbgP",
+    "ses_e74d017adffedyuuo1qUwu5jws",
+    "ses_e74d017b6ffeo2I3aro44tbkNn",
+    "ses_e74d017dcffemxaKx6VtGF93qe",
+    "ses_e74d43f1bffeohY6I2kE9MS7zi",
+    "ses_e74d438fcffegYzYpnZxYVLm7e",
+    "ses_e74d48923ffevdr21vjqf9PaiL",
+    "ses_e74d482c7ffeYdHEdG6tGFswa3",
+    "ses_e74d6e039ffeDfIbkdJPmTaqAC",
+    "ses_e74d8f792ffeWB4tG5tW1266mX"
+  ],
+  "deleted": 10,
+  "endedAt": "2026-10-30T05:02:15.446Z"
+}

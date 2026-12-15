@@ -1,0 +1,132 @@
+{
+  "sanitizedAt": "2026-10-30T01:32:44.564Z",
+  "sessA": "ses_e75919178ffe5NrL0eutd9cPYo",
+  "fileA": "E:\\LLMproject\\oc-probe-20261030T0126\\测试 项目\\proj-a\\probe-file.txt",
+  "marker": "WIN-FS-MARKER-1793323964564",
+  "steps": [
+    {
+      "step": "session.create.C",
+      "status": 200,
+      "id": "ses_e758fe756ffePPxP3oaSVsmg4f",
+      "body": "{\"data\":{\"id\":\"ses_e758fe756ffePPxP3oaSVsmg4f\",\"projectID\":\"892fab529810f2d046a240ce188e20e25c37fc3d\",\"cost\":0,\"tokens\":{\"input\":0,\"output\":0,\"reasoning\":0,\"cache\":{\"read\":0,\"write\":0}},\"time\":{\"created\":1793323964590,\"updated\":1793323964590},\"title\":\"WIN-PROBE-SESSION-C\",\"location\":{\"directory\":\"E:\\\\LLMproject\\\\oc-probe-20261030T0126\\\\测试 项目\\\\proj-a\"}}}"
+    },
+    {
+      "step": "session.patch.permissions",
+      "status": 204,
+      "body": ""
+    },
+    {
+      "step": "session.get.C",
+      "status": 200,
+      "body": "{\"data\":{\"id\":\"ses_e758fe756ffePPxP3oaSVsmg4f\",\"projectID\":\"892fab529810f2d046a240ce188e20e25c37fc3d\",\"cost\":0,\"tokens\":{\"input\":0,\"output\":0,\"reasoning\":0,\"cache\":{\"read\":0,\"write\":0}},\"time\":{\"created\":1793323964590,\"updated\":1793323964606},\"title\":\"WIN-PROBE-SESSION-C\",\"permissions\":[{\"action\":\"edit\",\"resource\":\"*\",\"effect\":\"ask\"},{\"action\":\"bash\",\"resource\":\"*\",\"effect\":\"ask\"}],\"location\":{\"directory\":\"E:\\\\LLMproject\\\\oc-probe-20261030T0126\\\\测试 项目\\\\proj-a\"}}}"
+    },
+    {
+      "step": "permission.create.ask",
+      "status": 200,
+      "body": "{\"data\":{\"id\":\"per_18a7018cb001gEeE0R0ibFbZrc\",\"effect\":\"ask\"}}"
+    },
+    {
+      "step": "permission.list.pending",
+      "status": 200,
+      "body": "{\"data\":[{\"id\":\"per_18a7018cb001gEeE0R0ibFbZrc\",\"sessionID\":\"ses_e758fe756ffePPxP3oaSVsmg4f\",\"action\":\"edit\",\"resources\":[\"E:\\\\LLMproject\\\\oc-probe-20261030T0126\\\\测试 项目\\\\proj-a\\\\probe-file.txt\"],\"source\":{\"type\":\"tool\",\"messageID\":\"msg_win_w5\",\"id\":\"tool_win_w5\"}}]}"
+    },
+    {
+      "step": "location.permission.list.pending",
+      "status": 200,
+      "body": "{\"location\":{\"directory\":\"E:\\\\LLMproject\\\\oc-probe-20261030T0126\\\\测试 项目\\\\proj-a\"},\"data\":[{\"id\":\"per_18a7018cb001gEeE0R0ibFbZrc\",\"sessionID\":\"ses_e758fe756ffePPxP3oaSVsmg4f\",\"action\":\"edit\",\"resources\":[\"E:\\\\LLMproject\\\\oc-probe-20261030T0126\\\\测试 项目\\\\proj-a\\\\probe-file.txt\"],\"source\":{\"type\":\"tool\",\"messageID\":\"msg_win_w5\",\"id\":\"tool_win_w5\"}}]}"
+    },
+    {
+      "step": "permission.reply.once",
+      "status": 204,
+      "body": ""
+    },
+    {
+      "step": "permission.get.after-once",
+      "status": 404,
+      "body": "{\"_tag\":\"PermissionNotFoundError\",\"requestID\":\"per_18a7018cb001gEeE0R0ibFbZrc\",\"message\":\"Permission request not found: per_18a7018cb001gEeE0R0ibFbZrc\"}"
+    },
+    {
+      "step": "permission.list.after-once",
+      "status": 200,
+      "body": "{\"data\":[]}"
+    },
+    {
+      "step": "permission.create.ask2",
+      "status": 200,
+      "body": "{\"data\":{\"id\":\"per_18a7018e0001GhphfvsR9mVDch\",\"effect\":\"ask\"}}"
+    },
+    {
+      "step": "permission.reply.reject",
+      "status": 204,
+      "body": ""
+    },
+    {
+      "step": "permission.list.after-reject",
+      "status": 200,
+      "body": "{\"data\":[]}"
+    },
+    {
+      "step": "fs.read",
+      "name": "relative",
+      "status": 200,
+      "contentType": "text/plain",
+      "body": "WIN-FS-MARKER-1793323964564\nsecond line\n"
+    },
+    {
+      "step": "fs.read",
+      "name": "absolute-backslash",
+      "status": 200,
+      "contentType": "text/plain",
+      "body": "WIN-FS-MARKER-1793323964564\nsecond line\n"
+    },
+    {
+      "step": "fs.read",
+      "name": "absolute-forward",
+      "status": 200,
+      "contentType": "text/plain",
+      "body": "WIN-FS-MARKER-1793323964564\nsecond line\n"
+    },
+    {
+      "step": "fs.read",
+      "name": "absolute-lowercase-drive",
+      "status": 200,
+      "contentType": "text/plain",
+      "body": "WIN-FS-MARKER-1793323964564\nsecond line\n"
+    },
+    {
+      "step": "fs.read",
+      "name": "file-uri",
+      "status": 404,
+      "contentType": "application/json",
+      "body": "{\"_tag\":\"FileNotFoundError\",\"path\":\"file:///E:/LLMproject/oc-probe-20261030T0126/测试%20项目/proj-a/probe-file.txt\",\"message\":\"File not found: file:///E:/LLMproject/oc-probe-20261030T0126/测试%20项目/proj-a/probe-file.txt\"}"
+    },
+    {
+      "step": "fs.read",
+      "name": "no-location-relative",
+      "status": 404,
+      "contentType": "application/json",
+      "body": "{\"_tag\":\"FileNotFoundError\",\"path\":\"probe-file.txt\",\"message\":\"File not found: probe-file.txt\"}"
+    },
+    {
+      "step": "session.shell",
+      "status": 204,
+      "body": ""
+    },
+    {
+      "step": "permission.list.after-shell",
+      "status": 200,
+      "body": "{\"data\":[]}"
+    },
+    {
+      "step": "session.message.list.C",
+      "status": 200,
+      "body": "{\"data\":[{\"id\":\"msg_18a701914002mWDYrbDlwOKfnD\",\"metadata\":{\"background\":true},\"time\":{\"created\":1793323964692,\"completed\":1793323964767},\"type\":\"shell\",\"shellID\":\"sh_18a701907001bTcnKGPtXgohlV\",\"command\":\"type probe-file.txt\",\"status\":\"exited\",\"exit\":1,\"output\":{\"output\":\"/usr/bin/bash: line 1: type: probe-file.txt: not found\\n\",\"cursor\":55,\"size\":55,\"truncated\":false}}],\"cursor\":{\"previous\":\"eyJpZCI6Im1zZ18xOGE3MDE5MTQwMDJtV0RZcmJEbHdPS2ZuRCIsIm9yZGVyIjoiZGVzYyIsImRpcmVjdGlvbiI6InByZXZpb3VzIn0\",\"next\":\"eyJpZCI6Im1zZ18xOGE3MDE5MTQwMDJtV0RZcmJEbHdPS2ZuRCIsIm9yZGVyIjoiZGVzYyIsImRpcmVjdGlvbiI6Im5leHQifQ\"}}"
+    },
+    {
+      "step": "model.list",
+      "status": 200,
+      "body": "{\"location\":{\"directory\":\"C:\\\\Users\\\\%USER%\"},\"data\":[{\"id\":\"big-pickle\",\"modelID\":\"big-pickle\",\"providerID\":\"opencode\",\"type\":\"chat\",\"family\":\"big-pickle\",\"name\":\"Big Pickle\",\"compatibility\":{\"reasoningField\":\"reasoning_content\"},\"package\":\"@opencode/ai/providers/openai-compatible\",\"settings\":{\"apiKey\":\"public\",\"baseURL\":\"https://opencode.ai/inference/openai/v1\",\"provider\":\"opencode\"},\"capabilities\":{\"tools\":true,\"input\":[\"text\"],\"output\":[\"text\"],\"temperature\":true},\"variants\":[],\"time\":{\"released\":1760659200000},\"cost\":[{\"input\":0,\"output\":0,\"cache\":{\"read\":0,\"write\":0}}],\"status\":\"active\",\"enabled\":true,\"limit\":{\"context\":200000,\"input\":160000,\"output\":32000}},{\"id\":\"deepseek-v4.1-flash-free\",\"modelID\":\"deepseek-v4.1-flash-free\",\"providerID\":\"opencode\",\"type\":\"chat\",\"family\":\"deepseek-flash\",\"name\":\"DeepSeek V4.1 Flash Free\",\"compatibility\":{\"reasoningField\":\"reasoning_content\"},\"package\":\"@opencode/ai/providers/openai-compatible\",\"settings\":{\"apiKey\":\"public\",\"baseURL\":\"https://opencode.ai/inference/openai/v1\",\"provider\":\"opencode\"},\"capabilities\":{\"tools\":true,\"input\":[\"text\",\"image\"],\"output\":[\"text\"],\"temperature\":true},\"variants\":[{\"id\":\"low\",\"settings\":{\"reasoningEffort\":\"low\"}},{\"id\":\"high\",\"settings\":{\"reasoningEffort\":\"high\"}},{\"id\":\"max\",\"settings\":{\"reasoningEffort\":\"max\"}}],\"time\":{\"released\":1788998400000},\"cost\":[{\"input\":0,\"output\":0,\"cache\":{\"read\":0,\"write\":0}}],\"status\":\"active\",\"enabled\":true,\"limit\":{\"context\":200000,\"output\":32000}},{\"id\":\"glm-5.3-flash-free\",\"modelID\":\"glm-5.3-flash-free\",\"providerID\":\"opencode\",\"type\":\"chat\",\"family\":\"glm-flash\",\"name\":\"GLM-5.3-Flash Free\",\"compatibility\":{\"reasoningField\":\"reasoning_content\"},\"package\":\"@opencode/ai/providers/openai-compatible\",\"settings\":{\"apiKey\":\"public\",\"baseURL\":\"https://opencode.ai/inference/openai/v1\",\"provider\":\"opencode\"},\"capabilities\":{\"tools\":true,\"input\":[\"text\",\"image\",\"video\"],\"output\":[\"text\"],\"temperature\":true},\"variants\":[{\"id\":\"low\",\"settings\":{\"reasoningEffort\":\"low\"}},{\"id\":\"high\",\"settings\":{\"reasoningEffort\":\"high\"}},{\"id\":\"max\",\"settings\":{\"reasoningEffort\":\"max\"}}],\"time\":{\"released\":1787702400000},\"cost\":[{\"input\":0,\"output\":0,\"cache\":{\"read\":0,\"write\":0}}],\"status\":\"active\",\"enabled\":true,\"limit\":{\"context\":200000,\"output\":32000}},{\"id\":\"flint-40b-free\",\"modelID\":\"flint-40b-free\",\"providerID\":\"opencode\",\"type\":\"chat\",\"family\":\"flint\",\"name\":\"Flint 40B Free\",\"compatibility\":{\"reasoningField\":\"reasoning_content\"},\"package\":\"@opencode/ai/providers/openai-compatible\",\"settings\":{\"apiKey\":\"public\",\"baseURL\":\"https://opencode.ai/inference/openai/v1\",\"provider\":\"opencode\"},\"capabilities\":{\"tools\":true,\"input\":[\"text\"],\"output\":[\"text\"],\"temperature\":true},\"variants\":[{\"id\":\"low\",\"settings\":{\"reasoningEffort\":\"low\"}},{\"id\":\"medium\",\"settings\":{\"reasoningEffort\":\"medium\"}},{\"id\":\"high\",\"settings\":{\"reasoningEffort\":\"high\"}},{\"id\":\"xhigh\",\"settings\":{\"reasoningEffort\":\"xhigh\"}},{\"id\":\"max\",\"settings\":{\"reasoningEffort\":\"max\"}}],\"time\":{\"released\":17925"
+    }
+  ],
+  "sessC": "ses_e758fe756ffePPxP3oaSVsmg4f"
+}

@@ -1,0 +1,224 @@
+{
+  "runId": "R5-GAPS-1793339062161",
+  "startedAt": "2026-10-30T05:44:22.161Z",
+  "sections": {
+    "pendingAfterSessionDelete": {
+      "globalBaselineAtDirA": 0,
+      "created": {
+        "data": {
+          "id": "per_18b5677b5001wcXIrhZD93y4ao",
+          "effect": "ask"
+        }
+      },
+      "sessionPendingCount": 1,
+      "globalWithPending": 1,
+      "deleteStatus": 204,
+      "globalAfterDelete": 1,
+      "sessionReadAfterDelete": 404,
+      "replyAfterDelete": {
+        "status": 404,
+        "body": {
+          "_tag": "SessionNotFoundError",
+          "sessionID": "ses_e74a98866ffeC5Wvq76I32tijP",
+          "message": "Session not found: ses_e74a98866ffeC5Wvq76I32tijP"
+        }
+      },
+      "verdict": "orphan-remains"
+    },
+    "savedScope": {
+      "createdA": {
+        "data": {
+          "id": "per_18b56796c001dRZi32CvSHKC4j",
+          "effect": "ask"
+        }
+      },
+      "createdB": {
+        "data": {
+          "id": "per_18b5679a8001m6F5LlifQ90V09",
+          "effect": "ask"
+        }
+      },
+      "noProject": {
+        "status": 200,
+        "rules": []
+      },
+      "projectA": {
+        "status": 200,
+        "rules": [
+          {
+            "id": "psv_18b567973001d8FEySm2mmplWG",
+            "projectID": "32180754",
+            "resource": "cat r5-saved-A.txt"
+          }
+        ]
+      },
+      "projectB": {
+        "status": 200,
+        "rules": [
+          {
+            "id": "psv_18b5679b5002Le2qZGPdYOrBA7",
+            "projectID": "17a31d90",
+            "resource": "cat r5-saved-B.txt"
+          }
+        ]
+      },
+      "unknownProject": {
+        "status": 200,
+        "ms": 73,
+        "json": {
+          "data": []
+        },
+        "text": "{\"data\":[]}"
+      }
+    },
+    "eventTypesFilter": {
+      "unfilteredObserved": [
+        "server.connected",
+        "integration.updated",
+        "provider.updated",
+        "model.updated",
+        "agent.updated",
+        "command.updated",
+        "skill.updated",
+        "websearch.updated",
+        "reference.updated",
+        "plugin.updated",
+        "integration.updated",
+        "provider.updated",
+        "model.updated",
+        "agent.updated",
+        "command.updated",
+        "skill.updated",
+        "websearch.updated",
+        "reference.updated",
+        "plugin.updated",
+        "form.created",
+        "permission.asked",
+        "session.inbox.enqueued",
+        "session.execution.started",
+        "session.instructions.updated",
+        "session.inbox.delivered",
+        "form.cancelled",
+        "permission.replied",
+        "session.step.started",
+        "session.step.failed",
+        "session.execution.failed"
+      ],
+      "filteredStatus": 200,
+      "filteredObserved": [
+        "server.connected",
+        "form.created"
+      ],
+      "filteredOnlyRequested": true,
+      "verdict": "types-filter-honoured-or-nothing-fired"
+    },
+    "eventLocationScope": {
+      "status": 200,
+      "observed": [
+        {
+          "type": "server.connected",
+          "sessionID": null,
+          "location": null
+        },
+        {
+          "type": "form.created",
+          "sessionID": null,
+          "location": "project"
+        },
+        {
+          "type": "form.created",
+          "sessionID": null,
+          "location": "projectB"
+        },
+        {
+          "type": "form.cancelled",
+          "sessionID": "ses_e74a9885af",
+          "location": "projectB"
+        }
+      ],
+      "eventsFromOtherLocation": 1,
+      "everyEventCarriesLocation": null,
+      "verdict": "location-scope-IGNORED (received events for the other directory)"
+    },
+    "concurrentFormReply": {
+      "statuses": [
+        204,
+        409,
+        409
+      ],
+      "errors": [
+        null,
+        "FormAlreadySettledError",
+        "FormAlreadySettledError"
+      ],
+      "ms": [
+        5,
+        8,
+        9
+      ],
+      "finalState": {
+        "status": "answered",
+        "answer": {
+          "q0": "CLIENT-1"
+        }
+      },
+      "exactlyOneAccepted": 1
+    },
+    "concurrentPermissionReply": {
+      "requestId": "per_18b569f800010OLQos1dCdxYcl",
+      "statuses": [
+        204,
+        404,
+        404
+      ],
+      "errors": [
+        null,
+        "PermissionNotFoundError:Permission request not found: per_18b569f800010OLQos1dCdxYcl",
+        "PermissionNotFoundError:Permission request not found: per_18b569f800010OLQos1dCdxYcl"
+      ],
+      "ms": [
+        3,
+        5,
+        6
+      ],
+      "pendingAfter": 0,
+      "savedRulesAfter": [
+        "cat r5-saved-A.txt"
+      ],
+      "note": "which decision won is only knowable from effects: pending cleared + whether an always rule appeared"
+    },
+    "cancelVsReplyRace": {
+      "reply": {
+        "status": 204
+      },
+      "cancel": {
+        "status": 409,
+        "error": "FormAlreadySettledError"
+      },
+      "finalState": {
+        "status": "answered",
+        "answer": {
+          "q0": "REPLY-WINS?"
+        }
+      }
+    }
+  },
+  "leftForRestart": {
+    "projectID": "321807542b3349adbb0ffb9db2b6f9a7bcc25740",
+    "resource": "cat r5-saved-A.txt",
+    "keptFromProject": "A",
+    "removedFromProject": "B"
+  },
+  "sessions": {
+    "A": "ses_e74a98866ffeC5Wvq76I32tijP",
+    "Aproject": "321807542b3349adbb0ffb9db2b6f9a7bcc25740",
+    "B": "ses_e74a9885affepfWWspwOmVEy5G",
+    "Bproject": "17a31d90e8ce1d86839690e723a0867205bf2a9e",
+    "work": "ses_e74a9869cffeCkGsGOOC3S8teO"
+  },
+  "sessionsDeletedAtThisStage": [
+    "ses_e74a9869cffeCkGsGOOC3S8teO",
+    "ses_e74a9885affepfWWspwOmVEy5G"
+  ],
+  "endedAt": "2026-10-30T05:44:32.418Z"
+}

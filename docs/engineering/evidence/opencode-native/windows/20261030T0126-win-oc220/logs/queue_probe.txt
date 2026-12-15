@@ -1,0 +1,13 @@
+{
+  "sess": "ses_e758d83f3ffe6VuADtmUujL7wP",
+  "queuedID": "msg_18a727c380010JhR5bYDsejwvo"
+}
+session.create status=200 ms= {"data":{"id":"ses_e758d83f3ffe6VuADtmUujL7wP","projectID":"892fab529810f2d046a240ce188e20e25c37fc3d","model":{"id":"big-pickle","providerID":"opencode","variant":"default"},"cost":0,"tokens":{"input":0,"output":0,"reasoning":0,"cache":{"read":0,"write":0}},"time":{"created":1793324121104,"updated":
+prompt.steer status=200 ms=7 {"data":{"id":"msg_18a727c18001GxnwmQlqSQ6gpm","sessionID":"ses_e758d83f3ffe6VuADtmUujL7wP","time":{"created":1793324121114},"type":"user","payload":{"text":"WIN-PROBE-QUEUE-1793324121091-BLOCKER: Reply with BLOCKER only."},"delivery":"steer"}}
+prompt.queue status=200 ms=31 {"data":{"id":"msg_18a727c380010JhR5bYDsejwvo","sessionID":"ses_e758d83f3ffe6VuADtmUujL7wP","time":{"created":1793324121145},"type":"user","payload":{"text":"WIN-PROBE-QUEUE-1793324121091-QUEUED-CANCEL-ME"},"delivery":"queue"}}
+inbox.before-cancel status=200 ms= {"data":[{"id":"msg_18a727c380010JhR5bYDsejwvo","sessionID":"ses_e758d83f3ffe6VuADtmUujL7wP","time":{"created":1793324121145},"type":"user","payload":{"text":"WIN-PROBE-QUEUE-1793324121091-QUEUED-CANCEL-ME"},"delivery":"queue"}]}
+inbox.cancel status=204 ms= 
+inbox.after-cancel status=200 ms= {"data":[]}
+message.list.after-cancel status=200 ms= {"data":[{"id":"msg_18a727c18001GxnwmQlqSQ6gpm","time":{"created":1793324121126},"text":"WIN-PROBE-QUEUE-1793324121091-BLOCKER: Reply with BLOCKER only.","type":"user"}],"cursor":{"previous":"eyJpZCI6Im1zZ18xOGE3MjdjMTgwMDFHeG53bVFscVNRNmdwbSIsIm9yZGVyIjoiZGVzYyIsImRpcmVjdGlvbiI6InByZXZpb3VzIn0","ne
+session.get.after-cancel status=200 ms= {"data":{"id":"ses_e758d83f3ffe6VuADtmUujL7wP","projectID":"892fab529810f2d046a240ce188e20e25c37fc3d","model":{"id":"big-pickle","providerID":"opencode","variant":"default"},"cost":0,"tokens":{"input":0,"output":0,"reasoning":0,"cache":{"read":0,"write":0}},"time":{"created":1793324121104,"updated":
+inbox.cancel.repeat status=204 ms= 

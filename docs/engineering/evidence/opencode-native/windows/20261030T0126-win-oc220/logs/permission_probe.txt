@@ -1,0 +1,13 @@
+permission.evaluate read-a status=200 effect=allow {"data":{"id":"per_18a6f6672001aaxHPT73OqpoHb","effect":"allow"}}
+permission.evaluate edit-a status=200 effect=allow {"data":{"id":"per_18a6f667a001Fgjj7Xdzl41lT8","effect":"allow"}}
+permission.evaluate write-a status=200 effect=allow {"data":{"id":"per_18a6f667d0015Q5pYvDNUVeXM6","effect":"allow"}}
+permission.evaluate bash-a status=200 effect=allow {"data":{"id":"per_18a6f6681001byvlRfTUf3DuEW","effect":"allow"}}
+permission.evaluate external-dir-a status=200 effect=allow {"data":{"id":"per_18a6f6685001ybR3lLXeKIadnU","effect":"allow"}}
+permission.evaluate edit-b status=200 effect=allow {"data":{"id":"per_18a6f6689001JTbC0VRiHJjd18","effect":"allow"}}
+permission.list.after-evaluate A status=200 effect= {"data":[]}
+permission.list.after-evaluate B status=200 effect= {"data":[]}
+location.permission.list.after-evaluate A status=200 effect= {"location":{"directory":"E:\\LLMproject\\oc-probe-20261030T0126\\测试 项目\\proj-a"},"data":[]}
+location.permission.list.after-evaluate B status=200 effect= {"location":{"directory":"E:\\LLMproject\\oc-probe-20261030T0126\\测试 项目\\proj-b"},"data":[]}
+global.permission.list.after-evaluate  status=200 effect= {"location":{"directory":"C:\\Users\\%USER%"},"data":[]}
+permission.list.final A status=200 effect= {"data":[]}
+permission.list.final B status=200 effect= {"data":[]}

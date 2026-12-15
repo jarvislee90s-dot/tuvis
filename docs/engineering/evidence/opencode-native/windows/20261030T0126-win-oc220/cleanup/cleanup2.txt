@@ -1,0 +1,19 @@
+ROUND2 CLEANUP
+{
+  "completedAt": "2026-10-30T03:20:14.140Z",
+  "roots": [
+    {
+      "path": "E:/LLMproject/oc-probe-20261030T1045",
+      "existed": true,
+      "removed": true
+    },
+    {
+      "path": "E:/LLMproject/oc-probe-20261030T1045-sa",
+      "existed": true,
+      "removed": true
+    }
+  ],
+  "services": "none",
+  "listeners": "none",
+  "note": "User service 31812 (28894) also exited during the cleanup window; cleanup only targeted test cmd 44168/33228 trees, not 31812. Cause not proven; user should reopen OpenCode."
+}

@@ -1,0 +1,38 @@
+{
+  "ranAt": "2026-10-30T06:03:52.997Z",
+  "roots": [
+    {
+      "root": "E:/LLMproject/oc-probe-r5-20261030T0543",
+      "existed": true,
+      "hadRegistration": {
+        "url": "http://127.0.0.1:28935",
+        "pid": 27924,
+        "version": "2.2.2",
+        "passwordLength": 43
+      },
+      "errors": [],
+      "removed": true
+    },
+    {
+      "root": "E:/LLMproject/oc-probe-r5-real-20261030",
+      "existed": true,
+      "errors": [
+        {
+          "dir": "E:/LLMproject/oc-probe-r5-real-20261030",
+          "code": "EBUSY"
+        }
+      ],
+      "removed": false,
+      "remaining": []
+    }
+  ],
+  "userState": {
+    "url": "http://127.0.0.1:28894",
+    "pid": 41996,
+    "version": "2.2.2",
+    "passwordLength": 43,
+    "mtime": "2026-10-30T03:32:50.706Z"
+  },
+  "userPort": "LocalPort : 28894 OwningProcess : 41996",
+  "userProcesses": "Id : 15476 StartTime : 2026/10/30 11:32:45 Id : 41996 StartTime : 2026/10/30 11:32:50"
+}

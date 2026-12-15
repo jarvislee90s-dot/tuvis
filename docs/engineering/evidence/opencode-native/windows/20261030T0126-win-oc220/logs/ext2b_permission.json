@@ -1,0 +1,194 @@
+{
+  "runId": "EXT2B-1793336238047",
+  "startedAt": "2026-10-30T04:57:18.047Z",
+  "steps": [
+    {
+      "name": "reject-flow",
+      "create": {
+        "data": {
+          "id": "per_18b2b5fed001ZNBmztAkB0FnF8",
+          "effect": "ask"
+        }
+      },
+      "pendingCount": 1
+    },
+    {
+      "name": "after-reject",
+      "reply": 204,
+      "savedList": {
+        "data": []
+      },
+      "nextCreate": {
+        "data": {
+          "id": "per_18b2b5ff5001xPlVnrUcZlLni9",
+          "effect": "ask"
+        }
+      }
+    },
+    {
+      "name": "after-once",
+      "reply": 204,
+      "savedList": {
+        "data": []
+      },
+      "nextCreate": {
+        "data": {
+          "id": "per_18b2b5ffd001AbA3QFdinjcv8P",
+          "effect": "ask"
+        }
+      }
+    },
+    {
+      "name": "save-vs-resources-pending",
+      "pending": [
+        {
+          "id": "per_18b2b6004001WCxbFMpZTLl8Et",
+          "sessionID": "ses_e74d4a01affeWe8HL7UIISZezC",
+          "action": "shell",
+          "resources": [
+            "cat EXACT-A.txt"
+          ],
+          "save": [
+            "cat GLOB-B *"
+          ]
+        }
+      ]
+    },
+    {
+      "name": "always-saves-which",
+      "savedList": {
+        "data": [
+          {
+            "id": "psv_18b2b60070021FTMMZA6TId86a",
+            "projectID": "3a3f6fb64c89274150f6046499e29948341eab91",
+            "action": "shell",
+            "resource": "cat GLOB-B *",
+            "time": {
+              "created": 1793336238087,
+              "updated": 1793336238087
+            }
+          }
+        ]
+      }
+    },
+    {
+      "name": "coverage-after-always",
+      "sameExactResource": {
+        "data": {
+          "id": "per_18b2b600b001zDbxPqQM2dPlZE",
+          "effect": "ask"
+        }
+      },
+      "globPrefixed": {
+        "data": {
+          "id": "per_18b2b600c001AdS51DA36N5rPp",
+          "effect": "allow"
+        }
+      },
+      "unrelated": {
+        "data": {
+          "id": "per_18b2b600e001iD7i9JAm7tzr2A",
+          "effect": "ask"
+        }
+      }
+    },
+    {
+      "name": "cleanup-delete",
+      "status": 204
+    },
+    {
+      "name": "invalid-decision",
+      "status": 400,
+      "body": {
+        "_tag": "InvalidRequestError",
+        "message": "Expected Permission.Reply\n  at [\"decision\"]",
+        "kind": "Payload"
+      }
+    },
+    {
+      "name": "missing-decision",
+      "status": 400,
+      "body": {
+        "_tag": "InvalidRequestError",
+        "message": "Missing key\n  at [\"decision\"]",
+        "kind": "Payload"
+      }
+    },
+    {
+      "name": "extra-field-decision",
+      "status": 204
+    },
+    {
+      "name": "unknown-request-id",
+      "status": 404,
+      "body": {
+        "_tag": "PermissionNotFoundError",
+        "requestID": "per_000000000000zzzzzzzzzzzz",
+        "message": "Permission request not found: per_000000000000zzzzzzzzzzzz"
+      }
+    },
+    {
+      "name": "session2-pending-count",
+      "count": 0
+    },
+    {
+      "name": "delete-session-with-pending",
+      "pendingBefore": 1,
+      "deleteStatus": 204,
+      "readAfterStatus": 404,
+      "globalAfterCount": 2
+    },
+    {
+      "name": "saved-no-project",
+      "status": 200,
+      "body": "{\"data\":[]}"
+    }
+  ],
+  "session": {
+    "id": "ses_e74d4a01affeWe8HL7UIISZezC",
+    "projectID": "3a3f6fb64c89274150f6046499e29948341eab91"
+  },
+  "leftoverPending": 2,
+  "rulesetVariants": {
+    "allow": {
+      "data": {
+        "id": "per_18b2b6035001G12yEQ0UGrROGZ",
+        "effect": "allow"
+      }
+    },
+    "deny": {
+      "data": {
+        "id": "per_18b2b603a0016FEdH5kkeO5buH",
+        "effect": "deny"
+      }
+    },
+    "specificAllow": {
+      "data": {
+        "id": "per_18b2b603e0011BiKkGZaAeD3Pc",
+        "effect": "allow"
+      }
+    },
+    "specificDefault": {
+      "data": {
+        "id": "per_18b2b60400012U1CBKiKBk49ZU",
+        "effect": "ask"
+      }
+    },
+    "otherActionEdit": {
+      "data": {
+        "id": "per_18b2b6049001AC8J0qkXOjGYPS",
+        "effect": "allow"
+      }
+    },
+    "unknownAction": {
+      "data": {
+        "id": "per_18b2b604b001dGgVL5Mh49J0t5",
+        "effect": "allow"
+      }
+    }
+  },
+  "finalSaved": {
+    "data": []
+  },
+  "endedAt": "2026-10-30T04:57:18.185Z"
+}

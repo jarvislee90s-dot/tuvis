@@ -1,0 +1,167 @@
+DSH_HOME=E:\LLMproject\dsh-followup-20261030\影子 Home 空格
+PLUGIN=E:\LLMproject\dsh-followup-20261030\测试 插件\dsh-tuvis-probe-bundle
+SNAPSHOT cli_00_before
+===== ADD bundle plugin =====
+CMD: "D:\Program Files\Deepseek-Harness\resources\runtime\cli\bin\dsh.cmd" plugin --profile tuvisprobe add --offline E:\LLMproject\dsh-followup-20261030\测试 插件\dsh-tuvis-probe-bundle
+dsh.cmd : dsh: initialized profile tuvisprobe at E:\LLMproject\dsh-followup-20261030\影子 Home 空格\profiles\tuvisprobe
+所在位置 C:\Temp\dsh-win-followup-20261030\probes\cli_plugin_test.ps1:23 字符: 12
++     $out = & $cli @CliArgs 2>&1 | Out-String
++            ~~~~~~~~~~~~~~~~~~~~
+    + CategoryInfo          : NotSpecified: (dsh: initialize...iles\tuvisprobe:String) [], RemoteException
+    + FullyQualifiedErrorId : NativeCommandError
+ 
+[WARN] The store at %USERPROFILE%\AppData\Local\pnpm\store\v11 is not used because packages cannot be hard linked from it into this project. Using the store at E:\.pnpm-store\v11 instead. Set storeDir to choose the store.
+Already up to date
+
+dependencies:
++ dsh-tuvis-probe-bundle 0.0.1 <- ..\..\..\测试 插件\dsh-tuvis-probe-bundle
+
+Done in 984ms using pnpm v11.28.5
+
+EXIT: 0
+
+0
+SNAPSHOT cli_01_after_add
+===== LIST after add =====
+CMD: "D:\Program Files\Deepseek-Harness\resources\runtime\cli\bin\dsh.cmd" plugin --profile tuvisprobe list
+Legend: production dependency, optional only, dev only
+
+dsh-profile-tuvisprobe E:\LLMproject\dsh-followup-20261030\影子 Home 空格\profiles\tuvisprobe (PRIVATE)
+│
+│   dependencies:
+└── dsh-tuvis-probe-bundle@link:../../../测试 插件/dsh-tuvis-probe-bundle
+
+1 package
+
+EXIT: 0
+
+0
+===== DUMP-CONFIG after add (filtered) =====
+  disabled: !!js '!ctx.get(''profileContext'')'
+
+  disabled: !!js '!ctx.get(''profileContext'')'
+
+  disabled: !!js '!ctx.get(''profileContext'')'
+
+  disabled: !!js '!ctx.get(''profileContext'')'
+
+      ctx.get('profileContext')?.name === 'desktop' && ['darwin',
+
+# == dsh-tuvis-probe-bundle
+
+- id: tuvis-probe-bundle
+
+  name: dsh-tuvis-probe-bundle
+
+DUMP_EXIT: 0
+
+===== REMOVE bundle plugin =====
+CMD: "D:\Program Files\Deepseek-Harness\resources\runtime\cli\bin\dsh.cmd" plugin --profile tuvisprobe remove dsh-tuvis-probe-bundle
+[WARN] The store at %USERPROFILE%\AppData\Local\pnpm\store\v11 is not used because packages cannot be hard linked from it into this project. Using the store at E:\.pnpm-store\v11 instead. Set storeDir to choose the store.
+✓ Lockfile passes supply-chain policies (verified 3s ago)
+Already up to date
+
+dependencies:
+- dsh-tuvis-probe-bundle link:E:/LLMproject/dsh-followup-20261030/测试 插件/dsh-tuvis-probe-bundle
+
+Done in 574ms using pnpm v11.28.5
+
+EXIT: 0
+
+0
+SNAPSHOT cli_02_after_remove
+===== DUMP-CONFIG after remove (filtered) =====
+  disabled: !!js '!ctx.get(''profileContext'')'
+
+  disabled: !!js '!ctx.get(''profileContext'')'
+
+  disabled: !!js '!ctx.get(''profileContext'')'
+
+  disabled: !!js '!ctx.get(''profileContext'')'
+
+      ctx.get('profileContext')?.name === 'desktop' && ['darwin',
+
+DUMP_EXIT: 0
+
+===== INIT new profile via list =====
+CMD: "D:\Program Files\Deepseek-Harness\resources\runtime\cli\bin\dsh.cmd" plugin --profile freshprobe list
+dsh.cmd : dsh: initialized profile freshprobe at E:\LLMproject\dsh-followup-20261030\影子 Home 空格\profiles\freshprobe
+所在位置 C:\Temp\dsh-win-followup-20261030\probes\cli_plugin_test.ps1:23 字符: 12
++     $out = & $cli @CliArgs 2>&1 | Out-String
++            ~~~~~~~~~~~~~~~~~~~~
+    + CategoryInfo          : NotSpecified: (dsh: initialize...iles\freshprobe:String) [], RemoteException
+    + FullyQualifiedErrorId : NativeCommandError
+ 
+
+EXIT: 0
+
+0
+SNAPSHOT cli_03_fresh_profile
+===== INVALID profile name =====
+CMD: "D:\Program Files\Deepseek-Harness\resources\runtime\cli\bin\dsh.cmd" plugin --profile ../evil list
+dsh.cmd : file:///D:/Program%20Files/Deepseek-Harness/resources/app.asar/dsh/node_modules/@deepseek-ai/dsh-app-boot/lib
+/index.js:547
+所在位置 C:\Temp\dsh-win-followup-20261030\probes\cli_plugin_test.ps1:23 字符: 12
++     $out = & $cli @CliArgs 2>&1 | Out-String
++            ~~~~~~~~~~~~~~~~~~~~
+    + CategoryInfo          : NotSpecified: (file:///D:/Prog...ib/index.js:547:String) [], RemoteException
+    + FullyQualifiedErrorId : NativeCommandError
+ 
+	if (name === "" || name.includes("/") || name.includes("\\") || name === "." || name === ".." || name === "node_module
+s") throw new Error(`dsh: invalid profile name ${JSON.stringify(name)}`);
+	                                                                                                                      
+          ^
+
+Error: dsh: invalid profile name "../evil"
+    at resolveProfileDir (file:///D:/Program%20Files/Deepseek-Harness/resources/app.asar/dsh/node_modules/@deepseek-ai/
+dsh-app-boot/lib/index.js:547:130)
+    at runPlugin (file:///D:/Program%20Files/Deepseek-Harness/resources/app.asar/dsh/node_modules/@deepseek-ai/dsh/lib/
+plugin-BiveYA7h.js:72:14)
+    at async runCli (file:///D:/Program%20Files/Deepseek-Harness/resources/app.asar/dsh/node_modules/@deepseek-ai/dsh/l
+ib/bin.js:236:17)
+    at async runDesktopCli (file:///D:/Program%20Files/Deepseek-Harness/resources/app.asar/dsh/node_modules/@deepseek-a
+i/dsh-desktop-host/lib/cli.js:96:2)
+    at async file:///D:/Program%20Files/Deepseek-Harness/resources/app.asar/dsh/node_modules/@deepseek-ai/dsh-desktop-h
+ost/lib/cli.js:115:2
+
+Node.js v24.21.0
+
+EXIT: 1
+
+1
+===== DESKTOP profile without initialization =====
+CMD: "D:\Program Files\Deepseek-Harness\resources\runtime\cli\bin\dsh.cmd" plugin --profile desktop list
+dsh.cmd : dsh: Error: Open DeepSeek Harness Desktop once to initialize its profile, then fully quit it before running d
+sh plugin --profile desktop.
+所在位置 C:\Temp\dsh-win-followup-20261030\probes\cli_plugin_test.ps1:23 字符: 12
++     $out = & $cli @CliArgs 2>&1 | Out-String
++            ~~~~~~~~~~~~~~~~~~~~
+    + CategoryInfo          : NotSpecified: (dsh: Error: Ope...rofile desktop.:String) [], RemoteException
+    + FullyQualifiedErrorId : NativeCommandError
+ 
+
+EXIT: 1
+
+1
+===== Desktop boot without initialized profile =====
+CMD: "D:\Program Files\Deepseek-Harness\resources\runtime\cli\bin\dsh.cmd" --profile desktop --dump-config
+dsh.cmd : error: profile "desktop" is managed exclusively by the Electron application
+所在位置 C:\Temp\dsh-win-followup-20261030\probes\cli_plugin_test.ps1:23 字符: 12
++     $out = & $cli @CliArgs 2>&1 | Out-String
++            ~~~~~~~~~~~~~~~~~~~~
+    + CategoryInfo          : NotSpecified: (error: profile ...ron application:String) [], RemoteException
+    + FullyQualifiedErrorId : NativeCommandError
+ 
+
+EXIT: 1
+
+1
+SNAPSHOT cli_04_after_desktop_attempts
+===== SHADOW TREE (top) =====
+
+Mode   LastWriteTime      Name    
+----   -------------      ----    
+d----- 2026/10/30 8:50:44 profiles
+
+
+

@@ -1,0 +1,1 @@
+sections=seed,cursorRawShape,cursorDecoded,cursorWalk,handmadeCursor,bogusCursor,cursorPlusOrder,concurrentPaging,sse,typesFilter,attachmentValidPng,attachmentDataPng,promptEmptyText,promptWhitespaceOnly,promptNoDeliveryField,duplicateIdAfterConsume,locationVariants,directoryFilter,authOtherUser,openapiNoAuth,infoNoAuth

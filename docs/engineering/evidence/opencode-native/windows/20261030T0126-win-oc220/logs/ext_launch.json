@@ -1,0 +1,11 @@
+{
+    "startedUtc":  "2026-10-31T03:56:56.2038914Z",
+    "cmdPid":  20648,
+    "proj":  "E:\\LLMproject\\oc-probe-r6-20261031T0356\\project",
+    "root":  "E:\\LLMproject\\oc-probe-r6-20261031T0356",
+    "port":  "28936",
+    "debugPaths":  "home       C:\\Users\\bunny\r\ndata       E:\\LLMproject\\oc-probe-r6-20261031T0356\\xdg-data\\opencode\r\ncache      E:\\LLMproject\\oc-probe-r6-20261031T0356\\xdg-cache\\opencode\r\nconfig     E:\\LLMproject\\oc-probe-r6-20261031T0356\\xdg-config\\opencode\r\nstate      E:\\LLMproject\\oc-probe-r6-20261031T0356\\xdg-state\\opencode\r\ntmp        E:\\LLMproject\\oc-probe-r6-20261031T0356\\tmp\\opencode\r\nbin        E:\\LLMproject\\oc-probe-r6-20261031T0356\\xdg-cache\\opencode\\bin\r\nlog        E:\\LLMproject\\oc-probe-r6-20261031T0356\\xdg-data\\opencode\\log\r\nrepos      E:\\LLMproject\\oc-probe-r6-20261031T0356\\xdg-data\\opencode\\repos\r\ndb         E:\\LLMproject\\oc-probe-r6-20261031T0356\\xdg-data\\opencode\\opencode.db",
+    "setPort":  "",
+    "disableAutoupdate":  "1",
+    "xdgConfig":  "E:\\LLMproject\\oc-probe-r6-20261031T0356\\xdg-config"
+}

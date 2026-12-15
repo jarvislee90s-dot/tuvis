@@ -1,0 +1,26 @@
+{    "ranAt":  "2026-10-30T05:24:07.7866826Z",
+    "requested":  [
+                      23244
+                  ],
+    "log":  [
+                "killed 23244 (serve --service owning port 28933) -\u003e 成功: 已终止 PID 为 23244 的进程。"
+            ],
+    "listenersNow":  {
+                         "port":  28894,
+                         "pid":  41996
+                     },
+    "userPortListening":  true,
+    "testPortListening":  false,
+    "processesNow":  [
+                         {
+                             "pid":  15476,
+                             "ppid":  19904,
+                             "cmd":  "\"C:\\Users\\bunny\\AppData\\Roaming\\npm\\node_modules\\@opencode\\cli\\bin\\opencode.exe\""
+                         },
+                         {
+                             "pid":  41996,
+                             "ppid":  15476,
+                             "cmd":  "C:\\Users\\bunny\\AppData\\Roaming\\npm\\node_modules\\@opencode\\cli\\bin\\opencode.exe serve --service"
+                         }
+                     ]
+}

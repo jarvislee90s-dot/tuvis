@@ -1,0 +1,11 @@
+{
+  "name": "dsh-profile-tuvisprobe",
+  "private": true,
+  "dsh": {
+    "profile": {
+      "bundles": [
+        "@deepseek-ai/dsh-base"
+      ]
+    }
+  }
+}

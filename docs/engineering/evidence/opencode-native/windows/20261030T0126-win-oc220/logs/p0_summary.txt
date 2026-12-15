@@ -1,0 +1,67 @@
+SESS ses_e7556eb83ffeOni8RldbEGOLjW
+FORM required-missing.reply 400 "{\"_tag\":\"FormInvalidAnswerError\",\"id\":\"frm_18aa91490001EhBk1wRShbRjR3\",\"message\":\"Missing required form field: q0\"}"
+FORM required-missing.state 200 {"status":"pending"}
+FORM required-missing.validState 200 {"status":"answered","answer":{"q0":"x"}}
+FORM optional-missing.reply 204 ""
+FORM optional-missing.state 200 {"status":"answered","answer":{}}
+FORM required-plus-optional.reply 204 ""
+FORM required-plus-optional.state 200 {"status":"answered","answer":{"q0":"x"}}
+FORM hidden-required-missing.reply 400 "{\"_tag\":\"FormInvalidAnswerError\",\"id\":\"frm_18aa914c8001PP8qxahbjoNfyu\",\"message\":\"Missing required form field: q2\"}"
+FORM hidden-required-missing.state 200 {"status":"pending"}
+FORM hidden-required-missing.validState 200 {"status":"answered","answer":{"q2":"x"}}
+FORM when-inactive-omit.reply 204 ""
+FORM when-inactive-omit.state 200 {"status":"answered","answer":{"q0":"no"}}
+FORM when-active-missing.reply 400 "{\"_tag\":\"FormInvalidAnswerError\",\"id\":\"frm_18aa914e4001tqhrQNFNrOVKiR\",\"message\":\"Missing required form field: q1\"}"
+FORM when-active-missing.state 200 {"status":"pending"}
+FORM when-active-missing.validState 200 {"status":"answered","answer":{"q0":"yes","q1":"x"}}
+FORM when-inactive-submit.reply 400 "{\"_tag\":\"FormInvalidAnswerError\",\"id\":\"frm_18aa914f2001KI7aDWLxsMjY5p\",\"message\":\"Form field is not active: q1\"}"
+FORM when-inactive-submit.state 200 {"status":"pending"}
+FORM when-inactive-submit.cancel 204 ""
+FORM empty-required.reply 400 "{\"_tag\":\"FormInvalidAnswerError\",\"id\":\"frm_18aa914fe001cksjSZxHybmmk7\",\"message\":\"Missing required form field: q0\"}"
+FORM empty-required.state 200 {"status":"pending"}
+FORM empty-required.validState 200 {"status":"answered","answer":{"q0":"x"}}
+FORM unknown-key.reply 400 "{\"_tag\":\"FormInvalidAnswerError\",\"id\":\"frm_18aa9150d001LQyPdwZFZw66ZS\",\"message\":\"Unknown form field: qx\"}"
+FORM unknown-key.state 200 {"status":"pending"}
+FORM unknown-key.validState 200 {"status":"answered","answer":{"q0":"x"}}
+FORM wrong-type.reply 400 "{\"_tag\":\"FormInvalidAnswerError\",\"id\":\"frm_18aa9151c001dbcrqaqVZ7pr36\",\"message\":\"Expected string for form field: q0\"}"
+FORM wrong-type.state 200 {"status":"pending"}
+FORM wrong-type.validState 200 {"status":"answered","answer":{"q0":"x"}}
+FORM mixed-no-partial.reply 400 "{\"_tag\":\"FormInvalidAnswerError\",\"id\":\"frm_18aa91528001ecksUZmleTofOs\",\"message\":\"Expected string for form field: q1\"}"
+FORM mixed-no-partial.state 200 {"status":"pending"}
+FORM mixed-no-partial.validState 200 {"status":"answered","answer":{"q0":"x","q1":"y"}}
+--- messageId ---
+session.create 200 {}
+steer.prompt 200 {"body":"{\"data\":{\"id\":\"msg_p0_P0-1793327699055_steer\",\"sessionID\":\"ses_e7556eac8ffeXJRmT6pGwTUVjP\",\"time\":{\"created\":1793327699267},\"type\":\"user\",\"payload\":{\"text\":\"P0-STEER-P0-1793327699055\",\"metadata\":{\"probe\":\"p0\",\"kind\":\"steer\"}},\"delivery\":\"steer\"}}"}
+steer.messages 200 {"body":"{\"data\":[{\"id\":\"msg_p0_P0-1793327699055_steer\",\"metadata\":{\"probe\":\"p0\",\"kind\":\"steer\"},\"time\":{\"created\":1793327699288},\"text\":\"P0-STEER-P0-1793327699055\",\"type\":\"user\"}],\"cursor\":{\"previous\":\"eyJpZCI6Im1zZ19wMF9QMC0xNzkzMzI3Njk5MDU1X3N0ZWVyIiwib3JkZXIiOiJkZXNjIiwiZGlyZWN0aW9uIjoicHJldmlvdXMifQ\",\"next\":\"eyJpZCI6Im1zZ19wMF9QMC0xNzkzMzI3Njk5MDU1X3N0ZWVy
+steer.inbox 200 {"body":"{\"data\":[]}","found":false,"ids":[]}
+queue.prompt 200 {"body":"{\"data\":{\"id\":\"msg_p0_P0-1793327699055_queue\",\"sessionID\":\"ses_e7556eac8ffeXJRmT6pGwTUVjP\",\"time\":{\"created\":1793327699800},\"type\":\"user\",\"payload\":{\"text\":\"P0-QUEUE-P0-1793327699055\",\"metadata\":{\"probe\":\"p0\",\"kind\":\"queue\"}},\"delivery\":\"queue\"}}"}
+queue.inbox 200 {"body":"{\"data\":[{\"id\":\"msg_p0_P0-1793327699055_queue\",\"sessionID\":\"ses_e7556eac8ffeXJRmT6pGwTUVjP\",\"time\":{\"created\":1793327699800},\"type\":\"user\",\"payload\":{\"text\":\"P0-QUEUE-P0-1793327699055\",\"metadata\":{\"probe\":\"p0\",\"kind\":\"queue\"}},\"delivery\":\"queue\"}]}","found":true,"ids":["msg_p0_P0-1793327699055_queue"]}
+queue.cancel 204 {"body":""}
+same.a 200 {"body":"{\"data\":{\"id\":\"msg_p0_P0-1793327699055_same_a\",\"sessionID\":\"ses_e7556eac8ffeXJRmT6pGwTUVjP\",\"time\":{\"created\":1793327699809},\"type\":\"user\",\"payload\":{\"text\":\"P0-SAME-TEXT-P0-1793327699055\"},\"delivery\":\"steer\"}}"}
+same.b 200 {"body":"{\"data\":{\"id\":\"msg_p0_P0-1793327699055_same_b\",\"sessionID\":\"ses_e7556eac8ffeXJRmT6pGwTUVjP\",\"time\":{\"created\":1793327699814},\"type\":\"user\",\"payload\":{\"text\":\"P0-SAME-TEXT-P0-1793327699055\"},\"delivery\":\"steer\"}}"}
+same.messages 200 {"body":"{\"data\":[{\"id\":\"msg_p0_P0-1793327699055_steer\",\"metadata\":{\"probe\":\"p0\",\"kind\":\"steer\"},\"time\":{\"created\":1793327699288},\"text\":\"P0-STEER-P0-1793327699055\",\"type\":\"user\"}],\"cursor\":{\"previous\":\"eyJpZCI6Im1zZ19wMF9QMC0xNzkzMzI3Njk5MDU1X3N0ZWVyIiwib3JkZXIiOiJkZXNjIiwiZGlyZWN0aW9uIjoicHJldmlvdXMifQ\",\"next\":\"eyJpZCI6Im1zZ19wMF9QMC0xNzkzMzI3Njk5MDU1X3N0ZWVy
+--- pagination ---
+session.create 200 {}
+synthetic.0 200 {"body":"{\"data\":{\"id\":\"msg_18aa91a3d001wvhoc5x90KFOWp\",\"sessionID\":\"ses_e7556e5c9ffe6eSFikXSKYgeyT\",\"time\":{\"created\":1793327700541},\"type\":\"synthetic\",\"payload\":{\"text\":\"P0-SYN-P0-1793327699055-0\",\"description\":\"p0\",\"metadata\":{\"probe\":\"p0\",\"i\":0}},\"delivery\":
+synthetic.1 200 {"body":"{\"data\":{\"id\":\"msg_18aa91a41001GLlUZFCPfjiluO\",\"sessionID\":\"ses_e7556e5c9ffe6eSFikXSKYgeyT\",\"time\":{\"created\":1793327700546},\"type\":\"synthetic\",\"payload\":{\"text\":\"P0-SYN-P0-1793327699055-1\",\"description\":\"p0\",\"metadata\":{\"probe\":\"p0\",\"i\":1}},\"delivery\":
+synthetic.2 200 {"body":"{\"data\":{\"id\":\"msg_18aa91a45001sT5g58EgYZPzEP\",\"sessionID\":\"ses_e7556e5c9ffe6eSFikXSKYgeyT\",\"time\":{\"created\":1793327700549},\"type\":\"synthetic\",\"payload\":{\"text\":\"P0-SYN-P0-1793327699055-2\",\"description\":\"p0\",\"metadata\":{\"probe\":\"p0\",\"i\":2}},\"delivery\":
+synthetic.3 200 {"body":"{\"data\":{\"id\":\"msg_18aa91a49001j0eM1evD6mO5mX\",\"sessionID\":\"ses_e7556e5c9ffe6eSFikXSKYgeyT\",\"time\":{\"created\":1793327700553},\"type\":\"synthetic\",\"payload\":{\"text\":\"P0-SYN-P0-1793327699055-3\",\"description\":\"p0\",\"metadata\":{\"probe\":\"p0\",\"i\":3}},\"delivery\":
+synthetic.4 200 {"body":"{\"data\":{\"id\":\"msg_18aa91a4d001yViPJM5DtLhNJn\",\"sessionID\":\"ses_e7556e5c9ffe6eSFikXSKYgeyT\",\"time\":{\"created\":1793327700557},\"type\":\"synthetic\",\"payload\":{\"text\":\"P0-SYN-P0-1793327699055-4\",\"description\":\"p0\",\"metadata\":{\"probe\":\"p0\",\"i\":4}},\"delivery\":
+page1 200 {"ids":[],"cursor":{"previous":null,"next":null},"body":"{\"data\":[],\"cursor\":{\"previous\":null,\"next\":null}}"}
+pagination.summary undefined {"total":0,"unique":0,"ids":[]}
+--- attachments ---
+[eval]:7
+console.log('--- attachments ---');for(const s of j.sections.attachments) console.log(s.name,s.status,JSON.stringify(s.body).slice(0,300));
+                                                                                                                            ^
+
+TypeError: Cannot read properties of undefined (reading 'slice')
+    at [eval]:7:125
+    at runScriptInThisContext (node:internal/vm:219:10)
+    at node:internal/process/execution:485:12
+    at [eval]-wrapper:6:24
+    at runScriptInContext (node:internal/process/execution:483:60)
+    at evalFunction (node:internal/process/execution:317:30)
+    at evalTypeScript (node:internal/process/execution:329:3)
+    at node:internal/main/eval_string:71:3
+
+Node.js v26.8.1

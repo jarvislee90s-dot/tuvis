@@ -1,0 +1,12 @@
+[eval]:11
+ const variants=[['exact',A],['forward',A.replace(/\\/g,'/')],['lower',A.replace(/^E:/,'e:')],['trailing',A+'\'],['B',B]];
+                                                                                                                   ^
+Expected ',', got 'ident'
+
+SyntaxError: Unexpected identifier 'B'
+    at makeContextifyScript (node:internal/vm:194:14)
+    at compileScript (node:internal/process/execution:422:10)
+    at evalTypeScript (node:internal/process/execution:294:22)
+    at node:internal/main/eval_string:71:3
+
+Node.js v26.8.1

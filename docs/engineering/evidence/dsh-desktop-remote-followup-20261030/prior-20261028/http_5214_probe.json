@@ -1,0 +1,53 @@
+{
+ "/": {
+  "status": 401,
+  "hdr": {
+   "Connection": "close",
+   "Transfer-Encoding": "chunked",
+   "Cache-Control": "no-store",
+   "Content-Type": "text/plain; charset=utf-8",
+   "Date": "Wed, 28 Oct 2026 14:29:39 GMT",
+   "Vary": "Accept-Encoding"
+  },
+  "body": "dsh web authentication required; reopen the URL printed by dsh web.\n"
+ },
+ "/connect": {
+  "status": 401,
+  "hdr": {
+   "Connection": "close",
+   "Transfer-Encoding": "chunked",
+   "Cache-Control": "no-store",
+   "Content-Type": "text/plain; charset=utf-8",
+   "Date": "Wed, 28 Oct 2026 14:29:39 GMT",
+   "Vary": "Accept-Encoding"
+  },
+  "body": "dsh web authentication required; reopen the URL printed by dsh web.\n"
+ },
+ "/api": {
+  "status": 401,
+  "hdr": {
+   "Connection": "close",
+   "Transfer-Encoding": "chunked",
+   "Date": "Wed, 28 Oct 2026 14:29:39 GMT"
+  },
+  "body": "unauthorized"
+ },
+ "/api/health": {
+  "status": 401,
+  "hdr": {
+   "Connection": "close",
+   "Transfer-Encoding": "chunked",
+   "Date": "Wed, 28 Oct 2026 14:29:39 GMT"
+  },
+  "body": "unauthorized"
+ },
+ "/nonexistent-xyz": {
+  "status": 404,
+  "hdr": {
+   "Connection": "close",
+   "Transfer-Encoding": "chunked",
+   "Date": "Wed, 28 Oct 2026 14:29:39 GMT"
+  },
+  "body": ""
+ }
+}

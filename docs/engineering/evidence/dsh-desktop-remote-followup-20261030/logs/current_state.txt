@@ -1,0 +1,72 @@
+NOW=2026-10-30T08:58:34.0797252+08:00
+OS=Microsoft Windows NT 10.0.26200.0
+USER=<USER> HOST=<HOST>
+DSH_HOME_ENV= TUVIS_HOME_ENV=
+=== STRICT DSH PROCESSES ===
+NONE
+=== DSH TCP LISTENERS ===
+NONE
+=== KNOWN PORTS ===
+NONE (3080/5214/19387)
+=== REAL DSH PROFILE FILES (metadata only) ===
+
+
+File          : package.json
+Length        : 389
+LastWriteTime : 2026-10-05 00:05:06
+SHA256        : 6F43C4A652082D08AB68CCF7897B53FAEC358BCD7CA484F6D30DB56CAB5FDC75
+
+
+
+
+
+File          : cordis.patch.yml
+Length        : 17951
+LastWriteTime : 2026-10-29 11:04:02
+SHA256        : 96F44519418E18E43130481DC28FB5669B8E3845D928FE214405F34187E0662B
+
+
+
+
+
+File          : cordis.yml
+Length        : 223
+LastWriteTime : 2026-10-29 10:51:54
+SHA256        : C300DCF2EBC5F02062D6591268D29D3DB6FE45E0CB138F5467276FE2BA06076E
+
+
+
+
+
+File          : pnpm-workspace.yaml
+Length        : 61
+LastWriteTime : 2026-10-03 01:11:09
+SHA256        : AE7C5B68E2F157528E62885804E69E88583897B775E03C86FCBE52FEAF498ABA
+
+
+
+=== REAL DSH HOME METADATA ===
+
+
+FullName      : %USERPROFILE%\.dsh
+LastWriteTime : 2026/10/29 10:51:56
+
+
+
+
+
+FullName      : %USERPROFILE%\.tuvis
+LastWriteTime : 2026/10/29 17:41:35
+
+
+
+=== OUR PROBE PROCESSES / JOBS ===
+
+   Id ProcessName StartTime          Path                                                     
+   -- ----------- ---------          ----                                                     
+20972 powershell  2026/10/30 8:58:33 C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe
+
+
+=== OUR NAMED PIPES ===
+=== END ===
+

@@ -1,0 +1,42 @@
+{
+  "sessA": "ses_e75919178ffe5NrL0eutd9cPYo",
+  "sessB": "ses_e75919169ffeUJppyING6weKOJ",
+  "formA": "frm_18a6f0bb5001fxRmZgJpbXXsMq",
+  "formB": "frm_18a6f0bbb001mF75y9VeAhg8ZP",
+  "permA": "per_18a6f0bc1001baW1NbqDUkOCWT",
+  "permB": "per_18a6f0bc4001UtFaNQp2kNJ1RC"
+}
+form.create A status=200 {"data":{"id":"frm_18a6f0bb5001fxRmZgJpbXXsMq","sessionID":"ses_e75919178ffe5NrL0eutd9cPYo","title":"WIN-PROBE-FORM-A","fields":[{"key":"choice","title":"Pick one","type":"string","options":[{"value":"alpha","label":"Alpha"},{"value":"beta","label":"Beta"}]}]}
+form.create B status=200 {"data":{"id":"frm_18a6f0bbb001mF75y9VeAhg8ZP","sessionID":"ses_e75919169ffeUJppyING6weKOJ","title":"WIN-PROBE-FORM-B","fields":[{"key":"choice","title":"Pick one","type":"string","options":[{"value":"alpha","label":"Alpha"},{"value":"beta","label":"Beta"}]}]}
+permission.create A status=200 {"data":{"id":"per_18a6f0bc1001baW1NbqDUkOCWT","effect":"allow"}}
+permission.create B status=200 {"data":{"id":"per_18a6f0bc4001UtFaNQp2kNJ1RC","effect":"allow"}}
+session.form.list A status=200 {"data":[{"id":"frm_18a6f0bb5001fxRmZgJpbXXsMq","sessionID":"ses_e75919178ffe5NrL0eutd9cPYo","title":"WIN-PROBE-FORM-A","fields":[{"key":"choice","title":"Pick one","type":"string","options":[{"value":"alpha","label":"Alpha"},{"value":"beta","label":"Beta"}]}]
+session.permission.list A status=200 {"data":[]}
+location.form.list A status=200 {"location":{"directory":"E:\\LLMproject\\oc-probe-20261030T0126\\测试 项目\\proj-a"},"data":[{"id":"frm_18a6f0bb5001fxRmZgJpbXXsMq","sessionID":"ses_e75919178ffe5NrL0eutd9cPYo","title":"WIN-PROBE-FORM-A","fields":[{"key":"choice","title":"Pick one","type":"string
+location.permission.list A status=200 {"location":{"directory":"E:\\LLMproject\\oc-probe-20261030T0126\\测试 项目\\proj-a"},"data":[]}
+session.form.list B status=200 {"data":[{"id":"frm_18a6f0bbb001mF75y9VeAhg8ZP","sessionID":"ses_e75919169ffeUJppyING6weKOJ","title":"WIN-PROBE-FORM-B","fields":[{"key":"choice","title":"Pick one","type":"string","options":[{"value":"alpha","label":"Alpha"},{"value":"beta","label":"Beta"}]}]
+session.permission.list B status=200 {"data":[]}
+location.form.list B status=200 {"location":{"directory":"E:\\LLMproject\\oc-probe-20261030T0126\\测试 项目\\proj-b"},"data":[{"id":"frm_18a6f0bbb001mF75y9VeAhg8ZP","sessionID":"ses_e75919169ffeUJppyING6weKOJ","title":"WIN-PROBE-FORM-B","fields":[{"key":"choice","title":"Pick one","type":"string
+location.permission.list B status=200 {"location":{"directory":"E:\\LLMproject\\oc-probe-20261030T0126\\测试 项目\\proj-b"},"data":[]}
+global.form.list no-param status=200 {"location":{"directory":"C:\\Users\\%USER%"},"data":[]}
+global.permission.list no-param status=200 {"location":{"directory":"C:\\Users\\%USER%"},"data":[]}
+form.reply A status=204 
+form.get.after-reply A status=200 {"data":{"id":"frm_18a6f0bb5001fxRmZgJpbXXsMq","sessionID":"ses_e75919178ffe5NrL0eutd9cPYo","title":"WIN-PROBE-FORM-A","fields":[{"key":"choice","title":"Pick one","type":"string","options":[{"value":"alpha","label":"Alpha"},{"value":"beta","label":"Beta"}]}],
+form.reply.again A status=409 {"_tag":"FormAlreadySettledError","id":"frm_18a6f0bb5001fxRmZgJpbXXsMq","message":"Form already settled: frm_18a6f0bb5001fxRmZgJpbXXsMq"}
+form.cancel B status=204 
+form.get.after-cancel B status=200 {"data":{"id":"frm_18a6f0bbb001mF75y9VeAhg8ZP","sessionID":"ses_e75919169ffeUJppyING6weKOJ","title":"WIN-PROBE-FORM-B","fields":[{"key":"choice","title":"Pick one","type":"string","options":[{"value":"alpha","label":"Alpha"},{"value":"beta","label":"Beta"}]}],
+permission.reply A status=404 {"_tag":"PermissionNotFoundError","requestID":"per_18a6f0bc1001baW1NbqDUkOCWT","message":"Permission request not found: per_18a6f0bc1001baW1NbqDUkOCWT"}
+permission.get.after-reply A status=404 {"_tag":"PermissionNotFoundError","requestID":"per_18a6f0bc1001baW1NbqDUkOCWT","message":"Permission request not found: per_18a6f0bc1001baW1NbqDUkOCWT"}
+permission.reply.again A status=404 {"_tag":"PermissionNotFoundError","requestID":"per_18a6f0bc1001baW1NbqDUkOCWT","message":"Permission request not found: per_18a6f0bc1001baW1NbqDUkOCWT"}
+permission.reply B status=404 {"_tag":"PermissionNotFoundError","requestID":"per_18a6f0bc4001UtFaNQp2kNJ1RC","message":"Permission request not found: per_18a6f0bc4001UtFaNQp2kNJ1RC"}
+permission.get.after-reply B status=404 {"_tag":"PermissionNotFoundError","requestID":"per_18a6f0bc4001UtFaNQp2kNJ1RC","message":"Permission request not found: per_18a6f0bc4001UtFaNQp2kNJ1RC"}
+after.session.form.list.A  status=200 {"data":[]}
+after.session.form.list.B  status=200 {"data":[]}
+after.session.permission.list.A  status=200 {"data":[]}
+after.session.permission.list.B  status=200 {"data":[]}
+after.global.form.list  status=200 {"location":{"directory":"C:\\Users\\%USER%"},"data":[]}
+after.global.permission.list  status=200 {"location":{"directory":"C:\\Users\\%USER%"},"data":[]}
+after.location.form.list.A  status=200 {"location":{"directory":"E:\\LLMproject\\oc-probe-20261030T0126\\测试 项目\\proj-a"},"data":[]}
+after.location.form.list.B  status=200 {"location":{"directory":"E:\\LLMproject\\oc-probe-20261030T0126\\测试 项目\\proj-b"},"data":[]}
+after.location.permission.list.A  status=200 {"location":{"directory":"E:\\LLMproject\\oc-probe-20261030T0126\\测试 项目\\proj-a"},"data":[]}
+after.location.permission.list.B  status=200 {"location":{"directory":"E:\\LLMproject\\oc-probe-20261030T0126\\测试 项目\\proj-b"},"data":[]}

@@ -1,0 +1,11 @@
+{
+    "pipeName":  "tuvis_pipe_close_30036",
+    "hello":  "{\"type\":\"idle-close\",\"pid\":12564}",
+    "readTaskStatus":  "completed",
+    "readOutcome":  "result=0",
+    "clientExitCode":  null,
+    "clientStdout":  "{\"nodePid\":12564,\"ended\":true,\"error\":null,\"destroyed\":true}\n",
+    "clientStderr":  ""
+}
+
+

@@ -1,0 +1,786 @@
+{
+  "capturedAt": "2026-10-30T01:35:23.387Z",
+  "durationMs": 120000,
+  "events": [
+    {
+      "type": "server.connected",
+      "id": "evt_18a70b043001cLiptbQsFZMHv7",
+      "dataKeys": []
+    },
+    {
+      "type": "shell.created",
+      "id": "evt_18a70b065001pq6gkRDVxzaFuS",
+      "created": 1793324003429,
+      "location": {
+        "directory": "E:\\LLMproject\\oc-probe-20261030T0126\\测试 项目\\proj-a"
+      },
+      "dataKeys": [
+        "info"
+      ]
+    },
+    {
+      "type": "session.shell.started",
+      "id": "evt_18a70b066001ZCFmMH6HcY3Rk5",
+      "created": 1793324003430,
+      "location": {
+        "directory": "E:\\LLMproject\\oc-probe-20261030T0126\\测试 项目\\proj-a"
+      },
+      "dataKeys": [
+        "sessionID",
+        "shell"
+      ],
+      "dataID": "ses_e758fe756ffePPxP3oaSVsmg4f"
+    },
+    {
+      "type": "shell.exited",
+      "id": "evt_18a70b0a5001KvKOcjzJhwjRuj",
+      "created": 1793324003493,
+      "location": {
+        "directory": "E:\\LLMproject\\oc-probe-20261030T0126\\测试 项目\\proj-a"
+      },
+      "dataKeys": [
+        "id",
+        "exit",
+        "status"
+      ],
+      "dataID": "sh_18a70b05a00185mQuDlOkSYFpj",
+      "status": "exited"
+    },
+    {
+      "type": "session.shell.ended",
+      "id": "evt_18a70b0a7001uRkR72Y2dIXPY3",
+      "created": 1793324003495,
+      "location": {
+        "directory": "E:\\LLMproject\\oc-probe-20261030T0126\\测试 项目\\proj-a"
+      },
+      "dataKeys": [
+        "sessionID",
+        "shell",
+        "output"
+      ],
+      "dataID": "ses_e758fe756ffePPxP3oaSVsmg4f"
+    },
+    {
+      "type": "session.inbox.enqueued",
+      "id": "evt_18a70b0ae001qwzCDyzxT7t31R",
+      "created": 1793324003502,
+      "location": {
+        "directory": "E:\\LLMproject\\oc-probe-20261030T0126\\测试 项目\\proj-a"
+      },
+      "dataKeys": [
+        "inboxID",
+        "sessionID",
+        "item"
+      ],
+      "dataID": "ses_e758fe756ffePPxP3oaSVsmg4f"
+    },
+    {
+      "type": "shell.created",
+      "id": "evt_18a70b0c3001i4oR974RPQX2kC",
+      "created": 1793324003523,
+      "location": {
+        "directory": "E:\\LLMproject\\oc-probe-20261030T0126\\测试 项目\\proj-a"
+      },
+      "dataKeys": [
+        "info"
+      ]
+    },
+    {
+      "type": "session.shell.started",
+      "id": "evt_18a70b0c30022w4vPMOux0I7Gk",
+      "created": 1793324003523,
+      "location": {
+        "directory": "E:\\LLMproject\\oc-probe-20261030T0126\\测试 项目\\proj-a"
+      },
+      "dataKeys": [
+        "sessionID",
+        "shell"
+      ],
+      "dataID": "ses_e758fe756ffePPxP3oaSVsmg4f"
+    },
+    {
+      "type": "shell.exited",
+      "id": "evt_18a70b0f8001vl5F5U9VrSN5RV",
+      "created": 1793324003576,
+      "location": {
+        "directory": "E:\\LLMproject\\oc-probe-20261030T0126\\测试 项目\\proj-a"
+      },
+      "dataKeys": [
+        "id",
+        "exit",
+        "status"
+      ],
+      "dataID": "sh_18a70b0b8001N6BpNVDWMN7xDy",
+      "status": "exited"
+    },
+    {
+      "type": "session.shell.ended",
+      "id": "evt_18a70b0fa001SuTVaqQzim5bZ6",
+      "created": 1793324003578,
+      "location": {
+        "directory": "E:\\LLMproject\\oc-probe-20261030T0126\\测试 项目\\proj-a"
+      },
+      "dataKeys": [
+        "sessionID",
+        "shell",
+        "output"
+      ],
+      "dataID": "ses_e758fe756ffePPxP3oaSVsmg4f"
+    },
+    {
+      "type": "session.inbox.enqueued",
+      "id": "evt_18a70b0ff001IGFp4IO2f0STCf",
+      "created": 1793324003583,
+      "location": {
+        "directory": "E:\\LLMproject\\oc-probe-20261030T0126\\测试 项目\\proj-a"
+      },
+      "dataKeys": [
+        "inboxID",
+        "sessionID",
+        "item"
+      ],
+      "dataID": "ses_e758fe756ffePPxP3oaSVsmg4f"
+    },
+    {
+      "type": "session.created",
+      "id": "evt_18a70b5cf0013YwgyXadNgL0bG",
+      "created": 1793324004815,
+      "location": {
+        "directory": "E:\\LLMproject\\oc-probe-20261030T0126\\测试 项目\\proj-a"
+      },
+      "dataKeys": [
+        "sessionID",
+        "slug",
+        "version",
+        "projectID",
+        "location",
+        "subpath",
+        "title",
+        "permissions",
+        "model"
+      ],
+      "dataID": "ses_e758f4a35ffeqtkPbIZ6zNJbdN"
+    },
+    {
+      "type": "session.inbox.enqueued",
+      "id": "evt_18a70b5e2001O6nq1j3nwAVStS",
+      "created": 1793324004834,
+      "location": {
+        "directory": "E:\\LLMproject\\oc-probe-20261030T0126\\测试 项目\\proj-a"
+      },
+      "dataKeys": [
+        "inboxID",
+        "sessionID",
+        "item"
+      ],
+      "dataID": "ses_e758f4a35ffeqtkPbIZ6zNJbdN"
+    },
+    {
+      "type": "session.execution.started",
+      "id": "evt_18a70b5ea001BnxZm3YCK6EYK3",
+      "created": 1793324004842,
+      "dataKeys": [
+        "sessionID"
+      ],
+      "dataID": "ses_e758f4a35ffeqtkPbIZ6zNJbdN"
+    },
+    {
+      "type": "session.instructions.updated",
+      "id": "evt_18a70b618001gpyu6zXokV84oL",
+      "created": 1793324004889,
+      "location": {
+        "directory": "E:\\LLMproject\\oc-probe-20261030T0126\\测试 项目\\proj-a"
+      },
+      "dataKeys": [
+        "sessionID",
+        "delta"
+      ],
+      "dataID": "ses_e758f4a35ffeqtkPbIZ6zNJbdN"
+    },
+    {
+      "type": "session.inbox.delivered",
+      "id": "evt_18a70b620001nOFJVlXuTL8uRH",
+      "created": 1793324004896,
+      "location": {
+        "directory": "E:\\LLMproject\\oc-probe-20261030T0126\\测试 项目\\proj-a"
+      },
+      "dataKeys": [
+        "sessionID",
+        "inboxID"
+      ],
+      "dataID": "ses_e758f4a35ffeqtkPbIZ6zNJbdN"
+    },
+    {
+      "type": "session.step.started",
+      "id": "evt_18a70c7dc001OboG8nDrXDof3z",
+      "created": 1793324009436,
+      "location": {
+        "directory": "E:\\LLMproject\\oc-probe-20261030T0126\\测试 项目\\proj-a"
+      },
+      "dataKeys": [
+        "sessionID",
+        "agent",
+        "model",
+        "assistantMessageID",
+        "started"
+      ],
+      "dataID": "ses_e758f4a35ffeqtkPbIZ6zNJbdN"
+    },
+    {
+      "type": "session.reasoning.started",
+      "id": "evt_18a70c7e3001DNnOzO9ogr1QHs",
+      "created": 1793324009443,
+      "location": {
+        "directory": "E:\\LLMproject\\oc-probe-20261030T0126\\测试 项目\\proj-a"
+      },
+      "dataKeys": [
+        "sessionID",
+        "assistantMessageID",
+        "ordinal",
+        "native"
+      ],
+      "dataID": "ses_e758f4a35ffeqtkPbIZ6zNJbdN"
+    },
+    {
+      "type": "session.reasoning.delta",
+      "id": "evt_18a70c84d001johpdZ7oZvRmpB",
+      "created": 1793324009549,
+      "location": {
+        "directory": "E:\\LLMproject\\oc-probe-20261030T0126\\测试 项目\\proj-a"
+      },
+      "dataKeys": [
+        "sessionID",
+        "assistantMessageID",
+        "ordinal",
+        "delta"
+      ],
+      "dataID": "ses_e758f4a35ffeqtkPbIZ6zNJbdN"
+    },
+    {
+      "type": "session.reasoning.delta",
+      "id": "evt_18a70c8cf001CvbY7DJ9Q6uO8z",
+      "created": 1793324009679,
+      "location": {
+        "directory": "E:\\LLMproject\\oc-probe-20261030T0126\\测试 项目\\proj-a"
+      },
+      "dataKeys": [
+        "sessionID",
+        "assistantMessageID",
+        "ordinal",
+        "delta"
+      ],
+      "dataID": "ses_e758f4a35ffeqtkPbIZ6zNJbdN"
+    },
+    {
+      "type": "session.tool.input.started",
+      "id": "evt_18a70c9b4001EYX1RfYnGRjbiy",
+      "created": 1793324009909,
+      "location": {
+        "directory": "E:\\LLMproject\\oc-probe-20261030T0126\\测试 项目\\proj-a"
+      },
+      "dataKeys": [
+        "sessionID",
+        "assistantMessageID",
+        "id",
+        "name"
+      ],
+      "dataID": "call_00_lxqljes329lgun89754f3qdb"
+    },
+    {
+      "type": "session.reasoning.ended",
+      "id": "evt_18a70c9d10013m7JEeTWye2AeW",
+      "created": 1793324009938,
+      "location": {
+        "directory": "E:\\LLMproject\\oc-probe-20261030T0126\\测试 项目\\proj-a"
+      },
+      "dataKeys": [
+        "sessionID",
+        "assistantMessageID",
+        "ordinal",
+        "text",
+        "native"
+      ],
+      "dataID": "ses_e758f4a35ffeqtkPbIZ6zNJbdN"
+    },
+    {
+      "type": "session.tool.input.ended",
+      "id": "evt_18a70c9d60016B1xR47J9Tsx8k",
+      "created": 1793324009942,
+      "location": {
+        "directory": "E:\\LLMproject\\oc-probe-20261030T0126\\测试 项目\\proj-a"
+      },
+      "dataKeys": [
+        "sessionID",
+        "assistantMessageID",
+        "id",
+        "text"
+      ],
+      "dataID": "call_00_lxqljes329lgun89754f3qdb"
+    },
+    {
+      "type": "session.tool.called",
+      "id": "evt_18a70c9da001Yx5IEJuXsQ0YhG",
+      "created": 1793324009946,
+      "location": {
+        "directory": "E:\\LLMproject\\oc-probe-20261030T0126\\测试 项目\\proj-a"
+      },
+      "dataKeys": [
+        "sessionID",
+        "assistantMessageID",
+        "id",
+        "input",
+        "executed"
+      ],
+      "dataID": "call_00_lxqljes329lgun89754f3qdb"
+    },
+    {
+      "type": "session.step.streamed",
+      "id": "evt_18a70c9df001diu72MFjjRlRMq",
+      "created": 1793324009951,
+      "location": {
+        "directory": "E:\\LLMproject\\oc-probe-20261030T0126\\测试 项目\\proj-a"
+      },
+      "dataKeys": [
+        "sessionID",
+        "assistantMessageID"
+      ],
+      "dataID": "ses_e758f4a35ffeqtkPbIZ6zNJbdN"
+    },
+    {
+      "type": "shell.created",
+      "id": "evt_18a70ca56001UlLxq34PIJck3Z",
+      "created": 1793324010070,
+      "location": {
+        "directory": "E:\\LLMproject\\oc-probe-20261030T0126\\测试 项目\\proj-a"
+      },
+      "dataKeys": [
+        "info"
+      ]
+    },
+    {
+      "type": "session.tool.progress",
+      "id": "evt_18a70ca570014Nc7lQxD14ka2G",
+      "created": 1793324010071,
+      "location": {
+        "directory": "E:\\LLMproject\\oc-probe-20261030T0126\\测试 项目\\proj-a"
+      },
+      "dataKeys": [
+        "sessionID",
+        "assistantMessageID",
+        "id",
+        "metadata"
+      ],
+      "dataID": "call_00_lxqljes329lgun89754f3qdb"
+    },
+    {
+      "type": "shell.exited",
+      "id": "evt_18a70cac4001pkPq6GW8nSnJ77",
+      "created": 1793324010180,
+      "location": {
+        "directory": "E:\\LLMproject\\oc-probe-20261030T0126\\测试 项目\\proj-a"
+      },
+      "dataKeys": [
+        "id",
+        "exit",
+        "status"
+      ],
+      "dataID": "sh_18a70ca4d001Vs9gQfCO6tyEtt",
+      "status": "exited"
+    },
+    {
+      "type": "session.tool.success",
+      "id": "evt_18a70cac7001i1IKLR9qRE46zI",
+      "created": 1793324010183,
+      "location": {
+        "directory": "E:\\LLMproject\\oc-probe-20261030T0126\\测试 项目\\proj-a"
+      },
+      "dataKeys": [
+        "sessionID",
+        "assistantMessageID",
+        "id",
+        "content",
+        "metadata",
+        "executed"
+      ],
+      "dataID": "call_00_lxqljes329lgun89754f3qdb"
+    },
+    {
+      "type": "session.step.ended",
+      "id": "evt_18a70cacf001ELCVVnbu3rfzxI",
+      "created": 1793324010191,
+      "location": {
+        "directory": "E:\\LLMproject\\oc-probe-20261030T0126\\测试 项目\\proj-a"
+      },
+      "dataKeys": [
+        "sessionID",
+        "assistantMessageID",
+        "finish",
+        "rawFinish",
+        "tokens",
+        "cost"
+      ],
+      "dataID": "ses_e758f4a35ffeqtkPbIZ6zNJbdN"
+    },
+    {
+      "type": "session.usage.updated",
+      "id": "evt_18a70cad8001gCF7lv6h0HJTfp",
+      "created": 1793324010200,
+      "dataKeys": [
+        "sessionID",
+        "cost",
+        "tokens"
+      ],
+      "dataID": "ses_e758f4a35ffeqtkPbIZ6zNJbdN"
+    },
+    {
+      "type": "session.step.started",
+      "id": "evt_18a70ccc8001oyux60tzIMFDdl",
+      "created": 1793324010696,
+      "location": {
+        "directory": "E:\\LLMproject\\oc-probe-20261030T0126\\测试 项目\\proj-a"
+      },
+      "dataKeys": [
+        "sessionID",
+        "agent",
+        "model",
+        "assistantMessageID",
+        "started"
+      ],
+      "dataID": "ses_e758f4a35ffeqtkPbIZ6zNJbdN"
+    },
+    {
+      "type": "session.step.failed",
+      "id": "evt_18a70ccce001XHCve1ElwS2RS4",
+      "created": 1793324010702,
+      "location": {
+        "directory": "E:\\LLMproject\\oc-probe-20261030T0126\\测试 项目\\proj-a"
+      },
+      "dataKeys": [
+        "sessionID",
+        "assistantMessageID",
+        "error"
+      ],
+      "dataID": "ses_e758f4a35ffeqtkPbIZ6zNJbdN"
+    },
+    {
+      "type": "session.execution.failed",
+      "id": "evt_18a70ccd8001oEpRGdikrLE667",
+      "created": 1793324010712,
+      "dataKeys": [
+        "sessionID",
+        "error"
+      ],
+      "dataID": "ses_e758f4a35ffeqtkPbIZ6zNJbdN"
+    },
+    {
+      "type": "session.created",
+      "id": "evt_18a71b341001M6PEB1l8cZ7KzS",
+      "created": 1793324069697,
+      "location": {
+        "directory": "E:\\LLMproject\\oc-probe-20261030T0126\\测试 项目\\proj-a"
+      },
+      "dataKeys": [
+        "sessionID",
+        "slug",
+        "version",
+        "projectID",
+        "location",
+        "subpath",
+        "title"
+      ],
+      "dataID": "ses_e758e4cc2ffeDpeOiDl7c8lbNP"
+    },
+    {
+      "type": "project.updated",
+      "id": "evt_18a71b347001uRzbvjFP9ElFTb",
+      "created": 1793324069703,
+      "dataKeys": [
+        "id",
+        "canonical",
+        "time",
+        "sandboxes"
+      ],
+      "dataID": "892fab529810f2d046a240ce188e20e25c37fc3d"
+    },
+    {
+      "type": "session.created",
+      "id": "evt_18a71b34c001BisADwZ8tWyEjR",
+      "created": 1793324069708,
+      "location": {
+        "directory": "E:\\LLMproject\\oc-probe-20261030T0126\\测试 项目\\proj-a"
+      },
+      "dataKeys": [
+        "sessionID",
+        "slug",
+        "version",
+        "projectID",
+        "location",
+        "subpath",
+        "title"
+      ],
+      "dataID": "ses_e758e4cb7ffeJcjMNfc0cCvaer"
+    },
+    {
+      "type": "form.created",
+      "id": "evt_18a71b351002wKuKH5o4mIbtJV",
+      "created": 1793324069713,
+      "location": {
+        "directory": "E:\\LLMproject\\oc-probe-20261030T0126\\测试 项目\\proj-a"
+      },
+      "dataKeys": [
+        "form"
+      ]
+    },
+    {
+      "type": "form.created",
+      "id": "evt_18a71b355002xaQp0C9xBerb50",
+      "created": 1793324069717,
+      "location": {
+        "directory": "E:\\LLMproject\\oc-probe-20261030T0126\\测试 项目\\proj-a"
+      },
+      "dataKeys": [
+        "form"
+      ]
+    },
+    {
+      "type": "form.replied",
+      "id": "evt_18a71b379001WyXeqrjy9tltpt",
+      "created": 1793324069753,
+      "location": {
+        "directory": "E:\\LLMproject\\oc-probe-20261030T0126\\测试 项目\\proj-a"
+      },
+      "dataKeys": [
+        "id",
+        "sessionID",
+        "answer"
+      ],
+      "dataID": "frm_18a71b351001CXCSbssVG530IV"
+    },
+    {
+      "type": "form.cancelled",
+      "id": "evt_18a71b387001etUwHjPRqWVJe7",
+      "created": 1793324069767,
+      "location": {
+        "directory": "E:\\LLMproject\\oc-probe-20261030T0126\\测试 项目\\proj-a"
+      },
+      "dataKeys": [
+        "id",
+        "sessionID"
+      ],
+      "dataID": "frm_18a71b355001dqTIaC9r5x3rhn"
+    },
+    {
+      "type": "session.created",
+      "id": "evt_18a727c10001tLvqvs2wqVHYdP",
+      "created": 1793324121104,
+      "location": {
+        "directory": "E:\\LLMproject\\oc-probe-20261030T0126\\测试 项目\\proj-a"
+      },
+      "dataKeys": [
+        "sessionID",
+        "slug",
+        "version",
+        "projectID",
+        "location",
+        "subpath",
+        "title",
+        "model"
+      ],
+      "dataID": "ses_e758d83f3ffe6VuADtmUujL7wP"
+    },
+    {
+      "type": "session.inbox.enqueued",
+      "id": "evt_18a727c1a001tISlirEqYUBeeD",
+      "created": 1793324121114,
+      "location": {
+        "directory": "E:\\LLMproject\\oc-probe-20261030T0126\\测试 项目\\proj-a"
+      },
+      "dataKeys": [
+        "inboxID",
+        "sessionID",
+        "item"
+      ],
+      "dataID": "ses_e758d83f3ffe6VuADtmUujL7wP"
+    },
+    {
+      "type": "session.execution.started",
+      "id": "evt_18a727c1c001SHD3A0dGUS02xH",
+      "created": 1793324121116,
+      "dataKeys": [
+        "sessionID"
+      ],
+      "dataID": "ses_e758d83f3ffe6VuADtmUujL7wP"
+    },
+    {
+      "type": "session.instructions.updated",
+      "id": "evt_18a727c23001g5lcVPfEUGNfHJ",
+      "created": 1793324121123,
+      "location": {
+        "directory": "E:\\LLMproject\\oc-probe-20261030T0126\\测试 项目\\proj-a"
+      },
+      "dataKeys": [
+        "sessionID",
+        "delta"
+      ],
+      "dataID": "ses_e758d83f3ffe6VuADtmUujL7wP"
+    },
+    {
+      "type": "session.inbox.delivered",
+      "id": "evt_18a727c260017lDsS8YFbU81RJ",
+      "created": 1793324121126,
+      "location": {
+        "directory": "E:\\LLMproject\\oc-probe-20261030T0126\\测试 项目\\proj-a"
+      },
+      "dataKeys": [
+        "sessionID",
+        "inboxID"
+      ],
+      "dataID": "ses_e758d83f3ffe6VuADtmUujL7wP"
+    },
+    {
+      "type": "session.inbox.enqueued",
+      "id": "evt_18a727c39001bQTh98y5VMHnNv",
+      "created": 1793324121145,
+      "location": {
+        "directory": "E:\\LLMproject\\oc-probe-20261030T0126\\测试 项目\\proj-a"
+      },
+      "dataKeys": [
+        "inboxID",
+        "sessionID",
+        "item"
+      ],
+      "dataID": "ses_e758d83f3ffe6VuADtmUujL7wP"
+    },
+    {
+      "type": "session.inbox.cancelled",
+      "id": "evt_18a727c40001Yzjj8CrX2V2Ho2",
+      "created": 1793324121152,
+      "dataKeys": [
+        "sessionID",
+        "inboxID"
+      ],
+      "dataID": "ses_e758d83f3ffe6VuADtmUujL7wP"
+    },
+    {
+      "type": "session.step.started",
+      "id": "evt_18a727e20001q2fOAJU4L0u3Ui",
+      "created": 1793324121632,
+      "location": {
+        "directory": "E:\\LLMproject\\oc-probe-20261030T0126\\测试 项目\\proj-a"
+      },
+      "dataKeys": [
+        "sessionID",
+        "agent",
+        "model",
+        "assistantMessageID",
+        "started"
+      ],
+      "dataID": "ses_e758d83f3ffe6VuADtmUujL7wP"
+    },
+    {
+      "type": "session.step.failed",
+      "id": "evt_18a727e23001dlwEshFE3n40rL",
+      "created": 1793324121635,
+      "location": {
+        "directory": "E:\\LLMproject\\oc-probe-20261030T0126\\测试 项目\\proj-a"
+      },
+      "dataKeys": [
+        "sessionID",
+        "assistantMessageID",
+        "error"
+      ],
+      "dataID": "ses_e758d83f3ffe6VuADtmUujL7wP"
+    },
+    {
+      "type": "session.execution.failed",
+      "id": "evt_18a727e26001sZcCaTqDgI1J06",
+      "created": 1793324121638,
+      "dataKeys": [
+        "sessionID",
+        "error"
+      ],
+      "dataID": "ses_e758d83f3ffe6VuADtmUujL7wP"
+    },
+    {
+      "type": "session.execution.started",
+      "id": "evt_18a727e2a001vl0coAP5496aTw",
+      "created": 1793324121642,
+      "dataKeys": [
+        "sessionID"
+      ],
+      "dataID": "ses_e758d83f3ffe6VuADtmUujL7wP"
+    },
+    {
+      "type": "session.execution.succeeded",
+      "id": "evt_18a727e2c001s7m26KjnvJpqgx",
+      "created": 1793324121644,
+      "dataKeys": [
+        "sessionID"
+      ],
+      "dataID": "ses_e758d83f3ffe6VuADtmUujL7wP"
+    }
+  ],
+  "rawTail": [
+    "data: {\"id\":\"evt_18a70b043001cLiptbQsFZMHv7\",\"type\":\"server.connected\",\"data\":{}}",
+    ": heartbeat",
+    "data: {\"id\":\"evt_18a70b065001pq6gkRDVxzaFuS\",\"created\":1793324003429,\"type\":\"shell.created\",\"location\":{\"directory\":\"E:\\\\LLMproject\\\\oc-probe-20261030T0126\\\\测试 项目\\\\proj-a\"},\"data\":{\"info\":{\"id\":\"sh_18a70b05a00185mQuDlOkSYFpj\",\"status\":\"running\",\"command\":\"cat probe-file.txt\",\"cwd\":\"E:\\\\LLMproject\\\\oc-probe-20261030T0126\\\\测试 项目\\\\proj-a\",\"shell\":\"D:\\\\Program Files\\\\Git\\\\bin\\\\bash.exe\",\"file\":\"E:\\\\LLMproject\\\\oc-probe-20261030T0126\\\\xdg-data\\\\opencode\\\\shell\\\\892fab529810f2d046a240ce188e20e25c37fc3d\\\\sh_18a70b05a00185mQuDlOkSYFpj.out\",\"metadata\":{\"sessionID\":\"ses_e758fe756ffePPxP3oaSVsmg4f\",\"background\":true},\"time\":{\"started\":1793324003418}}}}",
+    "data: {\"id\":\"evt_18a70b066001ZCFmMH6HcY3Rk5\",\"created\":1793324003430,\"type\":\"session.shell.started\",\"location\":{\"directory\":\"E:\\\\LLMproject\\\\oc-probe-20261030T0126\\\\测试 项目\\\\proj-a\"},\"data\":{\"sessionID\":\"ses_e758fe756ffePPxP3oaSVsmg4f\",\"shell\":{\"id\":\"sh_18a70b05a00185mQuDlOkSYFpj\",\"status\":\"running\",\"command\":\"cat probe-file.txt\",\"cwd\":\"E:\\\\LLMproject\\\\oc-probe-20261030T0126\\\\测试 项目\\\\proj-a\",\"shell\":\"D:\\\\Program Files\\\\Git\\\\bin\\\\bash.exe\",\"file\":\"E:\\\\LLMproject\\\\oc-probe-20261030T0126\\\\xdg-data\\\\opencode\\\\shell\\\\892fab529810f2d046a240ce188e20e25c37fc3d\\\\sh_18a70b05a00185mQuDlOkSYFpj.out\",\"metadata\":{\"sessionID\":\"ses_e758fe756ffePPxP3oaSVsmg4f\",\"background\":true},\"time\":{\"started\":1793324003418},\"pid\":16152}},\"durable\":{\"aggregateID\":\"ses_e758fe756ffePPxP3oaSVsmg4f\",\"seq\":5,\"version\":1}}",
+    "data: {\"id\":\"evt_18a70b0a5001KvKOcjzJhwjRuj\",\"created\":1793324003493,\"type\":\"shell.exited\",\"location\":{\"directory\":\"E:\\\\LLMproject\\\\oc-probe-20261030T0126\\\\测试 项目\\\\proj-a\"},\"data\":{\"id\":\"sh_18a70b05a00185mQuDlOkSYFpj\",\"exit\":0,\"status\":\"exited\"}}",
+    "data: {\"id\":\"evt_18a70b0a7001uRkR72Y2dIXPY3\",\"created\":1793324003495,\"type\":\"session.shell.ended\",\"location\":{\"directory\":\"E:\\\\LLMproject\\\\oc-probe-20261030T0126\\\\测试 项目\\\\proj-a\"},\"data\":{\"sessionID\":\"ses_e758fe756ffePPxP3oaSVsmg4f\",\"shell\":{\"id\":\"sh_18a70b05a00185mQuDlOkSYFpj\",\"status\":\"exited\",\"command\":\"cat probe-file.txt\",\"cwd\":\"E:\\\\LLMproject\\\\oc-probe-20261030T0126\\\\测试 项目\\\\proj-a\",\"shell\":\"D:\\\\Program Files\\\\Git\\\\bin\\\\bash.exe\",\"file\":\"E:\\\\LLMproject\\\\oc-probe-20261030T0126\\\\xdg-data\\\\opencode\\\\shell\\\\892fab529810f2d046a240ce188e20e25c37fc3d\\\\sh_18a70b05a00185mQuDlOkSYFpj.out\",\"metadata\":{\"sessionID\":\"ses_e758fe756ffePPxP3oaSVsmg4f\",\"background\":true},\"time\":{\"started\":1793324003418,\"completed\":1793324003492},\"pid\":16152,\"exit\":0},\"output\":{\"output\":\"WIN-FS-MARKER-1793323964564\\nsecond line\\n\",\"cursor\":40,\"size\":40,\"truncated\":false}},\"durable\":{\"aggregateID\":\"ses_e758fe756ffePPxP3oaSVsmg4f\",\"seq\":6,\"version\":1}}",
+    "data: {\"id\":\"evt_18a70b0ae001qwzCDyzxT7t31R\",\"created\":1793324003502,\"type\":\"session.inbox.enqueued\",\"location\":{\"directory\":\"E:\\\\LLMproject\\\\oc-probe-20261030T0126\\\\测试 项目\\\\proj-a\"},\"data\":{\"inboxID\":\"msg_18a70b0ad001zAT7njgpBcZz89\",\"sessionID\":\"ses_e758fe756ffePPxP3oaSVsmg4f\",\"item\":{\"type\":\"synthetic\",\"payload\":{\"text\":\"The following shell command was executed by the user:\\n<shell id=\\\"sh_18a70b05a00185mQuDlOkSYFpj\\\" state=\\\"completed\\\" command=\\\"cat probe-file.txt\\\">\\nWIN-FS-MARKER-1793323964564\\nsecond line\\n\\n</shell>\",\"metadata\":{\"source\":\"shell\",\"shellID\":\"sh_18a70b05a00185mQuDlOkSYFpj\",\"state\":\"completed\",\"truncated\":false,\"exit\":0}},\"delivery\":\"steer\"}},\"durable\":{\"aggregateID\":\"ses_e758fe756ffePPxP3oaSVsmg4f\",\"seq\":7,\"version\":1}}",
+    "data: {\"id\":\"evt_18a70b0c3001i4oR974RPQX2kC\",\"created\":1793324003523,\"type\":\"shell.created\",\"location\":{\"directory\":\"E:\\\\LLMproject\\\\oc-probe-20261030T0126\\\\测试 项目\\\\proj-a\"},\"data\":{\"info\":{\"id\":\"sh_18a70b0b8001N6BpNVDWMN7xDy\",\"status\":\"running\",\"command\":\"pwd\",\"cwd\":\"E:\\\\LLMproject\\\\oc-probe-20261030T0126\\\\测试 项目\\\\proj-a\",\"shell\":\"D:\\\\Program Files\\\\Git\\\\bin\\\\bash.exe\",\"file\":\"E:\\\\LLMproject\\\\oc-probe-20261030T0126\\\\xdg-data\\\\opencode\\\\shell\\\\892fab529810f2d046a240ce188e20e25c37fc3d\\\\sh_18a70b0b8001N6BpNVDWMN7xDy.out\",\"metadata\":{\"sessionID\":\"ses_e758fe756ffePPxP3oaSVsmg4f\",\"background\":true},\"time\":{\"started\":1793324003512}}}}",
+    "data: {\"id\":\"evt_18a70b0c30022w4vPMOux0I7Gk\",\"created\":1793324003523,\"type\":\"session.shell.started\",\"location\":{\"directory\":\"E:\\\\LLMproject\\\\oc-probe-20261030T0126\\\\测试 项目\\\\proj-a\"},\"data\":{\"sessionID\":\"ses_e758fe756ffePPxP3oaSVsmg4f\",\"shell\":{\"id\":\"sh_18a70b0b8001N6BpNVDWMN7xDy\",\"status\":\"running\",\"command\":\"pwd\",\"cwd\":\"E:\\\\LLMproject\\\\oc-probe-20261030T0126\\\\测试 项目\\\\proj-a\",\"shell\":\"D:\\\\Program Files\\\\Git\\\\bin\\\\bash.exe\",\"file\":\"E:\\\\LLMproject\\\\oc-probe-20261030T0126\\\\xdg-data\\\\opencode\\\\shell\\\\892fab529810f2d046a240ce188e20e25c37fc3d\\\\sh_18a70b0b8001N6BpNVDWMN7xDy.out\",\"metadata\":{\"sessionID\":\"ses_e758fe756ffePPxP3oaSVsmg4f\",\"background\":true},\"time\":{\"started\":1793324003512},\"pid\":37156}},\"durable\":{\"aggregateID\":\"ses_e758fe756ffePPxP3oaSVsmg4f\",\"seq\":8,\"version\":1}}",
+    "data: {\"id\":\"evt_18a70b0f8001vl5F5U9VrSN5RV\",\"created\":1793324003576,\"type\":\"shell.exited\",\"location\":{\"directory\":\"E:\\\\LLMproject\\\\oc-probe-20261030T0126\\\\测试 项目\\\\proj-a\"},\"data\":{\"id\":\"sh_18a70b0b8001N6BpNVDWMN7xDy\",\"exit\":0,\"status\":\"exited\"}}",
+    "data: {\"id\":\"evt_18a70b0fa001SuTVaqQzim5bZ6\",\"created\":1793324003578,\"type\":\"session.shell.ended\",\"location\":{\"directory\":\"E:\\\\LLMproject\\\\oc-probe-20261030T0126\\\\测试 项目\\\\proj-a\"},\"data\":{\"sessionID\":\"ses_e758fe756ffePPxP3oaSVsmg4f\",\"shell\":{\"id\":\"sh_18a70b0b8001N6BpNVDWMN7xDy\",\"status\":\"exited\",\"command\":\"pwd\",\"cwd\":\"E:\\\\LLMproject\\\\oc-probe-20261030T0126\\\\测试 项目\\\\proj-a\",\"shell\":\"D:\\\\Program Files\\\\Git\\\\bin\\\\bash.exe\",\"file\":\"E:\\\\LLMproject\\\\oc-probe-20261030T0126\\\\xdg-data\\\\opencode\\\\shell\\\\892fab529810f2d046a240ce188e20e25c37fc3d\\\\sh_18a70b0b8001N6BpNVDWMN7xDy.out\",\"metadata\":{\"sessionID\":\"ses_e758fe756ffePPxP3oaSVsmg4f\",\"background\":true},\"time\":{\"started\":1793324003512,\"completed\":1793324003575},\"pid\":37156,\"exit\":0},\"output\":{\"output\":\"/e/LLMproject/oc-probe-20261030T0126/测试 项目/proj-a\\n\",\"cursor\":58,\"size\":58,\"truncated\":false}},\"durable\":{\"aggregateID\":\"ses_e758fe756ffePPxP3oaSVsmg4f\",\"seq\":9,\"version\":1}}",
+    "data: {\"id\":\"evt_18a70b0ff001IGFp4IO2f0STCf\",\"created\":1793324003583,\"type\":\"session.inbox.enqueued\",\"location\":{\"directory\":\"E:\\\\LLMproject\\\\oc-probe-20261030T0126\\\\测试 项目\\\\proj-a\"},\"data\":{\"inboxID\":\"msg_18a70b0fe001gRDAcssh1gHYzu\",\"sessionID\":\"ses_e758fe756ffePPxP3oaSVsmg4f\",\"item\":{\"type\":\"synthetic\",\"payload\":{\"text\":\"The following shell command was executed by the user:\\n<shell id=\\\"sh_18a70b0b8001N6BpNVDWMN7xDy\\\" state=\\\"completed\\\" command=\\\"pwd\\\">\\n/e/LLMproject/oc-probe-20261030T0126/测试 项目/proj-a\\n\\n</shell>\",\"metadata\":{\"source\":\"shell\",\"shellID\":\"sh_18a70b0b8001N6BpNVDWMN7xDy\",\"state\":\"completed\",\"truncated\":false,\"exit\":0}},\"delivery\":\"steer\"}},\"durable\":{\"aggregateID\":\"ses_e758fe756ffePPxP3oaSVsmg4f\",\"seq\":10,\"version\":1}}",
+    "data: {\"id\":\"evt_18a70b5cf0013YwgyXadNgL0bG\",\"created\":1793324004815,\"type\":\"session.created\",\"location\":{\"directory\":\"E:\\\\LLMproject\\\\oc-probe-20261030T0126\\\\测试 项目\\\\proj-a\"},\"data\":{\"sessionID\":\"ses_e758f4a35ffeqtkPbIZ6zNJbdN\",\"slug\":\"lucky-river\",\"version\":\"2.2.0\",\"projectID\":\"892fab529810f2d046a240ce188e20e25c37fc3d\",\"location\":{\"directory\":\"E:\\\\LLMproject\\\\oc-probe-20261030T0126\\\\测试 项目\\\\proj-a\"},\"subpath\":\"\",\"title\":\"WIN-PROBE-SESSION-D\",\"permissions\":[{\"action\":\"bash\",\"resource\":\"*\",\"effect\":\"ask\"},{\"action\":\"edit\",\"resource\":\"*\",\"effect\":\"ask\"}],\"model\":{\"id\":\"big-pickle\",\"providerID\":\"opencode\"}},\"durable\":{\"aggregateID\":\"ses_e758f4a35ffeqtkPbIZ6zNJbdN\",\"seq\":0,\"version\":1}}",
+    "data: {\"id\":\"evt_18a70b5e2001O6nq1j3nwAVStS\",\"created\":1793324004834,\"type\":\"session.inbox.enqueued\",\"location\":{\"directory\":\"E:\\\\LLMproject\\\\oc-probe-20261030T0126\\\\测试 项目\\\\proj-a\"},\"data\":{\"inboxID\":\"msg_18a70b5dd001gjnVFdB3LcmYnC\",\"sessionID\":\"ses_e758f4a35ffeqtkPbIZ6zNJbdN\",\"item\":{\"type\":\"user\",\"payload\":{\"text\":\"WIN-PROBE-PROMPT-1793324003363: Use the bash tool to run exactly: cat probe-file.txt . Then reply with the command output verbatim, including the marker line. Do not do anything else.\"},\"delivery\":\"steer\"}},\"durable\":{\"aggregateID\":\"ses_e758f4a35ffeqtkPbIZ6zNJbdN\",\"seq\":1,\"version\":1}}",
+    "data: {\"id\":\"evt_18a70b5ea001BnxZm3YCK6EYK3\",\"created\":1793324004842,\"type\":\"session.execution.started\",\"data\":{\"sessionID\":\"ses_e758f4a35ffeqtkPbIZ6zNJbdN\"},\"durable\":{\"aggregateID\":\"ses_e758f4a35ffeqtkPbIZ6zNJbdN\",\"seq\":2,\"version\":1}}",
+    "data: {\"id\":\"evt_18a70b618001gpyu6zXokV84oL\",\"created\":1793324004889,\"metadata\":{\"instructions\":{\"initial\":true}},\"type\":\"session.instructions.updated\",\"location\":{\"directory\":\"E:\\\\LLMproject\\\\oc-probe-20261030T0126\\\\测试 项目\\\\proj-a\"},\"data\":{\"sessionID\":\"ses_e758f4a35ffeqtkPbIZ6zNJbdN\",\"delta\":{\"core/codemode\":\"e6428fd7742161f6c3a6c86e53cbbe2c6e4dcc462bbf1a1a07bc4fcbeb9e0b0b\",\"core/skill-guidance\":\"2631f6260a5b13d35f65145bcfc524deba2184dfe377bf8b7fbb927435565bd8\",\"core/date\":\"fde4f0cb76ae7823c3ba14f6e2da2a39b7cddcacd977e35ce396887b1b469d3b\",\"core/environment\":\"d766526a4c971fc79e5976ff4c46943f291e2ff92455cc517d5af1429f14f2ca\"}},\"durable\":{\"aggregateID\":\"ses_e758f4a35ffeqtkPbIZ6zNJbdN\",\"seq\":3,\"version\":2}}",
+    "data: {\"id\":\"evt_18a70b620001nOFJVlXuTL8uRH\",\"created\":1793324004896,\"type\":\"session.inbox.delivered\",\"location\":{\"directory\":\"E:\\\\LLMproject\\\\oc-probe-20261030T0126\\\\测试 项目\\\\proj-a\"},\"data\":{\"sessionID\":\"ses_e758f4a35ffeqtkPbIZ6zNJbdN\",\"inboxID\":\"msg_18a70b5dd001gjnVFdB3LcmYnC\"},\"durable\":{\"aggregateID\":\"ses_e758f4a35ffeqtkPbIZ6zNJbdN\",\"seq\":4,\"version\":1}}",
+    "data: {\"id\":\"evt_18a70c7dc001OboG8nDrXDof3z\",\"created\":1793324009436,\"type\":\"session.step.started\",\"location\":{\"directory\":\"E:\\\\LLMproject\\\\oc-probe-20261030T0126\\\\测试 项目\\\\proj-a\"},\"data\":{\"sessionID\":\"ses_e758f4a35ffeqtkPbIZ6zNJbdN\",\"agent\":\"build\",\"model\":{\"id\":\"big-pickle\",\"providerID\":\"opencode\",\"variant\":\"default\"},\"assistantMessageID\":\"msg_18a70b645001d3RiabgAjJ36M2\",\"started\":1793324004952},\"durable\":{\"aggregateID\":\"ses_e758f4a35ffeqtkPbIZ6zNJbdN\",\"seq\":5,\"version\":1}}",
+    "data: {\"id\":\"evt_18a70c7e3001DNnOzO9ogr1QHs\",\"created\":1793324009443,\"type\":\"session.reasoning.started\",\"location\":{\"directory\":\"E:\\\\LLMproject\\\\oc-probe-20261030T0126\\\\测试 项目\\\\proj-a\"},\"data\":{\"sessionID\":\"ses_e758f4a35ffeqtkPbIZ6zNJbdN\",\"assistantMessageID\":\"msg_18a70b645001d3RiabgAjJ36M2\",\"ordinal\":0,\"native\":{\"reasoningField\":\"reasoning_content\"}},\"durable\":{\"aggregateID\":\"ses_e758f4a35ffeqtkPbIZ6zNJbdN\",\"seq\":6,\"version\":1}}",
+    "data: {\"id\":\"evt_18a70c84d001johpdZ7oZvRmpB\",\"created\":1793324009549,\"type\":\"session.reasoning.delta\",\"location\":{\"directory\":\"E:\\\\LLMproject\\\\oc-probe-20261030T0126\\\\测试 项目\\\\proj-a\"},\"data\":{\"sessionID\":\"ses_e758f4a35ffeqtkPbIZ6zNJbdN\",\"assistantMessageID\":\"msg_18a70b645001d3RiabgAjJ36M2\",\"ordinal\":0,\"delta\":\"The user wants me to run `cat probe-file.txt`. Use shell tool.\\n\\nI should run\"}}",
+    "data: {\"id\":\"evt_18a70c8cf001CvbY7DJ9Q6uO8z\",\"created\":1793324009679,\"type\":\"session.reasoning.delta\",\"location\":{\"directory\":\"E:\\\\LLMproject\\\\oc-probe-20261030T0126\\\\测试 项目\\\\proj-a\"},\"data\":{\"sessionID\":\"ses_e758f4a35ffeqtkPbIZ6zNJbdN\",\"assistantMessageID\":\"msg_18a70b645001d3RiabgAjJ36M2\",\"ordinal\":0,\"delta\":\" exactly that.\"}}",
+    "data: {\"id\":\"evt_18a70c9b4001EYX1RfYnGRjbiy\",\"created\":1793324009909,\"type\":\"session.tool.input.started\",\"location\":{\"directory\":\"E:\\\\LLMproject\\\\oc-probe-20261030T0126\\\\测试 项目\\\\proj-a\"},\"data\":{\"sessionID\":\"ses_e758f4a35ffeqtkPbIZ6zNJbdN\",\"assistantMessageID\":\"msg_18a70b645001d3RiabgAjJ36M2\",\"id\":\"call_00_lxqljes329lgun89754f3qdb\",\"name\":\"shell\"},\"durable\":{\"aggregateID\":\"ses_e758f4a35ffeqtkPbIZ6zNJbdN\",\"seq\":7,\"version\":1}}",
+    "data: {\"id\":\"evt_18a70c9d10013m7JEeTWye2AeW\",\"created\":1793324009938,\"type\":\"session.reasoning.ended\",\"location\":{\"directory\":\"E:\\\\LLMproject\\\\oc-probe-20261030T0126\\\\测试 项目\\\\proj-a\"},\"data\":{\"sessionID\":\"ses_e758f4a35ffeqtkPbIZ6zNJbdN\",\"assistantMessageID\":\"msg_18a70b645001d3RiabgAjJ36M2\",\"ordinal\":0,\"text\":\"The user wants me to run `cat probe-file.txt`. Use shell tool.\\n\\nI should run exactly that.\",\"native\":{\"reasoningField\":\"reasoning_content\"}},\"durable\":{\"aggregateID\":\"ses_e758f4a35ffeqtkPbIZ6zNJbdN\",\"seq\":8,\"version\":1}}",
+    "data: {\"id\":\"evt_18a70c9d60016B1xR47J9Tsx8k\",\"created\":1793324009942,\"type\":\"session.tool.input.ended\",\"location\":{\"directory\":\"E:\\\\LLMproject\\\\oc-probe-20261030T0126\\\\测试 项目\\\\proj-a\"},\"data\":{\"sessionID\":\"ses_e758f4a35ffeqtkPbIZ6zNJbdN\",\"assistantMessageID\":\"msg_18a70b645001d3RiabgAjJ36M2\",\"id\":\"call_00_lxqljes329lgun89754f3qdb\",\"text\":\"{\\\"command\\\": \\\"cat probe-file.txt\\\", \\\"workdir\\\": \\\"E:\\\\\\\\LLMproject\\\\\\\\oc-probe-20261030T0126\\\\\\\\测试 项目\\\\\\\\proj-a\\\"}\"},\"durable\":{\"aggregateID\":\"ses_e758f4a35ffeqtkPbIZ6zNJbdN\",\"seq\":9,\"version\":1}}",
+    "data: {\"id\":\"evt_18a70c9da001Yx5IEJuXsQ0YhG\",\"created\":1793324009946,\"type\":\"session.tool.called\",\"location\":{\"directory\":\"E:\\\\LLMproject\\\\oc-probe-20261030T0126\\\\测试 项目\\\\proj-a\"},\"data\":{\"sessionID\":\"ses_e758f4a35ffeqtkPbIZ6zNJbdN\",\"assistantMessageID\":\"msg_18a70b645001d3RiabgAjJ36M2\",\"id\":\"call_00_lxqljes329lgun89754f3qdb\",\"input\":{\"command\":\"cat probe-file.txt\",\"workdir\":\"E:\\\\LLMproject\\\\oc-probe-20261030T0126\\\\测试 项目\\\\proj-a\"},\"executed\":false},\"durable\":{\"aggregateID\":\"ses_e758f4a35ffeqtkPbIZ6zNJbdN\",\"seq\":10,\"version\":1}}",
+    "data: {\"id\":\"evt_18a70c9df001diu72MFjjRlRMq\",\"created\":1793324009951,\"type\":\"session.step.streamed\",\"location\":{\"directory\":\"E:\\\\LLMproject\\\\oc-probe-20261030T0126\\\\测试 项目\\\\proj-a\"},\"data\":{\"sessionID\":\"ses_e758f4a35ffeqtkPbIZ6zNJbdN\",\"assistantMessageID\":\"msg_18a70b645001d3RiabgAjJ36M2\"},\"durable\":{\"aggregateID\":\"ses_e758f4a35ffeqtkPbIZ6zNJbdN\",\"seq\":11,\"version\":1}}",
+    "data: {\"id\":\"evt_18a70ca56001UlLxq34PIJck3Z\",\"created\":1793324010070,\"type\":\"shell.created\",\"location\":{\"directory\":\"E:\\\\LLMproject\\\\oc-probe-20261030T0126\\\\测试 项目\\\\proj-a\"},\"data\":{\"info\":{\"id\":\"sh_18a70ca4d001Vs9gQfCO6tyEtt\",\"status\":\"running\",\"command\":\"cat probe-file.txt\",\"cwd\":\"E:\\\\LLMproject\\\\oc-probe-20261030T0126\\\\测试 项目\\\\proj-a\",\"shell\":\"D:\\\\Program Files\\\\Git\\\\bin\\\\bash.exe\",\"file\":\"E:\\\\LLMproject\\\\oc-probe-20261030T0126\\\\xdg-data\\\\opencode\\\\shell\\\\892fab529810f2d046a240ce188e20e25c37fc3d\\\\sh_18a70ca4d001Vs9gQfCO6tyEtt.out\",\"metadata\":{\"sessionID\":\"ses_e758f4a35ffeqtkPbIZ6zNJbdN\"},\"time\":{\"started\":1793324010061}}}}",
+    "data: {\"id\":\"evt_18a70ca570014Nc7lQxD14ka2G\",\"created\":1793324010071,\"type\":\"session.tool.progress\",\"location\":{\"directory\":\"E:\\\\LLMproject\\\\oc-probe-20261030T0126\\\\测试 项目\\\\proj-a\"},\"data\":{\"sessionID\":\"ses_e758f4a35ffeqtkPbIZ6zNJbdN\",\"assistantMessageID\":\"msg_18a70b645001d3RiabgAjJ36M2\",\"id\":\"call_00_lxqljes329lgun89754f3qdb\",\"metadata\":{\"shellID\":\"sh_18a70ca4d001Vs9gQfCO6tyEtt\"}}}",
+    "data: {\"id\":\"evt_18a70cac4001pkPq6GW8nSnJ77\",\"created\":1793324010180,\"type\":\"shell.exited\",\"location\":{\"directory\":\"E:\\\\LLMproject\\\\oc-probe-20261030T0126\\\\测试 项目\\\\proj-a\"},\"data\":{\"id\":\"sh_18a70ca4d001Vs9gQfCO6tyEtt\",\"exit\":0,\"status\":\"exited\"}}",
+    "data: {\"id\":\"evt_18a70cac7001i1IKLR9qRE46zI\",\"created\":1793324010183,\"type\":\"session.tool.success\",\"location\":{\"directory\":\"E:\\\\LLMproject\\\\oc-probe-20261030T0126\\\\测试 项目\\\\proj-a\"},\"data\":{\"sessionID\":\"ses_e758f4a35ffeqtkPbIZ6zNJbdN\",\"assistantMessageID\":\"msg_18a70b645001d3RiabgAjJ36M2\",\"id\":\"call_00_lxqljes329lgun89754f3qdb\",\"content\":[{\"type\":\"text\",\"text\":\"WIN-FS-MARKER-1793323964564\\nsecond line\\n\"}],\"metadata\":{\"status\":\"completed\",\"truncated\":false,\"exit\":0},\"executed\":false},\"durable\":{\"aggregateID\":\"ses_e758f4a35ffeqtkPbIZ6zNJbdN\",\"seq\":12,\"version\":2}}",
+    "data: {\"id\":\"evt_18a70cacf001ELCVVnbu3rfzxI\",\"created\":1793324010191,\"type\":\"session.step.ended\",\"location\":{\"directory\":\"E:\\\\LLMproject\\\\oc-probe-20261030T0126\\\\测试 项目\\\\proj-a\"},\"data\":{\"sessionID\":\"ses_e758f4a35ffeqtkPbIZ6zNJbdN\",\"assistantMessageID\":\"msg_18a70b645001d3RiabgAjJ36M2\",\"finish\":\"tool-calls\",\"rawFinish\":\"tool_calls\",\"tokens\":{\"input\":9953,\"output\":80,\"reasoning\":22,\"cache\":{\"read\":256,\"write\":0}},\"cost\":0},\"durable\":{\"aggregateID\":\"ses_e758f4a35ffeqtkPbIZ6zNJbdN\",\"seq\":13,\"version\":1}}",
+    "data: {\"id\":\"evt_18a70cad8001gCF7lv6h0HJTfp\",\"created\":1793324010200,\"type\":\"session.usage.updated\",\"data\":{\"sessionID\":\"ses_e758f4a35ffeqtkPbIZ6zNJbdN\",\"cost\":0,\"tokens\":{\"input\":9953,\"output\":80,\"reasoning\":22,\"cache\":{\"read\":256,\"write\":0}}}}",
+    "data: {\"id\":\"evt_18a70ccc8001oyux60tzIMFDdl\",\"created\":1793324010696,\"type\":\"session.step.started\",\"location\":{\"directory\":\"E:\\\\LLMproject\\\\oc-probe-20261030T0126\\\\测试 项目\\\\proj-a\"},\"data\":{\"sessionID\":\"ses_e758f4a35ffeqtkPbIZ6zNJbdN\",\"agent\":\"build\",\"model\":{\"id\":\"big-pickle\",\"providerID\":\"opencode\",\"variant\":\"default\"},\"assistantMessageID\":\"msg_18a70caec001n14l0xbpeRJftD\",\"started\":1793324010231},\"durable\":{\"aggregateID\":\"ses_e758f4a35ffeqtkPbIZ6zNJbdN\",\"seq\":14,\"version\":1}}",
+    "data: {\"id\":\"evt_18a70ccce001XHCve1ElwS2RS4\",\"created\":1793324010702,\"type\":\"session.step.failed\",\"location\":{\"directory\":\"E:\\\\LLMproject\\\\oc-probe-20261030T0126\\\\测试 项目\\\\proj-a\"},\"data\":{\"sessionID\":\"ses_e758f4a35ffeqtkPbIZ6zNJbdN\",\"assistantMessageID\":\"msg_18a70caec001n14l0xbpeRJftD\",\"error\":{\"type\":\"provider.free-limit\",\"message\":\"Free usage limit reached. Connect a provider or subscribe to OpenCode Go to keep going, or switch models.\",\"status\":429,\"response\":{\"body\":\"{\\\"type\\\":\\\"error\\\",\\\"error\\\":{\\\"type\\\":\\\"FreeUsageLimitError\\\",\\\"message\\\":\\\"Free usage limit reached. Free models work in OpenCode (https://opencode.ai); subscribe to OpenCode Go to keep going: https://opencode.ai/go\\\"}}\"},\"retryAfterMs\":81738000}},\"durable\":{\"aggregateID\":\"ses_e758f4a35ffeqtkPbIZ6zNJbdN\",\"seq\":15,\"version\":1}}",
+    "data: {\"id\":\"evt_18a70ccd8001oEpRGdikrLE667\",\"created\":1793324010712,\"type\":\"session.execution.failed\",\"data\":{\"sessionID\":\"ses_e758f4a35ffeqtkPbIZ6zNJbdN\",\"error\":{\"type\":\"provider.free-limit\",\"message\":\"Free usage limit reached. Connect a provider or subscribe to OpenCode Go to keep going, or switch models.\",\"status\":429,\"response\":{\"body\":\"{\\\"type\\\":\\\"error\\\",\\\"error\\\":{\\\"type\\\":\\\"FreeUsageLimitError\\\",\\\"message\\\":\\\"Free usage limit reached. Free models work in OpenCode (https://opencode.ai); subscribe to OpenCode Go to keep going: https://opencode.ai/go\\\"}}\"},\"retryAfterMs\":81738000}},\"durable\":{\"aggregateID\":\"ses_e758f4a35ffeqtkPbIZ6zNJbdN\",\"seq\":16,\"version\":1}}",
+    ": heartbeat",
+    ": heartbeat",
+    ": heartbeat",
+    ": heartbeat",
+    "data: {\"id\":\"evt_18a71b341001M6PEB1l8cZ7KzS\",\"created\":1793324069697,\"type\":\"session.created\",\"location\":{\"directory\":\"E:\\\\LLMproject\\\\oc-probe-20261030T0126\\\\测试 项目\\\\proj-a\"},\"data\":{\"sessionID\":\"ses_e758e4cc2ffeDpeOiDl7c8lbNP\",\"slug\":\"playful-orchid\",\"version\":\"2.2.0\",\"projectID\":\"892fab529810f2d046a240ce188e20e25c37fc3d\",\"location\":{\"directory\":\"E:\\\\LLMproject\\\\oc-probe-20261030T0126\\\\测试 项目\\\\proj-a\"},\"subpath\":\"\",\"title\":\"WIN-PROBE-SAME-DIR-A2\"},\"durable\":{\"aggregateID\":\"ses_e758e4cc2ffeDpeOiDl7c8lbNP\",\"seq\":0,\"version\":1}}",
+    "data: {\"id\":\"evt_18a71b347001uRzbvjFP9ElFTb\",\"created\":1793324069703,\"type\":\"project.updated\",\"data\":{\"id\":\"892fab529810f2d046a240ce188e20e25c37fc3d\",\"canonical\":\"E:\\\\LLMproject\\\\oc-probe-20261030T0126\\\\测试 项目\\\\proj-a\",\"time\":{\"created\":1793323740113,\"updated\":1793323740113,\"active\":1793324069702},\"sandboxes\":[]}}",
+    "data: {\"id\":\"evt_18a71b34c001BisADwZ8tWyEjR\",\"created\":1793324069708,\"type\":\"session.created\",\"location\":{\"directory\":\"E:\\\\LLMproject\\\\oc-probe-20261030T0126\\\\测试 项目\\\\proj-a\"},\"data\":{\"sessionID\":\"ses_e758e4cb7ffeJcjMNfc0cCvaer\",\"slug\":\"clever-garden\",\"version\":\"2.2.0\",\"projectID\":\"892fab529810f2d046a240ce188e20e25c37fc3d\",\"location\":{\"directory\":\"E:\\\\LLMproject\\\\oc-probe-20261030T0126\\\\测试 项目\\\\proj-a\"},\"subpath\":\"\",\"title\":\"WIN-PROBE-SAME-DIR-B2\"},\"durable\":{\"aggregateID\":\"ses_e758e4cb7ffeJcjMNfc0cCvaer\",\"seq\":0,\"version\":1}}",
+    "data: {\"id\":\"evt_18a71b351002wKuKH5o4mIbtJV\",\"created\":1793324069713,\"type\":\"form.created\",\"location\":{\"directory\":\"E:\\\\LLMproject\\\\oc-probe-20261030T0126\\\\测试 项目\\\\proj-a\"},\"data\":{\"form\":{\"id\":\"frm_18a71b351001CXCSbssVG530IV\",\"sessionID\":\"ses_e758e4cc2ffeDpeOiDl7c8lbNP\",\"title\":\"WIN-PROBE-SAME-DIR-FORM-A2\",\"fields\":[{\"key\":\"pick\",\"title\":\"Pick\",\"type\":\"string\",\"options\":[{\"value\":\"x\",\"label\":\"X\"},{\"value\":\"y\",\"label\":\"Y\"}]}]}}}",
+    "data: {\"id\":\"evt_18a71b355002xaQp0C9xBerb50\",\"created\":1793324069717,\"type\":\"form.created\",\"location\":{\"directory\":\"E:\\\\LLMproject\\\\oc-probe-20261030T0126\\\\测试 项目\\\\proj-a\"},\"data\":{\"form\":{\"id\":\"frm_18a71b355001dqTIaC9r5x3rhn\",\"sessionID\":\"ses_e758e4cb7ffeJcjMNfc0cCvaer\",\"title\":\"WIN-PROBE-SAME-DIR-FORM-B2\",\"fields\":[{\"key\":\"pick\",\"title\":\"Pick\",\"type\":\"string\",\"options\":[{\"value\":\"x\",\"label\":\"X\"},{\"value\":\"y\",\"label\":\"Y\"}]}]}}}",
+    "data: {\"id\":\"evt_18a71b379001WyXeqrjy9tltpt\",\"created\":1793324069753,\"type\":\"form.replied\",\"location\":{\"directory\":\"E:\\\\LLMproject\\\\oc-probe-20261030T0126\\\\测试 项目\\\\proj-a\"},\"data\":{\"id\":\"frm_18a71b351001CXCSbssVG530IV\",\"sessionID\":\"ses_e758e4cc2ffeDpeOiDl7c8lbNP\",\"answer\":{\"pick\":\"x\"}}}",
+    "data: {\"id\":\"evt_18a71b387001etUwHjPRqWVJe7\",\"created\":1793324069767,\"type\":\"form.cancelled\",\"location\":{\"directory\":\"E:\\\\LLMproject\\\\oc-probe-20261030T0126\\\\测试 项目\\\\proj-a\"},\"data\":{\"id\":\"frm_18a71b355001dqTIaC9r5x3rhn\",\"sessionID\":\"ses_e758e4cb7ffeJcjMNfc0cCvaer\"}}",
+    ": heartbeat",
+    ": heartbeat",
+    ": heartbeat",
+    "data: {\"id\":\"evt_18a727c10001tLvqvs2wqVHYdP\",\"created\":1793324121104,\"type\":\"session.created\",\"location\":{\"directory\":\"E:\\\\LLMproject\\\\oc-probe-20261030T0126\\\\测试 项目\\\\proj-a\"},\"data\":{\"sessionID\":\"ses_e758d83f3ffe6VuADtmUujL7wP\",\"slug\":\"gentle-falcon\",\"version\":\"2.2.0\",\"projectID\":\"892fab529810f2d046a240ce188e20e25c37fc3d\",\"location\":{\"directory\":\"E:\\\\LLMproject\\\\oc-probe-20261030T0126\\\\测试 项目\\\\proj-a\"},\"subpath\":\"\",\"title\":\"WIN-PROBE-QUEUE-SESSION\",\"model\":{\"id\":\"big-pickle\",\"providerID\":\"opencode\"}},\"durable\":{\"aggregateID\":\"ses_e758d83f3ffe6VuADtmUujL7wP\",\"seq\":0,\"version\":1}}",
+    "data: {\"id\":\"evt_18a727c1a001tISlirEqYUBeeD\",\"created\":1793324121114,\"type\":\"session.inbox.enqueued\",\"location\":{\"directory\":\"E:\\\\LLMproject\\\\oc-probe-20261030T0126\\\\测试 项目\\\\proj-a\"},\"data\":{\"inboxID\":\"msg_18a727c18001GxnwmQlqSQ6gpm\",\"sessionID\":\"ses_e758d83f3ffe6VuADtmUujL7wP\",\"item\":{\"type\":\"user\",\"payload\":{\"text\":\"WIN-PROBE-QUEUE-1793324121091-BLOCKER: Reply with BLOCKER only.\"},\"delivery\":\"steer\"}},\"durable\":{\"aggregateID\":\"ses_e758d83f3ffe6VuADtmUujL7wP\",\"seq\":1,\"version\":1}}",
+    "data: {\"id\":\"evt_18a727c1c001SHD3A0dGUS02xH\",\"created\":1793324121116,\"type\":\"session.execution.started\",\"data\":{\"sessionID\":\"ses_e758d83f3ffe6VuADtmUujL7wP\"},\"durable\":{\"aggregateID\":\"ses_e758d83f3ffe6VuADtmUujL7wP\",\"seq\":2,\"version\":1}}",
+    "data: {\"id\":\"evt_18a727c23001g5lcVPfEUGNfHJ\",\"created\":1793324121123,\"metadata\":{\"instructions\":{\"initial\":true}},\"type\":\"session.instructions.updated\",\"location\":{\"directory\":\"E:\\\\LLMproject\\\\oc-probe-20261030T0126\\\\测试 项目\\\\proj-a\"},\"data\":{\"sessionID\":\"ses_e758d83f3ffe6VuADtmUujL7wP\",\"delta\":{\"core/codemode\":\"e6428fd7742161f6c3a6c86e53cbbe2c6e4dcc462bbf1a1a07bc4fcbeb9e0b0b\",\"core/skill-guidance\":\"2631f6260a5b13d35f65145bcfc524deba2184dfe377bf8b7fbb927435565bd8\",\"core/date\":\"fde4f0cb76ae7823c3ba14f6e2da2a39b7cddcacd977e35ce396887b1b469d3b\",\"core/environment\":\"d766526a4c971fc79e5976ff4c46943f291e2ff92455cc517d5af1429f14f2ca\"}},\"durable\":{\"aggregateID\":\"ses_e758d83f3ffe6VuADtmUujL7wP\",\"seq\":3,\"version\":2}}",
+    "data: {\"id\":\"evt_18a727c260017lDsS8YFbU81RJ\",\"created\":1793324121126,\"type\":\"session.inbox.delivered\",\"location\":{\"directory\":\"E:\\\\LLMproject\\\\oc-probe-20261030T0126\\\\测试 项目\\\\proj-a\"},\"data\":{\"sessionID\":\"ses_e758d83f3ffe6VuADtmUujL7wP\",\"inboxID\":\"msg_18a727c18001GxnwmQlqSQ6gpm\"},\"durable\":{\"aggregateID\":\"ses_e758d83f3ffe6VuADtmUujL7wP\",\"seq\":4,\"version\":1}}",
+    "data: {\"id\":\"evt_18a727c39001bQTh98y5VMHnNv\",\"created\":1793324121145,\"type\":\"session.inbox.enqueued\",\"location\":{\"directory\":\"E:\\\\LLMproject\\\\oc-probe-20261030T0126\\\\测试 项目\\\\proj-a\"},\"data\":{\"inboxID\":\"msg_18a727c380010JhR5bYDsejwvo\",\"sessionID\":\"ses_e758d83f3ffe6VuADtmUujL7wP\",\"item\":{\"type\":\"user\",\"payload\":{\"text\":\"WIN-PROBE-QUEUE-1793324121091-QUEUED-CANCEL-ME\"},\"delivery\":\"queue\"}},\"durable\":{\"aggregateID\":\"ses_e758d83f3ffe6VuADtmUujL7wP\",\"seq\":5,\"version\":1}}",
+    "data: {\"id\":\"evt_18a727c40001Yzjj8CrX2V2Ho2\",\"created\":1793324121152,\"type\":\"session.inbox.cancelled\",\"data\":{\"sessionID\":\"ses_e758d83f3ffe6VuADtmUujL7wP\",\"inboxID\":\"msg_18a727c380010JhR5bYDsejwvo\"},\"durable\":{\"aggregateID\":\"ses_e758d83f3ffe6VuADtmUujL7wP\",\"seq\":6,\"version\":1}}",
+    "data: {\"id\":\"evt_18a727e20001q2fOAJU4L0u3Ui\",\"created\":1793324121632,\"type\":\"session.step.started\",\"location\":{\"directory\":\"E:\\\\LLMproject\\\\oc-probe-20261030T0126\\\\测试 项目\\\\proj-a\"},\"data\":{\"sessionID\":\"ses_e758d83f3ffe6VuADtmUujL7wP\",\"agent\":\"build\",\"model\":{\"id\":\"big-pickle\",\"providerID\":\"opencode\",\"variant\":\"default\"},\"assistantMessageID\":\"msg_18a727c2d001t4b6UuvLl6EMzF\",\"started\":1793324121138},\"durable\":{\"aggregateID\":\"ses_e758d83f3ffe6VuADtmUujL7wP\",\"seq\":7,\"version\":1}}",
+    "data: {\"id\":\"evt_18a727e23001dlwEshFE3n40rL\",\"created\":1793324121635,\"type\":\"session.step.failed\",\"location\":{\"directory\":\"E:\\\\LLMproject\\\\oc-probe-20261030T0126\\\\测试 项目\\\\proj-a\"},\"data\":{\"sessionID\":\"ses_e758d83f3ffe6VuADtmUujL7wP\",\"assistantMessageID\":\"msg_18a727c2d001t4b6UuvLl6EMzF\",\"error\":{\"type\":\"provider.free-limit\",\"message\":\"Free usage limit reached. Connect a provider or subscribe to OpenCode Go to keep going, or switch models.\",\"status\":429,\"response\":{\"body\":\"{\\\"type\\\":\\\"error\\\",\\\"error\\\":{\\\"type\\\":\\\"FreeUsageLimitError\\\",\\\"message\\\":\\\"Free usage limit reached. Free models work in OpenCode (https://opencode.ai); subscribe to OpenCode Go to keep going: https://opencode.ai/go\\\"}}\"},\"retryAfterMs\":81627000}},\"durable\":{\"aggregateID\":\"ses_e758d83f3ffe6VuADtmUujL7wP\",\"seq\":8,\"version\":1}}",
+    "data: {\"id\":\"evt_18a727e26001sZcCaTqDgI1J06\",\"created\":1793324121638,\"type\":\"session.execution.failed\",\"data\":{\"sessionID\":\"ses_e758d83f3ffe6VuADtmUujL7wP\",\"error\":{\"type\":\"provider.free-limit\",\"message\":\"Free usage limit reached. Connect a provider or subscribe to OpenCode Go to keep going, or switch models.\",\"status\":429,\"response\":{\"body\":\"{\\\"type\\\":\\\"error\\\",\\\"error\\\":{\\\"type\\\":\\\"FreeUsageLimitError\\\",\\\"message\\\":\\\"Free usage limit reached. Free models work in OpenCode (https://opencode.ai); subscribe to OpenCode Go to keep going: https://opencode.ai/go\\\"}}\"},\"retryAfterMs\":81627000}},\"durable\":{\"aggregateID\":\"ses_e758d83f3ffe6VuADtmUujL7wP\",\"seq\":9,\"version\":1}}",
+    "data: {\"id\":\"evt_18a727e2a001vl0coAP5496aTw\",\"created\":1793324121642,\"type\":\"session.execution.started\",\"data\":{\"sessionID\":\"ses_e758d83f3ffe6VuADtmUujL7wP\"},\"durable\":{\"aggregateID\":\"ses_e758d83f3ffe6VuADtmUujL7wP\",\"seq\":10,\"version\":1}}",
+    "data: {\"id\":\"evt_18a727e2c001s7m26KjnvJpqgx\",\"created\":1793324121644,\"type\":\"session.execution.succeeded\",\"data\":{\"sessionID\":\"ses_e758d83f3ffe6VuADtmUujL7wP\"},\"durable\":{\"aggregateID\":\"ses_e758d83f3ffe6VuADtmUujL7wP\",\"seq\":11,\"version\":1}}"
+  ]
+}

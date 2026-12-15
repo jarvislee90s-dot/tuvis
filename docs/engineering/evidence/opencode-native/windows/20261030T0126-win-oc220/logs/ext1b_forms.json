@@ -1,0 +1,339 @@
+{
+  "runId": "EXT1B-1793336090560",
+  "startedAt": "2026-10-30T04:54:50.560Z",
+  "cases": [
+    {
+      "name": "effect-partial",
+      "note": "maxItems=2 违规一次 + 修正一次：是否存在部分生效",
+      "createStatus": 200,
+      "formId": "frm_18b291fd2001zdXN4JLVNld53M",
+      "steps": [
+        {
+          "answer": {
+            "s": "ok",
+            "n": 5,
+            "b": true,
+            "m": [
+              "a",
+              "b",
+              "c"
+            ]
+          },
+          "status": 400,
+          "error": "FormInvalidAnswerError:Too many selections for form field: m",
+          "state": {
+            "status": "pending"
+          }
+        },
+        {
+          "answer": {
+            "s": "ok",
+            "n": 5,
+            "b": true,
+            "m": [
+              "a"
+            ]
+          },
+          "status": 204,
+          "error": null,
+          "state": {
+            "status": "answered",
+            "answer": {
+              "s": "ok",
+              "n": 5,
+              "b": true,
+              "m": [
+                "a"
+              ]
+            }
+          }
+        }
+      ]
+    },
+    {
+      "name": "external-ack-true",
+      "note": "external 字段各种 ack 形状",
+      "createStatus": 200,
+      "formId": "frm_18b291fdf001tcHdKdMbBtCk5F",
+      "steps": [
+        {
+          "answer": {
+            "q0": true
+          },
+          "status": 204,
+          "error": null,
+          "state": {
+            "status": "answered",
+            "answer": {
+              "q0": true
+            }
+          }
+        },
+        {
+          "answer": {
+            "q0": "true"
+          },
+          "status": 409,
+          "error": "FormAlreadySettledError:Form already settled: frm_18b291fdf001tcHdKdMbBtCk5F",
+          "state": {
+            "status": "answered",
+            "answer": {
+              "q0": true
+            }
+          }
+        },
+        {
+          "answer": {
+            "q0": {
+              "acknowledged": true
+            }
+          },
+          "status": 400,
+          "error": "InvalidRequestError:Expected Form.Value\n  at [\"answer\"][\"q0\"]",
+          "state": {
+            "status": "answered",
+            "answer": {
+              "q0": true
+            }
+          }
+        },
+        {
+          "answer": {
+            "acknowledged": true
+          },
+          "status": 409,
+          "error": "FormAlreadySettledError:Form already settled: frm_18b291fdf001tcHdKdMbBtCk5F",
+          "state": {
+            "status": "answered",
+            "answer": {
+              "q0": true
+            }
+          }
+        },
+        {
+          "answer": {
+            "q0": [
+              "ack"
+            ]
+          },
+          "status": 409,
+          "error": "FormAlreadySettledError:Form already settled: frm_18b291fdf001tcHdKdMbBtCk5F",
+          "state": {
+            "status": "answered",
+            "answer": {
+              "q0": true
+            }
+          }
+        }
+      ]
+    },
+    {
+      "name": "external-plus-required",
+      "note": "external 与必答题同组：能否整组提交",
+      "formId": "frm_18b291ffa001JK5HgvVLJCHR6L",
+      "steps": [
+        {
+          "answer": {
+            "q1": "x",
+            "q0": true
+          },
+          "status": 204,
+          "error": null,
+          "state": {
+            "status": "answered",
+            "answer": {
+              "q1": "x",
+              "q0": true
+            }
+          }
+        }
+      ]
+    },
+    {
+      "name": "when-forward-ref",
+      "note": "when 引用后面的字段",
+      "createStatus": 400,
+      "createBody": {
+        "_tag": "InvalidRequestError",
+        "message": "Form field condition must reference an earlier field: q1 -> q2",
+        "field": "fields"
+      }
+    },
+    {
+      "name": "when-two-conditions-or",
+      "note": "when 两条件 case-sensitive 判定",
+      "createStatus": 200,
+      "formId": "frm_18b292002001cZ54G96pswoeqM",
+      "steps": [
+        {
+          "answer": {
+            "g1": "yes",
+            "g2": "no",
+            "q9": "x"
+          },
+          "status": 400,
+          "error": "FormInvalidAnswerError:Form field is not active: q9",
+          "state": {
+            "status": "pending"
+          }
+        }
+      ]
+    },
+    {
+      "name": "multi-empty-options",
+      "note": "options 为空数组且必选",
+      "createStatus": 200,
+      "formId": "frm_18b2920060016UWauEvCVlVI5X",
+      "steps": [
+        {
+          "answer": {
+            "q0": [
+              "x"
+            ]
+          },
+          "status": 400,
+          "error": "FormInvalidAnswerError:Invalid option for form field: q0",
+          "state": {
+            "status": "pending"
+          }
+        },
+        {
+          "answer": {
+            "q0": []
+          },
+          "status": 400,
+          "error": "FormInvalidAnswerError:Missing required form field: q0",
+          "state": {
+            "status": "pending"
+          }
+        }
+      ]
+    },
+    {
+      "name": "string-empty-options-custom-false",
+      "note": "options 空 + custom=false",
+      "createStatus": 200,
+      "formId": "frm_18b29200f001t69QCsVnbu1FQL",
+      "steps": [
+        {
+          "answer": {
+            "q0": "x"
+          },
+          "status": 400,
+          "error": "FormInvalidAnswerError:Invalid option for form field: q0",
+          "state": {
+            "status": "pending"
+          }
+        }
+      ]
+    },
+    {
+      "name": "string-custom-true-free",
+      "note": "custom=true 自由文本",
+      "createStatus": 200,
+      "formId": "frm_18b292012001YoO6kGqdfAXkrn",
+      "steps": [
+        {
+          "answer": {
+            "q0": "zzz"
+          },
+          "status": 204,
+          "error": null,
+          "state": {
+            "status": "answered",
+            "answer": {
+              "q0": "zzz"
+            }
+          }
+        }
+      ]
+    },
+    {
+      "name": "number-infinity-bounds",
+      "create": 200,
+      "createError": null,
+      "steps": [
+        {
+          "value": -999999,
+          "status": 204,
+          "error": null,
+          "state": {
+            "status": "answered",
+            "answer": {
+              "q0": -999999
+            }
+          }
+        }
+      ]
+    },
+    {
+      "name": "duplicate-keys",
+      "note": "同 key 两个字段",
+      "createStatus": 400,
+      "createBody": {
+        "_tag": "InvalidRequestError",
+        "message": "Duplicate form field key: q0",
+        "field": "fields"
+      }
+    },
+    {
+      "name": "envelope-wrong-key",
+      "note": "把 answer 写成 answers",
+      "formId": "frm_18b29201b0011Q7diLMNJcUq2J",
+      "status": 400,
+      "body": {
+        "_tag": "InvalidRequestError",
+        "message": "Missing key\n  at [\"answer\"]",
+        "kind": "Payload"
+      }
+    },
+    {
+      "name": "envelope-extra-field",
+      "note": "answer 外加未知字段",
+      "formId": "frm_18b29201b0011Q7diLMNJcUq2J",
+      "status": 204,
+      "state": {
+        "status": "answered",
+        "answer": {
+          "q0": "x"
+        }
+      }
+    },
+    {
+      "name": "delete-after-answered",
+      "formId": "frm_18b292064001aALbJOXBAH3ZcL",
+      "deleteStatus": 409,
+      "deleteBody": {
+        "_tag": "FormAlreadySettledError",
+        "id": "frm_18b292064001aALbJOXBAH3ZcL",
+        "message": "Form already settled: frm_18b292064001aALbJOXBAH3ZcL"
+      },
+      "stateAfterDelete": {
+        "status": "answered",
+        "answer": {
+          "q0": "x"
+        }
+      }
+    }
+  ],
+  "session": {
+    "status": 200,
+    "id": "ses_e74d6e039ffeDfIbkdJPmTaqAC"
+  },
+  "listChecks": {
+    "sessionScoped": {
+      "status": 200,
+      "count": 3
+    },
+    "globalNoLocation": {
+      "status": 200,
+      "count": 0,
+      "sample": []
+    },
+    "globalWithLocation": {
+      "status": 200,
+      "count": 28
+    }
+  },
+  "endedAt": "2026-10-30T04:54:50.761Z"
+}

@@ -1,0 +1,266 @@
+{
+  "generatedAt": "2026-10-31T15:08:59.571Z",
+  "handoff": "Windows 协议证据 → Mac 侧离线回放与归因（不重跑真实回合、不修改用户环境）",
+  "task": "OpenCode Windows 原生接口证据收口（2026-10-31）",
+  "runId": "20261030T0126-win-oc220",
+  "closeoutReport": "windows-closeout-20261031.md（本包为其 §7 交付物；未完成项见其 §9）",
+  "probedVersions": [
+    "2.2.0 (round 1)",
+    "2.2.2 (rounds 2-6)"
+  ],
+  "liveVersionVerifiedAt": {
+    "when": "2026-10-31T04:07Z",
+    "source": "GET /api/info on the user service（只读）",
+    "version": "2.2.2",
+    "discipline": "未停止/未重启用户服务；未改 ACL 或更新策略；未升级降级工具；探针环境 OPENCODE_DISABLE_AUTOUPDATE=1"
+  },
+  "isolationOfProbeEnv": {
+    "autoupdateDisabled": true,
+    "method": "XDG_CONFIG/DATA/STATE/CACHE + TEMP/TMP 指向测试根；opencode debug paths 逐项核对（home 仍为真实用户目录）",
+    "ports": "测试实例 28933 / 28935 / 28936，与用户 28894 分离"
+  },
+  "contractStats": {
+    "openapi_2_2_0": {
+      "pathCount": 130,
+      "schemaCount": 337,
+      "operations": 156,
+      "openapi": "3.1.0",
+      "title": "opencode HttpApi",
+      "infoVersion": "0.0.1"
+    },
+    "openapi_2_2_2": {
+      "pathCount": 134,
+      "schemaCount": 350,
+      "operations": 162,
+      "openapi": "3.1.0",
+      "title": "opencode HttpApi",
+      "infoVersion": "0.0.1"
+    },
+    "formFieldTypes": [
+      "string",
+      "number",
+      "integer",
+      "boolean",
+      "multiselect",
+      "external"
+    ],
+    "attachmentLimitBytes": 20971520,
+    "attachmentLimitScope": "per file（无请求级总量上限）",
+    "messagePageLimit": 200
+  },
+  "files": [
+    {
+      "file": "01-results.json",
+      "bytes": 102904,
+      "sha256": "a56253599a8993200edeefc87e93bb894704ebb0f75fe970fa706bdb8e7cbc80",
+      "purpose": "五轮 + 第六轮结构化事实（closeout §2 索引引用的同一份）",
+      "missing": false,
+      "jsonParseable": true,
+      "parseError": null
+    },
+    {
+      "file": "02-openapi-2.2.0.json",
+      "bytes": 318080,
+      "sha256": "b1f2a83ae35e8d00dd9dd366bda0b3785459e465432f8c887570ac3acb87aaf9",
+      "purpose": "实际 OpenAPI 原文 2.2.0（第一轮，带认证取回）",
+      "missing": false,
+      "jsonParseable": true,
+      "parseError": null
+    },
+    {
+      "file": "03-openapi-2.2.2.json",
+      "bytes": 334057,
+      "sha256": "36123de659d9cc9419f36dce2ba23ac8224aeeb0cf8941861a774177fb90612f",
+      "purpose": "实际 OpenAPI 原文 2.2.2（固定版本）",
+      "missing": false,
+      "jsonParseable": true,
+      "parseError": null
+    },
+    {
+      "file": "04-schema-subset.json",
+      "bytes": 72052,
+      "sha256": "73957f8c33a8d4f089e47e686b8fcc3749d5b44ce7d2a7a9d750ca9abe24f815",
+      "purpose": "首批 24 操作 / 65 schema 子集 + 2.2.2 相对 2.0.22 新增 schema 原文",
+      "missing": false,
+      "jsonParseable": true,
+      "parseError": null
+    },
+    {
+      "file": "05-pagination.json",
+      "bytes": 8746,
+      "sha256": "9d6c5665ef8e190c107aed5858fe7aca67d4b7239d49341e6b78d7c9d9d2d635",
+      "purpose": "消息分页：请求 / 响应 / token 解码 / 终止条件 / 边界与陷阱",
+      "missing": false,
+      "jsonParseable": true,
+      "parseError": null
+    },
+    {
+      "file": "06-attachments.json",
+      "bytes": 10735,
+      "sha256": "2dae0b9cf75780eb2f8d7055616fb0fa786ed041c5cb3e85be065b468eb765af",
+      "purpose": "附件：URI 形态、原生回包形状、体积与上限口径、MIME 嗅探",
+      "missing": false,
+      "jsonParseable": true,
+      "parseError": null
+    },
+    {
+      "file": "07-restart.json",
+      "bytes": 10379,
+      "sha256": "dce9311a3dfcce0b8babcba844a6466ef48a3f253f1319b02f1f1c76a97c3110",
+      "purpose": "重启前后身份、凭据是否变化、pending/saved 是否保留（5 样本）",
+      "missing": false,
+      "jsonParseable": true,
+      "parseError": null
+    },
+    {
+      "file": "08-form-permission.json",
+      "bytes": 4660,
+      "sha256": "9f05c1030fca48b87e2b6c42043c2542dbed8429fee24e782913f58c16f0fe18",
+      "purpose": "form/permission 的 sessionID、location、终态、错误码语义、并发结果",
+      "missing": false,
+      "jsonParseable": true,
+      "parseError": null
+    },
+    {
+      "file": "09-other-facts.json",
+      "bytes": 42519,
+      "sha256": "00f800c0f9493fe1fc8253b0463dc920e41be806f5e7bb2d278f4bdec1108331",
+      "purpose": "隔离、认证、事件流、队列、shell action、路径语义、运行控制观测",
+      "missing": false,
+      "jsonParseable": true,
+      "parseError": null
+    },
+    {
+      "file": "10-scripts-README.md",
+      "bytes": 1367,
+      "sha256": "1bc641b887d7df45344ec00eaac2b31c3210af1df901ff6c6c6617a47620a19e",
+      "purpose": "复现脚本清单与纪律（脚本在 scripts/）",
+      "missing": false,
+      "jsonParseable": true,
+      "parseError": null
+    },
+    {
+      "file": "windows-closeout-20261031.md",
+      "bytes": 41953,
+      "sha256": "6120a0c3c1c7ff635b84901a91e2a85e282368ea52aef8e8b9a8e97f1a95d392",
+      "jsonParseable": null,
+      "missing": false,
+      "purpose": "收口报告（§2 结论索引含版本/样本/证据；§4 三态清单；§5 版本与平台归因；§9 交回 Mac 的执行清单）"
+    }
+  ],
+  "scripts": {
+    "count": 46,
+    "dir": "scripts/",
+    "listing": [
+      "add_round4_results.cjs",
+      "add_round5_results.cjs",
+      "add_round6.cjs",
+      "annotate_stale.cjs",
+      "api.cjs",
+      "build_bundle.cjs",
+      "check_reg.cjs",
+      "cleanup4.ps1",
+      "cleanup4b.ps1",
+      "cleanup4_fs.cjs",
+      "cleanup5.ps1",
+      "ext10_events.cjs",
+      "ext11_gaps.cjs",
+      "ext12_restart_persistence.cjs",
+      "ext13_persistence.cjs",
+      "ext14_attach_limits.cjs",
+      "ext15_real_samples.cjs",
+      "ext16_attach_types.cjs",
+      "ext17_handover_race.cjs",
+      "ext18_late_interrupt.cjs",
+      "ext19_multi_attach.cjs",
+      "ext1b_forms.cjs",
+      "ext1_forms.cjs",
+      "ext20_reply_shape.cjs",
+      "ext2b_permission.cjs",
+      "ext2_permission.cjs",
+      "ext3_synthetic_inbox.cjs",
+      "ext4_attach_events.cjs",
+      "ext5_misc.cjs",
+      "ext6a_cursor.cjs",
+      "ext6b_paging.cjs",
+      "ext6_cursor_sse.cjs",
+      "ext7_real_turn.cjs",
+      "ext8b_paging_log.cjs",
+      "ext8c_scalar_cursor.cjs",
+      "ext8d_big_history.cjs",
+      "ext9_serve_mode.ps1",
+      "finalize_bundle.cjs",
+      "launch_ext.ps1",
+      "normalize_encoding.cjs",
+      "repair_round4.cjs",
+      "sanitize_round4.cjs",
+      "scan_bundle_sensitive.cjs",
+      "start_server.ps1",
+      "summarize.cjs",
+      "verify_round4.cjs"
+    ]
+  },
+  "sanitization": {
+    "applied": {
+      "idsCollapsed": 69,
+      "tokensRedacted": 2,
+      "passwordValuesRedacted": 14,
+      "base64Redacted": 0,
+      "headerValuesRedacted": 4
+    },
+    "rules": [
+      "原生 ID（ses_/msg_/per_/frm_/psv_/evt_）只保留前缀 + 省略号：可跨文件对照，不可还原",
+      "游标 base64 token 与任何长 base64 段替换为占位符（结构见 05-pagination.json 的 decodedExample）",
+      "密码的 sha256 前缀值删除，只保留比较结论（passwordHashUnchanged / oldCredentialStillWorks 等布尔与状态码）",
+      "不包含 service.json 原文、Authorization/Cookie 头、密码值、用户真实会话标题或目录、附件 base64 内容"
+    ],
+    "neverIncluded": [
+      "password 值",
+      "service.json 原文",
+      "用户真实会话内容（ext7_preflight 已脱敏且未入包）"
+    ],
+    "scannerAdvice": "扫描请针对“值”而非“键名”：passwordLength=43、状态码与 schema 定义均为允许项"
+  },
+  "expectedSensitiveKeyNames": {
+    "reason": "02/03 是 OpenAPI 原文（本请求要求必须包含）。其中命中 password/authorization/token/secret/client_secret 的项全部是路径名或 schema 字段名定义，不含任何凭据值。",
+    "files": [
+      "02-openapi-2.2.0.json",
+      "03-openapi-2.2.2.json"
+    ],
+    "examples": [
+      "/api/experimental/client-mcp/token（路径名）",
+      "/api/pty/{ptyID}/connect-token（路径名）",
+      "components.schemas.Mcp.OAuthConfigEncoded.properties.client_secret（类型定义 string，无值）",
+      "components.schemas.TokenUsage.Info（token 用量计数字段）"
+    ],
+    "suggestedCheck": "对 02/03 排除键名匹配，只断言不存在等于真实凭据的值"
+  },
+  "knownFalsePositives": {
+    "why": "scripts/ 目录里保留少量合成字面量，它们是 404/存在性负例测试的输入，删掉就无法复现；数据文件（01/05/06/07/08/09）中不存在任何真实 ID 原文",
+    "syntheticIdsInScripts": [
+      "ses_nonexistent000000000000",
+      "msg_00000000000000000000000000",
+      "msg_0000000000000000000000unknown",
+      "per_000000000000zzzzzzzzzzzz"
+    ],
+    "whereUsed": "ext2b/ext3/ext5 的未知会话/未知消息/未知审批请求负例",
+    "realmText": "scripts 与报告正文里的 WWW-Authenticate realm 文本是公开可获得质询串（未认证即可拿到），不含凭据；数据文件中的响应值已按规则替换为 realm=<redacted>"
+  },
+  "verification": {
+    "howToJson": "python -m json.tool <file> > NUL；files[].jsonParseable 为本包自检结果",
+    "sha256Algorithm": "sha256(整个文件字节)，对应 files[].sha256"
+  },
+  "whatMacShouldDo": [
+    "校验 files[] 齐全、sha256 一致、jsonParseable 全为 true",
+    "比对 contractStats 与 closeout 声明（路径数 / 6 种字段类型 / 20 MiB 与 200 条上限）",
+    "按 closeout §9.1 的 A1-A5 做当前解析器与契约的离线回放",
+    "按 §9.2 的 B1-B4 在 Mac 当前版本复跑，定性版本差异与平台差异",
+    "输出“Windows 协议材料已核 / 需平台修复项 / 仍未证项”，不写 Windows 产品 PASS"
+  ],
+  "contentsNote": "包内 11 项：9 个数据/schema 文件 + 2 份 OpenAPI 原文 + 脚本目录 + 收口报告；ID 均为前缀形式，可直接跨文件对照但不可还原",
+  "receiverChecks": [
+    "python -m json.tool 对每个 .json 均通过（已在本机 Python 3.14.6 验证）",
+    "sha256 对整个文件字节计算，与 files[].sha256 一致（已自检）",
+    "敏感键扫描请针对值而非键名：02/03 为 OpenAPI 原文，其中的 token/secret/client_secret 命中项均为路径名或 schema 定义，见 expectedSensitiveKeyNames"
+  ]
+}

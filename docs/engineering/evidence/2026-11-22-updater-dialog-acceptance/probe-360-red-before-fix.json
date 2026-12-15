@@ -1,0 +1,311 @@
+{
+  "360x360": {
+    "desc": {
+      "top": 59,
+      "bottom": 191,
+      "left": 33,
+      "right": 327,
+      "h": 132,
+      "w": 294
+    },
+    "descScroll": [
+      176,
+      132,
+      0
+    ],
+    "descOverflow": "auto",
+    "notes": {
+      "top": 163,
+      "bottom": 211,
+      "left": 33,
+      "right": 327,
+      "h": 48,
+      "w": 294
+    },
+    "notesScroll": [
+      218,
+      48,
+      0
+    ],
+    "notesMaxH": "224px",
+    "footer": {
+      "top": 203,
+      "bottom": 327,
+      "left": 33,
+      "right": 327,
+      "h": 124,
+      "w": 294
+    },
+    "hintP": [
+      {
+        "text": "完整说明可滚动查看",
+        "rect": {
+          "top": 219,
+          "bottom": 234.7,
+          "left": 33,
+          "right": 327,
+          "h": 15.7,
+          "w": 294
+        }
+      }
+    ],
+    "ps": [
+      {
+        "text": "新版本 0.5.0-beta.1 可用 · 当前 0.4.1 · 发布于 202",
+        "rect": {
+          "top": 59,
+          "bottom": 99,
+          "left": 33,
+          "right": 327,
+          "h": 40,
+          "w": 294
+        }
+      },
+      {
+        "text": "更新说明：",
+        "rect": {
+          "top": 135,
+          "bottom": 155,
+          "left": 33,
+          "right": 327,
+          "h": 20,
+          "w": 294
+        }
+      },
+      {
+        "text": "预发布：远程操控试验性开放。",
+        "rect": {
+          "top": 201,
+          "bottom": 223.8,
+          "left": 59,
+          "right": 315,
+          "h": 22.8,
+          "w": 256
+        }
+      },
+      {
+        "text": "完整说明可滚动查看",
+        "rect": {
+          "top": 219,
+          "bottom": 234.7,
+          "left": 33,
+          "right": 327,
+          "h": 15.7,
+          "w": 294
+        }
+      }
+    ],
+    "hintInDescViewport": false,
+    "noteInDescViewport": {
+      "topVisible": true,
+      "bottomVisible": false,
+      "visiblePart": 28
+    }
+  },
+  "480x390": {
+    "desc": {
+      "top": 59,
+      "bottom": 309,
+      "left": 33,
+      "right": 447,
+      "h": 250,
+      "w": 414
+    },
+    "descScroll": [
+      250,
+      250,
+      0
+    ],
+    "descOverflow": "auto",
+    "notes": {
+      "top": 143,
+      "bottom": 285.3,
+      "left": 33,
+      "right": 447,
+      "h": 142.3,
+      "w": 414
+    },
+    "notesScroll": [
+      218,
+      142,
+      0
+    ],
+    "notesMaxH": "224px",
+    "footer": {
+      "top": 321,
+      "bottom": 357,
+      "left": 33,
+      "right": 447,
+      "h": 36,
+      "w": 414
+    },
+    "hintP": [
+      {
+        "text": "完整说明可滚动查看",
+        "rect": {
+          "top": 293.3,
+          "bottom": 309,
+          "left": 33,
+          "right": 447,
+          "h": 15.7,
+          "w": 414
+        }
+      }
+    ],
+    "ps": [
+      {
+        "text": "新版本 0.5.0-beta.1 可用 · 当前 0.4.1 · 发布于 202",
+        "rect": {
+          "top": 59,
+          "bottom": 79,
+          "left": 33,
+          "right": 447,
+          "h": 20,
+          "w": 414
+        }
+      },
+      {
+        "text": "更新说明：",
+        "rect": {
+          "top": 115,
+          "bottom": 135,
+          "left": 33,
+          "right": 447,
+          "h": 20,
+          "w": 414
+        }
+      },
+      {
+        "text": "预发布：远程操控试验性开放。",
+        "rect": {
+          "top": 181,
+          "bottom": 203.8,
+          "left": 59,
+          "right": 435,
+          "h": 22.8,
+          "w": 376
+        }
+      },
+      {
+        "text": "完整说明可滚动查看",
+        "rect": {
+          "top": 293.3,
+          "bottom": 309,
+          "left": 33,
+          "right": 447,
+          "h": 15.7,
+          "w": 414
+        }
+      }
+    ],
+    "hintInDescViewport": true,
+    "noteInDescViewport": {
+      "topVisible": true,
+      "bottomVisible": true,
+      "visiblePart": 142.296875
+    }
+  },
+  "500x400": {
+    "desc": {
+      "top": 59,
+      "bottom": 319,
+      "left": 33,
+      "right": 467,
+      "h": 260,
+      "w": 434
+    },
+    "descScroll": [
+      260,
+      260,
+      0
+    ],
+    "descOverflow": "auto",
+    "notes": {
+      "top": 143,
+      "bottom": 295.3,
+      "left": 33,
+      "right": 467,
+      "h": 152.3,
+      "w": 434
+    },
+    "notesScroll": [
+      218,
+      152,
+      0
+    ],
+    "notesMaxH": "224px",
+    "footer": {
+      "top": 331,
+      "bottom": 367,
+      "left": 33,
+      "right": 467,
+      "h": 36,
+      "w": 434
+    },
+    "hintP": [
+      {
+        "text": "完整说明可滚动查看",
+        "rect": {
+          "top": 303.3,
+          "bottom": 319,
+          "left": 33,
+          "right": 467,
+          "h": 15.7,
+          "w": 434
+        }
+      }
+    ],
+    "ps": [
+      {
+        "text": "新版本 0.5.0-beta.1 可用 · 当前 0.4.1 · 发布于 202",
+        "rect": {
+          "top": 59,
+          "bottom": 79,
+          "left": 33,
+          "right": 467,
+          "h": 20,
+          "w": 434
+        }
+      },
+      {
+        "text": "更新说明：",
+        "rect": {
+          "top": 115,
+          "bottom": 135,
+          "left": 33,
+          "right": 467,
+          "h": 20,
+          "w": 434
+        }
+      },
+      {
+        "text": "预发布：远程操控试验性开放。",
+        "rect": {
+          "top": 181,
+          "bottom": 203.8,
+          "left": 59,
+          "right": 455,
+          "h": 22.8,
+          "w": 396
+        }
+      },
+      {
+        "text": "完整说明可滚动查看",
+        "rect": {
+          "top": 303.3,
+          "bottom": 319,
+          "left": 33,
+          "right": 467,
+          "h": 15.7,
+          "w": 434
+        }
+      }
+    ],
+    "hintInDescViewport": true,
+    "noteInDescViewport": {
+      "topVisible": true,
+      "bottomVisible": true,
+      "visiblePart": 152.296875
+    }
+  }
+}

@@ -1,0 +1,36 @@
+{
+ "index": {
+  "status": 303,
+  "location": null,
+  "cookie_name": "dsh-auth-<REDACTED_NAME>"
+ },
+ "connect": {
+  "status": 302,
+  "location": null,
+  "cookie_names": [
+   "dsh-auth-<REDACTED_NAME>"
+  ]
+ },
+ "rpc": [
+  {
+   "path": "/api/session.list",
+   "status": 404,
+   "body_head": "not found"
+  },
+  {
+   "path": "/api/settings.get",
+   "status": 404,
+   "body_head": "not found"
+  },
+  {
+   "path": "/api/model.list",
+   "status": 404,
+   "body_head": "not found"
+  },
+  {
+   "path": "/api/workspace.list",
+   "status": 404,
+   "body_head": "not found"
+  }
+ ]
+}

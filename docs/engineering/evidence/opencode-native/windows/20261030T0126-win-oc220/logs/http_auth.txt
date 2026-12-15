@@ -1,0 +1,63 @@
+{
+  "sanitizedAt": "2026-10-30T01:29:41.520Z",
+  "endpoint": {
+    "host": "127.0.0.1",
+    "port": 28931
+  },
+  "registration": {
+    "idPrefix": "9ec36abf",
+    "version": "2.2.0",
+    "pid": 23396
+  },
+  "cases": [
+    {
+      "name": "no-auth",
+      "status": 401,
+      "ms": 9,
+      "headers": {
+        "content-type": "application/json",
+        "www-authenticate": "Basic realm=\"Secure Area\""
+      },
+      "body": "{\"_tag\":\"UnauthorizedError\",\"message\":\"Authentication required\"}"
+    },
+    {
+      "name": "wrong-password",
+      "status": 401,
+      "ms": 2,
+      "headers": {
+        "content-type": "application/json",
+        "www-authenticate": "Basic realm=\"Secure Area\""
+      },
+      "body": "{\"_tag\":\"UnauthorizedError\",\"message\":\"Authentication required\"}"
+    },
+    {
+      "name": "wrong-user-correct-password",
+      "status": 401,
+      "ms": 0,
+      "headers": {
+        "content-type": "application/json",
+        "www-authenticate": "Basic realm=\"Secure Area\""
+      },
+      "body": "{\"_tag\":\"UnauthorizedError\",\"message\":\"Authentication required\"}"
+    },
+    {
+      "name": "correct-opencode",
+      "status": 200,
+      "ms": 3,
+      "headers": {
+        "content-type": "application/json"
+      },
+      "body": "{\"version\":\"2.2.0\",\"pid\":23396,\"hostname\":\"%HOSTNAME%\",\"urls\":[\"http://127.0.0.1:28931\"],\"paths\":{\"tmp\":\"E:\\\\LLMproject\\\\oc-probe-20261030T0126\\\\tmp\\\\opencode\"},\"capabilities\":{\"persistentPty\":true}}"
+    },
+    {
+      "name": "bearer-correct-password",
+      "status": 401,
+      "ms": 1,
+      "headers": {
+        "content-type": "application/json",
+        "www-authenticate": "Basic realm=\"Secure Area\""
+      },
+      "body": "{\"_tag\":\"UnauthorizedError\",\"message\":\"Authentication required\"}"
+    }
+  ]
+}

@@ -1,0 +1,15 @@
+{
+  "name": "dsh-profile-tuvisprobe",
+  "private": true,
+  "dsh": {
+    "profile": {
+      "bundles": [
+        "@deepseek-ai/dsh-base",
+        "dsh-tuvis-probe-bundle"
+      ]
+    }
+  },
+  "dependencies": {
+    "dsh-tuvis-probe-bundle": "link:E:/LLMproject/dsh-followup-20261030/测试 插件/dsh-tuvis-probe-bundle"
+  }
+}

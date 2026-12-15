@@ -1,0 +1,26 @@
+=== CLEANUP ===
+completedAt: 2026-10-30T01:40:46Z
+isolated tree: cmd 13544 -> TUI 9836 -> service 46852 ; taskkill /PID 13544 /T /F ; killed=true
+listener 28931 after: absent
+test processes after: none
+test root: E:/LLMproject/oc-probe-20261030T0126 ; removed=true ; exists=false
+user service after: 127.0.0.1:28894 present, OwningProcess=31812, TUI=17648
+note: user's original generation PID 1348 (started 2026-10-29 11:13) was replaced at ~2026-10-30 09:36:48 during the W3/auto-update window; new generation runs 2.2.2. Cleanup did NOT stop it.
+
+=== ENV ===
+XDG_/OPENCODE_TEST_HOME/OPENCODE_SERVER_PASSWORD in current env: none
+persisted env vars: none (all per-process)
+
+=== SANITIZATION ===
+files scanned: 73
+files changed: 19
+password occurrences replaced: 0
+username occurrences replaced: 52
+hostname occurrences replaced: 10
+remaining user/host grep: no matches
+
+=== REPO ===
+HEAD: db29c77ef838cffd8ef9666b7bd28efc5412e5e6
+tracked changes: none
+status: ?? docs/engineering/ ; ?? windows-followup-report.md
+evidence files: 73

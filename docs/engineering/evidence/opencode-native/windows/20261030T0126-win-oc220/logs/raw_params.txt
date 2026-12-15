@@ -1,0 +1,398 @@
+=== /api/location ===
+{
+  "get": {
+    "tags": [
+      "location"
+    ],
+    "operationId": "location.get",
+    "parameters": [
+      {
+        "name": "location",
+        "in": "query",
+        "schema": {
+          "anyOf": [
+            {
+              "type": "object",
+              "properties": {
+                "directory": {
+                  "anyOf": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                }
+              },
+              "additionalProperties": false
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "required": false,
+        "style": "deepObject",
+        "explode": true
+      }
+    ],
+    "security": [],
+    "responses": {
+      "200": {
+        "description": "Location.PublicInfo",
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/Location.PublicInfo"
+            }
+          }
+        }
+      },
+      "400": {
+        "description": "InvalidRequestError",
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/InvalidRequestErrorEncoded"
+            }
+          }
+        }
+      },
+      "401": {
+        "description": "UnauthorizedError",
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/UnauthorizedErrorEncoded"
+            }
+          }
+        }
+      },
+      "404": {
+        "description": "LocationNotFoundError",
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/LocationNotFoundErrorEncoded"
+            }
+          }
+        }
+      }
+    },
+    "description": "Resolve the requested location or the server default location.",
+    "summary": "Get location"
+  }
+}
+=== /api/form ===
+{
+  "get": {
+    "tags": [
+      "form"
+    ],
+    "operationId": "form.list",
+    "parameters": [
+      {
+        "name": "location",
+        "in": "query",
+        "schema": {
+          "anyOf": [
+            {
+              "type": "object",
+              "properties": {
+                "directory": {
+                  "anyOf": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                }
+              },
+              "additionalProperties": false
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "required": false,
+        "style": "deepObject",
+        "explode": true
+      }
+    ],
+    "security": [],
+    "responses": {
+      "200": {
+        "description": "Success",
+        "content": {
+          "application/json": {
+            "schema": {
+              "type": "object",
+              "properties": {
+                "location": {
+                  "$ref": "#/components/schemas/Location.PublicRef"
+                },
+                "data": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/Form.Info"
+                  }
+                }
+              },
+              "required": [
+                "location",
+                "data"
+              ],
+              "additionalProperties": false
+            }
+          }
+        }
+      },
+      "400": {
+        "description": "InvalidRequestError",
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/InvalidRequestErrorEncoded"
+            }
+          }
+        }
+      },
+      "401": {
+        "description": "UnauthorizedError",
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/UnauthorizedErrorEncoded"
+            }
+          }
+        }
+      },
+      "404": {
+        "description": "LocationNotFoundError",
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/LocationNotFoundErrorEncoded"
+            }
+          }
+        }
+      }
+    },
+    "description": "Retrieve pending forms for a location.",
+    "summary": "List pending forms"
+  }
+}
+=== /api/permission/request ===
+{
+  "get": {
+    "tags": [
+      "permission"
+    ],
+    "operationId": "permission.request.list",
+    "parameters": [
+      {
+        "name": "location",
+        "in": "query",
+        "schema": {
+          "anyOf": [
+            {
+              "type": "object",
+              "properties": {
+                "directory": {
+                  "anyOf": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                }
+              },
+              "additionalProperties": false
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "required": false,
+        "style": "deepObject",
+        "explode": true
+      }
+    ],
+    "security": [],
+    "responses": {
+      "200": {
+        "description": "Success",
+        "content": {
+          "application/json": {
+            "schema": {
+              "type": "object",
+              "properties": {
+                "location": {
+                  "$ref": "#/components/schemas/Location.PublicRef"
+                },
+                "data": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/Permission.Request"
+                  }
+                }
+              },
+              "required": [
+                "location",
+                "data"
+              ],
+              "additionalProperties": false
+            }
+          }
+        }
+      },
+      "400": {
+        "description": "InvalidRequestError",
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/InvalidRequestErrorEncoded"
+            }
+          }
+        }
+      },
+      "401": {
+        "description": "UnauthorizedError",
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/UnauthorizedErrorEncoded"
+            }
+          }
+        }
+      },
+      "404": {
+        "description": "LocationNotFoundError",
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/LocationNotFoundErrorEncoded"
+            }
+          }
+        }
+      }
+    },
+    "description": "Retrieve pending permission requests for a location.",
+    "summary": "List pending permission requests"
+  }
+}
+=== /api/session ===
+{
+  "get": {
+    "tags": [
+      "session"
+    ],
+    "operationId": "session.list",
+    "parameters": [
+      {
+        "name": "limit",
+        "in": "query",
+        "schema": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Maximum number of sessions to return. Defaults to the newest 50 sessions."
+        },
+        "required": false
+      },
+      {
+        "name": "order",
+        "in": "query",
+        "schema": {
+          "anyOf": [
+            {
+              "type": "string",
+              "enum": [
+                "asc",
+                "desc"
+              ]
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Session order for the first page. Use desc for newest first or asc for oldest first."
+        },
+        "required": false
+      },
+      {
+        "name": "search",
+        "in": "query",
+        "schema": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "required": false
+      },
+      {
+        "name": "parentID",
+        "in": "query",
+        "schema": {
+          "anyOf": [
+            {
+              "anyOf": [
+                {
+                  "$ref": "#/components/schemas/Session.ID"
+                },
+                {
+                  "type": "string",
+                  "enum": [
+                    "null"
+                  ]
+                }
+              ],
+              "description": "Filter by parent session. Use null to return only root sessions."
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "required": false
+      },
+      {
+        "name": "archived",
+        "in": "query",
+        "schema": {
+          "anyOf": [
+            {
+              "type": "string",
+              "enum": [
+                "true",
+                "false"
+              ]
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "required": false
+      },
+      {
+        "name": "directory",
+        "in": "query",
+        "schema

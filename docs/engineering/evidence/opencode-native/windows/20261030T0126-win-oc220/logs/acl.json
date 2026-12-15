@@ -1,0 +1,550 @@
+[
+    {
+        "path":  "E:\\LLMproject\\oc-probe-20261030T0126\\xdg-state\\opencode\\service.json",
+        "exists":  true,
+        "owner":  "\u003cLOCAL_OR_DOMAIN_PRINCIPAL\u003e",
+        "group":  "\u003cLOCAL_OR_DOMAIN_PRINCIPAL\u003e",
+        "daclProtected":  false,
+        "sddl":  "O:\u003cSID\u003eG:\u003cSID\u003eD:(A;ID;FA;;;BA)(A;ID;FA;;;SY)(A;ID;0x1301bf;;;AU)(A;ID;0x1200a9;;;BU)",
+        "rules":  [
+                      {
+                          "identity":  "BUILTIN\\<USER>istrators",
+                          "type":  "Allow",
+                          "rights":  "FullControl",
+                          "inherited":  true,
+                          "inheritance":  "None",
+                          "propagation":  "None"
+                      },
+                      {
+                          "identity":  "NT AUTHORITY\\SYSTEM",
+                          "type":  "Allow",
+                          "rights":  "FullControl",
+                          "inherited":  true,
+                          "inheritance":  "None",
+                          "propagation":  "None"
+                      },
+                      {
+                          "identity":  "NT AUTHORITY\\Authenticated Users",
+                          "type":  "Allow",
+                          "rights":  "Modify, Synchronize",
+                          "inherited":  true,
+                          "inheritance":  "None",
+                          "propagation":  "None"
+                      },
+                      {
+                          "identity":  "BUILTIN\\Users",
+                          "type":  "Allow",
+                          "rights":  "ReadAndExecute, Synchronize",
+                          "inherited":  true,
+                          "inheritance":  "None",
+                          "propagation":  "None"
+                      }
+                  ]
+    },
+    {
+        "path":  "E:\\LLMproject\\oc-probe-20261030T0126\\xdg-config\\opencode\\service.json",
+        "exists":  true,
+        "owner":  "\u003cLOCAL_OR_DOMAIN_PRINCIPAL\u003e",
+        "group":  "\u003cLOCAL_OR_DOMAIN_PRINCIPAL\u003e",
+        "daclProtected":  false,
+        "sddl":  "O:\u003cSID\u003eG:\u003cSID\u003eD:(A;ID;FA;;;BA)(A;ID;FA;;;SY)(A;ID;0x1301bf;;;AU)(A;ID;0x1200a9;;;BU)",
+        "rules":  [
+                      {
+                          "identity":  "BUILTIN\\<USER>istrators",
+                          "type":  "Allow",
+                          "rights":  "FullControl",
+                          "inherited":  true,
+                          "inheritance":  "None",
+                          "propagation":  "None"
+                      },
+                      {
+                          "identity":  "NT AUTHORITY\\SYSTEM",
+                          "type":  "Allow",
+                          "rights":  "FullControl",
+                          "inherited":  true,
+                          "inheritance":  "None",
+                          "propagation":  "None"
+                      },
+                      {
+                          "identity":  "NT AUTHORITY\\Authenticated Users",
+                          "type":  "Allow",
+                          "rights":  "Modify, Synchronize",
+                          "inherited":  true,
+                          "inheritance":  "None",
+                          "propagation":  "None"
+                      },
+                      {
+                          "identity":  "BUILTIN\\Users",
+                          "type":  "Allow",
+                          "rights":  "ReadAndExecute, Synchronize",
+                          "inherited":  true,
+                          "inheritance":  "None",
+                          "propagation":  "None"
+                      }
+                  ]
+    },
+    {
+        "path":  "E:\\LLMproject\\oc-probe-20261030T0126\\xdg-state\\opencode",
+        "exists":  true,
+        "owner":  "\u003cLOCAL_OR_DOMAIN_PRINCIPAL\u003e",
+        "group":  "\u003cLOCAL_OR_DOMAIN_PRINCIPAL\u003e",
+        "daclProtected":  false,
+        "sddl":  "O:\u003cSID\u003eG:\u003cSID\u003eD:(A;ID;FA;;;BA)(A;OICIIOID;GA;;;BA)(A;ID;FA;;;SY)(A;OICIIOID;GA;;;SY)(A;ID;0x1301bf;;;AU)(A;OICIIOID;SDGXGWGR;;;AU)(A;ID;0x1200a9;;;BU)(A;OICIIOID;GXGR;;;BU)",
+        "rules":  [
+                      {
+                          "identity":  "BUILTIN\\<USER>istrators",
+                          "type":  "Allow",
+                          "rights":  "FullControl",
+                          "inherited":  true,
+                          "inheritance":  "None",
+                          "propagation":  "None"
+                      },
+                      {
+                          "identity":  "BUILTIN\\<USER>istrators",
+                          "type":  "Allow",
+                          "rights":  "268435456",
+                          "inherited":  true,
+                          "inheritance":  "ContainerInherit, ObjectInherit",
+                          "propagation":  "InheritOnly"
+                      },
+                      {
+                          "identity":  "NT AUTHORITY\\SYSTEM",
+                          "type":  "Allow",
+                          "rights":  "FullControl",
+                          "inherited":  true,
+                          "inheritance":  "None",
+                          "propagation":  "None"
+                      },
+                      {
+                          "identity":  "NT AUTHORITY\\SYSTEM",
+                          "type":  "Allow",
+                          "rights":  "268435456",
+                          "inherited":  true,
+                          "inheritance":  "ContainerInherit, ObjectInherit",
+                          "propagation":  "InheritOnly"
+                      },
+                      {
+                          "identity":  "NT AUTHORITY\\Authenticated Users",
+                          "type":  "Allow",
+                          "rights":  "Modify, Synchronize",
+                          "inherited":  true,
+                          "inheritance":  "None",
+                          "propagation":  "None"
+                      },
+                      {
+                          "identity":  "NT AUTHORITY\\Authenticated Users",
+                          "type":  "Allow",
+                          "rights":  "-536805376",
+                          "inherited":  true,
+                          "inheritance":  "ContainerInherit, ObjectInherit",
+                          "propagation":  "InheritOnly"
+                      },
+                      {
+                          "identity":  "BUILTIN\\Users",
+                          "type":  "Allow",
+                          "rights":  "ReadAndExecute, Synchronize",
+                          "inherited":  true,
+                          "inheritance":  "None",
+                          "propagation":  "None"
+                      },
+                      {
+                          "identity":  "BUILTIN\\Users",
+                          "type":  "Allow",
+                          "rights":  "-1610612736",
+                          "inherited":  true,
+                          "inheritance":  "ContainerInherit, ObjectInherit",
+                          "propagation":  "InheritOnly"
+                      }
+                  ]
+    },
+    {
+        "path":  "E:\\LLMproject\\oc-probe-20261030T0126\\xdg-config\\opencode",
+        "exists":  true,
+        "owner":  "\u003cLOCAL_OR_DOMAIN_PRINCIPAL\u003e",
+        "group":  "\u003cLOCAL_OR_DOMAIN_PRINCIPAL\u003e",
+        "daclProtected":  false,
+        "sddl":  "O:\u003cSID\u003eG:\u003cSID\u003eD:(A;ID;FA;;;BA)(A;OICIIOID;GA;;;BA)(A;ID;FA;;;SY)(A;OICIIOID;GA;;;SY)(A;ID;0x1301bf;;;AU)(A;OICIIOID;SDGXGWGR;;;AU)(A;ID;0x1200a9;;;BU)(A;OICIIOID;GXGR;;;BU)",
+        "rules":  [
+                      {
+                          "identity":  "BUILTIN\\<USER>istrators",
+                          "type":  "Allow",
+                          "rights":  "FullControl",
+                          "inherited":  true,
+                          "inheritance":  "None",
+                          "propagation":  "None"
+                      },
+                      {
+                          "identity":  "BUILTIN\\<USER>istrators",
+                          "type":  "Allow",
+                          "rights":  "268435456",
+                          "inherited":  true,
+                          "inheritance":  "ContainerInherit, ObjectInherit",
+                          "propagation":  "InheritOnly"
+                      },
+                      {
+                          "identity":  "NT AUTHORITY\\SYSTEM",
+                          "type":  "Allow",
+                          "rights":  "FullControl",
+                          "inherited":  true,
+                          "inheritance":  "None",
+                          "propagation":  "None"
+                      },
+                      {
+                          "identity":  "NT AUTHORITY\\SYSTEM",
+                          "type":  "Allow",
+                          "rights":  "268435456",
+                          "inherited":  true,
+                          "inheritance":  "ContainerInherit, ObjectInherit",
+                          "propagation":  "InheritOnly"
+                      },
+                      {
+                          "identity":  "NT AUTHORITY\\Authenticated Users",
+                          "type":  "Allow",
+                          "rights":  "Modify, Synchronize",
+                          "inherited":  true,
+                          "inheritance":  "None",
+                          "propagation":  "None"
+                      },
+                      {
+                          "identity":  "NT AUTHORITY\\Authenticated Users",
+                          "type":  "Allow",
+                          "rights":  "-536805376",
+                          "inherited":  true,
+                          "inheritance":  "ContainerInherit, ObjectInherit",
+                          "propagation":  "InheritOnly"
+                      },
+                      {
+                          "identity":  "BUILTIN\\Users",
+                          "type":  "Allow",
+                          "rights":  "ReadAndExecute, Synchronize",
+                          "inherited":  true,
+                          "inheritance":  "None",
+                          "propagation":  "None"
+                      },
+                      {
+                          "identity":  "BUILTIN\\Users",
+                          "type":  "Allow",
+                          "rights":  "-1610612736",
+                          "inherited":  true,
+                          "inheritance":  "ContainerInherit, ObjectInherit",
+                          "propagation":  "InheritOnly"
+                      }
+                  ]
+    },
+    {
+        "path":  "E:\\LLMproject\\oc-probe-20261030T0126",
+        "exists":  true,
+        "owner":  "\u003cLOCAL_OR_DOMAIN_PRINCIPAL\u003e",
+        "group":  "\u003cLOCAL_OR_DOMAIN_PRINCIPAL\u003e",
+        "daclProtected":  false,
+        "sddl":  "O:\u003cSID\u003eG:\u003cSID\u003eD:(A;ID;FA;;;BA)(A;OICIIOID;GA;;;BA)(A;ID;FA;;;SY)(A;OICIIOID;GA;;;SY)(A;ID;0x1301bf;;;AU)(A;OICIIOID;SDGXGWGR;;;AU)(A;ID;0x1200a9;;;BU)(A;OICIIOID;GXGR;;;BU)",
+        "rules":  [
+                      {
+                          "identity":  "BUILTIN\\<USER>istrators",
+                          "type":  "Allow",
+                          "rights":  "FullControl",
+                          "inherited":  true,
+                          "inheritance":  "None",
+                          "propagation":  "None"
+                      },
+                      {
+                          "identity":  "BUILTIN\\<USER>istrators",
+                          "type":  "Allow",
+                          "rights":  "268435456",
+                          "inherited":  true,
+                          "inheritance":  "ContainerInherit, ObjectInherit",
+                          "propagation":  "InheritOnly"
+                      },
+                      {
+                          "identity":  "NT AUTHORITY\\SYSTEM",
+                          "type":  "Allow",
+                          "rights":  "FullControl",
+                          "inherited":  true,
+                          "inheritance":  "None",
+                          "propagation":  "None"
+                      },
+                      {
+                          "identity":  "NT AUTHORITY\\SYSTEM",
+                          "type":  "Allow",
+                          "rights":  "268435456",
+                          "inherited":  true,
+                          "inheritance":  "ContainerInherit, ObjectInherit",
+                          "propagation":  "InheritOnly"
+                      },
+                      {
+                          "identity":  "NT AUTHORITY\\Authenticated Users",
+                          "type":  "Allow",
+                          "rights":  "Modify, Synchronize",
+                          "inherited":  true,
+                          "inheritance":  "None",
+                          "propagation":  "None"
+                      },
+                      {
+                          "identity":  "NT AUTHORITY\\Authenticated Users",
+                          "type":  "Allow",
+                          "rights":  "-536805376",
+                          "inherited":  true,
+                          "inheritance":  "ContainerInherit, ObjectInherit",
+                          "propagation":  "InheritOnly"
+                      },
+                      {
+                          "identity":  "BUILTIN\\Users",
+                          "type":  "Allow",
+                          "rights":  "ReadAndExecute, Synchronize",
+                          "inherited":  true,
+                          "inheritance":  "None",
+                          "propagation":  "None"
+                      },
+                      {
+                          "identity":  "BUILTIN\\Users",
+                          "type":  "Allow",
+                          "rights":  "-1610612736",
+                          "inherited":  true,
+                          "inheritance":  "ContainerInherit, ObjectInherit",
+                          "propagation":  "InheritOnly"
+                      }
+                  ]
+    },
+    {
+        "path":  "C:\\Users\\%USER%\\.local\\state\\opencode",
+        "exists":  true,
+        "owner":  "\u003cLOCAL_OR_DOMAIN_PRINCIPAL\u003e",
+        "group":  "\u003cLOCAL_OR_DOMAIN_PRINCIPAL\u003e",
+        "daclProtected":  false,
+        "sddl":  "O:\u003cSID\u003eG:\u003cSID\u003eD:AI(A;OICIID;0x1200a9;;;\u003cSID\u003e)(A;OICIID;0x1200a9;;;\u003cSID\u003e)(A;OICIID;FA;;;SY)(A;OICIID;FA;;;BA)(A;OICIID;FA;;;\u003cSID\u003e)",
+        "rules":  [
+                      {
+                          "identity":  "\u003cLOCAL_OR_DOMAIN_PRINCIPAL\u003e",
+                          "type":  "Allow",
+                          "rights":  "ReadAndExecute, Synchronize",
+                          "inherited":  true,
+                          "inheritance":  "ContainerInherit, ObjectInherit",
+                          "propagation":  "None"
+                      },
+                      {
+                          "identity":  "\u003cSID\u003e",
+                          "type":  "Allow",
+                          "rights":  "ReadAndExecute, Synchronize",
+                          "inherited":  true,
+                          "inheritance":  "ContainerInherit, ObjectInherit",
+                          "propagation":  "None"
+                      },
+                      {
+                          "identity":  "NT AUTHORITY\\SYSTEM",
+                          "type":  "Allow",
+                          "rights":  "FullControl",
+                          "inherited":  true,
+                          "inheritance":  "ContainerInherit, ObjectInherit",
+                          "propagation":  "None"
+                      },
+                      {
+                          "identity":  "BUILTIN\\<USER>istrators",
+                          "type":  "Allow",
+                          "rights":  "FullControl",
+                          "inherited":  true,
+                          "inheritance":  "ContainerInherit, ObjectInherit",
+                          "propagation":  "None"
+                      },
+                      {
+                          "identity":  "\u003cLOCAL_OR_DOMAIN_PRINCIPAL\u003e",
+                          "type":  "Allow",
+                          "rights":  "FullControl",
+                          "inherited":  true,
+                          "inheritance":  "ContainerInherit, ObjectInherit",
+                          "propagation":  "None"
+                      }
+                  ]
+    },
+    {
+        "path":  "C:\\Users\\%USER%\\.local\\state\\opencode\\service.json",
+        "exists":  true,
+        "owner":  "\u003cLOCAL_OR_DOMAIN_PRINCIPAL\u003e",
+        "group":  "\u003cLOCAL_OR_DOMAIN_PRINCIPAL\u003e",
+        "daclProtected":  false,
+        "sddl":  "O:\u003cSID\u003eG:\u003cSID\u003eD:AI(A;ID;0x1200a9;;;\u003cSID\u003e)(A;ID;0x1200a9;;;\u003cSID\u003e)(A;ID;FA;;;SY)(A;ID;FA;;;BA)(A;ID;FA;;;\u003cSID\u003e)",
+        "rules":  [
+                      {
+                          "identity":  "\u003cLOCAL_OR_DOMAIN_PRINCIPAL\u003e",
+                          "type":  "Allow",
+                          "rights":  "ReadAndExecute, Synchronize",
+                          "inherited":  true,
+                          "inheritance":  "None",
+                          "propagation":  "None"
+                      },
+                      {
+                          "identity":  "\u003cSID\u003e",
+                          "type":  "Allow",
+                          "rights":  "ReadAndExecute, Synchronize",
+                          "inherited":  true,
+                          "inheritance":  "None",
+                          "propagation":  "None"
+                      },
+                      {
+                          "identity":  "NT AUTHORITY\\SYSTEM",
+                          "type":  "Allow",
+                          "rights":  "FullControl",
+                          "inherited":  true,
+                          "inheritance":  "None",
+                          "propagation":  "None"
+                      },
+                      {
+                          "identity":  "BUILTIN\\<USER>istrators",
+                          "type":  "Allow",
+                          "rights":  "FullControl",
+                          "inherited":  true,
+                          "inheritance":  "None",
+                          "propagation":  "None"
+                      },
+                      {
+                          "identity":  "\u003cLOCAL_OR_DOMAIN_PRINCIPAL\u003e",
+                          "type":  "Allow",
+                          "rights":  "FullControl",
+                          "inherited":  true,
+                          "inheritance":  "None",
+                          "propagation":  "None"
+                      }
+                  ]
+    },
+    {
+        "path":  "C:\\Users\\%USER%\\.config\\opencode",
+        "exists":  true,
+        "owner":  "\u003cLOCAL_OR_DOMAIN_PRINCIPAL\u003e",
+        "group":  "\u003cLOCAL_OR_DOMAIN_PRINCIPAL\u003e",
+        "daclProtected":  false,
+        "sddl":  "O:\u003cSID\u003eG:\u003cSID\u003eD:(A;OICIID;FA;;;SY)(A;OICIID;FA;;;BA)(A;OICIID;FA;;;\u003cSID\u003e)",
+        "rules":  [
+                      {
+                          "identity":  "NT AUTHORITY\\SYSTEM",
+                          "type":  "Allow",
+                          "rights":  "FullControl",
+                          "inherited":  true,
+                          "inheritance":  "ContainerInherit, ObjectInherit",
+                          "propagation":  "None"
+                      },
+                      {
+                          "identity":  "BUILTIN\\<USER>istrators",
+                          "type":  "Allow",
+                          "rights":  "FullControl",
+                          "inherited":  true,
+                          "inheritance":  "ContainerInherit, ObjectInherit",
+                          "propagation":  "None"
+                      },
+                      {
+                          "identity":  "\u003cLOCAL_OR_DOMAIN_PRINCIPAL\u003e",
+                          "type":  "Allow",
+                          "rights":  "FullControl",
+                          "inherited":  true,
+                          "inheritance":  "ContainerInherit, ObjectInherit",
+                          "propagation":  "None"
+                      }
+                  ]
+    },
+    {
+        "path":  "C:\\Users\\%USER%\\.local\\share\\opencode",
+        "exists":  true,
+        "owner":  "\u003cLOCAL_OR_DOMAIN_PRINCIPAL\u003e",
+        "group":  "\u003cLOCAL_OR_DOMAIN_PRINCIPAL\u003e",
+        "daclProtected":  false,
+        "sddl":  "O:\u003cSID\u003eG:\u003cSID\u003eD:AI(A;OICIID;0x1200a9;;;\u003cSID\u003e)(A;OICIID;0x1200a9;;;\u003cSID\u003e)(A;OICIID;FA;;;SY)(A;OICIID;FA;;;BA)(A;OICIID;FA;;;\u003cSID\u003e)",
+        "rules":  [
+                      {
+                          "identity":  "\u003cLOCAL_OR_DOMAIN_PRINCIPAL\u003e",
+                          "type":  "Allow",
+                          "rights":  "ReadAndExecute, Synchronize",
+                          "inherited":  true,
+                          "inheritance":  "ContainerInherit, ObjectInherit",
+                          "propagation":  "None"
+                      },
+                      {
+                          "identity":  "\u003cSID\u003e",
+                          "type":  "Allow",
+                          "rights":  "ReadAndExecute, Synchronize",
+                          "inherited":  true,
+                          "inheritance":  "ContainerInherit, ObjectInherit",
+                          "propagation":  "None"
+                      },
+                      {
+                          "identity":  "NT AUTHORITY\\SYSTEM",
+                          "type":  "Allow",
+                          "rights":  "FullControl",
+                          "inherited":  true,
+                          "inheritance":  "ContainerInherit, ObjectInherit",
+                          "propagation":  "None"
+                      },
+                      {
+                          "identity":  "BUILTIN\\<USER>istrators",
+                          "type":  "Allow",
+                          "rights":  "FullControl",
+                          "inherited":  true,
+                          "inheritance":  "ContainerInherit, ObjectInherit",
+                          "propagation":  "None"
+                      },
+                      {
+                          "identity":  "\u003cLOCAL_OR_DOMAIN_PRINCIPAL\u003e",
+                          "type":  "Allow",
+                          "rights":  "FullControl",
+                          "inherited":  true,
+                          "inheritance":  "ContainerInherit, ObjectInherit",
+                          "propagation":  "None"
+                      }
+                  ]
+    },
+    {
+        "path":  "C:\\Users\\%USER%",
+        "exists":  true,
+        "owner":  "NT AUTHORITY\\SYSTEM",
+        "group":  "NT AUTHORITY\\SYSTEM",
+        "daclProtected":  true,
+        "sddl":  "O:SYG:SYD:P(A;;0x1200a9;;;WD)(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;\u003cSID\u003e)(A;;0x1200a9;;;\u003cSID\u003e)(A;;0x100020;;;S-1-15-3-65536-599108337-2355189375-1353122160-3480128286-3345335107-485756383-4087318168-230526575)",
+        "rules":  [
+                      {
+                          "identity":  "Everyone",
+                          "type":  "Allow",
+                          "rights":  "ReadAndExecute, Synchronize",
+                          "inherited":  false,
+                          "inheritance":  "None",
+                          "propagation":  "None"
+                      },
+                      {
+                          "identity":  "NT AUTHORITY\\SYSTEM",
+                          "type":  "Allow",
+                          "rights":  "FullControl",
+                          "inherited":  false,
+                          "inheritance":  "ContainerInherit, ObjectInherit",
+                          "propagation":  "None"
+                      },
+                      {
+                          "identity":  "BUILTIN\\<USER>istrators",
+                          "type":  "Allow",
+                          "rights":  "FullControl",
+                          "inherited":  false,
+                          "inheritance":  "ContainerInherit, ObjectInherit",
+                          "propagation":  "None"
+                      },
+                      {
+                          "identity":  "\u003cLOCAL_OR_DOMAIN_PRINCIPAL\u003e",
+                          "type":  "Allow",
+                          "rights":  "FullControl",
+                          "inherited":  false,
+                          "inheritance":  "ContainerInherit, ObjectInherit",
+                          "propagation":  "None"
+                      },
+                      {
+                          "identity":  "\u003cSID\u003e",
+                          "type":  "Allow",
+                          "rights":  "ReadAndExecute, Synchronize",
+                          "inherited":  false,
+                          "inheritance":  "None",
+                          "propagation":  "None"
+                      },
+                      {
+                          "identity":  "\u003cLOCAL_OR_DOMAIN_PRINCIPAL\u003e",
+                          "type":  "Allow",
+                          "rights":  "ExecuteFile, Synchronize",
+                          "inherited":  false,
+                          "inheritance":  "None",
+                          "propagation":  "None"
+                      }
+                  ]
+    }
+]

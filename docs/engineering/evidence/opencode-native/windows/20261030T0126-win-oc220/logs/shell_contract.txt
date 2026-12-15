@@ -1,0 +1,221 @@
+=== /api/session/{sessionID}/shell ===
+{
+  "post": {
+    "tags": [
+      "session"
+    ],
+    "operationId": "session.shell",
+    "parameters": [
+      {
+        "name": "sessionID",
+        "in": "path",
+        "schema": {
+          "$ref": "#/components/schemas/Session.ID"
+        },
+        "required": true
+      }
+    ],
+    "security": [],
+    "responses": {
+      "204": {
+        "description": "<No Content>"
+      },
+      "400": {
+        "description": "InvalidRequestError",
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/InvalidRequestErrorEncoded"
+            }
+          }
+        }
+      },
+      "401": {
+        "description": "UnauthorizedError",
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/UnauthorizedErrorEncoded"
+            }
+          }
+        }
+      },
+      "404": {
+        "description": "SessionNotFoundError | LocationNotFoundError",
+        "content": {
+          "application/json": {
+            "schema": {
+              "anyOf": [
+                {
+                  "$ref": "#/components/schemas/SessionNotFoundErrorEncoded"
+                },
+                {
+                  "$ref": "#/components/schemas/LocationNotFoundErrorEncoded"
+                }
+              ]
+            }
+          }
+        }
+      }
+    },
+    "description": "Execute one shell command in the session's working directory. Emits a shell.started event before execution and a shell.ended event with the merged output after.",
+    "summary": "Run shell command",
+    "requestBody": {
+      "content": {
+        "application/json": {
+          "schema": {
+            "type": "object",
+            "properties": {
+              "id": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/Session.Message.ID"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "command": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "command"
+            ],
+            "additionalProperties": false
+          }
+        }
+      },
+      "required": true
+    }
+  }
+}
+=== /api/session/{sessionID}/command ===
+{
+  "post": {
+    "tags": [
+      "session"
+    ],
+    "operationId": "session.command",
+    "parameters": [
+      {
+        "name": "sessionID",
+        "in": "path",
+        "schema": {
+          "$ref": "#/components/schemas/Session.ID"
+        },
+        "required": true
+      }
+    ],
+    "security": [],
+    "responses": {
+      "204": {
+        "description": "<No Content>"
+      },
+      "400": {
+        "description": "InvalidRequestError",
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/InvalidRequestErrorEncoded"
+            }
+          }
+        }
+      },
+      "401": {
+        "description": "UnauthorizedError",
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/UnauthorizedErrorEncoded"
+            }
+          }
+        }
+      },
+      "404": {
+        "description": "SessionNotFoundError | CommandNotFoundError | LocationNotFoundError",
+        "content": {
+          "application/json": {
+            "schema": {
+              "anyOf": [
+                {
+                  "$ref": "#/components/schemas/SessionNotFoundErrorEncoded"
+                },
+                {
+                  "$ref": "#/components/schemas/CommandNotFoundErrorEncoded"
+                },
+                {
+                  "$ref": "#/components/schemas/LocationNotFoundErrorEncoded"
+                }
+              ]
+            }
+          }
+        }
+      },
+      "500": {
+        "description": "CommandExecutionError",
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/CommandExecutionErrorEncoded"
+            }
+          }
+        }
+      }
+    },
+    "description": "Execute a slash command callback immediately.",
+    "summary": "Run command",
+    "requestBody": {
+      "content": {
+        "application/json": {
+          "schema": {
+            "type": "object",
+            "properties": {
+              "name": {
+                "type": "string"
+              },
+              "text": {
+                "type": "string"
+              },
+              "files": {
+                "type": "array",
+                "items": {
+                  "$ref": "#/components/schemas/PromptInput.FileAttachment"
+                }
+              },
+              "agents": {
+                "type": "array",
+                "items": {
+                  "$ref": "#/components/schemas/Prompt.AgentAttachment"
+                }
+              },
+              "skills": {
+                "type": "array",
+                "items": {
+                  "$ref": "#/components/schemas/PromptInput.SkillAttachment"
+                }
+              },
+              "delivery": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/Session.Inbox.Delivery"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              }
+            },
+            "required": [
+              "name",
+              "text"
+            ],
+            "additionalProperties": false
+          }
+        }
+      },
+      "required": true
+    }
+  }
+}

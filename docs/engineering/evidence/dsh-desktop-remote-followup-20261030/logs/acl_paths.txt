@@ -1,0 +1,451 @@
+{
+    "user":  "<USER>",
+    "userSid":  "<USER_SID>",
+    "computer":  "<HOST>",
+    "env":  {
+                "TUVIS_HOME":  null,
+                "DSH_HOME":  null,
+                "DSH_AGENTS_HOME":  null
+            },
+    "paths":  [
+                  {
+                      "path":  "%USERPROFILE%\\.tuvis",
+                      "exists":  true,
+                      "owner":  "<USER>",
+                      "group":  "<HOST>\\None",
+                      "sddl":  "O:<USER_SID>G:<SID>D:AI(A;OICI;0x1200a9;;;<SID>)(A;OICIID;FA;;;SY)(A;OICIID;FA;;;BA)(A;OICIID;FA;;;<USER_SID>)",
+                      "rules":  [
+                                    {
+                                        "identity":  "<HOST>\\<SANDBOX_GROUP>",
+                                        "type":  "Allow",
+                                        "rights":  "ReadAndExecute, Synchronize",
+                                        "inherited":  false,
+                                        "propagation":  "None"
+                                    },
+                                    {
+                                        "identity":  "NT AUTHORITY\\SYSTEM",
+                                        "type":  "Allow",
+                                        "rights":  "FullControl",
+                                        "inherited":  true,
+                                        "propagation":  "None"
+                                    },
+                                    {
+                                        "identity":  "BUILTIN\\Administrators",
+                                        "type":  "Allow",
+                                        "rights":  "FullControl",
+                                        "inherited":  true,
+                                        "propagation":  "None"
+                                    },
+                                    {
+                                        "identity":  "<USER>",
+                                        "type":  "Allow",
+                                        "rights":  "FullControl",
+                                        "inherited":  true,
+                                        "propagation":  "None"
+                                    }
+                                ]
+                  },
+                  {
+                      "path":  "%USERPROFILE%\\.tuvis\\tuvis.db",
+                      "exists":  true,
+                      "owner":  "<USER>",
+                      "group":  "<HOST>\\None",
+                      "sddl":  "O:<USER_SID>G:<SID>D:AI(A;ID;0x1200a9;;;<SID>)(A;ID;FA;;;SY)(A;ID;FA;;;BA)(A;ID;FA;;;<USER_SID>)",
+                      "rules":  [
+                                    {
+                                        "identity":  "<HOST>\\<SANDBOX_GROUP>",
+                                        "type":  "Allow",
+                                        "rights":  "ReadAndExecute, Synchronize",
+                                        "inherited":  true,
+                                        "propagation":  "None"
+                                    },
+                                    {
+                                        "identity":  "NT AUTHORITY\\SYSTEM",
+                                        "type":  "Allow",
+                                        "rights":  "FullControl",
+                                        "inherited":  true,
+                                        "propagation":  "None"
+                                    },
+                                    {
+                                        "identity":  "BUILTIN\\Administrators",
+                                        "type":  "Allow",
+                                        "rights":  "FullControl",
+                                        "inherited":  true,
+                                        "propagation":  "None"
+                                    },
+                                    {
+                                        "identity":  "<USER>",
+                                        "type":  "Allow",
+                                        "rights":  "FullControl",
+                                        "inherited":  true,
+                                        "propagation":  "None"
+                                    }
+                                ]
+                  },
+                  {
+                      "path":  "%USERPROFILE%\\.tuvis\\events",
+                      "exists":  true,
+                      "owner":  "<USER>",
+                      "group":  "<HOST>\\None",
+                      "sddl":  "O:<USER_SID>G:<SID>D:AI(A;OICIID;0x1200a9;;;<SID>)(A;OICIID;FA;;;SY)(A;OICIID;FA;;;BA)(A;OICIID;FA;;;<USER_SID>)",
+                      "rules":  [
+                                    {
+                                        "identity":  "<HOST>\\<SANDBOX_GROUP>",
+                                        "type":  "Allow",
+                                        "rights":  "ReadAndExecute, Synchronize",
+                                        "inherited":  true,
+                                        "propagation":  "None"
+                                    },
+                                    {
+                                        "identity":  "NT AUTHORITY\\SYSTEM",
+                                        "type":  "Allow",
+                                        "rights":  "FullControl",
+                                        "inherited":  true,
+                                        "propagation":  "None"
+                                    },
+                                    {
+                                        "identity":  "BUILTIN\\Administrators",
+                                        "type":  "Allow",
+                                        "rights":  "FullControl",
+                                        "inherited":  true,
+                                        "propagation":  "None"
+                                    },
+                                    {
+                                        "identity":  "<USER>",
+                                        "type":  "Allow",
+                                        "rights":  "FullControl",
+                                        "inherited":  true,
+                                        "propagation":  "None"
+                                    }
+                                ]
+                  },
+                  {
+                      "path":  "%USERPROFILE%\\.dsh",
+                      "exists":  true,
+                      "owner":  "<USER>",
+                      "group":  "<HOST>\\None",
+                      "sddl":  "O:<USER_SID>G:<SID>D:AI(A;OICI;0x1200a9;;;<OTHER_SID>)(A;OICI;0x1200a9;;;<SID>)(A;OICIID;FA;;;SY)(A;OICIID;FA;;;BA)(A;OICIID;FA;;;<USER_SID>)",
+                      "rules":  [
+                                    {
+                                        "identity":  "<OTHER_SID>",
+                                        "type":  "Allow",
+                                        "rights":  "ReadAndExecute, Synchronize",
+                                        "inherited":  false,
+                                        "propagation":  "None"
+                                    },
+                                    {
+                                        "identity":  "<HOST>\\<SANDBOX_GROUP>",
+                                        "type":  "Allow",
+                                        "rights":  "ReadAndExecute, Synchronize",
+                                        "inherited":  false,
+                                        "propagation":  "None"
+                                    },
+                                    {
+                                        "identity":  "NT AUTHORITY\\SYSTEM",
+                                        "type":  "Allow",
+                                        "rights":  "FullControl",
+                                        "inherited":  true,
+                                        "propagation":  "None"
+                                    },
+                                    {
+                                        "identity":  "BUILTIN\\Administrators",
+                                        "type":  "Allow",
+                                        "rights":  "FullControl",
+                                        "inherited":  true,
+                                        "propagation":  "None"
+                                    },
+                                    {
+                                        "identity":  "<USER>",
+                                        "type":  "Allow",
+                                        "rights":  "FullControl",
+                                        "inherited":  true,
+                                        "propagation":  "None"
+                                    }
+                                ]
+                  },
+                  {
+                      "path":  "%USERPROFILE%\\.dsh\\profiles\\desktop",
+                      "exists":  true,
+                      "owner":  "<USER>",
+                      "group":  "<HOST>\\None",
+                      "sddl":  "O:<USER_SID>G:<SID>D:AI(A;OICIID;0x1200a9;;;<SID>)(A;OICIID;0x1200a9;;;<OTHER_SID>)(A;OICIID;FA;;;SY)(A;OICIID;FA;;;BA)(A;OICIID;FA;;;<USER_SID>)",
+                      "rules":  [
+                                    {
+                                        "identity":  "<HOST>\\<SANDBOX_GROUP>",
+                                        "type":  "Allow",
+                                        "rights":  "ReadAndExecute, Synchronize",
+                                        "inherited":  true,
+                                        "propagation":  "None"
+                                    },
+                                    {
+                                        "identity":  "<OTHER_SID>",
+                                        "type":  "Allow",
+                                        "rights":  "ReadAndExecute, Synchronize",
+                                        "inherited":  true,
+                                        "propagation":  "None"
+                                    },
+                                    {
+                                        "identity":  "NT AUTHORITY\\SYSTEM",
+                                        "type":  "Allow",
+                                        "rights":  "FullControl",
+                                        "inherited":  true,
+                                        "propagation":  "None"
+                                    },
+                                    {
+                                        "identity":  "BUILTIN\\Administrators",
+                                        "type":  "Allow",
+                                        "rights":  "FullControl",
+                                        "inherited":  true,
+                                        "propagation":  "None"
+                                    },
+                                    {
+                                        "identity":  "<USER>",
+                                        "type":  "Allow",
+                                        "rights":  "FullControl",
+                                        "inherited":  true,
+                                        "propagation":  "None"
+                                    }
+                                ]
+                  },
+                  {
+                      "path":  "%USERPROFILE%\\.dsh\\.credentials.yaml",
+                      "exists":  true,
+                      "owner":  "<USER>",
+                      "group":  "<HOST>\\None",
+                      "sddl":  "O:<USER_SID>G:<SID>D:AI(A;ID;0x1200a9;;;<SID>)(A;ID;0x1200a9;;;<OTHER_SID>)(A;ID;FA;;;SY)(A;ID;FA;;;BA)(A;ID;FA;;;<USER_SID>)",
+                      "rules":  [
+                                    {
+                                        "identity":  "<HOST>\\<SANDBOX_GROUP>",
+                                        "type":  "Allow",
+                                        "rights":  "ReadAndExecute, Synchronize",
+                                        "inherited":  true,
+                                        "propagation":  "None"
+                                    },
+                                    {
+                                        "identity":  "<OTHER_SID>",
+                                        "type":  "Allow",
+                                        "rights":  "ReadAndExecute, Synchronize",
+                                        "inherited":  true,
+                                        "propagation":  "None"
+                                    },
+                                    {
+                                        "identity":  "NT AUTHORITY\\SYSTEM",
+                                        "type":  "Allow",
+                                        "rights":  "FullControl",
+                                        "inherited":  true,
+                                        "propagation":  "None"
+                                    },
+                                    {
+                                        "identity":  "BUILTIN\\Administrators",
+                                        "type":  "Allow",
+                                        "rights":  "FullControl",
+                                        "inherited":  true,
+                                        "propagation":  "None"
+                                    },
+                                    {
+                                        "identity":  "<USER>",
+                                        "type":  "Allow",
+                                        "rights":  "FullControl",
+                                        "inherited":  true,
+                                        "propagation":  "None"
+                                    }
+                                ]
+                  },
+                  {
+                      "path":  "E:\\LLMproject\\dsh-followup-20261030",
+                      "exists":  true,
+                      "owner":  "<USER>",
+                      "group":  "<HOST>\\None",
+                      "sddl":  "O:<USER_SID>G:<SID>D:(A;ID;FA;;;BA)(A;OICIIOID;GA;;;BA)(A;ID;FA;;;SY)(A;OICIIOID;GA;;;SY)(A;ID;0x1301bf;;;AU)(A;OICIIOID;SDGXGWGR;;;AU)(A;ID;0x1200a9;;;BU)(A;OICIIOID;GXGR;;;BU)",
+                      "rules":  [
+                                    {
+                                        "identity":  "BUILTIN\\Administrators",
+                                        "type":  "Allow",
+                                        "rights":  "FullControl",
+                                        "inherited":  true,
+                                        "propagation":  "None"
+                                    },
+                                    {
+                                        "identity":  "BUILTIN\\Administrators",
+                                        "type":  "Allow",
+                                        "rights":  "268435456",
+                                        "inherited":  true,
+                                        "propagation":  "InheritOnly"
+                                    },
+                                    {
+                                        "identity":  "NT AUTHORITY\\SYSTEM",
+                                        "type":  "Allow",
+                                        "rights":  "FullControl",
+                                        "inherited":  true,
+                                        "propagation":  "None"
+                                    },
+                                    {
+                                        "identity":  "NT AUTHORITY\\SYSTEM",
+                                        "type":  "Allow",
+                                        "rights":  "268435456",
+                                        "inherited":  true,
+                                        "propagation":  "InheritOnly"
+                                    },
+                                    {
+                                        "identity":  "NT AUTHORITY\\Authenticated Users",
+                                        "type":  "Allow",
+                                        "rights":  "Modify, Synchronize",
+                                        "inherited":  true,
+                                        "propagation":  "None"
+                                    },
+                                    {
+                                        "identity":  "NT AUTHORITY\\Authenticated Users",
+                                        "type":  "Allow",
+                                        "rights":  "-536805376",
+                                        "inherited":  true,
+                                        "propagation":  "InheritOnly"
+                                    },
+                                    {
+                                        "identity":  "BUILTIN\\Users",
+                                        "type":  "Allow",
+                                        "rights":  "ReadAndExecute, Synchronize",
+                                        "inherited":  true,
+                                        "propagation":  "None"
+                                    },
+                                    {
+                                        "identity":  "BUILTIN\\Users",
+                                        "type":  "Allow",
+                                        "rights":  "-1610612736",
+                                        "inherited":  true,
+                                        "propagation":  "InheritOnly"
+                                    }
+                                ]
+                  },
+                  {
+                      "path":  "E:\\LLMproject\\dsh-followup-20261030\\影子 Home 空格",
+                      "exists":  true,
+                      "owner":  "<USER>",
+                      "group":  "<HOST>\\None",
+                      "sddl":  "O:<USER_SID>G:<SID>D:(A;ID;FA;;;BA)(A;OICIIOID;GA;;;BA)(A;ID;FA;;;SY)(A;OICIIOID;GA;;;SY)(A;ID;0x1301bf;;;AU)(A;OICIIOID;SDGXGWGR;;;AU)(A;ID;0x1200a9;;;BU)(A;OICIIOID;GXGR;;;BU)",
+                      "rules":  [
+                                    {
+                                        "identity":  "BUILTIN\\Administrators",
+                                        "type":  "Allow",
+                                        "rights":  "FullControl",
+                                        "inherited":  true,
+                                        "propagation":  "None"
+                                    },
+                                    {
+                                        "identity":  "BUILTIN\\Administrators",
+                                        "type":  "Allow",
+                                        "rights":  "268435456",
+                                        "inherited":  true,
+                                        "propagation":  "InheritOnly"
+                                    },
+                                    {
+                                        "identity":  "NT AUTHORITY\\SYSTEM",
+                                        "type":  "Allow",
+                                        "rights":  "FullControl",
+                                        "inherited":  true,
+                                        "propagation":  "None"
+                                    },
+                                    {
+                                        "identity":  "NT AUTHORITY\\SYSTEM",
+                                        "type":  "Allow",
+                                        "rights":  "268435456",
+                                        "inherited":  true,
+                                        "propagation":  "InheritOnly"
+                                    },
+                                    {
+                                        "identity":  "NT AUTHORITY\\Authenticated Users",
+                                        "type":  "Allow",
+                                        "rights":  "Modify, Synchronize",
+                                        "inherited":  true,
+                                        "propagation":  "None"
+                                    },
+                                    {
+                                        "identity":  "NT AUTHORITY\\Authenticated Users",
+                                        "type":  "Allow",
+                                        "rights":  "-536805376",
+                                        "inherited":  true,
+                                        "propagation":  "InheritOnly"
+                                    },
+                                    {
+                                        "identity":  "BUILTIN\\Users",
+                                        "type":  "Allow",
+                                        "rights":  "ReadAndExecute, Synchronize",
+                                        "inherited":  true,
+                                        "propagation":  "None"
+                                    },
+                                    {
+                                        "identity":  "BUILTIN\\Users",
+                                        "type":  "Allow",
+                                        "rights":  "-1610612736",
+                                        "inherited":  true,
+                                        "propagation":  "InheritOnly"
+                                    }
+                                ]
+                  },
+                  {
+                      "path":  "E:\\LLMproject\\dsh-followup-20261030\\影子 Home 空格\\profiles\\tuvisprobe",
+                      "exists":  true,
+                      "owner":  "<USER>",
+                      "group":  "<HOST>\\None",
+                      "sddl":  "O:<USER_SID>G:<SID>D:(A;ID;FA;;;BA)(A;OICIIOID;GA;;;BA)(A;ID;FA;;;SY)(A;OICIIOID;GA;;;SY)(A;ID;0x1301bf;;;AU)(A;OICIIOID;SDGXGWGR;;;AU)(A;ID;0x1200a9;;;BU)(A;OICIIOID;GXGR;;;BU)",
+                      "rules":  [
+                                    {
+                                        "identity":  "BUILTIN\\Administrators",
+                                        "type":  "Allow",
+                                        "rights":  "FullControl",
+                                        "inherited":  true,
+                                        "propagation":  "None"
+                                    },
+                                    {
+                                        "identity":  "BUILTIN\\Administrators",
+                                        "type":  "Allow",
+                                        "rights":  "268435456",
+                                        "inherited":  true,
+                                        "propagation":  "InheritOnly"
+                                    },
+                                    {
+                                        "identity":  "NT AUTHORITY\\SYSTEM",
+                                        "type":  "Allow",
+                                        "rights":  "FullControl",
+                                        "inherited":  true,
+                                        "propagation":  "None"
+                                    },
+                                    {
+                                        "identity":  "NT AUTHORITY\\SYSTEM",
+                                        "type":  "Allow",
+                                        "rights":  "268435456",
+                                        "inherited":  true,
+                                        "propagation":  "InheritOnly"
+                                    },
+                                    {
+                                        "identity":  "NT AUTHORITY\\Authenticated Users",
+                                        "type":  "Allow",
+                                        "rights":  "Modify, Synchronize",
+                                        "inherited":  true,
+                                        "propagation":  "None"
+                                    },
+                                    {
+                                        "identity":  "NT AUTHORITY\\Authenticated Users",
+                                        "type":  "Allow",
+                                        "rights":  "-536805376",
+                                        "inherited":  true,
+                                        "propagation":  "InheritOnly"
+                                    },
+                                    {
+                                        "identity":  "BUILTIN\\Users",
+                                        "type":  "Allow",
+                                        "rights":  "ReadAndExecute, Synchronize",
+                                        "inherited":  true,
+                                        "propagation":  "None"
+                                    },
+                                    {
+                                        "identity":  "BUILTIN\\Users",
+                                        "type":  "Allow",
+                                        "rights":  "-1610612736",
+                                        "inherited":  true,
+                                        "propagation":  "InheritOnly"
+                                    }
+                                ]
+                  }
+              ]
+}
+

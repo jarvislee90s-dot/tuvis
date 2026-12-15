@@ -1,0 +1,49 @@
+DSH_HOME=E:\LLMproject\dsh-followup-20261030\影子 Home 空格
+PROFILE=E:\LLMproject\dsh-followup-20261030\影子 Home 空格\profiles\desktop
+=== BASELINE desktop plugin list ===
+===== desktop list baseline =====
+CMD: "D:\Program Files\Deepseek-Harness\resources\runtime\cli\bin\dsh.cmd" plugin --profile desktop list
+
+EXIT: 0
+
+=== STALE package.json.lock (PID 999999) ===
+
+
+FullName      : E:\LLMproject\dsh-followup-20261030\影子 Home 空格\profiles\desktop\package.json.lock
+Length        : 7
+LastWriteTime : 2026/10/30 8:52:08
+
+
+
+===== desktop list with stale lock =====
+CMD: "D:\Program Files\Deepseek-Harness\resources\runtime\cli\bin\dsh.cmd" plugin --profile desktop list
+
+EXIT: 0
+
+lock exists after stale test: False
+=== LIVE package.json.lock (current PowerShell PID) ===
+job state after 3s with live lock: Running (expected Running if it waits)
+lock still present: True
+lock content: 46868
+releasing lock now...
+job finished within 60s: True state=Completed
+JOB_EXIT=0
+
+--- job output ---
+=== LIVE <profile>\lock (Desktop startup lock namespace) ===
+===== desktop list with live <profile>\lock =====
+CMD: "D:\Program Files\Deepseek-Harness\resources\runtime\cli\bin\dsh.cmd" plugin --profile desktop list
+
+EXIT: 0
+
+elapsed_ms=680 (fast => CLI did not use <profile>\lock)
+lock still present: True
+=== PROFILE FILES ===
+
+Mode   LastWriteTime      Length Name           
+----   -------------      ------ ----           
+d----- 2026/10/30 8:52:13        .plugin-manager
+-a---- 2026/10/30 8:52:08 147    package.json   
+
+
+

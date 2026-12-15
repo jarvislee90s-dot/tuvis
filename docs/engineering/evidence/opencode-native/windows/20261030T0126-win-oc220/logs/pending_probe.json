@@ -1,0 +1,216 @@
+{
+  "sanitizedAt": "2026-10-30T01:31:35.723Z",
+  "sessA": "ses_e75919178ffe5NrL0eutd9cPYo",
+  "sessB": "ses_e75919169ffeUJppyING6weKOJ",
+  "steps": [
+    {
+      "step": "form.create",
+      "label": "A",
+      "status": 200,
+      "body": "{\"data\":{\"id\":\"frm_18a6f0bb5001fxRmZgJpbXXsMq\",\"sessionID\":\"ses_e75919178ffe5NrL0eutd9cPYo\",\"title\":\"WIN-PROBE-FORM-A\",\"fields\":[{\"key\":\"choice\",\"title\":\"Pick one\",\"type\":\"string\",\"options\":[{\"value\":\"alpha\",\"label\":\"Alpha\"},{\"value\":\"beta\",\"label\":\"Beta\"}]}]}}"
+    },
+    {
+      "step": "form.create",
+      "label": "B",
+      "status": 200,
+      "body": "{\"data\":{\"id\":\"frm_18a6f0bbb001mF75y9VeAhg8ZP\",\"sessionID\":\"ses_e75919169ffeUJppyING6weKOJ\",\"title\":\"WIN-PROBE-FORM-B\",\"fields\":[{\"key\":\"choice\",\"title\":\"Pick one\",\"type\":\"string\",\"options\":[{\"value\":\"alpha\",\"label\":\"Alpha\"},{\"value\":\"beta\",\"label\":\"Beta\"}]}]}}"
+    },
+    {
+      "step": "permission.create",
+      "label": "A",
+      "status": 200,
+      "body": "{\"data\":{\"id\":\"per_18a6f0bc1001baW1NbqDUkOCWT\",\"effect\":\"allow\"}}"
+    },
+    {
+      "step": "permission.create",
+      "label": "B",
+      "status": 200,
+      "body": "{\"data\":{\"id\":\"per_18a6f0bc4001UtFaNQp2kNJ1RC\",\"effect\":\"allow\"}}"
+    },
+    {
+      "step": "session.form.list",
+      "label": "A",
+      "status": 200,
+      "body": "{\"data\":[{\"id\":\"frm_18a6f0bb5001fxRmZgJpbXXsMq\",\"sessionID\":\"ses_e75919178ffe5NrL0eutd9cPYo\",\"title\":\"WIN-PROBE-FORM-A\",\"fields\":[{\"key\":\"choice\",\"title\":\"Pick one\",\"type\":\"string\",\"options\":[{\"value\":\"alpha\",\"label\":\"Alpha\"},{\"value\":\"beta\",\"label\":\"Beta\"}]}]}]}"
+    },
+    {
+      "step": "session.permission.list",
+      "label": "A",
+      "status": 200,
+      "body": "{\"data\":[]}"
+    },
+    {
+      "step": "location.form.list",
+      "label": "A",
+      "status": 200,
+      "body": "{\"location\":{\"directory\":\"E:\\\\LLMproject\\\\oc-probe-20261030T0126\\\\测试 项目\\\\proj-a\"},\"data\":[{\"id\":\"frm_18a6f0bb5001fxRmZgJpbXXsMq\",\"sessionID\":\"ses_e75919178ffe5NrL0eutd9cPYo\",\"title\":\"WIN-PROBE-FORM-A\",\"fields\":[{\"key\":\"choice\",\"title\":\"Pick one\",\"type\":\"string\",\"options\":[{\"value\":\"alpha\",\"label\":\"Alpha\"},{\"value\":\"beta\",\"label\":\"Beta\"}]}]}]}"
+    },
+    {
+      "step": "location.permission.list",
+      "label": "A",
+      "status": 200,
+      "body": "{\"location\":{\"directory\":\"E:\\\\LLMproject\\\\oc-probe-20261030T0126\\\\测试 项目\\\\proj-a\"},\"data\":[]}"
+    },
+    {
+      "step": "session.form.list",
+      "label": "B",
+      "status": 200,
+      "body": "{\"data\":[{\"id\":\"frm_18a6f0bbb001mF75y9VeAhg8ZP\",\"sessionID\":\"ses_e75919169ffeUJppyING6weKOJ\",\"title\":\"WIN-PROBE-FORM-B\",\"fields\":[{\"key\":\"choice\",\"title\":\"Pick one\",\"type\":\"string\",\"options\":[{\"value\":\"alpha\",\"label\":\"Alpha\"},{\"value\":\"beta\",\"label\":\"Beta\"}]}]}]}"
+    },
+    {
+      "step": "session.permission.list",
+      "label": "B",
+      "status": 200,
+      "body": "{\"data\":[]}"
+    },
+    {
+      "step": "location.form.list",
+      "label": "B",
+      "status": 200,
+      "body": "{\"location\":{\"directory\":\"E:\\\\LLMproject\\\\oc-probe-20261030T0126\\\\测试 项目\\\\proj-b\"},\"data\":[{\"id\":\"frm_18a6f0bbb001mF75y9VeAhg8ZP\",\"sessionID\":\"ses_e75919169ffeUJppyING6weKOJ\",\"title\":\"WIN-PROBE-FORM-B\",\"fields\":[{\"key\":\"choice\",\"title\":\"Pick one\",\"type\":\"string\",\"options\":[{\"value\":\"alpha\",\"label\":\"Alpha\"},{\"value\":\"beta\",\"label\":\"Beta\"}]}]}]}"
+    },
+    {
+      "step": "location.permission.list",
+      "label": "B",
+      "status": 200,
+      "body": "{\"location\":{\"directory\":\"E:\\\\LLMproject\\\\oc-probe-20261030T0126\\\\测试 项目\\\\proj-b\"},\"data\":[]}"
+    },
+    {
+      "step": "global.form.list",
+      "label": "no-param",
+      "status": 200,
+      "body": "{\"location\":{\"directory\":\"C:\\\\Users\\\\%USER%\"},\"data\":[]}"
+    },
+    {
+      "step": "global.permission.list",
+      "label": "no-param",
+      "status": 200,
+      "body": "{\"location\":{\"directory\":\"C:\\\\Users\\\\%USER%\"},\"data\":[]}"
+    },
+    {
+      "step": "form.reply",
+      "label": "A",
+      "requestBody": {
+        "answer": {
+          "choice": "alpha"
+        }
+      },
+      "status": 204,
+      "body": ""
+    },
+    {
+      "step": "form.get.after-reply",
+      "label": "A",
+      "status": 200,
+      "body": "{\"data\":{\"id\":\"frm_18a6f0bb5001fxRmZgJpbXXsMq\",\"sessionID\":\"ses_e75919178ffe5NrL0eutd9cPYo\",\"title\":\"WIN-PROBE-FORM-A\",\"fields\":[{\"key\":\"choice\",\"title\":\"Pick one\",\"type\":\"string\",\"options\":[{\"value\":\"alpha\",\"label\":\"Alpha\"},{\"value\":\"beta\",\"label\":\"Beta\"}]}],\"state\":{\"status\":\"answered\",\"answer\":{\"choice\":\"alpha\"}}}}"
+    },
+    {
+      "step": "form.reply.again",
+      "label": "A",
+      "status": 409,
+      "body": "{\"_tag\":\"FormAlreadySettledError\",\"id\":\"frm_18a6f0bb5001fxRmZgJpbXXsMq\",\"message\":\"Form already settled: frm_18a6f0bb5001fxRmZgJpbXXsMq\"}"
+    },
+    {
+      "step": "form.cancel",
+      "label": "B",
+      "status": 204,
+      "body": ""
+    },
+    {
+      "step": "form.get.after-cancel",
+      "label": "B",
+      "status": 200,
+      "body": "{\"data\":{\"id\":\"frm_18a6f0bbb001mF75y9VeAhg8ZP\",\"sessionID\":\"ses_e75919169ffeUJppyING6weKOJ\",\"title\":\"WIN-PROBE-FORM-B\",\"fields\":[{\"key\":\"choice\",\"title\":\"Pick one\",\"type\":\"string\",\"options\":[{\"value\":\"alpha\",\"label\":\"Alpha\"},{\"value\":\"beta\",\"label\":\"Beta\"}]}],\"state\":{\"status\":\"cancelled\",\"message\":\"cancelled by probe\"}}}"
+    },
+    {
+      "step": "permission.reply",
+      "label": "A",
+      "requestBody": {
+        "decision": "once"
+      },
+      "status": 404,
+      "body": "{\"_tag\":\"PermissionNotFoundError\",\"requestID\":\"per_18a6f0bc1001baW1NbqDUkOCWT\",\"message\":\"Permission request not found: per_18a6f0bc1001baW1NbqDUkOCWT\"}"
+    },
+    {
+      "step": "permission.get.after-reply",
+      "label": "A",
+      "status": 404,
+      "body": "{\"_tag\":\"PermissionNotFoundError\",\"requestID\":\"per_18a6f0bc1001baW1NbqDUkOCWT\",\"message\":\"Permission request not found: per_18a6f0bc1001baW1NbqDUkOCWT\"}"
+    },
+    {
+      "step": "permission.reply.again",
+      "label": "A",
+      "status": 404,
+      "body": "{\"_tag\":\"PermissionNotFoundError\",\"requestID\":\"per_18a6f0bc1001baW1NbqDUkOCWT\",\"message\":\"Permission request not found: per_18a6f0bc1001baW1NbqDUkOCWT\"}"
+    },
+    {
+      "step": "permission.reply",
+      "label": "B",
+      "requestBody": {
+        "decision": "reject"
+      },
+      "status": 404,
+      "body": "{\"_tag\":\"PermissionNotFoundError\",\"requestID\":\"per_18a6f0bc4001UtFaNQp2kNJ1RC\",\"message\":\"Permission request not found: per_18a6f0bc4001UtFaNQp2kNJ1RC\"}"
+    },
+    {
+      "step": "permission.get.after-reply",
+      "label": "B",
+      "status": 404,
+      "body": "{\"_tag\":\"PermissionNotFoundError\",\"requestID\":\"per_18a6f0bc4001UtFaNQp2kNJ1RC\",\"message\":\"Permission request not found: per_18a6f0bc4001UtFaNQp2kNJ1RC\"}"
+    },
+    {
+      "step": "after.session.form.list.A",
+      "status": 200,
+      "body": "{\"data\":[]}"
+    },
+    {
+      "step": "after.session.form.list.B",
+      "status": 200,
+      "body": "{\"data\":[]}"
+    },
+    {
+      "step": "after.session.permission.list.A",
+      "status": 200,
+      "body": "{\"data\":[]}"
+    },
+    {
+      "step": "after.session.permission.list.B",
+      "status": 200,
+      "body": "{\"data\":[]}"
+    },
+    {
+      "step": "after.global.form.list",
+      "status": 200,
+      "body": "{\"location\":{\"directory\":\"C:\\\\Users\\\\%USER%\"},\"data\":[]}"
+    },
+    {
+      "step": "after.global.permission.list",
+      "status": 200,
+      "body": "{\"location\":{\"directory\":\"C:\\\\Users\\\\%USER%\"},\"data\":[]}"
+    },
+    {
+      "step": "after.location.form.list.A",
+      "status": 200,
+      "body": "{\"location\":{\"directory\":\"E:\\\\LLMproject\\\\oc-probe-20261030T0126\\\\测试 项目\\\\proj-a\"},\"data\":[]}"
+    },
+    {
+      "step": "after.location.form.list.B",
+      "status": 200,
+      "body": "{\"location\":{\"directory\":\"E:\\\\LLMproject\\\\oc-probe-20261030T0126\\\\测试 项目\\\\proj-b\"},\"data\":[]}"
+    },
+    {
+      "step": "after.location.permission.list.A",
+      "status": 200,
+      "body": "{\"location\":{\"directory\":\"E:\\\\LLMproject\\\\oc-probe-20261030T0126\\\\测试 项目\\\\proj-a\"},\"data\":[]}"
+    },
+    {
+      "step": "after.location.permission.list.B",
+      "status": 200,
+      "body": "{\"location\":{\"directory\":\"E:\\\\LLMproject\\\\oc-probe-20261030T0126\\\\测试 项目\\\\proj-b\"},\"data\":[]}"
+    }
+  ],
+  "formA": "frm_18a6f0bb5001fxRmZgJpbXXsMq",
+  "formB": "frm_18a6f0bbb001mF75y9VeAhg8ZP",
+  "permA": "per_18a6f0bc1001baW1NbqDUkOCWT",
+  "permB": "per_18a6f0bc4001UtFaNQp2kNJ1RC"
+}
