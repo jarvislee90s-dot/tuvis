@@ -49,7 +49,6 @@ const EXEMPT = new Map<string, string>([
   ["src/components/settings/SignalHealthSection.tsx", "信号矩阵（密集网格）"],
   ["src/components/settings/RemoteSection.tsx", "远程设备/文件表与模式名（密集网格）"],
   ["src/components/settings/UsageStatusSection.tsx", "采集状态表（密集网格）"],
-  ["src/components/settings/RemoteAppearanceSection.tsx", "缩微设备预览（小字号是缩微的一部分）"],
 ]);
 
 /**
@@ -122,7 +121,7 @@ describe("设置页排版层级（C1）", () => {
       "src/components/settings/AuditLogSection.tsx": 1,
       "src/components/settings/DataManagementSection.tsx": 1,
       "src/components/settings/OpenCodeNativeSection.tsx": 1,
-      "src/components/settings/RemoteAppearanceSection.tsx": 5,
+      "src/components/settings/RemoteAppearanceSection.tsx": 1,
       "src/components/settings/RemoteSection.tsx": 6,
       "src/components/settings/SignalHealthSection.tsx": 1,
       "src/components/settings/UsageSection.tsx": 1,
@@ -207,14 +206,10 @@ describe("设置页排版层级（C1）", () => {
           settings.remote.groupSecurity,
         ].map((label: string) => label.slice(0, 1))
       ).toEqual(["①", "②", "③", "④"]);
-      expect(
-        [
-          settings.remoteAppearance.fontLabel,
-          settings.remoteAppearance.skinLabel,
-          settings.remoteAppearance.radiusLabel,
-          settings.remoteAppearance.accentLabel,
-        ].map((label: string) => label.slice(0, 1))
-      ).toEqual(["①", "②", "③", "④"]);
+      // 2026-12-02 UI-1：桌面远程端外观卡改为网页指引（§11.1 定「网页唯一编辑」），
+      // 原四组圈号小节（①字体②皮肤③圆角④点缀）随编辑控件移除。
+      expect(settings.remoteAppearance.webOnlyTitle).toBeTruthy();
+      expect(settings.remoteAppearance.webOnlyBody).toBeTruthy();
     }
   });
 });

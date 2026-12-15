@@ -34,6 +34,7 @@ const original = {
   pending: [],
   inbox: [],
   route: "opencode_native",
+  readCapabilities: { reselect: true },
   capabilities: {},
   complete: true,
 };
@@ -72,6 +73,86 @@ function installRecovery(next: typeof original, code = "OC_BINDING_STALE") {
     },
   };
 }
+
+it("脱离窗口仅在确认后以预览的新窗口重选", async () => {
+  const changed = vi.fn();
+  const calls: string[] = [];
+  const confirm = vi.spyOn(window, "confirm").mockReturnValue(false);
+  vi.stubGlobal("EventSource", MockEventSource);
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = new URL(String(input), "http://localhost");
+      if (url.pathname.endsWith("/opencode/route/preview")) {
+        calls.push("preview");
+        expect(url.searchParams.get("sessionId")).toBe("sess-1");
+        expect(url.searchParams.has("windowIdentity")).toBe(false);
+        return Response.json({
+          sessionId: "sess-1",
+          candidate: {
+            sessionId: "sess-1",
+            directory: "/project/b",
+            serviceId: "service-b",
+            pid: 200,
+            startedAtMs: 1,
+            boot: null,
+            bindingToken: "opaque-b",
+            windowIdentity: "new-window",
+          },
+          previewToken: "preview-token",
+          expiresAtMs: 9999999999999,
+        });
+      }
+      if (url.pathname.endsWith("/opencode/route/native")) {
+        calls.push("native");
+        const body = JSON.parse(String(init?.body));
+        expect(body).toMatchObject({
+          sessionId: "sess-1",
+          candidateToken: "preview-token",
+          windowIdentity: "new-window",
+        });
+        return Response.json({
+          sessionId: "sess-1",
+          route: "opencode_native",
+          requestId: body.requestId,
+          state: "committed",
+          current: true,
+          bindingToken: "opaque-b",
+          routeVersion: 1,
+          window: { pid: 200, startedAtMs: 1, boot: null },
+        });
+      }
+      if (url.pathname.endsWith("/opencode/view")) return Response.json(original);
+      if (url.pathname.endsWith("/opencode/outbox"))
+        return Response.json({ sessionId: "sess-1", revision: 0, paused: false, items: [] });
+      if (url.pathname.endsWith("/opencode/agents"))
+        return Response.json({ current: null, options: [] });
+      if (url.pathname.endsWith("/channel")) return Response.json({ via: "lan", limited: false });
+      throw new Error(`unexpected fetch: ${url}`);
+    })
+  );
+  render(
+    <OpenCodeNativePanel
+      sessionId="sess-1"
+      windowIdentity="old-window"
+      windowDetached
+      onWindowIdentityChanged={changed}
+    />
+  );
+  const button = await screen.findByTestId("outbox-reselect-window");
+  expect(button).toBeVisible();
+  expect(calls).toEqual([]);
+  expect(changed).not.toHaveBeenCalled();
+  fireEvent.click(button);
+  await waitFor(() => expect(confirm).toHaveBeenCalledTimes(1));
+  expect(calls).toEqual(["preview"]);
+  expect(changed).not.toHaveBeenCalled();
+  confirm.mockReturnValue(true);
+  await waitFor(() => expect(button).toBeEnabled());
+  fireEvent.click(button);
+  await waitFor(() => expect(changed).toHaveBeenCalledWith("new-window"));
+  expect(calls).toEqual(["preview", "preview", "native"]);
+});
 
 const restarted = { ...original, bindingToken: "opaque-b", servicePid: 200, revision: 2 };
 

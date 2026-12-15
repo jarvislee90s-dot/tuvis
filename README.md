@@ -31,7 +31,7 @@ English · [中文](README.zh-CN.md)
 
 - **One board for every agent** — real-time 🔴🟡🟢 traffic-light status for eight AI coding tools (CLI and desktop apps alike), aggregate tray icon, tool filter chips
 - **Leave the desk, stay in the loop** — the same board in your phone's browser over four channels (LAN / quick tunnel / own domain / domain-free Tailscale Funnel), PIN-protected; status changes push to your phone in ~2 seconds
-- **Act from your phone** (experimental) — send & queue messages, approve tool calls and plans, answer Q&A cards, switch permission modes, even create sessions; every injection is verified by a screen-read receipt — non-delivery is reported honestly, never faked
+- **Act from your phone** (experimental) — browse the board, conversations and details in one workspace, then send or queue messages, answer questions and review requests where supported.
 - **Resources managed once** — Skills / MCP servers / Plugins live in one repository and are mapped into every tool automatically (symlinks + config-format conversion); preset groups switch a whole stack in one click
 - **A usage ledger that tells the truth** — token & API-equivalent cost accounting for seven tools in one ledger, with explicitly documented, honestly disclosed semantics
 - Built with [Tauri v2](https://v2.tauri.app/) + [React 19](https://react.dev/) — local-first: your data stays in `~/.tuvis/` on your machine
@@ -44,7 +44,7 @@ Step-by-step documentation lives in the **[user manual](docs/product/manual/en/0
 | ------------------------------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------- |
 | 🎛️ **Session monitoring dashboard**  | Adaptive traffic-light board: status, project, branch, last message, CPU — click a card to jump straight to the session's terminal or app window                                                                           | [Ch. 4](docs/product/manual/en/04-dashboard.md)            |
 | 📶 **Remote access & mobile board**  | The same board on your phone, over four simultaneous channels with per-channel setup wizards and one permanent address option                                                                                              | [Ch. 8](docs/product/manual/en/08-mobile-remote.md)        |
-| 📱 **Remote control** (experimental) | Send and queue messages, approve requests, answer questions, switch permissions, and create sessions. **0.6.8 adds DSH native controls and its official console**. OpenCode on macOS and ZCode use their official channels | [Ch. 8](docs/product/manual/en/08-mobile-remote.md)        |
+| 📱 **Remote control** (experimental) | Choose from six layouts for the board, conversation and details. A shared composer and consistent question and approval cards put supported actions within reach, including stopping a turn, adjusting settings and starting a session. | [Ch. 8](docs/product/manual/en/08-mobile-remote.md)        |
 | 🕵️ **Sub-agent observatory**         | Live sub-agent chips, a dedicated sub-agent board and execution details in the session view (Claude Code)                                                                                                                  | [Ch. 5](docs/product/manual/en/05-subagent-observatory.md) |
 | 🐰 **Desktop pets**                  | tuvis-3D & Foxbell watch your sessions with status cards and voice alerts; open pet format for custom imports                                                                                                              | [Ch. 7](docs/product/manual/en/07-pet.md)                  |
 | 🧮 **Token usage ledger**            | One ledger for seven tools: overview, trends, distribution, API-equivalent cost estimates, CSV export                                                                                                                      | [Ch. 11](docs/product/manual/en/11-usage.md)               |
@@ -78,7 +78,7 @@ Step-by-step documentation lives in the **[user manual](docs/product/manual/en/0
 
 <!-- capabilities:start (generated; run pnpm sync:capabilities) -->
 
-18 capability rows × 8 tools (✅ supported / ◐ partial / 🧪 experimental / ❌ not supported).
+14 capability rows × 8 tools (✅ supported / ◐ partial / 🧪 experimental / ❌ not supported).
 
 Single maintained source: [`docs/capabilities.json`](docs/capabilities.json), shared with the website.
 
@@ -92,20 +92,20 @@ Single maintained source: [`docs/capabilities.json`](docs/capabilities.json), sh
 | Status hooks | ✅ | ✅ | ❌ | ✅ | ❌ | ❌ | ❌ | ❌ |
 | Mobile · message viewing | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ❌ |
 | Mobile · file preview | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ❌ |
-| Mobile · message injection | 🧪 | 🧪 | 🧪 | 🧪 | ❌ | ✅ | ❌ | ❌ |
-| Mobile · session creation | 🧪 | 🧪 | 🧪 | 🧪 | ❌ | ❌ | ❌ | ❌ |
+| Mobile · sending & remote control | ✅ terminal injection (experimental) | ✅ CLI terminal injection / APP Desktop IPC | ✅ native · per-operation on Windows | ✅ terminal injection (experimental) | ❌ | ✅ official bridge | ✅ native channel | ❌ |
+| Mobile · session creation | 🧪 experimental | 🧪 experimental | ✅ native on macOS / managed launch on Windows | 🧪 experimental | ❌ | ❌ | ❌ | ❌ |
 | Token usage collection | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ❌ |
 | Mobile · sub-agent observatory | ✅ | ❌ | ❌ | ❌ | ❌ | ❌ | ◐ | ❌ |
-| Codex APP remote control (Desktop IPC) | ❌ | 🧪 | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ |
-| ZCode remote control (official bridge) | ❌ | ❌ | ❌ | ❌ | ❌ | ✅ | ❌ | ❌ |
-| Mobile · DSH native controls | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ | ◐ | ❌ |
-| Mobile · OpenCode native controls | ❌ | ❌ | ◐ | ❌ | ❌ | ❌ | ❌ | ❌ |
 | Mobile · DSH console | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ | ◐ | ❌ |
 | Output speed (TPS sampling) | ◐ approximate | ◐ response only | ◐ plugin | ✅ | ✅ | ✅ | ✅ | ❌ |
 
-The Codex column covers both CLI and APP; Desktop APP control has its own row and is gated per operation by contract evidence. Bidirectional idle async answers are verified on Windows 26.1103.3517.0.
+The remote workspace brings messaging, queues, questions and approvals together. Available actions depend on the tool, platform and session. Claude Code supports terminal questions and approvals. Kimi Code shows read-only model and reasoning settings on macOS. ZCode offers session settings and stop controls through its official bridge. WorkBuddy sessions are read-only. OpenClaw supports board monitoring only.
 
-Tuvis 0.6.8 adds DSH native controls and the official console. Isolated macOS Desktop tests verified sending and settings readback, and macOS offers read-only subagent lists and details. Native behavior on Windows remains unverified, Windows Web instance attribution is unavailable, and macOS Web writes and real console round trips across all four channels await validation. DSH uses its native channel for sending.
+Codex CLI uses the terminal and offers answer cards only for verified question panels. Codex App uses desktop IPC for command, file and permission approvals, asynchronous questions and queued messages where supported by the session.
+
+OpenCode supports native queuing, stopping, questions and approvals. The model is read-only. On Windows, individual writes require a registered v2.4.3 managed service launched with plain `opencode`. Explicit `--server` sessions are read-only. Windows history restore and some actions await on-device verification.
+
+DSH offers native questions and the official console. Verified official macOS builds allow one-time approval or denial only for Bash requests for `workspace-write` or `danger-full-access`. Handle plans and session-wide permissions in DSH. Windows native controls and macOS Web writes await verification. Windows Web lacks instance binding.
 
 <!-- capabilities:end -->
 

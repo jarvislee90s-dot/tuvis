@@ -15,8 +15,12 @@
 - [Codex Desktop App 原生操控路线图与分支核心规格](engineering/specs/2026-12-14-codex-desktop-native-control-roadmap.md)：Mac/Windows 双端统一 `codex queue` 主通道、路径型附件、Tuvis 忙时本地队列与两阶段收口路线（承继 PR #212，关联 Issue #223）。
 - [Codex Desktop 原会话远程操控总体设计](engineering/specs/2026-11-25-Codex-Desktop连接诊断与能力边界.md)：完整能力愿景、原窗口与原生通道的分阶段路线、默认安装证据边界和完成台账。
 - [Codex Desktop macOS 原会话纯文本热修](engineering/specs/codex-desktop-macos-text-hotfix.md)：逐通道的纯文本实现、保护边界及实测范围（PR #212 `desktop_ax` 应急备选留档）。
-- [OpenCode 原生功能总表](engineering/specs/2026-11-01-OpenCode原生功能总表.md)：存量、增量与完整产品验收分开；逐启动形态的证据范围与未闭合项。
-- [OpenCode 远程写入原生化收口与复查标准](engineering/specs/2026-11-23-OpenCode远程写入原生化收口与复查标准.md)：写入、队列、恢复契约与逐操作通道矩阵；旧路径退役与双向复查口径。
+- [远程 Web 整体 UI 改版设计与需求说明书](engineering/specs/2026-12-12-remote-web-ui-design.md)：工作区布局、看板、视觉、折叠、操控组件、会话选项、新建与恢复、外观归属；含需求条目与当前状态。
+- [Claude/macOS 远程交互设计](engineering/specs/2026-12-12-claude-macos-remote-interaction.md)：写前环境守卫、整卷答题串行状态机、三态回执、macOS 屏读底座、Hook 通道与 helper 分发。
+- [DSH Desktop 远程连接统一 Spec](engineering/specs/2026-10-29-dsh-desktop-remote-design.md)：八类功能、支撑证据、逐操作版本兼容与验收条件。
+- [OpenCode 原生操控](engineering/specs/opencode-native-control.md)：macOS 基线与 Windows 逐操作对齐、同窗绑定、实际通道和验收边界。
+- [四个 CLI 的程序定位与会话窗口](engineering/specs/cli-program-location-and-session-window.md)：桌面检测与路径设置、共享新建及首句、原会话恢复。
+- OpenCode 历史设计基线：[原生功能总表](engineering/specs/2026-11-01-OpenCode原生功能总表.md) / [远程写入原生化收口与复查标准](engineering/specs/2026-11-23-OpenCode远程写入原生化收口与复查标准.md)。现行能力以原生操控说明为准。
 - [CLI 整组答题与双端一致性顶层设计](engineering/specs/2026-10-29-CLI整组答题与双端一致性顶层设计.md)：跨 CLI 的答题卡语义与双端一致性公共规格（公共规格，非 OpenCode 专用）。
 - [DSH 代际路径缓存](engineering/specs/2026-11-01-f9-dsh-generation-path-cache.md) / [dsh 监控适配器计划](engineering/plans/2026-09-14-m1-dsh-monitoring-adapter.md)：dsh 会话扫描缓存预算与适配器实施口径。
 - [WorkBuddy 5.9.3 子代理与看板 Spec](engineering/specs/2026-10-30-workbuddy-5.9.3-subagents-and-board-spec.md) / [设计](engineering/specs/2026-10-30-workbuddy-5.9.3-subagents-and-board-design.md)：5.9.3 子代理漏采与心跳冻结掉线。
@@ -31,12 +35,15 @@
 - [Codex B1.2 进度与剩余项](engineering/reviews/2026-11-05-codex-b1-2-progress-review.md)：多次撤销重放的真实 Rust 失败证据、B1.2 收口与 B1.3 未实施范围。
 - [Codex B1.2 验收](engineering/acceptance/2026-11-05-codex-b1-2-acceptance.md)：历史答复证据、重放防护、测试结果及后续边界。
 - [探测与取证](engineering/evidence/)：脱敏的 probe/复探证据。
+- [远程 Web 与 Claude/macOS 调研与取证](engineering/evidence/2026-12-12-remote-web-and-claude-probes.md)：A 段 UI 与信息层级调研、回合分组逐来源取证；B 段 Claude/macOS 终端交互探测。
 - [OpenCode 归属回声 challenge（H02 摘要）](engineering/evidence/opencode-native/2026-11-14-h02-echo-challenge-attribution.md)：写前归属判据、窗口参数与升级复验要求；代码登记表直接引用此路径。
 - [OpenCode 旧 A 存活 / 新 B 可写（M6 摘要）](engineering/evidence/opencode-native/2026-11-16-m6-old-a-alive-new-b-writable.md)：双服务拓扑下的写归属与窗口绑定边界。
 - [OpenCode 实名普通启动写正例（C5 摘要）](engineering/evidence/opencode-native/2026-11-17-c5-realname-normal-startup-write-positive.md)：托管服务单实例正例与三方对账。
 - [OpenCode macOS 原生复审核验交接（R9 摘要）](engineering/evidence/opencode-native/2026-11-20-macos-native-closure-handoff.md)：五项工程验收、实际 LAN 产品活验与遗留边界。
+- [OpenCode Windows v2.4.3 写准入证据](engineering/evidence/2026-12-05-opencode-v2.4.3-windows-send-admission.md)：登记指纹、逐操作证据来源与撤销条件。
 - [WorkBuddy 5.9.3 证据](engineering/evidence/2026-10-30-workbuddy-5.9.3/evidence.md)：真机核算、心跳/DB/TPS 探针。
 - [验收](engineering/acceptance/)：最终验收；`history/` 为历史验收材料。
+- [远程 Web 与 Claude/macOS 验收记录](engineering/acceptance/2026-12-12-remote-web-and-claude.md)：A/B 两段覆盖矩阵、真机正负例、门禁与合并后必跑最小集。
 - [Codex B1.1 验收收口](engineering/acceptance/2026-11-05-codex-b1-1-acceptance.md)：生产 Store 窗口证据、自动检查结果与后续阶段边界。
 - [WorkBuddy 5.9.3 验收清单](engineering/acceptance/2026-10-30-workbuddy-5.9.3-acceptance.md)。
 - [架构](engineering/architecture/)：ADR、设计、线稿。

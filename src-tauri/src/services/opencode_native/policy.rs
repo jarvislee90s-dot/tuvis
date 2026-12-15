@@ -1,12 +1,47 @@
-//! macOS 的 OpenCode 会话写入固定走原生；尚未退役的平台保留旧交互准入与在飞登记。
+//! OpenCode 远程会话写入只走原生；旧策略类型保留给原客户端受控拒绝。
 use super::NativeError;
 use crate::{remote::pairing::DeviceStore, session::AgentType};
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
-use std::sync::{Arc, LazyLock, Mutex, Weak};
+use std::sync::{Arc, LazyLock};
 
 pub const POLICY_KEY: &str = "remote.opencode_interaction_policy";
+const REMOTE_ENABLED_KEY: &str = "remote.opencode_enabled";
 pub const LEGACY_DISABLED: &str = "OC_LEGACY_DISABLED";
+pub const REMOTE_DISABLED: &str = "OC_REMOTE_DISABLED";
+
+pub(crate) fn remote_enabled_setting(store: &DeviceStore) -> rusqlite::Result<Option<bool>> {
+    store.with(|conn| {
+        crate::database::dao::settings::try_get_setting_conn(conn, REMOTE_ENABLED_KEY)
+            .map(|value| value.map(|value| value == "true"))
+    })
+}
+
+pub(crate) fn remote_enabled_conn(store: &DeviceStore, conn: &rusqlite::Connection) -> bool {
+    match crate::database::dao::settings::try_get_setting_conn(conn, REMOTE_ENABLED_KEY) {
+        Ok(Some(value)) => value == "true",
+        // 独立内存/影子监听沿用自己的测试或嵌入配置，不读取桌面用户的设置。
+        Ok(None) => matches!(store, DeviceStore::Owned(_)),
+        Err(_) => false,
+    }
+}
+
+pub(crate) fn remote_enabled(store: &DeviceStore) -> bool {
+    store.with(|conn| remote_enabled_conn(store, conn))
+}
+
+pub(crate) fn remote_disabled() -> NativeError {
+    NativeError::new(REMOTE_DISABLED, "OpenCode remote control is off")
+}
+
+pub(crate) fn set_remote_enabled(store: &DeviceStore, enabled: bool) -> rusqlite::Result<()> {
+    store.with(|conn| {
+        crate::database::dao::settings::try_set_setting_conn(
+            conn,
+            REMOTE_ENABLED_KEY,
+            if enabled { "true" } else { "false" },
+        )
+    })
+}
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum OpenCodeInteractionPolicy {
@@ -14,69 +49,25 @@ pub enum OpenCodeInteractionPolicy {
     LegacyCompatible,
 }
 
-pub(crate) const fn legacy_retired() -> bool {
-    cfg!(target_os = "macos")
-}
-
-pub fn read_policy(store: &DeviceStore) -> OpenCodeInteractionPolicy {
-    if legacy_retired() {
-        return OpenCodeInteractionPolicy::NativeOnly;
-    }
-    match store
-        .with(|c| crate::database::dao::settings::get_setting_conn(c, POLICY_KEY))
-        .as_deref()
-    {
-        Some("legacy_compatible") => OpenCodeInteractionPolicy::LegacyCompatible,
-        _ => OpenCodeInteractionPolicy::NativeOnly,
-    }
+pub fn read_policy(_store: &DeviceStore) -> OpenCodeInteractionPolicy {
+    // 旧配置此后只作历史数据，不可恢复手机端终端写权。
+    OpenCodeInteractionPolicy::NativeOnly
 }
 pub fn legacy_interaction_allowed(store: &DeviceStore, agent: AgentType) -> bool {
     agent != AgentType::OpenCode
         || read_policy(store) == OpenCodeInteractionPolicy::LegacyCompatible
 }
 
-// Owned 以共享连接身份区分；Weak 避免测试库退出后保留状态。生产 Global 固定为 0。
-static GATES: LazyLock<Mutex<HashMap<usize, Weak<Mutex<usize>>>>> =
-    LazyLock::new(|| Mutex::new(HashMap::new()));
-fn gate(store: &DeviceStore) -> Arc<Mutex<usize>> {
-    let key = match store {
-        DeviceStore::Global => 0,
-        DeviceStore::Owned(c) => Arc::as_ptr(c) as usize,
-    };
-    let mut gates = GATES.lock().unwrap_or_else(|e| e.into_inner());
-    gates.retain(|_, gate| gate.strong_count() != 0);
-    if let Some(gate) = gates.get(&key).and_then(Weak::upgrade) {
-        return gate;
-    }
-    let gate = Arc::new(Mutex::new(0));
-    gates.insert(key, Arc::downgrade(&gate));
-    gate
-}
-pub struct LegacyPermit {
-    gate: Arc<Mutex<usize>>,
-}
-impl Drop for LegacyPermit {
-    fn drop(&mut self) {
-        *self.gate.lock().unwrap_or_else(|e| e.into_inner()) -= 1;
+// 旧共享入口仍消费许可形状，但不再有 OpenCode 的可写许可。
+pub type Permit = Option<Arc<()>>;
+pub fn acquire_legacy(_store: &DeviceStore, agent: AgentType) -> Result<Permit, NativeError> {
+    if agent == AgentType::OpenCode {
+        Err(legacy_disabled())
+    } else {
+        Ok(None)
     }
 }
-pub type Permit = Option<Arc<LegacyPermit>>;
-pub fn acquire_legacy(store: &DeviceStore, agent: AgentType) -> Result<Permit, NativeError> {
-    if agent != AgentType::OpenCode {
-        return Ok(None);
-    }
-    if legacy_retired() {
-        return Err(legacy_disabled());
-    }
-    let gate = gate(store);
-    let mut active = gate.lock().unwrap_or_else(|e| e.into_inner());
-    if !legacy_interaction_allowed(store, agent) {
-        return Err(legacy_disabled());
-    }
-    *active += 1;
-    drop(active);
-    Ok(Some(Arc::new(LegacyPermit { gate })))
-}
+
 pub(crate) fn legacy_disabled() -> NativeError {
     NativeError::new(
         LEGACY_DISABLED,
@@ -85,58 +76,22 @@ pub(crate) fn legacy_disabled() -> NativeError {
 }
 
 pub fn write_policy(
-    store: &DeviceStore,
+    _store: &DeviceStore,
     policy: OpenCodeInteractionPolicy,
 ) -> Result<(), NativeError> {
-    if legacy_retired() {
-        // 不改写历史设置；macOS 不允许旧版设置面恢复终端写权限。
-        return match policy {
-            OpenCodeInteractionPolicy::NativeOnly => Ok(()),
-            OpenCodeInteractionPolicy::LegacyCompatible => Err(legacy_disabled()),
-        };
+    match policy {
+        OpenCodeInteractionPolicy::NativeOnly => Ok(()),
+        OpenCodeInteractionPolicy::LegacyCompatible => Err(legacy_disabled()),
     }
-    let gate = gate(store);
-    let active = gate.lock().unwrap_or_else(|e| e.into_inner());
-    if read_policy(store) == policy {
-        return Ok(());
-    }
-    if *active != 0 {
-        return Err(NativeError::new(
-            "OC_POLICY_BUSY",
-            "OC_POLICY_BUSY: OpenCode 旧交互仍在执行，请等待完成后再切换策略",
-        ));
-    }
-    let value = match policy {
-        OpenCodeInteractionPolicy::NativeOnly => "native_only",
-        OpenCodeInteractionPolicy::LegacyCompatible => "legacy_compatible",
-    };
-    store
-        .with(|c| {
-            c.execute(
-                "INSERT OR REPLACE INTO settings (key,value) VALUES (?1,?2)",
-                [POLICY_KEY, value],
-            )
-        })
-        .map_err(|_| {
-            NativeError::new(
-                "OC_POLICY_STORAGE",
-                "OC_POLICY_STORAGE: 无法保存 OpenCode 交互策略",
-            )
-        })?;
-    let _ = POLICY_EVENTS.send(store_identity(store));
-    Ok(())
 }
 
-/// 阻塞任务即使 HTTP 被取消也继续持有许可，直到实际屏读/写入及记账结束。
-pub(crate) fn spawn_blocking<F, R>(permit: Permit, f: F) -> tokio::task::JoinHandle<R>
+/// 共享旧端点的阻塞任务入口。OpenCode 不会再持有旧写许可。
+pub(crate) fn spawn_blocking<F, R>(_permit: Permit, f: F) -> tokio::task::JoinHandle<R>
 where
     F: FnOnce() -> R + Send + 'static,
     R: Send + 'static,
 {
-    tokio::task::spawn_blocking(move || {
-        let _permit = permit;
-        f()
-    })
+    tokio::task::spawn_blocking(f)
 }
 
 #[cfg(test)]
@@ -158,9 +113,8 @@ mod tests {
             }
         }
     }
-    #[cfg(target_os = "macos")]
     #[test]
-    fn persisted_legacy_policy_cannot_enable_opencode_on_macos() {
+    fn persisted_legacy_policy_cannot_enable_opencode() {
         let store = DeviceStore::memory();
         store.with(|c| {
             c.execute(
@@ -173,7 +127,7 @@ mod tests {
         assert!(!legacy_interaction_allowed(&store, AgentType::OpenCode));
         match acquire_legacy(&store, AgentType::OpenCode) {
             Err(err) => assert_eq!(err.code, LEGACY_DISABLED),
-            Ok(_) => panic!("macOS 不得准入 OpenCode 旧交互"),
+            Ok(_) => panic!("不得准入 OpenCode 旧交互"),
         }
         assert_eq!(
             write_policy(&store, OpenCodeInteractionPolicy::LegacyCompatible)
@@ -191,9 +145,8 @@ mod tests {
         );
     }
 
-    #[cfg(target_os = "macos")]
     #[test]
-    fn opencode_retirement_does_not_gate_other_agents_on_macos() {
+    fn opencode_retirement_does_not_gate_other_agents() {
         let store = DeviceStore::memory();
         for agent in [AgentType::Claude, AgentType::Codex, AgentType::Kimi] {
             assert!(legacy_interaction_allowed(&store, agent.clone()));
@@ -201,34 +154,25 @@ mod tests {
         }
     }
 
-    #[cfg(not(target_os = "macos"))]
     #[test]
-    fn policy_flip_cannot_revoke_existing_permit() {
+    fn master_switch_cannot_enable_opencode_legacy_permit() {
         let store = DeviceStore::memory();
-        write_policy(&store, OpenCodeInteractionPolicy::LegacyCompatible).unwrap();
-        let permit = acquire_legacy(&store, AgentType::OpenCode).unwrap();
-        let inflight = permit.clone();
-        drop(permit);
-        assert_eq!(
-            write_policy(&store, OpenCodeInteractionPolicy::NativeOnly)
-                .unwrap_err()
-                .code,
-            "OC_POLICY_BUSY"
-        );
-        assert_eq!(
-            read_policy(&store),
-            OpenCodeInteractionPolicy::LegacyCompatible
-        );
-        drop(inflight);
-        write_policy(&store, OpenCodeInteractionPolicy::NativeOnly).unwrap();
-        assert!(acquire_legacy(&store, AgentType::OpenCode).is_err());
+        for enabled in [false, true, false] {
+            set_remote_enabled(&store, enabled).unwrap();
+            assert_eq!(
+                acquire_legacy(&store, AgentType::OpenCode)
+                    .unwrap_err()
+                    .code,
+                LEGACY_DISABLED
+            );
+            assert!(acquire_legacy(&store, AgentType::Claude).unwrap().is_none());
+        }
     }
-    #[cfg(not(target_os = "macos"))]
+
     #[tokio::test]
-    async fn canceled_http_keeps_blocking_work_registered() {
+    async fn canceled_other_tool_request_does_not_end_shared_blocking_work() {
         let store = DeviceStore::memory();
-        write_policy(&store, OpenCodeInteractionPolicy::LegacyCompatible).unwrap();
-        let permit = acquire_legacy(&store, AgentType::OpenCode).unwrap();
+        let permit = acquire_legacy(&store, AgentType::Claude).unwrap();
         let (started_tx, started_rx) = tokio::sync::oneshot::channel();
         let (release_tx, release_rx) = std::sync::mpsc::channel();
         let (finished_tx, finished_rx) = tokio::sync::oneshot::channel();
@@ -240,38 +184,39 @@ mod tests {
         started_rx.await.unwrap();
         task.abort();
         assert_eq!(
-            write_policy(&store, OpenCodeInteractionPolicy::NativeOnly)
+            acquire_legacy(&store, AgentType::OpenCode)
                 .unwrap_err()
                 .code,
-            "OC_POLICY_BUSY"
+            LEGACY_DISABLED
         );
         release_tx.send(()).unwrap();
         finished_rx.await.unwrap();
         let _ = task.await;
-        write_policy(&store, OpenCodeInteractionPolicy::NativeOnly).unwrap();
     }
 }
 
 #[cfg(test)]
 mod wire_tests {
     use super::*;
-    #[cfg(not(target_os = "macos"))]
     #[test]
-    fn policy_survives_reopening_store() {
+    fn old_policy_is_not_reactivated_on_store_reopen() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("policy.db");
         let conn = rusqlite::Connection::open(&path).unwrap();
         conn.execute("CREATE TABLE settings(key TEXT PRIMARY KEY,value TEXT)", [])
             .unwrap();
-        let store = DeviceStore::Owned(Arc::new(Mutex::new(conn)));
-        write_policy(&store, OpenCodeInteractionPolicy::LegacyCompatible).unwrap();
-        drop(store);
-        let reopened = DeviceStore::Owned(Arc::new(Mutex::new(
+        conn.execute(
+            "INSERT INTO settings VALUES (?1, 'legacy_compatible')",
+            [POLICY_KEY],
+        )
+        .unwrap();
+        drop(conn);
+        let reopened = DeviceStore::Owned(Arc::new(std::sync::Mutex::new(
             rusqlite::Connection::open(&path).unwrap(),
         )));
         assert_eq!(
             read_policy(&reopened),
-            OpenCodeInteractionPolicy::LegacyCompatible
+            OpenCodeInteractionPolicy::NativeOnly
         );
     }
     #[test]

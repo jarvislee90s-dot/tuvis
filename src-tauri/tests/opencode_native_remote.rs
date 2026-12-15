@@ -139,11 +139,45 @@ impl Peer {
             directory: directory.to_string_lossy().into_owned(),
             conditional_form: StdMutex::new(None),
             endpoint: format!("http://127.0.0.1:{port}"),
-            contract: std::fs::read_to_string(format!(
-                "{}/tests/fixtures/opencode-native/openapi.contract.json",
-                env!("CARGO_MANIFEST_DIR")
-            ))
-            .expect("读取 openapi 契约夹具"),
+            contract: {
+                let fixture_dir = format!(
+                    "{}/tests/fixtures/opencode-native",
+                    env!("CARGO_MANIFEST_DIR")
+                );
+                let mut contract: serde_json::Value = serde_json::from_str(
+                    &std::fs::read_to_string(format!("{fixture_dir}/openapi.contract.json"))
+                        .expect("读取 openapi 契约夹具"),
+                )
+                .unwrap();
+                let product: serde_json::Value = serde_json::from_str(
+                    &std::fs::read_to_string(format!("{fixture_dir}/product-openapi-2.2.5.json"))
+                        .expect("读取产品 openapi 契约夹具"),
+                )
+                .unwrap();
+                for path in ["/api/session/{sessionID}", "/api/agent"] {
+                    contract["paths"][path]["get"]["responses"]["200"] =
+                        product["paths"][path]["get"]["responses"]["200"].clone();
+                }
+                contract["paths"]["/api/agent"]["get"]["parameters"] =
+                    product["paths"]["/api/agent"]["get"]["parameters"].clone();
+                // ReadAgents 契约门要求 session get 的 parameters 含 sessionID 路径参数
+                // （contract.rs session_parameters_compatible）；上行只搬了 200 响应、
+                // 未搬参数键时整项判不可读，agent 读会误报 OC_CONTRACT_MISSING。
+                contract["paths"]["/api/session/{sessionID}"]["get"]["parameters"] =
+                    product["paths"]["/api/session/{sessionID}"]["get"]["parameters"].clone();
+                for name in [
+                    "Session.Info",
+                    "Session.ID",
+                    "Location.PublicRef",
+                    "AbsolutePath",
+                    "Agent.Info",
+                    "Agent.ID",
+                ] {
+                    contract["components"]["schemas"][name] =
+                        product["components"]["schemas"][name].clone();
+                }
+                contract.to_string()
+            },
             requests: AtomicUsize::new(0),
             session_reads: AtomicUsize::new(0),
             #[cfg(target_os = "macos")]
@@ -503,7 +537,11 @@ fn reply(shared: &Shared, method: &str, path: &str, body_text: &str) -> (u16, St
         let agent = if is_b { "agent-b-secret" } else { "agent-a" };
         return (
             200,
-            serde_json::json!({"data":[{"id":agent,"name":agent,"mode":"primary"}]}).to_string(),
+            serde_json::json!({
+                "location": { "directory": shared.directory },
+                "data": [{"id":agent,"name":agent,"mode":"primary","hidden":false}],
+            })
+            .to_string(),
         );
     }
     // ---- H03 echo-challenge 探针分支（必须在通用会话分支之前）----
@@ -791,6 +829,8 @@ fn seed_device(conn: &SharedConn, id: &str, name: &str) {
 
 fn opencode_session(id: &str, dir: &Path) -> Session {
     Session {
+        turn_termination: multi_agents_manager_lib::session::TurnTermination::Unknown,
+
         dsh_instance_id: None,
         dsh_subagent: None,
         id: id.to_string(),
@@ -831,6 +871,7 @@ fn question_page() -> multi_agents_manager_lib::remote::content::MessagesPage {
         codex_saved_source: None,
         dsh_model_summary: None,
         messages: vec![SessionMessage {
+event_id: None,
             blocks: Vec::new(),
             media: Vec::new(),
             seq: 0,
@@ -1173,6 +1214,9 @@ impl Fixture {
         let sessions_for_fresh = sessions.clone();
         let hide_for_fresh = hide_first_scan.clone();
         let state = Arc::new(RemoteState {
+            confirm_source: Box::new(|_, _, _| Err("测试未配置严格确认源".into())),
+
+            board_snapshot_source: None,
             dsh_control: multi_agents_manager_lib::services::dsh_control::disabled_arc(),
             dsh_auto_adapt_source: Arc::new(|| true),
             dsh_console_mount: None,
@@ -1206,29 +1250,42 @@ impl Fixture {
             // 原生路由的会话解析走 fresh_session_source 缝：与 session_source 同源，
             // 且共享同一「首次可信快照缺失」控制（hide_scan 先到先消费）——缺快照
             // 语义必须对两条解析缝同时成立。
-            fresh_session_source: Box::new(move || {
-                fresh_scans.fetch_add(1, Ordering::SeqCst);
-                gate_for_fresh.wait_if_armed();
-                SessionsResponse {
-                    sessions: if hidden_fresh.load(Ordering::SeqCst) {
-                        sessions_for_fresh
-                            .iter()
-                            .filter(|s| s.id != "ses-1")
-                            .cloned()
-                            .collect()
-                    } else if hide_for_fresh.swap(false, Ordering::SeqCst) {
-                        vec![]
-                    } else {
-                        scan_for_fresh
-                            .lock()
-                            .unwrap()
-                            .clone()
-                            .unwrap_or_else(|| sessions_for_fresh.clone())
+            fresh_session_snapshot: {
+                let source = move || {
+                    fresh_scans.fetch_add(1, Ordering::SeqCst);
+                    gate_for_fresh.wait_if_armed();
+                    SessionsResponse {
+                        sessions: if hidden_fresh.load(Ordering::SeqCst) {
+                            sessions_for_fresh
+                                .iter()
+                                .filter(|s| s.id != "ses-1")
+                                .cloned()
+                                .collect()
+                        } else if hide_for_fresh.swap(false, Ordering::SeqCst) {
+                            vec![]
+                        } else {
+                            scan_for_fresh
+                                .lock()
+                                .unwrap()
+                                .clone()
+                                .unwrap_or_else(|| sessions_for_fresh.clone())
+                        },
+                        total_count: sessions_for_fresh.len(),
+                        waiting_count: 0,
+                    }
+                };
+                Box::new(
+                    move |_| multi_agents_manager_lib::adapter::scan_bus::FreshSnapshot {
+                        data: source(),
+                        window_creations: Default::default(),
+                        version: 1,
+                        epoch: 1,
+                        degraded: false,
+                        scanned_at: std::time::Instant::now(),
+                        relay_observations: Vec::new(),
                     },
-                    total_count: sessions_for_fresh.len(),
-                    waiting_count: 0,
-                }
-            }),
+                )
+            },
             pairing_counter: Box::new(Vec::new),
             board_hidden_ids: Box::new(Vec::new),
             board_hidden_hide: Arc::new(|_| 0usize),
@@ -1236,7 +1293,9 @@ impl Fixture {
             unread_mark_read: Arc::new(|_, _, _| ()),
             session_close: Arc::new(|_| Ok(())),
             store,
-            host_source: Box::new(|| serde_json::json!({ "host": { "name": "t" } })),
+            host_source: Box::new(
+                || serde_json::json!({ "host": { "name": "t", "hostId":"fixture-host" } }),
+            ),
             message_source: Box::new(|_, _, _| Ok(question_page())),
             path_source: Box::new(|_, _, _| (Vec::new(), false)),
             watcher_tx: tokio::sync::broadcast::channel(64).0,
@@ -1260,7 +1319,7 @@ impl Fixture {
             ),
             create_hub: Arc::new(multi_agents_manager_lib::remote::server::CreateTaskHub::stub()),
             archive_source: Box::new(Vec::new),
-            archive_delete: Arc::new(|_: Option<&str>| 0usize),
+            archive_delete: Arc::new(|_| 0usize),
             confirm_probe: Arc::new(|_, _, _| true),
             dialog_probe: Arc::new(|_, _| None),
             screen_probe: Arc::new(move |_, _| {
@@ -1684,7 +1743,46 @@ impl Fixture {
 
 #[path = "support/opencode_http.rs"]
 mod opencode_http;
-use opencode_http::req;
+// 旧写入口也要带齐主机和工具身份，才能实际验证原生通道门禁。
+fn req(
+    method: &str,
+    uri: &str,
+    cookie: Option<&str>,
+    body: Option<String>,
+) -> axum::http::Request<axum::body::Body> {
+    let body = body.map(|raw| {
+        if !matches!(
+            uri,
+            "/m/api/v1/session-send"
+                | "/m/api/v1/session-approve"
+                | "/m/api/v1/session-question/answer"
+                | "/m/api/v1/session-mode/switch"
+                | "/m/api/v1/session-mode/menu"
+                | "/m/api/v1/session-queue/jump"
+                | "/m/api/v1/session-queue/retract"
+                | "/m/api/v1/session-plan-feedback"
+                | "/m/api/v1/session-create"
+        ) {
+            return raw;
+        }
+        let Ok(mut value) = serde_json::from_str::<serde_json::Value>(&raw) else {
+            return raw;
+        };
+        let Some(fields) = value.as_object_mut() else {
+            return raw;
+        };
+        fields
+            .entry("expectedHostId")
+            .or_insert_with(|| serde_json::json!("fixture-host"));
+        if !uri.ends_with("/session-create") {
+            fields
+                .entry("agentType")
+                .or_insert_with(|| serde_json::json!("opencode"));
+        }
+        value.to_string()
+    });
+    opencode_http::req(method, uri, cookie, body)
+}
 
 fn bound_get(uri: &str, token: &str) -> axum::http::Request<axum::body::Body> {
     let (mut parts, body) = req("GET", uri, Some(COOKIE), None).into_parts();
@@ -3042,7 +3140,7 @@ async fn concurrent_same_name_uploads_send_distinct_files_over_http() {
     let (status, view) = f.view("ses-1").await;
     assert_eq!(status, 200, "{view}");
     let token = view["bindingToken"].as_str().unwrap();
-    let url = "/m/api/v1/session-attachment?session_id=ses-1&name=same.txt&interaction_route=opencode_native";
+    let url = "/m/api/v1/session-attachment?expected_host_id=fixture-host&agent_type=opencode&session_id=ses-1&name=same.txt&interaction_route=opencode_native";
     let upload = |text: &str| {
         let mut request = req("POST", url, Some(COOKIE), Some(text.to_owned()));
         request
@@ -3137,7 +3235,12 @@ async fn attachment_files_are_associated_with_message_over_http() {
     let preview_path = entries[0]["previewPath"].as_str().unwrap();
     let query = reqwest::Url::parse_with_params(
         "http://localhost/m/api/v1/file",
-        &[("session_id", "ses-1"), ("path", preview_path)],
+        &[
+            ("expected_host_id", "fixture-host"),
+            ("agent_type", "opencode"),
+            ("session_id", "ses-1"),
+            ("path", preview_path),
+        ],
     )
     .unwrap();
     let (status, content) = f
@@ -3169,6 +3272,8 @@ async fn attachment_files_are_associated_with_message_over_http() {
     let url = reqwest::Url::parse_with_params(
         "http://localhost/m/api/v1/file",
         &[
+            ("expected_host_id", "fixture-host"),
+            ("agent_type", "opencode"),
             ("session_id", "ses-1"),
             (
                 "path",
@@ -3253,6 +3358,49 @@ async fn another_devices_action_is_not_readable() {
     let body: serde_json::Value = serde_json::from_str(&body_of(r).await).unwrap();
     assert_eq!(body["actionId"], "act-own");
     assert_eq!(body["state"], "not_sent");
+}
+
+#[tokio::test]
+async fn disabled_opencode_remote_blocks_new_actions_but_keeps_owner_recovery() {
+    let f = Fixture::single(Switch::On).await;
+    let (status, view) = f.view("ses-1").await;
+    assert_eq!(status, 200, "先认领会话：{view}");
+    let token = view["bindingToken"].as_str().expect("绑定令牌").to_string();
+    f.seed_action("act-disabled-old", "ses-1", "not_sent");
+    f.state.store.with(|conn| {
+        conn.execute(
+            "INSERT OR REPLACE INTO settings (key, value) VALUES ('remote.opencode_enabled', 'false')",
+            [],
+        )
+        .unwrap();
+    });
+
+    let (status, body) = f.get("/m/api/v1/opencode/actions/act-disabled-old").await;
+    assert_eq!(status, 200, "关闭后属主仍可读取：{body}");
+    let (status, body) = post(
+        &f.app,
+        "/m/api/v1/opencode/actions/act-disabled-old/verify",
+        COOKIE,
+        "{}".to_string(),
+    )
+    .await;
+    assert_eq!(status, 200, "关闭后仍可核对：{body}");
+
+    let requests_before = f.peer.requests();
+    // action_id 形态契约只含 [A-Za-z0-9_]（intent_of）：带连字符的 id 会在
+    // existing_command_outcome 首查就被判 OC_ACTION_INVALID，到不了关闭分支；
+    // 用合法形态才能真正测到「开关关闭 ⇒ OC_REMOTE_DISABLED」。
+    let (status, body) = post(
+        &f.app,
+        "/m/api/v1/opencode/actions",
+        COOKIE,
+        command_body("ses-1", "act_disabled_new", &token),
+    )
+    .await;
+    assert_eq!(f.action_rows("act_disabled_new"), 0, "不得预留动作：{body}");
+    assert_eq!(f.peer.requests(), requests_before, "不得访问上游：{body}");
+    assert!(!status.is_success(), "关闭后必须拒绝新动作：{body}");
+    assert!(body.contains("OC_REMOTE_DISABLED"), "错误码不符：{body}");
 }
 
 // ============================================================
@@ -3499,6 +3647,10 @@ async fn native_route_blocks_every_legacy_write_entry() {
     assert_eq!(f.route_state("ses-1").as_deref(), Some("active"));
 
     let requests = f.peer.requests();
+    // 历史遗留行先落库：jump 按**实际持久行**的工具取策略（无行先回 404），
+    // 必须对着真实存在的行点名才走得到旧写屏障；同一行随后供 retract/flush 共用。
+    let item = f.seed_pending_row("ses-1", "切换前遗留的旧项");
+    let before = legacy_queue_row(&f, item);
     // 五条旧写入口全部由原生专用策略拒绝。
     let blocked: [(&str, String); 5] = [
         (
@@ -3519,18 +3671,21 @@ async fn native_route_blocks_every_legacy_write_entry() {
         ),
         (
             "/m/api/v1/session-queue/jump",
-            serde_json::json!({ "sessionId": "ses-1", "itemId": 1 }).to_string(),
+            serde_json::json!({ "sessionId": "ses-1", "itemId": item }).to_string(),
         ),
     ];
     for (uri, body) in blocked {
         let (status, text) = post(&f.app, uri, COOKIE, body).await;
         assert_legacy_disabled(status, &text);
     }
-    assert_eq!(f.pending_rows("ses-1"), 0, "旧客户端不得再入旧队列");
+    assert_eq!(
+        f.pending_rows("ses-1"),
+        1,
+        "旧客户端不得再入旧队列（仅余此前历史行，零新增）"
+    );
+    assert_eq!(legacy_queue_row(&f, item), before);
 
     // retract 和后台 flush 都不得更改同一条历史记录。
-    let item = f.seed_pending_row("ses-1", "切换前遗留的旧项");
-    let before = legacy_queue_row(&f, item);
     let (status, text) = post(
         &f.app,
         "/m/api/v1/session-queue/retract",
@@ -4175,10 +4330,33 @@ async fn send_info_reports_native_readiness_without_claiming() {
     assert_no_legacy_write_side_effects(&f);
 }
 
+#[tokio::test]
+async fn action_list_returns_only_requesting_devices_actions() {
+    let f = Fixture::single(Switch::On).await;
+    f.seed_action("act_list_owner", "ses-1", "unconfirmed");
+    let uri = "/m/api/v1/opencode/actions?session_id=ses-1";
+    for (cookie, expected_count) in [(COOKIE, 1), (COOKIE_OTHER, 0)] {
+        let response = f
+            .app
+            .clone()
+            .oneshot(req("GET", uri, Some(cookie), None))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 200);
+        let body: serde_json::Value = serde_json::from_str(&body_of(response).await).unwrap();
+        let items = body.as_array().expect("动作清单必须为数组");
+        assert_eq!(items.len(), expected_count, "{body}");
+        if expected_count == 1 {
+            assert_eq!(items[0]["actionId"], "act_list_owner");
+        }
+    }
+}
+
 fn assert_native_only_send_info(info: &serde_json::Value, owned: bool, offline: bool) {
     assert_eq!(info["interactionRoute"], "opencode_native", "{info}");
     assert_eq!(info["injectable"], false, "{info}");
     assert_eq!(info["reasonCode"], "OC_LEGACY_DISABLED", "{info}");
+    assert_eq!(info["readCapabilities"]["readActionList"], true, "{info}");
     assert!(info.get("interactionRouteCandidate").is_none(), "{info}");
     assert!(info.get("interactionRouteReason").is_none(), "{info}");
     let routing = &info["openCodeRouting"];
@@ -4550,7 +4728,7 @@ async fn assert_legacy_blocked_before_screen_or_keys(f: Fixture, check_route_swi
         (
             "POST",
             "/m/api/v1/session-mode/switch",
-            serde_json::json!({"sessionId":"ses-1","target":"plan"}).to_string(),
+            serde_json::json!({"sessionId":"ses-1","target":"plan","expectedPid":PEER_PID}).to_string(),
         ),
         (
             "POST",
@@ -4590,7 +4768,7 @@ async fn assert_legacy_blocked_before_screen_or_keys(f: Fixture, check_route_swi
         (
             "POST",
             "/m/api/v1/session-create",
-            serde_json::json!({"tool":"opencode","projectPath":f.dir,"firstMessage":"hello"})
+            serde_json::json!({"tool":"opencode","projectPath":f.dir,"firstMessage":"hello","requestId":"native-only-create"})
                 .to_string(),
         ),
     ] {
@@ -4701,7 +4879,7 @@ async fn missing_snapshot_cannot_turn_into_unguarded_opencode_send() {
 async fn missing_snapshot_cannot_turn_into_unguarded_opencode_mode_switch() {
     assert_missing_snapshot_rejects_opencode_write(
         "/m/api/v1/session-mode/switch",
-        serde_json::json!({"sessionId":"ses-1","target":"plan"}),
+        serde_json::json!({"sessionId":"ses-1","target":"plan","expectedPid":PEER_PID}),
     )
     .await;
 }
@@ -4724,9 +4902,17 @@ async fn assert_missing_snapshot_rejects_opencode_write(uri: &str, payload: serd
     f.hide_first_scan.store(true, Ordering::SeqCst);
     let scans_before = f.session_scans.load(Ordering::SeqCst);
     let (status, body) = post(&f.app, uri, COOKIE, payload.to_string()).await;
-    assert_eq!(status, 404, "首次可信快照未发现会话：{uri}: {body}");
-    assert_eq!(f.session_scans.load(Ordering::SeqCst) - scans_before, 1);
-    assert!(!f.hide_first_scan.load(Ordering::SeqCst));
+    if uri.ends_with("/session-mode/switch") {
+        // 显式声明 OpenCode 的切档写入口在扫描前即受 NativeOnly 限制。
+        assert_eq!(status, 409, "{uri}: {body}");
+        assert!(body.contains("OC_LEGACY_DISABLED"), "{uri}: {body}");
+        assert_eq!(f.session_scans.load(Ordering::SeqCst), scans_before);
+        assert!(f.hide_first_scan.load(Ordering::SeqCst));
+    } else {
+        assert_eq!(status, 404, "首次可信快照未发现会话：{uri}: {body}");
+        assert_eq!(f.session_scans.load(Ordering::SeqCst) - scans_before, 1);
+        assert!(!f.hide_first_scan.load(Ordering::SeqCst));
+    }
     assert_eq!(f.screen_reads.load(Ordering::SeqCst), 0);
     assert!(f.injector.texts().is_empty());
     assert!(f.injector.keys().is_empty());
@@ -7399,7 +7585,8 @@ async fn gate_pid_mismatch_rejects_with_zero_user_writes() {
 }
 
 /// 反例：窗口内零 ack（门未装配 ack 源）→ 写时 OC_GATE_NO_ACK；同 actionId 重放
-/// 返回持久回执零新写；新 intent 在 ack 武装后放行（M1 口径：正文发送）。
+/// 在 execute 面仍是确定拒绝（墓碑 Err）、只读面仍返回持久回执，零新写；
+/// 新 intent 在 ack 武装后放行（M1 口径：正文发送）。
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn gate_no_ack_rejection_is_retryable_with_new_intent_only() {
     let f = Fixture::new_with_gate(Switch::On, gate_arm()).await;
@@ -7426,7 +7613,9 @@ async fn gate_no_ack_rejection_is_retryable_with_new_intent_only() {
     assert_eq!(f.peer.prompt_writes(), prompt_before, "零用户会话写");
     // 拒绝轮本身写过 1 次探针挑战（预读+PATCH；与用户会话写分开取证）。
     let probe_after_refusal = f.peer.probe_writes();
-    // 同 actionId 重放：拒绝已持久（rejections 墓碑 → 幂等回执），零新写。
+    // 同 actionId 重放：拒绝已持久为 rejections 墓碑。execute 面按确定拒绝回
+    // 409 + 原原因码（墓碑对 execute 是 Err，不是幂等 Ok 视图），零新写；
+    // 只读核对面（GET actions/{id}）仍按视图返回该持久回执。
     let (status, reply) = post(
         &f.app,
         "/m/api/v1/opencode/actions",
@@ -7434,12 +7623,23 @@ async fn gate_no_ack_rejection_is_retryable_with_new_intent_only() {
         gate_send_body("act_gate_retry", &token, &[]),
     )
     .await;
-    assert_eq!(status, 200, "同 id 重放返回持久回执：{reply}");
-    let receipt = serde_json::from_str::<serde_json::Value>(&reply).unwrap();
-    assert_eq!(receipt["state"], "not_sent");
-    assert_eq!(receipt["reasonCode"], "OC_GATE_NO_ACK");
+    assert_eq!(status, 409, "execute 面同 id 重放仍是确定拒绝：{reply}");
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&reply).unwrap()["reasonCode"],
+        "OC_GATE_NO_ACK"
+    );
     assert_eq!(f.peer.prompt_writes(), prompt_before, "重放零新用户写");
     assert_eq!(f.peer.probe_writes(), probe_after_refusal, "重放零新探针写");
+    let (status, receipt) = f.get("/m/api/v1/opencode/actions/act_gate_retry").await;
+    assert_eq!(status, 200, "只读面返回持久回执：{receipt}");
+    assert_eq!(receipt["state"], "not_sent");
+    assert_eq!(receipt["reasonCode"], "OC_GATE_NO_ACK");
+    assert_eq!(f.peer.prompt_writes(), prompt_before, "只读核对零新用户写");
+    assert_eq!(
+        f.peer.probe_writes(),
+        probe_after_refusal,
+        "只读核对零新探针写"
+    );
     // 新 intent（新 actionId）+ ack 武装 → 放行。
     f.peer.arm_gate_ack(GATE_LOCKED_PID, None);
     let (status, reply) = post(
@@ -7624,6 +7824,11 @@ async fn gate_attachment_send_passes_and_rejects_fail_closed() {
     assert_eq!(status, 409, "零 ack 带附件必须拒绝：{reply}");
     assert_eq!(f.peer.prompt_writes(), 0, "零用户会话写");
     assert_eq!(gate_outbox_rows(&f), before, "零新队列项");
+    // 无回执轮可能仍占用远端探针槽，等挑战有效期结束再验证独立的成功场景。
+    tokio::time::sleep(std::time::Duration::from_millis(
+        gate_arm().window_ms.try_into().unwrap(),
+    ))
+    .await;
     // 正例：ack 武装 → 带附件发送 Confirmed，回执携带附件。
     f.peer.arm_gate_ack(GATE_LOCKED_PID, None);
     let (status, reply) = post(
@@ -7833,7 +8038,7 @@ async fn gate_upload_path_passes_and_rejects_fail_closed() {
     let (status, view) = f.view("ses-1").await;
     assert_eq!(status, 200, "{view}");
     let token = view["bindingToken"].as_str().unwrap().to_string();
-    let url = "/m/api/v1/session-attachment?session_id=ses-1&name=gate-upload.txt&interaction_route=opencode_native";
+    let url = "/m/api/v1/session-attachment?expected_host_id=fixture-host&agent_type=opencode&session_id=ses-1&name=gate-upload.txt&interaction_route=opencode_native";
     let token_ref = &token;
     let upload = |app: axum::Router, body: String| {
         let token_ref = token_ref;
@@ -9351,7 +9556,7 @@ async fn gate_pinned_upload_follows_bound_window_and_rejects_after_window_loss()
     let token_ref = &token;
     let upload = |app: axum::Router, name: &str, body: String| {
         let url = format!(
-            "/m/api/v1/session-attachment?session_id=ses-1&name={name}&interaction_route=opencode_native"
+            "/m/api/v1/session-attachment?expected_host_id=fixture-host&agent_type=opencode&session_id=ses-1&name={name}&interaction_route=opencode_native"
         );
         async move {
             use tower::ServiceExt as _;

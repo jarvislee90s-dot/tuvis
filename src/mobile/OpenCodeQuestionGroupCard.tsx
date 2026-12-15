@@ -17,6 +17,7 @@
 // - **结果只以原生为准**：`confirmed`/`settled`/409 都只说「以原生投影为准」，
 //   不判断是哪一端先完成的；未确认只给只读核对，**没有重发入口**；
 // - 动作/表单/会话/代际串味一律不互改状态（`epochRef` 闸）。
+import QuestionOptions from "./QuestionOptions";
 import { useCallback, useLayoutEffect, useMemo, useRef, useState, type ReactElement } from "react";
 import i18n from "@/i18n";
 import InteractiveCard, { toneTokens } from "./InteractiveCard";
@@ -29,7 +30,7 @@ import {
   removeActionAnchor,
 } from "./opencodeActionAnchors";
 import {
-  isConclusiveState,
+  isConclusiveAction,
   isDefiniteRefusal,
   nativeErrorCode,
   nativeErrorKey,
@@ -68,12 +69,14 @@ type Receipt =
   | { kind: "settled" }
   | { kind: "unknown"; actionId: string; code: string | null }
   | { kind: "notSent"; code: string | null }
+  | { kind: "unknownClosed" }
   | { kind: "notAccepted"; code: string | null }
   | { kind: "rejected"; text: string };
 
 export interface OpenCodeQuestionGroupCardProps {
   sessionId: string;
   bindingToken: string;
+  windowIdentity?: string;
   form: PendingForm;
   /** 权威视图重读（提交结论 / 409 后让原生投影说话）。 */
   onChanged: () => void;
@@ -122,6 +125,7 @@ function refusalCopy(refusal: DraftRefusal): string {
 export default function OpenCodeQuestionGroupCard({
   sessionId,
   bindingToken,
+  windowIdentity,
   form,
   onChanged,
   onFormSettled,
@@ -140,13 +144,13 @@ export default function OpenCodeQuestionGroupCard({
   /** 代际：换会话 / 换表单 / 换绑定（token 轮换）都 +1；迟到回执按代际作废。 */
   const epochRef = useRef(0);
 
-  const draftKey = `${sessionId}\u0000${bindingToken}\u0000${form.id}`;
+  const draftKey = `${sessionId}\u0000${windowIdentity ?? ""}\u0000${bindingToken}\u0000${form.id}`;
   const stored = drafts[draftKey];
   const values = stored?.values ?? NO_VALUES;
   const token = form.context_token;
 
   /** 同一待答项按绑定隔离；旧动作由面板的 action ID 恢复锚继续核对。 */
-  const itemIdentity = `${sessionId}\u0000${bindingToken}\u0000${form.id}`;
+  const itemIdentity = `${sessionId}\u0000${windowIdentity ?? ""}\u0000${bindingToken}\u0000${form.id}`;
   /** 内容 token 变化也推进代际，在途回执一律作废。 */
   const identity = `${itemIdentity}\u0000${token}`;
 
@@ -214,7 +218,7 @@ export default function OpenCodeQuestionGroupCard({
     (action: ActionView, actionId: string, frozen: Record<string, DraftAnswer> | null) => {
       // 恢复锚（G3）：结论性状态（confirmed/settled/notSent/notAccepted）才删；
       // acknowledged/dispatching/unconfirmed 保留，供卡片卸载后从面板继续只读核对。
-      if (isConclusiveState(action.state)) removeActionAnchor(sessionId, actionId);
+      if (isConclusiveAction(action)) removeActionAnchor(sessionId, actionId);
       switch (action.state) {
         case "confirmed":
           setReceipt({ kind: "confirmed" });
@@ -223,7 +227,13 @@ export default function OpenCodeQuestionGroupCard({
           setReceipt({ kind: "settled" });
           break;
         case "not_sent":
-          setReceipt({ kind: "notSent", code: action.reasonCode ?? null });
+          if (action.reasonCode === "unverifiable_generation")
+            setReceipt({ kind: "unknownClosed" });
+          else if (action.reasonCode) setReceipt({ kind: "notSent", code: action.reasonCode });
+          else setReceipt({ kind: "unknown", actionId, code: null });
+          break;
+        case "unknown_confirmed":
+          setReceipt({ kind: "unknownClosed" });
           break;
         case "not_accepted":
           setReceipt({ kind: "notAccepted", code: action.reasonCode ?? null });
@@ -233,7 +243,7 @@ export default function OpenCodeQuestionGroupCard({
           setReceipt({ kind: "unknown", actionId, code: action.reasonCode ?? null });
           break;
       }
-      if (isConclusiveState(action.state)) onChanged(); // 让权威投影说话（原生待答项是否消失）
+      if (isConclusiveAction(action)) onChanged(); // 让权威投影说话（原生待答项是否消失）
       // 已定案：让面板按原 formId 只读回读官方状态/答案（R5b）。答案不经过本组件。
       if (action.state === "confirmed" || action.state === "settled") {
         onFormSettled?.(form.id);
@@ -259,7 +269,7 @@ export default function OpenCodeQuestionGroupCard({
       !canSubmit ||
       submittingRef.current ||
       !check.ok ||
-      hasUnresolvedAction(sessionId, "answer", form.id, bindingToken)
+      hasUnresolvedAction(sessionId, "answer", form.id, bindingToken, windowIdentity)
     )
       return;
     submittingRef.current = true;
@@ -267,8 +277,17 @@ export default function OpenCodeQuestionGroupCard({
     const answers = check.answers;
     const actionId = newNativeActionId();
     // 恢复锚：**派发前**就落（只含 id），结果未知时刷新/卸载后仍有只读核对入口
+    if (
+      !addActionAnchor(sessionId, { actionId, kind: "answer", targetId: form.id, windowIdentity })
+    ) {
+      submittingRef.current = false;
+      setReceipt({
+        kind: "rejected",
+        text: i18n.t("mobile.openCodeNative.receipt.actionStorageUnavailable"),
+      });
+      return;
+    }
     rememberActionBinding(actionId, bindingToken);
-    addActionAnchor(sessionId, { actionId, kind: "answer", targetId: form.id });
     const myEpoch = epochRef.current;
     setSubmitting(true);
     setReceipt(null);
@@ -332,6 +351,7 @@ export default function OpenCodeQuestionGroupCard({
     settle,
     token,
     values,
+    windowIdentity,
     writeBlocked,
   ]);
 
@@ -388,10 +408,7 @@ export default function OpenCodeQuestionGroupCard({
         }
         dataAttributes={{ "form-id": form.id, readonly: "true" }}
       >
-        <p
-          data-testid="opencode-q-unsupported"
-          className="mt-1 text-xs text-amber-700 dark:text-amber-300"
-        >
+        <p data-testid="opencode-q-unsupported" className="mt-1 text-xs text-[var(--status-warn)]">
           {i18n.t("mobile.openCodeNative.questions.unsupported", {
             fields: unsupportedList(form),
           })}
@@ -488,8 +505,8 @@ export default function OpenCodeQuestionGroupCard({
 
       {/* 选项漂移：旧答案待核对（可见、不可提交）；下方每题另有逐字段标记 */}
       {staleKeys.length > 0 && (
-        <div className="mt-1 rounded-lg bg-amber-500/10 px-2 py-1">
-          <p data-testid="opencode-q-stale" className="text-amber-700 dark:text-amber-300">
+        <div className="mt-1 rounded-lg bg-[var(--status-warn)]/10 px-2 py-1">
+          <p data-testid="opencode-q-stale" className="text-[var(--status-warn)]">
             {i18n.t("mobile.openCodeNative.questions.needsReview")}
           </p>
           <button
@@ -529,7 +546,7 @@ export default function OpenCodeQuestionGroupCard({
 
       {/* 逐字段漂移标记（M-3）：告诉用户**哪一题**变了，而不是只有一条整组黄条 */}
       {staleSet.has(field.key) && (
-        <p data-testid="opencode-q-stale-field" className="text-amber-700 dark:text-amber-300">
+        <p data-testid="opencode-q-stale-field" className="text-[var(--status-warn)]">
           {i18n.t("mobile.openCodeNative.questions.staleField")}
         </p>
       )}
@@ -575,14 +592,14 @@ export default function OpenCodeQuestionGroupCard({
 
       {/* 缺必答：当场列出（不产生请求） */}
       {missing.length > 0 && (
-        <p data-testid="opencode-q-missing" className="mt-1 text-amber-700 dark:text-amber-300">
+        <p data-testid="opencode-q-missing" className="mt-1 text-[var(--status-warn)]">
           {i18n.t("mobile.openCodeNative.questions.missingRequired", {
             titles: missing.map((item) => item.title).join("、"),
           })}
         </p>
       )}
       {!check.ok && check.refusal.code !== "missing_required" && (
-        <p data-testid="opencode-q-blocked" className="mt-1 text-rose-600 dark:text-rose-400">
+        <p data-testid="opencode-q-blocked" className="mt-1 text-[var(--status-danger)]">
           {refusalCopy(check.refusal)}
         </p>
       )}
@@ -718,36 +735,38 @@ function FieldEditor({
       {/* 选项行沿用既有蓝色问答卡的选项组件（编号徽标 + 粗标题 + 描述 + 自动换行）；
           data-* 钩子挂在包裹层上，保持不变。再点已选项 = 清除（编码为 Skip，不是空串）。 */}
       <div className="flex flex-col gap-1">
-        {kind.options.map((option, index) => {
-          const on = draft.kind === "text" && draft.value === option.value;
-          return (
-            <QuestionChoiceRow
-              key={option.value}
-              index={index}
-              label={option.label}
-              description={option.description ?? undefined}
-              checked={on}
-              testId="opencode-q-option"
-              dataAttributes={{
-                "data-key": field.key,
-                "data-value": option.value,
-                "data-selected": on ? "true" : "false",
-              }}
-              onClick={() => onChange(on ? SKIP : { kind: "text", value: option.value })}
-            />
-          );
-        })}
+        <QuestionOptions key={field.key} options={kind.options}>
+          {(option, index) => {
+            const on = draft.kind === "text" && draft.value === option.value;
+            return (
+              <QuestionChoiceRow
+                key={option.value}
+                index={index}
+                label={option.label}
+                description={option.description ?? undefined}
+                checked={on}
+                testId="opencode-q-option"
+                dataAttributes={{
+                  "data-key": field.key,
+                  "data-value": option.value,
+                  "data-selected": on ? "true" : "false",
+                }}
+                onClick={() => onChange(on ? SKIP : { kind: "text", value: option.value })}
+              />
+            );
+          }}
+        </QuestionOptions>
       </div>
       {showInput && (
         <textarea
           data-testid="opencode-q-text"
           value={inputValue}
-          rows={kind.options.length === 0 ? 2 : 1}
+          rows={2}
           onChange={(e) =>
             onChange(e.target.value === "" ? SKIP : { kind: "text", value: e.target.value })
           }
           placeholder={i18n.t("mobile.openCodeNative.questions.freeText")}
-          className="mt-1 w-full resize-none rounded-lg bg-[var(--cd)] px-2 py-1 text-xs text-[var(--tx)] outline-none"
+          className="mt-1 min-h-[42px] w-full resize-none rounded-xl border border-[var(--bd)] bg-[var(--cbg)] px-3 py-2 text-sm text-[var(--tx)] focus:border-[var(--btnp)] focus:outline-none"
         />
       )}
     </div>
@@ -805,30 +824,36 @@ function MultiFieldEditor({
   };
   return (
     <div className="mt-1 flex flex-col gap-1">
-      {kind.options.map((option, index) => {
-        const on = editor.rows.some((row) => !row.custom && row.value === option.value);
-        return (
-          <QuestionChoiceRow
-            key={option.value}
-            index={index}
-            label={option.label}
-            description={option.description ?? undefined}
-            checked={on}
-            multiSelect
-            testId="opencode-q-option"
-            dataAttributes={{
-              "data-key": fieldKey,
-              "data-value": option.value,
-              "data-selected": on ? "true" : "false",
-            }}
-            onClick={() => {
-              if (on) update(editor.rows.filter((row) => row.custom || row.value !== option.value));
-              else
-                update([...editor.rows, { id: editor.nextId, value: option.value, custom: false }]);
-            }}
-          />
-        );
-      })}
+      <QuestionOptions key={fieldKey} options={kind.options}>
+        {(option, index) => {
+          const on = editor.rows.some((row) => !row.custom && row.value === option.value);
+          return (
+            <QuestionChoiceRow
+              key={option.value}
+              index={index}
+              label={option.label}
+              description={option.description ?? undefined}
+              checked={on}
+              multiSelect
+              testId="opencode-q-option"
+              dataAttributes={{
+                "data-key": fieldKey,
+                "data-value": option.value,
+                "data-selected": on ? "true" : "false",
+              }}
+              onClick={() => {
+                if (on)
+                  update(editor.rows.filter((row) => row.custom || row.value !== option.value));
+                else
+                  update([
+                    ...editor.rows,
+                    { id: editor.nextId, value: option.value, custom: false },
+                  ]);
+              }}
+            />
+          );
+        }}
+      </QuestionOptions>
       {(kind.custom || kind.options.length === 0) &&
         editor.rows
           .filter((row) => row.custom)
@@ -840,7 +865,7 @@ function MultiFieldEditor({
                 index: index + 1,
               })}
               value={row.value}
-              rows={1}
+              rows={2}
               placeholder={i18n.t("mobile.openCodeNative.questions.freeText")}
               onChange={(event) =>
                 update(
@@ -849,7 +874,7 @@ function MultiFieldEditor({
                   )
                 )
               }
-              className="mt-1 w-full resize-none rounded-lg bg-[var(--cd)] px-2 py-1 text-xs text-[var(--tx)] outline-none"
+              className="mt-1 min-h-[42px] w-full resize-none rounded-xl border border-[var(--bd)] bg-[var(--cbg)] px-3 py-2 text-sm text-[var(--tx)] focus:border-[var(--btnp)] focus:outline-none"
             />
           ))}
     </div>
@@ -867,6 +892,8 @@ function receiptText(receipt: Receipt): string {
       return i18n.t("mobile.openCodeNative.questions.receipt.unconfirmed");
     case "notSent":
       return i18n.t("mobile.openCodeNative.questions.receipt.notSent");
+    case "unknownClosed":
+      return i18n.t("mobile.openCodeNative.receipt.closedUnknown");
     case "notAccepted":
       return i18n.t("mobile.openCodeNative.questions.receipt.notAccepted");
     case "rejected":

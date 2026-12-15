@@ -17,6 +17,11 @@ pub mod disambig;
 pub mod dsh_tab;
 #[cfg(target_os = "macos")]
 mod iterm;
+/// 共享新建的**可信归属原语**（2026-12-08）：受控直起真实 TUI 可执行体并持根进程
+/// 创建代际，只认「根自身或经父链可证的后代」；纯核 [`launch_track::pick_target`]
+/// 跨平台可测，生产装配（spawn/snapshot/locate）仅 Windows。**未门控**：纯核单测
+/// 在全部平台编译执行；Windows 专属函数各自 cfg 门控。
+pub mod launch_track;
 #[cfg(target_os = "macos")]
 mod terminal_app;
 #[cfg(target_os = "macos")]

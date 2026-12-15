@@ -132,9 +132,17 @@ describe("usage-page（计划② Task 6：大看板首屏）", () => {
 
     expect(screen.getByTestId("usage-grid-asOf")).toHaveTextContent(/\d{2}:\d{2}:\d{2}/);
 
-    // **趋势区也必须有环比**（spec P8：「指标网格各项**与趋势区**都显示对比值」）。
-    // V2 的 B 来自新 `usage_trend`（hero=140 / 上期 hero=100）⇒ 区间合计 +40.0%。
-    expect(screen.getByTestId("usage-trend-compare")).toHaveTextContent("区间合计 （+40.0%）");
+    // **趋势区卡头仍给出全窗口口径**（2026-12-09 Task 2 起不再显示旧环比，改为
+    // 「峰值 · 区间合计」第一行 + 图表说明第二行；覆盖不降级为只验文案存在）：
+    // B 来自四维分组趋势 mock——Task4 按 bucket key 稳定权重：7 天固定日期键
+    // 全量 = 430 × (9+10+11+12+13+14+15) = 36,120（缩写 3.61万）。
+    expect(screen.queryByTestId("usage-trend-compare")).toBeNull();
+    const trendSummary = screen.getByTestId("usage-trend-summary");
+    expect(trendSummary).toHaveTextContent("峰值");
+    expect(trendSummary).toHaveTextContent(`区间合计 ${fmtTokens(36120)}`);
+    expect(screen.getByTestId("usage-trend-axis-note")).toHaveTextContent(
+      i18n.t("usage.trend.descTotal")
+    );
   });
 
   it("2. 默认档 last7d；切「近 30 天」只把 preset 交给后端重查（前端不自行推算窗口）", async () => {
@@ -224,9 +232,15 @@ describe("usage-page（计划② Task 6：大看板首屏）", () => {
   it("5. 空态：显示「暂无数据」而不是 0，且不出 hero / 指标网格", async () => {
     localStorage.setItem("mam-mock-usage", "empty");
     renderPage();
-    expect(await screen.findByTestId("usage-empty")).toHaveTextContent("暂无数据");
+    // 三卡一致为空（A 摘要 / B 趋势 / C 分布同一轮都是空文案），不是只剩 A 卡空。
+    const empties = await screen.findAllByTestId("usage-empty");
+    expect(empties.length).toBeGreaterThan(0);
+    expect(empties.some((el) => el.textContent?.includes("暂无数据"))).toBe(true);
     expect(screen.queryByTestId("usage-hero")).toBeNull();
     expect(screen.queryByTestId("usage-grid-requests")).toBeNull();
+    // 空态下任何卡都不得残留正量分组行（三卡语义一致）。
+    expect(screen.queryByTestId(/^usage-dist-r/)).toBeNull();
+    expect(screen.queryByTestId("usage-dist-expand")).toBeNull();
   });
 
   it("8. **没量到 token 的窗口**（有行、requests ≥ 1、四桶全零）→ 四桶派生的行一律 `—`，真值照常（P8）", async () => {
@@ -236,6 +250,34 @@ describe("usage-page（计划② Task 6：大看板首屏）", () => {
     // 与用例 5 的区别：这里 `isDashboardEmpty` 为**假**（有行）⇒ 页面照常出看板，拦 0 的是
     // `tokenUnmeasured`（只看四个 token 桶的和）。两者**不可互替**。
     localStorage.setItem("mam-mock-usage", "unmeasured");
+    // B/C 独立性只在**旧 dashboard 的四桶全零**与独立查询之间：shared mock 在 unmeasured 下
+    // 三卡一致为 0，本用例要的正量由**测试内局部 fixture**提供（不污染 shared mock）。
+    const positiveDistribution = Array.from({ length: 7 }, (_, i) => ({
+      key: `local:${i}`,
+      label: `Local ${i}`,
+      sourceIds: ["codex" as const],
+      billingProfileId: null,
+      attributionKind: "unknown" as const,
+      buckets: { inputFresh: 700 - i * 100, cacheRead: 0, cacheWrite: 0, output: 0 },
+      metrics: { requestTotal: 700 - i * 100, cacheHitRate: 0.5, userEst: null, requests: 1 },
+      channelKey: null,
+      channelKind: null,
+      displayProvider: null,
+      observedProvider: null,
+      observedProviders: [],
+      hasEmptyProvider: false,
+      modelId: null,
+    }));
+    const original = tauriInvokeMock.getMockImplementation() as
+      ((cmd: string, args?: unknown) => Promise<unknown>) | undefined;
+    tauriInvokeMock.mockImplementation((cmd: string, args?: unknown) =>
+      cmd === "usage_distribution"
+        ? Promise.resolve({ groupBy: "billingProfile", rows: positiveDistribution })
+        : (original?.(cmd, args) ?? Promise.resolve())
+    );
+    onTestFinished(() => {
+      if (original) tauriInvokeMock.mockImplementation(original);
+    });
     renderPage();
 
     // 看板照常在（不是整块「暂无数据」）；hero 是 token 合计 ⇒ 出 `—` 而不是 0
@@ -260,9 +302,12 @@ describe("usage-page（计划② Task 6：大看板首屏）", () => {
     // 页脚/截止时间不受影响：这一档是**采集过但没有 token**，不是「尚未采集」
     expect(screen.getByTestId("usage-grid-asOf")).toHaveTextContent(/\d{2}:\d{2}:\d{2}/);
 
-    // V2：B/C 是独立查询，不再被旧 dashboard 的「四桶全零」拖垮
-    await waitFor(() => expect(screen.getByTestId("usage-trend-svg")).toBeTruthy());
-    expect(screen.getByTestId("usage-trend-peak")).toBeTruthy();
+    // V2：B/C 是独立查询，不再被旧 dashboard 的「四桶全零」拖垮；但四维分组趋势在
+    // unmeasured 下全桶为 0 ⇒ 按 Task 4 纪律不画测量折线，B 卡为空态（空账本 / 没量到同判据）。
+    await waitFor(() => expect(screen.getByTestId("usage-trend-empty")).toBeTruthy());
+    expect(screen.queryByTestId("usage-trend-svg")).toBeNull();
+    expect(screen.queryByTestId("usage-trend-peak")).toBeNull();
+    expect(screen.queryByTestId("usage-trend-total-edge")).toBeNull();
     expect(screen.getByTestId("usage-dist-expand")).toHaveTextContent("显示更多（2）");
   });
 

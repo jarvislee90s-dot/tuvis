@@ -102,7 +102,8 @@ pub fn is_slash_message(text: &str) -> bool {
     normalize_newlines(text).starts_with('/')
 }
 
-/// 剥去**尾部** `[mobile 设备名]` 签名，返回注入正文（丁T3 裁2 的连带改造）。
+/// 剥去**严格尾部** `[mobile 设备名]` 签名，返回注入正文（丁T3 裁2 连带改造；
+/// B2.3 复审收紧为严格形态）。
 ///
 /// # 为什么必须存在（一个真 bug 的根线）
 ///
@@ -111,54 +112,41 @@ pub fn is_slash_message(text: &str) -> bool {
 /// 退化成「设备级」判据：第二条消息的尾部与第一条相同 → 第一条的戳在第二条上假命中
 /// （裁2 点名要求适配的正是这条）。故尾部类判据一律先经本函数取正文，再截尾。
 ///
-/// 容错口径（宽进严出，只剥**形态完整**的尾部签名）：
-/// - 先 `trim_end`（终端输入行尾部空白不可见，F8 既有口径）；
-/// - 必须**以 `]` 结尾**且能 `rfind("[mobile ")` 到签名起点——两者缺一即原样返回
-///   （正文里偶然出现 `[mobile` 字样不误剥）；
-/// - 签名前的分隔空白随签名一并剥掉（compose 产出形态为 `{正文} [mobile X]`）；
-/// - 设备名可含空格与多字节（compose 侧的归一产物），按 `rfind` + 尾 `]` 整段切。
+/// # 严格判据（B2.3 复审：只剥**可识别的**服务端尾签名）
 ///
-/// **不做**的事：不识别旧版**前置**形态（`[mobile X] {正文}`）。理由：本函数服务于
-/// 「取正文尾部」这一判据，而旧形态的正文尾部本来就是真正的正文（前缀不在尾部），
-/// 取尾结论天然正确——升级窗口内既存队列项因此零特判即可工作。
+/// 1. 忽略尾部空白后（仅用于定位，不改动无签名内容），串必须以 `]` 结尾；
+/// 2. 从**最后一个** `[mobile ` 开始的后缀必须是**单一括号组**：以 `"["` 起、
+///    `"]"` 止，中间（设备名）**不得再出现 `[` 或 `]`**——`A [mobile note] [x]`
+///    这类「正文里引用签名样式再跟方括号」的串**原样返回**，绝不被剥成 `A`；
+/// 3. `[` 前必须是空白或行首（compose 产出形态 `{正文} [mobile X]`）；
+/// 4. 设备名非空。签名前的分隔空白随签名一并剥掉。
 ///
-/// # 已知边界：旧前缀形态 + 正文尾方括号 → 整段剥掉（F4-5 登记，不在生产路径上）
+/// 无签名时返回**原内容不变**（不做无条件 trim——尾随空白属于正文本体）；
+/// 调用方若需要旧 F8 的 `trim_end` 语义（如 [`super::confirm::stamp_of`]）自行补。
 ///
-/// 判据是「以 `]` 结尾 + 能 `rfind("[mobile ")`」，故 `[mobile iPhone] 正文 [1]`
-/// 这种**同时**含旧前缀与正文尾方括号的串会被整段剥成 `""`（`rfind` 取的是第一个
-/// `[mobile ` 的位置）。与前端正则（`/\s*\[mobile[^\]]*\]$/`，要求签名紧贴尾部）
-/// 口径不同——前端会保留该串原样。
-///
-/// **为什么无害**（生产不可达 + 后果方向保守）：
-/// - 生产路径喂进来的只有 `compose_injection` 的两种产物：`{正文} [mobile X]`
-///   （尾部签名，正例）或斜杠命令裸注入（无签名，恒等变换）。旧前缀形态只存在于
-///   **升级窗口内既存队列项**（T3 之前入队的行），而那种行的正文尾部通常不是方括号
-///   ——此时串**不以 `]` 结尾**，本函数**原样返回**，取尾得到的正是真实正文尾，
-///   判据仍然成立；只有「旧前缀 + 正文尾恰好是 `[1]` 这类方括号」的交集才会多剥，
-///   实机未见；
-/// - 即便发生，后果是**戳变短/变空**：空戳在 [`super::confirm::stamp_in_messages`]
-///   里恒不中（`!stamp.is_empty()` 守卫）→ 确认层降级为 `Submitted`（中性「已投递
-///   未确认」）而非谎报送达——方向保守。
-///
-/// **实测对照**（由 `strips_known_boundary_old_prefix_plus_trailing_bracket` 钉住）：
-/// | 输入 | 产物 |
-/// |---|---|
-/// | `正文 [1] [mobile iPhone]`（生产形态） | `正文 [1]` |
-/// | `[mobile iPhone] 正文 [1]`（边界） | `""` |
-/// | `[mobile iPhone] 正文`（无尾方括号） | 原样返回（取尾即真实正文尾） |
-/// | `[mobile iPhone]`（纯签名） | `""` |
-///
-/// **收口点**：若未来需要在升级窗口内精确区分，判据改为「签名必须**紧贴尾部**
-/// （`]` 前无其他内容）且其前是空白或行首」即可与前端同口径；当前不做（为一个
-/// 不可达组合增加判据，会让主路径的容错面变窄）。
+/// **不做**的事：不识别旧版**前置**形态（`[mobile X] {正文}`）——不以 `]` 结尾的
+/// 串原样返回；「旧前缀 + 正文尾方括号」因后缀不是单一括号组也原样返回。
 pub fn strip_mobile_signature(content: &str) -> &str {
     let trimmed = content.trim_end();
     if !trimmed.ends_with(']') {
-        return trimmed;
+        return content;
     }
     let Some(idx) = trimmed.rfind("[mobile ") else {
-        return trimmed;
+        return content;
     };
+    // `[` 前必须是空白或行首（严格形态 ` [mobile <name>]`）
+    let preceded_by_space = trimmed[..idx]
+        .chars()
+        .next_back()
+        .is_some_and(char::is_whitespace);
+    if idx > 0 && !preceded_by_space {
+        return content;
+    }
+    let suffix = &trimmed[idx..];
+    let inner = &suffix["[mobile ".len()..suffix.len() - 1];
+    if inner.is_empty() || inner.contains(['[', ']']) {
+        return content;
+    }
     trimmed[..idx].trim_end()
 }
 
@@ -310,42 +298,43 @@ mod tests {
         assert_eq!(strip_mobile_signature("[mobile iPhone]"), "");
     }
 
-    /// F4-5 **已知边界的回归锁**（把文档里的宣称变成可执行断言，防未来被「顺手修好」
-    /// 却没人知道口径变了）：**旧前缀形态 + 正文尾方括号**会被整段剥掉（取第一个
-    /// `[mobile ` 的位置），与前端正则（要求签名紧贴尾部）口径不同。
-    ///
-    /// 本断言**刻意钉住现状**而非期望值——生产路径喂不进这个组合（见
-    /// [`strip_mobile_signature`] 的边界小节），而后果方向保守（空戳恒不中 →
-    /// 确认层降级 Submitted，非谎报）。若将来收口（判据改为「签名紧贴尾部」），
-    /// 本用例必须显式改写并同步上游文档。
+    /// B2.3 复审：**严格尾签名**边界锁——只剥「` [mobile <name>]` 且后缀是单一
+    /// 括号组」的形态；旧前缀 + 尾方括号、正文内引用签名样式等一律原样返回。
     #[test]
-    fn strips_known_boundary_old_prefix_plus_trailing_bracket() {
-        // 现状（钉住）：整段剥成空
+    fn strict_tail_signature_rejects_ambiguous_suffixes() {
+        // 旧行为（宽松 rfind）会整段剥成 ""；严格规则下原样返回
         assert_eq!(
             strip_mobile_signature("[mobile iPhone] 正文 [1]"),
-            "",
-            "F4-5 边界现状：旧前缀 + 尾方括号 → 整段剥（见函数文档「已知边界」）"
+            "[mobile iPhone] 正文 [1]",
+            "后缀不是单一括号组 → 不剥（B2.3 显式改写旧断言）"
         );
-        // 后果保守性（同一条注释的宣称也要可执行）：空产物作为戳恒不中
-        assert!(
-            !super::super::confirm::stamp_in_messages(
-                &["任意正文"],
-                super::super::confirm::stamp_of("")
-            ),
-            "空戳恒不中 ⇒ 该边界最坏只降级为 Submitted（非谎报送达）"
+        // 复审点名的反例：正文引用签名样式后又跟方括号
+        assert_eq!(
+            strip_mobile_signature("A [mobile note] [x]"),
+            "A [mobile note] [x]",
+            "`A [mobile note] [x]` 不得被剥成 `A`"
         );
-        // 生产形态对照格：尾部签名（新口径）→ 正确剥出正文
+        // `[` 前必须是空白/行首
+        assert_eq!(
+            strip_mobile_signature("正文[mobile iPhone]"),
+            "正文[mobile iPhone]",
+            "缺少分隔空白 → 不是服务端签名形态"
+        );
+        // 空设备名不接受
+        assert_eq!(strip_mobile_signature("正文 [mobile ]"), "正文 [mobile ]");
+        // 生产形态对照格：严格尾签名 + 正文尾方括号（正文在前）→ 正确剥出正文
         assert_eq!(
             strip_mobile_signature("正文 [1] [mobile iPhone]"),
             "正文 [1]"
         );
-        // 旧前缀形态但正文尾**无**方括号（不以 `]` 结尾）→ 原样返回；其取尾结果
-        // 仍是真实正文尾（判据成立——见函数文档的实测对照表）
+        // 旧前缀形态但正文尾**无**方括号（不以 `]` 结尾）→ 原样返回
         assert_eq!(
             strip_mobile_signature("[mobile iPhone] 正文"),
             "[mobile iPhone] 正文",
-            "不以 `]` 结尾 ⇒ 原样返回（早期形态的取尾仍正确）"
+            "不以 `]` 结尾 ⇒ 原样返回"
         );
+        // 无签名内容不做无条件 trim（尾随空白属于正文本体）
+        assert_eq!(strip_mobile_signature("正文   "), "正文   ");
     }
 
     /// 纯核：截尾 24 字符时签名不参与——`strip_mobile_signature` 的产物作为

@@ -39,6 +39,6 @@ export const RESUME_CAPABLE_TOOLS: ReadonlySet<AgentType> = new Set([
 
 /** 一键 resume：本机自动打开终端 + 进入项目目录 + 恢复该会话并聚焦。
  *  后端哨兵错误（no_resume_command / no_cwd）已在命令侧转译为中文文案，直接 toast 展示 */
-export async function sessionOpen(sessionId: string): Promise<void> {
-  return await invoke("session_open", { sessionId });
+export async function sessionOpen(sessionId: string, agentType?: AgentType): Promise<void> {
+  return await invoke("session_open", { sessionId, agentType });
 }

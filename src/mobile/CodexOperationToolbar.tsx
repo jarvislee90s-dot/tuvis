@@ -146,7 +146,7 @@ export default function CodexOperationToolbar({
           type="button"
           data-testid="codex-ops-details"
           onClick={onOpenDetails}
-          className="shrink-0 text-[var(--mut)] underline"
+          className="composer-entry shrink-0"
         >
           {i18n.t("mobile.codex.ops.details")}
         </button>

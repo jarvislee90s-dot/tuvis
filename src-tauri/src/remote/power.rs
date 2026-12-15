@@ -159,11 +159,14 @@ static POWER: Lazy<std::sync::Mutex<PowerCore<RealOps>>> =
     Lazy::new(|| std::sync::Mutex::new(PowerCore::new(RealOps)));
 
 /// 远程开启时获取（开关默认开；start_server 真正 spawn 的成功路径调用）
-pub fn acquire() {
+pub(super) fn acquire_if(still_live: impl FnOnce() -> bool) {
     if !should_acquire(crate::database::dao::settings::get_setting(KEY_KEEPALIVE)) {
         return;
     }
-    POWER.lock().unwrap().acquire();
+    let mut power = POWER.lock().unwrap();
+    if still_live() {
+        power.acquire();
+    }
 }
 
 /// 远程关闭 / 应用退出时释放（stop_server 末尾 + lib.rs RunEvent::Exit 调用）

@@ -5,6 +5,7 @@ use log::debug;
 pub mod detector;
 pub mod layer2;
 pub mod layer3;
+pub mod program_locator;
 use fs2::FileExt;
 use std::fs;
 use std::path::{Path, PathBuf};

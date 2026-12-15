@@ -24,7 +24,6 @@ const FILE_WHITELIST = new Set([
   "lib/usage/useExportShare.ts", // 分享图品牌串（品牌名有意）
   "components/pet/petStatus.ts", // 状态标签表（显示面，登记待迁）
   "components/common/updater-dialog.tsx", // 单条「图片未能加载」（登记待迁）
-  "components/settings/RemoteAppearanceSection.tsx", // 角标「改」（登记待迁）
   "components/common/language-toggle.tsx", // 「Switch to 中文」按钮自身（有意）
   "hooks/useNotification.ts", // 系统通知 action 标题（登记待迁）
 ]);

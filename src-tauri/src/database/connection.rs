@@ -140,6 +140,25 @@ impl InitStepError {
     }
 }
 
+/// 托管连接的最小安全态：必须在**第一条 SQL**（含 WAL/建表/迁移）之前设置并回读。
+///
+/// * `foreign_keys` 在事务内是 no-op，因此先确认自动提交，再设置；
+/// * `recursive_triggers` 与 FK 一起显式打开并回读，失败即拒绝该连接（fail closed）；
+/// * 只约束本应用托管连接，不改变第三方 CLI/测试自建裸连接。
+pub(crate) fn configure_managed_connection(conn: &Connection) -> rusqlite::Result<()> {
+    if !conn.is_autocommit() {
+        return Err(rusqlite::Error::InvalidQuery);
+    }
+    conn.execute_batch("PRAGMA foreign_keys=ON; PRAGMA recursive_triggers=ON;")?;
+    let foreign_keys: i64 = conn.query_row("PRAGMA foreign_keys", [], |row| row.get(0))?;
+    let recursive_triggers: i64 =
+        conn.query_row("PRAGMA recursive_triggers", [], |row| row.get(0))?;
+    if foreign_keys != 1 || recursive_triggers != 1 {
+        return Err(rusqlite::Error::InvalidQuery);
+    }
+    Ok(())
+}
+
 /// 单轮全量初始化（F3）：open → schema → seed → **migrate → 工具行种子**。
 /// 任一步失败返回结构化 [`InitStepError`]（步骤名+原因+是否临时锁争用）。
 /// 连接中途失败即 drop（锁随连接释放），全部语句幂等，整轮重试安全。
@@ -154,6 +173,9 @@ pub(crate) fn open_and_init_once(
         Connection::open(db_path).map_err(|e| InitStepError::from_rusqlite("DB_OPEN_FAIL", e))?;
     conn.busy_timeout(busy_timeout)
         .map_err(|e| InitStepError::from_rusqlite("DB_BUSY_TIMEOUT_FAIL", e))?;
+    // 首 SQL 之前：托管连接安全态（foreign_keys/recursive_triggers 开启并回读）。
+    configure_managed_connection(&conn)
+        .map_err(|e| InitStepError::from_rusqlite("DB_MANAGED_PRAGMA_FAIL", e))?;
     // H5（2026-11-18，Ruling H2 证据驱动）：journal_mode=WAL。测量依据（真实库副本
     // 微观基准，task-HE-report §测量）：delete 模式下写窗内读者 p95 49ms / max 103ms
     // （读者被 SHARED→EXCLUSIVE 升级对峙拉住），写提交 p50 0.28ms；WAL 下读者零阻塞
@@ -335,10 +357,14 @@ pub fn init() {
     debug!("Database initialized at ~/.tuvis/tuvis.db");
 }
 
-/// 打开新连接（少数场景使用）
+/// 打开新连接（少数场景使用）。同样是托管连接：首 SQL 前固定安全 PRAGMA。
 pub fn open() -> Result<Connection, String> {
     let db_path = app_data_home().join(".tuvis").join("tuvis.db");
-    Connection::open(&db_path).map_err(|e| format!("DB_OPEN_FAIL: 打开数据库失败: {}", e))
+    let conn =
+        Connection::open(&db_path).map_err(|e| format!("DB_OPEN_FAIL: 打开数据库失败: {}", e))?;
+    configure_managed_connection(&conn)
+        .map_err(|e| format!("DB_MANAGED_PRAGMA_FAIL: 托管连接 PRAGMA 设置失败: {}", e))?;
+    Ok(conn)
 }
 
 /// **Task 16 Step 2 的锁（锁表第 1 条「路径隔离」）**：`cfg(test)` 下解析出的 app 数据

@@ -54,16 +54,22 @@ const REDEEM = "/m/api/v1/dsh-console-redeem";
 const ticket = "synthetic-one-time-ticket";
 const consoleUrl = "/console/deadbeefdeadbeefdeadbeefdeadbeef/";
 const TRANSCRIPT = "/m/api/v1/session-subagent-messages";
-const FILES = "/m/api/v1/session-files";
+const FILES = "/m/api/v1/session-files/guarded";
 const draft = "先保留草稿，读完子任务再发送\n第二行也要保留";
 let selectedSession: Session;
+let approvalPending = false;
+let liveCall: string | null = null;
+let omitScope = false;
+let decisionBody: unknown;
+let lostReply = false;
+const decidePath = "/m/api/v1/dsh/approvals/decide";
 let strictPaths: Set<string>;
 let requests: Array<{ url: URL; method: string }>;
 let unexpectedRequests: string[];
 let unpinZh: () => void;
 
 function snapshot(sessions: Session[]): SessionsResponse {
-  return { sessions, totalCount: sessions.length, waitingCount: 0 };
+  return { hostId: "fixture-host", sessions, totalCount: sessions.length, waitingCount: 0 };
 }
 
 function callsTo(path: string) {
@@ -78,6 +84,11 @@ afterAll(() => unpinZh());
 
 beforeEach(() => {
   selectedSession = parent;
+  approvalPending = false;
+  liveCall = null;
+  omitScope = false;
+  lostReply = false;
+  decisionBody = null;
   strictPaths = new Set();
   requests = [];
   unexpectedRequests = [];
@@ -92,6 +103,11 @@ beforeEach(() => {
     requests.push({ url, method });
     if (url.pathname === REDEEM && method === "POST") {
       return json({ url: consoleUrl });
+    }
+    if (method === "POST" && url.pathname === decidePath && liveCall) {
+      decisionBody = JSON.parse(String(init?.body));
+      if (lostReply) throw new Error("lost");
+      return json({ receiptOnly: true, receiptAccepted: true });
     }
     if (method !== "GET") {
       unexpectedRequests.push(`${method} ${url.pathname}`);
@@ -110,27 +126,57 @@ beforeEach(() => {
         return json({ ticket });
       case "/m/api/v1/host":
         return json({
-          host: { name: "H11 host", platform: "darwin", version: "0", bootId: "h11-boot" },
+          host: {
+            hostId: "fixture-host",
+            name: "H11 host",
+            platform: "darwin",
+            version: "0",
+            bootId: "h11-boot",
+          },
           enabledTools: ["dsh"],
           installedTools: ["dsh"],
         });
       case "/m/api/v1/sessions":
         return json(snapshot([selectedSession]));
-      case "/m/api/v1/session-messages":
+      case "/m/api/v1/session-messages/guarded":
         return json({
-          messages: [{ ...childMessage, seq: 0, content: "H11 parent transcript" }],
+          hostId: "fixture-host",
+          messages: [
+            { ...childMessage, seq: 0, content: "H11 parent transcript" },
+            ...(approvalPending
+              ? [
+                  {
+                    ...childMessage,
+                    kind: "tool-call",
+                    toolName: "bash",
+                    toolArgs: JSON.stringify({
+                      command: "echo fixture",
+                      sandbox_permissions: "danger-full-access",
+                    }),
+                    blocks: [
+                      {
+                        kind: "dshApproval",
+                        fullAccess: true,
+                        callId: "call-1",
+                        sandboxPermission: omitScope ? undefined : "danger-full-access",
+                      },
+                    ],
+                  },
+                ]
+              : []),
+          ],
           truncated: false,
         });
       case FILES:
-        return json({ files: [], truncated: false });
+        return json({ hostId: "fixture-host", files: [], truncated: false });
       case LIST:
         return json({ subagents: [child] });
       case TRANSCRIPT:
         return json({ supported: true, messages: [childMessage], truncated: false });
       case "/m/api/v1/session-send-info":
         return json({ injectable: true, channels: ["dsh_desktop"], visibility: "after_refresh" });
-      case "/m/api/v1/session-queue":
-        return json({ items: [] });
+      case "/m/api/v1/session-queue/guarded":
+        return json({ hostId: "fixture-host", items: [] });
       case "/m/api/v1/session-mode":
         return json({ switchKind: "unsupported" });
       case "/m/api/v1/session-approve-options":
@@ -153,7 +199,23 @@ beforeEach(() => {
       case "/m/api/v1/dsh/current-turn":
         return json({ turn: null });
       case "/m/api/v1/dsh/questions/live":
-        return json({ live: true, generation: 1, pending: [] });
+        return json({
+          live: true,
+          generation: 1,
+          pending: [],
+          approvals: liveCall
+            ? [
+                {
+                  callId: liveCall,
+                  eventId: "event-1",
+                  toolName: "bash",
+                  fullAccess: true,
+                  sandboxPermission: omitScope ? undefined : "danger-full-access",
+                  receivedAtMs: 10,
+                },
+              ]
+            : [],
+        });
       case "/m/api/v1/channel":
         return json({ via: "lan", limited: false, est_mbps_down: 0, est_mbps_up: 0 });
       default:
@@ -194,6 +256,73 @@ async function waitForRequest(path: string, after = 0) {
   await waitFor(() => expect(callsTo(path).length).toBeGreaterThan(after));
   return callsTo(path)[after].url.searchParams;
 }
+
+it.each([
+  ["允许一次", "allowed-once"],
+  ["拒绝", "rejected"],
+])("执行审批 %s 只发一次，不把受理当作已生效", async (label, decision) => {
+  approvalPending = true;
+  liveCall = "call-1";
+  lostReply = decision === "rejected";
+  await openParent({ ...parent, status: lostReply ? "waiting" : "processing" });
+  const card = await screen.findByTestId("dsh-approval-card");
+  expect(card).toHaveTextContent("echo fixture");
+  expect((await waitForRequest("/m/api/v1/dsh/questions/live")).get("includeApprovals")).toBe("1");
+  const button = await within(card).findByRole("button", { name: label });
+  fireEvent.click(button);
+  fireEvent.click(button);
+  expect(await within(card).findByRole("status")).toHaveTextContent(
+    lostReply ? "未能确认审批结果" : "决定已提交"
+  );
+  expect(decisionBody).toEqual({
+    instanceId: parent.dshInstanceId,
+    sessionId: parent.id,
+    generation: 1,
+    callId: "call-1",
+    eventId: "event-1",
+    decision,
+  });
+  expect(callsTo(decidePath)).toHaveLength(1);
+  expect(within(card).queryByRole("button", { name: "允许一次" })).toBeNull();
+});
+
+it("实时请求和转写都缺少明确的权限范围时，不凭 fullAccess 推断可批准", async () => {
+  approvalPending = true;
+  liveCall = "call-1";
+  omitScope = true;
+  await openParent({ ...parent, status: "waiting" });
+  const card = await screen.findByTestId("dsh-approval-card");
+  expect(within(card).getAllByRole("button")).toEqual([screen.getByTestId("dsh-pending-console")]);
+  expect(callsTo(decidePath)).toHaveLength(0);
+});
+
+it("同工具不同调用不生成审批写入口", async () => {
+  approvalPending = true;
+  liveCall = "other";
+  await openParent({ ...parent, status: "waiting" });
+  const card = await screen.findByTestId("dsh-approval-card");
+  expect(within(card).getAllByRole("button")).toHaveLength(1);
+  expect(callsTo(decidePath)).toHaveLength(0);
+});
+
+it("只读审批块显示正式权限范围，宿主离开等待态后立即撤卡", async () => {
+  approvalPending = true;
+  await openParent({ ...parent, status: "waiting" });
+  const card = await screen.findByTestId("dsh-approval-card");
+  expect(card).toHaveTextContent("bash · danger-full-access");
+  expect(within(card).getAllByRole("button")).toHaveLength(1);
+  expect(callsTo(ENTRY)).toHaveLength(0);
+  approvalPending = false;
+  act(() => MockEventSource.latest().emit("snapshot", snapshot([parent])));
+  await waitFor(() => expect(screen.queryByTestId("dsh-approval-card")).toBeNull());
+});
+
+it("DSH 等待态没有普通问答时提供官方控制台入口，不自动签发委托", async () => {
+  await openParent({ ...parent, status: "waiting" });
+  expect(await screen.findByTestId("dsh-pending-console")).toBeTruthy();
+  expect(callsTo(ENTRY)).toHaveLength(0);
+  expect(callsTo(REDEEM)).toHaveLength(0);
+});
 
 describe("H11：DSH chip 复用手机详情流（不依赖 H09）", () => {
   it("dsh_child_chip_uses_existing_detail_flow：直达只读详情，返回现有子任务清单", async () => {
@@ -325,8 +454,10 @@ describe("H11：DSH chip 复用手机详情流（不依赖 H09）", () => {
     expect(screen.getByTestId("detail-back").parentElement).toHaveTextContent("H11 parent A");
     expect(screen.getByTestId("composer-input")).toHaveValue(draft);
     fireEvent.click(screen.getByTestId("detail-refresh"));
-    await waitFor(() => expect(callsTo("/m/api/v1/session-messages").length).toBeGreaterThan(1));
-    const latest = callsTo("/m/api/v1/session-messages").at(-1)!;
+    await waitFor(() =>
+      expect(callsTo("/m/api/v1/session-messages/guarded").length).toBeGreaterThan(1)
+    );
+    const latest = callsTo("/m/api/v1/session-messages/guarded").at(-1)!;
     expect(latest.url.searchParams.get("instanceId")).toBe("h11-instance-A");
   });
 });

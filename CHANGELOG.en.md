@@ -13,6 +13,60 @@ English · [中文](CHANGELOG.md)
 _Only versions translated so far are listed here; the full history lives in the
 [Chinese changelog](CHANGELOG.md)._
 
+## [0.7.0] - 2026-12-14
+
+### Added
+
+- **One remote workspace.** Choose from six layouts for the board, conversation and details. Navigate one pane at a time on narrow screens or resize panes on wide screens. Return to your reading position and draft. Sort by time, project or status, choose full or compact cards independently, pin sessions and reorder projects.
+- **A shared composer and session settings.** Native links, receipts and errors appear above the input. Attachments, session options and the main action sit below it. Open the summary to inspect the model, reasoning effort, mode and permissions available for the tool. During a supported turn, clear the draft to stop or type a message to queue it.
+- **Consistent question and approval cards.** Browse up to six options per page without losing selections. Long commands and plans are paginated. Where supported, complete a questionnaire locally and submit it as a group. The client checks the original request and shows only approval decisions offered by the host.
+- **Reading and navigation.** Collapse tool calls and results, or group activity when turn ownership is known. Copy a whole message or one code block and jump back from a file preview. Create sessions or preview history from the board, then resume, unhide or delete archived records where supported.
+- **Separate remote appearance.** Preview themes, light and dark modes, brand accents, text size and interface scale on the web. Desktop preferences remain independent. Improved contrast for dialog titles and labels in dark mode.
+
+### Fixed
+
+- **Queues and attachments.** Pending items offer Send now, Edit and Withdraw where available. Interruptions require confirmation. Automatic handoff requires a verified natural end to the previous turn. Fixed cross-tab draft conflicts, late receipts clearing newer drafts and image uploads getting stuck at 100%.
+- **Claude Code and Kimi Code.** Improved macOS terminal targeting, image and text delivery and Return handling. Fixed an iTerm2 script compilation error. Claude recognizes plan, command and file approval choices and improves questionnaire submission and turn interruption. Kimi can display the model and reasoning effort read from the bound terminal footer.
+- **Codex and OpenCode.** Distinguished plain-text questions in Codex CLI from native approvals and asynchronous questions in the desktop app. Fixed queue pause and withdrawal ownership. OpenCode now shares the mode entry and combined Send/Stop button and can hold messages locally while dispatch is paused.
+- **ZCode and DSH.** Fixed rejected drafts after a page refresh and turn interruption in ZCode. Added collaboration mode detection for macOS build 4.2.0.11320. DSH separates ordinary questions from execution approvals and offers Allow once or Reject for eligible Bash escalation requests.
+
+### Upgrade notes
+
+- **Refresh remote pages after upgrading.** Edit the remote theme on the web. File previews have a 20 MiB limit. Tool-specific upload limits still apply.
+- **Check uncertain outcomes before retrying.** A host, project or session change may require a fresh read. Stopping a turn may pause local dispatch. Review pending items before resuming. Change unverified Kimi modes and permissions in Terminal.app directly.
+- **DSH approval scope.** Bash requests for `workspace-write` and `danger-full-access` require the verified macOS 0.2.2-rc.5 package, automatic adaptation and a live request matching the recorded command. Use the official console for plans, session-wide control and other unverified requests.
+
+### Engineering
+
+- Updated queue migrations and startup checks, strengthened pairing, target verification and duplicate prevention, and added packaging checks for the Claude Hook helper on macOS, interactive component samples and cross-client regression tests.
+
+## [0.6.9] - 2026-12-10
+
+### Added
+
+- **Native OpenCode control on Windows.** OpenCode sessions on Windows now go through the official native HTTP/SSE path: real message bodies, tool progress, pending forms and the native queue are readable, and per-operation admission opens sending (with attachments), approvals, grouped answers, stopping a turn, Build/Plan switching and queue retraction. This applies only to the registered OpenCode v2.4.3 managed service; explicit `--server` forms stay read-only. Same-SID dual windows, generation changes and lost receipts are checked read-only against the original action and never resent automatically.
+- **Shared program location for four CLIs.** Settings → Tools adds a "Program location" section that resolves the real entry for Claude Code / Codex CLI / Kimi Code / OpenCode (explicit choice → known install locations / environment variable → PATH), with manual absolute-path selection, reset-to-automatic, and on-demand version probing. Phone session creation, desktop session restore and detection all consume the same frozen absolute entry instead of searching by bare name again.
+- **OpenCode session creation and history restore on Windows.** Phone creation can perform a managed launch of a plain `opencode`: it validates directory identity, claims only this generation's single new window, and confirms success through native `Opened` observation plus first-message readback, deduplicated per directory by request ID. History restore opens the original session only — no new session, no first message.
+- **Four-dimension usage trends and cost trends.** The usage trend supports model / tool / channel / project / all views with stacked and separate modes, keeps the top five by window total and folds the rest into "Other"; expanding the tail changes neither buckets, totals nor axes. The API-equivalent cost card gains a cost trend bar chart sharing view, time range and currency with the detail table, with honest unpriced and coverage labels.
+
+### Fixed
+
+- Provider evidence in the usage channel / model dimensions and cost detail is clearer: merged raw providers are listed in full, and groups containing unlabelled sources are flagged.
+- OpenCode configuration writes now refuse explicitly on concurrent edits, dangling links and backup-permission problems instead of silently overwriting external changes.
+- Codex async question-card fault-injection tests now use per-thread state, removing intermittent failures caused by parallel tests interfering with each other.
+
+### Upgrade notes
+
+- **Windows OpenCode has prerequisites.** Enable "OpenCode remote control" in desktop settings and complete plugin installation; native writes then apply only to the registered v2.4.3 managed service started as a plain `opencode`. Manual `--server` forms are read-only, and `--standalone`, the OpenCode Desktop GUI and remote addresses are out of scope.
+- **Some Windows operations still await on-device acceptance.** Always allow, upstream retraction, upstream queue promotion and the three local queue forms currently hold only isolated or synthetic contract evidence and open as the UI reports. The Windows history-restore read / send / refresh loop is not yet accepted on a real machine.
+- **A manually chosen program path never falls back.** When the chosen path stops working the app reports an error rather than silently switching to another binary on PATH; clearing the choice returns to automatic detection.
+- **Usage costs are estimates.** Amounts are API-equivalent estimates, not actual bills; missing prices show "—" rather than 0, and coverage shows unknown when it cannot be established.
+
+### Engineering
+
+- The Windows native path now carries its full evidence gates: kernel TCP ownership, private named-pipe peer verification, per-window route revisions, the v2 frozen action ledger and the arbitration tables; migrations gained a six-state recovery branch for `legacy_arbitration_ref` holds left by earlier builds.
+- Archive primary keys include `agent_type` so different tools can no longer overwrite each other's same-SID rows; CI restores Windows GNU all-target Clippy, macOS regression coverage and the remote fixtures.
+
 ## [0.6.8] - 2026-11-24
 
 ### Added

@@ -333,7 +333,7 @@ describe("workspace-navigation（Task 7：四页宿主与可靠导航）", () =>
     await switchTab("usage");
     expect(await screen.findByTestId("usage-hero")).toBeInTheDocument();
     await waitFor(() => expect(callsOf("usage_collect_visible")).toBeGreaterThan(0));
-    await waitFor(() => expect(callsOf("usage_costs")).toBeGreaterThan(0));
+    await waitFor(() => expect(callsOf("usage_grouped_costs")).toBeGreaterThan(0));
 
     // 切走（用量页隐藏 ⇒ 全部用量查询 enabled:false）并排空在飞微任务
     await switchTab("messages");

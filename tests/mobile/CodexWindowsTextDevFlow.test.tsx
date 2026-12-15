@@ -22,6 +22,7 @@ import type { SendInfo } from "@/mobile/api";
 import type { Session } from "@/types/session";
 import i18n from "@/i18n";
 import { MockEventSource } from "./eventSourceMock";
+import { installConfirmedTarget } from "./support/confirmedTarget";
 import { pinZhNavigator } from "./pinZhNavigator";
 
 let unpinZh: () => void;
@@ -176,7 +177,11 @@ function installFetch(info: SendInfo, options: { allowedRoutes?: string[] } = {}
       infoCalls += 1;
       return Response.json(info);
     }
-    if (parsed.pathname.endsWith("/session-send") && method === "POST") {
+    if (
+      (parsed.pathname.endsWith("/session-send") ||
+        parsed.pathname.endsWith("/session-send/guarded")) &&
+      method === "POST"
+    ) {
       const body = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
       const route = body.codexRoute;
       if (route !== undefined && !allowedRoutes.includes(String(route))) {
@@ -269,6 +274,7 @@ beforeEach(() => {
   sessionStorage.clear();
   MockEventSource.reset();
   vi.stubGlobal("EventSource", MockEventSource);
+  installConfirmedTarget({ sessions: [["A", "codex"]] });
 });
 
 afterEach(() => {

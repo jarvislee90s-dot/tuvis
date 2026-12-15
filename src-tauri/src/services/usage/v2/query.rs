@@ -28,8 +28,9 @@ use crate::services::usage::v2::channel::{self, join_key, resolve_channel, Chann
 use crate::services::usage::v2::identity::resolve_bucket;
 use crate::services::usage::v2::model::{
     Attribution, AttributionKind, AttributionReason, BillingConfig, BillingRule, ChannelKind,
-    ChannelOption, DistributionGroup, DistributionRow, IdentityKey, IdentityUsage, TrendSelection,
-    UsageDistribution, UsageTrend,
+    ChannelOption, DistributionGroup, DistributionRow, GroupedTrendBucket, GroupedTrendSeries,
+    IdentityKey, IdentityUsage, TrendSelection, UsageDistribution, UsageGranularity,
+    UsageGroupedTrend, UsageTrend,
 };
 use crate::services::usage::UsageError;
 
@@ -573,23 +574,30 @@ fn channel_attribution_kind(kind: ChannelKind) -> AttributionKind {
     }
 }
 
-/// 分布行的分组身份 + 结构化展示字段（Task 4）。
-struct DistributionSlot {
-    key: String,
-    label: String,
-    profile: Option<String>,
-    kind: AttributionKind,
-    channel_key: Option<String>,
-    channel_kind: Option<ChannelKind>,
-    display_provider: Option<String>,
-    model_id: Option<String>,
+/// 分布/趋势/费用共用的分组槽：稳定组 key + 展示字段。
+///
+/// 组 key 由解析后的渠道/工具/项目/模型身份决定，**标签不参与 key**；
+/// 费用域可传入已解析的渠道（`resolved_channel`），避免重复解析或与计价上下文不一致。
+#[derive(Debug, Clone)]
+pub(crate) struct DistributionSlot {
+    pub(crate) key: String,
+    pub(crate) label: String,
+    pub(crate) profile: Option<String>,
+    pub(crate) kind: AttributionKind,
+    pub(crate) channel_key: Option<String>,
+    pub(crate) channel_kind: Option<ChannelKind>,
+    pub(crate) display_provider: Option<String>,
+    pub(crate) model_id: Option<String>,
 }
 
 /// 渠道维度的标签：显示名或 i18n 键；模型维度的 `label` 只放原始 `modelId`。
-fn distribution_slot(
+///
+/// `resolved_channel` 为费用域传入的已解析渠道；`None` 时按身份 + 归因现场解析。
+pub(crate) fn distribution_slot(
     group_by: DistributionGroup,
     attributed: &AttributedRow,
     resolver: &ChannelResolver<'_>,
+    resolved_channel: Option<&channel::ResolvedChannel>,
 ) -> DistributionSlot {
     match group_by {
         DistributionGroup::Tool => {
@@ -624,7 +632,15 @@ fn distribution_slot(
             }
         }
         DistributionGroup::BillingProfile => {
-            let channel = resolve_channel(&attributed.identity, &attributed.attribution, resolver);
+            let resolved;
+            let channel = match resolved_channel {
+                Some(channel) => channel,
+                None => {
+                    resolved =
+                        resolve_channel(&attributed.identity, &attributed.attribution, resolver);
+                    &resolved
+                }
+            };
             let label = match channel.kind {
                 ChannelKind::Unassigned => "usage.label.unassignedChannel".to_string(),
                 ChannelKind::Ambiguous => "usage.label.ambiguousChannel".to_string(),
@@ -637,15 +653,23 @@ fn distribution_slot(
                 label,
                 profile: channel.billing_profile_id.clone(),
                 kind: channel_attribution_kind(channel.kind),
-                channel_key: Some(channel.key),
+                channel_key: Some(channel.key.clone()),
                 channel_kind: Some(channel.kind),
-                display_provider: channel.display_provider,
+                display_provider: channel.display_provider.clone(),
                 // 渠道行聚合多个模型，不存在单一 modelId。
                 model_id: None,
             }
         }
         DistributionGroup::Model => {
-            let channel = resolve_channel(&attributed.identity, &attributed.attribution, resolver);
+            let resolved;
+            let channel = match resolved_channel {
+                Some(channel) => channel,
+                None => {
+                    resolved =
+                        resolve_channel(&attributed.identity, &attributed.attribution, resolver);
+                    &resolved
+                }
+            };
             let source = attributed.identity.source_id.db_id();
             let model_id = attributed.identity.model_id.clone();
             let key = match channel.kind {
@@ -668,12 +692,295 @@ fn distribution_slot(
                 label: model_id.clone(),
                 profile: channel.billing_profile_id.clone(),
                 kind: channel_attribution_kind(channel.kind),
-                channel_key: Some(channel.key),
+                channel_key: Some(channel.key.clone()),
                 channel_kind: Some(channel.kind),
-                display_provider: channel.display_provider,
+                display_provider: channel.display_provider.clone(),
                 model_id: Some(model_id),
             }
         }
+    }
+}
+
+/// 四维分组趋势的生产入口 `*_with_conn` 版（Task 1）。
+///
+/// 与 [`trend_with_conn`] 同源：小时档只读 `usage_detail` 的有效小时桶（dsh 全天补录的
+/// 日键行不在小时键集合内），日档只读 `usage_daily`。组 key/标签与
+/// [`distribution_with_conn`] 完全一致（共享 [`distribution_slot`]），Token 口径为
+/// `requestTotal + output`。只做一次 `(bucketKey, groupKey)` 聚合。
+pub fn grouped_trend_with_conn(
+    conn: &Connection,
+    range: &UsageRange,
+    group_by: DistributionGroup,
+    now_ms: i64,
+) -> Result<UsageGroupedTrend, UsageError> {
+    let granularity = match crate::services::usage::range::granularity_of(range.preset) {
+        RangeGranularity::Hour => UsageGranularity::Hour,
+        RangeGranularity::Day => UsageGranularity::Day,
+    };
+    if !settings::load_from_conn(conn).enabled {
+        return Ok(empty_grouped_trend(group_by, granularity));
+    }
+    let resolved = resolve_range(range, now_ms)?;
+    let config = billing::load_with_conn(conn)?;
+    let aliases = channel::load_with_conn(conn)?;
+    let resolver = ChannelResolver::new(&config, &aliases);
+    let attributed = attribute_rows(
+        load_ledger_rows_with(conn, &resolved),
+        resolved.cur.granularity,
+        &config,
+    )?;
+    let prev_attributed = match resolved.prev.as_ref() {
+        Some(prev) => attribute_rows(
+            load_rows_for_keys(conn, prev.granularity, &prev.keys),
+            prev.granularity,
+            &config,
+        )?,
+        None => Vec::new(),
+    };
+    let prev_keys: &[String] = resolved
+        .prev
+        .as_ref()
+        .map(|prev| prev.keys.as_slice())
+        .unwrap_or(&[]);
+    Ok(grouped_trend_of(
+        &resolved.cur,
+        attributed,
+        &prev_attributed,
+        resolved.prev.is_some(),
+        prev_keys,
+        group_by,
+        &resolver,
+    ))
+}
+
+pub fn grouped_trend(
+    range: &UsageRange,
+    group_by: DistributionGroup,
+    now_ms: i64,
+) -> Result<UsageGroupedTrend, UsageError> {
+    let conn = DB.lock().map_err(|_| poisoned())?;
+    grouped_trend_with_conn(&conn, range, group_by, now_ms)
+}
+
+fn empty_grouped_trend(
+    group_by: DistributionGroup,
+    granularity: UsageGranularity,
+) -> UsageGroupedTrend {
+    UsageGroupedTrend {
+        group_by,
+        granularity,
+        has_measured_tokens: false,
+        buckets: Vec::new(),
+        series: Vec::new(),
+        total_tokens: 0,
+        previous_total_tokens: None,
+    }
+}
+
+/// 一次 `(bucketKey, groupKey)` 聚合的核心实现（Task 1）。
+///
+/// * 桶顺序 = 范围内桶键的**首次出现顺序**：DST 回拨时同一本地小时键可能出现两次，
+///   但账本已把它合并成一个桶 ⇒ 只算一次、保留首次顺序，不试图还原两个小时；
+/// * 组 key/标签完全复用 [`distribution_slot`]，与同窗分布行可逐组对拍；
+/// * 空桶保留为 0；组行按窗口 Token 合计降序、key 升序。
+fn grouped_trend_of(
+    cur: &crate::services::usage::range::TimeBuckets,
+    attributed: Vec<AttributedRow>,
+    prev_attributed: &[AttributedRow],
+    has_prev: bool,
+    prev_keys: &[String],
+    group_by: DistributionGroup,
+    resolver: &ChannelResolver<'_>,
+) -> UsageGroupedTrend {
+    // 桶键去重（首次顺序）；DST 重复本地小时键不重复计账。
+    let mut bucket_index: BTreeMap<String, usize> = BTreeMap::new();
+    let mut buckets: Vec<GroupedTrendBucket> = Vec::with_capacity(cur.keys.len());
+    for key in &cur.keys {
+        if bucket_index.contains_key(key) {
+            continue;
+        }
+        let label = match cur.granularity {
+            RangeGranularity::Hour => hour_label(key),
+            RangeGranularity::Day => day_label(key),
+        };
+        bucket_index.insert(key.clone(), buckets.len());
+        buckets.push(GroupedTrendBucket {
+            key: key.clone(),
+            label,
+            total_tokens: 0,
+        });
+    }
+
+    struct TrendGroupAcc {
+        label: String,
+        source_ids: BTreeSet<String>,
+        profile: Option<String>,
+        kind: AttributionKind,
+        channel_key: Option<String>,
+        channel_kind: Option<ChannelKind>,
+        display_provider: Option<String>,
+        observed_providers: BTreeSet<String>,
+        has_empty_provider: bool,
+        model_id: Option<String>,
+        attributions: Vec<Attribution>,
+        total_tokens: i64,
+        values: Vec<i64>,
+    }
+
+    // 计量证据在聚合**之前**判定：只有真正进入当前桶的原始 LedgerRow 才算。
+    // 只看 `request_total` 与实际四桶各自非零；不看 `requests`（空回合也会 +1），
+    // 不做四桶求和或 hero（同相分量会相互抵消）。净额归零不改变此位：
+    // 跨行 +5/-5 两行各有非零 output ⇒ true；同一行 request_total=5/output=-5
+    // 两个字段各自非零 ⇒ true；纯空回合（只有 requests=1）⇒ false。
+    let has_measured_tokens = attributed.iter().any(|row| {
+        let buckets = &row.row.buckets;
+        bucket_index.contains_key(&row.row.bucket_key)
+            && (row.row.request_total != 0
+                || buckets.input_fresh != 0
+                || buckets.cache_read != 0
+                || buckets.cache_write != 0
+                || buckets.output != 0)
+    });
+
+    let mut groups: BTreeMap<String, TrendGroupAcc> = BTreeMap::new();
+    for attributed_row in attributed {
+        let Some(&position) = bucket_index.get(&attributed_row.row.bucket_key) else {
+            // 装载器已按窗口键过滤；此处早退是纵深防御（不把窗口外行算进任何桶）。
+            continue;
+        };
+        let slot = distribution_slot(group_by, &attributed_row, resolver, None);
+        let source = attributed_row.identity.source_id.db_id().to_string();
+        let token_usage = hero_of(
+            attributed_row.row.request_total,
+            attributed_row.row.buckets.output,
+        );
+        let group = groups.entry(slot.key).or_insert_with(|| TrendGroupAcc {
+            label: slot.label,
+            source_ids: BTreeSet::new(),
+            profile: slot.profile,
+            kind: slot.kind,
+            channel_key: slot.channel_key,
+            channel_kind: slot.channel_kind,
+            display_provider: slot.display_provider,
+            observed_providers: BTreeSet::new(),
+            has_empty_provider: false,
+            model_id: slot.model_id,
+            attributions: Vec::new(),
+            total_tokens: 0,
+            values: vec![0; buckets.len()],
+        });
+        match attributed_row.identity.observed_provider.as_deref() {
+            Some(observed) if !observed.is_empty() => {
+                group.observed_providers.insert(observed.to_string());
+            }
+            _ => group.has_empty_provider = true,
+        }
+        group.source_ids.insert(source);
+        group.attributions.push(attributed_row.attribution.clone());
+        group.values[position] += token_usage;
+        group.total_tokens += token_usage;
+    }
+
+    for group in groups.values() {
+        for (position, value) in group.values.iter().enumerate() {
+            buckets[position].total_tokens += value;
+        }
+    }
+
+    let mut series: Vec<GroupedTrendSeries> = groups
+        .into_iter()
+        .map(|(key, group)| {
+            let (billing_profile_id, attribution_kind) = if matches!(
+                group_by,
+                DistributionGroup::Tool | DistributionGroup::Project
+            ) {
+                fold_attributions(&group.attributions)
+            } else {
+                (group.profile, group.kind)
+            };
+            let source_ids = group
+                .source_ids
+                .iter()
+                .filter_map(|source| parse_source_id(source))
+                .collect();
+            let observed_providers: Vec<String> =
+                group.observed_providers.iter().cloned().collect();
+            let observed_provider = if matches!(
+                group_by,
+                DistributionGroup::Tool | DistributionGroup::Project
+            ) {
+                None
+            } else if !group.has_empty_provider && observed_providers.len() == 1 {
+                observed_providers.first().cloned()
+            } else {
+                None
+            };
+            GroupedTrendSeries {
+                key,
+                label: group.label,
+                source_ids,
+                billing_profile_id,
+                attribution_kind,
+                channel_key: group.channel_key,
+                channel_kind: group.channel_kind,
+                display_provider: group.display_provider,
+                observed_provider,
+                observed_providers,
+                has_empty_provider: group.has_empty_provider,
+                model_id: group.model_id,
+                total_tokens: group.total_tokens,
+                values: group.values,
+            }
+        })
+        .collect();
+    series.sort_by_key(|row| (std::cmp::Reverse(row.total_tokens), row.key.clone()));
+
+    let total_tokens: i64 = buckets.iter().map(|bucket| bucket.total_tokens).sum();
+
+    // DST 回拨相邻窗口重叠：当期与上一期共享同一本地小时键（落库已合并成一个桶），
+    // 上期合计无法与该键的账本量拆开 ⇒ 不可比，返回 null。当期数据保持完整。
+    let previous_overlaps_current = prev_keys.iter().any(|key| bucket_index.contains_key(key));
+    if previous_overlaps_current {
+        return UsageGroupedTrend {
+            group_by,
+            granularity: match cur.granularity {
+                RangeGranularity::Hour => UsageGranularity::Hour,
+                RangeGranularity::Day => UsageGranularity::Day,
+            },
+            has_measured_tokens,
+            buckets,
+            series,
+            total_tokens,
+            previous_total_tokens: None,
+        };
+    }
+
+    // 上期空态与单序列趋势一致：无上期窗口、或上期无请求且四桶全零 ⇒ null。
+    let mut prev_requests = 0i64;
+    let mut prev_bucket_total = 0i64;
+    let mut prev_tokens = 0i64;
+    for attributed_row in prev_attributed {
+        prev_requests += attributed_row.row.requests;
+        prev_bucket_total += attributed_row.row.buckets.total();
+        prev_tokens += hero_of(
+            attributed_row.row.request_total,
+            attributed_row.row.buckets.output,
+        );
+    }
+    let previous_total_tokens =
+        (has_prev && !(prev_requests == 0 && prev_bucket_total == 0)).then_some(prev_tokens);
+
+    UsageGroupedTrend {
+        group_by,
+        granularity: match cur.granularity {
+            RangeGranularity::Hour => UsageGranularity::Hour,
+            RangeGranularity::Day => UsageGranularity::Day,
+        },
+        has_measured_tokens,
+        buckets,
+        series,
+        total_tokens,
+        previous_total_tokens,
     }
 }
 
@@ -701,7 +1008,7 @@ pub fn distribution_with_conn(
 
     let mut groups: BTreeMap<String, GroupAcc> = BTreeMap::new();
     for attributed_row in attributed {
-        let slot = distribution_slot(group_by, &attributed_row, &resolver);
+        let slot = distribution_slot(group_by, &attributed_row, &resolver, None);
         let source = attributed_row.identity.source_id.db_id().to_string();
         let group = groups.entry(slot.key).or_insert_with(|| GroupAcc {
             label: slot.label,
@@ -1690,6 +1997,910 @@ mod tests {
             attributed[0].attribution.reason,
             Some(AttributionReason::BucketBoundary),
             "时间溢出必须降级为 bucketBoundary，不得 panic"
+        );
+    }
+
+    /// 最小守恒 RED：日档四维逐桶 `sum(series.values[b]) == buckets[b].totalTokens`，
+    /// 窗口 `sum(buckets.totalTokens) == sum(series.totalTokens)`。
+    #[test]
+    fn grouped_trend_conserves_tokens_per_bucket_and_series() {
+        let conn = mem();
+        add_daily(&conn, "2026-10-17", "codex", "p1", "", "gpt-5", 7);
+        add_daily(&conn, "2026-10-16", "claude", "p2", "openai", "gpt-5", 11);
+        add_daily(&conn, "2026-10-15", "kimi", "", "", "", 13);
+        let query_range = range(UsageRangePreset::Last7d);
+
+        for group_by in [
+            DistributionGroup::Model,
+            DistributionGroup::Tool,
+            DistributionGroup::BillingProfile,
+            DistributionGroup::Project,
+        ] {
+            let grouped = grouped_trend_with_conn(&conn, &query_range, group_by, now_ms()).unwrap();
+            assert_eq!(grouped.group_by, group_by);
+            assert_eq!(grouped.granularity, UsageGranularity::Day);
+            assert_eq!(grouped.buckets.len(), 7, "近 7 日必须有 7 个有序桶");
+            let window_total: i64 = grouped.buckets.iter().map(|b| b.total_tokens).sum();
+            let series_total: i64 = grouped.series.iter().map(|s| s.total_tokens).sum();
+            assert_eq!(window_total, series_total, "{group_by:?} 窗口总量必须守恒");
+            assert_eq!(
+                window_total, 61,
+                "requestTotal + output 口径（每行 10 + output）"
+            );
+            for (index, bucket) in grouped.buckets.iter().enumerate() {
+                let bucket_sum: i64 = grouped.series.iter().map(|s| s.values[index]).sum();
+                assert_eq!(
+                    bucket_sum, bucket.total_tokens,
+                    "{group_by:?} 桶 {} 必须逐桶守恒",
+                    bucket.key
+                );
+                for series in &grouped.series {
+                    assert_eq!(series.values.len(), grouped.buckets.len());
+                }
+            }
+        }
+    }
+
+    /// 四维分组趋势与同窗分布逐组对拍：组 key 与 Token 合计完全一致（守恒的另一面）。
+    #[test]
+    fn grouped_trend_series_match_distribution_totals_per_group() {
+        let conn = mem();
+        add_daily(&conn, "2026-10-17", "codex", "p1", "openai", "gpt-5", 7);
+        add_daily(&conn, "2026-10-16", "claude", "p2", "openai", "gpt-5", 11);
+        add_daily(&conn, "2026-10-15", "codex", "p1", "", "gpt-5", 13);
+        add_daily(&conn, "2026-10-14", "kimi", "", "moonshot", "kimi-k2", 17);
+        add_provider_alias(&conn, "a1", "openai", "OpenAI");
+        put_config(
+            &conn,
+            &config(
+                json!([profile("A", "Profile A", false)]),
+                json!([rule("r1", "codex", Some("openai"), "gpt-5", "A", 0, None)]),
+            ),
+        );
+        let query_range = range(UsageRangePreset::Last7d);
+
+        for group_by in [
+            DistributionGroup::Model,
+            DistributionGroup::Tool,
+            DistributionGroup::BillingProfile,
+            DistributionGroup::Project,
+        ] {
+            let grouped = grouped_trend_with_conn(&conn, &query_range, group_by, now_ms()).unwrap();
+            let distribution =
+                distribution_with_conn(&conn, &query_range, group_by, now_ms()).unwrap();
+            let mut grouped_map: Vec<(String, i64)> = grouped
+                .series
+                .iter()
+                .map(|series| (series.key.clone(), series.total_tokens))
+                .collect();
+            let mut distribution_map: Vec<(String, i64)> = distribution
+                .rows
+                .iter()
+                .map(|row| {
+                    (
+                        row.key.clone(),
+                        hero_of(row.metrics.request_total, row.buckets.output),
+                    )
+                })
+                .collect();
+            grouped_map.sort();
+            distribution_map.sort();
+            assert_eq!(
+                grouped_map, distribution_map,
+                "{group_by:?} 每组 Token 必须与同窗分布对拍"
+            );
+        }
+    }
+
+    /// 小时档：5h 排除未完成小时、今天止于当前小时；dsh 全天补录不塞进任何小时桶。
+    #[test]
+    fn grouped_trend_hour_buckets_exclude_incomplete_hour_and_backfill() {
+        let conn = mem();
+        // 5h：now = 12:00 ⇒ 窗口 07–12 的完整 5 个桶（07/08/09/10/11）；12 点进行中不算。
+        add_detail(
+            &conn,
+            "2026-10-17",
+            "2026-10-17T09",
+            "codex",
+            "",
+            "",
+            "gpt-5",
+            3,
+        );
+        add_detail(
+            &conn,
+            "2026-10-17",
+            "2026-10-17T11",
+            "claude",
+            "",
+            "",
+            "gpt-5",
+            5,
+        );
+        add_detail(
+            &conn,
+            "2026-10-17",
+            "2026-10-17T12",
+            "codex",
+            "",
+            "",
+            "gpt-5",
+            7,
+        );
+        // dsh 全天补录：hour_key = 日键（10 字符），不属于任何小时桶。
+        add_detail(&conn, "2026-10-17", "2026-10-17", "dsh", "", "", "", 11);
+        // 同时插入日聚合行：小时档只读 usage_detail，日表不得进任何小时桶。
+        add_daily(&conn, "2026-10-17", "codex", "", "", "gpt-5", 99);
+
+        let grouped = grouped_trend_with_conn(
+            &conn,
+            &range(UsageRangePreset::Last5h),
+            DistributionGroup::Tool,
+            now_ms(),
+        )
+        .unwrap();
+        assert_eq!(grouped.granularity, UsageGranularity::Hour);
+        assert_eq!(
+            grouped
+                .buckets
+                .iter()
+                .map(|b| b.key.as_str())
+                .collect::<Vec<_>>(),
+            vec![
+                "2026-10-17T07",
+                "2026-10-17T08",
+                "2026-10-17T09",
+                "2026-10-17T10",
+                "2026-10-17T11"
+            ],
+            "必须恰好是最近 5 个完整小时桶，且不含当前 12 点"
+        );
+        assert_eq!(
+            grouped.total_tokens, 28,
+            "只计 09 (13) 与 11 (15)，排除 12 点与补录"
+        );
+        assert!(grouped.buckets.iter().all(|b| b.key != "2026-10-17"));
+        let empty_hours: Vec<&str> = grouped
+            .buckets
+            .iter()
+            .filter(|b| b.total_tokens == 0)
+            .map(|b| b.key.as_str())
+            .collect();
+        assert_eq!(
+            empty_hours,
+            vec!["2026-10-17T07", "2026-10-17T08", "2026-10-17T10"]
+        );
+
+        // 今天档：0 时到当前小时（12 点已过一半也算当前小时），不越过 now。
+        add_detail(
+            &conn,
+            "2026-10-17",
+            "2026-10-17T00",
+            "codex",
+            "",
+            "",
+            "gpt-5",
+            2,
+        );
+        let today = grouped_trend_with_conn(
+            &conn,
+            &range(UsageRangePreset::Today),
+            DistributionGroup::Tool,
+            now_ms(),
+        )
+        .unwrap();
+        assert_eq!(today.buckets.len(), 13, "00–12 共 13 个桶（含当前小时）");
+        assert_eq!(
+            today.buckets.first().map(|b| b.key.as_str()),
+            Some("2026-10-17T00")
+        );
+        assert_eq!(
+            today.buckets.last().map(|b| b.key.as_str()),
+            Some("2026-10-17T12")
+        );
+        assert_eq!(
+            today.total_tokens, 57,
+            "00+09+11+12 四个实测小时 12+13+15+17，不含 dsh 补录"
+        );
+    }
+
+    /// 日档只读 usage_daily：两表同时插行时���细行不得参与日档趋势。
+    #[test]
+    fn grouped_trend_day_reads_only_daily_table() {
+        let conn = mem();
+        add_daily(&conn, "2026-10-17", "codex", "", "", "gpt-5", 7);
+        add_detail(
+            &conn,
+            "2026-10-17",
+            "2026-10-17T10",
+            "codex",
+            "",
+            "",
+            "gpt-5",
+            99,
+        );
+        let grouped = grouped_trend_with_conn(
+            &conn,
+            &range(UsageRangePreset::Last7d),
+            DistributionGroup::Tool,
+            now_ms(),
+        )
+        .unwrap();
+        assert_eq!(grouped.granularity, UsageGranularity::Day);
+        assert_eq!(
+            grouped.total_tokens, 17,
+            "日档只读 usage_daily，明细 99 不参与"
+        );
+    }
+
+    /// 自定义按日（含首尾）与 30 日窗口；上期无数据时 previousTotalTokens 为 null。
+    #[test]
+    fn grouped_trend_custom_and_last30d_day_windows() {
+        let conn = mem();
+        add_daily(&conn, "2026-10-17", "codex", "", "", "gpt-5", 7);
+        add_daily(&conn, "2026-10-15", "codex", "", "", "gpt-5", 11);
+
+        let custom = UsageRange {
+            preset: UsageRangePreset::Custom,
+            from: Some("2026-10-15".to_string()),
+            to: Some("2026-10-17".to_string()),
+        };
+        let grouped =
+            grouped_trend_with_conn(&conn, &custom, DistributionGroup::Tool, now_ms()).unwrap();
+        assert_eq!(grouped.buckets.len(), 3, "自定义含首尾 3 天");
+        assert_eq!(
+            grouped
+                .buckets
+                .iter()
+                .map(|b| b.key.as_str())
+                .collect::<Vec<_>>(),
+            vec!["2026-10-15", "2026-10-16", "2026-10-17"]
+        );
+        assert_eq!(grouped.total_tokens, 38, "7 + 11 且 10-16 为空桶");
+        assert_eq!(grouped.previous_total_tokens, None, "上期无数据必须为 null");
+
+        let last30 = grouped_trend_with_conn(
+            &conn,
+            &range(UsageRangePreset::Last30d),
+            DistributionGroup::Tool,
+            now_ms(),
+        )
+        .unwrap();
+        assert_eq!(last30.buckets.len(), 30);
+        assert_eq!(last30.total_tokens, 38);
+    }
+
+    /// 上期有数据时窗口合计给出，且与当期同一口径；无上期时 null。
+    #[test]
+    fn grouped_trend_previous_window_total_follows_same_rules() {
+        let conn = mem();
+        add_daily(&conn, "2026-10-17", "codex", "", "", "gpt-5", 7);
+        add_daily(&conn, "2026-10-10", "codex", "", "", "gpt-5", 3);
+        add_daily(&conn, "2026-10-10", "claude", "", "", "gpt-5", 5);
+
+        let grouped = grouped_trend_with_conn(
+            &conn,
+            &range(UsageRangePreset::Last7d),
+            DistributionGroup::Tool,
+            now_ms(),
+        )
+        .unwrap();
+        assert_eq!(grouped.total_tokens, 17);
+        assert_eq!(
+            grouped.previous_total_tokens,
+            Some(28),
+            "上期 10-10 两行 (10+3) + (10+5)"
+        );
+
+        // 上期窗口存在但当天无数据 ⇒ null（不是 0）。
+        let empty_prev = mem();
+        add_daily(&empty_prev, "2026-10-17", "codex", "", "", "gpt-5", 7);
+        let grouped = grouped_trend_with_conn(
+            &empty_prev,
+            &range(UsageRangePreset::Last7d),
+            DistributionGroup::Tool,
+            now_ms(),
+        )
+        .unwrap();
+        assert_eq!(grouped.previous_total_tokens, None);
+    }
+
+    /// 别名的组 key 跟随解析后的渠道；别名变更后 key 变化但标签不参与 key。
+    #[test]
+    fn grouped_trend_alias_changes_group_key_but_not_label_semantics() {
+        let conn = mem();
+        add_daily(&conn, "2026-10-17", "codex", "", "openai", "gpt-5", 7);
+        add_daily(
+            &conn,
+            "2026-10-17",
+            "claude",
+            "",
+            "azure-openai",
+            "gpt-5",
+            11,
+        );
+
+        // 无别名：两个原始 provider 各自成组。
+        let before = grouped_trend_with_conn(
+            &conn,
+            &range(UsageRangePreset::Last7d),
+            DistributionGroup::BillingProfile,
+            now_ms(),
+        )
+        .unwrap();
+        assert_eq!(before.series.len(), 2);
+        assert_eq!(
+            before.series[0].label, "azure-openai",
+            "无别名时 label = 原始 provider（非空、排序稳定）"
+        );
+
+        // 别名把两个原始串映射到同一显示名 ⇒ 合并一组，key = provider:OpenAI。
+        add_provider_alias(&conn, "a1", "openai", "OpenAI");
+        add_provider_alias(&conn, "a2", "azure-openai", "OpenAI");
+        let after = grouped_trend_with_conn(
+            &conn,
+            &range(UsageRangePreset::Last7d),
+            DistributionGroup::BillingProfile,
+            now_ms(),
+        )
+        .unwrap();
+        assert_eq!(after.series.len(), 1);
+        assert_eq!(
+            after.series[0].key,
+            join_key(&["channel", "provider:OpenAI"])
+        );
+        assert_eq!(after.series[0].label, "OpenAI");
+        assert_eq!(
+            after.series[0].channel_key.as_deref(),
+            Some("provider:OpenAI")
+        );
+        assert_eq!(after.series[0].total_tokens, 38);
+        assert_eq!(
+            after.series[0].observed_providers,
+            vec!["azure-openai".to_string(), "openai".to_string()]
+        );
+        assert!(
+            after.series[0].observed_provider.is_none(),
+            "两个原始串合并后不伪造单值"
+        );
+    }
+
+    /// 绑定优先于别名：显式 billing profile 把该身份从 provider 渠道拆出。
+    #[test]
+    fn grouped_trend_explicit_binding_splits_from_provider_alias() {
+        let conn = mem();
+        add_daily(&conn, "2026-10-17", "codex", "", "openai", "gpt-5", 7);
+        add_daily(&conn, "2026-10-17", "claude", "", "openai", "gpt-5", 11);
+        add_provider_alias(&conn, "a1", "openai", "OpenAI");
+        put_config(
+            &conn,
+            &config(
+                json!([profile("A", "Profile A", false)]),
+                json!([rule("r1", "codex", Some("openai"), "gpt-5", "A", 0, None)]),
+            ),
+        );
+        let grouped = grouped_trend_with_conn(
+            &conn,
+            &range(UsageRangePreset::Last7d),
+            DistributionGroup::BillingProfile,
+            now_ms(),
+        )
+        .unwrap();
+        assert_eq!(grouped.series.len(), 2);
+        let bound = grouped
+            .series
+            .iter()
+            .find(|s| s.channel_kind == Some(ChannelKind::BillingProfile))
+            .unwrap();
+        assert_eq!(bound.key, join_key(&["channel", "bp:A"]));
+        assert_eq!(bound.billing_profile_id.as_deref(), Some("A"));
+        assert_eq!(bound.total_tokens, 17);
+        let aliased = grouped
+            .series
+            .iter()
+            .find(|s| s.channel_kind == Some(ChannelKind::Alias))
+            .unwrap();
+        assert_eq!(aliased.key, join_key(&["channel", "provider:OpenAI"]));
+        assert_eq!(aliased.total_tokens, 21);
+    }
+
+    /// 模型维：同模型跨渠道分行、同显示渠道跨工具合并；空模型保留按工具拆行。
+    #[test]
+    fn grouped_trend_model_dimension_keeps_channel_and_tool_context() {
+        let conn = mem();
+        add_daily(&conn, "2026-10-17", "codex", "", "openai", "gpt-5", 7);
+        add_daily(&conn, "2026-10-17", "claude", "", "openai", "gpt-5", 11);
+        add_daily(&conn, "2026-10-17", "kimi", "", "", "gpt-5", 13);
+        add_daily(&conn, "2026-10-17", "zcode", "", "", "gpt-5", 17);
+        add_daily(&conn, "2026-10-17", "codex", "", "", "", 19);
+
+        let grouped = grouped_trend_with_conn(
+            &conn,
+            &range(UsageRangePreset::Last7d),
+            DistributionGroup::Model,
+            now_ms(),
+        )
+        .unwrap();
+        // openai 渠道合并跨工具一行；未指定按工具拆成 kimi/zcode/codex 三行（含空模型）。
+        assert_eq!(grouped.series.len(), 4, "{:?}", grouped.series);
+        let openai = grouped
+            .series
+            .iter()
+            .find(|s| s.channel_key.as_deref() == Some("provider:openai"))
+            .unwrap();
+        assert_eq!(openai.total_tokens, 38, "同模型同渠道跨工具合并");
+        assert_eq!(
+            openai.source_ids,
+            vec![UsageSourceId::Claude, UsageSourceId::Codex]
+        );
+        let codex_unassigned = grouped
+            .series
+            .iter()
+            .find(|s| {
+                s.channel_key.as_deref() == Some("unassigned") && s.model_id.as_deref() == Some("")
+            })
+            .unwrap();
+        assert_eq!(codex_unassigned.label, "");
+        assert_eq!(codex_unassigned.model_id.as_deref(), Some(""));
+        assert_eq!(codex_unassigned.total_tokens, 29);
+    }
+
+    /// 未指定（merged unassigned）与可能混合（ambiguous）沿用渠道类型，且不混入其他标签。
+    #[test]
+    fn grouped_trend_unassigned_and_ambiguous_follow_channel_semantics() {
+        let conn = mem();
+        let start = local_ms(2026, 10, 17, 0, 0);
+        let mid = local_ms(2026, 10, 17, 12, 0);
+        let next = local_ms(2026, 10, 18, 0, 0);
+        add_daily(&conn, "2026-10-17", "codex", "", "", "gpt-5", 7);
+        add_daily(&conn, "2026-10-17", "claude", "", "", "gpt-5", 11);
+        add_daily(&conn, "2026-10-17", "zcode", "", "mixed", "m", 13);
+        put_config(
+            &conn,
+            &config(
+                json!([
+                    profile("A", "Profile A", false),
+                    profile("B", "Profile B", false)
+                ]),
+                json!([
+                    rule("r1", "zcode", Some("mixed"), "m", "A", start, Some(mid)),
+                    rule("r2", "zcode", Some("mixed"), "m", "B", mid, Some(next))
+                ]),
+            ),
+        );
+
+        let channels = grouped_trend_with_conn(
+            &conn,
+            &range(UsageRangePreset::Last7d),
+            DistributionGroup::BillingProfile,
+            now_ms(),
+        )
+        .unwrap();
+        let unassigned = channels
+            .series
+            .iter()
+            .find(|s| s.channel_kind == Some(ChannelKind::Unassigned))
+            .unwrap();
+        assert_eq!(unassigned.key, join_key(&["channel", "unassigned"]));
+        assert_eq!(unassigned.label, "usage.label.unassignedChannel");
+        assert_eq!(unassigned.total_tokens, 38, "两个空 provider 工具合并一行");
+        let ambiguous = channels
+            .series
+            .iter()
+            .find(|s| s.channel_kind == Some(ChannelKind::Ambiguous))
+            .unwrap();
+        assert_eq!(ambiguous.key, join_key(&["channel", "ambiguous"]));
+        assert_eq!(ambiguous.label, "usage.label.ambiguousChannel");
+        assert_eq!(ambiguous.attribution_kind, AttributionKind::Ambiguous);
+        assert_eq!(ambiguous.total_tokens, 23);
+
+        // 模型维：可能混合保留原始 provider 上下文，未指定按工具拆行。
+        let models = grouped_trend_with_conn(
+            &conn,
+            &range(UsageRangePreset::Last7d),
+            DistributionGroup::Model,
+            now_ms(),
+        )
+        .unwrap();
+        assert!(models.series.iter().any(|s| {
+            s.channel_kind == Some(ChannelKind::Ambiguous)
+                && s.key == join_key(&["model", "ambiguous", "zcode", "smixed", "m"])
+        }));
+        assert_eq!(
+            models
+                .series
+                .iter()
+                .filter(|s| s.channel_kind == Some(ChannelKind::Unassigned))
+                .count(),
+            2,
+            "未指定模型按工具拆行"
+        );
+    }
+
+    /// 项目维：记录级 project_key 分组、标签只展示；空项目键保留空标签不回填。
+    #[test]
+    fn grouped_trend_project_dimension_uses_record_key_and_keeps_empty() {
+        let conn = mem();
+        add_daily(&conn, "2026-10-17", "codex", "p1", "", "gpt-5", 7);
+        add_daily(&conn, "2026-10-17", "claude", "p1", "", "gpt-5", 11);
+        add_daily(&conn, "2026-10-17", "codex", "", "", "gpt-5", 13);
+        let projects = grouped_trend_with_conn(
+            &conn,
+            &range(UsageRangePreset::Last7d),
+            DistributionGroup::Project,
+            now_ms(),
+        )
+        .unwrap();
+        assert_eq!(projects.series.len(), 2);
+        let p1 = projects
+            .series
+            .iter()
+            .find(|s| s.key == join_key(&["project", "p1"]))
+            .unwrap();
+        assert_eq!(p1.label, "p1", "无会话标签字典时回退 key");
+        assert_eq!(p1.total_tokens, 38);
+        let empty = projects
+            .series
+            .iter()
+            .find(|s| s.key == join_key(&["project", ""]))
+            .unwrap();
+        assert_eq!(empty.label, "", "空项目键不回填、不猜归属");
+        assert_eq!(empty.total_tokens, 23);
+    }
+
+    /// 净零与未测量必须可区分：`hasMeasuredTokens` 在聚合**之前**按原始 LedgerRow 的
+    /// `request_total` 与实际四桶各自非零判定；不看 `requests`（空回合也会 +1），
+    /// 不做四桶求和或 hero（同桶分量会抵消）。跨行 +5/-5 与同一行字段净零都为 true，
+    /// 只有 requests 的空回合和空窗为 false。
+    #[test]
+    fn grouped_trend_has_measured_tokens_distinguishes_net_zero_from_unmeasured() {
+        let insert = |conn: &Connection,
+                      session: &str,
+                      fresh: i64,
+                      read: i64,
+                      write: i64,
+                      output: i64,
+                      request_total: i64| {
+            conn.execute(
+                "INSERT INTO usage_detail
+                 (source_id, session_id, project_key, hour_key, day_key, model, provider,
+                  provider_kind, input_fresh, cache_read, cache_write, output,
+                  request_total, requests, user_est, first_seen_at, updated_at)
+                 VALUES ('codex', ?1, 'p1', '2026-10-17T10', '2026-10-17', 'm', 'openai',
+                         'measured', ?2, ?3, ?4, ?5, ?6, 1, NULL, 0, 0)",
+                params![session, fresh, read, write, output, request_total],
+            )
+            .unwrap();
+        };
+
+        // A) 空窗。
+        let conn = mem();
+        let empty = grouped_trend_with_conn(
+            &conn,
+            &range(UsageRangePreset::Today),
+            DistributionGroup::Model,
+            now_ms(),
+        )
+        .unwrap();
+        assert!(!empty.has_measured_tokens, "空窗未测量 ⇒ false");
+        assert_eq!(empty.total_tokens, 0);
+
+        // B) 真实空回合：只有 requests=1，四桶与 request_total 全 0 ⇒ false。
+        insert(&conn, "empty-round", 0, 0, 0, 0, 0);
+        let empty_round = grouped_trend_with_conn(
+            &conn,
+            &range(UsageRangePreset::Today),
+            DistributionGroup::Model,
+            now_ms(),
+        )
+        .unwrap();
+        assert!(
+            !empty_round.has_measured_tokens,
+            "仅 1 个请求但零计量 ⇒ false"
+        );
+
+        // C) 跨行 +5/-5 相抵：每行 output 非零 ⇒ true，净额仍 0。
+        insert(&conn, "plus", 0, 0, 0, 5, 0);
+        insert(&conn, "minus", 0, 0, 0, -5, 0);
+        let net_zero = grouped_trend_with_conn(
+            &conn,
+            &range(UsageRangePreset::Today),
+            DistributionGroup::Model,
+            now_ms(),
+        )
+        .unwrap();
+        assert!(net_zero.has_measured_tokens, "跨行 +5/-5 计量 ⇒ true");
+        assert_eq!(net_zero.total_tokens, 0, "净额仍为 0，不改动原 Token 口径");
+        let wire = serde_json::to_value(&net_zero).unwrap();
+        assert_eq!(
+            wire["hasMeasuredTokens"],
+            serde_json::json!(true),
+            "wire 必须 camelCase"
+        );
+
+        // D) 同一行字段净为 0：request_total=5 与 output=-5 各自非零，hero=0 ⇒ true。
+        let conn2 = mem();
+        insert(&conn2, "field-zero", 0, 0, 0, -5, 5);
+        let field_zero = grouped_trend_with_conn(
+            &conn2,
+            &range(UsageRangePreset::Today),
+            DistributionGroup::Model,
+            now_ms(),
+        )
+        .unwrap();
+        assert!(
+            field_zero.has_measured_tokens,
+            "同一行分量相抵仍须按字段非零判为已测量"
+        );
+        assert_eq!(field_zero.total_tokens, 0, "hero=0 的净额不变");
+    }
+
+    /// 空账本：不造系列、不造数据，但保留范围内空桶（总量 0）。
+    #[test]
+    fn grouped_trend_empty_ledger_returns_empty_buckets_without_series() {
+        let conn = mem();
+        let grouped = grouped_trend_with_conn(
+            &conn,
+            &range(UsageRangePreset::Last7d),
+            DistributionGroup::Model,
+            now_ms(),
+        )
+        .unwrap();
+        assert_eq!(grouped.buckets.len(), 7);
+        assert!(grouped.buckets.iter().all(|b| b.total_tokens == 0));
+        assert!(grouped.series.is_empty());
+        assert_eq!(grouped.total_tokens, 0);
+        assert_eq!(
+            grouped.previous_total_tokens, None,
+            "上期窗口无数据时沿用单序列趋势的 null 语义"
+        );
+    }
+
+    /// 禁用的总开关：返回空态（无桶、无系列、不造数据）。
+    #[test]
+    fn grouped_trend_disabled_switch_returns_empty_shape() {
+        let conn = attributed_fixture();
+        let settings = crate::services::usage::model::UsageSettings {
+            enabled: false,
+            ..Default::default()
+        };
+        let raw = serde_json::to_string(&settings).unwrap();
+        conn.execute(
+            "INSERT OR REPLACE INTO settings (key, value) VALUES ('usage.settings', ?1)",
+            params![raw],
+        )
+        .unwrap();
+        let grouped = grouped_trend_with_conn(
+            &conn,
+            &range(UsageRangePreset::Last7d),
+            DistributionGroup::Tool,
+            now_ms(),
+        )
+        .unwrap();
+        assert!(grouped.buckets.is_empty());
+        assert!(grouped.series.is_empty());
+        assert_eq!(grouped.total_tokens, 0);
+        assert_eq!(grouped.previous_total_tokens, None);
+        assert_eq!(grouped.group_by, DistributionGroup::Tool);
+        assert_eq!(grouped.granularity, UsageGranularity::Day);
+    }
+
+    /// 不可识别 source_id 沿用 attribute_rows 的跳过语义（不 panic、不进任何组）。
+    #[test]
+    fn grouped_trend_skips_unknown_source_ids() {
+        let conn = mem();
+        add_daily(&conn, "2026-10-17", "not-a-tool", "", "", "gpt-5", 7);
+        add_daily(&conn, "2026-10-17", "codex", "", "", "gpt-5", 11);
+        let grouped = grouped_trend_with_conn(
+            &conn,
+            &range(UsageRangePreset::Last7d),
+            DistributionGroup::Tool,
+            now_ms(),
+        )
+        .unwrap();
+        assert_eq!(grouped.series.len(), 1);
+        assert_eq!(grouped.total_tokens, 21, "只计可识别工具");
+    }
+
+    /// DST 重复本地小时键对应同一账本桶：只算一次并保持首次顺序。
+    #[test]
+    fn grouped_trend_duplicate_local_hour_keys_count_once() {
+        let conn = mem();
+        add_detail(
+            &conn,
+            "2026-10-17",
+            "2026-10-17T09",
+            "codex",
+            "",
+            "",
+            "gpt-5",
+            7,
+        );
+        let cur = crate::services::usage::range::TimeBuckets {
+            granularity: RangeGranularity::Hour,
+            keys: vec![
+                "2026-10-17T09".to_string(),
+                "2026-10-17T09".to_string(), // 模拟 DST 回拨导致的重复本地小时键
+                "2026-10-17T10".to_string(),
+            ],
+            from_ms: 0,
+            to_ms: 0,
+        };
+        let config = BillingConfig {
+            revision: 0,
+            profiles: Vec::new(),
+            rules: Vec::new(),
+            pricing_rules: Vec::new(),
+        };
+        let aliases = crate::services::usage::v2::model::ProviderAliasConfig {
+            aliases: Vec::new(),
+        };
+        let resolver = ChannelResolver::new(&config, &aliases);
+        let attributed = attribute_rows(
+            load_rows_for_keys(&conn, RangeGranularity::Hour, &cur.keys),
+            RangeGranularity::Hour,
+            &config,
+        )
+        .unwrap();
+        let grouped = grouped_trend_of(
+            &cur,
+            attributed,
+            &[],
+            false,
+            &[],
+            DistributionGroup::Tool,
+            &resolver,
+        );
+        assert_eq!(
+            grouped
+                .buckets
+                .iter()
+                .map(|b| b.key.as_str())
+                .collect::<Vec<_>>(),
+            vec!["2026-10-17T09", "2026-10-17T10"],
+            "重复小时键只保留首次出现"
+        );
+        assert_eq!(grouped.buckets[0].total_tokens, 17, "同一账本桶只算一次");
+        assert_eq!(grouped.total_tokens, 17);
+    }
+
+    /// 桶边界归因不可靠时沿用 bucketBoundary，不影响组 Token 守恒。
+    #[test]
+    fn grouped_trend_bucket_boundary_keeps_rows_attributed_as_unknown() {
+        let conn = mem();
+        let mid = local_ms(2026, 10, 17, 12, 0);
+        let next = local_ms(2026, 10, 18, 0, 0);
+        add_daily(&conn, "2026-10-17", "codex", "", "", "gpt-half", 7);
+        put_config(
+            &conn,
+            &config(
+                json!([profile("A", "Profile A", false)]),
+                json!([rule("r1", "codex", None, "gpt-half", "A", mid, Some(next))]),
+            ),
+        );
+        let grouped = grouped_trend_with_conn(
+            &conn,
+            &range(UsageRangePreset::Last7d),
+            DistributionGroup::BillingProfile,
+            now_ms(),
+        )
+        .unwrap();
+        assert_eq!(grouped.series.len(), 1);
+        assert_eq!(grouped.series[0].attribution_kind, AttributionKind::Unknown);
+        assert_eq!(grouped.total_tokens, 17, "归因不可靠不丢 Token");
+    }
+
+    /// DST 回拨纯边界：相邻窗口共享同一本地小时键（01 EDT vs 01 EST 落库同键）时，
+    /// 上期不可比 ⇒ `previousTotalTokens = null`，当期完整保留；不改 range / 旧比较。
+    #[test]
+    fn grouped_trend_dst_overlapping_previous_window_is_not_comparable() {
+        let conn = mem();
+        add_detail(
+            &conn,
+            "2026-11-01",
+            "2026-11-01T01",
+            "codex",
+            "",
+            "",
+            "gpt-5",
+            7,
+        );
+        let cur = crate::services::usage::range::TimeBuckets {
+            granularity: RangeGranularity::Hour,
+            keys: vec![
+                "2026-11-01T01".to_string(),
+                "2026-11-01T02".to_string(),
+                "2026-11-01T03".to_string(),
+                "2026-11-01T04".to_string(),
+                "2026-11-01T05".to_string(),
+            ],
+            from_ms: 0,
+            to_ms: 0,
+        };
+        let prev_keys = vec![
+            "2026-10-31T20".to_string(),
+            "2026-10-31T21".to_string(),
+            "2026-10-31T22".to_string(),
+            "2026-10-31T23".to_string(),
+            "2026-11-01T01".to_string(), // 01 EDT：与当期开头 01 EST 同一本地小时键
+        ];
+        let config = BillingConfig {
+            revision: 0,
+            profiles: Vec::new(),
+            rules: Vec::new(),
+            pricing_rules: Vec::new(),
+        };
+        let aliases = crate::services::usage::v2::model::ProviderAliasConfig {
+            aliases: Vec::new(),
+        };
+        let resolver = ChannelResolver::new(&config, &aliases);
+        let attributed = attribute_rows(
+            load_rows_for_keys(&conn, RangeGranularity::Hour, &cur.keys),
+            RangeGranularity::Hour,
+            &config,
+        )
+        .unwrap();
+        let prev_attributed = attribute_rows(
+            load_rows_for_keys(&conn, RangeGranularity::Hour, &prev_keys),
+            RangeGranularity::Hour,
+            &config,
+        )
+        .unwrap();
+        let grouped = grouped_trend_of(
+            &cur,
+            attributed,
+            &prev_attributed,
+            true,
+            &prev_keys,
+            DistributionGroup::Tool,
+            &resolver,
+        );
+        assert_eq!(grouped.total_tokens, 17, "当期必须完整保留");
+        assert_eq!(grouped.buckets.len(), 5);
+        assert_eq!(
+            grouped.previous_total_tokens, None,
+            "共享同一本地小时键时上期不可比，不得给出可能重复计账的合计"
+        );
+
+        // 无重叠的普通相邻窗口仍给出上期合计（对照，防止一刀切关闭比较）。
+        add_detail(
+            &conn,
+            "2026-10-31",
+            "2026-10-31T23",
+            "codex",
+            "",
+            "",
+            "gpt-5",
+            3,
+        );
+        let prev_only = vec![
+            "2026-10-31T20".to_string(),
+            "2026-10-31T21".to_string(),
+            "2026-10-31T23".to_string(),
+        ];
+        let grouped_normal = grouped_trend_of(
+            &cur,
+            attribute_rows(
+                load_rows_for_keys(&conn, RangeGranularity::Hour, &cur.keys),
+                RangeGranularity::Hour,
+                &config,
+            )
+            .unwrap(),
+            &attribute_rows(
+                load_rows_for_keys(&conn, RangeGranularity::Hour, &prev_only),
+                RangeGranularity::Hour,
+                &config,
+            )
+            .unwrap(),
+            true,
+            &prev_only,
+            DistributionGroup::Tool,
+            &resolver,
+        );
+        assert_eq!(
+            grouped_normal.previous_total_tokens,
+            Some(13),
+            "无重叠时上期合计必须可给出（同口径 requestTotal + output）"
         );
     }
 

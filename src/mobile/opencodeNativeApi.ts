@@ -27,6 +27,7 @@ export const NATIVE_ATTACHMENT_MAX_BYTES = 5 * 1024 * 1024;
 /** 逐操作能力表的键（`NativeOperationId` 的 snake_case wire 词）。 */
 export type NativeOperationId =
   | "read_messages"
+  | "read_agents"
   | "send"
   | "read_inbox"
   | "retract"
@@ -94,6 +95,8 @@ export type PendingView =
       id: string;
       title: string;
       decisions: string[];
+      /** 「永久允许」实际会写入的规则模式摘要（后端给；缺省 = 未声明，不猜）。 */
+      savePatterns?: string[];
       context_token: string;
     };
 
@@ -118,6 +121,43 @@ export interface NativeFileView {
   mime?: string;
   size?: number;
   previewPath?: string;
+}
+
+/** 单个 Windows 操作的只读事实：契约是否声明、该构建组合是否已登记、视图是否放行。
+ *
+ *  `allowed` 只表示「按契约与准入登记，本视图可以展示该操作」，**不是**实际业务写
+ *  授权：真正写入仍由服务端的桥确认、claim 与同连接终验决定。 */
+export interface WindowsAdmissionOperation {
+  operation: string;
+  contractSupported: boolean;
+  admissionRecorded: boolean;
+  allowed: boolean;
+}
+
+/** `/view` 的 Windows 只读取证摘要（脱敏）。
+ *
+ *  **不是写授权**：只描述启动形态、服务拓扑、TUI/服务构建完整 SHA-256、规范化契约
+ *  摘要、逐操作支持与桥/归属预检状态。后端不返回地址、路径、PID、口令或令牌；
+ *  空准入登记表下仍会返回该摘要，但所有写能力如实不可用。 */
+export interface WindowsAdmissionEvidence {
+  /** 摘要结构版本；不表示能力承诺。 */
+  version?: number;
+  /** `managed` / `explicit`；argv 不可证 = null。 */
+  launchForm?: string | null;
+  /** `registered` / `independent`。 */
+  serviceTopology?: string;
+  tuiSha256?: string | null;
+  serviceSha256?: string | null;
+  contractSha256?: string | null;
+  operations?: WindowsAdmissionOperation[];
+  /** `confirmed` / `absent` / `failed`。 */
+  bridge?: string;
+  /** 桥预检失败原因码（只读展示；仅 `bridge = failed` 时有意义）。 */
+  bridgeReason?: string | null;
+  /** `verified` / `unverified`（只描述连接与代际互证，不表示写准入成立）。 */
+  ownership?: string;
+  /** 只是本代队列消费者状态，不能授权。 */
+  generationReady?: boolean;
 }
 
 /** `GET /opencode/view` 的权威只读投影（`NativeRouteView` = 本视图 flatten + 路由字段）。
@@ -155,8 +195,25 @@ export interface PublicNativeView {
    *  不与其它部分原因混同；缺省 = 原因不可归因（保持未知），不得推断跳过数量/内容。 */
   partialReason?: string | null;
   capabilities: NativeCapabilities;
+  /** 只读入口的适用性；缺省表示未知，不推断写入权限。 */
+  readCapabilities?: {
+    readAgents?: boolean;
+    readActionList?: boolean;
+    readOutbox?: boolean;
+    verifyAction?: boolean;
+    confirmUnknown?: boolean;
+    reselect?: boolean;
+    reconnectCommand?: boolean;
+  };
   messages: SessionMessage[];
   pending: PendingView[];
+  /** `"OC_DIRECTORY_MISMATCH"` 等 = **本次待处理列表读取失败**，正文与工具结果仍可信。
+   *
+   *  必须把待处理区域显示为「暂不可用 / 待重试」：既不能显示成「没有待处理」，
+   *  也不能视为已处理或已取消。缺省 = 列表读取正常。 */
+  pendingUnavailable?: string | null;
+  formsUnavailable?: string | null;
+  permissionsUnavailable?: string | null;
   inbox: InboxView[];
   runtimeState: string;
   /** Session.Info.permissions 原始规则；不是合并后的最终有效权限。 */
@@ -171,6 +228,9 @@ export interface PublicNativeView {
   questionAnswers?: Record<string, { title: string; answer: string }[]>;
   route?: "opencode_native" | "legacy";
   routeReasonCode?: string | null;
+  /** Windows 只读取证摘要（脱敏；非 Windows 或取证失败时缺省）。
+   *  只读展示，**不是**写授权；见 {@link WindowsAdmissionEvidence}。 */
+  windowsAdmissionEvidence?: WindowsAdmissionEvidence | null;
 }
 
 /** 原生权限规则（只读展示；不推断继承/合并）。 */
@@ -300,10 +360,12 @@ export async function fetchNativeFormResult(
   sessionId: string,
   formId: string,
   signal?: AbortSignal,
-  expectedBinding?: string | null
+  expectedBinding?: string | null,
+  windowIdentity?: string
 ): Promise<NativeFormResult> {
   if (signal?.aborted) throw new DOMException("aborted", "AbortError");
   const q = new URLSearchParams({ session_id: sessionId });
+  if (windowIdentity) q.set("windowIdentity", windowIdentity);
   let r: Response;
   try {
     r = await fetch(
@@ -391,10 +453,12 @@ export function viewErrorRouteVersion(e: ApiError | null): number | null {
 export async function fetchOpenCodeView(
   sessionId: string,
   signal?: AbortSignal,
-  expectedBinding?: string | null
+  expectedBinding?: string | null,
+  windowIdentity?: string
 ): Promise<PublicNativeView> {
   if (signal?.aborted) throw new DOMException("aborted", "AbortError");
   const q = new URLSearchParams({ session_id: sessionId });
+  if (windowIdentity) q.set("windowIdentity", windowIdentity);
   let r: Response;
   try {
     r = await fetch(`/m/api/v1/opencode/view?${q}`, boundReadInit(signal, expectedBinding));
@@ -437,10 +501,12 @@ export interface NativeAgentView {
 export async function fetchOpenCodeAgents(
   sessionId: string,
   signal?: AbortSignal,
-  expectedBinding?: string | null
+  expectedBinding?: string | null,
+  windowIdentity?: string
 ): Promise<NativeAgentView> {
   if (signal?.aborted) throw new DOMException("aborted", "AbortError");
   const q = new URLSearchParams({ session_id: sessionId });
+  if (windowIdentity) q.set("windowIdentity", windowIdentity);
   let r: Response;
   try {
     r = await fetch(`/m/api/v1/opencode/agents?${q}`, boundReadInit(signal, expectedBinding));
@@ -477,22 +543,30 @@ function postTimeoutError(scope: string): ApiError {
  *
  *  `signal`（可选，2026-11-22 输入区就地停止键）：调用方主动中止本次投递。中止按
  *  AbortError **原样**抛出（不折成客户端超时/零写出）——请求可能已到达服务端，调用方
- *  必须按「结果未确认」处理（保留恢复锚、不自动重发）。 */
+ *  必须按「结果未确认」处理（保留恢复锚、不自动重发）。
+ *
+ *  `windowIdentity`（可选，P3-3）：同 SID 双窗的显式窗提示，与读取端同词汇作为查询参数
+ *  透传。动作的真正归属仍由请求体里的逐窗 `bindingToken` 定位（同 SID 两窗各自令牌）；
+ *  后端不声明该查询参数时忽略之，旧调用（不传）请求形态逐字不变。 */
 export async function submitOpenCodeAction(
   command: NativeCommand,
   timeoutMs: number = command.operation.kind === "send" ||
   (command.operation.kind === "set_outbox_paused" && !command.operation.paused)
     ? OPENCODE_STOP_SERVER_BUDGET_MS + 5_000
     : OPENCODE_ACTION_POST_TIMEOUT_MS,
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  windowIdentity?: string
 ): Promise<ActionView> {
   if (signal?.aborted) throw new DOMException("aborted", "AbortError");
   const controller = new AbortController();
   const onExternalAbort = () => controller.abort();
   signal?.addEventListener("abort", onExternalAbort);
   const timer = setTimeout(() => controller.abort(), timeoutMs);
+  const actionUrl = windowIdentity
+    ? `/m/api/v1/opencode/actions?${new URLSearchParams({ windowIdentity })}`
+    : "/m/api/v1/opencode/actions";
   try {
-    const r = await fetch("/m/api/v1/opencode/actions", {
+    const r = await fetch(actionUrl, {
       method: "POST",
       headers: { "content-type": "application/json" },
       body: JSON.stringify(command),
@@ -539,6 +613,9 @@ export type OpenCodeCandidatePreview = {
     pid: number;
     startedAtMs: number;
     bindingToken: string;
+    /** B1：候选所属的新窗口身份（后端按当前唯一活窗签发）。旧窗关闭后的逐窗
+     *  重选据此通知上层替换 selected；旧契约缺席时为 undefined。 */
+    windowIdentity?: string;
   };
   expiresAtMs: number;
   /** 一次性随机确认凭据：candidateToken 用它，不复用稳定 bindingToken。 */
@@ -548,11 +625,14 @@ export type OpenCodeCandidatePreview = {
 
 export async function previewOpenCodeCandidate(
   sessionId: string,
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  windowIdentity?: string
 ): Promise<OpenCodeCandidatePreview> {
   let r: Response;
+  const query = new URLSearchParams({ sessionId });
+  if (windowIdentity) query.set("windowIdentity", windowIdentity);
   try {
-    r = await fetch(`/m/api/v1/opencode/route/preview?sessionId=${encodeURIComponent(sessionId)}`, {
+    r = await fetch(`/m/api/v1/opencode/route/preview?${query}`, {
       signal,
     });
   } catch (e) {
@@ -728,9 +808,11 @@ function parseReselectReceipt(
 
 export async function readOpenCodeReselectReceipt(
   sessionId: string,
-  requestId: string
+  requestId: string,
+  windowIdentity?: string
 ): Promise<OpenCodeReselectReceipt | null> {
   const query = new URLSearchParams({ sessionId, requestId });
+  if (windowIdentity) query.set("windowIdentity", windowIdentity);
   const response = await fetch(`/m/api/v1/opencode/route/native/status?${query}`, {
     cache: "no-store",
     signal: AbortSignal.timeout(5000),
@@ -759,7 +841,8 @@ export async function enterOpenCodeNative(
   candidateToken: string | null = null,
   signal?: AbortSignal,
   timeoutMs: number = OPENCODE_ACTION_POST_TIMEOUT_MS,
-  requestId?: string
+  requestId?: string,
+  windowIdentity?: string
 ): Promise<{
   sessionId: string;
   route: "opencode_native";
@@ -784,6 +867,7 @@ export async function enterOpenCodeNative(
         ...(routeVersion !== null ? { routeVersion } : {}),
         ...(candidateToken ? { candidateToken } : {}),
         ...(requestId ? { requestId } : {}),
+        ...(windowIdentity ? { windowIdentity } : {}),
       }),
       signal: controller.signal,
     });
@@ -983,9 +1067,12 @@ export interface OpenCodeActionListEntry {
 
 /** 按设备读取待核对清单。成功空数组是正式结果，传输和形状错误保留给调用方。 */
 export async function fetchOpenCodeSessionActions(
-  sessionId: string
+  sessionId: string,
+  windowIdentity?: string
 ): Promise<OpenCodeActionListEntry[]> {
-  const r = await fetch(`/m/api/v1/opencode/actions?sessionId=${encodeURIComponent(sessionId)}`);
+  const query = new URLSearchParams({ sessionId });
+  if (windowIdentity) query.set("windowIdentity", windowIdentity);
+  const r = await fetch(`/m/api/v1/opencode/actions?${query}`);
   if (!r.ok) throw new ApiError(r.status, `opencode-action-list ${r.status}`);
   const raw: unknown = await r.json();
   if (
@@ -1191,9 +1278,9 @@ export async function returnOpenCodeRouteToLegacy(
 
 // ==== 受控码 → 用户可读文案（一码一文案，单点映射；调用方勿另写一套）====
 
-/** 原生动作的**结论性**状态判定：true = 结果已定，不再需要核对。
+/** 原生动作的候选终态；动作回执须通过 isConclusiveAction 再检查原因码。
  *
- *  `not_sent` / `not_accepted` / `confirmed` / `settled` 都证明「没有待核对的东西」；
+ *  `not_sent` 只有带原因时才证明未发送；`not_accepted` / `confirmed` / `settled` 表示已定；
  *  `unknown_confirmed`（patch3 D2）= 用户已显式确认「终态未知、不再等待」——不再需要
  *  核对入口，但**它不是「没发出」或任何定案**；`dispatching` / `acknowledged` /
  *  `unconfirmed` 一律按**未确认**处理（`dispatching` 是过程态，客户端看到它只说明
@@ -1208,6 +1295,13 @@ export function isConclusiveState(state: ActionState): boolean {
   );
 }
 
+/** 无理由的 not_sent 可能仍待认领，不能作为动作终态。 */
+export function isConclusiveAction(action: ActionView): boolean {
+  return (
+    isConclusiveState(action.state) && (action.state !== "not_sent" || Boolean(action.reasonCode))
+  );
+}
+
 // ==== 拒绝码分类：只有「派发前拒绝」才能判定「确定没写出」====
 //
 // 判据来自后端两个文件（不是猜的）：
@@ -1215,9 +1309,11 @@ export function isConclusiveState(state: ActionState): boolean {
 // - `src-tauri/src/remote/opencode_native.rs::native_error_response`（码 → HTTP 状态的唯一映射）。
 //
 // 关键事实：**409 不等于「没写出」**。该函数把 `OC_TRANSPORT_*` / `OC_SERVICE_*` /
-// `OC_RESPONSE_*` / `OC_UNAUTHORIZED` / `OC_HTTP_STATUS` 等传输与服务类码一起落进
-// `_ => CONFLICT` 臂（注释原文：「要么零写出，要么结果未知」），服务端账本把它们记作
-// `Unconfirmed`。因此客户端只能对**派发前拒绝**清锚；其余一律按未知结局锁写（fail closed）。
+// `OC_RESPONSE_*` / `OC_HTTP_STATUS` 等传输与服务类码一起落进 `_ => CONFLICT` 臂
+// （注释原文：「要么零写出，要么结果未知」），服务端账本把它们记作 `Unconfirmed`。
+// 状态码也不都收敛到 409：`OC_UNAUTHORIZED`（真实撤权/无效设备）是精确 **403**，
+// 锁忙才是 503 `OC_READ_BUSY`；该码仍按未知结局锁写。因此客户端只能对**派发前拒绝**
+// 清锚；其余一律按未知结局锁写（fail closed）。
 //
 // 集合一的依据（后端在收到原生写之前就拒绝，或读投影阶段即失败 → 零派发）：
 // - 400 臂（客户端形状/内容不符）：OC_ACTION_INVALID / OC_COMMAND_UNSUPPORTED /
@@ -1273,6 +1369,7 @@ export const DEFINITE_REFUSAL_CODES: ReadonlySet<string> = new Set([
   // 路由/平台门
   "OC_ROUTE_CHANGED",
   "OC_PLATFORM_UNVERIFIED",
+  "OC_REMOTE_DISABLED",
   // 同实例归属门（B1）：后端在 reserve 之前拒绝，确定零写出、零动作行
   "OC_INSTANCE_OWNERSHIP_UNVERIFIED",
   "OC_INSTANCE_AMBIGUOUS",
@@ -1396,6 +1493,8 @@ export function nativeErrorKey(code: string | null): string | null {
       return "mobile.openCodeNative.errors.desktopBindingRequired";
     case "OC_PLATFORM_UNVERIFIED":
       return "mobile.openCodeNative.errors.platformUnverified";
+    case "OC_REMOTE_DISABLED":
+      return "mobile.openCodeNative.errors.remoteDisabled";
     case "OC_ROUTE_NOT_OWNED":
     case "oc_route_not_owned":
       return "mobile.openCodeNative.errors.routeNotOwned";
@@ -1487,6 +1586,8 @@ export interface OutboxItem {
   owner: "tuvis" | "native";
   state: ActionState;
   textSummary: string;
+  /** 本地未派发项的完整原文（重新编辑回填用；原生已受理/孤儿项缺省）。 */
+  text?: string;
   attachmentCount: number;
   reasonCode?: string | null;
 }
@@ -1497,14 +1598,21 @@ export interface OutboxSnapshot {
   items: OutboxItem[];
 }
 
-/** 本地快照；服务断链仍可读，GET 不修改队列修订。 */
+/** 本地快照；服务断链仍可读，GET 不修改队列修订。
+ *
+ *  `windowIdentity`（可选，P3-3）：Windows 同 SID 双窗各自的本地队列——后端据此要求
+ *  `expectedBinding` 登记在同一完整窗键上（同 SID 双窗不串项）。不传 = 旧形态
+ *  （按令牌所属 scope 读取），请求逐字不变。 */
 export async function fetchNativeOutbox(
   sessionId: string,
   signal?: AbortSignal,
-  expectedBinding?: string | null
+  expectedBinding?: string | null,
+  windowIdentity?: string
 ): Promise<OutboxSnapshot> {
+  const q = new URLSearchParams({ session_id: sessionId });
+  if (windowIdentity) q.set("windowIdentity", windowIdentity);
   const response = await fetch(
-    `/m/api/v1/opencode/outbox?session_id=${encodeURIComponent(sessionId)}`,
+    `/m/api/v1/opencode/outbox?${q}`,
     boundReadInit(signal, expectedBinding ?? undefined)
   );
   if (!response.ok)

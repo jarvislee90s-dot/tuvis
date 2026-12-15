@@ -1,0 +1,53 @@
+<!doctype html>
+<html lang="zh-CN" data-theme="light" data-accent="blue">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <title>兔维斯 · 远程工作台设计稿</title>
+  <link rel="stylesheet" href="./remote-ui.css">
+  <script defer src="./remote-ui-sheets.js"></script>
+  <script defer src="./remote-ui.js"></script>
+</head>
+<body>
+  <header class="review-bar">
+    <div class="review-brand"><span class="preview-label">设计预览</span><span class="review-title">远程工作台</span></div>
+    <nav class="segmented review-nav" aria-label="原型场景">
+      <button data-scene="desktop" aria-pressed="true" type="button">桌面</button>
+      <button data-scene="phone" aria-pressed="false" type="button">手机</button>
+      <button data-scene="lab" aria-pressed="false" type="button">组件样板</button>
+    </nav>
+    <div class="review-actions">
+      <button type="button" class="quiet-button" data-action="theme" aria-label="切换浅色与深色"><span data-icon="moon"></span><span class="theme-name">深色</span></button>
+    </div>
+  </header>
+  <main class="stage" id="stage">
+    <div class="app-frame" id="workspace">
+      <header class="app-bar">
+        <button class="app-brand" data-action="home" type="button" title="返回会话看板" aria-label="返回会话看板">
+          <span class="rabbit" aria-hidden="true"><svg viewBox="0 0 36 36" fill="none"><path d="M12 16c-3-3-5-8-3-11 2-2 6 3 7 9m4 0c1-6 5-11 7-9 2 3 0 8-3 11" stroke="currentColor" stroke-width="2.6" stroke-linecap="round"/><path d="M8 23c0-6 4-10 10-10s10 4 10 10c0 5-4 8-10 8S8 28 8 23Z" stroke="currentColor" stroke-width="2.6"/><path d="M14 22h.1m7.8 0h.1m-6 4c1.4 1 2.6 1 4 0" stroke="currentColor" stroke-width="2.5" stroke-linecap="round"/></svg></span>
+          <span class="brand-name">兔维斯</span>
+        </button>
+        <div class="connection"><span></span>Mac mini 在线</div>
+        <div class="app-tools">
+          <details class="layout-menu" id="layout-menu">
+            <summary class="quiet-button" aria-label="分栏布局"><span data-icon="panels"></span><span id="layout-label">三栏</span><span data-icon="chevron" class="tiny"></span></summary>
+            <div class="layout-picker" id="layout-picker"></div>
+          </details>
+          <button type="button" class="icon-button settings-trigger" data-action="settings" aria-label="设置" title="设置"><span data-icon="settings"></span></button>
+        </div>
+      </header>
+      <div class="workspace-grid" id="grid" data-layout="abc">
+        <aside class="pane board" id="board" aria-label="会话看板"></aside>
+        <section class="pane conversation" id="conversation" aria-label="会话对话"></section>
+        <aside class="pane inspector" id="inspector" aria-label="会话详情"></aside>
+      </div>
+      <section class="settings-page" id="settings" aria-label="远程设置" hidden></section>
+      <div class="sheet-overlay" id="demo-sheet" hidden></div>
+    </div>
+    <section class="lab" id="lab" aria-label="共享组件样板" hidden></section>
+    <footer class="stage-note"><span id="stage-note">桌面构图示例 · 已选中会话</span><span>静态原型 <span class="note-divider">/</span> 模拟数据</span></footer>
+  </main>
+  <div class="toast" id="toast" role="status" hidden></div>
+</body>
+</html>

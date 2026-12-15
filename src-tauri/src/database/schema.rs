@@ -1,4 +1,4 @@
-use rusqlite::Connection;
+use rusqlite::{Connection, OptionalExtension};
 
 /// 初始化基础数据库 schema；部分增量表由独立迁移事务创建。
 ///
@@ -167,7 +167,37 @@ pub fn init(conn: &Connection) -> Result<(), rusqlite::Error> {
             ts            INTEGER NOT NULL,
             summary       TEXT,
             payload       TEXT,
+            instance_id   TEXT,
+            -- T9 fix round 2：问卷**代际起点**（创建当前 instance_id 的事件 ts），
+            -- 与「最近一次 Mark 时间」ts 分开。迟到 Clear 跨过代际边界但较新行
+            -- 因 ts > clear.ts 被保留时，必须在同事务轮换 instance_id，否则旧
+            -- anchor 仍可匹配同内容新卷。NULL = 老库未知代际，保守按「早于任意
+            -- Clear」处理（见 DAO 有界 Clear 分支）。
+            generation_ts INTEGER,
             PRIMARY KEY (tool_id, session_id)
+        );
+        -- T9（Clear/Mark 单事务事件序）：无行 Clear 的持久水位表。**按 session_id
+        -- 分键**——Clear 事件可能与 (tool, session) 行尚未配对（或本来就没有行），
+        -- 水位必须独立于标记行存在，跨扫描/跨重启仍生效。缺行（NULL）= 从未 Clear，
+        -- **绝不能读成水位 0**（否则 0 会吞掉事件 ts >= 0 的正常 Mark——采集域教训）。
+        -- 【P1 跨标签/跨刷新投递所有权】宿主侧**原子 attempt 认领**：
+        -- 每 (session_id, anchor) 至多一条未结算记录；认领 = INSERT ... WHERE NOT
+        -- EXISTS(未结算行) 的单条 CAS。它替代不可靠的 localStorage 覆盖语义：
+        -- B 无法覆盖 A 的记录，只有持有同一 attempt_id 的请求能结算。
+        -- state: 'inflight'（已认领未结算）/ 'settled'（终态，允许新 attempt）。
+        -- **进程重启后 inflight 行仍在** → GET 报 submissionPending，刷新不得重放；
+        -- 需人工在终端核对后由宿主明确终态（或用户重新加载后按明确零写回执）收敛。
+        CREATE TABLE IF NOT EXISTS question_submit_attempts (
+            session_id  TEXT NOT NULL,
+            anchor      TEXT NOT NULL,
+            attempt_id  TEXT NOT NULL,
+            state       TEXT NOT NULL,
+            ts          INTEGER NOT NULL,
+            PRIMARY KEY (session_id, anchor)
+        );
+        CREATE TABLE IF NOT EXISTS question_wait_clear_watermarks (
+            session_id    TEXT PRIMARY KEY,
+            ts            INTEGER NOT NULL
         );
         CREATE TABLE IF NOT EXISTS inject_queue (
             id            INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -178,9 +208,90 @@ pub fn init(conn: &Connection) -> Result<(), rusqlite::Error> {
             content       TEXT NOT NULL,
             enqueued_at   INTEGER NOT NULL,
             sent_at       INTEGER,
-            failed_reason TEXT
+            failed_reason TEXT,
+            action_id     TEXT,
+            identity_source TEXT NOT NULL DEFAULT 'unknown',
+            frozen_reason TEXT,
+            -- Task 7a 兼容行（OpenCode 无 actionId / 其它 CLI）的投递证据：
+            -- 新行显式写 'ready'；已发送 sent/submitted；确定未发 not_sent（终态，不重投）；
+            -- NULL = 旧行或结果未知，均不得默认 ready。进行中的认领 token 放在
+            -- frozen_reason='compat_dispatching:<token>'，与兼容投递证据配套。
+            compat_delivery TEXT,
+            -- 独立派发 hold（2026-12-03 裁决）：升级期仅从已验证
+            -- opencode_action_arbitration 的正整数 legacy_queue_id 精确关联物化。
+            -- 普通 CLI 热路径只读本列，不查任何 OpenCode 旁表；hold 行拒绝普通
+            -- 派发/结算/撤回，但不改工具、正文、身份或既有终态。
+            dispatch_hold TEXT,
+            held_reason   TEXT,
+            -- R01（2026-11-26 第二轮 review 修复）：持久化派发状态。
+            -- dispatch_reserved_at 非 NULL = 该行已被某次派发**占位**（正文写入前落库，
+            -- 不可被自动路径重领）；recovery_reason 非 NULL = 正文可能已写入但落账失败 /
+            -- 结果待人工核对（如 sent_persist_failed）。两者都排除在 pending 之外，
+            -- 但行仍须可见（/session-queue 返回 reserved/unknown 状态），并阻塞同会话
+            -- 后继（不得跳过它派下一条）。NULL = 未占位、无待核对（老行/正常行）。
+            --
+            -- dispatch_token = **占位所有权标识**（每次认领生成新的随机串，与
+            -- dispatch_reserved_at 同一条 UPDATE 写入）。结算（Held/Failed/Deferred/
+            -- recovery）必须带同一 token 做条件更新：CAS 输家（没占到）不得清掉
+            -- 赢家的占位——否则赢家已写入的正文会在重启后回到 pending 被重发。
+            dispatch_reserved_at INTEGER,
+            dispatch_token        TEXT,
+            recovery_reason       TEXT
         );
         CREATE INDEX IF NOT EXISTS idx_inject_queue_session ON inject_queue(session_id, id);
+        -- R02（2026-11-26 第二轮 review 修复）：**跨进程接力屏障**（每会话至多一行）。
+        -- 语义 = 「本会话已派发 item_id 这一条，下一个自动接力必须等它开启的回合自然
+        -- 结束」。进程重启后从本表恢复内存闸门——没有它，重启会把「B 已派出但还没观察
+        -- 到 B 的回合起跑」忘掉，在同一个可输入快照上把 C 提前派出去。
+        --
+        -- phase：
+        --   awaiting_turn_start = 派发已落账，但尚未观察到该条开启的回合起跑
+        --                         （任何自动唤醒路径都不得派后继）；
+        --   awaiting_terminal   = 已观察到该条回合起跑（派发提交之后启动的扫描派生的
+        --                         运行事件），等它的自然终态（当前口径 = 可输入态 +
+        --                         无编号选项对话框；Waiting 的收紧属 R03）才放行下一条。
+        -- dispatch_scan_epoch = 最近一次派发提交时的 scan_bus 扫描纪元边界（F01 语义：
+        --   running/terminal 事件必须严格晚于它，才算「该条派发之后」的证据）。
+        -- agent_type = 被保护条目的工具标识（事件归属校验：同 session_id 但不同工具
+        --   的会话（id 只在工具内唯一）的事件不得推进本屏障）。
+        -- boot_id = 写入该行的**进程代际**（`inject::queue::process_boot_id`）。进程代际
+        --   不同 → 新进程的任意一次扫描都算「提交之后」（扫描纪元在后代进程里从低值
+        --   重新计数，跨代比较纪元无意义）；同代才严格比较 epoch。
+        -- committed = 0 = **占位预写**（claim 时写入，正文尚未提交；重启后必须阻止后继
+        --   且不得被事件推进）；1 = 正文已提交（可被事件推进到 awaiting_terminal）。
+        -- updated_at = 最后一次写入的墙钟毫秒（只作运维观察，不参与任何判定）。
+        CREATE TABLE IF NOT EXISTS inject_relay_barriers (
+            session_id          TEXT PRIMARY KEY,
+            item_id             INTEGER NOT NULL,
+            phase               TEXT NOT NULL CHECK(phase IN ('awaiting_turn_start','awaiting_terminal')),
+            dispatch_scan_epoch INTEGER NOT NULL,
+            agent_type          TEXT NOT NULL,
+            boot_id             TEXT NOT NULL,
+            committed           INTEGER NOT NULL DEFAULT 0,
+            -- target_pid = 本次派发目标的进程 pid（R03-3 / Major 1）。
+            -- 为什么需要：会话行（id）可能被宿主改绑/重连到新进程；屏障若只按
+            -- session_id 匹配，旧进程回合的起跑/终态会被当成新进程回合的证据，
+            -- 从而提前放行后继。0 = 不可核验（老行 / 事件路径拿不到快照 pid）→
+            -- 一律不推进、不放行（保守）。
+            target_pid          INTEGER NOT NULL DEFAULT 0,
+            -- pending_turn_epoch = 「正文提交之前」就已观测到的回合起跑证据（扫描纪元）。
+            -- 为什么需要：显式/自动派发的正文写入可能耗时（Esc + 等停 + 注入），
+            -- 期间新扫描已经看到该条回合起跑。若只记录「提交之后」的事件，这条证据就
+            -- 丢了，屏障会停在 awaiting_turn_start → 后继永久卡死。提交时用它决定
+            -- 初始 phase 并立即清空（见 `commit_barrier_conn`）。
+            pending_turn_epoch   INTEGER,
+            updated_at          INTEGER NOT NULL,
+            -- R02 follow-up：真实 turn / dispatch / channel 才是归属键；PID/epoch 仅辅助。
+            previous_turn_id    TEXT,
+            target_turn_id      TEXT,
+            pending_turn_id     TEXT,
+            source_channel      TEXT NOT NULL DEFAULT '',
+            dispatch_action_id  TEXT NOT NULL DEFAULT ''
+        );
+        -- ===== OpenCode 跨通道持久仲裁（native / legacy） =====
+        -- 专属表/索引不在主 schema 批里建：既有同名对象形状未验证前不得做 DDL。
+        -- 仅当对象不存在时由本函数末尾引导创建；形状校验与索引/触发器由 migrate
+        -- 的 OpenCode 专属故障域在验证后处理。
         -- ===== Codex Desktop IPC：持久动作账本 =====
         -- 每个远程控制动作（普通消息/两类审批/阻塞问答）一行，FIFO 按 seq（AUTOINCREMENT，
         -- 不按毫秒时间戳/随机 UUID）；state ∈ queued/reserved/accepted/rejected/unknown/cancelled。
@@ -226,6 +337,17 @@ pub fn init(conn: &Connection) -> Result<(), rusqlite::Error> {
             -- 签名开关的登记时冻结值（1 = 正文已带 `[mobile 花名]` 签名）。
             -- NULL = 本列上线前登记的旧行：按升级前语义（恒带签名）派发。
             signature_applied       INTEGER,
+            -- C03（2026-12-03）：reserve 时把 queued_text/签名事实**原值拷贝**到冻结列
+            -- （queued_text 仍在派发时清零，保持既有视图语义）。reserve 之后若「零写
+            -- 回队」持久事务失败/进程退出，原文与签名事实仍可从本列恢复；仅成功的
+            -- 持久事务（回队成 queued）才清空。旧行 NULL = 升级前 reserve、无冻结副本。
+            frozen_text             TEXT,
+            frozen_signature_applied INTEGER,
+            -- C03：零写证据（writer 已证实首字节前退出）。非 NULL = 本次派发确证零写、
+            -- 原载荷须回队；重启恢复只认这份**持久证据**才自动恢复待发。仅在回队成功
+            -- 或转 unknown 的终态收尾时清除；缺冻结原文时保守转 unknown（屏障保留）。
+            zero_write_at           INTEGER,
+            zero_write_reason       TEXT,
             -- C02（R05 残留收口）：优先处理「停止尝试」的持久占有状态机。占有在
             -- **首次可能写出 interrupt 之前** CAS 落库（claim），覆盖「writer 已接收/
             -- 写出帧后 handler 被取消/服务退出」的事后记录盲窗——同 actionId 重放读到
@@ -305,6 +427,8 @@ pub fn init(conn: &Connection) -> Result<(), rusqlite::Error> {
             dispatch_action_id TEXT,
             dispatch_target TEXT,
             receipt TEXT,
+            result_type TEXT,
+            predecessor_evidence TEXT,
             draft TEXT,
             state TEXT NOT NULL DEFAULT 'queued',
             item_version INTEGER NOT NULL DEFAULT 1
@@ -313,7 +437,12 @@ pub fn init(conn: &Connection) -> Result<(), rusqlite::Error> {
             session_id TEXT PRIMARY KEY,
             version INTEGER NOT NULL DEFAULT 0,
             auto_drain INTEGER NOT NULL DEFAULT 1,
-            pause_reason TEXT
+            pause_reason TEXT,
+            -- ZCode 专用接力的实际宿主前序：仅 input/execution/revision/generation
+            -- 关联事实，不含正文。NULL = 未观测到前序；缺事实不得猜成成功。
+            previous_turn_active TEXT,
+            previous_turn_terminal TEXT,
+            previous_turn_reviewed TEXT
         );
         CREATE TABLE IF NOT EXISTS zcode_queue_operations (
             request_id TEXT PRIMARY KEY,
@@ -386,7 +515,7 @@ pub fn init(conn: &Connection) -> Result<(), rusqlite::Error> {
         -- ===== S2：打断后队列持久暂停（设计 §4.2/§4.3）=====
         -- 复审 R-T2 起**按 token 多行共存**：每次打断（interrupt_pending 前置档）
         -- 落**自己的行**，受理/不确定保留、Rejected/NotSent 只撤自己的行、显式
-        -- resume 清全部；「暂停中 = EXISTS 任意行」——并发/交错打断不再因「只有
+        -- resume 只清所见令牌及配套优先保护；「暂停中 = EXISTS 任意行」——并发/交错打断不再因「只有
         -- 第一个 token 拥有行」而丢失后受理打断的保护。读取取**最早行**（首次
         -- 暂停时间与原因保留，审计起点不漂移）。
         CREATE TABLE IF NOT EXISTS codex_queue_pause (
@@ -395,14 +524,16 @@ pub fn init(conn: &Connection) -> Result<(), rusqlite::Error> {
             pause_reason TEXT NOT NULL,
             -- 终审 R3：暂停归属 token（打断尝试标识）。撤回只清**本次 token 拥有**
             -- 的行——重复打断失败/并发交错不得清除他人（上次受理）建立的暂停。
-            -- 老库经 migrate 幂等补列 + 重建（旧行 NULL = 无归属，仅 resume/显式
-            -- 清除可删；SQLite 复合主键允许 NULL 与 token 行共存）。
+            -- 老库经 migrate 给 NULL 行补独立令牌，不猜测它与其他暂停的关联。
             pause_token  TEXT,
             -- P3（2026-10-30 用户裁决）：停止类暂停等待的目标回合（打断/取消端点
             -- 的 expectedTurnId 安全阀）。settle 路径按该 Turn 的**终态证据**自动
             -- 清除停止类暂停行（「停止在途/结果未知」只是派发闸，不是永久冻结）；
             -- NULL = 未绑定（旧行/取不到阀值）→ 保守保留，仅显式 resume 可清。
             pause_turn_id TEXT,
+            -- 优先保护按动作复用，暂停令牌每次重新建立时换代。仅同事务新建的两行关联。
+            priority_action_id TEXT,
+            linked_pause_token TEXT,
             PRIMARY KEY (thread_id, pause_token)
         );
         -- ===== S2：一次性越队授权（设计 §4.2「不能全局绕过」）=====
@@ -623,6 +754,9 @@ pub fn init(conn: &Connection) -> Result<(), rusqlite::Error> {
             summary     TEXT NOT NULL,
             result      TEXT NOT NULL
         );
+        -- P3-1e（2026-12-06）：主键含 agent_type——同 session_id、空 instance_key 的
+        -- 不同工具（opencode / claude 等同名会话号）必须能共存两行、互不覆盖；
+        -- 旧库（主键缺 agent_type）由 migration::migrate 的幂等表重建升级。
         CREATE TABLE IF NOT EXISTS session_archive (
             session_id   TEXT NOT NULL,
             instance_key TEXT NOT NULL DEFAULT '',
@@ -634,7 +768,8 @@ pub fn init(conn: &Connection) -> Result<(), rusqlite::Error> {
             first_seen   TEXT NOT NULL,
             last_seen    TEXT NOT NULL,
             updated_at   TEXT NOT NULL,
-            PRIMARY KEY (session_id, instance_key)
+            process_form TEXT,
+            PRIMARY KEY (session_id, instance_key, agent_type)
         );
         CREATE TABLE IF NOT EXISTS session_board_hidden (
             session_id   TEXT PRIMARY KEY,
@@ -1268,7 +1403,44 @@ pub fn init(conn: &Connection) -> Result<(), rusqlite::Error> {
             ON codex_question_skip_actions(thread_id, group_turn_id, group_item_id, group_generation, seq);
         CREATE INDEX IF NOT EXISTS idx_codex_question_skip_actions_open
             ON codex_question_skip_actions(state) WHERE state IN ('prepared','claimed');
-        -- ===== OpenCode 原生交互：持久动作账本（计划任务 5）=====
+        "#,
+    )?;
+
+    // OpenCode 专属表：主批不做 DDL。仅当所有同名对象都不存在或已是 table 时
+    // 引导创建；任一被非表对象占用则整块跳过，交 migrate 的 OpenCode 专属域
+    // 分类为 Shape（局部禁旧路），不让专属畸形阻断共享初始化。
+    let opencode_table_names = [
+        "opencode_outbox_sessions",
+        "opencode_outbox_targets",
+        "opencode_outbox",
+        "opencode_native_reselections",
+        "opencode_native_creates",
+        "opencode_native_directory_intents",
+        "opencode_native_create_status",
+        "opencode_native_rejections",
+        "opencode_native_action_timings",
+        "opencode_native_actions",
+        "opencode_native_claims",
+        "opencode_native_routes",
+        "opencode_rebind_evidence",
+    ];
+    let opencode_tables_bootstrap_safe = opencode_table_names.iter().all(|name| {
+        match conn
+            .query_row(
+                "SELECT type FROM main.sqlite_schema WHERE name = ?1 COLLATE NOCASE",
+                [name],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()
+        {
+            Ok(None) => true,
+            Ok(Some(kind)) => kind.eq_ignore_ascii_case("table"),
+            Err(_) => false,
+        }
+    });
+    if opencode_tables_bootstrap_safe {
+        conn.execute_batch(
+            r#"        -- ===== OpenCode 原生交互：持久动作账本（计划任务 5）=====
         -- 每个远程原生写动作（发给 OpenCode 默认后台 service 的 send/answer/decide/retract）
         -- 一行，action_id 主键 = 最多一次派发（同 id 同指纹 = 同一次派发，绝不第二次写）。
         -- state 状态机见 database/dao/opencode_actions.rs 头注释：
@@ -1294,6 +1466,9 @@ pub fn init(conn: &Connection) -> Result<(), rusqlite::Error> {
             paused INTEGER NOT NULL DEFAULT 0 CHECK (paused IN (0, 1)),
             PRIMARY KEY (session_id, directory)
         );
+        -- Windows 本地控制凭据是 OpenCode 专属对象：主批次不做 DDL，避免同名索引/
+        -- 视图阻断全局初始化；不存在时由本函数末尾引导建表，形状/索引/触发器由
+        -- migrate 的 OpenCode 专属故障域在验证后处理。
         -- 正文仅在 queued 期间存在；claim 与撤回同事务清除。
         CREATE TABLE IF NOT EXISTS opencode_outbox (
             seq INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -1303,8 +1478,8 @@ pub fn init(conn: &Connection) -> Result<(), rusqlite::Error> {
             text_summary TEXT NOT NULL,
             attachment_count INTEGER NOT NULL
         );
-        CREATE INDEX IF NOT EXISTS idx_opencode_outbox_session
-            ON opencode_outbox(session_id, seq);
+        -- OpenCode 专属索引不在这里建：既有表形状未验证前不做 DDL；由 migrate
+        -- 的 OpenCode 专属故障域校验后创建。
         CREATE TABLE IF NOT EXISTS opencode_native_reselections (
             device_id TEXT NOT NULL,
             session_id TEXT NOT NULL,
@@ -1327,10 +1502,20 @@ pub fn init(conn: &Connection) -> Result<(), rusqlite::Error> {
             intent_sha256 BLOB NOT NULL,
             PRIMARY KEY (device_id, request_id)
         );
-        CREATE INDEX IF NOT EXISTS idx_opencode_native_creates_session
-            ON opencode_native_creates(session_id);
-        CREATE INDEX IF NOT EXISTS idx_opencode_native_creates_first_action
-            ON opencode_native_creates(device_id, json_extract(record_json, '$.first_action_id'));
+        -- Windows 共享新建的**单次持久交付状态**（旧 `window:` 占位本身仍是
+        -- unknown，本表缺行一律按 unknown）：unknown → not_started | confirmed
+        -- 单向，终态不可放宽。只存身份/意图摘要/已验证会话与逐窗身份，不存首句原文与凭据。
+        CREATE TABLE IF NOT EXISTS opencode_native_create_status (
+            device_id TEXT NOT NULL,
+            request_id TEXT NOT NULL,
+            state TEXT NOT NULL DEFAULT 'unknown',
+            intent_sha256 BLOB NOT NULL,
+            session_id TEXT,
+            window_identity TEXT,
+            detail TEXT,
+            updated_at INTEGER NOT NULL,
+            PRIMARY KEY (device_id, request_id)
+        );
         -- 前置确定拒绝的 ID 必须跨重启保留，防止同 ID 稍后重新取得写出权。
         -- 只存身份与意图摘要，不存正文、答案或凭据。
         CREATE TABLE IF NOT EXISTS opencode_native_rejections (
@@ -1377,14 +1562,17 @@ pub fn init(conn: &Connection) -> Result<(), rusqlite::Error> {
             -- 派发代次：claim 时写入**本进程**代次。重启恢复只把「代次不是本进程」的
             -- dispatching 改写成 unconfirmed——同进程内另建的 store 实例绝不篡改在飞动作。
             dispatch_epoch        TEXT,
+            -- Windows Send 的原动作绑定。旧行没有证据，不从当前选窗补写。
+            windows_send_binding  TEXT,
+            -- PermissionAlways 派发前在 claim 事务内原子冻结的上游审批详情
+            -- （规范化 JSON：{"action":"…","resources":["…"]}）。丢回执时凭该冻结值
+            -- 回读 /api/permission/saved，命中同 action+resource 才可 settled。
+            -- 非 always 动作与升级前旧行一律 NULL，不推断、不回填。
+            permission_rule_json  TEXT,
             created_at            INTEGER NOT NULL,
             updated_at            INTEGER NOT NULL
         );
         -- 重启恢复/未决判定按会话取其状态；设备维度供属主校验（不给存在性预言机）
-        CREATE INDEX IF NOT EXISTS idx_opencode_native_actions_session
-            ON opencode_native_actions(session_id, state);
-        CREATE INDEX IF NOT EXISTS idx_opencode_native_actions_device
-            ON opencode_native_actions(device_id, action_id);
         -- 未决请求占用：**每个待答表单/审批恰好一个活占用**，由主键在库内强制（不靠 Rust 判定）。
         -- occupancy_key = "form:<session>:<id>" / "permission:<session>:<id>"；action_id 唯一 =
         -- 一个动作最多占用一个未决请求。只在「从未派发的放弃」或「带整份未生效证据的拒绝」时
@@ -1396,11 +1584,11 @@ pub fn init(conn: &Connection) -> Result<(), rusqlite::Error> {
             created_at    INTEGER NOT NULL,
             updated_at    INTEGER NOT NULL
         );
-        CREATE INDEX IF NOT EXISTS idx_opencode_native_claims_session
-            ON opencode_native_claims(session_id);
         -- 归属路由：一个会话最多一条（session_id 主键），记录本端认领的原生服务代际与目录。
         -- route_state ∈ active / draining：验证开关关闭只降级为 draining（归属与代际保留、
         -- 可原地重新启用）；**任何路径都不删除仍有未决 native 动作的路由行**。
+        -- OpenCode Windows 队列 revision 触发器是专属对象：主批次不建，由 migrate
+        -- 专属域按全局名称/宿主/类型校验后创建。
         CREATE TABLE IF NOT EXISTS opencode_native_routes (
             session_id            TEXT PRIMARY KEY,
             service_id            TEXT NOT NULL,
@@ -1412,6 +1600,90 @@ pub fn init(conn: &Connection) -> Result<(), rusqlite::Error> {
             updated_at            INTEGER NOT NULL,
             route_version         INTEGER NOT NULL DEFAULT 1
         );
-        "#,
-    )
+        -- 重绑替换的只读证据伴表（Task 5a，2026-12-03 架构裁决）：撤旧正文与
+        -- 写新行在同一事务内完成时，先把「源冻结意图 + 新 Send(Queue) 冻结载荷」
+        -- 原子落到本表；正文清除后仍可按新 rebind action_id 关联旧 ID 取证。
+        -- 只读证据：不参与队列/claim/恢复派发/预算截断的任何可派发谓词；
+        -- 不含凭据（binding_token 在写入前一律清空）。旧行缺证据不回填、不推断。
+        CREATE TABLE IF NOT EXISTS opencode_rebind_evidence (
+            rebind_action_id      TEXT PRIMARY KEY COLLATE BINARY,
+            source_action_id      TEXT NOT NULL,
+            format_version        INTEGER NOT NULL,
+            source_frozen_json    TEXT NOT NULL,
+            source_frozen_sha256  TEXT NOT NULL,
+            queued_frozen_json    TEXT NOT NULL,
+            queued_frozen_sha256  TEXT NOT NULL,
+            created_at            INTEGER NOT NULL
+        );
+"#,
+        )?;
+    } else {
+        log::warn!("OpenCode 专属表名被非表对象占用，跳过引导创建，交 migrate 专属域分类");
+    }
+    // OpenCode 仲裁表是专属对象：只在**不存在**时创建，绝不对既有同名对象
+    // （表/视图/畸形表）执行 DDL。既有表形状由 migrate 的 OpenCode 故障域验证；
+    // 不匹配时只局部禁旧路，不拖垮共享库。
+    let arbitration_object: i64 = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM main.sqlite_schema WHERE name='opencode_action_arbitration' COLLATE NOCASE)",
+        [],
+        |row| row.get(0),
+    )?;
+    if arbitration_object == 0 {
+        conn.execute_batch(
+            "CREATE TABLE opencode_action_arbitration (
+                device_id       TEXT NOT NULL,
+                session_id      TEXT NOT NULL,
+                action_id       TEXT NOT NULL,
+                channel         TEXT NOT NULL CHECK(channel IN ('native','legacy')),
+                payload_hash    TEXT,
+                state           TEXT NOT NULL DEFAULT 'reserved'
+                                CHECK(state IN ('reserved','dispatching','sent','submitted','unconfirmed','cancelled')),
+                legacy_queue_id INTEGER,
+                created_at      INTEGER NOT NULL,
+                PRIMARY KEY (device_id, session_id, action_id)
+            );",
+        )?;
+    }
+    // Windows OpenCode 队列表：同为专属对象，只在不存在时引导创建；同名非表对象
+    // 不在这里报错，交由 migrate 的 OpenCode 故障域分类（局部禁用而非全局失败）。
+    for (name, ddl) in [
+        (
+            "opencode_windows_queue_scopes",
+            "CREATE TABLE opencode_windows_queue_scopes (
+                scope TEXT PRIMARY KEY,
+                identity_json TEXT NOT NULL,
+                revision INTEGER NOT NULL DEFAULT 0 CHECK (revision >= 0),
+                paused INTEGER NOT NULL DEFAULT 0 CHECK (paused IN (0, 1))
+            );",
+        ),
+        (
+            "opencode_windows_queue_credentials",
+            "CREATE TABLE opencode_windows_queue_credentials (
+                device_id TEXT NOT NULL,
+                session_id TEXT NOT NULL,
+                token_digest TEXT NOT NULL,
+                scope TEXT NOT NULL,
+                route_version INTEGER,
+                PRIMARY KEY (device_id, session_id, token_digest)
+            );",
+        ),
+        (
+            "opencode_windows_queue_actions",
+            "CREATE TABLE opencode_windows_queue_actions (
+                action_id TEXT PRIMARY KEY,
+                scope TEXT NOT NULL,
+                route_version INTEGER
+            );",
+        ),
+    ] {
+        let exists: i64 = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM main.sqlite_schema WHERE name = ?1 COLLATE NOCASE)",
+            [name],
+            |row| row.get(0),
+        )?;
+        if exists == 0 {
+            conn.execute_batch(ddl)?;
+        }
+    }
+    Ok(())
 }

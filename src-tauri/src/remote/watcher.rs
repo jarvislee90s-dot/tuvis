@@ -9,6 +9,8 @@ use std::time::Duration;
 use once_cell::sync::Lazy;
 use tokio::sync::broadcast;
 
+#[cfg(windows)]
+use crate::session::AgentType;
 use crate::session::{Session, SessionStatus};
 
 /// 事件通道容量（broadcast 语义：消费者滞后超容量时丢最旧事件——宁可缺边沿也不阻塞
@@ -22,7 +24,7 @@ const VERSION_POLL: Duration = Duration::from_millis(500);
 /// 跃迁事件（wire 形状 = 移动端契约，评审 Important 1 修复）：字段一律 camelCase
 /// 序列化（与 Session 同款 rename_all）——Task 6 前端按 ev.sessionId / ev.agentType /
 /// ev.projectName / ev.lastMessage 读取，snake_case 会静默 undefined
-#[derive(Debug, Clone, serde::Serialize)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TransitionEvent {
     pub session_id: String,
@@ -39,7 +41,35 @@ pub struct TransitionEvent {
     /// 下同名/同 ID 会话不串；None（非 DSH / 未核验）时整个键缺席（wire 兼容）。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub dsh_instance_id: Option<String>,
+    /// 跃迁产生时冻结的窗口进程创建时刻（Windows FILETIME，100ns 单位）。
+    /// 只给 OpenCode 扫描行赋值；消费侧不得按 pid 重查当前进程补齐旧事件。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub window_creation: Option<u64>,
+    /// 跃迁所属进程（扫描行的 pid）。看板据此判原生窗口的进程代际：只按 SID 记
+    /// 「见过窗口」会把同 SID 的新终端跃迁误吞。
+    pub pid: Option<u32>,
+    /// 产生该跃迁的目标扫描快照版本；未知时不伪造。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub snapshot_version: Option<u64>,
+    /// 时钟字段（仅 UI 展示/排序消费；**不参与任何闸门判定**——墙钟可回拨，
+    /// D24 自动接力闸门只信 [`Self::scan_epoch`] 的扫描纪元）
     pub ts: i64,
+    /// 产生该跃迁的**扫描启动纪元**（`scan_bus::Snapshot.epoch`，即 `diff_transitions`
+    /// 的 `prev/curr` 数据所属快照）。D24 自动接力闸门的唯一新旧判据：该值在
+    /// **diff 时**由调用方传入（watcher 传 `snap.epoch`），绝不在广播时补打——
+    /// watcher 持旧快照被挂起后再广播，旧事件仍是旧纪元，不能冒充新证据。
+    /// 0 = 无纪元信息（手工构造 / 旧版本 wire 回放）：不能推进已有派发记忆的闸门。
+    /// `#[serde(default)]` 保持 wire 兼容：消费端忽略该字段无影响。
+    #[serde(default)]
+    pub scan_epoch: u64,
+    /// **R03-4（Major A）：产生该跃迁的会话 pid**，与 `scan_epoch` **同源**——都在
+    /// `diff_transitions` 的同一轮迭代里从**同一份快照**的同一个 `Session` 取出。
+    ///
+    /// 语义：`0` = 无身份（手工构造 / 旧 wire 回放 / 该会话当时没有 pid）。屏障推进
+    /// 只接受 `source_pid != 0 && source_pid == barrier.target_pid`——**不得**在消费
+    /// 时另取一份快照的 pid 来「补齐」（那会让旧事件借当前 pid 推进屏障）。
+    #[serde(default)]
+    pub source_pid: u32,
 }
 
 /// 事件通道单例槽：通道全进程唯一（RemoteState 装配与扫描循环共用同一 sender）
@@ -112,6 +142,9 @@ fn start_with(
 /// 不再自行扫描（扫描归 adapter::scan_bus），本循环里没有阻塞重活，无需 spawn_blocking。
 async fn watch_loop(tx: broadcast::Sender<TransitionEvent>) {
     let mut prev: Vec<Session> = Vec::new();
+    // 与 `prev` **同一时刻冻结**的 pid→创建时刻。比较两代际时各用各的，
+    // 绝不能在消费时按当前 pid 重新解释旧快照的行。
+    let mut prev_creations: HashMap<u32, u64> = HashMap::new();
     let mut last_version = 0u64;
     loop {
         tokio::time::sleep(VERSION_POLL).await;
@@ -119,6 +152,7 @@ async fn watch_loop(tx: broadcast::Sender<TransitionEvent>) {
         // 状态刷一轮伪跃迁）；版本号照常推进，避免恢复订阅后做无谓的重放
         if tx.receiver_count() == 0 {
             prev.clear();
+            prev_creations.clear();
             last_version = crate::adapter::scan_bus::version();
             continue;
         }
@@ -126,17 +160,35 @@ async fn watch_loop(tx: broadcast::Sender<TransitionEvent>) {
         if v == last_version {
             continue;
         }
-        last_version = v;
-        // 版本已推进但快照缺失（理论窗口：首次发布前）：本轮无数据可比，基线保持，
-        // 下轮以 prev 为比较起点——不重复做同一版本的工作
+        // 唤醒版本只作提示；版本和内容必须来自同一份已发布快照。
         let Some(snap) = crate::adapter::scan_bus::snapshot() else {
             continue;
         };
-        for e in diff_transitions(&prev, &snap.data.sessions, now_ms()) {
+        if snap.version == last_version {
+            continue;
+        }
+        last_version = snap.version;
+        // 身份在扫描行产生时已冻结，随快照一路传到这里。之后旧事件可能迟到、
+        // pid 也可能已被复用，消费侧只读快照自带值，绝不重查当前 pid。
+        #[cfg(windows)]
+        let creations = snap.window_creations.clone();
+        #[cfg(not(windows))]
+        let creations = HashMap::new();
+        for e in diff_transitions_at_version(
+            &prev,
+            &snap.data.sessions,
+            now_ms(),
+            &prev_creations,
+            &creations,
+            snap.version,
+            snap.epoch,
+            &snap.relay_observations,
+        ) {
             // 订阅者可能在两轮之间断开（send 返回 Err）：正常，忽略
             let _ = tx.send(e);
         }
         prev = snap.data.sessions.clone();
+        prev_creations = creations;
     }
 }
 
@@ -149,10 +201,32 @@ fn now_ms() -> i64 {
 /// 语义（控制者裁决 2026-09-15，对简报的修订）：**只对 prev 中已存在且状态变化的会话
 /// 发事件**——新增会话（prev 无）不发（新卡由全量快照自然呈现，事件语义是「状态变化」；
 /// 也避免服务开启瞬间给全部在跑会话刷一轮伪跃迁）。
-/// 键取 (工具, 会话 id)：与 adapter::dedup_sessions 同一唯一性口径——id 只在工具内唯一，
-/// 不同工具撞 id 不得互相顶掉基线。
-/// `now` 由调用方注入毫秒时间戳（生产 = now_ms；测试注入固定值做确定性断言）
-pub fn diff_transitions(prev: &[Session], curr: &[Session], now: i64) -> Vec<TransitionEvent> {
+/// 以工具、会话 id 和 DSH 实例共同定位，避免同名会话覆盖彼此的基线。
+/// `now` 由调用方注入毫秒时间戳（生产 = now_ms；测试注入固定值做确定性断言）；
+/// `scan_epoch` = 产生本次 diff 的快照**启动纪元**（生产 = `snap.epoch`）——**必须
+/// 在 diff 时传入**，不得广播时补打（D24 闸门只信事件归属的扫描纪元，watcher 持
+/// 旧快照被挂起后恢复广播也不会让旧事件冒充新证据）。
+pub fn diff_transitions(
+    prev: &[Session],
+    curr: &[Session],
+    now: i64,
+    prev_creations: &HashMap<u32, u64>,
+    creations: &HashMap<u32, u64>,
+    scan_epoch: u64,
+) -> Vec<TransitionEvent> {
+    diff_transitions_with_relay(prev, curr, now, prev_creations, creations, scan_epoch, &[])
+}
+
+/// 与扫描快照同时提供的回合观察一起产生事件；观察只做唤醒线索，不直接放队列。
+pub fn diff_transitions_with_relay(
+    prev: &[Session],
+    curr: &[Session],
+    now: i64,
+    #[allow(unused_variables)] prev_creations: &HashMap<u32, u64>,
+    #[allow(unused_variables)] creations: &HashMap<u32, u64>,
+    scan_epoch: u64,
+    relay_observations: &[crate::adapter::scan_bus::RelayObservation],
+) -> Vec<TransitionEvent> {
     // 键取 (工具, 会话 id, DSH 实例)：审查 I4②——多实例下同名/同 ID 会话不串
     // （实例归属变化视为不同卡，不发伪跃迁；非 DSH 恒 None 不影响既有键）。
     let prev_map: HashMap<(&'static str, &str, Option<&str>), &Session> = prev
@@ -175,7 +249,25 @@ pub fn diff_transitions(prev: &[Session], curr: &[Session], now: i64) -> Vec<Tra
                 c.id.as_str(),
                 c.dsh_instance_id.as_deref(),
             ))?;
+            // **Task 7**：前后两份快照各用自己冻结的代际比较。同一 (工具, 会话) 的
+            // pid 在两次扫描之间被复用（同 pid、不同创建时刻）时，这是**新进程的
+            // 新行**，不是旧行的状态跃迁——按跃迁下发会把旧代际的最后状态糊到新卡上。
+            #[cfg(windows)]
+            if c.agent_type == AgentType::OpenCode
+                && prev_creations.get(&p.pid).copied() != creations.get(&c.pid).copied()
+            {
+                return None;
+            }
             if p.status != c.status {
+                // 观察与卡片同属一份快照；矛盾时只发降级快照，不制造归属事件。
+                if relay_observations.iter().any(|observation| {
+                    observation.session_id == c.id
+                        && observation.agent_type == c.agent_type.tool_id()
+                        && (observation.status != c.status
+                            || observation.termination != c.turn_termination)
+                }) {
+                    return None;
+                }
                 Some(TransitionEvent {
                     session_id: c.id.clone(),
                     agent_type: c.agent_type.tool_id().to_string(),
@@ -185,13 +277,51 @@ pub fn diff_transitions(prev: &[Session], curr: &[Session], now: i64) -> Vec<Tra
                     last_message: c.last_message.clone(),
                     flap_from_subagent_activity: c.flap_from_subagent_activity,
                     dsh_instance_id: c.dsh_instance_id.clone(),
+                    #[cfg(windows)]
+                    window_creation: (c.agent_type == AgentType::OpenCode)
+                        .then(|| creations.get(&c.pid).copied())
+                        .flatten(),
+                    #[cfg(not(windows))]
+                    window_creation: None,
+                    pid: Some(c.pid),
+                    snapshot_version: None,
                     ts: now,
+                    scan_epoch,
+                    // R03-4（Major A）：与 scan_epoch 同一份快照、同一个会话取 pid
+                    source_pid: c.pid,
                 })
             } else {
                 None
             }
         })
         .collect()
+}
+
+/// 使用目标快照自身版本标注本轮产生的每条边沿。
+#[allow(clippy::too_many_arguments)]
+pub fn diff_transitions_at_version(
+    prev: &[Session],
+    curr: &[Session],
+    now: i64,
+    prev_creations: &HashMap<u32, u64>,
+    creations: &HashMap<u32, u64>,
+    version: u64,
+    scan_epoch: u64,
+    relay_observations: &[crate::adapter::scan_bus::RelayObservation],
+) -> Vec<TransitionEvent> {
+    let mut events = diff_transitions_with_relay(
+        prev,
+        curr,
+        now,
+        prev_creations,
+        creations,
+        scan_epoch,
+        relay_observations,
+    );
+    for event in &mut events {
+        event.snapshot_version = Some(version);
+    }
+    events
 }
 
 /// 状态 wire 字符串（serde 单源）：SessionStatus 带 `#[serde(rename_all = "lowercase")]`，
@@ -240,6 +370,7 @@ mod tests {
             form: ProcessForm::Cli,
             jump_supported: false,
             unread: false,
+            turn_termination: crate::session::TurnTermination::Unknown,
             unread_turned_green_at_ms: None,
             dsh_instance_id: None,
             dsh_subagent: None,
@@ -248,6 +379,8 @@ mod tests {
 
     fn ev(id: &str) -> TransitionEvent {
         TransitionEvent {
+            pid: Some(1),
+            window_creation: None,
             session_id: id.into(),
             agent_type: "claude".into(),
             from: "idle".into(),
@@ -256,7 +389,10 @@ mod tests {
             last_message: None,
             flap_from_subagent_activity: false,
             dsh_instance_id: None,
+            snapshot_version: None,
             ts: 1,
+            scan_epoch: 0,
+            source_pid: 0,
         }
     }
 
@@ -267,7 +403,7 @@ mod tests {
         let prev = session("a", SessionStatus::Processing, "p");
         let mut curr = session("a", SessionStatus::Idle, "p");
         curr.flap_from_subagent_activity = true;
-        let events = diff_transitions(&[prev], &[curr], 1);
+        let events = diff_transitions(&[prev], &[curr], 1, &HashMap::new(), &HashMap::new(), 11);
         assert_eq!(events.len(), 1);
         assert!(
             events[0].flap_from_subagent_activity,
@@ -280,8 +416,41 @@ mod tests {
         // 未打标会话 → false 原样透传
         let prev = session("b", SessionStatus::Processing, "p");
         let curr = session("b", SessionStatus::Idle, "p");
-        let events = diff_transitions(&[prev], &[curr], 1);
+        let events = diff_transitions(&[prev], &[curr], 1, &HashMap::new(), &HashMap::new(), 11);
         assert!(!events[0].flap_from_subagent_activity);
+    }
+
+    /// 同一次目标扫描中不同卡的跃迁都必须携带该扫描的版本。
+    #[test]
+    fn transitions_from_same_scan_include_snapshot_version_for_each_card() {
+        let prev = vec![
+            session("a", SessionStatus::Idle, "p1"),
+            session("b", SessionStatus::Idle, "p2"),
+        ];
+        let curr = vec![
+            session("a", SessionStatus::Waiting, "p1"),
+            session("b", SessionStatus::Processing, "p2"),
+        ];
+        let events = diff_transitions_at_version(
+            &prev,
+            &curr,
+            12345,
+            &HashMap::new(),
+            &HashMap::new(),
+            41,
+            17,
+            &[],
+        );
+        assert_eq!(events.len(), 2);
+        assert_eq!(events[0].session_id, "a");
+        assert_eq!(events[1].session_id, "b");
+        for event in &events {
+            let value = serde_json::to_value(event).unwrap();
+            assert_eq!(value["snapshotVersion"].as_u64(), Some(41));
+            assert_eq!(event.scan_epoch, 17);
+            assert_eq!(event.pid, Some(event.source_pid));
+            assert!(value.get("snapshot_version").is_none());
+        }
     }
 
     /// 控制者裁决（2026-09-15，对简报的修订）：新增会话**不产生**跃迁事件——
@@ -297,7 +466,7 @@ mod tests {
             session("b", SessionStatus::Idle, "p2"),    // same → skip
             session("c", SessionStatus::Processing, "p3"), // new → skip（裁决）
         ];
-        let events = diff_transitions(&prev, &curr, 12345);
+        let events = diff_transitions(&prev, &curr, 12345, &HashMap::new(), &HashMap::new(), 42);
         assert_eq!(
             events.len(),
             1,
@@ -312,13 +481,17 @@ mod tests {
         );
         assert_eq!(events[0].project_name, "p1");
         assert_eq!(events[0].ts, 12345, "ts 必须原样采用注入时钟");
+        assert_eq!(
+            events[0].scan_epoch, 42,
+            "scan_epoch 必须原样采用 diff 时传入的快照纪元"
+        );
     }
 
     #[test]
     fn diff_no_change_no_event() {
         let prev = vec![session("a", SessionStatus::Idle, "p")];
         let curr = vec![session("a", SessionStatus::Idle, "p")];
-        assert!(diff_transitions(&prev, &curr, 1).is_empty());
+        assert!(diff_transitions(&prev, &curr, 1, &HashMap::new(), &HashMap::new(), 1).is_empty());
     }
 
     /// 显式锁定「新增不发事件」语义（控制者裁决⑤）：首轮空基线、已有会话旁新增、
@@ -329,7 +502,7 @@ mod tests {
         // 否则服务开启瞬间会给所有在跑会话刷一轮伪跃迁
         let first = vec![session("a", SessionStatus::Processing, "p1")];
         assert!(
-            diff_transitions(&[], &first, 1).is_empty(),
+            diff_transitions(&[], &first, 1, &HashMap::new(), &HashMap::new(), 1).is_empty(),
             "空基线首轮不得产生事件"
         );
         // 已有基线旁出现新会话 → 只发既有会话的变化，新会话不发
@@ -338,12 +511,12 @@ mod tests {
             session("a", SessionStatus::Waiting, "p1"),
             session("new", SessionStatus::Processing, "p9"),
         ];
-        let events = diff_transitions(&prev, &curr, 1);
+        let events = diff_transitions(&prev, &curr, 1, &HashMap::new(), &HashMap::new(), 1);
         assert_eq!(events.len(), 1, "仅既有会话 a 的变化计事件");
         assert_eq!(events[0].session_id, "a");
         // 会话从当前快照消失（进程退出）→ 不产生事件（diff 只遍历 curr）
         assert!(
-            diff_transitions(&prev, &[], 1).is_empty(),
+            diff_transitions(&prev, &[], 1, &HashMap::new(), &HashMap::new(), 1).is_empty(),
             "消失会话不产生事件（当前快照已无该会话）"
         );
     }
@@ -385,7 +558,10 @@ mod tests {
             "from",
             "to",
             "flapFromSubagentActivity",
+            "pid",
             "ts",
+            "scanEpoch",
+            "sourcePid",
         ] {
             assert!(obj.contains_key(k), "缺少 camelCase 键 {k}：{obj:?}");
         }
@@ -405,6 +581,180 @@ mod tests {
         assert_eq!(v["lastMessage"], "hello");
         assert_eq!(v["from"], "idle");
         assert_eq!(v["to"], "processing");
+        assert!(
+            v.get("windowCreation").is_none(),
+            "非 OpenCode 旧事件 wire 不变"
+        );
+    }
+
+    /// Windows 冻结身份：事件产生时记录 OpenCode 进程创建时刻；不同代际即使
+    /// sessionId/pid 相同，携带的 windowCreation 也必须不同。消费侧不得重查 pid。
+    #[cfg(windows)]
+    #[test]
+    #[cfg(windows)]
+    fn diff_freezes_opencode_window_creation_from_captured_scan() {
+        use crate::session::AgentType as SessionAgentType;
+        let mut prev = session("same", SessionStatus::Idle, "p");
+        prev.agent_type = SessionAgentType::OpenCode;
+        let mut curr = session("same", SessionStatus::Waiting, "p");
+        curr.agent_type = SessionAgentType::OpenCode;
+        let creations = HashMap::from([(1u32, 133700000000000000u64)]);
+
+        // 同一进程代际（前后两次扫描都读到同一创建时刻）⇒ 正常下发状态跃迁。
+        let events = diff_transitions(&[prev], &[curr], 42, &creations, &creations, 1);
+
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].window_creation, Some(133700000000000000));
+        let wire = serde_json::to_value(&events[0]).unwrap();
+        assert_eq!(wire["windowCreation"], 133700000000000000u64);
+        assert!(wire.get("window_creation").is_none());
+
+        // **同代事件保存原身份**：前后两次扫描标题到同一创建时刻，跃迁照常下发，
+        // 且事件里冻结的就是**发起时的**那个创建时刻（不是后来 map 里的新值）。
+        let mut same_gen_prev = session("same", SessionStatus::Idle, "p");
+        same_gen_prev.agent_type = SessionAgentType::OpenCode;
+        let mut same_gen_curr = session("same", SessionStatus::Waiting, "p");
+        same_gen_curr.agent_type = SessionAgentType::OpenCode;
+        let same_gen = diff_transitions(
+            &[same_gen_prev],
+            &[same_gen_curr],
+            43,
+            &creations,
+            &creations,
+            1,
+        );
+        assert_eq!(same_gen.len(), 1, "同代跃迁必须照常下发：{same_gen:?}");
+        assert_eq!(
+            same_gen[0].window_creation,
+            Some(133700000000000000),
+            "同代事件必须保存发起时的原创建身份"
+        );
+        assert_eq!(
+            same_gen[0].window_creation, events[0].window_creation,
+            "两次同代跃迁必须携带同一个身份"
+        );
+
+        // **跨代不发跃迁**：上一轮读到 A、本轮读到 B 时，这不是同一行的状态变化。
+        // 这里只断言「零跃迁」，不索引返回数组（空集时索引会 panic 并掩盖真实语义）。
+        let mut late_prev = session("same", SessionStatus::Idle, "p");
+        late_prev.agent_type = SessionAgentType::OpenCode;
+        let mut late_curr = session("same", SessionStatus::Waiting, "p");
+        late_curr.agent_type = SessionAgentType::OpenCode;
+        let crossed = diff_transitions(
+            &[late_prev],
+            &[late_curr],
+            43,
+            &creations,
+            &HashMap::from([(1u32, 133700000000000001u64)]),
+            1,
+        );
+        assert!(
+            crossed.is_empty(),
+            "跨代（创建时刻不同）不得下发状态跃迁：{crossed:?}"
+        );
+
+        // **pid 复用**：前后两次扫描看到同一会话同一 pid，但冻结的创建时刻不同
+        // ⇒ 这是新进程的新行，不是旧行的状态跃迁。不得下发伪跃迁（否则旧代际的
+        // 最后状态会被糊到新卡上）。
+        let mut reuse_prev = session("reused", SessionStatus::Idle, "p");
+        reuse_prev.agent_type = SessionAgentType::OpenCode;
+        let mut reuse_curr = session("reused", SessionStatus::Waiting, "p");
+        reuse_curr.agent_type = SessionAgentType::OpenCode;
+        let reused = diff_transitions(
+            &[reuse_prev],
+            &[reuse_curr],
+            44,
+            &HashMap::from([(1u32, 133700000000000000u64)]),
+            &HashMap::from([(1u32, 133700000000000009u64)]),
+            1,
+        );
+        assert!(
+            reused.is_empty(),
+            "pid 复用（创建时刻不同）不得下发状态跃迁：{reused:?}"
+        );
+
+        // 同一创建时刻的相同前后快照照常下发（对照组，证明上面的空不是被全拦）。
+        let same_gen = diff_transitions(
+            &[{
+                let mut p = session("reused", SessionStatus::Idle, "p");
+                p.agent_type = SessionAgentType::OpenCode;
+                p
+            }],
+            &[{
+                let mut c = session("reused", SessionStatus::Waiting, "p");
+                c.agent_type = SessionAgentType::OpenCode;
+                c
+            }],
+            45,
+            &HashMap::from([(1u32, 133700000000000009u64)]),
+            &HashMap::from([(1u32, 133700000000000009u64)]),
+            1,
+        );
+        assert_eq!(same_gen.len(), 1, "同一代际跃迁必须照常下发");
+    }
+
+    /// D24 闸门判据（review 修复轮次 4）：`diff_transitions` 在 **diff 时**把调用方
+    /// 给的扫描启动纪元原样打进事件——不得由广播路径补打（旧快照被挂起后广播也仍是
+    /// 旧纪元）；`ts` 仅作 UI 时钟字段。
+    #[test]
+    fn diff_stamps_callers_scan_epoch() {
+        let prev = session("s", SessionStatus::Idle, "p");
+        let curr = session("s", SessionStatus::Processing, "p");
+        let events = diff_transitions(&[prev], &[curr], 7, &HashMap::new(), &HashMap::new(), 2);
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].ts, 7, "ts 仅作 UI 时钟字段");
+        assert_eq!(
+            events[0].scan_epoch, 2,
+            "事件必须携带产生它的扫描启动纪元（diff 时传入）"
+        );
+
+        // 同一 prev/curr 用新纪元身份再做 diff：纪元号跟随调用方，不是广播时刻
+        let prev = session("s", SessionStatus::Waiting, "p");
+        let curr = session("s", SessionStatus::Processing, "p");
+        let events = diff_transitions(&[prev], &[curr], 8, &HashMap::new(), &HashMap::new(), 5);
+        assert_eq!(events[0].scan_epoch, 5, "scan_epoch 由调用方显式传入");
+    }
+
+    #[test]
+    fn r02_watcher_relay_observation_must_match_snapshot() {
+        let prev = session("relay-source", SessionStatus::Processing, "p");
+        let curr = session("relay-source", SessionStatus::Idle, "p");
+        let matching = crate::adapter::scan_bus::RelayObservation {
+            session_id: curr.id.clone(),
+            agent_type: "claude".into(),
+            channel: "fixture-cli".into(),
+            turn_id: "turn-B".into(),
+            origin_action_id: Some("dispatch-B".into()),
+            status: curr.status.clone(),
+            termination: curr.turn_termination,
+            input_writable: Some(true),
+        };
+        let events = diff_transitions_with_relay(
+            std::slice::from_ref(&prev),
+            std::slice::from_ref(&curr),
+            1,
+            &HashMap::new(),
+            &HashMap::new(),
+            2,
+            std::slice::from_ref(&matching),
+        );
+        assert_eq!(events.len(), 1, "同源一致的观察可作为唤醒线索");
+
+        let mut conflicting = matching;
+        conflicting.termination = crate::session::TurnTermination::Completed;
+        assert!(
+            diff_transitions_with_relay(
+                &[prev],
+                &[curr],
+                1,
+                &HashMap::new(),
+                &HashMap::new(),
+                2,
+                &[conflicting]
+            )
+            .is_empty(),
+            "观察与卡片终态矛盾时不得制造归属事件"
+        );
     }
 
     /// 全局通道单例：event_sender 每次返回同一通道——RemoteState.watcher_tx（订阅端）与
@@ -418,6 +768,48 @@ mod tests {
             a.same_channel(&b),
             "event_sender 必须返回全进程唯一通道（Task 6 的 SSE 订阅依赖此不变量）"
         );
+    }
+
+    /// **R03-4（Major A）：事件 pid 与扫描纪元必须来自同一份快照。**
+    ///
+    /// `diff_transitions` 的 `curr` 就是那一份快照的数据；`source_pid` 取自同一个
+    /// `Session`，不能是另一份快照的 pid（宿主改绑时那会让旧事件借新 pid 推进屏障）。
+    #[test]
+    fn diff_stamps_source_pid_from_same_snapshot() {
+        let mut prev = session("s", SessionStatus::Idle, "p");
+        prev.pid = 991;
+        let mut curr = session("s", SessionStatus::Processing, "p");
+        curr.pid = 1234;
+        let events = diff_transitions(&[prev], &[curr], 7, &HashMap::new(), &HashMap::new(), 5);
+        assert_eq!(events.len(), 1);
+        assert_eq!(
+            events[0].source_pid, 1234,
+            "source_pid 必须取 curr（同一份快照）里该会话的 pid"
+        );
+        // 同一时刻的 pid=0（会话在册但无存活进程）原样透传 → 消费侧据此不推进
+        let mut curr0 = session("s", SessionStatus::Processing, "p");
+        curr0.pid = 0;
+        let events = diff_transitions(
+            &[session("s", SessionStatus::Idle, "p")],
+            &[curr0],
+            7,
+            &HashMap::new(),
+            &HashMap::new(),
+            5,
+        );
+        assert_eq!(
+            events[0].source_pid, 0,
+            "无 pid 会话必须如实打 0（不得补猜）"
+        );
+    }
+
+    /// wire 兼容：旧事件（无 `sourcePid` 键）反序列化后为 0，而不是报错。
+    #[test]
+    fn transition_event_source_pid_defaults_to_zero_on_legacy_wire() {
+        let legacy = r#"{"sessionId":"s1","agentType":"claude","from":"idle","to":"processing","projectName":"p","lastMessage":null,"flapFromSubagentActivity":false,"ts":1,"scanEpoch":9}"#;
+        let ev: TransitionEvent = serde_json::from_str(legacy).expect("旧 wire 必须可解析");
+        assert_eq!(ev.scan_epoch, 9);
+        assert_eq!(ev.source_pid, 0, "缺失 sourcePid → 0（无身份，不推进屏障）");
     }
 
     /// 幂等启动内核（评审 Minor ③ 自愈版）：循环存活期间重复 start 必须复用既有任务、

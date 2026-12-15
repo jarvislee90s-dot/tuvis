@@ -1,17 +1,51 @@
-import { useCallback, useEffect, useState } from "react";
+import {
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useRef,
+  useState,
+  useSyncExternalStore,
+} from "react";
 import { formatInvokeError } from "@/lib/invokeError";
 import i18n from "@/i18n";
 import { toneTokens } from "./InteractiveCard";
 import {
   ApiError,
+  classifyTerminalModeWriteError,
   appFormPendingCopy,
+  macosReadOnlyCopy,
+  currentConfirmedHostId,
   fetchSessionMode,
   sessionModeSwitch,
+  modeRecheckPolicy,
+  modeRecheckSatisfied,
+  isAuthoritativeModeObservation,
   type MamMode,
   type ModeGroupId,
   type ModeGroupView,
+  type SessionModeTargetIdentity,
   type SessionModeView,
 } from "./api";
+import { currentPairingEpoch, isPairingEpochCurrent, subscribePairingEpoch } from "./pairing-epoch";
+import {
+  TERMINAL_MODE_OPERATION_CHANNEL,
+  beginSessionOptionOperation,
+  beginSessionOptionRead,
+  finishSessionOptionOperation,
+  isSessionOptionOperationBusy,
+  sessionOptionNeedsRecheck,
+  sessionOptionRecheckFields,
+  sessionOptionRecheckRevision,
+  sessionOptionRecheckTargets,
+  sessionOptionRecheckPolicy,
+  sessionOptionRecheckRelativeFrom,
+  sessionOptionTargetKey,
+  setSessionOptionNeedsRecheck,
+  sessionOptionOperationRevision,
+  sessionOptionOperationStoreRevision,
+  shouldAcceptSessionOptionRead,
+  subscribeSessionOptionOperations,
+} from "./session-option-operations";
 
 /** 模式栏（批次丙 T6；批次丁 T4 扩二维与回读全开）。
  *
@@ -34,30 +68,205 @@ import {
  * 二版用户指令：chips 高亮已承载全部状态信息，退役说明行纯文本已删——后端仍下发，
  * 前端不消费）。
  */
-export default function ModeBar({ session }: { session: { id: string } }) {
+/** F09 修复轮 4：ModeBar 最近一次切档回执（成功/失败都上报）。
+ *  旧条被 composer 工具带接管而卸载后，父层仍可在 status-row 保留该文本。 */
+export interface ModeBarReceipt {
+  kind: "ok" | "error";
+  text: string;
+  /** 真实写操作身份：相同文案的两次成功不得被文本去重。 */
+  operationId: number;
+}
+
+export default function ModeBar({
+  session,
+  onReceiptChange,
+  onBusyChange,
+}: {
+  /** `agentType`/`pid` = 会话来源已有证据（SessionDetail 传完整 Session）；缺省时
+   *  身份键仍显式下发空值，由后端 fail-closed（无证零写），绝不回落裸 SID。 */
+  session: { id: string; agentType?: string; pid?: number };
+  /** 最近一次切档回执/错误（父层会话级保留；null 等价「无回执」，本组件不清旧值）。 */
+  onReceiptChange?: (receipt: ModeBarReceipt | null) => void;
+  /** 切档是否在途（旧条卸载后仍会收到 false，父层据此收起「切换中」提示）。 */
+  onBusyChange?: (busy: boolean) => void;
+}) {
   const [view, setView] = useState<SessionModeView | null>(null);
+  const [viewSession, setViewSession] = useState(session.id);
+  const [viewEpoch, setViewEpoch] = useState(currentPairingEpoch);
+  const pairingEpoch = useSyncExternalStore(
+    subscribePairingEpoch,
+    currentPairingEpoch,
+    currentPairingEpoch
+  );
   const [ready, setReady] = useState(false);
-  const [busy, setBusy] = useState(false);
+  const [busyOwner, setBusyOwner] = useState<{
+    id: number;
+    epoch: number;
+    sessionId: string;
+  } | null>(null);
+  const [rechecking, setRechecking] = useState(false);
+  const readSequenceRef = useRef(0);
+  const sessionRef = useRef(session.id);
+  useLayoutEffect(() => {
+    sessionRef.current = session.id;
+    readSequenceRef.current += 1;
+    setRechecking(false);
+  }, [session.id, pairingEpoch]);
   const [error, setError] = useState<string | null>(null);
   /** 切档回执提示（成功后展示；verified=false 时是人工核对提示） */
   const [receipt, setReceipt] = useState<string | null>(null);
+  /**
+   * **C08 冻结视图身份**：视图、点击、GET、锁 revision、字段目标共用载入该视图时的
+   * 身份（host+tool+pid）。同 SID 换工具/pid 立即作废旧视图与读票；迟到响应丢弃。
+   */
+  const [viewIdentity, setViewIdentity] = useState<SessionModeTargetIdentity | null>(null);
+  useSyncExternalStore(
+    subscribeSessionOptionOperations,
+    sessionOptionOperationStoreRevision,
+    sessionOptionOperationStoreRevision
+  );
+  const sharedBusy = isSessionOptionOperationBusy(session.id, TERMINAL_MODE_OPERATION_CHANNEL);
+  /** 终端配置写入口的冻结目标身份：与 Sheet 同一语义（host + 工具 + 实例 pid）。
+   *  缺证（host/tool 为空）时仍显式下发，由后端拒绝——绝不发裸 SID。 */
+  const targetIdentity = (): SessionModeTargetIdentity => ({
+    expectedHostId: currentConfirmedHostId(),
+    agentType: session.agentType ?? "",
+    expectedPid: session.pid,
+  });
+  const targetKey = sessionOptionTargetKey({
+    agentType: session.agentType,
+    pid: session.pid,
+  });
+  const currentTargetKeyRef = useRef(targetKey);
+  useLayoutEffect(() => {
+    currentTargetKeyRef.current = targetKey;
+  }, [targetKey]);
+  const viewTargetKey =
+    viewIdentity === null
+      ? null
+      : sessionOptionTargetKey({
+          agentType: viewIdentity.agentType,
+          pid: viewIdentity.expectedPid,
+        });
+  // 同 SID 换工具/实例：立即作废旧视图与在途读票（迟到响应由 sequence 丢弃）。
+  useLayoutEffect(() => {
+    if (viewTargetKey !== null && viewTargetKey !== targetKey) {
+      readSequenceRef.current += 1;
+      setView(null);
+      setReady(false);
+      setViewIdentity(null);
+      setRechecking(false);
+    }
+  }, [targetKey, viewTargetKey]);
+  const needsRecheck = sessionOptionNeedsRecheck(
+    session.id,
+    TERMINAL_MODE_OPERATION_CHANNEL,
+    targetKey
+  );
+
+  const recheck = async () => {
+    const epoch = currentPairingEpoch();
+    const requestSession = session.id;
+    const sequence = ++readSequenceRef.current;
+    const channel = TERMINAL_MODE_OPERATION_CHANNEL;
+    // 核对只用**原视图/原锁**的身份与目标键；当前 props 换目标时不拿新身份去清旧锁。
+    const identity = viewIdentity ?? targetIdentity();
+    const recheckTargetKey = viewTargetKey ?? targetKey;
+    if (isSessionOptionOperationBusy(session.id, channel)) return;
+    const revision = sessionOptionRecheckRevision(session.id, channel, recheckTargetKey);
+    const operationRevision = sessionOptionOperationRevision(session.id, channel);
+    const fields = sessionOptionRecheckFields(session.id, channel, recheckTargetKey);
+    const targets = sessionOptionRecheckTargets(session.id, channel, recheckTargetKey);
+    const relativeFrom = sessionOptionRecheckRelativeFrom(session.id, channel, recheckTargetKey);
+    const ticket = beginSessionOptionRead(session.id, channel);
+    setRechecking(true);
+    try {
+      const next = await fetchSessionMode(session.id, identity);
+      if (
+        sessionRef.current !== requestSession ||
+        sequence !== readSequenceRef.current ||
+        !isPairingEpochCurrent(epoch) ||
+        currentTargetKeyRef.current !== recheckTargetKey ||
+        isSessionOptionOperationBusy(session.id, channel) ||
+        sessionOptionOperationRevision(session.id, channel) !== operationRevision ||
+        !shouldAcceptSessionOptionRead(ticket)
+      )
+        return;
+      const groups = modeGroups(next);
+      // **C08**：待核对字段必须逐字段比对本次提交目标，且来源只能是屏读；
+      // 「读到某个非空值」或「上次切换记忆」都不能解锁。
+      // **三种核对策略共用**（P1 复审）：committed 命中目标档；uncommitted 读到
+      // 任何权威非 null（原档即恢复）；unknown 必须有基线且已离开基线。
+      const policy = sessionOptionRecheckPolicy(session.id, channel, recheckTargetKey);
+      const fieldsVerified = fields.every((key) => {
+        const group = next.groups?.find((candidate) => candidate.id === key);
+        if (group === undefined) return false;
+        if (group.currentSource === "memory" || group.currentSource === "null") return false;
+        return modeRecheckSatisfied(policy, group.current, targets[key], relativeFrom[key]);
+      });
+      if (groups.length === 0 || groups.some((group) => group.current === null) || !fieldsVerified)
+        return;
+      setView(next);
+      setViewSession(requestSession);
+      setViewEpoch(epoch);
+      setViewIdentity(identity);
+      setReady(true);
+      setSessionOptionNeedsRecheck(
+        session.id,
+        channel,
+        epoch,
+        false,
+        revision,
+        [],
+        {},
+        recheckTargetKey
+      );
+    } catch {
+      // 读取失败时保留待核对锁，可再次尝试。
+    } finally {
+      if (sessionRef.current === requestSession && sequence === readSequenceRef.current)
+        setRechecking(false);
+    }
+  };
 
   useEffect(() => {
     let alive = true;
-    fetchSessionMode(session.id)
+    const sequence = ++readSequenceRef.current;
+    const epoch = currentPairingEpoch();
+    const identity = targetIdentity();
+    const identityKey = targetKey;
+    const ticket = beginSessionOptionRead(session.id, TERMINAL_MODE_OPERATION_CHANNEL);
+    fetchSessionMode(session.id, identity)
       .then((v) => {
-        if (alive) setView(v);
+        if (
+          alive &&
+          sequence === readSequenceRef.current &&
+          currentTargetKeyRef.current === identityKey &&
+          isPairingEpochCurrent(epoch) &&
+          shouldAcceptSessionOptionRead(ticket)
+        ) {
+          setView(v);
+          setViewSession(session.id);
+          setViewEpoch(epoch);
+          setViewIdentity(identity);
+        }
       })
       .catch(() => {
         /* 拉取失败静默自隐（approve/question 同惯例） */
       })
       .finally(() => {
-        if (alive) setReady(true);
+        if (
+          alive &&
+          sequence === readSequenceRef.current &&
+          isPairingEpochCurrent(epoch) &&
+          currentTargetKeyRef.current === identityKey
+        )
+          setReady(true);
       });
     return () => {
       alive = false;
     };
-  }, [session.id]);
+  }, [session.id, pairingEpoch, targetKey]);
 
   // 后端是否下发了结构表（旧后端没有 → 前端合成的单轴视图，POST 不带 `group`）。
   // 抽成**布尔**再进依赖数组：直接依赖 `view?.groups` 会让 useCallback 的依赖
@@ -66,15 +275,88 @@ export default function ModeBar({ session }: { session: { id: string } }) {
 
   const handleSwitch = useCallback(
     async (target: MamMode, group?: ModeGroupId) => {
-      setBusy(true);
+      const pairingEpochAtStart = currentPairingEpoch();
+      // **冻结视图身份**：点击、锁查、GET、POST 全部用载入该视图的身份/目标键；
+      // props 已换目标（视图待作废）时拒绝写入。
+      if (viewIdentity === null || viewTargetKey === null || viewTargetKey !== targetKey) return;
+      const switchTargetKey = viewTargetKey;
+      const switchIdentity = viewIdentity;
+      if (
+        !isPairingEpochCurrent(viewEpoch) ||
+        currentTargetKeyRef.current !== switchTargetKey ||
+        sessionOptionNeedsRecheck(session.id, TERMINAL_MODE_OPERATION_CHANNEL, switchTargetKey)
+      )
+        return;
+      const operation = beginSessionOptionOperation(session.id, TERMINAL_MODE_OPERATION_CHANNEL);
+      if (operation === null) return;
+      setBusyOwner({ id: operation.id, epoch: pairingEpochAtStart, sessionId: session.id });
+      onBusyChange?.(true);
       setError(null);
       setReceipt(null);
+      // F09 修复轮 4：回执直接上报（不走 effect）——旧条可能在本 POST 返回前被
+      // composer 工具带接管卸载，effect 不会再有机会跑；父层会话级状态仍能收到。
+      const reportError = (text: string) => {
+        setError(text);
+        onReceiptChange?.({ kind: "error", text, operationId: operation.id });
+      };
+      const reportReceipt = (text: string, kind: "ok" | "error") => {
+        setReceipt(text);
+        onReceiptChange?.({ kind, text, operationId: operation.id });
+      };
+      // 旧后端没有结构表时不发送合成的 group。
+      const g = hasServerGroups ? group : undefined;
+      const groupKey: ModeGroupId = g ?? "mode";
+      const activeGroup = view ? modeGroups(view).find((item) => item.id === groupKey) : undefined;
+      const relative = activeGroup?.step === true;
+      const lockTargets = relative ? {} : { [groupKey]: target };
+      // 相对 step 的基线必须取**权威**当前档：旧后端无 `currentSource` 字段
+      // （undefined = 权威，同 `isAuthoritativeModeObservation`），不得因为字段
+      // 缺失就把基线记成 null——那会让 unknown 策略在登记时就没有基线可用。
+      const relativeFrom = relative
+        ? {
+            [groupKey]:
+              activeGroup !== undefined && isAuthoritativeModeObservation(activeGroup.currentSource)
+                ? activeGroup.current
+                : null,
+          }
+        : {};
+      // **P1 复审（无基线不发键）**：step 是相对动作，落点由「操作前是哪一档」决定。
+      // 当前档未知（无权威基线）时若 POST 响应丢失，锁既无目标档也无基线——
+      // 之后任何屏读都无法证明本次动作的落点，用户只能永久困在锁里，或被迫
+      // 接受「读到任意档就放行」的误重发口径。因此在发键**之前**拒绝：
+      // 不发键、不留锁，并给出明确的终端人工路径（当前档读回后即可正常操作）。
+      // 注：`setBusyOwner(null)` 用函数式条件清理，避免误清新 owner。
+      if (relative && relativeFrom[groupKey] === null) {
+        finishSessionOptionOperation(operation);
+        setBusyOwner((current) => (current?.id === operation.id ? null : current));
+        if (sessionRef.current === session.id) onBusyChange?.(false);
+        reportError(i18n.t("mobile.mode.unknownCurrentNoBaseline"));
+        return;
+      }
       try {
-        // 旧后端（无 groups 字段）回落出来的那组是前端**合成的**——它的 id 不是
-        // 后端给的，故不带 `group` 发（后端按 target 自行归组，与旧调用逐字一致）
-        const g = hasServerGroups ? group : undefined;
-        const res = await sessionModeSwitch(session.id, target, g);
+        if (!isPairingEpochCurrent(pairingEpochAtStart)) return;
+        const res = await sessionModeSwitch(session.id, target, g, switchIdentity);
+        if (sessionRef.current !== session.id || !isPairingEpochCurrent(pairingEpochAtStart))
+          return;
         if (res.status === "key_sent") {
+          if (!res.verified) {
+            // 未核实投递 = 可能已写且未确认：登记同一把目标级写锁，Sheet/重挂的
+            // 第二入口在核对前不得再写。**策略 unknown**（P1 复审）：投递已发出
+            // 但核验不通过，提交状态不明——无基线旧档不得解锁。
+            const groupKey: ModeGroupId = g ?? "mode";
+            setSessionOptionNeedsRecheck(
+              session.id,
+              TERMINAL_MODE_OPERATION_CHANNEL,
+              pairingEpochAtStart,
+              true,
+              undefined,
+              [groupKey],
+              lockTargets,
+              switchTargetKey,
+              relativeFrom,
+              "unknown"
+            );
+          }
           if (res.verified) {
             // 回读命中：回执 + 重拉一次 GET 刷新显示（**不拿回执字段去改本地状态**：
             // 回执只描述该组那一刻的观测，直接采信会把「屏读快照」当成结构表；
@@ -84,9 +366,25 @@ export default function ModeBar({ session }: { session: { id: string } }) {
             // wire 对位：observed（核验末拍屏读档）有值也不改本地状态——卡面以
             // 重拉 GET 为准。2026-10-10 用户指令后「已在目标档（零投递）」态已
             // 不存在（点切换必然发键），hint 只剩命中/不符/未生效三态。
-            setReceipt(res.hint ?? i18n.t("mobile.mode.switched"));
+            reportReceipt(res.hint ?? i18n.t("mobile.mode.switched"), "ok");
             try {
-              setView(await fetchSessionMode(session.id));
+              const sequence = ++readSequenceRef.current;
+              const ticket = beginSessionOptionRead(
+                session.id,
+                TERMINAL_MODE_OPERATION_CHANNEL,
+                operation
+              );
+              const next = await fetchSessionMode(session.id, switchIdentity);
+              if (
+                sessionRef.current === session.id &&
+                isPairingEpochCurrent(pairingEpochAtStart) &&
+                sequence === readSequenceRef.current &&
+                shouldAcceptSessionOptionRead(ticket)
+              ) {
+                setView(next);
+                setViewSession(session.id);
+                setViewEpoch(pairingEpochAtStart);
+              }
             } catch {
               /* 回读失败不清回执（切换本身已投递且已核实） */
             }
@@ -94,22 +392,68 @@ export default function ModeBar({ session }: { session: { id: string } }) {
             // 红线 4：不假装成功——原样透出后端 hint（含「预期/实际」或「请人工核对」）。
             // T5：observed 非空且 verified=false 时，后端 hint 已含「屏已切换至 X
             // （预期 Y）」——这里只透传，**不重复拼接** observed 的档名。
-            setReceipt(res.hint ?? i18n.t("mobile.mode.sentVerifyHint"));
+            reportReceipt(res.hint ?? i18n.t("mobile.mode.sentVerifyHint"), "error");
           }
         } else {
-          setError(formatInvokeError(res.error, i18n.t));
+          const policy = modeRecheckPolicy(res);
+          if (policy !== null) {
+            const groupKey: ModeGroupId = g ?? "mode";
+            // **三种核对策略共用**（P1 复审）：committed 要求命中目标档；
+            // uncommitted 只需任何权威非 null 值（原档亦可）；
+            // unknown 保存目标 + 操作前基线——无基线旧档不能解锁，但读到本次
+            // 目标档（提交确实落地）可解锁；相对动作退为「离开基线」。
+            setSessionOptionNeedsRecheck(
+              session.id,
+              TERMINAL_MODE_OPERATION_CHANNEL,
+              pairingEpochAtStart,
+              true,
+              undefined,
+              [groupKey],
+              policy === "uncommitted" ? {} : lockTargets,
+              switchTargetKey,
+              policy === "uncommitted" ? {} : relativeFrom,
+              policy
+            );
+          }
+          // 第十轮复审 Important 2：失败回执的**已写阶段**与独立复位警告必须可见
+          // （错误码本地化会替换整句，阶段事实不能只靠 error 文案）。
+          const stage = res.writtenStage ?? null;
+          const base = formatInvokeError(res.error, i18n.t);
+          const warning = res.releaseWarning ? `${i18n.t("mobile.mode.releaseWarning")}` : "";
+          const stageNote = stage ? i18n.t(`mobile.mode.writtenStage.${stage}`) : "";
+          reportError([stageNote, base, warning].filter(Boolean).join("；"));
         }
       } catch (e) {
+        if (sessionRef.current !== session.id || !isPairingEpochCurrent(pairingEpochAtStart))
+          return;
+        if (classifyTerminalModeWriteError(e) === "unknown") {
+          const groupKey: ModeGroupId = g ?? "mode";
+          // **POST 发出后异常/响应丢失 = 提交状态未知**（P1 复审）：不能落 legacy
+          // （legacy 在 null 基线下接受任意非空读数，读到旧档就会解锁并再发一次）。
+          // 明确 unknown 策略：命中本次目标档或确认离开操作前基线才解锁。
+          setSessionOptionNeedsRecheck(
+            session.id,
+            TERMINAL_MODE_OPERATION_CHANNEL,
+            pairingEpochAtStart,
+            true,
+            undefined,
+            [groupKey],
+            lockTargets,
+            switchTargetKey,
+            relativeFrom,
+            "unknown"
+          );
+        }
         if (e instanceof ApiError) {
           if (e.status === 404 && e.data?.error === "no_session") {
-            setError(i18n.t("mobile.mode.sessionEnded"));
+            reportError(i18n.t("mobile.mode.sessionEnded"));
           } else if (e.status === 409 && e.data?.error === "no_mechanism") {
-            setError(i18n.t("mobile.mode.noMechanism"));
+            reportError(i18n.t("mobile.mode.noMechanism"));
           } else if (e.status === 409 && e.data?.error === "blocked_by_dialog") {
             // 丁T3 §2.7 对话框在场红线（裁8/9，问题 5）：控制类注入被拒——后端
             // 屏读见编号选项对话框，切换键/斜杠命令会落进对话框（实机连点 17 次
             // 全变「选第一项」）。文案用后端下发的 reason（单一来源），缺省给同义兜底
-            setError(
+            reportError(
               typeof e.data?.reason === "string"
                 ? e.data.reason
                 : i18n.t("mobile.mode.blockedByDialog")
@@ -117,38 +461,123 @@ export default function ModeBar({ session }: { session: { id: string } }) {
           } else if (e.status === 409 && e.data?.error === "blocked_by_question") {
             // E3② 待决拦截（硬）：kimi 问答待决时切档注入（含回车）会误选答案——
             // 后端整条拒绝；文案用后端 reason（单一来源）
-            setError(
+            reportError(
               typeof e.data?.reason === "string"
                 ? e.data.reason
                 : i18n.t("mobile.mode.blockedByQuestion")
             );
+          } else if (e.status === 409 && e.data?.error === "macos_interaction_read_only") {
+            reportError(macosReadOnlyCopy(e));
           } else if (e.status === 409 && e.data?.error === "app_form_pending") {
             // Task 15 止血门（2026-10-12）：codex APP 会话的模式/权限写动作走协议
             // 通道（开发中）——后端在屏读与注入之前整条拒绝。取值逻辑走单点
             // [`appFormPendingCopy`]（reason 优先、常量兜底，与问答/审批侧**同一实现**）。
             // 不消费这条码的话用户只会看到「session-mode/switch 409」这种无意义串
-            setError(appFormPendingCopy(e));
+            reportError(appFormPendingCopy(e));
           } else {
-            setError(formatInvokeError(e.message, i18n.t));
+            reportError(formatInvokeError(e.message, i18n.t));
           }
         } else {
-          setError(String(e));
+          reportError(String(e));
         }
       } finally {
-        setBusy(false);
+        finishSessionOptionOperation(operation);
+        setBusyOwner((current) => (current?.id === operation.id ? null : current));
+        if (sessionRef.current === session.id && isPairingEpochCurrent(pairingEpochAtStart))
+          onBusyChange?.(false);
       }
     },
-    [session.id, hasServerGroups]
+    [
+      session.id,
+      session.agentType,
+      session.pid,
+      hasServerGroups,
+      onReceiptChange,
+      onBusyChange,
+      viewEpoch,
+      targetKey,
+      viewIdentity,
+      viewTargetKey,
+      view,
+    ]
   );
-
-  // 未就绪 / 拉取失败 / 无实测机制：不渲染
-  if (!ready || view === null || view.switchKind === "unsupported") return null;
 
   // T10：本组件是**状态条**（非「等待用户输入」交互卡，任务书 §2.2 的容器契约
   // 针对 ApproveCard/QuestionCard 两类交互卡），故保留自身的横向布局；但**取色
   // 走统一 token**（InteractiveCard 的 mode 档）——四套界面同一套设计语言
   const t = toneTokens("mode");
+
+  // Task 13（Important 8）：无视图（未就绪 / 拉取失败 / 换会话）与「宿主不支持」
+  // 两态共用**同一棵 JSX 树**（外层 div + 提示 span + 重读按钮，节点类型与位置
+  // 逐一对应）。首读落地从 pending 切到 unsupported 时 React 因而**复用同一个按钮
+  // DOM 节点**：测试/用户在首读前拿到的按钮引用不会变成游离节点，点击仍能触发
+  // recheck（C08 核对所有权靠这条入口解锁；节点被替换会静默丢点击，实测已复现）。
+  // 文案分开：unsupported = 宿主不支持（终态但可重读恢复）；空视图 = 待核对锁。
+  const noView =
+    !ready || viewSession !== session.id || viewEpoch !== pairingEpoch || view === null;
+  const unsupported = !noView && view.switchKind === "unsupported";
+  if (noView || unsupported) {
+    if (noView && !needsRecheck) return null;
+    return (
+      <div
+        data-testid="mode-bar"
+        data-mode={view?.current ?? "unknown"}
+        data-recheck-kind={unsupported ? "unsupported" : "pending"}
+        className={`flex flex-wrap items-center gap-2 px-2 py-1 ${t.box}`}
+      >
+        <span
+          data-testid={unsupported ? "mode-unsupported-hint" : "mode-pending-hint"}
+          className="text-[11px] text-amber-700 dark:text-amber-400"
+        >
+          {unsupported ? i18n.t("mobile.mode.unsupportedHint") : ""}
+        </span>
+        <button
+          type="button"
+          data-testid="session-options-recheck"
+          disabled={rechecking || sharedBusy}
+          onClick={() => void recheck()}
+        >
+          {i18n.t(
+            rechecking ? "mobile.sessionOptions.rechecking" : "mobile.sessionOptions.recheck"
+          )}
+        </button>
+      </div>
+    );
+  }
+
   const groups = modeGroups(view);
+
+  // 可恢复的「暂时读不到证据」：有切换机制但本轮屏读未命中（顶层 current=null
+  // 且所有组 current=null）。此时逐档按钮仍可盲切（既有行为不变），但同时给一个
+  // 手动重读入口——用户清掉终端弹框/等屏读恢复后即可一键核对，不必等轮询。
+  const evidenceMissing =
+    view.current === null && groups.length > 0 && groups.every((group) => group.current === null);
+  if (view.writeSupported === false) {
+    return (
+      <div
+        data-testid="mode-bar"
+        data-mode={view.current ?? "unknown"}
+        className={`flex flex-wrap items-center gap-2 px-2 py-1 ${t.box}`}
+      >
+        {groups.map((group) => (
+          <span
+            key={group.id}
+            data-testid={`mode-current-${group.id}`}
+            className="text-xs font-semibold text-[var(--tx)]"
+          >
+            {groups.length > 1 ? `${group.label}: ` : ""}
+            {group.currentLabel ?? i18n.t("mobile.mode.unknown")}
+          </span>
+        ))}
+        <span
+          data-testid="mode-readonly-hint"
+          className="text-[11px] text-amber-700 dark:text-amber-400"
+        >
+          {i18n.t("mobile.errors.macosInteractionReadOnly")}
+        </span>
+      </div>
+    );
+  }
   // E3④ 待决置灰：终端问答待决时切档注入（含回车）会被问答框误消费
   // （codex 交默认答案 / kimi 误选推进待决态）→ 全部按钮禁用 + 原因文案。
   // undefined（旧后端）= 未知，不置灰（与后端「无法判定放行」同一取向）
@@ -167,10 +596,37 @@ export default function ModeBar({ session }: { session: { id: string } }) {
           key={g.id}
           group={g}
           showGroupLabel={groups.length > 1}
-          busy={busy || questionPending}
+          busy={
+            (busyOwner?.epoch === pairingEpoch && busyOwner.sessionId === session.id) ||
+            sharedBusy ||
+            needsRecheck ||
+            questionPending
+          }
           onSwitch={(target) => handleSwitch(target, g.id)}
         />
       ))}
+      {(needsRecheck || evidenceMissing) && (
+        <>
+          {evidenceMissing && !needsRecheck && (
+            <span
+              data-testid="mode-evidence-missing-hint"
+              className="text-[11px] text-amber-700 dark:text-amber-400"
+            >
+              {i18n.t("mobile.mode.evidenceMissingHint")}
+            </span>
+          )}
+          <button
+            type="button"
+            data-testid="session-options-recheck"
+            disabled={rechecking || sharedBusy}
+            onClick={() => void recheck()}
+          >
+            {i18n.t(
+              rechecking ? "mobile.sessionOptions.rechecking" : "mobile.sessionOptions.recheck"
+            )}
+          </button>
+        </>
+      )}
       {questionPending && (
         <span
           data-testid="mode-question-pending-hint"
@@ -179,12 +635,15 @@ export default function ModeBar({ session }: { session: { id: string } }) {
           {i18n.t("mobile.mode.questionPendingHint")}
         </span>
       )}
-      {error !== null && (
+      {/* F09 修复轮 5：提供 onReceiptChange 时，回执的唯一展示源是父层会话级
+          status-row（旧条卸载/重挂都不丢、也不与 SessionDetail 的补显重复）；
+          独立使用（无回调）时保持原有内联显示。 */}
+      {onReceiptChange === undefined && error !== null && (
         <span data-testid="mode-error" className="text-[11px] text-rose-600 dark:text-rose-400">
           {error}
         </span>
       )}
-      {receipt !== null && (
+      {onReceiptChange === undefined && receipt !== null && (
         <span
           data-testid="mode-receipt"
           className="text-[11px] text-emerald-600 dark:text-emerald-400"
@@ -217,7 +676,7 @@ export default function ModeBar({ session }: { session: { id: string } }) {
  * 到 T4 后它就变成**永不执行的死代码**——本仓既往的口径漂移大多源于这种「过渡期硬
  * 编码」。过渡期的正确做法是**如实告知**：旧后端 + codex 时 ModeBar 只回显不给切换
  * 入口，用户在终端操作或升级后端即可。 */
-function modeGroups(view: SessionModeView): ModeGroupView[] {
+export function modeGroups(view: SessionModeView): ModeGroupView[] {
   if (view.groups !== undefined && view.groups.length > 0) return view.groups;
   // 旧后端回落：单轴 + 顶层 current。tiers 空（旧后端不下发档位表）——
   // `slashCommand` 的旧后端（codex）因此失去逐档按钮（见上方如实边界）。
@@ -439,13 +898,25 @@ function ModeGroupRow({
               <span
                 key={t.mode}
                 data-testid={`mode-tier-disabled-${group.id}-${t.mode}`}
-                title={t.reason ?? undefined}
+                title={
+                  t.reason === "terminal_input_required"
+                    ? i18n.t("mobile.question.terminalInputRequired")
+                    : (t.reason ?? undefined)
+                }
                 className="rounded-full border border-dashed border-[var(--cb)]/40 px-2 py-0.5 text-[11px] text-[var(--mut)]"
               >
                 {i18n.t("mobile.mode.tierUnavailable", { label: t.label })}
               </span>
             );
           })}
+        </span>
+      )}
+      {group.tiers.some((tier) => tier.reason === "terminal_input_required") && (
+        <span
+          data-testid={`mode-terminal-input-required-${group.id}`}
+          className="text-[11px] text-[var(--mut)]"
+        >
+          {i18n.t("mobile.question.terminalInputRequired")}
         </span>
       )}
       {/* 裁7 退役旧档说明行已删（2026-10-10 二版用户指令）：chips 高亮已承载全部

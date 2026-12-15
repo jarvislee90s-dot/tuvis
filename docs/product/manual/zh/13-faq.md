@@ -18,7 +18,7 @@ Claude Code、Codex CLI、OpenCode、OpenClaw、Kimi Code、WorkBuddy、ZCode、
 
 ### 为什么有的工具功能少（比如发不了消息）？
 
-各工具的开放程度不同：像 OpenClaw / WorkBuddy 这类黑盒形态工具没有外部写通道，只能监控不能注入；手机注入目前只对 Claude Code / Codex CLI / OpenCode / Kimi Code 四家开放（试验性）。兔维斯如实呈现差异，不假装统一，逐工具能力见[第 01 章](./01-overview.md)的矩阵。
+发送、创建、恢复、停止和审批分别按平台、启动方式及当前实例核验。WorkBuddy 仅可阅读会话，OpenClaw 仅可在看板监控。详见[手机看板与远程操控](./08-mobile-remote.md)。
 
 ### 更新从哪里来？
 

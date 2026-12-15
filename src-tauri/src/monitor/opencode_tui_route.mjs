@@ -1,8 +1,8 @@
 // 兔维斯 OpenCode TUI 路由观察插件（R1 来源；R0b §9 实测形态；H03 追加 echo-challenge ack）
 //
-// 装载形态：<config>/opencode/plugins/tuvis-route-observer/tui.mjs
-// （v2.2.5 对 <config>/plugins/ 下每个子目录自动发现；**不改 config**、无驻留——
-//  TUI 退出时插件与 HTTP 服务共亡）
+// 装载形态：<OpenCode 配置目录>/plugins/tuvis-route-observer/tui.mjs
+// （v2.4.1 loader 枚举配置目录下 plugin/ 与 plugins/，接受目录；**不改 config**、
+//  无驻留——TUI 退出时插件与 HTTP 服务共亡）
 //
 // 读数通道（R0b §9.3 实测）：
 //   GET /health  → {"boot":"<本次 TUI 进程 boot UUID>","pid":<TUI pid>}
@@ -43,6 +43,11 @@ import http from "node:http";
 import fs from "node:fs";
 import os from "node:os";
 import crypto from "node:crypto";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+
+// 安装器把资产摘要嵌入源码。已加载的模块不再读磁盘，原地升级不会改变这里的值。
+const loadedId = "__TUVIS_OBSERVER_LOADED_ID__";
 
 const REGISTRATION_DIR = `${os.homedir()}/.tuvis/opencode-tui`;
 // 探针控制文件（兔维斯写门 → 插件；不带 .json 后缀，观察采集只枚举 *.json）。
@@ -65,12 +70,21 @@ export default {
     }
     // 同一 TUI 进程可能复用模块并再次 setup，每次启用都需要独立身份。
     const BOOT = crypto.randomUUID();
+    // Windows 只做观察（看板读取）：原生 echo-challenge 不属于已验证旧终端能力，
+    // 不得在 Windows 写探针会话标题。macOS 保留原生 ack 循环。
+    const nativeEchoSupported = process.platform !== "win32";
+    let installRoot = null;
+    if (!nativeEchoSupported) {
+      try {
+        installRoot = path.resolve(fileURLToPath(import.meta.url), "../../..");
+      } catch {} // 无本地资产路径时不冒充已加载某个目录。
+    }
     // 探针控制文件缓存（每 tick 重读，文件极小；写门每轮 challenge 前重写 → 自愈陈旧）。
     function readProbeControl() {
       try {
         const raw = fs.readFileSync(
           `${REGISTRATION_DIR}/${process.pid}${PROBE_CONTROL_SUFFIX}`,
-          "utf8",
+          "utf8"
         );
         const parsed = JSON.parse(raw);
         if (
@@ -158,9 +172,12 @@ export default {
       }
     }
 
-    const ackTimer = data && client ? setInterval(() => {
-      ackTick().catch(() => {});
-    }, ACK_TICK_MS) : null;
+    const ackTimer =
+      nativeEchoSupported && data && client
+        ? setInterval(() => {
+            ackTick().catch(() => {});
+          }, ACK_TICK_MS)
+        : null;
     if (typeof ackTimer === "object" && ackTimer && typeof ackTimer.unref === "function") {
       ackTimer.unref();
     }
@@ -179,7 +196,15 @@ export default {
           route = null; // 读失败 → route=null → 消费侧按「未知」处理（不冒充首页）
         }
         res.writeHead(200, { "content-type": "application/json" });
-        res.end(JSON.stringify({ route, at: Date.now() }));
+        const observation = { route, at: Date.now() };
+        if (!nativeEchoSupported) {
+          // 取实际加载的资产位置，不以 Tuvis 或 TUI 的配置环境变量推测。
+          observation.installRoot = installRoot;
+          if (/^[a-f0-9]{64}$/.test(loadedId)) observation.loadedId = loadedId;
+          observation.boot = BOOT;
+          observation.pid = process.pid;
+        }
+        res.end(JSON.stringify(observation));
         return;
       }
       res.writeHead(404, { "content-type": "application/json" });
@@ -194,7 +219,7 @@ export default {
         fs.writeFileSync(
           registered,
           JSON.stringify({ pid: process.pid, boot: BOOT, port, at: Date.now() }),
-          { mode: 0o600 },
+          { mode: 0o600 }
         );
         fs.chmodSync(registered, 0o600);
       } catch {
@@ -207,13 +232,21 @@ export default {
       }
       if (registered) {
         try {
-          fs.rmSync(registered, { force: true });
+          // Windows 热重载可能先登记后继实例。旧实例只能撤销自己的 boot。
+          if (
+            nativeEchoSupported ||
+            JSON.parse(fs.readFileSync(registered, "utf8")).boot === BOOT
+          ) {
+            fs.rmSync(registered, { force: true });
+          }
         } catch {}
       }
-      // 尽力清理探针控制文件（下一轮写门会重写；异常退出由兔维斯残迹清理兜底）。
-      try {
-        fs.rmSync(`${REGISTRATION_DIR}/${process.pid}${PROBE_CONTROL_SUFFIX}`, { force: true });
-      } catch {}
+      // 仅 echo-challenge 路径接触探针控制文件。
+      if (nativeEchoSupported) {
+        try {
+          fs.rmSync(`${REGISTRATION_DIR}/${process.pid}${PROBE_CONTROL_SUFFIX}`, { force: true });
+        } catch {}
+      }
       try {
         server.close();
       } catch {}

@@ -131,8 +131,9 @@ use super::selection::build_selection_command_for_provider;
 use super::types::{
     codes, ActionContext, ActionReceipt, ActionState, ActiveWork, BoundTarget, CapabilitySource,
     CapabilityView, CollaborationMode, CommandPort, ControlAction, HeldQueueChoice, PendingPort,
-    PlanApprovalDecision, SelectionPort, SendAdmission, SendDelivery, SessionView, StopPort,
-    StopRequest, ZResult, ZcodeError, PROTOCOL_CLIENT_ID, WRITABLE_DISPATCH_STATES,
+    PlanApprovalDecision, QueueGuardedCall, SelectionPort, SendAdmission, SendDelivery,
+    SessionView, StopPort, StopRequest, WriteEligibility, WriteFact, ZResult, ZcodeError,
+    PROTOCOL_CLIENT_ID, WRITABLE_DISPATCH_STATES,
 };
 
 /// 官方发送方法名（`zcodeAgent.ts:937`、探针 `SendOnceLoop`）。
@@ -431,6 +432,22 @@ fn resolve_held_queue(
             && view.generation == target.bridge_generation()
             && view.ready
     });
+    // R04（C01-A2）：普通发送要求新鲜视图的队列投影**自相矛盾时**拒绝。
+    //
+    // 旧实现只看 `input_routing.mode == "choice" && !items.is_empty()`，于是：
+    // - `queue.known == false`（投影未解析/宿主未宣告）被当成「没有要处置的项」；
+    // - 丢条投影被当成完整队列。
+    // 但「宿主从不宣告 queue」的旧语义必须保留（空闲直发），故判据用
+    // `projection_consistent()`：它只在 `known` 且条目序列残损时拒绝，
+    // 不会把 `known=false` 的旧宿主一并打死。
+    //
+    // 需要「处置决定」的场景（choice + 非空）另由下面的 `requires_choice` 承接，
+    // 那里对 `known=false` 仍按既有语义（`None` 路由 → invalid_action）。
+    if let Some(view) = fresh {
+        if !view.queue.projection_consistent() {
+            return Err(ZcodeError::of(codes::NOT_READY));
+        }
+    }
     let requires_choice = fresh.is_some_and(|view| {
         view.input_routing
             .as_ref()
@@ -448,6 +465,14 @@ fn resolve_held_queue(
     let Some(view) = fresh else {
         return Err(ZcodeError::of(codes::NOT_READY));
     };
+    // R04（C01-A2）：处置比对的**依据**必须是自洽投影。
+    // 旧实现直接拿 `view.queue.items` 比 ID——丢条/重复 ID 的残缺投影会被当成
+    // 完整队列，与「同一份残缺投影自证一致」的插队路径同根。
+    // 这里放在 `fresh` 已确认之后（保留「无新鲜视图 = not_ready」的既有契约），
+    // 命中残损投影时同样按 not_ready 拒绝：这是「无法核对」而非「请求不合法」。
+    if !view.queue.projection_consistent() {
+        return Err(ZcodeError::of(codes::NOT_READY));
+    }
     if !requires_choice {
         return Err(invalid_action());
     }
@@ -662,6 +687,13 @@ fn queue_write_payload(
         return Err(ZcodeError::of(codes::STALE_GENERATION));
     }
     if !view.ready {
+        return Err(ZcodeError::of(codes::NOT_READY));
+    }
+    // **C01 / R04-A2**：队列项的撤回/重排/立即执行与恢复都按 `queue.items` 定位目标。
+    // 投影有未解析条目时，手机看到的队列比宿主少几条——此时的「目标项存在」
+    // 与「项序号」都不能作为写依据（同一条目可能已被丢弃或位置已变）。
+    // 统一在任何队列写帧之前按 not_ready 拒绝：这是「无法核对」，不是「请求不合法」。
+    if !view.queue.projection_consistent() {
         return Err(ZcodeError::of(codes::NOT_READY));
     }
     match action {
@@ -1076,19 +1108,76 @@ impl CommandSender {
                 queue_delivery,
                 false,
                 held_queue.as_ref(),
+                None,
+                false,
+                None,
             )
-            .await;
+            .await
+            .inspect_err(|error| {
+                // 直发同样已在 reserve_with_kind 建立原动作行。确证零帧必须按原 ID
+                // 持久收口；可能已写则继续保留 reserved/unknown，绝不释放重投。
+                if let PreparedDispatchError::BeforeWrite(cause) = &error {
+                    let receipt = ActionReceipt {
+                        action_id: ctx.action_id.clone(),
+                        session_id: target.session_id.clone(),
+                        generation: target.generation,
+                        state: ActionState::SendFailed,
+                        reason_code: Some(cause.code.clone()),
+                        send_admission: None,
+                    };
+                    if let Err(record_error) = self.actions.record_result(&receipt) {
+                        log::error!("zcode_actions: 直发写前拒绝的结算落账失败: {record_error:?}");
+                    }
+                }
+            })
+            .map_err(|error| match error {
+                // 普通发送不区分写前/写后阶段：沿用既有「端口错误」归类。
+                PreparedDispatchError::BeforeWrite(error)
+                | PreparedDispatchError::MayHaveWritten(error) => error,
+            })?;
         self.record(&receipt);
         Ok(receipt)
     }
 
+    /// `stop_already_confirmed`：本插队事务的**停止已经写出并确认**。
+    ///
+    /// 它改变「确证零 send」的结算语义（C01 / R04，review 第 5 轮 Blocker 2）：
+    /// - `false`（空闲直发）：零 send = 动作失败，本地项回排队即可；
+    /// - `true`（停止已确认）：零 send 不得落 `Failed` 并清掉人工复核屏障——
+    ///   前序回合已经被打断，用户需要知道「停都停了、消息没发」，按 `Unknown`
+    ///   留队。因此这里返回 `BeforeWrite(INVALID_ACTION)`，由服务层既有的
+    ///   「确认停止后写前拒发」分支收口（operation Unknown + item Queued）。
+    #[cfg(test)]
     pub(crate) async fn execute_prepared_send(
         &self,
         ctx: &ActionContext,
         target: &BoundTarget,
         prepared: &PreparedSend,
         held_queue: Option<&HeldQueueChoice>,
+        expected_queue: Option<&super::local_queue::types::PriorityQueueExpectation>,
+        stop_already_confirmed: bool,
     ) -> PreparedResult<ActionReceipt> {
+        self.execute_prepared_send_with_deadline(
+            ctx,
+            target,
+            prepared,
+            held_queue,
+            expected_queue,
+            (stop_already_confirmed, None),
+        )
+        .await
+    }
+
+    pub(crate) async fn execute_prepared_send_with_deadline(
+        &self,
+        ctx: &ActionContext,
+        target: &BoundTarget,
+        prepared: &PreparedSend,
+        held_queue: Option<&HeldQueueChoice>,
+        expected_queue: Option<&super::local_queue::types::PriorityQueueExpectation>,
+        send_state: (bool, Option<tokio::time::Instant>),
+    ) -> PreparedResult<ActionReceipt> {
+        let (stop_already_confirmed, deadline) = send_state;
         let action = ControlAction::Send {
             session_id: target.session_id.clone(),
             generation: target.generation,
@@ -1127,6 +1216,20 @@ impl CommandSender {
         {
             return Err(ZcodeError::of(codes::NOT_READY).into());
         }
+        // F06 轮 2 / C01（review Major 2）：插队发送在 reserve/发送信封前用
+        // **命令层新鲜视图**再核一次官方队列身份与处置资格。期待值来自服务层同一份
+        // 动作前视图；失配按既有 BeforeWrite 收口（零 send 帧、零预留）。
+        //
+        // 复核顺序**先于** `resolve_held_queue`：那条公共校验在残损/未知队列时返回
+        // `NOT_READY`，而服务层只把「停止已确认后、插队 BeforeWrite(INVALID_ACTION)」
+        // 收口为需要人工核对的 `Unknown`。若让公共校验抢先退出，同样的
+        // 「停止已完成、最终写前发现漂移」会被结算成 `Failed`，掩盖了「停止已经发生」
+        // 这个不可回退的事实。手动/自动排水发送不携带期待值，契约不变。
+        if let Some(expected) = expected_queue {
+            if !expected.matches(&fresh) {
+                return Err(ZcodeError::of(codes::INVALID_ACTION).into());
+            }
+        }
         let held = resolve_held_queue(held_queue, Some(&fresh), target)?;
         let summary = audit_summary(action.kind(), &params);
         match self
@@ -1144,8 +1247,31 @@ impl CommandSender {
                 false,
                 true,
                 held.as_ref(),
+                expected_queue,
+                stop_already_confirmed,
+                deadline,
             )
-            .await;
+            .await
+            .inspect_err(|error| {
+                // **第 7 轮复审 Major ③**：动作行已在上面 `reserve_with_kind` 建立。
+                // 若直接 `?` 退出，这行会停在 `reserved` → 同 actionId 重放会读到
+                // Unknown，而我们其实**确知 0 帧**。这里先把「确证未写」记进去。
+                if let PreparedDispatchError::BeforeWrite(cause) = &error {
+                    let receipt = ActionReceipt {
+                        action_id: ctx.action_id.clone(),
+                        session_id: target.session_id.clone(),
+                        generation: target.generation,
+                        state: ActionState::SendFailed,
+                        reason_code: Some(cause.code.clone()),
+                        send_admission: None,
+                    };
+                    if let Err(record_error) = self.actions.record_result(&receipt) {
+                        log::error!(
+                            "zcode_actions: 写前拒绝的结算落账失败（action 行可能停在 reserved）: {record_error:?}"
+                        );
+                    }
+                }
+            })?;
         self.actions
             .record_result(&receipt)
             .map_err(PreparedDispatchError::MayHaveWritten)?;
@@ -1357,12 +1483,29 @@ impl CommandSender {
     /// 同一目标并复核 session/generation/id → 预留 → 恰一帧 `type=stop`。
     /// 授权失败一律冻结码上抛（零帧零行）；**永不**先合成 `sendText`，无第二帧、
     /// 无重试、无 CLI 降级。
+    #[cfg(test)]
     pub(crate) async fn execute_stop_staged(
         &self,
         ctx: &ActionContext,
         target: &BoundTarget,
         action: &ControlAction,
+        expected_queue: Option<&super::local_queue::types::PriorityQueueExpectation>,
     ) -> PreparedResult<ActionReceipt> {
+        self.execute_stop_staged_with_deadline(ctx, target, action, expected_queue, None)
+            .await
+    }
+
+    pub(crate) async fn execute_stop_staged_with_deadline(
+        &self,
+        ctx: &ActionContext,
+        target: &BoundTarget,
+        action: &ControlAction,
+        expected_queue: Option<&super::local_queue::types::PriorityQueueExpectation>,
+        deadline: Option<tokio::time::Instant>,
+    ) -> PreparedResult<ActionReceipt> {
+        if deadline.is_some_and(|end| tokio::time::Instant::now() >= end) {
+            return Err(ZcodeError::of(codes::NOT_READY).into());
+        }
         self.check_action(ctx, target, action)?;
         let ControlAction::Stop {
             expected_foreground_execution_id,
@@ -1394,6 +1537,14 @@ impl CommandSender {
         // 确认基线只取写前复核视图的**已知** revision：没有水位就没有因果证据，
         // 绝不把 0 当基线（否则后续任一 revision 都会被误当成「前进」）。
         let baseline_revision = confirm_view.revision;
+        // F06：插队停止在最终写 stop 帧前再核一次官方队列身份/处置。期待值来自
+        // 插队服务在同一份新鲜视图上的 CAS；失配按既有 BeforeWrite 收口（零 stop
+        // 帧、零预留）。手动停止不携带期待值，契约不变。
+        if let Some(expected) = expected_queue {
+            if !expected.matches(&confirm_view) {
+                return Err(ZcodeError::of(codes::INVALID_ACTION).into());
+            }
+        }
         // 写即将发生：此时才预留（审计只记类别与计数，守卫 id 不进审计）。
         match self.reserve_action(ctx, target, action)? {
             None => {}
@@ -1404,17 +1555,115 @@ impl CommandSender {
             "sessionId": target.session_id, "type": STOP_TYPE,
             "payload": { "expectedForegroundExecutionId": execution_id }, "issuedAt": now_ms(),
         });
-        let ack = self
-            .bridge
-            .call(
-                target,
-                AGENT_CHANNEL,
-                AGENT_SEND_COMMAND_METHOD,
-                vec![envelope],
-                self.ack_timeout,
-            )
-            .await
-            .map_err(PreparedDispatchError::MayHaveWritten)?;
+        // C01（review Blocker 1）：插队停止把队列身份一路带到真正写帧前。
+        // `confirm_view` 复核与 actor 写帧之间仍有窗口；带期待值时 actor 在
+        // 同一临界区内完成「复核 + 编码 + relay 入队」。
+        //
+        // 结果按**类型**分流（不按错误码猜）：`NotSubmitted` = 确证零写 → `BeforeWrite`；
+        // `Submitted` = 已入写队列，其后任何失败（含 ACK 超时）一律 `MayHaveWritten`。
+        let ack = match expected_queue {
+            Some(expected) => {
+                let call = self
+                    .bridge
+                    .call_with_queue_expectation(
+                        target,
+                        AGENT_CHANNEL,
+                        AGENT_SEND_COMMAND_METHOD,
+                        vec![envelope],
+                        self.ack_timeout,
+                        &expected.item_ids,
+                        expected.required_choice(),
+                        // C01：停止的目标回合一路带到 writer 前复核；回合已换/已停 → 零停。
+                        super::types::WriteEligibility {
+                            expected_foreground_execution_id: Some(execution_id.clone()),
+                            requires_idle_input: false,
+                            deadline,
+                        },
+                    )
+                    .await;
+                match call {
+                    super::types::QueueGuardedCall::NotSubmitted(error) => {
+                        // C01：动作行已在上面预留；确证零写必须落成确定失败回执，
+                        // 否则同 actionId 重放会读到 `reserved` → Unknown，冒充「可能已写」。
+                        let receipt = self.make_receipt(
+                            ctx,
+                            target,
+                            ActionState::SendFailed,
+                            Some(error.code.clone()),
+                        );
+                        self.record(&receipt);
+                        return Err(PreparedDispatchError::BeforeWrite(error));
+                    }
+                    super::types::QueueGuardedCall::Written(result) => match result {
+                        Ok(value) => value,
+                        // 已写但无可信 ACK：保留「已写待确认」事实（client_mismatch
+                        // 是确定性身份缺陷，保留原码以便提示升级/反馈）。
+                        Err(error) if error.is(codes::CLIENT_MISMATCH) => {
+                            return Err(PreparedDispatchError::MayHaveWritten(error))
+                        }
+                        Err(_) => {
+                            return Err(PreparedDispatchError::MayHaveWritten(ZcodeError::of(
+                                codes::WRITTEN_UNCONFIRMED,
+                            )))
+                        }
+                    },
+                    // 写出未知：与「已写但 ACK 丢失」分开建模，但都必须按可能已写结算。
+                    super::types::QueueGuardedCall::Unknown(_error) => {
+                        return Err(PreparedDispatchError::MayHaveWritten(ZcodeError::of(
+                            codes::WRITE_UNKNOWN,
+                        )))
+                    }
+                }
+            }
+            None => {
+                // **C-2（Blocker 2）**：手动 Stop 同样把目标回合带到最终写闸；
+                // 只带回合资格，不按队列身份拒绝。回合在确认读之后结束/换掉 →
+                // 确证零写（动作行已预留，必须落成确定失败回执）。
+                let call = self
+                    .bridge
+                    .call_with_turn_eligibility(
+                        target,
+                        AGENT_CHANNEL,
+                        AGENT_SEND_COMMAND_METHOD,
+                        vec![envelope],
+                        self.ack_timeout,
+                        super::types::WriteEligibility {
+                            expected_foreground_execution_id: Some(execution_id.clone()),
+                            requires_idle_input: false,
+                            deadline,
+                        },
+                    )
+                    .await;
+                match call {
+                    super::types::QueueGuardedCall::NotSubmitted(error) => {
+                        let receipt = self.make_receipt(
+                            ctx,
+                            target,
+                            ActionState::SendFailed,
+                            Some(error.code.clone()),
+                        );
+                        self.record(&receipt);
+                        return Err(PreparedDispatchError::BeforeWrite(error));
+                    }
+                    super::types::QueueGuardedCall::Written(result) => match result {
+                        Ok(value) => value,
+                        Err(error) if error.is(codes::CLIENT_MISMATCH) => {
+                            return Err(PreparedDispatchError::MayHaveWritten(error))
+                        }
+                        Err(_) => {
+                            return Err(PreparedDispatchError::MayHaveWritten(ZcodeError::of(
+                                codes::WRITTEN_UNCONFIRMED,
+                            )))
+                        }
+                    },
+                    super::types::QueueGuardedCall::Unknown(_error) => {
+                        return Err(PreparedDispatchError::MayHaveWritten(ZcodeError::of(
+                            codes::WRITE_UNKNOWN,
+                        )))
+                    }
+                }
+            }
+        };
         let (state, reason_code) = classify_ack(&ack);
         let mut receipt = self.make_receipt(ctx, target, state, reason_code);
         if receipt.state == ActionState::Accepted {
@@ -2513,19 +2762,32 @@ impl CommandSender {
             "payload": { "expectedForegroundExecutionId": execution_id },
             "issuedAt": now_ms(),
         });
-        let (state, reason_code) = match self
+        // **C-2（Blocker 2）**：手动 Stop 也把目标回合一路带到 writer 的首次接纳
+        // 前复核（只带回合资格，不要求队列身份）。命令层 fresh control 复核之后、
+        // 真正写帧之前回合已结束/已换 → `NotSubmitted`（确证零写），不得再写 stop。
+        let call = self
             .bridge
-            .call(
+            .call_with_turn_eligibility(
                 target,
                 AGENT_CHANNEL,
                 AGENT_SEND_COMMAND_METHOD,
                 vec![envelope],
                 self.ack_timeout,
+                WriteEligibility {
+                    expected_foreground_execution_id: Some(execution_id.to_owned()),
+                    requires_idle_input: false,
+                    deadline: None,
+                },
             )
-            .await
-        {
-            Err(error) => classify_port_error(&error),
-            Ok(ack) => classify_ack(&ack),
+            .await;
+        let (state, reason_code) = match call {
+            // 确证零写：明确的发送失败，不得冒充「可能已写」。
+            QueueGuardedCall::NotSubmitted(error) => (ActionState::SendFailed, Some(error.code)),
+            QueueGuardedCall::Written(Ok(ack)) => classify_ack(&ack),
+            QueueGuardedCall::Written(Err(error)) => classify_port_error(&error),
+            QueueGuardedCall::Unknown(_) => {
+                (ActionState::Unknown, Some(codes::WRITE_UNKNOWN.to_owned()))
+            }
         };
         self.make_receipt(ctx, target, state, reason_code)
     }
@@ -2565,6 +2827,7 @@ impl CommandSender {
     /// 超时由端口拥有：`ack_timeout` 原样传入，桥按它给 RPC 待答条目设期限并在超窗时
     /// 自行清账；这里**不**外套 `tokio::time::timeout`（取消 future 会绕过桥的
     /// `unregister_rpc`，留下永不回收的 pending waiter）。
+    #[allow(clippy::too_many_arguments)]
     async fn dispatch_send(
         &self,
         ctx: &ActionContext,
@@ -2573,7 +2836,10 @@ impl CommandSender {
         queue_delivery: bool,
         start_now: bool,
         held_queue: Option<&HeldQueueChoice>,
-    ) -> ActionReceipt {
+        expected_queue: Option<&super::local_queue::types::PriorityQueueExpectation>,
+        stop_already_confirmed: bool,
+        deadline: Option<tokio::time::Instant>,
+    ) -> PreparedResult<ActionReceipt> {
         let mut payload = serde_json::json!({ "text": text });
         if queue_delivery {
             payload["requestedDelivery"] = Value::from(REQUESTED_DELIVERY_QUEUE);
@@ -2596,17 +2862,84 @@ impl CommandSender {
             "issuedAt": now_ms(),
         });
         // 完整 ACK 校验通过后才持久化宿主的实际投递结论。
-        let (state, reason_code, delivery) = match self
-            .bridge
-            .call(
-                target,
-                AGENT_CHANNEL,
-                AGENT_SEND_COMMAND_METHOD,
-                vec![envelope],
-                self.ack_timeout,
-            )
-            .await
-        {
+        // C01（review Blocker 1）：插队发送同样把队列身份带到 actor 写帧前。
+        // C01：带期待值时用类型化结果区分「确证未提交」与「已提交但结果不明」。
+        let ack_result = match expected_queue {
+            Some(expected) => {
+                let call = self
+                    .bridge
+                    .call_with_queue_expectation(
+                        target,
+                        AGENT_CHANNEL,
+                        AGENT_SEND_COMMAND_METHOD,
+                        vec![envelope],
+                        self.ack_timeout,
+                        &expected.item_ids,
+                        expected.required_choice(),
+                        // C01：插队发送必须已确认空闲（无未决交互、无活动回合）；
+                        // 命令层检查之后到真正写帧之间的漂移由 writer 再核。
+                        super::types::WriteEligibility {
+                            expected_foreground_execution_id: None,
+                            requires_idle_input: true,
+                            deadline,
+                        },
+                    )
+                    .await;
+                // **C01（review 第 3 轮 Blocker 2）**：确证零写必须以**确定失败状态**
+                // 到达服务层，否则会被与 ACK 超时混为一谈。这里把 `NotSubmitted`
+                // 直接映射成 `SendFailed`（服务层按既有写前失败路径把本地项放回
+                // queued），`Submitted(Err)` 才归 Unknown（可能已写出）。
+                match call {
+                    super::types::QueueGuardedCall::NotSubmitted(error) => {
+                        // **第 6 轮复审 Blocker 2**：确证零写必须以 `Err(BeforeWrite)`
+                        // 到达服务层 —— 它按「阶段」而不是按收据状态分流。
+                        //
+                        // 停止已确认时用 `INVALID_ACTION` 作为码，服务层据此走
+                        // 「确认停止后写前拒发」分支（operation Unknown、本地项
+                        // Queued、保留复核屏障）。空闲直发沿用原码（`SendFailed`）。
+                        let code = if stop_already_confirmed {
+                            ZcodeError::of(codes::INVALID_ACTION)
+                        } else {
+                            error
+                        };
+                        return Err(PreparedDispatchError::BeforeWrite(code));
+                    }
+                    super::types::QueueGuardedCall::Written(result) => match result {
+                        Ok(value) => Ok(value),
+                        // 已写但无可信 ACK：独立事实码（client_mismatch 保留原码）。
+                        Err(error) if error.is(codes::CLIENT_MISMATCH) => Err(error),
+                        Err(_) => Err(ZcodeError::of(codes::WRITTEN_UNCONFIRMED)),
+                    },
+                    // 写出未知：独立事实码，绝不冒充零写。
+                    super::types::QueueGuardedCall::Unknown(_error) => {
+                        Err(ZcodeError::of(codes::WRITE_UNKNOWN))
+                    }
+                }
+            }
+            None => {
+                // **C-2 / Major 4**：普通写入口也拿 writer 的「接纳事实」。
+                // 就绪失败/代际失效 = 确证零写 → BeforeWrite（不得按 offline 猜成
+                // 可能已写）；已接纳后的失败仍按可能已写结算。
+                let (fact, result) = self
+                    .bridge
+                    .call_with_write_fact(
+                        target,
+                        AGENT_CHANNEL,
+                        AGENT_SEND_COMMAND_METHOD,
+                        vec![envelope],
+                        self.ack_timeout,
+                    )
+                    .await;
+                match (fact, result) {
+                    (WriteFact::NotWritten, Err(error)) => {
+                        return Err(PreparedDispatchError::BeforeWrite(error))
+                    }
+                    (_, Ok(ack)) => Ok(ack),
+                    (_, Err(error)) => Err(error),
+                }
+            }
+        };
+        let (state, reason_code, delivery) = match ack_result {
             Err(error) => {
                 let (state, reason_code) = classify_port_error(&error);
                 (state, reason_code, None)
@@ -2615,7 +2948,7 @@ impl CommandSender {
             // 但没有受理对象的 ACK 一律 unknown，草稿/附件保留。
             Ok(ack) => classify_send_ack(&ack, &command_id),
         };
-        ActionReceipt {
+        Ok(ActionReceipt {
             action_id: ctx.action_id.clone(),
             session_id: target.session_id.clone(),
             generation: target.generation,
@@ -2625,7 +2958,7 @@ impl CommandSender {
                 delivery,
                 input_id: command_id,
             }),
-        }
+        })
     }
 }
 
@@ -2680,6 +3013,151 @@ impl CommandPort for BridgeManager {
             .await
         })
     }
+
+    /// **C01 / R04**：插队写帧把官方队列身份带进桥的 actor 就绪闸。
+    /// 参数封装与 [`Self::call`] 逐字一致，唯一差别是随行队列身份。
+    #[allow(clippy::too_many_arguments)]
+    fn call_with_queue_expectation<'a>(
+        &'a self,
+        target: &'a BoundTarget,
+        channel: &'a str,
+        method: &'a str,
+        args: Vec<Value>,
+        timeout: Duration,
+        queue_item_ids: &'a [String],
+        requires_choice: bool,
+        eligibility: super::types::WriteEligibility,
+    ) -> BoxFuture<'a, super::types::QueueGuardedCall> {
+        Box::pin(async move {
+            // 与普通 `call` 同一校验：恰好一个信封，多余参数一律拒绝（零帧）。
+            let mut args = args.into_iter();
+            let Some(envelope) = args.next() else {
+                return super::types::QueueGuardedCall::NotSubmitted(ZcodeError::of(
+                    codes::INVALID_ACTION,
+                ));
+            };
+            if args.next().is_some() {
+                return super::types::QueueGuardedCall::NotSubmitted(ZcodeError::of(
+                    codes::INVALID_ACTION,
+                ));
+            }
+            let mut params = Map::new();
+            params.insert(
+                "workspacePath".to_owned(),
+                Value::from(target.workspace_path.clone()),
+            );
+            if let Some(identity) = &target.workspace_identity {
+                params.insert(
+                    "workspaceIdentity".to_owned(),
+                    Value::from(identity.clone()),
+                );
+            }
+            params.insert("envelope".to_owned(), envelope);
+            BridgeManager::call_with_timeout_and_queue_expectation(
+                self,
+                target,
+                channel,
+                method,
+                vec![Value::Object(params)],
+                timeout,
+                queue_item_ids.to_vec(),
+                requires_choice,
+                eligibility,
+            )
+            .await
+        })
+    }
+
+    /// **C-2**：手动 Stop 的写入口——只携带回合资格（目标前台执行 id），
+    /// 不按队列身份拒绝；执行 id 一路带到 writer 的首次接纳前复核。
+    fn call_with_turn_eligibility<'a>(
+        &'a self,
+        target: &'a BoundTarget,
+        channel: &'a str,
+        method: &'a str,
+        args: Vec<Value>,
+        timeout: Duration,
+        eligibility: WriteEligibility,
+    ) -> BoxFuture<'a, QueueGuardedCall> {
+        Box::pin(async move {
+            let mut args = args.into_iter();
+            let Some(envelope) = args.next() else {
+                return QueueGuardedCall::NotSubmitted(ZcodeError::of(codes::INVALID_ACTION));
+            };
+            if args.next().is_some() {
+                return QueueGuardedCall::NotSubmitted(ZcodeError::of(codes::INVALID_ACTION));
+            }
+            let mut params = Map::new();
+            params.insert(
+                "workspacePath".to_owned(),
+                Value::from(target.workspace_path.clone()),
+            );
+            if let Some(identity) = &target.workspace_identity {
+                params.insert(
+                    "workspaceIdentity".to_owned(),
+                    Value::from(identity.clone()),
+                );
+            }
+            params.insert("envelope".to_owned(), envelope);
+            BridgeManager::call_with_timeout_and_turn_eligibility(
+                self,
+                target,
+                channel,
+                method,
+                vec![Value::Object(params)],
+                timeout,
+                eligibility,
+            )
+            .await
+        })
+    }
+
+    /// **C-2 / Major 4**：普通写入口的接纳事实回执。
+    fn call_with_write_fact<'a>(
+        &'a self,
+        target: &'a BoundTarget,
+        channel: &'a str,
+        method: &'a str,
+        args: Vec<Value>,
+        timeout: Duration,
+    ) -> BoxFuture<'a, (WriteFact, ZResult<Value>)> {
+        Box::pin(async move {
+            let mut args = args.into_iter();
+            let Some(envelope) = args.next() else {
+                return (
+                    WriteFact::NotWritten,
+                    Err(ZcodeError::of(codes::INVALID_ACTION)),
+                );
+            };
+            if args.next().is_some() {
+                return (
+                    WriteFact::NotWritten,
+                    Err(ZcodeError::of(codes::INVALID_ACTION)),
+                );
+            }
+            let mut params = Map::new();
+            params.insert(
+                "workspacePath".to_owned(),
+                Value::from(target.workspace_path.clone()),
+            );
+            if let Some(identity) = &target.workspace_identity {
+                params.insert(
+                    "workspaceIdentity".to_owned(),
+                    Value::from(identity.clone()),
+                );
+            }
+            params.insert("envelope".to_owned(), envelope);
+            BridgeManager::call_with_timeout_tracked(
+                self,
+                target,
+                channel,
+                method,
+                vec![Value::Object(params)],
+                timeout,
+            )
+            .await
+        })
+    }
 }
 
 // ============================================================
@@ -2709,6 +3187,7 @@ mod tests {
             workspace_key: "ws-identity".to_string(),
             generation: GEN,
             bridge_generation: None,
+            binding_lease: None,
         }
     }
 
@@ -2831,6 +3310,12 @@ mod tests {
         observed_timeouts: Mutex<Vec<Duration>>,
         /// 在途 future 被调用方取消过（生产上等价于桥 pending 泄漏）。
         cancelled: AtomicBool,
+        /// **C01**：guarded 调用是否返回「确证未提交」（零帧）。
+        /// 用于验证服务层把「停止已确认 + 零 send」结算为 Unknown + 留队。
+        guarded_not_submitted: AtomicBool,
+        /// **C01**：guarded 调用是否返回「写出未知」（已交给 writer，零帧可观测）。
+        /// 用于锁住命令层把 `Unknown` 映射成独立事实码 `write_unknown`。
+        guarded_unknown: AtomicBool,
     }
 
     impl FakeBridge {
@@ -2845,6 +3330,8 @@ mod tests {
                 gated: false,
                 observed_timeouts: Mutex::new(Vec::new()),
                 cancelled: AtomicBool::new(false),
+                guarded_not_submitted: AtomicBool::new(false),
+                guarded_unknown: AtomicBool::new(false),
             })
         }
 
@@ -2859,6 +3346,8 @@ mod tests {
                 gated: true,
                 observed_timeouts: Mutex::new(Vec::new()),
                 cancelled: AtomicBool::new(false),
+                guarded_not_submitted: AtomicBool::new(false),
+                guarded_unknown: AtomicBool::new(false),
             })
         }
 
@@ -2893,6 +3382,81 @@ mod tests {
     }
 
     impl CommandPort for FakeBridge {
+        /// C01：假体显式选择支持队列闸——它没有真实出站窗口，直接转发即可
+        /// （默认实现是 fail-closed 的「未提交」，会让既有正例凭空失败）。
+        fn call_with_queue_expectation<'a>(
+            &'a self,
+            target: &'a BoundTarget,
+            channel: &'a str,
+            method: &'a str,
+            args: Vec<Value>,
+            timeout: Duration,
+            _queue_item_ids: &'a [String],
+            _requires_choice: bool,
+            _eligibility: crate::services::zcode_control::types::WriteEligibility,
+        ) -> BoxFuture<'a, crate::services::zcode_control::types::QueueGuardedCall> {
+            Box::pin(async move {
+                if self.guarded_not_submitted.load(Ordering::SeqCst) {
+                    // 确证零写路径：不记录帧、不递增 wire。
+                    return crate::services::zcode_control::types::QueueGuardedCall::NotSubmitted(
+                        ZcodeError::of(codes::NOT_READY),
+                    );
+                }
+                if self.guarded_unknown.load(Ordering::SeqCst) {
+                    // 写出未知路径：已交给 writer 但无法确认是否写出（这里可观测为空，
+                    // 命令层不得据此当零写）。
+                    return crate::services::zcode_control::types::QueueGuardedCall::Unknown(
+                        ZcodeError::offline(),
+                    );
+                }
+                let result = CommandPort::call(self, target, channel, method, args, timeout).await;
+                // 假体没有「入队后又超时」的分离：一律按已写语义返回。
+                crate::services::zcode_control::types::QueueGuardedCall::Written(result)
+            })
+        }
+
+        /// **C-2**：假体显式支持「只带回合资格」的手动 Stop 写入口（无真实出站
+        /// 窗口，直接转发；默认实现 fail-closed 会让既有 Stop 正例凭空失败）。
+        fn call_with_turn_eligibility<'a>(
+            &'a self,
+            target: &'a BoundTarget,
+            channel: &'a str,
+            method: &'a str,
+            args: Vec<Value>,
+            timeout: Duration,
+            _eligibility: WriteEligibility,
+        ) -> BoxFuture<'a, QueueGuardedCall> {
+            Box::pin(async move {
+                if self.guarded_not_submitted.load(Ordering::SeqCst) {
+                    return QueueGuardedCall::NotSubmitted(ZcodeError::of(codes::NOT_READY));
+                }
+                if self.guarded_unknown.load(Ordering::SeqCst) {
+                    return QueueGuardedCall::Unknown(ZcodeError::offline());
+                }
+                let result = CommandPort::call(self, target, channel, method, args, timeout).await;
+                QueueGuardedCall::Written(result)
+            })
+        }
+
+        fn call_with_write_fact<'a>(
+            &'a self,
+            target: &'a BoundTarget,
+            channel: &'a str,
+            method: &'a str,
+            args: Vec<Value>,
+            timeout: Duration,
+        ) -> BoxFuture<'a, (WriteFact, ZResult<Value>)> {
+            Box::pin(async move {
+                if self.guarded_not_submitted.load(Ordering::SeqCst) {
+                    return (WriteFact::NotWritten, Err(ZcodeError::of(codes::NOT_READY)));
+                }
+                match self.call(target, channel, method, args, timeout).await {
+                    Ok(value) => (WriteFact::Written, Ok(value)),
+                    Err(error) => (WriteFact::Unknown, Err(error)),
+                }
+            })
+        }
+
         fn call<'a>(
             &'a self,
             target: &'a BoundTarget,
@@ -5267,9 +5831,10 @@ mod tests {
     mod stop {
         use super::*;
 
+        use crate::services::zcode_control::local_queue::types::PriorityQueueExpectation;
         use crate::services::zcode_control::types::{
-            ActiveWork, CapabilityView, CollaborationMode, ControlView, ModeView, QueueView,
-            SelectionView, SessionView, StopRequest,
+            ActiveWork, CapabilityView, CollaborationMode, ControlView, ModeView, QueueItemView,
+            QueueView, SelectionView, SessionView, StopRequest,
         };
 
         fn work(kind: &str, execution_id: Option<&str>) -> ActiveWork {
@@ -5308,6 +5873,28 @@ mod tests {
                 queue: QueueView::default(),
                 execution_terminal: None,
                 input_routing: None,
+            }
+        }
+
+        /// F06 轮 1：带官方队列条目的新鲜视图（非 choice 形态）。
+        fn queue_view(ids: &[&str]) -> QueueView {
+            QueueView {
+                unparsed_items: 0,
+                known: true,
+                paused: Some(false),
+                items: ids
+                    .iter()
+                    .enumerate()
+                    .map(|(index, id)| QueueItemView {
+                        input_id: (*id).to_owned(),
+                        text: format!("queued {id}"),
+                        position: Some(index as u32),
+                        kind: Some("sendText".into()),
+                        dispatch_state: Some("queued".into()),
+                        has_attachments: false,
+                    })
+                    .collect(),
+                ..Default::default()
             }
         }
 
@@ -5600,6 +6187,171 @@ mod tests {
             })
         }
 
+        /// 动作行的失败原因码（只读观测；`None` = 无行或无原因）。
+        fn stored_reason(store: &DeviceStore, action_id: &str) -> Option<String> {
+            store.with(|conn| {
+                conn.query_row(
+                    "SELECT reason_code FROM zcode_actions WHERE action_id = ?1",
+                    [action_id],
+                    |row| row.get(0),
+                )
+                .ok()
+                .flatten()
+            })
+        }
+
+        /// **C01**：stop-staged 在 reserve 之后被 writer 写前复核拒绝（确证零写）时，
+        /// 动作行必须落 `send_failed` + 原冻结码——绝不能停在 `reserved`/`unknown`。
+        ///
+        /// 旧实现该分支只返回 `BeforeWrite`、不写回执：预留行保持 `reserved`（读作
+        /// Unknown），同 actionId 重放会取回「可能已写」的假回执。这里同时锁住
+        /// 「同 actionId 重放零新增帧、零新增行」。
+        #[tokio::test]
+        async fn c01_stop_staged_not_submitted_records_send_failed_and_replay_zero_frames() {
+            let store = DeviceStore::memory();
+            let fake = FakeBridge::new(Reply::Body(accepted_body()));
+            fake.guarded_not_submitted.store(true, Ordering::SeqCst);
+            let mut seen = view(Some(observed(&["E-existing"])));
+            seen.queue = queue_view(&["q1", "q2"]);
+            seen.input_routing = Some(crate::services::zcode_control::types::InputRoutingView {
+                mode: "startNow".into(),
+                reason_code: None,
+            });
+            let stop = FakeStop::new(vec![seen]);
+            let expected = PriorityQueueExpectation {
+                known: true,
+                item_ids: vec!["q1".to_owned(), "q2".to_owned()],
+                held: None,
+            };
+            let action_id = "stop-c01-zero-write";
+            let result = stop_sender(&fake, &stop, &store)
+                .execute_stop_staged(
+                    &ctx(action_id),
+                    &target(),
+                    &stop_action("E-existing"),
+                    Some(&expected),
+                )
+                .await;
+            let error = match result {
+                Err(PreparedDispatchError::BeforeWrite(error)) => error,
+                other => panic!("确证零写必须归 BeforeWrite，got {other:?}"),
+            };
+            assert_eq!(
+                error.code,
+                codes::NOT_READY,
+                "writer 写前复核以冻结码 not_ready 收口"
+            );
+            assert_eq!(fake.wire(), 0, "确证零写：零帧");
+            assert_eq!(row_count(&store), 1, "只允许预留动画那一行");
+            let state = stored_state(&store, action_id);
+            assert_eq!(
+                state.as_deref(),
+                Some("send_failed"),
+                "确证零写必须落确定失败（不得是 reserved/unknown），got {state:?}"
+            );
+            assert_ne!(state.as_deref(), Some("unknown"));
+            assert_eq!(
+                stored_reason(&store, action_id).as_deref(),
+                Some(codes::NOT_READY),
+                "失败原因必须保留 writer 给的原始冻结码"
+            );
+
+            // 同 actionId 同载荷重放：只回既有 send_failed 回执，零新增帧、零新增行。
+            let replay = stop_sender(&fake, &stop, &store)
+                .execute_stop_staged(
+                    &ctx(action_id),
+                    &target(),
+                    &stop_action("E-existing"),
+                    Some(&expected),
+                )
+                .await
+                .expect("send_failed 是可重放的确定回执");
+            assert_eq!(replay.state, ActionState::SendFailed);
+            assert_eq!(replay.reason_code.as_deref(), Some(codes::NOT_READY));
+            assert_eq!(fake.wire(), 0, "重放不得新增任何帧");
+            assert_eq!(row_count(&store), 1, "重放不得新增动作行");
+        }
+
+        /// **C01**：写出事实码必须按类型映射，不能沿用底层错误码：
+        /// - `Written(Err(not_ready))`（已写出但无可信 ACK）→ `written_unconfirmed`；
+        /// - `Unknown(offline)`（writer 是否写出不可确认）→ `write_unknown`。
+        #[tokio::test]
+        async fn c01_written_error_maps_to_written_unconfirmed_and_unknown_maps_write_unknown() {
+            let queue = || {
+                let mut seen = view(Some(observed(&["E-existing"])));
+                seen.queue = queue_view(&["q1"]);
+                seen.input_routing =
+                    Some(crate::services::zcode_control::types::InputRoutingView {
+                        mode: "startNow".into(),
+                        reason_code: None,
+                    });
+                seen
+            };
+            let expected = PriorityQueueExpectation {
+                known: true,
+                item_ids: vec!["q1".to_owned()],
+                held: None,
+            };
+
+            // ① 帧已写出、ACK 不可信：FakeBridge 记录一帧后返回 not_ready，
+            //    guarded 结果按「已写」语义包裹（Written(Err(not_ready))）。
+            let store = DeviceStore::memory();
+            let fake = FakeBridge::new(Reply::Error(codes::NOT_READY));
+            let stop = FakeStop::new(vec![queue()]);
+            let result = stop_sender(&fake, &stop, &store)
+                .execute_stop_staged(
+                    &ctx("c01-written-unconfirmed"),
+                    &target(),
+                    &stop_action("E-existing"),
+                    Some(&expected),
+                )
+                .await;
+            match result {
+                Err(PreparedDispatchError::MayHaveWritten(error)) => assert_eq!(
+                    error.code,
+                    codes::WRITTEN_UNCONFIRMED,
+                    "已写出但 ACK 不可信必须映射成独立事实码，got {error:?}"
+                ),
+                other => panic!("已写出的失败必须按可能已写结算，got {other:?}"),
+            }
+            assert_eq!(
+                envelopes_of_type(&fake, "stop").len(),
+                1,
+                "帧确已写出（只是 ACK 不可信）"
+            );
+
+            // ② 写出未知：底层 offline 不得冒充「确证零写」，命令层统一映射
+            //    write_unknown（保留「可能已写」的保守结算）。
+            let store = DeviceStore::memory();
+            let fake = FakeBridge::new(Reply::Body(accepted_body()));
+            fake.guarded_unknown.store(true, Ordering::SeqCst);
+            let stop = FakeStop::new(vec![queue()]);
+            let result = stop_sender(&fake, &stop, &store)
+                .execute_stop_staged(
+                    &ctx("c01-write-unknown"),
+                    &target(),
+                    &stop_action("E-existing"),
+                    Some(&expected),
+                )
+                .await;
+            match result {
+                Err(PreparedDispatchError::MayHaveWritten(error)) => {
+                    assert_eq!(
+                        error.code,
+                        codes::WRITE_UNKNOWN,
+                        "写出未知必须映射成 write_unknown，got {error:?}"
+                    );
+                    assert_ne!(
+                        error.code,
+                        codes::OFFLINE,
+                        "不得把底层 offline 原样上抛（那会被误读成确定零写）"
+                    );
+                }
+                other => panic!("写出未知必须按可能已写结算，got {other:?}"),
+            }
+            assert_eq!(fake.wire(), 0, "Unknown 分支不产生可观测帧");
+        }
+
         #[tokio::test]
         async fn stop_stage_transport_error_after_frame_is_uncertain() {
             let store = DeviceStore::memory();
@@ -5610,6 +6362,7 @@ mod tests {
                     &ctx("stop-transport"),
                     &target(),
                     &stop_action("E-existing"),
+                    None,
                 )
                 .await;
             assert!(matches!(
@@ -5627,12 +6380,104 @@ mod tests {
             let stop = FakeStop::observed(&["E-existing"]);
             store.with(|c| c.execute_batch("CREATE TRIGGER synthetic_stop_fail BEFORE UPDATE ON zcode_actions BEGIN SELECT RAISE(ABORT,'synthetic'); END;").unwrap());
             let result = stop_sender(&fake, &stop, &store)
-                .execute_stop_staged(&ctx("stop-stage"), &target(), &stop_action("E-existing"))
+                .execute_stop_staged(
+                    &ctx("stop-stage"),
+                    &target(),
+                    &stop_action("E-existing"),
+                    None,
+                )
                 .await;
             assert!(
                 matches!(result, Err(PreparedDispatchError::MayHaveWritten(error)) if error.is(codes::STORAGE_FAILED))
             );
             assert_eq!(envelopes_of_type(&fake, "stop").len(), 1);
+        }
+
+        #[tokio::test]
+        async fn stop_stage_queue_identity_match_keeps_one_stop_frame() {
+            // 同一官方队列身份 → 写前复核通过，正常写出一帧 stop。
+            let store = DeviceStore::memory();
+            let fake = FakeBridge::new(Reply::Body(accepted_body()));
+            let mut first = view(Some(observed(&["E-existing"])));
+            first.queue = queue_view(&["q1", "q2"]);
+            first.input_routing = Some(crate::services::zcode_control::types::InputRoutingView {
+                mode: "startNow".into(),
+                reason_code: None,
+            });
+            let mut second = view(Some(observed(&["E-existing"])));
+            second.queue = queue_view(&["q1", "q2"]);
+            second.input_routing = Some(crate::services::zcode_control::types::InputRoutingView {
+                mode: "startNow".into(),
+                reason_code: None,
+            });
+            let stop = FakeStop::sequence(vec![first, second]);
+            let expected = PriorityQueueExpectation {
+                known: true,
+                item_ids: vec!["q1".to_owned(), "q2".to_owned()],
+                held: None,
+            };
+            let receipt = stop_sender(&fake, &stop, &store)
+                .execute_stop_staged(
+                    &ctx("stop-queue-match"),
+                    &target(),
+                    &stop_action("E-existing"),
+                    Some(&expected),
+                )
+                .await
+                .unwrap();
+            assert_eq!(receipt.state, ActionState::Accepted);
+            assert_eq!(envelopes_of_type(&fake, "stop").len(), 1);
+        }
+
+        #[tokio::test]
+        async fn stop_stage_queue_identity_mismatch_writes_zero_frames() {
+            // review 轮 1 Major 2：同一回合仍在，但最终写前确认视图的官方队列
+            // q1→q2；插队停止携带动作前队列身份 → 写前失配按既有 BeforeWrite
+            // 收口：零 stop 帧、零 send 帧、零预留（不冒充停止）。
+            let store = DeviceStore::memory();
+            let fake = FakeBridge::new(Reply::Body(accepted_body()));
+            let mut first = view(Some(observed(&["E-existing"])));
+            first.queue = queue_view(&["q1"]);
+            first.input_routing = Some(crate::services::zcode_control::types::InputRoutingView {
+                mode: "startNow".into(),
+                reason_code: None,
+            });
+            let mut second = view(Some(observed(&["E-existing"])));
+            second.queue = queue_view(&["q2"]);
+            second.input_routing = Some(crate::services::zcode_control::types::InputRoutingView {
+                mode: "startNow".into(),
+                reason_code: None,
+            });
+            let stop = FakeStop::sequence(vec![first, second]);
+            let expected = PriorityQueueExpectation {
+                known: true,
+                item_ids: vec!["q1".to_owned()],
+                held: None,
+            };
+            let result = stop_sender(&fake, &stop, &store)
+                .execute_stop_staged(
+                    &ctx("stop-queue-drift"),
+                    &target(),
+                    &stop_action("E-existing"),
+                    Some(&expected),
+                )
+                .await;
+            assert!(
+                matches!(result, Err(PreparedDispatchError::BeforeWrite(error)) if error.is(codes::INVALID_ACTION)),
+                "队列身份在最终写帧前失配必须 BeforeWrite 收口"
+            );
+            assert!(
+                envelopes_of_type(&fake, "stop").is_empty(),
+                "失配必须零 stop 帧"
+            );
+            assert!(
+                envelopes_of_type(&fake, "sendText").is_empty(),
+                "失配必须零 send 帧"
+            );
+            assert!(
+                stored_state(&store, "stop-queue-drift").is_none(),
+                "写前拒绝不得留下预留行"
+            );
         }
 
         /// 精确命中的请求返回**宿主观察到的原值**（不挑第一个、不改写）。
@@ -6410,10 +7255,11 @@ mod tests {
     /// 在跑」时显式请求入队；判据不成立一律不带（交回宿主默认 startNow）。
     mod send_delivery {
         use super::*;
+        use crate::services::zcode_control::local_queue::types::PriorityQueueExpectation;
         use crate::services::zcode_control::types::CapabilityPolicy;
 
         use crate::services::zcode_control::types::{
-            ActiveWork, CapabilityView, ControlView, QueueView, SessionView,
+            ActiveWork, CapabilityView, ControlView, QueueItemView, QueueView, SessionView,
         };
 
         /// 只实现 `session` 读的端口 fake：本组用例只关心「运行中判据」的来源。
@@ -6496,6 +7342,34 @@ mod tests {
             }
         }
 
+        /// F06 轮 2：带官方队列条目的空闲视图（非 choice 形态）。
+        fn idle_with_queue(ids: &[&str]) -> SessionView {
+            let mut view = view(Some(control(vec![])), true);
+            view.queue = QueueView {
+                unparsed_items: 0,
+                known: true,
+                paused: Some(false),
+                items: ids
+                    .iter()
+                    .enumerate()
+                    .map(|(index, id)| QueueItemView {
+                        input_id: (*id).to_owned(),
+                        text: format!("queued {id}"),
+                        position: Some(index as u32),
+                        kind: Some("sendText".into()),
+                        dispatch_state: Some("queued".into()),
+                        has_attachments: false,
+                    })
+                    .collect(),
+                ..Default::default()
+            };
+            view.input_routing = Some(crate::services::zcode_control::types::InputRoutingView {
+                mode: "startNow".into(),
+                reason_code: None,
+            });
+            view
+        }
+
         #[tokio::test]
         async fn prepared_dispatch_replays_and_rejects_changed_frozen_text() {
             let store = DeviceStore::memory();
@@ -6506,7 +7380,7 @@ mod tests {
                 .with_capabilities(CapabilityPolicy::verified_fixture());
             let first = freeze_send_text("Phone", "hello", true).unwrap();
             let receipt = sender
-                .execute_prepared_send(&ctx("frozen"), &target(), &first, None)
+                .execute_prepared_send(&ctx("frozen"), &target(), &first, None, None, false)
                 .await
                 .unwrap();
             assert_eq!(
@@ -6517,14 +7391,14 @@ mod tests {
             assert_eq!(fake.envelope(0)["payload"]["requestedDelivery"], "startNow");
             assert_eq!(
                 sender
-                    .execute_prepared_send(&ctx("frozen"), &target(), &first, None)
+                    .execute_prepared_send(&ctx("frozen"), &target(), &first, None, None, false)
                     .await
                     .unwrap(),
                 receipt
             );
             let changed = freeze_send_text("Phone", "other", true).unwrap();
             assert!(sender
-                .execute_prepared_send(&ctx("frozen"), &target(), &changed, None)
+                .execute_prepared_send(&ctx("frozen"), &target(), &changed, None, None, false)
                 .await
                 .is_err());
             assert_eq!(fake.wire(), 1);
@@ -6540,23 +7414,85 @@ mod tests {
                 .with_stop(busy)
                 .with_capabilities(CapabilityPolicy::verified_fixture());
             assert!(busy_sender
-                .execute_prepared_send(&ctx("busy"), &target(), &prepared, None)
+                .execute_prepared_send(&ctx("busy"), &target(), &prepared, None, None, false)
                 .await
                 .is_err());
             let unavailable =
                 sender(&fake, &store).with_capabilities(CapabilityPolicy::verified_fixture());
             assert!(unavailable
-                .execute_prepared_send(&ctx("unavailable"), &target(), &prepared, None)
+                .execute_prepared_send(&ctx("unavailable"), &target(), &prepared, None, None, false)
                 .await
                 .is_err());
             let idle = FakeSessions::new(Ok(view(Some(control(vec![])), true)));
             let disabled = sender(&fake, &store).with_stop(idle);
             assert!(disabled
-                .execute_prepared_send(&ctx("disabled"), &target(), &prepared, None)
+                .execute_prepared_send(&ctx("disabled"), &target(), &prepared, None, None, false)
                 .await
                 .is_err());
             assert_eq!(fake.wire(), 0);
             assert_eq!(row_count(&store), 0);
+        }
+
+        #[tokio::test]
+        async fn prepared_send_queue_identity_mismatch_writes_zero_frames() {
+            // 服务层复核看到 q1，命令层最终写前的新鲜视图已是 q2：按既有
+            // BeforeWrite(invalid_action) 收口，零 send 帧、零预留行。
+            let store = DeviceStore::memory();
+            let fake = FakeBridge::new(Reply::Body(accepted_body()));
+            let sessions = FakeSessions::new(Ok(idle_with_queue(&["q2"])));
+            let sender = sender(&fake, &store)
+                .with_stop(sessions)
+                .with_capabilities(CapabilityPolicy::verified_fixture());
+            let prepared = freeze_send_text("Phone", "hello", true).unwrap();
+            let expected = PriorityQueueExpectation {
+                known: true,
+                item_ids: vec!["q1".to_owned()],
+                held: None,
+            };
+            let result = sender
+                .execute_prepared_send(
+                    &ctx("queue-drift"),
+                    &target(),
+                    &prepared,
+                    None,
+                    Some(&expected),
+                    false,
+                )
+                .await;
+            assert!(
+                matches!(result, Err(PreparedDispatchError::BeforeWrite(error)) if error.is(codes::INVALID_ACTION))
+            );
+            assert_eq!(fake.wire(), 0, "写前失配必须零 send 帧");
+            assert_eq!(row_count(&store), 0, "写前拒绝不得留下预留行");
+        }
+
+        #[tokio::test]
+        async fn prepared_send_queue_identity_match_writes_one_frame() {
+            let store = DeviceStore::memory();
+            let fake = FakeBridge::new(Reply::Body(accepted_body()));
+            let sessions = FakeSessions::new(Ok(idle_with_queue(&["q1"])));
+            let sender = sender(&fake, &store)
+                .with_stop(sessions)
+                .with_capabilities(CapabilityPolicy::verified_fixture());
+            let prepared = freeze_send_text("Phone", "hello", true).unwrap();
+            let expected = PriorityQueueExpectation {
+                known: true,
+                item_ids: vec!["q1".to_owned()],
+                held: None,
+            };
+            let receipt = sender
+                .execute_prepared_send(
+                    &ctx("queue-match"),
+                    &target(),
+                    &prepared,
+                    None,
+                    Some(&expected),
+                    false,
+                )
+                .await
+                .unwrap();
+            assert_eq!(receipt.state, ActionState::Accepted);
+            assert_eq!(fake.wire(), 1);
         }
 
         #[tokio::test]
@@ -6567,7 +7503,7 @@ mod tests {
             let idle = FakeSessions::new(Ok(view(Some(control(vec![])), true)));
             let disabled = sender(&fake, &store).with_stop(idle);
             assert!(
-                matches!(disabled.execute_prepared_send(&ctx("before"),&target(),&prepared,None).await, Err(PreparedDispatchError::BeforeWrite(error)) if error.is(codes::NEEDS_EVIDENCE))
+                matches!(disabled.execute_prepared_send(&ctx("before"),&target(),&prepared,None,None,false).await, Err(PreparedDispatchError::BeforeWrite(error)) if error.is(codes::NEEDS_EVIDENCE))
             );
             assert_eq!(fake.wire(), 0);
             store.with(|c|c.execute_batch("CREATE TRIGGER synthetic_fail_result BEFORE UPDATE ON zcode_actions BEGIN SELECT RAISE(ABORT,'synthetic'); END;").unwrap());
@@ -6576,7 +7512,7 @@ mod tests {
                 .with_stop(idle)
                 .with_capabilities(CapabilityPolicy::verified_fixture());
             assert!(
-                matches!(enabled.execute_prepared_send(&ctx("after"),&target(),&prepared,None).await, Err(PreparedDispatchError::MayHaveWritten(error)) if error.is(codes::STORAGE_FAILED))
+                matches!(enabled.execute_prepared_send(&ctx("after"),&target(),&prepared,None,None,false).await, Err(PreparedDispatchError::MayHaveWritten(error)) if error.is(codes::STORAGE_FAILED))
             );
             assert_eq!(fake.wire(), 1);
         }
@@ -6591,7 +7527,7 @@ mod tests {
                 .with_capabilities(CapabilityPolicy::verified_fixture());
             let first = freeze_send_text("Phone", "hello", true).unwrap();
             assert!(sender
-                .execute_prepared_send(&ctx("failed"), &target(), &first, None)
+                .execute_prepared_send(&ctx("failed"), &target(), &first, None, None, false)
                 .await
                 .is_err());
             assert_eq!(fake.wire(), 0);
@@ -6646,6 +7582,42 @@ mod tests {
                 .unwrap();
             assert_eq!(fake.frames().len(), 1);
             assert_eq!(sessions.calls(), 1, "重放不得重读宿主视图");
+        }
+
+        /// C3：普通 execute_send 的确证零写也必须按原 ID 落 send_failed，
+        /// 不得把 reserved 留成 unknown；重放零新增帧。
+        #[tokio::test]
+        async fn direct_send_not_submitted_settles_original_id_before_returning_error() {
+            let store = DeviceStore::memory();
+            let fake = FakeBridge::new(Reply::Body(accepted_body()));
+            fake.guarded_not_submitted.store(true, Ordering::SeqCst);
+            let sessions = FakeSessions::running();
+            let sender = sender(&fake, &store).with_stop(sessions);
+            let action_id = "direct-c3-zero-write";
+
+            let error = sender
+                .execute(&ctx(action_id), &target(), &send_action("确证未写"))
+                .await
+                .expect_err("writer 明确 NotSubmitted 应返回原错误");
+            assert_eq!(error.code, codes::NOT_READY);
+            let state = store.with(|conn| {
+                conn.query_row(
+                    "SELECT state, reason_code FROM zcode_actions WHERE action_id = ?1",
+                    [action_id],
+                    |row| Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?)),
+                )
+                .unwrap()
+            });
+            assert_eq!(state.0, "send_failed");
+            assert_eq!(state.1.as_deref(), Some(codes::NOT_READY));
+
+            let replay = sender
+                .execute(&ctx(action_id), &target(), &send_action("确证未写"))
+                .await
+                .expect("已持久化的确定零写回执可重放读取");
+            assert_eq!(replay.state, ActionState::SendFailed);
+            assert_eq!(replay.reason_code.as_deref(), Some(codes::NOT_READY));
+            assert_eq!(fake.frames().len(), 0, "原请求与重放都不得写出 send 帧");
         }
 
         /// 空闲（宿主已确认 `activeWorks=[]`）→ 不带投递意向，跟随宿主默认。
@@ -6820,6 +7792,7 @@ mod tests {
                 selection: None,
                 capabilities: CapabilityView::default(),
                 queue: QueueView {
+                    unparsed_items: 0,
                     known: true,
                     paused: Some(false),
                     pause_reason: None,
@@ -8510,6 +9483,56 @@ mod tests {
             assert_eq!(row_count(&store), 1);
         }
 
+        /// C08：同文案的两次成功各有且只有一次有效回读。不能以「两个不同 actionId」
+        /// 代替回读次数验证：每次动作恰好一次 `wait_selection`，且都带写前 baseline
+        /// revision；同 actionId 重放走账本，不新增第三次回读。
+        #[tokio::test]
+        async fn c08_two_success_actions_each_read_back_once() {
+            let store = DeviceStore::memory();
+            let fake = FakeBridge::new(Reply::Body(accepted_body()));
+            let port = FakeSelection::new(view(Some(REVISION), catalog()), catalog());
+            port.set_wait_result(true);
+            let sender = selection_sender(&fake, &port, &store);
+            let action = selection_action("model-a", "high");
+
+            let first = sender
+                .execute(&ctx("c08-1"), &target(), &action)
+                .await
+                .unwrap();
+            assert_eq!(first.state, ActionState::Confirmed);
+            assert_eq!(port.wait_calls().len(), 1, "第一次成功恰好一次回读");
+            assert_eq!(switch_frames(&fake).len(), 1);
+
+            let second = sender
+                .execute(&ctx("c08-2"), &target(), &action)
+                .await
+                .unwrap();
+            assert_eq!(second.state, ActionState::Confirmed);
+            assert_eq!(switch_frames(&fake).len(), 2, "两个动作各恰一帧");
+            let waits = port.wait_calls();
+            assert_eq!(
+                waits.len(),
+                2,
+                "同文案两次成功必须各有且只有一次有效回读，不得出现第三次"
+            );
+            for wait in &waits {
+                assert_eq!(wait.0, PROVIDER, "回读必须带目标 provider");
+                assert_eq!(wait.1, "model-a", "回读必须带目标 model");
+                assert_eq!(wait.2, "high", "回读必须带目标 thought");
+                assert_eq!(wait.3, REVISION, "回读必须带动作写前的 baseline revision");
+                assert_eq!(wait.4, WAIT_WINDOW, "确认窗口必须原样交给端口");
+            }
+
+            // 同 actionId 同载荷重放：命中账本，零新帧、零新回读（不出现第三次）。
+            let replay = sender
+                .execute(&ctx("c08-1"), &target(), &action)
+                .await
+                .unwrap();
+            assert_eq!(replay, first, "重放必须回既有 confirmed 回执");
+            assert_eq!(switch_frames(&fake).len(), 2, "重放不得产生新帧");
+            assert_eq!(port.wait_calls().len(), 2, "重放不得新增第三次有效回读");
+        }
+
         /// 切换已生效（revision 前进）后，同 actionId 同载荷重试必须回既有回执：
         /// 零新帧、零新目录读取、零第二次等待；当前闸/端口新鲜度不再参与。
         #[tokio::test]
@@ -8687,8 +9710,10 @@ mod tests {
     mod queue_write {
         use super::*;
 
+        use crate::services::zcode_control::local_queue::types::PriorityQueueExpectation;
         use crate::services::zcode_control::types::{
-            CapabilityPolicy, QueueActionAvailability, QueueItemView, QueueView, SessionView,
+            CapabilityPolicy, ControlView, InputRoutingView, QueueActionAvailability,
+            QueueItemView, QueueView, SessionView,
         };
 
         /// 只读队列投影的 fake 端口（记录读次数，验证「闸关闭时零读取」）。
@@ -8707,6 +9732,37 @@ mod tests {
 
             fn calls(&self) -> usize {
                 self.calls.load(Ordering::SeqCst)
+            }
+        }
+
+        /// 固定视图的读端口（无计数器）：本组用例只关心写前复核的判据。
+        struct StaticQueuePort {
+            view: SessionView,
+        }
+
+        impl StaticQueuePort {
+            fn new(view: SessionView) -> Arc<Self> {
+                Arc::new(Self { view })
+            }
+        }
+
+        impl StopPort for StaticQueuePort {
+            fn session<'a>(
+                &'a self,
+                _target: &'a BoundTarget,
+                _timeout: Duration,
+            ) -> BoxFuture<'a, ZResult<SessionView>> {
+                Box::pin(async move { Ok(self.view.clone()) })
+            }
+
+            fn wait_stop_cleared<'a>(
+                &'a self,
+                _target: &'a BoundTarget,
+                _execution_id: &'a str,
+                _baseline_revision: u64,
+                _timeout: Duration,
+            ) -> BoxFuture<'a, bool> {
+                Box::pin(async { false })
             }
         }
 
@@ -8770,6 +9826,7 @@ mod tests {
                 selection: None,
                 capabilities: CapabilityView::default(),
                 queue: QueueView {
+                    unparsed_items: 0,
                     known: true,
                     paused: Some(paused),
                     pause_reason: paused.then(|| "stopped".to_owned()),
@@ -8779,6 +9836,23 @@ mod tests {
                 execution_terminal: None,
                 input_routing: None,
             }
+        }
+
+        /// C01：可控 `unparsed_items` 与路由的视图构造（复现「丢条投影」与「未知队列」）。
+        fn view_with(
+            items: Vec<QueueItemView>,
+            unparsed_items: usize,
+            known: bool,
+            routing: Option<&str>,
+        ) -> SessionView {
+            let mut view = view(items, false, availability(true, true));
+            view.queue.unparsed_items = unparsed_items;
+            view.queue.known = known;
+            view.input_routing = routing.map(|mode| InputRoutingView {
+                mode: mode.to_owned(),
+                reason_code: None,
+            });
+            view
         }
 
         /// 闸已开（测试夹具）+ 队列读面已装配的 sender。
@@ -9535,6 +10609,442 @@ mod tests {
             assert_eq!(err.code, codes::NOT_READY);
             assert_eq!(fake.wire(), 0);
             assert_eq!(row_count(&store), 0);
+        }
+
+        /// **C01 / R04-A2**：投影有未解析条目时，队列写动作必须零帧拒绝。
+        ///
+        /// 修复前的路径本来就有「聚合 ID 唯一」检查，但那只覆盖**已解析**条目：
+        /// 丢掉一条后剩下的 `queue_a` 依然唯一，于是撤回/即时发送会照样发出
+        /// ——而手机看到的队列其实比宿主少一条。
+        #[tokio::test]
+        async fn c01_incomplete_queue_projection_blocks_queue_writes() {
+            for unparsed in [1usize, 2] {
+                let store = DeviceStore::memory();
+                let fake = FakeBridge::new(Reply::Body(serde_json::json!({"status": "accepted"})));
+                let port = FakeQueuePort::new(view_with(
+                    vec![item("queue_a", 0, "queued")],
+                    unparsed,
+                    true,
+                    Some("startNow"),
+                ));
+                let sender = open_sender(&fake, &store, &port);
+
+                let err = sender
+                    .execute(&ctx("q-incomplete"), &target(), &delete_action("queue_a"))
+                    .await
+                    .unwrap_err();
+                assert_eq!(
+                    err.code,
+                    codes::NOT_READY,
+                    "丢条投影（{unparsed} 条未解析）必须按无法核对拒绝，而不是照常写"
+                );
+                assert_eq!(fake.wire(), 0, "丢条投影下不得产生任何帧");
+                assert_eq!(row_count(&store), 0, "丢条投影下不得预留任何动作行");
+            }
+        }
+
+        /// **C01 / R04-A2 正例**：投影完整时队列写照常只发一帧（防过度收紧）。
+        #[tokio::test]
+        async fn c01_complete_queue_projection_still_writes_once() {
+            let store = DeviceStore::memory();
+            let fake = FakeBridge::new(Reply::Body(serde_json::json!({"status": "accepted"})));
+            let port = FakeQueuePort::new(view_with(
+                vec![item("queue_a", 0, "queued")],
+                0,
+                true,
+                Some("startNow"),
+            ));
+            let sender = open_sender(&fake, &store, &port);
+
+            let receipt = sender
+                .execute(&ctx("q-complete"), &target(), &delete_action("queue_a"))
+                .await
+                .unwrap();
+            assert_eq!(receipt.state, ActionState::Accepted);
+            assert_eq!(fake.wire(), 1, "完整投影下恰好一帧");
+            assert_eq!(row_count(&store), 1);
+        }
+
+        /// **C01 / R04-A3**：写帧前的复核视图若变残损 → `matches` 必须为 false。
+        ///
+        /// 这条只测判据本身：条目数**相同**、ID **相同**、处置资格**相同**，
+        /// 唯一差别是 `unparsed_items`。若只看 ID 序列（旧实现），这里会通过。
+        #[tokio::test]
+        async fn c01_expected_ids_match_still_fails_on_unparsed_items() {
+            // 完整：ID 序列与期望一致 → 匹配。
+            let complete = view_with(
+                vec![item("queue_a", 0, "queued")],
+                0,
+                true,
+                Some("startNow"),
+            );
+            let expectation = PriorityQueueExpectation {
+                known: true,
+                item_ids: vec!["queue_a".to_owned()],
+                held: None,
+            };
+            assert!(
+                expectation.matches(&complete),
+                "完整投影 + 相同 ID + 相同处置必须通过"
+            );
+
+            // 同一份 ID 序列，但官方还有一条没解析出来 → 不得通过。
+            let incomplete = view_with(
+                vec![item("queue_a", 0, "queued")],
+                1,
+                true,
+                Some("startNow"),
+            );
+            assert!(
+                !expectation.matches(&incomplete),
+                "同样的 ID 序列但存在未解析条目时不得通过复核"
+            );
+
+            // ID 重复（条数没丢）同样不得通过。
+            let duplicated = view_with(
+                vec![item("queue_a", 0, "queued"), item("queue_a", 1, "queued")],
+                0,
+                true,
+                Some("startNow"),
+            );
+            let two = PriorityQueueExpectation {
+                known: true,
+                item_ids: vec!["queue_a".to_owned(), "queue_a".to_owned()],
+                held: None,
+            };
+            assert!(
+                !two.matches(&duplicated),
+                "重复 ID 无法唯一标定两项，不得通过复核"
+            );
+        }
+
+        /// **C01（第 3 轮 review）**：ACK 超时不得被当成「确证未提交」。
+        ///
+        /// `rpc_call` 在等应答超时后返回 `not_ready`，但那时帧**已经写出**。
+        /// 若按错误码推断「没写过」，插队发送会把本地项放回队列 → 重复投递。
+        /// 这里锁住类型化区分：`Submitted(Err(..))` 必须被当成「可能已写出」。
+        #[test]
+        fn c01_submitted_ack_timeout_is_not_zero_write() {
+            use crate::services::zcode_control::types::QueueGuardedCall;
+
+            // 未进队列：确证零写。
+            let not_submitted = QueueGuardedCall::NotSubmitted(ZcodeError::of(codes::NOT_READY));
+            let (submitted, result) = not_submitted.into_parts();
+            assert!(!submitted, "NotSubmitted 必须报告「未提交」");
+            assert!(result.is_err());
+
+            // 已写出但 ACK 超时：必须报告「已写」，否则会被当成零写并重发。
+            let timed_out = QueueGuardedCall::Written(Err(ZcodeError::of(codes::NOT_READY)));
+            let (submitted, result) = timed_out.into_parts();
+            assert!(
+                submitted,
+                "已写出的帧即便 ACK 超时也必须报告「已写」，否则会被当成零写并重发"
+            );
+            assert!(result.is_err());
+            assert_eq!(
+                QueueGuardedCall::Unknown(ZcodeError::offline()).write_fact(),
+                crate::services::zcode_control::types::WriteFact::Unknown,
+                "写出未知必须与「已写待确认」分开记账"
+            );
+        }
+
+        /// **C01（第 7 轮复审 ④）**：`stop_already_confirmed=false`（空闲直发）时，
+        /// 零写的原因必须保持 `NotSubmitted` 给的原始码，不得被替换成
+        /// `INVALID_ACTION`（那是停止已确认分支的口径）。
+        #[tokio::test]
+        async fn c01_idle_direct_zero_write_keeps_original_reason() {
+            let store = DeviceStore::memory();
+            let fake = FakeBridge::new(Reply::Body(serde_json::json!({"status": "accepted"})));
+            fake.guarded_not_submitted.store(true, Ordering::SeqCst);
+            let sender = sender(&fake, &store)
+                .with_capabilities(CapabilityPolicy::verified_fixture())
+                .with_stop(StaticQueuePort::new({
+                    let mut view = view_with(Vec::new(), 0, true, Some("startNow"));
+                    view.control = Some(ControlView {
+                        active_works: Vec::new(),
+                    });
+                    view
+                }));
+            let result = sender
+                .execute_prepared_send(
+                    &ctx("c01-idle-reason"),
+                    &target(),
+                    &crate::services::zcode_control::command::PreparedSend::from_stored(
+                        "payload".to_owned(),
+                    )
+                    .unwrap(),
+                    None,
+                    // 带期望值以进入 guarded 路径；`stop_already_confirmed=false`
+                    // 表达「空闲直发」这个事实（第 7 轮复审 ④ 的核心）。
+                    Some(&PriorityQueueExpectation {
+                        known: true,
+                        item_ids: Vec::new(),
+                        held: None,
+                    }),
+                    false,
+                )
+                .await;
+            match result {
+                Ok(receipt) => assert_eq!(
+                    receipt.reason_code.as_deref(),
+                    Some(codes::NOT_READY),
+                    "空闲直发必须保留原始原因 not_ready，不得改成 invalid_action"
+                ),
+                Err(
+                    crate::services::zcode_control::command::PreparedDispatchError::BeforeWrite(
+                        error,
+                    ),
+                ) => assert_eq!(
+                    error.code,
+                    codes::NOT_READY,
+                    "空闲直发必须保留原始原因，不得改成 invalid_action"
+                ),
+                Err(_) => panic!("确证零写不得报「可能已写出」"),
+            }
+            assert_eq!(fake.wire(), 0, "零帧");
+        }
+
+        /// **C01（第 6 轮复审 Blocker 2）**：`NotSubmitted` 必须以
+        /// `BeforeWrite(INVALID_ACTION)` 的形式到达服务层。
+        ///
+        /// 上一轮我把码塞进 `reason_code` 却仍返回 `Ok(SendFailed)` 收据——
+        /// 服务层按「阶段」分流，根本不看那个字段，于是插队操作会落 `Failed`
+        /// 并清掉复核屏障。这条直接断言阶段。
+        #[tokio::test]
+        async fn c01_not_submitted_becomes_before_write_when_stop_confirmed() {
+            let store = DeviceStore::memory();
+            let fake = FakeBridge::new(Reply::Body(serde_json::json!({"status": "accepted"})));
+            fake.guarded_not_submitted.store(true, Ordering::SeqCst);
+            let sender = sender(&fake, &store)
+                .with_capabilities(CapabilityPolicy::verified_fixture())
+                .with_stop(StaticQueuePort::new({
+                    let mut view = view_with(
+                        vec![item("queue_a", 0, "queued")],
+                        0,
+                        true,
+                        Some("startNow"),
+                    );
+                    view.control = Some(ControlView {
+                        active_works: Vec::new(),
+                    });
+                    view
+                }));
+            let expectation = PriorityQueueExpectation {
+                known: true,
+                item_ids: vec!["queue_a".to_owned()],
+                held: None,
+            };
+
+            let error = sender
+                .execute_prepared_send(
+                    &ctx("c01-not-submitted"),
+                    &target(),
+                    &crate::services::zcode_control::command::PreparedSend::from_stored(
+                        "payload".to_owned(),
+                    )
+                    .unwrap(),
+                    None,
+                    Some(&expectation),
+                    true, // 停止已确认
+                )
+                .await
+                .expect_err("确证零写不得返回 Ok(receipt)");
+
+            let crate::services::zcode_control::command::PreparedDispatchError::BeforeWrite(e) =
+                error
+            else {
+                panic!("停止已确认的零写必须归 BeforeWrite（服务层据此落 Unknown + 留队）");
+            };
+            assert_eq!(
+                e.code,
+                codes::INVALID_ACTION,
+                "该分支依赖既有 INVALID_ACTION 口径"
+            );
+            assert_eq!(fake.wire(), 0, "确证零写：零帧");
+            // 预留行可能已建（本路径在 reserve 之后才拒发），这里只锁
+            // 「阶段正确 + 零帧」，行数由服务层的收口负责。
+        }
+
+        /// 空闲直发（未确认 stop）的零写仍落 `SendFailed`，不得被改成 Unknown。
+        #[tokio::test]
+        async fn c01_not_submitted_stays_send_failed_for_idle_direct_send() {
+            let store = DeviceStore::memory();
+            let fake = FakeBridge::new(Reply::Body(serde_json::json!({"status": "accepted"})));
+            fake.guarded_not_submitted.store(true, Ordering::SeqCst);
+            let sender = sender(&fake, &store)
+                .with_capabilities(CapabilityPolicy::verified_fixture())
+                .with_stop(StaticQueuePort::new({
+                    let mut view = view_with(
+                        vec![item("queue_a", 0, "queued")],
+                        0,
+                        true,
+                        Some("startNow"),
+                    );
+                    view.control = Some(ControlView {
+                        active_works: Vec::new(),
+                    });
+                    view
+                }));
+            let expectation = PriorityQueueExpectation {
+                known: true,
+                item_ids: vec!["queue_a".to_owned()],
+                held: None,
+            };
+
+            let result = sender
+                .execute_prepared_send(
+                    &ctx("c01-not-submitted-idle"),
+                    &target(),
+                    &crate::services::zcode_control::command::PreparedSend::from_stored(
+                        "payload".to_owned(),
+                    )
+                    .unwrap(),
+                    None,
+                    Some(&expectation),
+                    false, // 空闲直发
+                )
+                .await;
+            // 关键不变量：确证零写**绝不**产出 accepted 类收据。
+            match result {
+                Ok(receipt) => assert_eq!(
+                    receipt.state,
+                    ActionState::SendFailed,
+                    "空闲直发零写只能是 SendFailed（本地项回排队），不得变成 Unknown/Accepted"
+                ),
+                Err(
+                    crate::services::zcode_control::command::PreparedDispatchError::BeforeWrite(
+                        error,
+                    ),
+                ) => assert_ne!(
+                    error.code,
+                    codes::INVALID_ACTION,
+                    "空闲直发不得复用「停止已确认」的 INVALID_ACTION 口径"
+                ),
+                Err(
+                    crate::services::zcode_control::command::PreparedDispatchError::MayHaveWritten(
+                        _,
+                    ),
+                ) => panic!("确证零写不得报「可能已写出」"),
+            }
+            assert_eq!(fake.wire(), 0);
+        }
+
+        /// **C01（review 第 2 轮 Major 4）**：直接锁住 `projection_consistent()` 的
+        /// 完整性条件本身。
+        ///
+        /// 上一轮的 `matches` 用例在移除「完整性条件」后仍会绿——因为
+        /// `matches` 还会经 `requires_choice()` → `decision_grade()` 再拒一次。
+        /// 那等于用另一道门替这道门背书。这里对判据本身断言，变异才会被抓到。
+        #[test]
+        fn c01_projection_consistent_tracks_unparsed_and_duplicate_ids() {
+            let complete = view_with(
+                vec![item("queue_a", 0, "queued")],
+                0,
+                true,
+                Some("startNow"),
+            );
+            assert!(
+                complete.queue.projection_consistent(),
+                "完整投影必须一致（否则本用例是空断言）"
+            );
+            assert!(complete.queue.decision_grade());
+
+            // 唯一变量 = 丢条数。
+            let incomplete = view_with(
+                vec![item("queue_a", 0, "queued")],
+                1,
+                true,
+                Some("startNow"),
+            );
+            assert!(
+                !incomplete.queue.projection_consistent(),
+                "存在未解析条目时判据必须为 false（移除完整性条件即失败）"
+            );
+            assert!(!incomplete.queue.decision_grade());
+
+            // 唯一变量 = 重复 ID（条数未丢）。
+            let duplicated = view_with(
+                vec![item("queue_a", 0, "queued"), item("queue_a", 1, "queued")],
+                0,
+                true,
+                Some("startNow"),
+            );
+            assert!(
+                !duplicated.queue.projection_consistent(),
+                "重复 ID 时判据必须为 false"
+            );
+
+            // 未宣告队列：旧宿主语义（`known=false` 本身不算矛盾）。
+            let absent = view_with(Vec::new(), 0, false, None);
+            assert!(
+                absent.queue.projection_consistent(),
+                "未宣告队列不得被当成矛盾（否则 37 个既有空闲直发正例会破）"
+            );
+            assert!(!absent.queue.decision_grade(), "但不足作写入决策");
+        }
+
+        /// **C01 / R04-A2**：普通发送在队列投影残损时零帧（且先于公共校验）。
+        ///
+        /// 这条覆盖两个回归：
+        /// 1. 修复前普通发送根本不看投影完整性；
+        /// 2. 修复初版把期望复核放在 `resolve_held_queue` 之后，导致
+        ///    「停止已完成、最终写前发现漂移」被结算成 `Failed` 而非 `Unknown`。
+        ///    这里直接断言错误是 `INVALID_ACTION`（能被服务层收口为 Unknown），
+        ///    不是 `NOT_READY`。
+        #[tokio::test]
+        async fn c01_incomplete_projection_blocks_prepared_send_before_public_validation() {
+            let store = DeviceStore::memory();
+            let fake = FakeBridge::new(Reply::Body(serde_json::json!({"status": "accepted"})));
+            let sender =
+                sender(&fake, &store).with_capabilities(CapabilityPolicy::verified_fixture());
+
+            let expectation = PriorityQueueExpectation {
+                known: true,
+                item_ids: vec!["queue_a".to_owned()],
+                held: None,
+            };
+            // 新鲜视图残损：`fresh_session_view` 由 `with_stop` 端口提供，
+            // 这里沿用 `FakeSessions` 的既有注入面（`view_with` 同形）。
+            // `execute_prepared_send` 要求 control 在场且 active_works 为空
+            // （「可输入」前置）；把控制面显式置为空数组，确保唯一失败原因是
+            // 队列投影残损（而不是更早的 not_ready 前置）。
+            let mut residual_view = view_with(
+                vec![item("queue_a", 0, "queued")],
+                1,
+                true,
+                Some("startNow"),
+            );
+            residual_view.control = Some(ControlView {
+                active_works: Vec::new(),
+            });
+            let sender = sender.with_stop(StaticQueuePort::new(residual_view));
+
+            let err = sender
+                .execute_prepared_send(
+                    &ctx("q-prepared-incomplete"),
+                    &target(),
+                    &crate::services::zcode_control::command::PreparedSend::from_stored(
+                        "payload".to_owned(),
+                    )
+                    .unwrap(),
+                    None,
+                    Some(&expectation),
+                    false,
+                )
+                .await
+                .expect_err("残损投影不得进入发送写帧");
+            let crate::services::zcode_control::command::PreparedDispatchError::BeforeWrite(error) =
+                err
+            else {
+                panic!("必须收口为可区分的零写阶段（BeforeWrite）");
+            };
+            assert_eq!(
+                error.code,
+                codes::INVALID_ACTION,
+                "插队期望失配必须先于公共校验，才不会被服务层结算成 Failed"
+            );
+            assert_eq!(fake.wire(), 0, "零发送帧");
+            assert_eq!(row_count(&store), 0, "零预留行");
         }
     }
 }

@@ -27,7 +27,7 @@ import {
   type ThreadProjection,
 } from "@/mobile/codexIpcApi";
 import { sessionSend, type SendResult } from "@/mobile/api";
-import { ApiError } from "@/mobile/api";
+import { ApiError, rememberConfirmedHostId, resetConfirmedHostIdForTests } from "@/mobile/api";
 import { MockEventSource } from "./eventSourceMock";
 
 // Task 9：Codex Desktop IPC 客户端（src/mobile/codexIpcApi.ts）契约锁。
@@ -110,14 +110,31 @@ interface Routes {
 
 let routes: Routes;
 let fetchMock: ReturnType<typeof vi.fn>;
+/** C04 / C-1：codex 线程端点现在必须带目标身份。全局确认一台测试主机（未确认时
+ *  按契约 fail-closed，不建流/不拉取）；sessionSend 传奇档显式清空以锁旧请求体。 */
+const TEST_HOST_ID = "codex-ipc-test-host";
+
+/** 线程读面用例统一确认一台主机。 */
+function confirmTestHostForThreads() {
+  beforeEach(() => {
+    resetConfirmedHostIdForTests();
+    rememberConfirmedHostId(TEST_HOST_ID);
+  });
+  afterEach(() => {
+    resetConfirmedHostIdForTests();
+  });
+}
 
 beforeEach(() => {
   routes = {};
+  resetConfirmedHostIdForTests();
+  rememberConfirmedHostId(TEST_HOST_ID);
 });
 afterEach(() => {
   vi.useRealTimers();
   vi.unstubAllGlobals();
   vi.restoreAllMocks();
+  resetConfirmedHostIdForTests();
 });
 
 function installFetch() {
@@ -286,12 +303,46 @@ describe("queue_resolution_reason_api_preserves_backend_result", () => {
 });
 
 describe("codexIpcApi：Thread 投影拉取", () => {
+  confirmTestHostForThreads();
   it("fetch_codex_thread_get：GET /m/api/v1/codex/thread?session_id=，载荷逐字段透传", async () => {
     installFetch();
     routes.thread = projection({ availability: "send_only", revision: 9 });
     const p = await fetchCodexThread("s1");
     expect(p).toEqual(routes.thread);
-    expect(String(fetchMock.mock.calls[0][0])).toBe(`${CODEX_THREAD_PATH}?session_id=s1`);
+    // C04 / C-1：请求必须同时携带 agent_type 与 expected_host_id（裸 session_id
+    // 在「同地址换主机」时会落到另一台主机的同名会话）。
+    const u = new URL(String(fetchMock.mock.calls[0][0]), "http://localhost");
+    expect(u.pathname).toBe(CODEX_THREAD_PATH);
+    expect(u.searchParams.get("session_id")).toBe("s1");
+    expect(u.searchParams.get("agent_type")).toBe("codex");
+    expect(u.searchParams.get("expected_host_id")).toBe(TEST_HOST_ID);
+  });
+
+  it("fetch_codex_thread_host_required_without_confirmed_host：主机未确认 → 可识别错误且零请求（不发裸 session_id）", async () => {
+    installFetch();
+    resetConfirmedHostIdForTests();
+    const err = (await fetchCodexThread("s1").catch((e: unknown) => e)) as ApiError;
+    expect(err).toBeInstanceOf(ApiError);
+    expect(err.data?.error).toBe("host_required");
+    expect(String(err.message)).toContain("host_required");
+    expect(fetchMock).not.toHaveBeenCalled();
+
+    // SSE 订阅同契约：不建流、不回调 onUnavailable（身份缺失不是「通道不可用」），
+    // 也不发只有 session_id 的建流 URL。
+    MockEventSource.reset();
+    vi.stubGlobal("EventSource", MockEventSource);
+    const onUnavailable = vi.fn();
+    expect(() => subscribeCodexThread("s1", vi.fn(), onUnavailable)).toThrow(/host_required/);
+    expect(MockEventSource.instances).toHaveLength(0);
+    expect(onUnavailable).not.toHaveBeenCalled();
+
+    // 历史分页同契约：拒绝且零请求。
+    const pageErr = (await fetchCodexMessagesPage({
+      sessionId: "s1",
+      historyToken: "v1",
+    }).catch((e: unknown) => e)) as ApiError;
+    expect(pageErr.data?.error).toBe("host_required");
+    expect(fetchMock).not.toHaveBeenCalled();
   });
 
   it("fetch_codex_thread_403_null：设备失效同 fetchSendInfo 语义返回 null（不抛）", async () => {
@@ -440,16 +491,18 @@ describe("codexIpcApi：动作查询 / 队列查看与撤回", () => {
 });
 
 describe("codexIpcApi：sessionSend 的 Codex APP actionId 契约", () => {
+  const identity = { expectedHostId: "host-api", agentType: "codex" };
   it("session_send_with_action_id：传入 actionId → body 携带；desktop_ipc / codex_queued 回执透传", async () => {
     installFetch();
     routes.send = {
       status: "desktop_ipc",
       receipt: receipt("accepted"),
     } as unknown as SendResult;
-    const r1 = await sessionSend("s1", "hi", undefined, "act-9");
+    const r1 = await sessionSend("s1", "hi", { ...identity, actionId: "act-9" });
     expect(r1).toEqual(routes.send);
-    let call = fetchMock.mock.calls.find(([u]) => /\/session-send$/.test(String(u)));
+    let call = fetchMock.mock.calls.find(([u]) => /\/session-send(?:\/guarded)?$/.test(String(u)));
     expect(JSON.parse(String((call![1] as RequestInit).body))).toEqual({
+      ...identity,
       sessionId: "s1",
       text: "hi",
       actionId: "act-9",
@@ -460,18 +513,21 @@ describe("codexIpcApi：sessionSend 的 Codex APP actionId 契约", () => {
       actionId: "act-9",
       position: 2,
     } as unknown as SendResult;
-    const r2 = await sessionSend("s1", "hi", undefined, "act-9");
+    const r2 = await sessionSend("s1", "hi", { ...identity, actionId: "act-9" });
     expect(r2).toEqual(routes.send);
-    call = fetchMock.mock.calls.filter(([u]) => /\/session-send$/.test(String(u)))[1];
+    call = fetchMock.mock.calls.filter(([u]) => /\/session-send(?:\/guarded)?$/.test(String(u)))[1];
     expect(JSON.parse(String((call![1] as RequestInit).body)).actionId).toBe("act-9");
   });
 
   it("session_send_without_action_id：CLI 旧合同零漂移——body 不含 actionId 键", async () => {
     installFetch();
     routes.send = { status: "delivered" };
-    await sessionSend("s1", "hi");
-    const call = fetchMock.mock.calls.find(([u]) => /\/session-send$/.test(String(u)));
+    await sessionSend("s1", "hi", identity);
+    const call = fetchMock.mock.calls.find(([u]) =>
+      /\/session-send(?:\/guarded)?$/.test(String(u))
+    );
     expect(JSON.parse(String((call![1] as RequestInit).body))).toEqual({
+      ...identity,
       sessionId: "s1",
       text: "hi",
     });
@@ -485,7 +541,7 @@ describe("codexIpcApi：sessionSend 的 Codex APP actionId 契约", () => {
       actionId: "act-9",
       receipt: { status: "queued", sessionId: "s1", durationMs: 5 },
     } as unknown as SendResult;
-    const r = await sessionSend("s1", "hi", undefined, "act-9");
+    const r = await sessionSend("s1", "hi", { ...identity, actionId: "act-9" });
     if (r.status !== "headless") throw new Error("expected headless envelope");
     expect(r.actionId).toBe("act-9");
     expect(r.receipt.status).toBe("queued");
@@ -503,19 +559,25 @@ describe("codexIpcApi：actionId 生成", () => {
 });
 
 describe("codexIpcApi：subscribeCodexThread（SSE 订阅）", () => {
+  confirmTestHostForThreads();
   beforeEach(() => {
     MockEventSource.reset();
     vi.useFakeTimers();
     vi.stubGlobal("EventSource", MockEventSource);
   });
 
-  it("首帧 snapshot 与后续 state 均转 onState；URL 带 session_id", () => {
+  it("首帧 snapshot 与后续 state 均转 onState；URL 带 session_id 与目标身份", () => {
     installFetch();
     const onState = vi.fn();
     const onUnavailable = vi.fn();
     const stop = subscribeCodexThread("s1", onState, onUnavailable);
     const es = MockEventSource.latest();
-    expect(es.url).toBe(`${CODEX_THREAD_EVENTS_PATH}?session_id=s1`);
+    // C04 / C-1：建流 URL 必须同时带 agent_type 与 expected_host_id。
+    const u = new URL(es.url, "http://localhost");
+    expect(u.pathname).toBe(CODEX_THREAD_EVENTS_PATH);
+    expect(u.searchParams.get("session_id")).toBe("s1");
+    expect(u.searchParams.get("agent_type")).toBe("codex");
+    expect(u.searchParams.get("expected_host_id")).toBe(TEST_HOST_ID);
     es.emit("snapshot", projection({ revision: 1 }));
     es.emit("state", projection({ revision: 2 }));
     expect(onState).toHaveBeenCalledTimes(2);
@@ -600,7 +662,7 @@ describe("codexIpcApi：subscribeCodexThread（SSE 订阅）", () => {
 
 it("旧消息载荷补齐附件默认值", async () => {
   installFetch();
-  // 旧后端载荷：没有 turnId / artifacts / 计数（模拟升级前的投影）。
+  // 旧后端载荷：没有 turnId / turnStatus / artifacts / 计数（模拟升级前的投影）。
   routes.thread = projection({
     messages: [{ id: "m-1", role: "user", kind: "user_input", text: "你好", ts: 1000 }],
   });
@@ -611,6 +673,55 @@ it("旧消息载荷补齐附件默认值", async () => {
     turnImageCount: 0,
     omittedArtifactCount: 0,
   });
+  expect(p?.messages[0].turnStatus).toBeUndefined();
+});
+
+it("T15 turnStatus 兼容扩展：字符串原样透出，缺省/空串/脏值一律未知（不猜终态）", async () => {
+  installFetch();
+  routes.thread = projection({
+    messages: [
+      {
+        id: "m-done",
+        role: "assistant",
+        kind: "agentMessage",
+        text: "done",
+        ts: 1000,
+        turnId: "t-1",
+        turnStatus: "completed",
+      },
+      // 旧服务端消息：无 turnStatus 键。
+      { id: "m-old", role: "assistant", kind: "agentMessage", text: "old", ts: 1001 },
+      // 脏形状：空串 / 数字都不得被当成合法状态。
+      JSON.parse(
+        JSON.stringify({
+          id: "m-empty",
+          role: "assistant",
+          kind: "agentMessage",
+          text: "empty",
+          ts: 1002,
+          turnStatus: "",
+        })
+      ),
+      JSON.parse(
+        JSON.stringify({
+          id: "m-dirty",
+          role: "assistant",
+          kind: "agentMessage",
+          text: "dirty",
+          ts: 1003,
+          turnStatus: 7,
+        })
+      ),
+    ],
+  } as ThreadProjection);
+  const p = await fetchCodexThread("s");
+  const byId = (id: string) => p?.messages.find((m) => m.id === id);
+  expect(byId("m-done")?.turnStatus).toBe("completed");
+  expect(byId("m-old")?.turnStatus).toBeUndefined();
+  expect(byId("m-empty")?.turnStatus).toBeUndefined();
+  expect(byId("m-dirty")?.turnStatus).toBeUndefined();
+  // 未知/缺失不得被洗成成功。
+  expect(byId("m-old")?.turnStatus).not.toBe("completed");
 });
 
 it("新附件字段按 Rust DTO 原样透出（camelCase，不重排字段）", async () => {
@@ -871,6 +982,138 @@ describe("codexIpcApi：T03 支持状态/能力身份/活动回合 增量字段"
   });
 });
 
+describe("codexIpcApi：UI-A commandExecution 与 pending 归属", () => {
+  it("commandExecution 结构化字段同源归一；脏结构丢弃而不拼成功", async () => {
+    installFetch();
+    routes.thread = projection({
+      messages: [
+        {
+          id: "exec-1",
+          role: "system",
+          kind: "commandExecution",
+          text: "$ pnpm test\n[completed]",
+          ts: null,
+          turnId: "turn-1",
+          turnStatus: "failed",
+          commandExecution: {
+            command: "pnpm test",
+            cwd: "/workspace",
+            output: "assertion failed",
+            status: "failed",
+            exitCode: 1,
+            redacted: true,
+            truncated: false,
+          },
+        },
+        {
+          id: "exec-dirty",
+          role: "system",
+          kind: "commandExecution",
+          text: "dirty",
+          ts: null,
+          turnId: "turn-1",
+          turnStatus: "inProgress",
+          commandExecution: {
+            command: "pwd",
+            status: "completed",
+            exitCode: "0",
+          },
+        },
+        {
+          id: "exec-null-status",
+          role: "system",
+          kind: "commandExecution",
+          text: "$ pwd",
+          ts: null,
+          turnId: "turn-1",
+          turnStatus: "inProgress",
+          commandExecution: {
+            command: "pwd",
+            cwd: "/workspace",
+            output: null,
+            status: null,
+            exitCode: null,
+            redacted: false,
+            truncated: false,
+          },
+        },
+      ],
+    } as unknown as ThreadProjection);
+    const p = await fetchCodexThread("s1");
+    expect(p?.messages[0].commandExecution).toEqual({
+      command: "pnpm test",
+      cwd: "/workspace",
+      output: "assertion failed",
+      status: "failed",
+      exitCode: 1,
+      redacted: true,
+      truncated: false,
+    });
+    expect(p?.messages[0].turnStatus).toBe("failed");
+    expect(p?.messages[1].commandExecution).toBeUndefined();
+    expect(p?.messages[2].commandExecution).toEqual({
+      command: "pwd",
+      cwd: "/workspace",
+      output: null,
+      status: null,
+      exitCode: null,
+      redacted: false,
+      truncated: false,
+    });
+  });
+
+  it("PendingView 的 turnId/itemId 仅接受非空字符串；旧载荷与脏值不猜归属", async () => {
+    installFetch();
+    routes.thread = projection({
+      pending: [
+        {
+          requestKey: "n:7",
+          contextToken: "tok-7",
+          kind: "command_approval",
+          actionable: true,
+          disabledReasonCode: null,
+          allowedDecisions: ["accept"],
+          command: "pwd",
+          cwd: "/workspace",
+          reason: null,
+          fileSummary: null,
+          permissionSummary: null,
+          questions: [],
+          turnId: "turn-1",
+          itemId: "exec-1",
+          turnStatus: "inProgress",
+        },
+        {
+          requestKey: "n:8",
+          contextToken: "tok-8",
+          kind: "unsupported",
+          actionable: false,
+          disabledReasonCode: "not_actionable",
+          allowedDecisions: [],
+          command: null,
+          cwd: null,
+          reason: null,
+          fileSummary: null,
+          permissionSummary: null,
+          questions: [],
+          turnId: 7,
+          itemId: "",
+          turnStatus: "completed",
+        },
+      ],
+    } as unknown as ThreadProjection);
+    const p = await fetchCodexThread("s1");
+    expect(p?.pending[0]).toMatchObject({
+      turnId: "turn-1",
+      itemId: "exec-1",
+      turnStatus: "inProgress",
+    });
+    expect(p?.pending[1].turnId).toBeUndefined();
+    expect(p?.pending[1].itemId).toBeUndefined();
+    expect(p?.pending[1].turnStatus).toBeUndefined();
+  });
+});
+
 describe("codexIpcApi：projectionVersion 增量版本束（T02）", () => {
   it("projection_version_parsed_when_present：版本束逐字段透出（camelCase，与 Rust DTO 逐字段对齐）", async () => {
     installFetch();
@@ -1053,6 +1296,7 @@ describe("正式答复消息归一化", () => {
 });
 
 describe("codexIpcApi：fetchCodexMessagesPage（同代只读历史页）", () => {
+  confirmTestHostForThreads();
   it("messages_page_query_contract：session_id/history_token/before_id/limit 与 AbortSignal 原样上送", async () => {
     installFetch();
     const ctrl = new AbortController();
@@ -1175,12 +1419,23 @@ describe("reconcileCodexQueuedReceipt", () => {
     receipt: null,
   });
 
-  it("action_gone_converges_to_null：动作已离队（派发/撤回/他端清空）→ null，chip 收敛清除", () => {
-    expect(reconcileCodexQueuedReceipt(prev, view([]))).toBeNull();
-    expect(reconcileCodexQueuedReceipt(prev, view([queued("other", 1)]))).toBeNull();
+  it("action_missing_is_not_terminal：reserved 暂缺（空列表 / 仅他项）→ 保留动作身份，位次未知", () => {
+    const unknownPosition = { kind: "codexQueued" as const, position: null, actionId: "act-1" };
+    expect(reconcileCodexQueuedReceipt(prev, view([]))).toEqual(unknownPosition);
+    expect(reconcileCodexQueuedReceipt(prev, view([queued("other", 1)]))).toEqual(unknownPosition);
   });
 
-  it("position_follows_and_stable：位次变化 → 跟随；位次不变 / null → 原引用（不触发无谓重渲）", () => {
+  it("same_action_requeued_after_gap：暂缺后同 ID 回队 → 跟随新位次", () => {
+    const retained = reconcileCodexQueuedReceipt(prev, view([]));
+    expect(retained.actionId).toBe("act-1");
+    expect(reconcileCodexQueuedReceipt(retained, view([queued("act-1", 1)]))).toEqual({
+      kind: "codexQueued",
+      position: 1,
+      actionId: "act-1",
+    });
+  });
+
+  it("position_follows_and_stable：位次变化 → 跟随；位次不变 → 原引用；在位但位次未知 → 清旧位次", () => {
     expect(reconcileCodexQueuedReceipt(prev, view([queued("act-1", 1)]))).toEqual({
       kind: "codexQueued",
       position: 1,
@@ -1189,7 +1444,13 @@ describe("reconcileCodexQueuedReceipt", () => {
     const same = view([queued("act-1", 2)]);
     expect(reconcileCodexQueuedReceipt(prev, same)).toBe(prev);
     const nullPos = view([queued("act-1", null)]);
-    expect(reconcileCodexQueuedReceipt(prev, nullPos)).toBe(prev);
+    expect(reconcileCodexQueuedReceipt(prev, nullPos)).toEqual({
+      kind: "codexQueued",
+      position: null,
+      actionId: "act-1",
+    });
+    const unknownPosition = { ...prev, position: null };
+    expect(reconcileCodexQueuedReceipt(unknownPosition, view([]))).toBe(unknownPosition);
   });
 });
 

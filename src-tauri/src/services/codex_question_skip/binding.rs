@@ -52,10 +52,13 @@ const MAX_LEASES: usize = 64;
 // cfg(test) 真实故障停点（bind 事务回滚测试专用；非测试构建恒未armed）
 // ---------------------------------------------------------------------------
 
-/// 0 = 未armed；1 = 登记后停点；2 = observer 安装后停点。armed 时 bind 在该停点
-/// 以 NativeUnavailable 真实失败，tx Drop 走生产 abort 路径（票据校验回滚本次）。
+// 0 = 未armed；1 = 登记后停点；2 = observer 安装后停点。armed 时 bind 在该停点
+// 以 NativeUnavailable 真实失败，tx Drop 走生产 abort 路径（票据校验回滚本次）。
+// arm 与 bind 同步执行在同一测试线程，避免并行测试互相覆盖或消费故障。
 #[cfg(test)]
-static TEST_BIND_FAULT: AtomicU8 = AtomicU8::new(0);
+thread_local! {
+    static TEST_BIND_FAULT: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
+}
 
 /// 真实故障停点探测（非测试构建恒 false；无任何手动放锁捷径——回滚/放锁仍只认
 /// Binding 事务票据校验与 SettlementProof 凭据）。
@@ -66,19 +69,19 @@ fn bind_fault_armed(_stage: u8) -> bool {
 
 #[cfg(test)]
 fn bind_fault_armed(stage: u8) -> bool {
-    TEST_BIND_FAULT.load(Ordering::SeqCst) == stage
+    TEST_BIND_FAULT.with(|fault| fault.get() == stage)
 }
 
 /// arm 故障停点（登记后 / observer 安装后）——真实事务失败由生产 abort 回滚。
 #[cfg(test)]
 pub(crate) fn test_arm_bind_fault(stage: u8) {
-    TEST_BIND_FAULT.store(stage, Ordering::SeqCst);
+    TEST_BIND_FAULT.with(|fault| fault.set(stage));
 }
 
 /// 解除全部故障停点。
 #[cfg(test)]
 pub(crate) fn test_disarm_bind_faults() {
-    TEST_BIND_FAULT.store(0, Ordering::SeqCst);
+    TEST_BIND_FAULT.with(|fault| fault.set(0));
 }
 
 // ---------------------------------------------------------------------------

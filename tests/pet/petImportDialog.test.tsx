@@ -3,6 +3,12 @@ import { fireEvent, screen, waitFor } from "@testing-library/react";
 import { render } from "@testing-library/react";
 import { PetImportDialog } from "@/components/pet/manage/PetImportDialog";
 import { tauriInvokeMock } from "../msw/tauriMocks";
+import i18n from "@/i18n";
+
+// 固定测试语言，断言用户实际看到的译文。
+beforeEach(async () => {
+  await i18n.changeLanguage("en");
+});
 
 const pick = vi.fn();
 const openUrlMock = vi.fn();
@@ -98,10 +104,10 @@ describe("PetImportDialog", () => {
       target: { value: "https://petdex.dev/pets/capvolt" },
     });
     fireEvent.click(await screen.findByTestId("import-petdex-download"));
-    // busy：按钮禁用、文案切换为“下载中…”、出现 spinner（测试环境 i18n 未初始化，渲染键名）
+    // busy：按钮禁用、文案切换为“下载中…”、出现 spinner
     const btn = await screen.findByTestId("import-petdex-download");
     expect(btn).toBeDisabled();
-    expect(btn).toHaveTextContent("pet.import.petdexDownloading");
+    expect(btn).toHaveTextContent("Downloading…");
     expect(btn.querySelector(".animate-spin")).not.toBeNull();
     // 完成：进入配置页（busy 结束，来源页按钮随之卸载）
     const { act } = await import("@testing-library/react");
@@ -126,7 +132,7 @@ describe("PetImportDialog", () => {
     await waitFor(() => expect(toastError).toHaveBeenCalled());
     const btn = screen.getByTestId("import-petdex-download");
     expect(btn).not.toBeDisabled();
-    expect(btn).toHaveTextContent("pet.import.petdexDownload");
+    expect(btn).toHaveTextContent("Download & stage");
     expect(btn.querySelector(".animate-spin")).toBeNull();
     toastError.mockRestore();
   });
@@ -212,9 +218,9 @@ describe("PetImportDialog 探测竞态与校验（issue #33-3/#33-5/#33-7）", (
     fireEvent.click(await screen.findByTestId("import-tab-local"));
     fireEvent.click(await screen.findByTestId("import-pick-folder"));
     await screen.findByTestId("import-config");
-    // suggestedName 即已导入 id → 进入配置页立刻提示（测试环境 i18n 未初始化，渲染键名）
+    // suggestedName 即已导入 id → 进入配置页立刻提示
     expect(await screen.findByTestId("import-name-problem")).toHaveTextContent(
-      "pet.import.nameDup"
+      "A pet with this name already exists"
     );
     expect(screen.getByTestId("import-execute")).toBeDisabled();
   });

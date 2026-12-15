@@ -1,7 +1,11 @@
 // Task 15/16 · 费用组织纯函数 + 金额格式 + 费用卡组件。
 // 2026-10-20 计划 Task 7：行级断言移至 `v2-cost-table.test.tsx`（单表 + 展开小表）；
-// 本文件保留组织纯层 / 金额纯层 / 卡壳（加载、错误、折叠、Top5、视图与币种切换、管理入口）。
-import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+// 本文件保留组织纯层 / 金额纯层 / 卡壳（加载、错误、折叠、Top5、维度与币种切换、管理入口）。
+//
+// 2026-12-09 Task 5：D 卡从旧 `usage_costs` 平铺行改为四维分组（`usage_grouped_costs`），
+// 组行按「窗口 Token + 稳定 key」取前五，组内保留原计价明细。旧「按渠道/按模型」视图
+// 切换由四维按钮替代；旧行组织纯层（`organizeCosts`）仍被固定分享/旧测试使用，保持不变。
+import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { beforeAll, describe, expect, it, vi } from "vitest";
 import { useState, type ReactNode } from "react";
@@ -9,12 +13,19 @@ import { listen } from "@tauri-apps/api/event";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import i18n from "@/i18n";
 import { formatUsd } from "@/lib/usage/costFormat";
-import { costChannelLabel, organizeCosts } from "@/lib/usage/costRows";
+import { costChannelLabel, costGroupsView, organizeCosts } from "@/lib/usage/costRows";
 import { UsageCostCard } from "@/components/usage/UsageCostCard";
 import { mockPricingStatus } from "@/lib/usage/mockFixtures";
 import { tauriInvokeMock } from "../msw/tauriMocks";
 import type { UsageRange } from "@/types/usage";
-import type { BillingConfig, CostRow, PricingStatus, UsageCosts } from "@/types/usageV2";
+import type {
+  BillingConfig,
+  CostRow,
+  DistributionGroup,
+  PricingStatus,
+  UsageCostGroup,
+  UsageGroupedCosts,
+} from "@/types/usageV2";
 
 const tf = i18n.t.bind(i18n);
 const RANGE: UsageRange = { preset: "last7d" };
@@ -158,6 +169,66 @@ function costRow(
   };
 }
 
+/**
+ * 分组费用组夹具：父组字段（Token/金额/状态）与明细行分开给；组 key 保持后端形状
+ * （`channel:` / `tool:` / `project:` / `model:` 前缀 + 稳定身份）。
+ */
+function costGroup(
+  key: string,
+  opts: Partial<UsageCostGroup> & {
+    tokenUsage?: number;
+    rows?: CostRow[];
+    modelId?: string | null;
+    label?: string;
+  } = {}
+): UsageCostGroup {
+  const tokenUsage = opts.tokenUsage ?? 100;
+  const rows = opts.rows ?? [costRow(`${key}|detail`, { tokenUsage })];
+  return {
+    key,
+    label: opts.label ?? key,
+    sourceIds: ["codex"],
+    billingProfileId: null,
+    attributionKind: "observed",
+    channelKey: "provider:OpenAI",
+    channelKind: "alias",
+    displayProvider: "OpenAI",
+    observedProvider: "openai",
+    observedProviders: ["openai"],
+    hasEmptyProvider: false,
+    modelId: opts.modelId === undefined ? "gpt-5" : opts.modelId,
+    tokenUsage,
+    cacheHitRate: 0.2,
+    estimatedUsd: "0.1",
+    estimatedCny: "0.72",
+    usdConverted: false,
+    cnyConverted: true,
+    status: "priced",
+    statusCny: "priced",
+    pricedTokens: tokenUsage,
+    unpricedTokens: 0,
+    coverageRate: 1,
+    pricedTokensCny: tokenUsage,
+    unpricedTokensCny: 0,
+    coverageRateCny: 1,
+    displayModelName: null,
+    rows,
+    ...opts,
+  };
+}
+
+function groupedCostsOf(groups: UsageCostGroup[], pricing: PricingStatus): UsageGroupedCosts {
+  return {
+    groupBy: "billingProfile",
+    groups,
+    pricing,
+    fxRate: "7.2",
+    fxFetchedAt: pricing.fxFetchedAt,
+    fxSource: "er-api",
+    fxFallback: false,
+  };
+}
+
 describe("costRows.organizeCosts", () => {
   it("1. 相同模型两个渠道在 channel 布局分开；flat 布局（按模型视图）单组平铺、行渠道名由 costChannelLabel 给", () => {
     const rows = [
@@ -297,6 +368,34 @@ describe("costRows.organizeCosts", () => {
   });
 });
 
+describe("costRows.costGroupsView（Task 5 四维分组费用）", () => {
+  it("6c. 组按窗口 Token 降序、同值 key 升序；折叠取前五，展开不重排、不重算", () => {
+    const groups = [
+      costGroup("g5", { tokenUsage: 50 }),
+      costGroup("g1", { tokenUsage: 900 }),
+      costGroup("g4", { tokenUsage: 200 }),
+      costGroup("g2", { tokenUsage: 200 }),
+      costGroup("g7", { tokenUsage: 10 }),
+      costGroup("g6", { tokenUsage: 100 }),
+      costGroup("g3", { tokenUsage: 300 }),
+    ];
+    const collapsed = costGroupsView(groups, false);
+    expect(collapsed.groups.map((g) => g.key)).toEqual(["g1", "g3", "g2", "g4", "g6", "g5", "g7"]);
+    expect(collapsed.visible.map((g) => g.key)).toEqual(["g1", "g3", "g2", "g4", "g6"]);
+    expect(collapsed.hiddenCount).toBe(2);
+
+    const expandedView = costGroupsView(groups, true);
+    expect(expandedView.hiddenCount).toBe(0);
+    expect(expandedView.visible.map((g) => g.key)).toEqual(collapsed.groups.map((g) => g.key));
+    // 已展示组仍是同一引用（值/次序不重算）
+    for (let i = 0; i < collapsed.visible.length; i += 1) {
+      expect(expandedView.visible[i]).toBe(collapsed.visible[i]);
+    }
+    // 纯层不造组级金额小计
+    expect("subtotal" in collapsed.groups[0]).toBe(false);
+  });
+});
+
 describe("costFormat.formatUsd", () => {
   it("7. null / 0 / 小额 / 大数 / 尾零 / 非法 / 负号", () => {
     expect(formatUsd(null)).toBeNull();
@@ -316,73 +415,193 @@ describe("costFormat.formatUsd", () => {
   });
 });
 
-const COST_ROWS: CostRow[] = [
-  costRow("row:p1:gpt-5", {
-    profileId: "p1",
+const GROUPS: UsageCostGroup[] = [
+  costGroup("channel:provider:OpenAI", {
     tokenUsage: 700,
-    estimatedUsd: "0.1",
-    modelId: "gpt-5",
+    displayProvider: "OpenAI",
+    channelKind: "alias",
+    rows: [
+      costRow("channel:provider:OpenAI|cost:codex:gpt-5:priced", {
+        profileId: null,
+        kind: "observed",
+        tokenUsage: 700,
+        estimatedUsd: "0.1",
+        channelKey: "provider:OpenAI",
+        channelKind: "alias",
+        displayProvider: "OpenAI",
+        modelId: "gpt-5",
+      }),
+    ],
   }),
-  costRow("row:p2:gpt-5", {
-    profileId: "p2",
+  costGroup("channel:bp:p2", {
     tokenUsage: 600,
-    estimatedUsd: "0.2",
-    modelId: "gpt-5",
+    label: "Profile Two",
+    billingProfileId: "p2",
+    attributionKind: "userAssigned",
+    channelKey: "bp:p2",
+    channelKind: "billingProfile",
+    displayProvider: "Profile Two",
+    observedProvider: null,
+    observedProviders: [],
+    rows: [
+      costRow("channel:bp:p2|cost:claude:gpt-5:priced", {
+        profileId: "p2",
+        tokenUsage: 600,
+        estimatedUsd: "0.2",
+        modelId: "gpt-5",
+      }),
+    ],
   }),
-  costRow("row:p1:gpt-4", {
-    profileId: "p1",
+  costGroup("channel:provider:OpenRouter", {
     tokenUsage: 500,
+    label: "OpenRouter",
     status: "partial",
-    estimatedUsd: "0.0002",
     coverageRate: 0.5,
-    modelId: "gpt-4",
-    reasons: ["unpricedComponent"],
+    estimatedUsd: "0.0002",
+    channelKey: "provider:OpenRouter",
+    channelKind: "alias",
+    displayProvider: "OpenRouter",
+    modelId: "claude-sonnet-4-5",
+    rows: [
+      costRow("channel:provider:OpenRouter|cost:claude:claude:partial", {
+        profileId: null,
+        kind: "observed",
+        tokenUsage: 500,
+        status: "partial",
+        estimatedUsd: "0.0002",
+        coverageRate: 0.5,
+        modelId: "claude-sonnet-4-5",
+        reasons: ["unpricedComponent"],
+        channelKey: "provider:OpenRouter",
+        channelKind: "alias",
+        displayProvider: "OpenRouter",
+      }),
+    ],
   }),
-  costRow("row:u:gpt-u", {
-    profileId: null,
-    kind: "unknown",
-    sources: ["claude"],
+  costGroup("channel:unassigned", {
     tokenUsage: 400,
-    status: "unpriced",
-    estimatedUsd: null,
-    coverageRate: null,
-    modelId: "gpt-u",
-    reasons: ["noPrice"],
+    label: "usage.label.unassignedChannel",
+    attributionKind: "unknown",
+    channelKey: "unassigned",
+    channelKind: "unassigned",
+    displayProvider: null,
+    observedProvider: null,
+    observedProviders: [],
+    rows: [
+      costRow("channel:unassigned|cost:claude:gpt-u:unpriced", {
+        profileId: null,
+        kind: "unknown",
+        sources: ["claude"],
+        tokenUsage: 400,
+        status: "unpriced",
+        estimatedUsd: null,
+        coverageRate: null,
+        modelId: "gpt-u",
+        reasons: ["noPrice"],
+        channelKey: "unassigned",
+        channelKind: "unassigned",
+        displayProvider: null,
+      }),
+    ],
   }),
-  costRow("row:p1:free", {
-    profileId: "p1",
+  costGroup("channel:provider:Zhipu", {
     tokenUsage: 300,
-    estimatedUsd: "0",
-    modelId: "free-model",
+    label: "Zhipu",
+    channelKey: "provider:Zhipu",
+    channelKind: "provider",
+    displayProvider: "Zhipu",
+    observedProvider: "zhipu",
+    observedProviders: ["zhipu"],
+    modelId: "glm-5.3",
+    rows: [
+      costRow("channel:provider:Zhipu|cost:zcode:glm-5.3:priced", {
+        profileId: null,
+        kind: "observed",
+        sources: ["zcode"],
+        tokenUsage: 300,
+        estimatedUsd: "0",
+        modelId: "glm-5.3",
+        channelKey: "provider:Zhipu",
+        channelKind: "provider",
+        displayProvider: "Zhipu",
+      }),
+    ],
   }),
-  costRow("row:p1:r6", { profileId: "p1", tokenUsage: 200, modelId: "model-6" }),
-  costRow("row:p2:r7", { profileId: "p2", tokenUsage: 100, modelId: "model-7" }),
+  costGroup("channel:provider:DeepSeek", {
+    tokenUsage: 200,
+    label: "DeepSeek",
+    channelKey: "provider:DeepSeek",
+    channelKind: "provider",
+    displayProvider: "DeepSeek",
+    observedProvider: "deepseek",
+    observedProviders: ["deepseek"],
+    modelId: "deepseek-v4.1-flash",
+    rows: [
+      costRow("channel:provider:DeepSeek|cost:codex:deepseek:priced", {
+        profileId: null,
+        kind: "observed",
+        tokenUsage: 200,
+        modelId: "deepseek-v4.1-flash",
+        channelKey: "provider:DeepSeek",
+        channelKind: "provider",
+        displayProvider: "DeepSeek",
+      }),
+    ],
+  }),
+  costGroup("channel:ambiguous", {
+    tokenUsage: 100,
+    label: "usage.label.ambiguousChannel",
+    attributionKind: "ambiguous",
+    channelKey: "ambiguous",
+    channelKind: "ambiguous",
+    displayProvider: null,
+    observedProvider: null,
+    observedProviders: ["acme", "beta"],
+    modelId: "mixed-model",
+    rows: [
+      costRow("channel:ambiguous|cost:workbuddy:mixed:priced", {
+        profileId: null,
+        kind: "ambiguous",
+        sources: ["workbuddy"],
+        tokenUsage: 100,
+        modelId: "mixed-model",
+        channelKey: "ambiguous",
+        channelKind: "ambiguous",
+        displayProvider: null,
+      }),
+    ],
+  }),
 ];
 
-function costsOf(rows: CostRow[], pricing: PricingStatus): UsageCosts {
-  return {
-    range: RANGE,
-    rows,
-    pricing,
-    fxRate: "7.2",
-    fxFetchedAt: pricing.fxFetchedAt,
-    fxSource: "er-api",
-    fxFallback: false,
-  };
-}
-
-function CardHarness({ initialOpen = false }: { initialOpen?: boolean }) {
+function CardHarness({
+  initialOpen = false,
+  initialView = "billingProfile",
+}: {
+  initialOpen?: boolean;
+  initialView?: CostTrendView;
+}) {
   const [open, setOpen] = useState(initialOpen);
-  return <UsageCostCard range={RANGE} open={open} onOpenChange={setOpen} t={tf} />;
+  const [view, setView] = useState<CostTrendView>(initialView);
+  // 旧卡壳测试从「按渠道」起；视图默认全部只影响新图与三档按钮。
+  return (
+    <UsageCostCard
+      range={RANGE}
+      open={open}
+      onOpenChange={setOpen}
+      t={tf}
+      view={view}
+      onViewChange={setView}
+    />
+  );
 }
 
 function renderCard(
-  rows: CostRow[] = COST_ROWS,
+  groups: UsageCostGroup[] = GROUPS,
   pricing: PricingStatus = PRICING_FRESH,
   initialOpen = true
 ) {
   const restore = override({
-    usage_costs: () => Promise.resolve(costsOf(rows, pricing)),
+    usage_grouped_costs: () => Promise.resolve(groupedCostsOf(groups, pricing)),
     usage_pricing_get: () => Promise.resolve(pricing),
     usage_billing_get: () => Promise.resolve(BILLING),
     usage_pricing_set_enabled: () => Promise.resolve({ ...PRICING_FRESH, enabled: true }),
@@ -423,7 +642,8 @@ describe("UsageCostCard · 币种快捷切换与管理入口（2026-10-20 计划
         },
       }),
     ];
-    const restore = renderCard(rows, PRICING_FRESH, true);
+    const groups = [costGroup("channel:bp:p1", { tokenUsage: 1500, rows })];
+    const restore = renderCard(groups, PRICING_FRESH, true);
     await screen.findByTestId("usage-cost-body");
 
     // 默认 USD：原生 USD 值、无换算标记；图例只在 CNY 出现
@@ -468,7 +688,7 @@ describe("UsageCostCard · 币种快捷切换与管理入口（2026-10-20 计划
     // 可控模式：deferred promise 手动放行，锁定「同步中」中间态
     let release!: (status: PricingStatus) => void;
     const restore = override({
-      usage_costs: () => Promise.resolve(costsOf(COST_ROWS, PRICING_FRESH)),
+      usage_grouped_costs: () => Promise.resolve(groupedCostsOf(GROUPS, PRICING_FRESH)),
       usage_pricing_get: () => Promise.resolve(PRICING_FRESH),
       usage_billing_get: () => Promise.resolve(BILLING),
       usage_pricing_refresh: () =>
@@ -503,7 +723,7 @@ describe("UsageCostCard · 币种快捷切换与管理入口（2026-10-20 计划
     // 失败（返回体带 lastError）：role=alert，成功文案不出现
     let reject!: (e: unknown) => void;
     const restore2 = override({
-      usage_costs: () => Promise.resolve(costsOf(COST_ROWS, PRICING_FRESH)),
+      usage_grouped_costs: () => Promise.resolve(groupedCostsOf(GROUPS, PRICING_FRESH)),
       usage_pricing_get: () => Promise.resolve(PRICING_FRESH),
       usage_billing_get: () => Promise.resolve(BILLING),
       usage_pricing_refresh: () =>
@@ -525,7 +745,7 @@ describe("UsageCostCard · 币种快捷切换与管理入口（2026-10-20 计划
   it("7a-3. refresh resolve 但 lastError 非空：走失败态（role=alert + 错误文案），按钮恢复可用", async () => {
     // 与 reject 同一条失败分支：后端把网络失败折叠进返回体的 lastError（P2 复审补例）
     const restore = override({
-      usage_costs: () => Promise.resolve(costsOf(COST_ROWS, PRICING_FRESH)),
+      usage_grouped_costs: () => Promise.resolve(groupedCostsOf(GROUPS, PRICING_FRESH)),
       usage_pricing_get: () => Promise.resolve(PRICING_FRESH),
       usage_billing_get: () => Promise.resolve(BILLING),
       usage_pricing_refresh: () => Promise.resolve({ ...mockPricingStatus(), lastError: "boom" }),
@@ -545,7 +765,7 @@ describe("UsageCostCard · 币种快捷切换与管理入口（2026-10-20 计划
 
   it("7a-4. 定价未启用（enabled=false）：不渲染同步价格按钮（管理入口保留）", async () => {
     const disabled: PricingStatus = { ...PRICING_FRESH, enabled: false };
-    const restore = renderCard(COST_ROWS, disabled, true);
+    const restore = renderCard(GROUPS, disabled, true);
     await screen.findByTestId("usage-cost-body");
 
     expect(screen.queryByTestId("usage-cost-sync")).toBeNull();
@@ -555,7 +775,7 @@ describe("UsageCostCard · 币种快捷切换与管理入口（2026-10-20 计划
   });
 
   it("7b. 「管理配置」打开与设置页共用的配置弹窗；打开才拉观察条目，关闭卸载", async () => {
-    const restore = renderCard(COST_ROWS, PRICING_FRESH, true);
+    const restore = renderCard(GROUPS, PRICING_FRESH, true);
     await screen.findByTestId("usage-cost-body");
 
     // 关闭态：D 卡下方不常驻配置卡，也没有弹窗壳 / 配置面板
@@ -598,9 +818,9 @@ describe("UsageCostCard · 币种快捷切换与管理入口（2026-10-20 计划
   });
 });
 
-describe("UsageCostCard", () => {
-  it("10. 默认折叠不挂载正文；展开后渠道默认、Top5 + 显示更多；切 model 同模型不同渠道两行", async () => {
-    const restore = renderCard(COST_ROWS, PRICING_FRESH, false);
+describe("UsageCostCard · 四维分组与 Top5（2026-12-09 Task 5）", () => {
+  it("10. 默认折叠不挂载正文；展开后默认按渠道、前五组 + 显示更多、组内原明细；切维度独立重查", async () => {
+    const restore = renderCard(GROUPS, PRICING_FRESH, false);
 
     // 默认折叠：卡头常在，正文不挂载
     expect(screen.getByTestId("usage-fold-toggle-cost")).toHaveAttribute("aria-expanded", "false");
@@ -616,42 +836,237 @@ describe("UsageCostCard", () => {
     await waitFor(() => expect(screen.getByTestId("usage-cost-body")).toBeTruthy());
     expect(toggle).toHaveAttribute("aria-expanded", "true");
 
-    // 渠道视图默认；Top5 + 更多
-    expect(screen.getByTestId("usage-cost-view-channel")).toHaveAttribute("aria-pressed", "true");
-    expect(screen.getAllByTestId(/^usage-cost-row-/)).toHaveLength(5);
-    // 渠道视图行名不再重复组头：已知渠道只显示模型，完整渠道仍在 title / 组头。
-    expect(screen.getByTestId("usage-cost-name-row:p1:gpt-5")).toHaveTextContent(/^gpt-5$/);
-    expect(screen.getByTestId("usage-cost-name-row:p1:gpt-5")).toHaveAttribute(
-      "title",
-      "Profile One / gpt-5"
-    );
-    expect(screen.queryByText("Profile One / gpt-5")).toBeNull();
-    // 全卡按 tokenUsage 全局降序：400 的 unknown 行必须在，200 的 p1 r6 必须被隐藏
-    expect(screen.getByTestId("usage-cost-row-row:u:gpt-u")).toBeTruthy();
-    expect(screen.queryByTestId("usage-cost-row-row:p1:r6")).toBeNull();
+    // 增量 Task 5 三档按钮固定顺序：渠道 → 模型 → 全部（本 Harness 受控为渠道）
+    const dims = ["billingProfile", "model", "total"] as const;
+    const buttons = dims.map((dim) => screen.getByTestId(`usage-cost-group-${dim}`));
+    for (let i = 1; i < buttons.length; i += 1) {
+      expect(buttons[i - 1].compareDocumentPosition(buttons[i])).toBe(
+        Node.DOCUMENT_POSITION_FOLLOWING
+      );
+    }
+    for (const dim of dims) {
+      expect(screen.getByTestId(`usage-cost-group-${dim}`)).toHaveAttribute(
+        "aria-pressed",
+        String(dim === "billingProfile")
+      );
+    }
+    expect(screen.getByTestId("usage-cost-group-model")).toHaveTextContent("按模型");
+
+    // 前五组（Token 降序）：OpenAI/Profile Two/OpenRouter/未指定渠道/Zhipu；DeepSeek 与
+    // 可能混合被折叠（组数 7 > 5）。
+    expect(screen.getAllByTestId(/^usage-cost-group-/).length).toBeGreaterThanOrEqual(5);
+    const visibleLabels = screen
+      .getAllByTestId(/^usage-cost-group-label-/)
+      .map((el) => el.textContent);
+    expect(visibleLabels).toEqual(["OpenAI", "Profile Two", "OpenRouter", "未指定渠道", "Zhipu"]);
+    // 「显示更多（2）」；无全卡总额/小计
     const more = screen.getByTestId("usage-cost-more");
     expect(more).toHaveTextContent("2");
-    expect(more).toHaveAttribute("aria-controls", "usage-cost-rows");
-    fireEvent.click(more);
-    expect(screen.getAllByTestId(/^usage-cost-row-/)).toHaveLength(7);
-
-    // 切模型：同模型两个渠道各自一行，行名必须带渠道前缀。
-    fireEvent.click(screen.getByTestId("usage-cost-view-model"));
-    await waitFor(() =>
-      expect(screen.getByTestId("usage-cost-view-model")).toHaveAttribute("aria-pressed", "true")
-    );
-    expect(screen.getByText("Profile One / gpt-5")).toBeTruthy();
-    expect(screen.getByText("Profile Two / gpt-5")).toBeTruthy();
-
-    // 无全局总计 / 渠道小计（说明性文案里提到「无…小计」不算，必须没有合计元素/金额）
     expect(screen.queryByTestId(/usage-cost-(total|subtotal)/)).toBeNull();
     expect(document.body.textContent).not.toContain("$总计");
+
+    // 展开：7 组全部出现，前五组标签与次序不变
+    const beforeExpand = screen
+      .getAllByTestId(/^usage-cost-group-label-/)
+      .map((el) => el.textContent);
+    fireEvent.click(more);
+    expect(more).toHaveAttribute("aria-expanded", "true");
+    const afterExpand = screen
+      .getAllByTestId(/^usage-cost-group-label-/)
+      .map((el) => el.textContent);
+    expect(afterExpand.slice(0, 5)).toEqual(beforeExpand);
+    expect(afterExpand).toEqual([
+      "OpenAI",
+      "Profile Two",
+      "OpenRouter",
+      "未指定渠道",
+      "Zhipu",
+      "DeepSeek",
+      "渠道可能混合",
+    ]);
+
+    // 渠道视图行名：组头给渠道，已知行只留模型（title 完整证据）；未指定行保留工具上下文
+    expect(
+      screen.getByTestId("usage-cost-name-channel:provider:OpenAI|cost:codex:gpt-5:priced")
+    ).toHaveTextContent(/^gpt-5$/);
+    expect(
+      screen.getByTestId("usage-cost-name-channel:unassigned|cost:claude:gpt-u:unpriced")
+    ).toHaveTextContent("Claude / gpt-u");
+
+    // 切模型：独立重查（只换本卡键）、旧维度组不再冒充；切维度同时收起 Top5
+    const costCallsBefore = callsOf("usage_grouped_costs").length;
+    fireEvent.click(screen.getByTestId("usage-cost-group-model"));
+    await waitFor(() =>
+      expect(
+        callsOf("usage_grouped_costs").some(
+          (c) =>
+            JSON.stringify(c[1]) ===
+            JSON.stringify({ range: RANGE, groupBy: "model", fallbackRate: "7.2" })
+        )
+      ).toBe(true)
+    );
+    expect(callsOf("usage_grouped_costs").length).toBeGreaterThan(costCallsBefore);
+    // 切维度期间卡体回到加载态；新键数据到达后按钮与选中态恢复（旧维度数据不冒充）
+    await waitFor(() =>
+      expect(screen.getByTestId("usage-cost-group-model")).toHaveAttribute("aria-pressed", "true")
+    );
+    expect(screen.getByTestId("usage-cost-group-billingProfile")).toHaveAttribute(
+      "aria-pressed",
+      "false"
+    );
+    expect(screen.getByTestId("usage-cost-more")).toHaveAttribute("aria-expanded", "false");
 
     restore();
   });
 
+  it("10b. 工具/项目维度组头正确区分；未知项目走「未知项目」且不误标渠道", async () => {
+    const projects: UsageCostGroup[] = [
+      costGroup("project:proj-a", {
+        tokenUsage: 600,
+        label: "proj-a",
+        attributionKind: "unknown",
+        channelKey: null,
+        channelKind: null,
+        displayProvider: null,
+        observedProvider: null,
+        observedProviders: [],
+        modelId: null,
+        rows: [
+          costRow("project:proj-a|cost:codex:gpt-5:priced", {
+            profileId: null,
+            kind: "unknown",
+            tokenUsage: 600,
+            modelId: "gpt-5",
+            channelKey: "unassigned",
+            channelKind: "unassigned",
+            displayProvider: null,
+          }),
+        ],
+      }),
+      costGroup("project:", {
+        tokenUsage: 400,
+        label: "",
+        attributionKind: "unknown",
+        channelKey: null,
+        channelKind: null,
+        displayProvider: null,
+        observedProvider: null,
+        observedProviders: [],
+        modelId: null,
+        rows: [
+          costRow("project:|cost:claude:gpt-5:unpriced", {
+            profileId: null,
+            kind: "unknown",
+            sources: ["claude"],
+            tokenUsage: 400,
+            status: "unpriced",
+            estimatedUsd: null,
+            coverageRate: null,
+            modelId: "gpt-5",
+            channelKey: "unassigned",
+            channelKind: "unassigned",
+            displayProvider: null,
+          }),
+        ],
+      }),
+      costGroup("project:proj-b", {
+        tokenUsage: 300,
+        label: "proj-b",
+        attributionKind: "ambiguous",
+        channelKey: null,
+        channelKind: null,
+        displayProvider: null,
+        observedProvider: null,
+        observedProviders: [],
+        modelId: null,
+        rows: [
+          costRow("project:proj-b|cost:zcode:mixed:priced", {
+            profileId: null,
+            kind: "ambiguous",
+            sources: ["zcode"],
+            tokenUsage: 300,
+          }),
+        ],
+      }),
+    ];
+
+    function ProjectHarness() {
+      const [group, setGroup] = useState<DistributionGroup>("project");
+      return (
+        <UsageCostCard
+          range={RANGE}
+          open
+          onOpenChange={() => {}}
+          t={tf}
+          groupBy={group}
+          onGroupByChange={setGroup}
+        />
+      );
+    }
+
+    const restore = override({
+      usage_grouped_costs: () => Promise.resolve(groupedCostsOf(projects, PRICING_FRESH)),
+      usage_pricing_get: () => Promise.resolve(PRICING_FRESH),
+      usage_billing_get: () => Promise.resolve(BILLING),
+    });
+    render(wrap(<ProjectHarness />));
+    await screen.findByTestId("usage-cost-body");
+
+    const labels = await waitFor(() =>
+      screen.getAllByTestId(/^usage-cost-group-label-/).map((el) => el.textContent)
+    );
+    expect(labels).toEqual(["proj-a", "未知项目", "proj-b"]);
+    // 未知项目组头不误标渠道（无「未指定渠道」前缀/组名）
+    expect(screen.getByTestId("usage-cost-group-label-project:")).toHaveTextContent(/^未知项目$/);
+    // 组内行仍保留原模型与渠道上下文（项目组头之外）
+    expect(
+      screen.getByTestId("usage-cost-name-project:|cost:claude:gpt-5:unpriced")
+    ).toHaveTextContent("未指定渠道 · Claude / gpt-5");
+
+    // 增量 Task 5 起费用卡只保留渠道 / 模型 / 全部三档；工具/项目仅保留旧受控入口的组头证据。
+    restore();
+  });
+
+  it("10c. 三档下模型视图组头保留原模型身份与渠道证据", async () => {
+    const modelGroups: UsageCostGroup[] = [
+      costGroup("model:provider:Acme:gpt-5", {
+        tokenUsage: 500,
+        label: "Acme / gpt-5",
+        channelKey: "provider:Acme",
+        channelKind: "alias",
+        displayProvider: "Acme",
+      }),
+    ];
+    const restore = override({
+      usage_grouped_costs: () => Promise.resolve(groupedCostsOf(modelGroups, PRICING_FRESH)),
+      usage_pricing_get: () => Promise.resolve(PRICING_FRESH),
+      usage_billing_get: () => Promise.resolve(BILLING),
+    });
+    function ModelHarness() {
+      const [view, setView] = useState<CostTrendView>("model");
+      return (
+        <UsageCostCard
+          range={RANGE}
+          open
+          onOpenChange={() => {}}
+          t={tf}
+          view={view}
+          onViewChange={setView}
+        />
+      );
+    }
+    render(wrap(<ModelHarness />));
+    await waitFor(() =>
+      expect(
+        screen.getByTestId("usage-cost-group-label-model:provider:Acme:gpt-5").textContent
+      ).toBe("Acme / gpt-5")
+    );
+    expect(screen.getByTestId("usage-cost-group-model")).toHaveAttribute("aria-pressed", "true");
+    restore();
+  });
+
   it("11. stale 快照显示日期与降级标记；无快照不自动开启，点击后才 setEnabled", async () => {
-    let restore = renderCard(COST_ROWS, PRICING_STALE, true);
+    let restore = renderCard(GROUPS, PRICING_STALE, true);
     expect(await screen.findByTestId("usage-cost-stale")).toHaveTextContent("已过期");
     expect(screen.getByTestId("usage-cost-stale")).toHaveTextContent(/\d{4}/);
     restore();
@@ -669,7 +1084,7 @@ describe("UsageCostCard", () => {
 
   it("12. D 查询错误只替换卡体并可重试；不出现费用行", async () => {
     const restore = override({
-      usage_costs: () => Promise.reject({ code: "usage-db-failed", detail: "cost boom" }),
+      usage_grouped_costs: () => Promise.reject({ code: "usage-db-failed", detail: "cost boom" }),
       usage_pricing_get: () => Promise.resolve(PRICING_FRESH),
       usage_billing_get: () => Promise.resolve(BILLING),
     });
@@ -678,80 +1093,43 @@ describe("UsageCostCard", () => {
     const error = await screen.findByTestId("usage-cost-error");
     expect(error).toHaveTextContent("cost boom");
     expect(screen.queryAllByTestId(/^usage-cost-row-/)).toHaveLength(0);
-    const before = callsOf("usage_costs").length;
+    const before = callsOf("usage_grouped_costs").length;
     fireEvent.click(within(error).getByRole("button", { name: "重试" }));
-    await waitFor(() => expect(callsOf("usage_costs").length).toBeGreaterThan(before));
+    await waitFor(() => expect(callsOf("usage_grouped_costs").length).toBeGreaterThan(before));
 
     restore();
   });
 
-  it("13. 渠道视图行名去重：组头给渠道，已知行只显示模型；unassigned/ambiguous 保留上下文", async () => {
-    const rows = [
-      costRow("known", { profileId: "p1", tokenUsage: 500, modelId: "gpt-5" }),
-      costRow("u-codex", {
-        profileId: null,
-        kind: "unknown",
-        sources: ["codex"],
-        tokenUsage: 400,
-        modelId: "gpt-5",
-        estimatedUsd: null,
-        status: "unpriced",
-      }),
-      costRow("u-claude", {
-        profileId: null,
-        kind: "unknown",
-        sources: ["claude"],
-        tokenUsage: 300,
-        modelId: "gpt-5",
-        estimatedUsd: null,
-        status: "unpriced",
-      }),
-      costRow("amb-zcode", {
-        profileId: null,
-        kind: "ambiguous",
-        sources: ["zcode"],
-        tokenUsage: 200,
-        modelId: "gpt-5",
-        estimatedUsd: null,
-        status: "unpriced",
-      }),
-    ];
-    const restore = renderCard(rows, PRICING_FRESH, true);
+  it("13. 缺价组不是零：金额列「未估价」，且无全卡总额；币种切换不重查", async () => {
+    const restore = renderCard(GROUPS, PRICING_FRESH, true);
+    await screen.findByTestId("usage-cost-body");
 
-    // 渠道组只有一个「未指定渠道」，组头不拼接全部 sourceIds
-    await waitFor(() => expect(screen.getAllByText("未指定渠道")).toHaveLength(1));
-    expect(screen.queryByText("未指定渠道 · Claude, Codex")).toBeNull();
-    // 渠道视图：已知渠道行只显示模型（渠道由组头给出），title 仍保留完整名称。
-    expect(screen.getByTestId("usage-cost-name-known")).toHaveTextContent(/^gpt-5$/);
-    expect(screen.getByTestId("usage-cost-name-known")).toHaveAttribute(
-      "title",
-      "Profile One / gpt-5"
+    // 未指定渠道组内唯一行 = 缺价（unpriced/null）
+    const amount = screen.getByTestId(
+      "usage-cost-amount-channel:unassigned|cost:claude:gpt-u:unpriced"
     );
-    // unassigned 行保留工具上下文（按后端拆行的行键区分），但不再重复渠道名。
-    expect(screen.getByTestId("usage-cost-name-u-codex")).toHaveTextContent("Codex / gpt-5");
-    expect(screen.getByTestId("usage-cost-name-u-codex")).not.toHaveTextContent("未指定渠道");
-    expect(screen.getByTestId("usage-cost-name-u-claude")).toHaveTextContent("Claude / gpt-5");
-    // ambiguous 行保留原始证据/工具上下文。
-    expect(screen.getByTestId("usage-cost-name-amb-zcode")).toHaveTextContent("ZCode / gpt-5");
-    expect(screen.getByTestId("usage-cost-name-amb-zcode")).not.toHaveTextContent("可能混合");
+    expect(amount).toHaveTextContent("未估价");
+    expect(amount.textContent).not.toContain("$0.00");
+    expect(screen.queryByTestId(/usage-cost-(total|subtotal)/)).toBeNull();
 
-    fireEvent.click(screen.getByTestId("usage-cost-view-model"));
+    // 币种切换只换显示层：不新增 usage_grouped_costs 查询
+    const callsBefore = callsOf("usage_grouped_costs").length;
+    fireEvent.click(screen.getByTestId("usage-cost-table-currency-cny"));
     await waitFor(() =>
-      expect(screen.getByTestId("usage-cost-view-model")).toHaveAttribute("aria-pressed", "true")
+      expect(screen.getByTestId("usage-cost-table-currency-cny")).toHaveAttribute(
+        "aria-pressed",
+        "true"
+      )
     );
-    // 模型视图是平铺行，渠道前缀必须回到行名。
-    expect(screen.getByTestId("usage-cost-name-known")).toHaveTextContent("Profile One / gpt-5");
-    expect(screen.getByText("未指定渠道 · Codex / gpt-5")).toBeTruthy();
-    expect(screen.getByText("未指定渠道 · Claude / gpt-5")).toBeTruthy();
-
+    expect(callsOf("usage_grouped_costs").length).toBe(callsBefore);
     restore();
   });
 
   it("14. 定价事件失效 pricing/costs：无快照 → 有快照并出现数据；refreshing 文案可见", async () => {
     let pricingState = PRICING_EMPTY;
-    let rows: CostRow[] = [];
+    let groups: UsageCostGroup[] = [];
     const restore = override({
-      usage_costs: () => Promise.resolve(costsOf(rows, pricingState)),
+      usage_grouped_costs: () => Promise.resolve(groupedCostsOf(groups, pricingState)),
       usage_pricing_get: () => Promise.resolve(pricingState),
       usage_billing_get: () => Promise.resolve(BILLING),
     });
@@ -770,7 +1148,7 @@ describe("UsageCostCard", () => {
 
     // 事件后：pricing 与 costs 同时失效重取，无快照 → 有数据
     pricingState = { ...PRICING_FRESH, refreshing: true };
-    rows = COST_ROWS;
+    groups = GROUPS;
     fire!();
     await waitFor(() => expect(screen.queryByTestId("usage-cost-enable-pricing")).toBeNull());
     await waitFor(() =>
@@ -780,5 +1158,474 @@ describe("UsageCostCard", () => {
 
     if (original) mockedListen.mockImplementation(original);
     restore();
+  });
+});
+
+// ── 增量 Task 5：费用上图下表接线（共用维度按钮 + 单蓝柱/分组柱 + 表保护）────────
+import { mockUsageCostTrend } from "@/lib/usage/mockFixtures";
+import type { CostTrendView, UsageCostTrend } from "@/types/usageV2";
+
+function trendFor(view: CostTrendView): UsageCostTrend {
+  return mockUsageCostTrend(RANGE, view);
+}
+
+function renderCardWithTrend(view: CostTrendView = "billingProfile") {
+  const restore = override({
+    usage_grouped_costs: () => Promise.resolve(groupedCostsOf(GROUPS, PRICING_FRESH)),
+    // 按 IPC 实际 view 参数返回对应夹具，切维度能拿到新视图数据
+    usage_cost_trend: (_cmd, args) =>
+      Promise.resolve(
+        trendFor(((args as { view?: CostTrendView })?.view ?? view) as CostTrendView)
+      ),
+    usage_pricing_get: () => Promise.resolve(PRICING_FRESH),
+    usage_billing_get: () => Promise.resolve(BILLING),
+    usage_pricing_set_enabled: () => Promise.resolve({ ...PRICING_FRESH, enabled: true }),
+  });
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  function Harness() {
+    const [current, setCurrent] = useState<CostTrendView>(view);
+    return (
+      <UsageCostCard
+        range={RANGE}
+        open
+        onOpenChange={() => {}}
+        t={tf}
+        view={current}
+        onViewChange={setCurrent}
+      />
+    );
+  }
+  render(wrap(<Harness />, client));
+  return { restore, client };
+}
+
+describe("UsageCostCard · 费用趋势图接线（增量 Task 5）", () => {
+  it("20. 默认全部：最右「全部」选中，图上单蓝柱无图例/展开，下表仍复用原模型分组逐价行", async () => {
+    const { restore } = renderCardWithTrend("total");
+    await screen.findByTestId("usage-cost-body");
+    await screen.findByTestId("usage-cost-trend-svg");
+
+    // 共用维度按钮三档，全部最右默认；含 total 不含 tool/project
+    const ids = screen.getAllByTestId(/^usage-cost-group-(billingProfile|model|total)$/);
+    expect(ids).toHaveLength(3);
+    expect(screen.getByTestId("usage-cost-group-total")).toHaveAttribute("aria-pressed", "true");
+    expect(screen.queryByTestId("usage-cost-group-tool")).toBeNull();
+
+    // 全部图：单蓝柱，无分组图例/展开按钮
+    expect(screen.getAllByTestId("usage-cost-trend-bar").length).toBeGreaterThan(0);
+    expect(screen.queryByTestId("usage-cost-trend-legend")).toBeNull();
+    expect(screen.queryByTestId("usage-cost-trend-expand")).toBeNull();
+
+    // 下表不变成一行总计，仍是原模型组（默认全部 → 下表 model 维度原分组）
+    expect(screen.getAllByTestId(/^usage-cost-row-/).length).toBeGreaterThan(0);
+    expect(screen.queryByTestId(/usage-cost-(total|subtotal)/)).toBeNull();
+    const trendCalls = callsOf("usage_cost_trend");
+    expect(trendCalls).toHaveLength(1);
+    expect(trendCalls[0][1]).toEqual({
+      range: RANGE,
+      view: "total",
+      fallbackRate: "7.2",
+    });
+    restore();
+  });
+
+  it("21. 切渠道/模型：图按费额榜、表按 Token 榜，二者互不联动；切维度只换图查询", async () => {
+    const { restore } = renderCardWithTrend("billingProfile");
+    await screen.findByTestId("usage-cost-trend-svg");
+
+    // 渠道图有图例（前五 + 其他，若组数 > 5）
+    expect(screen.getByTestId("usage-cost-trend-legend")).toBeTruthy();
+    const before = callsOf("usage_cost_trend").length;
+    fireEvent.click(screen.getByTestId("usage-cost-group-model"));
+    await waitFor(() =>
+      expect(
+        callsOf("usage_cost_trend").some(
+          (c) => (c[1] as { view?: string } | undefined)?.view === "model"
+        )
+      ).toBe(true)
+    );
+    expect(callsOf("usage_cost_trend").length).toBeGreaterThan(before);
+    // 图展开不影响下表 Top5（切维度各自收起）
+    await waitFor(() => expect(screen.getByTestId("usage-cost-more")).toBeTruthy());
+    expect(screen.getByTestId("usage-cost-more")).toHaveAttribute("aria-expanded", "false");
+    restore();
+  });
+
+  it("22. 图失败不抹掉有效下表；图仍可单独重试", async () => {
+    const restore = override({
+      usage_grouped_costs: () => Promise.resolve(groupedCostsOf(GROUPS, PRICING_FRESH)),
+      usage_cost_trend: () => Promise.reject({ code: "usage-db-failed", detail: "trend boom" }),
+      usage_pricing_get: () => Promise.resolve(PRICING_FRESH),
+      usage_billing_get: () => Promise.resolve(BILLING),
+    });
+    render(wrap(<CardHarness initialOpen />));
+    await screen.findByTestId("usage-cost-body");
+    expect(await screen.findByTestId("usage-cost-trend-error")).toHaveTextContent("trend boom");
+    // 下表仍渲染
+    expect(screen.getAllByTestId(/^usage-cost-row-/).length).toBeGreaterThan(0);
+    const before = callsOf("usage_cost_trend").length;
+    fireEvent.click(
+      within(screen.getByTestId("usage-cost-trend-error")).getByRole("button", { name: "重试" })
+    );
+    await waitFor(() => expect(callsOf("usage_cost_trend").length).toBeGreaterThan(before));
+    restore();
+  });
+
+  it("23. 币种切换只用后端原生双币值、不触发新查询；提示随币种", async () => {
+    const { restore } = renderCardWithTrend("model");
+    await screen.findByTestId("usage-cost-trend-svg");
+    const before = callsOf("usage_cost_trend").length;
+    fireEvent.click(screen.getByTestId("usage-cost-table-currency-cny"));
+    await waitFor(() =>
+      expect(screen.getByTestId("usage-cost-table-currency-cny")).toHaveAttribute(
+        "aria-pressed",
+        "true"
+      )
+    );
+    expect(callsOf("usage_cost_trend").length).toBe(before);
+    // 提示补 CNY 符号（用 fixture 的 CNY 金额）
+    fireEvent.pointerEnter(screen.getAllByTestId("usage-cost-trend-hit")[0]);
+    expect(screen.getByTestId("usage-cost-trend-tooltip").textContent).toContain("¥");
+    restore();
+  });
+});
+
+function valUsd(
+  amount: string | null,
+  tokenUsage: number,
+  hasSamples = true
+): import("@/types/usageV2").CostTrendValue {
+  const c = {
+    amount,
+    pricedTokens: amount === null ? 0 : tokenUsage,
+    unpricedTokens: amount === null ? tokenUsage : 0,
+    coverageRate: amount === null ? null : 1,
+    status: (amount === null ? "unpriced" : "priced") as import("@/types/usageV2").CostStatus,
+    converted: false,
+  };
+  return { hasSamples, tokenUsage, usd: c, cny: { ...c } };
+}
+
+describe("UsageCostCard · Task6 图/表独立与空态区分", () => {
+  it("30. 表 pending/error 不抹掉已成功的图；图 pending/error 不抹掉有效下表", async () => {
+    let releaseCosts!: (v: UsageGroupedCosts) => void;
+    const restore = override({
+      usage_cost_trend: () => Promise.resolve(trendFor("total")),
+      usage_grouped_costs: () =>
+        new Promise<UsageGroupedCosts>((resolve) => {
+          releaseCosts = resolve;
+        }),
+      usage_pricing_get: () => Promise.resolve(PRICING_FRESH),
+      usage_billing_get: () => Promise.resolve(BILLING),
+    });
+    render(wrap(<CardHarness initialOpen />));
+    await screen.findByTestId("usage-cost-trend-svg");
+    expect(screen.queryByTestId("usage-cost-body")).toBeNull();
+    releaseCosts(groupedCostsOf(GROUPS, PRICING_FRESH));
+    await waitFor(() => expect(screen.getByTestId("usage-cost-body")).toBeTruthy());
+    restore();
+
+    // 反向：图失败、表成功，图表区错误但表保留
+    let rejectTrend!: (e: unknown) => void;
+    const restore2 = override({
+      usage_cost_trend: () =>
+        new Promise((_resolve, rej) => {
+          rejectTrend = rej;
+        }),
+      usage_grouped_costs: () => Promise.resolve(groupedCostsOf(GROUPS, PRICING_FRESH)),
+      usage_pricing_get: () => Promise.resolve(PRICING_FRESH),
+      usage_billing_get: () => Promise.resolve(BILLING),
+    });
+    render(wrap(<CardHarness initialOpen />));
+    await screen.findByTestId("usage-cost-body");
+    rejectTrend({ code: "usage-db-failed", detail: "boom" });
+    expect(await screen.findByTestId("usage-cost-trend-error")).toHaveTextContent("boom");
+    expect(screen.getAllByTestId(/^usage-cost-row-/).length).toBeGreaterThan(0);
+    restore2();
+  });
+
+  it("31. 空态区分：无记录 vs 全缺价 vs 无可用小时，真实免费 0 有零桶可 hover", async () => {
+    const base = trendFor("total");
+    const noRecords: UsageCostTrend = {
+      ...base,
+      buckets: [{ key: "2026-12-09T10", label: "10:00", total: valUsd(null, 0, false) }],
+      total: valUsd(null, 0, false),
+      state: "empty",
+    };
+    const restore = override({
+      usage_grouped_costs: () => Promise.resolve(groupedCostsOf(GROUPS, PRICING_FRESH)),
+      usage_cost_trend: () => Promise.resolve(noRecords),
+      usage_pricing_get: () => Promise.resolve(PRICING_FRESH),
+      usage_billing_get: () => Promise.resolve(BILLING),
+    });
+    render(wrap(<CardHarness initialOpen />));
+    expect(await screen.findByTestId("usage-cost-trend-empty")).toHaveTextContent(
+      tf("usage.cost.trend.noRecords")
+    );
+    restore();
+    cleanup();
+
+    // 全缺价：有样本但 amount=null，文案明确「缺价不等于零费用」
+    const allUnpriced: UsageCostTrend = {
+      ...base,
+      buckets: [{ key: "2026-12-09T10", label: "10:00", total: valUsd(null, 100, true) }],
+      total: valUsd(null, 100, true),
+      state: "hasSamples",
+    };
+    const restore2 = override({
+      usage_grouped_costs: () => Promise.resolve(groupedCostsOf(GROUPS, PRICING_FRESH)),
+      usage_cost_trend: () => Promise.resolve(allUnpriced),
+      usage_pricing_get: () => Promise.resolve(PRICING_FRESH),
+      usage_billing_get: () => Promise.resolve(BILLING),
+    });
+    render(wrap(<CardHarness initialOpen />));
+    expect(await screen.findByTestId("usage-cost-trend-empty")).toHaveTextContent(
+      tf("usage.cost.trend.allUnpriced")
+    );
+    restore2();
+  });
+
+  it("32. 真实免费 0 窗口（amount='0'、有样本）保留零桶与交互，不进全缺价空态", async () => {
+    const base = trendFor("total");
+    const zero: UsageCostTrend = {
+      ...base,
+      buckets: [{ key: "2026-12-09T10", label: "10:00", total: valUsd("0", 100, true) }],
+      total: valUsd("0", 100, true),
+      state: "hasSamples",
+    };
+    const restore = override({
+      usage_grouped_costs: () => Promise.resolve(groupedCostsOf(GROUPS, PRICING_FRESH)),
+      usage_cost_trend: () => Promise.resolve(zero),
+      usage_pricing_get: () => Promise.resolve(PRICING_FRESH),
+      usage_billing_get: () => Promise.resolve(BILLING),
+    });
+    render(wrap(<CardHarness initialOpen />));
+    expect(await screen.findByTestId("usage-cost-trend-svg")).toBeTruthy();
+    expect(screen.queryByTestId("usage-cost-trend-empty")).toBeNull();
+    fireEvent.pointerEnter(screen.getAllByTestId("usage-cost-trend-hit")[0]);
+    const tip = screen.getByTestId("usage-cost-trend-tooltip");
+    // 显示币种随测试顺序可能落 USD/CNY，只断言「零金额且非未估价」
+    expect(tip.textContent).toMatch(/[¥$]0(?:\.00)?/);
+    expect(tip).not.toHaveTextContent(tf("usage.cost.unpriced"));
+    restore();
+  });
+
+  it("33. 无图空态（noUsableHours + dailyFallback + unplaceable）仍显示区间级说明", async () => {
+    const base = trendFor("total");
+    const degraded: UsageCostTrend = {
+      ...base,
+      buckets: [{ key: "2026-12-09T10", label: "10:00", total: valUsd(null, 0, false) }],
+      total: valUsd(null, 0, false),
+      state: "empty",
+      noUsableHours: true,
+      dailyFallback: true,
+      unplaceableTokens: 42,
+    };
+    const restore = override({
+      usage_grouped_costs: () => Promise.resolve(groupedCostsOf(GROUPS, PRICING_FRESH)),
+      usage_cost_trend: () => Promise.resolve(degraded),
+      usage_pricing_get: () => Promise.resolve(PRICING_FRESH),
+      usage_billing_get: () => Promise.resolve(BILLING),
+    });
+    render(wrap(<CardHarness initialOpen />));
+    const empty = await screen.findByTestId("usage-cost-trend-empty");
+    expect(empty).toHaveTextContent(tf("usage.cost.trend.noUsableHours"));
+    expect(empty).toHaveTextContent(tf("usage.cost.reason.timePriceDailyFallback"));
+    expect(empty).toHaveTextContent(tf("usage.cost.trend.unplaceableShort", { n: "42" }));
+    restore();
+  });
+
+  it("34. closed 是用量统计关闭而不是定价关闭，文案与账本无关", async () => {
+    const base = trendFor("total");
+    const closed: UsageCostTrend = {
+      ...base,
+      state: "closed",
+      buckets: [],
+      total: valUsd(null, 0, false),
+    };
+    const restore = override({
+      usage_grouped_costs: () => Promise.resolve(groupedCostsOf(GROUPS, PRICING_FRESH)),
+      usage_cost_trend: () => Promise.resolve(closed),
+      // 定价目录本身是启用的；closed 只因用量统计主开关关闭
+      usage_pricing_get: () => Promise.resolve({ ...PRICING_FRESH, enabled: true }),
+      usage_billing_get: () => Promise.resolve(BILLING),
+    });
+    render(wrap(<CardHarness initialOpen />));
+    const empty = await screen.findByTestId("usage-cost-trend-empty");
+    expect(empty).toHaveTextContent(tf("usage.cost.trend.closed"));
+    expect(empty.textContent).not.toContain("定价未启用");
+    restore();
+  });
+
+  it("35. 跨币种空态只用当前币种判定：USD 有价/CNY 全 null 切 CNY 必须进全缺价，反向亦然；零价仍有效", async () => {
+    const base = trendFor("total");
+    // USD 已估、CNY 全缺价
+    const usdOnly: UsageCostTrend = {
+      ...base,
+      buckets: [
+        {
+          key: "2026-12-09T10",
+          label: "10:00",
+          total: {
+            hasSamples: true,
+            tokenUsage: 100,
+            usd: {
+              amount: "1",
+              pricedTokens: 100,
+              unpricedTokens: 0,
+              coverageRate: 1,
+              status: "priced",
+              converted: false,
+            },
+            cny: {
+              amount: null,
+              pricedTokens: 0,
+              unpricedTokens: 100,
+              coverageRate: null,
+              status: "unpriced",
+              converted: false,
+            },
+          },
+        },
+      ],
+      total: {
+        hasSamples: true,
+        tokenUsage: 100,
+        usd: {
+          amount: "1",
+          pricedTokens: 100,
+          unpricedTokens: 0,
+          coverageRate: 1,
+          status: "priced",
+          converted: false,
+        },
+        cny: {
+          amount: null,
+          pricedTokens: 0,
+          unpricedTokens: 100,
+          coverageRate: null,
+          status: "unpriced",
+          converted: false,
+        },
+      },
+      state: "hasSamples",
+    };
+    const restore = override({
+      usage_grouped_costs: () => Promise.resolve(groupedCostsOf(GROUPS, PRICING_FRESH)),
+      usage_cost_trend: () => Promise.resolve(usdOnly),
+      usage_pricing_get: () => Promise.resolve(PRICING_FRESH),
+      usage_billing_get: () => Promise.resolve(BILLING),
+    });
+    render(wrap(<CardHarness initialOpen />));
+    fireEvent.click(screen.getByTestId("usage-cost-table-currency-usd"));
+    expect(await screen.findByTestId("usage-cost-trend-svg")).toBeTruthy();
+    expect(screen.queryByTestId("usage-cost-trend-empty")).toBeNull();
+    // USD 有价、CNY 全 null：切 CNY 不得继续画空 USD 柱
+    fireEvent.click(screen.getByTestId("usage-cost-table-currency-cny"));
+    await waitFor(() =>
+      expect(screen.getByTestId("usage-cost-trend-empty")).toHaveTextContent(
+        tf("usage.cost.trend.allUnpriced")
+      )
+    );
+    expect(screen.queryByTestId("usage-cost-trend-svg")).toBeNull();
+    restore();
+    cleanup();
+
+    // 反向：CNY 已估、USD 全缺价
+    const cnyOnly: UsageCostTrend = (() => {
+      const usd = {
+        amount: null,
+        pricedTokens: 0,
+        unpricedTokens: 100,
+        coverageRate: null,
+        status: "unpriced" as const,
+        converted: false,
+      };
+      const cny = {
+        amount: "7.2",
+        pricedTokens: 100,
+        unpricedTokens: 0,
+        coverageRate: 1,
+        status: "priced" as const,
+        converted: true,
+      };
+      return {
+        ...base,
+        buckets: [
+          {
+            key: "2026-12-09T10",
+            label: "10:00",
+            total: { hasSamples: true, tokenUsage: 100, usd, cny },
+          },
+        ],
+        total: { hasSamples: true, tokenUsage: 100, usd, cny },
+        state: "hasSamples",
+      };
+    })();
+    const restore2 = override({
+      usage_grouped_costs: () => Promise.resolve(groupedCostsOf(GROUPS, PRICING_FRESH)),
+      usage_cost_trend: () => Promise.resolve(cnyOnly),
+      usage_pricing_get: () => Promise.resolve(PRICING_FRESH),
+      usage_billing_get: () => Promise.resolve(BILLING),
+    });
+    render(wrap(<CardHarness initialOpen />));
+    fireEvent.click(screen.getByTestId("usage-cost-table-currency-usd"));
+    await waitFor(() =>
+      expect(screen.getByTestId("usage-cost-trend-empty")).toHaveTextContent(
+        tf("usage.cost.trend.allUnpriced")
+      )
+    );
+    fireEvent.click(screen.getByTestId("usage-cost-table-currency-cny"));
+    expect(await screen.findByTestId("usage-cost-trend-svg")).toBeTruthy();
+    restore2();
+    cleanup();
+
+    // 零价仍有效：当前币种 amount='0' 有样本 → 画零桶，另一币种 null 不影响
+    const zeroUsd: UsageCostTrend = (() => {
+      const usd = {
+        amount: "0",
+        pricedTokens: 100,
+        unpricedTokens: 0,
+        coverageRate: 1,
+        status: "priced" as const,
+        converted: false,
+      };
+      const cny = {
+        amount: null,
+        pricedTokens: 0,
+        unpricedTokens: 100,
+        coverageRate: null,
+        status: "unpriced" as const,
+        converted: false,
+      };
+      return {
+        ...base,
+        buckets: [
+          {
+            key: "2026-12-09T10",
+            label: "10:00",
+            total: { hasSamples: true, tokenUsage: 100, usd, cny },
+          },
+        ],
+        total: { hasSamples: true, tokenUsage: 100, usd, cny },
+        state: "hasSamples",
+      };
+    })();
+    const restore3 = override({
+      usage_grouped_costs: () => Promise.resolve(groupedCostsOf(GROUPS, PRICING_FRESH)),
+      usage_cost_trend: () => Promise.resolve(zeroUsd),
+      usage_pricing_get: () => Promise.resolve(PRICING_FRESH),
+      usage_billing_get: () => Promise.resolve(BILLING),
+    });
+    render(wrap(<CardHarness initialOpen />));
+    fireEvent.click(screen.getByTestId("usage-cost-table-currency-usd"));
+    expect(await screen.findByTestId("usage-cost-trend-svg")).toBeTruthy();
+    fireEvent.click(screen.getByTestId("usage-cost-table-currency-cny"));
+    await waitFor(() =>
+      expect(screen.getByTestId("usage-cost-trend-empty")).toHaveTextContent(
+        tf("usage.cost.trend.allUnpriced")
+      )
+    );
+    restore3();
   });
 });

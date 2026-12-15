@@ -42,12 +42,26 @@ export interface Session {
   dshInstanceId?: string;
   /** DSH 会话头确认的子 Agent 状态，未知时缺席。 */
   dshSubagent?: boolean;
+  /** Windows OpenCode 窗口代际标识，不是写授权。同 SID/同 PID 换代也会变化。 */
+  windowIdentity?: string;
+  /** Windows OpenCode 进程创建时刻（FILETIME，100ns）；裸扫描行也携带，用于 pid 复用分流。 */
+  windowCreation?: number;
+  /** Windows 进程代际的无损十进制标识；不作为授权凭据。 */
+  windowCreationKey?: string;
 }
 
 export interface SessionsResponse {
   sessions: Session[];
   totalCount: number;
   waitingCount: number;
+  /** C04：快照/REST 的可信主机身份（`/host` 同源稳定 hostId）。
+   *  - 缺席（旧载荷）：仅作展示兼容，绝不驱动写操作；
+   *  - null：身份明确不可得 → 消费侧 fail-closed（不接纳为当前主机数据）；
+   *  - 字符串：必须与已确认 hostId 相等才可消费。 */
+  hostId?: string | null;
+  /** 同一服务进程内的扫描发布版本；旧主机可缺省。 */
+  version?: number;
+  bootId?: string;
 }
 
 /** 状态跃迁事件（SSE `transition` 帧的 data 载荷，M3 Task 6）— 与 Rust
@@ -71,6 +85,23 @@ export interface TransitionEvent {
   /** DSH 实例归属（H04 审查 I4②）：取 curr 会话的 dshInstanceId——多实例下
    * 同名/同 ID 会话的跃迁不串；非 DSH / 未核验时该键缺席 */
   dshInstanceId?: string;
+  /** 跃迁所属进程 pid（扫描行产生时捕获；旧事件不重查）。 */
+  pid?: number;
+  /** 事件产生时冻结的窗口进程创建时刻（Windows FILETIME，100ns）。
+   *  仅 OpenCode 提供；消费侧只按 (SID, pid, windowCreation) 判代际。 */
+  windowCreation?: number;
+  /** 与快照一致的无损 Windows 进程代际标识。 */
+  windowCreationKey?: string;
+  /** 跃迁对应的扫描快照版本；旧主机可缺省。 */
+  snapshotVersion?: number;
+  /** 服务进程身份，仅用于版本作用域。 */
+  bootId?: string;
   /** 事件产生时刻（服务端毫秒时间戳） */
   ts: number;
+  /** 产生该跃迁的扫描启动纪元（`scan_bus::Snapshot.epoch`，F01 服务端注入队列
+   *  闸门的新旧判据；前端可忽略/用于诊断排序，0 = 无纪元信息） */
+  scanEpoch: number;
+  sourcePid?: number;
+  /** C04：跃迁帧的可信主机身份，语义同 [`SessionsResponse.hostId`]。 */
+  hostId?: string | null;
 }

@@ -21,6 +21,7 @@ interface PairPageProps {
    *  与新 PIN 成功的 onPaired 分开：前者保草稿所有者/版本与原动作，后者按
    *  新凭据规则清理旧分区。缺省回落到 onPaired（独立挂载兼容）。 */
   onRestoredPaired?: () => void;
+  titleRef?: React.RefObject<HTMLHeadingElement | null>;
 }
 
 type PairStatus = "idle" | "pairing" | "ok";
@@ -43,6 +44,7 @@ export default function PairPage({
   probeNetworkError = false,
   onPairingRevoked,
   onRestoredPaired,
+  titleRef,
 }: PairPageProps) {
   const [pin, setPin] = useState("");
   const [status, setStatus] = useState<PairStatus>("idle");
@@ -164,7 +166,7 @@ export default function PairPage({
   return (
     <div className="flex min-h-screen flex-col items-center justify-center bg-[var(--pg)] px-6 text-[var(--tx)]">
       <div className="w-full max-w-xs">
-        <h1 className="text-xl font-semibold text-[var(--tx)]">
+        <h1 ref={titleRef} tabIndex={-1} className="text-xl font-semibold text-[var(--tx)]">
           {showWaiting ? i18n.t("mobile.pair.pendingTitle") : i18n.t("mobile.pair.title")}
         </h1>
         {/* M5 P3-b：探测期（paired===null）渲染连接指示器而非密码表单——区分

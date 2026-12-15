@@ -1,7 +1,8 @@
 //! OpenCode TUI 观察插件安装契约；所有路径均位于独立临时目录。
 //!
 //! 待实现接口：opencode_tui_observer_install::{install_at, status_at,
-//! uninstall_at, InstallStatus}。`config_root` 是 OpenCode 配置目录的父目录；
+//! uninstall_at, InstallStatus}。`config_root` 是 OpenCode 配置目录本身
+//! （v2.4.1：`$OPENCODE_CONFIG_DIR` / `$XDG_CONFIG_HOME/opencode` / `~/.config/opencode`）；
 //! install/status 接受待分发字节，以便测试跨版本升级，不读取真实用户目录。
 //! 使用测试编译专属同步停点确定性复现中断和外部替换。
 
@@ -17,7 +18,7 @@ const OLD: &[u8] = b"// earlier Tuvis TUI observer version\n";
 const FOREIGN: &[u8] = b"// a different user's plugin\n";
 
 fn plugin(root: &Path) -> PathBuf {
-    root.join("opencode/plugins/tuvis-route-observer/tui.mjs")
+    root.join("plugins/tuvis-route-observer/tui.mjs")
 }
 
 fn write_file(path: &Path, content: &[u8]) {
@@ -134,8 +135,8 @@ fn upgrade_replaces_a_previously_installed_version() {
 fn uninstall_removes_owned_file_but_preserves_neighbouring_files() {
     let root = TempDir::new().unwrap();
     let neighbour = plugin(root.path()).parent().unwrap().join("user-notes.txt");
-    let other_plugin = root.path().join("opencode/plugins/other/tui.mjs");
-    let config = root.path().join("opencode/opencode.json");
+    let other_plugin = root.path().join("plugins/other/tui.mjs");
+    let config = root.path().join("opencode.json");
     write_file(&neighbour, b"keep these notes");
     write_file(&other_plugin, FOREIGN);
     write_file(&config, b"{\"user\":true}\n");
@@ -411,6 +412,134 @@ fn concurrent_installs_leave_one_owned_installation_that_can_be_removed() {
     assert!(!plugin(root.path()).exists());
 }
 
+// ---------------------------------------------------------------------------
+// Windows：跨进程锁必须真实可用；观察插件安装/修复/卸载与外来资产保护同口径。
+// 旧实现 `#[cfg(not(unix))]` 直接返回 unsupported，以下用例在 Windows 上全部失败。
+// ---------------------------------------------------------------------------
+
+#[cfg(windows)]
+#[test]
+fn windows_install_and_uninstall_complete_through_the_observer_lock() {
+    let root = TempDir::new().unwrap();
+    assert_eq!(
+        install_at(root.path(), CURRENT).unwrap(),
+        InstallStatus::Current
+    );
+    assert_eq!(
+        status_at(root.path(), CURRENT).unwrap(),
+        InstallStatus::Current
+    );
+    assert_eq!(uninstall_at(root.path()).unwrap(), InstallStatus::Absent);
+    assert!(!plugin(root.path()).exists());
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_repair_resumes_an_interrupted_upgrade() {
+    let root = TempDir::new().unwrap();
+    install_at(root.path(), OLD).unwrap();
+    interrupt_at("install_plugin_written");
+    assert!(install_at(root.path(), CURRENT).is_err());
+    clear_hook();
+    assert_eq!(
+        install_at(root.path(), CURRENT).unwrap(),
+        InstallStatus::Current
+    );
+    assert_eq!(uninstall_at(root.path()).unwrap(), InstallStatus::Absent);
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_install_preserves_a_foreign_file_instead_of_reporting_platform_gap() {
+    let root = TempDir::new().unwrap();
+    let target = plugin(root.path());
+    write_file(&target, FOREIGN);
+
+    let install_error = install_at(root.path(), CURRENT).unwrap_err();
+    assert!(
+        !install_error.contains("unsupported"),
+        "Windows lock must be available, got: {install_error}"
+    );
+    assert_eq!(
+        status_at(root.path(), CURRENT).unwrap(),
+        InstallStatus::Conflict
+    );
+    let uninstall_error = uninstall_at(root.path()).unwrap_err();
+    assert!(
+        !uninstall_error.contains("unsupported"),
+        "Windows uninstall lock must be available, got: {uninstall_error}"
+    );
+    assert_eq!(fs::read(target).unwrap(), FOREIGN);
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_install_blocks_a_concurrent_uninstall_until_the_critical_section_finishes() {
+    use std::sync::mpsc;
+    use std::thread;
+    use std::time::Duration;
+
+    let root = TempDir::new().unwrap();
+
+    // 安装线程停在「插件已写、marker 未写」的临界区中间。
+    let install_path = root.path().to_path_buf();
+    let (inside_tx, inside_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel::<()>();
+    let installer_thread = thread::spawn(move || {
+        installer::TEST_HOOK.with(|hook| {
+            *hook.borrow_mut() = Some(Box::new(move |point| {
+                if point == "install_plugin_written" {
+                    inside_tx.send(()).unwrap();
+                    release_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+                }
+                Ok(())
+            }));
+        });
+        install_at(&install_path, CURRENT)
+    });
+    inside_rx
+        .recv_timeout(Duration::from_secs(10))
+        .expect("Windows install must reach its critical section (lock unavailable?)");
+
+    // 卸载线程已过锁前检查；真正进入临界区前必须等安装线程释放排他锁。
+    let uninstall_path = root.path().to_path_buf();
+    let (checked_tx, checked_rx) = mpsc::channel();
+    let (result_tx, result_rx) = mpsc::channel();
+    let uninstaller_thread = thread::spawn(move || {
+        installer::TEST_HOOK.with(|hook| {
+            *hook.borrow_mut() = Some(Box::new(move |point| {
+                if point == "uninstall_checked" {
+                    checked_tx.send(()).unwrap();
+                }
+                Ok(())
+            }));
+        });
+        result_tx.send(uninstall_at(&uninstall_path)).unwrap();
+    });
+    checked_rx
+        .recv_timeout(Duration::from_secs(10))
+        .expect("uninstall must pass its pre-lock check");
+    assert!(
+        result_rx.recv_timeout(Duration::from_millis(500)).is_err(),
+        "uninstall must block on the observer lock while install is mid-commit"
+    );
+
+    release_tx.send(()).unwrap();
+    assert_eq!(
+        installer_thread.join().unwrap().unwrap(),
+        InstallStatus::Current
+    );
+    uninstaller_thread.join().unwrap();
+    assert_eq!(
+        result_rx
+            .recv_timeout(Duration::from_secs(10))
+            .unwrap()
+            .unwrap(),
+        InstallStatus::Absent
+    );
+    assert!(!plugin(root.path()).exists());
+}
+
 fn interrupt_at(point: &'static str) {
     installer::TEST_HOOK.with(|hook| {
         *hook.borrow_mut() = Some(Box::new(move |actual| {
@@ -517,32 +646,14 @@ fn uninstall_does_not_delete_file_replaced_after_check() {
 }
 
 #[cfg(unix)]
-fn rejects_symlinked_parent(component: &str) {
+#[test]
+fn install_rejects_symlinked_plugins_parent() {
     use std::os::unix::fs::symlink;
     let root = TempDir::new().unwrap();
     let outside = TempDir::new().unwrap();
-    let link = root.path().join(component);
-    fs::create_dir_all(link.parent().unwrap()).unwrap();
-    symlink(outside.path(), &link).unwrap();
-    let outside_plugin = if component == "opencode" {
-        outside.path().join("plugins/tuvis-route-observer/tui.mjs")
-    } else {
-        outside.path().join("tuvis-route-observer/tui.mjs")
-    };
+    symlink(outside.path(), root.path().join("plugins")).unwrap();
     assert!(install_at(root.path(), CURRENT).is_err());
-    assert!(!outside_plugin.exists());
-}
-
-#[cfg(unix)]
-#[test]
-fn install_rejects_symlinked_opencode_parent() {
-    rejects_symlinked_parent("opencode");
-}
-
-#[cfg(unix)]
-#[test]
-fn install_rejects_symlinked_plugins_parent() {
-    rejects_symlinked_parent("opencode/plugins");
+    assert!(!outside.path().join("tuvis-route-observer/tui.mjs").exists());
 }
 
 #[test]
@@ -576,9 +687,282 @@ fn uninstall_rejects_symlinked_plugins_parent() {
     let root = TempDir::new().unwrap();
     let outside = TempDir::new().unwrap();
     install_at(outside.path(), CURRENT).unwrap();
-    let parent = root.path().join("opencode/plugins");
-    fs::create_dir_all(parent.parent().unwrap()).unwrap();
-    symlink(outside.path().join("opencode/plugins"), parent).unwrap();
+    let parent = root.path().join("plugins");
+    symlink(outside.path().join("plugins"), parent).unwrap();
     assert!(uninstall_at(root.path()).is_err());
     assert_eq!(fs::read(plugin(outside.path())).unwrap(), CURRENT);
+}
+
+#[cfg(windows)]
+#[test]
+fn install_rejects_junctioned_config_root_without_touching_target() {
+    let parent = TempDir::new().unwrap();
+    let outside = TempDir::new().unwrap();
+    let link = parent.path().join("opencode-config");
+    junction::create(outside.path(), &link).unwrap();
+
+    assert!(install_at(&link, CURRENT).is_err());
+    assert!(!outside.path().join("plugins/tuvis-route-observer").exists());
+    assert!(!outside.path().join(".tuvis-route-observer.lock").exists());
+}
+
+#[cfg(windows)]
+#[test]
+fn install_rejects_junctioned_plugins_directory_without_touching_target() {
+    let root = TempDir::new().unwrap();
+    let outside = TempDir::new().unwrap();
+    junction::create(outside.path(), root.path().join("plugins")).unwrap();
+
+    assert!(install_at(root.path(), CURRENT).is_err());
+    assert!(!outside.path().join("tuvis-route-observer").exists());
+}
+
+#[cfg(windows)]
+#[test]
+fn uninstall_rejects_junctioned_plugins_directory_without_touching_target() {
+    let root = TempDir::new().unwrap();
+    let outside = TempDir::new().unwrap();
+    install_at(outside.path(), CURRENT).unwrap();
+    junction::create(outside.path().join("plugins"), root.path().join("plugins")).unwrap();
+
+    assert!(uninstall_at(root.path()).is_err());
+    assert_eq!(fs::read(plugin(outside.path())).unwrap(), CURRENT);
+}
+
+// ---------------------------------------------------------------------------
+// Windows：配置根锁前检查与锁内实际操作之间的重解析点替换。
+// 静态 junction 已有用例；这里在「路径检查已通过、操作正等同一把根锁」的
+// 窗口内把 `plugins` 换成指向 outside 的 junction，验证安装不越界写入、
+// 卸载不越界删除，且操作失败。全部路径来自独立临时目录。
+// ---------------------------------------------------------------------------
+
+#[cfg(windows)]
+fn lock_config_root_for_test(root: &Path) -> fs::File {
+    let lock = fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(root.join(".tuvis-route-observer.lock"))
+        .unwrap();
+    lock.lock().unwrap();
+    lock
+}
+
+/// 只持有本测试创建的 junction 链接；Drop 时只删链接本身，不跟随、不清理目标。
+#[cfg(windows)]
+struct OwnedJunction(PathBuf);
+
+#[cfg(windows)]
+impl OwnedJunction {
+    fn create(target: &Path, link: &Path) -> Self {
+        junction::create(target, link).unwrap();
+        Self(link.to_path_buf())
+    }
+}
+
+#[cfg(windows)]
+impl Drop for OwnedJunction {
+    fn drop(&mut self) {
+        let _ = junction::delete(&self.0);
+    }
+}
+
+/// 先让操作通过锁前路径检查并停在锁外，然后：
+/// 1) 测试线程持有配置根锁，确认操作已阻塞在这把锁上；
+/// 2) 执行 `swap` 替换已检查过的路径（返回值在操作结束后才 Drop）；
+/// 3) 释放锁，让操作带着旧检查结果继续。
+#[cfg(windows)]
+fn run_operation_after_swap_while_lock_held<G>(
+    root: &Path,
+    checkpoint: &'static str,
+    swap: impl FnOnce() -> G,
+    operation: impl FnOnce(&Path) -> Result<InstallStatus, String> + Send + 'static,
+) -> Result<InstallStatus, String> {
+    use std::sync::mpsc;
+    use std::thread;
+    use std::time::Duration;
+
+    let lock = lock_config_root_for_test(root);
+
+    let (checked_tx, checked_rx) = mpsc::channel();
+    let (result_tx, result_rx) = mpsc::channel();
+    let worker_root = root.to_path_buf();
+    let worker = thread::spawn(move || {
+        installer::TEST_HOOK.with(|hook| {
+            *hook.borrow_mut() = Some(Box::new(move |point| {
+                if point == checkpoint {
+                    checked_tx.send(()).unwrap();
+                }
+                Ok(())
+            }));
+        });
+        result_tx.send(operation(&worker_root)).unwrap();
+    });
+
+    checked_rx
+        .recv_timeout(Duration::from_secs(10))
+        .expect("operation must pass its pre-lock path check");
+    assert!(
+        result_rx.recv_timeout(Duration::from_millis(500)).is_err(),
+        "operation must be waiting on the config-root lock before the swap"
+    );
+
+    let guard = swap();
+    drop(lock);
+    let result = result_rx
+        .recv_timeout(Duration::from_secs(10))
+        .expect("operation must finish after the config-root lock is released");
+    worker.join().unwrap();
+    drop(guard);
+    result
+}
+
+/// 锁等待窗口内把已检查过的 `plugins` 换成指向 outside 的 junction。
+#[cfg(windows)]
+fn run_operation_after_swapping_plugins_for_junction(
+    root: &Path,
+    outside_plugins: &Path,
+    checkpoint: &'static str,
+    operation: impl FnOnce(&Path) -> Result<InstallStatus, String> + Send + 'static,
+) -> Result<InstallStatus, String> {
+    run_operation_after_swap_while_lock_held(
+        root,
+        checkpoint,
+        || {
+            let plugins = root.join("plugins");
+            let moved = root.join("plugins-before-swap");
+            fs::rename(&plugins, &moved).expect("move the checked plugins directory aside");
+            OwnedJunction::create(outside_plugins, &plugins)
+        },
+        operation,
+    )
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_install_rejects_junction_swapped_in_while_waiting_for_lock() {
+    let root = TempDir::new().unwrap();
+    let outside = TempDir::new().unwrap();
+    let outside_plugins = outside.path().join("plugins");
+    fs::create_dir_all(root.path().join("plugins")).unwrap();
+    fs::create_dir_all(&outside_plugins).unwrap();
+    write_file(&outside_plugins.join("user-notes.txt"), b"keep these notes");
+
+    let result = run_operation_after_swapping_plugins_for_junction(
+        root.path(),
+        &outside_plugins,
+        "install_checked",
+        |path: &Path| install_at(path, CURRENT),
+    );
+
+    assert!(
+        result.is_err(),
+        "install must fail when the checked plugins directory becomes a junction \
+         while the config-root lock is held"
+    );
+    assert!(
+        !outside_plugins.join("tuvis-route-observer").exists(),
+        "junction target must not receive observer files"
+    );
+    assert_eq!(
+        fs::read(outside_plugins.join("user-notes.txt")).unwrap(),
+        b"keep these notes",
+        "existing files under the junction target must stay untouched"
+    );
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_uninstall_rejects_junction_swapped_in_while_waiting_for_lock() {
+    let root = TempDir::new().unwrap();
+    let outside = TempDir::new().unwrap();
+    install_at(root.path(), CURRENT).unwrap();
+    install_at(outside.path(), CURRENT).unwrap();
+    let outside_plugins = outside.path().join("plugins");
+    let outside_observer = outside_plugins.join("tuvis-route-observer");
+    let plugin_before = fs::read(outside_observer.join("tui.mjs")).unwrap();
+    let marker_before = fs::read(outside_observer.join(".tuvis-observer-sha256")).unwrap();
+
+    let result = run_operation_after_swapping_plugins_for_junction(
+        root.path(),
+        &outside_plugins,
+        "uninstall_checked",
+        |path: &Path| uninstall_at(path),
+    );
+
+    assert!(
+        result.is_err(),
+        "uninstall must fail when the checked plugins directory becomes a junction \
+         while the config-root lock is held"
+    );
+    assert_eq!(
+        fs::read(outside_observer.join("tui.mjs")).unwrap(),
+        plugin_before,
+        "junction target plugin must not be deleted"
+    );
+    assert_eq!(
+        fs::read(outside_observer.join(".tuvis-observer-sha256")).unwrap(),
+        marker_before,
+        "junction target marker must not be deleted"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Windows：叶目录不是 junction，而是一个**普通目录**时，锁内
+// `reject_linked_parents` 不拦，`windows_directory_ids` 只比对配置根与
+// `plugins` 两级——叶目录在锁等待窗口内被换成另一个普通目录不会被发现。
+// 审查要求安装器在写入前拒绝这种「已检查叶目录已被替换」的场景。
+// ---------------------------------------------------------------------------
+
+#[cfg(windows)]
+#[test]
+fn windows_install_rejects_ordinary_leaf_directory_replaced_while_waiting_for_lock() {
+    let root = TempDir::new().unwrap();
+    let leaf = root.path().join("plugins/tuvis-route-observer");
+    fs::create_dir_all(&leaf).unwrap();
+    write_file(&leaf.join("user-notes.txt"), b"keep these notes");
+
+    // 替换目录是普通目录（非 junction）：锁内链接检查不会命中。
+    let replacement = root.path().join("replacement-observer");
+    fs::create_dir(&replacement).unwrap();
+    write_file(&replacement.join("sentinel.txt"), b"replacement directory");
+
+    let moved = root.path().join("observer-before-swap");
+    let result = run_operation_after_swap_while_lock_held(
+        root.path(),
+        "install_checked",
+        || {
+            fs::rename(&leaf, &moved).expect("move the checked observer leaf aside");
+            fs::rename(&replacement, &leaf).expect("replace the checked observer leaf");
+        },
+        |path: &Path| install_at(path, CURRENT),
+    );
+
+    assert!(
+        result.is_err(),
+        "install must fail when the checked leaf observer directory is replaced \
+         by another ordinary directory while the config-root lock is held; got {result:?}"
+    );
+    for artifact in [
+        "tui.mjs",
+        ".tuvis-observer-sha256",
+        ".tuvis-tui.mjs.tmp",
+        ".tuvis-observer-sha256.tmp",
+    ] {
+        assert!(
+            !leaf.join(artifact).exists(),
+            "replacement leaf must not receive observer artifact {artifact}"
+        );
+    }
+    assert_eq!(
+        fs::read(leaf.join("sentinel.txt")).unwrap(),
+        b"replacement directory",
+        "replacement directory contents must stay untouched"
+    );
+    assert_eq!(
+        fs::read(moved.join("user-notes.txt")).unwrap(),
+        b"keep these notes",
+        "moved-aside leaf contents must stay untouched"
+    );
 }

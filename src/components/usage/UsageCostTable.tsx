@@ -17,11 +17,13 @@ import { ChevronDown, ChevronRight } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { ConvertedPrice } from "@/components/usage/ConvertedPrice";
 import { UsageCostDetailGrid } from "@/components/usage/UsageCostDetailGrid";
+import { costChannelLabel } from "@/lib/usage/costRows";
+import { groupDisplayName } from "@/lib/usage/distributionV2";
 import { EM_DASH, fmtDateTime, fmtPct, fmtTokens, usageAgentLabel } from "@/lib/usage/format";
 import { getLang } from "@/lib/usage/lang";
 import { formatNativeMoney, useDisplayCurrency } from "@/lib/usage/displayCurrency";
 import type { TFn } from "@/lib/usage/range";
-import type { CostRow } from "@/types/usageV2";
+import type { CostRow, DistributionGroup, UsageCostGroup } from "@/types/usageV2";
 
 export interface CostTableItem {
   row: CostRow;
@@ -69,16 +71,32 @@ function displayNameOf(row: CostRow, channelName: string): string {
 }
 
 /**
- * 渠道组段内行名的上下文部分（不含渠道名）：
- * 已知渠道返回 null（渠道由组头给出）；unassigned/ambiguous 返回工具或原始证据。
+ * 行内上下文的**结构化**类型（2026-12-09 末轮）：
+ * `kind` 明确区分「这是原始 provider 证据」还是「这就是工具身份」，
+ * 去重只看结构，不做任何 provider 文本匹配（避免 `CodexClaude` 这类字符串误判）。
  */
-function contextOnlyOf(row: CostRow): string | null {
-  const tools = [...new Set(row.sourceIds)].map(usageAgentLabel).join(", ");
+interface RowContext {
+  text: string;
+  kind: "provider" | "tool";
+  /** kind === "tool" 时的工具 id（去重比较的唯一依据） */
+  toolIds: string[];
+}
+
+/**
+ * 渠道组段内行名的上下文部分（不含渠道名）：
+ * 已知渠道返回 null（渠道由组头给出）；unassigned 是工具上下文、ambiguous 优先原始
+ * provider 证据（缺证据才退回工具上下文）——两者 kinds 不同，供展示与去重分别使用。
+ */
+function getRowContext(row: CostRow): RowContext | null {
+  const toolIds = [...new Set(row.sourceIds)];
+  const tools = toolIds.map(usageAgentLabel).join(", ");
   if (row.channelKind === "unassigned") {
-    return tools || null;
+    return tools ? { text: tools, kind: "tool", toolIds } : null;
   }
   if (row.channelKind === "ambiguous") {
-    return observedEvidenceOf(row) ?? (tools || null);
+    const evidence = observedEvidenceOf(row);
+    if (evidence) return { text: evidence, kind: "provider", toolIds: [] };
+    return tools ? { text: tools, kind: "tool", toolIds } : null;
   }
   return null;
 }
@@ -89,15 +107,52 @@ function reasonText(reason: string, t: TFn): string {
   return text === key ? reason : text;
 }
 
+/**
+ * 参考价行的标签：只有「真正参与计价」的 reference 才标「价格来源」。
+ *
+ * 可可靠区分的情形：`pricingBasis === "insufficient"` 且无价格快照 ⇒ 该 reference
+ * 未产出任何金额。此时若 `normalizedModelId` 也为空（后端的目录未命中路径只保留候选
+ * reference，不设归一化模型/快照），标「未命中的价格引用」；其余无法进一步区分的
+ * （例如目录条目存在但四项费率全空）保守标「价格参考」，都不冒充实际价格来源。
+ */
+function pricingReferenceLabel(row: CostRow, t: TFn): string {
+  const reference = row.pricingReference;
+  const unpricedNoSnapshot =
+    reference !== null && row.pricingBasis === "insufficient" && row.pricingSnapshotId === null;
+  if (!unpricedNoSnapshot) return t("usage.cost.pricingSource");
+  return row.normalizedModelId === null
+    ? t("usage.cost.pricingReferenceMiss")
+    : t("usage.cost.pricingReferenceCandidate");
+}
+
 interface UsageCostCardRowProps {
   row: CostRow;
   channelName: string;
   t: TFn;
   /** 平铺（按模型）行名含渠道名；渠道组段内行名只留模型 + 上下文 */
   showChannelName: boolean;
+  /**
+   * 分组表消歧前缀（工具来源）：同组内同一模型由多个工具贡献时传工具身份
+   * （id 用于结构化去重、label 用于展示），让两条同名模型明细可区分。
+   */
+  toolPrefix?: { toolId: string; label: string } | null;
+  /**
+   * 是否在详情小字区显示参考价来源（`pricingReference.providerId / modelId`）。
+   * 仅分组表打开：同组多工具同模型时，参考价身份是区分「为什么两条明细价格不同」的证据；
+   * 旧单表保持既有小字口径（价格来源整行已按 2026-10-20 裁决移除）。
+   */
+  showPricingReference?: boolean;
 }
 
-function UsageCostCardRow({ row, channelName, t, showChannelName }: UsageCostCardRowProps) {
+/** 单条费用行卡片（2026-12-09 Task 5 起导出供分组费用表的组内明细复用）。 */
+export function UsageCostRowCard({
+  row,
+  channelName,
+  t,
+  showChannelName,
+  toolPrefix = null,
+  showPricingReference = false,
+}: UsageCostCardRowProps) {
   const lang = getLang();
   const { currency } = useDisplayCurrency();
   const [open, setOpen] = useState(false);
@@ -121,12 +176,20 @@ function UsageCostCardRow({ row, channelName, t, showChannelName }: UsageCostCar
   const modelText =
     row.displayModelName ?? (rawModelId === "" ? t("usage.label.unknownModel") : rawModelId);
   const displayName = displayNameOf(row, channelName);
-  const contextOnly = contextOnlyOf(row);
-  const rowName = showChannelName
+  const context = getRowContext(row);
+  const baseName = showChannelName
     ? `${displayName} / ${modelText}`
-    : contextOnly
-      ? `${contextOnly} / ${modelText}`
+    : context
+      ? `${context.text} / ${modelText}`
       : modelText;
+  // 组内同模型多工具消歧：只有上下文**结构上是同一工具身份**时才省略前缀；
+  // provider 证据（哪怕文本恰好含工具名）永不抑制（结构化比较，不做文本匹配）。
+  const contextIsSameTool =
+    toolPrefix !== null &&
+    context?.kind === "tool" &&
+    context.toolIds.length === 1 &&
+    context.toolIds[0] === toolPrefix.toolId;
+  const rowName = toolPrefix && !contextIsSameTool ? `${toolPrefix.label} / ${baseName}` : baseName;
 
   // title 保留完整原始 provider 证据与完整原始模型（缩写/自定义名都不丢证据）；
   // ambiguous 的 provider 已进首上下文，不再重复；组内混入空 provider 行时显式提示。
@@ -233,6 +296,19 @@ function UsageCostCardRow({ row, channelName, t, showChannelName }: UsageCostCar
             {t("usage.cost.priceUpdated")}{" "}
             {row.priceUpdatedAt === null ? EM_DASH : fmtDateTime(row.priceUpdatedAt)}
           </p>
+          {showPricingReference ? (
+            <p
+              data-testid={`usage-cost-table-reference-${row.key}`}
+              className="text-muted-foreground text-[11px]"
+            >
+              {pricingReferenceLabel(row, t)}{" "}
+              <span className="font-mono">
+                {row.pricingReference
+                  ? `${row.pricingReference.providerId} / ${row.pricingReference.modelId}`
+                  : EM_DASH}
+              </span>
+            </p>
+          ) : null}
           {row.reasons.length > 0 ? (
             <p
               data-testid={`usage-cost-table-reasons-${row.key}`}
@@ -306,7 +382,7 @@ export function UsageCostTable({ t, groups, flat = false }: UsageCostTableProps)
         {flat
           ? groups.flatMap((group) =>
               group.items.map((item) => (
-                <UsageCostCardRow
+                <UsageCostRowCard
                   key={item.row.key}
                   row={item.row}
                   channelName={item.channelName}
@@ -325,7 +401,7 @@ export function UsageCostTable({ t, groups, flat = false }: UsageCostTableProps)
                 <h3 className="text-muted-foreground px-1 text-xs font-medium">{group.label}</h3>
                 <div className="space-y-2">
                   {group.items.map((item) => (
-                    <UsageCostCardRow
+                    <UsageCostRowCard
                       key={item.row.key}
                       row={item.row}
                       channelName={item.channelName}
@@ -339,4 +415,203 @@ export function UsageCostTable({ t, groups, flat = false }: UsageCostTableProps)
       </div>
     </div>
   );
+}
+
+// ── 2026-12-09 Task 5：四维分组费用表 ───────────────────────────────────
+
+export interface GroupedCostTableProps {
+  t: TFn;
+  groupBy: DistributionGroup;
+  groups: readonly UsageCostGroup[];
+}
+
+/**
+ * 分组费用表：组摘要行 + 组内明细。
+ *
+ * 组摘要行 = 后端已算好的**当前维度父组**摘要（`UsageCostGroup` 的 Token / 当前币种金额 /
+ * 状态 / 覆盖率 / 换算标识），直接展示、前端不重算；正量缺价显示「未估价」而非 0。
+ * 组下明细保留原计价上下文（模型、来源、金额、覆盖率、计费详情小表、参考价证据）。
+ *
+ * 纪律：
+ *  * **禁止的是全卡总额或额外渠道小计**，不是当前维度行金额——组摘要就是所选维度的行；
+ *  * 组摘要不提供展开控件；展开原明细仍由每条明细行的「计费详情」完成；
+ *  * 组次序由调用方（`costGroupsView`）决定，表内不重排；
+ *  * 组头已给渠道/模型上下文（渠道维与模型维），行名只留模型 + 未指定/混合上下文；
+ *    工具/项目维行名保留完整「渠道 / 模型」；
+ *  * 同组同模型由多个工具贡献时，明细行名加工具来源前缀（Codex / Claude）消歧，
+ *    并在详情小字区显示 `pricingReference` 参考价证据。
+ */
+export function GroupedCostTable({ t, groupBy, groups }: GroupedCostTableProps) {
+  const showChannelName = groupBy === "tool" || groupBy === "project";
+  return (
+    <div data-testid="usage-cost-table-scroll" className="space-y-2 overflow-x-hidden">
+      <div id="usage-cost-rows" data-testid="usage-cost-groups" className="space-y-3">
+        <div
+          data-testid="usage-cost-table-header"
+          className={`${TABLE_GRID_COLS} text-foreground border-b px-2.5 pb-1 text-xs font-medium`}
+        >
+          <span data-testid="usage-cost-table-col-name">{t(`usage.costTable.dim.${groupBy}`)}</span>
+          <span data-testid="usage-cost-table-col-amount" className="text-right">
+            {t("usage.costTable.colAmount")}
+          </span>
+          <span data-testid="usage-cost-table-col-token" className="text-right">
+            {t("usage.costTable.colToken")}
+          </span>
+          <span data-testid="usage-cost-table-col-hit" className="text-right">
+            {t("usage.costTable.colHitRate")}
+          </span>
+          <span data-testid="usage-cost-table-col-detail" className="text-right">
+            {t("usage.costTable.colDetail")}
+          </span>
+        </div>
+
+        {groups.map((group) => {
+          const toolPrefixes = ambiguousToolPrefixes(group.rows);
+          return (
+            <section
+              key={group.key}
+              data-testid={`usage-cost-group-${group.key}`}
+              className="space-y-2"
+            >
+              <GroupSummaryRow group={group} groupBy={groupBy} t={t} />
+              <div className="space-y-2">
+                {group.rows.map((row) => (
+                  <UsageCostRowCard
+                    key={row.key}
+                    row={row}
+                    channelName={i18nChannelNameOf(row, t)}
+                    t={t}
+                    showChannelName={showChannelName}
+                    toolPrefix={toolPrefixes.get(row.key) ?? null}
+                    showPricingReference
+                  />
+                ))}
+              </div>
+            </section>
+          );
+        })}
+      </div>
+    </div>
+  );
+}
+
+/**
+ * 同组内「同一模型由多个工具贡献」时，为明细行返回工具身份（按行 key）。
+ * 只处理单工具行；返回 `{ toolId, label }` 供调用方做**结构化**去重（不是文本匹配）。
+ */
+function ambiguousToolPrefixes(
+  rows: readonly CostRow[]
+): Map<string, { toolId: string; label: string }> {
+  const modelTools = new Map<string, Set<string>>();
+  for (const row of rows) {
+    const tools = new Set(row.sourceIds);
+    if (tools.size !== 1) continue;
+    const model = row.identity.modelId;
+    const set = modelTools.get(model) ?? new Set<string>();
+    set.add([...tools][0]);
+    modelTools.set(model, set);
+  }
+  const out = new Map<string, { toolId: string; label: string }>();
+  for (const row of rows) {
+    const tools = new Set(row.sourceIds);
+    if (tools.size !== 1) continue;
+    if ((modelTools.get(row.identity.modelId)?.size ?? 0) > 1) {
+      const toolId = [...tools][0];
+      out.set(row.key, { toolId, label: usageAgentLabel(toolId) });
+    }
+  }
+  return out;
+}
+
+/** 父组摘要行：后端摘要原样展示（Token / 当前币种金额 / 状态 / 覆盖率 / 换算标识）。 */
+function GroupSummaryRow({
+  group,
+  groupBy,
+  t,
+}: {
+  group: UsageCostGroup;
+  groupBy: DistributionGroup;
+  t: TFn;
+}) {
+  const lang = getLang();
+  const { currency } = useDisplayCurrency();
+  const display = groupDisplayName(group, groupBy, t);
+
+  const status = currency === "cny" ? group.statusCny : group.status;
+  const coverageRate = currency === "cny" ? group.coverageRateCny : group.coverageRate;
+  const converted = currency === "cny" ? group.cnyConverted : group.usdConverted;
+  const amount = formatNativeMoney(
+    currency === "cny" ? group.estimatedCny : group.estimatedUsd,
+    currency
+  );
+  // 正量缺价不填零：无金额或未估价 → 「未估价」；部分估价只报已计价金额 + 覆盖率。
+  const amountMain =
+    status === "unpriced" || amount === null
+      ? t("usage.cost.unpriced")
+      : status === "partial"
+        ? t("usage.cost.partialAmount", { amount })
+        : amount;
+  const statusText = t(`usage.cost.statusValue.${status}`);
+  // 覆盖率只按「是否可得」判定：后端给 0 是真实覆盖 0%（必须显示），仅 null 才显示 —。
+  const coverageText =
+    coverageRate === null ? EM_DASH : `${t("usage.cost.coverage")} ${fmtPct(coverageRate)}`;
+
+  return (
+    <div
+      data-testid={`usage-cost-group-summary-${group.key}`}
+      className={`${TABLE_GRID_COLS} bg-muted/40 rounded-md border px-2.5 py-2`}
+    >
+      <span className="flex min-w-0 items-baseline gap-1.5">
+        <span
+          data-testid={`usage-cost-group-label-${group.key}`}
+          className="min-w-0 truncate font-medium"
+          title={display.full ?? undefined}
+        >
+          {display.text}
+        </span>
+        <span
+          data-testid={`usage-cost-group-summary-status-${group.key}`}
+          className="text-muted-foreground shrink-0 text-[11px] whitespace-nowrap"
+        >
+          {statusText}
+        </span>
+      </span>
+      <span
+        data-testid={`usage-cost-group-summary-amount-${group.key}`}
+        className="text-right tabular-nums"
+      >
+        <ConvertedPrice
+          converted={converted && amountMain !== t("usage.cost.unpriced")}
+          hint={t("usage.cost.convertedPriceHint")}
+        >
+          <span className="whitespace-nowrap">{amountMain}</span>
+        </ConvertedPrice>
+        <span
+          data-testid={`usage-cost-group-summary-coverage-${group.key}`}
+          className="text-muted-foreground block text-xs whitespace-nowrap"
+        >
+          {coverageText}
+        </span>
+      </span>
+      <span
+        data-testid={`usage-cost-group-summary-token-${group.key}`}
+        className="text-muted-foreground text-right text-xs whitespace-nowrap tabular-nums"
+      >
+        {fmtTokens(group.tokenUsage, lang)}
+      </span>
+      <span
+        data-testid={`usage-cost-group-summary-hit-${group.key}`}
+        className="text-muted-foreground text-right text-xs whitespace-nowrap tabular-nums"
+      >
+        {group.cacheHitRate === null ? EM_DASH : fmtPct(group.cacheHitRate)}
+      </span>
+      <span aria-hidden="true" />
+    </div>
+  );
+}
+
+/** 行内渠道名（已知渠道显示名 / 未指定与混合走 i18n 键）。 */
+function i18nChannelNameOf(row: CostRow, t: TFn): string {
+  const label = costChannelLabel(row);
+  return label.startsWith("usage.") ? t(label) : label;
 }

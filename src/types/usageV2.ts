@@ -414,5 +414,179 @@ export interface UsageCosts {
   fxFallback: boolean;
 }
 
+// ── 2026-12-09 用量看板四维：分组趋势 / 分组费用（Rust wire 逐字镜像）──────────
+
+/** 分组趋势的桶粒度。 */
+export type UsageGranularity = "hour" | "day";
+
+/** 分组趋势的单桶总量（Token = `requestTotal + output`）。 */
+export interface GroupedTrendBucket {
+  key: string;
+  label: string;
+  totalTokens: number;
+}
+
+/**
+ * 分组趋势的单条系列：组身份、展示证据与按桶对齐的 Token 值。
+ * `values` 与 `buckets` 等长同序，空桶补 0；`key` 与同窗分布行完全一致。
+ */
+export interface GroupedTrendSeries {
+  key: string;
+  label: string;
+  sourceIds: UsageSourceId[];
+  billingProfileId: string | null;
+  attributionKind: AttributionKind;
+  channelKey: string | null;
+  channelKind: ChannelKind | null;
+  displayProvider: string | null;
+  /** 该组恰好一个非空原始 provider 且不含空 provider 行时的兼容证据。 */
+  observedProvider: string | null;
+  /** 组内全部去重后的非空原始 provider（排序稳定）。 */
+  observedProviders: string[];
+  hasEmptyProvider: boolean;
+  modelId: string | null;
+  totalTokens: number;
+  values: number[];
+}
+
+/** 四维分组多序列趋势。 */
+export interface UsageGroupedTrend {
+  groupBy: DistributionGroup;
+  granularity: UsageGranularity;
+  /** 本窗是否真有进入当前桶的非零计量行；+5/-5 相抵净额为 0 仍为 true。 */
+  hasMeasuredTokens: boolean;
+  /** 范围内有序桶（空桶保留，总量 0）。 */
+  buckets: GroupedTrendBucket[];
+  /** 按窗口 Token 合计降序、key 升序排列的全部系列。 */
+  series: GroupedTrendSeries[];
+  totalTokens: number;
+  /** 上一等长周期 Token 合计；`null` 不只表示「无上期」，历史窗口不可比（越界/夏令时等）也是 null。 */
+  previousTotalTokens: number | null;
+}
+
+/**
+ * 四维分组费用的单个组。
+ *
+ * 组金额是该维度行自身的等效估价（成员逐条按原计价上下文估价后同币种定点相加），
+ * 不是全卡合计；无已计价 Token 时金额为 `null`（缺价 ≠ 0）。
+ */
+export interface UsageCostGroup {
+  key: string;
+  label: string;
+  sourceIds: UsageSourceId[];
+  billingProfileId: string | null;
+  attributionKind: AttributionKind;
+  channelKey: string | null;
+  channelKind: ChannelKind | null;
+  displayProvider: string | null;
+  observedProvider: string | null;
+  observedProviders: string[];
+  hasEmptyProvider: boolean;
+  modelId: string | null;
+  tokenUsage: number;
+  cacheHitRate: number | null;
+  estimatedUsd: string | null;
+  estimatedCny: string | null;
+  usdConverted: boolean;
+  cnyConverted: boolean;
+  status: CostStatus;
+  statusCny: CostStatus;
+  pricedTokens: number;
+  unpricedTokens: number;
+  coverageRate: number | null;
+  pricedTokensCny: number;
+  unpricedTokensCny: number;
+  coverageRateCny: number | null;
+  displayModelName: string | null;
+  /** 原始计价明细（每条保留自己的参考价/快照/分时分布/原因）。 */
+  rows: CostRow[];
+}
+
+/** 四维分组费用结果（无任何全卡总额字段）。 */
+export interface UsageGroupedCosts {
+  groupBy: DistributionGroup;
+  groups: UsageCostGroup[];
+  pricing: PricingStatus;
+  fxRate: string | null;
+  fxFetchedAt: number | null;
+  fxSource: string | null;
+  fxFallback: boolean;
+}
+
+// ── 增量 Task 4：费用时序投影（Rust v2/model.rs CostTrend* 的逐字镜像）────────
+
+/** 费用时序的展示视图。`total` 不是 DistributionGroup（前端独立按钮，无系列）。 */
+export type CostTrendView = "billingProfile" | "model" | "total";
+
+/** 本次时序的实际取数来源（与费用查询的 Detail/Daily 覆盖判定一致）。 */
+export type CostTrendProvenance = "detail" | "daily";
+
+/** 关闭 / 窗口无样本 / 有样本。 */
+export type CostTrendState = "closed" | "empty" | "hasSamples";
+
+/** 单币种金额与覆盖。amount = 10^-15 定点十进制串；无已估分量时 null（不是 0）。 */
+export interface CostTrendCurrency {
+  amount: string | null;
+  pricedTokens: number;
+  unpricedTokens: number;
+  coverageRate: number | null;
+  status: CostStatus;
+  converted: boolean;
+}
+
+/** 一个展示桶 / 组单元的样本状态与双币估价（USD、CNY 各自独立覆盖口径）。 */
+export interface CostTrendValue {
+  hasSamples: boolean;
+  tokenUsage: number;
+  usd: CostTrendCurrency;
+  cny: CostTrendCurrency;
+}
+
+/** 有序唯一展示桶（空桶保留，与分组趋势同一窗口键与标签）。 */
+export interface CostTrendBucket {
+  key: string;
+  label: string;
+  total: CostTrendValue;
+}
+
+/** 费用时序的分组系列：组身份复用 distribution_slot，values 与桶等长同序。 */
+export interface CostTrendSeries {
+  key: string;
+  label: string;
+  sourceIds: UsageSourceId[];
+  billingProfileId: string | null;
+  attributionKind: AttributionKind;
+  channelKey: string | null;
+  channelKind: ChannelKind | null;
+  displayProvider: string | null;
+  observedProvider: string | null;
+  observedProviders: string[];
+  hasEmptyProvider: boolean;
+  modelId: string | null;
+  total: CostTrendValue;
+  values: CostTrendValue[];
+}
+
+/** 新费用时序结果：按展示桶投影的双币定点金额与覆盖，不改旧费用/CSV wire。 */
+export interface UsageCostTrend {
+  view: CostTrendView;
+  granularity: UsageGranularity;
+  pricingGranularity: UsageGranularity;
+  provenance: CostTrendProvenance | null;
+  state: CostTrendState;
+  buckets: CostTrendBucket[];
+  /** 按窗口金额降序、key 升序；total 视图为空。 */
+  series: CostTrendSeries[];
+  total: CostTrendValue;
+  noUsableHours: boolean;
+  unplaceableTokens: number;
+  dailyFallback: boolean;
+  pricing: PricingStatus;
+  fxRate: string | null;
+  fxFetchedAt: number | null;
+  fxSource: string | null;
+  fxFallback: boolean;
+}
+
 // UsageRange 供后续 V2 查询 IPC 复用；此处只转出既有类型，不重复定义。
 export type { UsageRange };

@@ -432,10 +432,9 @@ describe("FilePanel 文件名搜索（M5 决策 10：点「搜索」或回车才
 });
 
 describe("FilePanel 可预览说明（M5 P2-a）", () => {
-  it("面板底部展示类型与上限说明（文本 500KB / 图片 5MB）", () => {
+  it("面板底部展示类型与统一的每文件 20 MiB 上限说明", () => {
     renderPanel([]);
-    expect(screen.getByTestId("panel-preview-help").textContent).toContain("500KB");
-    expect(screen.getByTestId("panel-preview-help").textContent).toContain("5MB");
+    expect(screen.getByTestId("panel-preview-help").textContent).toContain("20 MiB");
   });
 });
 

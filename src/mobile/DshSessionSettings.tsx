@@ -1,3 +1,5 @@
+import { Dialog } from "radix-ui";
+import { ChevronDown, SlidersHorizontal } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 import { useAppTranslation } from "@/hooks/use-app-translation";
 import { newActionId } from "./codexIpcApi";
@@ -34,6 +36,7 @@ type Field = "permission" | "model" | "effort";
 interface Props {
   instanceId: string;
   sessionId: string;
+  sessionLabel: string;
   refreshTick: number;
   running: boolean;
   history: DshModelSummary | null;
@@ -47,11 +50,13 @@ const selectionKey = (value: Selection) => JSON.stringify([value.provider, value
 export default function DshSessionSettings({
   instanceId,
   sessionId,
+  sessionLabel,
   refreshTick,
   running,
   history,
 }: Props) {
   const { t } = useAppTranslation();
+  const [open, setOpen] = useState(false);
   const [view, setView] = useState<Settings | null>(null);
   const [valid, setValid] = useState(false);
   const [editor, setEditor] = useState<Field | null>(null);
@@ -238,110 +243,167 @@ export default function DshSessionSettings({
         : efforts
           ? efforts.map(({ id, name }) => ({ value: id, name }))
           : [];
+  if (!display && !permission && !view && !open) return null;
+  const summary =
+    [
+      display && modelCaption,
+      effortName && effortCaption,
+      permission && permissionLabel(permission.currentValue),
+    ]
+      .filter(Boolean)
+      .join(" · ") || t("mobile.sessionOptions.title");
   return (
-    <div className="contents" data-testid="dsh-session-settings">
-      <button
-        type="button"
-        className={buttonClass}
-        disabled={disabled}
-        aria-expanded={mode}
-        data-testid="dsh-permission"
-        onClick={() => edit("permission")}
-      >
-        {permission
-          ? t("mobile.dshSettings.permission", { mode: permissionLabel(permission.currentValue) })
-          : t("mobile.dshSettings.unknownPermission")}
-      </button>
-      <button
-        type="button"
-        className={buttonClass}
-        disabled={disabled}
-        aria-expanded={editor === "model"}
-        data-testid="dsh-model"
-        onClick={() => edit("model")}
-      >
-        {modelCaption}
-      </button>
-      <button
-        type="button"
-        className={buttonClass}
-        disabled={disabled}
-        aria-expanded={editor === "effort"}
-        data-testid="dsh-effort"
-        onClick={() => edit("effort")}
-      >
-        {effortCaption}
-      </button>
-      {editor && (
-        <div className="flex basis-full flex-wrap items-center gap-2 rounded-lg border border-[var(--cb)] p-2 text-xs">
-          <select
-            value={selected}
-            aria-label={t(`mobile.dshSettings.${editor}Label`)}
-            data-testid="dsh-setting-choice"
-            disabled={disabled || !valid || !options.length}
-            onChange={(event) => {
-              setSelected(event.target.value);
-              if (editor === "effort") setEffortBase(effortModel ?? null);
-              setAcknowledged(false);
-            }}
-            className="max-w-full min-w-0 rounded border border-[var(--cb)] bg-[var(--cd)] px-2 py-1"
-          >
-            <option value="">{t("mobile.dshSettings.choose")}</option>
-            {options.map((option) => (
-              <option key={option.value} value={option.value}>
-                {option.name}
-              </option>
-            ))}
-          </select>
-          <button
-            type="button"
-            className={buttonClass}
-            disabled={
-              disabled || !valid || !selected || !effortSelectionValid || (mode && !acknowledged)
-            }
-            data-testid="dsh-setting-apply"
-            onClick={() => void save()}
-          >
-            {t("mobile.dshSettings.apply")}
-          </button>
-          <button
-            type="button"
-            className={buttonClass}
-            disabled={saving}
-            onClick={() => setEditor(null)}
-          >
-            {t("mobile.dshSettings.cancel")}
-          </button>
-          {!options.length && (
-            <p className="basis-full text-[var(--mut)]">{t("mobile.dshSettings.unavailable")}</p>
-          )}
-          {selected && !mode && (
-            <p className="basis-full text-[var(--mut)]">{t("mobile.dshSettings.defaultNotice")}</p>
-          )}
-          {selected && mode && (
-            <label className="flex basis-full items-start gap-1.5">
-              <input
-                type="checkbox"
-                checked={acknowledged}
+    <Dialog.Root
+      open={open}
+      onOpenChange={(nextOpen) => {
+        setOpen(nextOpen);
+        if (!nextOpen) setEditor(null);
+      }}
+    >
+      <Dialog.Trigger asChild>
+        <button
+          type="button"
+          className="composer-summary"
+          data-testid="dsh-session-settings"
+          aria-label={t("mobile.sessionOptions.summaryAria", { summary })}
+        >
+          <SlidersHorizontal size={14} aria-hidden="true" />
+          <span>{summary}</span>
+          <ChevronDown size={12} aria-hidden="true" />
+        </button>
+      </Dialog.Trigger>
+      <Dialog.Portal>
+        <Dialog.Overlay className="session-options-overlay">
+          <Dialog.Content className="session-options-sheet">
+            <header className="session-options-head">
+              <Dialog.Title>{t("mobile.sessionOptions.title")}</Dialog.Title>
+              <Dialog.Close
+                className="session-options-icon-button"
+                aria-label={t("settings.close")}
+              >
+                ×
+              </Dialog.Close>
+            </header>
+            <Dialog.Description className="session-options-identity">
+              DSH · {sessionLabel}
+            </Dialog.Description>
+            <div className="session-options-fields">
+              {!valid && <p>{t("mobile.dshSettings.unavailable")}</p>}
+              <button
+                type="button"
+                className={buttonClass}
                 disabled={disabled}
-                onChange={(event) => setAcknowledged(event.target.checked)}
-              />
-              <span>
-                {t(
-                  dangerous
-                    ? "mobile.dshSettings.permissionRisk"
-                    : "mobile.dshSettings.permissionConfirm"
-                )}
-              </span>
-            </label>
-          )}
-        </div>
-      )}
-      {feedback && (
-        <p role="status" className="basis-full text-xs text-[var(--mut)]">
-          {t(`mobile.dshSettings.${feedback}`)}
-        </p>
-      )}
-    </div>
+                aria-expanded={mode}
+                data-testid="dsh-permission"
+                onClick={() => edit("permission")}
+              >
+                {permission
+                  ? t("mobile.dshSettings.permission", {
+                      mode: permissionLabel(permission.currentValue),
+                    })
+                  : t("mobile.dshSettings.unknownPermission")}
+              </button>
+              <button
+                type="button"
+                className={buttonClass}
+                disabled={disabled}
+                aria-expanded={editor === "model"}
+                data-testid="dsh-model"
+                onClick={() => edit("model")}
+              >
+                {modelCaption}
+              </button>
+              <button
+                type="button"
+                className={buttonClass}
+                disabled={disabled}
+                aria-expanded={editor === "effort"}
+                data-testid="dsh-effort"
+                onClick={() => edit("effort")}
+              >
+                {effortCaption}
+              </button>
+              {editor && (
+                <div className="flex basis-full flex-wrap items-center gap-2 rounded-lg border border-[var(--cb)] p-2 text-xs">
+                  <select
+                    value={selected}
+                    aria-label={t(`mobile.dshSettings.${editor}Label`)}
+                    data-testid="dsh-setting-choice"
+                    disabled={disabled || !valid || !options.length}
+                    onChange={(event) => {
+                      setSelected(event.target.value);
+                      if (editor === "effort") setEffortBase(effortModel ?? null);
+                      setAcknowledged(false);
+                    }}
+                    className="max-w-full min-w-0 rounded border border-[var(--cb)] bg-[var(--cd)] px-2 py-1"
+                  >
+                    <option value="">{t("mobile.dshSettings.choose")}</option>
+                    {options.map((option) => (
+                      <option key={option.value} value={option.value}>
+                        {option.name}
+                      </option>
+                    ))}
+                  </select>
+                  {!options.length && (
+                    <p className="basis-full text-[var(--mut)]">
+                      {t("mobile.dshSettings.unavailable")}
+                    </p>
+                  )}
+                  {selected && !mode && (
+                    <p className="basis-full text-[var(--mut)]">
+                      {t("mobile.dshSettings.defaultNotice")}
+                    </p>
+                  )}
+                  {selected && mode && (
+                    <label className="flex basis-full items-start gap-1.5">
+                      <input
+                        type="checkbox"
+                        checked={acknowledged}
+                        disabled={disabled}
+                        onChange={(event) => setAcknowledged(event.target.checked)}
+                      />
+                      <span>
+                        {t(
+                          dangerous
+                            ? "mobile.dshSettings.permissionRisk"
+                            : "mobile.dshSettings.permissionConfirm"
+                        )}
+                      </span>
+                    </label>
+                  )}
+                </div>
+              )}
+              {feedback && (
+                <p role="status" className="basis-full text-xs text-[var(--mut)]">
+                  {t(`mobile.dshSettings.${feedback}`)}
+                </p>
+              )}
+            </div>
+            <footer className="session-options-foot">
+              <Dialog.Close className="session-options-quiet">
+                {t("mobile.dshSettings.cancel")}
+              </Dialog.Close>
+              {editor && (
+                <button
+                  type="button"
+                  className="session-options-primary"
+                  disabled={
+                    disabled ||
+                    !valid ||
+                    !selected ||
+                    !effortSelectionValid ||
+                    (mode && !acknowledged)
+                  }
+                  data-testid="dsh-setting-apply"
+                  onClick={() => void save()}
+                >
+                  {t("mobile.dshSettings.apply")}
+                </button>
+              )}
+            </footer>
+          </Dialog.Content>
+        </Dialog.Overlay>
+      </Dialog.Portal>
+    </Dialog.Root>
   );
 }

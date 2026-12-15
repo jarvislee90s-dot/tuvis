@@ -1256,6 +1256,10 @@ pub fn run() {
         commands::settings::opencode_bridge_install,
         commands::settings::opencode_bridge_uninstall,
         commands::settings::opencode_bridge_reload,
+        commands::settings::opencode_remote_status,
+        commands::settings::opencode_remote_set_enabled,
+        commands::settings::opencode_remote_repair_plugins,
+        commands::settings::opencode_remote_uninstall_plugins,
         commands::settings::set_theme,
         commands::settings::detect_tools,
         commands::settings::detect_subagents,
@@ -1291,6 +1295,9 @@ pub fn run() {
         commands::settings::mark_session_read,
         commands::settings::get_tool_settings,
         commands::settings::update_tool_settings,
+        // 2026-12-08：共用 CLI 程序定位（桌面设置页「程序定位」行；手机不下发）
+        commands::settings::get_tool_program,
+        commands::settings::set_tool_program,
         commands::settings::list_enabled_tools,
         // T5 信号健康度：per-tool hook 通道状态（设置页「信号健康度」分区按需查询）
         commands::settings::hook_signal_health,
@@ -1355,6 +1362,11 @@ pub fn run() {
         commands::usage_v2::usage_pricing_catalog,
         commands::usage_v2::usage_costs,
         commands::usage_v2::usage_cost_export_csv,
+        // 2026-12-09 用量看板四维 Task 3：分组趋势 / 分组费用（只读账本）
+        commands::usage_v2::usage_grouped_trend,
+        commands::usage_v2::usage_grouped_costs,
+        // 2026-12-09 增量 Task 4：费用时序投影（只读账本）
+        commands::usage_v2::usage_cost_trend,
         // Task 6：供应商别名 / 渠道选项 / 手动覆盖价
         commands::usage_v2::usage_provider_aliases_get,
         commands::usage_v2::usage_provider_alias_upsert,

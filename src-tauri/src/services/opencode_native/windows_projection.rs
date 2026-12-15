@@ -1,0 +1,6417 @@
+//! Windows 读取的服务代际槽。正文和视图发布复用共用投影，不在这里认领写路由。
+
+use super::*;
+use crate::services::opencode_native::bridge::BridgeConfirmError;
+use crate::services::opencode_native::windows_admission::{
+    WindowsAdmissionEvidence, WindowsAdmissionOperation, WindowsLocalQueueForm,
+};
+use crate::services::opencode_native::windows_target::VerifiedPeer;
+
+/// 仅夹具的本地队列形态证据槽（进程级；只在测试 feature 下编入）。
+///
+/// 本地形态的测试缝不能扩到 `HubInner`（本文件不拥有其字段），但匹配仍以
+/// 窗口/服务/形态三元组为键；夹具须使用各自独立的窗口 pid，避免同进程并发
+/// 测试互相可见。生产默认构建不编入本函数，`windows_write_admitted_local`
+/// 因此不存在任何绕过登记表的路径。
+#[cfg(feature = "opencode-coordinator-tests")]
+fn windows_local_queue_test_evidence() -> &'static std::sync::Mutex<
+    Option<(
+        u32,
+        u32,
+        bool,
+        std::collections::BTreeSet<WindowsLocalQueueForm>,
+    )>,
+> {
+    static EVIDENCE: std::sync::Mutex<
+        Option<(
+            u32,
+            u32,
+            bool,
+            std::collections::BTreeSet<WindowsLocalQueueForm>,
+        )>,
+    > = std::sync::Mutex::new(None);
+    &EVIDENCE
+}
+
+/// 选中身份必须在观察列表中唯一；未提供身份时只接受会话唯一窗。
+fn selected_window_identity<'a>(
+    opened: &'a [crate::monitor::opencode_observation::WindowsOpened],
+    requested: Option<(&super::super::binding_gate::LockedWindow, u64)>,
+) -> Result<&'a crate::monitor::opencode_observation::WindowsOpened, NativeError> {
+    let Some((window, creation)) = requested else {
+        return match opened {
+            [only] => Ok(only),
+            _ => Err(windows_target_unverified()),
+        };
+    };
+    let identity = crate::monitor::opencode_observation::windows_window_key(window, creation);
+    let mut matches = opened.iter().filter(|item| {
+        item.pid == window.pid
+            && item.process_creation == creation
+            && item.boot == window.boot
+            && item.identity == identity
+    });
+    let selected = matches.next().ok_or_else(windows_target_unverified)?;
+    if matches.next().is_some() {
+        return Err(windows_target_unverified());
+    }
+    Ok(selected)
+}
+
+/// 逐窗只读读取的受检 GET：有检查闭包时走 `read_json_checked`（发包前复核设备），
+/// 否则保持原读取。只用于回读内部我们可以控制的请求。
+#[cfg(windows)]
+async fn read_json_readback(
+    client: &NativeClient,
+    path: &str,
+    check: Option<&(dyn Fn() -> Result<(), NativeError> + Sync)>,
+) -> Result<Value, NativeError> {
+    match check {
+        Some(check) => client.read_json_checked(path, &[], check).await,
+        None => client.read_json(path, &[]).await,
+    }
+}
+
+/// 周期设备探针：读取期间每 25ms 复核一次设备（非阻塞 DB 查询），撤权即让
+/// `with_periodic_device_check` 中止本轮取证。它不替代每次 GET 发包前的检查，
+/// 只覆盖投影内部（分页等）无法逐请求注入检查的多步读取。
+#[cfg(windows)]
+async fn device_check_loop(
+    check: &(dyn Fn() -> Result<(), NativeError> + Sync),
+) -> Result<(), NativeError> {
+    loop {
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        check()?;
+    }
+}
+
+/// 在受检读取期间持续复核设备：`check` 为 None 时原样等待；任一周期探针失败即
+/// 中止 future，绝不在撤权后把读取结果交给判据。
+#[cfg(windows)]
+async fn with_periodic_device_check<T, F>(
+    check: Option<&(dyn Fn() -> Result<(), NativeError> + Sync)>,
+    future: F,
+) -> Result<T, NativeError>
+where
+    F: std::future::Future<Output = Result<T, NativeError>>,
+{
+    match check {
+        None => future.await,
+        Some(check) => {
+            let mut future = std::pin::pin!(future);
+            tokio::select! {
+                result = &mut future => result,
+                result = device_check_loop(check) => {
+                    result?;
+                    Err(source_changed())
+                }
+            }
+        }
+    }
+}
+
+/// 订阅代际的三态结论（Busy ≠ Invalid：锁忙既不换代也不撤权）。
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum WindowsSubscriptionState {
+    Current,
+    Invalid,
+    Busy,
+}
+
+/// 统一 Windows Hub 判定所需的事实快照（由 `NativeHub::windows_hub_scope` 构造）。
+///
+/// 它只在内存中保存**已证事实与摘要**（含内部 pid/创建代际，供逐操作与本地队列
+/// 形态判定使用），从不直接序列化给手机；对外的 `WindowsAdmissionEvidence` 另行
+/// 脱敏。本结构不是写授权本身；`decision()` / `decision_local()` 按实际操作或
+/// 本地形态逐项求值。
+#[derive(Clone)]
+pub(crate) struct WindowsHubScope {
+    window: super::super::binding_gate::LockedWindow,
+    window_creation: u64,
+    service_pid: u32,
+    service_creation: u64,
+    launch_form: Option<&'static str>,
+    service_topology: &'static str,
+    tui_sha256: Option<String>,
+    service_sha256: Option<String>,
+    contract_sha256: Option<String>,
+    selected_window_unique: bool,
+    service_creation_matches: bool,
+    generation_ready: bool,
+}
+
+impl WindowsHubScope {
+    /// 逐操作统一判定（纯匹配；不做 I/O）。`generation_ready` 只随结论带出，
+    /// 不能把未登记的组合变成已登记。
+    pub(crate) fn decision(
+        &self,
+        operation: NativeOperationId,
+    ) -> crate::services::opencode_native::windows_admission::WindowsHubDecision {
+        crate::services::opencode_native::windows_admission::hub_decision(&self.facts(), operation)
+    }
+
+    /// 本地队列形态的统一判定（与 [`Self::decision`] 共用同一套事实与 fail-closed
+    /// 门；逐形态走独立登记表，Queue `Send` 的准入不会传导到这里）。
+    pub(crate) fn decision_local(
+        &self,
+        form: WindowsLocalQueueForm,
+    ) -> crate::services::opencode_native::windows_admission::WindowsHubDecision {
+        crate::services::opencode_native::windows_admission::hub_decision_local(&self.facts(), form)
+    }
+
+    /// 统一判定的唯一事实构造：逐操作与本地形态两条入口只在这里拼装一次。
+    fn facts(&self) -> crate::services::opencode_native::windows_admission::WindowsHubFacts<'_> {
+        crate::services::opencode_native::windows_admission::WindowsHubFacts {
+            window_pid: self.window.pid,
+            window_creation: self.window_creation,
+            selected_window_unique: self.selected_window_unique,
+            service_pid: self.service_pid,
+            service_creation: self.service_creation,
+            service_creation_matches: self.service_creation_matches,
+            launch_form: self.launch_form,
+            service_topology: self.service_topology,
+            tui_sha256: self.tui_sha256.as_deref(),
+            service_sha256: self.service_sha256.as_deref(),
+            contract_sha256: self.contract_sha256.as_deref(),
+            generation_ready: self.generation_ready,
+        }
+    }
+}
+
+#[derive(Clone)]
+struct ReadEvidence {
+    window: super::super::binding_gate::LockedWindow,
+    creation: u64,
+    peer: VerifiedPeer,
+    scope: String,
+    location: String,
+    project_id: Option<String>,
+    /// 逐窗 RouteKey 的窗口身份（`windows_window_key`）。它只说明「本窗是谁」，
+    /// 单看不足以授权；只有与其余证明字段全部齐备时才可构造完整队列身份。
+    window_identity: Option<String>,
+    published_at: std::time::Instant,
+}
+
+/// 逐窗队列身份的唯一字段映射点（视图发布侧与首次发送侧共用）。
+///
+/// 两侧都只允许经本函数把同一条已证证据拼成 `WindowsQueueIdentity`：target、
+/// 窗口三元组（pid / 启动时刻 / boot）、窗口创建代际、服务创建代际与地址、
+/// 目录、窗口身份、project_id 全部来自各侧同一份已验证证据，scope（身份 JSON
+/// 的摘要）才能逐字节一致，暂停态才能按同一 scope 继承。任一侧自行拼字段都会
+/// 让 scope 漂移，暂停/恢复就落到另一个命名空间。
+#[allow(clippy::too_many_arguments)]
+fn windows_queue_identity(
+    target: &NativeTarget,
+    window_pid: u32,
+    window_started_at_ms: i64,
+    window_boot: &str,
+    window_creation: u64,
+    service_creation: u64,
+    service_address: std::net::SocketAddr,
+    location: &str,
+    window_identity: &str,
+    project_id: &str,
+) -> crate::database::dao::opencode_outbox::WindowsQueueIdentity {
+    crate::database::dao::opencode_outbox::WindowsQueueIdentity {
+        target: target.clone(),
+        window_pid,
+        window_started_at_ms,
+        window_boot: window_boot.to_owned(),
+        window_creation,
+        service_creation,
+        service_address,
+        location: location.to_owned(),
+        window_identity: Some(window_identity.to_owned()),
+        project_id: Some(project_id.to_owned()),
+    }
+}
+
+/// 逐窗路由键的唯一构造点：只从**已验证的本窗观察 + 创建代际**构造。
+///
+/// `/view` 的只读路由裁决与队列身份共用它，保证身份里的窗口 key、boot 与创建
+/// 代际同源；任一必需字段缺失即拒绝，不用空值或 SID 代替窗身份。
+fn verified_route_key(
+    session_id: &str,
+    window: &super::super::binding_gate::LockedWindow,
+    creation: u64,
+) -> Option<crate::database::dao::opencode_windows_window_routes::RouteKey> {
+    let boot = window.boot.as_deref().filter(|boot| !boot.is_empty())?;
+    let window_creation = i64::try_from(creation).ok()?;
+    Some(
+        crate::database::dao::opencode_windows_window_routes::RouteKey {
+            session_id: session_id.to_owned(),
+            window_identity: crate::monitor::opencode_observation::windows_window_key(
+                window, creation,
+            ),
+            window_pid: i64::from(window.pid),
+            window_creation,
+            window_boot: boot.to_owned(),
+        },
+    )
+}
+
+/// 逐窗路由只能由已验证的读取绑定与同一条持久化路由共同构造。
+/// 字段私有，调用方只能读取，不能拼装或修改权威证据。
+#[derive(Clone)]
+pub(in crate::services::opencode_native) struct VerifiedWindowRoute {
+    key: crate::database::dao::opencode_windows_window_routes::RouteKey,
+    window: super::super::binding_gate::LockedWindow,
+    window_started_at_ms: i64,
+    target: NativeTarget,
+    peer: VerifiedPeer,
+    location: String,
+    project_id: String,
+    route_version: i64,
+}
+
+impl VerifiedWindowRoute {
+    pub(in crate::services::opencode_native) fn key(
+        &self,
+    ) -> &crate::database::dao::opencode_windows_window_routes::RouteKey {
+        &self.key
+    }
+    pub(in crate::services::opencode_native) fn target(&self) -> &NativeTarget {
+        &self.target
+    }
+    pub(in crate::services::opencode_native) fn route_version(&self) -> i64 {
+        self.route_version
+    }
+    /// 本次选择的原窗身份（派发传输前的窗口复核用）。
+    pub(in crate::services::opencode_native) fn window(
+        &self,
+    ) -> super::super::binding_gate::LockedWindow {
+        self.window.clone()
+    }
+
+    /// 只从已验证路由构造守卫，入队和最终 claim 必须复用同一份选择。
+    pub(in crate::services::opencode_native) fn expected_window(
+        &self,
+    ) -> Result<crate::database::dao::opencode_actions::ExpectedWindowsWindow, NativeError> {
+        Ok(
+            crate::database::dao::opencode_actions::ExpectedWindowsWindow {
+                key: self.key.clone(),
+                route_version: self.route_version,
+                target: self.target.clone(),
+                service_creation: i64::try_from(self.peer.creation)
+                    .map_err(|_| source_changed())?,
+                address: self.peer.address.to_string(),
+                location: self.location.clone(),
+                project_id: self.project_id.clone(),
+            },
+        )
+    }
+
+    pub(in crate::services::opencode_native) fn queue_identity(
+        &self,
+    ) -> crate::database::dao::opencode_outbox::WindowsQueueIdentity {
+        // 路由行的键与窗口证据在 `verified_window_route_from_row` 中已逐字段核对，
+        // 这里与视图侧共用同一构造器，scope 才能逐字节一致。
+        windows_queue_identity(
+            &self.target,
+            self.key.window_pid as u32,
+            self.window_started_at_ms,
+            &self.key.window_boot,
+            self.key.window_creation as u64,
+            self.peer.creation,
+            self.peer.address,
+            &self.location,
+            &self.key.window_identity,
+            &self.project_id,
+        )
+    }
+}
+
+/// `windows_action_authority_seed` 的产物：一次已证目标上的完整逐窗路由证据。
+///
+/// 全部字段私有，**唯一构造源**是 [`NativeHub::windows_action_authority_seed`]；
+/// 调用方只能把它交给 [`NativeHub::verify_persisted_window_route_in_tx`] /
+/// [`NativeHub::claim_or_verify_window_route_in_tx`]，或只读读取
+/// [`WindowsVerifiedRouteSeed::contract_sha256`] /
+/// [`WindowsVerifiedRouteSeed::queue_identity`]，不能拼装或改写其中的键与目标。
+pub(in crate::services::opencode_native) struct WindowsVerifiedRouteSeed {
+    binding: WindowsReadSubscription,
+    key: crate::database::dao::opencode_windows_window_routes::RouteKey,
+    window: super::super::binding_gate::LockedWindow,
+    window_started_at_ms: i64,
+    target: NativeTarget,
+    peer: VerifiedPeer,
+    location: String,
+    project_id: String,
+    contract_sha256: String,
+}
+
+impl WindowsVerifiedRouteSeed {
+    pub(in crate::services::opencode_native) fn contract_sha256(&self) -> &str {
+        &self.contract_sha256
+    }
+
+    /// seed 上**只读**构造的完整逐窗队列身份（不建路由、不写库、不发起原生写）。
+    ///
+    /// 与 [`VerifiedWindowRoute::queue_identity`] 及视图侧共用同一构造器与字段
+    /// 映射：seed 的键/目标/peer/location/project 已在
+    /// [`NativeHub::windows_action_authority_seed`] 逐项核验，因此本窗首发（尚无
+    /// 持久化路由行）也能用它在**读盘之前**按完整窗键/服务代核对附件对象身份；
+    /// 事务内仍按同一 seed 认领/复核路由，两侧口径不会漂移。
+    pub(in crate::services::opencode_native) fn queue_identity(
+        &self,
+    ) -> crate::database::dao::opencode_outbox::WindowsQueueIdentity {
+        windows_queue_identity(
+            &self.target,
+            self.key.window_pid as u32,
+            self.window_started_at_ms,
+            &self.key.window_boot,
+            self.key.window_creation as u64,
+            self.peer.creation,
+            self.peer.address,
+            &self.location,
+            &self.key.window_identity,
+            &self.project_id,
+        )
+    }
+}
+
+/// 路由行与本次已核验证据逐字段全等时才产出权威路由。纯函数、零写；两侧调用方
+/// （首次认领复核与 `try_verified_window_route`）共用同一份判据，杜绝两套口径。
+#[allow(
+    clippy::too_many_arguments,
+    reason = "授权、目标和事务锚点独立传入，避免在校验前丢失或混用。"
+)]
+fn verified_window_route_from_row(
+    row: &crate::database::dao::opencode_windows_window_routes::WindowRouteRow,
+    key: &crate::database::dao::opencode_windows_window_routes::RouteKey,
+    window: &super::super::binding_gate::LockedWindow,
+    window_started_at_ms: i64,
+    target: &NativeTarget,
+    peer: VerifiedPeer,
+    location: &str,
+    project_id: &str,
+) -> Option<VerifiedWindowRoute> {
+    let candidate = &row.candidate;
+    let service_creation = i64::try_from(peer.creation).ok()?;
+    (row.key == *key
+        && row.route_version > 0
+        && candidate.route_state == "active"
+        && candidate.window_started_at_ms == window_started_at_ms
+        && candidate.service_id == target.runtime.service_id
+        && candidate.runtime_pid == i64::from(target.runtime.pid)
+        && candidate.runtime_started_at_ms == target.runtime.started_at_ms
+        && candidate.service_creation == service_creation
+        && candidate.normalized_address == peer.address.to_string()
+        && std::path::Path::new(&candidate.directory) == target.directory
+        && candidate.location == location
+        && candidate.project_id.as_deref() == Some(project_id))
+    .then(|| VerifiedWindowRoute {
+        key: key.clone(),
+        window: window.clone(),
+        window_started_at_ms,
+        target: target.clone(),
+        peer,
+        location: location.to_owned(),
+        project_id: project_id.to_owned(),
+        route_version: row.route_version,
+    })
+}
+
+/// `/view` 与 send-info 共用的只读路由裁决（单一判据源）。
+///
+/// * `writable`：现在可以正式发起纯文本 Queue Send；
+/// * `reason`：不可写时的受控原因词（`OC_INSTANCE_OWNERSHIP_UNVERIFIED` 或
+///   `OC_ROUTE_WINDOW_MISMATCH`）；
+/// * `version`：既有逐窗路由存在且与当前目标全等时的真实版本；首次发送前为
+///   `None`（不得因此阻止可写）；
+/// * `blocked`：不可写（未准入/桥未确认/generation 未就绪，或逐窗路由不匹配）；
+/// * `binding_required`：**公共归属**未证（无本次即时证据 / 本代未就绪 / 桥未
+///   确认 / 连接归属未证，或身份缺证、逐窗路由不匹配），发布侧据此要求手机先
+///   确认桌面绑定并整表关闭写能力。它与 `writable` **不同源**：某窗只缺 Send
+///   准入时仍是 `writable == false`，但只要公共归属已证就**不得**置位——审批、
+///   答题、停止、模式等独立获准的逐操作能力不能被 Send 连带禁用。
+#[derive(Clone)]
+pub(crate) struct WindowsViewRouteStatus {
+    pub(crate) writable: bool,
+    pub(crate) reason: Option<&'static str>,
+    pub(crate) version: Option<i64>,
+    pub(crate) blocked: bool,
+    pub(crate) binding_required: bool,
+}
+
+/// 一次 `/view` 路由裁决的完整身份。只有逐字段全等（同一窗、同一服务代际、
+/// 同一地址/目录/project）才算「上次已验证」；Busy 只允许继承同身份结论，
+/// 绝不跨窗、跨代或按裸 SID 复用。
+#[derive(Clone, PartialEq, Eq)]
+struct WindowsViewRouteIdentity {
+    route: crate::database::dao::opencode_windows_window_routes::RouteKey,
+    window_started_at_ms: i64,
+    target: NativeTarget,
+    service_creation: u64,
+    service_address: std::net::SocketAddr,
+    location: String,
+    project_id: String,
+}
+
+impl WindowsViewRouteIdentity {
+    fn new(
+        session_id: &str,
+        window: &super::super::binding_gate::LockedWindow,
+        creation: u64,
+        target: &NativeTarget,
+        peer: VerifiedPeer,
+        location: &str,
+        project_id: Option<&str>,
+    ) -> Option<Self> {
+        // 身份只从本次已验证的窗口/目标构造；缺证不补、不猜。
+        let project_id = project_id.filter(|value| !value.is_empty())?;
+        Some(Self {
+            route: verified_route_key(session_id, window, creation)?,
+            window_started_at_ms: window.started_at_ms,
+            target: target.clone(),
+            service_creation: peer.creation,
+            service_address: peer.address,
+            location: location.to_owned(),
+            project_id: project_id.to_owned(),
+        })
+    }
+}
+
+/// `/view` 路由裁决的三态。锁忙/读错既不是换代也不是无行：
+/// * `Current`：读到明确事实（行匹配，或明确无行）；
+/// * `Invalid`：明确不符（换窗/换代/非 active/版本非法）；
+/// * `Busy`：读不到（连接锁忙/数据库暂不可用），不是证据。
+enum WindowsRouteAdjudication {
+    Current(WindowsViewRouteStatus),
+    Invalid(WindowsViewRouteStatus),
+    Busy(WindowsViewRouteStatus),
+}
+
+impl ReadEvidence {
+    /// 本次已发布读取证据对应的队列身份。
+    ///
+    /// **全部证明字段齐备**（窗口 key、boot、创建代际、服务创建代际/地址、目录、
+    /// project_id、window_identity）才构造完整逐窗身份；缺一即保持旧凭据格式
+    /// （`window_identity` / `project_id` 均 None），绝不用部分证据拼身份、也绝不
+    /// 提升未证字段。旧格式身份不会登记凭据（`current_route` 缺证即返回 None）。
+    fn queue_identity(
+        &self,
+        target: &NativeTarget,
+    ) -> Option<crate::database::dao::opencode_outbox::WindowsQueueIdentity> {
+        let project_id = self.project_id.as_deref().filter(|id| !id.is_empty());
+        let window_identity = self.window_identity.as_deref().filter(|id| !id.is_empty());
+        let boot = self.window.boot.as_deref().filter(|boot| !boot.is_empty());
+        let complete = self.window.pid != 0
+            && self.window.started_at_ms > 0
+            && self.creation != 0
+            && self.peer.creation != 0
+            && !self.location.is_empty();
+        Some(match (complete, boot, window_identity, project_id) {
+            (true, Some(boot), Some(window_identity), Some(project_id)) => windows_queue_identity(
+                target,
+                self.window.pid,
+                self.window.started_at_ms,
+                boot,
+                self.creation,
+                self.peer.creation,
+                self.peer.address,
+                &self.location,
+                window_identity,
+                project_id,
+            ),
+            _ => crate::database::dao::opencode_outbox::WindowsQueueIdentity {
+                target: target.clone(),
+                window_pid: self.window.pid,
+                window_started_at_ms: self.window.started_at_ms,
+                window_boot: self.window.boot.clone().unwrap_or_default(),
+                window_creation: self.creation,
+                service_creation: self.peer.creation,
+                service_address: self.peer.address,
+                location: self.location.clone(),
+                // 旧调用链没有完整逐窗证据，保留旧凭据格式，不得提升为新身份。
+                window_identity: None,
+                project_id: None,
+            },
+        })
+    }
+}
+
+/// 冻结核验通过的同一份目标证据。冷缓存读取、绑定与发布只能消费本结构，
+/// 不得重新发现来源；任一失效都保持零共享发布。
+struct VerifiedFrozenTarget {
+    descriptor: ServiceDescriptor,
+    peer: VerifiedPeer,
+    scope: String,
+    location: String,
+    window: super::super::binding_gate::LockedWindow,
+    window_creation: u64,
+}
+
+/// 冻结核验的用途。凭据证据的强度必须按**冻结版本与用途**区分，不能用一种证据
+/// 冒充另一种：
+///
+/// * [`FrozenVerifyPurpose::ReadOnly`]：原 ID 只读核对。可证明的 v1 只用原算法
+///   （无密钥口令摘要）与原本窗/服务证据比对，**不得**补算 v2 指纹；
+/// * [`FrozenVerifyPurpose::Dispatch`]：派发/续派入口。只接受 v2 安装级 HMAC
+///   证据；v1 在这里即使调用方漏检也一律拒绝。
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FrozenVerifyPurpose {
+    ReadOnly,
+    Dispatch,
+}
+
+/// 冻结的动作目标只保存稳定身份，不存口令、瞬态令牌或内存修订。
+#[derive(serde::Serialize, serde::Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+struct WindowsSendBinding {
+    version: u8,
+    target: NativeTarget,
+    window: super::super::binding_gate::LockedWindow,
+    window_creation: u64,
+    service_creation: u64,
+    service_address: std::net::SocketAddr,
+    explicit: bool,
+    location: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    project_id: Option<String>,
+    route_version: i64,
+    /// 凭据口令值的非秘密指纹。旧行缺该字段时保持冻结，不回填。
+    #[serde(default)]
+    credential: Option<String>,
+}
+
+/// 旧 v1 冻结行的口令指纹。**只用于原 ID 只读核对**，不得作为续派或写权证据。
+fn legacy_credential_id(descriptor: &ServiceDescriptor) -> String {
+    use sha2::{Digest, Sha256};
+    let mut h = Sha256::new();
+    h.update(b"tuvis-opencode-windows-credential-v1\x00");
+    h.update(descriptor.endpoint.as_str().as_bytes());
+    h.update(b"\x00");
+    h.update(descriptor.password.as_bytes());
+    h.finalize()[..16]
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
+pub(super) struct WindowsSourceState {
+    source: Arc<Source>,
+    revision: u64,
+    last_view: std::time::Instant,
+    entries: HashMap<WindowsWindowKey, Entry>,
+    windows: HashMap<WindowsWindowKey, ReadEvidence>,
+    /// 同身份上次**已验证**的 `/view` 路由裁决：只在数据库读不到（Busy）时
+    /// 保留展示，不冒充换代、不触发重投。身份不符即不命中（不跨窗/跨代）。
+    last_verified_view_route: Option<(WindowsViewRouteIdentity, WindowsViewRouteStatus)>,
+    pump: Option<Arc<watch::Sender<bool>>>,
+}
+
+/// 已发布并再次核验的同窗口/同服务展示元数据。
+///
+/// 只读展示快照：仅由已发布并再次核验的同窗口、同服务快照产生，不是写授权——
+/// 消费方不得据此放行任何写操作；缺同窗同创建代证据时保持未知。
+#[derive(Clone)]
+pub(crate) struct WindowsBoundDisplayMetadata {
+    pub(crate) title: Option<String>,
+    pub(crate) last_message: Option<String>,
+    pub(crate) last_message_role: Option<String>,
+    pub(crate) last_activity_at: Option<String>,
+    pub(crate) runtime_state: String,
+    /// 该绑定已核验的会话目录（canonical location），不是窗口参数猜测。
+    pub(crate) location: String,
+}
+
+/// 展示元数据缓存的完整窗键：session_id + pid + 进程创建时刻（FILETIME）+ boot。
+///
+/// 与 [`WindowsWindowKey`] 有意区分：后者以 `started_at_ms` 参与索引；这里按任务
+/// 契约使用观察冻结的 `process_creation`。entry 内另存 `identity`（含启动时刻的
+/// 窗口哈希）做二次核验，两个字段任一不符都不会命中。
+#[derive(Clone, Debug, Hash, PartialEq, Eq)]
+pub(super) struct WindowsDisplayKey {
+    session_id: String,
+    pid: u32,
+    process_creation: u64,
+    boot: String,
+}
+
+impl WindowsDisplayKey {
+    fn from_opened(window: &crate::monitor::opencode_observation::WindowsOpened) -> Option<Self> {
+        Some(Self {
+            session_id: window.session_id.clone(),
+            pid: window.pid,
+            process_creation: window.process_creation,
+            boot: window.boot.clone()?,
+        })
+    }
+}
+
+/// 缓存条目的服务代际：换代时预拉失败只作废「同代际」的旧条目，不能误删
+/// 已被新代际 `/view` 覆盖的数据。
+#[derive(Clone, PartialEq, Eq, Debug)]
+struct WindowsDisplayGeneration {
+    runtime: RuntimeKey,
+    service_creation: u64,
+}
+
+/// 缓存条目的来源权威：`/view` 全量发布（含已发布快照复核）高于轻量预拉。
+///
+/// 预拉只读会话对象，没有消息与运行态；它只允许填充空白缓存或替换**旧代际**条目，
+/// 不得降级或覆盖同代际 `FullView` 已发布的权威内容（残余 I-1）。
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum WindowsDisplayAuthority {
+    FullView,
+    Prefetch,
+}
+
+struct WindowsDisplayEntry {
+    /// 窗口身份哈希（pid + 启动时刻 + process_creation + boot），防止同窗键不同代际串用。
+    identity: String,
+    generation: WindowsDisplayGeneration,
+    metadata: WindowsBoundDisplayMetadata,
+    /// 该条目由哪条写路径产生（`FullView` 权威 / 轻量预拉）。
+    authority: WindowsDisplayAuthority,
+    /// 缓存单调写入序号：每次写入严格递增。预拉在异步读开始前捕获起始值，
+    /// 回写时据此判定「读写之间缓存是否已被推进」（迟到的预拉不得覆盖）。
+    write_seq: u64,
+    /// 该条目的最近一次**核验**时刻（预拉或发布写入）；与 `touched` 分开：
+    /// 看板读取只推进 LRU，不推迟下一次服务代际复核。
+    fetched_at: std::time::Instant,
+    touched: std::time::Instant,
+}
+
+/// 预拉异步读开始前捕获的缓存起始状态（哪个条目版本、哪个服务代际）。
+struct WindowsDisplayPrefetchStart {
+    /// 启动时该窗键的写入版本；启动时尚无条目则为 `None`。
+    write_seq: Option<u64>,
+    /// 启动时该窗键条目的服务代际；无条目则为 `None`。
+    generation: Option<WindowsDisplayGeneration>,
+}
+
+/// 看板展示元数据的有界缓存。
+///
+/// 生命周期独立于逐窗订阅：详情页 SSE 断连 30 秒后条目回收不影响这里。容量上限
+/// [`WINDOWS_DISPLAY_CACHE_CAPACITY`]，超出按最久未命中（`touched`）逐出；窗口从
+/// 新鲜观察中消失时由预拉入口剪枝（观察为空时不剪，避免观察器瞬时不可用误清）。
+/// 条目不是 TTL 失效：`fetched_at` 只决定多久重新**核验**一次（发现服务真实换代
+/// 时替换/失效旧值），标题与摘要本身不因时间流逝被清空。
+#[derive(Default)]
+pub(super) struct WindowsDisplayMetadataCache {
+    entries: HashMap<WindowsDisplayKey, WindowsDisplayEntry>,
+    /// 在飞去重：值为本次任务的唯一令牌（Arc 身份）。守卫只删除自己那次登记，
+    /// 防止「窗口短暂消失 → 剪枝清标记 → 重新排队」时旧任务误删新任务标记。
+    in_flight: HashMap<WindowsDisplayKey, Arc<()>>,
+    /// 全局单调写入序号（捕获顺序的严格全序）：每次写入缓存时推进，预拉用它
+    /// 判定异步读期间是否已有更新写入。
+    next_write_seq: u64,
+}
+
+const WINDOWS_DISPLAY_CACHE_CAPACITY: usize = 64;
+/// 同一窗键的服务代际复核间隔：看板拍内到点才重新预拉，未到点零网络开销。
+const WINDOWS_DISPLAY_REFRESH_INTERVAL: Duration = Duration::from_secs(60);
+/// 冷启动首拉的**整次请求**单一绝对截止（Task 6）：只覆盖「无缓存且未在飞」
+/// 的窗口，不随窗口数放大。命中截止立即按已有缓存出卡；预拉写完后由下一次
+/// 看板拍显示。
+pub(crate) const WINDOWS_DISPLAY_COLD_PREFETCH_BUDGET: Duration = Duration::from_millis(300);
+
+impl WindowsDisplayMetadataCache {
+    /// 只保留完整窗键仍在新观察里的条目；`fresh` 为空（观察器可能瞬时不可用）
+    /// 时保持条目不动——它们只可能被同窗键命中，且有容量上限兜底。
+    fn prune(&mut self, fresh: &[WindowsDisplayKey]) {
+        // 只剪枝**已缓存条目**；`in_flight` 登记只能由对应的预拉守卫释放。
+        // 用某次请求的窗口集剪在飞登记会让并发等待者提前返回、同窗重复预拉。
+        let fresh: HashSet<&WindowsDisplayKey> = fresh.iter().collect();
+        self.entries.retain(|key, _| fresh.contains(key));
+    }
+
+    /// 挑选本次要预拉的窗口并登记在飞去重（调用方须已 [`Self::prune`]）。
+    ///
+    /// `cold_only = true` 只挑「完全没有缓存」的窗口（看板冷启动首拉）；否则按
+    /// 复核间隔挑选到期的条目。同窗键在飞时一律跳过——并发看板请求不会重复
+    /// 打原生服务。容量按在飞上限硬约束。
+    fn queue_due_targets(
+        &mut self,
+        windows: &[crate::monitor::opencode_observation::WindowsOpened],
+        cold_only: bool,
+    ) -> Vec<(WindowsDisplayKey, Arc<()>, WindowsDisplayPrefetchTarget)> {
+        let mut queued: Vec<(WindowsDisplayKey, Arc<()>, WindowsDisplayPrefetchTarget)> =
+            Vec::new();
+        for window in windows {
+            let Some(key) = WindowsDisplayKey::from_opened(window) else {
+                continue;
+            };
+            let due = match self.entries.get(&key) {
+                Some(_) if cold_only => false,
+                Some(entry) => entry.fetched_at.elapsed() >= WINDOWS_DISPLAY_REFRESH_INTERVAL,
+                None => true,
+            };
+            if !due || self.in_flight.contains_key(&key) {
+                continue;
+            }
+            if self.in_flight.len() >= WINDOWS_DISPLAY_CACHE_CAPACITY {
+                break;
+            }
+            let Some(target) = WindowsDisplayPrefetchTarget::from_opened(window) else {
+                continue;
+            };
+            let token = Arc::new(());
+            self.in_flight.insert(key.clone(), Arc::clone(&token));
+            queued.push((key, token, target));
+        }
+        queued
+    }
+
+    /// 超出容量时逐出最久未被读取的条目（LRU；容量是硬上限，不因保护集放大）。
+    fn enforce_capacity(&mut self) {
+        while self.entries.len() > WINDOWS_DISPLAY_CACHE_CAPACITY {
+            let Some(oldest) = self
+                .entries
+                .iter()
+                .min_by_key(|(_, entry)| entry.touched)
+                .map(|(key, _)| key.clone())
+            else {
+                break;
+            };
+            self.entries.remove(&oldest);
+        }
+    }
+
+    /// 推进并返回缓存写入序号（单调；用于迟到预拉的条件写判定）。
+    fn advance_write_seq(&mut self) -> u64 {
+        self.next_write_seq += 1;
+        self.next_write_seq
+    }
+}
+
+/// 仅测试：惰性 hub 夹具（不发现、不连 HTTP）。展示缓存单测与看板冷启动用例
+/// （windows_projection_tests.rs）共用同一构造，保证「不碰真实原生服务」。
+#[cfg(test)]
+pub(super) fn display_hub_for_prefetch_tests() -> NativeHub {
+    NativeHub::with_sources(
+        DeviceStore::memory(),
+        DiscoveryInput {
+            state_file: "unused-state".into(),
+            home: "unused-home".into(),
+        },
+        Arc::new(|_| None),
+        None,
+        None,
+    )
+}
+
+#[cfg(test)]
+pub(super) mod display_cache_tests {
+    use super::*;
+
+    fn key(pid: u32, creation: u64, boot: &str) -> WindowsDisplayKey {
+        WindowsDisplayKey {
+            session_id: "same-session".into(),
+            pid,
+            process_creation: creation,
+            boot: boot.into(),
+        }
+    }
+
+    fn entry(title: &str, touched: std::time::Instant) -> WindowsDisplayEntry {
+        WindowsDisplayEntry {
+            identity: "identity".into(),
+            generation: WindowsDisplayGeneration {
+                runtime: RuntimeKey {
+                    service_id: "service".into(),
+                    pid: 1,
+                    started_at_ms: 1,
+                },
+                service_creation: 1,
+            },
+            metadata: WindowsBoundDisplayMetadata {
+                title: Some(title.into()),
+                last_message: None,
+                last_message_role: None,
+                last_activity_at: None,
+                runtime_state: "unknown".into(),
+                location: "project".into(),
+            },
+            authority: WindowsDisplayAuthority::Prefetch,
+            write_seq: 0,
+            fetched_at: touched,
+            touched,
+        }
+    }
+
+    fn generation(service_creation: u64) -> WindowsDisplayGeneration {
+        WindowsDisplayGeneration {
+            runtime: RuntimeKey {
+                service_id: "service".into(),
+                pid: 1,
+                started_at_ms: 1,
+            },
+            service_creation,
+        }
+    }
+
+    fn metadata(title: &str, message: Option<&str>) -> WindowsBoundDisplayMetadata {
+        WindowsBoundDisplayMetadata {
+            title: Some(title.into()),
+            last_message: message.map(str::to_owned),
+            last_message_role: message.map(|_| "assistant".to_owned()),
+            last_activity_at: None,
+            runtime_state: if message.is_some() {
+                "idle".into()
+            } else {
+                "unknown".into()
+            },
+            location: "project".into(),
+        }
+    }
+
+    pub(super) fn display_hub() -> NativeHub {
+        display_hub_for_prefetch_tests()
+    }
+
+    #[test]
+    fn complete_window_identity_isolated_and_pruned_by_fresh_observation() {
+        let mut cache = WindowsDisplayMetadataCache::default();
+        let keys = [
+            key(1, 1, "a"),
+            key(2, 1, "a"),
+            key(1, 2, "a"),
+            key(1, 1, "b"),
+        ];
+        for (index, key) in keys.iter().enumerate() {
+            cache.entries.insert(
+                key.clone(),
+                entry(&index.to_string(), std::time::Instant::now()),
+            );
+        }
+        assert_eq!(cache.entries.len(), 4);
+        for (index, key) in keys.iter().enumerate() {
+            assert_eq!(
+                cache.entries[key].metadata.title.as_deref(),
+                Some(index.to_string().as_str())
+            );
+        }
+        cache.prune(&[]);
+        assert_eq!(cache.entries.len(), 4, "空观察不得误删");
+        cache.prune(&keys[1..]);
+        assert!(!cache.entries.contains_key(&keys[0]));
+        assert_eq!(cache.entries.len(), 3);
+    }
+
+    #[test]
+    fn busy_state_lock_returns_only_matching_verified_metadata() {
+        let hub = NativeHub::with_sources(
+            DeviceStore::memory(),
+            DiscoveryInput {
+                state_file: "unused-state".into(),
+                home: "unused-home".into(),
+            },
+            Arc::new(|_| None),
+            None,
+            None,
+        );
+        let window = crate::monitor::opencode_observation::WindowsOpened {
+            session_id: "same-session".into(),
+            directory: None,
+            identity: "identity".into(),
+            pid: 1,
+            process_creation: 1,
+            boot: Some("a".into()),
+        };
+        hub.inner
+            .windows_display_metadata
+            .lock()
+            .unwrap()
+            .entries
+            .insert(
+                key(1, 1, "a"),
+                entry("verified title", std::time::Instant::now()),
+            );
+        let _state = hub.inner.state.lock().unwrap();
+        let result = hub
+            .windows_bound_display_metadata(&window)
+            .expect("锁忙时保留已核验值");
+        assert_eq!(result.title.as_deref(), Some("verified title"));
+        let other = crate::monitor::opencode_observation::WindowsOpened {
+            identity: "other".into(),
+            ..window
+        };
+        assert!(hub.windows_bound_display_metadata(&other).is_none());
+    }
+
+    #[test]
+    fn capacity_evicts_least_recently_touched_entry() {
+        let mut cache = WindowsDisplayMetadataCache::default();
+        let now = std::time::Instant::now();
+        for index in 0..=WINDOWS_DISPLAY_CACHE_CAPACITY {
+            let touched =
+                now - Duration::from_secs((WINDOWS_DISPLAY_CACHE_CAPACITY - index) as u64);
+            cache
+                .entries
+                .insert(key(index as u32, 1, "a"), entry("title", touched));
+        }
+        cache.entries.get_mut(&key(0, 1, "a")).unwrap().touched = now + Duration::from_secs(1);
+        cache.enforce_capacity();
+        assert_eq!(cache.entries.len(), WINDOWS_DISPLAY_CACHE_CAPACITY);
+        assert!(cache.entries.contains_key(&key(0, 1, "a")));
+        assert!(!cache.entries.contains_key(&key(1, 1, "a")));
+    }
+
+    #[test]
+    fn late_prefetch_discarded_after_newer_full_view_publish() {
+        let hub = display_hub();
+        let window_key = key(1, 1, "a");
+        // 预拉启动：缓存为空（起始版本 None）。
+        let start = hub.inner.windows_display_prefetch_start(&window_key);
+        assert_eq!(start.write_seq, None);
+        // 异步读期间 `/view` 全量发布新代际 + 完整摘要。
+        hub.inner.remember_windows_display_metadata(
+            window_key.clone(),
+            "identity".into(),
+            generation(2),
+            metadata("view title", Some("view summary")),
+        );
+        // 预拉迟到返回（旧代际、无消息）：必须整体丢弃。
+        hub.inner.remember_prefetched_windows_display_metadata(
+            window_key.clone(),
+            "identity".into(),
+            generation(1),
+            metadata("stale prefetch", None),
+            &start,
+        );
+        let cache = hub.inner.windows_display_metadata.lock().unwrap();
+        let entry = &cache.entries[&window_key];
+        assert_eq!(entry.authority, WindowsDisplayAuthority::FullView);
+        assert_eq!(entry.generation, generation(2));
+        assert_eq!(entry.metadata.title.as_deref(), Some("view title"));
+        assert_eq!(entry.metadata.last_message.as_deref(), Some("view summary"));
+        assert_eq!(entry.metadata.runtime_state, "idle");
+    }
+
+    #[test]
+    fn late_prefetch_discarded_after_concurrent_write_advances_entry() {
+        let hub = display_hub();
+        let window_key = key(1, 1, "a");
+        hub.inner.remember_prefetched_windows_display_metadata(
+            window_key.clone(),
+            "identity".into(),
+            generation(1),
+            metadata("old generation", None),
+            &hub.inner.windows_display_prefetch_start(&window_key),
+        );
+        // A 预拉启动时捕获到 old generation 的写入版本。
+        let start = hub.inner.windows_display_prefetch_start(&window_key);
+        assert!(start.write_seq.is_some());
+        // 读期间新代际预拉写入同窗键（推进写入版本）。
+        hub.inner.remember_prefetched_windows_display_metadata(
+            window_key.clone(),
+            "identity".into(),
+            generation(2),
+            metadata("new generation", None),
+            &start,
+        );
+        // A 的旧代际结果迟到：版本已变，禁止覆盖。
+        hub.inner.remember_prefetched_windows_display_metadata(
+            window_key.clone(),
+            "identity".into(),
+            generation(1),
+            metadata("late old generation", None),
+            &start,
+        );
+        let cache = hub.inner.windows_display_metadata.lock().unwrap();
+        let entry = &cache.entries[&window_key];
+        assert_eq!(entry.generation, generation(2));
+        assert_eq!(entry.metadata.title.as_deref(), Some("new generation"));
+    }
+
+    #[test]
+    fn same_generation_prefetch_never_downgrades_full_view_content() {
+        let hub = display_hub();
+        let window_key = key(1, 1, "a");
+        hub.inner.remember_windows_display_metadata(
+            window_key.clone(),
+            "identity".into(),
+            generation(1),
+            metadata("view title", Some("view summary")),
+        );
+        let start = hub.inner.windows_display_prefetch_start(&window_key);
+        hub.inner.remember_prefetched_windows_display_metadata(
+            window_key.clone(),
+            "identity".into(),
+            generation(1),
+            metadata("prefetch title", None),
+            &start,
+        );
+        let cache = hub.inner.windows_display_metadata.lock().unwrap();
+        let entry = &cache.entries[&window_key];
+        assert_eq!(entry.authority, WindowsDisplayAuthority::FullView);
+        assert_eq!(entry.metadata.title.as_deref(), Some("view title"));
+        assert_eq!(entry.metadata.last_message.as_deref(), Some("view summary"));
+        assert_eq!(entry.metadata.runtime_state, "idle");
+    }
+
+    #[test]
+    fn prefetch_fills_blank_cache_and_replaces_real_generation_advance() {
+        let hub = display_hub();
+        let window_key = key(1, 1, "a");
+        // 空白缓存：预拉负责填充。
+        hub.inner.remember_prefetched_windows_display_metadata(
+            window_key.clone(),
+            "identity".into(),
+            generation(1),
+            metadata("prefetch title", None),
+            &hub.inner.windows_display_prefetch_start(&window_key),
+        );
+        {
+            let cache = hub.inner.windows_display_metadata.lock().unwrap();
+            let entry = &cache.entries[&window_key];
+            assert_eq!(entry.authority, WindowsDisplayAuthority::Prefetch);
+            assert_eq!(entry.generation, generation(1));
+            assert_eq!(entry.metadata.title.as_deref(), Some("prefetch title"));
+            assert!(entry.write_seq > 0);
+        }
+        // 无并发写入时预拉发现服务真实换代：旧代际条目整体替换。
+        let start = hub.inner.windows_display_prefetch_start(&window_key);
+        hub.inner.remember_prefetched_windows_display_metadata(
+            window_key.clone(),
+            "identity".into(),
+            generation(2),
+            metadata("new service", None),
+            &start,
+        );
+        let cache = hub.inner.windows_display_metadata.lock().unwrap();
+        let entry = &cache.entries[&window_key];
+        assert_eq!(entry.generation, generation(2));
+        assert_eq!(entry.metadata.title.as_deref(), Some("new service"));
+    }
+}
+
+/// 预拉目标：从 [`crate::monitor::opencode_observation::WindowsOpened`] 拷贝的最小
+/// 身份（观察结构不实现 Clone，且预拉任务只应持有身份事实，不持有观察来源）。
+#[derive(Clone)]
+struct WindowsDisplayPrefetchTarget {
+    session_id: String,
+    directory: Option<String>,
+    identity: String,
+    pid: u32,
+    process_creation: u64,
+    boot: String,
+}
+
+impl WindowsDisplayPrefetchTarget {
+    fn from_opened(window: &crate::monitor::opencode_observation::WindowsOpened) -> Option<Self> {
+        Some(Self {
+            session_id: window.session_id.clone(),
+            directory: window.directory.clone(),
+            identity: window.identity.clone(),
+            pid: window.pid,
+            process_creation: window.process_creation,
+            boot: window.boot.clone()?,
+        })
+    }
+
+    fn key(&self) -> WindowsDisplayKey {
+        WindowsDisplayKey {
+            session_id: self.session_id.clone(),
+            pid: self.pid,
+            process_creation: self.process_creation,
+            boot: self.boot.clone(),
+        }
+    }
+}
+
+/// 预拉任务的在飞去重守卫：任务正常结束、panic 或运行时取消都会释放登记，
+/// 失败后下一次看板拍可以重试。只释放**本次**令牌，旧任务不得误删新任务登记。
+struct WindowsDisplayPrefetchGuard {
+    inner: Arc<HubInner>,
+    key: WindowsDisplayKey,
+    token: Arc<()>,
+}
+
+impl Drop for WindowsDisplayPrefetchGuard {
+    fn drop(&mut self) {
+        let mut cache = self
+            .inner
+            .windows_display_metadata
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if cache
+            .in_flight
+            .get(&self.key)
+            .is_some_and(|token| Arc::ptr_eq(token, &self.token))
+        {
+            cache.in_flight.remove(&self.key);
+        }
+    }
+}
+
+/// 预拉的**内存假服务**（仅测试）：按 hub 身份登记一份确定性响应（延迟 + 标题 +
+/// 运行态），或登记为「读取失败」。窗口观察仍由真实观察注册表提供；只有原生
+/// 展示读取被替换，不依赖真实回环服务，可确定性覆盖「快响应 / 慢响应 / 失败」。
+#[cfg(all(test, windows))]
+struct WindowsDisplayPrefetchTestResponse {
+    hub_id: u64,
+    delay: Duration,
+    title: Option<String>,
+    runtime_state: String,
+    /// 命中次数：验证同窗并发请求经在飞去重只打一次原生读取。
+    hits: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+/// 仅测试：进程级响应槽位，**按 hub_id 分槽**：只有登记它的 hub 命中，同进程内
+/// 其它用例（含 api.rs 的看板集成用例）的 hub 预拉仍走真实原生读取路径，互不污染。
+#[cfg(all(test, windows))]
+static WINDOWS_DISPLAY_PREFETCH_TEST_RESPONSES: std::sync::Mutex<
+    Option<HashMap<u64, WindowsDisplayPrefetchTestResponse>>,
+> = std::sync::Mutex::new(None);
+
+/// 仅测试：串行化「内存假服务」槽位的登记/清理写（多测试文件共用进程级槽位）。
+#[cfg(all(test, windows))]
+fn windows_display_prefetch_test_lock() -> std::sync::MutexGuard<'static, ()> {
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// 仅测试：跨文件取同一把「内存假服务」串行锁（看板集成用例在 api.rs）。
+#[cfg(all(test, windows))]
+pub(crate) fn windows_projection_test_serial_for_tests() -> std::sync::MutexGuard<'static, ()> {
+    windows_display_prefetch_test_lock()
+}
+
+#[cfg(all(test, windows))]
+fn windows_display_prefetch_test_response(
+    hub_id: u64,
+) -> Option<WindowsDisplayPrefetchTestResponse> {
+    let guard = WINDOWS_DISPLAY_PREFETCH_TEST_RESPONSES
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let response = guard.as_ref()?.get(&hub_id)?;
+    Some(WindowsDisplayPrefetchTestResponse {
+        hub_id: response.hub_id,
+        delay: response.delay,
+        title: response.title.clone(),
+        runtime_state: response.runtime_state.clone(),
+        hits: Arc::clone(&response.hits),
+    })
+}
+
+#[cfg(all(test, windows))]
+impl NativeHub {
+    /// 仅测试：为本 hub 登记内存假服务（`delay` 表达快/慢；`title = None` 表示
+    /// 本次读取失败）。**必须**在用例结束时调用
+    /// [`Self::clear_windows_display_prefetch_test_response_for_tests`]。
+    pub(crate) fn set_windows_display_prefetch_test_response_for_tests(
+        &self,
+        delay: Duration,
+        title: Option<String>,
+        runtime_state: &str,
+    ) {
+        let mut guard = WINDOWS_DISPLAY_PREFETCH_TEST_RESPONSES
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.get_or_insert_with(HashMap::new).insert(
+            self.inner.hub_id,
+            WindowsDisplayPrefetchTestResponse {
+                hub_id: self.inner.hub_id,
+                delay,
+                title,
+                runtime_state: runtime_state.to_owned(),
+                hits: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            },
+        );
+    }
+
+    /// 仅测试：本 hub 假服务被预拉命中的次数（在飞去重断言用）。
+    pub(crate) fn windows_display_prefetch_test_hits_for_tests(&self) -> usize {
+        WINDOWS_DISPLAY_PREFETCH_TEST_RESPONSES
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .as_ref()
+            .and_then(|responses| responses.get(&self.inner.hub_id))
+            .map(|response| response.hits.load(std::sync::atomic::Ordering::SeqCst))
+            .unwrap_or(0)
+    }
+
+    /// 仅测试：清除本 hub 的假服务登记（其它 hub 的登记不受影响）。
+    pub(crate) fn clear_windows_display_prefetch_test_response_for_tests(&self) {
+        let mut guard = WINDOWS_DISPLAY_PREFETCH_TEST_RESPONSES
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(responses) = guard.as_mut() {
+            responses.remove(&self.inner.hub_id);
+        }
+    }
+}
+
+/// 从一次已通过窗口/服务核验的快照提取展示字段（`/view` 发布与看板读取同源）。
+fn display_metadata_from_snapshot(
+    snapshot: &Snapshot,
+    location: &str,
+) -> WindowsBoundDisplayMetadata {
+    let message = snapshot.messages.iter().rev().find(|message| {
+        matches!(message.kind.as_str(), "user" | "assistant") && !message.content.trim().is_empty()
+    });
+    let updated = snapshot
+        .native_updated_at_ms
+        .or_else(|| snapshot.messages.iter().filter_map(|m| m.ts).max());
+    WindowsBoundDisplayMetadata {
+        title: snapshot.native_title.clone(),
+        last_message: message.map(|m| m.content.clone()),
+        last_message_role: message.map(|m| m.role.clone()),
+        last_activity_at: updated
+            .and_then(chrono::DateTime::from_timestamp_millis)
+            .map(|value| value.to_rfc3339()),
+        runtime_state: snapshot.runtime_state.clone(),
+        location: location.to_owned(),
+    }
+}
+
+pub(crate) struct WindowsReadSubscription {
+    runtime: RuntimeKey,
+    key: WindowsWindowKey,
+    revision: u64,
+    epoch: u64,
+    source: Arc<Source>,
+    binding: String,
+    evidence: ReadEvidence,
+}
+
+/// 非 Send 动作逐窗只读回读的完整证据：来源、快照、槽修订与原窗/服务代际锚。
+/// 热路径复用已发布槽的来源与修订（结算须 Arc::ptr_eq 命中同一 client）；冷路径
+/// 只在确认无槽时用临时来源，并把「无槽」也作为结算证据（有槽即拒绝）。
+#[cfg(windows)]
+pub(in crate::services::opencode_native) struct WindowsScopedReadback {
+    pub(in crate::services::opencode_native) snapshot: DispatchSnapshot,
+    pub(in crate::services::opencode_native) source: Arc<Source>,
+    pub(in crate::services::opencode_native) slot_revision: Option<u64>,
+    pub(in crate::services::opencode_native) window: super::super::binding_gate::LockedWindow,
+    pub(in crate::services::opencode_native) window_creation: u64,
+    pub(in crate::services::opencode_native) peer: VerifiedPeer,
+    pub(in crate::services::opencode_native) window_identity: String,
+}
+
+/// 写前终验产物。它不代表已认领动作，并且不能克隆或交给队列保存。
+pub(in crate::services::opencode_native) struct WindowsDispatchReady {
+    binding: WindowsReadSubscription,
+    bridge: Arc<super::super::bridge::BridgeRuntime>,
+    confirmation: super::super::bridge::WindowsBridgeConfirmation,
+    sealed: super::super::client::SealedWindowsWrite,
+    /// 准备时的本代 HTTP 监听 token；缺失或换代即拒绝继续认领/发送。
+    listener_token: u64,
+}
+
+impl WindowsDispatchReady {
+    pub(in crate::services::opencode_native) fn window(
+        &self,
+    ) -> &super::super::binding_gate::LockedWindow {
+        &self.binding.evidence.window
+    }
+
+    pub(in crate::services::opencode_native) fn target(&self) -> &NativeTarget {
+        self.sealed.target()
+    }
+
+    pub(in crate::services::opencode_native) async fn send(
+        self,
+        hub: &NativeHub,
+        before_send: impl FnOnce() -> Result<(), NativeError>,
+    ) -> Result<super::super::client::NativeWriteReply, NativeError> {
+        if !hub.windows_dispatch_current(&self) {
+            return Err(source_changed());
+        }
+        let target = self.target().clone();
+        let Self {
+            sealed,
+            binding,
+            bridge,
+            confirmation,
+            ..
+        } = self;
+        let result = binding
+            .source
+            .client
+            .send_sealed_action_checked(sealed, || {
+                if hub.windows_dispatch_unique(&binding)
+                    && hub.windows_subscription_current(&binding)
+                    && bridge.confirmation_matches(
+                        &confirmation,
+                        &target.session_id,
+                        &target.directory,
+                    )
+                {
+                    before_send()?;
+                    // **写前最后一次复核放宽 revision**：`before_send` 内的账本
+                    // 读取/计时与正常投影刷新都可能推进共享 revision，但那不代表
+                    // 换代。这里只要求同一来源指针/绑定令牌/订阅代际与桥确认仍
+                    // 成立；目标身份（会话/目录/服务/窗口）不因此放宽。
+                    if hub.windows_dispatch_unique(&binding)
+                        && hub.windows_subscription_source_current(&binding)
+                        && bridge.confirmation_matches(
+                            &confirmation,
+                            &target.session_id,
+                            &target.directory,
+                        )
+                    {
+                        Ok(())
+                    } else {
+                        Err(source_changed())
+                    }
+                } else {
+                    Err(source_changed())
+                }
+            })
+            .await?;
+        // **发送成功后不再按 revision 复核**：本次 prompt 的正常投影刷新会让
+        // 精确 revision 前进，但写已经发生——这里只要求窗口仍唯一、同一来源
+        // 指针/绑定令牌/订阅代际仍成立，且桥实例与桥确认仍有效；不把已写出的
+        // 动作误报为换代失败/丢回执。
+        //
+        // 写后三态：`Busy`（共享锁忙）不是换代证据——保留上次已验证状态，不回退、
+        // 不重投；只有 `Invalid`（明确换代/撤权/换绑定）才按受控拒绝收尾。
+        let post_write_state = hub.windows_subscription_source_state(&binding);
+        if !hub.windows_dispatch_unique(&binding)
+            || post_write_state == WindowsSubscriptionState::Invalid
+            || !hub
+                .bridge_runtime()
+                .is_some_and(|current| Arc::ptr_eq(&current, &bridge))
+            || !bridge.confirmation_matches(&confirmation, &target.session_id, &target.directory)
+        {
+            return Err(source_changed());
+        }
+        Ok(result)
+    }
+}
+
+impl Drop for WindowsSourceState {
+    fn drop(&mut self) {
+        self.source.client.invalidate();
+        if let Some(cancel) = &self.pump {
+            cancel.send_replace(true);
+        }
+    }
+}
+
+fn source_changed() -> NativeError {
+    NativeError::new(
+        codes::OC_GENERATION_MISMATCH,
+        "native source changed during projection",
+    )
+}
+
+/// 逐窗路由缺行/不匹配/非 active：本端对该窗没有写权（零改写，不自动建行）。
+fn window_route_not_owned() -> NativeError {
+    NativeError::new(
+        codes::OC_ROUTE_NOT_OWNED,
+        "this device does not own the verified window route",
+    )
+}
+
+/// 共享投影锁忙（或上游来源复核取不到连接）不是换代、也不是「没有答案」：
+/// 必须精确 503 OC_READ_BUSY，绝不伪装成 404/409。
+fn read_busy() -> NativeError {
+    NativeError::new(codes::OC_READ_BUSY, "native read publication is busy")
+}
+
+/// 读能力不依赖窗口身份或写准入（契约声明即可）。
+fn windows_read_operation(operation: NativeOperationId) -> bool {
+    matches!(
+        operation,
+        NativeOperationId::ReadMessages
+            | NativeOperationId::ReadAgents
+            | NativeOperationId::ReadInbox
+            | NativeOperationId::ReadPending
+    )
+}
+
+/// 逐窗能力叠加（**唯一作用点**）：`contract` 是共享 `Source` 里与窗口无关的
+/// 契约事实；`evidence` 是本次**当前选中窗口**的即时准入证据（逐操作登记与契约
+/// 由取证侧汇总）。写能力只在**本操作**被本次证据明确放行时保留；某个操作
+/// （包括 Send）缺失不放宽也不连带关闭其它操作。公共归属（桥确认/连接归属/
+/// 本代 ready）未证时由发布侧的 `binding_required` 另行整表收紧，那与逐操作
+/// 准入是两条独立判据。
+///
+/// 该函数只把结论叠加到本次要发布的快照上，**不回写** `Source`：同服务多窗时
+/// 窗口 B 的能力不得继承窗口 A 的处理顺序，服务级结果也不能当窗口级授权。
+fn windows_window_capabilities(
+    contract: &Capabilities,
+    evidence: Option<&WindowsAdmissionEvidence>,
+) -> Capabilities {
+    let mut effective = contract.clone();
+    for (&operation, capability) in &mut effective {
+        if windows_read_operation(operation) || !capability.allowed {
+            continue;
+        }
+        let admitted = evidence.is_some_and(|evidence| {
+            evidence
+                .operations
+                .iter()
+                .any(|item| item.operation == operation.as_str() && item.allowed)
+        });
+        if !admitted {
+            capability.allowed = false;
+            capability.reason_code = Some(codes::OC_INSTANCE_OWNERSHIP_UNVERIFIED.into());
+        }
+    }
+    effective
+}
+
+/// 无等待取投影状态锁：poisoned 保留既有 `state_lock()` 的「取出内部值继续」
+/// 语义，只有 `WouldBlock` 才是真正的忙 → 503。用于持有窗口许可或上游投影锁
+/// 时不能排队的只读路径（表单结果、SSE 握手订阅）。
+impl HubInner {
+    fn try_state_lock(&self) -> Result<std::sync::MutexGuard<'_, State>, NativeError> {
+        match self.state.try_lock() {
+            Ok(guard) => Ok(guard),
+            Err(std::sync::TryLockError::Poisoned(poisoned)) => Ok(poisoned.into_inner()),
+            Err(std::sync::TryLockError::WouldBlock) => Err(read_busy()),
+        }
+    }
+
+    /// 读取同窗键上次已验证的展示元数据。只按完整窗键 + 窗口身份哈希命中；
+    /// 目录证据不一致时不返回（不猜同 SID 的另一目录）。
+    fn windows_cached_display_metadata(
+        &self,
+        window: &crate::monitor::opencode_observation::WindowsOpened,
+    ) -> Option<WindowsBoundDisplayMetadata> {
+        let key = WindowsDisplayKey::from_opened(window)?;
+        let mut cache = self
+            .windows_display_metadata
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let entry = cache.entries.get_mut(&key)?;
+        if entry.identity != window.identity
+            || window
+                .directory
+                .as_deref()
+                .is_some_and(|dir| dir != entry.metadata.location.as_str())
+        {
+            return None;
+        }
+        entry.touched = std::time::Instant::now();
+        Some(entry.metadata.clone())
+    }
+
+    /// 写入一次**已核验**的展示元数据（`/view` 全量发布成功时调用）。
+    ///
+    /// 发布快照带完整消息与运行态，直接覆盖同窗键旧值，并标记来源权威
+    /// [`WindowsDisplayAuthority::FullView`]、推进单调写入序号——在飞预拉的迟到
+    /// 结果不得再覆盖它（残余 I-1）。
+    fn remember_windows_display_metadata(
+        &self,
+        key: WindowsDisplayKey,
+        identity: String,
+        generation: WindowsDisplayGeneration,
+        metadata: WindowsBoundDisplayMetadata,
+    ) {
+        let now = std::time::Instant::now();
+        let mut cache = self
+            .windows_display_metadata
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let write_seq = cache.advance_write_seq();
+        cache.entries.insert(
+            key,
+            WindowsDisplayEntry {
+                identity,
+                generation,
+                metadata,
+                authority: WindowsDisplayAuthority::FullView,
+                write_seq,
+                fetched_at: now,
+                touched: now,
+            },
+        );
+        cache.enforce_capacity();
+    }
+
+    /// 预拉在异步读开始前捕获的缓存起始状态。
+    ///
+    /// `write_seq` 为条目在启动时的写入版本（不存在为 `None`）；`generation` 为其
+    /// 服务代际。回写时只要条目版本与起始值不一致（含「启动时无条目、读期间被
+    /// `/view` 写入」与「读期间被新代际推进」），迟到的预拉结果整体丢弃。
+    fn windows_display_prefetch_start(
+        &self,
+        key: &WindowsDisplayKey,
+    ) -> WindowsDisplayPrefetchStart {
+        let cache = self
+            .windows_display_metadata
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        match cache.entries.get(key) {
+            Some(entry) => WindowsDisplayPrefetchStart {
+                write_seq: Some(entry.write_seq),
+                generation: Some(entry.generation.clone()),
+            },
+            None => WindowsDisplayPrefetchStart {
+                write_seq: None,
+                generation: None,
+            },
+        }
+    }
+
+    /// 写入一次轻量预拉结果（条件写，残余 I-1）。
+    ///
+    /// 只在「读写之间该窗键缓存没有被推进」时生效：
+    /// - 起始状态无条目且现在仍无条目 → 填充空白缓存；
+    /// - 同条目版本、同身份、同代际且既有条目也是预拉 → 合并后写入；
+    /// - 同条目版本、同身份但代际不同 → 本次预拉发现服务真实换代，整体替换
+    ///   （旧代际摘要/运行态不再可信，即使旧条目是 `FullView`）；
+    /// - 期间已被 `/view` 全量发布（`FullView`）或任何新写入推进 → 丢弃迟到结果；
+    /// - 同代际既有条目为 `FullView` → 绝不降级或覆盖其更新内容。
+    fn remember_prefetched_windows_display_metadata(
+        &self,
+        key: WindowsDisplayKey,
+        identity: String,
+        generation: WindowsDisplayGeneration,
+        metadata: WindowsBoundDisplayMetadata,
+        start: &WindowsDisplayPrefetchStart,
+    ) {
+        let now = std::time::Instant::now();
+        let mut cache = self
+            .windows_display_metadata
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        // 读写之间缓存是否保持起始状态：版本一致才算未被推进；「启动时无条目、
+        // 现在出现」「启动时有条目、现在消失」都属于被其他写路径/剪枝推进。
+        let unchanged = match (start.write_seq, cache.entries.get(&key)) {
+            (None, None) => true,
+            (Some(seq), Some(entry)) => {
+                entry.write_seq == seq && start.generation.as_ref() == Some(&entry.generation)
+            }
+            _ => false,
+        };
+        if !unchanged {
+            return;
+        }
+        let metadata = match cache.entries.get_mut(&key) {
+            None => metadata,
+            Some(previous) if previous.identity != identity => {
+                // 同窗键不同窗口实例（启动时刻/身份哈希变化）：旧条目不属本窗，整体替换。
+                metadata
+            }
+            Some(previous) if previous.generation == generation => {
+                if previous.authority == WindowsDisplayAuthority::FullView {
+                    // 同代际全量发布是权威内容：预拉不得降级或覆盖。刷新核验时刻，
+                    // 避免看板每 60 秒对同一全量权威条目反复排队预拉（无谓原生读）。
+                    previous.fetched_at = now;
+                    return;
+                }
+                let mut merged = metadata;
+                if merged.last_message.is_none() {
+                    merged.last_message = previous.metadata.last_message.clone();
+                    merged.last_message_role = previous.metadata.last_message_role.clone();
+                }
+                if merged.last_activity_at.is_none() {
+                    merged.last_activity_at = previous.metadata.last_activity_at.clone();
+                }
+                if merged.runtime_state == "unknown" && previous.metadata.runtime_state != "unknown"
+                {
+                    merged.runtime_state = previous.metadata.runtime_state.clone();
+                }
+                merged
+            }
+            // 无并发写入且代际不同 = 本次预拉发现服务真实换代：即使旧条目是
+            // `FullView`，其摘要/运行态已不可信，按 Phase 2 纪律整体替换。
+            Some(_) => metadata,
+        };
+        let write_seq = cache.advance_write_seq();
+        cache.entries.insert(
+            key,
+            WindowsDisplayEntry {
+                identity,
+                generation,
+                metadata,
+                authority: WindowsDisplayAuthority::Prefetch,
+                write_seq,
+                fetched_at: now,
+                touched: now,
+            },
+        );
+        cache.enforce_capacity();
+    }
+
+    /// 服务真实换代后的失效：只删**与当前代际不同**的旧条目。同代际的失败
+    /// （网络/超时/锁忙）保留上次已验证值，符合「锁忙不回退为无标题」的纪律。
+    ///
+    /// 与成功路径 [`Self::remember_prefetched_windows_display_metadata`] 用**同一**
+    /// 起始 CAS 判据：只有「缓存自本次异步读开始以来未被任何写入推进」且条目代际
+    /// 确实 != current 时才删。旧代预拉失败不得清掉读期间由新代 `/view` 写入的
+    /// 标题/摘要——那属于迟到失败，新代值才是权威。
+    fn invalidate_stale_windows_display_metadata(
+        &self,
+        key: &WindowsDisplayKey,
+        current: &WindowsDisplayGeneration,
+        start: &WindowsDisplayPrefetchStart,
+    ) {
+        let mut cache = self
+            .windows_display_metadata
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        // 读写之间缓存是否保持起始状态：版本一致才算未被推进；「启动时无条目、
+        // 现在出现」「启动时有条目、现在消失/换代」都属于被其他写路径推进。
+        let unchanged = match (start.write_seq, cache.entries.get(key)) {
+            (None, None) => true,
+            (Some(seq), Some(entry)) => {
+                entry.write_seq == seq && start.generation.as_ref() == Some(&entry.generation)
+            }
+            _ => false,
+        };
+        if !unchanged {
+            return;
+        }
+        if cache
+            .entries
+            .get(key)
+            .is_some_and(|entry| entry.generation != *current)
+        {
+            cache.entries.remove(key);
+        }
+    }
+
+    /// 轻量预拉一次展示元数据：只读 `/api/info` 与 `/api/session/{id}`，不读消息、
+    /// 表单、权限或 inbox，不发布投影、不建订阅。失败不写入任何占位值。
+    async fn read_windows_display_metadata(
+        &self,
+        target: &WindowsDisplayPrefetchTarget,
+    ) -> Result<(WindowsDisplayGeneration, WindowsBoundDisplayMetadata), WindowsDisplayReadError>
+    {
+        self.ensure_live()
+            .map_err(WindowsDisplayReadError::unresolved)?;
+        let (window, creation) = self
+            .observation
+            .windows_opened_window(&target.session_id, target.pid, Some(&target.identity))
+            .ok_or_else(windows_target_unverified)
+            .map_err(WindowsDisplayReadError::unresolved)?;
+        if creation != target.process_creation
+            || target.boot.as_str() != window.boot.as_deref().unwrap_or_default()
+            || crate::monitor::opencode_observation::windows_window_key(&window, creation)
+                != target.identity
+        {
+            return Err(WindowsDisplayReadError::unresolved(
+                windows_target_unverified(),
+            ));
+        }
+        let (descriptor, peer, info) = self
+            .discover_windows_window(&target.session_id, &window)
+            .await
+            .map_err(WindowsDisplayReadError::unresolved)?;
+        let generation = WindowsDisplayGeneration {
+            runtime: descriptor.runtime.clone(),
+            service_creation: peer.creation,
+        };
+        // 发现成功之后的所有失败都带上当前代际：只有与当前代际不同的旧缓存才
+        // 允许被失效，避免误删并发 `/view` 刚写入的新代际数据。
+        let outcome = async {
+            let client = NativeClient::new_windows_at(descriptor.clone(), peer)?;
+            let path = format!("/api/session/{}", segment(&target.session_id)?);
+            let native = client.read_json(&path, &[]).await?;
+            let directory = windows_native_directory(&native)
+                .ok_or_else(session_binding_mismatch_for_children)?
+                .to_owned();
+            // 与 `/view` 同一绑定纪律：目录由原生记录给出，`bind_session` 做
+            // canonical 比对；失败不写缓存（绝不拿观察参数或默认库字段凑标题）。
+            // 观察里给出窗口目录时，必须与原生记录 canonical 一致（与 `/view`
+            // 的 `bind_session` 核对同一纪律）；目录缺失才退回原生记录。
+            let card_directory = target
+                .directory
+                .as_deref()
+                .filter(|dir| !dir.trim().is_empty())
+                .unwrap_or(&directory);
+            let card = super::super::actions::session_card(&target.session_id, card_directory);
+            bind_session(&card, &descriptor, &info, &native)?;
+            if !self.windows_window_observed(&target.session_id, &window, creation, peer)
+                || !self.windows_descriptor_current(&descriptor, window.pid, Some(peer))
+            {
+                return Err(windows_target_unverified());
+            }
+            let root = native
+                .get("data")
+                .filter(|value| value.is_object())
+                .unwrap_or(&native);
+            let title = root
+                .get("title")
+                .and_then(Value::as_str)
+                .filter(|title| !title.trim().is_empty())
+                .map(str::to_owned);
+            let updated_at_ms = root.pointer("/time/updated").and_then(Value::as_i64);
+            Ok::<_, NativeError>(WindowsBoundDisplayMetadata {
+                title,
+                // 轻量预拉没有消息，就没有可信的摘要/回合状态：保持未知，
+                // 不用活动时间或扫描默认字段补造。
+                last_message: None,
+                last_message_role: None,
+                last_activity_at: updated_at_ms
+                    .and_then(chrono::DateTime::from_timestamp_millis)
+                    .map(|value| value.to_rfc3339()),
+                runtime_state: "unknown".to_owned(),
+                // 与 `/view` 的 evidence.location 同源：有窗口目录用窗口目录，
+                // 缺失才用原生记录（缓存命中时还要与观察目录逐字比对）。
+                location: card_directory.to_owned(),
+            })
+        }
+        .await;
+        match outcome {
+            Ok(metadata) => Ok((generation, metadata)),
+            Err(error) => Err(WindowsDisplayReadError {
+                generation: Some(generation),
+                error,
+            }),
+        }
+    }
+
+    /// 预拉任务主体：成功即写入缓存；失败只在证据表明服务真实换代时清旧值，
+    /// 网络/超时类失败保留上次已验证元数据，并允许下一次看板拍重试。
+    async fn windows_prefetch_display_metadata(&self, target: &WindowsDisplayPrefetchTarget) {
+        // 读写竞态纪律（残余 I-1）：异步读开始前先捕获起始代际与缓存写入版本；
+        // 期间任何 `/view` 全量发布或新代际写入都会推进会话条目版本，迟到结果
+        // 据此条件丢弃，禁止无条件覆盖。
+        let start = self.windows_display_prefetch_start(&target.key());
+        // 仅测试：内存假服务（确定性快/慢/失败），不经真实原生读取。
+        #[cfg(all(test, windows))]
+        if let Some(response) = windows_display_prefetch_test_response(self.hub_id) {
+            response
+                .hits
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let Some(title) = response.title else {
+                return; // 模拟读取失败：不写任何占位值（与真实失败同语义）
+            };
+            if !response.delay.is_zero() {
+                tokio::time::sleep(response.delay).await;
+            }
+            let metadata = WindowsBoundDisplayMetadata {
+                title: Some(title),
+                last_message: None,
+                last_message_role: None,
+                last_activity_at: None,
+                runtime_state: response.runtime_state,
+                location: target.directory.clone().unwrap_or_default(),
+            };
+            self.remember_prefetched_windows_display_metadata(
+                target.key(),
+                target.identity.clone(),
+                WindowsDisplayGeneration {
+                    runtime: RuntimeKey {
+                        service_id: "display-prefetch-test-service".into(),
+                        pid: target.pid,
+                        started_at_ms: 1,
+                    },
+                    service_creation: target.process_creation,
+                },
+                metadata,
+                &start,
+            );
+            return;
+        }
+        match self.read_windows_display_metadata(target).await {
+            Ok((generation, metadata)) => {
+                self.remember_prefetched_windows_display_metadata(
+                    target.key(),
+                    target.identity.clone(),
+                    generation,
+                    metadata,
+                    &start,
+                );
+            }
+            Err(failure) => {
+                if let Some(current) = failure.generation.as_ref() {
+                    if windows_display_generation_lost(&failure.error.code) {
+                        // 传入同一个 `&start`：失败清理与成功写入共用起始 CAS，
+                        // 迟到的旧代失败不得清掉读期间新代 `/view` 写入的标题/摘要。
+                        // 同代失败（generation == current）本就不满足 != current，
+                        // 保留上次已验证值的行为不变。
+                        self.invalidate_stale_windows_display_metadata(
+                            &target.key(),
+                            current,
+                            &start,
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// 预拉失败的代际线索：发现之前失败 = 不知道当前代际；发现之后失败 = 带上
+/// 已解析的服务代际，供调用方判断旧缓存是否真的换代。
+struct WindowsDisplayReadError {
+    generation: Option<WindowsDisplayGeneration>,
+    error: NativeError,
+}
+
+impl WindowsDisplayReadError {
+    fn unresolved(error: NativeError) -> Self {
+        Self {
+            generation: None,
+            error,
+        }
+    }
+}
+
+/// 这些错误说明「同窗键对应的服务/会话身份已不是缓存所属代际」；只有此类错误
+/// 才进入代际比较（网络/超时/锁忙不得让标题退回未知）。
+fn windows_display_generation_lost(code: &str) -> bool {
+    code == codes::OC_GENERATION_MISMATCH
+        || code == codes::OC_UNAUTHORIZED
+        || code == codes::OC_SESSION_MISMATCH
+        || code == codes::OC_DIRECTORY_MISMATCH
+        || code == codes::OC_RUNTIME_UNVERIFIED
+}
+
+fn windows_native_directory(native: &Value) -> Option<&str> {
+    native
+        .get("data")
+        .filter(|data| data.is_object())
+        .unwrap_or(native)
+        .pointer("/location/directory")
+        .and_then(Value::as_str)
+        .filter(|path| std::path::Path::new(path).is_absolute())
+}
+
+#[cfg(feature = "opencode-coordinator-tests")]
+type WindowsViewPermitHolds = HashMap<WindowsWindowKey, std::sync::Weak<BridgeStartHold>>;
+
+#[cfg(feature = "opencode-coordinator-tests")]
+static WINDOWS_VIEW_PERMIT_HOLDS: std::sync::LazyLock<std::sync::Mutex<WindowsViewPermitHolds>> =
+    std::sync::LazyLock::new(Default::default);
+
+#[cfg(feature = "opencode-coordinator-tests")]
+static WINDOWS_FROZEN_VERIFY_HOLD: std::sync::Mutex<Option<std::sync::Weak<BridgeStartHold>>> =
+    std::sync::Mutex::new(None);
+
+#[cfg(feature = "opencode-coordinator-tests")]
+static WINDOWS_FROZEN_SLOT_SELECTED_HOLD: std::sync::Mutex<
+    Option<std::sync::Weak<BridgeStartHold>>,
+> = std::sync::Mutex::new(None);
+
+/// 仅测试：冷 worker 已用「自己选中的来源」读完、尚未 install/commit 之前暂停。
+///
+/// 这一拍专门暴露「读到的来源 A、最终采用的确是同服务的另一个来源 B」的竞争：
+/// 此时禁止改写读取产物的来源身份，必须用 B 重新读取后再提交。
+#[cfg(feature = "opencode-coordinator-tests")]
+static WINDOWS_FROZEN_POST_READ_HOLD: std::sync::Mutex<Option<std::sync::Weak<BridgeStartHold>>> =
+    std::sync::Mutex::new(None);
+
+/// 仅测试：冷热快照在**终验通过**与**构造返回证据**之间的一次同步点。
+///
+/// Task 3 用它确定性地验证：证据代际必须是读取窗口内捕获的那个 epoch。若在这
+/// 一拍推进监听代际（生产入口 `pause`），已经读完的旧证据不得再被结算——旧行
+/// 保持待核对，也不会写入 native id。生产构建不持有该同步点。
+#[cfg(feature = "opencode-coordinator-tests")]
+static WINDOWS_FROZEN_PRE_RETURN_HOLD: std::sync::Mutex<Option<std::sync::Weak<BridgeStartHold>>> =
+    std::sync::Mutex::new(None);
+
+impl NativeHub {
+    /// 仅测试：返回生产动作入口使用的同一把 permit，供集成夹具同步等待发送收尾。
+    /// 不取得锁、不修改业务状态；调用方按正常 `lock_owned` 语义使用。
+    #[cfg(feature = "opencode-coordinator-tests")]
+    pub fn action_permit_for_tests(&self, action_id: &str) -> Arc<tokio::sync::Mutex<()>> {
+        NativeHub::action_permit(self, action_id)
+    }
+
+    /// 仅测试：在冻结核验返回后、任何快照读取或共享发布之前暂停一次。
+    /// 与桥启动闸同形，生产构建不持有该同步点。
+    #[cfg(feature = "opencode-coordinator-tests")]
+    pub fn arm_windows_frozen_verify_hold_for_tests(&self, hold: &Arc<BridgeStartHold>) {
+        *WINDOWS_FROZEN_VERIFY_HOLD
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(Arc::downgrade(hold));
+    }
+
+    #[cfg(feature = "opencode-coordinator-tests")]
+    async fn pass_windows_frozen_verify_hold(&self) {
+        let hold = WINDOWS_FROZEN_VERIFY_HOLD
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take()
+            .and_then(|hold| hold.upgrade());
+        if let Some(hold) = hold {
+            hold.pass().await;
+        }
+    }
+
+    /// 仅测试：冻结核验返回、生产来源槽选择之后、任何 HTTP 读取/发布之前暂停。
+    /// 用于确定性构造「另一会话先占槽，worker 后放行」的真实并发边界。
+    #[cfg(feature = "opencode-coordinator-tests")]
+    pub fn arm_windows_frozen_slot_selected_hold_for_tests(&self, hold: &Arc<BridgeStartHold>) {
+        *WINDOWS_FROZEN_SLOT_SELECTED_HOLD
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(Arc::downgrade(hold));
+    }
+
+    /// 仅测试：冷 worker 读完、提交前的一次同步点（并发占槽用）。
+    #[cfg(feature = "opencode-coordinator-tests")]
+    pub fn arm_windows_frozen_post_read_hold_for_tests(&self, hold: &Arc<BridgeStartHold>) {
+        *WINDOWS_FROZEN_POST_READ_HOLD
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(Arc::downgrade(hold));
+    }
+
+    #[cfg(feature = "opencode-coordinator-tests")]
+    async fn pass_windows_frozen_post_read_hold(&self) {
+        let hold = WINDOWS_FROZEN_POST_READ_HOLD
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take()
+            .and_then(|hold| hold.upgrade());
+        if let Some(hold) = hold {
+            hold.pass().await;
+        }
+    }
+
+    /// 仅测试：冷热快照的终验已过、尚未构造返回证据时暂停一次。
+    /// 冷只读核对与热读取共用同一闸；先到达的返回点消费它。
+    #[cfg(feature = "opencode-coordinator-tests")]
+    pub fn arm_windows_frozen_pre_return_hold_for_tests(&self, hold: &Arc<BridgeStartHold>) {
+        *WINDOWS_FROZEN_PRE_RETURN_HOLD
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(Arc::downgrade(hold));
+    }
+
+    #[cfg(feature = "opencode-coordinator-tests")]
+    async fn pass_windows_frozen_pre_return_hold(&self) {
+        let hold = WINDOWS_FROZEN_PRE_RETURN_HOLD
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take()
+            .and_then(|hold| hold.upgrade());
+        if let Some(hold) = hold {
+            hold.pass().await;
+        }
+    }
+
+    #[cfg(feature = "opencode-coordinator-tests")]
+    async fn pass_windows_frozen_slot_selected_hold(&self) {
+        let hold = WINDOWS_FROZEN_SLOT_SELECTED_HOLD
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take()
+            .and_then(|hold| hold.upgrade());
+        if let Some(hold) = hold {
+            hold.pass().await;
+        }
+    }
+
+    /// 仅测试：下次该窗口的 view 取得许可后、读取来源前暂停。
+    #[cfg(feature = "opencode-coordinator-tests")]
+    pub fn windows_arm_view_permit_hold_for_tests(
+        &self,
+        session_id: &str,
+        pid: u32,
+        hold: &Arc<BridgeStartHold>,
+    ) {
+        let state = self.inner.state_lock();
+        let key = state
+            .windows_sources
+            .values()
+            .flat_map(|slot| slot.entries.keys())
+            .find(|key| key.session_id == session_id && key.pid == pid)
+            .expect("fixture must publish the window before arming the view hold")
+            .clone();
+        let mut holds = WINDOWS_VIEW_PERMIT_HOLDS.lock().unwrap();
+        holds.retain(|_, hold| hold.strong_count() != 0);
+        holds.insert(key, Arc::downgrade(hold));
+    }
+
+    /// 仅测试：在同步闭包内真实占住共用投影锁。
+    #[cfg(feature = "opencode-coordinator-tests")]
+    pub fn windows_hold_projection_lock_for_tests<T>(&self, while_locked: impl FnOnce() -> T) -> T {
+        let _state = self.inner.state_lock();
+        while_locked()
+    }
+
+    /// 隔离测试只读观察已经提交的修订，不驱动补读或响应下发。
+    #[cfg(feature = "opencode-coordinator-tests")]
+    pub fn windows_read_revision_for_tests(
+        &self,
+        session_id: &str,
+        binding_token: &str,
+    ) -> Option<u64> {
+        let state = self.inner.state_lock();
+        let mut revisions = state.windows_sources.values().flat_map(|slot| {
+            slot.entries.iter().filter_map(|(key, entry)| {
+                (key.session_id == session_id
+                    && entry
+                        .snapshot
+                        .as_ref()
+                        .is_some_and(|view| view.binding_token == binding_token))
+                .then_some(entry.revision)
+            })
+        });
+        let revision = revisions.next()?;
+        revisions.next().is_none().then_some(revision)
+    }
+
+    /// 仅测试：直接取某窗口的读许可，用于在「许可已被持有」的状态下验证后续
+    /// 设备库复核必须无等待。
+    #[cfg(feature = "opencode-coordinator-tests")]
+    pub fn windows_lock_window_permit_for_tests(
+        &self,
+        session_id: &str,
+        pid: u32,
+    ) -> Option<Arc<tokio::sync::Mutex<()>>> {
+        let state = self.inner.state_lock();
+        let key = state
+            .windows_sources
+            .values()
+            .flat_map(|slot| slot.entries.keys())
+            .find(|key| key.session_id == session_id && key.pid == pid)?
+            .clone();
+        Some(self.inner.windows_read_permit(&key))
+    }
+
+    /// 仅测试：读取 seen 代际快照（集成夹具断言「发布失败不登记 seen」用）。
+    #[cfg(feature = "opencode-coordinator-tests")]
+    pub fn windows_seen_windows_for_tests(
+        &self,
+    ) -> std::collections::HashMap<(String, u32), Vec<u64>> {
+        self.windows_seen_windows()
+    }
+
+    /// 仅测试：共享来源槽的只读身份快照，不创建/替换/修改 source 或 entries。
+    /// 集成夹具用它证明 worker 复用了真正占槽的 client，而不是靠清空 entries 近似。
+    #[cfg(feature = "opencode-coordinator-tests")]
+    pub fn windows_source_slots_for_tests(
+        &self,
+    ) -> Vec<(
+        crate::services::opencode_native::types::RuntimeKey,
+        u64,
+        usize,
+        usize,
+        usize,
+        Arc<crate::services::opencode_native::NativeClient>,
+    )> {
+        let state = self.inner.state_lock();
+        state
+            .windows_sources
+            .iter()
+            .map(|(runtime, slot)| {
+                (
+                    runtime.clone(),
+                    slot.revision,
+                    slot.entries.len(),
+                    slot.windows.len(),
+                    std::sync::Arc::strong_count(&slot.source.client),
+                    Arc::clone(&slot.source.client),
+                )
+            })
+            .collect()
+    }
+
+    /// 仅测试：冷 worker 开始后，目标会话不得出现任何共享绑定（包括替换来源）。
+    #[cfg(feature = "opencode-coordinator-tests")]
+    pub fn windows_binding_count_for_tests(&self, session_id: &str) -> usize {
+        let state = self.inner.state_lock();
+        state
+            .windows_sources
+            .values()
+            .flat_map(|slot| {
+                slot.entries.iter().filter_map(|(key, entry)| {
+                    (key.session_id == session_id
+                        && entry
+                            .snapshot
+                            .as_ref()
+                            .is_some_and(|snapshot| !snapshot.binding_token.is_empty()))
+                    .then_some(())
+                })
+            })
+            .count()
+    }
+}
+
+/// 一个 (session_id, pid) 最近出现过的窗口进程代际。
+///
+/// `generations` 保存 Windows FILETIME（100ns），最新在前、最多 4 个；旧快照或在途
+/// 跃迁仍可能引用其中任一值，所以不能只留「当前值」。`last_seen` 只用于容量淘汰，
+/// 不是 TTL：远控关开、快照停留多久都不清除受保护引用。
+#[derive(Clone, Debug)]
+pub(crate) struct SeenGenerations {
+    generations: Vec<u64>,
+    last_seen: std::time::Instant,
+}
+
+impl Default for SeenGenerations {
+    fn default() -> Self {
+        Self {
+            generations: Vec::new(),
+            last_seen: std::time::Instant::now(),
+        }
+    }
+}
+
+const WINDOWS_SEEN_MAX_KEYS: usize = 64;
+const WINDOWS_SEEN_MAX_GENERATIONS: usize = 4;
+
+impl SeenGenerations {
+    fn record(&mut self, creation: u64, now: std::time::Instant) {
+        self.generations.retain(|known| *known != creation);
+        self.generations.insert(0, creation);
+        self.generations.truncate(WINDOWS_SEEN_MAX_GENERATIONS);
+        self.last_seen = now;
+    }
+
+    #[cfg(test)]
+    fn set_last_seen_for_test(&mut self, last_seen: std::time::Instant) {
+        self.last_seen = last_seen;
+    }
+}
+
+fn mark_seen_generations(
+    seen: &mut std::collections::HashMap<(String, u32), SeenGenerations>,
+    entries: impl IntoIterator<Item = ((String, u32), u64)>,
+    protected: &[(String, u32)],
+) {
+    let now = std::time::Instant::now();
+    for ((session_id, pid), creation) in entries {
+        seen.entry((session_id, pid))
+            .or_default()
+            .record(creation, now);
+    }
+    if seen.len() <= WINDOWS_SEEN_MAX_KEYS {
+        return;
+    }
+    let protected: std::collections::HashSet<(String, u32)> = protected.iter().cloned().collect();
+    let mut evictable: Vec<_> = seen
+        .iter()
+        .filter(|(key, _)| !protected.contains(*key))
+        .map(|(key, value)| (key.clone(), value.last_seen))
+        .collect();
+    evictable.sort_by_key(|(_, last_seen)| *last_seen);
+    for (key, _) in evictable {
+        if seen.len() <= WINDOWS_SEEN_MAX_KEYS {
+            break;
+        }
+        seen.remove(&key);
+    }
+    if seen.len() > WINDOWS_SEEN_MAX_KEYS {
+        log::warn!(
+            "Windows 看板 seen 代际表暂超上限：{} > {}；当前观察/最近快照引用的键全部受保护，保留不淘汰",
+            seen.len(),
+            WINDOWS_SEEN_MAX_KEYS
+        );
+    }
+}
+
+/// 仅测试：让内层 `publish()` 在所有门禁通过后失败一次，用于证明
+/// 「发布失败不登记 seen」。生产编译不包含（cfg 门禁）。
+#[cfg(any(test, feature = "opencode-coordinator-tests"))]
+static PUBLISH_FAILURE_FOR_TESTS: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// 看板已发出过带身份的逐窗卡：登记 (session, pid) 与窗口进程代际。
+/// 同键保留最近 4 代际，避免旧快照/迟到事件在 pid 复用后失去归属证据。
+impl NativeHub {
+    /// 仅测试：安排下一次内层发布失败（一次性）。
+    #[cfg(any(test, feature = "opencode-coordinator-tests"))]
+    pub fn fail_next_publish_for_tests(&self) {
+        PUBLISH_FAILURE_FOR_TESTS.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// 单条登记**仅测试**可用：看板与发布路径必须使用带保护集的批量登记，
+    /// 空保护集会让容量回收提前淘汰仍被快照/观察引用的代际。
+    #[cfg(test)]
+    pub(crate) fn mark_window_seen(&self, session_id: &str, pid: u32, creation: u64) {
+        self.mark_windows_seen(
+            std::iter::once(((session_id.to_owned(), pid), creation)),
+            &[],
+        );
+    }
+
+    /// 批量登记并回收。`protected` 必须由调用方传入当前 fresh 观察与最近快照引用；
+    /// 受保护 key 永不因容量淘汰，全部受保护而超限时宁可暂超上限并告警。
+    pub(crate) fn mark_windows_seen(
+        &self,
+        entries: impl IntoIterator<Item = ((String, u32), u64)>,
+        protected: &[(String, u32)],
+    ) {
+        let mut seen = self
+            .inner
+            .windows_seen_windows
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        mark_seen_generations(&mut seen, entries, protected);
+    }
+
+    /// 已发布原生窗口的 (session_id, pid) → 最近代际集合。
+    pub(crate) fn windows_seen_windows(
+        &self,
+    ) -> std::collections::HashMap<(String, u32), Vec<u64>> {
+        self.inner
+            .windows_seen_windows
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .map(|(key, value)| (key.clone(), value.generations.clone()))
+            .collect()
+    }
+
+    /// **Task 3**: cold verify's final settlement validation.
+    ///
+    /// Plain `with_current_snapshot` compares the global projection slot `state.source`,
+    /// but the cold-read path's source lives in `windows_sources` -- a different instance;
+    /// applying it blindly would make the cold verify never settle (or worse, settle on
+    /// stale evidence). This checks the original epoch and the original source identity.
+    #[cfg(windows)]
+    /// **落账前的终验**（调用方必须已持共享投影锁）。
+    ///
+    /// 收 `&State` 而不是自己取锁，是为了让「终验 + 落账」处在**同一个**提交边界：
+    /// 换代（`pause`/`detach`）必须先拿到同一把 `state` 锁才能推进 `epoch`，因此
+    /// 只要调用方在持锁期间完成终验与写入，换代就不可能被夹在中间。
+    /// 反过来，若终验时 epoch/source 已不匹配，本次证据一律不落账。
+    pub(crate) fn windows_settlement_current_locked(
+        &self,
+        state: &crate::services::opencode_native::projection::State,
+        epoch: u64,
+        runtime: &crate::services::opencode_native::types::RuntimeKey,
+        client: &Arc<crate::services::opencode_native::NativeClient>,
+    ) -> bool {
+        if self.inner.epoch() != epoch {
+            return false;
+        }
+        // 证据有两种来源：已写入共享槽的（view / 冷 worker 发布），槽内必须仍是
+        // 同一 client；冷重启的临时来源不安装槽，槽内无该 runtime 才合法，若别人
+        // 已发布来源则说明本次证据不再属于这次读取。
+        match state.windows_sources.get(runtime) {
+            Some(slot) => {
+                Arc::ptr_eq(&slot.source.client, client) && !slot.source.client.is_invalidated()
+            }
+            None => !client.is_invalidated(),
+        }
+    }
+
+    /// **逐窗只读核对的槽修订终验**（调用方必须已持共享投影锁）。
+    ///
+    /// 热路径的读取复用已发布槽的来源，证据里带着读取开始时的 revision；冷路径没有
+    /// 槽，证据里是 `None`。结算前两种形态都必须仍成立：有槽且修订相同 / 无槽。
+    /// 槽被替换、消失或冷读后新发布来源都拒绝，绝不只靠 epoch 放行。
+    #[cfg(windows)]
+    pub(crate) fn windows_slot_revision_current_locked(
+        &self,
+        state: &crate::services::opencode_native::projection::State,
+        runtime: &RuntimeKey,
+        revision: Option<u64>,
+    ) -> bool {
+        match (state.windows_sources.get(runtime), revision) {
+            (Some(slot), Some(expected)) => slot.revision == expected,
+            (None, None) => true,
+            _ => false,
+        }
+    }
+
+    /// **逐窗只读核对的原窗/服务代际终验**（调用方已持 DB 锁 + 共享投影锁）。
+    ///
+    /// 全程无网络：只用进程创建时刻、观察注册表与 TCP/登记事实复核读取时冻结的
+    /// 窗口身份、窗口创建代际与服务接收方代际。epoch 只管监听代际，不能替代这三者；
+    /// 任一不符 ⇒ 本次证据不再属于原窗，零落账。
+    #[cfg(windows)]
+    pub(in crate::services::opencode_native) fn windows_scoped_anchor_current_locked(
+        &self,
+        session_id: &str,
+        window: &super::super::binding_gate::LockedWindow,
+        window_creation: u64,
+        peer: VerifiedPeer,
+        window_identity: &str,
+    ) -> bool {
+        use super::super::windows_target::process_creation;
+        if self.inner.isolated_observation_unavailable()
+            || process_creation(window.pid) != Some(window_creation)
+        {
+            return false;
+        }
+        let opened = self.inner.windows_opened_sessions(Some(session_id));
+        let Ok(selected) = selected_window_identity(&opened, Some((window, window_creation)))
+        else {
+            return false;
+        };
+        selected.identity == window_identity
+            && self
+                .inner
+                .windows_window_observed(session_id, window, window_creation, peer)
+    }
+
+    pub(crate) fn windows_opened_sessions(
+        &self,
+        session_id: Option<&str>,
+    ) -> Vec<crate::monitor::opencode_observation::WindowsOpened> {
+        self.inner.windows_opened_sessions(session_id)
+    }
+}
+
+#[cfg(all(windows, any(test, feature = "opencode-coordinator-tests")))]
+impl HubInner {
+    /// 仅测试：消费「下一次内层发布失败」的意图（一次性）。
+    #[cfg(any(test, feature = "opencode-coordinator-tests"))]
+    pub(crate) fn take_publish_failure_for_tests(&self) -> bool {
+        PUBLISH_FAILURE_FOR_TESTS.swap(false, std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// 仅测试：当前共享槽里所有已安装来源的连接。夹具用它表示「来源在结算前失效」，
+    /// 与客户端本地 invalidated 位不同。
+    pub(crate) fn windows_source_clients_for_tests(
+        &self,
+    ) -> Vec<Arc<crate::services::opencode_native::NativeClient>> {
+        let state = self.state_lock();
+        state
+            .windows_sources
+            .values()
+            .map(|slot| Arc::clone(&slot.source.client))
+            .collect()
+    }
+}
+
+#[cfg(all(test, windows))]
+mod windows_seen_tests {
+    use super::*;
+
+    #[test]
+    fn seen_generations_are_bounded_and_keep_recent_pid_reuse_history() {
+        let hub = NativeHub::new(crate::remote::pairing::DeviceStore::memory());
+        for creation in 10..14 {
+            hub.mark_window_seen("ses", 42, creation);
+        }
+        hub.mark_window_seen("ses", 42, 14);
+        hub.mark_window_seen("ses", 42, 15);
+        let seen = hub.windows_seen_windows();
+        assert_eq!(seen[&("ses".to_owned(), 42)], vec![15, 14, 13, 12]);
+        assert!(!seen[&("ses".to_owned(), 42)].contains(&10));
+    }
+
+    #[test]
+    fn seen_evicts_oldest_unprotected_key_but_never_current_snapshot_reference() {
+        let hub = NativeHub::new(crate::remote::pairing::DeviceStore::memory());
+        hub.mark_windows_seen(
+            (0..WINDOWS_SEEN_MAX_KEYS)
+                .map(|index| ((String::from("old"), index as u32 + 1), 100 + index as u64)),
+            &[],
+        );
+        let protected = ("protected".to_owned(), 999);
+        // 显式拉开 last_seen，证明淘汰顺序不是 HashMap 迭代顺序。
+        hub.inner
+            .windows_seen_windows
+            .lock()
+            .unwrap()
+            .get_mut(&("old".to_owned(), 1))
+            .unwrap()
+            .set_last_seen_for_test(std::time::Instant::now() - std::time::Duration::from_secs(10));
+        hub.mark_windows_seen(
+            std::iter::once(((String::from("protected"), 999), 500)),
+            std::slice::from_ref(&protected),
+        );
+        let seen = hub.windows_seen_windows();
+        assert_eq!(seen.len(), WINDOWS_SEEN_MAX_KEYS);
+        assert!(seen.contains_key(&protected));
+        assert!(
+            !seen.contains_key(&("old".to_owned(), 1)),
+            "最旧未保护键应先淘汰"
+        );
+    }
+
+    #[test]
+    fn seen_allows_temporary_overflow_when_every_key_is_protected() {
+        let hub = NativeHub::new(crate::remote::pairing::DeviceStore::memory());
+        let protected: Vec<_> = (0..WINDOWS_SEEN_MAX_KEYS + 1)
+            .map(|index| ("fresh".to_owned(), index as u32 + 1))
+            .collect();
+        hub.mark_windows_seen(
+            protected
+                .iter()
+                .map(|(_, pid)| ((String::from("fresh"), *pid), 100 + u64::from(*pid))),
+            &protected,
+        );
+        assert_eq!(hub.windows_seen_windows().len(), WINDOWS_SEEN_MAX_KEYS + 1);
+    }
+}
+
+/// 无发布只读核心产出的最小事实集（不进入任何共享状态，直接交还调用方）。
+struct WindowsReadonlyFacts {
+    binding_token: String,
+    target: NativeTarget,
+    project_id: Option<String>,
+    location: String,
+}
+
+/// 只读核心的一次产物：`publish_view=true` 只填 `view`，`false` 只填 `facts` /
+/// `scoped_binding`；两者都不触碰 commit/发布/凭据路径。
+struct WindowsReadonlyCore {
+    view: Option<PublicNativeView>,
+    facts: Option<WindowsReadonlyFacts>,
+    scoped_binding: Option<String>,
+    evidence: Option<WindowsAdmissionEvidence>,
+    route_status: WindowsViewRouteStatus,
+}
+
+/// 逐窗重选预览的纯只读投影产物：目标/令牌/目录与同一次投影的窗口作用域串。
+///
+/// 它不是写授权；`scoped_binding` 只用于让确认链用**同一窗口 scope** 复算令牌。
+pub(crate) struct WindowsPreviewProjection {
+    pub(crate) binding_token: String,
+    pub(crate) target: NativeTarget,
+    pub(crate) location: String,
+    pub(crate) scoped_binding: Option<String>,
+    pub(crate) evidence: Option<WindowsAdmissionEvidence>,
+}
+
+/// 与 `projection::refresh_raw_from_source` 内部完全同形的窗口作用域串：
+/// `scope\0location[\0projectID]`。成功投影已保证原生 location 与会话 path 逐字
+/// 相等（见 `projection.rs` 中 `binding_scope.is_some() && native_scope != ...` 的
+/// 拒绝分支），因此这里重建的字符串就是绑定令牌实际采用的输入。
+fn window_scoped_binding(scope: &str, location: &str, project_id: Option<&str>) -> String {
+    match project_id {
+        Some(project_id) => format!("{scope}\0{location}\0{project_id}"),
+        None => format!("{scope}\0{location}"),
+    }
+}
+
+impl NativeHub {
+    // 调用方还必须通过共用动作账本的 claim。读投影和桥的 hello 都不能授予写权限。
+    pub(in crate::services::opencode_native) async fn prepare_windows_action_transport(
+        &self,
+        snapshot: &DispatchSnapshot,
+        intent: super::super::client::WindowsWriteIntent,
+    ) -> Result<WindowsDispatchReady, NativeError> {
+        if intent.target != snapshot.target {
+            return Err(source_changed());
+        }
+        let binding = self.windows_action_binding(snapshot)?;
+        self.prepare_windows_dispatch(binding, intent).await
+    }
+
+    /// 只读：按会话 + 绑定令牌从 Windows 视图槽取回本进程已发布的会话与目标。
+    /// 不重建来源、不触网；纯本地控制操作与 outbox 读取用它绕过在线快照。
+    #[cfg(windows)]
+    pub(crate) fn cached_windows_context_for_binding(
+        &self,
+        session_id: &str,
+        token: &str,
+    ) -> Option<(Session, NativeTarget)> {
+        if token.is_empty() {
+            return None;
+        }
+        let state = self.inner.state_lock();
+        for slot in state.windows_sources.values() {
+            for (key, entry) in slot.entries.iter() {
+                if key.session_id != session_id {
+                    continue;
+                }
+                if let Some(snapshot) = entry.snapshot.as_ref() {
+                    if snapshot.binding_token == token {
+                        return Some((snapshot.session.clone(), snapshot.target.clone()));
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    fn windows_action_binding(
+        &self,
+        snapshot: &DispatchSnapshot,
+    ) -> Result<WindowsReadSubscription, NativeError> {
+        let binding = {
+            let state = self.inner.state_lock();
+            let slot = state
+                .windows_sources
+                .get(&snapshot.target.runtime)
+                .filter(|slot| Arc::ptr_eq(&slot.source.client, &snapshot.source_client))
+                .ok_or_else(source_changed)?;
+            let mut matches = slot.entries.iter().filter(|(key, entry)| {
+                key.session_id == snapshot.target.session_id
+                    && entry.snapshot.as_ref().is_some_and(|current| {
+                        current.binding_token == snapshot.binding_token
+                            && current.target == snapshot.target
+                    })
+            });
+            let (key, _) = matches.next().ok_or_else(source_changed)?;
+            if matches.next().is_some() {
+                return Err(source_changed());
+            }
+            WindowsReadSubscription {
+                runtime: snapshot.target.runtime.clone(),
+                key: key.clone(),
+                revision: slot.revision,
+                epoch: self.inner.epoch(),
+                source: Arc::clone(&slot.source),
+                binding: snapshot.binding_token.clone(),
+                evidence: slot.windows.get(key).cloned().ok_or_else(source_changed)?,
+            }
+        };
+        if !self.windows_subscription_current(&binding) {
+            return Err(source_changed());
+        }
+        Ok(binding)
+    }
+
+    /// 从当前动作绑定与数据库逐窗路由取得证据，不接受调用方拼装的路由。
+    ///
+    /// **明确无行**返回 `Ok(None)`：调用方仅限 P2-1 上传签发，用它区分「首次
+    /// 发送前的新窗」与「路由不符」；其余路径必须经
+    /// [`Self::try_verified_window_route`] 把无行当拒绝。本函数只读（单条
+    /// SELECT），不建行、不写库，也不认领任何路由。
+    fn verified_window_route_if_present(
+        &self,
+        snapshot: &DispatchSnapshot,
+    ) -> Result<Option<VerifiedWindowRoute>, NativeError> {
+        let binding = self.windows_action_binding(snapshot)?;
+        let evidence = &binding.evidence;
+        let target = &snapshot.target;
+        let opened = self.windows_opened_sessions(Some(&target.session_id));
+        let observed =
+            selected_window_identity(&opened, Some((&evidence.window, evidence.creation)))?;
+        let identity = crate::monitor::opencode_observation::windows_window_key(
+            &evidence.window,
+            evidence.creation,
+        );
+        let boot = evidence
+            .window
+            .boot
+            .as_deref()
+            .filter(|value| !value.is_empty())
+            .ok_or_else(source_changed)?;
+        let project_id = evidence
+            .project_id
+            .as_deref()
+            .filter(|value| !value.is_empty())
+            .ok_or_else(source_changed)?;
+        let window_creation = i64::try_from(evidence.creation).map_err(|_| source_changed())?;
+        let lookup_key = crate::database::dao::opencode_windows_window_routes::RouteKey {
+            session_id: target.session_id.clone(),
+            window_identity: identity.clone(),
+            window_pid: i64::from(evidence.window.pid),
+            window_creation,
+            window_boot: boot.to_owned(),
+        };
+        // 身份完整性必须先于行存在性：缺证/错窗是确定拒绝，不能被当成「新窗」。
+        if identity.is_empty()
+            || observed.identity != identity
+            || observed.session_id != target.session_id
+            || observed.pid != evidence.window.pid
+            || observed.process_creation != evidence.creation
+            || observed.boot.as_deref() != Some(boot)
+            || evidence.window.pid == 0
+            || evidence.creation == 0
+            || evidence.peer.creation == 0
+            || target.session_id.is_empty()
+            || target.runtime.service_id.is_empty()
+            || target.runtime.pid == 0
+            || target.runtime.started_at_ms <= 0
+            || evidence.window.started_at_ms <= 0
+            || evidence.location.is_empty()
+        {
+            return Err(source_changed());
+        }
+        let row = self
+            .store()
+            .try_with(|conn| {
+                crate::database::dao::opencode_windows_window_routes::get_window_route(
+                    conn,
+                    &lookup_key,
+                )
+            })
+            .ok_or_else(source_changed)?
+            .map_err(|_| source_changed())?;
+        // 明确无行：上游调用方决定是「首次发送前」还是拒绝。
+        let Some(row) = row else { return Ok(None) };
+        let route = verified_window_route_from_row(
+            &row,
+            &lookup_key,
+            &evidence.window,
+            evidence.window.started_at_ms,
+            target,
+            evidence.peer,
+            &evidence.location,
+            project_id,
+        )
+        .ok_or_else(source_changed)?;
+        if !self.windows_subscription_current(&binding) {
+            return Err(source_changed());
+        }
+        Ok(Some(route))
+    }
+
+    /// 只读复核既有逐窗路由：缺行/字段不符/非 active/版本非法一律 fail closed。
+    /// 缺行不是「可首发」的授权来源；上传签发另走
+    /// [`Self::windows_upload_identity_without_route`] 的完整逐窗验证。
+    pub(in crate::services::opencode_native) fn try_verified_window_route(
+        &self,
+        snapshot: &DispatchSnapshot,
+        requested_identity: &str,
+    ) -> Result<VerifiedWindowRoute, NativeError> {
+        let route = self
+            .verified_window_route_if_present(snapshot)?
+            .ok_or_else(source_changed)?;
+        if requested_identity.is_empty() || route.key().window_identity != requested_identity {
+            return Err(source_changed());
+        }
+        Ok(route)
+    }
+
+    pub(in crate::services::opencode_native) fn windows_queue_identity(
+        &self,
+        snapshot: &DispatchSnapshot,
+    ) -> Result<crate::database::dao::opencode_outbox::WindowsQueueIdentity, NativeError> {
+        let binding = self.windows_action_binding(snapshot)?;
+        let identity = crate::monitor::opencode_observation::windows_window_key(
+            &binding.evidence.window,
+            binding.evidence.creation,
+        );
+        // 缺少完整逐窗证据即拒绝；旧 scope 保留原格式，不能提升旧凭据。
+        self.try_verified_window_route(snapshot, &identity)
+            .map(|route| route.queue_identity())
+    }
+
+    /// P2-1 上传签发入口：按**已发布窗口绑定**取回完整逐窗队列身份。
+    ///
+    /// 只读：不建路由、不写库、不发起任何业务写，也不检查/消费任何授权对象。
+    /// 两条来源：
+    ///
+    /// 1. 已存在逐窗路由：经 [`Self::try_verified_window_route`] 的同一份判据
+    ///    复核路由行/服务代际后，仍必须经
+    ///    [`Self::windows_confirm_upload_binding`] 做与首发相同的**实时桥确认**
+    ///    （绑定仍有效但桥失效/未确认时同样失败关闭）；
+    /// 2. **明确无路由行的原窗首发**（D1）：`windows_action_authority_seed` 对
+    ///    Send 做完整逐窗验证——已发布绑定复核、唯一窗、Send 契约与逐操作准入、
+    ///    桥会话确认、订阅仍当前、project_id 非空——全部成立才从同一份证据
+    ///    只读构造身份。**不建路由**：路由仍由首次 Send 在同一事务内认领并消费
+    ///    该附件对象。
+    ///
+    /// 两条来源共用 [`Self::windows_confirm_upload_binding`] 的同一份实时桥确认
+    /// 判据（与 `/view` 的公共归属同源），不存在「路由行在、桥已失效仍可签发」。
+    ///
+    /// 缺 window_identity 或 project_id 一律拒绝；无行分支不复用任何裸 SID 或
+    /// 旧凭据格式。
+    ///
+    /// 注意：不能改用单槽 `dispatch_snapshot` 解析 Windows 绑定——该入口走非窗口
+    /// 全局来源，Windows 带 binding_gate 时会直接拒绝（裸 SID 不得退化为窗口证明），
+    /// 证明不了本窗归属。
+    pub(crate) async fn windows_upload_queue_identity(
+        &self,
+        session: &Session,
+        window_identity: &str,
+        binding_token: &str,
+    ) -> Result<crate::database::dao::opencode_outbox::WindowsQueueIdentity, NativeError> {
+        if binding_token.is_empty() {
+            return Err(NativeError::new(
+                codes::OC_BINDING_STALE,
+                "the selected native binding changed",
+            ));
+        }
+        let snapshot = self
+            .windows_send_snapshot(&session.id, binding_token)
+            .await?;
+        if snapshot.binding_token != binding_token || snapshot.target.session_id != session.id {
+            return Err(NativeError::new(
+                codes::OC_BINDING_STALE,
+                "the selected native binding changed",
+            ));
+        }
+        let identity = match self.verified_window_route_if_present(&snapshot)? {
+            Some(route) => {
+                // 路由行全等只证明原窗/服务代际/目录仍匹配，不证明桥仍确认：
+                // 与首发（seed）共用同一条实时桥确认 + 原窗/订阅/服务代复核。
+                // 绑定仍有效但桥已失效/未确认时，与 `/view` 一样按公共归属未证
+                // 失败关闭——绝不因本地路由行而签发原窗对象。
+                let binding = self.windows_action_binding(&snapshot)?;
+                self.windows_confirm_upload_binding(&binding, &snapshot.target)
+                    .await?;
+                route.queue_identity()
+            }
+            None => {
+                self.windows_upload_identity_without_route(&snapshot)
+                    .await?
+            }
+        };
+        if identity.window_identity.as_deref() != Some(window_identity)
+            || identity.project_id.as_deref().is_none_or(str::is_empty)
+        {
+            return Err(NativeError::new(
+                codes::OC_BINDING_STALE,
+                "the selected native window changed",
+            ));
+        }
+        Ok(identity)
+    }
+
+    /// 无既有逐窗路由时（D1 新窗首发）的只读上传身份。
+    ///
+    /// 复用首次写权 seed 的**同一份只读前置**：已发布绑定、唯一窗、Send 契约与
+    /// 逐操作准入、桥会话确认、订阅仍当前、project_id 非空；全部成立才从证据
+    /// 构造完整逐窗身份。零 DB 写、零路由认领、零会话写。任何一项不成立都按
+    /// seed 的受控拒绝返回（归属未证/换代），绝不降级成 SID 身份。
+    async fn windows_upload_identity_without_route(
+        &self,
+        snapshot: &DispatchSnapshot,
+    ) -> Result<crate::database::dao::opencode_outbox::WindowsQueueIdentity, NativeError> {
+        let seed = self
+            .windows_action_authority_seed(snapshot, NativeOperationId::Send)
+            .await?;
+        // seed 的字段已在构造期逐项验证；这里仍 fail closed 复核必需的完整窗字段
+        // （空身份不得写进授权对象）。
+        if seed.key.window_identity.is_empty()
+            || seed.key.window_boot.is_empty()
+            || seed.key.window_pid <= 0
+            || seed.key.window_creation <= 0
+            || seed.window_started_at_ms <= 0
+            || seed.peer.creation == 0
+            || seed.project_id.is_empty()
+            || seed.location.is_empty()
+            || seed.target.session_id.is_empty()
+            || seed.target.runtime.service_id.is_empty()
+            || seed.target.runtime.pid == 0
+            || seed.target.runtime.started_at_ms <= 0
+        {
+            return Err(NativeError::new(
+                codes::OC_BINDING_STALE,
+                "the selected native window changed",
+            ));
+        }
+        // 与 `VerifiedWindowRoute::queue_identity` 共用同一构造器与字段映射：
+        // seed 的 key 由同一证据构造，pid/创建代际的往返转换均精确。
+        Ok(windows_queue_identity(
+            &seed.target,
+            seed.key.window_pid as u32,
+            seed.window_started_at_ms,
+            &seed.key.window_boot,
+            seed.key.window_creation as u64,
+            seed.peer.creation,
+            seed.peer.address,
+            &seed.location,
+            &seed.key.window_identity,
+            &seed.project_id,
+        ))
+    }
+
+    /// 上传签发两条路径（既有路由 / 无路由 D1 首发）共用的**实时桥确认**。
+    ///
+    /// 判据与 `/view` 的公共归属同一谱系：向*已核验绑定*的原服务 peer 询问会话
+    /// 归属（`confirm_session_for`，只读握手、不是业务写），确认后绑定仍当前
+    /// （`windows_subscription_current`）、原窗仍唯一（`windows_dispatch_unique`）、
+    /// 回执与原会话/目录全等（`confirmation_matches`）。桥未确认/失效按 seed 的
+    /// 既有受控码 `unproven_error` 拒绝；确认后绑定/唯一窗/订阅任一失效按
+    /// `source_changed` 拒绝。两条路径共用本函数，杜绝「路由行在、桥失效仍可签
+    /// 发」的口径分叉。不建路由、不写库、不落盘。
+    async fn windows_confirm_upload_binding(
+        &self,
+        binding: &WindowsReadSubscription,
+        target: &NativeTarget,
+    ) -> Result<(), NativeError> {
+        let bridge = self
+            .bridge_runtime()
+            .ok_or_else(super::super::attribution_evidence::unproven_error)?;
+        let pin = bridge
+            .confirm_session_for(binding.evidence.peer, &target.session_id, &target.directory)
+            .await
+            .map_err(|error| {
+                // 只记稳定 code：不记路径、PID、令牌或会话内容。
+                log::warn!(
+                    "OpenCode Windows 桥归属预检失败（拒绝写）: code={}",
+                    error.code()
+                );
+                super::super::attribution_evidence::unproven_error()
+            })?;
+        if !self.windows_dispatch_unique(binding)
+            || !self.windows_subscription_current(binding)
+            || !bridge.confirmation_matches(&pin, &target.session_id, &target.directory)
+        {
+            return Err(source_changed());
+        }
+        Ok(())
+    }
+
+    pub(in crate::services::opencode_native) fn windows_send_binding(
+        &self,
+        snapshot: &DispatchSnapshot,
+        route_version: i64,
+    ) -> Result<String, NativeError> {
+        let binding = self.windows_action_binding(snapshot)?;
+        // 冻结原窗口身份；SID 路由与 pin 的并发保护仍由调用方终验。
+        if !self.windows_dispatch_unique(&binding) {
+            return Err(windows_target_unverified());
+        }
+        serde_json::to_string(&WindowsSendBinding {
+            version: 2,
+            target: snapshot.target.clone(),
+            window: binding.evidence.window,
+            window_creation: binding.evidence.creation,
+            service_creation: binding.evidence.peer.creation,
+            service_address: binding.evidence.peer.address,
+            explicit: binding.source.descriptor.explicit,
+            location: binding.evidence.location,
+            project_id: binding.evidence.project_id,
+            route_version,
+            credential: Some(self.windows_credential_v2(&binding.source.descriptor)?),
+        })
+        .map_err(|_| source_changed())
+    }
+
+    pub(in crate::services::opencode_native) fn windows_action_source(
+        &self,
+        snapshot: &DispatchSnapshot,
+    ) -> Result<Arc<Source>, NativeError> {
+        self.windows_action_binding(snapshot)
+            .map(|binding| binding.source)
+    }
+
+    pub(super) async fn windows_reread_dispatch_pending(
+        &self,
+        snapshot: &DispatchSnapshot,
+    ) -> Result<(), NativeError> {
+        let binding = self.windows_action_binding(snapshot)?;
+        let _permit = self
+            .inner
+            .windows_read_permit(&binding.key)
+            .lock_owned()
+            .await;
+        if !self.windows_subscription_current(&binding) {
+            return Err(source_changed());
+        }
+        let path = format!("/api/session/{}", segment(&snapshot.target.session_id)?);
+        let native = snapshot.source_client.read_json(&path, &[]).await?;
+        let session = native
+            .get("data")
+            .filter(|v| v.is_object())
+            .unwrap_or(&native);
+        let location = binding.evidence.location.as_str();
+        let project_id = binding
+            .evidence
+            .project_id
+            .as_deref()
+            .ok_or_else(source_changed)?;
+        if session.get("id").and_then(Value::as_str) != Some(snapshot.target.session_id.as_str())
+            || windows_native_directory(&native) != Some(location)
+            || session.get("projectID").and_then(Value::as_str) != Some(project_id)
+            || std::path::Path::new(location).canonicalize().ok().as_ref()
+                != Some(&snapshot.target.directory)
+        {
+            return Err(session_binding_mismatch_for_children());
+        }
+        let result = reread_pending_lists(snapshot, &binding.source, Some(location)).await;
+        if !self.windows_subscription_current(&binding) {
+            return Err(source_changed());
+        }
+        result
+    }
+
+    pub(in crate::services::opencode_native) async fn windows_action_readback(
+        &self,
+        snapshot: &DispatchSnapshot,
+    ) -> Result<DispatchSnapshot, NativeError> {
+        let binding = self.windows_action_binding(snapshot)?;
+        self.windows_dispatch_snapshot(binding, &snapshot.target)
+            .await
+    }
+
+    /// 仅夹具的逐操作构建证据，不替代选窗、桥、数据库或 TCP 终验。
+    ///
+    /// `operations` 只放行列出的操作；空集合等同未登记（继续走正式 Hub 判定）。
+    /// 仍要求窗口/服务/形态三元组逐字匹配本次已核验绑定。
+    #[cfg(feature = "opencode-coordinator-tests")]
+    pub fn set_windows_operation_evidence_for_tests(
+        &self,
+        window_pid: u32,
+        service_pid: u32,
+        explicit: bool,
+        operations: &[NativeOperationId],
+    ) {
+        *self
+            .inner
+            .windows_send_test_evidence
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some((
+            window_pid,
+            service_pid,
+            explicit,
+            operations.iter().copied().collect(),
+        ));
+    }
+
+    /// 仅夹具的 Send 构建证据（`set_windows_operation_evidence_for_tests` 的
+    /// 仅 Send 兼容包装），不替代选窗、桥、数据库或 TCP 终验。
+    #[cfg(feature = "opencode-coordinator-tests")]
+    pub fn set_windows_send_evidence_for_tests(
+        &self,
+        window_pid: u32,
+        service_pid: u32,
+        explicit: bool,
+    ) {
+        self.set_windows_operation_evidence_for_tests(
+            window_pid,
+            service_pid,
+            explicit,
+            &[NativeOperationId::Send],
+        );
+    }
+
+    /// 仅夹具的本地队列形态准入证据（`opencode-coordinator-tests` 专用）。
+    ///
+    /// 与 `set_windows_operation_evidence_for_tests` **分开登记**：Queue `Send`
+    /// 的证据不会放行 Steer / Prioritize / Rebind。该缝只在测试 feature 下编入，
+    /// 生产默认构建不存在，因而不可能绕过
+    /// `windows_admission::local_queue_registry`。仍要求窗口/服务/形态三元组逐字
+    /// 匹配本次已核验绑定；未匹配时继续走正式 Hub 判定。
+    #[cfg(feature = "opencode-coordinator-tests")]
+    pub fn set_windows_local_queue_evidence_for_tests(
+        &self,
+        window_pid: u32,
+        service_pid: u32,
+        explicit: bool,
+        forms: &[WindowsLocalQueueForm],
+    ) {
+        *windows_local_queue_test_evidence()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some((
+            window_pid,
+            service_pid,
+            explicit,
+            forms.iter().copied().collect(),
+        ));
+    }
+
+    /// 仅夹具的本地队列形态准入证据（**字符串入口**，供集成测试使用）。
+    ///
+    /// 集成测试是独立 crate，无法命名 crate 私有的 [`WindowsLocalQueueForm`]
+    /// （`windows_admission` 不对外导出）；本入口只接受稳定形态词
+    /// `steer` / `prioritize` / `rebind`，映射为枚举后复用
+    /// [`Self::set_windows_local_queue_evidence_for_tests`]，与枚举入口语义完全一致。
+    ///
+    /// 任一词不在白名单 → **整批不登记并直接返回**（fail-closed）：拼写错误不能
+    /// 把任何一个形态放行，也不会产生「部分登记」的歧义结果。该缝只在测试
+    /// feature 下编入，生产默认构建不存在，因而不能绕过
+    /// `windows_admission::local_queue_registry`。
+    #[cfg(feature = "opencode-coordinator-tests")]
+    pub fn set_windows_local_queue_evidence_for_tests_forms(
+        &self,
+        window_pid: u32,
+        service_pid: u32,
+        explicit: bool,
+        forms: &[&str],
+    ) {
+        let mut mapped = Vec::with_capacity(forms.len());
+        for form in forms {
+            match *form {
+                "steer" => mapped.push(WindowsLocalQueueForm::Steer),
+                "prioritize" => mapped.push(WindowsLocalQueueForm::Prioritize),
+                "rebind" => mapped.push(WindowsLocalQueueForm::Rebind),
+                // 非法形态词：整批不登记，保持 fail-closed。
+                _ => return,
+            }
+        }
+        self.set_windows_local_queue_evidence_for_tests(window_pid, service_pid, explicit, &mapped);
+    }
+
+    /// 仅测试：暴露准入判据，便于夹具断言 worker 是否具备启动条件。
+    #[cfg(feature = "opencode-coordinator-tests")]
+    pub fn windows_native_entry_available_for_tests(&self) -> bool {
+        self.windows_native_entry_available()
+    }
+
+    /// 真实写就绪：本代 HTTP 监听已 bound 且 outbox worker 已为本代启动。
+    /// 只回答运行态事实，不替代逐操作能力/契约/桥归属判定。
+    pub(crate) fn windows_bound_ready(&self) -> Option<u64> {
+        let token = self.http_bound_token();
+        if token == 0 {
+            return None;
+        }
+        let ready = self
+            .outbox_runtime()
+            .ready_token
+            .load(std::sync::atomic::Ordering::SeqCst);
+        (ready == token).then_some(token)
+    }
+
+    /// 仅测试/夹具：只读探针，等价于 `windows_bound_ready().is_some()`。
+    /// 集成测试用它轮询生产 outbox worker 是否已为本代监听启动。
+    #[cfg(any(test, feature = "opencode-coordinator-tests"))]
+    pub fn windows_bound_ready_for_tests(&self) -> bool {
+        self.windows_bound_ready().is_some()
+    }
+
+    pub(crate) fn windows_native_entry_available(&self) -> bool {
+        #[cfg(feature = "opencode-coordinator-tests")]
+        if self
+            .inner
+            .windows_send_test_evidence
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_some()
+        {
+            return true;
+        }
+        // 生产：只有「当前构建组合已登记产品级归属证据」才允许启动 outbox worker。
+        // 登记表为空时恒 false——这是 fail-closed，不是平台门。
+        //
+        // 本判据只回答「该构建组合的写机制是否可能可用」，**不是**某个窗口/某次
+        // 操作的准入结论，也不得单独冒充 injectable：逐操作事实由统一 Hub 判定
+        // (`windows_hub_decision`) 按明确窗、已证服务、实际操作与本代 ready 计算。
+        !crate::services::opencode_native::windows_admission::registry().is_empty()
+    }
+
+    /// 既有动作行缺 Windows 冻结依据；**新动作**（行不存在）不算缺失，首次派发时
+    /// 会按当前核验的窗口写入绑定。
+    #[cfg(windows)]
+    pub fn windows_existing_action_binding_missing(&self, action_id: &str) -> bool {
+        self.store()
+            .with(|conn| {
+                conn.query_row(
+                    "SELECT COALESCE((SELECT windows_send_binding IS NULL                        FROM opencode_native_actions WHERE action_id = ?1), 0)",
+                    [action_id],
+                    |row| row.get::<_, bool>(0),
+                )
+                .unwrap_or(false)
+            })
+    }
+
+    /// 该 actionId 是否已存在但属于另一设备（用于与「不存在 ID」同形拒绝，
+    /// 不给非属主存在性预言机）。
+    #[cfg(windows)]
+    pub fn windows_action_owned_by_other(&self, device_id: &str, action_id: &str) -> bool {
+        self.store().with(|conn| {
+            conn.query_row(
+                "SELECT device_id <> ?2 FROM opencode_native_actions WHERE action_id = ?1",
+                [action_id, device_id],
+                |row| row.get::<_, bool>(0),
+            )
+            .unwrap_or(false)
+        })
+    }
+
+    /// 目标行是否缺少可恢复的 Windows 冻结依据；缺省/读取失败一律视为缺失。
+    #[cfg(windows)]
+    pub fn windows_frozen_binding_missing(&self, action_id: &str) -> bool {
+        self.store()
+            .with(|conn| {
+                conn.query_row(
+                    "SELECT windows_send_binding IS NULL FROM opencode_native_actions                      WHERE action_id = ?1",
+                    [action_id],
+                    |row| row.get::<_, bool>(0),
+                )
+                .unwrap_or(true)
+            })
+    }
+
+    /// 纯文本 Queue Send 的**机制级**入口候选（send-info / outbox worker 启动共用）。
+    ///
+    /// 它只回答「本构建是否存在可进入的纯文本发送入口」，**不是**逐窗/逐操作的
+    /// injectable 结论：真正的准入由统一 Hub 判定按明确窗、已证服务、实际操作与
+    /// 本代 ready 计算。send-info 的逐会话回答必须消费 `/view` 的
+    /// `windowsAdmissionEvidence`（见 Task 1 的最小改法清单）。
+    #[cfg(windows)]
+    pub fn windows_text_send_supported(&self) -> bool {
+        self.windows_native_entry_available()
+            && super::super::actions::windows_text_send_entry_supported()
+    }
+
+    /// 无快照时的读能力声明（单一来源；/view 与带 `windowIdentity` 的 send-info 共用）。
+    ///
+    /// `read_action_list` / `confirm_unknown` / `reselect` 已按 **Windows 逐窗已核验
+    /// 路径**开放（三者都只在明确选中窗口 + 已证服务后产生）：动作清单、死代际未知
+    /// 确认与换代后逐窗重选由 P3-2 落地。`read_outbox` 随 P3-3 开放：逐窗忙时队列
+    /// 面板只读 `outbox_view`（本地账本 + 逐窗 CAS 凭据），不代表任何上游定向读；
+    /// `reconnect_command` 保持 false，托管 A 不需要桌面重连命令。`verify_action`
+    /// 与 `read_agents`（由契约能力细化）沿用原语义。
+    #[cfg(windows)]
+    pub fn windows_read_capabilities_default() -> super::super::types::NativeReadCapabilities {
+        super::super::types::NativeReadCapabilities {
+            read_agents: false,
+            read_action_list: true,
+            read_outbox: true,
+            verify_action: true,
+            confirm_unknown: true,
+            reselect: true,
+            reconnect_command: false,
+        }
+    }
+
+    /// 安装级 HMAC 密钥。测试、协调器与调试构建使用固定注入密钥，绝不访问系统
+    /// 凭据库；正式 release 构建才从 Credential Manager 读取或一次性发布。
+    #[cfg(windows)]
+    fn windows_binding_key(&self) -> Result<Arc<zeroize::Zeroizing<[u8; 32]>>, NativeError> {
+        #[cfg(any(test, feature = "opencode-coordinator-tests", debug_assertions))]
+        {
+            Ok(Arc::new(zeroize::Zeroizing::new([0x42u8; 32])))
+        }
+        #[cfg(all(
+            not(test),
+            not(feature = "opencode-coordinator-tests"),
+            not(debug_assertions)
+        ))]
+        {
+            let mut cache = self
+                .inner
+                .windows_binding_key
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if let Some(key) = cache.as_ref() {
+                return Ok(Arc::clone(key));
+            }
+            let key = super::super::binding_key_windows::load_or_create(self.store())
+                .map_err(|_| super::super::attribution_evidence::unproven_error())?;
+            *cache = Some(Arc::clone(&key));
+            Ok(key)
+        }
+    }
+
+    /// v2 冻结证据：安装级密钥下的口令值指纹，与首发包终验、冷恢复共用同一算法。
+    #[cfg(windows)]
+    fn windows_credential_v2(&self, descriptor: &ServiceDescriptor) -> Result<String, NativeError> {
+        let key = self.windows_binding_key()?;
+        Ok(super::super::binding_key::credential_fingerprint(
+            &key,
+            descriptor.endpoint.as_str(),
+            descriptor.password.as_str(),
+        ))
+    }
+
+    /// 统一 Windows Hub 判定（**唯一**写准入判据）。输入为已证事实：明确选中的
+    /// 窗口、已证服务（描述符 + 接收方创建代际）、实际操作与本代消费者 ready。
+    ///
+    /// 保留 argv 区分 A（托管）/显式登记 B1/独立 B1：启动形态只由窗口参数得出，
+    /// 不按 `descriptor.explicit` 这一个凭据来源反推；服务拓扑仍按实际接收服务
+    /// 是否来自显式连接。同 SID 的其它窗口不能代签（`selected_window_unique`）。
+    /// `generation_ready` 只是消费者状态，**不能**授权：它不参与 `admitted` 的成立。
+    #[allow(clippy::too_many_arguments)]
+    fn windows_hub_decision(
+        &self,
+        session_id: &str,
+        window: &super::super::binding_gate::LockedWindow,
+        window_creation: u64,
+        descriptor: &ServiceDescriptor,
+        peer: VerifiedPeer,
+        openapi: &Value,
+        operation: NativeOperationId,
+        generation_ready: bool,
+    ) -> crate::services::opencode_native::windows_admission::WindowsHubDecision {
+        self.windows_hub_scope(
+            session_id,
+            window,
+            window_creation,
+            descriptor,
+            peer,
+            openapi,
+            generation_ready,
+        )
+        .decision(operation)
+    }
+
+    /// 统一 Windows Hub 的**本地队列形态**判定（与 [`Self::windows_hub_decision`]
+    /// 共用同一事实构造与 `generation_ready` 语义；逐形态走独立登记表）。
+    #[allow(clippy::too_many_arguments)]
+    fn windows_hub_decision_local(
+        &self,
+        session_id: &str,
+        window: &super::super::binding_gate::LockedWindow,
+        window_creation: u64,
+        descriptor: &ServiceDescriptor,
+        peer: VerifiedPeer,
+        openapi: &Value,
+        form: WindowsLocalQueueForm,
+        generation_ready: bool,
+    ) -> crate::services::opencode_native::windows_admission::WindowsHubDecision {
+        self.windows_hub_scope(
+            session_id,
+            window,
+            window_creation,
+            descriptor,
+            peer,
+            openapi,
+            generation_ready,
+        )
+        .decision_local(form)
+    }
+
+    fn windows_write_admitted(
+        &self,
+        binding: &WindowsReadSubscription,
+        openapi: &Value,
+        operation: NativeOperationId,
+    ) -> bool {
+        if self.inner.isolated_observation_unavailable() {
+            return false;
+        }
+        #[cfg(feature = "opencode-coordinator-tests")]
+        if self
+            .inner
+            .windows_send_test_evidence
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .is_some_and(|(window_pid, service_pid, explicit, operations)| {
+                *window_pid == binding.key.pid
+                    && *service_pid == binding.evidence.peer.pid
+                    && *explicit == binding.source.descriptor.explicit
+                    && operations.contains(&operation)
+            })
+        {
+            return true;
+        }
+        // 逐操作判定与只读取证共用同一事实构造；ready 只作为消费者状态带入结论。
+        self.windows_hub_decision(
+            &binding.key.session_id,
+            &binding.evidence.window,
+            binding.evidence.creation,
+            &binding.source.descriptor,
+            binding.evidence.peer,
+            openapi,
+            operation,
+            self.windows_bound_ready().is_some(),
+        )
+        .admitted
+    }
+
+    /// 本地队列形态（Steer / PrioritizeOutbox / RebindOutbox）的写准入薄包装。
+    ///
+    /// 从 [`DispatchSnapshot`] 经**同一份** [`Self::windows_action_binding`] 解析绑定
+    /// （不复制快照字段、不重建证据），再以独立子登记表判定
+    /// [`Self::windows_write_admitted_local`]。任何绑定/契约读取失败一律
+    /// fail-closed 返回 `false`：Queue `Send` 的登记与这里的三个形态互不替代。
+    pub(in crate::services::opencode_native) async fn windows_local_queue_write_admitted(
+        &self,
+        snapshot: &DispatchSnapshot,
+        form: WindowsLocalQueueForm,
+    ) -> bool {
+        let Ok(binding) = self.windows_action_binding(snapshot) else {
+            return false;
+        };
+        let Ok(openapi) = binding.source.client.read_json(OPENAPI_PATH, &[]).await else {
+            return false;
+        };
+        self.windows_write_admitted_local(&binding, &openapi, form)
+    }
+
+    /// 本地队列形态的写准入（Steer / PrioritizeOutbox / RebindOutbox）。
+    ///
+    /// 与 [`Self::windows_write_admitted`] 平行但**互不借用**：Queue `Send` 的登记
+    /// 不会放行任一本地形态；本地形态只查独立子登记表。其余门禁（isolated 观察、
+    /// 唯一选窗、双方创建代际、桥/claim/同连接终验）完全一致。
+    pub(in crate::services::opencode_native) fn windows_write_admitted_local(
+        &self,
+        binding: &WindowsReadSubscription,
+        openapi: &Value,
+        form: WindowsLocalQueueForm,
+    ) -> bool {
+        if self.inner.isolated_observation_unavailable() {
+            return false;
+        }
+        #[cfg(feature = "opencode-coordinator-tests")]
+        if windows_local_queue_test_evidence()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .is_some_and(|(window_pid, service_pid, explicit, forms)| {
+                *window_pid == binding.key.pid
+                    && *service_pid == binding.evidence.peer.pid
+                    && *explicit == binding.source.descriptor.explicit
+                    && forms.contains(&form)
+            })
+        {
+            return true;
+        }
+        self.windows_hub_decision_local(
+            &binding.key.session_id,
+            &binding.evidence.window,
+            binding.evidence.creation,
+            &binding.source.descriptor,
+            binding.evidence.peer,
+            openapi,
+            form,
+            self.windows_bound_ready().is_some(),
+        )
+        .admitted
+    }
+
+    /// 一次已证目标上的 Windows Hub 事实快照。构造期完成进程创建代际、argv 形态、
+    /// 服务拓扑、双构建 SHA 与契约摘要取证；逐操作判定只做纯匹配，不再重复 I/O。
+    /// **摘要/判定都不是写授权**，正式写仍须桥确认、claim 与同连接终验。
+    #[allow(clippy::too_many_arguments)]
+    fn windows_hub_scope(
+        &self,
+        session_id: &str,
+        window: &super::super::binding_gate::LockedWindow,
+        window_creation: u64,
+        descriptor: &ServiceDescriptor,
+        peer: VerifiedPeer,
+        openapi: &Value,
+        generation_ready: bool,
+    ) -> WindowsHubScope {
+        let creations_current = || {
+            super::super::windows_target::process_creation(window.pid) == Some(window_creation)
+                && super::super::windows_target::process_creation(peer.pid) == Some(peer.creation)
+        };
+        // 启动形态只从窗口 argv 得出；argv 不可证 = 形态未知（判定拒绝）。
+        let launch_form = match windows_explicit_endpoint(window.pid) {
+            Ok(None) => super::super::windows_target::windows_launch_form(peer.address, None),
+            Ok(Some(endpoint)) => {
+                windows_socket_addr(&endpoint, peer.address.ip()).and_then(|address| {
+                    super::super::windows_target::windows_launch_form(peer.address, Some(address))
+                })
+            }
+            Err(_) => None,
+        };
+        let selected_window_unique = {
+            let opened = self.windows_opened_sessions(Some(session_id));
+            selected_window_identity(&opened, Some((window, window_creation))).is_ok()
+        };
+        let tui_sha256 = self
+            .inner
+            .tui_binary_sha_cached(window.pid, window.started_at_ms);
+        let service_sha256 = self
+            .inner
+            .service_binary_sha_cached(peer.pid, descriptor.runtime.started_at_ms);
+        let contract_sha256 = super::super::client::contract_sha256(openapi);
+        // 取证读取之后再核对一次双方创建代际；中间换代则本次事实不成立。
+        let service_creation_matches = creations_current();
+        WindowsHubScope {
+            window: window.clone(),
+            window_creation,
+            service_pid: peer.pid,
+            service_creation: peer.creation,
+            launch_form,
+            service_topology: if descriptor.explicit {
+                "independent"
+            } else {
+                "registered"
+            },
+            tui_sha256,
+            service_sha256,
+            contract_sha256: Some(contract_sha256),
+            selected_window_unique,
+            service_creation_matches,
+            generation_ready,
+        }
+    }
+
+    /// 一次已证目标上的只读权威核验：完成动作绑定、唯一选窗、契约能力、逐操作
+    /// 准入与桥会话确认，并从同一份证据构造完整逐窗路由键。**零 DB 写**；产出的
+    /// seed 只能经本模块的 `verify/claim_or_verify` 落成写权。
+    pub(in crate::services::opencode_native) async fn windows_action_authority_seed(
+        &self,
+        snapshot: &DispatchSnapshot,
+        operation: NativeOperationId,
+    ) -> Result<WindowsVerifiedRouteSeed, NativeError> {
+        let binding = self.windows_action_binding(snapshot)?;
+        let evidence = &binding.evidence;
+        let target = &snapshot.target;
+        let project_id = evidence
+            .project_id
+            .as_deref()
+            .filter(|value| !value.is_empty())
+            .ok_or_else(source_changed)?;
+        let openapi = binding.source.client.read_json(OPENAPI_PATH, &[]).await?;
+        if !self.windows_dispatch_unique(&binding)
+            || !evaluate_contract(&openapi)
+                .get(&operation)
+                .is_some_and(|capability| capability.allowed)
+            || !self.windows_write_admitted(&binding, &openapi, operation)
+        {
+            return Err(super::super::attribution_evidence::unproven_error());
+        }
+        // 与上传签发共用同一条实时桥确认判据（`windows_confirm_upload_binding`）：
+        // 桥未确认/失效与确认后绑定、唯一窗、订阅漂移都受控拒绝。
+        self.windows_confirm_upload_binding(&binding, target)
+            .await?;
+        // 完整窗键只从同一次已核验绑定构造；任一必需字段缺失即拒绝，不用空值或
+        // SID 代替窗身份。
+        let identity = crate::monitor::opencode_observation::windows_window_key(
+            &evidence.window,
+            evidence.creation,
+        );
+        let boot = evidence
+            .window
+            .boot
+            .as_deref()
+            .filter(|value| !value.is_empty())
+            .ok_or_else(source_changed)?;
+        let window_creation = i64::try_from(evidence.creation).map_err(|_| source_changed())?;
+        if identity.is_empty()
+            || evidence.window.pid == 0
+            || evidence.creation == 0
+            || evidence.peer.creation == 0
+            || evidence.window.started_at_ms <= 0
+            || evidence.location.is_empty()
+            || target.session_id.is_empty()
+            || target.runtime.service_id.is_empty()
+            || target.runtime.pid == 0
+            || target.runtime.started_at_ms <= 0
+            || target.directory.as_os_str().is_empty()
+        {
+            return Err(source_changed());
+        }
+        let key = crate::database::dao::opencode_windows_window_routes::RouteKey {
+            session_id: target.session_id.clone(),
+            window_identity: identity,
+            window_pid: i64::from(evidence.window.pid),
+            window_creation,
+            window_boot: boot.to_owned(),
+        };
+        // 先取走仍借用 binding 的字段，再移动 binding 进 seed（避免移动后借用）。
+        let window = evidence.window.clone();
+        let window_started_at_ms = evidence.window.started_at_ms;
+        let location = evidence.location.clone();
+        let peer = evidence.peer;
+        let project_id = project_id.to_owned();
+        let contract_sha256 = super::super::client::contract_sha256(&openapi);
+        Ok(WindowsVerifiedRouteSeed {
+            binding,
+            key,
+            window,
+            window_started_at_ms,
+            target: target.clone(),
+            peer,
+            location,
+            project_id,
+            contract_sha256,
+        })
+    }
+
+    /// 只读复核持久化的逐窗路由：缺行/字段不符/非 active/版本<=0 一律 fail closed，
+    /// **绝不建行**；并复核动作绑定仍唯一且订阅仍是当前代。
+    pub(in crate::services::opencode_native) fn verify_persisted_window_route_in_tx(
+        &self,
+        conn: &rusqlite::Connection,
+        seed: &WindowsVerifiedRouteSeed,
+    ) -> Result<VerifiedWindowRoute, NativeError> {
+        let row =
+            crate::database::dao::opencode_windows_window_routes::get_window_route(conn, &seed.key)
+                .map_err(|_| source_changed())?
+                .ok_or_else(window_route_not_owned)?;
+        let route = verified_window_route_from_row(
+            &row,
+            &seed.key,
+            &seed.window,
+            seed.window_started_at_ms,
+            &seed.target,
+            seed.peer,
+            &seed.location,
+            &seed.project_id,
+        )
+        .ok_or_else(window_route_not_owned)?;
+        if !self.windows_dispatch_unique(&seed.binding)
+            || !self.windows_subscription_current(&seed.binding)
+        {
+            return Err(source_changed());
+        }
+        Ok(route)
+    }
+
+    /// 事务内首次认领或复核既有逐窗路由：仅 INSERT-if-absent（零改写）后按同一
+    /// 证据全等复核；已存在但不匹配或非 active ⇒ `window_route_not_owned()`，不改行。
+    pub(in crate::services::opencode_native) fn claim_or_verify_window_route_in_tx(
+        &self,
+        tx: &rusqlite::Transaction<'_>,
+        seed: &WindowsVerifiedRouteSeed,
+        now_ms: i64,
+    ) -> Result<(VerifiedWindowRoute, bool), NativeError> {
+        let candidate = crate::database::dao::opencode_windows_window_routes::RouteCandidate {
+            window_started_at_ms: seed.window_started_at_ms,
+            anchor_route_version: 1,
+            service_id: seed.target.runtime.service_id.clone(),
+            runtime_pid: i64::from(seed.target.runtime.pid),
+            runtime_started_at_ms: seed.target.runtime.started_at_ms,
+            service_creation: i64::try_from(seed.peer.creation)
+                .map_err(|_| window_route_not_owned())?,
+            directory: seed.target.directory.to_string_lossy().into_owned(),
+            normalized_address: seed.peer.address.to_string(),
+            location: seed.location.clone(),
+            project_id: Some(seed.project_id.clone()),
+            route_state: "active".to_owned(),
+            expected_version: None,
+            now: now_ms,
+        };
+        let created =
+            crate::database::dao::opencode_windows_window_routes::create_window_route_if_absent(
+                tx, &seed.key, &candidate,
+            )
+            .map_err(|_| source_changed())?;
+        let route = self.verify_persisted_window_route_in_tx(tx, seed)?;
+        Ok((route, created))
+    }
+
+    /// 已持久化路由的只读权威形态：seed + 行复核，返回路由与原契约摘要。
+    pub(in crate::services::opencode_native) async fn windows_action_authority(
+        &self,
+        snapshot: &DispatchSnapshot,
+        operation: NativeOperationId,
+    ) -> Result<(VerifiedWindowRoute, String), NativeError> {
+        let seed = self
+            .windows_action_authority_seed(snapshot, operation)
+            .await?;
+        let route = self
+            .store()
+            .try_with(|conn| self.verify_persisted_window_route_in_tx(conn, &seed))
+            .ok_or_else(source_changed)?
+            .map_err(|_| source_changed())?;
+        Ok((route, seed.contract_sha256().to_owned()))
+    }
+
+    /// Send 入口只能从已发布的窗口绑定取目标。只读或失效令牌不得触发裸 SID 发现。
+    pub(in crate::services::opencode_native) async fn windows_send_snapshot(
+        &self,
+        session_id: &str,
+        binding_token: &str,
+    ) -> Result<DispatchSnapshot, NativeError> {
+        self.windows_action_snapshot(session_id, binding_token, NativeOperationId::Send)
+            .await
+    }
+
+    pub(in crate::services::opencode_native) async fn windows_action_snapshot(
+        &self,
+        session_id: &str,
+        binding_token: &str,
+        operation: NativeOperationId,
+    ) -> Result<DispatchSnapshot, NativeError> {
+        if binding_token.is_empty() {
+            return Err(source_changed());
+        }
+        let (binding, target) = {
+            let state = self.inner.state_lock();
+            let epoch = self.inner.epoch();
+            let mut entries = state.windows_sources.iter().flat_map(|(runtime, slot)| {
+                slot.entries.iter().filter_map(move |(key, entry)| {
+                    let snapshot = entry.snapshot.as_ref()?;
+                    if key.session_id != session_id || snapshot.binding_token != binding_token {
+                        return None;
+                    }
+                    let evidence = slot.windows.get(key)?.clone();
+                    Some((
+                        WindowsReadSubscription {
+                            runtime: runtime.clone(),
+                            key: key.clone(),
+                            revision: slot.revision,
+                            epoch,
+                            source: Arc::clone(&slot.source),
+                            binding: binding_token.to_owned(),
+                            evidence,
+                        },
+                        snapshot.target.clone(),
+                    ))
+                })
+            });
+            let selected = entries.next().ok_or_else(source_changed)?;
+            if entries.next().is_some() {
+                return Err(source_changed());
+            }
+            selected
+        };
+        if binding.evidence.project_id.is_none()
+            || !self.windows_dispatch_unique(&binding)
+            || !self.windows_subscription_current(&binding)
+        {
+            return Err(source_changed());
+        }
+        let openapi = binding.source.client.read_json(OPENAPI_PATH, &[]).await?;
+        let capabilities = evaluate_contract(&openapi);
+        if !capabilities
+            .get(&operation)
+            .is_some_and(|capability| capability.allowed)
+            || !self.windows_write_admitted(&binding, &openapi, operation)
+        {
+            return Err(super::super::attribution_evidence::unproven_error());
+        }
+        let mut snapshot = self.windows_dispatch_snapshot(binding, &target).await?;
+        snapshot.capabilities = capabilities;
+        Ok(snapshot)
+    }
+
+    pub(in crate::services::opencode_native) async fn windows_queued_send_snapshot(
+        &self,
+        frozen: &str,
+        row: &crate::database::dao::opencode_actions::ActionRow,
+        command: &super::super::types::NativeCommand,
+    ) -> Result<DispatchSnapshot, NativeError> {
+        let saved: WindowsSendBinding =
+            serde_json::from_str(frozen).map_err(|_| source_changed())?;
+        // v1 只有无密钥口令摘要，不能作为写续派证据；原 ID 只读核对另走读路径。
+        if saved.version != 2
+            || saved.project_id.as_deref().is_none_or(str::is_empty)
+            || !saved
+                .credential
+                .as_deref()
+                .is_some_and(|value| value.starts_with("v2:"))
+            || !match &command.operation {
+                super::super::types::NativeOperation::Send(send) => {
+                    row.operation == "send"
+                        && send.delivery == super::super::types::DeliveryKind::Queue
+                }
+                super::super::types::NativeOperation::RebindOutbox(_) => {
+                    row.operation == "rebind_outbox"
+                }
+                _ => false,
+            }
+            || row.session_id != command.session_id
+            || row.session_id != saved.target.session_id
+            || row.service_id != saved.target.runtime.service_id
+            || row.runtime_pid != i64::from(saved.target.runtime.pid)
+            || row.runtime_started_at_ms != saved.target.runtime.started_at_ms
+            || std::path::Path::new(&row.directory) != saved.target.directory
+        {
+            return Err(source_changed());
+        }
+        let readback = self.windows_read_frozen_send(&saved.target, frozen).await?;
+        let snapshot = match self
+            .windows_send_snapshot(&row.session_id, &readback.binding_token)
+            .await
+        {
+            Ok(snapshot) => snapshot,
+            Err(_) => {
+                // 冷缓存：重建后没有已发布的窗口绑定。先用只读核验确认「原窗口 + 原服务
+                // 代际 + 原作用域」仍成立；后续读取、绑定与发布全部消费核验返回的同一份
+                // 证据，绝不无锚重发现。旧队列项不得自行把新绑定写进共享投影。
+                let mut card =
+                    super::super::actions::session_card(&row.session_id, &saved.location);
+                card.pid = saved.window.pid;
+                // 派发用途：只接受 v2 证据；v1 旧行在这里保持待核对，绝不续派。
+                let verified = self
+                    .windows_verify_frozen_scope(&card, &saved, FrozenVerifyPurpose::Dispatch)
+                    .await?;
+                self.windows_send_snapshot_from_verified_target(&verified, &saved)
+                    .await?
+            }
+        };
+        if self.windows_send_binding(&snapshot, saved.route_version)? != frozen {
+            return Err(source_changed());
+        }
+        Ok(snapshot)
+    }
+
+    /// 发布前的只读核验：按冻结绑定的原窗口、原服务代际、原地址与凭据口令指纹确认
+    /// 目标仍是同一实例。返回的 descriptor/peer/窗口/作用域是后续唯一证据；任一不符
+    /// 即拒绝，且不发布、不认领、不派发。
+    ///
+    /// 凭据比对必须按**冻结版本与用途**区分（见 [`FrozenVerifyPurpose`]）：可证明的
+    /// v1 只用原算法与原本窗/服务证据做只读核对；v2 才核验安装级 HMAC 指纹；版本
+    /// 不明或凭据缺失一律保持未知，不补算旧记录成 v2。这里的指纹只证明「口令值与
+    /// 冻结值相同」，**不等于**上游同值重新签发，也不是 Windows Credential Manager
+    /// 已实跑的证明（测试/调试构建使用注入密钥，正式构建才走真实凭据库）。
+    async fn windows_verify_frozen_scope(
+        &self,
+        session: &Session,
+        saved: &WindowsSendBinding,
+        purpose: FrozenVerifyPurpose,
+    ) -> Result<VerifiedFrozenTarget, NativeError> {
+        use super::super::windows_target::process_creation;
+        if self.inner.isolated_observation_unavailable()
+            || process_creation(saved.window.pid) != Some(saved.window_creation)
+        {
+            return Err(source_changed());
+        }
+        let windows = self.windows_opened_sessions(Some(&saved.target.session_id));
+        let window =
+            selected_window_identity(&windows, Some((&saved.window, saved.window_creation)))?;
+        let (descriptor, peer, _) = self
+            .inner
+            .discover_windows_window(&saved.target.session_id, &saved.window)
+            .await?;
+        let credential_matches = match (purpose, saved.version) {
+            // v2：核验安装级凭据证据。只读与派发同口径；写权仍归 claim/终验链，
+            // 不因这段比对本身取得派发资格。
+            (_, 2) => {
+                saved.credential.as_deref()
+                    == Some(self.windows_credential_v2(&descriptor)?.as_str())
+            }
+            // v1：只有原算法（无密钥口令摘要）可证明的旧行，且只允许只读核对。
+            // 派发用途显式拒绝——即便调用方前置过滤漏检，共享接缝也不放宽。
+            (FrozenVerifyPurpose::ReadOnly, 1) => {
+                saved.credential.as_deref() == Some(legacy_credential_id(&descriptor).as_str())
+            }
+            // 版本不明/无原证据：保留未知，不补算、不猜。
+            _ => false,
+        };
+        if descriptor.runtime != saved.target.runtime
+            || descriptor.explicit != saved.explicit
+            || !credential_matches
+            || peer.creation != saved.service_creation
+            || peer.address != saved.service_address
+        {
+            return Err(source_changed());
+        }
+        if !session.project_path.is_empty() && session.project_path != saved.location {
+            return Err(source_changed());
+        }
+        let key = WindowsWindowKey {
+            session_id: saved.target.session_id.clone(),
+            pid: window.pid,
+            started_at_ms: saved.window.started_at_ms,
+            boot: window.boot.clone().ok_or_else(windows_target_unverified)?,
+        };
+        // 冻结作用域与首次发布同口径：窗口创建代际 + plugin boot + 服务接收方创建代际。
+        // 这里不安装来源、不推进 revision；旧任务后续只能复用这份证据。
+        let scope = format!(
+            "{}:{}:{}:{}:0",
+            key.pid, key.started_at_ms, key.boot, peer.creation
+        );
+        Ok(VerifiedFrozenTarget {
+            descriptor,
+            peer,
+            scope,
+            location: saved.location.clone(),
+            window: saved.window.clone(),
+            window_creation: saved.window_creation,
+        })
+    }
+
+    async fn windows_send_snapshot_from_verified_target(
+        &self,
+        verified: &VerifiedFrozenTarget,
+        saved: &WindowsSendBinding,
+    ) -> Result<DispatchSnapshot, NativeError> {
+        let inner = &self.inner;
+        let epoch = inner.epoch();
+        let runtime = verified.descriptor.runtime.clone();
+        let key = WindowsWindowKey {
+            session_id: saved.target.session_id.clone(),
+            pid: verified.window.pid,
+            started_at_ms: verified.window.started_at_ms,
+            boot: verified
+                .window
+                .boot
+                .clone()
+                .ok_or_else(windows_target_unverified)?,
+        };
+        // 窗口许可只覆盖「冻结核验 + 来源读取」这一段。取 Send 快照必须回到已发布绑定
+        // 入口，而该入口会对同一个 key 再取同一把许可——这里继续持锁就是自锁。
+        let read_permit = inner.windows_read_permit(&key).lock_owned().await;
+        #[cfg(feature = "opencode-coordinator-tests")]
+        self.pass_windows_frozen_verify_hold().await;
+        if !inner.ensure_epoch(epoch).is_ok()
+            || !inner.windows_window_observed(
+                &saved.target.session_id,
+                &verified.window,
+                verified.window_creation,
+                verified.peer,
+            )
+            || !inner.windows_descriptor_current(
+                &verified.descriptor,
+                verified.window.pid,
+                Some(verified.peer),
+            )
+        {
+            return Err(source_changed());
+        }
+        // 冷 worker 的读回路径不得预装来源：先确认槽内没有他者，再锁定原 revision。
+        // 有来源时必须是同一个 descriptor/peer；否则旧任务没有覆盖权。
+        // **先选定实际采用的 source/client，再读**：槽内已有同 descriptor/peer 的
+        // 来源时直接复用它，不要「新建 client 读一遍、再把返回值丢掉」。这样读取、
+        // 发布与后续派发全程是同一条连接，`Arc::ptr_eq` 与修订校验才有意义。
+        let (revision, existing_source) = {
+            let state = inner.state_lock();
+            inner.ensure_epoch(epoch)?;
+            match state.windows_sources.get(&runtime) {
+                Some(slot) => {
+                    if slot.source.client.is_invalidated()
+                        || slot.source.client.verified_peer() != Some(verified.peer)
+                        || !same_service_descriptor(&slot.source.descriptor, &verified.descriptor)
+                    {
+                        return Err(source_changed());
+                    }
+                    (slot.revision, Some(Arc::clone(&slot.source)))
+                }
+                None => (0, None),
+            }
+        };
+        let client = match existing_source.as_ref() {
+            Some(existing) => Arc::clone(&existing.client),
+            None => Arc::new(NativeClient::new_windows_at(
+                verified.descriptor.clone(),
+                verified.peer,
+            )?),
+        };
+        #[cfg(feature = "opencode-coordinator-tests")]
+        self.pass_windows_frozen_slot_selected_hold().await;
+        let openapi = client.read_json(OPENAPI_PATH, &[]).await?;
+        // 与 `/view` 同一纪律：共享来源只缓存**与窗口无关的契约事实**，写能力由
+        // 本窗证据在每次展示/执行时即时叠加，不把本窗 Hub 结论写回服务级来源。
+        let capabilities = evaluate_contract(&openapi);
+        if !capabilities.contains_key(&NativeOperationId::Send) {
+            // 该路径后续只负责读回已冻结的 Send 目标；契约不声明该操作即无证据。
+            return Err(super::super::attribution_evidence::unproven_error());
+        }
+        let source = Arc::new(Source {
+            descriptor: verified.descriptor.clone(),
+            client,
+            capabilities,
+        });
+        let mut session =
+            super::super::actions::session_card(&saved.target.session_id, &verified.location);
+        session.pid = verified.window.pid;
+        let raw = inner
+            .refresh_raw_from_source(
+                &session,
+                Some(&saved.target),
+                Arc::clone(&source),
+                Some(&verified.scope),
+            )
+            .await?;
+        // 仅测试：读取已完成（用的是本次选中的来源），此刻允许另一会话先占槽。
+        #[cfg(feature = "opencode-coordinator-tests")]
+        self.pass_windows_frozen_post_read_hold().await;
+        // 最后一道无锁发布闸：窗口仍 observe、原 descriptor 仍 current。槽内只允许
+        // 空槽或同一 descriptor/peer 的来源；任何替换来源都使本任务 source_changed，
+        // 零共享发布、零认领、零业务写。外部事实读取不能占用共用投影锁。
+        if !inner.windows_window_observed(
+            &saved.target.session_id,
+            &verified.window,
+            verified.window_creation,
+            verified.peer,
+        ) || !inner.windows_descriptor_current(
+            &verified.descriptor,
+            verified.window.pid,
+            Some(verified.peer),
+        ) {
+            return Err(source_changed());
+        }
+        {
+            let state = inner.state_lock();
+            inner.ensure_epoch(epoch)?;
+            if state.windows_sources.get(&runtime).is_some_and(|slot| {
+                slot.source.client.is_invalidated()
+                    || slot.source.client.verified_peer() != Some(verified.peer)
+                    || !same_service_descriptor(&slot.source.descriptor, &verified.descriptor)
+            }) {
+                return Err(source_changed());
+            }
+        }
+        // install 返回的是**实际采用的那个** source/client：可能就是我们刚读的来源，
+        // 也可能是并发进入的另一个会话先占下的槽内来源。
+        let (installed_source, revision) =
+            inner.install_windows_source(source, epoch, Some(revision))?;
+        // 读到的是 A、最终采用的确是 B 时，禁止改写读取产物的来源身份来「凑」校验——
+        // 那等于给旧结果贴新连接的标签，`Arc::ptr_eq` 也就不再证明任何事。这里用
+        // **实际采用的来源重新读取**，后续发布与派发才真的绑在这条连接上。
+        let raw = if Arc::ptr_eq(&installed_source.client, &raw.source_client) {
+            raw
+        } else {
+            let retry = inner
+                .refresh_raw_from_source(
+                    &session,
+                    Some(&saved.target),
+                    Arc::clone(&installed_source),
+                    Some(&verified.scope),
+                )
+                .await?;
+            // 重读后仍须是实际采用的那条连接，否则说明读取期间来源又变了。
+            if !Arc::ptr_eq(&installed_source.client, &retry.source_client) {
+                return Err(source_changed());
+            }
+            retry
+        };
+        if raw.native_project_id != saved.project_id {
+            return Err(source_changed());
+        }
+        let project_id = raw.native_project_id.clone();
+        let snapshot = HubInner::snapshot_from_raw(raw);
+        let evidence = ReadEvidence {
+            window: verified.window.clone(),
+            creation: verified.window_creation,
+            peer: verified.peer,
+            scope: verified.scope.clone(),
+            location: verified.location.clone(),
+            project_id,
+            // 与首次发送同一构造器：窗口身份只取本窗观察键（RouteKey 同源）。
+            window_identity: verified_route_key(
+                &saved.target.session_id,
+                &verified.window,
+                verified.window_creation,
+            )
+            .map(|route| route.window_identity),
+            published_at: std::time::Instant::now(),
+        };
+        let view = inner.commit_windows_for_device(
+            &runtime,
+            &key,
+            revision,
+            snapshot,
+            epoch,
+            false,
+            true,
+            None,
+            Some(evidence),
+        )?;
+        // 冻结段到此结束：先显式释放窗口许可，再回到已发布绑定入口取 Send 快照。
+        // 该入口自己会对同一个 key 取同一把许可，继续持锁就是自锁（worker 会永远
+        // 停在 queued 且 reasonCode 为空）。来源、代际和 CAS 校验都不放松。
+        drop(read_permit);
+        self.windows_send_snapshot(&saved.target.session_id, &view.binding_token)
+            .await
+    }
+
+    pub(in crate::services::opencode_native) async fn windows_read_frozen_send(
+        &self,
+        target: &NativeTarget,
+        frozen: &str,
+    ) -> Result<DispatchSnapshot, NativeError> {
+        let saved: WindowsSendBinding =
+            serde_json::from_str(frozen).map_err(|_| source_changed())?;
+        // v1 只允许只读核对；v2 是可续派证据。两者都必须对得上原目标。
+        if !(saved.version == 1 || saved.version == 2) || saved.target != *target {
+            return Err(source_changed());
+        }
+        // 密钥加载在状态锁之外完成，避免持锁期间触碰凭据库/数据库。
+        let v2_key = match saved.version {
+            2 => Some(self.windows_binding_key()?),
+            _ => None,
+        };
+        let token = (|| {
+            let state = self.inner.state_lock();
+            let slot = state.windows_sources.get(&target.runtime)?;
+            let mut matches = slot.entries.iter().filter_map(|(key, entry)| {
+                let evidence = slot.windows.get(key)?;
+                let current = entry.snapshot.as_ref()?;
+                let credential_matches = match (saved.version, v2_key.as_deref()) {
+                    (1, _) => {
+                        saved.credential.as_deref()
+                            == Some(legacy_credential_id(&slot.source.descriptor).as_str())
+                    }
+                    (2, Some(binding_key)) => {
+                        saved.credential.as_deref()
+                            == Some(
+                                super::super::binding_key::credential_fingerprint(
+                                    binding_key,
+                                    slot.source.descriptor.endpoint.as_str(),
+                                    slot.source.descriptor.password.as_str(),
+                                )
+                                .as_str(),
+                            )
+                    }
+                    _ => false,
+                };
+                (current.target == *target
+                    && evidence.window == saved.window
+                    && evidence.creation == saved.window_creation
+                    && evidence.peer.creation == saved.service_creation
+                    && evidence.peer.address == saved.service_address
+                    && slot.source.descriptor.explicit == saved.explicit
+                    && credential_matches
+                    && evidence.location == saved.location)
+                    .then(|| (key.clone(), current.binding_token.clone(), evidence.clone()))
+            });
+            let (key, binding, evidence) = matches.next()?;
+            if matches.next().is_some() {
+                return None;
+            }
+            Some(WindowsReadSubscription {
+                runtime: target.runtime.clone(),
+                key,
+                revision: slot.revision,
+                epoch: self.inner.epoch(),
+                source: Arc::clone(&slot.source),
+                binding,
+                evidence,
+            })
+        })();
+        match token {
+            Some(token) => self.windows_dispatch_snapshot(token, target).await,
+            None => self.windows_read_frozen_after_restart(&saved).await,
+        }
+    }
+
+    async fn windows_read_frozen_after_restart(
+        &self,
+        saved: &WindowsSendBinding,
+    ) -> Result<DispatchSnapshot, NativeError> {
+        use super::super::windows_target::process_creation;
+        let inner = &self.inner;
+        inner.ensure_live()?;
+        let epoch = inner.epoch();
+        let target = &saved.target;
+        if self.inner.isolated_observation_unavailable()
+            || process_creation(saved.window.pid) != Some(saved.window_creation)
+        {
+            return Err(source_changed());
+        }
+        let mut card = super::super::actions::session_card(&target.session_id, &saved.location);
+        card.pid = saved.window.pid;
+        // 与冷 worker 共用同一冻结核验/同步点；冷 verify 也消费其返回证据，不安装来源。
+        let _read_permit = inner
+            .windows_read_permit(&WindowsWindowKey {
+                session_id: target.session_id.clone(),
+                pid: saved.window.pid,
+                started_at_ms: saved.window.started_at_ms,
+                boot: saved
+                    .window
+                    .boot
+                    .clone()
+                    .ok_or_else(windows_target_unverified)?,
+            })
+            .lock_owned()
+            .await;
+        let verified = self
+            .windows_verify_frozen_scope(&card, saved, FrozenVerifyPurpose::ReadOnly)
+            .await?;
+        let (descriptor, peer) = (verified.descriptor, verified.peer);
+        let client = Arc::new(NativeClient::new_windows_at(descriptor.clone(), peer)?);
+        let openapi = client.read_json(OPENAPI_PATH, &[]).await?;
+        let capabilities = evaluate_contract(&openapi);
+        let source = Arc::new(Source {
+            descriptor,
+            client,
+            capabilities,
+        });
+        let raw = inner
+            .refresh_raw_from_source(
+                &card,
+                Some(target),
+                Arc::clone(&source),
+                Some(&verified.scope),
+            )
+            .await?;
+        if selected_window_identity(
+            &self.windows_opened_sessions(Some(&target.session_id)),
+            Some((&saved.window, saved.window_creation)),
+        )
+        .is_err()
+            || !inner.windows_window_observed(
+                &target.session_id,
+                &saved.window,
+                saved.window_creation,
+                peer,
+            )
+            || !inner.windows_descriptor_current(&source.descriptor, saved.window.pid, Some(peer))
+        {
+            return Err(source_changed());
+        }
+        // 证据代际必须来自**读取窗口**：epoch 在读取开始前捕获、读取完成后校验，
+        // 交给结算的就是这个被校验过的值。不得在终验之后重读当前 epoch —— 那会把
+        // 读取时所属的旧代际贴上读取之后才推进的新代际标签，让旧证据通过换代后
+        // 的结算核对。
+        inner.ensure_epoch(epoch)?;
+        // 仅测试：终验与构造返回证据之间的同步点（换代竞争只在这里发生）。
+        // 生产构建不持有该点，epoch 语义不变。
+        #[cfg(feature = "opencode-coordinator-tests")]
+        self.pass_windows_frozen_pre_return_hold().await;
+        // 只读核对不安装选窗、不刷新持久目标，也不为旧行重新取得派发权。
+        Ok(DispatchSnapshot {
+            source_client: raw.source_client,
+            read_epoch: epoch,
+            target: raw.target,
+            capabilities: raw.capabilities,
+            binding_token: raw.binding_token,
+            records: raw.records,
+            complete: raw.complete,
+            pending: raw.pending,
+            permissions_trusted: raw.permissions_trusted,
+            forms_unavailable: raw.forms_unavailable.clone(),
+            permissions_unavailable: raw.permissions_unavailable.clone(),
+            inbox: raw.inbox,
+        })
+    }
+
+    /// 非 Send 动作的逐窗只读回读：从账本冻结的队列身份恢复原窗目标，只走已验证的
+    /// 逐窗发现与只读投影，不安装来源、不发布投影、不取任何写准入。
+    ///
+    /// 身份缺字段（旧行没有 `window_identity`/`project_id`）或进程/窗口/服务任一代际
+    /// 不符即拒绝，保持未知；绝不回退到裸 SID 发现（`discover_for_session` 在生产
+    /// Windows 绑定门下本就拒绝）。热窗口复用已发布槽的来源与修订；冷窗口只在无槽时
+    /// 用临时来源。返回的快照、槽形态与原窗/服务代际锚供核对判据与结算终验共用。
+    #[cfg(windows)]
+    pub(in crate::services::opencode_native) async fn windows_scoped_readback(
+        &self,
+        identity: &crate::database::dao::opencode_outbox::WindowsQueueIdentity,
+        device: Option<&str>,
+        check: Option<&(dyn Fn() -> Result<(), NativeError> + Sync)>,
+    ) -> Result<WindowsScopedReadback, NativeError> {
+        use super::super::windows_target::process_creation;
+        let inner = &self.inner;
+        inner.ensure_live()?;
+        let epoch = inner.epoch();
+        let target = &identity.target;
+        let (window_identity, project_id) = match (
+            identity
+                .window_identity
+                .as_deref()
+                .filter(|id| !id.is_empty()),
+            identity.project_id.as_deref().filter(|id| !id.is_empty()),
+        ) {
+            (Some(window_identity), Some(project_id)) => (window_identity, project_id),
+            // 旧行没有完整逐窗身份：保持未知，不用裸 SID 猜窗。
+            _ => return Err(windows_target_unverified()),
+        };
+        if identity.window_pid == 0
+            || identity.window_started_at_ms <= 0
+            || identity.window_boot.is_empty()
+            || identity.window_creation == 0
+            || identity.service_creation == 0
+            || identity.location.is_empty()
+        {
+            return Err(windows_target_unverified());
+        }
+        if inner.isolated_observation_unavailable()
+            || process_creation(identity.window_pid) != Some(identity.window_creation)
+        {
+            return Err(source_changed());
+        }
+        let window = super::super::binding_gate::LockedWindow {
+            pid: identity.window_pid,
+            started_at_ms: identity.window_started_at_ms,
+            boot: Some(identity.window_boot.clone()),
+        };
+        let key = WindowsWindowKey {
+            session_id: target.session_id.clone(),
+            pid: window.pid,
+            started_at_ms: window.started_at_ms,
+            boot: identity.window_boot.clone(),
+        };
+        let _read_permit = inner.windows_read_permit(&key).lock_owned().await;
+        inner.windows_read_device_current_nowait(device)?;
+        // 取得许可后立即按请求级复核设备；失败即中止取证。
+        if let Some(check) = check {
+            check()?;
+        }
+        inner.ensure_epoch(epoch)?;
+        // 观察注册表仍能看到同一窗口（pid + 启动时刻 + boot + 创建代际 + window key）。
+        let opened = self.windows_opened_sessions(Some(&target.session_id));
+        let selected =
+            selected_window_identity(&opened, Some((&window, identity.window_creation)))?;
+        if selected.identity != window_identity {
+            return Err(source_changed());
+        }
+        // 发现阶段含 `/api/info` GET：发包前由许可后的检查覆核，期间用周期探针
+        // 覆盖可能的多步读取；响应交给判据前再查一次。
+        if let Some(check) = check {
+            check()?;
+        }
+        let (descriptor, peer, _) = with_periodic_device_check(
+            check,
+            inner.discover_windows_window(&target.session_id, &window),
+        )
+        .await?;
+        if let Some(check) = check {
+            check()?;
+        }
+        if descriptor.runtime != target.runtime
+            || peer.creation != identity.service_creation
+            || peer.address != identity.service_address
+            || !inner.windows_window_observed(
+                &target.session_id,
+                &window,
+                identity.window_creation,
+                peer,
+            )
+            || !inner.windows_descriptor_current(&descriptor, window.pid, Some(peer))
+        {
+            return Err(source_changed());
+        }
+        // 与原发布同形的窗口作用域串；refresh 再以 location/projectID 绑定检查，
+        // 目录或 project 不符整包拒绝（与 `windows_read_frozen_after_restart` 同源）。
+        let scope = format!(
+            "{}:{}:{}:{}:0",
+            key.pid, key.started_at_ms, key.boot, peer.creation
+        );
+        // 热读：已发布槽里有与原窗证据全等的条目时，必须复用同一来源（client 指针
+        // 与 revision），否则结算的 windows_settlement_current_locked 会因 ptr_eq 失败
+        // 而把有效证据误判成 binding_stale。同 runtime 有槽但条目不符 ⇒ 直接拒绝，
+        // 不能新建临时来源绕过槽换代核对。
+        let hot = {
+            let state = inner.state_lock();
+            let mut matches = state.windows_sources.values().filter_map(|slot| {
+                let entry = slot.entries.get(&key)?;
+                let evidence = slot.windows.get(&key)?;
+                let published = entry.snapshot.as_ref()?;
+                let same = slot.source.descriptor.runtime == target.runtime
+                    && !slot.source.client.is_invalidated()
+                    && published.target == *target
+                    && evidence.window == window
+                    && evidence.creation == identity.window_creation
+                    && evidence.peer.creation == identity.service_creation
+                    && evidence.peer.address == identity.service_address
+                    && evidence.location == identity.location
+                    && evidence.project_id.as_deref() == Some(project_id)
+                    && evidence.window_identity.as_deref() == Some(window_identity)
+                    && same_service_descriptor(&slot.source.descriptor, &descriptor);
+                same.then(|| (Arc::clone(&slot.source), slot.revision))
+            });
+            let found = matches.next();
+            if matches.next().is_some() {
+                return Err(source_changed());
+            }
+            found
+        };
+        let (source, slot_revision) = match hot {
+            Some((source, revision)) => (source, Some(revision)),
+            None => {
+                if inner
+                    .state_lock()
+                    .windows_sources
+                    .contains_key(&target.runtime)
+                {
+                    return Err(source_changed());
+                }
+                // 冷读：确认无槽才用临时来源；不得安装到共享表、不推进 revision。
+                // OpenAPI GET 同样受检（发包前检查由 read_json_checked 承担）。
+                let client = Arc::new(NativeClient::new_windows_at(descriptor.clone(), peer)?);
+                let openapi = read_json_readback(&client, OPENAPI_PATH, check).await?;
+                let capabilities = evaluate_contract(&openapi);
+                (
+                    Arc::new(Source {
+                        descriptor,
+                        client,
+                        capabilities,
+                    }),
+                    None,
+                )
+            }
+        };
+        let mut card = super::super::actions::session_card(&target.session_id, &identity.location);
+        card.pid = window.pid;
+        // 投影是多次 GET（info/session/消息分页/pending）：除每个 GET 的入口检查外，
+        // 周期设备探针在读取期间持续复核，撤权即中止本轮取证（不跨 await 持账本锁）。
+        if let Some(check) = check {
+            check()?;
+        }
+        let raw = with_periodic_device_check(
+            check,
+            inner.refresh_raw_from_source(&card, Some(target), Arc::clone(&source), Some(&scope)),
+        )
+        .await?;
+        if let Some(check) = check {
+            check()?;
+        }
+        // project 事实也必须仍是原窗那一个（与队列身份冻结值全等）。
+        if raw.native_project_id.as_deref() != Some(project_id) {
+            return Err(source_changed());
+        }
+        // 读取后复核：窗口/服务代际、槽修订/无槽形态与 epoch 都仍是读取开始时的那一代。
+        let opened_after = self.windows_opened_sessions(Some(&target.session_id));
+        if selected_window_identity(&opened_after, Some((&window, identity.window_creation)))
+            .is_err()
+            || !inner.windows_window_observed(
+                &target.session_id,
+                &window,
+                identity.window_creation,
+                peer,
+            )
+            || !inner.windows_descriptor_current(&source.descriptor, window.pid, Some(peer))
+            || inner.ensure_epoch(epoch).is_err()
+            || !self.windows_slot_revision_current_locked(
+                &inner.state_lock(),
+                &target.runtime,
+                slot_revision,
+            )
+        {
+            return Err(source_changed());
+        }
+        // 交付前最后一道请求级复核：撤权后的整轮证据一律作废。
+        if let Some(check) = check {
+            check()?;
+        }
+        Ok(WindowsScopedReadback {
+            snapshot: DispatchSnapshot {
+                source_client: raw.source_client,
+                read_epoch: epoch,
+                target: raw.target,
+                capabilities: raw.capabilities,
+                binding_token: raw.binding_token,
+                records: raw.records,
+                complete: raw.complete,
+                pending: raw.pending,
+                permissions_trusted: raw.permissions_trusted,
+                forms_unavailable: raw.forms_unavailable.clone(),
+                permissions_unavailable: raw.permissions_unavailable.clone(),
+                inbox: raw.inbox,
+            },
+            source,
+            slot_revision,
+            window,
+            window_creation: identity.window_creation,
+            peer,
+            window_identity: window_identity.to_owned(),
+        })
+    }
+
+    async fn windows_dispatch_snapshot(
+        &self,
+        binding: WindowsReadSubscription,
+        target: &NativeTarget,
+    ) -> Result<DispatchSnapshot, NativeError> {
+        let mut session =
+            super::super::actions::session_card(&target.session_id, &binding.evidence.location);
+        session.pid = binding.key.pid;
+        // 证据代际必须来自**读取窗口**：`binding.epoch` 是形成订阅（= 开始读取）时
+        // 在状态锁内捕获的监听代际；读取完成后再由 `windows_subscription_current`
+        // 校验它（epoch 相等 + revision/source/binding 未被替换）。返回给结算的就是
+        // 这个捕获值，不能在读完后重读当前 epoch 给旧证据贴新代际标签。
+        let read_epoch = binding.epoch;
+        let _permit = self
+            .inner
+            .windows_read_permit(&binding.key)
+            .lock_owned()
+            .await;
+        if !self.windows_subscription_current(&binding) {
+            return Err(source_changed());
+        }
+        let raw = self
+            .inner
+            .refresh_raw_from_source(
+                &session,
+                Some(target),
+                Arc::clone(&binding.source),
+                Some(&binding.evidence.scope),
+            )
+            .await?;
+        // 读取后校验：epoch/revision/source/绑定令牌任一漂移都拒绝交付。
+        if raw.binding_token != binding.binding || !self.windows_subscription_current(&binding) {
+            return Err(source_changed());
+        }
+        // 仅测试：终验与构造返回证据之间的同步点（与冷读共用同一闸）。
+        #[cfg(feature = "opencode-coordinator-tests")]
+        self.pass_windows_frozen_pre_return_hold().await;
+        Ok(DispatchSnapshot {
+            source_client: raw.source_client,
+            read_epoch,
+            target: raw.target,
+            capabilities: raw.capabilities,
+            binding_token: raw.binding_token,
+            records: raw.records,
+            complete: raw.complete,
+            pending: raw.pending,
+            permissions_trusted: raw.permissions_trusted,
+            forms_unavailable: raw.forms_unavailable.clone(),
+            permissions_unavailable: raw.permissions_unavailable.clone(),
+            inbox: raw.inbox,
+        })
+    }
+
+    fn windows_dispatch_unique(&self, binding: &WindowsReadSubscription) -> bool {
+        let windows = self.windows_opened_sessions(Some(&binding.key.session_id));
+        binding.key.pid == binding.evidence.window.pid
+            && binding.key.started_at_ms == binding.evidence.window.started_at_ms
+            && binding.evidence.window.boot.as_deref() == Some(binding.key.boot.as_str())
+            && selected_window_identity(
+                &windows,
+                Some((&binding.evidence.window, binding.evidence.creation)),
+            )
+            .is_ok()
+    }
+
+    async fn prepare_windows_dispatch(
+        &self,
+        binding: WindowsReadSubscription,
+        intent: super::super::client::WindowsWriteIntent,
+    ) -> Result<WindowsDispatchReady, NativeError> {
+        let target = &intent.target;
+        let expected_contract = intent.contract_sha256.as_str();
+        let listener_token = self.http_bound_token();
+        if listener_token == 0 {
+            // 没有本代已绑定监听就没有写资格；不得借用测试旁路或旧代令牌。
+            return Err(super::super::attribution_evidence::unproven_error());
+        }
+        let project_id = binding
+            .evidence
+            .project_id
+            .as_deref()
+            .ok_or_else(source_changed)?;
+        if binding.runtime != target.runtime
+            || binding.key.session_id != target.session_id
+            || std::path::Path::new(&binding.evidence.location)
+                .canonicalize()
+                .ok()
+                .as_ref()
+                != Some(&target.directory)
+            || !self.windows_dispatch_unique(&binding)
+            || !self.windows_subscription_current(&binding)
+        {
+            return Err(source_changed());
+        }
+        let unauthorized = || {
+            NativeError::new(
+                codes::OC_INSTANCE_OWNERSHIP_UNVERIFIED,
+                "the bound OpenCode service did not confirm the session",
+            )
+        };
+        let bridge = self.bridge_runtime().ok_or_else(unauthorized)?;
+        let confirmation = bridge
+            .confirm_session_for(binding.evidence.peer, &target.session_id, &target.directory)
+            .await
+            .map_err(|error| {
+                // 只记稳定 code：不记路径、PID、令牌或会话内容。
+                log::warn!(
+                    "OpenCode Windows 桥归属预检失败（拒绝派发）: code={}",
+                    error.code()
+                );
+                unauthorized()
+            })?;
+        if !self.windows_subscription_current(&binding)
+            || !bridge.confirmation_matches(&confirmation, &target.session_id, &target.directory)
+        {
+            return Err(source_changed());
+        }
+        let (connection, openapi) = binding
+            .source
+            .client
+            .prepare_windows_write_with_contract(&binding.source.descriptor)
+            .await?;
+        if super::super::client::contract_sha256(&openapi) != expected_contract {
+            return Err(NativeError::new(
+                codes::OC_VERSION_MISMATCH,
+                "the native contract changed before dispatch",
+            ));
+        }
+        if !evaluate_contract(&openapi)
+            .get(&intent.operation)
+            .is_some_and(|capability| capability.allowed)
+            || !self.windows_write_admitted(&binding, &openapi, intent.operation)
+        {
+            return Err(super::super::attribution_evidence::unproven_error());
+        }
+        let sealed = binding
+            .source
+            .client
+            .seal_windows_action(
+                connection,
+                &openapi,
+                intent,
+                &binding.evidence.location,
+                project_id,
+            )
+            .await?;
+        let ready = WindowsDispatchReady {
+            binding,
+            bridge,
+            confirmation,
+            sealed,
+            listener_token,
+        };
+        self.windows_dispatch_current(&ready)
+            .then_some(ready)
+            .ok_or_else(source_changed)
+    }
+
+    pub(in crate::services::opencode_native) fn windows_dispatch_current(
+        &self,
+        ready: &WindowsDispatchReady,
+    ) -> bool {
+        ready.listener_token != 0
+            && self.http_bound_token() == ready.listener_token
+            && ready.sealed.connection_open()
+            && self.windows_dispatch_unique(&ready.binding)
+            && self.windows_subscription_current(&ready.binding)
+            && self
+                .bridge_runtime()
+                .is_some_and(|bridge| Arc::ptr_eq(&bridge, &ready.bridge))
+            && ready.bridge.confirmation_matches(
+                &ready.confirmation,
+                &ready.target().session_id,
+                &ready.target().directory,
+            )
+    }
+
+    pub(crate) async fn windows_readonly_candidate(
+        &self,
+        session: &Session,
+        identity: Option<&str>,
+    ) -> bool {
+        let inner = &self.inner;
+        let epoch = inner.epoch();
+        let Some((window, creation)) =
+            inner
+                .observation
+                .windows_opened_window(&session.id, session.pid, identity)
+        else {
+            return false;
+        };
+        let Ok((descriptor, peer, info)) =
+            inner.discover_windows_window(&session.id, &window).await
+        else {
+            return false;
+        };
+        let Ok(client) = NativeClient::new_windows_at(descriptor.clone(), peer) else {
+            return false;
+        };
+        let Ok(sid) = segment(&session.id) else {
+            return false;
+        };
+        let Ok(native) = client.read_json(&format!("/api/session/{sid}"), &[]).await else {
+            return false;
+        };
+        let Some(directory) = windows_native_directory(&native) else {
+            return false;
+        };
+        let mut scoped = session.clone();
+        if scoped.project_path.is_empty() && identity.is_some() {
+            scoped.project_path = directory.to_owned();
+        }
+        directory == scoped.project_path
+            && bind_session(&scoped, &descriptor, &info, &native).is_ok()
+            && inner.windows_window_observed(&session.id, &window, creation, peer)
+            && inner.windows_descriptor_current(&descriptor, window.pid, Some(peer))
+            && inner.ensure_live().is_ok()
+            && inner.ensure_epoch(epoch).is_ok()
+    }
+
+    /// 看板快照触发的展示元数据预拉：对尚无缓存或已过核验间隔的窗口做一次
+    /// 有界、去重、非阻塞的轻量原生读取。
+    ///
+    /// 只做内存登记与剪枝，实际网络读在 tokio 任务里串行执行；同窗键在飞时不再
+    /// 重复排队，失败由下一次看板拍重试。复核间隔只决定「多久验证一次服务代际」，
+    /// 不是 TTL：期间标题/摘要照常从缓存读取，不因超时被清空。没有 tokio 运行时
+    /// （纯同步调用）时直接放弃，绝不阻塞看板/详情请求路径。
+    pub(crate) fn windows_schedule_display_prefetch(
+        &self,
+        windows: &[crate::monitor::opencode_observation::WindowsOpened],
+    ) {
+        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        let queued = {
+            let mut cache = self
+                .inner
+                .windows_display_metadata
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let fresh: Vec<WindowsDisplayKey> = windows
+                .iter()
+                .filter_map(WindowsDisplayKey::from_opened)
+                .collect();
+            cache.prune(&fresh);
+            cache.queue_due_targets(windows, false)
+        };
+        if queued.is_empty() {
+            return;
+        }
+        Self::spawn_display_prefetch_worker(handle, Arc::clone(&self.inner), queued);
+    }
+
+    /// 把一批预拉目标交给一个串行 tokio 任务（同一任务内逐个 await，守卫随任务
+    /// 结束释放；生产调度与冷启动等待共用本单点）。
+    fn spawn_display_prefetch_worker(
+        handle: tokio::runtime::Handle,
+        inner: Arc<HubInner>,
+        queued: Vec<(WindowsDisplayKey, Arc<()>, WindowsDisplayPrefetchTarget)>,
+    ) {
+        handle.spawn(async move {
+            for (key, token, target) in queued {
+                let _guard = WindowsDisplayPrefetchGuard {
+                    inner: Arc::clone(&inner),
+                    key,
+                    token,
+                };
+                inner.windows_prefetch_display_metadata(&target).await;
+            }
+        });
+    }
+
+    /// 冷启动首拉的**整次单一绝对截止**等待（Task 6，同步版）。
+    ///
+    /// 背景：看板冷缓存首次出卡时先按「无标题 / 回合状态未知」渲染，再看下一拍
+    /// 轮询才拿到预拉结果。本入口在看板快照组装**之前**（与组件同处
+    /// `spawn_blocking` 阻塞线程），先对「无缓存且未在飞」的窗口排队一次轻量
+    /// 预拉，并最多等待 [`WINDOWS_DISPLAY_COLD_PREFETCH_BUDGET`] 让已完成的预拉
+    /// 写入缓存；随后按缓存出卡即可带原生标题。
+    ///
+    /// 纪律：
+    /// - 截止是**整次调用**的单一绝对时刻（`Instant`），不是每窗 300ms；
+    /// - 同窗并发请求经缓存在飞登记去重：在飞任务不会被重复创建，本调用只等
+    ///   这些登记消失（无论成功/失败都会由 [`WindowsDisplayPrefetchGuard`] 释放）；
+    /// - 超时/失败**不报错**：正常返回，看板继续按已有缓存/未知出卡；
+    /// - 已缓存或仅到 60s 复核间隔的窗口不进入本等待（没有再排队的新冷窗口且
+    ///   无冷键在飞时立即返回），正常快照路径零额外等待；
+    /// - 无 tokio 运行时（纯同步调用）直接返回。
+    pub(crate) fn windows_wait_for_cold_display_prefetch(
+        &self,
+        windows: &[crate::monitor::opencode_observation::WindowsOpened],
+    ) {
+        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        // 1) 同步阶段：剪枝 + 仅在无缓存且未在飞时排队（复用生产调度同一挑选）。
+        type QueuedDisplay = (WindowsDisplayKey, Arc<()>, WindowsDisplayPrefetchTarget);
+        let (queued, awaiting): (Vec<QueuedDisplay>, Vec<WindowsDisplayKey>) = {
+            let mut cache = self
+                .inner
+                .windows_display_metadata
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let fresh: Vec<WindowsDisplayKey> = windows
+                .iter()
+                .filter_map(WindowsDisplayKey::from_opened)
+                .collect();
+            cache.prune(&fresh);
+            let queued = cache.queue_due_targets(windows, true);
+            // 等待集合 = 本次新排队的冷窗口 ∪ 已有在飞登记的冷窗口（后者由并发的
+            // 首个看板请求创建）：只等「冷且未缓存」的键，绝不因定时复核预拉
+            // 拖慢正常快照路径。
+            let mut awaiting: Vec<WindowsDisplayKey> =
+                queued.iter().map(|(key, _, _)| key.clone()).collect();
+            for key in &fresh {
+                if awaiting.contains(key) || cache.entries.contains_key(key) {
+                    continue;
+                }
+                if cache.in_flight.contains_key(key) {
+                    awaiting.push(key.clone());
+                }
+            }
+            (queued, awaiting)
+        };
+        if queued.is_empty() && awaiting.is_empty() {
+            return; // 已缓存/无冷窗口：正常快照路径零额外等待
+        }
+        // 截止在排队/spawn 之前确定：调度耗时也计入这 300ms，绝不把多窗串行
+        // 变成每窗一个预算。
+        let deadline = std::time::Instant::now() + WINDOWS_DISPLAY_COLD_PREFETCH_BUDGET;
+        // 2) 后台任务：预拉在 tokio worker 上跑，本阻塞线程只做有界轮询等待。
+        if !queued.is_empty() {
+            Self::spawn_display_prefetch_worker(handle, Arc::clone(&self.inner), queued);
+        }
+        if awaiting.is_empty() {
+            return;
+        }
+        // 3) 单一绝对截止：每 5ms 复核一次在飞登记；登记消失（成功或失败都释放）
+        //    立即返回；截止到达亦返回——调用方按当下缓存出卡，绝不失败/挂起。
+        loop {
+            let pending = {
+                let cache = self
+                    .inner
+                    .windows_display_metadata
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                awaiting.iter().any(|key| cache.in_flight.contains_key(key))
+            };
+            if !pending {
+                return;
+            }
+            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+            if remaining.is_zero() {
+                return;
+            }
+            std::thread::sleep(remaining.min(Duration::from_millis(5)));
+        }
+    }
+
+    /// 仅从已发布并再次核验的同窗口、同服务快照读取展示字段；锁忙或多义即未知。
+    pub(crate) fn windows_bound_display_metadata(
+        &self,
+        window: &crate::monitor::opencode_observation::WindowsOpened,
+    ) -> Option<WindowsBoundDisplayMetadata> {
+        // 锁忙/逐窗条目已按 30 秒回收时，回退到独立的已核验展示缓存：标题与
+        // 摘要不得因为详情页 SSE 断连而消失。
+        let cached = self.inner.windows_cached_display_metadata(window);
+        let epoch = self.inner.epoch();
+        let (binding, snapshot) = {
+            // 状态锁只在提取「已发布快照 + 订阅证据」时持有；随后
+            // `windows_subscription_current` 会再次无等待取锁，必须先把这里释放。
+            let Ok(state) = self.inner.try_state_lock() else {
+                return cached;
+            };
+            if self.inner.ensure_epoch(epoch).is_err() {
+                return cached;
+            }
+            let mut matches = state.windows_sources.iter().flat_map(|(runtime, slot)| {
+                slot.entries.iter().filter_map(move |(key, entry)| {
+                    let evidence = slot.windows.get(key)?;
+                    let snapshot = entry.snapshot.as_ref()?;
+                    if key.session_id != window.session_id
+                        || key.pid != window.pid
+                        || window.boot.as_deref() != Some(key.boot.as_str())
+                        || evidence.creation != window.process_creation
+                        || crate::monitor::opencode_observation::windows_window_key(
+                            &evidence.window,
+                            evidence.creation,
+                        ) != window.identity
+                        || slot.source.client.is_invalidated()
+                        || window
+                            .directory
+                            .as_deref()
+                            .is_some_and(|dir| dir != evidence.location.as_str())
+                    {
+                        return None;
+                    }
+                    Some((
+                        WindowsReadSubscription {
+                            runtime: runtime.clone(),
+                            key: key.clone(),
+                            revision: slot.revision,
+                            epoch,
+                            source: Arc::clone(&slot.source),
+                            binding: snapshot.binding_token.clone(),
+                            evidence: evidence.clone(),
+                        },
+                        Arc::clone(snapshot),
+                    ))
+                })
+            });
+            let Some(only) = matches.next() else {
+                return cached;
+            };
+            if matches.next().is_some() {
+                // 同窗多义 = 不猜；不拿缓存顶替冲突证据。
+                return None;
+            }
+            only
+        };
+        if !self.windows_subscription_current(&binding) {
+            return cached;
+        }
+        let metadata = display_metadata_from_snapshot(&snapshot, &binding.evidence.location);
+        // 已发布并复核的元数据同时进入独立缓存：详情页订阅随后断开也不会丢。
+        if let Some(key) = WindowsDisplayKey::from_opened(window) {
+            self.inner.remember_windows_display_metadata(
+                key,
+                window.identity.clone(),
+                WindowsDisplayGeneration {
+                    runtime: snapshot.target.runtime.clone(),
+                    service_creation: binding.evidence.peer.creation,
+                },
+                metadata.clone(),
+            );
+        }
+        Some(metadata)
+    }
+
+    pub(crate) fn windows_readonly_watch(
+        &self,
+        session: &Session,
+        token: &str,
+    ) -> Result<(watch::Receiver<u64>, WindowsReadSubscription), NativeError> {
+        self.inner.ensure_live()?;
+        let epoch = self.inner.epoch();
+        let (rx, binding) = {
+            let state = self.inner.try_state_lock()?;
+            self.inner.ensure_epoch(epoch)?;
+            let mut matches = state.windows_sources.iter().filter_map(|(runtime, slot)| {
+                if slot.source.client.is_invalidated() {
+                    return None;
+                }
+                let (key, entry) = slot.entries.iter().find(|(key, entry)| {
+                    key.session_id == session.id
+                        && key.pid == session.pid
+                        && entry
+                            .snapshot
+                            .as_ref()
+                            .is_some_and(|snap| snap.binding_token == token)
+                })?;
+                let binding = WindowsReadSubscription {
+                    runtime: runtime.clone(),
+                    key: key.clone(),
+                    revision: slot.revision,
+                    epoch,
+                    source: Arc::clone(&slot.source),
+                    binding: token.to_owned(),
+                    evidence: slot.windows.get(key)?.clone(),
+                };
+                Some((entry.tx.subscribe(), binding))
+            });
+            let only = matches.next().ok_or_else(source_changed)?;
+            if matches.next().is_some() {
+                return Err(source_changed());
+            }
+            only
+        };
+        if !self.windows_subscription_current(&binding) {
+            return Err(source_changed());
+        }
+        let start = {
+            let mut state = self.inner.try_state_lock()?;
+            self.inner.ensure_epoch(epoch)?;
+            let slot = state
+                .windows_sources
+                .get_mut(&binding.runtime)
+                .filter(|slot| {
+                    slot.revision == binding.revision
+                        && Arc::ptr_eq(&slot.source.client, &binding.source.client)
+                        && !slot.source.client.is_invalidated()
+                })
+                .ok_or_else(source_changed)?;
+            slot.pump.is_none().then(|| {
+                let cancel = Arc::new(watch::Sender::new(false));
+                slot.pump = Some(cancel.clone());
+                cancel
+            })
+        };
+        if let Some(cancel) = start {
+            let inner = Arc::clone(&self.inner);
+            let runtime = binding.runtime.clone();
+            let source = Arc::clone(&binding.source);
+            tokio::spawn(inner.run_windows_read_pump(runtime, source, epoch, cancel));
+        }
+        Ok((rx, binding))
+    }
+
+    /// 来源/订阅代际的三态结论：Current、Invalid（真换代或撤权）、Busy（共享投影锁
+    /// 正忙，本次无法判定）。
+    ///
+    /// 区分 Busy 是交付语义的一部分：锁忙既不是换代也不是撤权，读侧必须拒绝本次
+    /// 交付并保留订阅，不能当作失效而停掉共享补读泵或给出过期答案。
+    pub(crate) fn windows_subscription_state(
+        &self,
+        binding: &WindowsReadSubscription,
+    ) -> WindowsSubscriptionState {
+        if !self.inner.windows_descriptor_current(
+            &binding.source.descriptor,
+            binding.key.pid,
+            Some(binding.evidence.peer),
+        ) || !self.inner.windows_window_observed(
+            &binding.key.session_id,
+            &binding.evidence.window,
+            binding.evidence.creation,
+            binding.evidence.peer,
+        ) {
+            return WindowsSubscriptionState::Invalid;
+        }
+        // 共享投影锁：读侧不得在这里等待（会拖住窗口许可与共享补读泵）。
+        let Ok(state) = self.inner.state.try_lock() else {
+            return WindowsSubscriptionState::Busy;
+        };
+        if self.inner.epoch() != binding.epoch
+            || !state
+                .windows_sources
+                .get(&binding.runtime)
+                .is_some_and(|slot| {
+                    slot.revision == binding.revision
+                        && Arc::ptr_eq(&slot.source.client, &binding.source.client)
+                        && !slot.source.client.is_invalidated()
+                        && slot
+                            .entries
+                            .get(&binding.key)
+                            .and_then(|entry| entry.snapshot.as_ref())
+                            .is_some_and(|snap| snap.binding_token == binding.binding)
+                })
+        {
+            WindowsSubscriptionState::Invalid
+        } else {
+            WindowsSubscriptionState::Current
+        }
+    }
+
+    pub(crate) fn windows_subscription_current(&self, binding: &WindowsReadSubscription) -> bool {
+        self.windows_subscription_state(binding) == WindowsSubscriptionState::Current
+    }
+
+    /// **发送写前/写后**的来源/绑定复核：与 [`Self::windows_subscription_current`]
+    /// 同一谱系，但**不比较共享 revision**——正常投影刷新（包括本次 prompt 触发的
+    /// 刷新）会推进 revision，那不是换代。仍要求：代际未变、来源描述符与窗口观察
+    /// 仍成立、同一 source 指针仍在槽、未被撤权、同一绑定令牌。
+    ///
+    /// 三态区分锁忙：`Busy` 只表示本次拿不到共享锁，不是换代证据。写前调用方按
+    /// fail closed 处理（`== Current` 才放行）；写后调用方必须把 `Busy` 当作「保留
+    /// 上次已验证状态」，不能把已写出的动作误报成换代失败或触发重投。
+    fn windows_subscription_source_state(
+        &self,
+        binding: &WindowsReadSubscription,
+    ) -> WindowsSubscriptionState {
+        if !self.inner.windows_descriptor_current(
+            &binding.source.descriptor,
+            binding.key.pid,
+            Some(binding.evidence.peer),
+        ) || !self.inner.windows_window_observed(
+            &binding.key.session_id,
+            &binding.evidence.window,
+            binding.evidence.creation,
+            binding.evidence.peer,
+        ) {
+            return WindowsSubscriptionState::Invalid;
+        }
+        let Ok(state) = self.inner.state.try_lock() else {
+            return WindowsSubscriptionState::Busy;
+        };
+        if self.inner.epoch() == binding.epoch
+            && state
+                .windows_sources
+                .get(&binding.runtime)
+                .is_some_and(|slot| {
+                    Arc::ptr_eq(&slot.source.client, &binding.source.client)
+                        && !slot.source.client.is_invalidated()
+                        && slot
+                            .entries
+                            .get(&binding.key)
+                            .and_then(|entry| entry.snapshot.as_ref())
+                            .is_some_and(|snap| snap.binding_token == binding.binding)
+                })
+        {
+            WindowsSubscriptionState::Current
+        } else {
+            WindowsSubscriptionState::Invalid
+        }
+    }
+
+    /// 写前只接受 `Current`：锁忙/读错一律 fail closed。
+    fn windows_subscription_source_current(&self, binding: &WindowsReadSubscription) -> bool {
+        self.windows_subscription_source_state(binding) == WindowsSubscriptionState::Current
+    }
+
+    /// 从已发布的同窗绑定读取 agent；不认领路由，也不借模式写能力放行。
+    pub(crate) async fn windows_readonly_agents(
+        &self,
+        session: &Session,
+        token: &str,
+        device: &str,
+    ) -> Result<NativeAgentView, NativeError> {
+        let (binding, target) = {
+            let state = self.inner.try_state_lock()?;
+            let mut matches = state.windows_sources.iter().filter_map(|(runtime, slot)| {
+                let (key, snapshot) = slot.entries.iter().find_map(|(key, entry)| {
+                    let snapshot = entry.snapshot.as_ref()?;
+                    (key.session_id == session.id
+                        && key.pid == session.pid
+                        && snapshot.binding_token == token)
+                        .then_some((key, snapshot))
+                })?;
+                if !snapshot
+                    .capabilities
+                    .get(&NativeOperationId::ReadAgents)
+                    .is_some_and(|capability| capability.allowed)
+                {
+                    return None;
+                }
+                Some((
+                    WindowsReadSubscription {
+                        runtime: runtime.clone(),
+                        key: key.clone(),
+                        revision: slot.revision,
+                        epoch: self.inner.epoch(),
+                        source: Arc::clone(&slot.source),
+                        binding: token.to_owned(),
+                        evidence: slot.windows.get(key)?.clone(),
+                    },
+                    snapshot.target.clone(),
+                ))
+            });
+            let only = matches.next().ok_or_else(source_changed)?;
+            if matches.next().is_some() {
+                return Err(source_changed());
+            }
+            only
+        };
+        match self.windows_subscription_state(&binding) {
+            WindowsSubscriptionState::Current => {}
+            WindowsSubscriptionState::Busy => return Err(read_busy()),
+            WindowsSubscriptionState::Invalid => return Err(source_changed()),
+        }
+        if !session.project_path.is_empty() && session.project_path != binding.evidence.location {
+            return Err(source_changed());
+        }
+        let check = || {
+            self.inner
+                .windows_read_device_current_nowait(Some(device))?;
+            match self.windows_subscription_state(&binding) {
+                WindowsSubscriptionState::Current => Ok(()),
+                WindowsSubscriptionState::Busy => Err(read_busy()),
+                WindowsSubscriptionState::Invalid => Err(source_changed()),
+            }
+        };
+        let openapi = binding
+            .source
+            .client
+            .read_json_checked(OPENAPI_PATH, &[], &check)
+            .await?;
+        if !evaluate_contract(&openapi)
+            .get(&NativeOperationId::ReadAgents)
+            .is_some_and(|capability| capability.allowed)
+        {
+            return Err(NativeError::new(
+                codes::OC_CONTRACT_MISSING,
+                "agent read contract is unavailable",
+            ));
+        }
+        self.inner
+            .windows_read_device_current_nowait(Some(device))?;
+        match self.windows_subscription_state(&binding) {
+            WindowsSubscriptionState::Current => {}
+            WindowsSubscriptionState::Busy => return Err(read_busy()),
+            WindowsSubscriptionState::Invalid => return Err(source_changed()),
+        }
+        let path = format!("/api/session/{}", segment(&target.session_id)?);
+        let value = binding
+            .source
+            .client
+            .read_json_checked(&path, &[], &check)
+            .await?;
+        let root = value.get("data").unwrap_or(&value);
+        if root.get("id").and_then(Value::as_str) != Some(target.session_id.as_str()) {
+            return Err(source_changed());
+        }
+        let directory = root
+            .pointer("/location/directory")
+            .and_then(Value::as_str)
+            .ok_or_else(source_changed)?;
+        if !Path::new(directory).is_absolute() || directory != binding.evidence.location {
+            return Err(source_changed());
+        }
+        let canonical = std::fs::canonicalize(directory).map_err(|_| source_changed())?;
+        let expected = std::fs::canonicalize(&target.directory).map_err(|_| source_changed())?;
+        if canonical != expected {
+            return Err(source_changed());
+        }
+        let current = root.get("agent").and_then(Value::as_str).map(str::to_owned);
+        let model = session_model_from(&value);
+        self.inner
+            .windows_read_device_current_nowait(Some(device))?;
+        match self.windows_subscription_state(&binding) {
+            WindowsSubscriptionState::Current => {}
+            WindowsSubscriptionState::Busy => return Err(read_busy()),
+            WindowsSubscriptionState::Invalid => return Err(source_changed()),
+        }
+        let query = [(
+            SCOPE_QUERY_KEY.to_string(),
+            binding.evidence.location.clone(),
+        )];
+        let list = binding
+            .source
+            .client
+            .read_json_checked("/api/agent", &query, &check)
+            .await?;
+        let list_directory = list
+            .pointer("/location/directory")
+            .and_then(Value::as_str)
+            .ok_or_else(source_changed)?;
+        if !Path::new(list_directory).is_absolute()
+            || list_directory != binding.evidence.location
+            || std::fs::canonicalize(list_directory).map_err(|_| source_changed())? != expected
+        {
+            return Err(source_changed());
+        }
+        let agents = list
+            .get("data")
+            .and_then(Value::as_array)
+            .ok_or_else(|| NativeError::new(codes::OC_CONTRACT_MISSING, "agent list is invalid"))?;
+        if agents.iter().any(|agent| {
+            agent.get("id").and_then(Value::as_str).is_none()
+                || agent.get("name").and_then(Value::as_str).is_none()
+                || agent.get("hidden").and_then(Value::as_bool).is_none()
+                || !matches!(
+                    agent.get("mode").and_then(Value::as_str),
+                    Some("primary" | "subagent" | "all")
+                )
+        }) {
+            return Err(NativeError::new(
+                codes::OC_CONTRACT_MISSING,
+                "agent list is invalid",
+            ));
+        }
+        let options = agents
+            .iter()
+            .filter(|agent| agent.get("mode").and_then(Value::as_str) == Some("primary"))
+            .filter(|agent| agent.get("hidden").and_then(Value::as_bool) == Some(false))
+            .filter_map(|agent| {
+                let id = agent.get("id")?.as_str()?;
+                if !agent_id_shape_ok(id) {
+                    return None;
+                }
+                Some(NativeAgentOption {
+                    id: id.to_string(),
+                    name: agent.get("name")?.as_str()?.to_string(),
+                    description: agent
+                        .get("description")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned),
+                })
+            })
+            .collect();
+        match self.windows_subscription_state(&binding) {
+            WindowsSubscriptionState::Current => {}
+            WindowsSubscriptionState::Busy => return Err(read_busy()),
+            WindowsSubscriptionState::Invalid => return Err(source_changed()),
+        }
+        Ok(NativeAgentView {
+            current,
+            options,
+            model,
+            model_name: None,
+        })
+    }
+
+    pub(crate) async fn windows_readonly_form_result(
+        &self,
+        session: &Session,
+        form_id: &str,
+        token: &str,
+    ) -> Result<NativeFormResult, NativeError> {
+        let (binding, target) = {
+            let state = self.inner.try_state_lock()?;
+            let mut matches = state.windows_sources.iter().filter_map(|(runtime, slot)| {
+                let (key, snapshot) = slot.entries.iter().find_map(|(key, entry)| {
+                    let snap = entry.snapshot.as_ref()?;
+                    (key.session_id == session.id
+                        && key.pid == session.pid
+                        && snap.binding_token == token)
+                        .then_some((key, snap))
+                })?;
+                let binding = WindowsReadSubscription {
+                    runtime: runtime.clone(),
+                    key: key.clone(),
+                    revision: slot.revision,
+                    epoch: self.inner.epoch(),
+                    source: Arc::clone(&slot.source),
+                    binding: token.to_owned(),
+                    evidence: slot.windows.get(key)?.clone(),
+                };
+                Some((binding, snapshot.target.clone()))
+            });
+            let only = matches.next().ok_or_else(source_changed)?;
+            if matches.next().is_some() {
+                return Err(source_changed());
+            }
+            only
+        };
+        // 前置来源复核：Busy（共享投影锁正忙）不是换代，必须精确 503，不能伪装成
+        // 404「没有答案」或 409「换代」。
+        match self.windows_subscription_state(&binding) {
+            WindowsSubscriptionState::Current => {}
+            WindowsSubscriptionState::Busy => return Err(read_busy()),
+            WindowsSubscriptionState::Invalid => return Err(source_changed()),
+        }
+        if !session.project_path.is_empty() && session.project_path != binding.evidence.location {
+            return Err(source_changed());
+        }
+        let _view = ViewGuard::new(&self.inner.views);
+        let detail = read_form_detail(&binding.source.client, &target, form_id).await?;
+        let path = format!("/api/session/{}", segment(&session.id)?);
+        let native = binding.source.client.read_json(&path, &[]).await?;
+        let native = native
+            .get("data")
+            .filter(|data| data.is_object())
+            .unwrap_or(&native);
+        if detail.spec.id != form_id
+            || detail.session_id != session.id
+            || native.get("id").and_then(Value::as_str) != Some(session.id.as_str())
+            || native
+                .pointer("/location/directory")
+                .and_then(Value::as_str)
+                != Some(binding.evidence.location.as_str())
+        {
+            return Err(source_changed());
+        }
+        // 读完后最后一次来源复核：Busy 时不得把旧答案交出去（受控拒答），Invalid
+        // 时按换代拒绝。
+        match self.windows_subscription_state(&binding) {
+            WindowsSubscriptionState::Current => {}
+            WindowsSubscriptionState::Busy => return Err(read_busy()),
+            WindowsSubscriptionState::Invalid => return Err(source_changed()),
+        }
+        Ok(form_result_from(
+            &detail.session_id,
+            form_id,
+            &detail.spec,
+            detail.status.as_deref(),
+            detail.answer.as_ref(),
+            detail
+                .tool_link
+                .as_ref()
+                .map(|(message, call)| (message.as_str(), call.as_str())),
+        ))
+    }
+
+    pub(crate) async fn windows_readonly_view(
+        &self,
+        session: &Session,
+        expected_binding: Option<&str>,
+        identity: Option<&str>,
+        device: Option<&str>,
+    ) -> Result<PublicNativeView, NativeError> {
+        self.windows_readonly_view_with_evidence(session, expected_binding, identity, device)
+            .await
+            .map(|(view, _, _)| view)
+    }
+
+    /// `/view` 的只读投影 + 脱敏只读取证摘要 + 只读逐窗路由状态（Windows）。
+    /// 摘要与路由状态都只描述事实，**不是**写授权；空准入登记表下仍会返回，
+    /// 但写能力如实不可用、版本诚实缺席。
+    pub(crate) async fn windows_readonly_view_with_evidence(
+        &self,
+        session: &Session,
+        expected_binding: Option<&str>,
+        identity: Option<&str>,
+        device: Option<&str>,
+    ) -> Result<
+        (
+            PublicNativeView,
+            Option<WindowsAdmissionEvidence>,
+            WindowsViewRouteStatus,
+        ),
+        NativeError,
+    > {
+        let core = self
+            .windows_readonly_core(session, expected_binding, identity, device, true)
+            .await?;
+        let view = core.view.ok_or_else(windows_target_unverified)?;
+        Ok((view, core.evidence, core.route_status))
+    }
+
+    /// 无发布副作用的只读取证核心（send-info 专用）。
+    ///
+    /// 与 `/view` 同源完成目标解析、只读预检、摘要生成与**同一份路由裁决**，但
+    /// **不调用** `commit_windows_for_device`：不发布投影、不写窗口证据/订阅，也不
+    /// 登记本地队列凭据（`register_windows_credential`）。摘要与裁决都不是写授权。
+    pub(crate) async fn windows_readonly_evidence_only(
+        &self,
+        session: &Session,
+        expected_binding: Option<&str>,
+        identity: Option<&str>,
+        device: Option<&str>,
+    ) -> Result<(Option<WindowsAdmissionEvidence>, WindowsViewRouteStatus), NativeError> {
+        let core = self
+            .windows_readonly_core(session, expected_binding, identity, device, false)
+            .await?;
+        Ok((core.evidence, core.route_status))
+    }
+
+    /// 逐窗重选预览专用的纯只读投影：与 `/view` 同一次窗口身份/桥/服务代际核验与
+    /// 消息/会话/directory 读取，但**不发布投影、不绑定、不登记任何凭据**。
+    ///
+    /// 返回本次投影实际采用的目标、绑定令牌、目录与**同一窗口作用域串**
+    /// （`scoped_binding`）；调用方不得把本产物当成写授权，确认仍走正式路由 CAS。
+    pub(crate) async fn windows_preview_readonly_projection(
+        &self,
+        session: &Session,
+        identity: Option<&str>,
+        device: Option<&str>,
+    ) -> Result<WindowsPreviewProjection, NativeError> {
+        let core = self
+            .windows_readonly_core(session, None, identity, device, false)
+            .await?;
+        let facts = core.facts.ok_or_else(windows_target_unverified)?;
+        Ok(WindowsPreviewProjection {
+            binding_token: facts.binding_token,
+            target: facts.target,
+            location: facts.location,
+            scoped_binding: core.scoped_binding,
+            evidence: core.evidence,
+        })
+    }
+
+    /// 以一次只读投影记录的同一窗口作用域复算绑定令牌（重选确认的独立绑定链核对用）。
+    pub(crate) fn windows_binding_token_for_scope(
+        &self,
+        target: &NativeTarget,
+        scoped_binding: Option<&str>,
+    ) -> String {
+        self.inner.binding_token_with_scope(target, scoped_binding)
+    }
+
+    /// 三个入口共用的只读核心：同一目标解析 + 只读预检 + 摘要生成。
+    ///
+    /// `publish_view=true` 保持 `/view` 原有语义（含 `commit_windows_for_device`
+    /// 发布与设备凭据登记）；`false` 在摘要生成后立即返回只读事实，不触碰任何
+    /// commit/发布/认领路径。
+    async fn windows_readonly_core(
+        &self,
+        session: &Session,
+        expected_binding: Option<&str>,
+        identity: Option<&str>,
+        device: Option<&str>,
+        publish_view: bool,
+    ) -> Result<WindowsReadonlyCore, NativeError> {
+        let inner = &self.inner;
+        inner.ensure_live()?;
+        inner.windows_read_device_current_nowait(device)?;
+        let _view = ViewGuard::new(&inner.views);
+        let epoch = inner.epoch();
+        let (window, tui_creation) = inner
+            .observation
+            .windows_opened_window(&session.id, session.pid, identity)
+            .ok_or_else(windows_target_unverified)?;
+        let key = WindowsWindowKey {
+            session_id: session.id.clone(),
+            pid: window.pid,
+            started_at_ms: window.started_at_ms,
+            boot: window.boot.clone().ok_or_else(windows_target_unverified)?,
+        };
+        let _read_permit = inner.windows_read_permit(&key).lock_owned().await;
+        #[cfg(feature = "opencode-coordinator-tests")]
+        {
+            let hold = WINDOWS_VIEW_PERMIT_HOLDS
+                .lock()
+                .unwrap()
+                .remove(&key)
+                .and_then(|hold| hold.upgrade());
+            if let Some(hold) = hold {
+                hold.pass().await;
+            }
+        }
+        // 取得逐窗许可后、查来源或发任何上游请求之前立即复核设备：busy 必须
+        // 自然释放许可并以 503 收尾，零上游请求、零 revision 推进。
+        inner.windows_read_device_current_nowait(device)?;
+        inner.ensure_epoch(epoch)?;
+        let (source, revision, peer, pinned_target, pinned_scope) = if let Some(expected) =
+            expected_binding
+        {
+            // 固定目标只读不能先向换代后的端点探测；先核验之前发布的原连接身份。
+            let pinned = {
+                let state = inner.state_lock();
+                let mut matches = state.windows_sources.values().filter_map(|slot| {
+                    let snapshot = slot.entries.get(&key)?.snapshot.as_ref()?;
+                    let evidence = slot.windows.get(&key)?;
+                    (snapshot.binding_token == expected && !slot.source.client.is_invalidated())
+                        .then(|| {
+                            (
+                                Arc::clone(&slot.source),
+                                slot.revision,
+                                evidence.clone(),
+                                snapshot.target.clone(),
+                            )
+                        })
+                });
+                let only = matches.next();
+                if matches.next().is_some() {
+                    None
+                } else {
+                    only
+                }
+            };
+            let stale =
+                || NativeError::new(codes::OC_BINDING_STALE, "the fixed native target changed");
+            let (source, revision, evidence, target) = pinned.ok_or_else(stale)?;
+            if !inner.windows_window_observed(
+                &session.id,
+                &evidence.window,
+                evidence.creation,
+                evidence.peer,
+            ) || !inner.windows_descriptor_current(
+                &source.descriptor,
+                key.pid,
+                Some(evidence.peer),
+            ) {
+                return Err(stale());
+            }
+            if !session.project_path.is_empty() && session.project_path != evidence.location {
+                return Err(stale());
+            }
+            (
+                source,
+                revision,
+                evidence.peer,
+                Some(target),
+                Some((evidence.scope, evidence.location)),
+            )
+        } else {
+            let (descriptor, peer, _) = inner.discover_windows_window(&session.id, &window).await?;
+            let runtime = descriptor.runtime.clone();
+            let (existing, revision, next_revision) = {
+                let mut state = inner.state_lock();
+                if publish_view {
+                    // 只有正式发布路径才做缓存回收；纯只读（send-info / 重选预览）
+                    // 不得改写全局源表。
+                    state.windows_sources.retain(|_, slot| {
+                        slot.pump.is_some() || slot.last_view.elapsed() < Duration::from_secs(120)
+                    });
+                }
+                let slot = state.windows_sources.get(&runtime);
+                // 过期槽位在只读路径只算「未命中」，不主动移除（后续正式发布时
+                // 再按同一判据回收），保证预览前后 windows_sources 零变化。
+                let current = slot.filter(|slot| {
+                    slot.pump.is_some() || slot.last_view.elapsed() < Duration::from_secs(120)
+                });
+                let existing = current
+                    .filter(|slot| {
+                        !slot.source.client.is_invalidated()
+                            && slot.source.client.verified_peer() == Some(peer)
+                            && same_service_descriptor(&slot.source.descriptor, &descriptor)
+                    })
+                    .map(|slot| Arc::clone(&slot.source));
+                (
+                    existing,
+                    slot.map_or(0, |slot| slot.revision),
+                    // 纯只读路径不能 install：作用域 revision 取「若随后正式发布
+                    // 将分配的下一个值」，与确认后的 `/view` 令牌保持同源。
+                    state.windows_source_revision.wrapping_add(1),
+                )
+            };
+            let (source, revision) = if let Some(existing) = existing {
+                (existing, revision)
+            } else {
+                let client = Arc::new(NativeClient::new_windows_at(descriptor.clone(), peer)?);
+                let openapi = client.read_json(OPENAPI_PATH, &[]).await?;
+                // `Source` 只缓存**与窗口无关的契约事实**。逐窗写准入必须按当前
+                // 选中窗口 + 本次即时证据计算（`windows_window_capabilities`）；
+                // 把某扇窗的 Hub 结论写回共享来源，会让同服务后处理的窗口继承前
+                // 一窗口的展示/执行能力（同服务多窗顺序依赖）。
+                let capabilities = evaluate_contract(&openapi);
+                if !inner.windows_window_observed(&session.id, &window, tui_creation, peer)
+                    || !inner.windows_descriptor_current(&descriptor, window.pid, Some(peer))
+                {
+                    return Err(windows_target_unverified());
+                }
+                let source = Arc::new(Source {
+                    descriptor,
+                    client,
+                    capabilities,
+                });
+                if publish_view {
+                    inner.install_windows_source(source, epoch, Some(revision))?
+                } else {
+                    // send-info / 重选预览：用局部临时来源完成本次只读探测与绑定
+                    // 计算，绝不安装到全局源表、不递增 revision。
+                    (source, next_revision)
+                }
+            };
+            (source, revision, peer, None, None)
+        };
+        let runtime = source.descriptor.runtime.clone();
+        let default_scope = || {
+            format!(
+                "{}:{tui_creation}:{}:{}:{revision}",
+                key.pid, key.boot, peer.creation
+            )
+        };
+        // 实测 TUI 路由只带会话 ID 时，目录取已核验接收服务的正式记录。
+        // 仅显式选窗可走此分支，且共用刷新会再次核对 ID 和精确目录。
+        let mut scoped = session.clone();
+        let scope = if let Some((scope, location)) = pinned_scope {
+            scoped.project_path = location;
+            scope
+        } else {
+            if scoped.project_path.is_empty() && identity.is_some() {
+                let path = format!("/api/session/{}", segment(&session.id)?);
+                let native = source.client.read_json(&path, &[]).await?;
+                scoped.project_path = windows_native_directory(&native)
+                    // 会话绑定目录缺失 = 阶段 (a)：整包拒绝，不给正文。
+                    .ok_or_else(
+                        crate::services::opencode_native::projection::session_binding_mismatch_for_children,
+                    )?
+                    .to_owned();
+            }
+            default_scope()
+        };
+        inner.windows_read_device_current_nowait(device)?;
+        let raw = match inner
+            .refresh_raw_from_source(
+                &scoped,
+                pinned_target.as_ref(),
+                Arc::clone(&source),
+                Some(&scope),
+            )
+            .await
+        {
+            Ok(raw) => raw,
+            Err(error) => {
+                if source.client.is_invalidated() && device.is_none() {
+                    inner.release_windows_source(&runtime, &source.client, epoch);
+                }
+                return Err(error);
+            }
+        };
+        if expected_binding.is_some_and(|expected| expected != raw.binding_token) {
+            return Err(NativeError::new(
+                codes::OC_BINDING_STALE,
+                "the fixed native target changed",
+            ));
+        }
+        if !inner.windows_window_observed(&session.id, &window, tui_creation, peer) {
+            return Err(windows_target_unverified());
+        }
+        // 只读取证在**已成功的同一次投影**之后计算：只读预检读取实际接收连接的
+        // OpenAPI 与桥会话确认，不消费任何写计划、不以写表非空或 worker ready
+        // 为前提。任何互证事实在读取期间变化都返回 None（不返回“已证”）。
+        let target = raw.target.clone();
+        let admission_evidence = self
+            .windows_admission_evidence(&scoped, &window, tui_creation, &source, peer, &target)
+            .await;
+        // 只读路由裁决（Current/Invalid/Busy）：可写 = 摘要在场且本代 ready、
+        // 桥已确认、Send 逐操作放行，且既有逐窗路由（若有）与当前已核验目标全等；
+        // 首次发送前无行 = 可首发、version 诚实为 None。Busy 只继承同身份上次
+        // 已验证结论，不冒充换代、不触发重投。
+        let route_identity = WindowsViewRouteIdentity::new(
+            &session.id,
+            &window,
+            tui_creation,
+            &target,
+            peer,
+            &scoped.project_path,
+            raw.native_project_id.as_deref(),
+        );
+        let adjudication = self.windows_view_route_status(
+            &runtime,
+            route_identity.as_ref(),
+            admission_evidence.as_ref(),
+        );
+        let route_current = matches!(&adjudication, WindowsRouteAdjudication::Current(_));
+        let route_status = match adjudication {
+            WindowsRouteAdjudication::Current(status) => status,
+            WindowsRouteAdjudication::Invalid(status) => {
+                if publish_view {
+                    // 明确不符：清掉同身份旧结论，不让旧窗可写展示留给新身份。
+                    self.forget_windows_view_route(&runtime, route_identity.as_ref());
+                }
+                // 纯只读路径（send-info / 重选预览）不得清除正在工作的 `/view`
+                // 路由记忆：读失败或候选不符只是本次不发布，不是换代。
+                status
+            }
+            // Busy 携带的已是「同身份上次已验证」或失败关闭的受控状态。
+            WindowsRouteAdjudication::Busy(status) => status,
+        };
+        if !publish_view {
+            // send-info 取证 / 重选预览到此为止：不发布投影、不写窗口证据/订阅、
+            // 不登记本地队列凭据。只把本次投影目标与令牌（含实际作用域串）交还。
+            let facts = WindowsReadonlyFacts {
+                binding_token: raw.binding_token.clone(),
+                target: raw.target.clone(),
+                project_id: raw.native_project_id.clone(),
+                location: raw.session.project_path.clone(),
+            };
+            let scoped_binding =
+                window_scoped_binding(&scope, &facts.location, facts.project_id.as_deref());
+            return Ok(WindowsReadonlyCore {
+                view: None,
+                facts: Some(facts),
+                scoped_binding: Some(scoped_binding),
+                evidence: admission_evidence,
+                route_status,
+            });
+        }
+        // 能力作用域 = 当前选中窗口 + 本次即时证据：契约事实来自共享 `Source`，
+        // 逐窗写准入只叠加到本次发布的快照，不回写服务级来源（消除同服务多窗
+        // 顺序依赖；证据缺失时写能力失败关闭）。
+        let mut raw = raw;
+        raw.capabilities =
+            windows_window_capabilities(&raw.capabilities, admission_evidence.as_ref());
+        let project_id = raw.native_project_id.clone();
+        // 与路由裁决同一身份来源：队列凭据的窗口身份直接复用本次 RouteKey。
+        let window_identity = route_identity
+            .as_ref()
+            .map(|identity| identity.route.window_identity.clone());
+        // `binding_required` 必须与**公共归属**同源，而不是与 Send 可写同源：
+        // 某窗只缺 Send 准入时（`route_status.writable == false`）仍不得把发布
+        // 的写能力整表降为 allowed=false——审批/答题/停止/模式由
+        // `windows_window_capabilities` 按各自登记独立放行/关闭；只有公共归属
+        // 未证（或逐窗路由不符）才要求绑定。
+        let binding_required = route_status.binding_required;
+        let view = inner.commit_windows_for_device(
+            &runtime,
+            &key,
+            revision,
+            HubInner::snapshot_from_raw(raw),
+            epoch,
+            false,
+            binding_required,
+            device,
+            Some(ReadEvidence {
+                window,
+                creation: tui_creation,
+                peer,
+                scope,
+                location: scoped.project_path,
+                project_id,
+                window_identity,
+                published_at: std::time::Instant::now(),
+            }),
+        )?;
+        // 发布成功才登记「同身份已验证裁决」；commit 失败/Busy 不登记。
+        if route_current {
+            if let Some(identity) = route_identity.as_ref() {
+                self.remember_windows_view_route(&runtime, identity, &route_status);
+            }
+        }
+        Ok(WindowsReadonlyCore {
+            view: Some(view),
+            facts: None,
+            scoped_binding: None,
+            evidence: admission_evidence,
+            route_status,
+        })
+    }
+
+    /// `/view` 与 send-info 共用的只读路由裁决（单一判据源）。
+    ///
+    /// 三态区分**Current**（读到明确事实：行匹配或明确无行）、**Invalid**（明确
+    /// 不符：换窗/换代/非 active/版本非法）与 **Busy**（读不到：连接锁忙/数据库
+    /// 暂不可用）。Busy 不是证据：有同身份上次已验证结论就原样保留，不显示为
+    /// 换代、不触发重投；没有缓存时如实返回 `OC_READ_BUSY` 并失败关闭。绝不建行。
+    #[allow(clippy::too_many_arguments)]
+    fn windows_view_route_status(
+        &self,
+        runtime: &RuntimeKey,
+        identity: Option<&WindowsViewRouteIdentity>,
+        evidence: Option<&WindowsAdmissionEvidence>,
+    ) -> WindowsRouteAdjudication {
+        // 公共归属：本次即时证据在场、本代消费者 ready、桥会话已确认、连接/
+        // 代际互证成立。它只回答「手机能否信任本窗的逐操作证据」，**不含**任何
+        // 逐操作（尤其 Send）的准入结论。
+        let ownership_verified = evidence.is_some_and(|evidence| {
+            evidence.generation_ready
+                && evidence.bridge == "confirmed"
+                && evidence.ownership == "verified"
+        });
+        // Send 准入：只描述纯文本 Queue Send 这一个操作。缺失时不得连带关闭
+        // 审批/答题/停止/模式等独立获准的逐操作能力。
+        let send_admitted = evidence.is_some_and(|evidence| {
+            evidence.operations.iter().any(|operation| {
+                operation.operation == NativeOperationId::Send.as_str() && operation.allowed
+            })
+        });
+        // `writable` 语义保持不变：仍是「纯文本 Send 现在可写」的旧判据。
+        let writable_now = ownership_verified && send_admitted;
+        let blocked = |reason: &'static str, version: Option<i64>| WindowsViewRouteStatus {
+            writable: false,
+            reason: Some(reason),
+            version,
+            blocked: true,
+            // 公共归属未证（或逐窗路由不符）：先要求绑定/重选，此时不能信任
+            // 任何逐操作证据，整表关闭。
+            binding_required: true,
+        };
+        // 公共归属已证、个别操作（含 Send）未准入：如实不可写，但**不要求**
+        // 重新绑定；写入口须按能力表逐项判定，不得整表禁用。
+        let blocked_owned = |version: Option<i64>| WindowsViewRouteStatus {
+            writable: false,
+            reason: Some(codes::OC_INSTANCE_OWNERSHIP_UNVERIFIED),
+            version,
+            blocked: true,
+            binding_required: false,
+        };
+        let writable = |version: Option<i64>| WindowsViewRouteStatus {
+            writable: true,
+            reason: None,
+            version,
+            blocked: false,
+            binding_required: false,
+        };
+        let Some(identity) = identity else {
+            // 身份不完整（缺 project_id/boot/创建代际）是确定拒绝，不是 Busy。
+            return WindowsRouteAdjudication::Invalid(blocked(
+                codes::OC_INSTANCE_OWNERSHIP_UNVERIFIED,
+                None,
+            ));
+        };
+        let row = match self.store().try_with(|conn| {
+            crate::database::dao::opencode_windows_window_routes::get_window_route(
+                conn,
+                &identity.route,
+            )
+        }) {
+            Some(Ok(Some(row))) => row,
+            // 明确无行：首次发送前可写（version 诚实为 None），或未准入时受控阻断。
+            Some(Ok(None)) => {
+                return WindowsRouteAdjudication::Current(if writable_now {
+                    writable(None)
+                } else if ownership_verified {
+                    blocked_owned(None)
+                } else {
+                    blocked(codes::OC_INSTANCE_OWNERSHIP_UNVERIFIED, None)
+                });
+            }
+            // 锁忙/读错 ≠ 无行 ≠ 不符：三态中的 Busy，只继承同身份已验证结论。
+            _ => {
+                return WindowsRouteAdjudication::Busy(
+                    self.windows_last_verified_view_route(runtime, identity)
+                        .unwrap_or_else(|| blocked(codes::OC_READ_BUSY, None)),
+                );
+            }
+        };
+        // 有行：必须与当前已核验目标逐字段全等且 active/版本>0，否则是换窗/换代
+        // 阻断（不能把旧行当成可写依据，也不能在没有行的情况下补造身份）。
+        let candidate = &row.candidate;
+        let service_creation = i64::try_from(identity.service_creation).ok();
+        let matches = row.key == identity.route
+            && row.route_version > 0
+            && candidate.route_state == "active"
+            && candidate.window_started_at_ms == identity.window_started_at_ms
+            && candidate.service_id == identity.target.runtime.service_id
+            && candidate.runtime_pid == i64::from(identity.target.runtime.pid)
+            && candidate.runtime_started_at_ms == identity.target.runtime.started_at_ms
+            && service_creation == Some(candidate.service_creation)
+            && candidate.normalized_address == identity.service_address.to_string()
+            && std::path::Path::new(&candidate.directory) == identity.target.directory
+            && candidate.location == identity.location
+            && candidate.project_id.as_deref() == Some(identity.project_id.as_str());
+        if !matches {
+            return WindowsRouteAdjudication::Invalid(blocked(
+                codes::OC_ROUTE_WINDOW_MISMATCH,
+                None,
+            ));
+        }
+        WindowsRouteAdjudication::Current(if writable_now {
+            writable(Some(row.route_version))
+        } else if ownership_verified {
+            blocked_owned(Some(row.route_version))
+        } else {
+            blocked(
+                codes::OC_INSTANCE_OWNERSHIP_UNVERIFIED,
+                Some(row.route_version),
+            )
+        })
+    }
+
+    /// Busy 时取回同身份上次已验证的 `/view` 路由裁决（只读展示用，不是写授权）。
+    fn windows_last_verified_view_route(
+        &self,
+        runtime: &RuntimeKey,
+        identity: &WindowsViewRouteIdentity,
+    ) -> Option<WindowsViewRouteStatus> {
+        let state = self.inner.try_state_lock().ok()?;
+        state
+            .windows_sources
+            .get(runtime)?
+            .last_verified_view_route
+            .as_ref()
+            .filter(|(cached, _)| cached == identity)
+            .map(|(_, status)| status.clone())
+    }
+
+    /// 发布成功后登记本次已验证裁决；锁忙则放弃登记（下次 Busy 只能失败关闭）。
+    fn remember_windows_view_route(
+        &self,
+        runtime: &RuntimeKey,
+        identity: &WindowsViewRouteIdentity,
+        status: &WindowsViewRouteStatus,
+    ) {
+        let Ok(mut state) = self.inner.try_state_lock() else {
+            return;
+        };
+        if let Some(slot) = state.windows_sources.get_mut(runtime) {
+            slot.last_verified_view_route = Some((identity.clone(), status.clone()));
+        }
+    }
+
+    /// 明确不符后清除旧结论：只清与本次身份相同的缓存，绝不把旧窗的可写展示
+    /// 留给新身份。
+    fn forget_windows_view_route(
+        &self,
+        runtime: &RuntimeKey,
+        identity: Option<&WindowsViewRouteIdentity>,
+    ) {
+        let Ok(mut state) = self.inner.try_state_lock() else {
+            return;
+        };
+        if let Some(slot) = state.windows_sources.get_mut(runtime) {
+            let matches = match identity {
+                Some(identity) => slot
+                    .last_verified_view_route
+                    .as_ref()
+                    .is_some_and(|(cached, _)| cached == identity),
+                None => true,
+            };
+            if matches {
+                slot.last_verified_view_route = None;
+            }
+        }
+    }
+
+    /// Windows 只读取证摘要（脱敏）：形态、拓扑、TUI/服务完整 SHA-256、规范化
+    /// 契约摘要、逐操作支持及桥/归属预检状态。**不是写授权**，也不返回地址、路径、
+    /// PID、口令或令牌。
+    ///
+    /// 取证范围：选中原窗唯一、TUI 活连接反向元组与已证服务一致、实际接收服务
+    /// `/api/info` 与会话范围由同一次只读投影核对、双方创建代际在读取前后一致。
+    /// 正式安装的桥存在时做一次**不写业务**的会话确认（`confirm_session`）。
+    #[allow(clippy::too_many_arguments)]
+    async fn windows_admission_evidence(
+        &self,
+        session: &Session,
+        window: &super::super::binding_gate::LockedWindow,
+        tui_creation: u64,
+        source: &Arc<Source>,
+        peer: VerifiedPeer,
+        target: &NativeTarget,
+    ) -> Option<WindowsAdmissionEvidence> {
+        // 只对明确选中且身份唯一的原窗出摘要，同 SID 其它窗不能代签。
+        let opened = self.windows_opened_sessions(Some(&session.id));
+        if selected_window_identity(&opened, Some((window, tui_creation))).is_err() {
+            return None;
+        }
+        // TUI 活连接必须仍指向同一个实际接收方（内核 TCP 反向元组）。
+        if super::super::windows_target::established_service_peer(window.pid)
+            != Some((peer.address, peer.pid))
+        {
+            return None;
+        }
+        // 原生范围已由调用方同一次投影的 binding_scope 核对（会话 ID + 归一目录）；
+        // 这里只再确认返回的目标仍是本次会话，避免把别的会话事实写进摘要。
+        if target.session_id != session.id {
+            return None;
+        }
+        // 复用实际接收连接的只读预检读取规范化 OpenAPI；读不到契约即不出摘要。
+        let openapi = source.client.read_json(OPENAPI_PATH, &[]).await.ok()?;
+        let capabilities = evaluate_contract(&openapi);
+        let hub = self.windows_hub_scope(
+            &session.id,
+            window,
+            tui_creation,
+            &source.descriptor,
+            peer,
+            &openapi,
+            self.windows_bound_ready().is_some(),
+        );
+        // 桥归属取证不以写表非空/worker ready 为前提：桥存在就做只读会话确认；
+        // 不在或确认失败只降级桥状态，不伪造“已证”。失败原因只透出稳定 code。
+        let (bridge, bridge_reason) = match self.bridge_runtime() {
+            None => ("absent", None),
+            Some(runtime) => match runtime
+                .confirm_session_for(peer, &target.session_id, &target.directory)
+                .await
+            {
+                Ok(pin)
+                    if runtime.confirmation_matches(
+                        &pin,
+                        &target.session_id,
+                        &target.directory,
+                    ) =>
+                {
+                    ("confirmed", None)
+                }
+                // 确认本身成立但 pin 已失效（peer 换代/撤销/停机），归为 peer_changed。
+                Ok(_) => {
+                    let reason = BridgeConfirmError::PeerChanged.code();
+                    log::warn!("OpenCode Windows 桥归属只读预检失效: code={reason}");
+                    ("failed", Some(reason.to_owned()))
+                }
+                Err(error) => {
+                    // 日志只输出 code：不含路径、PID、令牌或会话内容。
+                    log::warn!("OpenCode Windows 桥归属只读预检失败: code={}", error.code());
+                    ("failed", Some(error.code().to_owned()))
+                }
+            },
+        };
+        // 终验：读取与桥确认期间任一互证事实变化，本次摘要不成立。
+        // 取证期间选中窗口身份必须仍然唯一。
+        let opened_after = self.windows_opened_sessions(Some(&session.id));
+        if selected_window_identity(&opened_after, Some((window, tui_creation))).is_err()
+            || super::super::windows_target::process_creation(window.pid) != Some(tui_creation)
+            || super::super::windows_target::process_creation(peer.pid) != Some(peer.creation)
+            || !self
+                .inner
+                .windows_window_observed(&session.id, window, tui_creation, peer)
+            || !self
+                .inner
+                .windows_descriptor_current(&source.descriptor, window.pid, Some(peer))
+        {
+            return None;
+        }
+        let operations: Vec<WindowsAdmissionOperation> = NativeOperationId::ALL
+            .iter()
+            .map(|&operation| {
+                let contract_supported = capabilities
+                    .get(&operation)
+                    .is_some_and(|capability| capability.allowed);
+                let read_only = matches!(
+                    operation,
+                    NativeOperationId::ReadMessages
+                        | NativeOperationId::ReadAgents
+                        | NativeOperationId::ReadInbox
+                        | NativeOperationId::ReadPending
+                );
+                let decision = hub.decision(operation);
+                WindowsAdmissionOperation {
+                    operation: operation.as_str().to_owned(),
+                    contract_supported,
+                    admission_recorded: !read_only && decision.admitted,
+                    allowed: contract_supported && (read_only || decision.admitted),
+                }
+            })
+            .collect();
+        let base = hub.decision(NativeOperationId::Send);
+        let contract_sha256 = base
+            .contract_sha256
+            .clone()
+            .unwrap_or_else(|| super::super::client::contract_sha256(&openapi));
+        Some(WindowsAdmissionEvidence {
+            version: 1,
+            launch_form: base.launch_form,
+            service_topology: base.service_topology,
+            tui_sha256: base.tui_sha256,
+            service_sha256: base.service_sha256,
+            contract_sha256,
+            operations,
+            bridge: bridge.to_owned(),
+            bridge_reason,
+            ownership: if base.selected_window_unique && base.service_creation_matches {
+                "verified".to_owned()
+            } else {
+                "unverified".to_owned()
+            },
+            generation_ready: base.generation_ready,
+        })
+    }
+}
+
+impl HubInner {
+    /// 已发布窗口代际登记（commit 路径用）。
+    fn mark_windows_seen(
+        &self,
+        entries: impl IntoIterator<Item = ((String, u32), u64)>,
+        protected: &[(String, u32)],
+    ) {
+        let mut seen = self
+            .windows_seen_windows
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        mark_seen_generations(&mut seen, entries, protected);
+    }
+
+    /// 已持有逐窗许可后的设备复核：必须无等待。锁忙是「读发布稍后再试」，不是
+    /// 撤权或换代——返回 503 OC_READ_BUSY，让调用方释放窗口锁、不发布正文、不推进
+    /// 共享 revision，也不拖住同一来源的补读泵。
+    fn windows_read_device_current_nowait(&self, device: Option<&str>) -> Result<(), NativeError> {
+        let Some(device) = device else {
+            return Ok(());
+        };
+        // 三态：真实无效才拒绝（403），锁忙/查询失败是「读不出授权」→ 503
+        // OC_READ_BUSY，绝不把 SQLite 错误折成撤权（前端会因此跳过 5s 静默重试）。
+        let valid = self
+            .store
+            .try_with(|conn| {
+                crate::remote::pairing::device_valid_checked(
+                    conn,
+                    device,
+                    chrono::Utc::now().timestamp_millis(),
+                )
+            })
+            .ok_or_else(|| {
+                NativeError::new(codes::OC_READ_BUSY, "native read publication is busy")
+            })?;
+        match valid {
+            Ok(true) => Ok(()),
+            Ok(false) => Err(NativeError::new(
+                codes::OC_UNAUTHORIZED,
+                "native read device is no longer paired",
+            )),
+            Err(_) => Err(NativeError::new(
+                codes::OC_READ_BUSY,
+                "native read delivery is busy",
+            )),
+        }
+    }
+
+    fn windows_opened_sessions(
+        &self,
+        session_id: Option<&str>,
+    ) -> Vec<crate::monitor::opencode_observation::WindowsOpened> {
+        self.observation
+            .windows_opened_sessions(&self.input.home, session_id)
+    }
+
+    pub(super) fn windows_descriptor_current(
+        &self,
+        descriptor: &ServiceDescriptor,
+        window_pid: u32,
+        peer: Option<VerifiedPeer>,
+    ) -> bool {
+        if self.isolated_observation_unavailable() {
+            return false;
+        }
+        let Some(peer) = peer else {
+            return false;
+        };
+        let Ok(registered) =
+            windows_registered_for_peer(&self.input, &*self.process_fact, peer.address)
+        else {
+            return false;
+        };
+        if descriptor.explicit {
+            // 同端点登记不允许继续沿用独立凭据，即使其 PID 不同。
+            if registered.as_ref().is_some_and(|current| {
+                windows_socket_addr(&current.endpoint, peer.address.ip()) == Some(peer.address)
+            }) {
+                return false;
+            }
+            return (self.explicit_env)(window_pid, "OPENCODE_PASSWORD")
+                .or_else(|| (self.explicit_env)(window_pid, "OPENCODE_SERVER_PASSWORD"))
+                .as_deref()
+                == Some(descriptor.password.as_str());
+        }
+        registered.is_some_and(|current| same_service_descriptor(&current, descriptor))
+    }
+
+    // REST 和 SSE 对同一窗口的重建串行，旧页不能后发布覆盖已提交的新页。
+    fn windows_read_permit(&self, key: &WindowsWindowKey) -> Arc<tokio::sync::Mutex<()>> {
+        let mut permits = self
+            .windows_read_permits
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        permits.retain(|_, permit| permit.strong_count() != 0);
+        if let Some(permit) = permits.get(key).and_then(std::sync::Weak::upgrade) {
+            return permit;
+        }
+        let permit = Arc::new(tokio::sync::Mutex::new(()));
+        permits.insert(key.clone(), Arc::downgrade(&permit));
+        permit
+    }
+
+    async fn run_windows_read_pump(
+        self: Arc<Self>,
+        runtime: RuntimeKey,
+        source: Arc<Source>,
+        epoch: u64,
+        cancel: Arc<watch::Sender<bool>>,
+    ) {
+        let (tx, mut rx) = tokio::sync::mpsc::channel(8);
+        let mut stop = cancel.subscribe();
+        let mut upstream = Box::pin(source.client.read_events(cancel.subscribe(), tx));
+        let mut idle = tokio::time::interval(Duration::from_secs(2));
+        loop {
+            tokio::select! {
+                _ = stop.changed() => break,
+                _ = &mut upstream => break,
+                _ = idle.tick() => {
+                    let mut state = self.state_lock();
+                    let Some(slot) = state.windows_sources.get_mut(&runtime) else { break };
+                    if !slot.pump.as_ref().is_some_and(|pump| Arc::ptr_eq(pump, &cancel)) { break; }
+                    if self.views.load(Ordering::SeqCst) != 0 { continue; }
+                    // GET 与随后建立的 SSE 之间保留有界交接期，不能在第一拍回收新令牌。
+                    slot.entries.retain(|key, entry| entry.tx.receiver_count() != 0
+                        || slot.windows.get(key).is_some_and(|evidence| evidence.published_at.elapsed() < Duration::from_secs(30)));
+                    slot.windows.retain(|key, _| slot.entries.contains_key(key));
+                    if slot.entries.is_empty() {
+                        state.windows_sources.remove(&runtime);
+                        break;
+                    }
+                }
+                event = rx.recv() => {
+                    match event {
+                        None => break,
+                        Some(observed) if observed == runtime => {
+                            while rx.try_recv().is_ok() {}
+                            self.refresh_windows_watched(&runtime, &source, epoch, &cancel).await;
+                        }
+                        Some(_) => {}
+                    }
+                }
+            }
+        }
+        cancel.send_replace(true);
+        self.release_windows_source(&runtime, &source.client, epoch);
+    }
+
+    async fn refresh_windows_watched(
+        self: &Arc<Self>,
+        runtime: &RuntimeKey,
+        source: &Arc<Source>,
+        epoch: u64,
+        cancel: &Arc<watch::Sender<bool>>,
+    ) {
+        let (revision, windows) = {
+            let state = self.state_lock();
+            let Some(slot) = state.windows_sources.get(runtime).filter(|slot| {
+                self.epoch() == epoch
+                    && !source.client.is_invalidated()
+                    && slot
+                        .pump
+                        .as_ref()
+                        .is_some_and(|pump| Arc::ptr_eq(pump, cancel))
+            }) else {
+                return;
+            };
+            let windows = slot
+                .entries
+                .iter()
+                .filter(|(_, entry)| entry.tx.receiver_count() != 0)
+                .filter_map(|(key, entry)| {
+                    Some((
+                        key.clone(),
+                        entry.selected_session.clone()?,
+                        entry.selected_target.clone()?,
+                        slot.windows.get(key)?.clone(),
+                    ))
+                })
+                .collect::<Vec<_>>();
+            (slot.revision, windows)
+        };
+        for (key, session, target, evidence) in windows {
+            let _read_permit = self.windows_read_permit(&key).lock_owned().await;
+            let current = || {
+                self.windows_window_observed(
+                    &session.id,
+                    &evidence.window,
+                    evidence.creation,
+                    evidence.peer,
+                )
+            };
+            if !current() {
+                continue;
+            }
+            let Ok(mut raw) = self
+                .refresh_raw_from_source(
+                    &session,
+                    Some(&target),
+                    Arc::clone(source),
+                    Some(&evidence.scope),
+                )
+                .await
+            else {
+                continue;
+            };
+            if !current() {
+                continue;
+            }
+            // 与 GET 共用同窗取证和逐操作准入，避免两条发布路径交替推进修订。
+            // 此处只持有逐窗许可；上面的投影状态锁已在取证前释放。
+            let hub = NativeHub {
+                inner: Arc::clone(self),
+            };
+            let admission_evidence = hub
+                .windows_admission_evidence(
+                    &session,
+                    &evidence.window,
+                    evidence.creation,
+                    source,
+                    evidence.peer,
+                    &raw.target,
+                )
+                .await;
+            raw.capabilities =
+                windows_window_capabilities(&raw.capabilities, admission_evidence.as_ref());
+            let _ = self.commit_windows(
+                runtime,
+                &key,
+                revision,
+                Self::snapshot_from_raw(raw),
+                epoch,
+                false,
+                true,
+            );
+        }
+    }
+
+    pub(super) fn install_windows_source(
+        &self,
+        source: Arc<Source>,
+        epoch: u64,
+        expected_revision: Option<u64>,
+    ) -> Result<(Arc<Source>, u64), NativeError> {
+        self.ensure_live()?;
+        let mut state = self.state_lock();
+        self.ensure_epoch(epoch)?;
+        let runtime = source.descriptor.runtime.clone();
+        if let Some(current) = state.windows_sources.get(&runtime) {
+            if same_service_descriptor(&current.source.descriptor, &source.descriptor)
+                && current.source.client.verified_peer() == source.client.verified_peer()
+                && !current.source.client.is_invalidated()
+            {
+                return Ok((Arc::clone(&current.source), current.revision));
+            }
+        }
+        if source.client.is_invalidated()
+            || expected_revision.is_some_and(|revision| {
+                state
+                    .windows_sources
+                    .get(&runtime)
+                    .map_or(0, |slot| slot.revision)
+                    != revision
+            })
+        {
+            return Err(NativeError::new(
+                codes::OC_BINDING_STALE,
+                "native source changed before installation",
+            ));
+        }
+        state.windows_source_revision = state.windows_source_revision.wrapping_add(1);
+        let revision = state.windows_source_revision;
+        state.windows_sources.insert(
+            runtime,
+            WindowsSourceState {
+                source: Arc::clone(&source),
+                revision,
+                last_view: std::time::Instant::now(),
+                entries: HashMap::new(),
+                windows: HashMap::new(),
+                last_verified_view_route: None,
+                pump: None,
+            },
+        );
+        Ok((source, revision))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn commit_windows(
+        &self,
+        runtime: &RuntimeKey,
+        window: &WindowsWindowKey,
+        revision: u64,
+        snapshot: Snapshot,
+        epoch: u64,
+        publish_even_if_unchanged: bool,
+        binding_required: bool,
+    ) -> Result<PublicNativeView, NativeError> {
+        self.commit_windows_for_device(
+            runtime,
+            window,
+            revision,
+            snapshot,
+            epoch,
+            publish_even_if_unchanged,
+            binding_required,
+            None,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn commit_windows_for_device(
+        &self,
+        runtime: &RuntimeKey,
+        window: &WindowsWindowKey,
+        revision: u64,
+        snapshot: Snapshot,
+        epoch: u64,
+        publish_even_if_unchanged: bool,
+        binding_required: bool,
+        device: Option<&str>,
+        evidence: Option<ReadEvidence>,
+    ) -> Result<PublicNativeView, NativeError> {
+        self.ensure_live()?;
+        let busy = || NativeError::new(codes::OC_READ_BUSY, "native read publication is busy");
+        let lock_state = || {
+            if device.is_some() {
+                self.state.try_lock().map_err(|_| busy())
+            } else {
+                Ok(self.state_lock())
+            }
+        };
+        let source = {
+            let state = lock_state()?;
+            state
+                .windows_sources
+                .get(runtime)
+                .filter(|slot| {
+                    slot.revision == revision
+                        && Arc::ptr_eq(&slot.source.client, &snapshot.source_client)
+                })
+                .map(|slot| Arc::clone(&slot.source))
+                .ok_or_else(source_changed)?
+        };
+        // 外部事实读取可能阻塞，不能占用所有 Windows 服务共用的投影锁。
+        if (!source.descriptor.explicit || source.client.verified_peer().is_some())
+            && !self.windows_descriptor_current(
+                &source.descriptor,
+                window.pid,
+                source.client.verified_peer(),
+            )
+        {
+            return Err(source_changed());
+        }
+        let seen_creation = evidence.as_ref().map(|e| e.creation);
+        // 展示字段在快照进入发布闭包前提取：发布成功后同一份已核验证据写入
+        // 独立缓存，详情页订阅断开（30 秒条目回收）不会让看板标题消失。
+        let display = evidence.as_ref().map(|evidence| {
+            (
+                WindowsDisplayKey {
+                    session_id: window.session_id.clone(),
+                    pid: window.pid,
+                    process_creation: evidence.creation,
+                    boot: window.boot.clone(),
+                },
+                crate::monitor::opencode_observation::windows_window_key(
+                    &evidence.window,
+                    evidence.creation,
+                ),
+                WindowsDisplayGeneration {
+                    runtime: snapshot.target.runtime.clone(),
+                    service_creation: evidence.peer.creation,
+                },
+                display_metadata_from_snapshot(&snapshot, &evidence.location),
+            )
+        });
+        // 多个同 SID 窗口仍各自可读，只是不签发离线控制凭据。
+        let local_identity = device.and_then(|_| {
+            let opened = self.windows_opened_sessions(Some(&window.session_id));
+            if !matches!(opened.as_slice(), [only] if only.pid == window.pid) {
+                return None;
+            }
+            evidence.as_ref()?.queue_identity(&snapshot.target)
+        });
+        let publish = |conn: Option<&rusqlite::Connection>| {
+            let mut state = lock_state()?;
+            self.ensure_epoch(epoch)?;
+            // 仅测试：在所有门禁（设备库锁、代际、来源匹配、descriptor 终验）都通过后，
+            // 让内层发布失败。用于证明「发布失败不登记 seen」——入口 409 或未拿到锁
+            // 都不能替代这条断言。
+            #[cfg(any(test, feature = "opencode-coordinator-tests"))]
+            if self.take_publish_failure_for_tests() {
+                return Err(NativeError::new(
+                    codes::OC_BINDING_STALE,
+                    "injected publish failure for tests",
+                ));
+            }
+            let slot = state
+                .windows_sources
+                .get_mut(runtime)
+                .filter(|slot| {
+                    snapshot.target.runtime == *runtime
+                        && snapshot.target.session_id == window.session_id
+                        && slot.revision == revision
+                        && Arc::ptr_eq(&slot.source.client, &snapshot.source_client)
+                        && !slot.source.client.is_invalidated()
+                })
+                .ok_or_else(source_changed)?;
+            if let (Some(conn), Some(device), Some(identity)) = (conn, device, &local_identity) {
+                crate::database::dao::opencode_outbox::register_windows_credential(
+                    conn,
+                    device,
+                    &snapshot.binding_token,
+                    identity,
+                )
+                .map_err(|_| {
+                    NativeError::new(
+                        codes::OC_READ_BUSY,
+                        "local queue credential could not be registered",
+                    )
+                })?;
+            }
+            if let Some(evidence) = evidence {
+                slot.windows.insert(window.clone(), evidence);
+            }
+            slot.last_view = std::time::Instant::now();
+            let entry = slot
+                .entries
+                .entry(window.clone())
+                .or_insert_with(Entry::new);
+            Ok(Self::publish_entry(
+                entry,
+                Arc::new(snapshot),
+                publish_even_if_unchanged,
+                binding_required,
+                true,
+            ))
+        };
+        let published: Result<PublicNativeView, NativeError> = if let Some(device) = device {
+            // 设备库与吊销共用锁；来源 I/O 已结束，发布只做内存比较与通知。
+            self.store
+                .try_with(|conn| {
+                    // 三态：真实撤权才 403；锁忙/查询失败 → 503 OC_READ_BUSY，
+                    // 不得把存储错误冒充成设备无效。
+                    match crate::remote::pairing::device_valid_checked(
+                        conn,
+                        device,
+                        chrono::Utc::now().timestamp_millis(),
+                    ) {
+                        Ok(true) => {}
+                        Ok(false) => {
+                            return Err(NativeError::new(
+                                codes::OC_UNAUTHORIZED,
+                                "native read device is no longer paired",
+                            ))
+                        }
+                        Err(_) => {
+                            return Err(NativeError::new(
+                                codes::OC_READ_BUSY,
+                                "native read delivery is busy",
+                            ))
+                        }
+                    }
+                    publish(Some(conn))
+                })
+                .ok_or_else(busy)?
+        } else {
+            publish(None)
+        };
+        // 只有拿到发布成功结果才登记 seen；鉴权失败、投影锁 Busy 或来源换代
+        // 都必须在登记前返回，不能让失败或占位结果进入登记路径。
+        let view = published?;
+        if let Some((key, identity, generation, metadata)) = display {
+            self.remember_windows_display_metadata(key, identity, generation, metadata);
+        }
+        // 身份必须来自本次已验证的 ReadEvidence；取不到时宁可不登记，也不能
+        // 把 sysinfo 毫秒或当前 pid 的新身份补进旧快照。
+        //
+        // 保护集 = 本次登记的 key + 当前 fresh 观察：空保护集会让容量回收把正在
+        // 被快照或观察引用的代际提前淘汰。
+        if let Some(creation) = seen_creation {
+            let key = (window.session_id.clone(), window.pid);
+            let mut protected: Vec<(String, u32)> = self
+                .windows_opened_sessions(Some(&window.session_id))
+                .into_iter()
+                .map(|opened| (opened.session_id, opened.pid))
+                .collect();
+            protected.push(key.clone());
+            self.mark_windows_seen(std::iter::once((key, creation)), &protected);
+        }
+        Ok(view)
+    }
+
+    pub(super) fn release_windows_source(
+        &self,
+        runtime: &RuntimeKey,
+        client: &Arc<NativeClient>,
+        epoch: u64,
+    ) -> bool {
+        let mut state = self.state_lock();
+        if self.epoch() != epoch
+            || !state
+                .windows_sources
+                .get(runtime)
+                .is_some_and(|slot| Arc::ptr_eq(&slot.source.client, client))
+        {
+            return false;
+        }
+        state.windows_sources.remove(runtime);
+        true
+    }
+}

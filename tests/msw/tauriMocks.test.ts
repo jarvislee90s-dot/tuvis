@@ -91,4 +91,55 @@ describe("Tauri mock", () => {
     expect(c.totalNewRecords).toBeGreaterThan(0);
     expect(c.durationMs).toBeGreaterThan(0);
   });
+
+  // Task 4：费用时序 mock（双币、三维、桶/系列对齐、定点金额串）。
+  it("mocks usage_cost_trend with contract shape for three views", async () => {
+    const topKeys = [
+      "buckets",
+      "dailyFallback",
+      "fxFallback",
+      "fxFetchedAt",
+      "fxRate",
+      "fxSource",
+      "granularity",
+      "noUsableHours",
+      "pricing",
+      "pricingGranularity",
+      "provenance",
+      "series",
+      "state",
+      "total",
+      "unplaceableTokens",
+      "view",
+    ].sort();
+    for (const view of ["billingProfile", "model", "total"]) {
+      const t = (await invoke("usage_cost_trend", {
+        range: { preset: "last7d" },
+        view,
+        fallbackRate: "7.2",
+      })) as Record<string, unknown>;
+      expect(t).toBeTruthy();
+      expect(Object.keys(t).sort()).toEqual(topKeys);
+      expect(t.view).toBe(view);
+      const buckets = t.buckets as Array<Record<string, unknown>>;
+      expect(buckets.length).toBeGreaterThan(0);
+      for (const bucket of buckets) {
+        expect(Object.keys(bucket).sort()).toEqual(["key", "label", "total"]);
+        const value = bucket.total as Record<string, unknown>;
+        expect(Object.keys(value).sort()).toEqual(["cny", "hasSamples", "tokenUsage", "usd"]);
+        for (const cur of [value.usd, value.cny]) {
+          const c = cur as Record<string, unknown>;
+          expect(Object.keys(c).sort()).toEqual([
+            "amount",
+            "converted",
+            "coverageRate",
+            "pricedTokens",
+            "status",
+            "unpricedTokens",
+          ]);
+          expect(c.amount === null || typeof c.amount === "string").toBe(true);
+        }
+      }
+    }
+  });
 });

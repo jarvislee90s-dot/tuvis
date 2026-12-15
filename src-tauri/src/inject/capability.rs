@@ -37,16 +37,40 @@ pub enum DigitToggle {
 }
 
 /// 能力开关表句柄：`RemoteState` 持有（per-state；生产装配共享同一 Arc）。
-pub type Table = std::sync::Arc<Mutex<HashMap<(String, String), DigitToggle>>>;
+#[derive(Clone)]
+pub struct Table {
+    digits: std::sync::Arc<Mutex<HashMap<(String, String), DigitToggle>>>,
+    pub(crate) menu_screens: std::sync::Arc<Mutex<HashMap<String, MenuScreenState>>>,
+    pub(crate) menu_generation: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    pub(crate) instance_nonce: std::sync::Arc<String>,
+}
+
+impl Default for Table {
+    fn default() -> Self {
+        Self {
+            digits: Default::default(),
+            menu_screens: Default::default(),
+            menu_generation: Default::default(),
+            instance_nonce: std::sync::Arc::new(format!("{:032x}", rand::random::<u128>())),
+        }
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct MenuScreenState {
+    pub generation: u64,
+    pub observed: Option<(String, String)>,
+    pub consumed: bool,
+}
 
 /// 新建空表。
 pub fn new_table() -> Table {
-    std::sync::Arc::new(Mutex::new(HashMap::new()))
+    Table::default()
 }
 
 /// 取当前 (tool, version) 的能力值（无记录 → [`DigitToggle::Unknown`]）。
 pub fn digit_toggle_in(table: &Table, tool: &str, version: &str) -> DigitToggle {
-    let guard = table.lock().unwrap_or_else(|e| e.into_inner());
+    let guard = table.digits.lock().unwrap_or_else(|e| e.into_inner());
     guard
         .get(&(tool.to_string(), version.to_string()))
         .copied()
@@ -55,7 +79,7 @@ pub fn digit_toggle_in(table: &Table, tool: &str, version: &str) -> DigitToggle 
 
 /// 写回探测/降级结果。
 pub fn set_digit_toggle_in(table: &Table, tool: &str, version: &str, cap: DigitToggle) {
-    let mut guard = table.lock().unwrap_or_else(|e| e.into_inner());
+    let mut guard = table.digits.lock().unwrap_or_else(|e| e.into_inner());
     guard.insert((tool.to_string(), version.to_string()), cap);
 }
 

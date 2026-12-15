@@ -3128,7 +3128,14 @@ async fn select_after_restart_resumes_driver_and_readiness_recovers() {
     assert!(record.enabled);
     assert_eq!(record.generation, generation, "续跑同代，不得换代");
     // 发送/控制台就绪恢复（实时就绪面；经 view 观测——驱动器在场已由推进证明）。
-    let view = restarted.view().unwrap();
+    //
+    // 就绪通道由授权域对端状态异步推进，`phase == Ready` 只说明记录层已收口，
+    // 不保证同一瞬间 `control_peer_state()` 已翻到 Ready。这里显式等该事实，
+    // 而不是在 phase 就绪后立刻断言（否则是纯时序抽签）。
+    let view = wait_view(&restarted, "发送通道就绪", |v| {
+        v.send == Some(ChannelReadiness::Ready)
+    })
+    .await;
     assert_eq!(
         view.send,
         Some(ChannelReadiness::Ready),

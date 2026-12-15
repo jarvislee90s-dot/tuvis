@@ -25,12 +25,12 @@ import {
   usageBillingPreview,
   usageBillingUndo,
   usageCosts,
+  usageGroupedCosts,
   usageDistribution,
   usageIdentities,
   usageProviderAliasUpsert,
   usageTrend,
 } from "@/lib/api/usageV2";
-import { organizeCosts } from "@/lib/usage/costRows";
 import { formatMoney } from "@/lib/usage/displayCurrency";
 import {
   mockObservedEntriesGet,
@@ -38,6 +38,7 @@ import {
   mockPricingRefresh,
   mockPricingSetEnabled,
   mockProviderAliasesGet,
+  mockUsageCosts,
   mockUsageDashboard,
   mockUsageRecords,
   resetUsageV2MockState,
@@ -60,7 +61,10 @@ import type {
   IdentityUsage,
   ObservedModelEntry,
   PricingRule,
+  PricingStatus,
   TrendSelection,
+  UsageCostGroup,
+  UsageGroupedCosts,
 } from "@/types/usageV2";
 
 // jsdom 未实现 matchMedia（设置页 / WindowFrame 需要；与其余 usage 测试同模式）
@@ -279,21 +283,29 @@ function installStatefulMock() {
         rows: [distributionRow(bound)],
       });
     },
-    usage_costs: () =>
-      Promise.resolve({
-        range: RANGE,
-        rows: bound
-          ? [costRow("model:p1:gpt-5", "p1", 600), costRow("model:p2:gpt-5", "p2", 400)]
-          : [],
-        pricing: {
-          enabled: true,
-          snapshotId: "snap-1",
-          fetchedAt: 1_700_000_000_000,
-          stale: false,
-          refreshing: false,
-          lastError: null,
-        },
-      }),
+    // 2026-12-09 Task 5：D 卡改四维分组费用（组 key 与请求维度一致）。
+    usage_grouped_costs: (_cmd, args) => {
+      const groupBy =
+        (args as { groupBy?: DistributionGroup } | undefined)?.groupBy ?? "billingProfile";
+      return Promise.resolve(
+        groupedFromRows(
+          bound ? [costRow("model:p1:gpt-5", "p1", 600), costRow("model:p2:gpt-5", "p2", 400)] : [],
+          groupBy,
+          {
+            enabled: true,
+            snapshotId: "snap-1",
+            fetchedAt: 1_700_000_000_000,
+            stale: false,
+            refreshing: false,
+            lastError: null,
+            fxRate: "7.2",
+            fxFetchedAt: 1_700_000_000_000,
+            fxSource: "er-api",
+            fxFallback: false,
+          }
+        )
+      );
+    },
   };
 
   tauriInvokeMock.mockImplementation((cmd: string, args?: unknown) =>
@@ -421,15 +433,16 @@ describe("V2 验收：未知身份 → 绑定 → 失效更新 → 撤销", () =
     expect(distAfter.rows[0].label).toBe("Team API");
     expect(distAfter.rows[0].metrics.requestTotal + distAfter.rows[0].buckets.output).toBe(TOTAL);
 
-    // D：同模型不同渠道 → channel 两个分组、model 两行
-    const costs = await usageCosts(RANGE);
-    expect(costs.rows).toHaveLength(2);
-    expect(new Set(costs.rows.map((row) => row.identity.modelId))).toEqual(new Set(["gpt-5"]));
-    const channelView = organizeCosts(costs.rows, "channel");
-    expect(channelView.map((group) => group.key).sort()).toEqual(["bp:p1", "bp:p2"]);
-    expect(channelView.map((group) => group.label).sort()).toEqual(["Backup API", "Team API"]);
-    const modelView = organizeCosts(costs.rows, "model");
-    expect(modelView).toHaveLength(2);
+    // D：同模型不同渠道 → 分组费用按渠道两组、按模型两行（2026-12-09 Task 5 契约）
+    const grouped = await usageGroupedCosts(RANGE, "billingProfile");
+    expect(grouped.groups).toHaveLength(2);
+    expect(grouped.groups.map((group) => group.key).sort()).toEqual([
+      "channel:bp:p1",
+      "channel:bp:p2",
+    ]);
+    expect(grouped.groups.map((group) => group.label).sort()).toEqual(["Backup API", "Team API"]);
+    const modelGrouped = await usageGroupedCosts(RANGE, "model");
+    expect(modelGrouped.groups).toHaveLength(2);
 
     // 撤销 → 归属回到 unknown；Token 总量恢复同一值
     await usageBillingUndo(1, 0);
@@ -487,6 +500,7 @@ describe("V2 验收：未知身份 → 绑定 → 失效更新 → 撤销", () =
     await usageTrend(RANGE, ALL);
     await usageDistribution(RANGE, "billingProfile");
     await usageCosts(RANGE);
+    await usageGroupedCosts(RANGE, "billingProfile");
 
     const shape = (cmd: string) => callsOf(cmd).map((call) => Object.keys(call[1] ?? {}).sort());
     expect(shape("usage_billing_preview")).toEqual([["candidate", "range"]]);
@@ -497,6 +511,8 @@ describe("V2 验收：未知身份 → 绑定 → 失效更新 → 撤销", () =
     expect(shape("usage_distribution")).toEqual([["groupBy", "range"]]);
     // 2026-10-20 契约：费用查询携带备用汇率（无快照汇率时后端用它换算 CNY）
     expect(shape("usage_costs")).toEqual([["fallbackRate", "range"]]);
+    // 2026-12-09 Task 3/5：分组费用 = 范围 + 维度 + 备用汇率
+    expect(shape("usage_grouped_costs")).toEqual([["fallbackRate", "groupBy", "range"]]);
   });
 });
 
@@ -648,6 +664,99 @@ function costOf(opts: {
   };
 }
 
+/**
+ * 分组费用组夹具（2026-12-09 Task 5）：父组字段与明细行分开给；组内保留原行 key 与
+ * 计价证据，组头身份按后端 wire 字段原样回传（渠道/工具/项目/模型四维同形）。
+ */
+function groupOf(
+  key: string,
+  rows: CostRow[],
+  overrides: Partial<UsageCostGroup> = {}
+): UsageCostGroup {
+  const tokenUsage = rows.reduce((sum, row) => sum + row.tokenUsage, 0);
+  const first = rows[0];
+  return {
+    key,
+    label: overrides.label ?? first?.identity.modelId ?? "group",
+    sourceIds: [...new Set(rows.flatMap((row) => row.sourceIds))],
+    billingProfileId: first?.billingProfileId ?? null,
+    attributionKind: first?.attributionKind ?? "unknown",
+    channelKey: first?.channelKey ?? null,
+    channelKind: first?.channelKind ?? null,
+    displayProvider: first?.displayProvider ?? null,
+    observedProvider: first?.identity.observedProvider ?? null,
+    observedProviders: [...new Set(rows.flatMap((row) => row.observedProviders ?? []))],
+    hasEmptyProvider: rows.some((row) => row.hasEmptyProvider),
+    modelId: first?.identity.modelId ?? null,
+    tokenUsage,
+    cacheHitRate: 0.2,
+    estimatedUsd: null,
+    estimatedCny: null,
+    usdConverted: false,
+    cnyConverted: true,
+    status: "priced",
+    statusCny: "priced",
+    pricedTokens: tokenUsage,
+    unpricedTokens: 0,
+    coverageRate: 1,
+    pricedTokensCny: tokenUsage,
+    unpricedTokensCny: 0,
+    coverageRateCny: 1,
+    displayModelName: null,
+    rows,
+    ...overrides,
+  };
+}
+
+/** 分组费用响应（`groupBy` 跟随请求；pricing/汇率元数据沿用既有夹具）。 */
+function groupedOf(
+  groups: UsageCostGroup[],
+  groupBy: DistributionGroup,
+  pricing: PricingStatus = PRICING_FRESH
+): UsageGroupedCosts {
+  return {
+    groupBy,
+    groups,
+    pricing,
+    fxRate: "7.2",
+    fxFetchedAt: 1_700_000_000_000,
+    fxSource: "er-api",
+    fxFallback: false,
+  };
+}
+
+/**
+ * 旧平铺费用行 → 新分组费用响应（迁移期夹具）：按请求维度给稳定组 key，
+ * 行 key 保持不变，故既有行级断言（金额/详情/title）无需改写。
+ */
+function groupedFromRows(
+  rows: CostRow[],
+  groupBy: DistributionGroup,
+  pricing: PricingStatus = PRICING_FRESH
+): UsageGroupedCosts {
+  const buckets = new Map<string, CostRow[]>();
+  for (const row of rows) {
+    const key =
+      groupBy === "billingProfile"
+        ? `channel:${row.channelKey}`
+        : groupBy === "model"
+          ? `model:${row.channelKey}:${row.identity.modelId}`
+          : groupBy === "tool"
+            ? `tool:${row.identity.sourceId}`
+            : `project:${row.identity.modelId}`;
+    buckets.set(key, [...(buckets.get(key) ?? []), row]);
+  }
+  const groups = [...buckets.entries()].map(([key, list]) =>
+    groupOf(key, list, {
+      label:
+        groupBy === "model"
+          ? list[0].identity.modelId
+          : (list[0].displayProvider ?? list[0].identity.modelId),
+    })
+  );
+  return groupedOf(groups, groupBy, pricing);
+}
+
 /** 当前 mock 别名存储里的 provider 显示名（未配置时 = 原始串）。 */
 function providerDisplay(provider: string): string {
   const rule = mockProviderAliasesGet().aliases.find(
@@ -756,24 +865,25 @@ describe("Task 11 验收：供应商别名与自动定价（跨模块）", () =>
           ],
         });
       },
-      usage_costs: () => {
+      usage_grouped_costs: (_cmd, args) => {
         const name = providerDisplay(PROVIDER);
-        return Promise.resolve({
-          range: RANGE,
-          rows: [
-            costOf({
-              key: `provider:${name}:gpt-5`,
-              sourceId: "codex",
-              observedProvider: PROVIDER,
-              modelId: "gpt-5",
-              tokenUsage: 140,
-              channelKey: `provider:${name}`,
-              channelKind: name === PROVIDER ? "provider" : "alias",
-              displayProvider: name,
-            }),
-          ],
-          pricing: PRICING_FRESH,
-        });
+        return Promise.resolve(
+          groupedFromRows(
+            [
+              costOf({
+                key: `provider:${name}:gpt-5`,
+                sourceId: "codex",
+                observedProvider: PROVIDER,
+                modelId: "gpt-5",
+                tokenUsage: 140,
+                channelKey: `provider:${name}`,
+                channelKind: name === PROVIDER ? "provider" : "alias",
+                displayProvider: name,
+              }),
+            ],
+            (args as { groupBy?: DistributionGroup } | undefined)?.groupBy ?? "billingProfile"
+          )
+        );
       },
     });
 
@@ -793,7 +903,8 @@ describe("Task 11 验收：供应商别名与自动定价（跨模块）", () =>
     );
     expect(screen.getByTestId("usage-val-provider:deepseek")).toHaveTextContent("140");
 
-    // D 默认展开：设置前渠道组 = 原始串
+    // D 默认展开：三档费用视图默认「全部」，下表按 model 投影；切到渠道验证原渠道组
+    fireEvent.click(await screen.findByTestId("usage-cost-group-billingProfile"));
     const groupsBefore = await screen.findByTestId("usage-cost-groups");
     expect(within(groupsBefore).getByText("deepseek")).toBeTruthy();
     // 渠道视图行名只留模型，渠道由组头给出。
@@ -1056,23 +1167,24 @@ describe("Task 11 验收：供应商别名与自动定价（跨模块）", () =>
           ],
         });
       },
-      usage_costs: () =>
-        Promise.resolve({
-          range: RANGE,
-          rows: [
-            costOf({
-              key: "bp:p1:gpt-5",
-              sourceId: "codex",
-              observedProvider: "deepseek",
-              modelId: "gpt-5",
-              tokenUsage: 140,
-              channelKey: "bp:p1",
-              channelKind: "billingProfile",
-              displayProvider: "Team API",
-            }),
-          ],
-          pricing: PRICING_FRESH,
-        }),
+      usage_grouped_costs: (_cmd, args) =>
+        Promise.resolve(
+          groupedFromRows(
+            [
+              costOf({
+                key: "bp:p1:gpt-5",
+                sourceId: "codex",
+                observedProvider: "deepseek",
+                modelId: "gpt-5",
+                tokenUsage: 140,
+                channelKey: "bp:p1",
+                channelKind: "billingProfile",
+                displayProvider: "Team API",
+              }),
+            ],
+            (args as { groupBy?: DistributionGroup } | undefined)?.groupBy ?? "billingProfile"
+          )
+        ),
     });
 
     render(wrap(<UsageDashboardBody active />));
@@ -1090,7 +1202,8 @@ describe("Task 11 验收：供应商别名与自动定价（跨模块）", () =>
       expect(screen.getByTestId("usage-dist-bp:p1|gpt-5")).toHaveTextContent("Team API / gpt-5")
     );
 
-    // D 渠道组头 = profile 名；行名只留模型（完整名称在 title 中）。D 默认展开。
+    // D 渠道组头 = profile 名；行名只留模型（完整名称在 title 中）。
+    fireEvent.click(await screen.findByTestId("usage-cost-group-billingProfile"));
     const costGroups = await screen.findByTestId("usage-cost-groups");
     expect(within(costGroups).getByText("Team API")).toBeTruthy();
     expect(screen.getByTestId("usage-cost-name-bp:p1:gpt-5")).toHaveTextContent(/^gpt-5$/);
@@ -1116,58 +1229,65 @@ describe("Task 11 验收：供应商别名与自动定价（跨模块）", () =>
 
     const restore = override({
       usage_dashboard: () => Promise.resolve(dashboardOf(200, 50)),
-      usage_costs: () =>
-        Promise.resolve({
-          range: RANGE,
-          rows: [
-            costOf({
-              key: "model:provider:Acme:gpt-5",
-              sourceId: "codex",
-              observedProvider: null,
-              observedProviders: ["acme-raw", "acme-alt"],
-              modelId: "gpt-5",
-              tokenUsage: 160,
-              channelKey: "provider:Acme",
-              channelKind: "alias",
-              displayProvider: "Acme",
-              estimatedUsd: "0.000529",
-            }),
-            costOf({
-              key: "model:provider:Other:gpt-5",
-              sourceId: "claude",
-              observedProvider: null,
-              modelId: "gpt-5",
-              tokenUsage: 80,
-              channelKey: "provider:Other",
-              channelKind: "provider",
-              displayProvider: "Other",
-              estimatedUsd: "0.0002645",
-            }),
-          ],
-          pricing: PRICING_FRESH,
-        }),
+      usage_grouped_costs: (_cmd, args) =>
+        Promise.resolve(
+          groupedFromRows(
+            [
+              costOf({
+                key: "model:provider:Acme:gpt-5",
+                sourceId: "codex",
+                observedProvider: null,
+                observedProviders: ["acme-raw", "acme-alt"],
+                modelId: "gpt-5",
+                tokenUsage: 160,
+                channelKey: "provider:Acme",
+                channelKind: "alias",
+                displayProvider: "Acme",
+                estimatedUsd: "0.000529",
+              }),
+              costOf({
+                key: "model:provider:Other:gpt-5",
+                sourceId: "claude",
+                observedProvider: null,
+                modelId: "gpt-5",
+                tokenUsage: 80,
+                channelKey: "provider:Other",
+                channelKind: "provider",
+                displayProvider: "Other",
+                estimatedUsd: "0.0002645",
+              }),
+            ],
+            (args as { groupBy?: DistributionGroup } | undefined)?.groupBy ?? "billingProfile"
+          )
+        ),
     });
 
     render(wrap(<UsageDashboardBody active />));
     await screen.findByTestId("usage-hero");
     // D 默认展开
     await screen.findByTestId("usage-cost-body");
+    fireEvent.click(screen.getByTestId("usage-cost-group-billingProfile"));
 
     // 渠道视图：两个渠道组，组头只有显示名（无金额小计）
-    expect(await screen.findByTestId("usage-cost-group-provider:Acme")).toBeTruthy();
-    expect(screen.getByTestId("usage-cost-group-provider:Other")).toBeTruthy();
+    expect(await screen.findByTestId("usage-cost-group-channel:provider:Acme")).toBeTruthy();
+    expect(screen.getByTestId("usage-cost-group-channel:provider:Other")).toBeTruthy();
     expect(screen.queryByTestId(/usage-cost-(total|subtotal)/)).toBeNull();
 
-    // 模型视图：同归一化模型、不同显示渠道 → 两行
-    fireEvent.click(screen.getByTestId("usage-cost-view-model"));
-    await waitFor(() => expect(screen.getByTestId("usage-cost-models")).toBeTruthy());
-    expect(screen.getByText("Acme / gpt-5")).toBeTruthy();
-    expect(screen.getByText("Other / gpt-5")).toBeTruthy();
+    // 模型视图：同归一化模型、不同显示渠道 → 两个模型组（组头“显示渠道 / 模型”）
+    fireEvent.click(screen.getByTestId("usage-cost-group-model"));
+    await waitFor(() =>
+      expect(
+        screen.getByTestId("usage-cost-group-label-model:provider:Acme:gpt-5")
+      ).toHaveTextContent("Acme / gpt-5")
+    );
+    expect(
+      screen.getByTestId("usage-cost-group-label-model:provider:Other:gpt-5")
+    ).toHaveTextContent("Other / gpt-5");
     expect(screen.getAllByTestId(/^usage-cost-row-/)).toHaveLength(2);
 
-    // 自动匹配证据：同归一化模型全渠道同单价（分项单价一致）、基准价口径一致；
-    // 小字只留「归一化模型 + 快照获取时间」——价格来源/模型发布日已按 2026-10-20
-    // 冻结口径 §0.6 从 D 卡删除，此处不再断言（字段仍在 wire/CSV，仅 UI 移除）。
+    // 自动匹配证据：同归一化模型全渠道同单价（分项单价一致）、基准价口径一致。
+    // 2026-12-09 focused fix：分组表明细显示 pricingReference 参考价来源（区分同模型多工具
+    // 的计价身份）；模型发布日仍按 2026-10-20 冻结口径 §0.6 不显示。
     for (const key of ["model:provider:Acme:gpt-5", "model:provider:Other:gpt-5"]) {
       const details = screen.getByTestId(`usage-cost-details-${key}`);
       expect(details).toHaveTextContent("1.25 USD / 1M tokens");
@@ -1177,7 +1297,9 @@ describe("Task 11 验收：供应商别名与自动定价（跨模块）", () =>
       expect(footnote).toHaveTextContent("归一化模型");
       expect(footnote).toHaveTextContent("gpt-5");
       expect(footnote).toHaveTextContent("快照获取时间");
-      expect(details.textContent).not.toContain("价格来源");
+      expect(within(details).getByTestId(`usage-cost-table-reference-${key}`)).toHaveTextContent(
+        "openai / gpt-5"
+      );
       expect(details.textContent).not.toContain("模型发布日");
     }
     expect(screen.getByTestId("usage-cost-amount-model:provider:Acme:gpt-5")).toHaveTextContent(
@@ -1192,12 +1314,10 @@ describe("Task 11 验收：供应商别名与自动定价（跨模块）", () =>
       "$0.000265"
     );
 
-    // 无全局费用金额、无渠道小计、无费用趋势（折叠钮的 Chevron 图标不算趋势图）
+    // 无全局费用金额、无渠道小计；本用例未喂费用图数据，图区为可控空态（不画 Token 趋势图）
     const costFold = screen.getByTestId("usage-fold-cost");
     expect(costFold.textContent).not.toContain("$总计");
     expect(costFold.querySelector('[data-testid="usage-trend-svg"]')).toBeNull();
-    expect(costFold.querySelector('[data-testid="usage-cost-trend"]')).toBeNull();
-    expect(screen.queryByTestId(/usage-cost-trend/)).toBeNull();
 
     restore();
   });
@@ -1208,30 +1328,31 @@ describe("Task 11 验收：供应商别名与自动定价（跨模块）", () =>
 
     const MODEL = "claude-sonnet-4-5";
     const restore = override({
-      usage_costs: () => {
+      usage_grouped_costs: (_cmd, args) => {
         const override = mockPricingOverridesGet().find((item) => item.normalizedModelId === MODEL);
-        return Promise.resolve({
-          range: RANGE,
-          rows: [
-            costOf({
-              key: `override:${MODEL}`,
-              sourceId: "claude",
-              observedProvider: "anthropic",
-              modelId: MODEL,
-              tokenUsage: 100,
-              channelKey: "provider:Anthropic",
-              channelKind: "provider",
-              displayProvider: "Anthropic",
-              normalizedModelId: MODEL,
-              priceOverride: Boolean(override),
-              pricingBasis: override ? "userOverride" : "baseCurrent",
-              estimatedUsd: override ? "0.003" : "0.0015",
-              inputUnit: override?.input ?? "1",
-              outputUnit: override?.output ?? "5",
-            }),
-          ],
-          pricing: PRICING_FRESH,
-        });
+        return Promise.resolve(
+          groupedFromRows(
+            [
+              costOf({
+                key: `override:${MODEL}`,
+                sourceId: "claude",
+                observedProvider: "anthropic",
+                modelId: MODEL,
+                tokenUsage: 100,
+                channelKey: "provider:Anthropic",
+                channelKind: "provider",
+                displayProvider: "Anthropic",
+                normalizedModelId: MODEL,
+                priceOverride: Boolean(override),
+                pricingBasis: override ? "userOverride" : "baseCurrent",
+                estimatedUsd: override ? "0.003" : "0.0015",
+                inputUnit: override?.input ?? "1",
+                outputUnit: override?.output ?? "5",
+              }),
+            ],
+            (args as { groupBy?: DistributionGroup } | undefined)?.groupBy ?? "billingProfile"
+          )
+        );
       },
     });
 
@@ -1278,10 +1399,12 @@ describe("Task 11 验收：供应商别名与自动定价（跨模块）", () =>
     expect(details).not.toHaveTextContent("当前基准价回算");
 
     // 刷新价目表：mock 同步只写快照/状态，不碰覆盖表
-    const costCallsBefore = callsOf("usage_costs").length;
+    const costCallsBefore = callsOf("usage_grouped_costs").length;
     fireEvent.click(screen.getByTestId("usage-pricing-refresh"));
     await waitFor(() => expect(callsOf("usage_pricing_refresh")).toHaveLength(1));
-    await waitFor(() => expect(callsOf("usage_costs").length).toBeGreaterThan(costCallsBefore));
+    await waitFor(() =>
+      expect(callsOf("usage_grouped_costs").length).toBeGreaterThan(costCallsBefore)
+    );
 
     expect(mockPricingOverridesGet()).toContainEqual(
       expect.objectContaining({ normalizedModelId: MODEL, input: "3", output: "15" })
@@ -1602,24 +1725,25 @@ describe("Task 10 验收：配置两段式联动 · 明细计费 · D 卡单表"
           ],
         });
       },
-      usage_costs: () => {
+      usage_grouped_costs: (_cmd, args) => {
         const name = providerDisplay("deepseek");
-        return Promise.resolve({
-          range: RANGE,
-          rows: [
-            costOf({
-              key: `provider:${name}:gpt-5`,
-              sourceId: "codex",
-              observedProvider: "deepseek",
-              modelId: "gpt-5",
-              tokenUsage: 140,
-              channelKey: `provider:${name}`,
-              channelKind: name === "deepseek" ? "provider" : "alias",
-              displayProvider: name,
-            }),
-          ],
-          pricing: PRICING_FRESH,
-        });
+        return Promise.resolve(
+          groupedFromRows(
+            [
+              costOf({
+                key: `provider:${name}:gpt-5`,
+                sourceId: "codex",
+                observedProvider: "deepseek",
+                modelId: "gpt-5",
+                tokenUsage: 140,
+                channelKey: `provider:${name}`,
+                channelKind: name === "deepseek" ? "provider" : "alias",
+                displayProvider: name,
+              }),
+            ],
+            (args as { groupBy?: DistributionGroup } | undefined)?.groupBy ?? "billingProfile"
+          )
+        );
       },
     });
 
@@ -1648,9 +1772,12 @@ describe("Task 10 验收：配置两段式联动 · 明细计费 · D 卡单表"
     expect(screen.getByTestId("usage-config-model-raw-d-deepseek-gpt-5")).toHaveTextContent(
       "deepseek / gpt-5"
     );
-    // D 默认展开
+    // D 默认展开（切到渠道验证原渠道组）
     await screen.findByTestId("usage-cost-body");
-    expect(within(screen.getByTestId("usage-cost-groups")).getByText("deepseek")).toBeTruthy();
+    fireEvent.click(screen.getByTestId("usage-cost-group-billingProfile"));
+    await waitFor(() =>
+      expect(within(screen.getByTestId("usage-cost-groups")).getByText("deepseek")).toBeTruthy()
+    );
 
     // 条目内改供应商名：展示键换为（显示供应商, 原始模型），row1 原始证据不动
     fireEvent.change(screen.getByTestId("usage-config-model-provider-input-d-deepseek-gpt-5"), {
@@ -1743,23 +1870,24 @@ describe("Task 10 验收：配置两段式联动 · 明细计费 · D 卡单表"
           ],
         });
       },
-      usage_costs: () =>
-        Promise.resolve({
-          range: RANGE,
-          rows: [
-            costOf({
-              key: "provider:WB-Direct:unknown",
-              sourceId: "workbuddy",
-              observedProvider: null,
-              modelId: "",
-              tokenUsage: 89,
-              channelKey: "provider:WB-Direct",
-              channelKind: "alias",
-              displayProvider: "WB-Direct",
-            }),
-          ],
-          pricing: PRICING_FRESH,
-        }),
+      usage_grouped_costs: (_cmd, args) =>
+        Promise.resolve(
+          groupedFromRows(
+            [
+              costOf({
+                key: "provider:WB-Direct:unknown",
+                sourceId: "workbuddy",
+                observedProvider: null,
+                modelId: "",
+                tokenUsage: 89,
+                channelKey: "provider:WB-Direct",
+                channelKind: "alias",
+                displayProvider: "WB-Direct",
+              }),
+            ],
+            (args as { groupBy?: DistributionGroup } | undefined)?.groupBy ?? "billingProfile"
+          )
+        ),
     });
 
     render(
@@ -1883,30 +2011,31 @@ describe("Task 10 验收：配置两段式联动 · 明细计费 · D 卡单表"
         if (request.targetRevision === 0) pricingRules = [];
         return Promise.resolve({ revision, committedAt: revision });
       },
-      usage_costs: () => {
+      usage_grouped_costs: (_cmd, args) => {
         // 优先级链（Rust 契约模拟；真值见 usage_cost_test.rs
         // pricing_identity_override_sits_between_rule_and_auto_match）：
         // 四价覆盖 > PricingRule > 计价身份覆盖 > Curated 自动匹配。
         const ruleActive = pricingRules.length > 0;
         const identity = entryIdentity();
         const amount = ruleActive ? "0.002" : identity ? "0.001" : "0.000529";
-        return Promise.resolve({
-          range: RANGE,
-          rows: [
-            costOf({
-              key: "chain",
-              sourceId: "codex",
-              observedProvider: "openai",
-              modelId: "gpt-5",
-              tokenUsage: 140,
-              channelKey: "provider:OpenAI",
-              channelKind: "provider",
-              displayProvider: "OpenAI",
-              estimatedUsd: amount,
-            }),
-          ],
-          pricing: PRICING_FRESH,
-        });
+        return Promise.resolve(
+          groupedFromRows(
+            [
+              costOf({
+                key: "chain",
+                sourceId: "codex",
+                observedProvider: "openai",
+                modelId: "gpt-5",
+                tokenUsage: 140,
+                channelKey: "provider:OpenAI",
+                channelKind: "provider",
+                displayProvider: "OpenAI",
+                estimatedUsd: amount,
+              }),
+            ],
+            (args as { groupBy?: DistributionGroup } | undefined)?.groupBy ?? "billingProfile"
+          )
+        );
       },
     });
 
@@ -2015,28 +2144,29 @@ describe("Task 10 验收：配置两段式联动 · 明细计费 · D 卡单表"
       },
     };
     const restore = override({
-      usage_costs: (_cmd, args) => {
+      usage_grouped_costs: (_cmd, args) => {
         const range = (args as { range?: UsageRange }).range ?? RANGE;
         // 5h = 记录级小时明细（Hour 档全源可信，路径不变）；7d/30d = 小时明细按日聚合，
         // 任一天明细缺失 → 整段回退日聚合（dsh output-only + reasons，不逐日混合）。
         const dsh = range.preset === "last5h" || !detailDeleted ? DSH_FULL : DSH_FALLBACK;
-        return Promise.resolve({
-          range,
-          rows: [
-            costOf({
-              key: "d7-codex",
-              sourceId: "codex",
-              observedProvider: "openai",
-              modelId: "gpt-5",
-              tokenUsage: 130,
-              channelKey: "provider:OpenAI",
-              channelKind: "provider",
-              displayProvider: "OpenAI",
-            }),
-            dsh,
-          ],
-          pricing: PRICING_FRESH,
-        });
+        return Promise.resolve(
+          groupedFromRows(
+            [
+              costOf({
+                key: "d7-codex",
+                sourceId: "codex",
+                observedProvider: "openai",
+                modelId: "gpt-5",
+                tokenUsage: 130,
+                channelKey: "provider:OpenAI",
+                channelKind: "provider",
+                displayProvider: "OpenAI",
+              }),
+              dsh,
+            ],
+            (args as { groupBy?: DistributionGroup } | undefined)?.groupBy ?? "billingProfile"
+          )
+        );
       },
     });
 
@@ -2074,7 +2204,9 @@ describe("Task 10 验收：配置两段式联动 · 明细计费 · D 卡单表"
     fireEvent.click(screen.getByTestId("usage-range-last5h"));
     await waitFor(() =>
       expect(
-        callsOf("usage_costs").some((call) => (call[1]?.range as UsageRange)?.preset === "last5h")
+        callsOf("usage_grouped_costs").some(
+          (call) => (call[1]?.range as UsageRange)?.preset === "last5h"
+        )
       ).toBe(true)
     );
     const hourGrid = await expandDsh();
@@ -2116,16 +2248,27 @@ describe("Task 10 验收：配置两段式联动 · 明细计费 · D 卡单表"
   });
 
   it("T10-5. D 卡单表：五列表头；卡片内四列明细；合计行=分项和且单价空；缓存写无数据不出现；小字只留归一化模型+快照时间", async () => {
+    // 2026-12-09 Task 5：D 卡消费分组费用；此处沿用旧费用行夹具喂入分组响应，
+    // 保持行级键与明细断言（组内原计价证据）不变。
+    override({
+      usage_grouped_costs: (_cmd, args) =>
+        Promise.resolve(
+          groupedFromRows(
+            mockUsageCosts(RANGE).rows,
+            (args as { groupBy?: DistributionGroup } | undefined)?.groupBy ?? "billingProfile"
+          )
+        ),
+    });
     render(wrap(<UsageDashboardBody active />));
     await screen.findByTestId("usage-hero");
     // D 默认展开
     await screen.findByTestId("usage-cost-body");
 
-    // 主表五列（顺序即口径）；默认按渠道分组、无全局合计/渠道小计
-    const header = screen.getByTestId("usage-cost-table-header");
-    expect(within(header).getByTestId("usage-cost-table-col-name")).toHaveTextContent(
-      "渠道 / 模型"
-    );
+    // 主表五列（顺序即口径）；切到渠道分组验证「渠道」表头
+    // 2026-12-09 Task 5：首列表头随所选维度变化（渠道 → 「渠道」）。
+    fireEvent.click(screen.getByTestId("usage-cost-group-billingProfile"));
+    const header = await screen.findByTestId("usage-cost-table-header");
+    expect(within(header).getByTestId("usage-cost-table-col-name")).toHaveTextContent("渠道");
     expect(within(header).getByTestId("usage-cost-table-col-amount")).toHaveTextContent("估价");
     expect(within(header).getByTestId("usage-cost-table-col-token")).toHaveTextContent("总 Token");
     expect(within(header).getByTestId("usage-cost-table-col-hit")).toHaveTextContent("缓存命中率");
@@ -2181,7 +2324,10 @@ describe("Task 10 验收：配置两段式联动 · 明细计费 · D 卡单表"
     expect(screen.getByTestId(`usage-cost-table-footnote-${pricedKey}`).textContent).toContain(
       "快照获取时间"
     );
-    expect(detailsText).not.toContain("价格来源");
+    // 2026-12-09 focused fix：分组表明细显示参考价来源；模型发布日仍删除
+    expect(screen.getByTestId(`usage-cost-table-reference-${pricedKey}`)).toHaveTextContent(
+      "openai / gpt-5"
+    );
     expect(detailsText).not.toContain("模型发布日");
 
     // 缺价行：显示「—（未估价）」，绝不显示 $0.00
@@ -2191,6 +2337,17 @@ describe("Task 10 验收：配置两段式联动 · 明细计费 · D 卡单表"
   });
 
   it("T10-6. 表头币种切换联动金额/单价/分项；导出 CSV 仍 USD、列集不变", async () => {
+    // 2026-12-09 Task 5：D 卡消费分组费用；此处沿用旧费用行夹具喂入分组响应，
+    // 保持行级键与明细断言（组内原计价证据）不变。
+    override({
+      usage_grouped_costs: (_cmd, args) =>
+        Promise.resolve(
+          groupedFromRows(
+            mockUsageCosts(RANGE).rows,
+            (args as { groupBy?: DistributionGroup } | undefined)?.groupBy ?? "billingProfile"
+          )
+        ),
+    });
     render(wrap(<UsageDashboardBody active />));
     await screen.findByTestId("usage-hero");
     // D 默认展开
@@ -2239,6 +2396,17 @@ describe("Task 10 验收：配置两段式联动 · 明细计费 · D 卡单表"
   });
 
   it("T10-7. 无全局金额/渠道小计/费用趋势；A 卡无缓存写入块；计量维度文案统一", async () => {
+    // 2026-12-09 Task 5：D 卡消费分组费用；此处沿用旧费用行夹具喂入分组响应，
+    // 保持行级键与明细断言（组内原计价证据）不变。
+    override({
+      usage_grouped_costs: (_cmd, args) =>
+        Promise.resolve(
+          groupedFromRows(
+            mockUsageCosts(RANGE).rows,
+            (args as { groupBy?: DistributionGroup } | undefined)?.groupBy ?? "billingProfile"
+          )
+        ),
+    });
     render(wrap(<UsageDashboardBody active />));
     await screen.findByTestId("usage-hero");
 
@@ -2257,14 +2425,14 @@ describe("Task 10 验收：配置两段式联动 · 明细计费 · D 卡单表"
     expect(screen.getByTestId("usage-grid-cacheRead")).toHaveTextContent("缓存命中");
     expect(screen.getByTestId("usage-grid-output")).toHaveTextContent("输出");
 
-    // D 卡：无全局金额、无渠道小计、无费用趋势；口径脚注明确声明（D 默认展开）
+    // D 卡：无全局金额、无渠道小计；口径脚注明确声明。增量 Task 5 起卡内有费用趋势图，
+    // 但它不是旧的 Token 趋势图、不产生全卡总额（图/表各自分段）。
     await screen.findByTestId("usage-cost-body");
     expect(screen.queryByTestId(/usage-cost-(total|subtotal)/)).toBeNull();
     const fold = screen.getByTestId("usage-fold-cost");
     expect(fold.textContent).not.toContain("$总计");
     expect(fold.querySelector('[data-testid="usage-trend-svg"]')).toBeNull();
-    expect(fold.querySelector('[data-testid="usage-cost-trend"]')).toBeNull();
-    expect(screen.queryByTestId(/usage-cost-trend/)).toBeNull();
+    expect(screen.getByTestId("usage-cost-trend-svg")).toBeTruthy();
     expect(within(fold).getByText(tf("usage.cost.tokenBasis"))).toBeTruthy();
 
     // D 明细行与 A 卡共用计量术语：新增输入 / 输出（断言限定在目标行的详情区，
@@ -2474,5 +2642,58 @@ describe("V2 双语逐键核对", () => {
     expect(en["usage.grid.cacheWrite"]).toBeUndefined();
     expect(zh["usage.cacheWrite"]).toBeUndefined();
     expect(en["usage.cacheWrite"]).toBeUndefined();
+  });
+
+  it("7. Task 5 三卡文案逐键：维度/维度表头/未知项目 zh-en 对齐且英文无 CJK", () => {
+    const expected: Record<string, [string, string]> = {
+      "usage.group.modelTokens": ["按模型", "By model"],
+      "usage.group.tool": ["按工具", "By tool"],
+      "usage.group.billingProfile": ["按渠道", "By channel"],
+      "usage.group.project": ["按项目", "By project"],
+      // 旧分享标签不变（不随看板改成「按模型」）
+      "usage.group.model": ["按供应商/模型", "By provider / model"],
+      "usage.label.unknownProject": ["未知项目", "Unknown project"],
+      "usage.costTable.dim.model": ["模型", "Model"],
+      "usage.costTable.dim.tool": ["工具", "Tool"],
+      "usage.costTable.dim.billingProfile": ["渠道", "Channel"],
+      "usage.costTable.dim.project": ["项目", "Project"],
+      "usage.trend.modeSeparate": ["各自展示", "Separate lines"],
+      "usage.trend.modeStacked": ["堆积展示", "Stacked"],
+      "usage.trend.other": ["其他", "Other"],
+      "usage.trend.totalEdge": ["总用量上沿", "Total upper edge"],
+      "usage.trend.axisStacked": [
+        "Token 用量 · 纵轴按逐桶总量峰值定标",
+        "Token usage · Y-axis scaled to the per-bucket total peak",
+      ],
+      "usage.trend.axisSeparate": [
+        "Token 用量 · 纵轴按可见单项峰值定标",
+        "Token usage · Y-axis scaled to the visible single-series peak",
+      ],
+      "usage.trend.tipTotal": ["总计 {{v}}", "Total {{v}}"],
+      "usage.trend.expandMore": ["展开全部（{{n}}）", "Show all ({{n}})"],
+      "usage.trend.expandLess": ["收起", "Collapse"],
+      "usage.cost.more": ["显示更多（{{n}}）", "Show more ({{n}})"],
+      "usage.cost.less": ["收起", "Collapse"],
+      "usage.cost.convertedLegend": [
+        "虚线下划线 = 该金额按当日汇率换算（原生币种价格不加线）",
+        "Dashed underline = amount converted at the daily rate (native-currency prices have no underline)",
+      ],
+    };
+    for (const [key, [zhValue, enValue]] of Object.entries(expected)) {
+      expect(zh[key], key).toBe(zhValue);
+      expect(en[key], key).toBe(enValue);
+    }
+    // 插值占位符两侧一致（不只比较键集）
+    for (const key of Object.keys(zh).filter(
+      (key) => key.startsWith("usage.trend.") && zh[key].includes("{{")
+    )) {
+      const placeholders = (text: string) => (text.match(/\{\{\w+\}\}/g) ?? []).sort();
+      expect(placeholders(en[key]), key).toEqual(placeholders(zh[key]));
+    }
+    // 键盘引导键双语都在且英文无 CJK
+    for (const key of ["usage.trend.chartAria"]) {
+      expect(en[key], key).not.toMatch(CJK);
+      expect(zh[key], key).toMatch(/方向键|Home|Escape/);
+    }
   });
 });

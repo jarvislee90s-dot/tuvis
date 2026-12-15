@@ -11,7 +11,13 @@
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { applyInitialTheme, getInitialTheme, toggleTheme } from "@/mobile/theme";
+import {
+  applyInitialTheme,
+  getInitialTheme,
+  resetUiConfigForTests,
+  startRemoteSystemThemeSync,
+  toggleTheme,
+} from "@/mobile/theme";
 
 // jsdom 未实现 matchMedia：按需安装 shim（参考 tests/pet/petSettings.test.tsx:11 模式），
 // 返回 matches 可控的实现，供「系统偏好」分支断言
@@ -40,6 +46,7 @@ function installMatchMedia(matches: boolean, opts?: { throwOnAccess?: boolean })
 
 beforeEach(() => {
   localStorage.clear();
+  resetUiConfigForTests();
   document.documentElement.classList.remove("dark", "light");
   installMatchMedia(false); // 默认：系统非浅色偏好
 });
@@ -49,16 +56,16 @@ afterEach(() => {
 });
 
 describe("mobile theme：getInitialTheme 优先级", () => {
-  it("localStorage saved 优先于 matchMedia：saved=light + 系统非浅色 → light", () => {
+  it("S5：旧 localStorage 主题不再是权威，系统非浅色 → dark", () => {
     installMatchMedia(false);
     localStorage.setItem("tuvis-theme", "light");
-    expect(getInitialTheme()).toBe("light");
+    expect(getInitialTheme()).toBe("dark");
   });
 
-  it("localStorage saved 优先于 matchMedia：saved=dark + 系统浅色 → dark", () => {
+  it("S5：旧 localStorage 主题不再是权威，系统浅色 → light", () => {
     installMatchMedia(true);
     localStorage.setItem("tuvis-theme", "dark");
-    expect(getInitialTheme()).toBe("dark");
+    expect(getInitialTheme()).toBe("light");
   });
 
   it("无 saved：跟随系统——浅色偏好 → light", () => {
@@ -94,18 +101,50 @@ describe("mobile theme：getInitialTheme 优先级", () => {
   });
 });
 
+describe("mobile theme：跟随系统的真实环境变化", () => {
+  it("system 档收到 OS change 后立即重算；退订后不继续响应", () => {
+    let prefersLight = false;
+    let listener: (() => void) | null = null;
+    const remove = vi.fn();
+    window.matchMedia = ((query: string) => ({
+      get matches() {
+        return query.includes("prefers-color-scheme: light") && prefersLight;
+      },
+      media: query,
+      addEventListener: (_type: string, callback: () => void) => {
+        listener = callback;
+      },
+      removeEventListener: remove,
+      addListener: vi.fn(),
+      removeListener: vi.fn(),
+      dispatchEvent: vi.fn(),
+    })) as unknown as typeof window.matchMedia;
+    applyInitialTheme();
+    expect(document.documentElement.classList.contains("dark")).toBe(true);
+    const stop = startRemoteSystemThemeSync();
+    expect(listener).not.toBeNull();
+
+    prefersLight = true;
+    listener?.();
+    expect(getInitialTheme()).toBe("light");
+    expect(document.documentElement.classList.contains("dark")).toBe(false);
+    stop();
+    expect(remove).toHaveBeenCalledWith("change", listener);
+  });
+});
+
 describe("mobile theme：toggleTheme 翻转 + 持久化 + 类切换", () => {
-  it("当前 dark → 翻转为 light：写 tuvis-theme=light 且移除 documentElement.dark 类", () => {
+  it("当前 dark → 翻转为 light：只改本页草稿并移除 dark 类，不写浏览器主题", () => {
     document.documentElement.classList.add("dark");
     expect(toggleTheme()).toBe("light");
-    expect(localStorage.getItem("tuvis-theme")).toBe("light");
+    expect(localStorage.getItem("tuvis-theme")).toBeNull();
     expect(document.documentElement.classList.contains("dark")).toBe(false);
   });
 
-  it("当前 light → 翻转为 dark：写 tuvis-theme=dark 且添加 documentElement.dark 类", () => {
+  it("当前 light → 翻转为 dark：只改本页草稿并添加 dark 类", () => {
     installMatchMedia(true); // 系统浅色且无 saved ⇒ 当前 light
     expect(toggleTheme()).toBe("dark");
-    expect(localStorage.getItem("tuvis-theme")).toBe("dark");
+    expect(localStorage.getItem("tuvis-theme")).toBeNull();
     expect(document.documentElement.classList.contains("dark")).toBe(true);
   });
 
@@ -178,6 +217,18 @@ describe("mobile theme：mobile.html 内联脚本与 mobile.css 策略一致性"
   const html = readFileSync(resolve(__dirname, "../../mobile.html"), "utf8");
   const css = readFileSync(resolve(__dirname, "../../src/mobile/mobile.css"), "utf8");
 
+  it("manifest 链接在 /m 和 /m/ 入口均解析到移动端 manifest", () => {
+    const manifest = html.match(/<link\b[^>]*\brel=["']manifest["'][^>]*>/i)?.[0];
+    const href = manifest?.match(/\bhref=["']([^"']+)["']/i)?.[1];
+    expect(href).toBeDefined();
+    const builtHref = href!.replaceAll("%BASE_URL%", "/m/");
+    const paths = ["/m", "/m/"].map(
+      (entry) => new URL(builtHref, `https://example.test${entry}`).pathname
+    );
+    expect(paths).toEqual(["/m/manifest.json", "/m/manifest.json"]);
+    expect(href).toBe("%BASE_URL%manifest.json");
+  });
+
   it("b6_next_primary_colors_are_defined_in_both_mobile_themes", () => {
     for (const rule of [/^:root\s*\{([^}]*)\}/m, /^\.dark\s*\{([^}]*)\}/m]) {
       const declarations = css.match(rule)?.[1] ?? "";
@@ -202,50 +253,44 @@ describe("mobile theme：mobile.html 内联脚本与 mobile.css 策略一致性"
     expect(css).toContain("@custom-variant dark (&:where(.dark, .dark *));");
   });
 
-  it("内联脚本与 theme.ts 默认分支逐例同源（saved 优先 > 系统偏好 > 默认 dark）", () => {
-    // 用例限定在「应用自身可写入的值」（light / dark / 无值）：两处写路径
-    // （theme.ts toggleTheme 与本脚本）只会产生这三种状态。
-    // 已知且可接受的边界差异（brief 明文要求内联脚本逐字落，不得改动）：
-    // localStorage 被外部写入非法值（如 "blue"）时，内联脚本走 else 落到 dark
-    // （`!t` 对非空字符串为 false），theme.ts 则把非法值当未设置、回落系统偏好。
-    // 影响 = 首帧暗一帧后由 main.tsx 的 applyInitialTheme 立即校正，且应用自身
-    // 产生不出该状态；已在 task-4-report.md 记录为已知边界。
+  it("内联脚本只按系统偏好（F05：不读跨主机的全局 tuvis-theme）", () => {
+    // F05 修复轮 1：同一浏览器换主机时，全局 tuvis-theme 可能是上一台主机的值，
+    // 不得决定首帧；保存值即使存在也应被忽略，主机专属主题由 main/App 后校正。
     const cases: Array<{ saved: string | null; prefersLight: boolean }> = [
       { saved: "light", prefersLight: false },
       { saved: "dark", prefersLight: true },
-      { saved: null, prefersLight: true },
+      { saved: "light", prefersLight: true },
       { saved: null, prefersLight: false },
     ];
     for (const { saved, prefersLight } of cases) {
-      // 内联脚本（首帧防闪白）结果
       localStorage.clear();
       document.documentElement.classList.remove("dark");
       if (saved !== null) localStorage.setItem("tuvis-theme", saved);
       installMatchMedia(prefersLight);
       runInlineScript();
-      const inlineDark = document.documentElement.classList.contains("dark");
-      // theme.ts（权威应用点）结果
-      localStorage.clear();
-      document.documentElement.classList.remove("dark");
-      if (saved !== null) localStorage.setItem("tuvis-theme", saved);
-      installMatchMedia(prefersLight);
-      applyInitialTheme();
-      const themeTsDark = document.documentElement.classList.contains("dark");
       expect(
-        { saved, prefersLight, inlineDark },
-        `内联脚本与 theme.ts 对 ${JSON.stringify({ saved, prefersLight })} 的判定应一致`
-      ).toEqual({ saved, prefersLight, inlineDark: themeTsDark });
+        document.documentElement.classList.contains("dark"),
+        `内联脚本对 prefersLight=${prefersLight} / saved=${String(saved)} 应只按系统偏好`
+      ).toBe(!prefersLight);
     }
   });
 
-  it("内联脚本 catch 分支：localStorage 抛错（隐私模式）时回退 dark", () => {
+  it("内联脚本 catch 分支：matchMedia 抛错（隐私模式）时回退 dark", () => {
     document.documentElement.classList.remove("dark");
-    const spy = vi.spyOn(Storage.prototype, "getItem").mockImplementation(() => {
-      throw new Error("SecurityError");
+    const original = window.matchMedia;
+    Object.defineProperty(window, "matchMedia", {
+      configurable: true,
+      writable: true,
+      value: () => {
+        throw new Error("SecurityError");
+      },
     });
-    runInlineScript();
-    expect(document.documentElement.classList.contains("dark")).toBe(true);
-    spy.mockRestore();
+    try {
+      runInlineScript();
+      expect(document.documentElement.classList.contains("dark")).toBe(true);
+    } finally {
+      window.matchMedia = original;
+    }
   });
 
   it("body 底色双态：消费语义 Token --pg（2026-10-05 改版，不再硬编码 slate 黑底）", () => {

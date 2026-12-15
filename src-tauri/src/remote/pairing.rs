@@ -200,6 +200,29 @@ pub fn device_valid(conn: &rusqlite::Connection, device_id: &str, now: i64) -> b
     .unwrap_or(false)
 }
 
+/// 与 [`device_valid`] **同判据**，但把存储错误与「设备无效」分开：
+/// * `Ok(true)`  = 行存在、未吊销且在 TTL 内；
+/// * `Ok(false)` = 行不存在（或已吊销 / 已过期）——确定无效；
+/// * `Err(_)`    = 查询本身失败（锁超时 / I/O / 损坏），**不等于**「设备无效」。
+///
+/// 仅供 OpenCode 本地路径使用（需要区分「确定未授权」与「读不出授权」）；
+/// 共享 `device_valid` 的 `unwrap_or(false)` 语义保持不变，其它工具不受影响。
+pub(crate) fn device_valid_checked(
+    conn: &rusqlite::Connection,
+    device_id: &str,
+    now: i64,
+) -> rusqlite::Result<bool> {
+    use rusqlite::OptionalExtension;
+    let row: Option<(i64, i64)> = conn
+        .query_row(
+            "SELECT revoked, last_seen_at FROM remote_devices WHERE id = ?1",
+            [device_id],
+            |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)),
+        )
+        .optional()?;
+    Ok(row.is_some_and(|(revoked, seen)| revoked == 0 && now - seen <= DEVICE_TTL_MS))
+}
+
 pub fn touch_device(conn: &rusqlite::Connection, device_id: &str, now: i64) {
     let _ = conn.execute(
         "UPDATE remote_devices SET last_seen_at = ?2 WHERE id = ?1",
@@ -318,6 +341,9 @@ impl DeviceStore {
     /// （真机调用序见 `src/database/mod.rs` 的 `init()`）
     pub fn memory() -> Self {
         let conn = rusqlite::Connection::open_in_memory().expect("打开内存库失败");
+        // 托管连接安全态必须在首条 SQL 之前（foreign_keys/recursive_triggers 回读 ON）。
+        crate::database::connection::configure_managed_connection(&conn)
+            .expect("内存库托管 PRAGMA 设置失败");
         // M4：schema::init 改返回 Result（不再内部 panic）；内存库建表失败与下行 migrate
         // 同语义 expect（测试构造器的既有失败面不变）
         crate::database::schema::init(&conn).expect("内存库建表失败");
@@ -363,6 +389,12 @@ impl DeviceStore {
         f: impl FnOnce(&rusqlite::Connection) -> R,
         #[cfg(test)] probe: Option<&crate::services::codex_desktop_ipc::hint_test_probe::TestProbe>,
     ) -> Result<R, ()> {
+        #[cfg(test)]
+        match self {
+            // 只有全局库参与该同步点；内存库不触发（避免抢占信号）。
+            DeviceStore::Global => fire_db_refcheck_hook(),
+            DeviceStore::Owned(_) => {}
+        }
         let (mutex, recover) = match self {
             DeviceStore::Global => (&*crate::database::connection::DB, true),
             DeviceStore::Owned(arc) => (&**arc, false),
@@ -392,6 +424,38 @@ impl DeviceStore {
             }
         });
         Ok(f(&guard))
+    }
+}
+
+/// 测试缝：真实 `with` 在尝试获取全局 DB 锁**之前**触发的同步点。
+/// 并发用例据此**显式**证明发送已到达 DB 复核锁点（而非靠超时推断）。
+///
+/// 双重绑定，避免「任意 DeviceStore 消费」与跨用例抢占：
+/// 1) 只对 **`DeviceStore::Global`** 生效（内存库不触发）；
+/// 2) 只对**指定线程**（本次 Claude 发送线程）生效。
+#[cfg(test)]
+static DB_REFCHECK_HOOK: std::sync::Mutex<
+    Option<(std::thread::ThreadId, std::sync::mpsc::Sender<()>)>,
+> = std::sync::Mutex::new(None);
+
+/// 绑定本次发送线程的同步钩子（只对该线程的 Global `with` 触发）。
+#[cfg(all(test, unix))]
+pub(crate) fn set_db_refcheck_hook(
+    thread: std::thread::ThreadId,
+    tx: Option<std::sync::mpsc::Sender<()>>,
+) {
+    *DB_REFCHECK_HOOK.lock().unwrap_or_else(|e| e.into_inner()) = tx.map(|tx| (thread, tx));
+}
+
+#[cfg(test)]
+fn fire_db_refcheck_hook() {
+    let current = std::thread::current().id();
+    let mut guard = DB_REFCHECK_HOOK.lock().unwrap_or_else(|e| e.into_inner());
+    let matches = guard.as_ref().is_some_and(|(thread, _)| *thread == current);
+    if matches {
+        if let Some((_, tx)) = guard.take() {
+            let _ = tx.send(());
+        }
     }
 }
 

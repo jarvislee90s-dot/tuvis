@@ -27,6 +27,11 @@ pub enum AppEntryKind {
     TurnStart,
     /// 回合结束（Codex event_msg task_complete）→ Idle
     TurnEnd,
+    /// **回合被中止**（Codex Esc 打断墓碑 `<turn_aborted>`）→ Idle（颜色与 TurnEnd
+    /// 同等），但语义**不是**完成：自动接力不得把它当自然终态（R03-2）。
+    /// 与 [`AppEntryKind::TurnEnd`] 分开是为了让「完成 vs 中止」在归一化条目流里
+    /// 可区分——颜色/窗口判定两面仍完全同款。
+    TurnAborted,
     /// 记账/系统条目（reasoning、token_count、item_completed、world_state、turn_context、
     /// thread_settings_applied、session_meta、developer 消息等）→ 不参与判定
     Other,
@@ -283,6 +288,9 @@ pub fn derive_app_status(entries: &[AppEntryKind]) -> Option<SessionStatus> {
         AppEntryKind::UserInputToolCall => Some(SessionStatus::Waiting),
         AppEntryKind::TurnStart => Some(SessionStatus::Processing),
         AppEntryKind::TurnEnd => Some(SessionStatus::Idle),
+        // R03-2：中止与完成在**颜色**上同等（都是回合已结束 → Idle 绿），差异只
+        // 体现在回合结束证据（自动接力只认 TurnEnd）
+        AppEntryKind::TurnAborted => Some(SessionStatus::Idle),
         AppEntryKind::Other => None,
     })
 }
@@ -333,7 +341,8 @@ pub fn turn_window_open(entries: &[AppEntryKind]) -> Option<bool> {
     for (i, k) in entries.iter().enumerate() {
         match k {
             AppEntryKind::TurnStart => last_start = Some(i),
-            AppEntryKind::TurnEnd => last_end = Some(i),
+            // R03-2：TurnAborted 在窗口判定上与 TurnEnd 同等（都是「回合边界已闭合」）
+            AppEntryKind::TurnEnd | AppEntryKind::TurnAborted => last_end = Some(i),
             _ => {}
         }
     }

@@ -73,7 +73,52 @@ describe("J2 server action discovery", () => {
     expect(merged.map((row) => row.actionId)).toEqual(["act-ok"]);
   });
 
-  it("合并结果上限沿用 MAX_ACTION_ANCHORS（截断最旧，服务端清单仍可按行核对）", () => {
+  it("合并服务端清单时保留各窗口及旧无来源的所有本地锚", () => {
+    const locals = [
+      ...Array.from({ length: 20 }, (_, i) => ({
+        ...local(`window-a-${i}`, "send", i + 1),
+        windowIdentity: "window-a",
+      })),
+      ...Array.from({ length: 20 }, (_, i) => ({
+        ...local(`window-b-${i}`, "answer", i + 21),
+        windowIdentity: "window-b",
+      })),
+      local("legacy", "decide", 0),
+    ];
+    const merged = mergeServerActionAnchors(locals, [
+      { actionId: "window-a-0", operation: "send", state: "accepted" },
+      { actionId: "server-only", operation: "send" },
+    ]);
+
+    for (const anchor of locals) {
+      expect(merged.find((row) => row.actionId === anchor.actionId)).toMatchObject(anchor);
+    }
+    expect(merged.find((row) => row.actionId === "window-a-0")?.ledger?.state).toBe("accepted");
+    expect(merged.filter((row) => row.actionId === "window-a-0")).toHaveLength(1);
+    expect(merged.some((row) => row.actionId === "server-only")).toBe(true);
+  });
+
+  it("服务端额外行单独限量并按 action ID 去重，不占用本地锚额度", () => {
+    const locals = Array.from({ length: 20 }, (_, i) => ({
+      ...local(`local-${i}`, "send", i + 1),
+      windowIdentity: "window-a",
+    }));
+    const server = [
+      { actionId: "local-0", operation: "send" },
+      ...Array.from({ length: 30 }, (_, i) => ({ actionId: `server-${i}`, operation: "send" })),
+      { actionId: "server-29", operation: "send" },
+    ];
+    const merged = mergeServerActionAnchors(locals, server);
+    const localIds = new Set(locals.map((anchor) => anchor.actionId));
+    const extra = merged.filter((row) => !localIds.has(row.actionId));
+
+    expect(merged.filter((row) => localIds.has(row.actionId))).toEqual(locals);
+    expect(extra.length).toBeGreaterThan(0);
+    expect(extra.length).toBeLessThanOrEqual(20);
+    expect(new Set(merged.map((row) => row.actionId)).size).toBe(merged.length);
+  });
+
+  it("服务端清单单独限量（仍可按行核对）", () => {
     const locals: OpenCodeActionAnchor[] = [];
     const server = Array.from({ length: 30 }, (_, i) => ({
       actionId: `act-srv-${i}`,

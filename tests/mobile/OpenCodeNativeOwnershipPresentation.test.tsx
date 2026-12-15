@@ -8,7 +8,13 @@ import { pinZhNavigator } from "./pinZhNavigator";
 const sessionId = "ownership-presentation";
 const ownership = "OC_INSTANCE_OWNERSHIP_UNVERIFIED";
 let unpin: () => void;
-let mode: "ownership" | "supported" | "unsupported";
+let mode:
+  | "ownership"
+  | "supported"
+  | "unsupported"
+  | "legacy-partial"
+  | "send-not-admitted"
+  | "send-no-evidence";
 
 beforeAll(async () => {
   unpin = await pinZhNavigator();
@@ -38,14 +44,50 @@ beforeEach(() => {
           revision: 1,
           complete: true,
           route: "opencode_native",
-          routeReasonCode: rejected ? ownership : null,
+          routeReasonCode:
+            rejected ||
+            mode === "legacy-partial" ||
+            mode === "send-not-admitted" ||
+            mode === "send-no-evidence"
+              ? ownership
+              : null,
           bindingRequired: rejected,
+          ...(mode === "send-not-admitted" && {
+            windowsAdmissionEvidence: {
+              version: 1,
+              launchForm: "explicit",
+              serviceTopology: "independent",
+              tuiSha256: null,
+              serviceSha256: null,
+              contractSha256: "contract-digest",
+              operations: [
+                {
+                  operation: "send",
+                  contractSupported: true,
+                  admissionRecorded: false,
+                  allowed: false,
+                },
+              ],
+              bridge: "confirmed",
+              ownership: "verified",
+              generationReady: true,
+            },
+          }),
           desktopBound: true,
           capabilities: {
-            send: capability(!rejected, rejected ? ownership : null),
+            send: capability(
+              !rejected && mode !== "send-not-admitted" && mode !== "send-no-evidence",
+              rejected || mode === "send-not-admitted" || mode === "send-no-evidence"
+                ? ownership
+                : null
+            ),
             answer_group: capability(
-              !rejected && mode !== "unsupported",
-              rejected ? ownership : mode === "unsupported" ? "OC_CAPABILITY_MISSING" : null
+              !rejected && mode !== "unsupported" && mode !== "legacy-partial",
+              rejected
+                ? ownership
+                : mode === "unsupported" || mode === "legacy-partial"
+                  ? "OC_CAPABILITY_MISSING"
+                  : null
             ),
             permission_once: capability(!rejected),
             permission_reject: capability(!rejected),
@@ -138,6 +180,40 @@ describe("OpenCode 归属与能力的展示", () => {
     expect(screen.getByTestId("native-action-verify")).toBeEnabled();
     expect(within(row).queryByTestId("native-decision")).not.toBeInTheDocument();
     expect(within(row).queryByTestId("native-pending-permission-readonly")).not.toBeInTheDocument();
+  });
+
+  it("旧归属码配合 bindingRequired=false 时保留逐操作能力门", async () => {
+    mode = "legacy-partial";
+    await openPanel();
+    expect(screen.queryByTestId("native-binding-gate")).not.toBeInTheDocument();
+    expect(screen.getByTestId("native-input")).toBeEnabled();
+    const form = screen.getByTestId("opencode-question-card");
+    expect(within(form).getByTestId("opencode-q-submit")).toBeDisabled();
+    expect(
+      within(screen.getByTestId("native-pending-permission")).getAllByTestId("native-decision")[0]
+    ).toBeEnabled();
+  });
+
+  it("归属已证但发送未准入时解释发送受限并保留审批能力", async () => {
+    mode = "send-not-admitted";
+    await openPanel();
+    expect(screen.queryByTestId("native-binding-gate")).not.toBeInTheDocument();
+    expect(screen.getByTestId("native-send-blocked")).toHaveTextContent(
+      /发送.{0,12}(未准入|未放行|受限)/
+    );
+    expect(screen.getByTestId("native-send-blocked")).not.toHaveTextContent(
+      /无法.{0,12}(验证|确认).{0,12}同一实例/
+    );
+    expect(
+      within(screen.getByTestId("native-pending-permission")).getAllByTestId("native-decision")[0]
+    ).toBeEnabled();
+  });
+
+  it("缺少逐操作证据时只展示通用发送受限原因", async () => {
+    mode = "send-no-evidence";
+    await openPanel();
+    expect(screen.getByTestId("native-send-blocked")).toHaveTextContent(/能力未放行/);
+    expect(screen.getByTestId("native-send-blocked")).not.toHaveTextContent(/尚未准入/);
   });
 
   it("真正未放行答题能力时仍说明该操作受限，而非归属未证", async () => {

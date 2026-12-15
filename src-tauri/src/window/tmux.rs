@@ -3,19 +3,14 @@ use super::{iterm, terminal_app};
 use std::process::Command;
 
 /// tmux 全局 pane 清单（`list-panes -a` + 既有格式串）：每行
-/// `#{pane_tty} #{session_name}:#{window_index}.#{pane_index}`。
+/// `#{pane_tty} #{pane_id}`；pane ID 在布局变化时保持稳定。
 /// tmux 不存在 / 命令失败 → None（调用方降级下一通道）。
 /// 注入链（inject/engine `find_tmux_pane`）与聚焦链（本模块）共用同一份
 /// Command+格式串（P3 Task 7）与同一份匹配纯函数（Task 9：匹配归一
 /// `inject::engine::parse_panes_find`，双份 contains 匹配逻辑就此消灭）
 pub(crate) fn list_panes_lines() -> Option<Vec<String>> {
     let output = Command::new("tmux")
-        .args([
-            "list-panes",
-            "-a",
-            "-F",
-            "#{pane_tty} #{session_name}:#{window_index}.#{pane_index}",
-        ])
+        .args(["list-panes", "-a", "-F", "#{pane_tty} #{pane_id}"])
         .output()
         .ok()?;
     if !output.status.success() {

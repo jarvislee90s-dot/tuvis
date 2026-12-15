@@ -1,3 +1,4 @@
+import { installConfirmedTarget, resetConfirmedTarget } from "./support/confirmedTarget";
 // 任务 6：结构化附件卡片渲染与展示限额。
 // 覆盖：12/13 张图片卡与单次汇总、6/7 个 fileChange chip、整卡/整 chip 点击、
 // 来源标签（上传/生成/修改/查看，中英）、同回合提示词摘要与 24 字上限、
@@ -58,7 +59,7 @@ function Harness({
   openFile: (path: string) => void;
   onOpenFilePanel?: () => void;
 }) {
-  const images = useArtifactImages("sess-1");
+  const images = useArtifactImages("sess-1", "codex");
   const ctx = context ?? buildArtifactMessageContexts([msg]).get(msg.id);
   return (
     <ProjectedArtifacts
@@ -75,7 +76,15 @@ let fetchMock: ReturnType<typeof vi.fn>;
 let revokeObjectURL: ReturnType<typeof vi.fn>;
 let urlSeq = 0;
 
+const PNG_1X1 = Uint8Array.from(
+  atob(
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
+  ),
+  (char) => char.charCodeAt(0)
+);
+
 beforeEach(async () => {
+  installConfirmedTarget();
   await i18n.changeLanguage("zh");
   MockIntersectionObserver.install();
   urlSeq = 0;
@@ -91,12 +100,13 @@ beforeEach(async () => {
     writable: true,
   });
   fetchMock = vi.fn(
-    async () => new Response("png-bytes", { status: 200, headers: { "content-type": "image/png" } })
+    async () => new Response(PNG_1X1, { status: 200, headers: { "content-type": "image/png" } })
   );
   vi.stubGlobal("fetch", fetchMock);
 });
 
 afterEach(() => {
+  resetConfirmedTarget();
   cleanup();
   vi.unstubAllGlobals();
 });

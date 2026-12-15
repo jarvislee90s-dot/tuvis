@@ -658,14 +658,23 @@ async fn cancelled_approval(commit_should_succeed: bool) {
         );
     } else {
         assert!(b.bound_ids().is_empty(), "强制提交失败不得产生 Bound 行");
-        let recoverable = b
-            .svc
-            .pending_binding()
-            .is_some_and(|view| view.binding.binding_id == peer.id());
-        assert!(
-            recoverable || !peer.conn.write_available(),
-            "提交失败后必须恢复同一有效 pending 或关闭连接，不能留下死码"
-        );
+        // blocking 哨兵只能证明同步提交已退出；独立审批任务还要异步恢复 pending
+        // 或关闭连接。等到这两种可观察的收尾之一，再校验原绑定可重新批准。
+        let recoverable = tokio::time::timeout(WAIT, async {
+            loop {
+                if let Some(view) = b.svc.pending_binding() {
+                    assert_eq!(view.binding.binding_id, peer.id(), "不得恢复另一条绑定");
+                    break true;
+                }
+                if !peer.conn.write_available() {
+                    break false;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("提交失败后必须恢复同一有效 pending 或关闭连接，不能留下死码");
+        assert!(b.bound_ids().is_empty(), "异步收尾后也不得产生 Bound 行");
         if recoverable {
             let ledger = auth::instance_state_dir(&b.env, &b.host.host_id)
                 .unwrap()

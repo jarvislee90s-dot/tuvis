@@ -5,6 +5,7 @@ import MessageComposer from "@/mobile/MessageComposer";
 import SessionDetail from "@/mobile/SessionDetail";
 import type { Session } from "@/types/session";
 import { MockEventSource } from "./eventSourceMock";
+import { DEFAULT_TEST_HOST_ID, installConfirmedTarget } from "./support/confirmedTarget";
 import { pinZhNavigator } from "./pinZhNavigator";
 
 const actionId = "a1111111-1111-4111-8111-111111111111";
@@ -92,6 +93,7 @@ beforeEach(() => {
   sessionStorage.clear();
   MockEventSource.reset();
   vi.stubGlobal("EventSource", MockEventSource);
+  installConfirmedTarget({ sessions: [["A", "codex"]] });
 });
 afterEach(() => {
   cleanup();
@@ -135,7 +137,7 @@ function setup(initial: Phase = "queued", pending = false, manualChecks = false)
         });
       return Response.json(checkResponse ?? projection(current));
     }
-    if (url === "/m/api/v1/session-send") {
+    if (url === "/m/api/v1/session-send" || url === "/m/api/v1/session-send/guarded") {
       if (postResponse) return postResponse.clone();
       if (pending)
         return new Promise<Response>((resolve) => {
@@ -150,10 +152,14 @@ function setup(initial: Phase = "queued", pending = false, manualChecks = false)
         receipt: { ...result.receipt, actionId: sentId },
       });
     }
-    if (parsed.pathname.endsWith("/session-messages"))
+    if (
+      parsed.pathname.endsWith("/session-messages") ||
+      parsed.pathname.endsWith("/session-messages/guarded")
+    )
       return Response.json({
         messages: parsed.searchParams.get("session_id") === "A" ? messages : otherMessages,
         truncated: false,
+        hostId: DEFAULT_TEST_HOST_ID,
       });
     if (parsed.pathname.endsWith("/codex/thread"))
       return ipcProjection ? Response.json(ipcProjection) : new Response(null, { status: 404 });
@@ -174,7 +180,12 @@ function setup(initial: Phase = "queued", pending = false, manualChecks = false)
   vi.stubGlobal("fetch", fetchMock);
   return {
     fetchMock,
-    posts: () => fetchMock.mock.calls.filter(([url]) => String(url) === "/m/api/v1/session-send"),
+    posts: () =>
+      fetchMock.mock.calls.filter(
+        ([url]) =>
+          String(url) === "/m/api/v1/session-send" ||
+          String(url) === "/m/api/v1/session-send/guarded"
+      ),
     checks: () =>
       fetchMock.mock.calls
         .map(([url]) => new URL(String(url), "http://localhost"))
@@ -184,7 +195,9 @@ function setup(initial: Phase = "queued", pending = false, manualChecks = false)
         .map(([url]) => new URL(String(url), "http://localhost"))
         .filter(
           (u) =>
-            u.pathname.endsWith("/session-messages") && u.searchParams.get("session_id") === "A"
+            (u.pathname.endsWith("/session-messages") ||
+              u.pathname.endsWith("/session-messages/guarded")) &&
+            u.searchParams.get("session_id") === "A"
         ),
     setPhase: (p: Phase) => {
       current = p;
@@ -823,7 +836,15 @@ describe("Codex App native queue", () => {
     await receipt("queued");
     const body = JSON.parse(String(api.posts()[0][1]?.body));
     expect(Object.keys(body).sort()).toEqual(
-      ["sessionId", "text", "actionId", "codexRoute", "actionTicket"].sort()
+      [
+        "sessionId",
+        "text",
+        "actionId",
+        "expectedHostId",
+        "agentType",
+        "codexRoute",
+        "actionTicket",
+      ].sort()
     );
     expect(body).not.toHaveProperty("queueOnly");
     expect(body).not.toHaveProperty("bypassPausedQueue");

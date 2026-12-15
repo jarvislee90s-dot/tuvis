@@ -18,7 +18,7 @@ Eight: Claude Code, Codex CLI, OpenCode, OpenClaw, Kimi Code, WorkBuddy, ZCode, 
 
 ### Why do some tools have fewer features (e.g. no message sending)?
 
-Each tool exposes a different surface: black-box forms like OpenClaw / WorkBuddy have no external write channel, so they can only be monitored, not injected; phone injection is currently experimental and open to Claude Code / Codex CLI / OpenCode / Kimi Code only. Tuvis discloses the differences honestly instead of pretending uniformity — per-tool capabilities in the [Chapter 1](./01-overview.md) matrix.
+Sending, creating, resuming, stopping and approving are checked separately for the platform, launch method and connected instance. WorkBuddy sessions are read-only. OpenClaw offers board monitoring only. See [Mobile remote control](./08-mobile-remote.md).
 
 ### Where do updates come from?
 

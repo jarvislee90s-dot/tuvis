@@ -2,9 +2,18 @@
 //!
 //! 安装记录保存已写入文件的摘要，避免覆盖或删除后来被用户修改的文件。
 //!
+//! 路径契约（OpenCode v2.4.1 loader 静态核对）：`config_root` 是 OpenCode
+//! **配置目录本身**（`$OPENCODE_CONFIG_DIR`，否则 `$XDG_CONFIG_HOME/opencode`，
+//! 否则 `~/.config/opencode`）。loader 枚举该目录下的 `plugin/` 与 `plugins/`，
+//! 接受 `.js/.ts` 文件或目录；本实现写入 `plugins/tuvis-route-observer/`。
+//! 目录入口由上游 `Host.resolve` 以 `Bun.resolveSync("tui", dir)` 解析（Bun 扩展名
+//! 解析命中 `tui.mjs`，无需 package.json）。Windows 实机装入仍属待验收项，自动化
+//! 只锁路径、锁与读写边界，不声称已实机加载。
+//!
 //! 事务语义（2026-11-12 裁定）：
-//! - **跨进程串行**：安装/卸载/收尾在 `opencode/.tuvis-route-observer.lock` 的
-//!   `flock` 排他锁内执行；锁文件**不随卸载删除**（删了会出现两组互不约束的锁）。
+//! - **跨进程串行**：安装/卸载/收尾在配置目录下 `.tuvis-route-observer.lock` 的
+//!   `File::lock` 排他锁内执行（Unix=flock，Windows=LockFileEx）；锁文件**不随卸载删除**
+//!   （删了会出现两组互不约束的锁）。
 //!   协作锁只约束兔维斯自身操作，锁外变化靠锁内重查的实际结果校验。
 //! - **锁内重查**：进入锁后重读插件与 marker 的实际内容再决策；重查**可见**的
 //!   外部替换被拒绝（内容不同 → Conflict，绝不覆盖/删除）。已知边界：重查与最终
@@ -24,6 +33,18 @@ use std::path::{Path, PathBuf};
 
 #[allow(dead_code)] // settings 命令消费；#[path] 引入的测试编译单元内未见使用
 pub const PLUGIN: &[u8] = include_bytes!("opencode_tui_route.mjs");
+
+#[cfg(windows)]
+#[allow(dead_code)] // settings 命令消费
+pub(crate) fn windows_plugin_asset() -> &'static (String, String) {
+    static ASSET: std::sync::OnceLock<(String, String)> = std::sync::OnceLock::new();
+    ASSET.get_or_init(|| {
+        let id = digest(PLUGIN);
+        let script =
+            include_str!("opencode_tui_route.mjs").replace("__TUVIS_OBSERVER_LOADED_ID__", &id);
+        (id, script)
+    })
+}
 
 /// 本实现专属的暂存文件名（前缀归属兔维斯；锁内可清理）。
 const TEMP_NAME: &str = ".tuvis-tui.mjs.tmp";
@@ -53,26 +74,120 @@ pub enum InstallStatus {
 }
 
 fn paths(root: &Path) -> (PathBuf, PathBuf) {
-    let dir = root.join("opencode/plugins/tuvis-route-observer");
+    let dir = root.join("plugins/tuvis-route-observer");
     (dir.join("tui.mjs"), dir.join(".tuvis-observer-sha256"))
 }
 
-/// 检查受控根下每一级；真实文件操作仍需目录句柄以防检查后的替换。
+/// 符号链接/Windows junction 等重解析点：一律拒绝跟随（含配置根本身）。
+fn is_link_like(metadata: &std::fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        // FILE_ATTRIBUTE_REPARSE_POINT：覆盖 symlink 与 junction（后者的
+        // `file_type().is_symlink()` 为 false，仅靠 is_symlink 会漏判）。
+        metadata.file_attributes() & 0x0000_0400 != 0
+    }
+    #[cfg(not(windows))]
+    {
+        metadata.file_type().is_symlink()
+    }
+}
+
+/// 检查单级目录；返回 `false` 表示路径不存在（后续子级无需再查）。
+fn reject_linked_directory(path: &Path) -> Result<bool, String> {
+    match std::fs::symlink_metadata(path) {
+        Ok(metadata) if is_link_like(&metadata) => Err(format!(
+            "observer path is a link or reparse point: {}",
+            path.display()
+        )),
+        Ok(metadata) if metadata.file_type().is_dir() => Ok(true),
+        Ok(_) => Err(format!(
+            "observer path is not a directory: {}",
+            path.display()
+        )),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(format!(
+            "stat observer directory {}: {error}",
+            path.display()
+        )),
+    }
+}
+
+/// 检查配置根与受控子级；真实文件操作仍需目录句柄以防检查后的替换。
 fn reject_linked_parents(root: &Path) -> Result<(), String> {
+    if !reject_linked_directory(root)? {
+        return Ok(());
+    }
     let mut path = root.to_path_buf();
-    for part in ["opencode", "plugins", "tuvis-route-observer"] {
+    for part in ["plugins", "tuvis-route-observer"] {
         path.push(part);
-        match std::fs::symlink_metadata(&path) {
-            Ok(metadata) if metadata.file_type().is_dir() => {}
-            Ok(_) => {
-                return Err(format!(
-                    "observer path is not a directory: {}",
-                    path.display()
-                ))
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => break,
-            Err(error) => return Err(format!("stat observer directory: {error}")),
+        if !reject_linked_directory(&path)? {
+            break;
         }
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+type DirectoryId = (u32, u32, u32);
+
+#[cfg(windows)]
+fn windows_directory_ids(root: &Path) -> Result<[Option<DirectoryId>; 3], String> {
+    use std::os::windows::{fs::OpenOptionsExt, io::AsRawHandle};
+    use windows::Win32::{
+        Foundation::HANDLE,
+        Storage::FileSystem::{
+            GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION, FILE_FLAG_BACKUP_SEMANTICS,
+            FILE_FLAG_OPEN_REPARSE_POINT,
+        },
+    };
+
+    // 配置根与 plugins 不会被协作装卸删除；观测器叶目录则可以在卸载后合法消失。
+    reject_linked_parents(root)?;
+    let mut ids = [None; 3];
+    for (id, directory) in ids.iter_mut().zip([
+        root.to_path_buf(),
+        root.join("plugins"),
+        root.join("plugins/tuvis-route-observer"),
+    ]) {
+        let file = match std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS.0 | FILE_FLAG_OPEN_REPARSE_POINT.0)
+            .open(&directory)
+        {
+            Ok(file) => file,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => break,
+            Err(error) => return Err(format!("open observer directory: {error}")),
+        };
+        let metadata = file
+            .metadata()
+            .map_err(|e| format!("stat observer directory: {e}"))?;
+        if !metadata.is_dir() || is_link_like(&metadata) {
+            return Err("observer directory is not a plain directory".into());
+        }
+        let mut info = BY_HANDLE_FILE_INFORMATION::default();
+        // SAFETY: `file` owns a live directory handle and `info` is writable stack storage.
+        unsafe { GetFileInformationByHandle(HANDLE(file.as_raw_handle()), &mut info) }
+            .map_err(|e| format!("identify observer directory: {e}"))?;
+        *id = Some((
+            info.dwVolumeSerialNumber,
+            info.nFileIndexHigh,
+            info.nFileIndexLow,
+        ));
+    }
+    Ok(ids)
+}
+
+#[cfg(windows)]
+fn verify_windows_directories(root: &Path, before: [Option<DirectoryId>; 3]) -> Result<(), String> {
+    let after = windows_directory_ids(root)?;
+    if before
+        .into_iter()
+        .zip(after)
+        .enumerate()
+        .any(|(level, (old, new))| old.is_some() && old != new && (level < 2 || new.is_some()))
+    {
+        return Err("observer directory changed while waiting for lock".into());
     }
     Ok(())
 }
@@ -100,6 +215,32 @@ fn read_regular(path: &Path) -> Result<Option<Vec<u8>>, String> {
 struct ObserverLock(#[allow(dead_code)] std::fs::File);
 
 pub fn status_at(root: &Path, expected: &[u8]) -> Result<InstallStatus, String> {
+    Ok(observer_file_status(root, expected)?.0)
+}
+
+#[cfg(windows)]
+#[allow(dead_code)]
+pub(crate) fn windows_status_at(root: &Path) -> Result<(InstallStatus, Option<String>), String> {
+    let (status, owned) = observer_file_status(root, windows_plugin_asset().1.as_bytes())?;
+    let id = owned.as_deref().and_then(|file| {
+        std::str::from_utf8(file).ok()?.lines().find_map(|line| {
+            let id = line
+                .strip_prefix("const loadedId = \"")?
+                .strip_suffix("\";")?;
+            (id.len() == 64
+                && id
+                    .bytes()
+                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)))
+            .then(|| id.to_owned())
+        })
+    });
+    Ok((status, id))
+}
+
+fn observer_file_status(
+    root: &Path,
+    expected: &[u8],
+) -> Result<(InstallStatus, Option<Vec<u8>>), String> {
     reject_linked_parents(root)?;
     let (plugin, marker) = paths(root);
     if let Some(dir) = plugin.parent() {
@@ -118,15 +259,16 @@ pub fn status_at(root: &Path, expected: &[u8]) -> Result<InstallStatus, String> 
     let file = read_regular(&plugin)?;
     let owner = read_regular(&marker)?;
     Ok(match (file, owner) {
-        (None, None) => InstallStatus::Absent,
+        (None, None) => (InstallStatus::Absent, None),
         (Some(file), Some(owner)) if owner == digest(&file).as_bytes() => {
-            if file == expected {
+            let status = if file == expected {
                 InstallStatus::Current
             } else {
                 InstallStatus::Outdated
-            }
+            };
+            (status, Some(file))
         }
-        _ => InstallStatus::Conflict,
+        _ => (InstallStatus::Conflict, None),
     })
 }
 
@@ -134,9 +276,13 @@ pub fn install_at(root: &Path, bytes: &[u8]) -> Result<InstallStatus, String> {
     // 只取路径校验（父级符号链接等）；Conflict 的裁决交给锁内重查——
     // 「plugin 内容恰为本轮待写内容」的未完成提交在这里必须允许续写。
     status_at(root, bytes)?;
+    #[cfg(windows)]
+    let directories = windows_directory_ids(root)?;
     #[cfg(test)]
     test_hook("install_checked")?;
     let _lock = acquire_observer_lock(root)?;
+    #[cfg(windows)]
+    verify_windows_directories(root, directories)?;
     let (plugin, marker) = paths(root);
     let dir = plugin.parent().ok_or("observer directory unavailable")?;
     std::fs::create_dir_all(dir).map_err(|e| format!("create observer directory: {e}"))?;
@@ -191,9 +337,13 @@ pub fn uninstall_at(root: &Path) -> Result<InstallStatus, String> {
             Err(e) => return Err(format!("stat observer directory: {e}")),
         }
     }
+    #[cfg(windows)]
+    let directories = windows_directory_ids(root)?;
     #[cfg(test)]
     test_hook("uninstall_checked")?;
     let _lock = acquire_observer_lock(root)?;
+    #[cfg(windows)]
+    verify_windows_directories(root, directories)?;
     let current = read_regular(&plugin)?;
     let owner = read_regular(&marker)?;
     match (current, owner) {
@@ -228,11 +378,13 @@ fn remove_observer_dir(plugin: &Path) {
     }
 }
 
-/// 跨进程 flock（阻塞获取）。锁文件位于 `opencode/` 下、卸载不删——
+/// 跨进程排他锁（阻塞获取）。锁文件位于 `opencode/` 下、卸载不删——
 /// 删除再创建会出现两组互不约束的锁。
-#[cfg(unix)]
+///
+/// `File::lock` 自 Rust 1.89 起稳定（本项目 MSRV=1.89），由标准库提供 Unix `flock`
+/// 与 Windows `LockFileEx` 的跨平台实现；锁随 `File` 关闭释放（`ObserverLock` 持有句柄）。
 fn acquire_observer_lock(root: &Path) -> Result<ObserverLock, String> {
-    let lock_path = root.join("opencode/.tuvis-route-observer.lock");
+    let lock_path = root.join(".tuvis-route-observer.lock");
     if let Some(parent) = lock_path.parent() {
         std::fs::create_dir_all(parent)
             .map_err(|e| format!("create observer lock directory: {e}"))?;
@@ -244,21 +396,8 @@ fn acquire_observer_lock(root: &Path) -> Result<ObserverLock, String> {
         .read(true)
         .open(&lock_path)
         .map_err(|e| format!("open observer lock: {e}"))?;
-    use std::os::fd::AsRawFd;
-    // SAFETY: the lock file remains open for the lifetime of ObserverLock.
-    let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) };
-    if rc != 0 {
-        return Err(format!(
-            "lock observer: errno {}",
-            std::io::Error::last_os_error()
-        ));
-    }
+    file.lock().map_err(|e| format!("lock observer: {e}"))?;
     Ok(ObserverLock(file))
-}
-
-#[cfg(not(unix))]
-fn acquire_observer_lock(_root: &Path) -> Result<ObserverLock, String> {
-    Err("observer install lock is unsupported on this platform".into())
 }
 
 /// 首次发布：create-only 硬链接（目标已在即失败，绝不覆盖外来文件）。

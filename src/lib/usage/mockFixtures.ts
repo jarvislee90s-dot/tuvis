@@ -64,8 +64,16 @@ import type {
   ChannelOption,
   CostComponent,
   CostRow,
+  CostStatus,
+  CostTrendBucket,
+  CostTrendCurrency,
+  CostTrendSeries,
+  CostTrendValue,
+  CostTrendView,
   DistributionGroup,
   DistributionRow,
+  GroupedTrendBucket,
+  GroupedTrendSeries,
   IdentityKey,
   IdentityUsage,
   ModelDisplayNameRequest,
@@ -81,8 +89,12 @@ import type {
   ProviderAliasConfig,
   ProviderAliasRule,
   TrendSelection,
+  UsageCostGroup,
+  UsageCostTrend,
   UsageCosts,
   UsageDistribution,
+  UsageGroupedCosts,
+  UsageGroupedTrend,
   UsageTrend,
 } from "@/types/usageV2";
 
@@ -1131,6 +1143,7 @@ export function resetUsageV2MockState(): void {
   pricingFetchedAt = null;
   pricingSnapshotId = null;
   pricingLastError = null;
+  costTrendVariant = {};
 }
 
 /** 起始快照（revision=0 空配置）的拷贝 */
@@ -1212,79 +1225,987 @@ export function mockUsageTrend(range: UsageRange, selection: TrendSelection): Us
   };
 }
 
+// ── 2026-12-09 用量看板四维 Task 3：分组趋势 / 分组费用 / 分布共用的唯一数据集 ──
+//
+// 一份确定性合成数据，**同时派生**四维分布、四维趋势与四维费用：三张卡在同一窗口上
+// 必然可对账（组 key 一致、Token 守恒），且覆盖验收要求：至少六个有效模型组、
+// 同名模型异渠道（OpenAI / OpenRouter 都出现 gpt-5）、同渠道异工具（OpenAI 渠道同时
+// 有 codex 与 claude 的 gpt-5）、未知模型（空串，模型维按工具拆行）、纯缺价模型。
+//
+// 数值策略：每个桶按 `index + 1` 放大，窗口合计 = 基础值 × Σ(index+1)，因此切窗口
+// 时总量随之变化，而组结构不变。全部数字为整数，便于逐桶守恒断言。
+
+interface GroupedCellDef {
+  sourceId: UsageSourceId;
+  projectKey: string;
+  modelId: string;
+  channelKey: string;
+  channelKind: ChannelKind;
+  displayProvider: string | null;
+  billingProfileId: string | null;
+  observedProvider: string | null;
+  observedProviders: string[];
+  hasEmptyProvider: boolean;
+  attributionKind: AttributionKind;
+  /** 每桶基础 Token（requestTotal + output 合计值；mock 不再拆四桶细分）。 */
+  baseTokens: number;
+  cacheHitRate: number | null;
+  /** false = 该原始行无价（缺价 ≠ 0）。 */
+  priced: boolean;
+}
+
+const GROUPED_CELLS: readonly GroupedCellDef[] = [
+  // OpenAI 渠道：同渠道异工具（codex + claude 都产生 gpt-5）
+  {
+    sourceId: "codex",
+    projectKey: "proj-a",
+    modelId: "gpt-5",
+    channelKey: "provider:OpenAI",
+    channelKind: "alias",
+    displayProvider: "OpenAI",
+    billingProfileId: null,
+    observedProvider: "openai",
+    observedProviders: ["openai"],
+    hasEmptyProvider: false,
+    attributionKind: "observed",
+    baseTokens: 100,
+    cacheHitRate: 0.4,
+    priced: true,
+  },
+  {
+    sourceId: "claude",
+    projectKey: "proj-a",
+    modelId: "gpt-5",
+    channelKey: "provider:OpenAI",
+    channelKind: "alias",
+    displayProvider: "OpenAI",
+    billingProfileId: null,
+    observedProvider: "openai",
+    observedProviders: ["openai"],
+    hasEmptyProvider: false,
+    attributionKind: "observed",
+    baseTokens: 60,
+    cacheHitRate: 0.3,
+    priced: true,
+  },
+  {
+    sourceId: "codex",
+    projectKey: "proj-a",
+    modelId: "gpt-5-mini",
+    channelKey: "provider:OpenAI",
+    channelKind: "alias",
+    displayProvider: "OpenAI",
+    billingProfileId: null,
+    observedProvider: "openai",
+    observedProviders: ["openai"],
+    hasEmptyProvider: false,
+    attributionKind: "observed",
+    baseTokens: 40,
+    cacheHitRate: 0.2,
+    priced: true,
+  },
+  // 同名模型异渠道：OpenRouter 的 gpt-5 与 OpenAI 的 gpt-5 是不同组
+  {
+    sourceId: "claude",
+    projectKey: "proj-b",
+    modelId: "gpt-5",
+    channelKey: "provider:OpenRouter",
+    channelKind: "alias",
+    displayProvider: "OpenRouter",
+    billingProfileId: null,
+    observedProvider: "openrouter",
+    observedProviders: ["openrouter"],
+    hasEmptyProvider: false,
+    attributionKind: "observed",
+    baseTokens: 50,
+    cacheHitRate: 0.5,
+    priced: true,
+  },
+  // 显式计费绑定
+  {
+    sourceId: "claude",
+    projectKey: "proj-b",
+    modelId: "claude-sonnet-4-5",
+    channelKey: "bp:profile-a",
+    channelKind: "billingProfile",
+    displayProvider: "Profile A",
+    billingProfileId: "profile-a",
+    observedProvider: null,
+    observedProviders: [],
+    hasEmptyProvider: true,
+    attributionKind: "userAssigned",
+    baseTokens: 45,
+    cacheHitRate: 0.6,
+    priced: true,
+  },
+  // 普通 provider（未配置别名）
+  {
+    sourceId: "codex",
+    projectKey: "proj-a",
+    modelId: "deepseek-v4.1-flash",
+    channelKey: "provider:DeepSeek",
+    channelKind: "provider",
+    displayProvider: "DeepSeek",
+    billingProfileId: null,
+    observedProvider: "deepseek",
+    observedProviders: ["deepseek"],
+    hasEmptyProvider: false,
+    attributionKind: "observed",
+    baseTokens: 35,
+    cacheHitRate: 0.45,
+    priced: true,
+  },
+  {
+    sourceId: "zcode",
+    projectKey: "proj-c",
+    modelId: "glm-5.3",
+    channelKey: "provider:Zhipu",
+    channelKind: "provider",
+    displayProvider: "Zhipu",
+    billingProfileId: null,
+    observedProvider: "zhipu",
+    observedProviders: ["zhipu"],
+    hasEmptyProvider: false,
+    attributionKind: "observed",
+    baseTokens: 30,
+    cacheHitRate: 0.25,
+    priced: true,
+  },
+  // 未知模型（空串）：模型维按工具拆行（codex / claude 两条）
+  {
+    sourceId: "codex",
+    projectKey: "proj-a",
+    modelId: "",
+    channelKey: "unassigned",
+    channelKind: "unassigned",
+    displayProvider: null,
+    billingProfileId: null,
+    observedProvider: null,
+    observedProviders: [],
+    hasEmptyProvider: true,
+    attributionKind: "unknown",
+    baseTokens: 20,
+    cacheHitRate: null,
+    priced: true,
+  },
+  {
+    sourceId: "claude",
+    projectKey: "proj-c",
+    modelId: "",
+    channelKey: "unassigned",
+    channelKind: "unassigned",
+    displayProvider: null,
+    billingProfileId: null,
+    observedProvider: null,
+    observedProviders: [],
+    hasEmptyProvider: true,
+    attributionKind: "unknown",
+    baseTokens: 15,
+    cacheHitRate: null,
+    priced: true,
+  },
+  // 纯缺价模型
+  {
+    sourceId: "codex",
+    projectKey: "proj-a",
+    modelId: "gpt-unpriced",
+    channelKey: "provider:OpenAI",
+    channelKind: "alias",
+    displayProvider: "OpenAI",
+    billingProfileId: null,
+    observedProvider: "openai",
+    observedProviders: ["openai"],
+    hasEmptyProvider: false,
+    attributionKind: "observed",
+    baseTokens: 10,
+    cacheHitRate: null,
+    priced: false,
+  },
+  // 渠道可能混合（多原始 provider 冲突）
+  {
+    sourceId: "workbuddy",
+    projectKey: "proj-d",
+    modelId: "mixed-model",
+    channelKey: "ambiguous",
+    channelKind: "ambiguous",
+    displayProvider: null,
+    billingProfileId: null,
+    observedProvider: null,
+    observedProviders: ["acme", "beta"],
+    hasEmptyProvider: false,
+    attributionKind: "ambiguous",
+    baseTokens: 25,
+    cacheHitRate: 0.1,
+    priced: true,
+  },
+];
+
+/** 日档固定桶（7 天）；30 日与自定义在此基础上程序化扩展。 */
+const GROUPED_DAY_KEYS: readonly string[] = [
+  "2026-10-09",
+  "2026-10-10",
+  "2026-10-11",
+  "2026-10-12",
+  "2026-10-13",
+  "2026-10-14",
+  "2026-10-15",
+];
+/** 固定时钟：当前小时 = 12 ⇒ 近 5 个完整小时 07–11，今天 00–12（含当前小时）。 */
+export const MOCK_USAGE_NOW_HOUR = 12;
+const GROUPED_HOUR_KEYS: readonly string[] = Array.from(
+  { length: 5 },
+  (_, i) => `2026-10-15T${String(MOCK_USAGE_NOW_HOUR - 5 + i).padStart(2, "0")}`
+);
+/** 今日 00 到当前 12 共 13 桶（固定时钟）。 */
+const GROUPED_TODAY_KEYS: readonly string[] = Array.from(
+  { length: MOCK_USAGE_NOW_HOUR + 1 },
+  (_, i) => `2026-10-15T${String(i).padStart(2, "0")}`
+);
+
+/**
+ * 桶键 → 稳定样本权重：同一 bucket key 在任何范围 / 位置下取同一个值。
+ * 小时键取 hour+1（00→1 … 12→13），日键取 day-of-month；跨午夜/重复账本键也稳定。
+ */
+function bucketWeight(bucketKey: string): number {
+  const hour = /^\d{4}-\d{2}-\d{2}T(\d{2})$/.exec(bucketKey);
+  if (hour) return Number(hour[1]) + 1;
+  const day = /^\d{4}-\d{2}-(\d{2})$/.exec(bucketKey);
+  if (day) return Number(day[1]);
+  return 1;
+}
+
+function utcDayKey(ms: number): string {
+  const d = new Date(ms);
+  const y = d.getUTCFullYear();
+  const m = String(d.getUTCMonth() + 1).padStart(2, "0");
+  const day = String(d.getUTCDate()).padStart(2, "0");
+  return `${y}-${m}-${day}`;
+}
+
+/**
+ * 自定义区间校验：与 Rust `resolve_range` 同码同义（缺日期 / 无法解析 / 倒置）。
+ * 在 fixture 内抛出 => async API 包装（`await invoke(...)`）自然转成 rejected promise。
+ */
+function assertValidCustomRange(range: UsageRange): void {
+  if (range.preset !== "custom") return;
+  const from = Date.parse(`${range.from ?? ""}T00:00:00Z`);
+  const to = Date.parse(`${range.to ?? ""}T00:00:00Z`);
+  if (!range.from || !Number.isFinite(from)) {
+    throw { code: "usage-range-invalid", detail: "custom range: from missing" };
+  }
+  if (!range.to || !Number.isFinite(to)) {
+    throw { code: "usage-range-invalid", detail: "custom range: to missing" };
+  }
+  if (to < from) {
+    throw { code: "usage-range-invalid", detail: "custom range: from > to" };
+  }
+}
+
+/**
+ * 自定义区间跨度 >31 天：与 Rust `resolve_range` 同语义**保留结束端**（`to` 往前 31 天），
+ * 不是从 `from` 往后截。
+ */
+function groupedBucketKeys(range: UsageRange): string[] {
+  switch (range.preset) {
+    case "last5h":
+      return [...GROUPED_HOUR_KEYS];
+    case "today":
+      return [...GROUPED_TODAY_KEYS];
+    case "last30d": {
+      const end = Date.UTC(2026, 9, 15);
+      return Array.from({ length: 30 }, (_, i) => utcDayKey(end - (29 - i) * 86_400_000));
+    }
+    case "custom": {
+      const from = Date.parse(`${range.from ?? "2026-10-09"}T00:00:00Z`);
+      const to = Date.parse(`${range.to ?? "2026-10-15"}T00:00:00Z`);
+      const span = Math.floor((to - from) / 86_400_000) + 1;
+      const days = Math.min(31, span);
+      // 超上限时从结束端回溯（`to - (31 - 1)`），保留用户选中的结束日。
+      const start = to - (days - 1) * 86_400_000;
+      return Array.from({ length: days }, (_, i) => utcDayKey(start + i * 86_400_000));
+    }
+    default:
+      return [...GROUPED_DAY_KEYS];
+  }
+}
+
+function groupedGranularity(range: UsageRange): "hour" | "day" {
+  return range.preset === "last5h" || range.preset === "today" ? "hour" : "day";
+}
+
+interface GroupedWindowRow extends GroupedCellDef {
+  bucketKey: string;
+  tokens: number;
+}
+
+/**
+ * 窗口展开：每个桶的样本量由**桶键**稳定决定（`bucketWeight`），不随范围位置改变——
+ * 同一 bucket key 在 today / last5h / 自定义窗口里取同一个值（review Major 2）。
+ *
+ * `zeroTokens=true` = 「没量到 token」形态（行仍在、计数照常，四桶合计 0）：只用于
+ * 分组趋势/费用；分布保持旧夹具语义（pet 用例锁定 unmeasured 下分布仍有行）。
+ */
+function groupedWindowRows(
+  range: UsageRange,
+  zeroTokens = false
+): {
+  buckets: string[];
+  rows: GroupedWindowRow[];
+} {
+  const buckets = groupedBucketKeys(range);
+  const rows: GroupedWindowRow[] = [];
+  for (const bucketKey of buckets) {
+    const weight = bucketWeight(bucketKey);
+    for (const cell of GROUPED_CELLS) {
+      rows.push({
+        ...cell,
+        bucketKey,
+        tokens: zeroTokens ? 0 : cell.baseTokens * weight,
+      });
+    }
+  }
+  return { buckets, rows };
+}
+
+interface GroupedAggregate {
+  key: string;
+  label: string;
+  sourceIds: UsageSourceId[];
+  billingProfileId: string | null;
+  attributionKind: AttributionKind;
+  channelKey: string | null;
+  channelKind: ChannelKind | null;
+  displayProvider: string | null;
+  observedProvider: string | null;
+  observedProviders: string[];
+  hasEmptyProvider: boolean;
+  modelId: string | null;
+  tokens: number;
+  cacheHitRate: number | null;
+  /** 该组是否含任何无价行。 */
+  hasUnpriced: boolean;
+}
+
+/**
+ * 四维分组：组 key 语义与 Rust `distribution_slot` 对齐（渠道维按解析渠道，
+ * 模型维保留渠道上下文；未指定模型维按工具拆行，可能混合保留 provider 证据）。
+ */
+function groupedAggregates(
+  rows: readonly GroupedWindowRow[],
+  groupBy: DistributionGroup
+): GroupedAggregate[] {
+  const groups = new Map<string, GroupedAggregate & { hitTokens: number }>();
+  for (const row of rows) {
+    const sourceIds: UsageSourceId[] = [row.sourceId];
+    let key: string;
+    let label: string;
+    let billingProfileId: string | null = null;
+    let attributionKind: AttributionKind = row.attributionKind;
+    let channelKey: string | null = null;
+    let channelKind: ChannelKind | null = null;
+    let displayProvider: string | null = null;
+    let observedProvider: string | null = null;
+    let observedProviders: string[] = [];
+    let hasEmptyProvider = false;
+    let modelId: string | null = null;
+    if (groupBy === "tool") {
+      key = `tool:${row.sourceId}`;
+      label = row.sourceId;
+      attributionKind = "unknown";
+    } else if (groupBy === "project") {
+      key = `project:${row.projectKey}`;
+      // 真实后端：空项目键保留空串标签（不造 i18n 键；双语「未知」由前端按元数据渲染）。
+      label = row.projectKey;
+      attributionKind = "unknown";
+    } else if (groupBy === "billingProfile") {
+      key = `channel:${row.channelKey}`;
+      label =
+        row.channelKind === "unassigned"
+          ? "usage.label.unassignedChannel"
+          : row.channelKind === "ambiguous"
+            ? "usage.label.ambiguousChannel"
+            : (row.displayProvider ?? row.channelKey);
+      billingProfileId = row.billingProfileId;
+      channelKey = row.channelKey;
+      channelKind = row.channelKind;
+      displayProvider = row.displayProvider;
+      observedProvider = row.observedProvider;
+      observedProviders = [...row.observedProviders];
+      hasEmptyProvider = row.hasEmptyProvider;
+    } else {
+      const channelContext =
+        row.channelKind === "unassigned"
+          ? `${row.channelKey}|${row.sourceId}|${row.modelId}`
+          : row.channelKind === "ambiguous"
+            ? `${row.channelKey}|${row.sourceId}|${row.observedProvider ?? row.observedProviders.join(",")}|${row.modelId}`
+            : `${row.channelKey}|${row.modelId}`;
+      key = `model:${channelContext}`;
+      label = row.modelId;
+      modelId = row.modelId;
+      billingProfileId = row.billingProfileId;
+      channelKey = row.channelKey;
+      channelKind = row.channelKind;
+      displayProvider = row.displayProvider;
+      observedProvider = row.observedProvider;
+      observedProviders = [...row.observedProviders];
+      hasEmptyProvider = row.hasEmptyProvider;
+    }
+    const existing = groups.get(key);
+    if (existing) {
+      existing.tokens += row.tokens;
+      existing.hasUnpriced ||= !row.priced;
+      if (row.cacheHitRate !== null) {
+        existing.hitTokens += row.tokens;
+        existing.cacheHitRate =
+          ((existing.cacheHitRate ?? 0) * (existing.hitTokens - row.tokens) +
+            row.cacheHitRate * row.tokens) /
+          existing.hitTokens;
+      }
+      for (const source of sourceIds) {
+        if (!existing.sourceIds.includes(source)) existing.sourceIds.push(source);
+      }
+      existing.sourceIds.sort();
+    } else {
+      groups.set(key, {
+        key,
+        label,
+        sourceIds,
+        billingProfileId,
+        attributionKind,
+        channelKey,
+        channelKind,
+        displayProvider,
+        observedProvider,
+        observedProviders,
+        hasEmptyProvider,
+        modelId,
+        tokens: row.tokens,
+        cacheHitRate: row.cacheHitRate,
+        hasUnpriced: !row.priced,
+        hitTokens: row.cacheHitRate === null ? 0 : row.tokens,
+      });
+    }
+  }
+  return [...groups.values()]
+    .map(({ hitTokens: _hitTokens, ...group }) => group)
+    .sort((a, b) => b.tokens - a.tokens || a.key.localeCompare(b.key));
+}
+
 export function mockUsageDistribution(
-  _range: UsageRange,
+  range: UsageRange,
   groupBy: DistributionGroup
 ): UsageDistribution {
-  // 七个确定性正值行（700 → 100），用于页面 Top5 / 展开 7 行。
-  const defs = [
-    { i: 1, value: 700, source: "claude" as UsageSourceId, hit: 0.7 },
-    { i: 2, value: 600, source: "codex" as UsageSourceId, hit: 0.6 },
-    { i: 3, value: 500, source: "kimi" as UsageSourceId, hit: 0.5 },
-    { i: 4, value: 400, source: "opencode" as UsageSourceId, hit: 0.4 },
-    { i: 5, value: 300, source: "workbuddy" as UsageSourceId, hit: 0.3 },
-    { i: 6, value: 200, source: "zcode" as UsageSourceId, hit: 0.2 },
-    { i: 7, value: 100, source: "dsh" as UsageSourceId, hit: 0.1 },
-  ];
-  const rows: DistributionRow[] = defs.map((d) => {
-    const hasProfile = d.i <= 6;
-    const billingProfileId = hasProfile ? `profile-${d.i}` : null;
-    const label =
-      groupBy === "billingProfile"
-        ? hasProfile
-          ? `Profile ${d.i}`
-          : "usage.label.unassignedChannel"
-        : groupBy === "tool"
-          ? d.source
-          : groupBy === "project"
-            ? `project-${d.i}`
-            : hasProfile
-              ? `Profile ${d.i} / model-${d.i}`
-              : `model-${d.i}`;
-    // Task 6：渠道/模型结构化字段。tool/project 维度全部 null；渠道维度按显示渠道，
-    // 模型维度在渠道字段之外带原始 modelId。
-    const channelFields =
-      groupBy === "tool" || groupBy === "project"
-        ? {
-            channelKey: null,
-            channelKind: null,
-            displayProvider: null,
-            observedProvider: null,
-            observedProviders: [],
-            hasEmptyProvider: false,
-            modelId: null,
-          }
-        : {
-            channelKey: hasProfile ? `bp:profile-${d.i}` : "unassigned",
-            channelKind: (hasProfile ? "billingProfile" : "unassigned") as ChannelKind,
-            displayProvider: hasProfile ? `Profile ${d.i}` : null,
-            observedProvider: null,
-            observedProviders: [],
-            hasEmptyProvider: false,
-            modelId: groupBy === "model" ? `model-${d.i}` : null,
-          };
+  assertValidCustomRange(range);
+  // 空态开关：与趋势/费用三卡一致（真实后端关闭总开关时分布同样返回零行）。
+  if (mockUsageMode() === "empty") {
+    return { groupBy, rows: [] };
+  }
+  // 「没量到 token」：保留分组与请求计数，但四桶全 0 ⇒ requestTotal / output 都是 0，
+  // 分布卡按既有规则（零值不成行）自然显示空态；命中率同 Rust 零分母 ⇒ 0（不是 NaN）。
+  const unmeasured = mockUsageMode() === "unmeasured";
+  const { rows } = groupedWindowRows(range, unmeasured);
+  const bucketsCount = groupedBucketKeys(range).length;
+  const aggregates = groupedAggregates(rows, groupBy);
+  const distributionRows: DistributionRow[] = aggregates.map((group) => ({
+    key: group.key,
+    label: group.label,
+    sourceIds: [...group.sourceIds],
+    billingProfileId: group.billingProfileId,
+    attributionKind: group.attributionKind,
+    buckets: { inputFresh: group.tokens, cacheRead: 0, cacheWrite: 0, output: 0 },
+    metrics: {
+      requestTotal: group.tokens,
+      cacheHitRate: unmeasured ? 0 : (group.cacheHitRate ?? 0),
+      userEst: null,
+      requests: bucketsCount,
+    },
+    channelKey: group.channelKey,
+    channelKind: group.channelKind,
+    displayProvider: group.displayProvider,
+    observedProvider: group.observedProvider,
+    observedProviders: [...group.observedProviders],
+    hasEmptyProvider: group.hasEmptyProvider,
+    modelId: group.modelId,
+  }));
+  return { groupBy, rows: distributionRows };
+}
+
+// ── 分组趋势（Task 3）──────────────────────────────────────────────────────
+
+export function mockUsageGroupedTrend(
+  range: UsageRange,
+  groupBy: DistributionGroup
+): UsageGroupedTrend {
+  assertValidCustomRange(range);
+  // 空态开关（mam-mock-usage=empty）与真实后端「采集关闭 → 空形状，不造数据」同语义。
+  if (mockUsageMode() === "empty") {
     return {
-      key: `${groupBy}:${d.i}`,
-      label,
-      sourceIds: [d.source],
-      billingProfileId: groupBy === "tool" || groupBy === "project" ? null : billingProfileId,
-      attributionKind:
-        groupBy === "tool" || groupBy === "project"
-          ? "unknown"
-          : hasProfile
-            ? "userAssigned"
-            : "unknown",
-      buckets: { inputFresh: d.value, cacheRead: 0, cacheWrite: 0, output: 0 },
-      metrics: {
-        requestTotal: d.value,
-        cacheHitRate: d.hit,
-        userEst: 12,
-        requests: 1,
-      },
-      ...channelFields,
+      groupBy,
+      granularity: groupedGranularity(range),
+      hasMeasuredTokens: false,
+      buckets: [],
+      series: [],
+      totalTokens: 0,
+      previousTotalTokens: null,
+    };
+  }
+  const unmeasured = mockUsageMode() === "unmeasured";
+  const { buckets, rows } = groupedWindowRows(range, unmeasured);
+  // 每桶聚合（组 key 与同窗分布完全同源）。
+  const perBucket = new Map<string, Map<string, number>>();
+  for (const bucket of buckets) perBucket.set(bucket, new Map());
+  for (const row of rows) {
+    const agg = groupedAggregates([row], groupBy)[0];
+    const bucketMap = perBucket.get(row.bucketKey)!;
+    bucketMap.set(agg.key, (bucketMap.get(agg.key) ?? 0) + row.tokens);
+  }
+  const aggregates = groupedAggregates(rows, groupBy);
+  const series: GroupedTrendSeries[] = aggregates.map((group) => ({
+    key: group.key,
+    label: group.label,
+    sourceIds: [...group.sourceIds],
+    billingProfileId: group.billingProfileId,
+    attributionKind: group.attributionKind,
+    channelKey: group.channelKey,
+    channelKind: group.channelKind,
+    displayProvider: group.displayProvider,
+    observedProvider: group.observedProvider,
+    observedProviders: [...group.observedProviders],
+    hasEmptyProvider: group.hasEmptyProvider,
+    modelId: group.modelId,
+    totalTokens: group.tokens,
+    values: buckets.map((bucket) => perBucket.get(bucket)!.get(group.key) ?? 0),
+  }));
+  const bucketRows: GroupedTrendBucket[] = buckets.map((bucket) => ({
+    key: bucket,
+    label:
+      groupedGranularity(range) === "hour"
+        ? `${bucket.slice(11)}:00`
+        : `${Number(bucket.slice(5, 7))}/${Number(bucket.slice(8, 10))}`,
+    totalTokens: [...perBucket.get(bucket)!.values()].reduce((sum, value) => sum + value, 0),
+  }));
+  const totalTokens = bucketRows.reduce((sum, bucket) => sum + bucket.totalTokens, 0);
+  // 实测标记：只有确有非零计量（进入当前桶）才为 true；未测量 / 空窗一律 false。
+  // 与 Rust `has_measured_tokens` 同义：净额相抵 0 仍可 true，但无观测必须是 false。
+  const hasMeasuredTokens = rows.some((row) => row.tokens !== 0);
+  return {
+    groupBy,
+    granularity: groupedGranularity(range),
+    hasMeasuredTokens,
+    buckets: bucketRows,
+    series,
+    totalTokens,
+    // mock 固定给上一等长周期合计（非 null 便于 UI 比较路径可测）；空账本语义由
+    // 空态开关（mam-mock-usage=empty）另行覆盖。
+    previousTotalTokens: totalTokens > 0 ? Math.round(totalTokens * 0.8) : null,
+  };
+}
+
+// ── 分组费用（Task 3）──────────────────────────────────────────────────────
+
+/**
+ * 双币计价单元（Task4 review）：费用表逐价行与费用时序图**共用同一份**，保证同窗同身份
+ * 的金额、覆盖分子/分母与换算标记逐项一致。默认口径不变：USD $2/M、CNY ×7.2、
+ * 零量/缺价行 unpriced 且金额 null（缺价 ≠ 0）。
+ */
+interface CellPrice {
+  priced: boolean;
+  usd: string | null;
+  cny: string | null;
+  usdConverted: boolean;
+  cnyConverted: boolean;
+  pricedTokens: number;
+  unpricedTokens: number;
+  coverageRate: number | null;
+}
+
+function priceGroupedCell(row: GroupedWindowRow): CellPrice {
+  const priced = row.priced && row.tokens > 0;
+  const usd = priced ? (row.tokens * 0.000002).toFixed(6) : null;
+  const cny = usd === null ? null : (Number(usd) * 7.2).toFixed(6);
+  return {
+    priced,
+    usd,
+    cny,
+    usdConverted: false,
+    cnyConverted: usd !== null,
+    pricedTokens: priced ? row.tokens : 0,
+    unpricedTokens: priced ? 0 : row.tokens,
+    coverageRate: priced ? 1 : null,
+  };
+}
+
+function groupedCostRow(row: GroupedWindowRow, groupKey: string, bucketCount: number): CostRow {
+  // 零量（「没量到 token」）行按 Rust 费用层语义如实未计价：priced_tokens=0、
+  // status=unpriced、金额与覆盖率 null；零分母命中率是 null（不是 0/NaN）。
+  const price = priceGroupedCell(row);
+  const { priced, usd, cny } = price;
+  // Rust `cache_hit_rate`：`request_total > 0` 才给比值，否则 null（本 mock 以 tokenUsage 代 requestTotal）。
+  const cacheHitRate = row.tokens > 0 ? (row.cacheHitRate ?? null) : null;
+  const key = `${groupKey}|cost:${row.sourceId}:${row.modelId || "unknown"}:${row.channelKey}:${priced ? "priced" : "unpriced"}`;
+  return {
+    key,
+    identity: {
+      sourceId: row.sourceId,
+      observedProvider: row.observedProvider,
+      modelId: row.modelId,
+    },
+    sourceIds: [row.sourceId],
+    billingProfileId: row.billingProfileId,
+    attributionKind: row.attributionKind,
+    tokenUsage: row.tokens,
+    cacheHitRate,
+    estimatedUsd: price.usd,
+    estimatedCny: price.cny,
+    usdConverted: price.usdConverted,
+    cnyConverted: price.cnyConverted,
+    status: priced ? "priced" : "unpriced",
+    pricedTokens: price.pricedTokens,
+    unpricedTokens: price.unpricedTokens,
+    coverageRate: price.coverageRate,
+    statusCny: priced ? "priced" : "unpriced",
+    pricedTokensCny: price.pricedTokens,
+    unpricedTokensCny: price.unpricedTokens,
+    coverageRateCny: price.coverageRate,
+    pricingReference: priced
+      ? { providerId: row.channelKey.replace(/^provider:/, ""), modelId: row.modelId }
+      : null,
+    pricingSnapshotId: priced ? "mock-pricing-snapshot:grouped" : null,
+    pricingBasis: priced ? "baseCurrent" : "insufficient",
+    priceUpdatedAt: priced ? 1_700_000_000_000 : null,
+    reasons: priced ? [] : ["noPrice"],
+    components: {
+      input: priced
+        ? {
+            tokens: row.tokens,
+            unitUsdPerMillion: "2",
+            estimatedUsd: usd,
+            unitCnyPerMillion: "14.4",
+            estimatedCny: cny,
+            usdConverted: false,
+            cnyConverted: true,
+          }
+        : null,
+      cacheRead: null,
+      cacheWrite: null,
+      output: null,
+    },
+    channelKey: row.channelKey,
+    channelKind: row.channelKind,
+    displayProvider: row.displayProvider,
+    observedProviders: [...row.observedProviders],
+    hasEmptyProvider: row.hasEmptyProvider,
+    normalizedModelId: priced ? row.modelId || null : null,
+    pricingReleaseDate: priced ? "2025-09-01" : null,
+    priceOverride: false,
+    priceRuleKind: "none",
+    timeBreakdown: null,
+    displayModelName: null,
+  };
+  void bucketCount;
+}
+
+export function mockUsageGroupedCosts(
+  range: UsageRange,
+  groupBy: DistributionGroup
+): UsageGroupedCosts {
+  assertValidCustomRange(range);
+  // 空态开关：与真实后端「采集关闭 → 空组」同语义（金额/汇率面仍如实回传）。
+  if (mockUsageMode() === "empty") {
+    return {
+      groupBy,
+      groups: [],
+      pricing: mockPricingStatus(),
+      fxRate: "7.2",
+      fxFetchedAt: pricingFetchedAt,
+      fxSource: "er-api",
+      fxFallback: false,
+    };
+  }
+  const unmeasured = mockUsageMode() === "unmeasured";
+  const { rows } = groupedWindowRows(range, unmeasured);
+  const aggregates = groupedAggregates(rows, groupBy);
+  const groups: UsageCostGroup[] = aggregates.map((group) => {
+    // 明细按「父组 + 原身份（工具/模型/渠道/有价性）」隔离：同父组不同工具不会合并成
+    // 一条代表行；条数不构成契约，测试不锁死。
+    const detailCells = new Map<string, GroupedWindowRow[]>();
+    for (const row of rows) {
+      if (groupedAggregates([row], groupBy)[0].key !== group.key) continue;
+      const detailKey = `${row.sourceId}|${row.modelId}|${row.channelKey}|${row.priced}`;
+      detailCells.set(detailKey, [...(detailCells.get(detailKey) ?? []), row]);
+    }
+    const detailRows: CostRow[] = [...detailCells.values()].map((cellRows) => {
+      const merged = cellRows.reduce<GroupedWindowRow>(
+        (acc, item) => ({ ...acc, tokens: acc.tokens + item.tokens }),
+        { ...cellRows[0], tokens: 0 }
+      );
+      return groupedCostRow(merged, group.key, cellRows.length);
+    });
+    const pricedTokens = detailRows.reduce((sum, row) => sum + row.pricedTokens, 0);
+    const unpricedTokens = detailRows.reduce((sum, row) => sum + row.unpricedTokens, 0);
+    const usdTotal = detailRows
+      .filter((row) => row.estimatedUsd !== null)
+      .reduce((sum, row) => sum + Number(row.estimatedUsd), 0);
+    const cnyTotal = detailRows
+      .filter((row) => row.estimatedCny !== null)
+      .reduce((sum, row) => sum + Number(row.estimatedCny), 0);
+    // 与 Rust `cost_status_of` 同义：有量且全覆盖 → priced；零已计价 → unpriced；否则 partial。
+    // 零量父组（没量到 token）必须落在 unpriced，不得被「unpricedTokens=0」误判为 priced。
+    const status =
+      pricedTokens > 0 && unpricedTokens === 0
+        ? "priced"
+        : pricedTokens === 0
+          ? "unpriced"
+          : "partial";
+    const coverageRate = group.tokens > 0 ? pricedTokens / group.tokens : null;
+    // 零分母命中率：Rust 组级 `(request_total > 0).then(...)` ⇒ null（不是 0 / NaN）。
+    const cacheHitRate = group.tokens > 0 ? (group.cacheHitRate ?? null) : null;
+    return {
+      key: group.key,
+      label: group.label,
+      sourceIds: [...group.sourceIds],
+      billingProfileId: group.billingProfileId,
+      attributionKind: group.attributionKind,
+      channelKey: group.channelKey,
+      channelKind: group.channelKind,
+      displayProvider: group.displayProvider,
+      observedProvider: group.observedProvider,
+      observedProviders: [...group.observedProviders],
+      hasEmptyProvider: group.hasEmptyProvider,
+      modelId: group.modelId,
+      tokenUsage: group.tokens,
+      cacheHitRate,
+      estimatedUsd: pricedTokens > 0 ? usdTotal.toFixed(6) : null,
+      estimatedCny: pricedTokens > 0 ? cnyTotal.toFixed(6) : null,
+      usdConverted: false,
+      cnyConverted: pricedTokens > 0,
+      status,
+      statusCny: status,
+      pricedTokens,
+      unpricedTokens,
+      coverageRate: coverageRate === null ? null : Math.min(1, coverageRate),
+      pricedTokensCny: pricedTokens,
+      unpricedTokensCny: unpricedTokens,
+      coverageRateCny: coverageRate === null ? null : Math.min(1, coverageRate),
+      displayModelName: null,
+      rows: detailRows.sort((a, b) => b.tokenUsage - a.tokenUsage || a.key.localeCompare(b.key)),
     };
   });
-  return { groupBy, rows };
+  return {
+    groupBy,
+    groups: groups.sort((a, b) => b.tokenUsage - a.tokenUsage || a.key.localeCompare(b.key)),
+    pricing: mockPricingStatus(),
+    fxRate: "7.2",
+    fxFetchedAt: pricingFetchedAt,
+    fxSource: "er-api",
+    fxFallback: false,
+  };
+}
+
+// ── 费用时序投影（增量 Task 4）────────────────────────────────────────────
+// 与真实后端同一份窗口行（groupedWindowRows）与组身份（groupedAggregates），
+// 计价复用 `priceGroupedCell`（费用表逐价行的同一单元）：同窗同身份的 USD/CNY 金额、
+// 覆盖分子/分母与换算标记逐项一致。金额以定点 BigInt 精确累加，输出 10^-15 串，
+// 不经浮点；无已估分量时为 null（缺价 ≠ 0）。默认表数值不变（$2/M、CNY ×7.2）。
+
+/**
+ * 仅测试用的计价变体开关：让同一份费用图夹具也能演示**双币独立覆盖**与**费用额榜逆序**，
+ * 不改动默认表 / 分享 / CSV 数值。`resetUsageV2MockState()` 复位。
+ */
+export interface CostTrendFixtureVariant {
+  /** 该模型只有 CNY 原生价、无 USD 分量（CNY 覆盖独立高于 USD）。 */
+  cnyOnlyModels?: string[];
+  /** 该模型 USD 单价乘数（用于令费用额榜与 Token 榜逆序；默认 1）。 */
+  usdMultiplier?: Record<string, number>;
+}
+let costTrendVariant: CostTrendFixtureVariant = {};
+export function setCostTrendFixtureVariant(variant: CostTrendFixtureVariant): void {
+  costTrendVariant = variant;
+}
+
+/** 表侧 6 位小数显示串 → 10^-15 定点 BigInt（精确，不改表数值）。 */
+function fixedFromTable(raw: string | null): bigint {
+  if (raw === null) return 0n;
+  const [whole, fraction = ""] = raw.split(".");
+  return (
+    BigInt(whole) * 1_000_000_000_000_000n +
+    (BigInt(fraction || "0") * 1_000_000_000_000_000n) / 1_000_000n
+  );
+}
+
+/** 10^-15 定点 BigInt → 十进制串（无尾随零；0n → "0"）。 */
+function fixed15String(scaled: bigint): string {
+  const whole = scaled / 1_000_000_000_000_000n;
+  const fraction = (scaled % 1_000_000_000_000_000n).toString().padStart(15, "0");
+  const trimmed = fraction.replace(/0+$/, "");
+  return trimmed ? `${whole}.${trimmed}` : whole.toString();
+}
+
+/**
+ * 将若干计价单元（复用费用表的 priceGroupedCell）按币种累加成 CostTrendCurrency。
+ * `converted` 只要有任一已计价分量由换算而来即为 true（与表组级 cnyConverted 同义）。
+ */
+function trendCurrencyOf(
+  rows: readonly GroupedWindowRow[],
+  kind: "usd" | "cny",
+  /** 测试变体下的模型上下文（空 = 默认共享计价，不改表数值）。 */
+  modelId = ""
+): CostTrendCurrency {
+  let total = 0;
+  let priced = 0;
+  let scaled = 0n;
+  let converted = false;
+  const cnyOnly = costTrendVariant.cnyOnlyModels?.includes(modelId) ?? false;
+  for (const row of rows) {
+    total += row.tokens;
+    const price = priceGroupedCell(row);
+    // 测试变体：CNY-only 模型无 USD 分量，CNY 按表单价原生计价（不换算）。
+    if (cnyOnly && kind === "usd") continue;
+    const amount = kind === "usd" ? price.usd : price.cny;
+    if (amount === null) continue;
+    if (price.pricedTokens === 0) continue;
+    priced += price.pricedTokens;
+    let cellScaled = fixedFromTable(amount);
+    const multiplier = costTrendVariant.usdMultiplier?.[modelId];
+    if (kind === "usd" && multiplier && multiplier !== 1) {
+      cellScaled = (cellScaled * BigInt(Math.round(multiplier * 100))) / 100n;
+    }
+    scaled += cellScaled;
+    if (kind === "usd" ? price.usdConverted : price.cnyConverted) converted = true;
+  }
+  const unpriced = total - priced;
+  const status: CostStatus = priced === 0 ? "unpriced" : unpriced > 0 ? "partial" : "priced";
+  return {
+    amount: priced > 0 ? fixed15String(scaled) : null,
+    pricedTokens: priced,
+    unpricedTokens: unpriced,
+    coverageRate: total > 0 ? priced / total : null,
+    status,
+    converted,
+  };
+}
+
+function trendValueOf(rows: readonly GroupedWindowRow[], modelId = ""): CostTrendValue {
+  return {
+    hasSamples: rows.length > 0,
+    tokenUsage: rows.reduce((sum, row) => sum + row.tokens, 0),
+    usd: trendCurrencyOf(rows, "usd", modelId),
+    cny: trendCurrencyOf(rows, "cny", modelId),
+  };
+}
+
+/** 定点金额 → 可比较整数（按比例还原 10^-15 标度，用 BigInt 不丢精度）。 */
+function trendAmountScaled(value: CostTrendValue): bigint {
+  const text = value.usd.amount ?? "0";
+  const [whole, fraction = ""] = text.split(".");
+  const scaledFraction = BigInt(fraction.padEnd(15, "0").slice(0, 15) || "0");
+  return BigInt(whole) * 1_000_000_000_000_000n + scaledFraction;
+}
+
+/**
+ * 费用时序投影：三维共用同一窗口行与组身份（与 groupedTrend/groupedCosts 对齐），
+ * 双币各自按独立覆盖与定点金额计价；`total` 视图无系列，仅桶/窗口全集。
+ */
+export function mockUsageCostTrend(range: UsageRange, view: CostTrendView): UsageCostTrend {
+  assertValidCustomRange(range);
+  // 非法 view 与 Rust serde 枚举拒绝同义（结构化错误，不静默当 total）。
+  if (view !== "billingProfile" && view !== "model" && view !== "total") {
+    throw { code: "usage-groupby-invalid", detail: `invalid cost trend view: ${String(view)}` };
+  }
+  const granularity = groupedGranularity(range);
+  const common = {
+    view,
+    granularity,
+    pricingGranularity: granularity,
+    provenance: (granularity === "hour" ? "detail" : "daily") as "detail" | "daily",
+    noUsableHours: false,
+    unplaceableTokens: 0,
+    dailyFallback: false,
+    pricing: mockPricingStatus(),
+    fxRate: "7.2",
+    fxFetchedAt: pricingFetchedAt,
+    fxSource: "er-api",
+    fxFallback: false,
+  };
+
+  // 空态：保留窗口桶（零值、无样本），无系列（与后端「启用但无样本」同形）。
+  if (mockUsageMode() === "empty") {
+    const buckets: CostTrendBucket[] = groupedBucketKeys(range).map((key) => ({
+      key,
+      label:
+        granularity === "hour"
+          ? `${key.slice(11)}:00`
+          : `${Number(key.slice(5, 7))}/${Number(key.slice(8, 10))}`,
+      total: trendValueOf([]),
+    }));
+    return { ...common, state: "empty", buckets, series: [], total: trendValueOf([]) };
+  }
+
+  const unmeasured = mockUsageMode() === "unmeasured";
+  const { buckets: bucketKeys, rows } = groupedWindowRows(range, unmeasured);
+  const bucketLabel = (key: string): string =>
+    granularity === "hour"
+      ? `${key.slice(11)}:00`
+      : `${Number(key.slice(5, 7))}/${Number(key.slice(8, 10))}`;
+  const rowsOfBucket = (key: string): GroupedWindowRow[] =>
+    rows.filter((row) => row.bucketKey === key);
+
+  const buckets: CostTrendBucket[] = bucketKeys.map((key) => ({
+    key,
+    label: bucketLabel(key),
+    total: trendValueOf(rowsOfBucket(key)),
+  }));
+  const total = trendValueOf(rows);
+
+  const series: CostTrendSeries[] = [];
+  if (view !== "total") {
+    const groupBy = view === "billingProfile" ? "billingProfile" : "model";
+    const aggregates = groupedAggregates(rows, groupBy);
+    for (const group of aggregates) {
+      const groupRows = rows.filter(
+        (row) => groupedAggregates([row], groupBy)[0].key === group.key
+      );
+      series.push({
+        key: group.key,
+        label: group.label,
+        sourceIds: [...group.sourceIds],
+        billingProfileId: group.billingProfileId,
+        attributionKind: group.attributionKind,
+        channelKey: group.channelKey,
+        channelKind: group.channelKind,
+        displayProvider: group.displayProvider,
+        observedProvider: group.observedProvider,
+        observedProviders: [...group.observedProviders],
+        hasEmptyProvider: group.hasEmptyProvider,
+        modelId: group.modelId,
+        // 测试变体（若设置）只作用于图的系列，不改费用表默认数值 / 分享 / CSV。
+        total: trendValueOf(groupRows, group.modelId ?? ""),
+        values: bucketKeys.map((key) =>
+          trendValueOf(
+            groupRows.filter((row) => row.bucketKey === key),
+            group.modelId ?? ""
+          )
+        ),
+      });
+    }
+    // 按 USD 定点金额降序、key 升序（与 Rust 同口径；费用榜可与 Token 榜逆序）。
+    series.sort(
+      (a, b) =>
+        (trendAmountScaled(b.total) > trendAmountScaled(a.total)
+          ? 1
+          : trendAmountScaled(b.total) < trendAmountScaled(a.total)
+            ? -1
+            : 0) || a.key.localeCompare(b.key)
+    );
+  }
+
+  return {
+    ...common,
+    state: total.hasSamples ? "hasSamples" : "empty",
+    buckets,
+    series,
+    total,
+  };
 }
 
 export function mockBillingGet(): BillingConfig {

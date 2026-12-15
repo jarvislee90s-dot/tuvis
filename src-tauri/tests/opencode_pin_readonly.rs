@@ -114,11 +114,45 @@ impl Peer {
             directory: directory.to_string_lossy().into_owned(),
             conditional_form: StdMutex::new(None),
             endpoint: format!("http://127.0.0.1:{port}"),
-            contract: std::fs::read_to_string(format!(
-                "{}/tests/fixtures/opencode-native/openapi.contract.json",
-                env!("CARGO_MANIFEST_DIR")
-            ))
-            .expect("读取 openapi 契约夹具"),
+            contract: {
+                let fixture_dir = format!(
+                    "{}/tests/fixtures/opencode-native",
+                    env!("CARGO_MANIFEST_DIR")
+                );
+                let mut contract: serde_json::Value = serde_json::from_str(
+                    &std::fs::read_to_string(format!("{fixture_dir}/openapi.contract.json"))
+                        .expect("读取 openapi 契约夹具"),
+                )
+                .unwrap();
+                let product: serde_json::Value = serde_json::from_str(
+                    &std::fs::read_to_string(format!("{fixture_dir}/product-openapi-2.2.5.json"))
+                        .expect("读取产品 openapi 契约夹具"),
+                )
+                .unwrap();
+                for path in ["/api/session/{sessionID}", "/api/agent"] {
+                    contract["paths"][path]["get"]["responses"]["200"] =
+                        product["paths"][path]["get"]["responses"]["200"].clone();
+                }
+                contract["paths"]["/api/agent"]["get"]["parameters"] =
+                    product["paths"]["/api/agent"]["get"]["parameters"].clone();
+                // ReadAgents 契约门要求 session get 的 parameters 含 sessionID 路径参数
+                // （contract.rs session_parameters_compatible）；上行只搬了 200 响应、
+                // 未搬参数键时整项判不可读，agent 读会误报 OC_CONTRACT_MISSING。
+                contract["paths"]["/api/session/{sessionID}"]["get"]["parameters"] =
+                    product["paths"]["/api/session/{sessionID}"]["get"]["parameters"].clone();
+                for name in [
+                    "Session.Info",
+                    "Session.ID",
+                    "Location.PublicRef",
+                    "AbsolutePath",
+                    "Agent.Info",
+                    "Agent.ID",
+                ] {
+                    contract["components"]["schemas"][name] =
+                        product["components"]["schemas"][name].clone();
+                }
+                contract.to_string()
+            },
             requests: AtomicUsize::new(0),
             session_reads: AtomicUsize::new(0),
             writes: AtomicUsize::new(0),
@@ -364,7 +398,11 @@ fn reply(shared: &Shared, method: &str, path: &str, body_text: &str) -> (u16, St
         let agent = if is_b { "agent-b-secret" } else { "agent-a" };
         return (
             200,
-            serde_json::json!({"data":[{"id":agent,"name":agent,"mode":"primary"}]}).to_string(),
+            serde_json::json!({
+                "location": { "directory": shared.directory },
+                "data": [{"id":agent,"name":agent,"mode":"primary","hidden":false}],
+            })
+            .to_string(),
         );
     }
     let Some(rest) = path.strip_prefix("/api/session/") else {
@@ -575,6 +613,8 @@ fn seed_device(conn: &SharedConn, id: &str, name: &str) {
 
 fn opencode_session(id: &str, dir: &Path) -> Session {
     Session {
+        turn_termination: multi_agents_manager_lib::session::TurnTermination::Unknown,
+
         dsh_instance_id: None,
         dsh_subagent: None,
         id: id.to_string(),
@@ -615,6 +655,7 @@ fn question_page() -> multi_agents_manager_lib::remote::content::MessagesPage {
         codex_saved_source: None,
         dsh_model_summary: None,
         messages: vec![SessionMessage {
+event_id: None,
             blocks: Vec::new(),
             media: Vec::new(),
             seq: 0,
@@ -773,6 +814,9 @@ impl Fixture {
         let sessions_for_fresh = sessions.clone();
         let hide_for_fresh = hide_first_scan.clone();
         let state = Arc::new(RemoteState {
+            confirm_source: Box::new(|_, _, _| Err("测试未配置严格确认源".into())),
+
+            board_snapshot_source: None,
             dsh_control: multi_agents_manager_lib::services::dsh_control::disabled_arc(),
             dsh_auto_adapt_source: Arc::new(|| true),
             dsh_console_mount: None,
@@ -803,28 +847,41 @@ impl Fixture {
             // 原生路由的会话解析走 fresh_session_source 缝：与 session_source 同源，
             // 且共享同一「首次可信快照缺失」控制（hide_scan 先到先消费）——缺快照
             // 语义必须对两条解析缝同时成立。
-            fresh_session_source: Box::new(move || {
-                gate_for_fresh.wait_if_armed();
-                SessionsResponse {
-                    sessions: if hidden_fresh.load(Ordering::SeqCst) {
-                        sessions_for_fresh
-                            .iter()
-                            .filter(|s| s.id != "ses-1")
-                            .cloned()
-                            .collect()
-                    } else if hide_for_fresh.swap(false, Ordering::SeqCst) {
-                        vec![]
-                    } else {
-                        scan_for_fresh
-                            .lock()
-                            .unwrap()
-                            .clone()
-                            .unwrap_or_else(|| sessions_for_fresh.clone())
+            fresh_session_snapshot: {
+                let source = move || {
+                    gate_for_fresh.wait_if_armed();
+                    SessionsResponse {
+                        sessions: if hidden_fresh.load(Ordering::SeqCst) {
+                            sessions_for_fresh
+                                .iter()
+                                .filter(|s| s.id != "ses-1")
+                                .cloned()
+                                .collect()
+                        } else if hide_for_fresh.swap(false, Ordering::SeqCst) {
+                            vec![]
+                        } else {
+                            scan_for_fresh
+                                .lock()
+                                .unwrap()
+                                .clone()
+                                .unwrap_or_else(|| sessions_for_fresh.clone())
+                        },
+                        total_count: sessions_for_fresh.len(),
+                        waiting_count: 0,
+                    }
+                };
+                Box::new(
+                    move |_| multi_agents_manager_lib::adapter::scan_bus::FreshSnapshot {
+                        data: source(),
+                        window_creations: Default::default(),
+                        version: 1,
+                        epoch: 1,
+                        degraded: false,
+                        scanned_at: std::time::Instant::now(),
+                        relay_observations: Vec::new(),
                     },
-                    total_count: sessions_for_fresh.len(),
-                    waiting_count: 0,
-                }
-            }),
+                )
+            },
             pairing_counter: Box::new(Vec::new),
             board_hidden_ids: Box::new(Vec::new),
             board_hidden_hide: Arc::new(|_| 0usize),
@@ -832,7 +889,9 @@ impl Fixture {
             unread_mark_read: Arc::new(|_, _, _| ()),
             session_close: Arc::new(|_| Ok(())),
             store,
-            host_source: Box::new(|| serde_json::json!({ "host": { "name": "t" } })),
+            host_source: Box::new(
+                || serde_json::json!({ "host": { "name": "t", "hostId":"fixture-host" } }),
+            ),
             message_source: Box::new(|_, _, _| Ok(question_page())),
             path_source: Box::new(|_, _, _| (Vec::new(), false)),
             watcher_tx: tokio::sync::broadcast::channel(64).0,
@@ -853,7 +912,7 @@ impl Fixture {
             }),
             create_hub: Arc::new(multi_agents_manager_lib::remote::server::CreateTaskHub::stub()),
             archive_source: Box::new(Vec::new),
-            archive_delete: Arc::new(|_: Option<&str>| 0usize),
+            archive_delete: Arc::new(|_| 0usize),
             confirm_probe: Arc::new(|_, _, _| true),
             dialog_probe: Arc::new(|_, _| None),
             screen_probe: Arc::new(move |_, _| {
@@ -1248,7 +1307,7 @@ async fn readonly_unproven_attachment_upload_rejects_without_changing_project() 
 
     let request = axum::http::Request::builder()
         .method("POST")
-        .uri("/m/api/v1/session-attachment?session_id=ses-1&name=sample.txt&interaction_route=opencode_native")
+        .uri("/m/api/v1/session-attachment?expected_host_id=fixture-host&agent_type=opencode&session_id=ses-1&name=sample.txt&interaction_route=opencode_native")
         .header("cookie", COOKIE)
         .header("x-opencode-expected-binding", &token)
         .body(axum::body::Body::from("attachment bytes"))
@@ -1281,9 +1340,20 @@ async fn readonly_unproven_attachment_upload_rejects_without_changing_project() 
 }
 
 async fn attachment_request(f: &Fixture, query: &str, binding: Option<&str>) -> (u16, String) {
+    attachment_request_for(f, "opencode", query, binding).await
+}
+
+async fn attachment_request_for(
+    f: &Fixture,
+    tool: &str,
+    query: &str,
+    binding: Option<&str>,
+) -> (u16, String) {
     let mut request = axum::http::Request::builder()
         .method("POST")
-        .uri(format!("/m/api/v1/session-attachment?{query}"))
+        .uri(format!(
+            "/m/api/v1/session-attachment?expected_host_id=fixture-host&agent_type={tool}&{query}"
+        ))
         .header("cookie", COOKIE);
     if let Some(token) = binding {
         request = request.header("x-opencode-expected-binding", token);
@@ -1413,7 +1483,8 @@ async fn attachment_legacy_compatible_without_active_route_rejects_without_write
 async fn attachment_other_tool_upload_remains_available_under_native_only() {
     let f = Fixture::new(Switch::On, |dir| vec![codex_session("ses-1", dir)]).await;
     f.state.store.with(|conn| conn.execute("UPDATE settings SET value='native_only' WHERE key='remote.opencode_interaction_policy'", []).unwrap());
-    let (status, body) = attachment_request(&f, "session_id=ses-1&name=sample.txt", None).await;
+    let (status, body) =
+        attachment_request_for(&f, "codex", "session_id=ses-1&name=sample.txt", None).await;
     assert_eq!(status, 200, "其他工具不受 OpenCode 策略影响：{body}");
     assert_eq!(
         std::fs::read(f.dir.join(".tuvis-attachments/ses-1/sample.txt")).unwrap(),

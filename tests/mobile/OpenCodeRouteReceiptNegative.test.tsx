@@ -13,6 +13,7 @@ const view: PublicNativeView = {
   routeVersion: 4,
   revision: 1,
   complete: true,
+  readCapabilities: { reselect: true },
   capabilities: { send: { allowed: true, evidence: "contract", reasonCode: null } },
   messages: [{ seq: 0, role: "assistant", kind: "assistant", content: "旧目标", collapsed: false }],
   pending: [],

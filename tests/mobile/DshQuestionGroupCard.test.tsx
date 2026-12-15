@@ -37,6 +37,44 @@ const enterText = (value: string) => {
 };
 
 describe("DshQuestionGroupCard", () => {
+  it("长列表按原索引跨页多选，切题重置页码且保留草稿", () => {
+    const options = Array.from({ length: 13 }, (_, index) => ({ label: "A" + index }));
+    const { onSubmit } = setup(["q1", "q2"].map((id) => ({ ...question(id, true), options })));
+    const next = () => screen.getByRole("button", { name: "下一页" });
+    expect(screen.queryByTestId("dsh-question-option-6")).toBeNull();
+    fireEvent.click(option(0));
+    next().focus();
+    fireEvent.click(next());
+    expect(next()).toHaveFocus();
+    expect(option(6)).toHaveTextContent(/^7.*A6$/);
+    fireEvent.click(option(6));
+    fireEvent.click(next());
+    expect(next()).toHaveAttribute("aria-disabled", "true");
+    fireEvent.click(option(12));
+    click("next");
+    expect(option(0)).toHaveAttribute("aria-pressed", "false");
+    fireEvent.click(option(1));
+    click("prev");
+    expect(option(0)).toHaveAttribute("aria-pressed", "true");
+    fireEvent.click(next());
+    expect(option(6)).toHaveAttribute("aria-pressed", "true");
+    fireEvent.click(screen.getByRole("button", { name: "上一页" }));
+    expect(onSubmit).not.toHaveBeenCalled();
+    click("submit");
+    expect(onSubmit).toHaveBeenCalledExactlyOnceWith([
+      { id: "q1", selected: ["A0", "A6", "A12"] },
+      { id: "q2", selected: ["A1"] },
+    ]);
+  });
+
+  it("普通列表完整展示，不出现翻页按钮", () => {
+    setup([
+      { ...question("q1"), options: Array.from({ length: 6 }, (_, i) => ({ label: String(i) })) },
+    ]);
+    expect(option(5)).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "下一页" })).toBeNull();
+  });
+
   it("numbers the options from one on each question", () => {
     setup([question("q1"), question("q2")]);
     expect(option(0)).toHaveTextContent(/^1A$/);

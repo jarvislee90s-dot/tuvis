@@ -7,8 +7,14 @@ import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testi
 import { useLayoutEffect } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import SessionDetail from "@/mobile/SessionDetail";
+import { updateRemotePreferences } from "@/mobile/remote-preferences";
 import type { Session } from "@/types/session";
 import { MockEventSource } from "./eventSourceMock";
+import {
+  DEFAULT_TEST_HOST_ID,
+  installConfirmedTarget,
+  resetConfirmedTarget,
+} from "./support/confirmedTarget";
 
 function makeSession(over: Partial<Session> = {}): Session {
   return {
@@ -73,9 +79,18 @@ let interruptResponse: unknown;
 let interruptBodies: string[];
 /** T05：interrupt 挂起放行器（stopping 窗断言用） */
 let releaseInterrupt: ((r: Response) => void) | null = null;
+/** 最近一次 /session-send 请求携带的 actionId（真实后端队列回执/队列视图回显它）。 */
+let lastSendActionId = "";
+/** 队列视图夹具占位符：按最近一次发送请求的实际 actionId 回显。 */
+const ECHO_SENT_ACTION_ID = "__echo_sent_action_id__";
 
 function json(body: unknown, status = 200) {
-  return new Response(JSON.stringify(body), { status });
+  // D008：受保护的通用消息、文件和队列快照回显当前主机，显式异主机值保留。
+  const payload =
+    body && typeof body === "object" && ("messages" in body || "files" in body || "items" in body)
+      ? { hostId: DEFAULT_TEST_HOST_ID, ...body }
+      : body;
+  return new Response(JSON.stringify(payload), { status });
 }
 
 function installFetch(onInterruptSuccess?: () => void) {
@@ -97,18 +112,37 @@ function installFetch(onInterruptSuccess?: () => void) {
   interruptResponse = null;
   interruptBodies = [];
   releaseInterrupt = null;
+  lastSendActionId = "";
   const fn = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
     const url = String(input);
     if (url.includes("/codex/queue/retract")) {
       retractBodies.push(String(init?.body ?? ""));
-      return json({ actionId: "act-q", state: "cancelled", position: null, receipt: null });
+      const body = JSON.parse(String(init?.body ?? "{}")) as { actionId?: string };
+      // 真实后端回执回显请求 actionId。
+      return json({
+        actionId: body.actionId,
+        state: "cancelled",
+        position: null,
+        receipt: null,
+      });
     }
     if (url.includes("/codex/queue/edit")) {
       return queueEditResponse instanceof Promise ? queueEditResponse : json(queueEditResponse);
     }
     if (url.includes("/codex/queue")) {
       queueCalls.push(url);
-      return json(compatSent && afterSendQueue ? afterSendQueue : queueResponse);
+      const view = compatSent && afterSendQueue ? afterSendQueue : queueResponse;
+      // 队列视图中的占位身份按本端刚发送的动作回显（真实后端同源账本）。
+      if (view && typeof view === "object" && "actions" in view) {
+        const typed = view as { actions?: Array<Record<string, unknown>> };
+        const actions = (typed.actions ?? []).map((action) =>
+          action.actionId === ECHO_SENT_ACTION_ID
+            ? { ...action, actionId: lastSendActionId }
+            : action
+        );
+        return json({ ...typed, actions });
+      }
+      return json(view);
     }
     if (url.includes("/codex/turn/interrupt")) {
       interruptBodies.push(String(init?.body ?? ""));
@@ -134,11 +168,14 @@ function installFetch(onInterruptSuccess?: () => void) {
     }
     if (url.includes("/session-send")) {
       sendCalls.push(String(init?.body ?? ""));
+      const body = JSON.parse(String(init?.body ?? "{}")) as { actionId?: string };
+      lastSendActionId = String(body.actionId ?? "");
       if (nextSend) {
         compatSent = true;
         return nextSend instanceof Promise ? nextSend : json(nextSend);
       }
-      return json({ status: "codex_queued", actionId: "act-q", position: 1 });
+      // 真实后端 codex_queued 回执回显请求 actionId（不写死夹具身份）。
+      return json({ status: "codex_queued", actionId: body.actionId, position: 1 });
     }
     if (url.includes("/session-messages")) {
       return messagesResponse instanceof Promise ? messagesResponse : json(messagesResponse);
@@ -158,7 +195,7 @@ function installFetch(onInterruptSuccess?: () => void) {
     }
     if (url.includes("/session-question")) return json({ available: false, questions: [] });
     if (url.includes("/session-subagents")) return json({ subagents: [] });
-    if (url.includes("/session-open")) return json({ status: "opening" });
+    if (url.includes("/session-open/guarded")) return json({ status: "opening" });
     return json({});
   });
   fetchMock = fn;
@@ -173,10 +210,149 @@ function emit(es: MockEventSource, type: string, body: unknown) {
 beforeEach(() => {
   MockEventSource.reset();
   vi.stubGlobal("EventSource", MockEventSource as unknown as typeof EventSource);
+  // C04 / C-1：Codex 线程读面需完整目标身份（主机 + 工具）；未确认时按契约
+  // fail-closed（不建流、不拉取），本套件据此统一确认一台测试主机。
+  installConfirmedTarget({ sessions: [["sess-codex", "codex"]] });
+  // T07：字号偏好记录用例间清理（同 SessionDetail.test，防 125% 泄漏到后续挂载）
+  for (let i = window.localStorage.length - 1; i >= 0; i -= 1) {
+    const key = window.localStorage.key(i);
+    if (key?.startsWith("tuvis.mobile.remote-prefs.v1")) window.localStorage.removeItem(key);
+  }
 });
 afterEach(() => {
   cleanup();
   vi.unstubAllGlobals();
+  resetConfirmedTarget();
+});
+
+describe("UI-3：顶栏刷新按可见正文分派", () => {
+  it("原生线程：刷新只走 thread GET，不重读被投影取代的通用消息，零 POST", async () => {
+    const fn = installFetch();
+    const session = makeSession();
+    const view = render(<SessionDetail session={session} onBack={() => {}} refreshSignal={0} />);
+    const es = await waitFor(() => MockEventSource.latest());
+    emit(
+      es,
+      "snapshot",
+      projection({
+        messages: [
+          {
+            id: "m-1",
+            role: "assistant",
+            kind: "agentMessage",
+            text: "旧正文",
+            ts: 1,
+          },
+        ],
+      })
+    );
+    expect(await screen.findByTestId("codex-projection")).toBeTruthy();
+    const count = (fragment: string) =>
+      fn.mock.calls.filter(([url]) => String(url).includes(fragment)).length;
+    const threadBefore = count("/codex/thread?");
+    const messagesBefore = count("/session-messages");
+    const postsBefore = fn.mock.calls.filter(
+      ([, init]) => (init as RequestInit | undefined)?.method === "POST"
+    ).length;
+
+    view.rerender(<SessionDetail session={session} onBack={() => {}} refreshSignal={1} />);
+
+    // 原生可见正文 = thread 投影：刷新必须增加线程 GET，通用消息 GET 不增加。
+    await waitFor(() => expect(count("/codex/thread?")).toBe(threadBefore + 1));
+    expect(count("/session-messages")).toBe(messagesBefore);
+    expect(
+      fn.mock.calls.filter(([, init]) => (init as RequestInit | undefined)?.method === "POST")
+    ).toHaveLength(postsBefore);
+  });
+});
+
+describe("SessionDetail × Codex IPC：W6 原生助手整条复制", () => {
+  it("每条原生助手消息各复制自己的原始 Markdown，用户消息不增加整条复制", async () => {
+    const fn = installFetch();
+    const first = "原生第一段 **加粗**\n\n原生第二段";
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    const originalClipboard = Object.getOwnPropertyDescriptor(navigator, "clipboard");
+    Object.defineProperty(navigator, "clipboard", { configurable: true, value: { writeText } });
+    try {
+      render(<SessionDetail session={makeSession()} onBack={() => {}} />);
+      const es = await waitFor(() => MockEventSource.latest());
+      emit(
+        es,
+        "snapshot",
+        projection({
+          messages: [
+            { id: "u-1", role: "user", kind: "userMessage", text: "用户 **原文**", ts: 0 },
+            { id: "m-1", role: "assistant", kind: "agentMessage", text: first, ts: 1 },
+            { id: "m-2", role: "assistant", kind: "agentMessage", text: "另一条原生回复", ts: 2 },
+            { id: "p-1", role: "assistant", kind: "thinking", text: "过程正文", ts: 3 },
+          ],
+        })
+      );
+      const firstCopy = await screen.findByTestId("codex-assistant-copy-m-1");
+      expect(await screen.findByTestId("codex-assistant-copy-m-2")).toBeTruthy();
+      expect(screen.getAllByTestId(/codex-assistant-copy-/)).toHaveLength(2);
+      expect(within(firstCopy).getAllByTestId("copy-button")).toHaveLength(1);
+      expect(
+        within(screen.getByTestId("codex-msg-u-1")).queryByTestId(/codex-assistant-copy-/)
+      ).toBeNull();
+      expect(screen.queryByTestId("codex-assistant-copy-p-1")).toBeNull();
+      const postsBefore = fn.mock.calls.filter(
+        ([, init]) => (init as RequestInit | undefined)?.method === "POST"
+      ).length;
+
+      fireEvent.click(within(firstCopy).getByTestId("copy-button"));
+      await waitFor(() => expect(writeText).toHaveBeenCalledExactlyOnceWith(first));
+      expect(within(firstCopy).getByTestId("copy-check")).toBeTruthy();
+      expect(
+        fn.mock.calls.filter(([, init]) => (init as RequestInit | undefined)?.method === "POST")
+      ).toHaveLength(postsBefore);
+    } finally {
+      cleanup();
+      if (originalClipboard) Object.defineProperty(navigator, "clipboard", originalClipboard);
+      else Reflect.deleteProperty(navigator, "clipboard");
+    }
+  });
+});
+
+describe("SessionDetail × Codex IPC：原生投影阅读字号", () => {
+  it("非默认 R 下原生 thinking 用次级阅读字号，普通助手正文用主阅读字号", async () => {
+    installFetch();
+    render(<SessionDetail session={makeSession()} onBack={() => {}} />);
+    const es = await waitFor(() => MockEventSource.latest());
+    act(() => updateRemotePreferences({ textSize: "large" }));
+    expect(screen.getByTestId("message-area").getAttribute("data-font-scale")).toBe("1.25");
+    try {
+      emit(
+        es,
+        "snapshot",
+        projection({
+          messages: [
+            { id: "m-1", role: "assistant", kind: "agentMessage", text: "最终答复正文", ts: 1 },
+            { id: "p-1", role: "assistant", kind: "thinking", text: "过程正文", ts: 2 },
+          ],
+        })
+      );
+
+      // 过程文本默认折叠：展开逐工具行后断言完整字号类（13×R 而非 14×R）。
+      fireEvent.click(await screen.findByTestId("turn-activity-message-toggle-p-1"));
+      const processMsg = await screen.findByTestId("codex-msg-p-1");
+      const processBox = processMsg.firstElementChild as HTMLElement;
+      expect(processBox.className).toContain("text-[length:var(--read-secondary,13px)]");
+      expect(processBox.className).not.toContain("text-[length:var(--read-body");
+      expect(processBox.closest("[data-font-scale]")?.getAttribute("data-font-scale")).toBe("1.25");
+
+      // 普通助手正文仍用主阅读字号。
+      const assistantMsg = await screen.findByTestId("codex-msg-m-1");
+      const assistantBox = assistantMsg.firstElementChild as HTMLElement;
+      expect(assistantBox.className).toContain("text-[length:var(--read-body,14px)]");
+      expect(assistantBox.className).not.toContain("text-[length:var(--read-secondary");
+      expect(assistantBox.closest("[data-font-scale]")?.getAttribute("data-font-scale")).toBe(
+        "1.25"
+      );
+    } finally {
+      act(() => updateRemotePreferences({ textSize: "standard" }));
+    }
+  });
 });
 
 describe("SessionDetail × Codex IPC：恢复入口与队列刷新", () => {
@@ -238,7 +414,7 @@ describe("SessionDetail × Codex IPC：恢复入口与队列刷新", () => {
 
     // 发送回执 queued：本地信号刷新队列（Desktop revision 未变）
     queueResponse = {
-      actions: [{ actionId: "act-q", state: "queued", position: 1, receipt: null }],
+      actions: [{ actionId: ECHO_SENT_ACTION_ID, state: "queued", position: 1, receipt: null }],
       blockedReasonCode: null,
     };
     const input = await screen.findByTestId("composer-input");
@@ -247,15 +423,19 @@ describe("SessionDetail × Codex IPC：恢复入口与队列刷新", () => {
     expect(sendBtn.disabled).toBe(false);
     fireEvent.click(sendBtn);
     await waitFor(() => expect(sendCalls.length).toBe(1), { timeout: 3000 });
+    // 队列真值与回执身份 = 本次请求的实际 actionId（后端同源账本）。
+    const actionId = (JSON.parse(sendCalls[0]) as { actionId: string }).actionId;
+    expect(actionId).toBeTruthy();
     expect(
       await screen.findByTestId("send-receipt-codex-queued", undefined, { timeout: 3000 })
     ).toBeTruthy();
-    const row = await screen.findByTestId("codex-queue-row-act-q");
+    // 默认展开，按真实回执中的 actionId 直接定位行。
+    const row = await screen.findByTestId(`codex-queue-row-${actionId}`);
     expect(row).toBeTruthy();
 
-    fireEvent.click(await screen.findByTestId("codex-queue-retract-act-q"));
+    fireEvent.click(await screen.findByTestId(`codex-queue-retract-${actionId}`));
     await waitFor(() => expect(retractBodies.length).toBe(1));
-    expect(JSON.parse(retractBodies[0])).toEqual({ actionId: "act-q" });
+    expect(JSON.parse(retractBodies[0])).toEqual({ actionId });
   });
 
   it("R02：空暂停下发送入队后立即重拉 send-info，暂停展示收敛到队列区摘要", async () => {
@@ -268,7 +448,7 @@ describe("SessionDetail × Codex IPC：恢复入口与队列刷新", () => {
     expect(screen.queryByTestId("send-queue-paused")).toBeNull();
     // 发送回执 queued 后，服务端仍有持久暂停；暂停解释只由队列区摘要承担。
     queueResponse = {
-      actions: [{ actionId: "act-q", state: "queued", position: 1, receipt: null }],
+      actions: [{ actionId: ECHO_SENT_ACTION_ID, state: "queued", position: 1, receipt: null }],
       blockedReasonCode: null,
       queuePaused: true,
     };
@@ -477,6 +657,10 @@ describe("SessionDetail × Codex IPC：R6 后端真实状态变化驱动 send-in
     expect((screen.getByTestId("composer-input") as HTMLTextAreaElement).disabled).toBe(false);
     expect(screen.getByTestId("composer-local-draft-note")).toBeTruthy();
     expect((screen.getByTestId("composer-send") as HTMLButtonElement).disabled).toBe(true);
+    // UI-3：首行只给可理解原因；冻结码留在数据面（详情按需展开）。
+    const disabledReason = screen.getByTestId("send-disabled-reason");
+    expect(disabledReason.textContent).toContain("该版本暂不能远程发送");
+    expect(disabledReason.getAttribute("data-reason-code")).toBe("capability_unverified");
     // 重开 → availability 翻回（生产 republish 第二帧，revision 仍不变）→ 解禁
     sendInfoResponse = {
       injectable: true,
@@ -612,7 +796,12 @@ describe("SessionDetail × Codex IPC：R-T4 投影 queuePaused 驱动 send-info 
 
   it("T4-2b manual resume：空队列手动暂停 → 点击恢复入口打 POST /codex/queue/resume → 重拉后面板消失", async () => {
     installFetch();
-    queueResponse = { actions: [], blockedReasonCode: null, queuePaused: true };
+    queueResponse = {
+      actions: [],
+      blockedReasonCode: null,
+      queuePaused: true,
+      queuePauseToken: "pause-1",
+    };
     sendInfoResponse = {
       injectable: true,
       channels: ["headless_codex_queue"],
@@ -831,7 +1020,7 @@ describe("H12 收纳保留状态", () => {
     const dock = await screen.findByTestId("codex-dock-cards");
     // T04：自由填写默认收起——先点「其他答案」展开再写稿
     fireEvent.click(within(dock).getByTestId("codex-async-free-toggle"));
-    const area = (await within(dock).findByRole("textbox")) as HTMLTextAreaElement;
+    const area = (await within(dock).findByTestId("codex-async-free")) as HTMLTextAreaElement;
     fireEvent.change(area, { target: { value: "草稿保留" } });
     // 第二组到来：只展开一张卡，其余组收进唯一入口；第一组仍挂载，草稿不丢。
     emit(
@@ -1068,7 +1257,7 @@ describe("未知题目的停靠口径（2026-10-28 裁决）", () => {
 // - 多个有效组只展开一张卡，其余收进唯一 codex-other-groups 入口；
 //   已答组不计数；展开列表可切任意组；
 // - 切组／收起／展开全程零提交 POST；隐藏组保持挂载（草稿与在途不丢）；
-// - 停靠区上限 35dvh；字号档位经 SessionDetail 状态到达题卡内容。
+// - 停靠区不截断内容；字号档位经 SessionDetail 状态到达题卡内容。
 // ============================================================
 describe("T04 唯一其他组入口", () => {
   beforeEach(() => installFetch());
@@ -1103,8 +1292,8 @@ describe("T04 唯一其他组入口", () => {
     // 唯一入口 + 另有 6 组
     expect(screen.getAllByTestId("codex-other-groups")).toHaveLength(1);
     expect(screen.getByTestId("codex-other-groups")).toHaveTextContent("6");
-    // 停靠区上限 35dvh（spec §3.6：常态最多 35dvh）
-    expect(screen.getByTestId("card-dock").className).toContain("max-h-[35dvh]");
+    // 卡片完整展开，滚动由外层会话负责
+    expect(screen.getByTestId("card-dock").className).not.toMatch(/max-h-|overflow-y-auto/);
     // 一组整体已答 → 不计数（6 → 5）
     const withAnswered = questions.map((q, i) =>
       i === 6 ? { ...q, state: "answered", actionable: false } : q
@@ -1220,7 +1409,9 @@ describe("T04 唯一其他组入口", () => {
     const card = await screen.findByTestId("codex-async-question");
     // 题干/选项内容在字号档位作用域内（默认 100%）
     expect(card.querySelector("[data-font-scale]")).not.toBeNull();
-    fireEvent.change(screen.getByTestId("font-scale-select"), { target: { value: "1.25" } });
+    // 字号只归远程设置：详情页头不再有第二套入口。
+    expect(screen.queryByTestId("font-scale-select")).toBeNull();
+    act(() => updateRemotePreferences({ textSize: "large" }));
     expect(card.querySelector("[data-font-scale]")?.getAttribute("data-font-scale")).toBe("1.25");
   });
 });
@@ -1369,7 +1560,7 @@ describe("SessionDetail × Codex IPC：T05 composer 停止与共享控制器", (
     expect(screen.queryByTestId("send-queue-paused")).toBeNull();
     expect(screen.queryByTestId("queue-bypass-arm")).toBeNull();
     queueResponse = {
-      actions: [{ actionId: "act-q", state: "queued", position: 1, receipt: null }],
+      actions: [{ actionId: ECHO_SENT_ACTION_ID, state: "queued", position: 1, receipt: null }],
       blockedReasonCode: null,
     };
     fireEvent.change(input, { target: { value: "排队一条" } });
@@ -1380,11 +1571,14 @@ describe("SessionDetail × Codex IPC：T05 composer 停止与共享控制器", (
     });
     // 紧凑「排队第 N 位」（zh/en 各有措辞，断言位次数字）
     expect(chip.textContent).toMatch(/第1位|position 1/);
+    // 队列真值 = 本次请求的实际 actionId（后端同源账本）
+    const actionId = (JSON.parse(sendCalls[0]) as { actionId: string }).actionId;
+    expect(actionId).toBeTruthy();
     // 默认展开的队列面板直接显示新入队条目及撤回入口。
     expect(
-      await screen.findByTestId("codex-queue-row-act-q", undefined, { timeout: 3000 })
+      await screen.findByTestId(`codex-queue-row-${actionId}`, undefined, { timeout: 3000 })
     ).toBeTruthy();
-    expect(screen.getByTestId("codex-queue-retract-act-q")).toBeTruthy();
+    expect(screen.getByTestId(`codex-queue-retract-${actionId}`)).toBeTruthy();
     // 未暂停：插队提示不常驻
     expect(screen.queryByTestId("queue-bypass-arm")).toBeNull();
   });
@@ -1856,7 +2050,7 @@ describe("SessionDetail × Codex IPC：A5.3 Codex/通用消息源切换", () => 
 
     expect(await layout.findByTestId("load-more")).toBeVisible();
     expect(layout.getByTestId("summary-banner")).toBeVisible();
-    const toggle = await layout.findByTestId("process-collapse-toggle");
+    const toggle = await screen.findByTestId("process-collapse-toggle");
     expect(toggle).toBeVisible();
     expect(processMessage().queryByText(processText)).toBeNull();
     fireEvent.click(toggle);
@@ -1874,7 +2068,7 @@ describe("SessionDetail × Codex IPC：A5.3 Codex/通用消息源切换", () => 
     emit(es, "snapshot", projection({ availability: "compat_only" }));
     expect(await layout.findByTestId("load-more")).toBeVisible();
     expect(layout.getByTestId("summary-banner")).toBeVisible();
-    const restoredToggle = layout.getByTestId("process-collapse-toggle");
+    const restoredToggle = screen.getByTestId("process-collapse-toggle");
     expect(restoredToggle).toBeVisible();
     fireEvent.click(restoredToggle);
     expect(processMessage().getByText(processText)).toBeVisible();
@@ -1950,6 +2144,7 @@ describe("SessionDetail × Codex IPC：A5.3 Codex/通用消息源切换", () => 
       target: { value: "输入框原有正文" },
     });
     fireEvent.click(await screen.findByTestId("codex-queue-edit-edit-a"));
+    fireEvent.click(await screen.findByTestId("codex-queue-edit-confirm-yes-edit-a"));
     await waitFor(() =>
       expect(
         fetcher.mock.calls.filter(([url]) => String(url).includes("/codex/queue/edit"))
@@ -2002,7 +2197,7 @@ describe("SessionDetail × Codex IPC：A5.3 Codex/通用消息源切换", () => 
     rerender(<SessionDetail session={{ ...session, form: "cli" }} onBack={() => {}} />);
     expect(screen.getByTestId("composer-input")).toBe(input);
     await act(async () => {
-      releaseSend(json({ status: "codex_queued", actionId: "in-flight", position: 1 }));
+      releaseSend(json({ status: "codex_queued", actionId: lastSendActionId, position: 1 }));
     });
     expect(screen.getByTestId("composer-input")).toHaveValue("");
     expect(sendCalls).toHaveLength(1);
@@ -2034,9 +2229,19 @@ describe("SessionDetail × Codex IPC：A5.3 Codex/通用消息源切换", () => 
     fireEvent.change(screen.getByTestId("composer-input"), { target: { value: nextDraft } });
     expect(screen.getByTestId("composer-input")).toHaveValue(nextDraft);
     await act(async () => {
-      releaseSend(json(response));
+      releaseSend(
+        json(
+          response.status === "codex_queued"
+            ? { ...response, actionId: lastSendActionId }
+            : response
+        )
+      );
     });
-    expect(screen.getByTestId(`send-receipt-${receipt}`)).toBeVisible();
+    if (response.status === "submitted") {
+      // 未确认提交按草稿版本归属，用户已经输入下一稿，不展示旧稿的横幅。
+      expect(screen.queryByTestId("send-receipt-submitted")).toBeNull();
+      expect(screen.queryByTestId("send-receipt-delivered")).toBeNull();
+    } else expect(await screen.findByTestId(`send-receipt-${receipt}`)).toBeVisible();
     expect(screen.getByTestId("composer-input")).toHaveValue(nextDraft);
     expect(sendCalls).toHaveLength(1);
   });
@@ -2081,6 +2286,80 @@ describe("SessionDetail × Codex IPC：A5.3 Codex/通用消息源切换", () => 
     expect(readAcknowledgement).toHaveBeenCalledTimes(1);
     expect(current).toHaveValue(edit ? "新实例输入的正文 B" : "");
     expect(sendCalls).toHaveLength(1);
+  });
+
+  // 独立复审 Major：本地哈希修补按「同文」清理会误清新版本。A5.3 原断言（编辑 B
+  // 不清、未编辑清）保持不变；本用例只补「编辑 A→B→A 回到同文」和「新稿恰与旧文
+  // 同字但属于新版本」两条精确反例——旧回执只清它提交的那一版，同字新版本不得被清。
+  it.each([
+    { name: "编辑 A→B→A 回到同文", edits: ["新实例输入的正文 B", "已提交的正文 A"] },
+    { name: "清空再重输同文", edits: ["", "已提交的正文 A"] },
+  ])("A5.3：重挂后$name——同字新版本不被旧回执清理", async ({ edits }) => {
+    installFetch();
+    let releaseSend!: (response: Response) => void;
+    nextSend = new Promise<Response>((resolve) => {
+      releaseSend = resolve;
+    });
+    const session = makeSession();
+    render(<SessionDetail session={session} onBack={() => {}} />);
+    const original = await screen.findByTestId("composer-input");
+    fireEvent.change(original, { target: { value: "已提交的正文 A" } });
+    fireEvent.click(screen.getByTestId("composer-send"));
+    await waitFor(() => expect(sendCalls).toHaveLength(1));
+
+    fireEvent.click(screen.getByTestId("file-panel-button"));
+    fireEvent.click(await screen.findByTestId("preview-toggle-split"));
+    const current = await screen.findByTestId("composer-input");
+    expect(current).not.toBe(original);
+    expect(current).toHaveValue("已提交的正文 A");
+    for (const value of edits) {
+      fireEvent.change(current, { target: { value } });
+    }
+    // 前置：确实回到了与提交文同字（否则本用例什么也没验证）。
+    expect(current).toHaveValue("已提交的正文 A");
+
+    await act(async () => {
+      releaseSend(json({ status: "delivered" }));
+    });
+    // 旧回执只清它提交的那一版；同字新版本必须保留。
+    expect(current).toHaveValue("已提交的正文 A");
+    expect(sendCalls).toHaveLength(1);
+  });
+
+  // 复审留出：计时器被重挂注销后，冻结的绝对截止仍是权威。POST 已发、30 秒内
+  // 重挂（原计时器随之注销）、原稿未改；跨过绝对截止后旧 delivered 迟到回包
+  // 不许清稿，且不得触发第二次 POST（无重投语义）。
+  it("A5.3：重挂注销原 30s 计时器后，跨绝对截止的旧 delivered 不清稿且零第二次 POST", async () => {
+    // 持久发送槽通过 IndexedDB 在真实事件循环中认领。只推进单调时钟，
+    // 避免 fake timers 一并冻结存储事务。
+    const clock = vi.spyOn(performance, "now");
+    try {
+      installFetch();
+      let releaseSend!: (response: Response) => void;
+      nextSend = new Promise<Response>((resolve) => {
+        releaseSend = resolve;
+      });
+      const session = makeSession();
+      render(<SessionDetail session={session} onBack={() => {}} />);
+      const input = await screen.findByTestId("composer-input");
+      fireEvent.change(input, { target: { value: "已提交的正文 A" } });
+      fireEvent.click(screen.getByTestId("composer-send"));
+      await waitFor(() => expect(sendCalls).toHaveLength(1));
+      fireEvent.click(screen.getByTestId("file-panel-button"));
+      fireEvent.click(await screen.findByTestId("preview-toggle-split"));
+      const current = await screen.findByTestId("composer-input");
+      expect(current).not.toBe(input);
+      expect(current).toHaveValue("已提交的正文 A");
+      clock.mockReturnValue(performance.now() + 30_001);
+      // 已经跨过截止的旧实例不能靠无 actionId 的通用回执核销 Codex 动作。
+      await act(async () => {
+        releaseSend(json({ status: "delivered" }));
+      });
+      expect(current).toHaveValue("已提交的正文 A");
+      expect(sendCalls).toHaveLength(1);
+    } finally {
+      clock.mockRestore();
+    }
   });
 
   function DetailWithCommitProbe({
@@ -2175,7 +2454,7 @@ describe("SessionDetail × Codex IPC：A5.3 Codex/通用消息源切换", () => 
     const requestLimits = (endpoint: string, sessionId: string) =>
       fetcher.mock.calls.flatMap(([url]) => {
         const request = new URL(String(url), "http://localhost");
-        return request.pathname.endsWith(endpoint) &&
+        return request.pathname.endsWith(endpoint + "/guarded") &&
           request.searchParams.get("session_id") === sessionId
           ? [request.searchParams.get("limit")]
           : [];
@@ -2203,7 +2482,7 @@ describe("SessionDetail × Codex IPC：A5.3 Codex/通用消息源切换", () => 
     expect(requestLimits("/session-messages", sessionA.id)).toEqual(["200", "400"]);
     const area = screen.getByTestId("message-area");
     area.scrollTop = 150;
-    fireEvent.change(screen.getByTestId("font-scale-select"), { target: { value: "0.75" } });
+    act(() => updateRemotePreferences({ textSize: "large" }));
     const esA = MockEventSource.latest();
     rerender(
       <DetailWithCommitProbe session={{ ...sessionA, status: "finished" }} onCommit={firstCommit} />
@@ -2232,7 +2511,8 @@ describe("SessionDetail × Codex IPC：A5.3 Codex/通用消息源切换", () => 
     });
     expect(requestLimits("/session-messages", sessionB.id)).toEqual(["200"]);
     expect(requestLimits("/session-files", sessionB.id)).toEqual(["200"]);
-    expect(screen.getByTestId("font-scale-select")).toHaveValue("0.75");
+    expect(screen.getByTestId("message-area")).toHaveAttribute("data-font-scale", "1.25");
+    act(() => updateRemotePreferences({ textSize: "standard" }));
     expect(screen.queryByText(oldText)).toBeNull();
     expect(screen.queryByText(oldFile)).toBeNull();
     await act(async () => {

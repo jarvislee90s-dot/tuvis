@@ -476,6 +476,50 @@ async fn pre_write_snapshot_reports_busy_and_known_turns() {
     assert!(adapter.pre_write_snapshot(&key).0, "active 时必须报忙");
 }
 
+#[tokio::test]
+async fn followup_latest_terminal_turn_never_skips_actual_newer_unknown() {
+    for latest_status in ["inProgress", "futureUnknown"] {
+        let (io, mut peer) = ScriptedPeer::new();
+        let adapter = DesktopIpcAdapter::new(
+            std::sync::Arc::new(TestConnector::new(test_endpoint("macos", MACOS_BUILD), io)),
+            profile_for("macos", MACOS_BUILD).unwrap(),
+        );
+        let key = tkey("followup-latest-turn");
+        let task = {
+            let adapter = adapter.clone();
+            let key = key.clone();
+            tokio::spawn(async move { adapter.ensure_thread(&key).await })
+        };
+        let snapshot = serde_json::json!({
+            "type": "snapshot", "revision": 10,
+            "conversationState": {
+                "turns": [], "requests": [], "threadRuntimeStatus": {"type": "idle"},
+                "turnHistory": codex_fixture::canonical_turn_history(
+                    serde_json::json!({
+                        "t-old": {"id":"t-old","type":"turn","status":"completed","items":["u-old"]},
+                        "u-old": {"id":"u-old","type":"user_message","text":"older success"},
+                        "t-latest": {"id":"t-latest","type":"turn","status":latest_status,"items":["u-latest"]},
+                        "u-latest": {"id":"u-latest","type":"user_message","text":"actual predecessor"}
+                    }),
+                    serde_json::json!(["t-old", "t-latest"])
+                )
+            }
+        });
+        drive_follow(&mut peer, "followup-latest-turn", "owner-1", snapshot, true).await;
+        tokio::time::timeout(Duration::from_secs(10), task)
+            .await
+            .expect("ensure in time")
+            .expect("join")
+            .expect("fresh");
+        assert_eq!(
+            adapter.latest_terminal_turn(&key).as_deref(),
+            None,
+            "{latest_status}: 不得越过实际最新前序去找 t-old 的 completed"
+        );
+        adapter.shutdown().await;
+    }
+}
+
 #[tokio::test(start_paused = true)]
 async fn request_parked_on_handshake_wakes_when_handshake_fails() {
     let (io, mut peer) = ScriptedPeer::new();
@@ -5200,6 +5244,8 @@ fn artifacts_serialized_window_counts_commas_for_retained_non_newest_message() {
         text: String::new(),
         ts: None,
         turn_id: Some("t".into()),
+        turn_status: None,
+        command_execution: None,
         artifacts: Vec::new(),
         turn_image_count: 0,
         omitted_artifact_count: 0,
@@ -5245,8 +5291,53 @@ fn artifacts_old_message_payload_defaults_new_fields() {
     let m = serde_json::to_value(m).unwrap();
     assert_eq!(m["artifacts"], serde_json::json!([]));
     assert_eq!(m["turnId"], serde_json::Value::Null);
+    assert_eq!(
+        m.get("turnStatus"),
+        None,
+        "T15：缺省状态整个字段省略，保持旧载荷形状"
+    );
     assert_eq!(m["turnImageCount"], 0);
     assert_eq!(m["omittedArtifactCount"], 0);
+}
+
+/// T15 兼容性：旧客户端（不认识 `turnStatus`）仍能反序列化新载荷；旧载荷缺
+/// `turnStatus` 得到 None（不猜测）。两个方向都在此钉死。
+#[test]
+fn turn_status_field_is_backward_compatible_in_both_directions() {
+    use multi_agents_manager_lib::services::codex_desktop_ipc::types::ProjectedMessage;
+    // 旧载荷（服务端升级前）→ 新客户端：None。
+    let old_payload = serde_json::json!({
+        "id": "m-old", "role": "assistant", "kind": "agentMessage",
+        "text": "old", "ts": null, "turnId": "t1"
+    });
+    let old: ProjectedMessage = serde_json::from_value(old_payload).unwrap();
+    assert_eq!(old.turn_status, None);
+    // 新载荷（含 turnStatus）→ 旧客户端结构体（无该字段）：serde 默认忽略未知字段，
+    // 旧端不崩、不臆造终态。
+    #[derive(serde::Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct OldClientMessage {
+        id: String,
+        role: String,
+        kind: String,
+        text: String,
+        #[serde(default)]
+        turn_id: Option<String>,
+    }
+    let new_payload = serde_json::json!({
+        "id": "m-new", "role": "assistant", "kind": "agentMessage",
+        "text": "new", "ts": null, "turnId": "t2", "turnStatus": "interrupted"
+    });
+    let new: ProjectedMessage = serde_json::from_value(new_payload.clone()).unwrap();
+    assert_eq!(new.turn_status.as_deref(), Some("interrupted"));
+    let old_view: OldClientMessage = serde_json::from_value(serde_json::to_value(&new).unwrap())
+        .expect("旧客户端必须忽略未知 turnStatus");
+    assert_eq!(old_view.id, "m-new");
+    assert_eq!(old_view.role, "assistant");
+    assert_eq!(old_view.kind, "agentMessage");
+    assert_eq!(old_view.text, "new");
+    assert_eq!(old_view.turn_id.as_deref(), Some("t2"));
+    // 旧客户端看不到任何终态结论（结构体里没有该字段）——不会把未知当成功。
 }
 
 // ============================================================
@@ -5469,6 +5560,170 @@ mod messages_page {
                 (format!("t{}", turn_index + 1), items)
             })
             .collect()
+    }
+
+    /// T15 红灯（投影缺失）：Desktop canonical Turn 实有 `status`，而 Web 投影此前
+    /// 只下发 `turnId`——外层折叠无法区分 completed / failed / interrupted /
+    /// inProgress。本用例先按 wire JSON 断言（字段尚未存在时以 Null 失败），
+    /// 实现后转绿；缺状态/状态冲突必须是 Null，不得猜成 completed。
+    #[test]
+    fn turn_status_is_projected_per_message_and_never_guessed() {
+        let mut state = state_of_turns(&[
+            turn("t-ok", vec![user("u-ok", "hi"), agent("a-ok", "done")]),
+            turn("t-run", vec![agent("a-run", "working")]),
+            turn("t-fail", vec![agent("a-fail", "failed")]),
+            turn("t-stop", vec![agent("a-stop", "interrupted")]),
+            turn("t-cancel", vec![agent("a-cancel", "cancelled")]),
+            turn("t-missing", vec![agent("a-missing", "unknown")]),
+            turn("t-dup", vec![agent("a-dup-a", "copy a")]),
+        ]);
+        override_turn_status(
+            &mut state,
+            &[
+                ("t-ok", Some("completed")),
+                ("t-run", Some("inProgress")),
+                ("t-fail", Some("failed")),
+                ("t-stop", Some("interrupted")),
+                ("t-cancel", Some("cancelled")),
+                ("t-missing", None),
+                ("t-dup", Some("completed")),
+            ],
+        );
+        // 键迁移双引用窗口：同一 turnId 两个被引用副本状态冲突 → 不得猜任一状态。
+        {
+            let entities = state["turnHistory"]["history"]["entitiesByKey"]
+                .as_object_mut()
+                .expect("entities");
+            entities.insert(
+                "tail:0:local:t-dup".to_string(),
+                serde_json::json!({
+                    "turnId": "t-dup", "status": "failed",
+                    "items": [{ "type": "agentMessage", "id": "a-dup-b", "text": "copy b" }]
+                }),
+            );
+            let entries = state["turnHistory"]["history"]["islands"][0]["entries"]
+                .as_array_mut()
+                .expect("entries");
+            entries.push(serde_json::json!({
+                "key": "tail:0:local:t-dup", "value": "tail:0:local:t-dup"
+            }));
+        }
+        let mirror = mirror_of(state);
+        let v = serde_json::to_value(projection(&mirror)).expect("projection json");
+        let messages = v["messages"].as_array().expect("messages");
+        let status = |id: &str| {
+            messages
+                .iter()
+                .find(|m| m["id"] == id)
+                .unwrap_or_else(|| panic!("缺少消息 {id}"))["turnStatus"]
+                .clone()
+        };
+        assert_eq!(status("u-ok"), serde_json::json!("completed"));
+        assert_eq!(status("a-ok"), serde_json::json!("completed"));
+        assert_eq!(status("a-run"), serde_json::json!("inProgress"));
+        assert_eq!(status("a-fail"), serde_json::json!("failed"));
+        assert_eq!(status("a-stop"), serde_json::json!("interrupted"));
+        assert_eq!(
+            status("a-cancel"),
+            serde_json::json!("cancelled"),
+            "原始状态标量原样透出（不映射为成功/失败）"
+        );
+        assert_eq!(
+            status("a-missing"),
+            serde_json::Value::Null,
+            "缺 status 不得猜成 completed"
+        );
+        assert_eq!(
+            status("a-dup-a"),
+            serde_json::Value::Null,
+            "同 turnId 状态冲突不得任选其一"
+        );
+        assert_eq!(status("a-dup-b"), serde_json::Value::Null);
+    }
+
+    /// T15：同一回合在实时尾窗与历史页上的身份/状态必须一致（两路共用同一
+    /// canonical 投影器）；重复取页不重复、不换身份。
+    #[test]
+    fn turn_identity_and_status_agree_between_tail_and_history_page() {
+        let mut state = state_of_turns(&[
+            turn("t1", vec![user("u1", "a"), agent("a1", "b")]),
+            turn("t2", vec![user("u2", "c"), agent("a2", "d")]),
+        ]);
+        override_turn_status(
+            &mut state,
+            &[("t1", Some("completed")), ("t2", Some("inProgress"))],
+        );
+        let mirror = mirror_of(state);
+        let tail = projection(&mirror);
+        let tail_status = |id: &str| {
+            tail.messages
+                .iter()
+                .find(|m| m.id == id)
+                .unwrap_or_else(|| panic!("尾窗缺少 {id}"))
+                .clone()
+        };
+        // 页严格在 u2 之前 = t1 的两条（ready，非空）。
+        let first = page(&mirror, Some("u2"), &tail.history_token);
+        assert_eq!(first.status, MessagesPageStatus::Ready);
+        assert_eq!(message_ids(&first.messages), ["u1", "a1"]);
+        for message in &first.messages {
+            let live = tail_status(&message.id);
+            assert_eq!(message.turn_id, live.turn_id, "历史/实时回合身份一致");
+            assert_eq!(message.turn_status, live.turn_status, "历史/实时状态一致");
+            assert_eq!(message.turn_status.as_deref(), Some("completed"));
+        }
+        // 重复取同一页：id/顺序/回合事实完全一致（不重复归组、不漂移）。
+        let again = page(&mirror, Some("u2"), &tail.history_token);
+        assert_eq!(message_ids(&again.messages), message_ids(&first.messages));
+        assert_eq!(again.messages, first.messages);
+    }
+
+    /// T15：回合从 inProgress 转终态只改变状态事实，**不得**使已翻出的历史页 token
+    /// 失效（状态不进入内容指纹）；新页仍可用旧 token 读取且状态已更新。
+    #[test]
+    fn turn_status_transition_does_not_invalidate_history_pages() {
+        let mut mirror = mirror_of(state_of_turns_last_active(&[turn(
+            "t1",
+            vec![user("u1", "a"), agent("a1", "b")],
+        )]));
+        let before = projection(&mirror);
+        assert_eq!(
+            before.messages[0].turn_status.as_deref(),
+            Some("inProgress")
+        );
+        let token = before.history_token.clone();
+        let first = page(&mirror, Some("a1"), &token);
+        assert_eq!(first.status, MessagesPageStatus::Ready);
+        assert_eq!(first.messages[0].turn_status.as_deref(), Some("inProgress"));
+
+        // 活动 Turn 结算：只改 status。
+        patch(
+            &mut mirror,
+            1,
+            2,
+            serde_json::json!([{
+                "op": "replace",
+                "path": ["turnHistory", "history", "entitiesByKey", "turn:t1", "status"],
+                "value": "completed"
+            }]),
+        );
+        let after = projection(&mirror);
+        assert_eq!(
+            after.history_token, token,
+            "状态迁移不得改写历史代际（旧页仍有效）"
+        );
+        let second = page(&mirror, Some("a1"), &token);
+        assert_eq!(
+            second.status,
+            MessagesPageStatus::Ready,
+            "旧 token 仍可读同一页"
+        );
+        assert_eq!(message_ids(&second.messages), ["u1"]);
+        assert_eq!(
+            second.messages[0].turn_status.as_deref(),
+            Some("completed"),
+            "同一身份的消息读到新终态，不重复出新消息"
+        );
     }
 
     /// 页边界：不含游标自身、canonical 顺序、连续翻页不重复不跳过；空历史与真正
@@ -6874,4 +7129,188 @@ async fn late_slot_capacity_refuses_mutation_before_write() {
     assert_eq!(f3["method"], "thread-owner-discovery");
     let _ = tokio::time::timeout(Duration::from_secs(2), t3).await;
     conn.shutdown().await;
+}
+
+// ============================================================
+// UI-A：canonical 执行项 / 插话 / pending 归属（生产 ThreadMirror 同源）
+// ============================================================
+
+mod ui_a_projection {
+    use multi_agents_manager_lib::services::codex_desktop_ipc::{
+        mirror::ThreadMirror,
+        types::{CapabilitySet, OwnerLease, ThreadKey},
+    };
+    use serde_json::{json, Value};
+
+    fn key() -> ThreadKey {
+        ThreadKey {
+            host_id: "local".into(),
+            thread_id: "ui-a".into(),
+        }
+    }
+
+    fn lease() -> OwnerLease {
+        OwnerLease {
+            key: key(),
+            client_id: "owner".into(),
+            epoch: 1,
+            generation: 1,
+        }
+    }
+
+    fn caps() -> CapabilitySet {
+        CapabilitySet {
+            send: true,
+            state: true,
+            command: true,
+            permissions: true,
+            blocking_input: true,
+            interrupt: true,
+        }
+    }
+
+    fn state(turn: Value, requests: Vec<Value>) -> Value {
+        json!({
+            "turns": [], "requests": requests,
+            "threadRuntimeStatus": {"type": "idle"},
+            "turnHistory": {"kind": "canonical", "history": {
+                "isComplete": true,
+                "entitiesByKey": {"turn:t1": turn},
+                "islands": [{"entries": [{"key": "turn:t1", "value": "turn:t1"}]}]
+            }}
+        })
+    }
+
+    fn mirror_of(change: Value) -> ThreadMirror {
+        let mut mirror = ThreadMirror::new(key());
+        mirror.apply(&lease(), &change).expect("snapshot");
+        mirror
+    }
+
+    fn turn(items: Vec<Value>, status: &str) -> Value {
+        json!({"turnId": "t1", "status": status, "items": items})
+    }
+
+    fn command(output: Value, status: &str) -> Value {
+        json!({
+            "type": "commandExecution", "id": "exec1",
+            "command": "pnpm test", "cwd": "/workspace", "processId": "1234",
+            "source": "unifiedExecStartup", "status": status,
+            "aggregatedOutput": output, "exitCode": if status == "completed" { 0 } else { 1 },
+            "durationMs": 123
+        })
+    }
+
+    #[test]
+    fn command_steering_pending_share_identity_across_tail_page_and_reconnect() {
+        let change = json!({"type": "snapshot", "revision": 7, "conversationState": state(
+            turn(vec![
+                json!({"type":"userMessage","id":"u1","content":[{"type":"text","text":"开始"}]}),
+                command(json!(" assertion failed "), "failed"),
+                json!({"type":"steeringUserMessage","id":"steer1","status":"accepted",
+                       "input":[{"type":"text","text":"补充约束","text_elements":[]}]}),
+                json!({"type":"agentMessage","id":"a1","text":"最终交付"}),
+            ], "failed"),
+            vec![json!({"id":7,"method":"item/commandExecution/requestApproval","params":{
+                "turnId":"t1","itemId":"exec1","command":"pnpm test","cwd":"/workspace"
+            }})]
+        )});
+        let mut mirror = mirror_of(change.clone());
+        let tail = mirror.project(caps());
+        assert_eq!(
+            tail.messages.len(),
+            4,
+            "执行项与插话都不得再落 unsupported 占位"
+        );
+        assert_eq!(tail.messages[1].kind, "commandExecution");
+        assert_eq!(tail.messages[2].kind, "steeringUserMessage");
+        assert_eq!(tail.messages[2].role, "user");
+        assert_eq!(tail.messages[2].text, "补充约束");
+        let execution = tail.messages[1]
+            .command_execution
+            .as_ref()
+            .expect("结构化执行项");
+        assert_eq!(execution.command.as_deref(), Some("pnpm test"));
+        assert_eq!(execution.cwd.as_deref(), Some("/workspace"));
+        assert_eq!(execution.output.as_deref(), Some(" assertion failed "));
+        assert_eq!(execution.status.as_deref(), Some("failed"));
+        assert_eq!(execution.exit_code, Some(1));
+        assert!(!execution.redacted);
+        assert!(!execution.truncated);
+        let wire = serde_json::to_string(&tail).unwrap();
+        assert!(!wire.contains("processId"));
+        assert!(!wire.contains("unifiedExecStartup"));
+        assert!(
+            !wire.contains("durationMs"),
+            "item/turn 时长语义未验，不下发"
+        );
+        assert_eq!(tail.pending[0].turn_id.as_deref(), Some("t1"));
+        assert_eq!(tail.pending[0].item_id.as_deref(), Some("exec1"));
+        assert_eq!(tail.pending[0].turn_status.as_deref(), Some("failed"));
+
+        let page = mirror.messages_page(Some("a1"), &tail.history_token, 50);
+        assert_eq!(page.messages.len(), 3);
+        for projected in page.messages.iter().chain(tail.messages.iter()) {
+            let original = tail.messages.iter().find(|m| m.id == projected.id).unwrap();
+            assert_eq!(projected.turn_id, original.turn_id);
+            assert_eq!(projected.turn_status, original.turn_status);
+            assert_eq!(projected.command_execution, original.command_execution);
+        }
+        mirror.apply(&lease(), &change).expect("同帧重放");
+        let reconnected = mirror.project(caps());
+        assert_eq!(reconnected.messages, tail.messages);
+        assert_eq!(reconnected.pending, tail.pending);
+    }
+
+    #[test]
+    fn command_projection_redacts_secrets_and_bounds_output_without_success_guess() {
+        let long = "x".repeat(80 * 1024);
+        let output = format!("Authorization: Bearer super-secret\nTOKEN=another-secret\n{long}");
+        let mirror = mirror_of(
+            json!({"type":"snapshot","revision":1,"conversationState":state(
+                turn(vec![command(json!(output), "failed")], "failed"), vec![]
+            )}),
+        );
+        let projected = mirror.project(caps());
+        let execution = projected.messages[0].command_execution.as_ref().unwrap();
+        let serialized = serde_json::to_string(execution).unwrap();
+        assert!(!serialized.contains("super-secret"));
+        assert!(!serialized.contains("another-secret"));
+        assert!(execution.redacted);
+        assert!(execution.truncated);
+        assert!(execution.output.as_deref().unwrap().len() <= 32 * 1024 + 256);
+        assert_eq!(execution.status.as_deref(), Some("failed"));
+        assert_eq!(projected.messages[0].turn_status.as_deref(), Some("failed"));
+    }
+
+    #[test]
+    fn observed_windows_command_execution_golden_projects_safe_structure() {
+        // OBSERVED（仓内脱敏实机夹具）：Windows 26.1013.4894.0，不是本次真机重抓。
+        let change: Value = serde_json::from_str(include_str!(
+            "fixtures/codex-desktop-ipc/observed/windows-4894-snapshot.sanitized.json"
+        ))
+        .unwrap();
+        let mirror = mirror_of(change);
+        let projected = mirror.project(caps());
+        let commands: Vec<_> = projected
+            .messages
+            .iter()
+            .filter(|message| message.kind == "commandExecution")
+            .collect();
+        assert_eq!(commands.len(), 4, "OBSERVED 金样的四个执行项全部保留");
+        assert!(commands.iter().all(|message| {
+            message.command_execution.as_ref().is_some_and(|execution| {
+                execution.command.as_deref() == Some("<synthetic command>")
+                    && execution.cwd.as_deref() == Some("C:\\Temp\\probe-project")
+            })
+        }));
+        assert!(commands.iter().any(|message| {
+            message.command_execution.as_ref().is_some_and(|execution| {
+                execution.status.as_deref() == Some("failed") && execution.exit_code == Some(1)
+            })
+        }));
+        let wire = serde_json::to_string(&projected).unwrap();
+        assert!(!wire.contains("processId"));
+        assert!(!wire.contains("unifiedExecStartup"));
+    }
 }

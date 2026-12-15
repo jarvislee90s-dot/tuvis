@@ -90,7 +90,7 @@ beforeEach(() => {
     switch (pathname) {
       case "/m/api/v1/session-send-info":
         return preflightResponses.shift() ?? json(currentInfo);
-      case "/m/api/v1/session-send": {
+      case "/m/api/v1/session-send/guarded": {
         if (refuseOwnership) {
           // 挂载时可发送，发送时归属证据失效；下一次 GET 才能拿到新的禁用结论。
           currentInfo = ownershipDenied;
@@ -107,14 +107,14 @@ beforeEach(() => {
           },
         });
       }
-      case "/m/api/v1/session-messages":
-        return json({ messages: [], truncated: false });
-      case "/m/api/v1/session-files":
-        return json({ files: [], truncated: false });
+      case "/m/api/v1/session-messages/guarded":
+        return json({ hostId: "fixture-host", messages: [], truncated: false });
+      case "/m/api/v1/session-files/guarded":
+        return json({ hostId: "fixture-host", files: [], truncated: false });
       case "/m/api/v1/session-subagents":
         return json({ subagents: [] });
-      case "/m/api/v1/session-queue":
-        return json({ items: [] });
+      case "/m/api/v1/session-queue/guarded":
+        return json({ hostId: "fixture-host", items: [] });
       case "/m/api/v1/session-approve-options":
         return json({
           available: false,
@@ -131,7 +131,13 @@ beforeEach(() => {
         return json({ via: "lan", limited: false, est_mbps_down: 0, est_mbps_up: 0 });
       case "/m/api/v1/host":
         return json({
-          host: { name: "preflight-host", platform: "darwin", version: "0", bootId: "preflight" },
+          host: {
+            hostId: "fixture-host",
+            name: "preflight-host",
+            platform: "darwin",
+            version: "0",
+            bootId: "preflight",
+          },
           enabledTools: ["dsh"],
           installedTools: ["dsh"],
         });
@@ -161,9 +167,11 @@ async function rejectDraft() {
   await act(async () => {});
   expect(screen.queryByText("已进入 DSH 会话")).not.toBeInTheDocument();
   expect(screen.getByTestId("composer-input")).toHaveValue(draft);
-  const sends = callsTo("/m/api/v1/session-send");
+  const sends = callsTo("/m/api/v1/session-send/guarded");
   expect(sends).toHaveLength(1);
   expect(JSON.parse(String((sends[0][1] as RequestInit).body))).toEqual({
+    expectedHostId: "fixture-host",
+    agentType: "dsh",
     sessionId: "dsh-preflight-session",
     instanceId: "dsh-preflight-instance",
     text: draft,
@@ -189,21 +197,25 @@ describe("DSH 手机发送预检：同页宿主状态与归属变化", () => {
     },
   ])("$name", async ({ info, expected }) => {
     currentInfo = info;
-    render(<MessageComposer session={session} refreshSendInfoSignal={0} />);
+    render(
+      <MessageComposer expectedHostId="fixture-host" session={session} refreshSendInfoSignal={0} />
+    );
     const reason = await screen.findByTestId("send-disabled-reason");
     expect(reason).toHaveTextContent(expected);
     // 机器码原样保留在码位（诊断面），可读文案在前。
-    expect(reason).toHaveTextContent(info.reasonCode ?? "");
+    expect(reason).toHaveAttribute("data-reason-code", info.reasonCode);
   });
 
   it("发送遇握手恢复错误时，待核实回执显示按码映射的说明", async () => {
-    render(<MessageComposer session={session} refreshSendInfoSignal={0} />);
+    render(
+      <MessageComposer expectedHostId="fixture-host" session={session} refreshSendInfoSignal={0} />
+    );
     const input = await screen.findByTestId("composer-input");
     fireEvent.change(input, { target: { value: draft } });
     preflightResponses = [];
     fetchMock.mockImplementation(async (inputArg: RequestInfo | URL) => {
       const { pathname } = new URL(String(inputArg), "http://localhost");
-      if (pathname === "/m/api/v1/session-send") {
+      if (pathname === "/m/api/v1/session-send/guarded") {
         return json({ error: "not_injectable", reasonCode: "DSH_SEND_RECONNECTING" }, 503);
       }
       return json(currentInfo);
@@ -220,6 +232,7 @@ describe("DSH 手机发送预检：同页宿主状态与归属变化", () => {
     currentInfo = hostStopped;
     const view = render(
       <MessageComposer
+        expectedHostId="fixture-host"
         key="same-composer"
         session={session}
         refreshSendInfoSignal={0}
@@ -227,7 +240,10 @@ describe("DSH 手机发送预检：同页宿主状态与归属变化", () => {
       />
     );
     expect(await screen.findByTestId("composer-input")).toBeDisabled();
-    expect(screen.getByTestId("send-disabled-reason")).toHaveTextContent("DSH_HOST_NOT_RUNNING");
+    expect(screen.getByTestId("send-disabled-reason")).toHaveAttribute(
+      "data-reason-code",
+      "DSH_HOST_NOT_RUNNING"
+    );
     expect(preflightCalls()).toHaveLength(1);
     expectInstanceScopedPreflight();
 
@@ -238,6 +254,7 @@ describe("DSH 手机发送预检：同页宿主状态与归属变化", () => {
     // key 和原生 sessionId 保持不变；同一次 rerender 更新实例与 signal，复用组件。
     view.rerender(
       <MessageComposer
+        expectedHostId="fixture-host"
         key="same-composer"
         session={{ ...session, dshInstanceId: "dsh-preflight-instance-B" }}
         refreshSendInfoSignal={1}
@@ -264,15 +281,17 @@ describe("DSH 手机发送预检：同页宿主状态与归属变化", () => {
     expect(input).toHaveValue(draft);
     expect(screen.queryByTestId("send-disabled-reason")).toBeNull();
     expect(screen.getByTestId("composer-send")).toBeEnabled();
-    expect(callsTo("/m/api/v1/session-send")).toHaveLength(0);
+    expect(callsTo("/m/api/v1/session-send/guarded")).toHaveLength(0);
     fireEvent.click(screen.getByTestId("composer-send"));
     expect(await screen.findByTestId("send-receipt-dsh")).toHaveAttribute(
       "data-state",
       "succeeded"
     );
-    const sends = callsTo("/m/api/v1/session-send");
+    const sends = callsTo("/m/api/v1/session-send/guarded");
     expect(sends).toHaveLength(1);
     expect(JSON.parse(String((sends[0][1] as RequestInit).body))).toEqual({
+      expectedHostId: "fixture-host",
+      agentType: "dsh",
       sessionId: "dsh-preflight-session",
       instanceId: "dsh-preflight-instance-B",
       text: draft,
@@ -283,6 +302,7 @@ describe("DSH 手机发送预检：同页宿主状态与归属变化", () => {
   it("携带非零刷新信号重挂 composer 时，冗余请求失败不得丢弃成功首拉或隐藏输入区", async () => {
     const view = render(
       <MessageComposer
+        expectedHostId="fixture-host"
         key="before-layout-change"
         session={session}
         refreshSendInfoSignal={0}
@@ -292,6 +312,7 @@ describe("DSH 手机发送预检：同页宿主状态与归属变化", () => {
     expect(await screen.findByTestId("composer-input")).toBeEnabled();
     view.rerender(
       <MessageComposer
+        expectedHostId="fixture-host"
         key="before-layout-change"
         session={session}
         refreshSendInfoSignal={1}
@@ -309,6 +330,7 @@ describe("DSH 手机发送预检：同页宿主状态与归属变化", () => {
     // 用 key 真正重挂组件，模拟详情布局切换；父级已非零的刷新信号原样保留。
     view.rerender(
       <MessageComposer
+        expectedHostId="fixture-host"
         key="after-layout-change"
         session={session}
         refreshSendInfoSignal={1}
@@ -330,13 +352,13 @@ describe("DSH 手机发送预检：同页宿主状态与归属变化", () => {
     expect(screen.getByTestId("composer-send")).toBeEnabled();
     expect(screen.queryByTestId("send-disabled-reason")).toBeNull();
     expectInstanceScopedPreflight();
-    expect(callsTo("/m/api/v1/session-send")).toHaveLength(0);
+    expect(callsTo("/m/api/v1/session-send/guarded")).toHaveLength(0);
   });
 
   it("首拉预检失败后，手动刷新成功恢复输入区并允许发送", async () => {
     preflightResponses = [Promise.resolve(json({ error: "unavailable" }, 500))];
     await act(async () => {
-      render(<SessionDetail session={session} onBack={() => {}} />);
+      render(<SessionDetail expectedHostId="fixture-host" session={session} onBack={() => {}} />);
     });
     expect(preflightCalls()).toHaveLength(1);
     expect(screen.queryByTestId("message-composer")).toBeNull();
@@ -351,7 +373,7 @@ describe("DSH 手机发送预检：同页宿主状态与归属变化", () => {
     expect(screen.getByTestId("composer-send")).toBeEnabled();
     expect(screen.queryByTestId("send-disabled-reason")).toBeNull();
     expectInstanceScopedPreflight();
-    expect(callsTo("/m/api/v1/session-send")).toHaveLength(0);
+    expect(callsTo("/m/api/v1/session-send/guarded")).toHaveLength(0);
   });
 
   it.each([
@@ -361,7 +383,7 @@ describe("DSH 手机发送预检：同页宿主状态与归属变化", () => {
     const firstResponse = deferredResponse();
     const refreshResponse = deferredResponse();
     preflightResponses = [firstResponse.promise, refreshResponse.promise];
-    render(<SessionDetail session={session} onBack={() => {}} />);
+    render(<SessionDetail expectedHostId="fixture-host" session={session} onBack={() => {}} />);
     expect(preflightCalls()).toHaveLength(1);
     expect(screen.queryByTestId("message-composer")).toBeNull();
 
@@ -384,12 +406,15 @@ describe("DSH 手机发送预检：同页宿主状态与归属变化", () => {
       fireEvent.change(input, { target: { value: draft } });
       expect(screen.getByTestId("composer-send")).toBeEnabled();
     } else {
-      expect(screen.getByTestId("send-disabled-reason")).toHaveTextContent("DSH_HOST_NOT_RUNNING");
+      expect(screen.getByTestId("send-disabled-reason")).toHaveAttribute(
+        "data-reason-code",
+        "DSH_HOST_NOT_RUNNING"
+      );
       expect(screen.getByTestId("composer-send")).toBeDisabled();
     }
     expect(preflightCalls()).toHaveLength(2);
     expectInstanceScopedPreflight();
-    expect(callsTo("/m/api/v1/session-send")).toHaveLength(0);
+    expect(callsTo("/m/api/v1/session-send/guarded")).toHaveLength(0);
   });
 
   it.each([
@@ -397,13 +422,17 @@ describe("DSH 手机发送预检：同页宿主状态与归属变化", () => {
     { name: "宿主停止后禁用输入", initial: available, next: hostStopped },
   ])("composer 收到外部刷新信号时$name", async ({ initial, next }) => {
     currentInfo = initial;
-    const view = render(<MessageComposer session={session} refreshSendInfoSignal={0} />);
+    const view = render(
+      <MessageComposer expectedHostId="fixture-host" session={session} refreshSendInfoSignal={0} />
+    );
     const input = await screen.findByTestId("composer-input");
     expect(input).toHaveProperty("disabled", !initial.injectable);
     expect(preflightCalls()).toHaveLength(1);
 
     currentInfo = next;
-    view.rerender(<MessageComposer session={session} refreshSendInfoSignal={1} />);
+    view.rerender(
+      <MessageComposer expectedHostId="fixture-host" session={session} refreshSendInfoSignal={1} />
+    );
 
     await waitFor(() => expect(input).toHaveProperty("disabled", !next.injectable));
     expect(preflightCalls()).toHaveLength(2);
@@ -413,10 +442,13 @@ describe("DSH 手机发送预检：同页宿主状态与归属变化", () => {
 
   it("同一详情页宿主由不可发送恢复后，页头刷新重查预检并启用发送", async () => {
     currentInfo = hostStopped;
-    render(<SessionDetail session={session} onBack={() => {}} />);
+    render(<SessionDetail expectedHostId="fixture-host" session={session} onBack={() => {}} />);
     const input = await screen.findByTestId("composer-input");
     expect(input).toBeDisabled();
-    expect(screen.getByTestId("send-disabled-reason")).toHaveTextContent("DSH_HOST_NOT_RUNNING");
+    expect(screen.getByTestId("send-disabled-reason")).toHaveAttribute(
+      "data-reason-code",
+      "DSH_HOST_NOT_RUNNING"
+    );
     expect(preflightCalls()).toHaveLength(1);
 
     currentInfo = available;
@@ -429,11 +461,11 @@ describe("DSH 手机发送预检：同页宿主状态与归属变化", () => {
     fireEvent.change(input, { target: { value: draft } });
     expect(screen.getByTestId("composer-send")).toBeEnabled();
     expectInstanceScopedPreflight();
-    expect(callsTo("/m/api/v1/session-send")).toHaveLength(0);
+    expect(callsTo("/m/api/v1/session-send/guarded")).toHaveLength(0);
   });
 
   it("同一详情页宿主由可发送变为停止后，页头刷新重查预检并保留禁用草稿", async () => {
-    render(<SessionDetail session={session} onBack={() => {}} />);
+    render(<SessionDetail expectedHostId="fixture-host" session={session} onBack={() => {}} />);
     const input = await screen.findByTestId("composer-input");
     fireEvent.change(input, { target: { value: draft } });
     expect(screen.getByTestId("composer-send")).toBeEnabled();
@@ -447,29 +479,33 @@ describe("DSH 手机发送预检：同页宿主状态与归属变化", () => {
     expect(screen.getByTestId("composer-input")).toBe(input);
     expect(input).toHaveValue(draft);
     expect(screen.getByTestId("composer-send")).toBeDisabled();
-    expect(screen.getByTestId("send-disabled-reason")).toHaveTextContent("DSH_HOST_NOT_RUNNING");
+    expect(screen.getByTestId("send-disabled-reason")).toHaveAttribute(
+      "data-reason-code",
+      "DSH_HOST_NOT_RUNNING"
+    );
     expectInstanceScopedPreflight();
     fireEvent.click(screen.getByTestId("composer-send"));
-    expect(callsTo("/m/api/v1/session-send")).toHaveLength(0);
+    expect(callsTo("/m/api/v1/session-send/guarded")).toHaveLength(0);
   });
 
   it("发送遭归属拒绝后主动重查预检，禁用发送并保留草稿", async () => {
-    render(<MessageComposer session={session} />);
+    render(<MessageComposer expectedHostId="fixture-host" session={session} />);
     await rejectDraft();
 
     await waitFor(() => expect(preflightCalls()).toHaveLength(2));
     await waitFor(() => expect(screen.getByTestId("composer-input")).toBeDisabled());
     expect(screen.getByTestId("composer-input")).toHaveValue(draft);
     expect(screen.getByTestId("composer-send")).toBeDisabled();
-    expect(screen.getByTestId("send-disabled-reason")).toHaveTextContent(
+    expect(screen.getByTestId("send-disabled-reason")).toHaveAttribute(
+      "data-reason-code",
       "DSH_SESSION_OWNERSHIP_UNPROVEN"
     );
     expectInstanceScopedPreflight();
-    expect(callsTo("/m/api/v1/session-send")).toHaveLength(1);
+    expect(callsTo("/m/api/v1/session-send/guarded")).toHaveLength(1);
   });
 
   it("发送遭归属拒绝后，页头刷新仍重新查询同一实例的预检且不重发消息", async () => {
-    render(<SessionDetail session={session} onBack={() => {}} />);
+    render(<SessionDetail expectedHostId="fixture-host" session={session} onBack={() => {}} />);
     await rejectDraft();
     const before = preflightCalls().length;
 
@@ -479,10 +515,11 @@ describe("DSH 手机发送预检：同页宿主状态与归属变化", () => {
     await waitFor(() => expect(screen.getByTestId("composer-input")).toBeDisabled());
     expect(screen.getByTestId("composer-input")).toHaveValue(draft);
     expect(screen.getByTestId("composer-send")).toBeDisabled();
-    expect(screen.getByTestId("send-disabled-reason")).toHaveTextContent(
+    expect(screen.getByTestId("send-disabled-reason")).toHaveAttribute(
+      "data-reason-code",
       "DSH_SESSION_OWNERSHIP_UNPROVEN"
     );
     expectInstanceScopedPreflight();
-    expect(callsTo("/m/api/v1/session-send")).toHaveLength(1);
+    expect(callsTo("/m/api/v1/session-send/guarded")).toHaveLength(1);
   });
 });

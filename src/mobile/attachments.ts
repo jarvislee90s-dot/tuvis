@@ -6,9 +6,18 @@
  */
 
 /** 在途附件条目（上传中/就绪/失败；取消=移除 chip 并中断 XHR，无独立状态）。 */
+/** 单个附件的原始内容上限；HTTP 包装不计入文件字节。 */
+export const MAX_ATTACHMENT_BYTES = 20 * 1024 * 1024;
+
 export type PendingAttachment = {
   id: string;
+  /** ZCode 附件的配对、会话与项目目录归属。 */
+  zcodeOwner?: { pairingEpoch: number; sessionId: string; projectPath: string };
+  /** 本次 ZCode 上传的不可复用标识，用于拒绝旧回调。 */
+  zcodeUploadAttempt?: string;
   name: string;
+  /** 浏览器 MIME；TIFF 在空/错误浏览器 MIME 时由扩展名补全。 */
+  mime?: string;
   isImage: boolean;
   status: "uploading" | "ready" | "failed";
   /** 上传成功后的服务端落盘绝对路径（ready 才有；Tuvis 自管隔离暂存不下发本机路径）。 */
@@ -25,8 +34,15 @@ export type PendingAttachment = {
   excludeWarning?: string;
 };
 
-/** 图片判定：与 MessageComposer/服务端 read_zcode_attachment_refs 同一口径。 */
-export const isImageFile = (file: File): boolean => file.type.startsWith("image/");
+/** 附件 MIME 身份：扩展名明确为 TIFF 时不依赖浏览器可能为空或误报的 MIME。 */
+export function attachmentMime(file: File): string {
+  const extension = /\.([^.]+)$/.exec(file.name)?.[1].toLowerCase();
+  if (extension === "tif" || extension === "tiff") return "image/tiff";
+  return file.type;
+}
+
+/** 图片判定只决定附件引用/图标，不授予解码或内嵌预览能力。 */
+export const isImageFile = (file: File): boolean => attachmentMime(file).startsWith("image/");
 
 /** 新附件条目 id（时间基 + 随机尾巴，进程内唯一即可）。 */
 export const newAttachmentId = (): string =>
@@ -34,10 +50,10 @@ export const newAttachmentId = (): string =>
 
 /**
  * 正文引用约定（唯一实现）：就绪附件按类型拼 `<image path>` / `<file path>`，
- * 换行连接；空列表 → 空串。发送侧负责把 markup 拼进正文（`text\nmarkup`）。
+ * 默认换行连接；macOS Claude CLI 使用单行空格分隔。空列表返回空串。
  */
-export const attachmentMarkup = (attachments: PendingAttachment[]): string =>
+export const attachmentMarkup = (attachments: PendingAttachment[], separator = "\n"): string =>
   attachments
     .filter((a) => a.status === "ready" && a.path)
     .map((a) => (a.isImage ? `<image path="${a.path}">` : `<file path="${a.path}">`))
-    .join("\n");
+    .join(separator);

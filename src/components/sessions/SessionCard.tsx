@@ -143,7 +143,7 @@ export function SessionCard({
   const handleResumeOpen = async (e: React.MouseEvent) => {
     e.stopPropagation(); // 不触发卡片跳转
     try {
-      await sessionOpen(session.id);
+      await sessionOpen(session.id, session.agentType);
       toast.info(t("resume.opening"));
     } catch (err) {
       toast.error(t("resume.failed", { error: err }));

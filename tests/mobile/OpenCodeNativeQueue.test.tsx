@@ -227,7 +227,7 @@ it("本地控制请求丢回执后只允许核对，重挂不重试写入", asyn
   expect(screen.getByTestId("outbox-retract-local")).toBeDisabled();
 });
 
-it("本地控制被拒后，成功刷新不能抹掉拒绝提示", async () => {
+it("本地控制回执身份不匹配时保留控制锚并锁定", async () => {
   mockPausedOutbox();
   const original = globalThis.fetch;
   vi.stubGlobal(
@@ -241,8 +241,9 @@ it("本地控制被拒后，成功刷新不能抹掉拒绝提示", async () => {
   render(<OpenCodeNativeQueue sessionId="s" bindingToken="binding" />);
   const retract = await screen.findByTestId("outbox-retract-local");
   fireEvent.click(retract);
-  await waitFor(() => expect(screen.queryByTestId("outbox-unknown")).toBeNull());
-  await waitFor(() => expect(screen.getByRole("status")).toBeTruthy());
+  await screen.findByTestId("outbox-unknown");
+  expect(sessionStorage.getItem("tuvis.opencodeNative.outboxControl.s")).not.toBeNull();
+  expect(screen.getByTestId("outbox-retract-local")).toBeDisabled();
 });
 
 it("已有原生归属但 B1 拒写：明确原因、清除本次锚、不重发也不锁死", async () => {
@@ -576,7 +577,12 @@ it("本地控制明确未受理时提示操作失败而非队列读取失败", a
     "fetch",
     vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
       if (init?.method === "POST")
-        return new Response(JSON.stringify({ actionId: "rejected", state: "not_accepted" }));
+        return new Response(
+          JSON.stringify({
+            actionId: JSON.parse(String(init.body)).actionId,
+            state: "not_accepted",
+          })
+        );
       return original(input, init);
     })
   );
@@ -627,18 +633,48 @@ it("阻断待发和原生未决条目同场可处理，已受理项不占行", a
   expect(screen.getByTestId("outbox-verify-unknown")).not.toBeDisabled();
 });
 
-it("普通本地排队不显示队列容器或撤回入口", async () => {
-  await renderQueueSnapshot([
-    {
-      actionId: "local",
-      owner: "tuvis",
-      state: "queued",
-      textSummary: "本地待发",
-      attachmentCount: 0,
-    },
-  ]);
-  expect(screen.queryByTestId("native-outbox")).toBeNull();
-  expect(screen.queryByTestId("outbox-retract-local")).toBeNull();
+it("普通本地排队不显示插队，暂停后仍可撤回", async () => {
+  let paused = false;
+  const items = ["local", "second"].map((actionId) => ({
+    actionId,
+    owner: "tuvis",
+    state: "queued",
+    textSummary: `待发 ${actionId}`,
+    attachmentCount: 0,
+  }));
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) => {
+      if (init?.method === "POST") {
+        const body = JSON.parse(String(init.body));
+        bodies.push(body);
+        if (body.operation.kind === "set_outbox_paused") paused = body.operation.paused;
+        return Response.json({ actionId: body.actionId, state: "settled" });
+      }
+      return Response.json({ sessionId: "s", revision: 4, paused, items });
+    })
+  );
+  render(<OpenCodeNativeQueue sessionId="s" bindingToken="binding" />);
+  expect(await screen.findByTestId("native-outbox")).toBeVisible();
+  for (const id of ["local", "second"]) {
+    expect(screen.getByTestId(`outbox-local-${id}`)).toBeVisible();
+    expect(screen.getByTestId(`outbox-retract-${id}`)).toBeEnabled();
+    expect(screen.queryByTestId(`outbox-prioritize-${id}`)).toBeNull();
+  }
+  fireEvent.click(screen.getByTestId("outbox-pause"));
+  await waitFor(() => expect(bodies).toHaveLength(1));
+  expect(bodies[0].operation).toEqual({
+    kind: "set_outbox_paused",
+    paused: true,
+    expectedRevision: 4,
+  });
+  for (const id of ["local", "second"]) {
+    expect(screen.queryByTestId(`outbox-prioritize-${id}`)).toBeNull();
+    expect(screen.getByTestId(`outbox-retract-${id}`)).toBeEnabled();
+  }
+  fireEvent.click(screen.getByTestId("outbox-retract-local"));
+  await waitFor(() => expect(bodies).toHaveLength(2));
+  expect(bodies[1].operation).toEqual({ kind: "retract_outbox", targetActionId: "local" });
 });
 
 it("原生已确认项不显示队列容器或核对入口", async () => {
@@ -753,4 +789,117 @@ it("断线且本地队列已暂停时仍可撤回待发项", async () => {
     bindingToken: "binding",
     operation: { kind: "retract_outbox", targetActionId: "local" },
   });
+});
+
+// ============================================================
+// 2026-12-08 队列行对齐 Codex：位次 + 首行预览 + 字数 + 重新编辑
+// ============================================================
+it("本地待发行单行紧凑布局：位次、首行预览、字数与动作按钮", async () => {
+  await renderQueueSnapshot([
+    {
+      actionId: "first",
+      owner: "tuvis",
+      state: "queued",
+      textSummary: "第一行很长很长的正文\n第二行不该显示",
+      attachmentCount: 0,
+    },
+    {
+      actionId: "second",
+      owner: "tuvis",
+      state: "queued",
+      textSummary: "第二条",
+      attachmentCount: 0,
+    },
+  ]);
+  expect(screen.getByTestId("outbox-position-first").textContent).toBe(
+    i18n.t("mobile.openCodeNative.outbox.position", { n: 1 })
+  );
+  expect(screen.getByTestId("outbox-position-second").textContent).toBe(
+    i18n.t("mobile.openCodeNative.outbox.position", { n: 2 })
+  );
+  expect(screen.getByTestId("outbox-preview-first").textContent).not.toContain("\n");
+  expect(screen.getByTestId("outbox-preview-first").textContent).toContain("第一行很长很长的正文");
+  expect(screen.getByTestId("outbox-length-first").textContent).toBe(
+    i18n.t("mobile.openCodeNative.outbox.lengthChars", {
+      n: "第一行很长很长的正文 第二行不该显示".length,
+    })
+  );
+  expect(screen.getByTestId("outbox-length-second").textContent).toBe(
+    i18n.t("mobile.openCodeNative.outbox.lengthChars", { n: "第二条".length })
+  );
+});
+
+it("重新编辑：撤回确定受理后才回填（回调提交），撤回未确认不回填", async () => {
+  let accepted: boolean;
+  let retractCalls = 0;
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      if (init?.method === "POST") {
+        const body = JSON.parse(String(init.body));
+        bodies.push(body);
+        if (body.operation.kind === "retract_outbox") {
+          retractCalls += 1;
+          return Response.json({
+            actionId: body.actionId,
+            state: accepted ? "settled" : "unconfirmed",
+          });
+        }
+        return Response.json({ actionId: body.actionId, state: "settled" });
+      }
+      return Response.json({
+        sessionId: "s",
+        revision: 4,
+        paused: false,
+        items: [
+          {
+            actionId: "editme",
+            owner: "tuvis",
+            state: "queued",
+            textSummary: "原正文",
+            attachmentCount: 0,
+          },
+        ],
+      });
+    })
+  );
+  const commit = vi.fn();
+  accepted = true;
+  const view = render(
+    <OpenCodeNativeQueue sessionId="s" bindingToken="binding" onEditDraft={() => commit} />
+  );
+  fireEvent.click(await screen.findByTestId("outbox-reedit-editme"));
+  await waitFor(() => expect(retractCalls).toBe(1));
+  await waitFor(() => expect(commit).toHaveBeenCalledTimes(1));
+  expect(bodies[0].operation).toEqual({ kind: "retract_outbox", targetActionId: "editme" });
+  view.unmount();
+
+  // 撤回回执未确认：不回填（原项保留，等核对）
+  accepted = false;
+  resetQueueControlMemoryForTests();
+  render(<OpenCodeNativeQueue sessionId="s" bindingToken="binding" onEditDraft={() => commit} />);
+  fireEvent.click(await screen.findByTestId("outbox-reedit-editme"));
+  await waitFor(() => expect(retractCalls).toBe(2));
+  expect(commit).toHaveBeenCalledTimes(1);
+  expect(screen.getByTestId("outbox-local-editme")).toBeTruthy();
+});
+
+it("重新编辑：面板取消（onEditDraft 返回 null）时零撤回", async () => {
+  await renderQueueSnapshot([
+    {
+      actionId: "keepme",
+      owner: "tuvis",
+      state: "queued",
+      textSummary: "不撤回",
+      attachmentCount: 0,
+    },
+  ]);
+  const onEditDraft = vi.fn(() => null);
+  const view = render(
+    <OpenCodeNativeQueue sessionId="s" bindingToken="binding" onEditDraft={onEditDraft} />
+  );
+  fireEvent.click(await screen.findByTestId("outbox-reedit-keepme"));
+  expect(onEditDraft).toHaveBeenCalledWith("不撤回");
+  expect(bodies).toHaveLength(0);
+  view.unmount();
 });

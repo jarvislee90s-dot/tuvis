@@ -1,0 +1,475 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>兔维斯远程 Web · 待裁决 UI 线稿对比</title>
+<style>
+  :root {
+    --pg: #f4f6fb;
+    --card: #ffffff;
+    --line: rgba(15, 23, 42, 0.09);
+    --line-strong: rgba(15, 23, 42, 0.16);
+    --tx: #182032;
+    --mut: #647087;
+    --accent: #4c6ef5;
+    --accent-soft: rgba(76, 110, 245, 0.1);
+    --user-old: rgba(24, 32, 50, 0.15);
+    --user-new: #eef1f7;
+    --user-new-b: rgba(76, 110, 245, 0.08);
+    --code-old: #d6dce6;
+    --code-new: rgba(15, 23, 42, 0.055);
+    --fold-old-border: rgba(76, 110, 245, 0.78);
+    --fold-new-hover: rgba(15, 23, 42, 0.04);
+    --fold-new-surface: #f8f9fc;
+    --r: 1;
+  }
+  [data-theme="dark"] {
+    --pg: #12151e;
+    --card: #191d29;
+    --line: rgba(226, 232, 240, 0.09);
+    --line-strong: rgba(226, 232, 240, 0.16);
+    --tx: #e6ebf5;
+    --mut: #94a0b8;
+    --accent: #748ffc;
+    --accent-soft: rgba(116, 143, 252, 0.14);
+    --user-old: rgba(226, 232, 240, 0.18);
+    --user-new: rgba(255, 255, 255, 0.075);
+    --user-new-b: rgba(116, 143, 252, 0.14);
+    --code-old: #454b60;
+    --code-new: rgba(255, 255, 255, 0.08);
+    --fold-old-border: rgba(116, 143, 252, 0.78);
+    --fold-new-hover: rgba(255, 255, 255, 0.05);
+    --fold-new-surface: rgba(255, 255, 255, 0.035);
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    background: var(--pg);
+    color: var(--tx);
+    font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", "Helvetica Neue", sans-serif;
+    line-height: 1.5;
+  }
+  .topbar {
+    position: sticky;
+    top: 0;
+    z-index: 10;
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    padding: 12px 24px;
+    background: var(--card);
+    border-bottom: 1px solid var(--line);
+  }
+  .topbar h1 { margin: 0; font-size: 15px; font-weight: 600; }
+  .controls { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; }
+  .seg {
+    display: inline-flex;
+    background: var(--pg);
+    padding: 3px;
+    border-radius: 8px;
+    border: 1px solid var(--line);
+    gap: 2px;
+  }
+  .seg button {
+    border: 0;
+    background: transparent;
+    color: var(--mut);
+    font-size: 12px;
+    padding: 4px 10px;
+    border-radius: 6px;
+    cursor: pointer;
+  }
+  .seg button.active {
+    background: var(--card);
+    color: var(--tx);
+    font-weight: 600;
+    box-shadow: 0 1px 2px rgba(0,0,0,0.06);
+  }
+  main { max-width: 1240px; margin: 24px auto 64px; padding: 0 20px; display: flex; flex-direction: column; gap: 32px; }
+  .block {
+    background: var(--card);
+    border: 1px solid var(--line);
+    border-radius: 14px;
+    padding: 20px 22px;
+  }
+  .block-head { margin-bottom: 16px; }
+  .block-head h2 { margin: 0 0 4px; font-size: 16px; }
+  .block-head p { margin: 0; font-size: 13px; color: var(--mut); }
+  .grid-2 { display: grid; grid-template-columns: repeat(auto-fit, minmax(320px, 1fr)); gap: 18px; }
+  .grid-3 { display: grid; grid-template-columns: repeat(auto-fit, minmax(320px, 1fr)); gap: 18px; }
+  .option-card {
+    border: 1px solid var(--line);
+    border-radius: 12px;
+    padding: 16px;
+    background: var(--pg);
+  }
+  .option-card.recommended { border-color: var(--accent); }
+  .badge {
+    display: inline-block;
+    font-size: 11px;
+    font-weight: 600;
+    padding: 2px 8px;
+    border-radius: 99px;
+    margin-bottom: 10px;
+    background: var(--line);
+    color: var(--mut);
+  }
+  .badge.rec { background: var(--accent-soft); color: var(--accent); }
+
+  /* ── Part 1: 布局缩略图菜单 ── */
+  .menu-mock {
+    background: var(--card);
+    border: 1px solid var(--line);
+    border-radius: 12px;
+    padding: 6px;
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+  }
+  .menu-item {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 8px 10px;
+    border-radius: 8px;
+    font-size: 13px;
+  }
+  .menu-item.selected {
+    background: var(--accent-soft);
+    color: var(--accent);
+    font-weight: 500;
+  }
+  .thumb {
+    width: 44px;
+    height: 24px;
+    border-radius: 5px;
+    border: 1px solid var(--line-strong);
+    background: var(--card);
+    padding: 2px;
+    display: flex;
+    gap: 2px;
+  }
+  .menu-item.selected .thumb { border-color: var(--accent); }
+  .pane {
+    flex: 1;
+    border-radius: 2.5px;
+    padding: 2px;
+    display: flex;
+    flex-direction: column;
+    gap: 1.5px;
+    overflow: hidden;
+  }
+  /* 方案 A：极简中性抽象剪影（结构区分甲乙丙） */
+  .scheme-a .pane { background: rgba(100, 116, 139, 0.11); }
+  .scheme-a .pane-a .bar { height: 3px; border-radius: 1px; background: var(--mut); opacity: 0.55; }
+  .scheme-a .pane-b .bbl { height: 3.5px; border-radius: 2px; background: var(--accent); opacity: 0.55; width: 65%; }
+  .scheme-a .pane-b .bbl.r { align-self: flex-end; background: var(--mut); opacity: 0.45; width: 55%; }
+  .scheme-a .pane-b .inp { margin-top: auto; height: 2.5px; border-radius: 1px; border: 1px solid var(--mut); opacity: 0.4; }
+  .scheme-a .pane-c .doc-h { height: 2.5px; width: 60%; border-radius: 1px; background: var(--tx); opacity: 0.55; }
+  .scheme-a .pane-c .doc-l { height: 1.5px; border-radius: 1px; background: var(--mut); opacity: 0.4; }
+  .scheme-a .pane-c .doc-l.s { width: 70%; }
+
+  /* 方案 B：轻色相区分 + 微结构（甲靛蓝、乙青绿、丙琥珀） */
+  .scheme-b .pane-a { background: rgba(76, 110, 245, 0.16); border: 1px solid rgba(76, 110, 245, 0.35); }
+  .scheme-b .pane-b { background: rgba(16, 185, 129, 0.15); border: 1px solid rgba(16, 185, 129, 0.35); }
+  .scheme-b .pane-c { background: rgba(245, 158, 11, 0.15); border: 1px solid rgba(245, 158, 11, 0.38); }
+  .scheme-b .pane-a .bar { height: 2.5px; border-radius: 1px; background: rgba(76, 110, 245, 0.65); }
+  .scheme-b .pane-b .bbl { height: 3px; border-radius: 2px; background: rgba(16, 185, 129, 0.7); width: 62%; }
+  .scheme-b .pane-b .bbl.r { align-self: flex-end; width: 52%; opacity: 0.65; }
+  .scheme-b .pane-c .doc-h { height: 2.5px; width: 58%; border-radius: 1px; background: rgba(217, 119, 6, 0.75); }
+  .scheme-b .pane-c .doc-l { height: 1.5px; border-radius: 1px; background: rgba(217, 119, 6, 0.45); }
+
+  /* ── Part 2: 对话区视觉与字号对比 ── */
+  .chat-box {
+    background: var(--card);
+    border: 1px solid var(--line);
+    border-radius: 12px;
+    padding: 14px;
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+  }
+  .chat-body { font-size: calc(14px * var(--r)); }
+  .chat-h3 { font-size: calc(14px * var(--r) * 1.15); font-weight: 700; margin: 0 0 6px; }
+  .chat-p { margin: 0 0 6px; }
+  .chat-ul { margin: 0; padding-left: 18px; }
+  .chat-ul li { margin-bottom: 4px; }
+  .code-old {
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    font-size: 0.875em;
+    background: var(--code-old);
+    padding: 1px 5px;
+    border-radius: 4px;
+  }
+  .code-new {
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    font-size: 0.875em;
+    background: var(--code-new);
+    border: 1px solid var(--line);
+    padding: 0.5px 5px;
+    border-radius: 5px;
+  }
+  .user-row { display: flex; justify-content: flex-end; }
+  .user-bbl-old {
+    max-width: 85%;
+    background: var(--user-old);
+    padding: 8px 12px;
+    border-radius: 14px;
+    font-size: calc(14px * var(--r));
+  }
+  .user-bbl-a {
+    max-width: 85%;
+    background: var(--user-new);
+    padding: 8px 13px;
+    border-radius: 14px;
+    font-size: calc(14px * var(--r));
+  }
+  .user-bbl-b {
+    max-width: 85%;
+    background: var(--user-new-b);
+    border: 1px solid rgba(76, 110, 245, 0.16);
+    padding: 8px 13px;
+    border-radius: 14px;
+    font-size: calc(14px * var(--r));
+  }
+
+  /* 现状重蓝框折叠 */
+  .fold-old {
+    border: 1px solid var(--line);
+    border-radius: 10px;
+    padding: 6px;
+    background: var(--pg);
+  }
+  .fold-old-btn {
+    border: 1px solid var(--fold-old-border);
+    border-radius: 8px;
+    padding: 5px 10px;
+    font-size: calc(14px * var(--r));
+    color: var(--tx);
+    background: var(--card);
+    margin-bottom: 6px;
+  }
+  .fold-old-body {
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    font-size: calc(12px * var(--r));
+    color: var(--mut);
+    padding: 2px 4px;
+  }
+  .fold-old-meta { font-size: 11px; color: var(--mut); margin-top: 4px; }
+
+  /* 方案 A：极简无框折叠（借鉴 ZCode 图 5，最干净） */
+  .fold-a-row {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    padding: 4px 6px;
+    border-radius: 6px;
+    color: var(--mut);
+    font-size: calc(13px * var(--r));
+    cursor: pointer;
+  }
+  .fold-a-row:hover { background: var(--fold-new-hover); color: var(--tx); }
+  .fold-a-body {
+    margin: 2px 0 4px 10px;
+    padding: 6px 10px;
+    border-left: 2px solid var(--line-strong);
+    color: var(--mut);
+    font-size: calc(13px * var(--r));
+    line-height: 1.55;
+  }
+  .fold-a-param {
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    font-size: calc(12.5px * var(--r));
+    background: var(--fold-new-surface);
+    border: 1px solid var(--line);
+    border-radius: 8px;
+    padding: 8px 10px;
+    margin-top: 4px;
+    color: var(--tx);
+    white-space: pre-wrap;
+  }
+
+  /* 方案 B：轻胶囊折叠（保留微弱边界，区分于正文） */
+  .fold-b {
+    border: 1px solid var(--line);
+    border-radius: 10px;
+    background: var(--fold-new-surface);
+    overflow: hidden;
+  }
+  .fold-b-head {
+    padding: 6px 10px;
+    font-size: calc(13px * var(--r));
+    color: var(--mut);
+    display: flex;
+    align-items: center;
+    gap: 6px;
+  }
+  .fold-b-body {
+    padding: 8px 10px;
+    border-top: 1px solid var(--line);
+    font-size: calc(13px * var(--r));
+    color: var(--mut);
+  }
+  .meta-note {
+    font-size: calc(12px * var(--r));
+    color: var(--mut);
+    margin-top: 2px;
+  }
+</style>
+</head>
+<body>
+  <header class="topbar">
+    <h1>兔维斯远程 Web · 待裁决 UI 对比线稿</h1>
+    <div class="controls">
+      <div class="seg" id="themeSeg">
+        <button class="active" data-theme="light">白天底色</button>
+        <button data-theme="dark">夜间底色</button>
+      </div>
+      <div class="seg" id="scaleSeg">
+        <button data-scale="0.75">字号 较小 (0.75×)</button>
+        <button class="active" data-scale="1">字号 标准 (1×)</button>
+        <button data-scale="1.25">字号 大 (1.25×)</button>
+      </div>
+    </div>
+  </header>
+
+  <main>
+    <!-- 待裁决项 1：布局缩略图 -->
+    <section class="block">
+      <div class="block-head">
+        <h2>待裁决 1：布局切换菜单的 6 个差异化缩略图（对应图 1）</h2>
+        <p>甲 = 看板（卡片列表） · 乙 = 对话（气泡 + 输入框） · 丙 = 详情（文档标题 + 正文行）。请选择你更喜欢的辨识方式：</p>
+      </div>
+      <div class="grid-2">
+        <div class="option-card recommended">
+          <span class="badge rec">方案 A（推荐）· 中性抽象剪影</span>
+          <div class="menu-mock scheme-a">
+            <div class="menu-item"><span>仅看板</span><div class="thumb"><div class="pane pane-a"><div class="bar"></div><div class="bar"></div><div class="bar"></div></div></div></div>
+            <div class="menu-item"><span>仅对话</span><div class="thumb"><div class="pane pane-b"><div class="bbl"></div><div class="bbl r"></div><div class="inp"></div></div></div></div>
+            <div class="menu-item"><span>仅详情</span><div class="thumb"><div class="pane pane-c"><div class="doc-h"></div><div class="doc-l"></div><div class="doc-l s"></div><div class="doc-l"></div></div></div></div>
+            <div class="menu-item"><span>看板 + 对话</span><div class="thumb"><div class="pane pane-a"><div class="bar"></div><div class="bar"></div><div class="bar"></div></div><div class="pane pane-b"><div class="bbl"></div><div class="bbl r"></div><div class="inp"></div></div></div></div>
+            <div class="menu-item"><span>对话 + 详情</span><div class="thumb"><div class="pane pane-b"><div class="bbl"></div><div class="bbl r"></div><div class="inp"></div></div><div class="pane pane-c"><div class="doc-h"></div><div class="doc-l"></div><div class="doc-l s"></div></div></div></div>
+            <div class="menu-item selected"><span>看板 + 对话 + 详情</span><div class="thumb"><div class="pane pane-a"><div class="bar"></div><div class="bar"></div><div class="bar"></div></div><div class="pane pane-b"><div class="bbl"></div><div class="bbl r"></div><div class="inp"></div></div><div class="pane pane-c"><div class="doc-h"></div><div class="doc-l"></div><div class="doc-l s"></div></div></div></div>
+          </div>
+          <p class="meta-note" style="margin-top:10px;">优点：克制耐看，与任意远程端皮肤配色都不冲突；仅用内部微结构区分三栏。</p>
+        </div>
+
+        <div class="option-card">
+          <span class="badge">方案 B · 轻色相 + 微结构</span>
+          <div class="menu-mock scheme-b">
+            <div class="menu-item"><span>仅看板</span><div class="thumb"><div class="pane pane-a"><div class="bar"></div><div class="bar"></div><div class="bar"></div></div></div></div>
+            <div class="menu-item"><span>仅对话</span><div class="thumb"><div class="pane pane-b"><div class="bbl"></div><div class="bbl r"></div></div></div></div>
+            <div class="menu-item"><span>仅详情</span><div class="thumb"><div class="pane pane-c"><div class="doc-h"></div><div class="doc-l"></div><div class="doc-l s"></div></div></div></div>
+            <div class="menu-item"><span>看板 + 对话</span><div class="thumb"><div class="pane pane-a"><div class="bar"></div><div class="bar"></div></div><div class="pane pane-b"><div class="bbl"></div><div class="bbl r"></div></div></div></div>
+            <div class="menu-item"><span>对话 + 详情</span><div class="thumb"><div class="pane pane-b"><div class="bbl"></div><div class="bbl r"></div></div><div class="pane pane-c"><div class="doc-h"></div><div class="doc-l"></div></div></div></div>
+            <div class="menu-item selected"><span>看板 + 对话 + 详情</span><div class="thumb"><div class="pane pane-a"><div class="bar"></div><div class="bar"></div></div><div class="pane pane-b"><div class="bbl"></div><div class="bbl r"></div></div><div class="pane pane-c"><div class="doc-h"></div><div class="doc-l"></div></div></div></div>
+          </div>
+          <p class="meta-note" style="margin-top:10px;">优点：余光一扫就能靠蓝/绿/琥珀色区分甲乙丙；缺点：彩色略花哨。</p>
+        </div>
+      </div>
+    </section>
+
+    <!-- 待裁决项 2：对话区视觉与字号层级 -->
+    <section class="block">
+      <div class="block-head">
+        <h2>待裁决 2：对话区排版、底色与思考/工具折叠块（对应图 4 & 图 5）</h2>
+        <p>统一规则：正文/用户消息 = <code>14px × R</code>，思考/工具摘要/参数 = <code>13px × R</code>，消灭写死 <code>11px</code>；去除 <code>.fold-toggle</code> 重蓝框，调浅行内 code 与用户气泡底色。</p>
+      </div>
+      <div class="grid-3">
+        <!-- 现状 -->
+        <div class="option-card">
+          <span class="badge">当前现状（问题对照）</span>
+          <div class="chat-box">
+            <div class="chat-body">
+              <div class="chat-h3">三、全量收官验证</div>
+              <p class="chat-p">在 <span class="code-old">/Users/jarvis/tuvis</span> 执行 <span class="code-old">pnpm check</span>：</p>
+              <ul class="chat-ul"><li>确认 <span class="code-old">git status -s</span> 干净</li></ul>
+            </div>
+            <div class="user-row">
+              <div class="user-bbl-old">先修掉审查出的 P0 + P1，复杂任务可以交给架构师或 reviewer 执行。</div>
+            </div>
+            <div class="fold-old">
+              <div class="fold-old-btn">⌄ 思考过程</div>
+              <div class="fold-old-body">Delegation strategy confirmed for role orchestration, prioritizing specialized sub-agents…</div>
+              <div class="fold-old-meta">参数（固定 11px，不随字号缩放）</div>
+            </div>
+            <div class="fold-old">
+              <div class="fold-old-btn" style="margin-bottom:0;">› 调用 TodoWrite</div>
+            </div>
+          </div>
+        </div>
+
+        <!-- 方案 A：极简无框（借鉴 ZCode） -->
+        <div class="option-card recommended">
+          <span class="badge rec">方案 A（推荐）· 极简文档风（借鉴 ZCode）</span>
+          <div class="chat-box">
+            <div class="chat-body">
+              <div class="chat-h3">三、全量收官验证</div>
+              <p class="chat-p">在 <span class="code-new">/Users/jarvis/tuvis</span> 执行 <span class="code-new">pnpm check</span>：</p>
+              <ul class="chat-ul"><li>确认 <span class="code-new">git status -s</span> 干净</li></ul>
+            </div>
+            <div class="user-row">
+              <div class="user-bbl-a">先修掉审查出的 P0 + P1，复杂任务可以交给架构师或 reviewer 执行。</div>
+            </div>
+            <div>
+              <div class="fold-a-row"><span>⌄</span><span>思考过程</span></div>
+              <div class="fold-a-body">
+                Delegation strategy confirmed for role orchestration, prioritizing specialized sub-agents for complex architecture tasks…
+              </div>
+              <div class="fold-a-row"><span>⌄</span><span>调用 TodoWrite</span></div>
+              <div class="fold-a-body">
+                <div class="meta-note">参数（随阅读字号缩放）</div>
+                <div class="fold-a-param">{ "todos": 6, "status": "in_progress" }</div>
+              </div>
+            </div>
+          </div>
+          <p class="meta-note" style="margin-top:10px;">无蓝框、无嵌套边框；思考与工具退居视觉次级，正文和用户消息成为主角，最接近图 5 的清爽感。</p>
+        </div>
+
+        <!-- 方案 B：轻胶囊折叠 + 微蓝用户气泡 -->
+        <div class="option-card">
+          <span class="badge">方案 B · 轻卡片折叠 + 淡强调用户气泡</span>
+          <div class="chat-box">
+            <div class="chat-body">
+              <div class="chat-h3">三、全量收官验证</div>
+              <p class="chat-p">在 <span class="code-new">/Users/jarvis/tuvis</span> 执行 <span class="code-new">pnpm check</span>：</p>
+              <ul class="chat-ul"><li>确认 <span class="code-new">git status -s</span> 干净</li></ul>
+            </div>
+            <div class="user-row">
+              <div class="user-bbl-b">先修掉审查出的 P0 + P1，复杂任务可以交给架构师或 reviewer 执行。</div>
+            </div>
+            <div class="fold-b">
+              <div class="fold-b-head"><span>⌄</span><span>思考过程</span></div>
+              <div class="fold-b-body">Delegation strategy confirmed for role orchestration, prioritizing specialized sub-agents…</div>
+            </div>
+            <div class="fold-b">
+              <div class="fold-b-head"><span>›</span><span>调用 TodoWrite</span></div>
+            </div>
+          </div>
+          <p class="meta-note" style="margin-top:10px;">保留柔和中性细框（去蓝框），适合希望明确看出「过程块边界」的场景；用户气泡带极浅主题色。</p>
+        </div>
+      </div>
+    </section>
+  </main>
+
+<script>
+  document.querySelectorAll("#themeSeg button").forEach((btn) => {
+    btn.onclick = () => {
+      document.querySelectorAll("#themeSeg button").forEach((b) => b.classList.remove("active"));
+      btn.classList.add("active");
+      document.documentElement.dataset.theme = btn.dataset.theme;
+    };
+  });
+  document.querySelectorAll("#scaleSeg button").forEach((btn) => {
+    btn.onclick = () => {
+      document.querySelectorAll("#scaleSeg button").forEach((b) => b.classList.remove("active"));
+      btn.classList.add("active");
+      document.documentElement.style.setProperty("--r", btn.dataset.scale);
+    };
+  });
+</script>
+</body>
+</html>

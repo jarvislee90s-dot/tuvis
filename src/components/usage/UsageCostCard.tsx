@@ -1,36 +1,59 @@
 // API 等效费用卡（Task 16；2026-10-20 计划 Task 7 表格重构后改壳；同日改为默认展开 + 卡片）。
 // 卡头常驻标题/口径说明/同步价格/管理配置/折叠按钮。
 //
+// 2026-12-09 Task 5：改为**四维分组费用**（`useUsageGroupedCostsQuery`），维度固定
+// 模型 → 工具 → 渠道 → 项目，默认按渠道；维度状态由页面顶层控制（独立于趋势/分布），
+// 本组件单独使用时回退到自己的本地状态。
+//
 // 纪律：
-//  * **没有全局费用总额或渠道小计**：组织项只含 rows，本卡不渲染任何合计；
+//  * **没有全局费用总额或渠道小计**：组头只给维度展示名，不渲染组级金额；
+//  * 前五组按窗口 Token 降序、同值稳定 key 升序取；展开只显示剩余组，已展示组/行不重算；
+//  * 组内保留后端逐计价上下文的原始明细行（原模型、来源、金额、覆盖率与详情小表）；
 //  * 展开不自动启用定价：无快照时只显示「启用」入口，用户显式点击才 `setEnabled(true)`；
-//  * 视图切换 = 「按渠道 / 按模型」排序/分组两态（默认按渠道；按模型走平铺单组）；
-//    Top5 默认、「显示更多」只影响展示，不丢行；
 //  * 表头币种快捷切换（USD/CNY，`useDisplayCurrency`）；账本/CSV 仍 USD，只换显示层；
+//    币种切换不进查询键，不触发新查；
 //  * 查询错误只替换本卡体并可重试，不影响 A/B/C/E；
 //  * stale 快照显示日期与降级标记；行级金额与明细规则全在 `UsageCostTable`；
-//  * 「管理配置」打开 `UsageConfigDialog`（设置页与 D 卡共用；弹窗内上半模型条目、
-//    下半可折叠高级覆盖，只留四价覆盖；旧版渠道绑定/参考价规则入口在记录页）。
-import { useState, type ReactNode } from "react";
+//  * 「管理配置」打开 `UsageConfigDialog`（设置页与 D 卡共用）。
+import { useMemo, useState, type ReactNode } from "react";
 import { RefreshCw } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { UsageConfigDialog } from "@/components/usage/UsageConfigDialog";
-import { UsageCostTable, type UsageCostTableGroup } from "@/components/usage/UsageCostTable";
+import { GroupedCostTable } from "@/components/usage/UsageCostTable";
+import { UsageDimensionButtons } from "@/components/usage/UsageDimensionButtons";
 import { UsageFold } from "@/components/usage/UsageFold";
 import { usageErrMsg } from "@/components/usage/usageErrors";
 import { usagePricingRefresh, usagePricingSetEnabled } from "@/lib/api/usageV2";
-import { costChannelLabel, costLayoutOf, organizeCosts, type CostView } from "@/lib/usage/costRows";
+import { costGroupsView } from "@/lib/usage/costRows";
+import { buildCostTrendLayout, costSeriesView } from "@/lib/usage/costTrend";
+import { UsageCostTrendChart } from "@/components/usage/UsageCostTrendChart";
 import { EM_DASH, fmtDateTime } from "@/lib/usage/format";
 import { useDisplayCurrency } from "@/lib/usage/displayCurrency";
 import {
-  useUsageCostsQuery,
+  useUsageCostTrendQuery,
+  useUsageGroupedCostsQuery,
   useUsagePricingEvents,
   useUsagePricingQuery,
 } from "@/lib/query/queries/usageV2";
 import type { TFn } from "@/lib/usage/range";
 import type { UsageRange } from "@/types/usage";
+import type { CostTrendView, DistributionGroup, UsageCostTrend } from "@/types/usageV2";
 
-const COST_TOP_ROWS = 5;
+/** 费用卡三档共用维度：渠道 → 模型 → 全部（全部恒最右，默认）。 */
+export const COST_VIEW_ORDER: readonly CostTrendView[] = ["billingProfile", "model", "total"];
+
+/** 无图时仍逐条保留区间级证据说明，不因空态丢掉 dailyFallback / 无可用小时 / 无法落桶。 */
+function emptyStateNotes(trend: UsageCostTrend, t: TFn): string[] {
+  const parts: string[] = [];
+  if (trend.dailyFallback) parts.push(t("usage.cost.reason.timePriceDailyFallback"));
+  if (trend.noUsableHours) parts.push(t("usage.cost.trend.noUsableHours"));
+  if (trend.unplaceableTokens > 0) {
+    parts.push(
+      t("usage.cost.trend.unplaceableShort", { n: trend.unplaceableTokens.toLocaleString() })
+    );
+  }
+  return parts;
+}
 
 export interface UsageCostCardProps {
   range: UsageRange;
@@ -38,26 +61,66 @@ export interface UsageCostCardProps {
   onOpenChange(open: boolean): void;
   t: TFn;
   /**
+   * 费用卡视图（页面顶层持有，与趋势/分布各自独立）；三档 billingProfile / model / total，
+   * 默认 total。全部的下表仍复用 model 维度原模型组投影与逐价明细。
+   */
+  view?: CostTrendView;
+  onViewChange?(view: CostTrendView): void;
+  /**
+   * 旧受控入口（页面此前传的四维 groupBy）：仅影响下表分组；新调用方请用 view。
+   */
+  groupBy?: DistributionGroup;
+  onGroupByChange?(groupBy: DistributionGroup): void;
+  /**
    * active 门控（评审 Important 2）：卡片在四页宿主里常驻挂载，页面隐藏期间传 false——
-   * costs / pricing 两个读查询停发（含 focus refetch）。默认 true，旧调用者行为不变。
+   * costs / pricing / trend 两个读查询停发（含 focus refetch）。默认 true，旧调用者行为不变。
    */
   active?: boolean;
 }
 
-function i18nLabel(label: string, t: TFn): string {
-  // unknown / ambiguous 标签是 i18n 键；profile 名原样显示（i18next 对缺失键也会回原串）
-  return label.startsWith("usage.") ? t(label) : label;
-}
-
-export function UsageCostCard({ range, open, onOpenChange, t, active = true }: UsageCostCardProps) {
+export function UsageCostCard({
+  range,
+  open,
+  onOpenChange,
+  t,
+  view: viewProp,
+  onViewChange,
+  groupBy: groupByProp,
+  onGroupByChange,
+  active = true,
+}: UsageCostCardProps) {
   const { currency, rate, setCurrency } = useDisplayCurrency();
-  const costs = useUsageCostsQuery(range, rate, { enabled: active });
+  const [localView, setLocalView] = useState<CostTrendView>("total");
+  // 旧受控入口（groupBy/tool/project）映射为图视图；全部仍由新 view 控制。
+  const derivedView: CostTrendView =
+    groupByProp === "tool" || groupByProp === "project"
+      ? "billingProfile"
+      : (groupByProp ?? localView);
+  const view = viewProp ?? derivedView;
+  const setView = onViewChange ?? setLocalView;
+  // 下表分组：全部视图沿用 model 原投影；旧受控 groupBy 仍优先（保持旧调用方行为）。
+  const tableGroup = groupByProp ?? (view === "total" ? "model" : view);
+  const setGroupBy = onGroupByChange ?? (() => {});
+
+  // 图按当前视图查询（切换币种/展开/悬浮不换键），表按费用查询，二者异步独立。
+  const trend = useUsageCostTrendQuery(range, view, rate, { enabled: active });
+  // 第三参 = 设置页备用汇率（无快照汇率时后端换算用），不是显示币种。
+  const costs = useUsageGroupedCostsQuery(range, tableGroup, rate, { enabled: active });
   const pricing = useUsagePricingQuery({ enabled: active });
-  // 价格刷新完成/失败后失效 pricing 与 costs（不轮询）
+  // 价格刷新完成/失败后失效 pricing 与 costs/trend（不轮询）
   useUsagePricingEvents();
 
-  const [view, setView] = useState<CostView>("channel");
+  // Top5 展开在卡内状态（卡常驻挂载，切范围不重置）；切视图时收起，与趋势卡一致。
   const [expanded, setExpanded] = useState(false);
+  const [feeExpanded, setFeeExpanded] = useState(false);
+  const handleGroupByChange = (next: CostTrendView) => {
+    if (next !== view) {
+      setExpanded(false);
+      setFeeExpanded(false);
+    }
+    setView(next);
+    setGroupBy(next === "total" ? "model" : next);
+  };
   const [configOpen, setConfigOpen] = useState(false);
   const [enabling, setEnabling] = useState(false);
   const [enableError, setEnableError] = useState<unknown>(null);
@@ -70,42 +133,40 @@ export function UsageCostCard({ range, open, onOpenChange, t, active = true }: U
   const fxRate = costs.data?.fxRate ?? pricing.data?.fxRate ?? rate;
   const fxFallback =
     currency === "cny" && (costs.data?.fxFallback ?? pricing.data?.fxFallback ?? true);
-  const layout = costLayoutOf(view);
-  const groups = organizeCosts(costs.data?.rows ?? [], layout);
-  // Top5 按**全卡行** tokenUsage 全局降序（同值 key 升序）取，再按 group 展示。
-  // organizeCosts 只保证组内降序、组间按组 Token 和——flatMap 后必须再全局排序，
-  // 否则 Top5 会退化成「组内 Top5」（把高 Token 的他组行挤出去）。
-  const allItems = (
-    layout === "flat"
-      ? (groups[0]?.rows ?? []).map((row) => ({
-          row,
-          channelName: i18nLabel(costChannelLabel(row), t),
-          groupKey: "flat",
-        }))
-      : groups.flatMap((group) => {
-          const channelName = i18nLabel(group.label, t);
-          return group.rows.map((row) => ({ row, channelName, groupKey: group.key }));
-        })
-  ).sort((a, b) => b.row.tokenUsage - a.row.tokenUsage || a.row.key.localeCompare(b.row.key));
-  const visibleItems = expanded ? allItems : allItems.slice(0, COST_TOP_ROWS);
-  const hiddenCount = allItems.length - visibleItems.length;
-  const visibleKeys = new Set(visibleItems.map((item) => item.row.key));
-  const tableGroups: UsageCostTableGroup[] = groups
-    .map((group) => ({
-      key: group.key,
-      label: i18nLabel(group.label, t),
-      items: visibleItems.filter(
-        (item) => item.groupKey === group.key && visibleKeys.has(item.row.key)
+  const table = costGroupsView(costs.data?.groups, expanded);
+
+  // 费用图派生视图：只按图数据 + 币种重算，不触碰表格组织与排序。
+  const trendData = trend.data;
+  const isTotal = view === "total";
+  const trendView = useMemo(
+    () =>
+      costSeriesView(
+        trendData?.series,
+        currency,
+        feeExpanded,
+        isTotal,
+        trendData ?? undefined,
+        t,
+        isTotal ? "model" : view
       ),
-    }))
-    .filter((group) => group.items.length > 0);
+    [trendData, currency, feeExpanded, isTotal, t, view]
+  );
+  const trendLayout = useMemo(
+    () => buildCostTrendLayout(trendView, currency, feeExpanded),
+    [trendView, currency, feeExpanded]
+  );
+  const hiddenGroups = Math.max(0, (trendData?.series.length ?? 0) - 5);
+
+  const refreshAll = async () => {
+    await Promise.all([pricing.refetch(), costs.refetch(), trend.refetch()]);
+  };
 
   const handleEnablePricing = async () => {
     setEnabling(true);
     setEnableError(null);
     try {
       await usagePricingSetEnabled(true);
-      await Promise.all([pricing.refetch(), costs.refetch()]);
+      await refreshAll();
     } catch (e) {
       setEnableError(e);
     } finally {
@@ -120,7 +181,7 @@ export function UsageCostCard({ range, open, onOpenChange, t, active = true }: U
     setSyncMessage(null);
     try {
       const refreshed = await usagePricingRefresh();
-      await Promise.all([pricing.refetch(), costs.refetch()]);
+      await refreshAll();
       if (refreshed.lastError) {
         setSyncError({ code: "usage-internal", detail: refreshed.lastError });
         return;
@@ -136,6 +197,89 @@ export function UsageCostCard({ range, open, onOpenChange, t, active = true }: U
       setSyncing(false);
     }
   };
+
+  // 维度按钮与币种切换常驻（加载/错误态也在场，切维度不会把控件本身卸掉）。
+  const toolbar = (
+    <div className="flex flex-wrap items-center gap-3">
+      <UsageDimensionButtons
+        groupBy={view}
+        onChange={handleGroupByChange}
+        idPrefix="usage-cost-group"
+        t={t}
+        options={COST_VIEW_ORDER}
+      />
+      {/* 币种快捷切换：只换显示层；设置页汇率输入与 USD 导出保留不动 */}
+      <div className="flex flex-wrap items-center gap-1.5">
+        <span className="text-muted-foreground text-xs">{t("usage.costTable.currencyToggle")}</span>
+        {(["usd", "cny"] as const).map((key) => (
+          <Button
+            key={key}
+            size="sm"
+            variant={currency === key ? "default" : "outline"}
+            aria-pressed={currency === key}
+            data-testid={`usage-cost-table-currency-${key}`}
+            onClick={() => setCurrency(key)}
+          >
+            {key.toUpperCase()}
+          </Button>
+        ))}
+      </div>
+    </div>
+  );
+
+  // 图区独立三态 + 细分空态：与下表各自加载/失败/成功，互不影响。
+  // 区分「关闭 / 无记录 / 无可用小时 / 全缺价 / 真实免费 0」：
+  // 判「当前币种有没有已估金额」（复用 chart 单币种 hasData），免费窗 amount='0'
+  // 保留可交互零桶；不再用另一币种的正额冒充当前币种有数据。
+  const chartEmptyKey = !trendData
+    ? "usage.cost.trend.loading"
+    : trendData.state === "closed"
+      ? "usage.cost.trend.closed"
+      : trendData.noUsableHours
+        ? "usage.cost.trend.noUsableHours"
+        : trendData.buckets.every((b) => !b.total.hasSamples)
+          ? "usage.cost.trend.noRecords"
+          : !trendView.hasData
+            ? "usage.cost.trend.allUnpriced"
+            : "usage.cost.trend.empty";
+  const chartEmptyNotes = trendData ? emptyStateNotes(trendData, t) : [];
+  const chartSection = (
+    <section aria-label={t("usage.cost.trend.title")} className="border-border border-b pb-3">
+      <h3 className="text-sm font-medium">{t("usage.cost.trend.title")}</h3>
+      {trend.isPending ? (
+        <p data-testid="usage-cost-trend-loading" className="text-muted-foreground text-sm">
+          {t("common.loading")}
+        </p>
+      ) : trend.isError ? (
+        <div data-testid="usage-cost-trend-error" role="alert" className="space-y-2">
+          <p className="text-destructive text-sm">{usageErrMsg(trend.error, t)}</p>
+          <Button size="sm" variant="outline" onClick={() => void trend.refetch()}>
+            {t("common.retry")}
+          </Button>
+        </div>
+      ) : trendData && trendView.hasData ? (
+        <UsageCostTrendChart
+          view={trendView}
+          layout={trendLayout}
+          currency={currency}
+          grouped={!isTotal}
+          expanded={feeExpanded}
+          hiddenCount={hiddenGroups}
+          t={t}
+          onToggleExpand={() => setFeeExpanded((v) => !v)}
+        />
+      ) : (
+        <p data-testid="usage-cost-trend-empty" className="text-muted-foreground text-sm">
+          {t(chartEmptyKey)}
+          {chartEmptyNotes.map((note) => (
+            <span key={note} className="mt-1 block text-[11px]">
+              {note}
+            </span>
+          ))}
+        </p>
+      )}
+    </section>
+  );
 
   let body: ReactNode;
   if (costs.isPending) {
@@ -210,41 +354,6 @@ export function UsageCostCard({ range, open, onOpenChange, t, active = true }: U
           </div>
         ) : null}
 
-        <div className="flex flex-wrap items-center gap-3">
-          <div className="flex flex-wrap items-center gap-1.5">
-            {(["channel", "model"] as const).map((key) => (
-              <Button
-                key={key}
-                size="sm"
-                variant={key === view ? "default" : "outline"}
-                aria-pressed={key === view}
-                data-testid={`usage-cost-view-${key}`}
-                onClick={() => setView(key)}
-              >
-                {t(`usage.cost.view.${key}`)}
-              </Button>
-            ))}
-          </div>
-          {/* 币种快捷切换：只换显示层；设置页汇率输入与 USD 导出保留不动 */}
-          <div className="flex flex-wrap items-center gap-1.5">
-            <span className="text-muted-foreground text-xs">
-              {t("usage.costTable.currencyToggle")}
-            </span>
-            {(["usd", "cny"] as const).map((key) => (
-              <Button
-                key={key}
-                size="sm"
-                variant={currency === key ? "default" : "outline"}
-                aria-pressed={currency === key}
-                data-testid={`usage-cost-table-currency-${key}`}
-                onClick={() => setCurrency(key)}
-              >
-                {key.toUpperCase()}
-              </Button>
-            ))}
-          </div>
-        </div>
-
         {currency === "cny" ? (
           <p
             data-testid="usage-cost-converted-legend"
@@ -254,15 +363,15 @@ export function UsageCostCard({ range, open, onOpenChange, t, active = true }: U
           </p>
         ) : null}
 
-        {visibleItems.length === 0 ? (
+        {table.visible.length === 0 ? (
           <p data-testid="usage-cost-empty" className="text-muted-foreground text-sm">
             {t("usage.cost.empty")}
           </p>
         ) : (
-          <UsageCostTable t={t} groups={tableGroups} flat={layout === "flat"} />
+          <GroupedCostTable t={t} groupBy={tableGroup} groups={table.visible} />
         )}
 
-        {hiddenCount > 0 || expanded ? (
+        {table.hiddenCount > 0 || expanded ? (
           <Button
             size="sm"
             variant="ghost"
@@ -271,7 +380,7 @@ export function UsageCostCard({ range, open, onOpenChange, t, active = true }: U
             aria-controls="usage-cost-rows"
             onClick={() => setExpanded((v) => !v)}
           >
-            {expanded ? t("usage.cost.less") : t("usage.cost.more", { n: hiddenCount })}
+            {expanded ? t("usage.cost.less") : t("usage.cost.more", { n: table.hiddenCount })}
           </Button>
         ) : null}
 
@@ -330,7 +439,11 @@ export function UsageCostCard({ range, open, onOpenChange, t, active = true }: U
           </>
         }
       >
-        {body}
+        <div className="space-y-2">
+          {toolbar}
+          {chartSection}
+          {body}
+        </div>
       </UsageFold>
 
       {/* 管理配置 → 与设置页共用的配置弹窗（模型条目 + 可折叠高级覆盖）。

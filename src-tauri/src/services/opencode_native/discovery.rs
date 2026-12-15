@@ -497,6 +497,8 @@ mod tests {
     /// 卡片：`Session.id` 即 `session_v2.id`（`monitor/opencode_parser.rs` 直接取值）。
     fn card(id: &str, directory: &Path) -> Session {
         Session {
+            turn_termination: crate::session::TurnTermination::Unknown,
+
             dsh_instance_id: None,
             dsh_subagent: None,
             id: id.to_string(),
@@ -1037,7 +1039,7 @@ mod tests {
         #[cfg(unix)]
         std::os::unix::fs::symlink(&project, &link).unwrap();
         #[cfg(windows)]
-        std::os::windows::fs::symlink_dir(&project, &link).unwrap();
+        junction::create(&project, &link).unwrap();
         assert_ne!(link, project, "两条路径字面必须不同");
 
         let input = input_for(tmp.path());

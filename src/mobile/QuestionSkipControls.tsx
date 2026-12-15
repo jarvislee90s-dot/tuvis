@@ -136,7 +136,6 @@ export default function QuestionSkipControls({
     return () => {
       publishQuestionSkipGate(key, { scopeKey: key, disabled: true, fact: null });
     };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [
     key,
     disabled,

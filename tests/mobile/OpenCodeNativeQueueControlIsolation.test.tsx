@@ -18,6 +18,10 @@ let releases: Array<(response: Response) => void>;
 let actionReads: string[];
 let queueReads: (string | null)[];
 let confirmedVerifications: Set<string>;
+let notSentReason: string | null | undefined;
+let verificationReply: Record<string, unknown> | undefined;
+let failQueueRead: boolean;
+let pausedQueue: boolean;
 
 beforeEach(async () => {
   sessionId = `isolation-${++sessionNumber}`;
@@ -29,6 +33,10 @@ beforeEach(async () => {
   actionReads = [];
   queueReads = [];
   confirmedVerifications = new Set();
+  notSentReason = undefined;
+  verificationReply = undefined;
+  failQueueRead = false;
+  pausedQueue = false;
   vi.stubGlobal(
     "fetch",
     vi.fn((input: RequestInfo | URL, init?: RequestInit) => {
@@ -41,6 +49,18 @@ beforeEach(async () => {
         actionReads.push(url);
         const match = url.match(/\/actions\/([^/]+)(?:\/verify)?$/);
         const actionId = match?.[1];
+        if (url.endsWith("/verify") && verificationReply) {
+          return Promise.resolve(json(verificationReply));
+        }
+        if (url.endsWith("/verify") && notSentReason !== undefined) {
+          return Promise.resolve(
+            json({
+              actionId,
+              state: "not_sent",
+              ...(notSentReason ? { reasonCode: notSentReason } : {}),
+            })
+          );
+        }
         const state =
           url.endsWith("/verify") && actionId && confirmedVerifications.has(actionId)
             ? "confirmed"
@@ -49,12 +69,13 @@ beforeEach(async () => {
       }
       const binding = new Headers(init?.headers).get("X-OpenCode-Expected-Binding");
       queueReads.push(binding);
+      if (failQueueRead) return Promise.reject(new Error("queue unavailable"));
       // 带阻断原因的待发项：本地行常驻（撤回按钮是本文件里的控制动作载体）。
       return Promise.resolve(
         json({
           sessionId,
           revision: 1,
-          paused: false,
+          paused: pausedQueue,
           items: [
             {
               actionId: binding,
@@ -105,6 +126,42 @@ async function startA() {
   await waitFor(() => expect(posts).toHaveLength(1));
   return view;
 }
+
+it.each([null, "binding_stale"])(
+  "队列控制核对 not_sent 的原因码为 %s 时按证据收敛",
+  async (reasonCode) => {
+    const id = "unknown-control";
+    sessionStorage.setItem(key, id);
+    sessionStorage.setItem(`${key}.ids`, JSON.stringify([id]));
+    notSentReason = reasonCode;
+    render(queue("A"));
+    await expectQueueRead("A");
+    fireEvent.click(
+      within(screen.getByTestId("outbox-unknown")).getByRole("button", {
+        name: i18n.t("mobile.openCodeNative.outbox.verify"),
+      })
+    );
+    await waitFor(() =>
+      expect(actionReads.some((url) => url.endsWith(`/actions/${id}/verify`))).toBe(true)
+    );
+    if (reasonCode) {
+      await waitFor(() => expect(sessionStorage.getItem(key)).toBeNull());
+      expect(controlButton("A")).toBeEnabled();
+    } else {
+      await waitFor(() =>
+        expect(
+          within(screen.getByTestId("outbox-unknown")).getByRole("button", {
+            name: i18n.t("mobile.openCodeNative.outbox.verify"),
+          })
+        ).toBeEnabled()
+      );
+      expect(sessionStorage.getItem(key)).toBe(id);
+      expect(controlButton("A")).toBeDisabled();
+      expect(screen.queryByRole("status")).not.toBeInTheDocument();
+    }
+    expect(posts).toHaveLength(0);
+  }
+);
 
 it("控制提交前发现无通知写入的未知锚时阻止提交并提供核对入口", async () => {
   render(queue("A"));
@@ -217,18 +274,21 @@ it("切到 B 后旧 A 的拒绝回执不显示在 B", async () => {
   expect(posts).toHaveLength(1);
 });
 
-it("存储可读但写入失败时，A 未决切换 B 再回 A 仍阻止重复控制", async () => {
+it("A 提交后存储写入失败，切换 B 再回 A 仍阻止重复控制", async () => {
+  const view = await startA();
+  const id = String(posts[0].actionId);
+  expect(sessionStorage.getItem(key)).toBe(id);
   vi.spyOn(Storage.prototype, "setItem").mockImplementation(() => {
     throw new DOMException("quota exceeded", "QuotaExceededError");
   });
-  const view = await startA();
-  expect(sessionStorage.getItem(key)).toBeNull();
   view.rerender(queue("B"));
   await expectQueueRead("B");
+  expect(controlButton("B")).not.toBeDisabled();
   view.rerender(queue("A"));
   await expectQueueRead("A");
   expect(controlButton("A")).toBeDisabled();
   expect(posts).toHaveLength(1);
+  expect(posts.filter((post) => post.actionId === id)).toHaveLength(1);
 });
 
 it("新动作持久化成功后立即读取失败，切换绑定再返回仍阻止重发", async () => {
@@ -256,6 +316,40 @@ it("新动作持久化成功后立即读取失败，切换绑定再返回仍阻�
   expect(controlButton("A")).toBeDisabled();
   expect(posts).toHaveLength(1);
 });
+
+it.each(["{broken", JSON.stringify({ ids: ["hidden"] })])(
+  "历史损坏时仍可核对主锚，且阻止新控制和覆盖历史（%s）",
+  async (history) => {
+    const id = "corrupt-history-primary";
+    sessionStorage.setItem(key, id);
+    sessionStorage.setItem(`${key}.ids`, history);
+    confirmedVerifications.add(id);
+    const setItem = vi.spyOn(Storage.prototype, "setItem");
+    const removeItem = vi.spyOn(Storage.prototype, "removeItem");
+
+    render(queue("A"));
+    await expectQueueRead("A");
+    expect(screen.getByTestId("outbox-history-incomplete")).toBeInTheDocument();
+    expect(controlButton("A")).toBeDisabled();
+    fireEvent.click(controlButton("A")!);
+    fireEvent.click(
+      within(screen.getByTestId("outbox-unknown")).getByRole("button", {
+        name: i18n.t("mobile.openCodeNative.outbox.verify"),
+      })
+    );
+    await waitFor(() =>
+      expect(actionReads.some((url) => url.endsWith(`/actions/${id}/verify`))).toBe(true)
+    );
+    await waitFor(() => expect(screen.queryByTestId("outbox-unknown")).not.toBeInTheDocument());
+    expect(controlButton("A")).toBeDisabled();
+    fireEvent.click(controlButton("A")!);
+    expect(posts).toHaveLength(0);
+    expect(setItem).not.toHaveBeenCalled();
+    expect(removeItem).not.toHaveBeenCalled();
+    expect(sessionStorage.getItem(key)).toBe(id);
+    expect(sessionStorage.getItem(`${key}.ids`)).toBe(history);
+  }
+);
 
 it("首次恢复时主锚读取失败仍保留已读历史且不覆盖持久历史", async () => {
   const first = "partial-read-first";
@@ -532,4 +626,110 @@ it("刷新后未知归属的旧锚不猜为当前 B 的绑定并保守阻止重�
   expect(controlButton("B")).toBeDisabled();
   expect(posts).toHaveLength(0);
   expect(sessionStorage.getItem(key)).toBe("old-control");
+});
+
+it.each([JSON.stringify(["", "valid-history"]), JSON.stringify([42, "valid-history", null])])(
+  "部分损坏历史 %s 保留合法 ID 核对且不覆盖历史",
+  async (history) => {
+    sessionStorage.setItem(`${key}.ids`, history);
+    confirmedVerifications.add("valid-history");
+    const setItem = vi.spyOn(Storage.prototype, "setItem");
+    const removeItem = vi.spyOn(Storage.prototype, "removeItem");
+    render(queue("A"));
+    await expectQueueRead("A");
+    expect(screen.getByTestId("outbox-history-incomplete")).toBeInTheDocument();
+    expect(controlButton("A")).toBeDisabled();
+    fireEvent.click(
+      within(screen.getByTestId("outbox-unknown")).getByRole("button", {
+        name: i18n.t("mobile.openCodeNative.outbox.verify"),
+      })
+    );
+    await waitFor(() =>
+      expect(actionReads.some((url) => url.endsWith("/actions/valid-history/verify"))).toBe(true)
+    );
+    await waitFor(() => expect(screen.queryByTestId("outbox-unknown")).not.toBeInTheDocument());
+    expect(controlButton("A")).toBeDisabled();
+    expect(posts).toHaveLength(0);
+    expect(setItem).not.toHaveBeenCalled();
+    expect(removeItem).not.toHaveBeenCalled();
+    expect(sessionStorage.getItem(`${key}.ids`)).toBe(history);
+  }
+);
+
+it.each([{ actionId: "other", state: "confirmed" }, { state: "confirmed" }])(
+  "提交回执身份不匹配或缺失时保留控制锚 %j",
+  async (reply) => {
+    await startA();
+    const id = String(posts[0].actionId);
+    await act(async () => releases[0](json(reply)));
+    expect(sessionStorage.getItem(key)).toBe(id);
+    expect(sessionStorage.getItem(`${key}.ids`)).toBe(JSON.stringify([id]));
+    expect(controlButton("A")).toBeDisabled();
+    expect(screen.getByTestId("outbox-unknown")).toBeInTheDocument();
+    expect(posts).toHaveLength(1);
+  }
+);
+
+it.each([{ actionId: "other", state: "confirmed" }, { state: "confirmed" }])(
+  "核对回执身份不匹配或缺失时保留控制锚 %j",
+  async (reply) => {
+    const id = "verify-anchor";
+    sessionStorage.setItem(key, id);
+    sessionStorage.setItem(`${key}.ids`, JSON.stringify([id]));
+    verificationReply = reply;
+    render(queue("A"));
+    await expectQueueRead("A");
+    fireEvent.click(
+      within(screen.getByTestId("outbox-unknown")).getByRole("button", {
+        name: i18n.t("mobile.openCodeNative.outbox.verify"),
+      })
+    );
+    await waitFor(() =>
+      expect(actionReads.some((url) => url.endsWith(`/actions/${id}/verify`))).toBe(true)
+    );
+    await waitFor(() =>
+      expect(
+        within(screen.getByTestId("outbox-unknown")).getByRole("button", {
+          name: i18n.t("mobile.openCodeNative.outbox.verify"),
+        })
+      ).toBeEnabled()
+    );
+    expect(sessionStorage.getItem(key)).toBe(id);
+    expect(sessionStorage.getItem(`${key}.ids`)).toBe(JSON.stringify([id]));
+    expect(controlButton("A")).toBeDisabled();
+    expect(posts).toHaveLength(0);
+  }
+);
+
+it("队列最新读取失败后禁止恢复和重绑派发，仍可查看并核对", async () => {
+  pausedQueue = true;
+  const id = "read-failure-anchor";
+  sessionStorage.setItem(key, id);
+  sessionStorage.setItem(`${key}.ids`, JSON.stringify([id]));
+  const view = render(queue("A"));
+  await expectQueueRead("A");
+  failQueueRead = true;
+  view.rerender(
+    <OpenCodeNativeQueue
+      sessionId={sessionId}
+      bindingToken="A"
+      readBindingToken="A"
+      refreshKey="retry"
+    />
+  );
+  await waitFor(() => expect(queueReads.length).toBeGreaterThanOrEqual(2));
+  fireEvent.click(
+    within(screen.getByTestId("outbox-unknown")).getByRole("button", {
+      name: i18n.t("mobile.openCodeNative.outbox.verify"),
+    })
+  );
+  await waitFor(() =>
+    expect(actionReads.some((url) => url.endsWith(`/actions/${id}/verify`))).toBe(true)
+  );
+  await waitFor(() => expect(screen.getByTestId("outbox-abandon-verification")).toBeEnabled());
+  fireEvent.click(screen.getByTestId("outbox-abandon-verification"));
+  expect(screen.getByTestId("outbox-local-A")).toBeInTheDocument();
+  expect(screen.getByTestId("outbox-pause")).toBeDisabled();
+  expect(screen.getByTestId("outbox-rebind-A")).toBeDisabled();
+  expect(posts).toHaveLength(0);
 });

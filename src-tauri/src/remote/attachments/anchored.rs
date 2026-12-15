@@ -46,6 +46,26 @@ impl Directories {
         Ok(dirs)
     }
 
+    #[cfg(unix)]
+    pub(super) fn verify_opened(
+        &self,
+        root: &File,
+        parent: &File,
+        destination: &File,
+    ) -> io::Result<()> {
+        if platform::same_file(root, &self.root)?
+            && platform::same_file(parent, &self.parent)?
+            && platform::same_file(destination, &self.destination)?
+        {
+            Ok(())
+        } else {
+            Err(io::Error::new(
+                ErrorKind::PermissionDenied,
+                "attachment directory changed",
+            ))
+        }
+    }
+
     pub(super) fn verify(&self) -> io::Result<()> {
         let root = platform::open_root(&self.path)?;
         let parent = platform::open_dir(&root, ATTACHMENT_DIR_NAME, false)?;

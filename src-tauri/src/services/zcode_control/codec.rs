@@ -652,8 +652,20 @@ impl FrameAssembler {
         }
     }
 
+    /// 最早待处理分片的绝对单调截止（与 `accept` 的 `now_ms` 同源）。
+    pub(crate) fn next_expiry_ms(&self) -> Option<u64> {
+        self.assemblies
+            .values()
+            .map(|assembly| {
+                assembly
+                    .first_seen_ms
+                    .saturating_add(self.limits.assembly_ttl_ms)
+            })
+            .min()
+    }
+
     /// 清理过期重组；返回是否有重组因 TTL 到期被丢弃（调用方必须重同步）。
-    fn expire(&mut self, now_ms: u64) -> bool {
+    pub(crate) fn expire_due(&mut self, now_ms: u64) -> bool {
         let ttl = self.limits.assembly_ttl_ms;
         let expired: Vec<u64> = self
             .assemblies
@@ -791,7 +803,7 @@ impl FrameAssembler {
     /// （**不交付任何字节**）。TTL 到期属于终态：调用方必须 [`reset`](Self::reset)
     /// 后重新同步，不得在吞掉错误后继续宣告投影新鲜。
     pub fn accept(&mut self, frame: Value, now_ms: u64) -> ZResult<Vec<Vec<u8>>> {
-        if self.expire(now_ms) {
+        if self.expire_due(now_ms) {
             // 有进行中的重组过期：整条消息已不可恢复，本帧也不组装。
             return Err(invalid());
         }
@@ -1598,6 +1610,68 @@ mod tests {
             bytes_to_hex(&delivered[0]),
             vector["messageHex"].as_str().expect("messageHex")
         );
+    }
+
+    #[test]
+    fn active_expiry_drops_only_due_assemblies_and_releases_resources() {
+        let fixture = fixture();
+        let vector = named(&fixture, "fragments", "two_fragments");
+        let frames = vector["frames"].as_array().expect("frames");
+        let limits = FrameLimits {
+            assembly_ttl_ms: 1_000,
+            ..FrameLimits::default()
+        };
+        let mut assembler = FrameAssembler::with_limits(identity_from(vector), limits);
+        assert_eq!(assembler.next_expiry_ms(), None);
+        assert!(!assembler.expire_due(0));
+
+        assert!(assembler.accept(frames[0].clone(), 100).unwrap().is_empty());
+        let first_bytes = assembler.staged_bytes();
+        let mut later_first = frames[0].clone();
+        later_first["messageSeq"] = json!(777u64);
+        assert!(assembler.accept(later_first, 200).unwrap().is_empty());
+        assert_eq!(assembler.next_expiry_ms(), Some(1_100));
+        assert!(!assembler.expire_due(1_099));
+        assert_eq!(assembler.active_assemblies(), 2);
+        assert_eq!(assembler.staged_bytes(), first_bytes * 2);
+
+        assert!(assembler.expire_due(1_100));
+        assert_eq!(assembler.active_assemblies(), 1);
+        assert_eq!(assembler.staged_bytes(), first_bytes);
+        assert_eq!(assembler.in_flight_fragments, 1);
+        assert_eq!(assembler.next_expiry_ms(), Some(1_200));
+        assert!(!assembler.expire_due(1_100));
+
+        let mut later_last = frames[1].clone();
+        later_last["messageSeq"] = json!(777u64);
+        let delivered = assembler.accept(later_last, 1_199).unwrap();
+        assert_eq!(delivered.len(), 1);
+        assert_eq!(
+            bytes_to_hex(&delivered[0]),
+            vector["messageHex"].as_str().unwrap()
+        );
+        assert_eq!(assembler.next_expiry_ms(), None);
+        assert_eq!(assembler.staged_bytes(), 0);
+        assert_eq!(assembler.in_flight_fragments, 0);
+    }
+
+    #[test]
+    fn reset_clears_active_expiry_and_resources() {
+        let fixture = fixture();
+        let vector = named(&fixture, "fragments", "two_fragments");
+        let frames = vector["frames"].as_array().expect("frames");
+        let mut assembler = FrameAssembler::new(identity_from(vector));
+        assert!(assembler.accept(frames[0].clone(), 100).unwrap().is_empty());
+        assert!(assembler.next_expiry_ms().is_some());
+        assert!(assembler.staged_bytes() > 0);
+
+        assembler.reset();
+        assert_eq!(assembler.next_expiry_ms(), None);
+        assert!(!assembler.expire_due(u64::MAX));
+        assert_eq!(assembler.active_assemblies(), 0);
+        assert_eq!(assembler.staged_bytes(), 0);
+        assert_eq!(assembler.in_flight_fragments, 0);
+        assert!(assembler.accept(frames[0].clone(), 200).unwrap().is_empty());
     }
 
     #[test]

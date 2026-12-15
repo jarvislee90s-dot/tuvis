@@ -1,3 +1,4 @@
+import { rememberConfirmedHostId, resetConfirmedHostIdForTests } from "@/mobile/api";
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import OpenCodeNativePanel from "@/mobile/OpenCodeNativePanel";
@@ -41,6 +42,7 @@ function view(
     routeVersion: revision,
     revision,
     complete: true,
+    readCapabilities: { reselect: true },
     capabilities: {
       send: { allowed: true, evidence: "contract", reasonCode: null },
       answer_group: { allowed: true, evidence: "contract", reasonCode: null },
@@ -80,11 +82,13 @@ class Upload {
 }
 
 beforeEach(() => {
+  rememberConfirmedHostId("fixture-host");
   sessionStorage.clear();
   MockEventSource.reset();
 });
 afterEach(() => {
   cleanup();
+  resetConfirmedHostIdForTests();
   vi.unstubAllGlobals();
   vi.restoreAllMocks();
 });
@@ -257,9 +261,10 @@ describe("returning to an OpenCode binding", () => {
   );
 
   it.each(["queued", "confirmed"] as const)(
-    "does not consume the current draft attachment when old A send returns %s after A → B → A",
+    "consumes the submitted A attachment but preserves later text when send returns %s after A → B → A",
     async (outcome) => {
       const state = await setup();
+      await waitFor(() => expect(screen.getByTestId("native-file-input")).toBeEnabled());
       fireEvent.change(screen.getByTestId("native-file-input"), {
         target: { files: [new File(["a"], "old.txt")] },
       });
@@ -279,7 +284,7 @@ describe("returning to an OpenCode binding", () => {
         state.releases[0](json({ actionId: state.actions[0].actionId, state: outcome }));
       });
       expect(screen.getByTestId("native-input")).toHaveValue("current draft");
-      expect(screen.getByText("old.txt")).toBeInTheDocument();
+      expect(screen.queryByText("old.txt")).not.toBeInTheDocument();
       expect(state.actions).toHaveLength(1);
     }
   );

@@ -3,6 +3,12 @@ import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { toast } from "sonner";
 import { PetStartupGuard } from "@/components/pet/PetStartupGuard";
 import { tauriInvokeMock } from "../msw/tauriMocks";
+import i18n from "@/i18n";
+
+// 固定测试语言，断言用户实际看到的译文及错误分流。
+beforeEach(async () => {
+  await i18n.changeLanguage("en");
+});
 
 // pet-activation 的 repair 复用（mock 为可直接断言的桩）；buildManifestFromScan 同样桩化供直投用例断言
 vi.mock("@/components/pet/petActivation", async (importOriginal) => {
@@ -80,7 +86,6 @@ describe("PetStartupGuard（EP2 启动弹窗）", () => {
 
   it("pet_scan reject（结构化 RpcError）→ 致命弹窗走 pet.rpc 映射文案（第六轮）", async () => {
     localStorage.setItem("mam-pet-active", "p1");
-    // i18n 未初始化时 t() 返回键名：断言 fatal 行走映射键 pet.startup.fatalScan + pet.rpc.pet-not-found
     tauriInvokeMock.mockImplementation((cmd: string) => {
       if (cmd === "pet_scan")
         return Promise.reject({
@@ -94,9 +99,10 @@ describe("PetStartupGuard（EP2 启动弹窗）", () => {
     await screen.findByTestId("pet-startup-dialog");
     expect(screen.queryByTestId("pet-startup-update")).toBeNull(); // 致命分支无更新按钮
     expect(await screen.findByTestId("pet-startup-foxbell")).toBeInTheDocument();
-    // 映射链路（第七轮前缀拆分）：RpcError 走 pet.startup.fatalScan 前缀，msg 内含 pet.rpc.pet-not-found。
-    // 测试环境 i18next 未初始化时渲染为键名（插值未展开），映射语义由 petErrors.test.ts 钉死
-    expect(screen.getByTestId("pet-startup-dialog").textContent).toContain("pet.startup.fatalScan");
+    // RpcError 使用扫描失败前缀，并插入 pet-not-found 对应的消息与 ID。
+    expect(screen.getByTestId("pet-startup-dialog")).toHaveTextContent(
+      "Pet assets scan failed: Pet not found: p1"
+    );
   });
 
   it("图集缺失（PetError）→ 致命弹窗走原 pet.startup.fatal 前缀（第八轮分流）", async () => {
@@ -115,9 +121,11 @@ describe("PetStartupGuard（EP2 启动弹窗）", () => {
     await screen.findByTestId("pet-startup-dialog");
     expect(screen.queryByTestId("pet-startup-update")).toBeNull(); // 致命分支无更新按钮
     // PetError（sheet-missing）经 petErrMsg → pet.err.sheet-missing，前缀走原 fatal 而非 fatalScan
-    expect(screen.getByTestId("pet-startup-dialog").textContent).toContain("pet.startup.fatal");
-    expect(screen.getByTestId("pet-startup-dialog").textContent).not.toContain(
-      "pet.startup.fatalScan"
+    expect(screen.getByTestId("pet-startup-dialog")).toHaveTextContent(
+      "Spritesheet missing or invalid: Spritesheet missing"
+    );
+    expect(screen.getByTestId("pet-startup-dialog")).not.toHaveTextContent(
+      "Pet assets scan failed:"
     );
   });
 
