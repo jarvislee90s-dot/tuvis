@@ -28513,6 +28513,7 @@ mod tests {
             unread_turned_green_at_ms: None,
             dsh_instance_id: None,
             dsh_subagent: None,
+            turn_termination: crate::session::TurnTermination::Unknown,
         };
         let sessions = vec![session];
         assert!(matches!(
@@ -31474,15 +31475,15 @@ mod nq_task1_a_only_endpoint_tests {
             let mut st = crate::remote::server::tests::test_state();
             let state = std::sync::Arc::get_mut(&mut st).expect("测试态独占");
             let r = reads.clone();
-            state.fresh_session_source = Box::new(move || {
+            state.fresh_session_snapshot = Box::new(move |_| {
                 r.fetch_add(1, Ordering::SeqCst);
-                crate::remote::nq_a_session_source().unwrap_or_else(|| {
-                    crate::session::SessionsResponse {
+                crate::remote::nq_a_session_source()
+                    .unwrap_or_else(|| crate::session::SessionsResponse {
                         sessions: Vec::new(),
                         total_count: 0,
                         waiting_count: 0,
-                    }
-                })
+                    })
+                    .into()
             });
             let r = reads.clone();
             state.session_source = Box::new(move || {
@@ -31542,6 +31543,7 @@ mod nq_task1_a_only_endpoint_tests {
                 unread_turned_green_at_ms: None,
                 dsh_instance_id: None,
                 dsh_subagent: None,
+                turn_termination: crate::session::TurnTermination::Unknown,
             })
             .collect(),
             total_count: 2,
@@ -31652,8 +31654,10 @@ mod nq_task1_a_only_endpoint_tests {
             action_ticket: None,
             w4_purpose: W4PurposeField::Absent,
             bypass_paused_queue: None,
+            agent_type: None,
+            expected_host_id: String::new(),
         };
-        let bad_send = session_send(axum::extract::State(st), headers(), axum::Json(req))
+        let bad_send = session_send(axum::extract::State(st), headers(), None, axum::Json(req))
             .await
             .into_response();
         assert_eq!(bad_send.status(), StatusCode::FORBIDDEN);
@@ -31859,7 +31863,7 @@ mod windows_board_tests {
             pin_limiter: std::sync::Mutex::new(crate::remote::pin::PinRateLimiter::new()),
             global_pin_limiter: std::sync::Mutex::new(crate::remote::pin::PinRateLimiter::global()),
             pin_source: Box::new(|| Some("1234".into())),
-            now_source: Box::new(|| chrono::Utc::now().timestamp_millis()),
+            now_source: std::sync::Arc::new(|| chrono::Utc::now().timestamp_millis()),
             via_hosts_source: Box::new(|| None),
             rate_bucket_channels_source: Box::new(Vec::new),
             injector: std::sync::Arc::new(crate::inject::engine::RealInjector),
@@ -32318,7 +32322,7 @@ mod windows_board_tests {
             pin_limiter: std::sync::Mutex::new(crate::remote::pin::PinRateLimiter::new()),
             global_pin_limiter: std::sync::Mutex::new(crate::remote::pin::PinRateLimiter::global()),
             pin_source: Box::new(|| Some("1234".into())),
-            now_source: Box::new(|| chrono::Utc::now().timestamp_millis()),
+            now_source: std::sync::Arc::new(|| chrono::Utc::now().timestamp_millis()),
             via_hosts_source: Box::new(|| None),
             rate_bucket_channels_source: Box::new(Vec::new),
             injector: std::sync::Arc::new(crate::inject::engine::RealInjector),
@@ -32537,7 +32541,7 @@ mod windows_board_tests {
             pin_limiter: std::sync::Mutex::new(crate::remote::pin::PinRateLimiter::new()),
             global_pin_limiter: std::sync::Mutex::new(crate::remote::pin::PinRateLimiter::global()),
             pin_source: Box::new(|| Some("1234".into())),
-            now_source: Box::new(|| chrono::Utc::now().timestamp_millis()),
+            now_source: std::sync::Arc::new(|| chrono::Utc::now().timestamp_millis()),
             via_hosts_source: Box::new(|| None),
             rate_bucket_channels_source: Box::new(Vec::new),
             injector: std::sync::Arc::new(crate::inject::engine::RealInjector),
@@ -33252,7 +33256,7 @@ mod windows_board_tests {
             pin_limiter: std::sync::Mutex::new(crate::remote::pin::PinRateLimiter::new()),
             global_pin_limiter: std::sync::Mutex::new(crate::remote::pin::PinRateLimiter::global()),
             pin_source: Box::new(|| Some("1234".into())),
-            now_source: Box::new(|| chrono::Utc::now().timestamp_millis()),
+            now_source: std::sync::Arc::new(|| chrono::Utc::now().timestamp_millis()),
             via_hosts_source: Box::new(|| None),
             rate_bucket_channels_source: Box::new(Vec::new),
             injector: std::sync::Arc::new(crate::inject::engine::RealInjector),
@@ -33396,7 +33400,7 @@ mod windows_board_tests {
             pin_limiter: std::sync::Mutex::new(crate::remote::pin::PinRateLimiter::new()),
             global_pin_limiter: std::sync::Mutex::new(crate::remote::pin::PinRateLimiter::global()),
             pin_source: Box::new(|| Some("1234".into())),
-            now_source: Box::new(|| chrono::Utc::now().timestamp_millis()),
+            now_source: std::sync::Arc::new(|| chrono::Utc::now().timestamp_millis()),
             via_hosts_source: Box::new(|| None),
             rate_bucket_channels_source: Box::new(Vec::new),
             injector: std::sync::Arc::new(crate::inject::engine::RealInjector),

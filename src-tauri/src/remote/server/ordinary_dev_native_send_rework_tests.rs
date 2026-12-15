@@ -2086,13 +2086,14 @@ async fn ordinary_dev_native_send_rework_flow_get_session_source_does_not_block_
     let mut remote_state = Arc::try_unwrap(base_state)
         .unwrap_or_else(|_| panic!("新构造的 RemoteState 尚无其它引用，必须能取出所有权"));
     let slow_sessions = sessions.clone();
-    remote_state.fresh_session_source = Box::new(move || {
+    remote_state.fresh_session_snapshot = Box::new(move |_| {
         std::thread::sleep(Duration::from_millis(400));
         crate::session::SessionsResponse {
             sessions: slow_sessions.clone(),
             total_count: slow_sessions.len(),
             waiting_count: 0,
         }
+        .into()
     });
     f.app = crate::remote::server::router(Arc::new(remote_state));
 

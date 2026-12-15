@@ -1914,7 +1914,7 @@ async fn synthetic_events(
     // 先订阅、后取快照（与生产端点同一顺序纪律）。
     let rx = (source.transitions)();
     let device = super::gate::extract_device(&headers).unwrap_or_default();
-    let (conn_guard, close_rx) = SseConnGuard::register(&st.sse_registry, &device);
+    let (conn_guard, close_rx) = SseConnGuard::register_for(&st.sse_registry, &device, 0);
     let snapshot_json = serde_json::to_string(&(source.snapshot)())
         .unwrap_or_else(|_| "{\"sessions\":[],\"totalCount\":0,\"waitingCount\":0}".to_string());
     // 负例装配的附加帧判据（缺省 None = 恒真）：克隆进流闭包，帧必须**真正
@@ -3166,7 +3166,19 @@ fn scoped_dev_remote_state(
     Arc::new(RemoteState {
         // A 专用会话源：只返回批准的 A，零通用扫描、零补扫请求。
         session_source: Box::new(move || a_for_sessions.a_session_source()),
-        fresh_session_source: Box::new(move || a_for_fresh.a_session_source()),
+        board_snapshot_source: None,
+        fresh_session_snapshot: Box::new(move |_| crate::adapter::scan_bus::FreshSnapshot {
+            data: a_for_fresh.a_session_source(),
+            window_creations: Default::default(),
+            version: 0,
+            epoch: 0,
+            degraded: false,
+            scanned_at: std::time::Instant::now(),
+            relay_observations: Vec::new(),
+        }),
+        confirm_source: Box::new(|_, _, _| {
+            Err("codex_native_dev_confirm_source_disabled".into())
+        }),
         pairing_counter: Box::new(|| Vec::new()),
         board_hidden_ids: Box::new(Vec::new),
         board_hidden_hide: Arc::new(|_| 0),
@@ -4509,7 +4521,7 @@ pub(crate) fn test_remote_state_with_native_hub(
         pin_limiter: std::sync::Mutex::new(crate::remote::pin::PinRateLimiter::new()),
         global_pin_limiter: std::sync::Mutex::new(crate::remote::pin::PinRateLimiter::global()),
         pin_source: Box::new(|| Some("1234".to_string())),
-        now_source: Box::new(|| chrono::Utc::now().timestamp_millis()),
+        now_source: std::sync::Arc::new(|| chrono::Utc::now().timestamp_millis()),
         via_hosts_source: Box::new(|| None),
         rate_bucket_channels_source: Box::new(Vec::new),
         home_source: Box::new(|| None),
@@ -10117,6 +10129,7 @@ pub(crate) mod tests {
                 Ok(crate::remote::content::MessagesPage {
                     older_before: None,
                     dsh_model_summary: None,
+                    codex_saved_source: None,
                     messages,
                     truncated: false,
                     cwd: None,
@@ -16295,6 +16308,7 @@ pub(crate) mod tests {
             Ok(crate::remote::content::MessagesPage {
                 older_before: None,
                 dsh_model_summary: None,
+                codex_saved_source: None,
                 messages: vec![crate::remote::content::SessionMessage {
                     media: Vec::new(),
                     blocks: Vec::new(),
@@ -17226,6 +17240,7 @@ pub(crate) mod tests {
             Ok(crate::remote::content::MessagesPage {
                 older_before: None,
                 dsh_model_summary: None,
+                codex_saved_source: None,
                 messages: vec![crate::remote::content::SessionMessage {
                     media: Vec::new(),
                     blocks: Vec::new(),
@@ -21433,6 +21448,7 @@ pub(crate) mod tests {
                 Ok(crate::remote::content::MessagesPage {
                     older_before: None,
                     dsh_model_summary: None,
+                    codex_saved_source: None,
                     messages: vec![crate::remote::content::SessionMessage {
                         media: Vec::new(),
                         blocks: Vec::new(),
@@ -21520,6 +21536,7 @@ pub(crate) mod tests {
                     Ok(crate::remote::content::MessagesPage {
                         older_before: None,
                         dsh_model_summary: None,
+                        codex_saved_source: None,
                         messages: vec![crate::remote::content::SessionMessage {
                             media: Vec::new(),
                             blocks: Vec::new(),
@@ -22455,6 +22472,7 @@ pub(crate) mod tests {
             Ok(crate::remote::content::MessagesPage {
                 older_before: None,
                 dsh_model_summary: None,
+                codex_saved_source: None,
                 messages: vec![crate::remote::content::SessionMessage {
                     media: Vec::new(),
                     blocks: Vec::new(),
@@ -42206,6 +42224,7 @@ pub(crate) mod tests {
             Ok(crate::remote::content::MessagesPage {
                 older_before: None,
                 dsh_model_summary: None,
+                codex_saved_source: None,
                 messages: vec![crate::remote::content::SessionMessage {
                     media: Vec::new(),
                     blocks: Vec::new(),

@@ -1919,6 +1919,7 @@ mod tests {
             cwd: None,
             older_before: None,
             dsh_model_summary: None,
+            codex_saved_source: None,
         }
     }
 
@@ -2250,6 +2251,7 @@ mod tests {
             cwd: None,
             older_before: None,
             dsh_model_summary: None,
+            codex_saved_source: None,
         };
         assert_eq!(
             confirm_evidence(&page, &baseline, "target"),

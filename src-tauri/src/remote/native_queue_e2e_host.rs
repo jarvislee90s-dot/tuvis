@@ -372,6 +372,7 @@ fn message(seq: i64, role: &str, text: &str) -> super::content::SessionMessage {
         kind: role.into(),
         content: text.into(),
         ts: Some(chrono::Utc::now().timestamp_millis()),
+        event_id: None,
         tool_name: None,
         tool_args: None,
         collapsed: false,
@@ -406,6 +407,7 @@ fn session() -> crate::session::Session {
         unread_turned_green_at_ms: None,
         dsh_instance_id: None,
         dsh_subagent: None,
+        turn_termination: crate::session::TurnTermination::Unknown,
     }
 }
 
@@ -427,17 +429,29 @@ fn build_state(store: &DeviceStore, home: PathBuf, messages: Messages) -> Arc<Re
                 waiting_count: 0,
             }
         }),
-        fresh_session_source: Box::new(move || crate::session::SessionsResponse {
-            sessions: sessions.clone(),
-            total_count: sessions.len(),
-            waiting_count: 0,
+        confirm_source: Box::new(|_, _, _| {
+            Err("native_queue_e2e_confirm_source_disabled".into())
+        }),
+        board_snapshot_source: None,
+        fresh_session_snapshot: Box::new(move |_| crate::adapter::scan_bus::FreshSnapshot {
+            data: crate::session::SessionsResponse {
+                sessions: sessions.clone(),
+                total_count: sessions.len(),
+                waiting_count: 0,
+            },
+            window_creations: Default::default(),
+            version: 0,
+            epoch: 0,
+            degraded: false,
+            scanned_at: std::time::Instant::now(),
+            relay_observations: Vec::new(),
         }),
         store: store.clone(),
         injector: Arc::new(crate::inject::engine::RealInjector),
         resume_spawner: Arc::new(|_: &crate::inject::resume::SpawnSpec| Ok(())),
         create_hub: Arc::new(CreateTaskHub::stub()),
         archive_source: Box::new(Vec::new),
-        archive_delete: Arc::new(|_: Option<&str>| 0usize),
+        archive_delete: Arc::new(|_: Option<&crate::database::ArchiveDeleteTarget>| 0usize),
         confirm_probe: Arc::new(|_, _, _| true),
         dialog_probe: Arc::new(|_, _| None),
         screen_probe: Arc::new(|_, _| None),

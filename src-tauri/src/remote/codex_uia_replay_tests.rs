@@ -194,6 +194,7 @@ fn replay_session() -> crate::session::Session {
         unread_turned_green_at_ms: None,
         dsh_instance_id: None,
         dsh_subagent: None,
+        turn_termination: crate::session::TurnTermination::Unknown,
     }
 }
 
@@ -217,17 +218,22 @@ fn replay_state_with_hub_and_sessions(
                 waiting_count: 0,
             }
         }),
-        fresh_session_source: Box::new(move || crate::session::SessionsResponse {
-            sessions: sessions.clone(),
-            total_count: sessions.len(),
-            waiting_count: 0,
+        confirm_source: Box::new(|_, _, _| Err("test confirm disabled".into())),
+        board_snapshot_source: None,
+        fresh_session_snapshot: Box::new(move |_| {
+            crate::session::SessionsResponse {
+                sessions: sessions.clone(),
+                total_count: sessions.len(),
+                waiting_count: 0,
+            }
+            .into()
         }),
         store: store.clone(),
         injector: Arc::new(crate::inject::engine::RealInjector),
         resume_spawner: Arc::new(|_: &crate::inject::resume::SpawnSpec| Ok(())),
         create_hub: Arc::new(CreateTaskHub::stub()),
         archive_source: Box::new(Vec::new),
-        archive_delete: Arc::new(|_: Option<&str>| 0usize),
+        archive_delete: Arc::new(|_: Option<&crate::database::ArchiveDeleteTarget>| 0usize),
         confirm_probe: Arc::new(|_, _, _| true),
         dialog_probe: Arc::new(|_, _| None),
         screen_probe: Arc::new(|_, _| None),

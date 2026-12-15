@@ -658,6 +658,8 @@ fn nq_candidate_snapshot() -> Arc<Snapshot> {
         degraded,
         scanned_at: Instant::now(),
         data,
+        relay_observations: Vec::new(),
+        window_creations: std::collections::HashMap::new(),
     })
 }
 
@@ -5210,6 +5212,9 @@ mod nq_desktop_snapshot_dispatch_tests {
     impl EmptyWalkGuard {
         fn arm() -> Self {
             set_scan_walk_override_for_test(Some(Box::new(|| crate::adapter::WalkedScan {
+                persisted_clears: None,
+                spool_groups: Vec::new(),
+                pending_clears: std::collections::HashSet::new(),
                 sessions: vec![],
                 raw_sessions: vec![],
                 suppressed_conflict_ids: std::collections::HashSet::new(),
@@ -5219,6 +5224,8 @@ mod nq_desktop_snapshot_dispatch_tests {
                 hook_events: std::collections::HashMap::new(),
                 workbuddy_compensation:
                     crate::monitor::workbuddy_parser::WorkbuddyCompensationPlan::empty(),
+                #[cfg(windows)]
+                window_creations: std::collections::HashMap::new(),
             })));
             Self
         }

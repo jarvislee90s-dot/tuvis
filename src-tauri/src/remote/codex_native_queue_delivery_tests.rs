@@ -46,6 +46,7 @@ fn session() -> crate::session::Session {
         unread_turned_green_at_ms: None,
         dsh_instance_id: None,
         dsh_subagent: None,
+        turn_termination: crate::session::TurnTermination::Unknown,
     }
 }
 
@@ -70,21 +71,26 @@ fn state(
                 waiting_count: 0,
             }
         }),
-        fresh_session_source: Box::new(move || crate::session::SessionsResponse {
-            sessions: sessions.clone(),
-            total_count: sessions.len(),
-            waiting_count: 0,
+        confirm_source: Box::new(|_, _, _| Err("test confirm disabled".into())),
+        board_snapshot_source: None,
+        fresh_session_snapshot: Box::new(move |_| {
+            crate::session::SessionsResponse {
+                sessions: sessions.clone(),
+                total_count: sessions.len(),
+                waiting_count: 0,
+            }
+            .into()
         }),
         store: store.clone(),
         injector: Arc::new(crate::inject::engine::RealInjector),
         resume_spawner: Arc::new(|_: &crate::inject::resume::SpawnSpec| Ok(())),
         create_hub: Arc::new(CreateTaskHub::stub()),
         archive_source: Box::new(Vec::new),
-        archive_delete: Arc::new(|_: Option<&str>| 0usize),
+        archive_delete: Arc::new(|_: Option<&crate::database::ArchiveDeleteTarget>| 0usize),
         confirm_probe: Arc::new(|_, _, _| true),
         dialog_probe: Arc::new(|_, _| None),
         screen_probe: Arc::new(|_, _| None),
-        host_source: Box::new(|| serde_json::Value::Null),
+        host_source: Box::new(|| serde_json::json!({"host": {"hostId": "test-host-stable"}})),
         message_source: Box::new(|_, _, _| Err("测试桩：不读内容".to_string())),
         path_source: Box::new(|_, _, _| (Vec::new(), false)),
         watcher_tx: tokio::sync::broadcast::channel(64).0,
@@ -376,7 +382,7 @@ async fn issue(f: &Fixture, jar: &str) -> Value {
     v
 }
 async fn post(f: &Fixture, jar: &str, v: &Value, thread: &str) -> (StatusCode, Value) {
-    request(&f.app,"POST","/m/api/v1/session-send",jar,Some(json!({"sessionId":thread,"text":"synthetic","actionId":v["actionId"],"actionTicket":v["actionTicket"],"codexRoute":nq::ROUTE}))).await
+    request(&f.app,"POST","/m/api/v1/session-send",jar,Some(json!({"sessionId":thread,"text":"synthetic","expectedHostId":"test-host-stable","agentType":"codex","actionId":v["actionId"],"actionTicket":v["actionTicket"],"codexRoute":nq::ROUTE}))).await
 }
 
 struct Scripted {
@@ -525,7 +531,7 @@ async fn codex_native_queue_delivery_concurrent_same_id_and_payload_conflict() {
     assert!(f.calls.load(Ordering::SeqCst) <= 1);
     assert_eq!(f.action_count(), 1);
     assert_eq!(a.1, b.1);
-    let (status, c) = request(&f.app,"POST","/m/api/v1/session-send",&j,Some(json!({"sessionId":THREAD_A,"text":"changed","actionId":v["actionId"],"actionTicket":v["actionTicket"],"codexRoute":nq::ROUTE}))).await;
+    let (status, c) = request(&f.app,"POST","/m/api/v1/session-send",&j,Some(json!({"sessionId":THREAD_A,"text":"changed","expectedHostId":"test-host-stable","agentType":"codex","actionId":v["actionId"],"actionTicket":v["actionTicket"],"codexRoute":nq::ROUTE}))).await;
     assert_eq!(status, StatusCode::CONFLICT);
     assert_eq!(c["error"], "action_payload_conflict");
     f.calls(1);

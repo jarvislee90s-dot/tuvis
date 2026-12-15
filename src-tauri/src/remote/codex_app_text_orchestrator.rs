@@ -1752,6 +1752,7 @@ mod tests {
             unread_turned_green_at_ms: None,
             dsh_instance_id: None,
             dsh_subagent: None,
+            turn_termination: crate::session::TurnTermination::Unknown,
         }
     }
 

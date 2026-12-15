@@ -155,6 +155,7 @@ fn session() -> crate::session::Session {
         unread_turned_green_at_ms: None,
         dsh_instance_id: None,
         dsh_subagent: None,
+        turn_termination: crate::session::TurnTermination::Unknown,
     }
 }
 
@@ -188,21 +189,26 @@ fn state_with_now_source(
                 waiting_count: 0,
             }
         }),
-        fresh_session_source: Box::new(move || crate::session::SessionsResponse {
-            sessions: sessions.clone(),
-            total_count: sessions.len(),
-            waiting_count: 0,
+        confirm_source: Box::new(|_, _, _| Err("test confirm disabled".into())),
+        board_snapshot_source: None,
+        fresh_session_snapshot: Box::new(move |_| {
+            crate::session::SessionsResponse {
+                sessions: sessions.clone(),
+                total_count: sessions.len(),
+                waiting_count: 0,
+            }
+            .into()
         }),
         store: store.clone(),
         injector: Arc::new(crate::inject::engine::RealInjector),
         resume_spawner: Arc::new(|_: &crate::inject::resume::SpawnSpec| Ok(())),
         create_hub: Arc::new(CreateTaskHub::stub()),
         archive_source: Box::new(Vec::new),
-        archive_delete: Arc::new(|_: Option<&str>| 0usize),
+        archive_delete: Arc::new(|_: Option<&crate::database::ArchiveDeleteTarget>| 0usize),
         confirm_probe: Arc::new(|_, _, _| true),
         dialog_probe: Arc::new(|_, _| None),
         screen_probe: Arc::new(|_, _| None),
-        host_source: Box::new(|| serde_json::Value::Null),
+        host_source: Box::new(|| serde_json::json!({"host": {"hostId": "test-host-stable"}})),
         message_source: Box::new(|_, _, _| Err("测试桩：不读内容".to_string())),
         path_source: Box::new(|_, _, _| (Vec::new(), false)),
         watcher_tx: tokio::sync::broadcast::channel(64).0,
@@ -628,7 +634,7 @@ async fn issue(f: &Fixture, jar: &str) -> Value {
     v
 }
 async fn post(f: &Fixture, jar: &str, v: &Value, thread: &str) -> (StatusCode, Value) {
-    request(&f.app,"POST","/m/api/v1/session-send",jar,Some(json!({"sessionId":thread,"text":"synthetic","actionId":v["actionId"],"actionTicket":v["actionTicket"],"codexRoute":nq::ROUTE}))).await
+    request(&f.app,"POST","/m/api/v1/session-send",jar,Some(json!({"sessionId":thread,"text":"synthetic","expectedHostId":"test-host-stable","agentType":"codex","actionId":v["actionId"],"actionTicket":v["actionTicket"],"codexRoute":nq::ROUTE}))).await
 }
 
 #[tokio::test]
@@ -932,7 +938,7 @@ async fn codex_native_queue_admission_post_generation_changed() {
 }
 
 async fn ipc_post(f: &Fixture, jar: &str, extra: Value) -> (StatusCode, Value) {
-    let mut body = json!({"sessionId":THREAD_A,"text":"synthetic","actionId":"ipc-test","codexRoute":"desktop_ipc"});
+    let mut body = json!({"sessionId":THREAD_A,"text":"synthetic","expectedHostId":"test-host-stable","agentType":"codex","actionId":"ipc-test","codexRoute":"desktop_ipc"});
     body.as_object_mut()
         .unwrap()
         .extend(extra.as_object().unwrap().clone());
@@ -1097,7 +1103,7 @@ async fn codex_native_queue_admission_red_conflicting_candidates() {
         Some("desktop_ipc"),
         None,
     ] {
-        let mut body = json!({"sessionId":THREAD_A,"text":"synthetic"});
+        let mut body = json!({"sessionId":THREAD_A,"text":"synthetic","expectedHostId":"test-host-stable","agentType":"codex"});
         if let Some(route) = route {
             body["codexRoute"] = json!(route);
         }
@@ -1401,7 +1407,7 @@ async fn codex_native_queue_admission_red_messages_instance_forbidden() {
         &f.app,
         "GET",
         &format!(
-            "/m/api/v1/session-messages?agent_type=codex&session_id={THREAD_A}&instanceId=other"
+            "/m/api/v1/session-messages?agent_type=codex&session_id={THREAD_A}&instanceId=other&expected_host_id=test-host-stable"
         ),
         &j,
         None,
@@ -1528,7 +1534,7 @@ async fn codex_native_queue_admission_red_messages_cli_not_returned() {
     let (s, v) = request(
         &app,
         "GET",
-        &format!("/m/api/v1/session-messages?agent_type=codex&session_id={THREAD_A}"),
+        &format!("/m/api/v1/session-messages?agent_type=codex&session_id={THREAD_A}&expected_host_id=test-host-stable"),
         &j,
         None,
     )
@@ -1552,7 +1558,7 @@ async fn codex_native_queue_admission_red_post_non_codex_same_id() {
     other.agent_type = crate::session::AgentType::Claude;
     let app = crate::remote::server::router(state(&store, vec![other]));
     let n = f.counts();
-    let body = json!({"sessionId":THREAD_A,"text":"synthetic","actionId":ticket["actionId"],"actionTicket":ticket["actionTicket"],"codexRoute":nq::ROUTE});
+    let body = json!({"sessionId":THREAD_A,"text":"synthetic","expectedHostId":"test-host-stable","agentType":"claude","actionId":ticket["actionId"],"actionTicket":ticket["actionTicket"],"codexRoute":nq::ROUTE});
     let (status, response) =
         request(&app, "POST", "/m/api/v1/session-send", &jar, Some(body)).await;
     f.unchanged(n);
@@ -1688,7 +1694,7 @@ async fn codex_native_queue_admission_red_wrong_store_all_gate_routes() {
     .unwrap();
     let before = f.business_snapshot();
     let mut errors = Vec::new();
-    let body = json!({"sessionId":THREAD_A,"text":"synthetic","actionId":ticket["actionId"],"actionTicket":ticket["actionTicket"],"codexRoute":nq::ROUTE});
+    let body = json!({"sessionId":THREAD_A,"text":"synthetic","expectedHostId":"test-host-stable","agentType":"claude","actionId":ticket["actionId"],"actionTicket":ticket["actionTicket"],"codexRoute":nq::ROUTE});
     for (method, uri, body) in [
         ("GET", "/m/api/v1/pair/status", None),
         ("GET", "/m/api/v1/sessions", None),
@@ -1864,7 +1870,7 @@ async fn codex_native_queue_admission_red_app_messages_reject_same_id_cli_rollou
     let (s, v) = request(
         &app,
         "GET",
-        &format!("/m/api/v1/session-messages?agent_type=codex&session_id={THREAD_A}"),
+        &format!("/m/api/v1/session-messages?agent_type=codex&session_id={THREAD_A}&expected_host_id=test-host-stable"),
         &jar,
         None,
     )
@@ -1939,7 +1945,7 @@ async fn app_source_case(source: &str, archived: i64, originator: &str, allowed:
     let (status, body) = request(
         &app,
         "GET",
-        &format!("/m/api/v1/session-messages?agent_type=codex&session_id={THREAD_A}"),
+        &format!("/m/api/v1/session-messages?agent_type=codex&session_id={THREAD_A}&expected_host_id=test-host-stable"),
         &jar,
         None,
     )
@@ -2409,7 +2415,7 @@ async fn codex_native_queue_admission_red_object_meta_source_rejected() {
     let (status, body) = request(
         &app,
         "GET",
-        &format!("/m/api/v1/session-messages?agent_type=codex&session_id={THREAD_A}"),
+        &format!("/m/api/v1/session-messages?agent_type=codex&session_id={THREAD_A}&expected_host_id=test-host-stable"),
         &jar,
         None,
     )
@@ -2553,11 +2559,10 @@ async fn codex_native_queue_admission_red_get_ipc_approved_key_differs_from_roll
     old_action(&f, "queued-action", &id, 0);
     Connection::open(&f.path).unwrap().execute("UPDATE codex_actions SET state='queued', route='desktop_ipc' WHERE action_id='queued-action'", []).unwrap();
     for (paused, expected) in [(&key, true), (&other, false)] {
-        crate::database::dao::codex_actions::clear_queue_pause_conn(
-            &Connection::open(&f.path).unwrap(),
-            THREAD_A,
-        )
-        .unwrap();
+        Connection::open(&f.path)
+            .unwrap()
+            .execute("DELETE FROM codex_queue_pause WHERE thread_id=?1", [THREAD_A])
+            .unwrap();
         let store = DeviceStore::Owned(Arc::new(Mutex::new(Connection::open(&f.path).unwrap())));
         let mut st = state(&store, vec![session()]);
         let path = home.path().to_string_lossy().into_owned();
@@ -2710,7 +2715,7 @@ async fn unknown_originator_case(source: &str, archived: i64, originator: &str, 
     let (status, body) = request(
         &app,
         "GET",
-        &format!("/m/api/v1/session-messages?agent_type=codex&session_id={THREAD_A}"),
+        &format!("/m/api/v1/session-messages?agent_type=codex&session_id={THREAD_A}&expected_host_id=test-host-stable"),
         &jar,
         None,
     )
@@ -3556,7 +3561,7 @@ async fn codex_native_queue_admission_green_positive_ticket_delivery_history_rou
     let (status, messages) = request(
         &f.app,
         "GET",
-        &format!("/m/api/v1/session-messages?agent_type=codex&session_id={THREAD_A}"),
+        &format!("/m/api/v1/session-messages?agent_type=codex&session_id={THREAD_A}&expected_host_id=test-host-stable"),
         &j,
         None,
     )

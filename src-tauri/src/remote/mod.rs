@@ -11036,6 +11036,7 @@ mod nq_a_only_source_tests {
                 unread_turned_green_at_ms: None,
                 dsh_instance_id: None,
                 dsh_subagent: None,
+                turn_termination: crate::session::TurnTermination::Unknown,
             })
             .collect(),
             total_count: 2,
@@ -11086,7 +11087,7 @@ mod nq_a_only_source_tests {
         crate::adapter::scan_bus::reset_for_test();
         crate::adapter::scan_bus::publish_for_test(generic_scan_snapshot);
         let st = state_for_test();
-        let action = (st.fresh_session_source)();
+        let action = st.fresh_session_source();
         assert_eq!(action.sessions.len(), 1, "动作路径只允许 A");
         assert_eq!(action.sessions[0].id, THREAD_A);
         assert!(!serde_json::to_string(&action).unwrap().contains(B_BODY));

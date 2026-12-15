@@ -63,6 +63,7 @@ fn session() -> crate::session::Session {
         unread_turned_green_at_ms: None,
         dsh_instance_id: None,
         dsh_subagent: None,
+        turn_termination: crate::session::TurnTermination::Unknown,
     }
 }
 
@@ -85,21 +86,26 @@ fn state(
                 waiting_count: 0,
             }
         }),
-        fresh_session_source: Box::new(move || crate::session::SessionsResponse {
-            sessions: sessions.clone(),
-            total_count: sessions.len(),
-            waiting_count: 0,
+        confirm_source: Box::new(|_, _, _| Err("test confirm disabled".into())),
+        board_snapshot_source: None,
+        fresh_session_snapshot: Box::new(move |_| {
+            crate::session::SessionsResponse {
+                sessions: sessions.clone(),
+                total_count: sessions.len(),
+                waiting_count: 0,
+            }
+            .into()
         }),
         store: store.clone(),
         injector: Arc::new(crate::inject::engine::RealInjector),
         resume_spawner: Arc::new(|_: &crate::inject::resume::SpawnSpec| Ok(())),
         create_hub: Arc::new(crate::remote::server::CreateTaskHub::stub()),
         archive_source: Box::new(Vec::new),
-        archive_delete: Arc::new(|_: Option<&str>| 0usize),
+        archive_delete: Arc::new(|_: Option<&crate::database::ArchiveDeleteTarget>| 0usize),
         confirm_probe: Arc::new(|_, _, _| true),
         dialog_probe: Arc::new(|_, _| None),
         screen_probe: Arc::new(|_, _| None),
-        host_source: Box::new(|| serde_json::Value::Null),
+        host_source: Box::new(|| serde_json::json!({"host": {"hostId": "test-host-stable"}})),
         message_source: Box::new(|_, _, _| Err("测试桩：不读内容".to_string())),
         path_source: Box::new(|_, _, _| (Vec::new(), false)),
         watcher_tx: tokio::sync::broadcast::channel(64).0,
@@ -612,6 +618,8 @@ async fn ordinary_dev_native_send_red_unhinted_get_then_post() {
         Some(json!({
             "sessionId": THREAD_A,
             "text": "synthetic ordinary dev",
+            "expectedHostId": "test-host-stable",
+            "agentType": "codex",
             "actionId": action_id,
             "actionTicket": token,
             "codexRoute": nq::ROUTE,
@@ -1179,6 +1187,8 @@ async fn post_nq(
         Some(json!({
             "sessionId": THREAD_A,
             "text": text,
+            "expectedHostId": "test-host-stable",
+            "agentType": "codex",
             "actionId": action_id,
             "actionTicket": ticket,
             "codexRoute": nq::ROUTE,
@@ -1501,6 +1511,8 @@ async fn ordinary_dev_native_send_p0_4_nq_ticket_cannot_switch_route() {
             Some(json!({
                 "sessionId": THREAD_A,
                 "text": "synthetic ordinary dev",
+                "expectedHostId": "test-host-stable",
+                "agentType": "codex",
                 "actionId": action_id,
                 "actionTicket": ticket,
                 "codexRoute": route,
@@ -1530,6 +1542,8 @@ async fn ordinary_dev_native_send_p0_4_nq_ticket_cannot_switch_route() {
         Some(json!({
             "sessionId": THREAD_A,
             "text": "synthetic ordinary dev",
+            "expectedHostId": "test-host-stable",
+            "agentType": "codex",
             "actionId": action_id,
             "actionTicket": ticket,
         })),
@@ -1649,7 +1663,7 @@ async fn get_messages(
     request(
         &f.app,
         "GET",
-        &format!("/m/api/v1/session-messages?agent_type=codex&session_id={THREAD_A}&{query}"),
+        &format!("/m/api/v1/session-messages?agent_type=codex&session_id={THREAD_A}&expected_host_id=test-host-stable&{query}"),
         jar,
         None,
     )
@@ -1898,6 +1912,8 @@ async fn ordinary_dev_native_send_wrong_card_existing_b_zero_dispatch() {
         Some(json!({
             "sessionId": THREAD_B,
             "text": "synthetic ordinary dev",
+            "expectedHostId": "test-host-stable",
+            "agentType": "codex",
             "actionId": action_id,
             "actionTicket": ticket,
             "codexRoute": nq::ROUTE,
@@ -1978,6 +1994,8 @@ async fn ordinary_dev_native_send_same_ticket_true_concurrent_single_dispatch() 
     let body = json!({
         "sessionId": THREAD_A,
         "text": "synthetic ordinary dev",
+        "expectedHostId": "test-host-stable",
+        "agentType": "codex",
         "actionId": action_id,
         "actionTicket": ticket,
         "codexRoute": nq::ROUTE,
@@ -2391,7 +2409,7 @@ async fn ordinary_dev_native_send_repair_task2_other_tool_zero_ordinary_takeover
         &f.app,
         "GET",
         &format!(
-            "/m/api/v1/session-messages?agent_type=claude&session_id={THREAD_A}&limit=10"
+            "/m/api/v1/session-messages?agent_type=claude&session_id={THREAD_A}&limit=10&expected_host_id=test-host-stable"
         ),
         &jar,
         None,
@@ -3113,6 +3131,8 @@ mod capability_policy {
             Some(json!({
                 "sessionId": THREAD_A,
                 "text": "synthetic ordinary dev",
+                "expectedHostId": "test-host-stable",
+                "agentType": "codex",
                 "actionId": "forged-capability-action",
                 "actionTicket": "forged-capability-ticket",
                 "codexRoute": nq::ROUTE,
