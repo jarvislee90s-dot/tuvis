@@ -67,6 +67,9 @@ function installFetch() {
     "fetch",
     vi.fn(async (input: RequestInfo | URL) => {
       const url = String(input);
+      if (url === "/m/api/v1/pair/status") {
+        return Response.json({ paired: true, approved: true, hostId: "local" });
+      }
       if (url.includes("/m/api/v1/host")) {
         return new Response(
           JSON.stringify({
@@ -230,4 +233,222 @@ describe("App 路由：看板卡片 ↔ 会话详情", () => {
     expect(screen.queryByText("hist-proj")).toBeNull(); // 历史页卸载
     expect(screen.getByText("demo-proj")).toBeTruthy(); // 看板数据原样（无需重拉）
   });
+});
+
+describe("同 Cookie 恢复批准不清手机草稿", () => {
+  /** 看板首拍正常 → 第二拍 403（唯一判废通道）→ 状态查询按 mode 分路。
+   *  记录所有非 GET 请求，验证恢复全程零自动 POST（不借恢复重发旧动作）。 */
+  function install403Then(mode: "pending" | "unpaired" | "timeout" | "stale") {
+    let statusCalls = 0;
+    let sessionCalls = 0;
+    let staleResolve: ((r: Response) => void) | null = null;
+    const writes: string[] = [];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        if (init?.method && init.method !== "GET") writes.push(`${init.method} ${url}`);
+        if (url === "/m/api/v1/pair/status") {
+          statusCalls += 1;
+          // mode=pending：第 2 拍 403 触发的状态查询与等待页首拍都返回待批准，
+          // 第 4 拍（2500ms 定时器）才批准；mode=timeout：第 2 拍永不返回，
+          // 由 onUnpaired 的 5s 看门狗进等待页；mode=unpaired：第 2 拍明确吊销。
+          if (statusCalls === 2 && mode === "timeout") {
+            return new Promise<Response>(() => {});
+          }
+          if (statusCalls === 2 && mode === "stale") {
+            // 旧查询挂起，恢复批准后再以 unpaired 迟到 —— 必须被序号门丢弃
+            return new Promise<Response>((resolve) => {
+              staleResolve = resolve;
+            });
+          }
+          if (
+            statusCalls === 2 ||
+            ((mode === "pending" || mode === "timeout" || mode === "stale") && statusCalls === 3) ||
+            (mode === "stale" && statusCalls === 4)
+          ) {
+            return new Response(
+              JSON.stringify(
+                mode === "unpaired"
+                  ? { error: "pairing_invalid" }
+                  : { paired: true, approved: false, hostId: "local" }
+              ),
+              { status: mode === "unpaired" ? 401 : 200 }
+            );
+          }
+          return new Response(JSON.stringify({ paired: true, approved: true, hostId: "local" }), {
+            status: 200,
+          });
+        }
+        if (url === "/m/api/v1/pair/pin") {
+          return Response.json({ ok: true, approved: true, hostId: "local" });
+        }
+        if (url.includes("/session-messages")) {
+          return Response.json({ messages: [] });
+        }
+        if (url.includes("/session-files")) {
+          return Response.json({ files: [], truncated: false });
+        }
+        if (url.includes("/session-subagents")) {
+          return Response.json({ subagents: [] });
+        }
+        if (url.includes("/m/api/v1/host")) {
+          return Response.json({
+            host: { name: "JARVIS-Mac", platform: "macos", version: "0.4.1" },
+            enabledTools: ["claude"],
+            installedTools: ["claude"],
+          });
+        }
+        if (url === "/m/api/v1/sessions") {
+          sessionCalls += 1;
+          return sessionCalls === 2 || (mode === "stale" && sessionCalls === 3)
+            ? new Response(null, { status: 403 })
+            : Response.json(okSessions([sessionFixture()]));
+        }
+        return Response.json({});
+      })
+    );
+    return {
+      writes,
+      resolveStale: (r: Response) => staleResolve?.(r),
+    };
+  }
+
+  // 假时钟下不用 findBy*（waitFor 不推进 vitest 时钟）：显式冲几帧微任务即可
+  const flush = async () => {
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+  };
+
+  const enterDetailWithDraft = async (text: string) => {
+    await flush();
+    await flush();
+    expect(screen.getByText("demo-proj")).toBeTruthy();
+    fireEvent.click(screen.getByText("demo-proj").closest("li") as HTMLLIElement);
+    await flush();
+    const input = screen.getByTestId("composer-input");
+    fireEvent.change(input, { target: { value: text } });
+    expect(input).toHaveValue(text);
+  };
+
+  it("403 → 待批准 → 同 Cookie 恢复批准：原草稿仍在、零 POST、不重发旧动作", async () => {
+    vi.useFakeTimers();
+    vi.stubGlobal("EventSource", undefined); // 无 SSE → 3s 轮询，403 是唯一判废通道
+    const { writes } = install403Then("pending");
+    render(<App />);
+    await enterDetailWithDraft("原 A 草稿");
+
+    // 第二拍 403 → 状态查询返回待批准 → 等待页（Cookie/草稿保留）
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(3000);
+    });
+    await flush();
+    expect(screen.getByTestId("pair-pending")).toBeTruthy();
+
+    // PairPage 最小状态轮询读到批准 → 同 Cookie 恢复
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(2500);
+    });
+    await flush();
+    await flush();
+    expect(screen.getByText("demo-proj")).toBeTruthy();
+    expect(screen.queryByTestId("pair-pending")).toBeNull();
+
+    // 重新进入 A：草稿原样保留，全程未自动 POST
+    fireEvent.click(screen.getByText("demo-proj").closest("li") as HTMLLIElement);
+    await flush();
+    expect(screen.getByTestId("composer-input")).toHaveValue("原 A 草稿");
+    expect(writes).toEqual([]);
+  }, 20000);
+
+  it("403 → 状态查询超时 → 同 Cookie 恢复批准同样保留原草稿、零 POST", async () => {
+    vi.useFakeTimers();
+    vi.stubGlobal("EventSource", undefined);
+    const { writes } = install403Then("timeout");
+    render(<App />);
+    await enterDetailWithDraft("超时前草稿");
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(3000);
+    });
+    // 状态查询挂死：5s 看门狗进等待页（不判吊销、不清草稿）
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(5000);
+    });
+    await flush();
+    expect(screen.getByTestId("pair-pending")).toBeTruthy();
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(2500);
+    });
+    await flush();
+    await flush();
+    expect(screen.getByText("demo-proj")).toBeTruthy();
+    fireEvent.click(screen.getByText("demo-proj").closest("li") as HTMLLIElement);
+    await flush();
+    expect(screen.getByTestId("composer-input")).toHaveValue("超时前草稿");
+    expect(writes).toEqual([]);
+  }, 20000);
+
+  it("恢复批准后迟到的旧状态响应不得撤销新配对或清原草稿", async () => {
+    vi.useFakeTimers();
+    vi.stubGlobal("EventSource", undefined);
+    const { writes, resolveStale } = install403Then("stale");
+    render(<App />);
+    await enterDetailWithDraft("不可被迟到响应清掉的草稿");
+
+    // 两拍 403：首拍状态查询挂起，次拍返回待批准 → 等待页
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(6000);
+    });
+    await flush();
+    expect(screen.getByTestId("pair-pending")).toBeTruthy();
+
+    // 同 Cookie 恢复批准
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(2500);
+    });
+    await flush();
+    await flush();
+    expect(screen.getByText("demo-proj")).toBeTruthy();
+
+    // 旧查询的 unpaired 迟到：seq 门丢弃，不回 PIN、不清草稿
+    await act(async () => {
+      resolveStale(new Response(JSON.stringify({ error: "pairing_invalid" }), { status: 401 }));
+      await Promise.resolve();
+    });
+    expect(screen.queryByTestId("pin-input")).toBeNull();
+    expect(screen.getByText("demo-proj")).toBeTruthy();
+    fireEvent.click(screen.getByText("demo-proj").closest("li") as HTMLLIElement);
+    await flush();
+    expect(screen.getByTestId("composer-input")).toHaveValue("不可被迟到响应清掉的草稿");
+    expect(writes).toEqual([]);
+  }, 20000);
+
+  it("真正的新 PIN 配对不继承旧配对草稿或动作", async () => {
+    vi.useFakeTimers();
+    vi.stubGlobal("EventSource", undefined);
+    const { writes } = install403Then("unpaired");
+    render(<App />);
+    await enterDetailWithDraft("旧配对草稿");
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(3000);
+    });
+    await flush();
+    const pinInput = screen.getByTestId("pin-input");
+    fireEvent.change(pinInput, { target: { value: "4827" } });
+    fireEvent.click(screen.getByRole("button", { name: "进入看板" }));
+    await flush();
+    await flush();
+    expect(screen.getByText("demo-proj")).toBeTruthy();
+
+    fireEvent.click(screen.getByText("demo-proj").closest("li") as HTMLLIElement);
+    await flush();
+    expect(screen.getByTestId("composer-input")).toHaveValue("");
+    // 只有 /pair/pin 这一笔新凭据写入；旧草稿没有被借机重发
+    expect(writes).toEqual(["POST /m/api/v1/pair/pin"]);
+  }, 20000);
 });

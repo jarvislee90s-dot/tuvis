@@ -1988,6 +1988,9 @@ describe("SessionDetail：活状态流（T1）", () => {
       "fetch",
       vi.fn(async (input: RequestInfo | URL) => {
         const url = String(input);
+        if (url === "/m/api/v1/pair/status") {
+          return Response.json({ paired: true, approved: true, hostId: "local" });
+        }
         if (url.includes("/session-messages")) {
           messagesCalls += 1;
           return new Response(

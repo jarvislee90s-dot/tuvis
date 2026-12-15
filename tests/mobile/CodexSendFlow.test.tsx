@@ -14,6 +14,7 @@
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import MessageComposer from "@/mobile/MessageComposer";
+import CodexSendRecoveryPanel from "@/mobile/CodexSendRecovery";
 import CodexQueuePanel from "@/mobile/CodexQueuePanel";
 import type { SendInfo } from "@/mobile/api";
 
@@ -114,6 +115,9 @@ const forceBodies: string[] = [];
 const queueResumeBodies: string[] = [];
 
 beforeEach(() => {
+  // UIA 未决动作锚（tuvis:uia-action:<session.id>）跨用例会污染：上一用例的
+  // maybeSubmitted 会锁住下一用例的发送入口。每条用例从干净锚开始。
+  localStorage.clear();
   routes = {};
   releaseSend = null;
   hangingSends = [];
@@ -2080,11 +2084,28 @@ describe("B6 X0 后到送达证据", () => {
     installActionStatus(read, observeSignal);
     const view = render(<MessageComposer session={{ id: "sess-1" }} />);
     await flushAsync();
+    // 真实 POST 建立待确认锚（断言 postCount()=1 不删；本用例验证换会话不新发消息）
     const actionId = await sendToRecovery("保持动作标识并切换会话");
     const oldPanel = screen.getByTestId("codex-recovery-panel");
     expect(observeSignal.mock.calls[0][0].aborted).toBe(false);
 
-    view.rerender(<MessageComposer session={{ id: "sess-2" }} />);
+    // 模拟 SessionDetail 换会话：旧 composer 卸载（其面板轮询 effect cleanup
+    // 必须 abort 旧 GET），新会话按 key=[session.id, actionId] 重挂同一待确认面板。
+    // 完整 MessageComposer 无 key rerender 会让 currentTargetIdentityRef 停在
+    // sess-1，新会话 send-info 被归属守卫作废，空 DOM 上断言虚假通过——因此
+    // 新会话侧直接挂 CodexSendRecoveryPanel（生产侧由 MessageComposer 同款 key 重挂）。
+    view.unmount();
+    render(
+      <CodexSendRecoveryPanel
+        key={JSON.stringify(["sess-2", actionId])}
+        sessionId="sess-2"
+        actionId={actionId}
+        text="保持动作标识并切换会话"
+        initialReasonCode={null}
+        onRetryNewAction={() => undefined}
+        onReportIssue={() => undefined}
+      />
+    );
     await flushAsync();
     expect(screen.getByTestId("codex-recovery-panel")).not.toBe(oldPanel);
     expect(panelActionShort()).toBe(actionId.slice(0, 8));

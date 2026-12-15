@@ -589,7 +589,7 @@ describe("SessionDetail：F02 DSH 未决发送", () => {
     expect(host.hostEffects).toEqual(host.posts);
   });
 
-  it("分屏重挂丢失附件标记后，重按相同正文不会创建新动作", async () => {
+  it("分屏重挂保留附件标记，重按相同正文不会创建新动作", async () => {
     const host = installHost();
     await act(async () => {
       render(detail());
@@ -599,8 +599,8 @@ describe("SessionDetail：F02 DSH 未决发送", () => {
     expect(screen.getByTestId(/^attach-chip-/)).toBeVisible();
 
     await openFileSplit();
-    // 不是用户主动移除附件；重挂重建了 Composer，正文仍然是同一份。
-    expect(screen.queryByTestId(/^attach-chip-/)).toBeNull();
+    // Composer 重挂后，受控附件和正文仍然是同一份。
+    expect(screen.getByTestId(/^attach-chip-/)).toBeVisible();
     expect(host.posts).toEqual([original]);
 
     await expectSameActionOnRetry(host, original);

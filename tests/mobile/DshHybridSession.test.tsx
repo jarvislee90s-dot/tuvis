@@ -104,6 +104,8 @@ beforeEach(() => {
       return json({ error: "instance_required" }, 409);
     }
     switch (url.pathname) {
+      case "/m/api/v1/pair/status":
+        return json({ paired: true, approved: true, hostId: "local" });
       case ENTRY:
         return json({ ticket });
       case "/m/api/v1/host":
@@ -172,6 +174,7 @@ afterEach(() => {
 async function openParent(session = parent) {
   selectedSession = session;
   render(<App />);
+  await waitFor(() => expect(() => MockEventSource.latest()).not.toThrow());
   act(() => MockEventSource.latest().emit("snapshot", snapshot([session])));
   const card = (await screen.findByText(session.projectName)).closest("li");
   expect(card).not.toBeNull();

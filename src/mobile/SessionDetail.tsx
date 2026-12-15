@@ -48,6 +48,13 @@ import AsyncQuestionGroupCard from "./AsyncQuestionGroupCard";
 import CodexOperationToolbar from "./CodexOperationToolbar";
 import CodexAdaptSheet from "./CodexAdaptSheet";
 import { codexAxStatusCopy } from "./codex-ax-status";
+import {
+  windowsCodexTextDiagnosticCopy,
+  windowsCodexTextEnvironmentCopy,
+  windowsCodexTextPresentationCopy,
+  windowsCodexTextPreferenceCopy,
+  windowsCodexTextReasonCopy,
+} from "@/lib/codex-windows-text-status";
 import QuestionSkipControls from "./QuestionSkipControls";
 import {
   fetchCodexAdaptStatus,
@@ -91,6 +98,10 @@ import BookmarkBar from "./BookmarkBar";
 import FilePanel, { type FilePanelEntry } from "./FilePanel";
 import FilePreview from "./FilePreview";
 import MessageComposer, {
+  digestUiaText,
+  uiaRecoveryKey,
+  uiaScopeConflicts,
+  desktopUiaStatusCopy,
   type ComposerAttachment,
   type ComposerDraftRequest,
 } from "./MessageComposer";
@@ -159,6 +170,8 @@ interface SessionDetailProps {
   onComposerDraftsChange?: import("react").Dispatch<
     import("react").SetStateAction<SessionComposerDraftMap>
   >;
+  /** UIA 未决锚同代判定：草稿宿主代际（App 每次挂载生成，刷新即不同）。 */
+  draftHostEpoch?: string;
   editDrafts?: SessionEditDraftMap;
   onEditDraftsChange?: import("react").Dispatch<
     import("react").SetStateAction<SessionEditDraftMap>
@@ -449,6 +462,153 @@ function groupCodexQuestions(questions: CodexAsyncQuestionView[]): CodexQuestion
   });
 }
 
+interface UiaHistoryObservation {
+  actionId: string;
+  ipcGeneration: string | null;
+  textDigest?: string;
+}
+
+function parseUiaHistoryObservation(raw: string | null): UiaHistoryObservation | null {
+  if (!raw) return null;
+  try {
+    if (!raw.startsWith("{")) return { actionId: raw, ipcGeneration: null };
+    const marker = JSON.parse(raw) as Partial<UiaHistoryObservation>;
+    return typeof marker.actionId === "string" &&
+      (typeof marker.ipcGeneration === "string" || marker.ipcGeneration === null)
+      ? {
+          actionId: marker.actionId,
+          ipcGeneration: marker.ipcGeneration,
+          textDigest: typeof marker.textDigest === "string" ? marker.textDigest : undefined,
+        }
+      : null;
+  } catch {
+    return null;
+  }
+}
+
+function readUiaHistoryObservations(key: string | null): UiaHistoryObservation[] {
+  if (!key) return [];
+  try {
+    const prefix = `${key}:observed:`;
+    const byAction = new Map<string, UiaHistoryObservation>();
+    const legacy = parseUiaHistoryObservation(localStorage.getItem(`${key}:observed`));
+    if (legacy) byAction.set(legacy.actionId, legacy);
+    for (let index = 0; index < localStorage.length; index++) {
+      const storageKey = localStorage.key(index);
+      if (!storageKey?.startsWith(prefix)) continue;
+      const marker = parseUiaHistoryObservation(localStorage.getItem(storageKey));
+      if (marker && storageKey === `${prefix}${marker.actionId}`)
+        byAction.set(marker.actionId, marker);
+    }
+    return [...byAction.values()];
+  } catch {
+    return [];
+  }
+}
+
+/** 正式消息的回合身份。优先 `turnId`；content.rs 的正式投影也可能用不参与渲染的
+ *  `turn` 证据块携带同一原生记录的 turnId（旧服务端两者都无）。取不到返回 null——
+ *  前端绝不从正文、时间或序号猜测回合身份。 */
+function formalMessageTurnId(message: { turnId?: string | null; blocks?: unknown }): string | null {
+  if (typeof message.turnId === "string" && message.turnId) return message.turnId;
+  if (!Array.isArray(message.blocks)) return null;
+  for (const block of message.blocks) {
+    if (!block || typeof block !== "object") continue;
+    const candidate = block as { kind?: unknown; turnId?: unknown };
+    if (candidate.kind === "turn" && typeof candidate.turnId === "string" && candidate.turnId)
+      return candidate.turnId;
+  }
+  return null;
+}
+
+function codexDraftKey(
+  identity: string,
+  scope: string | null,
+  form: string,
+  partial?: string | null
+): string {
+  return JSON.stringify([identity, scope, form, ...(partial == null ? [] : [partial])]);
+}
+
+/** 移稿只用于已经确认归属的键。显式空稿也有版本，不能按正文是否非空筛掉。 */
+function moveCodexDrafts(
+  previous: SessionComposerDraftMap,
+  mappings: string[][]
+): SessionComposerDraftMap {
+  let next = previous;
+  for (const [source, target] of mappings) {
+    const staged = previous[source];
+    let backupKey = `${source}:alternate`;
+    if (!staged && !previous[backupKey]?.text) continue;
+    if (next === previous) next = { ...previous };
+    const current = previous[target];
+    if (staged) {
+      next[target] = {
+        ...staged,
+        revision: Math.max(staged.revision, (current?.revision ?? -1) + 1),
+      };
+      delete next[source];
+    }
+    let destination = `${target}:alternate`;
+    while (next[destination]?.text) destination += ":next";
+    if (staged && current?.text) {
+      next[destination] = current;
+      destination += ":next";
+    }
+    while (previous[backupKey]?.text) {
+      next[destination] = previous[backupKey];
+      delete next[backupKey];
+      backupKey += ":next";
+      destination += ":next";
+    }
+  }
+  return next;
+}
+
+/** 暂存身份随带字段存在草稿键里。未知/冲突的完整资格不会消费它。 */
+function recoverMatchingCodexDrafts(
+  previous: SessionComposerDraftMap,
+  identity: string,
+  scope: string,
+  info: SendInfo
+): SessionComposerDraftMap {
+  const partials = new Set<string>();
+  for (const key of Object.keys(previous)) {
+    try {
+      const tuple: unknown = JSON.parse(key.replace(/:alternate(?::next)*$/, ""));
+      if (
+        !Array.isArray(tuple) ||
+        tuple.length !== 4 ||
+        tuple[0] !== identity ||
+        tuple[1] !== null ||
+        typeof tuple[3] !== "string"
+      )
+        continue;
+      const fields: unknown = JSON.parse(tuple[3]);
+      if (!Array.isArray(fields) || fields.length !== 2) continue;
+      const [pair, host] = fields;
+      if (
+        (pair !== null || host !== null) &&
+        (pair === null || pair === info.pairingScope) &&
+        (host === null || host === info.hostId)
+      )
+        partials.add(tuple[3]);
+    } catch {
+      // 其他工具或旧版键不是可证明归属的部分范围稿。
+    }
+  }
+  // 字段分别相容不等于多份暂存同源。有歧义时不把任何候选带入正文或备稿。
+  if (partials.size !== 1) return previous;
+  const [partial] = partials;
+  return moveCodexDrafts(
+    previous,
+    ["app", "cli"].map((form) => [
+      codexDraftKey(identity, null, form, partial),
+      codexDraftKey(identity, scope, form),
+    ])
+  );
+}
+
 export default function SessionDetail(props: SessionDetailProps) {
   // 阅读偏好跨会话保留，离开详情页后按原有生命周期重置。
   const [fontScale, setFontScale] = useState(1);
@@ -458,23 +618,149 @@ export default function SessionDetail(props: SessionDetailProps) {
   const appForm = agentType === "codex" && form === "app";
   // 同线程切换 App/CLI 时保留发送组件；跨会话才重挂。
   const sessionKey = JSON.stringify([agentType, props.session.dshInstanceId, id]);
+  // 同线程两种形态可显示继承稿，但只有显式编辑或提交才建立目标自己的版本。
+  const draftIdentity = sessionKey;
+  const [codexDraftScopes, setCodexDraftScopes] = useState<ReadonlyMap<string, string>>(
+    () => new Map()
+  );
+  const knownDraftScope = codexDraftScopes.get(draftIdentity);
+  const [draftScopeHold, setDraftScopeHold] = useState<{
+    identity: string;
+    partial: string;
+  } | null>(null);
+  const draftHoldKey = draftScopeHold?.identity === draftIdentity ? draftScopeHold.partial : null;
+  const draftUiaScopeKey = draftHoldKey === null ? (knownDraftScope ?? null) : null;
+  const draftForm = appForm ? "app" : "cli";
+  const otherForm = appForm ? "cli" : "app";
+  const provisionalDraftKey = codexDraftKey(draftIdentity, null, draftForm);
+  const otherProvisionalKey = codexDraftKey(draftIdentity, null, otherForm);
+  const composerDraftKey =
+    agentType === "codex"
+      ? codexDraftKey(draftIdentity, draftUiaScopeKey, draftForm, draftHoldKey)
+      : sessionKey;
+  const otherDraftKey = codexDraftKey(draftIdentity, draftUiaScopeKey, otherForm, draftHoldKey);
+  const alternateDraftKey =
+    draftUiaScopeKey || draftHoldKey !== null ? `${composerDraftKey}:alternate` : null;
   const [localComposerDrafts, setLocalComposerDrafts] = useState<SessionComposerDraftMap>({});
   const [localEditDrafts, setLocalEditDrafts] = useState<SessionEditDraftMap>({});
   const localConsumedEditIdsRef = useRef<Record<string, Set<string>>>({});
   const composerDrafts = props.composerDrafts ?? localComposerDrafts;
   const setComposerDrafts = props.onComposerDraftsChange ?? setLocalComposerDrafts;
+  const firstDraftScopeRef = useRef(new Map<string, string>());
+  const onCodexDraftScope = useCallback(
+    (info: SendInfo) => {
+      const key = uiaRecoveryKey({ id, agentType, form: "app" }, info);
+      if (!key) {
+        const hasPartial = !!info.pairingScope || !!info.hostId;
+        const partial = JSON.stringify([info.pairingScope || null, info.hostId || null]);
+        // 先比较当前暂存。即使新字段与上次完整范围相容，也不能继续写入另一份暂存。
+        // 只拿到互补字段同样不能证明同源，保存在各自键下。
+        const exactHoldExists =
+          hasPartial &&
+          ["app", "cli"].some((form) => {
+            const stagedKey = codexDraftKey(draftIdentity, null, form, partial);
+            // 显式空稿也是可取回的版本。已有备稿时也沿用原暂存，不猜完整范围。
+            return (
+              composerDrafts[stagedKey] !== undefined ||
+              composerDrafts[`${stagedKey}:alternate`] !== undefined
+            );
+          });
+        const needsHold =
+          exactHoldExists ||
+          (draftHoldKey !== null
+            ? draftHoldKey !== partial
+            : !knownDraftScope || uiaScopeConflicts(knownDraftScope, info));
+        if (hasPartial && needsHold) {
+          if (!firstDraftScopeRef.current.has(draftIdentity))
+            firstDraftScopeRef.current.set(draftIdentity, partial);
+          setDraftScopeHold((previous) =>
+            previous?.identity === draftIdentity && previous.partial === partial
+              ? previous
+              : { identity: draftIdentity, partial }
+          );
+        }
+        return;
+      }
+      // 不只核对眼前的 hold。中间切入冲突范围后，先前的暂存仍可在匹配身份返回时取回。
+      setComposerDrafts((previous) =>
+        recoverMatchingCodexDrafts(previous, draftIdentity, key, info)
+      );
+      setDraftScopeHold(null);
+      if (!firstDraftScopeRef.current.has(draftIdentity))
+        firstDraftScopeRef.current.set(draftIdentity, key);
+      setCodexDraftScopes((previous) =>
+        previous.get(draftIdentity) === key ? previous : new Map(previous).set(draftIdentity, key)
+      );
+    },
+    [
+      id,
+      agentType,
+      draftIdentity,
+      knownDraftScope,
+      draftHoldKey,
+      composerDrafts,
+      setCodexDraftScopes,
+      setDraftScopeHold,
+      setComposerDrafts,
+    ]
+  );
+  const hasProvisionalDraft =
+    !!composerDrafts[provisionalDraftKey] || !!composerDrafts[otherProvisionalKey];
+  const draftBinding = draftHoldKey ?? draftUiaScopeKey;
+  useLayoutEffect(() => {
+    if (
+      !hasProvisionalDraft ||
+      !draftBinding ||
+      firstDraftScopeRef.current.get(draftIdentity) !== draftBinding
+    )
+      return;
+    const mappings = [
+      [provisionalDraftKey, composerDraftKey],
+      [otherProvisionalKey, otherDraftKey],
+    ];
+    setComposerDrafts((previous) => moveCodexDrafts(previous, mappings));
+  }, [
+    hasProvisionalDraft,
+    draftBinding,
+    draftIdentity,
+    provisionalDraftKey,
+    composerDraftKey,
+    otherProvisionalKey,
+    otherDraftKey,
+    setComposerDrafts,
+  ]);
+  const ownDraft = composerDrafts[composerDraftKey];
+  const inheritedDraft =
+    agentType === "codex" && !ownDraft ? composerDrafts[otherDraftKey] : undefined;
+  const visibleDraft = ownDraft ?? inheritedDraft;
   const editDrafts = props.editDrafts ?? localEditDrafts;
   const setEditDrafts = props.onEditDraftsChange ?? setLocalEditDrafts;
+  // 队列取稿按配对代际、原线程和已知范围归属；形态切换仍属同一原卡，
+  // 不能在 App→CLI 时丢失待确认稿。重配或范围变化才隔离。
+  const editDraftKey = JSON.stringify([
+    props.draftHostEpoch ?? null,
+    draftIdentity,
+    draftUiaScopeKey ?? draftHoldKey,
+  ]);
+  // 仅无 App 配对代际且无已知范围的既有嵌入场景兼容旧父层候选。
+  const legacyEditDraftKey =
+    props.draftHostEpoch === undefined && !draftUiaScopeKey && !draftHoldKey ? sessionKey : null;
   const isConsumedForKey = useCallback(
     (actionId: string) => {
-      if (props.isEditDraftConsumed) return props.isEditDraftConsumed(sessionKey, actionId);
-      return localConsumedEditIdsRef.current[sessionKey]?.has(actionId) === true;
+      if (props.isEditDraftConsumed)
+        return (
+          props.isEditDraftConsumed(editDraftKey, actionId) ||
+          (legacyEditDraftKey !== null && props.isEditDraftConsumed(legacyEditDraftKey, actionId))
+        );
+      return localConsumedEditIdsRef.current[editDraftKey]?.has(actionId) === true;
     },
-    [props.isEditDraftConsumed, sessionKey]
+    [props.isEditDraftConsumed, editDraftKey, legacyEditDraftKey]
   );
   const enqueueEditDraft = useCallback(
     (draft: ComposerDraftRequest) => {
-      const targetKey = draft.sessionKey ?? sessionKey;
+      // 此回调由取稿方在发请求时捕获。目标槽与配对代际不能在回包时重新选。
+      if (draft.sessionKey !== undefined && draft.sessionKey !== sessionKey) return;
+      const targetKey = editDraftKey;
       const alreadyConsumed = props.isEditDraftConsumed
         ? props.isEditDraftConsumed(targetKey, draft.actionId)
         : localConsumedEditIdsRef.current[targetKey]?.has(draft.actionId) === true;
@@ -484,27 +770,37 @@ export default function SessionDetail(props: SessionDetailProps) {
         if (existing.some((item) => item.actionId === draft.actionId)) return current;
         return {
           ...current,
-          [targetKey]: [...existing, { ...draft, sessionKey: targetKey }],
+          [targetKey]: [...existing, { ...draft, sessionKey, ownerDraftKey: targetKey }],
         };
       });
     },
-    [props.isEditDraftConsumed, sessionKey, setEditDrafts]
+    [props.isEditDraftConsumed, sessionKey, editDraftKey, setEditDrafts]
   );
   const consumeEditDraft = useCallback(
     (actionId: string) => {
       if (props.onEditDraftConsumed) {
-        props.onEditDraftConsumed(sessionKey, actionId);
+        props.onEditDraftConsumed(editDraftKey, actionId);
+        if (legacyEditDraftKey) props.onEditDraftConsumed(legacyEditDraftKey, actionId);
       } else {
-        const existing = localConsumedEditIdsRef.current[sessionKey] ?? new Set<string>();
+        const existing = localConsumedEditIdsRef.current[editDraftKey] ?? new Set<string>();
         existing.add(actionId);
-        localConsumedEditIdsRef.current[sessionKey] = existing;
+        localConsumedEditIdsRef.current[editDraftKey] = existing;
       }
       setEditDrafts((current) => ({
         ...current,
-        [sessionKey]: (current[sessionKey] ?? []).filter((draft) => draft.actionId !== actionId),
+        [editDraftKey]: (current[editDraftKey] ?? []).filter(
+          (draft) => draft.actionId !== actionId
+        ),
+        ...(legacyEditDraftKey
+          ? {
+              [legacyEditDraftKey]: (current[legacyEditDraftKey] ?? []).filter(
+                (draft) => draft.actionId !== actionId
+              ),
+            }
+          : {}),
       }));
     },
-    [props.onEditDraftConsumed, sessionKey, setEditDrafts]
+    [props.onEditDraftConsumed, editDraftKey, legacyEditDraftKey, setEditDrafts]
   );
   const [localQueueOnlyDrafts, setLocalQueueOnlyDrafts] = useState<SessionQueueOnlyMap>({});
   const queueOnlyDrafts = props.queueOnlyDrafts ?? localQueueOnlyDrafts;
@@ -521,22 +817,62 @@ export default function SessionDetail(props: SessionDetailProps) {
     },
     [sessionKey, setQueueOnlyDrafts]
   );
+  const swapAlternateDraft = useCallback(() => {
+    if (!alternateDraftKey) return;
+    setComposerDrafts((previous) => {
+      const alternate = previous[alternateDraftKey];
+      if (!alternate?.text) return previous;
+      const current = previous[composerDraftKey];
+      const next = {
+        ...previous,
+        [composerDraftKey]: {
+          text: alternate.text,
+          revision: Math.max(current?.revision ?? 0, alternate.revision) + 1,
+        },
+      };
+      let slot = alternateDraftKey;
+      while (next[`${slot}:next`]?.text) {
+        next[slot] = next[`${slot}:next`];
+        slot += ":next";
+      }
+      if (current?.text) next[slot] = current;
+      else delete next[slot];
+      return next;
+    });
+  }, [alternateDraftKey, composerDraftKey, setComposerDrafts]);
   const changeDraftText = useCallback(
     (value: import("react").SetStateAction<string>, expectedRevision?: number) => {
       setComposerDrafts((current) => {
-        const { text = "", revision = 0 } = current[sessionKey] ?? {};
+        const local = current[composerDraftKey];
+        const { text = "", revision = 0 } = local ?? inheritedDraft ?? {};
         // 旧 Composer 的回执仍可清理原稿，但不能覆盖新实例已编辑的稿件。
-        if (expectedRevision !== undefined && expectedRevision !== revision) return current;
+        if (expectedRevision !== undefined && local?.revision !== expectedRevision) return current;
         return {
           ...current,
-          [sessionKey]: {
+          [composerDraftKey]: {
             text: typeof value === "function" ? value(text) : value,
             revision: revision + 1,
           },
         };
       });
     },
-    [sessionKey, setComposerDrafts]
+    [composerDraftKey, inheritedDraft, setComposerDrafts]
+  );
+  const freezeDraftForSend = useCallback(
+    (text: string): number => {
+      if (!inheritedDraft) return ownDraft?.revision ?? 0;
+      const revision = inheritedDraft.revision + 1;
+      setComposerDrafts((current) =>
+        current[composerDraftKey]
+          ? current
+          : {
+              ...current,
+              [composerDraftKey]: { text, revision },
+            }
+      );
+      return revision;
+    },
+    [composerDraftKey, inheritedDraft, ownDraft?.revision, setComposerDrafts]
   );
   return (
     <SessionDetailContent
@@ -549,14 +885,26 @@ export default function SessionDetail(props: SessionDetailProps) {
       setFileRatioV={setFileRatioV}
       fileRatioH={fileRatioH}
       setFileRatioH={setFileRatioH}
-      draftText={composerDrafts[sessionKey]?.text ?? ""}
-      draftTextRevision={composerDrafts[sessionKey]?.revision ?? 0}
-      editDraft={editDrafts[sessionKey]?.[0]}
+      onCodexDraftScope={onCodexDraftScope}
+      draftUiaScopeKey={draftUiaScopeKey}
+      swapAlternateDraft={
+        alternateDraftKey && composerDrafts[alternateDraftKey]?.text
+          ? swapAlternateDraft
+          : undefined
+      }
+      draftText={visibleDraft?.text ?? ""}
+      draftTextRevision={visibleDraft?.revision ?? 0}
+      freezeDraftForSend={freezeDraftForSend}
+      editDraftKey={editDraftKey}
+      editDraft={
+        editDrafts[editDraftKey]?.[0] ??
+        (legacyEditDraftKey ? editDrafts[legacyEditDraftKey]?.[0] : undefined)
+      }
       changeDraftText={changeDraftText}
       enqueueEditDraft={enqueueEditDraft}
       consumeEditDraft={consumeEditDraft}
       isEditDraftConsumed={isConsumedForKey}
-      queueOnlyBySession={queueOnlyDrafts[sessionKey] === true}
+      queueOnlyBySession={queueOnlyDrafts[sessionKey]}
       onQueueOnlyChange={setQueueOnlyForSession}
     />
   );
@@ -570,8 +918,13 @@ interface SessionDetailContentProps extends SessionDetailProps {
   setFileRatioV: (ratio: number) => void;
   fileRatioH: number;
   setFileRatioH: (ratio: number) => void;
+  onCodexDraftScope: (info: SendInfo) => void;
+  draftUiaScopeKey: string | null;
+  swapAlternateDraft?: () => void;
   draftText: string;
   draftTextRevision: number;
+  freezeDraftForSend: (text: string) => number;
+  editDraftKey: string;
   editDraft: ComposerDraftRequest | undefined;
   changeDraftText: (
     value: import("react").SetStateAction<string>,
@@ -594,9 +947,15 @@ function SessionDetailContent({
   setFileRatioV,
   fileRatioH,
   setFileRatioH,
+  onCodexDraftScope,
+  draftUiaScopeKey,
+  swapAlternateDraft,
   draftText,
   draftTextRevision,
+  freezeDraftForSend,
+  draftHostEpoch,
   editDraft,
+  editDraftKey,
   changeDraftText,
   enqueueEditDraft,
   consumeEditDraft,
@@ -614,6 +973,7 @@ function SessionDetailContent({
     identity: string;
     messages: SessionMessage[];
     codexSavedSource?: "rollout" | "thread_history";
+    uiaActionSet?: string;
     truncated: boolean;
   } | null>(null);
   const messages = messagesState?.identity === contentIdentity ? messagesState.messages : null;
@@ -709,8 +1069,11 @@ function SessionDetailContent({
     info: SendInfo | null;
   } | null>(null);
   const onCodexSendInfo = useCallback(
-    (info: SendInfo | null) => setCodexSendInfo({ identity: contentIdentity, info }),
-    [contentIdentity]
+    (info: SendInfo | null) => {
+      setCodexSendInfo({ identity: contentIdentity, info });
+      if (info) onCodexDraftScope(info);
+    },
+    [contentIdentity, onCodexDraftScope]
   );
   const axSendInfo =
     appForm &&
@@ -718,6 +1081,254 @@ function SessionDetailContent({
     codexSendInfo.info?.route === "desktop_ax"
       ? codexSendInfo.info
       : null;
+  const currentCodexSendInfo =
+    codexSendInfo?.identity === contentIdentity ? codexSendInfo.info : null;
+  const uiaSendInfo =
+    appForm && currentCodexSendInfo?.route === "desktop_uia" ? currentCodexSendInfo : null;
+  /** Windows 原生队列：只读申报资格（票据/纯文本/宿主代际），不是 IPC 连接态。 */
+  const nqSendInfo =
+    appForm && currentCodexSendInfo?.route === "desktop_native_queue" ? currentCodexSendInfo : null;
+  /** M2：服务端结论为当前线程可发送（原生 / IPC 文本兼容）时，旧 Desktop IPC 的
+   *  断链观察不得在卡面冒充「不能远程操作原线程」——与 composer 的发送入口同口径，
+   *  本变量只用于抑制旧通道灰灯，不参与任何选路。 */
+  const m2TextQualified =
+    currentCodexSendInfo?.codexWindowsText?.presentation === "native_ready" ||
+    currentCodexSendInfo?.codexWindowsText?.presentation === "ipc_compat";
+  const uiaHistoryKey =
+    uiaRecoveryKey(session, currentCodexSendInfo) ??
+    (appForm && !uiaScopeConflicts(draftUiaScopeKey ?? undefined, currentCodexSendInfo)
+      ? draftUiaScopeKey
+      : null);
+  const [uiaHistoryStorageTick, setUiaHistoryStorageTick] = useState(0);
+  const [uiaLocalObservations, setUiaLocalObservations] = useState<
+    ReadonlyMap<string, readonly UiaHistoryObservation[]>
+  >(() => new Map());
+  useEffect(() => {
+    if (!uiaHistoryKey) return;
+    const onStorage = (event: StorageEvent) => {
+      if (
+        event.key === null ||
+        event.key === `${uiaHistoryKey}:observed` ||
+        event.key.startsWith(`${uiaHistoryKey}:observed:`)
+      )
+        setUiaHistoryStorageTick((tick) => tick + 1);
+    };
+    window.addEventListener("storage", onStorage);
+    return () => window.removeEventListener("storage", onStorage);
+  }, [uiaHistoryKey]);
+  const [locallyCoveredUia, setLocallyCoveredUia] = useState<ReadonlySet<string>>(() => new Set());
+  const liveUiaObservations = useMemo(() => {
+    const byAction = new Map(
+      readUiaHistoryObservations(uiaHistoryKey).map((item) => [item.actionId, item])
+    );
+    for (const item of uiaLocalObservations.get(uiaHistoryKey ?? "") ?? [])
+      byAction.set(item.actionId, item);
+    return [...byAction.values()];
+  }, [uiaHistoryKey, uiaHistoryStorageTick, uiaLocalObservations]);
+  // 本页一旦看见某个原动作的正式回读保护，就必须由本页自己的投影证明覆盖。
+  // 其他标签验证后删除共享标记，不能删除本页尚未验证的证据。
+  const [uiaRememberedObservations, setUiaRememberedObservations] = useState<
+    ReadonlyMap<string, readonly UiaHistoryObservation[]>
+  >(() => new Map());
+  useEffect(() => {
+    if (!uiaHistoryKey || liveUiaObservations.length === 0) return;
+    setUiaRememberedObservations((previous) => {
+      const existing = previous.get(uiaHistoryKey) ?? [];
+      const byAction = new Map(existing.map((item) => [item.actionId, item]));
+      let changed = false;
+      for (const item of liveUiaObservations) {
+        if (locallyCoveredUia.has(JSON.stringify([uiaHistoryKey, item.actionId]))) continue;
+        if (byAction.has(item.actionId)) continue;
+        byAction.set(item.actionId, item);
+        changed = true;
+      }
+      if (!changed) return previous;
+      return new Map(previous).set(uiaHistoryKey, [...byAction.values()]);
+    });
+  }, [uiaHistoryKey, liveUiaObservations, locallyCoveredUia]);
+  const uiaObservations = useMemo(() => {
+    const byAction = new Map<string, UiaHistoryObservation>();
+    for (const item of uiaRememberedObservations.get(uiaHistoryKey ?? "") ?? [])
+      byAction.set(item.actionId, item);
+    for (const item of liveUiaObservations) byAction.set(item.actionId, item);
+    return [...byAction.values()].filter(
+      (item) => !locallyCoveredUia.has(JSON.stringify([uiaHistoryKey, item.actionId]))
+    );
+  }, [uiaHistoryKey, liveUiaObservations, uiaRememberedObservations, locallyCoveredUia]);
+  const uiaActionSet = JSON.stringify(uiaObservations.map((item) => item.actionId).sort());
+  // 原动作对应的正式用户消息和之后的回复须在 IPC 正文中实际连续出现。
+  // 单独的 revision/连接变化既不说明正文已追上，也不说明 IPC 可以替换正式回读。
+  const officialTurns = (messages ?? []).flatMap((m) => {
+    // 沿用正式历史气泡的语义，不能把思考/工具条目算进问答正文。
+    const role =
+      m.kind === "user" || m.kind === "assistant"
+        ? m.kind
+        : m.kind === "message" && (m.role === "user" || m.role === "assistant")
+          ? m.role
+          : null;
+    return role ? [{ role, content: m.content, ts: m.ts, turnId: formalMessageTurnId(m) }] : [];
+  });
+  const ipcTurns =
+    codexState?.messages.filter(
+      (m) =>
+        (m.role === "user" && (m.kind === "message" || m.kind === "userMessage")) ||
+        (m.role === "assistant" && (m.kind === "message" || m.kind === "agentMessage"))
+    ) ?? [];
+  const ipcCoversAllUiaActions =
+    new Set(uiaObservations.map((item) => item.textDigest)).size === uiaObservations.length &&
+    uiaObservations.every((uiaObservation) => {
+      const observedIndices = uiaObservation.textDigest
+        ? officialTurns.flatMap((m, index) =>
+            m.role === "user" && digestUiaText(m.content) === uiaObservation.textDigest
+              ? [index]
+              : []
+          )
+        : [];
+      // 没有原文摘要或存在同文歧义时，不能证明 IPC 覆盖原动作，继续保持正式历史。
+      const observedIndex = observedIndices.length === 1 ? observedIndices[0] : -1;
+      const nextUser = officialTurns.findIndex(
+        (m, index) => index > observedIndex && m.role === "user"
+      );
+      const formalTail =
+        observedIndex < 0
+          ? []
+          : officialTurns.slice(observedIndex, nextUser < 0 ? undefined : nextUser);
+      const formalTurnIds = new Set(formalTail.flatMap((m) => (m.turnId ? [m.turnId] : [])));
+      return (
+        formalTail.length > 1 &&
+        formalTail[0].content !== "" &&
+        formalTail.some((m) => m.role === "assistant" && m.content !== "") &&
+        formalTurnIds.size <= 1 &&
+        ipcTurns.filter((message, index) => {
+          if (message.role !== "user") return false;
+          const slice = ipcTurns.slice(index, index + formalTail.length);
+          const projectedTurnIds = new Set(slice.flatMap((m) => (m.turnId ? [m.turnId] : [])));
+          const formalTurnId = formalTurnIds.size === 1 ? [...formalTurnIds][0] : null;
+          const projectedTurnId = projectedTurnIds.size === 1 ? [...projectedTurnIds][0] : null;
+          // 严格绑定：必须由双方共同取得可信回合身份。
+          // ① 两侧各有唯一非空 turnId 且相等；或
+          // ② 两侧逐位置都有相等且非空的时间戳（turnId 冲突时不得用时间戳兜底）。
+          // 任一侧缺 turnId 且没有逐位置相等时间戳 → 不换源；只有正文相同永远不够，
+          // 旧同文 IPC 帧不得移除已核对的正式历史保护。
+          const sharedTurnId =
+            formalTurnIds.size === 1 &&
+            projectedTurnIds.size === 1 &&
+            formalTurnId !== null &&
+            formalTurnId === projectedTurnId;
+          const conflictingTurnIds =
+            formalTurnIds.size > 0 && projectedTurnIds.size > 0 && !sharedTurnId;
+          const timestampBound =
+            !conflictingTurnIds &&
+            formalTail.length > 0 &&
+            formalTail.every((formal, offset) => {
+              const projected = slice[offset];
+              return formal.ts != null && projected?.ts != null && formal.ts === projected.ts;
+            });
+          return (
+            slice.length === formalTail.length &&
+            projectedTurnIds.size <= 1 &&
+            (sharedTurnId || timestampBound) &&
+            formalTail.every((formal, offset) => {
+              const projected = slice[offset];
+              return (
+                projected.role === formal.role &&
+                projected.text === formal.content &&
+                (formal.ts == null || projected.ts == null || formal.ts === projected.ts)
+              );
+            })
+          );
+        }).length === 1
+      );
+    });
+  const ipcTail = codexState?.messages[codexState.messages.length - 1];
+  const ipcHistoryGeneration = codexState
+    ? JSON.stringify([
+        codexState.projectionVersion?.instanceId,
+        codexState.projectionVersion?.ownerEpoch,
+        codexState.projectionVersion?.ownerGeneration,
+        codexState.revision,
+        ipcTail?.id,
+        ipcTail?.ts,
+      ])
+    : null;
+  const ipcHistoryGenerationRef = useRef(ipcHistoryGeneration);
+  useLayoutEffect(() => {
+    ipcHistoryGenerationRef.current = ipcHistoryGeneration;
+  }, [ipcHistoryGeneration]);
+  const useUiaHistory = uiaSendInfo !== null || uiaObservations.length > 0;
+  useEffect(() => {
+    if (
+      !uiaHistoryKey ||
+      uiaObservations.length === 0 ||
+      !currentCodexSendInfo?.injectable ||
+      currentCodexSendInfo.route !== "desktop_ipc" ||
+      !codexState ||
+      codexState.stale ||
+      codexState.contentState !== "ready" ||
+      !["controllable", "send_only", "read_only"].includes(codexState.availability) ||
+      !ipcCoversAllUiaActions ||
+      uiaObservations.some((item) => ipcHistoryGeneration === item.ipcGeneration) ||
+      messagesState?.identity !== contentIdentity ||
+      messagesState.uiaActionSet !== uiaActionSet
+    )
+      return;
+    const observedIds = new Set(uiaObservations.map((item) => item.actionId));
+    // 另一页可能在本帧提交后追加新动作。先纳入名单，再用同一次正式读回验证全部。
+    if (
+      readUiaHistoryObservations(uiaHistoryKey).some(
+        (item) =>
+          !observedIds.has(item.actionId) &&
+          !locallyCoveredUia.has(JSON.stringify([uiaHistoryKey, item.actionId]))
+      )
+    ) {
+      setUiaHistoryStorageTick((tick) => tick + 1);
+      return;
+    }
+    try {
+      for (const id of observedIds) localStorage.removeItem(`${uiaHistoryKey}:observed:${id}`);
+      const legacy = parseUiaHistoryObservation(localStorage.getItem(`${uiaHistoryKey}:observed`));
+      if (legacy && observedIds.has(legacy.actionId))
+        localStorage.removeItem(`${uiaHistoryKey}:observed`);
+    } catch {
+      /* 仍可切回本页已验证的新鲜投影。 */
+    }
+    setLocallyCoveredUia(
+      (previous) =>
+        new Set([...previous, ...[...observedIds].map((id) => JSON.stringify([uiaHistoryKey, id]))])
+    );
+    setUiaRememberedObservations((previous) => {
+      if (!previous.has(uiaHistoryKey)) return previous;
+      const next = new Map(previous);
+      const remaining = previous
+        .get(uiaHistoryKey)
+        ?.filter((item) => !observedIds.has(item.actionId));
+      if (remaining?.length) next.set(uiaHistoryKey, remaining);
+      else next.delete(uiaHistoryKey);
+      return next;
+    });
+    setUiaLocalObservations((previous) => {
+      if (!previous.has(uiaHistoryKey)) return previous;
+      const next = new Map(previous);
+      const remaining = previous
+        .get(uiaHistoryKey)
+        ?.filter((item) => !observedIds.has(item.actionId));
+      if (remaining?.length) next.set(uiaHistoryKey, remaining);
+      else next.delete(uiaHistoryKey);
+      return next;
+    });
+    setUiaHistoryStorageTick((tick) => tick + 1);
+  }, [
+    uiaHistoryKey,
+    uiaObservations,
+    uiaActionSet,
+    currentCodexSendInfo,
+    codexState,
+    ipcHistoryGeneration,
+    ipcCoversAllUiaActions,
+    locallyCoveredUia,
+    messagesState,
+    contentIdentity,
+  ]);
   /** 任务 9：交互路由（唯一来源 = MessageComposer 读到的 send-info 可选字段）。
    *  原生路由下**不挂**旧终端写控件（QuestionCard / ApproveCard / ModeBar）——
    *  这些控件的写动作在服务端已被 409 挡下，挂在界面上只会制造「点了没反应」的
@@ -1202,11 +1813,19 @@ function SessionDetailContent({
     setShowCodexSqlite(false);
     setPreferCodexDisk(false);
   }, [appForm, session.id, session.agentType, session.dshInstanceId]);
-  const effectiveShowCodexSqlite = appForm && showCodexSqlite;
+  /* Windows 原生队列（`desktop_native_queue`）：正文唯一权威来源是
+   * `/session-messages`（原卡正式历史）。NQ 路由在场时不挂 IPC 投影正文、
+   * 不提供 SQLite `thread_history` 切换（服务端同样拒绝该来源）。 */
+  const nqHistoryActive = nqSendInfo !== null;
+  const formalOnlyHistory = useUiaHistory || nqHistoryActive;
+  const effectiveShowCodexSqlite = appForm && showCodexSqlite && !formalOnlyHistory;
   const canChooseCodexDisk =
-    codexProjectionActive && codexState?.stale === true && !!messages?.length;
+    !formalOnlyHistory && codexProjectionActive && codexState?.stale === true && !!messages?.length;
   const codexProjectionBody =
-    codexProjectionActive && !effectiveShowCodexSqlite && !(canChooseCodexDisk && preferCodexDisk);
+    !formalOnlyHistory &&
+    codexProjectionActive &&
+    !effectiveShowCodexSqlite &&
+    !(canChooseCodexDisk && preferCodexDisk);
   // R07（能力事实同源 + 真实重连展示）：页面同版 `effectiveOperations` 是工具栏与
   // 适配详情**共同**的事实源。展示缓存按 `capabilityIdentity` 键控——同一完整目标
   // 在真实重连（stale、证据槽换代失配）期间沿用上次支持展示；identity 变化即清。
@@ -1245,6 +1864,27 @@ function SessionDetailContent({
   const [limit, setLimit] = useState(PAGE_LIMIT);
   // 手动刷新信号（页头刷新按钮/错误重试）；F6 轮询同样 bump 此信号复用重拉链路
   const [refreshTick, setRefreshTick] = useState(0);
+  /** Windows 原生队列：observed/replied 时立即重拉原卡正式历史（唯一正文来源）。 */
+  const refreshSendHistory = useCallback(() => setRefreshTick((tick) => tick + 1), []);
+  const onUiaDelivered = useCallback(
+    (key: string, actionId: string, textDigest?: string) => {
+      const observation = { actionId, textDigest, ipcGeneration: ipcHistoryGenerationRef.current };
+      try {
+        // 旧版单槽仅作兼容镜像；真正的多动作保护在按动作键和本页记忆中。
+        localStorage.setItem(`${key}:observed`, JSON.stringify(observation));
+        localStorage.setItem(`${key}:observed:${actionId}`, JSON.stringify(observation));
+      } catch {
+        /* 同页的正式回读不依赖存储成功。 */
+      }
+      setUiaLocalObservations((previous) => {
+        const items = previous.get(key) ?? [];
+        if (items.some((item) => item.actionId === actionId)) return previous;
+        return new Map(previous).set(key, [...items, observation]);
+      });
+      setRefreshTick((tick) => tick + 1);
+    },
+    [setUiaLocalObservations]
+  );
   useEffect(() => {
     if (!appForm) return;
     let alive = true;
@@ -1509,6 +2149,7 @@ function SessionDetailContent({
           identity: reqIdentity,
           messages: pg.messages,
           codexSavedSource: pg.codexSavedSource,
+          uiaActionSet,
           truncated: pg.truncated,
         });
         setDshModelSummary(pg.dshModelSummary ?? null);
@@ -1532,6 +2173,7 @@ function SessionDetailContent({
     limit,
     refreshTick,
     effectiveShowCodexSqlite,
+    uiaActionSet,
   ]);
 
   // F6：页面可见期间每 10s 静默轮询刷新会话内容。复用 refreshTick 信号走上方既有
@@ -2578,14 +3220,67 @@ function SessionDetailContent({
           onClose={() => setCodexAdaptOpen(false)}
           // R07：能力表消费**页面同版**事实（含展示缓存补过的 support），
           // 不读独立 GET 的旧快照。
-          effectiveOperations={codexDisplay.operations}
+          // NQ 候选不展示 IPC 能力表/操作状态（适配详情只保留系统/版本与开关）。
+          effectiveOperations={nqSendInfo === null ? codexDisplay.operations : undefined}
           axSendInfo={axSendInfo}
+          uiaSendInfo={uiaSendInfo}
+          nativeQueue={nqSendInfo !== null}
+          // M2：Windows 文本路由的服务端投影（只读）。原生队列路线的 send-info
+          // 不在 ax/uia 两份里，故显式传入当前这条会话的**同一份** send-info 快照
+          // ——适配面板只展示服务端结论，不本地判定路由。
+          windowsText={currentCodexSendInfo?.codexWindowsText}
         />
       )}
       {axSendInfo !== null && (
         <p data-testid="codex-ax-send-note" className="text-xs text-[var(--mut)]">
           {codexAxStatusCopy(axSendInfo)}
         </p>
+      )}
+      {uiaSendInfo !== null && (
+        <p
+          data-testid="codex-uia-send-note"
+          data-reason={uiaSendInfo.reasonCode}
+          className="text-xs text-[var(--mut)]"
+        >
+          {desktopUiaStatusCopy(uiaSendInfo)}
+        </p>
+      )}
+      {/* M2：Windows Codex App 纯文本路由的服务端结论（只读）。
+          - 「偏好开启 / 环境未启用 / 线程无资格 / 可发送 / 兼容路由」五态分开呈现，
+            **不合成一个「原生开关绿灯」**；
+          - 只消费服务端下发的 `presentation` / `reasonCode` / `environment`，
+            **前端不决定路由**；
+          - 未知原因码保守落到「线程无资格」，不上屏 backend debug 字符串。 */}
+      {currentCodexSendInfo?.codexWindowsText && (
+        <div data-testid="codex-windows-text-state" className="text-xs text-[var(--mut)]">
+          {windowsCodexTextPreferenceCopy(currentCodexSendInfo.codexWindowsText) && (
+            <p data-testid="codex-windows-text-preference-on">
+              {windowsCodexTextPreferenceCopy(currentCodexSendInfo.codexWindowsText)}
+            </p>
+          )}
+          {windowsCodexTextEnvironmentCopy(currentCodexSendInfo.codexWindowsText) && (
+            <p data-testid="codex-windows-text-environment-inactive">
+              {windowsCodexTextEnvironmentCopy(currentCodexSendInfo.codexWindowsText)}
+            </p>
+          )}
+          {windowsCodexTextPresentationCopy(currentCodexSendInfo.codexWindowsText) && (
+            <p data-testid="codex-windows-text-presentation">
+              {windowsCodexTextPresentationCopy(currentCodexSendInfo.codexWindowsText)}
+            </p>
+          )}
+          {currentCodexSendInfo.codexWindowsText.reasonCode && (
+            <p data-testid="codex-windows-text-reason">
+              {windowsCodexTextReasonCopy(currentCodexSendInfo.codexWindowsText.reasonCode)}
+            </p>
+          )}
+          {/* 诊断细码：主码给保守结论，细码说明到底缺什么（表外细码不渲染，
+              不上屏机器码）。 */}
+          {windowsCodexTextDiagnosticCopy(currentCodexSendInfo.codexWindowsText.diagnosticCode) && (
+            <p data-testid="codex-windows-text-diagnostic">
+              {windowsCodexTextDiagnosticCopy(currentCodexSendInfo.codexWindowsText.diagnosticCode)}
+            </p>
+          )}
+        </div>
       )}
       {codexState !== null ? (
         <>
@@ -2602,6 +3297,11 @@ function SessionDetailContent({
           ) : (
             // 已选 AX 时，IPC 断链只在详情解释，不否定独立发送通道。
             axSendInfo === null &&
+            uiaSendInfo === null &&
+            nqSendInfo === null &&
+            // M2：服务端已判定当前线程可发送（原生 / IPC 兼容）时，旧 IPC 断链
+            // 观察不得在卡面冒充「不能远程操作原线程」。
+            !m2TextQualified &&
             codexState.stale && (
               <p
                 data-testid="codex-stale-note"
@@ -2629,7 +3329,8 @@ function SessionDetailContent({
           )}
           <CodexOperationToolbar
             key={`codex-ops-${session.id}`}
-            operations={codexDisplay.operations}
+            // NQ 候选不展示 Desktop IPC 能力芯片；保留「适配详情」入口。
+            operations={nqHistoryActive ? undefined : codexDisplay.operations}
             reconnecting={codexDisplay.reconnecting}
             identityPending={codexDisplay.identityPending}
             stale={codexState.stale}
@@ -2637,7 +3338,7 @@ function SessionDetailContent({
           />
           {/* 2026-10-28 用户裁决：只展示当前有效交互卡——当前可答组，或本机
               已发出过动作的待核对组；已答/无锚 unknown 不再有历史入口。 */}
-          {codexProjectionActive && (
+          {codexProjectionActive && !nqHistoryActive && (
             <div data-testid="codex-dock-cards" className="contents">
               {/* 2026-11-04：已收纳组恢复入口——收纳只隐藏本机展示，误点可撤销。 */}
               {inbox.archivedGroups.length > 0 && (
@@ -2845,17 +3546,20 @@ function SessionDetailContent({
               )}
             </div>
           )}
-          <CodexQueuePanel
-            key={`codex-queue-${session.id}`}
-            sessionId={session.id}
-            refreshSignal={queueTick}
-            onQueueStateChanged={bumpSendInfo}
-            onEditDraft={enqueueEditDraft}
-            draftRevision={draftTextRevision}
-            keepEditDraftOnUnmount
-            disconnected={codexState.stale || codexState.availability === "unavailable"}
-            turnControl={appForm ? codexTurnControl : undefined}
-          />
+          {!nqHistoryActive && (
+            <CodexQueuePanel
+              key={`codex-queue-${session.id}`}
+              sessionId={session.id}
+              refreshSignal={queueTick}
+              onQueueStateChanged={bumpSendInfo}
+              onEditDraft={enqueueEditDraft}
+              draftRevision={draftTextRevision}
+              keepEditDraftOnUnmount
+              disconnected={codexState.stale || codexState.availability === "unavailable"}
+              // 原生队列第一阶段不提供停止回合（任务墙 §3：不支持停止/审批/问答）。
+              turnControl={appForm && nqSendInfo === null ? codexTurnControl : undefined}
+            />
+          )}
           {!codexProjectionActive && !isSummary && !appForm && !dshQuestionInstance && (
             <QuestionCard key={`question-${session.id}`} session={session} fontScale={fontScale} />
           )}
@@ -2870,16 +3574,18 @@ function SessionDetailContent({
           >
             {i18n.t("mobile.codex.ops.connecting")}
           </p>
-          <CodexQueuePanel
-            key={`codex-queue-${session.id}`}
-            sessionId={session.id}
-            refreshSignal={queueTick}
-            onQueueStateChanged={bumpSendInfo}
-            onEditDraft={enqueueEditDraft}
-            draftRevision={draftTextRevision}
-            keepEditDraftOnUnmount
-            disconnected
-          />
+          {!nqHistoryActive && (
+            <CodexQueuePanel
+              key={`codex-queue-${session.id}`}
+              sessionId={session.id}
+              refreshSignal={queueTick}
+              onQueueStateChanged={bumpSendInfo}
+              onEditDraft={enqueueEditDraft}
+              draftRevision={draftTextRevision}
+              keepEditDraftOnUnmount
+              disconnected
+            />
+          )}
         </>
       ) : (
         // ZCode：原生 pending 只在 `ZcodeControlPanel` 里渲染（R1）；旧终端问答卡
@@ -2976,36 +3682,55 @@ function SessionDetailContent({
     session.agentType === "zcode" ? (
       <ZcodeControlPanel key={`zcode-composer-${session.id}`} sessionId={session.id} />
     ) : (
-      <MessageComposer
-        editDraft={editDraft}
-        onEditDraftConsumed={consumeEditDraft}
-        onEnqueueEditDraft={enqueueEditDraft}
-        isEditDraftConsumed={isEditDraftConsumed}
-        queueOnlyBySession={queueOnlyBySession}
-        onQueueOnlyChange={onQueueOnlyChange}
-        attachments={composerAttachments}
-        onAttachmentsChange={setComposerAttachments}
-        draftText={draftText}
-        draftTextRevision={draftTextRevision}
-        onDraftTextChange={changeDraftText}
-        key={`composer-${session.agentType}-${session.dshInstanceId ?? ""}-${session.id}`}
-        session={session}
-        onQueueChanged={bumpQueue}
-        onSendGate={setCodexSendGate}
-        onSendInfo={onCodexSendInfo}
-        onInteractionRoute={handleInteractionRoute}
-        conversationTarget={conversationTarget}
-        showConversation={nativeConversation}
-        nativeProcessFold={nativeProcessFold}
-        onNativeSnapshot={handleNativeSnapshot}
-        refreshSendInfoSignal={sendInfoTick}
-        disableTerminalProbes={appForm}
-        allowLocalDraft={appForm}
-        codexDisconnected={codexDisconnected}
-        onPreviewAttachment={previewStagedAttachment}
-        turnControl={appForm ? codexTurnControl : undefined}
-        dshTurnControl={session.agentType === "dsh" ? dshTurnControl : undefined}
-      />
+      <>
+        {swapAlternateDraft && (
+          <button
+            type="button"
+            data-testid="composer-swap-alternate-draft"
+            onClick={swapAlternateDraft}
+            className="mb-1 text-xs text-[var(--mut)] underline"
+          >
+            {i18n.t("mobile.composer.swapAlternateDraft")}
+          </button>
+        )}
+        <MessageComposer
+          editDraft={editDraft}
+          editDraftKey={editDraftKey}
+          onEditDraftConsumed={consumeEditDraft}
+          onEnqueueEditDraft={enqueueEditDraft}
+          isEditDraftConsumed={isEditDraftConsumed}
+          queueOnlyBySession={queueOnlyBySession}
+          onQueueOnlyChange={onQueueOnlyChange}
+          attachments={composerAttachments}
+          onAttachmentsChange={setComposerAttachments}
+          draftText={draftText}
+          draftTextRevision={draftTextRevision}
+          freezeDraftForSend={freezeDraftForSend}
+          draftHostEpoch={draftHostEpoch}
+          draftUiaScopeKey={draftUiaScopeKey}
+          onDraftTextChange={changeDraftText}
+          key={`composer-${session.agentType}-${session.dshInstanceId ?? ""}-${session.id}`}
+          session={session}
+          onQueueChanged={bumpQueue}
+          onUiaDelivered={onUiaDelivered}
+          onSendHistoryRefresh={refreshSendHistory}
+          onSendGate={setCodexSendGate}
+          onSendInfo={onCodexSendInfo}
+          onInteractionRoute={handleInteractionRoute}
+          conversationTarget={conversationTarget}
+          showConversation={nativeConversation}
+          nativeProcessFold={nativeProcessFold}
+          onNativeSnapshot={handleNativeSnapshot}
+          refreshSendInfoSignal={sendInfoTick}
+          disableTerminalProbes={appForm}
+          allowLocalDraft={appForm}
+          codexDisconnected={codexDisconnected}
+          onPreviewAttachment={previewStagedAttachment}
+          // 原生队列第一阶段不提供停止回合（任务墙 §3：不支持停止/审批/问答）。
+          turnControl={appForm && nqSendInfo === null ? codexTurnControl : undefined}
+          dshTurnControl={session.agentType === "dsh" ? dshTurnControl : undefined}
+        />
+      </>
     );
 
   // 消息区（split 布局复用同一份 JSX）
@@ -3031,7 +3756,7 @@ function SessionDetailContent({
   } as const;
   const messageArea = (
     <>
-      {appForm && (!codexProjectionBody || codexState?.stale) && (
+      {appForm && !formalOnlyHistory && (!codexProjectionBody || codexState?.stale) && (
         <button
           type="button"
           data-testid="codex-sqlite-history-choice"

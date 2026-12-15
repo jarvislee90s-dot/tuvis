@@ -495,8 +495,12 @@ describe("zcode 官方桥接探针：客户端可测逻辑（B1 实连半场）"
       redactor.register("jwt", secret);
       const run = createEvidenceRunDir(base);
       expect(fs.existsSync(run.dir)).toBe(true);
-      // 私有证据运行目录权限收紧为 owner-only（评审 Minor：mkdir 带 mode 0700）。
-      expect(fs.statSync(run.dir).mode & 0o777).toBe(0o700);
+      // Windows 的 stat mode 不反映 POSIX 属主权限；ACL 不由此断言验证。
+      if (process.platform === "win32") {
+        expect(() => fs.accessSync(run.dir, fs.constants.R_OK | fs.constants.W_OK)).not.toThrow();
+      } else {
+        expect(fs.statSync(run.dir).mode & 0o777).toBe(0o700);
+      }
 
       expect(() =>
         writeEvidenceFiles(redactor, run.dir, [
@@ -510,9 +514,11 @@ describe("zcode 官方桥接探针：客户端可测逻辑（B1 实连半场）"
       ]);
       const written = path.join(run.dir, "transcript.json");
       expect(fs.existsSync(written)).toBe(true);
-      // 私有证据文件权限收紧为 owner-only。
-      const mode = fs.statSync(written).mode & 0o777;
-      expect(mode).toBe(0o600);
+      if (process.platform === "win32") {
+        expect(() => fs.accessSync(written, fs.constants.R_OK | fs.constants.W_OK)).not.toThrow();
+      } else {
+        expect(fs.statSync(written).mode & 0o777).toBe(0o600);
+      }
     } finally {
       fs.rmSync(base, { recursive: true, force: true });
     }

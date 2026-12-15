@@ -15,6 +15,7 @@ import i18n from "@/i18n";
 import CodexDesktopDiagnostic from "@/components/CodexDesktopDiagnostic";
 import type { SendInfo } from "./api";
 import { codexAxStatusCopy } from "./codex-ax-status";
+import { desktopUiaStatusCopy } from "./MessageComposer";
 import {
   fetchCodexAdaptStatus,
   supportOf,
@@ -23,6 +24,11 @@ import {
   type CodexEffectiveOperations,
 } from "./codexIpcApi";
 import { codexOperationLabel, codexReasonText, codexSupportText } from "./CodexOperationToolbar";
+import {
+  windowsCodexTextEnvironmentCopy,
+  windowsCodexTextPresentationCopy,
+  windowsCodexTextPreferenceCopy,
+} from "@/lib/codex-windows-text-status";
 
 export interface CodexAdaptSheetProps {
   sessionId: string;
@@ -33,6 +39,21 @@ export interface CodexAdaptSheetProps {
    *  （不用独立 GET 的旧快照冒充）。 */
   effectiveOperations?: CodexEffectiveOperations;
   axSendInfo?: SendInfo | null;
+  uiaSendInfo?: SendInfo | null;
+  /** Windows 原生队列候选：不展示 Desktop IPC 的观测/能力状态（≠ IPC 已连接）。 */
+  nativeQueue?: boolean;
+  /**
+   * M2：Windows 文本路由的服务端投影（来自 `send-info.codexWindowsText`）。
+   *
+   * **只读**：移动端**没有**这两个新键的写端点——本页只展示，并提示「请在电脑的
+   * 远程设置中修改」。**不把旧 `set_enabled`（自动适配）用到这两个新键上**。
+   *
+   * 缺席 = 该构建无此能力（如实不渲染，不猜其它平台继承了默认值）。
+   *
+   * 未显式传入时**从本组件已收到的 send-info 快照里取**（同一份服务端投影，
+   * 不另发一次请求）。
+   */
+  windowsText?: SendInfo["codexWindowsText"];
 }
 
 export default function CodexAdaptSheet({
@@ -41,6 +62,9 @@ export default function CodexAdaptSheet({
   onClose,
   effectiveOperations,
   axSendInfo,
+  uiaSendInfo,
+  nativeQueue = false,
+  windowsText,
 }: CodexAdaptSheetProps) {
   const [details, setDetails] = useState<CodexAdaptDetails | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -101,6 +125,11 @@ export default function CodexAdaptSheet({
 
   if (!open) return null;
 
+  // M2 投影：显式传入优先；否则从本组件已收到的 send-info 快照取（同一份服务端
+  // 投影，不另发请求）。三者皆无 = 该构建无此能力（如实不渲染）。
+  const windowsTextProjection =
+    windowsText ?? axSendInfo?.codexWindowsText ?? uiaSendInfo?.codexWindowsText;
+
   return (
     <div
       data-testid="codex-adapt-sheet"
@@ -141,8 +170,11 @@ export default function CodexAdaptSheet({
               {details.autoAdaptEnabled ? "ON" : "OFF"}
             </button>
           </dd>
-          {details.desktopObservation && (
-            <CodexDesktopDiagnostic observation={details.desktopObservation} />
+          {details.desktopObservation && !nativeQueue && (
+            <CodexDesktopDiagnostic
+              observation={details.desktopObservation}
+              windowsText={windowsTextProjection ?? null}
+            />
           )}
           {details.resultUnknown === true && (
             <p className="text-xs text-amber-700 dark:text-amber-300">
@@ -162,7 +194,79 @@ export default function CodexAdaptSheet({
           {codexAxStatusCopy(axSendInfo)}
         </p>
       )}
-      {effectiveOperations && (
+      {uiaSendInfo && (
+        <p
+          data-testid="codex-adapt-uia-send"
+          data-reason={uiaSendInfo.reasonCode}
+          className="mt-2 text-xs"
+        >
+          {desktopUiaStatusCopy(uiaSendInfo)}
+        </p>
+      )}
+      {uiaSendInfo?.injectable && (
+        <p data-testid="codex-adapt-uia-foreground-hint" className="mt-1 text-xs text-[var(--mut)]">
+          {i18n.t("mobile.codex.composer.desktopUia_foregroundHint")}
+        </p>
+      )}
+      {/* ============================================================
+          M2：Windows 文本路由两偏好的**只读**展示（移动端无写端点）。
+          - 展示服务端 `send-info.codexWindowsText` 快照，不本地判定路由；
+          - 偏好与环境/资格**分开呈现**，不合成一个「原生开关绿灯」；
+          - 「请在电脑的远程设置中修改」——移动端**不提供**这两个键的开关。
+          ============================================================ */}
+      {windowsTextProjection && (
+        <section
+          data-testid="codex-windows-text-readonly"
+          aria-label={i18n.t("mobile.codex.windowsText.diagnosticTitle")}
+          className="mt-2 text-xs"
+        >
+          <h3 className="font-medium">{i18n.t("mobile.codex.windowsText.diagnosticTitle")}</h3>
+          {windowsTextProjection.preferences ? (
+            <dl className="mt-1 grid grid-cols-[auto_1fr] gap-x-3 gap-y-1">
+              <dt className="text-[var(--mut)]">
+                {i18n.t("mobile.codex.windowsText.nativePreference")}
+              </dt>
+              <dd data-testid="codex-windows-text-native-pref">
+                {windowsTextProjection.preferences.nativeThread.effective
+                  ? i18n.t("mobile.codex.windowsText.enabled")
+                  : i18n.t("mobile.codex.windowsText.disabled")}
+              </dd>
+              <dt className="text-[var(--mut)]">
+                {i18n.t("mobile.codex.windowsText.ipcPreference")}
+              </dt>
+              <dd data-testid="codex-windows-text-ipc-pref">
+                {windowsTextProjection.preferences.ipcTextCompat.effective
+                  ? i18n.t("mobile.codex.windowsText.enabled")
+                  : i18n.t("mobile.codex.windowsText.disabled")}
+              </dd>
+            </dl>
+          ) : (
+            // 读取不可证：**不伪造缺省偏好**。
+            <p data-testid="codex-windows-text-settings-unavailable" className="mt-1">
+              {i18n.t("mobile.codex.windowsText.settingsUnavailable")}
+            </p>
+          )}
+          {windowsCodexTextPreferenceCopy(windowsTextProjection) && (
+            <p data-testid="codex-windows-text-preference-on" className="mt-1">
+              {windowsCodexTextPreferenceCopy(windowsTextProjection)}
+            </p>
+          )}
+          {windowsCodexTextEnvironmentCopy(windowsTextProjection) && (
+            <p data-testid="codex-windows-text-environment-inactive" className="mt-1">
+              {windowsCodexTextEnvironmentCopy(windowsTextProjection)}
+            </p>
+          )}
+          {windowsCodexTextPresentationCopy(windowsTextProjection) && (
+            <p data-testid="codex-windows-text-presentation" className="mt-1">
+              {windowsCodexTextPresentationCopy(windowsTextProjection)}
+            </p>
+          )}
+          <p data-testid="codex-windows-text-edit-hint" className="mt-1 text-[var(--mut)]">
+            {i18n.t("mobile.codex.windowsText.editOnDesktop")}
+          </p>
+        </section>
+      )}
+      {effectiveOperations && !nativeQueue && (
         <section className="mt-2 text-xs" aria-label={i18n.t("mobile.codex.adapt.ipcOperations")}>
           <h3 className="font-medium">{i18n.t("mobile.codex.adapt.ipcOperations")}</h3>
           <ul data-testid="codex-adapt-ops" className="mt-1 space-y-1">

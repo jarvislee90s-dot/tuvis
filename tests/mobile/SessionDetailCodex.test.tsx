@@ -1950,6 +1950,11 @@ describe("SessionDetail × Codex IPC：A5.3 Codex/通用消息源切换", () => 
       target: { value: "输入框原有正文" },
     });
     fireEvent.click(await screen.findByTestId("codex-queue-edit-edit-a"));
+    await waitFor(() =>
+      expect(
+        fetcher.mock.calls.filter(([url]) => String(url).includes("/codex/queue/edit"))
+      ).toHaveLength(1)
+    );
     expect(screen.queryByTestId("composer-edit-choice")).toBeNull();
 
     const cli = { ...session, form: "cli" } as const;
@@ -2817,5 +2822,59 @@ describe("SessionDetail × Codex IPC：A5.3 Codex/通用消息源切换", () => 
     } finally {
       vi.unstubAllGlobals();
     }
+  });
+});
+
+describe("T2 重配期间队列取稿", () => {
+  it("P1 取稿响应迟到时不写入同线程的新配对 P2", async () => {
+    const fetcher = installFetch();
+    queueResponse = {
+      actions: [{ actionId: "p1-queue-action", state: "queued", position: 1, receipt: null }],
+      blockedReasonCode: null,
+    };
+    sendInfoResponse = {
+      injectable: true,
+      channels: ["headless_codex_queue"],
+      visibility: "realtime",
+      route: "desktop_ipc",
+      pairingScope: "pair-P1",
+      hostId: "host-H1",
+    };
+    let releaseEdit!: (response: Response) => void;
+    queueEditResponse = new Promise<Response>((resolve) => {
+      releaseEdit = resolve;
+    });
+    render(<SessionDetail session={makeSession()} onBack={() => {}} />);
+    const es = await waitFor(() => MockEventSource.latest());
+    emit(es, "snapshot", projection({ revision: 5 }));
+    fireEvent.click(await screen.findByTestId("codex-queue-edit-p1-queue-action"));
+    await waitFor(() =>
+      expect(fetcher.mock.calls.some(([url]) => String(url).includes("/codex/queue/edit"))).toBe(
+        true
+      )
+    );
+    const before = sendInfoCalls();
+    sendInfoResponse = {
+      injectable: false,
+      reasonCode: "capability_unavailable",
+      reason: "P2 暂不能发送",
+      route: "desktop_ipc",
+      pairingScope: "pair-P2",
+      hostId: "host-H1",
+    };
+    emit(es, "state", projection({ revision: 6 }));
+    await waitFor(() => expect(sendInfoCalls()).toBeGreaterThan(before));
+    await waitFor(() =>
+      expect(screen.getByTestId("send-disabled-reason")).toHaveTextContent("capability_unavailable")
+    );
+    const input = await screen.findByTestId("composer-input");
+    fireEvent.change(input, { target: { value: "P2 自己的草稿" } });
+    await act(async () => {
+      releaseEdit(json({ actionId: "p1-queue-action", text: "仅属于 P1 的取稿正文" }));
+    });
+    expect(input).toHaveValue("P2 自己的草稿");
+    expect(screen.queryByText("仅属于 P1 的取稿正文")).toBeNull();
+    expect(screen.queryByTestId("composer-edit-preview")).toBeNull();
+    expect(sendCalls).toHaveLength(0);
   });
 });

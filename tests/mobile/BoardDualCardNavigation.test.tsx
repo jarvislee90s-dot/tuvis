@@ -107,6 +107,8 @@ function installShellFetch(): Captures {
     "fetch",
     vi.fn(async (input: RequestInfo | URL) => {
       const url = String(input);
+      if (url === "/m/api/v1/pair/status")
+        return Response.json({ paired: true, approved: true, hostId: "local" });
       // 前缀序：/session-* 系列先判，避免被 /sessions 轮询分支吞掉
       if (url.includes("/session-messages")) {
         const sid = sessionIdOf(url);

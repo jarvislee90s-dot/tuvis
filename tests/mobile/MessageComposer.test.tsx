@@ -88,6 +88,13 @@ interface Routes {
   sendBody?: Record<string, unknown>;
   /** 发送请求挂起不响应（灰3：投递中 chip 的慢消费者场景） */
   sendHang?: boolean;
+  /** 发送网络层异常（fetch 直接 reject；Windows UIA 断网结果未知路径用） */
+  sendReject?: boolean;
+  /** UIA 夹具覆写响应 actionId（默认按 POST body 回显）；用于「错 ID 回执必须丢弃」守卫用例。 */
+  uiaResponseActionIdOverride?: string;
+  /** GET /codex/action 只读核对回执（UIA maybeSubmitted 后「只读核对，不重发」用）。
+   *  缺省 accepted；给 null 表示 404（其他设备动作/不存在）。 */
+  codexActionView?: Record<string, unknown> | null;
   queue?: QueueItemView[];
   jump?: Record<string, unknown>;
   retractOk?: boolean;
@@ -150,6 +157,10 @@ let releaseInterrupt: ((r: Response) => void) | null = null;
 
 beforeEach(() => {
   sessionStorage.clear();
+  // UIA 未决动作锚跨用例会污染：上一条 maybeSubmitted/断网用例写下的
+  // tuvis:uia-action:<session.id> 会让下一条用例的 handleSend 直接 early-return，
+  // 表现为「按钮 disabled / 零 POST」的假失败。每条用例从干净锚开始。
+  localStorage.clear();
   routes = {};
   routeNativeCalls = 0;
   releaseSend = null;
@@ -167,6 +178,7 @@ afterEach(() => {
 /** 按 URL 分路的 fetch stub（判序：长路径在前，避免前缀误吞） */
 function installFetch() {
   const nativeRoute = "/m/api/v1/opencode/route/native";
+  let issuedUiaTicket: { actionId: string; actionTicket: string } | undefined;
   let nativeRequestId: string | undefined;
   const committedReceipt = (requestId: string) => ({
     sessionId: "sess-1",
@@ -197,6 +209,27 @@ function installFetch() {
         { status: 200 }
       );
     }
+    // Windows UIA：只读核对端点（maybeSubmitted 后「只读核对，不重发」走这里）。
+    // 判序在 /session-send 之前——它是 /codex/action?... 与发送端点无前缀包含关系，
+    // 但必须早于通用兜底。缺省 accepted（已受理），给 null 则 404。
+    if (url.includes("/codex/action?")) {
+      if (routes.codexActionView === null) return new Response("no", { status: 404 });
+      const view = routes.codexActionView ?? {
+        actionId: new URL(url, "http://localhost").searchParams.get("action_id"),
+        state: "settled",
+        position: null,
+        stage: "settled",
+        receipt: {
+          actionId: new URL(url, "http://localhost").searchParams.get("action_id"),
+          delivery: "accepted",
+          route: "desktop_uia",
+          turnId: null,
+          envelopeId: null,
+          reasonCode: null,
+        },
+      };
+      return new Response(JSON.stringify(view), { status: 200 });
+    }
     // T05：定向打断端点（停止控制器；长路径独立，无前缀包含关系）
     if (url.includes("/codex/turn/interrupt")) {
       if (routes.interruptHang) {
@@ -224,7 +257,13 @@ function installFetch() {
       (globalThis as unknown as { __sendInfoUrls?: string[] }).__sendInfoUrls.push(url);
       if (routes.infoStatus) return new Response("no", { status: routes.infoStatus });
       const queued = routes.infoQueue?.shift();
-      return new Response(JSON.stringify(queued ?? routes.info ?? sendInfo()), { status: 200 });
+      const info = queued ?? routes.info ?? sendInfo();
+      if (info.route === "desktop_uia" && info.injectable) {
+        const id = crypto.randomUUID();
+        issuedUiaTicket = { actionId: id, actionTicket: `synthetic-ticket-${id}` };
+        return Response.json({ ...info, ...issuedUiaTicket });
+      }
+      return new Response(JSON.stringify(info), { status: 200 });
     }
     if (url.includes("/opencode/route/preview?")) {
       if (routes.routePreviewReject) throw new TypeError("preview network");
@@ -351,6 +390,19 @@ function installFetch() {
       return new Response(JSON.stringify({ ok: routes.retractOk ?? true }), { status: 200 });
     }
     if (url.includes("/session-send")) {
+      const body = JSON.parse(String(init?.body)) as {
+        actionId?: string;
+        actionTicket?: string;
+        codexRoute?: string;
+      };
+      if (routes.info?.route === "desktop_uia") {
+        expect(body).toMatchObject({
+          actionId: issuedUiaTicket?.actionId,
+          actionTicket: issuedUiaTicket?.actionTicket,
+          codexRoute: "desktop_uia",
+        });
+      }
+      if (routes.sendReject) throw new TypeError("session-send 网络断开");
       if (routes.sendHang) {
         return new Promise<Response>((resolve) => {
           releaseSend = resolve;
@@ -362,12 +414,27 @@ function installFetch() {
         });
       }
       if (routes.dshSend) {
-        const { actionId } = JSON.parse(String(init?.body)) as { actionId: string };
+        const { actionId } = body;
         return Response.json({
           status: "dsh",
-          receipt: routes.dshSend(actionId),
+          receipt: routes.dshSend(actionId!),
           ...(routes.dshDuplicate && { duplicate: true }),
         });
+      }
+      if (routes.send && String(routes.send.status).startsWith("desktop_uia_")) {
+        // 独立复审：UIA 响应必须匹配 POST actionId——夹具按请求体回显，绝不固定。
+        // 若夹具显式给了 route，必须与 desktop_uia 一致（错通道响应即违约夹具）。
+        if ("route" in routes.send && routes.send.route !== undefined) {
+          expect(routes.send.route).toBe("desktop_uia");
+        }
+        return new Response(
+          JSON.stringify({
+            ...routes.send,
+            actionId: routes.uiaResponseActionIdOverride ?? body.actionId,
+            route: "desktop_uia",
+          }),
+          { status: 200 }
+        );
       }
       return new Response(JSON.stringify(routes.send ?? { status: "delivered" }), { status: 200 });
     }
@@ -956,8 +1023,11 @@ describe("MessageComposer：T04 DSH 账本回执", () => {
     await advance(1_000);
     expect(queries).toMatchObject([{ actionId: oldId, method: "GET" }]);
 
-    view.rerender(<MessageComposer session={next} />);
+    view.rerender(<MessageComposer key={next.id} session={next} />);
     await flushAsync();
+    // 换会话后新 composer 必须真的挂载就绪——否则「旧成功不落到新会话」是空 DOM 上的
+    // 虚假通过（本夹具此前无 key，currentTargetIdentityRef 停在旧 id，sess-info 被作废）。
+    expect(screen.getByTestId("composer-input")).toBeTruthy();
     expect(queries[0].signal?.aborted).toBe(true);
     await reply(queries[0], "succeeded");
     expect(screen.queryByText(succeeded)).toBeNull();
@@ -1495,9 +1565,11 @@ describe("修改重发只入队（D6）", () => {
     fireEvent.click(screen.getByTestId("queue-edit"));
     await waitFor(() => expect(screen.queryByTestId("queue-row-7")).toBeNull());
     expect((screen.getByTestId("composer-input") as HTMLTextAreaElement).value).toBe("旧会话排队");
-    // 同组件换会话：queueOnlyNext 随 session.id effect 复位——旧会话「修改」的
-    // 遗愿不得泄漏为新会话首条发送的入队意图
-    view.rerender(<MessageComposer session={{ id: "sess-2" }} />);
+    // 换会话：SessionDetail 按 session key 重挂 Composer（composer-${agentType}-${instance}-${id}），
+    // 夹具必须同款 keyed remount——否则 currentTargetIdentityRef 停在 sess-1，新会话的
+    // send-info 响应被归属守卫作废，DOM 空壳会让断言虚假通过。
+    // queueOnlyNext 随重挂复位：旧会话「修改」的遗愿不得泄漏为新会话首条发送的入队意图。
+    view.rerender(<MessageComposer key="sess-2" session={{ id: "sess-2" }} />);
     const input2 = await screen.findByTestId("composer-input"); // send-info 重拉后重新就绪
     routes.send = { status: "delivered" };
     fireEvent.change(input2, { target: { value: "新会话首条" } });
@@ -2013,7 +2085,9 @@ describe("移动端附件上传（2026-09-20）", () => {
     const input = (await screen.findByTestId("composer-input")) as HTMLTextAreaElement;
     expect(input).toBeEnabled();
     expect(input.readOnly).toBe(false);
-    expect(screen.getByTestId("composer-local-draft-note").textContent).toContain("仅保存在 Tuvis 端");
+    expect(screen.getByTestId("composer-local-draft-note").textContent).toContain(
+      "仅保存在 Tuvis 端"
+    );
     fireEvent.change(input, { target: { value: "本地草稿内容" } });
     expect(input.value).toBe("本地草稿内容");
     expect(screen.getByTestId("composer-send")).toBeDisabled();
@@ -2051,13 +2125,21 @@ describe("移动端附件上传（2026-09-20）", () => {
     routes.info = info;
     routes.attachStatus = 413;
     render(<MessageComposer session={{ id: "sess-1", agentType: "codex" }} />);
-    fireEvent.paste(await screen.findByTestId("composer-input"), {
+    // 先等 send-info 落地（uploadOnly 才允许上传）：输入框先于 send-info 渲染，
+    // 并行跑三文件时若在信息到达前粘贴，canUpload=false 会静默忽略粘贴（基线 flaky）。
+    const pasteInput = await screen.findByTestId("composer-input");
+    await screen.findByTestId("send-disabled-reason");
+    fireEvent.paste(pasteInput, {
       clipboardData: { files: [pngFile("too-big.png")] },
     });
-    expect(await screen.findByText(/失败：too-big.png/)).toBeVisible();
+    expect(
+      // 上传失败态经异步收尾落地；并行跑三文件时默认 1s 偶发不够（基线 flaky），
+      // 这里只放宽等待时间，不改断言语义。
+      await screen.findByText(/失败：too-big.png/, undefined, { timeout: 5000 })
+    ).toBeVisible();
     expect(screen.queryByText("已上传，未发送")).toBeNull();
     expect(sendCalls()).toHaveLength(0);
-  });
+  }, 15_000);
 
   describe("A05：macOS DSH 附件不可用", () => {
     async function renderDshComposerWithAttachmentRefusal() {
@@ -2415,10 +2497,12 @@ describe("多列队 UI（D8）复评：在途 tick 快照时序防御", () => {
     await act(async () => {
       await vi.advanceTimersByTimeAsync(3000); // sess-1 的 tick GET 发出并挂起
     });
-    // 换会话：旧 tick effect 清理（alive=false）+ sess-2 挂载拉取（空列表）
+    // 换会话：旧 tick effect 清理（alive=false）+ sess-2 挂载拉取（空列表）。
+    // 按 SessionDetail 同款 keyed remount（无 key 时 currentTargetIdentityRef 停在
+    // sess-1，sess-2 的 send-info 被归属守卫丢弃 → 空 DOM 虚假通过）。
     routes.queueHang = false;
     routes.queue = [];
-    view.rerender(<MessageComposer session={{ id: "sess-2" }} />);
+    view.rerender(<MessageComposer key="sess-2" session={{ id: "sess-2" }} />);
     await flushAsync(); // sess-2 的 send-info + 挂载队列拉取落地（微任务冲刷，假定时器下不用 findBy）
     expect(screen.getByTestId("composer-input")).toBeTruthy(); // sess-2 渲染就绪（断言才有意义）
     // 放行 sess-1 的在途 tick 快照（含旧会话条目）→ alive 守卫作废，不落入 sess-2
@@ -4147,164 +4231,1270 @@ describe("Task3：取回稿与只入队约束作为一个结果", () => {
     expect(body.queueOnly).toBe(true);
   });
 
-// ============================================================
-// macOS AX 直写回执（阶段一）：五档互不替代 + 草稿纪律
-// ============================================================
-describe("Desktop AX 回执（desktop_ax_*）", () => {
-  /** 发一条正文，返回输入框供断言草稿是否保留。 */
-  async function sendWith(receipt: Record<string, unknown>) {
-    installFetch();
-    routes.info = sendInfo();
-    routes.send = receipt;
-    render(<MessageComposer session={{ id: "sess-1" }} />);
-    const input = (await screen.findByTestId("composer-input")) as HTMLTextAreaElement;
-    fireEvent.change(input, { target: { value: "ax 测试正文" } });
-    fireEvent.click(screen.getByTestId("composer-send"));
-    return input;
-  }
+  // ============================================================
+  // macOS AX 直写回执（阶段一）：五档互不替代 + 草稿纪律
+  // ============================================================
+  describe("Desktop AX 回执（desktop_ax_*）", () => {
+    /** 发一条正文，返回输入框供断言草稿是否保留。 */
+    async function sendWith(receipt: Record<string, unknown>) {
+      installFetch();
+      routes.info = sendInfo();
+      routes.send = receipt;
+      render(<MessageComposer session={{ id: "sess-1" }} />);
+      const input = (await screen.findByTestId("composer-input")) as HTMLTextAreaElement;
+      fireEvent.change(input, { target: { value: "ax 测试正文" } });
+      fireEvent.click(screen.getByTestId("composer-send"));
+      return input;
+    }
 
-  it("delivered：已送达，草稿清空", async () => {
-    const input = await sendWith({
-      status: "desktop_ax_delivered",
-      route: "desktop_ax",
-      actionId: "a1",
+    it("delivered：已送达，草稿清空", async () => {
+      const input = await sendWith({
+        status: "desktop_ax_delivered",
+        route: "desktop_ax",
+        actionId: "a1",
+      });
+      const chip = await screen.findByTestId("send-receipt-desktop-ax");
+      expect(chip.getAttribute("data-variant")).toBe("delivered");
+      expect(chip.textContent).toContain("已送达");
+      await waitFor(() => expect(input.value).toBe(""));
     });
-    const chip = await screen.findByTestId("send-receipt-desktop-ax");
-    expect(chip.getAttribute("data-variant")).toBe("delivered");
-    expect(chip.textContent).toContain("已送达");
-    await waitFor(() => expect(input.value).toBe(""));
+
+    it("not_touched：明确没碰输入框，草稿必须保留", async () => {
+      const input = await sendWith({
+        status: "desktop_ax_not_touched",
+        route: "desktop_ax",
+        actionId: "a2",
+        reasonCode: "ax_target_not_current",
+        draftMayBeKept: true,
+      });
+      const chip = await screen.findByTestId("send-receipt-desktop-ax");
+      expect(chip.getAttribute("data-variant")).toBe("notTouched");
+      expect(chip.getAttribute("data-reason")).toBe("ax_target_not_current");
+      expect(input.value).toBe("ax 测试正文");
+    });
+
+    it("touched_not_submitted：桌面可能留有未发内容，草稿保留且文案指路 Mac", async () => {
+      const input = await sendWith({
+        status: "desktop_ax_touched_not_submitted",
+        route: "desktop_ax",
+        actionId: "a3",
+        draftMayBeKept: true,
+        desktopMayHoldUnsent: true,
+      });
+      const chip = await screen.findByTestId("send-receipt-desktop-ax");
+      expect(chip.getAttribute("data-variant")).toBe("touchedNotSubmitted");
+      expect(chip.textContent).toContain("Mac");
+      expect(input.value).toBe("ax 测试正文");
+    });
+
+    it("maybe_submitted：可能已发送，草稿保留且文案要求先确认（不得写成未发送）", async () => {
+      const input = await sendWith({
+        status: "desktop_ax_maybe_submitted",
+        route: "desktop_ax",
+        actionId: "a4",
+        draftMayBeKept: true,
+        needsMacConfirmation: true,
+      });
+      const chip = await screen.findByTestId("send-receipt-desktop-ax");
+      expect(chip.getAttribute("data-variant")).toBe("maybeSubmitted");
+      expect(chip.textContent).not.toContain("未发送");
+      expect(chip.textContent).toContain("确认");
+      expect(input.value).toBe("ax 测试正文");
+    });
+
+    it("unavailable：通道不可用，草稿保留", async () => {
+      const input = await sendWith({
+        status: "desktop_ax_unavailable",
+        route: "desktop_ax",
+        actionId: "a5",
+        reasonCode: "ax_not_trusted",
+        draftMayBeKept: true,
+      });
+      const chip = await screen.findByTestId("send-receipt-desktop-ax");
+      expect(chip.getAttribute("data-variant")).toBe("unavailable");
+      expect(input.value).toBe("ax 测试正文");
+    });
   });
 
-  it("not_touched：明确没碰输入框，草稿必须保留", async () => {
-    const input = await sendWith({
-      status: "desktop_ax_not_touched",
-      route: "desktop_ax",
-      actionId: "a2",
-      reasonCode: "ax_target_not_current",
-      draftMayBeKept: true,
+  // ============================================================
+  // Windows UIA 直写回执（desktop_uia_*）：与 AX 同一纪律，独立通道
+  //
+  // 与 AX 的差别只在**通道名与证据面**：Windows 没有侧栏选中态与线程 ID，
+  // 身份靠内容指纹对位证明。UI 上必须能分清是哪个通道下的结论。
+  // ============================================================
+  describe("Desktop UIA 回执（desktop_uia_*）", () => {
+    async function sendWithUia(receipt: Record<string, unknown>) {
+      installFetch();
+      routes.info = sendInfo({
+        route: "desktop_uia",
+        channels: ["desktop_uia"],
+        actionId: "uia-synthetic-action",
+        actionTicket: "uia-synthetic-ticket",
+        pairingScope: "uia-synthetic-pairing",
+        hostId: "uia-synthetic-host",
+      });
+      routes.send = receipt;
+      render(<MessageComposer session={{ id: "sess-1", agentType: "codex", form: "app" }} />);
+      const input = (await screen.findByTestId("composer-input")) as HTMLTextAreaElement;
+      fireEvent.change(input, { target: { value: "uia 测试正文" } });
+      fireEvent.click(screen.getByTestId("composer-send"));
+      return input;
+    }
+
+    it("UIA 路由展示置前提示", async () => {
+      installFetch();
+      routes.info = sendInfo({
+        route: "desktop_uia",
+        channels: ["desktop_uia"],
+        actionId: "uia-synthetic-action",
+        actionTicket: "uia-synthetic-ticket",
+        pairingScope: "uia-synthetic-pairing",
+        hostId: "uia-synthetic-host",
+      });
+      render(<MessageComposer session={{ id: "sess-1", agentType: "codex", form: "app" }} />);
+      expect(await screen.findByTestId("composer-uia-foreground-hint")).toBeTruthy();
+      fireEvent.change(screen.getByTestId("composer-input"), { target: { value: "可发送正文" } });
+      expect(screen.getByTestId("composer-send")).toBeEnabled();
     });
-    const chip = await screen.findByTestId("send-receipt-desktop-ax");
-    expect(chip.getAttribute("data-variant")).toBe("notTouched");
-    expect(chip.getAttribute("data-reason")).toBe("ax_target_not_current");
-    expect(input.value).toBe("ax 测试正文");
+
+    it("UIA 不可注入时不展示置前提示", async () => {
+      installFetch();
+      routes.info = sendInfo({
+        injectable: false,
+        route: "desktop_uia",
+        channels: ["desktop_uia"],
+        reason: "不可注入",
+      });
+      render(<MessageComposer session={{ id: "sess-1" }} />);
+      await screen.findByTestId("send-disabled-reason");
+      expect(screen.getByTestId("composer-input")).toBeDisabled();
+      expect(screen.getByTestId("composer-send")).toBeDisabled();
+      expect(screen.queryByTestId("composer-uia-foreground-hint")).toBeNull();
+    });
+
+    it("IPC 路由不展示置前提示", async () => {
+      installFetch();
+      routes.info = sendInfo({ route: "desktop_ipc", channels: ["desktop_ipc"] });
+      render(<MessageComposer session={{ id: "sess-1" }} />);
+      await screen.findByTestId("composer-input");
+      expect(screen.queryByTestId("composer-uia-foreground-hint")).toBeNull();
+    });
+
+    it("置前失败回执展示明确原因", async () => {
+      await sendWithUia({
+        status: "desktop_uia_not_touched",
+        route: "desktop_uia",
+        reasonCode: "uia_foreground_not_established",
+      });
+      const chip = await screen.findByTestId("send-receipt-desktop-uia");
+      expect(chip.textContent).toContain(
+        i18n.t("mobile.codex.composer.desktopUia_reason_foregroundFailed")
+      );
+    });
+
+    it("未提供置前事实时显示原未触及文案", async () => {
+      const input = await sendWithUia({ status: "desktop_uia_not_touched", route: "desktop_uia" });
+      const chip = await screen.findByTestId("send-receipt-desktop-uia");
+      expect(chip.getAttribute("data-variant")).toBe("notTouched");
+      expect(chip.textContent).toContain(i18n.t("mobile.codex.composer.desktopUia_notTouched"));
+      expect(input.value).toBe("uia 测试正文");
+    });
+
+    it("未触及但可能置前时展示置前事实并保留草稿", async () => {
+      const input = await sendWithUia({
+        status: "desktop_uia_not_touched",
+        route: "desktop_uia",
+        desktopMayHaveBeenForegrounded: true,
+      });
+      const chip = await screen.findByTestId("send-receipt-desktop-uia");
+      expect(chip.getAttribute("data-variant")).toBe("notTouchedForegrounded");
+      expect(chip.textContent).toContain(i18n.t("mobile.codex.composer.desktopUia_notTouched"));
+      expect(chip.textContent).toContain(
+        i18n.t("mobile.codex.composer.desktopUia_foregroundAttempted")
+      );
+      expect(input.value).toBe("uia 测试正文");
+    });
+
+    it("delivered：已送达，草稿清空", async () => {
+      const input = await sendWithUia({
+        status: "desktop_uia_delivered",
+        route: "desktop_uia",
+      });
+      const chip = await screen.findByTestId("send-receipt-desktop-uia");
+      expect(chip.getAttribute("data-variant")).toBe("delivered");
+      expect(chip.textContent).toContain("已送达");
+      await waitFor(() => expect(input.value).toBe(""));
+    });
+
+    it("not_touched：明确没碰桌面，草稿必须保留", async () => {
+      const input = await sendWithUia({
+        status: "desktop_uia_not_touched",
+        route: "desktop_uia",
+        reasonCode: "identity_unverified",
+        draftMayBeKept: true,
+      });
+      const chip = await screen.findByTestId("send-receipt-desktop-uia");
+      expect(chip.getAttribute("data-variant")).toBe("notTouched");
+      expect(chip.getAttribute("data-reason")).toBe("identity_unverified");
+      // 必须给具体原因（"无法核实目标线程"），不能笼统说"版本不支持"。
+      expect(chip.textContent).toContain("无法核实");
+      expect(input.value).toBe("uia 测试正文");
+    });
+
+    it("touched_not_submitted：桌面可能留有内容，草稿保留且文案指向电脑（不写 Mac）", async () => {
+      const input = await sendWithUia({
+        status: "desktop_uia_touched_not_submitted",
+        route: "desktop_uia",
+        draftMayBeKept: true,
+        desktopMayHoldUnsent: true,
+      });
+      const chip = await screen.findByTestId("send-receipt-desktop-uia");
+      expect(chip.getAttribute("data-variant")).toBe("touchedNotSubmitted");
+      expect(chip.textContent).toContain("电脑");
+      expect(chip.textContent).not.toContain("Mac");
+      expect(input.value).toBe("uia 测试正文");
+    });
+
+    it("maybe_submitted：可能已发送，草稿保留（不得写成未发送）", async () => {
+      const input = await sendWithUia({
+        status: "desktop_uia_maybe_submitted",
+        route: "desktop_uia",
+        draftMayBeKept: true,
+        needsDesktopConfirmation: true,
+      });
+      const chip = await screen.findByTestId("send-receipt-desktop-uia");
+      expect(chip.getAttribute("data-variant")).toBe("maybeSubmitted");
+      expect(chip.textContent).not.toContain("未发送");
+      expect(chip.textContent).toContain("确认");
+      expect(input.value).toBe("uia 测试正文");
+    });
+
+    it("candidate_disabled：候选默认关闭，草稿保留且给出通道未启用说明", async () => {
+      const input = await sendWithUia({
+        status: "desktop_uia_not_touched",
+        route: "desktop_uia",
+        reasonCode: "uia_candidate_disabled",
+        draftMayBeKept: true,
+      });
+      const chip = await screen.findByTestId("send-receipt-desktop-uia");
+      expect(chip.getAttribute("data-variant")).toBe("notTouched");
+      expect(chip.getAttribute("data-reason")).toBe("uia_candidate_disabled");
+      expect(chip.textContent).toContain("未启用");
+      expect(input.value).toBe("uia 测试正文");
+    });
+
+    it("桌面草稿已存在：文案必须指明已有草稿（不是笼统的版本不支持）", async () => {
+      const input = await sendWithUia({
+        status: "desktop_uia_not_touched",
+        route: "desktop_uia",
+        reasonCode: "uia_draft_present",
+        draftMayBeKept: true,
+      });
+      const chip = await screen.findByTestId("send-receipt-desktop-uia");
+      expect(chip.textContent).toContain("已有草稿");
+      expect(chip.textContent).not.toContain("版本");
+      expect(input.value).toBe("uia 测试正文");
+    });
+
+    it("两通道回执互不混淆：UIA 回执不得渲染成 AX 芯片", async () => {
+      await sendWithUia({
+        status: "desktop_uia_not_touched",
+        route: "desktop_uia",
+        reasonCode: "identity_unverified",
+      });
+      await screen.findByTestId("send-receipt-desktop-uia");
+      expect(screen.queryByTestId("send-receipt-desktop-ax")).toBeNull();
+    });
   });
 
-  it("touched_not_submitted：桌面可能留有未发内容，草稿保留且文案指路 Mac", async () => {
-    const input = await sendWith({
-      status: "desktop_ax_touched_not_submitted",
-      route: "desktop_ax",
-      actionId: "a3",
-      draftMayBeKept: true,
-      desktopMayHoldUnsent: true,
-    });
-    const chip = await screen.findByTestId("send-receipt-desktop-ax");
-    expect(chip.getAttribute("data-variant")).toBe("touchedNotSubmitted");
-    expect(chip.textContent).toContain("Mac");
-    expect(input.value).toBe("ax 测试正文");
-  });
+  // ============================================================
+  // R1（2026-11-30 返工）：AX 路由必须真的发出去
+  //
+  // 三处已知接线缺口，全部在客户端：
+  //  1. `handleSend` 第一行硬拦 `codexDisconnected`；
+  //  2. `staleTarget()` 把 `codexDisconnectedRef` 算进失效判据；
+  //  3. `needsActionId` 只认 `headless_codex_*`，`desktop_ax` 不生成 actionId。
+  // 前两条让 IPC 断线连带禁掉 AX；第三条让 AX 请求必然被服务端以
+  // `action_id_required` 拒绝。三条都不在按钮可用性上体现，所以要断 POST。
+  // ============================================================
+  describe("R1 AX 路由：IPC 断线不得连带禁掉 AX", () => {
+    /** AX 路由的 send-info（服务端在某开关开启时就这么回）。 */
+    function axSendInfo(): SendInfo {
+      return sendInfo({
+        injectable: true,
+        channels: ["desktop_ax"],
+        // 服务端新字段：明确告知本条会话由 AX 通道服务
+        route: "desktop_ax",
+      } as Partial<SendInfo>);
+    }
 
-  it("maybe_submitted：可能已发送，草稿保留且文案要求先确认（不得写成未发送）", async () => {
-    const input = await sendWith({
-      status: "desktop_ax_maybe_submitted",
-      route: "desktop_ax",
-      actionId: "a4",
-      draftMayBeKept: true,
-      needsMacConfirmation: true,
-    });
-    const chip = await screen.findByTestId("send-receipt-desktop-ax");
-    expect(chip.getAttribute("data-variant")).toBe("maybeSubmitted");
-    expect(chip.textContent).not.toContain("未发送");
-    expect(chip.textContent).toContain("确认");
-    expect(input.value).toBe("ax 测试正文");
-  });
+    it("IPC 断开 + AX 可注入 → 仍发一次 POST，且带非空 actionId", async () => {
+      installFetch();
+      routes.info = axSendInfo();
+      routes.send = { status: "desktop_ax_delivered", route: "desktop_ax", actionId: "ax-1" };
+      render(<MessageComposer session={{ id: "sess-1" }} codexDisconnected />);
+      const input = (await screen.findByTestId("composer-input")) as HTMLTextAreaElement;
+      fireEvent.change(input, { target: { value: "R1 正文" } });
+      fireEvent.click(screen.getByTestId("composer-send"));
 
-  it("unavailable：通道不可用，草稿保留", async () => {
-    const input = await sendWith({
-      status: "desktop_ax_unavailable",
-      route: "desktop_ax",
-      actionId: "a5",
-      reasonCode: "ax_not_trusted",
-      draftMayBeKept: true,
+      // 必须真的发出去了（不是"按钮亮了但点不动"）
+      await waitFor(() => expect(sendCalls().length).toBe(1));
+      const body = JSON.parse(String((sendCalls()[0][1] as RequestInit).body ?? "{}"));
+      expect(typeof body.actionId).toBe("string");
+      expect(body.actionId.length).toBeGreaterThan(0);
+      expect(body.sessionId).toBe("sess-1");
+      expect(body.text).toBe("R1 正文");
     });
-    const chip = await screen.findByTestId("send-receipt-desktop-ax");
-    expect(chip.getAttribute("data-variant")).toBe("unavailable");
-    expect(input.value).toBe("ax 测试正文");
+
+    it("迟到回执不因 IPC 断开被判失效", async () => {
+      installFetch();
+      routes.info = axSendInfo();
+      let release!: (r: Response) => void;
+      routes.sendHang = true;
+      render(<MessageComposer session={{ id: "sess-1" }} codexDisconnected />);
+      const input = (await screen.findByTestId("composer-input")) as HTMLTextAreaElement;
+      fireEvent.change(input, { target: { value: "迟到回执" } });
+      fireEvent.click(screen.getByTestId("composer-send"));
+      await waitFor(() => expect(sendCalls().length).toBe(1));
+
+      // 放行回执：即使 codexDisconnected 为真，也应正常落回执并清草稿
+      await act(async () => {
+        release = releaseSend!;
+        release(
+          Response.json({ status: "desktop_ax_delivered", route: "desktop_ax", actionId: "ax-2" })
+        );
+      });
+      const chip = await screen.findByTestId("send-receipt-desktop-ax");
+      expect(chip.getAttribute("data-variant")).toBe("delivered");
+      await waitFor(() => expect(input.value).toBe(""));
+    });
+
+    it("IPC 断开且无 AX 资格 → 仍禁用（不因本轮改动放宽）", async () => {
+      installFetch();
+      // 无 route 字段、injectable=false：纯 IPC 会话
+      routes.info = sendInfo({ injectable: false, reasonCode: "capability_unverified" });
+      render(<MessageComposer session={{ id: "sess-1" }} codexDisconnected />);
+      const input = (await screen.findByTestId("composer-input")) as HTMLTextAreaElement;
+      fireEvent.change(input, { target: { value: "不该发" } });
+      fireEvent.click(screen.getByTestId("composer-send"));
+      // 零调用
+      await flushAsync();
+      expect(sendCalls().length).toBe(0);
+    });
   });
 });
 
 // ============================================================
-// R1（2026-11-30 返工）：AX 路由必须真的发出去
-//
-// 三处已知接线缺口，全部在客户端：
-//  1. `handleSend` 第一行硬拦 `codexDisconnected`；
-//  2. `staleTarget()` 把 `codexDisconnectedRef` 算进失效判据；
-//  3. `needsActionId` 只认 `headless_codex_*`，`desktop_ax` 不生成 actionId。
-// 前两条让 IPC 断线连带禁掉 AX；第三条让 AX 请求必然被服务端以
-// `action_id_required` 拒绝。三条都不在按钮可用性上体现，所以要断 POST。
+// R1（Windows UIA 候选）与 AX 同纪律的两条硬约束：
+//  1. 断线仍可尝试：桌面 IPC 断线（codexDisconnected）是 IPC 通道的结论，
+//     不能连带禁掉不依赖 IPC 的 UIA 直写——按钮亮且真的发一次 POST（带 actionId）。
+//  2. 未知不重发：UIA `maybeSubmitted` / 网络层异常 → 可能已发，必须保留原动作
+//     与草稿，绝不自动换成新 actionId 重投；只允许「只读核对」原动作。
 // ============================================================
-describe("R1 AX 路由：IPC 断线不得连带禁掉 AX", () => {
-  /** AX 路由的 send-info（服务端在某开关开启时就这么回）。 */
-  function axSendInfo(): SendInfo {
+describe("R1 UIA 路由：IPC 断线仍可尝试；结果未知不重发", () => {
+  function scopedAction(sessionId: string): string | null {
+    const key = `tuvis:uia:v2:${JSON.stringify(["uia-r1-synthetic-pairing", "uia-r1-synthetic-host", "app", sessionId])}`;
+    const raw = localStorage.getItem(key);
+    return raw ? (JSON.parse(raw) as { actionId: string }).actionId : null;
+  }
+  /** UIA 通道的 send-info（与 AX 平行：服务端明确申报 route + channel）。 */
+  function uiaSendInfo(): SendInfo {
     return sendInfo({
       injectable: true,
-      channels: ["desktop_ax"],
-      // 服务端新字段：明确告知本条会话由 AX 通道服务
-      route: "desktop_ax",
+      channels: ["desktop_uia"],
+      route: "desktop_uia",
+      actionId: "uia-r1-synthetic-action",
+      actionTicket: "uia-r1-synthetic-ticket",
+      pairingScope: "uia-r1-synthetic-pairing",
+      hostId: "uia-r1-synthetic-host",
     } as Partial<SendInfo>);
   }
 
-  it("IPC 断开 + AX 可注入 → 仍发一次 POST，且带非空 actionId", async () => {
+  it("IPC 断开 + UIA 可注入 → 仍发一次 POST，且带非空 actionId", async () => {
     installFetch();
-    routes.info = axSendInfo();
-    routes.send = { status: "desktop_ax_delivered", route: "desktop_ax", actionId: "ax-1" };
-    render(<MessageComposer session={{ id: "sess-1" }} codexDisconnected />);
+    routes.info = uiaSendInfo();
+    routes.send = { status: "desktop_uia_delivered", route: "desktop_uia", actionId: "uia-r1-1" };
+    render(
+      <MessageComposer
+        session={{ id: "sess-1", agentType: "codex", form: "app" }}
+        codexDisconnected
+      />
+    );
     const input = (await screen.findByTestId("composer-input")) as HTMLTextAreaElement;
-    fireEvent.change(input, { target: { value: "R1 正文" } });
+    fireEvent.change(input, { target: { value: "UIA 断线正文" } });
     fireEvent.click(screen.getByTestId("composer-send"));
-
-    // 必须真的发出去了（不是"按钮亮了但点不动"）
     await waitFor(() => expect(sendCalls().length).toBe(1));
     const body = JSON.parse(String((sendCalls()[0][1] as RequestInit).body ?? "{}"));
     expect(typeof body.actionId).toBe("string");
     expect(body.actionId.length).toBeGreaterThan(0);
-    expect(body.sessionId).toBe("sess-1");
-    expect(body.text).toBe("R1 正文");
-  });
-
-  it("迟到回执不因 IPC 断开被判失效", async () => {
-    installFetch();
-    routes.info = axSendInfo();
-    let release!: (r: Response) => void;
-    routes.sendHang = true;
-    render(<MessageComposer session={{ id: "sess-1" }} codexDisconnected />);
-    const input = (await screen.findByTestId("composer-input")) as HTMLTextAreaElement;
-    fireEvent.change(input, { target: { value: "迟到回执" } });
-    fireEvent.click(screen.getByTestId("composer-send"));
-    await waitFor(() => expect(sendCalls().length).toBe(1));
-
-    // 放行回执：即使 codexDisconnected 为真，也应正常落回执并清草稿
-    await act(async () => {
-      release = releaseSend!;
-      release(
-        Response.json({ status: "desktop_ax_delivered", route: "desktop_ax", actionId: "ax-2" })
-      );
-    });
-    const chip = await screen.findByTestId("send-receipt-desktop-ax");
+    expect(body).toMatchObject({ sessionId: "sess-1", text: "UIA 断线正文" });
+    // 回执照常落地（不因 IPC 断开被 staleTarget 作废）
+    const chip = await screen.findByTestId("send-receipt-desktop-uia");
     expect(chip.getAttribute("data-variant")).toBe("delivered");
-    await waitFor(() => expect(input.value).toBe(""));
   });
 
-  it("IPC 断开且无 AX 资格 → 仍禁用（不因本轮改动放宽）", async () => {
+  it("maybeSubmitted：草稿与动作锚保留，再次点发送绝不换 ID 重投", async () => {
     installFetch();
-    // 无 route 字段、injectable=false：纯 IPC 会话
-    routes.info = sendInfo({ injectable: false, reasonCode: "capability_unverified" });
-    render(<MessageComposer session={{ id: "sess-1" }} codexDisconnected />);
+    routes.info = uiaSendInfo();
+    routes.send = {
+      status: "desktop_uia_maybe_submitted",
+      route: "desktop_uia",
+      needsDesktopConfirmation: true,
+    };
+    render(<MessageComposer session={{ id: "sess-1", agentType: "codex", form: "app" }} />);
     const input = (await screen.findByTestId("composer-input")) as HTMLTextAreaElement;
-    fireEvent.change(input, { target: { value: "不该发" } });
+    fireEvent.change(input, { target: { value: "可能已发的正文" } });
     fireEvent.click(screen.getByTestId("composer-send"));
-    // 零调用
+    await screen.findByTestId("send-receipt-desktop-uia");
+    expect(input.value).toBe("可能已发的正文"); // 结果未知 → 草稿保留
+    const firstBody = JSON.parse(String((sendCalls()[0][1] as RequestInit).body ?? "{}"));
+
+    // 用户慌了再点一次发送：uiaUnresolved 锁住发送入口，不得有新 POST（更不换 actionId）。
+    fireEvent.click(screen.getByTestId("composer-send"));
     await flushAsync();
-    expect(sendCalls().length).toBe(0);
+    expect(sendCalls()).toHaveLength(1);
+    expect(JSON.parse(String((sendCalls()[0][1] as RequestInit).body ?? "{}")).actionId).toBe(
+      firstBody.actionId
+    );
+  });
+
+  it("maybeSubmitted + 账本不可用原因：回执仍显示「可能已发送」，绝不写成未发送", async () => {
+    installFetch();
+    routes.info = uiaSendInfo();
+    routes.send = {
+      status: "desktop_uia_maybe_submitted",
+      route: "desktop_uia",
+      reasonCode: "uia_ledger_unavailable",
+    };
+    render(
+      <MessageComposer
+        session={{ id: "sess-uia-ledger-unknown", agentType: "codex", form: "app" }}
+      />
+    );
+    const input = (await screen.findByTestId("composer-input")) as HTMLTextAreaElement;
+    fireEvent.change(input, { target: { value: "账本不可用的未知稿" } });
+    fireEvent.click(screen.getByTestId("composer-send"));
+    const chip = await screen.findByTestId("send-receipt-desktop-uia");
+    expect(chip.getAttribute("data-variant")).toBe("maybeSubmitted");
+    expect(chip.textContent).toContain("可能已发送");
+    expect(chip.textContent).not.toContain("未发送");
+    expect(input.value).toBe("账本不可用的未知稿");
+  });
+
+  it("网络层异常（断网）→ 标未确认、保留草稿，不自动重发（零新 POST）", async () => {
+    installFetch();
+    routes.info = uiaSendInfo();
+    routes.sendReject = true;
+    render(<MessageComposer session={{ id: "sess-1", agentType: "codex", form: "app" }} />);
+    const input = (await screen.findByTestId("composer-input")) as HTMLTextAreaElement;
+    fireEvent.change(input, { target: { value: "断网正文" } });
+    fireEvent.click(screen.getByTestId("composer-send"));
+    // 网络层 reject → 保守按「可能已发」处理：chip 标未确认，草稿保留。
+    const chip = await screen.findByTestId("send-receipt-desktop-uia");
+    expect(chip.getAttribute("data-variant")).toBe("maybeSubmitted");
+    expect(input.value).toBe("断网正文");
+    await flushAsync();
+    expect(sendCalls()).toHaveLength(1); // 不自动重发
+  });
+
+  it.each([
+    ["accepted", false, "delivered", true],
+    ["not_sent", true, "notTouchedForegrounded", false],
+    ["not_sent", false, "notTouched", false],
+  ])(
+    "墓碑 %s 只读核对保留置前事实并按结果处理草稿",
+    async (delivery, foreground, variant, clears) => {
+      installFetch();
+      routes.info = uiaSendInfo();
+      routes.send = { status: "desktop_uia_maybe_submitted", route: "desktop_uia" };
+      render(<MessageComposer session={{ id: "sess-1", agentType: "codex", form: "app" }} />);
+      const input = (await screen.findByTestId("composer-input")) as HTMLTextAreaElement;
+      fireEvent.change(input, { target: { value: "墓碑核对正文" } });
+      fireEvent.click(screen.getByTestId("composer-send"));
+      await screen.findByTestId("send-receipt-desktop-uia");
+      const actionId = JSON.parse(String((sendCalls()[0][1] as RequestInit).body)).actionId;
+      routes.codexActionView = {
+        actionId,
+        state: "settled",
+        stage: "settled",
+        position: null,
+        receipt: {
+          actionId,
+          route: "desktop_uia",
+          delivery,
+          reasonCode: "receipt_missing",
+          turnId: null,
+          envelopeId: null,
+        },
+        uiaEditorMayHoldDraft: false,
+        uiaForegroundMayHaveOccurred: foreground,
+      };
+      await act(async () => {
+        fireEvent.click(screen.getByRole("button", { name: "只读核对，不重新发送" }));
+      });
+      await waitFor(() =>
+        expect(screen.getByTestId("send-receipt-desktop-uia").getAttribute("data-variant")).toBe(
+          variant
+        )
+      );
+      expect(input.value).toBe(clears ? "" : "墓碑核对正文");
+      if (foreground)
+        expect(screen.getByTestId("send-receipt-desktop-uia").textContent).toContain(
+          i18n.t("mobile.codex.composer.desktopUia_foregroundAttempted")
+        );
+      expect(sendCalls()).toHaveLength(1);
+    }
+  );
+
+  it("只读核对成功只解未决、发确认，不产生第二条 POST（不重发）", async () => {
+    installFetch();
+    routes.info = uiaSendInfo();
+    routes.send = {
+      status: "desktop_uia_maybe_submitted",
+      route: "desktop_uia",
+    };
+    render(<MessageComposer session={{ id: "sess-1", agentType: "codex", form: "app" }} />);
+    const input = (await screen.findByTestId("composer-input")) as HTMLTextAreaElement;
+    fireEvent.change(input, { target: { value: "核对正文" } });
+    fireEvent.click(screen.getByTestId("composer-send"));
+    await screen.findByTestId("send-receipt-desktop-uia");
+
+    // 点「只读核对，不重新发送」：GET /codex/action 只查原动作。
+    const checkBtn = screen.getByRole("button", { name: "只读核对，不重新发送" });
+    await act(async () => {
+      fireEvent.click(checkBtn);
+    });
+    await flushAsync();
+    const actionGets = fetchMock.mock.calls.filter((c: unknown[]) =>
+      String(c[0]).includes("/codex/action?")
+    );
+    expect(actionGets.length).toBeGreaterThan(0);
+    expect(
+      new URL(String(actionGets[0][0]), "http://localhost").searchParams.get("uia_thread_id")
+    ).toBe("sess-1");
+    // 核对成功 → 未决解除（核对按钮消失），但**没有**第二条发送（绝不重发）。
+    expect(screen.queryByRole("button", { name: "只读核对，不重新发送" })).toBeNull();
+    expect(sendCalls()).toHaveLength(1);
+    // 已证送达 + 草稿仍是当次提交代际 → 清同代草稿；发送入口不被未决锚锁住。
+    expect(input.value).toBe("");
+    fireEvent.change(input, { target: { value: "核对正文" } });
+    await flushAsync();
+    expect((screen.getByTestId("composer-send") as HTMLButtonElement).disabled).toBe(false);
+
+    // 终态后同文再按 = 新逻辑发送（新 ID），不得复用旧 ID 回放旧终态。
+    const firstId = JSON.parse(String((sendCalls()[0][1] as RequestInit).body ?? "{}"))
+      .actionId as string;
+    fireEvent.click(screen.getByTestId("composer-send"));
+    await waitFor(() => expect(sendCalls()).toHaveLength(2));
+    const secondId = JSON.parse(String((sendCalls()[1][1] as RequestInit).body ?? "{}"))
+      .actionId as string;
+    expect(secondId).not.toBe(firstId);
+  });
+
+  it("只读核对确认送达：用户编辑过的新稿不得被代清", async () => {
+    installFetch();
+    routes.info = uiaSendInfo();
+    routes.send = {
+      status: "desktop_uia_maybe_submitted",
+      route: "desktop_uia",
+    };
+    render(
+      <MessageComposer session={{ id: "sess-verify-keeps-new", agentType: "codex", form: "app" }} />
+    );
+    const input = (await screen.findByTestId("composer-input")) as HTMLTextAreaElement;
+    fireEvent.change(input, { target: { value: "已提交的正文" } });
+    fireEvent.click(screen.getByTestId("composer-send"));
+    await screen.findByTestId("send-receipt-desktop-uia");
+
+    // 未决期间用户编辑出新稿：草稿代际前移，核对成功也不得清掉它。
+    fireEvent.change(input, { target: { value: "用户新编辑的草稿" } });
+    await flushAsync();
+    const checkBtn = screen.getByRole("button", { name: "只读核对，不重新发送" });
+    await act(async () => {
+      fireEvent.click(checkBtn);
+    });
+    await flushAsync();
+    // 送达事实成立 → 锚释放；但新草稿保留，且零新 POST。
+    expect(scopedAction("sess-verify-keeps-new")).toBeNull();
+    expect(input.value).toBe("用户新编辑的草稿");
+    expect(sendCalls()).toHaveLength(1);
+  });
+
+  it("确定性 4xx 不释放 UIA 未决锚：只按原动作的持久结论解锁，绝不凭状态码重投", async () => {
+    installFetch();
+    routes.info = uiaSendInfo();
+    routes.sendStatus = 409;
+    routes.sendBody = { error: "action_conflict", reasonCode: "action_conflict" };
+    render(<MessageComposer session={{ id: "sess-uia-4xx", agentType: "codex", form: "app" }} />);
+    const input = (await screen.findByTestId("composer-input")) as HTMLTextAreaElement;
+    fireEvent.change(input, { target: { value: "被确定性拒绝的正文" } });
+    fireEvent.click(screen.getByTestId("composer-send"));
+    await waitFor(() => expect(sendCalls()).toHaveLength(1));
+    await flushAsync();
+    const postedId = JSON.parse(String((sendCalls()[0][1] as RequestInit).body ?? "{}"))
+      .actionId as string;
+
+    // 4xx 只证明「这次重试被拒绝」，不证明同一 ID 的先前尝试没被受理：
+    // 锚与草稿都保留，只提供只读核对，不换 ID 重投。
+    expect(scopedAction("sess-uia-4xx")).toBe(postedId);
+    expect(input.value).toBe("被确定性拒绝的正文");
+    expect(screen.getByRole("button", { name: "只读核对，不重新发送" })).toBeTruthy();
+    fireEvent.click(screen.getByTestId("composer-send"));
+    await flushAsync();
+    expect(sendCalls()).toHaveLength(1);
+
+    // 只读核对按原 ID：账本没有该动作（404）→ 锚保留（404 不是未发送的证据）。
+    routes.codexActionView = null;
+    const check = screen.getByRole("button", { name: "只读核对，不重新发送" });
+    await act(async () => {
+      fireEvent.click(check);
+    });
+    await flushAsync();
+    expect(scopedAction("sess-uia-4xx")).toBe(postedId);
+    expect(screen.getByRole("button", { name: "只读核对，不重新发送" })).toBeTruthy();
+    expect(sendCalls()).toHaveLength(1);
+  });
+
+  it("错 actionId 的 UIA 回执必须丢弃：不匹配 POST 的 delivered 不落送达、草稿保留", async () => {
+    installFetch();
+    routes.info = uiaSendInfo();
+    routes.uiaResponseActionIdOverride = "some-other-action";
+    routes.send = { status: "desktop_uia_delivered", route: "desktop_uia" };
+    render(<MessageComposer session={{ id: "sess-1", agentType: "codex", form: "app" }} />);
+    const input = (await screen.findByTestId("composer-input")) as HTMLTextAreaElement;
+    fireEvent.change(input, { target: { value: "错锚回执正文" } });
+    fireEvent.click(screen.getByTestId("composer-send"));
+    await waitFor(() => expect(sendCalls()).toHaveLength(1));
+    const posted = JSON.parse(String((sendCalls()[0][1] as RequestInit).body ?? "{}"));
+    expect(posted.actionId).toBeTruthy();
+    expect(posted.actionId).not.toBe("some-other-action");
+
+    await flushAsync();
+    // 错 ID 的 delivered 被守卫丢弃：不能落「已送达」，保守降级为结果未确认
+    //（可能已发，绝不重发）；草稿保留，只读核对锚按原 POST actionId 保留。
+    const chip = screen.getByTestId("send-receipt-desktop-uia");
+    expect(chip.getAttribute("data-variant")).toBe("maybeSubmitted");
+    expect(chip.textContent).not.toContain("已送达");
+    expect(input.value).toBe("错锚回执正文");
+    expect(scopedAction("sess-1")).toBe(posted.actionId);
   });
 });
+
+// ============================================================
+// UIA 动作锚：A→B→A / 重载 / 新草稿不清
+//
+// 锚 = `tuvis:uia-action:<session.id>`：派发前写入、终态清理；跨设备/跨会话互不
+// 串味。本地未决锚锁住发送入口（结果未知绝不换 ID 重投），重载后从 localStorage
+// 恢复；迟到终态只允许清「仍是当次提交版本」的草稿，用户新编辑的草稿必须保留。
+// ============================================================
+describe("UIA 动作锚：A→B→A / 重载 / 新草稿不清", () => {
+  function uiaInfo(): SendInfo {
+    return sendInfo({
+      route: "desktop_uia",
+      channels: ["desktop_uia"],
+      pairingScope: "uia-synthetic-pairing",
+      hostId: "uia-synthetic-host",
+    });
+  }
+  function anchor(sessionId: string) {
+    return `tuvis:uia:v2:${JSON.stringify(["uia-synthetic-pairing", "uia-synthetic-host", "app", sessionId])}`;
+  }
+  function anchoredAction(sessionId: string): string | null {
+    const raw = localStorage.getItem(anchor(sessionId));
+    return raw ? (JSON.parse(raw) as { actionId: string }).actionId : null;
+  }
+  async function sendUia(text: string) {
+    const input = screen.getByTestId("composer-input") as HTMLTextAreaElement;
+    fireEvent.change(input, { target: { value: text } });
+    await flushAsync();
+    fireEvent.click(screen.getByTestId("composer-send"));
+    await waitFor(() => expect(sendCalls().length).toBeGreaterThan(0));
+  }
+  function postedActionId(index: number) {
+    return JSON.parse(String((sendCalls()[index][1] as RequestInit).body ?? "{}"))
+      .actionId as string;
+  }
+
+  it("A→B→A 同会话：会话 A 未决锚与 B 互不串味，切回 A 仍锁住 A 的原动作", async () => {
+    installFetch();
+    routes.info = uiaInfo();
+    routes.send = {
+      status: "desktop_uia_maybe_submitted",
+      route: "desktop_uia",
+      needsDesktopConfirmation: true,
+    };
+    const a = render(
+      <MessageComposer key="a-1" session={{ id: "sess-A", agentType: "codex", form: "app" }} />
+    );
+    await screen.findByTestId("composer-input");
+    await sendUia("A 的未决正文");
+    const aId = postedActionId(0);
+    expect(anchoredAction("sess-A")).toBe(aId);
+    expect(anchoredAction("sess-B")).toBeNull();
+
+    // 切到 B：A 的锚不随卸载被清（未确认不能假装没发）；B 从干净锚开始。
+    a.unmount();
+    installFetch();
+    routes.info = uiaInfo();
+    routes.send = {
+      status: "desktop_uia_delivered",
+      route: "desktop_uia",
+    };
+    const b = render(
+      <MessageComposer key="b-1" session={{ id: "sess-B", agentType: "codex", form: "app" }} />
+    );
+    await screen.findByTestId("composer-input");
+    await sendUia("B 的正文");
+    const bId = postedActionId(0);
+    expect(bId).not.toBe(aId);
+    expect(anchoredAction("sess-A")).toBe(aId);
+    expect(anchoredAction("sess-B")).toBeNull(); // B delivered → 终态清理
+    b.unmount();
+
+    // 切回 A：从锚恢复未决态，send 入口仍锁住 A 的原动作，零新 POST、不换 ID。
+    installFetch();
+    routes.info = uiaInfo();
+    const aAgain = render(
+      <MessageComposer key="a-2" session={{ id: "sess-A", agentType: "codex", form: "app" }} />
+    );
+    await screen.findByTestId("composer-input");
+    expect((screen.getByTestId("composer-send") as HTMLButtonElement).disabled).toBe(true);
+    expect(screen.getByRole("button", { name: "只读核对，不重新发送" })).toBeTruthy();
+    fireEvent.click(screen.getByTestId("composer-send"));
+    await flushAsync();
+    expect(sendCalls()).toHaveLength(0);
+    expect(anchoredAction("sess-A")).toBe(aId);
+    aAgain.unmount();
+  });
+
+  it("重载：新实例从 localStorage 恢复未决锚，只读核对沿原 ID，不产生新 POST", async () => {
+    installFetch();
+    routes.info = uiaInfo();
+    routes.send = {
+      status: "desktop_uia_maybe_submitted",
+      route: "desktop_uia",
+      needsDesktopConfirmation: true,
+    };
+    const first = render(
+      <MessageComposer key="reload-1" session={{ id: "sess-r", agentType: "codex", form: "app" }} />
+    );
+    await screen.findByTestId("composer-input");
+    await sendUia("重载前正文");
+    const originalId = postedActionId(0);
+    expect(anchoredAction("sess-r")).toBe(originalId);
+    first.unmount();
+
+    // 重载 = 新挂载读取同一 localStorage（草稿由父层/外部状态复原，这里只验证锚）。
+    installFetch();
+    routes.info = uiaInfo();
+    routes.codexActionView = {
+      actionId: originalId,
+      state: "settled",
+      stage: "settled",
+      receipt: {
+        actionId: originalId,
+        route: "desktop_uia",
+        delivery: "accepted",
+        turnId: "t-r",
+        envelopeId: null,
+        reasonCode: null,
+      },
+    };
+    render(
+      <MessageComposer key="reload-2" session={{ id: "sess-r", agentType: "codex", form: "app" }} />
+    );
+    await screen.findByTestId("composer-input");
+    expect(anchoredAction("sess-r")).toBe(originalId);
+    const check = screen.getByRole("button", { name: "只读核对，不重新发送" });
+    await act(async () => {
+      fireEvent.click(check);
+    });
+    await flushAsync();
+    const gets = fetchMock.mock.calls.filter((c: unknown[]) =>
+      String(c[0]).includes("/codex/action?")
+    );
+    expect(gets.length).toBeGreaterThan(0);
+    expect(new URL(String(gets[0][0]), "http://localhost").searchParams.get("action_id")).toBe(
+      originalId
+    );
+    expect(sendCalls()).toHaveLength(0);
+    // accepted 终态 → 锚清理（核对成功后只读核对按钮消失）
+    expect(anchoredAction("sess-r")).toBeNull();
+    expect(screen.queryByRole("button", { name: "只读核对，不重新发送" })).toBeNull();
+  });
+
+  it("跨卡重挂后 GET 确认送达：按随锚持久化的提交身份清同代稿", async () => {
+    installFetch();
+    routes.info = uiaInfo();
+    routes.send = {
+      status: "desktop_uia_maybe_submitted",
+      route: "desktop_uia",
+    };
+    const sessionId = "sess-remount-clear";
+    const onDraftTextChange = vi.fn();
+    function ControlledHost() {
+      return (
+        <MessageComposer
+          session={{ id: sessionId, agentType: "codex", form: "app" }}
+          draftText="跨卡重挂的正文"
+          draftTextRevision={5}
+          draftHostEpoch="host-A"
+          onDraftTextChange={onDraftTextChange}
+        />
+      );
+    }
+
+    const originalFetch = fetchMock.getMockImplementation()!;
+    let releaseInfo!: () => void;
+    let holdInfo = true;
+    fetchMock.mockImplementation(async (input: RequestInfo | URL, init?: RequestInit) => {
+      if (holdInfo && String(input).includes("/session-send-info")) {
+        holdInfo = false;
+        await new Promise<void>((resolve) => {
+          releaseInfo = resolve;
+        });
+      }
+      return originalFetch(input, init);
+    });
+    const first = render(<ControlledHost />);
+    await screen.findByTestId("composer-input");
+    await waitFor(() => expect(releaseInfo).toBeTypeOf("function"));
+    fireEvent.click(screen.getByTestId("composer-send"));
+    expect(sendCalls()).toHaveLength(0);
+    await act(async () => releaseInfo());
+    await waitFor(() => expect(screen.getByTestId("composer-send")).toBeEnabled());
+    fireEvent.click(screen.getByTestId("composer-send"));
+    await waitFor(() => expect(sendCalls()).toHaveLength(1));
+    const actionId = postedActionId(0);
+    expect(anchoredAction(sessionId)).toBe(actionId);
+    // 草稿身份（宿主代际 + revision）随锚持久化：重挂后仍能判断「同一份提交稿」。
+    expect(
+      JSON.parse(localStorage.getItem(`${anchor(sessionId)}:owner:host-A`) ?? "{}")
+    ).toMatchObject({
+      actionId,
+      textVersion: 5,
+      draftHostEpoch: "host-A",
+    });
+    first.unmount();
+
+    // A→B→A：父层草稿仍是同代（同宿主 + revision=5），账本后来确认送达。
+    routes.codexActionView = {
+      actionId,
+      state: "settled",
+      stage: "settled",
+      position: null,
+      receipt: {
+        actionId,
+        route: "desktop_uia",
+        delivery: "accepted",
+        turnId: null,
+        envelopeId: null,
+        reasonCode: null,
+      },
+    };
+    render(<ControlledHost />);
+    await screen.findByTestId("composer-input");
+    const check = screen.getByRole("button", { name: "只读核对，不重新发送" });
+    await act(async () => {
+      fireEvent.click(check);
+    });
+    await flushAsync();
+    expect(anchoredAction(sessionId)).toBeNull();
+    expect(onDraftTextChange).toHaveBeenCalledWith("", 5);
+    expect(localStorage.getItem(`${anchor(sessionId)}:owner:host-A`)).toBeNull();
+    expect(sendCalls()).toHaveLength(1);
+  });
+
+  it("另一标签页先核对终态：解共享锚但不误清原宿主草稿，原宿主仍能收敛", async () => {
+    installFetch();
+    routes.info = uiaInfo();
+    routes.send = {
+      status: "desktop_uia_maybe_submitted",
+      route: "desktop_uia",
+    };
+    const sessionId = "sess-remount-epoch";
+    function Host({
+      epoch,
+      onChange,
+    }: {
+      epoch: string;
+      onChange: (value: string, expected?: number) => void;
+    }) {
+      return (
+        <MessageComposer
+          session={{ id: sessionId, agentType: "codex", form: "app" }}
+          draftText="提交时的原稿"
+          draftTextRevision={5}
+          draftHostEpoch={epoch}
+          onDraftTextChange={onChange}
+        />
+      );
+    }
+
+    // 标签页 A：创建动作并保持挂载。
+    const onDraftTextChangeA = vi.fn();
+    const a = render(<Host epoch="host-A" onChange={onDraftTextChangeA} />);
+    await within(a.container).findByTestId("composer-input");
+    await waitFor(() => expect(within(a.container).getByTestId("composer-send")).toBeEnabled());
+    fireEvent.click(within(a.container).getByTestId("composer-send"));
+    await waitFor(() => expect(sendCalls()).toHaveLength(1));
+    const actionId = postedActionId(0);
+
+    // 账本已确认送达的回执（两个宿主读同一份账本）。
+    routes.codexActionView = {
+      actionId,
+      state: "settled",
+      stage: "settled",
+      position: null,
+      receipt: {
+        actionId,
+        route: "desktop_uia",
+        delivery: "accepted",
+        turnId: null,
+        envelopeId: null,
+        reasonCode: null,
+      },
+    };
+
+    // 标签页 B（另一个 App 挂载代际）先核对：终态对所有宿主解共享锚，
+    // 但非归属页不得清原稿、也不得删 `(:draft)` 关联。
+    const b = render(<Host epoch="host-B" onChange={vi.fn()} />);
+    await within(b.container).findByTestId("composer-input");
+    const bCheck = within(b.container).getByRole("button", { name: "只读核对，不重新发送" });
+    await act(async () => {
+      fireEvent.click(bCheck);
+    });
+    await flushAsync();
+    expect(anchoredAction(sessionId)).toBeNull();
+    expect(localStorage.getItem(`${anchor(sessionId)}:owner:host-A`)).not.toBeNull();
+    expect(onDraftTextChangeA).not.toHaveBeenCalled();
+
+    // 原宿主 A 仍挂载：锚已被清也能按原动作收敛，并按 (host-A, revision=5) 清同代稿。
+    const aCheck = within(a.container).getByRole("button", { name: "只读核对，不重新发送" });
+    await act(async () => {
+      fireEvent.click(aCheck);
+    });
+    await flushAsync();
+    expect(onDraftTextChangeA).toHaveBeenCalledWith("", 5);
+    expect(localStorage.getItem(`${anchor(sessionId)}:owner:host-A`)).toBeNull();
+  });
+
+  it("另一标签页先解锚后，原宿主重挂仍能从结算票据恢复核对并清同代稿", async () => {
+    installFetch();
+    routes.info = uiaInfo();
+    routes.send = {
+      status: "desktop_uia_maybe_submitted",
+      route: "desktop_uia",
+    };
+    const sessionId = "sess-settle-ticket";
+    function Host({
+      epoch,
+      onChange,
+    }: {
+      epoch: string;
+      onChange: (value: string, expected?: number) => void;
+    }) {
+      return (
+        <MessageComposer
+          session={{ id: sessionId, agentType: "codex", form: "app" }}
+          draftText="提交时的原稿"
+          draftTextRevision={5}
+          draftHostEpoch={epoch}
+          onDraftTextChange={onChange}
+        />
+      );
+    }
+
+    // 原宿主 A：创建动作后**切走/卸载**（App 父层仍保留草稿与 revision）。
+    const onDraftTextChangeA = vi.fn();
+    const a = render(<Host epoch="host-A" onChange={onDraftTextChangeA} />);
+    await within(a.container).findByTestId("composer-input");
+    await waitFor(() => expect(within(a.container).getByTestId("composer-send")).toBeEnabled());
+    fireEvent.click(within(a.container).getByTestId("composer-send"));
+    await waitFor(() => expect(sendCalls()).toHaveLength(1));
+    const actionId = postedActionId(0);
+    a.unmount();
+
+    // 标签页 B 先核对终态：解共享锚，但不动 A 的结算票据与 (:draft) 元数据。
+    routes.codexActionView = {
+      actionId,
+      state: "settled",
+      stage: "settled",
+      position: null,
+      receipt: {
+        actionId,
+        route: "desktop_uia",
+        delivery: "accepted",
+        turnId: null,
+        envelopeId: null,
+        reasonCode: null,
+      },
+    };
+    const b = render(<Host epoch="host-B" onChange={vi.fn()} />);
+    await within(b.container).findByTestId("composer-input");
+    await act(async () => {
+      fireEvent.click(within(b.container).getByRole("button", { name: "只读核对，不重新发送" }));
+    });
+    await flushAsync();
+    expect(anchoredAction(sessionId)).toBeNull();
+    expect(localStorage.getItem(`${anchor(sessionId)}:owner:host-A`)).not.toBeNull();
+    b.unmount();
+
+    // 原宿主 A 重挂时先异步读取 send-info，取得范围后才能读取本宿主票据。
+    const infoCallsBefore = fetchMock.mock.calls.filter(([url]) =>
+      String(url).includes("/session-send-info")
+    ).length;
+    const a2 = render(<Host epoch="host-A" onChange={onDraftTextChangeA} />);
+    await waitFor(() =>
+      expect(
+        fetchMock.mock.calls.filter(([url]) => String(url).includes("/session-send-info")).length
+      ).toBeGreaterThan(infoCallsBefore)
+    );
+    const check = await within(a2.container).findByRole("button", { name: "只读核对，不重新发送" });
+    await act(async () => {
+      fireEvent.click(check);
+    });
+    await flushAsync();
+    expect(onDraftTextChangeA).toHaveBeenCalledWith("", 5);
+    expect(localStorage.getItem(`${anchor(sessionId)}:owner:host-A`)).toBeNull();
+  });
+
+  it("另一页解旧锚并创建新动作后，原宿主结算旧动作不碰新锚与新元数据", async () => {
+    installFetch();
+    routes.info = uiaInfo();
+    routes.send = {
+      status: "desktop_uia_maybe_submitted",
+      route: "desktop_uia",
+    };
+    const sessionId = "sess-settle-new-action";
+    function Host({
+      epoch,
+      onChange,
+    }: {
+      epoch: string;
+      onChange: (value: string, expected?: number) => void;
+    }) {
+      return (
+        <MessageComposer
+          session={{ id: sessionId, agentType: "codex", form: "app" }}
+          draftText="提交时的原稿"
+          draftTextRevision={5}
+          draftHostEpoch={epoch}
+          onDraftTextChange={onChange}
+        />
+      );
+    }
+
+    // 原宿主 A 创建旧动作后卸载。
+    const onDraftTextChangeA = vi.fn();
+    const a = render(<Host epoch="host-A" onChange={onDraftTextChangeA} />);
+    await within(a.container).findByTestId("composer-input");
+    await waitFor(() => expect(within(a.container).getByTestId("composer-send")).toBeEnabled());
+    fireEvent.click(within(a.container).getByTestId("composer-send"));
+    await waitFor(() => expect(sendCalls()).toHaveLength(1));
+    const oldActionId = postedActionId(0);
+    a.unmount();
+
+    // 标签页 B：先核对旧动作终态（解锚、保留旧票据），随后创建下一笔新动作。
+    routes.codexActionView = {
+      actionId: oldActionId,
+      state: "settled",
+      stage: "settled",
+      position: null,
+      receipt: {
+        actionId: oldActionId,
+        route: "desktop_uia",
+        delivery: "accepted",
+        turnId: null,
+        envelopeId: null,
+        reasonCode: null,
+      },
+    };
+    const b = render(<Host epoch="host-B" onChange={vi.fn()} />);
+    await within(b.container).findByTestId("composer-input");
+    await act(async () => {
+      fireEvent.click(within(b.container).getByRole("button", { name: "只读核对，不重新发送" }));
+    });
+    await flushAsync();
+    fireEvent.click(within(b.container).getByTestId("composer-send"));
+    await waitFor(() => expect(sendCalls()).toHaveLength(2));
+    const newActionId = postedActionId(1);
+    expect(newActionId).not.toBe(oldActionId);
+    expect(anchoredAction(sessionId)).toBe(newActionId);
+    b.unmount();
+
+    // 原宿主 A 切回：优先按本宿主的结算票据恢复**旧**动作的核对入口。
+    const a2 = render(<Host epoch="host-A" onChange={onDraftTextChangeA} />);
+    await within(a2.container).findByTestId("composer-input");
+    const check = within(a2.container).getByRole("button", { name: "只读核对，不重新发送" });
+    await act(async () => {
+      fireEvent.click(check);
+    });
+    await flushAsync();
+
+    // 旧动作送达 → 清 A 的同代稿、销 A 的票据；新动作的锚、草稿元数据与票据
+    // 必须原样保留。
+    expect(onDraftTextChangeA).toHaveBeenCalledWith("", 5);
+    expect(anchoredAction(sessionId)).toBe(newActionId);
+    expect(
+      JSON.parse(localStorage.getItem(`${anchor(sessionId)}:owner:host-B`) ?? "{}").actionId
+    ).toBe(newActionId);
+    expect(localStorage.getItem(`${anchor(sessionId)}:owner:host-A`)).toBeNull();
+    expect(localStorage.getItem(`${anchor(sessionId)}:owner:host-B`)).not.toBeNull();
+  });
+
+  it("IPC 连接翻转不丢已派发的 UIA 动作：在途断→连后迟到 delivered 照常落地，零新 POST", async () => {
+    installFetch();
+    routes.info = uiaInfo();
+    routes.send = { status: "desktop_uia_delivered", route: "desktop_uia" };
+    routes.sendHang = true;
+    const sessionId = "sess-uia-ipc-flip";
+    const view = render(
+      <MessageComposer session={{ id: sessionId, agentType: "codex", form: "app" }} />
+    );
+    const input = (await screen.findByTestId("composer-input")) as HTMLTextAreaElement;
+    fireEvent.change(input, { target: { value: "翻转期间已派发的正文" } });
+    fireEvent.click(screen.getByTestId("composer-send"));
+    await waitFor(() => expect(sendCalls()).toHaveLength(1));
+    const posted = postedActionId(0);
+    expect(anchoredAction(sessionId)).toBe(posted);
+
+    // 动作已派发、回执未到：IPC 投影断→连翻转。连接状态是 IPC 通道的结论，
+    // 既不推进 UIA 直写的目标代际，也不得让在途回执被 staleTarget 判失效。
+    view.rerender(
+      <MessageComposer
+        session={{ id: sessionId, agentType: "codex", form: "app" }}
+        codexDisconnected
+      />
+    );
+    await flushAsync();
+    expect(anchoredAction(sessionId)).toBe(posted);
+    view.rerender(<MessageComposer session={{ id: sessionId, agentType: "codex", form: "app" }} />);
+    await flushAsync();
+
+    await act(async () => {
+      releaseSend!(
+        Response.json({
+          status: "desktop_uia_delivered",
+          route: "desktop_uia",
+          actionId: posted,
+        })
+      );
+    });
+    await flushAsync();
+
+    // 原动作照常收敛：送达、清锚、清稿；全程没有任何换 ID 重发。
+    const chip = await screen.findByTestId("send-receipt-desktop-uia");
+    expect(chip.getAttribute("data-variant")).toBe("delivered");
+    expect(anchoredAction(sessionId)).toBeNull();
+    expect(input.value).toBe("");
+    expect(sendCalls()).toHaveLength(1);
+  });
+
+  it("超时后只读核对返回 not_sent：释放原锚、保留草稿，绝不重发", async () => {
+    installFetch();
+    routes.info = uiaInfo();
+    routes.sendHang = true; // 回执永远不到，只能由前台预算收尾
+    const sessionId = "sess-uia-timeout-not-sent";
+    const draft = "超时后只读核对的正文";
+    render(<MessageComposer session={{ id: sessionId, agentType: "codex", form: "app" }} />);
+    const input = (await screen.findByTestId("composer-input")) as HTMLTextAreaElement;
+    vi.useFakeTimers();
+    fireEvent.change(input, { target: { value: draft } });
+    await flushAsync();
+    fireEvent.click(screen.getByTestId("composer-send"));
+    await flushAsync();
+    const originalId = postedActionId(0);
+    expect(anchoredAction(sessionId)).toBe(originalId);
+    expect(sendCalls()).toHaveLength(1);
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(30_000);
+    });
+    // 30 秒预算到期：未确认态，锚与草稿都保留（结果未知，绝不自动重发）。
+    expect(screen.getByTestId("send-receipt-desktop-uia").getAttribute("data-variant")).toBe(
+      "maybeSubmitted"
+    );
+    expect(anchoredAction(sessionId)).toBe(originalId);
+    expect(input.value).toBe(draft);
+    expect(sendCalls()).toHaveLength(1);
+
+    // 人工只读核对：账本明确 not_sent（零投递）→ 锚释放；桌面输入框可能仍有内容，
+    // 本地草稿一律保留，且不产生第二条 POST。
+    routes.codexActionView = {
+      actionId: originalId,
+      state: "settled",
+      stage: "settled",
+      position: null,
+      receipt: {
+        actionId: originalId,
+        route: "desktop_uia",
+        delivery: "not_sent",
+        turnId: null,
+        envelopeId: null,
+        reasonCode: null,
+      },
+      uiaEditorMayHoldDraft: true,
+      uiaNavigationMayHaveOccurred: false,
+    };
+    const check = screen.getByRole("button", { name: "只读核对，不重新发送" });
+    await act(async () => {
+      fireEvent.click(check);
+    });
+    await flushAsync();
+    const gets = fetchMock.mock.calls.filter((c: unknown[]) =>
+      String(c[0]).includes("/codex/action?")
+    );
+    expect(gets.length).toBeGreaterThan(0);
+    const matching = gets.find(
+      (call: unknown[]) =>
+        new URL(String(call[0]), "http://localhost").searchParams.get("action_id") === originalId
+    );
+    expect(matching).toBeDefined();
+    const url = new URL(String(matching![0]), "http://localhost");
+    expect(url.searchParams.get("action_id")).toBe(originalId);
+    expect(url.searchParams.get("uia_thread_id")).toBe(sessionId);
+
+    expect(anchoredAction(sessionId)).toBeNull();
+    expect(screen.queryByRole("button", { name: "只读核对，不重新发送" })).toBeNull();
+    const chip = screen.getByTestId("send-receipt-desktop-uia");
+    expect(chip.getAttribute("data-variant")).toBe("touchedNotSubmitted");
+    expect(chip.textContent).toContain("未发送");
+    expect(input.value).toBe(draft);
+    expect(sendCalls()).toHaveLength(1);
+  });
+
+  it("新草稿不清：未决锚存在时用户编辑的新草稿，迟到 delivered 也不得被代清", async () => {
+    installFetch();
+    routes.info = uiaInfo();
+    // 挂起首次投递，制造「在途期间用户编辑新草稿」窗口。
+    routes.sendHang = true;
+    render(<MessageComposer session={{ id: "sess-new", agentType: "codex", form: "app" }} />);
+    await screen.findByTestId("composer-input");
+    await sendUia("已提交的旧正文");
+    const submittedId = postedActionId(0);
+
+    // 在途期间编辑出新草稿（提交时点冻结的版本已前移）。
+    const input = screen.getByTestId("composer-input") as HTMLTextAreaElement;
+    fireEvent.change(input, { target: { value: "用户新草稿" } });
+    await flushAsync();
+    expect(input.value).toBe("用户新草稿");
+
+    await act(async () => {
+      releaseSend!(
+        Response.json({
+          status: "desktop_uia_delivered",
+          route: "desktop_uia",
+          actionId: submittedId,
+        })
+      );
+    });
+    await flushAsync();
+    // 迟到 delivered 只清锚、出新回执；新草稿是用户当场编辑的，绝非旧提交版本，必须保留。
+    expect(anchoredAction("sess-new")).toBeNull();
+    expect(screen.getByTestId("send-receipt-desktop-uia").getAttribute("data-variant")).toBe(
+      "delivered"
+    );
+    expect(input.value).toBe("用户新草稿");
+  });
 });

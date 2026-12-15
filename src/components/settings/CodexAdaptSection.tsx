@@ -24,6 +24,7 @@ import { formatInvokeError } from "@/lib/invokeError";
 import { getSetting, setSetting } from "@/lib/api/settings";
 // 组标题档（线稿 .group-label 硬契约）：非豁免面不得写裸字号字面量（排版锁 ③）
 import { adaptSummaryOf, codexAdaptStatus, type CodexAdaptStatus } from "@/lib/api/remote";
+import type { WindowsCodexTextStatus } from "@/lib/api/remote";
 import { reportIssue, reportIssueSummary } from "@/lib/reportIssue";
 
 /** 首次轻提示「已阅读」记录键（通用设置 KV；写 "true" = 已读过）。 */
@@ -92,6 +93,21 @@ interface CodexAdaptSectionProps {
   busy: boolean;
   /** 开关切换（RemoteSection 落盘 + 刷新 status） */
   onToggle: (v: boolean) => void;
+  /**
+   * M2：Windows 文本路由的两偏好服务端投影（`remote_status.codexWindowsText`）。
+   *
+   * **可选**：缺席 = 该构建无此能力（旧发行 / 非 Windows / 旧候选）→ **不渲染**
+   * 那两个开关（不用浏览器推断其它平台继承了默认值）。
+   *
+   * `preferences` 缺席 = 设置读取**不可证**（SQL 失败）→ 开关禁用，不伪造缺省。
+   */
+  windowsText?: WindowsCodexTextStatus | null;
+  /** M2：原生线程发送偏好切换（写入 `remote.codex_windows_native_thread`）。 */
+  onToggleNativeThread?: (v: boolean) => void;
+  /** M2：Desktop IPC 文本兼容偏好切换（写入 `remote.codex_windows_ipc_text_compat`）。 */
+  onToggleIpcTextCompat?: (v: boolean) => void;
+  /** M2：两偏好的在途互斥（与分区其他开关共用 busy 闸之外的独立闸）。 */
+  windowsTextBusy?: boolean;
 }
 
 export function CodexAdaptSection({
@@ -100,6 +116,10 @@ export function CodexAdaptSection({
   loaded,
   busy,
   onToggle,
+  windowsText,
+  onToggleNativeThread,
+  onToggleIpcTextCompat,
+  windowsTextBusy = false,
 }: CodexAdaptSectionProps) {
   const { t } = useAppTranslation();
   // 首次轻提示：null = 记录键读取中（不闪现）
@@ -219,6 +239,84 @@ export function CodexAdaptSection({
           onCheckedChange={(v) => onToggle(v)}
         />
       </div>
+      {/* ============================================================
+          M2：Windows Codex App 纯文本路由的两个**正交**偏好。
+          - **仅以状态字段存在决定是否渲染**：`windowsText` 缺席 = 该构建无此能力
+            （旧发行 / 非 Windows / 旧候选）→ 整段不出现，不用浏览器推断其它平台
+            继承了默认值；
+          - checked **只来自已返回的 effective 值**；`preferences` 缺席（设置读取
+            不可证）→ 禁用并提示，不伪造缺省；
+          - 与旧「Desktop IPC 自动适配」开关**语义正交**：旧开关只管探测，本组
+            只管新文本动作的路由偏好；
+          - 可见标题与 `aria-label` 用**同一 i18n 键**，hint 走 `aria-describedby`。
+          ============================================================ */}
+      {windowsText && (
+        <div data-testid="codex-windows-text-settings" className="space-y-1">
+          <div className="flex items-center justify-between gap-4 py-3">
+            <div className="flex-1">
+              <label
+                id="codex-windows-native-thread-label"
+                className={SETTINGS_FIELD}
+                htmlFor="codex-windows-native-thread"
+              >
+                {t("settings.remote.codexWindowsNativeThreadTitle")}
+              </label>
+              <p
+                id="codex-windows-native-thread-hint"
+                className="text-muted-foreground mt-0.5 text-xs"
+              >
+                {t("settings.remote.codexWindowsNativeThreadHint")}
+              </p>
+            </div>
+            <Switch
+              id="codex-windows-native-thread"
+              data-testid="codex-windows-native-thread-switch"
+              aria-label={t("settings.remote.codexWindowsNativeThreadTitle")}
+              aria-describedby="codex-windows-native-thread-hint"
+              checked={windowsText.preferences?.nativeThread.effective ?? false}
+              disabled={windowsTextBusy || busy || windowsText.preferences === undefined}
+              onCheckedChange={(v) => onToggleNativeThread?.(v)}
+            />
+          </div>
+          <div className="flex items-center justify-between gap-4 py-3">
+            <div className="flex-1">
+              <label
+                id="codex-windows-ipc-text-compat-label"
+                className={SETTINGS_FIELD}
+                htmlFor="codex-windows-ipc-text-compat"
+              >
+                {t("settings.remote.codexWindowsIpcTextCompatTitle")}
+              </label>
+              <p
+                id="codex-windows-ipc-text-compat-hint"
+                className="text-muted-foreground mt-0.5 text-xs"
+              >
+                {t("settings.remote.codexWindowsIpcTextCompatHint")}
+              </p>
+            </div>
+            <Switch
+              id="codex-windows-ipc-text-compat"
+              data-testid="codex-windows-ipc-text-compat-switch"
+              aria-label={t("settings.remote.codexWindowsIpcTextCompatTitle")}
+              aria-describedby="codex-windows-ipc-text-compat-hint"
+              checked={windowsText.preferences?.ipcTextCompat.effective ?? false}
+              disabled={windowsTextBusy || busy || windowsText.preferences === undefined}
+              onCheckedChange={(v) => onToggleIpcTextCompat?.(v)}
+            />
+          </div>
+          {windowsText.preferences === undefined && (
+            <p
+              data-testid="codex-windows-text-settings-unavailable"
+              className="text-muted-foreground text-xs"
+            >
+              {/* 读取不可证 ≠ 写失败：按设计 §4 的原因键表用
+                  `settingsUnavailable`（「无法读取发送设置」），不拿「未能保存设置」
+                  的写失败文案冒充。 */}
+              {t("mobile.codex.windowsText.settingsUnavailable")}
+            </p>
+          )}
+        </div>
+      )}
       {/* 状态行：四态徽标 + 一句话说明 + 详情开关（始终可见，详情点击展开） */}
       <div className="flex flex-wrap items-center gap-2">
         <span
@@ -335,7 +433,10 @@ export function CodexAdaptSection({
             </span>
           </div>
           {adapt?.desktopObservation && (
-            <CodexDesktopDiagnostic observation={adapt.desktopObservation} />
+            <CodexDesktopDiagnostic
+              observation={adapt.desktopObservation}
+              windowsText={windowsText ?? null}
+            />
           )}
           {/* 手动刷新（只读；终审裁定改名「刷新状态」——原「重新检查」暗示可触发
               重探，实际只刷新快照）：刷新当前适配状态快照——不含测试发送或审批；
