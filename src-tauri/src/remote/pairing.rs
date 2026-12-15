@@ -105,14 +105,48 @@ pub fn persist_device_with_fingerprint(
         .map_err(|e| format!("PAIRING_FINGERPRINT_UPDATE_FAIL: persist_device 更新失败: {e}"))?;
         return Ok(id);
     }
+    insert_device_conn(conn, d, &fp)?;
+    Ok(d.id.clone())
+}
+
+fn insert_device_conn(
+    conn: &rusqlite::Connection,
+    d: &NewDevice,
+    fingerprint: &str,
+) -> Result<(), String> {
     conn.execute(
         "INSERT INTO remote_devices
              (id, name, ua, origin_ip, fingerprint, via, first_paired_at, last_seen_at, revoked)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?7, 0)",
-        rusqlite::params![d.id, d.name, d.ua, d.origin_ip, fp, d.via, d.paired_at],
+        rusqlite::params![
+            d.id,
+            d.name,
+            d.ua,
+            d.origin_ip,
+            fingerprint,
+            d.via,
+            d.paired_at
+        ],
     )
     .map_err(|e| format!("PAIRING_INSERT_FAIL: persist_device 插入失败: {e}"))?;
-    Ok(d.id.clone())
+    Ok(())
+}
+
+/// 候选 PIN 证明可配对，不证明持有原浏览器凭据。不按 UA/IP 查旧身份。
+/// 随机 ID 与候选专属指纹只用于新行，名额检查与插入同事务。
+pub(crate) fn insert_candidate_device(
+    conn: &rusqlite::Connection,
+    d: &NewDevice,
+    max: usize,
+) -> Result<bool, String> {
+    let tx = rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)
+        .map_err(|e| e.to_string())?;
+    if device_count(&tx) >= max {
+        return Ok(false);
+    }
+    insert_device_conn(&tx, d, &fingerprint_for("windows-uia-candidate/v1", &d.id))?;
+    tx.commit().map_err(|e| e.to_string())?;
+    Ok(true)
 }
 
 /// 按设备 id 重命名（M5 A1 DAO；供 Task A4 的 `remote_rename_device` 命令调用）。
@@ -213,8 +247,12 @@ pub fn revoke_device(conn: &rusqlite::Connection, device_id: &str) -> Result<usi
 
 /// 设备 cookie 统一拼装（api::pair / pair-poll / pair-confirm 三处共用，防漂移）
 pub fn device_cookie(device_id: &str) -> String {
+    device_cookie_with_name(COOKIE, device_id)
+}
+
+pub(crate) fn device_cookie_with_name(name: &str, device_id: &str) -> String {
     format!(
-        "{COOKIE}={device_id}; Path=/m; HttpOnly; SameSite=Lax; Max-Age={}",
+        "{name}={device_id}; Path=/m; HttpOnly; SameSite=Lax; Max-Age={}",
         DEVICE_TTL_MS / 1000
     )
 }
@@ -232,6 +270,43 @@ pub enum DeviceStore {
 }
 
 impl DeviceStore {
+    pub(crate) fn uia_write_permit_gate(&self) -> std::sync::Arc<std::sync::RwLock<()>> {
+        use std::sync::{Arc, Mutex, OnceLock, RwLock, Weak};
+        static GLOBAL: OnceLock<Arc<RwLock<()>>> = OnceLock::new();
+        type OwnedGates =
+            std::collections::HashMap<usize, (Weak<Mutex<rusqlite::Connection>>, Arc<RwLock<()>>)>;
+        static OWNED: OnceLock<Mutex<OwnedGates>> = OnceLock::new();
+        match self {
+            Self::Global => GLOBAL.get_or_init(|| Arc::new(RwLock::new(()))).clone(),
+            Self::Owned(conn) => {
+                let mut gates = OWNED
+                    .get_or_init(|| Mutex::new(std::collections::HashMap::new()))
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                gates.retain(|_, (connection, _)| connection.strong_count() != 0);
+                let key = Arc::as_ptr(conn) as usize;
+                if let Some((_, gate)) = gates.get(&key) {
+                    return Arc::clone(gate);
+                }
+                let gate = Arc::new(RwLock::new(()));
+                gates.insert(key, (Arc::downgrade(conn), Arc::clone(&gate)));
+                gate
+            }
+        }
+    }
+
+    pub(crate) fn revoke_device_gated(&self, device_id: &str) -> Result<usize, String> {
+        let gate = self.uia_write_permit_gate();
+        let _guard = gate.write().unwrap_or_else(|e| e.into_inner());
+        self.with(|conn| revoke_device(conn, device_id))
+    }
+
+    pub(crate) fn revoke_all_gated(&self) -> Result<usize, String> {
+        let gate = self.uia_write_permit_gate();
+        let _guard = gate.write().unwrap_or_else(|e| e.into_inner());
+        self.with(revoke_all)
+    }
+
     /// 生产构造：锁全局 DB
     pub fn global() -> Self {
         Self::Global

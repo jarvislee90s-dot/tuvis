@@ -34208,3 +34208,373 @@ mod ax_http_gate {
         );
     }
 }
+
+// ============================================================
+// Windows UIA 候选 Task 2：UIA 武装屏障 → 实际 Codex IPC 首写路径回归。
+//
+// 纪律（避免代理断言）：
+// * 底层写次数由真实 writer 的 `poll_write` 计数（CountingIo），不是
+//   「peer 暂时没读到帧」的间接推断；
+// * 动作状态/回执由真实共享 DAO（`ActionStore::get_for_device` / 同库
+//   `receipt_json`）读取，不是测试自己塞的内存替身；
+// * claim 走 `CodexControlHub::with_adapter` 生产的闭包（真实
+//   `has_uia_fence_conn` → `InteractionDenied("uia_action_unresolved")`），
+//   不注入 mock claim。
+// ============================================================
+#[cfg(test)]
+mod uia_ipc_barrier {
+    use super::*;
+    use std::pin::Pin;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::task::{Context, Poll};
+    use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+
+    /// 包住真实 duplex，在 `poll_write`（writer 真正写出帧的调用点）计数。
+    struct CountingIo {
+        io: DuplexStream,
+        writes: Arc<AtomicUsize>,
+    }
+
+    impl AsyncRead for CountingIo {
+        fn poll_read(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buf: &mut ReadBuf<'_>,
+        ) -> Poll<std::io::Result<()>> {
+            Pin::new(&mut self.io).poll_read(cx, buf)
+        }
+    }
+
+    impl AsyncWrite for CountingIo {
+        fn poll_write(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buf: &[u8],
+        ) -> Poll<Result<usize, std::io::Error>> {
+            self.writes.fetch_add(1, Ordering::SeqCst);
+            Pin::new(&mut self.io).poll_write(cx, buf)
+        }
+        fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+            Pin::new(&mut self.io).poll_flush(cx)
+        }
+        fn poll_shutdown(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+        ) -> Poll<std::io::Result<()>> {
+            Pin::new(&mut self.io).poll_shutdown(cx)
+        }
+    }
+
+    type CountingFixture = (Fixture, Arc<AtomicUsize>);
+
+    /// 复用现成 `fixture_with`（同库、生产 claim 闭包、ScriptedPeer transport），
+    /// 只把 connector 的 IO 换成计数包装。
+    fn fixture_counting() -> CountingFixture {
+        let (client, server) = tokio::io::duplex(64 * 1024);
+        let writes = Arc::new(AtomicUsize::new(0));
+        let counted = Box::new(CountingIo {
+            io: client,
+            writes: writes.clone(),
+        });
+        let adapter = Arc::new(DesktopIpcAdapter::new(
+            Arc::new(StaticConnector::new(counted)),
+            caps_open_profile(),
+        ));
+        let f = fixture_with(
+            vec![codex_app_session(THREAD)],
+            move |store| Arc::new(CodexControlHub::with_adapter(store, adapter, true)),
+            Some(ScriptedPeer::from_stream(server)),
+        );
+        (f, writes)
+    }
+
+    /// 武装同 thread 的真实 `desktop_uia` reserved 动作。走生产
+    /// `ActionStore::register_reserved` → DAO 单事务 reserved + 共享屏障 + phase。
+    fn arm_uia_barrier(f: &Fixture) {
+        let key = f.thread_key();
+        let view = f
+            .hub_store()
+            .register_reserved(
+                &ActionContext {
+                    action_id: "uia-armed-barrier".into(),
+                    device_id: "dev-1".into(),
+                    device_name: "iPhone".into(),
+                    kind: ActionKind::Send,
+                    key,
+                },
+                ActionKind::Send,
+                "hash-uia-armed",
+                ControlRoute::DesktopUia,
+            )
+            .expect("register_reserved must succeed")
+            .expect("UIA registration must not conflict");
+        assert_eq!(view.state, ActionState::Reserved);
+        assert_eq!(
+            f.hub_store()
+                .outstanding_fence_summary(&f.thread_key())
+                .unwrap()
+                .len(),
+            1,
+            "前提：真实共享 DAO 中 UIA 屏障在册"
+        );
+    }
+
+    /// UIA 武装屏障 → 新 IPC 动作在 register_signed 即被拒：持久 NotSent
+    /// （`uia_action_unresolved`），底层 writer `poll_write` 零次。
+    #[tokio::test]
+    async fn armed_uia_barrier_rejects_new_ipc_send_with_persistent_not_sent_and_zero_writes() {
+        let (f, writes) = fixture_counting();
+        arm_uia_barrier(&f);
+
+        let body = serde_json::json!({
+            "sessionId": THREAD,
+            "text": "UIA 屏障下不得写出",
+            "actionId": "ipc-blocked-by-uia",
+        })
+        .to_string();
+        let r = f
+            .app
+            .clone()
+            .oneshot(req(
+                "POST",
+                "/m/api/v1/session-send",
+                Some(COOKIE),
+                Some(body),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 200);
+        let v: serde_json::Value = serde_json::from_str(&body_string(r).await).unwrap();
+        assert_eq!(v["status"], "desktop_ipc", "{v}");
+        assert_eq!(v["receipt"]["delivery"], "not_sent", "{v}");
+        assert_eq!(v["receipt"]["reasonCode"], "uia_action_unresolved", "{v}");
+
+        // 真实 DAO 的持久事实（不是内存替身、不是 mock claim）。
+        let view = f
+            .hub_store()
+            .get_for_device("ipc-blocked-by-uia", "dev-1")
+            .unwrap()
+            .unwrap();
+        assert_eq!(view.state, ActionState::Rejected);
+        let receipt = view.receipt.expect("拒绝必须带回执");
+        assert_eq!(receipt.delivery, Delivery::NotSent);
+        assert_eq!(receipt.route, ControlRoute::None);
+        assert_eq!(
+            receipt.reason_code.as_deref(),
+            Some("uia_action_unresolved")
+        );
+        let persisted: Option<String> = f
+            .conn
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT receipt_json FROM codex_actions WHERE action_id = ?1",
+                ["ipc-blocked-by-uia"],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(
+            persisted
+                .as_deref()
+                .is_some_and(|s| s.contains("uia_action_unresolved")),
+            "NotSent 回执必须落盘：{persisted:?}"
+        );
+        assert_eq!(
+            writes.load(Ordering::SeqCst),
+            0,
+            "UIA 屏障命中时底层 IPC 写调用必须零次"
+        );
+    }
+
+    /// 直达**真实 writer claim**（`codex_ipc.rs` 的
+    /// `has_uia_fence_conn → InteractionDenied("uia_action_unresolved")`）：
+    /// IPC 动作已登记并 reserve、writer 已走到最终写权 claim 之前，此时同 thread
+    /// 出现 UIA 武装屏障（由并发的 UIA 动作登记）。断言：claim 拒绝首写 →
+    /// 底层 `poll_write` 零次；动作的持久回执为 NotSent（不是 Unknown），
+    /// 且 reason 明确为 uia_action_unresolved。
+    ///
+    /// 屏障用与生产登记同形的 SQL 在**共享真实库**中插入（只改 state/route/
+    /// compat_outstanding/phase），不是 mock claim、不是测试内存替身。
+    #[tokio::test]
+    async fn uia_armed_at_writer_claim_yields_zero_writes_and_persistent_not_sent() {
+        let (mut f, writes) = fixture_counting();
+        let mut peer = f.peer.take().unwrap();
+        let (sse, _) = sse_hold_ensure(&f, &mut peer, THREAD, vec![], "idle").await;
+        // 握手（initialize/discovery/following）已写 3 帧；清零后只统计本次 send 的写。
+        writes.store(0, Ordering::SeqCst);
+
+        // 写边界前挂起（final_claim_gate = 异步组复核之后、claim 之前）。
+        let gate = Arc::new(tokio::sync::Notify::new());
+        f.state
+            .codex_control
+            .adapter
+            .set_final_claim_gate_for_tests(Some(gate.clone()))
+            .await;
+
+        let body = serde_json::json!({
+            "sessionId": THREAD,
+            "text": "writer claim 前撞 UIA 屏障",
+            "actionId": "ipc-claim-uia-barrier",
+        })
+        .to_string();
+        let app = f.app.clone();
+        let task = tokio::spawn(async move {
+            app.oneshot(req(
+                "POST",
+                "/m/api/v1/session-send",
+                Some(COOKIE),
+                Some(body),
+            ))
+            .await
+            .unwrap()
+        });
+
+        // 有界等待 writer 到达 claim 前停点（不用 sleep）。
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while !f
+                .state
+                .codex_control
+                .adapter
+                .final_claim_gate_reached()
+                .await
+            {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("writer 必须到达最终 claim 停点");
+
+        // 此刻 IPC 动作已 reserve、帧尚未写出；在共享真实库插入 UIA 武装动作，
+        // 建立 `has_uia_fence_conn` 可见的屏障。
+        let now = chrono::Utc::now().timestamp_millis();
+        {
+            let conn = f.conn.lock().unwrap();
+            conn.execute(
+                "INSERT INTO codex_actions \
+                 (action_id, device_id, device_name, thread_id, kind, payload_hash, \
+                  client_message_id, state, route, created_at, updated_at, compat_outstanding) \
+                 VALUES (?1, ?2, ?3, ?4, 'send', ?5, ?6, 'reserved', 'desktop_uia', ?7, ?7, 1)",
+                rusqlite::params![
+                    "uia-concurrent-barrier",
+                    "dev-1",
+                    "iPhone",
+                    THREAD,
+                    "hash-uia-concurrent",
+                    "cm-uia-concurrent",
+                    now,
+                ],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO codex_uia_action_phase (action_id, phase) VALUES (?1, 'registered')",
+                ["uia-concurrent-barrier"],
+            )
+            .unwrap();
+            let fenced: bool = conn
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM codex_actions WHERE thread_id=?1 \
+                     AND route='desktop_uia' AND compat_outstanding=1)",
+                    [THREAD],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert!(fenced, "前提：共享库中 UIA 屏障在册");
+        }
+
+        // 放行 claim：真实闭包必定命中 UIA 屏障而拒绝首写。
+        f.state
+            .codex_control
+            .adapter
+            .set_final_claim_gate_for_tests(None)
+            .await;
+        gate.notify_one();
+
+        let r = tokio::time::timeout(Duration::from_secs(20), task)
+            .await
+            .expect("send in time")
+            .unwrap();
+        assert_eq!(r.status(), 200);
+        let v: serde_json::Value = serde_json::from_str(&body_string(r).await).unwrap();
+        assert_eq!(v["receipt"]["delivery"], "not_sent", "{v}");
+        assert_eq!(v["receipt"]["reasonCode"], "uia_action_unresolved", "{v}");
+
+        // 真实 DAO 的持久事实。
+        let view = f
+            .hub_store()
+            .get_for_device("ipc-claim-uia-barrier", "dev-1")
+            .unwrap()
+            .unwrap();
+        assert_eq!(view.state, ActionState::Rejected, "{view:?}");
+        let receipt = view.receipt.expect("拒绝必须带回执");
+        assert_eq!(receipt.delivery, Delivery::NotSent);
+        assert_eq!(
+            receipt.reason_code.as_deref(),
+            Some("uia_action_unresolved"),
+            "明确写前零投递，不是 Unknown"
+        );
+        assert_eq!(
+            writes.load(Ordering::SeqCst),
+            0,
+            "真实 writer claim 命中 UIA 屏障 → 底层 IPC 写调用零次"
+        );
+        drop(sse);
+    }
+
+    /// 对照：同一计数 IO 在无屏障时确实发生底层写调用，证明零写断言不是
+    /// fixture 本身无法写出（避免假阳性）。
+    #[tokio::test]
+    async fn counting_io_registers_real_writes_when_no_uia_barrier() {
+        let (mut f, writes) = fixture_counting();
+        let mut peer = f.peer.take().unwrap();
+        let app = f.app.clone();
+        let task = tokio::spawn(async move {
+            app.oneshot(req(
+                "POST",
+                "/m/api/v1/session-send",
+                Some(COOKIE),
+                Some(
+                    serde_json::json!({
+                        "sessionId": THREAD,
+                        "text": "无屏障的正常发送",
+                        "actionId": "ipc-no-barrier",
+                    })
+                    .to_string(),
+                ),
+            ))
+            .await
+            .unwrap()
+        });
+        drive_ensure(&mut peer, THREAD, vec![], "idle").await;
+        let frame = tokio::time::timeout(Duration::from_secs(15), peer.recv())
+            .await
+            .expect("send in time");
+        assert_eq!(frame["method"], "thread-follower-start-turn");
+        // 与基线发送测试同形态：先确证 clientUserMessageId 的正式历史，再回执受理。
+        confirm_client_message_identity(
+            &mut peer,
+            &frame,
+            "turn-no-barrier",
+            "无屏障的正常发送",
+            8,
+            "owner-1",
+        )
+        .await;
+        peer.send(&serde_json::json!({
+            "type": "response", "requestId": frame["requestId"],
+            "resultType": "success", "method": "thread-follower-start-turn",
+            "handledByClientId": "owner-1",
+            "result": { "turn": { "id": "turn-no-barrier", "status": "inProgress" } }
+        }))
+        .await;
+        let r = tokio::time::timeout(Duration::from_secs(15), task)
+            .await
+            .expect("send in time")
+            .unwrap();
+        let v: serde_json::Value = serde_json::from_str(&body_string(r).await).unwrap();
+        assert_eq!(v["receipt"]["delivery"], "accepted", "{v}");
+        assert!(
+            writes.load(Ordering::SeqCst) > 0,
+            "无屏障时真实 writer 必须发生底层写调用（证明零写断言有效）"
+        );
+    }
+}

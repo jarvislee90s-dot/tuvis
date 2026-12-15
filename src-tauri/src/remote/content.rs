@@ -79,8 +79,18 @@ pub enum MediaKind {
     rename_all_fields = "camelCase"
 )]
 pub enum SessionMessageBlock {
-    Text { text: String },
-    Media { ref_id: String },
+    Text {
+        text: String,
+    },
+    Media {
+        ref_id: String,
+    },
+    /// **正式历史回合证据块**（仅 codex 正式消息投影携带）：取自同一 rollout /
+    /// thread_items 记录的 `turn_id`，供移动端把正式消息与 IPC 投影对位到同一回合。
+    /// 不属于正文内容，移动端不渲染；旧客户端会忽略未知 kind。
+    Turn {
+        turn_id: String,
+    },
 }
 
 /// 计划标签（批次丙 T4）：codex 的「计划」是**含 `<proposed_plan>…</proposed_plan>`
@@ -180,6 +190,17 @@ fn extract_plan_file_ref(text: &str) -> Option<String> {
 }
 
 impl SessionMessage {
+    /// 附上来自同一原生记录的**真实回合身份**（`turn_id`）。只接受非空值，缺失即
+    /// 不附块——绝不猜测或从正文推导；移动端据此区分「旧同文回合」与本次正式增量。
+    fn with_turn_id(mut self, turn_id: Option<&str>) -> Self {
+        if let Some(turn_id) = turn_id.map(str::trim).filter(|id| !id.is_empty()) {
+            self.blocks.push(SessionMessageBlock::Turn {
+                turn_id: turn_id.to_string(),
+            });
+        }
+        self
+    }
+
     /// 文本类条目（user / assistant / thinking / tool-result）。
     /// collapsed 由 kind 推导：thinking 恒折叠
     fn text(kind: &str, content: impl Into<String>, ts: Option<i64>) -> Self {
@@ -467,6 +488,241 @@ pub(crate) fn read_session_messages_with_form(
         return read_codex_app_messages_with(home, session_id, limit.clamp(1, 1000));
     }
     read_session_messages_with(home, agent_type, session_id, limit)
+}
+
+/// NQ App 正式正文读取的稳定错误类别（T1 第四轮复审 P1）。
+///
+/// 调用方只按类别映射 HTTP 状态码，日志只记录 [`Self::reason_code`] 固定
+/// 类别码；**绝不**把 `session_id`、`threads.source` 或 rollout 内容写进错误
+/// 文本/日志。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CodexAppFormalReadError {
+    /// `session_id` 为空或含非法字符（调用方 404，与既有行为一致）。
+    SessionIdInvalid,
+    /// 正式索引/正式记录缺失、不可读或损坏（调用方 404）。
+    ThreadMissing,
+    /// 来源无法正向证明：非 App 白名单、archived、rollout 交叉核验不符，
+    /// 或 `payload.source`/`payload.originator` 存在但类型/值非法（调用方 403）。
+    SourceUnproven,
+}
+
+impl CodexAppFormalReadError {
+    /// 脱敏 reason code（只用于日志，不含任何线程/来源标识）。
+    pub(crate) fn reason_code(self) -> &'static str {
+        match self {
+            Self::SessionIdInvalid => "codex_app_session_id_invalid",
+            Self::ThreadMissing => "codex_app_thread_missing",
+            Self::SourceUnproven => "codex_app_source_unproven",
+        }
+    }
+}
+
+/// NQ 候选的 Codex App 正式正文读法（复审 P1-4 / R3-P1-1）。
+///
+/// 只读取已绑定线程的**正式索引**（`state_*.sqlite` 的 `threads` 行）与**正式
+/// 记录**（`thread_history_*.sqlite` 的 `thread_items`）；**不进入** rollout
+/// 选择器，因此同 ID CLI rollout 的正文永远不可能被返回。索引或记录任一
+/// 缺失/不可读 → 错误（调用方 404），绝不猜邻近来源、绝不回落 CLI。
+///
+/// 正向来源证明（R3-P1-1）：
+/// 1. `threads.archived == 0` 且 `threads.source` 通过
+///    [`is_codex_app_thread_source`]（仅 `app`/`vscode`）；
+/// 2. `rollout_path` 非空时交叉核验其首行 `session_meta`（有界 64 KiB）：
+///    `payload.id == session_id`；`payload.source`/`payload.originator` **若存在**
+///    必须为字符串并通过白名单（字段存在但类型/值非法一律来源未证，不得跳过）。
+///
+/// 失败按 [`CodexAppFormalReadError`] 类型化返回：`SourceUnproven` → 403；
+/// `ThreadMissing` / `SessionIdInvalid` → 404。
+pub(crate) fn read_codex_app_formal_messages_with(
+    home: &Path,
+    session_id: &str,
+    limit: usize,
+) -> Result<MessagesPage, CodexAppFormalReadError> {
+    use crate::monitor::codex_thread_parser::CodexThreadRoots;
+    if session_id.trim().is_empty() {
+        return Err(CodexAppFormalReadError::SessionIdInvalid);
+    }
+    if session_id.contains(['/', '\\', '\0']) || session_id.contains("..") {
+        return Err(CodexAppFormalReadError::SessionIdInvalid);
+    }
+    let roots = CodexThreadRoots::from_home(home);
+    let state = crate::monitor::sqlite::open_readonly_with_timeout(&roots.state_db)
+        .ok_or(CodexAppFormalReadError::ThreadMissing)?;
+    let row = state.query_row(
+        "SELECT source, archived, rollout_path FROM threads WHERE id = ?1",
+        [session_id],
+        |row| {
+            Ok((
+                row.get::<_, Option<String>>(0)?,
+                row.get::<_, Option<i64>>(1)?,
+                row.get::<_, Option<String>>(2)?,
+            ))
+        },
+    );
+    let (source, archived, rollout_path) = match row {
+        Ok(values) => values,
+        Err(rusqlite::Error::QueryReturnedNoRows) => {
+            return Err(CodexAppFormalReadError::ThreadMissing)
+        }
+        // 缺列/损坏/查询错误：按缺失处理（调用方 404）。
+        Err(_) => return Err(CodexAppFormalReadError::ThreadMissing),
+    };
+    let source = source.unwrap_or_default();
+    if archived != Some(0)
+        || !crate::monitor::codex_thread_parser::is_codex_app_thread_source(&source)
+    {
+        return Err(CodexAppFormalReadError::SourceUnproven);
+    }
+    verify_codex_app_rollout_identity(rollout_path.as_deref(), session_id)?;
+    read_codex_thread_with(home, session_id, limit.clamp(1, 1000))
+        .map_err(|_| CodexAppFormalReadError::ThreadMissing)
+}
+
+/// 首行 `session_meta` 的可绑定身份（定位器复核时逐字段对位）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct CodexAppRolloutIdentity {
+    pub session_meta_id: String,
+    pub source: Option<String>,
+    pub originator: String,
+}
+
+/// 读取并正向核验 rollout 首行的完整身份。
+///
+/// 与 [`verify_codex_app_rollout_source`] 同一判据，但把 `session_meta.id`、
+/// `payload.source`、`payload.originator` 一并返回，供定位器在打开正文前
+/// 逐字段绑定；任何字段缺失/类型非法/值不在白名单 → `SourceUnproven`。
+pub(crate) fn verify_codex_app_rollout_identity(
+    rollout_path: Option<&str>,
+    session_id: &str,
+) -> Result<CodexAppRolloutIdentity, CodexAppFormalReadError> {
+    let Some(path) = rollout_path
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    else {
+        // 纯 SQLite App 夹具：索引白名单已足够，无首行可绑定。
+        return Ok(CodexAppRolloutIdentity {
+            session_meta_id: session_id.to_string(),
+            source: None,
+            originator: String::new(),
+        });
+    };
+    verify_codex_app_rollout_identity_at(Path::new(path), session_id)
+}
+
+/// 按**已绑定路径**读取并核验 rollout 首行身份（兼容旧调用）。
+///
+/// 打开后立即委托 [`verify_codex_app_rollout_identity_from_file`]，与 NQ 绑定
+/// 读链共享同一判据。
+pub(crate) fn verify_codex_app_rollout_identity_at(
+    path: &Path,
+    session_id: &str,
+) -> Result<CodexAppRolloutIdentity, CodexAppFormalReadError> {
+    let Ok(mut file) = std::fs::File::open(path) else {
+        return Err(CodexAppFormalReadError::SourceUnproven);
+    };
+    verify_codex_app_rollout_identity_from_file(&mut file, session_id)
+}
+
+/// 从**已开句柄**读取并核验 rollout 首行身份（NQ 绑定读取专用）。
+///
+/// 先 `seek(0)`，从该句柄最多读 64 KiB 首行；解析/校验后（含失败路径）复位
+/// `seek(0)`。**绝不再按路径 `File::open`**：同一句柄即同一已绑定对象。
+pub(crate) fn verify_codex_app_rollout_identity_from_file(
+    file: &mut std::fs::File,
+    session_id: &str,
+) -> Result<CodexAppRolloutIdentity, CodexAppFormalReadError> {
+    use crate::monitor::codex_thread_parser::is_codex_app_thread_source;
+
+    let unproven = || Err(CodexAppFormalReadError::SourceUnproven);
+    let Some(first_line) = read_bounded_first_line_from_file(file, 64 * 1024) else {
+        return unproven();
+    };
+    let Ok(meta) = serde_json::from_str::<serde_json::Value>(&first_line) else {
+        return unproven();
+    };
+    if meta.get("type").and_then(|value| value.as_str()) != Some("session_meta") {
+        return unproven();
+    }
+    let Some(payload) = meta.get("payload") else {
+        return unproven();
+    };
+    let Some(id) = payload.get("id").and_then(|value| value.as_str()) else {
+        return unproven();
+    };
+    if id != session_id {
+        return unproven();
+    }
+    let source = match payload.get("source") {
+        None => None,
+        Some(value) => {
+            let Some(source) = value.as_str() else {
+                return unproven();
+            };
+            if !is_codex_app_thread_source(source) {
+                return unproven();
+            }
+            Some(source.to_string())
+        }
+    };
+    // `originator` 必须存在且逐字命中白名单：缺失也是来源未证（不跳过）。
+    // `codex_work_desktop` 是 T4-3 真机实测的另一桌面 App originator。
+    let Some(originator) = payload
+        .get("originator")
+        .and_then(|value| value.as_str())
+        .filter(|value| *value == "Codex Desktop" || *value == "codex_work_desktop")
+    else {
+        return unproven();
+    };
+    Ok(CodexAppRolloutIdentity {
+        session_meta_id: id.to_string(),
+        source,
+        originator: originator.to_string(),
+    })
+}
+
+/// NQ App 来源的 rollout 交叉核验（只读首行 `session_meta`，有界 64 KiB）。
+///
+/// `rollout_path` 缺失/空白 = 纯 SQLite App 夹具：索引白名单已足够，直接放行。
+/// 非空但首行不可读（文件缺失/损坏/首行非 `session_meta`）视为来源无法证明
+/// （fail-closed）——绝不放宽为「跳过核验」。
+///
+/// `payload.source` 缺失 → 跳过；存在 → 必须是字符串并通过白名单。
+/// `payload.originator` **必须存在**且逐字命中白名单（缺失也不可跳过）；
+/// 对象、数组、null、数字等非字符串形态一律 `SourceUnproven`。
+/// `originator` 采用正向白名单：
+/// 只接受逐字的 `Codex Desktop` 与 `codex_work_desktop`（T4-3 真机只读发现：
+/// 53 条 `threads.source='vscode'` 的 rollout 中两者各占 5 条，前者是桌面 App
+/// 真实 originator 之一，误拒会挡掉真实 A）；`codex_cli_rs` / `codex_vscode` 与
+/// 任何未知字符串（含 `source == "app"` 场景）一律来源未证。
+pub(crate) fn verify_codex_app_rollout_source(
+    rollout_path: Option<&str>,
+    session_id: &str,
+) -> Result<Option<String>, CodexAppFormalReadError> {
+    let identity = verify_codex_app_rollout_identity(rollout_path, session_id)?;
+    Ok((!identity.originator.is_empty()).then_some(identity.originator))
+}
+
+/// 从**已开句柄**有界读取首行（最多 `cap` 字节）；空文件/读取失败 → `None`。
+///
+/// 读前 `seek(0)`，读后（成功或失败）复位 `seek(0)`；句柄始终由调用方持有，
+/// 绝不按路径重开。单行超过上限时只读到上限前缀，JSON 解析必然失败——调用方
+/// 按来源未证拒绝。
+fn read_bounded_first_line_from_file(file: &mut std::fs::File, cap: u64) -> Option<String> {
+    use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
+
+    if file.seek(SeekFrom::Start(0)).is_err() {
+        return None;
+    }
+    let line = {
+        let mut reader = BufReader::new((&mut *file).take(cap));
+        let mut line = String::new();
+        match reader.read_line(&mut line) {
+            Ok(read) if read > 0 => Some(line),
+            _ => None,
+        }
+    };
+    let _ = file.seek(SeekFrom::Start(0));
+    line
 }
 
 // ============================================================
@@ -2216,23 +2472,33 @@ pub(crate) fn read_codex_generated_image_refs_with(
 
 /// Codex rollout 行 → 统一条目（纯函数；codex_entry_kind 的内容版映射）。
 /// response_item 外壳：message(user/assistant)、function_call、function_call_output、
-/// reasoning(summary)；session_meta / event_msg / turn_context 记账跳过
+/// reasoning(summary)；session_meta / event_msg / turn_context 记账跳过。
+///
+/// 回合身份：同一文件内的 `turn_context` / `event_msg(task_started|item_completed)`
+/// 记录携带真实 `turn_id`；应答 item 自身若有 `turn_id` 优先采用。缺失即不携带，
+/// 绝不由正文或时间猜测。
 fn map_codex_lines(lines: &[String]) -> Vec<SessionMessage> {
     let mut out = Vec::new();
+    let mut current_turn_id: Option<String> = None;
     for line in lines {
         let Ok(v) = serde_json::from_str::<serde_json::Value>(line) else {
             continue;
         };
-        if v.get("type").and_then(|t| t.as_str()) != Some("response_item") {
+        let tag = v.get("type").and_then(|t| t.as_str()).unwrap_or_default();
+        let Some(payload) = v.get("payload") else {
+            continue;
+        };
+        if let Some(turn_id) = codex_turn_marker(tag, payload) {
+            current_turn_id = Some(turn_id.to_string());
+        }
+        if tag != "response_item" {
             continue;
         }
         let ts = v
             .get("timestamp")
             .and_then(|t| t.as_str())
             .and_then(iso_to_ms);
-        let Some(payload) = v.get("payload") else {
-            continue;
-        };
+        let turn_id = codex_item_turn_id(payload).or(current_turn_id.as_deref());
         match payload
             .get("type")
             .and_then(|t| t.as_str())
@@ -2250,9 +2516,13 @@ fn map_codex_lines(lines: &[String]) -> Vec<SessionMessage> {
                 // `<proposed_plan>` 标签时升格一等计划卡（剥标签 + 前导文本保留）
                 if matches!(role, "user" | "assistant") && !text.trim().is_empty() {
                     if role == "assistant" {
-                        out.extend(SessionMessage::assistant_text(text, ts));
+                        out.extend(
+                            SessionMessage::assistant_text(text, ts)
+                                .into_iter()
+                                .map(|message| message.with_turn_id(turn_id)),
+                        );
                     } else {
-                        out.push(SessionMessage::text(role, text, ts));
+                        out.push(SessionMessage::text(role, text, ts).with_turn_id(turn_id));
                     }
                 }
             }
@@ -2334,6 +2604,42 @@ fn map_codex_lines(lines: &[String]) -> Vec<SessionMessage> {
     out
 }
 
+/// 同文件回合标记：`turn_context` 或 `event_msg` 的 `task_started` / `item_completed`
+/// 携带的 `turn_id`。其余记录不改变当前回合（`task_complete` 之后没有本回合 item）。
+fn codex_turn_marker<'a>(tag: &str, payload: &'a serde_json::Value) -> Option<&'a str> {
+    match tag {
+        "turn_context" => payload
+            .get("turn_id")
+            .and_then(|t| t.as_str())
+            .filter(|t| !t.is_empty()),
+        "event_msg" => match payload
+            .get("type")
+            .and_then(|t| t.as_str())
+            .unwrap_or_default()
+        {
+            "task_started" | "item_completed" => payload
+                .get("turn_id")
+                .and_then(|t| t.as_str())
+                .filter(|t| !t.is_empty()),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// 单个应答 item 自带的回合身份（合理形态皆可；字段缺失返回 None）。
+fn codex_item_turn_id(payload: &serde_json::Value) -> Option<&str> {
+    payload
+        .get("turn_id")
+        .and_then(|t| t.as_str())
+        .or_else(|| {
+            payload
+                .pointer("/internal_chat_message_metadata_passthrough/turn_id")
+                .and_then(|t| t.as_str())
+        })
+        .filter(|t| !t.is_empty())
+}
+
 /// 解析 apply_patch 补丁头行：`*** Add File: <path>` / `*** Update File: <path>` /
 /// `*** Delete File: <path>` → (op, path)；其余行（含补丁正文 +前缀行）→ None。
 /// 只认这三个前缀——T5 防误收边界（路径带空格时取 `: ` 之后整段 trim）
@@ -2354,10 +2660,125 @@ fn parse_patch_header(line: &str) -> Option<(&'static str, String)> {
     None
 }
 
+/// NQ 定位器专用：从**已绑定**的 history 库读取正式正文。
+///
+/// 与 [`read_codex_thread_with`] 的区别：后者按 home 重新选最新版本
+/// （`thread_history_N.sqlite`），会在核对后漂移；本入口只打开调用方（定位器）
+/// 传入的同一个文件，绝不重新发现历史库。非 NQ 的旧 UIA 调用者语义不变。
+pub(crate) fn read_codex_thread_from_history_db(
+    history_db: &Path,
+    session_id: &str,
+    limit: usize,
+) -> Result<MessagesPage, String> {
+    #[cfg(all(windows, test))]
+    crate::remote::codex_native_queue_identity::note_opened_file(history_db);
+    let conn = crate::monitor::sqlite::open_readonly_with_timeout(history_db)
+        .ok_or_else(|| "codex bound thread history db 不可读".to_string())?;
+    read_codex_thread_rows(&conn, session_id, limit)
+}
+
+/// NQ 定位器专用：在**已验证绑定**的 history 连接上读取正式正文。
+///
+/// 直接复用 [`read_codex_thread_rows`]，绝不再按路径打开 DB：调用方持有钉句柄
+/// 与已打开的只读连接，校验与查询消费同一对象。
+#[cfg(windows)]
+pub(crate) fn read_codex_thread_rows_bound(
+    conn: &rusqlite::Connection,
+    session_id: &str,
+    limit: usize,
+) -> Result<MessagesPage, String> {
+    read_codex_thread_rows(conn, session_id, limit)
+}
+
+/// NQ Task 1：把**读者子进程**产出的正文页恢复成既有 [`MessagesPage`] 形状。
+///
+/// 读者侧已按 R6 §4 的行窗/预算产出条目（`seq`/`role`/`kind`/… 与
+/// [`SessionMessage`] 同构），父端只做形状恢复：
+/// - 逐字段映射到既有 `SessionMessage` / `SessionMessageBlock` / `SessionMedia`；
+/// - `codex_saved_source = Some(ThreadHistory)`（NQ SQLite 页的来源标识，
+///   **不**落通用 `message_source` 或 CLI）；
+/// - `cwd` / `older_before` / `dsh_model_summary` 一律不填（NQ SQLite 页没有
+///   这三项的权威来源，绝不借旧读链补齐）。
+///
+/// 父端**不重排、不裁剪**正文：读者已经按原文件序与 limit 裁好；这里只保留
+/// `seq` 的既有约定（父端重排 seq 以对齐既有 `finalize` 口径）。
+///
+/// 门控与原生队列家族一致：读者 DTO 只在该家族编入时存在（普通 Windows
+/// debug/release、非 Windows 不编入）。
+#[cfg(all(
+    windows,
+    debug_assertions,
+    any(
+        feature = "native-queue-phase1-candidate",
+        feature = "native-queue-reader-tests",
+        feature = "native-queue-e2e",
+        feature = "windows-codex-dev-scope",
+        feature = "windows-codex-native-core",
+        feature = "windows-codex-ordinary-native-dev",
+        test
+    )
+))]
+pub(crate) fn messages_page_from_reader(
+    page: crate::remote::codex_native_queue_reader::protocol::MessagesPage,
+) -> MessagesPage {
+    use crate::remote::codex_native_queue_reader::protocol as reader_protocol;
+    let messages = page
+        .messages
+        .into_iter()
+        .map(|message| SessionMessage {
+            seq: message.seq,
+            role: message.role,
+            kind: message.kind,
+            content: message.content,
+            ts: message.ts,
+            tool_name: message.tool_name,
+            tool_args: message.tool_args,
+            collapsed: message.collapsed,
+            media: message
+                .media
+                .into_iter()
+                .map(|media| SessionMedia {
+                    ref_id: media.ref_id,
+                    kind: match media.kind {
+                        reader_protocol::SessionMediaKind::Image => MediaKind::Image,
+                        reader_protocol::SessionMediaKind::File => MediaKind::File,
+                    },
+                    name: media.name,
+                    unavailable: media.unavailable,
+                    present_path: None,
+                })
+                .collect(),
+            blocks: message
+                .blocks
+                .into_iter()
+                .map(|block| match block {
+                    reader_protocol::SessionMessageBlock::Text { text } => {
+                        SessionMessageBlock::Text { text }
+                    }
+                    reader_protocol::SessionMessageBlock::Media { ref_id } => {
+                        SessionMessageBlock::Media { ref_id }
+                    }
+                    reader_protocol::SessionMessageBlock::Turn { turn_id } => {
+                        SessionMessageBlock::Turn { turn_id }
+                    }
+                })
+                .collect(),
+        })
+        .collect();
+    MessagesPage {
+        messages,
+        truncated: page.truncated,
+        cwd: None,
+        older_before: None,
+        codex_saved_source: Some(CodexSavedSource::ThreadHistory),
+        dsh_model_summary: None,
+    }
+}
+
 /// Codex APP 线路：thread_history_*.sqlite 的 thread_items（codex_thread_parser
 /// 的表/列实测布局；item_type ∈ userMessage/agentMessage/commandExecution/
 /// reasoning/fileChange/imageView/plan）
-pub(super) fn read_codex_thread_with(
+pub(crate) fn read_codex_thread_with(
     home: &Path,
     session_id: &str,
     limit: usize,
@@ -2375,7 +2796,7 @@ fn read_codex_thread_rows(
     limit: usize,
 ) -> Result<MessagesPage, String> {
     let sql = format!(
-        "SELECT item_type, item_json, created_at_ms FROM thread_items \
+        "SELECT turn_id, item_type, item_json, created_at_ms FROM thread_items \
          WHERE thread_id = ?1 ORDER BY rollout_ordinal DESC LIMIT {}",
         line_budget(limit)
     );
@@ -2384,9 +2805,10 @@ fn read_codex_thread_rows(
     };
     let rows = stmt.query_map([session_id], |row| {
         Ok((
-            row.get::<_, String>(0)?,
+            row.get::<_, Option<String>>(0)?,
             row.get::<_, String>(1)?,
-            row.get::<_, Option<i64>>(2)?,
+            row.get::<_, String>(2)?,
+            row.get::<_, Option<i64>>(3)?,
         ))
     });
     let Ok(rows) = rows else {
@@ -2394,7 +2816,8 @@ fn read_codex_thread_rows(
             "CONTENT_CODEX_THREAD_MISSING: codex thread 未命中: {session_id}"
         ));
     };
-    let mut items: Vec<(String, String, Option<i64>)> = rows.filter_map(|r| r.ok()).collect();
+    let mut items: Vec<(Option<String>, String, String, Option<i64>)> =
+        rows.filter_map(|r| r.ok()).collect();
     if items.is_empty() {
         return Err(format!(
             "CONTENT_CODEX_THREAD_MISSING: codex thread 未命中: {session_id}"
@@ -2402,7 +2825,7 @@ fn read_codex_thread_rows(
     }
     items.reverse(); // 「最新在前」→ 文件序
     let mut out = Vec::new();
-    for (item_type, item_json, ts) in &items {
+    for (turn_id, item_type, item_json, ts) in &items {
         let Ok(v) = serde_json::from_str::<serde_json::Value>(item_json) else {
             continue;
         };
@@ -2410,13 +2833,17 @@ fn read_codex_thread_rows(
             "userMessage" => {
                 let text = join_text_parts(v.get("content").unwrap_or(&serde_json::Value::Null));
                 if !text.trim().is_empty() {
-                    out.push(SessionMessage::text("user", text, *ts));
+                    out.push(
+                        SessionMessage::text("user", text, *ts).with_turn_id(turn_id.as_deref()),
+                    );
                 }
             }
             "agentMessage" => {
                 let t = v.get("text").and_then(|t| t.as_str()).unwrap_or_default();
                 if !t.trim().is_empty() {
-                    out.push(SessionMessage::text("assistant", t, *ts));
+                    out.push(
+                        SessionMessage::text("assistant", t, *ts).with_turn_id(turn_id.as_deref()),
+                    );
                 }
             }
             "commandExecution" => {

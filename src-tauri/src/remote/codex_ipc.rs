@@ -720,6 +720,7 @@ impl CodexControlHub {
                     enum R {
                         Claimed { auto_adapt: bool },
                         Lost,
+                        UiaBarrier,
                     }
                     #[derive(Debug, Clone, Copy)]
                     enum ClaimDenied {
@@ -783,6 +784,9 @@ impl CodexControlHub {
                             // 单个 `with` = 单个 DB 临界区：读行 → 核设备 → CAS 写权。
                             claim_store
                                 .with(|c| -> Result<R, ClaimDenied> {
+                                    let tx = rusqlite::Transaction::new_unchecked(c, rusqlite::TransactionBehavior::Immediate)
+                                        .map_err(|_| ClaimDenied::ReadFailed)?;
+                                    let c = &tx;
                                     let Some(row) = crate::database::dao::codex_actions::get_row(
                                         c, action_id,
                                     )
@@ -797,13 +801,21 @@ impl CodexControlHub {
                                     ) {
                                         return Err(ClaimDenied::DeviceRevoked);
                                     }
+                                    let uia_barrier = crate::database::dao::codex_actions::has_uia_fence_conn(c, &row.thread_id)
+                                        .map_err(|_| ClaimDenied::ReadFailed)?;
+                                    if uia_barrier {
+                                        return Ok(R::UiaBarrier);
+                                    }
                                     let auto_adapt = super::auto_adapt_enabled_conn(c);
                                     match crate::database::dao::codex_actions::claim_write_right_conn(
                                         c,
                                         action_id,
                                         crate::services::codex_control::queue::now_ms(),
                                     ) {
-                                        Ok(true) => Ok(R::Claimed { auto_adapt }),
+                                        Ok(true) => {
+                                            tx.commit().map_err(|_| ClaimDenied::ReadFailed)?;
+                                            Ok(R::Claimed { auto_adapt })
+                                        }
                                         Ok(false) => Ok(R::Lost),
                                         Err(_) => Err(ClaimDenied::ReadFailed),
                                     }
@@ -831,6 +843,7 @@ impl CodexControlHub {
                             }
                         }
                         Ok(R::Lost) => C::LostToRevoke,
+                        Ok(R::UiaBarrier) => C::InteractionDenied("uia_action_unresolved".into()),
                         Err(ClaimDenied::DeviceRevoked) => {
                             log::info!(
                                 "claim：设备已撤销（零首次写出）action={action_id}"
@@ -1254,6 +1267,20 @@ impl CodexControlHub {
     /// 已删）；现消费者 = 「未知 build 可尝试发送」判据与发送结果记账。
     pub fn profile_send_capable(&self) -> bool {
         self.capable && self.adapter.profile_send_capable()
+    }
+
+    /// **本连接档位的发送能力是否已取证**（严格判据；D24(d) 专用）。
+    ///
+    /// 与 [`Self::profile_send_capable`] / [`Self::send_gate_static`] 的**关键区别**：
+    /// 后两者允许「未知 build + 自动适配开启」作兼容**尝试**——那正是 D24 禁止的
+    /// 情形（D24 只放开通道选择，不放开逐操作的发送能力证据）。本方法只回答一件
+    /// 事：最近一次成功建连的证据档是否为**已取证**（`Shipped`）且该档位声明
+    /// `send` 为真。
+    ///
+    /// 用途：总纲 D24 的 (d) 条件「IPC 发送能力已证」。它只用于**资格判定**，
+    /// 不代替既有共享写门与实时守卫。
+    pub fn send_capability_proven(&self) -> bool {
+        self.capable && self.adapter.send_capability_proven()
     }
 
     /// **S2 可发送判据·静态部分（单点）**：session-send 与 send-info 同源消费。
@@ -3382,19 +3409,314 @@ pub(crate) fn resolve_session_thread(
     st: &RemoteState,
     session: &crate::session::Session,
 ) -> Option<ThreadKey> {
-    let resolved = if session.agent_type.tool_id() != "codex" {
-        None
-    } else {
-        let home = (st.home_source)().map(std::path::PathBuf::from);
-        let rollout = production_rollout_path(home.as_deref(), &session.id);
-        resolve_thread(rollout.as_deref(), &session.id).map(|t| local_key(&t.id))
-    };
+    let resolved = resolve_session_thread_key(st, session);
     let live = st.codex_control.question_skip_live();
     if let Ok(update) = live.begin_gate_change(LiveFactKey::Session(session.id.clone())) {
         let fact = LiveFact::Session(resolved.clone());
         let _ = live.finish_gate_change(update, Ok(fact));
     }
     resolved
+}
+
+/// NQ 候选专用：从**已建立的 A 定位描述**生成 `(local, A)`，**不按 home 重选库**。
+///
+/// Task 1 · 步骤 4（设计 §7）：Windows NQ 候选支路在调用 `home_source` **之前**
+/// 分出——无论有无 established，都**不**穿回 generic `production_rollout_path`
+/// （那会按 home 重选最新版 state 库，正是要切断的旁路）。
+///
+/// 语义：
+/// - 只用已建立的 A 定位描述 + 候选作用域 + Codex/App 形态；
+/// - 为保持既有「文件名 UUID 错配拒绝」语义，对 `Expected.rollout.path` 调纯字符串
+///   `thread_id_of`：可提取且**不是 A** → 拒绝（**不把 B 传到 hub**）；
+/// - 无文件名 UUID 时只用**已经由首行/索引验证过的** `thread_id = A`，返回
+///   `(local, A)`，**不把 HTTP ID 当权威**。
+///
+/// 非 NQ 路径保留 `production_rollout_path` 导入、调用及旧 UIA 测试兜底。
+#[cfg(all(
+    windows,
+    debug_assertions,
+    any(
+        feature = "native-queue-phase1-candidate",
+        feature = "native-queue-reader-tests",
+        feature = "native-queue-e2e",
+        feature = "windows-codex-dev-scope",
+        feature = "windows-codex-native-core",
+        feature = "windows-codex-ordinary-native-dev",
+        test
+    )
+))]
+fn native_queue_key_from_established_a(
+    session: &crate::session::Session,
+) -> Option<ThreadKey> {
+    use crate::inject::headless::codex::thread_id_of;
+    // 候选作用域：只认本轮批准的唯一 A。
+    let scope = super::codex_native_queue::candidate_scope().ok()?;
+    if !scope.allows(&session.id) {
+        return None;
+    }
+    if session.agent_type.tool_id() != "codex"
+        || session.form != crate::session::ProcessForm::App
+    {
+        return None;
+    }
+    let runtime = super::codex_native_queue_identity::established()?;
+    if runtime.locator.thread_id != session.id {
+        return None;
+    }
+    // 读者侧的 `Expected.rollout.path` 是**已证**的唯一 rollout（首行/索引已对位）。
+    let expected = runtime.locator.reader_expected_for_ipc()?;
+    let rollout = expected.rollout.path.clone();
+    // 文件名 UUID 权威：可提取且不是 A → 拒绝（不把 B 传到 hub）。
+    if let Some(from_file) = thread_id_of(&rollout) {
+        if from_file != session.id {
+            return None;
+        }
+    }
+    // 只用已经由首行/索引验证过的 `thread_id = A`。
+    Some(local_key(&session.id))
+}
+
+fn resolve_session_thread_key(
+    st: &RemoteState,
+    session: &crate::session::Session,
+) -> Option<ThreadKey> {
+    if session.agent_type.tool_id() != "codex" {
+        return None;
+    }
+    // Task 1 · 步骤 4：Windows NQ 候选支路在 `home_source` **之前**分出——
+    // 用已建立的 A 定位描述生成 `(local, A)`，**不再按 home 重选库**。
+#[cfg(all(
+    windows,
+    debug_assertions,
+    any(
+        feature = "native-queue-phase1-candidate",
+        feature = "native-queue-reader-tests",
+        feature = "native-queue-e2e",
+        feature = "windows-codex-dev-scope",
+        feature = "windows-codex-native-core",
+        feature = "windows-codex-ordinary-native-dev",
+        test
+    )
+))]
+    if super::codex_native_queue::candidate_enabled() {
+        return native_queue_key_from_established_a(session);
+    }
+    let home = (st.home_source)().map(std::path::PathBuf::from);
+    let rollout = production_rollout_path(home.as_deref(), &session.id);
+    #[cfg(all(windows, test))]
+    let rollout = rollout.or_else(|| {
+        // production_rollout_path 在单测会短路。候选路由夹具只从显式注入的 home 读取临时 SQLite。
+        if !super::codex_uia_scope::blocks_attachment_upload() {
+            return None;
+        }
+        let roots =
+            crate::monitor::codex_thread_parser::CodexThreadRoots::from_home(home.as_deref()?);
+        crate::inject::headless::codex::rollout_path_in_db(&roots.state_db, &session.id)
+    });
+    resolve_thread(rollout.as_deref(), &session.id).map(|t| local_key(&t.id))
+}
+
+#[cfg(all(
+    windows,
+    debug_assertions,
+    any(
+        feature = "native-queue-phase1-candidate",
+        feature = "native-queue-reader-tests",
+        feature = "native-queue-e2e",
+        feature = "windows-codex-dev-scope",
+        feature = "windows-codex-native-core",
+        feature = "windows-codex-ordinary-native-dev",
+        test
+    )
+))]
+pub(crate) const CANDIDATE_THREAD_MISMATCH: &str = "codex_candidate_thread_mismatch";
+
+/// `desktop_ipc` 在 NQ 候选下无法解析出同实例键 / IPC 投影未证可用时的稳定拒绝码。
+///
+/// 与「键解析成功但不等于 `(local, A)`」的
+/// [`CANDIDATE_THREAD_MISMATCH`] 区分：前者是**没有可用的 IPC 地址**（路由变化），
+/// 后者是**静态身份不符**（线程/形态/宿主错配）。
+#[cfg(all(
+    windows,
+    debug_assertions,
+    any(
+        feature = "native-queue-phase1-candidate",
+        feature = "native-queue-reader-tests",
+        feature = "native-queue-e2e",
+        feature = "windows-codex-dev-scope",
+        feature = "windows-codex-native-core",
+        feature = "windows-codex-ordinary-native-dev",
+        test
+    )
+))]
+pub(crate) const CANDIDATE_SEND_ROUTE_CHANGED: &str = "codex_send_route_changed";
+
+/// 批准的是申请中的这个原线程，而不是任何同样在 A/B 白名单内的解析结果。
+#[cfg(all(
+    windows,
+    debug_assertions,
+    any(
+        feature = "native-queue-phase1-candidate",
+        feature = "native-queue-reader-tests",
+        feature = "native-queue-e2e",
+        feature = "windows-codex-dev-scope",
+        feature = "windows-codex-native-core",
+        feature = "windows-codex-ordinary-native-dev",
+        test
+    )
+))]
+pub(crate) fn resolve_candidate_send_key(
+    st: &RemoteState,
+    session: &crate::session::Session,
+) -> Result<ThreadKey, &'static str> {
+    if session.agent_type.tool_id() != "codex"
+        || session.form != crate::session::ProcessForm::App
+        || super::codex_uia_scope::qualification_refusal(&session.id).is_some()
+    {
+        return Err(CANDIDATE_THREAD_MISMATCH);
+    }
+    let key = resolve_session_thread_key(st, session).ok_or(CANDIDATE_THREAD_MISMATCH)?;
+    if key.thread_id != session.id || key.host_id != super::codex_uia_scope::HOST_ID {
+        return Err(CANDIDATE_THREAD_MISMATCH);
+    }
+    Ok(key)
+}
+
+/// 原生队列候选下 `desktop_ipc` 写入口的**专用**同实例键校验（T1c-1 接线）。
+///
+/// 校验顺序（复审 P0-1）：
+/// 1. 会话必须是 `Codex + App + scope.allows(A)`——静态身份不符 →
+///    [`CANDIDATE_THREAD_MISMATCH`]；
+/// 2. 解析出的键必须逐字等于 `(host_id="local", thread_id=A)`——键存在但错配 →
+///    [`CANDIDATE_THREAD_MISMATCH`]；
+/// 3. 解析不出（未连接/不可寻址）→ [`CANDIDATE_SEND_ROUTE_CHANGED`]：这是路由
+///    不可用，不是身份不符。
+///
+/// 测试构建可经 [`install_test_native_queue_ipc_key`] 注入解析结果，让 RED
+/// 用例在无真实 rollout 夹具时也能表达「键解析成功/错配/不可用」三种形态；
+/// 生产路径不读取测试缝，真实解析复用 `resolve_session_thread_key`。
+#[cfg(all(
+    windows,
+    debug_assertions,
+    any(
+        feature = "native-queue-phase1-candidate",
+        feature = "native-queue-reader-tests",
+        feature = "native-queue-e2e",
+        feature = "windows-codex-dev-scope",
+        feature = "windows-codex-native-core",
+        feature = "windows-codex-ordinary-native-dev",
+        test
+    )
+))]
+pub(crate) fn resolve_native_queue_ipc_key(
+    _st: &RemoteState,
+    session: &crate::session::Session,
+) -> Result<ThreadKey, &'static str> {
+    #[cfg(all(test, windows))]
+    crate::remote::codex_native_queue::record_ipc_resolution_call();
+    let static_identity_ok = session.agent_type.tool_id() == "codex"
+        && session.form == crate::session::ProcessForm::App
+        && super::codex_native_queue::candidate_scope()
+            .map(|scope| scope.allows(&session.id))
+            .unwrap_or(false);
+    if !static_identity_ok {
+        return Err(CANDIDATE_THREAD_MISMATCH);
+    }
+    #[cfg(all(test, windows))]
+    if let Some(key) = test_native_queue_ipc_key() {
+        if key.host_id != super::codex_native_queue::HOST_ID || key.thread_id != session.id {
+            return Err(CANDIDATE_THREAD_MISMATCH);
+        }
+        return Ok(key);
+    }
+    // Task 1 · 步骤 4：候选支路复用**同一个**候选 helper（按已证 A 定位描述
+    // 寻址，**不按 home 重选库**）。`resolve_session_thread_key` 已在候选态
+    // 走这条支路；此处显式复用同一个 helper 以固定「键解析」与「键校验」口径。
+    let Some(key) = native_queue_key_from_established_a(session) else {
+        return Err(CANDIDATE_SEND_ROUTE_CHANGED);
+    };
+    if key.host_id != super::codex_native_queue::HOST_ID || key.thread_id != session.id {
+        return Err(CANDIDATE_THREAD_MISMATCH);
+    }
+    Ok(key)
+}
+
+
+/// 家族未编入时的同签名桩（编译期形态，不是运行态判断）。
+///
+/// 普通 Windows debug/release 与 release 里不存在原生队列候选，因此
+/// `desktop_ipc` 的候选专用键校验**根本不存在**：返回「路由变化」拒绝码，
+/// 调用方据此拒绝，绝不构造键、绝不发 IPC。
+#[cfg(not(all(
+    windows,
+    debug_assertions,
+    any(
+        feature = "native-queue-phase1-candidate",
+        feature = "native-queue-reader-tests",
+        feature = "native-queue-e2e",
+        feature = "windows-codex-dev-scope",
+        feature = "windows-codex-native-core",
+        feature = "windows-codex-ordinary-native-dev",
+        test
+    )
+)))]
+pub(crate) fn resolve_native_queue_ipc_key(
+    _st: &RemoteState,
+    _session: &crate::session::Session,
+) -> Result<ThreadKey, &'static str> {
+    Err("codex_send_route_changed")
+}
+
+/// 同上的 `resolve_candidate_send_key` 桩：家族未编入时 UIA 候选的键解析仍可走
+/// 通用 `resolve_session_thread_key`（它不属于原生队列家族），故这里保留原语义。
+#[cfg(not(all(
+    windows,
+    debug_assertions,
+    any(
+        feature = "native-queue-phase1-candidate",
+        feature = "native-queue-reader-tests",
+        feature = "native-queue-e2e",
+        feature = "windows-codex-dev-scope",
+        feature = "windows-codex-native-core",
+        feature = "windows-codex-ordinary-native-dev",
+        test
+    )
+)))]
+pub(crate) fn resolve_candidate_send_key(
+    st: &RemoteState,
+    session: &crate::session::Session,
+) -> Result<ThreadKey, &'static str> {
+    resolve_session_thread_key(st, session)
+        .filter(|key| key.thread_id == session.id)
+        .ok_or("codex_candidate_thread_mismatch")
+}
+
+/// 测试注入的原生队列 IPC 键（`None` = 未注入；生产路径永不读取）。
+#[cfg(all(test, windows))]
+static TEST_NATIVE_QUEUE_IPC_KEY: Mutex<
+    Option<crate::services::codex_desktop_ipc::types::ThreadKey>,
+> = Mutex::new(None);
+
+/// 安装/清除测试原生队列 IPC 键。
+#[cfg(all(test, windows))]
+#[allow(dead_code)] // T1c-1 测试接入前暂无调用方
+pub(crate) fn install_test_native_queue_ipc_key(
+    key: Option<crate::services::codex_desktop_ipc::types::ThreadKey>,
+) {
+    *TEST_NATIVE_QUEUE_IPC_KEY
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner()) = key;
+}
+
+/// 读取测试原生队列 IPC 键（复制；未注入 = `None`）。
+#[cfg(all(test, windows))]
+#[allow(dead_code)] // 仅由 resolve_native_queue_ipc_key 的测试路径读取
+pub(crate) fn test_native_queue_ipc_key(
+) -> Option<crate::services::codex_desktop_ipc::types::ThreadKey> {
+    TEST_NATIVE_QUEUE_IPC_KEY
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .clone()
 }
 
 // ============================================================
@@ -3592,6 +3914,7 @@ async fn load_initial_question_skip_facts(hub: &CodexControlHub, st: &Arc<Remote
 pub(crate) async fn session_send_via_hub(
     st: &Arc<RemoteState>,
     session: &crate::session::Session,
+    approved_key: Option<ThreadKey>,
     device_id: &str,
     device_name: &str,
     text: &str,
@@ -3600,7 +3923,7 @@ pub(crate) async fn session_send_via_hub(
     bypass_paused_queue: bool,
 ) -> Response {
     let hub = &st.codex_control;
-    let Some(key) = resolve_session_thread(st, session) else {
+    let Some(key) = approved_key.or_else(|| resolve_session_thread(st, session)) else {
         // thread 不可解析（rollout 无 UUID 且会话号非 UUID）：A 路无法靶向——按 hub
         // 分支的 404 语义如实拒绝
         return not_found();
@@ -4217,23 +4540,902 @@ fn projection_event(name: &str, p: &ThreadProjection, instance: &str) -> sse::Ev
 // 端点：GET /codex/action
 // ============================================================
 
-/// GET /m/api/v1/codex/action?action_id=：仅当前设备自己的动作（store.get_for_device）；
-/// 他人动作 / 不存在 → 404（不给存在性预言机）。
+/// 将同一 UIA 动作投影供按 ID 查询和设备线程发现复用；仅终态墓碑合成回执。
+pub(crate) fn uia_action_projection(
+    conn: &rusqlite::Connection,
+    row: &crate::database::dao::codex_actions::ActionRow,
+) -> rusqlite::Result<serde_json::Value> {
+    let action_id = &row.action_id;
+    let phase = conn
+        .query_row(
+            "SELECT phase FROM codex_uia_action_phase WHERE action_id = ?1",
+            [action_id],
+            |row| row.get::<_, String>(0),
+        )
+        .optional()?;
+    let foreground_maybe =
+        crate::database::dao::codex_actions::uia_foreground_attempted_conn(conn, action_id)?;
+    // 保留期墓碑会清空 receipt_json；终态需合成可结案回执，未决动作仍为 null。
+    let preserved = conn
+        .query_row(
+            "SELECT receipt_json FROM codex_uia_terminal_projection WHERE action_id=?1",
+            [action_id],
+            |row| row.get::<_, String>(0),
+        )
+        .optional()?;
+    let not_edited = conn
+        .query_row(
+            "SELECT navigation_may_have_occurred FROM codex_uia_not_edited WHERE action_id=?1",
+            [action_id],
+            |r| r.get::<_, bool>(0),
+        )
+        .optional()?;
+    use crate::services::codex_desktop_ipc::types::{ControlRoute, Delivery};
+    let persisted_receipt = row
+        .receipt
+        .clone()
+        .or_else(|| preserved.and_then(|json| serde_json::from_str(&json).ok()))
+        .filter(|receipt| {
+            receipt.action_id == *action_id && receipt.route == ControlRoute::DesktopUia
+        });
+    let receipt = persisted_receipt.or_else(|| {
+        // **无标记的 accepted 墓碑不能合成 `Accepted`**（复审 Critical-5 残余）。
+        //
+        // 清扫会清空 `receipt_json`；只有带 `uia_evidence:observed` 标记的行才
+        // 确知它是候选复合核对终态。缺标记的 accepted 既可能是协议级送达，也可能
+        // 是升级前的旧行，账本已无任何证据可分辨。
+        //
+        // 若这里合成 `Accepted`，手机按 `accepted` 清锚、清同代草稿并显示「已送达」，
+        // 而同一行的 POST 重放回的是 `maybe_submitted + receipt_missing`——两条入口
+        // 结论相反。因此无标记一律合成 `UnknownDelivery`，与 POST 同源。
+        let observed_marked = row.compat_wire_hash.as_deref()
+            == Some(crate::remote::codex_uia_send::UIA_OBSERVED_EVIDENCE_MARK);
+        let delivery = match row.state {
+            ActionState::Accepted if observed_marked => {
+                crate::services::codex_desktop_ipc::types::Delivery::Accepted
+            }
+            ActionState::Accepted => {
+                crate::services::codex_desktop_ipc::types::Delivery::UnknownDelivery
+            }
+            ActionState::Rejected | ActionState::Cancelled
+                if phase.is_some() || not_edited.is_some() =>
+            {
+                Delivery::NotSent
+            }
+            ActionState::Reserved => return None,
+            _ => crate::services::codex_desktop_ipc::types::Delivery::UnknownDelivery,
+        };
+        // 墓碑保留的证据档位与 POST 重放同源。
+        let reason_code = if observed_marked {
+            crate::remote::codex_uia_send::OBSERVED_REASON_CODE.to_string()
+        } else {
+            "receipt_missing".to_string()
+        };
+        Some(ActionReceipt {
+            action_id: action_id.clone(),
+            delivery,
+            route: crate::services::codex_desktop_ipc::types::ControlRoute::DesktopUia,
+            turn_id: None,
+            envelope_id: None,
+            reason_code: Some(reason_code),
+        })
+    });
+    let editor_may_hold_draft =
+        not_edited.is_none() && !matches!(phase.as_deref(), Some("registered" | "navigated"));
+    let navigation = not_edited.unwrap_or(false)
+        || phase.as_deref() == Some("navigated")
+        || conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM codex_uia_navigation_attempt WHERE action_id=?1)",
+            [action_id],
+            |r| r.get::<_, bool>(0),
+        )?;
+    let reason = receipt.as_ref().and_then(|r| r.reason_code.as_deref());
+    let status = match receipt.as_ref().map(|r| r.delivery) {
+        Some(Delivery::Accepted) if reason == Some(super::codex_uia_send::OBSERVED_REASON_CODE) => {
+            "desktop_uia_observed"
+        }
+        Some(Delivery::Accepted) => "desktop_uia_delivered",
+        Some(Delivery::NotSent) if !editor_may_hold_draft => "desktop_uia_not_touched",
+        // 确证未提交和编辑器是否可能留稿是独立事实。缺阶段不降档原 NotSent。
+        Some(Delivery::NotSent) => "desktop_uia_touched_not_submitted",
+        _ if row.state == ActionState::Reserved
+            && !matches!(
+                phase.as_deref(),
+                Some("about_to_submit" | "submit_attempted")
+            ) =>
+        {
+            "desktop_uia_in_progress"
+        }
+        _ => "desktop_uia_maybe_submitted",
+    };
+    Ok(serde_json::json!({
+        "actionId":action_id, "state":row.state, "route":"desktop_uia", "status":status,
+        "reasonCode":reason, "receipt":receipt, "position":null, "phase":phase,
+        "uiaEditorMayHoldDraft":editor_may_hold_draft, "desktopMayHoldUnsent": status == "desktop_uia_touched_not_submitted",
+        "uiaNavigationMayHaveOccurred":navigation, "desktopViewMayHaveChanged":navigation,
+        "uiaForegroundMayHaveOccurred":foreground_maybe, "desktopMayHaveBeenForegrounded":foreground_maybe,
+        "draftMayBeKept": status != "desktop_uia_delivered", "needsDesktopConfirmation":status == "desktop_uia_maybe_submitted",
+    }))
+}
+
+/// T6-W1（复审 P0-3 第二轮）：W4 用途动作的**只读**原票核对（不结案、不写
+/// disposition、不推进阶段、不写墓碑）。
+///
+/// 判定顺序与 [`crate::database::dao::codex_actions::resolve_uia_w4_terminal_conn`]
+/// 的前四步同源（用途行 → 设备/线程 → 冻结原票摘要 → 正文摘要），但：
+///
+/// * 不要求原票未过期（W4 的结案时机本就常在原票截止之后）；只要求
+///   `codex_uia_action_ticket` 里仍有同 action/digest/设备/线程/宿主/路由的
+///   既有票行，证明这张票不是凭空伪造的；
+/// * 调用方必须已确认动作行存在且身份匹配（本函数只核对票据与用途）。
+///
+/// 返回 `false` 表示缺票/错票/身份不符/正文不符/旧用途行未绑定原票——调用方
+/// 必须零写拒绝，不得投影任何正文或状态。
+#[cfg(windows)]
+pub(crate) fn w4_ticket_readonly_verified(
+    conn: &rusqlite::Connection,
+    id: &str,
+    device_id: &str,
+    thread_id: &str,
+    payload_digest: Option<&str>,
+    token: Option<&str>,
+) -> rusqlite::Result<bool> {
+    use crate::database::dao::codex_actions as dao;
+    let Some(purpose) = dao::uia_w4_purpose_conn(conn, id)? else {
+        return Ok(false);
+    };
+    if purpose.device_id != device_id || purpose.thread_id != thread_id {
+        return Ok(false);
+    }
+    // 冻结时绑定原票摘要：旧行（NULL/空）不可回放；同 action 下重新签发的
+    // 另一张票也不能冒用本用途行。
+    let Some(frozen) = purpose
+        .ticket_digest
+        .as_deref()
+        .filter(|digest| !digest.is_empty())
+    else {
+        return Ok(false);
+    };
+    let Some(token) = token.map(str::trim).filter(|token| !token.is_empty()) else {
+        return Ok(false);
+    };
+    let digest = super::codex_uia_scope::ticket_digest(token);
+    if digest != frozen {
+        return Ok(false);
+    }
+    if let Some(payload) = payload_digest {
+        if payload != purpose.payload_digest {
+            return Ok(false);
+        }
+    }
+    // 与结案事务同源的“既有票”核对：同身份的票行必须存在。只 SELECT，不改
+    // disposition、不封印过期票。
+    conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM codex_uia_action_ticket \
+         WHERE action_id=?1 AND digest=?2 AND device_id=?3 AND thread_id=?4 \
+         AND host_id=?5 AND route='desktop_uia')",
+        rusqlite::params![
+            id,
+            digest,
+            device_id,
+            thread_id,
+            super::codex_uia_scope::HOST_ID
+        ],
+        |row| row.get(0),
+    )
+}
+
+/// GET `/codex/action` 原生队列查询的单项结论。
+///
+/// 票据预检的认证失败（`403`）与票据存储/封印失败（`503`）必须与通用读错误
+/// （`500`）区分映射：前者零写、不泄露存在性，后者保持既有通用错误面。
+#[cfg(all(
+    windows,
+    debug_assertions,
+    any(
+        feature = "native-queue-phase1-candidate",
+        feature = "native-queue-reader-tests",
+        feature = "native-queue-e2e",
+        feature = "windows-codex-dev-scope",
+        feature = "windows-codex-native-core",
+        feature = "windows-codex-ordinary-native-dev",
+        test
+    )
+))]
+enum NativeQueueStatusLookup {
+    Projection(serde_json::Value),
+    AuthRevoked,
+    TicketStoreUnavailable,
+    Missing,
+}
+
+/// GET `/codex/action` 的原生队列查询面（T2-3；契约 §3.4）。
+///
+/// * 有 `action_id`：归属（设备/线程/路由/kind）匹配 → 单次只读核对 + 统一投影；
+///   行不存在但携带本设备/本线程的有效已过期原票 → 单事务封印 `expired` 并返回
+///   `200 not_sent (nq_ticket_expired)`；其余一律同形 `404 no_action`；
+/// * 无 `action_id`：`latest_outstanding_native_queue_conn` 发现本设备在该线程的
+///   最新未决动作 → 单次只读核对 + 投影；没有 → `404 no_action`。
+///
+/// 404 分支零写、不建墓碑、不泄露动作是否存在；核对（reconcile）只按持久水位
+/// 做单调阶段推进，绝不执行 CLI、绝不重发。
+#[cfg(all(
+    windows,
+    debug_assertions,
+    any(
+        feature = "native-queue-phase1-candidate",
+        feature = "native-queue-reader-tests",
+        feature = "native-queue-e2e",
+        feature = "windows-codex-dev-scope",
+        feature = "windows-codex-native-core",
+        feature = "windows-codex-ordinary-native-dev",
+        test
+    )
+))]
+async fn native_queue_action_status(
+    st: &Arc<RemoteState>,
+    headers: &HeaderMap,
+    params: &std::collections::HashMap<String, String>,
+    thread: &str,
+) -> Response {
+    // P0-5：M1 候选**或**普通 Windows dev 运行态都允许原动作查询。
+    //
+    // 普通实例没有 M1 单例，但已登记动作的查询必须可用（Task 6 的原动作核对、
+    // 重启后的原路恢复都依赖它）。两条入口共用下方**同一套** device/thread/
+    // ticket 归属投影，因此普通路径不会看到别人的动作。
+    let candidate = super::codex_native_queue::candidate_enabled();
+    #[cfg(all(
+        windows,
+        debug_assertions,
+        any(
+            feature = "windows-codex-ordinary-native-dev",
+            feature = "windows-codex-native-core",
+            test
+        )
+    ))]
+    let ordinary = crate::remote::ordinary_dev_native_send::assembled();
+    #[cfg(not(all(
+        windows,
+        debug_assertions,
+        any(
+            feature = "windows-codex-ordinary-native-dev",
+            feature = "windows-codex-native-core",
+            test
+        )
+    )))]
+    let ordinary = false;
+    if !candidate && !ordinary {
+        return error_body(StatusCode::NOT_FOUND, "no_action", None);
+    }
+    let Some((device_id, _)) = device_identity(st.as_ref(), headers) else {
+        return forbidden_defense();
+    };
+    let thread = thread.trim();
+    if thread.is_empty() {
+        return error_body(StatusCode::NOT_FOUND, "no_action", None);
+    }
+    // M1 候选额外要求线程在候选作用域内；普通实例的归属由下方**账本行**
+    // （device/thread/route）逐行核对，不靠候选 scope。
+    if candidate && !super::api::candidate_scope_allows_session("codex", thread) {
+        return error_body(StatusCode::NOT_FOUND, "no_action", None);
+    }
+    let action_id = match params.get("action_id") {
+        Some(id) if !id.trim().is_empty() => Some(id.trim().to_string()),
+        Some(_) => return bad_request(),
+        None => None,
+    };
+    let now = (st.now_source)();
+    use crate::database::dao::codex_actions as dao;
+    use crate::services::codex_desktop_ipc::types::ControlRoute;
+    let result = st.store.with(|conn| -> rusqlite::Result<NativeQueueStatusLookup> {
+        use NativeQueueStatusLookup::*;
+        let Some(id) = (match action_id.as_deref() {
+            Some(id) => Some(id.to_string()),
+            None => {
+                crate::database::dao::codex_native_queue::latest_outstanding_native_queue_conn(
+                    conn,
+                    &device_id,
+                    thread,
+                )?
+            }
+        }) else {
+            return Ok(Missing);
+        };
+        let Some(row) = dao::get_row(conn, &id)? else {
+            // 动作行不存在：只有「本设备/本线程的有效已过期原票」允许单事务
+            // 封印并回 200 not_sent；其余同形 404（零写、不建墓碑）。
+            if let Some(token) = params
+                .get("action_ticket")
+                .map(String::as_str)
+                .map(str::trim)
+                .filter(|token| !token.is_empty())
+            {
+                let digest = super::codex_native_queue::ticket_digest(token);
+                let identity = dao::NativeQueueTicketIdentity {
+                    action_id: &id,
+                    digest: &digest,
+                    device_id: &device_id,
+                    thread_id: thread,
+                    host_id: super::codex_native_queue::HOST_ID,
+                };
+                // 批准判据按**入口形态**分叉：M1 用隔离根批准文件；普通 Windows dev
+                // 用设备表有效且未吊销（普通实例没有 M1 的批准文件，用 M1 判据必然
+                // `AuthRevoked` ⇒ 误 403）。
+                let approved = |conn: &rusqlite::Connection| {
+                    if candidate {
+                        super::codex_native_queue::is_device_approved_conn(conn, &device_id)
+                    } else {
+                        crate::remote::pairing::device_valid(conn, &device_id, now)
+                    }
+                };
+                let inspected = dao::inspect_or_expire_native_queue_ticket_conn(
+                    conn,
+                    &identity,
+                    &approved,
+                    &*st.now_source,
+                );
+                match inspected {
+                    Ok(dao::NativeQueueTicketInspection::ExpiredNow)
+                    | Ok(dao::NativeQueueTicketInspection::AlreadyExpired) => {
+                        return Ok(Projection(
+                            crate::remote::codex_native_queue_delivery::project_native_queue_expired_not_sent(&id),
+                        ))
+                    }
+                    // 事务内复核发现批准撤销/设备失效：零写、零封印，统一 403。
+                    Ok(dao::NativeQueueTicketInspection::AuthRevoked) => return Ok(AuthRevoked),
+                    Ok(_) => {}
+                    // P2：票据读/封印的存储失败统一 503（绝不 500、绝不伪报 not_sent）。
+                    Err(_) => return Ok(TicketStoreUnavailable),
+                }
+            }
+            return Ok(Missing);
+        };
+        if row.route != ControlRoute::DesktopNativeQueue
+            || row.kind != "send"
+            || row.device_id != device_id
+            || row.thread_id != thread
+        {
+            return Ok(Missing);
+        }
+        let facts =
+            crate::database::dao::codex_native_queue::read_native_queue_action_conn(conn, &id)?;
+        let phase = facts.as_ref().map(|facts| facts.phase);
+        // 对账要跑 reader 子进程（同步等待最长数秒），**不得**在 DB 锁内做。
+        // 这里只判「是否需要」并把当前投影先算出来；对账与重投影在锁外/短事务里。
+        let needs_reconcile = matches!(
+            phase,
+            Some(
+                crate::remote::codex_native_queue_delivery::NativeQueuePhase::QueuedWaiting
+                    | crate::remote::codex_native_queue_delivery::NativeQueuePhase::ObservedInThread
+            )
+        );
+        let projected = crate::remote::codex_native_queue_delivery::project_native_queue_action(
+            conn,
+            &row,
+            facts.as_ref(),
+        );
+        // 不把对账塞进本闭包：把「动作 id + 是否需要」带出去。
+        if needs_reconcile && !matches!(projected, Some(_)) {
+            return Ok(Missing);
+        }
+        if !needs_reconcile {
+            return Ok(match projected {
+                Some(value) => Projection(value),
+                None => Missing,
+            });
+        }
+        Ok(Projection(serde_json::Value::Null))
+    });
+    // [锁外] 对账：reader 子进程**不持任何 DB 锁**。
+    //
+    // 三段式（与 `fast_check_existing` 共用同一内核）：
+    // ① 锁内 `prepare_reconcile_reader`：只读账本，取出 reader 所需参数；
+    // ② 锁外 `read_append()`：起 reader 子进程并同步等待（最长数秒）；
+    // ③ 锁内 `reconcile_native_queue_history_prepared`：消费预取结果，做 CAS 推进。
+    let result = match result {
+        Ok(NativeQueueStatusLookup::Projection(value)) if value.is_null() => {
+            let thread_for_host = thread.to_string();
+            // 测试缝（reader_client / host_facts）是线程局部的：移入 blocking 池前捕获并临时挂载。
+            #[cfg(test)]
+            let test_client = crate::remote::codex_native_queue_identity::capture_reader_port();
+            #[cfg(test)]
+            let test_host = crate::remote::codex_native_queue::test_host_facts();
+            let Ok(host) = tokio::task::spawn_blocking(move || {
+                #[cfg(test)]
+                struct BlockingTestGuard {
+                    prev_host: Option<crate::remote::codex_native_queue::NativeQueueHostFacts>,
+                    prev_client: Option<
+                        std::sync::Arc<
+                            dyn crate::remote::codex_native_queue_reader::reader_client::ReaderClient,
+                        >,
+                    >,
+                }
+                #[cfg(test)]
+                impl Drop for BlockingTestGuard {
+                    fn drop(&mut self) {
+                        crate::remote::codex_native_queue::install_test_host_facts(
+                            self.prev_host.take(),
+                        );
+                        crate::remote::codex_native_queue_reader::reader_client::install_test_reader_client(
+                            self.prev_client.take(),
+                        );
+                    }
+                }
+                #[cfg(test)]
+                let _guard = {
+                    let prev_host = crate::remote::codex_native_queue::test_host_facts();
+                    let prev_client =
+                        crate::remote::codex_native_queue_identity::capture_reader_port();
+                    if test_host.is_some() {
+                        crate::remote::codex_native_queue::install_test_host_facts(test_host);
+                    }
+                    if test_client.is_some() {
+                        crate::remote::codex_native_queue_reader::reader_client::install_test_reader_client(
+                            test_client,
+                        );
+                    }
+                    BlockingTestGuard {
+                        prev_host,
+                        prev_client,
+                    }
+                };
+                crate::remote::codex_native_queue::reconciliation_host_facts(&thread_for_host)
+            })
+            .await
+            else {
+                return error_body(StatusCode::INTERNAL_SERVER_ERROR, "internal", None);
+            };
+            // ① 锁内准备（短读，零 reader）。
+            let prepared = match st.store.with(|conn| {
+                let id = match action_id.as_deref() {
+                    Some(id) => Some(id.to_string()),
+                    None => crate::database::dao::codex_native_queue::latest_outstanding_native_queue_conn(
+                        conn,
+                        &device_id,
+                        thread,
+                    )?,
+                };
+                let Some(id) = id else {
+                    return Ok(None);
+                };
+                crate::remote::codex_native_queue_delivery::prepare_reconcile_reader(
+                    conn,
+                    &id,
+                    host.host_generation.as_deref(),
+                    crate::remote::codex_native_queue_delivery::reconcile_busy_from_host(&host),
+                )
+                .map(|inputs| inputs.map(|inputs| (id, inputs)))
+            }) {
+                Ok(Some(pair)) => pair,
+                Ok(None) => return error_body(StatusCode::NOT_FOUND, "no_action", None),
+                Err(_) => return error_body(StatusCode::INTERNAL_SERVER_ERROR, "internal", None),
+            };
+            let (id, inputs) = prepared;
+            // ② 锁外 reader（移入 blocking 池，不占住 Tokio async worker）。
+            #[cfg(test)]
+            let test_client = crate::remote::codex_native_queue_identity::capture_reader_port();
+            let Ok(append) =
+                tokio::task::spawn_blocking(move || {
+                    #[cfg(test)]
+                    struct BlockingClientGuard(
+                        Option<
+                            std::sync::Arc<
+                                dyn crate::remote::codex_native_queue_reader::reader_client::ReaderClient,
+                            >,
+                        >,
+                    );
+                    #[cfg(test)]
+                    impl Drop for BlockingClientGuard {
+                        fn drop(&mut self) {
+                            crate::remote::codex_native_queue_reader::reader_client::install_test_reader_client(
+                                self.0.take(),
+                            );
+                        }
+                    }
+                    #[cfg(test)]
+                    let _guard = {
+                        let prev =
+                            crate::remote::codex_native_queue_identity::capture_reader_port();
+                        if test_client.is_some() {
+                            crate::remote::codex_native_queue_reader::reader_client::install_test_reader_client(
+                                test_client,
+                            );
+                        }
+                        BlockingClientGuard(prev)
+                    };
+                    inputs.read_append()
+                })
+                .await
+            else {
+                return error_body(StatusCode::INTERNAL_SERVER_ERROR, "internal", None);
+            };
+            // ③ 锁内消费预取结果 + CAS + 重投影。
+            match st.store.with(|conn| {
+                crate::remote::codex_native_queue_delivery::reconcile_native_queue_history_prepared(
+                    conn,
+                    &id,
+                    host.host_generation.as_deref(),
+                    crate::remote::codex_native_queue_delivery::reconcile_busy_from_host(&host),
+                    now,
+                    Some(append),
+                )
+            }) {
+                Ok(_) => st.store.with(|conn| {
+                    let row = crate::database::dao::codex_actions::get_row(conn, &id)?;
+                    let facts = crate::database::dao::codex_native_queue::read_native_queue_action_conn(conn, &id)?;
+                    Ok(match row {
+                        Some(row) => crate::remote::codex_native_queue_delivery::project_native_queue_action(
+                            conn,
+                            &row,
+                            facts.as_ref(),
+                        )
+                        .map(NativeQueueStatusLookup::Projection)
+                        .unwrap_or(NativeQueueStatusLookup::Missing),
+                        None => NativeQueueStatusLookup::Missing,
+                    })
+                }),
+                Err(error) => Err(error),
+            }
+        }
+        other => other,
+    };
+    match result {
+        Ok(NativeQueueStatusLookup::Projection(value)) => json_no_store(StatusCode::OK, value),
+        Ok(NativeQueueStatusLookup::AuthRevoked) => forbidden_defense(),
+        Ok(NativeQueueStatusLookup::TicketStoreUnavailable) => {
+            super::codex_native_queue::store_unavailable_response()
+        }
+        Ok(NativeQueueStatusLookup::Missing) => {
+            error_body(StatusCode::NOT_FOUND, "no_action", None)
+        }
+        Err(_) => error_body(StatusCode::INTERNAL_SERVER_ERROR, "internal", None),
+    }
+}
 pub async fn action_status(
     State(st): State<Arc<RemoteState>>,
     headers: HeaderMap,
     Query(params): Query<std::collections::HashMap<String, String>>,
 ) -> Response {
-    let Some(action_id) = params
-        .get("action_id")
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-    else {
-        return bad_request();
+    // 双开误配纵深：任何查询/业务分流之前统一 503（gate 已最前置拦截）。
+#[cfg(all(
+    windows,
+    debug_assertions,
+    any(
+        feature = "native-queue-phase1-candidate",
+        feature = "native-queue-reader-tests",
+        feature = "native-queue-e2e",
+        feature = "windows-codex-dev-scope",
+        feature = "windows-codex-native-core",
+        feature = "windows-codex-ordinary-native-dev",
+        test
+    )
+))]
+    if let Some(response) = super::api::nq_candidate_conflict_response() {
+        return response;
+    }
+    // T2-3：原生队列授权查询面（`nq_thread_id`，契约 §3.4）。
+    #[cfg(all(
+        windows,
+        debug_assertions,
+        any(
+            feature = "native-queue-phase1-candidate",
+            feature = "native-queue-reader-tests",
+            feature = "native-queue-e2e",
+            feature = "windows-codex-dev-scope",
+            feature = "windows-codex-native-core",
+            feature = "windows-codex-ordinary-native-dev",
+            test
+        )
+    ))]
+    if let Some(thread) = params.get("nq_thread_id") {
+        return native_queue_action_status(&st, &headers, &params, thread).await;
+    }
+    // 家族未编入（普通 Windows debug/release、非 Windows）：本候选不编译，保持
+    // 同形 404，不泄露原生队列动作是否存在。
+    #[cfg(not(all(
+    windows,
+    debug_assertions,
+    any(
+        feature = "native-queue-phase1-candidate",
+        feature = "native-queue-reader-tests",
+        feature = "native-queue-e2e",
+        feature = "windows-codex-dev-scope",
+        feature = "windows-codex-native-core",
+        feature = "windows-codex-ordinary-native-dev",
+        test
+    )
+)))]
+    if params.contains_key("nq_thread_id") {
+        return error_body(StatusCode::NOT_FOUND, "no_action", None);
+    }
+    // 原生队列候选下：`uia_thread_id` 查询面不属于本候选 → 一律同形 404
+    // （与 UIA 隔离同构，零写、不泄露存在性）。
+#[cfg(all(
+    windows,
+    debug_assertions,
+    any(
+        feature = "native-queue-phase1-candidate",
+        feature = "native-queue-reader-tests",
+        feature = "native-queue-e2e",
+        feature = "windows-codex-dev-scope",
+        feature = "windows-codex-native-core",
+        feature = "windows-codex-ordinary-native-dev",
+        test
+    )
+))]
+    if crate::remote::codex_native_queue::candidate_enabled()
+        && params.contains_key("uia_thread_id")
+    {
+        return error_body(StatusCode::NOT_FOUND, "no_action", None);
+    }
+    let action_id = match params.get("action_id") {
+        Some(id) if !id.trim().is_empty() => Some(id.trim().to_string()),
+        Some(_) => return bad_request(),
+        None if params.contains_key("uia_thread_id") => None,
+        None => return bad_request(),
     };
     let Some((device_id, _)) = device_identity(st.as_ref(), &headers) else {
         return forbidden_defense();
     };
+    // 先按已存路由和设备归属取原动作；UIA 缺原线程不得回落通用查询。
+    use crate::database::dao::codex_actions as dao;
+    use crate::services::codex_desktop_ipc::types::ControlRoute;
+    // 无 `nq_thread_id` 命中 `route='desktop_native_queue'` 的行：所有模式一律
+    // 404 `no_action`（与 `:4672` 对 `DesktopUia` 隔离同构；T2 才开放该协议）。
+    if let Some(id) = action_id.as_deref() {
+        match st.store.with(|conn| dao::get_row(conn, id)) {
+            Ok(Some(row)) if row.route == ControlRoute::DesktopNativeQueue => {
+                return error_body(StatusCode::NOT_FOUND, "no_action", None)
+            }
+            Err(_) => return error_body(StatusCode::INTERNAL_SERVER_ERROR, "internal", None),
+            _ => {}
+        }
+    }
+    let thread = params.get("uia_thread_id");
+    if let Some(thread) = thread {
+        if !super::api::candidate_scope_allows_session("codex", thread) {
+            return error_body(StatusCode::NOT_FOUND, "no_action", None);
+        }
+        // T6-W1（复审 P0-3）：A-only 下非 A 线程的 GET 一律零写。必须在
+        // `resolve_expired_uia_action_conn` / `resolve_uia_w4_terminal_conn`
+        // 等任何写事务之前分流：
+        // * 同一设备/线程/路由、且（若为 W4 用途行）冻结原票摘要核对通过的动作
+        //   → 只做纯读投影回放（不推进阶段、不封印原票、不写 disposition、不结案）；
+        // * 无行，或行存在但请求方无权（设备/线程/路由不符）或 W4 原票核对失败
+        //   → **一律同形 404 `no_action`**（同状态码、同 body）：不落墓碑、不写
+        //   disposition、不泄露动作是否存在。手机收到普通 404 保留恢复锚、不重发。
+        // 线程发现分支（无 action_id）本来就只读，保持既有查询。
+        // 非 Windows 的 A-only 恒为 Off，本判据恒 false，零行为差异。
+        if super::codex_uia_scope::a_only_target_refusal(thread).is_some() {
+            if let Some(id) = action_id.as_ref() {
+                // 只读核对：无行与「行存在但无权」收敛为同一个 None（同形 404，
+                // 不给存在性预言机）；合法所属动作才回放既有投影。
+                let projected =
+                    st.store
+                        .with(|conn| -> rusqlite::Result<Option<serde_json::Value>> {
+                            let Some(row) = dao::get_row(conn, id)? else {
+                                return Ok(None);
+                            };
+                            if row.device_id != device_id
+                                || row.thread_id != *thread
+                                || row.kind != "send"
+                                || row.route != ControlRoute::DesktopUia
+                            {
+                                return Ok(None);
+                            }
+                            // T6-W1（复审 P0-3 第二轮）：W4 用途行只认冻结原票。
+                            // 只读核对（不调用会写 disposition 的结案事务）；缺票/
+                            // 错票/正文不符 → 404 no_action，不投影正文或状态；通过
+                            // 则纯读投影既有行（不推进阶段、不结案）。
+                            #[cfg(windows)]
+                            if dao::uia_w4_purpose_conn(conn, id)?.is_some()
+                                && !w4_ticket_readonly_verified(
+                                    conn,
+                                    id,
+                                    &device_id,
+                                    thread,
+                                    Some(row.payload_hash.as_str()),
+                                    params.get("action_ticket").map(String::as_str),
+                                )?
+                            {
+                                return Ok(None);
+                            }
+                            uia_action_projection(conn, &row).map(Some)
+                        });
+                return match projected {
+                    Ok(Some(value)) => json_no_store(StatusCode::OK, value),
+                    Ok(None) => error_body(StatusCode::NOT_FOUND, "no_action", None),
+                    Err(_) => error_body(StatusCode::INTERNAL_SERVER_ERROR, "internal", None),
+                };
+            }
+        }
+        let result = st.store.with(|conn| -> rusqlite::Result<Option<serde_json::Value>> {
+            if let Some(id) = action_id.as_ref() {
+                if let Some(row) = dao::get_row(conn, id)? {
+                    if row.device_id != device_id || row.thread_id != *thread
+                        || row.kind != "send" || row.route != ControlRoute::DesktopUia {
+                        return Ok(None);
+                    }
+                    #[cfg(windows)]
+                    if let Some(purpose) = dao::uia_w4_purpose_conn(conn, id)? {
+                        if row.payload_hash != purpose.payload_digest { return Ok(None); }
+                        let Some(token) = params.get("action_ticket") else { return Ok(None) };
+                        let digest = super::codex_uia_scope::ticket_digest(token);
+                        let ticket = dao::UiaTicketIdentity { action_id: id, digest: &digest,
+                            device_id: &device_id, thread_id: thread, host_id: super::codex_uia_scope::HOST_ID };
+                        let name = crate::remote::pairing::device_name(conn, &device_id);
+                        return match dao::resolve_uia_w4_terminal_conn(conn, &ticket, None, &name,
+                            "uia_prepare_expired", crate::services::codex_control::queue::now_ms())? {
+                            dao::UiaW4Resolution::Settled | dao::UiaW4Resolution::Existing => {
+                                match dao::get_row(conn, id)? {
+                                    Some(row) => uia_action_projection(conn, &row).map(Some),
+                                    None => Ok(None),
+                                }
+                            }
+                            dao::UiaW4Resolution::Active if row.state != crate::services::codex_desktop_ipc::types::ActionState::Reserved => {
+                                uia_action_projection(conn, &row).map(Some)
+                            }
+                            dao::UiaW4Resolution::Active => Ok(Some(serde_json::json!({
+                                "actionId": id, "route": "desktop_uia", "status": "desktop_uia_in_progress",
+                                "state": "reserved", "position": null, "receipt": null,
+                                "draftMayBeKept": true, "needsDesktopConfirmation": false,
+                            }))),
+                            _ => Ok(None),
+                        };
+                    }
+                    return uia_action_projection(conn, &row).map(Some);
+                }
+                if let Some(token) = params.get("action_ticket") {
+                    let digest = super::codex_uia_scope::ticket_digest(token);
+                    let ticket = dao::UiaTicketIdentity { action_id:id, digest:&digest,
+                        device_id:&device_id, thread_id:thread, host_id:super::codex_uia_scope::HOST_ID };
+                    let now = crate::services::codex_control::queue::now_ms();
+                    // 先走统一判定：带 W4 用途行的动作只在同一事务内按用途/原票/
+                    // 冻结摘要结案（或报处理中）；无用途行才保持原有“过期原票”
+                    // 封印行为。错票/缺票零写，绝不先写“从未登记”。
+                    #[cfg(windows)]
+                    {
+                        let device_name = crate::remote::pairing::device_name(conn, &device_id);
+                        match dao::resolve_expired_uia_action_conn(
+                            conn,
+                            &ticket,
+                            None,
+                            &device_name,
+                            "uia_prepare_expired",
+                            now,
+                        )? {
+                            dao::UiaExpiredResolution::NeverRegistered => {
+                                return Ok(Some(serde_json::json!({"actionId":id,"route":"desktop_uia",
+                                    "status":"desktop_uia_not_touched","reasonCode":"uia_action_never_registered",
+                                    "state":"rejected","position":null,"receipt":{"actionId":id,"route":"desktop_uia",
+                                    "delivery":"not_sent","reasonCode":"uia_action_never_registered"}})));
+                            }
+                            // W4 已结案或未触发封印：回读既有行并按同一投影回放
+                            // （与 POST 完全同形）。POST 可能在首次读与事务之间获胜。
+                            dao::UiaExpiredResolution::W4Settled
+                            | dao::UiaExpiredResolution::NotSealed => {
+                                if let Some(row) = dao::get_row(conn, id)? {
+                                    if row.device_id == device_id && row.thread_id == *thread
+                                        && row.kind == "send" && row.route == ControlRoute::DesktopUia {
+                                        return uia_action_projection(conn, &row).map(Some);
+                                    }
+                                }
+                            }
+                            // W4 用途仍有效：不得冒充未登记，也不得封印原票。
+                            dao::UiaExpiredResolution::W4Active => {
+                                return Ok(Some(serde_json::json!({
+                                    "actionId": id, "route": "desktop_uia",
+                                    "status": "desktop_uia_in_progress", "reasonCode": null,
+                                    "state": "reserved", "position": null, "receipt": null,
+                                    "draftMayBeKept": true, "needsDesktopConfirmation": false,
+                                })));
+                            }
+                            // 错票/缺票/身份不符/旧行未绑定：零写，保守 404。
+                            dao::UiaExpiredResolution::Invalid => return Ok(None),
+                        }
+                    }
+                    #[cfg(not(windows))]
+                    {
+                        // 非 Windows 没有 W4 候选写入方：保持原有封印/回放行为。
+                        if dao::close_expired_uia_ticket_conn(conn, &ticket, now)? {
+                            return Ok(Some(serde_json::json!({"actionId":id,"route":"desktop_uia",
+                                "status":"desktop_uia_not_touched","reasonCode":"uia_action_never_registered",
+                                "state":"rejected","position":null,"receipt":{"actionId":id,"route":"desktop_uia",
+                                "delivery":"not_sent","reasonCode":"uia_action_never_registered"}})));
+                        }
+                        if let Some(row) = dao::get_row(conn, id)? {
+                            if row.device_id == device_id && row.thread_id == *thread
+                                && row.kind == "send" && row.route == ControlRoute::DesktopUia {
+                                return uia_action_projection(conn, &row).map(Some);
+                            }
+                        }
+                    }
+                }
+                return Ok(None);
+            }
+            let mut stmt = conn.prepare("SELECT action_id FROM codex_actions WHERE device_id=?1 AND thread_id=?2
+                AND route='desktop_uia' AND kind='send' AND compat_outstanding=1
+                AND barrier_force_released_at IS NULL ORDER BY seq DESC")?;
+            let ids = stmt.query_map(rusqlite::params![device_id, thread], |r| r.get::<_, String>(0))?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            let mut actions = Vec::with_capacity(ids.len());
+            for id in ids {
+                if let Some(row) = dao::get_row(conn, &id)? {
+                    // W4 只能凭原票核对；线程发现没有票据，不能创建无票动作锚。
+                    // 发送信息仍通过未决屏障向手机报告 uia_action_unresolved。
+                    #[cfg(windows)]
+                    if dao::uia_w4_purpose_conn(conn, &id)?.is_some() {
+                        continue;
+                    }
+                    let mut body = uia_action_projection(conn, &row)?;
+                    body["uiaDiscovered"] = serde_json::json!(true);
+                    actions.push(body);
+                }
+            }
+            let Some(mut first) = actions.first().cloned() else { return Ok(None) };
+            first["uiaActions"] = serde_json::json!(actions);
+            Ok(Some(first))
+        });
+        return match result {
+            Ok(Some(value)) => json_no_store(StatusCode::OK, value),
+            Ok(None) => error_body(StatusCode::NOT_FOUND, "no_action", None),
+            Err(_) => error_body(StatusCode::INTERNAL_SERVER_ERROR, "internal", None),
+        };
+    }
+    let Some(action_id) = action_id else {
+        return bad_request();
+    };
+    let candidate = super::codex_uia_scope::blocks_attachment_upload() || {
+        #[cfg(all(
+            windows,
+            debug_assertions,
+            any(
+                feature = "native-queue-phase1-candidate",
+                feature = "native-queue-reader-tests",
+                feature = "native-queue-e2e",
+                feature = "windows-codex-dev-scope",
+                feature = "windows-codex-native-core",
+                feature = "windows-codex-ordinary-native-dev",
+                test
+            )
+        ))]
+        {
+            // NQ 候选同样把通用查询收窄到本设备 + 批准线程 A + `DesktopIpc`。
+            crate::remote::codex_native_queue::candidate_enabled()
+        }
+        #[cfg(not(all(
+            windows,
+            debug_assertions,
+            any(
+                feature = "native-queue-phase1-candidate",
+                feature = "native-queue-reader-tests",
+                feature = "native-queue-e2e",
+                feature = "windows-codex-dev-scope",
+                feature = "windows-codex-native-core",
+                feature = "windows-codex-ordinary-native-dev",
+                test
+            )
+        )))]
+        {
+            false
+        }
+    };
+    match st.store.with(|conn| dao::get_row(conn, &action_id)) {
+        Ok(Some(row)) if row.route == ControlRoute::DesktopUia => {
+            return error_body(StatusCode::NOT_FOUND, "no_action", None)
+        }
+        Ok(Some(row))
+            if candidate
+                && (row.route != ControlRoute::DesktopIpc
+                    || row.device_id != device_id
+                    || !super::api::candidate_scope_allows_session("codex", &row.thread_id)) =>
+        {
+            return error_body(StatusCode::NOT_FOUND, "no_action", None);
+        }
+        Ok(None) if candidate => return error_body(StatusCode::NOT_FOUND, "no_action", None),
+        Err(_) => return error_body(StatusCode::INTERNAL_SERVER_ERROR, "internal", None),
+        _ => {}
+    }
     let view = st
         .codex_control
         .router
@@ -4628,6 +5830,18 @@ pub async fn action_verify(
     };
     if view.is_none() {
         return error_body(StatusCode::NOT_FOUND, "no_action", None);
+    }
+    let uia = st.store.with(|conn| {
+        crate::database::dao::codex_actions::get_row(conn, &action_id).map(|row| {
+            row.is_some_and(|row| {
+                row.route == crate::services::codex_control::ControlRoute::DesktopUia
+            })
+        })
+    });
+    match uia {
+        Ok(false) => {}
+        Ok(true) => return error_body(StatusCode::CONFLICT, "uia_status_only", None),
+        Err(_) => return error_body(StatusCode::INTERNAL_SERVER_ERROR, "internal", None),
     }
     let requested_action_id = action_id.clone();
     let action_id = match store.canonical_batch_action_id(&action_id) {

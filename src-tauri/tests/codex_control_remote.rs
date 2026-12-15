@@ -6365,7 +6365,13 @@ async fn p11_residual_barrier_does_not_freeze_queue_relay() {
 //   - 重启后 `reserved` 变 `unknown`，恢复成"可能已碰编辑器"而不是"零副作用"；
 //   - 同 ID 换载荷 / 换设备 / 换线程必须被拒；
 //   - 旧 `desktop_ipc` 未决行不能被 AX 顶掉。
+//
+// `codex_desktop_ax_ledger` 是 macOS 专属模块（`services/mod.rs` 里按平台 cfg
+// 编掉）。这里必须同条件挂门：PR #212 的 Windows 构建红灯就是这处无条件引用
+// 造成的 E0432。只约束本模块，不跳过文件里的其它跨平台用例，也不删除 Mac
+// 侧覆盖，更不为让测试通过把 Mac AX provider 编进 Windows。
 // ============================================================
+#[cfg(target_os = "macos")]
 mod ax_ledger {
     use super::*;
     use multi_agents_manager_lib::services::codex_desktop_ax_ledger::SqliteActionJournal;
