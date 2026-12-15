@@ -431,6 +431,127 @@ pub fn init(conn: &Connection) -> Result<(), rusqlite::Error> {
         --     在真正 write_all 前以单条 CAS 原子取得——这是「取得首次写出权」的
         --     线性化点；此后人工继续的撤销 CAS 必输，按 §6.2 只收尾取证不建后继）。
         -- 两态竞争靠同表单语句 UPSERT+WHERE 的 SQLite 写串行化保证原子（无中间窗口）。
+        CREATE TABLE IF NOT EXISTS codex_uia_action_ticket (
+            action_id TEXT PRIMARY KEY,
+            digest TEXT NOT NULL UNIQUE,
+            device_id TEXT NOT NULL,
+            thread_id TEXT NOT NULL,
+            host_id TEXT NOT NULL,
+            route TEXT NOT NULL CHECK (route = 'desktop_uia'),
+            expires_at INTEGER NOT NULL,
+            disposition TEXT CHECK (disposition IN ('registered', 'expired'))
+        );
+        -- W4 本机验拒发用途冻结（2026-12-04 复审 Important A）：prepare 在真正写
+        -- 桌面稿前写入，进程重启/正文不符/绑定前过期后仍以本行为权威用途，同一
+        -- action 的 POST 只能走零写结案，绝不回落普通 UIA 发送链。行只由本机显式
+        -- prepare 且批准设备/线程匹配时写入；不随票据诈骗请求改写（幂等只读）。
+        CREATE TABLE IF NOT EXISTS codex_uia_w4_purpose (
+            action_id      TEXT PRIMARY KEY,
+            device_id      TEXT NOT NULL,
+            thread_id      TEXT NOT NULL,
+            host_id        TEXT NOT NULL,
+            payload_digest TEXT NOT NULL,
+            -- 冻结时原票的摘要（2026-12-04 复审 P1-C）：同一 action/设备/线程下
+            -- 重新签发的另一张票不能结案本用途行。旧行（NULL）= 未绑定，旧行
+            -- 不得凭旧票结案。
+            ticket_digest  TEXT,
+            -- T6 P1-1：手机 bind 登记的原草稿元组（可空，旧行 NULL 保持占用、
+            -- 不反推、不可再认领/授权 prepare/clear；只允许原权限只读回放既存终态）。
+            -- draft_generation 为手机生成的不透明草稿代际；draft_revision 为代内版本；
+            -- purpose_revision 为服务端用途 CAS 修订（首次绑定后不可覆写）。
+            draft_generation TEXT,
+            draft_revision   INTEGER,
+            purpose_revision INTEGER,
+            expires_at     INTEGER NOT NULL,
+            purpose        TEXT NOT NULL CHECK (purpose = 'w4_verify_refusal'),
+            created_at     INTEGER NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS codex_uia_action_phase (
+            action_id TEXT PRIMARY KEY REFERENCES codex_actions(action_id) ON DELETE CASCADE,
+            phase TEXT NOT NULL CHECK (phase IN (
+                'registered', 'navigated', 'about_to_fill', 'filled',
+                'about_to_submit', 'submit_attempted'
+            ))
+        );
+        CREATE TABLE IF NOT EXISTS codex_uia_submit_evidence (
+            action_id TEXT PRIMARY KEY REFERENCES codex_actions(action_id) ON DELETE CASCADE,
+            evidence_json TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS codex_uia_navigation_attempt (
+            action_id TEXT PRIMARY KEY REFERENCES codex_actions(action_id) ON DELETE CASCADE
+        );
+        CREATE TABLE IF NOT EXISTS codex_uia_not_edited (
+            action_id TEXT PRIMARY KEY REFERENCES codex_actions(action_id) ON DELETE CASCADE,
+            navigation_may_have_occurred INTEGER NOT NULL CHECK (navigation_may_have_occurred IN (0,1))
+        );
+        CREATE TABLE IF NOT EXISTS codex_uia_terminal_projection (
+            action_id TEXT PRIMARY KEY REFERENCES codex_actions(action_id) ON DELETE CASCADE,
+            receipt_json TEXT NOT NULL
+        );
+        CREATE TRIGGER IF NOT EXISTS codex_uia_preserve_terminal_projection
+        AFTER UPDATE OF receipt_json ON codex_actions
+        WHEN NEW.route = 'desktop_uia' AND NEW.receipt_json IS NOT NULL
+            AND (NEW.state IN ('rejected','cancelled') OR
+                (NEW.state='accepted' AND json_extract(NEW.receipt_json,'$.reasonCode')='desktop_uia_observed'))
+        BEGIN
+            INSERT OR IGNORE INTO codex_uia_terminal_projection(action_id,receipt_json)
+            VALUES (NEW.action_id,NEW.receipt_json);
+        END;
+        -- F0 置前副作用事实：与 phase 分开存。单值 phase 会被后续阶段推进覆盖，
+        -- 而「可能已置前」是独立事实，必须跨导航/改稿/提交与保留期墓碑保留。
+        -- 写入发生在 SetForegroundWindow 之前（记录成功的一方可调用一次）。
+        CREATE TABLE IF NOT EXISTS codex_uia_foreground_attempt (
+            action_id    TEXT PRIMARY KEY REFERENCES codex_actions(action_id) ON DELETE CASCADE,
+            attempted_at INTEGER NOT NULL
+        );
+        -- ===== Windows 官方 Codex App 原生队列第一阶段（默认关闭的独立隔离候选）=====
+        -- 票据方案裁决（契约 §2.2）：独立持久表，不改 codex_uia_action_ticket 的
+        -- CHECK (route='desktop_uia')。明文 token 绝不落库，仅存域分离 SHA-256。
+        CREATE TABLE IF NOT EXISTS codex_native_queue_ticket (
+            action_id        TEXT PRIMARY KEY,
+            digest           TEXT NOT NULL UNIQUE,
+            device_id        TEXT NOT NULL,
+            thread_id        TEXT NOT NULL,
+            host_id          TEXT NOT NULL,
+            host_generation  TEXT NOT NULL,
+            package_version  TEXT NOT NULL,
+            cli_version      TEXT NOT NULL,
+            route            TEXT NOT NULL CHECK (route = 'desktop_native_queue'),
+            expires_at       INTEGER NOT NULL,
+            disposition      TEXT CHECK (disposition IN ('registered', 'expired'))
+        );
+        -- 原生队列动作持久事实（与 codex_actions 一对一；三读取入口共用同一投影源）。
+        -- 细分阶段落本表 phase；codex_actions.state 保持既有 6 态不变。
+        CREATE TABLE IF NOT EXISTS codex_native_queue_actions (
+            action_id                TEXT PRIMARY KEY REFERENCES codex_actions(action_id) ON DELETE CASCADE,
+            ticket_digest            TEXT NOT NULL,
+            host_generation          TEXT NOT NULL,
+            package_version          TEXT NOT NULL,
+            cli_version              TEXT NOT NULL,
+            cli_path_digest          TEXT NOT NULL,
+            rollout_path_digest      TEXT NOT NULL,
+            watermark_json           TEXT NOT NULL,
+            phase                    TEXT NOT NULL CHECK (phase IN (
+                                        'about_to_spawn',
+                                        'not_sent',
+                                        'queued_waiting',
+                                        'observed_in_thread',
+                                        'replied_completed',
+                                        'unknown'
+                                     )),
+            might_have_submitted     INTEGER NOT NULL CHECK (might_have_submitted IN (0, 1)),
+            cli_queue_id             TEXT,
+            cli_exit_code            INTEGER,
+            observed_user_record_end INTEGER,
+            observed_turn_id         TEXT,
+            replied_record_end       INTEGER,
+            reason_code              TEXT,
+            created_at               INTEGER NOT NULL,
+            updated_at               INTEGER NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_codex_nq_actions_phase
+            ON codex_native_queue_actions(phase, updated_at);
+
         CREATE TABLE IF NOT EXISTS codex_write_revoke (
             action_id  TEXT PRIMARY KEY,
             revoked_at INTEGER,

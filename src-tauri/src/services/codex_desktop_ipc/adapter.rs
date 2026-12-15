@@ -2171,6 +2171,19 @@ impl DesktopIpcAdapter {
         self.profile_send_capable_opt().unwrap_or(false)
     }
 
+    /// **本连接档位的发送能力是否已取证**（严格判据）。
+    ///
+    /// 与 [`Self::profile_send_capable`] 的区别：后者是「最近一次建连档位的 send
+    /// 位快照」，未知 build 的兼容档同样为 true；本方法要求证据档为**已取证**
+    /// （`Shipped`）且该档位 `send` 为真。供总纲 D24(d)「IPC 发送能力已证」使用。
+    ///
+    /// 读「最近一次成功建连的证据档」而非当前 profile：断链会把当前 profile 回落
+    /// `closed`，但已取证 build 的档位历史不得因此失忆（与 DTO 的 shipped 判定同源）。
+    pub fn send_capability_proven(&self) -> bool {
+        self.last_resolved_evidence_opt() == Some(super::profile::EvidenceLevel::Shipped)
+            && self.profile_send_capable_opt() == Some(true)
+    }
+
     /// 同上的 `Option` 形态（`None` = 本进程还没成功建连过；send_gate_static 用它
     /// 区分「从未取证」与「取证过但档位无写」）。
     pub fn profile_send_capable_opt(&self) -> Option<bool> {
@@ -6588,6 +6601,28 @@ impl DesktopIpcAdapter {
     ///
     /// #172/T9a：镜像锁**之外**再盖探测只读事实（盖章要读账本/单飞器，不得持镜像锁）。
     pub async fn projection(&self, key: &ThreadKey) -> ThreadProjection {
+        self.projection_with_persist(key, true).await
+    }
+
+    /// 纯读投影（准入读专用）：与 [`projection`] 同一内容，但**不**写穿任何
+    /// 持久提示（复审 P1-3：NQ 候选的 IPC 准入读不得产生持久写入）。
+    ///
+    /// 先同步装载 pause/adapt 各一次（与 `projection_for_admission` 同纪律），
+    /// 再走只读投影；题目显示缓存只读、不落库。
+    pub(crate) async fn projection_read_only_for_admission(
+        &self,
+        key: &ThreadKey,
+    ) -> ThreadProjection {
+        self.refresh_pause_fact(key);
+        self.refresh_adapt_fact();
+        self.projection_with_persist(key, false).await
+    }
+
+    async fn projection_with_persist(
+        &self,
+        key: &ThreadKey,
+        persist_hints: bool,
+    ) -> ThreadProjection {
         self.ensure_question_display(key).await;
         // T3 红测缝：进入临界区前插窗（生产恒 None 直通）。修复后内容读取在临界
         // 区内，本缝只验证「窗口内完成翻转+重发布」的定序不再产生旧内容新序号。
@@ -6701,10 +6736,13 @@ impl DesktopIpcAdapter {
         let p = self.stamp_queue_pause(key, p);
         let p = self.stamp_probe_status(p);
         // R18：题目事实写穿持久提示（仅变化时落库；重启后未加载的题有占位）。
-        if let Some(hint) = hint_observation {
-            // A2.2/T8 + A3.1/T9：写穿入队单 worker——投影/GET 路径不等待提交
-            //（慢库合同），durable 在 worker 内有界批次/退避收敛。
-            self.enqueue_persist_authorized_hints(hint);
+        // 准入纯读投影（persist_hints=false）绝不入队任何持久写入（复审 P1-3）。
+        if persist_hints {
+            if let Some(hint) = hint_observation {
+                // A2.2/T8 + A3.1/T9：写穿入队单 worker——投影/GET 路径不等待提交
+                //（慢库合同），durable 在 worker 内有界批次/退避收敛。
+                self.enqueue_persist_authorized_hints(hint);
+            }
         }
         p
     }

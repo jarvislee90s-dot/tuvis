@@ -199,7 +199,12 @@ fn push_autostart_item<'a, R: Runtime>(
     owned: &'a mut Vec<CheckMenuItem<R>>,
     label: &str,
 ) -> Result<(), String> {
-    let checked = app.autolaunch().is_enabled().unwrap_or(false);
+    // P1-1：容错读取——生产已注册 tauri-plugin-autostart 时行为与
+    // `app.autolaunch()` 100% 等价；测试 `MockRuntime` 未注册该插件时不 panic。
+    let checked = app
+        .try_state::<tauri_plugin_autostart::AutoLaunchManager>()
+        .and_then(|mgr| mgr.is_enabled().ok())
+        .unwrap_or(false);
     let item = CheckMenuItem::with_id(app, "autostart", label, true, checked, None::<&str>)
         .map_err(|e| e.to_string())?;
     owned.push(item);
@@ -482,7 +487,7 @@ pub fn update_tray_status(
 
 /// 兜底重建（无前端语境的调用方：session.rs 计数启发式 / 托盘翻转后自刷新）：
 /// 沿用最近一次前端下发的标签集（TrayLabels），首次（无持久化值）用中文默认
-pub fn update_tray_with_presets(app: &AppHandle) -> Result<(), String> {
+pub fn update_tray_with_presets<R: Runtime>(app: &AppHandle<R>) -> Result<(), String> {
     let labels = saved_tray_labels();
     update_tray_with_presets_labeled(app, &labels)
 }

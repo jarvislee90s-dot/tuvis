@@ -6,22 +6,31 @@ use crate::session::SessionsResponse;
 use tauri::Emitter;
 
 #[tauri::command]
-pub async fn get_all_sessions(app: tauri::AppHandle) -> SessionsResponse {
-    // 读扫描总线的成功快照（常驻扫描线程见 adapter::scan_bus::start）；冷启动尚无首个
-    // 成功快照时等待发布，不能把初始化中的 degraded 空结果当成真实空列表。spawn_blocking
-    // 保证等待和兜底扫描（sysinfo 全进程刷新 + 各工具文件解析，dsh 冷启动数秒）不占主线程。
-    // 托盘状态已迁入扫描线程
-    // （常驻线程内部 update_tray），命令层只剩预设刷新这类轻量 UI 操作
-    let response = tauri::async_runtime::spawn_blocking(crate::adapter::scan_bus::current_or_scan)
-        .await
-        .unwrap_or_else(|e| {
-            ::log::error!("会话快照读取任务异常: {e}");
-            SessionsResponse {
-                sessions: Vec::new(),
-                total_count: 0,
-                waiting_count: 0,
-            }
-        });
+pub async fn get_all_sessions<R: tauri::Runtime>(app: tauri::AppHandle<R>) -> SessionsResponse {
+    // P1-1：NQ 生产候选（Windows 候选运行态已建立）必须先分流到 A 专用源，绝不触发
+    // 通用历史扫描（B / 其它工具正文零打开）。普通实例、Mac AX、历史 UIA 候选
+    // `nq_a_session_source()` 恒 None，逐字沿用下方扫描总线路径。
+    let response = match crate::remote::nq_a_session_source() {
+        Some(response) => response,
+        None => {
+            // 读扫描总线的成功快照（常驻扫描线程见 adapter::scan_bus::start）；冷启动尚无首个
+            // 成功快照时等待发布，不能把初始化中的 degraded 空结果当成真实空列表。spawn_blocking
+            // 保证等待和兜底扫描（sysinfo 全进程刷新 + 各工具文件解析，dsh 冷启动数秒）不占主线程。
+            // 托盘状态已迁入扫描线程
+            // （常驻线程内部 update_tray），命令层只剩预设刷新这类轻量 UI 操作
+            tauri::async_runtime::spawn_blocking(crate::adapter::scan_bus::current_or_scan)
+                .await
+                .unwrap_or_else(|e| {
+                    ::log::error!("会话快照读取任务异常: {e}");
+                    SessionsResponse {
+                        sessions: Vec::new(),
+                        total_count: 0,
+                        waiting_count: 0,
+                    }
+                })
+        }
+    };
+    // 托盘预设刷新对两条路径共用一次：候选分流不得跳过或重复。
     let preset_count = crate::database::list_presets().len();
     let last_count = crate::database::get_setting("last_preset_count")
         .and_then(|s| s.parse::<usize>().ok())
@@ -36,6 +45,11 @@ pub async fn get_all_sessions(app: tauri::AppHandle) -> SessionsResponse {
 /// 读取带版本元数据的会话快照。旧 `get_all_sessions` 命令保留供旧客户端使用。
 #[tauri::command]
 pub async fn get_sessions_snapshot() -> Result<crate::adapter::scan_bus::SnapshotRead, String> {
+    // P1-1：候选运行态先分流到 A 专用源（不读总线缓存、不进 spawn_blocking 补扫）；
+    // 普通实例 / Mac AX / 历史 UIA 候选逐字沿用下方扫描总线读口。
+    if let Some(source) = crate::remote::nq_a_session_source() {
+        return Ok(crate::adapter::scan_bus::nq_candidate_snapshot_read(source));
+    }
     tauri::async_runtime::spawn_blocking(crate::adapter::scan_bus::current_snapshot_read)
         .await
         .map_err(|e| {
@@ -1434,6 +1448,66 @@ mod g2_restore_error_translation_tests {
         assert_eq!(
             translate_restore_error("osascript 执行失败（退出码 1）"),
             "osascript 执行失败（退出码 1）"
+        );
+    }
+}
+
+// ==== P1-1 RED：候选模式下两个桌面首屏快照命令必须先分流到 A 专用源 ====
+//
+// 行为级证明在 `adapter::scan_bus::nq_desktop_snapshot_dispatch_tests`：
+// `get_sessions_snapshot` 无 AppHandle，可在候选运行态 + 无 worker + 无缓存时
+// 直接调用真实命令。
+//
+// `get_all_sessions` 的入口参数是 `tauri::AppHandle`：本仓库未启用 tauri 的
+// `test` feature（无 `tauri::test::mock_app`），也没有既有 AppHandle 测试缝，
+// 单测无法构造该入口。故这里用源码顺序锁住与行为等价的契约：候选分流
+// （`nq_a_session_source`）必须出现在通用扫描调用之前。实现修好后两条命令
+// 都应命中；缺测试缝的说明见最终报告。
+#[cfg(test)]
+mod nq_candidate_desktop_snapshot_dispatch_tests {
+    use super::function_body;
+
+    fn assert_nq_branch_precedes_generic_scan(src: &str, signature: &str, scan_call: &str) {
+        let body = function_body(src, signature);
+        // concat! 防 include_str! 自命中：本测试源码就在被检文件里。
+        let branch = body
+            .find(concat!("nq_a_", "session_source("))
+            .unwrap_or_else(|| {
+                panic!(
+                    "{signature} 必须在触发通用扫描前分流到 nq_a_session_source（A 专用源）；\
+                     实际函数体:\n{body}"
+                )
+            });
+        let scan = body.find(scan_call).unwrap_or_else(|| {
+            panic!("{signature} 未找到通用扫描调用 `{scan_call}`；实际函数体:\n{body}")
+        });
+        assert!(
+            branch < scan,
+            "{signature} 的 NQ 分流必须早于通用扫描（branch={branch}, scan={scan}）：\n{body}"
+        );
+    }
+
+    /// `get_all_sessions` 包着 `scan_bus::current_or_scan`（scan_bus.rs 的
+    /// `current_snapshot_or_scan` 冷启动补扫入口）：候选分流必须在它之前。
+    /// P1-1 泛型化后签名带 `<R: tauri::Runtime>`，needle 随之更新（语义不变）。
+    #[test]
+    fn get_all_sessions_branches_to_nq_source_before_generic_scan() {
+        let src = include_str!("session.rs");
+        assert_nq_branch_precedes_generic_scan(
+            src,
+            concat!("pub async fn get_all_", "sessions<R: tauri::Runtime>("),
+            concat!("scan_bus::", "current_or_scan"),
+        );
+    }
+
+    /// 两个首屏命令共享同一分流契约，防止只修一个入口。
+    #[test]
+    fn get_sessions_snapshot_branches_to_nq_source_before_generic_scan() {
+        let src = include_str!("session.rs");
+        assert_nq_branch_precedes_generic_scan(
+            src,
+            concat!("pub async fn get_sessions_", "snapshot("),
+            concat!("scan_bus::", "current_snapshot_read"),
         );
     }
 }

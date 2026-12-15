@@ -83,6 +83,20 @@ impl CodexThreadRoots {
     }
 }
 
+/// Codex App 正式线程来源白名单（NQ 正向归属证明；复审 R3-P1-1）。
+///
+/// **只做正向证明**：trim + 小写后仅接受明确的 App/Desktop 来源
+/// （`"app"`、`"vscode"`）；`"cli"`、`"exec"`、subagent JSON（`{...}`）、空串与
+/// 任何未知字符串一律拒绝（fail-closed）。
+///
+/// 不改变 [`list_recent_threads`] 普通看板模式既有的 `source NOT LIKE '{%'`
+/// 过滤（避免破坏非 NQ 场景的历史卡片展示）；严格的白名单判定集中在 NQ 正式
+/// 读链（`remote::content::read_codex_app_formal_messages_with`）执行。
+pub(crate) fn is_codex_app_thread_source(source: &str) -> bool {
+    let normalized = source.trim().to_ascii_lowercase();
+    matches!(normalized.as_str(), "app" | "vscode")
+}
+
 /// 取目录下 `{prefix}{N}.sqlite` 中版本号 N 最大者（文件名带版本号，升级 state_5 →
 /// state_6 不破；按数值比较避免 state_10 < state_9 的字典序陷阱）。无匹配 → None。
 /// **`pub(crate)`（Task 9）**：H8 的队列库发现（`queue_` 前缀）复用同一份版本号发现口径，

@@ -236,6 +236,33 @@ pub enum ControlRoute {
     /// 完成证据逻辑误以为拿到了 App 回执。凡是按 `route == DesktopIpc` 判断的地方，
     /// AX 动作都必须落到"不是 IPC"那一侧，并由调用方**显式**处理。
     DesktopAx,
+    /// Windows UI Automation 直写通道（默认关闭的开发候选）。
+    ///
+    /// # 为什么必须是独立取值而不是复用 `DesktopAx`
+    ///
+    /// Windows 与 macOS 的**身份证据根本不同**：
+    ///
+    /// | 面 | `DesktopAx`（macOS） | `DesktopUia`（Windows） |
+    /// | --- | --- | --- |
+    /// | 目标寻址 | 侧栏行 `ChromeAXNodeId` + `aria-current` | **内容区指纹 == rollout 尾部** |
+    /// | 是否暴露选中态 | 是 | **否**（2026-11-29 实测无 `SelectionItemPattern`） |
+    /// | 是否暴露线程 ID | 部分（侧栏节点身份） | **否**（549 节点 GUID 命中 0） |
+    ///
+    /// 若把 Windows 动作记成 `DesktopAx`，任何按 `route == DesktopAx` 判断的地方都会
+    /// 误以为"侧栏行身份已核对"，而 Windows 上根本拿不到那个信号。因此独立取值，
+    /// 让两类证据不可互换。
+    DesktopUia,
+    /// Windows 官方 Codex App **原生队列**通道（默认关闭的独立隔离候选）。
+    ///
+    /// 通过当前运行中官方安装包内的 CLI 执行 `queue --thread <A> --message <text>`，
+    /// 与 IPC/UIA/AX 的证据面刻意分开：
+    ///
+    /// * 不是 IPC 回执：`queued_waiting` 只表示 CLI 已受理入队，绝不冒充送达；
+    /// * 不是 UIA 证据：不复用 UIA journal/follower/A_ONLY/W4 或票据表；
+    /// * 不是 AX：Windows 上不存在的侧栏身份语义。
+    ///
+    /// 与其它 route 一样由持久账本承载；不得因资格更新而改派既有动作。
+    DesktopNativeQueue, // serde snake_case => "desktop_native_queue"
     None,
 }
 
