@@ -301,6 +301,7 @@ impl Drop for Env {
 /// 唯一替身执行边界：只替换最底层 `exec_queue`，计数并校验目标/正文/预算。
 struct ScriptedExecutor {
     calls: Arc<AtomicUsize>,
+    expected_text: Arc<std::sync::Mutex<String>>,
 }
 
 impl nq::NativeQueueCliExecutor for ScriptedExecutor {
@@ -314,7 +315,8 @@ impl nq::NativeQueueCliExecutor for ScriptedExecutor {
         self.calls.fetch_add(1, Ordering::SeqCst);
         nq::record_cli_exec();
         assert_eq!(thread, THREAD_A, "替身执行边界必须收到已证明的原线程");
-        assert_eq!(text, "synthetic ordinary dev", "替身执行边界必须收到合成正文");
+        let expected = self.expected_text.lock().unwrap().clone();
+        assert_eq!(text, expected, "替身执行边界必须收到合成正文");
         assert_eq!(timeout, 10_000, "执行预算沿用既有 10s");
         nq::NativeQueueCliOutcome::Exited {
             code: 0,
@@ -328,6 +330,7 @@ struct Fixture {
     path: PathBuf,
     app: Router,
     calls: Arc<AtomicUsize>,
+    expected_text: Arc<std::sync::Mutex<String>>,
     /// 与 `app` 共享的 Store（写设置/屏障必须走**同一连接**，否则跨连接不可见）。
     store: DeviceStore,
 }
@@ -366,14 +369,17 @@ impl Fixture {
         let app = crate::remote::server::router(state(&store, sessions));
         let store_for_fixture = store.clone();
         let calls = Arc::new(AtomicUsize::new(0));
+        let expected_text = Arc::new(std::sync::Mutex::new("synthetic ordinary dev".to_string()));
         delivery::install_test_cli_executor(Some(Arc::new(ScriptedExecutor {
             calls: calls.clone(),
+            expected_text: expected_text.clone(),
         })));
         Self {
             _env: env,
             path,
             app,
             calls,
+            expected_text,
             store: store_for_fixture,
         }
     }
@@ -584,8 +590,9 @@ async fn ordinary_dev_native_send_red_unhinted_get_then_post() {
     assert_eq!(view["injectable"], true, "{view}");
     assert_eq!(view["route"], nq::ROUTE, "{view}");
     assert_eq!(view["channels"], json!([nq::ROUTE]), "必须单一路由: {view}");
-    assert_eq!(view["textOnly"], true, "{view}");
+    assert_eq!(view["textOnly"], false, "{view}");
     assert_eq!(view["attachmentUploadOnly"], false, "{view}");
+    assert_eq!(view["attachmentReferenceMode"], "local_path", "{view}");
     assert_eq!(view["visibility"], "after_refresh", "{view}");
     assert!(
         view["actionId"]
@@ -5174,4 +5181,120 @@ fn ordinary_dev_native_send_recovery_gate_is_unrecovered_until_ready() {
     );
 
     drop(f);
+}
+
+#[tokio::test]
+async fn ordinary_dev_native_send_attachment_allows_workspace_path_references() {
+    let project = tempfile::tempdir().unwrap();
+    let att_dir = project
+        .path()
+        .join(".tuvis-attachments")
+        .join(THREAD_A);
+    std::fs::create_dir_all(&att_dir).unwrap();
+    let img_path = att_dir.join("shot.png");
+    let file_path = att_dir.join("notes.txt");
+    std::fs::write(&img_path, b"png").unwrap();
+    std::fs::write(&file_path, b"notes").unwrap();
+
+    let mut a = session();
+    a.form = crate::session::ProcessForm::App;
+    a.project_path = project.path().to_string_lossy().into_owned();
+    let f = Fixture::with_sessions(vec![a]);
+    let (jar, _device_id) = pair(&f.app).await;
+
+    let (status, view) = request(
+        &f.app,
+        "GET",
+        &format!("/m/api/v1/session-send-info?session_id={THREAD_A}"),
+        &jar,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{view}");
+    assert_eq!(view["textOnly"], false, "普通原生队列应开放路径型附件: {view}");
+    assert_eq!(view["attachmentUploadOnly"], false, "{view}");
+    assert_eq!(view["attachmentReferenceMode"], "local_path", "{view}");
+    assert!(
+        view.get("attachmentUnavailableReasonCode").is_none()
+            || view["attachmentUnavailableReasonCode"].is_null(),
+        "{view}"
+    );
+
+    let msg = format!(
+        "<image path=\"{}\">\n<file path=\"{}\">\n请看这两个附件",
+        img_path.to_string_lossy(),
+        file_path.to_string_lossy()
+    );
+    *f.expected_text.lock().unwrap() = msg.clone();
+    let (post_status, post_body) = request(
+        &f.app,
+        "POST",
+        "/m/api/v1/session-send",
+        &jar,
+        Some(json!({
+            "sessionId": THREAD_A,
+            "text": msg,
+            "expectedHostId": "test-host-stable",
+            "agentType": "codex",
+            "actionId": view["actionId"],
+            "actionTicket": view["actionTicket"],
+            "codexRoute": nq::ROUTE,
+        })),
+    )
+    .await;
+    assert_eq!(post_status, StatusCode::OK, "合法项目路径型附件应放行: {post_body}");
+    assert_eq!(post_body["phase"], "queued_waiting", "{post_body}");
+    assert_eq!(nq::cli_exec_count(), 1, "应恰好执行一次 codex queue");
+}
+
+#[tokio::test]
+async fn ordinary_dev_native_send_attachment_rejects_escaped_or_reparse_paths() {
+    let project = tempfile::tempdir().unwrap();
+    let outside = tempfile::tempdir().unwrap();
+    let outside_file = outside.path().join("secret.txt");
+    std::fs::write(&outside_file, b"secret").unwrap();
+    let att_dir = project
+        .path()
+        .join(".tuvis-attachments")
+        .join(THREAD_A);
+    std::fs::create_dir_all(&att_dir).unwrap();
+
+    let mut a = session();
+    a.form = crate::session::ProcessForm::App;
+    a.project_path = project.path().to_string_lossy().into_owned();
+    let f = Fixture::with_sessions(vec![a]);
+    let (jar, _device_id) = pair(&f.app).await;
+
+    let (status, view) = request(
+        &f.app,
+        "GET",
+        &format!("/m/api/v1/session-send-info?session_id={THREAD_A}"),
+        &jar,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{view}");
+
+    let escaped = format!(
+        "<file path=\"{}\">\n越界路径",
+        outside_file.to_string_lossy()
+    );
+    let (post_status, post_body) = request(
+        &f.app,
+        "POST",
+        "/m/api/v1/session-send",
+        &jar,
+        Some(json!({
+            "sessionId": THREAD_A,
+            "text": escaped,
+            "expectedHostId": "test-host-stable",
+            "agentType": "codex",
+            "actionId": view["actionId"],
+            "actionTicket": view["actionTicket"],
+            "codexRoute": nq::ROUTE,
+        })),
+    )
+    .await;
+    assert_eq!(post_status, StatusCode::CONFLICT, "越界附件路径必须拒 409: {post_body}");
+    assert_eq!(nq::cli_exec_count(), 0, "越界拒绝不得执行 CLI");
 }

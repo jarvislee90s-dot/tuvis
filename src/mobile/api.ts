@@ -1531,6 +1531,8 @@ export interface SendInfo {
   attachmentUnavailableReasonCode?: string;
   /** Windows UIA 候选只发纯文本：`true` 时前端必须禁用选文件/粘贴上传。 */
   textOnly?: boolean;
+  /** 附件引用模式：`local_path` 表示开放项目目录 `.tuvis-attachments/` 路径型附件。 */
+  attachmentReferenceMode?: "local_path";
   /** Windows UIA 使用服务端签发的动作 ID 与票据，必须成对回传。 */
   actionId?: string;
   actionTicket?: string;

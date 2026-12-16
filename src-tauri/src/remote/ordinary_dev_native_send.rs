@@ -1017,6 +1017,97 @@ pub(crate) fn bind_action_target_readonly(
 // GET · 资格与签票（计划 Task 4 Step 1–2）
 // ============================================================
 
+/// 校验普通原生队列消息中的路径型附件引用（`<image path="...">` / `<file path="...">`）。
+///
+/// 无附件引用标签时直接放行；存在标签时要求：
+/// 1. 标签语法完整（`path="..."` 成对闭合且路径非空）；
+/// 2. `session_cwd` 与 `session_id` 合法，`<session_cwd>/.tuvis-attachments/<session_id>/`
+///    与目标路径沿途均无符号链接/重解析点；
+/// 3. 每个路径不含 `..`，且规范化后严格位于 `<session_cwd>/.tuvis-attachments/<session_id>/` 内。
+pub(crate) fn validate_path_reference_attachments(
+    session_cwd: &str,
+    session_id: &str,
+    text: &str,
+) -> bool {
+    let mut paths = Vec::new();
+    for prefix in ["<image path=\"", "<file path=\""] {
+        let mut rest = text;
+        while let Some(idx) = rest.find(prefix) {
+            let after = &rest[idx + prefix.len()..];
+            let Some(end) = after.find('"') else {
+                return false;
+            };
+            let raw = &after[..end];
+            if raw.trim().is_empty() {
+                return false;
+            }
+            paths.push(raw);
+            rest = &after[end + 1..];
+        }
+    }
+    if paths.is_empty() {
+        return true;
+    }
+    if session_cwd.trim().is_empty()
+        || session_id.trim().is_empty()
+        || session_id.contains(['/', '\\', '\0'])
+        || session_id.contains("..")
+    {
+        return false;
+    }
+    let att_root = std::path::Path::new(session_cwd)
+        .join(crate::remote::attachments::ATTACHMENT_DIR_NAME);
+    let session_dir = att_root.join(session_id);
+    if !no_reparse_at(&att_root) || !no_reparse_at(&session_dir) {
+        return false;
+    }
+    let Ok(canon_base) = std::fs::canonicalize(&session_dir) else {
+        return false;
+    };
+    for raw in paths {
+        let p = std::path::Path::new(raw);
+        if p.components()
+            .any(|c| matches!(c, std::path::Component::ParentDir))
+        {
+            return false;
+        }
+        if !no_reparse_at(p) {
+            return false;
+        }
+        let Ok(meta) = std::fs::symlink_metadata(p) else {
+            return false;
+        };
+        if !meta.is_file() {
+            return false;
+        }
+        let Ok(canon_file) = std::fs::canonicalize(p) else {
+            return false;
+        };
+        if !canon_file.starts_with(&canon_base) || canon_file == canon_base {
+            return false;
+        }
+    }
+    true
+}
+
+fn no_reparse_at(path: &std::path::Path) -> bool {
+    let Ok(meta) = std::fs::symlink_metadata(path) else {
+        return false;
+    };
+    if meta.file_type().is_symlink() {
+        return false;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+            return false;
+        }
+    }
+    true
+}
+
 /// 普通 GET 的资格结论。`Some((status, view))` = 由普通策略答复；
 /// `None` = 本实例未装配普通运行态，交回既有路径（逐字不变）。
 ///
@@ -1206,9 +1297,9 @@ pub(crate) async fn send_info_ordinary(
         "route": crate::remote::codex_native_queue::ROUTE,
         "channels": [crate::remote::codex_native_queue::ROUTE],
         "visibility": "after_refresh",
-        "textOnly": true,
+        "textOnly": false,
         "attachmentUploadOnly": false,
-        "attachmentUnavailableReasonCode": crate::remote::codex_native_queue::NQ_TEXT_ONLY,
+        "attachmentReferenceMode": "local_path",
         "actionId": action_id,
         "actionTicket": token,
         "ticketExpiresInMs": ORDINARY_OFFER_TTL_MS,
@@ -1351,11 +1442,10 @@ pub(crate) async fn session_send_ordinary(
     {
         return json(StatusCode::FORBIDDEN, "codex_send_route_changed");
     }
-    // 纯文本围栏：普通 dev 本轮不扩附件/越队/绕过。
+    // 路径型附件围栏：仅允许严格位于 <session_cwd>/.tuvis-attachments/<session_id>/ 且无重解析点的文件引用。
     if req.queue_only == Some(true)
         || req.bypass_paused_queue == Some(true)
-        || req.text.contains("<image path=\"")
-        || req.text.contains("<file path=\"")
+        || !validate_path_reference_attachments(&session.project_path, &session.id, &req.text)
         || req.text.trim().is_empty()
     {
         return json(StatusCode::CONFLICT, "codex_send_route_changed");

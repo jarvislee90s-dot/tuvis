@@ -5084,21 +5084,25 @@ export default function MessageComposer({
   // 404 no_cwd 一次即置 noCwd（会话无项目目录，+ 钮禁用——与 R5 禁用口径同源）；
   // 403 设备失效抛 ApiError(403, "设备已失效…") → failed chip（Board 侧另有 403
   // 全局判废通道，此处不重复处理）
+  const nqLocalPathAttachments =
+    isNativeQueueRoute(sendInfo) &&
+    sendInfo?.textOnly === false &&
+    sendInfo?.attachmentReferenceMode === "local_path";
   const attachmentUnavailable =
-    sendInfo?.attachmentUnavailableReasonCode === "DSH_ATTACHMENT_MACOS_UNSAFE" ||
-    sendInfo?.attachmentUnavailableReasonCode === "uia_text_only" ||
-    sendInfo?.textOnly === true ||
-    isUiaRoute(sendInfo) ||
-    isNativeQueueRoute(sendInfo);
-  const attachmentUnavailableCopy =
-    sendInfo?.attachmentUnavailableReasonCode === "uia_text_only" ||
-    sendInfo?.textOnly === true ||
-    isUiaRoute(sendInfo) ||
-    isNativeQueueRoute(sendInfo)
+    !nqLocalPathAttachments &&
+    (sendInfo?.attachmentUnavailableReasonCode === "DSH_ATTACHMENT_MACOS_UNSAFE" ||
+      sendInfo?.attachmentUnavailableReasonCode === "uia_text_only" ||
+      sendInfo?.textOnly === true ||
+      isUiaRoute(sendInfo) ||
+      isNativeQueueRoute(sendInfo));
+  const attachmentUnavailableCopy = attachmentUnavailable
+    ? sendInfo?.attachmentUnavailableReasonCode === "uia_text_only" ||
+      sendInfo?.textOnly === true ||
+      isUiaRoute(sendInfo) ||
+      isNativeQueueRoute(sendInfo)
       ? i18n.t("errors.uiaTextOnly")
-      : attachmentUnavailable
-        ? i18n.t("errors.dshAttachmentMacosUnsafe")
-        : null;
+      : i18n.t("errors.dshAttachmentMacosUnsafe")
+    : null;
   const addFiles = useCallback(
     async (files: File[]) => {
       if (busy || attachmentsReadOnly) return;
@@ -6182,6 +6186,11 @@ export default function MessageComposer({
       {attachmentUnavailableCopy && (
         <p id="composer-attachment-unavailable" className="text-xs text-[var(--mut)]">
           {attachmentUnavailableCopy}
+        </p>
+      )}
+      {nqLocalPathAttachments && (
+        <p data-testid="composer-nq-local-path-hint" className="text-xs text-[var(--mut)]">
+          {i18n.t("mobile.composer.nqLocalPathAttachHint")}
         </p>
       )}
       {/* C04（队列展示收纳）：codex 队列暂停的解释与恢复入口**只在队列区**

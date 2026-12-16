@@ -468,12 +468,12 @@ Expected: 全部 exit 0（另单独实跑两条旧包用例按 R5 单列记录�
 - Modify: `src/mobile/api.ts`、`src/mobile/MessageComposer.tsx`、`src/i18n/locales/{zh,en}.json`
 - Test: `src-tauri/src/remote/server/ordinary_dev_native_send_tests.rs`、`tests/mobile/CodexNativeQueueFlow.test.tsx`
 
-- [ ] **Step 1: 写 RED 用例（Rust + Vitest）**
+- [x] **Step 1: 写 RED 用例（Rust + Vitest）**
 
 1. Rust：普通运行态下 `GET /session-send-info` 返回 `textOnly: false`、`attachmentMode: "path_reference"`（或复用既有附件能力字段）；先上传文件到 `<cwd>/.tuvis-attachments/<session_id>/`，再带 `<image path="...">` / `<file path="...">` 调 `POST /session-send` 走 `desktop_native_queue`，断言替身 `exec_queue` 收到精确带路径的原文并计次 `1`；若路径逃逸 `<cwd>/.tuvis-attachments/<session_id>/`（如 `..` 或指向外部敏感路径）仍拒绝 `409` 零执行。M1 候选保持 `textOnly: true` 不变。
 2. Vitest：在 `CodexNativeQueueFlow.test.tsx` 断言普通 `desktop_native_queue` 支持选文件/粘贴图片上传并展示「以本地路径引用发送」轻提示。
 
-- [ ] **Step 2: 运行确认 RED**
+- [x] **Step 2: 运行确认 RED**
 
 Run:
 ```bash
@@ -482,13 +482,13 @@ pnpm exec vitest run tests/mobile/CodexNativeQueueFlow.test.tsx
 ```
 Expected: 新增用例 FAIL。
 
-- [ ] **Step 3: 最小实现（GREEN）**
+- [x] **Step 3: 最小实现（GREEN）**
 
 1. 在 `ordinary_dev_native_send.rs` 新增 `validate_path_reference_attachments(session_cwd, session_id, text)`：提取文本中所有 `<image path="...">` / `<file path="...">`，校验每个路径经规范化后严格位于 `<session_cwd>/.tuvis-attachments/<session_id>/` 且无重解析点；通过后放行（不再因包含 `<image path=` / `<file path=` 返 `409`）。
 2. `send_info_ordinary` 返回 `textOnly: false`、`attachmentUploadOnly: false`、`attachmentReferenceMode: "local_path"`；`MessageComposer.tsx` 据此开放选文件/拖拽/粘贴上传，并在输入区下方给出双语提示「附件将保存至项目 `.tuvis-attachments/` 并以本地路径引用发送」。
 3. `zh.json` / `en.json` 同步补键。
 
-- [ ] **Step 4: 复跑验证并 Commit**
+- [x] **Step 4: 复跑验证并 Commit**
 
 Run:
 ```bash

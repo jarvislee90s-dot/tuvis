@@ -1816,4 +1816,64 @@ describe("Codex App native queue", () => {
     await waitFor(() => expect(api.posts()).toHaveLength(1));
     expect(screen.queryByText(/IPC 已连接/)).toBeNull();
   });
+  it("普通 desktop_native_queue 支持路径型附件上传并展示本地路径引用提示", async () => {
+    const api = setup("queued");
+    api.setInfo({
+      ...info,
+      textOnly: false,
+      attachmentUploadOnly: false,
+      attachmentReferenceMode: "local_path",
+      attachmentUnavailableReasonCode: undefined,
+      codexWindowsText: {
+        preferences: {
+          nativeThread: { effective: true, explicit: true },
+          ipcTextCompat: { effective: false, explicit: false },
+        },
+        environment: "ordinary_native",
+        presentation: "native_ready",
+        reasonCode: null,
+      },
+    });
+    const prevXhr = globalThis.XMLHttpRequest;
+    class MockXhr {
+      upload: Record<string, ((ev: unknown) => void) | undefined> = {};
+      onload: (() => void) | null = null;
+      onerror: (() => void) | null = null;
+      onabort: (() => void) | null = null;
+      status = 200;
+      responseText = JSON.stringify({ path: "E:/proj/.tuvis-attachments/A/shot.png", size: 3 });
+      open() {}
+      setRequestHeader() {}
+      send() {
+        setTimeout(() => {
+          this.onload?.();
+        }, 0);
+      }
+      abort() {
+        this.onabort?.();
+      }
+    }
+    vi.stubGlobal("XMLHttpRequest", MockXhr as unknown as typeof XMLHttpRequest);
+    try {
+      render(<MessageComposer session={session} />);
+      await screen.findByTestId("composer-input");
+      await waitFor(() => expect(screen.getByTestId("attach-add")).toBeEnabled());
+      expect(screen.queryByText(/只发送纯文本/)).toBeNull();
+      expect(screen.getByText(/\.tuvis-attachments\/.*本地路径引用/)).toBeVisible();
+
+      fireEvent.change(screen.getByTestId("attach-file-input"), {
+        target: { files: [new File(["png"], "shot.png", { type: "image/png" })] },
+      });
+      fireEvent.change(screen.getByTestId("composer-input"), {
+        target: { value: "请看附件" },
+      });
+      await waitFor(() => expect(screen.getByTestId("composer-send")).toBeEnabled());
+      fireEvent.click(screen.getByTestId("composer-send"));
+      await waitFor(() => expect(api.posts()).toHaveLength(1));
+      const posted = JSON.parse(String(api.posts()[0][1]?.body)) as { text?: string };
+      expect(posted.text).toContain('<image path="E:/proj/.tuvis-attachments/A/shot.png">');
+    } finally {
+      vi.stubGlobal("XMLHttpRequest", prevXhr);
+    }
+  });
 });

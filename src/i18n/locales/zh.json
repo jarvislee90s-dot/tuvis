@@ -3021,6 +3021,7 @@
       "attachAddAria": "添加附件",
       "attachAddTitleNoCwd": "该会话没有项目目录信息，无法上传附件",
       "attachAddTitle": "添加附件（保存到项目目录 .tuvis-attachments/）",
+      "nqLocalPathAttachHint": "附件将保存至项目 .tuvis-attachments/ 并以本地路径引用发送",
       "attachReadOnlyTitle": "附件区只读：当前工作区无法在发送后清理这批附件",
       "recheckOriginal": "核对原动作",
       "sendSlotStorageUnavailable": "浏览器未开放本地存储，本次未发送（草稿已保留）。请允许本站存储后重试。",

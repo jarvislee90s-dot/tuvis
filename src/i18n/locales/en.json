@@ -3021,6 +3021,7 @@
       "attachAddAria": "Add attachment",
       "attachAddTitleNoCwd": "This session has no project directory info; attachments cannot be uploaded",
       "attachAddTitle": "Add attachment (saved to the project directory .tuvis-attachments/)",
+      "nqLocalPathAttachHint": "Attachments will be saved to project .tuvis-attachments/ and sent as local path references.",
       "attachReadOnlyTitle": "Attachments are read-only: this workspace cannot clear them after sending",
       "recheckOriginal": "Check original action",
       "sendSlotStorageUnavailable": "Local storage is unavailable, so nothing was sent (draft kept). Allow storage for this site and retry.",
