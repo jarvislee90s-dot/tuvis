@@ -1,4 +1,5 @@
 import { newOpenCodeCreateRequestId } from "./opencodeNativeApi";
+import { CopyButton } from "./CopyableTextBlock";
 import {
   useCallback,
   useEffect,
@@ -636,9 +637,23 @@ export default function ArchiveDetail({
                     </div>
                   ) : isUser ? (
                     // 用户短消息：独立浅中性底色；助手/计划/未知正文平铺（透明、无描边）。
-                    <div className="max-w-[85%] rounded-2xl bg-[var(--user-bubble-bg)] px-3 py-2 text-[length:var(--read-body,14px)] text-[var(--tx)]">
-                      {renderBody(m)}
-                    </div>
+                    <>
+                      <div className="max-w-[85%] rounded-2xl bg-[var(--user-bubble-bg)] px-3 py-2 text-[length:var(--read-body,14px)] text-[var(--tx)]">
+                        {renderBody(m)}
+                      </div>
+                      {m.content !== "" && (
+                        <div
+                          data-testid={`user-message-copy-${m.seq}`}
+                          className="mt-1 flex w-full justify-end"
+                        >
+                          <CopyButton
+                            text={m.content}
+                            label={i18n.t("mobile.msgRender.copy")}
+                            variant="ghost"
+                          />
+                        </div>
+                      )}
+                    </>
                   ) : (
                     <div className="w-full px-0 py-0 text-[length:var(--read-body,14px)] text-[var(--tx)]">
                       {renderBody(m)}
