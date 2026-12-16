@@ -1531,6 +1531,8 @@ export interface SendInfo {
   attachmentUnavailableReasonCode?: string;
   /** Windows UIA 候选只发纯文本：`true` 时前端必须禁用选文件/粘贴上传。 */
   textOnly?: boolean;
+  /** 忙时/暂停态仅入 Tuvis 本地队列，不直接调用 Codex CLI。 */
+  queueLocalOnly?: boolean;
   /** 附件引用模式：`local_path` 表示开放项目目录 `.tuvis-attachments/` 路径型附件。 */
   attachmentReferenceMode?: "local_path";
   /** Windows UIA 使用服务端签发的动作 ID 与票据，必须成对回传。 */
@@ -1612,7 +1614,7 @@ export interface WindowsCodexTextProjection {
   /** 运行装配环境（缺席 = 尚未评估，不猜）。 */
   environment?: "inactive" | "scoped_native" | "scoped_without_native" | "ordinary_native";
   /** 线程资格呈现（缺席 = 未查线程）。 */
-  presentation?: "thread_ineligible" | "native_ready" | "ipc_compat";
+  presentation?: "thread_ineligible" | "native_ready" | "native_queue_busy_local" | "ipc_compat";
   /** 精确拒绝原因码（机器码；前端按显式 code→文案 表翻译，不直接上屏）。 */
   reasonCode?: string | null;
   /** 诊断**细码**（与 `reasonCode` 主码不同层）：证据细码（`evidence_revoked` /
@@ -1937,6 +1939,7 @@ export type SendResult =
    */
   | {
       status:
+        | "desktop_native_queue_local_queued"
         | "desktop_native_queue_queued"
         | "desktop_native_queue_observed"
         | "desktop_native_queue_replied"
@@ -1945,12 +1948,14 @@ export type SendResult =
       route: "desktop_native_queue";
       actionId: string;
       phase:
+        | "local_queued"
         | "about_to_spawn"
         | "not_sent"
         | "queued_waiting"
         | "observed_in_thread"
         | "replied_completed"
         | "unknown";
+      position?: number;
       state: CodexActionState;
       reasonCode?: string | null;
       cliQueueId?: string | null;

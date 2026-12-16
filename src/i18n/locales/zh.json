@@ -3021,7 +3021,6 @@
       "attachAddAria": "添加附件",
       "attachAddTitleNoCwd": "该会话没有项目目录信息，无法上传附件",
       "attachAddTitle": "添加附件（保存到项目目录 .tuvis-attachments/）",
-      "nqLocalPathAttachHint": "附件将保存至项目 .tuvis-attachments/ 并以本地路径引用发送",
       "attachReadOnlyTitle": "附件区只读：当前工作区无法在发送后清理这批附件",
       "recheckOriginal": "核对原动作",
       "sendSlotStorageUnavailable": "浏览器未开放本地存储，本次未发送（草稿已保留）。请允许本站存储后重试。",
@@ -3453,6 +3452,12 @@
         "prioritizeBusy": "桌面正忙或仍有未完成的派发，这条暂时无法越队",
         "prioritizeUnknownBarrier": "有一条消息的投递结果未知，队列正被它挡住；请核对队列中的该条，或回桌面核对后点「继续队列」。这条仍在队列里，还没有发出去。",
         "edit": "修改",
+        "editSave": "保存",
+        "editCancel": "取消",
+        "localQueueLabel": "待发（Tuvis 本地队列）",
+        "pauseDispatch": "暂停派发",
+        "pauseFailed": "暂停派发失败：{{message}}",
+        "alreadyClaimed": "该条已进入派发队列，无法再编辑或撤回",
         "editFailed": "重新编辑失败：{{message}}",
         "editDraftConflict": "已有新草稿，选择如何放回已撤回的消息：",
         "editDraftReplace": "替换草稿",
@@ -3620,7 +3625,8 @@
         "desktopNativeQueue_reason_historyUnreadable": "正式历史格式异常或前缀不匹配，无法核对。",
         "desktopNativeQueue_reason_actionUnresolved": "同一线程仍有未决动作，暂不能发送下一条。",
         "desktopNativeQueue_reason_cliObjectChanged": "无法确认已批准的 CLI 文件，本次未执行。",
-        "desktopNativeQueue_reason_freezeTaskFailed": "写前冻结任务异常，结果未知。"
+        "desktopNativeQueue_reason_freezeTaskFailed": "写前冻结任务异常，结果未知。",
+        "enqueueLocalQueue": "加入待发队列"
       },
       "async": {
         "bypassPaused": "仅本题先发（保持旧队列暂停）",

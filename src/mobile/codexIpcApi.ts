@@ -203,6 +203,7 @@ export interface CodexActionView {
    * 绝不表示送达；`mightHaveSubmitted`/`draftMayBeKept`/`needsDesktopConfirmation`
    * 是服务端结算事实，前端按原值展示，不自行反推。 */
   phase?:
+    | "local_queued"
     | "about_to_spawn"
     | "not_sent"
     | "queued_waiting"
@@ -588,6 +589,8 @@ export const CODEX_ACTION_VERIFY_PATH = "/m/api/v1/codex/action/verify";
 export const CODEX_ACTION_MANUAL_RESUME_PATH = "/m/api/v1/codex/action/manual-resume";
 export const CODEX_QUEUE_PATH = "/m/api/v1/codex/queue";
 export const CODEX_QUEUE_RETRACT_PATH = "/m/api/v1/codex/queue/retract";
+/** 暂停本地队列派发。 */
+export const CODEX_QUEUE_PAUSE_PATH = "/m/api/v1/codex/queue/pause";
 /** S2：打断后持久暂停的唯一解除出口。 */
 export const CODEX_QUEUE_RESUME_PATH = "/m/api/v1/codex/queue/resume";
 export const CODEX_QUEUE_FORCE_CONTINUE_PATH = "/m/api/v1/codex/queue/force-continue";
@@ -1468,6 +1471,23 @@ export async function manualResumeCodexAction(
   return (await r.json()) as CodexManualResumeResult;
 }
 
+export async function pauseCodexQueue(
+  sessionId: string
+): Promise<{ ok: boolean; queuePaused: boolean }> {
+  let r: Response;
+  try {
+    r = await fetch(CODEX_QUEUE_PAUSE_PATH, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ sessionId }),
+    });
+  } catch (e) {
+    throw networkFail("codex/queue/pause", e);
+  }
+  if (!r.ok) throw await toApiError("codex/queue/pause", r);
+  return (await r.json()) as { ok: boolean; queuePaused: boolean };
+}
+
 /**
  * 恢复须携带令牌。`pauseToken` 来自同一份
  * 队列视图；目标被其他暂停替代时服务端 409，不得改清新暂停。无暂停的重复请求仍
@@ -1749,21 +1769,24 @@ export async function answerCodexAsyncGroup(
   return receipt;
 }
 
-/** queued→cancelled CAS 成功才返回可编辑正文；409 不得回填。 */
+/** queued→cancelled CAS 成功才返回可编辑正文；传 text 时为本地队列就地编辑。409 不得回填。 */
 export async function editCodexQueueMessage(
   sessionId: string,
-  actionId: string
-): Promise<{ actionId: string; text: string }> {
+  actionId: string,
+  text?: string
+): Promise<{ actionId: string; text: string; state?: string }> {
   let r: Response;
   try {
     r = await fetch("/m/api/v1/codex/queue/edit", {
       method: "POST",
       headers: { "content-type": "application/json" },
-      body: JSON.stringify({ sessionId, actionId }),
+      body: JSON.stringify(
+        text !== undefined ? { sessionId, actionId, text } : { sessionId, actionId }
+      ),
     });
   } catch (e) {
     throw networkFail("codex/queue/edit", e);
   }
   if (!r.ok) throw await toApiError("codex/queue/edit", r);
-  return (await r.json()) as { actionId: string; text: string };
+  return (await r.json()) as { actionId: string; text: string; state?: string };
 }

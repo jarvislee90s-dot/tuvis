@@ -826,7 +826,11 @@ function isNativeQueueRoute(info: SendInfo | null): boolean {
 
 function m2WindowsTextQualified(info: SendInfo | null): boolean {
   const presentation = info?.codexWindowsText?.presentation;
-  return presentation === "native_ready" || presentation === "ipc_compat";
+  return (
+    presentation === "native_ready" ||
+    presentation === "native_queue_busy_local" ||
+    presentation === "ipc_compat"
+  );
 }
 
 /** T3：不可发送原因的可读文案——DSH 机器码走 `errors.*` 双语词表
@@ -3811,6 +3815,47 @@ export default function MessageComposer({
             !nqSettledRef.current.has(JSON.stringify([nqKey, nqAnchorRef.current.actionId]))
           )
             return;
+          const isLocalQueueOnly =
+            sendInfo.queueLocalOnly === true ||
+            sendInfo.codexWindowsText?.presentation === "native_queue_busy_local";
+          if (isLocalQueueOnly) {
+            try {
+              const res = await sessionSend(session.id, fullText, {
+                actionId: effectiveActionId,
+                expectedHostId: frozenHostId,
+                agentType: tool ?? "",
+                codexRoute: sendInfo.route,
+                actionTicket: nqTicket.actionTicket,
+              });
+              if (stalePairing()) return;
+              const reply = res as Partial<
+                Extract<SendResult, { route: "desktop_native_queue" }>
+              > | null;
+              if (
+                reply &&
+                reply.route === "desktop_native_queue" &&
+                (reply.status === "desktop_native_queue_local_queued" ||
+                  reply.phase === "local_queued")
+              ) {
+                clearSubmittedDraftText(submittedDraftVersion);
+                clearSubmittedAttachments(submittedAttachmentIds);
+                onQueueChanged?.();
+              } else {
+                setReceipt({
+                  kind: "blocked",
+                  message: sendDisabledCopy(sendInfo),
+                });
+              }
+            } catch (e) {
+              if (!stalePairing()) {
+                setReceipt({
+                  kind: "blocked",
+                  message: e instanceof ApiError ? e.message : String(e),
+                });
+              }
+            }
+            return;
+          }
           const createdAt = Date.now();
           const anchor: NativeQueueAnchor = {
             actionId: effectiveActionId,
@@ -3882,6 +3927,26 @@ export default function MessageComposer({
             const reply = res as Partial<
               Extract<SendResult, { route: "desktop_native_queue" }>
             > | null;
+            if (
+              reply &&
+              reply.route === "desktop_native_queue" &&
+              (reply.status === "desktop_native_queue_local_queued" ||
+                reply.phase === "local_queued")
+            ) {
+              nqAnchorRef.current = null;
+              nqStageRef.current = null;
+              nqTicketByActionRef.current.delete(effectiveActionId);
+              try {
+                localStorage.removeItem(nativeQueueActionAnchorKey(nqKey, effectiveActionId));
+              } catch {
+                /* ignore */
+              }
+              setNqAnchor(null);
+              clearSubmittedDraftText(submittedDraftVersion);
+              clearSubmittedAttachments(submittedAttachmentIds);
+              onQueueChanged?.();
+              return;
+            }
             const variant =
               reply &&
               reply.route === "desktop_native_queue" &&
@@ -6188,11 +6253,6 @@ export default function MessageComposer({
           {attachmentUnavailableCopy}
         </p>
       )}
-      {nqLocalPathAttachments && (
-        <p data-testid="composer-nq-local-path-hint" className="text-xs text-[var(--mut)]">
-          {i18n.t("mobile.composer.nqLocalPathAttachHint")}
-        </p>
-      )}
       {/* C04（队列展示收纳）：codex 队列暂停的解释与恢复入口**只在队列区**
           （CodexQueuePanel）——composer 不再常驻暂停说明/恢复/「本条先发送」；
           发送后只保留简短入队回执。C05：暂停期发送**入队但不派发**（服务端回
@@ -6703,7 +6763,12 @@ export default function MessageComposer({
                   ? "composer-stop"
                   : "composer-send"
             }
-            sendLabel={i18n.t("mobile.composer.send")}
+            sendLabel={
+              sendInfo?.codexWindowsText?.presentation === "native_queue_busy_local" ||
+              sendInfo?.queueLocalOnly === true
+                ? i18n.t("mobile.codex.composer.enqueueLocalQueue")
+                : i18n.t("mobile.composer.send")
+            }
             sendingLabel={i18n.t("mobile.composer.sending")}
             stopLabel={i18n.t(dshRunning ? "mobile.dshQuestions.stopTurn" : "mobile.composer.stop")}
             stoppingLabel={i18n.t("mobile.composer.stopStopping")}

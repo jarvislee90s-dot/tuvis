@@ -2,6 +2,7 @@ import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testi
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { useState } from "react";
 import MessageComposer from "@/mobile/MessageComposer";
+import CodexQueuePanel from "@/mobile/CodexQueuePanel";
 import SessionDetail from "@/mobile/SessionDetail";
 import type { Session } from "@/types/session";
 import { MockEventSource } from "./eventSourceMock";
@@ -1859,7 +1860,7 @@ describe("Codex App native queue", () => {
       await screen.findByTestId("composer-input");
       await waitFor(() => expect(screen.getByTestId("attach-add")).toBeEnabled());
       expect(screen.queryByText(/只发送纯文本/)).toBeNull();
-      expect(screen.getByText(/\.tuvis-attachments\/.*本地路径引用/)).toBeVisible();
+      expect(screen.queryByTestId("composer-nq-local-path-hint")).toBeNull();
 
       fireEvent.change(screen.getByTestId("attach-file-input"), {
         target: { files: [new File(["png"], "shot.png", { type: "image/png" })] },
@@ -1875,5 +1876,189 @@ describe("Codex App native queue", () => {
     } finally {
       vi.stubGlobal("XMLHttpRequest", prevXhr);
     }
+  });
+});
+
+describe("Task 9: desktop_native_queue 忙时 Tuvis 本地待发队列控件", () => {
+  it("忙时 native_queue_busy_local 显示加入待发队列，发送后清空草稿且不锁输入框", async () => {
+    const onQueueChanged = vi.fn();
+    let postBody: Record<string, unknown> | null = null;
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url.includes("/m/api/v1/session-send-info")) {
+        return new Response(
+          JSON.stringify({
+            ...info,
+            queueLocalOnly: true,
+            reasonCode: "nq_thread_busy",
+            codexWindowsText: {
+              preferences: {
+                nativeThread: { effective: true, explicit: true },
+                ipcTextCompat: { effective: false, explicit: false },
+              },
+              environment: "ordinary_native",
+              presentation: "native_queue_busy_local",
+              reasonCode: "nq_thread_busy",
+            },
+          }),
+          { status: 200 }
+        );
+      }
+      if (url.includes("/m/api/v1/session-send")) {
+        postBody = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
+        return new Response(
+          JSON.stringify({
+            status: "desktop_native_queue_local_queued",
+            route,
+            actionId,
+            phase: "local_queued",
+            position: 1,
+          }),
+          { status: 200 }
+        );
+      }
+      return new Response("{}", { status: 404 });
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    render(<MessageComposer session={session} onQueueChanged={onQueueChanged} />);
+    const input = await screen.findByTestId("composer-input");
+    const sendBtn = await screen.findByTestId("composer-send");
+    await waitFor(() => expect(sendBtn).toHaveTextContent(/加入待发队列/));
+
+    fireEvent.change(input, { target: { value: "忙时排队消息" } });
+    await waitFor(() => expect(sendBtn).toBeEnabled());
+    fireEvent.click(sendBtn);
+
+    await waitFor(() => expect(postBody).not.toBeNull());
+    expect(postBody?.["text"]).toBe("忙时排队消息");
+    await waitFor(() => expect(input).toHaveValue(""));
+    expect(screen.queryByTestId("send-receipt-desktop-native-queue")).toBeNull();
+    expect(onQueueChanged).toHaveBeenCalled();
+  });
+
+  it("CodexQueuePanel 支持本地队列编辑、撤回、暂停，禁插队，并在 queued_waiting 后转只读追踪", async () => {
+    let queueActions: Array<Record<string, unknown>> = [
+      {
+        actionId,
+        route,
+        state: "queued",
+        position: 1,
+        textPreview: "原始本地排队文案",
+        receipt: null,
+      },
+    ];
+    let queuePaused = false;
+    let editPayload: Record<string, unknown> | null = null;
+    let retractCalls = 0;
+    let pauseCalls = 0;
+
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url.includes("/m/api/v1/codex/queue/edit")) {
+        editPayload = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
+        queueActions = [
+          {
+            ...queueActions[0],
+            textPreview: String(editPayload.text ?? ""),
+          },
+        ];
+        return new Response(
+          JSON.stringify({
+            actionId,
+            text: String(editPayload.text ?? ""),
+            state: "queued",
+          }),
+          { status: 200 }
+        );
+      }
+      if (url.includes("/m/api/v1/codex/queue/retract")) {
+        retractCalls += 1;
+        queueActions = [];
+        return new Response(JSON.stringify({ ok: true }), { status: 200 });
+      }
+      if (url.includes("/m/api/v1/codex/queue/pause")) {
+        pauseCalls += 1;
+        queuePaused = true;
+        return new Response(JSON.stringify({ ok: true, queuePaused: true }), { status: 200 });
+      }
+      if (url.includes("/m/api/v1/codex/queue")) {
+        return new Response(
+          JSON.stringify({
+            actions: queueActions,
+            blockedReasonCode: null,
+            blockedActionIds: [],
+            canInterrupt: false,
+            queuePaused,
+            queuePauseToken: queuePaused ? "pause-tok-1" : null,
+          }),
+          { status: 200 }
+        );
+      }
+      return new Response("{}", { status: 404 });
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    const view = render(<CodexQueuePanel sessionId="A" refreshSignal={0} />);
+    await screen.findByTestId(`codex-queue-row-${actionId}`);
+    expect(screen.getByTestId("codex-queue-panel")).toHaveTextContent(/待发（Tuvis 本地队列）/);
+    expect(screen.queryByTestId(`codex-queue-prioritize-${actionId}`)).toBeNull();
+
+    // 1) 编辑并保存
+    fireEvent.click(screen.getByTestId(`codex-queue-edit-${actionId}`));
+    const editInput = await screen.findByTestId(`codex-queue-edit-input-${actionId}`);
+    fireEvent.change(editInput, { target: { value: "修改后的本地排队文案" } });
+    fireEvent.click(screen.getByTestId(`codex-queue-edit-save-${actionId}`));
+    await waitFor(() => expect(editPayload?.["text"]).toBe("修改后的本地排队文案"));
+    await waitFor(() =>
+      expect(screen.getByTestId(`codex-queue-preview-${actionId}`)).toHaveTextContent(
+        "修改后的本地排队文案"
+      )
+    );
+
+    // 2) 暂停派发
+    fireEvent.click(screen.getByTestId("codex-queue-pause"));
+    await waitFor(() => expect(pauseCalls).toBe(1));
+    await screen.findByTestId("codex-queue-resume");
+
+    // 3) 服务端推进为 queued_waiting（已交 Codex 原生队列）后，编辑/撤回按钮消失，显示「已入队，等待 Codex App 消费」
+    queueActions = [
+      {
+        actionId,
+        route,
+        state: "accepted",
+        phase: "queued_waiting",
+        position: null,
+        textPreview: "修改后的本地排队文案",
+        receipt: null,
+      },
+    ];
+    view.rerender(<CodexQueuePanel sessionId="A" refreshSignal={1} />);
+    await waitFor(() =>
+      expect(screen.getByTestId(`codex-queue-position-${actionId}`)).toHaveTextContent(
+        /已入队，等待 Codex App 消费/
+      )
+    );
+    expect(screen.queryByTestId(`codex-queue-edit-${actionId}`)).toBeNull();
+    expect(screen.queryByTestId(`codex-queue-retract-${actionId}`)).toBeNull();
+
+    // 4) 切回 queued 后点击撤回，条目移除
+    queueActions = [
+      {
+        actionId,
+        route,
+        state: "queued",
+        position: 1,
+        textPreview: "待撤回条目",
+        receipt: null,
+      },
+    ];
+    view.rerender(<CodexQueuePanel sessionId="A" refreshSignal={2} />);
+    const retractBtn = await screen.findByTestId(`codex-queue-retract-${actionId}`);
+    fireEvent.click(retractBtn);
+    await waitFor(() => expect(retractCalls).toBe(1));
+    await waitFor(() =>
+      expect(screen.queryByTestId(`codex-queue-row-${actionId}`)).toBeNull()
+    );
   });
 });

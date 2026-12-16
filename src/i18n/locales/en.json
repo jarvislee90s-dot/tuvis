@@ -3021,7 +3021,6 @@
       "attachAddAria": "Add attachment",
       "attachAddTitleNoCwd": "This session has no project directory info; attachments cannot be uploaded",
       "attachAddTitle": "Add attachment (saved to the project directory .tuvis-attachments/)",
-      "nqLocalPathAttachHint": "Attachments will be saved to project .tuvis-attachments/ and sent as local path references.",
       "attachReadOnlyTitle": "Attachments are read-only: this workspace cannot clear them after sending",
       "recheckOriginal": "Check original action",
       "sendSlotStorageUnavailable": "Local storage is unavailable, so nothing was sent (draft kept). Allow storage for this site and retry.",
@@ -3453,6 +3452,12 @@
         "prioritizeBusy": "The desktop is busy or a dispatch is still in flight; this message cannot jump the queue right now",
         "prioritizeUnknownBarrier": "A message's delivery result is unknown and it is blocking the queue; check that entry in the queue, or verify on the desktop and click \"Continue queue\". This message is still queued and has not been sent.",
         "edit": "Edit",
+        "editSave": "Save",
+        "editCancel": "Cancel",
+        "localQueueLabel": "Pending (Tuvis local queue)",
+        "pauseDispatch": "Pause delivery",
+        "pauseFailed": "Could not pause delivery: {{message}}",
+        "alreadyClaimed": "This item has already been claimed for delivery and can no longer be edited or withdrawn",
         "editFailed": "Could not edit: {{message}}",
         "editDraftConflict": "You have a draft. Choose how to restore the withdrawn message:",
         "editDraftReplace": "Replace draft",
@@ -3620,7 +3625,8 @@
         "desktopNativeQueue_reason_historyUnreadable": "The formal history is malformed or its prefix does not match; verification is impossible.",
         "desktopNativeQueue_reason_actionUnresolved": "Another action is still unresolved on this thread; the next message cannot be sent yet.",
         "desktopNativeQueue_reason_cliObjectChanged": "Could not confirm the approved CLI file; nothing was executed.",
-        "desktopNativeQueue_reason_freezeTaskFailed": "The pre-write freeze task failed; the result is unknown."
+        "desktopNativeQueue_reason_freezeTaskFailed": "The pre-write freeze task failed; the result is unknown.",
+        "enqueueLocalQueue": "Add to queue"
       },
       "async": {
         "bypassPaused": "Answer this only (keep old queue paused)",

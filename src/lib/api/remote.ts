@@ -80,17 +80,18 @@ export interface WindowsCodexTextPreferenceView {
  * profile、按动作绑定 reader 的普通形态）。
  */
 export type WindowsCodexTextEnvironment =
-  | "inactive"
-  | "scoped_native"
-  | "scoped_without_native"
-  | "ordinary_native";
+  "inactive" | "scoped_native" | "scoped_without_native" | "ordinary_native";
 
 /** M2：Windows 文本路由的**线程资格**呈现（服务端按资格结论下发）。
  *
  * `thread_ineligible` = 当前线程不可发送；`native_ready` = 可走原生队列；
  * `ipc_compat` = 走已验证的 Desktop IPC 文本兼容路由。**未查线程时缺席**。
  */
-export type WindowsCodexTextPresentation = "thread_ineligible" | "native_ready" | "ipc_compat";
+export type WindowsCodexTextPresentation =
+  | "thread_ineligible"
+  | "native_ready"
+  | "native_queue_busy_local"
+  | "ipc_compat";
 
 /** M2：Windows 文本偏好的状态投影（可选 DTO）。 */
 export interface WindowsCodexTextStatus {

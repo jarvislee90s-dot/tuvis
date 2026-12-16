@@ -551,14 +551,14 @@ Expected: 全部 PASS，exit 0；随后提交 `feat(codex): add local busy queue
 - Modify: `src/i18n/locales/zh.json`、`src/i18n/locales/en.json`
 - Test: `tests/mobile/CodexNativeQueueFlow.test.tsx`、`tests/mobile/CodexQueuePanel.test.tsx`
 
-- [ ] **Step 1: 写 RED DOM 用例**
+- [x] **Step 1: 写 RED DOM 用例**
 
 在 `CodexNativeQueueFlow.test.tsx` 新增用例：
 - 线程忙时发送 → 列表出现「待发（Tuvis 本地队列）」条目，按钮展示**编辑**、**撤回**、**暂停派发**（明确不展示插队按钮）；
 - 点击编辑保存后更新条目文案；点击撤回后条目移除；
 - 服务端推进为 `queued_waiting`（已交 Codex 原生队列）后，编辑/撤回按钮消失，状态诚实显示「已入队，等待 Codex App 消费」。
 
-- [ ] **Step 2: 运行确认 RED**
+- [x] **Step 2: 运行确认 RED**
 
 Run:
 ```bash
@@ -566,13 +566,13 @@ pnpm exec vitest run tests/mobile/CodexNativeQueueFlow.test.tsx tests/mobile/Cod
 ```
 Expected: 新增断言 FAIL。
 
-- [ ] **Step 3: 实现前端控件与双语文案（GREEN）**
+- [x] **Step 3: 实现前端控件与双语文案（GREEN）**
 
 1. 扩展 `SendInfo` / `SendResult` 类型支持 `native_queue_busy_local` 与 `desktop_native_queue_local_queued`。
 2. `CodexQueuePanel.tsx` / `MessageComposer.tsx` 渲染本地待发队列卡片（编辑弹窗/行内编辑、撤回确认、暂停开关），对 `desktop_native_queue` 禁用插队按钮；当条目进入 `queued_waiting` 后切换为只读阶段追踪。
 3. 同步补齐 `zh.json` 与 `en.json` 双语文案。
 
-- [ ] **Step 4: 复跑前端与 i18n 门禁并 Commit**
+- [x] **Step 4: 复跑前端与 i18n 门禁并 Commit**
 
 Run:
 ```bash

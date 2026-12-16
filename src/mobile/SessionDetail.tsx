@@ -3929,7 +3929,9 @@ function SessionDetailContent({
                 )}
               </div>
             )}
-            {!nqHistoryActive && (
+            {(!nqHistoryActive ||
+              nqSendInfo?.codexWindowsText?.environment === "ordinary_native" ||
+              nqSendInfo?.queueLocalOnly === true) && (
               <CodexQueuePanel
                 key={`codex-queue-${session.id}`}
                 sessionId={session.id}
@@ -4174,11 +4176,16 @@ function SessionDetailContent({
           m.text !== "" && (
             <div
               data-testid={`codex-assistant-copy-${m.id}`}
-              className="mt-1 flex w-full justify-end"
+              className="mt-1.5 flex w-full justify-start"
             >
-              <CopyButton text={m.text} label={i18n.t("mobile.msgRender.copy")} />
+              <CopyButton text={m.text} label={i18n.t("mobile.msgRender.copy")} variant="ghost" />
             </div>
           )}
+        {!hasStructuredCommand && isUser && m.text !== "" && (
+          <div data-testid={`codex-user-copy-${m.id}`} className="mt-1 flex w-full justify-end">
+            <CopyButton text={m.text} label={i18n.t("mobile.msgRender.copy")} variant="ghost" />
+          </div>
+        )}
         {hasStructuredCommand && m.commandExecution !== undefined && (
           <CommandExecutionCard execution={m.commandExecution} messageId={m.id} />
         )}
@@ -4533,6 +4540,18 @@ function SessionDetailContent({
                     )}
                     {deliveries.map(renderMedia)}
                   </div>
+                  {isUser && m.content !== "" && (
+                    <div
+                      data-testid={`user-message-copy-${m.seq}`}
+                      className="mt-1 flex w-full justify-end"
+                    >
+                      <CopyButton
+                        text={m.content}
+                        label={i18n.t("mobile.msgRender.copy")}
+                        variant="ghost"
+                      />
+                    </div>
+                  )}
                 </li>
               );
             })}
