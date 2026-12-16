@@ -5792,6 +5792,16 @@ async fn ordinary_dev_native_send_local_queue_allows_enqueue_during_observed_in_
     assert!(did_work_after, "前一条结案清屏障后应自动派发本地队首");
     assert_eq!(nq::cli_exec_count(), 1, "清屏障后应通过一次 codex queue 派发");
 
+    // 先让自动派发的本地队首结案清屏障，再单独验证 unk-1 的屏障查询与人工解除
+    {
+        let conn = Connection::open(&f.path).unwrap();
+        conn.execute(
+            "UPDATE codex_actions SET compat_outstanding=0, updated_at=250 WHERE action_id=?1",
+            rusqlite::params![&action_id],
+        )
+        .unwrap();
+    }
+
     // 5) 若存在 phase='unknown' 的异常屏障，仍严格拒 nq_action_unresolved 且 refused_with 返回 textOnly=false
     {
         let conn = Connection::open(&f.path).unwrap();
@@ -5816,4 +5826,32 @@ async fn ordinary_dev_native_send_local_queue_allows_enqueue_during_observed_in_
     assert_eq!(unk_view["injectable"], false, "unknown 屏障必须继续拦截: {unk_view}");
     assert_eq!(unk_view["reasonCode"], "nq_action_unresolved", "{unk_view}");
     assert_eq!(unk_view["textOnly"], false, "普通模式拒绝视图也必须保持 textOnly=false: {unk_view}");
+
+    // 6) GET /codex/queue 应返回 native_delivery_unknown（非 compat_outstanding）+ barrierActionIds，
+    //    且 POST /codex/queue/force-continue 在普通模式未连 Desktop IPC 时也能解除该屏障并恢复可发
+    let (q_st, q_view) = request(
+        &f.app,
+        "GET",
+        &format!("/m/api/v1/codex/queue?session_id={THREAD_A}"),
+        &jar,
+        None,
+    )
+    .await;
+    assert_eq!(q_st, StatusCode::OK, "{q_view}");
+    assert_eq!(q_view["blockedReasonCode"], "native_delivery_unknown", "{q_view}");
+    assert_eq!(q_view["barrierActionIds"], serde_json::json!(["unk-1"]), "{q_view}");
+
+    let (fc_st, fc_body) = request(
+        &f.app,
+        "POST",
+        "/m/api/v1/codex/queue/force-continue",
+        &jar,
+        Some(json!({ "actionId": "unk-1" })),
+    )
+    .await;
+    assert_eq!(fc_st, StatusCode::OK, "普通模式人工解除 unknown 屏障应成功: {fc_body}");
+
+    let (after_st, after_view) = get_info(&f, &jar).await;
+    assert_eq!(after_st, StatusCode::OK);
+    assert_eq!(after_view["injectable"], true, "人工解除 unknown 屏障后应恢复可发: {after_view}");
 }

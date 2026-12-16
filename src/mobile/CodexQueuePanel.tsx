@@ -676,7 +676,9 @@ export default function CodexQueuePanel({
   const forceContinue = useCallback(async () => {
     if (disconnectedRef.current || disconnected || operationBusy) return;
     const sid = sessionId;
-    const ids = view?.blockedActionIds ?? [];
+    const ids = view?.blockedActionIds?.length
+      ? view.blockedActionIds
+      : (view?.barrierActionIds ?? []);
     setForceArmed(false);
     if (ids.length === 0) return;
     // F05 修复轮 2：整批解除冻结配对代际——换主机后不再 POST 后续 id、不重拉
@@ -711,9 +713,10 @@ export default function CodexQueuePanel({
       if (!stalePairing() && sessionRef.current === sid) {
         setForceBusy(false);
         await load();
+        onQueueStateChanged?.();
       }
     }
-  }, [disconnected, operationBusy, sessionId, view, load, stopQueueObservation]);
+  }, [disconnected, operationBusy, sessionId, view, load, onQueueStateChanged, stopQueueObservation]);
 
   // S5：恢复用户在这份视图中核对的暂停（唯一解除出口）。token 在点击时冻结；
   // 旧后端/老库 NULL 行没有身份时不得退化为清除“当前任意暂停”。成功/失败都重拉。
@@ -963,10 +966,13 @@ export default function CodexQueuePanel({
   }
   // 人工解除按钮仅两类**无自动恢复路径**的阻塞态可见（native_turn_pending 等待
   // Turn 终态自动继续，不提供）；靶向清单来自服务端 blockedActionIds
+  const resolvedBlockedActionIds = view.blockedActionIds?.length
+    ? view.blockedActionIds
+    : (view.barrierActionIds ?? []);
   const canForceContinue =
     (view.blockedReasonCode === "native_delivery_unknown" ||
       view.blockedReasonCode === "compat_outstanding") &&
-    (view.blockedActionIds?.length ?? 0) > 0;
+    resolvedBlockedActionIds.length > 0;
   // T05：共享停止控制器的在飞闸（composer 停止入口在飞时，本面板打断臂同样锁住
   // ——同一破坏性动作不出现第二条并发指令）
   const stopGated = turnControl?.stopping === true;

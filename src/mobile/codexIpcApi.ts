@@ -228,6 +228,8 @@ export interface CodexQueueView {
   actions: CodexActionView[];
   blockedReasonCode: string | null;
   blockedActionIds?: string[];
+  /** 后端 `CodexQueueView.barrier_action_ids` 实际序列化为 `barrierActionIds`。 */
+  barrierActionIds?: string[];
   canInterrupt?: boolean;
   /** 当前线程存在暂停行。旧后端可能省略暂停字段。 */
   queuePaused?: boolean;

@@ -2065,4 +2065,60 @@ describe("Task 9: desktop_native_queue 忙时 Tuvis 本地待发队列控件", (
       expect(screen.queryByTestId(`codex-queue-row-${actionId}`)).toBeNull()
     );
   });
+
+  it("CodexQueuePanel 支持 barrierActionIds + native_delivery_unknown 渲染人工继续按钮并触发解除", async () => {
+    let released = false;
+    let forceContinueActionId: string | null = null;
+    const onQueueStateChanged = vi.fn();
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url.includes("/m/api/v1/codex/queue/force-continue")) {
+        const body = JSON.parse(String(init?.body ?? "{}")) as { actionId?: string };
+        forceContinueActionId = body.actionId ?? null;
+        released = true;
+        return new Response(
+          JSON.stringify({
+            actionId,
+            state: "unknown",
+            position: null,
+            receipt: null,
+          }),
+          { status: 200 }
+        );
+      }
+      if (url.includes("/m/api/v1/codex/queue")) {
+        return new Response(
+          JSON.stringify({
+            actions: [],
+            blockedReasonCode: released ? null : "native_delivery_unknown",
+            barrierActionIds: released ? [] : [actionId],
+            canInterrupt: false,
+            queuePaused: false,
+          }),
+          { status: 200 }
+        );
+      }
+      return new Response("{}", { status: 404 });
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    render(
+      <CodexQueuePanel
+        sessionId="A"
+        refreshSignal={0}
+        onQueueStateChanged={onQueueStateChanged}
+      />
+    );
+    await screen.findByTestId("codex-queue-blocked");
+    expect(screen.getByTestId("codex-queue-blocked")).toHaveAttribute(
+      "data-reason",
+      "native_delivery_unknown"
+    );
+    const forceBtn = await screen.findByTestId("codex-queue-force-continue");
+    fireEvent.click(forceBtn);
+    const confirmYes = await screen.findByTestId("codex-queue-force-yes");
+    fireEvent.click(confirmYes);
+    await waitFor(() => expect(forceContinueActionId).toBe(actionId));
+    await waitFor(() => expect(onQueueStateChanged).toHaveBeenCalled());
+  });
 });

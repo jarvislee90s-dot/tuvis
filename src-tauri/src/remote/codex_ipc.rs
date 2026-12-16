@@ -6514,12 +6514,14 @@ pub async fn queue_view(
             // 优先级：unknown/缺 turnId（**永不自动解除**）> accepted+turnId（等待
             // 后自动继续）> compat。若两者并存，队列最终仍会停在 Unknown 屏障上，
             // 「自动继续」就是失实承诺——如实优先展示无自动恢复路径。
-            let native_unknown = rows
-                .iter()
-                .any(|(r, s, tid)| r == "desktop_ipc" && (*s != "accepted" || !*tid));
-            let native_pending = rows
-                .iter()
-                .any(|(r, s, tid)| r == "desktop_ipc" && s == "accepted" && *tid);
+            let native_unknown = rows.iter().any(|(r, s, tid)| {
+                (r == "desktop_ipc" && (*s != "accepted" || !*tid))
+                    || (r == "desktop_native_queue" && s != "accepted" && s != "reserved")
+            });
+            let native_pending = rows.iter().any(|(r, s, tid)| {
+                (r == "desktop_ipc" && s == "accepted" && *tid)
+                    || (r == "desktop_native_queue" && (s == "accepted" || s == "reserved"))
+            });
             if native_unknown {
                 Some(BLOCKED_NATIVE_DELIVERY_UNKNOWN.to_string())
             } else if native_pending {
@@ -6826,18 +6828,44 @@ pub async fn queue_force_continue(
     let Some((device_id, _)) = device_identity(st.as_ref(), &headers) else {
         return forbidden_defense();
     };
-    if let Err(code) = st.codex_control.send_gate_static() {
-        let (status, reason) = static_gate_refusal(code);
-        return json_no_store(
-            status,
-            serde_json::json!({ "error": code, "reasonCode": code, "reason": reason }),
-        );
-    }
     let store = st.codex_control.router.store();
-    match store.get_for_device(&action_id, &device_id) {
-        Ok(Some(_)) => {}
+    let _initial_view = match store.get_for_device(&action_id, &device_id) {
+        Ok(Some(v)) => v,
         Ok(None) => return error_body(StatusCode::NOT_FOUND, "no_action", None),
         Err(_) => return error_body(StatusCode::INTERNAL_SERVER_ERROR, "internal", None),
+    };
+    #[cfg(all(
+        windows,
+        debug_assertions,
+        any(
+            feature = "windows-codex-native-core",
+            feature = "windows-codex-ordinary-native-dev"
+        )
+    ))]
+    let is_ordinary_nq = {
+        use crate::services::codex_desktop_ipc::types::ControlRoute;
+        matches!(
+            st.store.with(|conn| crate::database::dao::codex_actions::get_row(conn, &action_id)),
+            Ok(Some(ref row)) if row.route == ControlRoute::DesktopNativeQueue
+        ) && crate::remote::ordinary_dev_native_send::assembled()
+    };
+    #[cfg(not(all(
+        windows,
+        debug_assertions,
+        any(
+            feature = "windows-codex-native-core",
+            feature = "windows-codex-ordinary-native-dev"
+        )
+    )))]
+    let is_ordinary_nq = false;
+    if !is_ordinary_nq {
+        if let Err(code) = st.codex_control.send_gate_static() {
+            let (status, reason) = static_gate_refusal(code);
+            return json_no_store(
+                status,
+                serde_json::json!({ "error": code, "reasonCode": code, "reason": reason }),
+            );
+        }
     }
     // 成员共享同一实际发送的屏障；属主核对在重定向之前完成。
     let action_id = match store.canonical_batch_action_id(&action_id) {
@@ -6848,7 +6876,7 @@ pub async fn queue_force_continue(
     // Task2：受限目标（静态门关闭 / 候选授权范围内）在**任何持久变更前**拒绝；
     // 过期/无镜像投影不是放行证据。已获明确证据的旧原生通道（静态门开、非候选
     // 范围）继续按既有账本资格处理，不因本项被误禁。
-    if reject_restricted_target(&st, &key).await {
+    if !is_ordinary_nq && reject_restricted_target(&st, &key).await {
         return error_body(
             StatusCode::CONFLICT,
             "target_disconnected",
