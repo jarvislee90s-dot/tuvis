@@ -1536,7 +1536,10 @@ export default function MessageComposer({
       if (variant === "observed" || variant === "replied") {
         onSendHistoryRefresh?.();
       }
-      if (variant === "replied" && facts.draftMayBeKept === false) {
+      const clearOrdinaryOnAdmitted =
+        (variant === "queued" || variant === "observed") &&
+        sendInfoRef.current?.codexWindowsText?.environment === "ordinary_native";
+      if (clearOrdinaryOnAdmitted || (variant === "replied" && facts.draftMayBeKept === false)) {
         const anchor = nqAnchorRef.current;
         const liveDigest = sendInfoRef.current?.hostGenerationDigest;
         const frozenDigest = facts.hostGenerationDigest;
@@ -3876,7 +3879,9 @@ export default function MessageComposer({
               }),
             ]);
             if (stalePairing()) return;
-            const reply = res as Partial<Extract<SendResult, { route: "desktop_native_queue" }>> | null;
+            const reply = res as Partial<
+              Extract<SendResult, { route: "desktop_native_queue" }>
+            > | null;
             const variant =
               reply &&
               reply.route === "desktop_native_queue" &&
@@ -3918,8 +3923,7 @@ export default function MessageComposer({
           agentType: tool ?? "",
           instanceId: session.dshInstanceId,
           codexRoute: sendInfo.route,
-          actionTicket:
-            uiaTicket?.actionTicket ?? m2CompatTicket?.actionTicket,
+          actionTicket: uiaTicket?.actionTicket ?? m2CompatTicket?.actionTicket,
         });
         // S5：代际已前进（新发送已开）或本次预算已到期移交面板的，本响应一律
         // 作废不回写（计时器清理在 finally，按闭包归属——碰不到新动作的计时器）。

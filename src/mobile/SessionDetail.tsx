@@ -3625,35 +3625,28 @@ function SessionDetailContent({
           />
         )}
         {/* M2：Windows Codex App 纯文本路由的服务端结论（只读）。 */}
-        {currentCodexSendInfo?.codexWindowsText && (
-          <div data-testid="codex-windows-text-state" className="text-xs text-[var(--mut)]">
-            {windowsCodexTextPreferenceCopy(currentCodexSendInfo.codexWindowsText) && (
-              <p data-testid="codex-windows-text-preference-on">
-                {windowsCodexTextPreferenceCopy(currentCodexSendInfo.codexWindowsText)}
-              </p>
-            )}
-            {windowsCodexTextEnvironmentCopy(currentCodexSendInfo.codexWindowsText) && (
-              <p data-testid="codex-windows-text-environment-inactive">
-                {windowsCodexTextEnvironmentCopy(currentCodexSendInfo.codexWindowsText)}
-              </p>
-            )}
-            {windowsCodexTextPresentationCopy(currentCodexSendInfo.codexWindowsText) && (
-              <p data-testid="codex-windows-text-presentation">
-                {windowsCodexTextPresentationCopy(currentCodexSendInfo.codexWindowsText)}
-              </p>
-            )}
-            {currentCodexSendInfo.codexWindowsText.reasonCode && (
-              <p data-testid="codex-windows-text-reason">
-                {windowsCodexTextReasonCopy(currentCodexSendInfo.codexWindowsText.reasonCode)}
-              </p>
-            )}
-            {windowsCodexTextDiagnosticCopy(currentCodexSendInfo.codexWindowsText.diagnosticCode) && (
-              <p data-testid="codex-windows-text-diagnostic">
-                {windowsCodexTextDiagnosticCopy(currentCodexSendInfo.codexWindowsText.diagnosticCode)}
-              </p>
-            )}
-          </div>
-        )}
+        {currentCodexSendInfo?.codexWindowsText &&
+          (() => {
+            const wt = currentCodexSendInfo.codexWindowsText;
+            const isOrdinaryNative = wt.environment === "ordinary_native";
+            const prefCopy = !isOrdinaryNative ? windowsCodexTextPreferenceCopy(wt) : null;
+            const envCopy = !isOrdinaryNative ? windowsCodexTextEnvironmentCopy(wt) : null;
+            const presCopy = !isOrdinaryNative ? windowsCodexTextPresentationCopy(wt) : null;
+            const reasonCopy = wt.reasonCode ? windowsCodexTextReasonCopy(wt.reasonCode) : null;
+            const diagCopy = windowsCodexTextDiagnosticCopy(wt.diagnosticCode);
+            if (!prefCopy && !envCopy && !presCopy && !reasonCopy && !diagCopy) return null;
+            return (
+              <div data-testid="codex-windows-text-state" className="text-xs text-[var(--mut)]">
+                {prefCopy && <p data-testid="codex-windows-text-preference-on">{prefCopy}</p>}
+                {envCopy && (
+                  <p data-testid="codex-windows-text-environment-inactive">{envCopy}</p>
+                )}
+                {presCopy && <p data-testid="codex-windows-text-presentation">{presCopy}</p>}
+                {reasonCopy && <p data-testid="codex-windows-text-reason">{reasonCopy}</p>}
+                {diagCopy && <p data-testid="codex-windows-text-diagnostic">{diagCopy}</p>}
+              </div>
+            );
+          })()}
         {/* 2026-10-20 复审 P2：Codex 控件**不跟随**旧 `isSummary`（idle/finished 时
           QuestionCard 的总结态隐藏条件）；能力、pending、屏障与队列按投影真实状态
           展示。QuestionCard 仍保持原总结态门（终端卡行为不变）。 */}
@@ -3671,6 +3664,8 @@ function SessionDetailContent({
               />
             ) : (
               // R16：App 会话去掉"总能力徽标"，但**stale（断链/换代）必须如实显示**。
+              // 普通 Windows 原生模式不依赖旧 Desktop IPC，不再弹陈旧的 IPC 断连横幅。
+              currentCodexSendInfo?.codexWindowsText?.environment !== "ordinary_native" &&
               codexState.stale && (
                 <p
                   data-testid="codex-stale-note"
@@ -3698,7 +3693,12 @@ function SessionDetailContent({
             )}
             <CodexOperationToolbar
               key={`codex-ops-${session.id}`}
-              operations={nqHistoryActive ? undefined : codexDisplay.operations}
+              operations={
+                nqHistoryActive ||
+                currentCodexSendInfo?.codexWindowsText?.environment === "ordinary_native"
+                  ? undefined
+                  : codexDisplay.operations
+              }
               reconnecting={codexDisplay.reconnecting}
               identityPending={codexDisplay.identityPending}
               onOpenDetails={() => setCodexAdaptOpen(true)}
@@ -4094,6 +4094,7 @@ function SessionDetailContent({
         allowLocalDraft={appForm}
         codexDisconnected={
           appForm &&
+          currentCodexSendInfo?.codexWindowsText?.environment !== "ordinary_native" &&
           codexState !== null &&
           (codexState.stale === true || codexState.availability === "unavailable")
         }

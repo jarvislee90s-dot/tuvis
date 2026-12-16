@@ -666,8 +666,38 @@ describe("Task 5 · 诊断细码映射到精确文案", () => {
     await screen.findByTestId("composer-input");
     await screen.findByTestId("codex-windows-text-diagnostic");
 
-    expect(
-      screen.queryByText(i18n.t("mobile.codex.windowsText.settingsUnavailable"))
-    ).toBeNull();
+    expect(screen.queryByText(i18n.t("mobile.codex.windowsText.settingsUnavailable"))).toBeNull();
+  });
+
+  it("ordinary_native 就绪态隐藏陈旧 IPC 断连横幅与主卡面冗长调试文案，并在入队后清空草稿", async () => {
+    const api = installFetch(
+      nativeReadyInfo({
+        codexWindowsText: {
+          preferences: prefsOf(true, false),
+          environment: "ordinary_native",
+          presentation: "native_ready",
+          reasonCode: null,
+        },
+      })
+    );
+    api.setSendResponse({
+      status: "desktop_native_queue_queued",
+      route: "desktop_native_queue",
+      actionId: SERVER_ACTION_ID,
+      phase: "queued_waiting",
+      draftMayBeKept: true,
+    });
+    render(<SessionDetail session={makeSession()} onBack={() => undefined} />);
+    const input = await screen.findByTestId("composer-input");
+
+    // 主卡面不渲染陈旧 IPC 断连提示与冗长调试说明
+    expect(screen.queryByTestId("codex-stale-note")).toBeNull();
+    expect(screen.queryByTestId("codex-windows-text-state")).toBeNull();
+
+    fireEvent.change(input, { target: { value: "测试发送" } });
+    await waitFor(() => expect(screen.getByTestId("composer-send")).toBeEnabled());
+    fireEvent.click(screen.getByTestId("composer-send"));
+    await waitFor(() => expect(api.posts()).toHaveLength(1));
+    await waitFor(() => expect(screen.getByTestId("composer-input")).toHaveValue(""));
   });
 });

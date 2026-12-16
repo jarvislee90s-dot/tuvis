@@ -2119,8 +2119,8 @@ fn parse_formal_turn_append_limited(
             return Err(FormalAppendError::PrefixMismatch.into());
         }
         if let Some(budgets) = budgets {
-            if line.len() > budgets.max_record_bytes {
-                // 单行越限：在解析/分配该行内容前拒绝整次。
+            if checked_baseline && line.len() > budgets.max_record_bytes {
+                // 单行越限：仅对追加段拒绝整次（冻结前缀已由 SHA-256 校验，可能含历史大图/长输出）。
                 return Err(FormalTurnAppendLimitError::LimitExceeded);
             }
         }
@@ -2130,6 +2130,20 @@ fn parse_formal_turn_append_limited(
             count += 1;
             if budgets.is_some_and(|budgets| count > budgets.max_records) {
                 return Err(FormalTurnAppendLimitError::LimitExceeded);
+            }
+            if !checked_baseline
+                && count > 1
+                && budgets.is_some_and(|budgets| line.len() > budgets.max_record_bytes)
+            {
+                if end as u64 == baseline.file_len {
+                    verify_formal_prefix(bytes, end, count, session_meta_id.as_deref(), baseline)?;
+                    checked_baseline = true;
+                    continue;
+                }
+                if end as u64 > baseline.file_len {
+                    return Err(FormalAppendError::PrefixMismatch.into());
+                }
+                continue;
             }
             let value: serde_json::Value = match serde_json::from_slice(line) {
                 Ok(value) => value,
@@ -3948,5 +3962,36 @@ mod tests {
         );
         assert!(!appended.stamp.is_short_usable());
         assert_eq!(appended.watermark.record_count, 3);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn append_allows_oversized_historical_line_in_frozen_prefix() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("history.jsonl");
+        let big_text = "x".repeat(MAX_APPEND_RECORD_BYTES + 4096);
+        let prefix = format!("{}\n{}\n", meta("t1"), user(&big_text));
+        std::fs::write(&path, &prefix).unwrap();
+        let expected_id = {
+            let file = std::fs::File::open(&path).unwrap();
+            let stamp = file_stamp(&file).unwrap();
+            (u64::from(stamp.identity.0), stamp.identity.1)
+        };
+        let mut file = std::fs::File::open(&path).unwrap();
+        let snapshot = read_exact_formal_snapshot_from_file(&mut file, expected_id, "t1").unwrap();
+
+        let appended = format!(
+            "{prefix}{}\n{}\n{}\n{}\n",
+            r#"{"type":"event_msg","payload":{"type":"task_started","turn_id":"turn-1"}}"#,
+            user("测试发送"),
+            r#"{"type":"response_item","payload":{"type":"message","role":"assistant","phase":"final_answer","content":[{"type":"output_text","text":"收到，发送正常。"}]}}"#,
+            r#"{"type":"event_msg","payload":{"type":"task_complete","turn_id":"turn-1"}}"#
+        );
+        std::fs::write(&path, &appended).unwrap();
+        let mut file = std::fs::File::open(&path).unwrap();
+        let result =
+            read_formal_turn_append_from_file_limited(&mut file, &snapshot.watermark, 64)
+                .expect("冻结前缀中的历史超长行不应阻塞追加段对账");
+        assert_eq!(result.events.len(), 4);
     }
 }
