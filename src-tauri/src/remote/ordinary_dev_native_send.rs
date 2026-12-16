@@ -1411,7 +1411,9 @@ pub(crate) fn refused_with(
         "injectable": false,
         "route": crate::remote::codex_native_queue::ROUTE,
         "reasonCode": reason_code,
-        "textOnly": true,
+        "textOnly": false,
+        "attachmentUploadOnly": false,
+        "attachmentReferenceMode": "local_path",
         "codexWindowsText": {
             "presentation": "thread_ineligible",
             "reasonCode": reason_code,
@@ -1989,10 +1991,19 @@ pub(crate) fn evaluate_eligibility(
                 .map(|opt| opt.is_some())
         })
         .unwrap_or(true);
-    // 4) 未决派发屏障（共用门；查询失败保守拒绝；Tuvis 本地 queued 项不阻塞继续入本地队）。
+    let active_nq_turn = store
+        .with(|conn| {
+            crate::database::dao::codex_actions::has_active_in_flight_nq_turn_conn(
+                conn,
+                &session.id,
+            )
+        })
+        .unwrap_or(false);
+    // 4) 入本地队屏障：仅真正未知/异常或非 NQ 的未决动作才拦截；
+    //    正常在跑的 NQ 回合（queued_waiting / observed_in_thread）允许继续入 Tuvis 本地队。
     let barrier = store
         .with(|conn| {
-            crate::database::dao::codex_actions::native_queue_dispatch_barrier_conn(
+            crate::database::dao::codex_actions::native_queue_local_enqueue_blocked_conn(
                 conn,
                 &session.id,
             )
@@ -2043,7 +2054,7 @@ pub(crate) fn evaluate_eligibility(
         BindError::ThreadIdleUnproven => EligibilityError::ThreadIdleUnproven,
         BindError::FormalHistoryUnavailable => EligibilityError::FormalHistoryUnavailable,
     };
-    let (expected, startup, busy_local_only) = if paused || has_local_queued {
+    let (expected, startup, busy_local_only) = if paused || has_local_queued || active_nq_turn {
         let (_locator, expected, startup) = bind_action_target_readonly(
             &runtime.reader_data_root,
             &runtime.codex_home,

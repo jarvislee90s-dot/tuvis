@@ -1925,6 +1925,10 @@ describe("Task 9: desktop_native_queue 忙时 Tuvis 本地待发队列控件", (
     const input = await screen.findByTestId("composer-input");
     const sendBtn = await screen.findByTestId("composer-send");
     await waitFor(() => expect(sendBtn).toHaveTextContent(/加入待发队列/));
+    expect(screen.getByTestId("composer-nq-busy-local-note")).toHaveTextContent(
+      /当前线程正在运行，新消息将加入 Tuvis 待发队列/
+    );
+    expect(screen.queryByTestId("send-disabled-reason")).toBeNull();
 
     fireEvent.change(input, { target: { value: "忙时排队消息" } });
     await waitFor(() => expect(sendBtn).toBeEnabled());

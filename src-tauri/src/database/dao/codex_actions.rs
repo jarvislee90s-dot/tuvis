@@ -2021,6 +2021,68 @@ pub(crate) fn native_queue_dispatch_barrier_except_action_conn(
     )
 }
 
+pub(crate) fn has_active_in_flight_nq_turn_conn(
+    conn: &Connection,
+    thread_id: &str,
+) -> rusqlite::Result<bool> {
+    conn.query_row(
+        "SELECT EXISTS(
+            SELECT 1 FROM codex_actions a
+            JOIN codex_native_queue_actions q ON q.action_id = a.action_id
+            WHERE a.thread_id = ?1
+              AND a.route = 'desktop_native_queue'
+              AND a.compat_outstanding = 1
+              AND a.barrier_force_released_at IS NULL
+              AND q.phase IN ('queued_waiting', 'observed_in_thread')
+        )",
+        [thread_id],
+        |row| row.get(0),
+    )
+}
+
+/// 入本地队专用屏障：仅在存在真正结果未知/异常或非 NQ 的未决动作时阻塞入本地队；
+/// 正常在跑的 `desktop_native_queue` 回合（`queued_waiting` / `observed_in_thread`）
+/// 允许继续把下一条消息排入 Tuvis 本地队列（不绕过派发屏障，只允许入本地队）。
+pub(crate) fn native_queue_local_enqueue_blocked_conn(
+    conn: &Connection,
+    thread_id: &str,
+) -> rusqlite::Result<bool> {
+    conn.query_row(
+        "SELECT EXISTS(
+            SELECT 1 FROM codex_actions a
+            WHERE a.thread_id = ?1
+              AND (
+                  (
+                      a.compat_outstanding = 1
+                      AND a.barrier_force_released_at IS NULL
+                      AND NOT (
+                          a.route = 'desktop_native_queue'
+                          AND EXISTS (
+                              SELECT 1 FROM codex_native_queue_actions q
+                              WHERE q.action_id = a.action_id
+                                AND q.phase IN ('queued_waiting', 'observed_in_thread')
+                          )
+                      )
+                  )
+                  OR (
+                      a.state = 'reserved'
+                      AND NOT (
+                          a.route = 'desktop_native_queue'
+                          AND EXISTS (
+                              SELECT 1 FROM codex_native_queue_actions q
+                              WHERE q.action_id = a.action_id
+                                AND q.phase IN ('queued_waiting', 'observed_in_thread')
+                          )
+                      )
+                  )
+                  OR (a.state = 'queued' AND a.route != 'desktop_native_queue')
+              )
+        )",
+        [thread_id],
+        |row| row.get(0),
+    )
+}
+
 pub(crate) enum LocalQueueEnqueueOutcome {
     Enqueued { row: ActionRow, position: usize },
     BarrierPresent,
@@ -2045,7 +2107,7 @@ pub(crate) fn enqueue_native_queue_local_conn(
     if !crate::remote::pairing::device_valid(&tx, device_id, now_ms) {
         return Ok(LocalQueueEnqueueOutcome::DeviceRefused);
     }
-    if native_queue_dispatch_barrier_conn(&tx, thread_id)? {
+    if native_queue_local_enqueue_blocked_conn(&tx, thread_id)? {
         return Ok(LocalQueueEnqueueOutcome::BarrierPresent);
     }
     let updated_ticket = tx.execute(

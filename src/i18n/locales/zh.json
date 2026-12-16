@@ -3626,7 +3626,8 @@
         "desktopNativeQueue_reason_actionUnresolved": "同一线程仍有未决动作，暂不能发送下一条。",
         "desktopNativeQueue_reason_cliObjectChanged": "无法确认已批准的 CLI 文件，本次未执行。",
         "desktopNativeQueue_reason_freezeTaskFailed": "写前冻结任务异常，结果未知。",
-        "enqueueLocalQueue": "加入待发队列"
+        "enqueueLocalQueue": "加入待发队列",
+        "busyLocalQueueNote": "当前线程正在运行，新消息将加入 Tuvis 待发队列"
       },
       "async": {
         "bypassPaused": "仅本题先发（保持旧队列暂停）",

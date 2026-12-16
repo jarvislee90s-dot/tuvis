@@ -3626,7 +3626,8 @@
         "desktopNativeQueue_reason_actionUnresolved": "Another action is still unresolved on this thread; the next message cannot be sent yet.",
         "desktopNativeQueue_reason_cliObjectChanged": "Could not confirm the approved CLI file; nothing was executed.",
         "desktopNativeQueue_reason_freezeTaskFailed": "The pre-write freeze task failed; the result is unknown.",
-        "enqueueLocalQueue": "Add to queue"
+        "enqueueLocalQueue": "Add to queue",
+        "busyLocalQueueNote": "The thread is currently running; new messages will be added to the Tuvis local queue"
       },
       "async": {
         "bypassPaused": "Answer this only (keep old queue paused)",

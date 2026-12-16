@@ -5707,3 +5707,113 @@ async fn ordinary_dev_native_send_local_queue_flush_skips_when_preference_off() 
         .unwrap();
     assert_eq!(row_state, "queued", "关闭偏好后未派发条目应保留在 queued");
 }
+
+#[tokio::test]
+async fn ordinary_dev_native_send_local_queue_allows_enqueue_during_observed_in_thread_turn() {
+    nq::reset_cli_exec_count();
+    let project = tempfile::tempdir().unwrap();
+    let att_dir = project.path().join(".tuvis-attachments").join(THREAD_A);
+    std::fs::create_dir_all(&att_dir).unwrap();
+    let img_path = att_dir.join("shot.png");
+    std::fs::write(&img_path, b"png").unwrap();
+
+    let mut a = session();
+    a.form = crate::session::ProcessForm::App;
+    a.project_path = project.path().to_string_lossy().into_owned();
+    let f = Fixture::with_sessions(vec![a.clone()]);
+    let (jar, device_id) = pair(&f.app).await;
+
+    // 1) 插入一条处于正常在跑回合（phase='observed_in_thread', compat_outstanding=1）的前序动作
+    let inflight_id = "inflight-observed-turn-1";
+    {
+        let conn = Connection::open(&f.path).unwrap();
+        conn.execute(
+            "INSERT INTO codex_actions (action_id, device_id, device_name, thread_id, kind, \
+             payload_hash, client_message_id, state, route, created_at, updated_at, compat_outstanding) \
+             VALUES (?1, ?2, 'dev', ?3, 'send', 'h1', 'cmid-1', 'accepted', 'desktop_native_queue', 100, 100, 1)",
+            rusqlite::params![inflight_id, &device_id, THREAD_A],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO codex_native_queue_actions (action_id, ticket_digest, host_generation, \
+             package_version, cli_version, cli_path_digest, rollout_path_digest, watermark_json, \
+             phase, might_have_submitted, created_at, updated_at) \
+             VALUES (?1, 'td1', 'hg1', '1.0', '1.0', 'cpd1', 'rpd1', '{}', 'observed_in_thread', 1, 100, 100)",
+            rusqlite::params![inflight_id],
+        )
+        .unwrap();
+    }
+
+    // 即使 reader 报 Idle，只要有正常在跑回合，GET /session-send-info 必须返回可入本地队投影且 textOnly=false
+    install_ordinary_fixture_busy(crate::remote::codex_native_queue_identity::NqBusy::Idle);
+    let (info_st, view) = get_info(&f, &jar).await;
+    assert_eq!(info_st, StatusCode::OK, "{view}");
+    assert_eq!(view["injectable"], true, "正常在跑回合应允许继续入本地队: {view}");
+    assert_eq!(view["queueLocalOnly"], true, "{view}");
+    assert_eq!(view["textOnly"], false, "{view}");
+    assert_eq!(
+        view["codexWindowsText"]["presentation"],
+        "native_queue_busy_local",
+        "{view}"
+    );
+
+    // 2) POST /session-send（含路径型附件）应零 CLI 成功入 Tuvis 本地队列
+    let (action_id, ticket) = issue_fields(&view);
+    let msg = format!("<image path=\"{}\">\n等前一条跑完再发", img_path.to_string_lossy());
+    *f.expected_text.lock().unwrap() = msg.clone();
+    let (post_st, post_body) = post_nq(&f, &jar, &action_id, &ticket, &msg).await;
+    assert_eq!(post_st, StatusCode::OK, "在跑回合期间应允许入本地队: {post_body}");
+    assert_eq!(post_body["status"], "desktop_native_queue_local_queued");
+    assert_eq!(nq::cli_exec_count(), 0, "入本地队必须零 CLI 派发");
+
+    // 3) 前一条未结案前，刷队循环必须零派发（派发屏障仍在）
+    let st_arc = state(&f.store, vec![a]);
+    let did_work_before =
+        crate::remote::ordinary_dev_native_send::flush_ordinary_local_queue_once(&st_arc).await;
+    assert!(!did_work_before, "前一条未结案前刷队循环不得越过派发屏障");
+    assert_eq!(nq::cli_exec_count(), 0);
+
+    // 4) 前一条结案 replied_completed 并释放 compat_outstanding 后，刷队循环按 FIFO 自动发出本地队首
+    {
+        let conn = Connection::open(&f.path).unwrap();
+        conn.execute(
+            "UPDATE codex_actions SET compat_outstanding=0, updated_at=200 WHERE action_id=?1",
+            rusqlite::params![inflight_id],
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE codex_native_queue_actions SET phase='replied_completed', updated_at=200 WHERE action_id=?1",
+            rusqlite::params![inflight_id],
+        )
+        .unwrap();
+    }
+    let did_work_after =
+        crate::remote::ordinary_dev_native_send::flush_ordinary_local_queue_once(&st_arc).await;
+    assert!(did_work_after, "前一条结案清屏障后应自动派发本地队首");
+    assert_eq!(nq::cli_exec_count(), 1, "清屏障后应通过一次 codex queue 派发");
+
+    // 5) 若存在 phase='unknown' 的异常屏障，仍严格拒 nq_action_unresolved 且 refused_with 返回 textOnly=false
+    {
+        let conn = Connection::open(&f.path).unwrap();
+        conn.execute(
+            "INSERT INTO codex_actions (action_id, device_id, device_name, thread_id, kind, \
+             payload_hash, client_message_id, state, route, created_at, updated_at, compat_outstanding) \
+             VALUES ('unk-1', ?1, 'dev', ?2, 'send', 'h2', 'cmid-2', 'unknown', 'desktop_native_queue', 300, 300, 1)",
+            rusqlite::params![&device_id, THREAD_A],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO codex_native_queue_actions (action_id, ticket_digest, host_generation, \
+             package_version, cli_version, cli_path_digest, rollout_path_digest, watermark_json, \
+             phase, might_have_submitted, created_at, updated_at) \
+             VALUES ('unk-1', 'td2', 'hg1', '1.0', '1.0', 'cpd1', 'rpd1', '{}', 'unknown', 1, 300, 300)",
+            [],
+        )
+        .unwrap();
+    }
+    let (unk_st, unk_view) = get_info(&f, &jar).await;
+    assert_eq!(unk_st, StatusCode::OK);
+    assert_eq!(unk_view["injectable"], false, "unknown 屏障必须继续拦截: {unk_view}");
+    assert_eq!(unk_view["reasonCode"], "nq_action_unresolved", "{unk_view}");
+    assert_eq!(unk_view["textOnly"], false, "普通模式拒绝视图也必须保持 textOnly=false: {unk_view}");
+}

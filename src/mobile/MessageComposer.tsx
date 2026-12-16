@@ -6253,6 +6253,16 @@ export default function MessageComposer({
           {attachmentUnavailableCopy}
         </p>
       )}
+      {(sendInfo?.codexWindowsText?.presentation === "native_queue_busy_local" ||
+        sendInfo?.queueLocalOnly === true) && (
+        <p
+          data-testid="composer-nq-busy-local-note"
+          role="status"
+          className="text-xs text-[var(--mut)]"
+        >
+          {i18n.t("mobile.codex.composer.busyLocalQueueNote")}
+        </p>
+      )}
       {/* C04（队列展示收纳）：codex 队列暂停的解释与恢复入口**只在队列区**
           （CodexQueuePanel）——composer 不再常驻暂停说明/恢复/「本条先发送」；
           发送后只保留简短入队回执。C05：暂停期发送**入队但不派发**（服务端回
