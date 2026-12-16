@@ -508,7 +508,7 @@ Expected: 全部 PASS，exit 0；随后提交 `feat(codex): allow workspace path
 - Modify: `src-tauri/src/remote/codex_ipc.rs`、`src-tauri/src/remote/api.rs`、`src-tauri/src/remote/server.rs`（复用既有队列查询/撤回/编辑/暂停路由）
 - Test: `src-tauri/src/remote/server/ordinary_dev_native_send_tests.rs`
 
-- [ ] **Step 1: 写 RED 用例**
+- [x] **Step 1: 写 RED 用例**
 
 新增 5 条后端整链用例：
 1. `ordinary_dev_native_send_busy_enqueues_to_local_queue_zero_cli`：线程 `ReadBusyA == Busy` 时，远程提交消息入 Tuvis 本地队列（`state='queued', route='desktop_native_queue'`），`cli_exec_count == 0`，不写 `queue_1.sqlite`。
@@ -517,7 +517,7 @@ Expected: 全部 PASS，exit 0；随后提交 `feat(codex): allow workspace path
 4. `ordinary_dev_native_send_local_queue_respects_pause_and_barrier`：暂停态或存在未决屏障时零派发；重启后未 claim 项保留在本地队，已 claim 项按保守 `unknown` 恢复不重投。
 5. `ordinary_dev_native_send_local_queue_m1_unaffected`：M1 候选忙时仍直接拒 `nq_thread_busy`，不入本地队。
 
-- [ ] **Step 2: 运行确认 RED**
+- [x] **Step 2: 运行确认 RED**
 
 Run:
 ```bash
@@ -526,13 +526,13 @@ repair_cargo test --features "$ordinary_features" --lib ordinary_dev_native_send
 ```
 Expected: 5 条均 FAIL。
 
-- [ ] **Step 3: 最小实现（GREEN）**
+- [x] **Step 3: 最小实现（GREEN）**
 
 1. **入本地队**：普通形态 `GET /session-send-info` 在线程 `Busy`（但宿主/能力/设备/写门均通过）时，下发 `presentation: "native_queue_busy_local"`（`injectable: true`, `queueLocalOnly: true`）；`POST /session-send` 收到后在单次 `IMMEDIATE` 事务写入 `codex_actions`（`route='desktop_native_queue', state='queued', queued_text=Some(text)`），零 CLI 调用，返回 `status: "desktop_native_queue_local_queued"` + `actionId` + `position`。
 2. **撤回 / 重编辑 / 暂停**：复用 `GET /m/api/v1/codex/action`（或 `GET /session-queue`）、`POST /m/api/v1/codex/queue/edit` 与暂停端点，仅允许对 `route='desktop_native_queue' AND state='queued'`（未 claim）条目执行撤回（`cancelled`）或更新正文；一旦进入 `reserved` / `about_to_spawn` 立即拒绝（`409 already_claimed`）。
 3. **空闲自动派发**：在普通 listener 启动后的单飞后台循环（复用 `spawn_flush_loop` 节奏，带退避）扫描有 `desktop_native_queue` 本地待发项的线程：检查未暂停 + 无未决屏障 + 单飞锁内 `ReadBusyA == Idle` + 能力门通过 → 原子将 `queued` 升级为 `reserved` + `codex_native_queue_actions(about_to_spawn)` → 走同一 `run_queue_once` 与结案对账核。
 
-- [ ] **Step 4: 复跑验证并 Commit**
+- [x] **Step 4: 复跑验证并 Commit**
 
 Run:
 ```bash

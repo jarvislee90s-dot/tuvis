@@ -2207,6 +2207,7 @@ fn api_router_with_events(
             post(super::codex_ipc::queue_force_continue),
         )
         // S2：打断后队列持久暂停的唯一恢复出口（用户显式「继续发送」）
+        .route("/codex/queue/pause", post(super::codex_ipc::queue_pause))
         .route("/codex/queue/resume", post(super::codex_ipc::queue_resume))
         // T06：已入队消息的显式优先处理闭环（确认停止 → 一次性越队授权恰好一帧；
         // 旧队列保持暂停，不接受正文副本）
@@ -4339,28 +4340,8 @@ impl Drop for BindReceiptGuard {
     }
 }
 
-pub async fn serve(bind: &str, port: u16, state: Arc<RemoteState>) -> Result<(), String> {
-    #[cfg(windows)]
-    if super::codex_uia_scope::blocks_attachment_upload() {
-        return Err("UIA_CANDIDATE_REQUIRES_DEDICATED_LISTENER".into());
-    }
-    #[cfg(all(
-        windows,
-        debug_assertions,
-        any(
-            feature = "native-queue-phase1-candidate",
-            feature = "native-queue-reader-tests",
-            feature = "native-queue-e2e",
-            feature = "windows-codex-dev-scope",
-            test
-        )
-    ))]
-    if std::env::var(super::codex_native_queue::ENV_SEND).as_deref() == Ok("1")
-        || super::codex_native_queue_identity::established().is_some()
-    {
-        return Err("NQ_CANDIDATE_REQUIRES_DEDICATED_LISTENER".into());
-    }
-    // ---- P0-5：普通 Windows dev 的**就绪前保守恢复** ----
+/// 普通 Windows dev 的就绪前保守恢复门（`serve` 与 `mod.rs` 生产启动共用）。
+pub(super) fn run_ordinary_dev_recovery(state: &RemoteState) {
     #[cfg(all(
         windows,
         debug_assertions,
@@ -4388,6 +4369,41 @@ pub async fn serve(bind: &str, port: u16, state: Arc<RemoteState>) -> Result<(),
             }
         }
     }
+    #[cfg(not(all(
+        windows,
+        debug_assertions,
+        any(
+            feature = "windows-codex-ordinary-native-dev",
+            feature = "windows-codex-native-core",
+            test
+        )
+    )))]
+    let _ = state;
+}
+
+pub async fn serve(bind: &str, port: u16, state: Arc<RemoteState>) -> Result<(), String> {
+    #[cfg(windows)]
+    if super::codex_uia_scope::blocks_attachment_upload() {
+        return Err("UIA_CANDIDATE_REQUIRES_DEDICATED_LISTENER".into());
+    }
+    #[cfg(all(
+        windows,
+        debug_assertions,
+        any(
+            feature = "native-queue-phase1-candidate",
+            feature = "native-queue-reader-tests",
+            feature = "native-queue-e2e",
+            feature = "windows-codex-dev-scope",
+            test
+        )
+    ))]
+    if std::env::var(super::codex_native_queue::ENV_SEND).as_deref() == Ok("1")
+        || super::codex_native_queue_identity::established().is_some()
+    {
+        return Err("NQ_CANDIDATE_REQUIRES_DEDICATED_LISTENER".into());
+    }
+    // ---- P0-5：普通 Windows dev 的**就绪前保守恢复** ----
+    run_ordinary_dev_recovery(&state);
     // `serve` 是直接起监听的老入口（不经 start_server_core），它自己预先取令牌，
     // 语义仍是「预留早于 bind」。
     #[cfg(windows)]

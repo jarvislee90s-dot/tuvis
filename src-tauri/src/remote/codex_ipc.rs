@@ -3775,6 +3775,20 @@ fn resolve_session_thread_key(
     if super::codex_native_queue::candidate_enabled() {
         return native_queue_key_from_established_a(session);
     }
+    #[cfg(all(
+        windows,
+        debug_assertions,
+        any(
+            feature = "windows-codex-native-core",
+            feature = "windows-codex-ordinary-native-dev",
+            test
+        )
+    ))]
+    if crate::remote::ordinary_dev_native_send::assembled()
+        && session.form == crate::session::ProcessForm::App
+    {
+        return Some(local_key(&session.id));
+    }
     let home = (st.home_source)().map(std::path::PathBuf::from);
     let rollout = production_rollout_path(home.as_deref(), &session.id);
     #[cfg(all(windows, test))]
@@ -6653,9 +6667,13 @@ pub async fn queue_retract(
 pub struct QueueEditReq {
     pub session_id: String,
     pub action_id: String,
+    #[serde(default)]
+    pub text: Option<String>,
 }
 
-/// 编辑必须先赢得撤回 CAS，再返回同设备同线程的普通消息正文。
+/// 编辑队列条目：
+/// - 传 `text` 时：就地更新普通原生队列未 claim（`state='queued'`）条目正文与 `payload_hash`；
+/// - 未传 `text` 时：保持既有 `retract_for_edit` 语义（撤回并返回原文回填输入框）。
 pub async fn queue_edit(
     State(st): State<Arc<RemoteState>>,
     headers: HeaderMap,
@@ -6683,6 +6701,65 @@ pub async fn queue_edit(
     let Some(key) = resolve_session_thread(&st, &session) else {
         return not_found();
     };
+    if let Some(new_text) = req.text {
+        if new_text.trim().is_empty() {
+            return bad_request();
+        }
+        #[cfg(all(
+            windows,
+            debug_assertions,
+            any(
+                feature = "windows-codex-native-core",
+                feature = "windows-codex-ordinary-native-dev",
+                test
+            )
+        ))]
+        if !crate::remote::ordinary_dev_native_send::validate_path_reference_attachments(
+            &session.project_path,
+            &session.id,
+            &new_text,
+        ) {
+            return error_body(StatusCode::CONFLICT, "codex_send_route_changed", None);
+        }
+        let payload_hash = {
+            use sha2::Digest;
+            sha2::Sha256::digest(new_text.as_bytes())
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect::<String>()
+        };
+        let now = (st.now_source)();
+        use crate::database::dao::codex_actions::{
+            edit_native_queue_local_conn, LocalQueueEditOutcome,
+        };
+        return match st.store.with(|conn| {
+            edit_native_queue_local_conn(
+                conn,
+                action_id,
+                &device_id,
+                &key.thread_id,
+                &new_text,
+                &payload_hash,
+                now,
+            )
+        }) {
+            Ok(LocalQueueEditOutcome::Updated(_)) => json_no_store(
+                StatusCode::OK,
+                serde_json::json!({
+                    "actionId": action_id,
+                    "text": new_text,
+                    "state": "queued",
+                }),
+            ),
+            Ok(LocalQueueEditOutcome::AlreadyClaimed) => {
+                error_body(StatusCode::CONFLICT, "already_claimed", None)
+            }
+            Ok(LocalQueueEditOutcome::NotFound) => {
+                error_body(StatusCode::NOT_FOUND, "no_action", None)
+            }
+            Err(_) => error_body(StatusCode::INTERNAL_SERVER_ERROR, "internal", None),
+        };
+    }
     let store = st.codex_control.router.store();
     match store.get_for_device(action_id, &device_id) {
         Ok(Some(_))
@@ -6852,6 +6929,98 @@ pub async fn queue_force_continue(
 // ============================================================
 // 端点：POST /codex/queue/resume（S2：打断后队列的唯一恢复出口）
 // ============================================================
+
+/// POST /codex/queue/pause 请求体（camelCase）。
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct QueuePauseReq {
+    pub session_id: String,
+    #[serde(default)]
+    pub reason: Option<String>,
+}
+
+/// POST /m/api/v1/codex/queue/pause：暂停该 Thread 的本地待发队列自动派发。
+pub async fn queue_pause(
+    State(st): State<Arc<RemoteState>>,
+    headers: HeaderMap,
+    body: Result<Json<QueuePauseReq>, JsonRejection>,
+) -> Response {
+    let Json(req) = match body {
+        Ok(v) => v,
+        Err(_) => return bad_request(),
+    };
+    let session_id = req.session_id.trim().to_string();
+    if session_id.is_empty() {
+        return bad_request();
+    }
+    let Some((device_id, device_name)) = device_identity(st.as_ref(), &headers) else {
+        return forbidden_defense();
+    };
+    let probe_st = st.clone();
+    let probe_sid = session_id.clone();
+    let session =
+        match tokio::task::spawn_blocking(move || find_session_sync(&probe_st, &probe_sid)).await {
+            Ok(v) => v,
+            Err(_) => {
+                return json_no_store(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    serde_json::json!({ "error": "internal" }),
+                );
+            }
+        };
+    let Some(session) = session else {
+        return not_found();
+    };
+    let Some(key) = resolve_session_thread(&st, &session) else {
+        return not_found();
+    };
+    let store = st.codex_control.router.store();
+    let reason = req
+        .reason
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("user_paused");
+    let pause_token = crate::services::codex_desktop_ipc::types::new_uuid();
+    match store.set_queue_pause(&key, reason, &pause_token, None) {
+        Ok(_) => {
+            let summary = serde_json::json!({
+                "threadId": key.thread_id,
+                "reason": reason,
+            })
+            .to_string();
+            st.store.with(|c| {
+                record_conn(
+                    c,
+                    (st.now_source)(),
+                    &device_id,
+                    &device_name,
+                    "codex",
+                    &session.id,
+                    "desktop_native_queue",
+                    "codex_queue_pause",
+                    &summary,
+                    "paused",
+                )
+            });
+            json_no_store(
+                StatusCode::OK,
+                serde_json::json!({
+                    "ok": true,
+                    "queuePaused": true,
+                    "pauseToken": pause_token,
+                }),
+            )
+        }
+        Err(e) => {
+            log::error!("codex/queue/pause 暂停失败: {e}");
+            json_no_store(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                serde_json::json!({ "error": "internal" }),
+            )
+        }
+    }
+}
 
 /// POST /codex/queue/resume 请求体（camelCase；deny_unknown_fields 与同族端点同纪律）。
 #[derive(Debug, Deserialize)]

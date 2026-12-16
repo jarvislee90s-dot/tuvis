@@ -3497,6 +3497,16 @@ pub(crate) async fn run_server_task_with_revision(
             }
         }
     };
+    server::run_ordinary_dev_recovery(&state);
+    #[cfg(all(
+        windows,
+        debug_assertions,
+        any(
+            feature = "windows-codex-native-core",
+            feature = "windows-codex-ordinary-native-dev"
+        )
+    ))]
+    ordinary_dev_native_send::spawn_ordinary_flush_loop(state.clone());
     #[cfg(windows)]
     serve_control.spawn_setup(setup_future);
     #[cfg(not(windows))]
@@ -11119,5 +11129,146 @@ mod nq_a_only_source_tests {
             stdout.contains("7 passed") && !stdout.contains("FAILED"),
             "7 条子进程用例必须全部命中：{stdout}"
         );
+    }
+}
+
+#[cfg(all(test, windows))]
+mod ordinary_dev_production_startup_tests {
+    use super::*;
+    use rusqlite::Connection;
+    use std::sync::{
+        atomic::{AtomicBool, AtomicU64, Ordering},
+        Arc,
+    };
+
+    #[tokio::test]
+    async fn ordinary_dev_native_send_production_startup_recovers_before_serve_on() {
+        let _lock = crate::remote::codex_uia_send::tests::CANDIDATE_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let tmp = tempfile::tempdir().unwrap();
+        let tuvis_dir = tmp.path().join(".tuvis");
+        std::fs::create_dir_all(&tuvis_dir).unwrap();
+        let db_path = tuvis_dir.join("tuvis.db");
+        let codex_home = tmp.path().join(".codex");
+        std::fs::create_dir_all(&codex_home).unwrap();
+        let conn = Connection::open(&db_path).unwrap();
+        conn.execute_batch("CREATE TABLE IF NOT EXISTS ordinary_startup_probe(x INTEGER);")
+            .unwrap();
+        let _runtime = crate::remote::ordinary_dev_native_send::install_runtime_from_sources(
+            crate::remote::ordinary_dev_native_send::StartupSources {
+                conn: &conn,
+                raw_db_path: &db_path,
+                codex_home: &codex_home,
+            },
+        )
+        .expect("普通 dev 装配必须成功");
+        crate::remote::ordinary_dev_native_send::mark_recoverable_for_test_unrecovered();
+        assert!(
+            !crate::remote::ordinary_dev_native_send::native_ready_allowed(),
+            "启动前必须处于未恢复态"
+        );
+
+        let store = crate::remote::pairing::DeviceStore::memory();
+        let hub = Arc::new(crate::services::opencode_native::NativeHub::new(
+            store.clone(),
+        ));
+        let state = Arc::new(crate::remote::server::test_remote_state_with_native_hub(
+            Arc::clone(&hub),
+        ));
+        let published = Arc::new(AtomicBool::new(false));
+        let listener_token = Arc::new(AtomicU64::new(0));
+        let reserved_token = Arc::new(AtomicU64::new(hub.reserve_http_bound_token()));
+        let prev_intent = SERVER_INTENT_REVISION.swap(1, Ordering::SeqCst);
+        let dummy_task = tauri::async_runtime::spawn(std::future::pending::<()>());
+        let prev_handle = SERVER_HANDLE.lock().unwrap().replace(ServerHandle {
+            task: dummy_task,
+            listener_epoch: Arc::clone(&listener_token),
+            reserved_listener_token: Arc::clone(&reserved_token),
+            tunnel_owner: 0,
+        });
+        let setup_done = Arc::new(tokio::sync::Notify::new());
+        let setup_signal = Arc::clone(&setup_done);
+        let setup: Arc<ServerSetupFn> = Arc::new(move |_| {
+            setup_signal.notify_one();
+        });
+
+        let task = tokio::spawn(run_server_task(
+            "127.0.0.1".to_string(),
+            0,
+            Arc::clone(&hub),
+            state,
+            false,
+            || Box::pin(async { Ok(()) }),
+            |_| {},
+            setup,
+            |_| {},
+            Arc::clone(&published),
+            Arc::clone(&listener_token),
+            Arc::clone(&reserved_token),
+        ));
+
+        tokio::time::timeout(std::time::Duration::from_secs(5), setup_done.notified())
+            .await
+            .expect("生产启动路径必须在 5s 内进入 serve_on");
+        assert!(
+            published.load(Ordering::SeqCst),
+            "生产启动路径必须已发布监听"
+        );
+        assert!(
+            crate::remote::ordinary_dev_native_send::native_ready_allowed(),
+            "经 mod.rs 生产启动后普通 dev 必须完成恢复并放行 native_ready_allowed"
+        );
+        let mut prefs_probe =
+            crate::remote::ordinary_dev_native_send::PreferencesProbe::default();
+        let probe_session = crate::session::Session {
+            id: "01a17628-1111-7def-8123-000000000001".into(),
+            agent_type: crate::session::AgentType::Codex,
+            project_name: String::new(),
+            project_path: String::new(),
+            title: None,
+            git_branch: None,
+            github_url: None,
+            status: crate::session::SessionStatus::Idle,
+            last_message: None,
+            last_message_role: None,
+            last_message_subagent_report: false,
+            flap_from_subagent_activity: false,
+            last_activity_at: String::new(),
+            pid: 1,
+            cpu_usage: 0.0,
+            active_subagent_count: 0,
+            form: crate::session::ProcessForm::App,
+            jump_supported: false,
+            unread: false,
+            unread_turned_green_at_ms: None,
+            dsh_instance_id: None,
+            dsh_subagent: None,
+            turn_termination: crate::session::TurnTermination::Unknown,
+        };
+        let eligibility = crate::remote::ordinary_dev_native_send::evaluate_eligibility(
+            &store,
+            "dev-1",
+            &probe_session,
+            None,
+            1_700_000_000_000,
+            &mut prefs_probe,
+        );
+        assert!(
+            !matches!(
+                eligibility,
+                Err(crate::remote::ordinary_dev_native_send::EligibilityError::NotAssembled)
+            ),
+            "恢复后不得再报 NotAssembled: {eligibility:?}"
+        );
+
+        task.abort();
+        let _ = task.await;
+        if let Some(handle) = SERVER_HANDLE.lock().unwrap().take() {
+            handle.abort();
+        }
+        *SERVER_HANDLE.lock().unwrap() = prev_handle;
+        SERVER_INTENT_REVISION.store(prev_intent, Ordering::SeqCst);
+        crate::remote::ordinary_dev_native_send::reset_runtime();
     }
 }

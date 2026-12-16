@@ -1445,10 +1445,24 @@ p0_3_gate_case!(
         crate::remote::codex_native_queue_identity::NqBusy::NoEvidence
     )
 );
-p0_3_gate_case!(
-    ordinary_dev_native_send_p0_3_gate_thread_busy,
-    |f: &Fixture| f.set_reader_busy(crate::remote::codex_native_queue_identity::NqBusy::Busy)
-);
+#[tokio::test]
+async fn ordinary_dev_native_send_p0_3_gate_thread_busy() {
+    let f = Fixture::new();
+    let (jar, _) = pair(&f.app).await;
+    f.set_reader_busy(crate::remote::codex_native_queue_identity::NqBusy::Busy);
+    let (status, view) = get_info(&f, &jar).await;
+    assert_eq!(status, StatusCode::OK, "忙时本地队列仍是 200: {view}");
+    assert_eq!(view["injectable"], true, "Task 8 忙时允许入 Tuvis 本地队列: {view}");
+    assert_eq!(view["queueLocalOnly"], true, "忙时仅入本地队列: {view}");
+    assert_eq!(view["reasonCode"], "nq_thread_busy", "忙时原因码仍保留: {view}");
+    assert_eq!(
+        view["codexWindowsText"]["presentation"],
+        "native_queue_busy_local",
+        "忙时展示态应为 native_queue_busy_local: {view}"
+    );
+    assert!(view["actionTicket"].is_string(), "忙时本地队列需签发有效票据: {view}");
+    assert_eq!(f.calls.load(Ordering::SeqCst), 0, "忙时入本地队零 CLI 派发");
+}
 p0_3_gate_case!(
     ordinary_dev_native_send_p0_3_gate_cli_unverified,
     |f: &Fixture| f.set_host_cli_unverified()
@@ -5297,4 +5311,291 @@ async fn ordinary_dev_native_send_attachment_rejects_escaped_or_reparse_paths() 
     .await;
     assert_eq!(post_status, StatusCode::CONFLICT, "越界附件路径必须拒 409: {post_body}");
     assert_eq!(nq::cli_exec_count(), 0, "越界拒绝不得执行 CLI");
+}
+
+// ============================================================
+// Task 8 · 忙时 Tuvis 本地队列（撤回 / 重编辑 / 暂停 + 空闲自动派发）
+// ============================================================
+
+#[tokio::test]
+async fn ordinary_dev_native_send_busy_enqueues_to_local_queue_zero_cli() {
+    let f = Fixture::new();
+    let (jar, _device_id) = pair(&f.app).await;
+    install_ordinary_fixture_busy(crate::remote::codex_native_queue_identity::NqBusy::Busy);
+
+    let (status, view) = request(
+        &f.app,
+        "GET",
+        &format!("/m/api/v1/session-send-info?session_id={THREAD_A}"),
+        &jar,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{view}");
+    assert_eq!(view["injectable"], true, "忙时应允许入 Tuvis 本地队列: {view}");
+    assert_eq!(view["queueLocalOnly"], true, "{view}");
+    assert_eq!(
+        view["codexWindowsText"]["presentation"], "native_queue_busy_local",
+        "{view}"
+    );
+
+    let (post_status, post_body) = request(
+        &f.app,
+        "POST",
+        "/m/api/v1/session-send",
+        &jar,
+        Some(json!({
+            "sessionId": THREAD_A,
+            "text": "synthetic ordinary dev",
+            "expectedHostId": "test-host-stable",
+            "agentType": "codex",
+            "actionId": view["actionId"],
+            "actionTicket": view["actionTicket"],
+            "codexRoute": nq::ROUTE,
+        })),
+    )
+    .await;
+    assert_eq!(post_status, StatusCode::OK, "忙时入本地队应成功: {post_body}");
+    assert_eq!(
+        post_body["status"], "desktop_native_queue_local_queued",
+        "{post_body}"
+    );
+    assert_eq!(post_body["actionId"], view["actionId"], "{post_body}");
+    assert_eq!(post_body["position"], 1, "{post_body}");
+    assert_eq!(nq::cli_exec_count(), 0, "忙时入本地队不得调用 codex queue");
+
+    let conn = Connection::open(&f.path).unwrap();
+    let (row_state, row_route, row_text): (String, String, Option<String>) = conn
+        .query_row(
+            "SELECT state, route, queued_text FROM codex_actions WHERE action_id=?1",
+            [view["actionId"].as_str().unwrap()],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .unwrap();
+    assert_eq!(row_state, "queued");
+    assert_eq!(row_route, nq::ROUTE);
+    assert_eq!(row_text.as_deref(), Some("synthetic ordinary dev"));
+}
+
+#[tokio::test]
+async fn ordinary_dev_native_send_local_queue_retract_and_edit_before_claim() {
+    let f = Fixture::new();
+    let (jar, _device_id) = pair(&f.app).await;
+    install_ordinary_fixture_busy(crate::remote::codex_native_queue_identity::NqBusy::Busy);
+
+    let mut ids = Vec::new();
+    for msg in ["first queued", "second queued"] {
+        let (_, view) = request(
+            &f.app,
+            "GET",
+            &format!("/m/api/v1/session-send-info?session_id={THREAD_A}"),
+            &jar,
+            None,
+        )
+        .await;
+        assert_eq!(view["queueLocalOnly"], true, "{view}");
+        let (st_code, body) = request(
+            &f.app,
+            "POST",
+            "/m/api/v1/session-send",
+            &jar,
+            Some(json!({
+                "sessionId": THREAD_A,
+                "text": msg,
+                "expectedHostId": "test-host-stable",
+                "agentType": "codex",
+                "actionId": view["actionId"],
+                "actionTicket": view["actionTicket"],
+                "codexRoute": nq::ROUTE,
+            })),
+        )
+        .await;
+        assert_eq!(st_code, StatusCode::OK, "{body}");
+        ids.push(view["actionId"].as_str().unwrap().to_string());
+    }
+
+    // 就地编辑第二条正文
+    let (edit_st, edit_body) = request(
+        &f.app,
+        "POST",
+        "/m/api/v1/codex/queue/edit",
+        &jar,
+        Some(json!({
+            "sessionId": THREAD_A,
+            "actionId": ids[1],
+            "text": "edited second queued",
+        })),
+    )
+    .await;
+    assert_eq!(edit_st, StatusCode::OK, "未 claim 前应允许编辑: {edit_body}");
+    assert_eq!(edit_body["text"], "edited second queued", "{edit_body}");
+
+    // 撤回第一条
+    let (ret_st, ret_body) = request(
+        &f.app,
+        "POST",
+        "/m/api/v1/codex/queue/retract",
+        &jar,
+        Some(json!({ "actionId": ids[0] })),
+    )
+    .await;
+    assert_eq!(ret_st, StatusCode::OK, "未 claim 前应允许撤回: {ret_body}");
+
+    // 恢复空闲后自动派发：只派发第二条（已编辑正文），第一条已撤回绝不派发
+    *f.expected_text.lock().unwrap() = "edited second queued".to_string();
+    install_ordinary_fixture_busy(crate::remote::codex_native_queue_identity::NqBusy::Idle);
+    let mut a = session();
+    a.form = crate::session::ProcessForm::App;
+    let st = state(&f.store, vec![a]);
+    crate::remote::ordinary_dev_native_send::flush_ordinary_local_queue_once(&st).await;
+
+    assert_eq!(nq::cli_exec_count(), 1, "只应派发未撤回的那 1 条");
+    let conn = Connection::open(&f.path).unwrap();
+    let s0: String = conn
+        .query_row("SELECT state FROM codex_actions WHERE action_id=?1", [&ids[0]], |r| r.get(0))
+        .unwrap();
+    assert_eq!(s0, "cancelled");
+}
+
+#[tokio::test]
+async fn ordinary_dev_native_send_local_queue_auto_flushes_on_idle_fifo() {
+    let f = Fixture::new();
+    let (jar, _device_id) = pair(&f.app).await;
+    install_ordinary_fixture_busy(crate::remote::codex_native_queue_identity::NqBusy::Busy);
+
+    let (_, view) = request(
+        &f.app,
+        "GET",
+        &format!("/m/api/v1/session-send-info?session_id={THREAD_A}"),
+        &jar,
+        None,
+    )
+    .await;
+    let action_id = view["actionId"].as_str().unwrap().to_string();
+    let (st_code, body) = request(
+        &f.app,
+        "POST",
+        "/m/api/v1/session-send",
+        &jar,
+        Some(json!({
+            "sessionId": THREAD_A,
+            "text": "synthetic ordinary dev",
+            "expectedHostId": "test-host-stable",
+            "agentType": "codex",
+            "actionId": action_id,
+            "actionTicket": view["actionTicket"],
+            "codexRoute": nq::ROUTE,
+        })),
+    )
+    .await;
+    assert_eq!(st_code, StatusCode::OK, "{body}");
+
+    // 恢复空闲并触发一次自动派发
+    install_ordinary_fixture_busy(crate::remote::codex_native_queue_identity::NqBusy::Idle);
+    let mut a = session();
+    a.form = crate::session::ProcessForm::App;
+    let st = state(&f.store, vec![a]);
+    crate::remote::ordinary_dev_native_send::flush_ordinary_local_queue_once(&st).await;
+    assert_eq!(nq::cli_exec_count(), 1, "空闲后应走 codex queue 派发 1 次");
+
+    // claim/派发后再调撤回或编辑必拒 409（单所有权不可回投）
+    let (ret_st, _) = request(
+        &f.app,
+        "POST",
+        "/m/api/v1/codex/queue/retract",
+        &jar,
+        Some(json!({ "actionId": action_id })),
+    )
+    .await;
+    assert_eq!(ret_st, StatusCode::CONFLICT, "已 claim 动作不可再撤回");
+    let (edit_st, _) = request(
+        &f.app,
+        "POST",
+        "/m/api/v1/codex/queue/edit",
+        &jar,
+        Some(json!({
+            "sessionId": THREAD_A,
+            "actionId": action_id,
+            "text": "too late",
+        })),
+    )
+    .await;
+    assert_eq!(edit_st, StatusCode::CONFLICT, "已 claim 动作不可再编辑");
+}
+
+#[tokio::test]
+async fn ordinary_dev_native_send_local_queue_respects_pause_and_barrier() {
+    let f = Fixture::new();
+    let (jar, _device_id) = pair(&f.app).await;
+    install_ordinary_fixture_busy(crate::remote::codex_native_queue_identity::NqBusy::Busy);
+
+    let (_, view) = request(
+        &f.app,
+        "GET",
+        &format!("/m/api/v1/session-send-info?session_id={THREAD_A}"),
+        &jar,
+        None,
+    )
+    .await;
+    let action_id = view["actionId"].as_str().unwrap().to_string();
+    let (st_code, _) = request(
+        &f.app,
+        "POST",
+        "/m/api/v1/session-send",
+        &jar,
+        Some(json!({
+            "sessionId": THREAD_A,
+            "text": "synthetic ordinary dev",
+            "expectedHostId": "test-host-stable",
+            "agentType": "codex",
+            "actionId": action_id,
+            "actionTicket": view["actionTicket"],
+            "codexRoute": nq::ROUTE,
+        })),
+    )
+    .await;
+    assert_eq!(st_code, StatusCode::OK);
+
+    // 暂停队列后即使恢复空闲也不派发
+    let (pause_st, _) = request(
+        &f.app,
+        "POST",
+        "/m/api/v1/codex/queue/pause",
+        &jar,
+        Some(json!({ "sessionId": THREAD_A })),
+    )
+    .await;
+    assert_eq!(pause_st, StatusCode::OK);
+
+    install_ordinary_fixture_busy(crate::remote::codex_native_queue_identity::NqBusy::Idle);
+    let mut a = session();
+    a.form = crate::session::ProcessForm::App;
+    let st = state(&f.store, vec![a]);
+    crate::remote::ordinary_dev_native_send::flush_ordinary_local_queue_once(&st).await;
+    assert_eq!(nq::cli_exec_count(), 0, "暂停态必须零派发");
+
+    // 重启恢复：未 claim 的 queued 项仍留在本地队
+    let recovered = f
+        .store
+        .with(|conn| crate::remote::codex_native_queue_delivery::recover_native_queue_actions(conn, 1000))
+        .unwrap();
+    assert_eq!(recovered, 0);
+    let conn = Connection::open(&f.path).unwrap();
+    let row_state: String = conn
+        .query_row("SELECT state FROM codex_actions WHERE action_id=?1", [&action_id], |r| r.get(0))
+        .unwrap();
+    assert_eq!(row_state, "queued", "重启后未 claim 项应留在本地队");
+}
+
+#[tokio::test]
+async fn ordinary_dev_native_send_local_queue_m1_unaffected() {
+    // M1 候选评估内核在线程忙（thread_idle == Some(true)）时仍直接拒 nq_thread_busy，
+    // 不进入本地队列；且 candidate 模式下普通队列自动派发循环保持不介入。
+    let mut busy_facts = facts();
+    busy_facts.thread_idle = Some(true);
+    let decision = nq::evaluate_native_queue_admission(THREAD_A, &busy_facts);
+    assert!(
+        matches!(decision, Err(nq::NativeQueueRefusal::ThreadBusy)),
+        "M1 候选忙时仍应直接拒 nq_thread_busy: {decision:?}"
+    );
 }

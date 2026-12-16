@@ -136,6 +136,8 @@ pub(crate) struct OrdinaryOffer {
     ///
     /// POST 会在单飞锁内重观测并逐项比对；漂移 ⇒ 拒绝原票，不重签不重投。
     pub capability: capability::OrdinaryCapabilitySnapshot,
+    /// 线程忙时仅允许入 Tuvis 本地队列（不直发 codex queue）。
+    pub busy_local_only: bool,
 }
 
 impl OrdinaryOffer {
@@ -1186,6 +1188,7 @@ pub(crate) async fn send_info_ordinary(
         startup,
         expected,
         capability,
+        busy_local_only,
     } = eligibility;
     // 发布前再用**评估前固定的**同一个 epoch 比一次（见下方 `settings_epoch()` 复核）。
     // 签真票：复用现有 DAO 与原票字段（action_id / digest / 设备 / 目标 / 路由 /
@@ -1275,6 +1278,7 @@ pub(crate) async fn send_info_ordinary(
         // Task 3（B3）：冻结签票时的能力契约快照（POST 与临发复核据此比对）。
         // Task 3 B1：冻结**资格评估返回的真实观测快照**（不在此重算 F）。
         capability,
+        busy_local_only,
     };
     if !publish_offer(offer, now) {
         return Some((
@@ -1292,7 +1296,17 @@ pub(crate) async fn send_info_ordinary(
     // 与其它域的同串会撞出相同摘要，前端/核对端也无从区分域。
     let host_generation_digest =
         crate::remote::codex_native_queue::host_generation_digest(&host_generation);
-    let view = serde_json::json!({
+    let presentation = if busy_local_only {
+        "native_queue_busy_local"
+    } else {
+        "native_ready"
+    };
+    let reason_code = if busy_local_only {
+        serde_json::json!(crate::remote::codex_native_queue::NQ_THREAD_BUSY)
+    } else {
+        serde_json::Value::Null
+    };
+    let mut view = serde_json::json!({
         "injectable": true,
         "route": crate::remote::codex_native_queue::ROUTE,
         "channels": [crate::remote::codex_native_queue::ROUTE],
@@ -1307,13 +1321,16 @@ pub(crate) async fn send_info_ordinary(
         "hostId": crate::remote::codex_native_queue::HOST_ID,
         "hostGenerationDigest": host_generation_digest,
         "codexWindowsText": {
-            "presentation": "native_ready",
-            "reasonCode": serde_json::Value::Null,
+            "presentation": presentation,
+            "reasonCode": reason_code.clone(),
             "environment": "ordinary_native",
         },
     });
+    if busy_local_only {
+        view["queueLocalOnly"] = serde_json::json!(true);
+        view["reasonCode"] = reason_code;
+    }
     let view = {
-        let mut view = view;
         // 设置快照（复用 `evaluate_eligibility` 已读到的同一份快照；读失败就省略，不冒充缺省值）。
         if let Some(prefs) = preferences_probe.for_projection() {
             view["codexWindowsText"]["preferences"] = preferences_json(prefs);
@@ -1443,8 +1460,7 @@ pub(crate) async fn session_send_ordinary(
         return json(StatusCode::FORBIDDEN, "codex_send_route_changed");
     }
     // 路径型附件围栏：仅允许严格位于 <session_cwd>/.tuvis-attachments/<session_id>/ 且无重解析点的文件引用。
-    if req.queue_only == Some(true)
-        || req.bypass_paused_queue == Some(true)
+    if req.bypass_paused_queue == Some(true)
         || !validate_path_reference_attachments(&session.project_path, &session.id, &req.text)
         || req.text.trim().is_empty()
     {
@@ -1610,6 +1626,75 @@ pub(crate) async fn session_send_ordinary(
             crate::remote::codex_native_queue::NQ_TICKET_INVALID,
         );
     };
+    if !offer.busy_local_only && req.queue_only == Some(true) {
+        return json(StatusCode::CONFLICT, "codex_send_route_changed");
+    }
+    if offer.busy_local_only {
+        use crate::database::dao::codex_actions::{
+            enqueue_native_queue_local_conn, LocalQueueEnqueueOutcome,
+        };
+        let device_name = st
+            .store
+            .with(|conn| {
+                conn.query_row(
+                    "SELECT device_name FROM paired_devices WHERE device_id = ?1",
+                    [device_id],
+                    |r| r.get::<_, String>(0),
+                )
+            })
+            .unwrap_or_else(|_| "mobile".to_string());
+        let payload_hash = {
+            use sha2::Digest;
+            sha2::Sha256::digest(req.text.as_bytes())
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect::<String>()
+        };
+        let outcome = st.store.with(|conn| {
+            enqueue_native_queue_local_conn(
+                conn,
+                action_id,
+                device_id,
+                &device_name,
+                &session.id,
+                crate::remote::codex_native_queue::HOST_ID,
+                &digest,
+                &payload_hash,
+                &req.text,
+                now,
+            )
+        });
+        return match outcome {
+            Ok(LocalQueueEnqueueOutcome::Enqueued { position, .. }) => {
+                crate::remote::api::json_no_store(
+                    StatusCode::OK,
+                    serde_json::json!({
+                        "status": "desktop_native_queue_local_queued",
+                        "route": crate::remote::codex_native_queue::ROUTE,
+                        "actionId": action_id,
+                        "phase": "local_queued",
+                        "position": position,
+                    }),
+                )
+            }
+            Ok(LocalQueueEnqueueOutcome::BarrierPresent) => json(
+                StatusCode::CONFLICT,
+                crate::remote::codex_native_queue::NQ_ACTION_UNRESOLVED,
+            ),
+            Ok(LocalQueueEnqueueOutcome::DeviceRefused) => json(
+                StatusCode::FORBIDDEN,
+                crate::remote::codex_native_queue::NQ_DEVICE_NOT_APPROVED,
+            ),
+            Ok(LocalQueueEnqueueOutcome::TicketInvalid) => json(
+                StatusCode::NOT_FOUND,
+                crate::remote::codex_native_queue::NQ_TICKET_INVALID,
+            ),
+            Err(_) => json(
+                StatusCode::SERVICE_UNAVAILABLE,
+                crate::remote::codex_native_queue::NQ_TICKET_STORE_UNAVAILABLE,
+            ),
+        };
+    }
 
     // 入口把**本动作已证明**的定位器交给内核（内核不再回查内存簿，也不读 M1 单例）。
     let locator =
@@ -1714,6 +1799,8 @@ pub(crate) struct OrdinaryEligibility {
     pub expected: Expected,
     /// Task 3 B1：签票时的**真实观测**能力快照（GET 冻结它，POST 逐项复核）。
     pub capability: capability::OrdinaryCapabilitySnapshot,
+    /// 线程忙时仅允许入 Tuvis 本地队列。
+    pub busy_local_only: bool,
 }
 
 /// 真实资格评估失败（逐项精确原因；调用方投影对应 reasonCode，不猜）。
@@ -1867,10 +1954,10 @@ pub(crate) fn evaluate_eligibility(
         Ok(Some(_)) => return Err(EligibilityError::QueuePaused),
         Err(_) => return Err(EligibilityError::QueuePaused),
     }
-    // 4) 未决屏障（共用门；查询失败保守拒绝）。
+    // 4) 未决派发屏障（共用门；查询失败保守拒绝；Tuvis 本地 queued 项不阻塞继续入本地队）。
     let barrier = store
         .with(|conn| {
-            crate::database::dao::codex_actions::native_queue_thread_barrier_conn(
+            crate::database::dao::codex_actions::native_queue_dispatch_barrier_conn(
                 conn,
                 &session.id,
             )
@@ -1912,22 +1999,44 @@ pub(crate) fn evaluate_eligibility(
     //
     // P0-1：资料根必须是**原始**开库父目录（`reader_data_root`），不得用规范
     // 化的 `store_root_id` 顶替——后者会让读者侧 scope 逐字对位失败。
-    let (expected, startup) = bind_action_target_with(
+    let (expected, startup, busy_local_only) = match bind_action_target_with(
         &runtime,
         &runtime.reader_data_root,
         &runtime.codex_home,
         &session.id,
         client.clone(),
-    )
-    .map_err(|error| match error {
-        BindError::DeviceNotApproved => EligibilityError::DeviceNotApproved,
-        BindError::ThreadNotProven => EligibilityError::ThreadNotProven,
-        BindError::RootUnproven => EligibilityError::FormalHistoryUnavailable,
-        BindError::NotAssembled => EligibilityError::NotAssembled,
-        BindError::ThreadBusy => EligibilityError::ThreadBusy,
-        BindError::ThreadIdleUnproven => EligibilityError::ThreadIdleUnproven,
-        BindError::FormalHistoryUnavailable => EligibilityError::FormalHistoryUnavailable,
-    })?;
+    ) {
+        Ok((expected, startup)) => (expected, startup, false),
+        Err(BindError::ThreadBusy) => {
+            let (_locator, expected, startup) = bind_action_target_readonly(
+                &runtime.reader_data_root,
+                &runtime.codex_home,
+                &session.id,
+                client.clone(),
+            )
+            .map_err(|error| match error {
+                BindError::DeviceNotApproved => EligibilityError::DeviceNotApproved,
+                BindError::ThreadNotProven => EligibilityError::ThreadNotProven,
+                BindError::RootUnproven => EligibilityError::FormalHistoryUnavailable,
+                BindError::NotAssembled => EligibilityError::NotAssembled,
+                BindError::ThreadBusy => EligibilityError::ThreadBusy,
+                BindError::ThreadIdleUnproven => EligibilityError::ThreadIdleUnproven,
+                BindError::FormalHistoryUnavailable => EligibilityError::FormalHistoryUnavailable,
+            })?;
+            (expected, startup, true)
+        }
+        Err(error) => {
+            return Err(match error {
+                BindError::DeviceNotApproved => EligibilityError::DeviceNotApproved,
+                BindError::ThreadNotProven => EligibilityError::ThreadNotProven,
+                BindError::RootUnproven => EligibilityError::FormalHistoryUnavailable,
+                BindError::NotAssembled => EligibilityError::NotAssembled,
+                BindError::ThreadBusy => EligibilityError::ThreadBusy,
+                BindError::ThreadIdleUnproven => EligibilityError::ThreadIdleUnproven,
+                BindError::FormalHistoryUnavailable => EligibilityError::FormalHistoryUnavailable,
+            });
+        }
+    };
     // 7) 逐能力准入（计划 Task 3 Step 4）：写能力必须由「观测 + 语义证据」
     //    的同一结论放行；未取得证据 ⇒ 不签票（`nq_write_evidence_pending`）。
     //    B1：gate 返回**本次真实观测快照**，由调用方原样冻结（不得重算）。
@@ -1948,6 +2057,7 @@ pub(crate) fn evaluate_eligibility(
         startup,
         expected,
         capability,
+        busy_local_only,
     })
 }
 
@@ -2371,6 +2481,7 @@ pub(crate) fn tests_offer_with_epoch(
         cli_version: "0.0.0".into(),
         expires_at: now.saturating_add(ORDINARY_OFFER_TTL_MS),
         capability,
+        busy_local_only: false,
     }
 }
 
@@ -2422,4 +2533,166 @@ pub(crate) fn shared_write_gate_open() -> bool {
         return false;
     }
     native_ready_allowed()
+}
+
+// ============================================================
+// Task 8 · 空闲自动派发循环（仅扫描 desktop_native_queue 本地 queued 项）
+// ============================================================
+
+static ORDINARY_FLUSH_MUTEX: std::sync::OnceLock<tokio::sync::Mutex<()>> =
+    std::sync::OnceLock::new();
+static ORDINARY_FLUSH_LOOP_STARTED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+pub(crate) async fn flush_ordinary_local_queue_once(
+    st: &std::sync::Arc<crate::remote::server::RemoteState>,
+) -> bool {
+    if !assembled()
+        || !shared_write_gate_open()
+        || crate::remote::codex_native_queue::candidate_enabled()
+    {
+        return false;
+    }
+    let Some(runtime) = runtime() else {
+        return false;
+    };
+    let mutex = ORDINARY_FLUSH_MUTEX.get_or_init(|| tokio::sync::Mutex::new(()));
+    let _guard = mutex.lock().await;
+
+    let threads = match st.store.with(|conn| {
+        crate::database::dao::codex_actions::threads_with_native_queue_local_work_conn(conn)
+    }) {
+        Ok(v) => v,
+        Err(_) => return false,
+    };
+    if threads.is_empty() {
+        return false;
+    }
+
+    let mut dispatched = false;
+    for thread_id in threads {
+        let now = (st.now_source)();
+        let eligible_head = st.store.with(|conn| {
+            if crate::database::dao::codex_actions::queue_pause_conn(conn, &thread_id)?.is_some() {
+                return Ok(None);
+            }
+            if crate::database::dao::codex_actions::native_queue_dispatch_barrier_conn(
+                conn, &thread_id,
+            )? {
+                return Ok(None);
+            }
+            crate::database::dao::codex_actions::next_native_queue_local_conn(conn, &thread_id)
+        });
+        let Ok(Some(head)) = eligible_head else {
+            continue;
+        };
+        let Some(raw_text) = head.queued_text.clone() else {
+            continue;
+        };
+        let st_for_session = st.clone();
+        let tid_for_session = thread_id.clone();
+        let session = ordinary_blocking(move || {
+            crate::remote::api::find_session_sync(&st_for_session, &tid_for_session)
+        })
+        .await
+        .ok()
+        .flatten();
+        let session = match session {
+            Some(s) => s,
+            None => continue,
+        };
+        if session.agent_type.tool_id() != "codex"
+            || session.form != crate::session::ProcessForm::App
+        {
+            continue;
+        }
+        if !validate_path_reference_attachments(&session.project_path, &thread_id, &raw_text) {
+            let _ = st.store.with(|conn| {
+                conn.execute(
+                    "UPDATE codex_actions SET state='rejected', queued_text=NULL, updated_at=?2 \
+                     WHERE action_id=?1 AND state='queued'",
+                    rusqlite::params![&head.action_id, now],
+                )
+            });
+            continue;
+        }
+        let client = crate::remote::codex_native_queue_identity::capture_reader_port();
+        let runtime_clone = runtime.clone();
+        let tid_for_probe = thread_id.clone();
+        let ready = ordinary_blocking(move || {
+            let grant = probe::current_grant(None).ok()?;
+            let (expected, startup) = bind_action_target_with(
+                &runtime_clone,
+                &runtime_clone.reader_data_root,
+                &runtime_clone.codex_home,
+                &tid_for_probe,
+                client.clone(),
+            )
+            .ok()?;
+            let capability = ordinary_write_capability_gate(
+                &grant.host_generation,
+                &expected,
+                &startup,
+                client,
+            )
+            .ok()?;
+            let locator =
+                crate::remote::codex_native_queue_identity::NativeQueueAppThreadLocator::from_expected_for_ordinary(
+                    &expected,
+                    &tid_for_probe,
+                );
+            Some((locator, expected, startup, capability))
+        })
+        .await
+        .ok()
+        .flatten();
+        let Some((locator, expected, startup, capability)) = ready else {
+            continue;
+        };
+        let outcome =
+            crate::remote::codex_native_queue_delivery::deliver_ordinary_local_queued_action(
+                st,
+                &head.device_id,
+                &thread_id,
+                &session,
+                &head.action_id,
+                &raw_text,
+                (st.now_source)(),
+                crate::remote::codex_native_queue_delivery::DeliveryEntry::Ordinary {
+                    locator,
+                    expected,
+                    startup,
+                    capability,
+                },
+                st.now_source.clone(),
+            )
+            .await;
+        if !matches!(
+            outcome,
+            crate::remote::codex_native_queue_delivery::NativeQueueDeliveryOutcome::Unavailable
+        ) {
+            dispatched = true;
+        }
+    }
+    dispatched
+}
+
+pub(crate) fn spawn_ordinary_flush_loop(st: std::sync::Arc<crate::remote::server::RemoteState>) {
+    if !assembled() || crate::remote::codex_native_queue::candidate_enabled() {
+        return;
+    }
+    if ORDINARY_FLUSH_LOOP_STARTED
+        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+        .is_err()
+    {
+        return;
+    }
+    tokio::spawn(async move {
+        let mut backoff_ms = 2000u64;
+        loop {
+            tokio::time::sleep(std::time::Duration::from_millis(backoff_ms)).await;
+            let did_work = flush_ordinary_local_queue_once(&st).await;
+            backoff_ms = if did_work { 1000 } else { 3000 };
+        }
+    });
 }

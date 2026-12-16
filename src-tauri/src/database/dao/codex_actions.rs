@@ -324,6 +324,7 @@ pub(crate) fn next_queued_conn(
     let sql = format!(
         "SELECT {COLS} FROM codex_actions WHERE thread_id = ?1 \
  AND (state = 'queued' OR (?2 AND state = 'reserved')) AND kind = 'send' \
+ AND route != 'desktop_native_queue' \
  ORDER BY seq ASC LIMIT 1"
     );
     Ok(conn
@@ -1984,6 +1985,206 @@ pub(crate) fn inspect_or_expire_native_queue_ticket_conn(
 /// * `compat_outstanding=1` 且未被强制释放；
 /// * `state IN ('queued','reserved')`——排队/占用中的动作同样可能尚未结算，
 ///   不能因为兼容位为 0 就放行新消息（T1c-2 复审 P1-1）。
+pub(crate) fn native_queue_dispatch_barrier_conn(
+    conn: &Connection,
+    thread_id: &str,
+) -> rusqlite::Result<bool> {
+    conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM codex_actions
+         WHERE thread_id=?1
+           AND (
+               (compat_outstanding=1 AND barrier_force_released_at IS NULL)
+               OR state = 'reserved'
+               OR (state = 'queued' AND route != 'desktop_native_queue')
+           ))",
+        [thread_id],
+        |row| row.get(0),
+    )
+}
+
+pub(crate) fn native_queue_dispatch_barrier_except_action_conn(
+    conn: &Connection,
+    thread_id: &str,
+    action_id: &str,
+) -> rusqlite::Result<bool> {
+    conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM codex_actions
+         WHERE thread_id=?1
+           AND action_id != ?2
+           AND (
+               (compat_outstanding=1 AND barrier_force_released_at IS NULL)
+               OR state = 'reserved'
+               OR (state = 'queued' AND route != 'desktop_native_queue')
+           ))",
+        params![thread_id, action_id],
+        |row| row.get(0),
+    )
+}
+
+pub(crate) enum LocalQueueEnqueueOutcome {
+    Enqueued { row: ActionRow, position: usize },
+    BarrierPresent,
+    DeviceRefused,
+    TicketInvalid,
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn enqueue_native_queue_local_conn(
+    conn: &Connection,
+    action_id: &str,
+    device_id: &str,
+    device_name: &str,
+    thread_id: &str,
+    host_id: &str,
+    ticket_digest: &str,
+    payload_hash: &str,
+    raw_text: &str,
+    now_ms: i64,
+) -> rusqlite::Result<LocalQueueEnqueueOutcome> {
+    let tx = rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)?;
+    if !crate::remote::pairing::device_valid(&tx, device_id, now_ms) {
+        return Ok(LocalQueueEnqueueOutcome::DeviceRefused);
+    }
+    if native_queue_dispatch_barrier_conn(&tx, thread_id)? {
+        return Ok(LocalQueueEnqueueOutcome::BarrierPresent);
+    }
+    let updated_ticket = tx.execute(
+        "UPDATE codex_native_queue_ticket SET disposition='registered' \
+         WHERE action_id=?1 AND digest=?2 AND device_id=?3 AND thread_id=?4 \
+           AND host_id=?5 AND route='desktop_native_queue' AND disposition IS NULL",
+        params![action_id, ticket_digest, device_id, thread_id, host_id],
+    )?;
+    if updated_ticket != 1 {
+        return Ok(LocalQueueEnqueueOutcome::TicketInvalid);
+    }
+    let client_message_id = crate::services::codex_desktop_ipc::types::new_uuid();
+    tx.execute(
+        "INSERT INTO codex_actions (action_id, device_id, device_name, thread_id, kind, \
+         request_key, context_token, payload_hash, client_message_id, state, route, \
+         queued_text, signature_applied, created_at, updated_at, compat_outstanding) \
+         VALUES (?1, ?2, ?3, ?4, 'send', NULL, NULL, ?5, ?6, 'queued', \
+         'desktop_native_queue', ?7, NULL, ?8, ?8, 0)",
+        params![
+            action_id,
+            device_id,
+            device_name,
+            thread_id,
+            payload_hash,
+            client_message_id,
+            raw_text,
+            now_ms,
+        ],
+    )?;
+    let Some(row) = get_row(&tx, action_id)? else {
+        return Err(rusqlite::Error::QueryReturnedNoRows);
+    };
+    let pos: i64 = tx.query_row(
+        "SELECT COUNT(*) FROM codex_actions \
+         WHERE thread_id = ?1 AND state = 'queued' AND kind = 'send' AND seq <= ?2",
+        params![thread_id, row.seq],
+        |r| r.get(0),
+    )?;
+    super::write_audit::record_conn_checked(
+        &tx,
+        now_ms,
+        device_id,
+        device_name,
+        "codex",
+        thread_id,
+        "desktop_native_queue",
+        "codex_local_enqueue",
+        &audit_summary(&row),
+        "queued",
+    )?;
+    tx.commit()?;
+    Ok(LocalQueueEnqueueOutcome::Enqueued {
+        row,
+        position: usize::try_from(pos).unwrap_or(1),
+    })
+}
+
+pub(crate) enum LocalQueueEditOutcome {
+    Updated(ActionRow),
+    AlreadyClaimed,
+    NotFound,
+}
+
+pub(crate) fn edit_native_queue_local_conn(
+    conn: &Connection,
+    action_id: &str,
+    device_id: &str,
+    thread_id: &str,
+    new_text: &str,
+    new_payload_hash: &str,
+    now_ms: i64,
+) -> rusqlite::Result<LocalQueueEditOutcome> {
+    let tx = rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)?;
+    let Some(existing) = get_row(&tx, action_id)? else {
+        return Ok(LocalQueueEditOutcome::NotFound);
+    };
+    if existing.device_id != device_id
+        || existing.thread_id != thread_id
+        || existing.route != ControlRoute::DesktopNativeQueue
+        || existing.kind != "send"
+    {
+        return Ok(LocalQueueEditOutcome::NotFound);
+    }
+    if existing.state != ActionState::Queued {
+        return Ok(LocalQueueEditOutcome::AlreadyClaimed);
+    }
+    let updated = tx.execute(
+        "UPDATE codex_actions SET queued_text = ?1, payload_hash = ?2, updated_at = ?3 \
+         WHERE action_id = ?4 AND device_id = ?5 AND thread_id = ?6 \
+           AND route = 'desktop_native_queue' AND state = 'queued'",
+        params![new_text, new_payload_hash, now_ms, action_id, device_id, thread_id],
+    )?;
+    if updated != 1 {
+        return Ok(LocalQueueEditOutcome::AlreadyClaimed);
+    }
+    let Some(row) = get_row(&tx, action_id)? else {
+        return Err(rusqlite::Error::QueryReturnedNoRows);
+    };
+    super::write_audit::record_conn_checked(
+        &tx,
+        now_ms,
+        &row.device_id,
+        &row.device_name,
+        "codex",
+        &row.thread_id,
+        "desktop_native_queue",
+        "codex_local_edit",
+        &audit_summary(&row),
+        "queued",
+    )?;
+    tx.commit()?;
+    Ok(LocalQueueEditOutcome::Updated(row))
+}
+
+pub(crate) fn threads_with_native_queue_local_work_conn(
+    conn: &Connection,
+) -> rusqlite::Result<Vec<String>> {
+    let mut stmt = conn.prepare(
+        "SELECT DISTINCT thread_id FROM codex_actions \
+         WHERE route = 'desktop_native_queue' AND state = 'queued' AND kind = 'send' \
+         ORDER BY thread_id ASC",
+    )?;
+    let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+    rows.collect()
+}
+
+pub(crate) fn next_native_queue_local_conn(
+    conn: &Connection,
+    thread_id: &str,
+) -> rusqlite::Result<Option<ActionRow>> {
+    let sql = format!(
+        "SELECT {COLS} FROM codex_actions \
+         WHERE thread_id = ?1 AND route = 'desktop_native_queue' \
+           AND state = 'queued' AND kind = 'send' \
+         ORDER BY seq ASC LIMIT 1"
+    );
+    conn.query_row(&sql, [thread_id], row_action).optional()
+}
+
 pub(crate) fn native_queue_thread_barrier_conn(
     conn: &Connection,
     thread_id: &str,

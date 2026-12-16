@@ -421,6 +421,103 @@ pub(crate) fn freeze_native_queue_action_conn(
     Ok(Frozen(NativeQueueFrozenAction { row, facts }))
 }
 
+/// 将普通原生队列中的本地 `queued` 条目原子升级为 `reserved` + `about_to_spawn`。
+#[cfg(windows)]
+pub(crate) fn freeze_claimed_local_native_queue_action_conn(
+    conn: &Connection,
+    req: &NativeQueueFreezeRequest<'_>,
+) -> rusqlite::Result<NativeQueueFreezeOutcome> {
+    use NativeQueueFreezeOutcome::*;
+
+    let tx = rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)?;
+    if (req.cancelled)() {
+        return Ok(Cancelled);
+    }
+    let now = (req.now_source)();
+    if !(req.approved)(&tx) || !crate::remote::pairing::device_valid(&tx, req.device_id, now) {
+        return Ok(DeviceRefused);
+    }
+    if crate::database::dao::codex_actions::queue_pause_conn(&tx, req.thread_id)?.is_some() {
+        return Ok(QueuePaused);
+    }
+    if crate::database::dao::codex_actions::native_queue_dispatch_barrier_except_action_conn(
+        &tx,
+        req.thread_id,
+        req.action_id,
+    )? {
+        return Ok(BarrierPresent);
+    }
+    let watermark_current = match req.watermark_precheck.as_ref() {
+        Some(precheck) => {
+            precheck.binds_to(req.host_generation, req.thread_id) && precheck.is_still_valid()
+        }
+        None => false,
+    };
+    if !watermark_current {
+        return Ok(WatermarkChanged);
+    }
+    if !claim_write_right_conn(&tx, req.action_id, now)? {
+        return Ok(ClaimRefused);
+    }
+    let updated = tx.execute(
+        "UPDATE codex_actions SET state='reserved', queued_text=NULL, payload_hash=?1, \
+         compat_outstanding=1, updated_at=?2 \
+         WHERE action_id=?3 AND device_id=?4 AND thread_id=?5 \
+           AND route='desktop_native_queue' AND state='queued'",
+        params![
+            req.payload_hash,
+            now,
+            req.action_id,
+            req.device_id,
+            req.thread_id,
+        ],
+    )?;
+    if updated != 1 {
+        return Ok(Cancelled);
+    }
+    let summary = serde_json::json!({
+        "actionId": req.action_id,
+    })
+    .to_string();
+    crate::database::dao::write_audit::record_conn_checked(
+        &tx,
+        now,
+        req.device_id,
+        req.device_name,
+        "codex",
+        "native_queue",
+        "desktop_native_queue",
+        "codex_send",
+        &summary,
+        "reserved",
+    )?;
+    let facts = NativeQueueActionFacts {
+        action_id: req.action_id.to_string(),
+        ticket_digest: req.ticket_digest.to_string(),
+        host_generation: req.host_generation.to_string(),
+        package_version: req.package_version.to_string(),
+        cli_version: req.cli_version.to_string(),
+        cli_path_digest: req.cli_path_digest.to_string(),
+        rollout_path_digest: req.rollout_path_digest.to_string(),
+        watermark: req.watermark.clone(),
+        phase: NativeQueuePhase::AboutToSpawn,
+        might_have_submitted: true,
+        cli_queue_id: None,
+        cli_exit_code: None,
+        observed_user_record_end: None,
+        observed_turn_id: None,
+        replied_record_end: None,
+        reason_code: None,
+    };
+    insert_native_queue_action_in_tx(&tx, &facts, now)?;
+    let row = get_row(&tx, req.action_id)?.ok_or(rusqlite::Error::QueryReturnedNoRows)?;
+    if (req.cancelled)() {
+        return Ok(Cancelled);
+    }
+    tx.commit()?;
+    Ok(Frozen(NativeQueueFrozenAction { row, facts }))
+}
+
 #[cfg(any(all(test, windows), all(windows, feature = "native-queue-e2e")))]
 static TEST_SLOW_ROLLOUT_HOOK: std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>> =
     std::sync::Mutex::new(None);

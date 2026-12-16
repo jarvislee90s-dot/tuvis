@@ -49,7 +49,8 @@ use crate::database::dao::codex_actions::{get_row, queue_pause_conn};
 use crate::database::dao::codex_native_queue::recover_interrupted_native_queue_conn;
 #[cfg(windows)]
 use crate::database::dao::codex_native_queue::{
-    advance_native_queue_phase_conn, freeze_native_queue_action_conn,
+    advance_native_queue_phase_conn, freeze_claimed_local_native_queue_action_conn,
+    freeze_native_queue_action_conn,
     read_native_queue_action_conn, read_native_queue_observed_prefix_digest_conn,
     settle_native_queue_conn, NativeQueueCompletionEvidence, NativeQueueExpectedAnchor,
     NativeQueueFreezeOutcome, NativeQueueFreezeRequest, NativeQueuePhaseEvidence,
@@ -795,12 +796,84 @@ pub(crate) async fn deliver_native_queue_with(
     // 由调用方包装成可跨线程共享的形式。
     clock: std::sync::Arc<dyn Fn() -> i64 + Send + Sync>,
 ) -> NativeQueueDeliveryOutcome {
+    deliver_native_queue_action_inner(
+        st,
+        device_id,
+        thread_id,
+        session,
+        action_id,
+        action_ticket,
+        raw_text,
+        now,
+        entry,
+        clock,
+        false,
+    )
+    .await
+}
+
+#[cfg(all(
+    windows,
+    debug_assertions,
+    any(
+        feature = "windows-codex-native-core",
+        feature = "windows-codex-ordinary-native-dev",
+        test
+    )
+))]
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn deliver_ordinary_local_queued_action(
+    st: &crate::remote::server::RemoteState,
+    device_id: &str,
+    thread_id: &str,
+    session: &crate::session::Session,
+    action_id: &str,
+    raw_text: &str,
+    now: i64,
+    entry: DeliveryEntry,
+    clock: std::sync::Arc<dyn Fn() -> i64 + Send + Sync>,
+) -> NativeQueueDeliveryOutcome {
+    deliver_native_queue_action_inner(
+        st,
+        device_id,
+        thread_id,
+        session,
+        action_id,
+        None,
+        raw_text,
+        now,
+        entry,
+        clock,
+        true,
+    )
+    .await
+}
+
+#[cfg(windows)]
+#[allow(clippy::too_many_arguments)]
+async fn deliver_native_queue_action_inner(
+    st: &crate::remote::server::RemoteState,
+    device_id: &str,
+    thread_id: &str,
+    session: &crate::session::Session,
+    action_id: &str,
+    action_ticket: Option<&str>,
+    raw_text: &str,
+    now: i64,
+    entry: DeliveryEntry,
+    clock: std::sync::Arc<dyn Fn() -> i64 + Send + Sync>,
+    claimed_local: bool,
+) -> NativeQueueDeliveryOutcome {
     // [1] 入口静态校验的另一半（文本/线程/路由已由 HTTP 层完成）：
     //     票据缺失无法证明与既有动作同一原票 → 后续按 404 处理。
-    let Some(token) = action_ticket.filter(|value| !value.is_empty()) else {
-        return NativeQueueDeliveryOutcome::TicketInvalid;
+    let digest = if claimed_local {
+        sha256_hex(action_id.as_bytes())
+    } else {
+        let Some(token) = action_ticket.filter(|value| !value.is_empty()) else {
+            return NativeQueueDeliveryOutcome::TicketInvalid;
+        };
+        ticket_digest(token)
     };
-    let digest = ticket_digest(token);
     let payload_hash = sha256_hex(raw_text.as_bytes());
 
     // [1.5] 每次派发的显式取消/结算仲裁状态（设计 §2「取消与阻塞所有权」）。
@@ -812,35 +885,39 @@ pub(crate) async fn deliver_native_queue_with(
 
     // [2] 锁外快速只读查重（0 CLI）。`Pending`（about_to_spawn）必须进锁等待
     //     在飞投递结案后再复查，不能直接拿中间态投影。
-    match fast_check_existing(
-        st,
-        device_id,
-        thread_id,
-        action_id,
-        &digest,
-        &payload_hash,
-        now,
-    ) {
-        FastCheck::Absent | FastCheck::Pending(_) => {}
-        other => return other.into_outcome(),
+    if !claimed_local {
+        match fast_check_existing(
+            st,
+            device_id,
+            thread_id,
+            action_id,
+            &digest,
+            &payload_hash,
+            now,
+        ) {
+            FastCheck::Absent | FastCheck::Pending(_) => {}
+            other => return other.into_outcome(),
+        }
     }
 
     // [3] 线程 A 单飞写锁：并发双 POST 的后到者在锁内复查时命中既有行。
     let lock = delivery_thread_lock(thread_id);
     let _guard = lock.lock().await;
-    match fast_check_existing(
-        st,
-        device_id,
-        thread_id,
-        action_id,
-        &digest,
-        &payload_hash,
-        now,
-    ) {
-        FastCheck::Absent => {}
-        // 锁内仍 about_to_spawn：没有在飞投递（重启中断/结案失败），按持久事实
-        // 诚实投影 unknown；绝不重跑 CLI。
-        other => return other.into_outcome(),
+    if !claimed_local {
+        match fast_check_existing(
+            st,
+            device_id,
+            thread_id,
+            action_id,
+            &digest,
+            &payload_hash,
+            now,
+        ) {
+            FastCheck::Absent => {}
+            // 锁内仍 about_to_spawn：没有在飞投递（重启中断/结案失败），按持久事实
+            // 诚实投影 unknown；绝不重跑 CLI。
+            other => return other.into_outcome(),
+        }
     }
 
     // 入口许可：M1 候选形态保留原三段检查；普通形态的入口许可已由调用方按动作
@@ -1184,6 +1261,7 @@ pub(crate) async fn deliver_native_queue_with(
         startup: ordinary_startup.clone(),
         control: control.clone(),
         precheck: freeze_precheck,
+        claimed_local,
     };
     let (freeze, mut settlement) = if candidate_entry {
         // M1：同一 async 线程内同步执行，冻结与结算之间没有 await，交接窗口不存在。
@@ -1491,6 +1569,7 @@ struct OwnedFreezeArgs {
     control: DeliveryControl,
     /// 事务外水位预检结论（普通形态）；`None` = 事务内跑 reader（M1 原语义）。
     precheck: Option<FreezePrecheck>,
+    claimed_local: bool,
 }
 
 /// 事务外水位预检的自有价值（移入冻结闭包的只有这些）。
@@ -1525,6 +1604,7 @@ struct FreezeInput<'a> {
     startup: Option<crate::remote::codex_native_queue_reader::windows_process::StartupScope>,
     control: &'a DeliveryControl,
     precheck: Option<&'a FreezePrecheck>,
+    claimed_local: bool,
 }
 
 #[cfg(windows)]
@@ -1554,6 +1634,7 @@ impl OwnedFreezeArgs {
             startup: self.startup.clone(),
             control: &self.control,
             precheck: self.precheck.as_ref(),
+            claimed_local: self.claimed_local,
         })
     }
 }
@@ -1642,9 +1723,15 @@ fn run_freeze_transaction(
             max_age_ms: precheck.max_age_ms,
         }),
     };
-    input
-        .store
-        .with(|conn| freeze_native_queue_action_conn(conn, &request))
+    if input.claimed_local {
+        input
+            .store
+            .with(|conn| freeze_claimed_local_native_queue_action_conn(conn, &request))
+    } else {
+        input
+            .store
+            .with(|conn| freeze_native_queue_action_conn(conn, &request))
+    }
 }
 
 /// 冻结阶段的阻塞任务异常：冻结事务要么已整体提交、要么整体回滚，这里无法分辨。
