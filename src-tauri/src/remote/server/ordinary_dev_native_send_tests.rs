@@ -1469,8 +1469,23 @@ p0_3_gate_case!(
 );
 p0_3_gate_case!(ordinary_dev_native_send_p0_3_gate_barrier_present, |f: &Fixture| f
     .arm_barrier());
-p0_3_gate_case!(ordinary_dev_native_send_p0_3_gate_queue_paused, |f: &Fixture| f
-    .pause_queue());
+#[tokio::test]
+async fn ordinary_dev_native_send_p0_3_gate_queue_paused() {
+    let f = Fixture::new();
+    let (jar, _) = pair(&f.app).await;
+    f.pause_queue();
+    let (status, view) = get_info(&f, &jar).await;
+    assert_eq!(status, StatusCode::OK, "暂停态本地队列仍是 200: {view}");
+    assert_eq!(view["injectable"], true, "暂停态新消息允许入 Tuvis 本地队列: {view}");
+    assert_eq!(view["queueLocalOnly"], true, "暂停态仅入本地队列: {view}");
+    assert_eq!(
+        view["codexWindowsText"]["presentation"],
+        "native_queue_busy_local",
+        "暂停态展示态应为 native_queue_busy_local: {view}"
+    );
+    assert!(view["actionTicket"].is_string(), "暂停态本地队列需签发有效票据: {view}");
+    assert_eq!(f.calls.load(Ordering::SeqCst), 0, "暂停态入本地队零 CLI 派发");
+}
 
 /// P0-3：真实设置写入（`apply_windows_codex_text_status` 的写入口）推进 epoch
 /// 并撤销**未登记** offer ⇒ 旧票 POST 被拒、零派发。
@@ -5598,4 +5613,97 @@ async fn ordinary_dev_native_send_local_queue_m1_unaffected() {
         matches!(decision, Err(nq::NativeQueueRefusal::ThreadBusy)),
         "M1 候选忙时仍应直接拒 nq_thread_busy: {decision:?}"
     );
+}
+
+#[tokio::test]
+async fn ordinary_dev_native_send_local_queue_fifo_prevents_jump_when_idle() {
+    nq::reset_cli_exec_count();
+    let f = Fixture::new();
+    let (jar, _device_id) = pair(&f.app).await;
+
+    // 先在忙时入队第 1 条本地消息
+    install_ordinary_fixture_busy(crate::remote::codex_native_queue_identity::NqBusy::Busy);
+    let (_, view1) = get_info(&f, &jar).await;
+    let (action_id1, ticket1) = issue_fields(&view1);
+    let (st1, res1) = post_nq(&f, &jar, &action_id1, &ticket1, "first-queued").await;
+    assert_eq!(st1, StatusCode::OK);
+    assert_eq!(res1["status"], "desktop_native_queue_local_queued");
+    assert_eq!(res1["position"], 1);
+
+    // 即使此时线程已恢复 Idle，只要本地队列已有 queued 项，第 2 条仍必须强制入本地队尾（保 FIFO 不插队直发）
+    install_ordinary_fixture_busy(crate::remote::codex_native_queue_identity::NqBusy::Idle);
+    let (info_st2, view2) = get_info(&f, &jar).await;
+    assert_eq!(info_st2, StatusCode::OK);
+    assert_eq!(view2["injectable"], true);
+    assert_eq!(view2["queueLocalOnly"], true, "已有本地待发项时新消息不得插队直发: {view2}");
+    assert_eq!(
+        view2["codexWindowsText"]["presentation"],
+        "native_queue_busy_local"
+    );
+    let (action_id2, ticket2) = issue_fields(&view2);
+    let (st2, res2) = post_nq(&f, &jar, &action_id2, &ticket2, "second-queued").await;
+    assert_eq!(st2, StatusCode::OK);
+    assert_eq!(res2["status"], "desktop_native_queue_local_queued");
+    assert_eq!(res2["position"], 2);
+    assert_eq!(nq::cli_exec_count(), 0, "两条均应留在本地队列，零 CLI 插队派发");
+}
+
+#[tokio::test]
+async fn ordinary_dev_native_send_local_queue_paused_allows_local_enqueue_zero_cli() {
+    nq::reset_cli_exec_count();
+    let f = Fixture::new();
+    let (jar, _device_id) = pair(&f.app).await;
+    f.pause_queue();
+
+    // 即使线程 Idle，只要处于暂停态，新消息也只能入本地队列且零 CLI 派发
+    install_ordinary_fixture_busy(crate::remote::codex_native_queue_identity::NqBusy::Idle);
+    let (info_st, view) = get_info(&f, &jar).await;
+    assert_eq!(info_st, StatusCode::OK);
+    assert_eq!(view["injectable"], true);
+    assert_eq!(view["queueLocalOnly"], true, "暂停态新消息应入本地队: {view}");
+    assert_eq!(
+        view["codexWindowsText"]["presentation"],
+        "native_queue_busy_local"
+    );
+    let (action_id, ticket) = issue_fields(&view);
+    let (send_st, send_body) =
+        post_nq(&f, &jar, &action_id, &ticket, "queued-while-paused").await;
+    assert_eq!(send_st, StatusCode::OK);
+    assert_eq!(send_body["status"], "desktop_native_queue_local_queued");
+    assert_eq!(nq::cli_exec_count(), 0, "暂停态入本地队零 CLI 派发");
+}
+
+#[tokio::test]
+async fn ordinary_dev_native_send_local_queue_flush_skips_when_preference_off() {
+    nq::reset_cli_exec_count();
+    let f = Fixture::new();
+    let (jar, _device_id) = pair(&f.app).await;
+
+    install_ordinary_fixture_busy(crate::remote::codex_native_queue_identity::NqBusy::Busy);
+    let (_, view) = get_info(&f, &jar).await;
+    let (action_id, ticket) = issue_fields(&view);
+    let (st, res) = post_nq(&f, &jar, &action_id, &ticket, "pref-off-later").await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(res["status"], "desktop_native_queue_local_queued");
+
+    // 关闭原线程发送偏好后，刷队循环必须跳过，不触发 CLI 派发
+    f.set_native_preference("false");
+    install_ordinary_fixture_busy(crate::remote::codex_native_queue_identity::NqBusy::Idle);
+    let mut a = session();
+    a.form = crate::session::ProcessForm::App;
+    let st_arc = state(&f.store, vec![a]);
+    let did_work =
+        crate::remote::ordinary_dev_native_send::flush_ordinary_local_queue_once(&st_arc).await;
+    assert!(!did_work, "关闭原线程偏好后不得派发本地队列");
+    assert_eq!(nq::cli_exec_count(), 0, "关闭原线程偏好后零 CLI 派发");
+
+    let conn = Connection::open(&f.path).unwrap();
+    let row_state: String = conn
+        .query_row(
+            "SELECT state FROM codex_actions WHERE action_id=?1",
+            [&action_id],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(row_state, "queued", "关闭偏好后未派发条目应保留在 queued");
 }

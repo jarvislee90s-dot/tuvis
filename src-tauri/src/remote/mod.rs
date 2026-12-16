@@ -3494,6 +3494,15 @@ pub(crate) async fn run_server_task_with_revision(
             if setup_hub.http_bound_token() == 0 {
                 setup_state.codex_control.stop();
                 crate::inject::queue::abort_flush_loop();
+                #[cfg(all(
+                    windows,
+                    debug_assertions,
+                    any(
+                        feature = "windows-codex-native-core",
+                        feature = "windows-codex-ordinary-native-dev"
+                    )
+                ))]
+                ordinary_dev_native_send::abort_ordinary_flush_loop();
             }
         }
     };
@@ -4265,6 +4274,15 @@ fn stop_server_core(
     // 后、落账前」+ stop→start 间隙丢失的跃迁事件。abort_flush_loop 自取
     // FLUSH_LOOP_HANDLE 自己的锁，与 SERVER_HANDLE 不嵌套（两把锁不嵌套纪律保持）
     crate::inject::queue::abort_flush_loop();
+    #[cfg(all(
+        windows,
+        debug_assertions,
+        any(
+            feature = "windows-codex-native-core",
+            feature = "windows-codex-ordinary-native-dev"
+        )
+    ))]
+    ordinary_dev_native_send::abort_ordinary_flush_loop();
     // M4 T0a：停止 = 已建立 SSE 连接即时断开。热重启路径同样断——监听没了连接必死，
     // 显式断开让注册表即刻一致，不依赖任务 abort 的 Drop 时序
     disconnect_all();

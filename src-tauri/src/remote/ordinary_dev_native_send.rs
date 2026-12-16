@@ -926,6 +926,34 @@ pub(crate) fn bind_action_target_with(
     ),
     BindError,
 > {
+    let (expected, startup, busy_local_only) =
+        bind_action_target_for_send_with(runtime, data_root, codex_home, thread_id, client)?;
+    if busy_local_only {
+        return Err(BindError::ThreadBusy);
+    }
+    Ok((expected, startup))
+}
+
+/// 供 `evaluate_eligibility` 使用的发送前绑定：只做一次 `bind_action_target_readonly` +
+/// `ReadBusyA`，遇到 `NqBusy::Busy` 时直接复用当次已证 `(expected, startup)`，消除重复绑定。
+pub(crate) fn bind_action_target_for_send_with(
+    runtime: &OrdinaryDevRuntime,
+    data_root: &std::path::Path,
+    codex_home: &std::path::Path,
+    thread_id: &str,
+    client: Option<
+        std::sync::Arc<
+            dyn crate::remote::codex_native_queue_reader::reader_client::ReaderClient,
+        >,
+    >,
+) -> Result<
+    (
+        Expected,
+        crate::remote::codex_native_queue_reader::windows_process::StartupScope,
+        bool,
+    ),
+    BindError,
+> {
     let (locator, expected, startup) =
         bind_action_target_readonly(data_root, codex_home, thread_id, client.clone())?;
     let _ = runtime;
@@ -937,7 +965,7 @@ pub(crate) fn bind_action_target_with(
     match locator.read_busy_with_expected_and_scope(client, &expected, Some(startup.clone())) {
         Ok(crate::remote::codex_native_queue_identity::NqBusy::Idle) => {}
         Ok(crate::remote::codex_native_queue_identity::NqBusy::Busy) => {
-            return Err(BindError::ThreadBusy)
+            return Ok((expected, startup, true));
         }
         // `NoEvidence` 与 Err 都是「空闲不可证」——绝不放行。
         _ => return Err(BindError::ThreadIdleUnproven),
@@ -945,7 +973,7 @@ pub(crate) fn bind_action_target_with(
     locator
         .capture_watermark_with_expected(client, &expected, Some(startup.clone()))
         .map_err(|_| BindError::FormalHistoryUnavailable)?;
-    Ok((expected, startup))
+    Ok((expected, startup, false))
 }
 
 /// **只读绑定**（Task 2 Step 4）：只做 `ResolveApprovedA` + `VerifyBoundA`。
@@ -1946,14 +1974,21 @@ pub(crate) fn evaluate_eligibility(
     if !device_is_approved_in(store, device_id, now) {
         return Err(EligibilityError::DeviceNotApproved);
     }
-    // 3) 暂停（共用门；查询失败保守拒绝）。
-    match store
+    // 3) 暂停态与本地队列既有待发项：均不拒也不插队直发，统一强制走 `busy_local_only`
+    //    排到 Tuvis 本地队列末尾（保 FIFO 且符合「暂停后新消息留兔维斯」规则）。
+    let paused = match store
         .with(|conn| crate::database::dao::codex_actions::queue_pause_conn(conn, &session.id))
     {
-        Ok(None) => {}
-        Ok(Some(_)) => return Err(EligibilityError::QueuePaused),
+        Ok(Some(_)) => true,
+        Ok(None) => false,
         Err(_) => return Err(EligibilityError::QueuePaused),
-    }
+    };
+    let has_local_queued = store
+        .with(|conn| {
+            crate::database::dao::codex_actions::next_native_queue_local_conn(conn, &session.id)
+                .map(|opt| opt.is_some())
+        })
+        .unwrap_or(true);
     // 4) 未决派发屏障（共用门；查询失败保守拒绝；Tuvis 本地 queued 项不阻塞继续入本地队）。
     let barrier = store
         .with(|conn| {
@@ -1999,43 +2034,33 @@ pub(crate) fn evaluate_eligibility(
     //
     // P0-1：资料根必须是**原始**开库父目录（`reader_data_root`），不得用规范
     // 化的 `store_root_id` 顶替——后者会让读者侧 scope 逐字对位失败。
-    let (expected, startup, busy_local_only) = match bind_action_target_with(
-        &runtime,
-        &runtime.reader_data_root,
-        &runtime.codex_home,
-        &session.id,
-        client.clone(),
-    ) {
-        Ok((expected, startup)) => (expected, startup, false),
-        Err(BindError::ThreadBusy) => {
-            let (_locator, expected, startup) = bind_action_target_readonly(
-                &runtime.reader_data_root,
-                &runtime.codex_home,
-                &session.id,
-                client.clone(),
-            )
-            .map_err(|error| match error {
-                BindError::DeviceNotApproved => EligibilityError::DeviceNotApproved,
-                BindError::ThreadNotProven => EligibilityError::ThreadNotProven,
-                BindError::RootUnproven => EligibilityError::FormalHistoryUnavailable,
-                BindError::NotAssembled => EligibilityError::NotAssembled,
-                BindError::ThreadBusy => EligibilityError::ThreadBusy,
-                BindError::ThreadIdleUnproven => EligibilityError::ThreadIdleUnproven,
-                BindError::FormalHistoryUnavailable => EligibilityError::FormalHistoryUnavailable,
-            })?;
-            (expected, startup, true)
-        }
-        Err(error) => {
-            return Err(match error {
-                BindError::DeviceNotApproved => EligibilityError::DeviceNotApproved,
-                BindError::ThreadNotProven => EligibilityError::ThreadNotProven,
-                BindError::RootUnproven => EligibilityError::FormalHistoryUnavailable,
-                BindError::NotAssembled => EligibilityError::NotAssembled,
-                BindError::ThreadBusy => EligibilityError::ThreadBusy,
-                BindError::ThreadIdleUnproven => EligibilityError::ThreadIdleUnproven,
-                BindError::FormalHistoryUnavailable => EligibilityError::FormalHistoryUnavailable,
-            });
-        }
+    let map_bind_err = |error: BindError| match error {
+        BindError::DeviceNotApproved => EligibilityError::DeviceNotApproved,
+        BindError::ThreadNotProven => EligibilityError::ThreadNotProven,
+        BindError::RootUnproven => EligibilityError::FormalHistoryUnavailable,
+        BindError::NotAssembled => EligibilityError::NotAssembled,
+        BindError::ThreadBusy => EligibilityError::ThreadBusy,
+        BindError::ThreadIdleUnproven => EligibilityError::ThreadIdleUnproven,
+        BindError::FormalHistoryUnavailable => EligibilityError::FormalHistoryUnavailable,
+    };
+    let (expected, startup, busy_local_only) = if paused || has_local_queued {
+        let (_locator, expected, startup) = bind_action_target_readonly(
+            &runtime.reader_data_root,
+            &runtime.codex_home,
+            &session.id,
+            client.clone(),
+        )
+        .map_err(map_bind_err)?;
+        (expected, startup, true)
+    } else {
+        bind_action_target_for_send_with(
+            &runtime,
+            &runtime.reader_data_root,
+            &runtime.codex_home,
+            &session.id,
+            client.clone(),
+        )
+        .map_err(map_bind_err)?
     };
     // 7) 逐能力准入（计划 Task 3 Step 4）：写能力必须由「观测 + 语义证据」
     //    的同一结论放行；未取得证据 ⇒ 不签票（`nq_write_evidence_pending`）。
@@ -2541,8 +2566,9 @@ pub(crate) fn shared_write_gate_open() -> bool {
 
 static ORDINARY_FLUSH_MUTEX: std::sync::OnceLock<tokio::sync::Mutex<()>> =
     std::sync::OnceLock::new();
-static ORDINARY_FLUSH_LOOP_STARTED: std::sync::atomic::AtomicBool =
-    std::sync::atomic::AtomicBool::new(false);
+static ORDINARY_FLUSH_HANDLE: std::sync::OnceLock<
+    std::sync::Mutex<Option<tokio::task::JoinHandle<()>>>,
+> = std::sync::OnceLock::new();
 
 pub(crate) async fn flush_ordinary_local_queue_once(
     st: &std::sync::Arc<crate::remote::server::RemoteState>,
@@ -2556,6 +2582,14 @@ pub(crate) async fn flush_ordinary_local_queue_once(
     let Some(runtime) = runtime() else {
         return false;
     };
+    let prefs_ok = st
+        .store
+        .with(crate::remote::read_windows_codex_text_settings_conn)
+        .map(|prefs| prefs.native_thread.effective)
+        .unwrap_or(false);
+    if !prefs_ok {
+        return false;
+    }
     let mutex = ORDINARY_FLUSH_MUTEX.get_or_init(|| tokio::sync::Mutex::new(()));
     let _guard = mutex.lock().await;
 
@@ -2586,6 +2620,9 @@ pub(crate) async fn flush_ordinary_local_queue_once(
         let Ok(Some(head)) = eligible_head else {
             continue;
         };
+        if !device_is_approved_in(&st.store, &head.device_id, now) {
+            continue;
+        }
         let Some(raw_text) = head.queued_text.clone() else {
             continue;
         };
@@ -2677,17 +2714,29 @@ pub(crate) async fn flush_ordinary_local_queue_once(
     dispatched
 }
 
+pub(crate) fn abort_ordinary_flush_loop() {
+    if let Some(slot) = ORDINARY_FLUSH_HANDLE.get() {
+        if let Ok(mut guard) = slot.lock() {
+            if let Some(handle) = guard.take() {
+                handle.abort();
+            }
+        }
+    }
+}
+
 pub(crate) fn spawn_ordinary_flush_loop(st: std::sync::Arc<crate::remote::server::RemoteState>) {
     if !assembled() || crate::remote::codex_native_queue::candidate_enabled() {
         return;
     }
-    if ORDINARY_FLUSH_LOOP_STARTED
-        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
-        .is_err()
-    {
-        return;
+    let slot = ORDINARY_FLUSH_HANDLE.get_or_init(|| std::sync::Mutex::new(None));
+    let mut guard = match slot.lock() {
+        Ok(g) => g,
+        Err(poisoned) => poisoned.into_inner(),
+    };
+    if let Some(old) = guard.take() {
+        old.abort();
     }
-    tokio::spawn(async move {
+    let handle = tokio::spawn(async move {
         let mut backoff_ms = 2000u64;
         loop {
             tokio::time::sleep(std::time::Duration::from_millis(backoff_ms)).await;
@@ -2695,4 +2744,5 @@ pub(crate) fn spawn_ordinary_flush_loop(st: std::sync::Arc<crate::remote::server
             backoff_ms = if did_work { 1000 } else { 3000 };
         }
     });
+    *guard = Some(handle);
 }
