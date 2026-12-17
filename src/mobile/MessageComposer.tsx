@@ -807,7 +807,7 @@ function jumpUnavailableCopy(reason: string): string {
 function isSessionRunning(status: SessionStatus | undefined): boolean {
   return status === "processing" || status === "thinking" || status === "compacting";
 }
-function uiaSendTicket(info: SendInfo | null): { actionId: string; actionTicket: string } | null {
+function nativeActionTicket(info: SendInfo | null): { actionId: string; actionTicket: string } | null {
   if (!info?.actionId?.trim() || !info.actionTicket?.trim()) return null;
   return { actionId: info.actionId, actionTicket: info.actionTicket };
 }
@@ -1407,7 +1407,7 @@ export default function MessageComposer({
     },
     []
   );
-  const nqCurrentTicket = isNativeQueueRoute(sendInfo) ? uiaSendTicket(sendInfo) : null;
+  const nqCurrentTicket = isNativeQueueRoute(sendInfo) ? nativeActionTicket(sendInfo) : null;
   const nqTicketRetiredNow = nqCurrentTicket !== null && nativeQueueTicketRetired(nqCurrentTicket);
   const clearSubmittedDraftTextRef = useRef<(submittedVersion: number) => void>(() => undefined);
   const nqAnchorUnresolved =
@@ -1946,7 +1946,7 @@ export default function MessageComposer({
         if (variant === null) return;
         if (nativeQueueTicketSettled(scopeKey, { actionId: view.actionId, actionTicket: "" }))
           return;
-        const liveTicket = uiaSendTicket(sendInfoRef.current);
+        const liveTicket = nativeActionTicket(sendInfoRef.current);
         if (liveTicket && liveTicket.actionId === view.actionId) {
           nqTicketByActionRef.current.set(view.actionId, liveTicket.actionTicket);
         }
@@ -3843,10 +3843,10 @@ export default function MessageComposer({
         if (stalePairing()) return;
         if (replacesUnknownGuard) receipts.setUnknown(null);
         const nativeQueueRoute = isNativeQueueRoute(sendInfo);
-        const nqTicket = nativeQueueRoute ? uiaSendTicket(sendInfo) : null;
+        const nqTicket = nativeQueueRoute ? nativeActionTicket(sendInfo) : null;
         const m2CompatTicket =
           sendInfo?.codexWindowsText?.presentation === "ipc_compat"
-            ? uiaSendTicket(sendInfo)
+            ? nativeActionTicket(sendInfo)
             : null;
         const effectiveActionId = nqTicket?.actionId ?? m2CompatTicket?.actionId ?? actionId;
         if (nativeQueueRoute) {
@@ -5208,11 +5208,13 @@ export default function MessageComposer({
     (sendInfo?.attachmentUnavailableReasonCode === "DSH_ATTACHMENT_MACOS_UNSAFE" ||
       sendInfo?.textOnly === true ||
       isNativeQueueRoute(sendInfo));
-  const attachmentUnavailableCopy = attachmentUnavailable
-    ? sendInfo?.textOnly === true || isNativeQueueRoute(sendInfo)
-      ? i18n.t("errors.uiaTextOnly")
-      : i18n.t("errors.dshAttachmentMacosUnsafe")
-    : null;
+  const attachmentUnavailableCopy = (() => {
+    if (!attachmentUnavailable) return null;
+    if (sendInfo?.textOnly === true || isNativeQueueRoute(sendInfo)) {
+      return i18n.t("errors.uiaTextOnly");
+    }
+    return i18n.t("errors.dshAttachmentMacosUnsafe");
+  })();
   const addFiles = useCallback(
     async (files: File[]) => {
       if (busy || attachmentsReadOnly) return;

@@ -281,8 +281,8 @@ pub(crate) fn install_runtime_with_reader_root(
 /// 三项**同时**成立才允许装配：
 /// 1. 编译期编入了**普通入口**特性（`windows-codex-ordinary-native-dev`）；
 ///    单凭 `windows-codex-native-core` 只编能力，**不授予**运行许可；
-/// 2. 实际 identifier 是普通 Windows 实例（不是 M1/UIA/Mac 候选、不是专用 dev）；
-/// 3. 候选互斥已判完（M1/UIA 候选都未接管本次进程）。
+/// 2. 实际 identifier 是普通 Windows 实例（不是 M1/Mac 候选、不是专用 dev）；
+/// 3. 候选互斥已判完（M1 候选未接管本次进程）。
 ///
 /// 本函数**不**触碰 DB —— 资格不成立时调用方必须直接返回，绝不先访问惰性库。
 pub(crate) fn startup_eligible(
@@ -1486,7 +1486,7 @@ where
 /// 4. 把显式许可交给共用内核（`DeliveryEntry::Ordinary`），由内核保留真实未决
 ///    屏障、门 1 / 门 2、唯一执行调用与结案审计。
 ///
-/// 绝不进入旧 IPC / 无头 / UIA 路径，也不依赖 M1 的 `candidate_enabled()`。
+/// 绝不进入旧 IPC / 无头路径，也不依赖 M1 的 `candidate_enabled()`。
 pub(crate) async fn session_send_ordinary(
     st: &crate::remote::server::RemoteState,
     device_id: &str,

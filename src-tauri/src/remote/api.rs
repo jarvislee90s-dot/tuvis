@@ -4444,7 +4444,7 @@ fn d24_send_info_route_view(
         "actionId": crate::services::codex_desktop_ipc::types::new_uuid(),
         // **不是授权凭据**：Legacy IPC 没有票据账本（设计 §3.3「Legacy IPC 不新增票」），
         // POST 的 IPC 路也不校验本字段。这里下发的是与既有票据同形的一次性不透明串，
-        // 只为满足客户端「actionId+actionTicket 成对透传」的既有契约（`uiaSendTicket`
+        // 只为满足客户端「actionId+actionTicket 成对透传」的既有契约（`nativeActionTicket`
         // 要求两者齐全），让 POST 原样带回、不本地造票。绝不写入任何票据表——
         // 一旦落库就会构成 D24(b) 的「已登记动作事实」，反而使豁免失效。
         "actionTicket": format!("{}{}", super::random_hex_16(), super::random_hex_16()),
